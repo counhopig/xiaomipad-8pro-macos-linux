@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Cross-compile, sign and stage the ErhaiStatus menu bar app and LaunchAgent."""
+"""Cross-compile, sign and stage the PianoStatus menu bar app and LaunchAgent."""
 import os
 from pathlib import Path
 import plistlib
@@ -20,17 +20,14 @@ def build(work):
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
-    board = os.environ.get('BOARD', 'erhai')
-    if board == 'piano':
-        branding = [
-            '-DERHAI_DEVICE_NAME="Xiaomi Pad 8 Pro"',
-            '-DERHAI_PROJECT_NAME="xiaomipad-8pro-macos-linux"',
-            '-DERHAI_PROJECT_REPO="counhopig/xiaomipad-8pro-macos-linux"',
-            '-DERHAI_AUTHOR_PILL="@counhopig"',
-            '-DERHAI_BRANCH="main"',
-        ]
-    else:
-        branding = []
+    app_name = 'PianoStatus'
+    branding = [
+        '-DERHAI_DEVICE_NAME="Xiaomi Pad 8 Pro"',
+        '-DERHAI_PROJECT_NAME="xiaomipad-8pro-macos-linux"',
+        '-DERHAI_PROJECT_REPO="counhopig/xiaomipad-8pro-macos-linux"',
+        '-DERHAI_AUTHOR_PILL="@counhopig"',
+        '-DERHAI_BRANCH="main"',
+    ]
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
              '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
              *branding, '-I', str(source)]
@@ -41,16 +38,17 @@ def build(work):
         objects.append(str(obj))
 
     root = work / 'install'
-    contents = root / 'Applications/ErhaiStatus.app/Contents'
+    contents = root / f'Applications/{app_name}.app/Contents'
     macos = contents / 'MacOS'
     resources = contents / 'Resources'
     macos.mkdir(parents=True, exist_ok=True)
-    binary = macos / 'ErhaiStatus'
+    binary = macos / app_name
 
     info = {
         'CFBundleIdentifier': 'org.erhai.status',
-        'CFBundleExecutable': 'ErhaiStatus',
-        'CFBundleName': 'ErhaiStatus',
+        'CFBundleExecutable': app_name,
+        'CFBundleName': app_name,
+        'CFBundleDisplayName': 'Xiaomi Pad Status',
         'CFBundlePackageType': 'APPL',
         'CFBundleIconFile': 'AppIcon',
         'CFBundleDevelopmentRegion': 'en',

@@ -73,7 +73,7 @@ def main() -> int:
                         "-O2", "-Wall", "-Wextra", "-Werror", *defs, ROOT / "boot-switch.c",
                         "-o", out / "boot-switch-linux"], check=True)
 
-    trust = runpy.run_path(str(REPO / "userland/camera/trust.py"))
+    trust = runpy.run_path(str(REPO / "tools/build-support/trustcache.py"))
     (out / "cdhash.txt").write_text(trust["cdhash"](macos_bin).hex() + "\n", encoding="utf-8")
     return 0
 

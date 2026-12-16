@@ -751,8 +751,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('usr/local/libexec/erhai-thermald', util['BINARIES'])
         self.assertIn('usr/local/libexec/erhai-thermald', util['REQUIRED'])
         self.assertIn('Library/LaunchDaemons/org.erhai.thermald.plist', util['REQUIRED'])
-        self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['BINARIES'])
-        self.assertIn('Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', util['REQUIRED'])
+        self.assertIn('Applications/PianoStatus.app/Contents/MacOS/PianoStatus', util['BINARIES'])
+        self.assertIn('Applications/PianoStatus.app/Contents/MacOS/PianoStatus', util['REQUIRED'])
+        for binary in ('Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag', 'usr/local/bin/hardware-diag'):
+            self.assertIn(binary, util['BINARIES'])
+            self.assertIn(binary, util['REQUIRED'])
+        agent = plistlib.loads((repo / 'userland/menubar/org.erhai.status.plist').read_bytes())
+        self.assertEqual(agent['ProgramArguments'], ['/Applications/PianoStatus.app/Contents/MacOS/PianoStatus'])
+        self.assertFalse(any('Camera' in path for path in util['REQUIRED']))
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
@@ -764,7 +770,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('usr/local/bin/erhai-abi-probe', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/erhai-abi-probe', util['BINARIES'])
 
-        # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), camera ABI headers, and VERSION.
+        # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), diagnostics, and VERSION.
         for rel in (
             'userland/torch/erhai-torch.c',
             'userland/usb-shell/sm8750-usb-shell.c',
@@ -776,7 +782,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/bt-probe/erhai-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/erhai-abi-probe.c',
-            'drivers/soc/camera/Sm8750CameraABI.h',
+            'userland/diag/DiagApp.m',
+            'userland/diag/DiagCore.m',
+            'userland/diag/Recording.h',
+            'userland/diag/StorageBenchmark.h',
+            'userland/menubar/org.erhai.status.plist',
         ):
             p = repo / rel
             orig = p.read_text()

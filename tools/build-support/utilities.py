@@ -13,25 +13,29 @@ import tarfile
 import tomllib
 
 PROJECT = Path(__file__).resolve().parents[2]
-BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
-            'usr/local/bin/erhai-camera', 'Applications/ErhaiCamera.app/Contents/MacOS/ErhaiCamera',
-            'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus',
-            'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
-            'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald',
-            'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension')
+STATUS_APP = 'PianoStatus'
+BINARIES = (
+    'usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bin/erhai-pen',
+    'usr/local/bin/hardware-diag',
+    f'Applications/{STATUS_APP}.app/Contents/MacOS/{STATUS_APP}',
+    'Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag',
+    'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
+    'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald',
+)
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
-REQUIRED = (*BINARIES, *DEV_BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist',
-            'Applications/ErhaiStatus.app/Contents/Info.plist',
-            'Applications/ErhaiStatus.app/Contents/Resources/AppIcon.icns',
-            'Applications/ErhaiStatus.app/Contents/Resources/en.lproj/Localizable.strings',
-            'Applications/ErhaiStatus.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
-            'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/Info.plist',
-            'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
-            'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
-            'Library/LaunchDaemons/org.erhai.thermald.plist',
-            'Library/LaunchDaemons/org.erhai.camera.extension.plist',
-            'Library/LaunchAgents/org.erhai.osk.plist',
-            'Library/LaunchAgents/org.erhai.status.plist')
+REQUIRED = (
+    *BINARIES, *DEV_BINARIES,
+    f'Applications/{STATUS_APP}.app/Contents/Info.plist',
+    f'Applications/{STATUS_APP}.app/Contents/Resources/AppIcon.icns',
+    f'Applications/{STATUS_APP}.app/Contents/Resources/en.lproj/Localizable.strings',
+    f'Applications/{STATUS_APP}.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
+    'Applications/HardwareDiag.app/Contents/Info.plist',
+    'Applications/HardwareDiag.app/Contents/Resources/AppIcon.icns',
+    'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
+    'Library/LaunchDaemons/org.erhai.thermald.plist',
+    'Library/LaunchAgents/org.erhai.osk.plist',
+    'Library/LaunchAgents/org.erhai.status.plist',
+)
 
 
 def install_entries(directory, development=False):
@@ -79,9 +83,8 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
-        *sorted((PROJECT / 'drivers/soc/camera').glob('*.h')),
     ]
     if sys.platform == 'darwin':
         paths.append(PROJECT / 'tools/build-support/darling_macos.py')
@@ -114,10 +117,6 @@ def _container_compile():
                         *(v for f in frameworks for v in ('-framework', f)), '-lSystem'], check=True)
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
                         'org.erhai.' + name, binary], check=True)
-    subprocess.run([sys.executable, PROJECT / 'userland/camera/build.py', work], check=True,
-                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
-    subprocess.run([sys.executable, PROJECT / 'userland/camera-extension/build.py', work], check=True,
-                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,
@@ -125,6 +124,8 @@ def _container_compile():
     subprocess.run([sys.executable, PROJECT / 'userland/thermald/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/menubar/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/diag/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))

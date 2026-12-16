@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// ErhaiStatus: lightweight macOS menu bar utility for OnePlus Pad 2 Pro.
+// PianoStatus: lightweight macOS menu bar utility for Xiaomi Pad 8 Pro.
 // Displays live CPU/memory/network/charging telemetry in a Retina menu bar
 // item and Apple Control Center–style Bento popover, switches OS via
 // ErhaiBootMailbox, checks GitHub Releases for updates, and shows notices.
@@ -20,14 +20,14 @@
 #include <time.h>
 
 #ifndef ERHAI_PROJECT_NAME
-#define ERHAI_PROJECT_NAME "onepluspad-2pro-macos"
+#define ERHAI_PROJECT_NAME "xiaomipad-8pro-macos-linux"
 #endif
 #ifndef ERHAI_PROJECT_REPO
-#define ERHAI_PROJECT_REPO "yzddmr6/onepluspad-2pro-macos"
+#define ERHAI_PROJECT_REPO "counhopig/xiaomipad-8pro-macos-linux"
 #endif
 
-static NSString *const kIdentityVersionPath = @"/Library/Application Support/onepluspad-2pro-macos/VERSION";
-static NSString *const kIdentityNoticePath  = @"/Library/Application Support/onepluspad-2pro-macos/NOTICE";
+static NSString *const kIdentityVersionPath = @"/Library/Application Support/xiaomipad-8pro-macos-linux/VERSION";
+static NSString *const kIdentityNoticePath  = @"/Library/Application Support/xiaomipad-8pro-macos-linux/NOTICE";
 static NSString *const kProjectName         = @ERHAI_PROJECT_NAME;
 static NSString *const kProjectRepo         = @ERHAI_PROJECT_REPO;
 static NSString *const kProjectURLString    = @"https://github.com/" @ERHAI_PROJECT_REPO;
@@ -329,7 +329,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _customizeMenuItem.target = self;
     [self.adminMenu addItem:_customizeMenuItem];
 
-    NSString *aboutTitle = [L(@"about.menu") stringByReplacingOccurrencesOfString:@"onepluspad-2pro-macos"
+    NSString *aboutTitle = [L(@"about.menu") stringByReplacingOccurrencesOfString:@"xiaomipad-8pro-macos-linux"
                                                                        withString:kProjectName];
     _aboutMenuItem = [[NSMenuItem alloc] initWithTitle:aboutTitle
                                                 action:@selector(showAbout:)
@@ -944,26 +944,26 @@ static int runCliSwitch(int argc, const char *argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--switch") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
-                fprintf(stderr, "ErhaiStatus: --switch requires <linux|android|none>\n");
+                fprintf(stderr, "PianoStatus: --switch requires <linux|android|none>\n");
                 return 2;
             }
             target = argv[++i];
         } else if (strcmp(argv[i], "--no-restart") == 0) {
             noRestart = YES;
         } else {
-            fprintf(stderr, "ErhaiStatus: unexpected argument '%s'\n", argv[i]);
+            fprintf(stderr, "PianoStatus: unexpected argument '%s'\n", argv[i]);
             return 2;
         }
     }
     if (!target) {
-        fprintf(stderr, "ErhaiStatus: missing target for --switch\n");
+        fprintf(stderr, "PianoStatus: missing target for --switch\n");
         return 2;
     }
     NSString *err = nil;
     NSString *nsTarget = [NSString stringWithUTF8String:target];
     BOOL wantRestart = !noRestart && strcasecmp(target, "none") != 0;
     if (!erhaiPerformSwitch(nsTarget, wantRestart, &err)) {
-        fprintf(stderr, "ErhaiStatus: %s\n", err ? err.UTF8String : "switch failed");
+        fprintf(stderr, "PianoStatus: %s\n", err ? err.UTF8String : "switch failed");
         return 1;
     }
     return 0;

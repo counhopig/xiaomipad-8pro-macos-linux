@@ -6,7 +6,7 @@
 #include <string.h>
 
 #ifndef ERHAI_DEVICE_NAME
-#define ERHAI_DEVICE_NAME "OnePlus Pad 2 Pro"
+#define ERHAI_DEVICE_NAME "Xiaomi Pad 8 Pro"
 #endif
 #ifndef ERHAI_AUTHOR_PILL
 #define ERHAI_AUTHOR_PILL "@yzddmr6"

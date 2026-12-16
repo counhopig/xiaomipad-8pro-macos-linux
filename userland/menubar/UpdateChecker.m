@@ -5,10 +5,10 @@
 #import "ErhaiVersion.h"
 
 #ifndef ERHAI_PROJECT_NAME
-#define ERHAI_PROJECT_NAME "onepluspad-2pro-macos"
+#define ERHAI_PROJECT_NAME "xiaomipad-8pro-macos-linux"
 #endif
 #ifndef ERHAI_PROJECT_REPO
-#define ERHAI_PROJECT_REPO "yzddmr6/onepluspad-2pro-macos"
+#define ERHAI_PROJECT_REPO "counhopig/xiaomipad-8pro-macos-linux"
 #endif
 #ifndef ERHAI_BRANCH
 #define ERHAI_BRANCH "main"
