@@ -159,12 +159,14 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
     }
     IOLockUnlock(lock);
     const int32_t gain=muted?0:erhai_output_volume_q15(int(vol));
+    int16_t *out=dst;
     for(unsigned j=0;j<n;++j) {
         int left=erhai_output_scale_sample(stereo[2*j],gain);
         int right=erhai_output_scale_sample(stereo[2*j+1],gain);
-        *dst++=left; *dst++=right; *dst++=left; *dst++=right;
+        *out++=left; *out++=right; *out++=left; *out++=right;
     }
-    if(n<periodFrames) bzero(dst,(periodFrames-n)*8);
+    if(n<periodFrames) bzero(out,(periodFrames-n)*8);
+    playbackFilter(dst,periodFrames);
     dmaClean(pcmAt(slot*periodBytes),periodBytes);
 }
 void abortGraph(int error, bool disconnected) {
@@ -302,6 +304,7 @@ void advance(uint64_t now,bool output,bool allowCommand,uint32_t currentEpoch) {
             abortGraph(ArSeqErrBuild,false); return;
         }
         pump.token_base=0x4000u+((generation-1)&0xffu)*slots;
+        playbackFilterReset();
         priming=true; primeHaveBase=false; readyNotified=false;
         setStreaming(true);
         ++graphStarts;

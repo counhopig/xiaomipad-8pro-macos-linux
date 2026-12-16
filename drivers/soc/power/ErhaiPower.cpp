@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // PMIC GLINK client for the Qualcomm OPLUS battery manager, UCSI PPM, and USBC_PAN port notifications.
 // The ADSP service owns the DSP, transport, and charger-domain discovery.
-#include "PowerSource.h"
 #include "ErhaiPowerBoard.h"
+#include "PowerSource.h"
 #include "Sm8750AdspContract.h"
 #include "UsbcObservation.h"
 #include "PortEvents.h"
@@ -12,6 +12,10 @@
 #include "PumpLink.h"
 #include "PenLink.h"
 #include "UsbcWake.h"
+#if ERHAI_POWER_USE_BQ27Z561
+#include "Bq27z561Gauge.h"
+#include <Sm8750TlmmPins.h>
+#endif
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSDictionary.h>
@@ -44,7 +48,9 @@ static bool inputSuspend;
 static bool pdStop;
 static bool refreshNow;
 static uint64_t asleep;            // s2idle time; the charge model runs on awake time
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
+#endif
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
 static IOLock *snapshotLock;
@@ -75,9 +81,20 @@ struct PenLinkState {
 static PenLinkState penLink;
 static erhaipower::UsbcWakeSlot usbcWake;
 static erhaipower::UsbcWakeTracker usbcWakeTracker;
+static uint32_t gI2c5Busy = 0;
+
+// Serializes shared i2c5 (GPIO 52/53) accesses between Pack A BQ27Z561 and SC8541 probe on piano.
+extern "C" void erhai_power_i2c5_lock(void) {
+    while (__atomic_exchange_n(&gI2c5Busy, 1u, __ATOMIC_ACQUIRE) != 0u) IOSleep(1);
+}
+extern "C" void erhai_power_i2c5_unlock(void) {
+    __atomic_store_n(&gI2c5Busy, 0u, __ATOMIC_RELEASE);
+}
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
+#endif
 
 extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
@@ -198,9 +215,15 @@ static void link(void *, int up) {
 static void receive(void *, const uint8_t *bytes, uint32_t size) {
     if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
     uint32_t owner = pbat_le32(bytes), generation;
-    if ((owner != PBM_OWNER && owner != SM8750_CONTRACT_OWNER &&
-         !(portEvents && owner == USBC_PAN_OWNER) && owner != kPenHboostOwner) ||
-        sm8750_qrtr_charger_pd(&generation) != pdUp) return;
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+    const bool wanted = (owner == PBM_OWNER || owner == SM8750_CONTRACT_OWNER ||
+                         (portEvents && owner == USBC_PAN_OWNER) || owner == kPenHboostOwner);
+#else
+    // On Xiaomi MCA boards, owner 0x800a speaks 280-byte MCA rather than OPLUS battmgr,
+    // and 0x8011 OPLUS pen hboost does not exist; only UCSI (0x800b) and PAN (0x800c) apply.
+    const bool wanted = (owner == SM8750_CONTRACT_OWNER || (portEvents && owner == USBC_PAN_OWNER));
+#endif
+    if (!wanted || sm8750_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(runtime.lock);
     if (runtime.up && runtime.count < slots) {
         Frame &f = runtime.inbox[(runtime.head + runtime.count++) % slots];
@@ -225,7 +248,13 @@ struct Session {
     ChargeModel model;
 };
 static Session session;
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
+#endif
+#if ERHAI_POWER_USE_BQ27Z561
+static uint64_t directGaugeRefresh;
+static constexpr uint64_t kDirectGaugePeriodMs = 5000;
+#endif
 
 static void flag(const char *key, bool value) {
     runtime.service->setProperty(key, value ? kOSBooleanTrue : kOSBooleanFalse);
@@ -233,9 +262,11 @@ static void flag(const char *key, bool value) {
 static void number(const char *key, uint64_t value, unsigned bits = 32) {
     runtime.service->setProperty(key, value, bits);
 }
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 static void clearMeasurements();
-static void connector(uint64_t now);
 static Facts facts(uint64_t now);
+#endif
+static void connector(uint64_t now);
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     ChargeModel model = session.model;
     // A new charger service generation cleared the firmware's own state; a
@@ -259,15 +290,23 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("ConnectorStatusKnown", false); flag("AdapterContractKnown", false);
     number("ChannelGeneration", epoch); number("ChargerGeneration", pd);
     number("BatteryFieldsValid", 0, 64);
-    clearMeasurements(); connector(uptimeMs());
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+    clearMeasurements();
+#endif
+    connector(uptimeMs());
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
     runtime.service->removeProperty("LastValidSampleUptimeMS");
+#if ERHAI_POWER_USE_BQ27Z561
+    directGaugeRefresh = 0;
+#else
     invalidate();
+#endif
     IOLockLock(runtime.lock);
     const bool penChanged = penLink.bridge.onReset(pd, ready);
     IOLockUnlock(runtime.lock);
     if (penChanged) wakePen();
 }
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 static void field(const char *name, int f, bool isSigned = false) {
     const PbmState &b = session.battery;
     if (!pagani_bm_has(&b, f)) { runtime.service->removeProperty(name); return; }
@@ -311,6 +350,7 @@ static void ppsStatus(const PbmState &b) {
     if (known && ((raw >> 16) & 0xff) != 0xff) number("PPSSourceMA", ((raw >> 16) & 0xff) * 50);
     else runtime.service->removeProperty("PPSSourceMA");
 }
+#endif
 static void connector(uint64_t now) {
     Sm8750ChargeContract &c = session.contract;
     bool status = sm8750_contract_status_fresh(&c, now);
@@ -339,6 +379,7 @@ static void connector(uint64_t now) {
         runtime.service->setProperty("SourcePDOs", c.source_pdo, c.pdos*sizeof(c.source_pdo[0]));
     else runtime.service->removeProperty("SourcePDOs");
 }
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 static void sample(uint64_t now) {
     PbmState &b = session.battery;
     number("BatteryFieldsValid", b.valid, 64); number("RefreshCycles", b.cycles_done);
@@ -390,13 +431,16 @@ static void dispatchPen(const Frame &f) {
     IOLockUnlock(runtime.lock);
     if (notify) wakePen();
 }
+#endif
 
 static void dispatch(const Frame &f, uint64_t now) {
     if (f.epoch != session.epoch || f.pd != session.pd || !session.ready) return;
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
     if (pbat_le32(f.bytes) == kPenHboostOwner) {
         dispatchPen(f);
         return;
     }
+#endif
     Sm8750ChargeContract &c = session.contract;
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
         if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
@@ -410,6 +454,7 @@ static void dispatch(const Frame &f, uint64_t now) {
         if (change == 2 && c.valid && !(c.features & 16u) && c.pdos)
             c.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
         if (change == 2 || change < 0) connector(now);
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
     } else if (pbat_le32(f.bytes+8) == ERHAI_READ_PDOS) {
         if (session.readingPdos) {
             session.readingPdos = false;
@@ -431,9 +476,11 @@ static void dispatch(const Frame &f, uint64_t now) {
             flag("FirstScalarReply", true); number("FirstReplyUptimeMS", now, 64);
             number("FirstReplyProperty", pbat_le32(f.bytes+12)); number("FirstReplyResult", pbat_le32(f.bytes+20));
         }
+#endif
     }
 }
 
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 static Facts facts(uint64_t now) {
     const PbmState &b = session.battery;
     const Sm8750ChargeContract &c = session.contract;
@@ -573,12 +620,105 @@ static void charge(uint64_t now) {
     keepAwake(!f.stop && !f.inputSuspend && m.online && !m.unpowered(clock) && !m.computerPort(f) && !m.full() && !m.held);
     telemetry(clock);
 }
+#endif
+
+#if ERHAI_POWER_USE_BQ27Z561
+static bq27z561::GaugeReading readPackBus(const unsigned pins[2], bool lockI2c5) {
+    bq27z561::GaugeReading g;
+    sm8750tlmm::I2cBus bus;
+    if (lockI2c5) erhai_power_i2c5_lock();
+    if (bus.map(ERHAI_POWER_TLMM, pins)) {
+        sm8750i2c::I2cTiming timing = sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs);
+        nanoseconds_to_absolutetime(100000ULL, &timing.busFree);
+        nanoseconds_to_absolutetime(50000000ULL, &timing.stretch);
+        bus.take(timing);
+        g = bq27z561::readGauge([&](uint8_t cmd, uint16_t *out) -> int {
+            uint8_t buf[2] = {};
+            const int rc = bus.read(ERHAI_POWER_GAUGE_ADDR, cmd, buf, 2);
+            if (rc == 0) *out = uint16_t(buf[0] | (uint16_t(buf[1]) << 8));
+            return rc;
+        });
+        bus.close();
+    } else {
+        g.lastError = -12;
+    }
+    if (lockI2c5) erhai_power_i2c5_unlock();
+    return g;
+}
+
+static void publishGaugeDiag(const char *key, const bq27z561::GaugeReading &g) {
+    OSDictionary *d = OSDictionary::withCapacity(10);
+    if (!d) return;
+    auto putU = [&](const char *k, uint64_t v) {
+        if (OSNumber *n = OSNumber::withNumber(v, 32)) { d->setObject(k, n); n->release(); }
+    };
+    auto putS = [&](const char *k, int64_t v) {
+        if (OSNumber *n = OSNumber::withNumber(uint64_t(v), 64)) { d->setObject(k, n); n->release(); }
+    };
+    d->setObject("Ok", g.ok ? kOSBooleanTrue : kOSBooleanFalse);
+    putS("LastError", g.lastError);
+    putU("VoltageMV", uint32_t(g.voltageMv));
+    putS("CurrentMA", g.currentMa);
+    putS("AverageMA", g.averageMa);
+    putU("SOC", uint32_t(g.socPct));
+    putU("RemainingMAH", uint32_t(g.remainingMah));
+    putU("FullMAH", uint32_t(g.fullMah));
+    putU("DesignMAH", uint32_t(g.designMah));
+    putS("TempDeciC", g.tempDeciC);
+    runtime.service->setProperty(key, d);
+    d->release();
+}
+
+static void pollDirectGauges(uint64_t now) {
+    IOLockLock(runtime.lock);
+    const bool forced = refreshNow;
+    refreshNow = false;
+    IOLockUnlock(runtime.lock);
+    if (!forced && now < directGaugeRefresh) return;
+    directGaugeRefresh = now + kDirectGaugePeriodMs;
+
+    const unsigned pinsA[2] = {ERHAI_POWER_GAUGE_A_SDA, ERHAI_POWER_GAUGE_A_SCL};
+    const unsigned pinsB[2] = {ERHAI_POWER_GAUGE_B_SDA, ERHAI_POWER_GAUGE_B_SCL};
+    bq27z561::GaugeReading packs[2];
+    packs[0] = readPackBus(pinsA, true);
+    packs[1] = readPackBus(pinsB, false);
+    publishGaugeDiag("GaugePackA", packs[0]);
+    publishGaugeDiag("GaugePackB", packs[1]);
+
+    const bq27z561::CombinedPack combined = bq27z561::combinePacks(packs, 2);
+    const Sm8750ChargeContract &c = session.contract;
+    const bool ucsiStatus = sm8750_contract_status_fresh(&c, now);
+    const bool ucsiContract = sm8750_contract_fresh(&c, now);
+    const bool externalOnline = ucsiStatus && c.connected && c.sink;
+    const uint32_t vbusMv = (ucsiContract && c.mv > 0) ? c.mv : 0u;
+    const uint32_t maxMa = (ucsiContract && c.ma > 0) ? c.ma : 0u;
+
+    PbmState &b = session.battery;
+    if (bq27z561::populatePbmState(b, combined, externalOnline, vbusMv, maxMa)) {
+        const int gaugeFields[4] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
+        for (int g : gaugeFields)
+            session.readAt[g] = now;
+        ChargeView view;
+        view.modelKnown = false;
+        view.online = externalOnline || combined.charging;
+        view.supervised = false;
+        view.full = view.online && (combined.full || combined.socPct >= 100);
+        view.enabled = true;
+        const bool valid = publish(runtime.service, b, c, view, now);
+        number("BatteryFieldsValid", b.valid, 64);
+        flag("TelemetryValid", valid);
+        number("LastRefreshUptimeMS", now, 64);
+        if (valid) number("LastValidSampleUptimeMS", now, 64);
+    }
+}
+#endif
 
 static void pump(uint64_t now) {
     Session &s = session;
-    PbmState &b = s.battery;
     Sm8750ChargeContract &c = s.contract;
     uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+    PbmState &b = s.battery;
     IOLockLock(runtime.lock);
     const bool recheck = pumpLink.recheck || refreshNow;
     const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running;
@@ -586,6 +726,7 @@ static void pump(uint64_t now) {
     refreshNow = false;
     IOLockUnlock(runtime.lock);
     if (recheck) s.refresh = 0;
+#endif
     if (portEvents) {
         uint8_t pending = s.port.pending;
         uint8_t enable = s.port.enable;
@@ -596,6 +737,7 @@ static void pump(uint64_t now) {
             s.port.enable = enable;
         }
     }
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
     if (s.subscribe) {
         unsigned size = pagani_bm_enable_request(bytes);
         if (sm8750_adsp_send(runtime.channel, bytes, size)) return;
@@ -614,6 +756,7 @@ static void pump(uint64_t now) {
         s.refresh = now + (pumping ? pumpPeriodMs : s.model.rising(facts(now)) ? 1000 : online ? cellPeriodMs : 5000);
         if (slow) s.slowRefresh = now + 60000;
     }
+#endif
     if (now >= s.contractRefresh) {
         sm8750_contract_refresh(&c); s.contractRefresh = now + 5000;
     }
@@ -631,6 +774,7 @@ static void pump(uint64_t now) {
             ++relinks; relinkAt = 0;
         }
     } else if (sm8750_contract_status_fresh(&c, now)) relinkMs = 0;
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
     if (now >= s.deadline) {
         if (s.readingPdos) s.readingPdos = false;
         else if (pagani_bm_busy(&b)) pagani_bm_timeout(&b);
@@ -667,6 +811,10 @@ static void pump(uint64_t now) {
             }
         }
     }
+#else
+    unsigned n = sm8750_contract_next(&c, now, bytes);
+    if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
+#endif
 }
 
 /* The pump's side of each pass: the model's want and the gauge as the
@@ -723,9 +871,14 @@ static void pumpPen(bool ready, uint64_t now) {
     IOLockUnlock(runtime.lock);
     bool notify = act.notify;
     if (act.send) {
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
         uint8_t bytes[kPenHboostMsgBytes];
         encodePenHboostReq(bytes, act.code);
         const int rc = sm8750_adsp_send(runtime.channel, bytes, sizeof bytes);
+#else
+        // OPLUS 0x8011 hboost protocol does not exist on Xiaomi MCA firmware.
+        const int rc = -1;
+#endif
         if (rc) {
             IOLockLock(runtime.lock);
             if (penLink.bridge.onSendResult(act.seq, act.code, rc)) notify = true;
@@ -773,6 +926,9 @@ static void worker(void *, wait_result_t) {
         }
         uint64_t now = uptimeMs();
         if (ready) pump(now);
+#if ERHAI_POWER_USE_BQ27Z561
+        pollDirectGauges(now);
+#endif
         pumpPen(ready, now);
         feedPump(now);
         publishPresence();
@@ -842,6 +998,9 @@ static void worker(void *, wait_result_t) {
                 session.refresh = 0;
                 session.slowRefresh = 0;
                 session.contractRefresh = 0;
+#if ERHAI_POWER_USE_BQ27Z561
+                directGaugeRefresh = 0;
+#endif
             }
         }
         runtime.wake = false;

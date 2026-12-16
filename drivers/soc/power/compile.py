@@ -2,28 +2,88 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile the board's PMIC GLINK battery and USB-C observer."""
 import json
+import os
 from pathlib import Path
 import runpy
+import sys
 import tomllib
 
-repo = Path('/project')
-work = Path('/build/audio')
-work.mkdir(exist_ok=True)
-here = Path(__file__).resolve().parent
-board = tomllib.loads((repo/'boards/erhai/board.toml').read_text())['power']
-if board['battery_layout'] != 'oplus' or not 1 <= board['ucsi_connector'] <= 127:
-    raise ValueError('Unsupported battery layout or UCSI connector')
-(work/'ErhaiPowerBoard.h').write_text(
-    '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
-    f'#define ERHAI_PMIC_CHANNEL {json.dumps(board["glink_channel"])}\n'
-    f'#define ERHAI_UCSI_CONNECTOR {board["ucsi_connector"]}\n'
-    f'#define ERHAI_FIXED_PD_MV {board["fixed_pd_mv"]}\n'
-    f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}\n'
-    f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}\n'
-    f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}\n')
-drivers = runpy.run_path(str(repo/'tools/build-support/drivers.py'))
-drivers['compile_driver']('ErhaiPower',
-    [here/'ErhaiPower.cpp', here/'PowerSource.cpp', here/'protocol/BatteryBattmgr.c',
-     here/'Sm8750Power/PortEvents.c'],
-    [here, here/'protocol', work, here/'Sm8750Power'],
-    descriptor=here/'ErhaiPower.json')
+
+def write_board_header(board_toml: Path, output: Path) -> None:
+    full = tomllib.loads(board_toml.read_text())
+    board = full['power']
+    layout = board['battery_layout']
+    if layout not in ('oplus', 'xiaomi-mca') or not 1 <= board['ucsi_connector'] <= 127:
+        raise ValueError('Unsupported battery layout or UCSI connector')
+
+    product_name = full.get('adt', {}).get('product', {}).get('string', {}).get('product-name', '')
+    is_piano = (layout == 'xiaomi-mca') or ('Xiaomi' in product_name)
+    direct_gauges = bool(board.get('direct_gauges', is_piano))
+    allow_oplus = not is_piano and layout == 'oplus'
+
+    device_name = board.get('device_name', 'xiaomi-bq27z561' if is_piano else 'oplus-battmgr')
+    manufacturer = board.get('manufacturer', 'Xiaomi' if is_piano else 'OnePlus')
+    pack_serial = board.get('pack_serial', 'PIANO-BATTERY-INTERNAL' if is_piano else 'ERHAI-BATTERY-INTERNAL')
+    if len(pack_serial) != 22:
+        raise ValueError('[power] pack_serial must be 22 ASCII characters')
+
+    capacity_mah = int(board.get('design_capacity_mah', 9200 if is_piano else 12140))
+    min_full_mah = int(board.get('min_full_mah', 2000 if is_piano else 4000))
+
+    pump = board.get('pump', {})
+    tlmm = int(board.get('tlmm', pump.get('tlmm', 0x0f100000)))
+    gauge_addr = int(board.get('gauge_address', 0x55))
+    default_pins = [pump.get('primary_pins', [52, 53]), [12, 13]]
+    gauge_pins = board.get('gauge_pins', default_pins)
+    if len(gauge_pins) != 2 or any(len(pair) != 2 for pair in gauge_pins):
+        raise ValueError('[power] gauge_pins must contain two [sda, scl] pairs')
+
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text('\n'.join([
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent',
+        '#pragma once',
+        f'#define ERHAI_PMIC_CHANNEL {json.dumps(board["glink_channel"])}',
+        f'#define ERHAI_UCSI_CONNECTOR {board["ucsi_connector"]}',
+        f'#define ERHAI_FIXED_PD_MV {board["fixed_pd_mv"]}',
+        f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
+        f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
+        f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}',
+        f'#define ERHAI_POWER_DEVICE_NAME {json.dumps(device_name)}',
+        f'#define ERHAI_POWER_MANUFACTURER {json.dumps(manufacturer)}',
+        f'#define ERHAI_POWER_PACK_SERIAL {json.dumps(pack_serial)}',
+        f'#define ERHAI_POWER_CAPACITY_MAH {capacity_mah}u',
+        f'#define ERHAI_POWER_MIN_FULL_MAH {min_full_mah}',
+        f'#define ERHAI_POWER_USE_BQ27Z561 {1 if direct_gauges else 0}',
+        f'#define ERHAI_POWER_ALLOW_OPLUS_BATTMGR {1 if allow_oplus else 0}',
+        f'#define ERHAI_POWER_TLMM {tlmm:#x}ULL',
+        f'#define ERHAI_POWER_GAUGE_ADDR {gauge_addr:#x}u',
+        f'#define ERHAI_POWER_GAUGE_A_SDA {gauge_pins[0][0]}u',
+        f'#define ERHAI_POWER_GAUGE_A_SCL {gauge_pins[0][1]}u',
+        f'#define ERHAI_POWER_GAUGE_B_SDA {gauge_pins[1][0]}u',
+        f'#define ERHAI_POWER_GAUGE_B_SCL {gauge_pins[1][1]}u',
+        '',
+    ]))
+
+
+def main() -> None:
+    if len(sys.argv) == 4 and sys.argv[1] == '--header':
+        write_board_header(Path(sys.argv[2]), Path(sys.argv[3]))
+        return
+    repo = Path('/project')
+    work = Path('/build/audio')
+    work.mkdir(exist_ok=True)
+    here = Path(__file__).resolve().parent
+    board_toml = repo / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml'
+    write_board_header(board_toml, work / 'ErhaiPowerBoard.h')
+    drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
+    drivers['compile_driver'](
+        'ErhaiPower',
+        [here / 'ErhaiPower.cpp', here / 'PowerSource.cpp',
+         here / 'protocol/BatteryBattmgr.c', here / 'Sm8750Power/PortEvents.c'],
+        [here, here / 'protocol', work, here / 'Sm8750Power', repo / 'drivers/common/tlmm'],
+        descriptor=here / 'ErhaiPower.json',
+    )
+
+
+if __name__ == '__main__':
+    main()

@@ -32,6 +32,7 @@
 #include "PumpLink.h"
 #include "ErhaiPumpBoard.h"
 #include "PumpRegisters.h"
+#include "Sc8541Probe.h"
 #include "ErhaiUsbss.h"
 #include "UsbssSwitch.h"
 
@@ -40,6 +41,9 @@ extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint6
 // Kernel PSCI cpuidle exit-latency hold (sm8750_pm.c / sm8750_pm.h, matched with NativeUfs.cpp).
 extern "C" int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
 extern "C" void sm8750_cpuidle_latency_release(int handle);
+// Shared i2c5 bus serialization with ErhaiPower (Pack A BQ27Z561 on GPIO 52/53 on piano).
+extern "C" void erhai_power_i2c5_lock(void);
+extern "C" void erhai_power_i2c5_unlock(void);
 
 namespace erhaipump {
 namespace {
@@ -443,48 +447,118 @@ void ErhaiPump::probeBus(Bus &b, const unsigned pins[2], const I2cTiming &t, Pro
 void ErhaiPump::setUp()
 {
     Props probe, primary, secondary, sw, irq;
+    if constexpr (kPumpIsSc8541) {
+        // Piano single-SC8541 path: strictly read-only burst probe on shared i2c5 (GPIO 52/53).
+        // Never touch TLMM GPIO 0 (irq_gpio=0 is secondary backlight SDA), never double-take
+        // GPIO 52/53, and never write WCD939x page-select registers to DIO4485 at 0x42.
+        irq.flag("attached", false);
+        irq.text("status", "none (SC8541 probe-only)");
+        sw.flag("ack", false);
+        sw.text("status", "skipped (not wcd939x-usbss)");
+        sc8541::ProbeResult sc{};
+        erhai_power_i2c5_lock();
+        if (pumps[0].map(kTlmm, kPumpPins[0])) {
+            pumps[0].take(i2cTiming(kStandardModeNs));
+            describe(primary, pumps[0]);
+            sc = sc8541::probeReadOnly([&](uint8_t reg, uint8_t *val) {
+                return pumps[0].read(kPumpAddress, reg, val, 1);
+            });
+            primary.num("errors", pumps[0].errors);
+            primary.num("last", uint64_t(int64_t(pumps[0].last)), 64);
+            pumps[0].close();
+        } else {
+            primary.text("refused", "TLMM page does not map");
+        }
+        erhai_power_i2c5_unlock();
+
+        primary.text("chip", "sc8541");
+        primary.flag("i2c-ack", sc.i2cOk);
+        primary.flag("present", sc.present);
+        primary.num("device-id", sc.deviceId);
+        if (sc.present) {
+            primary.num("ctrl2", sc.ctrl2);
+            primary.flag("switching", sc.switching);
+            primary.flag("bypass", sc.bypass);
+            primary.num("usbovp", sc.usbOvp);
+            primary.flag("usbovp-stock", sc.usbOvpStock);
+            primary.num("adc-ctrl1", sc.adcCtrl1);
+            primary.flag("adc-enabled", sc.adcEnabled);
+        }
+        secondary.text("status", "single pump board");
+        probe.text("chip", "sc8541");
+        probe.text("mode", "read-only-probe");
+        probe.put("primary", primary);
+        probe.put("secondary", secondary);
+        probe.put("switch", sw);
+        probe.put("irq", irq);
+        probe.flag("ready", false);
+        probe.flag("ppsReady", false);
+        probe.publish(this, "PumpProbe");
+        ready = false;
+        usable = false;
+        status = {};
+        IOLog("ErhaiPump: SC8541 read-only probe %s (addr 0x%02x, id 0x%02x, ctrl2 0x%02x, usbovp 0x%02x)\n",
+              sc.present ? "present" : "absent", unsigned(kPumpAddress), unsigned(sc.deviceId),
+              unsigned(sc.ctrl2), unsigned(sc.usbOvp));
+        return;
+    }
+
     const I2cTiming fast = i2cTiming(kFastModeNs);
     probeBus(pumps[0], kPumpPins[0], fast, primary);
-    probeBus(pumps[1], kPumpPins[1], fast, secondary);
+    if constexpr (kHasDualPump) {
+        probeBus(pumps[1], kPumpPins[1], fast, secondary);
+    } else {
+        secondary.text("status", "single pump board");
+    }
     // i2c3 has no clock-frequency in the device tree: the Linux GENI driver runs it at 100 kHz.
-    probeBus(usbss, kUsbssPins, i2cTiming(kStandardModeNs), sw);
+    if constexpr (kHasWcd939xUsbss) {
+        probeBus(usbss, kUsbssPins, i2cTiming(kStandardModeNs), sw);
+    } else {
+        sw.text("status", "not wcd939x-usbss");
+    }
 
     // The interrupt line: sm8750-erhai.dts pps_cp_irq_default (function gpio, bias-pull-up, drive-strength 2, input).
-    if (irqGpio.open(kTlmm, kIrqGpio)) {
-        irqGpio.snapshot();
-        irq.num("gpio", kIrqGpio);
-        irq.num("ctl-found", irqGpio.ctl);
-        if (irqGpio.island()) irq.text("refused", "pin owned by the island TLMM (eGPIO)");
-        else {
-            irqGpio.write(0, (irqGpio.ctl & ~kCtlConfig) | kCtlPullUp);
-            char why[160] = {};
-            irqAttached = irqPin.open("ErhaiPump", kIrqGpio, reinterpret_cast<uintptr_t>(irqGpio.regs),
-                                      sm8750irq::tlmm::Trigger::falling, why, sizeof why, true);
-            if (irqAttached) __atomic_store_n(&word, &irqPin.s->gen[irqPin.slot], __ATOMIC_RELEASE);
-            else irq.text("why", why);
-        }
-    } else irq.text("refused", "TLMM page does not map");
+    if constexpr (kHasIrq) {
+        if (irqGpio.open(kTlmm, kIrqGpio)) {
+            irqGpio.snapshot();
+            irq.num("gpio", kIrqGpio);
+            irq.num("ctl-found", irqGpio.ctl);
+            if (irqGpio.island()) irq.text("refused", "pin owned by the island TLMM (eGPIO)");
+            else {
+                irqGpio.write(0, (irqGpio.ctl & ~kCtlConfig) | kCtlPullUp);
+                char why[160] = {};
+                irqAttached = irqPin.open("ErhaiPump", kIrqGpio, reinterpret_cast<uintptr_t>(irqGpio.regs),
+                                          sm8750irq::tlmm::Trigger::falling, why, sizeof why, true);
+                if (irqAttached) __atomic_store_n(&word, &irqPin.s->gen[irqPin.slot], __ATOMIC_RELEASE);
+                else irq.text("why", why);
+            }
+        } else irq.text("refused", "TLMM page does not map");
+    } else {
+        irq.text("status", "none (board irq_gpio=0)");
+    }
     irq.flag("attached", irqAttached);
 
     // The switch answers on its page selector. D+/D- found on the pump (a session cut short) go back to the SoC.
-    if (usbss.taken) {
-        uint8_t enable = 0, select = 0;
-        switchPresent = !switchRead(usbss::kSwitchEnable, &enable) && !switchRead(usbss::kSwitchSelect0, &select);
-        if (switchPresent) {
-            const unsigned dnl = (select >> 4) & 3, dpr = (select >> 2) & 3;
-            const bool on = (enable & usbss::kSwitchDpdmOn) == usbss::kSwitchDpdmOn;
-            sw.num("enable", enable);
-            sw.num("select", select);
-            sw.text("dpdm", !on                    ? "switches off"
-                            : dnl == 1 && dpr == 1 ? "soc"
-                            : dnl == 2 && dpr == 2 ? "pump"
-                                                   : "other");
-            if (on && dnl == 2 && dpr == 2) sw.num("returned", uint64_t(int64_t(routeDpdm(false))), 64);
+    if constexpr (kHasWcd939xUsbss) {
+        if (usbss.taken) {
+            uint8_t enable = 0, select = 0;
+            switchPresent = !switchRead(usbss::kSwitchEnable, &enable) && !switchRead(usbss::kSwitchSelect0, &select);
+            if (switchPresent) {
+                const unsigned dnl = (select >> 4) & 3, dpr = (select >> 2) & 3;
+                const bool on = (enable & usbss::kSwitchDpdmOn) == usbss::kSwitchDpdmOn;
+                sw.num("enable", enable);
+                sw.num("select", select);
+                sw.text("dpdm", !on                    ? "switches off"
+                                : dnl == 1 && dpr == 1 ? "soc"
+                                : dnl == 2 && dpr == 2 ? "pump"
+                                                       : "other");
+                if (on && dnl == 2 && dpr == 2) sw.num("returned", uint64_t(int64_t(routeDpdm(false))), 64);
+            }
         }
     }
     sw.flag("ack", switchPresent);
 
-    const bool pumpsMapped = pumps[0].taken && pumps[1].taken;
+    const bool pumpsMapped = pumps[0].taken && (!kHasDualPump || pumps[1].taken);
     if (pumpsMapped) {
         session = new Session(hardware(), kSessionConfig);
         ready = session && session->probe(irqAttached, switchPresent);

@@ -47,4 +47,6 @@ bool ampsProbe();
 int ampsOn(void *);
 int ampsOff(void *);
 bool tdmPins(bool enable);
+void playbackFilterReset();
+void playbackFilter(int16_t *quadFrames, unsigned frames);
 }

@@ -324,6 +324,10 @@ static uint32_t stop_cap(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t) {re
 #define MIC_START_STEPS \
     {CMD("start mic device", start_mic, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_mic, AR_OP_GRAPH_STOP, ArBasicResult), 0}, \
     {CMD("start capture", start_cap, AR_OP_GRAPH_START, ArBasicResult), UNDO(stop_cap, AR_OP_GRAPH_STOP, ArBasicResult), 0}
+#ifndef ERHAI_AUDIO_MIC_NEED_RX_MCLK
+#define ERHAI_AUDIO_MIC_NEED_RX_MCLK 1u
+#endif
+#if ERHAI_AUDIO_MIC_NEED_RX_MCLK
 /* Both directions of the WCD9390 SoundWire aggregate require their clocks. */
 static uint32_t rx_mclk_on(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
@@ -333,12 +337,15 @@ static uint32_t rx_mclk_off(const ArSeq *s, uint8_t *o, uint32_t c, uint32_t t)
 {
     return ar_prm_clock(o, c, s->prm_port, t, 0x312u, 0);
 }
+#endif
 const ArStep *ar_capture_clock_steps(unsigned *count)
 {
     static const ArStep clocks[] = {
         VA_STEPS,
+#if ERHAI_AUDIO_MIC_NEED_RX_MCLK
         {CMD("RX core TX mclk 19.2 MHz", rx_mclk_on, AR_OP_PRM_REQUEST, ArPrmDone),
          UNDO(rx_mclk_off, AR_OP_PRM_RELEASE, ArPrmDone), 1},
+#endif
     };
     *count = sizeof clocks / sizeof clocks[0];
     return clocks;

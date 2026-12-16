@@ -263,7 +263,10 @@ struct Cell {
     // It runs from plug-in, is not checked while full and restarts at each
     // recharge. True once, when it runs out; charging then stays off until
     // the cable is removed.
-    static constexpr unsigned capacityMah = 12140;
+#ifndef ERHAI_POWER_CAPACITY_MAH
+#define ERHAI_POWER_CAPACITY_MAH 12140u
+#endif
+    static constexpr unsigned capacityMah = ERHAI_POWER_CAPACITY_MAH;
     static constexpr uint64_t maxChargeMs = uint64_t(capacityMah / 250 * 3600) * 1000;
 
     bool chargeTime(uint64_t now) {

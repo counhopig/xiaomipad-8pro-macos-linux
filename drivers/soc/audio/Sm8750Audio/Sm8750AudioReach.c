@@ -135,10 +135,30 @@ static uint32_t graph_open(uint8_t *out, uint32_t capacity, uint32_t port, uint3
     return finish(&w);
 }
 
+#ifndef ERHAI_AUDIO_TDM_SYNC_MODE
+#define ERHAI_AUDIO_TDM_SYNC_MODE 0u
+#endif
+#ifndef ERHAI_AUDIO_TDM_DATA_DELAY
+#define ERHAI_AUDIO_TDM_DATA_DELAY 0u
+#endif
+#ifndef ERHAI_AUDIO_TDM_EXTRA_CFG
+#define ERHAI_AUDIO_TDM_EXTRA_CFG 1u
+#endif
+#ifndef ERHAI_AUDIO_USE_SPEAKER_MIX
+#define ERHAI_AUDIO_USE_SPEAKER_MIX 1u
+#endif
+#ifndef ERHAI_AUDIO_MIC_LPAIF
+#define ERHAI_AUDIO_MIC_LPAIF LPAIF_RXTX
+#endif
+#ifndef ERHAI_AUDIO_MIC_CODEC_DMA
+#define ERHAI_AUDIO_MIC_CODEC_DMA CODEC_TX3
+#endif
+
 void ar_sm8750_tdm(ArTdm *t)
 {
     t->lpaif_type = LPAIF; t->intf_idx = 1; t->sync_src = 1; t->data_out_enable = 1; t->slot_mask = (1u << ERHAI_AUDIO_TDM_SLOTS) - 1;
-    t->slots = ERHAI_AUDIO_TDM_SLOTS; t->slot_width = ERHAI_AUDIO_SLOT_WIDTH; t->sync_mode = 0; t->invert_sync = 0; t->data_delay = 0;
+    t->slots = ERHAI_AUDIO_TDM_SLOTS; t->slot_width = ERHAI_AUDIO_SLOT_WIDTH;
+    t->sync_mode = ERHAI_AUDIO_TDM_SYNC_MODE; t->invert_sync = 0; t->data_delay = ERHAI_AUDIO_TDM_DATA_DELAY;
 }
 
 unsigned ar_channel_map(unsigned channels, uint8_t map[8])
@@ -255,11 +275,15 @@ uint32_t ar_config_speaker_mfc(uint8_t *out, uint32_t capacity, uint32_t port, u
     W w;
     begin(&w, out, capacity, port, AR_APM_IID, token, AR_OP_SET_CFG);
     const uint32_t cmd = cmd_payload_start(&w);
+#if ERHAI_AUDIO_USE_SPEAKER_MIX
     mfc_output(&w, AR_IID_SPK_MFC, f, 0);
     const uint32_t mixing = param_begin(&w, AR_IID_SPK_MFC, 0x0800101fu);
     for (unsigned i = 0; i < sizeof(erhai_speaker_mix) / sizeof(*erhai_speaker_mix); ++i)
         put32(&w, erhai_speaker_mix[i]);
     param_end(&w, mixing);
+#else
+    mfc_output(&w, AR_IID_SPK_MFC, f, 1);
+#endif
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -277,12 +301,14 @@ uint32_t ar_config_speaker_tdm(uint8_t *out, uint32_t capacity, uint32_t port, u
     param_end(&w, at);
     hw_ep_mf(&w, AR_IID_SPK_TDM, f);
     frame_size_factor(&w, AR_IID_SPK_TDM);
+#if ERHAI_AUDIO_TDM_EXTRA_CFG
     const uint32_t clock = param_begin(&w, AR_IID_SPK_TDM, 0x0800113cu);
     for (unsigned i = 0; i < 4; ++i) put32(&w, 0);
     param_end(&w, clock);
     const uint32_t lane = param_begin(&w, AR_IID_SPK_TDM, 0x0800106au);
     put32(&w, 2);
     param_end_aligned(&w, lane, 4);
+#endif
     cmd_payload_end(&w, cmd);
     return finish(&w);
 }
@@ -296,7 +322,7 @@ uint32_t ar_config_mic_device(uint8_t *out, uint32_t capacity, uint32_t port, ui
     hw_ep_mf(&w, AR_IID_MIC_DMA, f);
     frame_size_factor(&w, AR_IID_MIC_DMA);
     uint32_t at = param_begin(&w, AR_IID_MIC_DMA, PARAM_CODEC_DMA_INTF);
-    put32(&w, LPAIF_RXTX); put32(&w, CODEC_TX3); put32(&w, channel_mask);
+    put32(&w, ERHAI_AUDIO_MIC_LPAIF); put32(&w, ERHAI_AUDIO_MIC_CODEC_DMA); put32(&w, channel_mask);
     param_end(&w, at);
     at = param_begin(&w, AR_IID_MIC_DMA, PARAM_HW_EP_POWER_MODE);
     put32(&w, 0);

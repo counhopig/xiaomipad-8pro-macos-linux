@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Adapted from UniXNU-xiaomipad8pro Sm8750Battery.cpp, commit 3365412e.
 // Copyright (c) 2026 Leo Zhang. The OPLUS fields report the complete pack.
+#include "ErhaiPowerBoard.h"
 #include "PowerSource.h"
 #include "PowerSourceMap.h"
 #include <libkern/c++/OSArray.h>
@@ -157,8 +158,14 @@ public:
         setIsCharging(charging);
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
-        OSString *device = OSString::withCString("oplus-battmgr");
-        OSString *manufacturer = OSString::withCString("OnePlus");
+#ifndef ERHAI_POWER_DEVICE_NAME
+#define ERHAI_POWER_DEVICE_NAME "oplus-battmgr"
+#endif
+#ifndef ERHAI_POWER_MANUFACTURER
+#define ERHAI_POWER_MANUFACTURER "OnePlus"
+#endif
+        OSString *device = OSString::withCString(ERHAI_POWER_DEVICE_NAME);
+        OSString *manufacturer = OSString::withCString(ERHAI_POWER_MANUFACTURER);
         property("DeviceName", device); property("Manufacturer", manufacturer);
         if (packSerial) property("Serial", packSerial);
         OSSafeReleaseNULL(device); OSSafeReleaseNULL(manufacturer);

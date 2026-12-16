@@ -210,4 +210,6 @@ int ampsOn(void *) {
 failure:
     ampsOff(nullptr); return -1;
 }
+void playbackFilterReset() {}
+void playbackFilter(int16_t *, unsigned) {}
 }
