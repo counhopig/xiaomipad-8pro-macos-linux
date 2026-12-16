@@ -26,8 +26,10 @@ def build(work):
 
     core_o = work / 'diag-DiagCore.o'
     app_o = work / 'diag-DiagApp.o'
+    keys_o = work / 'diag-KeyboardTest.o'
     cli_o = work / 'diag-cli.o'
-    for src_name, obj in (('DiagCore.m', core_o), ('DiagApp.m', app_o), ('cli.m', cli_o)):
+    for src_name, obj in (('DiagCore.m', core_o), ('DiagApp.m', app_o),
+                          ('KeyboardTest.m', keys_o), ('cli.m', cli_o)):
         subprocess.run([cc, *flags, '-c', str(source / src_name), '-o', str(obj)], check=True)
 
     root = work / 'install'
@@ -75,7 +77,7 @@ def build(work):
 
     subprocess.run([
         ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
-        '-syslibroot', sdk, '-o', str(app_bin), str(core_o), str(app_o),
+        '-syslibroot', sdk, '-o', str(app_bin), str(core_o), str(app_o), str(keys_o),
         '-framework', 'AppKit', '-framework', 'QuartzCore', '-framework', 'CoreBluetooth',
         *common_frameworks,
     ], check=True)

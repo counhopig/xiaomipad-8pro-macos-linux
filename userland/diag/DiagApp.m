@@ -3,6 +3,7 @@
 #import <AppKit/AppKit.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #import "DiagCore.h"
+#import "KeyboardTest.h"
 
 #pragma mark - Interactive Touch Canvas View
 
@@ -246,8 +247,6 @@
     // Interactive widgets reused per category
     TouchCanvasView *_touchCanvas;
     NSTextField *_touchHud;
-    NSTextField *_keyHud;
-    NSTextView *_keyLog;
     NSProgressIndicator *_micMeter;
     NSTextField *_micLabel;
     NSTextView *_actionLog;
@@ -264,7 +263,6 @@
     NSArray<DiagItem *> *_items;
     NSInteger _selectedIndex;
     NSTimer *_refreshTimer;
-    id _keyMonitor;
 }
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
@@ -299,7 +297,6 @@
 
     [self buildMenu];
     [self buildWindow];
-    [self installKeyMonitor];
     [self refreshSnapshots];
     [self rebuildInteractivePanel];
 
@@ -319,7 +316,6 @@
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
     [_audio stopMicMonitor];
-    if (_keyMonitor) [NSEvent removeMonitor:_keyMonitor];
 }
 
 - (void)buildMenu {
@@ -452,13 +448,6 @@
         if (s) s->_touchHud.stringValue = t;
     };
 
-    _keyHud = [NSTextField labelWithString:@"按下键盘盖任意按键，或按下平板实体音量+/音量-键观察实时键值..."];
-    _keyHud.font = [NSFont systemFontOfSize:14 weight:NSFontWeightMedium];
-
-    _keyLog = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 700, 220)];
-    _keyLog.editable = NO;
-    _keyLog.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightRegular];
-
     _micMeter = [[NSProgressIndicator alloc] initWithFrame:NSMakeRect(0, 0, 480, 18)];
     _micMeter.indeterminate = NO;
     _micMeter.minValue = 0.0;
@@ -473,44 +462,6 @@
 
     [_sidebar selectRowIndexes:[NSIndexSet indexSetWithIndex:0] byExtendingSelection:NO];
     [_window makeKeyAndOrderFront:nil];
-}
-
-- (void)installKeyMonitor {
-    __weak typeof(self) weakSelf = self;
-    _keyMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:(NSEventMaskKeyDown | NSEventMaskFlagsChanged | NSEventMaskSystemDefined)
-                                                        handler:^NSEvent *(NSEvent *event) {
-        __strong typeof(weakSelf) s = weakSelf;
-        if (!s) return event;
-        NSString *line = nil;
-        if (event.type == NSEventTypeKeyDown) {
-            NSString *chars = event.charactersIgnoringModifiers ?: @"";
-            line = [NSString stringWithFormat:@"[KEY DOWN] keyCode=%u (0x%02x) chars='%@' mods=0x%lx",
-                    event.keyCode, event.keyCode, chars, (unsigned long)event.modifierFlags];
-        } else if (event.type == NSEventTypeFlagsChanged) {
-            line = [NSString stringWithFormat:@"[MODIFIER] keyCode=%u mods=0x%lx",
-                    event.keyCode, (unsigned long)event.modifierFlags];
-        } else if (event.type == NSEventTypeSystemDefined && event.subtype == 8) {
-            int data1 = (int)event.data1;
-            int keyCode = (data1 & 0xFFFF0000) >> 16;
-            int keyFlags = (data1 & 0x0000FFFF);
-            int keyState = (keyFlags & 0xFF00) >> 8;
-            if (keyState == 0x0A) {
-                const char *mediaName = "Media";
-                if (keyCode == 0) mediaName = "Volume Up (音量+)";
-                else if (keyCode == 1) mediaName = "Volume Down (音量-)";
-                else if (keyCode == 2) mediaName = "Brightness Up (亮度+)";
-                else if (keyCode == 3) mediaName = "Brightness Down (亮度-)";
-                else if (keyCode == 7) mediaName = "Mute (静音)";
-                line = [NSString stringWithFormat:@"[HW/MEDIA KEY] %s (code=%d)", mediaName, keyCode];
-            }
-        }
-        if (line) {
-            s->_keyHud.stringValue = line;
-            NSString *prev = s->_keyLog.string ?: @"";
-            s->_keyLog.string = [NSString stringWithFormat:@"%@\n%@", line, prev];
-        }
-        return event;
-    }];
 }
 
 - (void)appendActionLog:(NSString *)msg {
@@ -589,16 +540,15 @@
     }
 
     if ([cur.key isEqualToString:@"keyboard"]) {
-        _keyHud.frame = NSMakeRect(0, h - 32, w, 26);
-        _keyHud.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
-        [_interactiveHost addSubview:_keyHud];
-        NSScrollView *ks = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, w, h - 42)];
-        ks.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-        ks.hasVerticalScroller = YES;
-        ks.borderType = NSBezelBorder;
-        _keyLog.frame = ks.bounds;
-        ks.documentView = _keyLog;
-        [_interactiveHost addSubview:ks];
+        NSTextField *hint = [NSTextField wrappingLabelWithString:
+                             @"请按键盘盖上的按键，或测试音量和亮度键。这里只显示最近一次键码，离开此页即清空。"];
+        hint.frame = NSMakeRect(0, h - 60, w, 54);
+        hint.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+        hint.textColor = [NSColor secondaryLabelColor];
+        [_interactiveHost addSubview:hint];
+        DiagKeyDisplay *key = [[DiagKeyDisplay alloc] initWithFrame:NSMakeRect(0, h - 96, w, 30)];
+        key.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+        [_interactiveHost addSubview:key];
         return;
     }
 
