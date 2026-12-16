@@ -651,6 +651,69 @@ static void testTapTravel()
   }
 }
 
+static void testTapHandoff()
+{
+  // One finger moves, a second joins, then the first lifts and the second moves.
+  // The pointer rebases twice but the tap budget covers the whole touch.
+  for (uint32_t session : {0u, 1u}) {
+    Pointer p({.mt = true});
+    for (uint16_t dx : {100, 75, 0}) {
+      uint8_t out[2][kPointerBytes];
+      CoverMtOut o;
+      const uint64_t t = 100 + 300 * p.gestures();
+      const uint16_t x = 1200 + dx;
+      auto send = [&](const TouchReport &r, unsigned dt) { return p.touch(r.data(), t + dt, out, &o, session); };
+      CHECK(!send(contacts(0, 1, {{3, 1200, 800}}), 0));
+      CHECK(send(contacts(0, 1, {{3, x, 800}}), 16) == unsigned(dx != 0));
+      CHECK(!send(contacts(0, 2, {{3, x, 800}, {8, 1700, 800}}), 32));
+      CHECK(!send(contacts(0, 1, {{8, 1700, 800}}), 48));
+      if (session) expectEndSequence(o, 3, 0);
+      CHECK(send(contacts(0, 1, {{8, uint16_t(1700 + dx), 800}}), 64) == unsigned(dx && !session));
+      const unsigned n = send(kLift, 75);
+      Gesture g;
+      CHECK(p.takeGesture(&g) && g.travel == 2u * dx && !o.frameCount);
+      if (dx == 100) CHECK(!g.tap && !n);
+      else CHECK(g.tap == 2 && n == 2 && out[0][0] == 2 && !out[1][0]);
+    }
+  }
+}
+
+static void testScrollAfterClick()
+{
+  // A physical click ends at 95 ms. The plain pointer settles until 145 ms,
+  // but a negotiated trackpad receives all four subsequent two-finger reports.
+  for (bool stagger : {false, true}) {
+    Pointer p({.mt = true});
+    uint8_t out[2][kPointerBytes];
+    CoverMtOut o;
+    auto send = [&](const TouchReport &r, unsigned t) { return p.touch(r.data(), t, out, &o, 1); };
+    const auto pressed = contacts(1, 1, {{3, 1200, 800}});
+    CHECK(send(pressed, 30) == 1 && out[0][0] == 1);
+    CHECK(send(kLift, 95) == 1 && !out[0][0]);
+    for (unsigned i = 0; i < 4; ++i) {
+      const uint16_t y = 800 + 50 * i;
+      CHECK(!send(contacts(0, 2, {{3, 1200, y}, {8, 1700, y}}), 100 + 16 * i));
+      CHECK(o.claimed && o.frameCount == 1 && !o.frames[0].button);
+    }
+    if (stagger) {
+      CHECK(!send(contacts(0, 1, {{3, 1200, 950}}), 161));
+      expectEndSequence(o, 3, 0);
+    }
+    CHECK(!send(kLift, 175) && !p.taps());
+    if (stagger) CHECK(!o.frameCount);
+    else expectEndSequence(o, 3, 0);
+    CHECK(!send(contacts(0, 2, {{3, 1200, 800}, {8, 1700, 800}}), 300));
+    CHECK(!send(kLift, 360) && p.taps() == 1);
+    expectEndSequence(o, 4, 1);
+
+    CHECK(send(pressed, 400) == 1 && out[0][0] == 1);
+    CHECK(send(kLift, 465) == 1 && !out[0][0]);
+    CHECK(!send(contacts(0, 1, {{3, 1200, 800}}), 470));
+    CHECK(!send(contacts(0, 1, {{3, 1300, 800}}), 500));
+    CHECK(send(contacts(0, 1, {{3, 1310, 800}}), 515) == 1 && out[0][1] == 10);
+  }
+}
+
 int main()
 {
   testCoverDescriptor();
@@ -658,6 +721,8 @@ int main()
   testCoverPinch();
   testQuickScroll();
   testTapTravel();
+  testTapHandoff();
+  testScrollAfterClick();
   testFeatureNegotiation();
   testSessionHandover();
   testMissingReceiver();

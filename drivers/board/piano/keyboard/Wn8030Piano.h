@@ -749,17 +749,17 @@ class CoverMt {
 //     follows the fingers: fingers up = wheel up), `scrollInvert` flips both axes. The axis locks once 1.2 mm of travel shows one
 //     dominant (twice the other), as Mac trackpads scroll straight; a diagonal start stays free. No inertia.
 //   - the press (button 1): the left button, or the right one when it starts with two fingers down (kept until the press ends);
-//     the second button is the right one; for `pressSettleMs` after the press changes the fingers move nothing (a clickpad's press
+//     the second button is the right one; for `pressSettleMs` after the press changes plain pointer motion stops (a clickpad's press
 //     moves the contact). Two fingers more than `secondaryMm` apart press the left button (a finger resting elsewhere, not a
 //     two-finger click).
 //   - a resting thumb (`restingThumb`, 2026-11-12): a contact in the pad's bottom fifth (Y past `kRestY`, the edge nearest the
 //     user) while another contact is above it is not counted at all: it neither makes a press a right click, nor turns one
 //     finger's motion into scrolling, nor moves the fingers' mean. In attend4 9 of 31 presses had two fingers down, all without
 //     motion and several with one at Y 1800-1914: right clicks where left clicks were meant.
-//   - taps (`tap`): a touch of at most `tapMs` (220; 180 before 2026-11-12), `tapTravel` X counts of travel (150, ~4.4 mm; 85
-//     before) and no press is a click: one finger left, two right, three middle. A tap the `tapVeto` hook refuses (the kext's:
-//     a finger on the touch screen meanwhile, PianoTouchClient.h) sends nothing: attend1's three cover taps (33-56 ms) each came
-//     inside a screen tap, 11-16 ms before the screen's own click (two clicks for one).
+//   - taps (`tap`): within `tapMs` (220) and `tapTravel` (150 X counts, ~4.4 mm), without a press or scroll. The budget
+//     covers the centroid path and each finger's path. One finger clicks left, two right, three middle.
+//     The `tapVeto` hook (PianoTouchClient.h) drops taps during a screen touch. All three cover taps in attend1 (33-56 ms)
+//     came inside a screen tap, 11-16 ms before the screen's own click (two clicks for one).
 //   - typing (`typingMs`): a touch that starts within that time after a key went down is ignored (no motion, scroll, tap or
 //     gesture; the press still works), as libinput's disable-while-typing.
 //   - gestures (`gestures`): three fingers moving 9 mm, mostly along one axis, once per three-finger touch: up = Mission Control,
@@ -771,7 +771,7 @@ class CoverMt {
 //     finger plus unclaimed taps and presses keep this device, and a finger left over from a claimed gesture moves nothing until
 //     every finger is up (it would jump). A button the plain device holds when a claim starts is released on it once (the frames
 //     carry the press from there), and a claimed tap whose gesture an earlier lift already ended is the plain device's tap (never
-//     lost, never doubled). mt=0 is byte-identical legacy behavior.
+//     lost, never doubled). mt=0 keeps all gestures on the plain path.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb lies
@@ -815,7 +815,7 @@ inline uint8_t swipeUsage(Swipe s)
 }
 // One touch from the first finger down to the last one up, for the log.
 struct Gesture {
-  uint32_t ms, travel, moves, scrolls;   // duration; longest finger path in X counts; pointer reports that moved, that scrolled
+  uint32_t ms, travel, moves, scrolls;   // duration, longest finger or centroid path in X counts, motion and scroll reports
   int32_t x0, y0, x1, y1;                // where it started and ended (touchpad counts; the fingers' mean)
   uint8_t most, tap;                     // most fingers at once; the tap's button (1 left, 2 right, 4 middle; 0 none)
   bool pressed, typing;                  // the pad was pressed; ignored as typing
@@ -898,7 +898,7 @@ class Pointer {
         const Contact &prev = contacts_[i];
         if (prev.id != id) continue;
         const int32_t dx = xs[f] - prev.x, dy = ys[f] - prev.y;
-        next[fingers].travel = prev.travel + kYDen * (dx < 0 ? -dx : dx) + kYNum * (dy < 0 ? -dy : dy);
+        next[fingers].travel = prev.travel + scaledDistance(dx, dy);
         ++continued;
         break;
       }
@@ -920,7 +920,7 @@ class Pointer {
       }
       touching_ = true;
       downMs_ = ms;
-      maxTravel_ = 0;
+      maxFingerTravel_ = centroidTravel_ = 0;
       most_ = 0;
       pressed_ = pressing_ || second_;
       tapDisqualified_ = restoredThumb;
@@ -981,7 +981,10 @@ class Pointer {
       swipeY0_ = y;
     } else if (fingers) {
       const int32_t dx = x - x_, dy = y - y_;
-      if (!ignored_ && ms >= settleUntil_) {
+      // Keep the continuous motion on both sides of a handoff, excluding the shift when fingers change.
+      centroidTravel_ += scaledDistance(dx, dy);
+      // A newly claimed pair has already sent motion to the host during plain pointer settling.
+      if (!ignored_ && (ms >= settleUntil_ || (frameClaim_ && fingers == 2))) {
         if (threeSwipe) swipe(x, y);   // recognised either way; with gestures on three fingers do nothing else
         if (threeSwipe && cfg_.gestures) {
         } else if (fingers == 1) {
@@ -1009,7 +1012,7 @@ class Pointer {
     fingers_ = uint8_t(fingers);
     for (unsigned f = 0; f < fingers; ++f) {
       contacts_[f] = next[f];
-      if (next[f].travel > maxTravel_) maxTravel_ = next[f].travel;
+      if (next[f].travel > maxFingerTravel_) maxFingerTravel_ = next[f].travel;
     }
     restCount_ = uint8_t(restCount);
     for (unsigned f = 0; f < restCount; ++f) restingIds_[f] = resting[f];
@@ -1094,10 +1097,15 @@ class Pointer {
   uint32_t swipes() const { return swipes_; }
 
  private:
+  static uint32_t scaledDistance(int32_t dx, int32_t dy)
+  {
+    return kYDen * (dx < 0 ? -dx : dx) + kYNum * (dy < 0 ? -dy : dy);
+  }
   uint8_t finishTouch(uint64_t ms, bool buttonsDown)
   {
     const uint64_t duration = ms - downMs_;
-    g_.travel = (uint64_t(maxTravel_) + kYDen / 2) / kYDen;
+    const uint32_t travel = maxFingerTravel_ > centroidTravel_ ? maxFingerTravel_ : centroidTravel_;
+    g_.travel = (uint64_t(travel) + kYDen / 2) / kYDen;
     bool tapped = cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ && !g_.scrolls &&
                   duration <= cfg_.tapMs && g_.travel <= cfg_.tapTravel;
     if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
@@ -1173,7 +1181,7 @@ class Pointer {
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;
   bool frameClaim_ = false, claimedTouch_ = false;   // this frame's MT claim; the touch has been claimed at all
   int32_t x_ = 0, y_ = 0, moveX_ = 0, moveY_ = 0, scrollX_ = 0, scrollY_ = 0, swipeX0_ = 0, swipeY0_ = 0;
-  uint32_t maxTravel_ = 0, lockX_ = 0, lockY_ = 0;
+  uint32_t maxFingerTravel_ = 0, centroidTravel_ = 0, lockX_ = 0, lockY_ = 0;
   uint64_t downMs_ = 0, lastKeyMs_ = 0, settleUntil_ = 0;
   uint32_t taps_ = 0, gestures_ = 0, continuations_ = 0, swipes_ = 0, vetoes_ = 0;
   Swipe pendingSwipe_ = Swipe::none;
