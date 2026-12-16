@@ -8,7 +8,28 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "Options.h"
 #include "Recording.h"
+
+static void options(void) {
+    DiagOptions parsed;
+    assert(diagParseOptions(1, (const char *[]){"hardware-diag"}, &parsed));
+    assert(!parsed.json && !parsed.bench && !parsed.help);
+    assert(diagParseOptions(2, (const char *[]){"hardware-diag", "--json"}, &parsed));
+    assert(parsed.json && !parsed.bench && !parsed.help);
+    assert(diagParseOptions(2, (const char *[]){"hardware-diag", "--bench"}, &parsed));
+    assert(!parsed.json && parsed.bench && !parsed.help);
+    assert(diagParseOptions(3, (const char *[]){"hardware-diag", "--json", "--bench"}, &parsed));
+    assert(parsed.json && parsed.bench && !parsed.help);
+    assert(diagParseOptions(3, (const char *[]){"hardware-diag", "--bench", "--json"}, &parsed));
+    assert(parsed.json && parsed.bench && !parsed.help);
+    assert(diagParseOptions(3, (const char *[]){"hardware-diag", "--bench", "-h"}, &parsed) && parsed.help);
+    assert(diagParseOptions(3, (const char *[]){"hardware-diag", "--help", "--bench"}, &parsed) && parsed.help);
+    assert(!diagParseOptions(3, (const char *[]){"hardware-diag", "--bad", "--bench"}, &parsed));
+    assert(!diagParseOptions(3, (const char *[]){"hardware-diag", "--bench", "--bad"}, &parsed));
+    assert(!diagParseOptions(3, (const char *[]){"hardware-diag", "--bad", "--help"}, &parsed));
+    assert(!diagParseOptions(3, (const char *[]){"hardware-diag", "--help", "--bad"}, &parsed));
+}
 
 static void recording(void) {
     DiagRecording record = {0};
@@ -74,6 +95,7 @@ static void *benchmark(void *arg) {
 }
 
 int main(void) {
+    options();
     recording();
     char bad[] = "no-directory/bench-XXXXXX";
     double w, r;
@@ -88,5 +110,5 @@ int main(void) {
     assert(pthread_create(&second, NULL, benchmark, b) == 0);
     assert(pthread_join(first, NULL) == 0 && pthread_join(second, NULL) == 0);
     assert(strcmp(a, b) != 0);
-    puts("PASS: recording ownership, frame limits, partial/cancelled input, I/O failures and concurrent benchmarks");
+    puts("PASS: CLI options, recording ownership, frame limits, partial/cancelled input, I/O failures and concurrent benchmarks");
 }

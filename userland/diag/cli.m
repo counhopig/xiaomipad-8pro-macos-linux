@@ -2,24 +2,20 @@
 // CLI hardware & sensor diagnostics tool (hardware-diag).
 #import "DiagCore.h"
 #include <stdio.h>
-#include <string.h>
+#include "Options.h"
 
 int main(int argc, const char *argv[]) {
+    DiagOptions options;
+    bool valid = diagParseOptions(argc, argv, &options);
+    if (!valid || options.help) {
+        fputs("Usage: hardware-diag [--json] [--bench]\n", valid ? stdout : stderr);
+        return valid ? 0 : 2;
+    }
     @autoreleasepool {
-        BOOL jsonMode = NO;
-        BOOL runBench = NO;
-        for (int i = 1; i < argc; ++i) {
-            if (strcmp(argv[i], "--json") == 0) jsonMode = YES;
-            else if (strcmp(argv[i], "--bench") == 0) runBench = YES;
-            else if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-                printf("Usage: hardware-diag [--json] [--bench]\n");
-                return 0;
-            }
-        }
         NSArray<DiagItem *> *items = [DiagCore collectAllSnapshots];
-        if (jsonMode) {
+        if (options.json) {
             NSMutableDictionary *rep = [[DiagCore formatJsonReport:items] mutableCopy];
-            if (runBench) {
+            if (options.bench) {
                 rep[@"metal_test"] = [DiagCore runMetalSelfTest];
                 rep[@"storage_bench"] = [DiagCore runStorageBenchmark];
             }
@@ -31,7 +27,7 @@ int main(int argc, const char *argv[]) {
         } else {
             NSString *txt = [DiagCore formatTextReport:items];
             fputs(txt.UTF8String, stdout);
-            if (runBench) {
+            if (options.bench) {
                 printf("== Metal Self-Test ==\n  %s\n", [DiagCore runMetalSelfTest].UTF8String);
                 printf("== UFS Storage Benchmark ==\n  %s\n", [DiagCore runStorageBenchmark].UTF8String);
             }
