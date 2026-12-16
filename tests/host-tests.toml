@@ -2055,3 +2055,11 @@ HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --t
   tests/metal/test_host_tile_store_bounds.rs -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "hardware-diag"
+paths = ["userland/diag/", "tests/diag/"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -Iuserland/diag tests/diag/test_diagnostics.c -o "$OUT/t"
+(cd "$OUT" && ./t)
+'''

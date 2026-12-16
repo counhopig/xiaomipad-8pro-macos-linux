@@ -1,0 +1,1049 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Hardware & Sensor Diagnostics probes and audio/GPU/storage self-tests.
+#import "DiagCore.h"
+#include "Recording.h"
+#include "StorageBenchmark.h"
+#import <AudioToolbox/AudioToolbox.h>
+#import <AVFoundation/AVFoundation.h>
+#import <CoreAudio/CoreAudio.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreWLAN/CoreWLAN.h>
+#import <IOBluetooth/IOBluetooth.h>
+#import <IOKit/IOKitLib.h>
+#import <Metal/Metal.h>
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <ifaddrs.h>
+#include <math.h>
+#include <net/if.h>
+#include <sys/statvfs.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+
+@implementation DiagItem
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _key = @"";
+        _title = @"";
+        _summary = @"";
+        _details = @"";
+        _status = DiagStatusUnavailable;
+        _metrics = @{};
+    }
+    return self;
+}
+@end
+
+#pragma mark - IORegistry Helpers
+
+static io_service_t findService(const char *className) {
+    CFMutableDictionaryRef match = IOServiceMatching(className);
+    if (!match) return IO_OBJECT_NULL;
+    return IOServiceGetMatchingService(kIOMainPortDefault, match);
+}
+
+static NSDictionary *copyServiceProps(io_service_t svc) {
+    if (svc == IO_OBJECT_NULL) return @{};
+    CFMutableDictionaryRef dict = NULL;
+    kern_return_t kr = IORegistryEntryCreateCFProperties(svc, &dict, kCFAllocatorDefault, 0);
+    if (kr != KERN_SUCCESS || !dict) return @{};
+    NSDictionary *result = CFBridgingRelease(dict);
+    return [result isKindOfClass:[NSDictionary class]] ? result : @{};
+}
+
+static NSString *propStr(NSDictionary *d, NSString *k) {
+    id v = d[k];
+    if (!v) return nil;
+    if ([v isKindOfClass:[NSString class]]) return (NSString *)v;
+    if ([v isKindOfClass:[NSNumber class]]) return [(NSNumber *)v stringValue];
+    if ([v isKindOfClass:[NSData class]]) {
+        NSData *data = (NSData *)v;
+        const uint8_t *b = (const uint8_t *)data.bytes;
+        NSMutableString *hex = [NSMutableString string];
+        for (NSUInteger i = 0; i < MIN(data.length, (NSUInteger)16); ++i) {
+            [hex appendFormat:@"%s%02x", i ? ":" : "", b[i]];
+        }
+        return hex;
+    }
+    return [v description];
+}
+
+static BOOL propInt64(NSDictionary *d, NSString *k, int64_t *outVal) {
+    id v = d[k];
+    if ([v isKindOfClass:[NSNumber class]]) {
+        if (outVal) *outVal = [(NSNumber *)v longLongValue];
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL propBool(NSDictionary *d, NSString *k, BOOL *outVal) {
+    id v = d[k];
+    if ([v isKindOfClass:[NSNumber class]]) {
+        if (outVal) *outVal = [(NSNumber *)v boolValue];
+        return YES;
+    }
+    return NO;
+}
+
+static void appendKV(NSMutableString *s, NSString *label, NSString * _Nullable val) {
+    if (val && val.length > 0) {
+        [s appendFormat:@"  %-22s: %@\n", label.UTF8String, val];
+    }
+}
+
+static NSString *statusLabel(DiagStatus st) {
+    switch (st) {
+        case DiagStatusOK: return @"PASS";
+        case DiagStatusWarn: return @"WARN";
+        case DiagStatusFail: return @"FAIL";
+        default: return @"N/A";
+    }
+}
+
+#pragma mark - Audio tests
+
+static const double sampleRate = 48000.0;
+
+@interface DiagAudioEngine ()
+- (void)handleMicBuffer:(AudioQueueBufferRef)buffer queue:(AudioQueueRef)queue;
+@end
+
+static void micInputCallback(void *context, AudioQueueRef queue, AudioQueueBufferRef buffer,
+                             const AudioTimeStamp *time, UInt32 count,
+                             const AudioStreamPacketDescription *packets) {
+    (void)time;
+    (void)count;
+    (void)packets;
+    [(__bridge DiagAudioEngine *)context handleMicBuffer:buffer queue:queue];
+}
+
+static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
+    AVAudioFormat *format = [[AVAudioFormat alloc] initStandardFormatWithSampleRate:sampleRate channels:2];
+    AVAudioPCMBuffer *buffer = [[AVAudioPCMBuffer alloc] initWithPCMFormat:format frameCapacity:frames];
+    buffer.frameLength = frames;
+    return buffer;
+}
+
+@implementation DiagAudioEngine {
+    AVAudioEngine *_output;
+    AVAudioPlayerNode *_player;
+    AudioQueueRef _micAQ;
+    NSTimer *_recordTimer;
+    DiagRecording _record;
+    NSMutableData *_recordedPCM;
+}
+
+- (void)dealloc {
+    _onMicLevel = nil;
+    _onStatus = nil;
+    [self stopMicMonitor];
+    [_output stop];
+}
+
+- (void)emitStatus:(NSString *)message {
+    if (_onStatus) _onStatus(message);
+}
+
+- (void)playBuffer:(AVAudioPCMBuffer *)buffer label:(NSString *)label {
+    if (!buffer) {
+        [self emitStatus:@"音频缓冲区分配失败"];
+        return;
+    }
+    _output = [AVAudioEngine new];
+    _player = [AVAudioPlayerNode new];
+    [_output attachNode:_player];
+    [_output connect:_player to:_output.mainMixerNode format:buffer.format];
+    NSError *error = nil;
+    if (![_output startAndReturnError:&error]) {
+        _player = nil;
+        _output = nil;
+        [self emitStatus:[NSString stringWithFormat:@"音频输出失败，%@", error.localizedDescription]];
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    __weak AVAudioPlayerNode *scheduled = _player;
+    [_player scheduleBuffer:buffer completionCallbackType:AVAudioPlayerNodeCompletionDataPlayedBack
+          completionHandler:^(AVAudioPlayerNodeCompletionCallbackType type) {
+        // AVAudioPlayerNode forbids stopping the player inside its completion handler.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            typeof(self) engine = weakSelf;
+            if (!engine || !scheduled || engine->_player != scheduled) return;
+            [engine->_output stop];
+            engine->_player = nil;
+            engine->_output = nil;
+            [engine emitStatus:[label stringByAppendingString:
+                type == AVAudioPlayerNodeCompletionDataPlayedBack ? @"播放完成" : @"播放中断"]];
+        });
+    }];
+    [_player play];
+    [self emitStatus:[@"正在播放" stringByAppendingString:label]];
+}
+
+- (void)playToneChannel:(NSInteger)channel freq:(double)freq duration:(double)seconds {
+    if (_player || _record.limit) {
+        [self emitStatus:@"请等待当前音频测试完成"];
+        return;
+    }
+    AVAudioPCMBuffer *buffer = stereoBuffer((AVAudioFrameCount)(sampleRate * seconds));
+    double phase = 0;
+    for (AVAudioFrameCount i = 0; i < buffer.frameLength; ++i) {
+        double t = (double)i / buffer.frameLength;
+        double f = channel == 2 ? 220.0 + 1380.0 * t : freq;
+        double envelope = fmin(1.0, fmin(t / 0.04, (1.0 - t) / 0.06));
+        float sample = (float)(sin(phase) * 0.28 * envelope);
+        phase += 2.0 * M_PI * f / sampleRate;
+        buffer.floatChannelData[0][i] = channel == 1 ? 0 : sample;
+        buffer.floatChannelData[1][i] = channel == 0 ? 0 : sample;
+    }
+    [self playBuffer:buffer label:channel == 0 ? @"左声道" : channel == 1 ? @"右声道" : @"双声道扫频"];
+}
+
+- (BOOL)isMicRunning {
+    return _micAQ != NULL;
+}
+
+- (void)startMicMonitor {
+    if (_micAQ) return;
+    AudioStreamBasicDescription fmt = {
+        .mSampleRate = sampleRate, .mFormatID = kAudioFormatLinearPCM,
+        .mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked,
+        .mBitsPerChannel = 16, .mChannelsPerFrame = 1, .mBytesPerFrame = 2,
+        .mFramesPerPacket = 1, .mBytesPerPacket = 2
+    };
+    OSStatus os = AudioQueueNewInput(&fmt, micInputCallback, (__bridge void *)self,
+                                     CFRunLoopGetMain(), kCFRunLoopCommonModes, 0, &_micAQ);
+    if (os != noErr || !_micAQ) {
+        _micAQ = NULL;
+        [self emitStatus:[NSString stringWithFormat:@"麦克风打开失败，请检查权限 (OSStatus %d)", (int)os]];
+        return;
+    }
+    for (int i = 0; i < 3 && os == noErr; ++i) {
+        AudioQueueBufferRef buffer = NULL;
+        os = AudioQueueAllocateBuffer(_micAQ, 4800 * sizeof(int16_t), &buffer);
+        if (os == noErr) os = AudioQueueEnqueueBuffer(_micAQ, buffer, 0, NULL);
+    }
+    if (os == noErr) os = AudioQueueStart(_micAQ, NULL);
+    if (os != noErr) {
+        [self stopMicMonitor];
+        [self emitStatus:[NSString stringWithFormat:@"麦克风启动失败 (OSStatus %d)", (int)os]];
+        return;
+    }
+    [self emitStatus:@"麦克风实时电平监测中 (48 kHz 单声道)"];
+}
+
+- (void)stopMicMonitor {
+    [_recordTimer invalidate];
+    _recordTimer = nil;
+    diagEndRecording(&_record);
+    _recordedPCM = nil;
+    if (!_micAQ) return;
+    AudioQueueRef queue = _micAQ;
+    _micAQ = NULL;  // Stop can return pending buffers to the callback.
+    AudioQueueStop(queue, true);
+    OSStatus os = AudioQueueDispose(queue, true);
+    if (_onMicLevel) _onMicLevel(-96, -96, NO);
+    [self emitStatus:os == noErr ? @"麦克风监测已停止" : @"麦克风关闭失败，请退出应用"];
+}
+
+- (void)handleMicBuffer:(AudioQueueBufferRef)buffer queue:(AudioQueueRef)queue {
+    if (queue != _micAQ) return;
+    const int16_t *samples = buffer->mAudioData;
+    size_t n = buffer->mAudioDataByteSize / sizeof(int16_t);
+    size_t bytes = diagRecordBytes(&_record, buffer->mAudioDataByteSize);
+    if (bytes) [_recordedPCM appendBytes:samples length:bytes];
+    if (_onMicLevel && n) {
+        double sumSq = 0, peak = 0;
+        for (size_t i = 0; i < n; ++i) {
+            double value = samples[i] / 32768.0;
+            peak = fmax(peak, fabs(value));
+            sumSq += value * value;
+        }
+        double rms = sqrt(sumSq / n);
+        _onMicLevel(rms ? 20 * log10(rms) : -96, peak ? 20 * log10(peak) : -96, _record.limit != 0);
+    }
+    if (queue == _micAQ && AudioQueueEnqueueBuffer(queue, buffer, 0, NULL) != noErr) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (queue != self->_micAQ) return;
+            [self stopMicMonitor];
+            [self emitStatus:@"麦克风输入缓冲区出错，测试已停止"];
+        });
+    }
+}
+
+- (void)finishRecording {
+    NSData *data = _recordedPCM;
+    _recordedPCM = nil;
+    _recordTimer = nil;
+    BOOL partial = _record.captured < _record.limit;
+    if (diagEndRecording(&_record)) [self stopMicMonitor];
+    else if (_onMicLevel) _onMicLevel(-96, -96, NO);
+    if (!data.length) {
+        [self emitStatus:@"未收到麦克风样本，跳过回放"];
+        return;
+    }
+    AVAudioPCMBuffer *buffer = stereoBuffer((AVAudioFrameCount)(data.length / sizeof(int16_t)));
+    const int16_t *samples = data.bytes;
+    for (AVAudioFrameCount i = 0; i < buffer.frameLength; ++i) {
+        buffer.floatChannelData[0][i] = buffer.floatChannelData[1][i] = samples[i] / 32768.0f;
+    }
+    [self playBuffer:buffer label:partial ? @"录音（部分样本）" : @"录音"];
+}
+
+- (void)recordAndPlaybackSeconds:(double)seconds {
+    if (_player || !diagBeginRecording(&_record, (size_t)(sampleRate * seconds), self.isMicRunning)) {
+        [self emitStatus:@"请等待当前音频测试完成"];
+        return;
+    }
+    [self startMicMonitor];
+    if (!_micAQ) {
+        diagEndRecording(&_record);
+        return;
+    }
+    _recordedPCM = [NSMutableData dataWithCapacity:_record.limit * sizeof(int16_t)];
+    // A silent or stalled input must still close when the requested duration ends.
+    __weak typeof(self) weakSelf = self;
+    _recordTimer = [NSTimer timerWithTimeInterval:seconds repeats:NO block:^(NSTimer *timer) {
+        typeof(self) engine = weakSelf;
+        if (engine && timer == engine->_recordTimer) [engine finishRecording];
+    }];
+    [[NSRunLoop mainRunLoop] addTimer:_recordTimer forMode:NSRunLoopCommonModes];
+    [self emitStatus:[NSString stringWithFormat:@"正在录音 %.0f 秒，请对着平板说话", seconds]];
+}
+
+@end
+
+#pragma mark - DiagCore Implementation
+
+@implementation DiagCore
+
++ (NSString *)deviceDisplayName {
+    return @"Xiaomi Pad 8 Pro";
+}
+
++ (DiagItem *)probeSensors {
+    DiagItem *item = [DiagItem new];
+    item.key = @"sensors";
+    item.title = @"传感器 (光线 / 加速度计方向 / 霍尔)";
+    NSMutableString *det = [NSMutableString string];
+    NSMutableDictionary *m = [NSMutableDictionary dictionary];
+
+    io_service_t sns = findService("Sm8750Sensors");
+    NSDictionary *sp = copyServiceProps(sns);
+    if (sns != IO_OBJECT_NULL) IOObjectRelease(sns);
+
+    int64_t lux = -1, seq = 0, level = 0, validSamples = 0;
+    BOOL lightValid = NO;
+    propInt64(sp, @"sm8750-sensors", &level);
+    BOOL hasLux = propInt64(sp, @"sm8750-sensors-lux", &lux);
+    propBool(sp, @"sm8750-sensors-light-valid", &lightValid);
+    lightValid = lightValid && hasLux && lux >= 0;
+    propInt64(sp, @"sm8750-sensors-seq", &seq);
+    propInt64(sp, @"sm8750-sensors-light-valid-samples", &validSamples);
+    NSString *edge = propStr(sp, @"sm8750-sensors-edge") ?: @"unknown";
+    NSString *dsp = propStr(sp, @"sm8750-sensors-dsp");
+    NSString *guard = propStr(sp, @"sm8750-sensors-guard");
+    NSString *pack = propStr(sp, @"sm8750-sensors-pack");
+    NSString *streams = propStr(sp, @"sm8750-sensors-streams");
+
+    [det appendString:@"[Sm8750Sensors (SSC / ALS / Accel)]\n"];
+    if (sp.count > 0) {
+        appendKV(det, @"Level", [NSString stringWithFormat:@"%lld", level]);
+        appendKV(det, @"Ambient Light (Lux)", hasLux ? [NSString stringWithFormat:@"%lld lux (%@)", lux, lightValid ? @"有效" : @"未就绪"] : @"未上报");
+        appendKV(det, @"Light Valid Samples", [NSString stringWithFormat:@"%lld", validSamples]);
+        appendKV(det, @"Orientation Edge", edge);
+        appendKV(det, @"Event Seq", [NSString stringWithFormat:@"%lld", seq]);
+        appendKV(det, @"DSP State", dsp);
+        appendKV(det, @"Guard State", guard);
+        appendKV(det, @"Sensor Pack", pack);
+        appendKV(det, @"Streams", streams);
+        if (lightValid) m[@"lux"] = @(lux);
+        m[@"lightValid"] = @(lightValid);
+        m[@"edge"] = edge;
+        m[@"seq"] = @(seq);
+    } else {
+        [det appendString:@"  Sm8750Sensors IOKit 服务未发现\n"];
+    }
+
+    // Hall sensors from Keyboard + PenCharger
+    io_service_t kbd = findService("PianoKeyboard");
+    NSDictionary *kp = copyServiceProps(kbd);
+    if (kbd != IO_OBJECT_NULL) IOObjectRelease(kbd);
+
+    io_service_t pen = findService("ErhaiPenCharger");
+    NSDictionary *pp = copyServiceProps(pen);
+    if (pen != IO_OBJECT_NULL) IOObjectRelease(pen);
+
+    [det appendString:@"\n[Hall & Magnetic Sensors]\n"];
+    if (kp.count > 0) {
+        appendKV(det, @"Cover Driver", @"PianoKeyboard");
+        appendKV(det, @"Lid Hall GPIO", propStr(kp, @"piano-keyboard-hall"));
+        appendKV(det, @"Keyboard Attached", propStr(kp, @"piano-keyboard-attached"));
+    }
+    if (pp.count > 0) {
+        appendKV(det, @"Pen Charger", @"SC96231（启动时只读探测）");
+        NSDictionary *probe = pp[@"PenChargerProbe"];
+        if ([probe isKindOfClass:NSDictionary.class]) {
+            for (NSString *k in @[@"HallMask", @"KeyboardMask", @"Docked", @"Misplaced", @"PenSOC"])
+                appendKV(det, k, propStr(probe, k));
+        }
+    } else {
+        appendKV(det, @"Pen Charger", @"未发现或只读模式");
+    }
+
+    if (lightValid) {
+        item.status = DiagStatusOK;
+        item.summary = [NSString stringWithFormat:@"光照 %lld lux · 方向 %@ · 样本 #%lld", lux, edge, seq];
+    } else if (sp.count > 0) {
+        item.status = DiagStatusWarn;
+        item.summary = [NSString stringWithFormat:@"暂未收到有效光照值 · 方向 %@", edge];
+    } else {
+        item.status = DiagStatusUnavailable;
+        item.summary = @"Sm8750Sensors 未加载";
+    }
+    item.details = det;
+    item.metrics = m;
+    return item;
+}
+
++ (DiagItem *)probeTouch {
+    DiagItem *item = [DiagItem new];
+    item.key = @"touch";
+    item.title = @"触控屏与手写笔 (NT36532E)";
+    io_service_t svc = findService("PianoTouch");
+    NSDictionary *p = copyServiceProps(svc);
+    if (svc != IO_OBJECT_NULL) IOObjectRelease(svc);
+
+    NSMutableString *det = [NSMutableString string];
+    if (p.count > 0) {
+        int64_t lvl = 0, stg = 0, frames = 0;
+        propInt64(p, @"piano-touch", &lvl);
+        propInt64(p, @"piano-touch-stage", &stg);
+        propInt64(p, @"piano-touch-frames", &frames);
+        appendKV(det, @"Driver Class", @"PianoTouch");
+        appendKV(det, @"Level", [NSString stringWithFormat:@"%lld", lvl]);
+        appendKV(det, @"Stage", [NSString stringWithFormat:@"%lld", stg]);
+        appendKV(det, @"Good Frames", [NSString stringWithFormat:@"%lld", frames]);
+        item.status = DiagStatusOK;
+        item.summary = [NSString stringWithFormat:@"PianoTouch 运行中 · 有效帧 %lld", frames];
+        item.metrics = @{@"driver": @"PianoTouch", @"frames": @(frames)};
+    } else {
+        [det appendString:@"  未发现 PianoTouch IOKit 服务\n"];
+        item.status = DiagStatusFail;
+        item.summary = @"未检测到触控驱动";
+    }
+    item.details = det;
+    return item;
+}
+
++ (DiagItem *)probeKeyboardAndButtons {
+    DiagItem *item = [DiagItem new];
+    item.key = @"keyboard";
+    item.title = @"键盘盖与物理按键 (WN8030 + PON)";
+    NSMutableString *det = [NSMutableString string];
+
+    io_service_t kbd = findService("PianoKeyboard");
+    NSDictionary *kp = copyServiceProps(kbd);
+    if (kbd != IO_OBJECT_NULL) IOObjectRelease(kbd);
+
+    io_service_t btn = findService("ErhaiButtons");
+    NSDictionary *bp = copyServiceProps(btn);
+    if (btn != IO_OBJECT_NULL) IOObjectRelease(btn);
+
+    [det appendString:@"[Keyboard Cover]\n"];
+    int64_t attached = 0;
+    if (kp.count > 0) {
+        propInt64(kp, @"piano-keyboard-attached", &attached);
+        appendKV(det, @"Driver", @"PianoKeyboard");
+        appendKV(det, @"Link State", propStr(kp, @"piano-keyboard-link") ?: @"unknown");
+        appendKV(det, @"Attached", attached ? @"已连接" : @"未吸附");
+        appendKV(det, @"Hall Sensor", propStr(kp, @"piano-keyboard-hall"));
+        appendKV(det, @"Stage", propStr(kp, @"piano-keyboard-stage"));
+        appendKV(det, @"State Changes", propStr(kp, @"piano-keyboard-changes"));
+    } else {
+        [det appendString:@"  未发现键盘盖驱动\n"];
+    }
+
+    [det appendString:@"\n[Physical Buttons]\n"];
+    if (bp.count > 0) {
+        appendKV(det, @"Level", propStr(bp, @"erhai-buttons"));
+        appendKV(det, @"Stage", propStr(bp, @"erhai-buttons-stage"));
+    } else {
+        [det appendString:@"  实体按键驱动未发现\n"];
+    }
+
+    if (kp.count > 0 && bp.count > 0) {
+        item.status = DiagStatusOK;
+        item.summary = [NSString stringWithFormat:@"按键就绪 · 键盘盖%@ (%@)",
+                        attached ? @"已连接" : @"未吸附",
+                        propStr(kp, @"piano-keyboard-link") ?: @"待连接"];
+    } else if (kp.count > 0 || bp.count > 0) {
+        item.status = DiagStatusWarn;
+        item.summary = @"部分输入驱动在线";
+    } else {
+        item.status = DiagStatusUnavailable;
+        item.summary = @"未检测到键盘/按键驱动";
+    }
+    item.details = det;
+    return item;
+}
+
++ (DiagItem *)probeDisplayAndBacklight {
+    DiagItem *item = [DiagItem new];
+    item.key = @"display";
+    item.title = @"显示、DPU 与双背光 (BOE + 2×KTZ8866)";
+    NSMutableString *det = [NSMutableString string];
+
+    CGDirectDisplayID mainDisp = CGMainDisplayID();
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(mainDisp);
+    size_t pw = mode ? CGDisplayModeGetPixelWidth(mode) : CGDisplayPixelsWide(mainDisp);
+    size_t ph = mode ? CGDisplayModeGetPixelHeight(mode) : CGDisplayPixelsHigh(mainDisp);
+    size_t lw = mode ? CGDisplayModeGetWidth(mode) : pw;
+    size_t lh = mode ? CGDisplayModeGetHeight(mode) : ph;
+    double hz = mode ? CGDisplayModeGetRefreshRate(mode) : 0.0;
+    if (mode) CGDisplayModeRelease(mode);
+
+    [det appendString:@"[CoreGraphics Display]\n"];
+    appendKV(det, @"Physical Pixels", [NSString stringWithFormat:@"%zu x %zu", pw, ph]);
+    appendKV(det, @"Logical Points", [NSString stringWithFormat:@"%zu x %zu", lw, lh]);
+    appendKV(det, @"Refresh Rate", hz > 0.1 ? [NSString stringWithFormat:@"%.1f Hz", hz] : @"Panel Native");
+
+    io_service_t dpu = findService("Sm8750Dpu");
+    NSDictionary *dp = copyServiceProps(dpu);
+    if (dpu != IO_OBJECT_NULL) IOObjectRelease(dpu);
+
+    io_service_t bl = findService("ErhaiBacklight");
+    NSDictionary *blp = copyServiceProps(bl);
+    if (bl != IO_OBJECT_NULL) IOObjectRelease(bl);
+
+    [det appendString:@"\n[Sm8750Dpu]\n"];
+    if (dp.count > 0) {
+        for (NSString *k in [[dp allKeys] sortedArrayUsingSelector:@selector(compare:)]) {
+            if ([k hasPrefix:@"sm8750-dpu"] || [k containsString:@"panel"] || [k containsString:@"refresh"] || [k containsString:@"mode"]) {
+                appendKV(det, k, propStr(dp, k));
+            }
+        }
+    } else {
+        [det appendString:@"  Sm8750Dpu 未运行 (可能使用 GOP 帧缓冲)\n"];
+    }
+
+    int64_t c0 = -1, c1 = -1, errs = 0;
+    [det appendString:@"\n[Dual KTZ8866]\n"];
+    if (blp.count > 0) {
+        propInt64(blp, @"erhai-primary-code", &c0);
+        propInt64(blp, @"erhai-secondary-code", &c1);
+        propInt64(blp, @"erhai-backlight-errors", &errs);
+        appendKV(det, @"Primary Code", [NSString stringWithFormat:@"%lld (sinks %@)", c0, propStr(blp, @"erhai-primary-sinks") ?: @"-"]);
+        appendKV(det, @"Secondary Code", [NSString stringWithFormat:@"%lld (sinks %@)", c1, propStr(blp, @"erhai-secondary-sinks") ?: @"-"]);
+        appendKV(det, @"I2C Errors", [NSString stringWithFormat:@"%lld", errs]);
+    } else {
+        [det appendString:@"  背光驱动未发现\n"];
+    }
+
+    item.status = (pw > 0 && c0 >= 0 && c1 >= 0 && errs == 0) ? DiagStatusOK : DiagStatusWarn;
+    item.summary = [NSString stringWithFormat:@"%zux%zu (逻辑 %zux%zu) · 背光 %@", pw, ph, lw, lh,
+                    c0 >= 0 && c1 >= 0 ? [NSString stringWithFormat:@"%lld/%lld", c0, c1] : @"未上报"];
+    item.details = det;
+    item.metrics = @{@"width": @(pw), @"height": @(ph), @"bl0": @(c0), @"bl1": @(c1)};
+    return item;
+}
+
++ (DiagItem *)probeGpuAndVideo {
+    DiagItem *item = [DiagItem new];
+    item.key = @"gpu";
+    item.title = @"GPU 与视频硬解 (Adreno 830 / Iris VPU)";
+    NSMutableString *det = [NSMutableString string];
+
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    [det appendString:@"[Metal Device]\n"];
+    if (dev) {
+        appendKV(det, @"Name", dev.name);
+        appendKV(det, @"Unified Memory", dev.hasUnifiedMemory ? @"Yes" : @"No");
+        appendKV(det, @"Max Working Set", [NSString stringWithFormat:@"%.0f MiB", (double)dev.recommendedMaxWorkingSetSize / (1024.0 * 1024.0)]);
+        appendKV(det, @"Max Buffer Length", [NSString stringWithFormat:@"%.0f MiB", (double)dev.maxBufferLength / (1024.0 * 1024.0)]);
+    } else {
+        [det appendString:@"  MTLCreateSystemDefaultDevice() 返回 nil\n"];
+    }
+
+    io_service_t gpu = findService("Sm8750Gpu");
+    NSDictionary *gp = copyServiceProps(gpu);
+    if (gpu != IO_OBJECT_NULL) IOObjectRelease(gpu);
+
+    io_service_t vid = findService("Sm8750Video");
+    NSDictionary *vp = copyServiceProps(vid);
+    if (vid != IO_OBJECT_NULL) IOObjectRelease(vid);
+
+    [det appendString:@"\n[Kernel Drivers]\n"];
+    appendKV(det, @"Sm8750Gpu", gp.count > 0 ? @"已加载" : @"未发现");
+    appendKV(det, @"Sm8750Video (VPU)", vp.count > 0 ? @"已加载" : @"未发现");
+
+    item.status = (dev != nil && gp.count > 0) ? DiagStatusOK : (dev != nil ? DiagStatusWarn : DiagStatusFail);
+    item.summary = dev ? [NSString stringWithFormat:@"%@ · VPU %@", dev.name, vp.count > 0 ? @"就绪" : @"离线"] : @"Metal 设备不可用";
+    item.details = det;
+    return item;
+}
+
++ (NSString *)runMetalSelfTest {
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return @"FAIL: 未找到 Metal 设备";
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    if (!q) return @"FAIL: 无法创建 MTLCommandQueue";
+
+    const NSUInteger count = 1024 * 1024; // 4 MiB uint32
+    const NSUInteger bytes = count * sizeof(uint32_t);
+    id<MTLBuffer> src = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [dev newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+    if (!src || !dst) return @"FAIL: 4 MiB 共享缓冲区分配失败";
+
+    uint32_t *p = (uint32_t *)src.contents;
+    for (NSUInteger i = 0; i < count; ++i) p[i] = (uint32_t)(i * 2654435761u ^ 0x5A5A1234u);
+    memset(dst.contents, 0, bytes);
+
+    CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+    id<MTLCommandBuffer> cb = [q commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    [blit copyFromBuffer:src sourceOffset:0 toBuffer:dst destinationOffset:0 size:bytes];
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    double ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0;
+
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        return [NSString stringWithFormat:@"FAIL: CommandBuffer 状态 %ld (%@)", (long)cb.status, cb.error.localizedDescription ?: @"-"];
+    }
+    const uint32_t *out = (const uint32_t *)dst.contents;
+    NSUInteger mismatches = 0;
+    for (NSUInteger i = 0; i < count; ++i) {
+        if (out[i] != p[i]) { mismatches++; if (mismatches >= 5) break; }
+    }
+    if (mismatches > 0) {
+        return [NSString stringWithFormat:@"FAIL: 4 MiB GPU Blit 校验发现 %lu 处不一致", (unsigned long)mismatches];
+    }
+    return [NSString stringWithFormat:@"PASS: %@ — 4 MiB GPU Blit 往返校验 100%% 正确，耗时 %.2f ms (%.0f MB/s)",
+            dev.name, ms, ms > 0.001 ? (4.0 / (ms / 1000.0)) : 0.0];
+}
+
++ (DiagItem *)probeAudio {
+    DiagItem *item = [DiagItem new];
+    item.key = @"audio";
+    item.title = @"音频：四扬声器与双麦 (ADSP + 4×FS19xx + DMIC)";
+    NSMutableString *det = [NSMutableString string];
+
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain
+    };
+    UInt32 dataSize = 0;
+    OSStatus os = AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &dataSize);
+    int outCount = 0, inCount = 0;
+
+    [det appendString:@"[CoreAudio Devices]\n"];
+    if (os == noErr && dataSize > 0) {
+        UInt32 nDev = dataSize / sizeof(AudioDeviceID);
+        AudioDeviceID *devs = (AudioDeviceID *)calloc(nDev, sizeof(AudioDeviceID));
+        if (devs && AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &dataSize, devs) == noErr) {
+            for (UInt32 i = 0; i < nDev; ++i) {
+                AudioObjectPropertyAddress outAddr = { kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain };
+                UInt32 outSz = 0;
+                int outCh = 0;
+                if (AudioObjectGetPropertyDataSize(devs[i], &outAddr, 0, NULL, &outSz) == noErr && outSz > 0) {
+                    AudioBufferList *bl = (AudioBufferList *)malloc(outSz);
+                    if (bl && AudioObjectGetPropertyData(devs[i], &outAddr, 0, NULL, &outSz, bl) == noErr) {
+                        for (UInt32 b = 0; b < bl->mNumberBuffers; ++b) outCh += (int)bl->mBuffers[b].mNumberChannels;
+                    }
+                    free(bl);
+                }
+
+                AudioObjectPropertyAddress inAddr = { kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput, kAudioObjectPropertyElementMain };
+                UInt32 inSz = 0;
+                int inCh = 0;
+                if (AudioObjectGetPropertyDataSize(devs[i], &inAddr, 0, NULL, &inSz) == noErr && inSz > 0) {
+                    AudioBufferList *bl = (AudioBufferList *)malloc(inSz);
+                    if (bl && AudioObjectGetPropertyData(devs[i], &inAddr, 0, NULL, &inSz, bl) == noErr) {
+                        for (UInt32 b = 0; b < bl->mNumberBuffers; ++b) inCh += (int)bl->mBuffers[b].mNumberChannels;
+                    }
+                    free(bl);
+                }
+
+                if (outCh > 0) outCount++;
+                if (inCh > 0) inCount++;
+                [det appendFormat:@"  #%u (输出 %d ch / 输入 %d ch)\n", (unsigned)i + 1, outCh, inCh];
+            }
+        }
+        free(devs);
+    }
+
+    io_service_t adsp = findService("ErhaiAdsp");
+    io_service_t aud = findService("ErhaiAudio");
+    NSDictionary *ap = copyServiceProps(aud);
+    if (adsp != IO_OBJECT_NULL) IOObjectRelease(adsp);
+    if (aud != IO_OBJECT_NULL) IOObjectRelease(aud);
+    [det appendString:@"\n[Kernel Audio]\n"];
+    appendKV(det, @"ADSP", adsp != IO_OBJECT_NULL ? @"在线" : @"未发现");
+    appendKV(det, @"Audio", ap.count > 0 ? @"在线" : @"未发现");
+    appendKV(det, @"Capture Phase", propStr(ap, @"CaptureHardwarePhase"));
+
+    item.status = (outCount > 0 && inCount > 0) ? DiagStatusOK : (outCount > 0 ? DiagStatusWarn : DiagStatusFail);
+    item.summary = [NSString stringWithFormat:@"输出设备 %d · 输入设备 %d", outCount, inCount];
+    item.details = det;
+    return item;
+}
+
+static BOOL hasIPv4(NSString *ifName) {
+    struct ifaddrs *addrs = NULL;
+    if (getifaddrs(&addrs) != 0) return NO;
+    BOOL assigned = NO;
+    for (struct ifaddrs *p = addrs; p; p = p->ifa_next) {
+        if (p->ifa_addr && p->ifa_name && p->ifa_addr->sa_family == AF_INET &&
+            strcmp(p->ifa_name, ifName.UTF8String) == 0) {
+            assigned = YES;
+            break;
+        }
+    }
+    freeifaddrs(addrs);
+    return assigned;
+}
+
++ (DiagItem *)probeWifi {
+    DiagItem *item = [DiagItem new];
+    item.key = @"wifi";
+    item.title = @"Wi-Fi (WCN7860 PCIe0)";
+    NSMutableString *det = [NSMutableString string];
+
+    CWInterface *iface = [[CWWiFiClient sharedWiFiClient] interface];
+    if (iface) {
+        BOOL pwr = iface.powerOn;
+        NSString *ifName = iface.interfaceName ?: @"en0";
+        BOOL assigned = hasIPv4(ifName);
+        appendKV(det, @"Interface", ifName);
+        appendKV(det, @"Power", pwr ? @"ON" : @"OFF");
+        appendKV(det, @"RSSI / Noise", [NSString stringWithFormat:@"%ld dBm / %ld dBm", (long)iface.rssiValue, (long)iface.noiseMeasurement]);
+        appendKV(det, @"Link Rate", [NSString stringWithFormat:@"%.0f Mbps", iface.transmitRate]);
+        appendKV(det, @"Channel", iface.wlanChannel ? [NSString stringWithFormat:@"ch %ld", (long)iface.wlanChannel.channelNumber] : @"-");
+        appendKV(det, @"IPv4", assigned ? @"已分配" : @"未分配");
+
+        if (pwr && (assigned || iface.rssiValue != 0)) {
+            item.status = DiagStatusOK;
+            item.summary = [NSString stringWithFormat:@"%@ 已连 (%ld dBm · %.0f Mbps)", ifName, (long)iface.rssiValue, iface.transmitRate];
+        } else if (pwr) {
+            item.status = DiagStatusWarn;
+            item.summary = [NSString stringWithFormat:@"%@ 已开启（未连接网络）", ifName];
+        } else {
+            item.status = DiagStatusWarn;
+            item.summary = [NSString stringWithFormat:@"%@ 电源关闭", ifName];
+        }
+    } else {
+        [det appendString:@"  CoreWLAN 未找到 Wi-Fi 接口\n"];
+        item.status = DiagStatusFail;
+        item.summary = @"未检测到 Wi-Fi 接口";
+    }
+    item.details = det;
+    return item;
+}
+
++ (NSString *)scanWifiNetworks {
+    CWInterface *iface = [[CWWiFiClient sharedWiFiClient] interface];
+    if (!iface) return @"未找到 Wi-Fi 接口";
+    NSError *err = nil;
+    NSSet<CWNetwork *> *nets = [iface scanForNetworksWithName:nil error:&err];
+    if (err) return [NSString stringWithFormat:@"扫描失败: %@", err.localizedDescription];
+    NSArray<CWNetwork *> *sorted = [[nets allObjects] sortedArrayUsingComparator:^NSComparisonResult(CWNetwork *a, CWNetwork *b) {
+        if (a.rssiValue == b.rssiValue) return NSOrderedSame;
+        return a.rssiValue > b.rssiValue ? NSOrderedAscending : NSOrderedDescending;
+    }];
+    NSMutableString *out = [NSMutableString stringWithFormat:@"共扫描到 %lu 个 Wi-Fi 热点:\n", (unsigned long)sorted.count];
+    NSUInteger shown = 0;
+    for (CWNetwork *n in sorted) {
+        NSString *ssid = n.ssid.length > 0 ? n.ssid : @"<隐藏/隐私>";
+        NSInteger ch = n.wlanChannel ? n.wlanChannel.channelNumber : 0;
+        [out appendFormat:@"  %3ld dBm  ch %-3ld  %@\n", (long)n.rssiValue, (long)ch, ssid];
+        if (++shown >= 20) break;
+    }
+    return out;
+}
+
++ (DiagItem *)probeBluetooth {
+    DiagItem *item = [DiagItem new];
+    item.key = @"bluetooth";
+    item.title = @"蓝牙 (WCN7860 UART14 H4)";
+    NSMutableString *det = [NSMutableString string];
+
+    // Sm8750Bluetooth::publishRadio registers a plain IOService named "bluetooth".
+    io_service_t radio = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("bluetooth"));
+    NSDictionary *props = copyServiceProps(radio);
+    if (radio) IOObjectRelease(radio);
+    BOOL published = [props[@"transport-speed"] isKindOfClass:NSData.class] &&
+                     [props[@"local-mac-address"] isKindOfClass:NSData.class] &&
+                     [props[@"local-mac-address"] length] == 6;
+    appendKV(det, @"H4 radio", published ? @"已注册" : @"未读取到传输属性");
+    IOBluetoothHostController *ctrl = [IOBluetoothHostController defaultController];
+    if (ctrl) {
+        BOOL on = ctrl.powerState == kBluetoothHCIPowerStateON;
+        appendKV(det, @"Controller", on ? @"ON" : @"未开启");
+        item.status = on ? DiagStatusOK : DiagStatusUnavailable;
+        item.summary = on ? @"蓝牙已开启" : @"系统未报告开启，请检查蓝牙开关";
+    } else {
+        item.status = published ? DiagStatusOK : DiagStatusUnavailable;
+        item.summary = published ? @"蓝牙服务已注册 · 可扫描验证 BLE" : @"无法读取控制器 · 可扫描验证 BLE";
+    }
+    appendKV(det, @"检测依据", @"服务注册和系统电源状态，连接能力需另行验证");
+    item.details = det;
+    return item;
+}
+
++ (DiagItem *)probePowerAndThermal {
+    DiagItem *item = [DiagItem new];
+    item.key = @"power";
+    item.title = @"电源、双电池与温控 (2×BQ27Z561 / SC8541 / Thermal)";
+    NSMutableString *det = [NSMutableString string];
+
+    io_service_t bat = findService("AppleSmartBattery");
+    NSDictionary *bp = copyServiceProps(bat);
+    if (bat != IO_OBJECT_NULL) IOObjectRelease(bat);
+
+    io_service_t power = findService("ErhaiPower");
+    NSDictionary *gauges = copyServiceProps(power);
+    if (power != IO_OBJECT_NULL) IOObjectRelease(power);
+
+    io_service_t th = findService("Sm8750Thermal");
+    NSDictionary *tp = copyServiceProps(th);
+    if (th != IO_OBJECT_NULL) IOObjectRelease(th);
+
+    io_service_t pump = findService("ErhaiPump");
+    NSDictionary *pp = copyServiceProps(pump);
+    if (pump != IO_OBJECT_NULL) IOObjectRelease(pump);
+
+    int64_t cap = -1, volt = 0, curr = 0, temp = 0, cycles = 0;
+    BOOL ext = NO, chg = NO;
+    [det appendString:@"[Battery (AppleSmartBattery)]\n"];
+    if (bp.count > 0) {
+        propInt64(bp, @"CurrentCapacity", &cap);
+        propInt64(bp, @"Voltage", &volt);
+        propInt64(bp, @"InstantAmperage", &curr);
+        propInt64(bp, @"Temperature", &temp);
+        BOOL hasCycles = propInt64(bp, @"CycleCount", &cycles);
+        propBool(bp, @"ExternalConnected", &ext);
+        propBool(bp, @"IsCharging", &chg);
+        double watts = ((double)volt / 1000.0) * ((double)curr / 1000.0);
+        appendKV(det, @"State of Charge", [NSString stringWithFormat:@"%lld%% (%@)", cap, chg ? @"充电中" : ext ? @"外接供电" : @"电池供电"]);
+        appendKV(det, @"Voltage / Current", [NSString stringWithFormat:@"%.3f V / %lld mA (%.2f W)", (double)volt / 1000.0, curr, watts]);
+        appendKV(det, @"Battery Temp", temp > 0 ? [NSString stringWithFormat:@"%.1f °C", (double)temp / 100.0] : @"-");
+        if (hasCycles) appendKV(det, @"Cycle Count", [NSString stringWithFormat:@"%lld", cycles]);
+    } else {
+        [det appendString:@"  AppleSmartBattery 未发现\n"];
+    }
+
+    BOOL packsOK = YES;
+    for (NSString *key in @[@"GaugePackA", @"GaugePackB"]) {
+        NSDictionary *pack = gauges[key];
+        BOOL valid = NO;
+        if (![pack isKindOfClass:NSDictionary.class] || !propBool(pack, @"Ok", &valid) || !valid) {
+            appendKV(det, key, @"暂未读取到有效数据");
+            packsOK = NO;
+            continue;
+        }
+        appendKV(det, key, [NSString stringWithFormat:@"%@%% · %@ mV · %@ mA · %.1f °C",
+                 pack[@"SOC"], pack[@"VoltageMV"], pack[@"CurrentMA"], [pack[@"TempDeciC"] doubleValue] / 10.0]);
+    }
+
+    int64_t cpuDeci = 0, gpuDeci = 0, xoMc = 0, skinMc = 0, capPct = 0;
+    BOOL hasCpu = propInt64(tp, @"hottest-cpu-deci-c", &cpuDeci);
+    [det appendString:@"\n[Thermal (Sm8750Thermal)]\n"];
+    if (tp.count > 0) {
+        BOOL hasGpu = propInt64(tp, @"gpu-temp-deci-c", &gpuDeci);
+        BOOL hasXo = propInt64(tp, @"xo-mC", &xoMc);
+        BOOL hasSkin = propInt64(tp, @"skin-mC", &skinMc);
+        for (NSString *key in @[@"usb-connector-mC", @"battery-connector-mC"]) {
+            int64_t value;
+            if (propInt64(tp, key, &value))
+                appendKV(det, key, [NSString stringWithFormat:@"%.1f °C", (int32_t)value / 1000.0]);
+        }
+        if (hasCpu) appendKV(det, @"CPU Hottest", [NSString stringWithFormat:@"%.1f °C", (double)cpuDeci / 10.0]);
+        if (hasGpu) appendKV(det, @"GPU Temp", [NSString stringWithFormat:@"%.1f °C", (double)gpuDeci / 10.0]);
+        if (hasXo) appendKV(det, @"XO Temp", [NSString stringWithFormat:@"%.1f °C", (double)xoMc / 1000.0]);
+        if (hasSkin) appendKV(det, @"Skin Temp", [NSString stringWithFormat:@"%.1f °C", (double)skinMc / 1000.0]);
+        if (propInt64(tp, @"cpu-speed-limit", &capPct)) appendKV(det, @"CPU Speed Limit", [NSString stringWithFormat:@"%lld%%", capPct]);
+        appendKV(det, @"CPU0 / CPU1 Freq", [NSString stringWithFormat:@"%@ / %@ kHz",
+                 propStr(tp, @"cpu0-target-khz") ?: @"-", propStr(tp, @"cpu1-target-khz") ?: @"-"]);
+    } else {
+        [det appendString:@"  Sm8750Thermal 未发现\n"];
+    }
+
+    [det appendString:@"\n[Charge Pump (SC8541)]\n"];
+    appendKV(det, @"SC8541", pp.count > 0 ? @"在线 (SC8541 只读探测)" : @"未发现");
+
+    item.status = (packsOK && cap >= 0 && hasCpu) ? DiagStatusOK : DiagStatusWarn;
+    NSString *battery = cap >= 0 ? [NSString stringWithFormat:@"电量 %lld%% · %.2fV %lldmA",
+                                  cap, (double)volt / 1000.0, curr] : @"电量未上报";
+    NSString *cpu = hasCpu ? [NSString stringWithFormat:@"CPU %.1f°C", cpuDeci / 10.0] : @"CPU 温度未上报";
+    item.summary = [NSString stringWithFormat:@"%@ · %@", battery, cpu];
+    item.details = det;
+    return item;
+}
+
++ (DiagItem *)probeCamera {
+    DiagItem *item = [DiagItem new];
+    item.key = @"camera";
+    item.title = @"摄像头 (Camera)";
+    NSMutableString *det = [NSMutableString string];
+
+    AVCaptureDeviceDiscoverySession *sess = [AVCaptureDeviceDiscoverySession
+        discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
+                              mediaType:AVMediaTypeVideo
+                               position:AVCaptureDevicePositionUnspecified];
+    NSArray<AVCaptureDevice *> *cams = sess.devices ?: @[];
+    [det appendFormat:@"[AVFoundation Cameras (%lu)]\n", (unsigned long)cams.count];
+    for (AVCaptureDevice *d in cams) {
+        [det appendFormat:@"  %@\n", d.deviceType];
+    }
+
+    item.status = cams.count ? DiagStatusOK : DiagStatusUnavailable;
+    item.summary = cams.count
+        ? [NSString stringWithFormat:@"枚举到 %lu 个视频设备", (unsigned long)cams.count]
+        : @"内置摄像头驱动未集成 · 未检测到外接摄像头";
+    item.details = det;
+    return item;
+}
+
++ (DiagItem *)probeTorch {
+    DiagItem *item = [DiagItem new];
+    item.key = @"torch";
+    item.title = @"闪光灯 (Torch)";
+    io_service_t torch = findService("Sm8750Torch");
+    item.status = torch ? DiagStatusOK : DiagStatusUnavailable;
+    item.summary = torch ? @"闪光灯服务已注册" : @"当前系统未提供闪光灯服务";
+    item.details = @"单独查询 Sm8750Torch，不依赖摄像头。此项不会点亮闪光灯。";
+    if (torch) IOObjectRelease(torch);
+    return item;
+}
+
++ (DiagItem *)probeStorageAndUsb {
+    DiagItem *item = [DiagItem new];
+    item.key = @"storage";
+    item.title = @"存储与 USB (UFS 4.0 / DWC3 / USB Host)";
+    NSMutableString *det = [NSMutableString string];
+
+    struct statvfs vfs = {0};
+    double totalGb = 0.0, freeGb = 0.0;
+    if (statvfs("/", &vfs) == 0) {
+        totalGb = (double)vfs.f_blocks * (double)vfs.f_frsize / 1e9;
+        freeGb = (double)vfs.f_bavail * (double)vfs.f_frsize / 1e9;
+    }
+
+    io_service_t ufs = findService("NativeUfs");
+    io_service_t dwc3 = findService("Sm8750Dwc3");
+    io_service_t usbh = findService("Sm8750UsbHost");
+    if (ufs != IO_OBJECT_NULL) IOObjectRelease(ufs);
+    if (dwc3 != IO_OBJECT_NULL) IOObjectRelease(dwc3);
+    if (usbh != IO_OBJECT_NULL) IOObjectRelease(usbh);
+
+    appendKV(det, @"NativeUfs (UFS 4.0)", ufs != IO_OBJECT_NULL ? @"在线" : @"未发现");
+    appendKV(det, @"Root Volume", [NSString stringWithFormat:@"可用 %.1f GB / 总计 %.1f GB", freeGb, totalGb]);
+    appendKV(det, @"Sm8750Dwc3 (Gadget)", dwc3 != IO_OBJECT_NULL ? @"在线" : @"未发现");
+    appendKV(det, @"Sm8750UsbHost", usbh != IO_OBJECT_NULL ? @"在线" : @"未发现");
+
+    // Enumerate connected IOUSBHostDevice entries
+    io_iterator_t iter = IO_OBJECT_NULL;
+    NSMutableArray<NSString *> *usbDevs = [NSMutableArray array];
+    BOOL enumerated = IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOUSBHostDevice"), &iter) == KERN_SUCCESS;
+    if (enumerated) {
+        io_service_t dev;
+        while ((dev = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+            NSDictionary *p = copyServiceProps(dev);
+            NSString *prod = propStr(p, @"USB Product Name") ?: propStr(p, @"kUSBProductString");
+            int64_t vid = 0, pid = 0;
+            propInt64(p, @"idVendor", &vid);
+            propInt64(p, @"idProduct", &pid);
+            if (vid != 0 || prod.length > 0) {
+                [usbDevs addObject:[NSString stringWithFormat:@"%04llx:%04llx", vid, pid]];
+            }
+            IOObjectRelease(dev);
+        }
+        IOObjectRelease(iter);
+    }
+    [det appendFormat:@"\n[USB Host Devices (%lu)]\n", (unsigned long)usbDevs.count];
+    for (NSString *u in usbDevs) [det appendFormat:@"  %@\n", u];
+
+    item.status = (ufs != IO_OBJECT_NULL) ? DiagStatusOK : DiagStatusWarn;
+    NSString *usb = !enumerated ? @"无法枚举 USB 外设" : usbDevs.count
+        ? [NSString stringWithFormat:@"USB 外设 %lu 个", (unsigned long)usbDevs.count] : @"未连接 USB 外设";
+    item.summary = [NSString stringWithFormat:@"UFS 可用 %.1f GB · %@", freeGb, usb];
+    item.details = det;
+    return item;
+}
+
++ (NSString *)runStorageBenchmark {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"piano-diag-XXXXXX"];
+    char *pattern = path.fileSystemRepresentation ? strdup(path.fileSystemRepresentation) : NULL;
+    if (!pattern) return @"FAIL: 无法获取临时文件路径";
+    double writeSec = 0, readSec = 0;
+    const char *error = diagBenchmark(pattern, &writeSec, &readSec);
+    free(pattern);
+    if (error) return [NSString stringWithFormat:@"FAIL: %s", error];
+    return [NSString stringWithFormat:@"PASS: %d MiB 无缓存顺序读写 — 写入 %.1f MiB/s (%.2fs) · 读取 %.1f MiB/s (%.2fs)",
+            diagBlocks, diagBlocks / writeSec, writeSec, diagBlocks / readSec, readSec];
+}
+
++ (NSArray<DiagItem *> *)collectAllSnapshots {
+    return @[
+        [self probeSensors],
+        [self probeTouch],
+        [self probeKeyboardAndButtons],
+        [self probeDisplayAndBacklight],
+        [self probeGpuAndVideo],
+        [self probeAudio],
+        [self probeWifi],
+        [self probeBluetooth],
+        [self probePowerAndThermal],
+        [self probeCamera],
+        [self probeTorch],
+        [self probeStorageAndUsb],
+    ];
+}
+
++ (NSString *)formatTextReport:(NSArray<DiagItem *> *)items {
+    NSMutableString *s = [NSMutableString string];
+    [s appendFormat:@"# %@ — Hardware & Sensor Diagnostics Report\n", [self deviceDisplayName]];
+    [s appendFormat:@"Generated: %@\n\n", [NSDate date]];
+    for (DiagItem *it in items) {
+        [s appendFormat:@"== [%@] %@ ==\n%@\n%@\n", statusLabel(it.status), it.title, it.summary, it.details];
+    }
+    return s;
+}
+
++ (NSDictionary<NSString *, id> *)formatJsonReport:(NSArray<DiagItem *> *)items {
+    NSMutableArray *arr = [NSMutableArray array];
+    for (DiagItem *it in items) {
+        [arr addObject:@{
+            @"key": it.key,
+            @"title": it.title,
+            @"status": statusLabel(it.status),
+            @"summary": it.summary,
+            @"details": it.details,
+            @"metrics": it.metrics ?: @{},
+        }];
+    }
+    return @{
+        @"device": [self deviceDisplayName],
+        @"timestamp": [[NSDate date] description],
+        @"items": arr,
+    };
+}
+
++ (nullable NSString *)exportReportToDesktop:(NSArray<DiagItem *> *)items error:(NSError **)errorOut {
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"yyyyMMdd-HHmmss";
+    NSString *stamp = [df stringFromDate:[NSDate date]];
+    NSString *desktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+    NSString *path = [desktop stringByAppendingPathComponent:
+                      [NSString stringWithFormat:@"hardware-diag-%@.txt", stamp]];
+    NSString *txt = [self formatTextReport:items];
+    if (![txt writeToFile:path atomically:YES encoding:NSUTF8StringEncoding error:errorOut]) {
+        return nil;
+    }
+    return path;
+}
+
+@end
