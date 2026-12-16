@@ -56,7 +56,7 @@
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向 |
 | ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |
 | ✅ | 扬声器 | 四路 FourSemi FS19xx 功放，使用本机 `fs19xx.fsm`。已确认外放有声，逐声道和麦克风回放待验证。 |
-| 🟡 | 键盘盖与触控板（WN8030） | `drivers/board/piano/keyboard`：I2C6 + RPMh `ldob11/14` 上电、MCU 固件加载与 `AppleMultitouchHIDEventDriverV2` 触控板 |
+| 🟡 | 键盘盖与触控板（WN8030） | 官方键盘盖已实测单指移动和点按。新版的双指滚动、捏合缩放、合盖休眠和开盖唤醒待真机复测。[测试步骤](docs/HOW-TO-START.md#官方键盘盖的触控板手势) |
 | ✅ | UFS 与 USB 设备模式 | 内置存储可识别，支持从 UFS 冷启动。主机已识别 USB 串口和 CDC-NCM。 |
 | 🟡 | 电源、按键与温控 | 驱动已集成。可用 HardwareDiag 检查双电池、连接器温度和按键事件。 |
 | 🟡 | 传感器与 USB Host | 实时读数依赖本机传感器包。未接外设时，USB 列表为空属正常现象。 |

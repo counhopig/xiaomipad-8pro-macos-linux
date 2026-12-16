@@ -56,7 +56,7 @@ Verified device: Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `g
 | ✅ | Touchscreen (NT36532E) | `drivers/board/piano/touch`: SPI2 16 MHz + GPIO100 dual-panel detection, BOE firmware `v0x13` + HW-CRC pass; `piano-touch-flip=2` built in for BOE Y-axis orientation |
 | ✅ | Wi-Fi & Bluetooth (WCN7860) | `Sm8750Wifi` (PCIe0 + 8 rails + OS4.0.6.0 firmware) and `Sm8750Bluetooth` (UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`) |
 | ✅ | Speakers | Four FourSemi FS19xx amps use the local `fs19xx.fsm` preset. Speaker playback works. Individual channels and microphone loopback await verification. |
-| 🟡 | Keyboard cover & trackpad (WN8030) | `drivers/board/piano/keyboard`: I2C6 + RPMh `ldob11/14` power-up, MCU firmware upload, `AppleMultitouchHIDEventDriverV2` trackpad |
+| 🟡 | Keyboard cover and trackpad (WN8030) | The official cover supports single-finger pointing and clicks on the tested device. Two-finger scrolling, pinch zoom, sleep on close and wake on open on the revised build still need [hardware testing](docs/HOW-TO-START.en.md#official-keyboard-cover-gestures). |
 | ✅ | UFS and USB device mode | Internal storage is detected and boots macOS. The host enumerated the USB serial and CDC-NCM interfaces. |
 | 🟡 | Power, buttons and thermal readings | Drivers are included. HardwareDiag can check both batteries, connector temperature and button events. |
 | 🟡 | Sensors and USB host | Live readings depend on the sensor pack. An empty USB list is expected with no peripherals attached. |

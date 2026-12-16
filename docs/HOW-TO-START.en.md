@@ -118,6 +118,17 @@ The installer always boots the v2 maintenance image in RAM via Fastboot. The tes
 
 ---
 
+### Official keyboard cover gestures
+
+1. Disconnect other mice and trackpads for the test. Attach the cover and move the pointer in **键盘盖、触控板与按键** in `HardwareDiag.app`. Check `Trackpad driver` for the system driver and `Last touch` for host access at the last touch report. The host can read the surface geometry or explicitly enable the stream.
+2. Open **触控与手势**, select **清空画布** to reset the canvas and move the pointer inside it. Lift all fingers. Slide two fingers together near the middle of the pad. Lift them, then try spreading and pinching. Avoid the bottom thumb-rest area. A gesture keeps the input route it started with.
+3. Check ordinary scrolling (**普通滚动**), precise scrolling (**精细滚动**) and magnification (**缩放**) separately. These count nonzero events received by the app. One gesture can generate several events. Wheel scrolling also moves content. macOS can intercept gestures such as switching desktops. Try a continuous pinch zoom on a picture in Preview as a separate check.
+4. Lift your fingers and select **导出报告到桌面**. Canvas counts start at the last reset. `MT attempts / errors` shows multitouch frame attempts and failures since boot. The totals update at the end of each gesture and survive cover removal. They cannot establish that an app received a gesture.
+
+In `hardware-diag --json`, the item with `key` set to `keyboard` has `metrics` for `mtEndpointSeen`, `trackpadDriverSeen`, `mtRequested`, `mtHostAtLastTouch`, `mtFrameAttempts` and `mtFrameErrors`. Unsampled numeric fields are omitted. Canvas counts appear only in the GUI and its desktop report.
+
+The optional `piano-keyboard-mt=0` boot argument keeps the pointer, two-finger wheel scrolling and the default three-finger `Control` plus arrow shortcuts. Native pinch is unavailable in this mode. A desktop switch alone may come from the shortcut.
+
 ### If the tablet starts Android unexpectedly
 
 Check `fastboot getvar current-slot`, `fastboot getvar slot-successful:a`, `fastboot getvar slot-unbootable:a` and `fastboot getvar slot-retry-count:a`. The macOS boot guard and Android slot success flags are independent. If A is exhausted and B is working, leave B active. With an intact macOS installation, boot the matching local bundle's `uefi-esp.img` via `fastboot boot /path/to/bundle-android-macos/uefi-esp.img` to load UniXNU once. This does not change the default boot slot.
