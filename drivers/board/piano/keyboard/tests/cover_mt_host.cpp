@@ -540,12 +540,14 @@ static void testCoverGeometry()
 static void testCoverPinch()
 {
   Pointer pointer({.mt = true});
+  Pointer plain({.mt = true});
   uint8_t out[2][kPointerBytes];
   CoverMtOut o;
   int last = 0;
   unsigned i = 0;
   for (int spread : {120, 180, 240, 300, 210, 120}) {
     const auto r = contacts(0, 2, {{3, uint16_t(1600 - spread), 800}, {8, uint16_t(1600 + spread), 800}});
+    CHECK(!plain.touch(r.data(), 100 + 16 * i, out, &o, 0));
     CHECK(!pointer.touch(r.data(), 100 + 16 * i, out, &o, 1));
     CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
     const auto &a = finger(o.frames[0], 0);
@@ -556,8 +558,97 @@ static void testCoverPinch()
     last = b.x - a.x;
     ++i;
   }
-  CHECK(!pointer.touch(kLift.data(), 450, out, &o, 1));
+  // The centroid never moved. Each finger travelled 360 counts within the tap window.
+  CHECK(!pointer.touch(kLift.data(), 195, out, &o, 1));
   expectEndSequence(o, 3, 0);
+  CHECK(!plain.touch(kLift.data(), 195, out, &o, 0));
+  Gesture g;
+  CHECK(pointer.takeGesture(&g) && g.travel == 360 && !g.tap);
+  CHECK(plain.takeGesture(&g) && g.travel == 360 && !g.tap);
+}
+
+static void testQuickScroll()
+{
+  // Three reports of 20 Y are exactly the 40 X scroll threshold. One less is still a tap.
+  struct Motion { int dx, dy; bool scroll; };
+  for (uint32_t session : {0u, 1u}) for (bool stagger : {false, true}) {
+    Pointer pointer({.mt = true});
+    for (const auto [dx, dy, scroll] : {Motion{0, 150, true}, {40, 0, true}, {0, 60, true},
+                                        {0, 59, false}, {0, 0, false}}) {
+      uint8_t out[2][kPointerBytes];
+      CoverMtOut o;
+      unsigned wheels = 0;
+      const uint64_t start = 100 + 300 * pointer.gestures();
+      for (int i = 0; i <= 3; ++i) {
+        const uint16_t x = 1200 + dx * i / 3, y = 800 + dy * i / 3;
+        const auto r = contacts(0, 2, {{3, x, y}, {8, uint16_t(x + 500), y}});
+        if (pointer.touch(r.data(), start + 16 * i, out, &o, session)) {
+          CHECK(!out[0][0] && out[0][dx ? 6 : 5]);
+          ++wheels;
+        }
+      }
+      CHECK(bool(wheels) == (scroll && !session));
+      if (stagger) {
+        const auto one = contacts(0, 1, {{3, uint16_t(1200 + dx), uint16_t(800 + dy)}});
+        CHECK(!pointer.touch(one.data(), start + 64, out, &o, session));
+        if (session) expectEndSequence(o, 3, 0);
+      }
+      const unsigned n = pointer.touch(kLift.data(), start + 75, out, &o, session);
+      if (session && !stagger) {
+        CHECK(!n);
+        expectEndSequence(o, scroll ? 3 : 4, scroll ? 0 : 1);
+      } else {
+        CHECK(!o.frameCount);
+        CHECK(scroll ? !n : n == 2 && out[0][0] == 2 && !out[1][0]);
+      }
+      Gesture g;
+      CHECK(pointer.takeGesture(&g) && g.tap == (scroll ? 0 : 2));
+    }
+  }
+}
+
+static void testTapTravel()
+{
+  // Swap report slots on every sample. 225 Y = 150 X counts, 228 Y = 152 X counts.
+  for (uint32_t session : {0u, 1u}) for (bool pair : {false, true}) for (int step : {25, 38}) {
+    Pointer pointer({.mt = true});
+    uint8_t out[2][kPointerBytes];
+    CoverMtOut o;
+    for (int i = 0; i <= (step == 25 ? 9 : 6); ++i) {
+      const Finger a{3, 1200, uint16_t(800 - step * i)}, b{8, 1700, uint16_t(800 + step * i)};
+      const auto r = !pair ? contacts(0, 1, {a}) :
+                     i % 2 ? contacts(0, 2, {b, a}) : contacts(0, 2, {a, b});
+      const unsigned n = pointer.touch(r.data(), 100 + 10 * i, out, &o, session);
+      CHECK(pair ? !n : n == unsigned(i > 0));
+    }
+    const unsigned n = pointer.touch(kLift.data(), 210, out, &o, session);
+    const bool tap = step == 25;
+    Gesture g;
+    CHECK(pointer.takeGesture(&g) && g.travel == (tap ? 150u : 152u));
+    CHECK(g.tap == (tap ? (pair ? 2 : 1) : 0));
+    if (pair && session) {
+      CHECK(!n);
+      expectEndSequence(o, tap ? 4 : 3, tap ? 1 : 0);
+    } else {
+      CHECK(!o.frameCount && (tap ? n == 2 && out[0][0] == g.tap && !out[1][0] : !n));
+    }
+  }
+  // The longer path leaves first. Its 160 counts still rule out a tap when the last finger lifts.
+  for (uint32_t session : {0u, 1u}) {
+    Pointer pointer({.mt = true});
+    uint8_t out[2][kPointerBytes];
+    CoverMtOut o;
+    const auto start = contacts(0, 2, {{3, 1200, 800}, {8, 1700, 800}});
+    const auto apart = contacts(0, 2, {{8, 1860, 800}, {3, 1060, 800}});
+    const auto one = contacts(0, 1, {{3, 1060, 800}});
+    CHECK(!pointer.touch(start.data(), 100, out, &o, session));
+    CHECK(!pointer.touch(apart.data(), 120, out, &o, session));
+    CHECK(!pointer.touch(one.data(), 150, out, &o, session));
+    if (session) expectEndSequence(o, 3, 0);
+    CHECK(!pointer.touch(kLift.data(), 165, out, &o, session) && !o.frameCount);
+    Gesture g;
+    CHECK(pointer.takeGesture(&g) && g.travel == 160 && !g.tap);
+  }
 }
 
 int main()
@@ -565,6 +656,8 @@ int main()
   testCoverDescriptor();
   testCoverGeometry();
   testCoverPinch();
+  testQuickScroll();
+  testTapTravel();
   testFeatureNegotiation();
   testSessionHandover();
   testMissingReceiver();

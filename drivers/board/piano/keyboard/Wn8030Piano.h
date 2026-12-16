@@ -815,7 +815,7 @@ inline uint8_t swipeUsage(Swipe s)
 }
 // One touch from the first finger down to the last one up, for the log.
 struct Gesture {
-  uint32_t ms, travel, moves, scrolls;   // duration; finger travel in X counts; pointer reports that moved, that scrolled
+  uint32_t ms, travel, moves, scrolls;   // duration; longest finger path in X counts; pointer reports that moved, that scrolled
   int32_t x0, y0, x1, y1;                // where it started and ended (touchpad counts; the fingers' mean)
   uint8_t most, tap;                     // most fingers at once; the tap's button (1 left, 2 right, 4 middle; 0 none)
   bool pressed, typing;                  // the pad was pressed; ignored as typing
@@ -865,11 +865,11 @@ class Pointer {
         // With no count, an empty slot is padding, even when its ID matches.
         if (count || (p[0] & 4))
           for (unsigned i = 0; i < fingers_; ++i)
-            if (contacts_[i] == p[1]) lifted |= 1u << i;
+            if (contacts_[i].id == p[1]) lifted |= 1u << i;
         continue;
       }
       if ((p[0] & 4) == 0) {   // a palm: if it was a finger, its disappearance cannot finish a tap
-        for (unsigned i = 0; i < fingers_; ++i) palmFollowed = palmFollowed || contacts_[i] == p[1];
+        for (unsigned i = 0; i < fingers_; ++i) palmFollowed = palmFollowed || contacts_[i].id == p[1];
         continue;
       }
       ids[seen] = p[1];
@@ -881,6 +881,7 @@ class Pointer {
     bool above = false;
     for (unsigned f = 0; f < seen; ++f) above = above || ys[f] < kRestY;
     uint8_t resting[kFingers];
+    Contact next[kFingers];
     unsigned fingers = 0, restCount = 0, continued = 0;
     bool restoredThumb = false;
     int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {}, mtx[kFingers] = {}, mty[kFingers] = {};
@@ -891,9 +892,16 @@ class Pointer {
         continue;
       }
       ids[fingers] = id;
-      bool known = false;
-      for (unsigned i = 0; i < fingers_; ++i) known = known || contacts_[i] == id;
-      continued += known;
+      // A pinch can move both fingers while their mean stays still. Follow IDs across slot changes.
+      next[fingers] = {id, xs[f], ys[f], 0};
+      for (unsigned i = 0; i < fingers_; ++i) {
+        const Contact &prev = contacts_[i];
+        if (prev.id != id) continue;
+        const int32_t dx = xs[f] - prev.x, dy = ys[f] - prev.y;
+        next[fingers].travel = prev.travel + kYDen * (dx < 0 ? -dx : dx) + kYNum * (dy < 0 ? -dy : dy);
+        ++continued;
+        break;
+      }
       for (unsigned i = 0; i < restCount_; ++i) restoredThumb = restoredThumb || restingIds_[i] == id;
       if (fingers < 2) { fx[fingers] = xs[f]; fy[fingers] = ys[f]; }
       if (fingers < kFingers) { mtx[fingers] = xs[f]; mty[fingers] = ys[f]; }   // the MT path's copy (CoverMt::update)
@@ -912,7 +920,7 @@ class Pointer {
       }
       touching_ = true;
       downMs_ = ms;
-      travel_ = 0;
+      maxTravel_ = 0;
       most_ = 0;
       pressed_ = pressing_ || second_;
       tapDisqualified_ = restoredThumb;
@@ -973,7 +981,6 @@ class Pointer {
       swipeY0_ = y;
     } else if (fingers) {
       const int32_t dx = x - x_, dy = y - y_;
-      travel_ += uint32_t((dx < 0 ? -dx : dx) + ((dy < 0 ? -dy : dy) * kYNum + kYDen / 2) / kYDen);
       if (!ignored_ && ms >= settleUntil_) {
         if (threeSwipe) swipe(x, y);   // recognised either way; with gestures on three fingers do nothing else
         if (threeSwipe && cfg_.gestures) {
@@ -982,11 +989,16 @@ class Pointer {
             moveX_ += dx;
             moveY_ += kYNum * dy;
           }
-        } else if (!frameClaim_) {   // claimed: the plugin scrolls, the plain wheel is off
-          const int32_t sign = cfg_.scrollInvert ? -1 : 1;
-          scrollX_ += sign * dx;
-          scrollY_ -= sign * kYNum * dy;
+        } else {
           lock(dx, dy);
+          if (frameClaim_) {
+            // The plugin scrolls. Once the same motion would engage the wheel, never pulse a tap on lift.
+            if (lock_) tapDisqualified_ = true;
+          } else {
+            const int32_t sign = cfg_.scrollInvert ? -1 : 1;
+            scrollX_ += sign * dx;
+            scrollY_ -= sign * kYNum * dy;
+          }
         }
       }
     }
@@ -995,7 +1007,10 @@ class Pointer {
       if (tapButton && claimedTouch_) claimedTap = true;   // a claimed touch's tap: the MT header pulses it
     }
     fingers_ = uint8_t(fingers);
-    for (unsigned f = 0; f < fingers; ++f) contacts_[f] = ids[f];
+    for (unsigned f = 0; f < fingers; ++f) {
+      contacts_[f] = next[f];
+      if (next[f].travel > maxTravel_) maxTravel_ = next[f].travel;
+    }
     restCount_ = uint8_t(restCount);
     for (unsigned f = 0; f < restCount; ++f) restingIds_[f] = resting[f];
     x_ = x;
@@ -1082,8 +1097,9 @@ class Pointer {
   uint8_t finishTouch(uint64_t ms, bool buttonsDown)
   {
     const uint64_t duration = ms - downMs_;
-    bool tapped = cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ &&
-                  duration <= cfg_.tapMs && travel_ <= cfg_.tapTravel;
+    g_.travel = (uint64_t(maxTravel_) + kYDen / 2) / kYDen;
+    bool tapped = cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ && !g_.scrolls &&
+                  duration <= cfg_.tapMs && g_.travel <= cfg_.tapTravel;
     if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
       tapped = false;
       g_.vetoed = true;
@@ -1092,7 +1108,6 @@ class Pointer {
     touching_ = false;
     swipeDone_ = false;
     g_.ms = uint32_t(duration);
-    g_.travel = travel_;
     g_.most = most_;
     g_.pressed = pressed_;
     g_.tap = tapped ? (most_ >= 3 ? 4 : most_ == 2 ? 2 : 1) : 0;
@@ -1121,9 +1136,10 @@ class Pointer {
   void lock(int32_t dx, int32_t dy)
   {
     if (!cfg_.axisLock || lock_) return;
-    lockX_ += uint32_t(dx < 0 ? -dx : dx);
-    lockY_ += uint32_t(((dy < 0 ? -dy : dy) * kYNum) / kYDen);
-    if (lockX_ + lockY_ < 40) return;
+    // Keep the common denominator across reports. Three moves of 20 Y count as 40 X.
+    lockX_ += kYDen * (dx < 0 ? -dx : dx);
+    lockY_ += kYNum * (dy < 0 ? -dy : dy);
+    if (lockX_ + lockY_ < 40 * kYDen) return;
     lock_ = lockY_ >= 2 * lockX_ ? 1 : lockX_ >= 2 * lockY_ ? 2 : 3;
   }
   static int32_t take(int32_t *pending, int32_t unit, int32_t limit)
@@ -1145,13 +1161,19 @@ class Pointer {
   PointerConfig cfg_;
   CoverMt mt_;
   uint32_t mtSession_ = 0;
-  uint8_t contacts_[kFingers] = {}, restingIds_[kFingers] = {}, restCount_ = 0;
+  struct Contact {
+    uint8_t id;
+    int32_t x, y;
+    uint32_t travel;   // cumulative distance in 1/kYDen X counts
+  };
+  Contact contacts_[kFingers] = {};
+  uint8_t restingIds_[kFingers] = {}, restCount_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;
   bool frameClaim_ = false, claimedTouch_ = false;   // this frame's MT claim; the touch has been claimed at all
   int32_t x_ = 0, y_ = 0, moveX_ = 0, moveY_ = 0, scrollX_ = 0, scrollY_ = 0, swipeX0_ = 0, swipeY0_ = 0;
-  uint32_t travel_ = 0, lockX_ = 0, lockY_ = 0;
+  uint32_t maxTravel_ = 0, lockX_ = 0, lockY_ = 0;
   uint64_t downMs_ = 0, lastKeyMs_ = 0, settleUntil_ = 0;
   uint32_t taps_ = 0, gestures_ = 0, continuations_ = 0, swipes_ = 0, vetoes_ = 0;
   Swipe pendingSwipe_ = Swipe::none;
