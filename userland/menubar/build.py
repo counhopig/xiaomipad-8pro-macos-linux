@@ -27,7 +27,7 @@ def build(work):
             '-DERHAI_PROJECT_NAME="xiaomipad-8pro-macos-linux"',
             '-DERHAI_PROJECT_REPO="counhopig/xiaomipad-8pro-macos-linux"',
             '-DERHAI_AUTHOR_PILL="@counhopig"',
-            '-DERHAI_BRANCH="piano"',
+            '-DERHAI_BRANCH="main"',
         ]
     else:
         branding = []
