@@ -13,7 +13,7 @@
 - 电源驱动的 `erhai-charge-limit` 只接受 root 或当前控制台用户写入，`erhai-input-suspend`（测试用的输入挂起）只接受 root。
 - FileVault 不受支持。系统分区只读和专用分区写入规则是防误写措施，不提供静态数据加密。USB 调试通道及内核日志会暴露系统信息；仅连接可信主机。
 
-`tools/build boot`、`tools/build desktop` 和 `tools/build bundle` 默认保留 USB NCM 网络与内核诊断控制台，并传入 `sm8750-usb-shell=0 sm8750-usb-hid=0` 关闭 USB root shell 和远程 HID 注入（`sm8750-usb-shell` 位于项目映像内，受该启动参数门控）。开发时使用 `--development` 开启 `sm8750-usb-shell=1`、`sm8750-usb-hid=1`、`erhai-touch-inject=1`、`erhai-keyboard-sim=1`，并额外包含 `/usr/local/bin/erhai-bt-probe`；root shell 无认证，仅连接可信主机。
+`tools/build boot`、`tools/build desktop` 和 `tools/build bundle` 默认保留 USB NCM 网络与内核诊断控制台，并传入 `sm8750-usb-shell=0 sm8750-usb-hid=0` 关闭 USB root shell 和远程 HID 注入（`sm8750-usb-shell` 位于项目映像内，受该启动参数门控）。开发时使用 `--development` 开启 `sm8750-usb-shell=1` 和 `sm8750-usb-hid=1`，并额外包含 `/usr/local/bin/erhai-bt-probe`。root shell 无认证，仅连接可信主机。
 
 ## 报告问题
 

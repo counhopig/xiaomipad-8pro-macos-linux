@@ -249,7 +249,7 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build \
 
 运行 macOS 时，USB 调试设备的产品名是 `piano macOS debug`，固定调试序列号为 `PIANODBG`。升级后，以序列号命名的串口路径可能变化。RAM 安装器使用平板本身的序列号，选择安装目标时不要填 `PIANODBG`。
 
-默认构建已包含 USB NCM 网络与内核日志；`--development` 额外开启无认证 USB root shell、远程 HID / 触控 / 键盘注入并打入 `erhai-bt-probe`，仅用于开发者调试测试机，日常使用不要打开，完整边界见[安全说明](../SECURITY.md)。
+默认构建已包含 USB NCM 网络与内核日志。`--development` 额外开启无认证 USB root shell、远程 USB HID 输入并打入 `erhai-bt-probe`，仅用于开发者调试测试机，日常使用不要打开，完整边界见[安全说明](../SECURITY.md)。
 
 开发构建的 `boot` 与 `desktop` 还接受 `--boot-arg NAME[=VALUE]`（可重复）：追加一个内核启动参数，与默认参数同名时替换默认值。
 

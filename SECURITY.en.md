@@ -13,7 +13,7 @@ This development port uses a custom kernel and drivers and does not provide the 
 - ErhaiPower accepts `erhai-charge-limit` only from root or the console user, and `erhai-input-suspend` (a test hold of the charger input) only from root.
 - FileVault is unsupported. Read-only system volumes and dedicated-partition write rules prevent accidental writes; they do not encrypt data at rest. USB debugging and kernel logs expose system information; connect only trusted hosts.
 
-`tools/build boot`, `tools/build desktop` and `tools/build bundle` keep USB NCM networking and the kernel diagnostic console enabled by default while passing `sm8750-usb-shell=0 sm8750-usb-hid=0` to disable the USB root shell and remote HID injection (`sm8750-usb-shell` lives in the project image and is gated by that boot argument). Passing `--development` enables `sm8750-usb-shell=1`, `sm8750-usb-hid=1`, `erhai-touch-inject=1` and `erhai-keyboard-sim=1`, and adds `/usr/local/bin/erhai-bt-probe`; the root shell has no authentication and must only be connected to trusted hosts.
+`tools/build boot`, `tools/build desktop` and `tools/build bundle` keep USB NCM networking and the kernel diagnostic console enabled by default while passing `sm8750-usb-shell=0 sm8750-usb-hid=0` to disable the USB root shell and remote HID injection (`sm8750-usb-shell` lives in the project image and is gated by that boot argument). Passing `--development` enables `sm8750-usb-shell=1` and `sm8750-usb-hid=1` and adds `/usr/local/bin/erhai-bt-probe`. The root shell has no authentication and must only be connected to trusted hosts.
 
 ## Reporting
 

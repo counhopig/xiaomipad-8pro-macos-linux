@@ -249,7 +249,7 @@ In an output directory where `desktop` has already run, the kernel, drivers, fir
 
 While macOS runs, the USB debug device reports `piano macOS debug` with the fixed serial `PIANODBG`. Serial-based port names may change after an upgrade. The RAM installer uses the tablet’s own serial number. Do not pass `PIANODBG` as the installation target.
 
-Default builds already include USB NCM networking and kernel logs; `--development` additionally enables the unauthenticated USB root shell, remote HID / touch / keyboard injection and stages `erhai-bt-probe`, for developers debugging a test device only. Leave it off on devices in daily use; see [Security](../SECURITY.en.md) for the exact boundaries.
+Default builds already include USB NCM networking and kernel logs. For developers debugging a test device, `--development` also enables the unauthenticated USB root shell and remote USB HID input and installs `erhai-bt-probe`. Leave it off on devices in daily use. See [Security](../SECURITY.en.md) for the exact boundaries.
 
 A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name.
 

@@ -282,7 +282,10 @@ class BuildBoundariesTest(unittest.TestCase):
             fields = [b'kc', b'adt', data.read_bytes(), trust.read_bytes()]
             candidate = struct.pack('<4I1024s', *map(len, fields), b'') + b''.join(fields)
 
+            boot_args = []
+
             def finish_container(*command):
+                boot_args.append(command[command.index('--boot-args') + 1].split())
                 mounts = {}
                 for i, arg in enumerate(command):
                     if arg == '-v':
@@ -300,7 +303,8 @@ class BuildBoundariesTest(unittest.TestCase):
                  mock.patch.dict(os.environ, PROJECT_REVISION='test'), mock.patch.object(sys, 'platform', 'darwin'):
                 fail_gate = True
                 with self.assertRaisesRegex(ValueError, 'Root image changed after signing inventory'):
-                    pack(out, out, data, trust, persistent=True, esp=True, memory_map=out / 'map', root_image=root)
+                    pack(out, out, data, trust, persistent=True, esp=True, development=True,
+                         memory_map=out / 'map', root_image=root)
                 self.assertEqual(boot.read_bytes(), b'previous boot')
                 self.assertEqual(payload.read_bytes(), b'previous payload')
                 self.assertEqual(list(out.glob('.pack-boot-*')), [])
@@ -310,6 +314,15 @@ class BuildBoundariesTest(unittest.TestCase):
                 current = (out / boot.stem).resolve(strict=True)
                 self.assertEqual((current / boot.name).read_bytes(), b'new boot')
                 self.assertEqual((current / payload.name).read_bytes(), candidate)
+
+            self.assertEqual(len(boot_args), 2)
+            for args, development in zip(boot_args, (1, 0)):
+                self.assertIn('piano-touch-flip=2', args)
+                self.assertIn('sm8750-sensors=4', args)
+                self.assertIn(f'sm8750-usb-shell={development}', args)
+                self.assertIn(f'sm8750-usb-hid={development}', args)
+                unused = {'sm8750-torch', 'sm8750-video', 'sm8750-video-vt', 'erhai-touch-inject', 'erhai-keyboard-sim'}
+                self.assertFalse(unused.intersection(arg.partition('=')[0] for arg in args))
 
     def test_interrupted_esp_publication_keeps_one_generation(self):
         publish = runpy.run_path(str(REPO / 'tools/build'))['publish_boot']

@@ -1392,11 +1392,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' sm8750-sleep-hall-gpio={sleep_cfg["hall_gpio"]} sm8750-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
                  f' sm8750-gpu-suspend=1 sm8750-gpu-cohtest=1 native-ufs-suspend=1 sm8750-wifi-sleepoff=2 sm8750-bt=1'
                  f' bt_pcie_srs=2 bt-transport-override=3')
-        args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 sm8750-dpu-pcc=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1 sm8750-torch=2'
-        # Publish the SM8750 Iris VPU 3.5 decoder to VideoToolbox at boot (allocates ~6 MiB core UC/SMMU
-        # tables and registers kern.sm8750_video_vt at stage 2; per-session DMA arenas are allocated
-        # dynamically and freed on clean close). Set sm8750-video-vt=0 to stay on software decode.
-        args += ' sm8750-video=6 sm8750-video-vt=1 sm8750-sensors=4'
+        args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 sm8750-dpu-pcc=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1'
+        args += ' sm8750-sensors=4'
         args += ' sm8750-usb-handoff=1 sm8750-usb-smmu=2 sm8750-usbhost=4 sm8750-usbhost-handoff=6 sm8750-usbhost-a2=1'
         if board_name() == 'piano':
             args += ' piano-touch-flip=2'
@@ -1405,9 +1402,6 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         console = config['ramoops_base'] + config['console_offset']
         args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x}'
     args += f' sm8750-usb-shell={int(development)} sm8750-usb-hid={int(development)}'
-    if development:
-        args += ' erhai-touch-inject=1'
-        args += ' erhai-keyboard-sim=1'
     if reset_after:
         args += f' erhai-reset-after={reset_after}'
     else:
