@@ -112,7 +112,7 @@ See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data
 | Display and graphics | Metal, Turnip | Adreno 830 rendering and 3200×2136 DPU output. See [HiDPI](hidpi.en.md). | `drivers/soc/gpu/`, `drivers/soc/display/` |
 | Applications | macOS: XNU, AppKit | Command-line programs and AppKit graphical apps, including ad-hoc signed applications | `kernel/`, `image/` |
 | Touchscreen | macOS: `IOHIDDevice`; Linux: `nt36532` | Controller initialization, firmware communication, native multi-touch HID input and the automatic `erhai-osk` on-screen keyboard | `drivers/board/piano/touch/`, `userland/osk/` |
-| Active pen | macOS: `IOHIDDevice`; Linux: `nt36532` | HID pen input, pressure, tilt and scan controls | `drivers/board/piano/touch/`, `userland/stylus/` |
+| Active pen | NT36532 | Pen scanning is off by default. Optional telemetry records pen frames. The driver does not publish a macOS HID pen. | `drivers/board/piano/touch/` |
 | Keyboard cover | Nanosic WN8030 | I2C6, MCU firmware and trackpad HID | `drivers/board/piano/keyboard/` |
 | Wi‑Fi | macOS: CoreWLAN; Linux: `ath12k` | Sm8750Wifi, WCN7860 firmware, supplicant, desktop toggle and CoreWLAN join program; 5 GHz WPA2, association through the system interface, DHCP, DNS and HTTPS access | `drivers/soc/wifi/`, `userland/wifi-services/` |
 | Bluetooth | macOS: `IOBluetooth`; Linux: `hci_qca` | WCN7860 firmware loaded from the stock `bluetooth_a` partition, connected through an in-kernel POSIX H4 UART compatibility shim to stock `BlueTool` and `bluetoothd` (Classic and BLE discovery, pairing and A2DP audio transport) | `drivers/soc/bluetooth/`, `userland/bt-probe/` |

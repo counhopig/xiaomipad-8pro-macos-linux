@@ -854,6 +854,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         agent = plistlib.loads((repo / 'userland/menubar/org.erhai.status.plist').read_bytes())
         self.assertEqual(agent['ProgramArguments'], ['/Applications/PianoStatus.app/Contents/MacOS/PianoStatus'])
         self.assertFalse(any('Camera' in path for path in util['REQUIRED']))
+        self.assertNotIn('usr/local/bin/erhai-pen', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
         self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
