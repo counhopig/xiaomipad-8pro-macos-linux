@@ -3,8 +3,12 @@ PianoAuto is UniXNU-piano's own code (BSD-2-Clause-Patent, LICENSE), written for
 The sensor sources in this port supply SensorsPolicy.c/.h (rotation and panel edges),
 SensorsOrient.c/.h, SensorsFixed.c/.h and tests/check.h. The original package used
 ps_als_step and ps_als_curve for light targets. This port publishes lux directly.
-The original PianoAuto release also included an ambient
-backlight test against its own Ktz8866.h step ladder. The current port tests the board backlight separately.
+The original PianoAuto release included an ambient backlight test against its Ktz8866.h
+step ladder. The current port tests the board backlight separately.
+
+The host rotation test uses Leo Zhang's drivers/board/piano/touch/TouchRotation.h
+(GPL-2.0-or-later) directly. The BSD-2-Clause-Patent daemon uses the property name
+and does not include the driver's coordinate transform.
 
 Facts, from public headers of the macOS SDK only:
   CoreGraphics CGDisplayConfiguration.h: CGDisplayRotation ("the rotation angle of a display in degrees clockwise. A display rotation of

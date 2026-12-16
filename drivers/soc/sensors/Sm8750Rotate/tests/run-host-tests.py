@@ -21,6 +21,7 @@ POLICY = [SENSORS / n for n in ('SensorsPolicy.c', 'SensorsOrient.c', 'SensorsFi
 C_FILES = ('AutoRotate.c', 'AutoStream.c')
 ROOT = PKG.parents[3]
 INCLUDE = ROOT / 'drivers/common/include'
+TOUCH = ROOT / 'drivers/board/piano/touch'
 INCLUDES = ['-I', str(PKG), '-I', str(SENSORS), '-I', str(SENSORS / 'tests'), '-I', str(INCLUDE)]
 SANITIZE = ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 WARN = ['-Wall', '-Wextra', '-Werror']
@@ -41,8 +42,8 @@ def run(exe):
 
 def c_tests(out):
     exe = out / 'auto_host'
-    subprocess.run([cc(), '-std=c11', *WARN, *SANITIZE, *INCLUDES, str(HERE / 'auto_host.c'), *(str(PKG / n) for n in C_FILES),
-                    *map(str, POLICY), '-o', str(exe)], check=True)
+    subprocess.run([cc(), '-std=c11', *WARN, *SANITIZE, *INCLUDES, '-I', str(TOUCH),
+                    str(HERE / 'auto_host.c'), *(str(PKG / n) for n in C_FILES), *map(str, POLICY), '-o', str(exe)], check=True)
     run(exe)
 
 
@@ -66,8 +67,7 @@ def kernel_checks(out, c_files=(), headers=()):
             compiler = clang if language == 'c' else os.environ.get('CLANGXX', 'clang++')
             flags = ['-fno-exceptions', '-fno-rtti'] if language == 'c++' else []
             subprocess.run([compiler, f'-std={std}', *KERNEL, *flags, *INCLUDES, '-c', str(probe), '-o', str(out / 'k.o')], check=True)
-    print(f'PASS kernel constraints: {len(c_files)} C files and {len(headers)} shared header checks, freestanding, '
-          'general registers only')
+    print(f'PASS kernel constraints: {len(c_files)} C files, {len(headers)} shared header, general registers only')
 
 
 def main():
@@ -85,7 +85,7 @@ def main():
         if 'daemon' in want:
             daemon_check()
         if 'kernel' in want:
-            kernel_checks(out, c_files=[PKG / n for n in C_FILES], headers=['TouchRotation.h'])
+            kernel_checks(out, c_files=[PKG / n for n in C_FILES], headers=[TOUCH / 'TouchRotation.h'])
     print('PASS Sm8750Rotate host tests')
 
 
