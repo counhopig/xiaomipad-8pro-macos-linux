@@ -830,3 +830,23 @@ Apple inputs (never included)
   (pins/kernel-build.lock.toml). They stay in the external cache and build
   directories. Only their names, download locations and digests are
   recorded in this repository.
+
+Xiaomi Pad 8 Pro (piano) port provenance
+  This fork (xiaomipad-8pro-macos-linux) is derived from
+  yzddmr6/onepluspad-2pro-macos v0.11.0 (commit 50d5355) and adapts its
+  pure Linux + Docker build, kernel collection linker and SM8750 SoC driver
+  stack to support Xiaomi Pad 8 Pro (board: piano) alongside OnePlus Pad 2 Pro
+  (board: erhai).
+
+  Hardware definitions, board configuration, firmware staging hooks, and
+  piano board/SoC driver adaptations under boards/piano/, firmware/piano/,
+  drivers/board/piano/{audio,backlight,keyboard,pen-charger,touch}/ and
+  board-parameterized drivers/soc/* draw on:
+    - yzddmr6/onepluspad-2pro-macos (v0.11.0, BSD-2-Clause-Patent / per-file SPDX)
+    - lenzhang/UniXNU-xiaomipad8pro (v0.2.2, BSD-2-Clause-Patent / per-file SPDX)
+    - yzddmr6/linux-sm8750 (sm8750-xiaomi-piano.dts, GPL-2.0-only)
+
+  No proprietary Xiaomi stock firmware binaries (NT36532E touch firmware,
+  Nanosic WN8030 MCU firmware, FourSemi FS19xx speaker preset, QCA/WCN7860
+  or ADSP/GPU binaries) are committed in this fork; build-time staging reads
+  user-supplied external inputs by pinned path and SHA-256 digest.
