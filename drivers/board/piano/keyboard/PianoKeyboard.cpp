@@ -994,6 +994,8 @@ void PianoKeyboard::surveyHall()
   setProperty("piano-keyboard-hall", uint64_t(fHall), 32);
   setProperty("erhai-keyboard-hall", uint64_t(fHall), 32);
   __atomic_store_n(&gHallPresent, 1u, __ATOMIC_RELEASE);
+  // registerService() can run before this worker reads GPIO80.
+  published("piano-keyboard-hall");
 }
 
 // The cover's table hall (gpio11, sns_oem_hall.json's .table_hall), read only like the lid hall, behind piano-keyboard-hall2=1:

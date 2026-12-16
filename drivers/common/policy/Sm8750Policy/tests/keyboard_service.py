@@ -23,6 +23,17 @@ class KeyboardService(unittest.TestCase):
         conflict = re.search(r'gArgs\.keyboardLid\s*=\s*bootArg\("([^"]+)"', self.policy)
         self.assertEqual(conflict[1], lid[1])
 
+    def test_first_hall_reading_notifies_early_subscribers(self):
+        # The worker can survey GPIO80 either before or after registerService().
+        for method in ('surveyHall', 'acceptHall'):
+            with self.subTest(method=method):
+                body = self.driver.split(f'void PianoKeyboard::{method}(', 1)[1].split('\n}', 1)[0]
+                notify = 'published("piano-keyboard-hall")'
+                self.assertEqual(body.count(notify), 1)
+                self.assertLess(body.index('setProperty("piano-keyboard-hall"'), body.index(notify))
+                if method == 'surveyHall':
+                    self.assertLess(body.index('__atomic_store_n(&gHallPresent'), body.index(notify))
+
     def test_keyboard_events_and_property_names(self):
         published = set(re.findall(r'\bpublished\("([^"]+)"\)', self.driver))
         reads = set(re.findall(r'numberProperty\(kb,\s*"([^"]+)"\)', self.policy))
