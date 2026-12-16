@@ -1180,8 +1180,8 @@ charger_bootargs = ["androidboot.mode=charger"]
 recovery_bootargs = ["androidboot.mode=recovery"]
 
 [boot.menu]
-# Piano ABL restart reason at SDAM 0x48: 2 = bootloader (Leo tooling/k27/piano-guard).
+# Piano live FDT (pmk8550_sdam_2 nvram@7100): reboot-reason@48 bits = <1 7>; mode-bootloader = <0x02>.
 reboot_reason_ppid = 0x071
 reboot_reason_offset = 0x48
-reboot_reason_shift = 0
+reboot_reason_shift = 1
 reboot_mode_bootloader = 0x02
