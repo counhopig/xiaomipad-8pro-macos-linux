@@ -5,7 +5,7 @@
 // sm8750-policy (the service does not even probe).
 //
 // Inputs (no link to the drivers it watches but Sm8750Thermal's breadcrumb; services found by class):
-//   ErhaiKeyboard     erhai-keyboard-hall (0 closed, 1 open), -attached, -status (gpio95), each change a
+//   PianoKeyboard     piano-keyboard-hall (0 closed, 1 open), -attached, -status (gpio95), each change a
 //                     kIOMessageServicePropertyChange to interested clients (this one)
 //   IOPMPowerSource   ExternalConnected (Sm8750Power's AppleSmartBattery, sm8750-power-ps=1); kIOPMMessageBatteryStatusHasChanged
 //   NativeGopDisplay  sm8750-display-power (every power change since 2026-11-11), a kIOMessageServicePropertyChange per change: the
@@ -33,7 +33,7 @@
 // Answers (platform functions on this service, any thread):
 //   "sm8750-policy-power-key"     param1 = the press in ms (ErhaiButtons, on the release of a short press): kIOReturnSuccess when
 //                                consumed (sleep now, or a display wake), kIOReturnUnsupported: send macOS the HID Power usage
-//   "sm8750-policy-keyboard-wake" param1 = bool *: ErhaiKeyboard may arm its gpio95 latch for a system sleep (0062 bit 16);
+//   "sm8750-policy-keyboard-wake" param1 = bool *: PianoKeyboard may arm its gpio95 latch for a system sleep (0062 bit 16);
 //                                param2 = bool *: gpio95 may wake the display now
 // Properties: sm8750-policy, -close (sleep/lock/none), -profile, -gpu-khz, -keyboard-wake, -keyboard-latch, -lpm, -changes, each
 // change a kIOMessageServicePropertyChange. sysctl machdep.sm8750_policy: the state, decisions and counters.
@@ -42,7 +42,7 @@
 //   sm8750-policy=1          decisions logged ("would ..."), nothing sent; the platform functions answer kIOReturnUnsupported
 //   sm8750-policy=2          act
 //   sm8750-policy-lid=1      act on the cover (clamshell, clamshell sleep, AC adaptor). Only once the hall polarity is verified
-//                           (docs/drivers/keyboard.md 10.3) and with erhai-keyboard-lid=0 (else ErhaiKeyboard tells the clamshell)
+//                           (docs/drivers/keyboard.md 10.3) and with piano-keyboard-lid=0 (else PianoKeyboard tells the clamshell)
 //   sm8750-policy-powerkey=0 the power key stays macOS's                       sm8750-policy-kbd=0  no display wake by gpio95
 //   sm8750-policy-kbd-holdoff=MS  the display off at least MS before gpio95 counts (1000)
 //   sm8750-policy-lpm=1      Low Power Mode on from boot (machdep.sm8750_policy_lpm starts at 1): an unattended test's switch
@@ -111,9 +111,9 @@ void readArgs()
   gArgs.holdoffMs = clampArg(bootArg("sm8750-policy-kbd-holdoff", 1000), 0, 10000);
   gArgs.lpm = bootArg("sm8750-policy-lpm", 0) == 1 ? 1 : 0;
   gArgs.displayTick = bootArg("sm8750-policy-display-tick", 0) == 1 ? 1 : 0;
-  // The other drivers' own arguments, read here as they read them (no call needed): ErhaiKeyboard's clamshell mode, Sm8750Thermal's
+  // The other drivers' own arguments, read here as they read them (no call needed): PianoKeyboard's clamshell mode, Sm8750Thermal's
   // level and passive GPU ceiling.
-  gArgs.keyboardLid = bootArg("erhai-keyboard-lid", 0);
+  gArgs.keyboardLid = bootArg("piano-keyboard-lid", 0);
   gArgs.thermal = clampArg(bootArg("sm8750-thermal", 0), 0, 2);
   gArgs.thermalGpuMhz = clampArg(bootArg("sm8750-thermal-gpu-mhz", 160), 100, 1100);
   // k27 0062's own (its sm8750_sleep_init): the system sleep state when machdep.sm8750_sleep refuses our read (resolveSleep).
@@ -331,7 +331,7 @@ bool Sm8750Policy::start(IOService *provider)
   const SleepSource sleepFrom = resolveSleep(err, sleep, gArgs.sleep, gArgs.sleepWake, &fSleepOn, &fWakeMask);
   note("start: sm8750-policy=%u (%s), cover %s, Power Saver GPU ceiling %u MHz, power key %s, keyboard wake %s (hold-off %u ms)",
        gArgs.level, fConfig.act ? "acting" : "decisions only: nothing sent",
-       !fConfig.lid ? "not acted on (sm8750-policy-lid=0)" : fConfig.lidConflict ? "NOT acted on: erhai-keyboard-lid is set" : "acted on",
+       !fConfig.lid ? "not acted on (sm8750-policy-lid=0)" : fConfig.lidConflict ? "NOT acted on: piano-keyboard-lid is set" : "acted on",
        kPowerSaverGpuKhz / 1000,
        fConfig.powerKey ? "on" : "off", fConfig.keyboard ? "on" : "off", fConfig.holdoffMs);
   const char *const state = fSleepOn ? "on" : "off (sm8750-sleep=1 turns it on)";
@@ -374,9 +374,9 @@ bool Sm8750Policy::start(IOService *provider)
   sysctl_register_oid(&gOidStatus);
   sysctl_register_oid(&gOidLpm);
   setProperty("sm8750-policy", gArgs.level, 32);
-  // The services watched: their appearance (now or later) is an event; ErhaiKeyboard, the power source and NativeGopDisplay are also
+  // The services watched: their appearance (now or later) is an event; PianoKeyboard, the power source and NativeGopDisplay are also
   // listened to (each change of theirs a message: no polling).
-  static const char *const kWatched[] = {"ErhaiKeyboard", "IOPMPowerSource", "NativeGopDisplay", "Sm8750Thermal", "Sm8750Gpu"};
+  static const char *const kWatched[] = {"PianoKeyboard", "IOPMPowerSource", "NativeGopDisplay", "Sm8750Thermal", "Sm8750Gpu"};
   for (unsigned i = 0; i < sizeof kWatched / sizeof kWatched[0]; ++i) {
     OSDictionary *match = IOService::serviceMatching(kWatched[i]);
     if (!match) continue;
@@ -429,10 +429,10 @@ IOReturn Sm8750Policy::interest(void *target, void *ref, UInt32 type, IOService 
 {
   Sm8750Policy *self = static_cast<Sm8750Policy *>(target);
   if (reinterpret_cast<uintptr_t>(ref) == kRefKeyboard && type == kIOMessageServicePropertyChange) {
-    // ErhaiKeyboard sets the property, then messages its name: a rising gpio95 is counted here, so a quick 0 -> 1 -> 0 between two
+    // PianoKeyboard sets the property, then messages its name: a rising gpio95 is counted here, so a quick 0 -> 1 -> 0 between two
     // turns of the thread is not lost.
     const char *name = static_cast<const char *>(arg);
-    if (name && !strcmp(name, "erhai-keyboard-status") && numberProperty(provider, "erhai-keyboard-status") == 1)
+    if (name && !strcmp(name, "piano-keyboard-status") && numberProperty(provider, "piano-keyboard-status") == 1)
       __atomic_add_fetch(&self->fStatusRises, 1u, __ATOMIC_ACQ_REL);
     self->kick(kKeyboard);
     return kIOReturnSuccess;
@@ -513,10 +513,10 @@ Inputs Sm8750Policy::gather(bool readProfiles)
 {
   Inputs in;
   IOService *kb = __atomic_load_n(&fKeyboard, __ATOMIC_ACQUIRE);
-  const int hall = numberProperty(kb, "erhai-keyboard-hall");
+  const int hall = numberProperty(kb, "piano-keyboard-hall");
   in.lidSleepArmed=__atomic_load_n(&gLidArm,__ATOMIC_ACQUIRE)!=0;
   in.lid = hall < 0 ? Lid::unknown : hall ? Lid::open : Lid::closed;
-  in.attached = numberProperty(kb, "erhai-keyboard-attached") == 1;
+  in.attached = numberProperty(kb, "piano-keyboard-attached") == 1;
   IOService *ps = __atomic_load_n(&fPowerSource, __ATOMIC_ACQUIRE);
   const int ext = numberProperty(ps, "ExternalConnected");
   in.power = ext < 0 ? Power::unknown : ext ? Power::external : Power::battery;

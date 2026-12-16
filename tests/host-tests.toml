@@ -112,8 +112,9 @@ c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-
 
 [[test]]
 name = "sm8750-policy"
-paths = ["drivers/common/policy/"]
+paths = ["drivers/common/policy/", "drivers/board/piano/keyboard/"]
 run = '''
+python3 drivers/common/policy/Sm8750Policy/tests/keyboard_service.py
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -Idrivers/common/policy/Sm8750Policy drivers/common/policy/Sm8750Policy/tests/policy_host.cpp -o "$OUT/t"
 "$OUT/t"
