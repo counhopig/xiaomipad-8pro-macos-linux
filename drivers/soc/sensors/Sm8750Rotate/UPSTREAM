@@ -1,8 +1,9 @@
 PianoAuto is UniXNU-piano's own code (BSD-2-Clause-Patent, LICENSE), written for this repository. Nothing is copied from elsewhere.
 
-Uses, unchanged and from their own package (compiled from package/PianoSensors, not copied): SensorsPolicy.c/.h (ps_rotation_step,
-ps_rotation_defaults, the edges; ps_als_step, ps_als_curve: the light policy), SensorsOrient.c/.h and SensorsFixed.c/.h (which
-SensorsPolicy.c needs; sfx_milli), tests/check.h (the CHECK macro). The original PianoAuto release also included an ambient
+The sensor sources in this port supply SensorsPolicy.c/.h (rotation and panel edges),
+SensorsOrient.c/.h, SensorsFixed.c/.h and tests/check.h. The original package used
+ps_als_step and ps_als_curve for light targets. This port publishes lux directly.
+The original PianoAuto release also included an ambient
 backlight test against its own Ktz8866.h step ladder. The current port tests the board backlight separately.
 
 Facts, from public headers of the macOS SDK only:

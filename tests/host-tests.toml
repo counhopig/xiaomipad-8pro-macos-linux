@@ -663,6 +663,11 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "sensors-rotation"
+paths = ["drivers/soc/sensors/", "drivers/common/include/", "boards/piano/board.toml"]
+run = "python3 drivers/soc/sensors/Sm8750Rotate/tests/run-host-tests.py --only c"
+
+[[test]]
 name = "sensors-als-stream"
 paths = ["drivers/soc/sensors/", "drivers/common/include/", "boards/piano/board.toml",
          "drivers/board/piano/keyboard/", "drivers/board/piano/touch/"]

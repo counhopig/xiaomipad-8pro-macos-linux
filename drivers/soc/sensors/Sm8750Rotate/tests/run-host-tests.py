@@ -1,20 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Copyright (c) 2026, Leo Zhang. All rights reserved.
-"""Host tests of Sm8750Rotate, the macOS-side consumers of Sm8750Sensors (docs/drivers/sensors.md section 5a), all with -Wall -Wextra
--Werror and ASan/UBSan (compilers from the environment's CC and CXX, default cc and c++):
+"""Run the Xiaomi rotation and stream checks with synthetic inputs only.
 
-  c        tests/auto_host.c: TouchRotation.h (ErhaiTouch's transform), AutoRotate.c (sm8750-rotated's policy), AutoStream.c (a sensor
-           stream's off/on lifecycle) and AutoLight.c (the ambient light chain) over Sm8750Sensors' SensorsPolicy.c, which is compiled
-           from its own package, unchanged
-  daemon   daemon/sm8750-rotated.m compiles for arm64 macOS (syntax and types only; on a Mac with xcrun, else skipped)
-  kernel   every part a kernel driver includes compiles freestanding with AArch64 general registers only (no C library, no floating
-           point): AutoStream.c, AutoLight.c, TouchRotation.h in C and C++,
-           AutoRotate.c (portable, though only sm8750-rotated uses it)
-
-Synthetic inputs only; nothing here talks to a display, a sensor or a driver."""
+Use --only c for the sanitized host suite. The kernel compile tests need Clang.
+The daemon syntax check requires a Mac with the Xcode command line tools.
+"""
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -24,8 +18,9 @@ HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
 SENSORS = PKG.parent / 'Sm8750Sensors'
 POLICY = [SENSORS / n for n in ('SensorsPolicy.c', 'SensorsOrient.c', 'SensorsFixed.c')]
-C_FILES = ('AutoRotate.c', 'AutoStream.c', 'AutoLight.c')
-INCLUDE = PKG.parent / 'include'   # Sm8750DspMemory.h (SensorsPolicy.h's arena split)
+C_FILES = ('AutoRotate.c', 'AutoStream.c')
+ROOT = PKG.parents[3]
+INCLUDE = ROOT / 'drivers/common/include'
 INCLUDES = ['-I', str(PKG), '-I', str(SENSORS), '-I', str(SENSORS / 'tests'), '-I', str(INCLUDE)]
 SANITIZE = ['-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 WARN = ['-Wall', '-Wextra', '-Werror']
@@ -44,33 +39,34 @@ def run(exe):
         sys.exit(f'FAIL: {exe.name}')
 
 
-def c_tests(out, defines=(), extra=()):
+def c_tests(out):
     exe = out / 'auto_host'
-    subprocess.run([cc(), '-std=c11', *WARN, *SANITIZE, *INCLUDES, *defines, str(HERE / 'auto_host.c'), *(str(PKG / n) for n in C_FILES),
-                    *map(str, extra), *map(str, POLICY), '-o', str(exe)], check=True)
+    subprocess.run([cc(), '-std=c11', *WARN, *SANITIZE, *INCLUDES, str(HERE / 'auto_host.c'), *(str(PKG / n) for n in C_FILES),
+                    *map(str, POLICY), '-o', str(exe)], check=True)
     run(exe)
 
 
 def daemon_check():
-    if subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True).returncode:
+    if not shutil.which('xcrun') or subprocess.run(['xcrun', '--show-sdk-path'], capture_output=True).returncode:
         print('SKIP daemon: no xcrun (not a Mac)')
         return
-    subprocess.run(['xcrun', 'clang', '-arch', 'arm64', '-mmacosx-version-min=14.0', '-fobjc-arc', '-fsyntax-only', *WARN, *INCLUDES,
+    subprocess.run(['xcrun', 'clang', '-arch', 'arm64e', '-mmacosx-version-min=14.0', '-fobjc-arc', '-fsyntax-only', *WARN, *INCLUDES,
                     str(PKG / 'daemon/sm8750-rotated.m')], check=True)
-    print('PASS daemon: sm8750-rotated.m compiles for arm64 macOS')
+    print('PASS daemon: sm8750-rotated.m compiles for arm64e macOS')
 
 
 def kernel_checks(out, c_files=(), headers=()):
+    clang = os.environ.get('CLANG', 'clang')
     for source in c_files:
-        subprocess.run([cc(), '-std=c11', *KERNEL, *INCLUDES, '-c', str(source), '-o', str(out / 'k.o')], check=True)
+        subprocess.run([clang, '-std=c11', *KERNEL, *INCLUDES, '-c', str(source), '-o', str(out / 'k.o')], check=True)
     for header in headers:
         for language, std in (('c', 'c11'), ('c++', 'c++17')):
             probe = out / f'probe.{"c" if language == "c" else "cpp"}'
             probe.write_text(f'#include "{header}"\n')
-            compiler = cc() if language == 'c' else os.environ.get('CXX', 'c++')
+            compiler = clang if language == 'c' else os.environ.get('CLANGXX', 'clang++')
             flags = ['-fno-exceptions', '-fno-rtti'] if language == 'c++' else []
             subprocess.run([compiler, f'-std={std}', *KERNEL, *flags, *INCLUDES, '-c', str(probe), '-o', str(out / 'k.o')], check=True)
-    print(f'PASS kernel constraints: {len(c_files)} C files and {len(headers)} headers freestanding, '
+    print(f'PASS kernel constraints: {len(c_files)} C files and {len(headers)} shared header checks, freestanding, '
           'general registers only')
 
 
@@ -81,6 +77,9 @@ def main():
     want = set(args.only) or {'c', 'daemon', 'kernel'}
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
+        subprocess.run([sys.executable, PKG.parent / 'board-header.py', ROOT / 'boards/piano/board.toml',
+                        out / 'ErhaiSensorsBoard.h'], check=True)
+        INCLUDES.extend(['-I', str(out)])
         if 'c' in want:
             c_tests(out)
         if 'daemon' in want:
