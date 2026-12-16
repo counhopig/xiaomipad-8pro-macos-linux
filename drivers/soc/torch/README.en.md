@@ -1,3 +1,3 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 
-Four PM8550 sinks in pairs <1 4> and <2 3>. Disabled by default; ON lights both pairs at their rating (500 mA each, 1000 mA total). PMIC thermal/fault protection and write readback remain active. Enable the service with sm8750-torch=2. CLI: on [mA [seconds]], off, toggle, status. No default automatic deadline. Board parameters come from /chosen/erhai-torch.
+The Xiaomi Pad 8 Pro uses different LED wiring and current ratings from this four-channel implementation. The `piano` kernel collection omits `Sm8750Torch` and the system ships without a torch control command. `HardwareDiag` checks service availability. A missing service says nothing about the condition of the LEDs.

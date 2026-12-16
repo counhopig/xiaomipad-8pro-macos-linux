@@ -1,3 +1,3 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 
-PM8550 四路手电：两组通道 `<1 4>`、`<2 3>`，默认关闭；开启默认用满两组额定电流（每组 500 mA，共 1000 mA）。保留 PMIC 温控、故障关断和每次写后读回。`sm8750-torch=2` 启用控制服务，CLI 支持 `on [mA [seconds]]`、`off`、`toggle`、`status`。默认无自动关灯计时。板级参数由 `/chosen/erhai-torch` 提供。
+小米平板 8 Pro 的灯珠接线和额定电流与此目录中的四通道实现不同。当前 `piano` 内核集合不包含 `Sm8750Torch`，系统也不安装控制命令。`HardwareDiag` 只检查服务是否可用，服务缺失无法判断闪光灯硬件是否损坏。

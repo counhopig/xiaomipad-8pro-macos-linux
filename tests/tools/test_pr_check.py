@@ -391,9 +391,9 @@ class PrCheckTests(unittest.TestCase):
                 '// SPDX-License-Identifier: MIT OR GPL-2.0-only\n#pragma once\n',
                 encoding='utf-8',
             )
-            ub = repo / 'userland/torch'
+            ub = repo / 'userland/diag'
             ub.mkdir(parents=True)
-            (ub / 'erhai-torch.c').write_text(
+            (ub / 'hardware-diag.c').write_text(
                 '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint main(void) { return 0; }\n',
                 encoding='utf-8',
             )

@@ -792,11 +792,6 @@ paths = ["drivers/common/include/", "boards/piano/board.toml"]
 run = "bash drivers/common/include/tests/run.sh --sanitize"
 
 [[test]]
-name = "torch-cli-args"
-paths = ["userland/torch/"]
-run = "bash userland/torch/test-cli.sh --sanitize"
-
-[[test]]
 name = "osk-policy"
 paths = ["userland/osk/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/osk/tests/osk_policy.cpp -o $OUT/t && $OUT/t"

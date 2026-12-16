@@ -855,8 +855,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(agent['ProgramArguments'], ['/Applications/PianoStatus.app/Contents/MacOS/PianoStatus'])
         self.assertFalse(any('Camera' in path for path in util['REQUIRED']))
         self.assertNotIn('usr/local/bin/erhai-pen', util['REQUIRED'])
-        self.assertIn('usr/local/bin/erhai-torch', util['BINARIES'])
-        self.assertIn('usr/local/bin/erhai-torch', util['REQUIRED'])
+        self.assertNotIn('usr/local/bin/erhai-torch', util['BINARIES'])
+        self.assertNotIn('usr/local/bin/erhai-torch', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
         self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
         self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
@@ -868,7 +868,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), diagnostics, and VERSION.
         for rel in (
-            'userland/torch/erhai-torch.c',
+            'userland/gop-shot/gop-shot.c',
             'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.c',

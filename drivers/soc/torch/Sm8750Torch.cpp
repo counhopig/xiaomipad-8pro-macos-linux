@@ -303,7 +303,7 @@ bool Sm8750Torch::start(IOService *provider)
     return true;
   }
   thread_deallocate(t);
-  registerService();                               // erhai-torch and other drivers find it by class
+  registerService();                               // clients find it by class
   return true;
 }
 

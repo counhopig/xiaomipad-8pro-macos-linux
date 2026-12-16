@@ -15,7 +15,7 @@ import tomllib
 PROJECT = Path(__file__).resolve().parents[2]
 STATUS_APP = 'PianoStatus'
 BINARIES = (
-    'usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch',
+    'usr/local/bin/gop-shot',
     'usr/local/bin/hardware-diag',
     f'Applications/{STATUS_APP}.app/Contents/MacOS/{STATUS_APP}',
     'Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag',
@@ -83,7 +83,7 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'bench', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
     ]
     if sys.platform == 'darwin':
@@ -103,7 +103,6 @@ def _container_compile():
     signer = '/build/graphics-tools/rcodesign'
     for name, folder, src_file, frameworks in [
         ('gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
-        ('erhai-torch', 'torch', 'erhai-torch.c', ('CoreFoundation', 'IOKit')),
         ('erhai-bench', 'bench', 'erhai-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),
     ]:
         source = PROJECT / 'userland' / folder
