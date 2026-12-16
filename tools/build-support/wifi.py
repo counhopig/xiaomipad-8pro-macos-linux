@@ -20,7 +20,7 @@ KEXT = PROJECT / 'drivers/soc/wifi'
 
 
 def board():
-    return tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['wifi']
+    return tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['wifi']
 
 
 def kext_version():

@@ -3,6 +3,7 @@
 """Stage the boot manager launcher and the UniXNU.efi application, with the DarwinBoot loader, into a firmware tree."""
 import argparse
 import json
+import os
 import re
 from pathlib import Path
 import runpy
@@ -12,7 +13,8 @@ import tomllib
 
 def render_boot_board_header(board_cfg):
     """C constants for the menu drivers from boards/erhai/board.toml; a missing optional key disables its feature."""
-    spmi = board_cfg["adt"]["chosen"]["erhai-torch"]["u64"]
+    chosen = board_cfg["adt"]["chosen"]
+    spmi = (chosen.get("torch") or chosen["erhai-torch"])["u64"]
     inp = board_cfg["input"]
     boot = board_cfg.get("boot", {})
     stage0 = boot.get("stage0", {})
@@ -63,7 +65,7 @@ def main():
     repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path)
-    parser.add_argument("--board-config", type=Path, default=repo / "boards/erhai/board.toml")
+    parser.add_argument("--board-config", type=Path, default=repo / "boards" / os.environ.get("BOARD", "erhai") / "board.toml")
     parser.add_argument("--memory-map", type=Path, required=True)
     parser.add_argument("--esp-name", required=True, help="GPT name of the ESP that holds UniXNU.efi")
     args = parser.parse_args()
@@ -71,18 +73,31 @@ def main():
         parser.error("Expected an ASCII GPT partition label")
 
     firmware = args.firmware
+    board_dir = args.board_config.resolve().parent
+    os.environ.setdefault("BOARD", board_dir.name)
+    dts = sorted(board_dir.glob("*.dts"))
+    if len(dts) != 1:
+        raise ValueError(f"{board_dir}: expected one .dts file")
     board_cfg = tomllib.loads(args.board_config.read_text())
     board_memory = runpy.run_path(str(repo / "tools/fw-prepare-diagnostic.py"))["board_memory"]
     mem = runpy.run_path(str(repo / "tools/erhai-memory.py"))
-    layout = mem["load"](args.memory_map)
-    board_memory(board_cfg, layout)
+    layout = mem["load"](args.memory_map, dts[0])
+    board_memory(board_cfg, layout, dts[0])
 
     def replace_exact(text, old, new, label):
         if text.count(old) != 1:
             raise ValueError(f"Unexpected {label} source (expected 1 match for {old!r})")
         return text.replace(old, new)
 
-    board = firmware / "Platforms/OnePlus/erhaiPkg"
+    board_name = board_dir.name
+    if board_name == "piano":
+        package_dir = firmware / "Platforms/Xiaomi/pianoPkg"
+    elif board_name == "erhai":
+        package_dir = firmware / "Platforms/OnePlus/erhaiPkg"
+    else:
+        raise ValueError(f"Unsupported board {board_name!r} for the UEFI stage")
+    pkg = f"{board_name}Pkg"
+    board = package_dir
     driver = board / "DarwinLoader"
     driver.mkdir()
 
@@ -154,7 +169,7 @@ def main():
     rt_dir = board / "RtPropertiesLib"
     rt_dir.mkdir()
     for name in ("RtPropertiesLib.c", "RtPropertiesLib.inf"):
-        shutil.copyfile(repo / "firmware/erhai" / name, rt_dir / name)
+        shutil.copyfile(repo / "firmware" / board_name / name, rt_dir / name)
 
     product_name = board_cfg["adt"]["product"]["string"]["product-name"]
     cfg_c = unixnu_lib / "Config.c"
@@ -182,22 +197,22 @@ def main():
         "MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf",
         "SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf",
         "MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf",
-        "erhaiPkg/BootManager/ErhaiButtonsDxe.inf",
-        "erhaiPkg/BootManager/UniXNULaunchDxe.inf",
+        f"{pkg}/BootManager/ErhaiButtonsDxe.inf",
+        f"{pkg}/BootManager/UniXNULaunchDxe.inf",
     ]
     # The application links the Darwin loader as a NULL library. A RAM boot firmware carries it in its volume; the
     # ESP firmware does not (tools/uefi-ufs-stage.py drops it).
     app = "UniXNUPkg/Application/UniXNU/UniXNU.inf"
 
-    old = "erhaiPkg/Diagnostic/Banner.inf"
-    dsc = board / "erhai.dsc"
+    old = f"{pkg}/Diagnostic/Banner.inf"
+    dsc = board / f"{board_name}.dsc"
     dsc_text = replace_exact(
         dsc.read_text(),
         "[Components]",
         "  UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf\n\n[Components]",
-        "erhai.dsc UniXNULib",
+        f"{board_name}.dsc UniXNULib",
     )
-    app_component = app + " {\n    <LibraryClasses>\n      NULL|erhaiPkg/DarwinLoader/DarwinLoader.inf\n  }"
+    app_component = app + f" {{\n    <LibraryClasses>\n      NULL|{pkg}/DarwinLoader/DarwinLoader.inf\n  }}"
     rt_null_libs = (
         "    <LibraryClasses>\n"
         "      DebugLib|MdePkg/Library/BaseDebugLibNull/BaseDebugLibNull.inf\n"
@@ -209,22 +224,22 @@ def main():
             dsc_mods.append(m + " {\n" + rt_null_libs + "  }")
         elif m == "MdeModulePkg/Universal/ResetSystemRuntimeDxe/ResetSystemRuntimeDxe.inf":
             dsc_mods.append(m + " {\n" + rt_null_libs +
-                            "      NULL|erhaiPkg/RtPropertiesLib/RtPropertiesLib.inf\n  }")
+                            f"      NULL|{pkg}/RtPropertiesLib/RtPropertiesLib.inf\n  }}")
         else:
             dsc_mods.append(m)
-    dsc.write_text(replace_exact(dsc_text, old, "\n  ".join([*dsc_mods, app_component]), "erhai.dsc components"))
+    dsc.write_text(replace_exact(dsc_text, old, "\n  ".join([*dsc_mods, app_component]), f"{board_name}.dsc components"))
 
-    fdf = board / "erhai.fdf"
+    fdf = board / f"{board_name}.fdf"
     s = replace_exact(
         fdf.read_text(),
         "  APRIORI DXE {\n    INF " + old + "\n  }",
         "  APRIORI DXE {\n" + "".join("    INF " + m + "\n" for m in mods) + "  }",
-        "erhai.fdf APRIORI",
+        f"{board_name}.fdf APRIORI",
     )
-    fdf.write_text(replace_exact(s, "  INF " + old, "\n".join("  INF " + m for m in [*mods, app]), "erhai.fdf INF"))
+    fdf.write_text(replace_exact(s, "  INF " + old, "\n".join("  INF " + m for m in [*mods, app]), f"{board_name}.fdf INF"))
 
     memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-    mapped, eligible = mem["fd_map"](layout, memory.read_text())
+    mapped, eligible = mem["fd_map"](layout, memory.read_text(), dts[0])
     memory.write_text(mapped)
     check_mailbox_mapping(mapped, board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
     (driver / "ErhaiMemory.h").write_text(mem["c_header"](layout, eligible))

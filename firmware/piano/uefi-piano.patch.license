@@ -1,0 +1,3 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Origin: derived from firmware/erhai/uefi-erhai.patch and xiaomi-pad-8-pro-development/android_device_xiaomi_piano-uefi@31545f9 (uefi/pianoPkg).
+The files it adds carry Project Mu BSD-2-Clause-Patent headers where they have one.

@@ -126,7 +126,7 @@ def touch_firmware():
 
 def video_firmware():
     """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
-    member = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['video']['firmware_path']
+    member = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['video']['firmware_path']
     pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
     pin, = [f for f in pins['file'] if f['path'] == member]
     src = PROJECT / 'firmware/vendor/erhai' / member
@@ -139,7 +139,7 @@ def video_firmware():
 def display_override(work):
     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
     driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
-    display = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['display']
+    display = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['display']
     width, height = display['panel']['active']
     hidpi = display['hidpi']
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
@@ -355,7 +355,7 @@ def _recipe_volume_digests(profile_path):
         if vol == 'Data':
             h.update(json.dumps(cfg.get('settings', {}), sort_keys=True).encode() + b'\0')
             # seed_settings.py reads [desktop] (keyboard types) from the board file.
-            board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())
+            board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())
             h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
             for script in ('image/seed_settings.py', 'image/data-template.sh', 'image/build_volumes.py'):

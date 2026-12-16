@@ -54,8 +54,8 @@ MENU = 'EFI/UniXNU/unixnu.toml'
 MEMORY_RULES = REPO / 'tools/erhai-memory.py'
 HOOK_TOOL = REPO / 'tools/boot-hook.py'
 AVBTOOL = REPO / 'tools/build-support/avbtool.py'
-BOARD_TOML = REPO / 'boards/erhai/board.toml'
-GOP_TOML = REPO / 'boards/erhai/gop.toml'
+BOARD_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')
+GOP_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'gop.toml')
 STAGE0_META_MAGIC = b'STAGE0-META-V1\0\0'
 STAGE0_SDAM_BYTES = 8
 # XNU 0056 timed warm reset (machine_routines.c). Measured OPD2413 fresh-install first boots (flattening

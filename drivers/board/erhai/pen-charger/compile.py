@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile the board's CPS8601 inductive pen charger driver."""
 from pathlib import Path
+import os
 import runpy
 import sys
 import tomllib
@@ -52,7 +53,7 @@ def main() -> None:
     repo = Path('/project')
     here = Path(__file__).resolve().parent
     work = Path('/build/pen-charger')
-    write_board_header(repo / 'boards/erhai/board.toml', work / 'ErhaiPenChargerBoard.h')
+    write_board_header((repo / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml'), work / 'ErhaiPenChargerBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
     drivers['compile_driver']('ErhaiPenCharger', [here / 'ErhaiPenCharger.cpp'],
                               [here, work, repo / 'drivers/soc/power', repo / 'drivers/common/tlmm'],

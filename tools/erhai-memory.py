@@ -3,12 +3,22 @@
 """Extract shareable physical RAM intervals from the target's live flattened device tree."""
 import argparse
 import json
+import os
 from pathlib import Path
 import re
 import struct
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = 4096
+
+
+def board_dts(board=None):
+    """The active board's device tree template (BOARD or --board, default erhai)."""
+    name = board or os.environ.get('BOARD') or 'erhai'
+    files = sorted((ROOT / 'boards' / name).glob('*.dts'))
+    if len(files) != 1:
+        raise ValueError(f'boards/{name}: expected one .dts file, found {[p.name for p in files]}')
+    return files[0]
 
 
 def merge(intervals):
@@ -74,7 +84,7 @@ def pairs(data):
     return [[a, a+n] for a, n in struct.iter_unpack('>QQ', data) if n]
 
 
-def extract(path):
+def extract(path, dts=None):
     dt, retained = nodes(path.read_bytes())
     for node in ('', '/reserved-memory'):
         if any(int.from_bytes(dt[node][key], 'big') != 2 for key in ('#address-cells', '#size-cells')):
@@ -92,11 +102,11 @@ def extract(path):
             hlos.extend(pairs(prop['reg']))
         if path.startswith('/reserved-memory/') and path.count('/') == 2 and 'reg' in prop:
             retained.extend(pairs(prop['reg']))
-    layout = physical_layout(banks, hlos, retained)
+    layout = physical_layout(banks, hlos, retained, dts)
     return {name: layout[name] for name in ('banks', 'granted', 'reserved')}
 
 
-def physical_layout(banks, hlos, reserved):
+def physical_layout(banks, hlos, reserved, dts=None):
     retained = list(reserved)
     for rows in (banks, hlos, reserved):
         if any(type(a) is not int or type(b) is not int or not 0 <= a < b < 1 << 64 for a,b in rows):
@@ -106,7 +116,7 @@ def physical_layout(banks, hlos, reserved):
         raise ValueError('DDR banks overlap')
     # Include the board's firmware display, hypervisor and ramoops reservations
     # even when ABL omits their named nodes in the live Linux FDT.
-    board = (ROOT / 'boards/erhai/erhai.dts').read_text().split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
+    board = (Path(dts) if dts else board_dts()).read_text().split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
     for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
         retained.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
     hlos = merge(hlos)
@@ -127,18 +137,18 @@ def physical_layout(banks, hlos, reserved):
                 excluded=subtract([span], high), outside=low)
 
 
-def load(path):
+def load(path, dts=None):
     if not path or not Path(path).is_file():
-        raise ValueError('Provide --memory-map from tools/erhai-memory.py --fdt TARGET.dtb --output erhai-memory.json')
+        raise ValueError('Provide --memory-map from tools/erhai-memory.py --fdt TARGET.dtb --output <board>-memory.json')
     record = json.loads(Path(path).read_text())
-    return physical_layout(record['banks'], record['granted'], record['reserved'])
+    return physical_layout(record['banks'], record['granted'], record['reserved'], dts)
 
 
 def intersection(rows, start, end):
     return [[max(a,start),min(b,end)] for a,b in rows if a < end and start < b]
 
 
-def fd_map(info, text):
+def fd_map(info, text, dts=None):
     """Keep boot-owned low buffers until handoff; only offer real ABL pages."""
     low = info['outside']
     covered, fixed, rows = [], [], []
@@ -179,7 +189,7 @@ def fd_map(info, text):
     for i,(a,b) in enumerate(info['main']):
         additions.append(row('XNU_RAM' if not i else f'XNU_RAM{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
     # Map the complete retained console, framebuffer report and pmsg region.
-    dts = (ROOT/'boards/erhai/erhai.dts').read_text()
+    dts = (Path(dts) if dts else board_dts()).read_text()
     match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>',dts)
     a,b = pairs(struct.pack('>4I',*(int(x,0) for x in match[1].split())))[0]
     additions.append(row('Ramoops',a,b,'AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN'))
@@ -238,8 +248,9 @@ if __name__ == '__main__':
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--fdt', type=Path, required=True)
     p.add_argument('--output', type=Path, required=True)
+    p.add_argument('--board', help='board name under boards/ (default: $BOARD or erhai)')
     args = p.parse_args()
-    info = extract(args.fdt)
+    info = extract(args.fdt, board_dts(args.board))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(info, indent=2) + '\n')
     print(args.output)

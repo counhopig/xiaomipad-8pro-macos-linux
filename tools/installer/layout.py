@@ -3,6 +3,7 @@
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-mainline
 # 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, tools/prepare-dualboot.py (adapted).
 """Read sgdisk reports and plan the supported board layouts. No device IO."""
+import os
 import re
 import runpy
 import tomllib
@@ -10,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CFG = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['installer']
+CFG = tomllib.loads(((REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['installer']
 SECTOR = CFG['sector_bytes']
 MIB = 1024 ** 2
 GIB = 1024 ** 3

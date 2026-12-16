@@ -31,7 +31,7 @@ import tomllib
 import zlib
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULT_BOARD = REPO / 'boards/erhai/board.toml'
+DEFAULT_BOARD = (REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')
 DEFAULT_AVBTOOL = REPO / 'tools/build-support/avbtool.py'
 
 PAGE = 4096
@@ -126,7 +126,8 @@ def load_board_config(board_path, gop_path=None):
     if isinstance(spmi_src, dict) and 'spmi_core' in spmi_src:
         spmi = (spmi_src['spmi_core'], spmi_src['spmi_cnfg'], spmi_src['spmi_obsv'], spmi_src['spmi_chnl'])
     else:
-        torch = raw.get('adt', {}).get('chosen', {}).get('erhai-torch', {}).get('u64', {})
+        chosen = raw.get('adt', {}).get('chosen', {})
+        torch = (chosen.get('torch') or chosen.get('erhai-torch', {})).get('u64', {})
         need(all(k in torch for k in ('spmi-core', 'spmi-config', 'spmi-observer', 'spmi-channels')),
              f'{board_path}: missing SPMI arbiter base addresses')
         spmi = (torch['spmi-core'], torch['spmi-config'], torch['spmi-observer'], torch['spmi-channels'])

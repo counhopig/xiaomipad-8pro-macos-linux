@@ -16,9 +16,9 @@ import tomllib
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-BOARD = ROOT / "boards/erhai"
+BOARD = ROOT / "boards" / os.environ.get("BOARD", "erhai")
 ADT = ROOT / "boot/adt"
-BASE_ARGS = "-v pstore-console=0xAFFFA0000 pstore-console-size=0x40000"
+BASE_ARGS = None  # derived from pins/firmware.lock.toml per board
 # The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
 # /chosen/unique-chip-id: the loader replaces this placeholder, and board.toml's mac-address-wifi0, with the values the
 # installer wrote to EFI/DARWIN/IDENTITY.BIN on the ESP. A boot without that file keeps both placeholders.
@@ -154,7 +154,7 @@ def main():
     for name in ("kc", "fd", "dtb", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--adt-tools", type=Path, default=ADT)
-    parser.add_argument("--board-config", type=Path, default=BOARD / "board.toml")
+    parser.add_argument("--board-config", type=Path)
     parser.add_argument("--root-volume-uuid")
     parser.add_argument("--abl-splash-region", action="store_true",
                         help="Restore the stock splash reservation in the ABL DTB")
@@ -175,12 +175,20 @@ def main():
         parser.error("Data payloads require --root-image and --trust-inventory from final APFS bytes")
     if args.project_image and not args.data_seed:
         parser.error("--project-image follows the Data seed in the bundle; supply --data-seed")
-    config_path = args.board_config.resolve()
+    global BOARD, BASE_ARGS
+    config_path = (args.board_config or BOARD / "board.toml").resolve()
+    BOARD = config_path.parent
+    os.environ["BOARD"] = BOARD.name
+    board_dts = sorted(BOARD.glob("*.dts"))
+    if len(board_dts) != 1:
+        parser.error(f"{BOARD}: expected one .dts file")
     board = tomllib.loads(config_path.read_text())
     board_memory = runpy.run_path(str(ROOT / "tools/fw-prepare-diagnostic.py"))["board_memory"]
     memory = runpy.run_path(str(ROOT / "tools/erhai-memory.py"))
-    layout = memory['load'](args.memory_map)
-    _, _, dts = board_memory(board, layout)
+    layout = memory['load'](args.memory_map, board_dts[0])
+    _, _, dts = board_memory(board, layout, board_dts[0])
+    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD.name]
+    BASE_ARGS = f"-v pstore-console={config['ramoops_base'] + config['console_offset']:#x} pstore-console-size={config['console_size']:#x}"
     if args.root_volume_uuid is None:
         args.root_volume_uuid = board["payload"]["adt"]["root_match_volume_uuid"]
     if args.boot_args is None:
@@ -192,7 +200,6 @@ def main():
     if args.project_image and "project-image=1" not in args.boot_args.split():
         args.boot_args += " project-image=1"
     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
-    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())["erhai"]
     output = args.output.resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     if args.esp_bundle and args.esp_bundle.resolve() == output:

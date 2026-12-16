@@ -1,0 +1,959 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Piano (Xiaomi Pad 8 Pro, SM8750) board parameters for the base port.
+# Sources: linux-sm8750 sm8750-xiaomi-piano.dts / panel-novatek-nt36532.c / piano-camera.dtsi,
+# UniXNU-piano configs/package/docs, and the 16 GiB running-DT evidence.
+# Sections prefixed TODO(piano) are placeholders for drivers/firmware still carrying erhai hardware.
+# Mac17,11 identity for the mac17j collection; board hardware comes from piano.dts.
+[payload.adt]
+chip_id = "6050"
+unique_chip_id = "required"
+packed_data_ramdisk = true
+root_match_volume_uuid = "84581E99-85BE-4957-AC53-2947E887B3E4"
+
+[adt.root.string]
+model = "Mac17,11"
+target-type = "K114c"
+target-sub-type = "K114cAP"
+compatible = "K114cAP"
+
+[adt.chosen.string]
+osenvironment = "main"
+crypto-hash-method = "sha2-384"
+# The Preboot volume of the system disk, which the kernel mounts before launchd starts (image/build_volumes.py).
+owner-preboot-uuid = "0BAB6062-B9B4-4F63-BA6D-B774C1509568"
+# The volume group of the System and Data volumes, as iBoot gives it: kern.bootuuid, which launchd's dyld (libignition) reads
+# to find the group's boot directory in Preboot. Also image/build_volumes.py UUID['Data'] and the kernel's
+# XNU_OWNER_DATA_VOLUME_UUID (droidvm/0008); tests/build/test_build_cache.py keeps the three equal.
+boot-uuid = "8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6"
+
+[adt.chosen.u32]
+board-id = 4
+security-domain = 1
+kernel-ctrr-to-be-enabled = 0
+display-scale = 2
+
+[adt.chosen.bytes]
+boot-manifest-hash = "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+syscfg-v2-data = "ffffffffffffffffffffffffffffffffffffffffffffffff"
+mac-address-wifi0 = "025049414e01"
+
+# Development boot policy for the native macOS system image (see SECURITY.md). lp-sip0 = 2 leaves
+# SIP's filesystem protection off. lp-sip1 = 1 leaves the root volume unauthenticated: no Apple-signed
+# boot manifest can seal it.
+[adt.chosen.asmb.u64]
+lp-sip0 = 2
+
+[adt.chosen.asmb.u32]
+lp-sip1 = 1
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 0
+
+[adt.product.u32]
+# MobileGestalt UniqueDeviceID v2 derives "%08X-%016llX" from /chosen/{chip-id,unique-chip-id}; without it,
+# legacy v0 requires /chosen/mac-address-bluetooth0 (absent under --no-bt-address) and returns NULL.
+udid-version = 2
+
+[adt.product.string]
+product-name = "Xiaomi Pad 8 Pro"
+product-soc-name = "Snapdragon 8 Elite"
+fdr-product-type = "Mac17,11"
+# MobileGestalt_copy_productTypeDescForAnalytics_obj (apsd client-cert provisioning) and OSAnalytics modelCode read /product/sub-product-type.
+sub-product-type = "Mac17,11"
+
+[usb.repeater]
+# Linux sm8750-xiaomi-piano.dts pmih0108_eusb2_repeater: amplitude 0x0e, res-fsdif 0x01,
+# disconnect threshold 0x07, squelch -3000 mV (index 3), pre-emphasis 0x06.
+tuning = [[0x51, 0x0e], [0x52, 0x01], [0x53, 0x07], [0x54, 0x03], [0x57, 0x06]]
+
+[usb.host]
+# Linux sm8750-xiaomi-piano.dts: SBU mux dioo,dio4485 on i2c3 at 0x42; orientation TLMM GPIO61.
+sbu_mux = "dioo,dio4485"
+sbu_i2c_bus = 3
+sbu_i2c_address = 0x42
+# SDAM2 bytes chosen for this port (piano firmware uses 0x48 restart, 0x49 bootflag, 0x4a bootguard,
+# 0x70 boot site, 0x72..0x75 RTC offset; the base erhai sleep/poll layout uses 0x68..0x6f).
+trace_sdam_offset = 0x62
+# pmk8550 SDAM5 and SDAM6 PON log FIFOs, read only (same SM8750 PMIC).
+pon_log_ppids = [0x074, 0x075]
+
+[display.panel]
+# Linux sm8750-xiaomi-piano.dts panel@0 (Novatek NT36532, CSOT 42-02-0a default; BOE 35-02-0b differs in
+# d1/vendor block/b2-b3 order, driver port pending) and panel-novatek-nt36532.c piano_csot.
+model = "Novatek NT36532 CSOT P81"
+size_mm = [239, 163]
+active = [3200, 2136]
+# piano_dsc_cfg: DSC 1.1, 10 bpc, 8 bpp, slice 800x24, two slices a link, block prediction.
+dsc = { version = [1, 1], bpc = 10, bpp = 8, slice = [800, 24], slices_per_link = 2, block_prediction = true }
+# piano_init_sequence (CSOT variant), excluding sleep-out/display-on and the rate-dependent b2/b3 writes.
+# TODO(piano): base DPU cold path hardcodes RGB888/24 bpp and does not send the rate-dependent b2/b3.
+on_commands = [
+  [0xff, 0x27],
+  [0xfb, 0x01],
+  [0xd0, 0x31],
+  [0xd1, 0x20],
+  [0xd2, 0x38],
+  [0xde, 0x43],
+  [0xdf, 0x02],
+  [0xff, 0x23],
+  [0xfb, 0x01],
+  [0x00, 0x80],
+  [0x01, 0x84],
+  [0x05, 0x2d],
+  [0x06, 0x00],
+  [0x11, 0x04],
+  [0x12, 0x2c],
+  [0x15, 0x9e],
+  [0x16, 0x16],
+  [0x29, 0x0a],
+  [0x30, 0xff],
+  [0x31, 0xfe],
+  [0x32, 0xfd],
+  [0x33, 0xfb],
+  [0x34, 0xf8],
+  [0x35, 0xf5],
+  [0x36, 0xf3],
+  [0x37, 0xf2],
+  [0x38, 0xf2],
+  [0x39, 0xf2],
+  [0x3a, 0xef],
+  [0x3b, 0xec],
+  [0x3d, 0xe9],
+  [0x3f, 0xe5],
+  [0x40, 0xe5],
+  [0x41, 0xe5],
+  [0x2a, 0x13],
+  [0x45, 0xff],
+  [0x46, 0xf4],
+  [0x47, 0xe7],
+  [0x48, 0xda],
+  [0x49, 0xcd],
+  [0x4a, 0xc0],
+  [0x4b, 0xb3],
+  [0x4c, 0xb1],
+  [0x4d, 0xb1],
+  [0x4e, 0xb1],
+  [0x4f, 0x95],
+  [0x50, 0x79],
+  [0x51, 0x5c],
+  [0x52, 0x58],
+  [0x53, 0x58],
+  [0x54, 0x58],
+  [0x2b, 0x0e],
+  [0x58, 0xff],
+  [0x59, 0xfb],
+  [0x5a, 0xf7],
+  [0x5b, 0xf3],
+  [0x5c, 0xef],
+  [0x5d, 0xe3],
+  [0x5e, 0xd8],
+  [0x5f, 0xd6],
+  [0x60, 0xd6],
+  [0x61, 0xd6],
+  [0x62, 0xc8],
+  [0x63, 0xb7],
+  [0x64, 0xaa],
+  [0x65, 0xa8],
+  [0x66, 0xa8],
+  [0x67, 0xa8],
+  [0xff, 0x10],
+  [0xfb, 0x01],
+  [0x51, 0x0f, 0xff],
+  [0x53, 0x24],
+  [0xff, 0x25],
+  [0xfb, 0x01],
+  [0x0f, 0x20],
+  [0xff, 0x27],
+  [0xfb, 0x01],
+  [0x13, 0x00],
+  [0x14, 0x11],
+  [0xff, 0x2a],
+  [0xfb, 0x01],
+  [0xc4, 0x82],
+  [0xff, 0x26],
+  [0xfb, 0x01],
+  [0x3b, 0x06],
+  [0x4b, 0x06],
+  [0xff, 0x22],
+  [0xfb, 0x01],
+  [0xc4, 0x06],
+  [0xff, 0xf0],
+  [0xfb, 0x01],
+  [0xfa, 0x05],
+  [0x76, 0x16],
+  [0xff, 0x10],
+  [0xfb, 0x01],
+  [0x3b, 0x03, 0x6a, 0x44, 0x04, 0x04, 0x00],
+  [0x90, 0x03],
+  [0x91, 0xab, 0xa8, 0x00, 0x18, 0xd2, 0x00, 0x00, 0x00, 0x02, 0x9f, 0x00, 0x0b, 0x04, 0x86, 0x02, 0xdc],
+  [0x92, 0x10, 0xf0],
+  [0x9d, 0x01],
+]
+
+[[display.panel.modes]]
+hz = 144
+horizontal_per_link = [21, 16, 16]
+vertical = [68, 2, 104]
+
+[[display.panel.modes]]
+hz = 120
+horizontal_per_link = [117, 16, 16]
+vertical = [68, 2, 104]
+
+[[display.panel.modes]]
+hz = 90
+horizontal_per_link = [309, 16, 16]
+vertical = [68, 2, 104]
+
+[[display.panel.modes]]
+hz = 60
+horizontal_per_link = [117, 16, 16]
+vertical = [2378, 2, 104]
+
+[display.panel.power]
+# Linux piano panel: vddio = L12B (vreg_l12b_1p9), VSP/VSN fixed 5.8 V on GPIO117/118, reset GPIO98.
+# supply_off_delay_ms = {2,3,2}; display-off 20 ms, sleep-in 100 ms, sleep-out 120 ms.
+# TODO(piano): piano reset is 1/10ms, 0/3ms, 1/3ms, 0/15ms (four edges); base cold path has three edges.
+vddio = "ldob12"
+vsp_gpio = 117
+vsn_gpio = 118
+reset_gpio = 98
+on_ms = [2, 2, 2]
+reset_ms = [10, 3, 3]
+off_ms = [2, 3, 2]
+sleep_out_ms = 120
+display_on_ms = 10
+display_off_ms = 20
+sleep_in_ms = 100
+
+[display.hidpi]
+# 3200x2136 panel, same Apple display identity family as the base (Xiaomi panel ProductID 0x8750 per Leo's docs).
+vendor_id = 0x610
+product_id = 0x8750
+scales_percent = [150, 175, 200, 225, 250]
+
+[tlmm]
+# Linux sm8750-xiaomi-piano.dts: gpio-reserved-ranges = <36 4>, <48 4>, <74 1>.
+reserved_ranges = [[36, 4], [48, 4], [74, 1]]
+
+[wifi]
+# Linux sm8750-xiaomi-piano.dts wcn7860-pmu and pcie0/pcieport0.
+wlan_en = 16
+sw_ctrl = 18
+perst = 102
+clkreq = 103
+wake = 104
+bt_en = [5, 3]
+
+[[wifi.rails]]
+supply = "vddio"
+regulator = "vreg_l3f_1p8"
+resource = "ldof3"
+initial_mode = "hpm"
+min_mv = 1800
+max_mv = 1800
+
+[[wifi.rails]]
+supply = "vddio1p2"
+regulator = "vreg_l2f_1p2"
+resource = "ldof2"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1200
+
+[[wifi.rails]]
+supply = "vddaon"
+regulator = "vreg_s5f_0p88"
+resource = "smpf5"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1000
+
+[[wifi.rails]]
+supply = "vdddig"
+regulator = "vreg_s4d_0p88"
+resource = "smpd4"
+initial_mode = "hpm"
+min_mv = 876
+max_mv = 1036
+
+[[wifi.rails]]
+supply = "vddrfa1p2"
+regulator = "vreg_s7i_1p31"
+resource = "smpi7"
+initial_mode = "hpm"
+min_mv = 1312
+max_mv = 1340
+
+[[wifi.rails]]
+supply = "vddrfa1p8"
+regulator = "vreg_s3g_1p86"
+resource = "smpg3"
+initial_mode = "lpm"
+min_mv = 1864
+max_mv = 2000
+
+[[wifi.rails]]
+supply = "vdda-phy"
+regulator = "vreg_l1f_0p88"
+resource = "ldof1"
+initial_mode = "hpm"
+min_mv = 880
+max_mv = 920
+
+[[wifi.rails]]
+supply = "vdda-pll"
+regulator = "vreg_l3g_1p2"
+resource = "ldog3"
+initial_mode = "hpm"
+min_mv = 1200
+max_mv = 1256
+
+# WCN7860 firmware from OS4.0.6.0 image/peach (xiaomipad-8pro-mainline firmware/piano-wlan.json; ath12k names mapped).
+[[wifi.firmware]]
+name = "amss20.bin"
+size = 6930496
+sha256 = "90e365a5371c7fb698943e45a0b26e60edbba17d4e9f1e5bf9fdc673538a97fc"
+sbl_sha256 = "fd913b3ef49e52894c05861173a268c997db25e81ebcae4d98f3b39a388c24fe"
+
+[[wifi.firmware]]
+name = "phy_ucode20.elf"
+size = 290816
+sha256 = "4bf06f45dd95b86b0ae9c9f281d6315b9d6bc846995dbee888ea9a2a00ad9327"
+
+[[wifi.firmware]]
+name = "aux_ucode20.elf"
+size = 61440
+sha256 = "28c4bd3137e223e9d9af67c84fc83e67f4c664fc9936bebe1eb9b3083b6eff5e"
+
+[[wifi.firmware]]
+name = "bdwlan.elf"
+size = 125272
+sha256 = "450fc0013f47e940f8231985f02958b0ab4b899b09c05d5944b804619ba47e14"
+
+[[wifi.firmware]]
+name = "regdb.bin"
+size = 24278
+sha256 = "6d6e4dbfa1e657ec26062a9ad594a1e549606451463c120d8c2404b257777bec"
+
+[[wifi.firmware]]
+name = "qdss_trace_config_v2.cfg"
+size = 6241
+sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
+
+[adsp]
+# Linux sm8750-xiaomi-piano.dts / Leo PianoAdsp.h: adspslpi 0xb8200000+0x5780000, q6-adsp-dtb 0x9ed80000+0x80000.
+image_base = 0xb8200000
+image_size = 0x5780000
+dtb_base = 0x9ed80000
+dtb_size = 0x80000
+smem = 0x81d00000
+smem_size = 0x200000
+mutex = 0x01f43000
+ipcc = 0x00406000
+aoss = 0x0c300000
+rsc_drv = 0x16520000
+rsc_tcs_offset = 0xd00
+cmd_db = 0x81c60000
+cmd_db_size = 0x20000
+soccp_base = 0x9ec00000
+soccp_size = 0x180000
+
+[audio]
+# Linux piano: four FourSemi FS19xx on i2c_hub_0 (gpio64/65), TDM pins 121-124, 4 slots x 32 bit at 48 kHz.
+amp_backend = "fs19xx"
+tlmm = 0x0f100000
+smmu = 0x15000000
+smmu_size = 0x100000
+pcm_stream_groups = [[0x1001, 0x80], [0x1041, 0x20]]
+i2c_pins = [[64, 65]]
+# Address order 0x34, 0x35, 0x36, 0x37 -> TDM slots 2, 0, 3, 1 (Leo AudioHw.h kAmps).
+amp_channels = [[2, 0, 3, 1]]
+reset_gpios = [129, 108, 128, 107]
+amp_addresses = [0x35, 0x37, 0x34, 0x36]
+tdm_pins = [121, 122, 123, 124]
+tdm_slots = 4
+slot_width = 32
+sample_rate = 48000
+speaker_mix = []
+
+[power]
+battery_layout = "xiaomi-mca"
+gauge_pins = [[52, 53], [12, 13]]
+gauge_address = 0x55
+design_capacity_mah = 9200
+fixed_pd_mv = 9000
+fixed_pd_max_input_ua = 3000000
+pump_source_5v_input_ua = 2000000
+otg_boost_ma = 1250
+glink_channel = "PMIC_RTR_ADSP_APPS"
+ucsi_connector = 1
+
+[power.pump]
+# Linux piano: SC8541 at 0x6a on i2c5 (gpio52/53, qup1_se5), same bus as pack A's BQ27Z561.
+# Leo ChargePump.h: BUSOVP 11000 mV, BATOVP 4800 mV / BATOCP 8000 mA.
+chip = "sc8541"
+tlmm = 0x0f100000
+address = 0x6a
+primary_pins = [52, 53]
+secondary_pins = [52, 53]
+irq_gpio = 0
+usbss_pins = [44, 45]
+battery_overvoltage_uv = 4850000
+input_overcurrent_ua = 4500000
+connectors = ["battery-connector", "usb-connector"]
+
+[stylus.charger]
+# Linux sm8750-xiaomi-piano.dts: SC96231 pen transmitter at 0x38 on i2c13 (gpio20/21, qup2_se5),
+# enable GPIO14, lp-enable GPIO99, hall GPIO200/196/201/197/55/59, keyboard GPIO80/11, IRQ GPIO78.
+tlmm = 0x0f100000
+address = 0x38
+i2c_pins = [20, 21]
+irq_gpio = 78
+enable_gpio = 14
+lp_enable_gpio = 99
+hall_gpios = [200, 196, 201, 197, 55, 59]
+keyboard_gpios = [80, 11]
+sleep_gpio = 99
+scan_gpio = 14
+sw_en_gpio = 78
+off_state_gpio = 14
+ocp_threshold = 500
+ovp_threshold = 12000
+lvp_threshold = 4000
+fod_threshold = 400
+hboost_default_mv = 7000
+hboost_attach_mv = 10000
+
+[thermal]
+# Leo PianoThermal AdcChannels.h: connector = PMIH0108 0x747 gen4 (340/15us), connector2 = PM8550 0x14b gen3 (1360/200us).
+connectors = [
+    { name = "usb-connector", label = "pmih010x_conn_therm", reg = 0x747, gen = 4, settle_us = 15, decimation = 340 },
+    { name = "battery-connector", label = "pm8550_conn_therm2", reg = 0x14b, gen = 3, settle_us = 200, decimation = 1360 },
+]
+
+[display.backlight]
+# Linux piano: primary KTZ8866 at 0x11 on I2C hub 3 (gpio70/71), secondary at 0x11 on i2c8 (gpio0/1),
+# HWEN GPIO2, six sinks (0x3f), 11-bit code; Leo Ktz8866.h bootPercent 75 -> 1535.
+# TODO(piano): the base ErhaiBacklight driver uses KTZ8868 codes and its calibration table; KTZ8866 needs porting.
+tlmm = 0x0f100000
+i2c_pins = [[70, 71], [0, 1]]
+address = 0x11
+led_sources = [0, 1, 2, 3, 4, 5]
+default_level = 1535
+
+[desktop]
+# Piano cover keyboard: Nanosic WN8030 (vendor 0x1af4, product 0x504b = 20555); development USB keyboard 20565.
+keyboard_types = { "20555-6900-0" = 40, "20565-6900-0" = 40 }
+
+# TODO(piano): the base keyboard driver is the erhai UART cover. Piano is Nanosic WN8030 on i2c6 (addr 0x4c,
+# gpio56/57, status GPIO95, data/IRQ GPIO97, reset GPIO188, sleep GPIO3, fw nanosic/piano/MCU_Upgrade.bin).
+# The keys below are placeholders from the erhai schema so board-header.py can generate until the driver is ported.
+[keyboard]
+# Absolute axis limits and resolution from oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3.
+touchpad_x_max = 2764
+touchpad_y_max = 1630
+touchpad_counts_per_mm = 23
+uart = 0x00880000
+wrapper = 0x008c0000
+gcc = 0x00100000
+tlmm = 0x0f100000
+uart_spi = 373
+tx_pin = 2
+rx_pin = 3
+direction_pin = 83
+supply_pin = 85
+detect_pin = 96
+baud = 921600
+vote_register = 0x52010
+engine_cbcr = 0x1e004
+engine_vote_bit = 4
+engine_rcg = 0x1e014
+# QUPv3_2 wrapper, exact stream in the apps SMMU.
+smmu = 0x15000000
+smmu_size = 0x100000
+wrapper_sid = 0x423
+
+[keyboard.layout]
+# Mac key positions for the cover, applied in the driver so that the login window and every
+# installed system get them; a user's own modifier keys setting applies on top. Usages are HID
+# Keyboard page codes. The cover reports its modifiers in Windows order: Alt next to the space
+# bar, GUI (Command on a Mac) further out, and Control right of the right Alt. A Mac keyboard has
+# Command next to the space bar on both sides and Option outside it.
+modifiers = { 0xe2 = 0xe3, 0xe3 = 0xe2, 0xe6 = 0xe7, 0xe7 = 0xe6, 0xe4 = 0xe6 }
+# The cover has no dedicated Fn key; the bottom-row magnifier key sends HID Keyboard 0x72 (F23,
+# POGO_KB_HID_FN in oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3).
+fn_key = 0x72
+# Keyboard usages while fn_key is held. The top row keys that send keyboard usages become their
+# F key by position (microphone F3, touchpad F4, screenshot F5, lock F6; oneplus-pogo-keyboard.c,
+# linux-sm8750 658c139dd9f3). Delete and arrows become forward delete, Home, End, Page Up and
+# Page Down as with fn on a Mac.
+fn_keys = { 0x68 = 0x3c, 0x6b = 0x3d, 0x6c = 0x3d, 0x46 = 0x3e, 0x73 = 0x3f, 0x2a = 0x4c, 0x50 = 0x4a, 0x4f = 0x4d, 0x52 = 0x4b, 0x51 = 0x4e }
+# Consumer usages of the top row while fn_key is held, and the F key each becomes by position.
+fn_consumer = { 0x70 = 0x3a, 0x6f = 0x3b, 0x391 = 0x3c, 0x392 = 0x3d, 0x38e = 0x3f, 0xb6 = 0x40, 0xcd = 0x41, 0xb5 = 0x42, 0xe2 = 0x43, 0xea = 0x44, 0xe9 = 0x45 }
+# Consumer usages that always map to a Keyboard page key (physical Escape sends consumer Back 0x224).
+consumer_keys = { 0x224 = 0x29 }
+# Vendor-private top-row consumer usages mapped to standard macOS HID Consumer usages without Fn:
+# 0x38e -> 0x19e (AL Terminal Lock), 0x390 -> 0x29d (AC Next Keyboard Layout Select / Globe),
+# 0x393 -> 0x221 (AC Search), 0x394 -> 0x29f (AC Desktop Show All Windows / Mission Control).
+consumer_map = { 0x38e = 0x19e, 0x390 = 0x29d, 0x393 = 0x221, 0x394 = 0x29f }
+
+# Piano captures through the VA macro and LPI DMICs (gpio6/7, 8/9, 12/13, 17/18).
+[audio.capture]
+backend = "va_dmic"
+mic_route = 0
+va_gain = 124
+channels = 2
+# SM8750 TX and RX SoundWire control links of the WCD9390 aggregate.
+tx_master = 0x07630000
+rx_master = 0x06ad0000
+tx_macro = 0x06ae0000
+rx_macro = 0x06ac0000
+va_macro = 0x07660000
+lpi = 0x07760000
+tx_clock_pin = 0
+tx_data_pins = [1, 2, 14]
+rx_clock_pin = 3
+rx_data_pins = [4, 5]
+reset_pin = 101
+tx_uid = 3
+rx_uid = 4
+manufacturer = 0x0217
+part = 0x010e
+tx_dout_ports = 1
+tx_port_mapping = [2, 2, 3, 4]
+tx_sample_interval = [0, 1, 1, 3, 3]
+tx_offset1 = [0, 0, 0, 1, 1]
+tx_offset2 = [0, 0, 0, 0, 0]
+tx_lane = [255, 1, 2, 0, 0]
+micbias_mv = 2700
+adc_gain = 13
+decimator_gain_db = 28
+# Fixed analog paths: AMIC, ADC, micbias, TX decimator (zero-based).
+paths = [[1, 1, 1, 0], [5, 4, 3, 1]]
+# Linux leaves the BOB buck-boost output at the existing system set point.
+supply_names = ["bobb1", "ldob15", "ldoi2"]
+supply_mv = [0, 1800, 1200]
+ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
+
+[input]
+# Linux sm8750-xiaomi-piano.dts: PON KPDPWR (power, 0x80) + RESIN (volume down, 0x40); PM8550 GPIO6 volume up (active low).
+pon_ppid = 0x013
+pon_power_bit = 0x80
+pon_vol_up_bit = 0x00
+pon_vol_down_bit = 0x40
+gpio_ppid = 0x18d
+gpio_vol_down_bit = 0x00
+gpio_vol_up_bit = 0x01
+
+[rtc]
+# Linux sm8750-xiaomi-piano.dts &pmk8550_sdam_2 rtc-offset@72.
+sdam_offset = 0x72
+
+[reset]
+# Same reset-cause/panic-record mechanism as the base; the SDAM layout is piano's (poll 0x68..0x6f, halt site 0x70).
+cause_record = true
+panic_record_offset = 0x20100
+
+[sleep]
+# Linux sm8750-xiaomi-piano.dts: switch-lid TLMM GPIO80 active low; WN8030 status GPIO95.
+hall_gpio = 80
+hall_active_low = true
+lid_enabled = true
+kbd_gpio = 95
+# SDAM2 0x68..0x6f chosen for this port (piano uses 0x70..0x75 for its boot site / RTC offset).
+sdam_poll_offset = 0x68
+
+[video]
+# ABL carveout from the running piano DT: video@9c300000 size 8 MiB; Iris firmware qcom/sm8750/vpu35_4v.mbn.
+carveout_base = 0x9c300000
+carveout_size = 0x800000
+firmware_name = "qcom/sm8750/vpu35_4v.mbn"
+firmware_path = "Sm8750Video/vpu35_4v.mbn"
+
+[sensors]
+# Linux piano sensor registry: Ubuntu mount matrix (x,y,z)=(y,-x,z), ADSP sensors context bank 3,
+# compute streams 0x1003/0x1043 (Leo PianoSensors / AdcChannels).
+mount_matrix = [[0, 1, 0], [-1, 0, 0], [0, 0, 1]]
+context_bank = 3
+stream_groups = [[0x1003, 0x80], [0x1043, 0x20]]
+esp_label = "macos_esp"
+esp_path = "EFI/UniXNU/piano-sensors.pack"
+reserved = [
+    ["gunyah-hyp", 0x80000000, 0x1200000],
+    ["cpucp", 0x81200000, 0x200000],
+    ["xbl-dtlog", 0x81a00000, 0x40000],
+    ["aop-image", 0x81c00000, 0x60000],
+    ["aop-cmd-db", 0x81c60000, 0x20000],
+    ["aop-tme-uefi-merged", 0x81c80000, 0x74000],
+    ["display-dump", 0x81cf4000, 0x800],
+    ["smem", 0x81d00000, 0x200000],
+    ["pdp-ns-shared", 0x81f00000, 0x100000],
+    ["cpucp-scandump", 0x82000000, 0x380000],
+    ["adsp-mhi", 0x82380000, 0x20000],
+    ["soccp-sdi", 0x823a0000, 0x40000],
+    ["pmic-minii-dump", 0x823e0000, 0x80000],
+    ["pvmfw", 0x824a0000, 0x100000],
+    ["global-sync", 0x82600000, 0x100000],
+    ["tz-stat", 0x82700000, 0x100000],
+    ["qdss", 0x82800000, 0x2000000],
+    ["dsm-partition-1", 0x84a00000, 0x4900000],
+    ["dsm-partition-2", 0x89300000, 0xa80000],
+    ["q6-mpss-dtb", 0x9b000000, 0x80000],
+    ["ipa-fw", 0x9b080000, 0x10000],
+    ["ipa-gsi", 0x9b090000, 0xa000],
+    ["gpu-micro-code", 0x9b09a000, 0x2000],
+    ["reserved", 0x9b09c000, 0x4000],
+    ["spss", 0x9b0a0000, 0x1e0000],
+    ["spu-tz-shared", 0x9b280000, 0x40000],
+    ["spu-modem-shared", 0x9b2c0000, 0x40000],
+    ["camera", 0x9b300000, 0x800000],
+    ["camera-2", 0x9bb00000, 0x800000],
+    ["video", 0x9c300000, 0x800000],
+    ["cvp", 0x9cb00000, 0x700000],
+    ["cdsp", 0x9d200000, 0x1900000],
+    ["q6-cdsp-dtb", 0x9eb00000, 0x80000],
+    ["reserved", 0x9eb80000, 0x80000],
+    ["soccp", 0x9ec00000, 0x180000],
+    ["q6-adsp-dtb", 0x9ed80000, 0x80000],
+    ["xbl-ramdump", 0xb8000000, 0x200000],
+    ["adspslpi", 0xb8200000, 0x5780000],
+    ["hwfence-shbuf", 0xd4e23000, 0x2dd000],
+    ["tz-merged", 0xd8000000, 0x600000],
+    ["trust-ui-vm", 0xf3800000, 0x5000000],
+    ["oem-vm", 0xf8800000, 0x3800000],
+    ["vm-shared", 0xfc000000, 0x400000],
+    ["splash-region", 0xfc800000, 0x2b00000],
+    ["llcc-lpi", 0xff800000, 0x800000],
+    ["ramoops", 0xbffe00000, 0x100000],
+]
+
+[adt.chosen.erhai-torch.u64]
+# PM8550 flash LED module: SID 1, base 0xee00; piano drives factory channels 1+2 (mask 0x03), 100 mA torch / 400 mA flash.
+# TODO(piano): the base Sm8750Torch driver is hardcoded for erhai's four channels/1000 mA and will decline this node.
+sid = 1
+base = 0xee00
+channel-mask = 0x03
+max-milliamps = 400
+spmi-core = 0x0c400000
+spmi-config = 0x0c42d000
+spmi-observer = 0x0c440000
+spmi-channels = 0x0c500000
+
+[camera]
+# Linux sm8750-xiaomi-piano-camera.dtsi: rear S5KJN1 @0x10 on CCI0 (GPIO115/116, MCLK GPIO90, reset TLMM GPIO6,
+# 700 MHz, PHY1), front OV32D40 @0x10 on i2c9 (GPIO4/5, MCLK4 GPIO93, reset GPIO7, 842.4 MHz, PHY4),
+# 19.2 MHz front / 24 MHz rear. TODO(piano): base Sm8750Camera drives erhai's SC1300CS/SC820CS and 9-rail layout;
+# rear_reset_ppid is 0 because piano resets over TLMM GPIO6, which the base driver cannot express yet.
+rear_address = 0x10
+rear_sda = 115
+rear_scl = 116
+rear_mclk = 1
+rear_mclk_gpio = 90
+rear_reset_ppid = 0
+rear_phy = 1
+rear_link_hz = 700000000
+front_address = 0x10
+front_sda = 4
+front_scl = 5
+front_mclk = 4
+front_mclk_gpio = 93
+front_reset_gpio = 7
+front_phy = 4
+front_link_hz = 842400000
+mclk_hz = 24000000
+lanes = 4
+# TODO(piano): six sensor rails + three PHY rails from the piano DTS (l6b/l7b/l10b/l1i/l2g; PHY l1f/l3g/l3i).
+rails = [["ldob6", 1, 6, 1800], ["ldob7", 1, 7, 2800], ["ldob10", 1, 10, 1800],
+         ["ldoi1", 8, 1, 1096], ["ldog2", 6, 2, 1200], ["ldob7", 1, 7, 2800],
+         ["ldof1", 5, 1, 880], ["ldog3", 6, 3, 1200], ["ldoi3", 8, 3, 880]]
+
+[gpu]
+# Same SM8750/Adreno830 memory model as the base; piano's 3200x2136@120 panel also uses the DDR floor.
+memory = "paged"
+mapped_cap_mib = 0
+render_reserve_mib = 1536
+idle_mode = 2
+idle_ddr_level = 8
+
+# TODO(piano): PLACEHOLDER the erhai 512 GB GPT geometry below. Do NOT run install/bundle until piano's LUN0 GPT is
+# measured (disk_sectors, last_usable_lba, userdata_first_lba, project_id/project_ids, protected partition table).
+[installer]
+# Real LUN0 (/dev/sda, 512 GiB UFS THGJFLT2G46BATPB) GPT captured from Xiaomi Pad 8 Pro (OS4.0.6.0.XPYCNXM).
+# TODO: tools/installer/main.py still checks oplusboot.prjname=project_ids; keep placeholder until piano identity check lands.
+disk = "/dev/sda"
+sector_bytes = 4096
+disk_sectors = 124552192
+last_usable_lba = 124552186
+userdata_first_lba = 3632128
+alignment_bytes = 8388608
+android_gib = 16
+linux_root_gib = 60
+# Dedicated macOS NVRAM partition after macos_esp; sized to alignment_bytes (8 MiB),
+# the minimum aligned GPT allocation on this layout.
+macos_nvram_mib = 8
+# The macos partition holds the whole system disk (Apple's system and the Data volume in one container) and is at
+# least this large: the system with its cryptexes takes about 30 GiB.
+macos_gib = 64
+project_id = "piano"
+project_ids = ["piano"]
+usb_vendor = "0x1d6b"
+usb_product = "0x0104"
+
+[[installer.protected]]
+number = 1
+first = 6
+last = 7
+name = "switch"
+type = "6A4AFEF7-0D3F-453A-8A48-6373F67FFFF0"
+
+[[installer.protected]]
+number = 2
+first = 8
+last = 15
+name = "ssd"
+type = "2C86E742-745E-4FDD-BFD8-B6A7AC638772"
+
+[[installer.protected]]
+number = 3
+first = 16
+last = 23
+name = "dbg"
+type = "7B00B63B-DB10-4A44-B544-14D344F55DAC"
+
+[[installer.protected]]
+number = 4
+first = 24
+last = 31
+name = "bk01"
+type = "60CC1090-1FF1-4329-9FBA-7AA104F27F2B"
+
+[[installer.protected]]
+number = 5
+first = 32
+last = 63
+name = "secinfo"
+type = "A2C69630-8BB1-4A8C-9D9F-38AB1D15C06C"
+
+[[installer.protected]]
+number = 6
+first = 64
+last = 127
+name = "bk03"
+type = "53E5B8DE-C6A6-4767-875F-6B72ECBED0B0"
+
+[[installer.protected]]
+number = 7
+first = 128
+last = 255
+name = "bk04"
+type = "30AEBF41-C0DB-4F61-B467-C454EFBE20C4"
+
+[[installer.protected]]
+number = 8
+first = 256
+last = 383
+name = "keystore"
+type = "DE7D4029-0F5B-41C8-AE7E-F6C023A02B33"
+
+[[installer.protected]]
+number = 9
+first = 384
+last = 511
+name = "frp"
+type = "91B72D4D-71E0-4CBF-9B8E-236381CFF17A"
+
+[[installer.protected]]
+number = 10
+first = 512
+last = 767
+name = "countrycode_a"
+type = "A2B8E08C-9071-459E-8CE1-12D875CA2F20"
+
+[[installer.protected]]
+number = 11
+first = 768
+last = 1023
+name = "countrycode_b"
+type = "AE74A94E-A7D5-4A73-87C7-2A624E5C2733"
+
+[[installer.protected]]
+number = 12
+first = 1024
+last = 2047
+name = "misc"
+type = "82ACC91F-357C-4A68-9C8F-689E1B1A23A1"
+
+[[installer.protected]]
+number = 13
+first = 2048
+last = 4095
+name = "bk05"
+type = "148A567D-D92F-4E05-B2D0-D425171C07DB"
+
+[[installer.protected]]
+number = 14
+first = 4096
+last = 6143
+name = "logfs"
+type = "BC0330EB-3410-4951-A617-03898DBE3372"
+
+[[installer.protected]]
+number = 15
+first = 6144
+last = 8191
+name = "ffu"
+type = "7C7E2B25-D52C-4829-BA6E-76408DF1B3CF"
+
+[[installer.protected]]
+number = 16
+first = 8192
+last = 17919
+name = "vm-persist"
+type = "15F54A44-CB65-4CC5-92DE-38B13485BFDF"
+
+[[installer.protected]]
+number = 17
+first = 17920
+last = 23039
+name = "vm-bootsys_a"
+type = "7B034C58-8AFC-4974-9444-B03FBEE85236"
+
+[[installer.protected]]
+number = 18
+first = 23040
+last = 28159
+name = "vm-bootsys_b"
+type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
+
+[[installer.protected]]
+number = 19
+first = 28160
+last = 36351
+name = "mbnconfig"
+type = "D96AA8FC-3B97-D9E6-1447-95A39CA79EC3"
+
+[[installer.protected]]
+number = 20
+first = 36352
+last = 52735
+name = "metadata"
+type = "988A98C9-2910-4123-AAEC-1CF6B1BC28F9"
+
+[[installer.protected]]
+number = 21
+first = 52736
+last = 52737
+name = "devinfo"
+type = "65ADDCF4-0C5C-4D9A-AC2D-D90B5CBFCD03"
+
+[[installer.protected]]
+number = 22
+first = 52738
+last = 52769
+name = "vbmeta_system_a"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+
+[[installer.protected]]
+number = 23
+first = 52770
+last = 52801
+name = "vbmeta_system_b"
+type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+
+[[installer.protected]]
+number = 24
+first = 52802
+last = 54015
+name = "bk07"
+type = "18E5CA2F-A642-488B-82D3-96E444258252"
+
+[[installer.protected]]
+number = 25
+first = 54016
+last = 54271
+name = "charger"
+type = "DEFDB200-D1CB-ACF2-2CE0-A112423B87D3"
+
+[[installer.protected]]
+number = 26
+first = 54272
+last = 96255
+name = "blackbox"
+type = "048E9437-3C11-4ED5-A9C1-2C3F42E1383A"
+
+[[installer.protected]]
+number = 27
+first = 96256
+last = 100351
+name = "oops"
+type = "C549751F-0A51-4334-A85E-7D3F4FDB3127"
+
+[[installer.protected]]
+number = 28
+first = 100352
+last = 177151
+name = "rawdump"
+type = "66C9B323-F7FC-48B6-BF96-6F32E335A428"
+
+[[installer.protected]]
+number = 29
+first = 177152
+last = 182271
+name = "opconfig"
+type = "6690B4CE-70E9-4817-B9F1-25D64D883357"
+
+[[installer.protected]]
+number = 30
+first = 182272
+last = 183295
+name = "mem"
+type = "421884ED-C87B-4E42-8A93-DBA45EFF4F5C"
+
+[[installer.protected]]
+number = 31
+first = 183296
+last = 191487
+name = "mtdblk"
+type = "765D015E-F055-4F21-A741-74914A7A924D"
+
+[[installer.protected]]
+number = 32
+first = 191488
+last = 224255
+name = "rescue"
+type = "5594C694-C871-4B5F-90B1-690A6F68E0F7"
+
+[[installer.protected]]
+number = 33
+first = 224256
+last = 3632127
+name = "super"
+type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
+
+[boot.stage0]
+# CVP carveout 0x9cb00000 (radius 7 MiB); first 4 KiB page is the Stage 0/UEFI diagnostic mailbox.
+mailbox_base = 0x9cb00000
+# PMIC SDAM2 (pmk8550 nvram@7100, SID 0, PPID 0x071). Piano firmware uses 0x48/0x49/0x4a, 0x70, 0x72..0x75;
+# this port places its 8-byte mailbox at 0x50..0x57 and 2-byte stage marker at 0x4b..0x4c.
+sdam_ppid = 0x071
+sdam_offset = 0x50
+sdam_stage_offset = 0x4b
+sdam_of_suffix = "pmic@0/nvram@7100"
+sdam_header_offset = 0x44
+sdam_header_value = 0x04
+# ABL's 0xA8000000 window (256 MiB "Kernel" region per Leo el1-hyp-notes); boot_a is 96 MiB (0x6000000).
+kernel_load = 0xa8000000
+initrd_top = 0xb7fff000
+dtb_window = 0x201000
+boot_bytes = 0x6000000
+charger_bootargs = ["androidboot.mode=charger"]
+recovery_bootargs = ["androidboot.mode=recovery"]
+
+[boot.menu]
+# Piano ABL restart reason at SDAM 0x48: 2 = bootloader (Leo tooling/k27/piano-guard).
+reboot_reason_ppid = 0x071
+reboot_reason_offset = 0x48
+reboot_reason_shift = 0
+reboot_mode_bootloader = 0x02

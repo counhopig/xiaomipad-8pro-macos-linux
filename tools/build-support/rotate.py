@@ -40,7 +40,7 @@ def version():
         'darling': pin['darling'],
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    board = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['sensors']
+    board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['sensors']
     state.update(json.dumps(board, sort_keys=True).encode())
     paths = [
         PROJECT / 'tools/build-support/rotate.py',
@@ -98,7 +98,7 @@ def artifacts(output, inputs, build):
         pc['evict'](cache_root, 'rotate', key)
     build['ensure_rcodesign'](output, inputs)
     shutil.rmtree(root, ignore_errors=True)
-    subprocess.run([sys.executable, SENSORS / 'board-header.py', PROJECT / 'boards/erhai/board.toml',
+    subprocess.run([sys.executable, SENSORS / 'board-header.py', (PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml'),
                     work / 'ErhaiSensorsBoard.h'], check=True)
     build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
     temp = work / 'install.tar.tmp'

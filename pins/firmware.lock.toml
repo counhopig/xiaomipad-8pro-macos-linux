@@ -7,6 +7,19 @@ console_offset = 0xA0000
 console_size = 0x40000
 secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
 
+[piano]
+# Piano uefi_fd from piano-uefi uefi/piano.toml (0xA7100000 / 3 MiB).
+# Console/panic mailbox lives in cvp@9cb00000 (7 MiB no-map carveout, inside PIL_Reserved UNCACHED_UNBUFFERED_XN),
+# retained across resets and readable via mmap(/dev/mem) from RAM maintenance Linux without demura clobbering.
+# Offset 0x0 (4 KiB) is Stage 0 mailbox, 0x20100 is panic record, 0xa0000..0x2a0000 (2 MiB) is pstore-console.
+base = 0xA7100000
+size = 0x300000
+ramoops_base = 0x9CB00000
+console_offset = 0xA0000
+console_size = 0x200000
+# The same generic SM8750 SecParti.cfg as the erhai vendor input (piano-uefi ships the identical file).
+secpart_sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
+
 [unixnu]
 url = "https://github.com/UniXNU/UniXNU.git"
 commit = "47657585ad2b357de7d544e7bd94057d0cef6c13"

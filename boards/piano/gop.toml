@@ -1,0 +1,19 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Piano ABL splash framebuffer: 3200x2136 x8r8g8b8, stride 12800 (linux-sm8750 sm8750-xiaomi-piano.dts
+# chosen/framebuffer and UniXNU-piano configs/k27-gop-display.toml).
+[arm-io.gop-display.string]
+compatible = "paravirtualizedgraphics,gpu"
+framebuffer-format = "x8r8g8b8"
+
+[arm-io.gop-display.u32]
+native-gop-display = 1
+framebuffer-width = 3200
+framebuffer-height = 2136
+framebuffer-stride = 12800
+panel-width-mm = 239
+panel-height-mm = 163
+refresh-hz = 60
+
+[arm-io.gop-display.u64]
+framebuffer-base = 0xfc800000
+framebuffer-size = 0x2b00000

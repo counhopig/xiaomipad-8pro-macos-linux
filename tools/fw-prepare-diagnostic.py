@@ -3,6 +3,7 @@
 """Export verified source objects into a fresh board firmware build directory."""
 import argparse
 import hashlib
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -13,9 +14,15 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
-def board_memory(config, layout=None):
+def board_memory(config, layout=None, dts=None):
     """Render the hardware DTS and return the matching UEFI physical window."""
-    template = (ROOT / "boards/erhai/erhai.dts").read_text()
+    if dts is None:
+        board = os.environ.get("BOARD") or "erhai"
+        files = sorted((ROOT / "boards" / board).glob("*.dts"))
+        if len(files) != 1:
+            raise ValueError(f"boards/{board}: expected one .dts file")
+        dts = files[0]
+    template = Path(dts).read_text()
     marker = "/* XNU_RAM_REG */"
     node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
     if node is None or template.count(marker) != 1:
@@ -34,10 +41,14 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--unixnu", type=Path, help="UniXNU repository checkout for package/UniXNUPkg")
     parser.add_argument("--ext4", type=Path, help="edk2-platforms checkout for Features/Ext4Pkg/Ext4Dxe")
+    parser.add_argument("--board", default=os.environ.get("BOARD") or "erhai", help="board directory under boards/")
     args = parser.parse_args()
+    os.environ["BOARD"] = args.board
     pins = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())
-    # linux0922/UniXNU-erhai's board package (see NOTICE).
-    patch = (ROOT / "firmware/erhai/uefi-erhai.patch").read_bytes()
+    patch_path = ROOT / f"firmware/{args.board}/uefi-{args.board}.patch"
+    if not patch_path.is_file():
+        sys.exit(f"Missing board firmware patch: {patch_path}")
+    patch = patch_path.read_bytes()
     args.output.mkdir(parents=True, exist_ok=False)
     for tree in pins["tree"]:
         path = tree["path"]

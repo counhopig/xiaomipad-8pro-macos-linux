@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Verify that ErhaiDpuBoard.h derives HiDPI canvas limits, SMMU slot size and ProductID from board.toml."""
 from pathlib import Path
+import os
 import re
 import sys
 import tomllib
@@ -9,7 +10,7 @@ import tomllib
 
 def main():
     header = Path(sys.argv[1]).read_text()
-    board = tomllib.loads(Path('boards/erhai/board.toml').read_text())
+    board = tomllib.loads((Path('boards') / os.environ.get('BOARD', 'erhai') / 'board.toml').read_text())
     panel = board['display']['panel']
     hidpi = board['display']['hidpi']
     pw, ph = panel['active']
