@@ -1087,18 +1087,17 @@ void PianoTouch::run()
 {
   fStartMs = nowMs();
   fChip.bus = Bus{this, busXfer, busSleep, 0, 0};
-  if (!step(3, "bus: SE2 (GENI) or SPI by hand on gpio40-43")) return;
-  if (!busUp()) return;
-  if (!step(4, "identify: engine reset, trim ID, memory map")) return;
-  if (!identify()) return;
-  if (!step(5, "firmware: lcd-id, host download with the hardware CRC")) return;
-  latchIrq();   // gpio162's edges latched from here: each download clears what came before, the new firmware's first frame is kept
-  if (!firmware()) return;
-  if (!step(6, "start: payload length, firmware info, calibration, baseline, operating mode")) return;
-  if (!startScanning()) return;
-  if (!step(7, "frames: gpio162 edges latched and polled, a frame read per edge")) return;
-  armIrq();
+  const bool download = step(3, "bus: SE2 (GENI) or SPI by hand on gpio40-43") && busUp() &&
+                        step(4, "identify: engine reset, trim ID, memory map") && identify() &&
+                        step(5, "firmware: lcd-id, host download with the hardware CRC");
+  if (download) latchIrq();   // Latch gpio162 before the download to keep the new firmware's first frame.
+  const bool ready = download && firmware() &&
+                     step(6, "start: payload length, firmware info, calibration, baseline, operating mode") && startScanning() &&
+                     step(7, "frames: gpio162 edges latched and polled, a frame read per edge");
+  if (ready) armIrq();
+  // Publish the startup result here. Resume also calls firmware() and startScanning().
   setProperty("piano-touch-stage", uint64_t(uint32_t(piano_touch_stage)), 32);
+  if (!ready) return;
   serve();
   __atomic_store_n(&fServing, false, __ATOMIC_RELEASE);   // setPowerState(off) no longer waits for a frame thread
 }

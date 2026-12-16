@@ -905,21 +905,16 @@ void PianoKeyboard::run()
                       step(4, "power-on: reset released, boot ROM 500 ms, sleep released 50 ms; boot ROM id and state") && powerOn() &&
                       step(5, "firmware: header, data blocks, verify, boot") && loadFirmware() &&
                       step(6, "serving: gpio97 edges latched and polled, frames read from register 0x4c");
-  setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
-  if (!served) {
-    armHallEdge();
-    armHallEdge2();
-    hallOnly();
-    return;
-  }
-  armIrq();
+  if (served) armIrq();
   armHallEdge();
   armHallEdge2();
-  if (gArgs.level >= 2 && !publish()) {
+  // Either required HID child can fail at step 6. Publish that result before hallOnly() can block.
+  const bool ready = served && (gArgs.level < 2 || publish());
+  setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
+  if (!ready) {
     hallOnly();
     return;
   }
-  setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
   serve();
 }
 
