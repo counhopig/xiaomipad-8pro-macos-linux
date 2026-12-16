@@ -2,24 +2,36 @@
 # Runtime gates for hardware probing:
 #   NativeUfs        - native-ufs-root=1 (0/absent: observation-only, controller untouched)
 #   Sm8750Gpu        - sm8750-gpu=N (0/absent: probe() declines)
+#   Sm8750Dpu        - sm8750-dpu=N (0/absent: probe() declines; 1: survey/BOE GPIO100 check)
 #   ErhaiButtons     - erhai-buttons=N (0/absent: probe() declines)
-#   ErhaiBacklight   - erhai-backlight=2 (other/absent: start() declines)
-#   ErhaiTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
-#   ErhaiKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
 #   Sm8750Thermal    - starts on IOPlatformExpertDevice (piano PMIH0108/PM8550 ADC connectors)
+#   ErhaiTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
+#   Sm8750Dwc3       - sm8750-usb=N / sm8750-usb-net=1 (piano eUSB2 repeater + SDAM2 trace)
+#   Sm8750Wifi*      - WCN7860 PCIe WLAN + Ethernet + AirLink (waits for userland firmware loader)
+#   Sm8750Bluetooth  - sm8750-bt=N (WCN7860 UART14 + gngbtfw20.mbn / gngbtnv20.b2e via NativeUfs)
 #   ErhaiAdsp        - starts on IOPlatformExpertDevice (piano ADSP memory/GLINK/QRTR)
 #   ErhaiAudio/Out   - provider ErhaiAdsp (piano FS19xx + VA DMIC)
 #   ErhaiPower/Pump  - provider ErhaiAdsp / ErhaiPower (piano BQ27Z561 RO + SC8541 RO)
 #   ErhaiPenCharger  - provider IOResources/Sm8750TlmmIrq (piano SC96231 RO + Hall GPIOs)
+#   ErhaiBacklight   - erhai-backlight=2 (other/absent: start() declines)
+#   ErhaiKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
+#   Sm8750Sensors    - sm8750-sensors=N (piano ADSP bank 3 + EFI/UniXNU/piano-sensors.pack)
+#   Sm8750UsbHost*   - USB host + xHCI stack (piano DIO4485 RO + TLMM GPIO61 orientation)
 ARMPlatformStandIn
 NativeUfs
 NativeGopDisplay
 SoftwareAES
 ErhaiBootMailbox
 Sm8750Gpu
+Sm8750Dpu
 ErhaiButtons
 Sm8750Thermal
 ErhaiTouch
+Sm8750Dwc3
+Sm8750Wifi
+Sm8750WifiEthernet
+Sm8750AirLink
+Sm8750Bluetooth
 ErhaiAdsp
 ErhaiAudio
 ErhaiAudioOutput
@@ -28,3 +40,7 @@ ErhaiPump
 ErhaiPenCharger
 ErhaiBacklight
 ErhaiKeyboard
+Sm8750Sensors
+Sm8750UsbHost
+Sm8750UsbHostStackA2
+Sm8750XhciHost

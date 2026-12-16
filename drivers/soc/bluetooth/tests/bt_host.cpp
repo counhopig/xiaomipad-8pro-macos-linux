@@ -371,6 +371,8 @@ static void testCodec()
   CHECK(nvmName(name, sizeof name, 0x20, 0) && !strcmp(name, "gngbtnv20.bin"));
   CHECK(nvmName(name, sizeof name, 0x20, 0xffff) && !strcmp(name, "gngbtnv20.bin"));
   CHECK(!nvmName(name, 8, 0x20, 0x2e));
+  CHECK(nvmBoardFor(0, 0x2e) == 0x2e && nvmBoardFor(0xffff, 0x2e) == 0x2e);
+  CHECK(nvmBoardFor(0x11, 0x2e) == 0x11 && nvmBoardFor(0, 0) == 0 && nvmBoardFor(0, 0xffff) == 0);
   const uint8_t bid[] = {0x0e, 8, 0x01, 0x00, 0xfc, 0x00, 0x23, 0x02, 0x00, 0x2e};
   uint16_t board = 0;
   CHECK(parseCommandComplete(bid, sizeof bid, cc) && parseBoardId(cc, board) && board == 0x2e);
@@ -524,6 +526,41 @@ static void testSetup()
     s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
     SetupResult r;
     CHECK(qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm) == kSetupOk && !r.boardIdRead && !strcmp(r.nvm, "gngbtnv20.bin"));
+  }
+  {
+    Sim s;   // board id 0x0000 with nvmBoardOverride=0x2e (piano): selects gngbtnv20.b2e
+    stock(s);
+    s.boardId = 0x0000;
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.b2e"].size());
+    SetupOptions o;
+    o.nvmBoardOverride = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r.boardIdRead && r.boardId == 0 && r.nvmBoard == 0x2e && r.nvmOverride && !r.nvmOverrideMissing && !r.nvmFallback);
+    CHECK(!strcmp(r.nvm, "gngbtnv20.b2e"));
+  }
+  {
+    Sim s;   // board id 0x0000 with missing override file: falls back cleanly to gngbtnv20.bin
+    stock(s);
+    s.boardId = 0x0000;
+    s.files.erase("gngbtnv20.b2e");
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.bin"].size());
+    SetupOptions o;
+    o.nvmBoardOverride = 0x2e;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r.nvmOverride && r.nvmOverrideMissing && r.nvmFallback && r.nvmBoard == 0 && !strcmp(r.nvm, "gngbtnv20.bin"));
+  }
+  {
+    Sim s;   // nonzero reported board id is never overridden
+    stock(s);
+    s.boardId = 0x2e;
+    s.expect[Sim::kNvm] = uint32_t(s.files["gngbtnv20.b2e"].size());
+    SetupOptions o;
+    o.nvmBoardOverride = 0x11;
+    SetupResult r;
+    CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk);
+    CHECK(r.boardId == 0x2e && r.nvmBoard == 0x2e && !r.nvmOverride && !r.nvmFallback && !strcmp(r.nvm, "gngbtnv20.b2e"));
   }
   {
     Sim s;   // a hardware error in the middle of the rampatch (an ELF: the error is the reply to the last segment's wait)

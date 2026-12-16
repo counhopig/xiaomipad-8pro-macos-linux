@@ -86,6 +86,8 @@ static bool allowed(uint64_t pa)
   if (pa >= kDwc3 + 0xc100 && pa < kDwc3 + 0xd000) return true;
   if (pa >= kQscratch && pa < kQscratch + 0x40) return true;
   if (pa >= kQmp && pa < kQmp + kQmpBytes) return true;
+  if constexpr (erhaiusb::hasOrientationGpio)
+    if (pa == tlmmCfg(erhaiusb::orientationGpio) || pa == tlmmIo(erhaiusb::orientationGpio)) return true;
   return false;
 }
 static bool allAllowed(const Soc &s)
@@ -313,6 +315,35 @@ static void testOrientation()
   q.read = false;
   o = orientation(none, q);
   CHECK(!o.known && o.agree && o.gpio == 0);
+
+  // Board-configured orientation GPIO witness (piano: gpio61; erhai: disabled, zero TLMM reads).
+  Soc s;
+  if constexpr (erhaiusb::hasOrientationGpio) {
+    s.regs[tlmmCfg(erhaiusb::orientationGpio)] = 0x00000001;  // input, pull-down
+    s.regs[tlmmIo(erhaiusb::orientationGpio)] = 0x00000001;   // high = reverse (CC2)
+  }
+  const PinWords pin = surveyOrientationPin(loader(s));
+  CHECK(allAllowed(s));
+  if constexpr (erhaiusb::hasOrientationGpio) {
+    CHECK(pin.read && s.loads.size() == 2);
+    q.read = true;
+    q.typec = kTypecPortSelectMux | kTypecPortSelectVal;
+    o = orientation(v, pin, q);
+    CHECK(o.known && o.agree && o.pmic == 2 && o.gpio == 2 && o.qmp == 2);
+    // Disagreement when GPIO reads normal (CC1) while PMIC/QMP report CC2.
+    PinWords normalPin = pin;
+    normalPin.io = 0;
+    o = orientation(v, normalPin, q);
+    CHECK(o.known && !o.agree && o.pmic == 2 && o.gpio == 1 && o.qmp == 2);
+    // Detached: orientation GPIO is ignored without a cable.
+    q.read = false;
+    o = orientation(none, pin, q);
+    CHECK(!o.known && o.agree && o.gpio == 0);
+  } else {
+    CHECK(!pin.read && s.loads.empty());
+    o = orientation(v, pin, q);
+    CHECK(o.known && o.agree && o.pmic == 2 && o.gpio == 0);
+  }
 }
 
 static void testRole()

@@ -54,6 +54,8 @@
 #define SEQ_PROPERTY "sm8750-sensors-seq"
 #define SENSORS_LEVEL_PROPERTY "sm8750-sensors"
 #define COVER_PROPERTY "erhai-keyboard-attached"
+#define COVER_PROPERTY_ALT "piano-keyboard-attached"
+#define TOUCH_PROPERTY_ALT "piano-touch-rotation"
 
 static os_log_t gLog;
 static int gStderr, gLevel, gTestEdges, gRunning;   // gRunning: the agent's loop (not --probe / --set)
@@ -267,12 +269,22 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
 // ------------------------------------------------------------------------------------------------------------- the drivers
 typedef struct {
     const char *cls;
+    const char *altCls;
+    const char *matchedCls;
     io_service_t service;
     io_object_t interest;
     io_iterator_t matching;
+    io_iterator_t altMatching;
 } Watched;
-static Watched gSensors = {"Sm8750Sensors", 0, 0, 0}, gKeyboard = {"ErhaiKeyboard", 0, 0, 0}, gTouch = {"ErhaiTouchHID", 0, 0, 0};
+static Watched gSensors = {"Sm8750Sensors", NULL, NULL, 0, 0, 0, 0},
+               gKeyboard = {"ErhaiKeyboard", "PianoKeyboard", NULL, 0, 0, 0, 0},
+               gTouch = {"ErhaiTouchHID", "PianoTouch", NULL, 0, 0, 0, 0};
 static IONotificationPortRef gPort;
+
+static const char *watchedName(const Watched *w)
+{
+    return w->matchedCls ? w->matchedCls : w->cls;
+}
 
 static int readNumber(io_service_t s, const char *key, long *out)
 {
@@ -319,16 +331,16 @@ static int pushTouch(int degrees)
         CFRelease(n);
     }
     if (kr == KERN_SUCCESS) {
-        note("ErhaiTouch told %d degrees: taken", degrees);
+        note("%s told %d degrees: taken", watchedName(&gTouch), degrees);
         failures = 0;
         return 1;
     }
     failedDegrees = degrees;
     if (++failures < 3) {
-        note("ErhaiTouch told %d degrees: %s (%#x)", degrees, gTouch.service ? "REFUSED" : "not found", kr);
+        note("%s told %d degrees: %s (%#x)", watchedName(&gTouch), degrees, gTouch.service ? "REFUSED" : "not found", kr);
         return 0;
     }
-    if (failures == 3) note("ErhaiTouch did not take %d degrees three times: not told again until the rotation changes", degrees);
+    if (failures == 3) note("%s did not take %d degrees three times: not told again until the rotation changes", watchedName(&gTouch), degrees);
     return 1;
 }
 
@@ -340,7 +352,7 @@ static const char *gLastWhy;
 
 static const char *coverName(int c)
 {
-    return c == PAR_COVER_ATTACHED ? "attached" : c == PAR_COVER_DETACHED ? "detached" : "unknown (no ErhaiKeyboard)";
+    return c == PAR_COVER_ATTACHED ? "attached" : c == PAR_COVER_DETACHED ? "detached" : "unknown (no keyboard cover driver)";
 }
 
 static void schedule(uint64_t deadline)
@@ -407,7 +419,8 @@ static void readInputs(void)
         edge = readEdge(gSensors.service);
     }
     int cover = PAR_COVER_UNKNOWN;
-    if (readNumber(gKeyboard.service, COVER_PROPERTY, &v)) cover = v ? PAR_COVER_ATTACHED : PAR_COVER_DETACHED;
+    if (readNumber(gKeyboard.service, COVER_PROPERTY, &v) || readNumber(gKeyboard.service, COVER_PROPERTY_ALT, &v))
+        cover = v ? PAR_COVER_ATTACHED : PAR_COVER_DETACHED;
     if (edge != gLastEdge) {
         note("edge up: %s%s", ps_edge_name(edge), gTestEdges ? " (test preference)" : gSensors.service ? "" : " (no Sm8750Sensors)");
         gLastEdge = edge;
@@ -456,10 +469,11 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
     (void)argument;
     Watched *w = ctx;
     if (type == kIOMessageServiceIsTerminated) {
-        note("%s went away", w->cls);
+        note("%s went away", watchedName(w));
         if (w->interest) IOObjectRelease(w->interest);
         if (w->service) IOObjectRelease(w->service);
         w->interest = w->service = 0;
+        w->matchedCls = NULL;
     }
     if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated)) {
         readInputs();
@@ -468,18 +482,24 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
     }
 }
 
-static void matched(void *ctx, io_iterator_t iterator)
+static void takeMatches(Watched *w, io_iterator_t iterator)
 {
-    Watched *w = ctx;
     for (io_service_t s; (s = IOIteratorNext(iterator));) {
         if (w->service) {
             IOObjectRelease(s);
             continue;
         }
         w->service = s;
+        w->matchedCls = (w->altCls && IOObjectConformsTo(s, w->altCls)) ? w->altCls : w->cls;
         if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
-        note("found %s", w->cls);
+        note("found %s", watchedName(w));
     }
+}
+
+static void matched(void *ctx, io_iterator_t iterator)
+{
+    Watched *w = ctx;
+    takeMatches(w, iterator);
     if (gRunning) {
         readInputs();
         runPolicy();
@@ -487,20 +507,17 @@ static void matched(void *ctx, io_iterator_t iterator)
     }
 }
 
+static void watchClass(Watched *w, const char *cls, io_iterator_t *iter)
+{
+    if (!cls) return;
+    if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(cls), matched, w, iter) == KERN_SUCCESS)
+        takeMatches(w, *iter);   // arms the notification and takes what is there now
+}
+
 static void watch(Watched *w)
 {
-    if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(w->cls), matched, w, &w->matching) ==
-        KERN_SUCCESS) {
-        for (io_service_t s; (s = IOIteratorNext(w->matching));) {   // arms the notification and takes what is there now
-            if (w->service) {
-                IOObjectRelease(s);
-                continue;
-            }
-            w->service = s;
-            if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
-            note("found %s", w->cls);
-        }
-    }
+    watchClass(w, w->cls, &w->matching);
+    watchClass(w, w->altCls, &w->altMatching);
 }
 
 static void reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *ctx)
@@ -539,10 +556,12 @@ static void probe(void)
     printf("  Sm8750Sensors: %s, level %ld, %s %s, %s %ld\n", gSensors.service ? "found" : "not found",
            readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) ? level : 0L, EDGE_PROPERTY,
            ps_edge_name(readEdge(gSensors.service)), SEQ_PROPERTY, readNumber(gSensors.service, SEQ_PROPERTY, &seq) ? seq : -1L);
-    printf("  ErhaiKeyboard: %s, %s %s\n", gKeyboard.service ? "found" : "not found", COVER_PROPERTY,
-           readNumber(gKeyboard.service, COVER_PROPERTY, &v) ? (v ? "1 (attached)" : "0 (detached)") : "absent");
-    printf("  ErhaiTouch: %s, %s %s\n", gTouch.service ? "found" : "not found", PAT_PROPERTY,
-           readNumber(gTouch.service, PAT_PROPERTY, &v) ? (v == 0 ? "0" : v == 90 ? "90" : v == 180 ? "180" : v == 270 ? "270" : "?") : "absent");
+    printf("  %s: %s, %s %s\n", watchedName(&gKeyboard), gKeyboard.service ? "found" : "not found", COVER_PROPERTY,
+           (readNumber(gKeyboard.service, COVER_PROPERTY, &v) || readNumber(gKeyboard.service, COVER_PROPERTY_ALT, &v))
+               ? (v ? "1 (attached)" : "0 (detached)") : "absent");
+    printf("  %s: %s, %s %s\n", watchedName(&gTouch), gTouch.service ? "found" : "not found", PAT_PROPERTY,
+           (readNumber(gTouch.service, PAT_PROPERTY, &v) || readNumber(gTouch.service, TOUCH_PROPERTY_ALT, &v))
+               ? (v == 0 ? "0" : v == 90 ? "90" : v == 180 ? "180" : v == 270 ? "270" : "?") : "absent");
     printf("  session on the console: %d; rotation lock (preference Locked): %d\n", onConsole(), gAgent.locked);
 }
 

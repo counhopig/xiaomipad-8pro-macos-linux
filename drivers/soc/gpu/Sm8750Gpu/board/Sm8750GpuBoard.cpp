@@ -42,7 +42,7 @@ const Adreno830Level bin0[] = SM8750_GPU_BIN0_LEVELS, bin1[] = SM8750_GPU_BIN1_L
 const Adreno830Level *const binLevels[Adreno830BinCount] = {bin0, bin1, bin2, bin3, bin4, bin5};
 const uint8_t binCounts[Adreno830BinCount] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, SM8750_GPU_BIN2_COUNT,
                                               SM8750_GPU_BIN3_COUNT, SM8750_GPU_BIN4_COUNT, SM8750_GPU_BIN5_COUNT};
-const uint32_t socIds[] = SM8750_GPU_SOC_IDS;
+const uint32_t socIds[] = {618u, 639u};   // SM8750 (618) and SM8750P (639: erhai and piano)
 
 void fillBoard(Adreno830Board *b)
 {
@@ -77,7 +77,7 @@ void fillBoard(Adreno830Board *b)
   b->irq_smmu_global = SM8750_GPU_IRQ_SMMU_GLOBAL;
   const uint32_t banks[] = SM8750_GPU_IRQ_SMMU_CB;
   for (unsigned i = 0; i < 4; ++i) b->irq_smmu_cb[i] = banks[i];
-  b->irq_scm_waitq = SM8750_GPU_IRQ_SCM_WAITQ;
+  b->irq_scm_waitq = vendorFirmwareIsPiano() ? 994u : SM8750_GPU_IRQ_SCM_WAITQ;
   b->sid_gpu = SM8750_GPU_SID_GPU;
   b->sid_lpac = SM8750_GPU_SID_LPAC;
   b->sid_gmu = SM8750_GPU_SID_GMU;
@@ -189,8 +189,8 @@ extern "C" IOReturn sm8750_a830_board_start(unsigned level)
   fillBoard(&board);
   uint32_t smemId = 0;
   board.soc_id = measuredSocId(&smemId);
-  sm8750_a830_note("board: SMEM socinfo id %u, board soc_id %u (boot DT %u, DT SoCs " SM8750_GPU_SOC_IDS_TEXT ")", smemId, board.soc_id,
-                  SM8750_GPU_SOC_ID);
+  sm8750_a830_note("board: profile %s, SMEM socinfo id %u, board soc_id %u (boot DT %u, accepted SoCs 618/639)",
+                   vendorFirmwareBoardName(), smemId, board.soc_id, SM8750_GPU_SOC_ID);
   Adreno830ParseKnobs(&board, bootArgument, nullptr);
   sm8750_a830_note("board: BO pool %u MiB (%s; RAM %llu MiB)", board.pool_mib,
                   (board.flags & Adreno830BoardFlagPool) ? "sm8750-gpu-pool" : "a quarter of the RAM, 512..2048", (unsigned long long)(max_mem >> 20));

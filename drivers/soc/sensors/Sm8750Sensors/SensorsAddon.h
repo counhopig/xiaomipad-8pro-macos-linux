@@ -19,6 +19,7 @@ extern "C" {
 
 #define SA_MAGIC "NGPUADD2"
 #define SA_PACK_PATH "sensors/sm8750-sensors.pack"
+#define SA_PACK_PATH_PIANO "sensors/piano-sensors.pack"
 #define SA_HEADER 24u
 #define SA_ENTRY 24u
 #define SA_MAX_PATH 160u

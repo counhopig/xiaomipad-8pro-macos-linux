@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750UsbHost: USB host mode and the Type-C port of piano (SM8750: the DWC3 at usb@a600000 as an xHCI, the QMP USB3/DP combo PHY,
-// the WCD9395 SBU switch, the PMIH010x Type-C block, the DSP's UCSI and port notifications) for macOS 27, native at EL1.
+// Sm8750UsbHost: USB host mode and the Type-C port of SM8750 (the DWC3 at usb@a600000 as an xHCI, the QMP USB3/DP combo PHY,
+// the board SBU switch, the PMIH010x Type-C block, the DSP's UCSI and port notifications) for macOS 27, native at EL1.
 // Design, the macOS-side verdict, the ladder and the test plan: docs/drivers/usb-host.md. Facts and their sources: UsbHostHw.h.
 // This is level 1 only, separate from Sm8750Dwc3 (the device-mode debug console, which keeps the controller):
 //   sm8750-usbhost=1  a read-only survey, logged as "Sm8750UsbHost: ..." lines: the Type-C state (PMIC Type-C block and the eUSB2
@@ -12,7 +12,7 @@
 //   sm8750-usbhost=2  the same, then a watch: the Type-C state, the core's role and the PHY's mux re-read every
 //                    sm8750-usbhost-period ms for sm8750-usbhost-watch s; a line for every change (plug, unplug, orientation)
 // Levels 1 and 2 write nothing: every MMIO access is a load (UsbHostSurvey.h has no store); the only store is the SPMI observer
-// channel's read command (package/Sm8750Power/SpmiObserver.h), as Sm8750Power's level 1. Not read: the WCD9395 (an I2C transaction
+// channel's read command (package/Sm8750Power/SpmiObserver.h), as Sm8750Power's level 1. Not read: the SBU switch (an I2C transaction
 // needs the pins and the QUP engine set up), the DSP (UCSI and port notifications need Sm8750Power's level 2), the M31 PHY
 // (Sm8750Dwc3's probe reads it). Without sm8750-usbhost the driver declines in probe() and maps nothing.
 //   sm8750-usbhost=5  (H5) the survey, then host mode with our own minimal xHCI probe (XhciHost.h, host-tested): the SMMU stream
@@ -458,10 +458,10 @@ void reportRepeater()
 }
 
 // One compact line: the summary property and the watch's comparison.
-void summary(const TypecView &v, bool typecOk, const Clocks &c, const Core &k, const Qmp &q, const RoleDecision &r,
-             char *line, size_t size)
+void summary(const TypecView &v, bool typecOk, const PinWords &orientPin, const Clocks &c, const Core &k, const Qmp &q,
+             const RoleDecision &r, char *line, size_t size)
 {
-  const Orientation o = orientation(v, q);
+  const Orientation o = orientation(v, orientPin, q);
   char tc[96];
   if (!typecOk) snprintf(tc, sizeof tc, "typec unread");
   else if (!v.attached) snprintf(tc, sizeof tc, "typec detached vbus %u", v.vbus);
@@ -469,11 +469,18 @@ void summary(const TypecView &v, bool typecOk, const Clocks &c, const Core &k, c
     snprintf(tc, sizeof tc, "typec cc%u %s %s vbus %u", v.cc, v.sourceMode ? "source" : "sink",
              v.partner == Partner::source ? "rp" : v.partner == Partner::usbDevice ? "rd" : v.partner == Partner::audio ? "audio" : "other",
              v.vbus);
-  snprintf(line, size, "%s | core %s%s%s | phy %s%s | orientation %s%s | role %s", tc,
-           c.coreOn ? "on " : "off", c.coreOn && k.read ? prtcapName(prtcap(k.gctl)) : "",
-           c.coreOn && k.read ? (vbusOverride(k) == 3 ? " override" : "") : "", c.phyOn ? "on " : "off",
-           q.read ? qmpModeName(q.phyMode) : "", o.known ? orientationName(o.pmic ? o.pmic : o.gpio ? o.gpio : o.qmp) : "-",
-           o.known && !o.agree ? " (witnesses DISAGREE)" : "", roleName(r.role));
+  if (orientPin.read)
+    snprintf(line, size, "%s | gpio%u %u | core %s%s%s | phy %s%s | orientation %s%s | role %s", tc, erhaiusb::orientationGpio,
+             decodePin(orientPin.cfg, orientPin.io).in, c.coreOn ? "on " : "off", c.coreOn && k.read ? prtcapName(prtcap(k.gctl)) : "",
+             c.coreOn && k.read ? (vbusOverride(k) == 3 ? " override" : "") : "", c.phyOn ? "on " : "off",
+             q.read ? qmpModeName(q.phyMode) : "", o.known ? orientationName(o.pmic ? o.pmic : o.gpio ? o.gpio : o.qmp) : "-",
+             o.known && !o.agree ? " (witnesses DISAGREE)" : "", roleName(r.role));
+  else
+    snprintf(line, size, "%s | core %s%s%s | phy %s%s | orientation %s%s | role %s", tc,
+             c.coreOn ? "on " : "off", c.coreOn && k.read ? prtcapName(prtcap(k.gctl)) : "",
+             c.coreOn && k.read ? (vbusOverride(k) == 3 ? " override" : "") : "", c.phyOn ? "on " : "off",
+             q.read ? qmpModeName(q.phyMode) : "", o.known ? orientationName(o.pmic ? o.pmic : o.gpio ? o.gpio : o.qmp) : "-",
+             o.known && !o.agree ? " (witnesses DISAGREE)" : "", roleName(r.role));
 }
 
 // ---------------------------------------------------------------------------------------------- levels 5 and 6: the hardware
@@ -1877,9 +1884,15 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
              w.ucsiReady ? powerModeName(w.ucsi.powerMode) : w.panSeen ? muxName(w.pan.mux) : "-");
   self->setProperty("sm8750-usbhost-port", port);
   char orient[160];
-  snprintf(orient, sizeof orient, "%s (UCSI %s, port notification %s, PMIC %s)%s", orientationWord(v.orientation),
-           !w.ucsiReady ? "-" : w.ucsiVersion >= kV2_0 ? orientationWord(v.ucsiO) : "- (1.x)", orientationWord(v.panO),
-           orientationWord(v.pmicO), v.orientationKnown && !v.agree ? ": the witnesses DISAGREE" : "");
+  if constexpr (erhaiusb::hasOrientationGpio)
+    snprintf(orient, sizeof orient, "%s (UCSI %s, port notification %s, gpio%u %s, PMIC %s)%s", orientationWord(v.orientation),
+             !w.ucsiReady ? "-" : w.ucsiVersion >= kV2_0 ? orientationWord(v.ucsiO) : "- (1.x)", orientationWord(v.panO),
+             erhaiusb::orientationGpio, orientationWord(v.gpioO), orientationWord(v.pmicO),
+             v.orientationKnown && !v.agree ? ": the witnesses DISAGREE" : "");
+  else
+    snprintf(orient, sizeof orient, "%s (UCSI %s, port notification %s, PMIC %s)%s", orientationWord(v.orientation),
+             !w.ucsiReady ? "-" : w.ucsiVersion >= kV2_0 ? orientationWord(v.ucsiO) : "- (1.x)", orientationWord(v.panO),
+             orientationWord(v.pmicO), v.orientationKnown && !v.agree ? ": the witnesses DISAGREE" : "");
   self->setProperty("sm8750-usbhost-orientation", orient);
   self->setProperty("sm8750-usbhost-role", roleName(v.role.role));
   self->setProperty("sm8750-usbhost-role-why", v.role.why);
@@ -1971,6 +1984,11 @@ void portManager(IOService *self)
       previous = observed;
     }
     if (viewDirty) {
+      if constexpr (erhaiusb::hasOrientationGpio) {
+        const PinWords orientPin = surveyOrientationPin(load);
+        w.gpioRead = orientPin.read;
+        w.gpioHigh = orientPin.read && decodePin(orientPin.cfg, orientPin.io).in;
+      }
       const PortView nv = portView(w);
       if (nv.role.role != v.role.role || nv.connected != v.connected || nv.known != v.known)
         note("role: %s: %s%s", roleName(nv.role.role), nv.role.why,
@@ -2209,6 +2227,13 @@ void Sm8750UsbHost::run()
   reportRepeater();
 
   note("SBU mux: %s at i2c%u address %#x", erhaiusb::muxName, erhaiusb::muxBus, erhaiusb::muxAddress);
+  PinWords orientPin = surveyOrientationPin(load);
+  if (orientPin.read) {
+    const PinDecode d = decodePin(orientPin.cfg, orientPin.io);
+    note("pin gpio%u orientation: cfg %08x io %08x: function %u pull %s %u mA output %s, in %u",
+         erhaiusb::orientationGpio, orientPin.cfg, orientPin.io, d.function, pullName(d.pull), d.driveMa,
+         d.outputEnable ? "enabled" : "disabled", d.in);
+  }
 
   stage(3, "GCC: the USB power domains and clocks (read only)");
   Clocks c = surveyClocks(load);
@@ -2224,9 +2249,14 @@ void Sm8750UsbHost::run()
   Qmp q = surveyQmp(c, gArgs.qmp != 0, load);
   reportQmp(q, c);
 
-  const Orientation o = orientation(v, q);
-  note("orientation: PMIC %s, PHY %s: %s", orientationName(o.pmic), orientationName(o.qmp),
-       !o.known ? "no cable (nothing to compare)" : o.agree ? "the witnesses agree" : "the witnesses DISAGREE");
+  const Orientation o = orientation(v, orientPin, q);
+  if (orientPin.read)
+    note("orientation: PMIC %s, GPIO%u %s, PHY %s: %s", orientationName(o.pmic), erhaiusb::orientationGpio,
+         orientationName(o.gpio), orientationName(o.qmp),
+         !o.known ? "no cable (nothing to compare)" : o.agree ? "the witnesses agree" : "the witnesses DISAGREE");
+  else
+    note("orientation: PMIC %s, PHY %s: %s", orientationName(o.pmic), orientationName(o.qmp),
+         !o.known ? "no cable (nothing to compare)" : o.agree ? "the witnesses agree" : "the witnesses DISAGREE");
   RoleInput in;
   in.typecValid = t.ok;
   in.typec = v;
@@ -2234,7 +2264,7 @@ void Sm8750UsbHost::run()
   note("role: the policy would choose %s: %s (%s)", roleName(r.role), r.why,
        gArgs.level >= 5 ? "levels 5 and 6 take the host role whatever the cable says" : "level 1 changes nothing");
   char line[240];
-  summary(v, t.ok, c, k, q, r, line, sizeof line);
+  summary(v, t.ok, orientPin, c, k, q, r, line, sizeof line);
   setProperty("sm8750-usbhost-survey", line);
   note("summary: %s", line);
   {   // the SPMI lock every kext shares (Sm8750Spmi.h): this kext's transactions and waits, and every kext's
@@ -2266,12 +2296,13 @@ void Sm8750UsbHost::run()
       IOSleep(gArgs.period);
       t = readTypec();
       v = decodeTypec(t);
+      orientPin = surveyOrientationPin(load);
       c = surveyClocks(load);
       k = surveyCore(c, load);
       q = surveyQmp(c, gArgs.qmp != 0, load);
       in.typecValid = t.ok;
       in.typec = v;
-      summary(v, t.ok, c, k, q, decideRole(in), line, sizeof line);
+      summary(v, t.ok, orientPin, c, k, q, decideRole(in), line, sizeof line);
       ++samples;
       if (strcmp(line, last) != 0) {
         ++changes;

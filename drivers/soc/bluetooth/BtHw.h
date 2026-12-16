@@ -96,8 +96,8 @@ constexpr unsigned kPinCount = sizeof kPins / sizeof kPins[0];
 enum : unsigned { kPinCts = 0, kPinRts, kPinTx, kPinRx, kPinWlanEn };
 constexpr uint64_t tlmmCfg(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride; }
 constexpr uint64_t tlmmIo(unsigned gpio) { return tlmmCfg(gpio) + 4; }
-// Level 3's window: gpio0 .. gpio28 (WLAN_EN 16, the UART 24..27), never written but for the four UART pins.
-constexpr uint64_t kTlmmBytes = 0x1d000;
+// Level 3's window: covers gpio0..gpio28 (UART 24..27) and WLAN_EN, never written except for the four UART pins.
+constexpr uint64_t kTlmmBytes = (ERHAI_WIFI_WLAN_EN >= 29 ? uint64_t(ERHAI_WIFI_WLAN_EN + 1) : 29ull) * kTlmmStride;
 constexpr unsigned kUartDriveMa = 2;   // the DT's drive-strength for all four
 
 // ---- BT_EN: pm8550ve "f" (SPMI SID 5) GPIO 3 ----
@@ -105,6 +105,11 @@ constexpr unsigned kUartDriveMa = 2;   // the DT's drive-strength for all four
 // PPID 0x58a. The stock state (DT bt-en-default-state): function normal, VIN1, no bias, output low.
 constexpr uint8_t kBtEnSid = ERHAI_WIFI_BT_SID, kBtEnPage = ERHAI_WIFI_BT_PAGE;
 constexpr uint16_t kBtEnPpid = uint16_t(kBtEnSid << 8 | kBtEnPage);
+#ifndef ERHAI_WIFI_BT_NVM_BOARD_ID
+#define ERHAI_WIFI_BT_NVM_BOARD_ID 0u
+#endif
+// Fallback WCN7860 NVM board ID when the controller reports 0x0000/0xffff (0 = generic .bin).
+constexpr uint16_t kBtNvmBoardOverride = uint16_t(ERHAI_WIFI_BT_NVM_BOARD_ID);
 // PGPIO registers: TYPE 0x04 (0x10 = GPIO), SUBTYPE 0x05 (0x10..0x15 the LV/MV kinds), STATUS1 0x08, RT_STS 0x10 (bit 0 the pin's
 // level while its input is enabled), MODE_CTL 0x40 (LV/MV: 1:0 direction 0 in, 1 out, 2 in+out, 3 analog), DIG_VIN_CTL 0x41
 // (2:0 power source), DIG_PULL_CTL 0x42 (2:0: 0..3 pull-up strengths, 4 down, 5 none), DIG_IN_CTL 0x43, DIG_OUT_SOURCE_CTL 0x44

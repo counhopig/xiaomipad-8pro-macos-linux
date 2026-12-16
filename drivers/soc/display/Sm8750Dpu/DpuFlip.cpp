@@ -710,7 +710,7 @@ bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result)
         }
         break;
       case kSm8750DpuVsyncActivity: {
-        const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffDelayMs * kModes[0].hz / 1000;   // the panel runs its first mode
+        const uint32_t frames = r->idleFrames ? r->idleFrames : kSm8750DpuVsyncOffDelayMs * kModes[kBootModeIndex].hz / 1000;   // panel boot mode
         gFlipper.vblankKeepFrames = frames;
         if (live && gFlipper.vblank.activity(frames)) {
           wr32(gHw.mdss + uintptr_t(kMdp + flip::kTopIntrClear - kMdss), flip::kVsyncIntf1);

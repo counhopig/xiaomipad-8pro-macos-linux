@@ -954,11 +954,15 @@ struct ColdRegion {
   IOMemoryMap *map;
   uintptr_t va;
 };
-// The panel's three pins, GCC's display branches, DISPCC, MDSS top through both DSI PHYs (0xae00000-0xae98000), VBIF.
+// The panel's pins (plus optional read-only panel ID pin), GCC's display branches, DISPCC, MDSS top through both DSI PHYs, VBIF.
 ColdRegion gColdRegions[] = {
-  {cold::pinCfg(kPanelResetGpio), 0x1000, nullptr, 0}, {cold::pinCfg(kPanelVspGpio), 0x1000, nullptr, 0},
-  {cold::pinCfg(kPanelVsnGpio), 0x1000, nullptr, 0},   {kGcc + 0x27000, 0x1000, nullptr, 0},
-  {kDispCc, 0x10000, nullptr, 0},                      {kMdss, 0x98000, nullptr, 0},
+  {cold::pinCfg(kPanelResetGpio), 0x1000, nullptr, 0},
+  {cold::pinCfg(kPanelVspGpio), 0x1000, nullptr, 0},
+  {cold::pinCfg(kPanelVsnGpio), 0x1000, nullptr, 0},
+  {kPanelHasIdGpio ? cold::pinCfg(kPanelIdGpio) : 0ull, kPanelHasIdGpio ? 0x1000u : 0u, nullptr, 0},
+  {kGcc + 0x27000, 0x1000, nullptr, 0},
+  {kDispCc, 0x10000, nullptr, 0},
+  {kMdss, 0x98000, nullptr, 0},
   {kVbif, 0x1000, nullptr, 0},
 };
 unsigned gColdConfigured, gColdDepth;   // sm8750-dpu-cold; the depth in force (0 after a failure)
@@ -1102,8 +1106,10 @@ void coldInit()
   gColdConfigured = n > cold::kMdssDepth ? cold::kMdssDepth : n;
   const char *why = nullptr;
   for (ColdRegion &r : gColdRegions) {
+    if (!r.size) continue;
+    const bool ro = kPanelHasIdGpio && r.pa == cold::pinCfg(kPanelIdGpio);
     IODeviceMemory *m = IODeviceMemory::withRange(r.pa, r.size);
-    r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache) : nullptr;
+    r.map = m ? m->map(kIOMapAnywhere | kIOMapInhibitCache | (ro ? kIOMapReadOnly : 0)) : nullptr;
     if (m) m->release();
     if (!r.map) why = "a display region could not be mapped";
     else r.va = uintptr_t(r.map->getVirtualAddress());

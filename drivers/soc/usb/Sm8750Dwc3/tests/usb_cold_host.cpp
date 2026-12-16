@@ -592,7 +592,9 @@ static void testColdFromFastboot()
   CHECK(m.voteWordWrites == 0);                  // GPLL0 was voted already
   Model t;
   const Result rt = coldStart(t, kStepsDefault | kStepTuneAlways);
-  CHECK(rt.ok() && rt.tuned && t.pmic[kRepeaterPpid][0x51] == 0x0b && t.pmic[kRepeaterPpid][0x57] == 0x03);
+  CHECK(rt.ok() && rt.tuned);
+  for (unsigned i = 0; i < kRptTuneCount; ++i)
+    CHECK(t.pmic[kRepeaterPpid][kRptTune[i].reg] == kRptTune[i].value);
   checkReady(t, "with the tuning always");
 }
 
@@ -630,7 +632,11 @@ static void testSimThenCold()
       ++failures;
     }
     checkReady(m, what);
-    if (mask & kSimRepeater) CHECK(c.tuned && m.pmic[kRepeaterPpid][0x53] == 0x07 && m.pmic[kRepeaterPpid][0x54] == 0x04);
+    if (mask & kSimRepeater) {
+      CHECK(c.tuned);
+      for (unsigned i = 0; i < kRptTuneCount; ++i)
+        CHECK(m.pmic[kRepeaterPpid][kRptTune[i].reg] == kRptTune[i].value);
+    }
     // after the cold start only "the firmware never ran it" may stay (the takeover's own init sets the event buffer): never the role
     // (c2 leaves the device role), a power, clock, rail, repeater or PHY reason
     const uint32_t after = reasons(inspect(m, true));
@@ -920,8 +926,10 @@ static void testArguments()
   CHECK(voteMv(kRailTable[kRailL2d], s) == 880);
   s.mv = 3000;
   CHECK(voteMv(kRailTable[kRailL5b], s) == 3100);
-  // The board tuning is the device tree for this board.
-  CHECK(kRptTuneCount == 4 && kRptTune[0].reg == 0x51 && kRptTune[0].value == 0x0b && kRptTune[2].reg == 0x54 && kRptTune[2].value == 4);
+  // The board tuning comes from the board manifest (ErhaiUsbRepeater.inc).
+  CHECK(kRptTuneCount >= 4 && kRptTune[0].reg == 0x51 && kRptTune[0].value != 0);
+  for (unsigned i = 0; i < kRptTuneCount; ++i)
+    CHECK(kRptTune[i].reg >= kRptTuneFirst && kRptTune[i].reg <= kRptTuneLast);
 }
 
 static void testSharedIdentityBoot()

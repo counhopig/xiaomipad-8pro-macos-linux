@@ -143,3 +143,11 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
 $CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
   "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"
+
+if [ -f "boards/piano/board.toml" ] && [ -f "drivers/soc/display/tests/piano-panel.cpp" ]; then
+  mkdir -p "$OUT/piano"
+  python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/piano/ErhaiDpuBoard.h"
+  $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/piano" -I"drivers/soc/display/Sm8750Dpu" \
+    drivers/soc/display/tests/piano-panel.cpp -o "$OUT/piano-panel"
+  "$OUT/piano-panel"
+fi

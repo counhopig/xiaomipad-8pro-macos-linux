@@ -682,9 +682,10 @@ void reportPath(const Survey &s, const SmmuSurvey &m, const Refresh &r, char *su
       bank = m.found[i].s2cr & 0xffu;
       break;
     }
+  const char *panelName = s.panelIdRead ? panelVariant(panelVariantIndex(s.panelIdIo)).name : ERHAI_DPU_PANEL_NAME;
   snprintf(summary, size, "pipes %s stride %u ctl%d lm %s intf %s dsc %s %s %llu.%03llu Hz smmu %s bank %u panel %s",
            pipes, p.stride, p.ctl, lms, intfs, dsc, p.view.video ? "video" : "command", (unsigned long long)(hz / 1000),
-           (unsigned long long)(hz % 1000), routeWord, bank, ERHAI_DPU_PANEL_NAME);
+           (unsigned long long)(hz % 1000), routeWord, bank, panelName);
 }
 
 }  // namespace
@@ -781,6 +782,12 @@ void Sm8750Dpu::run()
   // sm8750-dpu-ahb-vote=1: GCC's display AHB branch enabled and hardware-gated counts as on (Linux's rule); 2 keeps the strict rule.
   s.clocks = surveyClocks(load, &s.loads, gArgs.ahbVote == 1);
   reportClocks(s.clocks);
+  surveyPanelId(s, load);
+  if (s.panelIdRead) {
+    const unsigned vi = panelVariantIndex(s.panelIdIo);
+    note("panel id: gpio%u cfg %08x io %08x (in=%u) -> %s", kPanelIdGpio, s.panelIdCfg, s.panelIdIo, s.panelIdIo & 1u,
+         panelVariant(vi).name);
+  }
   if (s.clocks.readable) {
     stage(2, "MDSS, DPU and DSI registers (read only)");
     surveyDpu(s, load);

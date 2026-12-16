@@ -29,6 +29,17 @@ def main():
     for name, (first, count) in taken.items():
         if first < trace + 4 and trace < first + count:
             raise SystemExit(f"trace_sdam_offset {trace:#x}..{trace + 3:#x} overlaps the {name} at {first:#x}")
+    orientation_gpio = mux.get("orientation_gpio")
+    if orientation_gpio is None and mux["sbu_mux"] == "dioo,dio4485":
+        orientation_gpio = 61
+    if orientation_gpio is not None:
+        if not isinstance(orientation_gpio, int) or isinstance(orientation_gpio, bool) or not 0 <= orientation_gpio < 256:
+            raise SystemExit(f"orientation_gpio {orientation_gpio!r}: expected TLMM GPIO 0..255")
+        for base, count in board.get("tlmm", {}).get("reserved_ranges", ()):
+            if base <= orientation_gpio < base + count:
+                raise SystemExit(
+                    f"orientation_gpio {orientation_gpio} falls in TLMM reserved range {base}..{base + count - 1}"
+                )
     rows = [f"    {{0x{register:02x}, 0x{value:02x}}}," for register, value in usb["repeater"]["tuning"]]
     args.output.write_text("\n".join([
         "// SPDX-License-Identifier: BSD-2-Clause-Patent",
@@ -38,6 +49,8 @@ def main():
         f"constexpr char muxName[] = {json.dumps(mux['sbu_mux'])};",
         f"constexpr unsigned muxBus = {mux['sbu_i2c_bus']};",
         f"constexpr unsigned muxAddress = {mux['sbu_i2c_address']:#x};",
+        f"constexpr bool hasOrientationGpio = {'true' if orientation_gpio is not None else 'false'};",
+        f"constexpr unsigned orientationGpio = {orientation_gpio if orientation_gpio is not None else 0};",
         f"constexpr uint16_t traceSdamPpid = {stage0['sdam_ppid']:#x};",
         f"constexpr uint8_t traceSdamOffset = {trace:#x};",
         f"constexpr uint16_t ponLogPpids[] = {{{', '.join(f'{v:#x}' for v in mux['pon_log_ppids'])}}};",

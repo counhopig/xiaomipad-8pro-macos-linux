@@ -19,8 +19,12 @@ BIN = ('wcn7860-firmware', 'sm8750-wifi-controls', 'sm8750-wifi-supplicant', 'sm
 KEXT = PROJECT / 'drivers/soc/wifi'
 
 
+def board_name():
+    return os.environ.get('BOARD') or 'erhai'
+
+
 def board():
-    return tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['wifi']
+    return tomllib.loads((PROJECT / 'boards' / board_name() / 'board.toml').read_text())['wifi']
 
 
 def kext_version():
@@ -46,7 +50,7 @@ def artifacts_version():
         KEXT / 'Sm8750Wifi/Sm8750WifiNet.h',
         KEXT / 'Sm8750Wifi/WifiProfile.h',
         *sorted(p for p in SERVICES.rglob('*') if p.is_file() and p.suffix != '.license'),
-        *(PROJECT / 'firmware/vendor/erhai/WCN7860' / f['name'] for f in fw_spec),
+        *(PROJECT / 'firmware/vendor' / board_name() / 'WCN7860' / f['name'] for f in fw_spec),
     ]
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](state, PROJECT, paths)
@@ -137,12 +141,12 @@ def artifacts(output, inputs, build):
                     '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
                     '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
                     *build['compile_cache_args'](inputs),
-                    '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
+                    '-e', f'BOARD={board_name()}', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
                     'python3', '/project/tools/build-support/wifi.py'], check=True)
     fw = root / 'Library/Firmware/WCN7860'
     fw.mkdir(parents=True, exist_ok=True)
     for f in board()['firmware']:
-        src = PROJECT / 'firmware/vendor/erhai/WCN7860' / f['name']
+        src = PROJECT / 'firmware/vendor' / board_name() / 'WCN7860' / f['name']
         data = src.read_bytes()
         if len(data) != f['size'] or hashlib.sha256(data).hexdigest() != f['sha256']:
             raise ValueError(f'Bundled Wi-Fi firmware differs from the board manifest: {src}')

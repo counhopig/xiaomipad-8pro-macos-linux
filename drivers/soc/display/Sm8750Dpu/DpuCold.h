@@ -285,6 +285,8 @@ inline bool storeAllowed(uint64_t pa)
 struct Snapshot {
   bool valid = false;
   unsigned depth = 0;
+  uint8_t panelVariant = 0;
+  int8_t modeIndex = -1;
   uint32_t pinCfg[3] = {};
   uint32_t dsi[2][kDsiWordCount] = {};
   uint32_t dsiCheck[2][kDsiCheckCount] = {};    // kDsiCheckWords as read (depth 2 and 3)
@@ -332,6 +334,7 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
     s.pinCfg[i] = io.rd(pinCfg(kPins[i]));
     if ((s.pinCfg[i] & (kPinFunc | kPinOe)) != kPinOe) return *why = "a panel pin (reset, VSP or VSN) is not a GPIO output", false;
   }
+  if (kPanelHasIdGpio) s.panelVariant = uint8_t(panelVariantIndex(io.rd(pinIo(kPanelIdGpio))));
   for (unsigned l = 0; l < 2; ++l)
     for (const uint32_t *b : kCcLink)
       if (b != kCcByteIntf && (io.rd(kDispCc + b[l]) & kCbcrOff)) return *why = "a DSI link clock is off", false;
@@ -340,6 +343,17 @@ bool capture(Io &io, unsigned depth, Snapshot &s, const char **why)
   for (unsigned l = 0; l < 2; ++l)
     if ((s.dsiWord(l, kDsiCtrl) & (panel::kCtrlEnable | panel::kCtrlVideo)) != (panel::kCtrlEnable | panel::kCtrlVideo))
       return *why = "a DSI host is not in video mode", false;
+  {
+    DsiRegs d0{};
+    d0.ctrl = s.dsiWord(0, kDsiCtrl);
+    d0.activeH = s.dsiWord(0, kDsiActiveH);
+    d0.activeV = s.dsiWord(0, kDsiActiveV);
+    d0.total = s.dsiWord(0, kDsiTotal);
+    d0.activeHsync = s.dsiWord(0, kDsiActiveHsync);
+    d0.vsyncVpos = s.dsiWord(0, kDsiVsyncVpos);
+    d0.compress = s.dsiWord(0, kDsiVidCompress);
+    s.modeIndex = int8_t(matchMode(viewDsi(d0), true));
+  }
   if (depth >= kLink) {
     for (unsigned l = 0; l < 2; ++l) {
       PhyRegs &p = s.phy[l];
@@ -481,13 +495,10 @@ struct Run {
   {
     for (unsigned l = 0; l < 2; ++l) wr(kDsi[l] + kDsiCtrl, s.dsiWord(l, kDsiCtrl));
   }
-  // One DCS write on both links, low power (DpuPanel.h's command FIFO route, the hosts in command mode). A command list entry is
-  // a DCS write by construction (panel::dcsWrite): never a PPS or compression-mode packet.
-  bool dcs(const uint8_t *bytes, unsigned n)
+  // One packet on both links, low power (DpuPanel.h's command FIFO route, the hosts in command mode).
+  bool sendCmdPacket(const panel::Packet &p, uint8_t tag)
   {
-    panel::Packet p;
-    if (!panel::dcsWrite(bytes, n, &p)) return fail("a command that is not a DCS write");
-    const panel::Sent sent = panel::sendPacket(io, p, bytes[0], panel::Options(), true);
+    const panel::Sent sent = panel::sendPacket(io, p, tag, panel::Options(), true);
     r.stores += sent.stores;
     r.refused += sent.refused;
     if (sent.ok) {
@@ -495,7 +506,7 @@ struct Run {
       return true;
     }
     ++r.dcsFailed;
-    r.lastDcs = bytes[0];
+    r.lastDcs = tag;
     r.dcsWhy = sent.why;
     // A transfer that did not finish still owns its FIFO: the controllers reset, then that link's DMA words as they were
     // (DpuPanel.h panelOn's abort).
@@ -505,6 +516,18 @@ struct Run {
         if (!sent.done[l]) panel::restoreDcsLink(io, l, sent.before[l], false, [this](uint64_t pa, uint32_t v) { wr(pa, v); });
     }
     return false;
+  }
+  bool dcs(const uint8_t *bytes, unsigned n)
+  {
+    panel::Packet p;
+    if (!panel::dcsWrite(bytes, n, &p)) return fail("a command that is not a DCS write");
+    return sendCmdPacket(p, bytes[0]);
+  }
+  bool sendPps()
+  {
+    panel::Packet p;
+    if (!panel::ppsPacket(kPanelPps, &p)) return fail("DSC PPS packet could not be built");
+    return sendCmdPacket(p, uint8_t(panel::kDsiPps));
   }
   bool dcs1(uint8_t command) { return dcs(&command, 1); }
   void pin(unsigned gpio, bool high) { wr(pinIo(gpio), high ? kPinOut : 0); }
@@ -536,7 +559,8 @@ struct Run {
     return r.ok;
   }
 
-  // csot_xn242_power_on, _reset, _on, then the hosts' video mode as captured.
+  // Panel power-on, reset pulse, module-specific on-commands (plus live-rate b2/b3 if applicable), sleep-out, display-on, optional
+  // DSC PPS (0x0a), then the hosts' video mode as captured.
   bool panelOn()
   {
     at("panel power on");
@@ -546,24 +570,39 @@ struct Run {
     ms(kPanelOnMs[1]);
     pin(kPanelVsnGpio, true);
     ms(kPanelOnMs[2]);
-    pin(kPanelResetGpio, true);
-    ms(kPanelResetMs[0]);
-    pin(kPanelResetGpio, false);
-    ms(kPanelResetMs[1]);
-    pin(kPanelResetGpio, true);
-    ms(kPanelResetMs[2]);
+    for (unsigned i = 0; i < kPanelResetSteps; ++i) {
+      pin(kPanelResetGpio, kPanelResetLevel[i]);
+      ms(kPanelResetDelayMs[i]);
+    }
     if (!r.ok) return false;
     commandMode();
     at("on-commands");
-    const uint8_t *b = kPanelOn;
-    for (unsigned c = 0; c < kPanelOnCount; ++c, b += 1 + b[0])
+    const PanelVariant &v = panelVariant(s.panelVariant);
+    const uint8_t *b = v.on;
+    for (unsigned c = 0; c < v.onCount; ++c, b += 1 + b[0])
       if (!dcs(b + 1, b[0])) return fail("an on-command was not sent");
+    const unsigned modeIdx = (s.modeIndex >= 0 && unsigned(s.modeIndex) < sizeof kModes / sizeof kModes[0])
+                                 ? unsigned(s.modeIndex)
+                                 : kBootModeIndex;
+    const Mode &m = kModes[modeIdx];
+    if (m.hasRateRegs) {
+      const uint8_t regB2[2] = {0xb2, m.b2}, regB3[2] = {0xb3, m.b3};
+      if (v.rateB2First) {
+        if (!dcs(regB2, 2) || !dcs(regB3, 2)) return fail("a rate-group command was not sent");
+      } else {
+        if (!dcs(regB3, 2) || !dcs(regB2, 2)) return fail("a rate-group command was not sent");
+      }
+    }
     at("sleep-out");
     if (!dcs1(panel::kDcsSleepOut)) return fail("sleep-out was not sent");
     ms(kPanelSleepOutMs);
     at("display-on");
     if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on was not sent");
     ms(kPanelDisplayOnMs);
+    if (kPanelSendPps) {
+      at("dsc-pps");
+      if (!sendPps()) return fail("DSC PPS was not sent");
+    }
     videoMode();
     return r.ok;
   }
@@ -578,6 +617,7 @@ struct Run {
     ms(kPanelSleepOutMs);
     if (!dcs1(panel::kDcsDisplayOn)) return fail("display-on was not sent");
     ms(kPanelDisplayOnMs);
+    if (kPanelSendPps && !sendPps()) return fail("DSC PPS was not sent");
     videoMode();
     return r.ok;
   }

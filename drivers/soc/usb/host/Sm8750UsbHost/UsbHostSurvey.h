@@ -40,6 +40,22 @@ inline PinDecode decodePin(uint32_t cfg, uint32_t io)
 }
 inline const char *pullName(unsigned pull) { return pull == 0 ? "none" : pull == 1 ? "down" : pull == 2 ? "keeper" : "up"; }
 
+struct PinWords {
+  uint32_t cfg = 0, io = 0;
+  bool read = false;
+};
+// Read-only TLMM orientation pin survey (e.g. gpio61 on boards with an orientation GPIO; no MMIO on boards without one).
+template <class Load> PinWords surveyOrientationPin(Load &&load)
+{
+  PinWords p;
+  if constexpr (erhaiusb::hasOrientationGpio) {
+    p.cfg = load(tlmmCfg(erhaiusb::orientationGpio));
+    p.io = load(tlmmIo(erhaiusb::orientationGpio));
+    p.read = true;
+  }
+  return p;
+}
+
 // ---------------------------------------------------------------------------------------------------------- clocks (GCC)
 struct Clocks {
   uint32_t usb30Gdsc = 0, master = 0, sleep = 0, mockUtmi = 0, cfgNoc = 0, aggre = 0;
@@ -349,11 +365,11 @@ struct Orientation {
   unsigned pmic = 0, gpio = 0, qmp = 0;
   bool agree = false, known = false;
 };
-inline Orientation orientation(const TypecView &v, const Qmp &q)
+inline Orientation orientation(const TypecView &v, const PinWords &orientPin, const Qmp &q)
 {
   Orientation o;
   o.pmic = v.attached ? v.cc : 0;
-  // This board has no orientation GPIO.
+  o.gpio = (v.attached && orientPin.read) ? (decodePin(orientPin.cfg, orientPin.io).in ? 2 : 1) : 0;
   o.qmp = q.read ? qmpOrientation(q.typec) : 0;
   const unsigned seen[3] = {o.pmic, o.gpio, o.qmp};
   unsigned first = 0;
@@ -366,6 +382,7 @@ inline Orientation orientation(const TypecView &v, const Qmp &q)
   o.known = first != 0;
   return o;
 }
+inline Orientation orientation(const TypecView &v, const Qmp &q) { return orientation(v, PinWords{}, q); }
 inline const char *orientationName(unsigned o) { return o == 1 ? "normal" : o == 2 ? "reverse" : "-"; }
 
 // ---------------------------------------------------------------------------------------------------------- role policy

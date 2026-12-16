@@ -174,6 +174,14 @@ inline bool rampatchName(char *out, size_t cap, uint8_t rom)
   out[0] = 0;
   return detail::put(out, cap, at, "gngbtfw") && detail::hex(out, cap, at, rom, 2) && detail::put(out, cap, at, ".mbn");
 }
+// The board id the NVM name is built from: the controller's, unless it reports none (0x0000/0xffff, or the read failed and left 0),
+// then the override (0 or 0xffff: none, the generic file). A real nonzero board id is never overridden.
+inline uint16_t nvmBoardFor(uint16_t reported, uint16_t override)
+{
+  const bool none = reported == 0 || reported == 0xffff;
+  if (!none) return reported;
+  return override == 0 || override == 0xffff ? 0 : override;
+}
 inline bool nvmName(char *out, size_t cap, uint8_t rom, uint16_t bid)
 {
   size_t at = 0;
@@ -367,6 +375,9 @@ struct SetupOptions {
   int ibs = 0, deepSleep = 0;           // NVM bits: 1 set (Linux), 0 clear (the first bring-up: no in-band sleep to serve), -1 keep
   const uint8_t *address = nullptr;     // the unit's public address, display order, from a private source; never logged
   unsigned commandMs = 3000, finalSegmentMs = 10000;
+  // Board NVM ID to load when the controller reports board id 0x0000 or 0xffff (or the read fails): 0 keeps the generic ".bin".
+  // A missing board file falls back to ".bin" (nvmOverrideMissing). A real nonzero board id is never overridden.
+  uint16_t nvmBoardOverride = 0;
 };
 enum SetupStep : int {
   kStepReset0 = 400, kStepVersion = 401, kStepPeriBaud = 402, kStepBaud = 403, kStepRampatch = 404, kStepBoardId = 405,
@@ -399,6 +410,8 @@ struct SetupResult {
   uint32_t baud = 115200;
   uint16_t boardId = 0;
   bool boardIdRead = false, nvmFallback = false;
+  bool nvmOverride = false, nvmOverrideMissing = false;
+  uint16_t nvmBoard = 0;
   char rampatch[24] = {}, nvm[24] = {}, build[64] = {};
   DownloadPlan rampatchPlan, nvmPlan;
   unsigned acks = 0, unmatched = 0;
@@ -561,10 +574,14 @@ inline int qcaSetup(const SetupIo &io, const SetupOptions &o, SetupResult &r, ui
   if (!r.boardIdRead) r.boardId = 0;
 
   s.announce(kStepNvm, "the NVM, read from the firmware partition and patched");
-  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.boardId)) return s.fail(kStepNvm, kSetupArgument);
+  r.nvmBoard = nvmBoardFor(r.boardId, o.nvmBoardOverride);
+  r.nvmOverride = r.nvmBoard && r.nvmBoard != r.boardId;
+  if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, r.nvmBoard)) return s.fail(kStepNvm, kSetupArgument);
   if (io.fwSize(io.ctx, r.nvm, &bytes)) {
     if (!nvmName(r.nvm, sizeof r.nvm, r.version.romCode, 0)) return s.fail(kStepNvm, kSetupArgument);
     r.nvmFallback = true;
+    r.nvmOverrideMissing = r.nvmOverride;
+    r.nvmBoard = 0;
     if (io.fwSize(io.ctx, r.nvm, &bytes)) return s.fail(kStepNvm, kSetupNoFile);
   }
   if (bytes > nvmCap || !bytes) return s.fail(kStepNvm, kSetupBadFile);

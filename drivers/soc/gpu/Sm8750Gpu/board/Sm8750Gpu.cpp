@@ -1940,7 +1940,7 @@ IOReturn Sm8750Gpu::setProperties(OSObject *properties)
     return kIOReturnNoResources;
   }
   thread_deallocate(worker);
-  sm8750_a830_note("stock GPU firmware accepted");
+  sm8750_a830_note("stock GPU firmware accepted (%s)", vendorFirmwareBoardName());
   return kIOReturnSuccess;
 }
 

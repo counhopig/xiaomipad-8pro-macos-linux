@@ -467,9 +467,15 @@ int loadPackFromAddon()
   }
   const uint8_t *blob = reinterpret_cast<const uint8_t *>(ml_static_ptovirt(vm_offset_t(pa)));
   SaEntry e;
-  const int found = blob ? sa_find(blob, bytes, SA_PACK_PATH, &e) : SA_INVALID;
+  const char *addonPath = SA_PACK_PATH;
+  int found = blob ? sa_find(blob, bytes, SA_PACK_PATH, &e) : SA_INVALID;
   if (found == SA_NOT_FOUND) {
-    note("pack: the RAM image's addon (%llu bytes) carries no %s: the ESP's is read", (unsigned long long)bytes, SA_PACK_PATH);
+    found = sa_find(blob, bytes, SA_PACK_PATH_PIANO, &e);
+    if (found == SA_OK) addonPath = SA_PACK_PATH_PIANO;
+  }
+  if (found == SA_NOT_FOUND) {
+    note("pack: the RAM image's addon (%llu bytes) carries no %s or %s: the ESP's is read", (unsigned long long)bytes, SA_PACK_PATH,
+         SA_PACK_PATH_PIANO);
     return -1;
   }
   if (found != SA_OK) {
@@ -487,7 +493,7 @@ int loadPackFromAddon()
   const int rc = inflateEntry(e, buf) ? SL_INVALID : sl_check(buf, uint32_t(e.size), &table);
   if (rc != SL_OK) {
     IOFreeData(buf, size_t(e.size));
-    snprintf(gPackText, sizeof gPackText, "%s (the RAM image's %s)", sl_error_name(rc), SA_PACK_PATH);
+    snprintf(gPackText, sizeof gPackText, "%s (the RAM image's %s)", sl_error_name(rc), addonPath);
     return rc;
   }
   gPack = buf;
@@ -800,40 +806,54 @@ void ssClosePort(void *, int stream)
 // sm8750-display-power, ErhaiKeyboard's cover) wake the main thread at once; the properties are read on each of its passes.
 struct Watched {
   const char *cls;
+  const char *altCls;
   IOService *service;
   uint64_t next;
   unsigned lookups;
   IONotifier *interest;
 };
-Watched gDisplay = {"NativeGopDisplay", nullptr, 0, 0, nullptr}, gKeyboard = {"ErhaiKeyboard", nullptr, 0, 0, nullptr};
+Watched gDisplay = {"NativeGopDisplay", nullptr, nullptr, 0, 0, nullptr},
+        gKeyboard = {"ErhaiKeyboard", "PianoKeyboard", nullptr, 0, 0, nullptr};
 
-// Runs in the sender's context (NativeGopDisplay's gated power change, ErhaiKeyboard's thread): only wakes the main thread.
+// Runs in the sender's context (NativeGopDisplay's gated power change, ErhaiKeyboard/PianoKeyboard's thread): only wakes the main thread.
 IOReturn conditionChanged(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
   if (type == kIOMessageServicePropertyChange) wake(&gMainEvents, kEvConditions);
   return kIOReturnSuccess;
 }
 
-IOService *watched(Watched &w, uint64_t now)
+IOService *findServiceByClass(const char *cls)
 {
-  if (w.service || now < w.next) return w.service;
-  w.next = now + (++w.lookups < 60 ? 2000 : 30000);
-  OSDictionary *matching = IOService::serviceMatching(w.cls);
-  w.service = matching ? IOService::copyMatchingService(matching) : nullptr;
+  if (!cls) return nullptr;
+  OSDictionary *matching = IOService::serviceMatching(cls);
+  IOService *service = matching ? IOService::copyMatchingService(matching) : nullptr;
   OSSafeReleaseNULL(matching);
-  if (!w.service) {
+  if (!service) {
     IOService *provider = gSelf->getProvider();
     OSIterator *it = provider ? provider->getChildIterator(gIOServicePlane) : nullptr;
     while (OSObject *o = it ? it->getNextObject() : nullptr)
-      if (o->metaCast(w.cls) && (w.service = OSDynamicCast(IOService, o))) {
-        w.service->retain();
+      if (o->metaCast(cls) && (service = OSDynamicCast(IOService, o))) {
+        service->retain();
         break;
       }
     OSSafeReleaseNULL(it);
   }
+  return service;
+}
+
+IOService *watched(Watched &w, uint64_t now)
+{
+  if (w.service || now < w.next) return w.service;
+  w.next = now + (++w.lookups < 60 ? 2000 : 30000);
+  const char *matchedCls = w.cls;
+  w.service = findServiceByClass(w.cls);
+  if (!w.service && w.altCls) {
+    w.service = findServiceByClass(w.altCls);
+    if (w.service) matchedCls = w.altCls;
+  }
   if (w.service) {
     w.interest = w.service->registerInterest(gIOGeneralInterest, conditionChanged, nullptr, nullptr);
-    note("streams: found %s (its properties are conditions of the streams%s)", w.cls, w.interest ? ", its changes wake the thread" : "");
+    note("streams: found %s (its properties are conditions of the streams%s)", matchedCls, w.interest ? ", its changes wake the thread" : "");
   }
   return w.service;
 }
@@ -856,8 +876,13 @@ SsConditions readConditions(uint64_t now)
   SsConditions c;
   IOService *display = watched(gDisplay, now), *keyboard = watched(gKeyboard, now);
   c.display = int(property(display, "sm8750-display-power", -1));   // unknown (not yet published) counts as on
-  c.lid = -1;   // ErhaiKeyboard reports attachment; display power gates the light stream.
-  c.attached = property(keyboard, "CoverConnected", 0) == 1;
+  int64_t lid = property(keyboard, "erhai-keyboard-hall", -1);
+  if (lid < 0) lid = property(keyboard, "piano-keyboard-hall", -1);
+  c.lid = int(lid);
+  int64_t attached = property(keyboard, "erhai-keyboard-attached", -1);
+  if (attached < 0) attached = property(keyboard, "CoverConnected", -1);
+  if (attached < 0) attached = property(keyboard, "piano-keyboard-attached", 0);
+  c.attached = attached == 1;
   if (!gArgs.als) {
     c.light_consumer = 0;
     gLightWhy = "sm8750-sensors-als=0";

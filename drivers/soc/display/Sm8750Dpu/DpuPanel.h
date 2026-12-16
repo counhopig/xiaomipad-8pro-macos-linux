@@ -85,12 +85,13 @@ inline bool dcsAllowed(uint8_t c) { return c == kDcsDisplayOff || c == kDcsSleep
 // byte 2 << 8 | header byte 1 (a short write: the command and its parameter; a long write: the word count), the long payload
 // after it with 0xff to the word, the DMA length that many bytes; an odd word count padded with a zero word for the FIFO.
 struct Packet {
-  static constexpr unsigned kMaxWords = 8;   // a long write of up to 24 bytes
+  static constexpr unsigned kMaxWords = 34;   // up to 128-byte DSC PPS: header word + 32 payload words + FIFO pair pad
+  static constexpr unsigned kMaxDcsBytes = 28;   // DCS write bound (short or long write up to 28 bytes)
   uint32_t words[kMaxWords] = {};
   unsigned count = 0;
   uint32_t bytes = 0;
 };
-constexpr uint32_t kDcsShortWrite = 0x05, kDcsShortWriteParam = 0x15, kDcsLongWrite = 0x39;
+constexpr uint32_t kDcsShortWrite = 0x05, kDcsShortWriteParam = 0x15, kDcsLongWrite = 0x39, kDsiPps = 0x0a;
 inline Packet dcsShort(uint8_t command)
 {
   Packet p;
@@ -104,7 +105,7 @@ inline Packet dcsShort(uint8_t command)
 // otherwise, as mipi_dsi_dcs_write_buffer chooses. Only these three data types: never a PPS (0x0a) or compression mode (0x07).
 inline bool dcsWrite(const uint8_t *bytes, unsigned n, Packet *out)
 {
-  if (!bytes || !n || n > 4 * (Packet::kMaxWords - 1)) return false;
+  if (!bytes || !n || n > Packet::kMaxDcsBytes) return false;
   Packet p;
   if (n <= 2) {
     p.words[0] = 0x80000000u | ((n == 1 ? kDcsShortWrite : kDcsShortWriteParam) << 16) | (n == 2 ? uint32_t(bytes[1]) << 8 : 0u) | bytes[0];
@@ -124,6 +125,19 @@ inline bool dcsWrite(const uint8_t *bytes, unsigned n, Packet *out)
     p.bytes = 4 * p.count;
   }
   if (p.count & 1u) p.words[p.count++] = 0;   // the FIFO takes words in pairs; the length stays the packet's
+  *out = p;
+  return true;
+}
+// MIPI DSI Picture Parameter Set (data type 0x0a, 128 payload bytes): used only when the panel requires PPS after display-on.
+inline bool ppsPacket(const uint8_t (&pps)[128], Packet *out)
+{
+  if (!out) return false;
+  Packet p;
+  p.words[0] = 0xc0000000u | (kDsiPps << 16) | 128u;
+  for (unsigned i = 0; i < 128; ++i) p.words[1 + i / 4] |= uint32_t(pps[i]) << (8 * (i % 4));
+  p.count = 33;
+  p.bytes = 4 + 128;
+  p.words[p.count++] = 0;   // FIFO pair pad (34 words total)
   *out = p;
   return true;
 }

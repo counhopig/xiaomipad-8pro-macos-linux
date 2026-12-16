@@ -8,6 +8,13 @@
 
 namespace sm8750usbhost {
 
+// ------------------------------------------------------------------------------------------------------------------- TLMM (DT)
+// GPIO n: configuration at n * 0x1000 (pull 1:0, function 5:2, drive 8:6, output enable 9), level at +4 (in bit 0, out bit 1).
+constexpr uint64_t kTlmm = 0x0f100000;
+constexpr uint32_t kTlmmStride = 0x1000, kTlmmCfg = 0x0, kTlmmIo = 0x4;
+constexpr uint64_t tlmmCfg(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride + kTlmmCfg; }
+constexpr uint64_t tlmmIo(unsigned gpio) { return kTlmm + uint64_t(gpio) * kTlmmStride + kTlmmIo; }
+
 // ------------------------------------------------------------------------------------------------------ DWC3 core (DT, LNX)
 // usb@a600000: the xHCI registers are the first 32 KiB (DWC3_XHCI_REGS_END 0x7fff), the global registers start at +0xc100.
 constexpr uint64_t kXhci = sm8750hw::kDwc3;

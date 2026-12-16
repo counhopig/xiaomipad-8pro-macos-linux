@@ -37,7 +37,7 @@ from pathlib import Path, PurePosixPath
 SOC0_NAMES = ('soc_id', 'revision', 'machine', 'family', 'platform_subtype', 'platform_subtype_id', 'platform_version', 'hw_platform')
 ARCHIVES = ('vendor-etc-sensors.tar', 'odm-etc-sensors.tar', 'persist-sensors.tar')
 REGISTRY = '/mnt/vendor/persist/sensors/registry/'
-ROM_PREFIXES = ('vendor/etc/sensors/', 'odm/etc/sensor/')
+ROM_PREFIXES = ('vendor/etc/sensors/', 'odm/etc/sensor/', 'odm/etc/sensors/')
 REPO = Path(__file__).resolve().parents[3]     # package/Sm8750Sensors/tools/ -> the checkout
 
 MAX_ENTRIES = 8192
@@ -227,9 +227,12 @@ def main():
         files['/.pagani/library_path'] = args.library_path.encode()
     if not files:
         fail('nothing to pack (give --registry-tar, --rom-config or --dump)')
-    for needed in ('/vendor/etc/sensors/sns_reg_config', '/odm/etc/sensor/config/json_list'):
-        if needed not in files:
-            print(f'make-sensor-pack: warning: no {needed}: the sensor PD will not find its registry configuration', file=sys.stderr)
+    if '/vendor/etc/sensors/sns_reg_config' not in files:
+        print('make-sensor-pack: warning: no /vendor/etc/sensors/sns_reg_config: the sensor PD will not find its registry configuration',
+              file=sys.stderr)
+    if '/odm/etc/sensor/config/json_list' not in files and '/odm/etc/sensors/config/json.lst' not in files:
+        print('make-sensor-pack: warning: no ODM sensor JSON list (/odm/etc/sensor/config/json_list or /odm/etc/sensors/config/json.lst): '
+              'the sensor PD will not find its registry configuration', file=sys.stderr)
     if not any(name.startswith(REGISTRY) for name in files):
         print('make-sensor-pack: warning: no persist registry: the DSP falls back to the stock JSON defaults (generic calibration)',
               file=sys.stderr)

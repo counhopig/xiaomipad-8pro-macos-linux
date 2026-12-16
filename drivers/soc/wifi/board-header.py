@@ -15,6 +15,13 @@ def digest(text):
     return "{" + ", ".join(f"0x{v:02x}" for v in raw) + "}"
 
 
+def mac_bytes(text):
+    raw = bytes.fromhex(text)
+    if len(raw) != 6:
+        raise ValueError("expected a 6-byte MAC address")
+    return "{" + ", ".join(f"0x{v:02x}" for v in raw) + "}"
+
+
 def generate(board):
     wifi = board["wifi"]
     lines = ["/* SPDX-License-Identifier: BSD-2-Clause-Patent */", "#pragma once"]
@@ -23,6 +30,13 @@ def generate(board):
     sid, gpio = wifi["bt_en"]
     lines.extend([f"#define ERHAI_WIFI_BT_SID {sid}",
                   f"#define ERHAI_WIFI_BT_PAGE {0x88 + gpio - 1}"])
+    bt_nvm_bid = int(wifi.get("bt_nvm_board_id", 0))
+    if not 0 <= bt_nvm_bid <= 0xffff:
+        raise ValueError(f"invalid bt_nvm_board_id {bt_nvm_bid:#x}")
+    lines.append(f"#define ERHAI_WIFI_BT_NVM_BOARD_ID 0x{bt_nvm_bid:04x}u")
+    chosen_bytes = board.get("adt", {}).get("chosen", {}).get("bytes", {})
+    placeholder_mac = chosen_bytes.get("mac-address-wifi0", "025049414e01")
+    lines.append("#define ERHAI_WIFI_PLACEHOLDER_MAC " + mac_bytes(placeholder_mac))
     supplies = ("vddio", "vddio1p2", "vddaon", "vdddig", "vddrfa1p2", "vddrfa1p8", "vdda-phy", "vdda-pll")
     rails = {r["supply"]: r for r in wifi["rails"]}
     if len(rails) != len(supplies) or len(wifi["rails"]) != len(supplies):

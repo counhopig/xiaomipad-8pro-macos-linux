@@ -105,8 +105,19 @@ struct Survey {
   DsiRegs dsi[2]{};
   bool dsiRead[2] = {false, false};   // a controller is read only with its byte and pixel clocks on
   PhyRegs phy[2]{};
+  uint32_t panelIdCfg = 0, panelIdIo = 0;
+  bool panelIdRead = false;
   unsigned loads = 0;
 };
+
+inline unsigned panelVariantIndex(uint32_t panelIdIo)
+{
+  return kPanelVariantCount > 1 && (panelIdIo & 1u) ? 1u : 0u;
+}
+inline const PanelVariant &panelVariant(unsigned index)
+{
+  return kPanelVariants[index < kPanelVariantCount ? index : 0u];
+}
 
 // -------------------------------------------------------------------------------------------------------------- the gate
 constexpr uint64_t kGcc = 0x00100000;
@@ -326,10 +337,22 @@ void surveyDpu(Survey &s, Load load)
 }
 
 template <class Load>
+void surveyPanelId(Survey &s, Load load)
+{
+  if (!kPanelHasIdGpio) return;
+  const uint64_t page = kTlmm + uint64_t(kPanelIdGpio) * kTlmmStride;
+  s.panelIdCfg = load(page);
+  s.panelIdIo = load(page + 4);
+  s.panelIdRead = true;
+  s.loads += 2;
+}
+
+template <class Load>
 void survey(Survey &s, Load load)
 {
   s.clocks = surveyClocks(load, &s.loads);
   if (s.clocks.readable) surveyDpu(s, load);
+  surveyPanelId(s, load);
 }
 
 // The frame and line counters of INTF1/INTF2 only (the refresh measurement reads them twice): 4 loads.

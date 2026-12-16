@@ -56,6 +56,7 @@ namespace {
 struct Args {
   bool enabled;
   uint32_t delay;
+  uint16_t nvmBoardOverride;
 };
 Args gArgs;
 
@@ -71,6 +72,7 @@ void readArgs()
   gArgs.enabled = bootArg("sm8750-bt", 0) != 0;
   // The Wi-Fi driver reads the same PMIC peripherals over the observer channel without the PMU lock: start after it.
   gArgs.delay = bootArg("sm8750-wifi", 0) >= 1 ? 2 : 0;
+  gArgs.nvmBoardOverride = uint16_t(bootArg("sm8750-bt-nvm-bid", kBtNvmBoardOverride) & 0xffffu);
 }
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -226,7 +228,7 @@ BtEn readBtEn()
   b.apid = id.apid;
   b.owner = id.owner;
   if (id.apid < 0) {
-    b.why = "PPID 0x58a is not in the arbiter's map";
+    b.why = "BT_EN PPID is not in the arbiter's map";
     return b;
   }
   b.found = true;
@@ -741,6 +743,7 @@ Options bringupOptions(unsigned level, bool haveAddress)
   o.setup.ibs = 0;     // in-band sleep is no byte protocol the Apple H4 client speaks
   o.setup.deepSleep = 0;
   o.setup.address = haveAddress ? gAddress : nullptr;
+  o.setup.nvmBoardOverride = gArgs.nvmBoardOverride;
   return o;
 }
 
@@ -815,11 +818,13 @@ void reportSetup(const SetupResult &r, const Port &p, bool haveAddress)
        r.reset0 == kSetupOk ? (r.reset0Status ? "answered with an error status" : "answered")
                                                          : setupErrorName(r.reset0));
   if (r.step < 0 && -r.step <= kStepVersion) return;
-  note("level 4: %u bit/s%s; rampatch %s (%u bytes, %u segments, %s mode %u); board id %04x%s; NVM %s (%u bytes, %u segments, %u tags, "
+  note("level 4: %u bit/s%s; rampatch %s (%u bytes, %u segments, %s mode %u); board id %04x%s; NVM %s%s (%u bytes, %u segments, %u tags, "
        "hci %02x -> %02x, baud %02x -> %02x, sleep %02x -> %02x); %u acknowledgements, %u other events",
        r.baud, r.versionAtSpeed.soc ? " (the version read again there)" : "", r.rampatch, r.rampatchPlan.bytes, r.rampatchPlan.segments,
        r.rampatchPlan.kind == FwKind::elf ? "ELF" : "TLV", r.rampatchPlan.mode, r.boardId, r.boardIdRead ? "" : " (not read)",
-       r.nvm[0] ? r.nvm : "-", r.nvmPlan.bytes, r.nvmPlan.segments, r.nvmInfo.tags, r.nvmInfo.hciBefore, r.nvmInfo.hciAfter,
+       r.nvm[0] ? r.nvm : "-",
+       r.nvmOverrideMissing ? " (override missing, fallback)" : r.nvmOverride ? " (override)" : r.nvmFallback ? " (fallback)" : "",
+       r.nvmPlan.bytes, r.nvmPlan.segments, r.nvmInfo.tags, r.nvmInfo.hciBefore, r.nvmInfo.hciAfter,
        r.nvmInfo.baudBefore, r.nvmInfo.baudAfter, r.nvmInfo.sleepBefore, r.nvmInfo.sleepAfter, r.acks, r.unmatched);
   if (r.build[0]) note("level 4: build \"%s\"", r.build);
   if (r.addressRead)
@@ -896,8 +901,8 @@ IOService *Sm8750Bluetooth::probe(IOService *provider, SInt32 *score)
 bool Sm8750Bluetooth::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  note("start: delay=%u (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN PPID 0x%03x)", gArgs.delay,
-       (unsigned long long)kSe6, kSpiUart14, kBtEnPpid);
+  note("start: delay=%u nvm-bid=0x%04x (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN PPID 0x%03x)", gArgs.delay,
+       gArgs.nvmBoardOverride, (unsigned long long)kSe6, kSpiUart14, kBtEnPpid);
   fLock = IOLockAlloc();
   if (!fLock || !fUartIrq.init(fLock, &fWant)) {
     stage(-1, "no lock");
@@ -1341,6 +1346,7 @@ void Sm8750Bluetooth::levels()
   snprintf(state, sizeof state, "%s step %d%s%s", !rc ? "up" : "FAILED", !rc ? gB.setup.step : sm8750_bt_stage, rc ? " " : "",
            rc ? bringupErrorName(rc) : "");
   setProperty("sm8750-bt-state", state);
+  if (gB.setup.nvm[0]) setProperty("sm8750-bt-nvm", gB.setup.nvm);
   note("state: %s; rails %#x", state, sm8750_wcn_load(&sm8750_wcn_rails_state));
   if (!rc) stage(499, "the controller is up");
   fBootError = !rc && gB.setup.step == kStepLocalVersion ? 0 : EIO;
