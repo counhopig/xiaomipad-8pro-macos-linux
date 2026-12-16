@@ -188,36 +188,36 @@ Messages takeMessages(IOService *service)
 
 // make-shadowhash-samples.py's output.
 const std::map<std::string, std::string> kSamplePins = {
-    {"Seed", "5dbb9e8e151c9426c5df5168ae527867275ccec635bc4f8f909fa050bd603399"},
-    {"User", "78a34c1a527d8424dea93aae9972040b3fc8a66861a1a1a04da82644268523ab"},
-    {"Reset", "69696c725d41576666f0a433a554ef166602d70151f2d2cfe4209b086d27b273"},
+    {"Seed", "1e40d4dc8ec1dccff55db20c1158f56aa3603d01b49d3af6374cdc5e353bb629"},
+    {"User", "59931368d328c75327d2582f32031c3a1e9cfa8f6b77785cf2e45049c29cbb9a"},
+    {"Reset", "32b69441dd33e3a774453a0bdf7404d4198597906ef983c31d472b1dcea1374c"},
     {"Other", "7d0258007b1de22e1792e209c5c293c3ebda5693078a9b2322228ddd2b0fdd75"},
     {"Root", "8c425043cc4200a60cc525c5d2908a699a9cd312600f1e1c4c5ed938527233fc"},
-    {"NoShadow", "047bca812ce46c362ef53af9ec5f0d7cc8f75c05f060e35322b1e2f3501e0465"},
-    {"Truncated", "e49ea3a6aab51ddbcf20f000dca2cd10de98853023620c7946407eef238ab576"},
-    {"Magic", "5eb5c0d154f2ff98e8fa3814f5e65dbc36b2c943dcea64105b771e9f1501842e"},
-    {"OffsetWidth", "69238b612e0a54ef23c41a60ace7baa9b653a95e9391eb3eac78166bc9f00839"},
-    {"RefWidth", "1571c933b9b1e46681cfba6bb48b1364165b429602fb7b4c34379a1bc015fdd4"},
-    {"Top", "ed01af19d28e63df9bbd11017802e77f2bffb8ee619738bb3841c935c9156b13"},
-    {"Count", "721a5d65d1e13b94e415d160edcdf4fb8c1e93ed28912e7b592ff7a01f61f574"},
-    {"Table", "c8c8c9ee59f278bf23afafce34840f37220ad8eace2e804ef146671a61e7f6e1"},
-    {"ObjectPastTable", "48a6b00469e8b83c5e83f3f9afc1e1523872f01ebefa00572bf6cd736e9a2a23"},
-    {"DataLength", "1d71353e0031196e95d9baa3b06633ceb77bcc8d5c16ed1c2e069756aa63d98e"},
-    {"ShadowNotArray", "1c00c03399d06172560fe2c55ec781c3e68ab5ce17cafd7cb9f8c32bf512ef68"},
-    {"ShadowTwo", "fe1a88b7e09ee398ac8fccffb87156c8da15dc0b096f57d16e865b41abf14ad5"},
-    {"ShadowString", "802a4f3be11819b1dbe2179885d64c20b56547cc568b6f49dd36e003b292ec53"},
-    {"InnerTruncated", "b45d56e3226b79c809b0b587fd9bfa499b1d99bf0b5ef7a2a537f25958abf2f3"},
-    {"InnerTooLarge", "2500d65dfb5be29abf447e91be4bacc336dd0994970b95bbd7890c8e52edb1f2"},
-    {"EntryArray", "377410e394354c1c9d38eaf8f5b03f9cda168dab7a1bf760027250a8bf92dcd0"},
-    {"NoEntry", "20522b92ce382a55f5bebca95330fbfcabfe55a2f36c5b23472fc0eb119f1971"},
-    {"Entropy127", "143a4e00e3f32347ae58a5cc4d3a35f3456d813e2b3fba951e5db7c762d959a2"},
-    {"Entropy129", "5024a5cc54b224a6c74a107e55a40c693a0e9410fcf9b5d54e7b781d3769e82d"},
-    {"Salt31", "df3c4ac56347372e9fd47f2f9f7f82ac8a6fab0d1cf2db4a843952b5adef134c"},
-    {"Iterations0", "8f7aa876c1005a316a59b8d1f172cb72bfbf8d6a0537157a852c24e39aebfafa"},
-    {"IterationsHigh", "71fbec42efaa4f93cb86a9f8ee3683385da94f3b8f3d9ba242423efd92577253"},
-    {"IterationsWide", "09ed179661e1e3fe0f8516933025914de1c053a77975ade7d77b80fd896415da"},
-    {"IterationsString", "3875c0eb427d67ed008dd547d66e3d516e6a80386a624fd75f5da664816b5097"},
-    {"UidArray", "57e7a41a1f16f75f528ad05f7a83a90a295885c6aaa596440120f079f0f400d7"},
+    {"NoShadow", "7643f5b3011540f001ed1fe5f7ba6df9c93a617f00ae8a62bf92c06ae0f0ea90"},
+    {"Truncated", "07ab05d1d70134843fa628b7dc66e5817bd635eb6593bb2607d2a66c93dd01d9"},
+    {"Magic", "52bb8bdaf0f2d33af1a3c7af854ec83f68bba5f78fffd4efec57e77146e02efd"},
+    {"OffsetWidth", "56c6cedc59ae8bd76689902354fe1cc3a98f0bd0b65b672e2990bd20ed5ed155"},
+    {"RefWidth", "d4d670696a7f0837a44b76c9ac6ad4310a87ebba16e29edb277631705b31cba0"},
+    {"Top", "3471bd003b166ddfffc0d1b3322e622ccc8aa0c26fa16245cba250ed02647306"},
+    {"Count", "86e8fb241e2fc8041baa0e7295a4b28c2186527b8510a6a67f10b1be3d13edf2"},
+    {"Table", "84068d879ee53a37257aff1f62cdded13acceab05302e19cc064ec17c1658b4f"},
+    {"ObjectPastTable", "b7467f6f57c6f3328c81480a9569d699adc1187d9380725f4936f1ffaf887147"},
+    {"DataLength", "21f48dc0c9101b6478f662ca9a9d98ea7de2d315d4c0cea844fd329d1d5cd3a6"},
+    {"ShadowNotArray", "14bdaba9ca642f1e947985390b707150cb1a72fd0a6ede97043afae81879d3f1"},
+    {"ShadowTwo", "0f55b94e0207232b92cd80bd715df29971355927919c1c043b2a8c4dbcfcd2de"},
+    {"ShadowString", "581c8436a237db9818c06ab427f7333dd5844277ecb25f4e367350e5acbeae51"},
+    {"InnerTruncated", "6286fd0a628863a4c66a6dfd3fd1fcf56255e661d2bbd931bd0b0b9c09589467"},
+    {"InnerTooLarge", "b4ae9628d2c4df89757979ff6fb698b8076941d674b008ba97a5160b157e17c7"},
+    {"EntryArray", "838d2cabcd0eab4e25ed2d29c653d4a1aef01a07472f884cd135facbe2951444"},
+    {"NoEntry", "73094899087f221076dc79ef04ba79b0a55ca04803a871405c934ad3bf5daaf7"},
+    {"Entropy127", "f65fd16b1880d172d0a7f3560dfeb412734dbd9f0d232be9bc2dff4889900f8d"},
+    {"Entropy129", "7caf7a21d882565ae49a5ad08b7227b9565eaaa5a114cb841e864b841824bcfb"},
+    {"Salt31", "24e75784aa99c5922f1771dbe7a93639a6938b149be275ddcd7b386a6c22f5e2"},
+    {"Iterations0", "034001dcc03075b1cd733347ebe2f5f46b1964e651197fa66958287ff1c81201"},
+    {"IterationsHigh", "ebf71301a6a9ed17cd9e1c4c88ac13cbbbea3f155460347187b871da9dac52b5"},
+    {"IterationsWide", "17ceec233c511e1af3ec6a55468fd2c7f79549d66fb2da433ff89ba33b57afc3"},
+    {"IterationsString", "ea269a819107e924c76586cca1e25a9f696c83f9b47cf3018e987571f3979ed4"},
+    {"UidArray", "e4c49021be83a2ed7e3c34b5d655391415a2662a4999866165bfe58d011d31e2"},
 };
 
 std::vector<uint8_t> sample(const std::string &name)
@@ -248,7 +248,7 @@ void installUsers(const std::vector<uint8_t> &record)
     gFiles[kUsers + "/root.plist"] = MockFile{sample("Root")};
     gFiles[kUsers + "/_www.plist"] = MockFile{sample("User")};
     gFiles[kUsers + "/other.plist"] = MockFile{sample("Other")};
-    gFiles[kUsers + "/erhai.plist"] = MockFile{record};
+    gFiles[kUsers + "/admin.plist"] = MockFile{record};
 }
 
 // Lock state from selector 7 and from the DER of 17 and 35, which must agree.
@@ -617,13 +617,13 @@ int main()
         installUsers(sample("NoShadow"));
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
         installUsers(sample("User"));
-        gFiles[kUsers + "/erhai.plist"].uid = 501;
+        gFiles[kUsers + "/admin.plist"].uid = 501;
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
         installUsers(sample("User"));
-        gFiles[kUsers + "/erhai.plist"].mode = 0620;
+        gFiles[kUsers + "/admin.plist"].mode = 0620;
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
         installUsers(sample("User"));
-        gFiles[kUsers + "/erhai.plist"].bytes.resize(kMaxRecordBytes + 1);
+        gFiles[kUsers + "/admin.plist"].bytes.resize(kMaxRecordBytes + 1);
         assert(unlockDevice(lw, -3, "secret") == kIOReturnNotPermitted);
         installUsers(sample("User"));
         gFiles[kUsers + "/twin.plist"] = MockFile{sample("User")};

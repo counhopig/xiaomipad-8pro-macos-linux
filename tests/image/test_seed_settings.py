@@ -10,8 +10,8 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'image'))
 import seed_settings as seed
 
-HOME = 'Users/erhai'
-ACCOUNT = 'private/var/db/dslocal/nodes/Default/users/erhai.plist'
+HOME = 'Users/admin'
+ACCOUNT = 'private/var/db/dslocal/nodes/Default/users/admin.plist'
 
 
 SYSTEM_GLOBAL = 'Library/Preferences/.GlobalPreferences.plist'
@@ -25,7 +25,7 @@ ORIGINALS = {f'Library/User Template/{name}/Library/Preferences/.GlobalPreferenc
 
 
 def seeded(originals=None, **settings):
-    entries = seed.files({'user': 'erhai', 'password': 'secret', **settings}, originals or {})
+    entries = seed.files({'user': 'admin', 'password': 'secret', **settings}, originals or {})
     return {path: (plistlib.loads(data) if path.endswith('.plist') else data, mode, uid, gid)
             for path, data, mode, uid, gid in entries}
 
@@ -125,7 +125,7 @@ class Language(unittest.TestCase):
                  'InputSourceKind': 'Input Mode'}],
             'AppleSelectedInputSources': [self.ABC],
             'AppleCurrentKeyboardLayoutInputSourceID': 'com.apple.keylayout.ABC'})
-        self.assertEqual(seed.user_templates({'user': 'erhai'})[0], 'zh_CN.lproj')
+        self.assertEqual(seed.user_templates({'user': 'admin'})[0], 'zh_CN.lproj')
 
     def test_recipe_language(self):
         for settings, languages, locale, template in (
@@ -138,14 +138,14 @@ class Language(unittest.TestCase):
                 self.assertEqual(entries[SYSTEM_GLOBAL][0], expected)
                 self.assertEqual(entries[USER_GLOBAL][0], {'AppleAntiAliasingThreshold': 4, **expected})
                 self.assertNotIn(HITOOLBOX, entries)
-                self.assertIn(template, seed.user_templates({'user': 'erhai', **settings}))
+                self.assertIn(template, seed.user_templates({'user': 'admin', **settings}))
         with self.assertRaises(ValueError):
             seeded(language='ja')
 
     def test_setup_assistant_chooses_when_it_runs(self):
         entries = seeded(skip_setup=False)
         self.assertFalse({SYSTEM_GLOBAL, USER_GLOBAL, HITOOLBOX} & set(entries))
-        self.assertEqual(seed.user_templates({'user': 'erhai', 'skip_setup': False}), [])
+        self.assertEqual(seed.user_templates({'user': 'admin', 'skip_setup': False}), [])
 
 
 if __name__ == '__main__':
