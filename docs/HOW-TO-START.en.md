@@ -1,0 +1,138 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# Xiaomi Pad 8 Pro (`piano`) Native macOS 27.3 — How to Start
+
+[中文](HOW-TO-START.md)
+
+Build macOS 27.3 for Xiaomi Pad 8 Pro (`piano`) on **x86_64 Linux + Docker**, preview a disk layout, and use diagnostics and the boot menu on an installed tablet.
+
+> **New installs and reinstalls are preview-only.** The preview boots a temporary RAM environment over USB. It does not write partitions or create a full recovery backup. Restoring the stock layout erases data. Keep personal files and matching stock Android backups elsewhere.
+
+---
+
+## 1. Default Account & Built-in Utilities
+
+Default desktop builds ship with:
+
+| Item | Default | Notes |
+|---|---|---|
+| Default admin user | **`admin`** | Member of `admin` group; auto-login enabled |
+| Default password | **`admin`** | Change immediately in System Settings → Users & Groups |
+| Default hostname | `Xiaomi Pad 8 Pro (XXXX)` | Auto-generated from the last 4 hex digits of Wi-Fi MAC on first boot |
+| Touch orientation | `piano-touch-flip=2` | Built into `piano` `BOOT.BIN` for BOE panels (`gpio100=1`) |
+| Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/dual-battery/thermal HUD + one-click OS switching |
+| Hardware diagnostics | **`HardwareDiag.app`** / `hardware-diag` | The app shows light, accelerometer orientation and Hall readings, with interactive touch, keys, display, audio, Wi-Fi and BLE tests. The CLI provides snapshots, a Metal test and a storage benchmark. |
+
+> To customize the account name, password, or overlay files at build time, pass `--recipe /path/to/recipe.toml`.
+
+---
+
+## 2. Host & Device Preparation
+
+### 2.1 Linux Host (x86_64)
+- **Hardware**: 8+ CPU cores, 16+ GB RAM, 80+ GB free disk space, `/dev/kvm` enabled.
+- **Packages**: `git`, `docker` (user in `docker` group), `python3`, `fastboot`, `adb`, `liblzfse`, `qemu-system-x86`, `mtools`.
+- Install `tools/installer/70-piano-macos-installer.rules` in `/etc/udev/rules.d/`, reload udev and reconnect USB. Use a local group you belong to if `plugdev` is missing.
+
+### 2.2 External Inputs (No Proprietary Binaries in This Repo)
+Stage external inputs outside the repository (for example `~/piano-macos/inputs/`):
+1. **Apple toolchains & macOS IPSW** (see [docs/BUILD.en.md](BUILD.en.md)):
+   - `KDK 26.5.2 (25F84)`, `iPhoneOS26.5.sdk`, `MacOSX26.1.sdk`
+   - macOS 27.3 (`26C5035r`) IPSW + SystemOS / AppOS Cryptex images & TrustCaches
+2. **Xiaomi Pad 8 Pro (`piano`) stock firmware** (place under `inputs/piano-firmware/`, see [build inputs](BUILD.en.md#inputs)):
+   - Touch: `novatek_nt36532_piano_fw_boe.bin`, `novatek_nt36532_piano_fw_csot.bin`
+   - Keyboard cover: `MCU_Upgrade.bin`
+   - Audio amplifiers: `fs19xx.fsm`
+   - GPU firmware in `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
+   - Wireless: `WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
+3. **Memory map & maintenance kernel**:
+   - `piano-memory.json` (exported from the tablet's live FDT)
+   - The build fetches the maintenance image automatically. Offline, place `piano-ubuntu-v1.6.7-boot.zip` or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img` under `inputs/`.
+
+### 2.3 Tablet Prerequisites
+- Unlocked bootloader (`unlocked: yes`).
+- **For a fresh install, the active slot must be A (`current-slot: a`)**:
+  - Stop if B is active. Check the model, stock build and update state, then verify that Android A can boot independently. Changing slots does not synchronize system data after an OTA. Avoid blindly running `fastboot --set-active=a`.
+  - After Android starts, run `adb shell getprop ro.boot.slot_suffix` and `adb shell getprop sys.boot_completed`. Expect `_a` and `1`. The Fastboot success flag alone cannot establish that Android booted.
+
+---
+
+Sensor configuration is optional. Supply Xiaomi files under `firmware/vendor/piano/sensors/` (`sns_reg.conf`, `config/`, `odm-config/`) locally. Without them the installer skips pack generation. Auto brightness and rotation may be unavailable.
+
+## 3. Pure Linux Build
+
+The tested 512 GB model has 124552192 sectors of 4096 bytes each. The example allocates 16 GiB to Android. Use your own GPT sector count and the same layout for build and install. Run the optional development image only in a controlled environment because it enables debug access.
+
+```bash
+export SERIAL=YOUR_FASTBOOT_SERIAL  # Replace with the serial from fastboot devices
+export LD_LIBRARY_PATH=$HOME/.local/lib   # if liblzfse is installed under ~/.local/lib
+
+# 1) Optional: zero-write RAM diagnostic boot image only (no partition writes)
+python3 tools/build collection --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano
+python3 tools/build boot --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano \
+  --development --reset-after 60 --boot-arg erhai-reset-to=bootloader
+
+# 2) Full android-macos persistent install bundle (~22 GiB)
+python3 tools/build bundle \
+  --inputs ~/piano-macos/inputs \
+  --output ~/piano-macos/out-piano \
+  --layout android-macos \
+  --disk-sectors 124552192 \
+  --android-gib 16 \
+  --memory-map ~/piano-macos/inputs/piano-memory.json
+```
+
+Outputs are written to `~/piano-macos/out-piano/bundle-android-macos/`.
+
+---
+
+## 4. Preview an Android and macOS dual-boot layout
+
+### 4.1 Connect the tablet and preview the plan
+Boot the tablet into Fastboot (`fastboot devices`, verify `current-slot: a`), then preview the plan:
+
+```bash
+python3 tools/install \
+  --serial "${SERIAL:?Set SERIAL first}" \
+  --bundle ~/piano-macos/out-piano/bundle-android-macos \
+  --layout android-macos \
+  --android-gib 16 \
+  --work ~/piano-macos/install-piano
+```
+
+On the tested 512 GB unit the plan leaves LUN0 partitions 1–33 intact. It reserves 16 GiB for `userdata` at 34, followed by `macos_esp` (1 GiB), `macos_nvram` (8 MiB) and `macos` (about 444 GiB). Check your tablet’s actual layout.
+
+### 4.2 Stop after the preview
+
+Xiaomi ABL disconnected during a Fastboot transfer of a roughly 21 GiB `disk.sparse` after the original installer had erased data. The test tablet was installed with a separate RAM streaming tool. Until that method is integrated, both fresh installs and macOS reinstalls stop at preview. Never replay individual erase or flash commands from a plan.
+
+The installer always boots the v2 maintenance image in RAM via Fastboot. The test tablet boots from a v4 `boot_a` that preserves the stock kernel and rollback index. The RAM trial checks the path from UEFI to macOS. Final image readback and cold boot require separate verification.
+
+---
+
+## 5. Daily Use & Fast ESP Hot-Updates
+
+- **Switch systems** by choosing `Android` during UniXNU’s five-second countdown. The choice lasts for one boot. macOS remains the default. PianoStatus can also request the next system. The `Fastboot` menu entry has failed on the test tablet and needs retesting.
+- **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
+- **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing.
+- **Updates** require a bundle for the same layout and memory map. Preview `tools/install update` as described in [Upgrade](INSTALL.en.md#upgrade). Stop if the system volume identities differ and keep your backups.
+
+---
+
+### If the tablet starts Android unexpectedly
+
+Check `fastboot getvar current-slot`, `fastboot getvar slot-successful:a`, `fastboot getvar slot-unbootable:a` and `fastboot getvar slot-retry-count:a`. The macOS boot guard and Android slot success flags are independent. If A is exhausted and B is working, leave B active. With an intact macOS installation, boot the matching local bundle's `uefi-esp.img` via `fastboot boot /path/to/bundle-android-macos/uefi-esp.img` to load UniXNU once. This does not change the default boot slot.
+
+After a verified dual-boot installation, check for `slot-successful:a: yes` before repeated restarts. If A is active and bootable but unconfirmed, and the stock Android A system is intact, let Android A finish booting once and check again in Fastboot. If the flag stays unset or retries keep dropping, stop rebooting. Preserve both GPT copies and verify the installed images before attempting recovery. Re-selecting A alone does not confirm success.
+
+## 6. Restoring Stock Android
+
+Keep `backup/gpt.bin` and `backup/android/{boot_a,init_boot_a,vendor_boot_a}.img` in the install work directory. Check that these backups match the current Android build before entering Fastboot to preview the restore.
+
+```bash
+python3 tools/install restore-android \
+  --serial "${SERIAL:?Set SERIAL first}" \
+  --bundle ~/piano-macos/out-piano/bundle-android-macos \
+  --backup ~/piano-macos/install-piano/backup
+```
+
+The command above previews the restore. Adding `--erase-android` destroys existing data and the macOS layout. Restoring GPT and boot images cannot undo OTA changes to `super`. Verify that the backup matches the stock system first.

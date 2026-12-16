@@ -21,7 +21,7 @@
 
 ```sh
 ssh user@tablet 'sudo -n cat /sys/firmware/fdt' | \
-  python3 tools/erhai-memory.py --fdt /dev/stdin --output /path/to/inputs/erhai-memory.json
+  python3 tools/piano-memory.py --fdt /dev/stdin --output /path/to/inputs/piano-memory.json
 ```
 
 平板没装 Ubuntu 时，由 `tools/build bundle --serial DEVICE_SERIAL` 通过 RAM 安装器只读取出，见[独立安装器与安装包](#独立安装器与安装包)。`firmware`、`boot`、`desktop` 和 `bundle` 目标默认读取此文件。可用 `--memory-map /path/to/map.json` 指定同一目标机的另一份内存表。不同内存容量的机型分别取图。固件和 XNU 将内核集合放在首段高位授权区，跳过跨度内的洞，并在 EFI 交接后回收可用低页。最终 EFI 图保留 Runtime 与仍在使用的设备缓冲，内核按实际接管的低页计入 VM。安装包记下构建所用内存表的摘要；安装和升级在写入之前与平板实际的内存表比对，不符即拒绝。内存表相同的平板可共用同一安装包（安装时按机生成身份）；内存表不同时须重新构建。
@@ -50,7 +50,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 在 macOS 上，启动镜像和 `BOOT.BIN` 成对发布到输出目录下的 `boot-esp-persistent/` 或 `boot-esp/`。同时读取两个文件时，请先解析一次该目录引用。每次成功重建会在构建目录中保留上一代产物。
 
-ESP 固件单独构建到 `firmware-esp/`，产物为 `erhai-esp.fd`。已有输出目录中的内核、匹配的内核集合、图形和系统盘可继续使用。UFS 读盘源码随仓在 `firmware/ufs-loader/`。UEFI 按 GPT 类型及 `macos_esp` 名称识别只读窗口，从 FAT32 文件 `EFI/DARWIN/BOOT.BIN` 读取载荷。
+ESP 固件单独构建到 `firmware-esp/`，产物为 `piano-esp.fd`。已有输出目录中的内核、匹配的内核集合、图形和系统盘可继续使用。UFS 读盘源码随仓在 `firmware/ufs-loader/`。UEFI 按 GPT 类型及 `macos_esp` 名称识别只读窗口，从 FAT32 文件 `EFI/DARWIN/BOOT.BIN` 读取载荷。
 
 需要生成本地 FAT32 分区镜像时，安装 mtools，从目标设备现有 GPT 取 ESP 的首块及块数（均为 4096 字节块），代入以下命令。工具从生成的镜像读回载荷并校验 SHA-256。
 
@@ -61,7 +61,9 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 ## 输入
 
-克隆包含 C.34 的 UEFI 配置、四个 Adreno 固件、六个 WCN7860 文件、NT36536 触控固件和 Iris VPU 视频解码固件，位于 `firmware/vendor/erhai/`。构建直接读取并核对这十三项。原厂分区、成员路径和 SHA-256 见[固件清单](../pins/vendor-firmware.lock.toml)。需要从平板复原其中的 UEFI 配置和 GPU 固件时，见[复原随仓的原厂固件](#复原随仓的原厂固件)。
+构建默认使用 `piano`。请按[快速上手](HOW-TO-START.md)将本机固件放在 `--inputs` 下的 `piano-firmware/`，并准备本机内存图。
+
+构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认镜像未启用摄像头、闪光灯、DisplayPort 和 Iris VPU 驱动，无需提供 `Sm8750Video/vpu35_4v.mbn`。
 
 本地输入放在 `--inputs` 指定的目录。构建按需下载其余固定依赖。版本、URL、文件名和 SHA-256 见 `pins/kernel-build.lock.toml`、`pins/apple.lock.toml` 和 `pins/firmware.lock.toml`。
 
@@ -70,10 +72,10 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 | `iPhoneOS26.5.sdk/` | Xcode 26.5 的 iPhoneOS SDK，位于 `Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/`，供 XNU 使用。在 Linux 上用 `tools/apple-sdk` 从 `.xip` 取出（见[下文](#在-linux-上取得-apple-sdk)）。 |
 | `MacOSX26.1.sdk/` | Xcode 26.1 的 macOS SDK，位于 `Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/`，供内核扩展和桌面程序使用。在 Linux 上用 `tools/apple-sdk` 取出；从 Mac 复制时复制 SDK 目录内容并保留内部符号链接。 |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | Apple Developer Downloads 的同版 KDK（需要登录）。`.dmg` 原样放在此处：构建在 Linux 上直接读取它并核对 SHA-256。 |
-| `erhai-memory.json` | 本机内存表，见[上文](#目标平板的内存表)。 |
+| `piano-memory.json` | 本机内存表，见[上文](#目标平板的内存表)。 |
 | `CLTools-052-59890.pkg` | 可选，固定版 Apple Command Line Tools 软件包。构建从中提取内核运行库。 |
 | `apple/<构建号>/<文件名>` | 可选，从 Apple 锁文件指定的同版 IPSW 提取的成员。内核集合使用 `26A434/kernelcache.release.vma2` 和 `26C5035r/kernelcache.release.mac17j`。系统卷的 Apple URL 失效时，提供 26C5035r 的三个系统镜像（明文名见锁文件）、静态信任缓存以及 System 和 App 信任缓存。 |
-| `ubuntu-pad2pro-v1.0.1-setup-boot.img` | 可选，锁定的一加 Ubuntu 发布版 setup boot 镜像。RAM 安装器用其中的 Linux Image 和设备树，macOS 启动镜像用其中的设备树作 ABL 设备树；两者都核对 SHA-256。 |
+| `piano-ubuntu-v1.6.7-boot.zip` | 构建脚本自动下载，核对 ZIP 的 SHA-256，提取 `boot/boot-ram-maintenance.img` 后核验镜像、内核和 DTB。离线时可预放 ZIP 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img`。见[内核构建锁](../pins/kernel-build.lock.toml)。 |
 
 离线构建可以把其余锁定文件按 `filename` 放入输入目录。可选的 Git 缓存放在 `git/` 下，名称为 `builder`、`xnu`、`bootstrap_cmds-linux`、`cctools-port-linux`、`refer-libdispatch`、`refer-libplatform`、`refer-AvailabilityVersions`、`ArmCpu`、`ArmDTPlatform`、`native` 和 `lzfse`。`git/uefi/` 是 UEFI 源码及按固件锁文件路径检出的子模块。构建器的固定提交和它自己的锁文件确定 Linux 工具适配层、cctools、MIG、平台库和生成的 IIG 头文件。
 
@@ -87,18 +89,6 @@ tools/apple-sdk --inputs /path/to/inputs Xcode_26.5_Apple_silicon.xip Xcode_26.1
 
 `.xip` 是 xar 归档，其 `Content` 成员是 cpio 归档的 pbzx 流。工具并行解压这个流，直接读取 odc cpio 并解析跨目录硬链接，只留下 `iPhoneOS*.sdk` 和 `MacOSX*.sdk` 目录，再按 `SDKSettings.json` 的 SHA-256 与锁文件一致才装入输入目录。其他版本的 SDK 报告后丢弃，已就位的 SDK 跳过，只保留 SDK 目录。之后不再需要 Xcode 归档。Command Line Tools 的 `.pkg` 是同样的 xar、pbzx、cpio 层次，也能这样读取；其中的 macOS SDK 同样只有与锁文件一致才采用。
 
-### 复原随仓的原厂固件
-
-常规构建不需要这一步。以下命令在单独的输入目录里从平板的 Ubuntu 复原随仓的 C.34 UEFI 配置和四个 Adreno 固件，供比对或维护：
-
-```sh
-python3 tools/stock-inputs.py --ssh user@tablet --inputs /path/to/inputs
-```
-
-平板需要 Python 3、`lsblk` 和 SSH 访问，压缩的固件用平板上的 `zstd` 解包。SSH 账户须能读取活动 UEFI 分区，直接读取权限不足时工具尝试 `sudo -n cat`，分区属性必要时用只读的 `sudo -n blkid -p` 查询；输出都留在构建主机。工具从内核命令行、bootconfig 和设备树核对活动槽；这台设备的引导器有时省略槽号，这时按两个 boot 分区的 GPT 活动位和不可启动位识别唯一的活动槽，再从对应的 `uefi_a` 或 `uefi_b` 提取 `SecParti.cfg`。GPU 固件从 `/usr/lib/firmware/qcom` 读取，包括 `sm8750/erhai` 下该型号签名的 ZAP；通用 Linux 固件即使同名，内容也可能与 C.34 不同。工具列出仍缺的文件，已核对成功的输入可以继续用。
-
-仓内 `firmware/vendor/erhai/audio/` 还有 odm 的 AW88261 型号配置。构建时校验它的 SHA-256，编进音频驱动；功放的电压和电流校准值在启动时从各芯片的 efuse 读取。[成员与来源](../pins/audio.lock.toml)
-
 ### 复用 Apple 加密镜像
 
 把锁文件指定的 `.dmg.aea` 放在 `inputs/apple/<构建号>/`。已有对应的 Apple FCS PEM 时，放进 `inputs/apple/<构建号>/keys/<完整 .aea 文件名>.fcs.pem`。构建器核对密文和密钥摘要，在输出目录解密；没有本地密钥时从 Apple 获取。已解密的镜像也可以按锁文件的明文名放在同一构建号目录。[Apple 成员及摘要](../pins/apple.lock.toml)
@@ -109,7 +99,7 @@ python3 tools/stock-inputs.py --ssh user@tablet --inputs /path/to/inputs
 tools/build boot --inputs /path/to/inputs --output /path/to/build
 ```
 
-入口构建打过补丁的 arm64e XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经仓内 `tools/build-support/kc/` 链接器脚本生成 mac17j 内核集合，再编入带 DarwinBoot 的板级 UEFI。产物 `boot.img` 为临时启动用的 Android v2 镜像。不提供 Data 种子时执行诊断内核启动。仅构建一个组件可将目标改为 `kernel`、`collection` 或 `firmware`，对应产物为 `builder/out/k27/kernel.macho`、`kernelcollection.bin` 和 `erhai.fd`。
+入口构建打过补丁的 arm64e XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经仓内 `tools/build-support/kc/` 链接器脚本生成 mac17j 内核集合，再编入带 DarwinBoot 的板级 UEFI。产物 `boot.img` 为临时启动用的 Android v2 镜像。不提供 Data 种子时执行诊断内核启动。仅构建一个组件可将目标改为 `kernel`、`collection` 或 `firmware`，对应产物为 `builder/out/k27/kernel.macho`、`kernelcollection.bin` 和 `piano.fd`。
 
 打包已配好的桌面时，加 `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`。空种子、项目映像和信任缓存须与准备好的系统盘匹配。`desktop` 会自动生成相互匹配的输入。
 
@@ -148,10 +138,10 @@ inputs=/path/to/inputs
 tools/build turnip --inputs "$inputs" --output "$out"
 tools/build graphics --inputs "$inputs" --output "$out"
 ssh user@tablet 'mkdir -p turnip-export'
-scp tools/erhai-turnip-export "$out/turnip/tu-builtin-source-id" \
+scp tools/piano-turnip-export "$out/turnip/tu-builtin-source-id" \
     "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
     user@tablet:turnip-export/
-ssh user@tablet 'cd turnip-export && python3 erhai-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
+ssh user@tablet 'cd turnip-export && python3 piano-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
 scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
 TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
 ```
@@ -221,47 +211,37 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ### 内置扬声器与 ADSP 固件
 
-`ErhaiAdsp` 启动时通过 `NativeUfs` 只读加载平板自己的原厂 `modem_a` 分区里的分段 ADSP 和 DTB 镜像（读不到再用 `modem_b`），所以构建不打包 ADSP 固件。功放配置编进了音频驱动，不需要另装文件。WCD9390 双麦通过标准系统音频接口提供 48 kHz 双声道输入，板级路由来自 `board.toml`，不需要额外提取固件。[音频输入清单](../pins/audio.lock.toml)，双麦来源见 [NOTICE](../NOTICE)
+`ErhaiAdsp` 从平板原厂调制解调器分区读取固件。构建时由 [FS19xx 生成器](../drivers/board/piano/audio/fs19xx-preset.py) 处理本地 `piano-firmware/fs19xx.fsm`。
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
 桌面构建默认包含 `Sm8750Bluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`Sm8750Policy` 及 `s2idle` 系统待机支持（默认启动参数见 [`tools/build`](../tools/build)）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/erhai-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
 
-## 原生显示（DPU 零拷贝与 PCC）、硬件视频解码、传感器与 USB 主机
+## 显示与外设
 
-桌面启动配方默认启用以下四项原生子系统，完整启动参数以 [`tools/build`](../tools/build) 为准（命令行超过 896 字节上限时，`tools/boot-build-kc.py` 自动将溢出参数写入 ADT `/chosen/erhai-boot-args`，由 XNU `PE_boot_args_extend()` 合并至 4096 字节缓冲区）：
+[板级配置](../boards/piano/board.toml) 定义 NT36532 面板、双 KTZ8866 背光与键盘引脚。[驱动清单](../boards/piano/kc-modules.txt) 决定当前内核集合包含哪些模块。
 
-- **原生显示链（`Sm8750Dpu` + `NativeGopDisplay`）**：启用 4 条 VIG 主管线零拷贝 `'&BGA'` 帧翻转、`DMA4+DMA5` 硬件光标平面（`IOMFBNumLayers.MaxNumLayers=2`）与 DSPP 色彩矩阵（适配 macOS 27.3 120 字节 `IOMFBColorFixedMatrix`），ADT `gop.toml` 声明面板物理尺寸 `274x193 mm`。
-- **硬件视频编解码（`Sm8750Video` SM8750 Iris VPU 3.5 + VideoToolbox）**：默认在开机时保留解码器的 256 MiB DMA 缓冲并将硬件解码器发布到 VideoToolbox（`kern.sm8750_video_vt` 为 `2`；如需退回软件解码并跳过 256 MiB 缓冲，改用 `sm8750-video-vt=0`）。`vpu35_4v.mbn` 固件随仓提供（位于 `firmware/vendor/erhai/Sm8750Video/vpu35_4v.mbn`，哈希钉在 `pins/vendor-firmware.lock.toml`），构建时核对哈希并打入项目映像的 `/Library/Firmware/Sm8750Video/vpu35_4v.mbn`，所有启动路径自动携带，无须手工提取。
-- **传感器、自动亮度与自动旋屏（`Sm8750Sensors` + `Sm8750Rotate`）**：将环境光传感器发布为原生 `IOHIDEventService` 交给 CoreBrightness 自动调节亮度。安装器和 `update` 会自动读取本机校准、生成私有 `erhai-sensors.pack` 并写入 `macos_esp` 的 `/EFI/DARWIN/erhai-sensors.pack`；手动生成用 `python3 drivers/soc/sensors/make-erhai-sensor-pack.py`（**切勿提交到公开仓**）。自动旋屏守护进程 `sm8750-rotated` 与 `ErhaiTouchHID` 四角度触控旋转随项目映像构建并经 `tools/install update` 升级；独立 `tools/build rotate` 仅作开发调试。
-- **USB-C 主机角色与 Apple xHCI（`Sm8750UsbHost` + `Sm8750XhciHost`）**：通过 `ErhaiPower` 共享 UCSI 与端口事件在设备模式（NCM/HID）与主机模式（`Sm8750XhciHost`，`AppleUSBXHCI` 子类）间切换。
-
-## 背光标定
-
-Erhai 两颗 KTZ8868 使用随仓的 C.34 型号亮度表及同机原厂寄存器映射。构建自动生成匹配表，默认接入系统亮度调节和显示电源事件，无须从用户设备提取。表内 nits 为厂商标定，使用完整 2048 档范围；绝对出光亮度随面板而异。来源见 `drivers/board/erhai/backlight/vendor/` 各文件的 `.license` 和 [NOTICE](../NOTICE)。
-
-## 键盘盖
-
-桌面构建自动包含键盘盖驱动及其共享 ADSP 依赖。键盘盖自身的 MCU 固件保留在外设中，无须用户提取或另外刷写；键盘盖与扬声器共用 `ErhaiAdsp` 的运行时加载链，见[内置扬声器与 ADSP 固件](#内置扬声器与-adsp-固件)。驱动处理固件服务启动、键盘连接与控制应答，分别发布键盘（含媒体键与 Caps 状态）和五槽多点触控板 HID 端点。
+- 屏幕缩放见 [HiDPI](hidpi.md)。键盘盖需要 `piano-firmware/MCU_Upgrade.bin`。
+- 自动亮度和旋转需要本机传感器配置。使用 HardwareDiag 检查实时读数。
 
 ## 版本标识
 
-项目版本从根目录 `VERSION` 读取，提交号在构建时读取 Git HEAD。XNU、KC、相机 App 和 Data 种子共用此来源。用户可通过 `ioreg`、`uname -v` 及 `/Library/Application Support/onepluspad-2pro-macos/VERSION` 查版本；参见[怎么看版本](FAQ.md#怎么看版本)。
+版本来自根目录 `VERSION` 和构建时 Git 提交。见[查看版本](FAQ.md#怎么看版本)。
 
-项目 bundle 的版权来自各驱动 JSON 描述文件的必填 `copyright` 字段；外部描述文件仍从钉住源码取得时，本地同名 JSON 只声明 bundle 元数据。相机使用 `APP_CONFIG` 中的同名字段。纯原创组件显式写空字符串，构建追加项目版权；缺字段或字段非字符串会失败。
+项目 bundle 的版权来自各驱动 JSON 描述文件的必填 `copyright` 字段；外部描述文件仍从钉住源码取得时，本地同名 JSON 只声明 bundle 元数据。纯原创组件显式写空字符串，构建追加项目版权；缺字段或字段非字符串会失败。
 
 ## 独立安装器与安装包
 
-安装主机仅需 Python 和 fastboot。安装包在构建主机上用一条命令生成：
+使用 Python 和 Fastboot 可连接平板预览布局。当前安装器只提供全新安装和重装预览，限制见[安装说明](INSTALL.md#安装)。下面在构建主机生成双系统安装包。
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build \
-  --layout linux-macos --serial DEVICE_SERIAL
+  --layout android-macos --serial DEVICE_SERIAL
 ```
 
 `--layout` 支持四种形态：`macos`（单系统）、`android-macos`、`linux-macos` 和 `android-linux-macos`；另支持 `--disk-gib 256|512`（默认 `512`）、`--disk-sectors`、`--android-gib` 与 `--linux-gib` 自定义各系统容量。命令在第一步之前检查主机程序和库、Docker 和平台专用工具（Linux 还检查 Apple 链接器容器的权限和 `/dev/kvm`）、输出目录和 Docker 所在文件系统的剩余空间、内存表或 `--serial`，以及 Apple 输入及其 SHA-256，一次列出全部问题后退出，不开始构建。随后先构建 XNU 内核：这一步用到 iPhoneOS SDK 和 KDK，Apple 输入有问题时几分钟内就停下。然后构建 `stage0.bin` 和带发布的 Linux 内核的 RAM 安装器；然后构建桌面，固定为安装所用的配置（`--esp --persistent-data --reset-after 0`）；最后将 `UniXNU.efi`（含 Linux 布局另加 `Ext4Dxe.efi`）、`unixnu.toml`、`stage0.bin`、`boot-esp-persistent.img` 和系统映像打包到输出目录的 `bundle-<layout>/`，并打印安装预览命令。系统盘大小按布局和磁盘与分区参数自动计算，取 `macos` 分区容得下的最大值：同一次构建组装这个大小的系统盘，再生成它的空种子。安装包不带任何一台平板的身份：设备树里的 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和 Wi‑Fi 地址是占位值，安装时由安装器为每台平板生成，见[安装](INSTALL.md#安装)；同内存表的平板可共用同一安装包，内存表不符须重编，见[目标平板的内存表](#目标平板的内存表)。
 
-`--inputs` 里没有内存表 `erhai-memory.json` 时，`--serial` 让命令在 RAM 安装器构建好之后、桌面构建开始之前，临时启动平板一次，只读取出内存表存入 `--inputs`，平板随后回到 fastboot。为此在开始前把平板置于 bootloader fastboot 并接好 USB，主机按[准备](INSTALL.md#准备)装好串口规则。已有内存表（例如按[上文](#目标平板的内存表)从 Ubuntu 取得）时可以省略 `--serial`，命令不碰平板。
+`--inputs` 里没有内存表 `piano-memory.json` 时，`--serial` 让命令在 RAM 安装器构建好之后、桌面构建开始之前，临时启动平板一次，只读取出内存表存入 `--inputs`，平板随后回到 fastboot。为此在开始前把平板置于 bootloader fastboot 并接好 USB，主机按[准备](INSTALL.md#准备)装好串口规则。已有内存表（例如按[上文](#目标平板的内存表)从 Ubuntu 取得）时可以省略 `--serial`，命令不碰平板。
 
 在已经跑过 `desktop` 的输出目录上，内核、驱动、固件、图形库和系统盘按各自的输入核对后复用，系统盘大小与布局不符时重建，随后重打 BOOT.BIN。RAM 安装器、启动镜像和安装包每次重新生成。同一输出目录先后打两种布局时，系统盘和 BOOT.BIN 按后一种重建；先打好的安装包自带 BOOT.BIN 和系统盘存储，不受影响。加 `--dry-run` 先做上述检查，再只列出将执行的命令，以及系统盘会复用还是重建。
 
@@ -296,7 +276,7 @@ python3 tools/install inspect --serial DEVICE_SERIAL \
   --memory-output /path/to/memory.json
 ```
 
-将它作为桌面构建的 `--memory-map`；不再需要先从已装 Ubuntu 读取。准备匹配的 `disk.img`、`BOOT.BIN`、`stage0.bin`、生产配置 `boot-esp-persistent.img` 以及含 `EFI/UniXNU/UniXNU.efi`（Linux 布局另含 `Ext4Dxe.efi`）的 ESP 固件目录后，安装时由主机上的 `tools/boot-hook.py` 生成最终 `boot_a`（含 Android 布局用 `--android` 保留原厂 Android v4 内核，不含 Android 布局用 `--no-android`），并先经 `fastboot boot` 临时启动核验默认系统健康后才写入 `boot_a`：
+将此 JSON 作为桌面构建的 `--memory-map`。`tools/boot-hook.py --android` 保留原厂 v4 内核和回滚索引。`--no-android` 的独立 v2 输出不能用于本机持久化写入。安装器试启动的是 RAM 中的 `uefi-esp.img`，最终 `boot_a` 的冷启动需要单独验证。可单独构建 Stage 0。
 
 ```sh
 tools/build stage0 --inputs /path/to/inputs --output /path/to/build
@@ -312,7 +292,7 @@ python3 tools/boot-hook.py --no-android --stage0 /path/to/build/stage0.bin --uef
 系统盘大小须与目标布局一致。`tools/build desktop --layout linux-macos`（或 `macos`、`android-macos`、`android-linux-macos`）按布局给 `macos` 分区的大小算出系统盘大小，大小不符的已有系统盘会重建。可先查询：
 
 ```sh
-python3 tools/installer-pack --print-disk-size-mib --layout linux-macos
+python3 tools/installer-pack --print-disk-size-mib --layout android-macos
 ```
 
 ```sh
@@ -321,11 +301,13 @@ python3 tools/installer-pack --inputs /path/to/inputs \
   --disk /path/to/build/desktop/volumes/disk.img --payload /path/to/build/BOOT.BIN \
   --stage0 /path/to/build/stage0.bin --uefi-esp /path/to/build/boot-esp-persistent.img \
   --esp-files /path/to/esp-files \
-  --layout linux-macos --memory-map /path/to/erhai-memory.json --version <version> --output /path/to/bundle
+  --layout android-macos --memory-map /path/to/piano-memory.json --version "$(cat VERSION)" --output /path/to/bundle
 ```
 
-单系统或含 Android 的布局改传对应 `--layout` 分别查询和打包；`disk.img` 的大小和 BOOT.BIN 里空种子的大小都必须是这个值，打包器逐项核对。用 `--esp-files /path/to/esp-files` 传入 `EFI/UniXNU/` 及其他各机共用的 ESP 文件，保持它们在 ESP 中的相对路径；传感器包和身份文件由安装器按每台平板写入，不放进安装包。打包生成系统盘存储 `disk.sparse`（覆盖整个 `macos` 分区的 Android sparse 镜像：存储头和完整位图，以及每个有数据的页）、1 GiB FAT ESP、BOOT.BIN、VERSION、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml`（Linux 布局另含 `Ext4Dxe.efi`）与格式版本 2 的 `install.json`；安装时按计算的 ESP LBA 修正 FAT hidden-sector 字段并转换为 sparse。VERSION 保存版本、系统盘大小、系统的程序标识（`root_code_sha256`）和输入标识（`root_inputs_sha256`），升级据此确认兼容性。
+查询和打包时使用相同的 `--layout` 和容量参数。打包器会核对 `disk.img` 和 BOOT.BIN 里的空白磁盘种子，两者都要与查询结果等大。用 `--esp-files /path/to/esp-files` 传入 `EFI/UniXNU/` 及其他共用文件，保留它们在 ESP 中的相对路径。每台设备的传感器数据和身份文件单独生成，不放入安装包。
 
-安装器的分区几何约束（四种布局分配见[安装](INSTALL.md#安装)）：GPT 由 RAM 环境的发行版 `sgdisk` 编辑，支持 256 GB 与 512 GB（及通过 `--disk-sectors` 指定的真实 UFS 几何），保留原厂前十四个分区及 `userdata` 的起点、类型、唯一 GUID 和属性；`userdata` 之后的分区按 8 MiB 对齐，`userdata` 默认 16 GiB（可用 `--android-gib` 指定），含 Linux 时默认与 macOS 平分剩余空间（差不超过 8 MiB；也可用 `--linux-gib` 指定，至少 68 GiB，其中 `linux_rootfs` 固定 60 GiB）。`macos_esp` 之后划分 8 MiB 的 `macos_nvram` 分区（项目自定固定类型 GUID，安装时清零）。`macos` 分区占其后的全部空间，至少 64 GiB。`macos_esp` 的类型必须是 EFI System，`macos` 必须是 Apple APFS。系统盘的存储打成两个稀疏映像，都覆盖整个 `macos` 分区：`disk.sparse` 清零头块，写位图和有数据的页；`disk-header.sparse` 只写头块。安装器先刷前者、后刷后者，只刷了前者的分区上驱动不打开存储，也不写。
+系统盘由两份覆盖整个 `macos` 分区的 Android 稀疏镜像组成。`disk.sparse` 的头块全为零，后面是完整位图和有数据的页。`disk-header.sparse` 只在第零块存放有效的存储头。将存储头单独打包，可以等数据传输完成后再将系统盘标记为有效。
 
-存储容量：令 `N=ceil(系统盘字节数/4096)`，`macos` 至少需要 `4096*(1+ceil(N/32768)+N)` 字节。512 GB 时，四种形态的系统盘分别为：`macos` 与 `android-macos` 为 453578 MiB，`linux-macos` 与 `android-linux-macos` 为 226273 MiB。各形态分别构建满容量的系统盘，不自动扩大已有文件系统。ESP、`macos_nvram` 清零镜像和系统盘存储用 `fastboot -S 256M flash` 写入 Android sparse 镜像。**不要向 `macos` 直接写入 `disk.img`**：分区里放的是系统盘的存储（存储头、位图、页），不是磁盘本身。
+安装包还包含 `installer.img`、1 GiB 的 `esp.fat`、`BOOT.BIN`、`VERSION`、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml` 和格式版本 2 的 `install.json`。Linux 布局另含 `Ext4Dxe.efi`。安装器按计算的 ESP LBA 修正 FAT 的隐藏扇区字段，再将 ESP 转换为稀疏镜像。升级时会核对 `VERSION` 记录的版本、系统盘大小、程序标识（`root_code_sha256`）和输入标识（`root_inputs_sha256`）。
+
+用 `tools/install` 预览本机的分区几何。安装器保留 LUN0 的前 33 个分区，实际空间以本机预览为准。

@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请检索现有 [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) 避免重复报告。日志采集方法见 [FAQ：怎么取日志](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/FAQ.md#怎么取日志)；安全漏洞请勿公开提交，请通过 [SECURITY](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/SECURITY.md) 私密渠道报告。
-        Please search existing [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) before filing. See [FAQ: How to collect logs](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/FAQ.en.md#how-to-collect-logs) for diagnostics; report security vulnerabilities privately per [SECURITY](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/SECURITY.en.md).
+        提交前请检索现有 [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) 避免重复报告。日志采集方法见 [FAQ：怎么取日志](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/FAQ.md#怎么取日志)；安全漏洞请勿公开提交，请通过 [SECURITY](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/SECURITY.md) 私密渠道报告。
+        Please search existing [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) before filing. See [FAQ: How to collect logs](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/FAQ.en.md#how-to-collect-logs) for diagnostics; report security vulnerabilities privately per [SECURITY](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/SECURITY.en.md).
   - type: dropdown
     id: subsystem
     attributes:
@@ -31,15 +31,15 @@ body:
     attributes:
       label: 系统版本与构建提交 / Release & Commit SHA
       description: 终端执行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` 并粘贴输出 / Output of `system-firmware-version` from `ioreg`
-      placeholder: onepluspad-2pro-macos 0.6.1 (08246480dbe0)
+      placeholder: xiaomipad-8pro-macos-linux 0.11.0
     validations:
       required: true
   - type: input
     id: hardware
     attributes:
       label: 硬件规格与外设环境 / Hardware SKU & Peripherals
-      description: 具体型号（如 OPD2413）、内存/存储容量，以及复现时连接的充电器/扩展坞/蓝牙外设 / Model, RAM/storage SKU, and attached charger, dock, or peripheral
-      placeholder: OPD2413, 16 GB / 512 GB; OnePlus 100W SUPERVOOC charger
+      description: 具体型号（如 piano）、内存/存储容量，以及复现时连接的充电器/扩展坞/蓝牙外设 / Model, RAM/storage SKU, and attached charger, dock, or peripheral
+      placeholder: piano, 16 GB / 512 GB; Xiaomi USB-C charger
     validations:
       required: true
   - type: dropdown
@@ -99,7 +99,7 @@ body:
         • 安装/升级失败：`tools/install` 终端完整输出
         • 显示/GPU：`ioreg -rn Sm8750Dpu -w0`、`sysctl machdep.sm8750_gpu_paged`
         • 充电/待机：`ioreg -rc ErhaiPower -w0`、`ioreg -rc ErhaiPump -w0`、`sysctl machdep.sm8750_sleep`
-        • 触控/输入：`sysctl machdep.erhai_touch_native`
+        • 触控/输入：`sysctl machdep.piano_touch_native`
       render: text
     validations:
       required: true

@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请先查看 [README 支持状态与后续计划](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/README.md#支持状态) 以及开放的 [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues)，确认该项尚未在路线图或既有讨论中跟踪。若你准备亲自编写代码实现该功能，请改用 **架构与设计提案 (RFC)** 模板。
-        Check the [README Support Status & Roadmap](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/README.en.md#status) and open [Issues](https://github.com/yzddmr6/onepluspad-2pro-macos/issues) first. If you plan to implement it yourself, open an **Architecture & Design Proposal (RFC)** instead.
+        提交前请先查看 [README 支持状态与后续计划](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/README.md#硬件支持状态) 以及开放的 [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues)，确认该项尚未在路线图或既有讨论中跟踪。若你准备亲自编写代码实现该功能，请改用 **架构与设计提案 (RFC)** 模板。
+        Check the [README Support Status & Roadmap](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/README.en.md#hardware-support-status) and open [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) first. If you plan to implement it yourself, open an **Architecture & Design Proposal (RFC)** instead.
   - type: dropdown
     id: category
     attributes:

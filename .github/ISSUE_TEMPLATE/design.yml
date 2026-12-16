@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        在编写大规模或跨模块代码前，请先阅读 [CONTRIBUTING.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.md) 与 [ARCHITECTURE.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.md)，使用本模板对齐架构边界、参照依据与拆分方案，避免实现后返工。
-        Read [CONTRIBUTING.en.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/CONTRIBUTING.en.md) and [ARCHITECTURE.en.md](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/main/docs/ARCHITECTURE.en.md) before writing code. Use this RFC to align on ownership, references, and PR splitting up front.
+        在编写大规模或跨模块代码前，请先阅读 [CONTRIBUTING.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.md) 与 [ARCHITECTURE.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.md)，使用本模板对齐架构边界、参照依据与拆分方案，避免实现后返工。
+        Read [CONTRIBUTING.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.en.md) and [ARCHITECTURE.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.en.md) before writing code. Use this RFC to align on ownership, references, and PR splitting up front.
   - type: textarea
     id: gap
     attributes:

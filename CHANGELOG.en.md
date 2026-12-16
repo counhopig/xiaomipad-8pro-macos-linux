@@ -3,6 +3,8 @@
 
 [中文](CHANGELOG.md)
 
+> The releases below document upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro. Built-in camera, flash and NPU support are still pending.
+
 ## 0.11.0
 
 2026-12-15
@@ -392,7 +394,7 @@ A fix release for the problems found in daily use on the night 0.1.0 was publish
 
 2026-11-30
 
-The first preview that can be installed and used day to day. Some features are still in development, and it is not yet recommended as your main system; read the [disclaimer](README.en.md#disclaimer) before use.
+The first preview that can be installed and used day to day. Some features are still in development, and it is not yet recommended as your main system; read the [disclaimer](README.en.md#license--disclaimer) before use.
 
 ### What it can do
 

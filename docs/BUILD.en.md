@@ -21,7 +21,7 @@ Collect the ABL device tree from Ubuntu on the specific tablet. Pipe it into the
 
 ```sh
 ssh user@tablet 'sudo -n cat /sys/firmware/fdt' | \
-  python3 tools/erhai-memory.py --fdt /dev/stdin --output /path/to/inputs/erhai-memory.json
+  python3 tools/piano-memory.py --fdt /dev/stdin --output /path/to/inputs/piano-memory.json
 ```
 
 Without Ubuntu on the tablet, `tools/build bundle --serial DEVICE_SERIAL` reads it through the RAM installer, read-only; see [Standalone installer and bundle](#standalone-installer-and-bundle). The `firmware`, `boot`, `desktop` and `bundle` targets use this file by default. Use `--memory-map /path/to/map.json` to select another saved map from the same tablet. Collect a separate map for each RAM variant. Firmware and XNU put the collection in the first high grant, exclude its holes, and reclaim eligible low pages after the EFI handoff. The final EFI map preserves runtime and active device buffers. The kernel counts outside pages once they enter the VM. The bundle records a digest of the memory map it was built with; installation and update compare it with the tablet's actual map before writing and refuse on a mismatch. Tablets with the same memory map can share one bundle (identity is generated per tablet at installation); a different memory map requires rebuilding.
@@ -50,7 +50,7 @@ This produces `boot-esp-persistent.img` and a separate `BOOT.BIN`. The boot imag
 
 On macOS, the boot image and `BOOT.BIN` for each mode are in the same published directory, `boot-esp-persistent/` or `boot-esp/`, under the output directory. Resolve that directory once when consuming both files. Each successful rebuild retains its previous generation in the build directory.
 
-The ESP firmware uses its own `firmware-esp/` build tree and `erhai-esp.fd` output. An existing output directory can supply the kernel, matching collection, graphics and system disk. The UFS reader sources are in `firmware/ufs-loader/`. UEFI identifies the read-only window by its ESP type GUID and `macos_esp` GPT name and opens `EFI/DARWIN/BOOT.BIN` on FAT32.
+The ESP firmware uses its own `firmware-esp/` build tree and `piano-esp.fd` output. An existing output directory can supply the kernel, matching collection, graphics and system disk. The UFS reader sources are in `firmware/ufs-loader/`. UEFI identifies the read-only window by its ESP type GUID and `macos_esp` GPT name and opens `EFI/DARWIN/BOOT.BIN` on FAT32.
 
 To build a local FAT32 partition image, install mtools and set the ESP start and length from the target device's existing GPT, both in 4096-byte blocks. The tool reads back the bundle from the completed image and verifies its SHA-256.
 
@@ -61,7 +61,9 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 ## Inputs
 
-The clone includes the C.34 UEFI configuration, four Adreno files, six WCN7860 files, the NT36536 touch firmware and the Iris VPU video decode firmware under `firmware/vendor/erhai/`. The build verifies the thirteen files against their pins. Their source partitions, original paths and SHA-256 hashes are in the [firmware manifest](../pins/vendor-firmware.lock.toml). To recover the UEFI configuration and GPU firmware among them from the tablet, see [reproduce the bundled stock firmware](#reproduce-the-bundled-stock-firmware).
+The default board is `piano`. Follow [How to Start](HOW-TO-START.en.md) to stage device firmware in `piano-firmware/` under `--inputs` and collect the tablet memory map.
+
+The order in [kc-modules.txt](../boards/piano/kc-modules.txt) controls kernel linking. The build compiles the selected driver groups only. The default image omits the camera, flash, DisplayPort and Iris VPU drivers. It requires no `Sm8750Video/vpu35_4v.mbn`.
 
 Put the local files in the directory passed to `--inputs`. The build downloads the remaining fixed dependencies as needed. Versions, URLs, names and SHA-256 values are in `pins/kernel-build.lock.toml`, `pins/apple.lock.toml` and `pins/firmware.lock.toml`.
 
@@ -70,10 +72,10 @@ Put the local files in the directory passed to `--inputs`. The build downloads t
 | `iPhoneOS26.5.sdk/` | The iPhoneOS SDK in Xcode 26.5, under `Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/`. Needed for XNU. On Linux, extract it from the `.xip` with `tools/apple-sdk` ([below](#apple-sdks-on-linux)). |
 | `MacOSX26.1.sdk/` | The macOS SDK in Xcode 26.1, under `Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/`. Needed for kernel extensions and the desktop programs. On Linux, extract it with `tools/apple-sdk`; when copying from a Mac, copy the SDK contents and preserve internal symbolic links. |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | Matching KDK from Apple Developer Downloads (sign-in required). Put the `.dmg` here unchanged: the build reads it on Linux itself and checks its SHA-256. |
-| `erhai-memory.json` | This tablet's memory map, see [above](#target-memory-map). |
+| `piano-memory.json` | This tablet's memory map, see [above](#target-memory-map). |
 | `CLTools-052-59890.pkg` | Optional local copy of the pinned Apple Command Line Tools package. The build extracts its kernel runtime archive. |
 | `apple/<build>/<filename>` | Optional IPSW members extracted from the exact build in the Apple lock. The collection uses `26A434/kernelcache.release.vma2` and `26C5035r/kernelcache.release.mac17j`. For volumes, supply the three OS images (plain names from the lock) and the static, System and App trust caches from 26C5035r if Apple's URLs expire. |
-| `ubuntu-pad2pro-v1.0.1-setup-boot.img` | Optional copy of the locked setup boot image of the OnePlus Ubuntu release. The RAM installer uses its Linux Image and device tree, and the macOS boot images use its device tree as the ABL device tree; both are checked against their SHA-256. |
+| `piano-ubuntu-v1.6.7-boot.zip` | The build downloads and checks the archive, extracts `boot/boot-ram-maintenance.img` and verifies the image, kernel and DTB. Offline, supply the ZIP or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img`. See [kernel build pins](../pins/kernel-build.lock.toml). |
 
 For offline builds, place the remaining locked files directly under the input directory using their `filename` entries. Optional Git mirrors live under `git/` using the names `builder`, `xnu`, `bootstrap_cmds-linux`, `cctools-port-linux`, `refer-libdispatch`, `refer-libplatform`, `refer-AvailabilityVersions`, `ArmCpu`, `ArmDTPlatform`, `native` and `lzfse`. The optional `git/uefi/` cache is the UEFI source with the submodule checkouts in the paths in the firmware lock. The builder revision pins its Linux compiler adapters, cctools, MIG, platform libraries and generated IIG headers transitively in its own locks.
 
@@ -87,18 +89,6 @@ tools/apple-sdk --inputs /path/to/inputs Xcode_26.5_Apple_silicon.xip Xcode_26.1
 
 A `.xip` is a xar archive whose `Content` member is a pbzx stream of a cpio archive; the tool decompresses the stream in parallel and reads the odc cpio archive directly (resolving cross-directory hardlinks) to keep only the `iPhoneOS*.sdk` and `MacOSX*.sdk` directories, then installs an SDK only when the SHA-256 of its `SDKSettings.json` matches the lock. Other SDK versions are reported and discarded, SDKs already in place are skipped, and only the SDK directories are kept. The Xcode archives are not needed afterwards. A Command Line Tools `.pkg`, the same xar, pbzx and cpio layering, is read the same way; its macOS SDK is accepted only if it matches the lock too.
 
-### Reproduce the bundled stock firmware
-
-Normal builds do not need this. The command below recovers the bundled C.34 UEFI configuration and the four Adreno files from the tablet's Ubuntu into a separate inputs directory, for comparison or maintenance:
-
-```sh
-python3 tools/stock-inputs.py --ssh user@tablet --inputs /path/to/inputs
-```
-
-The tablet needs Python 3, `lsblk` and SSH access; the tablet's `zstd` decompresses compressed firmware. The SSH account needs read access to the active UEFI partition; the tool tries `sudo -n cat` if direct access is denied, and uses read-only `sudo -n blkid -p` if partition attributes require it. All output stays on the build host. The tool checks the active slot from the kernel command line, bootconfig and device tree; this device's bootloader sometimes omits the slot, and then the active and unbootable GPT attributes of the two boot partitions identify the unique active slot, from whose `uefi_a` or `uefi_b` it extracts `SecParti.cfg`. GPU firmware is read from `/usr/lib/firmware/qcom`, including the model-signed ZAP under `sm8750/erhai`; generic Linux firmware with the same name may differ from C.34. The tool lists any files still missing and keeps the inputs that passed verification.
-
-`firmware/vendor/erhai/audio/` also holds the ODM AW88261 model profile. The build checks its SHA-256 and compiles it into the audio driver; the amplifiers' voltage and current calibration is read from each chip's own efuses at boot. [Members and provenance](../pins/audio.lock.toml)
-
 ### Reuse encrypted Apple images
 
 Place each pinned `.dmg.aea` under `inputs/apple/<build>/`. If you already have its Apple FCS PEM, place it at `inputs/apple/<build>/keys/<full .aea filename>.fcs.pem`. The builder verifies the ciphertext and key digests and decrypts in the output directory; when a local key is absent, it retrieves the key from Apple. Alternatively, place decrypted images under their locked plaintext names in the same build directory. [Apple members and digests](../pins/apple.lock.toml)
@@ -109,7 +99,7 @@ Place each pinned `.dmg.aea` under `inputs/apple/<build>/`. If you already have 
 tools/build boot --inputs /path/to/inputs --output /path/to/build
 ```
 
-This builds the patched arm64e XNU, links ArmCpu and ArmDTPlatform, compiles the native drivers, links the mac17j kernel collection via the in-tree `tools/build-support/kc/` scripts, and compiles the board UEFI with DarwinBoot. The output is a temporary-boot Android v2 image at `boot.img`. With no Data seed, it is a diagnostic kernel boot. For individual components use the same command with the target `kernel`, `collection` or `firmware`. Their outputs are `builder/out/k27/kernel.macho`, `kernelcollection.bin` and `erhai.fd`.
+This builds the patched arm64e XNU, links ArmCpu and ArmDTPlatform, compiles the native drivers, links the mac17j kernel collection via the in-tree `tools/build-support/kc/` scripts, and compiles the board UEFI with DarwinBoot. The output is a temporary-boot Android v2 image at `boot.img`. With no Data seed, it is a diagnostic kernel boot. For individual components use the same command with the target `kernel`, `collection` or `firmware`. Their outputs are `builder/out/k27/kernel.macho`, `kernelcollection.bin` and `piano.fd`.
 
 To package an existing configured desktop, add `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`. The empty seed, project image and trust cache must match the prepared system disk. The `desktop` target builds these matching inputs automatically.
 
@@ -148,10 +138,10 @@ inputs=/path/to/inputs
 tools/build turnip --inputs "$inputs" --output "$out"
 tools/build graphics --inputs "$inputs" --output "$out"
 ssh user@tablet 'mkdir -p turnip-export'
-scp tools/erhai-turnip-export "$out/turnip/tu-builtin-source-id" \
+scp tools/piano-turnip-export "$out/turnip/tu-builtin-source-id" \
     "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
     user@tablet:turnip-export/
-ssh user@tablet 'cd turnip-export && python3 erhai-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
+ssh user@tablet 'cd turnip-export && python3 piano-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
 scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
 TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
 ```
@@ -221,47 +211,37 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ### Internal speaker and ADSP firmware
 
-`ErhaiAdsp` loads the split ADSP and DTB images read-only from the tablet's own stock `modem_a` partition at boot through `NativeUfs` (falling back to `modem_b`), so the build packages no ADSP firmware. The amplifier profile is compiled into the audio driver; nothing else is installed. The WCD9390 microphones expose 48 kHz stereo input through the standard system audio interface, with board routing from `board.toml` and no additional firmware extraction. [Audio input manifest](../pins/audio.lock.toml); the microphone sources are listed in [NOTICE](../NOTICE)
+`ErhaiAdsp` reads firmware from the stock modem partition. The [FS19xx generator](../drivers/board/piano/audio/fs19xx-preset.py) processes the local `piano-firmware/fs19xx.fsm` at build time.
 
 ## Bluetooth and suspend-to-idle (WCN7860 / `s2idle`)
 
 Desktop builds include `Sm8750Bluetooth` (loading WCN7860 firmware directly from the stock `bluetooth_a` partition and presenting an in-kernel POSIX H4 UART compatibility shim to stock unmodified `BlueTool` and `bluetoothd`, with no userspace overlay), `Sm8750Policy` and `s2idle` system suspend (default boot arguments are in [`tools/build`](../tools/build)). Updating Bluetooth requires only relinking the kernel collection (`tools/build collection`) and refreshing the boot bundle; for the extra debug features enabled by `--development` (including `/usr/local/bin/erhai-bt-probe`), see [Security](../SECURITY.en.md). Build parallelism defaults to `ERHAI_BUILD_JOBS` or all host CPU cores.
 
-## Native display (zero-copy DPU & PCC), hardware video decode, sensors, and USB host
+## Display and peripherals
 
-Desktop builds enable four additional native subsystems by default, with the authoritative boot arguments defined in [`tools/build`](../tools/build) (when `boot-args` exceeds the 896-byte head cap, `tools/boot-build-kc.py` automatically spills the tail into ADT `/chosen/erhai-boot-args`, merged by XNU's `PE_boot_args_extend()` up to 4096 bytes):
+The [board configuration](../boards/piano/board.toml) defines the NT36532 panel, dual KTZ8866 backlight and keyboard pins. The [driver list](../boards/piano/kc-modules.txt) selects the modules in the kernel collection.
 
-- **Native display (`Sm8750Dpu` + `NativeGopDisplay`)**: Enables 4-pipe VIG zero-copy `'&BGA'` flips, a `DMA4+DMA5` hardware cursor plane (`IOMFBNumLayers.MaxNumLayers=2`), and DSPP color matrix (adapted to macOS 27.3's 120-byte `IOMFBColorFixedMatrix`), with physical panel dimensions (`274x193 mm`) in `boards/erhai/gop.toml`.
-- **Hardware video decode/encode (`Sm8750Video` SM8750 Iris VPU 3.5 + VideoToolbox)**: By default reserves the decoder's 256 MiB DMA buffer at boot and publishes the hardware decoder to VideoToolbox (`kern.sm8750_video_vt` = `2`; pass `sm8750-video-vt=0` to stay on software decode and skip the 256 MiB reservation). The `vpu35_4v.mbn` firmware is bundled in the repository (`firmware/vendor/erhai/Sm8750Video/vpu35_4v.mbn`, pinned in `pins/vendor-firmware.lock.toml`), verified at build time and staged into the project image at `/Library/Firmware/Sm8750Video/vpu35_4v.mbn` for every boot path, with no manual extraction required.
-- **Sensors, auto-brightness, and auto-rotation (`Sm8750Sensors` + `Sm8750Rotate`)**: Exposes the ambient-light sensor as a native `IOHIDEventService` to CoreBrightness for automatic brightness. The installer and `update` read this tablet's calibration, build the private `erhai-sensors.pack` and write it to `/EFI/DARWIN/erhai-sensors.pack` on `macos_esp`; to build it by hand, use `python3 drivers/soc/sensors/make-erhai-sensor-pack.py` (**never commit it to a public repository**). The `sm8750-rotated` LaunchAgent and `ErhaiTouchHID` 4-way touch rotation ship in the project image and upgrade via `tools/install update`; standalone `tools/build rotate` is only for developer debugging.
-- **USB-C host role and Apple xHCI (`Sm8750UsbHost` + `Sm8750XhciHost`)**: Shares UCSI/port notifications via `ErhaiPower` to switch cleanly between USB device mode (NCM/HID) and Apple xHCI host mode (`Sm8750XhciHost`, an `AppleUSBXHCI` subclass).
-
-## Backlight calibration
-
-The paired Erhai KTZ8868 controllers use the bundled C.34 model luminance table and matching factory register map. The build generates their mapping and enables system brightness and display power control without extracting files from the user's device. Nits are factory calibration values across all 2048 levels; absolute luminance varies between panels. The sources are in the `.license` files under `drivers/board/erhai/backlight/vendor/` and in [NOTICE](../NOTICE).
-
-## Keyboard cover
-
-Desktop builds include the keyboard cover driver and its shared ADSP dependency. The cover retains its own MCU firmware; users do not need to extract or flash it. The keyboard cover shares the `ErhaiAdsp` runtime loader with the speakers; see [Internal speaker and ADSP firmware](#internal-speaker-and-adsp-firmware). The driver handles firmware service startup, cover attachment and control responses, publishing separate HID endpoints for the keyboard (including media keys and Caps state) and five-slot trackpad.
+- See [HiDPI](hidpi.en.md) for display scaling. The keyboard cover uses `piano-firmware/MCU_Upgrade.bin`.
+- Auto-brightness and rotation rely on board sensor configuration. Check the readings in HardwareDiag.
 
 ## Version identity
 
-The root `VERSION` supplies the project version; builds read the revision from Git HEAD. XNU, the KC, the camera App and Data seed share this source. Users can inspect it with `ioreg`, `uname -v` and `/Library/Application Support/onepluspad-2pro-macos/VERSION`; see [how to check the version](FAQ.en.md#how-to-check-the-version).
+The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version).
 
-Project bundle attribution comes from the required `copyright` field in each driver JSON descriptor. When link descriptors remain in pinned upstream sources, the local same-name JSON owns only bundle metadata. The camera uses the same field in `APP_CONFIG`. An explicit empty string denotes original project code; the build appends the project copyright. Missing or non-string fields fail the build.
+Project bundle attribution comes from the required `copyright` field in each driver JSON descriptor. When link descriptors remain in pinned upstream sources, the local same-name JSON owns only bundle metadata. An explicit empty string denotes original project code; the build appends the project copyright. Missing or non-string fields fail the build.
 
 ## Standalone installer and bundle
 
-The installation host needs only Python and fastboot. One command on the build host produces the install bundle:
+Use Python and Fastboot to preview the tablet layout. Fresh installs and reinstalls are preview-only as explained in [Installation](INSTALL.en.md#installation). Build a dual-boot bundle on the build host.
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build \
-  --layout linux-macos --serial DEVICE_SERIAL
+  --layout android-macos --serial DEVICE_SERIAL
 ```
 
 `--layout` accepts four layouts: `macos` (single boot), `android-macos`, `linux-macos` and `android-linux-macos`, with optional `--disk-gib 256|512` (default `512`), `--disk-sectors`, `--android-gib`, and `--linux-gib` to tailor storage sizing. Before the first step the command checks the host programs and libraries, Docker, platform-specific tools (including linker container privileges and `/dev/kvm` on Linux), the free space of the output and Docker filesystems, the memory map or `--serial`, and the Apple inputs with their SHA-256 values; it lists every problem at once and exits without building. It then builds the XNU kernel first, the step that uses the iPhoneOS SDK and the KDK, so that a wrong Apple input stops the build within minutes. The command then builds `stage0.bin` and the RAM installer with the released Linux kernel; then the desktop, always in the configuration an installation uses (`--esp --persistent-data --reset-after 0`); and finally packs `UniXNU.efi` (plus `Ext4Dxe.efi` for Linux layouts), `unixnu.toml`, `stage0.bin`, `boot-esp-persistent.img` and the system images into `bundle-<layout>/` in the output directory and prints the installation preview command. The system disk's size follows from the layout and the disk and partition options, the largest whose store the `macos` partition holds: the same build assembles a system disk of that size and then its empty seed. A bundle carries no tablet's identity: the ECID in the device tree (XNU derives the hardware UUID from it, and the Bluetooth address follows from it) and the Wi‑Fi address are placeholders, and the installer generates both for each tablet at installation, see [Installation](INSTALL.en.md#installation); tablets with the same memory map can share one bundle, while a different memory map requires rebuilding, see [Target memory map](#target-memory-map).
 
-When `--inputs` holds no memory map `erhai-memory.json`, `--serial` makes the command boot the tablet once into the RAM installer it has just built, before the desktop build starts, read the map without writing anything, and save it in `--inputs`; the tablet then returns to fastboot. Put the tablet in bootloader fastboot and connect USB before starting, with the host's serial rule installed as described in [preparation](INSTALL.en.md#preparation). With a memory map already in place, for example one read from Ubuntu as described [above](#target-memory-map), omit `--serial`; the command then does not touch the tablet.
+When `--inputs` holds no memory map `piano-memory.json`, `--serial` makes the command boot the tablet once into the RAM installer it has just built, before the desktop build starts, read the map without writing anything, and save it in `--inputs`; the tablet then returns to fastboot. Put the tablet in bootloader fastboot and connect USB before starting, with the host's serial rule installed as described in [preparation](INSTALL.en.md#preparation). With a memory map already in place, for example one read from Ubuntu as described [above](#target-memory-map), omit `--serial`; the command then does not touch the tablet.
 
 In an output directory where `desktop` has already run, the kernel, drivers, firmware, graphics libraries and the system disk are reused once their own inputs check out; the system disk is rebuilt when its size does not match the layout, followed by a new BOOT.BIN. The RAM installer, boot images and bundle are regenerated each time. Building both layouts in turn in one output directory rebuilds the system disk and BOOT.BIN for the later one; the bundle built first carries its own BOOT.BIN and system disk store and stays valid. `--dry-run` runs the checks, then only lists the commands it would run and whether the system disk would be reused or rebuilt.
 
@@ -296,7 +276,7 @@ python3 tools/install inspect --serial DEVICE_SERIAL \
   --memory-output /path/to/memory.json
 ```
 
-Pass that JSON as `--memory-map` to the desktop build; installed Ubuntu is no longer needed to collect it. After preparing matching `disk.img`, `BOOT.BIN`, `stage0.bin`, production `boot-esp-persistent.img` and the ESP firmware directory carrying `EFI/UniXNU/UniXNU.efi` (plus `Ext4Dxe.efi` for Linux layouts), the installer composes the final `boot_a` on the host with `tools/boot-hook.py` (`--android` preserves the stock Android v4 kernel on layouts with Android; `--no-android` builds a standalone Stage 0 image) and verifies a healthy default boot via `fastboot boot` before writing `boot_a`:
+Pass the JSON as `--memory-map` to the desktop build. `tools/boot-hook.py --android` preserves the stock v4 kernel and rollback index. The standalone v2 output of `--no-android` is unsuitable for persistent writes on this tablet. The trial boots `uefi-esp.img` in RAM. Cold boot from the final `boot_a` needs separate testing. Stage 0 can be built separately.
 
 ```sh
 tools/build stage0 --inputs /path/to/inputs --output /path/to/build
@@ -312,7 +292,7 @@ python3 tools/boot-hook.py --no-android --stage0 /path/to/build/stage0.bin --uef
 The system disk's size must match the target layout. `tools/build desktop --layout linux-macos` (or `macos`, `android-macos`, `android-linux-macos`) derives it from the size of the `macos` partition the layout gives, and rebuilds an existing disk of another size. To query it:
 
 ```sh
-python3 tools/installer-pack --print-disk-size-mib --layout linux-macos
+python3 tools/installer-pack --print-disk-size-mib --layout android-macos
 ```
 
 ```sh
@@ -321,11 +301,13 @@ python3 tools/installer-pack --inputs /path/to/inputs \
   --disk /path/to/build/desktop/volumes/disk.img --payload /path/to/build/BOOT.BIN \
   --stage0 /path/to/build/stage0.bin --uefi-esp /path/to/build/boot-esp-persistent.img \
   --esp-files /path/to/esp-files \
-  --layout linux-macos --memory-map /path/to/erhai-memory.json --version <version> --output /path/to/bundle
+  --layout android-macos --memory-map /path/to/piano-memory.json --version "$(cat VERSION)" --output /path/to/bundle
 ```
 
-For single-boot or Android-bearing layouts, pass the matching `--layout` to both the query and packaging; the size of `disk.img` and of the empty seed in BOOT.BIN must both be that value, and the packer checks each. Pass `EFI/UniXNU/` and any other shared ESP files using `--esp-files /path/to/esp-files`, preserving relative ESP paths; the installer writes the sensor pack and the identity file for each tablet, so they stay out of the bundle. Packaging produces the system disk store `disk.sparse` (an Android sparse image covering the whole `macos` partition: the store header and the full bitmap, and every page that holds data), a 1 GiB FAT ESP, BOOT.BIN, VERSION, `stage0.bin`, `uefi-esp.img`, `UniXNU.efi`, `unixnu.toml` (plus `Ext4Dxe.efi` for Linux layouts) and format-2 `install.json`. Installation patches FAT hidden-sector fields to the calculated ESP LBA and converts it to sparse. VERSION records the version, the system disk size, the system's code identity (`root_code_sha256`) and input identity (`root_inputs_sha256`) for update compatibility.
+Use the same `--layout` and size arguments for the query and the packer. The packer checks both `disk.img` and the empty disk seed in BOOT.BIN against the queried size. Supply `EFI/UniXNU/` and other shared files with `--esp-files /path/to/esp-files`, keeping their ESP paths. Sensor data and device identity are specific to each tablet and stay out of the bundle.
 
-Installer partition geometry constraints (for the four layout allocations, see [Installation](INSTALL.en.md#installation)): the RAM environment's distribution `sgdisk` edits GPT across 256 GB and 512 GB geometries (or exact `--disk-sectors`), preserving the first fourteen stock partitions and userdata's start, type, unique GUID and attributes; partitions after `userdata` use 8 MiB alignment, with `userdata` defaulting to 16 GiB (or custom `--android-gib`), and with Linux present Linux and macOS default to splitting the remaining space equally within 8 MiB (or custom `--linux-gib` >= 68 GiB, keeping `linux_rootfs` at 60 GiB). An 8 MiB `macos_nvram` partition (project-defined fixed type GUID, zeroed during installation) sits immediately after `macos_esp`. The `macos` partition takes all the space after it, at least 64 GiB. `macos_esp` must have the EFI System type; `macos` must have the Apple APFS type. The system disk's store is packed as two sparse images, each spanning the whole `macos` partition: `disk.sparse` clears the header block and writes the bitmap and the pages that hold data; `disk-header.sparse` writes only the header block. The installer flashes the first, then the second; on a partition with only the first, the driver opens no store and writes nothing.
+The system disk uses two Android sparse images spanning the `macos` partition. `disk.sparse` starts with a zeroed header block, followed by the complete bitmap and the pages that hold data. `disk-header.sparse` contains only the valid header in block zero. The separate header lets the installer mark the store as valid only after the data transfer completes.
 
-Store capacity: with `N=ceil(system_disk_bytes/4096)`, `macos` needs at least `4096*(1+ceil(N/32768)+N)` bytes. On the 512 GB layout the four layouts give system disks of `453578 MiB` (`macos` and `android-macos`) and `226273 MiB` (`linux-macos` and `android-linux-macos`). Each layout needs its own full-size system disk; existing file systems are not grown automatically. ESP, the `macos_nvram` zero image and the system disk store are written as Android sparse images with `fastboot -S 256M flash`. **Never flash `disk.img` to `macos` directly**: the partition holds the system disk's store (header, bitmap, pages), not the disk itself.
+The bundle also contains `installer.img`, a 1 GiB `esp.fat`, `BOOT.BIN`, `VERSION`, `stage0.bin`, `uefi-esp.img`, `UniXNU.efi`, `unixnu.toml` and a format-2 `install.json`. Linux layouts also include `Ext4Dxe.efi`. The installer patches the FAT hidden-sector fields with the calculated ESP LBA before converting the ESP to sparse format. `VERSION` records the version, disk size, `root_code_sha256` and `root_inputs_sha256` for upgrade compatibility checks.
+
+Preview the device layout with `tools/install`. The installer preserves the first 33 partitions on LUN0. Use the capacity in the preview for this tablet.

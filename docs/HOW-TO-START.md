@@ -1,0 +1,138 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# 小米平板 8 Pro（`piano`）原生 macOS 27.3 快速上手指南（How to Start）
+
+[English](HOW-TO-START.en.md)
+
+本指南介绍如何在 **x86_64 Linux + Docker** 上构建小米平板 8 Pro（`piano`）的 macOS 27.3 镜像、预览分区布局，以及在已安装的平板上切换系统和测试外设。
+
+> **全新安装和重装目前仅支持预览。** 预览会临时启动 RAM 维护环境，不写入分区，也不会生成可用于恢复的完整备份。恢复原厂布局会清空数据，请另存个人文件和同一 Android 版本的原厂分区备份。
+
+---
+
+## 1. 默认账户与内置工具
+
+本仓库默认构建的 macOS 27.3 桌面镜像包含以下默认配置：
+
+| 项目 | 默认值 | 说明 |
+|---|---|---|
+| 默认管理员账户 | **`admin`** | 属于 `admin` 管理员组，默认开启自动登录 |
+| 默认密码 | **`admin`** | 首次进入系统后请在「系统设置 → 用户与群组」及时修改 |
+| 默认本机名 | `Xiaomi Pad 8 Pro (XXXX)` | 首次启动自动按 Wi-Fi MAC 后四位生成，可在「关于本机」修改 |
+| 触屏方向参数 | `piano-touch-flip=2` | 已内置于 `piano` 的 `BOOT.BIN`，适配 BOE 面板（`gpio100=1`） |
+| 菜单栏状态工具 | **`PianoStatus.app`** | 显示 CPU/内存/网速/双电池功耗/温控，可请求下一次启动已安装的系统 |
+| 外设与传感器检测 | **`HardwareDiag.app`** / `hardware-diag` | 图形界面提供光照、加速度计方向与霍尔读数，支持触控、按键、显示、音频回放、Wi-Fi 和 BLE 交互测试。命令行提供快照、Metal 自检和存储测速。 |
+
+> 如需在构建阶段自定义账号、密码或预装文件，可通过 `--recipe /path/to/recipe.toml` 覆盖默认值。
+
+---
+
+## 2. 宿主机与平板准备
+
+### 2.1 宿主机（x86_64 Linux）
+- **CPU / 内存 / 磁盘**：建议 ≥ 8 核、≥ 16 GB RAM、至少 80 GB 可用空间，已开启 `/dev/kvm`。
+- **必备软件**：`git`、`docker`（当前用户在 `docker` 组）、`python3`、`fastboot`、`adb`、`liblzfse`、`qemu-system-x86`、`mtools`。
+- 将 `tools/installer/70-piano-macos-installer.rules` 安装到 `/etc/udev/rules.d/`，重载 udev 并重新连接 USB。没有 `plugdev` 时改为当前用户所属的专用设备组。
+
+### 2.2 外部输入文件（本地提供 Apple 和小米固件）
+在宿主机仓库外部准备输入目录（例如 `~/piano-macos/inputs/`）：
+1. **Apple 开发组件与系统镜像**（详见 [docs/BUILD.md](BUILD.md)）：
+   - `KDK 26.5.2 (25F84)`、`iPhoneOS26.5.sdk`、`MacOSX26.1.sdk`
+   - macOS 27.3 (`26C5035r`) IPSW 及对应 SystemOS / AppOS Cryptex 镜像与 TrustCache
+2. **小米平板 8 Pro（`piano`）原厂固件**（放至 `inputs/piano-firmware/`，具体要求见[构建输入](BUILD.md#输入)）：
+   - 触控：`novatek_nt36532_piano_fw_boe.bin`、`novatek_nt36532_piano_fw_csot.bin`
+   - 键盘盖：`MCU_Upgrade.bin`
+   - 音频功放：`fs19xx.fsm`
+   - GPU 固件位于 `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
+   - 无线：`WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
+3. **本机内存图与维护内核**：
+   - `piano-memory.json`（从本机运行态 FDT 导出）
+   - 构建时自动获取维护镜像。离线时将 `piano-ubuntu-v1.6.7-boot.zip` 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img` 放在 `inputs/`。
+
+### 2.3 平板状态检查
+- Bootloader 已解锁（`unlocked: yes`）。
+- **首次安装时活动槽位必须为 A（`current-slot: a`）**：
+  - 如果当前是 B 槽，暂停安装。先核对机型、原厂版本与更新状态，并确认 A 槽能独立进入 Android。切换活动槽不会同步 OTA 后的系统数据。不要盲目执行 `fastboot --set-active=a`。
+  - 在 Android 开机后运行 `adb shell getprop ro.boot.slot_suffix` 和 `adb shell getprop sys.boot_completed`，应分别返回 `_a` 和 `1`。Fastboot 的成功位不能单独证明 Android 已启动。
+
+---
+
+传感器配置为可选输入。可在本地 `firmware/vendor/piano/sensors/` 下提供小米的 `sns_reg.conf`、`config/` 和 `odm-config/`。缺失时安装器跳过传感器包生成，自动亮度和旋转可能不可用。
+
+## 3. 纯 Linux 构建
+
+下例使用实测 512 GB 机型的 124552192 个 4096 字节扇区，为 Android 留出 16 GiB。请按本机 GPT 设置扇区数，构建和安装使用相同布局。诊断镜像启用开发调试接口，仅用于受控环境。
+
+```bash
+export SERIAL=YOUR_FASTBOOT_SERIAL  # 替换为 fastboot devices 显示的序列号
+export LD_LIBRARY_PATH=$HOME/.local/lib   # 若 liblzfse 装在 ~/.local/lib
+
+# 1) 仅构建零写入诊断镜像（29 模块 KC + RAM boot.img，不改分区）
+python3 tools/build collection --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano
+python3 tools/build boot --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano \
+  --development --reset-after 60 --boot-arg erhai-reset-to=bootloader
+
+# 2) 构建完整 android-macos 持久化安装包（约 22 GiB）
+python3 tools/build bundle \
+  --inputs ~/piano-macos/inputs \
+  --output ~/piano-macos/out-piano \
+  --layout android-macos \
+  --disk-sectors 124552192 \
+  --android-gib 16 \
+  --memory-map ~/piano-macos/inputs/piano-memory.json
+```
+
+产物位于 `~/piano-macos/out-piano/bundle-android-macos/`。
+
+---
+
+## 4. 预览 Android 与 macOS 双启动布局
+
+### 4.1 连接平板并预览
+将平板重启至 Fastboot（`fastboot devices` 确认序列号 `"${SERIAL:?Set SERIAL first}"` 与 `current-slot: a`），先运行只读预览：
+
+```bash
+python3 tools/install \
+  --serial "${SERIAL:?Set SERIAL first}" \
+  --bundle ~/piano-macos/out-piano/bundle-android-macos \
+  --layout android-macos \
+  --android-gib 16 \
+  --work ~/piano-macos/install-piano
+```
+
+在这台 512 GB 样机的预览中，LUN0 前 33 个分区保持不变。第 34 个分区 `userdata` 预留 16 GiB，后续为 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）和 `macos`（约 444 GiB）。请以本机实际布局为准。
+
+### 4.2 预览后停止
+
+小米引导程序曾在通过 Fastboot 传输约 21 GiB 的 `disk.sparse` 时断连，旧流程此前已清空数据。样机使用独立的 RAM 维护环境流式传输完成安装。当前安装器没有这项功能，因此全新安装和只重装 macOS 都止于预览。不要逐条执行预览中的擦除或写入命令。
+
+安装器始终通过 Fastboot 在 RAM 中启动 v2 维护镜像。样机持久启动使用保留原厂内核和回滚索引的 v4 `boot_a`。RAM 中的 UEFI 试启动只能验证 UEFI 到 macOS 的路径。最终镜像的回读校验与断电冷启动需分别验证。
+
+---
+
+## 5. 日常使用与快速热更新
+
+- **切换系统**　在 UniXNU 的 5 秒倒计时内选 `Android`，只影响下一次启动，默认系统仍为 macOS。也可以从 PianoStatus 请求下一次启动的系统。菜单中的 `Fastboot` 曾未能进入引导程序，需上机复测。
+- **交互测试**　从「应用程序」打开 `HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
+- **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。
+- **更新**　使用相同布局和内存图重建安装包，按[升级说明](INSTALL.md#升级)预览 `tools/install update`。若系统盘身份不兼容，停止更新并保留原备份。
+
+---
+
+### 重启后意外进入 Android
+
+用 `fastboot getvar current-slot`、`fastboot getvar slot-successful:a`、`fastboot getvar slot-unbootable:a` 和 `fastboot getvar slot-retry-count:a` 核对状态。macOS 的启动健康检查与 Android 槽位成功标志相互独立。若 A 槽重试耗尽、B 槽正常，保留 B 槽。确认已安装的 macOS 完整后，可通过 `fastboot boot /path/to/bundle-android-macos/uefi-esp.img` 从匹配的本机安装包临时启动 UniXNU。此操作不改变默认启动槽。
+
+双启动安装验证通过后，先确认 `slot-successful:a: yes` 再反复重启。如果 A 槽处于活动、可启动但未确认的状态，且原厂 Android A 完整，可让 Android A 完成一次启动，再回到 Fastboot 复查。若仍未确认或重试次数持续下降，请停止反复重启，备份主、备 GPT 并核验已安装的镜像。仅重新激活 A 槽无法标记启动成功。
+
+## 6. 恢复原厂 Android
+
+保留安装工作目录内的 `backup/gpt.bin` 和 `backup/android/{boot_a,init_boot_a,vendor_boot_a}.img`。先核对这些备份与当前 Android 版本，再进入 Fastboot 预览恢复计划。
+
+```bash
+python3 tools/install restore-android \
+  --serial "${SERIAL:?Set SERIAL first}" \
+  --bundle ~/piano-macos/out-piano/bundle-android-macos \
+  --backup ~/piano-macos/install-piano/backup
+```
+
+上面的命令仅预览。执行恢复需追加 `--erase-android`，将销毁现有数据与 macOS 布局。恢复 GPT 和启动分区无法撤销 OTA 对 `super` 的更改。请先核对原厂系统版本与备份是否匹配。

@@ -8,10 +8,10 @@ Linux host
 │  Inputs: macOS, SDKs and KDK obtained from Apple, plus this repository
 │
 ├─▶ tools/build    builds the bundle (personal use only, not redistributable)
-└─▶ tools/install  writes the macOS partitions over USB
+└─▶ tools/install  previews layouts over USB, updates boot files or restores the stock layout
                        │
                        ▼
-OnePlus Pad 2 Pro starts
+Xiaomi Pad 8 Pro starts
 │  Stock bootloaders (XBL → ABL, unlocked, unmodified); the stock Gunyah hypervisor stays at EL2
 │
 └─▶ boot_a Stage 0
@@ -20,7 +20,7 @@ OnePlus Pad 2 Pro starts
           ├─▶ Ubuntu: loads kernel from linux_rootfs via Ext4Dxe with live FDT transplant
           └─▶ macOS: DarwinBoot reads BOOT.BIN from the ESP
                └─▶ XNU kernel: Apple's open-source kernel plus this project's patches, at EL1
-                    └─▶ Native drivers: display, GPU, storage, touch, stylus, keyboard, Wi‑Fi, audio, sensors, power, cameras
+                    └─▶ Native drivers for display, GPU, storage, touch, keyboard, Wi-Fi, audio, sensors and power
                          └─▶ macOS desktop
 
 Partitions: Android (16 GiB) │ Linux (optional) │ macOS: ESP · NVRAM · system disk
@@ -67,7 +67,7 @@ All drivers under `drivers/` are direct in-tree C/C++ sources rather than `.patc
 | Single boot (`macos`) | Stage 0 + UEFI entry from `tools/boot-hook.py --no-android` in `boot_a` | Starts macOS by default; hold a Volume key at power-on to open the UniXNU menu |
 | Multi-boot (`android-macos`, `linux-macos`, `android-linux-macos`) | Stage 0 entry from `tools/boot-hook.py` in `boot_a`, `UniXNU.efi` on the ESP | Unified boot menu switches across installed systems by default, `boot-switch next` or keys |
 
-An unlocked bootloader, dedicated macOS partitions and locally built payloads are required; the small boot image alone is insufficient. The [build guide](BUILD.en.md) covers dependencies and system volume construction; start with the [installation guide](INSTALL.en.md) for a first installation.
+An unlocked bootloader, dedicated macOS partitions and local payloads are required. The [build guide](BUILD.en.md) covers dependencies and system volumes. The [installation guide](INSTALL.en.md) explains preview-only fresh installs and the conditions for updating an existing tablet.
 
 ### Temporary boot
 
@@ -81,7 +81,7 @@ The default development configuration resets after five minutes, returning to th
 
 ### Stage 0 and unified boot manager
 
-On the host, the installer builds `boot_a` with `tools/boot-hook.py` (`--android` preserves the stock Android v4 GKI kernel in place on layouts with Android; `--no-android` builds a standalone Stage 0 image), verifies a healthy default boot via `fastboot boot` first, and writes `boot_a` once. Everyday OS switching and upgrades never rewrite `boot_a`.
+For Android layouts, `tools/boot-hook.py` retains the stock v4 kernel and rollback index. When an update needs a new `boot_a`, the installer runs `uefi-esp.img` in RAM and checks the SDAM2 guard before writing v4 and verifying full readback. Cold boot and Android startup need separate validation. Daily switching uses one-shot requests.
 
 At power-on ABL enters Stage 0 (`boot/stage0/`): charger and recovery modes jump straight to the stock kernel when Android is present; otherwise Stage 0 checks the one-shot request kept across resets in PMIC SDAM2 (`0x50..0x57`) and the SPMI volume keys and enters embedded UEFI and `EFI/UniXNU/UniXNU.efi` on `macos_esp`. `UniXNU.efi` reads `EFI/UniXNU/unixnu.toml`: macOS boots from `EFI/DARWIN/BOOT.BIN`, Linux loads `/boot/erhai/` from `linux_rootfs` via `Ext4Dxe.efi` with live FDT calibration/memory transplant, and Android boots via Stage 0 on the next warm reset. Both macOS and Ubuntu support `boot-switch next` for a one-shot target; Ubuntu also provides `boot-switch list` and `boot-switch default` (`macos_esp` is read-only under macOS, which provides only `next` and `clear-attempts`).
 
@@ -97,7 +97,7 @@ Internal storage uses three dedicated partitions:
 | --- | --- | --- |
 | `macos_esp` | EFI System, FAT32, 1 GiB | `EFI/DARWIN/BOOT.BIN`, `VERSION`, plus other firmware and this tablet's calibration files |
 | `macos_nvram` | Project-defined fixed GUID, 8 MiB | Reserved NVRAM backing partition; zeroed at installation, no runtime reader or writer yet |
-| `macos` | Apple APFS type | The store of the system disk, at least 64 GiB (`macos_gib` in `boards/erhai/board.toml`). The disk has Apple's layout: in its GPT an ISC container (xART, Hardware) and a main container (System, Data, Preboot, VM; System and Data in one volume group). The installer writes it in two images: first the store with its header block cleared (the bitmap and the pages that hold data), last the header block alone, so an installation stopped midway leaves no valid store; `BOOT.BIN` carries only an empty seed of its size |
+| `macos` | Apple APFS type | The store of the system disk, at least 64 GiB (`macos_gib` in `boards/piano/board.toml`). The disk has Apple's layout: in its GPT an ISC container (xART, Hardware) and a main container (System, Data, Preboot, VM; System and Data in one volume group). The installer writes it in two images: first the store with its header block cleared (the bitmap and the pages that hold data), last the header block alone, so an installation stopped midway leaves no valid store; `BOOT.BIN` carries only an empty seed of its size |
 
 `BOOT.BIN` holds the kernel collection, the Apple device tree, the system disk's empty seed, the project image and the trust cache. The project image carries the project's own components and is shown read-only over the project's own directories at boot, so they are replaced together when an upgrade replaces `BOOT.BIN`; see [building](BUILD.en.md#complete-desktop-build). UEFI identifies the read-only window by GPT type and the `macos_esp` name and reads `BOOT.BIN` from it.
 
@@ -109,33 +109,24 @@ See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data
 | --- | --- | --- | --- |
 | CPU, memory and thermal | macOS: XNU, `IOPlatformExpert`; Linux: `scmi-cpufreq`, `tsens-v2`, `qcom-spmi-adc5-gen3` | All eight CPU cores enabled; usable memory follows the target memory map, about 14.8 GiB on the 16 GB model (read from this tablet before building); Sm8750Thermal reads hardware temperatures, scales frequency with load and keeps thermal protection | `kernel/`, `boot/darwin/`, `drivers/soc/thermal/` |
 | System root volume | macOS: `IOBlockStorageDevice`; Linux: `ufs-qcom` | macOS is read from internal UFS storage | `drivers/soc/ufs/`, `drivers/common/ramblock/` |
-| Display and graphics | macOS: Metal; Linux: `drm/msm`, Turnip | Rendered by the Adreno 830 GPU (Turnip, with persistent `ir3` disk shader cache and prebuilt builtin shader packs) with native 4-LM DPU zero-copy flips, `DMA4+DMA5` hardware cursor plane and neutral PCC color matrix; measured panel scan rate about 119.876 Hz (not an application frame-rate claim) | `drivers/soc/gpu/`, `drivers/soc/display/`, `userland/turnip/`, `userland/metal/` |
+| Display and graphics | Metal, Turnip | Adreno 830 rendering and 3200×2136 DPU output. See [HiDPI](hidpi.en.md). | `drivers/soc/gpu/`, `drivers/soc/display/` |
 | Applications | macOS: XNU, AppKit | Command-line programs and AppKit graphical apps, including ad-hoc signed applications | `kernel/`, `image/` |
-| Touchscreen | macOS: `IOHIDDevice`; Linux: `nt36536` | Controller initialization, firmware communication, native multi-touch HID input and the automatic `erhai-osk` on-screen keyboard | `drivers/board/erhai/touch/`, `userland/osk/` |
-| Active pen | macOS: `IOHIDDevice`; Linux: `nt36536` | HID pen input, pressure, tilt and scan controls | `drivers/board/erhai/touch/`, `userland/stylus/` |
-| Keyboard cover | macOS: `IOHIDDevice`; Linux: `oneplus-pogo-keyboard`, `hid-magicmouse` | Keyboard, media keys, Caps state synchronization and sleep quiescing; the cover MCU's touchpad switch is turned on at each control session; a separate HID child delivers five absolute slots and mechanical clicks in MT2 USB format through AppleMultitouchTrackpadHIDEventDriver and AppleMultitouchDevice to WindowServer for gesture recognition | `drivers/board/erhai/keyboard/` |
+| Touchscreen | macOS: `IOHIDDevice`; Linux: `nt36532` | Controller initialization, firmware communication, native multi-touch HID input and the automatic `erhai-osk` on-screen keyboard | `drivers/board/piano/touch/`, `userland/osk/` |
+| Active pen | macOS: `IOHIDDevice`; Linux: `nt36532` | HID pen input, pressure, tilt and scan controls | `drivers/board/piano/touch/`, `userland/stylus/` |
+| Keyboard cover | Nanosic WN8030 | I2C6, MCU firmware and trackpad HID | `drivers/board/piano/keyboard/` |
 | Wi‑Fi | macOS: CoreWLAN; Linux: `ath12k` | Sm8750Wifi, WCN7860 firmware, supplicant, desktop toggle and CoreWLAN join program; 5 GHz WPA2, association through the system interface, DHCP, DNS and HTTPS access | `drivers/soc/wifi/`, `userland/wifi-services/` |
 | Bluetooth | macOS: `IOBluetooth`; Linux: `hci_qca` | WCN7860 firmware loaded from the stock `bluetooth_a` partition, connected through an in-kernel POSIX H4 UART compatibility shim to stock `BlueTool` and `bluetoothd` (Classic and BLE discovery, pairing and A2DP audio transport) | `drivers/soc/bluetooth/`, `userland/bt-probe/` |
-| Sound | macOS: CoreAudio; Linux: `qdsp6`, `aw88261`, `wcd939x` | Native system audio output, six AW88261 amplifiers; ADSP firmware loaded read-only from the stock `modem_a` partition; WCD9390 dual microphones with 48 kHz stereo recording | `drivers/soc/adsp/`, `drivers/soc/audio/`, `drivers/soc/audio-output/`, `drivers/soc/audio-input/` |
-| Battery and charging | macOS: `IOPMPowerSource`; Linux: `qcom_battmgr`, `sc8547a` | System battery level, external power connection and net charging/discharging state; a charging path chosen by source: the stock SUPERVOOC charger and PPS charge directly through the two SC8547A charge pumps, standard PD and QC at a fixed 9 V, back to 5 V with a backoff when a path fails; cell supervision: full and recharge detection, charge voltage and current by temperature, over-voltage stop; the system stays awake while it charges | `drivers/soc/power/`, `drivers/soc/adsp/` |
-| Backlight | Linux: `ktz8866` | System brightness control, synchronized dual backlights (two KTZ8868) and display off/on | `drivers/board/erhai/backlight/` |
+| Audio | CoreAudio, ADSP | Four FS19xx amplifiers and VA DMIC capture path | `drivers/board/piano/audio/`, `drivers/soc/audio/` |
+| Battery and charging | BQ27Z561, SC8541 | Battery and charge pump telemetry | `drivers/soc/power/` |
+| Backlight | Linux: `ktz8866` | System brightness control, synchronized dual backlights (two KTZ8866) and display off/on | `drivers/board/piano/backlight/` |
 | Sensors (auto-brightness and auto-rotation) | macOS: `IOHIDEventService` | Ambient-light sensor exposed as a native HID event service to CoreBrightness for automatic brightness; accelerometer-driven four-edge screen rotation with synchronized touch coordinate mapping | `drivers/soc/sensors/`, `drivers/soc/adsp/` |
-| Sleep and wake | macOS: `IOPMrootDomain`; Linux: `pm8941-pwrkey` | `s2idle` deep sleep (core power domain off) with power-key wake, hall-lid screen-off and automatic Wi‑Fi rejoin; wakes scheduled by the system do not fire yet | `kernel/`, `drivers/board/erhai/input/`, `drivers/soc/power/` |
+| Sleep and wake | macOS: `IOPMrootDomain`; Linux: `pm8941-pwrkey` | `s2idle` deep sleep (core power domain off) with power-key wake, hall-lid screen-off and automatic Wi‑Fi rejoin; wakes scheduled by the system do not fire yet | `kernel/`, `drivers/board/piano/input/`, `drivers/soc/power/` |
 | USB-C | macOS: `IOUSBHostFamily`; Linux: `ucsi_glink`, `dwc3` | Type-C UCSI role notifications and xHCI host controller loan/return switching; CDC-NCM networking and kernel logs are on by default, while the USB root shell, input injection and `erhai-bt-probe` require `--development`, see [Security](../SECURITY.en.md) | `drivers/soc/usb/`, `drivers/soc/power/`, `userland/usb-shell/` |
-| Video codecs | macOS: VideoToolbox; Linux: `qcom/iris` | Iris VPU 3.5 driver attached to VideoToolbox by default: hardware decode for H.264, HEVC (8/10-bit), VP9 and AV1 plus hardware encode for H.264 and HEVC (8/10-bit); Chrome 158 or earlier decodes in software; `sm8750-video-vt=0` returns to software decoding throughout | `drivers/soc/video/` |
+| Video | Iris | The current KC omits hardware codec modules. | `drivers/soc/video/` |
 | External displays | Linux: `drm/msm/dp`, `phy-qcom-qmp-combo` | USB-C port state is available; actual DP link training and external scanout remain unimplemented | `drivers/soc/dp/` |
-| Cameras | macOS: CoreMediaIO, AVFoundation; Linux: `qcom/camss`, `sc1300cs`, `sc820cs` | The front camera is registered as a system camera through a CoreMediaIO extension (`ErhaiCameraExtension`) that any app can use, at 30 fps with 50/60 Hz anti-banding; fixed-focus front/rear PNG capture through `ErhaiCamera.app` / `erhai-camera`; the rear camera is not in the system and there is no autofocus | `drivers/soc/camera/`, `userland/camera/`, `userland/camera-extension/` |
-| Torch | Linux: `leds-qcom-flash` | First rear LED pair lit steady at its rated 500 mA (second LED pair is open on this board), derated by the module temperature at turn-on; controlled with `erhai-torch` | `drivers/soc/torch/`, `userland/torch/` |
+| Cameras and flash | Shared code | Pending board integration | `drivers/soc/camera/`, `drivers/soc/torch/` |
+| NPU | Hexagon | No inference driver yet | See the [KC list](../boards/piano/kc-modules.txt) |
 
 ## Where the names come from
 
-The OnePlus Pad 2 Pro's codename is `erhai`: SM8750 / Adreno 830 SoC-common drivers use the `Sm8750` / `sm8750-` (or `Adreno830`) prefix, while board modules, firmware loaders and userland utilities specific to this tablet use `Erhai` / `erhai-` (or `Ufs*`).
-
-Earlier versions drew on the Xiaomi Pad 8 Pro port [UniXNU-xiaomipad8pro](https://github.com/lenzhang/UniXNU-xiaomipad8pro) (codename `piano`, also SM8750). With all drivers now maintained directly in-tree, every kext, boot argument, sysctl, USB debug string and Metal cache path has converged on `Sm8750*`/`Erhai*` and legacy `Piano*` identifiers have been retired; upstream provenance and licences are recorded in [NOTICE](../NOTICE).
-
-### Layered naming standard
-
-- **SoC-common code**: all SM8750 / Adreno 830 directories, classes, bundles, sysctls and boot arguments use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`, `sm8750-*`).
-- **Board modules, firmware loaders and userland**: all OnePlus Pad 2 Pro board drivers, firmware loaders and CLI/GUI tools use `Erhai*` / `erhai-*` / `Ufs*`.
-- **Stock macOS interfaces**: IOKit personalities, service properties and system class names matched by stock macOS components (such as `AppleSmartBattery`) stay unchanged.
-- **No legacy prefixes**: zero `Piano*` / `piano-*` code identifiers are permitted in in-tree source files, kernel patches, boot arguments or build scripts.
+The Xiaomi Pad 8 Pro board name is `piano`. New board modules use `Piano`, and shared drivers use `Sm8750`. Some kernel classes, services, boot arguments and mount points retain upstream `Erhai` identifiers. Changes must account for kernel patches, userland and existing installations.

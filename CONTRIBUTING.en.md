@@ -25,7 +25,7 @@ The rules govern what we merge, not your tools or method. Where judgement is nee
 
 Most rework on past pull requests came from code written before its reference was found. Do three things first and record the results in your plan.
 
-1. **Find the reference.** For hardware behaviour, read the driver and device tree in [linux-sm8750](https://github.com/yzddmr6/linux-sm8750) at its latest release and note the file and line of every register, bit, sequence, timeout and limit you will use; the [subsystem table](docs/ARCHITECTURE.en.md#how-each-subsystem-is-implemented) names the driver for each subsystem. For macOS behaviour, establish what the stock component does on a real Mac of the model this tablet presents (`boards/erhai/board.toml`) — the keys it reads, the service it waits for, the call it makes — from the binary, Apple's open-source releases or a real Mac's IORegistry. Record the reference before writing code; sources looked up afterwards to justify a comment are where wrong citations come from.
+1. **Find the reference.** For hardware behaviour, read the driver and device tree in [linux-sm8750](https://github.com/yzddmr6/linux-sm8750) at its latest release and note the file and line of every register, bit, sequence, timeout and limit you will use; the [subsystem table](docs/ARCHITECTURE.en.md#how-each-subsystem-is-implemented) names the driver for each subsystem. For macOS behaviour, establish what the stock component does on a real Mac of the model this tablet presents (`boards/piano/board.toml`) — the keys it reads, the service it waits for, the call it makes — from the binary, Apple's open-source releases or a real Mac's IORegistry. Record the reference before writing code; sources looked up afterwards to justify a comment are where wrong citations come from.
 2. **Check for overlap.** Search open pull requests, including drafts (maintainers publish their work in progress as draft pull requests), open issues and the roadmap in the README. If someone is already on it, build on that work or comment there.
 3. **Find what this repository already has.** Search for the register names, addresses, property keys and helpers involved, and read the owning module ([Architecture](docs/ARCHITECTURE.en.md#repository-layout-and-where-changes-go)), `drivers/common/` and `boards/<board>/board.toml`. Extend existing code and follow the precedent of earlier changes of the same kind.
 
@@ -80,8 +80,7 @@ Testing on a device is yours to do. Nothing in this repository's documentation a
 - Names that stock macOS components match or look up are macOS's interface and stay as macOS expects them: IOKit personalities, services a user-space component finds by class or property, and class names the system expects (such as `AppleSmartBattery`). This rule binds only such names.
 - This project's own `Sm8750*` / `Erhai*` classes, service names and `sm8750-*` / `erhai-*` boot-args are not a stable interface during preview; changes may rename them and note it in the release notes.
 - All **new** SM8750 / Adreno 830 SoC-common directories, classes, and headers must use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`).
-- All **new** OnePlus Pad 2 Pro board modules and user-facing tools must use `Erhai*` / `erhai-*`.
-- Zero legacy `Piano*` or `piano-*` identifiers are allowed in in-tree source files, kernel patches, boot arguments or build scripts.
+- All **new** Xiaomi Pad 8 Pro board modules and user-facing tools should use `Piano*` / `piano-*`.
 
 ### Hard rules
 
