@@ -446,10 +446,9 @@ class Keys {
 
 // ----------------------------------------------------------------------------------------------- the multitouch route
 // The cover trackpad's Apple-multitouch publication (piano-keyboard-mt=1, the default; =0 the byte-identical plain wheel
-// + Control+arrow fallback): what the counted contacts become on MtHid.h's trackpad device (PianoKeyboard.cpp publishes
-// it with an Apple identity at our location 0x504b4d00 'PKM' and the 94 x 42 mm surface answers, and PianoKeyboard.json's
-// codeless "PianoCoverMultitouch" personality lets AppleMultitouchDriver's plug-in take it), so momentum scrolling,
-// pinch, rotate, secondary click and three-finger swipes are native. The split mirrors the RAM-proven TouchMt.h:
+// + Control+arrow fallback). The virtual USB child uses the removable TopCase 613
+// profile. Ordinary scrolling remains available until the host reads the surface
+// or enables the stream. A native client can interpret the following contacts:
 //   - only counted contacts (Wn8030Piano.h Pointer: palms, the resting thumb and a typing-ignored touch are out before
 //     this sees them, so the 250 ms disable-while-typing guard gates the MT frames too - the plugin does no
 //     disable-while-typing for an external trackpad);

@@ -61,10 +61,12 @@ def main():
         copyrights = json.loads(copyrights_path.read_text())
         identity_mod = runpy.run_path(str(REPO / 'tools/project_identity.py'))
 
-        def prelink_hook(entries):
+    def prelink_hook(entries):
+        if copyrights_path is not None:
             identity_mod['kext_entries'](entries, copyrights)
+        collection_mod['add_cover_trackpad'](entries)
 
-        module.PRELINK_INFO_HOOK = prelink_hook
+    module.PRELINK_INFO_HOOK = prelink_hook
 
     natives = {}
     orig_link = module.kc_native.link

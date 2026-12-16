@@ -30,7 +30,7 @@ MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
 MT_RULE = 'Magic Trackpad USB macOS Event Driver - TopCase - 613'
 KEYBOARD = 'org.erhai.driver.ErhaiKeyboard'
 COVER_RULE = 'PianoCoverMultitouch'
-COVER_DRIVER = 'com.apple.driver.AppleMultitouchDriver'
+MULTITOUCH = 'com.apple.driver.AppleMultitouchDriver'
 
 SANDBOX = 'com.apple.security.sandbox'
 SANDBOX_SYSCTLBYNAME = '_k27_sandbox_sysctlbyname'
@@ -75,35 +75,55 @@ def extra_rebinds(path, fileset_kc):
     return [(sandbox_sysctlbyname_slot(kc), SANDBOX_SYSCTLBYNAME)]
 
 
+def add_cover_trackpad(bundles):
+    """Keep the donor's parser and preferences, scoping mechanical clicks to the removable cover."""
+    by_id = {b['CFBundleIdentifier']: b for b in bundles}
+    if KEYBOARD not in by_id:
+        return
+    rules = by_id[TOPCASE]['IOKitPersonalities']
+    stock = rules[MT_RULE]
+    rules[COVER_RULE] = dict(stock, IOParentMatch={'IOProviderClass': 'PianoKeyboardMT'},
+                             IOProbeScore=stock.get('IOProbeScore', 0) + 1,
+                             DefaultMultitouchProperties=dict(stock['DefaultMultitouchProperties'],
+                                                              ForceSupported=False, ActuationSupported=False))
+
+
 def check_trackpad(bundles, executables, expected):
     by_id = {b['CFBundleIdentifier']: b for b in bundles}
-    stock = by_id[TOPCASE]['IOKitPersonalities'][MT_RULE]
+    rules = by_id[TOPCASE]['IOKitPersonalities']
+    stock = rules[MT_RULE]
     pointer = {'DeviceUsage': 2, 'DeviceUsagePage': 1}
-    if (stock['CFBundleIdentifier'] != MT_DRIVER or MT_DRIVER not in executables
-            or stock['IOClass'] != 'AppleMultitouchTrackpadHIDEventDriver'
-            or stock['IOProviderClass'] != 'IOHIDInterface' or stock['VendorID'] != 0x05ac
-            or stock.get('Transport', 'USB') != 'USB' or 613 not in stock['ProductIDArray']
-            or pointer not in stock['DeviceUsagePairs']):
-        raise ValueError(f'Invalid trackpad binding: {MT_RULE}')
-    defaults = stock['DefaultMultitouchProperties']
-    if ('IOParentMatch' in stock or defaults.get('ForceSupported') is not True
-            or defaults.get('ActuationSupported') is not True):
-        raise ValueError('Modified stock 613 trackpad capabilities')
-    if KEYBOARD not in expected:
-        return
+    if KEYBOARD in expected:
+        if (KEYBOARD not in by_id or KEYBOARD not in executables or MULTITOUCH not in executables
+                or COVER_RULE in by_id[KEYBOARD].get('IOKitPersonalities', {})):
+            raise ValueError(f'Invalid trackpad provider: {COVER_RULE}')
+    elif COVER_RULE in rules:
+        raise ValueError(f'Unexpected trackpad binding: {COVER_RULE}')
 
-    # PianoKeyboardMT in PianoKeyboard.cpp uses MtHid.h's IDs and Wn8030Piano.h's cover location.
-    cover = by_id.get(KEYBOARD, {}).get('IOKitPersonalities', {}).get(COVER_RULE, {})
-    if (cover.get('CFBundleIdentifier') != COVER_DRIVER or COVER_DRIVER not in executables
-            or cover.get('IOClass') != 'AppleMultitouchHIDEventDriverV2'
-            or cover.get('IOProviderClass') != 'IOHIDInterface' or cover.get('Transport', 'I2C') != 'I2C'
-            or cover.get('VendorID') != 0x05ac or cover.get('ProductID') != 0x0281
-            or cover.get('LocationID') != 0x504b4d00 or pointer not in cover.get('DeviceUsagePairs', [])):
-        raise ValueError(f'Invalid trackpad binding: {COVER_RULE}')
-    defaults = cover.get('DefaultMultitouchProperties', {})
-    if defaults.get('ForceSupported') is not False or defaults.get('ActuationSupported') is not False:
-        raise ValueError('Invalid cover-specific trackpad capabilities')
-    print(f'{COVER_RULE} backed by {COVER_DRIVER} fileset entry')
+    names = (MT_RULE, COVER_RULE) if KEYBOARD in expected else (MT_RULE,)
+    for name in names:
+        rule = rules.get(name, {})
+        if (rule.get('CFBundleIdentifier') != MT_DRIVER or MT_DRIVER not in executables
+                or rule.get('IOClass') != 'AppleMultitouchTrackpadHIDEventDriver'
+                or rule.get('IOProviderClass') != 'IOHIDInterface' or rule.get('VendorID') != 0x05ac
+                or rule.get('Transport', 'USB') != 'USB' or rule.get('ProductIDArray') != [613]
+                or pointer not in rule.get('DeviceUsagePairs', []) or rule.get('TrackpadEmbedded') is not False
+                or rule.get('BuildAMDWithMTInit') is not True):
+            raise ValueError(f'Invalid trackpad binding: {name}')
+        defaults = rule.get('DefaultMultitouchProperties', {})
+        force = name == MT_RULE
+        if (defaults.get('MT Built-In') is not False or defaults.get('SupportsGestureScrolling') is not True
+                or defaults.get('ForceSupported') is not force
+                or defaults.get('ActuationSupported') is not force):
+            raise ValueError(f'Invalid {"stock" if name == MT_RULE else "cover-specific"} trackpad capabilities')
+    if 'IOParentMatch' in stock:
+        raise ValueError('Modified stock 613 trackpad match')
+    if KEYBOARD in expected:
+        cover = rules[COVER_RULE]
+        if (cover.get('IOParentMatch') != {'IOProviderClass': 'PianoKeyboardMT'}
+                or cover.get('IOProbeScore', 0) <= stock.get('IOProbeScore', 0)):
+            raise ValueError(f'Invalid trackpad parent or score: {COVER_RULE}')
+        print(f'{COVER_RULE} backed by {MT_DRIVER} fileset entry')
 
 
 def readback(path, expected, codeless):

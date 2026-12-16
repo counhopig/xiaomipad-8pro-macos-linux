@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+from copy import deepcopy
 import json
 from pathlib import Path
 import runpy
@@ -15,13 +16,17 @@ class TrackpadBinding(unittest.TestCase):
             'IOClass': 'AppleMultitouchTrackpadHIDEventDriver',
             'IOProviderClass': 'IOHIDInterface', 'VendorID': 1452, 'ProductIDArray': [613],
             'DeviceUsagePairs': [{'DeviceUsage': 2, 'DeviceUsagePage': 1}],
-            'DefaultMultitouchProperties': {'ForceSupported': True, 'ActuationSupported': True},
+            'IOProbeScore': 100, 'TrackpadEmbedded': False, 'BuildAMDWithMTInit': True,
+            'DefaultMultitouchProperties': {'ForceSupported': True, 'ActuationSupported': True,
+                                            'MT Built-In': False, 'SupportsGestureScrolling': True},
         }
         self.rules = {collection['MT_RULE']: self.stock}
         self.bundles = [{'CFBundleIdentifier': collection['TOPCASE'], 'IOKitPersonalities': self.rules}]
         spec = json.loads((REPO / 'drivers/board/piano/keyboard/ErhaiKeyboard.json').read_text())
         self.bundles.append({'CFBundleIdentifier': spec['bundle'], 'IOKitPersonalities': spec['personalities']})
-        self.cover = spec['personalities']['PianoCoverMultitouch']
+        self.original = deepcopy(self.stock)
+        collection['add_cover_trackpad'](self.bundles)
+        self.cover = self.rules['PianoCoverMultitouch']
         self.expected = {spec['bundle']}
         self.executables = self.expected | {collection['MT_DRIVER'], 'com.apple.driver.AppleMultitouchDriver'}
 
@@ -30,6 +35,22 @@ class TrackpadBinding(unittest.TestCase):
 
     def test_donor_without_transport(self):
         self.check()
+        self.assertEqual(self.stock, self.original)
+        self.assertNotIn('PianoCoverMultitouch', self.bundles[-1]['IOKitPersonalities'])
+        self.assertGreater(self.cover['IOProbeScore'], self.stock['IOProbeScore'])
+        self.assertEqual(self.cover['IOParentMatch'], {'IOProviderClass': 'PianoKeyboardMT'})
+
+    def test_no_special_match_without_cover_driver(self):
+        del self.rules['PianoCoverMultitouch']
+        self.bundles.pop()
+        collection['add_cover_trackpad'](self.bundles)
+        self.assertEqual(self.rules, {collection['MT_RULE']: self.original})
+        collection['check_trackpad'](self.bundles, self.executables, set())
+
+    def test_missing_cover_rule(self):
+        del self.rules['PianoCoverMultitouch']
+        with self.assertRaisesRegex(ValueError, 'PianoCoverMultitouch'):
+            self.check()
 
     def test_stock_parent(self):
         self.stock['IOParentMatch'] = {'IOProviderClass': 'PianoKeyboardMT'}
@@ -46,7 +67,7 @@ class TrackpadBinding(unittest.TestCase):
 
     def test_transport(self):
         self.stock['Transport'] = 'USB'
-        self.cover['Transport'] = 'I2C'
+        self.cover['Transport'] = 'USB'
         self.check()
         for rule in (self.stock, self.cover):
             with self.subTest(driver=rule['IOClass']):
@@ -61,15 +82,21 @@ class TrackpadBinding(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'PianoCoverMultitouch'):
             self.check()
         self.expected.clear()
+        with self.assertRaisesRegex(ValueError, 'PianoCoverMultitouch'):
+            self.check()
+        del self.rules['PianoCoverMultitouch']
         self.check()
 
     def test_requires_cover_executable(self):
-        self.executables.remove('com.apple.driver.AppleMultitouchDriver')
-        with self.assertRaisesRegex(ValueError, 'PianoCoverMultitouch'):
-            self.check()
+        for driver in self.executables.copy():
+            with self.subTest(driver=driver), self.assertRaises(ValueError):
+                collection['check_trackpad'](self.bundles, self.executables - {driver}, self.expected)
 
     def test_cover_matching_and_capabilities(self):
-        for name, bad in [('LocationID', 0x50544d00), ('ProductID', 613), ('VendorID', 0),
+        for name, bad in [('IOParentMatch', {'IOProviderClass': 'IOHIDDevice'}), ('ProductIDArray', [641]),
+                          ('IOProbeScore', self.stock['IOProbeScore']), ('VendorID', 0),
+                          ('IOClass', 'AppleMultitouchHIDEventDriverV2'), ('TrackpadEmbedded', True),
+                          ('BuildAMDWithMTInit', False), ('CFBundleIdentifier', 'com.apple.driver.AppleMultitouchDriver'),
                           ('IOProviderClass', 'IOService'), ('DeviceUsagePairs', [])]:
             with self.subTest(name=name):
                 original = self.cover[name]
@@ -77,9 +104,11 @@ class TrackpadBinding(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'PianoCoverMultitouch'):
                     self.check()
                 self.cover[name] = original
-        for key in ('ForceSupported', 'ActuationSupported'):
-            with self.subTest(name=key):
-                self.cover['DefaultMultitouchProperties'][key] = True
+        defaults = self.cover['DefaultMultitouchProperties']
+        for key in ('ForceSupported', 'ActuationSupported', 'MT Built-In', 'SupportsGestureScrolling'):
+            with self.subTest(key=key):
+                defaults[key] = not defaults[key]
                 with self.assertRaisesRegex(ValueError, 'cover-specific'):
                     self.check()
-                self.cover['DefaultMultitouchProperties'][key] = False
+                defaults[key] = not defaults[key]
+        self.assertEqual(self.stock, self.original)

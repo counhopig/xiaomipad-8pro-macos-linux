@@ -611,12 +611,9 @@ IOReturn PianoKeyboardHID::setReport(IOMemoryDescriptor *report, IOHIDReportType
 }
 
 // ------------------------------------------------------------------------------------------------ the multitouch device
-// The cover trackpad as a trackpad of Apple's multitouch family (piano-keyboard-mt=1, Wn8030Piano.h CoverMt): MtHid.h's
-// descriptor, identity and feature answers, the surface 9400 x 4200 (the 94 x 42 mm pad in 0.01 mm) and OUR location ID
-// 'PKM' (the touchscreen's MT device, if ever published, is 'PTM'; no real Apple trackpad is ever taken - the
-// PianoCoverMultitouch personality in tooling/k27/kext/PianoKeyboard.json matches this location). AppleMultitouchDriver's
-// AppleMultitouchHIDEventDriverV2 takes it, builds an AppleMultitouchDevice from the answers, and the MultitouchHID
-// plug-in turns CoverMt's frames into gestures. Mirrors PianoTouch's PianoTouchMT (which the mt2 run proved in RAM).
+// The WN8030 remains on I2C6. Only its virtual multitouch child presents the USB
+// trackpad profile selected by the donor's TopCase 613 personality. The parent
+// match in collection.py scopes the mechanical switch to PianoKeyboardMT.
 class PianoKeyboardMT : public IOHIDDevice {
   OSDeclareDefaultStructors(PianoKeyboardMT)
 
@@ -625,13 +622,12 @@ public:
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
   IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
-  OSString *newTransportString() const override { return OSString::withCString("I2C"); }
-  OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
-  OSString *newProductString() const override { return OSString::withCString("Piano Keyboard Cover Multitouch"); }
+  OSString *newTransportString() const override { return OSString::withCString("USB"); }
+  OSString *newManufacturerString() const override { return OSString::withCString("Xiaomi"); }
+  OSString *newProductString() const override { return OSString::withCString("Xiaomi Pad 8 Pro Keyboard Trackpad"); }
   OSString *newSerialNumberString() const override { return OSString::withCString("PianoKeyboardMT"); }
   OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(wn8030::kMtVendorId, 32); }
   OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(wn8030::kMtProductId, 32); }
-  OSNumber *newVersionNumber() const override { return OSNumber::withNumber(wn8030::kMtVersion, 32); }
   OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kMtCoverLocationId, 32); }
   OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01, 32); }
   OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x02, 32); }
@@ -843,12 +839,8 @@ bool PianoKeyboard::start(IOService *provider)
        gArgs.resting ? "not counted while another finger is above it" : "counted (piano-keyboard-resting=0)");
   note("interrupt: piano-keyboard-irq=%u (%s); panel brightness keys %s (piano-backlight-keys)", gArgs.irq,
        gArgs.irq ? "gpio97 on the TLMM summary when it opens" : "polled", pianobacklight::keysEnabled() ? "on" : "off");
-  note("multitouch: piano-keyboard-mt=%u (%s): two or more counted fingers go to macOS's own multitouch stack "
-       "(AppleMultitouchDriver via the PianoCoverMultitouch personality, location %#x 'PKM', surface %u x %u): momentum "
-       "scrolling, pinch, rotate, secondary click and three-finger swipes native; one finger, taps and presses stay the "
-       "plain pointer%s", gArgs.mt, gArgs.mt ? "default on" : "0: the plain wheel + Control+arrow fallback",
-       kMtCoverLocationId, kMtCoverSurfaceWidth, kMtCoverSurfaceHeight,
-       gArgs.mt ? " (the wheel and Control+arrow are off while claimed)" : "");
+  note("multitouch: piano-keyboard-mt=%u, location %#x, surface %u x %u (0.01 mm), wheel until host negotiation",
+       gArgs.mt, kMtCoverLocationId, kMtCoverSurfaceWidth, kMtCoverSurfaceHeight);
   fGate.configure(gArgs.lidDrop != 0);
   setProperty("piano-cover-auth-effective", gArgs.auth, 32);
   fCover.configure(gArgs.blank != 0);
@@ -1362,13 +1354,13 @@ bool PianoKeyboard::publish()
   if (gArgs.mt) {
     PianoKeyboardMT *mt = OSTypeAlloc(PianoKeyboardMT);
     if (mt && mt->init(nullptr)) {
-      mt->setProperty(kIOHIDBuiltInKey, true);
+      mt->setProperty(kIOHIDBuiltInKey, kOSBooleanFalse);
       if (mt->attach(this) && mt->start(this)) {
         fMtHid = mt;
         fMtEpochMs = nowMs();
-        note("multitouch device published: vendor %#x product %#x version %#x, location %#x ('PKM'), %u-byte descriptor, "
-             "surface %u x %u (0.01 mm), registry ID %#llx: AppleMultitouchDriver takes it (no KC rebuild)",
-             wn8030::kMtVendorId, wn8030::kMtProductId, wn8030::kMtVersion, kMtCoverLocationId,
+        note("multitouch device published: vendor %#x product %#x, location %#x ('PKM'), %u-byte descriptor, "
+             "surface %u x %u (0.01 mm), registry ID %#llx",
+             wn8030::kMtVendorId, wn8030::kMtProductId, kMtCoverLocationId,
              wn8030::kMtDescriptor.length, kMtCoverSurface.width, kMtCoverSurface.height, mt->getRegistryEntryID());
       } else {
         mt->detach(this);
@@ -1377,7 +1369,7 @@ bool PianoKeyboard::publish()
     } else {
       OSSafeReleaseNULL(mt);
     }
-    if (!fMtHid) note("multitouch device: FAILED to publish: continuing with the plain pointer only");
+    if (!fMtHid) note("multitouch device: FAILED to publish: using the pointer and wheel");
   }
   if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
     fPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, eventServicePublished, this, nullptr);

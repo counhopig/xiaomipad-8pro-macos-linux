@@ -482,6 +482,7 @@ static void testSessionHandover()
 // Read the HID short items as the host sees them. Feature reports share the mouse collection.
 static void testCoverDescriptor()
 {
+  CHECK(wn8030::kMtVendorId == 0x05ac && wn8030::kMtProductId == 613);   // pinned USB TopCase profile
   unsigned id = 0, width = 0, count = 0, depth = 0, collections = 0, feature[256] = {}, input[256] = {};
   unsigned page = 0, usage = 0;
   for (unsigned at = 0; at < wn8030::kMtDescriptor.length;) {

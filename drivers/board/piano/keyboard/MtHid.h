@@ -15,7 +15,7 @@
 
 namespace wn8030 {
 
-constexpr uint32_t kMtVendorId = 0x05ac, kMtProductId = 0x0281, kMtVersion = 0x0804;
+constexpr uint32_t kMtVendorId = 0x05ac, kMtProductId = 613;
 constexpr int32_t kMtMinX = -4067, kMtMaxX = 4067, kMtMinY = -2603, kMtMaxY = 2603;
 constexpr unsigned kMtHeaderBytes = 12, kMtFingerBytes = 9, kMtMaxFingers = 10;
 constexpr unsigned kMtMaxReport = kMtHeaderBytes + kMtFingerBytes * kMtMaxFingers;
