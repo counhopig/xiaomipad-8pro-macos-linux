@@ -472,7 +472,7 @@ constexpr unsigned kMtFrameFingers = 2 * kFingers;   // a transition frame: kFin
                                                      // (MtHid.h's mtFrame takes up to 10 fingers a frame)
 
 struct CoverMtFrame {
-  pianotouch::MtFinger f[kMtFrameFingers] = {};
+  wn8030::MtFinger f[kMtFrameFingers] = {};
   unsigned n = 0;
   uint8_t button = 0;   // the header's left-press bit (mtFrame carries bit 0 only)
   uint32_t dtMs = 0;    // after the frame that triggered it (the end sequence's later frames)
@@ -483,16 +483,19 @@ struct CoverMtOut {
   unsigned frameCount = 0;
 };
 
-inline int32_t mtCoverX(int32_t x)
+constexpr int32_t mtCoverX(int32_t x)
 {
-  const int64_t v = (int64_t(x) - int64_t(kTouchXMax) / 2) * (pianotouch::kMtMaxX - pianotouch::kMtMinX) / int64_t(kTouchXMax);
-  return v < pianotouch::kMtMinX ? pianotouch::kMtMinX : v > pianotouch::kMtMaxX ? pianotouch::kMtMaxX : int32_t(v);
+  const int64_t v = (int64_t(x) - int64_t(kTouchXMax) / 2) * (wn8030::kMtMaxX - wn8030::kMtMinX) / int64_t(kTouchXMax);
+  return v < wn8030::kMtMinX ? wn8030::kMtMinX : v > wn8030::kMtMaxX ? wn8030::kMtMaxX : int32_t(v);
 }
-inline int32_t mtCoverY(int32_t y)   // the pad's y points down, the MT surface's up
+constexpr int32_t mtCoverY(int32_t y)   // the pad's y points down, the MT surface's up
 {
-  const int64_t v = (int64_t(kTouchYMax) / 2 - int64_t(y)) * (pianotouch::kMtMaxY - pianotouch::kMtMinY) / int64_t(kTouchYMax);
-  return v < pianotouch::kMtMinY ? pianotouch::kMtMinY : v > pianotouch::kMtMaxY ? pianotouch::kMtMaxY : int32_t(v);
+  const int64_t v = (int64_t(kTouchYMax) / 2 - int64_t(y)) * (wn8030::kMtMaxY - wn8030::kMtMinY) / int64_t(kTouchYMax);
+  return v < wn8030::kMtMinY ? wn8030::kMtMinY : v > wn8030::kMtMaxY ? wn8030::kMtMaxY : int32_t(v);
 }
+
+constexpr wn8030::MtSurface kMtCoverSurface{kMtCoverSurfaceWidth, kMtCoverSurfaceHeight,
+                                    mtCoverX(0), mtCoverY(kTouchYMax), mtCoverX(kTouchXMax), mtCoverY(0)};
 
 // One multitouch tracker (Pointer owns one, gated by PointerConfig::mt). Integer only, no allocation, no I/O:
 // tests/cover_mt_host.cpp runs it with the frame encoding on the host.
@@ -525,7 +528,7 @@ class CoverMt {
       o->claimed = true;
       return;
     case Mode::multi: {
-      pianotouch::MtFinger before[kFingers];
+      wn8030::MtFinger before[kFingers];
       const unsigned beforeN = count_;
       for (unsigned i = 0; i < count_; ++i) before[i] = tracked_[i];
       refresh(ids, xs, ys, fingers);
@@ -565,8 +568,8 @@ class CoverMt {
       CoverMtFrame &fr = o->frames[at++];
       fr.button = 1;
       for (unsigned i = 0; i < pendingN_; ++i) {
-        pianotouch::MtFinger f = pending_[i];
-        f.state = pianotouch::kMtStateTouching;
+        wn8030::MtFinger f = pending_[i];
+        f.state = wn8030::kMtStateTouching;
         fr.f[fr.n++] = f;
       }
       ++framesSent_;
@@ -575,7 +578,7 @@ class CoverMt {
     if (at < kCoverMtFrames) {
       CoverMtFrame &fr = o->frames[at++];
       for (unsigned i = 0; i < pendingN_; ++i) {
-        pianotouch::MtFinger f = pending_[i];
+        wn8030::MtFinger f = pending_[i];
         lifted(f);
         fr.f[fr.n++] = f;
       }
@@ -585,10 +588,10 @@ class CoverMt {
       CoverMtFrame &fr = o->frames[at++];
       fr.dtMs = 10;
       for (unsigned i = 0; i < pendingN_; ++i) {
-        pianotouch::MtFinger f = pending_[i];
+        wn8030::MtFinger f = pending_[i];
         lifted(f);
-        f.state = pianotouch::kMtStateGone;
-        f.type = pianotouch::kMtTypeUndefined;
+        f.state = wn8030::kMtStateGone;
+        f.type = wn8030::kMtTypeUndefined;
         fr.f[fr.n++] = f;
       }
       ++framesSent_;
@@ -606,7 +609,7 @@ class CoverMt {
   {
     o->claimed = false;
     o->frameCount = 0;
-    const pianotouch::MtFinger *set = mode_ == Mode::pending ? pending_ : tracked_;
+    const wn8030::MtFinger *set = mode_ == Mode::pending ? pending_ : tracked_;
     const unsigned n = mode_ == Mode::pending ? pendingN_ : count_;
     const bool had = mode_ == Mode::multi || mode_ == Mode::pending;
     mode_ = Mode::idle;
@@ -616,7 +619,7 @@ class CoverMt {
     {
       CoverMtFrame &fr = o->frames[at++];
       for (unsigned i = 0; i < n; ++i) {
-        pianotouch::MtFinger f = set[i];
+        wn8030::MtFinger f = set[i];
         lifted(f);
         fr.f[fr.n++] = f;
       }
@@ -625,10 +628,10 @@ class CoverMt {
       CoverMtFrame &fr = o->frames[at++];
       fr.dtMs = 10;
       for (unsigned i = 0; i < n; ++i) {
-        pianotouch::MtFinger f = set[i];
+        wn8030::MtFinger f = set[i];
         lifted(f);
-        f.state = pianotouch::kMtStateGone;
-        f.type = pianotouch::kMtTypeUndefined;
+        f.state = wn8030::kMtStateGone;
+        f.type = wn8030::kMtTypeUndefined;
         fr.f[fr.n++] = f;
       }
     }
@@ -640,9 +643,9 @@ class CoverMt {
  private:
   enum class Mode : uint8_t { idle, multi, pending, inert };
 
-  static void lifted(pianotouch::MtFinger &f)
+  static void lifted(wn8030::MtFinger &f)
   {
-    f.state = pianotouch::kMtStateLift;
+    f.state = wn8030::kMtStateLift;
     f.major = f.minor = f.size = f.pressure = 0;
   }
   // This frame's counted contacts against the tracked ones: the missing ones kept (their last state, for emit's lift,
@@ -658,7 +661,7 @@ class CoverMt {
       if (!present) lifted_[liftedN_++] = tracked_[i];
       missing[i] = !present;
     }
-    pianotouch::MtFinger next[kFingers];
+    wn8030::MtFinger next[kFingers];
     uint8_t nextIds[kFingers] = {};
     unsigned nn = 0;
     for (unsigned j = 0; j < fingers && nn < kFingers; ++j) {
@@ -667,7 +670,7 @@ class CoverMt {
         if (!missing[i] && trackedIds_[i] == ids[j]) { at = int(i); break; }
       if (at >= 0) {
         next[nn] = tracked_[at];
-        next[nn].state = pianotouch::kMtStateTouching;
+        next[nn].state = wn8030::kMtStateTouching;
       } else {
         next[nn] = newFinger(next, nn);
       }
@@ -682,29 +685,29 @@ class CoverMt {
       tracked_[i] = next[i];
     }
   }
-  pianotouch::MtFinger newFinger(const pianotouch::MtFinger *sent, unsigned sentN) const
+  wn8030::MtFinger newFinger(const wn8030::MtFinger *sent, unsigned sentN) const
   {
-    pianotouch::MtFinger f = {};
+    wn8030::MtFinger f = {};
     for (uint8_t s = 1; s <= 15; ++s) {
       bool used = false;
       for (unsigned i = 0; i < count_; ++i) used = used || tracked_[i].id == s;
       for (unsigned i = 0; i < sentN; ++i) used = used || sent[i].id == s;
       if (!used) { f.id = s; break; }
     }
-    static const uint8_t kTypes[5] = {pianotouch::kMtTypeIndex, pianotouch::kMtTypeMiddle, pianotouch::kMtTypeRing,
-                                      pianotouch::kMtTypeLittle, pianotouch::kMtTypeThumb};
-    f.type = pianotouch::kMtTypeUndefined;
+    static const uint8_t kTypes[5] = {wn8030::kMtTypeIndex, wn8030::kMtTypeMiddle, wn8030::kMtTypeRing,
+                                      wn8030::kMtTypeLittle, wn8030::kMtTypeThumb};
+    f.type = wn8030::kMtTypeUndefined;
     for (uint8_t t : kTypes) {
       bool used = false;
       for (unsigned i = 0; i < count_; ++i) used = used || tracked_[i].type == t;
       for (unsigned i = 0; i < sentN; ++i) used = used || sent[i].type == t;
       if (!used) { f.type = t; break; }
     }
-    f.state = pianotouch::kMtStateStart;
-    f.major = pianotouch::kMtMajor;
-    f.minor = pianotouch::kMtMinor;
-    f.size = pianotouch::kMtSize;
-    f.pressure = pianotouch::kMtPressure;
+    f.state = wn8030::kMtStateStart;
+    f.major = wn8030::kMtMajor;
+    f.minor = wn8030::kMtMinor;
+    f.size = wn8030::kMtSize;
+    f.pressure = wn8030::kMtPressure;
     return f;
   }
   // One frame: the tracked ones missing from this frame's list lifted first, then the tracked ones (start or touching).
@@ -716,7 +719,7 @@ class CoverMt {
     CoverMtFrame &fr = o->frames[o->frameCount++];
     fr.button = press ? 1 : 0;
     for (unsigned i = 0; i < liftedN_ && fr.n < kMtFrameFingers; ++i) {
-      pianotouch::MtFinger f = lifted_[i];
+      wn8030::MtFinger f = lifted_[i];
       lifted(f);
       fr.f[fr.n++] = f;
     }
@@ -726,7 +729,7 @@ class CoverMt {
 
   Mode mode_ = Mode::idle;
   uint8_t trackedIds_[kFingers] = {};
-  pianotouch::MtFinger tracked_[kFingers] = {}, pending_[kFingers] = {}, lifted_[kFingers] = {};
+  wn8030::MtFinger tracked_[kFingers] = {}, pending_[kFingers] = {}, lifted_[kFingers] = {};
   unsigned count_ = 0, pendingN_ = 0, liftedN_ = 0;
   unsigned gestures_ = 0, framesSent_ = 0;
 };

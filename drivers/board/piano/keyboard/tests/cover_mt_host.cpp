@@ -7,7 +7,7 @@
 // release sequence, and the device's feature answers (the 9400 x 4200 surface) with the frame encoding.
 #include "CoverFixture.h"
 
-static const pianotouch::MtFinger &finger(const CoverMtFrame &frame, unsigned i)
+static const wn8030::MtFinger &finger(const CoverMtFrame &frame, unsigned i)
 {
   CHECK(i < frame.n);
   return frame.f[i];
@@ -22,19 +22,19 @@ static void expectEndSequence(const CoverMtOut &o, unsigned expectFrames, unsign
   if (liftIndex > 0) {
     const CoverMtFrame &pulse = o.frames[liftIndex - 1];
     CHECK(pulse.dtMs == 0 && pulse.button == 1 && pulse.n >= 1);
-    for (unsigned i = 0; i < pulse.n; ++i) CHECK(finger(pulse, i).state == pianotouch::kMtStateTouching);
+    for (unsigned i = 0; i < pulse.n; ++i) CHECK(finger(pulse, i).state == wn8030::kMtStateTouching);
   }
   const CoverMtFrame &lift = o.frames[liftIndex];
   CHECK(lift.dtMs == 0 && lift.button == 0 && lift.n >= 1);   // the pulse releases on the lift frame
   for (unsigned i = 0; i < lift.n; ++i) {
-    CHECK(finger(lift, i).state == pianotouch::kMtStateLift);
+    CHECK(finger(lift, i).state == wn8030::kMtStateLift);
     CHECK(finger(lift, i).major == 0 && finger(lift, i).pressure == 0);
   }
   const CoverMtFrame &gone = o.frames[liftIndex + 1];
   CHECK(gone.dtMs == 10 && gone.button == 0 && gone.n == lift.n);
   for (unsigned i = 0; i < gone.n; ++i) {
-    CHECK(finger(gone, i).state == pianotouch::kMtStateGone);
-    CHECK(finger(gone, i).type == pianotouch::kMtTypeUndefined);
+    CHECK(finger(gone, i).state == wn8030::kMtStateGone);
+    CHECK(finger(gone, i).type == wn8030::kMtTypeUndefined);
   }
   const CoverMtFrame &empty = o.frames[liftIndex + 2];
   CHECK(empty.dtMs == 20 && empty.n == 0);
@@ -91,9 +91,9 @@ static void testLegacyFallbackByteIdentical()
 // start/touching lifecycle, and the plain wheel gone while claimed. The end sequence when the fingers lift.
 static void testMtScrollCoordinatesYFlip()
 {
-  CHECK(mtCoverX(0) == -4065 && mtCoverX(kTouchXMax) == pianotouch::kMtMaxX);   // clamped at the far edge
+  CHECK(mtCoverX(0) == -4065 && mtCoverX(kTouchXMax) == wn8030::kMtMaxX);   // clamped at the far edge
   CHECK(mtCoverX(1600) == 2);
-  CHECK(mtCoverY(0) == 2601 && mtCoverY(1067) == 0 && mtCoverY(kTouchYMax) == pianotouch::kMtMinY);   // y up: flipped
+  CHECK(mtCoverY(0) == 2601 && mtCoverY(1067) == 0 && mtCoverY(kTouchYMax) == wn8030::kMtMinY);   // y up: flipped
   CHECK(mtCoverY(800) == 651);
 
   CoverFixture cover({.mt = true});
@@ -105,17 +105,17 @@ static void testMtScrollCoordinatesYFlip()
   CHECK(cover.mt.size() == 1 && cover.mt.back().claimed && cover.mt.back().frameCount == 1);
   const CoverMtFrame &start = cover.mt.back().frames[0];
   CHECK(start.dtMs == 0 && start.button == 0 && start.n == 2);
-  CHECK(finger(start, 0).id == 1 && finger(start, 0).type == pianotouch::kMtTypeIndex);
-  CHECK(finger(start, 0).state == pianotouch::kMtStateStart);
+  CHECK(finger(start, 0).id == 1 && finger(start, 0).type == wn8030::kMtTypeIndex);
+  CHECK(finger(start, 0).state == wn8030::kMtStateStart);
   CHECK(finger(start, 0).x == 2 && finger(start, 0).y == 0);
-  CHECK(finger(start, 1).id == 2 && finger(start, 1).type == pianotouch::kMtTypeMiddle);
+  CHECK(finger(start, 1).id == 2 && finger(start, 1).type == wn8030::kMtTypeMiddle);
   CHECK(finger(start, 1).x == 2 && finger(start, 1).y == 2601);   // the pad's top is the surface's top: y flipped
-  CHECK(finger(start, 0).major == pianotouch::kMtMajor && finger(start, 0).pressure == pianotouch::kMtPressure);
+  CHECK(finger(start, 0).major == wn8030::kMtMajor && finger(start, 0).pressure == wn8030::kMtPressure);
 
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1067}, {2, 1600, 0}})}), 250));
   const CoverMtFrame &touching = cover.mt.back().frames[0];
-  CHECK(touching.n == 2 && finger(touching, 0).state == pianotouch::kMtStateTouching);
-  CHECK(finger(touching, 1).state == pianotouch::kMtStateTouching);
+  CHECK(touching.n == 2 && finger(touching, 0).state == wn8030::kMtStateTouching);
+  CHECK(finger(touching, 1).state == wn8030::kMtStateTouching);
 
   // Finger 2 down the pad (y 1700 -> -1543; the pad's bottom fifth is the resting thumb's, so not the clamped edge):
   // a scroll the plain wheel must not mirror.
@@ -309,22 +309,22 @@ static void testMtReplacementCarriesLiftAndStart()
   CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
   const CoverMtFrame &start = cover.mt.back().frames[0];
   CHECK(start.n == 3);
-  for (unsigned i = 0; i < 3; ++i) CHECK(finger(start, i).id == i + 1 && finger(start, i).state == pianotouch::kMtStateStart);
+  for (unsigned i = 0; i < 3; ++i) CHECK(finger(start, i).id == i + 1 && finger(start, i).state == wn8030::kMtStateStart);
 
   CHECK(cover.i2cRead(packet({contacts(0, 3, {{1, 1000, 800}, {2, 1600, 800}, {4, 2200, 800}})}), 200));   // 3 out, 4 in, one frame
   CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
   const CoverMtFrame &swap = cover.mt.back().frames[0];
   CHECK(swap.n == 4);   // the lift and the start both fit the frame
-  CHECK(finger(swap, 0).id == 3 && finger(swap, 0).state == pianotouch::kMtStateLift);
-  CHECK(finger(swap, 1).id == 1 && finger(swap, 1).state == pianotouch::kMtStateTouching);
-  CHECK(finger(swap, 2).id == 2 && finger(swap, 2).state == pianotouch::kMtStateTouching);
-  CHECK(finger(swap, 3).id == 4 && finger(swap, 3).state == pianotouch::kMtStateStart);
-  CHECK(finger(swap, 3).x == mtCoverX(2200) && finger(swap, 3).type == pianotouch::kMtTypeLittle);
+  CHECK(finger(swap, 0).id == 3 && finger(swap, 0).state == wn8030::kMtStateLift);
+  CHECK(finger(swap, 1).id == 1 && finger(swap, 1).state == wn8030::kMtStateTouching);
+  CHECK(finger(swap, 2).id == 2 && finger(swap, 2).state == wn8030::kMtStateTouching);
+  CHECK(finger(swap, 3).id == 4 && finger(swap, 3).state == wn8030::kMtStateStart);
+  CHECK(finger(swap, 3).x == mtCoverX(2200) && finger(swap, 3).type == wn8030::kMtTypeLittle);
 
   CHECK(cover.i2cRead(packet({contacts(0, 3, {{1, 1000, 800}, {2, 1600, 800}, {4, 2200, 800}})}), 300));
   const CoverMtFrame &on = cover.mt.back().frames[0];   // the frame after: 4 touching, its start seen before this
   CHECK(on.n == 3);
-  CHECK(finger(on, 2).id == 4 && finger(on, 2).state == pianotouch::kMtStateTouching);
+  CHECK(finger(on, 2).id == 4 && finger(on, 2).state == wn8030::kMtStateTouching);
 
   CHECK(cover.i2cRead(packet({kLift}), 1000));
   expectEndSequence(cover.mt.back(), 3, 0);   // the three tracked fingers lift together at the end
@@ -333,43 +333,54 @@ static void testMtReplacementCarriesLiftAndStart()
 // The device's answers (the cover's 9400 x 4200 surface) and the frame encoding, as MtHid.h gives them.
 static void testMtFeatureAnswersAndFrameEncoding()
 {
-  const pianotouch::MtSurface surface{kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};
+  const wn8030::MtSurface surface = kMtCoverSurface;
   CHECK(surface.width == 9400 && surface.height == 4200);
-  CHECK(pianotouch::mtFeatureBytes(0xd9) == 17 && pianotouch::mtFeatureBytes(0xd3) == 13 && pianotouch::mtFeatureBytes(0xd0) == 16);
-  CHECK(pianotouch::mtFeatureBytes(0xdb) == 74 && pianotouch::mtFeatureBytes(0x01) == 5 && pianotouch::mtFeatureBytes(0x7f) == 5);
-  CHECK(pianotouch::mtFeatureBytes(0x44) == 0);   // not a feature this device answers
+  CHECK(wn8030::mtFeatureBytes(0xd9) == 17 && wn8030::mtFeatureBytes(0xd3) == 13 && wn8030::mtFeatureBytes(0xd0) == 16);
+  CHECK(wn8030::mtFeatureBytes(0xdb) == 74 && wn8030::mtFeatureBytes(0x01) == 5 && wn8030::mtFeatureBytes(0x7f) == 5);
+  CHECK(wn8030::mtFeatureBytes(0x44) == 0);   // not a feature this device answers
 
   uint8_t buf[128] = {};
-  CHECK(pianotouch::mtFeature(0xd9, 0, surface, buf, sizeof buf) == 17);
+  CHECK(wn8030::mtFeature(0xd9, 0, surface, buf, sizeof buf) == 17);
   CHECK(buf[0] == 0xd9);
   CHECK(buf[1] == 0xb8 && buf[2] == 0x24 && buf[3] == 0 && buf[4] == 0);   // 9400 = 0x24b8, u32 LE
   CHECK(buf[5] == 0x68 && buf[6] == 0x10 && buf[7] == 0 && buf[8] == 0);   // 4200
-  CHECK(pianotouch::mtFeature(0x01, 0xd9, surface, buf, sizeof buf) == 5);
+  CHECK(wn8030::mtFeature(0x01, 0xd9, surface, buf, sizeof buf) == 5);
   CHECK(buf[0] == 0x01 && buf[1] == 0xd9 && buf[2] == 0x00 && buf[3] == 0x10 && buf[4] == 0x00);
-  CHECK(pianotouch::mtFeature(0xdb, 0, surface, buf, sizeof buf) == 74);
+  CHECK(wn8030::mtFeature(0xdb, 0, surface, buf, sizeof buf) == 74);
   CHECK(buf[50] == 0xd9 && buf[51] == 0xb8 && buf[52] == 0x24);   // the surface inside the bundle
-  CHECK(pianotouch::kMtDescriptor.length > 60 && pianotouch::kMtDescriptor.length <= 128);
-  CHECK(pianotouch::kMtDescriptor.bytes[0] == 0x05 && pianotouch::kMtDescriptor.bytes[2] == 0x09);   // GD / Mouse
+  CHECK(wn8030::kMtDescriptor.length > 60 && wn8030::kMtDescriptor.length <= sizeof wn8030::kMtDescriptor.bytes);
+  CHECK(wn8030::kMtDescriptor.bytes[0] == 0x05 && wn8030::kMtDescriptor.bytes[2] == 0x09);   // GD / Mouse
 
-  const pianotouch::MtFinger two[3] = {{1, mtCoverX(800), mtCoverY(800), pianotouch::kMtTypeIndex, pianotouch::kMtStateTouching,
-                                        pianotouch::kMtMajor, pianotouch::kMtMinor, pianotouch::kMtSize, pianotouch::kMtPressure},
-                                       {2, mtCoverX(2400), mtCoverY(800), pianotouch::kMtTypeMiddle, pianotouch::kMtStateTouching,
-                                        pianotouch::kMtMajor, pianotouch::kMtMinor, pianotouch::kMtSize, pianotouch::kMtPressure},
-                                       {3, 0, 0, pianotouch::kMtTypeRing, pianotouch::kMtStateTouching, 20, 20, 10, 5}};
-  uint8_t frame[pianotouch::kMtMaxReport] = {};
-  CHECK(pianotouch::mtFrame(two, 2, 1, 100, frame) == 12 + 9 * 2);
-  CHECK(frame[0] == pianotouch::kMtReportId && frame[1] == 1);   // the header's left bit
+  const wn8030::MtFinger two[3] = {{1, mtCoverX(800), mtCoverY(800), wn8030::kMtTypeIndex, wn8030::kMtStateTouching,
+                                        wn8030::kMtMajor, wn8030::kMtMinor, wn8030::kMtSize, wn8030::kMtPressure},
+                                       {2, mtCoverX(2400), mtCoverY(800), wn8030::kMtTypeMiddle, wn8030::kMtStateTouching,
+                                        wn8030::kMtMajor, wn8030::kMtMinor, wn8030::kMtSize, wn8030::kMtPressure},
+                                       {3, 0, 0, wn8030::kMtTypeRing, wn8030::kMtStateTouching, 20, 20, 10, 5}};
+  uint8_t frame[wn8030::kMtMaxReport] = {};
+  CHECK(wn8030::mtFrame(two, 2, 1, 100, frame) == 12 + 9 * 2);
+  CHECK(frame[0] == wn8030::kMtReportId && frame[1] == 1);   // the header's left bit
   CHECK(frame[7] == 0x03 && frame[8] == 0x31);                   // a finger or the button active, the multitouch ID
-  CHECK(frame[9] == 0x24 && frame[10] == 0x03 && frame[11] == 0);   // (100 ms << 3) | 4, LE24
-  pianotouch::MtFinger back{};
-  pianotouch::mtUnpack(frame + 12, back);
-  CHECK(back.id == 1 && back.type == pianotouch::kMtTypeIndex && back.state == pianotouch::kMtStateTouching);
-  CHECK(back.x == mtCoverX(800) && back.y == mtCoverY(800) && back.pressure == pianotouch::kMtPressure);
-  pianotouch::mtUnpack(frame + 12 + 9, back);
+  CHECK(frame[9] == 0x21 && frame[10] == 0x03 && frame[11] == 0);   // (100 ms << 3) | switch, LE24
+  wn8030::MtFinger back{};
+  wn8030::mtUnpack(frame + 12, back);
+  CHECK(back.id == 1 && back.type == wn8030::kMtTypeIndex && back.state == wn8030::kMtStateTouching);
+  CHECK(back.x == mtCoverX(800) && back.y == mtCoverY(800) && back.pressure == wn8030::kMtPressure);
+  wn8030::mtUnpack(frame + 12 + 9, back);
   CHECK(back.id == 2 && back.x == mtCoverX(2400) && back.y == mtCoverY(800));
-  CHECK(pianotouch::mtFrame(two, 2, 2, 100, frame) == 30 && frame[1] == 0);   // the right bit has no header slot
-  CHECK(pianotouch::mtFrame(two, 3, 0, 0, frame) == 39);   // three slots, the report stays inside the descriptor
-  CHECK(pianotouch::kMtMaxReport >= 39);
+  CHECK(wn8030::mtFrame(two, 2, 2, 100, frame) == 30 && frame[1] == 0);   // the right bit has no header slot
+  CHECK(wn8030::mtFrame(two, 3, 0, 0, frame) == 39);   // three slots, the report stays inside the descriptor
+  CHECK(wn8030::kMtMaxReport >= 39);
+  const uint64_t wrap = 1u << 21;
+  uint64_t last = wrap - 2;
+  for (unsigned i = 0; i < 3; ++i) {
+    last = wn8030::mtNextMs(last, wrap - 1);
+    CHECK(last == wrap - 1 + i);
+    const uint8_t press = i == 0;
+    CHECK(wn8030::mtFrame(two, 2, press, uint32_t(last), frame) == 30);
+    const unsigned header = frame[9] | frame[10] << 8 | frame[11] << 16;
+    CHECK((header & 7) == press && frame[1] == press);
+    CHECK((header >> 3) == (last & (wrap - 1)));
+  }
 }
 
 // A missing MT device used to silence both paths just because the boot argument was on.
@@ -390,8 +401,8 @@ static void testMissingReceiver()
 
 static void testFeatureNegotiation()
 {
-  pianotouch::MtFeatures host;
-  const pianotouch::MtSurface size{kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};
+  wn8030::MtFeatures host;
+  const wn8030::MtSurface size = kMtCoverSurface;
   std::vector<uint8_t> response;
   auto read = [&](uint8_t id, unsigned room = 74, bool full = true) {
     response.clear();
@@ -423,7 +434,7 @@ static void testFeatureNegotiation()
   CHECK(set(2, 1) && host.session() && host.session() != first);
 
   for (auto id : {0, 2, 0xd9, 0xdb}) {
-    pianotouch::MtFeatures fresh;
+    wn8030::MtFeatures fresh;
     const uint8_t enable[] = {uint8_t(id), 1};
     if (id < 3) CHECK(fresh.set(id, enable, sizeof enable));
     else CHECK(fresh.get(id, size, 74, [](const uint8_t *, unsigned) { return true; }));
@@ -468,8 +479,91 @@ static void testSessionHandover()
   CHECK(touch(pan, 0) == 1 && out[0][6]);
 }
 
+// Read the HID short items as the host sees them. Feature reports share the mouse collection.
+static void testCoverDescriptor()
+{
+  unsigned id = 0, width = 0, count = 0, depth = 0, collections = 0, feature[256] = {}, input[256] = {};
+  unsigned page = 0, usage = 0;
+  for (unsigned at = 0; at < wn8030::kMtDescriptor.length;) {
+    const uint8_t item = wn8030::kMtDescriptor.bytes[at++];
+    const unsigned bytes = (item & 3) == 3 ? 4 : item & 3;
+    CHECK(at + bytes <= wn8030::kMtDescriptor.length);
+    unsigned value = 0;
+    for (unsigned i = 0; i < bytes; ++i) value |= unsigned(wn8030::kMtDescriptor.bytes[at++]) << (8 * i);
+    switch (item & 0xfc) {
+    case 0x04: page = value; break;
+    case 0x08: usage = value; break;
+    case 0xa0: if (!depth++) ++collections; break;
+    case 0xc0: CHECK(depth); --depth; break;
+    case 0x84: CHECK(value && value < 256); id = value; break;
+    case 0x74: width = value; break;
+    case 0x94: count = value; break;
+    case 0x80:
+      if (id == 2 && !input[id]) CHECK(page == 9 && usage == 1 && count == 1 && width == 1);
+      input[id] += width * count;
+      break;
+    case 0xb0:
+      CHECK(collections == 1 && depth == 1 && id && page == 0xff00 && usage == id && width == 8);
+      feature[id] += width * count;
+      break;
+    }
+  }
+  CHECK(!depth && collections == 3 && input[2] == 7 * 8 && input[0x3f] == 16 * 8 && input[0x44] == 1387 * 8);
+  CHECK(!feature[0] && feature[1] == 32 && feature[2] == 8 && feature[0xdb] == 73 * 8);
+  for (unsigned i = 1; i < 256; ++i) {
+    const unsigned n = wn8030::mtFeatureBytes(uint8_t(i));
+    CHECK(feature[i] == (n ? 8 * (n - 1) : 0));
+  }
+}
+
+static void testCoverGeometry()
+{
+  const wn8030::MtSurface size = kMtCoverSurface;
+  uint8_t direct[17], compound[74];
+  CHECK(wn8030::mtFeature(0xd9, 0, size, direct, sizeof direct) == sizeof direct);
+  CHECK(wn8030::mtFeature(0xdb, 0, size, compound, sizeof compound) == sizeof compound);
+  CHECK(std::equal(direct, direct + sizeof direct, compound + 50));
+  for (unsigned x : {0u, unsigned(kTouchXMax)}) for (unsigned y : {0u, unsigned(kTouchYMax)}) {
+    wn8030::MtFinger corner{};
+    corner.x = mtCoverX(x);
+    corner.y = mtCoverY(y);
+    uint8_t report[wn8030::kMtMaxReport];
+    CHECK(wn8030::mtFrame(&corner, 1, 0, 0, report) == 21);
+    wn8030::MtFinger decoded{};
+    wn8030::mtUnpack(report + 12, decoded);
+    CHECK(int16_t(le16(direct + (x ? 13 : 9))) == 2 * decoded.x);
+    CHECK(int16_t(le16(direct + (y ? 11 : 15))) == 5000 + 2 * decoded.y);
+  }
+}
+
+static void testCoverPinch()
+{
+  Pointer pointer({.mt = true});
+  uint8_t out[2][kPointerBytes];
+  CoverMtOut o;
+  int last = 0;
+  unsigned i = 0;
+  for (int spread : {120, 180, 240, 300, 210, 120}) {
+    const auto r = contacts(0, 2, {{3, uint16_t(1600 - spread), 800}, {8, uint16_t(1600 + spread), 800}});
+    CHECK(!pointer.touch(r.data(), 100 + 16 * i, out, &o, 1));
+    CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
+    const auto &a = finger(o.frames[0], 0);
+    const auto &b = finger(o.frames[0], 1);
+    CHECK(a.id == 1 && b.id == 2 && a.y == b.y);
+    CHECK(a.state == (i ? wn8030::kMtStateTouching : wn8030::kMtStateStart) && a.state == b.state);
+    CHECK(i < 4 ? b.x - a.x > last : b.x - a.x < last);
+    last = b.x - a.x;
+    ++i;
+  }
+  CHECK(!pointer.touch(kLift.data(), 450, out, &o, 1));
+  expectEndSequence(o, 3, 0);
+}
+
 int main()
 {
+  testCoverDescriptor();
+  testCoverGeometry();
+  testCoverPinch();
   testFeatureNegotiation();
   testSessionHandover();
   testMissingReceiver();
@@ -483,6 +577,6 @@ int main()
   testMtStaggeredTwoFingerTap();
   testMtReplacementCarriesLiftAndStart();
   testMtFeatureAnswersAndFrameEncoding();
-  std::puts("cover_mt_host: host negotiation, mode transitions, fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
+  std::puts("cover_mt_host: negotiation, descriptor, corners, pinch, clock wrap, mode transitions, fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
             "release, claim button handover, staggered tap, replacement start and feature answers passed");
 }

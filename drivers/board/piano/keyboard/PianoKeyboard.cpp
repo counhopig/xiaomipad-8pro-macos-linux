@@ -621,8 +621,7 @@ class PianoKeyboardMT : public IOHIDDevice {
   OSDeclareDefaultStructors(PianoKeyboardMT)
 
 public:
-  pianotouch::MtSurface fSurface = {kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};   // the cover's, not MtHid.h's square family
-  pianotouch::MtFeatures fFeatures;
+  wn8030::MtFeatures fFeatures;
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
   IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
@@ -630,9 +629,9 @@ public:
   OSString *newManufacturerString() const override { return OSString::withCString("Apple Inc."); }
   OSString *newProductString() const override { return OSString::withCString("Piano Keyboard Cover Multitouch"); }
   OSString *newSerialNumberString() const override { return OSString::withCString("PianoKeyboardMT"); }
-  OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(pianotouch::kMtVendorId, 32); }
-  OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(pianotouch::kMtProductId, 32); }
-  OSNumber *newVersionNumber() const override { return OSNumber::withNumber(pianotouch::kMtVersion, 32); }
+  OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(wn8030::kMtVendorId, 32); }
+  OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(wn8030::kMtProductId, 32); }
+  OSNumber *newVersionNumber() const override { return OSNumber::withNumber(wn8030::kMtVersion, 32); }
   OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(kMtCoverLocationId, 32); }
   OSNumber *newPrimaryUsagePageNumber() const override { return OSNumber::withNumber(0x01, 32); }
   OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(0x02, 32); }
@@ -642,7 +641,7 @@ OSDefineMetaClassAndStructors(PianoKeyboardMT, IOHIDDevice)
 
 IOReturn PianoKeyboardMT::newReportDescriptor(IOMemoryDescriptor **descriptor) const
 {
-  *descriptor = IOBufferMemoryDescriptor::withBytes(pianotouch::kMtDescriptor.bytes, pianotouch::kMtDescriptor.length,
+  *descriptor = IOBufferMemoryDescriptor::withBytes(wn8030::kMtDescriptor.bytes, wn8030::kMtDescriptor.length,
                                                     kIODirectionNone);
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 }
@@ -652,8 +651,8 @@ IOReturn PianoKeyboardMT::getReport(IOMemoryDescriptor *report, IOHIDReportType 
   if (reportType != kIOHIDReportTypeFeature) return IOHIDDevice::getReport(report, reportType, options);
   if (!report) return kIOReturnBadArgument;
   const uint8_t id = uint8_t(options);
-  if (report->getLength() < pianotouch::mtFeatureBytes(id)) return kIOReturnNoSpace;
-  const bool ok = fFeatures.get(id, fSurface, report->getLength(), [report](const uint8_t *data, unsigned n) {
+  if (report->getLength() < wn8030::mtFeatureBytes(id)) return kIOReturnNoSpace;
+  const bool ok = fFeatures.get(id, kMtCoverSurface, report->getLength(), [report](const uint8_t *data, unsigned n) {
     return report->writeBytes(0, data, n) == n;
   });
   return ok ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -1369,8 +1368,8 @@ bool PianoKeyboard::publish()
         fMtEpochMs = nowMs();
         note("multitouch device published: vendor %#x product %#x version %#x, location %#x ('PKM'), %u-byte descriptor, "
              "surface %u x %u (0.01 mm), registry ID %#llx: AppleMultitouchDriver takes it (no KC rebuild)",
-             pianotouch::kMtVendorId, pianotouch::kMtProductId, pianotouch::kMtVersion, kMtCoverLocationId,
-             pianotouch::kMtDescriptor.length, mt->fSurface.width, mt->fSurface.height, mt->getRegistryEntryID());
+             wn8030::kMtVendorId, wn8030::kMtProductId, wn8030::kMtVersion, kMtCoverLocationId,
+             wn8030::kMtDescriptor.length, kMtCoverSurface.width, kMtCoverSurface.height, mt->getRegistryEntryID());
       } else {
         mt->detach(this);
         OSSafeReleaseNULL(mt);
@@ -1428,10 +1427,9 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
 void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
 {
   if (!fMtHid) return;
-  const uint64_t stamp = now + frame.dtMs;
-  if (stamp > fMtLastMs) fMtLastMs = stamp;
-  uint8_t b[pianotouch::kMtMaxReport];
-  const unsigned len = pianotouch::mtFrame(frame.f, frame.n, frame.button, uint32_t(fMtLastMs - fMtEpochMs), b);
+  fMtLastMs = wn8030::mtNextMs(fMtLastMs, now + frame.dtMs);
+  uint8_t b[wn8030::kMtMaxReport];
+  const unsigned len = wn8030::mtFrame(frame.f, frame.n, frame.button, uint32_t(fMtLastMs - fMtEpochMs), b);
   gPerfInput.notify(pianoperf::kPointer);
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(b, len, kIODirectionNone);
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
@@ -1444,9 +1442,9 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
     size_t used = 0;
     for (unsigned i = 0; i < frame.n && used + 32 < sizeof line; ++i)
       used += size_t(snprintf(line + used, sizeof line - used, " [%u %s %d,%d]", frame.f[i].id,
-                              frame.f[i].state == pianotouch::kMtStateStart ? "start"
-                              : frame.f[i].state == pianotouch::kMtStateTouching ? "on"
-                              : frame.f[i].state == pianotouch::kMtStateLift ? "lift" : "gone",
+                              frame.f[i].state == wn8030::kMtStateStart ? "start"
+                              : frame.f[i].state == wn8030::kMtStateTouching ? "on"
+                              : frame.f[i].state == wn8030::kMtStateLift ? "lift" : "gone",
                               frame.f[i].x, frame.f[i].y));
     note("mt frame %u to macOS: %u bytes, button %u%s", fMtSent, len, frame.button, line);
   }
