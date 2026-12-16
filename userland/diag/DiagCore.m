@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Hardware & Sensor Diagnostics probes and audio/GPU/storage self-tests.
 #import "DiagCore.h"
+#include "InputState.h"
 #include "Recording.h"
 #include "StorageBenchmark.h"
 #import <AudioToolbox/AudioToolbox.h>
@@ -410,7 +411,7 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
 + (DiagItem *)probeTouch {
     DiagItem *item = [DiagItem new];
     item.key = @"touch";
-    item.title = @"触控屏与手写笔 (NT36532E)";
+    item.title = @"触控屏 (NT36532E)";
     io_service_t svc = findService("PianoTouch");
     NSDictionary *p = copyServiceProps(svc);
     if (svc != IO_OBJECT_NULL) IOObjectRelease(svc);
@@ -421,16 +422,26 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
         propInt64(p, @"piano-touch", &lvl);
         propInt64(p, @"piano-touch-stage", &stg);
         propInt64(p, @"piano-touch-frames", &frames);
+        int32_t stage = diagInputStage(stg);
         appendKV(det, @"Driver Class", @"PianoTouch");
-        appendKV(det, @"Level", [NSString stringWithFormat:@"%lld", lvl]);
-        appendKV(det, @"Stage", [NSString stringWithFormat:@"%lld", stg]);
-        appendKV(det, @"Good Frames", [NSString stringWithFormat:@"%lld", frames]);
-        item.status = DiagStatusOK;
-        item.summary = [NSString stringWithFormat:@"PianoTouch 运行中 · 有效帧 %lld", frames];
-        item.metrics = @{@"driver": @"PianoTouch", @"frames": @(frames)};
+        appendKV(det, @"Level", @(lvl).stringValue);
+        appendKV(det, @"Stage", @(stage).stringValue);
+        appendKV(det, @"Good Frames", @(frames).stringValue);
+        DiagInputState state = diagTouchState(lvl, stage, frames);
+        if (state == DiagInputReady) {
+            item.status = DiagStatusOK;
+            item.summary = [NSString stringWithFormat:@"已收到 %lld 个校验通过的帧 · 请在画布测试触控", frames];
+        } else if (state == DiagInputFailed) {
+            item.status = DiagStatusFail;
+            item.summary = [NSString stringWithFormat:@"触控初始化失败 · 阶段 %d", stage];
+        } else {
+            item.status = DiagStatusWarn;
+            item.summary = lvl >= 2 && stage == 7 ? @"请轻触屏幕，等待首个有效帧" : @"触控驱动已注册，尚未确认输入就绪";
+        }
+        item.metrics = @{@"driver": @"PianoTouch", @"level": @(lvl), @"stage": @(stage), @"frames": @(frames)};
     } else {
         [det appendString:@"  未发现 PianoTouch IOKit 服务\n"];
-        item.status = DiagStatusFail;
+        item.status = DiagStatusUnavailable;
         item.summary = @"未检测到触控驱动";
     }
     item.details = det;
@@ -452,39 +463,60 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     if (btn != IO_OBJECT_NULL) IOObjectRelease(btn);
 
     [det appendString:@"[Keyboard Cover]\n"];
-    int64_t attached = 0;
+    DiagInputState cover = DiagInputPending, buttons = DiagInputPending;
+    NSString *coverText = @"未检测到键盘盖驱动", *buttonText = @"未检测到实体按键驱动";
     if (kp.count > 0) {
+        int64_t attached = -1, level = 0, raw = 0;
         propInt64(kp, @"piano-keyboard-attached", &attached);
+        propInt64(kp, @"piano-keyboard", &level);
+        propInt64(kp, @"piano-keyboard-stage", &raw);
+        int32_t stage = diagInputStage(raw);
+        NSString *link = propStr(kp, @"piano-keyboard-link");
+        unsigned devices = 0;
+        io_iterator_t iter = IO_OBJECT_NULL;
+        if (IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("PianoKeyboardHID"), &iter) == KERN_SUCCESS) {
+            io_service_t service;
+            while ((service = IOIteratorNext(iter)) != IO_OBJECT_NULL) {
+                ++devices;
+                IOObjectRelease(service);
+            }
+            IOObjectRelease(iter);
+        }
+        cover = diagCoverState(level, stage, devices, attached, link.UTF8String);
+        switch (cover) {
+            case DiagInputReady: coverText = @"键盘盖已连接"; break;
+            case DiagInputDetached: coverText = @"键盘盖尚未连接"; break;
+            case DiagInputPending: coverText = @"键盘盖输入尚未确认"; break;
+            case DiagInputFailed:
+                coverText = stage < 0 ? [NSString stringWithFormat:@"键盘盖初始化失败（%d）", stage] : @"键盘盖通信失败";
+                break;
+        }
         appendKV(det, @"Driver", @"PianoKeyboard");
-        appendKV(det, @"Link State", propStr(kp, @"piano-keyboard-link") ?: @"unknown");
-        appendKV(det, @"Attached", attached ? @"已连接" : @"未吸附");
+        appendKV(det, @"Link State", link ?: @"unknown");
+        appendKV(det, @"HID devices", @(devices).stringValue);
         appendKV(det, @"Hall Sensor", propStr(kp, @"piano-keyboard-hall"));
-        appendKV(det, @"Stage", propStr(kp, @"piano-keyboard-stage"));
+        appendKV(det, @"Stage", @(stage).stringValue);
         appendKV(det, @"State Changes", propStr(kp, @"piano-keyboard-changes"));
-    } else {
-        [det appendString:@"  未发现键盘盖驱动\n"];
     }
+    appendKV(det, @"Status", coverText);
 
     [det appendString:@"\n[Physical Buttons]\n"];
     if (bp.count > 0) {
+        int64_t raw = 0;
+        propInt64(bp, @"erhai-buttons-stage", &raw);
+        int32_t stage = diagInputStage(raw);
+        buttons = diagButtonState(stage);
+        buttonText = buttons == DiagInputReady ? @"实体按键驱动就绪" :
+                     buttons == DiagInputFailed ? @"实体按键初始化失败" : @"实体按键输入尚未确认";
         appendKV(det, @"Level", propStr(bp, @"erhai-buttons"));
-        appendKV(det, @"Stage", propStr(bp, @"erhai-buttons-stage"));
-    } else {
-        [det appendString:@"  实体按键驱动未发现\n"];
+        appendKV(det, @"Stage", @(stage).stringValue);
     }
+    appendKV(det, @"Status", buttonText);
 
-    if (kp.count > 0 && bp.count > 0) {
-        item.status = DiagStatusOK;
-        item.summary = [NSString stringWithFormat:@"按键就绪 · 键盘盖%@ (%@)",
-                        attached ? @"已连接" : @"未吸附",
-                        propStr(kp, @"piano-keyboard-link") ?: @"待连接"];
-    } else if (kp.count > 0 || bp.count > 0) {
-        item.status = DiagStatusWarn;
-        item.summary = @"部分输入驱动在线";
-    } else {
-        item.status = DiagStatusUnavailable;
-        item.summary = @"未检测到键盘/按键驱动";
-    }
+    if (buttons == DiagInputFailed || cover == DiagInputFailed) item.status = DiagStatusFail;
+    else if (buttons == DiagInputReady && (cover == DiagInputReady || cover == DiagInputDetached)) item.status = DiagStatusOK;
+    else item.status = kp.count || bp.count ? DiagStatusWarn : DiagStatusUnavailable;
+    item.summary = [NSString stringWithFormat:@"%@ · %@", buttonText, coverText];
     item.details = det;
     return item;
 }
@@ -492,7 +524,7 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
 + (DiagItem *)probeDisplayAndBacklight {
     DiagItem *item = [DiagItem new];
     item.key = @"display";
-    item.title = @"显示、DPU 与双背光 (BOE + 2×KTZ8866)";
+    item.title = @"显示、DPU 与双背光 (NT36532 + 2×KTZ8866)";
     NSMutableString *det = [NSMutableString string];
 
     CGDirectDisplayID mainDisp = CGMainDisplayID();

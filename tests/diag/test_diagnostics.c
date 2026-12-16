@@ -8,8 +8,37 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "InputState.h"
 #include "Options.h"
 #include "Recording.h"
+
+static void inputStates(void) {
+    assert(diagInputStage(0xfffffffbU) == -5);
+    assert(diagInputStage(-6) == -6);
+    assert(diagTouchState(2, 0, 0) == DiagInputPending);
+    assert(diagTouchState(1, 7, 20) == DiagInputPending);
+    assert(diagTouchState(2, 6, 1) == DiagInputPending);
+    assert(diagTouchState(2, 7, 0) == DiagInputPending);
+    assert(diagTouchState(2, 7, 1) == DiagInputReady);
+    assert(diagTouchState(2, -5, 0) == DiagInputFailed);
+    assert(diagCoverState(2, 0, 0, -1, NULL) == DiagInputPending);
+    assert(diagCoverState(1, 6, 2, 1, "ok") == DiagInputPending);
+    assert(diagCoverState(2, 5, 2, 1, "ok") == DiagInputPending);
+    assert(diagCoverState(2, diagInputStage(0xfffffffbU), 0, 0, NULL) == DiagInputFailed);
+    assert(diagCoverState(2, 6, 0, 0, "detached") == DiagInputPending);
+    assert(diagCoverState(2, 6, 1, 0, "detached") == DiagInputPending);
+    assert(diagCoverState(2, 6, 1, 1, "ok") == DiagInputPending);
+    assert(diagCoverState(2, 6, 2, -1, "detached") == DiagInputPending);
+    assert(diagCoverState(2, 6, 2, 1, NULL) == DiagInputPending);
+    assert(diagCoverState(2, 6, 2, 0, "ok") == DiagInputPending);
+    assert(diagCoverState(2, 6, 2, 1, "detached") == DiagInputPending);
+    assert(diagCoverState(2, 6, 2, 0, "failed") == DiagInputFailed);
+    assert(diagCoverState(2, 6, 2, 0, "detached") == DiagInputDetached);
+    assert(diagCoverState(2, 6, 2, 1, "ok") == DiagInputReady);
+    assert(diagButtonState(0) == DiagInputPending);
+    assert(diagButtonState(6) == DiagInputReady);
+    assert(diagButtonState(diagInputStage(0xfffffffdu)) == DiagInputFailed);
+}
 
 static void options(void) {
     DiagOptions parsed;
@@ -95,6 +124,7 @@ static void *benchmark(void *arg) {
 }
 
 int main(void) {
+    inputStates();
     options();
     recording();
     char bad[] = "no-directory/bench-XXXXXX";
@@ -110,5 +140,5 @@ int main(void) {
     assert(pthread_create(&second, NULL, benchmark, b) == 0);
     assert(pthread_join(first, NULL) == 0 && pthread_join(second, NULL) == 0);
     assert(strcmp(a, b) != 0);
-    puts("PASS: CLI options, recording ownership, frame limits, partial/cancelled input, I/O failures and concurrent benchmarks");
+    puts("PASS: input readiness, CLI options, recording ownership, frame limits, partial/cancelled input, I/O failures and concurrent benchmarks");
 }

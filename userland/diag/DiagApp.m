@@ -44,7 +44,7 @@
     _hasPoint = NO;
     _taps = _scrolls = _pinches = _rotates = 0;
     [self setNeedsDisplay:YES];
-    if (self.onEventText) self.onEventText(@"画布已清空 — 请用手指或手写笔点击四角靶心、拖动划线、双指滚动或缩放");
+    if (self.onEventText) self.onEventText(@"画布已清空。请用手指点击四角靶心、拖动划线、双指滚动或缩放");
 }
 
 - (NSColor *)nextColor {
