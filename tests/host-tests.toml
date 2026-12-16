@@ -991,7 +991,20 @@ paths = ["userland/bench/", "drivers/soc/frametrace/"]
 run = '''
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/bench/tests/test_bench_host.c -lm -o "$OUT/test_bench_host"
 "$OUT/test_bench_host"
-cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread userland/bench/erhai-bench.c -o "$OUT/erhai-bench"
+frameworks=()
+if [ "$(uname -s)" = Darwin ]; then
+  frameworks=(-framework CoreFoundation -framework CoreGraphics -framework IOKit)
+fi
+cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread userland/bench/erhai-bench.c "${frameworks[@]}" -o "$OUT/erhai-bench"
+rc=0
+"$OUT/erhai-bench" --help 2>"$OUT/usage" || rc=$?
+test "$rc" = 2
+if [ "$(uname -s)" = Darwin ]; then
+  grep -Fq 'modes [WxH]' "$OUT/usage"
+  if grep -Fq touchlat "$OUT/usage"; then exit 1; fi
+else
+  grep -Fq 'touchlat [samples=50]' "$OUT/usage"
+fi
 "$OUT/erhai-bench" cpu 0.1 2
 "$OUT/erhai-bench" wakeup 0.2 1000 0
 "$OUT/erhai-bench" wakeup 0.2 1000 2

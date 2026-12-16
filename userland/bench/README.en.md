@@ -3,7 +3,7 @@
 
 `erhai-bench cpu 5 8` runs one thread, then eight threads, and reports millions of dependent integer iterations per second (higher is better). This is a microbenchmark, not a general CPU score. Workers start together and print a checksum to retain the workload.
 
-Run `python3 userland/bench/build.py OUTPUT` in the pinned project container with `MACOS_SDK`, `LD` (the project darwin-ld) and `SIGNER` (rcodesign). The Linux target needs aarch64 glibc headers and libraries; Clang discovers the cross GCC toolchain under `/usr`. Outputs are macOS arm64e, Linux aarch64 and `cdhash.txt`. Pass that 20-byte SHA-256 CodeDirectory digest to the existing `trust_bundle` to merge with the original trust cache. Both targets use Clang 21 and `-O2`. Native Ubuntu can also build with `gcc -O2 -pthread erhai-bench.c -o erhai-bench`; do not treat GCC versus Clang as an identical-compiler comparison.
+Run `python3 userland/bench/build.py OUTPUT` in the pinned project container with `MACOS_SDK`, `LD` (the project darwin-ld) and `SIGNER` (rcodesign). The Linux target needs aarch64 glibc headers and libraries (Ubuntu packages `libc6-dev-arm64-cross` and `linux-libc-dev-arm64-cross`). Clang discovers the cross GCC toolchain under `/usr`. Outputs are macOS arm64e, Linux aarch64 and `cdhash.txt`. Pass that 20-byte SHA-256 CodeDirectory digest to the existing `trust_bundle` to merge with the original trust cache. Both targets use Clang 21 and `-O2`. Native Ubuntu can also build with `gcc -O2 -pthread erhai-bench.c -o erhai-bench`; do not treat GCC versus Clang as an identical-compiler comparison.
 
 `erhai-bench freq` reads Sm8750Thermal SCMI readback levels or Linux cpufreq sysfs. These are firmware-reported levels, not instantaneous clock measurements.
 
@@ -19,7 +19,7 @@ Additional cross-platform subcommands (same source and compiler on both OSes):
 - `erhai-bench stream [mb=64] [iters=10] [threads]`: multi-threaded McCalpin STREAM (Copy, Scale, Add, Triad) memory bandwidth in MB/s (median and best).
 - `erhai-bench storage <dir> [mb=256] [rand_ops=4000]`: 1 MiB sequential read/write and 4 KiB random read/write on a temporary file inside `<dir>` (`F_NOCACHE` on macOS, `O_DIRECT` + `fsync` on Linux), unlinked on exit.
 - `erhai-bench trace <on|off|dump|capture [s=10] [prefix]|analyze <gpu.bin> <disp.bin>>`: toggles and reads the default-off `Sm8750Gpu` and `NativeGopDisplay` timeline rings (`machdep.erhai_trace_{gpu,display}[_on]`), emitting JSON frame intervals and per-stage latency breakdown (submit, GPU render, fence wait, DPU flip latch, GPU frequency).
-- `erhai-bench touchlat [samples=50] [settle_ms=150]`: touch-move-to-display-latch latency (`machdep.erhai_touch_inject` `move_abs` to first `kErhaiTraceShown` on macOS; `uinput` move to first `drm_vblank_event_delivered` on Linux).
+- `erhai-bench touchlat [samples=50] [settle_ms=150]` runs on Linux and measures the latency from a `uinput` touch move to the first `drm_vblank_event_delivered` event.
 - `erhai-bench telemetry [s=10]`: samples CPU cluster frequency residency deltas, GPU frequency, and battery current/voltage/temperature.
 - `erhai-bench modes [WxH]` (macOS): lists the main display's modes, HiDPI modes included; with `WxH` it switches the session to the HiDPI mode of that size. Run it in the console user's session.
 

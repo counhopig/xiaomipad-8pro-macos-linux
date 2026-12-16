@@ -16,5 +16,5 @@ run(os.environ['SIGNER'],'sign','--config-file','/dev/null','--binary-identifier
 run(cc,'--target=aarch64-linux-gnu','--gcc-toolchain=/usr','-std=c11','-O2','-Wall','-Wextra','-Werror','-pthread',root/'erhai-bench.c','-o',out/'erhai-bench-linux')
 # Reuse the project's CodeDirectory reader; expose exactly the hash needed by trust_bundle.
 import runpy
-trust=runpy.run_path(str(root.parent/'camera/trust.py'))
+trust=runpy.run_path(str(root.parents[1]/'tools/build-support/trustcache.py'))
 (out/'cdhash.txt').write_text(trust['cdhash'](out/'erhai-bench-macos').hex()+'\n')

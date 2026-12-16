@@ -175,19 +175,6 @@ static int ioreg_u64(const char *service, const char *key, uint64_t *value) {
     return 0;
 }
 
-static int ioreg_str(const char *service, const char *key, char *buf, size_t len) {
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service));
-    if (!s) return 1;
-    CFStringRef k = CFStringCreateWithCString(NULL, key, kCFStringEncodingUTF8);
-    CFTypeRef p = IORegistryEntryCreateCFProperty(s, k, NULL, 0);
-    int ok = p && CFGetTypeID(p) == CFStringGetTypeID() &&
-             CFStringGetCString((CFStringRef)p, buf, (CFIndex)len, kCFStringEncodingUTF8);
-    if (p) CFRelease(p);
-    CFRelease(k);
-    IOObjectRelease(s);
-    return !ok;
-}
-
 static size_t ioreg_u32_data(const char *service, const char *key, uint32_t *out, size_t max_n) {
     io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(service));
     if (!s) return 0;
@@ -1025,79 +1012,14 @@ static int cmd_drmframes(double seconds, int want_crtc, double refresh_hz) {
     erhaiVecFree(&intervals);
     return 0;
 }
-#endif
 
-/* ---- 7. Touch-to-display latency (50 samples default, both platforms) ---- */
+/* ---- 7. Touch-to-display latency (Linux) ---- */
 static int cmd_touchlat(unsigned samples, unsigned settle_ms, int x0, int y0, int dx) {
     double *lat_ms = (double *)calloc(samples, sizeof(double));
     double *sub_ms = (double *)calloc(samples, sizeof(double));
     if (!lat_ms || !sub_ms) { free(lat_ms); free(sub_ms); return 1; }
     size_t valid = 0, valid_sub = 0;
 
-#ifdef __APPLE__
-    mach_timebase_info_data_t tb = {1, 1};
-    mach_timebase_info(&tb);
-    for (unsigned i = 0; i < samples; ++i) {
-        uint64_t played_before = 0;
-        if (ioreg_u64("ErhaiTouchHID", "ErhaiTouchInjectPlayed", &played_before) != 0) {
-            fprintf(stderr, "touchlat: ErhaiTouchHID inject unavailable (boot with erhai-touch-inject=1)\n");
-            free(lat_ms); free(sub_ms);
-            return 1;
-        }
-        if (sysctl_set_int("machdep.erhai_trace_display_on", 1) != 0) {
-            fprintf(stderr, "touchlat: machdep.erhai_trace_display_on failed (run as root on frame-trace kernel)\n");
-            free(lat_ms); free(sub_ms);
-            return 1;
-        }
-        char script[160];
-        /* Hold stationary 80 ms so the down frame settles, move horizontally over 40 ms, then lift. */
-        int x1 = x0 + dx;
-        snprintf(script, sizeof(script), "0:%d,%d 80:%d,%d 120:%d,%d 150:", x0, y0, x0, y0, x1, y0);
-        if (sysctlbyname("machdep.erhai_touch_inject", NULL, NULL, script, strlen(script)) != 0) {
-            (void)sysctl_set_int("machdep.erhai_trace_display_on", 0);
-            fprintf(stderr, "touchlat: machdep.erhai_touch_inject write failed: %s\n", strerror(errno));
-            free(lat_ms); free(sub_ms);
-            return 1;
-        }
-        /* Wait for ErhaiTouchHID to finish the 150 ms script. */
-        uint64_t played_now = played_before;
-        double wait_end = now_sec() + 2.0;
-        while (now_sec() < wait_end) {
-            sleep_ms_exact(5);
-            if (ioreg_u64("ErhaiTouchHID", "ErhaiTouchInjectPlayed", &played_now) == 0 && played_now > played_before)
-                break;
-        }
-        /* Allow the final frame time to latch into the display ring. */
-        sleep_ms_exact(60);
-        (void)sysctl_set_int("machdep.erhai_trace_display_on", 0);
-
-        char status[256] = {0};
-        uint64_t move_abs = 0;
-        if (played_now > played_before &&
-            ioreg_str("ErhaiTouchHID", "ErhaiTouchInjectStatus", status, sizeof(status)) == 0) {
-            const char *m = strstr(status, "move_abs=");
-            if (m) move_abs = strtoull(m + 9, NULL, 10);
-        }
-        uint8_t *dbuf = NULL;
-        size_t dlen = 0;
-        if (move_abs != 0 && sysctl_read_blob("machdep.erhai_trace_display", &dbuf, &dlen) == 0) {
-            ErhaiTraceHeader dh = {0};
-            ErhaiTraceEntry *de = NULL;
-            size_t dn = 0;
-            if (erhaiTraceDecode(dbuf, dlen, &dh, &de, &dn, NULL) == 0) {
-                uint64_t shown_abs = 0, submit_abs = 0;
-                if (erhaiTraceFindFirstShown(de, dn, move_abs, &shown_abs, &submit_abs)) {
-                    lat_ms[valid++] = erhaiTicksToMs(shown_abs - move_abs, tb.numer, tb.denom);
-                    if (submit_abs > move_abs)
-                        sub_ms[valid_sub++] = erhaiTicksToMs(submit_abs - move_abs, tb.numer, tb.denom);
-                }
-                free(de);
-            }
-            free(dbuf);
-        }
-        sleep_ms_exact(settle_ms);
-    }
-#else
     const char *tfs = find_tracefs();
     if (!tfs) {
         fprintf(stderr, "touchlat: tracefs not mounted (run as root)\n");
@@ -1227,7 +1149,6 @@ static int cmd_touchlat(unsigned samples, unsigned settle_ms, int x0, int y0, in
     (void)write_str_file(p_en, "0\n");
     ioctl(ufd, UI_DEV_DESTROY);
     close(ufd);
-#endif
 
     ErhaiDist dl, ds;
     erhaiComputeDist(lat_ms, valid, &dl);
@@ -1238,6 +1159,7 @@ static int cmd_touchlat(unsigned samples, unsigned settle_ms, int x0, int y0, in
     free(sub_ms);
     return valid ? 0 : 1;
 }
+#endif
 
 /* ---- 8. Telemetry: CPU cluster residency, GPU freq, battery current, thermal ---- */
 #ifndef __APPLE__
@@ -1492,6 +1414,7 @@ int main(int argc, char **argv) {
         return cmd_storage(argv[2], (unsigned)mb, (unsigned)ops);
     }
     if (!strcmp(argv[1], "trace")) return cmd_trace(argc, argv);
+#ifndef __APPLE__
     if (!strcmp(argv[1], "touchlat")) {
         char *end = NULL;
         long samples = argc > 2 ? strtol(argv[2], &end, 10) : 50;
@@ -1503,6 +1426,7 @@ int main(int argc, char **argv) {
         long dx = argc > 6 ? strtol(argv[6], &end, 10) : 300;
         return cmd_touchlat((unsigned)samples, (unsigned)settle, (int)x0, (int)y0, (int)dx);
     }
+#endif
     if (!strcmp(argv[1], "telemetry")) {
         char *end = NULL;
         long secs = argc > 2 ? strtol(argv[2], &end, 10) : 10;
@@ -1526,7 +1450,11 @@ usage:
     fprintf(stderr,
             "Usage: %s cpu [s=5] [threads] | freq | frames [s=10] | wakeup [s=10] [us=1000] [stress=0] |\n"
             "       stream [mb=64] [iters=10] [threads] | storage <dir> [mb=256] [rand_ops=4000] |\n"
-            "       trace <on|off|dump|capture|analyze> ... | touchlat [samples=50] [settle_ms=150] |\n"
+            "       trace <on|off|dump|capture|analyze> ... |"
+#ifndef __APPLE__
+            " touchlat [samples=50] [settle_ms=150] |"
+#endif
+            "\n"
             "       telemetry [s=10]"
 #ifdef __APPLE__
             " | modes [WxH]"

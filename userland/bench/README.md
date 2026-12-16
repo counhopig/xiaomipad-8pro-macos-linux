@@ -3,7 +3,7 @@
 
 `erhai-bench cpu 5 8` 先跑单线程、再跑八线程，输出整数依赖链的百万次迭代/秒，数值越大越好。这是微基准，不是综合 CPU 得分。线程统一起跑，打印 checksum 防止编译器删除工作。
 
-在项目钉住的构建容器内运行 `python3 userland/bench/build.py OUTPUT`；设置 `MACOS_SDK`、`LD`（项目 darwin-ld）、`SIGNER`（rcodesign）。Linux 目标需要 aarch64 glibc 头文件和链接库，Clang 从 `/usr` 的交叉 GCC 工具链读取。输出 macOS arm64e、Linux aarch64 及 `cdhash.txt`；把该 SHA-256 CodeDirectory 的 20 字节摘要交给现有 `trust_bundle`，与原信任清单合并。两平台均用 Clang 21、`-O2`。Ubuntu 本机也可 `gcc -O2 -pthread erhai-bench.c -o erhai-bench`，但 GCC 与 Clang 结果不应混为同编译器对比。
+在项目钉住的构建容器内运行 `python3 userland/bench/build.py OUTPUT`；设置 `MACOS_SDK`、`LD`（项目 darwin-ld）、`SIGNER`（rcodesign）。Linux 目标需要 aarch64 glibc 头文件和链接库（Ubuntu 的 `libc6-dev-arm64-cross` 和 `linux-libc-dev-arm64-cross`），Clang 从 `/usr` 的交叉 GCC 工具链读取。输出 macOS arm64e、Linux aarch64 及 `cdhash.txt`；把该 SHA-256 CodeDirectory 的 20 字节摘要交给现有 `trust_bundle`，与原信任清单合并。两平台均用 Clang 21、`-O2`。Ubuntu 本机也可 `gcc -O2 -pthread erhai-bench.c -o erhai-bench`，但 GCC 与 Clang 结果不应混为同编译器对比。
 
 `erhai-bench freq` 读取 Sm8750Thermal 的 SCMI 读回档位或 Linux cpufreq sysfs。这些是固件报告的档位，不是周期计数器测出的瞬时频率。
 
@@ -19,7 +19,7 @@ Sm8750Thermal 的 `kern.erhai_cpu.mode`：0 恢复启动档，1 固定档，2 �
 - `erhai-bench stream [mb=64] [iters=10] [threads]`：标准 McCalpin STREAM（Copy、Scale、Add、Triad）多线程内存带宽测试，输出中位数与最佳值（MB/s）。
 - `erhai-bench storage <dir> [mb=256] [rand_ops=4000]`：在指定目录的临时文件上测 1 MiB 顺序写/读与 4 KiB 随机读/写（macOS `F_NOCACHE`，Linux `O_DIRECT` + `fsync`），完后删除临时文件。
 - `erhai-bench trace <on|off|dump|capture [s=10] [prefix]|analyze <gpu.bin> <disp.bin>>`：开关并读取 `Sm8750Gpu` 与 `NativeGopDisplay` 的默认关闭时间戳环（`machdep.erhai_trace_{gpu,display}[_on]`），输出 JSON 格式的帧间隔与每帧各段耗时分解（提交、GPU 渲染、等栅栏、翻页锁存、GPU 频率）。
-- `erhai-bench touchlat [samples=50] [settle_ms=150]`：触摸移动注入到首个上屏帧锁存的延迟（macOS `machdep.erhai_touch_inject` `move_abs` 到首个 `kErhaiTraceShown`；Linux `uinput` 移动到首个 `drm_vblank_event_delivered`）。
+- `erhai-bench touchlat [samples=50] [settle_ms=150]` 仅支持 Linux，测量从 `uinput` 触摸移动注入到首个 `drm_vblank_event_delivered` 事件的延迟。
 - `erhai-bench telemetry [s=10]`：采集 CPU 各簇频率驻留增量、GPU 频率、电池电流/电压/温度。
 - `erhai-bench modes [WxH]`（macOS）：列出主屏的全部显示模式（含 HiDPI 档位），带 `WxH` 时把当前会话切到该尺寸的 HiDPI 模式；要在控制台用户的会话里运行。
 
