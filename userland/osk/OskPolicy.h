@@ -47,8 +47,6 @@ static inline bool erhai_osk_streq(const char *a, const char *b) {
 // styluses, mice, gamepads, or consumer remotes whose PrimaryUsage is not Generic Desktop / Keyboard) must
 // not suppress OSK merely because they expose a secondary keyboard shortcut collection in DeviceUsagePairs.
 static inline bool erhai_osk_is_external_keyboard(bool builtIn,
-                                                  uint32_t vendorId,
-                                                  uint32_t productId,
                                                   const char *transport,
                                                   uint32_t primaryUsagePage,
                                                   uint32_t primaryUsage) {
@@ -57,8 +55,6 @@ static inline bool erhai_osk_is_external_keyboard(bool builtIn,
         primaryUsage != ERHAI_OSK_HID_USAGE_GD_KEYBOARD) {
         return false;
     }
-    // The same cover paired over Bluetooth uses a non-Serial transport and counts.
-    if (vendorId == 0x22d9u && productId == 0x3869u && erhai_osk_streq(transport, "Serial")) return false;
     return !erhai_osk_streq(transport, "Virtual");
 }
 

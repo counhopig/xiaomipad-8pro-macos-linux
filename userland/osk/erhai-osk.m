@@ -227,8 +227,6 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
     *isExternal = erhai_osk_is_external_keyboard(builtIn,
-                                                 info->vendorId,
-                                                 info->productId,
                                                  info->transport,
                                                  info->primaryUsagePage,
                                                  info->primaryUsage);
