@@ -5,7 +5,7 @@
 //   reads    Sm8750Sensors' "sm8750-sensors-edge" (its level 4: "top", "left", "bottom", "right", "none"; a number 0..3 is taken
 //            too) whenever its "sm8750-sensors-seq" moves, polled every 250 ms only while that can matter (Sm8750Sensors at level 4,
 //            the cover not attached; every 5 s while the display sleeps): Sm8750Sensors sets its properties without a notification
-//            (sensors.md section 5) and is found by IOKit matching; ErhaiKeyboard's "erhai-keyboard-attached" (0/1) on each
+//            (sensors.md section 5) and is found by IOKit matching; PianoKeyboard's "piano-keyboard-attached" (0/1) on each
 //            kIOMessageServicePropertyChange it sends;
 //   decides  AutoRotate.c over SensorsPolicy's ps_rotation_step, the functions the host tests run;
 //   rotates  WindowServer's own rotation of the panel's display, the one System Settings > Displays > Rotation sets. No public API
@@ -13,11 +13,11 @@
 //            +[MPDisplayMgr sharedMgr], -displayWithID:, -[MPDisplay canChangeOrientation], -orientation, -setOrientation:, found by
 //            their runtime names and checked against the type encodings they had on macOS 26.6 before any call; if anything differs
 //            the agent rotates nothing and says why. Every rotation is read back with the public CGDisplayRotation;
-//   tells    ErhaiTouch the rotation shown (its "erhai-touch-rotation" property, TouchRotation.h), never one only asked for.
+//   tells    PianoTouch the rotation shown (its "piano-touch-rotation" property, TouchRotation.h), never one only asked for.
 // Nothing runs unless the kernel boot argument sm8750-rotate is 1 or more (sysctl kern.bootargs):
 //   sm8750-rotate=1   observe: inputs and decisions logged, nothing changed
 //   sm8750-rotate=2   + WindowServer's rotation
-//   sm8750-rotate=3   + ErhaiTouch told
+//   sm8750-rotate=3   + request touch rotation (PianoTouch accepts it with piano-touch-rotate=1)
 //   sm8750-rotate-map=T,L,B,R   degrees for the top/left/bottom/right edge up (default 0,90,180,270: CGDisplayRotation's sense, 90 = the
 //                              panel's left edge up)
 //   sm8750-rotate-settle=MS (600), -interval=MS (1000), -detach=MS (1500)   the policy's times (AutoRotate.h)
@@ -46,16 +46,14 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include "AutoRotate.h"
-#include "TouchRotation.h"
 
 #define APP "org.erhai.sm8750-rotated"
 #define PREFS_NOTIFICATION APP ".prefs"
 #define EDGE_PROPERTY "sm8750-sensors-edge"
 #define SEQ_PROPERTY "sm8750-sensors-seq"
 #define SENSORS_LEVEL_PROPERTY "sm8750-sensors"
-#define COVER_PROPERTY "erhai-keyboard-attached"
-#define COVER_PROPERTY_ALT "piano-keyboard-attached"
-#define TOUCH_PROPERTY_ALT "piano-touch-rotation"
+#define COVER_PROPERTY "piano-keyboard-attached"
+#define TOUCH_PROPERTY "piano-touch-rotation"
 
 static os_log_t gLog;
 static int gStderr, gLevel, gTestEdges, gRunning;   // gRunning: the agent's loop (not --probe / --set)
@@ -269,22 +267,14 @@ static int applyRotation(CGDirectDisplayID d, int degrees, char *why, size_t cap
 // ------------------------------------------------------------------------------------------------------------- the drivers
 typedef struct {
     const char *cls;
-    const char *altCls;
-    const char *matchedCls;
     io_service_t service;
     io_object_t interest;
     io_iterator_t matching;
-    io_iterator_t altMatching;
 } Watched;
-static Watched gSensors = {"Sm8750Sensors", NULL, NULL, 0, 0, 0, 0},
-               gKeyboard = {"ErhaiKeyboard", "PianoKeyboard", NULL, 0, 0, 0, 0},
-               gTouch = {"ErhaiTouchHID", "PianoTouch", NULL, 0, 0, 0, 0};
+static Watched gSensors = {.cls = "Sm8750Sensors"},
+               gKeyboard = {.cls = "PianoKeyboard"},
+               gTouch = {.cls = "PianoTouch"};
 static IONotificationPortRef gPort;
-
-static const char *watchedName(const Watched *w)
-{
-    return w->matchedCls ? w->matchedCls : w->cls;
-}
 
 static int readNumber(io_service_t s, const char *key, long *out)
 {
@@ -299,7 +289,7 @@ static int readNumber(io_service_t s, const char *key, long *out)
     return ok;
 }
 
-// ErhaiTouch told the rotation shown. Three failures in a row (no ErhaiTouch, or one without the property: kIOReturnUnsupported) end
+// PianoTouch is told the rotation shown. Three failures in a row (no PianoTouch, or one without the property: kIOReturnUnsupported) end
 // the retries until the rotation changes again, so a missing driver costs no wake-ups.
 // Sm8750Sensors' edge: its name (ps_edge_name) or, from an earlier draft, the number; anything else is none.
 static int readEdge(io_service_t s)
@@ -327,20 +317,20 @@ static int pushTouch(int degrees)
     kern_return_t kr = KERN_FAILURE;
     if (gTouch.service) {
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &degrees);
-        kr = IORegistryEntrySetCFProperty(gTouch.service, CFSTR(PAT_PROPERTY), n);
+        kr = IORegistryEntrySetCFProperty(gTouch.service, CFSTR(TOUCH_PROPERTY), n);
         CFRelease(n);
     }
     if (kr == KERN_SUCCESS) {
-        note("%s told %d degrees: taken", watchedName(&gTouch), degrees);
+        note("%s told %d degrees: taken", gTouch.cls, degrees);
         failures = 0;
         return 1;
     }
     failedDegrees = degrees;
     if (++failures < 3) {
-        note("%s told %d degrees: %s (%#x)", watchedName(&gTouch), degrees, gTouch.service ? "REFUSED" : "not found", kr);
+        note("%s told %d degrees: %s (%#x)", gTouch.cls, degrees, gTouch.service ? "REFUSED" : "not found", kr);
         return 0;
     }
-    if (failures == 3) note("%s did not take %d degrees three times: not told again until the rotation changes", watchedName(&gTouch), degrees);
+    if (failures == 3) note("%s did not take %d degrees three times: not told again until the rotation changes", gTouch.cls, degrees);
     return 1;
 }
 
@@ -419,7 +409,7 @@ static void readInputs(void)
         edge = readEdge(gSensors.service);
     }
     int cover = PAR_COVER_UNKNOWN;
-    if (readNumber(gKeyboard.service, COVER_PROPERTY, &v) || readNumber(gKeyboard.service, COVER_PROPERTY_ALT, &v))
+    if (readNumber(gKeyboard.service, COVER_PROPERTY, &v))
         cover = v ? PAR_COVER_ATTACHED : PAR_COVER_DETACHED;
     if (edge != gLastEdge) {
         note("edge up: %s%s", ps_edge_name(edge), gTestEdges ? " (test preference)" : gSensors.service ? "" : " (no Sm8750Sensors)");
@@ -469,11 +459,10 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
     (void)argument;
     Watched *w = ctx;
     if (type == kIOMessageServiceIsTerminated) {
-        note("%s went away", watchedName(w));
+        note("%s went away", w->cls);
         if (w->interest) IOObjectRelease(w->interest);
         if (w->service) IOObjectRelease(w->service);
         w->interest = w->service = 0;
-        w->matchedCls = NULL;
     }
     if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated)) {
         readInputs();
@@ -490,9 +479,8 @@ static void takeMatches(Watched *w, io_iterator_t iterator)
             continue;
         }
         w->service = s;
-        w->matchedCls = (w->altCls && IOObjectConformsTo(s, w->altCls)) ? w->altCls : w->cls;
         if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
-        note("found %s", watchedName(w));
+        note("found %s", w->cls);
     }
 }
 
@@ -507,17 +495,11 @@ static void matched(void *ctx, io_iterator_t iterator)
     }
 }
 
-static void watchClass(Watched *w, const char *cls, io_iterator_t *iter)
-{
-    if (!cls) return;
-    if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(cls), matched, w, iter) == KERN_SUCCESS)
-        takeMatches(w, *iter);   // arms the notification and takes what is there now
-}
-
 static void watch(Watched *w)
 {
-    watchClass(w, w->cls, &w->matching);
-    watchClass(w, w->altCls, &w->altMatching);
+    if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(w->cls), matched, w,
+                                         &w->matching) == KERN_SUCCESS)
+        takeMatches(w, w->matching);   // arms the notification and takes what is there now
 }
 
 static void reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *ctx)
@@ -556,11 +538,11 @@ static void probe(void)
     printf("  Sm8750Sensors: %s, level %ld, %s %s, %s %ld\n", gSensors.service ? "found" : "not found",
            readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) ? level : 0L, EDGE_PROPERTY,
            ps_edge_name(readEdge(gSensors.service)), SEQ_PROPERTY, readNumber(gSensors.service, SEQ_PROPERTY, &seq) ? seq : -1L);
-    printf("  %s: %s, %s %s\n", watchedName(&gKeyboard), gKeyboard.service ? "found" : "not found", COVER_PROPERTY,
-           (readNumber(gKeyboard.service, COVER_PROPERTY, &v) || readNumber(gKeyboard.service, COVER_PROPERTY_ALT, &v))
+    printf("  %s: %s, %s %s\n", gKeyboard.cls, gKeyboard.service ? "found" : "not found", COVER_PROPERTY,
+           readNumber(gKeyboard.service, COVER_PROPERTY, &v)
                ? (v ? "1 (attached)" : "0 (detached)") : "absent");
-    printf("  %s: %s, %s %s\n", watchedName(&gTouch), gTouch.service ? "found" : "not found", PAT_PROPERTY,
-           (readNumber(gTouch.service, PAT_PROPERTY, &v) || readNumber(gTouch.service, TOUCH_PROPERTY_ALT, &v))
+    printf("  %s: %s, %s %s\n", gTouch.cls, gTouch.service ? "found" : "not found", TOUCH_PROPERTY,
+           readNumber(gTouch.service, TOUCH_PROPERTY, &v)
                ? (v == 0 ? "0" : v == 90 ? "90" : v == 180 ? "180" : v == 270 ? "270" : "?") : "absent");
     printf("  session on the console: %d; rotation lock (preference Locked): %d\n", onConsole(), gAgent.locked);
 }

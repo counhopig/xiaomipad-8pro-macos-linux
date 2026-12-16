@@ -803,19 +803,18 @@ void ssClosePort(void *, int stream)
 
 // The services whose properties are the streams' conditions, found by class:
 // looked up every 2 s for 2 minutes, then every 30 s; retained once found. Their property-change messages (NativeGopDisplay's
-// sm8750-display-power, ErhaiKeyboard's cover) wake the main thread at once; the properties are read on each of its passes.
+// sm8750-display-power, PianoKeyboard's cover) wake the main thread at once; the properties are read on each of its passes.
 struct Watched {
   const char *cls;
-  const char *altCls;
   IOService *service;
   uint64_t next;
   unsigned lookups;
   IONotifier *interest;
 };
-Watched gDisplay = {"NativeGopDisplay", nullptr, nullptr, 0, 0, nullptr},
-        gKeyboard = {"ErhaiKeyboard", "PianoKeyboard", nullptr, 0, 0, nullptr};
+Watched gDisplay = {"NativeGopDisplay", nullptr, 0, 0, nullptr},
+        gKeyboard = {"PianoKeyboard", nullptr, 0, 0, nullptr};
 
-// Runs in the sender's context (NativeGopDisplay's gated power change, ErhaiKeyboard/PianoKeyboard's thread): only wakes the main thread.
+// Runs in the sender's context (NativeGopDisplay's gated power change, PianoKeyboard's thread): only wakes the main thread.
 IOReturn conditionChanged(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
 {
   if (type == kIOMessageServicePropertyChange) wake(&gMainEvents, kEvConditions);
@@ -845,15 +844,10 @@ IOService *watched(Watched &w, uint64_t now)
 {
   if (w.service || now < w.next) return w.service;
   w.next = now + (++w.lookups < 60 ? 2000 : 30000);
-  const char *matchedCls = w.cls;
   w.service = findServiceByClass(w.cls);
-  if (!w.service && w.altCls) {
-    w.service = findServiceByClass(w.altCls);
-    if (w.service) matchedCls = w.altCls;
-  }
   if (w.service) {
     w.interest = w.service->registerInterest(gIOGeneralInterest, conditionChanged, nullptr, nullptr);
-    note("streams: found %s (its properties are conditions of the streams%s)", matchedCls, w.interest ? ", its changes wake the thread" : "");
+    note("streams: found %s (its properties are conditions of the streams%s)", w.cls, w.interest ? ", its changes wake the thread" : "");
   }
   return w.service;
 }
@@ -876,13 +870,8 @@ SsConditions readConditions(uint64_t now)
   SsConditions c;
   IOService *display = watched(gDisplay, now), *keyboard = watched(gKeyboard, now);
   c.display = int(property(display, "sm8750-display-power", -1));   // unknown (not yet published) counts as on
-  int64_t lid = property(keyboard, "erhai-keyboard-hall", -1);
-  if (lid < 0) lid = property(keyboard, "piano-keyboard-hall", -1);
-  c.lid = int(lid);
-  int64_t attached = property(keyboard, "erhai-keyboard-attached", -1);
-  if (attached < 0) attached = property(keyboard, "CoverConnected", -1);
-  if (attached < 0) attached = property(keyboard, "piano-keyboard-attached", 0);
-  c.attached = attached == 1;
+  c.lid = int(property(keyboard, "piano-keyboard-hall", -1));
+  c.attached = property(keyboard, "piano-keyboard-attached", 0) == 1;
   if (!gArgs.als) {
     c.light_consumer = 0;
     gLightWhy = "sm8750-sensors-als=0";
