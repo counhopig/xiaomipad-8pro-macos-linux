@@ -1007,6 +1007,48 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             build['collection_link_version'](False, '0' * 64, groups)
 
+    def test_piano_video_requires_a_single_matching_pin_and_verified_bytes(self):
+        repo = cloned_repo(self.root, ['tools', 'boards', 'pins', 'firmware'])
+        build = runpy.run_path(str(repo / 'tools/build'))
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        stage = desktop['video_firmware']
+        inputs = self.root / 'inputs'
+        member = build['load_board']()['video']['firmware_path']
+        local = inputs / 'piano-firmware' / member
+        vendor = repo / 'firmware/vendor/piano' / member
+        self.assertIsNone(stage(inputs))
+        manifest = repo / 'boards/piano/kc-modules.txt'
+        manifest.write_text(manifest.read_text() + '\nSm8750Video\n')
+        pins = repo / 'pins/vendor-firmware.lock.toml'
+        blob = b'video test fixture'
+        record = (f'[[file]]\npath = "{member}"\nsize = {len(blob)}\n'
+                  f'sha256 = "{hashlib.sha256(blob).hexdigest()}"\n')
+        pins.write_text(record)
+        with self.assertRaisesRegex(ValueError, 'Missing video firmware'):
+            stage(inputs)
+        local.parent.mkdir(parents=True)
+        for invalid in (blob[:-1], bytes(len(blob))):
+            local.write_bytes(invalid)
+            with self.assertRaisesRegex(ValueError, 'video firmware', msg=invalid):
+                stage(inputs)
+        local.write_bytes(blob)
+        self.assertEqual(stage(inputs), (local, 'Library/Firmware/' + member))
+        vendor.parent.mkdir(parents=True, exist_ok=True)
+        vendor.write_bytes(bytes(len(blob)))
+        with self.assertRaisesRegex(ValueError, 'video firmware'):
+            stage(inputs)
+        vendor.write_bytes(blob)
+        self.assertEqual(stage(inputs), (vendor, 'Library/Firmware/' + member))
+        version = build['video_version']()
+        pins.write_text(record.replace(f'size = {len(blob)}', 'size = 1'))
+        self.assertNotEqual(build['video_version'](), version)
+        for bad in (record.replace(member, 'other'), record * 2):
+            pins.write_text(bad)
+            with self.assertRaises(ValueError):
+                stage(inputs)
+            with self.assertRaises(ValueError):
+                build['video_version']()
+
     def test_piano_keyboard_key_and_staged_input_removal(self):
         repo = cloned_repo(self.root, ['tools', 'boards', 'drivers'])
         build = runpy.run_path(str(repo / 'tools/build'))

@@ -124,6 +124,10 @@ def video_firmware(inputs=None):
         src = Path(inputs) / f'{board}-firmware' / member
     if not src.is_file():
         raise ValueError(f'Missing video firmware {member}: expected {src}')
+    pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())['file']
+    pin, = [entry for entry in pins if entry['path'] == member]
+    if src.stat().st_size != pin['size'] or hashlib.sha256(src.read_bytes()).hexdigest() != pin['sha256']:
+        raise ValueError(f'Invalid video firmware, expected the board pin: {src}')
     return src, 'Library/Firmware/' + member
 
 

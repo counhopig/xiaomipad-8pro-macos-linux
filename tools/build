@@ -485,7 +485,7 @@ def policy_version():
 def video_version():
     board = load_board()['video']
     pins = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file']
-    fw_pin = next(entry for entry in pins if entry['path'] == board['firmware_path'])
+    fw_pin, = [entry for entry in pins if entry['path'] == board['firmware_path']]
     state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('video'))
     video = REPO / 'drivers/soc/video'
