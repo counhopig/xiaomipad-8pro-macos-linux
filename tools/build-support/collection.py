@@ -26,6 +26,10 @@ MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDispla
            'ErhaiBacklight',
            'ErhaiKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
            'Sm8750Dp', 'Sm8750Camera')
+_board_modules = SUPPORT.parents[1] / 'boards' / os.environ.get('BOARD', 'erhai') / 'kc-modules.txt'
+if _board_modules.is_file():
+    MODULES = tuple(line.split('#', 1)[0].strip() for line in _board_modules.read_text().splitlines()
+                    if line.split('#', 1)[0].strip())
 
 
 TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
@@ -412,11 +416,13 @@ def main():
         normalized = staging / 'desktop_collection.normalized.bin'
         subprocess.run(['python3', support / 'normalize-bluetooth-codeless.py', base, normalized], check=True)
         # The USB profile gates these two IOResources personalities itself.
-        index = MODULES.index('Sm8750Bluetooth')
-        bluetooth = json.loads(specs[index].read_text())
-        del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
-        specs[index] = staging / 'Sm8750Bluetooth.json'
-        specs[index].write_text(json.dumps(bluetooth))
+        bluetooth = None
+        if 'Sm8750Bluetooth' in MODULES:
+            index = MODULES.index('Sm8750Bluetooth')
+            bluetooth = json.loads(specs[index].read_text())
+            del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
+            specs[index] = staging / 'Sm8750Bluetooth.json'
+            specs[index].write_text(json.dumps(bluetooth))
         # Stamp every locally linked descriptor, including codeless bundles.
         identity = runpy.run_path('/project/tools/project_identity.py')
         descriptors = [json.loads(path.read_text()) for path in specs]
@@ -451,7 +457,8 @@ def main():
         compacted = staging / 'collection.compact.bin'
         subprocess.run(['python3', support / 'compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
-        verify_bluetooth_stack(candidate, bluetooth, json.loads((OBJECT_STANDIN := specs[MODULES.index('ARMPlatformStandIn')]).read_text()))
+        if bluetooth is not None:
+            verify_bluetooth_stack(candidate, bluetooth, json.loads((OBJECT_STANDIN := specs[MODULES.index('ARMPlatformStandIn')]).read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]
         readback(candidate, {s['bundle'] for s in descriptors if 'objects' in s},
                  {s['bundle'] for s in descriptors if 'objects' not in s})

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build keys of the Qualcomm audio processor and the board playback transport."""
+import os
 import ast
 import hashlib
 import json
@@ -133,8 +134,9 @@ def compiler_inputs(group=None):
     return digest.digest()
 
 
-def version():
-    board = tomllib.loads((PROJECT/'boards/erhai/board.toml').read_text())
+def version(inputs=None):
+    board_name = os.environ.get('BOARD', 'erhai')
+    board = tomllib.loads(((PROJECT / 'boards' / board_name / 'board.toml')).read_text())
     digest = hashlib.sha256(repr((board['audio'], board['adsp'])).encode())
     digest.update(compiler_inputs('audio'))
     files = [LOCK, Path(__file__), PROJECT/'firmware/vendor/erhai/audio/aw88261_acf.bin',
@@ -142,6 +144,15 @@ def version():
     power = PROJECT/'drivers/soc/power'
     for folder in (AUDIO, ADSP, CAPTURE, PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
         files.extend(sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
+    board_audio = PROJECT / 'drivers/board' / board_name / 'audio'
+    if board_audio.is_dir():
+        files.extend(sorted(p for p in board_audio.rglob('*')
+                            if p.is_file() and 'tests' not in p.relative_to(board_audio).parts
+                            and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
+    if board_name == 'piano' and inputs is not None:
+        preset = Path(inputs) / 'piano-firmware/fs19xx.fsm'
+        if preset.is_file():
+            files.append(preset)
     for path in files:
         digest.update(path.read_bytes())
     return digest.hexdigest()

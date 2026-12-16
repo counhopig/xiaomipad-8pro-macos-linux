@@ -1,0 +1,30 @@
+# Piano (Xiaomi Pad 8 Pro) kernel collection module list in provider/dependency order.
+# Runtime gates for hardware probing:
+#   NativeUfs        - native-ufs-root=1 (0/absent: observation-only, controller untouched)
+#   Sm8750Gpu        - sm8750-gpu=N (0/absent: probe() declines)
+#   ErhaiButtons     - erhai-buttons=N (0/absent: probe() declines)
+#   ErhaiBacklight   - erhai-backlight=2 (other/absent: start() declines)
+#   ErhaiTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
+#   ErhaiKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
+#   Sm8750Thermal    - starts on IOPlatformExpertDevice (piano PMIH0108/PM8550 ADC connectors)
+#   ErhaiAdsp        - starts on IOPlatformExpertDevice (piano ADSP memory/GLINK/QRTR)
+#   ErhaiAudio/Out   - provider ErhaiAdsp (piano FS19xx + VA DMIC)
+#   ErhaiPower/Pump  - provider ErhaiAdsp / ErhaiPower (piano BQ27Z561 RO + SC8541 RO)
+#   ErhaiPenCharger  - provider IOResources/Sm8750TlmmIrq (piano SC96231 RO + Hall GPIOs)
+ARMPlatformStandIn
+NativeUfs
+NativeGopDisplay
+SoftwareAES
+ErhaiBootMailbox
+Sm8750Gpu
+ErhaiButtons
+Sm8750Thermal
+ErhaiTouch
+ErhaiAdsp
+ErhaiAudio
+ErhaiAudioOutput
+ErhaiPower
+ErhaiPump
+ErhaiPenCharger
+ErhaiBacklight
+ErhaiKeyboard
