@@ -10,6 +10,7 @@
 @interface TouchCanvasView : NSView
 @property (nonatomic, copy, nullable) void (^onEventText)(NSString *text);
 - (void)clearCanvas;
+- (NSString *)gestureSummary;
 @end
 
 @implementation TouchCanvasView {
@@ -20,6 +21,7 @@
     BOOL _hasPoint;
     NSUInteger _taps;
     NSUInteger _scrolls;
+    NSUInteger _preciseScrolls;
     NSUInteger _pinches;
     NSUInteger _rotates;
     NSUInteger _colorIdx;
@@ -43,9 +45,9 @@
     [_colors removeAllObjects];
     _current = nil;
     _hasPoint = NO;
-    _taps = _scrolls = _pinches = _rotates = 0;
+    _taps = _scrolls = _preciseScrolls = _pinches = _rotates = 0;
     [self setNeedsDisplay:YES];
-    if (self.onEventText) self.onEventText(@"画布已清空。请用手指点击四角靶心、拖动划线、双指滚动或缩放");
+    if (self.onEventText) self.onEventText(@"画布计数已清空。开机累计的驱动计数保留。");
 }
 
 - (NSColor *)nextColor {
@@ -56,11 +58,16 @@
     return pal[(_colorIdx++) % pal.count];
 }
 
+- (NSString *)gestureSummary {
+    return [NSString stringWithFormat:@"普通滚动 %lu · 精细滚动 %lu · 缩放 %lu · 旋转 %lu",
+            (unsigned long)_scrolls, (unsigned long)_preciseScrolls,
+            (unsigned long)_pinches, (unsigned long)_rotates];
+}
+
 - (void)notify:(NSString *)evt pt:(NSPoint)p {
     if (!self.onEventText) return;
-    self.onEventText([NSString stringWithFormat:@"%@  (%.0f, %.0f) | 点击:%lu 滚动:%lu 缩放:%lu 旋转:%lu",
-                      evt, p.x, p.y, (unsigned long)_taps, (unsigned long)_scrolls,
-                      (unsigned long)_pinches, (unsigned long)_rotates]);
+    self.onEventText([NSString stringWithFormat:@"%@ (%.0f, %.0f) · 点击 %lu · %@",
+                      evt, p.x, p.y, (unsigned long)_taps, [self gestureSummary]]);
 }
 
 - (void)mouseDown:(NSEvent *)event {
@@ -105,17 +112,21 @@
 }
 
 - (void)scrollWheel:(NSEvent *)event {
-    _scrolls++;
+    if (event.scrollingDeltaX == 0 && event.scrollingDeltaY == 0) return;
+    if (event.hasPreciseScrollingDeltas) _preciseScrolls++;
+    else _scrolls++;
     [self notify:[NSString stringWithFormat:@"滚动 Δ(%.1f, %.1f)", event.scrollingDeltaX, event.scrollingDeltaY]
               pt:_lastPoint];
 }
 
 - (void)magnifyWithEvent:(NSEvent *)event {
+    if (event.magnification == 0) return;
     _pinches++;
     [self notify:[NSString stringWithFormat:@"双指缩放 %.2f", event.magnification] pt:_lastPoint];
 }
 
 - (void)rotateWithEvent:(NSEvent *)event {
+    if (event.rotation == 0) return;
     _rotates++;
     [self notify:[NSString stringWithFormat:@"双指旋转 %.1f°", event.rotation] pt:_lastPoint];
 }
@@ -440,7 +451,7 @@
     // Pre-create reusable widgets
     _touchCanvas = [[TouchCanvasView alloc] initWithFrame:NSMakeRect(0, 36, 700, 280)];
     _touchCanvas.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-    _touchHud = [NSTextField labelWithString:@"请点击四角靶心、拖动划线、双指滚动/缩放测试触控精度"];
+    _touchHud = [NSTextField labelWithString:@"点按四角并拖动，或将指针移入画布，用触控板双指滚动和缩放。"];
     _touchHud.font = [NSFont monospacedSystemFontOfSize:11.5 weight:NSFontWeightMedium];
     __weak typeof(self) weakSelf = self;
     _touchCanvas.onEventText = ^(NSString *t) {
@@ -480,6 +491,11 @@
     _items = [DiagCore collectAllSnapshots];
     NSInteger ok = 0, warn = 0, fail = 0;
     for (DiagItem *it in _items) {
+        if ([it.key isEqualToString:@"touch"] && _touchCanvas) {
+            it.details = [it.details stringByAppendingFormat:
+                @"\n[画布收到的 AppKit 事件]\n%@\n从上次清空起统计非零事件，可能来自其他输入设备。一次手势可产生多个事件。\n",
+                [_touchCanvas gestureSummary]];
+        }
         if ([it.key isEqualToString:@"bluetooth"] && _ble) {
             NSString *state = @"正在初始化";
             switch (_ble.state) {
@@ -541,7 +557,7 @@
 
     if ([cur.key isEqualToString:@"keyboard"]) {
         NSTextField *hint = [NSTextField wrappingLabelWithString:
-                             @"请按键盘盖上的按键，或测试音量和亮度键。这里只显示最近一次键码，离开此页即清空。"];
+                             @"按键测试只显示最近一次键码，离开此页即清空。触控板测试请选「触控与手势」，在画布内双指滚动或缩放。"];
         hint.frame = NSMakeRect(0, h - 60, w, 54);
         hint.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
         hint.textColor = [NSColor secondaryLabelColor];
@@ -843,6 +859,7 @@
 
 - (void)onExportReport:(id)sender {
     (void)sender;
+    [self refreshSnapshots];
     NSError *err = nil;
     NSString *path = [DiagCore exportReportToDesktop:_items error:&err];
     if (path) {

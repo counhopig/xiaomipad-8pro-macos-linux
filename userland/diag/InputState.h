@@ -34,3 +34,10 @@ static inline DiagInputState diagButtonState(int32_t stage) {
     if (stage < 0) return DiagInputFailed;
     return stage == 6 ? DiagInputReady : DiagInputPending;
 }
+
+// A missing optional match or a past delivery error warrants a check only on an attached
+// cover with multitouch requested. The ordinary keyboard and pointer remain independent.
+static inline int diagCheckTrackpad(DiagInputState cover, int64_t requested, int matched,
+                                    int64_t lastSample, int64_t errors) {
+    return cover == DiagInputReady && requested == 1 && (!matched || lastSample == 0 || errors > 0);
+}

@@ -35,6 +35,15 @@ static void inputStates(void) {
     assert(diagCoverState(2, 6, 2, 0, "failed") == DiagInputFailed);
     assert(diagCoverState(2, 6, 2, 0, "detached") == DiagInputDetached);
     assert(diagCoverState(2, 6, 2, 1, "ok") == DiagInputReady);
+    assert(!diagCheckTrackpad(DiagInputDetached, 1, 0, 0, 3));
+    assert(!diagCheckTrackpad(DiagInputPending, 1, 0, -1, -1));
+    assert(!diagCheckTrackpad(DiagInputReady, 0, 0, 0, -1));
+    assert(!diagCheckTrackpad(DiagInputReady, -1, 0, -1, -1));
+    assert(diagCheckTrackpad(DiagInputReady, 1, 0, 1, 0));
+    assert(diagCheckTrackpad(DiagInputReady, 1, 1, 0, 0));
+    assert(diagCheckTrackpad(DiagInputReady, 1, 1, 1, 2));
+    assert(!diagCheckTrackpad(DiagInputReady, 1, 1, -1, -1));
+    assert(!diagCheckTrackpad(DiagInputReady, 1, 1, 1, 0));
     assert(diagButtonState(0) == DiagInputPending);
     assert(diagButtonState(6) == DiagInputReady);
     assert(diagButtonState(diagInputStage(0xfffffffdu)) == DiagInputFailed);

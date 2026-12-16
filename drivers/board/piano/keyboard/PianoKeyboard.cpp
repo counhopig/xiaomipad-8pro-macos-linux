@@ -671,6 +671,7 @@ class PianoKeyboard : public IOService {
   PianoKeyboardMT *fMtHid = nullptr;   // the multitouch device (piano-keyboard-mt=1)
   uint64_t fMtEpochMs = 0, fMtLastMs = 0;   // the frames' timestamp epoch (publish) and the last stamp sent
   uint32_t fMtSent = 0, fMtErrors = 0;
+  int fMtSample = -1;   // host negotiation at the last touch on this link, unknown until the first report
   IONotifier *fPublished = nullptr;
   BitI2c fBus;
   Pointer fPointer;
@@ -804,6 +805,7 @@ bool PianoKeyboard::start(IOService *provider)
        gArgs.hallActiveLow ? "active-low" : "active-high", gArgs.hallTrace, gArgs.hall2, gArgs.lid,
        (unsigned long long)piano_keyboard_firmware_size);
   setProperty("piano-keyboard", gArgs.level, 32);
+  setProperty("piano-keyboard-mt", uint64_t(gArgs.mt != 0), 32);
   PointerConfig pc;
   pc.divide = int32_t(gArgs.divide);
   pc.scrollCounts = int32_t(gArgs.scroll);
@@ -1429,16 +1431,10 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
   ++fMtSent;
   if (rc != kIOReturnSuccess && (++fMtErrors <= 5 || fMtErrors % 1000 == 0))
     note("mt: handleReport %#x (%u failures)", rc, fMtErrors);
-  if (fMtSent <= 40) {
-    char line[160] = "";
-    size_t used = 0;
-    for (unsigned i = 0; i < frame.n && used + 32 < sizeof line; ++i)
-      used += size_t(snprintf(line + used, sizeof line - used, " [%u %s %d,%d]", frame.f[i].id,
-                              frame.f[i].state == wn8030::kMtStateStart ? "start"
-                              : frame.f[i].state == wn8030::kMtStateTouching ? "on"
-                              : frame.f[i].state == wn8030::kMtStateLift ? "lift" : "gone",
-                              frame.f[i].x, frame.f[i].y));
-    note("mt frame %u to macOS: %u bytes, button %u%s", fMtSent, len, frame.button, line);
+  // The empty tail closes the sequence. Count attempts, including any failed final report.
+  if (!frame.n) {
+    setProperty("piano-keyboard-mt-attempts", uint64_t(fMtSent), 32);
+    setProperty("piano-keyboard-mt-errors", uint64_t(fMtErrors), 32);
   }
 }
 
@@ -1542,6 +1538,8 @@ void PianoKeyboard::coverAttached(uint8_t state)
   if (fGate.attach(on)) releaseAll();
   if (fCover.observeAttach(state)) {
     const KeyboardLink next = fCover.link();
+    fMtSample = -1;
+    removeProperty("piano-keyboard-mt-sample");
     setProperty("piano-keyboard-link", linkName(next));
     setProperty("piano-keyboard-attached", uint64_t(next == KeyboardLink::ok), 32);
     setProperty("erhai-keyboard-attached", uint64_t(next == KeyboardLink::ok), 32);
@@ -1673,6 +1671,10 @@ void PianoKeyboard::dispatch(const Report &r)
     const uint64_t now = nowMs();
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
     const uint32_t session = fMtHid ? fMtHid->fFeatures.session() : 0;
+    if (fMtSample != int(session != 0)) {
+      fMtSample = int(session != 0);
+      setProperty("piano-keyboard-mt-sample", uint64_t(fMtSample), 32);
+    }
     const unsigned n = fPointer.touch(r.bytes, now, out, fMtHid ? &mo : nullptr, session);
     for (unsigned i = 0; i < n; ++i) {
       const IOReturn rc = send(Kind::touchpad, out[i], kPointerBytes);
@@ -1694,9 +1696,9 @@ void PianoKeyboard::dispatch(const Report &r)
         note("gesture %u: three-finger swipe %s: %s", fSwipesSent, swipeName(swipe), fHid[0] ? (rc ? "handleReport FAILED" : "sent") : "level 1: not sent");
     }
     Gesture g;
-    if (fPointer.takeGesture(&g) && (fPointer.gestures() <= 100 || fPointer.gestures() % 20 == 0))
-      note("touch gesture %u: %u finger%s, %u ms, (%d,%d) -> (%d,%d), travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s",
-           fPointer.gestures(), g.most, g.most == 1 ? "" : "s", g.ms, g.x0, g.y0, g.x1, g.y1, g.travel, g.moves, g.scrolls,
+    if (fPointer.takeGesture(&g) && show && (fPointer.gestures() <= 100 || fPointer.gestures() % 20 == 0))
+      note("touch gesture %u: %u finger%s, %u ms, travel %u, %u moves, %u scrolls%s%s%s%s%s%s%s",
+           fPointer.gestures(), g.most, g.most == 1 ? "" : "s", g.ms, g.travel, g.moves, g.scrolls,
            !g.pressed ? "" : g.pressButton == 2 ? ", pressed (right)" : ", pressed (left)",
            g.tap == 1 ? ", TAP (left click)" : g.tap == 2 ? ", TAP (right click)" : g.tap == 4 ? ", TAP (middle click)" : "",
            g.vetoed ? ", tap dropped (a finger on the screen)" : "", g.rested ? ", a resting thumb left out" : "",

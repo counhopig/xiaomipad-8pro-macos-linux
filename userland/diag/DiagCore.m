@@ -44,6 +44,26 @@ static io_service_t findService(const char *className) {
     return IOServiceGetMatchingService(kIOMainPortDefault, match);
 }
 
+// Follow just the cover's own service chain. An unrelated USB trackpad must never
+// satisfy the check. Return the number of links observed, including partial results.
+static unsigned trackpadDepth(io_registry_entry_t parent, unsigned depth) {
+    static const char *const path[] = {"PianoKeyboardMT", "IOHIDInterface", "AppleMultitouchTrackpadHIDEventDriver"};
+    if (!parent || depth == sizeof(path) / sizeof(path[0])) return depth;
+    io_iterator_t iter = IO_OBJECT_NULL;
+    if (IORegistryEntryGetChildIterator(parent, kIOServicePlane, &iter) != KERN_SUCCESS) return depth;
+    unsigned best = depth;
+    io_registry_entry_t child;
+    while ((child = IOIteratorNext(iter))) {
+        if (IOObjectConformsTo(child, path[depth])) {
+            unsigned observed = trackpadDepth(child, depth + 1);
+            if (observed > best) best = observed;
+        }
+        IOObjectRelease(child);
+    }
+    IOObjectRelease(iter);
+    return best;
+}
+
 static NSDictionary *copyServiceProps(io_service_t svc) {
     if (svc == IO_OBJECT_NULL) return @{};
     CFMutableDictionaryRef dict = NULL;
@@ -411,7 +431,7 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
 + (DiagItem *)probeTouch {
     DiagItem *item = [DiagItem new];
     item.key = @"touch";
-    item.title = @"触控屏 (NT36532E)";
+    item.title = @"触控与手势";
     io_service_t svc = findService("PianoTouch");
     NSDictionary *p = copyServiceProps(svc);
     if (svc != IO_OBJECT_NULL) IOObjectRelease(svc);
@@ -451,11 +471,12 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
 + (DiagItem *)probeKeyboardAndButtons {
     DiagItem *item = [DiagItem new];
     item.key = @"keyboard";
-    item.title = @"键盘盖与物理按键 (WN8030 + PON)";
+    item.title = @"键盘盖、触控板与按键";
     NSMutableString *det = [NSMutableString string];
 
     io_service_t kbd = findService("PianoKeyboard");
     NSDictionary *kp = copyServiceProps(kbd);
+    const unsigned depth = trackpadDepth(kbd, 0);
     if (kbd != IO_OBJECT_NULL) IOObjectRelease(kbd);
 
     io_service_t btn = findService("ErhaiButtons");
@@ -500,6 +521,26 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     }
     appendKV(det, @"Status", coverText);
 
+    int64_t requested = -1, sample = -1, attempts = -1, errors = -1;
+    propInt64(kp, @"piano-keyboard-mt", &requested);
+    if (cover == DiagInputReady) propInt64(kp, @"piano-keyboard-mt-sample", &sample);
+    propInt64(kp, @"piano-keyboard-mt-attempts", &attempts);
+    propInt64(kp, @"piano-keyboard-mt-errors", &errors);
+    [det appendString:@"\n[键盘盖触控板]\n"];
+    appendKV(det, @"MT requested", requested < 0 ? @"未知" : requested ? @"开启" : @"关闭，使用普通指针和滚轮");
+    appendKV(det, @"PianoKeyboardMT", depth >= 1 ? @"已发布" : @"未观察到");
+    appendKV(det, @"Trackpad driver", depth == 3 ? @"AppleMultitouchTrackpadHIDEventDriver" : @"未观察到匹配");
+    appendKV(det, @"Last touch", sample < 0 ? @"暂无协商采样" : sample ? @"已观察到主机协商" : @"未观察到主机协商");
+    appendKV(det, @"MT attempts / errors", attempts >= 0 && errors >= 0 ?
+             [NSString stringWithFormat:@"%lld / %lld（开机累计，手势结束时更新）", attempts, errors] : @"暂无完整帧统计");
+    [det appendString:@"  协商和上报次数只反映驱动状态。请在「触控与手势」画布验证滚动和缩放。\n"];
+    NSMutableDictionary *mt = [@{@"mtEndpointSeen": @(depth >= 1), @"trackpadDriverSeen": @(depth == 3)} mutableCopy];
+    if (requested >= 0) mt[@"mtRequested"] = @(requested);
+    if (sample >= 0) mt[@"mtHostAtLastTouch"] = @(sample);
+    if (attempts >= 0) mt[@"mtFrameAttempts"] = @(attempts);
+    if (errors >= 0) mt[@"mtFrameErrors"] = @(errors);
+    item.metrics = mt;
+
     [det appendString:@"\n[Physical Buttons]\n"];
     if (bp.count > 0) {
         int64_t raw = 0;
@@ -514,6 +555,10 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     appendKV(det, @"Status", buttonText);
 
     if (buttons == DiagInputFailed || cover == DiagInputFailed) item.status = DiagStatusFail;
+    else if (diagCheckTrackpad(cover, requested, depth == 3, sample, errors)) {
+        item.status = DiagStatusWarn;
+        coverText = @"键盘盖已连接 · 请查看触控板详情";
+    }
     else if (buttons == DiagInputReady && (cover == DiagInputReady || cover == DiagInputDetached)) item.status = DiagStatusOK;
     else item.status = kp.count || bp.count ? DiagStatusWarn : DiagStatusUnavailable;
     item.summary = [NSString stringWithFormat:@"%@ · %@", buttonText, coverText];
