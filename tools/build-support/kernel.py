@@ -190,8 +190,8 @@ def build_kernel(incremental=False):
     linker = f'-Wl,-no_fixup_chains -Wl,-threaded_starts_section -Wl,-oso_prefix,{WORK}/ -L{firehose} -lfirehose_kernel'
     identity = runpy.run_path(str(PROJECT / 'tools/project_identity.py'))
     xnu_version = tomllib.loads((PROJECT / 'pins/kernel.lock.toml').read_text())['xnu']['version']
-    env = dict(os.environ, KERNEL_BUILDER='yzddmr6',
-               KERNEL_BUILD_OBJROOT=f"onepluspad-2pro-macos-{identity['version']()}/{xnu_version}",
+    env = dict(os.environ, KERNEL_BUILDER=identity['OWNER'],
+               KERNEL_BUILD_OBJROOT=f"{identity['NAME']}-{identity['version']()}/{xnu_version}",
                XNU_ARCH='arm64e', XNU_OBJ='native', XNU_ARM_DT_PLATFORM='1',
                XNU_ARMCPU='1', XNU_TREE='../k27/xnu', KDK='kdk', XNU_SOURCE_CORECRYPTO14='0',
                CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers',

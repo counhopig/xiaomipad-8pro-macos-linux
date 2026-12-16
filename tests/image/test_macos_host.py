@@ -141,7 +141,7 @@ class MacOSHostSupportTest(unittest.TestCase):
             enc.restype = ctypes.c_size_t
             enc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p,
                             ctypes.c_size_t, ctypes.c_void_p, ctypes.c_int]
-            sample = b'OnePlus Pad 2 Pro native macOS build! ' * 512
+            sample = b'Native macOS compression round trip. ' * 512
             out = ctypes.create_string_buffer(len(sample) + 4096)
             packed_len = enc(out, len(out), sample, len(sample), None, 0x801)
             self.assertGreater(packed_len, 0)

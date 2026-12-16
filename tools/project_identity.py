@@ -8,10 +8,11 @@ import subprocess
 import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
+OWNER = 'counhopig'
 NAME = 'xiaomipad-8pro-macos-linux'
 # The UniXNU/DarwinBoot revision of boot/darwin/DarwinBoot (see NOTICE); it names the loader in the firmware identity.
 DARWINBOOT = '8544957e04bdc43e2aac9243764ac16979f15c42'
-URL = 'https://github.com/counhopig/' + NAME
+URL = f'https://github.com/{OWNER}/{NAME}'
 # README of the installed identity directory, in both documentation languages.
 README = {
     'README': f"""小米平板 8 Pro 原生 macOS
@@ -62,7 +63,7 @@ def bundle(info, descriptor):
         raise ValueError('Bundle copyright must be a string')
     info['CFBundleVersion'] = info['CFBundleShortVersionString'] = version()
     prefix = f'{authors}; ' if authors else ''
-    info['NSHumanReadableCopyright'] = prefix + 'Copyright © 2026 yzddmr6 · github.com/counhopig/' + NAME
+    info['NSHumanReadableCopyright'] = prefix + f'Copyright © 2026 yzddmr6 · github.com/{OWNER}/{NAME}'
     return info
 
 
