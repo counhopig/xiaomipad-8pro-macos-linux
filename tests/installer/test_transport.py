@@ -95,7 +95,7 @@ class TransportTest(unittest.TestCase):
 
     def test_installer_port_is_chosen_by_tablet_serial(self):
         # The trial boot's macOS debug gadget adds ACM ports with its own serial number next to the installer's.
-        ports = {'/dev/ttyACM0': 'ERHAIDBG', '/dev/ttyACM1': 'ERHAIDBG', '/dev/ttyACM2': '28330443'}
+        ports = {'/dev/ttyACM0': 'PIANODBG', '/dev/ttyACM1': 'PIANODBG', '/dev/ttyACM2': '28330443'}
         with unittest.mock.patch.object(transport.glob, 'glob', lambda p: sorted(ports) if 'ttyACM' in p else []), \
                 unittest.mock.patch.object(transport, 'UDEV', Path('/nonexistent/udev')), \
                 unittest.mock.patch.object(transport, 'usb_serial', lambda tty: ports['/dev/' + tty]):
@@ -105,7 +105,7 @@ class TransportTest(unittest.TestCase):
     def test_installer_port_waits_for_udev(self):
         # 12-10: a freshly booted RAM installer's node was opened before udev had given it the plugdev group (EACCES).
         # With udevd running, a node counts once its /dev/serial/by-id link exists, which udev makes after the rules.
-        links = {'/dev/serial/by-id/usb-Linux_USB_gadget_Erhai_RAM_installer_28330443-if00': '/dev/ttyACM2'}
+        links = {'/dev/serial/by-id/usb-Linux_USB_gadget_Piano_RAM_installer_28330443-if00': '/dev/ttyACM2'}
         found = {'/dev/ttyACM*': ['/dev/ttyACM2'], '/dev/serial/by-id/*': []}
         with tempfile.TemporaryDirectory() as tmp, \
                 unittest.mock.patch.object(transport, 'UDEV', Path(tmp)), \
@@ -120,10 +120,10 @@ class TransportTest(unittest.TestCase):
         ram = '/dev/cu.usbmodemdecafbad1'
         other = '/dev/cu.usbmodemdecafbad11'
         serialless = '/dev/cu.usbmodemfeedface1'
-        debug = [f'/dev/cu.usbmodemERHAIDBG{i}' for i in (1, 3, 5)]
+        debug = [f'/dev/cu.usbmodemPIANODBG{i}' for i in (1, 3, 5)]
         ports = [*debug, ram, other, serialless]
         registry = plistlib.dumps([
-            usb_device('ERHAIDBG', *debug),
+            usb_device('PIANODBG', *debug),
             # A downstream device must override the upstream hub's serial, even when it has none.
             usb_device('feedface', children=(
                 usb_device('decafbad', ram, kind='FixtureUSBHostDevice'),
@@ -163,9 +163,9 @@ class TransportTest(unittest.TestCase):
 
     def test_macos_serial_waits_past_debug_ports_for_the_ram_installer(self):
         ram = '/dev/cu.usbmodemdecafbad1'
-        debug = [f'/dev/cu.usbmodemERHAIDBG{i}' for i in (1, 3, 5)]
+        debug = [f'/dev/cu.usbmodemPIANODBG{i}' for i in (1, 3, 5)]
         ports = iter([debug, [*debug, ram]])
-        debug_device = usb_device('ERHAIDBG', *debug)
+        debug_device = usb_device('PIANODBG', *debug)
         registries = [plistlib.dumps([debug_device]), plistlib.dumps([debug_device, usb_device('decafbad', ram)])]
         with unittest.mock.patch.object(transport.glob, 'glob', lambda p: next(ports) if 'usbmodem' in p else []), \
                 unittest.mock.patch.object(transport.subprocess, 'check_output', side_effect=registries), \

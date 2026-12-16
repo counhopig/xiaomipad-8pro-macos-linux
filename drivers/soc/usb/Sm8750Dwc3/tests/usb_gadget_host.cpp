@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of the Sm8750Dwc3 gadget core (Dwc3Gadget.h + UsbDescriptors.h) against a model of the DWC3's command, TRB and
 // event interface: enumeration as macOS does it, SET_ADDRESS timing, configuration, CDC-ACM class requests, bulk IN (with the
-// zero-length packet rule) and OUT, stall of unknown requests, bus reset, full speed. Without the network function every
-// descriptor is checked against the bytes of the ACM-only device as it was before the network function existed (golden FNV-1a
-// sums); with it (sm8750-usb-net=1) the configuration is parsed as a host would, then the NCM requests, the alternate setting, the
-// notifications, NTBs both ways (decoded by this file's own reading of NCM 1.0), the zero-length packet rule and the TX FIFO plan.
+// zero-length packet rule) and OUT, stall of unknown requests, bus reset, full speed. The device and ACM configuration keep the
+// original FNV-1a pins. Check Xiaomi strings byte for byte. With the network function (sm8750-usb-net=1) parse the configuration
+// as a host would, then test the NCM requests, alternate settings, notifications, NTBs in both directions, the zero-length
+// packet rule and the TX FIFO plan.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. usb_gadget_host.cpp -o /tmp/usb_gadget_host && /tmp/usb_gadget_host
 #include "Dwc3Gadget.h"
 #include <cassert>
@@ -349,6 +349,15 @@ static std::string desc(unsigned (*f)(uint8_t *, unsigned, unsigned, unsigned), 
   uint8_t buf[512];
   return std::string(reinterpret_cast<const char *>(buf), f(buf, sizeof buf, a, b));
 }
+static bool labelMatches(const std::string &descriptor, const char *text)
+{
+  const size_t length = std::strlen(text);
+  if (descriptor.size() != 2 + 2 * length || uint8_t(descriptor[0]) != descriptor.size() || descriptor[1] != 3) return false;
+  for (size_t i = 0; i < length; ++i)
+    if (descriptor[2 + 2 * i] != text[i] || descriptor[3 + 2 * i] != 0) return false;
+  return true;
+}
+
 static void goldenDescriptors()
 {
   uint8_t buf[512];
@@ -364,10 +373,14 @@ static void goldenDescriptors()
   CHECK(fnv(std::string(reinterpret_cast<const char *>(buf), n)) == 0x12889be8);
   n = qualifierDescriptor(buf, sizeof buf);
   CHECK(fnv(std::string(reinterpret_cast<const char *>(buf), n)) == 0x25c0b27a);
-  static const unsigned strings[7] = {0xa84732ed, 0xa9f877ff, 0x814500d5, 0x6f1e5514, 0xf949fa59, 0xe35ce14e, 0xa5c4af35};
+  static const unsigned strings[] = {0xa84732ed, 0xa9f877ff};
+  static const char *const labels[] = {"piano macOS debug", "PIANODBG", "piano kernel console",
+                                       "piano user pipe", "piano input", "piano network"};
   for (unsigned i = 0; i < 10; ++i) {
     const std::string acm = desc(stringDescriptor, i, kStringCountAcm), all = desc(stringDescriptor, i, kStringCount);
-    if (i < 7) CHECK(fnv(acm) == strings[i] && acm == all);
+    if (i < 2) CHECK(fnv(acm) == strings[i]);
+    if (i >= 2 && i <= 7) CHECK(labelMatches(all, labels[i - 2]));
+    if (i < 7) CHECK(acm == all);
     else CHECK(acm.empty() && (i < kStringCount) == !all.empty());
   }
 }
@@ -763,13 +776,14 @@ static void scenario(unsigned P, bool net, bool quiet)
           addresses[3] == 0x83 && addresses[4] == 0x04 && addresses[5] == 0x84);
     if (P == 3) CHECK(addresses[6] == 0x85 && addresses[7] == 0x06 && addresses[8] == 0x86);
     if (net) CHECK(addresses[3 * P] == 0x87 && addresses[3 * P + 1] == 0x08 && addresses[3 * P + 2] == 0x88);
-    // The input port's functions are named "erhai input" (string 6).
+    // The input port's functions are named "piano input" (string 6).
     if (P == 3) CHECK(uint8_t(config[9 + 2 * 66 + 7]) == 6 && uint8_t(config[9 + 2 * 66 + 8 + 8]) == 6);
   }
   std::string lang = controlIn(h, g, setupBytes(0x80, 6, 0x0300, 0, 255));
   CHECK(lang.size() == 4 && uint8_t(lang[2]) == 0x09 && uint8_t(lang[3]) == 0x04);
   std::string product = controlIn(h, g, setupBytes(0x80, 6, 0x0302, 0x0409, 255));
-  CHECK(product.size() == 2 + 2 * std::strlen("erhai macOS debug") && product[2] == 'e' && product[3] == 0);
+  CHECK(labelMatches(product, "piano macOS debug"));
+  CHECK(labelMatches(controlIn(h, g, setupBytes(0x80, 6, 0x0303, 0x0409, 255)), "PIANODBG"));
   std::string truncated = controlIn(h, g, setupBytes(0x80, 6, 0x0302, 0x0409, 2));
   CHECK(truncated.size() == 2);
   std::string qualifier = controlIn(h, g, setupBytes(0x80, 6, 0x0600, 0, 10));
@@ -780,7 +794,7 @@ static void scenario(unsigned P, bool net, bool quiet)
   if (!net) CHECK(stalls(h, g, setupBytes(0x80, 6, 0x0307, 0x0409, 255)));   // the ACM-only device has no string 7
   if (net) {   // the function's name and the Mac's MAC address (iMACAddress: 12 hex digits, UTF-16)
     const std::string name = controlIn(h, g, setupBytes(0x80, 6, 0x0307, 0x0409, 255));
-    CHECK(name.size() == 2 + 2 * std::strlen("erhai network") && name[2] == 'e');
+    CHECK(labelMatches(name, "piano network"));
     const std::string mac = controlIn(h, g, setupBytes(0x80, 6, 0x0308, 0x0409, 255));
     CHECK(mac.size() == 26 && uint8_t(mac[0]) == 26 && uint8_t(mac[1]) == 3);
     std::string hex;

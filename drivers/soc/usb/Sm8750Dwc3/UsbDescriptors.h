@@ -16,10 +16,10 @@ constexpr unsigned kPorts = 3, kPortConsole = 0, kPortPipe = 1, kPortInput = 2;
 // pid.codes test VID/PID (1209:0001, "for private testing"); sm8750-usb-pid=<n> overrides the PID.
 constexpr uint16_t kVendor = 0x1209, kProduct = 0x0001, kRelease = 0x0100;
 // Fixed strings only: no unit serial (docs/drivers/README.md privacy rule). Port p's functions are named by string 4 + p. Strings 7
-// and 8 exist only with the network function (the ACM-only device has exactly the strings it always had): its name and the MAC
+// and 8 exist only with the network function (the ACM-only device stops at index 6): its name and the MAC
 // address of the Mac's end of the link (iMACAddress: 12 hex digits, the first the high nibble of the first byte).
-constexpr const char *kStrings[] = {nullptr, "UniXNU", "erhai macOS debug", "ERHAIDBG", "erhai kernel console", "erhai user pipe",
-                                    "erhai input", "erhai network", "025049414E03"};
+constexpr const char *kStrings[] = {nullptr, "UniXNU", "piano macOS debug", "PIANODBG", "piano kernel console", "piano user pipe",
+                                    "piano input", "piano network", "025049414E03"};
 constexpr unsigned kStringCount = sizeof kStrings / sizeof kStrings[0], kStringCountAcm = 7;
 constexpr uint8_t kStrNet = 7, kStrNetMac = 8;
 // Locally administered, fixed per build, derived from nothing on the tablet ("PIAN" as the Wi-Fi placeholder 02:50:49:41:4e:01):

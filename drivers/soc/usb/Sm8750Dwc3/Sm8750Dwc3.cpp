@@ -763,7 +763,7 @@ void monitorThread(void *, wait_result_t)
     gLineReady = false;
     IOLockUnlock(gLock);
     execute(line);
-    consoleWrite("erhai> ", 7, true);
+    consoleWrite("piano> ", 7, true);
   }
 }
 
@@ -981,11 +981,11 @@ struct KernelHal {
       // resumes where the last stopped, so a host that reconnects gets each line once (desk1, usb-device-debug.md section 18).
       const LogCursor::Start how = gLog.ok ? gLog.cur.open(gArgs.replay != 0, gArgs.replay == 2) : LogCursor::Start::now;
       if (how == LogCursor::Start::resume)
-        cnotice("\nSm8750Dwc3: erhai kernel console on USB (sm8750-usb=%u), session %u: the log resumes where the last session stopped "
+        cnotice("\nSm8750Dwc3: piano kernel console on USB (sm8750-usb=%u), session %u: the log resumes where the last session stopped "
                 "(%llu bytes; a few lines may repeat). Type 'help'.\n", gArgs.level, gLog.cur.sessions,
                 (unsigned long long)gLog.cur.behind());
       else
-        cnotice("\nSm8750Dwc3: erhai kernel console on USB (sm8750-usb=%u)%s. Type 'help'.\n", gArgs.level,
+        cnotice("\nSm8750Dwc3: piano kernel console on USB (sm8750-usb=%u)%s. Type 'help'.\n", gArgs.level,
                 how == LogCursor::Start::replay ? "; the retained boot log follows" : "");
       gLive = true;
     }
@@ -1760,7 +1760,7 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
   const unsigned wanted = gArgs.hid ? 3 : 2, ports = inEps >= 2 * wanted + 1 ? wanted : inEps >= 5 ? 2 : 1;
   bool net = gArgs.net != 0 && inEps >= kNetInEndpoints;
   note("core %s, %u IN endpoints: %u ACM port(s)%s%s", dwc31 ? "DWC_usb31/32" : "DWC_usb3", inEps, ports,
-       gArgs.hid && ports < 3 ? " (no input port: it needs 7 IN endpoints)" : gArgs.hid ? " (port 2: erhai input)" : "",
+       gArgs.hid && ports < 3 ? " (no input port: it needs 7 IN endpoints)" : gArgs.hid ? " (port 2: piano input)" : "",
        net ? " + the CDC-NCM network function (interfaces after the ports, endpoints 7 and 8)" :
        gArgs.net ? " (no network function: it needs 9 IN endpoints)" : "");
   stage(12, "takeover: halt");
@@ -2509,7 +2509,7 @@ void sm8750net::usbKick() { gWake.kick(); }
 // keyboard, 1 the pointer), so the reports are the cover's. Own product ID and names; nothing typed is ever logged, only counts.
 namespace {
 constexpr uint32_t kHidProductId = 0x5055;   // 'PU'; vendor 0x1AF4 as ErhaiButtons/ErhaiKeyboard (tooling/k27/kext/Sm8750Dwc3.json)
-const char *const kHidProducts[2] = {"Erhai USB Keyboard", "Erhai USB Pointer"};
+const char *const kHidProducts[2] = {"Piano USB Keyboard", "Piano USB Pointer"};
 inline const sm8750_hid::DeviceInfo &hidShape(uint8_t kind) { return sm8750_hid::deviceInfo(sm8750_hid::Kind(kind)); }
 }  // namespace
 

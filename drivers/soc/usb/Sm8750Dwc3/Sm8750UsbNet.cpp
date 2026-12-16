@@ -127,7 +127,7 @@ public:
   IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
   IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
   const OSString *newVendorString() const override { return OSString::withCString("UniXNU"); }
-  const OSString *newModelString() const override { return OSString::withCString("erhai USB network (CDC-NCM)"); }
+  const OSString *newModelString() const override { return OSString::withCString("piano USB network (CDC-NCM)"); }
 
   void applyLink(bool up, uint32_t bps)
   {
