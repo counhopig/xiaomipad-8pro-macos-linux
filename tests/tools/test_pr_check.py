@@ -709,6 +709,35 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('run-kept.sh', res.stdout)
             self.assertNotIn('sim.c', res.stdout)
 
+    def test_runner_above_its_tests_directory_tracks_the_included_implementation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            root = repo / 'userland/sample'
+            (root / 'tests').mkdir(parents=True)
+            spdx = '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+            (root / 'options.h').write_text(spdx + 'int option(void);\n', encoding='utf-8')
+            (root / 'tests/args.c').write_text(
+                spdx + '#include "../options.h"\nint main(void) { return option(); }\n', encoding='utf-8')
+            launcher = '#!/bin/sh\n# SPDX-License-Identifier: BSD-2-Clause-Patent\ncc "$D/tests/{}.c"\n'
+            (root / 'test-cli.sh').write_text(launcher.format('args'), encoding='utf-8')
+            (root / 'test-unknown.sh').write_text(launcher.format('missing'), encoding='utf-8')
+            run_entry(repo, 'sh userland/sample/test-cli.sh', 'sh userland/sample/test-unknown.sh')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: launch a test below the script')
+            run_git(repo, 'checkout', '-q', '-b', 'remove')
+            run_git(repo, 'rm', '-q', 'userland/sample/test-cli.sh', 'userland/sample/test-unknown.sh')
+            message = ['-m', 'sample: remove runners', '-m', 'Check nested test subjects.']
+            run_git(repo, 'commit', '-q', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertRegex(res.stdout, r'FAIL dead .*:userland/sample/test-cli\.sh:')
+            self.assertRegex(res.stdout, r'FAIL dead .*:userland/sample/test-unknown\.sh:')
+
+            run_git(repo, 'rm', '-q', 'userland/sample/tests/args.c', 'userland/sample/options.h')
+            run_git(repo, 'commit', '-q', '--amend', *message)
+            res = self.run_check(repo, '--base', 'main', '--no-tests')
+            self.assertNotIn('test-cli.sh', res.stdout)
+            self.assertRegex(res.stdout, r'FAIL dead .*:userland/sample/test-unknown\.sh:')
+
     def test_removing_a_test_nothing_runs_is_not_a_deleted_test(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = init_sample_repo(tmp)

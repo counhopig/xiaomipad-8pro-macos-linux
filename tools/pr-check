@@ -521,7 +521,7 @@ def _in_tree(rev, path):
     return git('rev-parse', '--verify', '-q', f'{rev}:{path}', check=False) is not None
 
 
-NAMED_SOURCE = re.compile(r'[\w.-]+\.(?:c|cc|cpp|h|hpp|m|mm)\b')
+NAMED_SOURCE = re.compile(r'(?:(?<![\w.-])tests/)?[\w.-]+\.(?:c|cc|cpp|h|hpp|m|mm)\b')
 SOURCE_SUFFIXES = ('.c', '.cc', '.cpp', '.h', '.hpp', '.m', '.mm')
 RUNNER_SUFFIXES = ('', '.sh', '.py')
 GLOB = re.compile(r'[^\s"\'()\[\],=;|&<>`]*\*[^\s"\'()\[\],=;|&<>`]*')
@@ -535,10 +535,12 @@ def _subjects(rev, path, seen):
     found = []
     for line in show(rev, path):
         match = None if script else QUOTED_INCLUDE.match(line)
-        names = [os.path.basename(n) for n in NAMED_SOURCE.findall(line)] if script else [match.group(1)] if match else []
+        names = NAMED_SOURCE.findall(line) if script else [match.group(1)] if match else []
         for name in names:
-            for directory in (here, os.path.dirname(here)):
-                candidate = os.path.normpath(os.path.join(directory, name))
+            # A launcher can live above tests/. Prefer that path to a coincidental sibling basename.
+            relatives = (name, os.path.basename(name)) if script and '/' in name else (name,)
+            directories = (here, os.path.dirname(here))
+            for candidate in (os.path.normpath(os.path.join(d, rel)) for rel in relatives for d in directories):
                 if _in_tree(rev, candidate):
                     if not is_test(candidate):
                         found.append(candidate)
