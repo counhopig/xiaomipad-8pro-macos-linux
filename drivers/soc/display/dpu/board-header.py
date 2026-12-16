@@ -15,30 +15,6 @@ _DSC11_10BPC_8BPP_MIN_QP = (0, 4, 5, 5, 7, 7, 7, 7, 7, 7, 9, 9, 9, 11, 17)
 _DSC11_10BPC_8BPP_MAX_QP = (8, 8, 9, 10, 11, 11, 11, 12, 13, 14, 15, 16, 17, 17, 19)
 _DSC11_10BPC_8BPP_BPG_OFF = (2, 0, 0, -2, -4, -6, -8, -8, -8, -10, -10, -12, -12, -12, -12)
 
-# NT36532 P81 refresh-rate register groups (b2, b3) per mode Hz.
-_NT36532_RATE_REGS = {
-    144: (0x00, 0x00),
-    120: (0x91, 0x40),
-    90: (0x00, 0x80),
-    60: (0x91, 0x40),
-}
-
-# NT36532 P81 CSOT (42-02-0a) vendor block replaced by [0xbc, 0x77, 0x07] on BOE (35-02-0b).
-_NT36532_CSOT_VENDOR = [
-    [0xc4, 0x82],
-    [0xff, 0x26],
-    [0xfb, 0x01],
-    [0x3b, 0x06],
-    [0x4b, 0x06],
-    [0xff, 0x22],
-    [0xfb, 0x01],
-    [0xc4, 0x06],
-]
-_NT36532_BOE_VENDOR = [
-    [0xbc, 0x77, 0x07],
-]
-
-
 def _div_round_up(a, b):
     return (a + b - 1) // b
 
@@ -139,32 +115,6 @@ def _strip_rate_regs(cmds):
     return out
 
 
-def _derive_piano_boe_on_commands(csot_cmds):
-    """Derive NT36532 BOE (35-02-0b) on-commands from the CSOT (42-02-0a) sequence."""
-    cmds = _strip_rate_regs(csot_cmds)
-    out = []
-    i = 0
-    replaced_esd = False
-    replaced_vendor = False
-    while i < len(cmds):
-        if not replaced_esd and i >= 3 and cmds[i - 3:i] == [[0xff, 0x27], [0xfb, 0x01], [0xd0, 0x31]] and cmds[i] == [0xd1, 0x20]:
-            out.append([0xd1, 0x00])
-            replaced_esd = True
-            i += 1
-            continue
-        if (not replaced_vendor and i >= 2 and cmds[i - 2:i] == [[0xff, 0x2a], [0xfb, 0x01]]
-                and cmds[i:i + len(_NT36532_CSOT_VENDOR)] == _NT36532_CSOT_VENDOR):
-            out.extend([list(c) for c in _NT36532_BOE_VENDOR])
-            replaced_vendor = True
-            i += len(_NT36532_CSOT_VENDOR)
-            continue
-        out.append(list(cmds[i]))
-        i += 1
-    if not (replaced_esd and replaced_vendor):
-        raise ValueError('Could not derive NT36532 BOE sequence from CSOT on_commands')
-    return out
-
-
 def _format_cmd_array(name, cmds):
     lines = [
         f'constexpr unsigned {name}Count = {len(cmds)};',
@@ -181,14 +131,12 @@ def generate(board):
     panel = display['panel']
     dsc = panel['dsc']
     power = panel['power']
-    on = panel['on_commands']
     hidpi = display['hidpi']
     gop = tomllib.loads(board.with_name('gop.toml').read_text())['arm-io']['gop-display']
     geometry = gop['u32']
     memory = gop['u64']
 
     pw, ph = panel['active']
-    is_piano_nt36532 = 'NT36532' in panel['model'].upper() and (pw, ph) == (3200, 2136)
     backing = []
     for pct in hidpi['scales_percent']:
         lw = (pw * 100 + pct // 2) // pct
@@ -214,73 +162,18 @@ def generate(board):
     legacy_mfg_id = int(edid.get('legacy_manufacturer_id', _pnp_id(mfg_id)))
     product_name = edid.get('product_name', cfg['adt']['product']['string']['product-name'])
 
-    # Panel ID GPIO (absent on single-module boards like erhai; GPIO100 on piano).
-    if 'id_gpio' in power:
-        id_gpio = int(power['id_gpio'])
-    elif is_piano_nt36532:
-        id_gpio = 100
-    else:
-        id_gpio = 0xffffffff
-
-    # Panel reset edges: 3-edge high/low/high by default (erhai); 4-edge low/high/low/high for piano NT36532
-    # or when board.toml specifies reset_levels / 4-element reset_ms.
-    reset_ms = [int(x) for x in power['reset_ms']]
-    if 'reset_levels' in power:
-        reset_levels = [bool(x) for x in power['reset_levels']]
-        if len(reset_levels) != len(reset_ms):
-            raise ValueError('display.panel.power reset_levels and reset_ms must have the same length')
-    elif len(reset_ms) == 4:
-        reset_levels = [False, True, False, True]
-    elif is_piano_nt36532 and reset_ms == [10, 3, 3]:
-        # Fallback for piano board.toml before 4-edge reset_ms = [10, 3, 3, 15] is added.
-        reset_levels = [False, True, False, True]
-        reset_ms = [10, 3, 3, 15]
-    elif len(reset_ms) == 3:
-        reset_levels = [True, False, True]
-    else:
-        raise ValueError(f'Unsupported reset_ms length {len(reset_ms)} without explicit reset_levels')
-
-    # Rate-register support (NT36532 0xb2/0xb3 mode groups).
-    explicit_rate_regs = any('b2' in m or 'b3' in m for m in panel['modes'])
-    has_rate_regs = explicit_rate_regs or is_piano_nt36532
-
-    # Panel module variants indexed by ID pin state (0 = low, 1 = high).
-    raw_variants = panel.get('variants')
-    variants = []
-    if raw_variants:
-        for v in raw_variants:
-            v_cmds = _strip_rate_regs(v['on_commands']) if has_rate_regs else [list(c) for c in v['on_commands']]
-            variants.append({
-                'name': str(v['name']),
-                'on': v_cmds,
-                'rate_b2_first': bool(v.get('rate_b2_first', False)),
-            })
-    elif is_piano_nt36532:
-        csot_cmds = _strip_rate_regs(on)
-        boe_cmds = _derive_piano_boe_on_commands(on)
-        variants = [
-            {'name': 'p81 42-02-0a (CSOT)', 'on': csot_cmds, 'rate_b2_first': False},
-            {'name': 'p81 35-02-0b (BOE)', 'on': boe_cmds, 'rate_b2_first': True},
-        ]
-    else:
-        variants = [
-            {'name': str(panel['model']), 'on': [list(c) for c in on], 'rate_b2_first': False},
-        ]
-
-    # Primary kPanelOn[] keeps the default/first variant for backwards compatibility.
-    primary_on = variants[0]['on']
-
-    # MIPI DSI PPS (0x0A) after display-on: required by NT36532 (DSC 1.1, 10 bpc), never sent on erhai NT36536.
-    send_pps = bool(dsc['send_pps']) if 'send_pps' in dsc else is_piano_nt36532
+    # panel-novatek-nt36532.c: piano_reset and the ID low/high entries for CSOT and BOE.
+    id_gpio = int(power['id_gpio'])
+    reset_ms = power['reset_ms']
+    reset_levels = power['reset_levels']
+    if len(reset_ms) != 4 or len(reset_levels) != len(reset_ms):
+        raise ValueError('NT36532 requires four reset levels and four delays')
+    variants = panel['variants']
+    if len(variants) != 2:
+        raise ValueError('NT36532 requires both CSOT and BOE configurations')
+    send_pps = dsc['send_pps']
     pps_bytes = _pack_dsc_pps(pw, ph, dsc) if send_pps else [0] * 128
-
-    # Boot refresh mode index: ABL boots at 120 Hz on both erhai (modes[0]) and piano (modes[1]).
-    boot_hz = int(panel['boot_hz']) if 'boot_hz' in panel else (120 if is_piano_nt36532 else int(panel['modes'][0]['hz']))
-    boot_mode_index = 0
-    for idx, mode in enumerate(panel['modes']):
-        if int(mode['hz']) == boot_hz:
-            boot_mode_index = idx
-            break
+    boot_mode_index = [mode['hz'] for mode in panel['modes']].index(panel['boot_hz'])
 
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once',
              '#include <stdint.h>', f'#define ERHAI_DPU_PANEL_NAME {json.dumps(panel["model"])}',
@@ -325,12 +218,10 @@ def generate(board):
             ('kPanelSleepOutMs', 'sleep_out_ms'), ('kPanelDisplayOnMs', 'display_on_ms'),
             ('kPanelDisplayOffMs', 'display_off_ms'), ('kPanelSleepInMs', 'sleep_in_ms'))),
         '// The on-commands: each a length byte, then the DCS command and its parameters.',
-        *_format_cmd_array('kPanelOn', primary_on),
     ]
-    for idx, v in enumerate(variants):
-        if idx == 0:
-            continue
-        lines += _format_cmd_array(f'kPanelOnVariant{idx}', v['on'])
+    for idx, variant in enumerate(variants):
+        name = 'kPanelOn' if idx == 0 else f'kPanelOnVariant{idx}'
+        lines += _format_cmd_array(name, _strip_rate_regs(variant['on_commands']))
     lines += [
         'struct PanelVariant { const char *name; const uint8_t *on; unsigned onCount; bool rateB2First; };',
         f'constexpr unsigned kPanelVariantCount = {len(variants)}u;',
@@ -348,15 +239,9 @@ def generate(board):
     for mode in panel['modes']:
         hfp, hsync, hbp = mode['horizontal_per_link']
         hz = int(mode['hz'])
-        if 'b2' in mode and 'b3' in mode:
-            b2, b3, has_rr = int(mode['b2']), int(mode['b3']), True
-        elif has_rate_regs and hz in _NT36532_RATE_REGS:
-            b2, b3 = _NT36532_RATE_REGS[hz]
-            has_rr = True
-        else:
-            b2, b3, has_rr = 0, 0, False
+        b2, b3 = int(mode['b2']), int(mode['b3'])
         row = (hz, 2 * hfp, 2 * hsync, 2 * hbp, *mode['vertical'])
-        lines.append('  {' + ', '.join(map(str, row)) + f', {b2:#04x}, {b3:#04x}, {"true" if has_rr else "false"}}},')
+        lines.append('  {' + ', '.join(map(str, row)) + f', {b2:#04x}, {b3:#04x}, true}},')
     return '\n'.join([*lines, '};', '} // namespace sm8750dpu', ''])
 
 

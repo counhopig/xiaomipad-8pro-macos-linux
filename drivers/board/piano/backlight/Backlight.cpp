@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Paired Kinetic KTZ8866 backlight driver for Xiaomi Pad 8 Pro (piano).
-// CoreBrightness interface matches drivers/board/erhai/backlight/Backlight.cpp;
-// register protocol follows KTZ8866 datasheet rev 04b and UniXNU-piano/package/PianoBacklight.
+// Uses the upstream CoreBrightness interface and the KTZ8866 register protocol from
+// datasheet rev 04b and UniXNU-piano/package/PianoBacklight.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>

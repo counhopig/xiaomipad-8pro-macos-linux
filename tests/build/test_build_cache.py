@@ -458,6 +458,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('kProductName[] = "Panel"', override)
         self.assertNotEqual(version(), key)
 
+    def test_piano_panel_rejects_incomplete_wiring(self):
+        generate = runpy.run_path(str(REPO / 'drivers/soc/display/dpu/board-header.py'))['generate']
+        board = REPO / 'boards/piano/board.toml'
+        gop = tomllib.loads(board.with_name('gop.toml').read_text())
+        for field, edit, problem in (
+                ('variants', lambda p: p['variants'].pop(), ValueError),
+                ('id_gpio', lambda p: p['power'].pop('id_gpio'), KeyError),
+                ('reset', lambda p: (p['power']['reset_levels'].pop(), p['power']['reset_ms'].pop()), ValueError),
+                ('b2', lambda p: p['modes'][0].pop('b2'), KeyError),
+                ('boot_hz', lambda p: p.update(boot_hz=1), ValueError),
+                ('send_pps', lambda p: p['dsc'].pop('send_pps'), KeyError)):
+            with self.subTest(field=field):
+                cfg = tomllib.loads(board.read_text())
+                edit(cfg['display']['panel'])
+                with patch.object(tomllib, 'loads', side_effect=[cfg, gop]), self.assertRaises(problem):
+                    generate(board)
+
     def test_board_toml_scoping_for_turnip_torch_dp_camera_touch(self):
         repo = cloned_repo(self.root, ['boards', 'image', 'tools'])
         board_path = repo / 'boards/piano/board.toml'
