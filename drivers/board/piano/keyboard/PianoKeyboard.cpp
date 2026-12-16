@@ -622,8 +622,7 @@ class PianoKeyboardMT : public IOHIDDevice {
 
 public:
   pianotouch::MtSurface fSurface = {kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};   // the cover's, not MtHid.h's square family
-  volatile uint8_t fAsked = 0;          // the report a setReport 0x01 asked about
-  volatile uint32_t fGets = 0, fSets = 0, fUnknown = 0, fLogged = 0;
+  pianotouch::MtFeatures fFeatures;
   IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override;
   IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
   IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options) override;
@@ -648,34 +647,25 @@ IOReturn PianoKeyboardMT::newReportDescriptor(IOMemoryDescriptor **descriptor) c
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
-// A feature (or any) report asked for: MtHid.h's answer with the cover's surface; a report this device does not have is
-// answered with nothing (success), as the trackpads the answers come from do.
 IOReturn PianoKeyboardMT::getReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
 {
-  const uint8_t id = uint8_t(options & 0xff);
-  uint8_t b[96];
-  const unsigned n = pianotouch::mtFeature(id, fAsked, fSurface, b, sizeof b);
-  const unsigned room = report ? unsigned(report->getLength()) : 0;
-  if (report && n) report->writeBytes(0, b, n < room ? n : room);
-  __atomic_add_fetch(&fGets, 1, __ATOMIC_RELAXED);
-  if (!n) __atomic_add_fetch(&fUnknown, 1, __ATOMIC_RELAXED);
-  if (__atomic_add_fetch(&fLogged, 1, __ATOMIC_RELAXED) <= 64)
-    note("mt: getReport type %u id %#04x%s -> %u bytes (buffer %u)", unsigned(reportType), id,
-         id == 0x01 ? (fAsked ? " (the size of the asked report)" : " (nothing asked)") : "", n, room);
-  return kIOReturnSuccess;
+  if (reportType != kIOHIDReportTypeFeature) return IOHIDDevice::getReport(report, reportType, options);
+  if (!report) return kIOReturnBadArgument;
+  const uint8_t id = uint8_t(options);
+  if (report->getLength() < pianotouch::mtFeatureBytes(id)) return kIOReturnNoSpace;
+  const bool ok = fFeatures.get(id, fSurface, report->getLength(), [report](const uint8_t *data, unsigned n) {
+    return report->writeBytes(0, data, n) == n;
+  });
+  return ok ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
 IOReturn PianoKeyboardMT::setReport(IOMemoryDescriptor *report, IOHIDReportType reportType, IOOptionBits options)
 {
-  const uint8_t id = uint8_t(options & 0xff);
-  uint8_t b[8] = {};
-  const unsigned len = report ? unsigned(report->getLength()) : 0;
-  if (report) report->readBytes(0, b, len < sizeof b ? len : sizeof b);
-  if (id == 0x01 && len >= 2) fAsked = b[1];
-  __atomic_add_fetch(&fSets, 1, __ATOMIC_RELAXED);
-  if (__atomic_add_fetch(&fLogged, 1, __ATOMIC_RELAXED) <= 64)
-    note("mt: setReport type %u id %#04x, %u bytes: %02x %02x %02x %02x", unsigned(reportType), id, len, b[0], b[1], b[2], b[3]);
-  return kIOReturnSuccess;
+  if (reportType != kIOHIDReportTypeFeature) return IOHIDDevice::setReport(report, reportType, options);
+  uint8_t b[2];
+  if (!report || report->getLength() != sizeof b || report->readBytes(0, b, sizeof b) != sizeof b)
+    return kIOReturnBadArgument;
+  return fFeatures.set(uint8_t(options), b, sizeof b) ? kIOReturnSuccess : kIOReturnUnsupported;
 }
 
 // --------------------------------------------------------------------------------------------------------------------- the service
@@ -1692,7 +1682,8 @@ void PianoKeyboard::dispatch(const Report &r)
     CoverMtOut mo;
     const uint64_t now = nowMs();
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
-    const unsigned n = fPointer.touch(r.bytes, now, out, gArgs.mt ? &mo : nullptr);
+    const uint32_t session = fMtHid ? fMtHid->fFeatures.session() : 0;
+    const unsigned n = fPointer.touch(r.bytes, now, out, fMtHid ? &mo : nullptr, session);
     for (unsigned i = 0; i < n; ++i) {
       const IOReturn rc = send(Kind::touchpad, out[i], kPointerBytes);
       if (fHid[1] && ++fPointerSent <= 3) note("pointer report %u to macOS: %s", fPointerSent, rc ? "handleReport FAILED" : "handleReport ok");

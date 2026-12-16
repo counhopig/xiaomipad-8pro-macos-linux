@@ -211,7 +211,7 @@ class CoverFixture {
     }
     uint8_t out[2][kPointerBytes];
     CoverMtOut mo;
-    const unsigned n = pointer_.touch(report.data(), ms, out, mt_ ? &mo : nullptr);
+    const unsigned n = pointer_.touch(report.data(), ms, out, mt_ ? &mo : nullptr, mt_ ? 1u : 0u);
     CHECK(n <= std::size(out));
     if (mt_) mt.push_back(mo);
     for (unsigned i = 0; i < n; ++i) std::copy_n(out[i], kPointerBytes, pointer.emplace_back().begin());

@@ -499,6 +499,12 @@ inline int32_t mtCoverY(int32_t y)   // the pad's y points down, the MT surface'
 class CoverMt {
  public:
   bool active() const { return mode_ != Mode::idle; }
+  void cancel(bool down, CoverMtOut *o)
+  {
+    release(o);
+    if (down) mode_ = Mode::inert;
+    o->claimed = true;
+  }
   unsigned gestures() const { return gestures_; }
   unsigned frames() const { return framesSent_; }
 
@@ -830,7 +836,8 @@ class Pointer {
   // three-finger swipe (gestures on) is left for takeSwipe(). With `mt` (and mt on in the config) the multitouch path's
   // frames of this frame are put there: a claimed frame (two or more counted fingers, until the end sequence is done)
   // emits nothing on the plain pointer device.
-  unsigned touch(const uint8_t *tp, uint64_t ms, uint8_t out[2][kPointerBytes], CoverMtOut *mt = nullptr)
+  unsigned touch(const uint8_t *tp, uint64_t ms, uint8_t out[2][kPointerBytes], CoverMtOut *mt = nullptr,
+                 uint32_t session = 0)
   {
     CoverMtOut mo;
     const bool claimedBefore = mt_.active();   // the claim as the previous frame left it (a finishing touch's verdict)
@@ -922,11 +929,19 @@ class Pointer {
     // typing-ignored touch never reach it, so the 250 ms guard gates the MT frames too. A claim (two or more counted
     // fingers, through the end sequence) silences the plain engine below: the wheel, the Control+arrow swipes and the
     // buttons included - the frames carry the left-press bit, and the plugin scrolls, swipes and secondary-clicks.
-    if (cfg_.mt) {
+    // Choose a route on the first contact. A late probe cannot steal a wheel gesture.
+    if (!fingers_ && fingers) mtSession_ = cfg_.mt && mt ? session : 0;
+    if (!mt || session != mtSession_) mtSession_ = 0;
+    if (mtSession_) {
       mt_.update(ids, mtx, mty, fingers, (tp[1] & 1) != 0, ignored_, &mo);
-      frameClaim_ = mo.claimed;
-      if (frameClaim_) claimedTouch_ = true;
+    } else if (claimedBefore) {
+      // Host stopped the stream. Release once and suppress the remaining fingers until lift.
+      mt_.cancel(fingers != 0, &mo);
+      tapButton = 0;
+      tapDisqualified_ = true;
     }
+    frameClaim_ = mo.claimed;
+    if (frameClaim_) claimedTouch_ = true;
     if (fingers) { g_.x1 = x; g_.y1 = y; }
     if (fingers > most_) most_ = uint8_t(fingers);
     if (restCount && touching_) g_.rested = true;
@@ -1127,6 +1142,7 @@ class Pointer {
   }
   PointerConfig cfg_;
   CoverMt mt_;
+  uint32_t mtSession_ = 0;
   uint8_t contacts_[kFingers] = {}, restingIds_[kFingers] = {}, restCount_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;

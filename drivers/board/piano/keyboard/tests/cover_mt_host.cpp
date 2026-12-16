@@ -372,8 +372,107 @@ static void testMtFeatureAnswersAndFrameEncoding()
   CHECK(pianotouch::kMtMaxReport >= 39);
 }
 
+// A missing MT device used to silence both paths just because the boot argument was on.
+static void testMissingReceiver()
+{
+  Pointer p({.mt = true});
+  uint8_t out[2][kPointerBytes];
+  unsigned wheels = 0;
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto r = contacts(0, 2, {{1, 1000, uint16_t(800 + 50 * i)}, {2, 1600, uint16_t(800 + 50 * i)}});
+    if (p.touch(r.data(), 1000 + i * 150, out)) {
+      CHECK(int8_t(out[0][5]) < 0);
+      ++wheels;
+    }
+  }
+  CHECK(wheels == 2 && p.mtFrames() == 0);
+}
+
+static void testFeatureNegotiation()
+{
+  pianotouch::MtFeatures host;
+  const pianotouch::MtSurface size{kMtCoverSurfaceWidth, kMtCoverSurfaceHeight};
+  std::vector<uint8_t> response;
+  auto read = [&](uint8_t id, unsigned room = 74, bool full = true) {
+    response.clear();
+    return host.get(id, size, room, [&](const uint8_t *bytes, unsigned n) {
+      response.assign(bytes, bytes + n);
+      return full;
+    });
+  };
+  auto set = [&](uint8_t id, uint8_t value) {
+    const uint8_t request[] = {id, value};
+    return host.set(id, request, sizeof request);
+  };
+
+  CHECK(read(0) && response == std::vector<uint8_t>({0, 1}));
+  CHECK(read(2) && response == std::vector<uint8_t>({2, 1}));
+  CHECK(!read(1) && !read(0x44));
+  CHECK(!set(1, 0) && !set(1, 1) && !set(1, 0x44) && !set(2, 2));
+  const uint8_t bad[] = {0, 1, 1};
+  CHECK(!host.set(2, bad, 2) && !host.set(0, bad, 1) && !host.set(0, bad, 3));
+  CHECK(set(1, 0xd9) && read(1, 5) && response == std::vector<uint8_t>({1, 0xd9, 0, 16, 0}));
+  CHECK(!read(0xdb, 73) && response.empty());
+  CHECK(!read(0xd9, 17, false) && host.session() == 0);
+  CHECK(read(0xd9, 17) && host.session());
+  const auto first = host.session();
+  CHECK(set(2, 1) && host.session() == first);
+  CHECK(set(0, 0) && !host.session());
+  CHECK(read(2) && response[1] == 0);
+  CHECK(read(0xdb) && !host.session());
+  CHECK(set(2, 1) && host.session() && host.session() != first);
+
+  for (auto id : {0, 2, 0xd9, 0xdb}) {
+    pianotouch::MtFeatures fresh;
+    const uint8_t enable[] = {uint8_t(id), 1};
+    if (id < 3) CHECK(fresh.set(id, enable, sizeof enable));
+    else CHECK(fresh.get(id, size, 74, [](const uint8_t *, unsigned) { return true; }));
+    CHECK(fresh.session());
+  }
+}
+
+static void testSessionHandover()
+{
+  Pointer p({.gestures = true, .mt = true});
+  uint8_t out[2][kPointerBytes];
+  CoverMtOut o;
+  uint64_t time = 0;
+  auto touch = [&](const TouchReport &r, uint32_t session) {
+    o = {};
+    return p.touch(r.data(), time += 25, out, &o, session);
+  };
+  const auto one = contacts(0, 1, {{1, 1000, 800}});
+  const auto two = contacts(0, 2, {{1, 1000, 800}, {2, 1600, 800}});
+  const auto pan = contacts(0, 2, {{1, 1200, 800}, {2, 1800, 800}});
+  CHECK(!touch(two, 0) && !o.claimed);
+  CHECK(touch(pan, 1) == 1 && out[0][6] && !o.frameCount);  // host appeared mid-scroll
+  CHECK(!touch(kLift, 1));
+  CHECK(!touch(one, 1));
+  CHECK(!touch(two, 1) && o.claimed && o.frameCount == 1);
+
+  for (uint32_t next : {0u, 3u}) {
+    CHECK(!touch(one, next));   // disabled or disabled and re-enabled between reports
+    expectEndSequence(o, 3, 0);
+    CHECK(!touch(contacts(0, 4, {{4, 500, 700}, {5, 800, 700}, {6, 1100, 700}}), 3));
+    CHECK(!o.frameCount && o.claimed);
+    CHECK(!touch(kLift, 3));    // continuation, not all-up
+    CHECK(!touch(contacts(0, 3, {{4, 900, 700}, {5, 1200, 700}, {6, 1500, 700}}), 3));
+    CHECK(!o.frameCount && o.claimed && p.takeSwipe() == Swipe::none);
+    CHECK(!touch(kLift, 3) && !o.frameCount);
+    CHECK(!touch(two, 1) && o.claimed && o.frameCount == 1);
+  }
+  CHECK(!touch(kLift, 0));
+  expectEndSequence(o, 3, 0);  // a cancelled two-finger tap cannot click
+  CHECK(!p.taps());
+  CHECK(!touch(two, 0) && !o.claimed);
+  CHECK(touch(pan, 0) == 1 && out[0][6]);
+}
+
 int main()
 {
+  testFeatureNegotiation();
+  testSessionHandover();
+  testMissingReceiver();
   testLegacyFallbackByteIdentical();
   testMtScrollCoordinatesYFlip();
   testMtLifecycleMidGestureLift();
@@ -384,6 +483,6 @@ int main()
   testMtStaggeredTwoFingerTap();
   testMtReplacementCarriesLiftAndStart();
   testMtFeatureAnswersAndFrameEncoding();
-  std::puts("cover_mt_host: fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
+  std::puts("cover_mt_host: host negotiation, mode transitions, fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
             "release, claim button handover, staggered tap, replacement start and feature answers passed");
 }

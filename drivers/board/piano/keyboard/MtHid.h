@@ -121,7 +121,7 @@ inline unsigned d9(uint8_t *out, unsigned cap, unsigned at, MtSurface s)
 }  // namespace detail
 
 // The size of report `id`'s answer, ID included (0: not a report this device has).
-inline unsigned mtFeatureBytes(uint8_t id)
+constexpr unsigned mtFeatureBytes(uint8_t id)
 {
   switch (id) {
   case 0x00: case 0x02: case 0xd1: case 0xc8: return 2;
@@ -138,12 +138,12 @@ inline unsigned mtFeatureBytes(uint8_t id)
 
 // getReport(id): the answer into out (at most cap bytes); `asked` is the report a setReport 0x01 asked about (for id 0x01).
 // Returns the length, 0 for a report this device does not have.
-inline unsigned mtFeature(uint8_t id, uint8_t asked, MtSurface s, uint8_t *out, unsigned cap)
+inline unsigned mtFeature(uint8_t id, uint8_t asked, MtSurface s, uint8_t *out, unsigned cap, bool enabled = true)
 {
   using namespace detail;
   unsigned at = 0;
   switch (id) {
-  case 0x00: case 0x02: { const uint8_t b[] = {id, 0x01}; return put(out, cap, 0, b, 2); }
+  case 0x00: case 0x02: { const uint8_t b[] = {id, uint8_t(enabled)}; return put(out, cap, 0, b, 2); }
   case 0xd1: { const uint8_t b[] = {0xd1, 0x81}; return put(out, cap, 0, b, 2); }
   case 0xc8: { const uint8_t b[] = {0xc8, 0x08}; return put(out, cap, 0, b, 2); }
   case 0x7f: { const uint8_t b[] = {0x7f, 0, 0, 0, 0}; return put(out, cap, 0, b, 5); }
@@ -171,6 +171,57 @@ inline unsigned mtFeature(uint8_t id, uint8_t asked, MtSurface s, uint8_t *out, 
   default: return 0;
   }
 }
+
+// The OS probes 00 before it can create a multitouch device. Offer the interface at boot,
+// but leave scrolling on the ordinary pointer until the host actually requests the surface
+// or enables the stream. A disable survives further feature reads, including geometry.
+class MtFeatures {
+ public:
+  uint32_t session() const
+  {
+    const uint32_t mode = __atomic_load_n(&mode_, __ATOMIC_ACQUIRE);
+    return mode & 1u ? mode : 0;
+  }
+
+  template<class Write>
+  bool get(uint8_t id, MtSurface s, uint64_t room, Write write)
+  {
+    const uint8_t asked = __atomic_load_n(&asked_, __ATOMIC_RELAXED);
+    if (id == 1 && !asked) return false;
+    uint8_t b[mtFeatureBytes(0xdb)];
+    const uint32_t mode = __atomic_load_n(&mode_, __ATOMIC_ACQUIRE);
+    const unsigned n = mtFeature(id, asked, s, b, sizeof b, !mode || (mode & 1u));
+    if (!n || n > sizeof b || n > room || !write(b, n)) return false;
+    if (id == 0xd9 || id == 0xdb) {
+      uint32_t initial = 0;
+      __atomic_compare_exchange_n(&mode_, &initial, 1u, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
+    }
+    return true;
+  }
+
+  bool set(uint8_t id, const uint8_t *b, uint64_t len)
+  {
+    if (len != 2 || b[0] != id) return false;
+    if (id == 1) {
+      if (b[1] < 2 || !mtFeatureBytes(b[1])) return false;
+      __atomic_store_n(&asked_, b[1], __ATOMIC_RELAXED);
+      return true;
+    }
+    if ((id != 0 && id != 2) || b[1] > 1) return false;
+    uint32_t mode = __atomic_load_n(&mode_, __ATOMIC_RELAXED);
+    while (!mode || (mode & 1u) != b[1]) {
+      const uint32_t next = !mode && !b[1] ? 2u : mode + 1;
+      if (__atomic_compare_exchange_n(&mode_, &mode, next, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) break;
+    }
+    return true;
+  }
+
+ private:
+  // 0 = offered, odd = active, positive even = disabled. A disable/enable between two
+  // WN8030 reports must end the old gesture even if the new mode is also active.
+  uint32_t mode_ = 0;
+  uint8_t asked_ = 0;
+};
 
 // ------------------------------------------------------------------------------------------------------------------- the frames
 inline uint32_t mtTimestamp(uint32_t ms) { return ((ms << 3) | 4) & 0xffffff; }
