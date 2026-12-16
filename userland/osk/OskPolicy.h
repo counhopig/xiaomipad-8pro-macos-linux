@@ -42,7 +42,7 @@ static inline bool erhai_osk_streq(const char *a, const char *b) {
 #define ERHAI_OSK_HID_USAGE_GD_KEYBOARD 0x06u
 
 // Classify an IOHIDDevice as an external physical keyboard. The tablet's own HID services publish Built-In
-// (the pogo cover's keyboard is tracked through ErhaiKeyboard's erhai-keyboard-attached instead), software
+// (the pogo cover's keyboard is tracked through PianoKeyboard's piano-keyboard-attached instead), software
 // keyboards must not hide the on-screen keyboard, and composite non-keyboard HID devices (such as BLE
 // styluses, mice, gamepads, or consumer remotes whose PrimaryUsage is not Generic Desktop / Keyboard) must
 // not suppress OSK merely because they expose a secondary keyboard shortcut collection in DeviceUsagePairs.
