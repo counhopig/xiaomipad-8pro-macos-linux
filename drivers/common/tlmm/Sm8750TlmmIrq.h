@@ -30,9 +30,8 @@ struct GpioRange {
     uint16_t start, count;
 };
 
-// Board / DT gpio-reserved-ranges (<start, count> pairs, never accessed by HLOS).
-// On OnePlus Pad 2 Pro (arch/arm64/boot/dts/qcom/sm8750-erhai.dts pinctrl@f100000):
-// gpio-reserved-ranges = <36 4>, <74 1>; GPIO48..51 are HLOS Touch SPI4, not TZ.
+// DT gpio-reserved-ranges may add exclusions to sm8750-xiaomi-piano.dts pinctrl@f100000.
+// The IRQ layer already knows the board minimum, even when no DT property was passed.
 struct ReservedRanges {
     static constexpr unsigned kMaxRanges = 8;
     GpioRange ranges[kMaxRanges];
@@ -40,16 +39,12 @@ struct ReservedRanges {
 
     constexpr bool contains(unsigned gpio) const
     {
+        if (sm8750irq::tlmm::reserved(gpio)) return true;
         for (unsigned i = 0; i < count && i < kMaxRanges; ++i) {
             const unsigned s = ranges[i].start, n = ranges[i].count;
             if (gpio >= s && gpio < s + n) return true;
         }
         return false;
-    }
-
-    static constexpr ReservedRanges erhaiDefault()
-    {
-        return {{{36, 4}, {74, 1}, {}, {}, {}, {}, {}, {}}, 2};
     }
 
     static uint32_t readBe32(const uint8_t *p)
@@ -101,7 +96,7 @@ inline ReservedRanges loadDtReservedRanges()
         entry->release();
         if (ok) return parsed;
     }
-    return ReservedRanges::erhaiDefault();
+    return {};
 }
 
 inline const ReservedRanges &activeReservedRanges()
@@ -125,7 +120,7 @@ inline bool isReservedGpio(unsigned gpio)
 #ifdef KERNEL
     return activeReservedRanges().contains(gpio);
 #else
-    return ReservedRanges::erhaiDefault().contains(gpio);
+    return ReservedRanges{}.contains(gpio);
 #endif
 }
 

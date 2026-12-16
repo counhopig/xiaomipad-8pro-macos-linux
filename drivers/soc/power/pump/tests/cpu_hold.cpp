@@ -144,5 +144,19 @@ int main()
         assert((armedAbsent & kCfgEnable) && !(armedAbsent & kCfgWakeupEnable));
     }
 
+    // The Xiaomi board protects GPIO48..51 even when the optional DT property omits them.
+    for (unsigned pin = 0; pin < sm8750irq::tlmm::kGpios; ++pin) {
+        const bool reserved = (pin >= 36 && pin <= 39) || (pin >= 48 && pin <= 51) || pin == 74;
+        assert(sm8750tlmm::isReservedGpio(pin) == reserved);
+    }
+    // An extra two-pin exclusion is additive for either DT cell byte order.
+    const uint8_t extra[][8] = {{0, 0, 0, 90, 0, 0, 0, 2}, {90, 0, 0, 0, 2, 0, 0, 0}};
+    for (const auto &cells : extra) {
+        sm8750tlmm::ReservedRanges ranges{};
+        assert(sm8750tlmm::ReservedRanges::parseDtProperty(cells, sizeof cells, ranges));
+        assert(ranges.contains(48) && ranges.contains(51) && !ranges.contains(52));
+        assert(!ranges.contains(89) && ranges.contains(90) && ranges.contains(91) && !ranges.contains(92));
+    }
+
     return 0;
 }
