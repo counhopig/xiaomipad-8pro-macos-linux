@@ -925,6 +925,7 @@ project_ids = ["piano"]
 model_names = ["Xiaomi Pad 8 Pro"]
 model_substrings = ["xiaomi,piano"]
 cmdline_match = ["hwid.project=9"]
+park_boot = false
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 

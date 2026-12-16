@@ -408,7 +408,7 @@ class Installer:
             self.preview('GPT unchanged')
         self.preview('installer-device inspect')
         self.preview('sync; reboot-bootloader')
-        for part in new.parts[14:]:
+        for part in new.parts[len(CFG['protected']):]:
             self.preview(shlex.join([*self.fb.base, 'getvar', 'partition-size:' + part.name]))
         if not keep:
             for name in ('userdata', 'metadata'):
@@ -467,7 +467,7 @@ class Installer:
         )
         self.save_state()
         original = self.table
-        if rehook:
+        if rehook and CFG.get('park_boot', True):
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
             self.park_boot()
@@ -702,17 +702,31 @@ class Installer:
         finally:
             self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
 
+    def wait_fastboot_slot_a(self, timeout=TRIAL_RECONNECT_SECONDS):
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if self.fb.variable('current-slot') == 'a':
+                    return
+            except Exception:
+                pass
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'Timed out waiting for slot-A fastboot after {timeout} s')
+            time.sleep(2)
+
     def verify_boot_target(self, table, boot_target):
         """Boot the hooked boot_a image via `fastboot boot` first and require positive evidence in PMIC SDAM2
         that the linux=1 trial sentinel was cleared by ErhaiBootMailbox before flashing boot_a."""
         esp = CFG['disk'] + str(table.part('macos_esp').number)
         boot_sha = digest(boot_target)
+        parked = CFG.get('park_boot', True)
+        trial_args = TRIAL_BOOT_ARGS if parked else f'{TRIAL_BOOT_ARGS} erhai-reset-to=bootloader'
         trial_toml = self.work / 'unixnu-trial.toml'
         trial_toml.write_text(
             menu_config.generate_unixnu_toml(
                 LAYOUT_SYSTEMS[self.args.layout],
                 board_config=self.board_toml,
-                macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS),
+                macos=menu_config.MacosEntry(args=trial_args),
             ),
             encoding='utf-8',
         )
@@ -723,19 +737,27 @@ class Installer:
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
         resume_cmd = self.resume_command()
-        self.fb.run('boot', boot_target)
-        # Timed reset in XNU (or Gunyah watchdog on a hang) returns into boot_a, which still holds installer.img.
+        trial_image = boot_target if parked else self.file('uefi_esp')
+        self.fb.run('boot', trial_image)
+        # Timed reset in XNU (or Gunyah watchdog on a hang) returns into boot_a (installer.img when parked),
+        # or directly to slot-A fastboot when park_boot=false.
         try:
-            self.wait_after_trial_boot()
+            if parked:
+                self.wait_after_trial_boot()
+            else:
+                time.sleep(15)
+                self.wait_fastboot_slot_a()
+                self.reconnect()
         except TimeoutError as exc:
             raise TimeoutError(
-                f'Trial boot did not return to the RAM installer within {TRIAL_RECONNECT_SECONDS} s ({exc}); '
-                'boot_a was NOT written and still holds the RAM installer. The tablet is stopped either in the '
+                f'Trial boot did not return within {TRIAL_RECONNECT_SECONDS} s ({exc}); '
+                'boot_a was NOT written. The tablet is stopped either in the '
                 'UniXNU menu, inside macOS (if the timed reset did not fire), or in the RAM installer if its USB '
-                'serial did not enumerate. Force a reboot to bootloader fastboot (or let the RAM installer session '
-                f'time out into fastboot) and run:\n  {resume_cmd}'
+                'serial did not enumerate. Force a reboot to bootloader fastboot and run:\n  '
+                f'{resume_cmd}'
             ) from None
         report = self.channel.run('installer-device check-default-boot')
+        (self.work / 'trial-boot-report.log').write_text(report, encoding='utf-8')
         sdam_match = re.search(r'^SDAM_B64=(\S*)$', report, re.M)
         try:
             sdam = base64.b64decode(sdam_match[1]) if sdam_match and sdam_match[1] else b''
@@ -761,6 +783,9 @@ class Installer:
         need(want_sha == self.state.get('verified_boot_sha256'),
              'boot-target.img changed since temporary boot verification; re-run verify-boot')
         self.fb.flash('boot_a', boot_target)
+        if not CFG.get('park_boot', True):
+            self.fb.run('reboot', 'bootloader')
+            self.wait_fastboot_slot_a(timeout=60)
         self.reconnect()
         got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
         if got != [want_sha]:
@@ -796,7 +821,7 @@ class Installer:
         rehook = self.state.get('rehook_boot', True)
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-        for part in new.parts[14:]:
+        for part in new.parts[len(CFG['protected']):]:
             size = int(self.fb.variable('partition-size:' + part.name), 16)
             need(size == part.size, f'Fastboot has stale geometry for {part.name}')
         boot_target = self.work / 'boot-target.img'
@@ -1081,7 +1106,7 @@ class Installer:
              digest(backup / 'gpt.bin') == record['gpt_sha256'], 'GPT backup differs from saved record')
         original = parse((backup / 'table.txt').read_text())
         validate(original)
-        need(original.parts[:14] == self.table.parts[:14], 'Protected partitions differ from backup')
+        need(original.parts[:len(CFG['protected'])] == self.table.parts[:len(CFG['protected'])], 'Protected partitions differ from backup')
         for name in TRIPLET:
             path = backup / 'android' / (name + '.img')
             need(path.stat().st_size == record['android'][name]['bytes'] and

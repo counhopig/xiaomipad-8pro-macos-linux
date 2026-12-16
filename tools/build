@@ -1385,6 +1385,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         # dynamically and freed on clean close). Set sm8750-video-vt=0 to stay on software decode.
         args += ' sm8750-video=6 sm8750-video-vt=1 sm8750-sensors=4'
         args += ' sm8750-usb-handoff=1 sm8750-usb-smmu=2 sm8750-usbhost=4 sm8750-usbhost-handoff=6 sm8750-usbhost-a2=1'
+        if board_name() == 'piano':
+            args += ' piano-touch-flip=2'
     else:
         config = firmware_lock[board_name()]
         console = config['ramoops_base'] + config['console_offset']
