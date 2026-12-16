@@ -92,6 +92,12 @@ def native(work):
     # released kernel's socinfo module, which its RAM image does not load.
     (root / 'lib/modules').mkdir()
     shutil.copyfile(REPO / 'boot/installer/socinfo.ko', root / 'lib/modules/socinfo.ko')
+    autoload_src = work / 'autoload-modules'
+    if autoload_src.is_dir():
+        autoload_dst = root / 'lib/modules/autoload'
+        autoload_dst.mkdir(parents=True, exist_ok=True)
+        for mod in sorted(autoload_src.glob('*.ko')):
+            shutil.copyfile(mod, autoload_dst / mod.name)
     board = REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml'
     config = tomllib.loads(board.read_text())['installer']
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
@@ -148,6 +154,33 @@ def main():
     linux = build['linux_release'](args.inputs.resolve(), work / 'inputs')
     (work / 'Image').write_bytes(linux['kernel'])
     (work / 'linux.dtb').write_bytes(linux['dtb'])
+    # Extract board-specific SDAM / reboot-mode kernel modules from the pinned maintenance ramdisk when present
+    # (e.g. piano builds nvmem_qcom-spmi-sdam.ko and nvmem-reboot-mode.ko as loadable modules).
+    if linux.get('ramdisk'):
+        try:
+            raw_cpio = gzip.decompress(linux['ramdisk'])
+        except OSError:
+            raw_cpio = b''
+        want_mods = {
+            'nvmem_qcom-spmi-sdam.ko': '01-nvmem_qcom-spmi-sdam.ko',
+            'nvmem-reboot-mode.ko': '02-nvmem-reboot-mode.ko',
+        }
+        pos = 0
+        while pos + 110 <= len(raw_cpio) and raw_cpio[pos:pos + 6] == b'070701':
+            namesize = int(raw_cpio[pos + 94:pos + 102], 16)
+            filesize = int(raw_cpio[pos + 54:pos + 62], 16)
+            name_start = pos + 110
+            entry_name = raw_cpio[name_start:name_start + namesize - 1].decode('utf-8', errors='replace')
+            data_start = (name_start + namesize + 3) & ~3
+            entry_data = raw_cpio[data_start:data_start + filesize]
+            pos = (data_start + filesize + 3) & ~3
+            if entry_name == 'TRAILER!!!':
+                break
+            base = Path(entry_name).name
+            if base in want_mods and filesize > 0:
+                dst = work / 'autoload-modules'
+                dst.mkdir(exist_ok=True)
+                (dst / want_mods[base]).write_bytes(entry_data)
     (work / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
                                                        addresses=linux['addresses'],
                                                        boot_bytes=build['boot_board']()['boot_bytes'])))

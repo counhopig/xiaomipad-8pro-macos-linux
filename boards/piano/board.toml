@@ -996,14 +996,14 @@ number = 10
 first = 512
 last = 767
 name = "countrycode_a"
-type = "A2B8E08C-9071-459E-8CE1-12D875CA2F20"
+type = "AE74A94E-A7D5-4A73-87C7-2A624E5C2733"
 
 [[installer.protected]]
 number = 11
 first = 768
 last = 1023
 name = "countrycode_b"
-type = "AE74A94E-A7D5-4A73-87C7-2A624E5C2733"
+type = "A2B8E08C-9071-459E-8CE1-12D875CA2F20"
 
 [[installer.protected]]
 number = 12
@@ -1045,14 +1045,14 @@ number = 17
 first = 17920
 last = 23039
 name = "vm-bootsys_a"
-type = "7B034C58-8AFC-4974-9444-B03FBEE85236"
+type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
 
 [[installer.protected]]
 number = 18
 first = 23040
 last = 28159
 name = "vm-bootsys_b"
-type = "77036CD4-03D5-42BB-8ED1-37E5A88BAA34"
+type = "7B034C58-8AFC-4974-9444-B03FBEE85236"
 
 [[installer.protected]]
 number = 19
@@ -1080,14 +1080,14 @@ number = 22
 first = 52738
 last = 52769
 name = "vbmeta_system_a"
-type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
+type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
 
 [[installer.protected]]
 number = 23
 first = 52770
 last = 52801
 name = "vbmeta_system_b"
-type = "1344859D-3A6A-4C14-A316-9E696B3A5400"
+type = "FE3AB853-5B66-4D4A-BF85-8D90AF1C2C4A"
 
 [[installer.protected]]
 number = 24
@@ -1129,7 +1129,7 @@ number = 29
 first = 177152
 last = 182271
 name = "opconfig"
-type = "6690B4CE-70E9-4817-B9F1-25D64D883357"
+type = "6690B4CE-70E9-4817-B9F1-25D64D888357"
 
 [[installer.protected]]
 number = 30
