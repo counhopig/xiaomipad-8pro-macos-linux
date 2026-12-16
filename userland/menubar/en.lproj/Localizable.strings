@@ -136,7 +136,7 @@
 "changelog.releasesPage" = "Releases Page…";
 
 "about.menu" = "About xiaomipad-8pro-macos-linux";
-"about.author" = "Author: yzddmr6";
+"about.author" = "Xiaomi Pad port by counhopig\nBased on work by yzddmr6 and lenzhang";
 "about.license" = "License: BSD-2-Clause-Patent";
 "about.project" = "Project: ";
 "about.notices" = "Third-party notices: ";

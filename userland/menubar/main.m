@@ -896,13 +896,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     };
 
     NSMutableAttributedString *credits = [[NSMutableAttributedString alloc] init];
-    NSString *authorLine = L(@"about.author");
-    if (![kProjectRepo isEqualToString:@"yzddmr6/onepluspad-2pro-macos"]) {
-        authorLine = [authorLine stringByReplacingOccurrencesOfString:@"yzddmr6"
-                                                           withString:@"counhopig (based on yzddmr6 & lenzhang)"];
-    }
     [credits appendAttributedString:[[NSAttributedString alloc] initWithString:
-        [NSString stringWithFormat:@"%@\n%@\n", authorLine, L(@"about.license")] attributes:base]];
+        [NSString stringWithFormat:@"%@\n%@\n", L(@"about.author"), L(@"about.license")] attributes:base]];
 
     [credits appendAttributedString:[[NSAttributedString alloc] initWithString:L(@"about.project") attributes:base]];
     NSMutableDictionary *projLink = [base mutableCopy];

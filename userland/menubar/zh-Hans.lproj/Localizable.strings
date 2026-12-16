@@ -136,7 +136,7 @@
 "changelog.releasesPage" = "发布页…";
 
 "about.menu" = "关于 xiaomipad-8pro-macos-linux";
-"about.author" = "作者：yzddmr6";
+"about.author" = "小米平板移植由 counhopig 完成\n感谢上游作者 yzddmr6 和 lenzhang";
 "about.license" = "许可：BSD-2-Clause-Patent";
 "about.project" = "项目：";
 "about.notices" = "第三方声明：";
