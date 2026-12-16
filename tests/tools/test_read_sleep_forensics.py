@@ -25,9 +25,18 @@ SPEC.loader.exec_module(MOD)
 
 class ReadSleepForensicsTest(unittest.TestCase):
     def test_board_toml_offset(self) -> None:
-        poll_off, reboot_off = MOD.load_board_sleep_config(REPO / "boards" / "erhai" / "board.toml")
+        board = REPO / "boards" / "piano" / "board.toml"
+        self.assertEqual(MOD.DEFAULT_BOARD, board)
+        self.assertTrue(board.is_file())
+        poll_off, reboot_off = MOD.load_board_sleep_config(board)
         self.assertEqual(poll_off, 0x68)
         self.assertEqual(reboot_off, 0x48)
+
+    def test_nondefault_sleep_and_boot_offsets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            board = Path(td) / "board.toml"
+            board.write_text("[sleep]\nsdam_poll_offset = 0x60\n[boot.menu]\nreboot_reason_offset = 0x4c\n")
+            self.assertEqual(MOD.load_board_sleep_config(board), (0x60, 0x4c))
 
     def test_sysfs_discovery_and_json_cli(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -59,6 +68,7 @@ class ReadSleepForensicsTest(unittest.TestCase):
                     str(TOOL),
                     "--nvmem-root", str(root / "nvmem"),
                     "--debugfs-root", str(debugfs),
+                    "--aoss-file", str(debugfs / "qcom_aoss_reset"),
                     "--proc-cmdline", str(cmdline),
                     "--json",
                 ],

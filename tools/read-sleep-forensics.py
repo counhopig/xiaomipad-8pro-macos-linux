@@ -54,14 +54,15 @@ PON_REG_NAMES = {
 
 
 def load_board_sleep_config(board_path: Path | None) -> tuple[int, int]:
-    """Return (sdam_poll_offset, reboot_reason_offset) from board.toml [sleep]."""
+    """Return (sdam_poll_offset, reboot_reason_offset) from [sleep] and [boot.menu]."""
     if board_path is None or not board_path.exists():
         return DEFAULT_SDAM_OFFSET, DEFAULT_REBOOT_REASON_OFFSET
     with board_path.open("rb") as f:
         data = tomllib.load(f)
     sleep = data.get("sleep", {})
     poll_off = int(sleep.get("sdam_poll_offset", DEFAULT_SDAM_OFFSET))
-    reboot_off = int(sleep.get("reboot_reason", DEFAULT_REBOOT_REASON_OFFSET))
+    menu = data.get("boot", {}).get("menu", {})
+    reboot_off = int(menu.get("reboot_reason_offset", DEFAULT_REBOOT_REASON_OFFSET))
     return poll_off, reboot_off
 
 
@@ -304,7 +305,7 @@ def format_report(report: dict) -> str:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--board", type=Path, default=DEFAULT_BOARD,
-                        help="board.toml providing [sleep].sdam_poll_offset")
+                        help="board.toml providing [sleep].sdam_poll_offset and [boot.menu].reboot_reason_offset")
     parser.add_argument("--offset", type=lambda v: int(v, 0), default=None,
                         help="override SDAM2 byte offset (default from board.toml)")
     parser.add_argument("--sdam-file", type=Path, default=None,
