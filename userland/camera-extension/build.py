@@ -21,10 +21,13 @@ def build(work):
     driver = source.parents[1] / 'drivers/soc/camera'
     work.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
+    board = os.environ.get('BOARD', 'erhai')
+    device_name = 'Xiaomi Pad 8 Pro' if board == 'piano' else 'OnePlus Pad 2 Pro'
 
     obj = work / 'ErhaiCameraExtension.o'
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-O3',
              '-Wall', '-Wextra', '-Werror', '-fobjc-arc', '-fblocks',
+             f'-DERHAI_DEVICE_NAME="{device_name}"',
              '-I', str(source), '-I', str(driver)]
     subprocess.run([cc, *flags, '-c', str(source / 'ErhaiCameraExtension.m'), '-o', str(obj)], check=True)
 
@@ -54,7 +57,7 @@ def build(work):
         'CFBundlePackageType': 'SYSX',
         'CFBundleSupportedPlatforms': ['MacOSX'],
         'LSMinimumSystemVersion': '14.0',
-        'NSSystemExtensionUsageDescription': 'Provides the built-in front camera on OnePlus Pad 2 Pro.',
+        'NSSystemExtensionUsageDescription': f'Provides the built-in front camera on {device_name}.',
         'CMIOExtension': {
             'CMIOExtensionMachServiceName': BUNDLE_ID,
         },

@@ -20,9 +20,20 @@ def build(work):
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
+    board = os.environ.get('BOARD', 'erhai')
+    if board == 'piano':
+        branding = [
+            '-DERHAI_DEVICE_NAME="Xiaomi Pad 8 Pro"',
+            '-DERHAI_PROJECT_NAME="xiaomipad-8pro-macos-linux"',
+            '-DERHAI_PROJECT_REPO="counhopig/xiaomipad-8pro-macos-linux"',
+            '-DERHAI_AUTHOR_PILL="@counhopig"',
+            '-DERHAI_BRANCH="piano"',
+        ]
+    else:
+        branding = []
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
              '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
-             '-I', str(source)]
+             *branding, '-I', str(source)]
     objects = []
     for name in SOURCES:
         obj = work / f'menubar-{name}.o'

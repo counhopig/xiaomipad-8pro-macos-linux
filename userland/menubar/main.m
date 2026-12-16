@@ -19,9 +19,18 @@
 #include <sys/sysctl.h>
 #include <time.h>
 
+#ifndef ERHAI_PROJECT_NAME
+#define ERHAI_PROJECT_NAME "onepluspad-2pro-macos"
+#endif
+#ifndef ERHAI_PROJECT_REPO
+#define ERHAI_PROJECT_REPO "yzddmr6/onepluspad-2pro-macos"
+#endif
+
 static NSString *const kIdentityVersionPath = @"/Library/Application Support/onepluspad-2pro-macos/VERSION";
 static NSString *const kIdentityNoticePath  = @"/Library/Application Support/onepluspad-2pro-macos/NOTICE";
-static NSString *const kProjectURLString    = @"https://github.com/yzddmr6/onepluspad-2pro-macos";
+static NSString *const kProjectName         = @ERHAI_PROJECT_NAME;
+static NSString *const kProjectRepo         = @ERHAI_PROJECT_REPO;
+static NSString *const kProjectURLString    = @"https://github.com/" @ERHAI_PROJECT_REPO;
 
 static NSString *L(NSString *key) {
     return NSLocalizedString(key, nil);
@@ -320,7 +329,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _customizeMenuItem.target = self;
     [self.adminMenu addItem:_customizeMenuItem];
 
-    _aboutMenuItem = [[NSMenuItem alloc] initWithTitle:L(@"about.menu")
+    NSString *aboutTitle = [L(@"about.menu") stringByReplacingOccurrencesOfString:@"onepluspad-2pro-macos"
+                                                                       withString:kProjectName];
+    _aboutMenuItem = [[NSMenuItem alloc] initWithTitle:aboutTitle
                                                 action:@selector(showAbout:)
                                          keyEquivalent:@""];
     _aboutMenuItem.target = self;
@@ -885,13 +896,18 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     };
 
     NSMutableAttributedString *credits = [[NSMutableAttributedString alloc] init];
+    NSString *authorLine = L(@"about.author");
+    if (![kProjectRepo isEqualToString:@"yzddmr6/onepluspad-2pro-macos"]) {
+        authorLine = [authorLine stringByReplacingOccurrencesOfString:@"yzddmr6"
+                                                           withString:@"counhopig (based on yzddmr6 & lenzhang)"];
+    }
     [credits appendAttributedString:[[NSAttributedString alloc] initWithString:
-        [NSString stringWithFormat:@"%@\n%@\n", L(@"about.author"), L(@"about.license")] attributes:base]];
+        [NSString stringWithFormat:@"%@\n%@\n", authorLine, L(@"about.license")] attributes:base]];
 
     [credits appendAttributedString:[[NSAttributedString alloc] initWithString:L(@"about.project") attributes:base]];
     NSMutableDictionary *projLink = [base mutableCopy];
     projLink[NSLinkAttributeName] = [NSURL URLWithString:kProjectURLString];
-    [credits appendAttributedString:[[NSAttributedString alloc] initWithString:@"yzddmr6/onepluspad-2pro-macos\n"
+    [credits appendAttributedString:[[NSAttributedString alloc] initWithString:[NSString stringWithFormat:@"%@\n", kProjectRepo]
                                                                     attributes:projLink]];
 
     [credits appendAttributedString:[[NSAttributedString alloc] initWithString:L(@"about.notices") attributes:base]];
@@ -901,7 +917,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                                                     attributes:noticeLink]];
 
     NSMutableDictionary<NSAboutPanelOptionKey, id> *opts = [NSMutableDictionary dictionary];
-    opts[NSAboutPanelOptionApplicationName] = @"onepluspad-2pro-macos";
+    opts[NSAboutPanelOptionApplicationName] = kProjectName;
     opts[NSAboutPanelOptionApplicationVersion] = _appVersion;
     opts[NSAboutPanelOptionVersion] = _commitShort ?: @"";
     opts[NSAboutPanelOptionCredits] = credits;

@@ -5,13 +5,13 @@
 
 **Building and porting native XNU / macOS for the Xiaomi Pad 8 Pro (SM8750 / `piano`) on pure Linux + Docker**
 
-![board](https://img.shields.io/badge/board-piano%20%28Xiaomi%20Pad%208%20Pro%29-blue) ![status](https://img.shields.io/badge/status-WIP%20%2F%20RAM%20bring--up-orange) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![board](https://img.shields.io/badge/board-piano%20%28Xiaomi%20Pad%208%20Pro%29-blue) ![status](https://img.shields.io/badge/status-macOS%2027.3%20Desktop%20Verified-brightgreen) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [Upstream Credits](#upstream-projects--credits) · [Status](#current-status--hardware-bring-up) · [Build](#pure-linux-diagnostic-build) · [Upstream Compatibility](#relationship-with-upstream) · [License & Disclaimer](#license) · [中文](README.md)
 
 </div>
 
-> **Work in progress (experimental port)**: This repository extends the pure Linux + Docker build and bring-up pipeline to the Xiaomi Pad 8 Pro (`piano`). **Zero-write RAM diagnostic booting of the 27-module native KernelCollection is verified on real hardware**, while full desktop system volumes and a persistent `piano` installer are not yet ready. **Do not run the OnePlus Pad 2 Pro persistent installer on a Xiaomi Pad 8 Pro.**
+> **Experimental port (persistent macOS 27.3 desktop verified on hardware)**: This repository extends the pure Linux + Docker build and install pipeline to the Xiaomi Pad 8 Pro (`piano`). **Cold disk boot into a usable native macOS 27.3 desktop (29-module persistent KernelCollection, v4 `boot_a` dual-boot hook) is verified on real hardware** (16 GB RAM / 512 GB UFS, BOE panel), with working touchscreen, display, Wi-Fi, Bluetooth, and quad speakers. Always back up stock GPT and `boot_a` / `init_boot_a` / `vendor_boot_a` before installing, and never write firmware partitions or `_b` slots.
 
 ## Upstream Projects & Credits
 
@@ -27,28 +27,21 @@ Additional hardware facts and tooling draw from [`yzddmr6/linux-sm8750`](https:/
 
 ## Current Status & Hardware Bring-up
 
-All verified items below were confirmed via **zero-write `fastboot boot`** (no device partitions modified; evidence collected via `0x9cba0000` ramoops and host Linux USB enumeration) on a Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `gpio100=1`):
+All verified items below were confirmed on a Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `gpio100=1`) built entirely on x86_64 Linux + Docker:
 
-✅ verified on hardware (zero-write RAM boot)　🟡 ported & linked into 27-module KC (userspace/desktop integration pending)　❌ not yet ready
+✅ verified on hardware (persistent cold disk boot / desktop)　🟡 ported & linked into 29-module persistent KC (further peripheral validation ongoing)
 
 | Status | Subsystem | Hardware / Build Evidence |
 | :---: | --- | --- |
-| ✅ | Boot chain | ABL → BootShim → `piano.fd` (`pianoPkg` UEFI) → DarwinBoot → XNU 25.5.0; full 16 GiB RAM accepted, zero panics, clean `erhai-reset-to=bootloader` reset |
-| ✅ | Framebuffer & mailbox | `NativeGopDisplay` (3200×2136, 239×163 mm), `ErhaiBootMailbox` (SDAM `0x4b`) |
-| ✅ | Backlight (dual KTZ8866) | `drivers/board/piano/backlight`: paired KTZ8866 (`0x21/0x21`) verified on hardware with 613-point SDR calibration |
-| ✅ | Touchscreen (NT36532E) | `drivers/board/piano/touch`: SPI2 16 MHz + GPIO100 dual-panel (BOE/CSOT) detection, BOE firmware `v0x13` upload + HW-CRC pass, clean frame reads (`bad 0`), multi-touch & native touchscreen published |
+| ✅ | Persistent cold boot chain | ABL → v4 `boot_a` (Stage 0 + stock Rollback Index) → `piano-esp.fd` → `UniXNU.efi` → `BOOT.BIN` → XNU 25.5.0 → macOS 27.3 desktop; full 16 GiB RAM accepted, cold disk boot directly into desktop |
+| ✅ | Display & backlight (BOE + dual KTZ8866) | `NativeGopDisplay` + `Sm8750Dpu` (3200×2136 BOE/CSOT dual-panel) + `ErhaiBacklight` (paired KTZ8866 + 613-point SDR calibration) + `Sm8750Gpu` (Adreno 830 / Turnip) verified on live desktop |
+| ✅ | Touchscreen (NT36532E) | `drivers/board/piano/touch`: SPI2 16 MHz + GPIO100 dual-panel detection, BOE firmware `v0x13` + HW-CRC pass; default `piano-touch-flip=2` corrects BOE Y-axis inversion; accurate desktop touch verified |
+| ✅ | Wi-Fi & Bluetooth (WCN7860) | `Sm8750Wifi` (PCIe0 + 8 rails + OS4.0.6.0 firmware) and `Sm8750Bluetooth` (UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`) both verified working on live desktop |
+| ✅ | Audio (ADSP + 4× FS19xx) | `ErhaiAdsp` (`modem_a` + SMP2P/GLINK/QMP/RPMh + PAS 36) and `drivers/board/piano/audio` (4× FS19xx, `-9 dB` cap + `fs19xx.fsm`) verified with working speakers on desktop |
 | ✅ | Keyboard & trackpad (WN8030) | `drivers/board/piano/keyboard`: I2C6 + RPMh `ldob11/14` power-up, MCU firmware upload & boot, keyboard + `AppleMultitouchHIDEventDriverV2` trackpad published |
-| ✅ | Physical buttons | `ErhaiButtons`: PM8550 PON + GPIO6 probe passed; `IOHIDEventDriver` published |
-| ✅ | Power / pump / pen charger | `ErhaiPower` (dual BQ27Z561 live battery telemetry), `ErhaiPump` (SC8541 read-only probe `0x6a`), `ErhaiPenCharger` (SC96231 read-only probe `0x38` + 6 Hall GPIOs) |
-| ✅ | Storage (UFS 4.0) | `NativeUfs`: UFS 4.0 HC bring-up, SMMU bank 82, LUN0/LUN4 GPT parsing, read-only `modem_a` access |
-| ✅ | USB Gadget (DWC3) | `Sm8750Dwc3`: live High-Speed `1209:0001` enumeration on Linux host with CDC-NCM (`02:50:49:41:4e:03`), 3× CDC-ACM serial consoles, and USB HID pointer; zero queue drops |
-| ✅ | Thermal | `Sm8750Thermal`: SCMI 16-state + XO / TSENS0–3 live sensors |
-| ✅ | ADSP remoteproc | `ErhaiAdsp`: reads `modem_a` via `NativeUfs`, SMP2P/GLINK/AOSS QMP/RPMh proxy votes, and ADSP DTB PAS 36 `auth_and_reset` (`status 0`) verified |
-| ✅ | Bluetooth hardware bring-up | `Sm8750Bluetooth`: WCN7860 UART14 + `PM8550VE_F` GPIO3 `BT_EN` + shared PMIC rails + `gngbtfw20.mbn`/`gngbtnv20.b2e` codec check verified; 3.2 Mbps H4 service published |
-| 🟡 | Display (DPU) & GPU | `Sm8750Dpu` includes BOE (`gpio100=1`) + CSOT dual-panel support and passed level-1 read-only hardware survey; `Sm8750Gpu` (SoC 639) adapted & linked, desktop validation pending |
-| 🟡 | Audio (4× FS19xx + DMIC) | `drivers/board/piano/audio` ported & linked (with `-9 dB` cap and VA DMIC), pending full ADSP boot test |
-| 🟡 | Wi-Fi / Sensors / USB Host | `Sm8750Wifi` (WCN7860), `Sm8750Sensors` (bank 3 + `PianoKeyboard` integration), `Sm8750UsbHost` (DIO4485 read-only + GPIO61) adapted, host-tested, and linked into KC; userspace testing pending |
-| ❌ | Desktop volumes & installer | `volumes` / `desktop` RAM desktop boot and safe persistent installer for `piano` are next |
+| ✅ | Buttons / Power / Thermal / USB | `ErhaiButtons`, `ErhaiPower` (dual BQ27Z561), `ErhaiPump` (SC8541 RO), `ErhaiPenCharger` (SC96231 RO + 6 Hall GPIOs), `Sm8750Thermal`, `NativeUfs` (UFS 4.0 + `NativeRamBlock`), `Sm8750Dwc3` (`1209:0001` + CDC-NCM + 3× ACM) |
+| ✅ | Desktop volumes & persistent install | `BOARD=piano` builds full `android-macos` bundle (default admin `admin` / `admin`, `Xiaomi Pad 8 Pro` branding in menu bar & camera extension); `park_boot=false` keeps v4 `boot_a` safe; stream large `disk.sparse` over USB-NCM maintenance Linux to avoid Xiaomi ABL `fastboot flash` USB drops |
+| 🟡 | Sensors / USB Host / Camera | `Sm8750Sensors` (bank 3 + `PianoKeyboard`), `Sm8750UsbHost` (DIO4485 RO + GPIO61), and `ErhaiCameraExtension` compiled and linked into KC; further peripheral validation ongoing |
 
 ## Pure Linux Diagnostic Build
 

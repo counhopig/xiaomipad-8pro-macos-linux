@@ -683,12 +683,16 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
       nil];
 }
 
+#ifndef ERHAI_DEVICE_NAME
+#define ERHAI_DEVICE_NAME "OnePlus Pad 2 Pro"
+#endif
+
 - (CMIOExtensionDeviceProperties *)devicePropertiesForProperties:(NSSet<CMIOExtensionProperty> *)properties
                                                            error:(NSError **)outError
 {
   (void)outError;
   CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
-  if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"OnePlus Pad 2 Pro";
+  if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @ERHAI_DEVICE_NAME;
   if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType])
     p.transportType = @((uint32_t)kErhaiTransportBuiltIn);
   if ([properties containsObject:CMIOExtensionPropertyDeviceIsSuspended]) p.suspended = @NO;
@@ -762,7 +766,7 @@ static void erhaiAttachColorSpace(CVPixelBufferRef pb, int is420v)
   (void)outError;
   CMIOExtensionProviderProperties *p = [CMIOExtensionProviderProperties providerPropertiesWithDictionary:@{}];
   if ([properties containsObject:CMIOExtensionPropertyProviderName]) p.name = @"Erhai Camera";
-  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @"OnePlus Pad 2 Pro";
+  if ([properties containsObject:CMIOExtensionPropertyProviderManufacturer]) p.manufacturer = @ERHAI_DEVICE_NAME;
   return p;
 }
 

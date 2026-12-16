@@ -183,7 +183,10 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     settings = options.get('settings', {})
     if not recipe:
         # The published default account: users log in automatically and change the password later.
-        settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, accessibility_keyboard=True, skip_setup=True)
+        if _board_name() == 'piano':
+            settings = dict(user='admin', password='admin', auto_login=True, accessibility_keyboard=True, skip_setup=True)
+        else:
+            settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, accessibility_keyboard=True, skip_setup=True)
 
     files = []
     def add(source, target, volume='Project', mode=0o644):
@@ -229,6 +232,10 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
     add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
+    if os.environ.get('BOARD', 'erhai') == 'piano':
+        dev_name = work / 'piano-device-name'
+        dev_name.write_text('Xiaomi Pad 8 Pro\nXiaomi-Pad-8-Pro\n', encoding='utf-8')
+        add(dev_name, 'opt/erhai/share/device-name', mode=0o644)
     add(*display_override(work))
 
     for item in options.get('file', []):

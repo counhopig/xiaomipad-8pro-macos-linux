@@ -4,10 +4,20 @@
 #import "UpdateChecker.h"
 #import "ErhaiVersion.h"
 
+#ifndef ERHAI_PROJECT_NAME
+#define ERHAI_PROJECT_NAME "onepluspad-2pro-macos"
+#endif
+#ifndef ERHAI_PROJECT_REPO
+#define ERHAI_PROJECT_REPO "yzddmr6/onepluspad-2pro-macos"
+#endif
+#ifndef ERHAI_BRANCH
+#define ERHAI_BRANCH "main"
+#endif
+
 static NSString *const kReleasesEndpoint =
-    @"https://api.github.com/repos/yzddmr6/onepluspad-2pro-macos/releases?per_page=10";
+    @"https://api.github.com/repos/" @ERHAI_PROJECT_REPO @"/releases?per_page=10";
 static NSString *const kReleasesWebURL =
-    @"https://github.com/yzddmr6/onepluspad-2pro-macos/releases";
+    @"https://github.com/" @ERHAI_PROJECT_REPO @"/releases";
 static NSString *const kLastCheckDefaultsKey = @"LastUpdateCheckTimestamp";
 static const NSTimeInterval kAutoCheckIntervalSec = 86400.0;
 
@@ -153,7 +163,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     cfg.HTTPAdditionalHeaders = @{
         @"Accept": @"application/vnd.github+json",
-        @"User-Agent": @"onepluspad-2pro-macos",
+        @"User-Agent": @ERHAI_PROJECT_NAME,
         @"Accept-Language": @"en",
     };
     _session = [NSURLSession sessionWithConfiguration:cfg];
@@ -378,10 +388,10 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     comp.scheme = @"https";
     comp.host = @"github.com";
     if (isChineseLocalization()) {
-        comp.path = @"/yzddmr6/onepluspad-2pro-macos/blob/main/docs/INSTALL.md";
+        comp.path = @"/" @ERHAI_PROJECT_REPO @"/blob/" @ERHAI_BRANCH @"/docs/INSTALL.md";
         comp.fragment = @"升级";
     } else {
-        comp.path = @"/yzddmr6/onepluspad-2pro-macos/blob/main/docs/INSTALL.en.md";
+        comp.path = @"/" @ERHAI_PROJECT_REPO @"/blob/" @ERHAI_BRANCH @"/docs/INSTALL.en.md";
         comp.fragment = @"upgrade";
     }
     if (comp.URL) [[NSWorkspace sharedWorkspace] openURL:comp.URL];

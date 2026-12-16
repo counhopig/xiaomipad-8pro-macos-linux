@@ -5,13 +5,13 @@
 
 **在纯 Linux + Docker 环境下为小米平板 8 Pro（SM8750 / `piano`）构建与移植原生 XNU / macOS**
 
-![board](https://img.shields.io/badge/board-piano%20%28Xiaomi%20Pad%208%20Pro%29-blue) ![status](https://img.shields.io/badge/status-WIP%20%2F%20RAM%20bring--up-orange) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
+![board](https://img.shields.io/badge/board-piano%20%28Xiaomi%20Pad%208%20Pro%29-blue) ![status](https://img.shields.io/badge/status-macOS%2027.3%20Desktop%20Verified-brightgreen) ![macOS](https://img.shields.io/badge/macOS-27.3-lightgrey) [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
 [上游致谢](#上游项目与致谢) · [当前进展](#当前进展与实测状态) · [构建说明](#纯-linux-诊断构建) · [架构与兼容](#与上游的关系) · [许可与免责声明](#许可) · [English](README.en.md)
 
 </div>
 
-> **开发中（WIP / 实验性移植）**：本项目面向小米平板 8 Pro（`piano`）的纯 Linux 完整构建与真机 bring-up。当前已完成 **27 模块原生 KernelCollection 的零写入 RAM 诊断启动验证**；`piano` 的完整桌面系统盘与持久化安装器尚未发布，**请勿直接对小米平板 8 Pro 运行面向一加平板 2 Pro 的持久化安装脚本**。
+> **实验性移植（已实现真机持久化桌面可用）**：本项目面向小米平板 8 Pro（`piano`）的纯 Linux + Docker 完整构建与真机安装。当前已在真机（16 GB RAM / 512 GB UFS，BOE 面板）上完成 **29 模块持久化 KernelCollection 构建、v4 `boot_a` 双启动落盘与纯磁盘冷启进入原生 macOS 27.3 桌面**，实测触屏、显示、Wi-Fi、蓝牙与四扬声器均可用。安装前请务必备份原厂 GPT 与 `boot_a` / `init_boot_a` / `vendor_boot_a`，切勿写入固件分区或 `_b` 槽。
 
 ## 上游项目与致谢
 
@@ -27,28 +27,21 @@
 
 ## 当前进展与实测状态
 
-以下结果均基于真机 **零写入 `fastboot boot`**（不修改任何设备分区，通过 `0x9cba0000` ramoops 与宿主机 USB 枚举采集证据）在小米平板 8 Pro（`piano`，16 GB RAM / 512 GB UFS，BOE 面板 `gpio100=1`）上实测得到：
+以下结果均在小米平板 8 Pro（`piano`，16 GB RAM / 512 GB UFS，BOE 面板 `gpio100=1`）上基于纯 Linux + Docker 构建产物实测得到：
 
-✅ 真机零写入实测通过　🟡 已移植/编译进 27 模块 KC（待完整桌面/用户态联调）　❌ 尚未完成
+✅ 真机桌面/冷启实测通过　🟡 已移植/编译进 29 模块持久化 KC（部分高阶特性待进一步实测）
 
 | 状态 | 模块 / 能力 | 实测与实现说明 |
 | :---: | --- | --- |
-| ✅ | 启动全链路 | ABL → BootShim → `piano.fd`（`pianoPkg` UEFI）→ DarwinBoot → XNU 25.5.0；16 GiB RAM 全量采纳、零 panic、`erhai-reset-to=bootloader` 正常复位 |
-| ✅ | 帧缓冲与启动邮箱 | `NativeGopDisplay`（3200×2136，239×163 mm）、`ErhaiBootMailbox`（SDAM `0x4b`） |
-| ✅ | 背光（双 KTZ8866） | `drivers/board/piano/backlight`：实测双片 KTZ8866 (`0x21/0x21`) 就绪，含 613 点 SDR 亮度校准 |
-| ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组（BOE/CSOT）识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验通过、正常出帧（`bad 0`），发布多点触控与原生触摸屏 |
+| ✅ | 持久化冷启动全链路 | ABL → v4 `boot_a`（Stage 0 + Rollback Index 对齐）→ `piano-esp.fd` → `UniXNU.efi` → `BOOT.BIN` → XNU 25.5.0 → macOS 27.3 桌面；16 GiB RAM 全量采纳、纯磁盘冷启直达桌面 |
+| ✅ | 显示与背光（BOE + 双 KTZ8866） | `NativeGopDisplay` + `Sm8750Dpu`（3200×2136 BOE/CSOT 双模组）+ `ErhaiBacklight`（双片 KTZ8866 + 613 点 SDR 校准）+ `Sm8750Gpu`（Adreno 830 / Turnip）实测桌面显示正常 |
+| ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 通过；默认 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向，桌面触控准确可用 |
+| ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`）均在桌面实测可用 |
+| ✅ | 音频（ADSP + 4× FS19xx） | `ErhaiAdsp`（`modem_a` + SMP2P/GLINK/QMP/RPMh + PAS 36）与 `drivers/board/piano/audio`（4× FS19xx、`-9 dB` 硬上限 + `fs19xx.fsm`）在桌面外放扬声器实测可用 |
 | ✅ | 键盘盖与触控板（WN8030） | `drivers/board/piano/keyboard`：I2C6 + RPMh `ldob11/14` 上电、MCU 固件上传并启动，发布键盘与 `AppleMultitouchHIDEventDriverV2` 触控板 |
-| ✅ | 物理按键 | `ErhaiButtons`：PM8550 PON + GPIO6 探测通过，发布 `IOHIDEventDriver` |
-| ✅ | 电池 / 电荷泵 / 笔充 | `ErhaiPower`（双 BQ27Z561 实时电量/电流）、`ErhaiPump`（SC8541 只读探测 `0x6a`）、`ErhaiPenCharger`（SC96231 只读探测 `0x38` + 6 路霍尔） |
-| ✅ | 存储（UFS 4.0） | `NativeUfs`：UFS 4.0 HC bring-up、SMMU bank 82、LUN0/LUN4 GPT 读取与只读挂载 `modem_a` |
-| ✅ | USB Gadget（DWC3） | `Sm8750Dwc3`：宿主机 Linux 成功枚举 `1209:0001`、CDC-NCM 网卡（`02:50:49:41:4e:03`）、3 路 CDC-ACM 串口与 USB HID 指针，0 丢包 |
-| ✅ | 温度保护 | `Sm8750Thermal`：SCMI 16 档 + XO / TSENS0–3 温度采集正常 |
-| ✅ | ADSP 远程处理器 | `ErhaiAdsp`：经 `NativeUfs` 读取 `modem_a`、SMP2P/GLINK/AOSS QMP/RPMh 代理投票及 ADSP DTB PAS 36 `auth_and_reset` 通过 |
-| ✅ | 蓝牙硬件初始化 | `Sm8750Bluetooth`：WCN7860 UART14 + `PM8550VE_F` GPIO3 `BT_EN` + 共享电源轨拉起 + `gngbtfw20.mbn`/`gngbtnv20.b2e` 编解码自检通过，发布 3.2 Mbps H4 服务 |
-| 🟡 | 显示（DPU）与 GPU | `Sm8750Dpu` 已补齐 BOE (`gpio100=1`) + CSOT 双模组序列并通过 level-1 只读真机探测；`Sm8750Gpu`（SoC 639）已适配并链接进 KC，待带桌面验证 |
-| 🟡 | 音频（4× FS19xx + DMIC） | `drivers/board/piano/audio` 已移植并链接进 KC（含 `-9 dB` 硬上限与 VA DMIC），待 ADSP 启动完成后联调 |
-| 🟡 | Wi-Fi / 传感器 / USB Host | `Sm8750Wifi`（WCN7860）、`Sm8750Sensors`（bank 3 + `PianoKeyboard` 联动）、`Sm8750UsbHost`（DIO4485 只读 + GPIO61）已适配、通过宿主机单测并链接进 KC，待用户态联调 |
-| ❌ | 桌面系统盘与持久化安装 | `volumes` / `desktop` RAM 桌面启动与面向 `piano` 的安全持久化安装器仍在开发中 |
+| ✅ | 物理按键 / 电池 / 温度 / USB | `ErhaiButtons`、`ErhaiPower`（双 BQ27Z561）、`ErhaiPump`（SC8541 只读）、`ErhaiPenCharger`（SC96231 只读 + 6 路霍尔）、`Sm8750Thermal`、`NativeUfs`（UFS 4.0 + `NativeRamBlock`）、`Sm8750Dwc3`（`1209:0001` + CDC-NCM + 3× ACM） |
+| ✅ | 桌面系统盘与持久化安装 | `BOARD=piano` 支持完整 `android-macos` 构建包（默认管理员账号 `admin` / `admin`，菜单栏与相机扩展显示 `Xiaomi Pad 8 Pro`）；`park_boot=false` 保持 v4 `boot_a` 安全；大体积 `disk.sparse` 建议经 USB-NCM 维护内核流式写入以规避小米 ABL `fastboot flash` 断连 |
+| 🟡 | 传感器 / USB Host / 相机 | `Sm8750Sensors`（bank 3 + `PianoKeyboard` 联动）、`Sm8750UsbHost`（DIO4485 只读 + GPIO61）、相机扩展均已编译并链接进 KC，待进一步外设联调 |
 
 ## 纯 Linux 诊断构建
 

@@ -5,6 +5,13 @@
 #include <math.h>
 #include <string.h>
 
+#ifndef ERHAI_DEVICE_NAME
+#define ERHAI_DEVICE_NAME "OnePlus Pad 2 Pro"
+#endif
+#ifndef ERHAI_AUTHOR_PILL
+#define ERHAI_AUTHOR_PILL "@yzddmr6"
+#endif
+
 static NSString *LPop(NSString *key) {
     return NSLocalizedString(key, nil);
 }
@@ -981,7 +988,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 
     _titleLabel = makeLabel([NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
                             [NSColor labelColor], NSTextAlignmentLeft);
-    _titleLabel.stringValue = @"OnePlus Pad 2 Pro";
+    _titleLabel.stringValue = @ERHAI_DEVICE_NAME;
     [_titleLabel sizeToFit];
     [_headerRow addSubview:_titleLabel];
 
@@ -1004,7 +1011,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_headerRow addSubview:_macOSField];
 
     _authorPill = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(0, 0, 74.0, 16.0)];
-    _authorPill.text = @"@yzddmr6";
+    _authorPill.text = @ERHAI_AUTHOR_PILL;
     _authorPill.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
     _authorPill.pillStyle = ErhaiPillStyleAccentSubtle;
     _authorPill.cornerRadius = 5.5;

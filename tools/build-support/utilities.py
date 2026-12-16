@@ -53,6 +53,7 @@ def version():
     board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())
     layout = runpy.run_path(str(PROJECT / 'tools/installer/layout.py'))
     meta = {
+        'board': os.environ.get('BOARD', 'erhai'),
         'builder': pin['builder'],
         'container': pin['container'],
         'mac_sdk': pin['mac_sdk'],
