@@ -74,21 +74,25 @@ void putGuid (uint8_t *at, const char *text)
 constexpr const char *kApfs = "7C3457EF-0000-11AA-AA11-00306543ECAC";
 constexpr const char *kLinux = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
 constexpr const char *kEsp = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+constexpr const char *kAndroid = "1B81E7E6-F50D-419B-A739-2AEEF8DA3335";
+constexpr const char *kNvram = "7E0056A9-C6BC-4A77-BDBA-D5535F1C827B";
 constexpr const char *kUnused = "00000000-0000-0000-0000-000000000000";
 
 struct Part { const char *type; uint64_t first, last; const char *name; };
 
-// The tablet's LUN 0 (boards/erhai/board.toml): 124196864 sectors of 4096 bytes, entries at LBA 2..5, last usable LBA 124196858.
+// boards/piano/board.toml [installer], 512 GB LUN 0. The default android-linux-macos plan from
+// tools/installer/layout.py, with the 33 protected entries collapsed into a single occupied range.
+constexpr uint64_t kLastUsable = 124552186;
 struct Gpt {
-  uint64_t backup = 124196863, firstUsable = 6, lastUsable = 124196858, entriesLba = 2;
+  uint64_t backup = 124552191, firstUsable = 6, lastUsable = kLastUsable, entriesLba = 2;
   uint32_t count = 128, revision = 0x00010000;
-  std::vector<Part> parts = {{kLinux, 6, 3617585, "android"},
-                             {kLinux, 3617586, 56046385, "userdata"},
-                             {kLinux, 56047616, 71776255, "linux_rootfs"},
-                             {kLinux, 71776256, 97990655, "linux_data"},
-                             {kEsp, 97990656, 98252799, "macos_esp"},
-                             {kApfs, 98252800, 98254847, "macos_nvram"},
-                             {kApfs, 98254848, 124196858, "macos"}};
+  std::vector<Part> parts = {{kLinux, 6, 3632127, "protected"},
+                             {kAndroid, 3632128, 7826431, "userdata"},
+                             {kLinux, 7827456, 23556095, "linux_rootfs"},
+                             {kLinux, 23556096, 66189311, "linux_data"},
+                             {kEsp, 66189312, 66451455, "macos_esp"},
+                             {kNvram, 66451456, 66453503, "macos_nvram"},
+                             {kApfs, 66453504, kLastUsable, "macos"}};
   size_t lastSlot = 0;  // when set, the last partition's entry index
   bool breakHeaderCrc = false, breakEntriesCrc = false;
 
@@ -149,8 +153,8 @@ void testTabletLayout ()
   Found found = find (gpt);
   assert (found.ok);
   assert (gLogLines - lines == gpt.parts.size ());  // one console line per used entry
-  assert (found.layout.macos.first == 98254848 && found.layout.macos.last == 124196858);
-  assert (gRootDiagnostic.first == 98254848 && gRootDiagnostic.last == 124196858);
+  assert (found.layout.macos.first == 66453504 && found.layout.macos.last == kLastUsable);
+  assert (gRootDiagnostic.first == 66453504 && gRootDiagnostic.last == kLastUsable);
   // The persistent store compares these GPT facts before and after it writes.
   assert (found.layout.gptEntriesLba == 2 && found.layout.gptEntryCount == 128);
   assert (found.layout.gptHeaderCrc == le32 (gBlocks[1].data () + 16));
@@ -161,17 +165,20 @@ void testTabletLayout ()
   assert (gReads[1].lun == 0 && gReads[1].lba == 2 && gReads[1].blocks == 4);
   assert (!strcmp (gRootDiagnostic.stage, "GPT entries"));
   // An Android and macOS layout: the partition may start anywhere in the usable range.
-  gpt.parts = {{kLinux, 6, 3617585, "android"}, {kApfs, 66269184, 124196858, "macos"}};
+  gpt.parts.resize (2);
+  gpt.parts.push_back ({kEsp, 7827456, 8089599, "macos_esp"});
+  gpt.parts.push_back ({kNvram, 8089600, 8091647, "macos_nvram"});
+  gpt.parts.push_back ({kApfs, 8091648, kLastUsable, "macos"});
   found = find (gpt);
-  assert (found.ok && found.layout.macos.first == 66269184 && found.layout.macos.last == 124196858);
+  assert (found.ok && found.layout.macos.first == 8091648 && found.layout.macos.last == kLastUsable);
 }
 
 void testNoSystemDisk ()
 {
   Gpt gpt;
   // Earlier versions kept the system volume and the Data overlay in two partitions: neither is the system disk.
-  gpt.parts.back () = {kApfs, 98254848, 110835711, "macos_root"};
-  gpt.parts.push_back ({kApfs, 110835712, 124196858, "macos_data"});
+  gpt.parts.back () = {kApfs, 66453504, 110835711, "macos_root"};
+  gpt.parts.push_back ({kApfs, 110835712, kLastUsable, "macos_data"});
   assert (refused (gpt, "no macos partition"));
   // Only the Apple APFS type with the exact name counts.
   gpt = {};
@@ -197,7 +204,7 @@ void testEntryCount ()
   Gpt gpt;
   gpt.lastSlot = 127;
   Found found = find (gpt);
-  assert (found.ok && found.layout.macos.first == 98254848);
+  assert (found.ok && found.layout.macos.first == 66453504);
   // A table of eight entries is one block; entries past the declared count are not part of the table.
   gpt = {};
   gpt.count = 8;
@@ -216,8 +223,8 @@ void testEntryCount ()
 void testDuplicate ()
 {
   Gpt gpt;
-  gpt.parts.back () = {kApfs, 98254848, 110835711, "macos"};
-  gpt.parts.push_back ({kApfs, 110835712, 124196858, "macos"});
+  gpt.parts.back () = {kApfs, 66453504, 110835711, "macos"};
+  gpt.parts.push_back ({kApfs, 110835712, kLastUsable, "macos"});
   Found found = find (gpt);
   assert (!found.ok && !strcmp (found.why, "duplicate macos partition"));
   assert (!gRootDiagnostic.first);
@@ -226,22 +233,22 @@ void testDuplicate ()
 void testPartitionChecks ()
 {
   Gpt gpt;
-  gpt.parts.back ().last = 124196859;
+  gpt.parts.back ().last = kLastUsable + 1;
   assert (refused (gpt, "GPT partition bounds"));
   gpt = {};
-  gpt.parts.back ().first = 124196858 + 1;
-  gpt.parts.back ().last = 124196858;
+  gpt.parts.back ().first = kLastUsable + 1;
+  gpt.parts.back ().last = kLastUsable;
   assert (refused (gpt, "GPT partition bounds"));
   gpt = {};
   gpt.parts[0].first = 5;
   assert (refused (gpt, "GPT partition bounds"));
   // A write range that overlaps another partition is refused whichever entry comes first.
   gpt = {};
-  gpt.parts.back ().first = 98254847;
+  gpt.parts.back ().first = 66453503;
   assert (refused (gpt, "GPT partition overlap"));
   gpt = {};
   gpt.parts.insert (gpt.parts.begin (), gpt.parts.back ());
-  gpt.parts.back () = {kLinux, 124196000, 124196858, "linux_tail"};
+  gpt.parts.back () = {kLinux, kLastUsable - 1, kLastUsable, "linux_tail"};
   assert (refused (gpt, "GPT partition overlap"));
 }
 
@@ -281,8 +288,8 @@ void testHeaderChecks ()
   gpt.firstUsable = 5;
   assert (refused (gpt, "GPT usable range"));
   gpt = {};
-  gpt.lastUsable = 124196859;
-  gpt.parts.back ().last = 124196859;
+  gpt.lastUsable = kLastUsable + 1;
+  gpt.parts.back ().last = kLastUsable + 1;
   assert (refused (gpt, "GPT usable range"));
 }
 

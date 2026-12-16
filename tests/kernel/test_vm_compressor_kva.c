@@ -102,13 +102,13 @@ test_4k_arm64_matrix(void)
 	const uint64_t other_guest = GiB(14) + MiB(512);
 	const uint64_t other_non_guest = GiB(26) + MiB(512); /* 24 GiB ZONE_MAP_VA_SIZE */
 
-	/* 12 GiB OPD2413 (~10 GiB aperture + 0..1 GiB slide + excluded holes). */
+	/* 12 GiB RAM (~10 GiB aperture + 0..1 GiB slide + excluded holes). */
 	verify_kmem_scenario(window_48g - GiB(10) - kext_map, other_guest,
 	    GiB(12), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
 	verify_kmem_scenario(window_48g - GiB(12) - kext_map - GiB(1), other_guest,
 	    GiB(12), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
 
-	/* 16 GiB OPD2413 (outside DRAM + excluded holes) and 16 GiB VM (full aperture). */
+	/* 16 GiB RAM with excluded holes or a full aperture. */
 	verify_kmem_scenario(window_48g - GiB(14) - kext_map, other_guest,
 	    GiB(16), kSegAlloc4K, kSegBuf, kPage4K, 1, true);
 	verify_kmem_scenario(window_48g - GiB(16) - kext_map - GiB(1), other_guest,
