@@ -29,7 +29,7 @@ namespace erhaibacklight {
 constexpr const char *kServiceClass = "ErhaiBacklight";
 constexpr const char *kFunctionDisplay = "ErhaiBacklightDisplay";
 constexpr const char *kFunctionStep = "ErhaiBacklightStep";
-constexpr const char *kFunctionAmbient = "ErhaiBacklightAmbient";   // = sm8750rotate::kFunctionAmbient (AmbientBacklight.h)
+constexpr const char *kFunctionAmbient = "ErhaiBacklightAmbient";
 // Sm8750Sensors' level 4 properties (sensors.md section 5) the automatic mode reads.
 constexpr const char *kSensorsTargetProperty = "sm8750-sensors-light-target", *kSensorsSeqProperty = "sm8750-sensors-seq",
                      *kSensorsLuxProperty = "sm8750-sensors-lux";
