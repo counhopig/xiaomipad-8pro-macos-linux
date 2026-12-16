@@ -1049,6 +1049,31 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 build['video_version']()
 
+    def test_piano_keyboard_reports_a_firmware_stub_at_compile_time(self):
+        stage = runpy.run_path(str(REPO / 'drivers/board/piano/keyboard/compile.py'))['stage_firmware_unit']
+        for env in ({'PIANO_KEYBOARD_NO_FIRMWARE': '1'}, {}):
+            stream = io.StringIO()
+            with patch.dict(os.environ, env, clear=True), patch.dict(stage.__globals__, find_firmware=lambda: None), \
+                    patch.object(sys, 'stderr', stream):
+                unit = stage(self.root)
+            self.assertIn('MCU_Upgrade.bin', stream.getvalue())
+            self.assertIn('step 5', stream.getvalue())
+            self.assertIn('firmware stub', unit.read_text())
+        with patch.dict(os.environ, {'PIANO_KEYBOARD_REQUIRE_FIRMWARE': '1'}, clear=True), \
+                patch.dict(stage.__globals__, find_firmware=lambda: None), self.assertRaisesRegex(SystemExit, 'WN8030'):
+            stage(self.root)
+
+        source = self.root / 'fixture.bin'
+        source.write_bytes(b'keyboard test input')
+        stream = io.StringIO()
+        with patch.dict(os.environ, {'PIANO_KEYBOARD_FW': str(source)}, clear=True), \
+                patch.dict(stage.__globals__, FW_BYTES=source.stat().st_size,
+                           FW_SHA256=hashlib.sha256(source.read_bytes()).hexdigest()), patch.object(sys, 'stderr', stream):
+            unit = stage(self.root)
+        self.assertNotIn('firmware stub', unit.read_text())
+        self.assertEqual((self.root / 'MCU_Upgrade.bin').read_bytes(), source.read_bytes())
+        self.assertEqual(stream.getvalue(), '')
+
     def test_piano_keyboard_key_and_staged_input_removal(self):
         repo = cloned_repo(self.root, ['tools', 'boards', 'drivers'])
         build = runpy.run_path(str(repo / 'tools/build'))
