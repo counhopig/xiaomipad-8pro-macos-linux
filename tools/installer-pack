@@ -118,7 +118,8 @@ def main():
         cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
         command = ['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
-                   '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1']
+                   '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+                   '-e', f'BOARD={os.environ.get("BOARD", "erhai")}']
         # The inventory and the recorded identity name disk.img by device, inode, size and mtime: check them here,
         # outside the container, and hand their values in.
         disk = args.disk.resolve()

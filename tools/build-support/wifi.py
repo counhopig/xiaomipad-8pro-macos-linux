@@ -147,6 +147,10 @@ def artifacts(output, inputs, build):
     fw.mkdir(parents=True, exist_ok=True)
     for f in board()['firmware']:
         src = PROJECT / 'firmware/vendor' / board_name() / 'WCN7860' / f['name']
+        if not src.is_file():
+            src = Path(inputs) / f'{board_name()}-firmware' / 'WCN7860' / f['name']
+        if not src.is_file():
+            raise ValueError(f'Missing Wi-Fi firmware {f["name"]}: expected {src}')
         data = src.read_bytes()
         if len(data) != f['size'] or hashlib.sha256(data).hexdigest() != f['sha256']:
             raise ValueError(f'Bundled Wi-Fi firmware differs from the board manifest: {src}')

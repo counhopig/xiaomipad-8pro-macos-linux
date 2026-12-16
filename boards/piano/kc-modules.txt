@@ -19,6 +19,7 @@
 #   Sm8750UsbHost*   - USB host + xHCI stack (piano DIO4485 RO + TLMM GPIO61 orientation)
 ARMPlatformStandIn
 NativeUfs
+NativeRamBlock
 NativeGopDisplay
 SoftwareAES
 ErhaiBootMailbox
@@ -27,6 +28,7 @@ Sm8750Dpu
 ErhaiButtons
 Sm8750Thermal
 ErhaiTouch
+Sm8750Policy
 Sm8750Dwc3
 Sm8750Wifi
 Sm8750WifiEthernet

@@ -154,11 +154,17 @@ class Installer:
         raw = self.channel.run('installer-device inspect')
         model = re.search(r'^MODEL=(.*)$', raw, re.M)
         cmdline = re.search(r'^CMDLINE=(.*)$', raw, re.M)
-        need(model and (model[1] == 'OnePlus Pad 2 Pro' or ',erhai-' in model[1]), 'Wrong tablet model')
+        allowed_models = CFG.get('model_names') or ['OnePlus Pad 2 Pro']
+        model_substrs = CFG.get('model_substrings') or [',erhai-']
+        need(model and (model[1] in allowed_models or any(sub in model[1] for sub in model_substrs)), 'Wrong tablet model')
         need(cmdline is not None, 'Missing bootloader identity')
         words = cmdline[1].split()
-        project_ids = CFG.get('project_ids') or [CFG['project_id']]
-        need(any('oplusboot.prjname=' + pid in words for pid in project_ids), 'Wrong board project ID')
+        cmdline_match = CFG.get('cmdline_match')
+        if cmdline_match:
+            need(any(token in words for token in cmdline_match), 'Wrong board project ID')
+        else:
+            project_ids = CFG.get('project_ids') or [CFG['project_id']]
+            need(any('oplusboot.prjname=' + pid in words for pid in project_ids), 'Wrong board project ID')
         need(any(s in words for s in ('oplusboot.serialno=' + self.args.serial, 'androidboot.serialno=' + self.args.serial)),
              'Serial port belongs to a different tablet')
         need('rdinit=/init' in words and 'erhai.installer=1' in words, 'Not running the RAM installer')

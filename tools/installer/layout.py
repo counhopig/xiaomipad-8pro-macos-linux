@@ -16,6 +16,8 @@ SECTOR = CFG['sector_bytes']
 MIB = 1024 ** 2
 GIB = 1024 ** 3
 ALIGN = CFG['alignment_bytes'] // SECTOR
+PROTECTED_COUNT = len(CFG['protected'])
+USERDATA_NUMBER = PROTECTED_COUNT + 1
 MIN_DISK_SECTORS = 180 * GIB // SECTOR
 DISK_PRESETS = {256: 60817408, 512: CFG['disk_sectors']}
 APFS = '7C3457EF-0000-11AA-AA11-00306543ECAC'
@@ -111,14 +113,14 @@ def validate(table):
         need((part.number, part.first, part.last, part.name, part.kind) ==
              (fixed['number'], fixed['first'], fixed['last'], fixed['name'], fixed['type']),
              f'Protected partition {part.number} differs from the supported layout')
-    need(len(table.parts) >= 15, 'Missing userdata')
+    need(len(table.parts) >= USERDATA_NUMBER, 'Missing userdata')
     data = table.part('userdata')
-    need(data.number == 15 and data.first == CFG['userdata_first_lba'] and data.kind == ANDROID,
+    need(data.number == USERDATA_NUMBER and data.first == CFG['userdata_first_lba'] and data.kind == ANDROID,
          'userdata identity or start differs')
     for a, b in zip(table.parts, table.parts[1:]):
         need(a.first <= a.last < b.first, 'Overlapping or out-of-order partitions')
     need(table.parts[-1].last <= table.last, 'Partition exceeds the disk')
-    tail = table.parts[15:]
+    tail = table.parts[USERDATA_NUMBER:]
     names = [p.name for p in tail]
     if not tail:
         need(data.last == table.last, 'Unrecognized stock userdata length')
@@ -162,7 +164,7 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     need(user_last < table.last, 'Android allocation exceeds disk')
     user = replace(table.part('userdata'), last=user_last)
     cursor = align(user.last + 1)
-    parts = table.parts[:14] + [user]
+    parts = table.parts[:PROTECTED_COUNT] + [user]
     def add(name, blocks):
         nonlocal cursor
         need(blocks > 0 and cursor + blocks - 1 <= table.last, f'No room for {name}')
@@ -208,7 +210,7 @@ def keep_partitions(old, new):
 def commands(old, new):
     """Use the distribution GPT writer; rewrite the entries from the first one after the protected fourteen that
     changes, and preserve userdata identity and flags. None when the table stays as it is."""
-    same = 14
+    same = PROTECTED_COUNT
     while same < min(len(old.parts), len(new.parts)) and old.parts[same] == new.parts[same]:
         same += 1
     if same == len(old.parts) == len(new.parts):
@@ -237,7 +239,7 @@ def macos_bytes(layout, *, disk_sectors=None, last_usable_lba=None, android_gib=
     last = (CFG['last_usable_lba'] if disk_sectors is None else sectors - 6) if last_usable_lba is None else last_usable_lba
     parts = [Partition(p['number'], p['first'], p['last'], p['name'], p['type'], '')
              for p in CFG['protected']]
-    parts.append(Partition(15, CFG['userdata_first_lba'], last, 'userdata', ANDROID, ''))
+    parts.append(Partition(USERDATA_NUMBER, CFG['userdata_first_lba'], last, 'userdata', ANDROID, ''))
     table = Table(sectors, last, '', parts)
     return plan(table, layout, 0, android_gib=android_gib, linux_gib=linux_gib).part(MACOS_NAME).size
 

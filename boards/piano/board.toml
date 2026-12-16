@@ -904,11 +904,8 @@ render_reserve_mib = 1536
 idle_mode = 2
 idle_ddr_level = 8
 
-# TODO(piano): PLACEHOLDER the erhai 512 GB GPT geometry below. Do NOT run install/bundle until piano's LUN0 GPT is
-# measured (disk_sectors, last_usable_lba, userdata_first_lba, project_id/project_ids, protected partition table).
 [installer]
 # Real LUN0 (/dev/sda, 512 GiB UFS THGJFLT2G46BATPB) GPT captured from Xiaomi Pad 8 Pro (OS4.0.6.0.XPYCNXM).
-# TODO: tools/installer/main.py still checks oplusboot.prjname=project_ids; keep placeholder until piano identity check lands.
 disk = "/dev/sda"
 sector_bytes = 4096
 disk_sectors = 124552192
@@ -925,6 +922,9 @@ macos_nvram_mib = 8
 macos_gib = 64
 project_id = "piano"
 project_ids = ["piano"]
+model_names = ["Xiaomi Pad 8 Pro"]
+model_substrings = ["xiaomi,piano"]
+cmdline_match = ["hwid.project=9"]
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 

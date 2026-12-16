@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Stage the read-only UFS driver (ESP + optional Linux rootfs window) and upstream Ext4Dxe in a firmware tree."""
 import argparse
+import os
 import re
 import shutil
 from pathlib import Path
@@ -26,8 +27,15 @@ REDFISH_DEC = """\
 """
 
 
-def stage(tree, esp_name, linux_rootfs_name):
-    board = tree / "Platforms/OnePlus/erhaiPkg"
+def stage(tree, esp_name, linux_rootfs_name, board_name=None):
+    board_name = board_name or os.environ.get("BOARD", "erhai")
+    if board_name == "piano":
+        board = tree / "Platforms/Xiaomi/pianoPkg"
+    elif board_name == "erhai":
+        board = tree / "Platforms/OnePlus/erhaiPkg"
+    else:
+        raise ValueError(f"Unsupported board {board_name!r} for uefi-ufs-stage")
+    pkg = f"{board_name}Pkg"
     dest = board / "UfsEsp"
     dest.mkdir()
     common = ("EspVolume.c", "EspVolume.h", "Transport.c", "Transport.h", "Stream.cpp", "UfsEspDxe.c", "UfsEspDxe.inf")
@@ -59,42 +67,44 @@ def stage(tree, esp_name, linux_rootfs_name):
     drivers = ["MdeModulePkg/Universal/Disk/UnicodeCollation/EnglishDxe/EnglishDxe.inf",
                "MdeModulePkg/Universal/Disk/DiskIoDxe/DiskIoDxe.inf",
                "FatPkg/EnhancedFatDxe/Fat.inf",
-               "erhaiPkg/UfsEsp/UfsEspDxe.inf"]
-    launcher = "erhaiPkg/BootManager/UniXNULaunchDxe.inf"
+               f"{pkg}/UfsEsp/UfsEspDxe.inf"]
+    launcher = f"{pkg}/BootManager/UniXNULaunchDxe.inf"
 
     def replace_exact(text, old, new, label):
         if text.count(old) != 1:
             raise ValueError(f'Unexpected {label} source (expected 1 match for {old!r})')
         return text.replace(old, new)
 
-    dsc = board / "erhai.dsc"
+    dsc = board / f"{board_name}.dsc"
     dsc_text = replace_exact(
         dsc.read_text(),
         "[Components]",
         "  OrderedCollectionLib|MdePkg/Library/BaseOrderedCollectionRedBlackTreeLib/"
         "BaseOrderedCollectionRedBlackTreeLib.inf\n"
         "  BaseUcs2Utf8Lib|RedfishPkg/Library/BaseUcs2Utf8Lib/BaseUcs2Utf8Lib.inf\n\n[Components]",
-        "erhai.dsc Ext4Dxe libraries",
+        f"{board_name}.dsc Ext4Dxe libraries",
     )
     dsc_text = replace_exact(dsc_text, "  " + launcher + "\n",
                              "".join("  " + d + "\n" for d in [*drivers, launcher, "Ext4Pkg/Ext4Dxe/Ext4Dxe.inf"]),
-                             "erhai.dsc")
+                             f"{board_name}.dsc")
     dsc.write_text(dsc_text)
-    fdf = board / "erhai.fdf"
+    fdf = board / f"{board_name}.fdf"
     text = fdf.read_text()
     text = replace_exact(text, "    INF " + launcher + "\n",
-                         "".join("    INF " + d + "\n" for d in [*drivers, launcher]), "erhai.fdf APRIORI")
+                         "".join("    INF " + d + "\n" for d in [*drivers, launcher]), f"{board_name}.fdf APRIORI")
     text = replace_exact(text, "\n  INF " + launcher + "\n",
-                         "\n" + "".join("  INF " + d + "\n" for d in [*drivers, launcher]), "erhai.fdf INF")
-    fdf.write_text(replace_exact(text, "\n  INF UniXNUPkg/Application/UniXNU/UniXNU.inf\n", "\n", "erhai.fdf application"))
+                         "\n" + "".join("  INF " + d + "\n" for d in [*drivers, launcher]), f"{board_name}.fdf INF")
+    fdf.write_text(replace_exact(text, "\n  INF UniXNUPkg/Application/UniXNU/UniXNU.inf\n", "\n", f"{board_name}.fdf application"))
     memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
     def number(name):
         line = next(v for v in registers if v.startswith("#define " + name + " "))
         return int(line.split()[2].rstrip("UL"), 0)
     def region(name, base, length):
         return f'  {{"{name}", 0x{base:X}, 0x{length:X}, AddDev, MMAP_IO, UNCACHEABLE, MmIO, NS_DEVICE}},\n'
-    key = "  // Register Regions\n"
     text = memory.read_text()
+    key = "  // Register Regions\n"
+    if text.count(key) != 1:
+        key = "  // Name, Address, Length, HobOption, ResourceType, ResourceAttribute, MemoryType, ArmAttributes\n"
     if text.count(key) != 1:
         raise ValueError("Unknown board MMIO map")
     clock_page = (number("GCC_BASE") + number("GCC_UFS_PHY_GDSCR")) & ~4095

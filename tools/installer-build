@@ -92,7 +92,7 @@ def native(work):
     # released kernel's socinfo module, which its RAM image does not load.
     (root / 'lib/modules').mkdir()
     shutil.copyfile(REPO / 'boot/installer/socinfo.ko', root / 'lib/modules/socinfo.ko')
-    board = REPO / 'boards/erhai/board.toml'
+    board = REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml'
     config = tomllib.loads(board.read_text())['installer']
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     stage0 = hook['load_board_config'](board)
@@ -163,6 +163,7 @@ def main():
     subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
                     '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
                     '-v', f'{REPO}:/project:ro', '-v', f'{work}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+                    '-e', f'BOARD={os.environ.get("BOARD", "erhai")}',
                     '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c',
                     script + 'build["native"](work)'],
                    check=True)

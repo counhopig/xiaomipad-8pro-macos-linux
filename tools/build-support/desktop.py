@@ -97,21 +97,35 @@ def save_private(path, text):
         stream.write(text)
 
 
-def firmware_entries():
-    specs = PROJECT / 'drivers/soc/gpu/erhai/StockFirmware.h'
+def _board_name():
+    return os.environ.get('BOARD', 'erhai')
+
+
+def firmware_entries(inputs=None):
+    board = _board_name()
+    specs = PROJECT / 'drivers/soc/gpu' / board / 'StockFirmware.h'
     records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', specs.read_text())
     if not records:
         raise ValueError(f'No GPU firmware entries in {specs}')
     for name, length, values in records:
-        src = PROJECT / 'firmware/vendor/erhai/Adreno830' / name
-        digest = bytes(int(v, 0) for v in values.split(','))
+        src = PROJECT / 'firmware/vendor' / board / 'Adreno830' / name
+        if not src.is_file() and inputs is not None:
+            src = Path(inputs) / f'{board}-firmware' / 'Adreno830' / name
+        if not src.is_file():
+            raise ValueError(f'Missing GPU firmware {name}: expected {src}')
+        digest = bytes(int(v, 0) for v in values.split(',') if v.strip())
         if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
             raise ValueError(f'GPU firmware differs from the board pin: {src}')
         yield src, 'Library/Firmware/Adreno830/' + name
 
 
-def touch_firmware():
+def touch_firmware(inputs=None):
     """The touch firmware at the path ErhaiTouch reads, checked against its stock pin."""
+    board = _board_name()
+    board_header = PROJECT / 'drivers/board' / board / 'touch/ErhaiBoard.h'
+    if board != 'erhai' and not board_header.is_file():
+        # Boards such as piano embed their touch controller firmware directly into the kext binary.
+        return None
     header = (PROJECT / 'drivers/board/erhai/touch/ErhaiBoard.h').read_text()
     path, = re.findall(r'firmwarePath\[\]\s*=\s*"/(Library/Firmware/[^"]+)"', header)
     member = path.removeprefix('Library/Firmware/')
@@ -124,15 +138,26 @@ def touch_firmware():
     return src, path
 
 
-def video_firmware():
+def video_firmware(inputs=None):
     """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
-    member = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['video']['firmware_path']
-    pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
-    pin, = [f for f in pins['file'] if f['path'] == member]
-    src = PROJECT / 'firmware/vendor/erhai' / member
+    board = _board_name()
+    kc_list = PROJECT / 'boards' / board / 'kc-modules.txt'
+    if kc_list.is_file():
+        mods = {line.strip() for line in kc_list.read_text().splitlines() if line.strip() and not line.strip().startswith('#')}
+        if 'Sm8750Video' not in mods:
+            return None
+    member = tomllib.loads(((PROJECT / 'boards' / board / 'board.toml')).read_text())['video']['firmware_path']
+    src = PROJECT / 'firmware/vendor' / board / member
+    if not src.is_file() and inputs is not None:
+        src = Path(inputs) / f'{board}-firmware' / member
+    if not src.is_file():
+        raise ValueError(f'Missing video firmware {member}: expected {src}')
     data = src.read_bytes()
-    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
-        raise ValueError(f'Video firmware differs from its pin: {src}')
+    if board == 'erhai':
+        pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
+        pin, = [f for f in pins['file'] if f['path'] == member]
+        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
+            raise ValueError(f'Video firmware differs from its pin: {src}')
     return src, 'Library/Firmware/' + member
 
 
@@ -151,7 +176,7 @@ def display_override(work):
     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 
-def desktop_recipe(output, recipe, work, development=False):
+def desktop_recipe(output, recipe, work, development=False, inputs=None):
     graphics = output / 'graphics'
     bundle = graphics / BUNDLE
     options = tomllib.loads(recipe.read_text()) if recipe else {}
@@ -181,10 +206,14 @@ def desktop_recipe(output, recipe, work, development=False):
     utilities = output / 'utilities/install'
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
         add(file, str(file.relative_to(utilities)), mode=mode)
-    for src, target in firmware_entries():
+    for src, target in firmware_entries(inputs):
         add(src, target)
-    add(*touch_firmware())
-    add(*video_firmware())
+    tfw = touch_firmware(inputs)
+    if tfw is not None:
+        add(*tfw)
+    vfw = video_firmware(inputs)
+    if vfw is not None:
+        add(*vfw)
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
         target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)
@@ -391,7 +420,7 @@ def drop_stale(directory, digests, root_identity):
 def build(output, inputs, recipe, size, development=False, cryptex_in_system=False):
     directory = output / 'desktop'
     directory.mkdir(exist_ok=True)
-    profile = desktop_recipe(output, recipe, directory, development=development)
+    profile = desktop_recipe(output, recipe, directory, development=development, inputs=inputs)
     digests = _recipe_volume_digests(profile)
     root_identity = root_inputs.identity(cryptex_in_system)
     drop_stale(directory, digests, root_identity)
