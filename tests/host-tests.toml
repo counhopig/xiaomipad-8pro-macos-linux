@@ -18,7 +18,8 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "trackpad-binding"
-paths = ["tools/build-support/collection.py", "tests/collection/"]
+paths = ["tools/build-support/collection.py", "tools/build-support/kc/kc-build273.py",
+         "drivers/board/piano/keyboard/ErhaiKeyboard.json", "tests/collection/"]
 run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]

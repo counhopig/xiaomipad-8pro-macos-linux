@@ -63,7 +63,6 @@ def main():
 
         def prelink_hook(entries):
             identity_mod['kext_entries'](entries, copyrights)
-            collection_mod['cover_personality'](entries)
 
         module.PRELINK_INFO_HOOK = prelink_hook
 
