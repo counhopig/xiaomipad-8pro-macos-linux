@@ -177,8 +177,6 @@ def _format_cmd_array(name, cmds):
 
 def generate(board):
     cfg = tomllib.loads(board.read_text())
-    board_meta = cfg.get('board', {})
-    board_name = board_meta.get('name', '') or board.parent.name
     display = cfg['display']
     panel = display['panel']
     dsc = panel['dsc']
@@ -190,8 +188,7 @@ def generate(board):
     memory = gop['u64']
 
     pw, ph = panel['active']
-    is_piano_nt36532 = (board_name == 'piano' or
-                        ('NT36532' in str(panel.get('model', '')).upper() and (pw, ph) == (3200, 2136)))
+    is_piano_nt36532 = 'NT36532' in panel['model'].upper() and (pw, ph) == (3200, 2136)
     backing = []
     for pct in hidpi['scales_percent']:
         lw = (pw * 100 + pct // 2) // pct
@@ -212,10 +209,10 @@ def generate(board):
         raise ValueError(f'Built-in ProductID {builtin_ascii!r} exceeds 64 bits')
     builtin_product_id = int.from_bytes(builtin_ascii, 'little')
 
-    edid = display.get('edid', {})
-    mfg_id = edid.get('manufacturer_id', 'XMI' if board_name == 'piano' else 'OPL')
+    edid = display['edid']
+    mfg_id = edid['manufacturer_id']
     legacy_mfg_id = int(edid.get('legacy_manufacturer_id', _pnp_id(mfg_id)))
-    product_name = edid.get('product_name', 'Xiaomi Pad 8 Pro' if board_name == 'piano' else 'OnePlus Pad 2 Pro')
+    product_name = edid.get('product_name', cfg['adt']['product']['string']['product-name'])
 
     # Panel ID GPIO (absent on single-module boards like erhai; GPIO100 on piano).
     if 'id_gpio' in power:

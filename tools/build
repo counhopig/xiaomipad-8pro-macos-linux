@@ -386,7 +386,8 @@ def keyboard_version(inputs=None):
 
 
 def backlight_version():
-    spec = load_board()['display']
+    board = load_board()
+    spec = {'display': board['display'], 'product-name': board['adt']['product']['string']['product-name']}
     state = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
     state.update(audio_tools()['compiler_inputs']('backlight'))
     state.update(display_abi_version().encode())

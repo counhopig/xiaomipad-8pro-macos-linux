@@ -79,6 +79,9 @@ trace_sdam_offset = 0x62
 # pmk8550 SDAM5 and SDAM6 PON log FIFOs, read only (same SM8750 PMIC).
 pon_log_ppids = [0x074, 0x075]
 
+[display.edid]
+manufacturer_id = "XMI"
+
 [display.panel]
 # Linux sm8750-xiaomi-piano.dts panel@0 (Novatek NT36532, CSOT 42-02-0a on GPIO100=0, BOE 35-02-0b on GPIO100=1)
 # and panel-novatek-nt36532.c.
@@ -843,7 +846,6 @@ project_ids = ["piano"]
 model_names = ["Xiaomi Pad 8 Pro"]
 model_substrings = ["xiaomi,piano"]
 cmdline_match = ["hwid.project=9"]
-park_boot = false
 usb_vendor = "0x1d6b"
 usb_product = "0x0104"
 

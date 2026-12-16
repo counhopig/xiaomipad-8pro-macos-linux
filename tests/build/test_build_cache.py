@@ -431,6 +431,33 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertEqual(build['build_jobs'](16), '8')
             self.assertEqual(build['build_jobs'](4), '4')
 
+    def test_display_identity_follows_board_data_and_invalidates_cache(self):
+        repo = cloned_repo(self.root, ['boards', 'tools'])
+        board = repo / 'boards/piano/board.toml'
+        generate = runpy.run_path(str(repo / 'drivers/soc/display/dpu/board-header.py'))['generate']
+        version = runpy.run_path(str(repo / 'tools/build'))['backlight_version']
+        original = board.read_text()
+        header, key = generate(board), version()
+        self.assertIn('kManufacturerId[] = "XMI"', header)
+        self.assertIn('kLegacyManufacturerId = 0x61a9u', header)
+        self.assertIn('kProductName[] = "Xiaomi Pad 8 Pro"', header)
+
+        # Staging the same inputs in a temporary directory must preserve display identity.
+        for name in ('board.toml', 'gop.toml'):
+            shutil.copyfile(board.with_name(name), self.root / name)
+        self.assertEqual(generate(self.root / 'board.toml'), header)
+
+        board.write_text(original.replace('product-name = "Xiaomi Pad 8 Pro"', 'product-name = "Test Display"'))
+        self.assertIn('kProductName[] = "Test Display"', generate(board))
+        self.assertNotEqual(version(), key)
+
+        board.write_text(original.replace('manufacturer_id = "XMI"', 'manufacturer_id = "ABC"\nproduct_name = "Panel"'))
+        override = generate(board)
+        self.assertIn('kManufacturerId[] = "ABC"', override)
+        self.assertIn('kLegacyManufacturerId = 0x443u', override)
+        self.assertIn('kProductName[] = "Panel"', override)
+        self.assertNotEqual(version(), key)
+
     def test_board_toml_scoping_for_turnip_torch_dp_camera_touch(self):
         repo = cloned_repo(self.root, ['boards', 'image', 'tools'])
         board_path = repo / 'boards/piano/board.toml'

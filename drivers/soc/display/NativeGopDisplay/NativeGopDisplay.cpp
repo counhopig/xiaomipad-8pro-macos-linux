@@ -3834,7 +3834,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         if (!appendTiming(timings, timingColors, kTimingID, width, height, fRefreshHz, mode))
             break;
         // The serial number is the size: WindowServer keeps the chosen mode per display identity. LegacyManufacturerID is the EDID
-        // vendor code of the three letters (e.g. "OPL" = 0x3e0c, "XMI" = 0x61a9), what a panel's EDID gives IOMFB and what
+        // vendor code of the three letters ("XMI" = 0x61a9), what a panel's EDID gives IOMFB and what
         // CGDisplayVendorNumber returns (0 without it).
         // macOS 27.3 SkyLight.framework (process_display_connect) sets vendor 0x610 on built-in displays and decodes
         // ProductAttributes.ProductID only when (val & 0xff) == 'A' followed by little-endian ASCII decimal digits;
