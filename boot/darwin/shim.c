@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "Handoff.h"
-#if defined(BOARD_PIANO)
 #include "../../boards/piano/PanelReset.h"
 #define PANEL_GPIO_CFG PIANO_PANEL_GPIO_CFG
-#else
-#include "../../boards/erhai/PanelReset.h"
-#define PANEL_GPIO_CFG ERHAI_PANEL_GPIO_CFG
-#endif
 
 extern void enter_fd(struct handoff *) __attribute__((noreturn));
 __attribute__((visibility("hidden"))) extern const diag_u8 payload[];

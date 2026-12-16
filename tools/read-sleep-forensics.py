@@ -11,7 +11,7 @@ import struct
 import sys
 import tomllib
 
-DEFAULT_BOARD = Path(__file__).resolve().parent.parent / "boards" / "erhai" / "board.toml"
+DEFAULT_BOARD = Path(__file__).resolve().parent.parent / "boards" / "piano" / "board.toml"
 DEFAULT_SDAM_OFFSET = 0x68
 DEFAULT_REBOOT_REASON_OFFSET = 0x48
 SDAM_NVMEM_MIN = 0x40

@@ -11,7 +11,7 @@
 //     step (a missing sensor, a wrong ID, a rail at another voltage, a failed vote, a GDSC that stays off, a stuck bus, a stop step),
 //     each powered down cleanly; the refusals (nothing stored); the allowlist; the CCI's packing, errors and recovery;
 //   - the sensor tables' header (generated from data/camera by the build) against data/camera/MANIFEST's counts.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../ErhaiKeyboard -I<gen> camera_host.cpp -o /tmp/camera_host && /tmp/camera_host
+//   make -C drivers/soc/camera test OUT=/tmp/camera-test
 #include "CameraPower.h"
 #include "CameraRpmh.h"
 #include "CameraSurvey.h"

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750AudioReach.c's packets for the board's graphs (board.toml's TDM frame and speaker mix), a few byte for byte against
+// Sm8750AudioReach.c's packets for the board's graphs (piano's four-slot TDM frame), a few byte for byte against
 // hand-assembled ones. The harness (blocks(), CHECK) is UniXNU-sheng's tests/audioreach_host.c.
 #include <stdio.h>
 #include <stdlib.h>
@@ -78,35 +78,35 @@ int main(void)
     link_at(b, off[4], 2, AR_IID_PLAY_CNV, AR_IID_PLAY_LOG);
     link_at(b, off[4], 3, AR_IID_PLAY_LOG, AR_IID_SPK_LOG);
 
-    /* ---- the TDM sink: interface, hardware endpoint format, frame size factor, clock and lane settings. */
+    /* ---- piano FS19xx: four 32-bit slots, one-bit delay and no auxiliary clock/lane blocks. */
     ArTdm t;
     ar_sm8750_tdm(&t);
-    CHECK(t.lpaif_type == 0 && t.intf_idx == 1 && t.sync_src == 1 && t.data_out_enable == 1 && t.slot_mask == 0xff && t.slots == 8);
-    CHECK(t.slot_width == 32 && t.sync_mode == 0 && t.invert_sync == 0 && t.data_delay == 0);
-    CHECK(AR_TDM_BIT_CLOCK == 48000u * 8u * 32u);
+    CHECK(t.lpaif_type == 0 && t.intf_idx == 1 && t.sync_src == 1 && t.data_out_enable == 1 && t.slot_mask == 0x0f && t.slots == 4);
+    CHECK(t.slot_width == 32 && t.sync_mode == 1 && t.invert_sync == 0 && t.data_delay == 1);
+    CHECK(AR_TDM_BIT_CLOCK == 48000u * 4u * 32u);
     n = ar_config_speaker_tdm(b, sizeof b, AR_PORT_APM, 9, &t, &slots);
-    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 5);
+    CHECK(n == 24 + 16 + 3 * 16 + 32 + 16 + 8 && blocks(b, n, iid, id, off, sz, 8) == 3);
     CHECK(iid[0] == AR_IID_SPK_TDM && id[0] == 0x0800101B && sz[0] == 32);
     CHECK(le32(b + off[0]) == 0 && le32(b + off[0] + 4) == 1 && le16(b + off[0] + 8) == 1 && le16(b + off[0] + 10) == 1);
-    CHECK(le32(b + off[0] + 12) == 0xff && le16(b + off[0] + 16) == 8 && le16(b + off[0] + 18) == 32 && le16(b + off[0] + 20) == 0);
-    CHECK(le16(b + off[0] + 22) == 0 && le16(b + off[0] + 24) == 0 && le16(b + off[0] + 26) == 0 && le32(b + off[0] + 28) == 0);
+    CHECK(le32(b + off[0] + 12) == 0x0f && le16(b + off[0] + 16) == 4 && le16(b + off[0] + 18) == 32 && le16(b + off[0] + 20) == 1);
+    CHECK(le16(b + off[0] + 22) == 0 && le16(b + off[0] + 24) == 1 && le16(b + off[0] + 26) == 0 && le32(b + off[0] + 28) == 0);
     CHECK(iid[1] == AR_IID_SPK_TDM && id[1] == 0x08001017 && sz[1] == 16 && le32(b + off[1]) == 48000 && le16(b + off[1] + 4) == 32 &&
-          le16(b + off[1] + 6) == 8 && le32(b + off[1] + 8) == 1);
-    CHECK(id[2] == 0x08001018 && sz[2] == 8 && le32(b + off[2]) == 1);
-    CHECK(id[3] == 0x0800113c && sz[3] == 16 && !le32(b + off[3]) && !le32(b + off[3] + 4) && !le32(b + off[3] + 8) && !le32(b + off[3] + 12));
-    CHECK(id[4] == 0x0800106a && sz[4] == 4 && le32(b + off[4]) == 2);
+          le16(b + off[1] + 6) == 4 && le32(b + off[1] + 8) == 1);
+    CHECK(iid[2] == AR_IID_SPK_TDM && id[2] == 0x08001018 && sz[2] == 8 && le32(b + off[2]) == 1);
+    CHECK(le32(b + off[1] + 12) == 0 && le32(b + off[2] + 4) == 0);
+    CHECK(ar_config_speaker_tdm(b, n - 1, AR_PORT_APM, 9, &t, &slots) == 0);
     CHECK(ar_config_speaker_tdm(b, sizeof b, AR_PORT_APM, 9, &t, &stream4) == 0);   /* 16-bit data does not fit 32-bit slots */
     ArTdm three = t; three.slots = 3;
     CHECK(ar_config_speaker_tdm(b, sizeof b, AR_PORT_APM, 9, &three, &slots) == 0);
 
-    /* ---- the MFC: the slots' format and channel types, then board.toml's mix of the stream into the slots. */
+    /* ---- the MFC outputs FL, FR, LS, RS directly, with no mixing matrix. */
     n = ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &slots);
-    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 2 && iid[0] == AR_IID_SPK_MFC && id[0] == 0x08001024 && sz[0] == 24);
-    CHECK(le32(b + off[0]) == 48000 && le16(b + off[0] + 4) == 32 && le16(b + off[0] + 6) == 8);
-    static const uint16_t types8[8] = {1, 2, 6, 3, 4, 5, 8, 9};
-    for (unsigned i = 0; i < 8; ++i) CHECK(le16(b + off[0] + 8 + 2 * i) == types8[i]);
-    CHECK(iid[1] == AR_IID_SPK_MFC && id[1] == 0x0800101f && sz[1] == sizeof erhai_speaker_mix);
-    for (unsigned i = 0; i < sizeof erhai_speaker_mix / sizeof *erhai_speaker_mix; ++i) CHECK(le32(b + off[1] + 4 * i) == erhai_speaker_mix[i]);
+    CHECK(n == 24 + 16 + 16 + 16 && blocks(b, n, iid, id, off, sz, 8) == 1);
+    CHECK(iid[0] == AR_IID_SPK_MFC && id[0] == 0x08001024 && sz[0] == 16);
+    CHECK(le32(b + off[0]) == 48000 && le16(b + off[0] + 4) == 32 && le16(b + off[0] + 6) == 4);
+    static const uint16_t types4[] = {1, 2, 4, 5};
+    for (unsigned i = 0; i < 4; ++i) CHECK(le16(b + off[0] + 8 + 2 * i) == types4[i]);
+    CHECK(ar_config_speaker_mfc(b, n - 1, AR_PORT_APM, 10, &slots) == 0);
     const ArFormat bad = {48000, 24, 4}, three_ch = {48000, 16, 3};
     CHECK(ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &bad) == 0 && ar_config_speaker_mfc(b, sizeof b, AR_PORT_APM, 10, &three_ch) == 0);
 
@@ -146,9 +146,12 @@ int main(void)
     CHECK(n && n <= GPR_MAX_PACKET && blocks(b, n, iid, id, off, sz, 8) == 5 && le32(b + off[2] + 12) == 5 && le32(b + off[4]) == 5);
     link_at(b, off[4], 0, AR_IID_MIC_LOG, AR_IID_CAP_LOG);
     link_at(b, off[4], 4, AR_IID_CAP_ENC, AR_IID_CAP_SHMEM);
-    n = ar_config_mic_device(b, sizeof b, AR_PORT_APM, 17, &mic, 0x3);   /* the RX/TX macro's codec DMA TX3 */
-    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 4 && id[2] == 0x08001063 && le32(b + off[2]) == 1 && le32(b + off[2] + 4) == 4 &&
+    n = ar_config_mic_device(b, sizeof b, AR_PORT_APM, 17, &mic, 0x3);   /* VA TX0, two DMIC channels */
+    CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 4 && id[2] == 0x08001063 && le32(b + off[2]) == 3 && le32(b + off[2] + 4) == 1 &&
           le32(b + off[2] + 8) == 3 && id[3] == 0x08001176);
+    CHECK(iid[2] == AR_IID_MIC_DMA && sz[2] == 16 && le32(b + off[2] + 12) == 0);
+    CHECK(iid[3] == AR_IID_MIC_DMA && sz[3] == 8 && le32(b + off[3]) == 0 && le32(b + off[3] + 4) == 0);
+    CHECK(ar_config_mic_device(b, n - 1, AR_PORT_APM, 17, &mic, 3) == 0);
     CHECK(ar_config_mic_device(b, sizeof b, AR_PORT_APM, 17, &mic, 0) == 0);
     n = ar_config_capture_stream(b, sizeof b, AR_PORT_APM, 18, &mic);
     CHECK(n && blocks(b, n, iid, id, off, sz, 8) == 3 && iid[0] == AR_IID_CAP_MFC && sz[0] == 16 && iid[2] == AR_IID_CAP_ENC);
@@ -161,12 +164,12 @@ int main(void)
                                1, 0, 0, 0, 0x05, 0x10, 0x00, 0x08, 8, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0x10, 0x40, 0, 0};
     CHECK(n == 64 && !memcmp(b, start, 64));
 
-    /* ---- the PRM: the secondary TDM's bit clock at 12.288 MHz, couple-no, default root; its release; byte for byte. */
+    /* ---- the PRM: the secondary TDM's bit clock at 6.144 MHz, couple-no, default root; its release; byte for byte. */
     n = ar_prm_clock(b, sizeof b, AR_PORT_PRM, 0x21, AR_CLK_SEC_TDM_IBIT, AR_TDM_BIT_CLOCK);
     const uint8_t clk[76] = {0x60, 0x4c, 0, 0, 2, 3, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0x21, 0, 0, 0, 0x0f, 0x10, 0x00, 0x01,
                              0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 36, 0, 0, 0,
                              2, 0, 0, 0, 0x2c, 0x10, 0x00, 0x08, 20, 0, 0, 0, 0, 0, 0, 0,
-                             1, 0, 0, 0, 0x02, 0x02, 0, 0, 0x00, 0x80, 0xbb, 0x00, 1, 0, 0, 0, 0, 0, 0, 0};
+                             1, 0, 0, 0, 0x02, 0x02, 0, 0, 0x00, 0xc0, 0x5d, 0x00, 1, 0, 0, 0, 0, 0, 0, 0};
     CHECK(n == 76 && !memcmp(b, clk, 76));
     n = ar_prm_clock(b, sizeof b, AR_PORT_PRM, 0x22, AR_CLK_SEC_TDM_IBIT, 0);
     CHECK(n == 24 + 16 + 16 + 8 && gpr_decode(b, n, &p) == GprOk && p.opcode == AR_OP_PRM_RELEASE && le32(b + 60) == 0x202);

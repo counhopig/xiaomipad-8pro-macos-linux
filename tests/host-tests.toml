@@ -9,7 +9,7 @@
 
 [[test]]
 name = "read-only-syscfg"
-paths = ["boards/erhai/board.toml", "drivers/common/platform/", "tools/build-support/drivers.py", "tests/collection/syscfg/", "tests/collection/test_syscfg.py"]
+paths = ["boards/piano/board.toml", "drivers/common/platform/", "tools/build-support/drivers.py", "tests/collection/syscfg/", "tests/collection/test_syscfg.py"]
 run = '''
 python3 -m unittest discover -s tests/collection -p test_syscfg.py
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itests/collection/syscfg tests/collection/syscfg/start.cpp -o "$OUT/t"
@@ -22,92 +22,73 @@ paths = ["tools/build-support/collection.py", "tests/collection/"]
 run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
-name = "keyboard-cover-state"
-paths = ["drivers/board/erhai/keyboard/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/cover-state.cpp -o $OUT/t && $OUT/t"
-
-[[test]]
-name = "keyboard-gestures"
-paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+name = "piano-backlight"
+paths = ["drivers/board/piano/backlight/"]
 run = '''
-python3 drivers/board/erhai/keyboard/board-header.py boards/erhai/board.toml "$OUT/KeyboardBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/board/erhai/keyboard/tests/gestures.cpp -o "$OUT/t"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/piano/backlight/tests/backlight.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
-name = "keyboard-native-trackpad"
-paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+name = "piano-pen-charger"
+paths = ["drivers/board/piano/pen-charger/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/board/erhai/keyboard/board-header.py boards/erhai/board.toml "$OUT/KeyboardBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/board/erhai/keyboard/tests/native-trackpad.cpp -o "$OUT/t"
+pen=drivers/board/piano/pen-charger
+python3 "$pen/compile.py" --header boards/piano/board.toml "$OUT/ErhaiPenChargerBoard.h"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$pen" -I"$OUT" "$pen/tests/sc96231.cpp" -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
-name = "keyboard-layout"
-paths = ["drivers/board/erhai/keyboard/", "boards/erhai/board.toml"]
+name = "piano-keyboard"
+paths = ["drivers/board/piano/keyboard/", "drivers/common/irq/", "drivers/common/include/", "drivers/common/policy/", "drivers/soc/sensors/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/board/erhai/keyboard/board-header.py boards/erhai/board.toml "$OUT/KeyboardBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/board/erhai/keyboard/tests/key-layout.cpp -o "$OUT/t"
-"$OUT/t"
+kbd=drivers/board/piano/keyboard
+python3 drivers/soc/sensors/board-header.py boards/piano/board.toml "$OUT/ErhaiSensorsBoard.h"
+for test in keyboard_host cover_mt_host cover_hid_gestures_model_host keyboard_cover_churn_stress_host; do
+    c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$kbd" -I"$OUT" -Idrivers/common/include -Idrivers/common/irq -Idrivers/common/policy/Sm8750Policy -Idrivers/soc/sensors/Sm8750Sensors -Idrivers/soc/sensors/Sm8750Rotate "$kbd/tests/$test.cpp" -o "$OUT/$test"
+    if [ "$test" = keyboard_host ]; then "$OUT/$test" --no-firmware; else "$OUT/$test"; fi
+done
 '''
 
 [[test]]
-name = "keyboard-touchpad-wire"
-paths = ["drivers/board/erhai/keyboard/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/keyboard/tests/touchpad-wire.cpp -o $OUT/t && $OUT/t"
-
-[[test]]
-name = "touch-stylus"
-paths = ["drivers/board/erhai/touch/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/board/erhai/touch/tests/stylus.cpp -o $OUT/t && $OUT/t"
-
-[[test]]
-name = "touch-native"
-paths = ["drivers/board/erhai/touch/", "boards/erhai/board.toml"]
+name = "piano-touch"
+paths = ["drivers/board/piano/touch/", "drivers/common/irq/", "drivers/common/include/"]
 run = '''
-python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -I"$OUT" drivers/board/erhai/touch/tests/native-touch.cpp -o "$OUT/t"
-"$OUT/t"
+touch=drivers/board/piano/touch
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+python3 "$touch/tests/calibration_gen_test.py"
+python3 "$touch/tests/touch_irq_status_test.py"
+cc -std=c11 $flags -I"$touch" -c "$touch/GeniSpi.c" -o "$OUT/spi.o"
+cc -std=c11 $flags "$touch/tests/geni_spi_host.c" "$OUT/spi.o" -o "$OUT/spi"
+"$OUT/spi"
+for test in touch_host touch_mt_host touch_native_host stylus_hid_host touch_mt_gesture_stress_host; do
+    c++ -std=c++20 $flags -I"$touch" -Idrivers/common/include -Idrivers/common/irq "$touch/tests/$test.cpp" "$OUT/spi.o" -o "$OUT/$test"
+    "$OUT/$test"
+done
 '''
 
 [[test]]
-name = "touch-irq"
-paths = ["drivers/board/erhai/touch/", "drivers/common/tlmm/", "drivers/common/irq/", "boards/erhai/board.toml"]
+name = "piano-audio"
+paths = ["drivers/board/piano/audio/", "drivers/common/fat/", "drivers/soc/audio/Sm8750Audio/", "drivers/soc/audio/board-header.py", "boards/piano/board.toml"]
 run = '''
-python3 drivers/board/erhai/touch/board-header.py boards/erhai/board.toml "$OUT/TouchBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch -Idrivers/common/tlmm -Idrivers/common/irq -I"$OUT" drivers/board/erhai/touch/tests/irq.cpp -o "$OUT/t"
+audio=drivers/board/piano/audio
+soc=drivers/soc/audio/Sm8750Audio
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+python3 drivers/soc/audio/board-header.py boards/piano/board.toml "$OUT/ErhaiAudioBoard.h"
+for src in drivers/common/fat/FatVolume.c "$audio"/{Fs19xx,AudioAmps,AudioSha256,AudioSafety,AudioVa,AudioPreset}.c "$soc"/{Sm8750Gpr,Sm8750AudioReach,AudioSequence}.c; do
+    cc -std=c11 $flags -Idrivers/common/fat -I"$audio" -I"$soc" -I"$OUT" -c "$src" -o "$OUT/$(basename "$src").o"
+done
+c++ -std=c++20 $flags -Idrivers/common/fat -I"$audio" -I"$soc" -I"$OUT" "$audio/tests/piano_audio_host.cpp" "$OUT"/*.o -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "input-buttons"
-paths = ["drivers/board/erhai/input/", "drivers/common/include/", "boards/erhai/board.toml"]
+paths = ["drivers/board/piano/input/", "drivers/common/include/", "boards/piano/board.toml"]
 run = '''
-python3 -c 'import tomllib, sys; print("#pragma once"); [print(f"#define ERHAI_INPUT_{k.upper()} {v:#x}u") for k, v in tomllib.load(open(sys.argv[1], "rb"))["input"].items()]' boards/erhai/board.toml > "$OUT/ErhaiInputBoard.h"
-c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/input/ErhaiButtons -Idrivers/common/include -Idrivers/common/irq -I"$OUT" drivers/board/erhai/input/ErhaiButtons/tests/buttons_host.cpp -o "$OUT/t"
-"$OUT/t"
-'''
-
-[[test]]
-name = "touch-wake"
-paths = ["drivers/board/erhai/touch/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/touch drivers/board/erhai/touch/tests/wake.cpp -o $OUT/t && $OUT/t"
-
-[[test]]
-name = "erhai-backlight"
-paths = ["drivers/board/erhai/backlight/"]
-run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/erhai/backlight drivers/board/erhai/backlight/tests/backlight.cpp -o $OUT/t && $OUT/t"
-
-[[test]]
-name = "erhai-pen-charger"
-paths = ["drivers/board/erhai/pen-charger/", "drivers/soc/power/PenLink.h", "drivers/common/tlmm/Sm8750TimedI2c.h", "boards/erhai/board.toml"]
-run = '''
-python3 drivers/board/erhai/pen-charger/compile.py --header boards/erhai/board.toml "$OUT/ErhaiPenChargerBoard.h"
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT" -Idrivers/board/erhai/pen-charger -Idrivers/soc/power -Idrivers/common/tlmm \
-  drivers/board/erhai/pen-charger/tests/pen_charger.cpp -o "$OUT/t"
+python3 -c 'import tomllib, sys; print("#pragma once"); [print(f"#define ERHAI_INPUT_{k.upper()} {v:#x}u") for k, v in tomllib.load(open(sys.argv[1], "rb"))["input"].items()]' boards/piano/board.toml > "$OUT/ErhaiInputBoard.h"
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/board/piano/input/ErhaiButtons -Idrivers/common/include -Idrivers/common/irq -I"$OUT" drivers/board/piano/input/ErhaiButtons/tests/buttons_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -164,9 +145,9 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "bluetooth-host"
-paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+python3 drivers/soc/wifi/board-header.py boards/piano/board.toml "$OUT/ErhaiWifiBoard.h"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests \
   drivers/soc/bluetooth/tests/bt_host.cpp -o "$OUT/bt_host"
@@ -175,9 +156,9 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "bluetooth-sleep-resume"
-paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+python3 drivers/soc/wifi/board-header.py boards/piano/board.toml "$OUT/ErhaiWifiBoard.h"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests \
   drivers/soc/bluetooth/tests/sleep_resume_host.cpp -o "$OUT/sleep_resume_host"
@@ -186,9 +167,9 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "bluetooth-bringup"
-paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "drivers/common/rpmh/", "drivers/common/fat/", "drivers/common/include/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/bluetooth/", "drivers/common/geni/", "drivers/common/rpmh/", "drivers/common/fat/", "drivers/common/include/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+python3 drivers/soc/wifi/board-header.py boards/piano/board.toml "$OUT/ErhaiWifiBoard.h"
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" -Idrivers/soc/bluetooth -Idrivers/soc/bluetooth/tests \
   -Idrivers/common/rpmh -Idrivers/common/include \
@@ -208,7 +189,7 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "wifi-datapath"
 paths = ["drivers/soc/wifi/"]
 run = '''
-python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+python3 drivers/soc/wifi/board-header.py boards/piano/board.toml "$OUT/ErhaiWifiBoard.h"
 wifi=drivers/soc/wifi/Sm8750Wifi
 for test in drivers/soc/wifi/tests/datapath.cpp drivers/soc/wifi/tests/he.cpp \
             drivers/soc/wifi/tests/he_assoc.cpp "$wifi/tests/net_host.cpp" "$wifi/tests/dp_host.cpp" \
@@ -251,7 +232,7 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "camera"
-paths = ["drivers/soc/camera/", "drivers/common/rpmh/CmdDb.h", "boards/erhai/board.toml"]
+paths = ["drivers/soc/camera/", "drivers/common/rpmh/CmdDb.h", "boards/piano/board.toml"]
 run = '''
 make -s -C drivers/soc/camera test OUT="$OUT" CXX="c++ -fsanitize=address,undefined -fno-sanitize-recover=all"
 '''
@@ -300,18 +281,18 @@ run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "audio-audioreach"
-paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c"]
+paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/piano/board.toml", "drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c"]
 run = '''
-python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+python3 drivers/soc/audio/board-header.py boards/piano/board.toml "$OUT/ErhaiAudioBoard.h"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/soc/audio/Sm8750Audio/tests/audioreach_host.c drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "audio-sequence"
-paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/erhai/board.toml", "drivers/soc/audio/Sm8750Audio/AudioSequence.", "drivers/soc/audio/Sm8750Audio/tests/sequence_host.c"]
+paths = ["drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.", "drivers/soc/audio/Sm8750Audio/Sm8750Gpr.", "drivers/soc/audio/board-header.py", "boards/piano/board.toml", "drivers/soc/audio/Sm8750Audio/AudioSequence.", "drivers/soc/audio/Sm8750Audio/tests/sequence_host.c"]
 run = '''
-python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+python3 drivers/soc/audio/board-header.py boards/piano/board.toml "$OUT/ErhaiAudioBoard.h"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" drivers/soc/audio/Sm8750Audio/tests/sequence_host.c drivers/soc/audio/Sm8750Audio/AudioSequence.c drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.c drivers/soc/audio/Sm8750Audio/Sm8750Gpr.c -o "$OUT/t"
 "$OUT/t"
 '''
@@ -327,19 +308,10 @@ paths = ["drivers/soc/audio/Sm8750Audio/AudioTiming.h", "drivers/soc/audio/Sm875
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/audio/Sm8750Audio/tests/timing_host.c -o $OUT/t && $OUT/t"
 
 [[test]]
-name = "audio-aw88261-sysst"
-paths = ["drivers/soc/audio/AwSysst.h", "drivers/soc/audio/AwRegisters.h", "drivers/soc/audio/Aw88261.cpp", "drivers/soc/audio/tests/aw88261_sysst.cpp"]
-run = '''
-grep -q 'aw88261_sysst_ready(value)' drivers/soc/audio/Aw88261.cpp
-c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/aw88261_sysst.cpp -o "$OUT/t"
-"$OUT/t"
-'''
-
-[[test]]
 name = "audio-recovery"
-paths = ["drivers/soc/audio/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/audio/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/audio/board-header.py boards/erhai/board.toml "$OUT/ErhaiAudioBoard.h"
+python3 drivers/soc/audio/board-header.py boards/piano/board.toml "$OUT/ErhaiAudioBoard.h"
 F="-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -Idrivers/soc/audio/Sm8750Audio -I$OUT"
 for f in AudioSequence Sm8750AudioReach Sm8750Gpr; do cc -std=c11 $F -c "drivers/soc/audio/Sm8750Audio/$f.c" -o "$OUT/$f.o"; done
 c++ -std=c++17 $F drivers/soc/audio/tests/recovery.cpp "$OUT/AudioSequence.o" "$OUT/Sm8750AudioReach.o" "$OUT/Sm8750Gpr.o" -o "$OUT/t"
@@ -359,6 +331,24 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "dp-wcd-port"
 paths = ["drivers/soc/dp/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp drivers/soc/dp/tests/wcd_port.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "gpu-vendor-firmware"
+paths = ["drivers/soc/gpu/"]
+run = '''
+gpu=drivers/soc/gpu
+a=$gpu/Sm8750Gpu/adreno830
+k=$gpu/Sm8750Gpu/kits
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+    echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -ffunction-sections -fdata-sections \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" -I"$gpu" \
+  "$gpu/tests/vendor-firmware.cpp" "$a/A830Cp.cpp" "$a/A830Zap.cpp" "$a/NativeAdrenoSha256.cpp" -Wl,--gc-sections -o "$OUT/t"
+"$OUT/t"
+'''
 
 [[test]]
 name = "gpu-retired-fence-memstore"
@@ -403,14 +393,14 @@ name = "gpu-bin-selection"
 paths = ["drivers/soc/gpu/"]
 run = '''
 a=drivers/soc/gpu/Sm8750Gpu/adreno830
-cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/soc/gpu -Idrivers/common/include drivers/soc/gpu/tests/bin-selection.c "$a/platform/sm8750/Sm8750SocInfo.c" -o "$OUT/t"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -I"$a/../board" -Idrivers/soc/gpu -Idrivers/common/include drivers/soc/gpu/tests/bin-selection.c "$a/platform/sm8750/Sm8750SocInfo.c" -o "$OUT/t"
 "$OUT/t"
 '''
 
 # Without -Werror: the upstream A830 headers it includes do not build warning-free with GCC.
 [[test]]
 name = "gpu-opp-policy"
-paths = ["drivers/soc/gpu/", "drivers/soc/thermal/ThermalEnvelope.h", "boards/erhai/board.toml"]
+paths = ["drivers/soc/gpu/", "drivers/soc/thermal/ThermalEnvelope.h", "boards/piano/board.toml"]
 run = '''
 a=drivers/soc/gpu/Sm8750Gpu/adreno830
 mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
@@ -419,7 +409,7 @@ for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit
 done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 cc -std=c11 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/common/include -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$OUT/tsens.o"
-c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
+c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS -I"$OUT/host" -I"$a/tests" -I"$a" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" -I"$a/../board" -Idrivers/soc/gpu -I"$OUT" drivers/soc/gpu/tests/opp-policy.cpp "$a/A830Dcvs.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$OUT/tsens.o" -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -672,19 +662,19 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 
 [[test]]
 name = "sensors-als-stream"
-paths = ["drivers/soc/sensors/", "drivers/common/include/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/sensors/", "drivers/common/include/", "boards/piano/board.toml"]
 run = '''
 s=drivers/soc/sensors/Sm8750Sensors
-python3 drivers/soc/sensors/board-header.py boards/erhai/board.toml "$OUT/ErhaiSensorsBoard.h"
+python3 drivers/soc/sensors/board-header.py boards/piano/board.toml "$OUT/ErhaiSensorsBoard.h"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$s" -Idrivers/soc/sensors/Sm8750Rotate -Idrivers/common/include -I"$OUT" drivers/soc/sensors/tests/als_stream.c "$s/SensorsStream.c" "$s/SensorsFixed.c" "$s/SensorsPolicy.c" "$s/SensorsOrient.c" "$s/SensorsSsc.c" "$s/SensorsPb.c" "$s/SensorsClient.c" drivers/soc/sensors/Sm8750Rotate/AutoStream.c -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "thermal-channels"
-paths = ["drivers/soc/thermal/", "drivers/common/include/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/thermal/", "drivers/common/include/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/thermal/board-header.py boards/erhai/board.toml "$OUT/ErhaiThermalConnectors.h"
+python3 drivers/soc/thermal/board-header.py boards/piano/board.toml "$OUT/ErhaiThermalConnectors.h"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/thermal -I"$OUT" -Idrivers/common/include drivers/soc/thermal/tests/channels.cpp -o "$OUT/t"
 "$OUT/t"
 '''
@@ -706,9 +696,9 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "wifi-pcie-sleep"
-paths = ["drivers/soc/wifi/", "drivers/common/include/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/wifi/", "drivers/common/include/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/wifi/board-header.py boards/erhai/board.toml "$OUT/ErhaiWifiBoard.h"
+python3 drivers/soc/wifi/board-header.py boards/piano/board.toml "$OUT/ErhaiWifiBoard.h"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -isystem drivers/soc/wifi/Sm8750Wifi -Idrivers/common/include drivers/soc/wifi/tests/pcie_sleep_host.cpp -o "$OUT/t"
 "$OUT/t"
 '''
@@ -730,11 +720,11 @@ run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fn
 
 [[test]]
 name = "usb-sleep"
-paths = ["drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/usb/Sm8750UsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/usb/Sm8750UsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/", "boards/piano/board.toml"]
 run = '''
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_sleep_host.cpp -o "$OUT/t_sleep"
 "$OUT/t_sleep"
-python3 -c 'import tomllib; t=tomllib.load(open("boards/erhai/board.toml","rb")); print(*(f"{{{reg:#x},{val:#x}}}," for reg,val in t["usb"]["repeater"]["tuning"]), sep="\n")' > "$OUT/ErhaiUsbRepeater.inc"
+python3 -c 'import tomllib; t=tomllib.load(open("boards/piano/board.toml","rb")); print(*(f"{{{reg:#x},{val:#x}}}," for reg,val in t["usb"]["repeater"]["tuning"]), sep="\n")' > "$OUT/ErhaiUsbRepeater.inc"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_cold_host.cpp -o "$OUT/t_cold"
 "$OUT/t_cold"
 c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp -o "$OUT/t_gadget"
@@ -760,9 +750,9 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "usb-host-dock-power"
-paths = ["drivers/soc/usb/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/Sm8750Power/", "drivers/common/include/", "drivers/common/smmu/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/usb/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/Sm8750Power/", "drivers/common/include/", "drivers/common/smmu/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+python3 drivers/soc/usb/host/board-header.py boards/piano/board.toml "$OUT/ErhaiUsbHostBoard.h"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/include \
   -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu \
   drivers/soc/usb/host/tests/dock_power.cpp -o "$OUT/t"
@@ -771,9 +761,9 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "usb-host-session"
-paths = ["drivers/soc/usb/host/", "drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/Sm8750Power/", "drivers/common/include/", "drivers/common/smmu/", "boards/erhai/board.toml"]
+paths = ["drivers/soc/usb/host/", "drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/power/UsbcWake.h", "drivers/soc/power/Sm8750Power/", "drivers/common/include/", "drivers/common/smmu/", "boards/piano/board.toml"]
 run = '''
-python3 drivers/soc/usb/host/board-header.py boards/erhai/board.toml "$OUT/ErhaiUsbHostBoard.h"
+python3 drivers/soc/usb/host/board-header.py boards/piano/board.toml "$OUT/ErhaiUsbHostBoard.h"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -Idrivers/common/include \
   -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/soc/power/Sm8750Power -Idrivers/common/smmu \
   drivers/soc/usb/host/tests/host_session.cpp -o "$OUT/t"
@@ -797,7 +787,7 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "common-contracts"
-paths = ["drivers/common/include/", "boards/erhai/board.toml"]
+paths = ["drivers/common/include/", "boards/piano/board.toml"]
 run = "bash drivers/common/include/tests/run.sh --sanitize"
 
 [[test]]
@@ -859,7 +849,7 @@ run = "python3 tests/image/test_state_reporter.py"
 
 [[test]]
 name = "installer"
-paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/erhai/board.toml"]
+paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/piano/board.toml"]
 run = "python3 tests/installer/test_install.py"
 
 [[test]]
@@ -869,13 +859,8 @@ run = "python3 tests/installer/test_transport.py"
 
 [[test]]
 name = "boot-compose"
-paths = ["tests/boot/test_boot_compose.py", "tools/boot-hook.py", "tools/build-support/avbtool.py", "tools/erhai-memory.py", "boards/erhai/board.toml"]
+paths = ["tests/boot/test_boot_compose.py", "tools/boot-hook.py", "tools/build-support/avbtool.py", "tools/piano-memory.py", "boards/piano/board.toml"]
 run = "python3 tests/boot/test_boot_compose.py"
-
-[[test]]
-name = "memory-map"
-paths = ["tests/boot/test_memory_map.py", "firmware/erhai/uefi-erhai.patch", "tools/erhai-memory.py", "boards/erhai/board.toml", "boards/erhai/erhai.dts", "tests/linux_uefi/fixtures/android-live-sanitized.dtb"]
-run = "python3 tests/boot/test_memory_map.py"
 
 [[test]]
 name = "apple-sdk"
@@ -894,7 +879,7 @@ run = "python3 tests/tools/test_xnu_tree.py"
 
 [[test]]
 name = "build-cache"
-paths = ["tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
+paths = ["tools/stock-inputs.py", "drivers/soc/gpu/piano/StockFirmware.h", "tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/piano/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
 run = "python3 tests/build/test_build_cache.py"
 
 [[test]]
@@ -924,7 +909,7 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 
 [[test]]
 name = "boot-menu-config"
-paths = ["boot/menu/", "boards/erhai/board.toml"]
+paths = ["boot/menu/", "boards/piano/board.toml"]
 run = "python3 boot/menu/test_config.py"
 
 [[test]]
@@ -953,8 +938,13 @@ run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fn
 
 [[test]]
 name = "boot-switch"
-paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/erhai/board.toml", "tests/boot/"]
+paths = ["tools/boot-switch/", "boot/menu/", "boot/stage0/", "boards/piano/board.toml", "tests/boot/"]
 run = "python3 tests/boot/test_boot_switch.py"
+
+[[test]]
+name = "memory-map"
+paths = ["tests/boot/test_memory_map.py", "firmware/piano/uefi-piano.patch", "tools/piano-memory.py", "boards/piano/board.toml", "boards/piano/piano.dts", "tests/linux_uefi/fixtures/abl.dts"]
+run = "python3 tests/boot/test_memory_map.py"
 
 [[test]]
 name = "linux-fdt-transplant"
@@ -962,7 +952,9 @@ paths = ["boot/darwin/Handoff.h", "firmware/boot-manager/LinuxFdtTransplant.h", 
 run = '''
 [ -f "$(cc -print-file-name=libfdt.so)" ] || ln -sf "$(cc -print-file-name=libfdt.so.1)" "$OUT/libfdt.so"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iboot/darwin -Ifirmware/diagnostic -Ifirmware/boot-manager tests/linux_uefi/test_fdt_transplant.c -L"$OUT" -lfdt -o "$OUT/t"
-"$OUT/t" tests/linux_uefi/fixtures/android-live-sanitized.dtb tests/linux_uefi/fixtures/sm8750-erhai.dtb
+dtc -I dts -O dtb -o "$OUT/abl.dtb" tests/linux_uefi/fixtures/abl.dts
+dtc -I dts -O dtb -o "$OUT/linux.dtb" tests/linux_uefi/fixtures/linux.dts
+"$OUT/t" "$OUT/abl.dtb" "$OUT/linux.dtb"
 '''
 
 [[test]]
@@ -978,13 +970,13 @@ run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-s
 # Compiles boot/stage0/stage0.c into an AArch64 bare-metal image and checks relocation/section/instruction invariants.
 [[test]]
 name = "boot-hook"
-paths = ["boot/stage0/", "tools/boot-hook.py", "boards/erhai/board.toml", "tests/boot/test_boot_hook.py"]
+paths = ["boot/stage0/", "tools/boot-hook.py", "boards/piano/board.toml", "tests/boot/test_boot_hook.py"]
 needs = ["BUILD"]
 run = "python3 tests/boot/test_boot_hook.py"
 
 [[test]]
 name = "display"
-paths = ["drivers/soc/display/", "drivers/soc/frametrace/", "boards/erhai/board.toml", "boards/erhai/gop.toml", "userland/gop-shot/"]
+paths = ["drivers/soc/display/", "drivers/soc/frametrace/", "boards/piano/board.toml", "boards/piano/gop.toml", "userland/gop-shot/"]
 run = "bash drivers/soc/display/tests/run-host.sh"
 
 [[test]]
@@ -1161,7 +1153,7 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 [[test]]
 name = "sleep-forensics"
 paths = [
-  "boards/erhai/board.toml",
+  "boards/piano/board.toml",
   "kernel/patches/xnu-12377.121.6/local/arm64-record-s2idle-elapsed-time-and-poll-count-in-PMIC-SDAM.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-pack-wake-IRQ-and-collapse-flags-into-SDAM2-0x68.0x6f.patch",
   "tools/read-sleep-forensics.py",
@@ -1178,11 +1170,11 @@ python3 tests/tools/test_read_sleep_forensics.py
 name = "video-bringup"
 paths = [
   "drivers/soc/video/",
-  "boards/erhai/board.toml",
+  "boards/piano/board.toml",
   "pins/vendor-firmware.lock.toml",
 ]
 run = '''
-python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
+python3 drivers/soc/video/video-pin.py boards/piano/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/shim/CommonCrypto"
 cat > "$OUT/shim/CommonCrypto/CommonDigest.h" << 'EOF'
 #pragma once
@@ -1310,7 +1302,7 @@ paths = [
   "tools/build",
   "userland/turnip/patches/0007-turnip-builtin-shader-pack.patch",
   "tests/turnip/test_builtin_shader_pack.py",
-  "tools/erhai-turnip-export",
+  "tools/piano-turnip-export",
   "tests/turnip/test_export_tool.py",
   "tests/turnip/mock_export_icd.c",
 ]
@@ -1495,13 +1487,13 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 name = "video-zerocopy"
 paths = [
   "drivers/soc/video/",
-  "boards/erhai/board.toml",
+  "boards/piano/board.toml",
   "pins/vendor-firmware.lock.toml",
 ]
 run = '''
 # The VT hosts reach a client's IOSurface only through IOSurfaceRoot::lookupSurface with the client's task.
 ! grep -nE 'newUserClient|callExternalMethod|IOSurfaceRoot.*0x|vt-borrow' drivers/soc/video/vt/*.cpp drivers/soc/video/vt/*.h || exit 1
-python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
+python3 drivers/soc/video/video-pin.py boards/piano/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/host/CommonCrypto"
 cat > "$OUT/host/CommonCrypto/CommonDigest.h" << 'EOF'
 #pragma once
@@ -1556,11 +1548,11 @@ name = "video-encode"
 paths = [
   "drivers/soc/video/",
   "drivers/common/log/",
-  "boards/erhai/board.toml",
+  "boards/piano/board.toml",
   "pins/vendor-firmware.lock.toml",
 ]
 run = '''
-python3 drivers/soc/video/video-pin.py boards/erhai/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
+python3 drivers/soc/video/video-pin.py boards/piano/board.toml pins/vendor-firmware.lock.toml "$OUT/ErhaiVideoBoard.h"
 mkdir -p "$OUT/host/CommonCrypto" "$OUT/enc_stubs/IOKit" "$OUT/enc_stubs/kern" "$OUT/enc_stubs/pexpert"
 cat > "$OUT/host/CommonCrypto/CommonDigest.h" << 'EOF'
 #pragma once

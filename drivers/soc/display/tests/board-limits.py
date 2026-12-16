@@ -10,7 +10,7 @@ import tomllib
 
 def main():
     header = Path(sys.argv[1]).read_text()
-    board = tomllib.loads((Path('boards') / os.environ.get('BOARD', 'erhai') / 'board.toml').read_text())
+    board = tomllib.loads((Path('boards') / os.environ.get('BOARD', 'piano') / 'board.toml').read_text())
     panel = board['display']['panel']
     hidpi = board['display']['hidpi']
     pw, ph = panel['active']
@@ -20,11 +20,11 @@ def main():
         lw = (pw * 100 + pct // 2) // pct
         lh = (ph * 100 + pct // 2) // pct
         modes.append((2 * lw, 2 * lh))
-    assert modes == [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)], modes
+    assert modes == [(4266, 2848), (3658, 2442), (3200, 2136), (2844, 1898), (2560, 1708)], modes
 
     max_w = (max(w for w, _ in modes) + 127) & ~127
     max_h = (max(h for _, h in modes) + 127) & ~127
-    assert (max_w, max_h) == (4608, 3200)
+    assert (max_w, max_h) == (4352, 2944)
 
     needed = max_w * max_h * 4 + 5 * 4096
     slot_bytes = 32 << 20

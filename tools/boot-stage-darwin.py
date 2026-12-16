@@ -12,7 +12,7 @@ import tomllib
 
 
 def render_boot_board_header(board_cfg):
-    """C constants for the menu drivers from boards/erhai/board.toml; a missing optional key disables its feature."""
+    """C constants for the menu drivers from boards/piano/board.toml; a missing optional key disables its feature."""
     chosen = board_cfg["adt"]["chosen"]
     spmi = (chosen.get("torch") or chosen["erhai-torch"])["u64"]
     inp = board_cfg["input"]
@@ -65,7 +65,7 @@ def main():
     repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path)
-    parser.add_argument("--board-config", type=Path, default=repo / "boards" / os.environ.get("BOARD", "erhai") / "board.toml")
+    parser.add_argument("--board-config", type=Path, default=repo / "boards" / os.environ.get("BOARD", "piano") / "board.toml")
     parser.add_argument("--memory-map", type=Path, required=True)
     parser.add_argument("--esp-name", required=True, help="GPT name of the ESP that holds UniXNU.efi")
     args = parser.parse_args()
@@ -80,7 +80,7 @@ def main():
         raise ValueError(f"{board_dir}: expected one .dts file")
     board_cfg = tomllib.loads(args.board_config.read_text())
     board_memory = runpy.run_path(str(repo / "tools/fw-prepare-diagnostic.py"))["board_memory"]
-    mem = runpy.run_path(str(repo / "tools/erhai-memory.py"))
+    mem = runpy.run_path(str(repo / "tools/piano-memory.py"))
     layout = mem["load"](args.memory_map, dts[0])
     board_memory(board_cfg, layout, dts[0])
 
@@ -92,8 +92,6 @@ def main():
     board_name = board_dir.name
     if board_name == "piano":
         package_dir = firmware / "Platforms/Xiaomi/pianoPkg"
-    elif board_name == "erhai":
-        package_dir = firmware / "Platforms/OnePlus/erhaiPkg"
     else:
         raise ValueError(f"Unsupported board {board_name!r} for the UEFI stage")
     pkg = f"{board_name}Pkg"

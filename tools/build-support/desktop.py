@@ -6,15 +6,13 @@ import json
 import os
 from pathlib import Path
 import plistlib
-import re
 import runpy
 import struct
 import sys
 import tempfile
 import tomllib
 
-DEFAULT_USER = 'erhai'
-DEFAULT_PASSWORD = 'yzddmr6'
+DEFAULT_USER = DEFAULT_PASSWORD = 'admin'
 
 PROJECT = Path(__file__).resolve().parents[2]
 SUPPORT = PROJECT / 'tools/build-support'
@@ -24,7 +22,7 @@ BUNDLE = 'NativeAdrenoMetal.bundle'
 # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
 # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
 PROJECT_MOUNTS = (
-    'Library/Application Support/onepluspad-2pro-macos',
+    'Library/Application Support/xiaomipad-8pro-macos-linux',
     'Library/Firmware/Adreno830',
     'Library/Firmware/Sm8750Video',
     'Library/Firmware/WCN7860',
@@ -98,73 +96,41 @@ def save_private(path, text):
 
 
 def _board_name():
-    return os.environ.get('BOARD', 'erhai')
+    return os.environ.get('BOARD', 'piano')
 
 
 def firmware_entries(inputs=None):
     board = _board_name()
-    specs = PROJECT / 'drivers/soc/gpu' / board / 'StockFirmware.h'
-    records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', specs.read_text())
-    if not records:
-        raise ValueError(f'No GPU firmware entries in {specs}')
-    for name, length, values in records:
+    specs = runpy.run_path(str(PROJECT / 'tools/stock-inputs.py'))['firmware_specs']()
+    for name, (length, digest) in specs.items():
         src = PROJECT / 'firmware/vendor' / board / 'Adreno830' / name
         if not src.is_file() and inputs is not None:
             src = Path(inputs) / f'{board}-firmware' / 'Adreno830' / name
         if not src.is_file():
             raise ValueError(f'Missing GPU firmware {name}: expected {src}')
-        digest = bytes(int(v, 0) for v in values.split(',') if v.strip())
-        if src.stat().st_size != int(length) or hashlib.sha256(src.read_bytes()).digest() != digest:
+        if src.stat().st_size != length or hashlib.sha256(src.read_bytes()).hexdigest() != digest:
             raise ValueError(f'GPU firmware differs from the board pin: {src}')
         yield src, 'Library/Firmware/Adreno830/' + name
-
-
-def touch_firmware(inputs=None):
-    """The touch firmware at the path ErhaiTouch reads, checked against its stock pin."""
-    board = _board_name()
-    board_header = PROJECT / 'drivers/board' / board / 'touch/ErhaiBoard.h'
-    if board != 'erhai' and not board_header.is_file():
-        # Boards such as piano embed their touch controller firmware directly into the kext binary.
-        return None
-    header = (PROJECT / 'drivers/board/erhai/touch/ErhaiBoard.h').read_text()
-    path, = re.findall(r'firmwarePath\[\]\s*=\s*"/(Library/Firmware/[^"]+)"', header)
-    member = path.removeprefix('Library/Firmware/')
-    pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
-    pin, = [f for f in pins['file'] if f['path'] == member]
-    src = PROJECT / 'firmware/vendor/erhai' / member
-    data = src.read_bytes()
-    if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
-        raise ValueError(f'Touch firmware differs from its pin: {src}')
-    return src, path
 
 
 def video_firmware(inputs=None):
     """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
     board = _board_name()
-    kc_list = PROJECT / 'boards' / board / 'kc-modules.txt'
-    if kc_list.is_file():
-        mods = {line.strip() for line in kc_list.read_text().splitlines() if line.strip() and not line.strip().startswith('#')}
-        if 'Sm8750Video' not in mods:
-            return None
+    if 'Sm8750Video' not in runpy.run_path(str(SUPPORT / 'collection.py'))['MODULES']:
+        return None
     member = tomllib.loads(((PROJECT / 'boards' / board / 'board.toml')).read_text())['video']['firmware_path']
     src = PROJECT / 'firmware/vendor' / board / member
     if not src.is_file() and inputs is not None:
         src = Path(inputs) / f'{board}-firmware' / member
     if not src.is_file():
         raise ValueError(f'Missing video firmware {member}: expected {src}')
-    data = src.read_bytes()
-    if board == 'erhai':
-        pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())
-        pin, = [f for f in pins['file'] if f['path'] == member]
-        if len(data) != pin['size'] or hashlib.sha256(data).hexdigest() != pin['sha256']:
-            raise ValueError(f'Video firmware differs from its pin: {src}')
     return src, 'Library/Firmware/' + member
 
 
 def display_override(work):
     """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
     driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
-    display = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['display']
+    display = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())['display']
     width, height = display['panel']['active']
     hidpi = display['hidpi']
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
@@ -183,10 +149,7 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     settings = options.get('settings', {})
     if not recipe:
         # The published default account: users log in automatically and change the password later.
-        if _board_name() == 'piano':
-            settings = dict(user='admin', password='admin', auto_login=True, accessibility_keyboard=True, skip_setup=True)
-        else:
-            settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, accessibility_keyboard=True, skip_setup=True)
+        settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, accessibility_keyboard=True, skip_setup=True)
 
     files = []
     def add(source, target, volume='Project', mode=0o644):
@@ -211,9 +174,6 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
         add(file, str(file.relative_to(utilities)), mode=mode)
     for src, target in firmware_entries(inputs):
         add(src, target)
-    tfw = touch_firmware(inputs)
-    if tfw is not None:
-        add(*tfw)
     vfw = video_firmware(inputs)
     if vfw is not None:
         add(*vfw)
@@ -232,7 +192,7 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
     add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
-    if os.environ.get('BOARD', 'erhai') == 'piano':
+    if os.environ.get('BOARD', 'piano') == 'piano':
         dev_name = work / 'piano-device-name'
         dev_name.write_text('Xiaomi Pad 8 Pro\nXiaomi-Pad-8-Pro\n', encoding='utf-8')
         add(dev_name, 'opt/erhai/share/device-name', mode=0o644)
@@ -391,7 +351,7 @@ def _recipe_volume_digests(profile_path):
         if vol == 'Data':
             h.update(json.dumps(cfg.get('settings', {}), sort_keys=True).encode() + b'\0')
             # seed_settings.py reads [desktop] (keyboard types) from the board file.
-            board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())
+            board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())
             h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
             for script in ('image/seed_settings.py', 'image/data-template.sh', 'image/build_volumes.py'):

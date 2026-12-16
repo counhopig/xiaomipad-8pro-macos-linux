@@ -663,7 +663,6 @@ connectors = [
 [display.backlight]
 # Linux piano: primary KTZ8866 at 0x11 on I2C hub 3 (gpio70/71), secondary at 0x11 on i2c8 (gpio0/1),
 # HWEN GPIO2, six sinks (0x3f), 11-bit code; Leo Ktz8866.h bootPercent 75 -> 1535.
-# TODO(piano): the base ErhaiBacklight driver uses KTZ8868 codes and its calibration table; KTZ8866 needs porting.
 tlmm = 0x0f100000
 i2c_pins = [[70, 71], [0, 1]]
 address = 0x11
@@ -674,95 +673,14 @@ default_level = 1535
 # Piano cover keyboard: Nanosic WN8030 (vendor 0x1af4, product 0x504b = 20555); development USB keyboard 20565.
 keyboard_types = { "20555-6900-0" = 40, "20565-6900-0" = 40 }
 
-# TODO(piano): the base keyboard driver is the erhai UART cover. Piano is Nanosic WN8030 on i2c6 (addr 0x4c,
-# gpio56/57, status GPIO95, data/IRQ GPIO97, reset GPIO188, sleep GPIO3, fw nanosic/piano/MCU_Upgrade.bin).
-# The keys below are placeholders from the erhai schema so board-header.py can generate until the driver is ported.
-[keyboard]
-# Absolute axis limits and resolution from oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3.
-touchpad_x_max = 2764
-touchpad_y_max = 1630
-touchpad_counts_per_mm = 23
-uart = 0x00880000
-wrapper = 0x008c0000
-gcc = 0x00100000
-tlmm = 0x0f100000
-uart_spi = 373
-tx_pin = 2
-rx_pin = 3
-direction_pin = 83
-supply_pin = 85
-detect_pin = 96
-baud = 921600
-vote_register = 0x52010
-engine_cbcr = 0x1e004
-engine_vote_bit = 4
-engine_rcg = 0x1e014
-# QUPv3_2 wrapper, exact stream in the apps SMMU.
-smmu = 0x15000000
-smmu_size = 0x100000
-wrapper_sid = 0x423
-
-[keyboard.layout]
-# Mac key positions for the cover, applied in the driver so that the login window and every
-# installed system get them; a user's own modifier keys setting applies on top. Usages are HID
-# Keyboard page codes. The cover reports its modifiers in Windows order: Alt next to the space
-# bar, GUI (Command on a Mac) further out, and Control right of the right Alt. A Mac keyboard has
-# Command next to the space bar on both sides and Option outside it.
-modifiers = { 0xe2 = 0xe3, 0xe3 = 0xe2, 0xe6 = 0xe7, 0xe7 = 0xe6, 0xe4 = 0xe6 }
-# The cover has no dedicated Fn key; the bottom-row magnifier key sends HID Keyboard 0x72 (F23,
-# POGO_KB_HID_FN in oneplus-pogo-keyboard.c, linux-sm8750 658c139dd9f3).
-fn_key = 0x72
-# Keyboard usages while fn_key is held. The top row keys that send keyboard usages become their
-# F key by position (microphone F3, touchpad F4, screenshot F5, lock F6; oneplus-pogo-keyboard.c,
-# linux-sm8750 658c139dd9f3). Delete and arrows become forward delete, Home, End, Page Up and
-# Page Down as with fn on a Mac.
-fn_keys = { 0x68 = 0x3c, 0x6b = 0x3d, 0x6c = 0x3d, 0x46 = 0x3e, 0x73 = 0x3f, 0x2a = 0x4c, 0x50 = 0x4a, 0x4f = 0x4d, 0x52 = 0x4b, 0x51 = 0x4e }
-# Consumer usages of the top row while fn_key is held, and the F key each becomes by position.
-fn_consumer = { 0x70 = 0x3a, 0x6f = 0x3b, 0x391 = 0x3c, 0x392 = 0x3d, 0x38e = 0x3f, 0xb6 = 0x40, 0xcd = 0x41, 0xb5 = 0x42, 0xe2 = 0x43, 0xea = 0x44, 0xe9 = 0x45 }
-# Consumer usages that always map to a Keyboard page key (physical Escape sends consumer Back 0x224).
-consumer_keys = { 0x224 = 0x29 }
-# Vendor-private top-row consumer usages mapped to standard macOS HID Consumer usages without Fn:
-# 0x38e -> 0x19e (AL Terminal Lock), 0x390 -> 0x29d (AC Next Keyboard Layout Select / Globe),
-# 0x393 -> 0x221 (AC Search), 0x394 -> 0x29f (AC Desktop Show All Windows / Mission Control).
-consumer_map = { 0x38e = 0x19e, 0x390 = 0x29d, 0x393 = 0x221, 0x394 = 0x29f }
-
 # Piano captures through the VA macro and LPI DMICs (gpio6/7, 8/9, 12/13, 17/18).
 [audio.capture]
 backend = "va_dmic"
 mic_route = 0
 va_gain = 124
 channels = 2
-# SM8750 TX and RX SoundWire control links of the WCD9390 aggregate.
-tx_master = 0x07630000
-rx_master = 0x06ad0000
-tx_macro = 0x06ae0000
-rx_macro = 0x06ac0000
 va_macro = 0x07660000
 lpi = 0x07760000
-tx_clock_pin = 0
-tx_data_pins = [1, 2, 14]
-rx_clock_pin = 3
-rx_data_pins = [4, 5]
-reset_pin = 101
-tx_uid = 3
-rx_uid = 4
-manufacturer = 0x0217
-part = 0x010e
-tx_dout_ports = 1
-tx_port_mapping = [2, 2, 3, 4]
-tx_sample_interval = [0, 1, 1, 3, 3]
-tx_offset1 = [0, 0, 0, 1, 1]
-tx_offset2 = [0, 0, 0, 0, 0]
-tx_lane = [255, 1, 2, 0, 0]
-micbias_mv = 2700
-adc_gain = 13
-decimator_gain_db = 28
-# Fixed analog paths: AMIC, ADC, micbias, TX decimator (zero-based).
-paths = [[1, 1, 1, 0], [5, 4, 3, 1]]
-# Linux leaves the BOB buck-boost output at the existing system set point.
-supply_names = ["bobb1", "ldob15", "ldoi2"]
-supply_mv = [0, 1800, 1200]
-ldo_ppids = [0x14e, 0x1cf, 0x841, 0x8c2]
 
 [input]
 # Linux sm8750-xiaomi-piano.dts: PON KPDPWR (power, 0x80) + RESIN (volume down, 0x40); PM8550 GPIO6 volume up (active low).

@@ -26,7 +26,7 @@ def shim(work, fd_size, config, args, *, main=None, appended_bytes=0):
         raise ValueError("Incomplete watchdog sequence")
     (work / "sequence.inc").write_text("".join("watchdog %s, %s, %s\n" % operations[op] for op in sequence))
     flags = ["--target=aarch64-none-elf", "-O2", "-march=armv8-a+crypto", "-mstrict-align",
-             f"-DBOARD_{os.environ.get('BOARD', 'erhai').upper()}",
+             f"-DBOARD_{os.environ.get('BOARD', 'piano').upper()}",
              "-ffreestanding", "-fno-stack-protector", "-fpie", "-fvisibility=hidden",
              "-I", ROOT / "firmware/diagnostic", "-I", work,
              f"-DFD_BASE={config['base']}", f"-DFD_BYTES={fd_size}",
@@ -70,7 +70,7 @@ def write_v2(path, prefix, payload, dtb):
 
 def main():
     pins = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())
-    board = pins[os.environ.get("BOARD") or "erhai"]
+    board = pins[os.environ.get("BOARD") or "piano"]
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("fd", "dtb", "output"):
         parser.add_argument("--" + name, type=Path, required=True)

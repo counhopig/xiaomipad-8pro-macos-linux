@@ -14,13 +14,11 @@ local = repo / 'drivers/soc'
 audio = local / 'audio/Sm8750Audio'
 power = local / 'power'
 adsp = power / 'Sm8750Power'
-board_name = os.environ.get('BOARD', 'erhai')
+board_name = os.environ.get('BOARD', 'piano')
 board_toml = repo / 'boards' / board_name / 'board.toml'
 board_audio = repo / 'drivers/board' / board_name / 'audio'
 drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
 subprocess.run([sys.executable, local/'audio/board-header.py', board_toml, work/'ErhaiAudioBoard.h'], check=True)
-if not board_audio.is_dir():
-    subprocess.run([sys.executable, local/'audio-input/board-header.py', board_toml, work/'ErhaiMicBoard.h'], check=True)
 deps = [work, drivers['INCLUDE']]
 targets = sys.argv[1:] or ['ErhaiAdsp', 'ErhaiAudio']
 if 'ErhaiAdsp' in targets:
@@ -31,18 +29,12 @@ if 'ErhaiAdsp' in targets:
                               common/'fat/FatVolume.c', common/'mdt/QcomMdt.c', common/'scm/Sm8750Scm.c'],
                               [adsp, *deps], descriptor=local/'adsp/ErhaiAdsp.json')
 if 'ErhaiAudio' in targets:
-    if board_audio.is_dir():
-        common = repo / 'drivers/common'
-        subprocess.run([sys.executable, board_audio/'fs19xx-preset.py', work/'Fs19xxPresetData.h'], check=True)
-        soc_sources = [local/'audio'/n for n in ('ErhaiAudio.cpp', 'PcmDma.cpp', 'HardwareJobs.cpp', 'CapturePipeline.cpp')]
-        board_sources = [board_audio/n for n in ('PianoAmps.cpp', 'PianoCapture.cpp', 'Fs19xx.c', 'AudioAmps.c',
-                         'AudioSha256.c', 'AudioSafety.c', 'AudioVa.c', 'AudioPreset.c')]
-        drivers['compile_driver']('ErhaiAudio', [*soc_sources, *board_sources, common/'fat/FatVolume.c',
-                                  *(audio/n for n in ('Sm8750Gpr.c', 'Sm8750AudioReach.c', 'AudioSequence.c'))],
-                                  [board_audio, local/'audio', local/'audio-input', audio, *deps, adsp],
-                                  descriptor=board_audio/'ErhaiAudio.json')
-    else:
-        subprocess.run([sys.executable, local/'audio/aw-profile.py', work/'AwProfile.h'], check=True)
-        drivers['compile_driver']('ErhaiAudio', [*sorted((local/'audio').glob('*.cpp')), *sorted((local/'audio-input').glob('*.cpp')),
-                                  *(audio/n for n in ('Sm8750Gpr.c','Sm8750AudioReach.c','AudioSequence.c'))],
-                                  [local/'audio', local/'audio-input', audio, *deps, adsp], descriptor=local/'audio/ErhaiAudio.json')
+    common = repo / 'drivers/common'
+    subprocess.run([sys.executable, board_audio/'fs19xx-preset.py', work/'Fs19xxPresetData.h'], check=True)
+    soc_sources = [local/'audio'/n for n in ('ErhaiAudio.cpp', 'PcmDma.cpp', 'HardwareJobs.cpp', 'CapturePipeline.cpp')]
+    board_sources = [board_audio/n for n in ('PianoAmps.cpp', 'PianoCapture.cpp', 'Fs19xx.c', 'AudioAmps.c',
+                     'AudioSha256.c', 'AudioSafety.c', 'AudioVa.c', 'AudioPreset.c')]
+    drivers['compile_driver']('ErhaiAudio', [*soc_sources, *board_sources, common/'fat/FatVolume.c',
+                              *(audio/n for n in ('Sm8750Gpr.c', 'Sm8750AudioReach.c', 'AudioSequence.c'))],
+                              [board_audio, local/'audio', local/'audio-input', audio, *deps, adsp],
+                              descriptor=board_audio/'ErhaiAudio.json')

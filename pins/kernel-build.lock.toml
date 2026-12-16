@@ -43,23 +43,19 @@ sha256 = "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9"
 # The released Ubuntu setup boot image (Android v2). Its Linux Image and DTB start the RAM installer; the
 # DTB, with the splash reservation, is the bootloader DTB of the macOS boot images. Release assets of a
 # version stay published.
-[linux_boot]
-url = "https://github.com/yzddmr6/onepluspad-2pro-mainline/releases/download/v1.0.1/ubuntu-pad2pro-v1.0.1-setup-boot.img"
-filename = "ubuntu-pad2pro-v1.0.1-setup-boot.img"
-sha256 = "29b352b9636c1639c1e50fc68741275dc10e55702edc8fba9bd015a637831da2"
-tag = "erhai-v1.0.1"
-commit = "923afcd8b90b809a1a2925408b03434fe92df3ce"
-image_sha256 = "6044fefcbe30b82764577ddc4b3eeb3de7cee39f10e33309bea1028f361a1c82"
-dtb_sha256 = "a6e9c82929b42d892caec72b63750edfc4c0dafd433126422ae8c83dafe8ed19"
-
 [linux_boot_piano]
 # boot/boot-ram-maintenance.img extracted from xiaomipad-8pro-mainline v1.6.7 piano-ubuntu-v1.6.7-boot.zip
-url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.6.7/piano-ubuntu-v1.6.7-boot.zip"
+member = "boot/boot-ram-maintenance.img"
 filename = "piano-ubuntu-v1.6.7-maintenance-boot.img"
 sha256 = "bac4a188e9d15aa473921e6f8dd6674b128b7529068b601a6be7e113ddd86c87"
 tag = "piano-v1.6.7"
 image_sha256 = "47514577fe9de0346fcc5b1f1d8a949669ad46dad24727b84f43cd8557bbe66c"
 dtb_sha256 = "03e65ff6b191f4f9253f4412d1dd079eb2fc8fafd0c170de1891befc0689b25f"
+
+[linux_boot_piano.archive]
+url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.6.7/piano-ubuntu-v1.6.7-boot.zip"
+filename = "piano-ubuntu-v1.6.7-boot.zip"
+sha256 = "1e14b0afbe35e693fcd7921c4de5e1f63a5232c2b692fc7fbe182a1931a9d679"
 
 # dtc and its library, for the boot step: the ADT generator compiles the board's device tree source.
 [dtc]

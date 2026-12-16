@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for DpuColdLink.h: the link image computed from the panel's 120 Hz mode equals the words the boot chain programs on
-// this tablet (Sm8750Dpu's level-1 survey of a v0.3.0 boot: intf1/intf2 raw, dsi0/dsi1 raw, dsc0/dsc1 encoders; both links
-// read the same), and the PLL words give back the bit clock that refreshes the panel at its mode's rate.
+// Host checks against the Xiaomi NT36532 timing in boards/piano/board.toml [display.panel].
+// The register words are calculated from the bonded 120 Hz mode and DSC 1.1 geometry.
 #include "DpuColdLink.h"
 
 #include <cstdio>
@@ -33,18 +32,19 @@ static void boot120()
   if (!m) return;
   Image im{};
   CHECK(image(*m, &im));
-  // The survey's words (intf1 raw, dsi0 raw, dsc0 enc0; the other link identical).
-  const DsiWords dsi{0x02960060, 0x0a4800e8, 0x0a6102c7, 0x00200000, 0x00020000, im.dsi.compression};
-  const IntfWords intf{0x02c80020, 0x001ce090, 0x00000590, 0x00028540, 0x001c983f, 0x02950060, 0x017a0060};
-  const DscWords dsc{0x20120258, 2400u << 16 | 1696u, 20u << 16 | 848u};
+  // Each link carries two 800-pixel 8 bpp slices at 30 bits per pixel clock. The compressed
+  // active interval is ceil(1600 * 8 / 30) = 427. Sync + back porch is 32 clocks and 106 lines.
+  const DsiWords dsi{0x01cb0020, 0x08c2006a, 0x0905023f, 0x00100000, 0x00020000, 0x06400b11};
+  const IntfWords intf{0x02400010, 0x00144d80, 0x00000480, 0x0000ee80, 0x0013b47f, 0x01ca0020, 0x012a0020};
+  const DscWords dsc{0x101202da, 2136u << 16 | 1600u, 24u << 16 | 800u};
   CHECK(differences(im, dsi, intf, dsc) == 0);
-  CHECK(im.timing.htotal == 712 && im.timing.active == 566 && im.timing.vtotal == 2658 && im.timing.dataWidth == 283);
+  CHECK(im.timing.htotal == 576 && im.timing.active == 427 && im.timing.vtotal == 2310 && im.timing.dataWidth == 267);
   // Every word is compared: a changed reading names its bit.
   IntfWords off = intf;
   off.dataHctl ^= 1;
   CHECK(differences(im, dsi, off, dsc) == 1u << 12);
-  // VIDEO_COMPRESSION_MODE_CTRL: 1696 bytes in one packet, compressed pixel stream, one byte at the line's end, enabled.
-  CHECK(im.dsi.compression == (1696u << 16 | 0x0bu << 8 | 1u << 4 | 1u));
+  // VIDEO_COMPRESSION_MODE_CTRL: 1600 bytes in one packet, compressed pixel stream, one byte at the line's end, enabled.
+  CHECK(im.dsi.compression == (1600u << 16 | 0x0bu << 8 | 1u << 4 | 1u));
 }
 
 static void rates120()
@@ -52,19 +52,19 @@ static void rates120()
   const Mode *m = modeAt(120);
   if (!m) return;
   const Rates r = rates(*m);
-  CHECK(r.modeKhz == 1175048);   // Linux csot_xn242_modes[0].clock
-  // One link's pixel clock carries htotal 712 by vtotal 2658 at 120 Hz to within the kHz the mode's clock rounds off.
-  const uint64_t ideal = uint64_t(712) * 2658 * 120;
+  CHECK(r.modeKhz == 969645);   // 3498 * 2310 * 120 / 1000, truncated to kHz
+  // One link's pixel clock carries htotal 576 by vtotal 2310 at 120 Hz to within the kHz the mode's clock rounds off.
+  const uint64_t ideal = uint64_t(576) * 2310 * 120;
   CHECK(r.pclkHz <= ideal && ideal - r.pclkHz < 1000);
-  CHECK(r.byteHz * 4 == r.pclkHz * 3 && r.bitHz == r.byteHz * 8);
+  CHECK(r.byteHz == r.pclkHz * 30 / (4 * 8) && r.bitHz == r.byteHz * 8);
   Pll p{};
   CHECK(pll(r.bitHz, r.pclkHz, &p));
-  CHECK(p.vcoHz == r.bitHz && p.decimal == 35);
+  CHECK(p.vcoHz == r.bitHz && p.decimal == 31);
   const uint64_t back = pllRate(p.decimal, p.fraction);
   CHECK(back <= r.bitHz && r.bitHz - back < kPllRefHz * 2 >> kPllFracBits);
-  // DSI_PHY_7NM_QUIRK_V7_2 at 1.36 GHz: inverters 0x20 (1.3-2.5 GHz), VCO_CONFIG_1 0x08 (< 1.557 GHz), the PHY's <= 1.5 GHz set.
-  CHECK(p.clockInverters == 0x20 && p.vcoConfig1 == 0x08 && p.analogFive1 == 0x01 && p.below1500);
-  CHECK(p.outdivReg == 0 && p.bitDiv == 1 && p.pixDivBit == 6 && p.pixDivByTwo == 3);
+  // DSI_PHY_7NM_QUIRK_V7_2 at 1.198 GHz: inverters 0xa0 (0.7-1.3 GHz), VCO_CONFIG_1 0x08 (< 1.557 GHz), the PHY's <= 1.5 GHz set.
+  CHECK(p.clockInverters == 0xa0 && p.vcoConfig1 == 0x08 && p.analogFive1 == 0x01 && p.below1500);
+  CHECK(p.outdivReg == 0 && p.bitDiv == 1 && p.pixDivBit == 7 && p.pixDivByTwo == 4);
 }
 
 static void allModes()

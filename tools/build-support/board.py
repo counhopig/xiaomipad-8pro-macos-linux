@@ -2,13 +2,13 @@
 """Select the board whose files the host tools read.
 
 The board name comes from the BOARD environment variable (set by `tools/build --board NAME`)
-and defaults to erhai, the only board the repository ships.
+and defaults to piano, the only board the repository ships.
 """
 import os
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-DEFAULT = 'erhai'
+DEFAULT = 'piano'
 
 
 def name(board=None):

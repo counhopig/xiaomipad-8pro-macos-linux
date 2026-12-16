@@ -87,7 +87,7 @@ static void drive(ArSeq *s, struct Dsp *d)
     CHECK(0);   // never more than 100 packets
 }
 
-static const char *kUp[] = {"PRM REQ 0x202 12288000", "OPEN 0x4010", "CFG 0x6100", "CFG 0x6101", "CFG 0x6102", "OPEN 0x4001",
+static const char *kUp[] = {"PRM REQ 0x202 6144000", "OPEN 0x4010", "CFG 0x6100", "CFG 0x6101", "CFG 0x6102", "OPEN 0x4001",
                             "CFG 0x6001", "CFG 0x6002", "CFG 0x6004", "MAP 0x19f000000", "PREPARE 0x4010", "PREPARE 0x4001",
                             "START 0x4010", "START 0x4001", "AMPS ON"};
 // What undoes step i (by the step list), or null.

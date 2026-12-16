@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for multi-board stock GPU firmware matching (erhai and piano),
-// cross-board mix rejection, and piano microcode/ZAP staging invariants.
+// Xiaomi GPU firmware validation and staging tests.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -59,14 +58,14 @@ static IOReturn runFakeMatch(const BlobMap &m, Adreno830Firmware out[4], VendorF
       out, board);
 }
 
-static BlobMap makeSet(bool piano)
+static BlobMap makeSet()
 {
   BlobMap m;
   for (unsigned i = 0; i < 4; ++i) {
-    const char *name = piano ? piano_stock_firmware::kFiles[i].name : kFiles[i].name;
-    const size_t len = piano ? piano_stock_firmware::kFiles[i].length : kFiles[i].length;
-    const uint8_t *dig = piano ? piano_stock_firmware::kFiles[i].digest : kFiles[i].digest;
-    m.files[name] = std::vector<uint8_t>(len, uint8_t(i + (piano ? 0x20 : 0x10)));
+    const char *name = piano_stock_firmware::kFiles[i].name;
+    const size_t len = piano_stock_firmware::kFiles[i].length;
+    const uint8_t *dig = piano_stock_firmware::kFiles[i].digest;
+    m.files[name] = std::vector<uint8_t>(len, uint8_t(i + 0x20));
     m.fakeHashes[name] = std::vector<uint8_t>(dig, dig + 32);
   }
   return m;
@@ -77,37 +76,36 @@ static void testProfileMatching()
   Adreno830Firmware out[4] = {};
   VendorFirmwareBoard board = kVendorFirmwareNone;
 
-  // 1. Complete erhai set matches erhai.
-  BlobMap erhai = makeSet(false);
-  CHECK(runFakeMatch(erhai, out, &board) == kIOReturnSuccess);
-  CHECK(board == kVendorFirmwareErhai && std::strcmp(vendorFirmwareLabel(board), "erhai") == 0);
-  CHECK(out[1].length == 111892u && out[2].length == 25340u);
-
-  // 2. Complete piano set matches piano.
-  BlobMap piano = makeSet(true);
-  board = kVendorFirmwareNone;
+  BlobMap piano = makeSet();
   CHECK(runFakeMatch(piano, out, &board) == kIOReturnSuccess);
   CHECK(board == kVendorFirmwarePiano && std::strcmp(vendorFirmwareLabel(board), "piano") == 0);
   CHECK(out[0].length == 88896u && out[1].length == 111476u && out[2].length == 25044u && out[3].length == 12088u);
 
-  // 3. Cross-board mixing (piano SQE/AQE with erhai ZAP digest) must fail with BadMedia.
-  BlobMap mixedZap = piano;
-  mixedZap.fakeHashes["gen80000_zap.mbn"] = erhai.fakeHashes["gen80000_zap.mbn"];
+  // A corrupted final file must not publish a partially matched set.
+  BlobMap badZap = piano;
+  badZap.fakeHashes["gen80000_zap.mbn"][0] ^= 1u;
+  Adreno830Firmware untouched[4] = {};
   board = kVendorFirmwareNone;
-  CHECK(runFakeMatch(mixedZap, out, &board) == kIOReturnBadMedia && board == kVendorFirmwareNone);
+  CHECK(runFakeMatch(badZap, untouched, &board) == kIOReturnBadMedia);
+  CHECK(board == kVendorFirmwareNone);
+  for (const auto &file : untouched) CHECK(file.bytes == nullptr && file.length == 0);
 
-  // 4. Cross-board mixing (erhai SQE length with piano AQE length) must fail with BadArgument.
-  BlobMap mixedLen = erhai;
-  mixedLen.files["gen80000_aqe.fw"] = piano.files["gen80000_aqe.fw"];
-  mixedLen.fakeHashes["gen80000_aqe.fw"] = piano.fakeHashes["gen80000_aqe.fw"];
+  A830ZapImage zap{};
+  zap.loads = 1;
+  zap.span = A830ZapRegionBytes;
+  CHECK(A830Zap::parseMdt(piano.files["gen80000_zap.mbn"].data(), 4, &zap) == kIOReturnBadArgument);
+  CHECK(zap.loads == 0 && zap.span == 0 && zap.error == A830ZapErrorShort);
+
+  BlobMap mixedLen = piano;
+  mixedLen.files["gen80000_aqe.fw"].pop_back();
   CHECK(runFakeMatch(mixedLen, out, &board) == kIOReturnBadArgument);
 
-  // 5. Single-bit digest corruption fails with BadMedia.
+  // Single-bit digest corruption fails with BadMedia.
   BlobMap corrupt = piano;
   corrupt.fakeHashes["gen80000_sqe.fw"][0] ^= 1u;
   CHECK(runFakeMatch(corrupt, out, &board) == kIOReturnBadMedia);
 
-  // 6. Missing file fails with BadArgument.
+  // Missing file fails with BadArgument.
   BlobMap missing = piano;
   missing.files.erase("gen80000_gmu.bin");
   CHECK(runFakeMatch(missing, out, &board) == kIOReturnBadArgument);
@@ -144,7 +142,7 @@ static void testRealPianoFirmwareIfPresent()
       {"gen80000_gmu.bin", base + "/gen80000_gmu.bin"},
       {"gen80000_sqe.fw", base + "/gen80000_sqe.fw"},
       {"gen80000_aqe.fw", base + "/gen80000_aqe.fw"},
-      {"gen80000_zap.mbn", base + "/sm8750/xiaomi/piano/gen80000_zap.mbn"},
+      {"gen80000_zap.mbn", base + "/gen80000_zap.mbn"},
   };
   for (const auto &[name, path] : paths) {
     std::vector<uint8_t> data;

@@ -56,9 +56,10 @@ filename = "gcc-14-base_14-20240412-0ubuntu1_arm64.deb"
 sha256 = "a473987e9704cbfa2c795b7c94b57f38ed2b27f7068c8338e1deed9bbf279877"
 
 # boot/installer/socinfo.ko, unmodified, from the Linux kernel package whose Image the RAM installer runs
-# (kernel-build.lock.toml linux_boot): its module version must match that kernel.
+# (kernel-build.lock.toml linux_boot_piano): its module version must match that kernel.
 [socinfo]
-package = "erhai-kernel-image-7.4.0-rc2-erhai-dev-g923afcd8b90b-ae18f84ce_1.0.1_2bg923afcd8b90b.b01d7f4f7_arm64.deb"
-package_sha256 = "8d3f07765a97b6cc6d0a56d5b2a2b35d7cded7bb2bb5b44863976b86f87b0811"
-member = "usr/lib/modules/7.4.0-rc2-erhai-dev-g923afcd8b90b-ae18f84ce/kernel/drivers/soc/qcom/socinfo.ko"
-sha256 = "da3e30693a53e0fb686caa486b4132328b4ae7a68d01ef266ce866d61912d3a8"
+package = "linux-image-7.4.0-rc2-piano113_7.4.0_7erc2-113.1_arm64.deb"
+url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/apt/linux-image-7.4.0-rc2-piano113_7.4.0_7erc2-113.1_arm64.deb"
+package_sha256 = "7d3a46d8161a807def5558f66122bb5aeffa4b551ba08138a4682da8580e160c"
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/soc/qcom/socinfo.ko"
+sha256 = "c14d29d02ea9cfdbfeeadc03f335d0893a2382eacef7440a2f806552f27b74f2"

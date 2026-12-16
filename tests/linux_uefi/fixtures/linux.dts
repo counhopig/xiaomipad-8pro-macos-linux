@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Synthetic Linux target with the Xiaomi framebuffer from boards/piano/piano.dts.
+/dts-v1/;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "xiaomi,piano", "qcom,sm8750";
+    chosen {};
+    memory@a0000000 {
+        device_type = "memory";
+        reg = <0 0xa0000000 0 0x2000000>;
+    };
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        framebuffer@fc800000 {
+            reg = <0 0xfc800000 0 0x2b00000>;
+            no-map;
+        };
+    };
+};

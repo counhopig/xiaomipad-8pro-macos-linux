@@ -74,7 +74,7 @@ def main():
     p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
     p.add_argument('--esp-files', type=Path, help="Additional ESP file tree shared by every tablet (EFI/UniXNU/UniXNU.efi and optional Ext4Dxe.efi)")
     p.add_argument('--stage0', type=Path, help='Stage 0 flat binary (stage0.bin)')
-    p.add_argument('--uefi-esp', type=Path, help='ESP-loader v2 image carrying BootShim, erhai-esp.fd and splash DTB')
+    p.add_argument('--uefi-esp', type=Path, help='ESP-loader v2 image carrying BootShim, piano-esp.fd and splash DTB')
     p.add_argument('--memory-map', type=Path, help='The memory map BOOT.BIN and the boot images were built with')
     p.add_argument('--version')
     p.add_argument('--output', type=Path)
@@ -119,7 +119,7 @@ def main():
         command = ['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
                    '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                   '-e', f'BOARD={os.environ.get("BOARD", "erhai")}']
+                   '-e', f'BOARD={os.environ.get("BOARD", "piano")}']
         # The inventory and the recorded identity name disk.img by device, inode, size and mtime: check them here,
         # outside the container, and hand their values in.
         disk = args.disk.resolve()

@@ -3,7 +3,7 @@
 # Qualcomm's Android socinfo driver: The Linux Foundation, Linaro Ltd. and Qualcomm Innovation Center.
 # Origin: https://github.com/MiCode/Xiaomi_Kernel_OpenSource
 # 45fb9bd6ae5ba2942fc1d53e4b6b46ef76992f71, drivers/soc/qcom/socinfo.c (tables and show functions).
-"""This tablet's sensor pack: its persist registry and SoC identity with the bundled stock configuration."""
+"""This tablet's sensor pack: its persist registry and SoC identity with the locally supplied Xiaomi configuration."""
 from pathlib import Path, PurePosixPath
 import re
 import shutil
@@ -12,9 +12,9 @@ import sys
 import tarfile
 
 REPO = Path(__file__).resolve().parents[2]
-ROM = REPO / 'firmware/vendor/erhai/sensors'
+ROM = REPO / 'firmware/vendor/piano/sensors'
 GENERATOR = REPO / 'drivers/soc/sensors/make-erhai-sensor-pack.py'
-PACK = 'EFI/DARWIN/erhai-sensors.pack'
+PACK = 'EFI/UniXNU/piano-sensors.pack'
 
 HW_PLATFORM = {0: 'Unknown', 1: 'Surf', 2: 'FFA', 3: 'Fluid', 4: 'SVLTE_FFA', 5: 'SLVTE_SURF',
                7: 'MDM_MTP_NO_DISPLAY', 8: 'MTP', 9: 'Liquid', 10: 'Dragon', 11: 'QRD', 13: 'HRD', 14: 'DTV',
@@ -65,7 +65,7 @@ def unpack_registry(archive, root):
 
 
 def build(text, stage):
-    """Build stage/erhai-sensors.pack from the RAM installer's report and stage/persist.tar."""
+    """Build stage/piano-sensors.pack from the RAM installer's report and stage/persist.tar."""
     for name in ('persist', 'soc0', 'rom'):
         shutil.rmtree(stage / name, ignore_errors=True)
     unpack_registry(stage / 'persist.tar', stage / 'persist')
@@ -73,8 +73,10 @@ def build(text, stage):
     for name, value in soc0(text).items():
         (stage / 'soc0' / name).write_bytes(value)
     # The generator reads every file of the configuration tree; the stock files only, without license sidecars.
+    if not ROM.is_dir():
+        raise ValueError("Missing Xiaomi sensor configuration at " + str(ROM))
     shutil.copytree(ROM, stage / 'rom', ignore=shutil.ignore_patterns('*.license'))
-    pack = stage / 'erhai-sensors.pack'
+    pack = stage / 'piano-sensors.pack'
     result = subprocess.run([sys.executable, '-I', GENERATOR, '--rom-config', stage / 'rom',
                              '--persist', stage / 'persist/sensors', '--soc0', stage / 'soc0', '--out', pack],
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)

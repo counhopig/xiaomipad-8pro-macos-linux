@@ -11,8 +11,8 @@ static unsigned failures;
 
 static void testPlanPolicy()
 {
-    const Rect whole = panelRect(3392, 2400);
-    const BaseGeometry geometry{panelRect(3876, 2742), whole};
+    const Rect whole = panelRect(3200, 2136);
+    const BaseGeometry geometry{panelRect(3658, 2442), whole};
     Pipeline pipe;
     int image = 0, cursorImg = 0;
     SwapLayers swap;
@@ -116,21 +116,21 @@ static void testPlanPolicy()
         }
     }
 
-    CHECK(gopscale::identity({whole, whole}, 3392, 2400, 3392, 2400));
-    CHECK(gopscale::identity({whole, whole}, 3424, 2416, 3392, 2400));  // backing padding is not scaling
+    CHECK(gopscale::identity({whole, whole}, 3200, 2136, 3200, 2136));
+    CHECK(gopscale::identity({whole, whole}, 3232, 2152, 3200, 2136));  // backing padding is not scaling
     auto crop = whole;
     crop.x = 16;
-    CHECK(!gopscale::identity({crop, whole}, 3424, 2416, 3392, 2400));  // source offset requires scaling/crop path
-    CHECK(!gopscale::identity(geometry, 3876, 2742, 3392, 2400));
+    CHECK(!gopscale::identity({crop, whole}, 3232, 2152, 3200, 2136));  // source offset requires scaling/crop path
+    CHECK(!gopscale::identity(geometry, 3658, 2442, 3200, 2136));
 }
 
 static void testBilinearScaler()
 {
     Tables tables;
     tables.init();
-    const uint32_t dw = 3392, dh = 2400;
+    const uint32_t dw = 3200, dh = 2136;
     const std::pair<uint32_t, uint32_t> modes[] = {
-        {4522, 3200}, {3876, 2742}, {3392, 2400}, {3016, 2134}, {2714, 1920},
+        {4266, 2848}, {3658, 2442}, {3200, 2136}, {2844, 1898}, {2560, 1708},
     };
     for (auto [sw, sh] : modes) {
         // Solid colour stays exact across all 5 HiDPI modes, and gradient endpoints stay monotonic.

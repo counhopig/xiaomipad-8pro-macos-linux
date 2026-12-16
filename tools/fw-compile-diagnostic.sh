@@ -1,9 +1,8 @@
 #!/bin/bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 set -eu
-BOARD=${BOARD:-erhai}
+BOARD=${BOARD:-piano}
 case "$BOARD" in
-  erhai) PLATFORM_DIR=Platforms/OnePlus; PLATFORM_CONFIG=Resources/Configs/erhai.toml; PLATFORM_DSC=erhaiPkg/erhai.dsc ;;
   piano) PLATFORM_DIR=Platforms/Xiaomi; PLATFORM_CONFIG=Resources/Configs/piano.toml; PLATFORM_DSC=pianoPkg/piano.dsc ;;
   *) echo "unsupported BOARD=$BOARD" >&2; exit 1 ;;
 esac

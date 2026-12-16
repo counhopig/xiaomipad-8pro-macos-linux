@@ -412,16 +412,16 @@ static void test_terminal_and_launcher_outcomes(void)
     }
 }
 
-static void test_erhai_buttons_logic(void)
+static void test_piano_buttons_logic(void)
 {
-    /* boards/erhai/board.toml [input]: KPDPWR 0x80, RESIN (vol_up) 0x40, GPIO6 (vol_down, active-low) 0x01. */
-    const struct erhai_btn_board erhai = { 0x80U, 0x40U, 0x00U, 0x01U, 0x00U };
+    /* boards/piano/board.toml [input]: KPDPWR 0x80, RESIN (vol_down) 0x40, GPIO6 (vol_up, active-low) 0x01. */
+    const struct erhai_btn_board piano = { 0x80U, 0x00U, 0x40U, 0x00U, 0x01U };
 
-    assert(erhai_buttons_decode(0x00U, 0x01U, &erhai) == 0U);
-    assert(erhai_buttons_decode(0x80U, 0x01U, &erhai) == ERHAI_BTN_POWER);
-    assert(erhai_buttons_decode(0x40U, 0x01U, &erhai) == ERHAI_BTN_VOL_UP);
-    assert(erhai_buttons_decode(0x00U, 0x00U, &erhai) == ERHAI_BTN_VOL_DOWN);
-    assert(erhai_buttons_decode(0xC0U, 0x00U, &erhai) == (ERHAI_BTN_POWER | ERHAI_BTN_VOL_UP | ERHAI_BTN_VOL_DOWN));
+    assert(erhai_buttons_decode(0x00U, 0x01U, &piano) == 0U);
+    assert(erhai_buttons_decode(0x80U, 0x01U, &piano) == ERHAI_BTN_POWER);
+    assert(erhai_buttons_decode(0x40U, 0x01U, &piano) == ERHAI_BTN_VOL_DOWN);
+    assert(erhai_buttons_decode(0x00U, 0x00U, &piano) == ERHAI_BTN_VOL_UP);
+    assert(erhai_buttons_decode(0xC0U, 0x00U, &piano) == (ERHAI_BTN_POWER | ERHAI_BTN_VOL_UP | ERHAI_BTN_VOL_DOWN));
 
     /* Power and Volume Up held from Stage 0 into UEFI must not fire spurious Up or Enter. */
     struct erhai_btn_state st;
@@ -784,7 +784,7 @@ int main(int argc, char **argv)
     test_incident_replay_and_failure_fallback();
     test_launcher_and_darwin_fallback_guard();
     test_terminal_and_launcher_outcomes();
-    test_erhai_buttons_logic();
+    test_piano_buttons_logic();
     test_installed_os_inventory_and_filtering();
     test_picker_layout_touch_and_assets();
 

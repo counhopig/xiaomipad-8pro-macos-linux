@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Portable multi-board stock GPU firmware profile matcher: every accepted 4-file set must match
-// all four pinned lengths and SHA-256 digests of one single board (never mixing erhai and piano).
+// Require all four Xiaomi GPU firmware lengths and digests to match.
 #pragma once
 #include "Adreno830Board.h"
-#include "erhai/StockFirmware.h"
 #include "piano/StockFirmware.h"
 #include <stddef.h>
 #include <stdint.h>
@@ -11,7 +9,6 @@
 
 enum VendorFirmwareBoard : unsigned {
     kVendorFirmwareNone = 0,
-    kVendorFirmwareErhai = 1,
     kVendorFirmwarePiano = 2,
 };
 
@@ -30,7 +27,6 @@ struct VendorFirmwareProfile {
 inline const char *vendorFirmwareLabel(VendorFirmwareBoard board)
 {
     switch (board) {
-    case kVendorFirmwareErhai: return "erhai";
     case kVendorFirmwarePiano: return "piano";
     default: return "none";
     }
@@ -40,12 +36,6 @@ template <class LookupFn, class HashFn>
 IOReturn matchVendorFirmwareProfiles(LookupFn lookup, HashFn hashFn, Adreno830Firmware out[4], VendorFirmwareBoard *boardOut)
 {
     static const VendorFirmwareProfile profiles[] = {
-        {kVendorFirmwareErhai, "erhai", {
-            {kFiles[0].name, kFiles[0].length, kFiles[0].digest},
-            {kFiles[1].name, kFiles[1].length, kFiles[1].digest},
-            {kFiles[2].name, kFiles[2].length, kFiles[2].digest},
-            {kFiles[3].name, kFiles[3].length, kFiles[3].digest},
-        }},
         {kVendorFirmwarePiano, "piano", {
             {piano_stock_firmware::kFiles[0].name, piano_stock_firmware::kFiles[0].length, piano_stock_firmware::kFiles[0].digest},
             {piano_stock_firmware::kFiles[1].name, piano_stock_firmware::kFiles[1].length, piano_stock_firmware::kFiles[1].digest},

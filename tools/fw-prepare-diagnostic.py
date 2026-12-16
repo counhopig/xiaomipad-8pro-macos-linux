@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def board_memory(config, layout=None, dts=None):
     """Render the hardware DTS and return the matching UEFI physical window."""
     if dts is None:
-        board = os.environ.get("BOARD") or "erhai"
+        board = os.environ.get("BOARD") or "piano"
         files = sorted((ROOT / "boards" / board).glob("*.dts"))
         if len(files) != 1:
             raise ValueError(f"boards/{board}: expected one .dts file")
@@ -28,7 +28,7 @@ def board_memory(config, layout=None, dts=None):
     if node is None or template.count(marker) != 1:
         raise ValueError("Expected one XNU_RAM_REG marker in the board memory node")
     if layout is None:
-        raise ValueError('Supply the target memory map from tools/erhai-memory.py')
+        raise ValueError('Supply the target memory map from tools/piano-memory.py')
     base = layout['main'][0][0]
     size = layout['main'][-1][1] - base
     cells = ' '.join(f'{a >> 32:#x} {a & 0xffffffff:#x} {(b-a)>>32:#x} {(b-a)&0xffffffff:#x}' for a,b in layout['banks'])
@@ -41,7 +41,7 @@ def main():
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--unixnu", type=Path, help="UniXNU repository checkout for package/UniXNUPkg")
     parser.add_argument("--ext4", type=Path, help="edk2-platforms checkout for Features/Ext4Pkg/Ext4Dxe")
-    parser.add_argument("--board", default=os.environ.get("BOARD") or "erhai", help="board directory under boards/")
+    parser.add_argument("--board", default=os.environ.get("BOARD") or "piano", help="board directory under boards/")
     args = parser.parse_args()
     os.environ["BOARD"] = args.board
     pins = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())

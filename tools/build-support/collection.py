@@ -19,17 +19,10 @@ KC_DIR = SUPPORT / 'kc'
 INPUTS = Path('/build/driver-inputs')
 OBJECTS = Path('/build/native-kexts')
 KEEP = Path('/project/kernel/config/desktop-kc-keep.txt')
-MODULES = ('ARMPlatformStandIn', 'NativeUfs', 'NativeRamBlock', 'NativeGopDisplay',
-           'SoftwareAES', 'ErhaiBootMailbox', 'Sm8750Gpu', 'Sm8750Video', 'Sm8750Dpu', 'ErhaiButtons',
-           'Sm8750Thermal', 'ErhaiTouch', 'Sm8750Policy', 'Sm8750Dwc3', 'Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink',
-           'Sm8750Bluetooth', 'ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput', 'ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger',
-           'ErhaiBacklight',
-           'ErhaiKeyboard', 'Sm8750Sensors', 'Sm8750UsbHost', 'Sm8750UsbHostStackA2', 'Sm8750XhciHost', 'Sm8750Torch',
-           'Sm8750Dp', 'Sm8750Camera')
-_board_modules = SUPPORT.parents[1] / 'boards' / os.environ.get('BOARD', 'erhai') / 'kc-modules.txt'
-if _board_modules.is_file():
-    MODULES = tuple(line.split('#', 1)[0].strip() for line in _board_modules.read_text().splitlines()
-                    if line.split('#', 1)[0].strip())
+_board_modules = SUPPORT.parents[1] / 'boards' / os.environ.get('BOARD', 'piano') / 'kc-modules.txt'
+MODULES = tuple(filter(None, (line.partition('#')[0].strip() for line in _board_modules.read_text().splitlines())))
+if not MODULES:
+    raise ValueError(f'No kernel modules in {_board_modules}')
 
 
 TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Exercise the real table selector with the board's firmware-derived OPPs.
 #include "Sm8750SocInfo.h"
-#include "erhai/ErhaiGpuInputs.h"
+#include "Sm8750GpuInputs.h"
 #include <assert.h>
 #include <stdio.h>
 static const Sm8750GpuLevel levels[][16]={SM8750_GPU_BIN0_LEVELS,SM8750_GPU_BIN1_LEVELS,
@@ -24,6 +24,8 @@ int main(void)
         Sm8750GpuLevelTable table;
         assert(Sm8750GpuLevelsSelect(bins,6,speed[i],soc[i],1,&table)==Sm8750SocInfoOk);
         assert(table.bin==(int)i && table.fused);
+        // Xiaomi sm8750-gpu-inputs.json, bin 1: initial index 11 from the top of 13 entries.
+        if (i == 1) assert(table.levels[table.initial].khz == 222000);
         unsigned n=0;
         for(unsigned k=0;k<counts[i];k++) {
             if(k && levels[i][k].khz==levels[i][k-1].khz && levels[i][k].vlvl==levels[i][k-1].vlvl)continue;

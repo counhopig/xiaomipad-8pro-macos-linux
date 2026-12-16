@@ -20,7 +20,7 @@ KEXT = PROJECT / 'drivers/soc/wifi'
 
 
 def board_name():
-    return os.environ.get('BOARD') or 'erhai'
+    return os.environ.get('BOARD') or 'piano'
 
 
 def board():

@@ -15,7 +15,7 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[2]
 STAGE_TOOL = REPO / "tools/boot-switch/linux/stage-uefi-linux"
-FIXTURE_DTB = REPO / "tests/linux_uefi/fixtures/sm8750-erhai.dtb"
+LINUX_DTS = Path(__file__).parent / "fixtures/linux.dts"
 STAGE_MOD = runpy.run_path(str(STAGE_TOOL))
 PAGE = 4096
 
@@ -33,7 +33,7 @@ def make_boot_v4(kernel: bytes, ramdisk: bytes = b"", cmdline: bytes = b"") -> b
     return bytes(hdr) + (pad(kernel) if kernel else b"") + (pad(ramdisk) if ramdisk else b"")
 
 
-def write_staging(staging: Path, release: str = "6.19.10-erhai", handover: bool = True) -> tuple[bytes, bytes, bytes, str]:
+def write_staging(staging: Path, release: str = "7.4.0-rc2-piano113", handover: bool = True) -> tuple[bytes, bytes, bytes, str]:
     staging.mkdir(parents=True, exist_ok=True)
     linux = bytearray(PAGE)
     linux[0:2] = b"MZ"
@@ -45,11 +45,12 @@ def write_staging(staging: Path, release: str = "6.19.10-erhai", handover: bool 
 
     vendor_rd = b"VENDOR_RD:" + release.encode("ascii")
     generic_rd = b"GENERIC_RD:" + release.encode("ascii")
-    dtb = FIXTURE_DTB.read_bytes()
+    dtb = subprocess.check_output(["dtc", "-I", "dts", "-O", "dtb", LINUX_DTS])
     vhdr = bytearray(PAGE)
     vhdr[:8] = b"VNDRBOOT"
     struct.pack_into("<5I", vhdr, 8, 4, PAGE, 0, 0, len(vendor_rd))
-    vhdr[28:61] = b"erhai.root=PARTLABEL=linux_rootfs"
+    cmdline = b"root=PARTLABEL=linux_rootfs"
+    vhdr[28:28 + len(cmdline)] = cmdline
     struct.pack_into("<IIQIIII", vhdr, 2096, 2128, len(dtb), 0, 108, 1, 108, 0)
 
     (staging / "boot.img").write_bytes(make_boot_v4(bytes(linux), b"", b"console=tty0 quiet"))
@@ -58,34 +59,34 @@ def write_staging(staging: Path, release: str = "6.19.10-erhai", handover: bool 
     (staging / "kernel.json").write_text(
         json.dumps({"kernel_release": release, "abl_display_handover": handover}), encoding="utf-8"
     )
-    return bytes(linux), vendor_rd + generic_rd, dtb, "console=tty0 quiet erhai.root=PARTLABEL=linux_rootfs"
+    return bytes(linux), vendor_rd + generic_rd, dtb, "console=tty0 quiet root=PARTLABEL=linux_rootfs"
 
 
 class LinuxUefiStagingTests(unittest.TestCase):
     def test_stage_switch_and_checkpoint(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            boot_dir = root / "boot/erhai"
+            boot_dir = root / STAGE_MOD["_default_boot_dir"]().lstrip("/")
             env = dict(os.environ, ERHAI_SWITCH_ACTIVATE="0")
 
-            linux1, initrd1, dtb1, cmd1 = write_staging(root / "stg1", "6.19.10-1")
+            linux1, initrd1, dtb1, cmd1 = write_staging(root / "stg1", "7.4.0-rc2-piano113")
             r1 = subprocess.run(
                 [sys.executable, str(STAGE_TOOL), "--root", str(root), str(root / "stg1")],
                 env=env, text=True, capture_output=True, check=True,
             )
             self.assertIn("skipped ext4 journal checkpoint", r1.stderr)
-            self.assertEqual(os.readlink(boot_dir), "erhai.a")
+            self.assertEqual(os.readlink(boot_dir), boot_dir.name + ".a")
             self.assertEqual((boot_dir / "vmlinuz").read_bytes(), linux1)
             self.assertEqual((boot_dir / "initrd.img").read_bytes(), initrd1)
             self.assertEqual((boot_dir / "dtb").read_bytes(), dtb1)
             self.assertEqual((boot_dir / "cmdline").read_text(encoding="utf-8"), cmd1 + "\n")
             self.assertFalse((boot_dir / "kernel.json").exists())
 
-            linux2, _, _, _ = write_staging(root / "stg2", "6.19.10-2")
+            linux2, _, _, _ = write_staging(root / "stg2", "7.4.0-rc2-piano114")
             subprocess.run([sys.executable, str(STAGE_TOOL), "--root", str(root), str(root / "stg2")], env=env, check=True)
-            self.assertEqual(os.readlink(boot_dir), "erhai.b")
+            self.assertEqual(os.readlink(boot_dir), boot_dir.name + ".b")
             # Previous slot stays intact across the symlink flip until the next upgrade reuses it.
-            self.assertEqual((root / "boot/erhai.a/vmlinuz").read_bytes(), linux1)
+            self.assertEqual((boot_dir.with_suffix(".a") / "vmlinuz").read_bytes(), linux1)
             self.assertEqual((boot_dir / "vmlinuz").read_bytes(), linux2)
 
             calls = []

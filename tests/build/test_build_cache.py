@@ -18,6 +18,7 @@ import tarfile
 import tempfile
 import tomllib
 import unittest
+import zipfile
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
@@ -313,6 +314,56 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
+    def test_linux_maintenance_release(self):
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
+        inputs, out = self.root / 'inputs', self.root / 'out'
+        inputs.mkdir()
+        out.mkdir()
+        archive = self.root / 'release.zip'
+        pin = build['PIN']['linux_boot_piano']
+        member = 'boot/boot-ram-maintenance.img'
+        payload = hook['write_v2_boot'](b'kernel', b'ramdisk', b'dtb', b'', 0, (0, 0, 0, 0))
+        with zipfile.ZipFile(archive, 'w') as package:
+            package.writestr('boot/boot.img', b'wrong image')
+            package.writestr(member, payload)
+
+        def sha(data):
+            return hashlib.sha256(data).hexdigest()
+
+        outer = dict(filename=archive.name, url=archive.as_uri(), sha256=sha(archive.read_bytes()))
+        with patch.dict(pin, archive=outer, member=member, url=archive.as_uri(), sha256=sha(payload),
+                        image_sha256=sha(b'kernel'), dtb_sha256=sha(b'dtb')):
+            read = build['linux_release']
+            path, cache = out / pin['filename'], inputs / pin['filename']
+            path.write_bytes(archive.read_bytes())  # A prior failed build left the ZIP under the IMG name.
+            self.assertEqual(read(inputs, out)['kernel'], b'kernel')
+            self.assertEqual(path.read_bytes(), payload)
+            self.assertEqual(cache.read_bytes(), payload)
+            self.assertEqual((inputs / archive.name).read_bytes(), archive.read_bytes())
+            archive.unlink()
+            path.unlink()
+            cache.unlink()
+            self.assertEqual(read(inputs, out)['dtb'], b'dtb')  # Offline, archive only.
+            path.unlink()
+            (inputs / archive.name).write_bytes(b'corrupt')
+            self.assertEqual(read(inputs, out)['ramdisk'], b'ramdisk')  # Valid pre-extracted image.
+            path.unlink()
+            cache.write_bytes(b'bad local image')
+            with self.assertRaisesRegex(SystemExit, 'Wrong .*img digest'):
+                read(inputs, out)
+            cache.unlink()
+            with self.assertRaisesRegex(SystemExit, 'Wrong release.zip digest'):
+                read(inputs, out)
+            for name in (member, 'boot/other.img'):
+                with self.subTest(name=name):
+                    with zipfile.ZipFile(inputs / archive.name, 'w') as package:
+                        package.writestr(name, b'unexpected')
+                    outer['sha256'] = sha((inputs / archive.name).read_bytes())
+                    with self.assertRaisesRegex(SystemExit, 'Wrong .*img digest|boot-ram-maintenance.img'):
+                        read(inputs, out)
+                    self.assertFalse(cache.exists())
+
     def test_linker_changes_invalidate_local_and_shared_graphics(self):
         repo = cloned_repo(self.root, ['tools'])
         build = runpy.run_path(str(repo / 'tools/build'))
@@ -382,7 +433,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
     def test_board_toml_scoping_for_turnip_torch_dp_camera_touch(self):
         repo = cloned_repo(self.root, ['boards', 'image', 'tools'])
-        board_path = repo / 'boards/erhai/board.toml'
+        board_path = repo / 'boards/piano/board.toml'
         original = board_path.read_text()
         build_mod = runpy.run_path(str(repo / 'tools/build'))
 
@@ -409,14 +460,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [thermal] edit')
 
         # 2. Changing [display.backlight] affects backlight, NOT turnip or touch.
-        board_path.write_text(original.replace('default_level = 913', 'default_level = 900'))
+        board_path.write_text(original.replace('default_level = 1535', 'default_level = 900'))
         s = snap()
         self.assertNotEqual(s['backlight'], base['backlight'])
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.backlight] edit')
 
         # 3. Changing [display.panel] active affects turnip, graphics and touch, not metal/torch/dp/camera.
-        board_path.write_text(original.replace('active = [3392, 2400]', 'active = [3200, 2000]'))
+        board_path.write_text(original.replace('active = [3200, 2136]', 'active = [3200, 2000]'))
         s = snap()
         self.assertNotEqual(s['turnip'], base['turnip'])
         self.assertNotEqual(s['graphics'], base['graphics'])
@@ -425,7 +476,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.panel] active edit')
 
         # 4. Changing [camera] affects camera only, not turnip/torch/dp/touch.
-        board_path.write_text(original.replace('rear_link_hz = 600000000', 'rear_link_hz = 500000000'))
+        board_path.write_text(original.replace('rear_link_hz = 700000000', 'rear_link_hz = 500000000'))
         s = snap()
         self.assertNotEqual(s['camera'], base['camera'])
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'thermal', 'touch'):
@@ -434,10 +485,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # 5. Changing [desktop] keyboard types rebuilds the Data seed, which carries them.
         desktop_mod = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
         profile = self.root / 'profile.toml'
-        profile.write_text('[settings]\nuser = "erhai"\n')
+        profile.write_text('[settings]\nuser = "admin"\n')
         board_path.write_text(original)
         base_data = desktop_mod['_recipe_volume_digests'](profile)['Data']
-        board_path.write_text(original.replace('"14441-8921-0" = 40', '"14441-8921-0" = 41'))
+        board_path.write_text(original.replace('"20555-6900-0" = 40', '"20555-6900-0" = 41'))
         self.assertNotEqual(desktop_mod['_recipe_volume_digests'](profile)['Data'], base_data)
 
         # 6. Changing [display.hidpi] affects backlight and the project image's display override, not the Data seed.
@@ -446,7 +497,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         def recipe_digests():
             source, path = desktop_mod['display_override'](self.root)
-            profile.write_text('[settings]\nuser = "erhai"\n\n[[file]]\n'
+            profile.write_text('[settings]\nuser = "admin"\n\n[[file]]\n'
                                f'source = {json.dumps(str(source))}\npath = {json.dumps(path)}\nvolume = "Project"\n')
             return desktop_mod['_recipe_volume_digests'](profile)
 
@@ -454,7 +505,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_digests = recipe_digests()
         modes = plistlib.loads((self.root / 'display-override.plist').read_bytes())['scale-resolutions']
         self.assertEqual([struct.unpack('>II', m) for m in modes],
-                         [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)])
+                         [(4266, 2848), (3658, 2442), (3200, 2136), (2844, 1898), (2560, 1708)])
         board_path.write_text(original.replace('scales_percent = [150, 175, 200, 225, 250]',
                                                'scales_percent = [150, 200, 250]'))
         s = snap()
@@ -505,7 +556,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # kernel's XNU_OWNER_DATA_VOLUME_UUID (imported patch droidvm/0008, the Data volume the kernel mounts). The two
         # outside the board carry no cross-reference: build_volumes.py's bytes key the Data seed, so an edit there rebuilds
         # the system disk, and the imported patch is not edited.
-        board = tomllib.loads((REPO / 'boards/erhai/board.toml').read_text())['adt']['chosen']['string']['boot-uuid']
+        board = tomllib.loads((REPO / 'boards/piano/board.toml').read_text())['adt']['chosen']['string']['boot-uuid']
         uuid = next(node.value for node in ast.parse((REPO / 'image/build_volumes.py').read_text()).body
                     if isinstance(node, ast.Assign) and getattr(node.targets[0], 'id', None) == 'UUID')
         disk = next(v.value for k, v in zip(uuid.keys, uuid.values) if getattr(k, 'value', None) == 'Data')
@@ -664,11 +715,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         test_file.write_text(test_file.read_text() + '\n')
         self.assertEqual(build_mod['usb_version'](), u0)
 
-    def test_touch_key_tracks_board_header_script(self):
+    def test_touch_key_tracks_compile_script(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         t0 = build_mod['touch_version']()
-        p = repo / 'drivers/board/erhai/touch/board-header.py'
+        p = repo / 'drivers/board/piano/touch/compile.py'
         p.write_text(p.read_text() + '\n# touch test\n')
         self.assertNotEqual(build_mod['touch_version'](), t0)
 
@@ -796,7 +847,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(util['version'](), u0)
 
         # Wi-Fi userland tracks wifi-services and [wifi.firmware], ignores unrelated [thermal].
-        board_path = repo / 'boards/erhai/board.toml'
+        board_path = repo / 'boards/piano/board.toml'
         orig_board = board_path.read_text()
         board_path.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(wifi['artifacts_version'](), w0)
@@ -845,6 +896,100 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p.write_text(orig)
         self.assertEqual(build_mod['storage_version'](), st0)
 
+    def test_piano_gpu_firmware_inputs(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers'])
+        stock = runpy.run_path(str(repo / 'tools/stock-inputs.py'))
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        gpu = repo / 'drivers/soc/gpu'
+        spec = json.loads((gpu / 'Sm8750Gpu/board/sm8750-gpu-firmware.json').read_text())['firmware']['files']
+        self.assertEqual(len(spec), 4)
+        self.assertEqual(stock['firmware_hashes'](), {name: data['sha256'] for name, data in spec.items()})
+        header = gpu / 'piano/StockFirmware.h'
+        source = header.read_text()
+        for mutation in (source.replace('0x1a,', '0x1a,,', 1), source.replace('0x1a,', '', 1),
+                         source.replace('gen80000_gmu.bin', 'gen80000_zap.mbn')):
+            header.write_text(mutation)
+            with self.assertRaises(ValueError):
+                stock['firmware_hashes']()
+        blobs = {name: name.encode() for name in spec}
+        header.write_text('\n'.join('{"%s", %d, {%s,}}' % (name, len(data),
+                                     ','.join(map(str, hashlib.sha256(data).digest())))
+                                    for name, data in blobs.items()))
+        inputs = self.root / 'inputs'
+        directory = inputs / 'piano-firmware/Adreno830'
+        directory.mkdir(parents=True)
+        for name, data in blobs.items():
+            (directory / name).write_bytes(data)
+        subprocess.run([sys.executable, repo / 'tools/stock-inputs.py', '--inputs', inputs],
+                       check=True, capture_output=True)
+        self.assertEqual({src.name for src, _ in desktop['firmware_entries'](inputs)}, set(blobs))
+        name = next(iter(blobs))
+        for data in (blobs[name][:-1], bytes(len(blobs[name]))):
+            (directory / name).write_bytes(data)
+            with self.assertRaises(ValueError):
+                list(desktop['firmware_entries'](inputs))
+            with self.assertRaises(ValueError):
+                stock['collect'](inputs, None)
+
+    def test_piano_audio_requires_the_wired_devices(self):
+        profile = (REPO / 'boards/piano/board.toml').read_text()
+        cfg = self.root / 'board.toml'
+        for key, name in (('amp_backend', 'fs19xx'), ('backend', 'va_dmic')):
+            field = f'{key} = "{name}"'
+            self.assertIn(field, profile)
+            for value in ('', f'{key} = "other"'):
+                cfg.write_text(profile.replace(field, value))
+                result = subprocess.run([sys.executable, REPO / 'drivers/soc/audio/board-header.py',
+                                         cfg, self.root / 'audio.h'], capture_output=True)
+                self.assertNotEqual(result.returncode, 0, (field, value))
+
+    def test_piano_driver_groups_follow_the_required_module_list(self):
+        repo = cloned_repo(self.root, ['tools', 'boards'])
+        build = runpy.run_path(str(repo / 'tools/build'))
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        manifest = repo / 'boards/piano/kc-modules.txt'
+        groups = build['driver_versions']()
+        self.assertIn('keyboard', groups)
+        self.assertTrue({'camera', 'dp', 'torch', 'video'}.isdisjoint(groups))
+        self.assertIsNone(desktop['video_firmware']())
+        manifest.write_text(manifest.read_text() + '\nSm8750Camera # development only\n')
+        self.assertEqual(set(groups) | {'camera'}, set(build['driver_versions']()))
+        manifest.unlink()
+        with self.assertRaises(FileNotFoundError):
+            build['driver_versions']()
+        with self.assertRaises(FileNotFoundError):
+            desktop['video_firmware']()
+        with self.assertRaises(FileNotFoundError):
+            build['collection_link_version'](False, '0' * 64, groups)
+
+    def test_piano_keyboard_key_and_staged_input_removal(self):
+        repo = cloned_repo(self.root, ['tools', 'boards', 'drivers'])
+        build = runpy.run_path(str(repo / 'tools/build'))
+        inputs, out = self.root / 'inputs', self.root / 'out'
+        src, dst = inputs / 'piano-firmware', out / 'driver-inputs/piano-firmware'
+        src.mkdir(parents=True)
+        original = build['keyboard_version'](inputs)
+        wifi = repo / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h'
+        wifi.write_text(wifi.read_text() + '\n')
+        self.assertEqual(build['keyboard_version'](inputs), original)
+        header = repo / 'drivers/board/piano/keyboard/Wn8030Piano.h'
+        header.write_text(header.read_text() + '\n')
+        changed = build['keyboard_version'](inputs)
+        self.assertNotEqual(changed, original)
+        names = ('MCU_Upgrade.bin', 'fs19xx.fsm', 'novatek_nt36532_piano_fw_boe.bin',
+                 'novatek_nt36532_piano_fw_csot.bin')
+        for name in names:
+            (src / name).write_bytes(name.encode())
+        self.assertNotEqual(build['keyboard_version'](inputs), changed)
+        build['stage_piano_firmware'](out, inputs)
+        for name in names:
+            self.assertEqual((dst / name).read_bytes(), (src / name).read_bytes())
+        (dst / 'unrelated').touch()
+        src.rename(inputs / 'previous')
+        build['stage_piano_firmware'](out, inputs)
+        self.assertEqual(build['keyboard_version'](inputs), changed)
+        self.assertEqual(list(dst.iterdir()), [dst / 'unrelated'])
+
     def test_boot_manager_firmware_and_mailbox_keys_track_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'boot', 'drivers', 'firmware', 'image', 'pins', 'tools'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
@@ -853,7 +998,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         desk_mod = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
         vol_mod = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
         kc_mod = runpy.run_path(str(repo / 'tools/boot-build-kc.py'))
-        mem = self.root / 'erhai-memory.json'
+        mem = self.root / 'piano-memory.json'
         mem.write_text('{"banks": [[2147483648, 4294967296]], "main": [[2147483648, 4294967296]]}\n')
 
         fw0_ram = build_mod['firmware_version'](False, mem)
@@ -877,12 +1022,12 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'boot/darwin/DarwinLoader.inf',
             'boot/darwin/DarwinBundle.c',
             'boot/darwin/DarwinBundle.h',
-            'firmware/erhai/RtPropertiesLib.c',
-            'firmware/erhai/RtPropertiesLib.inf',
+            'firmware/piano/RtPropertiesLib.c',
+            'firmware/piano/RtPropertiesLib.inf',
             'tools/fw-prepare-diagnostic.py',
             'tools/boot-stage-darwin.py',
             'tools/fw-compile-diagnostic.sh',
-            'tools/erhai-memory.py',
+            'tools/piano-memory.py',
             *(p.relative_to(repo).as_posix() for p in sorted((repo / 'firmware/boot-manager').iterdir())
               if p.is_file() and p.suffix in ('.c', '.h', '.inf', '.patch')),
             'firmware/boot-manager/generated/PickerAssets.h',
@@ -921,7 +1066,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # Scoped board.toml: [boot.stage0] sdam_offset invalidates firmware + utilities and feeds ADT /chosen/erhai-boot;
         # unrelated [thermal] invalidates neither.
-        board_file = repo / 'boards/erhai/board.toml'
+        board_file = repo / 'boards/piano/board.toml'
         orig_board = board_file.read_text()
         self.assertNotIn('erhai-boot', orig_board)
         id_out = self.root / 'board-identity.toml'
@@ -930,7 +1075,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         id_cfg = tomllib.loads(id_out.read_text())
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u32'], {'installed-os': 0})
         self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
-                         {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x70})
+                         {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x4b})
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True, mem), fw0_esp)
@@ -939,7 +1084,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram)
         self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
         self.assertNotEqual(util_mod['version'](), u0)
-        board_file.write_text(orig_board.replace('sdam_stage_offset = 0x70', 'sdam_stage_offset = 0x71'))
+        board_file.write_text(orig_board.replace('sdam_stage_offset = 0x4b', 'sdam_stage_offset = 0x71'))
         self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram)
         self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
         self.assertNotEqual(util_mod['version'](), u0)
@@ -997,6 +1142,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         tools_lock = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
         plist = repo / 'image/org.erhai.boot-healthy.plist'
         orig_plist = plist.read_text()
+        # The cache test needs no proprietary firmware.
+        self.enterContext(patch.dict(desk_mod["desktop_recipe"].__globals__, firmware_entries=lambda inputs: (), video_firmware=lambda inputs: None))
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             prof0 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w0')
         self.assertIn('System/Library/LaunchAgents/org.erhai.boot-healthy.plist', prof0.read_text())
@@ -1013,12 +1160,12 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(pk0, pk1)
         plist.write_text(orig_plist)
 
-        # ESP firmware cache hit restores erhai-esp.fd, UniXNU.efi and Ext4Dxe.efi together.
+        # ESP firmware cache hit restores piano-esp.fd, UniXNU.efi and Ext4Dxe.efi together.
         inputs = self.root / 'inputs'
         seed = self.root / 'seed'
         seed.mkdir()
         items = []
-        for name in ('erhai-esp.fd', 'UniXNU.efi', 'Ext4Dxe.efi'):
+        for name in ('piano-esp.fd', 'UniXNU.efi', 'Ext4Dxe.efi'):
             src = seed / name
             src.write_bytes(name.encode())
             items.append((name, src))
@@ -1026,9 +1173,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         fresh_out = self.root / 'fresh-fw'
         with patch('sys.stdout', new=io.StringIO()):
             build_mod['firmware'](fresh_out, inputs, esp=True, memory_map=mem)
-        for name in ('erhai-esp.fd', 'UniXNU.efi', 'Ext4Dxe.efi'):
+        for name in ('piano-esp.fd', 'UniXNU.efi', 'Ext4Dxe.efi'):
             self.assertEqual((fresh_out / name).read_bytes(), name.encode())
-        self.assertEqual((fresh_out / 'erhai-esp.inputs.sha256').read_text(), fw0_esp)
+        self.assertEqual((fresh_out / 'piano-esp.inputs.sha256').read_text(), fw0_esp)
 
     def test_kernel_tools_kdk_keys_and_reset_checkout(self):
         repo = cloned_repo(self.root, ['tools', 'pins', 'kernel'])

@@ -11,7 +11,7 @@ int main()
     assert(gopdisplay::dotsPerInch(100, 254) == 10);
     assert(gopdisplay::dotsPerInch(104, 254) == 10);
     assert(gopdisplay::dotsPerInch(105, 254) == 11);
-    assert(gopdisplay::dotsPerInch(3392, 274) == 314);
-    assert(gopdisplay::dotsPerInch(3392, 0) == 0);
+    assert(gopdisplay::dotsPerInch(3200, 239) == 340);
+    assert(gopdisplay::dotsPerInch(3200, 0) == 0);
     std::puts("Display DPI unit conversion: passed");
 }

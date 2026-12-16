@@ -120,10 +120,10 @@ class PersistComputerName(unittest.TestCase):
             ('setup-conflict-suffix', "erhai's MacBook Pro (3)", 'normal'),
             ('localhost', 'localhost', 'normal'),
         ]
-        want_name = f'OnePlus Pad 2 Pro ({STUB_SUFFIX})'
+        want_name = f'Xiaomi Pad 8 Pro ({STUB_SUFFIX})'
         want_calls = [
             f'set ComputerName={want_name}',
-            f'set LocalHostName=OnePlus-Pad-2-Pro-{STUB_SUFFIX}',
+            f'set LocalHostName=Xiaomi-Pad-8-Pro-{STUB_SUFFIX}',
         ]
         for label, before, mode in cases:
             with self.subTest(label):
@@ -135,8 +135,8 @@ class PersistComputerName(unittest.TestCase):
 
     def test_preserves_user_chosen_names_and_marks_done(self):
         for before in (
-            'OnePlus Pad 2 Pro',
-            'OnePlus Pad 2 Pro (2)',
+            'Xiaomi Pad 8 Pro',
+            'Xiaomi Pad 8 Pro (2)',
             'Studio Tablet',
             "Bob's Machine",
             'Mac Studio Desk',

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Uses the pinned upstream A830PowerFakes.h register/scheduler model.
 #include "A830PowerFakes.h"
-#include "erhai/ErhaiGpuInputs.h"
+#include "Sm8750GpuInputs.h"
 #include "A830Idle.h"
 #include "A830Suspend.h"
 #include "Adreno830OppMax.h"
@@ -270,7 +270,7 @@ static void testOppMaxPublication()
     }
 }
 
-/* The DCVS on erhai's fused bin 2 under a saturating load: the whole table (1100 MHz) with ACD, the fastest level without an ACD value
+/* The DCVS on the Xiaomi bin 2 table under a saturating load: the whole table (1100 MHz) with ACD, the fastest level without an ACD value
  * (342 MHz) without it, said so in ceilingWhy; the sensors decide nothing here (105 C reported, the ceiling unchanged): only the external
  * ceiling, the thermal control's, lowers it. */
 static void testFullTableAndAcd()

@@ -16,7 +16,7 @@ import tomllib
 from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
-BOARD = ROOT / "boards" / os.environ.get("BOARD", "erhai")
+BOARD = ROOT / "boards" / os.environ.get("BOARD", "piano")
 ADT = ROOT / "boot/adt"
 BASE_ARGS = None  # derived from pins/firmware.lock.toml per board
 # The build carries no tablet's identity. XNU derives the hardware UUID (and the Bluetooth address) from
@@ -184,7 +184,7 @@ def main():
         parser.error(f"{BOARD}: expected one .dts file")
     board = tomllib.loads(config_path.read_text())
     board_memory = runpy.run_path(str(ROOT / "tools/fw-prepare-diagnostic.py"))["board_memory"]
-    memory = runpy.run_path(str(ROOT / "tools/erhai-memory.py"))
+    memory = runpy.run_path(str(ROOT / "tools/piano-memory.py"))
     layout = memory['load'](args.memory_map, board_dts[0])
     _, _, dts = board_memory(board, layout, board_dts[0])
     config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD.name]

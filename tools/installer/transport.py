@@ -20,7 +20,7 @@ from xml.parsers.expat import ExpatError
 import zlib
 
 
-RULE = '70-onepluspad-2pro-macos-installer.rules'
+RULE = '70-piano-macos-installer.rules'
 RULE_DIRS = ('/etc/udev/rules.d', '/usr/lib/udev/rules.d', '/lib/udev/rules.d')
 RULE_HELP = (f'  sudo install -m 644 tools/installer/{RULE} /etc/udev/rules.d/\n'
              '  sudo udevadm control --reload')
@@ -114,7 +114,7 @@ def installer_ports(serial=None):
     linux = [p for p in glob.glob('/dev/ttyACM*') if serial is None or usb_serial(Path(p).name) == serial]
     if linux and UDEV.exists():
         # udev makes a node's /dev/serial/by-id link after its rules have set the node's group and mode
-        # (70-onepluspad-2pro-macos-installer.rules); before that the node is root's alone and opening it fails.
+        # (70-piano-macos-installer.rules); before that the node is root's alone and opening it fails.
         done = {os.path.realpath(link) for link in glob.glob('/dev/serial/by-id/*')}
         linux = [p for p in linux if p in done]
     macos = glob.glob('/dev/cu.usbmodem*')
@@ -237,23 +237,28 @@ class Serial:
         self.run('sync; (sleep 1; reboot-bootloader) >/dev/null 2>&1 &')
 
 
+FASTBOOT_TIMEOUT = 120
+
+
 class Fastboot:
     def __init__(self, serial, executable='fastboot'):
         self.base = [executable, '-s', serial]
 
-    def run(self, *args):
+    def run(self, *args, timeout=None):
+        if timeout is None:
+            timeout = 1800 if 'flash' in args else FASTBOOT_TIMEOUT
         command = [*self.base, *map(str, args)]
         print('HOST ' + shlex.join(command), flush=True)
         result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                text=True, timeout=1800 if 'flash' in args else 120)
+                                text=True, timeout=timeout)
         # Print before raising: the bootloader's reason for a refusal is only in this output.
         print(result.stdout.strip(), flush=True)
         result.check_returncode()
         return result.stdout
 
-    def variable(self, name):
+    def variable(self, name, *, timeout=FASTBOOT_TIMEOUT):
         import re
-        out = self.run('getvar', name)
+        out = self.run('getvar', name, timeout=timeout)
         match = re.search(r'(?:^|\s)' + re.escape(name) + r':\s*(\S+)', out)
         if not match:
             raise RuntimeError('Missing fastboot variable ' + name)

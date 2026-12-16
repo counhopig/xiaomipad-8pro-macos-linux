@@ -7,13 +7,10 @@ import shutil
 import sys
 
 root, diag, secpart = map(Path, sys.argv[1:])
-BOARD = os.environ.get("BOARD") or "erhai"
+BOARD = os.environ.get("BOARD") or "piano"
 if BOARD == "piano":
     board = root / "Platforms/Xiaomi/pianoPkg"
     DSC, FDF = "piano.dsc", "piano.fdf"
-elif BOARD == "erhai":
-    board = root / "Platforms/OnePlus/erhaiPkg"
-    DSC, FDF = "erhai.dsc", "erhai.fdf"
 else:
     raise SystemExit(f"Unsupported board {BOARD!r} for the UEFI profile")
 PKG = f"{BOARD}Pkg"

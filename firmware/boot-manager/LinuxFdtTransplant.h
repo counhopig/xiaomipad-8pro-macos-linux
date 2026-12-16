@@ -6,7 +6,7 @@
  *     read by Linux drivers/virt/gunyah/rsc_mgr.c), stripping phandle and
  *     linux,phandle so vendor phandles cannot collide with the Linux DTB;
  *   - /ddr-regions and /memory (read from /sys/firmware/fdt by
- *     tools/erhai-memory.py), optional when absent in the source FDT.
+ *     tools/piano-memory.py), optional when absent in the source FDT.
  */
 #pragma once
 

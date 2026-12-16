@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
  * Pure hardware-key decode and debounce state machine for UEFI menu navigation.
- * Hardware reference: Linux sm8750-erhai.dts (pmk8550_pon KPDPWR + RESIN, pm8550_gpios
+ * Hardware reference: Linux sm8750-xiaomi-piano.dts (pmk8550_pon KPDPWR + RESIN, pm8550_gpios
  * GPIO6), drivers/input/misc/pm8941-pwrkey.c and drivers/pinctrl/qcom/pinctrl-spmi-gpio.c.
  */
 #ifndef ERHAI_BUTTONS_LOGIC_H
@@ -35,7 +35,7 @@ enum erhai_btn_event {
     ERHAI_BTN_EVENT_ESC   = 4
 };
 
-/* Board bit masks populated from boards/erhai/board.toml [input]. */
+/* Board bit masks populated from boards/piano/board.toml [input]. */
 struct erhai_btn_board {
     btn_u8 pon_power_bit;
     btn_u8 pon_vol_up_bit;
@@ -63,7 +63,7 @@ struct erhai_btn_state {
 
 /*
  * Decode PON INT_RT_STS (active-high) and PMIC GPIO INT_RT_STS (active-low,
- * GPIO_ACTIVE_LOW in sm8750-erhai.dts) into ERHAI_BTN_* bits.
+ * GPIO_ACTIVE_LOW in sm8750-xiaomi-piano.dts) into ERHAI_BTN_* bits.
  */
 static inline btn_u8 erhai_buttons_decode(
     btn_u8 pon_rt_sts,

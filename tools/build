@@ -18,13 +18,14 @@ import tarfile
 import tempfile
 import tomllib
 import urllib.request
+import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
 PIN = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
 
 
 def board_name():
-    return os.environ.get('BOARD') or 'erhai'
+    return os.environ.get('BOARD') or 'piano'
 
 
 def board_dir():
@@ -72,6 +73,18 @@ def stage_file(pin, inputs, destination):
     source = inputs / pin['filename']
     if source.is_file():
         shutil.copyfile(source, destination)
+    elif 'archive' in pin:
+        # The piano release publishes the maintenance boot image inside a ZIP.
+        # Verify the archive through the same cache path and extract only the pinned member.
+        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
+            archive = Path(tmp) / pin['archive']['filename']
+            stage_file(pin['archive'], inputs, archive)
+            try:
+                with zipfile.ZipFile(archive) as package, package.open(pin['member']) as image:
+                    with destination.open('wb') as output:
+                        shutil.copyfileobj(image, output)
+            except (zipfile.BadZipFile, KeyError) as error:
+                sys.exit(f'Cannot extract {pin["member"]} from {archive.name}: {error}')
     else:
         try:
             with urllib.request.urlopen(pin['url'], timeout=60) as stream, destination.open('wb') as output:
@@ -96,7 +109,7 @@ def boot_board():
 def linux_release(inputs, directory):
     """The released Linux Image and DTB, with the OS version and load addresses of its boot header, from the
     pinned Ubuntu setup boot image (tools/boot-hook.py read_v2_boot)."""
-    pin = PIN.get(f'linux_boot_{board_name()}', PIN['linux_boot'])
+    pin = PIN['linux_boot_piano']
     path = directory / pin['filename']
     stage_file(pin, inputs, path)
     parts = runpy.run_path(str(REPO / 'tools/boot-hook.py'))['read_v2_boot'](path.read_bytes())
@@ -172,7 +185,7 @@ def in_container(output, inputs, image, script, *args, extra_env=()):
     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
         '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs,
         '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *compile_cache_args(inputs), '-w', '/build/builder',
-        '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "erhai")}', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'SOURCE_DATE_EPOCH=1794009600',
+        '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'SOURCE_DATE_EPOCH=1794009600',
         '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', *env_args, image, 'python3', str(Path('/project/tools/build-support') / script), *args)
 
 
@@ -339,35 +352,31 @@ def usb_version():
 
 
 def board_driver(subdir):
-    candidate = REPO / 'drivers/board' / board_name() / subdir
-    return candidate if candidate.is_dir() else REPO / 'drivers/board/erhai' / subdir
+    return REPO / 'drivers/board' / board_name() / subdir
 
 
 def stage_piano_firmware(output, inputs):
-    if board_name() != 'piano':
-        return
     src = inputs / 'piano-firmware'
-    if not src.is_dir():
-        return
     dst = output / 'driver-inputs/piano-firmware'
     dst.mkdir(parents=True, exist_ok=True)
-    for item in sorted(src.iterdir()):
+    # Only manage the four board inputs copied by this build. Reused outputs may
+    # still contain files that are absent from the current driver cache key.
+    for name in ('MCU_Upgrade.bin', 'fs19xx.fsm', 'novatek_nt36532_piano_fw_boe.bin',
+                 'novatek_nt36532_piano_fw_csot.bin'):
+        item, target = src / name, dst / name
         if not item.is_file():
+            target.unlink(missing_ok=True)
             continue
-        target = dst / item.name
         data = item.read_bytes()
         if not target.is_file() or target.read_bytes() != data:
             target.write_bytes(data)
 
 
 def keyboard_version(inputs=None):
-    cfg = load_board()
-    board = dict(cfg['keyboard'], hall_gpio=cfg['sleep']['hall_gpio'], hall_active_low=cfg['sleep']['hall_active_low'])
-    state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('keyboard'))
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('keyboard'))
     directory = board_driver('keyboard')
     files = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.json'))
-    for path in [REPO / 'pins/keyboard.lock.toml', REPO / 'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h', *files]:
+    for path in [REPO / 'pins/keyboard.lock.toml', *files]:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     if board_name() == 'piano' and inputs is not None:
         fw = Path(inputs) / 'piano-firmware/MCU_Upgrade.bin'
@@ -519,8 +528,6 @@ def extra_version(name):
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
         files += [REPO / 'drivers/soc/power/Sm8750Power/SpmiObserver.h',
                   REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
-    else:
-        pass
     for root in (REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu'):
         files += sorted(p for p in root.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.h', '.py', '.json', '.tbl'))
     for path in files:
@@ -528,27 +535,53 @@ def extra_version(name):
     return state.hexdigest()
 
 
+DRIVER_MODULES = {
+    'gpu': ['Sm8750Gpu'],
+    'usb': ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'],
+    'backlight': ['ErhaiBacklight', 'Sm8750Dpu', 'NativeGopDisplay'],
+    'touch': ['ErhaiTouch'],
+    'input': ['ErhaiButtons'],
+    'thermal': ['Sm8750Thermal'],
+    'policy': ['Sm8750Policy'],
+    'video': ['Sm8750Video'],
+    'sensors': ['Sm8750Sensors'],
+    'bluetooth': ['Sm8750Bluetooth'],
+    'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'],
+    'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
+    'power': ['ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger'],
+    'keyboard': ['ErhaiKeyboard'],
+    'torch': ['Sm8750Torch'],
+    'dp': ['Sm8750Dp'],
+    'camera': ['Sm8750Camera'],
+}
+
+
 def driver_versions(inputs=None):
-    return {
-        'storage': storage_version(),
-        'gpu': gpu_version(),
-        'usb': usb_version(),
-        'backlight': backlight_version(),
-        'touch': touch_version(inputs),
-        'input': input_version(),
-        'thermal': thermal_version(),
-        'policy': policy_version(),
-        'video': video_version(),
-        'sensors': sensors_version(),
-        'bluetooth': bluetooth_version(),
-        'wifi': wifi_tools()['kext_version'](),
-        'audio': audio_tools()['version'](inputs),
-        'power': power_version(),
-        'keyboard': keyboard_version(inputs),
-        'torch': extra_version('torch'),
-        'dp': extra_version('dp'),
-        'camera': extra_version('camera'),
+    modules = set(runpy.run_path(str(REPO / 'tools/build-support/collection.py'))['MODULES'])
+    keys = {
+        'gpu': gpu_version,
+        'usb': usb_version,
+        'backlight': backlight_version,
+        'touch': lambda: touch_version(inputs),
+        'input': input_version,
+        'thermal': thermal_version,
+        'policy': policy_version,
+        'video': video_version,
+        'sensors': sensors_version,
+        'bluetooth': bluetooth_version,
+        'wifi': lambda: wifi_tools()['kext_version'](),
+        'audio': lambda: audio_tools()['version'](inputs),
+        'power': power_version,
+        'keyboard': lambda: keyboard_version(inputs),
+        'torch': lambda: extra_version('torch'),
+        'dp': lambda: extra_version('dp'),
+        'camera': lambda: extra_version('camera'),
     }
+    versions = {'storage': storage_version()}
+    for group, names in DRIVER_MODULES.items():
+        if not modules.isdisjoint(names):
+            versions[group] = keys[group]()
+    return versions
 
 
 def _driver_artifacts(output, group, persistent=False):
@@ -565,25 +598,7 @@ def _driver_artifacts(output, group, persistent=False):
             items += [('native-kexts/NativeUfs', objects / 'NativeUfs'),
                       ('native-kexts/NativeUfs.json', objects / 'NativeUfs.json')]
         return items
-    modules = {
-        'gpu': ['Sm8750Gpu'],
-        'usb': ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'],
-        'backlight': ['ErhaiBacklight', 'Sm8750Dpu', 'NativeGopDisplay'],
-        'touch': ['ErhaiTouch'],
-        'input': ['ErhaiButtons'],
-        'thermal': ['Sm8750Thermal'],
-        'policy': ['Sm8750Policy'],
-        'video': ['Sm8750Video'],
-        'sensors': ['Sm8750Sensors'],
-        'bluetooth': ['Sm8750Bluetooth'],
-        'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'],
-        'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
-        'power': ['ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger'],
-        'keyboard': ['ErhaiKeyboard'],
-        'torch': ['Sm8750Torch'],
-        'dp': ['Sm8750Dp'],
-        'camera': ['Sm8750Camera'],
-    }[group]
+    modules = DRIVER_MODULES[group]
     items = []
     for n in modules:
         items.append((n, objects / n))
@@ -617,17 +632,12 @@ def _driver_cache_category(group, persistent=False):
     return 'drivers/' + group
 
 
-DRIVER_GROUPS = ('storage', 'gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',
-                 'video', 'sensors', 'bluetooth', 'wifi', 'audio', 'power', 'keyboard', 'torch', 'dp', 'camera')
-
-
-def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
+def ensure_driver_groups(output, inputs, versions, persistent=False):
     pc = product_cache_tools()
     cache_root = pc['resolve'](inputs)
     image = PIN['container']['image']
     missing = []
-    for group in groups:
-        ver = versions[group]
+    for group, ver in versions.items():
         items = _driver_artifacts(output, group, persistent)
         stamp = _driver_stamp(output, group, persistent)
         if stamp.is_file() and stamp.read_text() == ver and _artifacts_present(items):
@@ -657,10 +667,12 @@ def ensure_driver_groups(output, inputs, groups, versions, persistent=False):
         in_container(output, inputs, image, 'wifi-kexts.py')
     if 'keyboard' in missing:
         kbd_compile = '/project/' + board_driver('keyboard').relative_to(REPO).as_posix() + '/compile.py'
-        in_container(output, inputs, image, kbd_compile)
+        keyboard_env = ('PIANO_KEYBOARD_FW=/build/driver-inputs/piano-firmware/MCU_Upgrade.bin'
+                        if (inputs / 'piano-firmware/MCU_Upgrade.bin').is_file() else 'PIANO_KEYBOARD_NO_FIRMWARE=1')
+        in_container(output, inputs, image, kbd_compile, extra_env=(keyboard_env,))
     if 'audio' in missing:
         audio_env = ()
-        if board_name() == 'piano' and (output / 'driver-inputs/piano-firmware/fs19xx.fsm').is_file():
+        if (inputs / 'piano-firmware/fs19xx.fsm').is_file():
             audio_env = ('FS19XX_PRESET_PATH=/build/driver-inputs/piano-firmware/fs19xx.fsm',)
         in_container(output, inputs, image, '/project/drivers/soc/audio/compile.py', extra_env=audio_env)
         in_container(output, inputs, image, '/project/drivers/soc/audio-output/compile.py')
@@ -699,7 +711,7 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
         REPO / 'VERSION',
         REPO / 'tools/project_identity.py',
         *sorted((REPO / 'drivers').rglob('*.json')),
-        *[p for p in [REPO / 'boards' / board_name() / 'kc-modules.txt'] if p.is_file()],
+        board_file('kc-modules.txt'),
     ]
     for f in files:
         state.update(f.relative_to(REPO).as_posix().encode() + b'\0' + f.read_bytes() + b'\0')
@@ -726,7 +738,7 @@ def collection(output, inputs, persistent):
         link_stamp.write_text(link_ver)
         return
 
-    ensure_driver_groups(output, inputs, DRIVER_GROUPS, versions, persistent)
+    ensure_driver_groups(output, inputs, versions, persistent)
 
     ensure_collection_env(output, inputs)
     in_container(output, inputs, image, 'collection.py', *mode)
@@ -1094,7 +1106,7 @@ def firmware_version(esp, memory_map, board_config=None):
     files = ['pins/firmware.lock.toml', f'firmware/vendor/{board}/SecParti.cfg', board_dts().relative_to(REPO).as_posix(),
              'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
-             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/erhai-memory.py']
+             'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/piano-memory.py']
     files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware' / board).iterdir()
                     if p.is_file() and p.suffix in ('.c', '.h', '.inc', '.inf', '.patch'))
     files += ['boot/darwin/' + name for name in ('Handoff.h', 'MemoryHandoff.inc', 'DarwinLoader.c', 'DarwinLoader.inf',
@@ -1191,7 +1203,7 @@ def build_firmware(output, inputs, src, esp, board_config, memory_map):
     jobs = build_jobs()
     run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
-        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "erhai")}', '-e', f'JOBS={jobs}', image,
+        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}', '-e', f'JOBS={jobs}', image,
         'bash', '/project/tools/fw-compile-diagnostic.sh')
     with tempfile.TemporaryDirectory(dir=output) as publication:
         for path, built in products:
@@ -1413,7 +1425,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
             '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build:ro',
             '-v', f'{stage}:/boot-output',
-            '-v', f'{REPO}:/project:ro', *mounts, '-w', '/build', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "erhai")}',
+            '-v', f'{REPO}:/project:ro', *mounts, '-w', '/build', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
             '-e', 'PATH=/build/boot-inputs/tools/usr/bin:/usr/lib/llvm-21/bin:/usr/bin:/bin',
             '-e', 'LD_LIBRARY_PATH=/build/boot-inputs/tools/usr/lib/x86_64-linux-gnu', '-e', f'PROJECT_REVISION={revision}',
             '-e', 'PYTHONDONTWRITEBYTECODE=1', PIN['container']['image'], *command)
@@ -1524,7 +1536,7 @@ def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
     docker = ['docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
               '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
               '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro',
-              *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "erhai")}', '-e', 'TMPDIR=/build/graphics-tmp',
+              *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}', '-e', 'TMPDIR=/build/graphics-tmp',
               '-e', 'MACOS_SDK=/build/' + str(sdk.relative_to(output)), '-e', 'PYTHONDONTWRITEBYTECODE=1',
               '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
               '-e', f'TU_BUILTIN_IMAGE_ID={image}']
@@ -1797,7 +1809,7 @@ def bundle(output, inputs, layout, memory_map, serial=None, recipe=None, esp_fil
         (work / 'bundle').rename(final)
         shutil.rmtree(work)
     print(f'Bundle: {final}')
-    print('Preview the installation (read-only), then add --erase-android to install:')
+    print('Preview the layout in the RAM installer. Large system disk transfers are disabled on piano:')
     print('  ' + shlex.join(['python3', 'tools/install', '--serial', serial or 'SERIAL', '--bundle', str(final),
                              '--layout', layout, '--work', '/path/to/private-install']))
 
@@ -1837,9 +1849,9 @@ def main():
                         help='Android userdata allocation in GiB (default: board minimum)')
     parser.add_argument('--linux-gib', type=int,
                         help='total Linux (linux_rootfs + linux_data) allocation in GiB (default: 50/50 split)')
-    parser.add_argument('--board', default=os.environ.get('BOARD') or 'erhai',
-                        help='board directory under boards/ (default: $BOARD or erhai)')
-    parser.add_argument('--memory-map', type=Path, help='target ABL/DDR map from tools/erhai-memory.py')
+    parser.add_argument('--board', default=os.environ.get('BOARD') or 'piano',
+                        help='board directory under boards/ (default: $BOARD or piano)')
+    parser.add_argument('--memory-map', type=Path, help='target ABL/DDR map from tools/piano-memory.py')
     parser.add_argument('--serial', help='bundle: read a missing memory map from this tablet in bootloader fastboot')
     parser.add_argument('--esp-files', type=Path, help='bundle: extra shared ESP file tree')
     parser.add_argument('--dry-run', action='store_true', help='bundle: print the steps without running them')
@@ -1894,7 +1906,7 @@ def main():
     inputs = args.inputs.resolve()
     memory_map = args.memory_map or inputs / f'{args.board}-memory.json'
     if args.target in ('desktop','boot','firmware') and not memory_map.is_file():
-        parser.error(f'Collect /sys/firmware/fdt on the target and run tools/erhai-memory.py --board {args.board} --fdt TARGET.dtb --output {memory_map}')
+        parser.error(f'Collect /sys/firmware/fdt on the target and run tools/piano-memory.py --board {args.board} --fdt TARGET.dtb --output {memory_map}')
     try:
         _dispatch(args, output, inputs, mode, data_size, memory_map)
     finally:
@@ -1915,8 +1927,7 @@ def _dispatch(args, output, inputs, mode, data_size, memory_map):
         update_kernel(output, inputs)
         return
     if args.target in ('torch', 'dp', 'camera'):
-        ensure_driver_groups(output, inputs, ('torch', 'dp', 'camera'),
-                             {name: extra_version(name) for name in ('torch', 'dp', 'camera')})
+        ensure_driver_groups(output, inputs, {args.target: extra_version(args.target)})
         return
     if args.target in ('utilities', 'desktop'):
         output.mkdir(parents=True, exist_ok=True)

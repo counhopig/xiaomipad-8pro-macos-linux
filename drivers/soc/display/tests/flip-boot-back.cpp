@@ -12,9 +12,9 @@ static unsigned failures;
 
 static void testUnfinishedBootBackDecision()
 {
-    const Rect whole = panelRect(3392, 2400);
+    const Rect whole = panelRect(3200, 2136);
     const BaseGeometry nativeGeom{whole, whole};
-    const BaseGeometry scaledGeom{panelRect(3876, 2742), whole};
+    const BaseGeometry scaledGeom{panelRect(3658, 2442), whole};
     int surfaceA = 0;
 
     // 1. Pure flip mode hitting Verdict::Unfinished on a swap must preserve the last flipped surface before boot-back.
@@ -38,12 +38,12 @@ static void testUnfinishedBootBackDecision()
     CHECK(fb.job.geometry.source == nativeGeom.source && fb.job.geometry.destination == nativeGeom.destination);
 
     // Padded backing on a native 200% surface keeps identity geometry (no unintended rescale).
-    CHECK(gopscale::identity(fb.job.geometry, 3424, 2416, 3392, 2400));
+    CHECK(gopscale::identity(fb.job.geometry, 3232, 2152, 3200, 2136));
 
     // Scaled HiDPI surface preserves its exact source/destination scaling geometry.
     const UnfinishedBootBack scaledFb = unfinishedBootBack(flippedPanel, false, &surfaceA, scaledGeom, whole);
     CHECK(scaledFb.bootBack && scaledFb.preserve);
-    CHECK(!gopscale::identity(scaledFb.job.geometry, 3876, 2742, 3392, 2400));
+    CHECK(!gopscale::identity(scaledFb.job.geometry, 3658, 2442, 3200, 2136));
     CHECK(scaledFb.job.geometry.source == scaledGeom.source);
     CHECK(scaledFb.job.geometry.destination == scaledGeom.destination);
 
@@ -141,7 +141,7 @@ static void testFlipSurfaceLifecycleAndMultiTimeout()
         }
     };
 
-    const Rect whole = panelRect(3392, 2400);
+    const Rect whole = panelRect(3200, 2136);
     const BaseGeometry nativeGeom{whole, whole};
     PanelState panel;
     MockSurface *flippedSurface = nullptr;

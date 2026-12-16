@@ -21,7 +21,7 @@
 #include "Sm8750Spmi.h"
 #include "../../../soc/wifi/Sm8750Wifi/SpmiObserver.h"
 #include "../../../soc/power/Sm8750Power/SpmiObserver.h"
-#include "../../../board/erhai/input/ErhaiButtons/SpmiObserver.h"
+#include "../../../board/piano/input/ErhaiButtons/SpmiObserver.h"
 #include "../../../soc/thermal/PmicAdc.h"
 #include "../../../soc/torch/TorchCore.h"
 

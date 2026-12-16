@@ -69,13 +69,13 @@ int main()
     flipper.programmedValid = true;
 
     // Default 200% native geometry: zero QSEED register writes (identical to main).
-    flip::Target native{0x10000000, 13568, true, 0, 0, kPanelWidth, kPanelHeight};
+    flip::Target native{0x10000000, 12800, true, 0, 0, kPanelWidth, kPanelHeight};
     flipper.program(native);
     CHECK(hw.scaleWrites() == 0);
     hw.writes.clear();
 
-    // Switch to 175% (3876x2742): programs QSEED once across all 4 pipes.
-    flip::Target frame{0x10000000, 15552, true, 0, 0, 3876, 2742};
+    // Switch to 175% (3658x2442): programs QSEED once across all 4 pipes.
+    flip::Target frame{0x10000000, 14656, true, 0, 0, 3658, 2442};
     flipper.program(frame);
     CHECK(hw.scaleWrites() == 4 * scale::kCount);
     hw.writes.clear();
@@ -86,9 +86,9 @@ int main()
     CHECK(hw.scaleWrites() == 0);
     hw.writes.clear();
 
-    // Switch to 250% (2714x1920): programs QSEED again.
-    frame.sourceWidth = 2714;
-    frame.sourceHeight = 1920;
+    // Switch to 250% (2560x1708): programs QSEED again.
+    frame.sourceWidth = 2560;
+    frame.sourceHeight = 1708;
     flipper.program(frame);
     CHECK(hw.scaleWrites() == 4 * scale::kCount);
     hw.writes.clear();

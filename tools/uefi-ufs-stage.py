@@ -28,11 +28,9 @@ REDFISH_DEC = """\
 
 
 def stage(tree, esp_name, linux_rootfs_name, board_name=None):
-    board_name = board_name or os.environ.get("BOARD", "erhai")
+    board_name = board_name or os.environ.get("BOARD", "piano")
     if board_name == "piano":
         board = tree / "Platforms/Xiaomi/pianoPkg"
-    elif board_name == "erhai":
-        board = tree / "Platforms/OnePlus/erhaiPkg"
     else:
         raise ValueError(f"Unsupported board {board_name!r} for uefi-ufs-stage")
     pkg = f"{board_name}Pkg"

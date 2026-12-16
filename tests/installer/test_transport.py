@@ -179,6 +179,12 @@ class TransportTest(unittest.TestCase):
             sleep.assert_called_once_with(1)
             open_port.assert_called_once_with(ram, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
 
+    def test_getvar_timeout_reaches_subprocess(self):
+        with unittest.mock.patch.object(transport.subprocess, 'run') as run:
+            run.return_value.stdout = 'current-slot: a'
+            self.assertEqual(Fastboot('FIXTURE').variable('current-slot', timeout=0.25), 'a')
+            self.assertEqual(run.call_args.kwargs['timeout'], 0.25)
+
     def test_fastboot_executable_records_exact_argv(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

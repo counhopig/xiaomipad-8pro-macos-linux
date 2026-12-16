@@ -14,8 +14,6 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parents[2]
 AUDIO = PROJECT / 'drivers/soc/audio'
 ADSP = PROJECT / 'drivers/soc/adsp'
-CAPTURE = PROJECT / 'drivers/soc/audio-input'
-LOCK = PROJECT / 'pins/audio.lock.toml'
 KERNEL_BUILD_KEYS = ('builder', 'container', 'cltools', 'kdk', 'sdk', 'mac_sdk',
                      'display_reference', 'desktop_collection', 'mac17j_segments')
 DRIVER_GROUP_FUNCTIONS = {
@@ -135,14 +133,15 @@ def compiler_inputs(group=None):
 
 
 def version(inputs=None):
-    board_name = os.environ.get('BOARD', 'erhai')
+    board_name = os.environ.get('BOARD', 'piano')
     board = tomllib.loads(((PROJECT / 'boards' / board_name / 'board.toml')).read_text())
-    digest = hashlib.sha256(repr((board['audio'], board['adsp'])).encode())
+    product = board['adt']['product']['string']['product-name']
+    digest = hashlib.sha256(repr((board['audio'], board['adsp'], product)).encode())
     digest.update(compiler_inputs('audio'))
-    files = [LOCK, Path(__file__), PROJECT/'firmware/vendor/erhai/audio/aw88261_acf.bin',
+    files = [Path(__file__), PROJECT/'drivers/soc/audio-input/CaptureHardware.h',
              PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h']
     power = PROJECT/'drivers/soc/power'
-    for folder in (AUDIO, ADSP, CAPTURE, PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
+    for folder in (AUDIO, ADSP, PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
         files.extend(sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
     board_audio = PROJECT / 'drivers/board' / board_name / 'audio'
     if board_audio.is_dir():

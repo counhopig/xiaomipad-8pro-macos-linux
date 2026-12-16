@@ -73,7 +73,7 @@ def main() -> None:
     work = Path('/build/audio')
     work.mkdir(exist_ok=True)
     here = Path(__file__).resolve().parent
-    board_toml = repo / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml'
+    board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
     write_board_header(board_toml, work / 'ErhaiPowerBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
     drivers['compile_driver'](

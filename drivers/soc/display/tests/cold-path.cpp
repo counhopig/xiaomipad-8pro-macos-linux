@@ -5,9 +5,8 @@
 // branches switch, VBIF acknowledges its halt, the command FIFO decodes each DCS packet; an MMCX collapse resets every word. The
 // MDP and AHB sources switch, and their branches run, only with the DISPCC PLL they select running; stopping a PLL a source still
 // selects is a violation.
-// The boot words are the tablet's (the PHY, PLL and DSI words of a boot readout, the MDP source's CFG) where they matter, a pattern
-// elsewhere. The tablet's MDP source is on PLL0; its AHB source's parent was never read, so both XO (PLL1 unused and off) and PLL1
-// are run.
+// The model combines piano's CSOT 120 Hz timing with synthetic register contents for the restoration tests.
+// Both possible AHB sources (XO and PLL1) are exercised.
 #include "DpuCold.h"
 
 #include <algorithm>
@@ -175,13 +174,17 @@ struct Model {
       b.push_back(uint8_t(w0));
       if (type == 0x15) b.push_back(uint8_t(w0 >> 8));
       if (w0 & 0x40000000u) violations.push_back("a short write marked long");
-    } else if (type == 0x39 && (w0 & 0x40000000u)) {
+    } else if ((type == 0x39 || type == 0x0a) && (w0 & 0x40000000u)) {
       const unsigned wc = w0 & 0xffffu;
+      if ((type == 0x0a) != (wc == 128) || 1 + (wc + 3) / 4 > words.size()) {
+        violations.push_back("invalid DSC PPS or truncated long packet");
+        return;
+      }
       for (unsigned i = 0; i < wc; ++i) b.push_back(1 + i / 4 < words.size() ? uint8_t(words[1 + i / 4] >> (8 * (i % 4))) : 0);
       if (get(d + slices::kDsiDmaLength) != 4 + 4 * ((wc + 3) / 4)) violations.push_back("a long write's DMA length");
     } else {
       char what[64];
-      std::snprintf(what, sizeof what, "a packet of data type %#x", type);   // a PPS (0x0a) or compression mode (0x07) among them
+      std::snprintf(what, sizeof what, "a packet of data type %#x", type);
       violations.push_back(what);
       return;
     }
@@ -283,7 +286,7 @@ struct Boot {
   }
 };
 
-// The boot readout's PHY words (both PHYs; the slave differs in CLK_CFG1, PLL_CNTRL and PHY_STATUS) and the master PLL's.
+// The model's PHY words (both PHYs; the slave differs in CLK_CFG1, PLL_CNTRL and PHY_STATUS) and the master PLL's.
 static const std::map<uint32_t, uint32_t> kPhy0 = {
     {0x010, 0x31}, {0x014, 0x31}, {0x018, 0x00}, {0x01c, 0x01}, {0x020, 0x56}, {0x024, 0x7f}, {0x028, 0x00}, {0x02c, 0x00},
     {0x030, 0x04}, {0x034, 0x21}, {0x038, 0x84}, {0x03c, 0x01}, {0x040, 0xb8}, {0x0a0, 0x1f}, {0x0a4, 0x00}, {0x0a8, 0x00},
@@ -302,7 +305,7 @@ static const uint32_t kLane[5][7] = {{0, 0, 0x0a, 0, 0, 3, 0x40}, {0, 0, 0x0a, 0
                                      {0, 0, 0x0a, 0, 0, 0, 0x46}, {0, 0, 0x8a, 0, 0, 0, 0x41}};
 constexpr uint32_t kCtrlVideo = 0x1f7;
 
-constexpr uint32_t kMdpCfg = 0x00100105;                    // the boot readout's: PLL0, divider 3
+constexpr uint32_t kMdpCfg = 0x00100105;                    // PLL0, divider 3
 constexpr uint32_t kAhbOnXo = 0x00000000, kAhbOnPll1 = 0x41f;   // XO; PLL1 main / 16 (dispcc-sm8750's 37.5 MHz)
 
 static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
@@ -356,16 +359,19 @@ static Boot boot(Model &m, uint32_t ahbCfg = kAhbOnXo)
   b.set(m, ctl0 + kCtlMerge3dActive, 0);
   b.set(m, kMdp + kTopIntrEn, 0);
   b.set(m, kMdp + kTopIntr2En, 0);
-  // The DSI hosts (the boot readout's words where it has them) and PHYs.
+  // The DSI hosts and PHYs with the 120 Hz geometry from cold-link.cpp.
   for (unsigned l = 0; l < 2; ++l) {
     for (unsigned k = 0; k < kDsiWordCount; ++k) b.set(m, kDsi[l] + kDsiWords[k], pattern(kDsi[l] + kDsiWords[k]) & 0xffffu);
     b.set(m, kDsi[l] + kDsiCtrl, kCtrlVideo);
     b.set(m, kDsi[l] + kDsiVidCfg0, 0x22009130);
-    b.set(m, kDsi[l] + kDsiActiveH, 0x02960060);
-    b.set(m, kDsi[l] + kDsiTotal, 0x0a6102c7);
+    b.set(m, kDsi[l] + kDsiActiveH, 0x01cb0020);
+    b.set(m, kDsi[l] + kDsiActiveV, 0x08c2006a);
+    b.set(m, kDsi[l] + kDsiActiveHsync, 0x00100000);
+    b.set(m, kDsi[l] + kDsiVsyncVpos, 0x00020000);
+    b.set(m, kDsi[l] + kDsiTotal, 0x0905023f);
     b.set(m, kDsi[l] + kDsiClkCtrl, 0x23f);
     b.words.erase(kDsi[l] + kDsiIntrCtrl);   // its masks are checked apart: the even bits are status
-    b.set(m, kDsi[l] + kDsiVidCompress, 0x06a00b11);
+    b.set(m, kDsi[l] + kDsiVidCompress, 0x06400b11);
     b.set(m, kDsi[l] + slices::kDsiTrigCtrl, 0x4);
     for (const BootWord &w : kBootWords) b.set(m, kDsi[l] + w.off, w.boot);
     m.reg[kDsi[l] + kDmaCmdOffset] = kDmaCmdOffsetBoot;
@@ -415,8 +421,11 @@ static std::vector<Bytes> expectedOn()
   std::vector<Bytes> v;
   const uint8_t *b = kPanelOn;
   for (unsigned c = 0; c < kPanelOnCount; ++c, b += 1 + b[0]) v.push_back(Bytes(b + 1, b + 1 + b[0]));
+  v.push_back({0xb3, 0x40});   // CSOT at 120 Hz sends B3 before B2
+  v.push_back({0xb2, 0x91});
   v.push_back({panel::kDcsSleepOut});
   v.push_back({panel::kDcsDisplayOn});
+  v.emplace_back(kPanelPps, kPanelPps + 128);
   return v;
 }
 
@@ -480,19 +489,21 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
   for (auto &d : m.dcs) d.clear();
   const size_t first = m.events.size();
   const Report on = powerOn(m, s, depth);
-  CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 2 && !on.dcsFailed);
+  CHECK(on.ok && !on.refused && on.dcsSent == kPanelOnCount + 5 && !on.dcsFailed);
   interruptsOn(m, s);
   for (unsigned l = 0; l < 2; ++l) CHECK(m.dcs[l] == expectedOn());
   CHECK(m.vddioOn && m.get(kDsi[0] + kDsiCtrl) == kCtrlVideo && m.get(kDsi[1] + kDsiCtrl) == kCtrlVideo);
   CHECK(differences(m, b, true) == 0);
   CHECK(!(m.get(kDsi[0] + kDsiIntrCtrl) & kDsiIntrMasks) && !(m.get(kDsi[1] + kDsiIntrCtrl) & kDsiIntrMasks));
-  // csot_xn242_power_on and _reset: vddio, 2 ms, VSP, 8 ms, VSN, 10 ms, reset high 10 ms, low 5 ms, high 10 ms, then commands.
+  // panel-novatek-nt36532.c: VDDIO, VSP, VSN and four physical reset levels.
   const std::vector<Model::Event> up(m.events.begin() + long(first), m.events.end());
-  CHECK(up.size() == 6 && up[0].what == -1 && up[1].what == int(kPanelVspGpio) && up[2].what == int(kPanelVsnGpio));
-  if (up.size() == 6) {
-    CHECK(up[1].us - up[0].us >= 2000 && up[2].us - up[1].us >= 8000 && up[3].us - up[2].us >= 10000);
-    CHECK(up[3].what == int(kPanelResetGpio) && up[3].on && !up[4].on && up[5].on && up[4].us - up[3].us >= 10000 &&
-          up[5].us - up[4].us >= 5000);
+  CHECK(up.size() == 7 && up[0].what == -1 && up[1].what == int(kPanelVspGpio) && up[2].what == int(kPanelVsnGpio));
+  if (up.size() == 7) {
+    CHECK(up[0].on && up[1].on && up[2].on);
+    CHECK(up[1].us - up[0].us >= 2000 && up[2].us - up[1].us >= 2000 && up[3].us - up[2].us >= 2000);
+    for (unsigned i = 3; i <= 6; ++i) CHECK(up[i].what == int(kPanelResetGpio));
+    CHECK(!up[3].on && up[4].on && !up[5].on && up[6].on);
+    CHECK(up[4].us - up[3].us >= 10000 && up[5].us - up[4].us >= 3000 && up[6].us - up[5].us >= 3000);
   }
   // The rebuilt hosts: the power-on's TEST_PATTERN_GEN_CTRL and the boot chain's words it changed reported, every configuration
   // word back as the boot chain left it (the command engine's as the tablet's boot chain sets them), DMA_CMD_OFFSET left alone.
@@ -596,7 +607,9 @@ static void dcsFailsUndo()
   for (unsigned g : kPins) CHECK(m.get(pinIo(g)) & kPinOut);
   m.failDcs = false;
   const Report undo = powerOn(m, s, off.reached);
-  CHECK(undo.ok && m.dcs[0] == std::vector<Bytes>({{panel::kDcsSleepOut}, {panel::kDcsDisplayOn}}));
+  CHECK(undo.ok);
+  const std::vector<Bytes> resumed{{panel::kDcsSleepOut}, {panel::kDcsDisplayOn}, Bytes(kPanelPps, kPanelPps + 128)};
+  CHECK(m.dcs[0] == resumed && m.dcs[1] == resumed);
   CHECK(differences(m, b, true) == 0);
   noViolations(m);
 }

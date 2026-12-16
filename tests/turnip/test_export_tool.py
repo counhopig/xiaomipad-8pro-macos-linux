@@ -7,7 +7,7 @@ import unittest
 
 from tests.turnip.test_builtin_shader_pack import REPO, SOURCE_ID, TURNIP, embedded_bytes, pack_body, with_digest
 
-TOOL = REPO / 'tools/erhai-turnip-export'
+TOOL = REPO / 'tools/piano-turnip-export'
 MOCK_ICD = Path(__file__).with_name('mock_export_icd.c')
 
 

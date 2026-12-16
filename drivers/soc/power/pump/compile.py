@@ -62,7 +62,7 @@ def main() -> None:
     repo = Path('/project')
     here = Path(__file__).resolve().parent
     work = Path('/build/pump')
-    board_toml = repo / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml'
+    board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
     write_board_header(board_toml, work / 'ErhaiPumpBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
     drivers['compile_driver']('ErhaiPump', [here / 'ErhaiPump.cpp'],

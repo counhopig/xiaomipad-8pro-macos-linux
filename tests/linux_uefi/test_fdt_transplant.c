@@ -58,12 +58,15 @@ int main(int argc, char **argv)
     assert(fdt_check_full(abl, abl_len) == 0 && fdt_check_full(lnx, lnx_len) == 0);
 
     int ph_len = 0;
-    assert(read_be32(fdt_getprop(abl, fdt_path_offset(abl, "/hypervisor"), "phandle", &ph_len)) == 0x56du);
-    assert(read_be32(fdt_getprop(abl, fdt_path_offset(abl, "/hypervisor/qcom,gh-watchdog"), "phandle", &ph_len)) == 0x56eu);
+    assert(read_be32(fdt_getprop(abl, fdt_path_offset(abl, "/hypervisor"), "phandle", &ph_len)) == 0x21u);
+    assert(read_be32(fdt_getprop(abl, fdt_path_offset(abl, "/hypervisor/qcom,gh-watchdog"), "phandle", &ph_len)) == 0x22u);
 
     size_t cap = lnx_len + 65536u;
     uint8_t *dst = calloc(1, cap);
     assert(dst != NULL && fdt_open_into(lnx, dst, (int)cap) == 0);
+    abl[0] ^= 1;
+    assert(linux_fdt_transplant(abl, dst) < 0);
+    abl[0] ^= 1;
     assert(linux_fdt_transplant(abl, dst) == 0);
     assert(linux_fdt_set_installed_os(dst, 0x0Eu) == 0 && fdt_pack(dst) == 0);
     assert(fdt_check_full(dst, read_be32(dst + 4)) == 0);
@@ -71,13 +74,13 @@ int main(int argc, char **argv)
     assert(fdt_getprop(dst, fdt_path_offset(dst, "/hypervisor"), "phandle", &ph_len) == NULL);
     assert(fdt_getprop(dst, fdt_path_offset(dst, "/hypervisor/qcom,gh-watchdog"), "phandle", &ph_len) == NULL);
     assert_same_prop(abl, "/hypervisor/qcom,gunyah-vm", dst, "/hypervisor/qcom,gunyah-vm", "qcom,vmid");
-    assert_same_prop(abl, "/hypervisor/qcom,resource-manager-rpc@2034e3c262fe94d4",
-                     dst, "/hypervisor/qcom,resource-manager-rpc@2034e3c262fe94d4", "reg");
+    assert_same_prop(abl, "/hypervisor/qcom,resource-manager-rpc@10",
+                     dst, "/hypervisor/qcom,resource-manager-rpc@10", "reg");
     assert_same_prop(abl, "/ddr-regions", dst, "/ddr-regions", "region2");
     assert(fdt_path_offset(dst, "/memory@a0000000") < 0);
     assert_same_prop(abl, "/memory", dst, "/memory", "reg");
     assert_same_prop(abl, "/memory", dst, "/memory", "ddr_device_type");
-    assert_same_prop(lnx, "/reserved-memory/splash@fc800000", dst, "/reserved-memory/splash@fc800000", "reg");
+    assert_same_prop(lnx, "/reserved-memory/framebuffer@fc800000", dst, "/reserved-memory/framebuffer@fc800000", "reg");
     assert(fdt_getprop(dst, fdt_path_offset(dst, "/chosen"), "bootargs", &ph_len) == NULL);
     const void *inv = fdt_getprop(dst, fdt_path_offset(dst, "/chosen"), "erhai,installed-os", &ph_len);
     assert(inv != NULL && ph_len == 4 && read_be32(inv) == 0x0Eu);
@@ -89,8 +92,10 @@ int main(int argc, char **argv)
     inv = fdt_getprop(dst, fdt_path_offset(dst, "/chosen"), "erhai,installed-os", &ph_len);
     assert(inv != NULL && ph_len == 4 && read_be32(inv) == 0x0Cu);
     uint8_t *tight = malloc(lnx_len);
+    assert(tight != NULL);
     memcpy(tight, lnx, lnx_len);
     assert(linux_fdt_transplant(abl, tight) < 0);
+    memcpy(tight, lnx, lnx_len);
     assert(linux_fdt_set_installed_os(tight, 0x0Eu) < 0);
     assert(linux_fdt_set_installed_os(NULL, 0x0Eu) < 0);
 

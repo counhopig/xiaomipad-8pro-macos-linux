@@ -12,12 +12,12 @@ work = Path('/build/audio')
 source = repo / 'drivers/soc/audio/Sm8750Audio'
 stage = work / 'output-frontend'
 stage.mkdir(exist_ok=True)
-board = tomllib.loads(((repo / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())
+board = tomllib.loads(((repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())
 channels = board['audio']['capture']['channels']
 if channels != 2:
-    raise SystemExit('The Erhai capture transport exposes interleaved stereo')
-product = board.get('adt', {}).get('product', {}).get('string', {}).get('product-name', 'OnePlus')
-manufacturer = product.split()[0] if product else 'OnePlus'
+    raise SystemExit('The Xiaomi Pad 8 Pro capture transport exposes interleaved stereo')
+product = board['adt']['product']['string']['product-name']
+manufacturer = product.split()[0]
 (stage/'ErhaiAudioFrontend.h').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
     '#pragma once\nnamespace erhai_frontend {\n'
     f'constexpr unsigned inputChannels = {channels};\n'

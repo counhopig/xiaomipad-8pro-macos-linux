@@ -52,14 +52,14 @@ done
 # Only the explicit host apply transaction can lift the disk's read-only bit.
 blockdev --setro "$DISK"
 mount -t configfs configfs /sys/kernel/config
-g=/sys/kernel/config/usb_gadget/erhai-installer
+g=/sys/kernel/config/usb_gadget/piano-installer
 mkdir -p "$g"
 echo "$USB_VENDOR" >"$g/idVendor"
 echo "$USB_PRODUCT" >"$g/idProduct"
 mkdir -p "$g/strings/0x409" "$g/configs/c.1/strings/0x409"
 serial=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^\(oplusboot.serialno\|androidboot.serialno\)=//p' | head -n 1)
 echo "$serial" >"$g/strings/0x409/serialnumber"
-echo 'Erhai RAM installer' >"$g/strings/0x409/product"
+echo 'Piano RAM installer' >"$g/strings/0x409/product"
 echo 'Linux USB gadget' >"$g/strings/0x409/manufacturer"
 echo 'Installer ACM' >"$g/configs/c.1/strings/0x409/configuration"
 echo 100 >"$g/configs/c.1/MaxPower"

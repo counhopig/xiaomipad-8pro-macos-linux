@@ -31,7 +31,7 @@ class MenuConfigTests(unittest.TestCase):
         self.assertEqual(doc["boot"]["default"], "macos")
         self.assertEqual(doc["boot"]["timeout"], 0)
         self.assertEqual(doc["boot"]["fallback_timeout"], DEFAULT_FALLBACK_TIMEOUT)
-        self.assertEqual(doc["ui"]["title"], "OnePlus Pad 2 Pro")
+        self.assertEqual(doc["ui"]["title"], "Xiaomi Pad 8 Pro")
         ids = [e["id"] for e in doc["entry"]]
         self.assertEqual(ids, ["macos", "reset", "shutdown", "fastboot"])
         mac = doc["entry"][0]
@@ -75,7 +75,7 @@ class MenuConfigTests(unittest.TestCase):
                 title="Ubuntu 24.04",
                 path="/EFI/LINUX/Image",
                 initrd="/EFI/LINUX/initrd.img",
-                dtb="/EFI/LINUX/sm8750-erhai.dtb",
+                dtb="/EFI/LINUX/sm8750-xiaomi-piano.dtb",
                 args="root=PARTLABEL=linux_rootfs rw quiet",
             ),
         )
@@ -91,7 +91,7 @@ class MenuConfigTests(unittest.TestCase):
             "action": "android",
         })
         self.assertEqual(by_id["linux"]["args"], "root=PARTLABEL=linux_rootfs rw quiet")
-        self.assertEqual(by_id["linux"]["dtb"], "/EFI/LINUX/sm8750-erhai.dtb")
+        self.assertEqual(by_id["linux"]["dtb"], "/EFI/LINUX/sm8750-xiaomi-piano.dtb")
 
     def test_set_default_preserves_comments_drivers_and_custom_fields(self):
         initial = (

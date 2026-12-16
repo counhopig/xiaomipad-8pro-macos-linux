@@ -1,0 +1,59 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Small ABL model with the Xiaomi 16 GiB DDR layout. Hypervisor properties,
+// handles and the two test reservations are synthetic. No live device dump.
+/dts-v1/;
+/memreserve/ 0x81cf6000 0x1000;
+
+/ {
+    #address-cells = <2>;
+    #size-cells = <2>;
+    compatible = "xiaomi,piano", "qcom,sm8750";
+
+    chosen { bootargs = "androidboot.test=1"; };
+    ddr-regions {
+        region0 = <0x0 0x80000000 0x0 0x80000000>;
+        region1 = <0x8 0x80000000 0x1 0x80000000>;
+        region2 = <0xa 0x0 0x2 0x0>;
+    };
+    memory@81960000 {
+        device_type = "memory";
+        ddr_device_type = <7>;
+        reg = <0x0 0x81960000 0x0 0xa0000>,
+              <0x0 0x81a40000 0x0 0x1c0000>,
+              <0x0 0x81cf4800 0x0 0xb800>,
+              <0x0 0x82460000 0x0 0x40000>,
+              <0x0 0x84800000 0x0 0x200000>,
+              <0x0 0x89d80000 0x0 0x11280000>,
+              <0x0 0x9ee00000 0x0 0x19200000>,
+              <0x0 0xbd980000 0x0 0x174a3000>,
+              <0x0 0xd5100000 0x0 0x2f00000>,
+              <0x0 0xe3720000 0x0 0x100e0000>,
+              <0x0 0xfc400000 0x0 0x400000>,
+              <0x0 0xff300000 0x0 0x500000>,
+              <0x8 0x80000000 0x0 0x2f6fd000>,
+              <0x8 0xb0000000 0x0 0x5500000>,
+              <0x8 0xb5700000 0x0 0x1e00000>,
+              <0x8 0xc0000000 0x3 0x40000000>;
+    };
+    reserved-memory {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+        test@a3500000 {
+            reg = <0 0xa3500000 0 0x400000>;
+            no-map;
+        };
+        disabled@8c0000000 {
+            status = "disabled";
+            reg = <8 0xc0000000 0 0x100000>;
+        };
+    };
+    hypervisor {
+        #address-cells = <1>;
+        #size-cells = <1>;
+        phandle = <0x21>;
+        qcom,gh-watchdog { phandle = <0x22>; };
+        qcom,gunyah-vm { qcom,vmid = <3>; };
+        qcom,resource-manager-rpc@10 { reg = <0x10 0x1000>; };
+    };
+};

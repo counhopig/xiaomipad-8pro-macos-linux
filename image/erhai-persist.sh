@@ -111,8 +111,8 @@ if [ ! -f "$dir/named" ]; then
                 suffix=$(/usr/sbin/ioreg -rd1 -c IOPlatformExpertDevice |
                     /usr/bin/sed -n 's/.*"IOPlatformUUID" = "\([0-9A-F]\{4\}\).*/\1/p' | /usr/bin/head -n 1)
             fi
-            device_name="OnePlus Pad 2 Pro"
-            host_prefix="OnePlus-Pad-2-Pro"
+            device_name="Xiaomi Pad 8 Pro"
+            host_prefix="Xiaomi-Pad-8-Pro"
             if [ -r /opt/erhai/share/device-name ]; then
                 read_name=$(/usr/bin/head -n 1 /opt/erhai/share/device-name 2>/dev/null)
                 read_host=$(/usr/bin/sed -n '2p' /opt/erhai/share/device-name 2>/dev/null)

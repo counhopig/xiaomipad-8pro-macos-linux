@@ -15,6 +15,7 @@ import re
 import runpy
 import shlex
 import shutil
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -43,7 +44,7 @@ from layout import (
 import identity
 import sensors
 from sparse import encode, logical_size, zero_image
-from transport import Fastboot, Serial, preflight, quote
+from transport import FASTBOOT_TIMEOUT, Fastboot, Serial, preflight, quote
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'boot/menu'))
@@ -51,41 +52,39 @@ import config as menu_config  # noqa: E402
 
 TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
 MENU = 'EFI/UniXNU/unixnu.toml'
-MEMORY_RULES = REPO / 'tools/erhai-memory.py'
+MEMORY_RULES = REPO / 'tools/piano-memory.py'
 HOOK_TOOL = REPO / 'tools/boot-hook.py'
 AVBTOOL = REPO / 'tools/build-support/avbtool.py'
-BOARD_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')
-GOP_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'gop.toml')
+BOARD_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')
+GOP_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'gop.toml')
 STAGE0_META_MAGIC = b'STAGE0-META-V1\0\0'
 STAGE0_SDAM_BYTES = 8
-# XNU 0056 timed warm reset (machine_routines.c). Measured OPD2413 fresh-install first boots (flattening
-# 26,879 Data seed pages): WindowServer exec at 41 s, loginwindow at 51-53 s, full desktop at 96-99 s
-# (resumed boots reach desktop in 31-39 s). 180 s leaves ~80 s idle desktop headroom after boot-healthy.
+# XNU 0056 timed reset. The first piano desktop trial cleared SDAM2 and reset at 180 s.
 TRIAL_RESET_SECONDS = 180
 TRIAL_BOOT_ARGS = f'erhai-reset-after={TRIAL_RESET_SECONDS}'
-# Derived from TRIAL_RESET_SECONDS plus the 120 s RAM-session reconnect ceiling: measured pre-XNU boot
-# (ABL + UEFI + 3 s multi-OS menu + DarwinBoot) is ~20 s and warm reset into the RAM installer is <25 s.
-TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + 120
+TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + FASTBOOT_TIMEOUT
+SYSTEM_DISK_LIMIT = ('System disk transfer is preview-only on piano. Large sparse fastboot flashes have '
+                     'disconnected after the erase. This installer does not include the RAM streaming transfer.')
+BOOT_V4_REQUIRED = ('A persistent boot_a rewrite on piano requires the Android v4 image. '
+                    'This layout would produce a standalone v2 image.')
 
 
-def decode_sdam_pair(val, inv):
-    return val if (val ^ inv) == 0xFF else 0
-
-
-def decode_sdam_guard(raw):
-    """Decode the 3 boot-guard pairs from an 8-byte SDAM2 snapshot: (launcher, boot_bin, macos, linux_os)."""
-    if len(raw) != STAGE0_SDAM_BYTES:
-        raise ValueError(f'Expected {STAGE0_SDAM_BYTES} SDAM2 bytes, got {len(raw)}')
-    launcher = decode_sdam_pair(raw[2], raw[3])
-    if launcher > 15:
-        launcher = 0
-    packed = decode_sdam_pair(raw[4], raw[5])
-    boot_bin = (packed >> 4) & 0x0F
-    macos = packed & 0x0F
-    linux_os = decode_sdam_pair(raw[6], raw[7])
-    if linux_os > 15:
-        linux_os = 0
-    return (launcher, boot_bin, macos, linux_os)
+def trial_healthy(report):
+    """boot/installer/device emits the SDAM snapshot before the previous console log."""
+    lines = report.splitlines()
+    if (len(lines) < 2 or not lines[0].startswith('SDAM_B64=') or lines[1] != 'CONSOLE' or
+            any(line.startswith('SDAM_B64=') for line in lines[2:])):
+        return False
+    encoded = lines[0].removeprefix('SDAM_B64=')
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error):
+        return False
+    # handoff.h stage0_sdam_guard_clear writes six literal zeros. An invalid
+    # complement (e.g. 00 fe after a torn clear) is not evidence of success.
+    # Bytes 0..1 are the independent one-shot request.
+    return (len(raw) == STAGE0_SDAM_BYTES and raw[2:] == bytes(STAGE0_SDAM_BYTES - 2)
+            and base64.b64encode(raw).decode('ascii') == encoded)
 
 
 def digest(path):
@@ -102,8 +101,8 @@ def save_json(path, obj):
 
 
 def memory_identity(record):
-    """SHA-256 of the RAM layout that tools/erhai-memory.py derives from a memory map (the record its extract()
-    returns for a live device tree, or the erhai-memory.json saved from one): the DDR banks, the main range, the
+    """SHA-256 of the RAM layout that tools/piano-memory.py derives from a memory map (the record its extract()
+    returns for a live device tree, or the piano-memory.json saved from one): the DDR banks, the main range, the
     holes in it and the low runs outside it, which a build compiles into its firmware and device tree."""
     layout = runpy.run_path(str(MEMORY_RULES))['physical_layout'](record['banks'], record['granted'], record['reserved'])
     fields = {name: layout[name] for name in ('banks', 'main', 'excluded', 'outside')}
@@ -136,10 +135,25 @@ class Installer:
                 need(digest(self.file(role)) == self.manifest['files'][role]['sha256'], f'{role} digest differs')
                 self.verified.add(role)
 
+    def check_slot_a(self):
+        # ABL's retry budget is independent of UniXNU's SDAM boot guard.
+        need(self.fb.variable('slot-unbootable:a') == 'no', 'Slot A is unbootable. Stop and check the slot state.')
+        success = self.fb.variable('slot-successful:a')
+        retries = self.fb.variable('slot-retry-count:a')
+        need(success in ('yes', 'no'), 'Invalid slot A success flag')
+        need(re.fullmatch('[0-7]', retries), 'Invalid slot A retry count')
+        if success == 'no':
+            need(retries != '0', 'Slot A has no retries left')
+            print(f'WARNING Slot A is unconfirmed ({retries} retries left). '
+                  'On an Android dual boot, start Android A once and verify slot-successful:a before repeated restarts.',
+                  flush=True)
+
     def connect(self, timeout=120):
+        need(self.fb.variable('product') == 'piano', 'Expected Xiaomi Pad 8 Pro (piano)')
         need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
         need(self.fb.variable('is-userspace') == 'no', 'Use bootloader fastboot, not fastbootd')
         need(self.fb.variable('unlocked').lower() in ('yes', 'true'), 'Unlock the tablet before installation')
+        self.check_slot_a()
         if not self.args.installer_image:
             self.verify_files(['installer'])
         image = self.args.installer_image or self.file('installer')
@@ -154,19 +168,13 @@ class Installer:
         raw = self.channel.run('installer-device inspect')
         model = re.search(r'^MODEL=(.*)$', raw, re.M)
         cmdline = re.search(r'^CMDLINE=(.*)$', raw, re.M)
-        allowed_models = CFG.get('model_names') or ['OnePlus Pad 2 Pro']
-        model_substrs = CFG.get('model_substrings') or [',erhai-']
+        allowed_models = CFG['model_names']
+        model_substrs = CFG.get('model_substrings', [])
         need(model and (model[1] in allowed_models or any(sub in model[1] for sub in model_substrs)), 'Wrong tablet model')
         need(cmdline is not None, 'Missing bootloader identity')
         words = cmdline[1].split()
-        cmdline_match = CFG.get('cmdline_match')
-        if cmdline_match:
-            need(any(token in words for token in cmdline_match), 'Wrong board project ID')
-        else:
-            project_ids = CFG.get('project_ids') or [CFG['project_id']]
-            need(any('oplusboot.prjname=' + pid in words for pid in project_ids), 'Wrong board project ID')
-        need(any(s in words for s in ('oplusboot.serialno=' + self.args.serial, 'androidboot.serialno=' + self.args.serial)),
-             'Serial port belongs to a different tablet')
+        need(any(token in words for token in CFG['cmdline_match']), 'Wrong board project ID')
+        need('androidboot.serialno=' + self.args.serial in words, 'Serial port belongs to a different tablet')
         need('rdinit=/init' in words and 'erhai.installer=1' in words, 'Not running the RAM installer')
         mounts = raw.partition('\nMOUNTS\n')[2]
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
@@ -200,7 +208,7 @@ class Installer:
         need(expected, 'This bundle does not record the memory map it was built for; rebuild it')
         need(memory_identity(self.live_memory()) == expected,
              'This bundle was built for a different memory map than this tablet\'s (memory_sha256); nothing was '
-             'written. Remove erhai-memory.json from the build\'s inputs directory and build the bundle again with '
+             'written. Remove piano-memory.json from the build\'s inputs directory and build the bundle again with '
              '--serial, which reads this tablet\'s map')
 
     def preview(self, command):
@@ -397,8 +405,6 @@ class Installer:
         hook_mode = ('--android ' + str(self.work / 'backup/android/boot_a.img')) if 'android' in systems else '--no-android'
         self.preview(f'{when}tools/boot-hook.py {hook_mode} --stage0 stage0.bin --uefi uefi-esp.img -o ' +
                      str(self.work / 'boot-target.img'))
-        self.preview(f'{when}sync; reboot-bootloader; fastboot flash boot_a installer.img; fastboot boot installer.img; '
-                     'sha256sum /dev/disk/by-partlabel/boot_a')
         self.preview('installer-device inspect')
         if cmd:
             self.preview('blockdev --setrw ' + CFG['disk'])
@@ -420,7 +426,7 @@ class Installer:
                            (MACOS_NAME, self.file('disk_header'))]:
             self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', name, str(file)]))
         self.preview_device_files(new)
-        self.preview(when + shlex.join([*self.fb.base, 'boot', str(self.work / 'boot-target.img')]) +
+        self.preview(when + shlex.join([*self.fb.base, 'boot', str(self.file('uefi_esp'))]) +
                      ' (verify default system boot clears PMIC SDAM2 guard counters before flashing boot_a)')
         self.preview(when + shlex.join([*self.fb.base, '-S', '256M', 'flash', 'boot_a', str(self.work / 'boot-target.img')]) +
                      '; fastboot boot installer.img; sha256sum /dev/disk/by-partlabel/boot_a')
@@ -429,8 +435,9 @@ class Installer:
         if 'linux' in systems and not keep:
             self.linux_next()
         if not self.apply:
-            print('Read-only plan. Add --execute to run this installation, which keeps Android and Linux.' if keep else
-                  'Read-only plan. Add --erase-android to execute this destructive installation.')
+            print('Read-only plan. ' + SYSTEM_DISK_LIMIT)
+            if 'android' not in systems:
+                print(BOOT_V4_REQUIRED)
             return
         self.verify_files(['disk', 'disk_header', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
@@ -467,10 +474,6 @@ class Installer:
         )
         self.save_state()
         original = self.table
-        if rehook and CFG.get('park_boot', True):
-            self.channel.reboot_bootloader()
-            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            self.park_boot()
         need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
         if cmd:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
@@ -487,27 +490,12 @@ class Installer:
             self.channel = None
         self.connect(timeout=timeout)
 
-    def wait_after_trial_boot(self, timeout=TRIAL_RECONNECT_SECONDS):
-        if self.channel:
-            self.channel.close()
-            self.channel = None
-        self.wait_ram_session(timeout=timeout)
-
-    def park_boot(self, mismatch_message='boot_a does not hold the RAM installer; the GPT is unchanged, stop'):
-        """Put the sealed RAM installer in boot_a before the table changes, then start it again.
-        An old system left in boot_a would start after any reset on partitions the new table re-points;
-        an erased boot_a is no way out either, as this bootloader then refuses `fastboot boot` (Load
-        Error). A reset now starts the read-only RAM installer, whose session ends in fastboot."""
-        image = self.args.installer_image or self.file('installer')
-        with image.open('rb') as stream:
-            stream.seek(-64, os.SEEK_END)
-            sealed = stream.read(4) == b'AVBf'
-        need(sealed and image.stat().st_size == int(self.fb.variable('partition-size:boot_a'), 16),
-             'The RAM installer image must be AVB sealed to fill boot_a')
-        self.fb.flash('boot_a', image)
+    def trial_uefi(self):
+        # Keep the Android v4 boot image intact. Xiaomi ABL can switch slots
+        # if it finds the v2 maintenance image in boot_a.
+        self.fb.run('boot', self.file('uefi_esp'))
+        self.wait_fastboot_slot_a(timeout=TRIAL_RECONNECT_SECONDS)
         self.reconnect()
-        text = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a')
-        need(text.split()[:1] == [digest(image)], mismatch_message)
 
     def save_state(self):
         path = self.work / 'install-state.json'
@@ -530,6 +518,7 @@ class Installer:
              self.state['manifest_sha256'] == digest(self.bundle / 'install.json'),
              'Resume requires the original tablet and bundle')
         self.args.layout = self.state['layout']
+        need(self.args.layout == self.manifest['layout'], 'Saved layout differs from bundle')
         keep = self.state.get('keep_android_linux', False)
         need(keep or not self.args.execute, 'This installation erases userdata and metadata; resume it with --erase-android')
         self.validate_next_boot()
@@ -542,16 +531,27 @@ class Installer:
         show(new)
         if self.args.next_boot:
             self.preview(f'installer-device set-next-boot {self.args.next_boot}')
+        completed = self.state['completed']
+        # Only resume after every erase and the large transfer have completed in order.
+        prefix = [] if keep else ['erase:userdata', 'erase:metadata']
+        prefix += ['flash:macos_esp', 'flash:macos_nvram', 'flash:' + MACOS_NAME]
+        pending_boot = self.state.get('rehook_boot', True) and 'flash-boot:boot_a' not in completed
+        refusal = None
+        if completed[:len(prefix)] != prefix:
+            refusal = SYSTEM_DISK_LIMIT
+        elif pending_boot and 'android' not in LAYOUT_SYSTEMS[self.args.layout]:
+            refusal = BOOT_V4_REQUIRED
         if not self.apply:
-            print('Read-only resume plan. Add ' + ('--execute' if keep else '--erase-android') + ' to finish installation.')
+            print('Read-only resume plan. ' + (refusal or 'Check the saved layout and backups before continuing.'))
             return
+        need(not refusal, refusal)
         self.verify_files(['disk', 'disk_header', 'esp', 'stage0', 'uefi_esp', 'uni_xnu_efi', 'unixnu_toml'] +
                           (['ext4_dxe'] if 'ext4_dxe' in self.manifest['files'] else []))
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
-        if self.state.get('rehook_boot', True):
+        if pending_boot:
             self.compose_boot_target(self.state['boot_bytes'])
-        if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/erhai-sensors.pack').is_file():
+        if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/piano-sensors.pack').is_file():
             self.sensor_pack()
         self.finish_install(new)
 
@@ -559,7 +559,7 @@ class Installer:
         self.preview('installer-device sensors')
         self.preview('download /run/sensors/persist.tar -> ' + str(self.work / 'sensors/persist.tar'))
         self.preview('sha256sum /run/sensors/persist.tar')
-        self.preview('make-erhai-sensor-pack.py -> ' + str(self.work / 'sensors/erhai-sensors.pack'))
+        self.preview('make-erhai-sensor-pack.py -> ' + str(self.work / 'sensors/piano-sensors.pack'))
 
     def sensor_pack(self):
         """This tablet's sensor pack, built on the host from its persist registry and SoC identity; the RAM
@@ -651,7 +651,7 @@ class Installer:
     def device_files(self):
         """This tablet's own ESP files, as (host file, ESP path): its identity, its sensor pack when one was built, and
         the user's menu configuration when the installation keeps it."""
-        pack = self.work / 'sensors/erhai-sensors.pack'
+        pack = self.work / 'sensors/piano-sensors.pack'
         menu = self.kept_menu()
         return ([(self.identity_file(), identity.FILE)] + ([(pack, sensors.PACK)] if pack.is_file() else []) +
                 ([(menu, MENU)] if menu else []))
@@ -659,7 +659,7 @@ class Installer:
     def preview_device_files(self, table):
         esp = CFG['disk'] + str(table.part('macos_esp').number)
         files = [(self.work / 'identity/IDENTITY.BIN', identity.FILE),
-                 (str(self.work / 'sensors/erhai-sensors.pack') + ' (when built)', sensors.PACK)]
+                 (str(self.work / 'sensors/piano-sensors.pack') + ' (when built)', sensors.PACK)]
         self.preview('fastboot boot installer.img')
         for local, target in files:
             staged = '/run/' + PurePosixPath(target).name
@@ -702,25 +702,27 @@ class Installer:
         finally:
             self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
 
-    def wait_fastboot_slot_a(self, timeout=TRIAL_RECONNECT_SECONDS):
+    def wait_fastboot_slot_a(self, timeout=FASTBOOT_TIMEOUT):
         deadline = time.monotonic() + timeout
-        while True:
+        while (remaining := deadline - time.monotonic()) > 0:
             try:
-                if self.fb.variable('current-slot') == 'a':
-                    return
-            except Exception:
-                pass
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f'Timed out waiting for slot-A fastboot after {timeout} s')
-            time.sleep(2)
+                slot = self.fb.variable('current-slot', timeout=min(remaining, FASTBOOT_TIMEOUT))
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+                # USB may disappear during bootloader re-enumeration.
+                time.sleep(min(2, max(0, deadline - time.monotonic())))
+                continue
+            need(slot == 'a', 'Active slot changed')
+            return
+        raise TimeoutError(f'Timed out waiting for slot-A fastboot after {timeout} s')
 
     def verify_boot_target(self, table, boot_target):
-        """Boot the hooked boot_a image via `fastboot boot` first and require positive evidence in PMIC SDAM2
-        that the linux=1 trial sentinel was cleared by ErhaiBootMailbox before flashing boot_a."""
+        """Trial the bundle UEFI in RAM. Bind the result to the unchanged host target for readback.
+
+        This does not cold-boot the final Stage 0 or the Android kernel from boot_a.
+        """
         esp = CFG['disk'] + str(table.part('macos_esp').number)
         boot_sha = digest(boot_target)
-        parked = CFG.get('park_boot', True)
-        trial_args = TRIAL_BOOT_ARGS if parked else f'{TRIAL_BOOT_ARGS} erhai-reset-to=bootloader'
+        trial_args = f'{TRIAL_BOOT_ARGS} erhai-reset-to=bootloader'
         trial_toml = self.work / 'unixnu-trial.toml'
         trial_toml.write_text(
             menu_config.generate_unixnu_toml(
@@ -737,20 +739,11 @@ class Installer:
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
         resume_cmd = self.resume_command()
-        trial_image = boot_target if parked else self.file('uefi_esp')
-        self.fb.run('boot', trial_image)
-        # Timed reset in XNU (or Gunyah watchdog on a hang) returns into boot_a (installer.img when parked),
-        # or directly to slot-A fastboot when park_boot=false.
         try:
-            if parked:
-                self.wait_after_trial_boot()
-            else:
-                time.sleep(15)
-                self.wait_fastboot_slot_a()
-                self.reconnect()
+            self.trial_uefi()
         except TimeoutError as exc:
             raise TimeoutError(
-                f'Trial boot did not return within {TRIAL_RECONNECT_SECONDS} s ({exc}); '
+                f'RAM UEFI trial did not return ({exc}); '
                 'boot_a was NOT written. The tablet is stopped either in the '
                 'UniXNU menu, inside macOS (if the timed reset did not fire), or in the RAM installer if its USB '
                 'serial did not enumerate. Force a reboot to bootloader fastboot and run:\n  '
@@ -758,12 +751,7 @@ class Installer:
             ) from None
         report = self.channel.run('installer-device check-default-boot')
         (self.work / 'trial-boot-report.log').write_text(report, encoding='utf-8')
-        sdam_match = re.search(r'^SDAM_B64=(\S*)$', report, re.M)
-        try:
-            sdam = base64.b64decode(sdam_match[1]) if sdam_match and sdam_match[1] else b''
-        except binascii.Error:
-            sdam = b''
-        healthy = len(sdam) == STAGE0_SDAM_BYTES and decode_sdam_guard(sdam) == (0, 0, 0, 0)
+        healthy = trial_healthy(report)
         try:
             self.install_files([(self.kept_menu() or self.file('unixnu_toml'), MENU)], esp)
             if not healthy:
@@ -773,19 +761,18 @@ class Installer:
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
         need(healthy,
-             'Temporary boot of hooked boot_a did not clear the PMIC SDAM2 guard counters; boot_a was not written')
-        need(digest(boot_target) == boot_sha, 'boot-target.img changed during temporary boot')
+             'RAM UEFI trial did not clear the PMIC SDAM2 guard counters; boot_a was not written')
+        need(digest(boot_target) == boot_sha, 'boot-target.img changed during the RAM UEFI trial')
         return boot_sha
 
     def flash_verified_boot(self, boot_target):
-        """Write the temporary-boot-verified boot_a image once, then read back and compare full SHA-256."""
+        """Write the unchanged boot_a candidate once, then compare its full SHA-256."""
         want_sha = digest(boot_target)
         need(want_sha == self.state.get('verified_boot_sha256'),
-             'boot-target.img changed since temporary boot verification; re-run verify-boot')
+             'boot-target.img changed since the RAM UEFI trial; re-run verify-boot')
         self.fb.flash('boot_a', boot_target)
-        if not CFG.get('park_boot', True):
-            self.fb.run('reboot', 'bootloader')
-            self.wait_fastboot_slot_a(timeout=60)
+        self.fb.run('reboot', 'bootloader')
+        self.wait_fastboot_slot_a()
         self.reconnect()
         got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
         if got != [want_sha]:
@@ -794,22 +781,10 @@ class Installer:
                 'python3', 'tools/install', 'restore-android', '--serial', self.args.serial,
                 '--bundle', str(self.bundle), '--backup', str(self.work / 'backup'), '--erase-android',
             ])
-            print('WARNING boot_a readback differed from the verified image; restoring the RAM installer into '
-                  'boot_a so fastboot boot stays usable.', flush=True)
             self.channel.reboot_bootloader()
-            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            self.park_boot(
-                mismatch_message='Failed to re-park the RAM installer in boot_a after readback mismatch; '
-                                 f'backups are in {self.work / "backup"}'
-            )
-            self.channel.reboot_bootloader()
-            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            print('NEXT The tablet is in bootloader fastboot with the verified RAM installer parked in boot_a.')
-            print('NEXT Retry flashing boot_a with:\n  ' + resume_cmd)
-            print('NEXT Or restore stock Android with:\n  ' + restore_cmd)
             raise ValueError(
-                'boot_a readback differed from the written image; the RAM installer was re-parked and verified in '
-                f'boot_a and backups are in {self.work / "backup"}. Next, run:\n  {resume_cmd}'
+                'boot_a readback differed from the verified image. Stopped in fastboot. '
+                f'Check the connection and backups before retrying: {resume_cmd} or {restore_cmd}'
             )
         if self.args.next_boot:
             self.channel.run('installer-device set-next-boot ' + self.args.next_boot)
@@ -857,7 +832,7 @@ class Installer:
                 self.fb.flash(name, file)
             self.state['completed'].append(key)
             self.save_state()
-        print('Installation written and boot_a verified by temporary boot + full readback. Keep the host backup.' if rehook
+        print('Installation written. UEFI trial passed and boot_a was verified by full readback. Keep the host backup.' if rehook
               else 'Installation written; boot_a already carries this bundle\'s Stage 0 and UEFI and was not written. '
                    'Keep the host backup.')
         if 'linux' in LAYOUT_SYSTEMS[self.args.layout] and not keep:
@@ -914,7 +889,7 @@ class Installer:
         if has_ext4:
             managed.append(('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi', None))
 
-        backup = self.work / 'update-backup' / time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
+        backup = self.work / 'update-backup' / (time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + f'-{time.time_ns()}')
         self.preview('download /dev/disk/by-partlabel/boot_a (verify Stage 0 and board UEFI match bundle; '
                      're-hook and trial-boot if changed)')
         self.preview(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
@@ -931,8 +906,8 @@ class Installer:
                 self.preview(f'when /run/esp/{rel} changes: cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
                              f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync')
             self.preview(f'cp /run/{name}.NEW /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
-        self.preview('when boot_a Stage 0 or board UEFI differs: re-hook boot_a, park installer.img in boot_a, '
-                     f'trial-boot with "{TRIAL_BOOT_ARGS}", verify PMIC SDAM2 guard counters clear, '
+        self.preview('when boot_a Stage 0 or board UEFI differs: re-hook boot_a in the host work directory, '
+                     f'trial the bundle UEFI in RAM with "{TRIAL_BOOT_ARGS}", verify PMIC SDAM2 guard counters clear, '
                      'then flash boot_a and readback; otherwise reboot via fastboot (boot_a untouched)')
         self.verify_files([role for role, _, _ in managed] + ['stage0', 'uefi_esp'])
 
@@ -942,21 +917,24 @@ class Installer:
             expected_boot = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[0]
             need(digest(boot_copy) == expected_boot, 'boot_a transfer mismatch while checking Stage 0')
             boot_ok = self.keeps_boot(boot_copy)
+            if not boot_ok and 'android' not in systems:
+                if not self.apply:
+                    print('Read-only update plan. boot_a: re-hook required. ' + BOOT_V4_REQUIRED)
+                    return
+                raise ValueError(BOOT_V4_REQUIRED)
             if not self.apply:
                 print('boot_a: unchanged' if boot_ok else 'boot_a: re-hook required')
-                print('Read-only update plan. Add --execute to apply updates; the Android and macos partitions are untouched.')
+                print('Read-only update plan. Add --execute only after checking the backup and installed layout.')
                 return
             boot_target = None
             if not boot_ok:
                 boot_backup = backup / 'boot_a.img'
                 backup.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(boot_copy, boot_backup)
-                have_android = 'android' in systems
                 self.work.mkdir(parents=True, exist_ok=True)
                 boot_target = self.work / 'boot-target.img'
                 runpy.run_path(str(HOOK_TOOL))['hook_boot_image'](
-                    android_path=boot_backup if have_android else None,
-                    no_android=not have_android,
+                    android_path=boot_backup,
                     stage0_path=self.file('stage0'),
                     uefi_path=self.file('uefi_esp'),
                     output_path=boot_target,
@@ -985,7 +963,10 @@ class Installer:
                     need(digest(dst) == live[role], f'{rel} backup transfer mismatch')
                     backed_up.append((dst, rel))
             if boot_target is not None and has_toml:
-                self.fetch_esp(MENU, backup / 'unixnu.toml')
+                menu = self.fetch_esp(MENU, backup / 'unixnu.toml')
+                need(not menu.read_bytes().startswith(b'# piano-update-trial'),
+                     'An interrupted UEFI trial menu is still installed. Restore the original unixnu.toml '
+                     'from the earlier update backup, or remove the trial menu if no menu existed.')
             self.channel.run('umount /run/esp')
 
             pack = None if has_pack else self.sensor_pack()
@@ -1021,37 +1002,25 @@ class Installer:
             trial_systems = LAYOUT_SYSTEMS[self.manifest['layout']]
             trial_toml = self.work / 'unixnu-update-trial.toml'
             trial_toml.write_text(
-                menu_config.generate_unixnu_toml(
+                '# piano-update-trial\n' + menu_config.generate_unixnu_toml(
                     trial_systems,
                     board_config=self.board_toml,
-                    macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS),
+                    macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS + " erhai-reset-to=bootloader"),
                 ),
                 encoding='utf-8',
             )
-            self.channel.reboot_bootloader()
-            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            self.park_boot(mismatch_message='boot_a does not hold the RAM installer before update trial boot; stop')
             self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp_device)
             self.channel.run('installer-device clear-boot-state')
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            self.fb.run('boot', boot_target)
             try:
-                self.wait_after_trial_boot()
+                self.trial_uefi()
             except TimeoutError as exc:
-                raise TimeoutError(
-                    f'Trial boot of updated boot_a did not return to the RAM installer within '
-                    f'{TRIAL_RECONNECT_SECONDS} s ({exc}); boot_a holds the sealed RAM installer and the '
-                    f'previous boot_a backup is at {backup / "boot_a.img"}. Force a reboot to bootloader '
-                    'fastboot and either restore boot_a from backup or rerun update.'
-                ) from None
+                recovery = (f'Restore {backup / "unixnu.toml"} to {MENU}' if has_toml else f'Remove {MENU}')
+                raise TimeoutError(f'UEFI trial did not return ({exc}). boot_a is unchanged. '
+                                   f'{recovery} on macos_esp before retrying. ESP backups are in {backup}.') from None
             report = self.channel.run('installer-device check-default-boot')
-            sdam_match = re.search(r'^SDAM_B64=(\S*)$', report, re.M)
-            try:
-                sdam = base64.b64decode(sdam_match[1]) if sdam_match and sdam_match[1] else b''
-            except binascii.Error:
-                sdam = b''
-            healthy = len(sdam) == STAGE0_SDAM_BYTES and decode_sdam_guard(sdam) == (0, 0, 0, 0)
+            healthy = trial_healthy(report)
             if has_toml:
                 self.install_files([(backup / 'unixnu.toml', 'EFI/UniXNU/unixnu.toml')], esp_device)
             else:
@@ -1065,17 +1034,15 @@ class Installer:
                 self.channel.run('installer-device clear-sdam-guard')
                 self.channel.reboot_bootloader()
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-                self.fb.flash('boot_a', backup / 'boot_a.img')
-                self.reconnect()
-                need(self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1] == [expected_boot],
-                     'Failed to restore original boot_a after unhealthy trial boot')
-                self.channel.reboot_bootloader()
                 need(False,
-                     'Temporary boot of updated boot_a did not clear the PMIC SDAM2 guard counters; '
-                     'original boot_a and ESP updates were rolled back')
+                     'UEFI trial did not clear the PMIC SDAM2 guard counters; '
+                     'boot_a was unchanged and backed-up ESP files were restored')
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+            need(digest(boot_target) == want_boot_sha, 'boot-target.img changed during the UEFI trial')
             self.fb.flash('boot_a', boot_target)
+            self.fb.run('reboot', 'bootloader')
+            self.wait_fastboot_slot_a()
             self.reconnect()
             got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
             if got != [want_boot_sha]:
@@ -1112,8 +1079,6 @@ class Installer:
             need(path.stat().st_size == record['android'][name]['bytes'] and
                  digest(path) == record['android'][name]['sha256'], 'Original Android triplet backup differs')
         show(original)
-        self.preview('sync; reboot-bootloader; fastboot flash boot_a installer.img; fastboot boot installer.img; '
-                     'sha256sum /dev/disk/by-partlabel/boot_a')
         self.preview('upload saved gpt.bin to RAM; sgdisk --load-backup=/run/restore-gpt.bin ' + CFG['disk'])
         self.preview('fastboot erase userdata; fastboot erase metadata')
         for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
@@ -1122,9 +1087,6 @@ class Installer:
         if not self.apply:
             print('Read-only recovery plan. Add --erase-android to restore and erase Android data.')
             return
-        self.channel.reboot_bootloader()
-        need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-        self.park_boot()
         self.channel.upload(backup / 'gpt.bin', '/run/restore-gpt.bin')
         need(self.channel.run('sha256sum /run/restore-gpt.bin').split()[0] == record['gpt_sha256'], 'GPT transfer mismatch')
         self.channel.run('blockdev --setrw ' + CFG['disk'])
@@ -1143,7 +1105,7 @@ class Installer:
 
 
 def cli(argv=None):
-    p = argparse.ArgumentParser(description='Standalone Erhai installer. Default: read-only plan.')
+    p = argparse.ArgumentParser(description='Xiaomi Pad 8 Pro (piano) installer. Default: read-only plan.')
     p.add_argument('action', nargs='?', choices=('inspect', 'install', 'resume', 'update', 'restore-android'), default='install')
     p.add_argument('--serial', required=True)
     p.add_argument('--bundle', type=Path, help='Local bundle produced by tools/installer-pack')
@@ -1151,20 +1113,19 @@ def cli(argv=None):
     p.add_argument('--android-gib', type=int, help='install: Android userdata size in GiB (default: board minimum)')
     p.add_argument('--linux-gib', type=int, help='install: total Linux (rootfs + data) size in GiB (default: 50/50 split)')
     p.add_argument('--keep-android-linux', action='store_true',
-                   help='install: keep every partition before macOS (Android userdata, Linux) and its data; replace '
-                        'only the macOS partitions and their contents. Executes with --execute')
+                   help='install: preview a macOS-only reinstall preserving Android and Linux (preview only)')
     p.add_argument('--next-boot', choices=menu_config.SYSTEM_ORDER,
                    help='One-shot OS to boot once after install/resume (menu default unchanged)')
-    p.add_argument('--work', type=Path, default=Path('erhai-install'), help='Private host backup and scratch directory')
+    p.add_argument('--work', type=Path, default=Path('piano-install'), help='Private host backup and scratch directory')
     p.add_argument('--backup', type=Path, help='Saved backup directory for restore-android')
     p.add_argument('--android-backup', type=Path, help='Original full boot_a.img/init_boot_a.img/vendor_boot_a.img')
     p.add_argument('--installer-image', type=Path, help='RAM image, required for restore without a bundle')
     p.add_argument('--memory-output', type=Path, help='inspect: export this tablet memory map for the build')
     p.add_argument('--port', help='Override the USB ACM path selected by the tablet serial number')
     p.add_argument('--fastboot', default='fastboot', help='Fastboot executable')
-    p.add_argument('--erase-android', action='store_true', help='Execute the printed transaction (install/restore destroy data)')
+    p.add_argument('--erase-android', action='store_true', help='Allow destructive restore-android or resume a previously transferred system disk')
     p.add_argument('--execute', action='store_true',
-                   help='update, install --keep-android-linux and its resume: write the printed changes')
+                   help='Apply an update or resume a previously transferred installation that keeps Android and Linux')
     args = p.parse_args(argv)
     if args.action in ('install', 'resume', 'update') and not args.bundle:
         p.error('--bundle is required')
@@ -1173,12 +1134,13 @@ def cli(argv=None):
     if args.action == 'inspect' and (args.erase_android or args.execute):
         p.error('inspect is always read-only; omit --erase-android and --execute')
     if args.keep_android_linux and (args.action != 'install' or args.erase_android):
-        p.error('--keep-android-linux applies to install, which then erases no Android data and executes with --execute')
+        p.error('--keep-android-linux applies only to install previews without --erase-android')
     if args.erase_android and args.action == 'update':
         p.error('update erases nothing and executes with --execute')
-    if args.execute and args.action not in ('update', 'resume') and not args.keep_android_linux:
-        p.error('--execute applies to update and install --keep-android-linux; install, resume and restore-android '
-                'need --erase-android')
+    if args.action == 'install' and (args.execute or args.erase_android):
+        p.error(SYSTEM_DISK_LIMIT)
+    if args.execute and args.action not in ('update', 'resume'):
+        p.error('--execute applies to update or a resume that keeps Android and Linux')
     if args.action == 'restore-android' and (not args.backup or not (args.bundle or args.installer_image)):
         p.error('restore-android needs --backup and --bundle or --installer-image')
     if args.next_boot and args.action not in ('install', 'resume'):

@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 using namespace erhaicamera;
-// Board fixtures: sm8750-erhai.dts, erhai-v0.12.2. Production consumes DT properties.
+// SmartSens simulator wiring from tests/smartsens.toml. Xiaomi camera wiring is checked separately.
 constexpr BoardSensor rear{0x36,1,24000000,4,600000000,4,115,116,0,0x88c};
 constexpr BoardSensor front{0x10,4,24000000,5,368000000,4,4,5,7,0};
 struct Model {

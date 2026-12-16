@@ -11,7 +11,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
-CFG = tomllib.loads(((REPO / 'boards' / os.environ.get('BOARD', 'erhai') / 'board.toml')).read_text())['installer']
+CFG = tomllib.loads(((REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())['installer']
 SECTOR = CFG['sector_bytes']
 MIB = 1024 ** 2
 GIB = 1024 ** 3
