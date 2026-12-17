@@ -1396,7 +1396,9 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += ' sm8750-sensors=4'
         args += ' sm8750-usb-handoff=1 sm8750-usb-smmu=2 sm8750-usbhost=4 sm8750-usbhost-handoff=6 sm8750-usbhost-a2=1'
         if board_name() == 'piano':
-            args += ' piano-touch-flip=2'
+            # The built-in panel uses LM0+LM1. DpuCursor.h requires four mixers for DMA4+DMA5.
+            # Keep the pointer in WindowServer's desktop so the DPU can flip that surface directly.
+            args += ' piano-touch-flip=2 native-gop-display-hw-cursor=0'
     else:
         config = firmware_lock[board_name()]
         console = config['ramoops_base'] + config['console_offset']

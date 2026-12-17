@@ -318,6 +318,9 @@ class BuildBoundariesTest(unittest.TestCase):
             self.assertEqual(len(boot_args), 2)
             for args, development in zip(boot_args, (1, 0)):
                 self.assertIn('piano-touch-flip=2', args)
+                for name, value in (('native-gop-display-hw-cursor', '0'), ('native-gop-display-flip', '1'),
+                                    ('native-gop-display-flip-lossless', '1')):
+                    self.assertEqual([arg for arg in args if arg.startswith(name + '=')], [name + '=' + value])
                 self.assertIn('sm8750-sensors=4', args)
                 self.assertIn(f'sm8750-usb-shell={development}', args)
                 self.assertIn(f'sm8750-usb-hid={development}', args)
