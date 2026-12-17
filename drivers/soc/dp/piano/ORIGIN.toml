@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "GPL-2.0-or-later"
+paths = [
+    "package/PianoDp/DpHw.h",
+    "package/PianoDp/DpPort.h",
+    "package/PianoDp/LICENSE",
+]

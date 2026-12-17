@@ -422,6 +422,12 @@ Discontiguous physical memory
   fault recovery and a VM allocation write/read diagnostic. The staged
   ADT generator accepts multiple physical DDR banks.
 
+UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later
+  Copyright (c) 2026, Leo Zhang. All rights reserved.
+  drivers/soc/dp/piano/PianoDp contains the port notification decoder,
+  board definitions and licence from package/PianoDp. The exact paths
+  are in drivers/soc/dp/piano/ORIGIN.toml. See LICENSES/GPL-2.0-or-later.txt.
+
 UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, BSD-2-Clause-Patent
   Copyright (c) 2026 Leo Zhang.
   drivers/soc/power/PianoCharging/PianoPower contains the original
