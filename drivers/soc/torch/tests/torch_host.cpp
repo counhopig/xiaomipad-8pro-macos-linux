@@ -1,54 +1,97 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "TorchCore.h"
 #include <assert.h>
+#include <initializer_list>
 #include <stdio.h>
 using namespace sm8750torch;
+
 struct Fake {
-    uint8_t reg[256] = {}; unsigned writes=0, reads=0; bool corrupt=false;
-    uint8_t hotAtLowest = 0, thrsh1Lowered = 0xff;   // STATUS2 bits the module reports with both thresholds at their lowest
+    uint8_t reg[256] = {};
+    unsigned writes = 0;
+    bool corrupt = false, failStatus = false;
     static bool read(void *p, uint8_t r, uint8_t *v, unsigned n) {
-        auto &f=*static_cast<Fake *>(p); ++f.reads;
-        memcpy(v,f.reg+r,n); if (f.corrupt && r==kRegItarget0) *v ^= 1;
-        if (r==kRegStatus2 && n==1 && f.hotAtLowest && f.reg[kRegThermThrsh2]==0) { *v |= f.hotAtLowest; f.thrsh1Lowered = f.reg[kRegThermThrsh1]; }
+        auto &f = *static_cast<Fake *>(p);
+        if (f.failStatus && r == kRegStatus1) return false;
+        memcpy(v, f.reg + r, n);
+        if (f.corrupt && r == kRegItarget0) *v ^= 1;
         return true;
     }
-    static bool write(void *p,uint8_t r,uint8_t v) {
-        auto &f=*static_cast<Fake *>(p); ++f.writes; f.reg[r]=v; return true;
+    static bool write(void *p, uint8_t r, uint8_t v) {
+        auto &f = *static_cast<Fake *>(p);
+        for (unsigned base : {kRegTimer0, kRegItarget0, kRegStrobe0})
+            assert(r != base + 2 && r != base + 3);
+        assert(r != kRegThermThrsh1 && r != kRegThermThrsh2);
+        if (r == kRegIres || r == kRegChanEn) assert(((v ^ f.reg[r]) & ~3u) == 0);
+        ++f.writes;
+        f.reg[r] = v;
+        return true;
     }
-    Bus bus() { return {this,read,write}; }
+    Bus bus() { return {this, read, write}; }
 };
+
 int main() {
-    static_assert(kDefaultLevel==0 && kOnMa==1000 && kHardMaxMa==1000);
-    static_assert(kSm8750ChannelMask==0x0f && kPair0Mask==0x09 && kPair1Mask==0x06);
-    Fake f; Controller c(f.bus());
-    for (unsigned ma=20;ma<=1000;ma+=20) {
-        auto r=c.on(itargetForMa(ma),clampForMa(1000));
-        assert(r.ok && r.writes==r.readbacks && f.reg[kRegChanEn]==0x0f);
-        for(unsigned ch=0;ch<4;++ch) assert(f.reg[kRegItarget0+ch]==ma/20-1);
-        assert(maForItarget(itargetForMa(ma))==ma);
+    static_assert(kDefaultLevel == 0 && kHardMaxMa == 100 && kSm8750ChannelMask == 3);
+    Fake f;
+    f.reg[kRegType] = kTypeFlash;
+    f.reg[kRegSubtype] = kSubtype4ch;
+    f.reg[kRegIres] = 0xcc;
+    auto s = survey(f.bus());
+    assert(!f.writes && !writeRefusal(s, 7, 0));
+    assert(writeRefusal(s, -1, 0) && writeRefusal(s, 7, 1));
+    s.reg[kRegChanEn] = 4;
+    assert(writeRefusal(s, 7, 0));
+    Controller c(f.bus());
+    assert(!c.on(1, 1, 0xf).ok && !c.on(1, 1, 1).ok && !f.writes);
+    for (unsigned ma = 10; ma <= 100; ma += 10) {
+        auto r = c.on(itargetForMa(ma), clampForMa(100));
+        assert(r.ok && r.writes == r.readbacks && f.reg[kRegChanEn] == 3);
+        assert(f.reg[kRegIres] == 0xcf && f.reg[kRegTorchClamp] == 9);
+        assert(f.reg[kRegItarget0] == ma / 10 - 1 && f.reg[kRegItarget0 + 1] == ma / 10 - 1);
+        assert(maForItarget(itargetForMa(ma)) == ma);
     }
-    f.corrupt=true; assert(!c.on(19,49).ok); f.corrupt=false;
-    auto off=c.off(); assert(off.ok && off.writes==off.readbacks && !f.reg[kRegChanEn]);
-    Torch torch(f.bus());
-    assert(torch.request(1,400,1).lit);
-    f.reg[kRegStatus2]=kSts2Otst1;
-    assert(!torch.poll(2).lit && !f.reg[kRegChanEn]);
-    Fake hot; hot.reg[kRegStatus2]=kSts2Otst2; Torch guarded(hot.bus());
-    assert(!guarded.request(1,400,1).lit);
-    Fake shorted; shorted.reg[kRegStatus1]=1; Torch fault(shorted.bus());
-    assert(!fault.request(1,400,1).lit && !shorted.reg[kRegChanEn]);
-    // erhai under Linux, both LEDs lit: the second pair's channels read open, the real-time fault bit set. It stays on.
-    Fake open; open.reg[kRegStatus1]=0x28; open.reg[kRegIntRtSts]=0x49; Torch half(open.bus());
-    assert(half.request(1,kOnMa,0).lit && half.poll(1000).lit && open.reg[kRegChanEn]==0x0f);
-    // No duration: lit until turned off, at the rated current when none is asked for.
-    Fake idle; Torch steady(idle.bus());
-    assert(steady.request(1,kOnMa,0).lit && steady.poll(1000000).lit && steady.ma()==kOnMa);
-    // Warm at the lowest thresholds: OTST2 allows 500 mA in all, OTST1 1000 mA; the thresholds go back as found.
-    Fake warm; warm.reg[kRegThermThrsh1]=5; warm.reg[kRegThermThrsh2]=4; warm.hotAtLowest=kSts2Otst2; Torch derated(warm.bus());
-    auto lit=derated.request(1,kOnMa,0);
-    assert(lit.lit && lit.ma==500 && lit.ceilingMa==500 && warm.reg[kRegThermThrsh1]==5 && warm.reg[kRegThermThrsh2]==4);
-    assert(warm.thrsh1Lowered==0);
-    Fake v01; v01.hotAtLowest=kSts2Otst1; Torch older(v01.bus()); Survey s01; s01.revision=kRevisionV0p1; older.checkBootState(0,s01);
-    assert(older.request(1,kOnMa,0).ma==1000 && v01.thrsh1Lowered==kOtst1MinV0p1);
-    puts("four-channel torch: PASS");
+    assert(c.on(127, 127).ok && f.reg[kRegItarget0] == 9 && f.reg[kRegTorchClamp] == 9);
+    f.corrupt = true;
+    assert(!c.on(4, 9).ok);
+    f.corrupt = false;
+    auto off = c.off();
+    assert(off.ok && off.writes == off.readbacks && !f.reg[kRegChanEn]);
+
+    // The photo-flash current is never available in continuous mode.
+    Torch t(f.bus());
+    assert(t.request(1, 400, 0).ma == 100 && t.deadlineMs() == 300001);
+    assert(t.request(1000, 10, UINT32_MAX).ma == 10 && t.deadlineMs() == 300001);
+    assert(t.request(2000, 50, 1).ma == 50 && t.deadlineMs() == 3000);
+    assert(t.request(2999, 80, 1).lit && t.deadlineMs() == 3000);
+    assert(t.request(3000, 80, 1).reason == Reason::timeout && !t.lit() && !f.reg[kRegChanEn]);
+    assert(t.request(4000, 100, UINT32_MAX).lit && t.poll(303999).lit);
+    assert(!t.poll(304000).lit && !f.reg[kRegChanEn]);
+    assert(t.request(305000, 100, 1).lit);
+    t.quiesce(305001, Reason::sleep);
+    assert(!t.lit() && !f.reg[kRegChanEn] && !t.request(305002, 10, 0).lit);
+    t.resume();
+    assert(t.request(305003, 10, 1).lit && !t.quiesce(305004, Reason::shutdown).lit);
+    assert(!t.request(305005, 10, 1).lit && !f.reg[kRegChanEn]);
+
+    for (int fault = 0; fault < 6; ++fault) {
+        for (bool active : {false, true}) {
+            Fake x;
+            Torch lamp(x.bus());
+            if (active) assert(lamp.request(0, 50, 2).lit);
+            if (fault == 0) x.reg[kRegStatus1] = 1;
+            if (fault == 1) x.reg[kRegStatus1] = 8;
+            if (fault == 2) x.reg[kRegStatus2] = kSts2Otst2;
+            if (fault == 3) x.reg[kRegStatus2] = kSts2VphLow;
+            if (fault == 4) x.reg[kRegStatus2] = kSts2BclIbat;
+            if (fault == 5) x.failStatus = true;
+            assert(!lamp.request(100, 80, 1).lit && !lamp.lit() && !x.reg[kRegChanEn]);
+            if (!active) assert(!x.writes);
+        }
+    }
+    Fake live;
+    live.reg[kRegStatus1] = 0xf0;
+    Torch lamp(live.bus());
+    assert(lamp.request(1, 90, 1).lit);
+    live.reg[kRegStatus2] = kSts2Otst1;
+    assert(!lamp.poll(2).lit && !live.reg[kRegChanEn]);
+    puts("piano torch survey, wiring, current, deadline, faults and power passed");
 }

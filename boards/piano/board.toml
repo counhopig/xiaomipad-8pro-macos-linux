@@ -676,11 +676,11 @@ reserved = [
 
 [adt.chosen.erhai-torch.u64]
 # PM8550 flash LED module: SID 1, base 0xee00; piano drives factory channels 1+2 (mask 0x03), 100 mA torch / 400 mA flash.
-# TODO(piano): the base Sm8750Torch driver is hardcoded for erhai's four channels/1000 mA and will decline this node.
+# Only the continuous torch rating applies here. The pulsed photo mode has a separate timeout and current limit.
 sid = 1
 base = 0xee00
 channel-mask = 0x03
-max-milliamps = 400
+max-milliamps = 100
 spmi-core = 0x0c400000
 spmi-config = 0x0c42d000
 spmi-observer = 0x0c440000

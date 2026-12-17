@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The Sm8750Torch service's interface, header only (no link dependency): the names other code uses to reach it.
 //
-// From macOS (an administrator, IORegistryEntrySetCFProperties on the service of class "Sm8750Torch"; erhai-torch):
-//   "sm8750-torch-set"      a number: the lamp current in mA (0 = off; clamped to the 1000 mA rating), or a boolean (true = on at
+// From macOS (an administrator, IORegistryEntrySetCFProperties on the service of class "Sm8750Torch"):
+//   "sm8750-torch-set"      a number: the lamp current in mA (0 = off; clamped to the 100 mA rating), or a boolean (true = on at
 //                           the rating, false = off)
-//   "sm8750-torch-seconds"  optional, with an on: the auto-off time in seconds (none by default, 32-bit seconds)
+//   "sm8750-torch-seconds"  optional, with an on: the auto-off time in seconds (default and maximum 300 s per continuous interval)
 // Published on the service: "sm8750-torch" (the level), "sm8750-torch-survey" (level 1's summary line), "sm8750-torch-state" (one line:
 // "on 50 mA (2 x 25 mA, itarget 4), off in 287 s", "off (the time limit)", or "unavailable: <why>"), "sm8750-torch-lit" (boolean),
 // "sm8750-torch-ma" (the lamp current now, 0 when off).

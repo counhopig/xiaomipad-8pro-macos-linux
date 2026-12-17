@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Torch: the rear torch (the PM8550 flash LED module at SID 1 0xee00, both factory-wired LED pairs together). Facts and
+// Sm8750Torch: the rear torch (the PM8550 flash LED module at SID 1 0xee00, two wired channels together). Facts and
 // sources: FlashHw.h.
 //   sm8750-torch=1  a read-only survey of the SPMI arbiter and the flash module, logged; the only store is the SPMI observer
 //                   channel's read command.
@@ -164,13 +164,13 @@ void reportSurvey(const Survey &s)
     const ChannelView v = s.channel(ch);
     const unsigned ua = v.ua();
     note("flash ch%u%s: itarget %u (%u.%u mA in %s steps) strobe %02x (%s) timer %02x (%s)%s", ch,
-         (kSm8750ChannelMask & (1u << ch)) ? " (erhai's lamp)" : " (not wired on erhai)", v.itarget, ua / 1000, ua % 1000 / 100,
+         (kSm8750ChannelMask & (1u << ch)) ? " (piano lamp)" : " (not wired on piano)", v.itarget, ua / 1000, ua % 1000 / 100,
          v.torchSteps ? "5 mA" : "12.5 mA", v.strobe, strobeName(v.strobe), v.timer,
          (v.timer & kTimerEnable) ? "safety timer on" : "safety timer off", v.on ? ", ON" : "");
   }
   const Faults f = s.faults();
   note("flash status1 %02x status2 %02x status3 %02x rt %02x: %s%s%s%s%s%s%s", s.reg[kRegStatus1], s.reg[kRegStatus2],
-       s.reg[kRegStatus3], s.reg[kRegIntRtSts], f.any() ? "" : "no fault on erhai's channels", f.shortCircuit ? "SHORT " : "",
+       s.reg[kRegStatus3], s.reg[kRegIntRtSts], f.any() ? "" : "no fault on the wired channels", f.shortCircuit ? "SHORT " : "",
        f.open ? "OPEN " : "", f.timeout ? "TIMER-EXPIRED " : "", f.thermal ? "OVER-TEMPERATURE " : "",
        f.current ? "CURRENT-LIMIT " : "", f.voltage ? "LOW-SUPPLY" : "");
 }
@@ -196,12 +196,11 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
     return;
   }
   if (o.lit) {
-    note("on: %u mA (4 x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
-         o.ma, o.ma / 4, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
+    note("on: %u mA (%u x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
+         o.ma, kSm8750Channels, o.ma / kSm8750Channels, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
          o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn);
     if (askedMa && askedMa != o.ma)
-      note("on: %u mA asked, %u mA set (the limit is %u mA%s, 5 mA steps a channel)", askedMa, o.ma, o.ceilingMa,
-           o.ceilingMa < kHardMaxMa ? " after the module's over-temperature derating" : "");
+      note("on: %u mA asked, %u mA set (limit %u mA, 5 mA steps per channel)", askedMa, o.ma, kHardMaxMa);
     return;
   }
   note("off (%s): %s; %u writes, %u read back%s", what, reasonName(o.reason), r.writes, r.readbacks, r.ok ? "" : "; A STEP FAILED");
@@ -259,7 +258,7 @@ OSDefineMetaClassAndStructors(Sm8750Torch, IOService)
 IOService *Sm8750Torch::probe(IOService *provider, SInt32 *score)
 {
   readArgs();
-  if (!gArgs.level || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
+  if ((gArgs.level != 1 && gArgs.level != 2) || !OSDynamicCast(IOPlatformExpertDevice, provider)) return nullptr;
   return IOService::probe(provider, score);
 }
 
@@ -268,27 +267,21 @@ bool Sm8750Torch::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   IORegistryEntry *board = IORegistryEntry::fromPath("/chosen/erhai-torch", gIODTPlane);
   if (!board) return false;
-  auto read = [&](const char *name, uint64_t &value) {
+  auto matches = [&](const char *name, uint64_t expected) {
     auto *data = OSDynamicCast(OSData, board->getProperty(name));
     if (!data || data->getLength() != 8) return false;
     const uint8_t *b = static_cast<const uint8_t *>(data->getBytesNoCopy());
-    value = 0;
+    uint64_t value = 0;
     for (unsigned i = 0; i < 8; ++i) value |= uint64_t(b[i]) << (i * 8);
-    return true;
+    return value == expected;
   };
-  uint64_t sid, base, mask, maxMa;
-  bool valid = read("sid", sid) && read("base", base) && read("channel-mask", mask) &&
-      read("max-milliamps", maxMa) && read("spmi-core", sm8750power::kSpmiCore) &&
-      read("spmi-config", sm8750power::kSpmiCnfg) && read("spmi-observer", sm8750power::kSpmiObsv) &&
-      read("spmi-channels", kSpmiChnls);
+  const bool valid = matches("sid", kSid) && matches("base", kBase) &&
+      matches("channel-mask", kSm8750ChannelMask) && matches("max-milliamps", kHardMaxMa) &&
+      matches("spmi-core", sm8750power::kSpmiCore) && matches("spmi-config", sm8750power::kSpmiCnfg) &&
+      matches("spmi-observer", sm8750power::kSpmiObsv) && matches("spmi-channels", kSpmiChnls);
   board->release();
-  if (!valid || sid > 15 || base > 0xffff || (base & 255) || mask != kSm8750ChannelMask || maxMa != kHardMaxMa) return false;
-  kSid = uint32_t(sid); kBase = uint32_t(base); kPpid = uint16_t(sid << 8 | base >> 8);
+  if (!valid) return false;
   note("start: sm8750-torch=%u (PM8550 SID %u flash %#x, PPID %#x)", gArgs.level, kSid, kBase, kPpid);
-  if (gArgs.level > 2) {
-    note("sm8750-torch=%u: only levels 1 and 2 exist; running 2", gArgs.level);
-    gArgs.level = 2;
-  }
   if (gArgs.level == 1) note("level 1: loads only, nothing written (the SPMI observer's read command is the only store)");
   setProperty("sm8750-torch", gArgs.level, 32);
   gLock = IOLockAlloc();
@@ -383,7 +376,7 @@ void Sm8750Torch::run()
   const Torch::Outcome o = gTorch.checkBootState(nowMs(), gSurvey);
   gTorch.describe(nowMs(), gState, sizeof gState);
   IOLockUnlock(gLock);
-  note("level 2: torch control on all four channels, %u mA unless asked otherwise; writes only to PPID %#x, %u allowlisted "
+  note("level 2: torch control on channels 1 and 2, %u mA unless asked otherwise; writes only to PPID %#x, %u allowlisted "
        "registers", kOnMa, kPpid, unsigned(sizeof kWritable / sizeof kWritable[0]));
   if (o.reason == Reason::bootFoundOn) logOutcome("it was lit when the driver started", o, 0);
   publishState(this);

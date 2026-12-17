@@ -1,3 +1,11 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+[English](README.en.md)
 
-小米平板 8 Pro 的灯珠接线和额定电流与此目录中的四通道实现不同。当前 `piano` 内核集合不包含 `Sm8750Torch`，系统也不安装控制命令。`HardwareDiag` 只检查服务是否可用，服务缺失无法判断闪光灯硬件是否损坏。
+# 小米平板 8 Pro 后置补光灯
+
+内核集合包含 `Sm8750Torch`，默认不开启。启动参数决定可用的功能。
+
+* `sm8750-torch=1` 通过 SPMI 观察通道读取 PM8550 型号、APID 归属、配置和故障状态。此模式不映射写通道，也不会点灯。识别到控制器后，还需目视验证灯光。
+* `sm8750-torch=2` 在板级参数、归属、寄存器和电源检查通过后启用[管理员控制接口](Sm8750TorchClient.h)。点灯需要另行请求。软件限制连续点亮时间最多 300 秒，期间重复请求只能缩短时限。系统睡眠或关机时请求立即熄灯。
+
+[小米设备树](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts#L1211-L1224) 指定通道 1 和 2 的常亮总电流上限为 100 mA。单独的 400 mA 拍照闪光脉冲最长 300 毫秒，当前尚未实现，不能用于常亮。

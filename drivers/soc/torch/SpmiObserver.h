@@ -16,11 +16,7 @@
 
 namespace sm8750power {
 
-#ifdef KERNEL
-inline uint64_t kSpmiCore, kSpmiCnfg, kSpmiObsv;
-#else
 constexpr uint64_t kSpmiCore = 0x0c400000, kSpmiCnfg = 0x0c42d000, kSpmiObsv = 0x0c440000;
-#endif
 constexpr uint32_t kSpmiCoreBytes = 0x3000, kSpmiCnfgBytes = 0x1000, kSpmiObsvBytes = 0x8000, kSpmiMaxApids = 1024;
 constexpr uint32_t kSpmiApidMap = 0x2000, kObsvStride = 0x20, kObsvCmd = 0x00, kObsvStatus = 0x08, kObsvData0 = 0x18,
                    kObsvData1 = 0x1c;
