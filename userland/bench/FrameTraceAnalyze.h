@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Pure C11 analyzer for GPU and display FrameTrace rings (shared by erhai-bench and host unit tests).
+// Pure C11 analyzer for GPU and display FrameTrace rings (shared by piano-bench and host unit tests).
 #ifndef ERHAI_FRAME_TRACE_ANALYZE_H
 #define ERHAI_FRAME_TRACE_ANALYZE_H
 

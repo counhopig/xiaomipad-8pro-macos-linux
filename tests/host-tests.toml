@@ -1004,9 +1004,9 @@ frameworks=()
 if [ "$(uname -s)" = Darwin ]; then
   frameworks=(-framework CoreFoundation -framework CoreGraphics -framework IOKit)
 fi
-cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread userland/bench/erhai-bench.c "${frameworks[@]}" -o "$OUT/erhai-bench"
+cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread userland/bench/piano-bench.c "${frameworks[@]}" -o "$OUT/piano-bench"
 rc=0
-"$OUT/erhai-bench" --help 2>"$OUT/usage" || rc=$?
+"$OUT/piano-bench" --help 2>"$OUT/usage" || rc=$?
 test "$rc" = 2
 if [ "$(uname -s)" = Darwin ]; then
   grep -Fq 'modes [WxH]' "$OUT/usage"
@@ -1014,11 +1014,15 @@ if [ "$(uname -s)" = Darwin ]; then
 else
   grep -Fq 'touchlat [samples=50]' "$OUT/usage"
 fi
-"$OUT/erhai-bench" cpu 0.1 2
-"$OUT/erhai-bench" wakeup 0.2 1000 0
-"$OUT/erhai-bench" wakeup 0.2 1000 2
-"$OUT/erhai-bench" stream 4 3 2
-"$OUT/erhai-bench" storage "$OUT" 4 100
+rc=0
+"$OUT/piano-bench" trace 2>"$OUT/trace-usage" || rc=$?
+test "$rc" = 2
+grep -Fq 'Usage: piano-bench trace ' "$OUT/trace-usage"
+"$OUT/piano-bench" cpu 0.1 2
+"$OUT/piano-bench" wakeup 0.2 1000 0
+"$OUT/piano-bench" wakeup 0.2 1000 2
+"$OUT/piano-bench" stream 4 3 2
+"$OUT/piano-bench" storage "$OUT" 4 100
 '''
 
 [[test]]

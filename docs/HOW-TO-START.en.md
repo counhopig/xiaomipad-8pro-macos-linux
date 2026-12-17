@@ -129,8 +129,8 @@ For the light, `surveyReported` means the driver supplied a report. The app neve
 On a recent build with these tools, run each command separately in Terminal. Keep thermal protection enabled and let the device cool if it gets hot.
 
 ```sh
-/usr/local/bin/erhai-bench cpu 5 8
-/usr/local/bin/erhai-bench stream 64 10 8
+/usr/local/bin/piano-bench cpu 5 8
+/usr/local/bin/piano-bench stream 64 10 8
 /opt/erhai/libexec/erhai-metal-probe fp32
 ```
 

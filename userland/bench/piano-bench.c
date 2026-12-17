@@ -587,7 +587,7 @@ static int read_all_at(int fd, uint8_t *buf, size_t len, off_t off) {
 
 static int cmd_storage(const char *dir, unsigned mb, unsigned rand_ops) {
     char path[512];
-    int plen = snprintf(path, sizeof(path), "%s/erhai-bench-io.%ld.bin", dir, (long)getpid());
+    int plen = snprintf(path, sizeof(path), "%s/piano-bench-io.%ld.bin", dir, (long)getpid());
     if (plen <= 0 || (size_t)plen >= sizeof(path)) {
         fprintf(stderr, "storage: path too long\n");
         return 2;
@@ -777,13 +777,13 @@ static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen,
 
 static int cmd_trace(int argc, char **argv) {
     if (argc < 3) {
-        fprintf(stderr, "Usage: erhai-bench trace on|off|dump <gpu.bin> <disp.bin>|capture [seconds=10] [prefix]|analyze <gpu.bin> <disp.bin> [refresh_hz=120]\n");
+        fprintf(stderr, "Usage: piano-bench trace on|off|dump <gpu.bin> <disp.bin>|capture [seconds=10] [prefix]|analyze <gpu.bin> <disp.bin> [refresh_hz=120]\n");
         return 2;
     }
     const char *sub = argv[2];
     if (!strcmp(sub, "analyze")) {
         if (argc < 5) {
-            fprintf(stderr, "Usage: erhai-bench trace analyze <gpu.bin> <disp.bin> [refresh_hz=120]\n");
+            fprintf(stderr, "Usage: piano-bench trace analyze <gpu.bin> <disp.bin> [refresh_hz=120]\n");
             return 2;
         }
         double hz = argc > 5 ? strtod(argv[5], NULL) : 120.0;
@@ -821,7 +821,7 @@ static int cmd_trace(int argc, char **argv) {
     }
     if (!strcmp(sub, "dump")) {
         if (argc < 5) {
-            fprintf(stderr, "Usage: erhai-bench trace dump <gpu.bin> <disp.bin>\n");
+            fprintf(stderr, "Usage: piano-bench trace dump <gpu.bin> <disp.bin>\n");
             return 2;
         }
         uint8_t *gb = NULL, *db = NULL;
@@ -1053,7 +1053,7 @@ static int cmd_touchlat(unsigned samples, unsigned settle_ms, int x0, int y0, in
     uset.id.bustype = BUS_VIRTUAL;
     uset.id.vendor = 0x1d6b;
     uset.id.product = 0xe4a1;
-    snprintf(uset.name, sizeof(uset.name), "erhai-bench-touch");
+    snprintf(uset.name, sizeof(uset.name), "piano-bench-touch");
     if (ioctl(ufd, UI_DEV_SETUP, &uset) < 0 || ioctl(ufd, UI_DEV_CREATE) < 0) {
         fprintf(stderr, "touchlat: uinput UI_DEV_CREATE failed: %s\n", strerror(errno));
         close(ufd);

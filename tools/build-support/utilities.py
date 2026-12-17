@@ -19,7 +19,7 @@ BINARIES = (
     'usr/local/bin/hardware-diag',
     f'Applications/{STATUS_APP}.app/Contents/MacOS/{STATUS_APP}',
     'Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag',
-    'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
+    'usr/local/bin/piano-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
     'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald',
 )
 DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
@@ -101,9 +101,9 @@ def _container_compile():
     cc = '/usr/lib/ccache/clang'
     ld = str(PROJECT / 'tools/build-support/darwin-ld')
     signer = '/build/graphics-tools/rcodesign'
-    for name, folder, src_file, frameworks in [
-        ('gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
-        ('erhai-bench', 'bench', 'erhai-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),
+    for name, identifier, folder, src_file, frameworks in [
+        ('gop-shot', 'org.erhai.gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
+        ('piano-bench', 'org.unixnu.piano-bench', 'bench', 'piano-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),
     ]:
         source = PROJECT / 'userland' / folder
         obj = work / (name + '.o')
@@ -114,7 +114,7 @@ def _container_compile():
                         '-syslibroot', sdk, '-o', binary, obj,
                         *(v for f in frameworks for v in ('-framework', f)), '-lSystem'], check=True)
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
-                        'org.erhai.' + name, binary], check=True)
+                        identifier, binary], check=True)
     subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,

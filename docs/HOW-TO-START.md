@@ -129,8 +129,8 @@ python3 tools/install \
 在包含这些工具的新版系统中打开终端。逐条运行，保留温控，明显发热时暂停并等待降温。
 
 ```sh
-/usr/local/bin/erhai-bench cpu 5 8
-/usr/local/bin/erhai-bench stream 64 10 8
+/usr/local/bin/piano-bench cpu 5 8
+/usr/local/bin/piano-bench stream 64 10 8
 /opt/erhai/libexec/erhai-metal-probe fp32
 ```
 
