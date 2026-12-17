@@ -20,7 +20,7 @@ Additional cross-platform subcommands (same source and compiler on both OSes):
 - `erhai-bench storage <dir> [mb=256] [rand_ops=4000]`: 1 MiB sequential read/write and 4 KiB random read/write on a temporary file inside `<dir>` (`F_NOCACHE` on macOS, `O_DIRECT` + `fsync` on Linux), unlinked on exit.
 - `erhai-bench trace <on|off|dump|capture [s=10] [prefix]|analyze <gpu.bin> <disp.bin>>`: toggles and reads the default-off `Sm8750Gpu` and `NativeGopDisplay` timeline rings (`machdep.erhai_trace_{gpu,display}[_on]`), emitting JSON frame intervals and per-stage latency breakdown (submit, GPU render, fence wait, DPU flip latch, GPU frequency).
 - `erhai-bench touchlat [samples=50] [settle_ms=150]` runs on Linux and measures the latency from a `uinput` touch move to the first `drm_vblank_event_delivered` event.
-- `erhai-bench telemetry [s=10]`: samples CPU cluster frequency residency deltas, GPU frequency, and battery current/voltage/temperature.
+- `erhai-bench telemetry [s=10]` reports CPU frequency residency deltas per cluster and battery current, voltage and temperature (°C). GPU frequency sampling is available only on Linux.
 - `erhai-bench modes [WxH]` (macOS): lists the main display's modes, HiDPI modes included; with `WxH` it switches the session to the HiDPI mode of that size. Run it in the console user's session.
 
 Keep resolution, refresh rate, power, initial temperature, thread count, tool version and interaction script identical. Run each configuration at least three times, retain individual results and report the median. Compare mode=0, mode=2 and Ubuntu with the same compiled workload; record temperatures and frequency readback. Measure frames separately over identical interaction windows, without concurrent CPU stress.
