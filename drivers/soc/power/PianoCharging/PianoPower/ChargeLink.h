@@ -463,7 +463,7 @@ class ChargeLink {
   bool due(const PianoMca &m, const LinkView &v) const
   {
     if (!m.external) return false;
-    if (force_ || m.cycles != lastCycles_ || v.wakes != st.wakes) return true;
+    if (force_ || m.links != boardLinks_ || m.cycles != lastCycles_ || v.wakes != st.wakes) return true;
     const bool handover = v.willSleep || v.shutdown;
     if (!handover && st.attached && (in.valid & PIANO_CHG_IN_TYPEC) && in.typec_source) {
       const bool busValid = piano_mca_has(&m, McaBusVoltage);
@@ -479,16 +479,26 @@ class ChargeLink {
   {
     o = LinkOutcome();
     if (!m.external) return;
+    if (m.links != boardLinks_) {
+      // Relink drops the codec queue and its late slot, not a stop already handed to GLINK.
+      boardLinks_ = m.links;
+      boardNoted_ = false;
+      disableObligation_ = stopOutstanding();
+      sentStop_ = lateStop_ = false;
+      st.disabled = disableObligation_;
+      st.enable_set = 0xff;   // unknown in the new generation (ChargePolicy.h, enable_set)
+      st.pending = 0;   // shutdown may be the first policy entry, before decide_inner forgets the lost generation
+      requestDecision();
+    }
     const bool handover = v.willSleep || v.shutdown;
     if (!v.chargerPdUp) {
       if (st.volt_want_prop == PIANO_CHG_PPS || cfg.hv_caps || m.source_aicl) cancelQueued(m);
       if (!pdNoted_) {pdNoted_ = true; o.waitingPd = true;}
-      if (handover) o.handoverReady = !st.disabled && !st.pending && !(cfg.writes && cfg.limit);
+      if (handover) o.handoverReady = !st.disabled && !st.pending && !m.queued && !m.sent_write && !(cfg.writes && cfg.limit);
       hold = false;
       return;
     }
     pdNoted_ = false;
-    if (m.links != boardLinks_) {boardLinks_ = m.links; boardNoted_ = false;}
     // chg-events (2026-12-01): the bus-online edge decides at the read answer, not at the cycle end. The firmware's type-2
     // "changed" notification re-reads the bus first (field 0, McaBusVoltage; PianoMca.c piano_mca_receive), so a plug/unplug is
     // decided at that first answer (notification -> decision in 1-2 exchanges, measured 0.6-2.4 s before) instead of waiting for
@@ -522,6 +532,10 @@ class ChargeLink {
     in.pps_contract_revoked = ppsContractRevoked_;
     ppsContractRevoked_ = false;
     if (!wasOwnBus && (in.valid & PIANO_CHG_IN_OWN_BUS)) cancelQueued(m);
+    // An earlier enable proves nothing about the next stop, even one still queued.
+    // Capture its origin before post-plan cancellation can change disabled.
+    const bool unsubmittedStop = st.disabled && !stopOutstanding();
+    if (st.disabled && st.enable_set == 1) st.enable_set = 0xff;
     if (v.shutdown) piano_charge_shutdown(&cfg, &in, &st, &plan);
     else piano_charge_decide(&cfg, &in, &st, &plan);
     if (buckPps && (handover || st.volt_want_prop != PIANO_CHG_PPS ||
@@ -543,8 +557,27 @@ class ChargeLink {
     }
     for (unsigned i = 0; i < plan.writes; ++i) {
       const PianoChargeWrite &w = plan.write[i];
+      // A policy deadline can expire before the stop reaches the transport. In that case
+      // drop the unsent stop instead of replacing it with an unowned lift. A recharge pulse
+      // (planned only when !disabled) is not lifting a stop.
+      if (w.property == PIANO_CHG_ENABLE && w.value && unsubmittedStop) {
+        discardUnsent(m, PIANO_CHG_ENABLE, 0);
+        if (!m.sent_write || m.queue[0].property != PIANO_CHG_ENABLE)
+          st.pending &= uint8_t(~(1u << PIANO_CHG_S_ENABLE));
+        st.disabled = 0;
+        if (handover && !plan.sleep_ready) requestDecision();
+        continue;
+      }
       const int r = piano_mca_queue(&m, w.property, w.value, w.bytes);
-      if (!r) {o.queued++; queuedTotal++; continue;}
+      if (!r) {
+        // Revoking old work after planning may have cleared the same slot. Restore
+        // the admitted plan's pending state, never an assertion of transport handoff.
+        st.pending |= uint8_t(1u << w.slot);
+        if (w.property == PIANO_CHG_ENABLE && !w.value) st.disabled = 1;
+        o.queued++;
+        queuedTotal++;
+        continue;
+      }
       if (r == -2) {o.full++; continue;}   // left pending: the policy plans it again after 10 s
       piano_charge_ack(&st, w.property, w.value, -1);
       o.refused++;
@@ -552,8 +585,16 @@ class ChargeLink {
       o.refusedProperty = w.property;
       o.refusedValue = w.value;
     }
+    // A surviving opposite successor can still be queued after the new decision got
+    // an identical cached ACK (or is waiting for the previous pending deadline).
+    // Detached input also reports charge=0, while the policy explicitly restores an owned stop.
+    if (plan.why_off != PIANO_CHG_OFF_NONE) discardUnsent(m, PIANO_CHG_ENABLE, 1);
+    else if (handover && unsubmittedStop) {
+      discardUnsent(m, PIANO_CHG_ENABLE, 0);
+      st.disabled = 0;
+    }
     hold = plan.hold_awake && !handover;
-    o.handoverReady = handover && plan.sleep_ready;
+    o.handoverReady = handover && plan.sleep_ready && !m.queued && !m.sent_write;
     if (plan.cls != shown_.cls || plan.icl_ma != shown_.icl || plan.fcc_ma != shown_.fcc || plan.hv != shown_.hv ||
         plan.charge != shown_.charge || plan.icl_why != shown_.why || (hold ? 1 : 0) != shown_.hold) {
       shown_ = {plan.cls, plan.hv, plan.charge, plan.icl_why, uint8_t(hold ? 1 : 0), plan.icl_ma, plan.fcc_ma};
@@ -659,10 +700,11 @@ class ChargeLink {
         m.queue[dst++] = m.queue[i];
       } else {
         const int slot = piano_charge_write_slot(prop);
-        if (slot >= 0) st.pending &= uint8_t(~(1u << slot));
+        if (slot >= 0 && (!m.sent_write || slot != piano_charge_write_slot(m.queue[0].property)))
+          st.pending &= uint8_t(~(1u << slot));
         // Cancellation is not a firmware refusal. An unsent stop alone
         // creates no right to lift a firmware-owned disable afterwards.
-        if (prop == PIANO_CHG_ENABLE && !m.queue[i].value && !disableObligation_) st.disabled = 0;
+        if (prop == PIANO_CHG_ENABLE) st.disabled = stopOutstanding();
         force_ = true;
       }
     }
@@ -672,22 +714,61 @@ class ChargeLink {
   // Called only when the owner hands this serialized request to GLINK.
   void sent(const PianoMca &m)
   {
-    if (m.sent_write && m.queued && m.queue[0].property == PIANO_CHG_ENABLE && !m.queue[0].value)
-      disableObligation_ = true;
+    if (m.sent_write && m.queued && m.queue[0].property == PIANO_CHG_ENABLE && !m.queue[0].value) {
+      sentStop_ = true;
+      st.disabled = 1;
+    }
   }
 
   // The codec answered a write (McaWritten): the policy learns the result; a taken limit, enable or voltage is read back next cycle.
-  void answered(const PianoMca &m, uint64_t now = 0, bool late = false)
+  void answered(PianoMca &m, uint64_t now = 0, bool late = false)
   {
     if (!m.external) return;
-    if (m.last_property == PIANO_MCA_PPS && late) return;   // a timed-out renew cannot extend the PPS deadline
+    if (late) lateStop_ = false;
+    if (late && (m.late_replaced || m.last_property == PIANO_MCA_PPS)) return;   // never renew PPS from a timed-out request
     answers++;
     const int32_t result = m.last_property == PIANO_MCA_PPS && piano_charge_pps_expired(&st, now) ? -60 : m.last_result;
-    piano_charge_ack(&st, m.last_property, m.last_value, result);
-    if (!result && now && m.last_property == PIANO_MCA_ICL && st.aicl_floor && m.last_value > st.aicl_floor)
-      st.aicl_watch_ms = now;
+    // A newer intention in the same slot still needs its own answer, even for a different
+    // voltage property. A sent head may be a successor only when answering a late sequence.
+    const int answeredSlot = piano_charge_write_slot(m.last_property);
+    bool pending = false, stopQueued = false;
+    for (unsigned i = m.sent_write && !late ? 1 : 0; i < m.queued; ++i) {
+      const auto &w = m.queue[i];
+      if (answeredSlot >= 0 && piano_charge_write_slot(w.property) == answeredSlot)
+        pending = (st.pending & (1u << answeredSlot)) != 0;
+      if ((i || !m.sent_write) && w.property == PIANO_CHG_ENABLE && !w.value) stopQueued = true;
+    }
+    // Timeouts already count once. An older answer is still evidence about the old word,
+    // but neither an error nor a success belongs to the retry budget of its replacement.
+    const bool different = answeredSlot >= 0 && st.want[answeredSlot] != m.last_value;
+    if (result && (late || pending || different)) {
+      if (!late && !pending && answeredSlot >= 0) st.pending &= uint8_t(~(1u << answeredSlot));
+      if (answeredSlot >= 0 && st.sleeping) st.handover_fault = 1;
+    } else {
+      const uint8_t tries = different ? st.tries[answeredSlot] : 0;
+      piano_charge_ack(&st, m.last_property, m.last_value, result);
+      if (different) st.tries[answeredSlot] = tries;
+      if (pending) st.pending |= uint8_t(1u << answeredSlot);
+    }
+    // The codec can prepare a write even if the transport is full. Only sent() proves
+    // handoff. If a second timeout displaces an unanswered stop, keep its obligation.
+    if (!late && m.late_pending && m.late_seq == m.seq && m.last_result == -60) {
+      disableObligation_ |= lateStop_;
+      lateStop_ = sentStop_ && m.last_property == PIANO_CHG_ENABLE && !m.last_value;
+    }
+    if (m.last_property == PIANO_CHG_ENABLE) {
+      if (!late) sentStop_ = false;
+      if (!result) {
+        disableObligation_ = !m.last_value;
+        if (!late) lateStop_ = false;
+      }
+      st.disabled = stopOutstanding() || stopQueued;
+      // A late refusal can remove the only basis for lifting a stop while a read or a lower limit is ahead.
+      if (result && !m.last_value && !st.disabled) discardUnsent(m, PIANO_CHG_ENABLE, 1);
+    }
     if (result) return;
-    if (m.last_property == PIANO_CHG_ENABLE) disableObligation_ = m.last_value == 0;
+    if (now && m.last_property == PIANO_MCA_ICL && st.aicl_floor && m.last_value > st.aicl_floor)
+      st.aicl_watch_ms = now;
     const int slot = m.last_property == PIANO_MCA_ICL ? 0 : m.last_property == PIANO_MCA_CHARGE_ENABLE ? 1
                      : m.last_property == PIANO_MCA_PD_FIXED || m.last_property == PIANO_MCA_PPS ? 2 : -1;
     if (slot >= 0) rb_[slot] = Pending{m.last_property, m.last_value, m.cycles, true};
@@ -702,6 +783,23 @@ class ChargeLink {
   }
 
  private:
+  void discardUnsent(PianoMca &m, uint32_t property, uint32_t value)
+  {
+    const int slot = piano_charge_write_slot(property);
+    unsigned dst = 0;
+    bool survives = false;
+    for (unsigned i = 0; i < m.queued; ++i) {
+      const auto &w = m.queue[i];
+      if ((i || !m.sent_write) && w.property == property && w.value == value) continue;
+      if (piano_charge_write_slot(w.property) == slot) survives = true;
+      m.queue[dst++] = w;
+    }
+    // sleep_ready was computed before cancellation. A lone unsent command has no readback to wake the caller.
+    if (lastHandover_ && !plan.sleep_ready && dst != m.queued) requestDecision();
+    if (!survives && slot >= 0 && dst != m.queued) st.pending &= uint8_t(~(1u << slot));
+    m.queued = uint8_t(dst);
+  }
+
   bool ppsEnabled() const {return piano_charge_pps_enabled(&cfg);}
   bool mode2Pps() const {return cfg.hv == 2 && st.volt_want_prop == PIANO_CHG_PPS;}
 
@@ -722,7 +820,8 @@ class ChargeLink {
   uint32_t lastCycles_ = 0, answersAtDecision_ = 0, boardLinks_ = 0;
   uint32_t contractGeneration_ = 0;
   bool contractWasFresh_ = false, ppsContractRevoked_ = false;
-  bool force_ = false, disableObligation_ = false;
+  bool force_ = false, disableObligation_ = false, sentStop_ = false, lateStop_ = false;
+  bool stopOutstanding() const {return disableObligation_ || sentStop_ || lateStop_;}
   int8_t cableCc_ = -1, cableVbus_ = -1, ucsiSink_ = -1;
   bool ucsiReplug_ = false;
   int8_t online_ = -1;   // the last bus-online sample: -1 unknown, 0 below, 1 at/above the policy's 4 V attach term (ChargePolicy.c ONLINE_MV)

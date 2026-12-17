@@ -91,7 +91,7 @@ void piano_mca_link(PianoMca *m, int up)
     m->settled = 0;
     m->cp_high_current = m->cp_buck_owned = 0;
     m->source_uncertain = 0;
-    m->late_pending = 0;   /* an answer from before the link belongs to another generation */
+    m->late_pending = m->late_replaced = 0;   /* an answer from before the link belongs to another generation */
     if (!up) {m->pan_enable = 0; return;}
     m->links++;
     m->icl_set = m->fcc_set = 0;   /* a started firmware is on its defaults */
@@ -123,6 +123,7 @@ static void skip_to_wanted(PianoMca *m)
 void piano_mca_refresh(PianoMca *m)
 {
     if (m->cursor != NO_CYCLE) {m->refresh_wanted = 1; return;}
+    m->refresh_wanted = 0;
     m->cursor = 0;
     skip_to_wanted(m);
 }
@@ -285,6 +286,8 @@ uint32_t piano_mca_next(PianoMca *m, uint8_t out[PIANO_MCA_REQUEST_BYTES])
         for (unsigned i = 1; i < m->queued; ++i) m->queue[i - 1] = m->queue[i];
         m->queued--;
     }
+    /* The owner may have cancelled the last unsent successor since the last completed write. */
+    if (!m->queued && m->cursor == NO_CYCLE && m->refresh_wanted) piano_mca_refresh(m);
     if (m->cursor == NO_CYCLE || m->cursor >= McaFields) return 0;
     zero(out, PIANO_MCA_REQUEST_BYTES);
     header(out, PIANO_MCA_OWNER, PIANO_MCA_OP_READ);
@@ -375,8 +378,11 @@ uint32_t piano_mca_pdo_fixed(const PianoMca *m, uint32_t mv)
 
 static int queue_into(PianoMca *m, uint32_t property, uint32_t value, uint8_t bytes, unsigned room)
 {
-    for (unsigned i = 0; i < m->queued; ++i)
+    /* The reply echoes the property and sequence but not the word. Until completion queue[0] is its only record. */
+    for (unsigned i = m->sent_write ? 1 : 0; i < m->queued; ++i)
         if (m->queue[i].property == property) {m->queue[i].value = value; m->queue[i].bytes = bytes; return 0;}
+    if (m->sent_write && m->queue[0].property == property && m->queue[0].value == value && m->queue[0].bytes == bytes)
+        return 0;
     if (m->queued >= room) return -2;
     m->queue[m->queued].property = property;
     m->queue[m->queued].value = value;
@@ -548,6 +554,7 @@ static void drop_write(PianoMca *m)
     for (unsigned i = 1; i < m->queued; ++i) m->queue[i - 1] = m->queue[i];
     m->queued--;
     if (!m->queued) {m->refresh_wanted = 0; piano_mca_refresh(m);}  /* read the results back */
+    else if (m->external && m->cursor == NO_CYCLE) m->refresh_wanted = 1;
 }
 
 void piano_mca_timeout(PianoMca *m)
@@ -570,6 +577,7 @@ void piano_mca_timeout(PianoMca *m)
         m->last_result = -60;
         if (m->source_reads && m->late_pending) m->source_uncertain = 1;
         m->late_pending = 1;
+        m->late_replaced = 0;
         m->late_seq = m->seq;
         m->late_property = m->queue[0].property;
         m->late_value = m->queue[0].value;
@@ -699,7 +707,7 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         m->last_property = property;
         m->last_value = m->late_value;
         m->last_result = (int32_t)retcode;
-        if (!retcode) taken(m, property, m->late_value);
+        if (!retcode && !m->late_replaced) taken(m, property, m->late_value);
         return McaLateWritten;
     }
     if (m->aux && m->aux->in_flight && m->in_flight && seq == m->seq && property == m->sent_property && opcode == m->sent_opcode) {
@@ -733,8 +741,14 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         m->last_property = property;
         m->last_value = value;
         m->last_result = (int32_t)retcode;
-        if (!retcode) taken(m, property, value);
-        else m->writes_failed++;
+        if (!retcode) {
+            if (m->late_pending) {
+                const int slot = piano_charge_write_slot(property);
+                if (property == m->late_property || (slot >= 0 && slot == piano_charge_write_slot(m->late_property)))
+                    m->late_replaced = 1;
+            }
+            taken(m, property, value);
+        } else m->writes_failed++;
         m->events |= McaEvWrite;
         drop_write(m);
         return McaWritten;

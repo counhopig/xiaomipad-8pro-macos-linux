@@ -153,7 +153,7 @@ typedef struct {
     uint8_t source_reads, source_blocks_writes, source_uncertain;
     uint32_t seq, sent_property, sent_opcode;
     /* the writes the policy queued, sent between cycles; sent_write: one of them is in flight (the built-in policy uses 4 entries,
-     * an external one all 6) */
+     * an external one all 8) */
     struct {uint32_t property, value; uint8_t bytes;} queue[8];
     uint8_t queued, sent_write;
     /* the policy: 0 reads only, 1 writes at 5 V; hv_allowed adds the 9 V request */
@@ -165,7 +165,7 @@ typedef struct {
     uint32_t icl_max;                /* external: the input limit admitted up to this (the stepped Rp limit, <= 3000; 0: 1600) */
     /* the last write the owner's timer gave up on: its answer may still come (the firmware answered limit writes after the window
      * on 2026-11-12 and applied them; McaLateWritten) */
-    uint8_t late_pending;
+    uint8_t late_pending, late_replaced;   /* a newer ACK in the same slot makes this late result diagnostic only */
     uint32_t late_seq, late_property, late_value, late_answers;
     /* the last 0x800a answer that matched nothing (McaIgnored): opcode, property, sequence, and the sequence then in flight */
     uint32_t ignored_answers, ignored_opcode, ignored_property, ignored_seq, ignored_retcode, ignored_in_flight;
@@ -250,7 +250,7 @@ void piano_mca_use_external_policy(PianoMca *m, int stop, int pps, int qc3);
 void piano_mca_allow_cp(int pps, int qc);
 void piano_mca_allow_icl(PianoMca *m, uint32_t max_ma);
 #define PIANO_MCA_ICL_MAX_RP 3000u    /* the Type-C current's 3.0 A at 5 V */
-/* A write the external policy wants, queued for the gap after this cycle (one per property: a later value replaces a queued one).
+/* A write the external policy wants, queued for the gap after this cycle (one unsent word per property, never replacing a sent word).
  * Returns 0 queued, -1 refused (outside piano_mca_write_allowed_for, or no policy), -2 the queue is full. */
 int piano_mca_queue(PianoMca *m, uint32_t property, uint32_t value, uint8_t bytes);
 /* The board configuration of this link is through (taken, given up after five cycles, or not allowed): the policy may write. */
