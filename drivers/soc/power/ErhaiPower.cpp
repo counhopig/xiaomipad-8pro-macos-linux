@@ -539,6 +539,24 @@ static uint32_t droppedFrames() {
 }
 #endif
 
+#if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+// Publish rejected tuples separately. They must never populate SourcePDOs.
+static void sourceTrace(uint64_t now, bool committed) {
+    if (mode != McaMode::Observe) return;
+    static bool visible;
+    const auto &source = busInput.source;
+    if (visible && (committed || !source.current(session.contract,now))) {
+        runtime.service->removeProperty("McaSourceTrace");
+        visible = false;
+    }
+    if (committed) {
+        char text[512];
+        if (source.trace(session.contract,now,text,snprintf))
+            visible = runtime.service->setProperty("McaSourceTrace",text);
+    }
+}
+#endif
+
 static void dispatch(const Frame &f, uint64_t now) {
     if (f.epoch != session.epoch || f.pd != session.pd || !session.ready) return;
 #if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
@@ -580,10 +598,12 @@ static void dispatch(const Frame &f, uint64_t now) {
     }
     if (pbat_le32(f.bytes) == SM8750_CONTRACT_OWNER) {
 #if ERHAI_POWER_USE_BQ27Z561
+        const auto prior = c.seq;
         busInput.source.check(c, now, droppedFrames());
 #endif
         int change = sm8750_contract_receive(&c, now, f.bytes, f.size);
 #if ERHAI_POWER_USE_BQ27Z561
+        if (prior != c.seq) sourceTrace(now,true);
         if (change < 0 || c.notify_pending) busInput.cancel(c);
         if (change == 2 && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE) publishedRating = true;
 #endif
@@ -1170,6 +1190,9 @@ static void worker(void *, wait_result_t) {
         }, reviewing());
 #endif
         pumpPen(ready, now);
+#if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+        sourceTrace(uptimeMs(),false);
+#endif
         feedPump(now);
         publishPresence();
         IOLockLock(runtime.lock);

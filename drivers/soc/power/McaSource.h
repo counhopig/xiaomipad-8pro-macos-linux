@@ -75,6 +75,11 @@ class McaSource {
     unsigned step = FirstState;
     bool armed = false, pending = false;
     uint32_t offers[7][3] = {};
+    // Diagnostic data only. Never supply an unverified list to the contract.
+    const char *result = nullptr;
+    uint32_t state = 0, errorCode = 0;
+    unsigned reads = 0;
+    bool haveState = false, haveList = false;
 
     uint32_t property() const { return step == FirstList || step == SecondList ? kPdos : kPdState; }
 
@@ -83,6 +88,9 @@ public:
 
     void begin(const Sm8750ChargeContract &c, uint64_t now, uint32_t dropped, bool os4) {
         armed = os4 && c.pdo_fallback && !(c.features & 16u) && !c.connector_event;
+        result = armed ? "interrupted" : !os4 ? "firmware" : (c.features & 16u) ? "ucsi" : "not-armed";
+        reads = errorCode = state = 0;
+        haveState = haveList = false;
         step = FirstState;
         pending = false;
         statusAt = now;
@@ -95,6 +103,7 @@ public:
         armed = pending = false;
     }
     void changed(Sm8750ChargeContract &c) {
+        result = c.seq == seq ? "changed" : nullptr;
         revoke(c);
         if (c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE) {
             sm8750_contract_clear_source(&c);
@@ -117,6 +126,7 @@ public:
         if (step == FirstState && !pending) firstRead = now;
         if (now - firstRead >= 1000 || c.notify_pending || !c.stage_pd ||
             !c.stage_connected || !c.stage_sink || !c.stage_rdo) {
+            result = now - firstRead >= 1000 ? "timeout" : "status";
             revoke(c);
             return false;
         }
@@ -126,28 +136,63 @@ public:
             while (n && !(offers[n-1][0] | offers[n-1][1] | offers[n-1][2])) --n;
             c.stage_pdos = (uint8_t)piano_contract_firmware_pdos(offers, n, c.stage_pdo);
             Sm8750ContractDecoded selected;
-            if (!sm8750_contract_decode(c.stage_pdo, c.stage_pdos, c.stage_rdo, &selected)) revoke(c);
+            if (!sm8750_contract_decode(c.stage_pdo, c.stage_pdos, c.stage_rdo, &selected)) {
+                result = !n ? "empty" : !c.stage_pdos ? "invalid-list" : "rdo-mismatch";
+                revoke(c);
+            } else result = "decoded";
             return false;
         }
-        if (step == Failed || !read(property(), request)) { revoke(c); return false; }
+        if (step == Failed || !read(property(), request)) {
+            if (step != Failed) result = "not-submitted";
+            revoke(c);
+            return false;
+        }
+        ++reads;
         pending = true;
+        return true;
+    }
+    // Only the commit advances seq. A CCI notification can return the
+    // same dispatch code as a commit without publishing a new snapshot.
+    bool current(const Sm8750ChargeContract &c, uint64_t now) const {
+        return result && c.seq == seq+1 && c.linked && c.connected && c.pd && c.sink &&
+               !c.connector_event && sm8750_contract_status_fresh(&c,now);
+    }
+    template<class Format>
+    bool trace(const Sm8750ChargeContract &c, uint64_t now, char (&out)[512], Format format) const {
+        if (!current(c,now)) return false;
+        const char *why = step == Complete && armed ? (c.valid ? "matched" : "discarded") : result;
+        int used = format(out,sizeof out,"seq=%u rdo=%08x %s reads=%u error=%u state=%s%u",
+                          c.seq,c.rdo,why,reads,errorCode,haveState ? "" : "unknown/",state);
+        if (used < 0 || unsigned(used) >= sizeof out) return false;
+        if (haveList) for (const auto &p : offers) {
+            int n = format(out+used,sizeof out-used," %u/%u/%u",p[0],p[1],p[2]);
+            if (n < 0 || unsigned(n) >= sizeof out-used) return false;
+            used += n;
+        }
         return true;
     }
     bool busy() const { return pending; }
     void receive(uint32_t prop, uint32_t serial, uint32_t error, const uint8_t *payload) {
         if (!pending || request != serial || prop != property()) return;
         pending = false;
-        if (error || (prop == kPdState && sm8750_contract_u32(payload) != kSinkReady)) {
+        errorCode = error;
+        if (!error && prop == kPdState) {
+            state = sm8750_contract_u32(payload);
+            haveState = true;
+        }
+        if (error || (prop == kPdState && state != kSinkReady)) {
+            result = error ? "refused" : "not-ready";
             step = Failed;
             return;
         }
         if (prop == kPdos) {
             for (unsigned i = 0; i < 7; ++i) for (unsigned j = 0; j < 3; ++j) {
                 const uint32_t v = sm8750_contract_u32(payload + 12*i + 4*j);
-                if (step == SecondList && offers[i][j] != v) { step = Failed; return; }
+                if (step == SecondList && offers[i][j] != v) { result = "different"; step = Failed; return; }
                 offers[i][j] = v;
             }
         }
+        if (prop == kPdos) haveList = true;
         ++step;
     }
 };

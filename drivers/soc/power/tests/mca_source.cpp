@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // OS4 PD reads use the same serial and UCSI commit point as scalar telemetry.
 #include <cassert>
+#include <cstdio>
 #include <cstring>
 #include <initializer_list>
 #include "McaInput.h"
@@ -27,6 +28,11 @@ struct Sink {
         c.stage_rdo = 0x7301f42bu;
         c.stage_flags = 11u << 16;
         c.stage = Sm8750ContractVerify;
+    }
+    bool trace(const char *expected) {
+        char text[512]{};
+        bool shown = in.source.trace(c, now, text, snprintf);
+        return expected ? shown && strstr(text,expected) : !shown;
     }
     bool next() {
         in.source.check(c, now, 4);
@@ -88,7 +94,10 @@ int main() {
     for (bool fixed : {false, true}) {
         Sink s;
         if (fixed) s.c.stage_rdo = 0x1304b12cu;
-        s.stage(); s.complete(); s.complete();
+        s.stage(); s.complete();
+        assert(s.trace(nullptr)); // notification and Verify are not a commit
+        s.complete();
+        assert(s.trace("matched") && s.trace("3300/11000/2150"));
         const auto &c = s.c;
         assert(c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.mv == 5000);
         assert(c.ma == (fixed ? 3000 : 2150) && c.object == (fixed ? 1 : 7));
@@ -143,6 +152,28 @@ int main() {
     hole.c.stage_rdo = 0x2304b12cu;
     hole.read(); hole.read(); hole.read(); hole.read();
     assert(!hole.next() && !hole.c.stage_pdos);
+    for (auto *s : {&changed,&expired,&down,&error,&late,&hole}) {
+        s->complete(); s->complete();
+        assert(s->trace("7301f42b") || s == &hole);
+    }
+    assert(changed.trace("different") && expired.trace("timeout") && late.trace("timeout"));
+    assert(down.trace("not-ready") && down.trace("state=1"));
+    assert(error.trace("error=1") && error.trace("state=unknown"));
+    assert(hole.trace("rdo-mismatch"));
+    Sink malformed;
+    malformed.read(); malformed.read(104,6000); malformed.read(); malformed.read(104,6000);
+    assert(!malformed.next());
+    malformed.complete(); malformed.complete();
+    assert(malformed.trace("invalid-list") && malformed.trace("3300/11000/6000"));
+    malformed.in.source.begin(malformed.c,malformed.now,4,true);
+    assert(malformed.trace(nullptr));
+    malformed.c.stage = Sm8750ContractVerify;
+    malformed.read(24,0);
+    assert(!malformed.next());
+    malformed.complete(); malformed.complete();
+    assert(malformed.trace("state=0") && !malformed.trace("3300/11000"));
+    malformed.in.source.changed(malformed.c);
+    assert(malformed.trace(nullptr));
     uint8_t notification[272]{};
     pbat_put32(notification, PBM_OWNER);
     pbat_put32(notification+4, PBM_TYPE_NOTIFY);
