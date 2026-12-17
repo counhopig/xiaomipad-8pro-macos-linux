@@ -826,6 +826,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(build_mod['video_version'](), v0)
         test_file.write_text(orig_test)
 
+    def test_piano_torch_installs_as_an_executable(self):
+        entries = runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))['install_entries']
+        command = self.root / 'usr/local/bin/piano-torch'
+        command.parent.mkdir(parents=True)
+        command.touch(mode=0o644)
+        self.assertEqual(dict(entries(self.root))[command], 0o755)
+
     def test_userland_keys_track_their_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'tools', 'userland', 'drivers', 'VERSION'])
         self.assertFalse((repo / 'tools/build-support/bluetooth.py').exists())
@@ -869,6 +876,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), diagnostics, and VERSION.
         for rel in (
             'userland/gop-shot/gop-shot.c',
+            'userland/torch/main.c',
+            'userland/torch/args.h',
             'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/erhai-osk.m',
             'userland/thermald/erhai-thermald.c',

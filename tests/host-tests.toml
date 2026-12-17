@@ -700,6 +700,11 @@ c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "piano-torch-cli"
+paths = ["userland/torch/"]
+run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/torch/tests/args_host.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "torch-core"
 paths = ["drivers/soc/torch/", "drivers/common/include/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/torch -Idrivers/common/include drivers/soc/torch/tests/torch_host.cpp -o $OUT/t && $OUT/t"

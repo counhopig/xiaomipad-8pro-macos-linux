@@ -16,7 +16,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 STATUS_APP = 'PianoStatus'
 BINARIES = (
     'usr/local/bin/gop-shot',
-    'usr/local/bin/hardware-diag',
+    'usr/local/bin/hardware-diag', 'usr/local/bin/piano-torch',
     f'Applications/{STATUS_APP}.app/Contents/MacOS/{STATUS_APP}',
     'Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag',
     'usr/local/bin/piano-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
@@ -83,7 +83,7 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'torch', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
     ]
     if sys.platform == 'darwin':
@@ -103,6 +103,7 @@ def _container_compile():
     signer = '/build/graphics-tools/rcodesign'
     for name, identifier, folder, src_file, frameworks in [
         ('gop-shot', 'org.erhai.gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
+        ('piano-torch', 'org.unixnu.piano-torch', 'torch', 'main.c', ('CoreFoundation', 'IOKit')),
         ('piano-bench', 'org.unixnu.piano-bench', 'bench', 'piano-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),
     ]:
         source = PROJECT / 'userland' / folder
