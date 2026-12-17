@@ -59,7 +59,8 @@ static int is_pd(int type) {return type == PIANO_MCA_TYPE_PD || type == PIANO_MC
 /* The properties whose payload is one byte, not four. */
 static int one_byte(unsigned field)
 {
-    return field == McaChargeEnable || field == McaInputSuspend || field == McaAiclEnable || field == McaCpState || field == McaCcToggle;
+    return field == McaChargeEnable || field == McaInputSuspend || field == McaAiclEnable || field == McaCpState ||
+           field == McaCcToggle || field == McaOtgPlugin;
 }
 
 void piano_mca_init(PianoMca *m, unsigned policy, int hv_allowed)
@@ -200,7 +201,7 @@ int piano_mca_aux_allowed(int write, uint32_t property, const uint8_t *data, uin
     if (write) {
         const uint32_t v = (len == 4 && data) ? le32(data) : 0xffffffffu;
         switch (property) {
-        case 0x21002u: case 0x21010u: return len == 4 && v <= 1;         /* VERIFY_PROCESS, PD_VERIFIED */
+        case PIANO_MCA_VERIFY: case PIANO_MCA_PD_VERIFIED: return len == 4 && v <= 1;         /* VERIFY_PROCESS, PD_VERIFIED */
         case 0x21003u: case 0x21004u: case 0x21005u: return len == 4;    /* commands 1-3 */
         case 0x21006u: case 0x21007u: return len == 16;                  /* command 4 (seed), 5 (challenge) */
         case 0x21008u: case 0x21009u: return len == 4 && v <= 1;         /* commands 6, 7 with their flag */
@@ -208,7 +209,7 @@ int piano_mca_aux_allowed(int write, uint32_t property, const uint8_t *data, uin
         }
     }
     switch (property) {
-    case 0x20002u: case 0x21003u: case 0x2100eu: case 0x21012u: return len == 4;   /* VBUS, version, adapter ID, UVDM state */
+    case 0x20002u: case 0x21003u: case 0x2100fu: case 0x21013u: return len == 4;   /* VBUS, version, adapter ID, UVDM state */
     case 0x21007u: return len == 16;                                                 /* the adapter's answer */
     default: return 0;
     }
@@ -773,7 +774,7 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         if (good) m->valid |= 1u << field;
         else {m->pdos = 0; m->valid &= ~(1u << field); m->errors++;}
     } else {
-        const int byte = one_byte(field) || (m->source_reads && field == McaOtgPlugin);
+        const int byte = one_byte(field);
         if (have >= (byte ? 1u : 4u)) {
             m->value[field] = byte ? payload[0] : (int32_t)le32(payload);
             m->valid |= 1u << field;

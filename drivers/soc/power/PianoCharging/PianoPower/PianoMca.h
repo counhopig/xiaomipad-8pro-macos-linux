@@ -48,8 +48,8 @@ extern "C" {
 #define PIANO_MCA_UCSI_NOTIFY 0x13u
 #define PIANO_MCA_UCSI_REQUEST_BYTES 12u
 
-/* Properties; bits 31:16 are the class (0 charger and battery, 2 USB and PD). The PD ids are the OS3 firmware's (HyperOS 4 firmware
- * inserts one at 0x2100b and moves the later ones up by one). */
+/* Properties; bits 31:16 are the class (0 charger and battery, 2 USB and PD). The host model uses HyperOS 4 PD ids.
+ * The older map used by the original tests predates the insertion at 0x2100b. */
 #define PIANO_MCA_STATUS 0x2001u
 /* The input path, read only here (§5c): the charger firmware can suspend the USB input independently of the input current limit and
  * the charger's enable bit, and its automatic input-current limiting (AICL) walks the limit down when the source sags. Ids from the
@@ -64,16 +64,21 @@ extern "C" {
 #define PIANO_MCA_OTG_BOOST 0x200du       /* OTG boost status */
 #define PIANO_MCA_PEN_BOOST 0x200fu       /* pen/wireless boost readback, source profile only */
 #define PIANO_MCA_OTG_GATE 0x200eu        /* OTG gate status */
-#define PIANO_MCA_TYPEC_MODE 0x21015u
-#define PIANO_MCA_SNK_SRC 0x21022u        /* sink/source mode */
+/* HyperOS 4 qcom_adsp_pd_protocol: get_typec_mode, get_snk_src_mode,
+ * set_pd_verifed, get_otg_plugin_status, get_cc_toggle, get_data_role,
+ * get_current_state, get_pdos, select_pps_pdo and set_fixed_pd_volt. */
+#define PIANO_MCA_TYPEC_MODE 0x21016u
+#define PIANO_MCA_SNK_SRC 0x21023u        /* sink/source mode */
 #define PIANO_MCA_USB_TYPE 0x20001u
 #define PIANO_MCA_TERM_CURRENT 0x2006u
-#define PIANO_MCA_PD_VERIFIED 0x21010u
+/* set_pd_verifed writes four bytes here. get_pd_verifed returns cached state.
+ * A successful read at this id is a simulation assumption, never proof of authentication on OS4. */
+#define PIANO_MCA_PD_VERIFIED 0x21011u
 #define PIANO_MCA_TERM_VOLT 0x2007u       /* reads 2 x mV - 3600 (the default 4400 mV reads 5200) */
-#define PIANO_MCA_OTG_PLUGIN 0x21020u
-#define PIANO_MCA_CC_TOGGLE 0x21021u      /* 1 byte */
-#define PIANO_MCA_DATA_ROLE 0x2100cu      /* 1 UFP, 2 DFP (a write swaps: never written here) */
-#define PIANO_MCA_PD_STATE 0x2100du       /* 2 = SNK_Ready */
+#define PIANO_MCA_OTG_PLUGIN 0x21021u
+#define PIANO_MCA_CC_TOGGLE 0x21022u      /* 1 byte */
+#define PIANO_MCA_DATA_ROLE 0x2100du      /* 1 UFP, 2 DFP (a write swaps: never written here) */
+#define PIANO_MCA_PD_STATE 0x2100eu       /* 2 = SNK_Ready */
 /* The stock board configuration (Linux sends it on every charger generation before any policy, as the stock subpmic driver does):
  * charge pump present (1 byte, 1), the OTG configuration (16 bytes: words 0, 1, 0xffffffff, 0xffffffff: the charger boost and the
  * PMIC GPIO controller, no external GPIOs) and the cable-insertion detection identifier (u32 0x708). Written only these values. */
@@ -92,10 +97,10 @@ extern "C" {
 #define PIANO_MCA_REAL_TYPE 0x2000cu      /* the charger type the firmware detected (PIANO_MCA_TYPE_*) */
 #define PIANO_MCA_VERIFY 0x21002u         /* non-zero while a charger authentication runs */
 #define PIANO_MCA_LPD_STATUS 0x2000au /* read-only u32: zero dry, nonzero wet */
-#define PIANO_MCA_PDOS 0x21011u           /* up to 7 x {min mV, max mV, max mA} */
+#define PIANO_MCA_PDOS 0x21012u           /* up to 7 x {min mV, max mV, max mA} */
 #define PIANO_MCA_QC_PULSE 0x201du       /* QC3 pulse: 0x20 up, 0x10 down (the charge-pump session only) */
-#define PIANO_MCA_PPS 0x21017u            /* ask a PPS source for an APDO voltage: (mV / 20) << 16 | mA / 50 (external policy, hv 2) */
-#define PIANO_MCA_PD_FIXED 0x21018u       /* ask the source for a fixed PDO, mV */
+#define PIANO_MCA_PPS 0x21018u            /* ask a PPS source for an APDO voltage: (mV / 20) << 16 | mA / 50 (external policy, hv 2) */
+#define PIANO_MCA_PD_FIXED 0x21019u       /* ask the source for a fixed PDO, mV */
 #define PIANO_MCA_QC_VOLT 0x2011u         /* HVDCP/QC voltage request, mV (external policy, b4pd) */
 
 enum {
@@ -209,7 +214,7 @@ uint32_t piano_mca_pan_next(PianoMca *m, uint8_t out[PIANO_MCA_PAN_REQUEST_BYTES
 uint32_t piano_mca_ucsi_next(PianoMca *m, uint8_t out[PIANO_MCA_UCSI_REQUEST_BYTES]);
 void piano_mca_ucsi_timeout(PianoMca *m);
 void piano_mca_allow_ucsi(PianoMca *m, int allow);
-/* The source list (0x21011) as the PD source contract's firmware list (piano-power-pdo-mca): an object's current above 5 A but
+/* The source list (0x21012) as the PD source contract's firmware list (piano-power-pdo-mca): an object's current above 5 A but
  * within its PD field (fixed 10.23 A, PPS 6.35 A) is taken as 5 A instead of discarding the whole list; nothing else changes. */
 void piano_mca_clamp_pdos(PianoMca *m, int on);
 /* External policy (charge/pd1): the charge current up to PIANO_MCA_FCC_FAST (fcc_fast) and the float voltage 4400 / 4060 mV
@@ -236,7 +241,7 @@ void piano_mca_allow_board(PianoMca *m, int allow);
 void piano_mca_battery_temperature(PianoMca *m, int valid, int32_t celsius);
 /* ChargePolicy decides instead of the built-in policy (docs/drivers/charging-policy.md §8): the cycle, the board configuration, the port
  * notifications and the UCSI probe stay; stop: battery health or the charging restart is on (0x2003 = 0 admitted); pps: hv 2
- * (0x21017's 9 V word admitted). Without the policy (piano-power-write=0) the codec stays read only: piano_mca_queue refuses everything. */
+ * (0x21018's 9 V word admitted). Without the policy (piano-power-write=0) the codec stays read only: piano_mca_queue refuses everything. */
 void piano_mca_use_external_policy(PianoMca *m, int stop, int pps, int qc3);
 /* With the external policy: the input limit admitted up to max_ma (1600..3000; the stepped Type-C current, ChargePolicy's
  * cfg.rp_cap_ma); 0 or less keeps the 1600 mA bound. */
@@ -251,7 +256,7 @@ int piano_mca_queue(PianoMca *m, uint32_t property, uint32_t value, uint8_t byte
 /* The board configuration of this link is through (taken, given up after five cycles, or not allowed): the policy may write. */
 int piano_mca_board_settled(const PianoMca *m);
 /* The allowlist as this codec applies it: piano_mca_write_allowed, and with the external policy 0x2003 = 0 only when stop_allowed,
- * 0x21017 only as the 9 V word (500..3000 mA) when pps_allowed, 0x21018 = 9000 only when hv_allowed, and 0x2011 = 5000/9000
+ * 0x21018 only as the 9 V word (500..3000 mA) when pps_allowed, 0x21019 = 9000 only when hv_allowed, and 0x2011 = 5000/9000
  * only for qc3_allowed. */
 int piano_mca_write_allowed_for(const PianoMca *m, uint32_t property, uint32_t value, uint8_t bytes);
 uint32_t piano_mca_take_events(PianoMca *m);

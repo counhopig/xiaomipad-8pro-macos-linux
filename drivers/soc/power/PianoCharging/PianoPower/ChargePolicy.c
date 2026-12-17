@@ -615,7 +615,7 @@ static void want_volt(PianoChargeState *s, uint32_t property, uint32_t value)
     s->volt_want_value = value;
 }
 
-/* The 5 V request of the session in force: 0x2011 for a QC source (cfg.qc), vSafe5V (0x21018) otherwise. */
+/* The 5 V request of the session in force: 0x2011 for a QC source (cfg.qc), vSafe5V (0x21019) otherwise. */
 static uint32_t withdraw_prop(const PianoChargeState *s)
 {
     return s->hv_qc || s->volt_set_prop == PIANO_CHG_QC_VOLT || s->volt_want_prop == PIANO_CHG_QC_VOLT ? PIANO_CHG_QC_VOLT
@@ -815,7 +815,7 @@ static int hv_settled_5v(const PianoChargeConfig *c, const PianoChargeState *s, 
            (stock_pd(c) || fallback == PIANO_CHG_FALLBACK_SOURCE || fallback == PIANO_CHG_FALLBACK_HEALTH);
 }
 
-/* charge/mipps2: the fixed vSafe5V object's current of the latest 0x21011 list (the Ubuntu port's xiaomi_mca_pd_5v_ma, v1.4.0
+/* charge/mipps2: the fixed vSafe5V object's current of the latest 0x21012 list (the Ubuntu port's xiaomi_mca_pd_5v_ma, v1.4.0
  * L1776-1787: a fixed 5 V PDO only, never an APDO), 0 when none is listed */
 static uint32_t vsafe5v_ma(const PianoChargeInput *in)
 {
@@ -1180,8 +1180,8 @@ static int strict_contract(const PianoChargeInput *in)
            in->contract_ma >= PIANO_CHG_ICL_DEFAULT && in->contract_ma <= 5000;
 }
 
-/* charge/mipps2 (MIPPS-RDO.md): a fresh PD sink status whose RDO does not decode against the firmware's 0x21011 list (ChargeLink:
- * PIANO_CHG_IN_PD_UNMAPPED; a verified MiPPS adapter's vendor object), and the bus reads 5 V. The Ubuntu port's PD rule at 5 V applies
+/* charge/mipps2 (MIPPS-RDO.md): a fresh PD sink status whose RDO does not decode against the firmware's 0x21012 list (ChargeLink:
+ * PIANO_CHG_IN_PD_UNMAPPED, also observed on MiPPS sources), and the bus reads 5 V. The Ubuntu port's PD rule at 5 V applies
  * there (xiaomi_mca_5v_input: xiaomi_mca_pd_5v_ma, a 5000/5000 entry at any slot, else 500; min 3000): the class row from that, never
  * the 100 mA of an unknown contract. It is no contract: no 9 V, no PPS, no pump, and above the 5 V window nothing changes. */
 static int pd_unmapped_5v(const PianoChargeInput *in)
@@ -1490,7 +1490,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     if (!object) object = piano_charge_listed_object(in, pps, HV_MV, pps ? budget : HV_FIXED_MIN_MA);
     if (!pps && in->fixed9_object && (in->valid & PIANO_CHG_IN_PDOS) && !(in->valid & PIANO_CHG_IN_PDO_UCSI) &&
         piano_charge_listed_object(in, 0, HV_MV, budget) != object) object = 0;
-    /* no 0x21011 list this cycle (a UCSI PPM with its own PDO list): the validated contract's own source list is the advertisement
+    /* no 0x21012 list this cycle (a UCSI PPM with its own PDO list): the validated contract's own source list is the advertisement
      * (budget > 0 above came from it); its position is then not checked (0xff) */
     if (!object && !(in->valid & PIANO_CHG_IN_PDOS)) object = 0xffu;
     if (!object) {

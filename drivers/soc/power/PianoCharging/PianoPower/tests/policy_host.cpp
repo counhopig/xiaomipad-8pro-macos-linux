@@ -4,8 +4,7 @@
 // as requested, the float voltage as 2 mV - 3600, the charge current not at all) and of the PD source (9 V when asked, if it
 // offers it). Every planned write is checked against the policy's allowlist and the owner's ceilings. Build and run:
 //   cc -std=c11 -Wall -Wextra -Werror -c package/PianoPower/ChargePolicy.c -o /tmp/ChargePolicy.o
-//   c++ -std=c++20 -Wall -Wextra -Werror -I package/PianoPower package/PianoPower/tests/policy_host.cpp /tmp/ChargePolicy.o \
-//     -o /tmp/policy_host && /tmp/policy_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -I package/PianoPower package/PianoPower/tests/policy_host.cpp /tmp/ChargePolicy.o -o /tmp/policy_host && /tmp/policy_host
 // (tooling/k27/build-native-piano-power.sh runs it before the kext; the wiring into PianoPower is tested in power_host.cpp.)
 #include <algorithm>
 #include <cstdio>
@@ -1798,7 +1797,7 @@ struct StrictSim : Sim {
   uint8_t mippsPending = 0;   // charge/mipps2: MiPPS will run on this attach
   uint8_t protocol = 1;
   int hwAicl = -1;            // >= 0: the firmware's AICL status (0x2029 done bit) is read, PIANO_CHG_IN_HW_AICL
-  // charge/mipps2: the default source advertises the PPS APDO its contract offers (pps9) in its 0x21011 list too: a request may only
+  // charge/mipps2: the default source advertises the PPS APDO its contract offers (pps9) in its PIANO_MCA_PDOS list too: a request may only
   // name an object the list holds (the ladder), so the contract's and the list's offers must agree, as on the tablet
   StrictSim() {cfg.strict_contract = 1; cfg.limit = 1; cfg.hv = 1; pd({{5000, 5000, 3000}, {9000, 9000, 2000}, {3300, 11000, 3000}});}
   void step(uint64_t dt = 5000)

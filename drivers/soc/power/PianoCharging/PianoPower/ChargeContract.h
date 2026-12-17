@@ -27,7 +27,7 @@
  * (bmOptionalFeatures 0), so GET_PDOS is never sent and a PD sink snapshot
  * has an RDO but no source list: no PD contract could ever be valid. With
  * the option on, the owner offers the firmware's own decoded source list
- * (MCA 0x21011 {min mV, max mV, max mA}, read in a cycle whose PD state is
+ * (MCA 0x21012 {min mV, max mV, max mA}, read in a cycle whose PD state is
  * SNK_Ready); a PD sink status then gets a second, agreeing status read
  * (as the UCSI PDO path does) and the list is re-encoded as standard source
  * PDO words in object order. The RDO, PD opmode, sink and connection still

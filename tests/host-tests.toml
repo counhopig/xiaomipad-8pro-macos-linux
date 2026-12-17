@@ -580,7 +580,7 @@ run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 
 [[test]]
 name = "power-piano-charging"
-paths = ["drivers/soc/power/PianoCharging/"]
+paths = ["drivers/soc/power/PianoCharging/", "drivers/soc/power/tests/erhai_os4.cpp"]
 run = '''
 source_dir=drivers/soc/power/PianoCharging/PianoPower
 flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$source_dir" -I"$source_dir/../include")
@@ -592,6 +592,9 @@ for suite in policy contract_link pdo_firmware fastcharge charge_parity cp_sessi
         "$OUT/ChargePolicy.o" "$OUT/PianoMca.o" "$OUT/ChargePumpSession.o" -o "$OUT/$suite"
     "$OUT/$suite"
 done
+clang++ -std=c++20 "${flags[@]}" -Idrivers/soc/power drivers/soc/power/tests/erhai_os4.cpp \
+    "$OUT/ChargePolicy.o" "$OUT/PianoMca.o" -o "$OUT/os4"
+"$OUT/os4"
 '''
 
 [[test]]

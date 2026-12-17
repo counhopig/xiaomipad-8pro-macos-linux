@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Leo Zhang.
 // charge/pd1: the Ubuntu port's buck fast-charge set in the strict session (piano-power-hv-order, -hv-caps, -qc, -fv-hot; the
 // firmware source list piano-power-pdo-mca underneath). The message sequence driven end to end against synthetic chargers: binary
-// GLINK/UCSI replies of this tablet's UCSI 1.1 PPM (bmOptionalFeatures 0), the charger firmware's decoded list (0x21011 triplets
+// GLINK/UCSI replies of this tablet's UCSI 1.1 PPM (bmOptionalFeatures 0), the charger firmware's decoded list (PIANO_MCA_PDOS triplets
 // per MCA cycle), its answers to every planned write (taken, or refused), and the bus voltage it then reports. The model answers;
 // it never assigns contract-valid bits. Every planned write must pass both allowlists (the policy's and the codec's), every raise
 // must follow the reduced-current barrier, and the daily options (all off) must plan exactly what they planned before.
@@ -29,7 +29,7 @@ struct Options {unsigned hv = 1; bool order = false, caps = false, qc = false, f
                 bool canon = false;         // piano-power-pdo-canon
                 bool stockTable = false;};   // piano-power-stock-table
 
-// One charger: its firmware list (what 0x21011 holds at SNK_Ready), whether it is a PD source, the firmware type it gets, and how
+// One charger: its firmware list (what PIANO_MCA_PDOS holds at SNK_Ready), whether it is a PD source, the firmware type it gets, and how
 // it answers voltage requests (the bus it then shows; 0: it ignores the request).
 struct Charger {
   uint32_t fw[7][3] = {};
@@ -65,7 +65,7 @@ static Charger fixedOnly() {  // a plain PD 18 W charger: 5 V 3 A, 9 V 2 A
 static Charger qc(int32_t type) {Charger c; c.pd = false; c.type = type; return c;}
 
 // Fast-charge analysis (11-30): a third-party 65 W PD 3.0 charger (5/9/15/20 V fixed, PPS 3.3-11 V 5 A at wire object 5) as the charger
-// firmware may decode it into 0x21011. Wire order (fixed first, vSafe5V first) is what our validator assumes; the only APDO-bearing
+// firmware may decode it into PIANO_MCA_PDOS. Wire order (fixed first, vSafe5V first) is what our validator assumes; the only APDO-bearing
 // list ever captured on this tablet (the Xiaomi adapter after MiPPS, 11-28) came APDO-first with the fixed objects above
 // 9 V left out, so the wire object positions of the RDO (5 V: 1, 9 V: 2, PPS: 5) do not index that list.
 static Charger thirdParty65(int layout) {
@@ -126,7 +126,7 @@ struct Bench {
     put(McaType, ch.type); put(McaIcl, int32_t(icl)); put(McaChargeEnable, int32_t(enable));
     put(McaTermVolt, int32_t(2 * fv - 3600)); put(McaVerify, 0); put(McaTbat, packs[0].tempDeciC / 10);
     put(McaPdState, fwReady && ch.pd ? 2 : 1); put(McaLpd, 0);
-    if (opt.installed && fwReady && ch.pd) {   // ChargeLink also reads the cycle's own 0x21011 list, as on the tablet
+    if (opt.installed && fwReady && ch.pd) {   // ChargeLink also reads the cycle's own PIANO_MCA_PDOS list, as on the tablet
       put(McaPdos, int32_t(ch.n)); m.pdos = uint8_t(ch.n);
       for (unsigned i = 0; i < 7; ++i) for (unsigned k = 0; k < 3; ++k) m.pdo[i][k] = i < ch.n ? ch.fw[i][k] : 0;
     }
@@ -336,7 +336,8 @@ static void caps() {
   h.ticks(6);
   CHECK(!h.enable && h.bus == 5000 && h.link.st.hold && h.fcc <= 1500);
   CHECK(h.link.cfg.limit && h.link.cfg.stop_pct == 80 && h.link.cfg.resume_pct == 75);
-  for (auto &g : h.packs) g.socPct = 76; h.ticks(4);
+  for (auto &g : h.packs) g.socPct = 76;
+  h.ticks(4);
   CHECK(!h.enable);   // the hysteresis: still held above 75 %
   for (auto &g : h.packs) g.socPct = 75;
   const auto raises = h.raises;

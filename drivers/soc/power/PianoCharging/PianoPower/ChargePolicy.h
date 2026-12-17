@@ -51,8 +51,8 @@ extern "C" {
 #define PIANO_CHG_RESTART_AICL 0x2014u
 #define PIANO_CHG_FV 0x2007u         /* float voltage: written in mV, reads 2 x mV - 3600 */
 #define PIANO_CHG_ICL 0x2008u        /* input current limit, mA (reads back the requested value, not the one in force) */
-#define PIANO_CHG_PPS 0x21017u       /* PPS APDO request: (mV / 20) << 16 | mA / 50 */
-#define PIANO_CHG_PD_FIXED 0x21018u  /* fixed PDO request, mV */
+#define PIANO_CHG_PPS 0x21018u       /* PPS APDO request: (mV / 20) << 16 | mA / 50 */
+#define PIANO_CHG_PD_FIXED 0x21019u  /* fixed PDO request, mV */
 #define PIANO_CHG_QC_VOLT 0x2011u    /* HVDCP/QC voltage request, mV */
 #define PIANO_CHG_QC_PULSE 0x201du  /* QC3 pulse: 0x20 up, 0x10 down (pump regulation only) */
 #define PIANO_CHG_QC_UP 0x20u
@@ -192,9 +192,9 @@ enum {
     PIANO_CHG_IN_AICL = 1u << 15,   /* 0x2029, the input current the firmware holds itself to (it walks to the request, and on the Mac's
                                      * port stopped at 1750-1800 under 2000) */
     PIANO_CHG_IN_NONPD = 1u << 18,  /* a fresh UCSI status of a connected sink whose operation mode is not PD (cfg.qc's evidence) */
-    /* charge/mipps2 (MIPPS-RDO.md): a fresh PD sink status whose RDO selects an object the firmware's own position-true source list
-     * (0x21011, read this cycle, vSafe5V first) does not hold: a verified MiPPS adapter's vendor object, re-requested by the
-     * firmware's PD engine at 5 V. Never a contract (no 9 V, no PPS, no pump); at a 5 V bus the vSafe5V row applies, not 100 mA. */
+    /* The fresh PD sink's RDO does not decode against this cycle's firmware list (0x21012).
+     * The list can put an APDO first. An unmapped object proves neither authentication nor a
+     * contract. It can supply a 5 V row only (no 9 V, PPS request or pump). */
     PIANO_CHG_IN_PD_UNMAPPED = 1u << 19,
     PIANO_CHG_IN_SKIN = 1u << 20,  /* PianoThermal's virtual skin reading */
     PIANO_CHG_IN_OWN_BUS = 1u << 21,   /* the bus is our own boost's: UCSI's fresh status says we are the provider, or (none fresh) the
@@ -235,7 +235,7 @@ typedef struct {
     int32_t verify;         /* 0x21002: non-zero while an adapter authentication runs */
     int32_t tbat_c;         /* 0x202a */
     int32_t aicl_ma;        /* 0x2029 (PIANO_CHG_IN_AICL) */
-    uint8_t pdos;           /* 0x21011: {min mV, max mV, max mA}, fixed when min == max */
+    uint8_t pdos;           /* 0x21012: {min mV, max mV, max mA}, fixed when min == max */
     uint8_t pps9_object;    /* position of the selected 9 V APDO in the validated source list */
     int16_t t_skin_dc;      /* validated virtual skin temperature in 0.1 degC */
     uint32_t pdo[7][3];
@@ -419,7 +419,7 @@ enum {PIANO_CHG_ICL_ROW = 0, PIANO_CHG_ICL_RP, PIANO_CHG_ICL_9V, PIANO_CHG_ICL_C
 enum {
     PIANO_CHG_LAD_NONE = 0,       /* no source */
     PIANO_CHG_LAD_5V = 1,         /* 5 V, no validated contract (class/Rp rows; an unmapped vendor object stays here) */
-    PIANO_CHG_LAD_5V_CONTRACT,    /* 5 V on a validated contract whose object the latest 0x21011 list holds */
+    PIANO_CHG_LAD_5V_CONTRACT,    /* 5 V on a validated contract whose object the latest 0x21012 list holds */
     PIANO_CHG_LAD_MIPPS,          /* an authentication exchange is running at 5 V */
     PIANO_CHG_LAD_5V_READY,       /* 5 V ready for the pump or a buck 9 V request */
     PIANO_CHG_LAD_9V_ASKED,       /* the 9 V request is out for a listed object, not confirmed yet */
@@ -428,8 +428,8 @@ enum {
 /* why a request was refused (plan.ladder_refusal) */
 enum {PIANO_CHG_LREF_NONE = 0, PIANO_CHG_LREF_UNLISTED, PIANO_CHG_LREF_ORDER, PIANO_CHG_LREF_OBJECT};
 const char *piano_charge_ladder_name(int stage);
-/* The position (1-7) of the object of the latest 0x21011 list (position true) a request would name: a fixed object at mv, or an
- * APDO covering mv with at least ma; 0: none advertised (the request must not be sent). */
+/* A matching firmware slot (1-7) in 0x21012, or the fixed voltage rank in canonical mode.
+ * Zero means no matching offer. A firmware slot alone cannot confirm the wire position. */
 unsigned piano_charge_listed_object(const PianoChargeInput *in, int pps, uint32_t mv, uint32_t ma);
 
 enum {PIANO_CHG_FALLBACK_NONE = 0, PIANO_CHG_FALLBACK_NO_CONTRACT, PIANO_CHG_FALLBACK_SAFETY,

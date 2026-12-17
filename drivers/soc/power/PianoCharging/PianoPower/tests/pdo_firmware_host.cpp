@@ -3,7 +3,7 @@
 // piano-power-pdo-mca: this tablet's UCSI 1.1 PPM advertises no PDO details
 // (bmOptionalFeatures 0, saved chg-buck4 and installed-v12 snapshots), so a PD
 // sink status carries an RDO but no source list. Binary GLINK/UCSI replies with
-// that capability, the charger firmware's decoded list (0x21011 triplets) offered
+// that capability, the charger firmware's decoded list (PIANO_MCA_PDOS triplets) offered
 // per MCA cycle, ChargeLink and the production policy. The model answers queries;
 // it never assigns contract-valid bits.
 #include "ChargeContract.h"
@@ -38,8 +38,8 @@ struct Bench {
   unsigned features = 0;          // the PPM's bmOptionalFeatures (16: GET_PDOS)
   enum {PdosPresent, PdosEmpty, PdosUnsupported} pdoReply = PdosPresent;
   bool pd = true, connected = true, fwReady = true;
-  bool mcaPdos = false;           // ChargeLink also sees the cycle's 0x21011 list itself (position true), as on the tablet
-  bool mcaOwn = false;            // ... a 0x21011 list other than the offered one (mca/mcaN)
+  bool mcaPdos = false;           // ChargeLink also sees the cycle's PIANO_MCA_PDOS list itself (position true), as on the tablet
+  bool mcaOwn = false;            // ... a PIANO_MCA_PDOS list other than the offered one (mca/mcaN)
   uint32_t mca[7][3] = {};
   unsigned mcaN = 0;
   bool mippsPending = false, cpFirst = false;   // charge/mipps2 ladder inputs (PianoPower's LinkView)
@@ -196,7 +196,7 @@ static void pad1FixedPd() {
       b.pdoReply = reply;
       b.fwReady = false;
       b.mcaPdos = true;
-      b.mcaOwn = true;  // the early 0x21011 read was empty
+      b.mcaOwn = true;  // the early PIANO_MCA_PDOS read was empty
       b.tick();
       const bool direct = reply == Bench::PdosPresent;
       CHECK(b.contract.rdo == 0x1304b12cu && b.contract.valid == direct && b.contract.pdos == (direct ? 2u : 0u));
@@ -393,7 +393,7 @@ static void sessionBoundaries() {
   CHECK(!o.contract.offer_n && !o.contract.offers);
 }
 
-// The codec's read of 0x21011 itself: one whole cycle against a firmware that answers every request.
+// The codec's read of PIANO_MCA_PDOS itself: one whole cycle against a firmware that answers every request.
 static bool codecCycle(PianoMca &m, const uint32_t list[][3], unsigned n, int32_t pdState) {
   piano_mca_refresh(&m);
   for (unsigned guard = 0; guard < 400; ++guard) {
@@ -492,7 +492,7 @@ static void mippsVendorObject() {
     for (unsigned i = 0; i < 12; ++i) b.tick();
     CHECK(!(b.link.in.valid & PIANO_CHG_IN_PD_UNMAPPED) && b.icl == 500);
   }
-  // (c) an RDO whose object is in the list but does not fit it (cp-first2: 0x21011 positions are not the source's objects): the
+  // (c) an RDO whose object is in the list but does not fit it (cp-first2: PIANO_MCA_PDOS positions are not the source's objects): the
   //     same 5 V row as any undecodable RDO (Ubuntu's 5 V PD input never reads the RDO), still never a contract and no 9 V
   {
     Bench b(true, 1, true); b.mcaPdos = true; b.rdo = fixedRdo(2, 2500);
@@ -527,9 +527,9 @@ static void mippsVendorObject() {
 
 // cp-first2 (2026-11-24 22:06-22:2x, RAM y12f3, stock Xiaomi charger), replayed: a valid 5 V / 3 A contract on the 2-object list
 // (RDO object 1), MiPPS at 5 V (Ladder 3, 0x21002 = 1), MiPPS done; then the firmware's own RDO 0x7301f441 (object 7, PPS layout),
-// raw type 11 and a 4-entry 0x21011 list. The tablet logged `error=6 fresh PD status/invalid RDO ... obj=7 unmapped=0 mca_pdos=4`
+// raw type 11 and a 4-entry PIANO_MCA_PDOS list. The tablet logged `error=6 fresh PD status/invalid RDO ... obj=7 unmapped=0 mca_pdos=4`
 // with ICL 100 / FCC 500 at a 5.0 V bus. By elimination of ChargeLink's conjuncts (fresh PD sink status, invalid RDO, a list read,
-// object 7 > 4) the list's first slot was not a 5000/5000 object: 0x21011 is not the source's object list by position. The lists
+// object 7 > 4) the list's first slot was not a 5000/5000 object: PIANO_MCA_PDOS is not the source's object list by position. The lists
 // below are such lists (the tablet's exact contents were not captured: the console lost 327-632 s). Ubuntu's 5 V PD input
 // (xiaomi_mca_5v_input / xiaomi_mca_pd_5v_ma) takes a 5000/5000 entry at any slot, else 500 mA, never gated on the RDO.
 static void cpFirst2Replay() {
@@ -608,7 +608,7 @@ static void ladderOrder() {
     piano_charge_cp_sys(&b.link.cfg, &b.link.in, &b.link.st, &y);
     CHECK(y.ladder_hold && !y.contract_valid);
   }
-  // 4. an object the latest 0x21011 list does not advertise is never requested: the offer had 9 V, this cycle's list does not
+  // 4. an object the latest PIANO_MCA_PDOS list does not advertise is never requested: the offer had 9 V, this cycle's list does not
   {
     Bench b(true, 1, true); b.mcaPdos = true; b.mcaOwn = true;
     const uint32_t only5[1][3] = {{5000, 5000, 3000}};
