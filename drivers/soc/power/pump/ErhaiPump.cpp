@@ -472,18 +472,7 @@ void ErhaiPump::setUp()
         erhai_power_i2c5_unlock();
 
         primary.text("chip", "sc8541");
-        primary.flag("i2c-ack", sc.i2cOk);
-        primary.flag("present", sc.present);
-        primary.num("device-id", sc.deviceId);
-        if (sc.present) {
-            primary.num("ctrl2", sc.ctrl2);
-            primary.flag("switching", sc.switching);
-            primary.flag("bypass", sc.bypass);
-            primary.num("usbovp", sc.usbOvp);
-            primary.flag("usbovp-stock", sc.usbOvpStock);
-            primary.num("adc-ctrl1", sc.adcCtrl1);
-            primary.flag("adc-enabled", sc.adcEnabled);
-        }
+        sc.describe(primary);
         secondary.text("status", "single pump board");
         probe.text("chip", "sc8541");
         probe.text("mode", "read-only-probe");
@@ -497,9 +486,9 @@ void ErhaiPump::setUp()
         ready = false;
         usable = false;
         status = {};
-        IOLog("ErhaiPump: SC8541 read-only probe %s (addr 0x%02x, id 0x%02x, ctrl2 0x%02x, usbovp 0x%02x)\n",
-              sc.present ? "present" : "absent", unsigned(kPumpAddress), unsigned(sc.deviceId),
-              unsigned(sc.ctrl2), unsigned(sc.usbOvp));
+        IOLog("ErhaiPump: SC8541 read-only probe %s (addr 0x%02x)\n",
+              !sc.i2cOk ? "ID unavailable" : !sc.present ? "unexpected ID" : sc.lastError ? "incomplete" : "complete",
+              unsigned(kPumpAddress));
         return;
     }
 

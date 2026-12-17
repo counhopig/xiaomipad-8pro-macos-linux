@@ -651,6 +651,17 @@ paths = ["drivers/common/tlmm/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/tlmm drivers/common/tlmm/tests/timed-i2c.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "pump-sc8541"
+paths = ["boards/piano/board.toml", "drivers/soc/power/pump/"]
+run = '''
+set -eu
+dir=drivers/soc/power/pump
+python3 "$dir/compile.py" --header boards/piano/board.toml "$OUT/ErhaiPumpBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$dir" -Idrivers/soc/power -I"$OUT" "$dir/tests/sc8541_probe.cpp" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "pump-session"
 paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power/pump -Idrivers/soc/power drivers/soc/power/pump/tests/session.cpp -o $OUT/t && $OUT/t"

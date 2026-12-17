@@ -8,7 +8,7 @@
                              thermal:(NSDictionary *)thermal pump:(NSDictionary *)pump;
 @end
 
-static DiagItem *report(id sample) {
+static DiagItem *reportWithPump(id sample, NSDictionary *pump) {
     NSDictionary *pack = @{@"Ok": @YES, @"SOC": @10, @"VoltageMV": @4000,
                            @"CurrentMA": @(-250), @"TempDeciC": @300};
     // Reserve can drop ExternalConnected even while the adapter is connected.
@@ -17,7 +17,11 @@ static DiagItem *report(id sample) {
                          @"Voltage": @4000, @"InstantAmperage": @4294966796LL,
                          @"PowerTelemetryData": sample};
     return [DiagCore powerReportWithBattery:bp gauges:@{@"GaugePackA": pack, @"GaugePackB": pack}
-                                    thermal:@{@"hottest-cpu-deci-c": @400, @"skin-mC": @32200} pump:@{}];
+                                    thermal:@{@"hottest-cpu-deci-c": @400, @"skin-mC": @32200} pump:pump];
+}
+
+static DiagItem *report(id sample) {
+    return reportWithPump(sample, @{});
 }
 
 int main(void) {
@@ -29,6 +33,38 @@ int main(void) {
             @"InputLimitRequestMa": @100, @"AICLStatusRaw": @100,
             @"USBPowerOperationMode": @3, @"ActiveRDO": @319074604} mutableCopy];
         DiagItem *bus = report(limits);
+        assert([bus.details containsString:@"无启动探测结果"]);
+        NSDictionary *service = @{@"IOProviderClass": @"IOPlatformDevice"};
+        assert([reportWithPump(limits, service).details containsString:@"无启动探测结果"]);
+        NSMutableDictionary *primary = [@{@"i2c-ack": @NO, @"present": @NO} mutableCopy];
+        NSDictionary *pump = @{@"PumpProbe": @{@"chip": @"sc8541", @"mode": @"read-only-probe", @"primary": primary}};
+        // The GPIO page can fail to map before the first transaction.
+        [primary setObject:@"TLMM page does not map" forKey:@"refused"];
+        assert([reportWithPump(limits, pump).details containsString:@"未读到芯片 ID"]);
+        [primary removeObjectForKey:@"refused"];
+        [primary setObject:@(-6) forKey:@"last"];
+        assert([reportWithPump(limits, pump).details containsString:@"未读到芯片 ID"]);
+        [primary removeObjectForKey:@"last"];
+        [primary setObject:@YES forKey:@"i2c-ack"];
+        assert([reportWithPump(limits, pump).details containsString:@"芯片 ID 不匹配"]);
+        [primary setObject:@YES forKey:@"present"];
+        [primary setObject:@NO forKey:@"switching"];
+        [primary setObject:@NO forKey:@"bypass"];
+        assert(![reportWithPump(limits, pump).details containsString:@"CHG_EN"]);
+        // Older drivers included zero-valued control fields after an unsuccessful transfer.
+        [primary setObject:@(-6) forKey:@"last"];
+        DiagItem *partial = reportWithPump(limits, pump);
+        assert([partial.details containsString:@"读取不完整"] && ![partial.details containsString:@"CHG_EN"]);
+        [primary setObject:@0 forKey:@"last"];
+        DiagItem *idle = reportWithPump(limits, pump);
+        assert([idle.details containsString:@"启动时"] && [idle.details containsString:@"CHG_EN=0"]);
+        [primary removeObjectForKey:@"bypass"];
+        assert(![reportWithPump(limits, pump).details containsString:@"CHG_EN"]);
+        [primary setObject:@NO forKey:@"bypass"];
+        [primary setObject:@YES forKey:@"switching"];
+        DiagItem *active = reportWithPump(limits, pump);
+        assert([active.details containsString:@"CHG_EN=1"] && [active.details containsString:@"EN_BYPASS=0"]);
+        assert([active.metrics isEqual:bus.metrics] && active.status == bus.status);
         assert([bus.metrics[@"inputMa"] isEqual:@390] && [bus.metrics[@"inputMw"] isEqual:@1981]);
         assert([bus.metrics[@"inputLimitRequestMa"] isEqual:@100] && [bus.metrics[@"aiclStatusRaw"] isEqual:@100]);
         assert([bus.metrics[@"usbPowerOperationMode"] isEqual:@3] && [bus.metrics[@"activeRdo"] isEqual:@319074604]);

@@ -1012,7 +1012,25 @@ static BOOL hasIPv4(NSString *ifName) {
     }
 
     [det appendString:@"\n[Charge Pump (SC8541)]\n"];
-    appendKV(det, @"SC8541", pp.count > 0 ? @"服务已注册（只读探测）" : @"未发现");
+    NSDictionary *probe = pp[@"PumpProbe"];
+    NSString *pumpState = @"无启动探测结果";
+    if ([probe isKindOfClass:NSDictionary.class] && [probe[@"chip"] isEqual:@"sc8541"] &&
+        [probe[@"mode"] isEqual:@"read-only-probe"]) {
+        NSDictionary *primary = probe[@"primary"];
+        BOOL ack, present, enabled, bypass;
+        int64_t last;
+        if ([primary isKindOfClass:NSDictionary.class] && propBool(primary, @"i2c-ack", &ack) &&
+            propBool(primary, @"present", &present)) {
+            // Earlier kernels published zero-initialized bits even after a failed read.
+            if (!ack) pumpState = @"未读到芯片 ID";
+            else if (!present) pumpState = @"芯片 ID 不匹配";
+            else if (propInt64(primary, @"last", &last) && last == 0 &&
+                     propBool(primary, @"switching", &enabled) && propBool(primary, @"bypass", &bypass))
+                pumpState = [NSString stringWithFormat:@"启动时 CHG_EN=%d · EN_BYPASS=%d（非实时）", enabled, bypass];
+            else pumpState = @"已识别，寄存器读取不完整";
+        }
+    }
+    appendKV(det, @"SC8541 启动探测", pumpState);
 
     BOOL inputOK = power.sourceKnown && (!power.online || display.source == StatusPowerInput);
     item.status = (packsOK && cap >= 0 && hasCpu && inputOK) ? DiagStatusOK : DiagStatusWarn;

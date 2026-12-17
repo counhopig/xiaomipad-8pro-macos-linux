@@ -33,6 +33,24 @@ struct ProbeResult {
     bool usbOvpStock = false;
     uint8_t adcCtrl1 = 0;
     bool adcEnabled = false;
+
+    // Identification can succeed before the first control register fails.
+    // Publish the register snapshot only when all four reads succeeded.
+    template <class Properties>
+    void describe(Properties &primary) const
+    {
+        primary.flag("i2c-ack", i2cOk);
+        primary.flag("present", present);
+        if (i2cOk) primary.num("device-id", deviceId);
+        if (!present || lastError) return;
+        primary.num("ctrl2", ctrl2);
+        primary.flag("switching", switching);
+        primary.flag("bypass", bypass);
+        primary.num("usbovp", usbOvp);
+        primary.flag("usbovp-stock", usbOvpStock);
+        primary.num("adc-ctrl1", adcCtrl1);
+        primary.flag("adc-enabled", adcEnabled);
+    }
 };
 
 template <typename ReadByteFn>
