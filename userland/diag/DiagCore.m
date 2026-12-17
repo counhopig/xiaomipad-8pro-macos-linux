@@ -129,6 +129,52 @@ static NSNumber *policyNumber(NSDictionary *data, NSString *key, unsigned maximu
     return value;
 }
 
+// Preserve the firmware words independently. A missing enable read must
+// never hide a reported alarm, and zero status alone cannot establish safety.
+static BOOL appendLiquidProtection(NSMutableString *s, NSMutableDictionary *record, NSDictionary *data) {
+    NSNumber *enable = policyNumber(data, @"LpdEnableRaw", UINT32_MAX);
+    NSNumber *status = policyNumber(data, @"LpdStatusRaw", UINT32_MAX);
+    if (enable) [record setObject:enable forKey:@"lpdEnableRaw"];
+    if (status) [record setObject:status forKey:@"lpdStatusRaw"];
+    NSString *label = @"接口液体防护";
+    if (status.unsignedIntValue)
+        appendKV(s, label, [NSString stringWithFormat:@"状态异常（原值 %@）", status]);
+    else if (!enable || !status)
+        appendKV(s, label, @"防护读数不完整");
+    else if (!enable.unsignedIntValue)
+        appendKV(s, label, @"检测未启用，无法判断接口是否干燥");
+    else if (enable.unsignedIntValue != 1)
+        appendKV(s, label, [NSString stringWithFormat:@"启用状态未知（原值 %@）", enable]);
+    else {
+        appendKV(s, label, @"检测已启用，未报告告警");
+        return NO;
+    }
+    return YES;
+}
+
+// ChargePolicy.h, default buck ICL/FCC caps and PIANO_CHG_OFF_* order.
+// A stop can still have nonzero limits. Preserve it as one complete plan.
+static void appendBuckModel(NSMutableString *s, NSMutableDictionary *record, NSDictionary *data, BOOL active) {
+    NSArray *reasons = @[@"", @"电量上限", @"温度过高", @"温度过低", @"睡眠交接", @"控制设置",
+                         @"样本过期", @"故障", @"固件限制", @"高温电压限制", @"暂停设置"];
+    NSNumber *icl = policyNumber(data, @"ModelIclMa", 1600);
+    NSNumber *fcc = policyNumber(data, @"ModelFccMa", 1500);
+    NSNumber *charge = policyNumber(data, @"ModelCharge", 1);
+    NSNumber *why = policyNumber(data, @"ModelWhyOff", (unsigned)reasons.count - 1);
+    NSNumber *unmapped = policyNumber(data, @"ModelUnmapped", 1);
+    if (!icl || !fcc || !charge || !why || !unmapped || (active && unmapped.boolValue)) return;
+    if (charge.boolValue ? (why.intValue || !icl.intValue || !fcc.intValue) : !why.intValue) return;
+    [record setObject:icl forKey:@"modelIclMa"];
+    [record setObject:fcc forKey:@"modelFccMa"];
+    [record setObject:@(charge.boolValue) forKey:@"modelCharge"];
+    [record setObject:why forKey:@"modelWhyOff"];
+    [record setObject:@(unmapped.boolValue) forKey:@"modelUnmapped"];
+    if (unmapped.boolValue) appendKV(s, @"供电列表", @"未匹配供电档位，仅供模型参考");
+    NSString *advice = charge.boolValue ? @"建议充电" :
+        [NSString stringWithFormat:@"建议暂停（%@）", [reasons objectAtIndex:why.unsignedIntValue]];
+    appendKV(s, @"模型建议（非实测）", [NSString stringWithFormat:@"%@ · 上限为输入 %@ mA、电池 %@ mA", advice, icl, fcc]);
+}
+
 static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics, NSDictionary *gauges) {
     // A failed PM handover is sticky for this boot, even if the driver
     // subsequently settled or could not publish its latest decision.
@@ -154,7 +200,7 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
         @"stop": @"控制设置变更或电源暂停", @"health": @"充电服务状态异常", @"assertion": @"无法保持唤醒",
         @"duplicate": @"等待新样本", @"sample": @"等待连续采样", @"settling": @"等待当前档位稳定",
         @"ceiling": @"下一档超过策略上限", @"demand": @"暂不需要提流", @"step": @"采样符合下一档条件",
-        @"exchange": @"控制请求或保护检查未通过"
+        @"model": @"充电模型限制提流", @"exchange": @"控制请求或保护检查未通过"
     };
     NSMutableDictionary *record = [@{@"mode": mode} mutableCopy];
     metrics[@"chargePolicy"] = record;
@@ -162,7 +208,22 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
     BOOL known = [reason isKindOfClass:NSString.class] && [reasons objectForKey:reason];
     if (known) [record setObject:reason forKey:@"reason"];
     appendKV(s, @"采样判断", known ? [reasons objectForKey:reason] : @"判断结果未知");
-    NSNumber *cap = policyNumber(data, @"CeilingMa", 1500);
+    BOOL blocked = NO;
+    if (data[@"LpdEnableRaw"] || data[@"LpdStatusRaw"] || [reason isEqual:@"liquid"] || data[@"ModelCharge"]) {
+        blocked = appendLiquidProtection(s, record, data);
+        warn = warn || blocked;
+    }
+    if (known) appendBuckModel(s, record, data, active);
+    // Honor the worker's protection failures independently of PM and
+    // the optional plan. Keep normal SOC, sleep and operator holds quiet.
+    NSArray *failures = @[@"readings", @"liquid", @"charger", @"pump", @"pack", @"alarm", @"connector",
+                           @"temperature", @"limit", @"bus", @"health", @"assertion"];
+    // PIANO_CHG_OFF_HOT, COLD, STALE, FAULT, FIRMWARE and WARM_FV.
+    NSNumber *off = record[@"modelWhyOff"];
+    if ((known && [failures containsObject:reason]) || (off && [@[@2,@3,@6,@7,@8,@9] containsObject:off]))
+        warn = YES;
+    BOOL unmapped = [policyNumber(data, @"ModelUnmapped", 1) boolValue];
+    NSNumber *cap = blocked || unmapped ? nil : policyNumber(data, @"CeilingMa", 1500);
     if (known && cap.intValue >= 100) {
         NSNumber *object = policyNumber(data, @"Fixed9Object", 7);
         NSNumber *rating = policyNumber(data, @"Fixed9Ma", 5000);

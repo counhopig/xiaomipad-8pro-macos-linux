@@ -37,6 +37,126 @@ static DiagItem *report(id sample) {
     return reportWithPump(sample, @{});
 }
 
+static void checkModel(NSDictionary *sample) {
+    NSMutableDictionary *data = [@{@"Mode": @"observe", @"Reason": @"liquid",
+        @"ModelIclMa": @1500, @"ModelFccMa": @1500, @"ModelCharge": @1, @"ModelWhyOff": @0,
+        @"ModelUnmapped": @0, @"LpdEnableRaw": @0, @"LpdStatusRaw": @0} mutableCopy];
+    for (NSNumber *unmapped in @[@0, @1]) {
+        [data setObject:unmapped forKey:@"ModelUnmapped"];
+        DiagItem *item = reportWithPolicy(sample, data, NO);
+        NSDictionary *json = [DiagCore formatJsonReport:@[item]];
+        NSDictionary *metrics = json[@"items"][0][@"metrics"];
+        NSDictionary *p = metrics[@"chargePolicy"];
+        assert([NSJSONSerialization isValidJSONObject:json]);
+        assert([p[@"modelIclMa"] isEqual:@1500] && [p[@"modelFccMa"] isEqual:@1500]);
+        assert([p[@"modelCharge"] boolValue] && [p[@"modelWhyOff"] isEqual:@0]);
+        assert([p[@"modelUnmapped"] boolValue] == unmapped.boolValue);
+        assert([item.details containsString:@"未匹配供电档位"] == unmapped.boolValue);
+        assert([item.details containsString:@"输入 1500 mA"] && [item.details containsString:@"电池 1500 mA"]);
+        assert([p[@"lpdEnableRaw"] isEqual:@0] && [p[@"lpdStatusRaw"] isEqual:@0]);
+        assert([item.details containsString:@"检测未启用"] && item.status == DiagStatusWarn);
+        assert(!p[@"nextMa"] && !p[@"targetMa"] && !p[@"fixed9Ma"] && !p[@"ceilingMa"]);
+        assert([metrics[@"inputMa"] isEqual:@390] && [metrics[@"inputLimitRequestMa"] isEqual:@100]);
+    }
+    [data setObject:@0 forKey:@"ModelUnmapped"];
+    [data setObject:@1 forKey:@"LpdEnableRaw"];
+    [data setObject:@"model" forKey:@"Reason"];
+    [data setObject:@0 forKey:@"ModelCharge"];
+    [data setObject:@7 forKey:@"ModelWhyOff"];
+    DiagItem *item = reportWithPolicy(sample, data, YES);
+    NSDictionary *p = item.metrics[@"chargePolicy"];
+    assert([p[@"reason"] isEqual:@"model"] && [p[@"modelWhyOff"] isEqual:@7]);
+    assert([item.details containsString:@"模型限制提流"] && [item.details containsString:@"建议暂停（故障"]);
+    assert([item.details containsString:@"曾无法确认"] && item.status == DiagStatusWarn);
+    // Each driver veto can occur with no model, PM or liquid warning.
+    for (NSString *reason in @[@"temperature", @"connector", @"alarm", @"charger", @"pump", @"pack", @"limit",
+                                @"bus", @"readings"]) {
+        NSDictionary *fault = @{@"Mode": @"observe", @"Reason": reason, @"LpdEnableRaw": @1, @"LpdStatusRaw": @0};
+        item = reportWithPolicy(sample, fault, NO);
+        assert(item.status == DiagStatusWarn && !item.metrics[@"mcaHandoverUnconfirmed"]);
+    }
+    // Policy stops due to operator choice, sleep or SOC are ordinary.
+    for (int code = 1; code <= 10; ++code) {
+        [data setObject:@(code) forKey:@"ModelWhyOff"];
+        item = reportWithPolicy(sample, data, NO);
+        BOOL normal = code == 1 || code == 4 || code == 5 || code == 10;
+        assert(item.status == (normal ? DiagStatusOK : DiagStatusWarn));
+    }
+    [data setObject:@"hold" forKey:@"Reason"];
+    [data setObject:@1 forKey:@"ModelWhyOff"];
+    item = reportWithPolicy(sample, data, NO);
+    assert(item.status == DiagStatusOK && [item.details containsString:@"建议暂停（电量上限"]);
+    [data setObject:@"model" forKey:@"Reason"];
+    [data setObject:@7 forKey:@"ModelWhyOff"];
+    for (NSString *key in @[@"ModelCharge", @"ModelWhyOff", @"ModelIclMa", @"ModelFccMa", @"ModelUnmapped"]) {
+        NSMutableDictionary *partial = [data mutableCopy];
+        [partial removeObjectForKey:key];
+        for (id value in @[[NSNull null], @YES, @0.0, @"0", @(-1), @2000]) {
+            if (![value isEqual:[NSNull null]]) [partial setObject:value forKey:key];
+            item = reportWithPolicy(sample, partial, NO);
+            p = item.metrics[@"chargePolicy"];
+            assert(!p[@"modelIclMa"] && !p[@"modelFccMa"] && !p[@"modelCharge"] &&
+                   !p[@"modelWhyOff"] && !p[@"modelUnmapped"]);
+        }
+    }
+    for (NSDictionary *bad in @[@{@"ModelIclMa": @1601}, @{@"ModelFccMa": @1501}, @{@"ModelWhyOff": @11},
+         @{@"ModelWhyOff": @0}, @{@"ModelCharge": @1}, @{@"ModelUnmapped": @2},
+         @{@"ModelFccMa": @0, @"ModelWhyOff": @0, @"ModelCharge": @1}]) {
+        NSMutableDictionary *copy = [data mutableCopy];
+        [copy addEntriesFromDictionary:bad];
+        item = reportWithPolicy(sample, copy, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"modelCharge"]);
+    }
+    NSMutableDictionary *active = [data mutableCopy];
+    [active addEntriesFromDictionary:@{@"Mode": @"active", @"State": @"supervising", @"Supervised": @1,
+        @"Unanswered": @0, @"Inhibited": @0, @"ExpectedMa": @1000, @"ModelIclMa": @500,
+        @"ModelWhyOff": @0, @"ModelCharge": @1}];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"expectedMa"] isEqual:@1000] && [p[@"modelIclMa"] isEqual:@500]);
+    assert(item.status == DiagStatusOK);
+    assert(!p[@"nextMa"] && !p[@"targetMa"] && ![item.details containsString:@"建议暂停"]);
+    [active setObject:@1 forKey:@"ModelUnmapped"];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"expectedMa"] isEqual:@1000] && !p[@"modelIclMa"]);
+    for (NSString *reason in @[@"health", @"assertion"]) {
+        NSDictionary *fault = @{@"Mode": @"active", @"State": @"idle", @"Inhibited": @0,
+            @"Supervised": @0, @"Unanswered": @0, @"Reason": reason};
+        item = reportWithPolicy(sample, fault, NO);
+        assert(item.status == DiagStatusWarn && !item.metrics[@"mcaHandoverUnconfirmed"]);
+    }
+    NSDictionary *rejected = @{@"Mode": @"active", @"State": @"inhibited", @"Inhibited": @1,
+        @"Supervised": @0, @"Unanswered": @0, @"Reason": @"source", @"InhibitedBy": @"exchange"};
+    item = reportWithPolicy(sample, rejected, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"inhibitedBy"] isEqual:@"exchange"] && item.status == DiagStatusWarn);
+    assert([item.details containsString:@"控制请求或保护检查未通过"]);
+    // A detector warning must stand on its own even when the remaining
+    // sample is waiting for a source, with no sticky or model fault.
+    data = [@{@"Mode": @"observe", @"Reason": @"source", @"LpdStatusRaw": @0, @"LpdEnableRaw": @1} mutableCopy];
+    assert(reportWithPolicy(sample, data, NO).status == DiagStatusOK);
+    [data setObject:@0 forKey:@"LpdEnableRaw"];
+    assert(reportWithPolicy(sample, data, NO).status == DiagStatusWarn);
+    [data removeObjectForKey:@"LpdEnableRaw"];
+    for (NSNumber *alarm in @[@1, @256, @4294967295ULL]) {
+        [data setObject:alarm forKey:@"LpdStatusRaw"];
+        item = reportWithPolicy(sample, data, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"lpdEnableRaw"] && [p[@"lpdStatusRaw"] isEqual:alarm]);
+        assert([item.details containsString:@"状态异常"] && item.status == DiagStatusWarn);
+    }
+    [data setObject:@0 forKey:@"LpdEnableRaw"];
+    item = reportWithPolicy(sample, data, NO);
+    assert([item.details containsString:@"状态异常"] && item.status == DiagStatusWarn);
+    [data setObject:@YES forKey:@"LpdEnableRaw"];
+    [data setObject:@4294967296ULL forKey:@"LpdStatusRaw"];
+    item = reportWithPolicy(sample, data, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert(!p[@"lpdEnableRaw"] && !p[@"lpdStatusRaw"] && [item.details containsString:@"防护读数不完整"]);
+}
+
 static void checkPolicy(NSDictionary *sample) {
     NSDictionary *observe = @{@"Mode": @"observe", @"Reason": @"step", @"NextMa": @500,
                               @"CeilingMa": @1500, @"State": @"raising", @"TargetMa": @1500};
@@ -155,6 +275,7 @@ int main(void) {
             @"InputLimitRequestMa": @100, @"AICLStatusRaw": @100,
             @"USBPowerOperationMode": @3, @"ActiveRDO": @319074604} mutableCopy];
         checkPolicy(limits);
+        checkModel(limits);
         DiagItem *bus = report(limits);
         assert(!bus.metrics[@"chargePolicy"] && !bus.metrics[@"mcaHandoverUnconfirmed"]);
         assert([bus.details containsString:@"无启动探测结果"]);

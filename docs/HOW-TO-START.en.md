@@ -138,10 +138,14 @@ If input stays low, keep the same charger and cable connected, wait about 30 sec
 **Active control is off by default.** HardwareDiag only displays the driver's last decision. Older builds and missing reports can leave this section blank. The SC8541 probe is read-only. Service registration alone cannot confirm fast charging.
 
 - **Observe** (`piano-power-policy=observe`) shows the limiting condition, ceiling and possible next step. If it suggests 500 mA, check USB input for the actual current.
-- **Active** (`piano-power-policy=1`) has only been simulated on the build host. The reported 2 W issue still needs device verification. An increase requires matching OS4 firmware, a verified 5 V PD source and protection checks on both batteries. The driver requests input limits in steps from a 100 mA baseline up to 1500 mA. It never requests higher voltage or enables the charge pump.
+- **Active** (`piano-power-policy=1`) requires matching OS4 firmware, a verified 5 V PD source and protection checks on both batteries. The driver requests input limits in steps from a 100 mA baseline up to 1500 mA. It never requests higher voltage or enables the charge pump.
 - Increases stop when either pack reaches 80% or a lower user limit. Both packs must fall at least five percentage points below that limit before reassessment. If conditions change the driver attempts to withdraw its own request. Disconnection or shutdown can prevent recovery. An unanswered increase may prevent sleep for the rest of this boot.
 
+An earlier 5 V trial measured 5.053 V × 394 mA (about 1.99 W) with net battery discharge. Later read-only tests showed 394 mA from both a computer and a separate charger. Both reported zero for the liquid detector enable and status. The separate charger's request object also failed to match the firmware list. The new port has only run in host replays. Its effect on charging is unknown.
+
 The `power` item's `metrics.chargePolicy` can include `mode`, `reason`, `ceilingMa` and an observation-only `nextMa`. Active reports can also include `state`, the expected limit `expectedMa`, a pending `targetMa` and the cause of a block in `inhibitedBy`. Use the USB input row for measured current. `metrics.mcaHandoverUnconfirmed` records a missed handover confirmation during this boot, even after later recovery.
+
+The optional `modelIclMa` and `modelFccMa` give suggested input and battery current limits. `modelCharge` and `modelWhyOff` describe the model's recommendation and its reason code for pausing. The driver can still prohibit an increase. A true `modelUnmapped` marks a list used for observation only. When `lpdEnableRaw` is zero, detection is disabled. A zero `lpdStatusRaw` cannot establish that the port is dry. Missing readings remain unknown.
 
 For a qualifying 5 V sample with no pending control, `fixed9Object` and `fixed9Ma` identify the original position and advertised current of a separate fixed 9 V offer. A PPS range covering 9 V does not qualify. These fields do not indicate a negotiated 9 V contract. Missing fields leave support unknown.
 
