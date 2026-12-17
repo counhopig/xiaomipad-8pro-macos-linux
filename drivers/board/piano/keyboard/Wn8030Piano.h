@@ -753,7 +753,8 @@ class CoverMt {
 //     moves the contact). Two fingers more than `secondaryMm` apart press the left button (a finger resting elsewhere, not a
 //     two-finger click).
 //   - a resting thumb (`restingThumb`, 2026-11-12): a contact in the pad's bottom fifth (Y past `kRestY`, the edge nearest the
-//     user) while another contact is above it is not counted at all: it neither makes a press a right click, nor turns one
+//     user) while another contact is above it is excluded unless the same pair has moved vertically together. A still
+//     thumb neither makes a press a right click, nor turns one
 //     finger's motion into scrolling, nor moves the fingers' mean. In attend4 9 of 31 presses had two fingers down, all without
 //     motion and several with one at Y 1800-1914: right clicks where left clicks were meant.
 //   - taps (`tap`): within `tapMs` (220) and `tapTravel` (150 X counts, ~4.4 mm), without a press or scroll. The budget
@@ -781,7 +782,7 @@ struct PointerConfig {
   bool tap = true;
   bool invertX = false, invertY = false, scrollInvert = false, axisLock = true, gestures = false;
   bool mt = false;             // piano-keyboard-mt: two or more counted fingers are the multitouch device's (CoverMt below)
-  bool restingThumb = true;    // a contact in the bottom fifth with another above it is not counted
+  bool restingThumb = true;    // exclude a resting thumb from the bottom fifth
   uint32_t typingMs = 250, pressSettleMs = 50;
   uint32_t tapMs = 220;        // a tap: at most this long ...
   uint32_t tapTravel = 150;    // ... and this much travel (X counts)
@@ -877,7 +878,8 @@ class Pointer {
       ys[seen] = cfg_.invertY ? int32_t(kTouchYMax) - int32_t(le16(p + 6)) : int32_t(le16(p + 6));
       ++seen;
     }
-    // A resting thumb: in the bottom fifth while another contact is above it; left out of everything below.
+    // Classify the pair before filtering either contact. A stroke can enter the thumb strip mid-scroll.
+    const bool together = cfg_.restingThumb && verticalPair(ids, ys, seen, tp[1] & 3);
     bool above = false;
     for (unsigned f = 0; f < seen; ++f) above = above || ys[f] < kRestY;
     uint8_t resting[kFingers];
@@ -887,7 +889,7 @@ class Pointer {
     int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {}, mtx[kFingers] = {}, mty[kFingers] = {};
     for (unsigned f = 0; f < seen; ++f) {
       const uint8_t id = ids[f];
-      if (cfg_.restingThumb && above && ys[f] >= kRestY) {
+      if (cfg_.restingThumb && !together && above && ys[f] >= kRestY) {
         resting[restCount++] = id;
         continue;
       }
@@ -932,7 +934,7 @@ class Pointer {
       g_.y0 = y;
       g_.pressButton = pressing_ ? pressButton_ : 0;
       g_.typing = ignored_;
-    } else if (palmFollowed || replaced) {
+    } else if (palmFollowed || replaced || (together && restoredThumb)) {
       tapDisqualified_ = true;
     }
     // The multitouch route (piano-keyboard-mt=1) at the counted-contact stage: palms, the resting thumb and a
@@ -1097,6 +1099,29 @@ class Pointer {
   uint32_t swipes() const { return swipes_; }
 
  private:
+  // A stationary thumb and a moving finger may both have confidence. Require both IDs to move in
+  // the same vertical direction in one report, then keep that pair together through pauses and reversals.
+  bool verticalPair(const uint8_t *ids, const int32_t *ys, unsigned n, bool pressed)
+  {
+    if (n != 2) {
+      havePair_ = movingPair_ = false;
+      return false;
+    }
+    const unsigned first = ids[0] == pairIds_[0] ? 0 : 1;
+    if (!havePair_ || ids[0] != pairIds_[first] || ids[1] != pairIds_[1 - first]) {
+      movingPair_ = false;
+    } else if (!pressed && !movingPair_) {
+      const int32_t a = ys[0] - pairY_[first], b = ys[1] - pairY_[1 - first];
+      movingPair_ = (a > 0 && b > 0) || (a < 0 && b < 0);
+    }
+    havePair_ = true;
+    for (unsigned i = 0; i < 2; ++i) {
+      pairIds_[i] = ids[i];
+      pairY_[i] = ys[i];
+    }
+    return movingPair_;
+  }
+
   static uint32_t scaledDistance(int32_t dx, int32_t dy)
   {
     return kYDen * (dx < 0 ? -dx : dx) + kYNum * (dy < 0 ? -dy : dy);
@@ -1175,6 +1200,9 @@ class Pointer {
     uint32_t travel;   // cumulative distance in 1/kYDen X counts
   };
   Contact contacts_[kFingers] = {};
+  uint8_t pairIds_[2] = {};
+  int32_t pairY_[2] = {};
+  bool havePair_ = false, movingPair_ = false;
   uint8_t restingIds_[kFingers] = {}, restCount_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;

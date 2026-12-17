@@ -714,8 +714,107 @@ static void testScrollAfterClick()
   }
 }
 
+// A moving finger in the thumb strip must not turn a vertical two-finger stroke into cursor motion.
+static void testMtScrollAtEdge()
+{
+  for (int wheel : {1, 5, 200}) {
+    for (int dy : {-20, 20}) {
+      CoverFixture c({.scrollCounts = wheel, .mt = true});
+      CHECK(c.i2cRead(packet({coverState(0x23)}), 0));
+      for (unsigned i = 0; i < 4; ++i) {
+        const Finger a{1, 1100, uint16_t(1440 + int(i) * dy)}, b{2, 1500, uint16_t(1960 + int(i) * dy)};
+        CHECK(c.i2cRead(packet({i & 1 ? contacts(0, 2, {b, a}) : contacts(0, 2, {a, b})}), 100 + i * 8));
+        CHECK(c.pointer.empty());
+        const auto &o = c.mt.back();
+        if (!i) { CHECK(!o.claimed); continue; }
+        CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
+        const auto &f = finger(o.frames[0], i & 1);
+        CHECK(f.y == mtCoverY(a.y));
+        CHECK(f.state == (i == 1 ? wn8030::kMtStateStart : wn8030::kMtStateTouching));
+      }
+      if (dy < 0) {
+        CHECK(c.i2cRead(packet({contacts(0, 1, {{1, 1100, 1380}})}), 132));
+        expectEndSequence(c.mt.back(), 3, 0);
+      }
+      CHECK(c.i2cRead(packet({kLift}), 140));
+      if (dy > 0) expectEndSequence(c.mt.back(), 3, 0);
+      CHECK(c.pointer.empty() && !c.gestures.empty() && !c.gestures.back().tap);
+    }
+  }
+  CoverFixture crossing({.mt = true});
+  CHECK(crossing.i2cRead(packet({coverState(0x23)}), 0));
+  for (int d : {0, 1, 2, 2, 1, 0}) {
+    const Finger a{1, 1000, uint16_t(1440 + d)}, b{2, 1600, uint16_t(kRestY - 1 + d)};
+    CHECK(crossing.i2cRead(packet({contacts(0, 2, {a, b})}), 100 + crossing.mt.size() * 8));
+    const auto &o = crossing.mt.back();
+    CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
+    CHECK(finger(o.frames[0], 1).y == mtCoverY(b.y));
+  }
+  CHECK(crossing.i2cRead(packet({kLift}), 600));
+  expectEndSequence(crossing.mt.back(), 3, 0);
+  CHECK(crossing.pointer.empty());
+
+  CoverFixture wheel;
+  CHECK(wheel.i2cRead(packet({coverState(0x23)}), 0));
+  for (unsigned i = 0; i <= 4; ++i) {
+    const Finger a{1, 1100, uint16_t(1440 - i * 20)}, b{2, 1400, uint16_t(1960 - i * 20)};
+    CHECK(wheel.i2cRead(packet({contacts(0, 2, {a, b})}), 100 + i * 8));
+  }
+  CHECK(wheel.i2cRead(packet({kLift}), 140));
+  CHECK((wheel.pointer == std::vector<PointerReport>{{0, 0, 0, 0, 0, 8, 0}}));
+}
+
+static void testMtStationaryThumb()
+{
+  CoverFixture c({.mt = true});
+  CHECK(c.i2cRead(packet({coverState(0x23)}), 0));
+  const auto split = contacts(0, 2, {{1, 1000, 1440}, {2, 1200, 1960}});
+  CHECK(c.i2cRead(packet({split}), 100));
+  CHECK(c.i2cRead(packet({contacts(0, 2, {{1, 1000, 1380}, {2, 1200, 1960}})}), 110));
+  CHECK(!c.mt.back().claimed && c.pointer.size() == 1);
+  CHECK(c.i2cRead(packet({contacts(0, 2, {{1, 1000, 1380}, {2, 1200, 1900}})}), 120));
+  CHECK(!c.mt.back().claimed);
+  CHECK(c.i2cRead(packet({contacts(0, 2, {{1, 1000, 1390}, {2, 1200, 1880}})}), 130));
+  CHECK(!c.mt.back().claimed);
+  CHECK(c.i2cRead(packet({contacts(0, 2, {{1, 1000, 1370}, {3, 1200, 1860}})}), 140));
+  CHECK(!c.mt.back().claimed);
+  CHECK(c.i2cRead(packet({contacts(0, 2, {{1, 1000, 1350}, {3, 1200, 1840, 3}})}), 150));
+  CHECK(!c.mt.back().claimed);
+  CHECK(c.i2cRead(packet({contacts(0, 2, {{1, 1000, 1330}, {3, 1200, 1820}})}), 160));
+  CHECK(!c.mt.back().claimed);
+  CHECK(c.i2cRead(packet({contacts(1, 2, {{1, 1000, 1310}, {3, 1200, 1800}})}), 170));
+  CHECK(!c.mt.back().claimed && c.pointer.back()[0] == 1);
+
+  // Reused IDs after detach or a third finger must not inherit the earlier pair's decision.
+  CoverFixture reset({.mt = true});
+  CHECK(reset.i2cRead(packet({coverState(0x23)}), 0));
+  CHECK(reset.i2cRead(packet({split}), 100));
+  const auto move = contacts(0, 2, {{1, 1000, 1420}, {2, 1200, 1940}});
+  CHECK(reset.i2cRead(packet({move}), 110) && reset.mt.back().claimed);
+  CHECK(reset.i2cRead(packet({coverState(0x20)}), 120));
+  CHECK(reset.i2cRead(packet({coverState(0x23)}), 200));
+  CHECK(reset.i2cRead(packet({split}), 210) && !reset.mt.back().claimed);
+  CHECK(reset.i2cRead(packet({move}), 220) && reset.mt.back().claimed);
+  CHECK(reset.i2cRead(packet({contacts(0, 3, {{1, 1000, 1420}, {2, 1200, 1940}, {3, 1500, 1430}})}), 230));
+  CHECK(reset.i2cRead(packet({move}), 240));
+  expectEndSequence(reset.mt.back(), 3, 0);
+
+  for (bool mt : {false, true}) {
+    CoverFixture click({.mt = mt});
+    CHECK(click.i2cRead(packet({coverState(0x23)}), 0));
+    CHECK(click.i2cRead(packet({contacts(0, 2, {{1, 1000, 1710}, {2, 1200, 1900}})}), 100));
+    CHECK(click.i2cRead(packet({contacts(0, 2, {{1, 1000, 1700}, {2, 1200, 1900}})}), 110));
+    if (mt) expectEndSequence(click.mt.back(), 3, 0);
+    CHECK(click.i2cRead(packet({contacts(1, 2, {{1, 1000, 1700}, {2, 1200, 1900}})}), 120));
+    if (mt) CHECK(click.pointer.empty() && !click.mt.back().frameCount);
+    else CHECK(click.pointer.size() == 1 && click.pointer.back()[0] == 1);
+  }
+}
+
 int main()
 {
+  testMtScrollAtEdge();
+  testMtStationaryThumb();
   testCoverDescriptor();
   testCoverGeometry();
   testCoverPinch();
