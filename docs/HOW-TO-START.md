@@ -130,9 +130,9 @@ python3 tools/install \
 
 如果输入一直偏低，保持同一只充电器和线缆，静置约 30 秒，再对照以下几项。仅在取得有效 USB 输入和相应字段时显示。
 
-- **输入限流请求（ICL）** 是固件报告的请求值（mA）。实际电流看「USB 输入」括号里的安培数。**自动限流状态（AICL 原始值）** 按十六进制显示，请保留原值。
+- **固件输入限流（ICL）** 的单位是 mA。OS4 固件会合并多个控制方的请求。即使显示 100 mA，驱动也可能仍在撤回较高的请求。请看「控制状态」确认恢复进度。「USB 输入」括号里的安培数是实测电流。**自动限流状态（AICL 原始值）** 按十六进制显示，请保留原值。
 - **USB 供电模式** 为 PD 时可看到 **PD 请求对象（RDO）**。只有「协商档位」能确认驱动核验出的电压和电流。即使有请求对象，协商档位也可能缺失。
-- JSON 中对应的可选字段依次为 `inputLimitRequestMa`、`aiclStatusRaw`、`usbPowerOperationMode` 和 `activeRdo`。
+- JSON 中对应的可选字段依次为 `inputLimitRequestMa`、`aiclStatusRaw`、`usbPowerOperationMode` 和 `activeRdo`。第一项沿用旧字段名，以兼容已有工具。
 
 #### 如何看 5 V 策略
 
@@ -148,7 +148,7 @@ python3 tools/install \
 
 模型建议中的 `modelIclMa`、`modelFccMa` 分别为输入和电池侧电流上限。`modelCharge` 和 `modelWhyOff` 表示模型是否建议充电以及建议暂停的原因码。即使模型建议充电，驱动也可能禁止提流。`modelUnmapped` 为真时，供电列表仅供参考。`lpdEnableRaw` 为 0 表示检测未启用，不能从 `lpdStatusRaw` 为 0 推断接口干燥。缺失的读数保持未知。
 
-只读观察有时会给出 **5 V 输入估算**（`grouped5vMa`）。固件把供电范围和固定电压分组返回，驱动无法核验所选档位。即使估算为 1500 mA，限流请求也可能只有 100 mA。液体检测启用值和状态值均为零时，报告会分别列出读到的控制原值 `lpdControlRaw` 和 `lpdUartControlRaw`。这些控制值无法证明接口干燥。
+只读观察有时会给出 **5 V 输入估算**（`grouped5vMa`）。固件把供电范围和固定电压分组返回，驱动无法核验所选档位。即使估算为 1500 mA，固件限流也可能只有 100 mA。液体检测启用值和状态值均为零时，报告会分别列出读到的控制原值 `lpdControlRaw` 和 `lpdUartControlRaw`。这些控制值无法证明接口干燥。
 
 若采样判断为**输入电流未达到升档条件**，请比较同一轮的 `busMa` 和 `demandMinMa`。例如，模拟请求 500 mA 后，采样 394 mA 低于升档门槛 400 mA，策略会保持当前档位。此前真机测试仍在 100 mA 基线，尚未走到这一步。「USB 输入」可能来自更新的一轮采样。
 

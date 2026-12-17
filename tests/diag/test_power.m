@@ -263,7 +263,23 @@ static void checkPolicy(NSDictionary *sample) {
     p = item.metrics[@"chargePolicy"];
     assert([p[@"state"] isEqual:@"verifying"] && [p[@"targetMa"] isEqual:@1000]);
     assert([p[@"expectedMa"] isEqual:@500] && !p[@"nextMa"]);
-    assert([item.details containsString:@"等待读回"] && [item.details containsString:@"1000 mA"]);
+    assert([item.details containsString:@"等待读回固件限流"] && [item.details containsString:@"1000 mA"]);
+    assert([item.details containsString:@"固件输入限流（ICL）"] && ![item.details containsString:@"输入限流请求（ICL）"]);
+    assert([item.metrics[@"inputMa"] isEqual:@390] && [item.metrics[@"inputLimitRequestMa"] isEqual:@100]);
+
+    // Standby can hide the previous host vote while a withdrawal is pending.
+    NSDictionary *restoring = @{@"Mode": @"active", @"Reason": @"limit", @"State": @"restoring",
+        @"ExpectedMa": @1500, @"TargetMa": @100, @"Inhibited": @1, @"InhibitedBy": @"limit",
+        @"Supervised": @1, @"Unanswered": @0};
+    item = reportWithPolicy(sample, restoring, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"expectedMa"] isEqual:@1500] && [p[@"targetMa"] isEqual:@100] && [p[@"supervised"] boolValue]);
+    assert([item.metrics[@"inputLimitRequestMa"] isEqual:@100] && [item.metrics[@"inputMa"] isEqual:@390]);
+    assert([item.details containsString:@"请求恢复基线"] && [item.details containsString:@"待确认的限流请求"]);
+    assert([item.details containsString:@"固件输入限流（ICL）"] && item.status == DiagStatusWarn);
+    item = reportWithPolicy(@{}, restoring, NO);
+    assert(!item.metrics[@"inputLimitRequestMa"] && ![item.details containsString:@"固件输入限流（ICL）"]);
+    assert([item.details containsString:@"请求恢复基线"] && [item.details containsString:@"1500 mA"]);
     // A 600 mA ceiling prevents the 1000 mA step. The existing
     // 500 mA request has not itself reached that ceiling.
     [active setObject:@"ceiling" forKey:@"Reason"];
@@ -401,7 +417,7 @@ int main(void) {
         assert(!bus.metrics[@"contractMa"] && !bus.metrics[@"contractMv"]);
         assert([bus.details containsString:@"100 mA"] && [bus.details containsString:@"0x00000064"]);
         assert([bus.details containsString:@"0x1304B12C"] && [bus.details containsString:@"0.390 A"]);
-        for (NSString *key in @[@"USB 输入", @"输入限流请求（ICL）", @"自动限流状态（AICL 原始值）",
+        for (NSString *key in @[@"USB 输入", @"固件输入限流（ICL）", @"自动限流状态（AICL 原始值）",
                                 @"USB 供电模式", @"PD 请求对象（RDO）", @"电池净功率", @"整机估算（含损耗）"])
             assert([bus.details containsString:key]);
         assert([bus.details containsString:@"CPU Hottest"] && [bus.details containsString:@"40.0 °C"]);

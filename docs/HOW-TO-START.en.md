@@ -130,9 +130,9 @@ On external power, current PianoStatus builds show measured USB input when avail
 
 If input stays low, keep the same charger and cable connected, wait about 30 seconds and compare the following readings. Each appears only when both the USB input and that field are available.
 
-- **Input current limit request (ICL)** is the request reported by the firmware in mA. Read the actual current in amps next to USB input. Keep the **automatic input current limit (AICL) status** as the raw hexadecimal value shown.
+- **Firmware input current limit (ICL)** is in mA. OS4 combines requests from multiple clients. A reading of 100 mA can appear while the driver is still withdrawing a higher request. Where available, check the control state for progress. USB input shows the measured current in amps. Keep the **automatic input current limit (AICL) status** as the raw hexadecimal value shown.
 - In PD mode, **USB power mode** may be accompanied by a **PD request object (RDO)**. Check the contract row for the voltage and current the driver could verify. A request can appear without a verified contract.
-- The optional JSON keys, in order, are `inputLimitRequestMa`, `aiclStatusRaw`, `usbPowerOperationMode` and `activeRdo`.
+- The optional JSON keys, in order, are `inputLimitRequestMa`, `aiclStatusRaw`, `usbPowerOperationMode` and `activeRdo`. The first key keeps its original name for compatibility.
 
 #### Reading the 5 V policy
 
@@ -148,7 +148,7 @@ The `power` item's `metrics.chargePolicy` can include `mode`, `reason`, `ceiling
 
 The optional `modelIclMa` and `modelFccMa` give suggested input and battery current limits. `modelCharge` and `modelWhyOff` describe the model's recommendation and its reason code for pausing. The driver can still prohibit an increase. A true `modelUnmapped` marks a list used for observation only. When `lpdEnableRaw` is zero, detection is disabled. A zero `lpdStatusRaw` cannot establish that the port is dry. Missing readings remain unknown.
 
-In observe mode, **5 V input estimate** (`grouped5vMa`) can appear when the firmware groups voltage ranges and fixed offers and the selected position cannot be verified. A 1500 mA estimate can coexist with a 100 mA request. If detector enable and status are both zero, the report lists each available control word as `lpdControlRaw` or `lpdUartControlRaw`. These values cannot establish that the port is dry.
+In observe mode, **5 V input estimate** (`grouped5vMa`) can appear when the firmware groups voltage ranges and fixed offers and the selected position cannot be verified. A 1500 mA estimate can coexist with a 100 mA firmware limit. If detector enable and status are both zero, the report lists each available control word as `lpdControlRaw` or `lpdUartControlRaw`. These values cannot establish that the port is dry.
 
 When the reason is **demand**, compare `busMa` with `demandMinMa` from that same decision. In a simulation with a 500 mA request, a 394 mA sample fell below the 400 mA threshold for the next step. The earlier tablet run stayed at the 100 mA baseline and never reached this step. The USB input reading may come from a later poll.
 

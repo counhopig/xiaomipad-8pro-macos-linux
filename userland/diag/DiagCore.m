@@ -280,7 +280,7 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
     }
 
     NSDictionary *states = @{
-        @"idle": @"等待条件满足", @"raising": @"提流请求待确认", @"verifying": @"等待读回限流请求",
+        @"idle": @"等待条件满足", @"raising": @"提流请求待确认", @"verifying": @"等待读回固件限流",
         @"supervising": @"持续监测", @"checking": @"核对恢复条件", @"restoring": @"请求恢复基线",
         @"confirming": @"等待读回基线", @"unanswered": @"提流请求未确认", @"inhibited": @"已停止提流"
     };
@@ -1130,11 +1130,11 @@ static BOOL hasIPv4(NSString *ifName) {
     [det appendString:@"[Battery (AppleSmartBattery)]\n"];
     appendKV(det, @"USB 输入", input);
     if (display.source == StatusPowerInput) {
-        // The input measurement, firmware request and PD request are independent.
+        // Keep the legacy JSON key. On OS4 this is an aggregate across voters.
         CFDictionaryRef sample = (CFDictionaryRef)telemetry;
         int64_t limit, raw, mode, rdo;
         if (cfReadInt64(sample, CFSTR("InputLimitRequestMa"), &limit) && limit >= 0 && limit <= INT32_MAX) {
-            appendKV(det, @"输入限流请求（ICL）", [NSString stringWithFormat:@"%lld mA", limit]);
+            appendKV(det, @"固件输入限流（ICL）", [NSString stringWithFormat:@"%lld mA", limit]);
             metrics[@"inputLimitRequestMa"] = @(limit);
         }
         if (cfReadInt64(sample, CFSTR("AICLStatusRaw"), &raw) && raw >= 0 && raw <= UINT32_MAX) {
