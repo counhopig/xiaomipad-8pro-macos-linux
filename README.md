@@ -56,11 +56,11 @@
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向 |
 | ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |
 | ✅ | 扬声器 | 四路 FourSemi FS19xx 功放，使用本机 `fs19xx.fsm`。已确认外放有声，逐声道和麦克风回放待验证。 |
-| 🟡 | 键盘盖与触控板（WN8030） | 官方键盘盖实测单指指向、点按和捏合缩放有响应。旧版双指竖向滚动偶尔会移动指针。底边误判修正已通过主机测试，仍需[实机复测](docs/HOW-TO-START.md#官方键盘盖的触控板手势)。合盖休眠和开盖唤醒待验证。 |
+| 🟡 | 键盘盖与触控板（WN8030） | 官方键盘盖[实机复测](docs/HOW-TO-START.md#官方键盘盖的触控板手势)中，单指移动、点按和捏合缩放正常，双指滑到底边再返回可连续滚动，指针未漂移。三指上、下、左、右轻扫均能触发，偶尔漏识别。合盖休眠和开盖唤醒待验证。 |
 | ✅ | UFS 与 USB 设备模式 | 内置存储可识别，支持从 UFS 冷启动。主机已识别 USB 串口和 CDC-NCM。 |
 | 🟡 | 电源、按键与温控 | 驱动已集成。可用 HardwareDiag 检查双电池、连接器温度和按键事件。 |
 | 🟡 | 传感器与 USB Host | 实时读数依赖本机传感器包。未接外设时，USB 列表为空属正常现象。 |
-| ⚪ | 内置摄像头与闪光灯 | [相机](drivers/soc/camera/INTEGRATION.md)与[闪光灯](drivers/soc/torch/README.md)支持按需读取控制器状态，默认关闭。HardwareDiag 区分设备枚举和只读检查。内置相机尚无视频源，实机点灯待验证。 |
+| ⚪ | 内置摄像头与闪光灯 | 一次 RAM 启动中，[相机](drivers/soc/camera/INTEGRATION.md)时钟和引脚读取 36 次、[闪光灯](drivers/soc/torch/README.md)控制器读取 33 次，均成功。检查默认关闭。本次未访问图像传感器，未写入 PMIC，未点灯。内置相机尚无视频源。 |
 | ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |
 
 ---

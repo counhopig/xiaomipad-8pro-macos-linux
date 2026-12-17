@@ -143,6 +143,8 @@ The CPU command runs one thread and then eight threads for five seconds each. ST
 3. Check ordinary scrolling (**普通滚动**), precise scrolling (**精细滚动**) and magnification (**缩放**) separately. These count nonzero events received by the app. One gesture can generate several events. Wheel scrolling also moves content. macOS can intercept gestures such as switching desktops. Try a continuous pinch zoom on a picture in Preview as a separate check.
 4. Lift your fingers and select **导出报告到桌面**. Canvas counts start at the last reset. `MT attempts / errors` shows multitouch frame attempts and failures since boot. The totals update at the end of each gesture and survive cover removal. They cannot establish that an app received a gesture.
 
+Check the [gesture settings](https://support.apple.com/guide/mac-help/mchlp1226/mac) in **System Settings → Trackpad → More Gestures**. If set to three fingers, swipe up for Mission Control and down for App Exposé. Use two desktops or one full-screen window to test swiping left and right. To check that macOS controls the action, temporarily turn off the Mission Control gesture, swipe up again, then restore the original setting and repeat.
+
 In `hardware-diag --json`, the item with `key` set to `keyboard` has `metrics` for `mtEndpointSeen`, `trackpadDriverSeen`, `mtRequested`, `mtHostAtLastTouch`, `mtFrameAttempts` and `mtFrameErrors`. Unsampled numeric fields are omitted. Canvas counts appear only in the GUI and its desktop report.
 
 The optional `piano-keyboard-mt=0` boot argument keeps the pointer, two-finger wheel scrolling and the default three-finger `Control` plus arrow shortcuts. Native pinch is unavailable in this mode. A desktop switch alone may come from the shortcut.

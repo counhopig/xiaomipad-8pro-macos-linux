@@ -56,11 +56,11 @@ Verified device: Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `g
 | ✅ | Touchscreen (NT36532E) | `drivers/board/piano/touch`: SPI2 16 MHz + GPIO100 dual-panel detection, BOE firmware `v0x13` + HW-CRC pass; `piano-touch-flip=2` built in for BOE Y-axis orientation |
 | ✅ | Wi-Fi & Bluetooth (WCN7860) | `Sm8750Wifi` (PCIe0 + 8 rails + OS4.0.6.0 firmware) and `Sm8750Bluetooth` (UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`) |
 | ✅ | Speakers | Four FourSemi FS19xx amps use the local `fs19xx.fsm` preset. Speaker playback works. Individual channels and microphone loopback await verification. |
-| 🟡 | Keyboard cover and trackpad (WN8030) | Pointing, clicks and pinch zoom responded on the official cover. Vertical scrolling sometimes moved the pointer on the previous build. The lower-edge fix passed host tests and still needs a [device retest](docs/HOW-TO-START.en.md#official-keyboard-cover-gestures). Lid sleep and wake remain unverified. |
+| 🟡 | Keyboard cover and trackpad (WN8030) | On the official cover, [a device retest](docs/HOW-TO-START.en.md#official-keyboard-cover-gestures) confirmed pointing, tapping, pinch zoom and continuous two-finger scrolling to the lower edge and back without pointer drift. Three-finger swipes worked in all four directions with occasional misses. Lid sleep and wake remain unverified. |
 | ✅ | UFS and USB device mode | Internal storage is detected and boots macOS. The host enumerated the USB serial and CDC-NCM interfaces. |
 | 🟡 | Power, buttons and thermal readings | Drivers are included. HardwareDiag can check both batteries, connector temperature and button events. |
 | 🟡 | Sensors and USB host | Live readings depend on the sensor pack. An empty USB list is expected with no peripherals attached. |
-| ⚪ | Internal cameras and flash | [Camera](drivers/soc/camera/INTEGRATION.en.md) and [light](drivers/soc/torch/README.en.md) controller checks are opt-in. HardwareDiag distinguishes device discovery from read-only checks. There is no internal video source yet. Light output remains unverified. |
+| ⚪ | Internal cameras and flash | In one RAM boot, all 36 [camera](drivers/soc/camera/INTEGRATION.en.md) clock and pin reads and 33 [flash](drivers/soc/torch/README.en.md) controller reads succeeded. These checks are off by default. The test did not access the image sensors, write to the PMIC or turn on the light. The internal cameras have no video source yet. |
 | ⚪ | Hexagon NPU | No verified inference path on macOS. The CDSP reservation overlaps the current sensor and audio allocations. |
 
 ---
