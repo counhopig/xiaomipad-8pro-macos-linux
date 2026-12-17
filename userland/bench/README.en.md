@@ -3,6 +3,8 @@
 
 `erhai-bench cpu 5 8` runs one thread, then eight threads, and reports millions of dependent integer iterations per second (higher is better). This is a microbenchmark, not a general CPU score. Workers start together and print a checksum to retain the workload.
 
+On macOS with the updated Metal probe, run `/opt/erhai/libexec/erhai-metal-probe fp32` to measure FP32 arithmetic throughput. It checks every output from five warmup and five timed rounds before printing results. Each multiply-add counts as two operations. `gflops` uses Metal GPU time. `commit_wait_ms` measures elapsed host time from submission until the wait returns. The result applies only to this compute kernel.
+
 Run `python3 userland/bench/build.py OUTPUT` in the pinned project container with `MACOS_SDK`, `LD` (the project darwin-ld) and `SIGNER` (rcodesign). The Linux target needs aarch64 glibc headers and libraries (Ubuntu packages `libc6-dev-arm64-cross` and `linux-libc-dev-arm64-cross`). Clang discovers the cross GCC toolchain under `/usr`. Outputs are macOS arm64e, Linux aarch64 and `cdhash.txt`. Pass that 20-byte SHA-256 CodeDirectory digest to the existing `trust_bundle` to merge with the original trust cache. Both targets use Clang 21 and `-O2`. Native Ubuntu can also build with `gcc -O2 -pthread erhai-bench.c -o erhai-bench`; do not treat GCC versus Clang as an identical-compiler comparison.
 
 `erhai-bench freq` reads Sm8750Thermal SCMI readback levels or Linux cpufreq sysfs. These are firmware-reported levels, not instantaneous clock measurements.

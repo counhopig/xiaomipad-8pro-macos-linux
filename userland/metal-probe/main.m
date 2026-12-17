@@ -13,6 +13,8 @@
 #import <sys/wait.h>
 #import <unistd.h>
 
+#include "FP32Probe.h"
+
 extern char **environ;
 extern void reportRegistry(io_service_t service);
 
@@ -712,9 +714,103 @@ static int passHazard(void)
     return badCases ? 1 : 0;
 }
 
+// Count the work in one Metal command buffer. The multiplier comes from a buffer so the shader cannot fold the FMA into an add.
+// All seeds and partial results are integers below 2^24, even in the last round. Fused and unfused arithmetic must agree.
+static int fp32(void)
+{
+    NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct Params { uint first, steps; float scale; };\n"
+        "kernel void arithmetic(device float4 *out [[buffer(0)]], constant Params &p [[buffer(1)]],\n"
+        "                       uint gid [[thread_position_in_grid]]) {\n"
+        "    float4 a = float4(p.first + 32u * gid) + float4(0, 1, 2, 3);\n"
+        "    float4 scale = float4(p.scale);\n"
+        "    float4 b = a + 4.0f;\n"
+        "    float4 c = a + 8.0f;\n"
+        "    float4 d = a + 12.0f;\n"
+        "    float4 e = a + 16.0f;\n"
+        "    float4 f = a + 20.0f;\n"
+        "    float4 g = a + 24.0f;\n"
+        "    float4 h = a + 28.0f;\n"
+        "    for (uint i = 0; i < p.steps; ++i) {\n"
+        "        a = fma(a, scale, float4(1, 2, 3, 4));\n"
+        "        b = fma(b, scale, float4(5, 6, 7, 8));\n"
+        "        c = fma(c, scale, float4(9, 10, 11, 12));\n"
+        "        d = fma(d, scale, float4(13, 14, 15, 16));\n"
+        "        e = fma(e, scale, float4(17, 18, 19, 20));\n"
+        "        f = fma(f, scale, float4(21, 22, 23, 24));\n"
+        "        g = fma(g, scale, float4(25, 26, 27, 28));\n"
+        "        h = fma(h, scale, float4(29, 30, 31, 32));\n"
+        "    }\n"
+        "    out[8 * gid + 0] = a;\n"
+        "    out[8 * gid + 1] = b;\n"
+        "    out[8 * gid + 2] = c;\n"
+        "    out[8 * gid + 3] = d;\n"
+        "    out[8 * gid + 4] = e;\n"
+        "    out[8 * gid + 5] = f;\n"
+        "    out[8 * gid + 6] = g;\n"
+        "    out[8 * gid + 7] = h;\n"
+        "}\n";
+    id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+    NSError *error = nil;
+    id<MTLLibrary> lib = [device newLibraryWithSource:source options:nil error:&error];
+    id<MTLFunction> fn = [lib newFunctionWithName:@"arithmetic"];
+    id<MTLComputePipelineState> pipeline = fn ? [device newComputePipelineStateWithFunction:fn error:&error] : nil;
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    id<MTLBuffer> out = [device newBufferWithLength:FPTotal * FPWords * sizeof(float) options:MTLResourceStorageModeShared];
+    if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < FPWidth || !queue || !out.contents) {
+        fprintf(stderr, "METAL-PROBE fp32 setup failed device=%s error=%s\n", text(device.name), text(error.description));
+        return 1;
+    }
+    // Warm up the governor with the same workload, without changing any clock or power policy.
+    double gpu[FPRuns], wall[FPRuns];
+    for (unsigned r = 0; r < FPTotal; ++r) {
+        const struct { uint32_t first, steps; float scale; } params = {r * FPWords, FPSteps, 1.0f};
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        if (!enc) {
+            fprintf(stderr, "METAL-PROBE fp32 missing encoder\n");
+            return 1;
+        }
+        [enc setComputePipelineState:pipeline];
+        [enc setBuffer:out offset:params.first * sizeof(float) atIndex:0];
+        [enc setBytes:&params length:sizeof(params) atIndex:1];
+        [enc dispatchThreadgroups:MTLSizeMake(FPThreads / FPWidth, 1, 1) threadsPerThreadgroup:MTLSizeMake(FPWidth, 1, 1)];
+        [enc endEncoding];
+        uint64_t began = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        [cb commit];
+        [cb waitUntilCompleted];
+        uint64_t done = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            fprintf(stderr, "METAL-PROBE fp32 round=%u failed error=%s\n", r, text(cb.error.description));
+            return 1;
+        }
+        double start = cb.GPUStartTime, end = cb.GPUEndTime;
+        if (!fp32TimesValid(start, end, began, done)) {
+            fprintf(stderr, "METAL-PROBE fp32 round=%u invalid times start=%.9f end=%.9f\n", r, start, end);
+            return 1;
+        }
+        if (r >= FPWarmup) {
+            gpu[r - FPWarmup] = end - start;
+            wall[r - FPWarmup] = (double)(done - began) * 1e-9;
+        }
+    }
+    // Reading the shared output between submissions leaves the GPU idle while the CPU verifies a million words.
+    const float *result = out.contents;
+    const uint32_t bad = fp32FirstMismatch(result);
+    if (bad != FPTotal * FPWords) {
+        fprintf(stderr, "METAL-PROBE fp32 index=%u got=%g expected=%g\n", bad, result[bad], fp32Expected(bad));
+        return 1;
+    }
+    printf("METAL-PROBE fp32 device=%s ops=%.0f warmup=%d runs=%d\n", text(device.name), fp32Operations(), FPWarmup, FPRuns);
+    for (unsigned i = 0; i < FPRuns; ++i)
+        printf("run=%u gpu_ms=%.6f commit_wait_ms=%.6f gflops=%.3f\n", i + 1, gpu[i] * 1000, wall[i] * 1000, fp32Gflops(gpu[i]));
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     @autoreleasepool {
+        if (argc == 2 && !strcmp(argv[1], "fp32")) return fp32();
         if (argc == 2 && !strcmp(argv[1], "gpu-hang")) return gpuHang();
         if (argc == 2 && !strcmp(argv[1], "surface-sync")) return surfaceSync();
         if (argc == 2 && !strcmp(argv[1], "tg-barrier")) return tgBarrier();

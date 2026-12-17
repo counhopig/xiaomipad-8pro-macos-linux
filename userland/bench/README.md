@@ -3,6 +3,8 @@
 
 `erhai-bench cpu 5 8` 先跑单线程、再跑八线程，输出整数依赖链的百万次迭代/秒，数值越大越好。这是微基准，不是综合 CPU 得分。线程统一起跑，打印 checksum 防止编译器删除工作。
 
+在含有新版 Metal 探针的 macOS 上，运行 `/opt/erhai/libexec/erhai-metal-probe fp32` 测试 FP32 算术吞吐量。先预热 5 轮，再计时 5 轮。全部输出通过精确校验后才打印结果。每次乘加按 2 次浮点运算计，`gflops` 使用 Metal 的 GPU 时间。`commit_wait_ms` 是主机从提交到等候完成的耗时。此项只衡量该计算内核的速度。
+
 在项目钉住的构建容器内运行 `python3 userland/bench/build.py OUTPUT`；设置 `MACOS_SDK`、`LD`（项目 darwin-ld）、`SIGNER`（rcodesign）。Linux 目标需要 aarch64 glibc 头文件和链接库（Ubuntu 的 `libc6-dev-arm64-cross` 和 `linux-libc-dev-arm64-cross`），Clang 从 `/usr` 的交叉 GCC 工具链读取。输出 macOS arm64e、Linux aarch64 及 `cdhash.txt`；把该 SHA-256 CodeDirectory 的 20 字节摘要交给现有 `trust_bundle`，与原信任清单合并。两平台均用 Clang 21、`-O2`。Ubuntu 本机也可 `gcc -O2 -pthread erhai-bench.c -o erhai-bench`，但 GCC 与 Clang 结果不应混为同编译器对比。
 
 `erhai-bench freq` 读取 Sm8750Thermal 的 SCMI 读回档位或 Linux cpufreq sysfs。这些是固件报告的档位，不是周期计数器测出的瞬时频率。
