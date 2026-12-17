@@ -1,17 +1,38 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
 commit = "db63836ae7da5cd70731462f93905010d8fcd364"
-license = "GPL-2.0-or-later"
+license = "GPL-2.0-or-later AND GPL-2.0-only"
 paths = [
+    "data/LICENSE",
+    "data/camera/MANIFEST",
+    "data/camera/README.md",
+    "data/camera/csiphy-v2.4.tbl",
+    "data/camera/ov32d40.tbl",
+    "data/camera/s5kjn1.tbl",
+    "package/PianoCamera/BitI2c.h",
     "package/PianoCamera/CameraAf.h",
     "package/PianoCamera/CameraHw.h",
+    "package/PianoCamera/CameraIsp.h",
     "package/PianoCamera/CameraLiveArbiter.h",
     "package/PianoCamera/CameraPix.h",
+    "package/PianoCamera/CameraPlan.h",
+    "package/PianoCamera/CameraPower.h",
     "package/PianoCamera/CameraRing.h",
+    "package/PianoCamera/CameraRpmh.h",
+    "package/PianoCamera/CameraSmmu.h",
+    "package/PianoCamera/CameraSmmuWindow.h",
+    "package/PianoCamera/CameraStream.h",
     "package/PianoCamera/CameraSurvey.h",
+    "package/PianoCamera/CciMaster.h",
+    "package/PianoCamera/Gt9764.h",
     "package/PianoCamera/LICENSE",
     "package/PianoCamera/PianoCameraABI.h",
+    "package/PianoCamera/UPSTREAM",
     "package/PianoCamera/tests/camera_af_host.cpp",
+    "package/PianoCamera/tests/camera_host.cpp",
     "package/PianoCamera/tests/camera_live_handover_host.cpp",
     "package/PianoCamera/tests/camera_pix_host.cpp",
+    "package/include/PianoRpmhIrqOnly.h",
+    "package/include/PianoRscIrq.h",
+    "tooling/camera/sensor-tables.py",
 ]

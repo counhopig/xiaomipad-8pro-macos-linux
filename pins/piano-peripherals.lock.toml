@@ -41,6 +41,12 @@ paths = [
     "package/PianoPower/PianoMca.h",
 ]
 
+[piano_camera]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "GPL-2.0-or-later AND GPL-2.0-only"
+manifest = "drivers/soc/camera/piano/ORIGIN.toml"
+
 [piano_charging]
 url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
 commit = "db63836ae7da5cd70731462f93905010d8fcd364"

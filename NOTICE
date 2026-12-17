@@ -424,10 +424,16 @@ Discontiguous physical memory
 
 UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later
   Copyright (c) 2026, Leo Zhang. All rights reserved.
-  drivers/soc/camera/piano contains the camera hardware definitions,
-  survey, autofocus, pixel plan, frame ring, session arbitration, ABI,
-  portable tests and licence from package/PianoCamera. See its
-  ORIGIN.toml and LICENSES/GPL-2.0-or-later.txt.
+  drivers/soc/camera/piano contains the survey, sensor power and
+  capture models, tests and ABI from package/PianoCamera, RPMh and IRQ
+  headers from package/include, tooling/camera/sensor-tables.py and the
+  data/camera metadata. See ORIGIN.toml and LICENSES/GPL-2.0-or-later.txt.
+
+Linux camera register data, GPL-2.0-only
+  drivers/soc/camera/piano/data/camera/*.tbl originates in
+  yzddmr6/linux-sm8750 at 7f8d6bedde479a01f4a05d6d0581b43c7fd20a01,
+  imported via the same UniXNU revision. See data/LICENSE, the source
+  hashes in data/camera/README.md and LICENSES/GPL-2.0-only.txt.
 
 UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later
   Copyright (c) 2026, Leo Zhang. All rights reserved.
