@@ -32,6 +32,8 @@ inline McaMode mcaMode(const char *args) {
 
 struct McaReadings {
     uint32_t uv, ua, icl, aicl, type, verify, lpd, wet, status, enable, suspend, aiclOn, tbat, otg, fv;
+    uint32_t lpdControl = 0, lpdUart = 0;
+    bool hasLpdControl = false, hasLpdUart = false;
 };
 struct McaProtection {
     bq27z561::GaugeReading pack[2];
@@ -42,6 +44,8 @@ struct McaProtection {
     template<class Put>
     void reportGuards(const McaReadings &m, Put put) const {
         put("LpdEnableRaw",m.lpd); put("LpdStatusRaw",m.wet);
+        if (m.hasLpdControl) put("LpdControlRaw",m.lpdControl);
+        if (m.hasLpdUart) put("LpdUartControlRaw",m.lpdUart);
         put("TypeRaw",m.type); put("VerifyRaw",m.verify); put("OtgRaw",m.otg);
         put("FvRaw",m.fv); put("TbatRaw",m.tbat);
         put("PumpOff",pumpOff);
@@ -93,16 +97,17 @@ class McaPolicy {
     PianoChargeState buck{};
     PianoChargeInput x{};
     PianoChargePlan plan{};
-    bool live = false, proposed = false;
-    uint32_t proposalSeq = 0, groupedMa = 0;
+    bool live = false;
+    enum class Report { None, Controls, UnmappedControls, Model };
+    Report report = Report::None;
+    uint32_t reportSeq = 0, groupedMa = 0;
 
     void decide(const Sm8750ChargeContract &c, const McaReadings &m, const McaProtection &h,
                 uint64_t now, unsigned target, bool stop, const uint32_t (*raw)[3]) {
         // ChargeLink::fill for the worker's completed PD sample. Use the
         // narrower contract generation for both epochs. A relink always advances it.
-        live = proposed = true;
-        proposalSeq = c.seq;
-        x.generation = c.generation;
+        live = true;
+        report = Report::Model;
         x.now_ms = now;
         x.valid |= PIANO_CHG_IN_BUS | PIANO_CHG_IN_IBUS | PIANO_CHG_IN_TYPE | PIANO_CHG_IN_ICL |
                    PIANO_CHG_IN_ENABLE | PIANO_CHG_IN_FV | PIANO_CHG_IN_VERIFY | PIANO_CHG_IN_STATUS |
@@ -231,7 +236,7 @@ class McaPolicy {
 public:
     template<class Put>
     void reportModel(Put put) const {
-        if (!proposed) return;
+        if (report != Report::Model) return;
         put("ModelIclMa",plan.icl_ma); put("ModelFccMa",plan.fcc_ma);
         put("ModelCharge",plan.charge); put("ModelWhyOff",plan.why_off);
         if (groupedMa) put("Grouped5vMa",groupedMa);
@@ -239,18 +244,20 @@ public:
     }
     // A local veto ends the ramp sample, not the model's temperature or SOC holds.
     void invalidate() { primed = false; }
-    void resetLink() { primed = live = proposed = false; } // Keep the independent high-pack latch.
-    bool hasProposal() const { return proposed; }
-    void clearProposal() { proposed = false; }
+    void resetLink() { primed = live = false; clearReport(); } // Keep the independent high-pack latch.
+    bool hasReport() const { return report != Report::None; }
+    void clearReport() { report = Report::None; }
     bool retire(const Sm8750ChargeContract &c, uint64_t now, bool current) {
-        if (!proposed) return false;
-        if (current && c.seq == proposalSeq && c.generation == x.generation && c.linked &&
+        if (!hasReport()) return false;
+        const bool source = report == Report::UnmappedControls ?
+            (!c.valid && c.rdo && c.last_error == SM8750_CONTRACT_RDO) :
+            (x.valid & PIANO_CHG_IN_PD_UNMAPPED) ? (!c.valid && c.stage_unmapped) :
+            (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE);
+        if (current && source && c.seq == reportSeq && c.generation == x.generation && c.linked &&
             c.connected && c.sink && c.pd && !c.quarantined && !c.connector_event &&
             c.stage == Sm8750ContractIdle && !c.wanted && !c.wire && !c.in_flight &&
-            sm8750_contract_status_fresh(&c,now) && now-c.updated_ms < 5000 &&
-            ((x.valid & PIANO_CHG_IN_PD_UNMAPPED) ? (!c.valid && c.stage_unmapped) :
-             (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE))) return false;
-        proposed = false;
+            sm8750_contract_status_fresh(&c,now) && now-c.updated_ms < 5000) return false;
+        clearReport();
         return true;
     }
     // Latch a high pack even if the other pack or the PD sample is missing.
@@ -267,10 +274,16 @@ public:
         // Local age limit: one normal 5 s gauge period, across missing observations.
         const bool consecutive = primed && c.generation == generation && expected == limit &&
                                  now >= last && now-last <= 5000;
-        primed = proposed = false;
+        primed = false;
+        clearReport();
         if (!live || x.generation != c.generation || now-x.now_ms > 5000) piano_charge_init(&buck);
         live = false;
         x = {};
+        x.generation = c.generation;
+        reportSeq = c.seq;
+        // Guard words can be published even when no model input exists.
+        if (m.hasLpdControl || m.hasLpdUart)
+            report = c.valid ? Report::Controls : Report::UnmappedControls;
         unsigned target = userLimit && userLimit < 80 ? userLimit : 80;
         unsigned highest = 0;
         for (const auto &p : h.pack) {
@@ -288,7 +301,7 @@ public:
         unsigned object = 0, rating = 0;
         unsigned cap = source ? ceiling(c,object,rating) : 0;
         if (cap || (status && !c.valid && unmapped)) decide(c,m,h,now,target,stop,cap ? nullptr : unmapped);
-        groupedMa = proposed ? grouped5v(c,m,expected) : 0;
+        groupedMa = report == Report::Model ? grouped5v(c,m,expected) : 0;
         if (m.lpd != 1 || m.wet) return McaDecision::inhibit("liquid");
         if (m.enable != 1 || m.suspend || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
         if (!h.pumpOff) return McaDecision::inhibit("pump");

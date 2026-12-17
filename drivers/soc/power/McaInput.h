@@ -14,12 +14,15 @@ namespace erhaipower {
 class McaInput {
     friend class McaControl; // One sequence for all 0x800a requests, including readback.
     enum Field : uint8_t { Voltage, Current, Limit, Aicl, Type, Verify, Lpd, Wet,
-                           Status, Enable, Suspend, AiclOn, Tbat, Otg, Fv, Count };
+                           Status, Enable, Suspend, AiclOn, Tbat, Otg, Fv, LpdControl, LpdUart, Count };
     // PianoMca.h: bus voltage/current (uV/uA), ICL request (mA), raw AICL status.
     // On OS4 the one-byte OTG plug status follows the old ID (now CID).
     static constexpr uint32_t properties[Count] = {0x20002,0x20004,0x2008,0x2029,0x2000c,0x21002,
-        0x20009,0x2000a,0x2001,0x2003,0x2019,0x2012,0x202a,0x21021,0x2007};
+        0x20009,0x2000a,0x2001,0x2003,0x2019,0x2012,0x202a,0x21021,0x2007,
+        // qcom_subpmic_get_lpd_control and _uart_control in the pinned OS4 modules.
+        0x2024,0x2025};
     uint32_t values[Count] = {};
+    bool observeControls = false, controlRead = false, uartRead = false;
     bool inspecting = false, completeFields = false, interrupted = false;
     static constexpr uint32_t kRead = 1;
     static constexpr uint64_t kTimeoutMs = 1000; // xiaomi_mca.c: MCA_REQUEST_TIMEOUT = HZ
@@ -33,6 +36,7 @@ class McaInput {
 
     void discard() {
         field = Count;
+        observeControls = controlRead = uartRead = false;
         inspecting = completeFields = false;
         pending = false;
         uv = ua = 0;
@@ -56,13 +60,18 @@ class McaInput {
             ua = value;
         } else if (ok && field == Limit && value >= 0) sample.limitMa = value;
         else if (ok && field == Aicl) sample.aiclRaw = raw;
-        if (!ok) completeFields = false;
+        if (field == LpdControl) controlRead = ok;
+        else if (field == LpdUart) uartRead = ok;
+        else if (!ok) completeFields = false;
         if (inspecting && ok) {
             const bool byte = field == Enable || field == Suspend || field == AiclOn || field == Otg;
             values[field] = byte ? raw & 0xff : raw;
         }
         ++field;
         if (field >= Type && (!completeFields || !inspecting)) field = Count;
+        // Reading these words after 0/0 neither changes detector settings
+        // nor establishes dryness. Never delay an active review.
+        if (field == LpdControl && (!observeControls || values[Lpd] || values[Wet])) field = Count;
     }
 
     bool sameSink(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost) const {
@@ -142,6 +151,7 @@ public:
             // position. Collect guards for diagnosis only. No new grant.
             bool unmapped = observe && !c.valid && c.rdo && c.last_error == SM8750_CONTRACT_RDO &&
                             !c.connector_event && !c.quarantined;
+            observeControls = observe;
             inspecting = completeFields = inspect && c.pd && (unmapped ||
                 (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE));
         }
@@ -184,6 +194,8 @@ public:
                 *review = {values[Voltage],values[Current],values[Limit],values[Aicl],values[Type],
                            values[Verify],values[Lpd],values[Wet],values[Status],values[Enable],
                            values[Suspend],values[AiclOn],values[Tbat],values[Otg],values[Fv]};
+                if (controlRead) { review->lpdControl = values[LpdControl]; review->hasLpdControl = true; }
+                if (uartRead) { review->lpdUart = values[LpdUart]; review->hasLpdUart = true; }
                 ready = true;
             }
         }

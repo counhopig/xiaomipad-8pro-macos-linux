@@ -318,7 +318,7 @@ static void connector(uint64_t now, Sm8750ChargeContract &c = session.contract);
 static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
                          const McaProtection *health = nullptr) {
     if (mode == McaMode::Off) return;
-    if (!m) policy.clearProposal();
+    if (!m) policy.clearReport();
     if (!result.safe) policy.invalidate();
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
     decision = result;
@@ -1197,10 +1197,10 @@ static void worker(void *, wait_result_t) {
         if (ready && !exclusive) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
             return sm8750_adsp_send(runtime.channel, p, n);
         }, reviewing(), mode == McaMode::Observe);
-        // A blocked decision can still carry a model budget. Withdraw that
-        // display when a new request or event replaces its evidence. Do not
+        // A blocked decision can still carry controls or a model budget.
+        // Withdraw them when new requests or events replace the sample. Do not
         // revoke the independent, supervised ICL vote on a routine refresh.
-        if (policy.hasProposal()) {
+        if (policy.hasReport()) {
             IOLockLock(runtime.lock);
             const bool current = runtime.events == reviewedEvent && runtime.dropped == reviewedDrops &&
                                  runtime.up && runtime.epoch == session.epoch;

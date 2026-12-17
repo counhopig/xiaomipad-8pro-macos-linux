@@ -272,6 +272,87 @@ static void readings() {
             assert(seen==3 && r.step().fault == (enable!=1 || wet!=0));
         }
     }
+    // A zero detector enable on the pinned OS4 boards is distinct from
+    // a liquid alarm. The two extra control words are observations only.
+    for (bool mapped : {false,true}) {
+        Rig r;
+        McaInput in;
+        PbmState b{};
+        InputStatus basic{};
+        if (!mapped) {
+            sm8750_contract_clear_source(&r.c);
+            r.c.last_error = SM8750_CONTRACT_RDO;
+        }
+        for (unsigned test=0; test<13; ++test) {
+            ++r.c.seq; r.c.updated_ms = r.now;
+            const bool observe = test!=7;
+            const unsigned enable = test==8 ? 1 : 0, wet = test==9 ? 0x100 : 0;
+            const unsigned base = !mapped && !observe ? 4 : count;
+            const bool extra = observe && !enable && !wet;
+            unsigned sent = 0;
+            for (unsigned i=0; i<count+2; ++i) {
+                uint8_t reply[280]{};
+                in.poll(r.c,r.now,0,[&](const uint8_t *p, unsigned n) {
+                    ++sent;
+                    const uint32_t prop = i<count ? props[i] : i==count ? 0x2024 : 0x2025;
+                    assert(n==276 && pbat_le32(p+8)==1 && pbat_le32(p+12)==prop);
+                    if (test==5 && i==count) return -1;
+                    memcpy(reply,p,16);
+                    pbat_put32(reply+20,pbat_le32(p+16));
+                    if ((test==1 && i==count) || (test==2 && i==count+1) || (test==3 && i>=count))
+                        pbat_put32(reply+16,1);
+                    const uint32_t value = i<count ? (i==6 ? enable : i==7 ? wet : values[i]) :
+                        test==4 ? 0u : i==count ? 0x12000000u : 0x98000000u;
+                    pbat_put32(reply+24,value);
+                    return 0;
+                },true,observe);
+                if (!pbat_le32(reply)) continue;
+                if (test==6 && i==count) {
+                    pbat_put32(reply+20,pbat_le32(reply+20)-1);
+                    pbat_put32(reply+16,1); // A refusal for a different request.
+                    in.receive(reply,sizeof reply,r.now);
+                    assert(!in.reviewDue());
+                    pbat_put32(reply+16,0);
+                    pbat_put32(reply+20,pbat_le32(reply+20)+1);
+                }
+                if (test==10 && i==count+1) in.cancel(r.c);
+                if (test==11 && i==count+1) r.now += 1000;
+                in.receive(reply,sizeof reply,++r.now);
+            }
+            assert(sent==base+2*extra);
+            bool valid = in.take(b,basic,r.c,r.now,0,true,&r.data);
+            assert(valid == (base==count && test!=10 && test!=11));
+            if (!valid) continue;
+            unsigned seen = 0;
+            r.health.reportGuards(r.data,[&](const char *key,unsigned v) {
+                if (!strcmp(key,"LpdControlRaw")) {assert(v==(test==4?0u:0x12000000u)); seen |= 1;}
+                if (!strcmp(key,"LpdUartControlRaw")) {assert(v==(test==4?0u:0x98000000u)); seen |= 2;}
+            });
+            assert(seen==(!extra || test==3 ? 0u : test==1 || test==5 ? 2u : test==2 ? 1u : 3u));
+            assert(r.data.fv==5200 && r.data.ua==394000 && r.data.lpd==enable && r.data.wet==wet);
+            auto d = r.policy.evaluate(r.c,r.pan,r.data,r.health,r.now,100,0,false);
+            if (!enable || wet) assert(!d.safe && !d.next && d.fault);
+            if (!seen) continue;
+            // A missing pack or a rejected RDO can leave controls but no
+            // budget. In either case retire the published sample on change.
+            if (mapped) {
+                auto missing = r.health;
+                missing.pack[0].ok = false;
+                r.policy.evaluate(r.c,r.pan,r.data,missing,r.now,100,0,false);
+            }
+            r.policy.reportModel([](const char *, unsigned) { assert(false); });
+            assert(!r.policy.retire(r.c,r.now,true));
+            for (unsigned event=0; event!=5; ++event) {
+                auto copy = r.policy;
+                auto changed = r.c;
+                if (event==0) ++changed.seq;
+                if (event==1) ++changed.generation;
+                if (event==2) changed.notify_pending = true;
+                assert(copy.retire(changed,event==3 ? r.c.updated_ms+5000 : r.now,event!=4));
+                assert(!copy.retire(changed,r.now,false));
+            }
+        }
+    }
     for (unsigned bad=0; bad<=count+3; ++bad) {
         Rig r;
         r.c.updated_ms = 100;
