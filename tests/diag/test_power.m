@@ -17,7 +17,7 @@ static DiagItem *report(id sample) {
                          @"Voltage": @4000, @"InstantAmperage": @4294966796LL,
                          @"PowerTelemetryData": sample};
     return [DiagCore powerReportWithBattery:bp gauges:@{@"GaugePackA": pack, @"GaugePackB": pack}
-                                    thermal:@{@"hottest-cpu-deci-c": @400} pump:@{}];
+                                    thermal:@{@"hottest-cpu-deci-c": @400, @"skin-mC": @32200} pump:@{}];
 }
 
 int main(void) {
@@ -35,6 +35,12 @@ int main(void) {
         assert(!bus.metrics[@"contractMa"] && !bus.metrics[@"contractMv"]);
         assert([bus.details containsString:@"100 mA"] && [bus.details containsString:@"0x00000064"]);
         assert([bus.details containsString:@"0x1304B12C"] && [bus.details containsString:@"0.390 A"]);
+        for (NSString *key in @[@"USB 输入", @"输入限流请求（ICL）", @"自动限流状态（AICL 原始值）",
+                                @"USB 供电模式", @"PD 请求对象（RDO）", @"电池净功率", @"整机估算（含损耗）"])
+            assert([bus.details containsString:key]);
+        assert([bus.details containsString:@"CPU Hottest"] && [bus.details containsString:@"40.0 °C"]);
+        assert([bus.details containsString:@"CPU Board NTC"] && [bus.details containsString:@"32.2 °C"]);
+        assert(![bus.details containsString:@"Skin Temp"]);
         [limits setObject:@0 forKey:@"InputLimitRequestMa"];
         [limits setObject:@2147483648LL forKey:@"AICLStatusRaw"];
         bus = report(limits);
@@ -66,6 +72,9 @@ int main(void) {
         DiagItem *item = report(sample);
         NSString *text = [DiagCore formatTextReport:@[item]];
         NSDictionary *json = [DiagCore formatJsonReport:@[item]];
+        NSDictionary *row = [json[@"items"] firstObject];
+        assert([row[@"details"] isEqualToString:item.details]);
+        assert([text containsString:@"协商档位"] && [text containsString:@"电池电压 / 电流"]);
         NSDictionary *m = json[@"items"][0][@"metrics"];
         assert(item.status == DiagStatusOK && [m[@"external"] boolValue]);
         assert([m[@"inputMw"] isEqual:@2998] && [m[@"inputMv"] isEqual:@8950] && [m[@"inputMa"] isEqual:@335]);

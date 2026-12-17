@@ -112,7 +112,9 @@ static BOOL propBool(NSDictionary *d, NSString *k, BOOL *outVal) {
 
 static void appendKV(NSMutableString *s, NSString *label, NSString * _Nullable val) {
     if (val && val.length > 0) {
-        [s appendFormat:@"  %-22s: %@\n", label.UTF8String, val];
+        // Keep Unicode labels out of the system's default C-string encoding.
+        NSString *key = [label stringByPaddingToLength:MAX(label.length, 22u) withString:@" " startingAtIndex:0];
+        [s appendFormat:@"  %@: %@\n", key, val];
     }
 }
 
@@ -985,13 +987,14 @@ static BOOL hasIPv4(NSString *ifName) {
                  pack[@"SOC"], pack[@"VoltageMV"], pack[@"CurrentMA"], [pack[@"TempDeciC"] doubleValue] / 10.0]);
     }
 
-    int64_t cpuDeci = 0, gpuDeci = 0, xoMc = 0, skinMc = 0, capPct = 0;
+    int64_t cpuDeci = 0, gpuDeci = 0, xoMc = 0, cpuBoardMc = 0, capPct = 0;
     BOOL hasCpu = propInt64(tp, @"hottest-cpu-deci-c", &cpuDeci);
     [det appendString:@"\n[Thermal (Sm8750Thermal)]\n"];
     if (tp.count > 0) {
         BOOL hasGpu = propInt64(tp, @"gpu-temp-deci-c", &gpuDeci);
         BOOL hasXo = propInt64(tp, @"xo-mC", &xoMc);
-        BOOL hasSkin = propInt64(tp, @"skin-mC", &skinMc);
+        // The skin-msm zone reads pm8550_cpu_therm on this board (sm8750-xiaomi-piano.dts).
+        BOOL hasCpuBoard = propInt64(tp, @"skin-mC", &cpuBoardMc);
         for (NSString *key in @[@"usb-connector-mC", @"battery-connector-mC"]) {
             int64_t value;
             if (propInt64(tp, key, &value))
@@ -1000,7 +1003,7 @@ static BOOL hasIPv4(NSString *ifName) {
         if (hasCpu) appendKV(det, @"CPU Hottest", [NSString stringWithFormat:@"%.1f °C", (double)cpuDeci / 10.0]);
         if (hasGpu) appendKV(det, @"GPU Temp", [NSString stringWithFormat:@"%.1f °C", (double)gpuDeci / 10.0]);
         if (hasXo) appendKV(det, @"XO Temp", [NSString stringWithFormat:@"%.1f °C", (double)xoMc / 1000.0]);
-        if (hasSkin) appendKV(det, @"Skin Temp", [NSString stringWithFormat:@"%.1f °C", (double)skinMc / 1000.0]);
+        if (hasCpuBoard) appendKV(det, @"CPU Board NTC", [NSString stringWithFormat:@"%.1f °C", (double)cpuBoardMc / 1000.0]);
         if (propInt64(tp, @"cpu-speed-limit", &capPct)) appendKV(det, @"CPU Speed Limit", [NSString stringWithFormat:@"%lld%%", capPct]);
         appendKV(det, @"CPU0 / CPU1 Freq", [NSString stringWithFormat:@"%@ / %@ kHz",
                  propStr(tp, @"cpu0-target-khz") ?: @"-", propStr(tp, @"cpu1-target-khz") ?: @"-"]);
