@@ -9,7 +9,7 @@ import sys
 import tomllib
 
 
-def write_board_header(board_toml: Path, output: Path) -> None:
+def write_board_header(board_toml: Path, output: Path) -> bool:
     full = tomllib.loads(board_toml.read_text())
     board = full['power']
     layout = board['battery_layout']
@@ -75,6 +75,7 @@ def write_board_header(board_toml: Path, output: Path) -> None:
         f'#define ERHAI_POWER_GAUGE_B_SCL {gauge_pins[1][1]}u',
         '',
     ]))
+    return direct_gauges
 
 
 def main() -> None:
@@ -86,12 +87,15 @@ def main() -> None:
     work.mkdir(exist_ok=True)
     here = Path(__file__).resolve().parent
     board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
-    write_board_header(board_toml, work / 'ErhaiPowerBoard.h')
+    direct_gauges = write_board_header(board_toml, work / 'ErhaiPowerBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
+    sources = [here / 'ErhaiPower.cpp', here / 'PowerSource.cpp',
+               here / 'protocol/BatteryBattmgr.c', here / 'Sm8750Power/PortEvents.c']
+    if direct_gauges:
+        sources.append(here / 'PianoCharging/PianoPower/ChargePolicy.c')
     drivers['compile_driver'](
         'ErhaiPower',
-        [here / 'ErhaiPower.cpp', here / 'PowerSource.cpp',
-         here / 'protocol/BatteryBattmgr.c', here / 'Sm8750Power/PortEvents.c'],
+        sources,
         [here, here / 'protocol', work, here / 'Sm8750Power', repo / 'drivers/common/tlmm'],
         descriptor=here / 'ErhaiPower.json',
     )

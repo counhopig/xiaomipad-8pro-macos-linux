@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, db63836ae7da5cd70731462f93905010d8fcd364
-// PD-only subset of PianoPower/ChargePolicy.c and GaugeAlerts.h. No PD requests.
+// Strict 5 V PianoPower buck decisions inside the local ICL envelope. No PD requests.
 #pragma once
 #include "Bq27z561Gauge.h"
 #include "ChargeContract.h"
 #include "UsbcPan.h"
+#include "PianoCharging/PianoPower/ChargePolicy.h"
+#include "PianoCharging/PianoPower/GaugeAlerts.h"
 
 namespace erhaipower {
 enum class McaMode { Off, Observe, Active };
@@ -34,6 +36,9 @@ struct McaReadings {
 struct McaProtection {
     bq27z561::GaugeReading pack[2];
     bool alertsClear[2], connectorCool[2], pumpOff;
+    pianopower::GaugeAlerts alerts;
+    bool thermistor[2];
+    int32_t deciC[2];
     template<class Put>
     void reportGuards(const McaReadings &m, Put put) const {
         put("LpdEnableRaw",m.lpd); put("LpdStatusRaw",m.wet);
@@ -45,9 +50,24 @@ struct McaProtection {
     }
     template<class Bus>
     void checkAlerts(Bus &bus, unsigned i, uint8_t address) {
-        uint8_t isc = 0, soa = 0;
-        alertsClear[i] = !bus.read(address, 0x72, &isc, 1) && isc < 3 &&
-                         !bus.read(address, 0x70, &soa, 1) && !soa;
+        if (!bus.read(address,0x72,&alerts.isc[i],1)) alerts.valid |= 2u << (2*i);
+        if (!bus.read(address,0x70,&alerts.soa[i],1)) alerts.valid |= 4u << (2*i);
+    }
+    void finishAlerts(uint32_t &latched) {
+        // Keep confirmed faults across unreadable samples. Permission to
+        // raise the input always requires all four fresh, recognized fields.
+        alerts.alarms = latched;
+        alerts.sampled(alerts.valid);
+        latched = alerts.alarms;
+        for (unsigned i=0; i<2; ++i) {
+            const unsigned mask = 6u << (2*i);
+            alertsClear[i] = (alerts.valid & mask) == mask && !(latched & mask);
+        }
+    }
+    void connector(unsigned i, int result, int32_t mc, uint64_t at, uint64_t now) {
+        thermistor[i] = !result && at && now >= at && now-at <= 3000;
+        if (thermistor[i]) deciC[i] = mc >= 0 ? mc/100 : int32_t((int64_t(mc)-99)/100);
+        connectorCool[i] = cool(result,mc,at,now);
     }
     static bool cool(int result, int32_t mc, uint64_t at, uint64_t now) {
         // Same 3 s freshness window as ErhaiPump.cpp for both thermistors.
@@ -68,12 +88,80 @@ class McaPolicy {
     uint32_t generation = 0, seq = 0, limit = 0;
     uint64_t since = 0, last = 0;
 
+    // The same worker owns the imported state, its scratch space and the only
+    // ICL writer. No codec, ACK path or planned writes from PianoPower here.
+    PianoChargeState buck{};
+    PianoChargeInput x{};
+    PianoChargePlan plan{};
+    bool live = false, proposed = false;
+    uint32_t proposalSeq = 0;
+
+    void decide(const Sm8750ChargeContract &c, const McaReadings &m, const McaProtection &h,
+                uint64_t now, unsigned target, bool stop, const uint32_t (*raw)[3]) {
+        // ChargeLink::fill for the worker's completed PD sample. Use the
+        // narrower contract generation for both epochs. A relink always advances it.
+        live = proposed = true;
+        proposalSeq = c.seq;
+        x.generation = c.generation;
+        x.now_ms = now;
+        x.valid |= PIANO_CHG_IN_BUS | PIANO_CHG_IN_IBUS | PIANO_CHG_IN_TYPE | PIANO_CHG_IN_ICL |
+                   PIANO_CHG_IN_ENABLE | PIANO_CHG_IN_FV | PIANO_CHG_IN_VERIFY | PIANO_CHG_IN_STATUS |
+                   PIANO_CHG_IN_HW_AICL | PIANO_CHG_IN_TBAT | PIANO_CHG_IN_AICL | PIANO_CHG_IN_GAUGES |
+                   PIANO_CHG_IN_TYPEC | PIANO_CHG_IN_PDOS;
+        x.bus_mv = m.uv/1000; x.ibus_ma = m.ua/1000;
+        x.type = m.type; x.icl_ma = m.icl; x.enable = m.enable; x.fv_raw = m.fv; x.verify = m.verify;
+        x.chgr_status = m.status; x.hw_aicl = m.aiclOn; x.tbat_c = m.tbat; x.aicl_ma = m.aicl;
+        x.typec_source = 1; x.rp_ma = 500; // ChargeLink's UCSI PD fallback, never used as a grant.
+        if (raw) {
+            x.valid |= PIANO_CHG_IN_PD_UNMAPPED;
+            x.rdo_object = c.rdo >> 28;
+            for (unsigned i=0; i<7; ++i) {
+                for (unsigned j=0; j<3; ++j) x.pdo[i][j] = raw[i][j];
+                if (raw[i][0]) x.pdos = i+1;
+            }
+        }
+        const auto &a = h.pack[0], &b = h.pack[1];
+        x.soc_max_pct = a.socPct > b.socPct ? a.socPct : b.socPct;
+        x.soc_min_pct = a.socPct < b.socPct ? a.socPct : b.socPct;
+        x.vbat_max_mv = a.voltageMv > b.voltageMv ? a.voltageMv : b.voltageMv;
+        x.t_warm_dc = a.tempDeciC > b.tempDeciC ? a.tempDeciC : b.tempDeciC;
+        x.t_cool_dc = a.tempDeciC < b.tempDeciC ? a.tempDeciC : b.tempDeciC;
+        x.ibat_ma = a.currentMa + b.currentMa;
+        x.gauge_ms = c.updated_ms; // conservative lower bound, before either I2C transaction
+        if (a.fullMah > 0 && a.fullMah < 0xffff && b.fullMah > 0 && b.fullMah < 0xffff &&
+            a.remainingMah >= 0 && b.remainingMah >= 0 &&
+            a.remainingMah <= a.fullMah && b.remainingMah <= b.fullMah) {
+            x.valid |= PIANO_CHG_IN_RAW_SOC;
+            x.raw_soc_bp = (a.remainingMah+b.remainingMah)*10000/(a.fullMah+b.fullMah);
+        }
+        if (h.thermistor[0]) { x.valid |= PIANO_CHG_IN_CONN1; x.t_conn1_dc = h.deciC[0]; }
+        if (h.thermistor[1]) { x.valid |= PIANO_CHG_IN_CONN2; x.t_conn2_dc = h.deciC[1]; }
+        if (h.pumpOff) x.safety |= PIANO_CHG_SAFE_CP_OFF;
+        if (h.alertsClear[0] && h.alertsClear[1]) x.safety |= PIANO_CHG_SAFE_DTPT;
+        if (h.alerts.active()) x.faults |= 2;
+        // The upstream model tests only the status bit. Execution separately requires an enabled detector.
+        if (!m.wet) x.safety |= PIANO_CHG_SAFE_LPD_DRY;
+        else x.faults |= 1;
+        PianoChargeConfig cfg;
+        piano_charge_config_default(&cfg);
+        cfg.writes = cfg.kick = 0;
+        cfg.strict_contract = 1;
+        cfg.admin_stop = stop;
+        // ChargeControls admits 55..100 or the default. A configuration refusal cannot authorize a step.
+        if (piano_charge_config_limit(&cfg,1,target,0)) cfg.admin_stop = 1;
+        piano_charge_decide(&cfg,&x,&buck,&plan);
+    }
+
     // ChargePolicy.c: piano_charge_pdo_5v_ma and the stage A PD cap.
     // Also bound it by the selected object's *operating* current.
-    static unsigned ceiling(const Sm8750ChargeContract &c, unsigned &object, unsigned &rating) {
+    unsigned ceiling(const Sm8750ChargeContract &c, unsigned &object, unsigned &rating) {
         Sm8750ContractDecoded d{};
         if ((c.rdo & (3u<<26)) || !sm8750_contract_decode(c.source_pdo,c.pdos,c.rdo,&d) ||
             d.mv != 5000 || d.mv != c.mv || d.ma != c.ma || d.source_ma != c.source_ma) return 0;
+        x.contract_generation = x.contract_link_generation = c.generation;
+        x.contract_mv = d.mv; x.contract_ma = d.ma;
+        x.contract_protocol = d.protocol; x.contract_object = d.object;
+        x.pdos = c.pdos;
         unsigned ma = d.ma < 1500 ? d.ma : 1500;
         for (unsigned i = 0; i < c.pdos; ++i) {
             uint32_t p = c.source_pdo[i];
@@ -90,12 +178,40 @@ class McaPolicy {
                 hi = ((p>>17)&255u)*100;
                 available = (p&127u)*50;
             } else return 0;
+            x.pdo[i][0] = lo; x.pdo[i][1] = hi; x.pdo[i][2] = available;
+            if (lo < hi && lo <= 9000 && hi >= 9000 && available > x.pps9_ma) {
+                x.pps9_object = i+1; x.pps9_ma = available;
+            }
             if (lo <= 5000 && hi >= 5000 && available < ma) ma = available;
         }
+        x.valid |= PIANO_CHG_IN_CONTRACT | PIANO_CHG_IN_SOURCE;
+        x.fixed9_object = object; x.fixed9_ma = rating;
         return ma;
     }
 public:
-    void invalidate() { primed = false; } // A disconnect cannot release the SOC hold.
+    template<class Put>
+    void reportModel(Put put) const {
+        if (!proposed) return;
+        put("ModelIclMa",plan.icl_ma); put("ModelFccMa",plan.fcc_ma);
+        put("ModelCharge",plan.charge); put("ModelWhyOff",plan.why_off);
+        put("ModelUnmapped",!!(x.valid & PIANO_CHG_IN_PD_UNMAPPED));
+    }
+    // A local veto ends the ramp sample, not the model's temperature or SOC holds.
+    void invalidate() { primed = false; }
+    void resetLink() { primed = live = proposed = false; } // Keep the independent high-pack latch.
+    bool hasProposal() const { return proposed; }
+    void clearProposal() { proposed = false; }
+    bool retire(const Sm8750ChargeContract &c, uint64_t now, bool current) {
+        if (!proposed) return false;
+        if (current && c.seq == proposalSeq && c.generation == x.generation && c.linked &&
+            c.connected && c.sink && c.pd && !c.quarantined && !c.connector_event &&
+            c.stage == Sm8750ContractIdle && !c.wanted && !c.wire && !c.in_flight &&
+            sm8750_contract_status_fresh(&c,now) && now-c.updated_ms < 5000 &&
+            ((x.valid & PIANO_CHG_IN_PD_UNMAPPED) ? (!c.valid && c.stage_unmapped) :
+             (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE))) return false;
+        proposed = false;
+        return true;
+    }
     // Latch a high pack even if the other pack or the PD sample is missing.
     // Only a complete subsequent review can clear a hold.
     void recordSoc(const McaProtection &h, unsigned userLimit) {
@@ -104,12 +220,16 @@ public:
             if (p.ok && unsigned(p.socPct) >= target) held = true;
     }
     McaDecision evaluate(const Sm8750ChargeContract &c, const UsbcPanState &port, const McaReadings &m,
-                         const McaProtection &h, uint64_t now, unsigned expected, unsigned userLimit, bool stop) {
+                         const McaProtection &h, uint64_t now, unsigned expected, unsigned userLimit, bool stop,
+                         const uint32_t (*unmapped)[3] = nullptr) {
         recordSoc(h,userLimit);
         // Local age limit: one normal 5 s gauge period, across missing observations.
         const bool consecutive = primed && c.generation == generation && expected == limit &&
                                  now >= last && now-last <= 5000;
-        invalidate();
+        primed = proposed = false;
+        if (!live || x.generation != c.generation || now-x.now_ms > 5000) piano_charge_init(&buck);
+        live = false;
+        x = {};
         unsigned target = userLimit && userLimit < 80 ? userLimit : 80;
         unsigned highest = 0;
         for (const auto &p : h.pack) {
@@ -120,12 +240,13 @@ public:
         // A stop, SOC hold or transient change of charger type may
         // coincide with a fault. Evaluate every hard veto first so that
         // clearing the temporary condition cannot re-arm a failed step.
-        const bool source = c.linked && c.connected && c.sink && c.pd && !c.quarantined && !c.connector_event &&
-            sm8750_contract_status_fresh(&c,now) && sm8750_contract_fresh(&c,now) &&
-            c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.stage == Sm8750ContractIdle &&
+        const bool status = c.generation && c.linked && c.connected && c.sink && c.pd && !c.quarantined && !c.connector_event &&
+            sm8750_contract_status_fresh(&c,now) && c.stage == Sm8750ContractIdle &&
             !c.wanted && !c.wire && !c.in_flight && now-c.updated_ms < 1000;
+        const bool source = status && sm8750_contract_fresh(&c,now) && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE;
         unsigned object = 0, rating = 0;
-        const unsigned cap = source ? ceiling(c,object,rating) : 0;
+        unsigned cap = source ? ceiling(c,object,rating) : 0;
+        if (cap || (status && !c.valid && unmapped)) decide(c,m,h,now,target,stop,cap ? nullptr : unmapped);
         if (m.lpd != 1 || m.wet) return McaDecision::inhibit("liquid");
         if (m.enable != 1 || m.suspend || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
         if (!h.pumpOff) return McaDecision::inhibit("pump");
@@ -153,6 +274,8 @@ public:
             port.enable || port.pending || port.in_flight) return {"notifications"};
         if (!cap || cap < expected || m.type < 10 || m.type > 12 || m.verify || m.otg) return {"contract"};
         if (held && highest+5 > target) return {"hold"};
+        if (!plan.charge || !plan.fcc_ma || plan.writes || plan.icl_ma < expected) return {"model"};
+        if (plan.icl_ma < cap) cap = plan.icl_ma;
         held = false;
         auto eligible = [&](const char *reason, unsigned next = 0) {
             return McaDecision{reason,cap,next,true,false,object,rating};

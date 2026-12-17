@@ -99,7 +99,7 @@ public:
         seq = c.seq;
     }
     void revoke(Sm8750ChargeContract &c) {
-        if (armed) sm8750_contract_clear_pdos(&c);
+        if (armed || c.stage_unmapped) sm8750_contract_clear_pdos(&c);
         armed = pending = false;
     }
     void changed(Sm8750ChargeContract &c) {
@@ -139,6 +139,13 @@ public:
             if (!sm8750_contract_decode(c.stage_pdo, c.stage_pdos, c.stage_rdo, &selected)) {
                 result = !n ? "empty" : !c.stage_pdos ? "invalid-list" : "rdo-mismatch";
                 revoke(c);
+                // Two equal lists and two SNK_Ready reads. Keep well-formed tuples for
+                // observation only. Any Verify mismatch or connector event clears this bit.
+                for (unsigned i = 0; i < n; ++i) {
+                    const auto &p = offers[i];
+                    if ((p[0] || p[1] || p[2]) && !piano_contract_firmware_pdo_word(p[0],p[1],p[2])) return false;
+                }
+                c.stage_unmapped = n != 0;
             } else result = "decoded";
             return false;
         }
@@ -156,6 +163,13 @@ public:
     bool current(const Sm8750ChargeContract &c, uint64_t now) const {
         return result && c.seq == seq+1 && c.linked && c.connected && c.pd && c.sink &&
                !c.connector_event && sm8750_contract_status_fresh(&c,now);
+    }
+    using Triplet = uint32_t[3];
+    const Triplet *unmapped(const Sm8750ChargeContract &c, uint64_t now) const {
+        unsigned object = c.rdo >> 28;
+        return current(c,now) && !c.valid && c.last_error == SM8750_CONTRACT_RDO && object && object <= 7 &&
+               step == Complete && c.stage_unmapped && c.stage == Sm8750ContractIdle && !c.wanted &&
+               !c.wire && !c.in_flight && now-statusAt < 5000 ? offers : nullptr;
     }
     template<class Format>
     bool trace(const Sm8750ChargeContract &c, uint64_t now, char (&out)[512], Format format) const {

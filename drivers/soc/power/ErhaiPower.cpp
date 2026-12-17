@@ -318,6 +318,7 @@ static void connector(uint64_t now, Sm8750ChargeContract &c = session.contract);
 static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
                          const McaProtection *health = nullptr) {
     if (mode == McaMode::Off) return;
+    if (!m) policy.clearProposal();
     if (!result.safe) policy.invalidate();
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
     decision = result;
@@ -352,7 +353,8 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             put("Fixed9Ma",result.fixed9Ma);
         }
         if (m) {
-            if (mode == McaMode::Observe && health) health->reportGuards(*m,put);
+            if (health) health->reportGuards(*m,put);
+            policy.reportModel(put);
             put("RequestedMa",m->icl); put("AiclRaw",m->aicl);
             put("BusMv",m->uv/1000); put("BusMa",m->ua/1000);
             put("Status",m->status); put("Enabled",m->enable);
@@ -395,6 +397,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     runtime.service->removeProperty("LastValidSampleUptimeMS");
 #if ERHAI_POWER_USE_BQ27Z561
     busInput.source.revoke(session.contract);
+    policy.resetLink();
     reportPolicy({ready ? reviewing() ? "source" : "firmware" : "offline"});
     busInput.cancel(session.contract);
     directGaugeRefresh = 0;
@@ -851,7 +854,7 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
             int32_t mc = 0;
             uint64_t at = 0;
             int rc = sm8750_thermal_connector(names[i], &mc, &at);
-            health.connectorCool[i] = McaProtection::cool(rc, mc, at, uptimeMs());
+            health.connector(i, rc, mc, at, uptimeMs());
             if (at+3000 < raiseUntil) raiseUntil = at+3000;
         }
         now = uptimeMs();
@@ -887,7 +890,9 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
     const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
     // Observe never advances the expectation. Active advances it by readback alone.
-    reportPolicy(policy.evaluate(sample, session.port, m, health, uptimeMs(), control.expected(), limit, stop), &m, &health);
+    now = uptimeMs();
+    auto raw = mode == McaMode::Observe ? busInput.source.unmapped(sample,now) : nullptr;
+    reportPolicy(policy.evaluate(sample, session.port, m, health, now, control.expected(), limit, stop, raw), &m, &health);
 }
 
 static bool pollDirectGauges(uint64_t now) {
@@ -901,10 +906,12 @@ static bool pollDirectGauges(uint64_t now) {
 
     const unsigned pinsA[2] = {ERHAI_POWER_GAUGE_A_SDA, ERHAI_POWER_GAUGE_A_SCL};
     const unsigned pinsB[2] = {ERHAI_POWER_GAUGE_B_SDA, ERHAI_POWER_GAUGE_B_SCL};
+    static uint32_t gaugeAlarms; // Only this worker samples the two packs.
     McaProtection health{};
     auto &packs = health.pack;
     packs[0] = readPackBus(pinsA, true, due ? &health : nullptr);
     packs[1] = readPackBus(pinsB, false, due ? &health : nullptr);
+    if (due) health.finishAlerts(gaugeAlarms);
     if (mode != McaMode::Off) policy.recordSoc(health, __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED));
     publishGaugeDiag("GaugePackA", packs[0]);
     publishGaugeDiag("GaugePackB", packs[1]);
@@ -1190,6 +1197,19 @@ static void worker(void *, wait_result_t) {
         if (ready && !exclusive) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
             return sm8750_adsp_send(runtime.channel, p, n);
         }, reviewing(), mode == McaMode::Observe);
+        // A blocked decision can still carry a model budget. Withdraw that
+        // display when a new request or event replaces its evidence. Do not
+        // revoke the independent, supervised ICL vote on a routine refresh.
+        if (policy.hasProposal()) {
+            IOLockLock(runtime.lock);
+            const bool current = runtime.events == reviewedEvent && runtime.dropped == reviewedDrops &&
+                                 runtime.up && runtime.epoch == session.epoch;
+            IOLockUnlock(runtime.lock);
+            if (policy.retire(c,uptimeMs(),current && ready && reviewing())) {
+                decision.next = 0;
+                reportPolicy(decision);
+            }
+        }
 #endif
         pumpPen(ready, now);
 #if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR

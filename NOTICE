@@ -429,6 +429,9 @@ UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, BSD-2-C
   licence and six host tests. PianoCharging/ORIGIN.toml lists the paths.
   Local changes use the HyperOS 4 PD property map and OTG width in the
   host model. Two test formatting changes avoid GCC diagnostics.
+  ErhaiPower links only the BSD decision engine (ChargePolicy.c).
+  McaPolicy.h translates local PD, gauge and temperature snapshots using
+  the ChargeLink.h input contract. The codec and pump remain host models.
   The three host dependencies in drivers/soc/power/PianoCharging/include
   (PianoBoardTemps.h, PianoSpmi.h and PianoSpmiWords.h) are licensed
   separately under GPL-2.0-or-later. See LICENSES/GPL-2.0-or-later.txt.

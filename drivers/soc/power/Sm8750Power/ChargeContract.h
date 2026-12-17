@@ -128,6 +128,7 @@ typedef struct {
     uint8_t notify_pending;          /* unknown notification; last snapshot cannot authorize more current */
     uint8_t initialized, timeout_layer; /* 1 transport, 2 command, 3 notification, 4 reset */
     uint8_t connector_event, stage_connected, stage_sink, stage_pd, stage_pdos;
+    uint8_t stage_unmapped; /* diagnostic only, discarded by the same Verify/ACK checks as stage_pdos */
     uint16_t stage_change, features;
     uint32_t stage_flags, stage_rdo, stage_pdo[7];
     uint32_t notifies, failures, timeouts, reads, writes, read_replies, write_replies, resets;
@@ -146,10 +147,11 @@ static inline void sm8750_contract_init(Sm8750ChargeContract *c) {
     sm8750_contract_zero(c, (unsigned)sizeof(*c)); c->connector = 1;
 }
 static inline void sm8750_contract_clear_pdos(Sm8750ChargeContract *c) {
-    c->stage_pdos = 0;
+    c->stage_unmapped = c->stage_pdos = 0;
     sm8750_contract_zero(c->stage_pdo, (unsigned)sizeof(c->stage_pdo));
 }
 static inline void sm8750_contract_clear_source(Sm8750ChargeContract *c) {
+    c->stage_unmapped = 0;
     c->pdo_origin = SM8750_CONTRACT_PDO_NONE;
     c->valid = 0;
     c->mv = c->ma = c->source_ma = 0;
@@ -255,7 +257,7 @@ static inline uint32_t sm8750_contract_next(Sm8750ChargeContract *c, uint64_t no
         if (!c->wanted) return 0;
         c->wanted = 0; c->stage = c->last_error ? Sm8750ContractProbe : Sm8750ContractStatus;
         if (!c->version) c->stage = Sm8750ContractProbe;
-        c->stage_pdos = 0; c->wire = 0;
+        c->stage_unmapped = c->stage_pdos = 0; c->wire = 0;
     }
     if (c->wire == 2 && now_ms < c->poll_ms) return 0;
     opcode = c->stage == Sm8750ContractProbe || c->stage == Sm8750ContractNotifyRead || c->wire == 2 ? SM8750_CONTRACT_READ : SM8750_CONTRACT_WRITE;

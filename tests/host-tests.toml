@@ -609,8 +609,11 @@ c++ -std=c++17 "${flags[@]}" "$power/tests/piano_gauge.cpp" "$OUT/bm.o" -o "$OUT
 "$OUT/t"
 c++ -std=c++17 "${flags[@]}" "$power/tests/mca_source.cpp" -o "$OUT/source"
 "$OUT/source"
-c++ -std=c++17 "${flags[@]}" "$power/tests/mca_policy.cpp" -o "$OUT/policy"
+cc -std=c11 "${flags[@]}" -c "$power/PianoCharging/PianoPower/ChargePolicy.c" -o "$OUT/buck.o"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_policy.cpp" "$OUT/buck.o" -o "$OUT/policy"
 "$OUT/policy"
+c++ -std=c++20 "${flags[@]}" -I"$power/PianoCharging/include" "$power/tests/erhai_buck.cpp" "$OUT/buck.o" -o "$OUT/model"
+"$OUT/model"
 c++ -std=c++17 "${flags[@]}" "$power/tests/mca_control.cpp" -o "$OUT/control"
 "$OUT/control"
 '''

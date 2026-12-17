@@ -19,6 +19,7 @@ struct Rig {
     bool stop = false, suspended = false;
     Rig() {
         c.linked = c.initialized = c.valid = c.status_valid = c.pd = c.connected = c.sink = 1;
+        c.generation = 1;
         c.enabled = 0xd8050000;
         c.status_flags = 11u << 16;
         c.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
@@ -122,6 +123,7 @@ static void ramp() {
 }
 static void faults() {
 #define BLOCK(what) do { Rig r; r.step(); what; assert(!r.step().safe); } while(0)
+    BLOCK(r.c.generation = 0);
     BLOCK(r.c.valid = 0); BLOCK(r.c.pdos = 6); BLOCK(r.c.pdos = 8);
     BLOCK(r.c.rdo |= 1u << 26); BLOCK(r.c.rdo |= 1u << 27);
     BLOCK(r.c.rdo += 1u << 9); BLOCK(r.c.source_pdo[6] = 0);
@@ -201,7 +203,7 @@ static void faultPriority() {
             r.follow(500,490000);
             switch (mode) {
                 case 0: r.stop = true; break;
-                case 1: r.limit = 42; break;
+                case 1: r.limit = 55; r.health.pack[0].socPct = 55; break;
                 case 2: r.data.type = 5; break;
                 case 3: r.c.pdos = 0; break;
                 case 4: r.pan.pending = 1; break;
@@ -333,16 +335,69 @@ static void readings() {
         }
     } bus;
     McaProtection h{};
+    auto fresh = [&](unsigned i) {
+        h = {};
+        uint32_t faults = 0;
+        h.checkAlerts(bus,i,0x55);
+        h.finishAlerts(faults);
+    };
     for (unsigned v=0; v<=255; ++v) {
         bus.isc = v;
-        h.checkAlerts(bus,1,0x55);
-        assert(h.alertsClear[1] == (v < 3));
+        fresh(1);
+        assert(h.alertsClear[1] == (v < 3) && h.alerts.active() == (v == 3));
     }
-    bus.isc=0;
-    for (int error : {0,0x70,0x72}) {
-        bus.fail=error; bus.soa=error==0;
-        h.checkAlerts(bus,0,0x55);
-        assert(!h.alertsClear[0]);
+    for (int error : {0,0x70,0x72}) for (unsigned isc : {0,2,3,4,255}) for (unsigned soa : {0,1,255}) {
+        bus.fail=error; bus.isc=isc; bus.soa=soa;
+        fresh(0);
+        assert(h.alerts.active() == ((error!=0x72 && isc==3) || (error!=0x70 && soa)));
+        assert(h.alertsClear[0] == (!error && isc<3 && !soa));
+    }
+    // Both packs are sampled anew. Keep a confirmed vote across an
+    // unreadable register until that same field explicitly clears.
+    for (unsigned pack : {0,1}) for (int reg : {0x70,0x72}) for (bool unknown : {false,true}) {
+        if (reg==0x70 && unknown) continue;
+        Rig r;
+        uint32_t latched = 0;
+        for (int pass=0;pass<3;++pass) {
+            auto current = Rig().health;
+            for (unsigned index : {0,1}) {
+                bus = {};
+                if (index==pack && pass==0) {
+                    if (reg==0x70) bus.soa = 2;
+                    else bus.isc = 3;
+                } else if (index==pack && pass==1) {
+                    if (unknown) bus.isc = 255;
+                    else bus.fail = reg;
+                }
+                current.checkAlerts(bus,index,0x55);
+            }
+            current.finishAlerts(latched);
+            r.health = current;
+            auto decision = r.step();
+            unsigned charge=2, why=255;
+            r.policy.reportModel([&](const char *key,unsigned value) {
+                if (!strcmp(key,"ModelCharge")) charge=value;
+                if (!strcmp(key,"ModelWhyOff")) why=value;
+            });
+            assert(decision.safe == (pass==2));
+            assert(charge==unsigned(pass==2) && why==(pass==2 ? PIANO_CHG_OFF_NONE : PIANO_CHG_OFF_FAULT));
+        }
+    }
+    // A missing bus must not erase its previous alarm, nor lend
+    // the other pack a clear value from the preceding cycle.
+    uint32_t latched = 0;
+    for (unsigned pass=0; pass<4; ++pass) {
+        McaProtection sample{};
+        for (unsigned i : {0,1}) if (pass!=i+1) {
+            bus = {};
+            if (!pass && i==0) bus.isc = 3;
+            if (!pass && i==1) bus.soa = 1;
+            sample.checkAlerts(bus,i,0x55);
+        }
+        sample.finishAlerts(latched);
+        assert(sample.alerts.active() == (pass<2));
+        assert(sample.alertsClear[0] == (pass>=2));
+        assert(sample.alertsClear[1] == (pass==1 || pass==3));
     }
     assert(h.cool(0,49999,1,3001));
     assert(!h.cool(0,50000,1,3001) && !h.cool(0,20000,1,3002));

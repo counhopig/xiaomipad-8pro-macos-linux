@@ -160,10 +160,39 @@ int main() {
     assert(down.trace("not-ready") && down.trace("state=1"));
     assert(error.trace("error=1") && error.trace("state=unknown"));
     assert(hole.trace("rdo-mismatch"));
+    assert(!changed.in.source.unmapped(changed.c,changed.now));
+    assert(hole.in.source.unmapped(hole.c,hole.now));
+    // The independent source advertises APDO, fixed 5 V, fixed 9 V, no seventh slot.
+    for (int fault = 0; fault < 9; ++fault) {
+        Sink s;
+        auto sample = [&] {
+            s.read();
+            assert(s.next());
+            memset(s.reply+24,0,sizeof(s.reply)-24);
+            const uint32_t v[] = {3300,11000,3000,5000,5000,3000,9000,9000,3000};
+            for (unsigned i=0; i<9; ++i) pbat_put32(s.reply+24+4*i,v[i]);
+            s.in.receive(s.reply,sizeof s.reply,++s.now);
+        };
+        sample(); sample();
+        assert(!s.next() && !s.in.source.unmapped(s.c,s.now));
+        if (fault == 1) s.in.source.revoke(s.c);
+        s.complete(fault == 2,fault == 3);
+        assert(!s.in.source.unmapped(s.c,s.now));
+        if (fault == 4) s.in.source.check(s.c,s.now,5);
+        s.complete(fault == 5);
+        if (fault == 6) s.now += 5000;
+        if (fault == 7) s.in.source.changed(s.c);
+        if (fault == 8) s.c.wanted = 1;
+        auto raw = s.in.source.unmapped(s.c,s.now);
+        assert(!s.c.valid && !s.c.pdos && !s.c.mv && !s.c.ma && !s.c.pdo_origin);
+        if (fault) assert(!raw);
+        else assert(raw && raw[0][0] == 3300 && raw[1][0] == 5000 && raw[2][0] == 9000 && !raw[6][0]);
+    }
     Sink malformed;
     malformed.read(); malformed.read(104,6000); malformed.read(); malformed.read(104,6000);
     assert(!malformed.next());
     malformed.complete(); malformed.complete();
+    assert(!malformed.in.source.unmapped(malformed.c,malformed.now));
     assert(malformed.trace("invalid-list") && malformed.trace("3300/11000/6000"));
     malformed.in.source.begin(malformed.c,malformed.now,4,true);
     assert(malformed.trace(nullptr));
