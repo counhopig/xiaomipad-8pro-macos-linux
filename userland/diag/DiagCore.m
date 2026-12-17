@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Hardware & Sensor Diagnostics probes and audio/GPU/storage self-tests.
 #import "DiagCore.h"
+#import "../menubar/PowerTelemetry.h"
 #include "CameraState.h"
 #include "InputState.h"
 #include "Recording.h"
@@ -872,11 +873,6 @@ static BOOL hasIPv4(NSString *ifName) {
 }
 
 + (DiagItem *)probePowerAndThermal {
-    DiagItem *item = [DiagItem new];
-    item.key = @"power";
-    item.title = @"电源、双电池与温控 (2×BQ27Z561 / SC8541 / Thermal)";
-    NSMutableString *det = [NSMutableString string];
-
     io_service_t bat = findService("AppleSmartBattery");
     NSDictionary *bp = copyServiceProps(bat);
     if (bat != IO_OBJECT_NULL) IOObjectRelease(bat);
@@ -893,25 +889,66 @@ static BOOL hasIPv4(NSString *ifName) {
     NSDictionary *pp = copyServiceProps(pump);
     if (pump != IO_OBJECT_NULL) IOObjectRelease(pump);
 
-    int64_t cap = -1, volt = 0, curr = 0, temp = 0, cycles = 0;
-    BOOL ext = NO, chg = NO;
-    [det appendString:@"[Battery (AppleSmartBattery)]\n"];
-    if (bp.count > 0) {
-        propInt64(bp, @"CurrentCapacity", &cap);
-        propInt64(bp, @"Voltage", &volt);
-        propInt64(bp, @"InstantAmperage", &curr);
-        propInt64(bp, @"Temperature", &temp);
-        BOOL hasCycles = propInt64(bp, @"CycleCount", &cycles);
-        propBool(bp, @"ExternalConnected", &ext);
-        propBool(bp, @"IsCharging", &chg);
-        double watts = ((double)volt / 1000.0) * ((double)curr / 1000.0);
-        appendKV(det, @"State of Charge", [NSString stringWithFormat:@"%lld%% (%@)", cap, chg ? @"充电中" : ext ? @"外接供电" : @"电池供电"]);
-        appendKV(det, @"Voltage / Current", [NSString stringWithFormat:@"%.3f V / %lld mA (%.2f W)", (double)volt / 1000.0, curr, watts]);
-        appendKV(det, @"Battery Temp", temp > 0 ? [NSString stringWithFormat:@"%.1f °C", (double)temp / 100.0] : @"-");
-        if (hasCycles) appendKV(det, @"Cycle Count", [NSString stringWithFormat:@"%lld", cycles]);
-    } else {
-        [det appendString:@"  AppleSmartBattery 未发现\n"];
+    return [self powerReportWithBattery:bp gauges:gauges thermal:tp pump:pp];
+}
+
++ (DiagItem *)powerReportWithBattery:(NSDictionary *)bp gauges:(NSDictionary *)gauges
+                             thermal:(NSDictionary *)tp pump:(NSDictionary *)pp {
+    DiagItem *item = [DiagItem new];
+    item.key = @"power";
+    item.title = @"电源、双电池与温控 (2×BQ27Z561 / SC8541 / Thermal)";
+    NSMutableString *det = [NSMutableString string];
+
+    ErhaiPowerSample power = status_read_power((__bridge CFTypeRef)bp[@"PowerTelemetryData"]);
+    StatusPowerTelemetry t = power.telemetry;
+    StatusPowerDisplay display = status_power_display(power.online, t);
+    NSMutableDictionary *metrics = [NSMutableDictionary dictionary];
+    NSString *input = !power.sourceKnown ? @"电源待确认" : power.online ? @"未测" : @"未连接";
+    if (power.sourceKnown) metrics[@"external"] = @(power.online);
+    if (display.source == StatusPowerInput) {
+        input = [NSString stringWithFormat:@"%.2f W", display.watts];
+        metrics[@"inputMw"] = @(t.inputMw);
+        if (power.systemVoltageInMv && power.systemCurrentInMa) {
+            input = [input stringByAppendingFormat:@" (%.3f V × %.3f A)",
+                     power.systemVoltageInMv / 1000.0, power.systemCurrentInMa / 1000.0];
+            metrics[@"inputMv"] = @(power.systemVoltageInMv);
+            metrics[@"inputMa"] = @(power.systemCurrentInMa);
+        }
     }
+    [det appendString:@"[Battery (AppleSmartBattery)]\n"];
+    appendKV(det, @"USB 输入", input);
+    if (t.contractKnown) {
+        appendKV(det, @"协商档位", [NSString stringWithFormat:@"%.2f V / %.3f A",
+                 t.contractMv / 1000.0, t.contractMa / 1000.0]);
+        metrics[@"contractMv"] = @(t.contractMv);
+        metrics[@"contractMa"] = @(t.contractMa);
+    }
+    if (display.showLoad) {
+        appendKV(det, @"整机估算（含损耗）", [NSString stringWithFormat:@"%.2f W", t.loadMw / 1000.0]);
+        metrics[@"estimatedLoadMw"] = @(t.loadMw);
+    }
+
+    int64_t cap = -1, volt = 0, curr = 0, temp = 0, cycles = 0;
+    NSString *net = @"未测";
+    if (t.batteryKnown) {
+        net = [NSString stringWithFormat:@"%+.2f W", t.batteryMw / 1000.0];
+        metrics[@"batteryNetMw"] = @(t.batteryMw);
+        appendKV(det, @"电池净功率", [net stringByAppendingString:@"（正值充入，负值放出）"]);
+        NSString *state = !power.sourceKnown ? @"电源待确认" : !power.online ? @"电池供电" :
+                          power.fullyCharged ? @"已充满" : power.charging ? @"充电中" : @"已接电源";
+        appendKV(det, @"供电状态", state);
+        if (propInt64(bp, @"CurrentCapacity", &cap))
+            appendKV(det, @"State of Charge", [NSString stringWithFormat:@"%lld%%", cap]);
+        if (propInt64(bp, @"Voltage", &volt) && propInt64(bp, @"InstantAmperage", &curr))
+            appendKV(det, @"电池电压 / 电流", [NSString stringWithFormat:@"%.3f V / %d mA", volt / 1000.0, (int32_t)curr]);
+        if (propInt64(bp, @"Temperature", &temp))
+            appendKV(det, @"Battery Temp", [NSString stringWithFormat:@"%.1f °C", (int32_t)temp / 100.0]);
+        if (propInt64(bp, @"CycleCount", &cycles))
+            appendKV(det, @"Cycle Count", [NSString stringWithFormat:@"%lld", cycles]);
+    } else {
+        appendKV(det, @"电池净功率", bp.count ? @"当前采样无效" : @"AppleSmartBattery 未发现");
+    }
+    item.metrics = metrics;
 
     BOOL packsOK = YES;
     for (NSString *key in @[@"GaugePackA", @"GaugePackB"]) {
@@ -950,11 +987,11 @@ static BOOL hasIPv4(NSString *ifName) {
     }
 
     [det appendString:@"\n[Charge Pump (SC8541)]\n"];
-    appendKV(det, @"SC8541", pp.count > 0 ? @"在线 (SC8541 只读探测)" : @"未发现");
+    appendKV(det, @"SC8541", pp.count > 0 ? @"服务已注册（只读探测）" : @"未发现");
 
-    item.status = (packsOK && cap >= 0 && hasCpu) ? DiagStatusOK : DiagStatusWarn;
-    NSString *battery = cap >= 0 ? [NSString stringWithFormat:@"电量 %lld%% · %.2fV %lldmA",
-                                  cap, (double)volt / 1000.0, curr] : @"电量未上报";
+    BOOL inputOK = power.sourceKnown && (!power.online || display.source == StatusPowerInput);
+    item.status = (packsOK && cap >= 0 && hasCpu && inputOK) ? DiagStatusOK : DiagStatusWarn;
+    NSString *battery = cap >= 0 ? [NSString stringWithFormat:@"电量 %lld%% · 净功率 %@", cap, net] : @"电量未上报";
     NSString *cpu = hasCpu ? [NSString stringWithFormat:@"CPU %.1f°C", cpuDeci / 10.0] : @"CPU 温度未上报";
     item.summary = [NSString stringWithFormat:@"%@ · %@", battery, cpu];
     item.details = det;

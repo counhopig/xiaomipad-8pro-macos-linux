@@ -5,7 +5,7 @@
 // thermal/speed limits, swap, pressure, IPv4 addresses, GPU/display/backlight,
 // UFS storage, and uptime are sampled only while the popover is open.
 #import "SystemMetrics.h"
-#import "StatusFormat.h"
+#import "PowerTelemetry.h"
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/pwr_mgt/IOPM.h>
@@ -52,29 +52,6 @@ static BOOL readSysctlStr(const char *name, char *buf, size_t cap) {
     if (sysctlbyname(name, buf, &sz, NULL, 0) != 0) return NO;
     buf[cap - 1] = '\0';
     return buf[0] != '\0';
-}
-
-static BOOL cfReadInt64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
-    if (!dict) return NO;
-    CFTypeRef v = CFDictionaryGetValue(dict, key);
-    if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return NO;
-    return CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out) ? YES : NO;
-}
-
-static BOOL cfReadBool(CFTypeRef v, BOOL *out) {
-    if (!v) return NO;
-    if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
-        *out = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
-        return YES;
-    }
-    if (CFGetTypeID(v) == CFNumberGetTypeID()) {
-        int64_t n = 0;
-        if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n)) {
-            *out = n != 0;
-            return YES;
-        }
-    }
-    return NO;
 }
 
 static BOOL regReadInt64(io_service_t svc, CFStringRef key, int64_t *out) {
@@ -667,43 +644,14 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
 }
 
 - (ErhaiPowerSample)readPowerFull:(BOOL)full {
-    ErhaiPowerSample out = {0};
-    out.timeToFullMin = 65535;
-    out.timeToEmptyMin = 65535;
-
     if (!_battery) {
         _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     }
     io_service_t batt = _battery;
-    if (!batt) return out;
+    if (!batt) return status_read_power(NULL);
 
     CFTypeRef telRef = IORegistryEntryCreateCFProperty(batt, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0);
-    if (telRef && CFGetTypeID(telRef) == CFDictionaryGetTypeID()) {
-        CFDictionaryRef tel = (CFDictionaryRef)telRef;
-        int64_t value = 0;
-        out.telemetry.batteryKnown = cfReadInt64(tel, CFSTR("BatteryPower"), &out.telemetry.batteryMw);
-        out.sourceKnown = cfReadBool(CFDictionaryGetValue(tel, CFSTR("AppleRawExternalConnected")), &out.online);
-        if (out.sourceKnown && cfReadInt64(tel, CFSTR("SystemLoad"), &value) && value > 0)
-            out.telemetry.loadMw = (uint64_t)value;
-        if (out.online) {
-            cfReadBool(CFDictionaryGetValue(tel, CFSTR(kIOPMPSIsChargingKey)), &out.charging);
-            cfReadBool(CFDictionaryGetValue(tel, CFSTR("FullyCharged")), &out.fullyCharged);
-            if (cfReadInt64(tel, CFSTR("SystemPowerIn"), &value) && value > 0)
-                out.telemetry.inputMw = (uint64_t)value;
-            if (cfReadInt64(tel, CFSTR("SystemVoltageIn"), &value) && value > 0 && value <= UINT32_MAX)
-                out.systemVoltageInMv = (uint32_t)value;
-            if (cfReadInt64(tel, CFSTR("SystemCurrentIn"), &value) && value > 0 && value <= UINT32_MAX)
-                out.systemCurrentInMa = (uint32_t)value;
-            int64_t mv = 0, ma = 0;
-            if (cfReadInt64(tel, CFSTR("ContractMillivolts"), &mv) && mv > 0 && mv <= UINT32_MAX &&
-                cfReadInt64(tel, CFSTR("ContractMilliamps"), &ma) && ma > 0 && ma <= UINT32_MAX) {
-                out.telemetry.contractKnown = true;
-                out.telemetry.contractMv = (uint32_t)mv;
-                out.telemetry.contractMa = (uint32_t)ma;
-            }
-        }
-        out.valid = out.sourceKnown || out.telemetry.batteryKnown;
-    }
+    ErhaiPowerSample out = status_read_power(telRef);
     if (telRef) CFRelease(telRef);
 
     if (full) {

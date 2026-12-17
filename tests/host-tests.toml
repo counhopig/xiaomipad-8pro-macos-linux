@@ -2092,12 +2092,17 @@ HOST_TILE_STORE_BOUNDS="$OUT/host_tile_store_bounds.rs" rustc --edition 2021 --t
 
 [[test]]
 name = "hardware-diag"
-paths = ["userland/diag/", "tests/diag/"]
+paths = ["userland/diag/", "tests/diag/", "userland/menubar/PowerTelemetry.h",
+         "userland/menubar/SystemMetrics.h", "userland/menubar/StatusFormat.h"]
 run = '''
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -Iuserland/diag tests/diag/test_diagnostics.c -o "$OUT/t"
 (cd "$OUT" && ./t)
 if [ "$(uname -s)" = Darwin ]; then
   cc -Wall -Wextra -Werror -fobjc-arc -fblocks -Iuserland/diag userland/diag/KeyboardTest.m tests/diag/test_keyboard.m -framework AppKit -framework Foundation -o "$OUT/key-test"
   "$OUT/key-test"
+  cc -Wall -Wextra -Werror -fobjc-arc -fblocks -Iuserland/diag userland/diag/DiagCore.m tests/diag/test_power.m \
+    -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework IOKit -framework Metal \
+    -framework AudioToolbox -framework CoreAudio -framework CoreWLAN -framework IOBluetooth -framework AVFoundation -o "$OUT/power-test"
+  "$OUT/power-test"
 fi
 '''
