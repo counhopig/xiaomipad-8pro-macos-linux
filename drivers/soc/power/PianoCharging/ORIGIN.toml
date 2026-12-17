@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# PianoPower is BSD-2-Clause-Patent. The three include/ headers used by the
+# upstream host tests are GPL-2.0-or-later. Keep the per-file SPDX notices.
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "BSD-2-Clause-Patent AND GPL-2.0-or-later"
+paths = [
+    "package/PianoPower/ChargeContract.h",
+    "package/PianoPower/ChargeLink.h",
+    "package/PianoPower/ChargePolicy.c",
+    "package/PianoPower/ChargePolicy.h",
+    "package/PianoPower/ChargePump.h",
+    "package/PianoPower/ChargePumpMca.h",
+    "package/PianoPower/ChargePumpSession.c",
+    "package/PianoPower/ChargePumpSession.h",
+    "package/PianoPower/ChargerPmic.h",
+    "package/PianoPower/Gauge.h",
+    "package/PianoPower/GaugeAlerts.h",
+    "package/PianoPower/LICENSE",
+    "package/PianoPower/PianoMca.c",
+    "package/PianoPower/PianoMca.h",
+    "package/PianoPower/SpmiObserver.h",
+    "package/PianoPower/tests/charge_parity_host.cpp",
+    "package/PianoPower/tests/contract_link_host.cpp",
+    "package/PianoPower/tests/cp_session_host.cpp",
+    "package/PianoPower/tests/fastcharge_host.cpp",
+    "package/PianoPower/tests/pdo_firmware_host.cpp",
+    "package/PianoPower/tests/policy_host.cpp",
+    "package/include/PianoBoardTemps.h",
+    "package/include/PianoSpmi.h",
+    "package/include/PianoSpmiWords.h",
+]

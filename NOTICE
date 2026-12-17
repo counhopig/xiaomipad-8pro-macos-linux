@@ -424,6 +424,12 @@ Discontiguous physical memory
 
 UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, BSD-2-Clause-Patent
   Copyright (c) 2026 Leo Zhang.
+  drivers/soc/power/PianoCharging/PianoPower contains the original
+  charging policy, link, wire codec, pump session, their headers, upstream
+  licence and six host tests. PianoCharging/ORIGIN.toml lists the paths.
+  The three host dependencies in drivers/soc/power/PianoCharging/include
+  (PianoBoardTemps.h, PianoSpmi.h and PianoSpmiWords.h) are licensed
+  separately under GPL-2.0-or-later. See LICENSES/GPL-2.0-or-later.txt.
   drivers/soc/power/McaSource.h adapts the ordered source list and
   conversion helpers from package/PianoPower/ChargeContract.h and
   PianoMca.c for OS4. It preserves empty slots and rejects oversized

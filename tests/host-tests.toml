@@ -579,6 +579,22 @@ paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/PowerSourceMap.h"
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/telemetry.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-piano-charging"
+paths = ["drivers/soc/power/PianoCharging/"]
+run = '''
+source_dir=drivers/soc/power/PianoCharging/PianoPower
+flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$source_dir" -I"$source_dir/../include")
+for unit in ChargePolicy PianoMca ChargePumpSession; do
+    clang -std=c11 "${flags[@]}" -c "$source_dir/$unit.c" -o "$OUT/$unit.o"
+done
+for suite in policy contract_link pdo_firmware fastcharge charge_parity cp_session; do
+    clang++ -std=c++20 "${flags[@]}" "$source_dir/tests/${suite}_host.cpp" \
+        "$OUT/ChargePolicy.o" "$OUT/PianoMca.o" "$OUT/ChargePumpSession.o" -o "$OUT/$suite"
+    "$OUT/$suite"
+done
+'''
+
+[[test]]
 name = "power-mca"
 paths = ["drivers/soc/power/", "boards/piano/board.toml"]
 run = '''

@@ -40,3 +40,9 @@ paths = [
     "package/PianoPower/PianoMca.c",
     "package/PianoPower/PianoMca.h",
 ]
+
+[piano_charging]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "BSD-2-Clause-Patent AND GPL-2.0-or-later"
+manifest = "drivers/soc/power/PianoCharging/ORIGIN.toml"
