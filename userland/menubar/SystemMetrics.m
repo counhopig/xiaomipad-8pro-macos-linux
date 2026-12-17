@@ -88,14 +88,6 @@ static BOOL regReadInt64(io_service_t svc, CFStringRef key, int64_t *out) {
     return ok;
 }
 
-static BOOL regReadBool(io_service_t svc, CFStringRef key, BOOL *out) {
-    CFTypeRef v = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
-    if (!v) return NO;
-    BOOL ok = cfReadBool(v, out);
-    CFRelease(v);
-    return ok;
-}
-
 static int64_t signExtend32IfNeeded(int64_t v) {
     // 32-bit OSNumber signed values may arrive zero-extended in [2^31, 2^32 - 1].
     if (v > (int64_t)INT32_MAX && v <= (int64_t)UINT32_MAX) {
@@ -685,31 +677,34 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     io_service_t batt = _battery;
     if (!batt) return out;
 
-    BOOL rawExt = NO, ext = NO;
-    BOOL hasRawExt = regReadBool(batt, CFSTR("AppleRawExternalConnected"), &rawExt);
-    BOOL hasExt = regReadBool(batt, CFSTR(kIOPMPSExternalConnectedKey), &ext);
-    out.externalConnected = hasExt ? ext : rawExt;
-    out.online = hasRawExt ? rawExt : ext;
-    (void)regReadBool(batt, CFSTR(kIOPMPSIsChargingKey), &out.charging);
-    (void)regReadBool(batt, CFSTR("FullyCharged"), &out.fullyCharged);
-
     CFTypeRef telRef = IORegistryEntryCreateCFProperty(batt, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0);
     if (telRef && CFGetTypeID(telRef) == CFDictionaryGetTypeID()) {
         CFDictionaryRef tel = (CFDictionaryRef)telRef;
-        int64_t vin = 0, iin = 0, pin = 0, pbatt = 0, load = 0;
-        BOOL hasPin = cfReadInt64(tel, CFSTR("SystemPowerIn"), &pin);
-        BOOL hasBatt = cfReadInt64(tel, CFSTR("BatteryPower"), &pbatt);
-        BOOL hasLoad = cfReadInt64(tel, CFSTR("SystemLoad"), &load);
-        if (cfReadInt64(tel, CFSTR("SystemVoltageIn"), &vin) && vin > 0) out.systemVoltageInMv = (uint32_t)vin;
-        if (cfReadInt64(tel, CFSTR("SystemCurrentIn"), &iin) && iin > 0) out.systemCurrentInMa = (uint32_t)iin;
-        if (hasPin && pin > 0) out.systemPowerInMw = (uint64_t)pin;
-        if (hasBatt) out.batteryPowerMw = pbatt;
-        if (hasLoad && load > 0) out.systemLoadMw = (uint64_t)load;
-        out.telemetryValid = hasPin || hasBatt || hasLoad;
+        int64_t value = 0;
+        out.telemetry.batteryKnown = cfReadInt64(tel, CFSTR("BatteryPower"), &out.telemetry.batteryMw);
+        out.sourceKnown = cfReadBool(CFDictionaryGetValue(tel, CFSTR("AppleRawExternalConnected")), &out.online);
+        if (out.sourceKnown && cfReadInt64(tel, CFSTR("SystemLoad"), &value) && value > 0)
+            out.telemetry.loadMw = (uint64_t)value;
+        if (out.online) {
+            cfReadBool(CFDictionaryGetValue(tel, CFSTR(kIOPMPSIsChargingKey)), &out.charging);
+            cfReadBool(CFDictionaryGetValue(tel, CFSTR("FullyCharged")), &out.fullyCharged);
+            if (cfReadInt64(tel, CFSTR("SystemPowerIn"), &value) && value > 0)
+                out.telemetry.inputMw = (uint64_t)value;
+            if (cfReadInt64(tel, CFSTR("SystemVoltageIn"), &value) && value > 0 && value <= UINT32_MAX)
+                out.systemVoltageInMv = (uint32_t)value;
+            if (cfReadInt64(tel, CFSTR("SystemCurrentIn"), &value) && value > 0 && value <= UINT32_MAX)
+                out.systemCurrentInMa = (uint32_t)value;
+            int64_t mv = 0, ma = 0;
+            if (cfReadInt64(tel, CFSTR("ContractMillivolts"), &mv) && mv > 0 && mv <= UINT32_MAX &&
+                cfReadInt64(tel, CFSTR("ContractMilliamps"), &ma) && ma > 0 && ma <= UINT32_MAX) {
+                out.telemetry.contractKnown = true;
+                out.telemetry.contractMv = (uint32_t)mv;
+                out.telemetry.contractMa = (uint32_t)ma;
+            }
+        }
+        out.valid = out.sourceKnown || out.telemetry.batteryKnown;
     }
     if (telRef) CFRelease(telRef);
-
-    out.valid = hasRawExt || hasExt || out.telemetryValid;
 
     if (full) {
         int64_t curCap = 0, maxCap = 100, volt = 0, amp = 0, temp = 0, ttf = 65535, tte = 65535;
@@ -745,10 +740,6 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
         CFTypeRef adRef = IORegistryEntryCreateCFProperty(batt, CFSTR(kIOPMPSAdapterDetailsKey), kCFAllocatorDefault, 0);
         if (adRef && CFGetTypeID(adRef) == CFDictionaryGetTypeID()) {
             CFDictionaryRef ad = (CFDictionaryRef)adRef;
-            int64_t watts = 0;
-            if (cfReadInt64(ad, CFSTR(kIOPMPSAdapterDetailsWattsKey), &watts) && watts > 0) {
-                out.adapterWatts = (uint32_t)watts;
-            }
             CFTypeRef descRef = CFDictionaryGetValue(ad, CFSTR(kIOPMPSAdapterDetailsDescriptionKey));
             if (descRef && CFGetTypeID(descRef) == CFStringGetTypeID()) {
                 CFStringGetCString((CFStringRef)descRef, out.adapterDescription,

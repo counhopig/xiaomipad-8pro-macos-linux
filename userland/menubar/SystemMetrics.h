@@ -4,6 +4,7 @@
 // sorted CPU cluster frequency domains, GPU/display/storage/uptime state,
 // and AppleSmartBattery power telemetry.
 #import <Foundation/Foundation.h>
+#import "StatusFormat.h"
 
 typedef struct {
     BOOL valid;
@@ -103,8 +104,8 @@ typedef struct {
 
 typedef struct {
     BOOL valid;
-    BOOL online;          // AppleRawExternalConnected (fallback: ExternalConnected)
-    BOOL externalConnected;
+    BOOL sourceKnown;
+    BOOL online;
     BOOL charging;
     BOOL fullyCharged;
     int percent;
@@ -114,14 +115,10 @@ typedef struct {
     BOOL temperatureValid;
     unsigned timeToFullMin;
     unsigned timeToEmptyMin;
-    uint32_t adapterWatts;
+    StatusPowerTelemetry telemetry;
     char adapterDescription[64];
-    BOOL telemetryValid;
     uint32_t systemVoltageInMv;
     uint32_t systemCurrentInMa;
-    uint64_t systemPowerInMw;
-    int64_t batteryPowerMw;
-    uint64_t systemLoadMw;
 } ErhaiPowerSample;
 
 NS_ASSUME_NONNULL_BEGIN

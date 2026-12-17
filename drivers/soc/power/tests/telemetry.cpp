@@ -66,6 +66,32 @@ static void testOffline() {
     puts("offline: description absent, BatteryPower negative, SystemLoad equals discharge");
 }
 
+static void testDirectGaugeLoad() {
+    const uint64_t now = 10000;
+    ChargeView view{};
+    PbmState b = makeBattery(4000000, 750000, true, 5000000, 0);
+    auto c = makeContract(now, false, 0, 0, 0);
+    auto p = mapPower(b, c, view, now);
+    assert(p.online && p.batteryPowerMw == -3000 && !p.systemPowerInMw);
+    assert(p.sourceKnown && !p.systemLoadMw);  // Unmeasured input is not zero power.
+
+    // Direct gauges can report !online while UCSI has no fresh answer.
+    b.value[PbmUsbOnline] = 0;
+    p = mapPower(b, c, view, now);
+    assert(!p.sourceKnown && !p.systemLoadMw && p.batteryPowerMw == -3000);
+    c.connected = c.sink = 0;
+    c.notify_pending = 1;
+    p = mapPower(b, c, view, now);
+    assert(!p.sourceKnown && !p.systemLoadMw && p.batteryPowerMw == -3000);
+    c.notify_pending = 0;
+    p = mapPower(b, c, view, now);
+    assert(p.sourceKnown && !p.online && p.systemLoadMw == 3000);
+    p = mapPower(b, c, view, now + SM8750_CONTRACT_FRESH_MS + 1);
+    assert(!p.sourceKnown && !p.systemLoadMw);
+    p = mapPower(b, {}, view, now);
+    assert(!p.sourceKnown && !p.systemLoadMw);
+}
+
 static void testSupervoocPump() {
     const uint64_t now = 10000;
     // Pack charging at 9190 mA, 4200 mV -> +38598 mW; pumps draw 10.9 V * 4.12 A = 44908 mW.
@@ -289,6 +315,7 @@ static void testCycleCount() {
 
 int main() {
     testOffline();
+    testDirectGaugeLoad();
     testSupervoocPump();
     testPpsPump();
     testFixed9Pd();

@@ -67,7 +67,7 @@ inline unsigned decodeUsbHvcMenu(const uint32_t *pdos, unsigned count,
 struct PowerValues {
     int64_t percent, fullMah, designMah, rawMah, voltageMv;
     int amperageMa;
-    bool valid, online, charging, full, contractKnown, hasCycleCount;
+    bool valid, online, sourceKnown, charging, full, contractKnown, hasCycleCount;
     uint32_t cycleCount;
     unsigned toEmpty, toFull;
     uint32_t mv, ma, watts;

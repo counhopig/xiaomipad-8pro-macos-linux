@@ -546,7 +546,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_popoverTimer invalidate];
     _popoverTimer = nil;
 
-    BOOL showPowerInBar = _prefs.showPower && (_power.online || _prefs.showPowerOnBattery);
+    BOOL showPowerInBar = _prefs.showPower && (!_power.sourceKnown || _power.online || _prefs.showPowerOnBattery);
     BOOL needIdleTimer = _prefs.showCpu || _prefs.showMemory || _prefs.showBarNetwork || showPowerInBar;
     double desiredIv = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
 
@@ -637,8 +637,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         _net = [_metrics sampleNetwork];
         [self pushNetSparklineSample];
     }
-    if (_prefs.showPower && (_power.online || _prefs.showPowerOnBattery)) {
+    if (_prefs.showPower && (!_power.sourceKnown || _power.online || _prefs.showPowerOnBattery)) {
+        BOOL known = _power.sourceKnown;
         _power = [_metrics readPowerFull:NO];
+        if (!known && _power.sourceKnown) [self updateActiveSubscriptions];
     }
     [self updateStatusBarImage];
 }
@@ -775,7 +777,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         _net = [_metrics sampleNetwork];
         [self pushNetSparklineSample];
     }
-    if (_prefs.showPower && (_power.online || _prefs.showPowerOnBattery)) {
+    if (_prefs.showPower && (!_power.sourceKnown || _power.online || _prefs.showPowerOnBattery)) {
         _power = [_metrics readPowerFull:_popoverOpen];
     }
 

@@ -121,15 +121,24 @@ public:
         }
         details->release();
     }
-    void powerTelemetry(const erhaipower::PowerValues &p) {
-        OSDictionary *telemetry = OSDictionary::withCapacity(5);
+    // IOPMPowerSource publishes each registry key separately. Keep the state
+    // that qualifies a power reading in the same immutable sample.
+    void powerTelemetry(const erhaipower::PowerValues &p, const Sm8750ChargeContract &c) {
+        OSDictionary *telemetry = OSDictionary::withCapacity(10);
         if (!telemetry) return;
         if (p.valid) {
             telemetryNumber(telemetry, "SystemVoltageIn", (int64_t)p.systemVoltageInMv);
             telemetryNumber(telemetry, "SystemCurrentIn", (int64_t)p.systemCurrentInMa);
             telemetryNumber(telemetry, "SystemPowerIn", (int64_t)p.systemPowerInMw);
             telemetryNumber(telemetry, "BatteryPower", p.batteryPowerMw);
-            telemetryNumber(telemetry, "SystemLoad", (int64_t)p.systemLoadMw);
+            if (p.systemLoadMw) telemetryNumber(telemetry, "SystemLoad", (int64_t)p.systemLoadMw);
+            if (p.sourceKnown) telemetry->setObject("AppleRawExternalConnected", p.online ? kOSBooleanTrue : kOSBooleanFalse);
+            telemetry->setObject(kIOPMPSIsChargingKey, p.charging ? kOSBooleanTrue : kOSBooleanFalse);
+            telemetry->setObject("FullyCharged", p.full ? kOSBooleanTrue : kOSBooleanFalse);
+            if (p.contractKnown) {
+                telemetryNumber(telemetry, "ContractMillivolts", c.mv);
+                telemetryNumber(telemetry, "ContractMilliamps", c.ma);
+            }
         }
         property("PowerTelemetryData", telemetry);
         telemetry->release();
@@ -230,7 +239,7 @@ public:
         property("built-in", kOSBooleanTrue);
         property("TelemetryValid", kOSBooleanTrue);
         adapter(p);
-        powerTelemetry(p);
+        powerTelemetry(p, c);
         clock_sec_t sec; clock_usec_t usec;
         clock_get_calendar_microtime(&sec, &usec);
         if (sec > 0) number("UpdateTime", sec);
@@ -247,7 +256,7 @@ public:
     void stale() {
         property("TelemetryValid", kOSBooleanFalse);
         adapter({});
-        powerTelemetry({});
+        powerTelemetry({}, {});
         updateStatus();
     }
 };

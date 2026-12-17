@@ -436,7 +436,6 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     ErhaiPillStyleCard,
     ErhaiPillStyleAccentSubtle,
     ErhaiPillStyleAccentSolid,
-    ErhaiPillStyleFastCharge,
 };
 
 @interface ErhaiPillView : NSView
@@ -542,15 +541,6 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
             stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:0.25];
             fg = [NSColor controlAccentColor];
             break;
-        case ErhaiPillStyleFastCharge: {
-            NSAppearance *app = [NSAppearance currentDrawingAppearance] ?: [NSApp effectiveAppearance];
-            BOOL dark = isDarkAppearance(app);
-            NSColor *fastBase = dark ? [NSColor systemMintColor] : [NSColor systemTealColor];
-            fill = [fastBase colorWithAlphaComponent:0.16];
-            stroke = [fastBase colorWithAlphaComponent:0.34];
-            fg = fastBase;
-            break;
-        }
         case ErhaiPillStyleNeutral:
         default:
             fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.10 : 0.065))];
@@ -2069,25 +2059,16 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         return;
     }
 
-    _powerBadgePill.hidden = NO;
-    double inW = (double)power.systemPowerInMw / 1000.0;
-    if (inW <= 0.05 && power.online && power.batteryPowerMw > 0) {
-        inW = (double)power.batteryPowerMw / 1000.0;
-    }
-    double loadW = power.systemLoadMw > 0
-        ? (double)power.systemLoadMw / 1000.0
-        : fabs((double)power.batteryPowerMw) / 1000.0;
-
+    _powerBadgePill.hidden = !power.sourceKnown;
+    StatusPowerDisplay d = status_power_display(power.online, power.telemetry);
+    BOOL inputKnown = d.source == StatusPowerInput;
     NSString *rawDesc = power.adapterDescription[0] != '\0'
         ? [NSString stringWithUTF8String:power.adapterDescription] : @"";
-    BOOL isVooc = ([rawDesc rangeOfString:@"VOOC" options:NSCaseInsensitiveSearch].location != NSNotFound);
-    BOOL isFast = power.online && (isVooc || inW >= 18.0 || power.adapterWatts >= 18);
 
     NSString *battSym = @"battery.100percent";
     NSColor *gaugeColor = [NSColor systemGreenColor];
     if (power.charging) {
         battSym = @"battery.100percent.bolt";
-        gaugeColor = isFast ? [NSColor systemMintColor] : [NSColor systemGreenColor];
     } else if (power.online) {
         battSym = @"powerplug";
         gaugeColor = [NSColor systemGreenColor];
@@ -2112,7 +2093,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _powerSymbolView.image = bImg;
     _powerSymbolView.contentTintColor = gaugeColor;
 
-    if (power.charging) {
+    if (!power.sourceKnown) {
+        _powerStateLabel.stringValue = [NSString stringWithFormat:@"%d%%", power.percent];
+    } else if (power.charging) {
         _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.charging"), power.percent];
     } else if (power.online && power.fullyCharged) {
         _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.full"), power.percent];
@@ -2123,25 +2106,20 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     }
 
     if (power.online) {
-        NSString *tag = rawDesc.length > 0
-            ? rawDesc
-            : (isFast ? LPop(@"panel.power.fastTag") : LPop(@"panel.power.usbTag"));
-        tag = truncateComposedString(tag, 10);
-        double displayW = inW > 0.05 ? inW : (double)power.adapterWatts;
-        NSString *wStr = displayW >= 10.0
-            ? [NSString stringWithFormat:@"%.0f W", displayW]
-            : [NSString stringWithFormat:@"%.1f W", displayW];
+        NSString *tag = rawDesc.length ? rawDesc : LPop(@"panel.power.usbTag");
+        NSString *wStr = inputKnown
+            ? [NSString stringWithFormat:d.watts < 10.0 ? @"%.1f W" : @"%.0f W", d.watts]
+            : LPop(@"panel.power.noInput");
         _powerBadgePill.symbolName = @"bolt.fill";
-        _powerBadgePill.text = [NSString stringWithFormat:@"%@ · %@", tag, wStr];
-        _powerBadgePill.pillStyle = isFast ? ErhaiPillStyleFastCharge : ErhaiPillStyleNeutral;
+        _powerBadgePill.text = [NSString stringWithFormat:@"%@ · %@", truncateComposedString(tag, 10), wStr];
     } else {
-        NSString *wStr = loadW >= 10.0
-            ? [NSString stringWithFormat:@"%.0f W", loadW]
-            : [NSString stringWithFormat:@"%.1f W", loadW];
+        NSString *wStr = d.showLoad
+            ? [NSString stringWithFormat:d.watts < 10.0 ? @"%.1f W" : @"%.0f W", d.watts]
+            : @"--";
         _powerBadgePill.symbolName = nil;
         _powerBadgePill.text = [NSString stringWithFormat:LPop(@"panel.power.drawBadge"), wStr];
-        _powerBadgePill.pillStyle = ErhaiPillStyleNeutral;
     }
+    _powerBadgePill.pillStyle = ErhaiPillStyleNeutral;
     CGFloat badgeW = MIN(148.0, [_powerBadgePill fittedWidth]);
     _powerBadgePill.frame = NSMakeRect(rightEdge - badgeW, 10.0, badgeW, 18.0);
     [_powerBadgePill setNeedsDisplay:YES];
@@ -2153,7 +2131,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_powerBarView setNeedsDisplay:YES];
 
     NSString *timeStr = nil;
-    if (power.charging) {
+    if (!power.sourceKnown) {
+        timeStr = LPop(@"panel.power.unknown");
+    } else if (power.charging) {
         timeStr = formatTimeRemaining(power.timeToFullMin, YES) ?: LPop(@"panel.power.chargingSub");
     } else if (power.online) {
         timeStr = LPop(@"panel.power.externalSub");
@@ -2162,21 +2142,26 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     }
     _powerTimeLabel.stringValue = timeStr;
 
-    if (power.online) {
-        double v = (double)power.systemVoltageInMv / 1000.0;
-        double a = (double)power.systemCurrentInMa / 1000.0;
+    if (d.showContract) {
+        _powerKvInKey.stringValue = LPop(@"panel.power.kv.contract");
+        _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2f V · %.2f A",
+                                     power.telemetry.contractMv / 1000.0, power.telemetry.contractMa / 1000.0];
+    } else if (power.online) {
         _powerKvInKey.stringValue = LPop(@"panel.power.kv.input");
-        _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2f V · %.2f A", v, a];
+        _powerKvInVal.stringValue = inputKnown && power.systemVoltageInMv > 0 && power.systemCurrentInMa > 0
+            ? [NSString stringWithFormat:@"%.2f V · %.2f A",
+               power.systemVoltageInMv / 1000.0, power.systemCurrentInMa / 1000.0] : @"--";
     } else {
         double v = (double)power.voltageMv / 1000.0;
         double a = fabs((double)power.amperageMa) / 1000.0;
         _powerKvInKey.stringValue = LPop(@"panel.power.kv.cell");
         _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2f V · %.2f A", v, a];
     }
-    double battW = (double)power.batteryPowerMw / 1000.0;
-    NSString *sign = battW > 0.05 ? @"+" : (battW < -0.05 ? @"-" : @"");
-    _powerKvBattSysVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.battSys"),
-                                      sign, fabs(battW), loadW];
+    NSString *net = power.telemetry.batteryKnown
+        ? [NSString stringWithFormat:@"%+.1f W", power.telemetry.batteryMw / 1000.0] : @"--";
+    NSString *load = d.showLoad
+        ? [NSString stringWithFormat:@"%.1f W", power.telemetry.loadMw / 1000.0] : @"--";
+    _powerKvBattSysVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.battSys"), net, load];
 }
 
 @end

@@ -12,39 +12,14 @@ static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
 static const CGFloat kNetDualColWidth = 64.0;
 
-static uint64_t effectiveBarPowerMw(ErhaiPowerSample power) {
-    if (power.online) {
-        if (power.systemPowerInMw > 0) return power.systemPowerInMw;
-        if (power.batteryPowerMw > 0) return (uint64_t)power.batteryPowerMw;
-        if (power.adapterWatts > 0) return (uint64_t)power.adapterWatts * 1000ULL;
-        return 0;
-    }
-    if (power.systemLoadMw > 0) return power.systemLoadMw;
-    if (power.batteryPowerMw != 0) {
-        return (uint64_t)(power.batteryPowerMw < 0 ? -power.batteryPowerMw : power.batteryPowerMw);
-    }
-    if (power.voltageMv > 0 && power.amperageMa != 0) {
-        int64_t ma = power.amperageMa < 0 ? -(int64_t)power.amperageMa : (int64_t)power.amperageMa;
-        return (uint64_t)((int64_t)power.voltageMv * ma / 1000);
-    }
-    return 0;
-}
-
 static NSString *formatBarPowerString(ErhaiPowerSample power) {
     if (!power.valid) return @"--";
-    uint64_t mw = effectiveBarPowerMw(power);
-    int deciwatts = (int)llround((double)mw / 100.0);
-    if (deciwatts < 100) {
-        return [NSString stringWithFormat:@"%.1f W", (double)deciwatts / 10.0];
+    StatusPowerDisplay d = status_power_display(power.online, power.telemetry);
+    if (d.source == StatusPowerUnknown) return @"--";
+    if (d.source == StatusPowerNet) {
+        return [NSString stringWithFormat:NSLocalizedString(@"bar.power.net", nil), d.watts];
     }
-    return [NSString stringWithFormat:@"%d W", (deciwatts + 5) / 10];
-}
-
-static BOOL isFastPowerSample(ErhaiPowerSample power) {
-    if (!power.online) return NO;
-    if (power.systemPowerInMw >= 18000ULL || power.adapterWatts >= 18) return YES;
-    return power.adapterDescription[0] != '\0' &&
-           strcasestr(power.adapterDescription, "VOOC") != NULL;
+    return [NSString stringWithFormat:d.watts < 10.0 ? @"%.1f W" : @"%.0f W", d.watts];
 }
 
 static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weight, NSImageSymbolScale scale) {
@@ -64,7 +39,6 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     NSImage *_netDownIcon;
     NSImage *_netUpIcon;
     NSImage *_boltIcon;
-    NSImage *_boltFastIcon;
     NSImage *_fallbackGaugeIcon;
 }
 
@@ -82,7 +56,6 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     _netDownIcon = makeBarSymbol(@"arrow.down", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
     _netUpIcon = makeBarSymbol(@"arrow.up", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
     _boltIcon = makeBarSymbol(@"bolt", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
-    _boltFastIcon = makeBarSymbol(@"bolt.fill", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     _fallbackGaugeIcon = makeBarSymbol(@"gauge.with.dots.needle.33percent",
                                        barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     return self;
@@ -108,15 +81,14 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     int cpuPct = (prefs.showCpu && cpu.valid) ? (int)llround(erhai_clamp_percent(cpu.totalPercent)) : -1;
     int memPct = (prefs.showMemory && mem.valid) ? (int)llround(erhai_clamp_percent(mem.usedPercent)) : -1;
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
-    BOOL fastPwr = showPwr && isFastPowerSample(power);
     NSString *pwrVal = showPwr ? formatBarPowerString(power) : @"";
 
-    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%@",
+    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%@",
             prefs.barNetDualStacked ? 1 : 0,
             prefs.showCpu ? 1 : 0, cpuPct,
             prefs.showMemory ? 1 : 0, memPct,
             prefs.showBarNetwork ? 1 : 0, txDominant ? 1 : 0, rxBuf, txBuf,
-            showPwr ? 1 : 0, fastPwr ? 1 : 0, pwrVal];
+            showPwr ? 1 : 0, pwrVal];
 }
 
 static void drawTintedIcon(CGContextRef cgCtx, NSImage *icon, CGRect rect, CGColorRef fgColor) {
@@ -224,7 +196,8 @@ static CGImageRef _Nullable createOffscreenBarImage(
         ? [NSString stringWithFormat:@"%d%%", (int)llround(erhai_clamp_percent(mem.usedPercent))]
         : @"--";
     NSString *pwrStr = formatBarPowerString(power);
-    NSImage *pwrIcon = isFastPowerSample(power) ? (_boltFastIcon ?: _boltIcon) : _boltIcon;
+    NSImage *pwrIcon = status_power_display(power.online, power.telemetry).source == StatusPowerNet
+        ? nil : _boltIcon;
 
     NSDictionary<NSAttributedStringKey, id> *valAttrs = @{
         NSFontAttributeName: _barFont,

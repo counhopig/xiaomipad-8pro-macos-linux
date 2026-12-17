@@ -11,6 +11,44 @@
 #include <stdio.h>
 #include <string.h>
 
+/* PowerTelemetryData carries measured input and signed net battery power.
+ * AdapterDetails describes a limit. It cannot substitute for an IBUS sample. */
+typedef struct {
+    bool batteryKnown, contractKnown;
+    uint32_t contractMv, contractMa;
+    uint64_t inputMw, loadMw;
+    int64_t batteryMw;
+} StatusPowerTelemetry;
+
+typedef enum {
+    StatusPowerUnknown, StatusPowerInput, StatusPowerNet, StatusPowerLoad
+} StatusPowerSource;
+
+typedef struct {
+    StatusPowerSource source;
+    double watts;
+    bool showContract, showLoad;
+} StatusPowerDisplay;
+
+static inline StatusPowerDisplay status_power_display(bool online, StatusPowerTelemetry p) {
+    StatusPowerDisplay d = {StatusPowerUnknown, 0, false, false};
+    /* The mapper publishes zero input without IBUS. While plugged in, the
+     * remaining discharge alone cannot tell us the total system load. */
+    d.showLoad = p.loadMw > 0 && (!online || p.inputMw > 0);
+    d.showContract = online && !p.inputMw && p.contractKnown && p.contractMv && p.contractMa;
+    if (online && p.inputMw) {
+        d.source = StatusPowerInput;
+        d.watts = (double)p.inputMw / 1000.0;
+    } else if (!online && d.showLoad) {
+        d.source = StatusPowerLoad;
+        d.watts = (double)p.loadMw / 1000.0;
+    } else if (p.batteryKnown) {
+        d.source = StatusPowerNet;
+        d.watts = (double)p.batteryMw / 1000.0;
+    }
+    return d;
+}
+
 enum { kErhaiSparklineCap = 28 };
 
 typedef struct {

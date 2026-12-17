@@ -58,6 +58,8 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
         p.designMah >= kMinFullMah && p.designMah <= 20000 && p.rawMah >= 0 &&
         p.rawMah <= p.fullMah + p.fullMah / 20 && p.voltageMv >= 2500 && p.voltageMv <= 5000;
     p.online = view.modelKnown ? view.online : v[PbmUsbOnline] != 0;
+    // A discharging BQ pack alone cannot distinguish a weak source from unplug.
+    p.sourceKnown = p.online || view.modelKnown || (sm8750_contract_status_fresh(&c, now) && !c.connected);
     p.amperageMa = int(-int64_t(v[PbmCurrent]) / 1000);
     p.full = p.online && (view.supervised ? view.full : v[PbmStatus] == 4 || p.percent >= 100);
     p.charging = p.online && !p.full && view.enabled && (view.holding ||
@@ -97,7 +99,8 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
     }
     p.batteryPowerMw = divRoundSigned(int64_t(p.voltageMv) * int64_t(p.amperageMa), 1000);
     const int64_t loadMw = int64_t(p.systemPowerInMw) - p.batteryPowerMw;
-    p.systemLoadMw = loadMw > 0 ? uint64_t(loadMw) : 0;
+    if (loadMw > 0 && (p.systemPowerInMw || (p.sourceKnown && !p.online)))
+        p.systemLoadMw = uint64_t(loadMw);
     return p;
 }
 }

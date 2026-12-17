@@ -40,7 +40,10 @@
 "panel.power.external" = "Plugged In · %d%%";
 "panel.power.battery" = "On Battery · %d%%";
 "panel.power.unavailable" = "Power Unavailable";
-"panel.power.fastTag" = "Fast";
+"bar.power.net" = "Batt %+.1f W";
+"panel.power.unknown" = "Power source unknown";
+"panel.power.noInput" = "Input —";
+"panel.power.kv.contract" = "Contract";
 "panel.power.usbTag" = "USB";
 "panel.power.drawBadge" = "Draw %@";
 "panel.power.externalSub" = "External Power";
@@ -50,7 +53,7 @@
 "panel.power.kv.cell" = "Cell";
 "panel.power.kv.battSys" = "Batt / Sys";
 "panel.power.kv.thermal" = "Thermal";
-"panel.power.val.battSys" = "Batt %@%.1f W · Sys %.1f W";
+"panel.power.val.battSys" = "Batt %@ · Est. sys %@";
 "panel.power.val.therm" = "CPU %.0f°C · Cap %u%% · %@";
 
 "panel.hw.title" = "Hardware & System";
@@ -96,7 +99,7 @@
 "cust.bar.cpu" = "CPU Usage";
 "cust.bar.memory" = "Memory Usage";
 "cust.bar.network" = "Live Network";
-"cust.bar.power" = "Charging Power";
+"cust.bar.power" = "Input or Net Battery Power";
 "cust.bar.powerBattery" = "Battery Draw";
 "cust.bar.netStyle" = "Net Layout";
 "cust.bar.netSingle" = "Single Icon";

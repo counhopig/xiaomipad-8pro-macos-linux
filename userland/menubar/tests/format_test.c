@@ -298,7 +298,52 @@ static void test_bar_layer_commit_plan(void) {
     assert(st.width == 210.0);
 }
 
+static void test_power_sources(void) {
+    // Adapter metadata without an input current. A missing battery sample also differs from zero.
+    StatusPowerTelemetry p = {.contractMv = 9000, .contractMa = 3000};
+    StatusPowerDisplay d = status_power_display(true, p);
+    assert(d.source == StatusPowerUnknown && !d.showContract && !d.showLoad);
+    p.contractKnown = true;
+    d = status_power_display(true, p);
+    assert(d.source == StatusPowerUnknown && d.showContract && !d.showLoad);
+    p.contractMa = 0;
+    assert(!status_power_display(true, p).showContract);
+    p.contractMa = 3000;
+    p.batteryKnown = true;
+    d = status_power_display(true, p);
+    assert(d.source == StatusPowerNet && d.watts == 0.0);
+    p.batteryMw = 3000;
+    d = status_power_display(true, p);
+    assert(d.source == StatusPowerNet && d.watts == 3.0 && !d.showLoad);
+
+    // Inject a spurious load equal to the discharge. Without IBUS it cannot describe total draw.
+    p.batteryMw = -3000;
+    p.loadMw = 3000;
+    d = status_power_display(true, p);
+    assert(d.source == StatusPowerNet && d.watts == -3.0 && !d.showLoad);
+    d = status_power_display(false, p);
+    assert(d.source == StatusPowerLoad && d.watts == 3.0 && d.showLoad && !d.showContract);
+
+    // Actual input can be 3 W too, or 20 W while the battery reports a net loss.
+    p.inputMw = 3000;
+    p.loadMw = 6000;
+    d = status_power_display(true, p);
+    assert(d.source == StatusPowerInput && d.watts == 3.0 && d.showLoad && !d.showContract);
+    p.inputMw = 20000;
+    p.batteryMw = -2000;
+    p.loadMw = 22000;
+    d = status_power_display(true, p);
+    assert(d.source == StatusPowerInput && d.watts == 20.0 && d.showLoad && !d.showContract);
+    p.loadMw = 0;
+    assert(!status_power_display(true, p).showLoad);
+    d = status_power_display(false, p);
+    assert(d.source == StatusPowerNet && d.watts == -2.0 && !d.showContract);
+    p.batteryMw = INT64_MIN;
+    assert(status_power_display(false, p).watts < 0.0);
+}
+
 int main(void) {
+    test_power_sources();
     test_net_rate_computation();
     test_net_rate_formatting();
     test_refresh_interval_clamping();
