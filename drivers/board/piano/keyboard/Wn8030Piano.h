@@ -467,14 +467,24 @@ class Keys {
 constexpr uint32_t kMtCoverLocationId = 0x504b4d00;                              // 'PKM' (the touchscreen's MT is 'PTM')
 constexpr uint32_t kMtCoverSurfaceWidth = 9400, kMtCoverSurfaceHeight = 4200;    // 0.01 mm
 constexpr unsigned kCoverMtFrames = 4;   // a claimed tap's pulse and lift, then gone and empty
-constexpr unsigned kMtFrameFingers = 2 * kFingers;   // a transition frame: kFingers lifts + kFingers starts
-                                                     // (MtHid.h's mtFrame takes up to 10 fingers a frame)
+// kFingers is the slot count of one 0x19 report. A hybrid scan may contain lifts and palms as well as tips.
+constexpr unsigned kScanRecords = 8, kMtContacts = 5;
+constexpr unsigned kMtFrameFingers = 2 * kMtContacts;
+static_assert(kMtFrameFingers <= wn8030::kMtMaxFingers);   // a full turnover: lifts before starts
 
 struct CoverMtFrame {
   wn8030::MtFinger f[kMtFrameFingers] = {};
   unsigned n = 0;
   uint8_t button = 0;   // the header's left-press bit (mtFrame carries bit 0 only)
   uint32_t dtMs = 0;    // after the frame that triggered it (the end sequence's later frames)
+
+  unsigned activeTips() const
+  {
+    unsigned active = 0;
+    for (unsigned i = 0; i < n; ++i)
+      if (f[i].state == wn8030::kMtStateStart || f[i].state == wn8030::kMtStateTouching) ++active;
+    return active;
+  }
 };
 struct CoverMtOut {
   bool claimed = false;   // the frame is the multitouch path's: the plain pointer engine emits nothing
@@ -527,7 +537,7 @@ class CoverMt {
       o->claimed = true;
       return;
     case Mode::multi: {
-      wn8030::MtFinger before[kFingers];
+      wn8030::MtFinger before[kMtContacts];
       const unsigned beforeN = count_;
       for (unsigned i = 0; i < count_; ++i) before[i] = tracked_[i];
       refresh(ids, xs, ys, fingers);
@@ -652,7 +662,7 @@ class CoverMt {
   // first finger type not in use, as TouchMt assigns).
   void refresh(const uint8_t *ids, const int32_t *xs, const int32_t *ys, unsigned fingers)
   {
-    bool missing[kFingers] = {};
+    bool missing[kMtContacts] = {};
     liftedN_ = 0;
     for (unsigned i = 0; i < count_; ++i) {
       bool present = false;
@@ -660,10 +670,10 @@ class CoverMt {
       if (!present) lifted_[liftedN_++] = tracked_[i];
       missing[i] = !present;
     }
-    wn8030::MtFinger next[kFingers];
-    uint8_t nextIds[kFingers] = {};
+    wn8030::MtFinger next[kMtContacts];
+    uint8_t nextIds[kMtContacts] = {};
     unsigned nn = 0;
-    for (unsigned j = 0; j < fingers && nn < kFingers; ++j) {
+    for (unsigned j = 0; j < fingers && nn < kMtContacts; ++j) {
       int at = -1;
       for (unsigned i = 0; i < count_; ++i)
         if (!missing[i] && trackedIds_[i] == ids[j]) { at = int(i); break; }
@@ -710,7 +720,7 @@ class CoverMt {
     return f;
   }
   // One frame: the tracked ones missing from this frame's list lifted first, then the tracked ones (start or touching).
-  // Every record fits: kFingers lifts + kFingers starts is what kMtFrameFingers reserves, so a replaced finger's
+  // Every record fits: kMtContacts lifts + kMtContacts starts is what kMtFrameFingers reserves, so a replaced finger's
   // start is never dropped off its first frame (it would surface as touching without a start).
   void emit(CoverMtOut *o, bool press)
   {
@@ -727,8 +737,8 @@ class CoverMt {
   }
 
   Mode mode_ = Mode::idle;
-  uint8_t trackedIds_[kFingers] = {};
-  wn8030::MtFinger tracked_[kFingers] = {}, pending_[kFingers] = {}, lifted_[kFingers] = {};
+  uint8_t trackedIds_[kMtContacts] = {};
+  wn8030::MtFinger tracked_[kMtContacts] = {}, pending_[kMtContacts] = {}, lifted_[kMtContacts] = {};
   unsigned count_ = 0, pendingN_ = 0, liftedN_ = 0;
   unsigned gestures_ = 0, framesSent_ = 0;
 };
@@ -739,8 +749,8 @@ class CoverMt {
 // report ID): {buttons (bit 0 left, 1 right, 2 middle), X LE16, Y LE16, wheel, AC pan}. macOS then accelerates it as a mouse of the
 // declared resolution (HIDPointerResolution) and scrolls by the declared scroll resolution. Design from UniXNU-sheng Wn8030.c
 // wn8030_pointer_report (one finger moves, two scroll, no jump when fingers change, palms lifted), for piano's 8-byte fingers, with:
-//   - contacts: the first `contact count` (byte 26) of the three slots, as Linux's hid-multitouch reads this Windows-8 digitizer (a
-//     contact not reported is lifted); a count of 0 right after one over three is that frame's continuation and changes nothing;
+//   - contacts: the first `contact count` (byte 26) records, as Linux's hid-multitouch reads this Windows-8 digitizer (a
+//     contact not reported is lifted); MT joins zero-count continuations, the plain route uses the primary packet only;
 //     until the touchpad has sent a non-zero count the tip flags alone decide. A touching contact without confidence is a palm.
 //   - scale: Y counts are scaled by 2/3 into X counts (the touchpad's HID descriptor: X 0..3199 over 94 mm, Y 0..2135 over 42 mm),
 //     so a millimetre is the same on both axes; X counts per pointer count `divide` (1: 865 counts per inch of finger travel).
@@ -845,26 +855,71 @@ class Pointer {
     CoverMtOut mo;
     const bool claimedBefore = mt_.active();   // the claim as the previous frame left it (a finishing touch's verdict)
     bool claimedTap = false;                   // the tap of a claimed touch: the MT header pulses it, the plain device is silent
-    const uint8_t count = tp[26];
-    if (!count && continuation_) {
+    const bool native = cfg_.mt && mt && session && ((!fingers_ && !claimedBefore) || mtSession_ == session);
+    const unsigned count = tp[26];
+    // A new primary may replace a lost continuation. It cannot restore a lost receiver.
+    const bool streamEnded = scan_.total && (scan_.lost || !mt || session != scan_.session);
+    const uint8_t *records = tp + 2;
+    uint8_t switchBits = tp[1];
+    unsigned slots = count ? (count < kFingers ? count : kFingers) : (countSeen_ ? 0 : kFingers);
+    if (count) {
+      if (scan_.total) tapDisqualified_ = true;   // a new primary supersedes an incomplete scan
+      scan_.total = 0;
+      countSeen_ = true;
+      // A cancelled claim still needs every slot to tell when its last finger lifts.
+      const bool assemble = native || claimedBefore || streamEnded;
+      continuation_ = count > kFingers && !assemble;
+      if (count > kFingers && assemble) {
+        mo.claimed = claimedBefore;
+        if (mt) *mt = mo;
+        if (count > kScanRecords) { tapDisqualified_ = true; return 0; }
+        scan_.session = session;
+        scan_.lost = !native || streamEnded;
+        scan_.buttons = switchBits;
+        scan_.total = count;
+        scan_.received = 0;
+        scan_.append(records);
+        return 0;
+      }
+    } else if (scan_.total) {
+      ++continuations_;
+      scan_.lost = streamEnded;
+      // There is no scan serial. A missing continuation followed by all-up must not resurrect the primary.
+      bool empty = !switchBits;
+      for (unsigned i = 0; i < 8 * kFingers; ++i) empty = empty && !records[i];
+      // While draining a cancelled gesture, an empty last slot cannot release tips in the primary.
+      if (empty && !streamEnded) {
+        tapDisqualified_ = true;
+        switchBits = 0;
+      } else {
+        scan_.append(records);
+        if (scan_.received < scan_.total) {
+          mo.claimed = claimedBefore;
+          if (mt) *mt = mo;
+          return 0;
+        }
+        records = scan_.records;
+        slots = scan_.total;
+        switchBits = scan_.buttons;
+      }
+      scan_.total = 0;
+    } else if (continuation_) {
       continuation_ = false;
       ++continuations_;
+      if (mt) *mt = mo;
       return 0;
     }
-    continuation_ = count > kFingers;
-    if (count) countSeen_ = true;
-    const unsigned slots = count ? (count < kFingers ? count : kFingers) : (countSeen_ ? 0 : kFingers);
     // The touching contacts (lifted ones and palms out), in desktop orientation (invertX / invertY first).
     unsigned seen = 0;
-    uint8_t ids[kFingers] = {};
-    int32_t xs[kFingers] = {}, ys[kFingers] = {};
+    uint8_t ids[kMtContacts] = {};
+    int32_t xs[kMtContacts] = {}, ys[kMtContacts] = {};
     bool palmFollowed = false;
     unsigned lifted = 0;
     for (unsigned f = 0; f < slots; ++f) {
-      const uint8_t *p = tp + 2 + 8 * f;
+      const uint8_t *p = records + 8 * f;
       if ((p[0] & 1) == 0) {
         // With no count, an empty slot is padding, even when its ID matches.
-        if (count || (p[0] & 4))
+        if (count || slots > kFingers || (p[0] & 4))
           for (unsigned i = 0; i < fingers_; ++i)
             if (contacts_[i].id == p[1]) lifted |= 1u << i;
         continue;
@@ -873,23 +928,27 @@ class Pointer {
         for (unsigned i = 0; i < fingers_; ++i) palmFollowed = palmFollowed || contacts_[i].id == p[1];
         continue;
       }
+      if (seen == kMtContacts) continue;
+      bool duplicate = false;
+      for (unsigned i = 0; i < seen; ++i) duplicate = duplicate || ids[i] == p[1];
+      if (duplicate) continue;
       ids[seen] = p[1];
       xs[seen] = cfg_.invertX ? int32_t(kTouchXMax) - int32_t(le16(p + 4)) : int32_t(le16(p + 4));
       ys[seen] = cfg_.invertY ? int32_t(kTouchYMax) - int32_t(le16(p + 6)) : int32_t(le16(p + 6));
       ++seen;
     }
-    // Classify the pair before filtering either contact. A stroke can enter the thumb strip mid-scroll.
-    const bool together = cfg_.restingThumb && verticalPair(ids, ys, seen, tp[1] & 3);
+    // Classify coordinated motion before filtering. A stroke can enter the thumb strip mid-gesture.
+    const unsigned moving = cfg_.restingThumb ? movingTips(ids, xs, ys, seen, switchBits & 3, native) : 0;
     bool above = false;
     for (unsigned f = 0; f < seen; ++f) above = above || ys[f] < kRestY;
-    uint8_t resting[kFingers];
-    Contact next[kFingers];
+    uint8_t resting[kMtContacts];
+    Contact next[kMtContacts];
     unsigned fingers = 0, restCount = 0, continued = 0;
     bool restoredThumb = false;
-    int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {}, mtx[kFingers] = {}, mty[kFingers] = {};
+    int32_t x = 0, y = 0, fx[2] = {}, fy[2] = {}, mtx[kMtContacts] = {}, mty[kMtContacts] = {};
     for (unsigned f = 0; f < seen; ++f) {
       const uint8_t id = ids[f];
-      if (cfg_.restingThumb && !together && above && ys[f] >= kRestY) {
+      if (cfg_.restingThumb && !(moving & (1u << f)) && above && ys[f] >= kRestY) {
         resting[restCount++] = id;
         continue;
       }
@@ -906,7 +965,7 @@ class Pointer {
       }
       for (unsigned i = 0; i < restCount_; ++i) restoredThumb = restoredThumb || restingIds_[i] == id;
       if (fingers < 2) { fx[fingers] = xs[f]; fy[fingers] = ys[f]; }
-      if (fingers < kFingers) { mtx[fingers] = xs[f]; mty[fingers] = ys[f]; }   // the MT path's copy (CoverMt::update)
+      mtx[fingers] = xs[f]; mty[fingers] = ys[f];   // the MT path's copy (CoverMt::update)
       x += xs[f];
       y += ys[f];
       ++fingers;
@@ -917,7 +976,7 @@ class Pointer {
     // A new set starts its own gesture. An explicit lift can also finish the outgoing tap.
     if (fingers && !continued) {
       if (touching_ && !palmFollowed && lifted == (1u << fingers_) - 1) {
-        tapButton = finishTouch(ms, tp[1] & 3);
+        tapButton = finishTouch(ms, switchBits & 3);
         if (tapButton && claimedBefore) claimedTap = true;   // the outgoing touch was claimed: the MT header pulses its tap
       }
       touching_ = true;
@@ -934,7 +993,7 @@ class Pointer {
       g_.y0 = y;
       g_.pressButton = pressing_ ? pressButton_ : 0;
       g_.typing = ignored_;
-    } else if (palmFollowed || replaced || (together && restoredThumb)) {
+    } else if (palmFollowed || replaced || (moving && restoredThumb)) {
       tapDisqualified_ = true;
     }
     // The multitouch route (piano-keyboard-mt=1) at the counted-contact stage: palms, the resting thumb and a
@@ -942,12 +1001,12 @@ class Pointer {
     // fingers, through the end sequence) silences the plain engine below: the wheel, the Control+arrow swipes and the
     // buttons included - the frames carry the left-press bit, and the plugin scrolls, swipes and secondary-clicks.
     // Choose a route on the first contact. A late probe cannot steal a wheel gesture.
-    if (!fingers_ && fingers) mtSession_ = cfg_.mt && mt ? session : 0;
-    if (!mt || session != mtSession_) mtSession_ = 0;
+    if (!claimedBefore && !fingers_ && fingers) mtSession_ = cfg_.mt && mt ? session : 0;
+    if (!mt || session != mtSession_ || streamEnded) mtSession_ = 0;
     if (mtSession_) {
-      mt_.update(ids, mtx, mty, fingers, (tp[1] & 1) != 0, ignored_, &mo);
-    } else if (claimedBefore) {
-      // Host stopped the stream. Release once and suppress the remaining fingers until lift.
+      mt_.update(ids, mtx, mty, fingers, (switchBits & 1) != 0, ignored_, &mo);
+    } else if (claimedBefore || streamEnded) {
+      // A full scan can contain only lifts. Suppress only fingers still down, releasing any plain button below.
       mt_.cancel(fingers != 0, &mo);
       tapButton = 0;
       tapDisqualified_ = true;
@@ -957,10 +1016,10 @@ class Pointer {
     if (fingers) { g_.x1 = x; g_.y1 = y; }
     if (fingers > most_) most_ = uint8_t(fingers);
     if (restCount && touching_) g_.rested = true;
-    if (tp[1] & 3) pressed_ = true;
+    if (switchBits & 3) pressed_ = true;
     // The press (button 1): which button it is is decided when it starts; motion settles after each change. Two fingers far
     // apart (millimetres: 34 X counts, 51 Y counts each) are one finger pressing and one resting.
-    const bool press = tp[1] & 1;
+    const bool press = switchBits & 1;
     if (press && !pressing_) {
       const int32_t dx = fx[1] - fx[0], dy = (fy[1] - fy[0]) * kYNum / kYDen;
       const int64_t far = int64_t(cfg_.secondaryMm) * 34;
@@ -968,11 +1027,11 @@ class Pointer {
       pressButton_ = fingers >= 2 && !apart ? 2 : 1;
       if (touching_) g_.pressButton = pressButton_;
     }
-    if (press != pressing_ || bool(tp[1] & 2) != second_) settleUntil_ = ms + cfg_.pressSettleMs;
+    if (press != pressing_ || bool(switchBits & 2) != second_) settleUntil_ = ms + cfg_.pressSettleMs;
     pressing_ = press;
-    second_ = tp[1] & 2;
+    second_ = switchBits & 2;
     uint8_t buttons = press ? pressButton_ : 0;
-    if (tp[1] & 2) buttons |= 2;
+    if (switchBits & 2) buttons |= 2;
     const bool threeSwipe = fingers >= 3;
     // Rebase when membership changes. Slot reordering alone preserves motion.
     if (fingers != fingers_ || replaced) {
@@ -1099,27 +1158,48 @@ class Pointer {
   uint32_t swipes() const { return swipes_; }
 
  private:
-  // A stationary thumb and a moving finger may both have confidence. Require both IDs to move in
-  // the same vertical direction in one report, then keep that pair together through pauses and reversals.
-  bool verticalPair(const uint8_t *ids, const int32_t *ys, unsigned n, bool pressed)
+  struct SplitScan {
+    uint32_t session = 0;
+    unsigned received = 0, total = 0;
+    bool lost = false;
+    uint8_t buttons = 0, records[8 * kScanRecords] = {};
+    void append(const uint8_t *p)
+    {
+      for (unsigned i = 0; i < kFingers && received < total; ++i, ++received)
+        for (unsigned j = 0; j < 8; ++j) records[8 * received + j] = p[8 * i + j];
+    }
+  } scan_;
+
+  // Two tips must move vertically together as before. For native swipes a low tip must move along the
+  // same axis as another tip. Only matching IDs can establish that evidence, even if the slot order changes.
+  unsigned movingTips(const uint8_t *ids, const int32_t *xs, const int32_t *ys, unsigned n, bool pressed, bool native)
   {
-    if (n != 2) {
-      havePair_ = movingPair_ = false;
-      return false;
+    if (n < 2 || (n > 2 && !native)) {
+      previousN_ = 0;
+      return 0;
     }
-    const unsigned first = ids[0] == pairIds_[0] ? 0 : 1;
-    if (!havePair_ || ids[0] != pairIds_[first] || ids[1] != pairIds_[1 - first]) {
-      movingPair_ = false;
-    } else if (!pressed && !movingPair_) {
-      const int32_t a = ys[0] - pairY_[first], b = ys[1] - pairY_[1 - first];
-      movingPair_ = (a > 0 && b > 0) || (a < 0 && b < 0);
+    unsigned matched = 0, moving = 0;
+    unsigned direction[4] = {};
+    for (unsigned i = 0; i < n; ++i) {
+      const unsigned bit = 1u << i;
+      for (unsigned j = 0; j < previousN_; ++j) {
+        const Tip &p = previous_[j];
+        if (ids[i] != p.id) continue;
+        ++matched;
+        if (p.moving) moving |= bit;
+        if (ys[i] != p.y) direction[ys[i] > p.y] |= bit;
+        if (n > 2 && xs[i] != p.x) direction[2 + (xs[i] > p.x)] |= bit;
+        break;
+      }
     }
-    havePair_ = true;
-    for (unsigned i = 0; i < 2; ++i) {
-      pairIds_[i] = ids[i];
-      pairY_[i] = ys[i];
-    }
-    return movingPair_;
+    // Pauses and reversals keep the decision only within the same group. A new pair starts fresh.
+    if (matched != n || n != previousN_) moving = 0;
+    if (!pressed && (n > 2 || previousN_ == 2))
+      for (unsigned mask : direction)
+        if (mask & (mask - 1)) moving |= mask;
+    for (unsigned i = 0; i < n; ++i) previous_[i] = {ids[i], xs[i], ys[i], bool(moving & (1u << i))};
+    previousN_ = n;
+    return moving;
   }
 
   static uint32_t scaledDistance(int32_t dx, int32_t dy)
@@ -1131,7 +1211,7 @@ class Pointer {
     const uint64_t duration = ms - downMs_;
     const uint32_t travel = maxFingerTravel_ > centroidTravel_ ? maxFingerTravel_ : centroidTravel_;
     g_.travel = (uint64_t(travel) + kYDen / 2) / kYDen;
-    bool tapped = cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ && !g_.scrolls &&
+    bool tapped = most_ <= 3 && cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ && !g_.scrolls &&
                   duration <= cfg_.tapMs && g_.travel <= cfg_.tapTravel;
     if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
       tapped = false;
@@ -1199,11 +1279,11 @@ class Pointer {
     int32_t x, y;
     uint32_t travel;   // cumulative distance in 1/kYDen X counts
   };
-  Contact contacts_[kFingers] = {};
-  uint8_t pairIds_[2] = {};
-  int32_t pairY_[2] = {};
-  bool havePair_ = false, movingPair_ = false;
-  uint8_t restingIds_[kFingers] = {}, restCount_ = 0;
+  Contact contacts_[kMtContacts] = {};
+  struct Tip { uint8_t id; int32_t x, y; bool moving; };
+  Tip previous_[kMtContacts] = {};
+  unsigned previousN_ = 0;
+  uint8_t restingIds_[kMtContacts] = {}, restCount_ = 0;
   uint8_t fingers_ = 0, buttons_ = 0, most_ = 0, pressButton_ = 1, lock_ = 0;
   bool touching_ = false, pressed_ = false, pressing_ = false, second_ = false, continuation_ = false, countSeen_ = false;
   bool gestureDone_ = false, ignored_ = false, typed_ = false, swipeDone_ = false, tapDisqualified_ = false;

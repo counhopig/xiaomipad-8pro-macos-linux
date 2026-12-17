@@ -670,7 +670,7 @@ class PianoKeyboard : public IOService {
   PianoKeyboardHID *fHid[2] = {nullptr, nullptr};
   PianoKeyboardMT *fMtHid = nullptr;   // the multitouch device (piano-keyboard-mt=1)
   uint64_t fMtEpochMs = 0, fMtLastMs = 0;   // the frames' timestamp epoch (publish) and the last stamp sent
-  uint32_t fMtSent = 0, fMtErrors = 0;
+  uint32_t fMtSent = 0, fMtErrors = 0, fMtThree = 0, fMtFourPlus = 0;
   int fMtSample = -1;   // host negotiation at the last touch on this link, unknown until the first report
   IONotifier *fPublished = nullptr;
   BitI2c fBus;
@@ -1431,6 +1431,11 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
   ++fMtSent;
   if (rc != kIOReturnSuccess && (++fMtErrors <= 5 || fMtErrors % 1000 == 0))
     note("mt: handleReport %#x (%u failures)", rc, fMtErrors);
+  if (rc == kIOReturnSuccess && frame.n >= 3) {
+    const unsigned tips = frame.activeTips();
+    if (tips == 3) ++fMtThree;
+    if (tips >= 4) ++fMtFourPlus;
+  }
   // The empty tail closes the sequence. Count attempts, including any failed final report.
   if (!frame.n) {
     setProperty("piano-keyboard-mt-attempts", uint64_t(fMtSent), 32);
@@ -2135,6 +2140,9 @@ void PianoKeyboard::describe(uint64_t seconds)
        seconds, fKeys, fKeyFilter.rollovers(), fConsumer, fTouch, fPointer.gestures(), fPointer.taps(),
        fPointer.vetoes(), fPointer.swipes(), fSwipesSent, fMouse, fVendor, fAccel, fAuth, fAcks, fAttaches, fCommands, fCommandErrors,
        fSent, fSendErrors, unsigned(__atomic_load_n(&fLedRequests, __ATOMIC_ACQUIRE)));
+  if (fMtSent)
+    note("mt: %u continuations, %u frames with 3 tips, %u with 4+, %u attempts, %u errors",
+         fPointer.continuations(), fMtThree, fMtFourPlus, fMtSent, fMtErrors);
   if (fHallEdge)
     note("hall: gpio80 edge-latched polls %u (both edges, GPIO_ACTIVE_LOW; %u accepted level changes)", fHallEdges, fHallChanges);
   if (fGate.enabled() || fCover.enabled() || fSleeps)

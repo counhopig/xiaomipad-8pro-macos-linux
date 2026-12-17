@@ -25,7 +25,7 @@ static void expectEndSequence(const CoverMtOut &o, unsigned expectFrames, unsign
     for (unsigned i = 0; i < pulse.n; ++i) CHECK(finger(pulse, i).state == wn8030::kMtStateTouching);
   }
   const CoverMtFrame &lift = o.frames[liftIndex];
-  CHECK(lift.dtMs == 0 && lift.button == 0 && lift.n >= 1);   // the pulse releases on the lift frame
+  CHECK(lift.dtMs == 0 && lift.button == 0 && lift.n >= 1 && !lift.activeTips());   // the pulse releases on the lift frame
   for (unsigned i = 0; i < lift.n; ++i) {
     CHECK(finger(lift, i).state == wn8030::kMtStateLift);
     CHECK(finger(lift, i).major == 0 && finger(lift, i).pressure == 0);
@@ -811,8 +811,238 @@ static void testMtStationaryThumb()
   }
 }
 
+static void testMtSwipeAtEdge()
+{
+  for (int dx : {-60, 0, 60}) {
+    for (int dy : {-40, 0, 40}) {
+      if ((dx == 0) == (dy == 0)) continue;
+      CoverFixture c({.mt = true});
+      CHECK(c.i2cRead(packet({coverState(0x23)}), 0));
+      for (int i = 0; i < 3; ++i) {
+        const Finger a{1, uint16_t(800 + i * dx), uint16_t(900 + i * dy)};
+        const Finger b{2, uint16_t(1300 + i * dx), uint16_t(960 + i * dy)};
+        const Finger low{3, uint16_t(1800 + i * dx), uint16_t(1850 + i * dy)};
+        CHECK(c.i2cRead(packet({i & 1 ? contacts(0, 3, {low, b, a}) : contacts(0, 3, {a, b, low})}), 100 + i * 8));
+        const auto &o = c.mt.back();
+        CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == (i ? 3u : 2u));
+      }
+      CHECK(c.i2cRead(packet({kLift}), 140));
+      expectEndSequence(c.mt.back(), 3, 0);
+      CHECK(c.keys.empty() && c.pointer.empty());
+    }
+  }
+}
+
+static void testMtFourthContact()
+{
+  CoverFixture c({.mt = true});
+  CHECK(c.i2cRead(packet({coverState(0x23)}), 0));
+  const auto head = contacts(0, 4, {{1, 500, 800}, {2, 1000, 800}, {3, 1500, 800}});
+  const auto tail = contacts(0, 0, {{4, 2000, 800}});
+  CHECK(c.i2cRead(packet({head, tail}), 100));
+  CHECK(c.mt.size() == 2 && !c.mt[0].frameCount);
+  const auto &o = c.mt.back();
+  CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 4);
+  CHECK(o.frames[0].activeTips() == 4 && finger(o.frames[0], 3).x == mtCoverX(2000));
+  CHECK(c.i2cRead(packet({kLift}), 110));
+  expectEndSequence(c.mt.back(), 3, 0);
+  CHECK(c.keys.empty() && c.pointer.empty() && !c.gestures.back().tap);
+}
+
+static void testMtGroupTransitions()
+{
+  for (bool press : {false, true}) {
+    CoverFixture cover({.mt = true});
+    CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
+    const auto three = contacts(0, 3, {{2, 800, 900}, {3, 1100, 970}, {4, 1300, 1850}});
+    CHECK(cover.i2cRead(packet({three}), 100));
+    CHECK(cover.i2cRead(packet({contacts(press, 3, {{2, 850, 900}, {3, 1150, 970}, {4, uint16_t(press ? 1350 : 1300), 1850}})}), 110));
+    CHECK(cover.mt.back().frames[0].n == 2);  // a stationary thumb or press cannot start a swipe
+  }
+
+  CoverFixture c({.mt = true});
+  CHECK(c.i2cRead(packet({coverState(0x23)}), 0));
+  CHECK(c.i2cRead(packet({contacts(0, 2, {{1, 1000, kRestY - 1}, {2, 1600, kRestY - 1}})}), 100));
+  const auto joined = contacts(0, 3, {{3, 700, 900}, {2, 1600, kRestY}, {1, 1000, kRestY}});
+  CHECK(c.i2cRead(packet({joined, joined}), 110));
+  for (unsigned i : {1u, 2u}) {
+    CHECK(c.mt[i].claimed && c.mt[i].frameCount == 1 && c.mt[i].frames[0].n == 3);
+    CHECK(finger(c.mt[i].frames[0], 1).state == wn8030::kMtStateTouching);
+  }
+  CHECK(c.i2cRead(packet({kLift}), 350));
+  expectEndSequence(c.mt.back(), 3, 0);
+  CHECK(c.pointer.empty() && c.keys.empty());
+}
+
+// Feed the driver directly. The I2C fixture intentionally rejects reports declaring over five records.
+static void testMtHybridPackets()
+{
+  Pointer p({.gestures = true, .mt = true});
+  uint8_t out[2][kPointerBytes];
+  CoverMtOut o;
+  uint64_t time = 1000;
+  auto touch = [&](const TouchReport &r, uint32_t session = 1) {
+    CHECK(!p.touch(r.data(), ++time, out, &o, session));
+    CHECK(p.takeSwipe() == Swipe::none);
+  };
+  auto head = contacts(0, 4, {{1, 500, 800}, {2, 1000, 800}, {3, 1500, 800}});
+  const auto tail = contacts(0, 0, {{4, 2000, 800}});
+  const auto two = contacts(0, 2, {{1, 500, 800}, {2, 1000, 800}});
+  touch(head);
+  touch(kLift);   // missing tail followed by all-up
+  CHECK(!o.frameCount);
+  touch(two);
+  touch(head);
+  CHECK(!o.frameCount);
+  touch(kLift);
+  expectEndSequence(o, 3, 0);
+  const auto lifts = contacts(0, 4, {{1, 500, 800, 4}, {2, 1000, 800, 4}, {3, 1500, 800, 4}});
+  const auto lastLift = contacts(0, 0, {{4, 2000, 800, 4}});
+  for (uint32_t next : {0u, 3u}) {
+    // Even an empty last slot during handover must not rearm tips still down in the primary.
+    for (bool blank : {false, true}) {
+      for (unsigned prior : {0u, 2u, 4u}) {
+        p.reset();
+        if (prior == 2) touch(two);
+        if (prior == 4) { touch(head); touch(tail); }
+        touch(head, prior == 4 ? next : 1);   // switch before the primary or before its continuation
+        touch(blank ? kLift : tail, next);
+        if (prior) expectEndSequence(o, 3, 0);
+        else CHECK(!o.frameCount);
+        touch(two, 3);
+        CHECK(o.claimed && !o.frameCount);
+        touch(contacts(0, 1, {{1, 510, 800}}), 3);
+        CHECK(o.claimed && !o.frameCount);
+        touch(kLift, 3);
+        CHECK(!o.frameCount && !p.taps());
+        touch(two, 3);
+        CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
+        touch(kLift, 0);
+        expectEndSequence(o, 3, 0);
+      }
+    }
+    // Either a single or a split primary can replace a missing tail at handover.
+    for (bool split : {false, true}) {
+      p.reset();
+      touch(head);
+      if (split) touch(head, next);
+      touch(split ? tail : two, next);
+      CHECK(o.claimed && !o.frameCount);
+      touch(kLift, next);
+      CHECK(!o.frameCount && !p.taps());
+      touch(two, 3);
+      CHECK(o.claimed && o.frameCount == 1);
+      touch(kLift, 0);
+    }
+    // A receiver change before the primary must not turn the fourth tip into a fresh click.
+    p.reset();
+    touch(head);
+    touch(tail);
+    touch(lifts, next);
+    CHECK(o.claimed && !o.frameCount);
+    touch(tail, next);
+    expectEndSequence(o, 3, 0);
+    touch(lifts, next);  // still held, even while draining an already cancelled gesture
+    touch(tail, next);
+    CHECK(o.claimed && !o.frameCount);
+    touch(contacts(0, 1, {{4, 2000, 800}}), next);
+    CHECK(o.claimed && !o.frameCount);
+    touch(kLift, next);
+    CHECK(!o.frameCount && !p.taps());
+    touch(two, 3);
+    CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
+    touch(kLift, 0);
+    p.reset();
+    touch(head);
+    touch(tail);
+    touch(lifts);
+    touch(lastLift, next);
+    expectEndSequence(o, 3, 0);
+    touch(two, 3);   // four explicit lifts are an all-up report
+    CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
+    touch(kLift, 0);
+    p.reset();
+    const auto button = contacts(1, 1, {{1, 500, 800}});
+    CHECK(p.touch(button.data(), ++time, out, &o, 1) == 1 && out[0][0] == 1);
+    touch(lifts);
+    CHECK(p.touch(lastLift.data(), ++time, out, &o, next) == 1 && !out[0][0]);
+    touch(kLift, 3);
+    CHECK(!o.frameCount && !p.taps());
+  }
+  touch(head);
+  touch(two);   // a new primary supersedes an incomplete one
+  CHECK(o.frames[0].n == 2);
+  touch(head);
+  touch(contacts(0, 0, {{1, 500, 800}}));  // no second start for a repeated ID
+  CHECK(o.frameCount == 1 && o.frames[0].n == 3);
+  touch(head);
+  p.reset();
+  touch(tail);
+  CHECK(!o.frameCount && !p.taps());
+
+  for (unsigned count : {6u, 7u, 8u}) {
+    p.reset();
+    head.back() = count;
+    touch(head);
+    CHECK(!o.frameCount);
+    const Finger lift{9, 0, 0, 6}, palm{10, 800, 800, 3}, fourth{4, 1800, 1000};
+    touch(contacts(0, 0, {lift, palm, count == 6 ? fourth : lift}));
+    if (count > 6) {
+      CHECK(!o.frameCount);
+      touch(count == 7 ? contacts(0, 0, {fourth}) : contacts(0, 0, {palm, fourth}));
+    }
+    CHECK(o.frameCount == 1 && o.frames[0].n == 4 && finger(o.frames[0], 3).x == mtCoverX(1800));
+    touch(kLift);
+    expectEndSequence(o, 3, 0);
+  }
+  // The optional receiver can disappear in the middle of a three-packet report.
+  p.reset();
+  head.back() = 7;
+  touch(head);
+  const auto middle = contacts(0, 0, {{4, 2000, 800}, {5, 2100, 800}, {6, 2200, 800, 3}});
+  CHECK(!p.touch(middle.data(), ++time, out));
+  touch(contacts(0, 0, {{7, 2400, 800, 4}}));
+  CHECK(!o.frameCount && o.claimed);
+  touch(kLift);
+  CHECK(!o.frameCount && !p.taps());
+  for (unsigned count : {9u, 255u}) {
+    head.back() = count;
+    touch(head);
+    CHECK(!o.frameCount);
+    touch(kLift);
+    CHECK(!o.frameCount);
+  }
+  head.back() = 5;
+  const auto fiveTail = contacts(0, 0, {{4, 1700, 800}, {5, 2000, 800}});
+  touch(head);
+  touch(fiveTail);
+  CHECK(o.frameCount == 1 && o.frames[0].n == 5);
+  touch(contacts(1, 5, {{6, 500, 800}, {7, 1000, 800}, {8, 1500, 800}}));
+  touch(contacts(0, 0, {{9, 1700, 800}, {10, 2000, 800}}));
+  const auto &fr = o.frames[0];
+  CHECK(o.frameCount == 1 && fr.n == 10 && fr.button == 1 && fr.activeTips() == 5);
+  uint8_t wire[wn8030::kMtMaxReport];
+  CHECK(wn8030::mtFrame(fr.f, fr.n, fr.button, time, wire) == sizeof(wire));
+  for (unsigned i = 0; i < fr.n; ++i) {
+    CHECK(finger(fr, i).state == (i < 5 ? wn8030::kMtStateLift : wn8030::kMtStateStart));
+    for (unsigned j = 0; j < i; ++j) CHECK(finger(fr, j).id != finger(fr, i).id);
+  }
+  touch(kLift);
+  expectEndSequence(o, 3, 0);
+  p.keyTyped(time);
+  touch(head);
+  touch(fiveTail);
+  CHECK(!o.frameCount);
+  touch(kLift);
+  CHECK(!p.taps());
+}
+
 int main()
 {
+  testMtHybridPackets();
+  testMtGroupTransitions();
+  testMtSwipeAtEdge();
+  testMtFourthContact();
   testMtScrollAtEdge();
   testMtStationaryThumb();
   testCoverDescriptor();
