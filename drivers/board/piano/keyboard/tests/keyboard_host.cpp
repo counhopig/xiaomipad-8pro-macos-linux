@@ -1308,6 +1308,114 @@ static void testBacklight()
 }
 
 // The poll plan: fast while frames flow, then idle, slow when detached or closed; a minute's wakeups.
+// A latched GPIO97 edge belongs to the session that was running when it arrived.
+// A high pin alone may be the MCU's ready indication.
+static void testQuietLine()
+{
+  for (unsigned ms : {0u, 1u, 1999u, 2000u, 2001u}) {
+    CoverPower c;
+    c.configure(true, ms);
+    c.display(1, 10);
+    c.dataEdge(100);   // the first attach may be in this frame
+    c.observeAttach(0x33);
+    CHECK(!c.irqQuiet(9000, true));
+    CHECK(c.needsBaseline() == (ms == 2000));
+    c.dataEdge(9100, true);
+    CHECK(!c.irqQuiet(11100, true));
+    c.dataEdge(12000);
+    CHECK(!c.needsBaseline());
+    c.observeAttach(0x33);
+    CHECK(!c.irqQuiet(11999, true) && !c.irqQuiet(13999, true) && !c.irqQuiet(14000, false));
+    CHECK(c.irqQuiet(14000, true) == (ms == 2000));
+    CHECK(c.irqQuiet(90000, true) == (ms == 2000));
+  }
+  CoverPower c;
+  c.configure(true, 2000);
+  c.display(1, 1);
+  c.observeAttach(0x33);
+  uint64_t t = 100;
+  for (uint8_t state : {0, 0x03, 0x43}) {
+    c.dataEdge(t);
+    CHECK(c.irqQuiet(t + 2000, true));
+    c.observeAttach(state);
+    CHECK(!c.irqQuiet(t + 2000, true));
+    c.dataEdge(t + 2001);
+    c.observeAttach(0x33);
+    CHECK(!c.irqQuiet(t + 5000, true));
+    c.dataEdge(t + 5001);
+    c.observeAttach(state);
+    c.observeAttach(0x33);   // reconnected in the same drain
+    CHECK(c.needsBaseline());
+    c.dataEdge(t + 5002, true);   // raw latch held over the link change
+    CHECK(!c.irqQuiet(t + 8000, true));
+    t += 10000;
+  }
+  c.dataEdge(t);
+  c.display(0, t + 1);
+  c.dataEdge(t + 2);   // an unblank is about to drain the MCU
+  c.display(1, t + 3);
+  CHECK(c.needsBaseline());
+  c.dataEdge(t + 4, true);
+  CHECK(!c.irqQuiet(t + 9000, true));
+  c.observeAttach(0x43);
+  c.retryTick(t + 10000);
+  CHECK(c.retryTick(t + 40000) == CoverPower::Step::blank);
+  c.observeAttach(0x33);
+  c.dataEdge(t + 40100);
+  CHECK(c.retryTick(t + 41000) == CoverPower::Step::retryUnblank);
+  CHECK(!c.irqQuiet(t + 45000, true));
+  for (bool blank : {false, true}) {
+    CoverPower pm;
+    pm.configure(blank, 2000);
+    pm.observeAttach(0x33);
+    pm.dataEdge(100);
+    pm.sleep(true, 200);
+    pm.dataEdge(300);
+    pm.sleep(false, 5000);
+    CHECK(pm.needsBaseline());
+    pm.dataEdge(5001, true);   // consumed only after the wake
+    CHECK(!pm.irqQuiet(7500, true));
+    pm.dataEdge(7501);
+    CHECK(pm.irqQuiet(9501, true));
+    pm.dataEdge(9600, true);   // a pending edge within the healthy session counts
+    CHECK(!pm.irqQuiet(11599, true) && pm.irqQuiet(11600, true));
+  }
+
+  // A held high line. An empty insurance read at +1000 ms does not renew activity.
+  PollPlan p;
+  p.activity(100);
+  CoverPower line;
+  line.configure(true, 2000);
+  line.observeAttach(0x33);
+  line.dataEdge(100);
+  uint64_t read = 100;
+  auto due = [&](uint64_t now) {
+    return now - read >= p.readIntervalMs(p.mode(now, true, false), line.irqQuiet(now, true));
+  };
+  CHECK(!due(600) && due(1100));
+  read = 1100;
+  CHECK(!due(1600) && !due(2099) && due(2100));
+  read = 2100;
+  CHECK(!due(2129) && due(2130));
+  read = 2130;
+  p.activity(read);   // this time the read delivered a touchpad report
+  CHECK(!due(2133) && due(2134));
+  const bool quiet = line.irqQuiet(2134, true);
+  CHECK(p.waitMs(PollMode::active, true, false, false, quiet) == 4);
+  CHECK(p.waitMs(PollMode::idle, true, false, false, quiet) == 30);
+  CHECK(p.waitMs(PollMode::slow, true, false, false, quiet) == 200);
+  CHECK(p.waitMs(PollMode::active, true, false, true, quiet) == 1000);
+  CHECK(p.waitMs(PollMode::active, true, true, true, quiet) == 0);
+  PollConfig tuned;
+  tuned.slowMs = 1000;
+  p.configure(tuned);
+  CHECK(p.waitMs(PollMode::slow, true, false, false, quiet) == 500);   // hall deadline
+  CHECK(p.waitMs(PollMode::slow, false, false, false, quiet) == 1000);
+  line.dataEdge(2135);   // early IRQ wake and immediate frame drain
+  read = 2135;
+  CHECK(!due(2139) && p.waitMs(PollMode::active, true, false, false, line.irqQuiet(2139, true)) == 500);
+}
+
 static void testPollPlan()
 {
   PollPlan p;
@@ -1836,6 +1944,7 @@ int main(int argc, char **argv)
   testRestingThumb();
   testBacklight();
   testPollPlan();
+  testQuietLine();
   testIrqWait();
   testBrightnessKeys();
   testCoverPower();

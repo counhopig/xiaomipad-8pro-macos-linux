@@ -143,7 +143,25 @@ class CoverPower {
   enum class Step : uint8_t { none, release, blank, unblank, retryUnblank };
   static constexpr uint64_t kEarlyWakeMs = 10000;
 
-  void configure(bool enabled) { enabled_ = enabled; }
+  // GPIO97 silence on an otherwise usable cover. Adapted from the xifan-xifan
+  // PianoKeyboard fork, d54ed975 Wn8030Piano.h:1233-1237 (pins/keyboard.lock.toml).
+  static constexpr uint32_t kQuietMs = 2000;
+  void configure(bool enabled, uint32_t quietMs = 0)
+  {
+    enabled_ = enabled;
+    quietEnabled_ = quietMs == kQuietMs;
+    lastEdgeMs_ = 0;
+  }
+  bool timeEdges() const { return quietEnabled_ && running_ && !asleep_ && link_ == KeyboardLink::ok && !retryPending(); }
+  bool needsBaseline() const { return timeEdges() && !lastEdgeMs_; }
+  void dataEdge(uint64_t now, bool pending = false)
+  {
+    if (timeEdges() && (!pending || lastEdgeMs_)) lastEdgeMs_ = now;
+  }
+  bool irqQuiet(uint64_t now, bool high) const
+  {
+    return high && lastEdgeMs_ && timeEdges() && now >= lastEdgeMs_ && now - lastEdgeMs_ >= kQuietMs;
+  }
   bool enabled() const { return enabled_; }
   bool running() const { return running_; }
   bool asleep() const { return asleep_; }
@@ -164,6 +182,7 @@ class CoverPower {
   {
     if (asleep == asleep_) return Step::none;
     asleep_ = asleep;
+    lastEdgeMs_ = 0;   // also with piano-keyboard-blank=0
     retryDue_ = 0;
     early_ = false;
     const Step step = settle(nowMs);
@@ -203,6 +222,7 @@ class CoverPower {
   {
     const KeyboardLink next = keyboardLink(state);
     const bool changed = next != link_;
+    if (changed) lastEdgeMs_ = 0;
     link_ = next;
     if (!connectedBit(state) || next == KeyboardLink::ok) {
       retry_ = false;
@@ -248,6 +268,7 @@ class CoverPower {
     const bool blank = want();
     if (blank && running_) {
       running_ = false;
+      lastEdgeMs_ = 0;   // edges are ignored until running again
       ++blanks_;
       return Step::blank;
     }
@@ -259,6 +280,8 @@ class CoverPower {
     return Step::none;
   }
   bool enabled_ = false, running_ = true, asleep_ = false, early_ = false;
+  bool quietEnabled_ = false;
+  uint64_t lastEdgeMs_ = 0;
   KeyboardLink link_ = KeyboardLink::detached;
   bool retry_ = false;
   unsigned retryIndex_ = 0;

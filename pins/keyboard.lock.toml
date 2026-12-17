@@ -14,3 +14,13 @@ url = "https://github.com/torvalds/linux.git"
 commit = "e5f0a698b34ed76002dc5cff3804a61c80233a7a"
 path = "drivers/hid/hid-magicmouse.c"
 license = "GPL-2.0-or-later"
+
+[quiet_line]
+url = "https://github.com/xifan-xifan/UniXNU-xiaomipad8pro.git"
+commit = "d54ed975d8eda4c857352c6f0ebf48aa0ad9774c"
+paths = [
+    "package/PianoKeyboard/PianoKeyboard.cpp",
+    "package/PianoKeyboard/Wn8030Piano.h",
+    "package/PianoKeyboard/tests/keyboard_host.cpp",
+]
+license = "BSD-2-Clause-Patent"

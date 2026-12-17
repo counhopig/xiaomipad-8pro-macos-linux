@@ -562,6 +562,12 @@ HID protocol references from the upstream cover driver
   v6.17 e5f0a698b34ed76002dc5cff3804a61c80233a7a (GPL-2.0-or-later).
   See pins/keyboard.lock.toml and drivers/board/piano/keyboard/UPSTREAM.
 
+WN8030 cover interrupt timing
+  drivers/board/piano/keyboard/ adapts the quiet-line read interval and
+  timing cases in package/PianoKeyboard from the xifan-xifan fork of
+  lenzhang/UniXNU-xiaomipad8pro, d54ed975d8eda4c857352c6f0ebf48aa0ad9774c
+  (BSD-2-Clause-Patent). See pins/keyboard.lock.toml.
+
 Historical SoundWire microphone backend
   The Qualcomm SoundWire command packing, readback and enumeration in
   drivers/soc/audio-input adapt UniXNU/UniXNU-sheng, BSD-2-Clause-Patent,

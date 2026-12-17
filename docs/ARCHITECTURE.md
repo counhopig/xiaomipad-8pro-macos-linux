@@ -113,7 +113,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用 | `kernel/`、`image/` |
 | 触屏 | macOS: `IOHIDDevice`；Linux: `nt36532` | 控制器初始化、固件通信、原生多点触控 HID 输入及 `erhai-osk` 自动屏幕键盘 | `drivers/board/piano/touch/`、`userland/osk/` |
 | 主动笔 | NT36532 | 默认关闭笔扫描，调试模式仅记录笔数据。尚未向 macOS 发布独立的 HID 笔设备。 | `drivers/board/piano/touch/` |
-| 键盘盖 | Nanosic WN8030 | I2C6 连接实体键盘盖。单指移动和点按使用指针设备。虚拟多点设备 `PianoKeyboardMT` 使用系统的 USB TopCase 613 配置，通过 `AppleMultitouchTrackpadHIDEventDriver` 提交多指输入。 | `drivers/board/piano/keyboard/`、`tools/build-support/collection.py` |
+| 键盘盖 | Nanosic WN8030 | I2C6 连接实体键盘盖。单指移动和点按使用指针设备。虚拟多点设备 `PianoKeyboardMT` 使用系统的 USB TopCase 613 配置，通过 `AppleMultitouchTrackpadHIDEventDriver` 提交多指输入。键盘盖保持 GPIO97 高电平时，可单独试用 `piano-keyboard-irq-quiet=2000`。同一次正常连接收到边沿后，若两秒未再收到边沿，会缩短读取间隔。额外轮询可能增加功耗，默认关闭。 | `drivers/board/piano/keyboard/`、`tools/build-support/collection.py` |
 | Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
 | 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | CoreAudio、ADSP | 四路 FS19xx 功放与 VA DMIC 输入路径 | `drivers/board/piano/audio/`、`drivers/soc/audio/` |

@@ -845,7 +845,7 @@ bool PianoKeyboard::start(IOService *provider)
        gArgs.mt, kMtCoverLocationId, kMtCoverSurfaceWidth, kMtCoverSurfaceHeight);
   fGate.configure(gArgs.lidDrop != 0);
   setProperty("piano-cover-auth-effective", gArgs.auth, 32);
-  fCover.configure(gArgs.blank != 0);
+  fCover.configure(gArgs.blank != 0, bootArg("piano-keyboard-irq-quiet", 0));
   note("power: piano-keyboard-blank=%u (%s), piano-keyboard-lid-drop=%u (%s); lid %u (%s)", gArgs.blank,
        gArgs.blank ? "the MCU's power follows the display: 0x25 = 0 and the sleep line while it is off" : "the MCU always runs",
        gArgs.lidDrop, gArgs.lidDrop ? "key and touchpad input dropped while the cover is closed" : "input kept with the cover closed",
@@ -1763,6 +1763,10 @@ void PianoKeyboard::dispatch(const Report &r)
 // line goes away (its storm guard).
 bool PianoKeyboard::waitForEdge(uint32_t ms, bool detached)
 {
+  // TLMM keeps the raw latch across masking, including sleep and a cover
+  // replacement during the drain. Service an existing edge normally. Only
+  // an edge after a clear sample can start the new link's quiet window.
+  const bool pending = fCover.needsBaseline() && (rd32(pinVa(kIrq) + kIntrStatus) & 1);
   const uint32_t polledSeen = fPollWake.now();
   if (detached && fDetachedDark.active()) {
     const uint32_t hallMs = fPoll.config().hallMs;
@@ -1784,7 +1788,10 @@ bool PianoKeyboard::waitForEdge(uint32_t ms, bool detached)
   }
   const bool kicked = __atomic_exchange_n(&fKickPending, 0u, __ATOMIC_ACQ_REL);
   const bool edge = rd32(pinVa(kIrq) + kIntrStatus) & 1;
-  if (edge) wr32(pinVa(kIrq) + kIntrStatus, 0);
+  if (edge) {
+    wr32(pinVa(kIrq) + kIntrStatus, 0);
+    if (fCover.timeEdges()) fCover.dataEdge(nowMs(), pending);
+  }
   if (fIrqLive && ms) {
     switch (waitEnd(woke, edge, kicked)) {
     case WaitEnd::irq:
@@ -1849,7 +1856,9 @@ void PianoKeyboard::serve()
     const bool levelDue = !edge && !fReadAgain && high && fIrqWasLow;
     fIrqWasLow = !high;
     if (levelDue) ++fLevelReads;
-    const bool due = edge || levelDue || fReadAgain || now - fLastReadMs >= (fEdgeSeen ? fPoll.readEveryMs(before) : 100u);
+    const bool quiet = !fConsecutiveErrors && fCover.irqQuiet(now, high);
+    const uint32_t interval = fEdgeSeen ? fPoll.readIntervalMs(before, quiet) : 100u;
+    const bool due = edge || levelDue || fReadAgain || now - fLastReadMs >= interval;
     unsigned burst = 0;
     if (due && !fCover.running()) {   // blanked: the MCU sleeps, nothing is read (an edge is dropped)
       fReadAgain = false;
@@ -1909,7 +1918,8 @@ void PianoKeyboard::serve()
       nextDescribe = nextDescribe < 60000 ? nextDescribe + 15000 : nextDescribe < 120000 ? nextDescribe + 30000 : nextDescribe + 300000;
     }
     // How long to sleep: no sleep while a burst goes on; 1 s after 50 read errors in a row; else the poll plan's period.
-    const PollMode mode = fPoll.mode(nowMs(), fAttached, fHall == 0 || !fCover.running());
+    const uint64_t after = nowMs();
+    const PollMode mode = fPoll.mode(after, fAttached, fHall == 0 || !fCover.running());
     fPoll.wake(now, mode);
     PollPlan::Minute minute;
     if (fPoll.takeMinute(&minute) && (++fWakeLogs <= 5 || fWakeLogs % 10 == 0))
@@ -1920,7 +1930,9 @@ void PianoKeyboard::serve()
            gArgs.irq && !fIrqLive ? "; interrupt off (polled)" : "");
     if (minute.wakes) fIrqWakesAtMinute = fIrqWakes;
     const bool erroring = fConsecutiveErrors >= 50;
-    const uint32_t waitMs = fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, erroring);
+    // The drain may have replaced the cover. Keep arming the actual interrupt.
+    const bool stillQuiet = !fConsecutiveErrors && fCover.irqQuiet(after, high);
+    const uint32_t waitMs = fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, erroring, stillQuiet);
     edge = waitForEdge(waitMs, mode == PollMode::slow && !fAttached && !fReadAgain && !erroring);
   }
 }
