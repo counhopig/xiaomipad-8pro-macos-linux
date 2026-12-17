@@ -18,7 +18,7 @@
 
 ## 项目简介
 
-本项目在 **x86_64 Linux + Docker** 上编译 XNU 内核、链接 29 个模块的 KernelCollection，并组装小米平板 8 Pro 的 macOS 27.3 系统卷与 Android 双启动组件。
+本项目在 **x86_64 Linux + Docker** 上编译 XNU 内核，链接[板级清单](boards/piano/kc-modules.txt)中的 31 个原生模块，并组装小米平板 8 Pro 的 macOS 27.3 系统卷与 Android 双启动组件。
 
 16 GB 内存、512 GB UFS 的 BOE 机型已从内置存储冷启动进入 **macOS 27.3 桌面**。实测触控方向正确，3200×2136 显示、Wi-Fi、蓝牙和扬声器可用。
 
@@ -56,11 +56,12 @@
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向 |
 | ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |
 | ✅ | 扬声器 | 四路 FourSemi FS19xx 功放，使用本机 `fs19xx.fsm`。已确认外放有声，逐声道和麦克风回放待验证。 |
-| 🟡 | 键盘盖与触控板（WN8030） | 官方键盘盖已实测单指移动和点按。新版的双指滚动、捏合缩放、合盖休眠和开盖唤醒待真机复测。[测试步骤](docs/HOW-TO-START.md#官方键盘盖的触控板手势) |
+| 🟡 | 键盘盖与触控板（WN8030） | 官方键盘盖实测单指指向、点按和捏合缩放有响应。旧版双指竖向滚动偶尔会移动指针。底边误判修正已通过主机测试，仍需[实机复测](docs/HOW-TO-START.md#官方键盘盖的触控板手势)。合盖休眠和开盖唤醒待验证。 |
 | ✅ | UFS 与 USB 设备模式 | 内置存储可识别，支持从 UFS 冷启动。主机已识别 USB 串口和 CDC-NCM。 |
 | 🟡 | 电源、按键与温控 | 驱动已集成。可用 HardwareDiag 检查双电池、连接器温度和按键事件。 |
 | 🟡 | 传感器与 USB Host | 实时读数依赖本机传感器包。未接外设时，USB 列表为空属正常现象。 |
-| ⚪ | 内置摄像头、闪光灯、NPU | 当前镜像尚未提供这些功能。相机和闪光灯的检测结果只表示驱动服务是否可用。 |
+| ⚪ | 内置摄像头与闪光灯 | [相机](drivers/soc/camera/INTEGRATION.md)与[闪光灯](drivers/soc/torch/README.md)支持按需读取控制器状态，默认关闭。HardwareDiag 区分设备枚举和只读检查。内置相机尚无视频源，实机点灯待验证。 |
+| ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |
 
 ---
 

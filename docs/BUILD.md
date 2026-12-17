@@ -63,7 +63,7 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 构建默认使用 `piano`。请按[快速上手](HOW-TO-START.md)将本机固件放在 `--inputs` 下的 `piano-firmware/`，并准备本机内存图。
 
-构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认镜像未启用摄像头、闪光灯、DisplayPort 和 Iris VPU 驱动，无需提供 `Sm8750Video/vpu35_4v.mbn`。
+构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera` 和 `Sm8750Torch`，两者在没有对应启动参数时都跳过探测。清单未包含 DisplayPort 和 Iris VPU 驱动，构建无需提供 `Sm8750Video/vpu35_4v.mbn`。
 
 本地输入放在 `--inputs` 指定的目录。构建按需下载其余固定依赖。版本、URL、文件名和 SHA-256 见 `pins/kernel-build.lock.toml`、`pins/apple.lock.toml` 和 `pins/firmware.lock.toml`。
 

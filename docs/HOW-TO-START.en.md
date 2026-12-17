@@ -118,10 +118,28 @@ The installer always boots the v2 maintenance image in RAM via Fastboot. The tes
 
 ---
 
+### Camera and light checks
+
+Open both cards in `HardwareDiag.app` or run `hardware-diag --json`. A camera `PASS` means AVFoundation enumerated a built-in video device. External cameras have a separate count. On a read-only survey boot, `controllerSurvey` reports `complete` when the register reads finish or `failed` on a mapping error. `controllerLoads` counts the reads. These observations do not establish whether a sensor can produce frames.
+
+For the light, `surveyReported` means the driver supplied a report. The app never lights the LEDs. It leaves the optical test untested and sets `lightTested` to `false`. Both controller surveys default to off, so a daily boot can have no reports.
+
+### Short performance tests
+
+On a recent build with these tools, run each command separately in Terminal. Keep thermal protection enabled and let the device cool if it gets hot.
+
+```sh
+/usr/local/bin/erhai-bench cpu 5 8
+/usr/local/bin/erhai-bench stream 64 10 8
+/opt/erhai/libexec/erhai-metal-probe fp32
+```
+
+The CPU command runs one thread and then eight threads for five seconds each. STREAM reports effective memory bandwidth. After checking its output, the FP32 probe reports GPU execution time in `gpu_ms` and host submission plus wait time in `commit_wait_ms`. These short tests do not establish sustained performance or use the NPU.
+
 ### Official keyboard cover gestures
 
 1. Disconnect other mice and trackpads for the test. Attach the cover and move the pointer in **键盘盖、触控板与按键** in `HardwareDiag.app`. Check `Trackpad driver` for the system driver and `Last touch` for host access at the last touch report. The host can read the surface geometry or explicitly enable the stream.
-2. Open **触控与手势**, select **清空画布** to reset the canvas and move the pointer inside it. Lift all fingers. Slide two fingers together near the middle of the pad. Lift them, then try spreading and pinching. Avoid the bottom thumb-rest area. A gesture keeps the input route it started with.
+2. Open **触控与手势**, select **清空画布** to clear the canvas and move the pointer inside it. Lift all fingers. Slide two fingers together vertically from the middle toward the bottom edge and back. Lift them before trying pinch and spread. Repeat the vertical stroke on a long web page. Watch for scrolling to stop and the pointer to start moving near the edge.
 3. Check ordinary scrolling (**普通滚动**), precise scrolling (**精细滚动**) and magnification (**缩放**) separately. These count nonzero events received by the app. One gesture can generate several events. Wheel scrolling also moves content. macOS can intercept gestures such as switching desktops. Try a continuous pinch zoom on a picture in Preview as a separate check.
 4. Lift your fingers and select **导出报告到桌面**. Canvas counts start at the last reset. `MT attempts / errors` shows multitouch frame attempts and failures since boot. The totals update at the end of each gesture and survive cover removal. They cannot establish that an app received a gesture.
 

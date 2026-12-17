@@ -66,7 +66,7 @@
 export SERIAL=YOUR_FASTBOOT_SERIAL  # 替换为 fastboot devices 显示的序列号
 export LD_LIBRARY_PATH=$HOME/.local/lib   # 若 liblzfse 装在 ~/.local/lib
 
-# 1) 仅构建零写入诊断镜像（29 模块 KC + RAM boot.img，不改分区）
+# 1) 仅构建零写入诊断镜像（RAM boot.img，不改分区）
 python3 tools/build collection --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano
 python3 tools/build boot --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano \
   --development --reset-after 60 --boot-arg erhai-reset-to=bootloader
@@ -118,10 +118,28 @@ python3 tools/install \
 
 ---
 
+### 相机与闪光灯检查
+
+在 `HardwareDiag.app` 中查看相机和闪光灯两项，或运行 `hardware-diag --json`。相机的 `PASS` 只表示 AVFoundation 枚举到了内置视频设备。外接摄像头单独计数。在只读检查启动中，`controllerSurvey` 为 `complete` 表示寄存器读取已完成，`controllerLoads` 记录读取次数。`failed` 表示映射出错。这些结果都不能证明传感器已经出图。
+
+闪光灯的 `surveyReported` 只表示驱动返回了报告。程序不会点灯，`lightTested` 为 `false`，发光测试显示未测。日用启动默认关闭两项控制器检查，缺少检查记录属正常现象。
+
+### 芯片短时测试
+
+在包含这些工具的新版系统中打开终端。逐条运行，保留温控，明显发热时暂停并等待降温。
+
+```sh
+/usr/local/bin/erhai-bench cpu 5 8
+/usr/local/bin/erhai-bench stream 64 10 8
+/opt/erhai/libexec/erhai-metal-probe fp32
+```
+
+CPU 命令先后测单线程和八线程，每段 5 秒。STREAM 报告有效内存带宽。FP32 命令校验输出后给出 GPU 执行时间 `gpu_ms` 和包含主机提交与等待的 `commit_wait_ms`。这些短测无法代表持续性能，也没有调用 NPU。
+
 ### 官方键盘盖的触控板手势
 
 1. 暂时断开其他鼠标和触控板。接好键盘盖，在 `HardwareDiag.app` 的「键盘盖、触控板与按键」页移动一下指针。检查 `Trackpad driver` 和 `Last touch`。前者显示是否观察到系统驱动，后者记录最近触摸时主机是否已读取多点设备的几何信息或启用数据流。
-2. 进入「触控与手势」，点「清空画布」。把指针移入画布，抬起全部手指。两指在触控板中部同向滑动，再抬手，分别试张开和捏合。避开底边的掌托区。已开始的手势会沿用原来的输入路径。
+2. 进入「触控与手势」，点「清空画布」。把指针移入画布，抬起全部手指。两指从触控板中部一起竖向滑向底边，再反向滑回。抬手后再试张开和捏合。另开一个长网页重复竖向滚动，观察底边附近页面是否停住、指针是否开始移动。
 3. 分别观察「普通滚动」「精细滚动」和「缩放」。这些是应用收到的非零事件次数，一次手势可能触发多次。普通滚轮也能滚动。系统可能直接处理多指切换桌面。可再用「预览」打开一张图片，观察捏合时能否连续缩放。
 4. 抬手后点「导出报告到桌面」。画布计数自上次清空起算。`MT attempts / errors` 统计开机以来的多点帧发送尝试和失败次数，在每组手势结束时更新，跨拔插保留。发送尝试不代表应用已收到事件。
 

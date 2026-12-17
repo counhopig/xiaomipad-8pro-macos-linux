@@ -124,8 +124,8 @@ See [Contributing: Sources, data and storage](../CONTRIBUTING.en.md#sources-data
 | USB-C | macOS: `IOUSBHostFamily`; Linux: `ucsi_glink`, `dwc3` | Type-C UCSI role notifications and xHCI host controller loan/return switching; CDC-NCM networking and kernel logs are on by default, while the USB root shell, input injection and `erhai-bt-probe` require `--development`, see [Security](../SECURITY.en.md) | `drivers/soc/usb/`, `drivers/soc/power/`, `userland/usb-shell/` |
 | Video | Iris | The current KC omits hardware codec modules. | `drivers/soc/video/` |
 | External displays | Linux: `drm/msm/dp`, `phy-qcom-qmp-combo` | USB-C port state is available; actual DP link training and external scanout remain unimplemented | `drivers/soc/dp/` |
-| Cameras and flash | Shared code | Pending board integration | `drivers/soc/camera/`, `drivers/soc/torch/` |
-| NPU | Hexagon | No inference driver yet | See the [KC list](../boards/piano/kc-modules.txt) |
+| Cameras and flash | GCC, TLMM and PM8550 | `sm8750-camera=1` reads clocks and pins only. `sm8750-torch=1` uses the SPMI observer without lighting the LEDs. Both checks default to off. | [Camera](../drivers/soc/camera/INTEGRATION.en.md), [light](../drivers/soc/torch/README.en.md) |
+| NPU | Hexagon | No inference driver yet. The 25 MiB CDSP region allocates 8 MiB to sensor FastRPC and reserves 16 MiB for audio. Resolve the overlap before starting CDSP. | [DSP memory layout](../drivers/common/include/Sm8750DspMemory.h) |
 
 ## Where the names come from
 
