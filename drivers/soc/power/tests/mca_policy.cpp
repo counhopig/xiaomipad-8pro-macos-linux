@@ -1,0 +1,249 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <initializer_list>
+#include "McaInput.h"
+#include "McaPolicy.h"
+
+using namespace erhaipower;
+
+struct Rig {
+    McaPolicy policy;
+    Sm8750ChargeContract c{};
+    McaReadings data{};
+    McaProtection health{};
+    UsbcPanState pan{};
+    uint64_t now = 100;
+    unsigned expected = 100, limit = 0;
+    bool stop = false, suspended = false;
+    Rig() {
+        c.linked = c.initialized = c.valid = c.status_valid = c.pd = c.connected = c.sink = 1;
+        c.enabled = 0xd8050000;
+        c.status_flags = 11u << 16;
+        c.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
+        c.pdos = 7;
+        c.source_pdo[0] = piano_contract_firmware_pdo_word(5000, 5000, 3000);
+        c.source_pdo[6] = piano_contract_firmware_pdo_word(3300, 11000, 2150);
+        c.rdo = 0x7301f42b;
+        c.mv = 5000; c.ma = c.source_ma = 2150;
+        pan.subscribed = 1;
+        data = {5048000, 394000, 100, 100, 11, 0, 1, 0, 2, 1, 0, 0, 37, 0, 5200};
+        health.pumpOff = true;
+        for (unsigned i : {0,1}) {
+            auto &p = health.pack[i];
+            p.ok = true; p.socPct = 42; p.status = bq27z561::kStatusDsg;
+            p.voltageMv = 3770; p.tempDeciC = i ? 376 : 411;
+            health.alertsClear[i] = health.connectorCool[i] = true;
+        }
+    }
+    McaDecision step(unsigned delay = 2000, bool refresh = true) {
+        now += delay;
+        if (refresh) { c.updated_ms = now; ++c.seq; }
+        return policy.evaluate(c, pan, data, health, now, expected, limit, stop || suspended);
+    }
+    void follow(unsigned ma, int ua) {
+        expected = ma; data.icl = data.aicl = ma; data.ua = ua;
+    }
+};
+static void parser() {
+    for (const char *bad : {"", "piano-power-policy", "piano-power-policy=1",
+                            "piano-power-policy=observe ", "piano-power-policy=observe=1",
+                            "piano-power-policy=observe piano-power-policy",
+                            "piano-power-policy=0 piano-power-policy=observe",
+                            "piano-power-policy=observe\tpiano-power-policy=observe",
+                            "other=piano-power-policy=observe"}) {
+        const bool single = !strcmp(bad, "piano-power-policy=observe ");
+        assert((mcaMode(bad) == McaMode::Observe) == single);
+    }
+    assert(mcaMode(nullptr) == McaMode::Off);
+    assert(mcaMode("other=on\tpiano-power-policy=observe  x") == McaMode::Observe);
+}
+static void port() {
+    UsbcPanState s{};
+    uint8_t b[32]{};
+    s.enable = 1;
+    assert(usbc_pan_next(&s,b) == 24 && !s.subscribed);
+    // NACK cannot count as an enabled port.
+    usbc_pan_receive(&s,b,16);
+    assert(!s.subscribed);
+    s.enable = 1;
+    assert(usbc_pan_next(&s,b) == 24);
+    pbat_put32(b+12,0);
+    usbc_pan_receive(&s,b,16);
+    assert(s.subscribed && !s.in_flight);
+    pbat_put32(b+8,0x16);
+    for (unsigned invalid : {3,255}) {
+        b[12] = invalid;
+        assert(usbc_pan_receive(&s,b,13) == UsbcPanIgnored && !s.pending);
+    }
+    b[12] = 2;
+    assert(usbc_pan_receive(&s,b,12) == UsbcPanIgnored && !s.pending);
+    assert(usbc_pan_receive(&s,b,16) == UsbcPanNotified && s.pending);
+    assert(usbc_pan_next(&s,b) == 24 && s.in_flight);
+    pbat_put32(b+12,1);
+    usbc_pan_receive(&s,b,16);
+    assert(!s.subscribed);
+    pbat_put32(b+12,0);
+    usbc_pan_receive(&s,b,16);
+    assert(!s.subscribed);
+}
+static void ramp() {
+    Rig r;
+    assert(!r.step().next);
+    assert(!r.step(1,false).next);
+    for (int i = 0; i < 80; ++i) {
+        auto d = r.step();
+        assert(d.safe && d.ceiling == 1500 && d.next == 500);
+    }
+    r.follow(500,480000);
+    for (int i=0; i<5; ++i) assert(!r.step().next);
+    assert(r.step().next == 1000);
+    r.follow(1000,590000);
+    for (int i=0; i<8; ++i) assert(!r.step().next);
+    r.data.ua = 900000;
+    assert(r.step().next == 1500);
+    r.follow(1500,1450000);
+    for (int i=0; i<8; ++i) assert(!r.step().next);
+    r.c.source_pdo[0] = piano_contract_firmware_pdo_word(5000,5000,1400);
+    assert(!r.step().safe);
+
+    Rig f;
+    f.c.rdo = 0x1304b12c;
+    f.c.ma = f.c.source_ma = 3000;
+    f.c.source_pdo[6] = piano_contract_firmware_pdo_word(3300,11000,600);
+    assert(!f.step().next && f.step().ceiling == 600 && f.step().next == 500);
+    f.follow(500,455000);
+    for (int i=0; i<8; ++i) assert(!f.step().next);
+    Rig low;
+    low.c.rdo = 0x13000000 | (40 << 10) | 40;
+    low.c.ma = 400; low.c.source_ma = 3000;
+    assert(!low.step().next && !low.step().next);
+}
+static void faults() {
+#define BLOCK(what) do { Rig r; r.step(); what; assert(!r.step().safe); } while(0)
+    BLOCK(r.c.valid = 0); BLOCK(r.c.pdos = 6); BLOCK(r.c.pdos = 8);
+    BLOCK(r.c.rdo |= 1u << 26); BLOCK(r.c.rdo |= 1u << 27);
+    BLOCK(r.c.rdo += 1u << 9); BLOCK(r.c.source_pdo[6] = 0);
+    BLOCK(r.c.pdo_origin = 0); BLOCK(r.c.notify_pending = 1); BLOCK(r.c.sink = 0);
+    BLOCK(r.c.wanted = 1); BLOCK(r.c.enabled = 0x80010000);
+    BLOCK(r.pan.subscribed = 0); BLOCK(r.pan.pending = 1); BLOCK(r.pan.in_flight = 1);
+    BLOCK(r.data.type = 9); BLOCK(r.data.verify = 1); BLOCK(r.data.otg = 1);
+    BLOCK(r.data.lpd = 0); BLOCK(r.data.wet = 1); BLOCK(r.data.suspend = 1);
+    BLOCK(r.data.enable = 0); BLOCK(r.data.aiclOn = 2); BLOCK(r.data.aicl = 99);
+    BLOCK(r.data.aicl = 0xffffffffu); BLOCK(r.data.icl = 500);
+    BLOCK(r.data.uv = 4749999); BLOCK(r.data.uv = 5500001); BLOCK(r.data.ua = 0);
+    BLOCK(r.data.ua = 501000); BLOCK(r.data.tbat = 14); BLOCK(r.data.tbat = 42);
+    BLOCK(r.health.pumpOff = false); BLOCK(r.stop = true); BLOCK(r.suspended = true);
+    for (unsigned i : {0,1}) {
+        BLOCK(r.health.pack[i].status |= bq27z561::kStatusInit); BLOCK(r.health.pack[i].status |= 1u<<14);
+        BLOCK(r.health.pack[i].status |= bq27z561::kStatusFc); BLOCK(r.health.pack[i].ok = false);
+        BLOCK(r.health.pack[i].voltageMv = 4371);
+        BLOCK(r.data.fv = 0xffffffffu); BLOCK(r.data.fv = 0);
+        BLOCK(r.data.fv = 4520; r.health.pack[i].voltageMv = 4031);
+        BLOCK(r.health.pack[i].tempDeciC = 420); BLOCK(r.health.pack[i].tempDeciC = 149);
+        BLOCK(r.health.alertsClear[i] = false); BLOCK(r.health.connectorCool[i] = false);
+    }
+    for (unsigned s : {0u,4u,5u,6u,7u,0xffffffffu}) BLOCK(r.data.status = s);
+    for (unsigned s : {1,2,3}) { Rig r; r.data.status = s; assert(r.step().safe && r.step().next == 500); }
+#undef BLOCK
+    Rig charging;
+    charging.health.pack[0].status = 0;
+    assert(charging.step().safe && charging.step().next);
+    Rig partial;
+    partial.health.pack[1].socPct = 80;
+    partial.policy.recordSoc(partial.health, 0);
+    partial.policy.invalidate();
+    partial.health.pack[1].socPct = 79;
+    assert(!partial.step().safe && !partial.step().safe);
+    partial.health.pack[1].socPct = 75;
+    partial.data.aicl = 0xffffffffu;
+    assert(!partial.step().safe);
+    partial.health.pack[1].socPct = 79;
+    partial.data.aicl = 100;
+    assert(!partial.step().safe && !partial.step().safe);
+    partial.health.pack[1].socPct = 75;
+    assert(partial.step().safe && partial.step().next);
+    Rig r;
+    r.step();
+    ++r.c.generation;
+    assert(!r.step().next && r.step().next);
+    r.policy.invalidate();
+    assert(!r.step().next && r.step().next);
+    assert(!r.step(5001).next && !r.step(1000,false).safe);
+    for (unsigned limit : {0,70,95}) {
+        Rig t;
+        t.limit = limit;
+        t.health.pack[1].socPct = limit == 70 ? 70 : 80;
+        assert(!t.step().safe);
+        t.policy.invalidate();
+        t.c.connected = 0;
+        assert(!t.step().safe);
+        t.c.connected = 1;
+        --t.health.pack[1].socPct;
+        assert(!t.step().safe);
+        t.health.pack[1].socPct -= 4;
+        assert(t.step().safe && t.step().next);
+    }
+}
+
+static void readings() {
+    const uint32_t props[] = {0x20002,0x20004,0x2008,0x2029,0x2000c,0x21002,0x20009,
+                              0x2000a,0x2001,0x2003,0x2019,0x2012,0x202a,0x21021,0x2007};
+    const uint32_t values[] = {5048000,394000,100,100,11,0,1,0,2,1,0,0,37,0,5200};
+    constexpr unsigned count = sizeof(props)/sizeof(props[0]);
+    for (unsigned bad=0; bad<=count+3; ++bad) {
+        Rig r;
+        r.c.updated_ms = 100;
+        r.c.seq = 1;
+        McaInput input;
+        PbmState b{};
+        InputStatus basic{};
+        McaReadings data{};
+        for (unsigned i=0; i<count; ++i) {
+            uint8_t reply[280]{};
+            input.poll(r.c, r.now, 0, [&](const uint8_t *p, unsigned n) {
+                assert(n == 276 && pbat_le32(p+8)==1 && pbat_le32(p+12)==props[i]);
+                memcpy(reply,p,16);
+                pbat_put32(reply+20,pbat_le32(p+16));
+                return 0;
+            },true);
+            if (!pbat_le32(reply)) { assert(bad < i && input.reviewDue()); break; }
+            pbat_put32(reply+16,i==bad);
+            uint32_t v = values[i];
+            if (i==9 || i==10 || i==11 || i==13) v |= 0xabcd0000;
+            pbat_put32(reply+24,v);
+            input.receive(reply,sizeof(reply),++r.now);
+        }
+        if (bad==count) r.now += 1000;
+        const bool valid = input.take(b,basic,r.c,r.now,bad==count+1,bad!=count+2,&data);
+        assert(valid == (bad==count+3) && !input.reviewDue());
+        if (valid) assert(r.policy.evaluate(r.c,r.pan,data,r.health,r.now,100,0,false).safe);
+        if (bad>=2 && bad!=count+1 && bad!=count+2) assert(b.value[PbmUsbCurrent]==394000);
+    }
+    struct Bus {
+        uint8_t isc = 0, soa = 0;
+        int fail = 0;
+        int read(uint8_t a,uint8_t reg,uint8_t *v,unsigned n) {
+            assert(a==0x55 && n==1);
+            *v = reg==0x72 ? isc : soa;
+            return fail==reg;
+        }
+    } bus;
+    McaProtection h{};
+    for (unsigned v=0; v<=255; ++v) {
+        bus.isc = v;
+        h.checkAlerts(bus,1,0x55);
+        assert(h.alertsClear[1] == (v < 3));
+    }
+    bus.isc=0;
+    for (int error : {0,0x70,0x72}) {
+        bus.fail=error; bus.soa=error==0;
+        h.checkAlerts(bus,0,0x55);
+        assert(!h.alertsClear[0]);
+    }
+    assert(h.cool(0,49999,1,3001));
+    assert(!h.cool(0,50000,1,3001) && !h.cool(0,20000,1,3002));
+    assert(!h.cool(1,30000,1,2) && !h.cool(0,20000,20,1));
+}
+int main() { parser(); port(); ramp(); faults(); readings(); }

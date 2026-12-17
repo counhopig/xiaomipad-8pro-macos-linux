@@ -7,13 +7,19 @@
 #include "BatteryWire.h"
 #include "ChargeContract.h"
 #include "McaSource.h"
+#include "McaPolicy.h"
 #include "PowerValues.h"
 
 namespace erhaipower {
 class McaInput {
-    enum Field : uint8_t { Voltage, Current, Limit, Aicl, Count };
+    enum Field : uint8_t { Voltage, Current, Limit, Aicl, Type, Verify, Lpd, Wet,
+                           Status, Enable, Suspend, AiclOn, Tbat, Otg, Fv, Count };
     // PianoMca.h: bus voltage/current (uV/uA), ICL request (mA), raw AICL status.
-    static constexpr uint32_t properties[Count] = {0x20002, 0x20004, 0x2008, 0x2029};
+    // On OS4 the one-byte OTG plug status follows the old ID (now CID).
+    static constexpr uint32_t properties[Count] = {0x20002,0x20004,0x2008,0x2029,0x2000c,0x21002,
+        0x20009,0x2000a,0x2001,0x2003,0x2019,0x2012,0x202a,0x21021,0x2007};
+    uint32_t values[Count] = {};
+    bool inspecting = false, completeFields = false;
     static constexpr uint32_t kRead = 1;
     static constexpr uint64_t kTimeoutMs = 1000; // xiaomi_mca.c: MCA_REQUEST_TIMEOUT = HZ
     static constexpr int32_t kOnlineUv = 4000000; // PianoMca.c ONLINE_UV
@@ -26,9 +32,15 @@ class McaInput {
 
     void discard() {
         field = Count;
+        inspecting = completeFields = false;
         pending = false;
         uv = ua = 0;
         sample = {};
+    }
+    void missingPair() {
+        bool due = inspecting;
+        discard();
+        inspecting = due; // report refusal immediately, including on a missing VBUS
     }
     // Only VBUS and IBUS are required. A missed diagnostic reply cannot
     // change an observed pair or a previous field in the same poll.
@@ -36,14 +48,20 @@ class McaInput {
         pending = false;
         const int32_t value = int32_t(raw);
         if (field == Voltage) {
-            if (!ok || value < kOnlineUv) { discard(); return; }
+            if (!ok || value < kOnlineUv) { missingPair(); return; }
             uv = value;
         } else if (field == Current) {
-            if (!ok || value <= 0) { discard(); return; }
+            if (!ok || value <= 0) { missingPair(); return; }
             ua = value;
         } else if (ok && field == Limit && value >= 0) sample.limitMa = value;
         else if (ok && field == Aicl) sample.aiclRaw = raw;
+        if (!ok) completeFields = false;
+        if (inspecting && ok) {
+            const bool byte = field == Enable || field == Suspend || field == AiclOn || field == Otg;
+            values[field] = byte ? raw & 0xff : raw;
+        }
         ++field;
+        if (field >= Type && (!completeFields || !inspecting)) field = Count;
     }
 
     bool sameSink(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost) const {
@@ -77,11 +95,12 @@ public:
     static bool notified(const uint8_t *p, unsigned n) {
         return n >= 12 && pbat_le32(p) == PBM_OWNER && pbat_le32(p+4) == PBM_TYPE_NOTIFY;
     }
-    static bool accepts(const uint8_t *p, unsigned n) {
+    static bool accepts(const uint8_t *p, unsigned n, bool inspect = false) {
         if (n != 280 || pbat_le32(p) != PBM_OWNER || pbat_le32(p+4) != PBM_TYPE_REQUEST ||
             pbat_le32(p+8) != kRead) return false;
         if (McaSource::accepts(pbat_le32(p+12))) return true;
-        for (uint32_t prop : properties) if (pbat_le32(p+12) == prop) return true;
+        for (unsigned i = 0; i < (inspect ? Count : Type); ++i)
+            if (pbat_le32(p+12) == properties[i]) return true;
         return false;
     }
     // Replies queued during gauge I/O carry no port event. Leave them for
@@ -102,15 +121,21 @@ public:
         status = c.seq; // Keep the wire serial across link resets.
     }
     template<class Send>
-    void poll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, Send send) {
+    void poll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, Send send, bool inspect = false) {
         // seq advances on a committed status, even when the PPM lacks GET_PDOS.
         if (status != c.seq) {
             cancel(c);
             generation = c.generation;
             drops = lost;
             field = Voltage;
+            inspecting = completeFields = inspect && c.valid && c.pd &&
+                c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE;
         }
         if (!sameSink(c, now, lost)) { cancel(c); return; }
+        if (inspecting && now - c.updated_ms >= kTimeoutMs) {
+            completeFields = false;
+            if (field >= Type) { field = Count; pending = false; }
+        }
         if (pending && now - sent >= kTimeoutMs) finish(false);
         if (pending || field == Count || source.busy()) return;
         sent = now;
@@ -118,7 +143,7 @@ public:
         if (!read(properties[field], send)) finish(false);
     }
     void receive(const uint8_t *p, unsigned n, uint64_t now) {
-        if (!accepts(p, n)) return;
+        if (!accepts(p, n, inspecting)) return;
         if (source.busy()) {
             source.receive(pbat_le32(p+12), pbat_le32(p+20), pbat_le32(p+16), p+24);
             return;
@@ -128,9 +153,11 @@ public:
         finish(!pbat_le32(p+16) && now - sent < kTimeoutMs, pbat_le32(p+24));
     }
     bool complete() const { return ua > 0; }
-    void take(PbmState &b, InputStatus &input, const Sm8750ChargeContract &c, uint64_t now,
-              uint32_t lost, bool stable) {
-        if (!complete()) return;
+    bool reviewDue() const { return inspecting && field == Count; }
+    bool take(PbmState &b, InputStatus &input, const Sm8750ChargeContract &c, uint64_t now,
+              uint32_t lost, bool stable, McaReadings *review = nullptr) {
+        if (!complete()) { if (reviewDue()) discard(); return false; }
+        bool ready = false;
         if (stable && sameSink(c, now, lost)) {
             b.value[PbmUsbVoltage] = uv;
             b.value[PbmUsbCurrent] = ua;
@@ -138,8 +165,15 @@ public:
             input = sample;
             input.mode = sm8750_contract_power_mode(&c);
             if (c.pd) input.rdo = c.rdo;
+            if (review && reviewDue() && completeFields && now - c.updated_ms < kTimeoutMs) {
+                *review = {values[Voltage],values[Current],values[Limit],values[Aicl],values[Type],
+                           values[Verify],values[Lpd],values[Wet],values[Status],values[Enable],
+                           values[Suspend],values[AiclOn],values[Tbat],values[Otg],values[Fv]};
+                ready = true;
+            }
         }
         discard(); // A newer c.seq may already be waiting for poll().
+        return ready;
     }
 };
 }

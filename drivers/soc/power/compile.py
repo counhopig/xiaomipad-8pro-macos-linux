@@ -38,6 +38,10 @@ def write_board_header(board_toml: Path, output: Path) -> None:
     if len(gauge_pins) != 2 or any(len(pair) != 2 for pair in gauge_pins):
         raise ValueError('[power] gauge_pins must contain two [sda, scl] pairs')
 
+    connectors = pump.get('connectors', [])
+    if is_piano and (pump.get('chip') != 'sc8541' or len(connectors) != 2 or
+                     len(set(connectors)) != 2 or pump.get('primary_pins') != gauge_pins[0]):
+        raise ValueError('MCA supervision requires both connectors and the SC8541 on gauge bus A')
     os4 = board.get('mca_os4_metadata', [])
     if not isinstance(os4, list) or any(not isinstance(d, str) or len(d) != 64 or
                                       any(c not in '0123456789abcdef' for c in d) for d in os4):
@@ -62,6 +66,8 @@ def write_board_header(board_toml: Path, output: Path) -> None:
         f'#define ERHAI_POWER_USE_BQ27Z561 {1 if direct_gauges else 0}',
         f'#define ERHAI_POWER_ALLOW_OPLUS_BATTMGR {1 if allow_oplus else 0}',
         f'#define ERHAI_POWER_TLMM {tlmm:#x}ULL',
+        f'#define PIANO_MCA_CONNECTORS {", ".join(json.dumps(n) for n in connectors)}',
+        f'#define PIANO_MCA_PUMP_ADDRESS {pump.get("address", 0):#x}u',
         f'#define ERHAI_POWER_GAUGE_ADDR {gauge_addr:#x}u',
         f'#define ERHAI_POWER_GAUGE_A_SDA {gauge_pins[0][0]}u',
         f'#define ERHAI_POWER_GAUGE_A_SCL {gauge_pins[0][1]}u',

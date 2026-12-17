@@ -15,6 +15,9 @@
 #if ERHAI_POWER_USE_BQ27Z561
 #include "Bq27z561Gauge.h"
 #include "McaInput.h"
+#include "pump/Sc8541Probe.h"
+#include <libkern/c++/OSString.h>
+extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
 #include <Sm8750TlmmPins.h>
 #endif
 #include <libkern/c++/OSData.h>
@@ -44,6 +47,9 @@ struct Runtime {
 };
 static Runtime runtime;
 static bool portEvents;
+#if ERHAI_POWER_USE_BQ27Z561
+static McaMode mode;
+#endif
 static unsigned chargeLimit;
 static bool inputSuspend;
 static bool pdStop;
@@ -223,7 +229,7 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     // The shared 0x800a owner carries MCA replies and independent port changes.
     bool wanted = owner == SM8750_CONTRACT_OWNER || (portEvents && owner == USBC_PAN_OWNER);
 #if ERHAI_POWER_USE_BQ27Z561
-    wanted = wanted || McaInput::accepts(bytes, size) || McaInput::notified(bytes, size);
+    wanted = wanted || McaInput::accepts(bytes, size, mode != McaMode::Off) || McaInput::notified(bytes, size);
 #endif
 #endif
     if (!wanted || sm8750_qrtr_charger_pd(&generation) != pdUp) return;
@@ -256,6 +262,11 @@ static bool usbDecided;            // the model has decided on the USB fields: i
 #endif
 #if ERHAI_POWER_USE_BQ27Z561
 static McaInput busInput;
+static McaPolicy policy;
+static McaDecision decision{};
+static uint32_t reviewedGeneration, reviewedDrops;
+static uint64_t reviewedAt;
+static bool reviewing() { return mode != McaMode::Off && pianoMcaOs4(sm8750_adsp_metadata_sha256()); }
 static uint64_t directGaugeRefresh;
 static bool publishedRating;
 static constexpr uint64_t kDirectGaugePeriodMs = 5000;
@@ -272,6 +283,38 @@ static void clearMeasurements();
 static Facts facts(uint64_t now);
 #endif
 static void connector(uint64_t now, Sm8750ChargeContract &c = session.contract);
+#if ERHAI_POWER_USE_BQ27Z561
+// One registry object per result, so a reason never describes a different limit.
+static void reportPolicy(McaDecision result, const McaReadings *m = nullptr) {
+    if (mode == McaMode::Off) return;
+    if (!result.safe) policy.invalidate();
+    decision = result;
+    OSDictionary *d = OSDictionary::withCapacity(13);
+    auto put = [&](const char *key, unsigned value) {
+        OSNumber *n = OSNumber::withNumber(value, 32);
+        if (n) { d->setObject(key,n); n->release(); }
+    };
+    if (d) {
+        auto text = [&](const char *key, const char *value) {
+            OSString *s = OSString::withCString(value);
+            if (s) { d->setObject(key,s); s->release(); }
+        };
+        text("Mode","observe");
+        text("Reason",result.reason);
+        put("CeilingMa",result.ceiling);
+        put("NextMa",result.next);
+        if (m) {
+            put("RequestedMa",m->icl); put("AiclRaw",m->aicl);
+            put("BusMv",m->uv/1000); put("BusMa",m->ua/1000);
+            put("Status",m->status); put("Enabled",m->enable);
+            put("AiclEnabled",m->aiclOn); put("Suspended",m->suspend);
+        }
+    }
+    if (!d || !runtime.service->setProperty("PianoChargePolicy",d))
+        runtime.service->removeProperty("PianoChargePolicy");
+    if (d) d->release();
+}
+#endif
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     ChargeModel model = session.model;
     // A new charger service generation cleared the firmware's own state; a
@@ -303,6 +346,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     runtime.service->removeProperty("LastValidSampleUptimeMS");
 #if ERHAI_POWER_USE_BQ27Z561
     busInput.source.revoke(session.contract);
+    reportPolicy({ready ? reviewing() ? "source" : "firmware" : "offline"});
     busInput.cancel(session.contract);
     directGaugeRefresh = 0;
 #else
@@ -657,7 +701,7 @@ static void charge(uint64_t now) {
 #endif
 
 #if ERHAI_POWER_USE_BQ27Z561
-static bq27z561::GaugeReading readPackBus(const unsigned pins[2], bool lockI2c5) {
+static bq27z561::GaugeReading readPackBus(const unsigned pins[2], bool lockI2c5, McaProtection *checks) {
     bq27z561::GaugeReading g;
     sm8750tlmm::I2cBus bus;
     if (lockI2c5) erhai_power_i2c5_lock();
@@ -672,6 +716,15 @@ static bq27z561::GaugeReading readPackBus(const unsigned pins[2], bool lockI2c5)
             if (rc == 0) *out = uint16_t(buf[0] | (uint16_t(buf[1]) << 8));
             return rc;
         });
+        if (checks) {
+            checks->checkAlerts(bus, lockI2c5 ? 0 : 1, ERHAI_POWER_GAUGE_ADDR);
+            if (lockI2c5) {
+                const auto cp = erhaipump::sc8541::probeReadOnly([&](uint8_t reg, uint8_t *out) {
+                    return bus.read(PIANO_MCA_PUMP_ADDRESS, reg, out, 1);
+                });
+                checks->pumpOff = cp.present && !cp.lastError && !cp.switching && !cp.bypass;
+            }
+        }
         bus.close();
     } else {
         g.lastError = -12;
@@ -705,7 +758,18 @@ static void publishGaugeDiag(const char *key, const bq27z561::GaugeReading &g) {
 
 // A port change may arrive while reading the two I2C buses. Only scalar
 // replies and successful UCSI transport ACKs carry no connector event.
-static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &sample, uint64_t now) {
+static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &sample, uint64_t now,
+                         McaProtection &health) {
+    if (busInput.reviewDue() && reviewing()) {
+        constexpr const char *names[2] = {PIANO_MCA_CONNECTORS};
+        for (unsigned i = 0; i < 2; ++i) {
+            int32_t mc = 0;
+            uint64_t at = 0;
+            int rc = sm8750_thermal_connector(names[i], &mc, &at);
+            health.connectorCool[i] = McaProtection::cool(rc, mc, at, uptimeMs());
+        }
+        now = uptimeMs();
+    }
     uint32_t pd;
     bool stable = sm8750_qrtr_charger_pd(&pd) == pdUp && pd == session.pd;
     IOLockLock(runtime.lock);
@@ -717,8 +781,19 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     // from this publication and leave the command for dispatch to resolve.
     if (!stable && sample.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE)
         sm8750_contract_clear_source(&sample);
-    busInput.take(b, input, sample, now, runtime.dropped, stable);
+    McaReadings m{};
+    bool complete = busInput.take(b, input, sample, now, runtime.dropped, stable, &m);
+    const uint32_t lost = runtime.dropped;
     IOLockUnlock(runtime.lock);
+    if (!reviewing()) return;
+    if (!complete) { reportPolicy({sample.valid ? "readings" : "source"}); return; }
+    reviewedAt = sample.updated_ms;
+    reviewedGeneration = sample.generation;
+    reviewedDrops = lost;
+    const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+    const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
+    // Read-only observation has never raised ICL: it can suggest the first step only.
+    reportPolicy(policy.evaluate(sample, session.port, m, health, uptimeMs(), 100, limit, stop), &m);
 }
 
 static bool pollDirectGauges(uint64_t now) {
@@ -726,14 +801,17 @@ static bool pollDirectGauges(uint64_t now) {
     const bool forced = refreshNow;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
-    if (!forced && now < directGaugeRefresh) return false;
+    bool due = busInput.reviewDue() && reviewing();
+    if (!forced && !due && now < directGaugeRefresh) return false;
     directGaugeRefresh = now + kDirectGaugePeriodMs;
 
     const unsigned pinsA[2] = {ERHAI_POWER_GAUGE_A_SDA, ERHAI_POWER_GAUGE_A_SCL};
     const unsigned pinsB[2] = {ERHAI_POWER_GAUGE_B_SDA, ERHAI_POWER_GAUGE_B_SCL};
-    bq27z561::GaugeReading packs[2];
-    packs[0] = readPackBus(pinsA, true);
-    packs[1] = readPackBus(pinsB, false);
+    McaProtection health{};
+    auto &packs = health.pack;
+    packs[0] = readPackBus(pinsA, true, due ? &health : nullptr);
+    packs[1] = readPackBus(pinsB, false, due ? &health : nullptr);
+    if (mode != McaMode::Off) policy.recordSoc(health, __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED));
     publishGaugeDiag("GaugePackA", packs[0]);
     publishGaugeDiag("GaugePackB", packs[1]);
 
@@ -746,7 +824,7 @@ static bool pollDirectGauges(uint64_t now) {
     bool valid = false;
     ChargeView view;
     if (bq27z561::populatePbmState(b, combined, externalOnline, view)) {
-        takeBusInput(b, view.input, c, now);
+        takeBusInput(b, view.input, c, now, health);
         const int gaugeFields[4] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gaugeFields)
             session.readAt[g] = now;
@@ -754,6 +832,7 @@ static bool pollDirectGauges(uint64_t now) {
     }
     if (!valid) {
         busInput.cancel(c);
+        reportPolicy({"pack"});
         sm8750_contract_clear_source(&c);
         invalidate();
     }
@@ -812,7 +891,12 @@ static void pump(uint64_t now) {
     }
 #endif
     if (now >= s.contractRefresh) {
-        sm8750_contract_refresh(&c); s.contractRefresh = now + 5000;
+        sm8750_contract_refresh(&c);
+        s.contractRefresh = now + 5000;
+#if ERHAI_POWER_USE_BQ27Z561
+        // Match the 2 s xiaomi_mca polling interval while checking the guard fields.
+        if (reviewing()) s.contractRefresh = now + 2000;
+#endif
     }
     /* One UCSI transport timeout quarantines the contract until the link is
      * rebuilt. Rebuild it 30 s later, then at doubling intervals up to 8 min
@@ -995,6 +1079,10 @@ static void worker(void *, wait_result_t) {
         // once even when a dropped event was noticed inside a UCSI reply.
         busInput.source.check(session.contract, now, droppedFrames());
         if (publishedRating && !session.contract.valid) directGaugeRefresh = 0;
+        const auto &c = session.contract;
+        if (decision.safe && (now-reviewedAt >= 5000 || !sm8750_contract_fresh(&c,now) ||
+            reviewedGeneration != c.generation || reviewedDrops != dropped || !reviewing()))
+            reportPolicy({"expired"});
         // Drain replies that arrived during I2C before checking UCSI timeouts.
         if (pollDirectGauges(now)) continue;
 #endif
@@ -1002,7 +1090,7 @@ static void worker(void *, wait_result_t) {
 #if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
         if (ready) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
             return sm8750_adsp_send(runtime.channel, p, n);
-        });
+        }, reviewing());
 #endif
         pumpPen(ready, now);
         feedPump(now);
@@ -1092,6 +1180,9 @@ static bool start(IOService *service) {
     uint32_t events = 1;
     PE_parse_boot_argn("erhai-port-events", &events, sizeof(events));
     portEvents = events != 0;
+#if ERHAI_POWER_USE_BQ27Z561
+    mode = mcaMode(PE_boot_args());
+#endif
     PE_parse_boot_argn("erhai-charge-limit", &chargeLimit, sizeof(chargeLimit));
     if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;
     runtime.service = service;

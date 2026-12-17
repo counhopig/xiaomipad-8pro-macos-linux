@@ -590,6 +590,8 @@ c++ -std=c++17 "${flags[@]}" "$power/tests/piano_gauge.cpp" "$OUT/bm.o" -o "$OUT
 "$OUT/t"
 c++ -std=c++17 "${flags[@]}" "$power/tests/mca_source.cpp" -o "$OUT/source"
 "$OUT/source"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_policy.cpp" -o "$OUT/policy"
+"$OUT/policy"
 '''
 
 [[test]]
