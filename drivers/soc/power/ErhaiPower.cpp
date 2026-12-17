@@ -357,6 +357,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             policy.reportModel(put);
             put("RequestedMa",m->icl); put("AiclRaw",m->aicl);
             put("BusMv",m->uv/1000); put("BusMa",m->ua/1000);
+            if (result.demandMinMa) put("DemandMinMa",result.demandMinMa);
             put("Status",m->status); put("Enabled",m->enable);
             put("AiclEnabled",m->aiclOn); put("Suspended",m->suspend);
         }

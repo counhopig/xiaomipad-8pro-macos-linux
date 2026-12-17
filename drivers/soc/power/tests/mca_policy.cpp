@@ -90,6 +90,24 @@ static void port() {
     assert(!s.subscribed);
 }
 static void ramp() {
+    for (unsigned ma : {100u,500u,1000u}) {
+        Rig t;
+        const unsigned minimum = ma == 100 ? 100 : ma == 500 ? 400 : 875;
+        t.follow(ma,minimum*1000-1);
+        for (unsigned i=0; i<5; ++i) t.step();
+        auto d = t.step();
+        assert(d.safe && !d.next && !strcmp(d.reason,"demand") && d.demandMinMa==minimum);
+        if (ma == 500) {
+            t.data.ua = 394000;
+            d = t.step();
+            assert(d.demandMinMa==400 && !d.next);
+        }
+        t.data.ua = minimum*1000;
+        d = t.step();
+        assert(d.next==(ma==100 ? 500 : ma+500) && !d.demandMinMa);
+        t.data.wet = 1;
+        assert(!t.step().demandMinMa);
+    }
     Rig r;
     assert(!r.step().next);
     assert(!r.step(1,false).next);

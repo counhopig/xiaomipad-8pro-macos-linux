@@ -83,6 +83,7 @@ struct McaDecision {
     unsigned ceiling = 0, next = 0;
     bool safe = false, fault = false;
     unsigned fixed9Object = 0, fixed9Ma = 0; // Advertisement only, never a current grant.
+    unsigned demandMinMa = 0; // Only on a demand hold, with the corresponding bus sample.
     // With AICL disabled a weak source can recover as soon as the vote is
     // removed. Never enter a cycle of raising, sagging and retrying.
     static McaDecision inhibit(const char *reason) { return {reason,0,0,false,true}; }
@@ -340,8 +341,13 @@ public:
         // ChargePolicy.c ramp: two fresh decisions, 10 s under each raised
         // limit and demand within max(100 mA, one eighth) of that limit.
         if (expected > 100 && now-since < 10000) return eligible("settling");
-        unsigned slack = expected/8 > 100 ? expected/8 : 100;
-        if (m.ua < 100000 || m.ua/1000 + slack < expected) return eligible("demand");
+        const unsigned slack = expected/8 > 100 ? expected/8 : 100;
+        const unsigned minimum = expected-slack > 100 ? expected-slack : 100;
+        if (m.ua/1000 < minimum) {
+            auto wait = eligible("demand");
+            wait.demandMinMa = minimum;
+            return wait;
+        }
         return eligible("step",next);
     }
 };
