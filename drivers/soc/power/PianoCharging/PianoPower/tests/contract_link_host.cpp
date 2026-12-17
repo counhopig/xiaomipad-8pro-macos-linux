@@ -47,6 +47,9 @@ struct Integration {
     put(McaBusVoltage,int32_t(bus*1000));put(McaBusCurrent,int32_t(icl*1000));
     put(McaType,pd?PIANO_CHG_T_PD:PIANO_CHG_T_SDP);put(McaIcl,iclReadbackOverride<0?int32_t(icl):iclReadbackOverride);put(McaChargeEnable,int32_t(enable));
     put(McaTermVolt,5200);put(McaVerify,0);put(McaTbat,30);put(McaPdState,2);put(McaLpd,0);
+    return snapshot();
+  }
+  LinkView snapshot() {
     LinkView v;v.nowMs=now;v.chargerPdUp=true;v.chargerPdUpMs=1;
     v.contract=&contract;v.safetyFresh=true;v.cpOff=true;v.dtptValid=alerts.complete();v.dtpt=alerts.active();
     v.packs=packs;v.packsFresh=true;v.packsMs=now;v.board=&board;
@@ -323,7 +326,444 @@ static void testDefaultHealth()
   assert(!s.link.st.hold && s.enable);
 }
 
+// The OS4 transport serializes 0x800a writes between complete MCA cycles.
+// Use Integration for UCSI only. No assignment to an MCA value or valid bit.
+struct FixedSession : Integration {
+  enum Change {
+    stable, wet, sleep, shutdown, pdDown, stale, highIcl, pumpOn, alert, stop, missedIcl, negativeIcl, pumpOwner,
+    verifying, noPacks, busNine, sag, missingNine, lowerFirst, badList, listError, wetError, noBus, busyBoard,
+    pumpFirst, busyMipps, pdWrong, pdError, lowEdge, highEdge, noReturn, clipped, frozenInput, sourcing, wrongType,
+    noEnable, statusBad, noThermistor, hot, noAdc, zeroAdc, excessAdc
+  };
+  uint32_t rating, lastSerial = 0, fv = 5200, adcMa = 0;
+  unsigned asks = 0, returns = 0;
+  explicit FixedSession(unsigned options, uint32_t ma = 2000) : rating(ma) {
+    source[1] = fixedPdo(9000,rating);
+    LinkOptions o;
+    o.strictContract = true; o.hv = 1; o.health = true; o.kick = false;
+    o.hvCaps = options & 1;
+    o.sourceMax = o.rp = (options & 2) != 0;
+    link.configure(m,o);
+  }
+
+  uint32_t next(uint8_t *reply, bool write, uint32_t &value) {
+    uint8_t req[276];
+    assert(piano_mca_next(&m,req) == 276);
+    assert(piano_contract_u32(req) == 0x800a && piano_contract_u32(req+4) == 1);
+    assert(piano_contract_u32(req+8) == (write ? 2u : 1u));
+    assert(piano_contract_u32(req+16) == ++lastSerial);
+    for (unsigned i = write ? 24 : 20; i < 276; ++i) assert(!req[i]);
+    for (unsigned i = 0; i < 16; ++i) reply[i] = req[i];
+    piano_contract_put32(reply+20,lastSerial);
+    value = piano_contract_u32(req+20);
+    return piano_contract_u32(req+12);
+  }
+
+  void sample(Change c = stable) {
+    piano_mca_clamp_pdos(&m,c == clipped);
+    if (m.cursor >= McaFields) piano_mca_refresh(&m);
+    const auto before = m.cycles;
+    for (unsigned i = 0; m.cycles == before; ++i) {
+      assert(i < McaFields);
+      uint8_t reply[280]{};
+      uint32_t v = 0;
+      const uint32_t prop = next(reply,false,v);
+      if ((c == noEnable && prop == 0x2003) || (c == noAdc && prop == 0x20004) ||
+          (c == noThermistor && prop == 0x202a) || (c == missedIcl && prop == 0x2008) || (c == listError && prop == 0x21012) ||
+          (c == pdError && prop == 0x2100e) ||
+          (c == wetError && prop == 0x2000a) || (c == noBus && prop == 0x20002))
+        piano_contract_put32(reply+16,1);
+      switch (prop) {
+      case 0x20002:
+        v = c == lowEdge ? 4749999 : c == highEdge ? 5500001 : (c == sag ? 4300 : c == busNine ? 9000 : bus) * 1000;
+        break;
+      case 0x20004: v = c == noAdc || c == zeroAdc ? 0 : c == excessAdc ? 500001 : (adcMa ? adcMa : icl) * 1000; break;
+      case 0x2019: v = c == frozenInput; break;
+      case 0x21021: v = c == sourcing; break;
+      case 0x2000c: v = c == wrongType ? 1 : 10; break;
+      case 0x2100e: v = c == pdWrong ? 1 : 2; break;
+      case 0x21012: {
+        // OS4 groups the APDO first. UCSI puts fixed 9 V second and the APDO last.
+        const uint32_t rows[] = {3300,11000,3000,5000,5000,3000,9000,9000,
+                                 c == lowerFirst ? 800u : c == badList ? 0u : c == clipped ? 6000u : rating,9000,9000,rating};
+        const unsigned n = c == missingNine ? 6 : (c == lowerFirst || c == badList) ? 12 : 9;
+        for (unsigned j = 1; j < n; ++j) {
+          if (c == noReturn && j >= 3 && j < 6) continue;
+          piano_contract_put32(reply+24+4*j,rows[j]);
+        }
+        v = rows[0]; break;
+      }
+      case 0x2008: v = c == negativeIcl ? UINT32_MAX : c == highIcl ? 1500 : icl; break;
+      case 0x2001: v = c == statusBad ? 0 : 3; break;
+      case 0x2003: v = enable; break;
+      case 0x2007: v = fv; break;
+      case 0x202a: v = c == hot ? 46 : 30; break;
+      case 0x21002: v = c == verifying; break;
+      case 0x2000a: v = c == wet; break;
+      default: break;
+      }
+      piano_contract_put32(reply+24,v);
+      auto rc = piano_mca_receive(&m,reply,sizeof(reply));
+      assert(rc == McaAnswer || rc == McaCycleDone);
+    }
+  }
+
+  void evaluate(Change c = stable) {
+    auto v = snapshot();
+    v.willSleep = c == sleep; v.shutdown = c == shutdown;
+    v.chargerPdUp = c != pdDown; v.safetyFresh = c != stale;
+    v.cpOff = c != pumpOn; v.cpBuckOwned = c == pumpOwner;
+    v.cpFirst = c == pumpFirst; v.mippsBusy = c == busyMipps;
+    v.dtpt = c == alert; v.packsFresh = c != noPacks;
+    link.cfg.admin_stop = c == stop;
+    if (c == busyBoard) m.board_done = 0;
+    LinkOutcome o;
+    link.step(m,v,o);
+    assert(o.decided || o.waitingBoard || o.waitingPd || c == busyBoard || c == pdDown);
+  }
+
+  void tickWire(Change c = stable) {
+    now += 5000;
+    observe();
+    link.checkContract(m,contract,now);
+    sample(c);
+    evaluate(c);
+  }
+  bool queuedNine() const {
+    for (unsigned i = m.sent_write ? 1 : 0; i < m.queued; ++i)
+      if (m.queue[i].property == 0x21019 && m.queue[i].value == 9000) return true;
+    return false;
+  }
+  void replyTo(uint8_t *r, bool late = false) {
+    assert(piano_mca_receive(&m,r,280) == (late ? McaLateWritten : McaWritten));
+    link.answered(m,now,late);
+  }
+
+  void drain(bool move = true) {
+    while (m.queued) {
+      uint8_t reply[280]{};
+      uint32_t word;
+      const auto id = next(reply,true,word);
+      link.sent(m);
+      switch (id) {
+      case 0x2008: icl = word; break;
+      case 0x2005: fcc = word; break;
+      case 0x2003: enable = word; break;
+      case 0x2007: fv = 2 * word - 3600; break;
+      case 0x21019: {
+        const bool high = word == 9000;
+        assert(high || word == 5000);
+        assert(icl <= 500 && fcc <= 500);
+        if (high) ++asks; else ++returns;
+        // Simulate only the fixed-voltage helper's argument and a matching source.
+        // A successful reply need not change either the RDO or the measured voltage.
+        const uint32_t offer = high ? rating : 3000;
+        if (move) {bus = word; rdo = fixedRdo(high ? 2 : 1,offer < 1600 ? offer : 1600);}
+        break;
+      }
+      default: std::fprintf(stderr,"unexpected word %x/%u\n",id,word); assert(false);
+      }
+      replyTo(reply);
+    }
+  }
+
+  void awaitRequest() {
+    for (unsigned i = 0; i < 12; ++i) {
+      tickWire();
+      if (queuedNine()) {
+        assert(contract.mv == 5000 && contract.ma == 3000 && bus == 5000);
+        assert(icl <= 500 && fcc <= 500 && link.in.icl_ma == int(icl));
+        assert(m.pdos == 3 && m.pdo[2][0] == 9000 && link.in.fixed9_object == 2);
+        return;
+      }
+      drain();
+    }
+    assert(false);
+  }
+};
+
+static void fixedInFlight(unsigned options) {
+  using S = FixedSession;
+  for (bool late : {false,true}) for (bool refused : {false,true}) {
+    S run(options);
+    run.awaitRequest();
+    uint8_t reply[280]{};
+    uint32_t word;
+    assert(run.next(reply,true,word) == 0x21019 && word == 9000);
+    run.link.sent(run.m);
+    piano_contract_put32(reply+20,run.lastSerial+1);
+    assert(piano_mca_receive(&run.m,reply,280) == McaIgnored);
+    piano_contract_put32(reply+20,run.lastSerial);
+    run.now += 100;
+    run.link.requestDecision();
+    run.evaluate(S::stop);
+    assert(run.m.sent_write && run.m.queued && run.m.queue[0].value == 9000 && !run.queuedNine());
+    assert(run.link.st.pending & (1u << PIANO_CHG_S_VOLT));
+    piano_contract_put32(reply+16,refused ? 7 : 0);
+    if (late) run.link.timeout(run.m);
+    else run.replyTo(reply);
+    run.drain();
+    if (!refused) {
+      run.bus = 9000;
+      run.rdo = fixedRdo(2,1600);
+    }
+    for (unsigned i = 0; i < 5 && !run.returns; ++i) {
+      run.tickWire(S::stop);
+      if (!i && late) {
+        const bool pending = run.link.st.pending & (1u << PIANO_CHG_S_VOLT);
+        run.replyTo(reply,true);
+        assert(bool(run.link.st.pending & (1u << PIANO_CHG_S_VOLT)) == pending);
+      }
+      assert(!run.queuedNine());
+      run.drain();
+    }
+    assert(!run.asks && run.returns == 1 && run.bus == 5000);
+    run.tickWire(S::stop);
+    assert(run.link.st.volt_set_value == 5000 && run.contract.mv == 5000);
+  }
+  // A success with neither, or just one, of the two observations at 9 V.
+  for (int change : {0,1,2}) {
+    S run(options);
+    run.awaitRequest();
+    run.drain(false);
+    assert(run.asks == 1 && run.link.st.volt_set_value == 9000);
+    if (change == 1) run.rdo = fixedRdo(2,1600);
+    if (change == 2) run.bus = 9000;
+    for (unsigned i = 0; i < 6 && !run.returns; ++i) {
+      run.tickWire();
+      assert(run.link.st.hv != PIANO_CHG_HV_ON && !run.queuedNine());
+      run.drain();
+      assert(run.icl <= 500 && run.fcc <= 500);
+    }
+    assert(run.returns == 1 && run.bus == 5000);
+  }
+}
+
+static void fixedNeighbours(unsigned options) {
+  using S = FixedSession;
+  S run(options);
+  run.awaitRequest();
+  // A cache failure cancels just the fixed raise, leaving lower limits and a stop in order.
+  assert(!piano_mca_queue(&run.m,0x2008,100,4));
+  assert(!piano_mca_queue(&run.m,0x2005,500,4));
+  assert(!piano_mca_queue(&run.m,0x2003,0,1));
+  run.now += 100;
+  run.sample(S::listError);
+  run.evaluate();
+  assert(!run.queuedNine() && run.m.queued == 3);
+  assert(run.m.queue[0].property == 0x2008 && run.m.queue[1].property == 0x2005 && run.m.queue[2].property == 0x2003);
+  run.drain();
+  assert(!run.asks && run.icl == 100 && run.fcc == 500 && !run.enable);
+
+  S returning(options);
+  returning.awaitRequest();
+  returning.drain();
+  returning.tickWire();
+  returning.drain();
+  assert(returning.link.st.hv == PIANO_CHG_HV_ON);
+  for (unsigned i = 0; i < 6 && !returning.returns; ++i) {
+    returning.now += 5000;
+    returning.observe();
+    returning.link.checkContract(returning.m,returning.contract,returning.now);
+    returning.sample(S::listError);
+    returning.evaluate(S::stop);
+    returning.drain(false);
+  }
+  assert(returning.returns == 1 && returning.bus == 9000 && returning.icl <= 500);
+}
+
+static void fixedCurrentQueue() {
+  using S = FixedSession;
+  unsigned missed = 0;
+  for (unsigned options = 0; options < 4; ++options) for (unsigned sent = 0; sent <= 2; ++sent) {
+    S run(options);
+    for (unsigned i = 0; i < 12 && (run.icl != 500 || run.fcc != 500); ++i) {
+      run.tickWire();
+      assert(!run.queuedNine());
+      run.drain();
+    }
+    assert(run.icl == 500 && run.fcc == 500);
+    // While VERIFY_PROCESS blocks the voltage step the 5 V plan queues its ordinary 1500 mA pair.
+    run.tickWire(S::verifying);
+    assert(run.m.queued == 2 && run.m.queue[0].property == 0x2008 && run.m.queue[1].property == 0x2005);
+    for (unsigned i = 0; i < 2; ++i) assert(run.m.queue[i].value == 1500);
+    run.now += 10001; // beyond ChargePolicy.c PENDING_MS, before the source snapshot expires
+    run.sample();
+    uint8_t reply[280]{};
+    if (sent) {
+      uint32_t word;
+      assert(run.next(reply,true,word) == 0x2008 && word == 1500);
+      run.link.sent(run.m);
+      if (sent == 2) run.link.timeout(run.m);
+    }
+    run.evaluate();
+    assert(piano_contract_fresh(&run.contract,run.now));
+    if (run.queuedNine() || run.m.queued != unsigned(sent == 1)) {
+      std::fprintf(stderr,"stale currents options=%u sent=%u queued=%u nine=%d\n",
+                   options,sent,run.m.queued,run.queuedNine());
+      ++missed;
+      continue;
+    }
+    if (sent) {
+      assert((sent == 1) == bool(run.m.sent_write));
+      if (sent == 2) {
+        run.tickWire();
+        assert(run.m.late_pending && !run.queuedNine());
+      }
+      run.replyTo(reply,sent == 2);
+      assert(run.link.st.icl_set == 1500 && !run.queuedNine());
+      run.icl = 1500;
+      run.tickWire();
+      assert(!run.queuedNine());
+      run.drain();
+      assert(run.icl <= 500 && !run.asks);
+    } else {
+      run.tickWire();
+      assert(run.queuedNine());
+      run.drain();
+      assert(run.asks == 1);
+    }
+  }
+  assert(!missed);
+}
+
+static void fixedRestart() {
+  using S = FixedSession;
+  S run(1);
+  run.link.cfg.kick = 1;
+  run.adcMa = 300;
+  for (auto &pack : run.packs) pack.currentMa = 0;
+  for (unsigned i = 0; i < 12 && run.enable; ++i) {
+    run.tickWire(S::verifying);
+    run.drain();
+  }
+  assert(!run.enable && run.link.st.kick_stage == PIANO_CHG_KICK_STOPPING);
+  run.tickWire();
+  run.drain();
+  assert(run.enable && run.icl == 500 && run.fcc == 500 && !run.asks);
+  run.tickWire();
+  assert(run.link.plan.kick_events & PIANO_CHG_KICK_EV_RESUMED);
+  // Enabling the charger can lose its FCC. kick() invalidated the last ACK during this very decision.
+  assert(!run.link.st.fcc_set && !run.queuedNine() && !run.link.plan.fixed9_ready);
+  run.drain();
+  run.tickWire();
+  assert(!run.queuedNine());
+  run.drain();
+  assert(run.link.st.fcc_set == 500);
+  run.tickWire();
+  assert(run.queuedNine());
+}
+
+static void fixedReducedContract() {
+  using S = FixedSession;
+  for (bool highLimit : {false,true}) {
+    S run(0);
+    auto step = [&] {
+      run.now += 1000;
+      run.observe();
+      run.link.checkContract(run.m,run.contract,run.now);
+      run.sample();
+      run.evaluate();
+    };
+    run.awaitRequest();
+    assert(run.link.st.transition_ma == 500);
+    run.rdo = fixedRdo(1,100);
+    step();
+    assert(!run.queuedNine() && !run.link.plan.fixed9_ready && run.contract.ma == 100 && run.link.st.transition_ma == 100);
+    run.drain();
+    assert(run.icl == 100 && !run.asks);
+    if (highLimit) run.icl = 500;
+    run.adcMa = 500;
+    step();
+    assert(!run.queuedNine() && run.link.st.transition_ma == 100 && run.link.plan.fixed9_ready == !highLimit);
+    // Widening the 5 V contract again while waiting must not relax the tightened transition bound.
+    run.rdo = fixedRdo(1,3000);
+    step();
+    assert(!run.queuedNine() && run.link.st.transition_ma == 100 && run.link.plan.fixed9_ready == !highLimit);
+    if (highLimit) {
+      run.drain();
+      assert(run.icl == 100 && !run.asks);
+    }
+    run.adcMa = 100;
+    step();
+    assert(run.link.plan.fixed9_ready && run.queuedNine() && run.link.st.transition_ma == 100);
+  }
+}
+
+static void fixedSession() {
+  fixedReducedContract();
+  fixedRestart();
+  fixedCurrentQueue();
+  using S = FixedSession;
+  unsigned missed = 0;
+  for (unsigned options = 0; options < 4; ++options) {
+    fixedInFlight(options);
+    for (unsigned change = S::wet; change <= S::excessAdc; ++change) {
+      S run(options,change == S::clipped ? 5000 : 2000);
+      run.awaitRequest();
+      const auto gen = run.contract.generation;
+      const auto c = S::Change(change);
+      // A new cycle runs ahead of the already queued voltage word.
+      run.now += 100;
+      run.sample(c);
+      run.evaluate(c);
+      assert(run.contract.generation == gen && run.contract.mv == 5000);
+      if (run.queuedNine()) {
+        std::fprintf(stderr,"stale OS4 fixed request options=%u change=%u\n",options,change);
+        ++missed;
+        continue;
+      }
+      run.drain();
+      assert(!run.asks);
+      // Another full cycle with the same failing input must not resurrect the cancelled request.
+      // On board loss setup owns the next cycle instead.
+      for (unsigned i = 0; c != S::busyBoard && i < 3; ++i) {
+        run.tickWire(c);
+        assert(!run.queuedNine());
+        run.drain();
+        assert(!run.asks);
+      }
+    }
+    for (auto c : {S::missingNine,S::lowerFirst,S::badList,S::listError,S::noReturn,S::clipped,S::pdError,S::pdWrong}) {
+      S run(options,c == S::clipped ? 5000 : 2000);
+      for (unsigned i = 0; i < 8; ++i) {
+        run.tickWire(c);
+        if (run.queuedNine()) {
+          std::fprintf(stderr,"new OS4 fixed request options=%u change=%u\n",options,unsigned(c));
+          ++missed;
+          break;
+        }
+        run.drain();
+      }
+      assert(!run.asks);
+    }
+    for (uint32_t ma : {1200u,1600u,2000u,3000u}) {
+      S run(options,ma);
+      run.awaitRequest();
+      run.now += 100; run.sample(); run.evaluate();
+      assert(run.queuedNine());
+      const auto decisions = run.link.decisions;
+      pianopower::LinkOutcome o;
+      run.link.step(run.m,run.snapshot(),o);
+      assert(!o.decided && decisions == run.link.decisions && run.queuedNine());
+      run.drain();
+      assert(run.asks == 1 && run.link.st.hv == PIANO_CHG_HV_ASKED);
+      run.tickWire(); run.drain();
+      assert(run.contract.ma == (ma < 1600 ? ma : 1600));
+      assert(run.link.st.hv == PIANO_CHG_HV_ON && run.icl <= run.contract.ma);
+      for (unsigned i = 0; i < 6 && !run.returns; ++i) {run.tickWire(S::stop); run.drain();}
+      assert(run.returns == 1 && run.bus == 5000);
+      run.tickWire(S::stop);
+      assert(run.contract.mv == 5000 && !run.queuedNine());
+    }
+  }
+  assert(!missed);
+  for (unsigned options = 0; options < 4; ++options) fixedNeighbours(options);
+  std::puts("OS4 fixed: binary source and barrier changes, ordered dispatch, independent contract and voltage, withdrawal PASS");
+}
+
 int main() {
+  fixedSession();
   pd_cc2_rp_cc1_replug_no_zero();
   quarantine_recovery();
   testReverseCodec();

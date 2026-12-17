@@ -1469,7 +1469,12 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
         return pd_buck ? s->hv_ma : umin(s->hv_ma, PIANO_CHG_ICL_CAP);
     }
     if (s->hv == PIANO_CHG_HV_ASKED) {
-        if (now < s->hv_asked_ms + HV_SETTLE_MS) return 0;
+        if (now < s->hv_asked_ms + HV_SETTLE_MS) {
+            /* Waiting for a possibly sent request isn't permission to send one. Revalidate the original offer. */
+            if (at5 && !pps) s->transition_ma = umin(s->transition_ma, umin(in->contract_ma, budget));
+            p->fixed9_ready = at5 && !pps && !in->cp_first && s->ladder_obj == in->fixed9_object && s->hv_ma == budget;
+            return 0;
+        }
         buck_request_failed(c, in, s, p, PIANO_CHG_FALLBACK_TIMEOUT);
         return 0;
     }
@@ -1510,6 +1515,7 @@ static uint32_t strict_hv(const PianoChargeConfig *c, const PianoChargeInput *in
     s->pps_acked = 0;
     s->pps_failed = 0;
     s->ladder_obj = (uint8_t)object;
+    p->fixed9_ready = !pps;
     want_volt(s, pps ? PIANO_CHG_PPS : PIANO_CHG_PD_FIXED,
               pps ? piano_charge_pps_word(HV_MV, budget) : HV_MV);
     p->events |= PIANO_CHG_EV_HV_ASKED;
@@ -2735,6 +2741,10 @@ static void decide_inner(const PianoChargeConfig *c, const PianoChargeInput *in,
         if (!recharge || s->kick_stage != PIANO_CHG_KICK_IDLE) kick(c, in, s, p, now, &t, charge_ok, held);
     }
     plan_fv(c, in, s, p, now, &t);
+    /* kick() can invalidate the FCC acknowledgment on resume. Check the final barrier, even while waiting. */
+    if (p->fixed9_ready && (!s->contract_transition || s->voltage_observe_hold || !strict_voltage_ready(c, in, s) ||
+                           s->volt_want_prop != PIANO_CHG_PD_FIXED || s->volt_want_value != HV_MV))
+        p->fixed9_ready = 0;
     /* the stop's read-back: 0x2003 reads 0 and yet the packs take current a minute later */
     if (!charge_ok && !s->stop_noted && s->enable_set == 0 && (in->valid & PIANO_CHG_IN_ENABLE) && !in->enable &&
         (in->valid & PIANO_CHG_IN_GAUGES) && in->ibat_ma > STOP_LEAK_MA && now >= s->off_since_ms + STOP_CHECK_MS) {

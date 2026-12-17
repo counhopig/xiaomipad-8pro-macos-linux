@@ -466,6 +466,7 @@ typedef struct {
     uint8_t kick_stage, kick_count;
     int32_t kick_ibat_ma, kick_spare_ma;
     uint8_t own_bus;       /* cfg.own_bus and PIANO_CHG_IN_OWN_BUS: this decision took the bus as our own (nothing attached) */
+    uint8_t fixed9_ready;  /* this decision still permits dispatch of the strict fixed request from 5 V */
 } PianoChargePlan;
 
 void piano_charge_init(PianoChargeState *s);

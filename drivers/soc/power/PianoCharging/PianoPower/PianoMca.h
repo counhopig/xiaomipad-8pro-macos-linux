@@ -171,6 +171,7 @@ typedef struct {
     uint32_t ignored_answers, ignored_opcode, ignored_property, ignored_seq, ignored_retcode, ignored_in_flight;
     uint8_t unsuspend_allowed, unsuspend_tries;
     uint8_t cp_mca, cp_high_current, cp_buck_owned, fast_buck, full_buck;
+    uint8_t fixed_clamped;           /* a fixed rating in this list was normalized, unsuitable for exact comparison */
     uint8_t pdo_clamp;               /* piano-power-pdo-mca: clamp vendor objects to policy limits */
     uint8_t board_allowed, board_done, board_tries;   /* the board configuration: bit 0 CP state, 1 OTG, 2 CID */
     uint8_t icl_tries, fcc_tries, enable_tries;

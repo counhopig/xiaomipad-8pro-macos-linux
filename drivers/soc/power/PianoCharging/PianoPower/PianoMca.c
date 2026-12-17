@@ -761,7 +761,7 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
         m->errors++;
         m->valid &= ~(1u << field);
     } else if (field == McaPdos) {
-        m->pdos = 0;
+        m->pdos = m->fixed_clamped = 0;
         zero(m->pdo, sizeof m->pdo);
         int good = have >= 7 * 12;
         uint32_t odd = 0;
@@ -774,7 +774,10 @@ int piano_mca_receive(PianoMca *m, const uint8_t *data, uint32_t length)
             if (!lo && !hi && !ma) {if (!i) break; continue;}
             /* Keep the vendor APDO's cable capability for CP. Standard RDO decoding still caps it at 5 A. */
             const uint32_t cap = m->cp_mca && lo != hi ? 6000u : 5000u;
-            if ((m->pdo_clamp || (m->cp_mca && lo != hi)) && ma > cap && ma <= (lo == hi ? 10230u : 6350u)) ma = cap;
+            if ((m->pdo_clamp || (m->cp_mca && lo != hi)) && ma > cap && ma <= (lo == hi ? 10230u : 6350u)) {
+                if (lo == hi) m->fixed_clamped = 1;
+                ma = cap;
+            }
             if (lo < 3300 || hi < lo || hi > 21000 || !ma || ma > cap) {
                 if (!i) {good = 0; break;}
                 odd |= 1u << i;

@@ -492,6 +492,7 @@ class ChargeLink {
     }
     const bool handover = v.willSleep || v.shutdown;
     if (!v.chargerPdUp) {
+      if (cfg.strict_contract) discardUnsent(m, PIANO_MCA_PD_FIXED, 9000);
       if (st.volt_want_prop == PIANO_CHG_PPS || cfg.hv_caps || m.source_aicl) cancelQueued(m);
       if (!pdNoted_) {pdNoted_ = true; o.waitingPd = true;}
       if (handover) o.handoverReady = !st.disabled && !st.pending && !m.queued && !m.sent_write && !(cfg.writes && cfg.limit);
@@ -510,6 +511,7 @@ class ChargeLink {
       if (online != online_) {requestDecision(); online_ = online;}
     }
     if (!piano_mca_board_settled(&m)) {
+      if (cfg.strict_contract) discardUnsent(m, PIANO_MCA_PD_FIXED, 9000);
       if (!boardNoted_) {boardNoted_ = true; o.waitingBoard = true;}
       if (handover) o.handoverReady = false;
       return;
@@ -538,16 +540,20 @@ class ChargeLink {
     if (st.disabled && st.enable_set == 1) st.enable_set = 0xff;
     if (v.shutdown) piano_charge_shutdown(&cfg, &in, &st, &plan);
     else piano_charge_decide(&cfg, &in, &st, &plan);
+    // Inspect the surviving codec work before any broader cancellation can hide a stale current pair.
+    const bool currents = plan.fixed9_ready && fixedCurrentsPending(m);
     if (buckPps && (handover || st.volt_want_prop != PIANO_CHG_PPS ||
                     !(in.valid & PIANO_CHG_IN_CONTRACT))) cancelQueued(m);
     const bool pdBuckPlan = plan.cls == PIANO_CHG_C_PD || plan.cls == PIANO_CHG_C_PD_PPS;
     if (!v.cpBuckOwned && (m.source_aicl || (cfg.hv_caps && (handover || buckFixed || buckPps || pdBuckPlan || plan.fv_mv))) &&
         ((buckFixed && st.volt_want_value != 9000) || unsafeBuckWrites(m))) cancelQueued(m);
+    const bool allow9 = !cfg.strict_contract || (!handover && !plan.resync && !currents && fixed9Ready(m));
     decisions++;
     o.decided = true;
     o.events = plan.events;
     if (newCycle) readBack(m, o);
     if (plan.resync && !v.shutdown) {
+      if (cfg.strict_contract) discardUnsent(m, PIANO_MCA_PD_FIXED, 9000);
       // the writes go to the new generation instead (the policy forgets this one when the generation moves)
       o.resync = true;
       resyncs++;
@@ -555,8 +561,13 @@ class ChargeLink {
       hold = false;
       return;
     }
+    bool skipped9 = false;
     for (unsigned i = 0; i < plan.writes; ++i) {
       const PianoChargeWrite &w = plan.write[i];
+      if (!allow9 && w.property == PIANO_MCA_PD_FIXED && w.value == 9000) {
+        skipped9 = true;
+        continue;
+      }
       // A policy deadline can expire before the stop reaches the transport. In that case
       // drop the unsent stop instead of replacing it with an unowned lift. A recharge pulse
       // (planned only when !disabled) is not lifting a stop.
@@ -593,6 +604,8 @@ class ChargeLink {
       discardUnsent(m, PIANO_CHG_ENABLE, 0);
       st.disabled = 0;
     }
+    // Drop after queuing: a newly planned withdrawal may have replaced the stale word in its slot.
+    if (!allow9) discardUnsent(m, PIANO_MCA_PD_FIXED, 9000, skipped9);
     hold = plan.hold_awake && !handover;
     o.handoverReady = handover && plan.sleep_ready && !m.queued && !m.sent_write;
     if (plan.cls != shown_.cls || plan.icl_ma != shown_.icl || plan.fcc_ma != shown_.fcc || plan.hv != shown_.hv ||
@@ -783,7 +796,7 @@ class ChargeLink {
   }
 
  private:
-  void discardUnsent(PianoMca &m, uint32_t property, uint32_t value)
+  void discardUnsent(PianoMca &m, uint32_t property, uint32_t value, bool skipped = false)
   {
     const int slot = piano_charge_write_slot(property);
     unsigned dst = 0;
@@ -796,12 +809,50 @@ class ChargeLink {
     }
     // sleep_ready was computed before cancellation. A lone unsent command has no readback to wake the caller.
     if (lastHandover_ && !plan.sleep_ready && dst != m.queued) requestDecision();
-    if (!survives && slot >= 0 && dst != m.queued) st.pending &= uint8_t(~(1u << slot));
+    if (!survives && slot >= 0 && (skipped || dst != m.queued)) st.pending &= uint8_t(~(1u << slot));
     m.queued = uint8_t(dst);
   }
 
   bool ppsEnabled() const {return piano_charge_pps_enabled(&cfg);}
   bool mode2Pps() const {return cfg.hv == 2 && st.volt_want_prop == PIANO_CHG_PPS;}
+
+  bool fixedCurrentsPending(PianoMca &m)
+  {
+    // A policy pending deadline can expire before the queued word leaves the codec.
+    // Preserve sent operations and lower limits. Wait for a fresh sample before a fixed raise.
+    bool pending = m.late_pending && !m.late_replaced &&
+                   (m.late_property == PIANO_MCA_ICL || m.late_property == PIANO_MCA_FCC);
+    for (unsigned i = m.queued; i; --i) {
+      const auto w = m.queue[i - 1];
+      if (w.property != PIANO_MCA_ICL && w.property != PIANO_MCA_FCC) continue;
+      pending = true;
+      if (w.value > (w.property == PIANO_MCA_ICL ? plan.icl_ma : plan.fcc_ma))
+        discardUnsent(m, w.property, w.value);
+    }
+    return pending;
+  }
+
+  bool fixed9Ready(const PianoMca &m) const
+  {
+    // OS4 405/406 0x21019 takes the first fixed match cached by 0x21012, not the UCSI position.
+    // A damaged earlier tuple can hide that match. Reject the whole list if any row was unusable.
+    // A fixed 5 V return must also fit the reduced current. A clamped rating cannot establish a match.
+    // Reuse McaPolicy.h's 5 V source and charger checks before mV/mA truncation.
+    // The acknowledged ICL is a vote. Require the independent bus ADC inside the transition budget too.
+    auto has = [&](int f) { return piano_mca_has(&m, f) != 0; };
+    const auto type = m.value[McaType];
+    return plan.fixed9_ready && in.contract_mv == 5000 &&
+           has(McaType) && (type == PIANO_CHG_T_PD || type == PIANO_CHG_T_PPS || type == PIANO_CHG_T_PD_VERIFY) &&
+           has(McaChargeEnable) && m.value[McaChargeEnable] == 1 && has(McaInputSuspend) && !m.value[McaInputSuspend] &&
+           has(McaOtgPlugin) && !m.value[McaOtgPlugin] && has(McaStatus) && m.value[McaStatus] >= 1 && m.value[McaStatus] <= 3 &&
+           has(McaTbat) && m.value[McaTbat] >= 15 && m.value[McaTbat] <= 45 &&
+           has(McaBusCurrent) && m.value[McaBusCurrent] > 0 && uint32_t(m.value[McaBusCurrent]) <= st.transition_ma * 1000 &&
+           has(McaBusVoltage) && m.value[McaBusVoltage] >= 4750000 && m.value[McaBusVoltage] <= 5500000 &&
+           has(McaPdState) && m.value[McaPdState] == 2 &&
+           has(McaPdos) && !(m.value[McaPdos] >> 8) && in.fixed9_ma &&
+           !m.fixed_clamped && st.transition_ma && piano_mca_pdo_fixed(&m, 5000) >= st.transition_ma &&
+           piano_mca_pdo_fixed(&m, 9000) == in.fixed9_ma;
+  }
 
   bool unsafeBuckWrites(const PianoMca &m) const
   {
