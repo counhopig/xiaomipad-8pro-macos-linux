@@ -133,7 +133,15 @@ If input stays low, keep the same charger and cable connected, wait about 30 sec
 - In PD mode, **USB power mode** may be accompanied by a **PD request object (RDO)**. Check the contract row for the voltage and current the driver could verify. A request can appear without a verified contract.
 - The optional JSON keys, in order, are `inputLimitRequestMa`, `aiclStatusRaw`, `usbPowerOperationMode` and `activeRdo`.
 
-These changes only observe the charger. Registration of the SC8541 service alone cannot confirm fast charging.
+#### Reading the 5 V policy
+
+**Active control is off by default.** HardwareDiag only displays the driver's last decision. Older builds and missing reports can leave this section blank. The SC8541 probe is read-only. Service registration alone cannot confirm fast charging.
+
+- **Observe** (`piano-power-policy=observe`) shows the limiting condition, ceiling and possible next step. If it suggests 500 mA, check USB input for the actual current.
+- **Active** (`piano-power-policy=1`) has only been simulated on the build host. The reported 2 W issue still needs device verification. An increase requires matching OS4 firmware, a verified 5 V PD source and protection checks on both batteries. The driver requests input limits in steps from a 100 mA baseline up to 1500 mA. It never requests higher voltage or enables the charge pump.
+- Increases stop when either pack reaches 80% or a lower user limit. Both packs must fall at least five percentage points below that limit before reassessment. If conditions change the driver attempts to withdraw its own request. Disconnection or shutdown can prevent recovery. An unanswered increase may prevent sleep for the rest of this boot.
+
+The `power` item's `metrics.chargePolicy` can include `mode`, `reason`, `ceilingMa` and an observation-only `nextMa`. Active reports can also include `state`, the expected limit `expectedMa`, a pending `targetMa` and the cause of a block in `inhibitedBy`. Use the USB input row for measured current. `metrics.mcaHandoverUnconfirmed` records a missed handover confirmation during this boot, even after later recovery.
 
 ### Camera and light checks
 

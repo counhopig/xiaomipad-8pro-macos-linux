@@ -117,7 +117,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
 | 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | CoreAudio、ADSP | 四路 FS19xx 功放与 VA DMIC 输入路径 | `drivers/board/piano/audio/`、`drivers/soc/audio/` |
-| 电池与充电 | 双 BQ27Z561、小米 MCA、SC8541 | 从电量计计算电池净功率。UCSI 确认本机受电后，配对读取 USB 电压和电流。SC8541 仅做只读探测。 | `drivers/soc/power/` |
+| 电池与充电 | 双 BQ27Z561、小米 MCA、SC8541 | 从电量计计算电池净功率。UCSI 确认本机受电后，配对读取 USB 电压和电流。MCA 策略默认关闭。观察模式只计算建议。主动模式仅在匹配的 OS4 固件与已核验的 5 V 供电下分档请求输入限流，读取反馈并在条件失效时尝试恢复。SC8541 仅做只读探测。 | `drivers/soc/power/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8866 双背光同步与显示熄屏/唤醒 | `drivers/board/piano/backlight/` |
 | 环境光与屏幕旋转 | `IOHIDEventService`、`sm8750-rotated` | 传感器以 lux 上报照度，供 CoreBrightness 使用。自动亮度调节仍待实测。加速度计支持四向旋屏，触控坐标跟随旋转需启用 `piano-touch-rotate=1`（默认关闭）。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
 | 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键唤醒、合上键盘盖熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/piano/input/`、`drivers/soc/power/` |

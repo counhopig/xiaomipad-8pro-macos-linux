@@ -133,7 +133,15 @@ python3 tools/install \
 - **USB 供电模式** 为 PD 时可看到 **PD 请求对象（RDO）**。只有「协商档位」能确认驱动核验出的电压和电流。即使有请求对象，协商档位也可能缺失。
 - JSON 中对应的可选字段依次为 `inputLimitRequestMa`、`aiclStatusRaw`、`usbPowerOperationMode` 和 `activeRdo`。
 
-本次改动只读取充电数据。看到 SC8541 服务已注册，也无法据此确认快充已启动。
+#### 如何看 5 V 策略
+
+**日用版默认关闭主动控制。** HardwareDiag 只显示驱动上次的判断。旧版或没有有效报告时可能看不到这一栏。SC8541 的探测是只读的，服务已注册也不能证明快充已启动。
+
+- **只读观察**（`piano-power-policy=observe`）显示限制原因、策略上限和可能的下一档。建议 500 mA 时，实际输入仍以「USB 输入」为准。
+- **主动控制**（`piano-power-policy=1`）仅在主机上做过模拟验证，尚未确认能解决约 2 W 的输入问题。它只对匹配的 OS4 固件、已核验的 5 V PD 电源及通过保护检查的双电池尝试提流。限流从 100 mA 基线分档请求，最高 1500 mA。不请求升压，不启用电荷泵。
+- 任一电池达到 80% 或更低的用户上限时，策略暂停提流。两块电池都低于上限至少 5 个百分点后才重新评估。条件失效时，驱动会尝试撤销自己的请求。设备断连或关机时无法保证恢复成功。未确认的提流请求可能让本次启动一直无法休眠。
+
+`power` 项的 `metrics.chargePolicy` 可显示模式 `mode`、判断 `reason`、上限 `ceilingMa` 和只读建议 `nextMa`。主动模式还有 `state`、预期限流 `expectedMa`、待确认请求 `targetMa` 和禁止提流的原因 `inhibitedBy`。这些字段都不能代替实测电流。`metrics.mcaHandoverUnconfirmed` 表示本次启动曾无法确认电源交接，即使后来已恢复也会保留。
 
 ### 相机与闪光灯检查
 

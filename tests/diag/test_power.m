@@ -8,7 +8,7 @@
                              thermal:(NSDictionary *)thermal pump:(NSDictionary *)pump;
 @end
 
-static DiagItem *reportWithPump(id sample, NSDictionary *pump) {
+static DiagItem *reportWithExtras(id sample, NSDictionary *pump, NSDictionary *extras) {
     NSDictionary *pack = @{@"Ok": @YES, @"SOC": @10, @"VoltageMV": @4000,
                            @"CurrentMA": @(-250), @"TempDeciC": @300};
     // Reserve can drop ExternalConnected even while the adapter is connected.
@@ -16,12 +16,112 @@ static DiagItem *reportWithPump(id sample, NSDictionary *pump) {
     NSDictionary *bp = @{@"ExternalConnected": @NO, @"CurrentCapacity": @10,
                          @"Voltage": @4000, @"InstantAmperage": @4294966796LL,
                          @"PowerTelemetryData": sample};
-    return [DiagCore powerReportWithBattery:bp gauges:@{@"GaugePackA": pack, @"GaugePackB": pack}
+    NSMutableDictionary *gauges = [@{@"GaugePackA": pack, @"GaugePackB": pack} mutableCopy];
+    [gauges addEntriesFromDictionary:extras];
+    return [DiagCore powerReportWithBattery:bp gauges:gauges
                                     thermal:@{@"hottest-cpu-deci-c": @400, @"skin-mC": @32200} pump:pump];
+}
+
+static DiagItem *reportWithPump(id sample, NSDictionary *pump) {
+    return reportWithExtras(sample, pump, @{});
+}
+
+static DiagItem *reportWithPolicy(id sample, id policy, BOOL handoverFailed) {
+    NSMutableDictionary *extra = [NSMutableDictionary dictionary];
+    if (policy) [extra setObject:policy forKey:@"PianoChargePolicy"];
+    if (handoverFailed) [extra setObject:@YES forKey:@"McaHandoverUnconfirmed"];
+    return reportWithExtras(sample, @{}, extra);
 }
 
 static DiagItem *report(id sample) {
     return reportWithPump(sample, @{});
+}
+
+static void checkPolicy(NSDictionary *sample) {
+    NSDictionary *observe = @{@"Mode": @"observe", @"Reason": @"step", @"NextMa": @500,
+                              @"CeilingMa": @1500, @"State": @"raising", @"TargetMa": @1500};
+    DiagItem *item = reportWithPolicy(sample, observe, NO);
+    NSDictionary *json = [DiagCore formatJsonReport:@[item]];
+    NSDictionary *metrics = json[@"items"][0][@"metrics"];
+    NSDictionary *p = metrics[@"chargePolicy"];
+    assert([p[@"mode"] isEqual:@"observe"] && [p[@"reason"] isEqual:@"step"]);
+    assert([p[@"ceilingMa"] isEqual:@1500] && [p[@"nextMa"] isEqual:@500]);
+    assert(!p[@"state"] && !p[@"targetMa"] && item.status == DiagStatusOK);
+    assert([item.details containsString:@"只读观察"] && [item.details containsString:@"建议下一档"]);
+    assert([metrics[@"inputMa"] isEqual:@390] && [metrics[@"inputLimitRequestMa"] isEqual:@100]);
+    assert([NSJSONSerialization isValidJSONObject:json]);
+
+    NSMutableDictionary *active = [@{@"Mode": @"active", @"Reason": @"step", @"State": @"verifying",
+        @"ExpectedMa": @500, @"TargetMa": @1000, @"CeilingMa": @1500, @"NextMa": @1500,
+        @"Inhibited": @0, @"Supervised": @1, @"Unanswered": @0} mutableCopy];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"state"] isEqual:@"verifying"] && [p[@"targetMa"] isEqual:@1000]);
+    assert([p[@"expectedMa"] isEqual:@500] && !p[@"nextMa"]);
+    assert([item.details containsString:@"等待读回"] && [item.details containsString:@"1000 mA"]);
+    // A 600 mA ceiling prevents the 1000 mA step. The existing
+    // 500 mA request has not itself reached that ceiling.
+    [active setObject:@"ceiling" forKey:@"Reason"];
+    [active setObject:@"supervising" forKey:@"State"];
+    [active setObject:@600 forKey:@"CeilingMa"];
+    [active setObject:@0 forKey:@"TargetMa"];
+    [active setObject:@0 forKey:@"NextMa"];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"expectedMa"] isEqual:@500] && [p[@"ceilingMa"] isEqual:@600] && !p[@"targetMa"]);
+    assert([item.details containsString:@"下一档超过策略上限"] && [item.details containsString:@"600 mA"]);
+    [active setObject:@"expired" forKey:@"Reason"];
+    [active setObject:@0 forKey:@"CeilingMa"];
+    [active setObject:@"unanswered" forKey:@"State"];
+    [active setObject:@1 forKey:@"Unanswered"];
+    [active setObject:@1 forKey:@"Inhibited"];
+    [active setObject:@"bus" forKey:@"InhibitedBy"];
+    [active setObject:@100 forKey:@"TargetMa"];
+    item = reportWithPolicy(@{}, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert(item.status == DiagStatusWarn && [p[@"unanswered"] boolValue] && [p[@"supervised"] boolValue]);
+    assert([p[@"inhibitedBy"] isEqual:@"bus"] && !item.metrics[@"inputMa"]);
+    assert([item.details containsString:@"未确认"] && [item.details containsString:@"本次启动禁止提流"]);
+    [active setObject:@"inhibited" forKey:@"State"];
+    [active setObject:@0 forKey:@"Unanswered"];
+    [active setObject:@0 forKey:@"Supervised"];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert(item.status == DiagStatusWarn && !p[@"targetMa"] && !p[@"nextMa"]);
+    item = reportWithPolicy(sample, nil, YES);
+    assert(item.status == DiagStatusWarn && [item.metrics[@"mcaHandoverUnconfirmed"] boolValue]);
+    assert(!item.metrics[@"chargePolicy"] && [item.details containsString:@"曾无法确认"]);
+    [active setObject:@"idle" forKey:@"State"];
+    [active setObject:@0 forKey:@"Inhibited"];
+    [active setObject:@"hold" forKey:@"Reason"];
+    item = reportWithPolicy(sample, active, YES);
+    p = item.metrics[@"chargePolicy"];
+    assert(item.status == DiagStatusWarn && [item.metrics[@"mcaHandoverUnconfirmed"] boolValue]);
+    assert([p[@"state"] isEqual:@"idle"] && !p[@"targetMa"] && !p[@"inhibitedBy"]);
+    [active setObject:@"confirming" forKey:@"State"];
+    [active setObject:@1 forKey:@"Supervised"];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"targetMa"] isEqual:@100] && ![p[@"inhibited"] boolValue]);
+    [active setObject:@500 forKey:@"TargetMa"];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert(!p[@"targetMa"]);
+    [active setObject:@2 forKey:@"Unanswered"];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert(item.status == DiagStatusWarn && !p[@"targetMa"] && !p[@"unanswered"]);
+    for (id invalid in @[@1, @{}, @{@"Mode": @"x"}, @{@"Mode": @[]}])
+        assert(![reportWithPolicy(sample, invalid, NO).metrics objectForKey:@"chargePolicy"]);
+    for (id bad in @[@YES, @500.0, @500.5, @"500", @(-500), @3000, @{}, [NSNull null]]) {
+        NSDictionary *partial = @{@"Mode": @"observe", @"Reason": @"step", @"NextMa": bad, @"CeilingMa": bad};
+        item = reportWithPolicy(sample, partial, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"nextMa"] && !p[@"ceilingMa"]);
+    }
+    item = reportWithPolicy(sample, @{@"Mode": @"active", @"State": @1, @"Reason": @"untrusted"}, NO);
+    assert(item.status == DiagStatusWarn && ![item.details containsString:@"untrusted"]);
+    assert([NSJSONSerialization isValidJSONObject:[DiagCore formatJsonReport:@[item]]]);
 }
 
 int main(void) {
@@ -32,7 +132,9 @@ int main(void) {
             @"BatteryPower": @(-1000), @"SystemLoad": @2981,
             @"InputLimitRequestMa": @100, @"AICLStatusRaw": @100,
             @"USBPowerOperationMode": @3, @"ActiveRDO": @319074604} mutableCopy];
+        checkPolicy(limits);
         DiagItem *bus = report(limits);
+        assert(!bus.metrics[@"chargePolicy"] && !bus.metrics[@"mcaHandoverUnconfirmed"]);
         assert([bus.details containsString:@"无启动探测结果"]);
         NSDictionary *service = @{@"IOProviderClass": @"IOPlatformDevice"};
         assert([reportWithPump(limits, service).details containsString:@"无启动探测结果"]);

@@ -118,6 +118,110 @@ static void appendKV(NSMutableString *s, NSString *label, NSString * _Nullable v
     }
 }
 
+// This is the last decision published by the power worker. It can outlive
+// the USB sample. Never use its requests to fill in measured watts or amps.
+static NSNumber *policyNumber(NSDictionary *data, NSString *key, unsigned maximum) {
+    id value = [data objectForKey:key];
+    if (![value isKindOfClass:NSNumber.class] ||
+        CFGetTypeID((__bridge CFTypeRef)value) != CFNumberGetTypeID() ||
+        CFNumberIsFloatType((__bridge CFNumberRef)value) ||
+        [value unsignedLongLongValue] > maximum) return nil;
+    return value;
+}
+
+static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics, NSDictionary *gauges) {
+    // A failed PM handover is sticky for this boot, even if the driver
+    // subsequently settled or could not publish its latest decision.
+    BOOL warn = [gauges[@"McaHandoverUnconfirmed"] isEqual:@YES];
+    if (warn) {
+        metrics[@"mcaHandoverUnconfirmed"] = @YES;
+        appendKV(s, @"MCA 电源交接", @"本次启动期间曾无法确认已恢复至 100 mA");
+    }
+    NSDictionary *data = gauges[@"PianoChargePolicy"];
+    if (![data isKindOfClass:NSDictionary.class]) return warn;
+    NSString *mode = data[@"Mode"];
+    BOOL active = [mode isEqual:@"active"];
+    if (!active && ![mode isEqual:@"observe"]) return warn;
+    appendKV(s, @"MCA 5 V 策略（上次判定）", active ? @"主动控制" : @"只读观察");
+    NSDictionary *reasons = @{
+        @"firmware": @"固件未匹配", @"offline": @"充电服务离线", @"source": @"等待供电档位核验",
+        @"readings": @"保护读数不完整", @"expired": @"采样过期或连接变化", @"notifications": @"等待端口通知",
+        @"contract": @"供电档位或角色不符合条件", @"liquid": @"液体防护条件未满足",
+        @"charger": @"充电状态不符合条件", @"pump": @"未确认电荷泵关闭",
+        @"pack": @"电池读数或电压不符合条件", @"alarm": @"电池告警或状态异常",
+        @"connector": @"连接器温度异常或缺失", @"temperature": @"电池温度超出范围",
+        @"hold": @"电量达到保持阈值", @"limit": @"输入限流与预期不符", @"bus": @"USB 电压或电流异常",
+        @"stop": @"控制设置变更或电源暂停", @"health": @"充电服务状态异常", @"assertion": @"无法保持唤醒",
+        @"duplicate": @"等待新样本", @"sample": @"等待连续采样", @"settling": @"等待当前档位稳定",
+        @"ceiling": @"下一档超过策略上限", @"demand": @"暂不需要提流", @"step": @"采样符合下一档条件",
+        @"exchange": @"控制请求或保护检查未通过"
+    };
+    NSMutableDictionary *record = [@{@"mode": mode} mutableCopy];
+    metrics[@"chargePolicy"] = record;
+    NSString *reason = data[@"Reason"];
+    BOOL known = [reason isKindOfClass:NSString.class] && [reasons objectForKey:reason];
+    if (known) [record setObject:reason forKey:@"reason"];
+    appendKV(s, @"采样判断", known ? [reasons objectForKey:reason] : @"判断结果未知");
+    NSNumber *cap = policyNumber(data, @"CeilingMa", 1500);
+    if (known && cap.intValue >= 100) {
+        [record setObject:cap forKey:@"ceilingMa"];
+        appendKV(s, @"策略上限", [NSString stringWithFormat:@"%@ mA", cap]);
+    }
+    if (!active) {
+        NSNumber *next = policyNumber(data, @"NextMa", 500);
+        if ([reason isEqual:@"step"] && next.intValue == 500 && cap.intValue >= 500) {
+            [record setObject:next forKey:@"nextMa"];
+            appendKV(s, @"建议下一档（不执行）", @"500 mA");
+        }
+        return warn || !known;
+    }
+
+    NSDictionary *states = @{
+        @"idle": @"等待条件满足", @"raising": @"提流请求待确认", @"verifying": @"等待读回限流请求",
+        @"supervising": @"持续监测", @"checking": @"核对恢复条件", @"restoring": @"请求恢复基线",
+        @"confirming": @"等待读回基线", @"unanswered": @"提流请求未确认", @"inhibited": @"已停止提流"
+    };
+    NSString *state = data[@"State"];
+    NSNumber *inhibited = policyNumber(data, @"Inhibited", 1);
+    NSNumber *unanswered = policyNumber(data, @"Unanswered", 1);
+    NSNumber *supervised = policyNumber(data, @"Supervised", 1);
+    if (![state isKindOfClass:NSString.class] || ![states objectForKey:state] ||
+        !inhibited || !unanswered || !supervised) {
+        appendKV(s, @"控制状态", @"状态信息不完整");
+        return YES;
+    }
+    [record setObject:state forKey:@"state"];
+    [record setObject:@(inhibited.boolValue) forKey:@"inhibited"];
+    [record setObject:@(unanswered.boolValue) forKey:@"unanswered"];
+    [record setObject:@(supervised.boolValue) forKey:@"supervised"];
+    appendKV(s, @"控制状态", [states objectForKey:state]);
+    if (inhibited.boolValue) {
+        NSString *fault = data[@"InhibitedBy"];
+        BOOL named = [fault isKindOfClass:NSString.class] && [reasons objectForKey:fault];
+        if (named) [record setObject:fault forKey:@"inhibitedBy"];
+        appendKV(s, @"本次启动禁止提流", named ? [reasons objectForKey:fault] : @"原因未上报");
+    }
+    if (unanswered.boolValue)
+        appendKV(s, @"未决提流请求", @"固件未确认，可能阻止休眠");
+    NSNumber *expected = policyNumber(data, @"ExpectedMa", 1500);
+    NSNumber *target = policyNumber(data, @"TargetMa", 1500);
+    if (expected && [@[@100, @500, @1000, @1500] containsObject:expected]) {
+        [record setObject:expected forKey:@"expectedMa"];
+        appendKV(s, @"策略预期限流", [NSString stringWithFormat:@"%@ mA", expected]);
+        unsigned next = expected.intValue == 100 ? 500 : expected.unsignedIntValue + 500;
+        BOOL up = [state isEqual:@"raising"] || [state isEqual:@"verifying"];
+        BOOL down = [state isEqual:@"restoring"] || [state isEqual:@"confirming"];
+        if (supervised.boolValue && ((down && target.intValue == 100) ||
+            (up && !inhibited.boolValue && !unanswered.boolValue && [reason isEqual:@"step"] &&
+             target.unsignedIntValue == next && cap.unsignedIntValue >= next))) {
+            [record setObject:target forKey:@"targetMa"];
+            appendKV(s, @"待确认的限流请求", [NSString stringWithFormat:@"%@ mA", target]);
+        }
+    }
+    return warn || inhibited.boolValue || unanswered.boolValue || !known ||
+           [state isEqual:@"unanswered"] || [state isEqual:@"inhibited"];
+}
+
 static NSString *statusLabel(DiagStatus st) {
     switch (st) {
         case DiagStatusOK: return @"PASS";
@@ -972,6 +1076,7 @@ static BOOL hasIPv4(NSString *ifName) {
     } else {
         appendKV(det, @"电池净功率", bp.count ? @"当前采样无效" : @"AppleSmartBattery 未发现");
     }
+    BOOL policyWarning = appendChargePolicy(det, metrics, gauges);
     item.metrics = metrics;
 
     BOOL packsOK = YES;
@@ -1033,7 +1138,7 @@ static BOOL hasIPv4(NSString *ifName) {
     appendKV(det, @"SC8541 启动探测", pumpState);
 
     BOOL inputOK = power.sourceKnown && (!power.online || display.source == StatusPowerInput);
-    item.status = (packsOK && cap >= 0 && hasCpu && inputOK) ? DiagStatusOK : DiagStatusWarn;
+    item.status = (packsOK && cap >= 0 && hasCpu && inputOK && !policyWarning) ? DiagStatusOK : DiagStatusWarn;
     NSString *battery = cap >= 0 ? [NSString stringWithFormat:@"电量 %lld%% · 净功率 %@", cap, net] : @"电量未上报";
     NSString *cpu = hasCpu ? [NSString stringWithFormat:@"CPU %.1f°C", cpuDeci / 10.0] : @"CPU 温度未上报";
     item.summary = [NSString stringWithFormat:@"%@ · %@", battery, cpu];
