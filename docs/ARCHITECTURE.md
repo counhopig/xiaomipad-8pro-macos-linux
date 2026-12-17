@@ -123,7 +123,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键唤醒、合上键盘盖熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/piano/input/`、`drivers/soc/power/` |
 | USB-C | macOS: `IOUSBHostFamily`；Linux: `ucsi_glink`、`dwc3` | Type-C UCSI 角色感知与 xHCI 主机控制器借还切换；默认含 CDC-NCM 网络与内核日志，USB 调试 shell、输入注入与 `erhai-bt-probe` 仅 `--development` 启用，见[安全说明](../SECURITY.md) | `drivers/soc/usb/`、`drivers/soc/power/`、`userland/usb-shell/` |
 | 视频 | Iris | 有共享实现，当前 KC 未集成硬件编解码模块 | `drivers/soc/video/` |
-| 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | 已接入 USB-C 端口状态；尚无实际 DP 链路训练和外屏输出 | `drivers/soc/dp/` |
+| 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | `Sm8750Dp` 将端口 0 最近一次有效通知发布到 `LastPortEvent`。通道数反映引脚分配。尚无 DP 链路训练和外屏输出。 | `drivers/soc/dp/` |
 | 相机与闪光灯 | GCC、TLMM 与 PM8550 | `sm8750-camera=1` 仅读取时钟和引脚。`sm8750-torch=1` 通过 SPMI 观察通道读取状态，不点灯。两项均默认关闭。 | [相机](../drivers/soc/camera/INTEGRATION.md)、[闪光灯](../drivers/soc/torch/README.md) |
 | NPU | Hexagon | 尚无推理驱动。CDSP 的 25 MiB 保留区已有 8 MiB 分给传感器 FastRPC，另有 16 MiB 预留给音频。启动 CDSP 前须消除冲突。 | [DSP 内存分配](../drivers/common/include/Sm8750DspMemory.h) |
 

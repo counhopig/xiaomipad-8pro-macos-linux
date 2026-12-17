@@ -330,6 +330,17 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "dp-notification"
+paths = ["drivers/soc/dp/", "drivers/soc/power/Sm8750Power/PortEvents.c", "drivers/soc/power/Sm8750Power/PortEvents.h", "drivers/soc/power/UsbcPan.h", "drivers/common/include/Sm8750AdspContract.h"]
+run = '''
+power=drivers/soc/power
+flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -I"$power/Sm8750Power")
+cc -std=c11 "${flags[@]}" -c "$power/Sm8750Power/PortEvents.c" -o "$OUT/port.o"
+c++ -std=c++20 "${flags[@]}" -I"$power" -Idrivers/soc/dp drivers/soc/dp/tests/notification.cpp "$OUT/port.o" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "dp-wcd-port"
 paths = ["drivers/soc/dp/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp drivers/soc/dp/tests/wcd_port.cpp -o $OUT/t && $OUT/t"

@@ -924,13 +924,6 @@ sleep_scanout::DisplayPolicy readDisplayPolicy()
     }
     m->release();
   }
-  if (OSDictionary *m = IOService::serviceMatching("Sm8750Dp")) {
-    if (IOService *dp = IOService::copyMatchingService(m)) {
-      if (propBool(dp, "HPD") && propBool(dp, "AltMode")) pol.externalActive = true;
-      dp->release();
-    }
-    m->release();
-  }
   return pol;
 }
 

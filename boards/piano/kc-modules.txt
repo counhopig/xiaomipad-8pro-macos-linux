@@ -14,6 +14,7 @@
 #   ErhaiAdsp        - starts on IOPlatformExpertDevice (piano ADSP memory/GLINK/QRTR)
 #   ErhaiAudio/Out   - provider ErhaiAdsp (piano FS19xx + VA DMIC)
 #   ErhaiPower/Pump  - provider ErhaiAdsp / ErhaiPower (piano BQ27Z561 RO + SC8541 RO)
+#   Sm8750Dp         - listens to USB-C events from ErhaiPower, no link or mux control
 #   ErhaiPenCharger  - provider IOResources/Sm8750TlmmIrq (piano SC96231 RO + Hall GPIOs)
 #   ErhaiBacklight   - erhai-backlight=2 (other/absent: start() declines)
 #   ErhaiKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
@@ -42,6 +43,7 @@ ErhaiAdsp
 ErhaiAudio
 ErhaiAudioOutput
 ErhaiPower
+Sm8750Dp
 ErhaiPump
 ErhaiPenCharger
 ErhaiBacklight

@@ -1004,10 +1004,10 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         manifest = repo / 'boards/piano/kc-modules.txt'
         groups = build['driver_versions']()
         self.assertIn('keyboard', groups)
-        self.assertTrue({'dp', 'video'}.isdisjoint(groups))
+        self.assertNotIn('video', groups)
         self.assertIsNone(desktop['video_firmware']())
         original = manifest.read_text()
-        for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera')]:
+        for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera'), ('dp', 'Sm8750Dp')]:
             with self.subTest(module=module):
                 self.assertIn(name, groups)
                 manifest.write_text(original.replace(f'\n{module}\n', '\n'))
