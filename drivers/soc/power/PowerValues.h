@@ -23,6 +23,10 @@ struct ChargeView {
     uint32_t pumpMv = 0, pumpMa = 0, pumpW = 0;
     ChargePath path = PathBase;
     bool svooc = false;     // the adapter answered SUPERVOOC during this attachment
+    // Direct gauges report both Current and AverageCurrent. Zero is a reading.
+    bool hasInstant = false;
+    int instantMa = 0;
+    int64_t instantUw = 0;
 };
 // How the source is classified for macOS: Description in AdapterDetails and
 // FamilyCode (IOPM.h kIOPSFamilyCode*) both come from this one value.
@@ -66,7 +70,7 @@ inline unsigned decodeUsbHvcMenu(const uint32_t *pdos, unsigned count,
 
 struct PowerValues {
     int64_t percent, fullMah, designMah, rawMah, voltageMv;
-    int amperageMa;
+    int amperageMa, instantMa;
     bool valid, online, sourceKnown, charging, full, contractKnown, hasCycleCount;
     uint32_t cycleCount;
     unsigned toEmpty, toFull;

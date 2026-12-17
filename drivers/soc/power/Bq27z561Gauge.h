@@ -6,6 +6,7 @@
 #pragma once
 #include <stdint.h>
 #include "BatteryBattmgr.h"
+#include "PowerValues.h"
 
 namespace erhaipower::bq27z561 {
 
@@ -56,6 +57,7 @@ struct CombinedPack {
     unsigned packs = 0;
     int voltageMv = 0;
     int currentMa = 0;
+    int64_t powerUw = 0;
     int averageMa = 0;
     int socPct = 0;
     int remainingMah = 0;
@@ -186,6 +188,9 @@ inline CombinedPack combinePacks(const GaugeReading *packs, unsigned n)
         voltageSum += packs[i].voltageMv;
         if (p.packs == 1 || packs[i].tempDeciC > tempMax) tempMax = packs[i].tempDeciC;
         p.currentMa += packs[i].currentMa;
+        // TI SLUUC54C 12.1.5, 12.1.7 and 12.1.10: pair each mV reading
+        // with signed Current (mA), independent of filtered AverageCurrent.
+        p.powerUw += int64_t(packs[i].voltageMv) * packs[i].currentMa;
         p.averageMa += packs[i].averageMa;
         if (packs[i].remainingMah != 0xffff) p.remainingMah += packs[i].remainingMah;
         if (packs[i].fullMah != 0xffff) p.fullMah += packs[i].fullMah;
@@ -239,9 +244,10 @@ inline CombinedPack combinePacks(const GaugeReading *packs, unsigned n)
 
 // Populate PbmState from combined BQ27Z561 readings so PowerSource.cpp / PowerSourceMap.h
 // can publish AppleSmartBattery without sending any OPLUS battmgr requests to Xiaomi MCA ADSP.
-inline bool populatePbmState(PbmState &b, const CombinedPack &pack, bool externalOnline)
+inline bool populatePbmState(PbmState &b, const CombinedPack &pack, bool externalOnline, ChargeView &view)
 {
     // A new pack poll never inherits the preceding bus sample.
+    view = {};
     b.valid = 0;
     b.value[PbmUsbVoltage] = b.value[PbmUsbCurrent] = b.value[PbmUsbCurrentMax] = 0;
     if (!pack.ok || pack.fullMah <= 0 || pack.designMah <= 0 || pack.voltageMv <= 0)
@@ -257,6 +263,9 @@ inline bool populatePbmState(PbmState &b, const CombinedPack &pack, bool externa
     // Linux POWER_SUPPLY_STATUS: 1 charging, 2 discharging, 3 not charging, 4 full.
     const int32_t status = full ? 4 : (online && pack.charging) ? 1 : online ? 3 : 2;
     const int32_t currentMa = pack.averageMa != 0 ? pack.averageMa : pack.currentMa;
+    view.hasInstant = true;
+    view.instantMa = pack.currentMa;
+    view.instantUw = pack.powerUw;
 
     setField(PbmPresent, 1);
     setField(PbmStatus, status);

@@ -184,7 +184,7 @@ public:
         setMaxCapacity(100);
         setVoltage(v[PbmVoltage] / 1000);
         setAmperage((int)(net / 1000));
-        number("InstantAmperage", net / 1000);
+        number("InstantAmperage", p.instantMa);
         number("Temperature", v[PbmTemperature]);
         if (OSDictionary *batteryData = OSDictionary::withCapacity(17)) {
             telemetryNumber(batteryData, "Temperature", (int64_t)v[PbmTemperature]);
@@ -200,7 +200,7 @@ public:
             adapterNumber(batteryData, "AppleRawMaxCapacity", (uint32_t)p.fullMah);
             adapterNumber(batteryData, "AvgTimeToEmpty", p.toEmpty);
             telemetryNumber(batteryData, "AverageCurrent", (int64_t)p.amperageMa);
-            telemetryNumber(batteryData, "InstantAmperage", (int64_t)p.amperageMa);
+            telemetryNumber(batteryData, "InstantAmperage", p.instantMa);
             adapterNumber(batteryData, "FullyCharged", p.full ? 1u : 0u);
             if (packCycles.known) adapterNumber(batteryData, "CycleCount", packCycles.count);
             if (packSerial) batteryData->setObject("Serial", packSerial);

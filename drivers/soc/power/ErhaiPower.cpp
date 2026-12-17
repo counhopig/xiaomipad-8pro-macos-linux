@@ -727,17 +727,12 @@ static bool pollDirectGauges(uint64_t now) {
 
     PbmState &b = session.battery;
     bool valid = false;
-    if (bq27z561::populatePbmState(b, combined, externalOnline)) {
+    ChargeView view;
+    if (bq27z561::populatePbmState(b, combined, externalOnline, view)) {
         takeBusInput(b, now);
         const int gaugeFields[4] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gaugeFields)
             session.readAt[g] = now;
-        ChargeView view;
-        view.modelKnown = false;
-        view.online = externalOnline || combined.charging;
-        view.supervised = false;
-        view.full = view.online && (combined.full || combined.socPct >= 100);
-        view.enabled = true;
         valid = publish(runtime.service, b, c, view, now);
     }
     if (!valid) {

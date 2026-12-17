@@ -92,17 +92,18 @@ struct InputFixture {
         assert(sends == 2 && pbat_le32(packet+12) == 0x20004);
     }
     PowerValues result(bool stable = true) {
-        CombinedPack pack{};
-        pack.ok = pack.charging = true;
+        GaugeReading pack{};
+        pack.ok = true;
         pack.voltageMv = 4000;
         pack.averageMa = pack.currentMa = 750;
         pack.socPct = 50;
         pack.remainingMah = 4500;
         pack.designMah = pack.fullMah = 9000;
         PbmState b{};
-        assert(populatePbmState(b, pack, true));
+        ChargeView view;
+        assert(populatePbmState(b, combinePacks(&pack, 1), true, view));
         reader.take(b, c, now, dropped, stable);
-        return mapPower(b, c, {}, now);
+        return mapPower(b, c, view, now);
     }
 };
 
@@ -250,13 +251,11 @@ void testDualPackCombineAndMap()
 
     PbmState bm{};
     pagani_bm_init(&bm);
-    assert(populatePbmState(bm, c, true));
+    ChargeView view{};
+    assert(populatePbmState(bm, c, true, view));
 
     Sm8750ChargeContract ucsi{};
     sm8750_contract_init(&ucsi);
-    ChargeView view{};
-    view.online = true;
-    view.enabled = true;
     const PowerValues pv = mapPower(bm, ucsi, view, 1000);
     assert(pv.valid);
     assert(pv.percent == 71);
@@ -268,6 +267,51 @@ void testDualPackCombineAndMap()
     assert(pv.online && pv.charging && !pv.full);
     assert(pv.hasCycleCount && pv.cycleCount == 16u);
     assert(pv.toFull == 55u);
+}
+
+void testInstantPower()
+{
+    // Current can change sign or reach zero before AverageCurrent catches up.
+    auto read = [](int mv, int ma, int avg) {
+        FakeGauge g(mv, ma, 2, 90, 4500, 4600, 2982, 0, 4, 8);
+        g.regs[kAverageCurrent] = uint16_t(avg);
+        return readGauge([&](uint8_t cmd, uint16_t *out) { return g.readWord(cmd, out); });
+    };
+    auto sample = [](GaugeReading a, GaugeReading b) {
+        GaugeReading packs[] = {a, b};
+        PbmState bm{};
+        ChargeView view{};
+        assert(populatePbmState(bm, combinePacks(packs, 2), true, view));
+        bm.value[PbmUsbVoltage] = 5000000;
+        bm.value[PbmUsbCurrent] = 1600000;
+        bm.valid |= pagani_bm_bit(PbmUsbVoltage) | pagani_bm_bit(PbmUsbCurrent);
+        return mapPower(bm, {}, view, 0);
+    };
+    auto p = sample(read(4000, -125, 375), read(4000, -125, 375));
+    assert(p.valid && p.amperageMa == 750 && !p.charging);
+    assert(p.instantMa == -250);
+    assert(p.batteryPowerMw == -1000 && p.systemLoadMw == 9000);
+    p = sample(read(4000, 0, 375), read(4000, 0, 375));
+    assert(p.instantMa == 0 && p.batteryPowerMw == 0 && p.systemLoadMw == 8000);
+
+    // Power must use each pack's own voltage. A mean voltage would give 0.
+    p = sample(read(4050, 500, 0), read(3950, -500, 0));
+    assert(p.batteryPowerMw == 50 && p.systemLoadMw == 7950);
+    // Sum both products before rounding the half mW, including negative ties.
+    for (int sign : {-1, 1}) {
+        p = sample(read(4001, sign * 250, 0), read(4001, sign * 250, 0));
+        assert(p.batteryPowerMw == sign * 2001 && p.amperageMa == sign * 500);
+    }
+
+    // Reserve and time estimates keep using the existing current at 2%.
+    p = sample(read(4000, 375, -125), read(4000, 375, -125));
+    assert(p.percent == 2 && p.amperageMa == -250 && !p.charging);
+    assert(p.batteryPowerMw == 3000 && p.systemLoadMw == 5000);
+    Reserve r{};
+    auto v = reserve(r, p, 0);
+    assert(v.external && !v.critical && v.remaining == 65535);
+    v = reserve(r, p, kDrainSettleMs);
+    assert(!v.external && v.warn && v.critical && v.remaining == 8);
 }
 
 void testSinglePackDegradedMode()
@@ -289,12 +333,15 @@ void testSinglePackDegradedMode()
 
     PbmState bm{};
     pagani_bm_init(&bm);
-    assert(populatePbmState(bm, c, false));
+    ChargeView view{};
+    assert(populatePbmState(bm, c, false, view));
     Sm8750ChargeContract ucsi{};
     sm8750_contract_init(&ucsi);
-    ChargeView view{};
     const PowerValues pv = mapPower(bm, ucsi, view, 1000);
     assert(pv.valid && !pv.online && !pv.charging && pv.amperageMa == -900 && pv.toEmpty == 150u);
+    assert(pv.instantMa == -900 && pv.batteryPowerMw == -3465);
+    assert(!populatePbmState(bm, {}, false, view));
+    assert(!view.hasInstant && !bm.valid);
 }
 
 }  // namespace
@@ -304,6 +351,7 @@ int main()
     testPianoBoardHeader();
     testInput();
     testDualPackCombineAndMap();
+    testInstantPower();
     testSinglePackDegradedMode();
     printf("Piano BQ27Z561 power host tests passed\n");
     return 0;
