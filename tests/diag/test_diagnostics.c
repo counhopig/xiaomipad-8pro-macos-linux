@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "CameraState.h"
 #include "InputState.h"
 #include "Options.h"
 #include "Recording.h"
@@ -132,7 +133,28 @@ static void *benchmark(void *arg) {
     return NULL;
 }
 
+static void cameraStates(void) {
+    assert(diagCamera(false, false, NULL, -1) == CameraUnseen);
+    assert(diagCamera(false, false, "complete", 36) == CameraPinsOnly);
+    assert(diagCamera(false, false, "complete", -1) == CameraUnseen);
+    assert(diagCamera(false, false, "unknown", 36) == CameraUnseen);
+    assert(diagCamera(false, true, "complete", 36) == CameraExternalOnly);
+    assert(diagCamera(true, false, NULL, -1) == CameraBuiltIn);
+    assert(diagCamera(true, true, "complete", 36) == CameraBuiltIn);
+    assert(diagCamera(true, true, "failed", 35) == CameraReadError);
+    assert(diagCamera(false, false, "failed", 0) == CameraReadError);
+
+    assert(diagTorch(0, false, false) == TorchUnknown);
+    assert(diagTorch(9, true, true) == TorchUnknown);
+    assert(diagTorch(1, false, false) == TorchNoResult);
+    assert(diagTorch(1, true, false) == TorchReadOnly);
+    assert(diagTorch(1, true, true) == TorchReadOnly);
+    assert(diagTorch(2, true, false) == TorchNoResult);
+    assert(diagTorch(2, true, true) == TorchStateOnly);
+}
+
 int main(void) {
+    cameraStates();
     inputStates();
     options();
     recording();
@@ -149,5 +171,5 @@ int main(void) {
     assert(pthread_create(&second, NULL, benchmark, b) == 0);
     assert(pthread_join(first, NULL) == 0 && pthread_join(second, NULL) == 0);
     assert(strcmp(a, b) != 0);
-    puts("PASS: input readiness, CLI options, recording ownership, frame limits, partial/cancelled input, I/O failures and concurrent benchmarks");
+    puts("PASS: camera and torch evidence, input readiness, CLI options, recording ownership, frame limits, partial/cancelled input, I/O failures and concurrent benchmarks");
 }

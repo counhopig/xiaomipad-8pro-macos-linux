@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Hardware & Sensor Diagnostics probes and audio/GPU/storage self-tests.
 #import "DiagCore.h"
+#include "CameraState.h"
 #include "InputState.h"
 #include "Recording.h"
 #include "StorageBenchmark.h"
@@ -963,24 +964,51 @@ static BOOL hasIPv4(NSString *ifName) {
 + (DiagItem *)probeCamera {
     DiagItem *item = [DiagItem new];
     item.key = @"camera";
-    item.title = @"摄像头 (Camera)";
-    NSMutableString *det = [NSMutableString string];
-
+    item.title = @"摄像头枚举 (Camera)";
     AVCaptureDeviceDiscoverySession *sess = [AVCaptureDeviceDiscoverySession
         discoverySessionWithDeviceTypes:@[AVCaptureDeviceTypeBuiltInWideAngleCamera, AVCaptureDeviceTypeExternal]
                               mediaType:AVMediaTypeVideo
                                position:AVCaptureDevicePositionUnspecified];
-    NSArray<AVCaptureDevice *> *cams = sess.devices ?: @[];
-    [det appendFormat:@"[AVFoundation Cameras (%lu)]\n", (unsigned long)cams.count];
-    for (AVCaptureDevice *d in cams) {
-        [det appendFormat:@"  %@\n", d.deviceType];
+    NSUInteger builtIn = 0, external = 0;
+    for (AVCaptureDevice *device in sess.devices) {
+        if ([device.deviceType isEqualToString:AVCaptureDeviceTypeBuiltInWideAngleCamera]) ++builtIn;
+        else if ([device.deviceType isEqualToString:AVCaptureDeviceTypeExternal]) ++external;
     }
+    io_service_t camera = findService("Sm8750Camera");
+    NSDictionary *props = copyServiceProps(camera);
+    if (camera) IOObjectRelease(camera);
+    NSString *survey = propStr(props, @"sm8750-camera-survey");
+    int64_t loads = -1;
+    propInt64(props, @"sm8750-camera-loads", &loads);
+    NSMutableDictionary *metrics = [@{@"builtInVideoDevices": @(builtIn), @"externalVideoDevices": @(external)} mutableCopy];
+    if (survey.length) metrics[@"controllerSurvey"] = survey;
+    if (loads >= 0) metrics[@"controllerLoads"] = @(loads);
+    item.metrics = metrics;
 
-    item.status = cams.count ? DiagStatusOK : DiagStatusUnavailable;
-    item.summary = cams.count
-        ? [NSString stringWithFormat:@"枚举到 %lu 个视频设备", (unsigned long)cams.count]
-        : @"内置摄像头驱动未集成 · 未检测到外接摄像头";
-    item.details = det;
+    switch (diagCamera(builtIn > 0, external > 0, survey.UTF8String, loads)) {
+        case CameraReadError:
+            item.status = DiagStatusWarn;
+            item.summary = @"相机寄存器读取不完整";
+            break;
+        case CameraBuiltIn:
+            item.status = DiagStatusOK;
+            item.summary = @"已枚举内置视频设备 · 未测试取景";
+            break;
+        case CameraExternalOnly:
+            item.summary = @"仅枚举到外接视频设备 · 内置摄像头未测";
+            break;
+        case CameraPinsOnly:
+            item.summary = @"已读取相机时钟和引脚 · 未检测到视频设备";
+            break;
+        case CameraUnseen:
+            item.summary = @"未检测到视频设备 · 无完整的控制器读数";
+            break;
+    }
+    item.details = [NSString stringWithFormat:
+        @"AVFoundation 设备数    内置 %lu    外接 %lu\n"
+        @"控制器检查    %@    寄存器读取次数    %@\n"
+        @"本项只枚举视频设备并查看启动检查记录，不拍照。读到引脚状态无法确认传感器型号或画面。",
+        (unsigned long)builtIn, (unsigned long)external, survey ?: @"无记录", loads >= 0 ? [@(loads) stringValue] : @"未知"];
     return item;
 }
 
@@ -989,10 +1017,25 @@ static BOOL hasIPv4(NSString *ifName) {
     item.key = @"torch";
     item.title = @"闪光灯 (Torch)";
     io_service_t torch = findService("Sm8750Torch");
-    item.status = torch ? DiagStatusOK : DiagStatusUnavailable;
-    item.summary = torch ? @"闪光灯服务已注册" : @"当前系统未提供闪光灯服务";
-    item.details = @"单独查询 Sm8750Torch，不依赖摄像头。此项不会点亮闪光灯。";
+    NSDictionary *props = copyServiceProps(torch);
     if (torch) IOObjectRelease(torch);
+    int64_t level = 0;
+    propInt64(props, @"sm8750-torch", &level);
+    BOOL reported = [props[@"sm8750-torch-survey"] isKindOfClass:[NSString class]] &&
+                    [props[@"sm8750-torch-survey"] length] > 0;
+    NSString *state = [props[@"sm8750-torch-state"] isKindOfClass:[NSString class]] ? props[@"sm8750-torch-state"] : nil;
+    item.metrics = @{@"driverLevel": @(level), @"surveyReported": @(reported),
+                     @"stateReported": @(state.length > 0), @"lightTested": @NO};
+    // Keep the default N/A for optical output. A report can also describe an absent module.
+    switch (diagTorch(level, reported, state.length > 0)) {
+        case TorchReadOnly: item.summary = @"已收到只读检查报告 · 未点灯"; break;
+        case TorchStateOnly: item.summary = @"已收到驱动状态 · 未验证发光"; break;
+        case TorchNoResult: item.summary = @"驱动已注册 · 暂无完整报告"; break;
+        case TorchUnknown: item.summary = @"无可用的闪光灯检查记录"; break;
+    }
+    item.details = [NSString stringWithFormat:
+        @"控制器报告    %@\n驱动状态    %@\n本项只读取记录，未发出点灯指令。报告本身不能证明灯珠能发光。",
+        reported ? @"已收到" : @"无记录", state ?: @"未知"];
     return item;
 }
 
