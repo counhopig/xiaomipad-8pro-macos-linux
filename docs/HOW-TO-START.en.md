@@ -118,6 +118,17 @@ The installer always boots the v2 maintenance image in RAM via Fastboot. The tes
 
 ---
 
+### Charging readings
+
+Connect the charger, open the power and thermal panel in `HardwareDiag.app` and let it refresh a few times. Compare **USB input** (USB 输入) with **net battery power** (电池净功率). For example, 8 W in and +3 W into the battery leave about 5 W for the system and conversion losses. A negative net value means the battery is still discharging. The **contract** (协商档位) describes the agreed voltage and current. Actual input varies with load.
+
+On external power, current PianoStatus builds show measured USB input when available. A label such as `Batt +3.0 W` identifies net power into the battery. On battery alone, the menu hides power by default. With **Input or Net Battery Power** enabled, turn on **Battery Draw** to see estimated load when available. Older builds could show net battery power or an adapter rating as input.
+
+- 未测 means input is unavailable. Treat it as unknown. 电源待确认 means the external power state is still unknown.
+- In `hardware-diag --json`, the `power` item's `metrics` include `inputMw`, `batteryNetMw` and `estimatedLoadMw` in milliwatts. Missing values are omitted. A known net battery reading can be zero.
+
+These changes only observe the charger. Registration of the SC8541 service alone cannot confirm fast charging.
+
 ### Camera and light checks
 
 Open both cards in `HardwareDiag.app` or run `hardware-diag --json`. A camera `PASS` means AVFoundation enumerated a built-in video device. External cameras have a separate count. On a read-only survey boot, `controllerSurvey` reports `complete` when the register reads finish or `failed` on a mapping error. `controllerLoads` counts the reads. These observations do not establish whether a sensor can produce frames.

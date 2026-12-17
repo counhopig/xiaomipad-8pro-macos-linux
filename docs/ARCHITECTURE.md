@@ -51,7 +51,7 @@ Linux 主机
 | --- | --- | --- |
 | 平面 1：板级契约与引导交接（Board Contract & Boot Handoff） | `boards/<板>/board.toml`、`boot/`、`firmware/` | `board.toml` 是物理地址、GPIO、总线、电压与时序的唯一真源；Stage 0、PMIC SDAM2 跨复位信箱、板级 UEFI / `UniXNU.efi` 与 `DarwinBoot` 生成 Apple 设备树并完成 EL1 交接，不修改原厂 XBL/TZ/Gunyah/ABL |
 | 平面 2：内核核心与 Darwin 26 ABI 边界（Kernel Core & Darwin 26 ABI Boundary） | `kernel/patches/<xnu 版本>/` | EL1 4 KiB 页 XNU 内核补丁序列（严格与 `series` 一一对应）；对齐 Darwin 26 / macOS 27.3 系统调用、描述符语义与 IOKit KPI/vtable 边界；调用者鉴权只走 UID 或 entitlement，绝不按进程名或全局沙盒豁免放行 |
-| 平面 3：SoC 互连、电源、温控与调度闭环平面（SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane） | `drivers/common/`、`drivers/soc/{thermal,power,adsp}/`、`kernel/` | 统一 RPMh 活跃/睡眠 TCS 缓存、PDC 唤醒路由、LLCC 与 Stage-1 SMMU 隔离；基于就绪队列与 QoS 的 CPU/GMU 协同调频、结温/壳温闭环温控与系统热通知桥接、SUPERVOOC/PPS 双泵快充低延迟保持及 `s2idle` 电源轨塌缩 |
+| 平面 3：SoC 互连、电源、温控与调度闭环平面（SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane） | `drivers/common/`、`drivers/soc/{thermal,power,adsp}/`、`kernel/` | 统一 RPMh 活跃/睡眠 TCS 缓存、PDC 唤醒路由、LLCC 与 Stage-1 SMMU 隔离；基于就绪队列与 QoS 的 CPU/GMU 协同调频、结温/壳温闭环温控与系统热通知桥接、双电池电量计和 USB 输入功率采样及 `s2idle` 电源轨塌缩 |
 | 平面 4：统一图形、显示与多媒体管线（Unified Graphics, Display & Media Pipeline） | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/{turnip,metal}/` | 围绕四项显式原语协同工作：`FenceTimeline`（单调 64 位栅栏序列、只读共享 memstore 与硬件中断唤醒，禁止驱动无超时 `assert_wait`）、`SwapChain`（硬件 VSync、多管线 DPU 扫描与 HiDPI 缩放）、`GpuVm`（一致性 Stage-1 SMMU 虚拟地址空间与确定性容量回收）、`ZeroCopySurface`（跨 Adreno 830 / Turnip / Metal、DPU 与 Iris VPU 3.5 VideoToolbox 的零拷贝 `IOSurface` 共享） |
 | 平面 5：原版用户态集成与零修改策略（Stock Userland Integration & Zero-Modification Policy） | `image/`、`userland/` | `macos` 分区上系统盘里的 Apple 系统卷保持原样只读（只写入卷组字段）；本项目所有框架、守护进程、固件与签名工具统一装入 `BOOT.BIN` 的只读项目映像与信任缓存叠加挂载，通过标准 macOS 服务与属性契约接入原版桌面栈 |
 
@@ -117,7 +117,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
 | 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | CoreAudio、ADSP | 四路 FS19xx 功放与 VA DMIC 输入路径 | `drivers/board/piano/audio/`、`drivers/soc/audio/` |
-| 电池与充电 | BQ27Z561、SC8541 | 电池与电荷泵状态读取 | `drivers/soc/power/` |
+| 电池与充电 | 双 BQ27Z561、小米 MCA、SC8541 | 从电量计计算电池净功率。UCSI 确认本机受电后，配对读取 USB 电压和电流。SC8541 仅做只读探测。 | `drivers/soc/power/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8866 双背光同步与显示熄屏/唤醒 | `drivers/board/piano/backlight/` |
 | 环境光与屏幕旋转 | `IOHIDEventService`、`sm8750-rotated` | 传感器以 lux 上报照度，供 CoreBrightness 使用。自动亮度调节仍待实测。加速度计支持四向旋屏，触控坐标跟随旋转需启用 `piano-touch-rotate=1`（默认关闭）。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
 | 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键唤醒、合上键盘盖熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/piano/input/`、`drivers/soc/power/` |
