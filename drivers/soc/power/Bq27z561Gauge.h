@@ -239,9 +239,11 @@ inline CombinedPack combinePacks(const GaugeReading *packs, unsigned n)
 
 // Populate PbmState from combined BQ27Z561 readings so PowerSource.cpp / PowerSourceMap.h
 // can publish AppleSmartBattery without sending any OPLUS battmgr requests to Xiaomi MCA ADSP.
-inline bool populatePbmState(PbmState &b, const CombinedPack &pack, bool externalOnline,
-                             uint32_t vbusMv = 0, uint32_t maxMa = 0)
+inline bool populatePbmState(PbmState &b, const CombinedPack &pack, bool externalOnline)
 {
+    // A new pack poll never inherits the preceding bus sample.
+    b.valid = 0;
+    b.value[PbmUsbVoltage] = b.value[PbmUsbCurrent] = b.value[PbmUsbCurrentMax] = 0;
     if (!pack.ok || pack.fullMah <= 0 || pack.designMah <= 0 || pack.voltageMv <= 0)
         return false;
 
@@ -268,19 +270,6 @@ inline bool populatePbmState(PbmState &b, const CombinedPack &pack, bool externa
     setField(PbmFull, pack.fullMah * 1000);
     setField(PbmDesign, pack.designMah * 1000);
     setField(PbmUsbOnline, online ? 1 : 0);
-
-    if (vbusMv > 0) {
-        setField(PbmUsbVoltage, int32_t(vbusMv * 1000u));
-    } else if (online) {
-        setField(PbmUsbVoltage, 5000000);
-    } else {
-        b.valid &= ~pagani_bm_bit(PbmUsbVoltage);
-    }
-    if (maxMa > 0) {
-        setField(PbmUsbCurrentMax, int32_t(maxMa * 1000u));
-    } else {
-        b.valid &= ~pagani_bm_bit(PbmUsbCurrentMax);
-    }
 
     if (pack.cycles >= 0) {
         setField(PbmCycles, pack.cycles);

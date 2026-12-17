@@ -83,10 +83,12 @@ public:
         if (!details) return;
         if (p.online) {
             adapterNumber(details, kIOPMPSAdapterDetailsFamilyKey, familyCode(p.adapterKind));
-            adapterNumber(details, kIOPMPSAdapterDetailsVoltage, p.mv);
-            adapterNumber(details, kIOPMPSAdapterDetailsAmperageKey, p.ma);
-            adapterNumber(details, kIOPMPSAdapterDetailsWattsKey, p.watts);
-            adapterNumber(details, kIOPMPSAdapterDetailsPMUConfigurationKey, p.ma);
+            if (p.mv && p.ma) {
+                adapterNumber(details, kIOPMPSAdapterDetailsVoltage, p.mv);
+                adapterNumber(details, kIOPMPSAdapterDetailsAmperageKey, p.ma);
+                adapterNumber(details, kIOPMPSAdapterDetailsWattsKey, p.watts);
+                adapterNumber(details, kIOPMPSAdapterDetailsPMUConfigurationKey, p.ma);
+            }
             adapterNumber(details, kIOPMPSAdapterDetailsIDKey, 0);
             details->setObject("IsWireless", kOSBooleanFalse);
             if (p.description && p.description[0]) {

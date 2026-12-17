@@ -579,6 +579,18 @@ paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/PowerSourceMap.h"
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol -Idrivers/soc/power/Sm8750Power drivers/soc/power/tests/telemetry.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-mca"
+paths = ["drivers/soc/power/", "boards/piano/board.toml"]
+run = '''
+power=drivers/soc/power
+python3 "$power/compile.py" --header boards/piano/board.toml "$OUT/ErhaiPowerBoard.h"
+flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" -I"$power" -I"$power/protocol" -I"$power/Sm8750Power")
+cc -std=c11 "${flags[@]}" -c "$power/protocol/BatteryBattmgr.c" -o "$OUT/bm.o"
+c++ -std=c++17 "${flags[@]}" "$power/tests/piano_gauge.cpp" "$OUT/bm.o" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "power-seam"
 paths = ["drivers/soc/power/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/pump -Idrivers/soc/power/protocol drivers/soc/power/tests/seam.cpp -o $OUT/t && $OUT/t"

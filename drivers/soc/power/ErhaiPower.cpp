@@ -14,6 +14,7 @@
 #include "UsbcWake.h"
 #if ERHAI_POWER_USE_BQ27Z561
 #include "Bq27z561Gauge.h"
+#include "McaInput.h"
 #include <Sm8750TlmmPins.h>
 #endif
 #include <libkern/c++/OSData.h>
@@ -219,9 +220,11 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     const bool wanted = (owner == PBM_OWNER || owner == SM8750_CONTRACT_OWNER ||
                          (portEvents && owner == USBC_PAN_OWNER) || owner == kPenHboostOwner);
 #else
-    // On Xiaomi MCA boards, owner 0x800a speaks 280-byte MCA rather than OPLUS battmgr,
-    // and 0x8011 OPLUS pen hboost does not exist; only UCSI (0x800b) and PAN (0x800c) apply.
-    const bool wanted = (owner == SM8750_CONTRACT_OWNER || (portEvents && owner == USBC_PAN_OWNER));
+    // The shared 0x800a owner on Xiaomi accepts only the two MCA read replies.
+    bool wanted = owner == SM8750_CONTRACT_OWNER || (portEvents && owner == USBC_PAN_OWNER);
+#if ERHAI_POWER_USE_BQ27Z561
+    wanted = wanted || McaInput::accepts(bytes, size);
+#endif
 #endif
     if (!wanted || sm8750_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(runtime.lock);
@@ -252,6 +255,7 @@ static Session session;
 static bool usbDecided;            // the model has decided on the USB fields: its online stands for the source
 #endif
 #if ERHAI_POWER_USE_BQ27Z561
+static McaInput busInput;
 static uint64_t directGaugeRefresh;
 static constexpr uint64_t kDirectGaugePeriodMs = 5000;
 #endif
@@ -297,6 +301,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
     runtime.service->removeProperty("LastValidSampleUptimeMS");
 #if ERHAI_POWER_USE_BQ27Z561
+    busInput.cancel(session.contract);
     directGaugeRefresh = 0;
 #else
     invalidate();
@@ -442,8 +447,17 @@ static void dispatch(const Frame &f, uint64_t now) {
     }
 #endif
     Sm8750ChargeContract &c = session.contract;
+#if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+    if (pbat_le32(f.bytes) == PBM_OWNER) {
+        busInput.receive(f.bytes, f.size, now);
+        return;
+    }
+#endif
     if (pbat_le32(f.bytes) == USBC_PAN_OWNER) {
         if (usbc_pan_receive(&session.port, f.bytes, f.size) == UsbcPanNotified) {
+#if ERHAI_POWER_USE_BQ27Z561
+            busInput.cancel(c);
+#endif
             sm8750_contract_refresh(&c);
             sm8750_port_publish(f.bytes, f.size);
         }
@@ -451,6 +465,9 @@ static void dispatch(const Frame &f, uint64_t now) {
     }
     if (pbat_le32(f.bytes) == SM8750_CONTRACT_OWNER) {
         int change = sm8750_contract_receive(&c, now, f.bytes, f.size);
+#if ERHAI_POWER_USE_BQ27Z561
+        if (change < 0 || c.notify_pending) busInput.cancel(c);
+#endif
         if (change == 2 && c.valid && !(c.features & 16u) && c.pdos)
             c.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
         if (change == 2 || change < 0) connector(now);
@@ -669,12 +686,30 @@ static void publishGaugeDiag(const char *key, const bq27z561::GaugeReading &g) {
     d->release();
 }
 
-static void pollDirectGauges(uint64_t now) {
+// A port change may arrive while reading the two I2C buses. A successful
+// UCSI transport ACK alone carries no status (ChargeContract.h).
+static void takeBusInput(PbmState &b, uint64_t now) {
+    if (!busInput.complete()) return;
+    uint32_t pd;
+    bool stable = sm8750_qrtr_charger_pd(&pd) == pdUp && pd == session.pd;
+    IOLockLock(runtime.lock);
+    stable = stable && runtime.up && runtime.epoch == session.epoch;
+    for (unsigned i = 0; stable && i < runtime.count; ++i) {
+        const Frame &f = runtime.inbox[(runtime.head+i) % slots];
+        stable = f.size == 16 && pbat_le32(f.bytes) == SM8750_CONTRACT_OWNER &&
+                 pbat_le32(f.bytes+4) == 1 && pbat_le32(f.bytes+8) == SM8750_CONTRACT_WRITE &&
+                 !pbat_le32(f.bytes+12);
+    }
+    busInput.take(b, session.contract, now, runtime.dropped, stable);
+    IOLockUnlock(runtime.lock);
+}
+
+static bool pollDirectGauges(uint64_t now) {
     IOLockLock(runtime.lock);
     const bool forced = refreshNow;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
-    if (!forced && now < directGaugeRefresh) return;
+    if (!forced && now < directGaugeRefresh) return false;
     directGaugeRefresh = now + kDirectGaugePeriodMs;
 
     const unsigned pinsA[2] = {ERHAI_POWER_GAUGE_A_SDA, ERHAI_POWER_GAUGE_A_SCL};
@@ -687,14 +722,13 @@ static void pollDirectGauges(uint64_t now) {
 
     const bq27z561::CombinedPack combined = bq27z561::combinePacks(packs, 2);
     const Sm8750ChargeContract &c = session.contract;
-    const bool ucsiStatus = sm8750_contract_status_fresh(&c, now);
-    const bool ucsiContract = sm8750_contract_fresh(&c, now);
-    const bool externalOnline = ucsiStatus && c.connected && c.sink;
-    const uint32_t vbusMv = (ucsiContract && c.mv > 0) ? c.mv : 0u;
-    const uint32_t maxMa = (ucsiContract && c.ma > 0) ? c.ma : 0u;
+    now = uptimeMs();
+    const bool externalOnline = sm8750_contract_status_fresh(&c, now) && c.connected && c.sink;
 
     PbmState &b = session.battery;
-    if (bq27z561::populatePbmState(b, combined, externalOnline, vbusMv, maxMa)) {
+    bool valid = false;
+    if (bq27z561::populatePbmState(b, combined, externalOnline)) {
+        takeBusInput(b, now);
         const int gaugeFields[4] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gaugeFields)
             session.readAt[g] = now;
@@ -704,12 +738,17 @@ static void pollDirectGauges(uint64_t now) {
         view.supervised = false;
         view.full = view.online && (combined.full || combined.socPct >= 100);
         view.enabled = true;
-        const bool valid = publish(runtime.service, b, c, view, now);
-        number("BatteryFieldsValid", b.valid, 64);
-        flag("TelemetryValid", valid);
-        number("LastRefreshUptimeMS", now, 64);
-        if (valid) number("LastValidSampleUptimeMS", now, 64);
+        valid = publish(runtime.service, b, c, view, now);
     }
+    if (!valid) {
+        busInput.cancel(c);
+        invalidate();
+    }
+    number("BatteryFieldsValid", b.valid, 64);
+    flag("TelemetryValid", valid);
+    number("LastRefreshUptimeMS", now, 64);
+    if (valid) number("LastValidSampleUptimeMS", now, 64);
+    return true;
 }
 #endif
 
@@ -925,9 +964,15 @@ static void worker(void *, wait_result_t) {
             if (ready) dispatch(packet, uptimeMs());
         }
         uint64_t now = uptimeMs();
-        if (ready) pump(now);
 #if ERHAI_POWER_USE_BQ27Z561
-        pollDirectGauges(now);
+        // Drain replies that arrived during I2C before checking UCSI timeouts.
+        if (pollDirectGauges(now)) continue;
+#endif
+        if (ready) pump(now);
+#if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+        if (ready) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
+            return sm8750_adsp_send(runtime.channel, p, n);
+        });
 #endif
         pumpPen(ready, now);
         feedPump(now);
@@ -999,6 +1044,7 @@ static void worker(void *, wait_result_t) {
                 session.slowRefresh = 0;
                 session.contractRefresh = 0;
 #if ERHAI_POWER_USE_BQ27Z561
+                busInput.cancel(c);
                 directGaugeRefresh = 0;
 #endif
             }

@@ -85,9 +85,16 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
         p.mv = view.mv; p.ma = view.ma;
         p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
     } else if (p.online) {
-        p.mv = p.contractKnown && c.mv > 0 ? c.mv : v[PbmUsbVoltage] >= 3500000 ? v[PbmUsbVoltage] / 1000 : 5000;
-        p.ma = p.contractKnown && c.ma > 0 ? c.ma : v[PbmUsbCurrentMax] > 0 ? v[PbmUsbCurrentMax] / 1000 :
-            v[PbmUsbInputLimit] > 0 ? v[PbmUsbInputLimit] / 1000 : 500;
+        if (p.contractKnown) {
+            p.mv = c.mv;
+            p.ma = c.ma;
+        } else if (pagani_bm_has(&b, PbmUsbVoltage) && v[PbmUsbVoltage] >= 3500000) {
+            if (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
+                p.ma = v[PbmUsbCurrentMax] / 1000;
+            else if (pagani_bm_has(&b, PbmUsbInputLimit) && v[PbmUsbInputLimit] > 0)
+                p.ma = v[PbmUsbInputLimit] / 1000;
+            if (p.ma) p.mv = v[PbmUsbVoltage] / 1000;
+        }
         p.watts = (uint64_t(p.mv) * p.ma + 500000ULL) / 1000000ULL;
     }
     if (p.online && !(view.pump && view.pumpMv && view.pumpMa)) {

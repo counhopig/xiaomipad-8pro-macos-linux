@@ -6,6 +6,8 @@
 #include "ErhaiPowerBoard.h"
 #include "Bq27z561Gauge.h"
 #include "PowerSourceMap.h"
+#include "McaInput.h"
+#include <initializer_list>
 
 namespace {
 
@@ -50,6 +52,162 @@ struct FakeGauge {
     }
 };
 
+// Wire bytes and one read per field match PianoMca.c at the revision in
+// pins/piano-peripherals.lock.toml. No ACK, current-limit or write request.
+struct InputFixture {
+    McaInput reader{};
+    Sm8750ChargeContract c{};
+    uint8_t packet[280]{};
+    uint64_t now = 50;
+    uint32_t dropped = 0;
+    unsigned sends = 0;
+    int rc = 0;
+
+    InputFixture() {
+        c.linked = c.status_valid = c.connected = c.sink = c.pd = 1;
+        c.updated_ms = now;
+        c.generation = c.seq = 1; // Sink with no GET_PDOS support.
+    }
+    void step() {
+        reader.poll(c, now, dropped, [&](const uint8_t *p, unsigned n) {
+            assert(n == 276 && pbat_le32(p) == 0x800a);
+            assert(pbat_le32(p+4) == 1 && pbat_le32(p+8) == 1);
+            for (unsigned i = 20; i < n; ++i) assert(!p[i]);
+            memcpy(packet, p, 16);
+            pbat_put32(packet+20, pbat_le32(p+16));
+            pbat_put32(packet+16, 0);
+            ++sends;
+            return rc;
+        });
+    }
+    void answer(uint32_t value, unsigned size = 280) {
+        pbat_put32(packet+24, value);
+        reader.receive(packet, size, now);
+        step();
+    }
+    void voltage(uint32_t uv = 8950000) {
+        step();
+        assert(sends == 1 && pbat_le32(packet+12) == 0x20002);
+        answer(uv);
+        assert(sends == 2 && pbat_le32(packet+12) == 0x20004);
+    }
+    PowerValues result(bool stable = true) {
+        CombinedPack pack{};
+        pack.ok = pack.charging = true;
+        pack.voltageMv = 4000;
+        pack.averageMa = pack.currentMa = 750;
+        pack.socPct = 50;
+        pack.remainingMah = 4500;
+        pack.designMah = pack.fullMah = 9000;
+        PbmState b{};
+        assert(populatePbmState(b, pack, true));
+        reader.take(b, c, now, dropped, stable);
+        return mapPower(b, c, {}, now);
+    }
+};
+
+void testInput() {
+    InputFixture pd;
+    pd.voltage();
+    assert(pbat_le32(pd.packet+20) == 2);
+    pd.answer(2400000);
+    auto p = pd.result();
+    assert(p.valid && p.online && !p.contractKnown && !p.watts);
+    assert(p.systemPowerInMw == 21480 && p.batteryPowerMw == 3000 && p.systemLoadMw == 18480);
+    assert(!pd.result().systemPowerInMw); // A new gauge sample cannot inherit the pair.
+    pd.step();
+    assert(pd.sends == 2);
+    InputFixture plain;
+    plain.c.pd = 0;
+    plain.voltage(5000000);
+    plain.answer(600000);
+    assert(plain.result().systemPowerInMw == 3000);
+
+    InputFixture rated;
+    rated.c.valid = 1;
+    rated.c.mv = 9000;
+    rated.c.ma = 3000;
+    p = rated.result();
+    assert(p.contractKnown && p.watts == 27 && !p.systemVoltageInMv && !p.systemPowerInMw);
+    for (unsigned i = 0; i < 6; ++i) {
+        InputFixture bad;
+        bad.step();
+        pbat_put32(bad.packet+4*i, 0xffffffff);
+        bad.answer(5000000);
+        assert(bad.sends == 1 && !bad.result().systemPowerInMw);
+    }
+    for (unsigned size = 0; size <= 281; ++size) {
+        if (size == 280) continue;
+        InputFixture bad;
+        bad.step();
+        bad.answer(5000000, size);
+        assert(bad.sends == 1);
+    }
+    for (uint32_t raw : {0u, 3999999u, 0x80000000u, 0xffffffffu}) {
+        InputFixture low;
+        low.step();
+        low.answer(raw);
+        assert(low.sends == 1 && !low.result().systemPowerInMw);
+    }
+    for (uint32_t raw : {0u, 0x80000000u, 0xffffffffu}) {
+        InputFixture reverse;
+        reverse.voltage();
+        reverse.answer(raw);
+        assert(!reverse.result().systemPowerInMw);
+    }
+    for (unsigned fault = 0; fault < 11; ++fault) {
+        InputFixture f;
+        f.voltage();
+        switch (fault) {
+            case 0: f.c.sink = 0; break;
+            case 1: f.c.connected = 0; break;
+            case 2: f.c.notify_pending = 1; break;
+            case 3: f.c.generation++; break;
+            case 4: f.now += 1000; break;
+            case 5: ++f.dropped; break;
+            case 6: f.reader.cancel(f.c); break;
+            case 7: pbat_put32(f.packet+16, 1); break;
+            case 8: pbat_put32(f.packet+20, 1); break;
+            case 9: f.c.status_valid = 0; break;
+            case 10: f.c.linked = 0; break;
+        }
+        f.answer(600000);
+        assert(f.sends == 2 && !f.result().systemPowerInMw);
+    }
+    for (int fail : {1, 2}) {
+        InputFixture f;
+        if (fail == 1) f.rc = -1;
+        f.step();
+        f.rc = -1;
+        f.answer(5000000);
+        f.answer(1500000);
+        assert(f.sends == unsigned(fail) && !f.result().systemPowerInMw);
+    }
+    InputFixture late;
+    late.voltage();
+    late.answer(1000000);
+    late.now += SM8750_CONTRACT_FRESH_MS + 1;
+    assert(!late.result().systemPowerInMw);
+    InputFixture queued;
+    queued.voltage();
+    queued.answer(1000000);
+    assert(!queued.result(false).systemPowerInMw);
+    InputFixture noLink;
+    noLink.c.linked = 0;
+    noLink.step();
+    assert(!noLink.sends);
+    InputFixture reset;
+    reset.step();
+    reset.c = {};
+    reset.reader.cancel(reset.c);
+    reset.c = InputFixture{}.c;
+    reset.step();
+    assert(pbat_le32(reset.packet+20) == 2);
+    pbat_put32(reset.packet+20, 1);
+    reset.answer(5000000);
+    assert(reset.sends == 2 && !reset.result().systemPowerInMw);
+}
+
 void testPianoBoardHeader()
 {
     assert(strcmp(ERHAI_POWER_MANUFACTURER, "Xiaomi") == 0);
@@ -92,7 +250,7 @@ void testDualPackCombineAndMap()
 
     PbmState bm{};
     pagani_bm_init(&bm);
-    assert(populatePbmState(bm, c, true, 9000, 3000));
+    assert(populatePbmState(bm, c, true));
 
     Sm8750ChargeContract ucsi{};
     sm8750_contract_init(&ucsi);
@@ -144,6 +302,7 @@ void testSinglePackDegradedMode()
 int main()
 {
     testPianoBoardHeader();
+    testInput();
     testDualPackCombineAndMap();
     testSinglePackDegradedMode();
     printf("Piano BQ27Z561 power host tests passed\n");
