@@ -46,6 +46,12 @@ struct Supply {
         assert(ctl.expected()==before && issue(0) && reply(ma));
         assert(ctl.expected()==ma && !ctl.busy() && ctl.dirty());
     }
+    void masked() {
+        assert(ctl.recovering() && issue(0) && reply(100));
+        assert(ctl.dirty() && issue(100) && reply());
+        assert(ctl.dirty() && issue(0) && reply(100));
+        assert(!ctl.dirty() && ctl.expected()==100);
+    }
     void restore(unsigned owned) {
         assert(ctl.recovering() && issue(0) && reply(owned));
         if (owned > 100) {
@@ -123,7 +129,7 @@ static void rollback() {
     assert(lost.ctl.dirty() && lost.ctl.unanswered());
     assert(lost.reply(0,0,1,2));
     assert(!lost.ctl.unanswered() && lost.ctl.dirty());
-    lost.restore(100);
+    lost.masked();
     assert(!lost.ctl.dirty() && lost.ctl.blocked());
     // A second proposal times out. Restore the previous 500 mA vote.
     // If the late answer is a refusal, that first vote is no longer ours.
@@ -172,7 +178,7 @@ static void boundaries() {
         assert(protectedInput.writes==1 && protectedInput.ctl.dirty());
         protectedInput.now+=2000;
     }
-    protectedInput.restore(100);
+    protectedInput.masked();
     assert(!protectedInput.ctl.dirty());
 
     Supply change;
@@ -284,4 +290,66 @@ static void gate() {
     t.again(8);
     assert(t.possible);
 }
-int main() { stages(); rollback(); boundaries(); rejected(); gate(); }
+// The OS4 getter returns the minimum of active voters. A temporary 100 mA
+// standby request masks a larger HLOS vote without replacing it.
+static void standby() {
+    for (unsigned goal : {500u,1000u,1500u}) {
+        for (unsigned timing : {0u,1u,2u}) {
+            Supply s;
+            for (unsigned level=500; level<goal; level+=500) s.follow(level);
+            s.start(goal);
+            unsigned hlos = pbat_le32(s.packet+20);
+            auto aggregate = [&](unsigned other) { return other < hlos ? other : hlos; };
+            if (timing==2) {
+                s.ctl.withdraw(s.now,true,true);
+                assert(s.reply(0,0,s.id,2)); // delayed acceptance
+            } else {
+                assert(s.reply() && s.issue(0));
+                assert(s.reply(aggregate(timing ? 100 : 1500))); // masked before or after verification
+                if (!timing) s.ctl.withdraw(s.now,false,true);
+            }
+            assert(s.issue(0) && s.reply(aggregate(100)));
+            assert(s.ctl.dirty() && s.ctl.writing() && s.issue(100));
+            hlos = pbat_le32(s.packet+20);
+            assert(s.reply() && s.ctl.dirty() && s.issue(0));
+            assert(s.reply(aggregate(100)) && !s.ctl.dirty() && s.ctl.blocked());
+            assert(aggregate(1500) == 100 && s.writes == goal/500+1); // release standby
+        }
+    }
+
+    for (bool rejected : {false,true}) {
+        for (unsigned when : {0u,1u,2u,3u}) {
+            Supply s;
+            s.follow(500);
+            s.start(1000);
+            const auto pending = s.id;
+            s.ctl.withdraw(s.now,true,true);
+            assert(s.issue(0) && s.reply(100) && s.issue(100));
+            if (when) assert(s.reply() && s.issue(0));
+            if (when==2) assert(s.reply(100,0,0,0,false)); // confirmation crosses a port event
+            if (when==3) assert(s.reply(100));
+            assert(s.ctl.unanswered() && s.ctl.dirty() && s.ctl.expected()==(when==3 ? 100u : 500u));
+            assert(s.reply(0,rejected,pending,2));
+            assert(!s.reply(100)); // stale Lower or Confirm
+            assert(!s.ctl.unanswered() && s.ctl.blocked());
+            if (when==3 && rejected) assert(!s.ctl.dirty());
+            else s.masked();
+            assert(!s.ctl.busy() && s.writes==(when==3 && rejected ? 3u : 4u));
+        }
+    }
+
+    for (int error : {0,1,2,3}) {
+        Supply s;
+        s.follow(500);
+        s.ctl.withdraw(s.now,true,false);
+        assert(s.issue(0) && s.reply(100) && s.issue(100,error!=0));
+        if (error==1) assert(s.reply(0,1)); // rejected withdrawal
+        if (error==2) { s.now+=3000; s.ctl.expire(s.now,true); }
+        if (error==3) assert(s.reply() && s.issue(0) && s.reply(100,0,0,0,false));
+        assert(s.ctl.dirty() && s.ctl.expected()==500);
+        s.now+=2000;
+        s.masked();
+        assert(s.writes==3);
+    }
+}
+int main() { standby(); stages(); rollback(); boundaries(); rejected(); gate(); }

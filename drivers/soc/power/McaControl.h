@@ -152,9 +152,14 @@ public:
             // A reply from before a port or PM event cannot authorize a
             // write or prove that supervision can end. Read again.
             inspect(now);
+        } else if (phase == Inspect && ma == 100 && (verified > 100 || !late)) {
+            // OS4 0x2008 reads the aggregate. A standby voter can mask
+            // an accepted HLOS increase. Withdraw it explicitly, as in
+            // xiaomi_mca_restore_icl, then require a fresh confirmation.
+            phase = Lower;
         } else if (ma == 100) {
-            // The previous step is gone. Only a still-unanswered
-            // proposal could make another limit ours after this read.
+            // Confirm follows an acknowledged withdrawal. During Inspect
+            // only an unanswered proposal remains here, with no prior step.
             verified = 100;
             if (late) retry(now);
             else { goal = 100; owned = false; phase = Idle; }
