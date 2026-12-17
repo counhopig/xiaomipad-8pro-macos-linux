@@ -424,6 +424,13 @@ Discontiguous physical memory
 
 UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later
   Copyright (c) 2026, Leo Zhang. All rights reserved.
+  drivers/soc/camera/piano contains the camera hardware definitions,
+  survey, autofocus, pixel plan, frame ring, session arbitration, ABI,
+  portable tests and licence from package/PianoCamera. See its
+  ORIGIN.toml and LICENSES/GPL-2.0-or-later.txt.
+
+UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later
+  Copyright (c) 2026, Leo Zhang. All rights reserved.
   drivers/board/piano/ir uses this licence. Its upstream directory holds
   package/PianoIR, the host fixtures and two power contract headers from
   package/include.

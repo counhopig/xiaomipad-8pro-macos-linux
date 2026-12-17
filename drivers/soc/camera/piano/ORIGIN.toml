@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "GPL-2.0-or-later"
+paths = [
+    "package/PianoCamera/CameraAf.h",
+    "package/PianoCamera/CameraHw.h",
+    "package/PianoCamera/CameraLiveArbiter.h",
+    "package/PianoCamera/CameraPix.h",
+    "package/PianoCamera/CameraRing.h",
+    "package/PianoCamera/CameraSurvey.h",
+    "package/PianoCamera/LICENSE",
+    "package/PianoCamera/PianoCameraABI.h",
+    "package/PianoCamera/tests/camera_af_host.cpp",
+    "package/PianoCamera/tests/camera_live_handover_host.cpp",
+    "package/PianoCamera/tests/camera_pix_host.cpp",
+]
