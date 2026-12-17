@@ -14,6 +14,7 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [keyboard.lock.toml](keyboard.lock.toml)
 - [metal2vulkan.lock.toml](metal2vulkan.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
+- [piano-peripherals.lock.toml](piano-peripherals.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 

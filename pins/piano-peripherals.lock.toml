@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Source of the adapted sensor and rear light logic and of the original macOS client.
+# Only the files at this revision are covered by this record.
+[camera_and_torch]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb"
+license = "BSD-2-Clause-Patent"
+paths = [
+    "package/PianoCamera/CameraSurvey.h",
+    "package/PianoCamera/CameraPower.h",
+    "package/PianoCamera/CameraHw.h",
+    "package/PianoTorch/TorchCore.h",
+    "package/PianoTorch/FlashHw.h",
+    "tooling/native/piano-torch/piano-torch.c",
+    "tooling/native/piano-torch/piano-torch-args.h",
+]

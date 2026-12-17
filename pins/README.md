@@ -14,6 +14,7 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 - [keyboard.lock.toml](keyboard.lock.toml)
 - [metal2vulkan.lock.toml](metal2vulkan.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
+- [piano-peripherals.lock.toml](piano-peripherals.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 
