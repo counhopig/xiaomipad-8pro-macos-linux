@@ -94,7 +94,7 @@ class McaPolicy {
     PianoChargeInput x{};
     PianoChargePlan plan{};
     bool live = false, proposed = false;
-    uint32_t proposalSeq = 0;
+    uint32_t proposalSeq = 0, groupedMa = 0;
 
     void decide(const Sm8750ChargeContract &c, const McaReadings &m, const McaProtection &h,
                 uint64_t now, unsigned target, bool stop, const uint32_t (*raw)[3]) {
@@ -152,6 +152,46 @@ class McaPolicy {
         piano_charge_decide(&cfg,&x,&buck,&plan);
     }
 
+    static bool busInRange(const McaReadings &m, unsigned expected, unsigned cap) {
+        // vSafe5V and one 500 mA step at most on the initial 100 mA
+        // request (394 mA measured). No inference of a hardware floor.
+        const unsigned maxMa = expected == 100 ? 500 : expected + 50;
+        return m.uv >= 4750000 && m.uv <= 5500000 && m.ua && m.ua <= maxMa*1000 && (!cap || m.ua <= cap*1000);
+    }
+
+    // On OS4 the producer of McaSource::kPdos appends filtered PPS ranges first,
+    // then fixed supplies. Neither the index nor the count is a wire
+    // position. Bound the upstream 5 V estimate without creating a PDO.
+    unsigned grouped5v(const Sm8750ChargeContract &c, const McaReadings &m, unsigned expected) const {
+        if (!(x.valid & PIANO_CHG_IN_PD_UNMAPPED) || !c.stage_unmapped || c.last_error != SM8750_CONTRACT_RDO ||
+            !plan.charge || plan.writes || m.type != PIANO_CHG_T_PPS || m.verify || m.otg || x.pdos < 2) return 0;
+        // Accept just one visible range. The OS4 filter excludes <500 mA
+        // and >11 V. Require exact 100 mV/50 mA PPS and 50 mV/10 mA fixed units.
+        const auto &range = x.pdo[0];
+        if (range[0] < 3300 || range[0] > 5000 || range[1] < 5000 || range[0] >= range[1] ||
+            range[1] > 11000 || range[0]%100 || range[1]%100 ||
+            range[2] < 500 || range[2] > 5000 || range[2]%50 || x.pdo[1][0] != 5000) return 0;
+        unsigned lastMv = 0;
+        for (unsigned i = 1; i < x.pdos; ++i) {
+            const auto &p = x.pdo[i];
+            if (p[0] != p[1] || p[0] <= lastMv || p[0] > 21000 || p[0]%50 ||
+                p[2] < 100 || p[2] > 5000 || p[2]%10) return 0;
+            lastMv = p[0];
+        }
+        // USB PD SPR PPS RDO. Only allow USB communications and no-suspend
+        // flags. Exclude positions occupied by visible fixed supplies. At
+        // 5000 mV the fixed interpretation would have operating code 125
+        // and a maximum of at most 100 (5000 mA / 50), so cannot apply.
+        const uint32_t r = c.rdo;
+        unsigned ma = (r&127u)*50;
+        if ((r>>28) < x.pdos || (r>>28) > 7 || (r & ((3u<<26)|(7u<<21)|(3u<<7))) ||
+            ((r>>9)&4095u)*20 != 5000 || !ma || ma > range[2]) return 0;
+        if (ma > x.pdo[1][2]) ma = x.pdo[1][2];
+        if (ma > 1500) ma = 1500;
+        if (ma > plan.icl_ma) ma = plan.icl_ma;
+        return busInRange(m,expected,ma) ? ma : 0;
+    }
+
     // ChargePolicy.c: piano_charge_pdo_5v_ma and the stage A PD cap.
     // Also bound it by the selected object's *operating* current.
     unsigned ceiling(const Sm8750ChargeContract &c, unsigned &object, unsigned &rating) {
@@ -194,6 +234,7 @@ public:
         if (!proposed) return;
         put("ModelIclMa",plan.icl_ma); put("ModelFccMa",plan.fcc_ma);
         put("ModelCharge",plan.charge); put("ModelWhyOff",plan.why_off);
+        if (groupedMa) put("Grouped5vMa",groupedMa);
         put("ModelUnmapped",!!(x.valid & PIANO_CHG_IN_PD_UNMAPPED));
     }
     // A local veto ends the ramp sample, not the model's temperature or SOC holds.
@@ -247,6 +288,7 @@ public:
         unsigned object = 0, rating = 0;
         unsigned cap = source ? ceiling(c,object,rating) : 0;
         if (cap || (status && !c.valid && unmapped)) decide(c,m,h,now,target,stop,cap ? nullptr : unmapped);
+        groupedMa = proposed ? grouped5v(c,m,expected) : 0;
         if (m.lpd != 1 || m.wet) return McaDecision::inhibit("liquid");
         if (m.enable != 1 || m.suspend || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
         if (!h.pumpOff) return McaDecision::inhibit("pump");
@@ -263,11 +305,7 @@ public:
         }
         if (expected != 100 && expected != 500 && expected != 1000 && expected != 1500) return McaDecision::inhibit("limit");
         if (m.icl != expected || m.aicl != expected || m.aiclOn > 1) return McaDecision::inhibit("limit");
-        // Local guards: USB-C vSafe5V and one 500 mA step at most on the
-        // initial 100 mA request (394 mA measured). No inference of a hardware floor.
-        unsigned maxMa = expected == 100 ? 500 : expected + 50;
-        if (m.uv < 4750000 || m.uv > 5500000 || !m.ua || m.ua > maxMa*1000 || (cap && m.ua > cap*1000))
-            return McaDecision::inhibit("bus");
+        if (!busInRange(m,expected,cap)) return McaDecision::inhibit("bus");
         if (stop) return {"stop"};
         if (!source) return {"source"};
         if (!c.initialized || (c.enabled & 0xd8050000u) != 0xd8050000u || !port.subscribed ||

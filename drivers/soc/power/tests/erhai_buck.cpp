@@ -11,7 +11,7 @@ using erhaipower::McaPolicy;
 using erhaipower::McaProtection;
 using erhaipower::McaReadings;
 struct Report {
-    unsigned icl = 0, fcc = 0, charge = 0, why = 0, unmapped = 0, fields = 0;
+    unsigned icl = 0, fcc = 0, charge = 0, why = 0, unmapped = 0, grouped = 0, fields = 0;
     explicit Report(const McaPolicy &policy) {
         policy.reportModel([&](const char *k,unsigned n) {
             if (!strcmp(k,"ModelIclMa")) icl = n;
@@ -19,6 +19,7 @@ struct Report {
             else if (!strcmp(k,"ModelCharge")) charge = n;
             else if (!strcmp(k,"ModelWhyOff")) why = n;
             else if (!strcmp(k,"ModelUnmapped")) unmapped = n;
+            else if (!strcmp(k,"Grouped5vMa")) { assert(n); grouped=n; return; }
             else assert(false);
             ++fields;
         });
@@ -41,6 +42,7 @@ void compare(bool external, unsigned fault) {
     m.links = c.generation;
     const uint32_t raw[7][3] = {{3300,11000,3000},{5000,5000,3000},{9000,9000,3000}};
     if (external) {
+        c.stage_unmapped = 1;
         c.last_error = SM8750_CONTRACT_RDO; ref.last_error = PIANO_CONTRACT_RDO;
         m.pdos = 3;
         for (unsigned i=0; i<3; ++i) for (unsigned j=0; j<3; ++j) m.pdo[i][j] = raw[i][j];
@@ -103,6 +105,54 @@ void compare(bool external, unsigned fault) {
     if (fault==6) assert(out.icl==100);
     if (fault==7) assert(out.icl==100 && !strcmp(d.reason,"connector"));
     if (external) assert(!c.valid && !c.mv && !c.ma);
+    if (!fault && external) {
+        // With the detector off, a source estimate must not create even a first step.
+        assert(out.grouped == 1500 && !d.ceiling && !d.safe && d.fault);
+        auto trial = [&](auto change, unsigned want = 0) {
+            auto status = c;
+            auto bus = b;
+            uint32_t group[7][3];
+            memcpy(group,raw,sizeof group);
+            ++status.seq;
+            change(status,bus,group);
+            auto copy = policy;
+            auto denied = copy.evaluate(status,port,bus,h,320,100,0,false,group);
+            assert(!denied.safe && !denied.next && !denied.ceiling && !status.valid && !status.ma);
+            assert(Report(copy).grouped == want);
+        };
+        trial([](auto &s,auto &,auto){s.rdo=0x7301f414;},1000);
+        trial([](auto &,auto &,auto g){g[1][2]=600;},600);
+        trial([](auto &,auto &,auto g){g[0][2]=2000;});
+        trial([](auto &,auto &,auto g){g[0][1]=11100;});
+        trial([](auto &,auto &,auto g){g[0][1]=4900;});
+        trial([](auto &,auto &,auto g){g[0][0]=5100;});
+        trial([](auto &,auto &,auto g){g[0][0]=3301;});
+        trial([](auto &,auto &,auto g){g[0][2]=2990;});
+        trial([](auto &,auto &,auto g){g[1][2]=601;});
+        trial([](auto &,auto &,auto g){g[2][0]=g[2][1]=5000;});
+        trial([](auto &,auto &,auto g){g[3][0]=1;});
+        trial([](auto &,auto &,auto g){g[4][0]=g[4][1]=12000;g[4][2]=3000;});
+        trial([](auto &,auto &,auto g){g[2][0]=3300;});
+        trial([](auto &,auto &,auto g){g[1][0]=g[1][1]=5100;});
+        trial([](auto &,auto &v,auto){v.type=10;});
+        trial([](auto &,auto &v,auto){v.type=12;});
+        trial([](auto &,auto &v,auto){v.otg=1;});
+        trial([](auto &,auto &v,auto){v.verify=1;});
+        trial([](auto &,auto &v,auto){v.uv=4749999;});
+        trial([](auto &,auto &v,auto){v.uv=5500001;});
+        trial([](auto &,auto &v,auto){v.ua=500001;});
+        trial([](auto &,auto &v,auto){v.ua=0;});
+        trial([](auto &,auto &v,auto g){v.ua=400001; g[1][2]=400;});
+        trial([](auto &s,auto &,auto){s.stage_unmapped=0;});
+        trial([](auto &s,auto &,auto){s.last_error=SM8750_CONTRACT_CHANGED;});
+        trial([](auto &s,auto &,auto){s.quarantined=1;});
+        trial([](auto &s,auto &,auto){s.connector_event=1;});
+        trial([](auto &s,auto &,auto){s.wanted=1;});
+        for (unsigned bad : {0x0301f42bu,0x1301f42bu,0x2301f42bu,0x8301f42bu,0x7301f400u,0x7301f62bu,
+                             0x7301f42bu | (1u<<7),0x7301f42bu | (1u<<8),0x7301f42bu | (1u<<21),
+                             0x7301f42bu | (1u<<22),0x7301f42bu | (1u<<23),0x7701f42bu,0x7b01f42bu})
+            trial([&](auto &s,auto &,auto){s.rdo=bad;});
+    } else if (!external) assert(!out.grouped);
     if (!fault && !external) {
         // A local LPD veto does not erase the engine's SOC or connector hysteresis.
         auto sample = [&](unsigned pct, int mc) {
@@ -155,11 +205,12 @@ void compare(bool external, unsigned fault) {
             case 7: changed.linked = 0; break;
         }
         assert(copy.retire(changed,c.updated_ms+(event==8 ? 5000 : 50),event!=9));
-        assert(!Report(copy).fields && !copy.retire(changed,c.updated_ms+5001,false));
+        Report retired(copy);
+        assert(!retired.fields && !retired.grouped && !copy.retire(changed,c.updated_ms+5001,false));
     }
     c.notify_pending = 1;
     assert(!policy.evaluate(c,port,b,h,311,100,0,false,raw).safe);
-    assert(!Report(policy).fields);
+    assert(!Report(policy).fields && !Report(policy).grouped);
 }
 }
 
