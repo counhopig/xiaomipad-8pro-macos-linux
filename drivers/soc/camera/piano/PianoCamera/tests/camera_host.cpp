@@ -1344,7 +1344,13 @@ struct TestOps {
   std::vector<int> steps;
   unsigned gccLocks = 0, gccUnlocks = 0;
   uint32_t rd(uint64_t pa) { return b.rd(pa); }
-  void wr(uint64_t pa, uint32_t v, const char *) { b.wr(pa, v); }
+  std::function<bool(bool)> gccHook;
+  std::function<bool(uint32_t)> axiStore;
+  void wr(uint64_t pa, uint32_t v, const char *)
+  {
+    if (pa == kGcc + kGccCameraHfAxi && axiStore && !axiStore(v)) return;
+    b.wr(pa, v);
+  }
   void wrQuiet(uint64_t pa, uint32_t v)
   {
     ++b.quietStores;
@@ -1493,7 +1499,7 @@ struct TestOps {
   bool gccLock(bool take)
   {
     (take ? gccLocks : gccUnlocks)++;
-    return true;
+    return !gccHook || gccHook(take);
   }
   // Step 202's survey (the kernel logs its controller lines).
   std::vector<Survey> surveys;
@@ -3703,6 +3709,93 @@ static StreamOptions pixOptions()
   return opt;
 }
 
+// Inject at GCC acquisition, after the last unlocked observation. Test both the predicate and its store under the lock.
+// The hardware may keep CLK_OFF set on HW_CTL branches. Only the enable is a request we can verify here.
+static void testHfAxi()
+{
+  enum Case { normal, denied, denyOff, alreadyOn, peerOn, peerOff, hwCtl, lostOn, lostOff, unlockOn, unlockOff };
+  constexpr uint64_t gate = kGcc + kGccCameraHfAxi;
+  for (Sensor which : {Sensor::rear, Sensor::front}) {
+    for (Case c : {normal, denied, denyOff, alreadyOn, peerOn, peerOff, hwCtl, lostOn, lostOff, unlockOn, unlockOff}) {
+      L3Rig r;
+      if (c == alreadyOn || c == peerOff) r.b.r[gate] |= kCbcrEnable;
+      bool entered = false, down = false, held = false, injected = false;
+      unsigned stores = 0, refused = 0, entryLocks = 0;
+      r.ops.stepHook = [&](int n) {
+        if (n == kStepL3Axi) entered = true;
+        if (n == kStepL3Down) down = true;
+      };
+      r.ops.gccHook = [&](bool take) {
+        CHECK(take != held);
+        if (take && entered && !down) ++entryLocks;
+        if (entered && !injected) {
+          if (take && !down && c == peerOff) {
+            r.b.r[gate] &= ~kCbcrEnable;
+            injected = true;
+          }
+          if (take && ((c == denied && !down) || (c == denyOff && down))) {
+            injected = true;
+            ++refused;
+            return false;
+          }
+          if (take && !down && (c == peerOn || c == hwCtl)) {
+            r.b.r[gate] |= c == peerOn ? kCbcrEnable : kCbcrHwCtl;
+            injected = true;
+          }
+          if (!take && ((c == unlockOn && !down) || (c == unlockOff && down))) {
+            injected = true;
+            held = false;
+            return false;
+          }
+        }
+        held = take;
+        return true;
+      };
+      r.ops.axiStore = [&](uint32_t value) {
+        CHECK(entered && held && branchEnabled(value) != down);
+        if (c == hwCtl) CHECK(value & kCbcrHwCtl);
+        ++stores;
+        if ((c == lostOn && !down) || (c == lostOff && down)) {
+          injected = true;
+          return false;
+        }
+        return true;
+      };
+      StreamOptions opt;
+      const bool reject = c == denied || c == lostOn || c == unlockOn;
+      opt.stopAt = reject ? kStepL3Memory : kStepL3Axi;
+      const auto res = r.run(which, opt);
+      CHECK(entered && entryLocks == 1 && down && !held && r.ops.gccLocks == r.ops.gccUnlocks + refused);
+      CHECK(injected == (c != normal && c != alreadyOn));
+      CHECK(!res.ok && res.failedStep == -kStepL3Axi);
+      CHECK(res.failure == (reject ? StreamFailure::refused : StreamFailure::stopped));
+      CHECK(!r.b.allocs && !r.b.smmuStores && !r.b.framesWritten && r.b.violations.empty());
+      CHECK(!r.b.mm1On && !r.b.mxcVoted && res.sensor.cleanOff);
+      CHECK(res.cleanOff == (c != denyOff && c != lostOff && c != unlockOn && c != unlockOff));
+      const bool borrowed = c == alreadyOn || c == peerOn;
+      CHECK(branchEnabled(r.b.v(gate)) == (borrowed || c == denyOff || c == lostOff));
+      CHECK(stores == (borrowed || c == denied ? 0u : (c == denyOff || c == lostOn ? 1u : 2u)));
+      if (c == hwCtl) CHECK(r.b.v(gate) & kCbcrHwCtl);
+    }
+
+    for (bool pix : {false, true}) {
+      L3Rig r;
+      r.ops.reserveDma();
+      r.ops.liveLimit = 2;
+      StreamOptions opt = pixOptions();
+      opt.pix = pix;
+      r.ops.stepHook = [&](int step) {
+        if (step == kStepL3Down) r.b.events.push_back("release begin");
+      };
+      const auto res = r.run(which, opt);
+      CHECK(res.ok && res.cleanOff && res.pix == pix && r.ops.liveFrames == 2 && r.b.violations.empty());
+      // Apply issues a sync too. Only the one inside down() counts as a release.
+      const long down = r.b.lastEvent("release begin"), sync = r.b.lastEvent("smmu sync"), hf = r.b.lastEvent("hf axi off");
+      CHECK(down >= 0 && down < sync && sync < hf && hf < r.b.lastEvent("mm1 off"));
+    }
+  }
+}
+
 // The Spectra pixel path end to end on the model: clocks and power in the reference's order, the plan's words, five slots rotated
 // with the next one armed before the completed one is read, every sensor frame published (30 a second), exposure and white
 // balance metered on the output, everything off and returned at the end.
@@ -4342,6 +4435,7 @@ int main()
   testL3Stops();
   testSmmuRules();
   testL3Teardown();
+  testHfAxi();
   testL3Diagnostics();
   testExposureLoop();
   testAeHighlightBoundary();

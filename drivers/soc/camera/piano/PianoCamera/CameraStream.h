@@ -394,7 +394,7 @@ struct StreamResult {
 constexpr unsigned kPixBranchCount = 10, kPixBranchOwn = 8, kPixSlotsWanted = 5;
 
 struct StreamUndo {
-  bool mm1 = false, hfAxi = false, pll = false, pllConfigured = false;
+  bool mm1 = false, hfAxi = false, gccUnlockFailed = false, pll = false, pllConfigured = false;
   bool pixGdsc = false, pixPll = false, pixRcg = false, pixCsidRcg = false, pixWm = false, pixCsid = false;
   uint32_t pixRcgCfg = 0, pixCsidRcgCfg = 0, pixGdscFound = 0;
   bool pixBranch[kPixBranchCount] = {};
@@ -939,14 +939,18 @@ class Stream {
     u_.mm1 = true;
     checkpoint(kStepL3Bus);
     ops.step(kStepL3Axi, "GCC camera HF AXI on (where off; halt check skipped, as Linux)");
+    // GCC is shared. Decide ownership only under its lock. Like gcc-sm8750.c (BRANCH_HALT_SKIP), check the
+    // request bit here, never CLK_OFF. The caller reserves the camera for the lifetime of the stream.
+    if (!ops.gccLock(true)) return fail(kStepL3Axi, StreamFailure::refused, "GCC lock unavailable");
     const uint32_t axi = ops.rd(kGcc + kGccCameraHfAxi);
-    if (!branchEnabled(axi)) {
-      ops.gccLock(true);
-      const bool ok = put(kGcc + kGccCameraHfAxi, axi | kCbcrEnable, "GCC camera HF AXI: CLK_ENABLE");
-      ops.gccLock(false);
-      if (!ok) return fail(kStepL3Axi, StreamFailure::allowlist);
-      u_.hfAxi = true;
+    if (!branchEnabled(axi)) u_.hfAxi = put(kGcc + kGccCameraHfAxi, axi | kCbcrEnable, "GCC camera HF AXI: CLK_ENABLE");
+    const bool enabled = branchEnabled(axi) || (u_.hfAxi && branchEnabled(ops.rd(kGcc + kGccCameraHfAxi)));
+    if (!ops.gccLock(false)) {
+      u_.gccUnlockFailed = true;
+      return fail(kStepL3Axi, StreamFailure::refused, "GCC unlock failed");
     }
+    if (!branchEnabled(axi) && !u_.hfAxi) return fail(kStepL3Axi, StreamFailure::allowlist);
+    if (!enabled) return fail(kStepL3Axi, StreamFailure::refused, "HF AXI enable not confirmed");
     if (stopHere(kStepL3Axi)) return false;
 
     ops.step(kStepL3Pll, "CAMCC PLL0 1200 MHz (Linux's configuration when not running), RUN, LOCK_DET, outputs, OUTCTRL");
@@ -2038,10 +2042,15 @@ class Stream {
     }
     pll0Off();
     if (u_.hfAxi) {
-      ops.gccLock(true);
-      put(kGcc + kGccCameraHfAxi, ops.rd(kGcc + kGccCameraHfAxi) & ~kCbcrEnable, "GCC camera HF AXI: off (as found)");
-      ops.gccLock(false);
-      u_.hfAxi = false;
+      if (ops.gccLock(true)) {
+        const uint32_t axi = ops.rd(kGcc + kGccCameraHfAxi);
+        if (!branchEnabled(axi) ||
+            (put(kGcc + kGccCameraHfAxi, axi & ~kCbcrEnable, "GCC camera HF AXI: off (as found)") &&
+             !branchEnabled(ops.rd(kGcc + kGccCameraHfAxi))))
+          u_.hfAxi = false;
+        if (!ops.gccLock(false)) u_.gccUnlockFailed = true;
+      }
+      if (u_.hfAxi || u_.gccUnlockFailed) ++r_.offWarnings;
     }
     if (u_.mm1) {
       if (ops.mmBus(false)) ++r_.offWarnings;
@@ -2058,7 +2067,8 @@ class Stream {
                  (unsigned long long)d_.pa, (unsigned long long)d_.bytes);
       }
     }
-    r_.cleanOff = s.result().cleanOff && !u_.mm1 && !u_.hfAxi && !u_.pll && !u_.route && !u_.dma && !u_.streaming && !u_.phy && !u_.wm;
+    r_.cleanOff = s.result().cleanOff && !u_.mm1 && !u_.hfAxi && !u_.gccUnlockFailed && !u_.pll &&
+                  !u_.route && !u_.dma && !u_.streaming && !u_.phy && !u_.wm;
     for (bool b : u_.branch) r_.cleanOff = r_.cleanOff && !b;
     for (bool b : u_.rcg) r_.cleanOff = r_.cleanOff && !b;
     r_.cleanOff = r_.cleanOff && pixOff && !u_.pixWm && !u_.pixCsid;
