@@ -2,6 +2,7 @@
 # Runtime gates for hardware probing:
 #   NativeUfs        - native-ufs-root=1 (0/absent: observation-only, controller untouched)
 #   Sm8750Gpu        - sm8750-gpu=N (0/absent: probe() declines)
+#   Sm8750Camera    - sm8750-camera=1 reads GCC and TLMM only, otherwise disabled
 #   Sm8750Torch     - sm8750-torch=1 surveys only, 2 enables administrator control, otherwise disabled
 #   Sm8750Dpu        - sm8750-dpu=N (0/absent: probe() declines; 1: survey/BOE GPIO100 check)
 #   ErhaiButtons     - erhai-buttons=N (0/absent: probe() declines)
@@ -25,6 +26,7 @@ NativeGopDisplay
 SoftwareAES
 ErhaiBootMailbox
 Sm8750Gpu
+Sm8750Camera
 Sm8750Torch
 Sm8750Dpu
 ErhaiButtons

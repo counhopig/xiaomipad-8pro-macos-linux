@@ -17,7 +17,7 @@ def build(recipe, package, glue, generated, output):
     output.mkdir(parents=True, exist_ok=True)
     ccache = '/usr/bin/ccache'
     objects=[]
-    for file in (source/'Sm8750Camera.cpp', Path(glue).resolve()):
+    for file in (source/'Sm8750CameraSurvey.cpp', Path(glue).resolve()):
         obj=output/(file.stem+'.o')
         args=iter(record['arguments']); command=[ccache] if os.access(ccache, os.X_OK) else []
         for arg in args:

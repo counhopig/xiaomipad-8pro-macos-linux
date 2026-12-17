@@ -165,6 +165,11 @@ constexpr Pin kPins[] = {
  {"front-scl", ERHAI_CAMERA_FRONT_SCL, PinRole::i2cScl, 1, 2, 3},
  {"front-mclk", ERHAI_CAMERA_FRONT_MCLK_GPIO, PinRole::mclk, 1, 2, 0},
  {"front-reset", ERHAI_CAMERA_FRONT_RESET_GPIO, PinRole::reset, 0, 2, 0},
+#ifdef ERHAI_CAMERA_REAR_RESET_GPIO
+ {"rear-reset", ERHAI_CAMERA_REAR_RESET_GPIO, PinRole::reset, 0, 2, 0},
+ {"rear-avdd", ERHAI_CAMERA_REAR_AVDD_GPIO, PinRole::supplyEnable, 0, 2, 0},
+ {"front-avdd", ERHAI_CAMERA_FRONT_AVDD_GPIO, PinRole::supplyEnable, 0, 2, 0},
+#endif
 };
 constexpr unsigned kPinCount = sizeof kPins / sizeof kPins[0];
 enum : unsigned { kPinCciSda, kPinCciScl, kPinRearMclk, kPinFrontSda, kPinFrontScl, kPinFrontMclk, kPinFrontReset };

@@ -995,14 +995,16 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         manifest = repo / 'boards/piano/kc-modules.txt'
         groups = build['driver_versions']()
         self.assertIn('keyboard', groups)
-        self.assertTrue({'camera', 'dp', 'video'}.isdisjoint(groups))
-        self.assertIn('torch', groups)
-        manifest.write_text(manifest.read_text().replace('\nSm8750Torch\n', '\n'))
-        self.assertEqual(set(groups) - {'torch'}, set(build['driver_versions']()))
-        manifest.write_text(manifest.read_text() + '\nSm8750Torch\n')
+        self.assertTrue({'dp', 'video'}.isdisjoint(groups))
         self.assertIsNone(desktop['video_firmware']())
-        manifest.write_text(manifest.read_text() + '\nSm8750Camera # development only\n')
-        self.assertEqual(set(groups) | {'camera'}, set(build['driver_versions']()))
+        original = manifest.read_text()
+        for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera')]:
+            with self.subTest(module=module):
+                self.assertIn(name, groups)
+                manifest.write_text(original.replace(f'\n{module}\n', '\n'))
+                self.assertEqual(set(groups) - {name}, set(build['driver_versions']()))
+                manifest.write_text(manifest.read_text() + f'\n{module} # development only\n')
+                self.assertEqual(groups, build['driver_versions']())
         manifest.unlink()
         with self.assertRaises(FileNotFoundError):
             build['driver_versions']()

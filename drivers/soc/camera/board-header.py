@@ -11,6 +11,9 @@ def generate(source, target):
     names = ['rear_address','rear_sda','rear_scl','rear_mclk','rear_mclk_gpio','rear_reset_ppid','rear_phy','rear_link_hz',
              'front_address','front_sda','front_scl','front_mclk','front_mclk_gpio','front_reset_gpio','front_phy','front_link_hz',
              'mclk_hz','lanes']
+    # The SmartSens simulator uses PMIC reset and has no external AVDD enables.
+    if 'rear_reset_gpio' in c:
+        names += ['rear_reset_gpio', 'rear_avdd_gpio', 'front_avdd_gpio']
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '// Generated from board.toml; do not edit.', '#pragma once']
     for name in names:
         lines.append(f'#define ERHAI_CAMERA_{name.upper()} {int(c[name])}u')

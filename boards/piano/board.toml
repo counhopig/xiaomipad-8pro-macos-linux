@@ -689,14 +689,16 @@ spmi-channels = 0x0c500000
 [camera]
 # Linux sm8750-xiaomi-piano-camera.dtsi: rear S5KJN1 @0x10 on CCI0 (GPIO115/116, MCLK GPIO90, reset TLMM GPIO6,
 # 700 MHz, PHY1), front OV32D40 @0x10 on i2c9 (GPIO4/5, MCLK4 GPIO93, reset GPIO7, 842.4 MHz, PHY4),
-# 19.2 MHz front / 24 MHz rear. TODO(piano): base Sm8750Camera drives erhai's SC1300CS/SC820CS and 9-rail layout;
-# rear_reset_ppid is 0 because piano resets over TLMM GPIO6, which the base driver cannot express yet.
+# 19.2 MHz front / 24 MHz rear. Only the read-only GCC and TLMM survey is linked on piano.
+# Both resets are TLMM pins. The two AVDD regulators use active-high enables.
 rear_address = 0x10
 rear_sda = 115
 rear_scl = 116
 rear_mclk = 1
 rear_mclk_gpio = 90
 rear_reset_ppid = 0
+rear_reset_gpio = 6
+rear_avdd_gpio = 175
 rear_phy = 1
 rear_link_hz = 700000000
 front_address = 0x10
@@ -705,6 +707,7 @@ front_scl = 5
 front_mclk = 4
 front_mclk_gpio = 93
 front_reset_gpio = 7
+front_avdd_gpio = 176
 front_phy = 4
 front_link_hz = 842400000
 mclk_hz = 24000000

@@ -9,15 +9,16 @@ HEADERS := $(wildcard *.h)
 .PHONY: test
 $(OUT)/piano/ErhaiCameraBoard.h: board-header.py $(BOARD)
 	python3 board-header.py $(BOARD) $@
-$(OUT)/piano/board.o: tests/board.cpp $(OUT)/piano/ErhaiCameraBoard.h
-	$(CXX) $(CPPFLAGS) -I$(OUT)/piano $(CXXFLAGS) -c $< -o $@
+$(OUT)/piano/board: tests/board.cpp $(HEADERS) $(OUT)/piano/ErhaiCameraBoard.h
+	$(CXX) $(CPPFLAGS) -I$(OUT)/piano $(CXXFLAGS) $< -o $@
 $(OUT)/sim/ErhaiCameraBoard.h: board-header.py tests/smartsens.toml
 	python3 board-header.py tests/smartsens.toml $@
 $(OUT)/camera_host: tests/camera_host.cpp $(HEADERS) $(OUT)/sim/ErhaiCameraBoard.h
 	$(CXX) $(CPPFLAGS) -I$(OUT)/sim $(CXXFLAGS) $< -o $@
 $(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/sim/ErhaiCameraBoard.h
 	$(CXX) $(CPPFLAGS) -I$(OUT)/sim $(CXXFLAGS) $< -o $@
-test: $(OUT)/piano/board.o $(OUT)/camera_host $(OUT)/camera_sensor_host
+test: $(OUT)/piano/board $(OUT)/camera_host $(OUT)/camera_sensor_host
+	$(OUT)/piano/board
 	$(OUT)/camera_sensor_host
 	$(OUT)/camera_host
 	python3 tests/check-readonly.py
