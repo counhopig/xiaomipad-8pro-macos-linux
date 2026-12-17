@@ -26,6 +26,10 @@ The service reads 16 GCC clock registers and the configuration and I/O words for
 
 The test powers virtual S5KJN1 and OV32D40 sensors, reads their IDs and exercises frame transfer, autofocus, exposure, cancellation and release with simulated I/O. It covers 24 MHz on the rear in addition to the reference model’s default of 19.2 MHz. Its front bus uses software I²C on pins 4 and 5. These tests do not verify the tablet’s QUP2 SE1, shared rail votes, clock restoration or DMA isolation. The KC still contains only the survey.
 
+`make -C drivers/soc/camera test-identify` runs one simulated ID transaction per instance. The caller reserves both buses and the camera vote slot. The test uses the repository’s shared multimedia vote helper on simulated resources. A successful probe requires the expected ID and confirmation of cleanup. It checks the sensor supplies, pin settings and GCC enables after exit. The rear PLL can retain its standby configuration.
+
+The S5KJN1 uses MCLK1 at 24 MHz and one ID read. The OV32D40 uses MCLK4 at 19.2 MHz and up to five reads. The rear CCI model uses a 19.2 MHz source and a 400 kHz bus. The Linux board describes 37.5 MHz and 1 MHz. The front model uses software I²C in place of QUP2 SE1 at 1 MHz. Actual bus ownership, the privacy LED, sleep and capture permissions remain unverified. No new service or boot option is available.
+
 ## Build and check
 
 Use an existing build directory with [prepared inputs](../../../docs/BUILD.en.md). From the repository root, build the driver and run its host tests.

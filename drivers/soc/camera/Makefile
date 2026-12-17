@@ -23,7 +23,7 @@ $(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/sim/Er
 $(MODELS): $(OUT)/piano/%: $(REF)/tests/%.cpp $(REF_HEADERS)
 	mkdir -p $(OUT)/piano
 	$(CXX) $(CXXFLAGS) -pthread -I$(REF) $< -o $@
-test: test-pipeline $(OUT)/piano/board $(OUT)/camera_host $(OUT)/camera_sensor_host $(MODELS)
+test: test-identify test-pipeline $(OUT)/piano/board $(OUT)/camera_host $(OUT)/camera_sensor_host $(MODELS)
 	$(OUT)/piano/board
 	set -e; for model in $(MODELS); do "$$model"; done
 	$(OUT)/camera_sensor_host
@@ -45,3 +45,12 @@ $(PIPELINE): $(REF)/tests/camera_host.cpp $(REF_HEADERS) $(wildcard piano/includ
 	$(CXX) $(CXXFLAGS) -O1 -I$(OUT)/piano -I$(REF) -Ipiano/include -I$(KEYBOARD) $< -o $@
 test-pipeline: $(PIPELINE)
 	env -u PIANO_CAMERA_HOST_PIX_ONLY PIANO_CAMERA_MANIFEST=$(TABLES)/MANIFEST $(PIPELINE)
+
+# Use Xiaomi's Board in a separate test binary. Do not add the SmartSens include path.
+IDENTIFY := $(OUT)/piano/identify
+.PHONY: test-identify
+$(IDENTIFY): tests/sensor-identity.cpp Sm8750CameraIdentify.h $(REF)/tests/camera_host.cpp $(REF_HEADERS) $(wildcard piano/include/*.h) \
+             $(KEYBOARD)/CmdDb.h ../../common/include/Sm8750MmVotes.h $(OUT)/piano/ErhaiCameraBoard.h $(OUT)/piano/CameraTables.h Makefile
+	$(CXX) $(CXXFLAGS) -O0 -I$(OUT)/piano -I$(REF) -Ipiano/include -I$(KEYBOARD) -I../../common/include $< -o $@
+test-identify: $(IDENTIFY)
+	$(IDENTIFY)

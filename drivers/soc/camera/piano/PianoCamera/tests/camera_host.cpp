@@ -180,6 +180,7 @@ struct Board {
   bool titanStuck = false, rearAbsent = false, frontAbsent = false, sdaStuck = false, pllNoLock = false;
   bool requireMxc = false, mxcVoted = false;   // CAMCC stalls without MXC (the tablet's case is unknown: the strict model)
   uint16_t rearId = 0x38e1, frontId = 0x5632;
+  int pmicFail = -1;
   int vrmFail = -1, vrmEnableTimeout = -1, vrmDisableFailure = -1, wrongMv = -1;
   uint16_t wrongMvValue = 0;
   bool noCmdDb[kRailCount] = {};
@@ -1265,6 +1266,7 @@ struct Board {
   }
   int pmicRead(int apid, uint8_t reg, uint8_t *value, unsigned n)
   {
+    if (reg == pmicFail) return -5;
     PmicLdo *l = byApid(apid);
     if (!l) return -5;
     for (unsigned i = 0; i < n; ++i) {
@@ -1479,9 +1481,8 @@ struct TestOps {
     r.found = true;
     r.apid = b.ldo[rail].apid;
     uint8_t st = 0, vs[2], me[2];
-    b.pmicRead(r.apid, kPmicStatus1, &st, 1);
-    b.pmicRead(r.apid, kPmicVset, vs, 2);
-    b.pmicRead(r.apid, kPmicMode, me, 2);
+    if (b.pmicRead(r.apid, kPmicStatus1, &st, 1) || b.pmicRead(r.apid, kPmicVset, vs, 2) ||
+        b.pmicRead(r.apid, kPmicMode, me, 2)) return -5;
     r.status = st;
     r.mv = uint16_t(vs[0] | vs[1] << 8);
     r.mode = me[0];

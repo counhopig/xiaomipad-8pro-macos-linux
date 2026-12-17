@@ -253,7 +253,8 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "camera"
-paths = ["drivers/soc/camera/", "drivers/board/piano/keyboard/CmdDb.h", "drivers/common/rpmh/CmdDb.h", "boards/piano/board.toml"]
+paths = ["drivers/soc/camera/", "drivers/board/piano/keyboard/CmdDb.h", "drivers/common/rpmh/CmdDb.h",
+         "drivers/common/include/Sm8750MmVotes.h", "boards/piano/board.toml"]
 run = '''
 make -s -C drivers/soc/camera test OUT="$OUT" CXX="c++ -fsanitize=address,undefined -fno-sanitize-recover=all"
 '''
