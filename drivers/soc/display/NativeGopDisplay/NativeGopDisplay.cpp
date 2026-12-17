@@ -69,7 +69,7 @@ using gopcompose::Rect;
 extern "C" task_t kernel_task;
 
 SYSCTL_DECL(_machdep);
-static volatile uint32_t gCopyThreads = 6;
+static volatile uint32_t gCopyThreads = gopcopy::kMaxWorkers;
 static struct sysctl_oid gCopyThreadsOid;
 static bool gCopyThreadsRegistered = false;
 
@@ -81,8 +81,8 @@ static int nativeGopCopyThreadsSysctl(struct sysctl_oid *oidp, void *, int, stru
         return err;
     if (value < 1)
         value = 1;
-    if (value > 6)
-        value = 6;
+    if (value > int(gopcopy::kMaxWorkers))
+        value = int(gopcopy::kMaxWorkers);
     __atomic_store_n(&gCopyThreads, static_cast<uint32_t>(value), __ATOMIC_RELEASE);
     return 0;
 }
@@ -364,8 +364,7 @@ private:
     struct BandResult;
     struct BandWork;
     static void copyBandThreadMain(void *, wait_result_t);
-    void composeBand(const gopcompose::RowSource &, const gopcompose::RowSource &, bool, bool, const gopcompose::Overlay &,
-                     const Rect &, const Rect &, const Job &, BandResult *, IOLock *, uint32_t *);
+    void composeBands(BandWork &);
     const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *, bool *cached);
     void releaseSurfaceMaps();
     void stopCopies();
@@ -434,9 +433,7 @@ private:
         uint32_t centre;
     };
     struct BandResult {
-        FrameStats stats = {};
         uint64_t readNs = 0, convertNs = 0, writeNs = 0;
-        bool sample = false, thumb = false;
         bool aborted = false;
     };
     uint64_t fLastLitPerMille, fLastMean, fLastCenter;
@@ -629,7 +626,7 @@ private:
     //          before the read, so the read streams through the cache instead of single uncached loads
     static constexpr uint32_t kCopyFencedRefresh = 1, kCopyCachedRead = 2;
     uint32_t fCopyMode;
-    uint32_t fCopyThreads = 6;
+    uint32_t fCopyThreads = gopcopy::kMaxWorkers;
     bool fCopyThreadsSysctl = false;
     // native-gop-display-copy-ab=1 (2026-11-14, one-boot A/B of copy mode bit 1): every report period the work loop asks for the
     // other read mode (fCopyModeWanted), the copy thread takes it before its next job (its surface maps let go, so the next jobs map
@@ -901,10 +898,10 @@ bool NativeGopDisplay::start(IOService *provider)
     fGpuWaitSymbol = OSSymbol::withCStringNoCopy(gopfence::kWaitFunction);
     fDpuVsyncSymbol = OSSymbol::withCStringNoCopy(kSm8750DpuVsyncFunction);
     PE_parse_boot_argn("native-gop-display-copy", &fCopyMode, sizeof(fCopyMode));
-    fCopyThreads = 6;
+    fCopyThreads = gopcopy::kMaxWorkers;
     PE_parse_boot_argn("native-gop-display-copy-threads", &fCopyThreads, sizeof(fCopyThreads));
-    if (fCopyThreads < 1 || fCopyThreads > 6)
-        fCopyThreads = 6;
+    if (fCopyThreads < 1 || fCopyThreads > gopcopy::kMaxWorkers)
+        fCopyThreads = gopcopy::kMaxWorkers;
     __atomic_store_n(&gCopyThreads, fCopyThreads, __ATOMIC_RELEASE);
     registerNativeGopCopyThreadsSysctl();
     fCopyThreadsSysctl = true;
@@ -3300,25 +3297,27 @@ struct NativeGopDisplay::BandWork {
     NativeGopDisplay *owner;
     const gopcompose::RowSource *base;
     const gopcompose::RowSource *cursor;
-    bool haveBase, haveCursor, sample, thumb, halfFloat;
+    bool haveBase, haveCursor;
     gopcompose::Overlay overlay;
-    Rect onPanel, rect;
-    Job job;
-    BandResult *result;
+    Rect onPanel;
+    const Job *job;
+    const gopcopy::RowSplit *split;
+    unsigned index;
+    BandResult result;
     IOLock *doneLock;
     uint32_t *pending;
 };
 
-// Compose one row band. Each worker has private scratch buffers and writes only
-// its own destination rows; the source mappings, conversion tables and cursor
-// description are immutable for the duration of the job.
-void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopcompose::RowSource &cursor, bool haveBase,
-                                   bool haveCursor, const gopcompose::Overlay &o, const Rect &onPanel, const Rect &r,
-                                   const Job &job, BandResult *result, IOLock *, uint32_t *)
+// Keep one private set of scratch rows for all the rectangles assigned to this worker.
+// The caller holds the job, the split and the source mappings until the last worker joins.
+void NativeGopDisplay::composeBands(BandWork &w)
 {
+    const auto &base = *w.base;
+    const auto &job = *w.job;
+    BandResult &result = w.result;
     const uint64_t lineBytes = uint64_t(fVideo.v_width) * 4;
     const auto geometry = gopscale::resolve(job.geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
-    const bool scaled = haveBase && !gopscale::identity(geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
+    const bool scaled = w.haveBase && !gopscale::identity(geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
     const uint64_t scratchBytes = scaled ? gopcompose::max64(fVideo.v_width, base.width) * 8 : uint64_t(fVideo.v_width) * 8;
     const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
     const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
@@ -3329,11 +3328,6 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         scaleCache.a = scaleRows;
         scaleCache.b = scaleRows + base.width;
     }
-    if (xmap) {
-        for (int32_t x = r.x; x < r.right(); ++x)
-            if (x >= geometry.destination.x && x < geometry.destination.right())
-                xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
-    }
     uint32_t *line = static_cast<uint32_t *>(IOMalloc(lineBytes));
     uint8_t *scratch = static_cast<uint8_t *>(IOMalloc(scratchBytes));
     uint32_t *overlayScratch = static_cast<uint32_t *>(IOMalloc(uint64_t(fVideo.v_width) * 4));
@@ -3343,42 +3337,43 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
         if (line) IOFree(line, lineBytes);
         if (scratch) IOFree(scratch, scratchBytes);
         if (overlayScratch) IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
-        result->aborted = true;
+        result.aborted = true;
         return;
     }
-    uint64_t mark = mach_absolute_time();
-    for (int32_t y = r.y; y < r.bottom(); y++) {
-        if (r.empty()) break;
-        if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) {
-            result->aborted = true;
-            break;
+    result.aborted = !w.split->visit(w.index, [&](const Rect &r) {
+        if (xmap) {
+            for (int32_t x = r.x; x < r.right(); ++x)
+                if (x >= geometry.destination.x && x < geometry.destination.right())
+                    xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
         }
-        uint32_t count = 0;
-        if (scaled)
-            gopscale::row(line, scratch, y, r.x, static_cast<int32_t>(r.right()), base, geometry, xmap, scaleCache, *fTables);
-        else
-            count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()), haveBase ? &base : nullptr);
-        uint64_t now = mach_absolute_time(), ns = 0;
-        absolutetime_to_nanoseconds(now - mark, &ns);
-        result->readNs += ns;
-        mark = now;
-        if (!scaled)
-            gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables);
-        if (haveCursor)
-            gopcompose::blendOverlayRow(line, overlayScratch, y, r.x, static_cast<int32_t>(r.right()), &cursor, o, onPanel);
-        // Sampling is done once the bands have joined, from the complete scanout row below.
-        // A worker's private line contains only its own rectangle; sampling the full panel here
-        // counted the untouched part as black (and raced on the shared thumbnail buffers).
-        now = mach_absolute_time();
-        absolutetime_to_nanoseconds(now - mark, &ns);
-        result->convertNs += ns;
-        mark = now;
-        memcpy(fScanout + uint64_t(y) * fVideo.v_rowBytes + uint64_t(r.x) * 4, line + r.x, static_cast<size_t>(r.w) * 4);
-        now = mach_absolute_time();
-        absolutetime_to_nanoseconds(now - mark, &ns);
-        result->writeNs += ns;
-        mark = now;
-    }
+        uint64_t mark = mach_absolute_time();
+        for (int32_t y = r.y; y < r.bottom(); y++) {
+            if (job.refresh && __atomic_load_n(&fAbortSerial, __ATOMIC_ACQUIRE) == job.serial) return false;
+            uint32_t count = 0;
+            if (scaled)
+                gopscale::row(line, scratch, y, r.x, static_cast<int32_t>(r.right()), base, geometry, xmap, scaleCache, *fTables);
+            else
+                count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()), w.haveBase ? &base : nullptr);
+            uint64_t now = mach_absolute_time(), ns = 0;
+            absolutetime_to_nanoseconds(now - mark, &ns);
+            result.readNs += ns;
+            mark = now;
+            if (!scaled)
+                gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, w.haveBase ? &base : nullptr, *fTables);
+            if (w.haveCursor)
+                gopcompose::blendOverlayRow(line, overlayScratch, y, r.x, static_cast<int32_t>(r.right()), w.cursor, w.overlay, w.onPanel);
+            now = mach_absolute_time();
+            absolutetime_to_nanoseconds(now - mark, &ns);
+            result.convertNs += ns;
+            mark = now;
+            memcpy(fScanout + uint64_t(y) * fVideo.v_rowBytes + uint64_t(r.x) * 4, line + r.x, static_cast<size_t>(r.w) * 4);
+            now = mach_absolute_time();
+            absolutetime_to_nanoseconds(now - mark, &ns);
+            result.writeNs += ns;
+            mark = now;
+        }
+        return true;
+    });
     // Each worker drains its own WC stores before announcing completion to the copy thread.
     __asm__ volatile("dsb sy" ::: "memory");
     if (scaleRows) IOFree(scaleRows, scaleBytes);
@@ -3391,8 +3386,7 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
 void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
 {
     BandWork *w = static_cast<BandWork *>(arg);
-    w->owner->composeBand(*w->base, *w->cursor, w->haveBase, w->haveCursor, w->overlay, w->onPanel, w->rect, w->job,
-                          w->result, w->doneLock, w->pending);
+    w->owner->composeBands(*w);
     IOLockLock(w->doneLock);
     if (*w->pending)
         --*w->pending;
@@ -3487,40 +3481,28 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     }
     const bool sample = full && (!refresh || thumb);
     const uint64_t width = fVideo.v_width, height = fVideo.v_height;
-    const bool halfFloat = haveBase && baseRows.format == gopcompose::kFormatRGhA;
     bool aborted = false;
-    unsigned workerCount = __atomic_load_n(&gCopyThreads, __ATOMIC_ACQUIRE);
-    if (workerCount < 1 || workerCount > 6)
-        workerCount = 4;
-    BandWork works[16] = {};
-    BandResult results[16] = {};
-    unsigned bandCount = 0;
-    for (unsigned i = 0; i < plan.count && bandCount < 16; i++) {
-        const Rect &r = plan.rect[i];
-        const unsigned count = gopcopy::sliceCount(r.y, static_cast<int32_t>(r.bottom()), workerCount);
-        for (unsigned j = 0; j < count && bandCount < 16; j++) {
-            const gopcopy::RowSlice slice = gopcopy::sliceAt(r.y, static_cast<int32_t>(r.bottom()), workerCount, j);
-            works[bandCount].owner = this;
-            works[bandCount].base = &baseRows;
-            works[bandCount].cursor = &cursorRows;
-            works[bandCount].haveBase = haveBase;
-            works[bandCount].haveCursor = haveCursor;
-            works[bandCount].sample = sample;
-            works[bandCount].thumb = thumb;
-            works[bandCount].halfFloat = halfFloat;
-            works[bandCount].overlay = o;
-            works[bandCount].onPanel = onPanel;
-            works[bandCount].rect = {r.x, slice.y0, r.w, slice.y1 - slice.y0};
-            works[bandCount].job = job;
-            works[bandCount].result = &results[bandCount];
-            ++bandCount;
-        }
-    }
-    IOLock *bandLock = bandCount > 1 ? IOLockAlloc() : nullptr;
+    const unsigned limit = __atomic_load_n(&gCopyThreads, __ATOMIC_ACQUIRE);
+    const gopcopy::RowSplit split(plan, limit);
+    BandWork works[gopcopy::kMaxWorkers] = {};
+    IOLock *bandLock = split.workers > 1 ? IOLockAlloc() : nullptr;
     uint32_t pending = 0;
-    for (unsigned i = 1; i < bandCount; i++) {
-        works[i].doneLock = bandLock;
-        works[i].pending = &pending;
+    for (unsigned i = 0; i < split.workers; ++i) {
+        BandWork &w = works[i];
+        w.owner = this;
+        w.base = &baseRows;
+        w.cursor = &cursorRows;
+        w.haveBase = haveBase;
+        w.haveCursor = haveCursor;
+        w.overlay = o;
+        w.onPanel = onPanel;
+        w.job = &job;
+        w.split = &split;
+        w.index = i;
+        w.doneLock = bandLock;
+        w.pending = &pending;
+    }
+    for (unsigned i = 1; i < split.workers; i++) {
         thread_t thread = nullptr;
         bool started = false;
         if (bandLock) {
@@ -3534,14 +3516,10 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         if (started) {
             thread_deallocate(thread);
         } else {
-            composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[i].rect, job, &results[i], bandLock, &pending);
+            composeBands(works[i]);
         }
     }
-    if (bandCount) {
-        works[0].sample = sample;
-        works[0].thumb = thumb;
-        composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[0].rect, job, &results[0], bandLock, &pending);
-    }
+    if (split.workers) composeBands(works[0]);
     if (bandLock) {
         IOLockLock(bandLock);
         while (pending)
@@ -3549,19 +3527,11 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         IOLockUnlock(bandLock);
         IOLockFree(bandLock);
     }
-    for (unsigned i = 0; i < bandCount; i++) {
-        const BandResult &result = results[i];
+    for (unsigned i = 0; i < split.workers; i++) {
+        const BandResult &result = works[i].result;
         readNs += result.readNs;
         convertNs += result.convertNs;
         writeNs += result.writeNs;
-        stats.samples += result.stats.samples;
-        stats.lit += result.stats.lit;
-        stats.raw += result.stats.raw;
-        stats.red += result.stats.red;
-        stats.green += result.stats.green;
-        stats.blue += result.stats.blue;
-        if (result.stats.centre || (stats.centre == 0 && result.stats.samples))
-            stats.centre = result.stats.centre;
         aborted |= result.aborted;
     }
     if (sample && !aborted) {
@@ -3578,7 +3548,7 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         auditDamage(plan, baseRows, baseMap.cached, onPanel);
     if (aborted)   // no statistics, no thumbnail (it is taken again)
         return true;
-    *copied = bandCount != 0;
+    *copied = split.workers != 0;
     uint64_t ns;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     if (plan.damage) {   // a frame (or its refresh) from its damage: the damage line's figures

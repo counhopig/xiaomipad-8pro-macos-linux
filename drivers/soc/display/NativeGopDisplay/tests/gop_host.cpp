@@ -322,20 +322,65 @@ static void testParallelRows()
   for (uint32_t y = 0; y < height; y++)
     composeRow(serial.data() + size_t(y) * width, scratch.data(), int32_t(y), 0, int32_t(width), &baseRows, &cursorRows, overlay, on,
                tables);
-  for (unsigned workers : {1u, 2u, 4u, 6u}) {
-    std::fill(sliced.begin(), sliced.end(), 0xdeadbeefu);
-    const unsigned n = gopcopy::sliceCount(whole.y, whole.bottom(), workers);
-    for (unsigned i = 0; i < n; i++) {
-      const gopcopy::RowSlice s = gopcopy::sliceAt(whole.y, whole.bottom(), workers, i);
-      std::vector<uint32_t> line(width);
-      std::vector<uint8_t> workerScratch(width * 8);
-      for (int32_t y = s.y0; y < s.y1; y++) {
-        composeRow(line.data(), workerScratch.data(), int32_t(y), 0, int32_t(width), &baseRows, &cursorRows, overlay, on, tables);
-        memcpy(sliced.data() + size_t(y) * width, line.data(), width * sizeof(uint32_t));
+  // A separated desktop change and a long pointer move can require all three rectangles.
+  PanelState panel;
+  panel.current = true;
+  panel.cursor = {40, 1, 11, 11};
+  Job job;
+  job.kind = Job::kFull;
+  job.frameAll = false;
+  job.overlayChanged = true;
+  job.frameDamage = {15, 4, 10, 27};
+  const Plan jump = planJob(panel, job, on, whole, true);
+  CHECK(jump.damage && jump.count == 3);
+  Plan shortRows, entire;
+  addRect(shortRows, {2, 0, 1, 1});
+  addRect(shortRows, {12, 7, 4, 3});
+  addRect(shortRows, {9, 35, 11, 2});
+  addRect(entire, whole);
+  for (const Plan &plan : {Plan{}, shortRows, jump, entire}) {
+    for (unsigned limit = 1; limit <= 6; ++limit) {
+      constexpr uint32_t untouched = 0x12345678u;
+      std::fill(sliced.begin(), sliced.end(), untouched);
+      std::vector<unsigned> hits(serial.size());
+      const gopcopy::RowSplit split(plan, limit);
+      CHECK(split.workers <= limit);
+      if (!plan.count) CHECK(!split.workers);
+      unsigned bands = 0;
+      for (unsigned i = 0; i < split.workers; ++i) {
+        std::vector<uint32_t> line(width);
+        std::vector<uint8_t> workerScratch(width * 8);
+        CHECK(split.visit(i, [&](const Rect &r) {
+          ++bands;
+          CHECK(!r.empty() && intersect(whole, r) == r);
+          for (int32_t y = r.y; y < r.bottom(); ++y) {
+            composeRow(line.data(), workerScratch.data(), y, r.x, int32_t(r.right()), &baseRows, &cursorRows, overlay, on, tables);
+            for (int32_t x = r.x; x < r.right(); ++x) {
+              const size_t pos = size_t(y) * width + x;
+              ++hits[pos];
+              sliced[pos] = line[x];
+            }
+          }
+          return true;
+        }));
       }
+      if (plan.damage) CHECK(bands == 3 * limit);
+      for (int32_t y = 0; y < int32_t(height); ++y)
+        for (int32_t x = 0; x < int32_t(width); ++x) {
+          bool dirty = false;
+          for (unsigned i = 0; i < plan.count; ++i)
+            dirty |= !intersect(plan.rect[i], {x, y, 1, 1}).empty();
+          const size_t pos = size_t(y) * width + x;
+          CHECK(hits[pos] == unsigned(dirty) && sliced[pos] == (dirty ? serial[pos] : untouched));
+        }
     }
-    CHECK(sliced == serial);
   }
+  CHECK(gopcopy::RowSplit(jump, 0).workers == 1);
+  CHECK(gopcopy::RowSplit(jump, UINT32_MAX).workers == 6);
+  CHECK(gopcopy::RowSplit(shortRows, 6).workers == 3);
+  unsigned started = 0;
+  CHECK(!gopcopy::RowSplit(jump, 6).visit(0, [&](const Rect &) { ++started; return false; }));
+  CHECK(started == 1);
 
   // The production sampler runs after all row bands join and reads complete scanout rows.
   // Sampling a worker's private line across the full panel would inspect unfilled columns;
