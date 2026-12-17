@@ -424,6 +424,15 @@ Discontiguous physical memory
 
 UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later
   Copyright (c) 2026, Leo Zhang. All rights reserved.
+  drivers/board/piano/ir uses this licence. Its upstream directory holds
+  package/PianoIR, the host fixtures and two power contract headers from
+  package/include.
+  The local survey uses the register definitions in IrBus.h. The original
+  transmitter is an offline reference. See upstream/ORIGIN.toml there and
+  LICENSES/GPL-2.0-or-later.txt.
+
+UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0-or-later
+  Copyright (c) 2026, Leo Zhang. All rights reserved.
   drivers/soc/dp/piano/PianoDp contains the port notification decoder,
   board definitions and licence from package/PianoDp. The exact paths
   are in drivers/soc/dp/piano/ORIGIN.toml. See LICENSES/GPL-2.0-or-later.txt.
@@ -800,7 +809,7 @@ Xiaomi Pad 8 Pro (piano) port provenance
 
   Hardware definitions, board configuration, firmware staging hooks, and
   piano board/SoC driver adaptations under boards/piano/, firmware/piano/,
-  drivers/board/piano/{audio,backlight,input,keyboard,pen-charger,touch}/ and
+  drivers/board/piano/{audio,backlight,input,ir,keyboard,pen-charger,touch}/ and
   board-parameterized drivers/soc/* draw on the following projects.
     - yzddmr6/onepluspad-2pro-macos (v0.11.0, BSD-2-Clause-Patent / per-file SPDX)
     - lenzhang/UniXNU-xiaomipad8pro (v0.2.2, BSD-2-Clause-Patent / per-file SPDX)
