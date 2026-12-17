@@ -37,7 +37,92 @@ static DiagItem *report(id sample) {
     return reportWithPump(sample, @{});
 }
 
+static void checkObservedLimits(NSDictionary *sample) {
+    NSMutableDictionary *data = [@{@"Mode": @"observe", @"Reason": @"liquid",
+        @"LpdEnableRaw": @0, @"LpdStatusRaw": @0, @"LpdControlRaw": @0, @"LpdUartControlRaw": @4294967295ULL,
+        @"ModelIclMa": @1500, @"ModelFccMa": @1500, @"ModelCharge": @1, @"ModelWhyOff": @0,
+        @"ModelUnmapped": @1, @"Grouped5vMa": @1250, @"CeilingMa": @1500, @"NextMa": @500} mutableCopy];
+    DiagItem *item = reportWithPolicy(sample, data, NO);
+    NSDictionary *json = [DiagCore formatJsonReport:@[item]];
+    NSDictionary *metrics = json[@"items"][0][@"metrics"];
+    NSDictionary *p = metrics[@"chargePolicy"];
+    assert([NSJSONSerialization isValidJSONObject:json] && [p[@"grouped5vMa"] isEqual:@1250]);
+    assert([p[@"lpdControlRaw"] isEqual:@0] && [p[@"lpdUartControlRaw"] isEqual:@4294967295ULL]);
+    assert([item.details containsString:@"5 V 输入估算"] && [item.details containsString:@"1250 mA"]);
+    assert([item.details containsString:@"检测未启用"] && [item.details containsString:@"0xFFFFFFFF"]);
+    assert(!p[@"ceilingMa"] && !p[@"nextMa"] && item.status == DiagStatusWarn);
+    assert([metrics[@"inputMa"] isEqual:@390] && [metrics[@"inputLimitRequestMa"] isEqual:@100]);
+    for (NSDictionary *change in @[@{@"ModelUnmapped": @0}, @{@"Mode": @"active"}, @{@"ModelIclMa": @1000},
+         @{@"ModelCharge": @0, @"ModelWhyOff": @2}, @{@"ModelFccMa": @NO}, @{@"Grouped5vMa": @0},
+         @{@"Grouped5vMa": @YES}, @{@"Grouped5vMa": @1501, @"ModelIclMa": @1600}, @{@"Grouped5vMa": @1000.5}, @{@"Grouped5vMa": @(-1)}]) {
+        NSMutableDictionary *bad = [data mutableCopy];
+        [bad addEntriesFromDictionary:change];
+        item = reportWithPolicy(sample, bad, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"grouped5vMa"] && ![item.details containsString:@"5 V 输入估算"]);
+        if ([change[@"Mode"] isEqual:@"active"]) assert(!p[@"lpdControlRaw"] && !p[@"lpdUartControlRaw"]);
+    }
+    [data removeObjectForKey:@"ModelCharge"];
+    [data setObject:@"pack" forKey:@"Reason"];
+    for (NSString *key in @[@"LpdControlRaw", @"LpdUartControlRaw"]) {
+        for (id value in @[[NSNull null], @NO, @(-1), @4294967296ULL, @0.5]) {
+            NSMutableDictionary *bad = [data mutableCopy];
+            if (value == [NSNull null]) [bad removeObjectForKey:key];
+            else [bad setObject:value forKey:key];
+            item = reportWithPolicy(sample, bad, NO);
+            p = item.metrics[@"chargePolicy"];
+            assert(!!p[@"lpdControlRaw"] == ![key isEqual:@"LpdControlRaw"]);
+            assert(!!p[@"lpdUartControlRaw"] == ![key isEqual:@"LpdUartControlRaw"]);
+            assert(!p[@"grouped5vMa"] && item.status == DiagStatusWarn);
+        }
+    }
+    for (NSString *key in @[@"LpdEnableRaw", @"LpdStatusRaw"]) {
+        NSMutableDictionary *bad = [data mutableCopy];
+        [bad setObject:@1 forKey:key];
+        item = reportWithPolicy(sample, bad, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"lpdControlRaw"] && !p[@"lpdUartControlRaw"]);
+        if ([key isEqual:@"LpdStatusRaw"]) assert([item.details containsString:@"状态异常"]);
+        [bad removeObjectForKey:key];
+        item = reportWithPolicy(sample, bad, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"lpdControlRaw"] && !p[@"lpdUartControlRaw"]);
+    }
+
+    data = [@{@"Mode": @"active", @"Reason": @"demand", @"State": @"supervising", @"Supervised": @1,
+        @"Inhibited": @0, @"Unanswered": @0, @"ExpectedMa": @500, @"CeilingMa": @1500,
+        @"DemandMinMa": @400, @"BusMa": @394} mutableCopy];
+    item = reportWithPolicy(sample, data, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"demandMinMa"] isEqual:@400] && [p[@"busMa"] isEqual:@394]);
+    assert([item.details containsString:@"394 mA"] && [item.details containsString:@"400 mA"]);
+    assert([item.metrics[@"inputMa"] isEqual:@390] && !p[@"targetMa"]);
+    for (NSDictionary *change in @[@{@"Reason": @"expired"}, @{@"BusMa": @400}, @{@"BusMa": @(-1)}, @{@"BusMa": @NO},
+         @{@"DemandMinMa": @400.5}, @{@"DemandMinMa": @501}, @{@"DemandMinMa": @0},
+         @{@"DemandMinMa": @99, @"BusMa": @1}, @{@"Inhibited": @1}, @{@"Unanswered": @1}, @{@"CeilingMa": @600},
+         @{@"Mode": @"observe"}, @{@"LpdStatusRaw": @1}, @{@"ModelUnmapped": @1}]) {
+        NSMutableDictionary *bad = [data mutableCopy];
+        [bad addEntriesFromDictionary:change];
+        item = reportWithPolicy(sample, bad, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"demandMinMa"] && !p[@"busMa"]);
+    }
+    data = [@{@"Mode": @"observe", @"Reason": @"demand", @"CeilingMa": @500,
+        @"DemandMinMa": @100, @"BusMa": @0} mutableCopy];
+    item = reportWithPolicy(sample, data, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"busMa"] isEqual:@0] && [p[@"demandMinMa"] isEqual:@100]);
+    for (NSString *key in @[@"DemandMinMa", @"BusMa"]) {
+        NSMutableDictionary *bad = [data mutableCopy];
+        [bad removeObjectForKey:key];
+        item = reportWithPolicy(sample, bad, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"demandMinMa"] && !p[@"busMa"]);
+    }
+}
+
 static void checkModel(NSDictionary *sample) {
+    checkObservedLimits(sample);
     NSMutableDictionary *data = [@{@"Mode": @"observe", @"Reason": @"liquid",
         @"ModelIclMa": @1500, @"ModelFccMa": @1500, @"ModelCharge": @1, @"ModelWhyOff": @0,
         @"ModelUnmapped": @0, @"LpdEnableRaw": @0, @"LpdStatusRaw": @0} mutableCopy];

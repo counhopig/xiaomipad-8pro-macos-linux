@@ -136,6 +136,18 @@ static BOOL appendLiquidProtection(NSMutableString *s, NSMutableDictionary *reco
     NSNumber *status = policyNumber(data, @"LpdStatusRaw", UINT32_MAX);
     if (enable) [record setObject:enable forKey:@"lpdEnableRaw"];
     if (status) [record setObject:status forKey:@"lpdStatusRaw"];
+    if ([data[@"Mode"] isEqual:@"observe"] && enable && status && !enable.unsignedIntValue && !status.unsignedIntValue) {
+        NSNumber *control = policyNumber(data, @"LpdControlRaw", UINT32_MAX);
+        NSNumber *uart = policyNumber(data, @"LpdUartControlRaw", UINT32_MAX);
+        if (control) {
+            [record setObject:control forKey:@"lpdControlRaw"];
+            appendKV(s, @"液体检测控制原值", [NSString stringWithFormat:@"0x%08X", control.unsignedIntValue]);
+        }
+        if (uart) {
+            [record setObject:uart forKey:@"lpdUartControlRaw"];
+            appendKV(s, @"液体检测 UART 控制原值", [NSString stringWithFormat:@"0x%08X", uart.unsignedIntValue]);
+        }
+    }
     NSString *label = @"接口液体防护";
     if (status.unsignedIntValue)
         appendKV(s, label, [NSString stringWithFormat:@"状态异常（原值 %@）", status]);
@@ -169,10 +181,30 @@ static void appendBuckModel(NSMutableString *s, NSMutableDictionary *record, NSD
     [record setObject:@(charge.boolValue) forKey:@"modelCharge"];
     [record setObject:why forKey:@"modelWhyOff"];
     [record setObject:@(unmapped.boolValue) forKey:@"modelUnmapped"];
-    if (unmapped.boolValue) appendKV(s, @"供电列表", @"未匹配供电档位，仅供模型参考");
+    if (unmapped.boolValue) {
+        appendKV(s, @"供电列表", @"未匹配供电档位，仅供模型参考");
+        NSNumber *estimate = policyNumber(data, @"Grouped5vMa", 1500);
+        if (charge.boolValue && estimate.unsignedIntValue && estimate.unsignedIntValue <= icl.unsignedIntValue) {
+            [record setObject:estimate forKey:@"grouped5vMa"];
+            appendKV(s, @"5 V 输入估算（未核验）", [NSString stringWithFormat:@"%@ mA", estimate]);
+        }
+    }
     NSString *advice = charge.boolValue ? @"建议充电" :
         [NSString stringWithFormat:@"建议暂停（%@）", [reasons objectAtIndex:why.unsignedIntValue]];
     appendKV(s, @"模型建议（非实测）", [NSString stringWithFormat:@"%@ · 上限为输入 %@ mA、电池 %@ mA", advice, icl, fcc]);
+}
+
+// The worker owns the demand threshold. Display the pair it compared,
+// even when the latest USB reading comes from a different poll.
+static void appendDemand(NSMutableString *s, NSMutableDictionary *record, NSDictionary *data, unsigned expected) {
+    if (![data[@"Reason"] isEqual:@"demand"]) return;
+    NSNumber *minimum = policyNumber(data, @"DemandMinMa", expected);
+    if (minimum.unsignedIntValue < 100) return;
+    NSNumber *bus = policyNumber(data, @"BusMa", minimum.unsignedIntValue - 1);
+    if (!bus) return;
+    [record setObject:minimum forKey:@"demandMinMa"];
+    [record setObject:bus forKey:@"busMa"];
+    appendKV(s, @"上次策略采样", [NSString stringWithFormat:@"输入 %@ mA，升档至少需 %@ mA", bus, minimum]);
 }
 
 static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics, NSDictionary *gauges) {
@@ -199,7 +231,7 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
         @"hold": @"电量达到保持阈值", @"limit": @"输入限流与预期不符", @"bus": @"USB 电压或电流异常",
         @"stop": @"控制设置变更或电源暂停", @"health": @"充电服务状态异常", @"assertion": @"无法保持唤醒",
         @"duplicate": @"等待新样本", @"sample": @"等待连续采样", @"settling": @"等待当前档位稳定",
-        @"ceiling": @"下一档超过策略上限", @"demand": @"暂不需要提流", @"step": @"采样符合下一档条件",
+        @"ceiling": @"下一档超过策略上限", @"demand": @"输入电流未达到升档条件", @"step": @"采样符合下一档条件",
         @"model": @"充电模型限制提流", @"exchange": @"控制请求或保护检查未通过"
     };
     NSMutableDictionary *record = [@{@"mode": mode} mutableCopy];
@@ -238,6 +270,7 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
         appendKV(s, @"策略上限", [NSString stringWithFormat:@"%@ mA", cap]);
     }
     if (!active) {
+        if (cap.intValue >= 500) appendDemand(s, record, data, 100);
         NSNumber *next = policyNumber(data, @"NextMa", 500);
         if ([reason isEqual:@"step"] && next.intValue == 500 && cap.intValue >= 500) {
             [record setObject:next forKey:@"nextMa"];
@@ -279,6 +312,8 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
         [record setObject:expected forKey:@"expectedMa"];
         appendKV(s, @"策略预期限流", [NSString stringWithFormat:@"%@ mA", expected]);
         unsigned next = expected.intValue == 100 ? 500 : expected.unsignedIntValue + 500;
+        if (!inhibited.boolValue && !unanswered.boolValue && cap.unsignedIntValue >= next)
+            appendDemand(s, record, data, expected.unsignedIntValue);
         BOOL up = [state isEqual:@"raising"] || [state isEqual:@"verifying"];
         BOOL down = [state isEqual:@"restoring"] || [state isEqual:@"confirming"];
         if (supervised.boolValue && ((down && target.intValue == 100) ||
