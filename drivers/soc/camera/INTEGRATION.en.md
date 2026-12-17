@@ -20,6 +20,12 @@ The KC uses the [PianoCamera survey](piano/PianoCamera/CameraSurvey.h) with all 
 
 The service reads 16 GCC clock registers and the configuration and I/O words for each of the 10 TLMM pins. It leaves power, clocks and resets untouched. It sends no sensor traffic, sets up no DMA and exposes no capture client.
 
+## Host camera pipeline
+
+`make -C drivers/soc/camera test-pipeline` runs the [pinned Xiaomi model](piano/ORIGIN.toml) alone. The full `test` target includes it. The build checks the [register data](piano/data/camera/README.md) against its manifest and generates a separate header for the two sensors and their four-lane D-PHY. The SmartSens simulator uses a different include path.
+
+The test powers virtual S5KJN1 and OV32D40 sensors, reads their IDs and exercises frame transfer, autofocus, exposure, cancellation and release with simulated I/O. It covers 24 MHz on the rear in addition to the reference model’s default of 19.2 MHz. Its front bus uses software I²C on pins 4 and 5. These tests do not verify the tablet’s QUP2 SE1, shared rail votes, clock restoration or DMA isolation. The KC still contains only the survey.
+
 ## Build and check
 
 Use an existing build directory with [prepared inputs](../../../docs/BUILD.en.md). From the repository root, build the driver and run its host tests.

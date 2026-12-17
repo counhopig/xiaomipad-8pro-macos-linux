@@ -23,9 +23,25 @@ $(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/sim/Er
 $(MODELS): $(OUT)/piano/%: $(REF)/tests/%.cpp $(REF_HEADERS)
 	mkdir -p $(OUT)/piano
 	$(CXX) $(CXXFLAGS) -pthread -I$(REF) $< -o $@
-test: $(OUT)/piano/board $(OUT)/camera_host $(OUT)/camera_sensor_host $(MODELS)
+test: test-pipeline $(OUT)/piano/board $(OUT)/camera_host $(OUT)/camera_sensor_host $(MODELS)
 	$(OUT)/piano/board
 	set -e; for model in $(MODELS); do "$$model"; done
 	$(OUT)/camera_sensor_host
 	$(OUT)/camera_host
 	python3 tests/check-readonly.py
+
+# Keep the verified Xiaomi data and IRQ headers ahead of every board-specific alternative.
+TABLES := piano/data/camera
+GENERATOR := piano/tooling/camera/sensor-tables.py
+KEYBOARD := ../../board/piano/keyboard
+PIPELINE := $(OUT)/piano/pipeline
+.PHONY: verify-camera-tables test-pipeline
+verify-camera-tables:
+	python3 $(GENERATOR) check $(TABLES)
+$(OUT)/piano/CameraTables.h: $(GENERATOR) $(TABLES)/MANIFEST $(wildcard $(TABLES)/*.tbl) | verify-camera-tables
+	mkdir -p $(@D)
+	python3 $(GENERATOR) header $(TABLES) $@
+$(PIPELINE): $(REF)/tests/camera_host.cpp $(REF_HEADERS) $(wildcard piano/include/*.h) $(KEYBOARD)/CmdDb.h $(OUT)/piano/CameraTables.h Makefile
+	$(CXX) $(CXXFLAGS) -O1 -I$(OUT)/piano -I$(REF) -Ipiano/include -I$(KEYBOARD) $< -o $@
+test-pipeline: $(PIPELINE)
+	env -u PIANO_CAMERA_HOST_PIX_ONLY PIANO_CAMERA_MANIFEST=$(TABLES)/MANIFEST $(PIPELINE)
