@@ -127,6 +127,12 @@ On external power, current PianoStatus builds show measured USB input when avail
 - 未测 means input is unavailable. Treat it as unknown. 电源待确认 means the external power state is still unknown.
 - In `hardware-diag --json`, the `power` item's `metrics` include `inputMw`, `batteryNetMw` and `estimatedLoadMw` in milliwatts. Missing values are omitted. A known net battery reading can be zero.
 
+If input stays low, keep the same charger and cable connected, wait about 30 seconds and compare the following readings. Each appears only when both the USB input and that field are available.
+
+- **Input current limit request (ICL)** is the request reported by the firmware in mA. Read the actual current in amps next to USB input. Keep the **automatic input current limit (AICL) status** as the raw hexadecimal value shown.
+- In PD mode, **USB power mode** may be accompanied by a **PD request object (RDO)**. Check the contract row for the voltage and current the driver could verify. A request can appear without a verified contract.
+- The optional JSON keys, in order, are `inputLimitRequestMa`, `aiclStatusRaw`, `usbPowerOperationMode` and `activeRdo`.
+
 These changes only observe the charger. Registration of the SC8541 service alone cannot confirm fast charging.
 
 ### Camera and light checks

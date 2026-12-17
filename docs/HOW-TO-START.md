@@ -127,6 +127,12 @@ python3 tools/install \
 - 「未测」表示没有有效的输入读数，不能按 0 W 计算。「电源待确认」表示当前还无法判断是否接入电源。
 - `hardware-diag --json` 的 `power` 项在 `metrics` 中分别提供 `inputMw`、`batteryNetMw` 和 `estimatedLoadMw`，单位为毫瓦。未取得的值会省略，已知的电池净功率可以为零。
 
+如果输入一直偏低，保持同一只充电器和线缆，静置约 30 秒，再对照以下几项。仅在取得有效 USB 输入和相应字段时显示。
+
+- **输入限流请求（ICL）** 是固件报告的请求值（mA）。实际电流看「USB 输入」括号里的安培数。**自动限流状态（AICL 原始值）** 按十六进制显示，请保留原值。
+- **USB 供电模式** 为 PD 时可看到 **PD 请求对象（RDO）**。只有「协商档位」能确认驱动核验出的电压和电流。即使有请求对象，协商档位也可能缺失。
+- JSON 中对应的可选字段依次为 `inputLimitRequestMa`、`aiclStatusRaw`、`usbPowerOperationMode` 和 `activeRdo`。
+
 本次改动只读取充电数据。看到 SC8541 服务已注册，也无法据此确认快充已启动。
 
 ### 相机与闪光灯检查
