@@ -588,6 +588,8 @@ flags=(-Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=
 cc -std=c11 "${flags[@]}" -c "$power/protocol/BatteryBattmgr.c" -o "$OUT/bm.o"
 c++ -std=c++17 "${flags[@]}" "$power/tests/piano_gauge.cpp" "$OUT/bm.o" -o "$OUT/t"
 "$OUT/t"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_source.cpp" -o "$OUT/source"
+"$OUT/source"
 '''
 
 [[test]]

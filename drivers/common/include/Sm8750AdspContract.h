@@ -90,6 +90,8 @@ typedef struct {
     char crash[80];                    /* the SMEM crash reason (item 423) read at the last fatal report; empty when none */
 } Sm8750AdspHealth;
 void sm8750_adsp_health(Sm8750AdspHealth *out);
+/* Immutable SHA-256 of authenticated DTB and DSP metadata in that order, or NULL before startup. */
+const uint8_t *sm8750_adsp_metadata_sha256(void);
 
 /* The charger domain's state (as in the health): 0 unknown, 0x1fffffff up, ...; *ups (optional) its transitions to up. */
 uint32_t sm8750_qrtr_charger_pd(uint32_t *ups);

@@ -145,11 +145,23 @@ static inline void sm8750_contract_zero(void *v, unsigned n) {
 static inline void sm8750_contract_init(Sm8750ChargeContract *c) {
     sm8750_contract_zero(c, (unsigned)sizeof(*c)); c->connector = 1;
 }
-static inline void sm8750_contract_invalidate(Sm8750ChargeContract *c, int error, int new_generation) {
-    c->valid = c->status_valid = 0;
-    c->mv = c->ma = c->source_ma = c->rdo = 0;
+static inline void sm8750_contract_clear_pdos(Sm8750ChargeContract *c) {
+    c->stage_pdos = 0;
+    sm8750_contract_zero(c->stage_pdo, (unsigned)sizeof(c->stage_pdo));
+}
+static inline void sm8750_contract_clear_source(Sm8750ChargeContract *c) {
+    c->pdo_origin = SM8750_CONTRACT_PDO_NONE;
+    c->valid = 0;
+    c->mv = c->ma = c->source_ma = 0;
     c->pdos = c->protocol = c->object = 0;
     sm8750_contract_zero(c->source_pdo, (unsigned)sizeof(c->source_pdo));
+}
+static inline void sm8750_contract_invalidate(Sm8750ChargeContract *c, int error, int new_generation) {
+    /* CCI can signal a new attachment in the final ACK itself. */
+    sm8750_contract_clear_pdos(c);
+    sm8750_contract_clear_source(c);
+    c->status_valid = 0;
+    c->rdo = 0;
     c->last_error = error;
     if (new_generation) ++c->generation;
 }
@@ -282,7 +294,7 @@ static inline void sm8750_contract_reject(Sm8750ChargeContract *c, int error) {
 static inline void sm8750_contract_publish(Sm8750ChargeContract *c, uint64_t now_ms) {
     Sm8750ContractDecoded d; unsigned i; int changed, valid; uint8_t origin = SM8750_CONTRACT_PDO_NONE;
     if (c->stage_connected && c->stage_sink && c->stage_pd) {
-        if (c->stage_pdos) origin = SM8750_CONTRACT_PDO_UCSI;
+        if (c->stage_pdos) origin = (c->features & 16u) ? SM8750_CONTRACT_PDO_UCSI : SM8750_CONTRACT_PDO_FIRMWARE;
     }
     valid = c->stage_connected && c->stage_sink && c->stage_pd &&
             sm8750_contract_decode(c->stage_pdo, c->stage_pdos, c->stage_rdo, &d);
@@ -457,6 +469,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
                 sm8750_contract_invalidate(c, SM8750_CONTRACT_CHANGED, 1);
                 sm8750_contract_fail(c, SM8750_CONTRACT_CHANGED, 0); return -1;
             }
+            if ((uint16_t)flags != c->stage_change) sm8750_contract_clear_pdos(c);
             next = Sm8750ContractCommit;
         } else {
             /* A new connection or PD session needs a list read after it. */
@@ -471,7 +484,7 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
             for (i = 0; i != 16; ++i) c->stage_status_raw[i] = i < payload ? message[i] : 0;
             c->stage_connected = (uint8_t)((flags >> 19) & 1u); c->stage_sink = (uint8_t)(!(flags & (1u << 20)));
             c->stage_pd = (uint8_t)(((flags >> 16) & 7u) == 3u);
-            c->stage_pdos = 0; sm8750_contract_zero(c->stage_pdo, (unsigned)sizeof(c->stage_pdo));
+            sm8750_contract_clear_pdos(c);
             next = !(c->stage_connected && c->stage_sink && c->stage_pd) ? Sm8750ContractCommit :
                    (c->features & 16u) ? Sm8750ContractPdos0 : c->pdo_fallback ? Sm8750ContractVerify : Sm8750ContractCommit;
         }
@@ -479,6 +492,13 @@ static inline int sm8750_contract_receive(Sm8750ChargeContract *c, uint64_t now_
         unsigned offset = c->stage == Sm8750ContractPdos0 ? 0 : 4;
         if ((payload & 3u) || payload > (offset ? 12u : 16u) || (!offset && payload < 4)) {
             sm8750_contract_fail(c, SM8750_CONTRACT_PAYLOAD, 0); return -1;
+        }
+        /* A connector change can invalidate page one before page two arrives.
+         * Drain the command and query the changed port without reassembling it. */
+        if (c->connector_event || c->stage_pdos != offset) {
+            sm8750_contract_clear_pdos(c);
+            sm8750_contract_ack_stage(c, Sm8750ContractVerify, 0);
+            return notify_resolved ? 2 : 1;
         }
         n = payload / 4;
         for (i = 0; i != n; ++i) {

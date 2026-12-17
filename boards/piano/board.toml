@@ -507,6 +507,12 @@ speaker_mix = []
 
 [power]
 battery_layout = "xiaomi-mca"
+# SHA-256 of the authenticated PAS metadata pair (ADSP DTB, then ADSP).
+# OS4 changes the MCA PD state and source list property numbers.
+mca_os4_metadata = [
+    "105a09741b52fe56cc57402de6af4dbce4d73e8de5d2448de9d4a730570a947c", # 4.0.5.0.XPYCNXM
+    "bb57290d31556d02bfce0ec50b262dc73da2d7b251096d3155bcb407617410e6", # 4.0.6.0.XPYCNXM
+]
 gauge_pins = [[52, 53], [12, 13]]
 gauge_address = 0x55
 design_capacity_mah = 9200

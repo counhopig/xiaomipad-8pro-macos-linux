@@ -6,6 +6,7 @@
 #pragma once
 #include "BatteryWire.h"
 #include "ChargeContract.h"
+#include "McaSource.h"
 #include "PowerValues.h"
 
 namespace erhaipower {
@@ -49,10 +50,37 @@ class McaInput {
         return status == c.seq && generation == c.generation && drops == lost &&
             c.linked && sm8750_contract_status_fresh(&c, now) && c.connected && c.sink;
     }
+    template<class Send>
+    bool read(uint32_t prop, Send send) {
+        uint8_t request[276] = {};
+        pbat_put32(request, PBM_OWNER);
+        pbat_put32(request+4, PBM_TYPE_REQUEST);
+        pbat_put32(request+8, kRead);
+        pbat_put32(request+12, prop);
+        pbat_put32(request+16, ++serial);
+        return send(request, sizeof(request)) == 0;
+    }
 public:
+    McaSource source;
+
+    template<class Send>
+    bool readSource(Sm8750ChargeContract &c, uint64_t now, Send send) {
+        return source.poll(c, now, [&](uint32_t prop, uint32_t &id) {
+            if (pending || !read(prop, send)) return false;
+            id = serial;
+            return true;
+        });
+    }
+    // The firmware can report liquid, boost and source changes separately
+    // from PAN and UCSI. The event ID is in the payload, not the opcode.
+    // Refresh on any such indication without interpreting private fields.
+    static bool notified(const uint8_t *p, unsigned n) {
+        return n >= 12 && pbat_le32(p) == PBM_OWNER && pbat_le32(p+4) == PBM_TYPE_NOTIFY;
+    }
     static bool accepts(const uint8_t *p, unsigned n) {
         if (n != 280 || pbat_le32(p) != PBM_OWNER || pbat_le32(p+4) != PBM_TYPE_REQUEST ||
             pbat_le32(p+8) != kRead) return false;
+        if (McaSource::accepts(pbat_le32(p+12))) return true;
         for (uint32_t prop : properties) if (pbat_le32(p+12) == prop) return true;
         return false;
     }
@@ -84,19 +112,18 @@ public:
         }
         if (!sameSink(c, now, lost)) { cancel(c); return; }
         if (pending && now - sent >= kTimeoutMs) finish(false);
-        if (pending || field == Count) return;
-        uint8_t request[276] = {};
-        pbat_put32(request, PBM_OWNER);
-        pbat_put32(request+4, PBM_TYPE_REQUEST);
-        pbat_put32(request+8, kRead);
-        pbat_put32(request+12, properties[field]);
-        pbat_put32(request+16, ++serial);
+        if (pending || field == Count || source.busy()) return;
         sent = now;
         pending = true;
-        if (send(request, sizeof(request))) finish(false);
+        if (!read(properties[field], send)) finish(false);
     }
     void receive(const uint8_t *p, unsigned n, uint64_t now) {
-        if (!pending || !accepts(p, n) || pbat_le32(p+20) != serial ||
+        if (!accepts(p, n)) return;
+        if (source.busy()) {
+            source.receive(pbat_le32(p+12), pbat_le32(p+20), pbat_le32(p+16), p+24);
+            return;
+        }
+        if (!pending || pbat_le32(p+20) != serial ||
             pbat_le32(p+12) != properties[field]) return;
         finish(!pbat_le32(p+16) && now - sent < kTimeoutMs, pbat_le32(p+24));
     }

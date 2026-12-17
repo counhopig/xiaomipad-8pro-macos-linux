@@ -1,0 +1,159 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// OS4 PD reads use the same serial and UCSI commit point as scalar telemetry.
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+#include "McaInput.h"
+
+using namespace erhaipower;
+
+struct Sink {
+    McaInput in;
+    Sm8750ChargeContract c{};
+    uint64_t now = 100;
+    unsigned sent = 0;
+    uint8_t reply[280]{};
+
+    Sink(bool os4 = true, bool native = false) {
+        sm8750_contract_init(&c);
+        sm8750_contract_allow_firmware_pdos(&c, 1);
+        sm8750_contract_link(&c, 1);
+        c.initialized = 1;
+        c.features = native ? 16 : 0;
+        c.version = 0x110;
+        c.stage = Sm8750ContractStatus;
+        in.source.begin(c, now, 4, os4);
+        c.stage_connected = c.stage_sink = c.stage_pd = 1;
+        c.stage_rdo = 0x7301f42bu;
+        c.stage_flags = 11u << 16;
+        c.stage = Sm8750ContractVerify;
+    }
+    bool next() {
+        in.source.check(c, now, 4);
+        return in.readSource(c, now, [&](const uint8_t *p, unsigned n) {
+            assert(n == 276 && pbat_le32(p) == PBM_OWNER && pbat_le32(p+4) == 1 && pbat_le32(p+8) == 1);
+            assert(pbat_le32(p+12) == (sent % 2 ? 0x21012u : 0x2100eu));
+            ++sent;
+            assert(pbat_le32(p+16) == sent);
+            for (unsigned i = 20; i < n; ++i) assert(!p[i]);
+            memset(reply, 0, sizeof(reply));
+            memcpy(reply, p, 16);
+            pbat_put32(reply+20, sent);
+            if (sent % 2) pbat_put32(reply+24, 2);
+            else {
+                pbat_put32(reply+24, 5000); pbat_put32(reply+28, 5000); pbat_put32(reply+32, 3000);
+                pbat_put32(reply+96, 3300); pbat_put32(reply+100, 11000); pbat_put32(reply+104, 2150);
+            }
+            return 0;
+        });
+    }
+    void read(unsigned offset = 0, uint32_t overrideValue = 0) {
+        assert(next());
+        if (offset) pbat_put32(reply+offset, overrideValue);
+        in.receive(reply, sizeof(reply), ++now);
+    }
+    void stage() {
+        read(); read(); read(); read();
+        assert(!next() && c.stage_pdos == 7 && !c.valid);
+    }
+    void complete(bool event = false, bool flags = false) {
+        const bool ack = c.stage == Sm8750ContractAck;
+        uint8_t data[64] = {};
+        pbat_put32(data, SM8750_CONTRACT_OWNER);
+        pbat_put32(data+4, 2); pbat_put32(data+8, SM8750_CONTRACT_NOTIFY);
+        assert(sm8750_contract_receive(&c, now, data, 24) == 1 && c.notify_pending);
+        c.in_flight = SM8750_CONTRACT_READ;
+        pbat_put32(data+4, 1); pbat_put32(data+8, SM8750_CONTRACT_READ);
+        pbat_put32(data+12, c.version);
+        pbat_put32(data+16, (ack ? 1u << 29 : (1u << 31) | 9u << 8) | (event ? 2u : 0u));
+        pbat_put32(data+28, c.stage_flags | unsigned(flags)); pbat_put32(data+32, c.stage_rdo);
+        in.source.check(c, ++now, 4);
+        assert(sm8750_contract_receive(&c, now, data, sizeof(data)) == 2 && !c.notify_pending);
+    }
+};
+
+int main() {
+    uint8_t fw[][32] = {PIANO_MCA_OS4_METADATA};
+    assert(!pianoMcaOs4(nullptr));
+    for (auto &digest : fw) {
+        assert(pianoMcaOs4(digest));
+        for (auto &byte : digest) {
+            byte ^= 1;
+            assert(!pianoMcaOs4(digest));
+            byte ^= 1;
+        }
+    }
+    Sink unknown(false), native(true, true);
+    assert(!unknown.next() && !native.next() && !unknown.sent && !native.sent);
+    for (bool fixed : {false, true}) {
+        Sink s;
+        if (fixed) s.c.stage_rdo = 0x1304b12cu;
+        s.stage(); s.complete(); s.complete();
+        const auto &c = s.c;
+        assert(c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.mv == 5000);
+        assert(c.ma == (fixed ? 3000 : 2150) && c.object == (fixed ? 1 : 7));
+        uint32_t index;
+        UsbHvcEntry menu[7]{};
+        assert(decodeUsbHvcMenu(c.source_pdo, c.pdos, menu, c.object, &index) == 2);
+        assert(index == (fixed ? 0 : 1) && menu[index].maxMv == (fixed ? 5000 : 11000));
+    }
+    for (bool dropped : {false, true}) {
+        Sink s;
+        s.stage(); s.complete(); s.complete();
+        s.in.source.check(s.c, ++s.now, 4);
+        assert(s.c.valid);
+        if (dropped) s.in.source.check(s.c, ++s.now, 5);
+        else s.in.source.changed(s.c);
+        assert(!s.c.valid && !s.c.pdos && !s.c.mv && !s.c.ma && !s.c.pdo_origin);
+        assert(s.c.status_valid && s.c.rdo && s.c.wanted);
+    }
+    // The last pending ACK can carry a change even if the RDO did not move.
+    for (int fail = 0; fail < 7; ++fail) {
+        Sink s;
+        s.stage();
+        if (!fail) s.in.source.revoke(s.c); // PAN
+        if (fail == 1) s.in.source.check(s.c, s.now, 5);
+        s.complete(fail == 2, fail == 3);
+        if (fail == 4) s.now += 5000;
+        if (fail == 5) s.in.source.check(s.c, s.now, 5);
+        s.complete(fail == 6);
+        assert(s.c.status_valid && !s.c.valid && !s.c.pdos && !s.c.pdo_origin);
+    }
+    for (unsigned bad : {0u, 2100u, 5001u}) {
+        Sink s;
+        s.read(); s.read(104, bad); s.read(); s.read(104, bad);
+        assert(!s.next() && !s.c.stage_pdos);
+    }
+    Sink changed;
+    changed.read(); changed.read(); changed.read(); changed.read(104, 2151); // same rounded PDO
+    assert(!changed.next() && !changed.c.stage_pdos);
+    Sink expired;
+    expired.read(); expired.read(); expired.read();
+    expired.now = 1100;
+    assert(!expired.next() && expired.sent == 3);
+    Sink down;
+    down.read(24, 1); assert(!down.next());
+    Sink error;
+    error.read(16, 1); assert(!error.next());
+    Sink late;
+    late.read(20, 0); assert(late.next() && late.sent == 1);
+    late.now += 1000;
+    assert(!late.next() && !late.c.stage_pdos);
+    Sink hole;
+    hole.c.stage_rdo = 0x2304b12cu;
+    hole.read(); hole.read(); hole.read(); hole.read();
+    assert(!hole.next() && !hole.c.stage_pdos);
+    uint8_t notification[272]{};
+    pbat_put32(notification, PBM_OWNER);
+    pbat_put32(notification+4, PBM_TYPE_NOTIFY);
+    pbat_put32(notification+12, 4); // liquid warning
+    assert(McaInput::notified(notification, sizeof(notification)) && !McaInput::accepts(notification, sizeof(notification)));
+    uint32_t pdo[7]{}, outOfOrder[][3] = {{5000,5000,3000},{3300,11000,3000},{9000,9000,2000}};
+    assert(!piano_contract_firmware_pdos(outOfOrder, 3, pdo));
+    uint32_t pps[][3] = {{5000,5000,3000},{3300,11000,3000},{},{3300,9000,3000}};
+    assert(!piano_contract_firmware_pdos(pps, 4, pdo));
+    pps[3][1] = 11000;
+    assert(!piano_contract_firmware_pdos(pps, 4, pdo));
+    pps[3][1] = 12000;
+    assert(piano_contract_firmware_pdos(pps, 4, pdo) == 4 && !pdo[2]);
+}

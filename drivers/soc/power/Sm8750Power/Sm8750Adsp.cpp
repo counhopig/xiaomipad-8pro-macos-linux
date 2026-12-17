@@ -34,6 +34,7 @@
 // sm8750-power-load-first=1 (an image's segments are written before its init_image and mem_setup).
 #include <IOKit/IOLib.h>
 #include <LogLine.h>
+#include <libkern/crypto/sha2.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
@@ -672,6 +673,8 @@ struct Image {  // plain data, zero at start: the two live in static storage (a 
     IOBufferMemoryDescriptor *meta;
 };
 Image gDtbImage, gAdspImage;
+uint8_t gPasDigest[32];
+bool gPasIdentified;
 int fileRead(void *context, uint64_t offset, void *to, size_t length) {return sm8750_fw_read(context, offset, to, length);}
 void release(Image &image) {
     if (image.file) sm8750_fw_close(image.file);
@@ -1201,6 +1204,15 @@ bool start() {
     uint64_t ns = 0;
     absolutetime_to_nanoseconds(mach_absolute_time() - began, &ns);
     gReadyMs = (uint32_t)(ns / 1000000);
+    if (ready && !(gSlave & kFatal)) {
+        // Identify the pair PAS accepted, including the board data. No second firmware read.
+        SHA256_CTX ctx;
+        SHA256_Init(&ctx);
+        SHA256_Update(&ctx, dtb.meta->getBytesNoCopy(), qcom_mdt_metadata_size(&dtb.mdt));
+        SHA256_Update(&ctx, adsp.meta->getBytesNoCopy(), qcom_mdt_metadata_size(&adsp.mdt));
+        SHA256_Final(gPasDigest, &ctx);
+        __atomic_store_n(&gPasIdentified, true, __ATOMIC_RELEASE);
+    }
     release(dtb);
     release(adsp);  // the metadata may go once the images are authenticated
     if (!ready || (gSlave & kFatal)) {
@@ -1401,6 +1413,10 @@ void adspThread(void *, wait_result_t) {
 
 bool gStarted;
 }  // namespace
+
+extern "C" const uint8_t *sm8750_adsp_metadata_sha256(void) {
+    return __atomic_load_n(&gPasIdentified, __ATOMIC_ACQUIRE) ? gPasDigest : nullptr;
+}
 
 extern "C" void erhai_adsp_irq_counters(uint64_t *irqs, uint64_t *wakeups, uint64_t *fallbacks) {
     if (irqs) *irqs = __atomic_load_n(&gIrqCount, __ATOMIC_RELAXED);

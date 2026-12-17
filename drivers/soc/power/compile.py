@@ -38,6 +38,11 @@ def write_board_header(board_toml: Path, output: Path) -> None:
     if len(gauge_pins) != 2 or any(len(pair) != 2 for pair in gauge_pins):
         raise ValueError('[power] gauge_pins must contain two [sda, scl] pairs')
 
+    os4 = board.get('mca_os4_metadata', [])
+    if not isinstance(os4, list) or any(not isinstance(d, str) or len(d) != 64 or
+                                      any(c not in '0123456789abcdef' for c in d) for d in os4):
+        raise ValueError('[power] mca_os4_metadata requires lowercase SHA-256 values')
+    digests = ', '.join('{' + ','.join(f'0x{v:02x}' for v in bytes.fromhex(d)) + '}' for d in os4)
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text('\n'.join([
         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
@@ -48,6 +53,7 @@ def write_board_header(board_toml: Path, output: Path) -> None:
         f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
         f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
         f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}',
+        f'#define PIANO_MCA_OS4_METADATA {digests}',
         f'#define ERHAI_POWER_DEVICE_NAME {json.dumps(device_name)}',
         f'#define ERHAI_POWER_MANUFACTURER {json.dumps(manufacturer)}',
         f'#define ERHAI_POWER_PACK_SERIAL {json.dumps(pack_serial)}',

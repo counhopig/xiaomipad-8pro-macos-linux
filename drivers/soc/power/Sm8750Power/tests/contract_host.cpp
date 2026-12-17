@@ -121,6 +121,24 @@ struct Ppm {
     }
 };
 static void protocol() {
+    // A change between native pages cannot make object 5 a valid list on its own.
+    for (unsigned where = 0; where < 3; ++where) {
+        Ppm interrupted;
+        interrupted.pdos[2] = fixed(10000,1800);
+        interrupted.rdo = fixedRdo(5,1000);
+        auto &c = interrupted.c;
+        bool fired = false;
+        for (unsigned i = 0; i < 80 && !c.seq; ++i) {
+            if (c.wire == 2 && ((where == 0 && c.stage == Sm8750ContractPdos0) ||
+                (where == 1 && c.stage == Sm8750ContractAck && c.next_stage == Sm8750ContractPdos4) ||
+                (where == 2 && c.stage == Sm8750ContractPdos4))) {
+                fired = true;
+                interrupted.cciConnector = 1;
+            }
+            assert(interrupted.step() >= 0);
+        }
+        assert(fired && c.seq && c.status_valid && !c.valid && !c.pdos && interrupted.connectorAcks);
+    }
     Ppm p; p.complete();
     assert(p.snapshots==1 && p.c.valid && p.c.status_valid && p.c.connected && p.c.sink && p.c.pd);
     assert(p.c.protocol==SM8750_CONTRACT_FIXED && p.c.mv==9000 && p.c.ma==1600 && p.c.pdos==5);

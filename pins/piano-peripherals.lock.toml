@@ -20,3 +20,9 @@ url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
 commit = "751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb"
 license = "BSD-2-Clause-Patent"
 paths = ["package/PianoPower/PianoMca.h", "package/PianoPower/PianoMca.c"]
+
+[mca_source]
+url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
+commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+license = "BSD-2-Clause-Patent"
+paths = ["package/PianoPower/ChargeContract.h", "package/PianoPower/PianoMca.c"]
