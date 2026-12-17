@@ -178,7 +178,7 @@ struct ObserveWrite {
     ~ObserveWrite() {__atomic_add_fetch(&gObserveEpoch,1u,__ATOMIC_RELEASE);}
 };
 
-struct Message {uint32_t length, trace_id; uint8_t data[SM8750_ADSP_MAX_MESSAGE];};
+struct Message {uint32_t length, trace_id; Sm8750AdspCheck check; uint8_t data[SM8750_ADSP_MAX_MESSAGE];};
 }  // namespace
 
 struct Sm8750AdspChannel {
@@ -993,7 +993,20 @@ void pumpSends() {
             traceConsume();
             const uint32_t head = m->trace_id ? *gGlink.tx.head : 0, tail = gTraceTail;
             const uint64_t read = gTraceRead;
+            if (m->check) {
+                // Drain pending indications before consulting the sender.
+                if (*gGlink.rx.head != *gGlink.rx.tail) {blocked |= 1u << i; continue;}
+                if (!m->check(m->data,m->length,0)) {
+                    IOLockLock(gClientLock);
+                    c.head = (c.head + 1) % kQueue;
+                    --c.count;
+                    IOLockUnlock(gClientLock);
+                    progress = true;
+                    continue;
+                }
+            }
             const int rc = qcom_glink_send(&gGlink, c.glink, m->data, m->length);
+            if (m->check && rc != QcomGlinkOk) m->check(m->data,m->length,1);
             if (!firstSpfPublished && isSpfQuery(&c, m->data, m->length)) {
                 unsigned valid = 0, fit = 0;
                 for (const auto &intent : c.glink->remote) {
@@ -1485,7 +1498,7 @@ extern "C" Sm8750AdspChannel *sm8750_adsp_channel(const char *name, uint32_t int
     return c;
 }
 
-extern "C" int sm8750_adsp_send_keep(Sm8750AdspChannel *c, const void *data, uint32_t length, uint32_t keep_free) {
+static int queueMessage(Sm8750AdspChannel *c, const void *data, uint32_t length, uint32_t keep_free, Sm8750AdspCheck check) {
     if (!c || !data || !length) return -2;
     if (length > SM8750_ADSP_MAX_MESSAGE) return -1;
     IOLock *lock = clientLock();
@@ -1495,6 +1508,7 @@ extern "C" int sm8750_adsp_send_keep(Sm8750AdspChannel *c, const void *data, uin
     Message &m = c->queue[(c->head + c->count) % kQueue];
     memcpy(m.data, data, length);
     m.length = length;
+    m.check = check;
     m.trace_id = 0;
     if (__atomic_load_n(&gTraceEnabled, __ATOMIC_ACQUIRE)) {
         const bool qrtr = !strcmp(c->name, "IPCRTR");
@@ -1518,6 +1532,14 @@ extern "C" int sm8750_adsp_send_keep(Sm8750AdspChannel *c, const void *data, uin
     if (firstSpf) say("first SPF query accepted by ADSP queue, depth %u", depth);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" int sm8750_adsp_send_keep(Sm8750AdspChannel *c, const void *data, uint32_t length, uint32_t keep_free) {
+    return queueMessage(c,data,length,keep_free,nullptr);
+}
+
+extern "C" int sm8750_adsp_send_checked(Sm8750AdspChannel *c, const void *p, uint32_t n, Sm8750AdspCheck check) {
+    return check ? queueMessage(c,p,n,0,check) : -2;
 }
 
 extern "C" int sm8750_adsp_send(Sm8750AdspChannel *c, const void *data, uint32_t length) {

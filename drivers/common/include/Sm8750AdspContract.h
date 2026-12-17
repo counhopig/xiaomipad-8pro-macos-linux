@@ -43,6 +43,12 @@ Sm8750AdspChannel *sm8750_adsp_channel(const char *name, uint32_t intent_size, u
 /* Queues one message (at most SM8750_ADSP_MAX_MESSAGE bytes): 0 queued, -1 queue full or too big, -2 bad arguments. */
 int sm8750_adsp_send(Sm8750AdspChannel *channel, const void *data, uint32_t length);
 
+/* For revocable messages only. On the DSP thread, outside the client lock,
+ * return zero to discard before a send attempt. A nonzero "again" reports
+ * an attempt that did not submit any data. The callback must not wait. */
+typedef int (*Sm8750AdspCheck)(const uint8_t *p, uint32_t length, int again);
+int sm8750_adsp_send_checked(Sm8750AdspChannel *channel, const void *data, uint32_t length, Sm8750AdspCheck check);
+
 /* ---- QRTR client ports on Sm8750Power's IPC router (the IPCRTR channel) ----
  * A port follows one remote service: server() reports it appearing (up 1) and going (up 0) as the DSP's name service announces it
  * (instance as announced: version | instance << 8, or SM8750_QRTR_ANY), and receive() gets every data packet sent to the port, from any

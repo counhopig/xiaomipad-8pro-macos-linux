@@ -14,7 +14,8 @@
 #include "UsbcWake.h"
 #if ERHAI_POWER_USE_BQ27Z561
 #include "Bq27z561Gauge.h"
-#include "McaInput.h"
+#include "McaControl.h"
+#include "Sm8750PowerContract.h"
 #include "pump/Sc8541Probe.h"
 #include <libkern/c++/OSString.h>
 extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
@@ -44,6 +45,12 @@ struct Runtime {
     bool registered, up, wake;
     uint32_t epoch, head, count, dropped;
     Frame inbox[slots];
+#if ERHAI_POWER_USE_BQ27Z561
+    // All accesses under lock, including from the DSP and PM callbacks.
+    McaTicket ticket;
+    uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
+    bool joined, running, supervised;
+#endif
 };
 static Runtime runtime;
 static bool portEvents;
@@ -55,7 +62,7 @@ static bool inputSuspend;
 static bool pdStop;
 static bool refreshNow;
 static uint64_t asleep;            // s2idle time; the charge model runs on awake time
-#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR || ERHAI_POWER_USE_BQ27Z561
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 #endif
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
@@ -97,7 +104,7 @@ extern "C" void erhai_power_i2c5_lock(void) {
 extern "C" void erhai_power_i2c5_unlock(void) {
     __atomic_store_n(&gI2c5Busy, 0u, __ATOMIC_RELEASE);
 }
-#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR || ERHAI_POWER_USE_BQ27Z561
 // While a pump session is wanted or closing the battery manager is read this often: the session takes the gauge
 // on its 250 ms tick (sc8547a's attach work) and counts a reading older than 1 s as failed.
 constexpr uint64_t pumpPeriodMs = 250;
@@ -163,10 +170,15 @@ static void signal() {
     runtime.wake = true;
     IOLockWakeup(runtime.lock, &runtime.wake, true);
 }
-static void wakeWorker() {
+static void applyControls(const ControlRequest &r) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
+    if (r.limit) __atomic_store_n(&chargeLimit, unsigned(r.limitValue), __ATOMIC_RELAXED);
+    if (r.suspend) __atomic_store_n(&inputSuspend, r.suspendValue != 0, __ATOMIC_RELAXED);
+#if ERHAI_POWER_USE_BQ27Z561
+    ++runtime.events; ++runtime.controls;
+#endif
     refreshNow = true;
     signal();
     IOLockUnlock(lock);
@@ -215,7 +227,12 @@ extern "C" void erhai_power_pen_hboost_state(PenHboostState *out) {
 }
 static void link(void *, int up) {
     IOLockLock(runtime.lock);
-    if (runtime.up != bool(up)) { runtime.up = up; ++runtime.epoch; }
+    if (runtime.up != bool(up)) {
+        runtime.up = up; ++runtime.epoch;
+#if ERHAI_POWER_USE_BQ27Z561
+        ++runtime.events;
+#endif
+    }
     signal();
     IOLockUnlock(runtime.lock);
 }
@@ -229,11 +246,19 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     // The shared 0x800a owner carries MCA replies and independent port changes.
     bool wanted = owner == SM8750_CONTRACT_OWNER || (portEvents && owner == USBC_PAN_OWNER);
 #if ERHAI_POWER_USE_BQ27Z561
-    wanted = wanted || McaInput::accepts(bytes, size, mode != McaMode::Off) || McaInput::notified(bytes, size);
+    wanted = wanted || McaInput::accepts(bytes, size, mode != McaMode::Off) || McaInput::notified(bytes, size) ||
+             (mode == McaMode::Active && McaControl::answer(bytes, size));
 #endif
 #endif
     if (!wanted || sm8750_qrtr_charger_pd(&generation) != pdUp) return;
     IOLockLock(runtime.lock);
+#if ERHAI_POWER_USE_BQ27Z561
+    // Invalidate before enqueue. The worker removes an event from the ring
+    // before dispatching it, and a full ring may never dispatch it at all.
+    if (mode == McaMode::Active && (!runtime.up || runtime.count == slots || owner == USBC_PAN_OWNER ||
+        McaInput::notified(bytes,size) || (owner == SM8750_CONTRACT_OWNER &&
+        pbat_le32(bytes+8) == SM8750_CONTRACT_NOTIFY))) ++runtime.events;
+#endif
     if (runtime.up && runtime.count < slots) {
         Frame &f = runtime.inbox[(runtime.head + runtime.count++) % slots];
         f.epoch = runtime.epoch; f.pd = generation; f.size = size;
@@ -263,6 +288,11 @@ static bool usbDecided;            // the model has decided on the USB fields: i
 #if ERHAI_POWER_USE_BQ27Z561
 static McaInput busInput;
 static McaPolicy policy;
+static McaControl control;
+static uint32_t reviewedEvent, seenControls, floorEvent;
+static uint64_t raiseUntil, floorUntil;
+static bool controlChanged;
+static bool active() { return mode == McaMode::Active; }
 static McaDecision decision{};
 static uint32_t reviewedGeneration, reviewedDrops;
 static uint64_t reviewedAt;
@@ -288,8 +318,12 @@ static void connector(uint64_t now, Sm8750ChargeContract &c = session.contract);
 static void reportPolicy(McaDecision result, const McaReadings *m = nullptr) {
     if (mode == McaMode::Off) return;
     if (!result.safe) policy.invalidate();
+    if (active() && (control.blocked() || control.recovering())) result.next = 0;
     decision = result;
-    OSDictionary *d = OSDictionary::withCapacity(13);
+    static const char *inhibitedBy;
+    if (control.blocked() && !inhibitedBy)
+        inhibitedBy = result.fault ? result.reason : "exchange";
+    OSDictionary *d = OSDictionary::withCapacity(19);
     auto put = [&](const char *key, unsigned value) {
         OSNumber *n = OSNumber::withNumber(value, 32);
         if (n) { d->setObject(key,n); n->release(); }
@@ -299,7 +333,16 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr) {
             OSString *s = OSString::withCString(value);
             if (s) { d->setObject(key,s); s->release(); }
         };
-        text("Mode","observe");
+        text("Mode",active() ? "active" : "observe");
+        if (active()) {
+            text("State",control.state());
+            put("ExpectedMa",control.expected());
+            put("TargetMa",control.target());
+            put("Supervised",control.dirty());
+            put("Unanswered",control.unanswered());
+            put("Inhibited",control.blocked());
+            if (inhibitedBy) text("InhibitedBy",inhibitedBy);
+        }
         text("Reason",result.reason);
         put("CeilingMa",result.ceiling);
         put("NextMa",result.next);
@@ -507,7 +550,16 @@ static void dispatch(const Frame &f, uint64_t now) {
             busInput.source.changed(c);
             busInput.cancel(c);
             sm8750_contract_refresh(&c);
-        } else busInput.receive(f.bytes, f.size, now);
+            return;
+        }
+        if (active() && control.busy()) {
+            IOLockLock(runtime.lock);
+            const bool consumed = control.receive(f.bytes,f.size,now,floorEvent == runtime.events);
+            if (consumed && runtime.ticket.id != control.request()) runtime.ticket = {};
+            IOLockUnlock(runtime.lock);
+            if (consumed) { controlChanged = true; return; }
+        }
+        busInput.receive(f.bytes, f.size, now);
         return;
     }
 #endif
@@ -656,6 +708,8 @@ static void telemetry(uint64_t clock) {
     d->release();
 }
 
+#endif
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR || ERHAI_POWER_USE_BQ27Z561
 /* Hold the system awake while the AP supervises a charge: asleep, nothing
  * ends it at full or follows the temperature regions. A CPU assertion makes
  * IOPMrootDomain cancel any sleep transition (checkSystemCanSleep:
@@ -669,6 +723,8 @@ static void keepAwake(bool want) {
     else { root->releasePMAssertion(awake); awake = 0; }
 }
 
+#endif
+#if ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 /* One decision per finished battery manager cycle, never with a write in
  * flight, and only on a cycle that started after the last write ended. */
 static void charge(uint64_t now) {
@@ -701,6 +757,8 @@ static void charge(uint64_t now) {
 #endif
 
 #if ERHAI_POWER_USE_BQ27Z561
+#include "McaWorker.inc"
+
 static bq27z561::GaugeReading readPackBus(const unsigned pins[2], bool lockI2c5, McaProtection *checks) {
     bq27z561::GaugeReading g;
     sm8750tlmm::I2cBus bus;
@@ -760,6 +818,7 @@ static void publishGaugeDiag(const char *key, const bq27z561::GaugeReading &g) {
 // replies and successful UCSI transport ACKs carry no connector event.
 static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &sample, uint64_t now,
                          McaProtection &health) {
+    raiseUntil = sample.updated_ms + 1000;
     if (busInput.reviewDue() && reviewing()) {
         constexpr const char *names[2] = {PIANO_MCA_CONNECTORS};
         for (unsigned i = 0; i < 2; ++i) {
@@ -767,6 +826,7 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
             uint64_t at = 0;
             int rc = sm8750_thermal_connector(names[i], &mc, &at);
             health.connectorCool[i] = McaProtection::cool(rc, mc, at, uptimeMs());
+            if (at+3000 < raiseUntil) raiseUntil = at+3000;
         }
         now = uptimeMs();
     }
@@ -782,18 +842,26 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     if (!stable && sample.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE)
         sm8750_contract_clear_source(&sample);
     McaReadings m{};
+    reviewedEvent = runtime.events;
+    const bool attemptedReview = busInput.inReview();
     bool complete = busInput.take(b, input, sample, now, runtime.dropped, stable, &m);
     const uint32_t lost = runtime.dropped;
     IOLockUnlock(runtime.lock);
     if (!reviewing()) return;
-    if (!complete) { reportPolicy({sample.valid ? "readings" : "source"}); return; }
+    if (!complete) {
+        // A failed pair includes low VBUS or nonpositive IBUS. Do not
+        // mistake it for an ordinary gauge refresh with no review due.
+        reportPolicy(attemptedReview ? McaDecision::inhibit("readings") :
+                     McaDecision{sample.valid ? "readings" : "source"});
+        return;
+    }
     reviewedAt = sample.updated_ms;
     reviewedGeneration = sample.generation;
     reviewedDrops = lost;
     const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
     const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
-    // Read-only observation has never raised ICL: it can suggest the first step only.
-    reportPolicy(policy.evaluate(sample, session.port, m, health, uptimeMs(), 100, limit, stop), &m);
+    // Observe never advances the expectation. Active advances it by readback alone.
+    reportPolicy(policy.evaluate(sample, session.port, m, health, uptimeMs(), control.expected(), limit, stop), &m);
 }
 
 static bool pollDirectGauges(uint64_t now) {
@@ -832,7 +900,7 @@ static bool pollDirectGauges(uint64_t now) {
     }
     if (!valid) {
         busInput.cancel(c);
-        reportPolicy({"pack"});
+        reportPolicy(McaDecision::inhibit("pack"));
         sm8750_contract_clear_source(&c);
         invalidate();
     }
@@ -1074,21 +1142,26 @@ static void worker(void *, wait_result_t) {
             if (ready) dispatch(packet, uptimeMs());
         }
         uint64_t now = uptimeMs();
+        bool exclusive = false;
 #if ERHAI_POWER_USE_BQ27Z561
         // Dispatch may already have revoked a published rating. Refresh
         // once even when a dropped event was noticed inside a UCSI reply.
         busInput.source.check(session.contract, now, droppedFrames());
         if (publishedRating && !session.contract.valid) directGaugeRefresh = 0;
         const auto &c = session.contract;
-        if (decision.safe && (now-reviewedAt >= 5000 || !sm8750_contract_fresh(&c,now) ||
+        // A notification also signals command completion. Never raise
+        // until CCI resolves it. An unresolved change withdraws the vote.
+        if (decision.safe && (now-reviewedAt >= 5000 || !c.valid || c.connector_event ||
+            (c.notify_pending && (!active() || now-c.notify_ms >= 1000)) ||
             reviewedGeneration != c.generation || reviewedDrops != dropped || !reviewing()))
             reportPolicy({"expired"});
+        exclusive = serviceControl(now,ready);
         // Drain replies that arrived during I2C before checking UCSI timeouts.
-        if (pollDirectGauges(now)) continue;
+        if (!exclusive && pollDirectGauges(now)) continue;
 #endif
-        if (ready) pump(now);
+        if (ready && !exclusive) pump(now);
 #if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
-        if (ready) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
+        if (ready && !exclusive) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
             return sm8750_adsp_send(runtime.channel, p, n);
         }, reviewing());
 #endif
@@ -1122,6 +1195,12 @@ static void worker(void *, wait_result_t) {
         if (!runtime.count && !runtime.wake) {
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
+#if ERHAI_POWER_USE_BQ27Z561
+            // Local supervision bound: reuse the worker's 250 ms cadence
+            // to check health and both thermistors four times per second.
+            // This does not run the pump or extend a 1 s write permit.
+            if (control.dirty() && delay > pumpPeriodMs) delay = unsigned(pumpPeriodMs);
+#endif
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
             const bool pumping = ready && (session.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running);
@@ -1164,6 +1243,8 @@ static void worker(void *, wait_result_t) {
 #if ERHAI_POWER_USE_BQ27Z561
                 busInput.source.changed(c);
                 busInput.cancel(c);
+                ++runtime.controls;
+                ++runtime.events;
                 directGaugeRefresh = 0;
 #endif
             }
@@ -1205,6 +1286,16 @@ static bool start(IOService *service) {
     IOLockUnlock(runtime.lock);
     if (!ch) return false;
     __atomic_store_n(&snapshotLock, runtime.lock, __ATOMIC_RELEASE);
+#if ERHAI_POWER_USE_BQ27Z561
+    if (active()) {
+        const bool joined = sm8750power::join(service) == kIOReturnSuccess;
+        if (!joined) service->PMstop();
+        IOLockLock(runtime.lock);
+        runtime.joined = joined;
+        signal();
+        IOLockUnlock(runtime.lock);
+    }
+#endif
     wakePump();   // a pump that attached before this start hands its report over now
     wakePen();    // a pen charger that attached before this start reads readiness now
     usbcWake.notify();
@@ -1216,9 +1307,42 @@ static bool start(IOService *service) {
 class ErhaiPower : public IOService {
     OSDeclareDefaultStructors(ErhaiPower)
 public:
+#if ERHAI_POWER_USE_BQ27Z561
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (erhaipower::active()) {
+            if (state == sm8750power::kOff && !erhaipower::quiesceMca(false))
+                sm8750power::cancelSystemSleep("ErhaiPower","input limit restoration unconfirmed");
+            if (state == sm8750power::kOn) {
+                auto &r = erhaipower::runtime;
+                IOLockLock(r.lock);
+                ++r.events;
+                ++r.controls;
+                r.running = true;
+                erhaipower::signal();
+                IOLockUnlock(r.lock);
+            }
+        }
+        return sm8750power::kAckNow;
+    }
+    void systemWillShutdown(IOOptionBits specifier) override {
+        __atomic_store_n(&erhaipower::pdStop,true,__ATOMIC_RELAXED);
+        erhaipower::quiesceMca(true);
+        IOService::systemWillShutdown(specifier);
+    }
+#endif
     void stop(IOService *provider) override {
-        // The worker returns to 5 V and drops its sleep assertion on its next decision.
-        __atomic_store_n(&erhaipower::pdStop, true, __ATOMIC_RELAXED);
+        __atomic_store_n(&erhaipower::pdStop,true,__ATOMIC_RELAXED);
+#if ERHAI_POWER_USE_BQ27Z561
+        erhaipower::quiesceMca(true);
+        if (erhaipower::active()) {
+            auto &r = erhaipower::runtime;
+            IOLockLock(r.lock);
+            bool joined = r.joined;
+            r.joined = false;
+            IOLockUnlock(r.lock);
+            if (joined) PMstop();
+        }
+#endif
         IOService::stop(provider);
     }
     IOReturn setProperties(OSObject *properties) override {
@@ -1235,9 +1359,7 @@ public:
         case erhaipower::ControlAnswer::BadArgument: return kIOReturnBadArgument;
         case erhaipower::ControlAnswer::Apply: break;
         }
-        if (r.limit) __atomic_store_n(&erhaipower::chargeLimit, unsigned(r.limitValue), __ATOMIC_RELAXED);
-        if (r.suspend) __atomic_store_n(&erhaipower::inputSuspend, r.suspendValue != 0, __ATOMIC_RELAXED);
-        erhaipower::wakeWorker();
+        erhaipower::applyControls(r);
         return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {

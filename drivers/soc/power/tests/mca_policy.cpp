@@ -47,7 +47,7 @@ struct Rig {
     }
 };
 static void parser() {
-    for (const char *bad : {"", "piano-power-policy", "piano-power-policy=1",
+    for (const char *bad : {"", "piano-power-policy", "piano-power-policy=1a",
                             "piano-power-policy=observe ", "piano-power-policy=observe=1",
                             "piano-power-policy=observe piano-power-policy",
                             "piano-power-policy=0 piano-power-policy=observe",
@@ -147,6 +147,11 @@ static void faults() {
     for (unsigned s : {0u,4u,5u,6u,7u,0xffffffffu}) BLOCK(r.data.status = s);
     for (unsigned s : {1,2,3}) { Rig r; r.data.status = s; assert(r.step().safe && r.step().next == 500); }
 #undef BLOCK
+    Rig sag;
+    sag.data.uv = 4700000;
+    assert(sag.step().fault);
+    sag.data.uv = 5048000; sag.data.aicl = 0xffffffffu;
+    assert(sag.step().fault);
     Rig charging;
     charging.health.pack[0].status = 0;
     assert(charging.step().safe && charging.step().next);
@@ -187,6 +192,40 @@ static void faults() {
     }
 }
 
+// Clearing a user setting or reacquiring the contract must never erase
+// a fault from a complete review while the worker owns a raised request.
+static void faultPriority() {
+    for (unsigned mode = 0; mode < 6; ++mode) {
+        for (unsigned hazard = 0; hazard < 11; ++hazard) {
+            Rig r;
+            r.follow(500,490000);
+            switch (mode) {
+                case 0: r.stop = true; break;
+                case 1: r.limit = 42; break;
+                case 2: r.data.type = 5; break;
+                case 3: r.c.pdos = 0; break;
+                case 4: r.pan.pending = 1; break;
+                case 5: r.c.connected = 0; break;
+            }
+            switch (hazard) {
+                case 0: break;
+                case 1: r.data.uv = 4700000; break;
+                case 2: r.data.ua = 1250000; break;
+                case 3: r.data.aicl = 100; break;
+                case 4: r.data.icl = 0; break;
+                case 5: r.data.wet = 1; break;
+                case 6: r.data.enable = 0; break;
+                case 7: r.data.tbat = 42; break;
+                case 8: r.health.alertsClear[1] = false; break;
+                case 9: r.health.pumpOff = false; break;
+                case 10: r.health.connectorCool[0] = false; break;
+            }
+            const auto d = r.step();
+            assert(!d.safe && !d.next && d.fault == (hazard != 0));
+        }
+    }
+}
+
 static void readings() {
     const uint32_t props[] = {0x20002,0x20004,0x2008,0x2029,0x2000c,0x21002,0x20009,
                               0x2000a,0x2001,0x2003,0x2019,0x2012,0x202a,0x21021,0x2007};
@@ -214,12 +253,36 @@ static void readings() {
             if (i==9 || i==10 || i==11 || i==13) v |= 0xabcd0000;
             pbat_put32(reply+24,v);
             input.receive(reply,sizeof(reply),++r.now);
+            // A following notify in the same inbox drain cancels the data.
+            // It cannot erase an interrupted guard review, even after reset.
+            McaInput event = input;
+            event.cancel(r.c);
+            event.cancel(r.c);
+            assert(!event.reviewDue() && event.takeInterruption() && !event.takeInterruption());
         }
         if (bad==count) r.now += 1000;
         const bool valid = input.take(b,basic,r.c,r.now,bad==count+1,bad!=count+2,&data);
         assert(valid == (bad==count+3) && !input.reviewDue());
         if (valid) assert(r.policy.evaluate(r.c,r.pan,data,r.health,r.now,100,0,false).safe);
+        input.cancel(r.c);
+        assert(!input.takeInterruption());
         if (bad>=2 && bad!=count+1 && bad!=count+2) assert(b.value[PbmUsbCurrent]==394000);
+    }
+    for (auto uv : {3900000u,4700000u,5500001u}) {
+        Rig r;
+        r.c.updated_ms = 100;
+        r.c.seq = 1;
+        McaInput in;
+        uint8_t low[280]{};
+        in.poll(r.c,r.now,0,[&](const uint8_t *p,unsigned) {
+            memcpy(low,p,16);
+            pbat_put32(low+20,pbat_le32(p+16));
+            return 0;
+        },true);
+        pbat_put32(low+24,uv);
+        in.receive(low,sizeof low,++r.now);
+        in.cancel(r.c);
+        assert(in.takeInterruption() && !in.takeInterruption());
     }
     struct Bus {
         uint8_t isc = 0, soa = 0;
@@ -246,4 +309,4 @@ static void readings() {
     assert(!h.cool(0,50000,1,3001) && !h.cool(0,20000,1,3002));
     assert(!h.cool(1,30000,1,2) && !h.cool(0,20000,20,1));
 }
-int main() { parser(); port(); ramp(); faults(); readings(); }
+int main() { parser(); port(); ramp(); faults(); faultPriority(); readings(); }

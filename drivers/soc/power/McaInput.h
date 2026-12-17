@@ -12,6 +12,7 @@
 
 namespace erhaipower {
 class McaInput {
+    friend class McaControl; // One sequence for all 0x800a requests, including readback.
     enum Field : uint8_t { Voltage, Current, Limit, Aicl, Type, Verify, Lpd, Wet,
                            Status, Enable, Suspend, AiclOn, Tbat, Otg, Fv, Count };
     // PianoMca.h: bus voltage/current (uV/uA), ICL request (mA), raw AICL status.
@@ -19,7 +20,7 @@ class McaInput {
     static constexpr uint32_t properties[Count] = {0x20002,0x20004,0x2008,0x2029,0x2000c,0x21002,
         0x20009,0x2000a,0x2001,0x2003,0x2019,0x2012,0x202a,0x21021,0x2007};
     uint32_t values[Count] = {};
-    bool inspecting = false, completeFields = false;
+    bool inspecting = false, completeFields = false, interrupted = false;
     static constexpr uint32_t kRead = 1;
     static constexpr uint64_t kTimeoutMs = 1000; // xiaomi_mca.c: MCA_REQUEST_TIMEOUT = HZ
     static constexpr int32_t kOnlineUv = 4000000; // PianoMca.c ONLINE_UV
@@ -116,7 +117,16 @@ public:
         }
         return true;
     }
+    // A notification can follow an unsafe scalar in the same inbox drain.
+    // Drop the partial data, but keep the failed review until the worker
+    // has withdrawn the old permission. Idle CCI traffic has no such effect.
+    bool takeInterruption() {
+        bool lost = interrupted;
+        interrupted = false;
+        return lost;
+    }
     void cancel(const Sm8750ChargeContract &c) {
+        interrupted |= inspecting;
         discard();
         status = c.seq; // Keep the wire serial across link resets.
     }
@@ -153,6 +163,7 @@ public:
         finish(!pbat_le32(p+16) && now - sent < kTimeoutMs, pbat_le32(p+24));
     }
     bool complete() const { return ua > 0; }
+    bool inReview() const { return inspecting; }
     bool reviewDue() const { return inspecting && field == Count; }
     bool take(PbmState &b, InputStatus &input, const Sm8750ChargeContract &c, uint64_t now,
               uint32_t lost, bool stable, McaReadings *review = nullptr) {

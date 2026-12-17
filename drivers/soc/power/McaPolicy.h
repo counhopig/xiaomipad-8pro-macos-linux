@@ -8,7 +8,7 @@
 #include "UsbcPan.h"
 
 namespace erhaipower {
-enum class McaMode { Off, Observe };
+enum class McaMode { Off, Observe, Active };
 inline McaMode mcaMode(const char *args) {
     constexpr char key[] = "piano-power-policy", observe[] = "=observe";
     constexpr size_t n = sizeof(key)-1;
@@ -22,6 +22,7 @@ inline McaMode mcaMode(const char *args) {
         if (mode != McaMode::Off) return McaMode::Off;
         if (len == n+sizeof(observe)-1 && !__builtin_memcmp(begin+n,observe,sizeof(observe)-1))
             mode = McaMode::Observe;
+        else if (len == n+2 && begin[n+1] == '1') mode = McaMode::Active;
         else return McaMode::Off;
     }
     return mode;
@@ -47,7 +48,10 @@ struct McaProtection {
 struct McaDecision {
     const char *reason;
     unsigned ceiling = 0, next = 0;
-    bool safe = false;
+    bool safe = false, fault = false;
+    // With AICL disabled a weak source can recover as soon as the vote is
+    // removed. Never enter a cycle of raising, sagging and retrying.
+    static McaDecision inhibit(const char *reason) { return {reason,0,0,false,true}; }
 };
 class McaPolicy {
     bool primed = false, held = false;
@@ -97,40 +101,44 @@ public:
         unsigned highest = 0;
         for (const auto &p : h.pack) {
             // SLUUC54C 12.1.6: INIT=1 means initialization is still active.
-            if (!p.ok || bq27z561::hasSentinel(p) || (p.status & bq27z561::kStatusInit)) return {"pack"};
+            if (!p.ok || bq27z561::hasSentinel(p) || (p.status & bq27z561::kStatusInit)) return McaDecision::inhibit("pack");
             if (unsigned(p.socPct) > highest) highest = unsigned(p.socPct);
         }
-        if (stop) return {"stop"};
-        if (!c.linked || !c.connected || !c.sink || !c.pd || c.quarantined || c.connector_event ||
-            !sm8750_contract_status_fresh(&c,now) || !sm8750_contract_fresh(&c,now) ||
-            c.pdo_origin != SM8750_CONTRACT_PDO_FIRMWARE || c.stage != Sm8750ContractIdle ||
-            c.wanted || c.wire || c.in_flight || now-c.updated_ms >= 1000) return {"source"};
-        if (!c.initialized || (c.enabled & 0xd8050000u) != 0xd8050000u || !port.subscribed ||
-            port.enable || port.pending || port.in_flight) return {"notifications"};
-        unsigned cap = ceiling(c);
-        if (!cap || cap < expected || m.type < 10 || m.type > 12 || m.verify || m.otg) return {"contract"};
-        if (m.lpd != 1 || m.wet) return {"liquid"};
-        if (m.enable != 1 || m.suspend || m.status < 1 || m.status > 3) return {"charger"};
-        if (!h.pumpOff) return {"pump"};
+        // A stop, SOC hold or transient change of charger type may
+        // coincide with a fault. Evaluate every hard veto first so that
+        // clearing the temporary condition cannot re-arm a failed step.
+        const bool source = c.linked && c.connected && c.sink && c.pd && !c.quarantined && !c.connector_event &&
+            sm8750_contract_status_fresh(&c,now) && sm8750_contract_fresh(&c,now) &&
+            c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.stage == Sm8750ContractIdle &&
+            !c.wanted && !c.wire && !c.in_flight && now-c.updated_ms < 1000;
+        const unsigned cap = source ? ceiling(c) : 0;
+        if (m.lpd != 1 || m.wet) return McaDecision::inhibit("liquid");
+        if (m.enable != 1 || m.suspend || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
+        if (!h.pumpOff) return McaDecision::inhibit("pump");
         for (unsigned i = 0; i != 2; ++i) {
             const auto &p = h.pack[i];
             // BatteryStatus TCA (bit 14), FC and FD. Never replace a failed read with a previous sample.
             // PianoPower fv_in_force, capped at the unmodified firmware default.
             // Never assume a 4480 mV float or change it. Retain the 30 mV restart margin.
             if (!m.fv || m.fv > 5360 || p.voltageMv > int((m.fv > 5200 ? 5200 : m.fv)+3600)/2-30)
-                return {"pack"};
-            if (!h.alertsClear[i] || (p.status & ((1u<<14)|bq27z561::kStatusFc|bq27z561::kStatusFd))) return {"alarm"};
-            if (!h.connectorCool[i]) return {"connector"};
-            if (p.tempDeciC < 150 || p.tempDeciC >= 420 || m.tbat < 15 || m.tbat >= 42) return {"temperature"};
+                return McaDecision::inhibit("pack");
+            if (!h.alertsClear[i] || (p.status & ((1u<<14)|bq27z561::kStatusFc|bq27z561::kStatusFd))) return McaDecision::inhibit("alarm");
+            if (!h.connectorCool[i]) return McaDecision::inhibit("connector");
+            if (p.tempDeciC < 150 || p.tempDeciC >= 420 || m.tbat < 15 || m.tbat >= 42) return McaDecision::inhibit("temperature");
         }
-        if (held && highest+5 > target) return {"hold"};
-        if (expected != 100 && expected != 500 && expected != 1000 && expected != 1500) return {"limit"};
-        if (m.icl != expected || m.aicl != expected || m.aiclOn > 1) return {"limit"};
+        if (expected != 100 && expected != 500 && expected != 1000 && expected != 1500) return McaDecision::inhibit("limit");
+        if (m.icl != expected || m.aicl != expected || m.aiclOn > 1) return McaDecision::inhibit("limit");
         // Local guards: USB-C vSafe5V and one 500 mA step at most on the
         // initial 100 mA request (394 mA measured). No inference of a hardware floor.
         unsigned maxMa = expected == 100 ? 500 : expected + 50;
-        if (m.uv < 4750000 || m.uv > 5500000 || !m.ua || m.ua > maxMa*1000 || m.ua > cap*1000)
-            return {"bus"};
+        if (m.uv < 4750000 || m.uv > 5500000 || !m.ua || m.ua > maxMa*1000 || (cap && m.ua > cap*1000))
+            return McaDecision::inhibit("bus");
+        if (stop) return {"stop"};
+        if (!source) return {"source"};
+        if (!c.initialized || (c.enabled & 0xd8050000u) != 0xd8050000u || !port.subscribed ||
+            port.enable || port.pending || port.in_flight) return {"notifications"};
+        if (!cap || cap < expected || m.type < 10 || m.type > 12 || m.verify || m.otg) return {"contract"};
+        if (held && highest+5 > target) return {"hold"};
         held = false;
         primed = true;
         if (consecutive && seq == c.seq) return {"duplicate",cap,0,true};

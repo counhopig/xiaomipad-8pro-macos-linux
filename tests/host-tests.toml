@@ -592,6 +592,8 @@ c++ -std=c++17 "${flags[@]}" "$power/tests/mca_source.cpp" -o "$OUT/source"
 "$OUT/source"
 c++ -std=c++17 "${flags[@]}" "$power/tests/mca_policy.cpp" -o "$OUT/policy"
 "$OUT/policy"
+c++ -std=c++17 "${flags[@]}" "$power/tests/mca_control.cpp" -o "$OUT/control"
+"$OUT/control"
 '''
 
 [[test]]

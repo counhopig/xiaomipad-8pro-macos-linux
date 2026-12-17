@@ -1,0 +1,287 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <cassert>
+#include <cstring>
+#include <initializer_list>
+#include "McaControl.h"
+using namespace erhaipower;
+
+struct Supply {
+    McaInput in;
+    McaControl ctl;
+    uint8_t packet[276]{};
+    uint64_t now = 70;
+    uint32_t id = 0;
+    unsigned writes = 0;
+    bool issue(unsigned value, bool accept = true) {
+        assert(ctl.due(now));
+        bool called = false;
+        ctl.send(in,now,[&](const uint8_t *p, unsigned n) {
+            called = true;
+            assert(n == sizeof(packet) && pbat_le32(p) == 0x800a && pbat_le32(p+4) == 1);
+            assert(pbat_le32(p+8) == (value ? 2u : 1u) && pbat_le32(p+12) == 0x2008);
+            assert(pbat_le32(p+16) == ++id && pbat_le32(p+20) == value);
+            for (unsigned i=24; i<n; ++i) assert(!p[i]);
+            if (value) ++writes;
+            memcpy(packet,p,n);
+            return accept ? 0 : -1;
+        });
+        return called;
+    }
+    bool reply(unsigned value=0, unsigned error=0, unsigned order=0, unsigned operation=0, bool sameEvent=true) {
+        uint8_t p[280]{};
+        memcpy(p,packet,16);
+        if (operation) pbat_put32(p+8,operation);
+        pbat_put32(p+16,error); pbat_put32(p+20,order ? order : id); pbat_put32(p+24,value);
+        return ctl.receive(p,sizeof p,++now,sameEvent);
+    }
+    void start(unsigned value=500) {
+        assert(ctl.offer({"step",1500,value,true}));
+        assert(issue(value));
+        assert(ctl.dirty() && ctl.waiting() && ctl.writing() && !ctl.due(now));
+    }
+    void follow(unsigned ma) {
+        unsigned before = ctl.expected();
+        start(ma);
+        assert(ctl.expected()==before && reply());
+        assert(ctl.expected()==before && issue(0) && reply(ma));
+        assert(ctl.expected()==ma && !ctl.busy() && ctl.dirty());
+    }
+    void restore(unsigned owned) {
+        assert(ctl.recovering() && issue(0) && reply(owned));
+        if (owned > 100) {
+            assert(issue(100) && reply());
+            assert(ctl.dirty() && issue(0) && reply(100));
+        }
+    }
+};
+static void stages() {
+    assert(mcaMode("piano-power-policy=1") == McaMode::Active);
+    for (auto arg: {"piano-power-policy", "piano-power-policy=true", "piano-power-policy=01",
+                   "piano-power-policy=1 piano-power-policy=observe",
+                   "piano-power-policy=observe piano-power-policy=1",
+                   "piano-power-policy=1 piano-power-policy=1"}) assert(mcaMode(arg)==McaMode::Off);
+    Supply t;
+    for (unsigned ma=0; ma<=5000; ++ma)
+        if (ma!=500) assert(!t.ctl.offer({"step",5000,ma,true}));
+    assert(!t.ctl.offer({"step",450,500,true}) && !t.ctl.offer({"source",1500,500,false}));
+    for (unsigned step : {500,1000,1500}) t.follow(step);
+    assert(!t.ctl.offer({"step",3000,2000,true}));
+    t.ctl.withdraw(t.now,false,false);
+    t.restore(1500);
+    assert(!t.ctl.dirty() && t.ctl.expected()==100 && !t.ctl.blocked());
+    t.follow(500);
+    t.ctl.withdraw(t.now,false,true);
+    t.restore(500);
+    assert(t.ctl.blocked() && !t.ctl.dirty());
+    assert(!t.ctl.offer({"step",500,500,true}));
+}
+static void rollback() {
+    for (unsigned fault=0; fault<6; ++fault) {
+        Supply s;
+        s.start();
+        if (fault==0) {
+            assert(s.reply(0,5));
+            assert(s.ctl.blocked() && !s.ctl.dirty() && !s.ctl.busy());
+            continue; // firmware explicitly declined this first vote
+        }
+        else if (fault==1) {
+            assert(s.reply() && s.issue(0) && s.reply(0xffffffff));
+        } else if (fault==2) {
+            assert(s.reply() && s.issue(0));
+            s.now+=1000;
+            s.ctl.expire(s.now,true);
+        } else if (fault==3) {
+            assert(s.reply());
+            s.ctl.withdraw(s.now,true,false);
+        } else if (fault==4) {
+            assert(s.reply() && s.issue(0) && s.reply(500,1));
+        } else {
+            assert(!s.reply(0,0,300) && !s.reply(0,0,1,1));
+            s.now+=3000; s.ctl.expire(s.now,true);
+            assert(s.ctl.unanswered());
+            assert(s.reply(0,0,1,2));
+        }
+        assert(s.ctl.dirty() && s.ctl.recovering());
+        s.restore(500);
+        assert(!s.ctl.dirty() && s.ctl.expected()==100);
+        if (fault!=3) assert(s.ctl.blocked());
+    }
+    Supply lost;
+    lost.start();
+    lost.now+=3000;
+    lost.ctl.expire(lost.now,true);
+    // Initial floor read, then a late application, no reply even after a reset.
+    assert(lost.ctl.unanswered());
+    lost.restore(100);
+    assert(lost.ctl.dirty() && !lost.ctl.due(lost.now));
+    lost.now+=2000;
+    lost.restore(500);
+    lost.ctl.withdraw(lost.now,false,true);
+    assert(lost.ctl.dirty() && lost.ctl.blocked());
+    lost.now+=2000;
+    lost.restore(100);
+    assert(lost.ctl.dirty() && lost.ctl.unanswered());
+    assert(lost.reply(0,0,1,2));
+    assert(!lost.ctl.unanswered() && lost.ctl.dirty());
+    lost.restore(100);
+    assert(!lost.ctl.dirty() && lost.ctl.blocked());
+    // A second proposal times out. Restore the previous 500 mA vote.
+    // If the late answer is a refusal, that first vote is no longer ours.
+    Supply second;
+    second.follow(500);
+    second.start(1000);
+    const uint32_t lateStep = second.id;
+    second.now+=3000;
+    second.ctl.expire(second.now,true);
+    second.restore(500);
+    assert(second.ctl.dirty() && second.ctl.unanswered() && second.ctl.expected()==100);
+    assert(second.reply(0,1,lateStep,2));
+    assert(!second.ctl.dirty() && !second.ctl.busy() && second.ctl.blocked());
+
+    Supply zero;
+    zero.follow(500);
+    zero.ctl.withdraw(zero.now,false,false);
+    assert(zero.issue(0) && zero.reply(0));
+    assert(zero.ctl.dirty() && zero.writes==1 && !zero.ctl.due(zero.now));
+    zero.now+=2000;
+    zero.restore(500);
+    assert(!zero.ctl.dirty());
+    Supply retry;
+    retry.follow(500);
+    retry.ctl.withdraw(retry.now,false,false);
+    assert(retry.issue(0) && retry.reply(500) && retry.issue(100) && retry.reply(0,1));
+    assert(retry.ctl.dirty() && !retry.ctl.due(retry.now));
+    retry.now+=2000;
+    retry.restore(500);
+    assert(!retry.ctl.dirty());
+}
+static void boundaries() {
+    Supply expired;
+    expired.start();
+    expired.now += 2999;
+    assert(expired.reply()); // matched, but too late for an uplift
+    assert(expired.ctl.recovering() && expired.ctl.blocked() && !expired.ctl.unanswered());
+    expired.restore(500);
+    assert(!expired.ctl.dirty());
+
+    Supply protectedInput;
+    protectedInput.follow(500);
+    protectedInput.ctl.withdraw(protectedInput.now,false,false);
+    for (unsigned ma : {0u,1u,99u,750u,3000u,0xffffffffu}) {
+        assert(protectedInput.issue(0) && protectedInput.reply(ma));
+        assert(protectedInput.writes==1 && protectedInput.ctl.dirty());
+        protectedInput.now+=2000;
+    }
+    protectedInput.restore(100);
+    assert(!protectedInput.ctl.dirty());
+
+    Supply change;
+    change.follow(500);
+    change.start(1000);
+    change.ctl.withdraw(change.now,false,false); // queued step never left
+    assert(change.ctl.dirty() && !change.ctl.unanswered());
+    // The rejected step did not set the other client's 1000 mA vote.
+    assert(change.issue(0) && change.reply(1000));
+    assert(change.ctl.dirty() && !change.ctl.due(change.now) && !change.ctl.writing());
+    change.now+=2000;
+    change.restore(500);
+    assert(!change.ctl.dirty());
+
+    Supply link;
+    link.start();
+    link.ctl.withdraw(link.now,true,false); // the message may have left
+    assert(link.ctl.unanswered() && link.ctl.blocked());
+    assert(link.issue(0));
+    assert(link.reply(0,0,1,2)); // late write after a floor check started
+    assert(!link.reply(100)); // the earlier check cannot clear the obligation
+    assert(link.ctl.dirty() && !link.ctl.unanswered());
+    link.restore(500);
+    assert(!link.ctl.dirty());
+
+    for (bool confirm : {false,true}) {
+        Supply event;
+        event.follow(500);
+        event.ctl.withdraw(event.now,false,false);
+        if (confirm) assert(event.issue(0) && event.reply(500) && event.issue(100) && event.reply());
+        // Neither the pre-write check nor final confirmation can outlive
+        // unplug, PM, a lost message or a new battery event.
+        assert(event.issue(0) && event.reply(100,0,0,0,false));
+        assert(event.ctl.dirty() && event.ctl.due(event.now) && !event.ctl.writing());
+        assert(event.issue(0) && event.reply(500,0,0,0,false));
+        assert(event.ctl.dirty() && event.ctl.due(event.now) && !event.ctl.writing());
+        event.restore(500);
+        assert(!event.ctl.dirty());
+    }
+
+    Supply ignored;
+    ignored.start();
+    uint8_t ack[280]{};
+    memcpy(ack,ignored.packet,16);
+    pbat_put32(ack+20,ignored.id);
+    for (unsigned offset : {0,4,8,12,20}) {
+        ack[offset] ^= 1;
+        assert(!ignored.ctl.receive(ack,sizeof ack,ignored.now,true));
+        ack[offset] ^= 1;
+    }
+    assert(!ignored.ctl.receive(ack,sizeof(ack)-1,ignored.now,true) && ignored.ctl.expected()==100);
+    assert(ignored.ctl.receive(ack,sizeof ack,ignored.now,true));
+    assert(!ignored.ctl.receive(ack,sizeof ack,ignored.now,true));
+}
+static void rejected() {
+    for (unsigned kind : {0u,1u,2u}) {
+        for (bool previous : {false,true}) {
+            Supply s;
+            if (previous) s.follow(500);
+            const unsigned goal = previous ? 1000 : 500;
+            s.start(goal);
+            const uint32_t step = s.id;
+            if (kind == 0) assert(s.reply(0,1));
+            else {
+                // Revocation races with GLINK or the reply arrives after
+                // the worker has already started a recovery read.
+                s.ctl.withdraw(s.now,true,false);
+                assert(s.ctl.unanswered() && s.issue(0));
+                assert(!s.ctl.notSent(step+1,s.now) && s.ctl.unanswered());
+                if (kind == 1) assert(s.ctl.notSent(step,s.now));
+                else assert(s.reply(0,1,step,2));
+                assert(!s.reply(100) && !s.ctl.notSent(step,s.now));
+            }
+            assert(s.ctl.blocked() && !s.ctl.unanswered() && s.ctl.dirty()==previous);
+            if (previous) {
+                assert(s.issue(0) && s.reply(goal));
+                assert(!s.ctl.writing() && !s.ctl.due(s.now) && s.ctl.dirty());
+                s.now+=2000;
+                s.restore(500);
+            }
+            assert(!s.ctl.dirty() && !s.ctl.busy());
+        }
+    }
+}
+static void gate() {
+    Supply unsent;
+    unsent.start();
+    unsent.now+=1000;
+    unsent.ctl.expire(unsent.now,false);
+    assert(!unsent.ctl.unanswered() && !unsent.ctl.dirty() && unsent.ctl.blocked());
+    Supply full;
+    assert(full.ctl.offer({"step",1500,500,true}) && full.issue(500,false));
+    assert(!full.ctl.dirty() && full.ctl.blocked());
+    Supply refused;
+    refused.follow(500);
+    assert(refused.ctl.offer({"step",1500,1000,true}) && refused.issue(1000,false));
+    assert(refused.issue(0) && refused.reply(1000) && !refused.ctl.writing());
+    assert(refused.ctl.dirty() && !refused.ctl.due(refused.now));
+    McaTicket t{};
+    t.arm(8,500,77,11000);
+    assert(!t.allow(7,500,77,10000) && !t.allow(8,1000,77,10000));
+    assert(t.allow(8,500,77,10999) && t.possible);
+    t.again(8);
+    assert(!t.possible && !t.allow(8,500,77,11000));
+    assert(!t.allow(8,500,78,10999));
+    t.arm(9,100,79,16000);
+    assert(!t.allow(9,100,80,15001));
+    assert(t.allow(9,100,79,15001));
+    t.again(8);
+    assert(t.possible);
+}
+int main() { stages(); rollback(); boundaries(); rejected(); gate(); }

@@ -36,6 +36,7 @@ paths = [
     "package/PianoPower/ChargePolicy.h",
     "package/PianoPower/ChargeLink.h",
     "package/PianoPower/GaugeAlerts.h",
+    "package/PianoPower/PianoPower.cpp",
     "package/PianoPower/PianoMca.c",
     "package/PianoPower/PianoMca.h",
 ]
