@@ -49,6 +49,7 @@ struct McaDecision {
     const char *reason;
     unsigned ceiling = 0, next = 0;
     bool safe = false, fault = false;
+    unsigned fixed9Object = 0, fixed9Ma = 0; // Advertisement only, never a current grant.
     // With AICL disabled a weak source can recover as soon as the vote is
     // removed. Never enter a cycle of raising, sagging and retrying.
     static McaDecision inhibit(const char *reason) { return {reason,0,0,false,true}; }
@@ -60,7 +61,7 @@ class McaPolicy {
 
     // ChargePolicy.c: piano_charge_pdo_5v_ma and the stage A PD cap.
     // Also bound it by the selected object's *operating* current.
-    static unsigned ceiling(const Sm8750ChargeContract &c) {
+    static unsigned ceiling(const Sm8750ChargeContract &c, unsigned &object, unsigned &rating) {
         Sm8750ContractDecoded d{};
         if ((c.rdo & (3u<<26)) || !sm8750_contract_decode(c.source_pdo,c.pdos,c.rdo,&d) ||
             d.mv != 5000 || d.mv != c.mv || d.ma != c.ma || d.source_ma != c.source_ma) return 0;
@@ -72,6 +73,9 @@ class McaPolicy {
             if (!(p >> 30)) {
                 lo = hi = ((p>>10)&1023u)*50;
                 available = (p&1023u)*10;
+                // McaSource preserves source positions (including holes)
+                // and accepts only strictly increasing fixed voltages.
+                if (lo == 9000) { object = i+1; rating = available; }
             } else if (p >> 28 == 12) {
                 lo = ((p>>8)&255u)*100;
                 hi = ((p>>17)&255u)*100;
@@ -111,7 +115,8 @@ public:
             sm8750_contract_status_fresh(&c,now) && sm8750_contract_fresh(&c,now) &&
             c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.stage == Sm8750ContractIdle &&
             !c.wanted && !c.wire && !c.in_flight && now-c.updated_ms < 1000;
-        const unsigned cap = source ? ceiling(c) : 0;
+        unsigned object = 0, rating = 0;
+        const unsigned cap = source ? ceiling(c,object,rating) : 0;
         if (m.lpd != 1 || m.wet) return McaDecision::inhibit("liquid");
         if (m.enable != 1 || m.suspend || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
         if (!h.pumpOff) return McaDecision::inhibit("pump");
@@ -140,18 +145,21 @@ public:
         if (!cap || cap < expected || m.type < 10 || m.type > 12 || m.verify || m.otg) return {"contract"};
         if (held && highest+5 > target) return {"hold"};
         held = false;
+        auto eligible = [&](const char *reason, unsigned next = 0) {
+            return McaDecision{reason,cap,next,true,false,object,rating};
+        };
         primed = true;
-        if (consecutive && seq == c.seq) return {"duplicate",cap,0,true};
+        if (consecutive && seq == c.seq) return eligible("duplicate");
         seq = c.seq; generation = c.generation; limit = expected; last = now;
-        if (!consecutive) { since = now; return {"sample",cap,0,true}; }
+        if (!consecutive) { since = now; return eligible("sample"); }
         unsigned next = expected == 100 ? 500 : expected + 500;
-        if (next > cap) return {"ceiling",cap,0,true};
+        if (next > cap) return eligible("ceiling");
         // ChargePolicy.c ramp: two fresh decisions, 10 s under each raised
         // limit and demand within max(100 mA, one eighth) of that limit.
-        if (expected > 100 && now-since < 10000) return {"settling",cap,0,true};
+        if (expected > 100 && now-since < 10000) return eligible("settling");
         unsigned slack = expected/8 > 100 ? expected/8 : 100;
-        if (m.ua < 100000 || m.ua/1000 + slack < expected) return {"demand",cap,0,true};
-        return {"step",cap,next,true};
+        if (m.ua < 100000 || m.ua/1000 + slack < expected) return eligible("demand");
+        return eligible("step",next);
     }
 };
 }

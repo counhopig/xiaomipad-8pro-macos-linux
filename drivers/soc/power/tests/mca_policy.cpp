@@ -309,4 +309,22 @@ static void readings() {
     assert(!h.cool(0,50000,1,3001) && !h.cool(0,20000,1,3002));
     assert(!h.cool(1,30000,1,2) && !h.cool(0,20000,20,1));
 }
-int main() { parser(); port(); ramp(); faults(); faultPriority(); readings(); }
+static void offers() {
+    Rig r;
+    auto d = r.step();
+    assert(d.safe && !d.fixed9Object && !d.fixed9Ma); // PPS covers 9 V
+    r.c.source_pdo[3] = piano_contract_firmware_pdo_word(9000,9000,2000);
+    d = r.step();
+    assert(d.safe && d.next == 500 && d.ceiling == 1500);
+    assert(d.fixed9Object == 4 && d.fixed9Ma == 2000);
+    assert(!r.step(1000,false).fixed9Object);
+    r.health.pumpOff = false;
+    assert(!r.step().fixed9Ma);
+    r.health.pumpOff = true;
+    r.c.source_pdo[3] = piano_contract_firmware_pdo_word(12000,12000,3000);
+    assert(!r.step().fixed9Object);
+    r.c.source_pdo[3] = piano_contract_firmware_pdo_word(9000,9000,100);
+    r.c.connector_event = 1;
+    assert(!r.step().fixed9Ma);
+}
+int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); readings(); }

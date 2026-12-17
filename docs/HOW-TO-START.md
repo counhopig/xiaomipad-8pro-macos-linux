@@ -143,6 +143,8 @@ python3 tools/install \
 
 `power` 项的 `metrics.chargePolicy` 可显示模式 `mode`、判断 `reason`、上限 `ceilingMa` 和只读建议 `nextMa`。主动模式还有 `state`、预期限流 `expectedMa`、待确认请求 `targetMa` 和禁止提流的原因 `inhibitedBy`。这些字段都不能代替实测电流。`metrics.mcaHandoverUnconfirmed` 表示本次启动曾无法确认电源交接，即使后来已恢复也会保留。
 
+在有效的 5 V 采样中，若电源另行声明固定 9 V 档位且没有待确认的控制，报告可列出原始对象序号 `fixed9Object` 和该档声明的电流 `fixed9Ma`。仅有覆盖 9 V 的 PPS 范围时不会显示。此项不能证明已协商到 9 V，缺失时也不能判断充电器不支持。
+
 ### 相机与闪光灯检查
 
 在 `HardwareDiag.app` 中查看相机和闪光灯两项，或运行 `hardware-diag --json`。相机的 `PASS` 只表示 AVFoundation 枚举到了内置视频设备。外接摄像头单独计数。在只读检查启动中，`controllerSurvey` 为 `complete` 表示寄存器读取已完成，`controllerLoads` 记录读取次数。`failed` 表示映射出错。这些结果都不能证明传感器已经出图。

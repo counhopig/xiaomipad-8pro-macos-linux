@@ -346,6 +346,10 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr) {
         text("Reason",result.reason);
         put("CeilingMa",result.ceiling);
         put("NextMa",result.next);
+        if (m && result.safe && result.fixed9Object && !control.busy()) {
+            put("Fixed9Object",result.fixed9Object);
+            put("Fixed9Ma",result.fixed9Ma);
+        }
         if (m) {
             put("RequestedMa",m->icl); put("AiclRaw",m->aicl);
             put("BusMv",m->uv/1000); put("BusMa",m->ua/1000);

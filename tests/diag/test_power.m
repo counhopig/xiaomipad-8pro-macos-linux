@@ -70,6 +70,27 @@ static void checkPolicy(NSDictionary *sample) {
     p = item.metrics[@"chargePolicy"];
     assert([p[@"expectedMa"] isEqual:@500] && [p[@"ceilingMa"] isEqual:@600] && !p[@"targetMa"]);
     assert([item.details containsString:@"下一档超过策略上限"] && [item.details containsString:@"600 mA"]);
+    [active setObject:@4 forKey:@"Fixed9Object"];
+    [active setObject:@2000 forKey:@"Fixed9Ma"];
+    item = reportWithPolicy(sample, active, NO);
+    p = item.metrics[@"chargePolicy"];
+    assert([p[@"fixed9Object"] isEqual:@4] && [p[@"fixed9Ma"] isEqual:@2000]);
+    assert([item.details containsString:@"固定 9 V 供电能力"] && [item.details containsString:@"PDO 4"]);
+    assert([item.metrics[@"inputMa"] isEqual:@390] && [p[@"ceilingMa"] isEqual:@600]);
+    for (id bad in @[@99, @5001, @2001, @YES, @"2000"]) {
+        [active setObject:bad forKey:@"Fixed9Ma"];
+        item = reportWithPolicy(sample, active, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"fixed9Object"]);
+    }
+    [active setObject:@2000 forKey:@"Fixed9Ma"];
+    for (id bad in @[@1, @8, @0, @2.5]) {
+        [active setObject:bad forKey:@"Fixed9Object"];
+        item = reportWithPolicy(sample, active, NO);
+        p = item.metrics[@"chargePolicy"];
+        assert(!p[@"fixed9Ma"]);
+    }
+    [active setObject:@4 forKey:@"Fixed9Object"];
     [active setObject:@"expired" forKey:@"Reason"];
     [active setObject:@0 forKey:@"CeilingMa"];
     [active setObject:@"unanswered" forKey:@"State"];
@@ -79,6 +100,7 @@ static void checkPolicy(NSDictionary *sample) {
     [active setObject:@100 forKey:@"TargetMa"];
     item = reportWithPolicy(@{}, active, NO);
     p = item.metrics[@"chargePolicy"];
+    assert(!p[@"fixed9Ma"] && !p[@"fixed9Object"]);
     assert(item.status == DiagStatusWarn && [p[@"unanswered"] boolValue] && [p[@"supervised"] boolValue]);
     assert([p[@"inhibitedBy"] isEqual:@"bus"] && !item.metrics[@"inputMa"]);
     assert([item.details containsString:@"未确认"] && [item.details containsString:@"本次启动禁止提流"]);

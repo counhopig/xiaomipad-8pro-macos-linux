@@ -164,6 +164,15 @@ static BOOL appendChargePolicy(NSMutableString *s, NSMutableDictionary *metrics,
     appendKV(s, @"采样判断", known ? [reasons objectForKey:reason] : @"判断结果未知");
     NSNumber *cap = policyNumber(data, @"CeilingMa", 1500);
     if (known && cap.intValue >= 100) {
+        NSNumber *object = policyNumber(data, @"Fixed9Object", 7);
+        NSNumber *rating = policyNumber(data, @"Fixed9Ma", 5000);
+        // Source position one is always vSafe5V. Fixed PDO current is in 10 mA units.
+        if (object.intValue >= 2 && rating.intValue >= 100 && rating.intValue % 10 == 0) {
+            [record setObject:object forKey:@"fixed9Object"];
+            [record setObject:rating forKey:@"fixed9Ma"];
+            appendKV(s, @"固定 9 V 供电能力（未请求）",
+                     [NSString stringWithFormat:@"PDO %@ · %@ mA", object, rating]);
+        }
         [record setObject:cap forKey:@"ceilingMa"];
         appendKV(s, @"策略上限", [NSString stringWithFormat:@"%@ mA", cap]);
     }

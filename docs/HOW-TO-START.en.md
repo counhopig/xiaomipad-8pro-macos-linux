@@ -143,6 +143,8 @@ If input stays low, keep the same charger and cable connected, wait about 30 sec
 
 The `power` item's `metrics.chargePolicy` can include `mode`, `reason`, `ceilingMa` and an observation-only `nextMa`. Active reports can also include `state`, the expected limit `expectedMa`, a pending `targetMa` and the cause of a block in `inhibitedBy`. Use the USB input row for measured current. `metrics.mcaHandoverUnconfirmed` records a missed handover confirmation during this boot, even after later recovery.
 
+For a qualifying 5 V sample with no pending control, `fixed9Object` and `fixed9Ma` identify the original position and advertised current of a separate fixed 9 V offer. A PPS range covering 9 V does not qualify. These fields do not indicate a negotiated 9 V contract. Missing fields leave support unknown.
+
 ### Camera and light checks
 
 Open both cards in `HardwareDiag.app` or run `hardware-diag --json`. A camera `PASS` means AVFoundation enumerated a built-in video device. External cameras have a separate count. On a read-only survey boot, `controllerSurvey` reports `complete` when the register reads finish or `failed` on a mapping error. `controllerLoads` counts the reads. These observations do not establish whether a sensor can produce frames.
