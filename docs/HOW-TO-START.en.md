@@ -149,6 +149,24 @@ In `hardware-diag --json`, the item with `key` set to `keyboard` has `metrics` f
 
 The optional `piano-keyboard-mt=0` boot argument keeps the pointer, two-finger wheel scrolling and the default three-finger `Control` plus arrow shortcuts. Native pinch is unavailable in this mode. A desktop switch alone may come from the shortcut.
 
+The owner selected three-finger gestures and reported no misses on a repeat test. The driver counted 614 frames with three contacts and zero errors across 1,077 multitouch submissions. One gesture spans many frames. Four-finger gestures were not exercised.
+
+### Pointer and display tests
+
+The BOE panel uses two mixers. The current separate cursor path requires four. The desktop now keeps the pointer in the image that WindowServer sends to the display controller. Direct flips stay on. Move the pointer quickly over text, stop, and check for a second pointer. Then drag a window in circles. On the test tablet the extra pointer disappeared and motion looked smoother.
+
+For a quick comparison, run `piano-bench frames 10` and move a window continuously for ten seconds. The command samples the driver's `frames-shown` counter. An idle desktop can produce very few new frames even when the panel scans at 120 Hz.
+
+The December 17 RAM test used [9664665](https://github.com/counhopig/xiaomipad-8pro-macos-linux/commit/9664665) with `native-gop-display-hw-cursor=0`, `sm8750-dpu-cadence=5` and the optional [Xiaomi frame-time tool](https://github.com/lenzhang/UniXNU-xiaomipad8pro/tree/db63836ae7da5cd70731462f93905010d8fcd364/tooling/native/piano-frametime). That tool and periodic logging are omitted from the daily image. The test requested `--main-display --fps 120 --seconds 60 --load 0`.
+
+| Display controller metric | Observation |
+| --- | --- |
+| 11 consecutive windows without a gap of 100 ms or more | 6,600 new surface flips in 55.04 s, averaging 119.91/s |
+| Intervals up to 9.5 ms | 6,595 of 6,600 (99.92%) |
+| Longest interval in those windows | 16.67 ms |
+
+The adjacent windows contained six and one gaps of at least 100 ms respectively. The app and driver use different measurement windows. These numbers describe light animation on one device. They cannot establish an app-wide 60-second average or predict performance in a demanding game. The separate [row coverage fix](https://github.com/counhopig/xiaomipad-8pro-macos-linux/commit/30d2878) came after this trial.
+
 ### If the tablet starts Android unexpectedly
 
 Check `fastboot getvar current-slot`, `fastboot getvar slot-successful:a`, `fastboot getvar slot-unbootable:a` and `fastboot getvar slot-retry-count:a`. The macOS boot guard and Android slot success flags are independent. If A is exhausted and B is working, leave B active. With an intact macOS installation, boot the matching local bundle's `uefi-esp.img` via `fastboot boot /path/to/bundle-android-macos/uefi-esp.img` to load UniXNU once. This does not change the default boot slot.
