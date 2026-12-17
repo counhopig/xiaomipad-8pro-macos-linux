@@ -34,6 +34,15 @@ struct McaReadings {
 struct McaProtection {
     bq27z561::GaugeReading pack[2];
     bool alertsClear[2], connectorCool[2], pumpOff;
+    template<class Put>
+    void reportGuards(const McaReadings &m, Put put) const {
+        put("LpdEnableRaw",m.lpd); put("LpdStatusRaw",m.wet);
+        put("TypeRaw",m.type); put("VerifyRaw",m.verify); put("OtgRaw",m.otg);
+        put("FvRaw",m.fv); put("TbatRaw",m.tbat);
+        put("PumpOff",pumpOff);
+        put("AlertsClearA",alertsClear[0]); put("AlertsClearB",alertsClear[1]);
+        put("ConnectorCoolA",connectorCool[0]); put("ConnectorCoolB",connectorCool[1]);
+    }
     template<class Bus>
     void checkAlerts(Bus &bus, unsigned i, uint8_t address) {
         uint8_t isc = 0, soa = 0;

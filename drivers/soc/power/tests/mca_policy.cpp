@@ -231,6 +231,45 @@ static void readings() {
                               0x2000a,0x2001,0x2003,0x2019,0x2012,0x202a,0x21021,0x2007};
     const uint32_t values[] = {5048000,394000,100,100,11,0,1,0,2,1,0,0,37,0,5200};
     constexpr unsigned count = sizeof(props)/sizeof(props[0]);
+    // OS4 returned three tuples and a position-seven RDO. Only observe
+    // may finish the guard reads. Even clean readings cannot grant a step.
+    for (auto mode : {McaMode::Off, McaMode::Observe, McaMode::Active}) {
+        Rig r;
+        r.c.seq = 1; r.c.updated_ms = r.now;
+        sm8750_contract_clear_source(&r.c);
+        r.c.last_error = SM8750_CONTRACT_RDO;
+        McaInput in;
+        unsigned sent = 0;
+        for (unsigned i=0; i<count; ++i) {
+            uint8_t reply[280]{};
+            in.poll(r.c,r.now,0,[&](const uint8_t *p, unsigned n) {
+                assert(n == 276 && pbat_le32(p+8)==1 && pbat_le32(p+12)==props[i]);
+                memcpy(reply,p,16);
+                pbat_put32(reply+20,pbat_le32(p+16));
+                pbat_put32(reply+24,values[i]);
+                ++sent;
+                return 0;
+            },mode!=McaMode::Off,mode==McaMode::Observe);
+            if (pbat_le32(reply)) in.receive(reply,sizeof reply,++r.now);
+        }
+        assert(sent == (mode==McaMode::Observe ? count : 4));
+        PbmState b{};
+        InputStatus basic{};
+        bool ready = in.take(b,basic,r.c,r.now,0,true,&r.data);
+        assert(ready == (mode==McaMode::Observe));
+        if (!ready) continue;
+        auto d = r.step();
+        assert(!d.safe && !d.next && !strcmp(d.reason,"source"));
+        for (unsigned enable : {0u,1u,0xffffffffu}) for (unsigned wet : {0u,1u,0x100u}) {
+            r.data.lpd = enable; r.data.wet = wet;
+            unsigned seen = 0;
+            r.health.reportGuards(r.data,[&](const char *key,unsigned v) {
+                if (!strcmp(key,"LpdEnableRaw")) { assert(v==enable); seen |= 1; }
+                if (!strcmp(key,"LpdStatusRaw")) { assert(v==wet); seen |= 2; }
+            });
+            assert(seen==3 && r.step().fault == (enable!=1 || wet!=0));
+        }
+    }
     for (unsigned bad=0; bad<=count+3; ++bad) {
         Rig r;
         r.c.updated_ms = 100;

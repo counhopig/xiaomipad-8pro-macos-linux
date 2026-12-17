@@ -131,15 +131,19 @@ public:
         status = c.seq; // Keep the wire serial across link resets.
     }
     template<class Send>
-    void poll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, Send send, bool inspect = false) {
+    void poll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, Send send, bool inspect = false, bool observe = false) {
         // seq advances on a committed status, even when the PPM lacks GET_PDOS.
         if (status != c.seq) {
             cancel(c);
             generation = c.generation;
             drops = lost;
             field = Voltage;
-            inspecting = completeFields = inspect && c.valid && c.pd &&
-                c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE;
+            // The firmware may return fewer tuples than the selected wire
+            // position. Collect guards for diagnosis only. No new grant.
+            bool unmapped = observe && !c.valid && c.rdo && c.last_error == SM8750_CONTRACT_RDO &&
+                            !c.connector_event && !c.quarantined;
+            inspecting = completeFields = inspect && c.pd && (unmapped ||
+                (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE));
         }
         if (!sameSink(c, now, lost)) { cancel(c); return; }
         if (inspecting && now - c.updated_ms >= kTimeoutMs) {

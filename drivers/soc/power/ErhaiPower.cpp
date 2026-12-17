@@ -315,7 +315,8 @@ static Facts facts(uint64_t now);
 static void connector(uint64_t now, Sm8750ChargeContract &c = session.contract);
 #if ERHAI_POWER_USE_BQ27Z561
 // One registry object per result, so a reason never describes a different limit.
-static void reportPolicy(McaDecision result, const McaReadings *m = nullptr) {
+static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
+                         const McaProtection *health = nullptr) {
     if (mode == McaMode::Off) return;
     if (!result.safe) policy.invalidate();
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
@@ -351,6 +352,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr) {
             put("Fixed9Ma",result.fixed9Ma);
         }
         if (m) {
+            if (mode == McaMode::Observe && health) health->reportGuards(*m,put);
             put("RequestedMa",m->icl); put("AiclRaw",m->aicl);
             put("BusMv",m->uv/1000); put("BusMa",m->ua/1000);
             put("Status",m->status); put("Enabled",m->enable);
@@ -885,7 +887,7 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
     const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
     // Observe never advances the expectation. Active advances it by readback alone.
-    reportPolicy(policy.evaluate(sample, session.port, m, health, uptimeMs(), control.expected(), limit, stop), &m);
+    reportPolicy(policy.evaluate(sample, session.port, m, health, uptimeMs(), control.expected(), limit, stop), &m, &health);
 }
 
 static bool pollDirectGauges(uint64_t now) {
@@ -1187,7 +1189,7 @@ static void worker(void *, wait_result_t) {
 #if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
         if (ready && !exclusive) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
             return sm8750_adsp_send(runtime.channel, p, n);
-        }, reviewing());
+        }, reviewing(), mode == McaMode::Observe);
 #endif
         pumpPen(ready, now);
 #if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
