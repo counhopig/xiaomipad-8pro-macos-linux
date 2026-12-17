@@ -170,6 +170,9 @@ static inline int sm8750_contract_fresh(const Sm8750ChargeContract *c, uint64_t 
 static inline int sm8750_contract_status_fresh(const Sm8750ChargeContract *c, uint64_t now_ms) {
     return c->status_valid && !c->notify_pending && now_ms >= c->updated_ms && now_ms - c->updated_ms <= SM8750_CONTRACT_FRESH_MS;
 }
+static inline uint32_t sm8750_contract_power_mode(const Sm8750ChargeContract *c) {
+    return (c->status_flags >> 16) & 7u; /* UCSI GET_CONNECTOR_STATUS, Power Operation Mode */
+}
 static inline void sm8750_contract_fail(Sm8750ChargeContract *c, int error, int quarantine) {
     sm8750_contract_invalidate(c, error, 0); ++c->failures;
     c->in_flight = c->wire = c->wanted = c->notify_pending = 0; c->stage = Sm8750ContractIdle;

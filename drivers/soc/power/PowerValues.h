@@ -5,6 +5,12 @@
 namespace erhaipower {
 // Active charging path reported from Supply::Path (values match Supply::Path).
 enum ChargePath : uint8_t { PathBase = 0, PathFixed9 = 1, PathPump = 2, PathPps = 3, PathQc9 = 4 };
+// Observations only. The requested limit is neither a rating nor a measurement.
+struct InputStatus {
+    int32_t limitMa = -1, mode = -1;
+    int64_t aiclRaw = -1; // a complete u32, including zero
+    uint32_t rdo = 0;
+};
 // What the charge model knows: its full decision, the enable the firmware
 // took, and the raised input when it is in use.
 struct ChargeView {
@@ -27,6 +33,7 @@ struct ChargeView {
     bool hasInstant = false;
     int instantMa = 0;
     int64_t instantUw = 0;
+    InputStatus input;
 };
 // How the source is classified for macOS: Description in AdapterDetails and
 // FamilyCode (IOPM.h kIOPSFamilyCode*) both come from this one value.
@@ -87,6 +94,7 @@ struct PowerValues {
     uint32_t systemVoltageInMv, systemCurrentInMa;
     uint64_t systemPowerInMw, systemLoadMw;
     int64_t batteryPowerMw;
+    InputStatus input;
 };
 // Convert ADSP BATT_TTE_AVG / BATT_TTF_AVG (seconds, negative = unavailable;
 // Linux drivers/power/supply/qcom_battmgr.c, BatteryBattmgr.c) to macOS

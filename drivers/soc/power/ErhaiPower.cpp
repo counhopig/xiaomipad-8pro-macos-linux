@@ -220,7 +220,7 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
     const bool wanted = (owner == PBM_OWNER || owner == SM8750_CONTRACT_OWNER ||
                          (portEvents && owner == USBC_PAN_OWNER) || owner == kPenHboostOwner);
 #else
-    // The shared 0x800a owner on Xiaomi accepts only the two MCA read replies.
+    // The shared 0x800a owner on Xiaomi accepts only the selected MCA read replies.
     bool wanted = owner == SM8750_CONTRACT_OWNER || (portEvents && owner == USBC_PAN_OWNER);
 #if ERHAI_POWER_USE_BQ27Z561
     wanted = wanted || McaInput::accepts(bytes, size);
@@ -366,7 +366,7 @@ static void connector(uint64_t now) {
     number("UCSIStatusUptimeMS", c.updated_ms, 64);
     if (status) {
         flag("USBConnected", c.connected); flag("USBSink", c.connected && c.sink);
-        number("USBPowerOperationMode", (c.status_flags >> 16) & 7);
+        number("USBPowerOperationMode", sm8750_contract_power_mode(&c));
         number("ActiveRDO", c.rdo);
     } else {
         const char *keys[] = {"USBConnected", "USBSink", "USBPowerOperationMode", "ActiveRDO"};
@@ -686,21 +686,16 @@ static void publishGaugeDiag(const char *key, const bq27z561::GaugeReading &g) {
     d->release();
 }
 
-// A port change may arrive while reading the two I2C buses. A successful
-// UCSI transport ACK alone carries no status (ChargeContract.h).
-static void takeBusInput(PbmState &b, uint64_t now) {
+// A port change may arrive while reading the two I2C buses. Only scalar
+// replies and successful UCSI transport ACKs carry no connector event.
+static void takeBusInput(PbmState &b, InputStatus &input, uint64_t now) {
     if (!busInput.complete()) return;
     uint32_t pd;
     bool stable = sm8750_qrtr_charger_pd(&pd) == pdUp && pd == session.pd;
     IOLockLock(runtime.lock);
     stable = stable && runtime.up && runtime.epoch == session.epoch;
-    for (unsigned i = 0; stable && i < runtime.count; ++i) {
-        const Frame &f = runtime.inbox[(runtime.head+i) % slots];
-        stable = f.size == 16 && pbat_le32(f.bytes) == SM8750_CONTRACT_OWNER &&
-                 pbat_le32(f.bytes+4) == 1 && pbat_le32(f.bytes+8) == SM8750_CONTRACT_WRITE &&
-                 !pbat_le32(f.bytes+12);
-    }
-    busInput.take(b, session.contract, now, runtime.dropped, stable);
+    stable = stable && McaInput::onlyReplies(runtime.inbox, runtime.head, runtime.count);
+    busInput.take(b, input, session.contract, now, runtime.dropped, stable);
     IOLockUnlock(runtime.lock);
 }
 
@@ -729,7 +724,7 @@ static bool pollDirectGauges(uint64_t now) {
     bool valid = false;
     ChargeView view;
     if (bq27z561::populatePbmState(b, combined, externalOnline, view)) {
-        takeBusInput(b, now);
+        takeBusInput(b, view.input, now);
         const int gaugeFields[4] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gaugeFields)
             session.readAt[g] = now;

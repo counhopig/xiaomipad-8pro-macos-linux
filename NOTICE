@@ -424,9 +424,10 @@ Discontiguous physical memory
 
 UniXNU-xiaomipad8pro, revision 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb, BSD-2-Clause-Patent
   Copyright (c) 2026, Leo Zhang. All rights reserved.
-  drivers/soc/power/McaInput.h adapts only the two bus measurement reads
-  from package/PianoPower/PianoMca.c and PianoMca.h for the existing PMIC
-  channel. The charging policy and write operations are excluded.
+  drivers/soc/power/McaInput.h adapts the bus voltage, bus current, input
+  current limit and AICL status reads from package/PianoPower/PianoMca.c
+  and PianoMca.h for the existing PMIC channel. The charging policy and
+  write operations are excluded.
 
 UniXNU-xiaomipad8pro (Leo Zhang), revision 3365412ecd7bfe63fd7a7c83e309a25c8bec6119, BSD-2-Clause-Patent
   The build takes the PianoPower remote processor, metadata, GLINK and QRTR

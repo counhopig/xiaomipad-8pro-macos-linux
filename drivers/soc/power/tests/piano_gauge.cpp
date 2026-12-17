@@ -53,7 +53,7 @@ struct FakeGauge {
 };
 
 // Wire bytes and one read per field match PianoMca.c at the revision in
-// pins/piano-peripherals.lock.toml. No ACK, current-limit or write request.
+// pins/piano-peripherals.lock.toml. No ACK or write request.
 struct InputFixture {
     McaInput reader{};
     Sm8750ChargeContract c{};
@@ -102,7 +102,7 @@ struct InputFixture {
         PbmState b{};
         ChargeView view;
         assert(populatePbmState(b, combinePacks(&pack, 1), true, view));
-        reader.take(b, c, now, dropped, stable);
+        reader.take(b, view.input, c, now, dropped, stable);
         return mapPower(b, c, view, now);
     }
 };
@@ -117,7 +117,7 @@ void testInput() {
     assert(p.systemPowerInMw == 21480 && p.batteryPowerMw == 3000 && p.systemLoadMw == 18480);
     assert(!pd.result().systemPowerInMw); // A new gauge sample cannot inherit the pair.
     pd.step();
-    assert(pd.sends == 2);
+    assert(pd.sends == 3); // Gauge tick consumed the pair during the limit read.
     InputFixture plain;
     plain.c.pd = 0;
     plain.voltage(5000000);
@@ -207,6 +207,123 @@ void testInput() {
     pbat_put32(reset.packet+20, 1);
     reset.answer(5000000);
     assert(reset.sends == 2 && !reset.result().systemPowerInMw);
+}
+
+void testInputLimits()
+{
+    InputFixture f;
+    f.c.status_flags = 3u << 16;
+    f.c.rdo = 0x1304b12c;
+    f.voltage(5080000);
+    f.answer(390000);
+    assert(f.sends == 3 && pbat_le32(f.packet+12) == 0x2008);
+    f.answer(100);
+    assert(f.sends == 4 && pbat_le32(f.packet+12) == 0x2029);
+    f.answer(0x64);
+    auto p = f.result();
+    assert(f.sends == 4 && p.systemPowerInMw == 1981 && p.systemCurrentInMa == 390);
+    assert(p.input.limitMa == 100 && p.input.aiclRaw == 0x64);
+    assert(p.input.mode == 3 && p.input.rdo == 0x1304b12c);
+    assert(!p.contractKnown && !p.watts && !p.ma);
+    assert(f.result().input.mode == -1); // single-use snapshot
+
+    InputFixture partial;
+    partial.voltage(5080000);
+    partial.answer(390000);
+    partial.answer(100);
+    p = partial.result(); // tick during AICL, before the answer
+    assert(p.input.limitMa == 100 && p.input.aiclRaw < 0 && p.systemPowerInMw == 1981);
+    partial.answer(0x64);
+    ++partial.c.seq;
+    partial.step();
+    partial.answer(5200000);
+    partial.answer(600000);
+    p = partial.result();
+    assert(p.input.limitMa < 0 && p.input.aiclRaw < 0 && p.systemPowerInMw == 3120);
+
+    for (unsigned fault = 0; fault < 9; ++fault) {
+        InputFixture x;
+        x.c.pd = 0;
+        x.c.rdo = 0x1304b12c; // never report an RDO in non-PD mode
+        x.voltage(5080000);
+        if (fault == 0) x.rc = -1; // ICL send failed
+        x.answer(390000);
+        x.rc = 0;
+        switch (fault) {
+            case 0: x.step(); break;
+            case 1: x.now += 1000; x.step(); break;
+            case 2: pbat_put32(x.packet+16, 1); x.answer(100); break;
+            case 3: x.answer(0xffffffff); break;
+            case 4: x.rc = -1; x.answer(0); break;
+            default: x.answer(0); break;
+        }
+        assert(x.sends == 4 && pbat_le32(x.packet+12) == 0x2029);
+        switch (fault) {
+            case 5: x.now += 1000; x.step(); break;
+            case 6: pbat_put32(x.packet+16, 1); break;
+            case 7: pbat_put32(x.packet+20, 3); break;
+        }
+        x.answer(fault == 8 ? 0 : 0x80000000u);
+        p = x.result();
+        assert(p.systemPowerInMw == 1981 && !p.input.mode && !p.input.rdo && !p.watts);
+        assert(p.input.limitMa == (fault < 4 ? -1 : 0));
+        assert(p.input.aiclRaw == (fault < 4 ? 0x80000000LL : fault == 8 ? 0 : -1));
+        x.answer(100);
+        assert(!x.result().systemPowerInMw && x.sends == 4);
+    }
+    for (unsigned edge = 0; edge < 6; ++edge) {
+        InputFixture x;
+        x.voltage();
+        x.answer(390000);
+        x.answer(100);
+        switch (edge) {
+            case 0: ++x.dropped; break;
+            case 1: ++x.c.generation; break;
+            case 2: x.c.sink = 0; break;
+            case 3: x.c.notify_pending = 1; break;
+            case 4: ++x.c.seq; break;
+        }
+        p = x.result(edge != 5);
+        assert(!p.systemPowerInMw && p.input.limitMa < 0 && p.input.mode < 0);
+        x.answer(0x64); // late AICL
+        if (edge == 4)
+            assert(x.sends == 5 && pbat_le32(x.packet+12) == 0x20002);
+        else assert(x.sends == 4);
+    }
+}
+
+void testInputQueue()
+{
+    struct Frame { unsigned size; uint8_t bytes[280]; } queue[3]{};
+    auto &ack = queue[2];
+    ack.size = 16;
+    pbat_put32(ack.bytes, SM8750_CONTRACT_OWNER);
+    pbat_put32(ack.bytes+4, 1);
+    pbat_put32(ack.bytes+8, SM8750_CONTRACT_WRITE);
+    InputFixture x;
+    x.voltage();
+    x.answer(390000);
+    queue[0].size = 280;
+    memcpy(queue[0].bytes, x.packet, 280);
+    assert(McaInput::onlyReplies(queue, 2, 2)); // ACK, ICL across ring wrap
+    auto &tail = queue[1];
+    tail = ack;
+    pbat_put32(tail.bytes, 0x800c); // PAN event
+    assert(!McaInput::onlyReplies(queue, 2, 3));
+    tail = ack;
+    pbat_put32(tail.bytes+8, SM8750_CONTRACT_NOTIFY);
+    assert(!McaInput::onlyReplies(queue, 2, 3));
+    tail = ack;
+    pbat_put32(tail.bytes+12, 1); // failed ACK
+    assert(!McaInput::onlyReplies(queue, 2, 3));
+    tail = queue[0];
+    pbat_put32(tail.bytes+12, 0x2029);
+    assert(McaInput::onlyReplies(queue, 2, 3));
+    pbat_put32(tail.bytes+8, 2); // not a scalar read
+    assert(!McaInput::onlyReplies(queue, 2, 3));
+    tail = queue[0];
+    pbat_put32(tail.bytes+12, 0x2012); // outside the allowlist
+    assert(!McaInput::onlyReplies(queue, 2, 3));
 }
 
 void testPianoBoardHeader()
@@ -349,6 +466,8 @@ void testSinglePackDegradedMode()
 int main()
 {
     testPianoBoardHeader();
+    testInputQueue();
+    testInputLimits();
     testInput();
     testDualPackCombineAndMap();
     testInstantPower();

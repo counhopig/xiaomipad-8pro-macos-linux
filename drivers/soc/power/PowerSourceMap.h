@@ -105,6 +105,7 @@ inline PowerValues mapPower(const PbmState &b, const Sm8750ChargeContract &c, co
             ? uint32_t(v[PbmUsbCurrent] / 1000) : 0;
         p.systemPowerInMw = (uint64_t(p.systemVoltageInMv) * p.systemCurrentInMa + 500ULL) / 1000ULL;
     }
+    if (p.systemPowerInMw) p.input = view.input;
     p.batteryPowerMw = divRoundSigned(view.hasInstant ? view.instantUw : p.voltageMv * p.amperageMa, 1000);
     const int64_t loadMw = int64_t(p.systemPowerInMw) - p.batteryPowerMw;
     if (loadMw > 0 && (p.systemPowerInMw || (p.sourceKnown && !p.online)))

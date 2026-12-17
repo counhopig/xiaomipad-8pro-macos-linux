@@ -899,7 +899,8 @@ static BOOL hasIPv4(NSString *ifName) {
     item.title = @"电源、双电池与温控 (2×BQ27Z561 / SC8541 / Thermal)";
     NSMutableString *det = [NSMutableString string];
 
-    ErhaiPowerSample power = status_read_power((__bridge CFTypeRef)bp[@"PowerTelemetryData"]);
+    CFTypeRef telemetry = (__bridge CFTypeRef)bp[@"PowerTelemetryData"];
+    ErhaiPowerSample power = status_read_power(telemetry);
     StatusPowerTelemetry t = power.telemetry;
     StatusPowerDisplay display = status_power_display(power.online, t);
     NSMutableDictionary *metrics = [NSMutableDictionary dictionary];
@@ -917,6 +918,27 @@ static BOOL hasIPv4(NSString *ifName) {
     }
     [det appendString:@"[Battery (AppleSmartBattery)]\n"];
     appendKV(det, @"USB 输入", input);
+    if (display.source == StatusPowerInput) {
+        // The input measurement, firmware request and PD request are independent.
+        CFDictionaryRef sample = (CFDictionaryRef)telemetry;
+        int64_t limit, raw, mode, rdo;
+        if (cfReadInt64(sample, CFSTR("InputLimitRequestMa"), &limit) && limit >= 0 && limit <= INT32_MAX) {
+            appendKV(det, @"输入限流请求（ICL）", [NSString stringWithFormat:@"%lld mA", limit]);
+            metrics[@"inputLimitRequestMa"] = @(limit);
+        }
+        if (cfReadInt64(sample, CFSTR("AICLStatusRaw"), &raw) && raw >= 0 && raw <= UINT32_MAX) {
+            appendKV(det, @"自动限流状态（AICL 原始值）", [NSString stringWithFormat:@"0x%08X", (uint32_t)raw]);
+            metrics[@"aiclStatusRaw"] = @(raw);
+        }
+        if (cfReadInt64(sample, CFSTR("USBPowerOperationMode"), &mode) && mode >= 0 && mode <= 7) {
+            appendKV(det, @"USB 供电模式", mode == 3 ? @"PD (3)" : [NSString stringWithFormat:@"%lld", mode]);
+            metrics[@"usbPowerOperationMode"] = @(mode);
+            if (mode == 3 && cfReadInt64(sample, CFSTR("ActiveRDO"), &rdo) && rdo > 0 && rdo <= UINT32_MAX) {
+                appendKV(det, @"PD 请求对象（RDO）", [NSString stringWithFormat:@"0x%08X", (uint32_t)rdo]);
+                metrics[@"activeRdo"] = @(rdo);
+            }
+        }
+    }
     if (t.contractKnown) {
         appendKV(det, @"协商档位", [NSString stringWithFormat:@"%.2f V / %.3f A",
                  t.contractMv / 1000.0, t.contractMa / 1000.0]);

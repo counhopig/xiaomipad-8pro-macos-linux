@@ -126,12 +126,16 @@ public:
     // IOPMPowerSource publishes each registry key separately. Keep the state
     // that qualifies a power reading in the same immutable sample.
     void powerTelemetry(const erhaipower::PowerValues &p, const Sm8750ChargeContract &c) {
-        OSDictionary *telemetry = OSDictionary::withCapacity(10);
+        OSDictionary *telemetry = OSDictionary::withCapacity(14);
         if (!telemetry) return;
         if (p.valid) {
             telemetryNumber(telemetry, "SystemVoltageIn", (int64_t)p.systemVoltageInMv);
             telemetryNumber(telemetry, "SystemCurrentIn", (int64_t)p.systemCurrentInMa);
             telemetryNumber(telemetry, "SystemPowerIn", (int64_t)p.systemPowerInMw);
+            if (p.input.limitMa >= 0) telemetryNumber(telemetry, "InputLimitRequestMa", p.input.limitMa);
+            if (p.input.aiclRaw >= 0) telemetryNumber(telemetry, "AICLStatusRaw", p.input.aiclRaw);
+            if (p.input.mode >= 0) telemetryNumber(telemetry, "USBPowerOperationMode", p.input.mode);
+            if (p.input.rdo) telemetryNumber(telemetry, "ActiveRDO", p.input.rdo);
             telemetryNumber(telemetry, "BatteryPower", p.batteryPowerMw);
             if (p.systemLoadMw) telemetryNumber(telemetry, "SystemLoad", (int64_t)p.systemLoadMw);
             if (p.sourceKnown) telemetry->setObject("AppleRawExternalConnected", p.online ? kOSBooleanTrue : kOSBooleanFalse);
