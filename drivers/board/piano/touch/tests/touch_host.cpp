@@ -1143,7 +1143,7 @@ struct Pipeline {
     now += dtMs;
     ++frame;
     const std::vector<uint8_t> p = scenePacket(counter++, spots);
-    CHECK(matrixFeed(*m, p.data(), uint32_t(p.size())) == Feed::decoded);
+    CHECK(matrixFeed(*m, p.data(), uint32_t(p.size()), trackerLive(tr) != 0) == Feed::decoded);
     update(m->points, m->pointCount);
   }
   void hold(const std::vector<Spot> &spots, unsigned frames)
@@ -1198,6 +1198,22 @@ struct Pipeline {
 static bool near(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
 // Positions: the 3 x 3 centroid of the linear map lands within about 8 px (0.6 mm) of a Gaussian's centre.
 constexpr double kPx = 12;
+
+static void testElectrode()
+{
+  for (int peak : {128, 208, 320, 390}) {
+    Pipeline p;
+    p.hold({Spot{nodeX(30), nodeY(20), double(peak), 0.06}}, 100);
+    CHECK(!p.tr.downs && !p.m->pointCount && p.sent.empty());
+    CHECK(near(p.m->reference[20 * 60 + 30], 1000 + peak, 6));
+  }
+  Pipeline p;
+  p.step({Spot{nodeX(30), nodeY(20), 600, 0.06}});
+  p.hold({Spot{nodeX(30), nodeY(20), 320, 0.06}}, 50);
+  CHECK(trackerActive(p.tr, true) == 1 && !p.tr.ups && p.clicks().empty());
+  p.none();
+  CHECK(p.tr.ups == 1 && p.clicks().size() == 1 && p.clean());
+}
 
 // The matrix's points: two fingers apart are two points, a ridge with no dip one, a palm one large blob with its peaks counted, a
 // weak peak kept (below the threshold, above the low level) but not strong; the single contact unchanged among them.
@@ -2612,6 +2628,7 @@ int main(int argc, char **argv)
   testOrientation();
   testHid();
   testRotation();
+  testElectrode();
   testPoints();
   testTracker();
   testSlopBoundary();

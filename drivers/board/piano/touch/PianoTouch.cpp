@@ -2391,7 +2391,7 @@ FrameResult PianoTouch::frame(uint32_t readUs)
     ++fStale;
     return FrameResult::invalid;
   }
-  const Feed feed = matrixFeed(*fMatrix, packet, fChip.payload);
+  const Feed feed = matrixFeed(*fMatrix, packet, fChip.payload, trackerLive(fTracker) != 0 || fRearm.waiting);
   if (feed == Feed::skipped || feed == Feed::badChecksum) return FrameResult::invalid;
   fSequence = candidate;
   fGaps += gaps;

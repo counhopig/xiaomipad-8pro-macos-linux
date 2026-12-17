@@ -242,7 +242,7 @@ struct NativeRig {
     FrameSequence candidate = sequence;
     uint32_t missed = 0;
     if (!candidate.accept(fields.counter, missed)) return fault(ReadResult::stale);
-    const Feed feed = matrixFeed(*matrix, packet, chip.payload);
+    const Feed feed = matrixFeed(*matrix, packet, chip.payload, trackerLive(tracker) != 0 || rearm.waiting);
     if (feed == Feed::badChecksum) return fault(ReadResult::badChecksum);
     if (feed == Feed::skipped) return fault(ReadResult::skipped);
     sequence = candidate;
@@ -723,6 +723,114 @@ void testTimeAndReleaseRetry()
   CHECK(trackerActive(tr, true) == 1);
 }
 
+// Exact post-median levels, including the corners. A sparse plane leaves both row and column medians at zero.
+static Burst rise(uint16_t seq, int peak, int diagonal = 0, unsigned node = 0)
+{
+  Burst b = scene(seq);
+  uint8_t *plane = b.data() + kTransportBytes + 64;
+  put16(plane + 2 * node, uint16_t(1000 + peak));
+  if (diagonal) put16(plane + 2 * (node + kCols + 1), uint16_t(1000 + diagonal));
+  seal(b);
+  return b;
+}
+
+void testDrift()
+{
+  NativeRig r;
+  r.learn();
+  uint16_t seq = 0;
+  auto poll = [&](const Burst &b) { CHECK(r.poll(b) == ReadResult::decoded); };
+  auto &m = *r.matrix;
+  poll(rise(seq++, 399, 99));
+  CHECK(m.pointCount == 1 && !m.points[0].strong && !m.touching && !m.peaks && !trackerLive(r.tracker));
+  CHECK(r.stall.action(true, r.now + kStallMs) == StallAction::cancel);
+  poll(rise(seq++, 320, 100));
+  CHECK(m.touching && m.peaks == 1 && trackerLive(r.tracker) == 1 && !r.native.downs);
+  poll(rise(seq++, 320));   // A lone spike cannot confirm even the preceding paired contact.
+  CHECK(!trackerLive(r.tracker) && !r.native.downs);
+  for (unsigned i = 0; i < 7; ++i) poll(rise(seq++, 320));
+  poll(rise(seq++, 100, 100));   // Even below tracking strength, a pair stops drift.
+  for (unsigned i = 0; i < 7; ++i) poll(rise(seq++, 320));
+  auto bad = scene(seq++);
+  bad[kTransportBytes + 64] ^= 1;
+  CHECK(r.poll(bad) == ReadResult::badChecksum);
+  CHECK(r.poll(scene(seq++, {}, 6)) == ReadResult::otherType);
+  poll(rise(seq++, 320));
+  CHECK(m.reference[0] == 1000 && !r.native.downs);
+  poll(rise(seq++, 320));
+  CHECK(m.reference[0] == 1040 && !r.native.downs);   // First step on the ninth clear sample.
+  for (unsigned i = 0; i < 80; ++i) poll(rise(seq++, 320));
+  CHECK(m.reference[0] == 1320 && !m.pointCount && !r.native.downs);
+  poll(rise(seq++, 319, 1));
+  CHECK(m.reference[0] == 1319 && m.reference[kCols + 1] == 1001);
+  matrixReset(m, {});
+  r.sequence = {};
+  r.learn();
+  poll(rise(0, -80));
+  CHECK(m.reference[0] == 1000);   // Reset also starts a new quiet interval.
+
+  for (int fast : {0, 200, 400, 402}) {
+    NativeRig s;
+    s.learn();
+    if (fast == 402) s.matrix->cfg.threshold = 201;
+    s.tracker.cfg.fastPeak = fast;
+    CHECK(s.poll(rise(0, 399)) == ReadResult::decoded && !trackerLive(s.tracker));
+    CHECK(s.poll(rise(1, 400)) == ReadResult::decoded && trackerLive(s.tracker) == 1);
+    CHECK(s.native.downs == unsigned(fast == 200 || fast == 400));
+    CHECK(s.poll(rise(2, 400)) == ReadResult::decoded && s.native.downs == 1);
+    for (unsigned i = 3; i < 53; ++i) CHECK(s.poll(rise(i, 400)) == ReadResult::decoded);
+    CHECK(s.matrix->reference[0] == 1000 && !s.native.ups);
+  }
+}
+
+void testOverflowDrift()
+{
+  NativeRig r;
+  r.learn();
+  for (uint16_t seq = 0; seq < 9; ++seq) {
+    Burst b = rise(seq, 320, 0, kRows * kCols - 1);
+    // Two isolated overflow components share the catch-all label. No two nodes are neighbours.
+    for (unsigned i = 0; i < 255; ++i)
+      put16(b.data() + kTransportBytes + 64 + 2 * (3 * (i / 20) * kCols + 3 * (i % 20)), 1100);
+    seal(b);
+    CHECK(r.poll(b) == ReadResult::decoded);
+    CHECK(r.matrix->blobCount == 254 && r.matrix->blobs[255].area == 2);
+    CHECK(r.matrix->pointCount == 1 && !r.matrix->points[0].strong && !trackerLive(r.tracker));
+  }
+  CHECK(r.matrix->reference[kRows * kCols - 1] == 1040);
+}
+
+void testWeakHold()
+{
+  for (int loss : {0, 1, 2}) {
+    NativeRig r;
+    r.learn();
+    uint16_t seq = 0;
+    CHECK(r.poll(rise(seq++, 600)) == ReadResult::decoded && r.native.downs == 1);
+    if (loss == 1) {
+      CHECK(r.powerPass(true, 1) == PowerStep::suspend);
+      CHECK(r.powerPass(false, 1) == PowerStep::resume);
+    } else if (loss == 2) {
+      auto bad = scene(seq++);
+      bad[kTransportBytes + 64] ^= 1;
+      CHECK(r.poll(bad) == ReadResult::badChecksum);
+    }
+    for (unsigned i = 0; i < 50; ++i) {
+      CHECK(r.poll(rise(seq++, 320)) == ReadResult::decoded);
+      CHECK(r.matrix->reference[0] == 1000 && r.matrix->pointCount == 1);
+      CHECK(r.rearm.waiting == bool(loss) && trackerActive(r.tracker, true) == unsigned(!loss));
+    }
+    CHECK(r.poll(rise(seq++, 600, 0, 1)) == ReadResult::decoded && r.native.downs == 1);
+    if (loss) CHECK(r.rearm.waiting && !r.out.count && nativeIdle(r.native));
+    else CHECK(!r.native.ups && trackerActive(r.tracker, true) == 1);
+    for (int i = 0; i < 3; ++i) CHECK(r.poll(scene(seq++)) == ReadResult::decoded && !r.rearm.waiting);
+    CHECK(nativeIdle(r.native) && !trackerLive(r.tracker));
+    if (!loss) CHECK(r.native.ups == 1);
+    CHECK(r.poll(rise(seq++, 600)) == ReadResult::decoded && r.native.downs == 2);
+    CHECK(r.out.noteCount == 1 && r.out.notes[0].kind == NativeNoteKind::down);
+  }
+}
+
 void testSleep()
 {
   enum class Sleep { display, panel, system, both };
@@ -951,6 +1059,9 @@ int main()
   testPinch();
   testRotatedGestures();
   testTimeAndReleaseRetry();
+  testDrift();
+  testOverflowDrift();
+  testWeakHold();
   testSleep();
   testDuplicateFramesDuringGesture();
   testDuplicateAfterClear();

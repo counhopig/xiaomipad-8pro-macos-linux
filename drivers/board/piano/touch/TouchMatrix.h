@@ -6,7 +6,7 @@
 //   - the reference is the per-node median of the next 32 frames of that type (or, when the controller goes quiet first, of the
 //     at least 4 sampled so far: matrixSettle);
 //   - each later frame: delta = raw - reference, then the per-column median and the per-row median removed (line noise);
-//     while no node is near the threshold the reference follows the raw values by 1/8 (drift);
+//     after eight quiet matrices, follow the raw values by 1/8 (at least one count) even under an isolated drifting node;
 //   - peaks: nodes >= threshold (200) that no 3 x 3 neighbour beats (ties to the first in scan order), each the weighted centroid
 //     of its positive 3 x 3 neighbourhood (1/1024 node), widened toward a stronger neighbour's side (centroidWindow, new here);
 //   - the contact nearest the last one (within 400 px) while touching, else the strongest peak;
@@ -23,12 +23,11 @@
 // The tip on top: down after `confirm` frames in a row with a contact (ShengNovatekTouch confirms on the second scan), up after
 // `hold` frames in a row without one, so a single noisy frame neither clicks nor breaks a drag.
 // Every contact of the frame as well (points, new for the multi-contact tracker TouchTrack.h): the peaks down to lowPercent of the
-// threshold (a contact already followed continues on them, only one at the threshold starts one: the hysteresis); two peaks two
-// nodes apart with no dip between them (the node between at saddlePercent of the weaker or more) are one contact; each peak's blob,
+// threshold continue contacts. An isolated node needs four times the blob level to start one. Two peaks two nodes apart with
+// no dip between them (the node between at saddlePercent of the weaker or more) are one contact; each peak's blob,
 // the 8-connected nodes at blobPercent of the threshold around it, gives the contact's size (nodes), its peak count and its
 // bounding box, which the palm rejection uses. At most kMaxPoints points, the strongest first and at most kBlobPoints per blob (a
-// palm's many peaks cannot crowd out a finger). The single contact above is unchanged: the strongest or nearest of the points at
-// the threshold.
+// palm's many peaks cannot crowd out a finger). The single contact is the strongest or nearest of the strong points.
 #ifndef PIANO_TOUCH_MATRIX_H
 #define PIANO_TOUCH_MATRIX_H
 #include <stdint.h>
@@ -38,6 +37,7 @@ namespace pianotouch {
 
 constexpr uint32_t kMaxNodes = 4096, kRefFrames = 32, kProbeFrames = 16, kMaxPoints = 16, kMaxCandidates = 64, kBlobPoints = 4;
 constexpr uint32_t kQuietFrames = 4;   // matrixSettle: the fewest frames a type or a reference is formed from
+constexpr unsigned kReferenceSettleFrames = 8;  // PianoTouch d54ed975: leave the lift tail out of the reference
 constexpr uint32_t kMaxBlobs = 254;   // blob labels 1..254; 255 collects every blob past them (counted as one, large)
 constexpr int32_t kPanelW = 3200, kPanelH = 2136;
 
@@ -158,7 +158,7 @@ struct MatrixPoint {
   uint16_t row, col;          // the peak's node
   uint16_t area;              // nodes of its blob (0xffff at most)
   uint8_t blobPeaks;          // peaks in that blob (after the saddle merge)
-  bool strong;                // peak >= threshold: may start a contact
+  bool strong;                // enough peak and support to start or confirm a contact
   uint8_t r0, c0, r1, c1;     // the blob's bounding box (nodes)
 };
 struct MatrixBlob {
@@ -172,6 +172,7 @@ struct Matrix {
   int32_t refType = -1;
   uint32_t probeCount = 0, probeTypes[256] = {}, refCount = 0, rows = 0, cols = 0, nodes = 0;
   bool haveReference = false;
+  uint8_t refQuiet = 0;
   int16_t samples[kRefFrames][kMaxNodes];
   int32_t reference[kMaxNodes], delta[kMaxNodes];
   int32_t maxDelta = 0, peaks = 0;
@@ -189,7 +190,7 @@ struct Matrix {
   // matrixFeed's scratch (here, not on a 16 KiB kernel stack): the peak candidates.
   struct Candidate {
     int32_t r, c, v;
-    bool dropped;
+    bool dropped, coupled;
   };
   Candidate cand[kMaxCandidates];
 };
@@ -256,7 +257,8 @@ inline void toPanel(const Matrix &m, const Point &p, int32_t *x, int32_t *y)
 }  // namespace detail
 
 // p: the THP packet (frame + kTransportBytes), len its bytes. decoded: touching / x / y are this frame's.
-inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
+// holdReference covers a tracked finger fading below onset strength and the wait for clear glass after contact loss.
+inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len, bool holdReference = false)
 {
   using namespace detail;
   if (len < kPacketHeaderBytes) { ++m.skipped; return Feed::skipped; }
@@ -304,13 +306,15 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
   m.maxDelta = 0;
   for (uint32_t n = 0; n < nodes; ++n)
     if (m.delta[n] > m.maxDelta) m.maxDelta = m.delta[n];
-  if (m.maxDelta < m.cfg.threshold / 2)
-    for (uint32_t n = 0; n < nodes; ++n) m.reference[n] += (int16_t(le16(p + 64 + n * 2)) - m.reference[n]) / 8;
   const int32_t R = int32_t(rows), C = int32_t(cols);
   auto at = [&](int32_t r, int32_t c) { return m.delta[r * C + c]; };
   auto inside = [&](int32_t r, int32_t c) { return r >= 0 && c >= 0 && r < R && c < C; };
   // Blobs: the 8-connected nodes at blobLevel, labelled in scan order (breadth first through m.queue).
   const int32_t low = lowLevel(m.cfg), level = blobLevel(m.cfg);
+  // PianoTouch d54ed975: a coupled rise or a strong single electrode can be a finger. The physical
+  // level is independent of the tracker's adjustable first-frame confirmation speed (including fast=0).
+  const int32_t lonePeak = 4 * level;
+  bool occupied = holdReference || m.maxDelta >= lonePeak;
   m.blobCount = m.blobNodes = 0;
   m.blobs[kMaxBlobs + 1] = MatrixBlob{};
   for (uint32_t n = 0; n < nodes; ++n) m.label[n] = 0;
@@ -339,6 +343,19 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
           m.queue[tail++] = uint16_t(rr * C + cc);
         }
     }
+    // tail counts this component alone. The overflow label can span disconnected electrodes.
+    if (tail > 1) occupied = true;
+  }
+  if (occupied) {
+    m.refQuiet = 0;
+  } else if (m.refQuiet < kReferenceSettleFrames) {
+    ++m.refQuiet;
+  } else {
+    for (uint32_t n = 0; n < nodes; ++n) {
+      const int32_t gap = int16_t(le16(p + 64 + n * 2)) - m.reference[n];
+      const int32_t step = gap / 8;
+      m.reference[n] += step ? step : (gap > 0) - (gap < 0);
+    }
   }
   // Peaks: nodes at the low level that no 3 x 3 neighbour beats (ties to the first in scan order).
   using Candidate = Matrix::Candidate;
@@ -348,15 +365,16 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     for (int32_t c = 0; c < C; ++c) {
       const int32_t v = at(r, c);
       if (v < low) continue;
-      bool peak = true;
+      bool peak = true, coupled = false;
       for (int32_t dr = -1; dr <= 1 && peak; ++dr)
         for (int32_t dc = -1; dc <= 1; ++dc) {
           const int32_t rr = r + dr, cc = c + dc;
           if ((!dr && !dc) || !inside(rr, cc)) continue;
           const int32_t w = at(rr, cc);
+          if (w >= level) coupled = true;
           if (w > v || (w == v && (dr < 0 || (dr == 0 && dc < 0)))) { peak = false; break; }
         }
-      if (peak && nc < kMaxCandidates) cand[nc++] = Candidate{r, c, v, false};
+      if (peak && nc < kMaxCandidates) cand[nc++] = Candidate{r, c, v, false, coupled};
     }
   // Two peaks two nodes apart without a dip between them are one contact (the weaker goes; m.merged counts them).
   for (uint32_t i = 0; i < nc; ++i)
@@ -419,7 +437,8 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
     mp.peak = v;
     mp.row = uint16_t(r);
     mp.col = uint16_t(c);
-    mp.strong = v >= m.cfg.threshold;
+    // Keep weak points for rearm, stall detection and active contacts. Only strong points confirm a new one.
+    mp.strong = v >= m.cfg.threshold && (cd.coupled || v >= lonePeak);
     const MatrixBlob b = id ? m.blobs[id] : MatrixBlob{1, 1, 0, uint8_t(r), uint8_t(c), uint8_t(r), uint8_t(c)};
     mp.area = b.area;
     mp.blobPeaks = b.peaks;
@@ -432,7 +451,7 @@ inline Feed matrixFeed(Matrix &m, const uint8_t *p, uint32_t len)
   }
   m.pointCount = count;
   ++m.frames;
-  // The single contact: of the points at the threshold, the nearest to the last one while touching, else the strongest.
+  // The single contact: of the strong points, the nearest to the last one while touching, else the strongest.
   m.peaks = int32_t(strong);
   if (!strong) {
     m.touching = false;

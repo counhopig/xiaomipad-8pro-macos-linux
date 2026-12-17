@@ -8,3 +8,10 @@ existing NT36532E transport and SM8750 TLMM support.
 The wake peek follows UniXNU-sheng commit
 6e9b1663c39906e1758e2f6d2febfbfaf5286661 (package/TouchProbe.cpp,
 BSD-2-Clause-Patent), using the portable header probe for every configuration.
+
+The electrode drift and contact onset rules adapt the Xiaomi fork at
+https://github.com/xifan-xifan/UniXNU-xiaomipad8pro
+d54ed975d8eda4c857352c6f0ebf48aa0ad9774c, package/PianoTouch/TouchMatrix.h
+and TouchTrack.h (BSD-2-Clause-Patent). That port credits ShengNovatekTouch
+a88c26d and 988239b0. Here both rules use the same physical threshold and
+the reference also waits for live contacts and the clear frame after loss.

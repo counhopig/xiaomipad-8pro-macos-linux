@@ -46,3 +46,9 @@ url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
 commit = "db63836ae7da5cd70731462f93905010d8fcd364"
 license = "BSD-2-Clause-Patent AND GPL-2.0-or-later"
 manifest = "drivers/soc/power/PianoCharging/ORIGIN.toml"
+
+[touch_drift]
+url = "https://github.com/xifan-xifan/UniXNU-xiaomipad8pro"
+commit = "d54ed975d8eda4c857352c6f0ebf48aa0ad9774c"
+license = "BSD-2-Clause-Patent"
+paths = ["package/PianoTouch/TouchMatrix.h", "package/PianoTouch/TouchTrack.h"]
