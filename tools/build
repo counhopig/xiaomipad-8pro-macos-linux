@@ -519,6 +519,15 @@ def bluetooth_version():
     return state.hexdigest()
 
 
+def ir_version():
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('ir'))
+    folder = board_driver('ir')
+    for rel in ('ErhaiIR.cpp', 'ErhaiIR.json', 'upstream/PianoIR/IrBus.h'):
+        path = folder / rel
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
 def extra_version(name):
     # Each extra driver hashes only the board.toml section it reads: torch and dp read none at compile time;
     # camera reads [camera] only (drivers/soc/camera/board-header.py).
@@ -541,6 +550,7 @@ DRIVER_MODULES = {
     'usb': ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'],
     'backlight': ['ErhaiBacklight', 'Sm8750Dpu', 'NativeGopDisplay'],
     'touch': ['ErhaiTouch'],
+    'ir': ['ErhaiIR'],
     'input': ['ErhaiButtons'],
     'thermal': ['Sm8750Thermal'],
     'policy': ['Sm8750Policy'],
@@ -564,6 +574,7 @@ def driver_versions(inputs=None):
         'usb': usb_version,
         'backlight': backlight_version,
         'touch': lambda: touch_version(inputs),
+        'ir': ir_version,
         'input': input_version,
         'thermal': thermal_version,
         'policy': policy_version,
@@ -660,7 +671,7 @@ def ensure_driver_groups(output, inputs, versions, persistent=False):
         if group == 'storage':
             drivers_py_groups.append('storage-rw' if persistent else 'storage-ro')
         elif group in ('gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',
-                       'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera'):
+                       'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera', 'ir'):
             drivers_py_groups.append(group)
     if drivers_py_groups:
         in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))

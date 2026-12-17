@@ -806,6 +806,21 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         test_file.write_text(orig_test)
         self.assertEqual(build_mod['bluetooth_version'](), b0)
 
+    def test_ir_key_tracks_only_the_linked_survey(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers'])
+        build = runpy.run_path(str(repo / 'tools/build'))
+        version = build['ir_version']
+        base = version()
+        ir = repo / 'drivers/board/piano/ir'
+        for name in ('ErhaiIR.cpp', 'ErhaiIR.json', 'upstream/PianoIR/IrBus.h',
+                     'upstream/PianoIR/PianoIR.cpp', 'tests/survey.cpp'):
+            path = ir / name
+            old = path.read_bytes()
+            path.write_bytes(old + b'\n')
+            self.assertEqual(version() == base, name in ('upstream/PianoIR/PianoIR.cpp', 'tests/survey.cpp'), name)
+            path.write_bytes(old)
+            self.assertEqual(version(), base)
+
     def test_video_key_tracks_sources_and_ignores_tests(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
@@ -1006,7 +1021,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('keyboard', groups)
         original = manifest.read_text()
         for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera'),
-                             ('dp', 'Sm8750Dp'), ('video', 'Sm8750Video')]:
+                             ('dp', 'Sm8750Dp'), ('video', 'Sm8750Video'), ('ir', 'ErhaiIR')]:
             with self.subTest(module=module):
                 self.assertIn(name, groups)
                 manifest.write_text(original.replace(f'\n{module}\n', '\n'))

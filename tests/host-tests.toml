@@ -53,6 +53,25 @@ done
 '''
 
 [[test]]
+name = "piano-ir-survey"
+paths = ["drivers/board/piano/ir/", "drivers/board/piano/touch/GeniSpi."]
+run = '''
+ir=drivers/board/piano/ir
+ref=$ir/upstream/PianoIR
+touch=drivers/board/piano/touch
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+c++ -std=c++20 $flags -I"$ir/tests/kit" "$ir/tests/survey.cpp" -o "$OUT/survey"
+"$OUT/survey"
+cc -std=c11 $flags -I"$ref" "$ref/tests/enc_host.c" -o "$OUT/enc"
+"$OUT/enc"
+cc -std=c11 $flags -I"$touch" -c "$touch/GeniSpi.c" -o "$OUT/spi.o"
+# The upstream example ends a // comment with a shell continuation. GCC splices it.
+sed 's@^\(//.*\)\\$@\1@' "$ref/tests/ir_host.cpp" > "$OUT/ir_host.cpp"
+c++ -std=c++20 $flags -I"$ref" -I"$touch" "$OUT/ir_host.cpp" "$OUT/spi.o" -o "$OUT/ir"
+"$OUT/ir"
+'''
+
+[[test]]
 name = "piano-touch"
 paths = ["drivers/board/piano/touch/", "drivers/common/irq/", "drivers/common/include/"]
 run = '''

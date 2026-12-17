@@ -28,6 +28,7 @@ DRIVER_GROUP_FUNCTIONS = {
     'video': ('video_driver',),
     'sensors': ('sensors_driver',),
     'touch': ('touch_driver',),
+    'ir': ('ir_driver',),
     'thermal': ('thermal_driver',),
     'torch': ('extra_driver',),
     'dp': ('extra_driver',),

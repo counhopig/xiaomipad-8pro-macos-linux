@@ -8,6 +8,7 @@
 #   Sm8750Dpu        - sm8750-dpu=N (0/absent: probe() declines; 1: survey/BOE GPIO100 check)
 #   ErhaiButtons     - erhai-buttons=N (0/absent: probe() declines)
 #   Sm8750Thermal    - starts on IOPlatformExpertDevice (piano PMIH0108/PM8550 ADC connectors)
+#   ErhaiIR          - piano-ir=1 reads TLMM and GCC once, otherwise disabled
 #   ErhaiTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
 #   Sm8750Dwc3       - sm8750-usb=N / sm8750-usb-net=1 (piano eUSB2 repeater + SDAM2 trace)
 #   Sm8750Wifi*      - WCN7860 PCIe WLAN + Ethernet + AirLink (waits for userland firmware loader)
@@ -35,6 +36,7 @@ Sm8750Dpu
 ErhaiButtons
 Sm8750Thermal
 ErhaiTouch
+ErhaiIR
 Sm8750Policy
 Sm8750Dwc3
 Sm8750Wifi

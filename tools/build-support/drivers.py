@@ -371,6 +371,11 @@ def sensors_driver():
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'Sm8750Sensors.json')
 
 
+def ir_driver():
+    ir = board_driver_dir('ir')
+    compile_driver('ErhaiIR', [ir / 'ErhaiIR.cpp'], descriptor=ir / 'ErhaiIR.json')
+
+
 def touch_driver():
     run(sys.executable, board_driver_dir('touch') / 'compile.py')
 
@@ -425,6 +430,8 @@ def run_group(name):
         backlight()
     elif name == 'touch':
         touch_driver()
+    elif name == 'ir':
+        ir_driver()
     elif name == 'input':
         input_driver()
     elif name == 'usb':
