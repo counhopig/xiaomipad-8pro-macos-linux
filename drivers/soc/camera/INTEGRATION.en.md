@@ -9,10 +9,14 @@ The kernel collection includes `Sm8750Camera`. It declines to attach by default.
 
 `board-header.py` takes pin assignments from the `[camera]` table in [board.toml](../../../boards/piano/board.toml). Both buses use address `0x10`. The device tree describes the following parts. Confirming which sensors are fitted still requires reading their chip IDs.
 
-| Position | Device tree model | SDA / SCL | MCLK | Reset | AVDD enable |
-| --- | --- | --- | --- | --- | --- |
-| Rear | S5KJN1 | 115 / 116 | 90 | 6 | 175 |
-| Front | OV32D40 | 4 / 5 | 93 | 7 | 176 |
+| Position | Device tree model | SDA / SCL | MCLK GPIO | Reset | AVDD enable | Clock | Expected ID register / value |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Rear | S5KJN1 | 115 / 116 | 90 | 6 | 175 | 24 MHz | `0x0000` / `0x38e1` |
+| Front | OV32D40 | 4 / 5 | 93 | 7 | 176 | 19.2 MHz | `0x300a` / `0x5632` |
+
+The [device tree](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-camera.dtsi) assigns three LDOs to the rear sensor and two to the front, with three more for shared PHYs. Both fixed AVDD supplies have GPIO enables. The table lists expected clocks and chip IDs. The survey neither programs these clocks nor reads an ID.
+
+After all reads succeed, the log names the first reset or AVDD control per camera configured for high GPIO output, if any. The mux, output enable and output latch alone cannot establish pin ownership, voltage or sensor activity.
 
 The service reads 16 GCC clock registers and the configuration and I/O words for each of the 10 TLMM pins. It leaves power, clocks and resets untouched. It sends no sensor traffic, sets up no DMA and exposes no capture client.
 

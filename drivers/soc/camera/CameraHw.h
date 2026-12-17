@@ -156,13 +156,13 @@ struct Pin {
   uint8_t driveMa;    // KDTS default state
   uint8_t pull;       // KDTS default state (SM8750 TLMM: 0 bias-disable, 3 bias-pull-up)
 };
-// Sensor bus and clock pads from the generated board header (sm8750.dtsi cci0_1_default, qup_i2c9_data_clk, cam1/4_default).
+// Active-state drive and bias from the board pinctrl groups.
 constexpr Pin kPins[] = {
- {"cci-sda", ERHAI_CAMERA_REAR_SDA, PinRole::i2cSda, 1, 2, 3},
- {"cci-scl", ERHAI_CAMERA_REAR_SCL, PinRole::i2cScl, 1, 2, 3},
- {"rear-mclk", ERHAI_CAMERA_REAR_MCLK_GPIO, PinRole::mclk, 1, 2, 0},
- {"front-sda", ERHAI_CAMERA_FRONT_SDA, PinRole::i2cSda, 1, 2, 3},
- {"front-scl", ERHAI_CAMERA_FRONT_SCL, PinRole::i2cScl, 1, 2, 3},
+ {"cci-sda", ERHAI_CAMERA_REAR_SDA, PinRole::i2cSda, 1, ERHAI_CAMERA_REAR_DRIVE_MA, ERHAI_CAMERA_BUS_PULL},
+ {"cci-scl", ERHAI_CAMERA_REAR_SCL, PinRole::i2cScl, 1, ERHAI_CAMERA_REAR_DRIVE_MA, ERHAI_CAMERA_BUS_PULL},
+ {"rear-mclk", ERHAI_CAMERA_REAR_MCLK_GPIO, PinRole::mclk, 1, ERHAI_CAMERA_REAR_DRIVE_MA, 0},
+ {"front-sda", ERHAI_CAMERA_FRONT_SDA, PinRole::i2cSda, 1, 2, ERHAI_CAMERA_BUS_PULL},
+ {"front-scl", ERHAI_CAMERA_FRONT_SCL, PinRole::i2cScl, 1, 2, ERHAI_CAMERA_BUS_PULL},
  {"front-mclk", ERHAI_CAMERA_FRONT_MCLK_GPIO, PinRole::mclk, 1, 2, 0},
  {"front-reset", ERHAI_CAMERA_FRONT_RESET_GPIO, PinRole::reset, 0, 2, 0},
 #ifdef ERHAI_CAMERA_REAR_RESET_GPIO
@@ -172,7 +172,12 @@ constexpr Pin kPins[] = {
 #endif
 };
 constexpr unsigned kPinCount = sizeof kPins / sizeof kPins[0];
-enum : unsigned { kPinCciSda, kPinCciScl, kPinRearMclk, kPinFrontSda, kPinFrontScl, kPinFrontMclk, kPinFrontReset };
+enum : unsigned {
+  kPinCciSda, kPinCciScl, kPinRearMclk, kPinFrontSda, kPinFrontScl, kPinFrontMclk, kPinFrontReset,
+#ifdef ERHAI_CAMERA_REAR_RESET_GPIO
+  kPinRearReset, kPinRearAvdd, kPinFrontAvdd,
+#endif
+};
 constexpr uint32_t drvField(unsigned ma) { return uint32_t(ma / 2 - 1) << kTlmmDrvShift; }
 constexpr unsigned drvMa(uint32_t cfg) { return (((cfg & kTlmmDrvMask) >> kTlmmDrvShift) + 1) * 2; }
 constexpr unsigned pinFunction(uint32_t cfg) { return (cfg & kTlmmFuncMask) >> kTlmmFuncShift; }
@@ -189,11 +194,20 @@ struct Rail {
 constexpr Rail kRails[] = {
  ERHAI_CAMERA_RAIL_0, ERHAI_CAMERA_RAIL_1, ERHAI_CAMERA_RAIL_2,
  ERHAI_CAMERA_RAIL_3, ERHAI_CAMERA_RAIL_4, ERHAI_CAMERA_RAIL_5,
- ERHAI_CAMERA_RAIL_6, ERHAI_CAMERA_RAIL_7, ERHAI_CAMERA_RAIL_8,
+ ERHAI_CAMERA_RAIL_6, ERHAI_CAMERA_RAIL_7,
+#ifdef ERHAI_CAMERA_RAIL_8
+ ERHAI_CAMERA_RAIL_8,
+#endif
 };
 constexpr unsigned kRailCount = sizeof kRails / sizeof kRails[0];
-enum : unsigned { kRailRearVddd, kRailRearVddio, kRailRearAfvdd, kRailFrontVddio, kRailFrontDvdd, kRailFrontAvdd,
- kRailCsiphy1p2, kRailL1f, kRailL3i };
+enum : unsigned {
+  kRailRearVddd, kRailRearVddio, kRailRearAfvdd, kRailFrontVddio, kRailFrontDvdd,
+#ifndef ERHAI_CAMERA_FRONT_AVDD_GPIO
+  kRailFrontAvdd,
+#endif
+  kRailCsiphy1p2, kRailL1f, kRailL3i
+};
+static_assert(kRailL3i + 1 == kRailCount);
 constexpr bool sharedRail(unsigned i) { return i >= kRailCsiphy1p2; }
 constexpr uint8_t ldoPage(unsigned n) { return uint8_t(0xc0 + n); }
 constexpr uint8_t ldoPageAlt(unsigned n) { return uint8_t(0x40 + n - 1); }
@@ -242,26 +256,30 @@ constexpr CciTiming kCciXo400k = {20, 28, 21, 21, 13, 18, 32, 0, 6, 3};     // 1
 constexpr unsigned kCciMaster = 1;
 
 // ------------------------------------------------------------------------------------------------------------------ sensors
-// SmartSens identities; board routing is generated.
+// Expected parts from the board description, not detected chip IDs.
 enum class Sensor : uint8_t { rear, front };
 struct SensorFacts {
   const char *name, *part;
   uint8_t address;
   uint16_t idReg, idValue;
-  unsigned idTries, idRetryMs;
   unsigned mclk;                 // MCLK index in cambistmclkcc
   uint32_t mclkHz;               // what the sensor's driver programs
   unsigned csiphy, lanes;
   uint32_t linkHz;
 };
 constexpr SensorFacts kSensors[2] = {
- {"rear", "SC1300CS", ERHAI_CAMERA_REAR_ADDRESS, 0x3107, 0xc658, 1, 0, ERHAI_CAMERA_REAR_MCLK, ERHAI_CAMERA_MCLK_HZ, ERHAI_CAMERA_REAR_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_REAR_LINK_HZ},
- {"front", "SC820CS", ERHAI_CAMERA_FRONT_ADDRESS, 0x3107, 0xd154, 1, 0, ERHAI_CAMERA_FRONT_MCLK, ERHAI_CAMERA_MCLK_HZ, ERHAI_CAMERA_FRONT_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_FRONT_LINK_HZ},
+  {"rear", ERHAI_CAMERA_REAR_PART, ERHAI_CAMERA_REAR_ADDRESS, ERHAI_CAMERA_REAR_ID_REG, ERHAI_CAMERA_REAR_ID_VALUE,
+   ERHAI_CAMERA_REAR_MCLK, ERHAI_CAMERA_REAR_MCLK_HZ, ERHAI_CAMERA_REAR_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_REAR_LINK_HZ},
+  {"front", ERHAI_CAMERA_FRONT_PART, ERHAI_CAMERA_FRONT_ADDRESS, ERHAI_CAMERA_FRONT_ID_REG, ERHAI_CAMERA_FRONT_ID_VALUE,
+   ERHAI_CAMERA_FRONT_MCLK, ERHAI_CAMERA_FRONT_MCLK_HZ, ERHAI_CAMERA_FRONT_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_FRONT_LINK_HZ},
 };
+#ifndef ERHAI_CAMERA_REAR_RESET_GPIO
+// Only the host SmartSens model has a PMIC rear reset and a front AVDD LDO.
 constexpr erhaicamera::BoardSensor kSensorBoards[] = {
- {ERHAI_CAMERA_REAR_ADDRESS,ERHAI_CAMERA_REAR_MCLK,ERHAI_CAMERA_MCLK_HZ,ERHAI_CAMERA_REAR_PHY,ERHAI_CAMERA_REAR_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_REAR_SDA,ERHAI_CAMERA_REAR_SCL,0,ERHAI_CAMERA_REAR_RESET_PPID},
- {ERHAI_CAMERA_FRONT_ADDRESS,ERHAI_CAMERA_FRONT_MCLK,ERHAI_CAMERA_MCLK_HZ,ERHAI_CAMERA_FRONT_PHY,ERHAI_CAMERA_FRONT_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_FRONT_SDA,ERHAI_CAMERA_FRONT_SCL,ERHAI_CAMERA_FRONT_RESET_GPIO,0},
+ {ERHAI_CAMERA_REAR_ADDRESS,ERHAI_CAMERA_REAR_MCLK,ERHAI_CAMERA_REAR_MCLK_HZ,ERHAI_CAMERA_REAR_PHY,ERHAI_CAMERA_REAR_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_REAR_SDA,ERHAI_CAMERA_REAR_SCL,0,ERHAI_CAMERA_REAR_RESET_PPID},
+ {ERHAI_CAMERA_FRONT_ADDRESS,ERHAI_CAMERA_FRONT_MCLK,ERHAI_CAMERA_FRONT_MCLK_HZ,ERHAI_CAMERA_FRONT_PHY,ERHAI_CAMERA_FRONT_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_FRONT_SDA,ERHAI_CAMERA_FRONT_SCL,ERHAI_CAMERA_FRONT_RESET_GPIO,0},
 };
+#endif
 // Legacy diagnostic timing constants; sensor timing is in SmartSens.h.
 constexpr unsigned kRearVdddToVddaUs = 2000, kRearResetToIdUs = 15000, kRearOffVdddUs = 2000;
 constexpr unsigned kFrontSupplyToMclkUs = 6000, kFrontMclkToResetUs = 12000, kFrontResetToIdUs = 25000;

@@ -58,6 +58,10 @@ bool Sm8750Camera::start(IOService *provider)
     for (unsigned i = 0; i < kPinCount; ++i) {
       erhai_log::logf(kPrefix, "%s GPIO%u cfg=%#x io=%#x", kPins[i].name, kPins[i].gpio, s.pins[i].cfg, s.pins[i].io);
     }
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto *pin = highControlPin(s, i == 0 ? Sensor::rear : Sensor::front);
+      if (pin) erhai_log::logf(kPrefix, "%s GPIO%u configured for high output", pin->name, pin->gpio);
+    }
   }
   const char *result = failures ? "failed" : "complete";
   erhai_log::logf(kPrefix, "survey %s: %u loads, %u mapping failures, no sensor access", result, s.loads - failures, failures);

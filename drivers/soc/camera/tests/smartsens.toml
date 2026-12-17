@@ -1,6 +1,10 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Host-only SC1300CS / SC820CS bus model in camera_host.cpp. Never used by the kernel build.
 [camera]
+rear_sensor = { name = "SC1300CS", id_reg = 0x3107, id_value = 0xc658 }
+rear_mclk_hz = 24000000
+rear_drive_ma = 2
+bus_pull = 3
 rear_address = 0x36
 rear_sda = 115
 rear_scl = 116
@@ -9,6 +13,8 @@ rear_mclk_gpio = 90
 rear_reset_ppid = 0x88c
 rear_phy = 4
 rear_link_hz = 600000000
+front_sensor = { name = "SC820CS", id_reg = 0x3107, id_value = 0xd154 }
+front_mclk_hz = 24000000
 front_address = 0x10
 front_sda = 4
 front_scl = 5
@@ -17,7 +23,6 @@ front_mclk_gpio = 93
 front_reset_gpio = 7
 front_phy = 5
 front_link_hz = 368000000
-mclk_hz = 24000000
 lanes = 4
 # Model shared I/O and analog supplies, separate digital supplies and three PHY votes.
 rails = [["ldoi1", 8, 1, 1200], ["ldob2", 1, 2, 1800], ["ldob3", 1, 3, 2800],

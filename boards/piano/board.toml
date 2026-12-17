@@ -691,7 +691,11 @@ spmi-channels = 0x0c500000
 # 700 MHz, PHY1), front OV32D40 @0x10 on i2c9 (GPIO4/5, MCLK4 GPIO93, reset GPIO7, 842.4 MHz, PHY4),
 # 19.2 MHz front / 24 MHz rear. Only the read-only GCC and TLMM survey is linked on piano.
 # Both resets are TLMM pins. The two AVDD regulators use active-high enables.
+rear_sensor = { name = "S5KJN1", id_reg = 0x0000, id_value = 0x38e1 }
 rear_address = 0x10
+rear_mclk_hz = 24000000
+rear_drive_ma = 4
+bus_pull = 0  # bias-disable on both buses
 rear_sda = 115
 rear_scl = 116
 rear_mclk = 1
@@ -701,7 +705,9 @@ rear_reset_gpio = 6
 rear_avdd_gpio = 175
 rear_phy = 1
 rear_link_hz = 700000000
+front_sensor = { name = "OV32D40", id_reg = 0x300a, id_value = 0x5632 }
 front_address = 0x10
+front_mclk_hz = 19200000
 front_sda = 4
 front_scl = 5
 front_mclk = 4
@@ -710,12 +716,12 @@ front_reset_gpio = 7
 front_avdd_gpio = 176
 front_phy = 4
 front_link_hz = 842400000
-mclk_hz = 24000000
 lanes = 4
-# TODO(piano): six sensor rails + three PHY rails from the piano DTS (l6b/l7b/l10b/l1i/l2g; PHY l1f/l3g/l3i).
-rails = [["ldob6", 1, 6, 1800], ["ldob7", 1, 7, 2800], ["ldob10", 1, 10, 1800],
-         ["ldoi1", 8, 1, 1096], ["ldog2", 6, 2, 1200], ["ldob7", 1, 7, 2800],
-         ["ldof1", 5, 1, 880], ["ldog3", 6, 3, 1200], ["ldoi3", 8, 3, 880]]
+# Rear VDDD, VDDIO, AFVDD and front VDDIO, DVDD. The two fixed AVDD enables are GPIOs.
+# The last three LDOs supply shared PHYs and are observation-only on this board.
+rails = [["ldoi1", 8, 1, 1096], ["ldob6", 1, 6, 1800], ["ldob7", 1, 7, 2800],
+         ["ldob10", 1, 10, 1800], ["ldog2", 6, 2, 1200],
+         ["ldog3", 6, 3, 1200], ["ldof1", 5, 1, 880], ["ldoi3", 8, 3, 880]]
 
 [gpu]
 # Same SM8750/Adreno830 memory model as the base; piano's 3200x2136@120 panel also uses the DDR floor.

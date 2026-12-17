@@ -466,6 +466,21 @@ inline const char *railRefusal(const Survey &s, unsigned i, bool blind)
   if (r.enabled() && (r.mv + 8 < kRails[i].mv || r.mv > kRails[i].mv + 8)) return "found enabled at another voltage";
   return nullptr;
 }
+// This describes TLMM mux, output enable and latch only. It does not establish pad ownership or voltage.
+inline const Pin *highControlPin(const Survey &s, Sensor which)
+{
+#ifdef ERHAI_CAMERA_REAR_RESET_GPIO
+  const unsigned reset = which == Sensor::rear ? kPinRearReset : kPinFrontReset;
+  const unsigned avdd = which == Sensor::rear ? kPinRearAvdd : kPinFrontAvdd;
+  if (pinDrivenHigh(s.pins[reset].cfg, s.pins[reset].io)) return &kPins[reset];
+  if (pinDrivenHigh(s.pins[avdd].cfg, s.pins[avdd].io)) return &kPins[avdd];
+#else
+  if (which == Sensor::front && pinDrivenHigh(s.pins[kPinFrontReset].cfg, s.pins[kPinFrontReset].io))
+    return &kPins[kPinFrontReset];
+#endif
+  return nullptr;
+}
+
 inline const char *sensorRefusal(const Survey &s, Sensor which, const BusChoice &bus)
 {
   const bool rear = which == Sensor::rear;
@@ -473,9 +488,10 @@ inline const char *sensorRefusal(const Survey &s, Sensor which, const BusChoice 
   if (!s.mclk.read) return s.mclk.why && !strcmp(s.mclk.why, "not surveyed") ? "the MCLK controller was not surveyed"
                                                                                        : "the MCLK controller was not read (its GCC AHB is off)";
   if (branchEnabled(s.mclk.branch[f.mclk]) || branchRunning(s.mclk.branch[f.mclk])) return "its MCLK branch is already on";
-  if (!rear && pinDrivenHigh(s.pins[kPinFrontReset].cfg, s.pins[kPinFrontReset].io)) return "sensor reset already released";
-  const unsigned first = rear ? kRailRearVddd : kRailFrontVddio, count = 3;
-  for (unsigned i = first; i < first + count; ++i)
+  if (const Pin *pin = highControlPin(s, which)) return pin->name;
+  const unsigned first = rear ? kRailRearVddd : kRailFrontVddio;
+  const unsigned end = rear ? kRailFrontVddio : kRailCsiphy1p2;
+  for (unsigned i = first; i < end; ++i)
     if (const char *why = railRefusal(s, i, bus.blind)) return why;
   if (rear && bus.rearCci) {
     if (!s.cc.read) return "CAMCC was not read: the rear's CCI0 cannot be checked";
