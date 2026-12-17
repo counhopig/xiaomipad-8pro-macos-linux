@@ -16,7 +16,7 @@ The kernel collection includes `Sm8750Camera`. It declines to attach by default.
 
 The [device tree](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-camera.dtsi) assigns three LDOs to the rear sensor and two to the front, with three more for shared PHYs. Both fixed AVDD supplies have GPIO enables. The table lists expected clocks and chip IDs. The survey neither programs these clocks nor reads an ID.
 
-After all reads succeed, the log names the first reset or AVDD control per camera configured for high GPIO output, if any. The mux, output enable and output latch alone cannot establish pin ownership, voltage or sensor activity.
+The KC uses the [PianoCamera survey](piano/PianoCamera/CameraSurvey.h) with all optional register windows closed. After a complete read, the optional `GpioOutputHigh` dictionary reports `rear-reset`, `rear-avdd-en`, `front-reset` and `front-avdd-en` separately. Each flag means GPIO mode with output enabled and latched high. Both resets are active-low. These settings alone cannot establish ownership, actual voltage or camera activity. No dictionary is published on a failed read.
 
 The service reads 16 GCC clock registers and the configuration and I/O words for each of the 10 TLMM pins. It leaves power, clocks and resets untouched. It sends no sensor traffic, sets up no DMA and exposes no capture client.
 

@@ -3,11 +3,13 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IODeviceMemory.h>
+#include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSDictionary.h>
 #include <pexpert/pexpert.h>
 #include <LogLine.h>
 #include "Sm8750CameraSurvey.h"
 
-using namespace sm8750camera;
+using namespace pianocamera;
 
 namespace {
 constexpr char kPrefix[] = "Sm8750Camera: ";
@@ -39,7 +41,7 @@ OSDefineMetaClassAndStructors(Sm8750Camera, IOService)
 
 IOService *Sm8750Camera::probe(IOService *provider, SInt32 *score)
 {
-  if (!OSDynamicCast(IOPlatformExpertDevice, provider) || !pianoSurveyEnabled(PE_boot_args())) return nullptr;
+  if (!OSDynamicCast(IOPlatformExpertDevice, provider) || !sm8750camera::pianoSurveyEnabled(PE_boot_args())) return nullptr;
   return IOService::probe(provider, score);
 }
 
@@ -48,7 +50,7 @@ bool Sm8750Camera::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   unsigned failures = 0;
   Survey s;
-  pianoSurvey({&failures, loadWord}, s);
+  sm8750camera::pianoSurvey({&failures, loadWord}, s);
   if (!failures) {
     const auto &g = s.gcc;
     erhai_log::logf(kPrefix, "GCC AHB=%#x XO=%#x MCLK_AHB=%#x HF=%#x SF=%#x QMIP=%#x/%#x/%#x",
@@ -58,9 +60,14 @@ bool Sm8750Camera::start(IOService *provider)
     for (unsigned i = 0; i < kPinCount; ++i) {
       erhai_log::logf(kPrefix, "%s GPIO%u cfg=%#x io=%#x", kPins[i].name, kPins[i].gpio, s.pins[i].cfg, s.pins[i].io);
     }
-    for (unsigned i = 0; i < 2; ++i) {
-      const auto *pin = highControlPin(s, i == 0 ? Sensor::rear : Sensor::front);
-      if (pin) erhai_log::logf(kPrefix, "%s GPIO%u configured for high output", pin->name, pin->gpio);
+    OSDictionary *outputs = OSDictionary::withCapacity(4);
+    if (outputs) {
+      const bool complete = sm8750camera::controlOutputs(s, failures, [&](const Pin &pin, bool high) {
+        if (high) erhai_log::logf(kPrefix, "%s GPIO%u configured for high output", pin.name, pin.gpio);
+        return outputs->setObject(pin.name, high ? kOSBooleanTrue : kOSBooleanFalse);
+      });
+      if (complete) setProperty("GpioOutputHigh", outputs);
+      outputs->release();
     }
   }
   const char *result = failures ? "failed" : "complete";

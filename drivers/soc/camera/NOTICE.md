@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Third-party notices
 
+The [PianoCamera subset](piano/ORIGIN.toml) from lenzhang/UniXNU-xiaomipad8pro at db63836ae7da5cd70731462f93905010d8fcd364 is GPL-2.0-or-later. Only its survey and board definitions enter the KC. Its autofocus, pixel and handover models are host-only. See [the upstream licence](piano/PianoCamera/LICENSE).
+
 The following adapted files originate from `https://github.com/lenzhang/UniXNU-xiaomipad8pro`, commit `751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb`, `package/PianoCamera`, under BSD-2-Clause-Patent, copyright (c) 2026 Leo Zhang:
 
 - `BitI2c.h`, `CameraHw.h`, `CameraIsp.h`, `CameraPlan.h`, `CameraPower.h`, `CameraRpmh.h`, `CameraSmmu.h`, `CameraSmmuWindow.h`, `CameraStream.h`, `CameraSurvey.h`, `CciMaster.h`, `Sm8750Camera.cpp`, `Sm8750CameraABI.h`, `tests/camera_host.cpp`.

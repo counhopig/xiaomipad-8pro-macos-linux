@@ -16,7 +16,7 @@
 
 [设备树](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-camera.dtsi)为后摄分配三路 LDO，为前摄分配两路。另有三路共享 PHY 电源。两路 AVDD 都是 GPIO 控制的固定电源。表中时钟和 ID 只是参考值，检查时不设置时钟，也不读取 ID。
 
-完成全部读取后，如果某路复位或 AVDD 引脚配置为 GPIO 输出高电平，日志会列出该摄像头首个符合条件的引脚。判断只依据复用、输出使能和输出锁存位，不能确认引脚归属、实际电压或摄像头是否工作。
+内核使用 [PianoCamera 采样代码](piano/PianoCamera/CameraSurvey.h)，关闭全部可选寄存器窗口。完整读取后，可选的 `GpioOutputHigh` 字典分别列出 `rear-reset`、`rear-avdd-en`、`front-reset` 和 `front-avdd-en`。为真表示引脚处于 GPIO 模式，已启用输出且锁存为高电平。两路复位均为低电平有效。仅凭配置无法确认引脚归属、实际电压或相机是否工作。任一读取失败时不发布该字典。
 
 服务读取 GCC 的 16 个时钟寄存器和上述 10 个 TLMM 引脚各自的配置、输入输出寄存器。它不改变供电、时钟或复位，不发起传感器总线传输，也不创建 DMA 缓冲区或取景接口。
 
