@@ -367,10 +367,6 @@ struct rb_tree {
 
 #define rb_node_data(type, node, field) container_of(node, type, field)
 
-static inline void rb_tree_init(struct rb_tree *T) {
-   T->root = nullptr;
-   T->nodes = nullptr;
-}
 static inline struct rb_node *rb_tree_first(struct rb_tree *T) {
    if (!T->nodes || T->nodes->empty())
       return nullptr;
