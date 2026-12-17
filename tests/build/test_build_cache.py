@@ -1004,14 +1004,15 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         manifest = repo / 'boards/piano/kc-modules.txt'
         groups = build['driver_versions']()
         self.assertIn('keyboard', groups)
-        self.assertNotIn('video', groups)
-        self.assertIsNone(desktop['video_firmware']())
         original = manifest.read_text()
-        for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera'), ('dp', 'Sm8750Dp')]:
+        for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera'),
+                             ('dp', 'Sm8750Dp'), ('video', 'Sm8750Video')]:
             with self.subTest(module=module):
                 self.assertIn(name, groups)
                 manifest.write_text(original.replace(f'\n{module}\n', '\n'))
                 self.assertEqual(set(groups) - {name}, set(build['driver_versions']()))
+                if name == 'video':
+                    self.assertIsNone(desktop['video_firmware']())
                 manifest.write_text(manifest.read_text() + f'\n{module} # development only\n')
                 self.assertEqual(groups, build['driver_versions']())
         manifest.unlink()
@@ -1031,9 +1032,6 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         member = build['load_board']()['video']['firmware_path']
         local = inputs / 'piano-firmware' / member
         vendor = repo / 'firmware/vendor/piano' / member
-        self.assertIsNone(stage(inputs))
-        manifest = repo / 'boards/piano/kc-modules.txt'
-        manifest.write_text(manifest.read_text() + '\nSm8750Video\n')
         pins = repo / 'pins/vendor-firmware.lock.toml'
         blob = b'video test fixture'
         record = (f'[[file]]\npath = "{member}"\nsize = {len(blob)}\n'
@@ -1053,6 +1051,15 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'video firmware'):
             stage(inputs)
         vendor.write_bytes(blob)
+        self.assertEqual(stage(inputs), (vendor, 'Library/Firmware/' + member))
+        # A disabled group consumes neither firmware location, even with
+        # both populated. Reselecting must restore vendor precedence.
+        manifest = repo / 'boards/piano/kc-modules.txt'
+        original = manifest.read_text()
+        manifest.write_text(original.replace('\nSm8750Video\n', '\n'))
+        self.assertIsNone(stage(inputs))
+        self.assertIsNone(stage())
+        manifest.write_text(original)
         self.assertEqual(stage(inputs), (vendor, 'Library/Firmware/' + member))
         version = build['video_version']()
         pins.write_text(record.replace(f'size = {len(blob)}', 'size = 1'))

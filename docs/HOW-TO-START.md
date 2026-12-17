@@ -42,6 +42,7 @@
    - 触控：`novatek_nt36532_piano_fw_boe.bin`、`novatek_nt36532_piano_fw_csot.bin`
    - 键盘盖：`MCU_Upgrade.bin`
    - 音频功放：`fs19xx.fsm`
+   - 视频固件位于 `Sm8750Video/vpu35_4v.mbn`
    - GPU 固件位于 `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
    - 无线：`WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
 3. **本机内存图与维护内核**：

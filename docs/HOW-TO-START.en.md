@@ -42,6 +42,7 @@ Stage external inputs outside the repository (for example `~/piano-macos/inputs/
    - Touch: `novatek_nt36532_piano_fw_boe.bin`, `novatek_nt36532_piano_fw_csot.bin`
    - Keyboard cover: `MCU_Upgrade.bin`
    - Audio amplifiers: `fs19xx.fsm`
+   - Iris video firmware in `Sm8750Video/vpu35_4v.mbn`
    - GPU firmware in `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
    - Wireless: `WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
 3. **Memory map & maintenance kernel**:

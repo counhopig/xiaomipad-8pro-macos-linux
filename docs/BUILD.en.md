@@ -63,7 +63,7 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 The default board is `piano`. Follow [How to Start](HOW-TO-START.en.md) to stage device firmware in `piano-firmware/` under `--inputs` and collect the tablet memory map.
 
-The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera` and `Sm8750Torch`. Both decline to probe by default. `Sm8750Dp` only listens for USB-C notifications. The manifest omits the Iris VPU driver, so the build requires no `Sm8750Video/vpu35_4v.mbn`.
+The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera` and `Sm8750Torch`. Both decline to probe by default. `Sm8750Dp` only listens for USB-C notifications. The collection also includes the Iris driver, disabled by default. For a desktop build, supply the local `piano-firmware/Sm8750Video/vpu35_4v.mbn` under the inputs directory. The build checks its length and digest against `pins/vendor-firmware.lock.toml`.
 
 Put the local files in the directory passed to `--inputs`. The build downloads the remaining fixed dependencies as needed. Versions, URLs, names and SHA-256 values are in `pins/kernel-build.lock.toml`, `pins/apple.lock.toml` and `pins/firmware.lock.toml`.
 
