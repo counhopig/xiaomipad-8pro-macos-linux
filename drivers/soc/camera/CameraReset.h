@@ -2,7 +2,7 @@
 // Hardware reference: Linux pinctrl-spmi-gpio.c at 658c139dd9f3f51acd019545febb65f7a7956be2.
 #pragma once
 #include <stdint.h>
-namespace erhaicamera {
+namespace pianocamera {
 // LV/MV GPIO: normal digital output, VIN1, no pull, medium CMOS drive.
 // Read back every byte; the caller supplies the one board-selected APID.
 template<class Read, class Write>

@@ -14,7 +14,7 @@ import tomllib
 def render_boot_board_header(board_cfg):
     """C constants for the menu drivers from boards/piano/board.toml; a missing optional key disables its feature."""
     chosen = board_cfg["adt"]["chosen"]
-    spmi = (chosen.get("torch") or chosen["erhai-torch"])["u64"]
+    spmi = (chosen.get("torch") or chosen["piano-torch"])["u64"]
     inp = board_cfg["input"]
     boot = board_cfg.get("boot", {})
     stage0 = boot.get("stage0", {})
@@ -24,25 +24,25 @@ def render_boot_board_header(board_cfg):
     sdam_stage_offset = stage0.get("sdam_stage_offset", 0)
     reason = boot.get("menu", {})
     values = [
-        ("ERHAI_SPMI_CORE", spmi["spmi-core"], "UL"),
-        ("ERHAI_SPMI_CONFIG", spmi["spmi-config"], "UL"),
-        ("ERHAI_SPMI_OBSERVER", spmi["spmi-observer"], "UL"),
-        ("ERHAI_SPMI_CHANNELS", spmi["spmi-channels"], "UL"),
-        ("ERHAI_INPUT_PON_PPID", inp["pon_ppid"], "U"),
-        ("ERHAI_INPUT_PON_POWER_BIT", inp["pon_power_bit"], "U"),
-        ("ERHAI_INPUT_PON_VOL_UP_BIT", inp["pon_vol_up_bit"], "U"),
-        ("ERHAI_INPUT_PON_VOL_DOWN_BIT", inp["pon_vol_down_bit"], "U"),
-        ("ERHAI_INPUT_GPIO_PPID", inp["gpio_ppid"], "U"),
-        ("ERHAI_INPUT_GPIO_VOL_DOWN_BIT", inp["gpio_vol_down_bit"], "U"),
-        ("ERHAI_INPUT_GPIO_VOL_UP_BIT", inp["gpio_vol_up_bit"], "U"),
-        ("ERHAI_MAILBOX_BASE", mailbox, "UL"),
-        ("ERHAI_SDAM_PPID", sdam_ppid, "U"),
-        ("ERHAI_SDAM_OFFSET", sdam_offset, "U"),
-        ("ERHAI_SDAM_STAGE_OFFSET", sdam_stage_offset, "U"),
-        ("ERHAI_REBOOT_REASON_PPID", reason.get("reboot_reason_ppid", 0), "U"),
-        ("ERHAI_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
-        ("ERHAI_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),
-        ("ERHAI_REBOOT_MODE_BOOTLOADER", reason.get("reboot_mode_bootloader", 0), "U"),
+        ("PIANO_SPMI_CORE", spmi["spmi-core"], "UL"),
+        ("PIANO_SPMI_CONFIG", spmi["spmi-config"], "UL"),
+        ("PIANO_SPMI_OBSERVER", spmi["spmi-observer"], "UL"),
+        ("PIANO_SPMI_CHANNELS", spmi["spmi-channels"], "UL"),
+        ("PIANO_INPUT_PON_PPID", inp["pon_ppid"], "U"),
+        ("PIANO_INPUT_PON_POWER_BIT", inp["pon_power_bit"], "U"),
+        ("PIANO_INPUT_PON_VOL_UP_BIT", inp["pon_vol_up_bit"], "U"),
+        ("PIANO_INPUT_PON_VOL_DOWN_BIT", inp["pon_vol_down_bit"], "U"),
+        ("PIANO_INPUT_GPIO_PPID", inp["gpio_ppid"], "U"),
+        ("PIANO_INPUT_GPIO_VOL_DOWN_BIT", inp["gpio_vol_down_bit"], "U"),
+        ("PIANO_INPUT_GPIO_VOL_UP_BIT", inp["gpio_vol_up_bit"], "U"),
+        ("PIANO_MAILBOX_BASE", mailbox, "UL"),
+        ("PIANO_SDAM_PPID", sdam_ppid, "U"),
+        ("PIANO_SDAM_OFFSET", sdam_offset, "U"),
+        ("PIANO_SDAM_STAGE_OFFSET", sdam_stage_offset, "U"),
+        ("PIANO_REBOOT_REASON_PPID", reason.get("reboot_reason_ppid", 0), "U"),
+        ("PIANO_REBOOT_REASON_OFFSET", reason.get("reboot_reason_offset", 0), "U"),
+        ("PIANO_REBOOT_REASON_SHIFT", reason.get("reboot_reason_shift", 0), "U"),
+        ("PIANO_REBOOT_MODE_BOOTLOADER", reason.get("reboot_mode_bootloader", 0), "U"),
     ]
     return "/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n#pragma once\n" + "".join(
         f"#define {name:<30} {value:#x}{suffix}\n" for name, value, suffix in values)
@@ -134,8 +134,8 @@ def main():
     bm_dir = board / "BootManager"
     bm_dir.mkdir()
     board_header = render_boot_board_header(board_cfg)
-    (bm_dir / "ErhaiBootBoard.h").write_text(board_header)
-    for name in ("ButtonsLogic.h", "ErhaiBootTerminal.h", "ErhaiButtonsDxe.c", "ErhaiButtonsDxe.inf", "ErhaiSdam.h",
+    (bm_dir / "PianoBootBoard.h").write_text(board_header)
+    for name in ("ButtonsLogic.h", "PianoBootTerminal.h", "PianoButtonsDxe.c", "PianoButtonsDxe.inf", "PianoSdam.h",
                  "UniXNULaunchDxe.c", "UniXNULaunchDxe.inf"):
         shutil.copyfile(bm_src / name, bm_dir / name)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", bm_dir / "Checkpoint.h")
@@ -151,14 +151,14 @@ def main():
     unixnu_lib = firmware / "package/UniXNUPkg/Library/UniXNULib"
     if not unixnu_lib.is_dir():
         raise ValueError("Expected staged package/UniXNUPkg/Library/UniXNULib (pass --unixnu to fw-prepare-diagnostic.py)")
-    (unixnu_lib / "ErhaiBootBoard.h").write_text(board_header)
+    (unixnu_lib / "PianoBootBoard.h").write_text(board_header)
     shutil.copyfile(repo / "boot/stage0/handoff.h", unixnu_lib / "stage0_handoff.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
-    shutil.copyfile(bm_src / "ErhaiSdam.h", unixnu_lib / "ErhaiSdam.h")
-    shutil.copyfile(bm_src / "ErhaiBootTerminal.h", unixnu_lib / "ErhaiBootTerminal.h")
+    shutil.copyfile(bm_src / "PianoSdam.h", unixnu_lib / "PianoSdam.h")
+    shutil.copyfile(bm_src / "PianoBootTerminal.h", unixnu_lib / "PianoBootTerminal.h")
     shutil.copyfile(bm_src / "LinuxFdtTransplant.h", unixnu_lib / "LinuxFdtTransplant.h")
-    shutil.copyfile(bm_src / "ErhaiBootBridge.c", unixnu_lib / "ErhaiBootBridge.c")
+    shutil.copyfile(bm_src / "PianoBootBridge.c", unixnu_lib / "PianoBootBridge.c")
     shutil.copyfile(bm_src / "PickerLogic.h", unixnu_lib / "PickerLogic.h")
     shutil.copyfile(bm_src / "UiPicker.c", unixnu_lib / "UiPicker.c")
     shutil.copyfile(bm_src / "generated/PickerAssets.h", unixnu_lib / "PickerAssets.h")
@@ -195,7 +195,7 @@ def main():
         "MdeModulePkg/Universal/DevicePathDxe/DevicePathDxe.inf",
         "SiliciumPkg/Drivers/SimpleFbDxe/SimpleFbDxe.inf",
         "MdeModulePkg/Universal/Console/ConSplitterDxe/ConSplitterDxe.inf",
-        f"{pkg}/BootManager/ErhaiButtonsDxe.inf",
+        f"{pkg}/BootManager/PianoButtonsDxe.inf",
         f"{pkg}/BootManager/UniXNULaunchDxe.inf",
     ]
     # The application links the Darwin loader as a NULL library. A RAM boot firmware carries it in its volume; the
@@ -240,7 +240,7 @@ def main():
     mapped, eligible = mem["fd_map"](layout, memory.read_text(), dts[0])
     memory.write_text(mapped)
     check_mailbox_mapping(mapped, board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
-    (driver / "ErhaiMemory.h").write_text(mem["c_header"](layout, eligible))
+    (driver / "PianoMemory.h").write_text(mem["c_header"](layout, eligible))
 
     sec = firmware / "Silicon/Qualcomm/PakalaPkg/Library/PlatformSecLib/PlatformSec.c"
     sec.write_text(

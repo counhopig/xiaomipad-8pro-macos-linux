@@ -57,11 +57,11 @@ def main() -> None:
     here = Path(__file__).resolve().parent
     work = Path('/build/pen-charger')
     board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
-    write_board_header(board_toml, work / 'ErhaiPenChargerBoard.h')
+    write_board_header(board_toml, work / 'PianoPenChargerBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
-    drivers['compile_driver']('ErhaiPenCharger', [here / 'ErhaiPenCharger.cpp'],
+    drivers['compile_driver']('PianoPenCharger', [here / 'PianoPenCharger.cpp'],
                               [here, work, repo / 'drivers/common/tlmm'],
-                              descriptor=here / 'ErhaiPenCharger.json')
+                              descriptor=here / 'PianoPenCharger.json')
 
 
 if __name__ == '__main__':

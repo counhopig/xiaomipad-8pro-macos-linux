@@ -6,14 +6,14 @@
 #include "Adreno830Status.h"
 #include "NativeAdrenoRing.h"
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-#include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
-extern "C" ErhaiTraceRing erhai_trace_gpu;
+#include "FrameTrace.h"   /* piano: the frame timeline ring (Sm8750Gpu.cpp), off by default */
+extern "C" PianoTraceRing piano_trace_gpu;
 #endif
 
 namespace {
 A830Fence *gInstance;
 uint64_t gIrqCompletedWaits;
-/* Linux erhai-v1.0.2 drivers/gpu/drm/msm/msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94,
+/* Linux piano-v1.0.2 drivers/gpu/drm/msm/msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94,
  * a6xx_gpu.c:2962 / a8xx_gpu.c:1336 (a8xx_progress): DRM_MSM_HANGCHECK_DEFAULT_PERIOD = 500 ms, halved to
  * 250 ms when CP progress is probed, with at most DRM_MSM_HANGCHECK_PROGRESS_RETRIES = 3 extra expirations. */
 constexpr uint32_t kWatchdogPeriodMs=250,kHangMs=500,kHangProgressRetries=3;
@@ -50,7 +50,7 @@ template<typename T> void atomicMax(T *word,T value)
 void (*a830FencePassHook)(A830Fence *);
 #endif
 
-extern "C" uint64_t erhai_gpu_fence_irq_wakes(void)
+extern "C" uint64_t piano_gpu_fence_irq_wakes(void)
 {
     return __atomic_load_n(&gIrqCompletedWaits,__ATOMIC_RELAXED);
 }
@@ -432,7 +432,7 @@ void A830Fence::queuePass(uint64_t now)
     const uint32_t count=NativeAdrenoFenceDistance(seen,done);
     adreno830_status_add64(&adreno830_status.retired,count);
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuRetire,done,seen,polled?1u:0u);
+    pianoTrace(&piano_trace_gpu,kPianoTraceGpuRetire,done,seen,polled?1u:0u);
 #endif
     /* Only the newest A830FenceQueueStamps seqnos can still have their stamp. */
     uint32_t first=NativeAdrenoNextFence(seen),missed=0;

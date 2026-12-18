@@ -46,7 +46,7 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index 249a9e0..614cd8d 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1109,6 +1109,9 @@ erhai_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1109,6 +1109,9 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  #define SDAM_PPID       0x071u
  #define SDAM_REASON     0x48u
  
@@ -80,7 +80,7 @@ index 249a9e0..614cd8d 100644
  	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
  	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
  }
-@@ -1606,9 +1613,9 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, erhai_boot_guard_init);
+@@ -1606,9 +1613,9 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_boot_guard_init);
   * through EE 0's observer channel like 0057's reads, plus an offset: sm8750-rtc-offset=N when given (UTC - count, measured
   * once against a reference clock), else the 4-byte LE cell at 0x72 of the SID 0 SDAM (PPID 0x071), where Linux's
   * rtc-pm8xxx keeps it in Ubuntu's DT (nvmem cell "offset"; the driver read as the specification only). A stopped counter,

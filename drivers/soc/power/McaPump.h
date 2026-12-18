@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// SC8541 2:1 charge pump (0x6a on i2c5 GPIO 52/53) controller for ErhaiPower on piano.
+// SC8541 2:1 charge pump (0x6a on i2c5 GPIO 52/53) controller for PianoPower on piano.
 // Wraps ChargePumpSession.c (piano_cp_decide) and enforces the full SC8541 hardware
 // allowlist, read-back verification, watchdog kick, thermal/OCP guards, and safe
 // pump-off-before-voltage-drop teardown. Opt-in via boot-arg piano-power-cp=1.
@@ -16,16 +16,16 @@
 #include <string.h>
 
 #if __has_include("mipps_keys_local.h")
-#define ERHAI_HAS_LOCAL_MIPPS_KEYS 1
+#define PIANO_HAS_LOCAL_MIPPS_KEYS 1
 #include "mipps_keys_local.h"
 #else
-#define ERHAI_HAS_LOCAL_MIPPS_KEYS 0
+#define PIANO_HAS_LOCAL_MIPPS_KEYS 0
 #endif
 
-extern "C" void erhai_power_i2c5_lock(void);
-extern "C" void erhai_power_i2c5_unlock(void);
+extern "C" void piano_power_i2c5_lock(void);
+extern "C" void piano_power_i2c5_unlock(void);
 
-namespace erhaipower {
+namespace pianopower {
 
 inline bool cpBootEnabled(const char *args) {
     constexpr char key[] = "piano-power-cp=1";
@@ -423,10 +423,10 @@ class McaPump {
 
     template<class Fn>
     void withI2c5(Fn fn) {
-        const unsigned pins[2] = {ERHAI_POWER_GAUGE_A_SDA, ERHAI_POWER_GAUGE_A_SCL};
+        const unsigned pins[2] = {PIANO_POWER_GAUGE_A_SDA, PIANO_POWER_GAUGE_A_SCL};
         sm8750tlmm::I2cBus bus;
-        erhai_power_i2c5_lock();
-        if (bus.map(ERHAI_POWER_TLMM, pins)) {
+        piano_power_i2c5_lock();
+        if (bus.map(PIANO_POWER_TLMM, pins)) {
             sm8750i2c::I2cTiming timing = sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs);
             nanoseconds_to_absolutetime(100000ULL, &timing.busFree);
             nanoseconds_to_absolutetime(50000000ULL, &timing.stretch);
@@ -434,7 +434,7 @@ class McaPump {
             fn(bus);
             bus.close();
         }
-        erhai_power_i2c5_unlock();
+        piano_power_i2c5_unlock();
     }
 
     static bool bestApdo(const Sm8750ChargeContract &c, const uint32_t (*unmapped)[3],
@@ -480,7 +480,7 @@ public:
         drv_ = {};
         memset(&mippsKeys_, 0, sizeof(mippsKeys_));
         memset(&mipps_, 0, sizeof(mipps_));
-#if ERHAI_HAS_LOCAL_MIPPS_KEYS
+#if PIANO_HAS_LOCAL_MIPPS_KEYS
         const unsigned count = unsigned(sizeof(piano_mipps_keys) / sizeof(piano_mipps_keys[0]));
         mippsKeys_.count = count < PIANO_MIPPS_KEYS_MAX ? count : PIANO_MIPPS_KEYS_MAX;
         for (unsigned i = 0; i < mippsKeys_.count; ++i) {
@@ -1015,4 +1015,4 @@ public:
     }
 };
 
-} // namespace erhaipower
+} // namespace pianopower

@@ -3,7 +3,7 @@
 # Shared Data directories (/usr/local/bin, /Applications, ...) hold only links to the project image, which a new boot bundle
 # replaces as a whole; keep them to the image's list (OLD<tab>NEW, paths without the leading slash).
 set -u
-list=${1:-/opt/erhai/share/relocated}
+list=${1:-/opt/piano/share/relocated}
 root=${2:-}
 tab=$(printf '\t')
 while IFS="$tab" read -r old new; do
@@ -18,6 +18,11 @@ for entry in "$root"/usr/local/bin/* "$root"/Applications/*; do
     [ -L "$entry" ] || continue
     target=$(/usr/bin/readlink "$entry")
     case $target in
-    /opt/erhai/*) [ -e "$root$target" ] || { /bin/rm -f "$entry"; printf 'project-links: removed %s\n' "$entry"; } ;;
+    /opt/*/*) [ -e "$root$target" ] || { /bin/rm -f "$entry"; printf 'project-links: removed %s\n' "$entry"; } ;;
     esac
 done
+if [ -z "$root" ] && [ -f /private/etc/rc.server ] && ! /usr/bin/grep -q '/opt/piano/libexec/piano-state.sh' /private/etc/rc.server 2>/dev/null; then
+    printf '#!/bin/sh\nset -eu\nexec /bin/sh /opt/piano/libexec/piano-state.sh --watch </dev/null >/dev/console 2>&1\n' > /private/etc/rc.server &&
+        /bin/chmod 0755 /private/etc/rc.server &&
+        printf 'project-links: migrated /private/etc/rc.server\n'
+fi

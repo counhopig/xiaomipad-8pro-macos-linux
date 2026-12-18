@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Read-only access to piano's PMICs through the SPMI PMIC arbiter v7 of SM8750 (DT spmi@c400000, qcom,ee = 0), for EE 0 (the
-// application processor). The same windows and reads as package/ErhaiButtons/SpmiObserver.h, plus reads of up to 8 bytes and the
+// application processor). The same windows and reads as package/PianoButtons/SpmiObserver.h, plus reads of up to 8 bytes and the
 // owner of an APID:
 //   core  0x0C400000: version at +0, peripheral count at +4 (bits 10:0), the APID map at +0x2000 (4 bytes an APID, PPID in 19:8);
 //   cnfg  0x0C42D000: the owner table, 4 bytes an APID, owner EE in bits 2:0;

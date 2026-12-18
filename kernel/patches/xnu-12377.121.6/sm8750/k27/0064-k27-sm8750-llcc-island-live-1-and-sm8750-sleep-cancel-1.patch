@@ -19,7 +19,7 @@ Two follow-ups of 0061/0062 (UniXNU-piano docs/power.md §3.6, §7), each off un
   its kOff or its PreSleep platform action. The window opens at willNotifyPowerChildren (the sleep state), is opened again
   (keeping what was asked) when IOCPUSleepKernel starts, and shuts at the freeze. Cancelled, the suspend returns before the
   park, or abandons the park the way a CPU that does not park does: nothing is suspended, PostResume runs, a normal full wake
-  with the reason "erhai_board.cancelled". The first caller's name and reason are logged and kept; refusals (argument off, no sleep in
+  with the reason "piano_board.cancelled". The first caller's name and reason are logged and kept; refusals (argument off, no sleep in
   progress, too late) are logged (the first 16, then every 64th) and the sleep goes on as before.
   sm8750-sleep-cancel-test=N: the kernel's own test caller asks, through IOPMrootDomain's function, at PreSleep of suspend N.
 - The decisions are osfmk/arm64/sm8750_s2idle_policy.h = UniXNU-piano tooling/k27/sm8750-pm/sm8750_s2idle_policy.h (host-tested).
@@ -333,7 +333,7 @@ index ae30804..daed751 100644
 + * sm8750_s2idle_cancel(who, why), or IOPMrootDomain's callPlatformFunction("sm8750-sleep-cancel", who, why) without linking this
 + * kernel, during its kOff (setPowerState) or its PreSleep platform action. The suspend then does not happen: it returns before
 + * the park (or abandons the park, as for a CPU that does not park), the platform wake actions run, every driver is taken up
-+ * again and the wake reason is "erhai_board.cancelled". The window (sm8750_s2idle_policy.h) opens when the root domain starts taking
++ * again and the wake reason is "piano_board.cancelled". The window (sm8750_s2idle_policy.h) opens when the root domain starts taking
 + * the drivers down and shuts at the freeze; outside it, or without the argument, the request is refused, logged, and the sleep
 + * goes on as before. sm8750-sleep-cancel-test=N: the kernel itself asks, as a driver would, at PreSleep of suspend N.
 + */
@@ -636,7 +636,7 @@ index 0126f85..bc05d9d 100644
 @@ -71,5 +84,6 @@ __END_DECLS
  #define SM8750_WAKE_TIMER        6   /* sm8750-sleep-max */
  #define SM8750_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
- #define SM8750_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by ErhaiKeyboard) */
+ #define SM8750_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */
 +#define SM8750_WAKE_CANCELLED    9   /* k27 0064: a driver cancelled it (sm8750-sleep-cancel=1): nothing was suspended */
  
  #endif /* _ARM64_SM8750_PM_H_ */

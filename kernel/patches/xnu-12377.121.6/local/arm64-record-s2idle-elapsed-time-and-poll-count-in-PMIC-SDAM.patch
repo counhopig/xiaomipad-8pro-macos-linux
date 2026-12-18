@@ -4,7 +4,7 @@ Date: Mon, 7 Dec 2026 00:51:26 +0800
 Subject: [PATCH] arm64: record s2idle elapsed time and poll count in PMIC
  SDAM2
 
-Use the serialized sm8750_sdam_read8 and sm8750_sdam_write8 helpers exported by machine_routines.c so IRQ-masked s2idle can write 8-byte little-endian (elapsed_s, poll_count) forensics to PMK8550 SDAM2 at SM8750_SLEEP_SDAM_OFFSET (default 0x68 from boards/erhai/board.toml) on entry, every 10 s Gunyah WDT feed, and exit. Align the s2idle watchdog ping cadence from 5 s to 10 s to match GH_WDT_SET_TIME(30000, 32000) and sm8750_wdt_tick.
+Use the serialized sm8750_sdam_read8 and sm8750_sdam_write8 helpers exported by machine_routines.c so IRQ-masked s2idle can write 8-byte little-endian (elapsed_s, poll_count) forensics to PMK8550 SDAM2 at SM8750_SLEEP_SDAM_OFFSET (default 0x68 from boards/piano/board.toml) on entry, every 10 s Gunyah WDT feed, and exit. Align the s2idle watchdog ping cadence from 5 s to 10 s to match GH_WDT_SET_TIME(30000, 32000) and sm8750_wdt_tick.
 
 diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index 846f869..16d27f0 100644
@@ -14,7 +14,7 @@ index 846f869..16d27f0 100644
  #include <arm64/sm8750_rpmh.h>
  #include <arm64/sm8750_pdc.h>
  
-+/* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/erhai/board.toml. */
++/* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/piano/board.toml. */
 +#define SM8750_SDAM2_PPID 0x071u
 +#ifndef SM8750_SLEEP_SDAM_OFFSET
 +#define SM8750_SLEEP_SDAM_OFFSET 0x68u
@@ -141,7 +141,7 @@ index 846f869..16d27f0 100644
 +	return reason;
  }
  
- /* After a power key wake: until the key is up (at most 3 s), so that ErhaiButtons sees no press and macOS no sleep request. */
+ /* After a power key wake: until the key is up (at most 3 s), so that PianoButtons sees no press and macOS no sleep request. */
 @@ -2731,10 +2786,11 @@ sm8750_sleep_format(char *buf, size_t len)
  	}
  	if (n < len) {
@@ -161,9 +161,9 @@ index 66c6c8a..624c067 100644
 --- a/osfmk/arm64/sm8750_pm.h
 +++ b/osfmk/arm64/sm8750_pm.h
 @@ -83,6 +83,9 @@ int sm8750_restart_started(void);
- /* k27 0069: erhai-psci-halt, PE_halt_restart through PSCI; machdep.erhai_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
- int erhai_psci_halt_get(void);
- int erhai_psci_halt_set(int on);
+ /* k27 0069: piano-psci-halt, PE_halt_restart through PSCI; machdep.piano_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
+ int piano_psci_halt_get(void);
+ int piano_psci_halt_set(int on);
 +/* Serialized SPMI EE0 PMIC SDAM read/write helpers (defined in machine_routines.c). */
 +int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
 +int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);

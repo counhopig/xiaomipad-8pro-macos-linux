@@ -65,9 +65,9 @@
 #include "SmmuStream.h"
 #include <Sm8750SmmuLock.h>
 #include "HidInput.h"
-#include "UsbHidDescriptors.h"   // package/ErhaiKeyboard: the keyboard (+ consumer) and pointer report descriptors, shared
+#include "UsbHidDescriptors.h"   // package/PianoKeyboard: the keyboard (+ consumer) and pointer report descriptors, shared
 #include "UsbNet.h"           // the network function's macOS side (Sm8750UsbNet.cpp)
-#include "ErhaiBacklightClient.h"   // package/ErhaiBacklight: brightness keys to the backlight (erhai-backlight-keys=1)
+#include "PianoBacklightClient.h"   // package/PianoBacklight: brightness keys to the backlight (piano-backlight-keys=1)
 #include "UsbIdle.h"          // the USB thread's wait tiers
 #include "UsbSleep.h"         // a system sleep's steps and the QSCRATCH guard
 #include "UsbDomain.h"
@@ -75,10 +75,10 @@
 #include "UsbHandoff.h"       // the controller hand-off to Sm8750UsbHost (sm8750-usb-handoff=1)
 #include "UsbCold.h"          // the cold start (sm8750-usb-cold)
 #include "LogCursor.h"        // the console's reader of the kernel log ring
-#include "BtRpmh.h"           // package/Sm8750Bluetooth: one VRM transaction on apps DRV-2 (and ErhaiKeyboard's CmdDb.h lookup)
+#include "BtRpmh.h"           // package/Sm8750Bluetooth: one VRM transaction on apps DRV-2 (and PianoKeyboard's CmdDb.h lookup)
 #include "ChargerPmic.h"      // package/Sm8750Power: the PMIC's Type-C block, found read only (only where no other kext reads it)
 #include "Sm8750Irq.h"
-#include "../../power/UsbcWake.h"   // ErhaiPower's USB-C presence word
+#include "../../power/UsbcWake.h"   // PianoPower's USB-C presence word
 #include <Sm8750PowerContract.h>
 #include <Sm8750Spmi.h>   // the SPMI lock and the transactions every kext shares
 
@@ -91,7 +91,7 @@ volatile int32_t sm8750_dwc3_stage = 0;
 volatile int32_t sm8750_dwc3_cold = 0;
 // Sm8750Gpu's lock words (Sm8750GpuPower.c: the GCC branch/PLL vote words; Sm8750Rpmh.h: apps DRV-2's TCSs): Sm8750Gpu links before
 // Sm8750Dwc3 (configs/k27-native-kexts.txt) and is a library of Sm8750Dwc3.json, so the KC resolves both to A830's single copy, as for
-// ErhaiTouch, ErhaiKeyboard, Sm8750Wifi and Sm8750Bluetooth. The protocol is A830's: 0 free, else the holder's tag, compare-exchange.
+// PianoTouch, PianoKeyboard, Sm8750Wifi and Sm8750Bluetooth. The protocol is A830's: 0 free, else the holder's tag, compare-exchange.
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // sys/conf.h's KERNEL_PRIVATE declaration (bsd_stubs.c, exported by the kernel): /dev/sm8750usb's cdevsw marked kqueue-capable.
@@ -211,7 +211,7 @@ void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  erhai_log::vlogf("Sm8750Dwc3: ", fmt, ap);
+  piano_log::vlogf("Sm8750Dwc3: ", fmt, ap);
   va_end(ap);
 }
 
@@ -337,7 +337,7 @@ bool ringAlloc(Ring &r, uint32_t size)
 // milliseconds, longer than the host allows for parts of a control transfer (SET_ADDRESS: 50 ms).
 void noteLater(const char *line)
 {
-  if (!gNotes.buf) { erhai_log::logLine("Sm8750Dwc3: ", line); return; }
+  if (!gNotes.buf) { piano_log::logLine("Sm8750Dwc3: ", line); return; }
   const uint32_t n = uint32_t(strlen(line));
   IOLockLock(gLock);
   if (gNotes.space() > n) {
@@ -362,7 +362,7 @@ void noteThread(void *, wait_result_t)
       if (n + 1 < sizeof line) line[n++] = char(c);
     IOLockUnlock(gLock);
     line[n] = 0;
-    erhai_log::logLine("Sm8750Dwc3: ", line);
+    piano_log::logLine("Sm8750Dwc3: ", line);
   }
 }
 
@@ -600,8 +600,8 @@ void peek(uint64_t pa, uint64_t count)
 }
 
 // ABL boots the installed OS after a reset unless the PMIC restart reason says otherwise: byte 0x48 of the SID 0 SDAM
-// (PPID 0x071), bits 1-7 (2 = bootloader), bit 0 kept. The same SPMI arbiter v7 access as k27 0057's erhai-reset-to, here
-// for one reset on request, so an installed system (no erhai-reset-to) can be sent to ABL fastboot from the Mac.
+// (PPID 0x071), bits 1-7 (2 = bootloader), bit 0 kept. The same SPMI arbiter v7 access as k27 0057's piano-reset-to, here
+// for one reset on request, so an installed system (no piano-reset-to) can be sent to ABL fastboot from the Mac.
 int setRestartReason(uint8_t reason)
 {
   constexpr uint64_t kCore = 0x0C400000, kCnfg = 0x0C42D000, kObsv = 0x0C440000, kChnl = 0x0C500000;
@@ -666,7 +666,7 @@ void execute(const char *line)
             "  poke PA V      write V at PA (needs sm8750-usb-poke=1)\n"
             "  args           kernel boot arguments\n"
             "  uptime         time since boot\n"
-            "  reset          restart through PSCI (with erhai-reset-to, back to ABL fastboot)\n"
+            "  reset          restart through PSCI (with piano-reset-to, back to ABL fastboot)\n"
             "  reset fastboot restart into ABL fastboot (sets the PMIC restart reason first)\n"
             "  panic          panic on purpose\n");
   } else if (word(s, "log")) {
@@ -1006,13 +1006,13 @@ struct KernelHal {
       }
     }
   }
-  // ErhaiPower's word (UsbcPresence), on IOResources once its worker runs: until then, and without it, nothing is known.
+  // PianoPower's word (UsbcPresence), on IOResources once its worker runs: until then, and without it, nothing is known.
   bool usbcEmpty(uint32_t *detaches)
   {
     uint32_t w;
-    erhaipower::UsbcPresence::read(&w);
-    *detaches = erhaipower::UsbcPresence::detaches(w);
-    return erhaipower::UsbcPresence::empty(w);
+    pianopower::UsbcPresence::read(&w);
+    *detaches = pianopower::UsbcPresence::detaches(w);
+    return pianopower::UsbcPresence::empty(w);
   }
   // Awake only: in a sleep's kept state the change waits for the wake's takeover to have set the override.
   bool sessionOverride(bool on)
@@ -1444,8 +1444,8 @@ bool dmaAlloc()
 
 // ------------------------------------------------------------------------------------ the cold start's kernel side (UsbCold.h)
 // The lock words are Sm8750Gpu's (above); this kext's tag in both is "DWC3". The GCC vote lock: 10 us steps, at most 50 ms, a holder
-// that keeps it longer does not stop the vote (the bit is only ever set; ErhaiTouch's and Sm8750Wifi's rule). The DRV-2 lock: 10 us
-// steps, at most 2 s, then nothing is sent (ErhaiKeyboard's and Sm8750Bluetooth's rule).
+// that keeps it longer does not stop the vote (the bit is only ever set; PianoTouch's and Sm8750Wifi's rule). The DRV-2 lock: 10 us
+// steps, at most 2 s, then nothing is sent (PianoKeyboard's and Sm8750Bluetooth's rule).
 constexpr uint32_t kLockTag = 0x44574333;   // "DWC3"
 bool lockTake(volatile uint32_t *word, uint32_t steps, uint32_t *waits)
 {
@@ -1506,7 +1506,7 @@ bool coldCmdDb()
   return gCmdDbOk;
 }
 
-// One rail: enable = mode 7 (high power), the set point, enable 1 (ErhaiKeyboard's order); else enable 0 only (the test hook).
+// One rail: enable = mode 7 (high power), the set point, enable 1 (PianoKeyboard's order); else enable 0 only (the test hook).
 struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
 extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 
@@ -1685,7 +1685,7 @@ struct ColdHal {
   {
     va_list ap;
     va_start(ap, fmt);
-    erhai_log::vlogf("Sm8750Dwc3: ", fmt, ap);
+    piano_log::vlogf("Sm8750Dwc3: ", fmt, ap);
     va_end(ap);
   }
 };
@@ -2504,11 +2504,11 @@ void sm8750net::usbKick() { gWake.kick(); }
 
 // ---------------------------------------------------------------------------------------------- HID input (sm8750-usb-hid=1)
 // A keyboard (+ consumer keys) and a relative pointer for macOS, fed by the Mac's commands on port 2 (HidInput.h). The class is the
-// pattern of ErhaiButtons's ErhaiButtonsHID and ErhaiKeyboard's ErhaiKeyboardHID (the IOHIDDevice subclass proven on this kernel
-// collection, vtable checked at link time; UPSTREAM); the report descriptors are ErhaiKeyboard's (HidDescriptors.h: kind 0 the
+// pattern of PianoButtons's PianoButtonsHID and PianoKeyboard's PianoKeyboardHID (the IOHIDDevice subclass proven on this kernel
+// collection, vtable checked at link time; UPSTREAM); the report descriptors are PianoKeyboard's (HidDescriptors.h: kind 0 the
 // keyboard, 1 the pointer), so the reports are the cover's. Own product ID and names; nothing typed is ever logged, only counts.
 namespace {
-constexpr uint32_t kHidProductId = 0x5055;   // 'PU'; vendor 0x1AF4 as ErhaiButtons/ErhaiKeyboard (tooling/k27/kext/Sm8750Dwc3.json)
+constexpr uint32_t kHidProductId = 0x5055;   // 'PU'; vendor 0x1AF4 as PianoButtons/PianoKeyboard (tooling/k27/kext/Sm8750Dwc3.json)
 const char *const kHidProducts[2] = {"Piano USB Keyboard", "Piano USB Pointer"};
 inline const sm8750_hid::DeviceInfo &hidShape(uint8_t kind) { return sm8750_hid::deviceInfo(sm8750_hid::Kind(kind)); }
 }  // namespace
@@ -2599,7 +2599,7 @@ void hidCounts(const char *why)
 void hidThread(void *, wait_result_t)
 {
   LineAssembler lines;
-  erhaibacklight::KeyWatch brightness;
+  pianobacklight::KeyWatch brightness;
   bool keys = false, consumer = false, buttons = false;
   uint64_t last = nowNs(), reported = 0;
   uint32_t reportedCommands = 0;
@@ -2646,11 +2646,11 @@ void hidThread(void *, wait_result_t)
         hidReply("err %s", c.error ? c.error : "?");
         continue;
       }
-      // erhai-backlight-keys=1: the brightness usages and Right Ctrl + 1/2 also step the panel backlight (ErhaiBacklightClient.h);
+      // piano-backlight-keys=1: the brightness usages and Right Ctrl + 1/2 also step the panel backlight (PianoBacklightClient.h);
       // the reports went to macOS as always.
-      if (erhaibacklight::keysEnabled()) {
-        if (c.op == HidOp::release) brightness = erhaibacklight::KeyWatch();
-        erhaibacklight::step(c.op == HidOp::consumer ? brightness.consumer(uint16_t(c.report[1] | c.report[2] << 8))
+      if (pianobacklight::keysEnabled()) {
+        if (c.op == HidOp::release) brightness = pianobacklight::KeyWatch();
+        pianobacklight::step(c.op == HidOp::consumer ? brightness.consumer(uint16_t(c.report[1] | c.report[2] << 8))
                              : c.op == HidOp::keyboard ? brightness.keyboard(c.report) : 0, "the Mac's keyboard (Sm8750Dwc3 HID)");
       }
       ++gHid.commands;
@@ -2682,7 +2682,7 @@ bool hidEventServicePublished(void *, void *, IOService *service, IONotifier *)
   return true;
 }
 
-// Both devices under the Sm8750Dwc3 service, as ErhaiButtons and ErhaiKeyboard attach and start theirs.
+// Both devices under the Sm8750Dwc3 service, as PianoButtons and PianoKeyboard attach and start theirs.
 bool publishHid(IOService *owner)
 {
   for (uint8_t k = 0; k < 2; ++k) {
@@ -2706,7 +2706,7 @@ bool publishHid(IOService *owner)
       return false;
     }
     gHidDevice[k] = hid;
-    note("hid: %s: vendor %#x product %#x, usage %#x/%#x, %u-byte descriptor (ErhaiKeyboard's), registry ID %#llx", kHidProducts[k],
+    note("hid: %s: vendor %#x product %#x, usage %#x/%#x, %u-byte descriptor (PianoKeyboard's), registry ID %#llx", kHidProducts[k],
          sm8750_hid::kVendorId, kHidProductId, hidShape(k).usagePage, hidShape(k).usage, hidShape(k).descriptorBytes,
          hid->getRegistryEntryID());
   }
@@ -2881,7 +2881,7 @@ bool Sm8750Dwc3::start(IOService *provider)
   else gNotes.buf = nullptr;   // notes stay synchronous
   if (kernel_thread_start(monitorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   if (gArgs.shell && kernel_thread_start(shellThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
-  // sm8750-usb-hid=1: the keyboard and the pointer (as ErhaiButtons publishes its device: from start), their command thread, and so the
+  // sm8750-usb-hid=1: the keyboard and the pointer (as PianoButtons publishes its device: from start), their command thread, and so the
   // third port. Without the rings or the thread the device keeps its two ports.
   if (gArgs.hid) {
     stage(7, "HID input: keyboard and pointer (sm8750-usb-hid=1)");

@@ -58,7 +58,7 @@ void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  erhai_log::vlogf("Sm8750Torch: ", fmt, ap);
+  piano_log::vlogf("Sm8750Torch: ", fmt, ap);
   va_end(ap);
 }
 
@@ -265,7 +265,7 @@ IOService *Sm8750Torch::probe(IOService *provider, SInt32 *score)
 bool Sm8750Torch::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  IORegistryEntry *board = IORegistryEntry::fromPath("/chosen/erhai-torch", gIODTPlane);
+  IORegistryEntry *board = IORegistryEntry::fromPath("/chosen/piano-torch", gIODTPlane);
   if (!board) return false;
   auto matches = [&](const char *name, uint64_t expected) {
     auto *data = OSDynamicCast(OSData, board->getProperty(name));

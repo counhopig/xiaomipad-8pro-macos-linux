@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Stream selection and bank register setup follow xuqian-git/UniXNU-erhai
+// Stream selection and bank register setup follow xuqian-git/UniXNU-piano
 // c18858bb442308cd6ed5dcf8539fb82e8ecb8fb1, drivers/NativeUfs/NativeUfs.cpp.
 // Reference: qcom/arm-smmu in linux-sm8750 at 658c139dd9f3f51acd019545febb65f7a7956be2.
 using uint16_t = __UINT16_TYPE__;

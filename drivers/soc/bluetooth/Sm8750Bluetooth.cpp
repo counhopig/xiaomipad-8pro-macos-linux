@@ -36,8 +36,8 @@ void *operator new(size_t, void *) noexcept;
 #include <sys/errno.h>
 #include "BtFirmware.h"
 #include "BtRpmh.h"
-#include "ErhaiBtHciShim.h"
-#include "ErhaiBtUartIrq.h"
+#include "PianoBtHciShim.h"
+#include "PianoBtUartIrq.h"
 #include "GeniUart.h"
 #include "HciH4.h"
 #include "QcaCodec.h"
@@ -78,13 +78,13 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
 {
-  char line[erhai_log::kFormatBufSize];
+  char line[piano_log::kFormatBufSize];
   va_list ap;
   va_start(ap, fmt);
   const int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
   if (n < 0) line[0] = '\0';
-  erhai_log::logLine("Sm8750Bluetooth: ", line);
+  piano_log::logLine("Sm8750Bluetooth: ", line);
 }
 
 void stage(int32_t value, const char *what)
@@ -463,7 +463,7 @@ void hwStep(void *, int step, const char *what)
 }
 
 // ---- Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c; Sm8750Gpu is listed before this kext and named as a library in
-// Sm8750Bluetooth.json, so the KC linker resolves both to A830's single copy, as for Sm8750Wifi, ErhaiTouch, ErhaiKeyboard).
+// Sm8750Bluetooth.json, so the KC linker resolves both to A830's single copy, as for Sm8750Wifi, PianoTouch, PianoKeyboard).
 extern "C" {
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
@@ -494,7 +494,7 @@ void lockRelease(volatile uint32_t *word)
   __atomic_compare_exchange_n(word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
 }
 
-// The QUP2 vote word is read-modify-written under A830's lock word (ErhaiTouch's protocol: 10 us steps, at most 50 ms; a holder that
+// The QUP2 vote word is read-modify-written under A830's lock word (PianoTouch's protocol: 10 us steps, at most 50 ms; a holder that
 // keeps it longer is reported and the update goes ahead, as bits are only ever set by it, and withdrawn only when they were ours).
 bool gVoteLocked;
 int hwVoteLock(void *, int take)
@@ -874,8 +874,8 @@ class Sm8750Bluetooth : public IOService {
   // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
   uint64_t fLeConnections = 0, fLeLengthChanges = 0, fLePhyUpdates = 0, fDisconnections = 0, fLinkEventsLogged = 0;
   H4Decoder fRxDecoder;
-  ErhaiBtHciShim *fShim = nullptr;
-  ErhaiBtUartIrq fUartIrq;
+  PianoBtHciShim *fShim = nullptr;
+  PianoBtUartIrq fUartIrq;
   bool fSessionActive = false;
   size_t fObserved = 0;
 
@@ -909,12 +909,12 @@ bool Sm8750Bluetooth::start(IOService *provider)
     return true;
   }
   {
-    void *shimMem = IOMallocZeroData(sizeof(ErhaiBtHciShim));
+    void *shimMem = IOMallocZeroData(sizeof(PianoBtHciShim));
     if (!shimMem) {
       stage(-1, "no HCI shim buffer");
       return true;
     }
-    fShim = ::new (shimMem) ErhaiBtHciShim();
+    fShim = ::new (shimMem) PianoBtHciShim();
     fShim->resetController();
     if (!publishRadio()) {
       stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
@@ -947,8 +947,8 @@ void Sm8750Bluetooth::stop(IOService *provider)
   fUartIrq.destroy();
   if (fTransport) qbt_transport_unregister_sysctls();
   if (fShim) {
-    fShim->~ErhaiBtHciShim();
-    IOFreeData(fShim, sizeof(ErhaiBtHciShim));
+    fShim->~PianoBtHciShim();
+    IOFreeData(fShim, sizeof(PianoBtHciShim));
     fShim = nullptr;
   }
   IOService::stop(provider);

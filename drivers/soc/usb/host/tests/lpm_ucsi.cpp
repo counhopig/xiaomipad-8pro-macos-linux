@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host tests for ErhaiPower -> Sm8750UsbHost event-driven UCSI wakeups, and ErhaiPower's USB-C presence word for Sm8750Dwc3.
+// Host tests for PianoPower -> Sm8750UsbHost event-driven UCSI wakeups, and PianoPower's USB-C presence word for Sm8750Dwc3.
 #include <cstdio>
 #include "ChargeContract.h"
 #include "UsbcWake.h"
 
 namespace {
 
-using namespace erhaipower;
+using namespace pianopower;
 
 static int gFailures = 0;
 
@@ -34,7 +34,7 @@ static void testUcsiWakeTracker()
     check(tracker.observe(k), "first UCSI observation triggers wake");
     check(!tracker.observe(k), "steady-state identical observation does not trigger wake");
 
-    // Periodic contractRefresh refreshes timestamps/seq in ErhaiPower without changing status bytes;
+    // Periodic contractRefresh refreshes timestamps/seq in PianoPower without changing status bytes;
     // UsbcWakeKey omits updated_ms so steady state stays quiet.
     check(!tracker.observe(k), "identical status after refresh stays quiet");
 
@@ -73,7 +73,7 @@ static void testUsbcWakeSlot()
     check(wakeCount == 2, "notify invokes callback with attached context");
 }
 
-// The worker's word after each UCSI frame (ErhaiPower publishPresence), against the contract that commits the statuses.
+// The worker's word after each UCSI frame (PianoPower publishPresence), against the contract that commits the statuses.
 static void testPresence()
 {
     Sm8750ChargeContract c;

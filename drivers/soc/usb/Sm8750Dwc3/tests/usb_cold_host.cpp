@@ -926,7 +926,7 @@ static void testArguments()
   CHECK(voteMv(kRailTable[kRailL2d], s) == 880);
   s.mv = 3000;
   CHECK(voteMv(kRailTable[kRailL5b], s) == 3100);
-  // The board tuning comes from the board manifest (ErhaiUsbRepeater.inc).
+  // The board tuning comes from the board manifest (PianoUsbRepeater.inc).
   CHECK(kRptTuneCount >= 4 && kRptTune[0].reg == 0x51 && kRptTune[0].value != 0);
   for (unsigned i = 0; i < kRptTuneCount; ++i)
     CHECK(kRptTune[i].reg >= kRptTuneFirst && kRptTune[i].reg <= kRptTuneLast);

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // IEEE 802.11ax (5 GHz HE) wire structures and SERVICE_READY_EXT capability parsing.
 // Wire constants and field offsets match Linux drivers/net/wireless/ath/ath12k/{wmi.h,wmi.c,mac.c}
-// (erhai-v1.0.2); no Linux code is imported.
+// (piano-v1.0.2); no Linux code is imported.
 #pragma once
 #include <stdint.h>
 

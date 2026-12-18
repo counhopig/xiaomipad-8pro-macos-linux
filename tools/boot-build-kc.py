@@ -66,11 +66,11 @@ COMMAND_LINE_HEAD_CAP = 896
 
 
 def split_boot_args(text):
-    """Split boot-args into DarwinBoot CommandLine (<896 B) and ADT /chosen/erhai-boot-args (<4096 B total).
+    """Split boot-args into DarwinBoot CommandLine (<896 B) and ADT /chosen/piano-boot-args (<4096 B total).
 
     Userland daemons (e.g. sm8750-airportd-kick, sm8750-rotated) inspect sysctl kern.bootargs,
     which XNU truncates at 1024 bytes, whereas kernel PE_parse_boot_argn reads the merged
-    buffer (CommandLine + /chosen/erhai-boot-args). Keep userland-relevant tokens in head
+    buffer (CommandLine + /chosen/piano-boot-args). Keep userland-relevant tokens in head
     while leaving room in CommandLine for DarwinLoader to append menu entry arguments.
     """
     raw = text.encode("ascii")
@@ -106,15 +106,15 @@ def split_boot_args(text):
 
 
 def write_identity_with_tail(src, dst, tail, persistent=False):
-    """Copy board identity and inject firmware versions, /chosen/erhai-boot, and optional boot arguments.
+    """Copy board identity and inject firmware versions, /chosen/piano-boot, and optional boot arguments.
 
     persistent: the Data volume survives reboots (data-persist other than 0). Without payload.adt.persistent_data the
     device tree says /chosen/ephemeral-storage = 1, and usermanagerd then skips its persona manager and aborts.
     """
     text = src.read_text()
     cfg = tomllib.loads(text)
-    if "erhai-boot" in cfg.get("adt", {}).get("chosen", {}):
-        raise ValueError(f"{src}: /chosen/erhai-boot is derived from [boot.stage0]; do not duplicate it")
+    if "piano-boot" in cfg.get("adt", {}).get("chosen", {}):
+        raise ValueError(f"{src}: /chosen/piano-boot is derived from [boot.stage0]; do not duplicate it")
     if persistent:
         section = "[payload.adt]\n"
         if section not in text:
@@ -122,7 +122,7 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
         text = text.replace(section, section + "persistent_data = true\n", 1)
     values = runpy.run_path(str(ROOT / 'tools/project_identity.py'))['firmware']()
     if tail:
-        values['erhai-boot-args'] = tail
+        values['piano-boot-args'] = tail
     needle = "[adt.chosen.string]\n"
     if needle not in text:
         raise ValueError(f"missing {needle.strip()} section in {src}")
@@ -132,19 +132,19 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
     sdam_ppid = stage0.get("sdam_ppid")
     sdam_offset = stage0.get("sdam_offset")
     sdam_stage_offset = stage0.get("sdam_stage_offset")
-    erhai_boot_u64 = []
+    piano_boot_u64 = []
     if sdam_ppid is not None:
-        erhai_boot_u64.append(f"sdam-ppid = {sdam_ppid:#x}\n")
+        piano_boot_u64.append(f"sdam-ppid = {sdam_ppid:#x}\n")
     if sdam_offset is not None:
-        erhai_boot_u64.append(f"sdam-offset = {sdam_offset:#x}\n")
+        piano_boot_u64.append(f"sdam-offset = {sdam_offset:#x}\n")
     if sdam_stage_offset is not None:
-        erhai_boot_u64.append(f"sdam-stage-offset = {sdam_stage_offset:#x}\n")
-    if erhai_boot_u64:
+        piano_boot_u64.append(f"sdam-stage-offset = {sdam_stage_offset:#x}\n")
+    if piano_boot_u64:
         out = (
             out.rstrip("\n")
-            + "\n\n[adt.chosen.erhai-boot.u32]\ninstalled-os = 0\n"
-            + "\n[adt.chosen.erhai-boot.u64]\n"
-            + "".join(erhai_boot_u64)
+            + "\n\n[adt.chosen.piano-boot.u32]\ninstalled-os = 0\n"
+            + "\n[adt.chosen.piano-boot.u64]\n"
+            + "".join(piano_boot_u64)
         )
     dst.write_text(out)
 
@@ -193,10 +193,10 @@ def main():
         args.root_volume_uuid = board["payload"]["adt"]["root_match_volume_uuid"]
     if args.boot_args is None:
         if args.data_seed and args.trust_cache:
-            args.boot_args = (BASE_ARGS + " sheng-smp=1 erhai-reset-after=300 erhai-fbdump=1 droidvm-timebase-hz=24000000 native-ufs-root=1"
+            args.boot_args = (BASE_ARGS + " sheng-smp=1 piano-reset-after=300 piano-fbdump=1 droidvm-timebase-hz=24000000 native-ufs-root=1"
                               " offline-apfs-load=1 data-persist=2 rootauth=0 stdio-log=apfs_boot_util")
         else:
-            args.boot_args = BASE_ARGS + " erhai-reset-after=60"
+            args.boot_args = BASE_ARGS + " piano-reset-after=60"
     if args.project_image and "project-image=1" not in args.boot_args.split():
         args.boot_args += " project-image=1"
     tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
@@ -209,8 +209,8 @@ def main():
         device = work / "board"
         for sub in ("tooling/adt", "dts", "configs"):
             (device / sub).mkdir(parents=True)
-        generator = device / "tooling/adt/make-erhai-adt.py"
-        src_gen = args.adt_tools / "make-erhai-adt.py"
+        generator = device / "tooling/adt/make-piano-adt.py"
+        src_gen = args.adt_tools / "make-piano-adt.py"
         if not src_gen.is_file():
             src_gen = args.adt_tools / "make-sm8750-adt.py"
         shutil.copyfile(src_gen, generator)
@@ -222,13 +222,13 @@ def main():
         persistent = any(a.startswith("data-persist=") and a != "data-persist=0" for a in args.boot_args.split())
         write_identity_with_tail(config_path, identity_path, boot_args_tail, persistent)
         (device / "board.toml").symlink_to(identity_path)
-        (device / "dts/erhai.dts").write_text(dts)
+        (device / "dts/piano.dts").write_text(dts)
         (device / "configs/k27-gop-display.toml").symlink_to(BOARD / "gop.toml")
         stage_adt_sources(work)
         common = work / "UniXNU-sm8750-common"
         common.mkdir()
         (common / "dts").symlink_to(ADT / "dts")
-        tree = work / "erhai.adt"
+        tree = work / "piano.adt"
         subprocess.run([sys.executable, generator, tree, "--identity", identity_path,
                         "--root-volume-uuid", args.root_volume_uuid,
                         "--unique-chip-id", args.unique_chip_id, "--no-bt-address",

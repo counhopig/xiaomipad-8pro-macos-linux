@@ -20,9 +20,9 @@ BINARIES = (
     f'Applications/{STATUS_APP}.app/Contents/MacOS/{STATUS_APP}',
     'Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag',
     'usr/local/bin/piano-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
-    'usr/local/libexec/erhai-osk', 'usr/local/libexec/erhai-thermald',
+    'usr/local/libexec/piano-osk', 'usr/local/libexec/piano-thermald',
 )
-DEV_BINARIES = ('usr/local/bin/erhai-bt-probe', 'usr/local/bin/erhai-abi-probe')
+DEV_BINARIES = ('usr/local/bin/piano-bt-probe', 'usr/local/bin/piano-abi-probe')
 REQUIRED = (
     *BINARIES, *DEV_BINARIES,
     f'Applications/{STATUS_APP}.app/Contents/Info.plist',
@@ -31,10 +31,10 @@ REQUIRED = (
     f'Applications/{STATUS_APP}.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
     'Applications/HardwareDiag.app/Contents/Info.plist',
     'Applications/HardwareDiag.app/Contents/Resources/AppIcon.icns',
-    'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
-    'Library/LaunchDaemons/org.erhai.thermald.plist',
-    'Library/LaunchAgents/org.erhai.osk.plist',
-    'Library/LaunchAgents/org.erhai.status.plist',
+    'Library/LaunchDaemons/org.piano.sm8750-usb-shell.plist',
+    'Library/LaunchDaemons/org.piano.thermald.plist',
+    'Library/LaunchAgents/org.piano.osk.plist',
+    'Library/LaunchAgents/org.piano.status.plist',
 )
 
 
@@ -102,7 +102,7 @@ def _container_compile():
     ld = str(PROJECT / 'tools/build-support/darwin-ld')
     signer = '/build/graphics-tools/rcodesign'
     for name, identifier, folder, src_file, frameworks in [
-        ('gop-shot', 'org.erhai.gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
+        ('gop-shot', 'org.piano.gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
         ('piano-torch', 'org.unixnu.piano-torch', 'torch', 'main.c', ('CoreFoundation', 'IOKit')),
         ('piano-bench', 'org.unixnu.piano-bench', 'bench', 'piano-bench.c', ('CoreFoundation', 'CoreGraphics', 'IOKit')),
     ]:
@@ -128,16 +128,16 @@ def _container_compile():
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
-    abi_src = PROJECT / 'userland/abi-probe/erhai-abi-probe.c'
-    abi_obj = work / 'erhai-abi-probe.o'
-    abi_bin = root / 'usr/local/bin/erhai-abi-probe'
+    abi_src = PROJECT / 'userland/abi-probe/piano-abi-probe.c'
+    abi_obj = work / 'piano-abi-probe.o'
+    abi_bin = root / 'usr/local/bin/piano-abi-probe'
     subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
                     '-D_DARWIN_C_SOURCE', '-Wall', '-Wextra', '-Werror', '-O2',
                     '-c', abi_src, '-o', abi_obj], check=True)
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
                     '-syslibroot', sdk, '-o', abi_bin, abi_obj, '-lSystem'], check=True)
     subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
-                    'org.erhai.abi-probe', abi_bin], check=True)
+                    'org.piano.abi-probe', abi_bin], check=True)
     abi_bin.chmod(0o755)
     subprocess.run([sys.executable, PROJECT / 'tools/boot-switch/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
@@ -184,7 +184,7 @@ def trust(output, base_trustcache, development=False):
     hashes = [tc['cdhash'](output / 'utilities/install' / name) for name in names]
     if any(not h or len(h) != 20 for h in hashes):
         raise ValueError('Missing utility CDHash')
-    return tc['trust_bundle'](hashes, base_trustcache, namespace='org.erhai.utilities')
+    return tc['trust_bundle'](hashes, base_trustcache, namespace='org.piano.utilities')
 
 
 if __name__ == '__main__':

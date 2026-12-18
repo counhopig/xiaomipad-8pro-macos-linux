@@ -82,7 +82,7 @@ def compile_services():
                         '-Wl,-adhoc_codesign', obj, *(v for f in frameworks[name] for v in ('-framework', f)),
                         '-o', output / name], check=True)
         if name == BIN[0]:
-            job = dict(Label='org.erhai.wcn7860-firmware', ProgramArguments=['/usr/local/libexec/' + name],
+            job = dict(Label='org.piano.wcn7860-firmware', ProgramArguments=['/usr/local/libexec/' + name],
                        RunAtLoad=True, KeepAlive=dict(SuccessfulExit=False))
             (plists / (job['Label'] + '.plist')).write_bytes(plistlib.dumps(job))
         else:
@@ -99,7 +99,7 @@ def compile_services():
 def install_entries(root):
     entries = [(root / 'usr/local/libexec' / name, 0o755) for name in (*BIN, 'sm8750-airportd-kick')]
     entries.extend((root / 'Library/Firmware/WCN7860' / f['name'], 0o644) for f in board()['firmware'])
-    labels = ['org.erhai.wcn7860-firmware', *('org.erhai.' + name for name in (*BIN[1:], 'sm8750-airportd-kick'))]
+    labels = ['org.piano.wcn7860-firmware', *('org.piano.' + name for name in (*BIN[1:], 'sm8750-airportd-kick'))]
     entries.extend((root / 'Library/LaunchDaemons' / (label + '.plist'), 0o644) for label in labels)
     return sorted(entries)
 
@@ -110,7 +110,7 @@ def trust(output, original):
     hashes = sorted({tc['cdhash'](root / name) for name in BIN})
     if len(hashes) != len(BIN) or any(len(h) != 20 for h in hashes):
         raise ValueError('Missing or duplicate Wi-Fi executable CDHash')
-    return tc['trust_bundle'](hashes, original, namespace='org.erhai.wifi')
+    return tc['trust_bundle'](hashes, original, namespace='org.piano.wifi')
 
 
 def artifacts(output, inputs, build):

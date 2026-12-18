@@ -88,7 +88,7 @@ def static_busybox():
 def linker_container(busybox):
     """Start a container with the Apple linker container's privileges (tools/build-support/darling.py) and
     read back what it got. The image holds only the host's static busybox, so no registry is needed."""
-    tag = 'erhai-build-preflight:busybox'
+    tag = 'piano-build-preflight:busybox'
     archive = io.BytesIO()
     with tarfile.open(fileobj=archive, mode='w') as tar:
         tar.add(busybox, arcname='busybox')

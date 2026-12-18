@@ -52,10 +52,10 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index b839b2e..77739ff 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1113,6 +1113,152 @@ erhai_reset_init(void)
- 	erhai_reset_tick(NULL, NULL);
+@@ -1113,6 +1113,152 @@ piano_reset_init(void)
+ 	piano_reset_tick(NULL, NULL);
  }
- STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, erhai_reset_init);
+ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_init);
 +
 +/*
 + * k27 0060: sm8750-rtc=1: the calendar starts from the PMIC RTC (UniXNU-piano docs/drivers/rtc.md). XNU sets the calendar once,

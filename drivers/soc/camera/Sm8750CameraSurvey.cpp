@@ -53,17 +53,17 @@ bool Sm8750Camera::start(IOService *provider)
   sm8750camera::pianoSurvey({&failures, loadWord}, s);
   if (!failures) {
     const auto &g = s.gcc;
-    erhai_log::logf(kPrefix, "GCC AHB=%#x XO=%#x MCLK_AHB=%#x HF=%#x SF=%#x QMIP=%#x/%#x/%#x",
+    piano_log::logf(kPrefix, "GCC AHB=%#x XO=%#x MCLK_AHB=%#x HF=%#x SF=%#x QMIP=%#x/%#x/%#x",
                     g.cameraAhb, g.cameraXo, g.mclkAhb, g.hfAxi, g.sfAxi, g.qmip[0], g.qmip[1], g.qmip[2]);
-    erhai_log::logf(kPrefix, "GCC QUP2 vote=%#x branches=%#x/%#x/%#x/%#x/%#x SE1 cmd=%#x cfg=%#x",
+    piano_log::logf(kPrefix, "GCC QUP2 vote=%#x branches=%#x/%#x/%#x/%#x/%#x SE1 cmd=%#x cfg=%#x",
                     g.qupVote, g.qup[0], g.qup[1], g.qup[2], g.qup[3], g.qup[4], g.s1RcgCmd, g.s1RcgCfg);
     for (unsigned i = 0; i < kPinCount; ++i) {
-      erhai_log::logf(kPrefix, "%s GPIO%u cfg=%#x io=%#x", kPins[i].name, kPins[i].gpio, s.pins[i].cfg, s.pins[i].io);
+      piano_log::logf(kPrefix, "%s GPIO%u cfg=%#x io=%#x", kPins[i].name, kPins[i].gpio, s.pins[i].cfg, s.pins[i].io);
     }
     OSDictionary *outputs = OSDictionary::withCapacity(4);
     if (outputs) {
       const bool complete = sm8750camera::controlOutputs(s, failures, [&](const Pin &pin, bool high) {
-        if (high) erhai_log::logf(kPrefix, "%s GPIO%u configured for high output", pin.name, pin.gpio);
+        if (high) piano_log::logf(kPrefix, "%s GPIO%u configured for high output", pin.name, pin.gpio);
         return outputs->setObject(pin.name, high ? kOSBooleanTrue : kOSBooleanFalse);
       });
       if (complete) setProperty("GpioOutputHigh", outputs);
@@ -71,7 +71,7 @@ bool Sm8750Camera::start(IOService *provider)
     }
   }
   const char *result = failures ? "failed" : "complete";
-  erhai_log::logf(kPrefix, "survey %s: %u loads, %u mapping failures, no sensor access", result, s.loads - failures, failures);
+  piano_log::logf(kPrefix, "survey %s: %u loads, %u mapping failures, no sensor access", result, s.loads - failures, failures);
   setProperty("sm8750-camera-survey", result);
   setProperty("sm8750-camera-loads", s.loads - failures, 32);
   registerService();

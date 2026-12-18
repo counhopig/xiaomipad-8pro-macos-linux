@@ -2,17 +2,17 @@
 // One ID transaction for the Piano host model. The caller must exclusively
 // reserve both sensors, their buses and the camera vote slot until return.
 #pragma once
-#include "ErhaiCameraBoard.h"
+#include "PianoCameraBoard.h"
 #include "Sm8750MmVotes.h"
 #include "piano/PianoCamera/CameraPower.h"
 
 namespace sm8750camera {
 namespace ref = pianocamera;
 
-static_assert(ref::kSensors[0].address == ERHAI_CAMERA_REAR_ADDRESS && ref::kSensors[0].idReg == ERHAI_CAMERA_REAR_ID_REG &&
-              ref::kSensors[0].idValue == ERHAI_CAMERA_REAR_ID_VALUE && ref::kSensors[0].mclkHz == ERHAI_CAMERA_REAR_MCLK_HZ);
-static_assert(ref::kSensors[1].address == ERHAI_CAMERA_FRONT_ADDRESS && ref::kSensors[1].idReg == ERHAI_CAMERA_FRONT_ID_REG &&
-              ref::kSensors[1].idValue == ERHAI_CAMERA_FRONT_ID_VALUE && ref::kSensors[1].mclkHz == ERHAI_CAMERA_FRONT_MCLK_HZ);
+static_assert(ref::kSensors[0].address == PIANO_CAMERA_REAR_ADDRESS && ref::kSensors[0].idReg == PIANO_CAMERA_REAR_ID_REG &&
+              ref::kSensors[0].idValue == PIANO_CAMERA_REAR_ID_VALUE && ref::kSensors[0].mclkHz == PIANO_CAMERA_REAR_MCLK_HZ);
+static_assert(ref::kSensors[1].address == PIANO_CAMERA_FRONT_ADDRESS && ref::kSensors[1].idReg == PIANO_CAMERA_FRONT_ID_REG &&
+              ref::kSensors[1].idValue == PIANO_CAMERA_FRONT_ID_VALUE && ref::kSensors[1].mclkHz == PIANO_CAMERA_FRONT_MCLK_HZ);
 
 inline int cameraDomains(Sm8750MmVotes &v, bool on)
 {

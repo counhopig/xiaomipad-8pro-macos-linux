@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // Origin: yzddmr6/linux-sm8750@923afcd8b90b809a1a2925408b03434fe92df3ce
-// drivers/power/supply/erhai_cell_envelope.h and erhai_charge_curve.h
-// (erhai_curve_select, erhai_curve_start, erhai_cell_cv, erhai_cell_entry).
-// Cell data: OnePlusOSS sm8750 cc463675855a, oplus-chg-erhai-common.dtsi
+// drivers/power/supply/piano_cell_envelope.h and piano_charge_curve.h
+// (piano_curve_select, piano_curve_start, piano_cell_cv, piano_cell_entry).
+// Cell data: OnePlusOSS sm8750 cc463675855a, oplus-chg-piano-common.dtsi
 // svooc_charge_strategy (project 24926 includes oplus-chg-24924.dtsi).
 // soc_range upper bounds are inclusive, temp_range bounds exclusive; above
 // the last SOC boundary the last curve applies until the physical CV.
@@ -10,10 +10,10 @@
 #pragma once
 #include <stdint.h>
 
-namespace erhaipower::envelope {
+namespace pianopower::envelope {
 struct Step { uint16_t mv, ma; bool last; };
 struct Curve { const Step *steps; uint8_t count; };
-#define ERHAI_CURVE(rows) { rows, uint8_t(sizeof(rows) / sizeof(rows[0])) }
+#define PIANO_CURVE(rows) { rows, uint8_t(sizeof(rows) / sizeof(rows[0])) }
 
 static const Step little_cold_soc20[] = {
     {4150, 3800, 0}, {4150, 3500, 0}, {4150, 3000, 0}, {4510, 2600, 0},
@@ -70,26 +70,26 @@ static const Step normal_high_soc85[] = {
 static const Step cool_soc90[] = {{4545, 1000, 1}};
 
 static const Curve curves[6][7] = {
-    {ERHAI_CURVE(little_cold_soc20), ERHAI_CURVE(cool_soc20), ERHAI_CURVE(cool_soc20),
-     ERHAI_CURVE(little_cool_high_soc20), ERHAI_CURVE(little_cool_high_soc20),
-     ERHAI_CURVE(normal_high_soc20), ERHAI_CURVE(warm_soc20)},
-    {ERHAI_CURVE(little_cold_soc20), ERHAI_CURVE(cool_soc20), ERHAI_CURVE(cool_soc20),
-     ERHAI_CURVE(little_cool_high_soc20), ERHAI_CURVE(little_cool_high_soc20),
-     ERHAI_CURVE(normal_high_soc20), ERHAI_CURVE(warm_soc20)},
-    {ERHAI_CURVE(little_cold_soc55), ERHAI_CURVE(cool_soc55), ERHAI_CURVE(little_cool_soc55),
-     ERHAI_CURVE(little_cool_high_soc55), ERHAI_CURVE(little_cool_high_soc20),
-     ERHAI_CURVE(normal_high_soc20), ERHAI_CURVE(warm_soc20)},
-    {ERHAI_CURVE(little_cold_soc75), ERHAI_CURVE(cool_soc75), ERHAI_CURVE(cool_soc55),
-     ERHAI_CURVE(little_cool_high_soc75), ERHAI_CURVE(little_cool_high_soc75),
-     ERHAI_CURVE(normal_high_soc75), ERHAI_CURVE(warm_soc75)},
-    {ERHAI_CURVE(little_cold_soc85), ERHAI_CURVE(cool_soc75), ERHAI_CURVE(little_cool_soc85),
-     ERHAI_CURVE(cool_soc55), ERHAI_CURVE(normal_low_soc85), ERHAI_CURVE(normal_high_soc85),
-     ERHAI_CURVE(warm_soc75)},
-    {ERHAI_CURVE(little_cold_soc85), ERHAI_CURVE(cool_soc90), ERHAI_CURVE(cool_soc75),
-     ERHAI_CURVE(little_cool_soc85), ERHAI_CURVE(little_cool_soc85), ERHAI_CURVE(cool_soc55),
-     ERHAI_CURVE(warm_soc75)},
+    {PIANO_CURVE(little_cold_soc20), PIANO_CURVE(cool_soc20), PIANO_CURVE(cool_soc20),
+     PIANO_CURVE(little_cool_high_soc20), PIANO_CURVE(little_cool_high_soc20),
+     PIANO_CURVE(normal_high_soc20), PIANO_CURVE(warm_soc20)},
+    {PIANO_CURVE(little_cold_soc20), PIANO_CURVE(cool_soc20), PIANO_CURVE(cool_soc20),
+     PIANO_CURVE(little_cool_high_soc20), PIANO_CURVE(little_cool_high_soc20),
+     PIANO_CURVE(normal_high_soc20), PIANO_CURVE(warm_soc20)},
+    {PIANO_CURVE(little_cold_soc55), PIANO_CURVE(cool_soc55), PIANO_CURVE(little_cool_soc55),
+     PIANO_CURVE(little_cool_high_soc55), PIANO_CURVE(little_cool_high_soc20),
+     PIANO_CURVE(normal_high_soc20), PIANO_CURVE(warm_soc20)},
+    {PIANO_CURVE(little_cold_soc75), PIANO_CURVE(cool_soc75), PIANO_CURVE(cool_soc55),
+     PIANO_CURVE(little_cool_high_soc75), PIANO_CURVE(little_cool_high_soc75),
+     PIANO_CURVE(normal_high_soc75), PIANO_CURVE(warm_soc75)},
+    {PIANO_CURVE(little_cold_soc85), PIANO_CURVE(cool_soc75), PIANO_CURVE(little_cool_soc85),
+     PIANO_CURVE(cool_soc55), PIANO_CURVE(normal_low_soc85), PIANO_CURVE(normal_high_soc85),
+     PIANO_CURVE(warm_soc75)},
+    {PIANO_CURVE(little_cold_soc85), PIANO_CURVE(cool_soc90), PIANO_CURVE(cool_soc75),
+     PIANO_CURVE(little_cool_soc85), PIANO_CURVE(little_cool_soc85), PIANO_CURVE(cool_soc55),
+     PIANO_CURVE(warm_soc75)},
 };
-#undef ERHAI_CURVE
+#undef PIANO_CURVE
 
 inline const Curve *select(int soc, int temp) {
     static const int socEnd[] = {20, 35, 55, 75, 85, 90};
@@ -131,7 +131,7 @@ inline const Step *entry(int soc, int temp, int mv) {
 // The battery curve a SUPERVOOC adapter asks for (ASK_BAT_MODEL): six 7-bit
 // rows sent last row first. Origin: the same commit,
 // drivers/power/supply/sc8547a.c svooc_batt_sys_curve, from
-// oplus-chg-erhai-common.dtsi svooc_batt_sys_curve.
+// oplus-chg-piano-common.dtsi svooc_batt_sys_curve.
 static const uint8_t svoocBattSys[6][7] = {
     {0, 1, 0, 1, 0, 0, 0},   // 4000 mA
     {1, 1, 1, 1, 0, 0, 0},   // 4604 mV
@@ -142,9 +142,9 @@ static const uint8_t svoocBattSys[6][7] = {
 };
 
 // SUPERVOOC low-current full. Origin: the same commit,
-// drivers/power/supply/erhai_svooc_lcf.h (derived from Oplus
+// drivers/power/supply/piano_svooc_lcf.h (derived from Oplus
 // oplus_strategy_low_curr_full.c, OnePlus cc463675855a), domestic
-// erhai-common.dtsi svooc_lcf_strategy (24924/24926), with jiffies replaced
+// piano-common.dtsi svooc_lcf_strategy (24924/24926), with jiffies replaced
 // by milliseconds. Positive ma charges the cell; the exit/alarm column is
 // not consulted by the vendor's decision.
 struct SvoocLcf {
@@ -198,8 +198,8 @@ struct SvoocLcf {
 };
 
 // The PPS temperature ranges. Origin: the same commit,
-// drivers/power/supply/erhai_charge_curve.h erhai_curve_temp_region and
-// erhai_curve_temp (from Oplus oplus_chg_pps.c, OnePlus cc463675855a).
+// drivers/power/supply/piano_charge_curve.h piano_curve_temp_region and
+// piano_curve_temp (from Oplus oplus_chg_pps.c, OnePlus cc463675855a).
 // tempRegion is the temperature column of select(); 7 is above the table.
 static constexpr unsigned kTempWarm = 6;   // 44-51 C
 inline unsigned tempRegion(int temp) {

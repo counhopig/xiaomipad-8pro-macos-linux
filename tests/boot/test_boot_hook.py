@@ -291,7 +291,7 @@ class Stage0AndBootHookTests(unittest.TestCase):
         uefi_v2 = self.work / 'esp-loader.img'
         uefi_v2.write_bytes(HOOK['write_v2_boot'](shim, b'', make_fdt(), b'', 0x1E0001A7, (0x8000, 0, 0x100, 0x1F00000)))
         fields = [b'K' * 4099, b'T' * 13, b'', b'R' * 7]  # sizes that leave the bundle's end off an 8-byte boundary
-        bundle = struct.pack('<4I1024s', *map(len, fields), b'erhai-reset-after=900') + b''.join(fields)
+        bundle = struct.pack('<4I1024s', *map(len, fields), b'piano-reset-after=900') + b''.join(fields)
         manager = b'MZ' + bytes(range(256)) * 9
         (self.work / 'BOOT.BIN').write_bytes(bundle)
         (self.work / 'UniXNU.efi').write_bytes(manager)

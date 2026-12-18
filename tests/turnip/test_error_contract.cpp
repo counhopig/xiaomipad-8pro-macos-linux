@@ -913,7 +913,7 @@ static void darwin_cache_age(struct tu_device *, struct darwin_retire_state *) {
 static void darwin_ask_reclaim(struct darwin_retire_state *retire) {
    (void)darwin_memory_pressure;
    p_atomic_inc(&retire->cache_stats.reclaims_asked);
-   notify_post("org.erhai.sm8750.gpu-reclaim");
+   notify_post("org.piano.sm8750.gpu-reclaim");
 }
 static bool darwin_past_bo_limit(struct tu_device *, uint64_t, const char *) { return false; }
 static bool darwin_cache_get(struct darwin_retire_state *, uint64_t, bool, bool, bool, struct darwin_cached_bo *) { return false; }

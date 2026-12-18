@@ -803,7 +803,7 @@ inline void withdrawClockVotes(UartState &u, const Hw &hw)
 }  // namespace detail
 
 // Parks QUP2 SE6 for system sleep while keeping WCN7860 powered (BT_EN high, rails held, b.up and
-// p.raw/p.baud intact; Linux qcom_geni_serial_suspend/deactivate, sm8750-erhai.dts default pins).
+// p.raw/p.baud intact; Linux qcom_geni_serial_suspend/deactivate, sm8750-piano.dts default pins).
 inline int uartSuspend(Bringup &b, const Hw &hw)
 {
   if (!hwUsable(hw)) return kBtArgument;

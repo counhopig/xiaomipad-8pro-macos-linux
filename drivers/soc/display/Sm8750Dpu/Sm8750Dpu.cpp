@@ -170,7 +170,7 @@ void gccStore(uint64_t pa, uint32_t v)
     }
 }
 
-// Sm8750Gpu's lock word, ErhaiTouch's protocol: tried every 10 us, at most 50 ms; not taken: nothing written.
+// Sm8750Gpu's lock word, PianoTouch's protocol: tried every 10 us, at most 50 ms; not taken: nothing written.
 struct GccLock {
   bool take(unsigned *tries)
   {
@@ -682,7 +682,7 @@ void reportPath(const Survey &s, const SmmuSurvey &m, const Refresh &r, char *su
       bank = m.found[i].s2cr & 0xffu;
       break;
     }
-  const char *panelName = s.panelIdRead ? panelVariant(panelVariantIndex(s.panelIdIo)).name : ERHAI_DPU_PANEL_NAME;
+  const char *panelName = s.panelIdRead ? panelVariant(panelVariantIndex(s.panelIdIo)).name : PIANO_DPU_PANEL_NAME;
   snprintf(summary, size, "pipes %s stride %u ctl%d lm %s intf %s dsc %s %s %llu.%03llu Hz smmu %s bank %u panel %s",
            pipes, p.stride, p.ctl, lms, intfs, dsc, p.view.video ? "video" : "command", (unsigned long long)(hz / 1000),
            (unsigned long long)(hz % 1000), routeWord, bank, panelName);

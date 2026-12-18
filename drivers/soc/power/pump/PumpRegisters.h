@@ -9,7 +9,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace erhaipump::sc8547a {
+namespace pianopump::sc8547a {
 constexpr uint8_t kChgCtrl = 0x07;       // CHG_EN bit 7, REG_RESET bit 6
 constexpr uint8_t kModeWatchdog = 0x09;  // charge mode bit 7, watchdog bits 2:0
 constexpr uint8_t kAdcCtrl = 0x11;       // ADC_EN bit 7, ADC_RATE bit 6 (1: one shot), freeze bit 5, done status bit 2
@@ -50,9 +50,9 @@ constexpr uint8_t kChgEn = 0x80, kRegReset = 0x40;   // in kChgCtrl; bit 0 marks
 constexpr uint8_t kSwitching = 0x04;                 // in kConverterStatus (CP_SWITCHING_STAT)
 constexpr uint8_t kWatchdogMask = 0x07;              // in kModeWatchdog
 constexpr uint8_t kSvoocWatchdog = 0x13;             // 2:1, IBUS_UCP_RISE masked (bit 4), watchdog 1 s
-}  // namespace erhaipump::sc8547a
+}  // namespace pianopump::sc8547a
 
-namespace erhaipump::usbss {
+namespace pianopump::usbss {
 // regmap range: page selector at 0x00, 0x100-byte window; register 0x4NN is page 4, offset NN.
 constexpr uint8_t kPageSelect = 0x00;
 constexpr uint16_t kSwitchEnable = 0x403;   // device enable bit 7, DNL bit 4, DPR bit 3
@@ -61,4 +61,4 @@ constexpr uint16_t kSwitchSelect1 = 0x405;
 constexpr uint16_t kFunctionEnable = 0x413;
 constexpr uint16_t kUsbSsCntl = 0x419;      // RCO_EN bit 3, standby bit 4, mode bits 2:0 (5: USB)
 constexpr uint16_t kRead[] = {kSwitchEnable, kSwitchSelect0, kSwitchSelect1, kFunctionEnable, kUsbSsCntl};
-}  // namespace erhaipump::usbss
+}  // namespace pianopump::usbss

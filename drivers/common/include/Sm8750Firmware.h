@@ -45,7 +45,7 @@ typedef struct {
 } Sm8750FirmwarePin;
 
 #define SM8750_FW_PIN_MAGIC_INIT {'P', 'i', 'a', 'n', 'o', 'F', 'w', '1'}
-/* SM8750_FW_PIN(kPinBoe, "ErhaiTouch/novatek_nt36532_piano_fw_boe.bin", 245760, 0, 0xb7, 0x99, ...): the 32 digest bytes last.
+/* SM8750_FW_PIN(kPinBoe, "PianoTouch/novatek_nt36532_piano_fw_boe.bin", 245760, 0, 0xb7, 0x99, ...): the 32 digest bytes last.
  * tooling/persist/firmware.py pin-header writes these lines from the staged files. */
 #define SM8750_FW_PIN(var, path, size, flags, ...) \
     static __attribute__((used, aligned(8))) const Sm8750FirmwarePin var = {SM8750_FW_PIN_MAGIC_INIT, path, size, flags, {__VA_ARGS__}}

@@ -10,7 +10,7 @@
 #include "McaPolicy.h"
 #include "PowerValues.h"
 
-namespace erhaipower {
+namespace pianopower {
 class McaInput {
     friend class McaControl; // One sequence for all 0x800a requests, including readback.
     enum Field : uint8_t { Voltage, Current, Limit, Aicl, Type, Verify, Lpd, Wet,

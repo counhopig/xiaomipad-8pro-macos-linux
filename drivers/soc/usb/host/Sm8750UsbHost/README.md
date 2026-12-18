@@ -2,7 +2,7 @@
 
 USB host mode and the Type-C port of piano for native macOS 27: the DWC3 at `usb@a600000` as an xHCI (its first 32 KiB), the
 QMP USB3/DP combo PHY's Type-C mux, the DIO4485 SBU switch, the PMIH010x Type-C block, and the DSP's port notifications and UCSI
-connector status (levels 3 and 4, from ErhaiPower). Separate from Sm8750Dwc3 (the device-mode debug console keeps the
+connector status (levels 3 and 4, from PianoPower). Separate from Sm8750Dwc3 (the device-mode debug console keeps the
 controller unless a host level is asked for, or both sides' hand-off switches are on).
 
 - `sm8750-usbhost=1`: the Type-C state (PMIC Type-C block and the eUSB2 repeater, over the SPMI observer channel), the orientation
@@ -12,7 +12,7 @@ controller unless a host level is asked for, or both sides' hand-off switches ar
   role the policy would choose. Every MMIO access is a load; the only store is the SPMI observer's read command.
 - `sm8750-usbhost=2`: the same, then a watch of the port (a line for each plug, unplug or orientation change).
 - `sm8750-usbhost=3` / `=4` (H3/H4; needs `sm8750-power=2`): the survey, then the port manager: the DSP's port notifications through
-  the port events (3), and the UCSI connector status ErhaiPower reads at every change (4, the snapshot of
+  the port events (3), and the UCSI connector status PianoPower reads at every change (4, the snapshot of
   `Sm8750UsbcContract.h`). The role (device with nothing attached,
   host for a UFP), whether we source VBUS, and the orientation with its witnesses (UCSI 2.x, the port notification, gpio61) are
   published as `sm8750-usbhost-*` properties; event-driven (no timer while nothing is in flight). `sm8750-usbhost-handoff=5|6`
@@ -34,7 +34,7 @@ Design, hardware facts, the macOS-side verdict, the bring-up ladder, the test im
 | `Sm8750UsbHost.cpp` | the IOService on IOPlatformExpertDevice; the survey thread, its log lines, the watch, the `sm8750-usbhost-survey` property; levels 3 and 4 (the port events' and snapshot's client, the port manager's loop, the properties, the live host session and Sm8750Dwc3's hand-off); levels 5 and 6 (KernelHal, DMA region, SMMU route, `Sm8750UsbHostNub` and its interrupt, the Apple-stack watch, `sm8750-usbhost-host`) |
 | `Ucsi.h` | portable: UCSI's framing on GLINK, the mailbox, CCI, the commands, GET_CAPABILITY / CONNECTOR_CAPABILITY / CONNECTOR_STATUS / ERROR_STATUS, the supported-notifications rule, the port notification |
 | `UcsiClient.h` | portable: the UCSI client (init, commands with their acknowledgements, connector changes, the poll fallback, failures and retries, SET_UOR as a test switch) |
-| `PortRole.h` | portable: the port's witnesses together (role, power direction, orientation), the session's view of the port (the committed status, ErhaiPower's detach count) and the role switch (debounce, device at once, no retry after a failure) |
+| `PortRole.h` | portable: the port's witnesses together (role, power direction, orientation), the session's view of the port (the committed status, PianoPower's detach count) and the role switch (debounce, device at once, no retry after a failure) |
 | `UsbHostSurvey.h` | portable: what level 1 loads and under which gate (no store in the file), the decoders (DWC3, xHCI, QMP, PMIC Type-C), the orientation witnesses, the role policy |
 | `XhciHost.h` | portable: the host switch and back, the xHCI probe (reset, rings, run, No-Op, ports, stop), every store through a Hal |
 | `SmmuIdentity.h` | portable: stream 0x40 through an identity-mapped write-back stage 1 context bank (after QcomDwc3) |
@@ -45,9 +45,9 @@ Design, hardware facts, the macOS-side verdict, the bring-up ladder, the test im
 | `tests/ucsi_host.cpp` | host tests of the UCSI client, the witnesses and the switch against a simulated PPM (1.10 and 2.0; plugs, the Mac, a dock's swap, unplugs, no notifications, BUSY, stuck and refused writes, a generation's end, SET_UOR accepted/unsupported/rejected, a change storm, a bogus connector) |
 
 Build: `tooling/k27/build-native-sm8750-usbhost.sh` (the four host tests, a store check of the survey headers, the objects, the import
-check). Sm8750UsbHost is in `configs/k27-native-kexts.txt` after Sm8750Power (it links ErhaiPower's `sm8750_usbc_*` and the port events'
+check). Sm8750UsbHost is in `configs/k27-native-kexts.txt` after Sm8750Power (it links PianoPower's `sm8750_usbc_*` and the port events'
 `sm8750_port_*` functions by name;
-its descriptor names `org.erhai.driver.Sm8750Power`) and inert without `sm8750-usbhost`. It includes
+its descriptor names `org.piano.driver.Sm8750Power`) and inert without `sm8750-usbhost`. It includes
 `package/Sm8750Dwc3/{Sm8750UsbHw.h,SmmuStream.h,UsbHandoff.h}`, `package/Sm8750Power/{SpmiObserver.h,ChargerPmic.h}`,
 `package/include/Sm8750UsbcContract.h` and `package/common/Sm8750Irq.h` (not copied). Apple's host stack for level 6: `SM8750_USBHOST_STACK=1 tooling/k27/build-native-image.sh`
 (`package/Sm8750UsbHostStandIn`, `tooling/k27/kext/Sm8750UsbHostStack.json`, `tooling/k27/check-usbhost-stack.py`). Sources and
@@ -88,7 +88,7 @@ SPI 133, taken at Apple's first registration unless the gadget holds it
 millisecond while the source is enabled. Tests: `tests/smmu_identity_host.cpp` covers hardware-shaped
 readback, ownership changes, rollback and bounded loan decisions.
 
-ErhaiPower alone drives the UCSI mailbox. Sm8750UsbHost reads its locked
+PianoPower alone drives the UCSI mailbox. Sm8750UsbHost reads its locked
 connector snapshot (`sm8750_usbc_observation`); it never sends
 reset/ACK/SET_UOR.
 The snapshot preserves the accepted status layout (including UCSI 2.x
@@ -96,8 +96,8 @@ orientation) and expires independently of publisher progress. Host mode is
 entered on a fresh snapshot only. The session then follows the last committed
 status: a pending notification, link loss or an expired snapshot leaves it
 standing, as Linux keeps the USB role until the next connector status
-(`ucsi.c`), and the detach count ErhaiPower publishes on IOResources
-(`ErhaiUsbcPresence`) ends the connection at each detach UCSI confirmed.
+(`ucsi.c`), and the detach count PianoPower publishes on IOResources
+(`PianoUsbcPresence`) ends the connection at each detach UCSI confirmed.
 The diagnostic loan waits for a fresh snapshot, but does not claim a VBUS
 source or request a role swap. The A2 class is checked before releasing CDC.
 

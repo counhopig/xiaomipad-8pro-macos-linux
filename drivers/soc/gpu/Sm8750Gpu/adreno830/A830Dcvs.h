@@ -33,8 +33,8 @@
  * second's mean fps did not follow the frequency, but the seconds at 115 fps or more did fall with busy (0-60 %: 31/126, 60-75 %: 9/60,
  * 75-85 %: 2/20, 85 % and up: 0/20), and the frames of a model fed that run's load were late by more than one frame twice as often at
  * 85 % as at 75 % (tests: testFrameHeadroom holds the 75 %). A correlation and a model, not a controlled test on the device.
- *   ceiling: the selected table's top (1100 MHz on erhai's bin 2), as a hardware precondition the fastest level without an ACD
- *       value when ACD did not come up (the AOSS QMP message refused or the GMU did not take the ACD table: 342 MHz on erhai's
+ *   ceiling: the selected table's top (1100 MHz on piano's bin 2), as a hardware precondition the fastest level without an ACD
+ *       value when ACD did not come up (the AOSS QMP message refused or the GMU did not take the ACD table: 342 MHz on piano's
  *       table). setAcd() publishes which of the two holds (A830DcvsStats::ceilingWhy); Adreno830Start prints it at S10 and
  *       machdep.sm8750_gpu_max_available_mhz reads the ceiling. A user's lower ceiling is an external one (below).
  *   Below that: the external ceiling (adreno830_dcvs_set_ceiling: the system's thermal control, Sm8750Thermal, and the power
@@ -289,7 +289,7 @@ int adreno830_dcvs_busy(uint64_t out[5]);  /* a swap that missed its target TE b
 void adreno830_dcvs_underruns(uint32_t total);     /* cumulative MDP INTF1 underruns (INTR_STATUS bit 26) */
 /* The submit path (NativeAdrenoUserClient/Submit): one call per submission, lock-free. */
 void adreno830_dcvs_submit(void);
-/* Input kexts (ErhaiTouch/ErhaiKeyboard): event-driven boost and slumber pre-wake, lock-free. */
+/* Input kexts (PianoTouch/PianoKeyboard): event-driven boost and slumber pre-wake, lock-free. */
 void sm8750_gpu_input_boost(void);
 /* BootProgress RamoopsLog, some seconds before a timed reset (pagani-reset-after): the GPU drops to its lowest level and bus
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt

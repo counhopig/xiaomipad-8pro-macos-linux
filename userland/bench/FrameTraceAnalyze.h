@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure C11 analyzer for GPU and display FrameTrace rings (shared by piano-bench and host unit tests).
-#ifndef ERHAI_FRAME_TRACE_ANALYZE_H
-#define ERHAI_FRAME_TRACE_ANALYZE_H
+#ifndef PIANO_FRAME_TRACE_ANALYZE_H
+#define PIANO_FRAME_TRACE_ANALYZE_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -11,12 +11,12 @@
 
 #include "../../drivers/soc/frametrace/FrameTrace.h"
 
-typedef struct ErhaiDist {
+typedef struct PianoDist {
     size_t n;
     double min_v, p50, p95, p99, max_v, mean;
-} ErhaiDist;
+} PianoDist;
 
-typedef struct ErhaiTraceSummary {
+typedef struct PianoTraceSummary {
     uint64_t gpu_events;
     uint64_t display_events;
     int gpu_wrapped;
@@ -31,32 +31,32 @@ typedef struct ErhaiTraceSummary {
     double long_frame_threshold_ms;
     uint64_t gpu_retire_irq;
     uint64_t gpu_retire_polled;
-    ErhaiDist frame_ms;
-    ErhaiDist submit_to_program_ms;
-    ErhaiDist gpu_render_ms;
-    ErhaiDist fence_wait_ms;
-    ErhaiDist fence_to_flip_ms;
-    ErhaiDist flip_latch_ms;
-    ErhaiDist dpu_latch_us;
-    ErhaiDist program_to_shown_ms;
-    ErhaiDist submit_to_shown_ms;
-    ErhaiDist gpu_freq_mhz;
+    PianoDist frame_ms;
+    PianoDist submit_to_program_ms;
+    PianoDist gpu_render_ms;
+    PianoDist fence_wait_ms;
+    PianoDist fence_to_flip_ms;
+    PianoDist flip_latch_ms;
+    PianoDist dpu_latch_us;
+    PianoDist program_to_shown_ms;
+    PianoDist submit_to_shown_ms;
+    PianoDist gpu_freq_mhz;
     double gpu_avg_busy_permille;
     uint64_t gpu_freq_samples;
-} ErhaiTraceSummary;
+} PianoTraceSummary;
 
-static int erhaiCmpDouble(const void *a, const void *b) {
+static int pianoCmpDouble(const void *a, const void *b) {
     double da = *(const double *)a, db = *(const double *)b;
     return (da > db) - (da < db);
 }
 
-static inline void erhaiComputeDist(double *vals, size_t n, ErhaiDist *out) {
+static inline void pianoComputeDist(double *vals, size_t n, PianoDist *out) {
     memset(out, 0, sizeof(*out));
     out->n = n;
     if (!n) return;
     double sum = 0.0;
     for (size_t i = 0; i < n; ++i) sum += vals[i];
-    qsort(vals, n, sizeof(double), erhaiCmpDouble);
+    qsort(vals, n, sizeof(double), pianoCmpDouble);
     out->min_v = vals[0];
     out->max_v = vals[n - 1];
     out->mean = sum / (double)n;
@@ -65,40 +65,40 @@ static inline void erhaiComputeDist(double *vals, size_t n, ErhaiDist *out) {
     out->p99 = vals[(size_t)((n - 1) * 0.99)];
 }
 
-static inline double erhaiTicksToMs(uint64_t dt, uint32_t numer, uint32_t denom) {
+static inline double pianoTicksToMs(uint64_t dt, uint32_t numer, uint32_t denom) {
     if (!denom) return 0.0;
     return ((double)dt * (double)numer) / ((double)denom * 1e6);
 }
 
-static int erhaiCmpEntryTime(const void *a, const void *b) {
-    uint64_t ta = ((const ErhaiTraceEntry *)a)->t;
-    uint64_t tb = ((const ErhaiTraceEntry *)b)->t;
+static int pianoCmpEntryTime(const void *a, const void *b) {
+    uint64_t ta = ((const PianoTraceEntry *)a)->t;
+    uint64_t tb = ((const PianoTraceEntry *)b)->t;
     return (ta > tb) - (ta < tb);
 }
 
-// Extract valid entries in chronological order from a raw sysctl/file buffer (ErhaiTraceHeader + slots).
+// Extract valid entries in chronological order from a raw sysctl/file buffer (PianoTraceHeader + slots).
 // Returns 0 on success (caller frees *out_entries), non-zero on invalid header or allocation failure.
-static inline int erhaiTraceDecode(const uint8_t *buf, size_t len, ErhaiTraceHeader *hdr_out,
-                            ErhaiTraceEntry **out_entries, size_t *out_count, int *out_wrapped) {
+static inline int pianoTraceDecode(const uint8_t *buf, size_t len, PianoTraceHeader *hdr_out,
+                            PianoTraceEntry **out_entries, size_t *out_count, int *out_wrapped) {
     *out_entries = NULL;
     *out_count = 0;
     if (out_wrapped) *out_wrapped = 0;
-    if (!buf || len < sizeof(ErhaiTraceHeader)) return -1;
-    ErhaiTraceHeader h;
+    if (!buf || len < sizeof(PianoTraceHeader)) return -1;
+    PianoTraceHeader h;
     memcpy(&h, buf, sizeof(h));
-    if (h.magic != ERHAI_TRACE_MAGIC || h.version != ERHAI_TRACE_VERSION ||
-        h.entryBytes != sizeof(ErhaiTraceEntry)) {
+    if (h.magic != PIANO_TRACE_MAGIC || h.version != PIANO_TRACE_VERSION ||
+        h.entryBytes != sizeof(PianoTraceEntry)) {
         return -2;
     }
     if (hdr_out) *hdr_out = h;
     if (h.capacity == 0 || h.next == 0) return 0;
-    size_t need = sizeof(ErhaiTraceHeader) + (size_t)h.capacity * sizeof(ErhaiTraceEntry);
+    size_t need = sizeof(PianoTraceHeader) + (size_t)h.capacity * sizeof(PianoTraceEntry);
     if (len < need) return -3;
-    const ErhaiTraceEntry *slots = (const ErhaiTraceEntry *)(buf + sizeof(ErhaiTraceHeader));
+    const PianoTraceEntry *slots = (const PianoTraceEntry *)(buf + sizeof(PianoTraceHeader));
     size_t count = h.next < (uint64_t)h.capacity ? (size_t)h.next : (size_t)h.capacity;
     int wrapped = h.next > (uint64_t)h.capacity;
     if (out_wrapped) *out_wrapped = wrapped;
-    ErhaiTraceEntry *arr = (ErhaiTraceEntry *)malloc(count * sizeof(ErhaiTraceEntry));
+    PianoTraceEntry *arr = (PianoTraceEntry *)malloc(count * sizeof(PianoTraceEntry));
     if (!arr) return -4;
     size_t k = 0;
     if (!wrapped) {
@@ -108,30 +108,30 @@ static inline int erhaiTraceDecode(const uint8_t *buf, size_t len, ErhaiTraceHea
     } else {
         size_t start = (size_t)(h.next % (uint64_t)h.capacity);
         for (size_t i = 0; i < count; ++i) {
-            ErhaiTraceEntry e = slots[(start + i) % (size_t)h.capacity];
+            PianoTraceEntry e = slots[(start + i) % (size_t)h.capacity];
             if (e.kind != 0) arr[k++] = e;
         }
     }
-    if (k > 1) qsort(arr, k, sizeof(ErhaiTraceEntry), erhaiCmpEntryTime);
+    if (k > 1) qsort(arr, k, sizeof(PianoTraceEntry), pianoCmpEntryTime);
     *out_entries = arr;
     *out_count = k;
     return 0;
 }
 
-// Find the first kErhaiTraceShown (and optionally first kErhaiTraceSwapSubmit) strictly after start_abs.
+// Find the first kPianoTraceShown (and optionally first kPianoTraceSwapSubmit) strictly after start_abs.
 // Returns 1 if a shown event was found, 0 otherwise.
-static inline int erhaiTraceFindFirstShown(const ErhaiTraceEntry *disp, size_t n_disp, uint64_t start_abs,
+static inline int pianoTraceFindFirstShown(const PianoTraceEntry *disp, size_t n_disp, uint64_t start_abs,
                                     uint64_t *shown_abs, uint64_t *submit_abs) {
     if (shown_abs) *shown_abs = 0;
     if (submit_abs) *submit_abs = 0;
     int got_submit = 0;
     for (size_t i = 0; i < n_disp; ++i) {
         if (disp[i].t <= start_abs) continue;
-        if (!got_submit && disp[i].kind == kErhaiTraceSwapSubmit) {
+        if (!got_submit && disp[i].kind == kPianoTraceSwapSubmit) {
             if (submit_abs) *submit_abs = disp[i].t;
             got_submit = 1;
         }
-        if (disp[i].kind == kErhaiTraceShown) {
+        if (disp[i].kind == kPianoTraceShown) {
             if (shown_abs) *shown_abs = disp[i].t;
             return 1;
         }
@@ -139,12 +139,12 @@ static inline int erhaiTraceFindFirstShown(const ErhaiTraceEntry *disp, size_t n
     return 0;
 }
 
-typedef struct ErhaiVec {
+typedef struct PianoVec {
     double *data;
     size_t len, cap;
-} ErhaiVec;
+} PianoVec;
 
-static inline int erhaiVecPush(ErhaiVec *v, double x) {
+static inline int pianoVecPush(PianoVec *v, double x) {
     if (v->len == v->cap) {
         size_t ncap = v->cap ? v->cap * 2 : 256;
         double *nd = (double *)realloc(v->data, ncap * sizeof(double));
@@ -156,19 +156,19 @@ static inline int erhaiVecPush(ErhaiVec *v, double x) {
     return 0;
 }
 
-static inline void erhaiVecFree(ErhaiVec *v) {
+static inline void pianoVecFree(PianoVec *v) {
     free(v->data);
     v->data = NULL;
     v->len = v->cap = 0;
 }
 
-typedef struct ErhaiSwapRec {
+typedef struct PianoSwapRec {
     uint32_t swap_id;
     uint64_t submit_t;
     int valid;
-} ErhaiSwapRec;
+} PianoSwapRec;
 
-typedef struct ErhaiContentRec {
+typedef struct PianoContentRec {
     uint32_t content;
     uint32_t fence;
     uint64_t submit_t;
@@ -178,14 +178,14 @@ typedef struct ErhaiContentRec {
     uint64_t flip_done_t;
     uint32_t latch_us;
     int has_submit, has_program, has_fence_done, has_flip_req, has_flip_done, has_latch_us;
-} ErhaiContentRec;
+} PianoContentRec;
 
 // Analyze decoded GPU and display trace entries into a per-frame latency summary.
 // refresh_hz defaults to 120.0 if <= 0; long frames are intervals strictly > 2 refresh periods.
-static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_gpu, int gpu_wrapped,
-                                    const ErhaiTraceEntry *disp, size_t n_disp, int disp_wrapped,
+static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_gpu, int gpu_wrapped,
+                                    const PianoTraceEntry *disp, size_t n_disp, int disp_wrapped,
                                     uint32_t numer, uint32_t denom, double refresh_hz,
-                                    ErhaiTraceSummary *out) {
+                                    PianoTraceSummary *out) {
     memset(out, 0, sizeof(*out));
     out->gpu_events = n_gpu;
     out->display_events = n_disp;
@@ -194,18 +194,18 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     if (refresh_hz <= 0.0) refresh_hz = 120.0;
     out->long_frame_threshold_ms = (2000.0 / refresh_hz);
 
-    ErhaiVec v_frame = {0}, v_s2p = {0}, v_gpu = {0}, v_fwait = {0};
-    ErhaiVec v_f2f = {0}, v_flip = {0}, v_latch_us = {0}, v_p2s = {0}, v_s2s = {0}, v_gfreq = {0};
+    PianoVec v_frame = {0}, v_s2p = {0}, v_gpu = {0}, v_fwait = {0};
+    PianoVec v_f2f = {0}, v_flip = {0}, v_latch_us = {0}, v_p2s = {0}, v_s2s = {0}, v_gfreq = {0};
 
     // Index GPU submits and retires (arrays are sorted by time).
     size_t n_sub = 0, n_ret = 0;
     for (size_t i = 0; i < n_gpu; ++i) {
-        if (gpu[i].kind == kErhaiTraceGpuSubmit) ++n_sub;
-        else if (gpu[i].kind == kErhaiTraceGpuRetire) {
+        if (gpu[i].kind == kPianoTraceGpuSubmit) ++n_sub;
+        else if (gpu[i].kind == kPianoTraceGpuRetire) {
             ++n_ret;
             if (gpu[i].c) ++out->gpu_retire_polled; else ++out->gpu_retire_irq;
-        } else if (gpu[i].kind == kErhaiTraceGpuFreq) {
-            erhaiVecPush(&v_gfreq, (double)gpu[i].a);
+        } else if (gpu[i].kind == kPianoTraceGpuFreq) {
+            pianoVecPush(&v_gfreq, (double)gpu[i].a);
             if ((gpu[i].c & (1u << 16)) == 0) {
                 out->gpu_avg_busy_permille += (double)gpu[i].b;
                 ++out->gpu_freq_samples;
@@ -221,33 +221,33 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     GpuRet *rets = n_ret ? (GpuRet *)malloc(n_ret * sizeof(GpuRet)) : NULL;
     if ((n_sub && !subs) || (n_ret && !rets)) {
         free(subs); free(rets);
-        erhaiVecFree(&v_gfreq);
+        pianoVecFree(&v_gfreq);
         return -1;
     }
     size_t si = 0, ri = 0;
     for (size_t i = 0; i < n_gpu; ++i) {
-        if (gpu[i].kind == kErhaiTraceGpuSubmit) { subs[si].fence = gpu[i].a; subs[si].t = gpu[i].t; ++si; }
-        else if (gpu[i].kind == kErhaiTraceGpuRetire) {
+        if (gpu[i].kind == kPianoTraceGpuSubmit) { subs[si].fence = gpu[i].a; subs[si].t = gpu[i].t; ++si; }
+        else if (gpu[i].kind == kPianoTraceGpuRetire) {
             rets[ri].done = gpu[i].a; rets[ri].prev = gpu[i].b; rets[ri].t = gpu[i].t; ++ri;
         }
     }
 
     enum { kSwapSlots = 64, kContentSlots = 64 };
-    ErhaiSwapRec swaps[kSwapSlots];
-    ErhaiContentRec contents[kContentSlots];
+    PianoSwapRec swaps[kSwapSlots];
+    PianoContentRec contents[kContentSlots];
     memset(swaps, 0, sizeof(swaps));
     memset(contents, 0, sizeof(contents));
     size_t swap_cursor = 0, content_cursor = 0;
 
     uint64_t first_shown_t = 0, last_shown_t = 0;
     for (size_t i = 0; i < n_disp; ++i) {
-        const ErhaiTraceEntry *e = &disp[i];
-        if (e->kind == kErhaiTraceSwapSubmit) {
+        const PianoTraceEntry *e = &disp[i];
+        if (e->kind == kPianoTraceSwapSubmit) {
             swaps[swap_cursor].swap_id = e->a;
             swaps[swap_cursor].submit_t = e->t;
             swaps[swap_cursor].valid = 1;
             swap_cursor = (swap_cursor + 1) % kSwapSlots;
-        } else if (e->kind == kErhaiTraceSwapProgram) {
+        } else if (e->kind == kPianoTraceSwapProgram) {
             uint64_t sub_t = 0;
             int has_sub = 0;
             // Find the newest matching swap_id submitted at or before program time.
@@ -259,7 +259,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                     break;
                 }
             }
-            ErhaiContentRec *c = &contents[content_cursor];
+            PianoContentRec *c = &contents[content_cursor];
             memset(c, 0, sizeof(*c));
             c->content = e->c;
             c->fence = e->b;
@@ -267,9 +267,9 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
             c->has_program = 1;
             if (has_sub) { c->submit_t = sub_t; c->has_submit = 1; }
             content_cursor = (content_cursor + 1) % kContentSlots;
-        } else if (e->kind == kErhaiTraceFenceDone || e->kind == kErhaiTraceFlipRequest ||
-                   e->kind == kErhaiTraceFlipDone || e->kind == kErhaiTraceShown) {
-            ErhaiContentRec *c = NULL;
+        } else if (e->kind == kPianoTraceFenceDone || e->kind == kPianoTraceFlipRequest ||
+                   e->kind == kPianoTraceFlipDone || e->kind == kPianoTraceShown) {
+            PianoContentRec *c = NULL;
             for (size_t j = 0; j < kContentSlots; ++j) {
                 size_t idx = (content_cursor + kContentSlots - 1 - j) % kContentSlots;
                 if (contents[idx].has_program && contents[idx].content == e->a) {
@@ -277,44 +277,44 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                     break;
                 }
             }
-            if (e->kind == kErhaiTraceFenceDone && c && !c->has_fence_done && e->t >= c->program_t) {
+            if (e->kind == kPianoTraceFenceDone && c && !c->has_fence_done && e->t >= c->program_t) {
                 c->fence_done_t = e->t;
                 c->has_fence_done = 1;
-            } else if (e->kind == kErhaiTraceFlipRequest && c) {
+            } else if (e->kind == kPianoTraceFlipRequest && c) {
                 c->flip_req_t = e->t;
                 c->has_flip_req = 1;
-            } else if (e->kind == kErhaiTraceFlipDone && c) {
+            } else if (e->kind == kPianoTraceFlipDone && c) {
                 c->flip_done_t = e->t;
                 c->has_flip_done = 1;
                 if (e->b & (1u << 16)) {
                     c->latch_us = e->c;
                     c->has_latch_us = 1;
                 }
-            } else if (e->kind == kErhaiTraceShown) {
+            } else if (e->kind == kPianoTraceShown) {
                 ++out->shown_frames;
                 if (e->b) ++out->flipped_frames; else ++out->copied_frames;
                 if (last_shown_t && e->t >= last_shown_t) {
-                    double dt_ms = erhaiTicksToMs(e->t - last_shown_t, numer, denom);
-                    erhaiVecPush(&v_frame, dt_ms);
+                    double dt_ms = pianoTicksToMs(e->t - last_shown_t, numer, denom);
+                    pianoVecPush(&v_frame, dt_ms);
                     if (dt_ms > out->long_frame_threshold_ms) ++out->long_frames;
                 }
                 if (!first_shown_t) first_shown_t = e->t;
                 last_shown_t = e->t;
                 if (c) {
                     if (c->has_submit && c->program_t >= c->submit_t)
-                        erhaiVecPush(&v_s2p, erhaiTicksToMs(c->program_t - c->submit_t, numer, denom));
+                        pianoVecPush(&v_s2p, pianoTicksToMs(c->program_t - c->submit_t, numer, denom));
                     if (c->has_fence_done && c->fence_done_t >= c->program_t)
-                        erhaiVecPush(&v_fwait, erhaiTicksToMs(c->fence_done_t - c->program_t, numer, denom));
+                        pianoVecPush(&v_fwait, pianoTicksToMs(c->fence_done_t - c->program_t, numer, denom));
                     if (c->has_fence_done && c->has_flip_req && c->flip_req_t >= c->fence_done_t)
-                        erhaiVecPush(&v_f2f, erhaiTicksToMs(c->flip_req_t - c->fence_done_t, numer, denom));
+                        pianoVecPush(&v_f2f, pianoTicksToMs(c->flip_req_t - c->fence_done_t, numer, denom));
                     if (c->has_flip_req && c->has_flip_done && c->flip_done_t >= c->flip_req_t)
-                        erhaiVecPush(&v_flip, erhaiTicksToMs(c->flip_done_t - c->flip_req_t, numer, denom));
+                        pianoVecPush(&v_flip, pianoTicksToMs(c->flip_done_t - c->flip_req_t, numer, denom));
                     if (c->has_latch_us)
-                        erhaiVecPush(&v_latch_us, (double)c->latch_us);
+                        pianoVecPush(&v_latch_us, (double)c->latch_us);
                     if (e->t >= c->program_t)
-                        erhaiVecPush(&v_p2s, erhaiTicksToMs(e->t - c->program_t, numer, denom));
+                        pianoVecPush(&v_p2s, pianoTicksToMs(e->t - c->program_t, numer, denom));
                     if (c->has_submit && e->t >= c->submit_t)
-                        erhaiVecPush(&v_s2s, erhaiTicksToMs(e->t - c->submit_t, numer, denom));
+                        pianoVecPush(&v_s2s, pianoTicksToMs(e->t - c->submit_t, numer, denom));
                     if (c->fence != 0 && n_sub && n_ret) {
                         // Match GPU submit for c->fence (latest submit <= shown time) and earliest retire covering it.
                         uint64_t gsub_t = 0;
@@ -329,7 +329,7 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
                         if (found_sub) {
                             for (size_t r = 0; r < n_ret; ++r) {
                                 if (rets[r].t >= gsub_t && (int32_t)(rets[r].done - c->fence) >= 0) {
-                                    erhaiVecPush(&v_gpu, erhaiTicksToMs(rets[r].t - gsub_t, numer, denom));
+                                    pianoVecPush(&v_gpu, pianoTicksToMs(rets[r].t - gsub_t, numer, denom));
                                     break;
                                 }
                             }
@@ -341,35 +341,35 @@ static inline int erhaiTraceAnalyzeEntries(const ErhaiTraceEntry *gpu, size_t n_
     }
 
     if (out->shown_frames >= 2 && last_shown_t > first_shown_t) {
-        out->duration_s = erhaiTicksToMs(last_shown_t - first_shown_t, numer, denom) / 1000.0;
+        out->duration_s = pianoTicksToMs(last_shown_t - first_shown_t, numer, denom) / 1000.0;
         if (out->duration_s > 0.0) out->avg_fps = (double)(out->shown_frames - 1) / out->duration_s;
     }
     if (v_frame.len > 0) out->long_frame_pct = 100.0 * (double)out->long_frames / (double)v_frame.len;
 
-    erhaiComputeDist(v_frame.data, v_frame.len, &out->frame_ms);
-    erhaiComputeDist(v_s2p.data, v_s2p.len, &out->submit_to_program_ms);
-    erhaiComputeDist(v_gpu.data, v_gpu.len, &out->gpu_render_ms);
-    erhaiComputeDist(v_fwait.data, v_fwait.len, &out->fence_wait_ms);
-    erhaiComputeDist(v_f2f.data, v_f2f.len, &out->fence_to_flip_ms);
-    erhaiComputeDist(v_flip.data, v_flip.len, &out->flip_latch_ms);
-    erhaiComputeDist(v_latch_us.data, v_latch_us.len, &out->dpu_latch_us);
-    erhaiComputeDist(v_p2s.data, v_p2s.len, &out->program_to_shown_ms);
-    erhaiComputeDist(v_s2s.data, v_s2s.len, &out->submit_to_shown_ms);
-    erhaiComputeDist(v_gfreq.data, v_gfreq.len, &out->gpu_freq_mhz);
+    pianoComputeDist(v_frame.data, v_frame.len, &out->frame_ms);
+    pianoComputeDist(v_s2p.data, v_s2p.len, &out->submit_to_program_ms);
+    pianoComputeDist(v_gpu.data, v_gpu.len, &out->gpu_render_ms);
+    pianoComputeDist(v_fwait.data, v_fwait.len, &out->fence_wait_ms);
+    pianoComputeDist(v_f2f.data, v_f2f.len, &out->fence_to_flip_ms);
+    pianoComputeDist(v_flip.data, v_flip.len, &out->flip_latch_ms);
+    pianoComputeDist(v_latch_us.data, v_latch_us.len, &out->dpu_latch_us);
+    pianoComputeDist(v_p2s.data, v_p2s.len, &out->program_to_shown_ms);
+    pianoComputeDist(v_s2s.data, v_s2s.len, &out->submit_to_shown_ms);
+    pianoComputeDist(v_gfreq.data, v_gfreq.len, &out->gpu_freq_mhz);
 
     free(subs); free(rets);
-    erhaiVecFree(&v_frame); erhaiVecFree(&v_s2p); erhaiVecFree(&v_gpu); erhaiVecFree(&v_fwait);
-    erhaiVecFree(&v_f2f); erhaiVecFree(&v_flip); erhaiVecFree(&v_latch_us);
-    erhaiVecFree(&v_p2s); erhaiVecFree(&v_s2s); erhaiVecFree(&v_gfreq);
+    pianoVecFree(&v_frame); pianoVecFree(&v_s2p); pianoVecFree(&v_gpu); pianoVecFree(&v_fwait);
+    pianoVecFree(&v_f2f); pianoVecFree(&v_flip); pianoVecFree(&v_latch_us);
+    pianoVecFree(&v_p2s); pianoVecFree(&v_s2s); pianoVecFree(&v_gfreq);
     return 0;
 }
 
-static inline void erhaiPrintDistJson(FILE *fp, const char *name, const ErhaiDist *d, int comma) {
+static inline void pianoPrintDistJson(FILE *fp, const char *name, const PianoDist *d, int comma) {
     fprintf(fp, "  \"%s\": {\"n\": %zu, \"min\": %.3f, \"p50\": %.3f, \"p95\": %.3f, \"p99\": %.3f, \"max\": %.3f, \"mean\": %.3f}%s\n",
             name, d->n, d->min_v, d->p50, d->p95, d->p99, d->max_v, d->mean, comma ? "," : "");
 }
 
-static inline void erhaiPrintTraceSummaryJson(FILE *fp, const ErhaiTraceSummary *s) {
+static inline void pianoPrintTraceSummaryJson(FILE *fp, const PianoTraceSummary *s) {
     fprintf(fp, "{\n");
     fprintf(fp, "  \"gpu_events\": %llu, \"gpu_wrapped\": %d,\n",
             (unsigned long long)s->gpu_events, s->gpu_wrapped);
@@ -384,16 +384,16 @@ static inline void erhaiPrintTraceSummaryJson(FILE *fp, const ErhaiTraceSummary 
             (unsigned long long)s->gpu_retire_irq, (unsigned long long)s->gpu_retire_polled);
     fprintf(fp, "  \"gpu_avg_busy_permille\": %.1f, \"gpu_freq_samples\": %llu,\n",
             s->gpu_avg_busy_permille, (unsigned long long)s->gpu_freq_samples);
-    erhaiPrintDistJson(fp, "frame_ms", &s->frame_ms, 1);
-    erhaiPrintDistJson(fp, "submit_to_program_ms", &s->submit_to_program_ms, 1);
-    erhaiPrintDistJson(fp, "gpu_render_ms", &s->gpu_render_ms, 1);
-    erhaiPrintDistJson(fp, "fence_wait_ms", &s->fence_wait_ms, 1);
-    erhaiPrintDistJson(fp, "fence_to_flip_ms", &s->fence_to_flip_ms, 1);
-    erhaiPrintDistJson(fp, "flip_latch_ms", &s->flip_latch_ms, 1);
-    erhaiPrintDistJson(fp, "dpu_latch_us", &s->dpu_latch_us, 1);
-    erhaiPrintDistJson(fp, "program_to_shown_ms", &s->program_to_shown_ms, 1);
-    erhaiPrintDistJson(fp, "submit_to_shown_ms", &s->submit_to_shown_ms, 1);
-    erhaiPrintDistJson(fp, "gpu_freq_mhz", &s->gpu_freq_mhz, 0);
+    pianoPrintDistJson(fp, "frame_ms", &s->frame_ms, 1);
+    pianoPrintDistJson(fp, "submit_to_program_ms", &s->submit_to_program_ms, 1);
+    pianoPrintDistJson(fp, "gpu_render_ms", &s->gpu_render_ms, 1);
+    pianoPrintDistJson(fp, "fence_wait_ms", &s->fence_wait_ms, 1);
+    pianoPrintDistJson(fp, "fence_to_flip_ms", &s->fence_to_flip_ms, 1);
+    pianoPrintDistJson(fp, "flip_latch_ms", &s->flip_latch_ms, 1);
+    pianoPrintDistJson(fp, "dpu_latch_us", &s->dpu_latch_us, 1);
+    pianoPrintDistJson(fp, "program_to_shown_ms", &s->program_to_shown_ms, 1);
+    pianoPrintDistJson(fp, "submit_to_shown_ms", &s->submit_to_shown_ms, 1);
+    pianoPrintDistJson(fp, "gpu_freq_mhz", &s->gpu_freq_mhz, 0);
     fprintf(fp, "}\n");
 }
 

@@ -11,7 +11,7 @@ class KeyboardService(unittest.TestCase):
     def setUpClass(cls):
         root = Path(__file__).resolve().parents[1]
         keyboard = root.parents[2] / 'board/piano/keyboard'
-        spec = json.loads((keyboard / 'ErhaiKeyboard.json').read_bytes())
+        spec = json.loads((keyboard / 'PianoKeyboard.json').read_bytes())
         cls.io_class = spec['personalities']['PianoKeyboard']['IOClass']
         cls.driver = (keyboard / 'PianoKeyboard.cpp').read_text()
         cls.policy = (root / 'Sm8750Policy.cpp').read_text()

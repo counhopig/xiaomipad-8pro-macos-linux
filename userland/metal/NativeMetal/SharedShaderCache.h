@@ -23,7 +23,7 @@ inline std::string sharedShaderCacheDirectory() {
             passwd user{}, *found=nullptr;
             std::vector<char> bytes(16384);
             if (getpwuid_r(getuid(), &user, bytes.data(), bytes.size(), &found) || !found || !user.pw_dir) return {};
-            root = std::string(user.pw_dir) + "/Library/Caches/org.erhai.metal";
+            root = std::string(user.pw_dir) + "/Library/Caches/org.piano.metal";
         }
         mkdir(root.c_str(), 0700);
         struct stat st = {};

@@ -16,7 +16,7 @@
 #include <pexpert/pexpert.h>
 #include "Sm8750BitI2c.h"
 #include "Ktz8866Logic.h"
-#include "ErhaiBacklightBoard.h"
+#include "PianoBacklightBoard.h"
 
 namespace {
 using sm8750i2c::BitI2c;
@@ -185,8 +185,8 @@ class NativeProperties {
 
 }  // namespace
 
-class ErhaiBacklight : public IOService {
-    OSDeclareDefaultStructors(ErhaiBacklight)
+class PianoBacklight : public IOService {
+    OSDeclareDefaultStructors(PianoBacklight)
     Lamp lamps[2];
     IOLock *stateLock = nullptr;
     IOLock *hwLock = nullptr;
@@ -208,9 +208,9 @@ public:
     using IOService::callPlatformFunction;
     IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
-OSDefineMetaClassAndStructors(ErhaiBacklight, IOService)
+OSDefineMetaClassAndStructors(PianoBacklight, IOService)
 
-bool ErhaiBacklight::publish(unsigned code, bool calibration) {
+bool PianoBacklight::publish(unsigned code, bool calibration) {
     const uint32_t lo = kPanel[kMinLevel].nits, hi = kPanel[kLastLevel].nits;
     const uint32_t nits = code ? kPanel[nearest(code, true)].nits : 0;
     NativeProperties params(*this);
@@ -231,24 +231,24 @@ bool ErhaiBacklight::publish(unsigned code, bool calibration) {
         setProperty("backlight-control", true);
 }
 
-void ErhaiBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
+void PianoBacklight::recordReadback(const Lamp::State readback[2], bool ok, unsigned code, bool on, uint64_t seq) {
     for (unsigned i = 0; i < 2; ++i) {
-        setProperty(i == 0 ? "erhai-primary-code" : "erhai-secondary-code", uint64_t(readback[i].code), 32);
-        setProperty(i == 0 ? "erhai-primary-control" : "erhai-secondary-control", uint64_t(readback[i].id), 32);
-        setProperty(i == 0 ? "erhai-primary-sinks" : "erhai-secondary-sinks", uint64_t(readback[i].sinks), 32);
+        setProperty(i == 0 ? "piano-primary-code" : "piano-secondary-code", uint64_t(readback[i].code), 32);
+        setProperty(i == 0 ? "piano-primary-control" : "piano-secondary-control", uint64_t(readback[i].id), 32);
+        setProperty(i == 0 ? "piano-primary-sinks" : "piano-secondary-sinks", uint64_t(readback[i].sinks), 32);
     }
     const bool done = ok && publish(on ? code : 0, false);
     if (!done) {
         IOLockLock(stateLock);
         const uint64_t errs = ++failures;
         IOLockUnlock(stateLock);
-        setProperty("erhai-backlight-errors", errs, 64);
+        setProperty("piano-backlight-errors", errs, 64);
     }
-    setProperty("erhai-backlight-applied", done);
-    setProperty("erhai-backlight-request", seq, 64);
+    setProperty("piano-backlight-applied", done);
+    setProperty("piano-backlight-request", seq, 64);
 }
 
-bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
+bool PianoBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
     IOLockLock(hwLock);
     LampArrayIo io{lamps};
     const bool ok = pianobacklight::syncLamps(
@@ -273,13 +273,13 @@ bool ErhaiBacklight::syncNow(Lamp::State readback[2], bool *okOut) {
     return ok;
 }
 
-void ErhaiBacklight::applyCall(thread_call_param_t arg, thread_call_param_t) {
-    auto *self = static_cast<ErhaiBacklight *>(arg);
+void PianoBacklight::applyCall(thread_call_param_t arg, thread_call_param_t) {
+    auto *self = static_cast<PianoBacklight *>(arg);
     Lamp::State readback[2]{};
     (void)self->syncNow(readback);
 }
 
-IOReturn ErhaiBacklight::request(bool powerRequest, int64_t value, bool sync) {
+IOReturn PianoBacklight::request(bool powerRequest, int64_t value, bool sync) {
     IOLockLock(stateLock);
     if (!policy.ready) { IOLockUnlock(stateLock); return kIOReturnNotReady; }
     if (powerRequest) policy.displayPower = value != 0;
@@ -294,7 +294,7 @@ IOReturn ErhaiBacklight::request(bool powerRequest, int64_t value, bool sync) {
     return syncNow(readback) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
-IOReturn ErhaiBacklight::setPowerState(unsigned long powerStateOrdinal, IOService *) {
+IOReturn PianoBacklight::setPowerState(unsigned long powerStateOrdinal, IOService *) {
     const bool wake = powerStateOrdinal != 0;
     IOLockLock(stateLock);
     if (!policy.ready) { IOLockUnlock(stateLock); return kIOPMAckImplied; }
@@ -314,15 +314,15 @@ IOReturn ErhaiBacklight::setPowerState(unsigned long powerStateOrdinal, IOServic
     return kIOPMAckImplied;
 }
 
-IOReturn ErhaiBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
-    if (name && name->isEqualTo("ErhaiBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
-    if (name && name->isEqualTo("ErhaiBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
+IOReturn PianoBacklight::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) {
+    if (name && name->isEqualTo("PianoBacklightNits")) return request(false, int32_t(uintptr_t(p1)), false);
+    if (name && name->isEqualTo("PianoBacklightDisplay")) return request(true, uintptr_t(p1) != 0, p4 != nullptr);
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
 }
 
-bool ErhaiBacklight::start(IOService *provider) {
+bool PianoBacklight::start(IOService *provider) {
     unsigned enabled = 0;
-    if (!PE_parse_boot_argn("erhai-backlight", &enabled, sizeof(enabled)) || enabled != 2) return false;
+    if (!PE_parse_boot_argn("piano-backlight", &enabled, sizeof(enabled)) || enabled != 2) return false;
     if (!IOService::start(provider)) return false;
     stateLock = IOLockAlloc();
     hwLock = IOLockAlloc();
@@ -332,7 +332,7 @@ bool ErhaiBacklight::start(IOService *provider) {
     if (!stateLock || !hwLock || !work || !lamps[0].acquire(0) || !lamps[1].acquire(1) ||
         !pianobacklight::readLampState(io, 0, s[0]) || !pianobacklight::readLampState(io, 1, s[1]) ||
         !s[0].validId() || !s[1].validId()) {
-        IOLog("ErhaiBacklight: KTZ8866 probe failed (id 0x%x/0x%x)\n", unsigned(s[0].id), unsigned(s[1].id));
+        IOLog("PianoBacklight: KTZ8866 probe failed (id 0x%x/0x%x)\n", unsigned(s[0].id), unsigned(s[1].id));
         shutdown();
         return false;
     }
@@ -360,13 +360,13 @@ bool ErhaiBacklight::start(IOService *provider) {
     if (registerPowerDriver(this, states, 2) == kIOReturnSuccess) changePowerStateTo(1);
 
     registerService();
-    IOLog("ErhaiBacklight: paired KTZ8866 ready (id 0x%x/0x%x), inherited code %u, display power %u, en 0x%x/0x%x\n",
+    IOLog("PianoBacklight: paired KTZ8866 ready (id 0x%x/0x%x), inherited code %u, display power %u, en 0x%x/0x%x\n",
           unsigned(rb[0].id), unsigned(rb[1].id), policy.target, unsigned(policy.displayPower),
           unsigned(rb[0].sinks), unsigned(rb[1].sinks));
     return true;
 }
 
-void ErhaiBacklight::shutdown() {
+void PianoBacklight::shutdown() {
     bool wasReady = false;
     if (stateLock) {
         IOLockLock(stateLock);
@@ -395,8 +395,8 @@ void ErhaiBacklight::shutdown() {
     }
     for (Lamp &lamp : lamps) lamp.close();
 }
-void ErhaiBacklight::stop(IOService *provider) { shutdown(); IOService::stop(provider); }
-void ErhaiBacklight::free() {
+void PianoBacklight::stop(IOService *provider) { shutdown(); IOService::stop(provider); }
+void PianoBacklight::free() {
     shutdown();
     if (stateLock) { IOLockFree(stateLock); stateLock = nullptr; }
     if (hwLock) { IOLockFree(hwLock); hwLock = nullptr; }

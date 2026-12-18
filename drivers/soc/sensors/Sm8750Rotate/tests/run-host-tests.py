@@ -78,7 +78,7 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         out = Path(tmp)
         subprocess.run([sys.executable, PKG.parent / 'board-header.py', ROOT / 'boards/piano/board.toml',
-                        out / 'ErhaiSensorsBoard.h'], check=True)
+                        out / 'PianoSensorsBoard.h'], check=True)
         INCLUDES.extend(['-I', str(out)])
         if 'c' in want:
             c_tests(out)

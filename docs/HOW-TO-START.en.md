@@ -70,7 +70,7 @@ export LD_LIBRARY_PATH=$HOME/.local/lib   # if liblzfse is installed under ~/.lo
 # 1) Optional: zero-write RAM diagnostic boot image only (no partition writes)
 python3 tools/build collection --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano
 python3 tools/build boot --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano \
-  --development --reset-after 60 --boot-arg erhai-reset-to=bootloader
+  --development --reset-after 60 --boot-arg piano-reset-to=bootloader
 
 # 2) Full android-macos persistent install bundle (~22 GiB)
 python3 tools/build bundle \
@@ -167,7 +167,7 @@ On a recent build with these tools, run each command separately in Terminal. Kee
 ```sh
 /usr/local/bin/piano-bench cpu 5 8
 /usr/local/bin/piano-bench stream 64 10 8
-/opt/erhai/libexec/erhai-metal-probe fp32
+/opt/piano/libexec/piano-metal-probe fp32
 ```
 
 The CPU command runs one thread and then eight threads for five seconds each. STREAM reports effective memory bandwidth. After checking its output, the FP32 probe reports GPU execution time in `gpu_ms` and host submission plus wait time in `commit_wait_ms`. These short tests do not establish sustained performance or use the NPU.

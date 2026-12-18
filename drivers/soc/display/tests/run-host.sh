@@ -8,10 +8,10 @@ WARN="-Wall -Wextra -Werror"
 SAN="${SAN_FLAGS--fsanitize=address,undefined -fno-sanitize-recover=all}"
 FLAGS="$WARN $SAN"
 
-python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/ErhaiDpuBoard.h"
+python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/PianoDpuBoard.h"
 
 if [ -f "drivers/soc/display/tests/board-limits.py" ]; then
-  python3 drivers/soc/display/tests/board-limits.py "$OUT/ErhaiDpuBoard.h"
+  python3 drivers/soc/display/tests/board-limits.py "$OUT/PianoDpuBoard.h"
 fi
 
 $CXX_BIN -std=c++20 -O1 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
@@ -146,7 +146,7 @@ $CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
 
 if [ -f "boards/piano/board.toml" ] && [ -f "drivers/soc/display/tests/piano-panel.cpp" ]; then
   mkdir -p "$OUT/piano"
-  python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/piano/ErhaiDpuBoard.h"
+  python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/piano/PianoDpuBoard.h"
   $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT/piano" -I"drivers/soc/display/Sm8750Dpu" \
     drivers/soc/display/tests/piano-panel.cpp -o "$OUT/piano-panel"
   "$OUT/piano-panel"

@@ -30,20 +30,20 @@ PROJECT_MOUNTS = (
     'System/Library/Extensions',
     'System/Library/LaunchAgents',
     'System/Library/LaunchDaemons',
-    'opt/erhai',
+    'opt/piano',
 )
 # Shared Data directories stay writable: a component staged in one goes to the image's tree, and the paths text files name are
 # rewritten. The third field keeps a link at the old path, for programs run by name or seen in the Finder and the display override.
 RELOCATED = (
-    ('usr/local/bin/', 'opt/erhai/bin/', True),
-    ('usr/local/libexec/', 'opt/erhai/libexec/', False),
-    ('Library/PrivilegedHelperTools/', 'opt/erhai/libexec/', False),
-    ('Applications/', 'opt/erhai/Applications/', True),
+    ('usr/local/bin/', 'opt/piano/bin/', True),
+    ('usr/local/libexec/', 'opt/piano/libexec/', False),
+    ('Library/PrivilegedHelperTools/', 'opt/piano/libexec/', False),
+    ('Applications/', 'opt/piano/Applications/', True),
     ('Library/LaunchDaemons/', 'System/Library/LaunchDaemons/', False),
     ('Library/LaunchAgents/', 'System/Library/LaunchAgents/', False),
-    ('Library/Displays/', 'opt/erhai/share/Displays/', True),
+    ('Library/Displays/', 'opt/piano/share/Displays/', True),
 )
-RELOCATED_LIST = 'opt/erhai/share/relocated'
+RELOCATED_LIST = 'opt/piano/share/relocated'
 
 
 def relocate(files, work):
@@ -184,22 +184,22 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
         target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)
-    for name in ('adreno-firmware', 'erhai-metal-probe'):
+    for name in ('adreno-firmware', 'piano-metal-probe'):
         add(graphics / name, 'Library/PrivilegedHelperTools/' + name, mode=0o755)
     add(PROJECT / 'userland/firmware-loader/org.unixnu.adreno-firmware.plist',
         'Library/LaunchDaemons/org.unixnu.adreno-firmware.plist')
-    add(PROJECT / 'image/project-links.sh', 'opt/erhai/libexec/erhai-project-links', mode=0o755)
-    add(PROJECT / 'image/org.erhai.project-links.plist', 'System/Library/LaunchDaemons/org.erhai.project-links.plist')
-    add(PROJECT / 'image/erhai-persist.sh', 'opt/erhai/libexec/erhai-persist', mode=0o755)
-    add(PROJECT / 'image/org.erhai.persist.plist', 'System/Library/LaunchDaemons/org.erhai.persist.plist')
-    add(PROJECT / 'image/org.erhai.boot-healthy.plist', 'System/Library/LaunchAgents/org.erhai.boot-healthy.plist')
+    add(PROJECT / 'image/project-links.sh', 'opt/piano/libexec/piano-project-links', mode=0o755)
+    add(PROJECT / 'image/org.piano.project-links.plist', 'System/Library/LaunchDaemons/org.piano.project-links.plist')
+    add(PROJECT / 'image/piano-persist.sh', 'opt/piano/libexec/piano-persist', mode=0o755)
+    add(PROJECT / 'image/org.piano.persist.plist', 'System/Library/LaunchDaemons/org.piano.persist.plist')
+    add(PROJECT / 'image/org.piano.boot-healthy.plist', 'System/Library/LaunchAgents/org.piano.boot-healthy.plist')
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
-    add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
+    add(PROJECT / 'image/bringup/piano-state.sh', 'opt/piano/libexec/piano-state.sh', mode=0o755)
     if os.environ.get('BOARD', 'piano') == 'piano':
         dev_name = work / 'piano-device-name'
         dev_name.write_text('Xiaomi Pad 8 Pro\nXiaomi-Pad-8-Pro\n', encoding='utf-8')
-        add(dev_name, 'opt/erhai/share/device-name', mode=0o644)
+        add(dev_name, 'opt/piano/share/device-name', mode=0o644)
     add(*display_override(work))
 
     for item in options.get('file', []):

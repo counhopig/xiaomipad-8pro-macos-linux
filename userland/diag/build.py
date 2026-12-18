@@ -44,7 +44,7 @@ def build(work):
     cli_bin.parent.mkdir(parents=True, exist_ok=True)
 
     info = {
-        'CFBundleIdentifier': 'org.erhai.hardware-diag',
+        'CFBundleIdentifier': 'org.piano.hardware-diag',
         'CFBundleExecutable': 'HardwareDiag',
         'CFBundleName': 'HardwareDiag',
         'CFBundleDisplayName': 'Hardware Diagnostics',
@@ -82,7 +82,7 @@ def build(work):
         *common_frameworks,
     ], check=True)
     subprocess.run([
-        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.erhai.hardware-diag',
+        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.piano.hardware-diag',
         str(app_bin),
     ], check=True)
     app_bin.chmod(0o755)
@@ -93,7 +93,7 @@ def build(work):
         *common_frameworks,
     ], check=True)
     subprocess.run([
-        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.erhai.hardware-diag-cli',
+        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.piano.hardware-diag-cli',
         str(cli_bin),
     ], check=True)
     cli_bin.chmod(0o755)

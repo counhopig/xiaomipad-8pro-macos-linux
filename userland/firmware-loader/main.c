@@ -65,7 +65,7 @@ int main(void)
     }
     IONotificationPortDestroy(port);
     if (result == 0) {
-        const char *probe = "/opt/erhai/libexec/erhai-metal-probe";
+        const char *probe = "/opt/piano/libexec/piano-metal-probe";
         execl(probe, probe, (char *)NULL);
         perror(probe);
     }

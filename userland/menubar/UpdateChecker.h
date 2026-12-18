@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Privacy-preserving GitHub Releases update checker and changelog panel for ErhaiStatus.
+// Privacy-preserving GitHub Releases update checker and changelog panel for PianoStatus.
 #import <AppKit/AppKit.h>
 
 NS_ASSUME_NONNULL_BEGIN
 
-typedef NS_ENUM(NSInteger, ErhaiUpdateState) {
-    ErhaiUpdateStateIdle = 0,
-    ErhaiUpdateStateChecking,
-    ErhaiUpdateStateUpToDate,
-    ErhaiUpdateStateAvailable,
-    ErhaiUpdateStateFailed,
+typedef NS_ENUM(NSInteger, PianoUpdateState) {
+    PianoUpdateStateIdle = 0,
+    PianoUpdateStateChecking,
+    PianoUpdateStateUpToDate,
+    PianoUpdateStateAvailable,
+    PianoUpdateStateFailed,
 };
 
-@interface ErhaiReleaseEntry : NSObject
+@interface PianoReleaseEntry : NSObject
 @property (nonatomic, copy) NSString *tagName;
 @property (nonatomic, copy) NSString *displayVersion;
 @property (nonatomic, copy) NSString *name;
@@ -20,9 +20,9 @@ typedef NS_ENUM(NSInteger, ErhaiUpdateState) {
 @property (nonatomic, copy) NSString *htmlURL;
 @end
 
-@interface ErhaiUpdateController : NSObject
+@interface PianoUpdateController : NSObject
 
-@property (nonatomic, readonly) ErhaiUpdateState state;
+@property (nonatomic, readonly) PianoUpdateState state;
 @property (nonatomic, readonly, copy, nullable) NSString *latestAvailableVersion;
 @property (nonatomic, copy, nullable) void (^onStateChange)(void);
 

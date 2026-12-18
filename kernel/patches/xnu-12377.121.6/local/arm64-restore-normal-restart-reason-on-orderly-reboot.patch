@@ -38,7 +38,7 @@ index 3cd6fca..5609773 100644
 @@ -975,6 +975,7 @@ ml_read_psci_conduit(void)
  #include <arm64/sm8750_pm.h>
  #include "sm8750_guard_policy.h"
- #include "erhai_halt_policy.h"
+ #include "piano_halt_policy.h"
 +#include "sm8750_orderly_policy.h"
  #define GH_WDT_CONTROL  0x86000005ULL
  #define GH_WDT_STATUS   0x86000006ULL
@@ -53,7 +53,7 @@ index 3cd6fca..5609773 100644
 - * itself: PSCI SYSTEM_RESET, or SYSTEM_OFF for a power-off, and stops pinging, so the watchdog bites within 32 s if the firmware
 - * refuses. The restart reason is left as it is (sm8750_restart_begin).
 + * left to finish it but the kernel. If the armed boot guard holds bootloader until its health decision, an orderly restart or
-+ * power-off restores the restart reason to normal (after the milestone exec, never for RB_PANIC or erhai-reset-to=bootloader)
++ * power-off restores the restart reason to normal (after the milestone exec, never for RB_PANIC or piano-reset-to=bootloader)
 + * before starting the sm8750-reboot-grace watchdog deadline.
   */
 -void sm8750_reboot_begin(int halt);
@@ -76,7 +76,7 @@ index 3cd6fca..5609773 100644
 +		break;
 +	case SM8750_ORDERLY_NORMAL:
 +		if (!sm8750_orderly_claim(&sm8750_restart_word)) {
-+			printf("erhai-boot-guard: an orderly %s (reboot(2)) at %llu ms, but a restart began (%s) or a guard write "
++			printf("piano-boot-guard: an orderly %s (reboot(2)) at %llu ms, but a restart began (%s) or a guard write "
 +			    "is in flight: the restart reason is left as it is\n",
 +			    halt ? "power-off" : "restart", now / NSEC_PER_MSEC, sm8750_restart_who);
 +			sm8750_restart_begin("reboot(2)", 0);
@@ -84,7 +84,7 @@ index 3cd6fca..5609773 100644
 +		}
 +		sm8750_restart_ns = now;
 +		sm8750_restart_who = "reboot(2)";
-+		err = sm8750_set_restart_reason(0, "erhai-boot-guard");
++		err = sm8750_set_restart_reason(0, "piano-boot-guard");
 +		sm8750_orderly_release(&sm8750_restart_word);
 +		sm8750_guard_reason_err = err;
 +		if (err == 0) {
@@ -93,12 +93,12 @@ index 3cd6fca..5609773 100644
 +		sm8750_guard_decided_ns = now;
 +		sm8750_guard_state = SM8750_GUARD_HEALTHY;
 +		if (err == 0) {
-+			printf("erhai-boot-guard: an orderly %s (reboot(2)) at %llu ms after the exec of %s: restart reason normal\n",
++			printf("piano-boot-guard: an orderly %s (reboot(2)) at %llu ms after the exec of %s: restart reason normal\n",
 +			    halt ? "power-off" : "restart",
 +			    milestone != 0 ? (now - milestone) / NSEC_PER_MSEC : now / NSEC_PER_MSEC,
 +			    milestone != 0 ? sm8750_guard_exec_name : "nothing (uptime)");
 +		} else {
-+			printf("erhai-boot-guard: an orderly %s (reboot(2)): the restart reason write failed (%d): it stays %s\n",
++			printf("piano-boot-guard: an orderly %s (reboot(2)): the restart reason write failed (%d): it stays %s\n",
 +			    halt ? "power-off" : "restart", err, sm8750_guard_reason_name(sm8750_guard_reason));
 +		}
 +		break;
@@ -106,14 +106,14 @@ index 3cd6fca..5609773 100644
 +		why = "RB_PANIC";
 +		break;
 +	case SM8750_ORDERLY_KEEP:
-+		why = "erhai-reset-to";
++		why = "piano-reset-to";
 +		break;
 +	default:
 +		why = "no exec of the milestone yet";
 +		break;
 +	}
 +	if (why != NULL) {
-+		printf("erhai-boot-guard: an orderly %s (reboot(2)) at %llu ms: %s, the restart reason stays %s\n",
++		printf("piano-boot-guard: an orderly %s (reboot(2)) at %llu ms: %s, the restart reason stays %s\n",
 +		    halt ? "power-off" : "restart", now / NSEC_PER_MSEC, why,
 +		    sm8750_guard_reason_name(sm8750_guard_reason));
 +		sm8750_restart_begin("reboot(2)", 0);
@@ -122,7 +122,7 @@ index 3cd6fca..5609773 100644
 -	sm8750_reboot_ns = sm8750_guard_uptime_ns();
 -	sm8750_restart_begin("reboot(2)", 0);
 +	sm8750_reboot_ns = now;
- 	printf("erhai-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
+ 	printf("piano-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
  	    sm8750_reboot_ns / NSEC_PER_MSEC, sm8750_reboot_halt ? "power-off" : "restart", sm8750_reboot_grace_s);
  }
 diff --git a/osfmk/arm64/sm8750_orderly_policy.h b/osfmk/arm64/sm8750_orderly_policy.h
@@ -141,20 +141,20 @@ index 0000000..294cae8
 +
 +#include <stdbool.h>
 +#include <stdint.h>
-+#include "erhai_halt_policy.h"
++#include "piano_halt_policy.h"
 +
 +enum sm8750_orderly_action {
 +	SM8750_ORDERLY_NONE = 0,         /* guard is not armed */
 +	SM8750_ORDERLY_NORMAL,           /* restore restart reason to normal (0) */
 +	SM8750_ORDERLY_ALREADY_NORMAL,   /* restart reason is already normal (0) */
 +	SM8750_ORDERLY_PANIC,            /* RB_PANIC: keep current restart reason */
-+	SM8750_ORDERLY_KEEP,             /* erhai-reset-to=bootloader keeps bootloader */
++	SM8750_ORDERLY_KEEP,             /* piano-reset-to=bootloader keeps bootloader */
 +	SM8750_ORDERLY_NO_MILESTONE,     /* milestone exec not seen yet */
 +};
 +
 +/*
 + * Decide whether an orderly reboot(2) under an armed boot guard should restore
-+ * the PMIC restart reason to normal (0). If erhai-reset-to=normal already set
++ * the PMIC restart reason to normal (0). If piano-reset-to=normal already set
 + * current_reason == 0 at boot, no extra SPMI write is needed.
 + */
 +static inline enum sm8750_orderly_action
@@ -197,11 +197,11 @@ diff --git a/osfmk/arm64/sm8750_pm.h b/osfmk/arm64/sm8750_pm.h
 index 624c067..02f3f97 100644
 --- a/osfmk/arm64/sm8750_pm.h
 +++ b/osfmk/arm64/sm8750_pm.h
-@@ -80,6 +80,7 @@ size_t erhai_boot_guard_format(char *buf, size_t len);
+@@ -80,6 +80,7 @@ size_t piano_boot_guard_format(char *buf, size_t len);
   */
  void sm8750_restart_begin(const char *who, int wait);
  int sm8750_restart_started(void);
 +void sm8750_reboot_begin(int halt, int panic);
- /* k27 0069: erhai-psci-halt, PE_halt_restart through PSCI; machdep.erhai_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
- int erhai_psci_halt_get(void);
- int erhai_psci_halt_set(int on);
+ /* k27 0069: piano-psci-halt, PE_halt_restart through PSCI; machdep.piano_psci_halt (get 0/1; set 0 done, -1/-2/-3 refused). */
+ int piano_psci_halt_get(void);
+ int piano_psci_halt_set(int on);

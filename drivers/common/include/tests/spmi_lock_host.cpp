@@ -3,7 +3,7 @@
 //   - the protocol alone: take/give, nesting, the counts, the interrupt mask balanced, the bound's take-over, a lost hold;
 //   - the primitives against one channel: the command word, the byte packing, the retries outside the hold, the drain after a
 //     timeout inside it, a denied read final, readStable;
-//   - concurrency: threads that each run one kext's own accessor (Sm8750Wifi's, Sm8750Power's and ErhaiButtons's SpmiObserver.h,
+//   - concurrency: threads that each run one kext's own accessor (Sm8750Wifi's, Sm8750Power's and PianoButtons's SpmiObserver.h,
 //     Sm8750Thermal's PmicAdc.h Bus, Sm8750Torch's TorchCore.h write) at once against a model of the arbiter with one command engine
 //     per EE: a command stored while another is in flight is dropped, and every observer channel shows the engine's last read data
 //     (the two failures of the 2026-11-12/13 probes: an error status, and "ok" with another register's value). Without the lock
@@ -21,7 +21,7 @@
 #include "Sm8750Spmi.h"
 #include "../../../soc/wifi/Sm8750Wifi/SpmiObserver.h"
 #include "../../../soc/power/Sm8750Power/SpmiObserver.h"
-#include "../../../board/piano/input/ErhaiButtons/SpmiObserver.h"
+#include "../../../board/piano/input/PianoButtons/SpmiObserver.h"
 #include "../../../soc/thermal/PmicAdc.h"
 #include "../../../soc/torch/TorchCore.h"
 
@@ -432,7 +432,7 @@ void delay(void *, unsigned us) { hostDelay(us); }
 const Io io = {nullptr, rd, wr, delay};
 }  // namespace powerio
 namespace inputio {
-using namespace erhaibuttons;
+using namespace pianobuttons;
 uint32_t rd(void *, Window w, uint32_t off) { return w == Window::obsv ? obsvRd(off) : w == Window::core ? coreRd(off) : 0; }
 void wr(void *, Window w, uint32_t off, uint32_t v)
 {
@@ -491,7 +491,7 @@ static void reader(int kind, unsigned seed, unsigned count, Tally &t)
     switch (kind) {
       case 0: ok = sm8750wifi::spmiRead(wifiio::io, apid, reg, v, bytes) == sm8750wifi::ReadResult::ok; break;
       case 1: ok = sm8750power::spmiRead(powerio::io, apid, reg, v, bytes) == sm8750power::ReadResult::ok; break;
-      case 2: ok = erhaibuttons::spmiRead8(inputio::io, apid, reg, v) == erhaibuttons::ReadResult::ok; break;
+      case 2: ok = pianobuttons::spmiRead8(inputio::io, apid, reg, v) == pianobuttons::ReadResult::ok; break;
       default: ok = bus.readApid(apid, reg, v, bytes) == sm8750thermal::adc::Err::none; break;
     }
     ++t.reads;

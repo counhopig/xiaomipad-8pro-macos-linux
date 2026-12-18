@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /*
- * Pure installed-OS inventory decoding and request validation for ErhaiBootMailbox.
+ * Pure installed-OS inventory decoding and request validation for PianoBootMailbox.
  * Compiles identically in XNU C++17 and host unit tests.
  */
 #pragma once
@@ -10,7 +10,7 @@
 
 #include "../../../boot/stage0/handoff.h"
 
-static inline bool erhai_boot_decode_installed_os(const uint8_t *bytes, size_t len, uint32_t *out)
+static inline bool piano_boot_decode_installed_os(const uint8_t *bytes, size_t len, uint32_t *out)
 {
     if (!out) {
         return false;
@@ -27,17 +27,17 @@ static inline bool erhai_boot_decode_installed_os(const uint8_t *bytes, size_t l
     return true;
 }
 
-static inline bool erhai_boot_have_android(uint32_t installed_os)
+static inline bool piano_boot_have_android(uint32_t installed_os)
 {
     return stage0_os_installed(installed_os, STAGE0_ID_ANDROID) != 0;
 }
 
-static inline bool erhai_boot_have_linux(uint32_t installed_os)
+static inline bool piano_boot_have_linux(uint32_t installed_os)
 {
     return stage0_os_installed(installed_os, STAGE0_ID_LINUX) != 0;
 }
 
-static inline bool erhai_boot_request_allowed(uint32_t installed_os, unsigned target)
+static inline bool piano_boot_request_allowed(uint32_t installed_os, unsigned target)
 {
     if (!stage0_id_is_request_target(target)) {
         return false;

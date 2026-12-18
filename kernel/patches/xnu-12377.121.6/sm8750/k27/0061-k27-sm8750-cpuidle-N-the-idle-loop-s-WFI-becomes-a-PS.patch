@@ -12,7 +12,7 @@ clear, no local-timer-stop), so CPU_SUSPEND returns to the caller: ret 0x4 (core
 
 - osfmk/arm64/sm8750_pm.c: sm8750-cpuidle=N (1 ret, 2 + cl5, 3 + ss3): at cpu_idle's WFI, the deepest level whose
   min-residency fits before cpu_data rtcPop and whose exit latency fits every hold (sm8750_cpuidle_latency_hold, for
-  ErhaiTouch's DMA reads), else WFI. Domain states as Linux's cpuidle-psci-domain sends them (read as the specification):
+  PianoTouch's DMA reads), else WFI. Domain states as Linux's cpuidle-psci-domain sends them (read as the specification):
   only from the last CPU of the cluster / of all, the domain's param in place of the CPU's, every CPU of the domain clear of
   its deadline; OS-initiated mode set at boot from the boot CPU when PSCI_FEATURES(CPU_SUSPEND) has bit 0
   (sm8750-cpuidle-pc=1 keeps platform-coordinated); a DENIED falls back to the CPU state at once; a state rejected as
@@ -193,7 +193,7 @@ index 0000000..c0abfe0
 + *
 + * Choice: the deepest enabled level up to sm8750-cpuidle=N whose min-residency fits before the CPU's next timer deadline
 + * (cpu_data rtcPop, what XNU programmed the decrementer with) and whose exit latency fits every latency hold
-+ * (sm8750_cpuidle_latency_hold: ErhaiTouch's DMA reads, 2000 us), else WFI.
++ * (sm8750_cpuidle_latency_hold: PianoTouch's DMA reads, 2000 us), else WFI.
 + *
 + * sm8750-cpuidle-pd=1 (experimental) asks for the CPU state as a power-down (StateType set). Gunyah then restarts the vCPU at the
 + * entry point with the MMU off (vcpu_warm_reset): the reset vector, resume_idle_cpu, start_cpu and arm_init_idle_cpu, XNU's path
@@ -880,7 +880,7 @@ index 0000000..0e7f830
 +int sm8750_cpuidle_level(void);
 +int sm8750_cpuidle_set_level(int level);
 +/*
-+ * An exit-latency hold: while held, no idle state slower than MAX_EXIT_US to leave is entered (ErhaiTouch's DMA reads: 2000,
++ * An exit-latency hold: while held, no idle state slower than MAX_EXIT_US to leave is entered (PianoTouch's DMA reads: 2000,
 + * which keeps the CPU subsystem out of ss3 and its 4400 us exit). Returns a handle for the release, -1 when the 8 slots are
 + * taken. Thread or interrupt context; cheap. Native kexts link it by name (the KC builder resolves kernel symbols).
 + */

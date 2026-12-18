@@ -4,7 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "Sc96231Logic.h"
-#include "ErhaiPenChargerBoard.h"
+#include "PianoPenChargerBoard.h"
 
 namespace {
 

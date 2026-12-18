@@ -10,9 +10,9 @@ import sys
 
 def build(work):
     source = Path(__file__).resolve().parent
-    obj = work / 'erhai-bt-probe.o'
-    ent = work / 'erhai-bt-probe.entitlements.plist'
-    target = work / 'install/usr/local/bin/erhai-bt-probe'
+    obj = work / 'piano-bt-probe.o'
+    ent = work / 'piano-bt-probe.entitlements.plist'
+    target = work / 'install/usr/local/bin/piano-bt-probe'
     target.parent.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
     ent.write_bytes(plistlib.dumps({
@@ -21,14 +21,14 @@ def build(work):
     }))
     subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
                     '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
-                    '-c', source / 'erhai-bt-probe.m', '-o', obj], check=True)
+                    '-c', source / 'piano-bt-probe.m', '-o', obj], check=True)
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
                     '-syslibroot', sdk, '-o', target, obj,
                     '-framework', 'Foundation', '-framework', 'IOBluetooth',
                     '-framework', 'CoreBluetooth', '-framework', 'CoreAudio',
                     '-lobjc', '-lSystem'], check=True)
     subprocess.run([signer, 'sign', '--config-file', '/dev/null',
-                    '--binary-identifier', 'org.erhai.bt-probe',
+                    '--binary-identifier', 'org.piano.bt-probe',
                     '--entitlements-xml-file', ent, target], check=True)
     target.chmod(0o755)
 

@@ -3,8 +3,8 @@
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-#include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
-extern "C" ErhaiTraceRing erhai_trace_gpu;
+#include "FrameTrace.h"   /* piano: the frame timeline ring (Sm8750Gpu.cpp), off by default */
+extern "C" PianoTraceRing piano_trace_gpu;
 #endif
 
 extern "C" {
@@ -249,13 +249,13 @@ void A830Dcvs::noteFenceDeadline(uint32_t fence,uint64_t deadlineNs)
             deadlineInbox_[i].triggerNs=triggerNs;
             __atomic_store_n(&deadlineInbox_[i].state,2u,__ATOMIC_RELEASE);
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-            if(erhaiTraceOn(&erhai_trace_gpu)) {
+            if(pianoTraceOn(&piano_trace_gpu)) {
                 const uint64_t now=env_.nowNs(env_.context);
                 const uint64_t remDeadlineUs=deadlineNs>now?(deadlineNs-now)/1000u:0u;
                 const uint64_t remTriggerUs=triggerNs>now?(triggerNs-now)/1000u:0u;
                 const uint32_t b=remDeadlineUs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(remDeadlineUs);
                 const uint32_t trigClamped=remTriggerUs>0xFFFFFFu?0xFFFFFFu:uint32_t(remTriggerUs);
-                erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,fence,b,trigClamped<<8);
+                pianoTraceSlow(&piano_trace_gpu,kPianoTraceGpuDeadline,fence,b,trigClamped<<8);
             }
 #endif
             env_.wake(env_.context);
@@ -388,7 +388,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
 #endif
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
         const bool traceIdleExit=wasIdle && __atomic_load_n(&submits_,__ATOMIC_RELAXED)!=seenSubmits_ &&
-                                 erhaiTraceOn(&erhai_trace_gpu);
+                                 pianoTraceOn(&piano_trace_gpu);
         const uint64_t idleSpanMs=traceIdleExit && now>=lastWindow_?(now-lastWindow_)/NsPerMs:0;
         const uint8_t idleOldLevel=level_;
 #endif
@@ -405,7 +405,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
             const uint32_t a=exitUs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(exitUs);
             const uint32_t b=idleSpanMs>0xFFFFFFFFu?0xFFFFFFFFu:uint32_t(idleSpanMs);
             const uint32_t c=uint32_t(idleOldLevel)|uint32_t(level_)<<8|uint32_t(bus_)<<16|(waking?1u<<24:0u);
-            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuIdleExit,a,b,c);
+            pianoTraceSlow(&piano_trace_gpu,kPianoTraceGpuIdleExit,a,b,c);
         }
 #endif
 #if defined(ADRENO830_MACOS) || defined(ADRENO830_HOST_TEST)
@@ -614,9 +614,9 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         deadlineBoostLevel_=0;
         deadlineBoostUntil_=0;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-        if(erhaiTraceOn(&erhai_trace_gpu)) {
+        if(pianoTraceOn(&piano_trace_gpu)) {
             const uint8_t nextLevel=wanted(now);
-            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,0,khz(nextLevel)/1000,
+            pianoTraceSlow(&piano_trace_gpu,kPianoTraceGpuDeadline,0,khz(nextLevel)/1000,
                            2u|uint32_t(expiredFrom)<<8|uint32_t(nextLevel)<<16);
         }
 #else
@@ -672,10 +672,10 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
         deadlineBoostActive_=true;
         ++stats_.deadlineBoosts;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-        if(erhaiTraceOn(&erhai_trace_gpu)) {
+        if(pianoTraceOn(&piano_trace_gpu)) {
             const uint8_t boostBus=deadlineBoostLevel_>=1 && deadlineBoostLevel_<=table_.count
                 ?table_.levels[deadlineBoostLevel_-1].bus_max:0;
-            erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuDeadline,triggerFence,khz(deadlineBoostLevel_)/1000,
+            pianoTraceSlow(&piano_trace_gpu,kPianoTraceGpuDeadline,triggerFence,khz(deadlineBoostLevel_)/1000,
                            1u|uint32_t(level_)<<8|uint32_t(deadlineBoostLevel_)<<16|uint32_t(boostBus)<<24);
         }
 #else
@@ -755,7 +755,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     account(now);
     level_=level;bus_=bus;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
+    pianoTrace(&piano_trace_gpu,kPianoTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
 #endif
     ++stats_.votes;
     adreno830_status_add32(&adreno830_status.votes,1);
@@ -854,7 +854,7 @@ void A830Dcvs::periodic(uint64_t now)
     adreno830_status_dcvs(khz(level_)/1000,stats_.busyPermille,level_,bus_,khz(floor_)/1000,khz(ceiling())/1000,1,table_.count,
                           residency);
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
+    pianoTrace(&piano_trace_gpu,kPianoTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
 #endif
 }
 

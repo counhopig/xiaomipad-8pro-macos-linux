@@ -1050,8 +1050,8 @@ struct TestOps {
     ~SmmuGuard() { b.smmuHeld=false; }
   };
   bool rearReset(bool high) {
-    CHECK(ERHAI_CAMERA_REAR_RESET_PPID==0x88c);
-    bool ok=erhaicamera::pmicReset(high,
+    CHECK(PIANO_CAMERA_REAR_RESET_PPID==0x88c);
+    bool ok=pianocamera::pmicReset(high,
       [&](uint8_t reg,uint8_t &value) { value=b.resetRegs[reg]; return true; },
       [&](uint8_t reg,uint8_t value) { b.resetRegs[reg]=value; return true; });
     b.rearReleased=ok && high;
@@ -1364,7 +1364,7 @@ static void testStream(bool front, bool live, bool full=false) {
   else if (!r.ops.kept.empty()) {
     const size_t pixels=size_t(res.width/2)*(res.height/2);
     std::vector<float> work(pixels*3); std::vector<uint8_t> rgb(pixels*3),bgra(pixels*4); Sm8750IspStats st{};
-    CHECK(erhaiPreview(r.ops.kept.data(),res.width,res.height,res.stats.stride,kSensorBayer,64,1,
+    CHECK(pianoPreview(r.ops.kept.data(),res.width,res.height,res.stats.stride,kSensorBayer,64,1,
                       work.data(),rgb.data(),bgra.data(),&st)==0);
     CHECK(st.width==res.width/2 && st.height==res.height/2 && bgra[3]==255 && bgra[0]>0);
     CHECK(abs(int(bgra[0])-int(bgra[1]))<8 && abs(int(bgra[1])-int(bgra[2]))<8);
@@ -1388,7 +1388,7 @@ static void testFailures() {
     verify(r.b);
   }
   std::map<unsigned,uint8_t> regs;
-  CHECK(!erhaicamera::pmicReset(true,[&](uint8_t,uint8_t &v){v=0xff;return true;},
+  CHECK(!pianocamera::pmicReset(true,[&](uint8_t,uint8_t &v){v=0xff;return true;},
                                    [&](uint8_t r,uint8_t v){regs[r]=v;return true;}));
 }
 static void testClient() {

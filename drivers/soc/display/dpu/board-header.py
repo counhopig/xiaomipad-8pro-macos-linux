@@ -176,7 +176,7 @@ def generate(board):
     boot_mode_index = [mode['hz'] for mode in panel['modes']].index(panel['boot_hz'])
 
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once',
-             '#include <stdint.h>', f'#define ERHAI_DPU_PANEL_NAME {json.dumps(panel["model"])}',
+             '#include <stdint.h>', f'#define PIANO_DPU_PANEL_NAME {json.dumps(panel["model"])}',
              'namespace sm8750dpu {']
     for name, field in [('kPanelWidth', 'width'), ('kPanelHeight', 'height'), ('kSplashStride', 'stride')]:
         lines.append(f'constexpr uint32_t {name} = {geometry["framebuffer-" + field]};')

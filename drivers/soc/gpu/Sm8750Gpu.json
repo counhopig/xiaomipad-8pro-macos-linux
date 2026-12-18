@@ -1,6 +1,6 @@
 {
   "name": "Sm8750Gpu",
-  "bundle": "org.erhai.driver.Sm8750Gpu",
+  "bundle": "org.piano.driver.Sm8750Gpu",
   "version": "1.0.0",
   "objects": "@OUT@/native-kexts/Sm8750Gpu/objects.json",
   "start": "_native_kext_start",
@@ -16,14 +16,14 @@
   },
   "personalities": {
     "Sm8750Gpu": {
-      "CFBundleIdentifier": "org.erhai.driver.Sm8750Gpu",
+      "CFBundleIdentifier": "org.piano.driver.Sm8750Gpu",
       "IOClass": "Sm8750Gpu",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,
       "IOMatchCategory": "Sm8750Gpu"
     },
     "AGXAccelerator": {
-      "CFBundleIdentifier": "org.erhai.driver.Sm8750Gpu",
+      "CFBundleIdentifier": "org.piano.driver.Sm8750Gpu",
       "IOClass": "AGXAccelerator",
       "IOProviderClass": "NativeAdrenoGpuPublished",
       "IOMatchCategory": "IOAccelerator",

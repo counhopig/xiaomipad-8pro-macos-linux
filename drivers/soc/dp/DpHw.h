@@ -90,7 +90,7 @@ constexpr uint32_t kPanOwner = 0x800c, kPanNotify = 0x16, kNotifyBytes = 32, kPo
 constexpr uint16_t kSvidDp = 0xff01;
 enum Mux : uint8_t { kMuxNone = 0, kMuxUsb3 = 1, kMuxDp4 = 2, kMuxUsb3Dp = 3, kMuxTunnel = 4 };
 
-// Board DP endpoint permits RBR, HBR, HBR2 and HBR3 (sm8750-erhai.dts).
+// Board DP endpoint permits RBR, HBR, HBR2 and HBR3 (sm8750-piano.dts).
 // 8b/10b: a lane carries rate x 8 / 10 of payload.
 constexpr uint32_t kRateRbr = 1620, kRateHbr = 2700, kRateHbr2 = 5400, kRateMaxMbps = 8100;
 

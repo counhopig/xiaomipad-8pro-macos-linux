@@ -32,7 +32,7 @@ def cdhash(binary):
     raise ValueError('Unsigned executable')
 
 
-def trust_bundle(hashes, original, namespace='org.erhai.trustcache'):
+def trust_bundle(hashes, original, namespace='org.piano.trustcache'):
     """Prepend a v2 TrustCache module for hashes to an existing TrustCache bundle."""
     unique = sorted({bytes(h) for h in hashes})
     if not unique or any(len(h) != 20 for h in unique):

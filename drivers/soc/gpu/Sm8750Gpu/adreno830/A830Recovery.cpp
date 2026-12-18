@@ -344,7 +344,7 @@ bool A830Recovery::watchdogTick(uint64_t now)
     }
     power_->accessEnd(true);
     const uint64_t ib1=uint64_t(hi)<<32|lo;
-    constexpr uint32_t kHangProgressRetries=3;  /* Linux erhai-v1.0.2 msm_gpu.h:241 DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
+    constexpr uint32_t kHangProgressRetries=3;  /* Linux piano-v1.0.2 msm_gpu.h:241 DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
     if(!wdArmed_ || fence!=wdFence_) {
         wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
         wdLastProgress_=now;wdProgressRetries_=0;

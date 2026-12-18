@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// System metrics reader for ErhaiStatus: lightweight Mach CPU/VM counters,
+// System metrics reader for PianoStatus: lightweight Mach CPU/VM counters,
 // 64-bit NET_RT_IFLIST2 live network throughput + packet/IPv4 telemetry,
 // sorted CPU cluster frequency domains, GPU/display/storage/uptime state,
 // and AppleSmartBattery power telemetry.
@@ -11,7 +11,7 @@ typedef struct {
     double totalPercent;
     double userPercent;
     double systemPercent;
-} ErhaiCpuSample;
+} PianoCpuSample;
 
 typedef struct {
     BOOL valid;
@@ -22,19 +22,19 @@ typedef struct {
     uint64_t compressedBytes;
     uint64_t availableBytes;
     double usedPercent;
-} ErhaiMemSample;
+} PianoMemSample;
 
-typedef NS_ENUM(NSInteger, ErhaiNetLinkKind) {
-    ErhaiNetLinkNone = 0,
-    ErhaiNetLinkWiFi,
-    ErhaiNetLinkEthernet,
-    ErhaiNetLinkCellular,
+typedef NS_ENUM(NSInteger, PianoNetLinkKind) {
+    PianoNetLinkNone = 0,
+    PianoNetLinkWiFi,
+    PianoNetLinkEthernet,
+    PianoNetLinkCellular,
 };
 
 typedef struct {
     BOOL valid;
     BOOL activeLink;
-    ErhaiNetLinkKind primaryKind;
+    PianoNetLinkKind primaryKind;
     char primaryInterface[16];
     uint64_t rxBytesPerSec;
     uint64_t txBytesPerSec;
@@ -43,7 +43,7 @@ typedef struct {
     uint64_t totalRxPackets;
     uint64_t totalTxPackets;
     uint64_t totalErrors;
-} ErhaiNetSample;
+} PianoNetSample;
 
 typedef struct {
     unsigned cores;
@@ -53,15 +53,15 @@ typedef struct {
     double tempC;
     BOOL tempValid;
     BOOL valid;
-} ErhaiClusterInfo;
+} PianoClusterInfo;
 
-enum { kErhaiMaxClusters = 4 };
+enum { kPianoMaxClusters = 4 };
 
 typedef struct {
     unsigned clusterCount;
-    ErhaiClusterInfo clusters[kErhaiMaxClusters];
+    PianoClusterInfo clusters[kPianoMaxClusters];
     BOOL cpuModeValid;
-    int cpuMode;          // kern.erhai_cpu.mode: 0 boot, 1 fixed, 2 load governor
+    int cpuMode;          // kern.piano_cpu.mode: 0 boot, 1 fixed, 2 load governor
     BOOL cpuTempValid;
     double cpuTempC;      // Sm8750Thermal hottest-cpu-deci-c / 10.0
     BOOL speedLimitValid;
@@ -100,7 +100,7 @@ typedef struct {
     uint64_t uptimeSeconds;
     uint32_t lastResetUsbStep;   // Sm8750UsbHost sm8750-usbhost-last-step: the previous boot reset during a USB host loan (0: none)
     char kernelRelease[32];
-} ErhaiMenuDetails;
+} PianoMenuDetails;
 
 typedef struct {
     BOOL valid;
@@ -120,7 +120,7 @@ typedef struct {
     uint32_t systemVoltageInMv;
     uint32_t systemCurrentInMa;
 
-    // Fast-charge policy, SC8541 2:1 charge pump, and dual-pack gauge telemetry (ErhaiPower).
+    // Fast-charge policy, SC8541 2:1 charge pump, and dual-pack gauge telemetry (PianoPower).
     BOOL fastChargeKnown;
     BOOL pumpPresent;
     BOOL pumpSwitching;
@@ -139,18 +139,18 @@ typedef struct {
     int packACurrMa;
     int packBVoltMv;
     int packBCurrMa;
-} ErhaiPowerSample;
+} PianoPowerSample;
 
 NS_ASSUME_NONNULL_BEGIN
 
-@interface ErhaiMetricsCollector : NSObject
+@interface PianoMetricsCollector : NSObject
 
 - (instancetype)init;
-- (ErhaiCpuSample)sampleCpu;
-- (ErhaiMemSample)sampleMemory;
-- (ErhaiNetSample)sampleNetwork;
-- (ErhaiMenuDetails)sampleMenuDetailsForPrimaryInterface:(nullable const char *)primaryIf;
-- (ErhaiPowerSample)readPowerFull:(BOOL)full;
+- (PianoCpuSample)sampleCpu;
+- (PianoMemSample)sampleMemory;
+- (PianoNetSample)sampleNetwork;
+- (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(nullable const char *)primaryIf;
+- (PianoPowerSample)readPowerFull:(BOOL)full;
 
 @end
 

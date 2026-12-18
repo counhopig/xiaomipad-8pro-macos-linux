@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro commit 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
-// SM8750 registers; board values come from ErhaiCameraBoard.h.
+// SM8750 registers; board values come from PianoCameraBoard.h.
 #pragma once
 #include <stdint.h>
-#include "ErhaiCameraBoard.h"
+#include "PianoCameraBoard.h"
 #include "SmartSens.h"
 
 namespace sm8750camera {
@@ -78,15 +78,15 @@ constexpr unsigned kGdscPollUs = 2000;
 constexpr uint32_t kCcDrvAhb = 0x113c4, kCcDrvXo = 0x113c0, kCcGdscClk = 0x1137c, kCcSleepClk = 0x11398;
 // Branches (CBCR offsets; all BRANCH_HALT: CLK_OFF follows the enable within Linux's bound).
 constexpr uint32_t kCcCamTopAhb = 0x113ac, kCcCamTopFastAhb = 0x1139c, kCcCoreAhb = 0x11360, kCcCci0 = 0x11284, kCcCci1 = 0x112a0,
-                   kCcCsid = 0x112d8, kCcCsidCsiphyRx = 0x10020, kCcRearPhy = erhaicamera::phyBranch(ERHAI_CAMERA_REAR_PHY), kCcRearTimer = erhaicamera::phyTimerBranch(ERHAI_CAMERA_REAR_PHY),
-                   kCcFrontPhy = erhaicamera::phyBranch(ERHAI_CAMERA_FRONT_PHY), kCcFrontTimer = erhaicamera::phyTimerBranch(ERHAI_CAMERA_FRONT_PHY), kCcCamnocRtAxi = 0x11300, kCcIfeLite = 0x11168,
+                   kCcCsid = 0x112d8, kCcCsidCsiphyRx = 0x10020, kCcRearPhy = pianocamera::phyBranch(PIANO_CAMERA_REAR_PHY), kCcRearTimer = pianocamera::phyTimerBranch(PIANO_CAMERA_REAR_PHY),
+                   kCcFrontPhy = pianocamera::phyBranch(PIANO_CAMERA_FRONT_PHY), kCcFrontTimer = pianocamera::phyTimerBranch(PIANO_CAMERA_FRONT_PHY), kCcCamnocRtAxi = 0x11300, kCcIfeLite = 0x11168,
                    kCcIfeLiteAhb = 0x111a8, kCcIfeLiteCsid = 0x11194, kCcIfeLiteCphyRx = 0x111a4, kCcTfe0Main = 0x11030;
 constexpr unsigned kBranchPollUs = 500;
 // RCGs (CMD at +0: bit 31 ROOT_OFF, bit 1 ROOT_EN, bit 0 UPDATE; CFG at +4: 4:0 half divider (2 d - 1; 0 and 1 divide by 1), 10:8
 // source, 13:12 M/N mode; M +8, N +0xc, D +0x10). Source 0 is the XO (19.2 MHz) in every camcc parent map and in cambistmclkcc's;
 // the reset value of CFG is 0: XO, undivided.
 constexpr uint32_t kCcSlowAhbRcg = 0x10100, kCcFastAhbRcg = 0x100dc, kCcCci0Rcg = 0x1126c, kCcCphyRxRcg = 0x11068, kCcCsidRcg = 0x112c0,
-                   kCcRearTimerRcg = erhaicamera::phyTimerRcg(ERHAI_CAMERA_REAR_PHY), kCcFrontTimerRcg = erhaicamera::phyTimerRcg(ERHAI_CAMERA_FRONT_PHY), kCcCamnocRtAxiRcg = 0x112e8, kCcIfeLiteRcg = 0x11150,
+                   kCcRearTimerRcg = pianocamera::phyTimerRcg(PIANO_CAMERA_REAR_PHY), kCcFrontTimerRcg = pianocamera::phyTimerRcg(PIANO_CAMERA_FRONT_PHY), kCcCamnocRtAxiRcg = 0x112e8, kCcIfeLiteRcg = 0x11150,
                    kCcIfeLiteCsidRcg = 0x1117c, kCcXoRcg = 0x11364;
 constexpr uint32_t kRcgRootOff = 1u << 31, kRcgRootEn = 1u << 1, kRcgUpdate = 1u << 0;
 constexpr uint32_t kRcgCfg = 4, kRcgM = 8, kRcgN = 0xc, kRcgD = 0x10;
@@ -158,23 +158,23 @@ struct Pin {
 };
 // Active-state drive and bias from the board pinctrl groups.
 constexpr Pin kPins[] = {
- {"cci-sda", ERHAI_CAMERA_REAR_SDA, PinRole::i2cSda, 1, ERHAI_CAMERA_REAR_DRIVE_MA, ERHAI_CAMERA_BUS_PULL},
- {"cci-scl", ERHAI_CAMERA_REAR_SCL, PinRole::i2cScl, 1, ERHAI_CAMERA_REAR_DRIVE_MA, ERHAI_CAMERA_BUS_PULL},
- {"rear-mclk", ERHAI_CAMERA_REAR_MCLK_GPIO, PinRole::mclk, 1, ERHAI_CAMERA_REAR_DRIVE_MA, 0},
- {"front-sda", ERHAI_CAMERA_FRONT_SDA, PinRole::i2cSda, 1, 2, ERHAI_CAMERA_BUS_PULL},
- {"front-scl", ERHAI_CAMERA_FRONT_SCL, PinRole::i2cScl, 1, 2, ERHAI_CAMERA_BUS_PULL},
- {"front-mclk", ERHAI_CAMERA_FRONT_MCLK_GPIO, PinRole::mclk, 1, 2, 0},
- {"front-reset", ERHAI_CAMERA_FRONT_RESET_GPIO, PinRole::reset, 0, 2, 0},
-#ifdef ERHAI_CAMERA_REAR_RESET_GPIO
- {"rear-reset", ERHAI_CAMERA_REAR_RESET_GPIO, PinRole::reset, 0, 2, 0},
- {"rear-avdd", ERHAI_CAMERA_REAR_AVDD_GPIO, PinRole::supplyEnable, 0, 2, 0},
- {"front-avdd", ERHAI_CAMERA_FRONT_AVDD_GPIO, PinRole::supplyEnable, 0, 2, 0},
+ {"cci-sda", PIANO_CAMERA_REAR_SDA, PinRole::i2cSda, 1, PIANO_CAMERA_REAR_DRIVE_MA, PIANO_CAMERA_BUS_PULL},
+ {"cci-scl", PIANO_CAMERA_REAR_SCL, PinRole::i2cScl, 1, PIANO_CAMERA_REAR_DRIVE_MA, PIANO_CAMERA_BUS_PULL},
+ {"rear-mclk", PIANO_CAMERA_REAR_MCLK_GPIO, PinRole::mclk, 1, PIANO_CAMERA_REAR_DRIVE_MA, 0},
+ {"front-sda", PIANO_CAMERA_FRONT_SDA, PinRole::i2cSda, 1, 2, PIANO_CAMERA_BUS_PULL},
+ {"front-scl", PIANO_CAMERA_FRONT_SCL, PinRole::i2cScl, 1, 2, PIANO_CAMERA_BUS_PULL},
+ {"front-mclk", PIANO_CAMERA_FRONT_MCLK_GPIO, PinRole::mclk, 1, 2, 0},
+ {"front-reset", PIANO_CAMERA_FRONT_RESET_GPIO, PinRole::reset, 0, 2, 0},
+#ifdef PIANO_CAMERA_REAR_RESET_GPIO
+ {"rear-reset", PIANO_CAMERA_REAR_RESET_GPIO, PinRole::reset, 0, 2, 0},
+ {"rear-avdd", PIANO_CAMERA_REAR_AVDD_GPIO, PinRole::supplyEnable, 0, 2, 0},
+ {"front-avdd", PIANO_CAMERA_FRONT_AVDD_GPIO, PinRole::supplyEnable, 0, 2, 0},
 #endif
 };
 constexpr unsigned kPinCount = sizeof kPins / sizeof kPins[0];
 enum : unsigned {
   kPinCciSda, kPinCciScl, kPinRearMclk, kPinFrontSda, kPinFrontScl, kPinFrontMclk, kPinFrontReset,
-#ifdef ERHAI_CAMERA_REAR_RESET_GPIO
+#ifdef PIANO_CAMERA_REAR_RESET_GPIO
   kPinRearReset, kPinRearAvdd, kPinFrontAvdd,
 #endif
 };
@@ -192,17 +192,17 @@ struct Rail {
   bool voted;   // false: read only
 };
 constexpr Rail kRails[] = {
- ERHAI_CAMERA_RAIL_0, ERHAI_CAMERA_RAIL_1, ERHAI_CAMERA_RAIL_2,
- ERHAI_CAMERA_RAIL_3, ERHAI_CAMERA_RAIL_4, ERHAI_CAMERA_RAIL_5,
- ERHAI_CAMERA_RAIL_6, ERHAI_CAMERA_RAIL_7,
-#ifdef ERHAI_CAMERA_RAIL_8
- ERHAI_CAMERA_RAIL_8,
+ PIANO_CAMERA_RAIL_0, PIANO_CAMERA_RAIL_1, PIANO_CAMERA_RAIL_2,
+ PIANO_CAMERA_RAIL_3, PIANO_CAMERA_RAIL_4, PIANO_CAMERA_RAIL_5,
+ PIANO_CAMERA_RAIL_6, PIANO_CAMERA_RAIL_7,
+#ifdef PIANO_CAMERA_RAIL_8
+ PIANO_CAMERA_RAIL_8,
 #endif
 };
 constexpr unsigned kRailCount = sizeof kRails / sizeof kRails[0];
 enum : unsigned {
   kRailRearVddd, kRailRearVddio, kRailRearAfvdd, kRailFrontVddio, kRailFrontDvdd,
-#ifndef ERHAI_CAMERA_FRONT_AVDD_GPIO
+#ifndef PIANO_CAMERA_FRONT_AVDD_GPIO
   kRailFrontAvdd,
 #endif
   kRailCsiphy1p2, kRailL1f, kRailL3i
@@ -268,16 +268,16 @@ struct SensorFacts {
   uint32_t linkHz;
 };
 constexpr SensorFacts kSensors[2] = {
-  {"rear", ERHAI_CAMERA_REAR_PART, ERHAI_CAMERA_REAR_ADDRESS, ERHAI_CAMERA_REAR_ID_REG, ERHAI_CAMERA_REAR_ID_VALUE,
-   ERHAI_CAMERA_REAR_MCLK, ERHAI_CAMERA_REAR_MCLK_HZ, ERHAI_CAMERA_REAR_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_REAR_LINK_HZ},
-  {"front", ERHAI_CAMERA_FRONT_PART, ERHAI_CAMERA_FRONT_ADDRESS, ERHAI_CAMERA_FRONT_ID_REG, ERHAI_CAMERA_FRONT_ID_VALUE,
-   ERHAI_CAMERA_FRONT_MCLK, ERHAI_CAMERA_FRONT_MCLK_HZ, ERHAI_CAMERA_FRONT_PHY, ERHAI_CAMERA_LANES, ERHAI_CAMERA_FRONT_LINK_HZ},
+  {"rear", PIANO_CAMERA_REAR_PART, PIANO_CAMERA_REAR_ADDRESS, PIANO_CAMERA_REAR_ID_REG, PIANO_CAMERA_REAR_ID_VALUE,
+   PIANO_CAMERA_REAR_MCLK, PIANO_CAMERA_REAR_MCLK_HZ, PIANO_CAMERA_REAR_PHY, PIANO_CAMERA_LANES, PIANO_CAMERA_REAR_LINK_HZ},
+  {"front", PIANO_CAMERA_FRONT_PART, PIANO_CAMERA_FRONT_ADDRESS, PIANO_CAMERA_FRONT_ID_REG, PIANO_CAMERA_FRONT_ID_VALUE,
+   PIANO_CAMERA_FRONT_MCLK, PIANO_CAMERA_FRONT_MCLK_HZ, PIANO_CAMERA_FRONT_PHY, PIANO_CAMERA_LANES, PIANO_CAMERA_FRONT_LINK_HZ},
 };
-#ifndef ERHAI_CAMERA_REAR_RESET_GPIO
+#ifndef PIANO_CAMERA_REAR_RESET_GPIO
 // Only the host SmartSens model has a PMIC rear reset and a front AVDD LDO.
-constexpr erhaicamera::BoardSensor kSensorBoards[] = {
- {ERHAI_CAMERA_REAR_ADDRESS,ERHAI_CAMERA_REAR_MCLK,ERHAI_CAMERA_REAR_MCLK_HZ,ERHAI_CAMERA_REAR_PHY,ERHAI_CAMERA_REAR_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_REAR_SDA,ERHAI_CAMERA_REAR_SCL,0,ERHAI_CAMERA_REAR_RESET_PPID},
- {ERHAI_CAMERA_FRONT_ADDRESS,ERHAI_CAMERA_FRONT_MCLK,ERHAI_CAMERA_FRONT_MCLK_HZ,ERHAI_CAMERA_FRONT_PHY,ERHAI_CAMERA_FRONT_LINK_HZ,ERHAI_CAMERA_LANES,ERHAI_CAMERA_FRONT_SDA,ERHAI_CAMERA_FRONT_SCL,ERHAI_CAMERA_FRONT_RESET_GPIO,0},
+constexpr pianocamera::BoardSensor kSensorBoards[] = {
+ {PIANO_CAMERA_REAR_ADDRESS,PIANO_CAMERA_REAR_MCLK,PIANO_CAMERA_REAR_MCLK_HZ,PIANO_CAMERA_REAR_PHY,PIANO_CAMERA_REAR_LINK_HZ,PIANO_CAMERA_LANES,PIANO_CAMERA_REAR_SDA,PIANO_CAMERA_REAR_SCL,0,PIANO_CAMERA_REAR_RESET_PPID},
+ {PIANO_CAMERA_FRONT_ADDRESS,PIANO_CAMERA_FRONT_MCLK,PIANO_CAMERA_FRONT_MCLK_HZ,PIANO_CAMERA_FRONT_PHY,PIANO_CAMERA_FRONT_LINK_HZ,PIANO_CAMERA_LANES,PIANO_CAMERA_FRONT_SDA,PIANO_CAMERA_FRONT_SCL,PIANO_CAMERA_FRONT_RESET_GPIO,0},
 };
 #endif
 // Legacy diagnostic timing constants; sensor timing is in SmartSens.h.
@@ -289,7 +289,7 @@ constexpr unsigned kFrontSupplyToMclkUs = 6000, kFrontMclkToResetUs = 12000, kFr
 // table itself is data: data/camera/csiphy-v2.4.tbl), CSID980 = camss-csid-980.c (the lite CSID's registers), CSID680 =
 // camss-csid-680.c (the RDI interrupt bits, whose lite-980 register is at the same offset 0xec: the bits are *inferred* to match),
 // VFE4 = camss-vfe-gen4.c (the TFE-lite bus and its write masters), CAMSS = camss.c (sm8750's clocks and rates, the interconnect
-// paths), ICC = drivers/interconnect/qcom/sm8750.c (MM1's nodes), DTCAM = sm8750-erhai.dts (&camss and its CSIPHY 4/5 ports).
+// paths), ICC = drivers/interconnect/qcom/sm8750.c (MM1's nodes), DTCAM = sm8750-piano.dts (&camss and its CSIPHY 4/5 ports).
 
 // --- CAMCC PLL0 (Taycan ELU; CAMCC, PLL): MODE +0 (31 LOCK_DET, 2 RESET_N, 1 BYPASSNL, 0 OUTCTRL), OPMODE +4 (1 run), L_VAL +0x10
 // (15:0 L, 31:16 CAL_L), ALPHA +0x14, USER_CTL +0x18 (2:0 the main/even/odd outputs, 13:10 the even divider, 17:14 the odd
@@ -340,9 +340,9 @@ constexpr L3Branch kL3Branches[] = {
   {"ife-lite-cphy-rx", kCcIfeLiteCphyRx, true}, {"qdss-debug-xo", kCcQdssDebugXo, true},
 };
 constexpr unsigned kL3BranchCount = sizeof kL3Branches / sizeof kL3Branches[0], kL3BranchPhy = 1, kL3BranchTimer = 2;
-inline uint32_t csiphyBranch(unsigned n) { return erhaicamera::phyBranch(n); }
-inline uint32_t csiTimerBranch(unsigned n) { return erhaicamera::phyTimerBranch(n); }
-inline uint32_t csiTimerRcg(unsigned n) { return erhaicamera::phyTimerRcg(n); }
+inline uint32_t csiphyBranch(unsigned n) { return pianocamera::phyBranch(n); }
+inline uint32_t csiTimerBranch(unsigned n) { return pianocamera::phyTimerBranch(n); }
+inline uint32_t csiTimerRcg(unsigned n) { return pianocamera::phyTimerRcg(n); }
 
 // --- the votes (package/include/Sm8750MmVotes.h): CAMCC's power domains MMCX and MXC at low_svs (DT camcc required-opps; its PLLs
 // run on MXC). MXC is voted (nothing else natively holds it). MMCX is not: the boot display's vote (DRV-2, NOM_L1, which the lit

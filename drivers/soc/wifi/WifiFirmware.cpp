@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-#include "ErhaiWifiBoard.h"
+#include "PianoWifiBoard.h"
 #include "WifiFirmware.h"
 #include "WifiSha256.h"
 #include <IOKit/IOLib.h>
@@ -13,7 +13,7 @@ struct FirmwareFile {
     uint32_t size;
     uint8_t digest[32];
 };
-constexpr FirmwareFile files[] = {ERHAI_WIFI_IMAGES};
+constexpr FirmwareFile files[] = {PIANO_WIFI_IMAGES};
 // The worker only sees the validated collection. It retains it across power cycles.
 OSDictionary *images;
 }
@@ -21,7 +21,7 @@ OSDictionary *images;
 // The service serializes upload, publication and worker creation. The first
 // chunk restarts an unfinished upload; the final chunk includes the remaining
 // firmware members. The driver never exposes a partial image to the worker.
-IOReturn erhai_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64_t offset, bool *complete)
+IOReturn piano_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64_t offset, bool *complete)
 {
     *complete = false;
     if (!input) return kIOReturnBadArgument;
@@ -87,7 +87,7 @@ IOReturn erhai_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64
 }
 
 // Only called when creation of the hardware worker failed.
-void erhai_wifi_release_firmware()
+void piano_wifi_release_firmware()
 {
     OSDictionary *input = __atomic_exchange_n(&images, nullptr, __ATOMIC_ACQ_REL);
     if (input) input->release();

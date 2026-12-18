@@ -415,59 +415,59 @@ static void test_terminal_and_launcher_outcomes(void)
 static void test_piano_buttons_logic(void)
 {
     /* boards/piano/board.toml [input]: KPDPWR 0x80, RESIN (vol_down) 0x40, GPIO6 (vol_up, active-low) 0x01. */
-    const struct erhai_btn_board piano = { 0x80U, 0x00U, 0x40U, 0x00U, 0x01U };
+    const struct piano_btn_board piano = { 0x80U, 0x00U, 0x40U, 0x00U, 0x01U };
 
-    assert(erhai_buttons_decode(0x00U, 0x01U, &piano) == 0U);
-    assert(erhai_buttons_decode(0x80U, 0x01U, &piano) == ERHAI_BTN_POWER);
-    assert(erhai_buttons_decode(0x40U, 0x01U, &piano) == ERHAI_BTN_VOL_DOWN);
-    assert(erhai_buttons_decode(0x00U, 0x00U, &piano) == ERHAI_BTN_VOL_UP);
-    assert(erhai_buttons_decode(0xC0U, 0x00U, &piano) == (ERHAI_BTN_POWER | ERHAI_BTN_VOL_UP | ERHAI_BTN_VOL_DOWN));
+    assert(piano_buttons_decode(0x00U, 0x01U, &piano) == 0U);
+    assert(piano_buttons_decode(0x80U, 0x01U, &piano) == PIANO_BTN_POWER);
+    assert(piano_buttons_decode(0x40U, 0x01U, &piano) == PIANO_BTN_VOL_DOWN);
+    assert(piano_buttons_decode(0x00U, 0x00U, &piano) == PIANO_BTN_VOL_UP);
+    assert(piano_buttons_decode(0xC0U, 0x00U, &piano) == (PIANO_BTN_POWER | PIANO_BTN_VOL_UP | PIANO_BTN_VOL_DOWN));
 
     /* Power and Volume Up held from Stage 0 into UEFI must not fire spurious Up or Enter. */
-    struct erhai_btn_state st;
-    erhai_buttons_init(&st, ERHAI_BTN_POWER | ERHAI_BTN_VOL_UP);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_POWER | ERHAI_BTN_VOL_UP) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
+    struct piano_btn_state st;
+    piano_buttons_init(&st, PIANO_BTN_POWER | PIANO_BTN_VOL_UP);
+    assert(piano_buttons_step(&st, PIANO_BTN_POWER | PIANO_BTN_VOL_UP) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
 
     /* Single noisy bounce does not fire; 2 consecutive matching samples emit Up / Down. */
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_UP) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_UP) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_UP) == ERHAI_BTN_EVENT_UP);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_UP) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_UP) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_UP) == PIANO_BTN_EVENT_UP);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
 
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_DOWN) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_DOWN) == ERHAI_BTN_EVENT_DOWN);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_DOWN) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_DOWN) == PIANO_BTN_EVENT_DOWN);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
 
     /* Short power tap (< 50 polls) emits Enter on release. */
-    assert(erhai_buttons_step(&st, ERHAI_BTN_POWER) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_POWER) == ERHAI_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_POWER) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_POWER) == PIANO_BTN_EVENT_NONE);
     for (int i = 0; i < 5; ++i) {
-        assert(erhai_buttons_step(&st, ERHAI_BTN_POWER) == ERHAI_BTN_EVENT_NONE);
+        assert(piano_buttons_step(&st, PIANO_BTN_POWER) == PIANO_BTN_EVENT_NONE);
     }
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_ENTER);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_ENTER);
 
     /* Long power hold (>= 50 polls, hardware reset) must not emit Enter on release. */
-    assert(erhai_buttons_step(&st, ERHAI_BTN_POWER) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_POWER) == ERHAI_BTN_EVENT_NONE);
-    for (unsigned i = 0; i < ERHAI_BTN_POWER_HOLD_TICKS + 2U; ++i) {
-        assert(erhai_buttons_step(&st, ERHAI_BTN_POWER) == ERHAI_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_POWER) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_POWER) == PIANO_BTN_EVENT_NONE);
+    for (unsigned i = 0; i < PIANO_BTN_POWER_HOLD_TICKS + 2U; ++i) {
+        assert(piano_buttons_step(&st, PIANO_BTN_POWER) == PIANO_BTN_EVENT_NONE);
     }
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
 
     /* Volume Up + Volume Down chord emits Escape once and suppresses staggered release. */
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_BOTH) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_BOTH) == ERHAI_BTN_EVENT_ESC);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_UP) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, ERHAI_BTN_VOL_UP) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
-    assert(erhai_buttons_step(&st, 0U) == ERHAI_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_BOTH) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_BOTH) == PIANO_BTN_EVENT_ESC);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_UP) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, PIANO_BTN_VOL_UP) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
+    assert(piano_buttons_step(&st, 0U) == PIANO_BTN_EVENT_NONE);
 }
 
 #ifdef UNIXNU_TOML_SRC
@@ -575,7 +575,7 @@ static void test_installed_os_inventory_and_filtering(void)
     at = boot_select_auto_target(triple_ids, 6, 1U, 0ULL, NULL, 0, STAGE0_OS_ANDROID);
     assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 2U);
 
-    /* 3. 03:43 incident replay: linux_rootfs partition exists but /boot/erhai is empty.
+    /* 3. 03:43 incident replay: linux_rootfs partition exists but /boot/piano is empty.
      *    Linux is absent from the inventory and filtered out of the menu; a one-shot
      *    STAGE0_ID_LINUX request is treated as "not installed" and bounded auto-target
      *    resumes to default macOS. */

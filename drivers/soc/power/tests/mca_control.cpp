@@ -3,7 +3,7 @@
 #include <cstring>
 #include <initializer_list>
 #include "McaControl.h"
-using namespace erhaipower;
+using namespace pianopower;
 
 struct Supply {
     McaInput in;
@@ -35,7 +35,7 @@ struct Supply {
         return ctl.receive(p,sizeof p,++now,sameEvent);
     }
     void start(unsigned value=500) {
-        assert(ctl.offer({"step",1500,value,true}));
+        assert(ctl.offer({"step",3000,value,true}));
         assert(issue(value));
         assert(ctl.dirty() && ctl.waiting() && ctl.writing() && !ctl.due(now));
     }
@@ -67,13 +67,13 @@ static void stages() {
                    "piano-power-policy=observe piano-power-policy=1",
                    "piano-power-policy=1 piano-power-policy=1"}) assert(mcaMode(arg)==McaMode::Off);
     Supply t;
-    for (unsigned ma=0; ma<=5000; ++ma)
-        if (ma!=500) assert(!t.ctl.offer({"step",5000,ma,true}));
+    for (unsigned ma : {0u, 100u, 3001u, 5000u})
+        assert(!t.ctl.offer({"step",5000,ma,true}));
     assert(!t.ctl.offer({"step",450,500,true}) && !t.ctl.offer({"source",1500,500,false}));
-    for (unsigned step : {500,1000,1500}) t.follow(step);
-    assert(!t.ctl.offer({"step",3000,2000,true}));
+    for (unsigned step : {500,1000,1500,2000,2500,3000}) t.follow(step);
+    assert(!t.ctl.offer({"step",3500,3500,true}));
     t.ctl.withdraw(t.now,false,false);
-    t.restore(1500);
+    t.restore(3000);
     assert(!t.ctl.dirty() && t.ctl.expected()==100 && !t.ctl.blocked());
     t.follow(500);
     t.ctl.withdraw(t.now,false,true);
@@ -278,15 +278,16 @@ static void gate() {
     assert(refused.issue(0) && refused.reply(1000) && !refused.ctl.writing());
     assert(refused.ctl.dirty() && !refused.ctl.due(refused.now));
     McaTicket t{};
-    t.arm(8,500,77,11000);
-    assert(!t.allow(7,500,77,10000) && !t.allow(8,1000,77,10000));
-    assert(t.allow(8,500,77,10999) && t.possible);
+    constexpr uint32_t kIcl = 0x2008u;
+    t.arm(8,kIcl,500,77,11000);
+    assert(!t.allow(7,kIcl,500,77,10000) && !t.allow(8,kIcl,1000,77,10000));
+    assert(t.allow(8,kIcl,500,77,10999) && t.possible);
     t.again(8);
-    assert(!t.possible && !t.allow(8,500,77,11000));
-    assert(!t.allow(8,500,78,10999));
-    t.arm(9,100,79,16000);
-    assert(!t.allow(9,100,80,15001));
-    assert(t.allow(9,100,79,15001));
+    assert(!t.possible && !t.allow(8,kIcl,500,77,11000));
+    assert(!t.allow(8,kIcl,500,78,10999));
+    t.arm(9,kIcl,100,79,16000);
+    assert(!t.allow(9,kIcl,100,80,15001));
+    assert(t.allow(9,kIcl,100,79,15001));
     t.again(8);
     assert(t.possible);
 }

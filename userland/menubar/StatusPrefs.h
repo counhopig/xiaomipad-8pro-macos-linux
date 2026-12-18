@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// User preference keys and value snapshot for ErhaiStatus menu bar and popover.
+// User preference keys and value snapshot for PianoStatus menu bar and popover.
 #import <Foundation/Foundation.h>
 
 NS_ASSUME_NONNULL_BEGIN
@@ -32,6 +32,6 @@ typedef struct {
     BOOL showPanelBootSwitch;
     BOOL expandAllDetails;
     double refreshIntervalSec;
-} ErhaiStatusPrefs;
+} PianoStatusPrefs;
 
 NS_ASSUME_NONNULL_END

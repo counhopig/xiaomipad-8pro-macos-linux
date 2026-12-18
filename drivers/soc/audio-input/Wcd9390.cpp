@@ -5,9 +5,9 @@
 // Copyright (c) 2022-2023 Qualcomm Innovation Center, Inc. All rights reserved.
 // Copyright (c) 2023, Linaro Limited.
 #include "Wcd9390.h"
-#include "ErhaiMicBoard.h"
+#include "PianoMicBoard.h"
 
-namespace erhai {
+namespace piano {
 namespace {
 constexpr unsigned anaBias=0x3001, anaClock=0x3408, digitalClock=0x3409, txBiasClock=0x3417;
 constexpr unsigned req=0x3457, swrRate=0x3405;

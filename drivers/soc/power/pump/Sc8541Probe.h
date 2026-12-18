@@ -6,7 +6,7 @@
 #pragma once
 #include <stdint.h>
 
-namespace erhaipump::sc8541 {
+namespace pianopump::sc8541 {
 
 constexpr uint8_t kDefaultAddress = 0x6au;
 constexpr uint8_t kRegUsbOvp = 0x0eu;      // VAC OVP [7:5]; stock 0x60 (14000 mV)
@@ -90,4 +90,4 @@ inline ProbeResult probeReadOnly(ReadByteFn &&readByte)
     return r;
 }
 
-}  // namespace erhaipump::sc8541
+}  // namespace pianopump::sc8541

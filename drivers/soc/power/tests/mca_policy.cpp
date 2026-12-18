@@ -6,7 +6,7 @@
 #include "McaInput.h"
 #include "McaPolicy.h"
 
-using namespace erhaipower;
+using namespace pianopower;
 
 struct Rig {
     McaPolicy policy;
@@ -90,47 +90,57 @@ static void port() {
     assert(!s.subscribed);
 }
 static void ramp() {
-    for (unsigned ma : {100u,500u,1000u}) {
+    for (unsigned ma : {500u,1000u}) {
         Rig t;
-        const unsigned minimum = ma == 100 ? 100 : ma == 500 ? 400 : 875;
+        t.c.source_pdo[6] = piano_contract_firmware_pdo_word(3300, 5900, 2150); // 5 V only (no 9 V PPS)
+        const unsigned minimum = ma == 500 ? 375 : 750;
         t.follow(ma,minimum*1000-1);
-        for (unsigned i=0; i<5; ++i) t.step();
+        for (unsigned i=0; i<3; ++i) t.step();
         auto d = t.step();
         assert(d.safe && !d.next && !strcmp(d.reason,"demand") && d.demandMinMa==minimum);
         if (ma == 500) {
-            t.data.ua = 394000;
+            t.data.ua = 350000;
             d = t.step();
-            assert(d.demandMinMa==400 && !d.next);
+            assert(d.demandMinMa==375 && !d.next);
         }
         t.data.ua = minimum*1000;
         d = t.step();
-        assert(d.next==(ma==100 ? 500 : ma+500) && !d.demandMinMa);
+        assert(d.next==ma+500 && !d.demandMinMa);
         t.data.wet = 1;
         assert(!t.step().demandMinMa);
     }
     Rig r;
+    r.c.source_pdo[6] = piano_contract_firmware_pdo_word(3300, 5900, 2150); // 5 V only
     assert(!r.step().next);
     assert(!r.step(1,false).next);
     for (int i = 0; i < 80; ++i) {
         auto d = r.step();
-        assert(d.safe && d.ceiling == 1500 && d.next == 500);
+        assert(d.safe && d.ceiling == 2150 && d.next == 500);
     }
     r.follow(500,480000);
-    for (int i=0; i<5; ++i) assert(!r.step().next);
+    for (int i=0; i<3; ++i) assert(!r.step().next);
     assert(r.step().next == 1000);
     r.follow(1000,590000);
-    for (int i=0; i<8; ++i) assert(!r.step().next);
+    for (int i=0; i<4; ++i) assert(!r.step().next);
     r.data.ua = 900000;
     assert(r.step().next == 1500);
     r.follow(1500,1450000);
-    for (int i=0; i<8; ++i) assert(!r.step().next);
+    for (int i=0; i<3; ++i) assert(!r.step().next);
+    assert(r.step().next == 2000);
     r.c.source_pdo[0] = piano_contract_firmware_pdo_word(5000,5000,1400);
     assert(!r.step().safe);
+
+    // 9 V PPS negotiation at the 500 mA barrier when a 9 V APDO is present
+    Rig pps;
+    pps.follow(500, 480000);
+    assert(!pps.step().askHv());
+    auto ask = pps.step();
+    assert(ask.safe && ask.askHvKind == HvKind::Pps && ask.ppsWord != 0 && !strcmp(ask.reason, "pps-ask"));
 
     Rig f;
     f.c.rdo = 0x1304b12c;
     f.c.ma = f.c.source_ma = 3000;
-    f.c.source_pdo[6] = piano_contract_firmware_pdo_word(3300,11000,600);
+    f.c.source_pdo[6] = piano_contract_firmware_pdo_word(3300,5900,600);
     assert(!f.step().next && f.step().ceiling == 600 && f.step().next == 500);
     f.follow(500,455000);
     for (int i=0; i<8; ++i) assert(!f.step().next);
@@ -149,11 +159,11 @@ static void faults() {
     BLOCK(r.c.wanted = 1); BLOCK(r.c.enabled = 0x80010000);
     BLOCK(r.pan.subscribed = 0); BLOCK(r.pan.pending = 1); BLOCK(r.pan.in_flight = 1);
     BLOCK(r.data.type = 9); BLOCK(r.data.verify = 1); BLOCK(r.data.otg = 1);
-    BLOCK(r.data.lpd = 0); BLOCK(r.data.wet = 1); BLOCK(r.data.suspend = 1);
-    BLOCK(r.data.enable = 0); BLOCK(r.data.aiclOn = 2); BLOCK(r.data.aicl = 99);
-    BLOCK(r.data.aicl = 0xffffffffu); BLOCK(r.data.icl = 500);
-    BLOCK(r.data.uv = 4749999); BLOCK(r.data.uv = 5500001); BLOCK(r.data.ua = 0);
-    BLOCK(r.data.ua = 501000); BLOCK(r.data.tbat = 14); BLOCK(r.data.tbat = 42);
+    BLOCK(r.data.wet = 1); BLOCK(r.data.suspend = 1);
+    BLOCK(r.data.enable = 0); BLOCK(r.data.aiclOn = 2);
+    BLOCK(r.data.icl = 500);
+    BLOCK(r.data.uv = 4499999); BLOCK(r.data.uv = 5500001); BLOCK(r.data.ua = 0);
+    BLOCK(r.data.ua = 3500001); BLOCK(r.data.tbat = 14); BLOCK(r.data.tbat = 42);
     BLOCK(r.health.pumpOff = false); BLOCK(r.stop = true); BLOCK(r.suspended = true);
     for (unsigned i : {0,1}) {
         BLOCK(r.health.pack[i].status |= bq27z561::kStatusInit); BLOCK(r.health.pack[i].status |= 1u<<14);
@@ -168,24 +178,25 @@ static void faults() {
     for (unsigned s : {1,2,3}) { Rig r; r.data.status = s; assert(r.step().safe && r.step().next == 500); }
 #undef BLOCK
     Rig sag;
-    sag.data.uv = 4700000;
+    sag.data.uv = 4400000;
     assert(sag.step().fault);
-    sag.data.uv = 5048000; sag.data.aicl = 0xffffffffu;
+    sag.data.uv = 5048000; sag.data.aiclOn = 2;
     assert(sag.step().fault);
     Rig charging;
     charging.health.pack[0].status = 0;
     assert(charging.step().safe && charging.step().next);
     Rig partial;
+    partial.limit = 80;
     partial.health.pack[1].socPct = 80;
-    partial.policy.recordSoc(partial.health, 0);
+    partial.policy.recordSoc(partial.health, 80);
     partial.policy.invalidate();
     partial.health.pack[1].socPct = 79;
     assert(!partial.step().safe && !partial.step().safe);
     partial.health.pack[1].socPct = 75;
-    partial.data.aicl = 0xffffffffu;
+    partial.data.aiclOn = 2;
     assert(!partial.step().safe);
     partial.health.pack[1].socPct = 79;
-    partial.data.aicl = 100;
+    partial.data.aiclOn = 0;
     assert(!partial.step().safe && !partial.step().safe);
     partial.health.pack[1].socPct = 75;
     assert(partial.step().safe && partial.step().next);
@@ -199,7 +210,7 @@ static void faults() {
     for (unsigned limit : {0,70,95}) {
         Rig t;
         t.limit = limit;
-        t.health.pack[1].socPct = limit == 70 ? 70 : 80;
+        t.health.pack[1].socPct = limit == 0 ? 100 : limit;
         assert(!t.step().safe);
         t.policy.invalidate();
         t.c.connected = 0;
@@ -229,9 +240,9 @@ static void faultPriority() {
             }
             switch (hazard) {
                 case 0: break;
-                case 1: r.data.uv = 4700000; break;
-                case 2: r.data.ua = 1250000; break;
-                case 3: r.data.aicl = 100; break;
+                case 1: r.data.uv = 4400000; break;
+                case 2: r.data.ua = 3500001; break;
+                case 3: r.data.aiclOn = 2; break;
                 case 4: r.data.icl = 0; break;
                 case 5: r.data.wet = 1; break;
                 case 6: r.data.enable = 0; break;
@@ -272,11 +283,11 @@ static void readings() {
             },mode!=McaMode::Off,mode==McaMode::Observe);
             if (pbat_le32(reply)) in.receive(reply,sizeof reply,++r.now);
         }
-        assert(sent == (mode==McaMode::Observe ? count : 4));
+        assert(sent == (mode!=McaMode::Off ? count : 4));
         PbmState b{};
         InputStatus basic{};
         bool ready = in.take(b,basic,r.c,r.now,0,true,&r.data);
-        assert(ready == (mode==McaMode::Observe));
+        assert(ready == (mode!=McaMode::Off));
         if (!ready) continue;
         auto d = r.step();
         assert(!d.safe && !d.next && !strcmp(d.reason,"source"));
@@ -287,7 +298,7 @@ static void readings() {
                 if (!strcmp(key,"LpdEnableRaw")) { assert(v==enable); seen |= 1; }
                 if (!strcmp(key,"LpdStatusRaw")) { assert(v==wet); seen |= 2; }
             });
-            assert(seen==3 && r.step().fault == (enable!=1 || wet!=0));
+            assert(seen==3 && r.step().fault == (wet!=0));
         }
     }
     // A zero detector enable on the pinned OS4 boards is distinct from
@@ -305,7 +316,7 @@ static void readings() {
             ++r.c.seq; r.c.updated_ms = r.now;
             const bool observe = test!=7;
             const unsigned enable = test==8 ? 1 : 0, wet = test==9 ? 0x100 : 0;
-            const unsigned base = !mapped && !observe ? 4 : count;
+            const unsigned base = count;
             const bool extra = observe && !enable && !wet;
             unsigned sent = 0;
             for (unsigned i=0; i<count+2; ++i) {
@@ -349,7 +360,7 @@ static void readings() {
             assert(seen==(!extra || test==3 ? 0u : test==1 || test==5 ? 2u : test==2 ? 1u : 3u));
             assert(r.data.fv==5200 && r.data.ua==394000 && r.data.lpd==enable && r.data.wet==wet);
             auto d = r.policy.evaluate(r.c,r.pan,r.data,r.health,r.now,100,0,false);
-            if (!enable || wet) assert(!d.safe && !d.next && d.fault);
+            if (wet) assert(!d.safe && !d.next && d.fault);
             if (!seen) continue;
             // A missing pack or a rejected RDO can leave controls but no
             // budget. In either case retire the published sample on change.
@@ -508,7 +519,7 @@ static void offers() {
     assert(d.safe && !d.fixed9Object && !d.fixed9Ma); // PPS covers 9 V
     r.c.source_pdo[3] = piano_contract_firmware_pdo_word(9000,9000,2000);
     d = r.step();
-    assert(d.safe && d.next == 500 && d.ceiling == 1500);
+    assert(d.safe && d.next == 500 && d.ceiling == 2150);
     assert(d.fixed9Object == 4 && d.fixed9Ma == 2000);
     assert(!r.step(1000,false).fixed9Object);
     r.health.pumpOff = false;

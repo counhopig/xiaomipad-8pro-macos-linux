@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host tests for the boot state and crash reporter (image/bringup/erhai-state.sh)."""
+"""Host tests for the boot state and crash reporter (image/bringup/piano-state.sh)."""
 import json
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / 'image/bringup/erhai-state.sh'
+SCRIPT = REPO / 'image/bringup/piano-state.sh'
 
 BOOT_TIME = 1_700_000_000
 
@@ -59,11 +59,11 @@ def rewrite_script(stub, root, console_path):
         r'if \(\$watch\) \{\n\s*# Release rc\.server.*?close \$writer;\n\}',
         re.DOTALL,
     )
-    assert daemon_block.search(text), 'daemonize block not found in erhai-state.sh'
+    assert daemon_block.search(text), 'daemonize block not found in piano-state.sh'
     text = daemon_block.sub('', text, count=1)
 
     sleep_stmt = 'sleep($next - $now);'
-    assert sleep_stmt in text, 'sleep statement not found in erhai-state.sh'
+    assert sleep_stmt in text, 'sleep statement not found in piano-state.sh'
     text = text.replace(
         sleep_stmt,
         '++$::test_pass; exit 0 if $ENV{STUB_MAX_PASSES} && $::test_pass >= $ENV{STUB_MAX_PASSES};',
@@ -118,7 +118,7 @@ echo "kern.maxvnodes: 1000"
     (stub / 'log').write_text('#!/bin/sh\necho "stub windowserver exit log"\n', encoding='utf-8')
     (stub / 'log').chmod(0o755)
 
-    script = root / 'erhai-state.sh'
+    script = root / 'piano-state.sh'
     script.write_text(rewrite_script(stub, root, console), encoding='utf-8')
     env = {
         'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
@@ -159,10 +159,10 @@ class StateReporterTests(unittest.TestCase):
             )
             rc, err, out = run_reporter(root, ['--watch'], HEALTHY_PS, max_passes=8)
             self.assertEqual(rc, 0, err)
-            self.assertEqual(out.count('ERHAI-CRASH process=mediaanalysisd'), 1)
-            self.assertIn('ERHAI-STATE settled', out)
+            self.assertEqual(out.count('PIANO-CRASH process=mediaanalysisd'), 1)
+            self.assertIn('PIANO-STATE settled', out)
             # Pass 1 reports crash (resets healthy_passes), passes 2 and 3 settle.
-            self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 3)
+            self.assertEqual(len(re.findall(r'^PIANO-STATE uptime_s=', out, re.M)), 3)
 
     def test_non_crash_ips_is_cached_and_not_reparsed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -219,7 +219,7 @@ fi
 '''
             rc, err, out = run_reporter(root, ['--watch', '--forever'], ps_script, max_passes=3)
             self.assertEqual(rc, 0, err)
-            self.assertEqual(out.count('ERHAI-CRASH process=PendingApp'), 1)
+            self.assertEqual(out.count('PIANO-CRASH process=PendingApp'), 1)
 
     def test_static_malformed_ips_stops_retrying_after_unchanged_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -254,7 +254,7 @@ fi
             rc, err, out = run_reporter(root, [], HEALTHY_PS, max_passes=1)
             self.assertEqual(rc, 0, err)
             self.assertNotIn('signal=SIGABRT', out)
-            self.assertIn('ERHAI-CRASH process=WindowServer', out)
+            self.assertIn('PIANO-CRASH process=WindowServer', out)
             self.assertIn('signal=SIGBUS', out)
 
     def test_pre_boot_only_reports_still_settle_in_two_passes(self):
@@ -272,9 +272,9 @@ fi
             )
             rc, err, out = run_reporter(root, ['--watch'], HEALTHY_PS, max_passes=6)
             self.assertEqual(rc, 0, err)
-            self.assertNotIn('ERHAI-CRASH', out)
-            self.assertIn('ERHAI-STATE settled', out)
-            self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 2)
+            self.assertNotIn('PIANO-CRASH', out)
+            self.assertIn('PIANO-STATE settled', out)
+            self.assertEqual(len(re.findall(r'^PIANO-STATE uptime_s=', out, re.M)), 2)
 
     def test_does_not_settle_while_windowserver_keeps_exiting_past_three(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -298,11 +298,11 @@ EOF
 '''
             rc, err, out = run_reporter(root, ['--watch'], ps_script, max_passes=10)
             self.assertEqual(rc, 0, err)
-            self.assertIn('ERHAI-STATE settled', out)
+            self.assertIn('PIANO-STATE settled', out)
             # Only the first 3 WindowServer exits invoke log show.
-            self.assertEqual(out.count('ERHAI-WS-EXIT'), 3)
+            self.assertEqual(out.count('PIANO-WS-EXIT'), 3)
             # Passes: 1 (healthy=1), 2..5 (exits, healthy=0), 6 (healthy=1), 7 (healthy=2 -> settle).
-            self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 7)
+            self.assertEqual(len(re.findall(r'^PIANO-STATE uptime_s=', out, re.M)), 7)
 
     def test_windowserver_continuous_exit_loop_never_settles(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -323,8 +323,8 @@ EOF
 '''
             rc, err, out = run_reporter(root, ['--watch'], ps_script, max_passes=7)
             self.assertEqual(rc, 0, err)
-            self.assertNotIn('ERHAI-STATE settled', out)
-            self.assertEqual(out.count('ERHAI-WS-EXIT'), 3)
+            self.assertNotIn('PIANO-STATE settled', out)
+            self.assertEqual(out.count('PIANO-WS-EXIT'), 3)
 
     def test_in_progress_report_blocks_premature_settle_and_removed_file_clears(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -353,9 +353,9 @@ fi
 '''
             rc, err, out = run_reporter(root, ['--watch'], ps_script, max_passes=8)
             self.assertEqual(rc, 0, err)
-            self.assertIn('ERHAI-CRASH process=MidWrite', out)
-            self.assertIn('ERHAI-STATE settled', out)
-            self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 5)
+            self.assertIn('PIANO-CRASH process=MidWrite', out)
+            self.assertIn('PIANO-STATE settled', out)
+            self.assertEqual(len(re.findall(r'^PIANO-STATE uptime_s=', out, re.M)), 5)
 
     def test_single_object_json_crash_and_forever_mode(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -375,12 +375,12 @@ fi
             )
             rc, err, out = run_reporter(
                 root, ['--watch'], HEALTHY_PS,
-                bootargs='erhai-watch-forever=1', max_passes=4,
+                bootargs='piano-watch-forever=1', max_passes=4,
             )
             self.assertEqual(rc, 0, err)
-            self.assertIn('ERHAI-CRASH process=LegacyApp', out)
-            self.assertNotIn('ERHAI-STATE settled', out)
-            self.assertEqual(len(re.findall(r'^ERHAI-STATE uptime_s=', out, re.M)), 4)
+            self.assertIn('PIANO-CRASH process=LegacyApp', out)
+            self.assertNotIn('PIANO-STATE settled', out)
+            self.assertEqual(len(re.findall(r'^PIANO-STATE uptime_s=', out, re.M)), 4)
 
     def test_backward_clock_step_refreshes_boottime(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -405,8 +405,8 @@ fi
 '''
             rc, err, out = run_reporter(root, ['--watch'], ps_script, max_passes=6)
             self.assertEqual(rc, 0, err)
-            self.assertIn('ERHAI-CRASH process=AfterNtpStep', out)
-            self.assertIn('ERHAI-STATE settled', out)
+            self.assertIn('PIANO-CRASH process=AfterNtpStep', out)
+            self.assertIn('PIANO-STATE settled', out)
 
 
 if __name__ == '__main__':

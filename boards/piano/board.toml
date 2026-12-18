@@ -2,7 +2,7 @@
 # Piano (Xiaomi Pad 8 Pro, SM8750) board parameters for the base port.
 # Sources: linux-sm8750 sm8750-xiaomi-piano.dts / panel-novatek-nt36532.c / piano-camera.dtsi,
 # UniXNU-piano configs/package/docs, and the 16 GiB running-DT evidence.
-# Sections prefixed TODO(piano) are placeholders for drivers/firmware still carrying erhai hardware.
+# Sections prefixed TODO(piano) are placeholders for drivers/firmware still carrying piano hardware.
 # Mac17,11 identity for the mac17j collection; board hardware comes from piano.dts.
 [payload.adt]
 chip_id = "6050"
@@ -74,7 +74,7 @@ sbu_i2c_bus = 3
 sbu_i2c_address = 0x42
 orientation_gpio = 61
 # SDAM2 bytes chosen for this port (piano firmware uses 0x48 restart, 0x49 bootflag, 0x4a bootguard,
-# 0x70 boot site, 0x72..0x75 RTC offset; the base erhai sleep/poll layout uses 0x68..0x6f).
+# 0x70 boot site, 0x72..0x75 RTC offset; the base piano sleep/poll layout uses 0x68..0x6f).
 trace_sdam_offset = 0x62
 # pmk8550 SDAM5 and SDAM6 PON log FIFOs, read only (same SM8750 PMIC).
 pon_log_ppids = [0x074, 0x075]
@@ -680,7 +680,7 @@ reserved = [
     ["ramoops", 0xbffe00000, 0x100000],
 ]
 
-[adt.chosen.erhai-torch.u64]
+[adt.chosen.piano-torch.u64]
 # PM8550 flash LED module: SID 1, base 0xee00; piano drives factory channels 1+2 (mask 0x03), 100 mA torch / 400 mA flash.
 # Only the continuous torch rating applies here. The pulsed photo mode has a separate timeout and current limit.
 sid = 1

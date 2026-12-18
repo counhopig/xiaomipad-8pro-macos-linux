@@ -3,7 +3,7 @@
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
-#include "ErhaiPowerBoard.h"
+#include "PianoPowerBoard.h"
 #include "Bq27z561Gauge.h"
 #include "PowerSourceMap.h"
 #include "McaInput.h"
@@ -11,8 +11,8 @@
 
 namespace {
 
-using namespace erhaipower;
-using namespace erhaipower::bq27z561;
+using namespace pianopower;
+using namespace pianopower::bq27z561;
 
 struct FakeGauge {
     uint16_t regs[64] = {};
@@ -92,7 +92,7 @@ struct InputFixture {
         assert(sends == 2 && pbat_le32(packet+12) == 0x20004);
     }
     PowerValues result(bool stable = true) {
-        GaugeReading pack{};
+        bq27z561::GaugeReading pack{};
         pack.ok = true;
         pack.voltageMv = 4000;
         pack.averageMa = pack.currentMa = 750;
@@ -328,16 +328,16 @@ void testInputQueue()
 
 void testPianoBoardHeader()
 {
-    assert(strcmp(ERHAI_POWER_MANUFACTURER, "Xiaomi") == 0);
-    assert(strcmp(ERHAI_POWER_DEVICE_NAME, "xiaomi-bq27z561") == 0);
+    assert(strcmp(PIANO_POWER_MANUFACTURER, "Xiaomi") == 0);
+    assert(strcmp(PIANO_POWER_DEVICE_NAME, "xiaomi-bq27z561") == 0);
     assert(strcmp(kPackSerial, "PIANO-BATTERY-INTERNAL") == 0);
-    assert(ERHAI_POWER_CAPACITY_MAH == 9200u);
+    assert(PIANO_POWER_CAPACITY_MAH == 9200u);
     assert(kMinFullMah == 2000);
-    assert(ERHAI_POWER_USE_BQ27Z561 == 1);
-    assert(ERHAI_POWER_ALLOW_OPLUS_BATTMGR == 0);
-    assert(ERHAI_POWER_GAUGE_ADDR == 0x55u);
-    assert(ERHAI_POWER_GAUGE_A_SDA == 52u && ERHAI_POWER_GAUGE_A_SCL == 53u);
-    assert(ERHAI_POWER_GAUGE_B_SDA == 12u && ERHAI_POWER_GAUGE_B_SCL == 13u);
+    assert(PIANO_POWER_USE_BQ27Z561 == 1);
+    assert(PIANO_POWER_ALLOW_OPLUS_BATTMGR == 0);
+    assert(PIANO_POWER_GAUGE_ADDR == 0x55u);
+    assert(PIANO_POWER_GAUGE_A_SDA == 52u && PIANO_POWER_GAUGE_A_SCL == 53u);
+    assert(PIANO_POWER_GAUGE_B_SDA == 12u && PIANO_POWER_GAUGE_B_SCL == 13u);
 }
 
 void testDualPackCombineAndMap()
@@ -347,7 +347,7 @@ void testDualPackCombineAndMap()
     FakeGauge b(4120, 1400, 70, 3200, 4550, 4600, 3062, 0x0080, 16, kTimeUnknown, 55);
     a.glitchOnce = true;  // verify single-word implausible reread succeeds
 
-    GaugeReading packs[2];
+    bq27z561::GaugeReading packs[2];
     packs[0] = readGauge([&](uint8_t cmd, uint16_t *out) { return a.readWord(cmd, out); });
     packs[1] = readGauge([&](uint8_t cmd, uint16_t *out) { return b.readWord(cmd, out); });
     assert(packs[0].ok && packs[1].ok);
@@ -394,8 +394,8 @@ void testInstantPower()
         g.regs[kAverageCurrent] = uint16_t(avg);
         return readGauge([&](uint8_t cmd, uint16_t *out) { return g.readWord(cmd, out); });
     };
-    auto sample = [](GaugeReading a, GaugeReading b) {
-        GaugeReading packs[] = {a, b};
+    auto sample = [](bq27z561::GaugeReading a, bq27z561::GaugeReading b) {
+        bq27z561::GaugeReading packs[] = {a, b};
         PbmState bm{};
         ChargeView view{};
         assert(populatePbmState(bm, combinePacks(packs, 2), true, view));
@@ -439,7 +439,7 @@ void testSinglePackDegradedMode()
     FakeGauge b(3850, -900, 50, 2275, 4550, 4600, 2982, kStatusDsg, 10);
     b.fail = true;
 
-    GaugeReading packs[2];
+    bq27z561::GaugeReading packs[2];
     packs[0] = readGauge([&](uint8_t cmd, uint16_t *out) { return a.readWord(cmd, out); });
     packs[1] = readGauge([&](uint8_t cmd, uint16_t *out) { return b.readWord(cmd, out); });
     assert(packs[0].ok && !packs[1].ok);

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Generate ErhaiBacklightBoard.h for Xiaomi Pad 8 Pro (piano, paired KTZ8866)."""
+"""Generate PianoBacklightBoard.h for Xiaomi Pad 8 Pro (piano, paired KTZ8866)."""
 from pathlib import Path
 import sys
 import tomllib

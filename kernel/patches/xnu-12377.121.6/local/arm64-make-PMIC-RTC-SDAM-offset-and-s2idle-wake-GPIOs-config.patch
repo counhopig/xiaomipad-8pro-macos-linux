@@ -38,15 +38,15 @@ index daed751..ba4a170 100644
  			printf("sm8750-sleep: SPMI arbiter version %#x, %u APIDs: not v7, no power key wake\n", version, count);
  		}
  	}
--	erhai_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + SM8750_GPIO_HALL * 0x1000ULL, 0x1000);
+-	piano_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + SM8750_GPIO_HALL * 0x1000ULL, 0x1000);
 -	sm8750_kbd_status = (volatile uint32_t *)ml_io_map(SM8750_TLMM + SM8750_GPIO_KBD_STATUS * 0x1000ULL, 0x1000);
 -	printf("sm8750-sleep: wake sources: power key and volume-down PON APID %d, cover gpio80 IO %#x, keyboard gpio95 INTR_CFG %#x, "
--	    "Type-C APID %d\n", sm8750_pon_apid, erhai_hall ? erhai_hall[1] : 0, sm8750_kbd_status ? sm8750_kbd_status[2] : 0,
+-	    "Type-C APID %d\n", sm8750_pon_apid, piano_hall ? piano_hall[1] : 0, sm8750_kbd_status ? sm8750_kbd_status[2] : 0,
 -	    sm8750_typec_apid);
-+	erhai_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_hall * 0x1000ULL, 0x1000);
++	piano_hall = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_hall * 0x1000ULL, 0x1000);
 +	sm8750_kbd_status = (volatile uint32_t *)ml_io_map(SM8750_TLMM + (uint64_t)sm8750_gpio_kbd_status * 0x1000ULL, 0x1000);
 +	printf("sm8750-sleep: wake sources: power key and volume-down PON APID %d, cover gpio%u IO %#x, keyboard gpio%u INTR_CFG %#x, "
-+	    "Type-C APID %d\n", sm8750_pon_apid, sm8750_gpio_hall, erhai_hall ? erhai_hall[1] : 0, sm8750_gpio_kbd_status,
++	    "Type-C APID %d\n", sm8750_pon_apid, sm8750_gpio_hall, piano_hall ? piano_hall[1] : 0, sm8750_gpio_kbd_status,
 +	    sm8750_kbd_status ? sm8750_kbd_status[2] : 0, sm8750_typec_apid);
  }
  

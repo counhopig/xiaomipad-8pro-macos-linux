@@ -13,7 +13,7 @@ AGENT = (SENSORS / 'Sm8750Rotate/daemon/sm8750-rotated.m').read_text()
 
 class InputServices(unittest.TestCase):
     def test_cover_conditions(self):
-        spec = json.loads((BOARD / 'keyboard/ErhaiKeyboard.json').read_bytes())
+        spec = json.loads((BOARD / 'keyboard/PianoKeyboard.json').read_bytes())
         service = spec['personalities']['PianoKeyboard']['IOClass']
         driver = (BOARD / 'keyboard/PianoKeyboard.cpp').read_text()
         events = set(re.findall(r'\bpublished\("([^"]+)"\)', driver))
@@ -26,7 +26,7 @@ class InputServices(unittest.TestCase):
         self.assertEqual(re.search(r'#define COVER_PROPERTY "([^"]+)"', AGENT)[1], 'piano-keyboard-attached')
 
     def test_rotation_property(self):
-        spec = json.loads((BOARD / 'touch/ErhaiTouch.json').read_bytes())
+        spec = json.loads((BOARD / 'touch/PianoTouch.json').read_bytes())
         service = spec['personalities']['PianoTouch']['IOClass']
         self.assertEqual(re.search(r'gTouch\s*=\s*\{\.cls\s*=\s*"([^"]+)"', AGENT)[1], service)
         header = (BOARD / 'touch/TouchRotation.h').read_text()

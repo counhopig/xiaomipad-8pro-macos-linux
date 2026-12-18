@@ -121,11 +121,11 @@ def main() -> None:
 
     drivers = runpy.run_path(str(REPO / 'tools/build-support/drivers.py'))
     drivers['compile_driver'](
-        'ErhaiTouch',
+        'PianoTouch',
         [LOCAL / 'PianoTouch.cpp', LOCAL / 'GeniSpi.c', fw_c],
         [LOCAL, GEN_DIR, drivers['INCLUDE']],
         ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', f'PIANO_TOUCH_LATENCY_HOLD={hold}'],
-        descriptor=LOCAL / 'ErhaiTouch.json',
+        descriptor=LOCAL / 'PianoTouch.json',
     )
 
 

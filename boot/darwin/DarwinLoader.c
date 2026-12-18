@@ -22,18 +22,18 @@
 
 #include "BootArgs.h"
 #include "WindowSize.h"
-#include "ErhaiMemory.h"
+#include "PianoMemory.h"
 #include "DarwinReaders.inc"
 #include "MemoryHandoff.inc"
 #include "Handoff.h"
 
 #include "DarwinBundle.h"
-#include "../BootManager/ErhaiBootBoard.h"
+#include "../BootManager/PianoBootBoard.h"
 #include "../../../../package/UniXNUPkg/Library/UniXNULib/BootHandoff.h"
-#include "../BootManager/ErhaiSdam.h"
+#include "../BootManager/PianoSdam.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
-extern UINT32 ErhaiGetInstalledOs(VOID);
+extern UINT32 PianoGetInstalledOs(VOID);
 VOID EFIAPI DarwinEnter(UINT64, UINT64, UINT64, UINT64, UINT64, UINT64);
 
 STATIC EFI_HANDLE       mLoaderImage;
@@ -140,9 +140,9 @@ DarwinLoaderBoot(
     BOOLEAN usedPrev = FALSE;
     struct stage0_sdam_io sdam;
     UINT16 sdamApid = 0;
-    BOOLEAN haveSdam = !EFI_ERROR(ErhaiSdamInit(&sdam, &sdamApid));
+    BOOLEAN haveSdam = !EFI_ERROR(PianoSdamInit(&sdam, &sdamApid));
     if (haveSdam) {
-        (VOID)stage0_sdam_stage_write(&sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_DARWINBOOT);
+        (VOID)stage0_sdam_stage_write(&sdam, (stage0_u8)PIANO_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_DARWINBOOT);
     }
     if (!embedded && haveSdam) {
         struct stage0_guard guard;
@@ -267,9 +267,9 @@ TryBundle:
 
     refresh_seed(box, tree);
     {
-        UINT32 installed = ErhaiGetInstalledOs();
+        UINT32 installed = PianoGetInstalledOs();
         UINTN ipos = 0, ibytes = 0;
-        UINT8 *slot = chosen_child_property(tree, &ipos, 0, FALSE, "erhai-boot", "installed-os", &ibytes);
+        UINT8 *slot = chosen_child_property(tree, &ipos, 0, FALSE, "piano-boot", "installed-os", &ibytes);
         if (slot && ibytes == sizeof(installed)) {
             WriteUnaligned32((UINT32 *)slot, installed);
             checkpoint(box, "DarwinBoot installed-os applied\n");

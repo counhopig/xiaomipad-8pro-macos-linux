@@ -48,7 +48,7 @@ index e01b996..c2426b2 100644
  	console_pstore_append((const char *)console_pstore_early, console_pstore_early_len);
 +#if __arm64__
 +	uint64_t panel_reg = 0;
-+	if (PE_parse_boot_argn("erhai-panel-reset-reg", &panel_reg, sizeof(panel_reg)) && panel_reg != 0) {
++	if (PE_parse_boot_argn("piano-panel-reset-reg", &panel_reg, sizeof(panel_reg)) && panel_reg != 0) {
 +		panel_reset_regs = (volatile const uint32_t *)io_map(panel_reg, 2 * sizeof(uint32_t),
 +		    VM_WIMG_IO, VM_PROT_READ, false);
 +		console_report_panel_reset("early");

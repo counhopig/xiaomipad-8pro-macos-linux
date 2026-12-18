@@ -34,7 +34,7 @@ facts, the ladder, the properties and the pack's commands: `docs/drivers/sensors
 | `SensorsAddon.c/.h`, `tools/sensor_addon.py` | new: the pack carried by a RAM test image (`SM8750_SENSOR_PACK`): UniXNU's boot addon container in DarwinBoot's `GpuAddon` slot, its writer and its checked reader (sensors.md §5b) |
 | `SmmuStream.h` | Sm8750Dwc3's bypass-bank planner (copy) for the sensors PD's four stream ids |
 | `SensorsPolicy.c/.h` | new: piano's facts, panel edge and rotation with the cover lock |
-| `tests/` | `run-host-tests.py`: PaganiSensors' wire/fixed/orient/rpc tests, the pack tool, `erhai_board.c` (guard, policy, cross-checks against libqmi, libssc, Linux fastrpc.c and qualcomm/fastrpc), `streams.c` (level 4 against a simulated hub sending the service's message shapes), `addon.c` (the RAM image's carrier), the kernel's no-FP/no-libc compile |
+| `tests/` | `run-host-tests.py`: PaganiSensors' wire/fixed/orient/rpc tests, the pack tool, `piano_board.c` (guard, policy, cross-checks against libqmi, libssc, Linux fastrpc.c and qualcomm/fastrpc), `streams.c` (level 4 against a simulated hub sending the service's message shapes), `addon.c` (the RAM image's carrier), the kernel's no-FP/no-libc compile |
 
 Build: `tooling/k27/build-native-sm8750-sensors.sh` (host tests, copy checks, objects, import check). Tests alone:
 `python3 package/Sm8750Sensors/tests/run-host-tests.py` (ASan/UBSan, synthetic inputs only; the loader test needs mtools). The pack holds a unit's calibration:

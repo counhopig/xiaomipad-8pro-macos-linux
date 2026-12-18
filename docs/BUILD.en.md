@@ -173,7 +173,7 @@ Install the tar on macOS as root with `/usr/bin/tar -xpf /path/to/install.tar -C
 
 ```sh
 for job in com.unixnu.sm8750-wifi-join com.unixnu.sm8750-wifi-supplicant \
-           com.unixnu.sm8750-wifi-controls org.erhai.wcn7860-firmware \
+           com.unixnu.sm8750-wifi-controls org.piano.wcn7860-firmware \
            com.unixnu.sm8750-airportd-kick; do
   /bin/launchctl bootstrap system "/Library/LaunchDaemons/$job.plist"
 done
@@ -211,11 +211,11 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ### Internal speaker and ADSP firmware
 
-`ErhaiAdsp` reads firmware from the stock modem partition. The [FS19xx generator](../drivers/board/piano/audio/fs19xx-preset.py) processes the local `piano-firmware/fs19xx.fsm` at build time.
+`PianoAdsp` reads firmware from the stock modem partition. The [FS19xx generator](../drivers/board/piano/audio/fs19xx-preset.py) processes the local `piano-firmware/fs19xx.fsm` at build time.
 
 ## Bluetooth and suspend-to-idle (WCN7860 / `s2idle`)
 
-Desktop builds include `Sm8750Bluetooth` (loading WCN7860 firmware directly from the stock `bluetooth_a` partition and presenting an in-kernel POSIX H4 UART compatibility shim to stock unmodified `BlueTool` and `bluetoothd`, with no userspace overlay), `Sm8750Policy` and `s2idle` system suspend (default boot arguments are in [`tools/build`](../tools/build)). Updating Bluetooth requires only relinking the kernel collection (`tools/build collection`) and refreshing the boot bundle; for the extra debug features enabled by `--development` (including `/usr/local/bin/erhai-bt-probe`), see [Security](../SECURITY.en.md). Build parallelism defaults to `ERHAI_BUILD_JOBS` or all host CPU cores.
+Desktop builds include `Sm8750Bluetooth` (loading WCN7860 firmware directly from the stock `bluetooth_a` partition and presenting an in-kernel POSIX H4 UART compatibility shim to stock unmodified `BlueTool` and `bluetoothd`, with no userspace overlay), `Sm8750Policy` and `s2idle` system suspend (default boot arguments are in [`tools/build`](../tools/build)). Updating Bluetooth requires only relinking the kernel collection (`tools/build collection`) and refreshing the boot bundle; for the extra debug features enabled by `--development` (including `/usr/local/bin/piano-bt-probe`), see [Security](../SECURITY.en.md). Build parallelism defaults to `PIANO_BUILD_JOBS` or all host CPU cores.
 
 ## Display and peripherals
 
@@ -249,7 +249,7 @@ In an output directory where `desktop` has already run, the kernel, drivers, fir
 
 While macOS runs, the USB debug device reports `piano macOS debug` with the fixed serial `PIANODBG`. Serial-based port names may change after an upgrade. The RAM installer uses the tablet’s own serial number. Do not pass `PIANODBG` as the installation target.
 
-Default builds already include USB NCM networking and kernel logs. For developers debugging a test device, `--development` also enables the unauthenticated USB root shell and remote USB HID input and installs `erhai-bt-probe`. Leave it off on devices in daily use. See [Security](../SECURITY.en.md) for the exact boundaries.
+Default builds already include USB NCM networking and kernel logs. For developers debugging a test device, `--development` also enables the unauthenticated USB root shell and remote USB HID input and installs `piano-bt-probe`. Leave it off on devices in daily use. See [Security](../SECURITY.en.md) for the exact boundaries.
 
 A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name.
 

@@ -32,7 +32,7 @@ extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
 volatile int32_t sm8750_camera_stage = 0;
 // Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): Sm8750Gpu is listed before this kext and named as a library in
-// Sm8750Camera.json, so the KC link resolves both to its one copy (as for Sm8750Wifi, ErhaiTouch, Sm8750Bluetooth).
+// Sm8750Camera.json, so the KC link resolves both to its one copy (as for Sm8750Wifi, PianoTouch, Sm8750Bluetooth).
 extern volatile uint32_t sm8750_gcc_vote_owner;
 extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // The shared multimedia votes (package/include/Sm8750MmVotes.h: MXC, MMCX, MM1 with Sm8750Video), Sm8750Gpu's words too.
@@ -116,7 +116,7 @@ void note(const char *fmt, ...)
   stackMark();
   va_list ap;
   va_start(ap, fmt);
-  erhai_log::vlogf("Sm8750Camera: ", fmt, ap);
+  piano_log::vlogf("Sm8750Camera: ", fmt, ap);
   va_end(ap);
 }
 
@@ -523,11 +523,11 @@ class Ops {
   };
   bool rearReset(bool high) {
     if (!mapSpmi()) return false;
-    auto a = sm8750power::spmiFindApid(gIo, gArbiter, ERHAI_CAMERA_REAR_RESET_PPID);
+    auto a = sm8750power::spmiFindApid(gIo, gArbiter, PIANO_CAMERA_REAR_RESET_PPID);
     if (a.apid < 0 || a.owner != 0) return false;
     Region channel = {};
     if (!mapRegion(channel, 0x0c500000ull + uint64_t(a.apid)*0x1000, 0x20)) return false;
-    const bool ok = erhaicamera::pmicReset(high,
+    const bool ok = pianocamera::pmicReset(high,
       [&](uint8_t reg, uint8_t &value) { return pmicRead(nullptr,a.apid,reg,&value,1)==0; },
       [&](uint8_t reg, uint8_t value) {
         return sm8750spmi::write([&](uint32_t off) { return rd32(channel.va+off); },
@@ -642,7 +642,7 @@ class Ops {
     stackMark();
     va_list ap;
     va_start(ap, fmt);
-    erhai_log::vlogf("Sm8750Camera: ", fmt, ap);
+    piano_log::vlogf("Sm8750Camera: ", fmt, ap);
     va_end(ap);
   }
   // Level 5 must reserve before the desktop fragments wired memory. This costs
@@ -1026,7 +1026,7 @@ bool Sm8750CameraUserClient::initWithTask(task_t owningTask, void *securityToken
     return false;
   }
   if (!admin_) {
-    OSObject *e = IOUserClient::copyClientEntitlement(owningTask, "org.erhai.camera.client");
+    OSObject *e = IOUserClient::copyClientEntitlement(owningTask, "org.piano.camera.client");
     const bool allowed = e == kOSBooleanTrue;
     if (e) e->release();
     if (!allowed) {

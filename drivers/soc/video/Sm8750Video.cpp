@@ -130,7 +130,7 @@ void readArgs()
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void vnote(const char *fmt, va_list ap)
 {
-  erhai_log::vlogf("Sm8750Video: ", fmt, ap);
+  piano_log::vlogf("Sm8750Video: ", fmt, ap);
 }
 void note(const char *fmt, ...)
 {
@@ -445,7 +445,7 @@ struct KernelHw {
     return db;
   }
 
-  // Read the bundled firmware from the mounted project image via kernel VFS (same pattern as ErhaiTouch Nt36536.cpp).
+  // Read the bundled firmware from the mounted project image via kernel VFS (same pattern as PianoTouch Nt36536.cpp).
   // In level 6 (VideoToolbox) the project image is mounted before launchd starts; bring-up levels 3-5 run on an early
   // kernel thread and wait up to 60 s for the mount.
   uint8_t *fwBuf = nullptr;

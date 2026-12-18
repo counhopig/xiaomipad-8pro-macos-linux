@@ -125,8 +125,8 @@
 #include "CoverPower.h"                              // the closed-cover gate, gpio95's sleep latch, the MCU following the display
 #include "PianoIrq.h"                                // the TLMM summary interrupt (bridged to Sm8750Irq.h)
 #include <PianoRscIrq.h>                             // apps RSC wait compatibility shim
-#include "PianoBacklightClient.h"                    // the panel's brightness keys (bridged to ErhaiBacklightClient.h)
-#include "PianoTouchClient.h"                        // the touch screen's last contact (bridged to ErhaiTouchClient.h)
+#include <PianoBacklightClient.h>                    // the panel's brightness keys (bridged to PianoBacklightClient.h)
+#include <PianoTouchClient.h>                        // the touch screen's last contact (bridged to PianoTouchClient.h)
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSBoolean.h>
 #include <PianoPowerContract.h>
@@ -975,7 +975,6 @@ void PianoKeyboard::surveyHall()
        p.ctl, (p.ctl >> 2) & 15, p.ctl & 3, p.ctl & kOe ? "output" : "input", p.io, p.intrCfg, p.io & 1,
        fHall ? "open" : "closed", fHall, gArgs.lid ? "" : "; macOS is not told (piano-keyboard-lid=0)");
   setProperty("piano-keyboard-hall", uint64_t(fHall), 32);
-  setProperty("erhai-keyboard-hall", uint64_t(fHall), 32);
   __atomic_store_n(&gHallPresent, 1u, __ATOMIC_RELEASE);
   // registerService() can run before this worker reads GPIO80.
   published("piano-keyboard-hall");
@@ -1099,9 +1098,7 @@ void PianoKeyboard::acceptHall(int level, uint64_t now, const char *when)
   note("hall: cover %s%s (gpio80 %d, change %u, %llu s after start)", fHall ? "open" : "closed", when, fHall, fHallChanges,
        (unsigned long long)(fStartMs ? (now - fStartMs) / 1000 : 0));
   setProperty("piano-keyboard-hall", uint64_t(fHall), 32);
-  setProperty("erhai-keyboard-hall", uint64_t(fHall), 32);
   published("piano-keyboard-hall");
-  messageClients(kIOMessageServicePropertyChange, const_cast<char *>("erhai-keyboard-hall"));
   lidNotify(!fHall);
   if (fGate.hall(fHall)) {
     releaseAll();
@@ -1302,9 +1299,7 @@ void PianoKeyboard::armIrq()
        level(kIrq), level(kStatus));
   fStatusLevel = level(kStatus);
   setProperty("piano-keyboard-status", uint64_t(fStatusLevel), 32);
-  setProperty("erhai-keyboard-status", uint64_t(fStatusLevel), 32);
   setProperty("piano-keyboard-attached", 0ull, 32);
-  setProperty("erhai-keyboard-attached", 0ull, 32);
   setProperty("piano-keyboard-link", linkName(fCover.link()));
   if (!gArgs.irq) return;
   // The same latch, and its interrupt on the TLMM summary line, enabled only while the loop waits (open() writes INTR_CFG again,
@@ -1547,9 +1542,7 @@ void PianoKeyboard::coverAttached(uint8_t state)
     removeProperty("piano-keyboard-mt-sample");
     setProperty("piano-keyboard-link", linkName(next));
     setProperty("piano-keyboard-attached", uint64_t(next == KeyboardLink::ok), 32);
-    setProperty("erhai-keyboard-attached", uint64_t(next == KeyboardLink::ok), 32);
     published("piano-keyboard-attached");  // observers read both properties at this edge
-    messageClients(kIOMessageServicePropertyChange, const_cast<char *>("erhai-keyboard-attached"));
   }
   if (on == fAttached) return;
   fAttached = on;
@@ -1882,9 +1875,7 @@ void PianoKeyboard::serve()
       if (++fStatusChanges <= 50 || fStatusChanges % 100 == 0)
         note("status gpio95 now %u (change %u, %s)", status, fStatusChanges, fAttached ? "attached" : "no cover");
       setProperty("piano-keyboard-status", uint64_t(status), 32);
-      setProperty("erhai-keyboard-status", uint64_t(status), 32);
       published("piano-keyboard-status");
-      messageClients(kIOMessageServicePropertyChange, const_cast<char *>("erhai-keyboard-status"));
       if (status && !fCover.running()) {   // the MCU's wake request while blanked: wake it early if the display may wake now
         bool latch = false, wake = false;
         const bool answered = policyAnswer(&latch, &wake);
@@ -2081,7 +2072,6 @@ void PianoKeyboard::sleepPark()
   wr32(status + kIntrCfg, fStatusCfg);
   fStatusLevel = level(kStatus);
   setProperty("piano-keyboard-status", uint64_t(fStatusLevel), 32);  // baseline, never a new awake rise
-  setProperty("erhai-keyboard-status", uint64_t(fStatusLevel), 32);
   const uint64_t now = nowMs();
   if (fHall >= 0) {
     if (gHallSimLock) {

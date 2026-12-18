@@ -1,7 +1,7 @@
 {
   "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2022 Qualcomm Innovation Center, Inc.; Copyright © 2023 Linaro Ltd.; Copyright © 2017 The Linux Foundation",
   "name": "Sm8750Dp",
-  "bundle": "org.erhai.driver.Sm8750Dp",
+  "bundle": "org.piano.driver.Sm8750Dp",
   "version": "1.0.0",
   "objects": "@OUT@/native-kexts/Sm8750Dp/objects.json",
   "start": "_native_kext_start",
@@ -13,11 +13,11 @@
     "com.apple.kpi.mach": "18.0.0",
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
-    "org.erhai.driver.ErhaiPower": "1.0.0"
+    "org.piano.driver.PianoPower": "1.0.0"
   },
   "personalities": {
     "Sm8750Dp": {
-      "CFBundleIdentifier": "org.erhai.driver.Sm8750Dp",
+      "CFBundleIdentifier": "org.piano.driver.Sm8750Dp",
       "IOClass": "Sm8750Dp",
       "IOProviderClass": "IOPlatformExpertDevice",
       "IOProbeScore": 100,

@@ -35,7 +35,7 @@
 
 #include "BoardPartition.h"
 #include "Checkpoint.h"
-#include "ErhaiBootBoard.h"
+#include "PianoBootBoard.h"
 #include "Handoff.h"
 
 #if defined(__has_include) && __has_include("BootHandoff.h")
@@ -44,8 +44,8 @@
 #  include "../../../../package/UniXNUPkg/Library/UniXNULib/BootHandoff.h"
 #endif
 
-#include "ErhaiSdam.h"
-#include "ErhaiBootTerminal.h"
+#include "PianoSdam.h"
+#include "PianoBootTerminal.h"
 
 extern EFI_GUID gSiliciumEntryArgHobGuid;
 
@@ -114,7 +114,7 @@ STATIC VOID NoteLauncherAttemptOnce(VOID)
 {
     struct stage0_sdam_io Sdam;
     UINT16                Apid = 0;
-    if (!mCountedThisBoot && !EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+    if (!mCountedThisBoot && !EFI_ERROR(PianoSdamInit(&Sdam, &Apid))) {
         (VOID)stage0_sdam_guard_note_launcher(&Sdam);
         mCountedThisBoot = TRUE;
     }
@@ -225,7 +225,7 @@ STATIC VOID ClearLauncherGuardForManualRetry(VOID)
 {
     struct stage0_sdam_io Sdam;
     UINT16                Apid = 0;
-    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
+    if (!EFI_ERROR(PianoSdamInit(&Sdam, &Apid))) {
         (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
     }
 }
@@ -246,7 +246,7 @@ STATIC VOID Stop(BOOLEAN EnterTerminal)
     if (EFI_ERROR(gBS->CreateEvent(EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Events[0])) ||
         EFI_ERROR(gBS->SetTimer(Events[0], TimerPeriodic, FEED_WAIT_100NS))) {
         if (EnterTerminal) {
-            ErhaiEnterTerminalState(mBox, "Launch");
+            PianoEnterTerminalState(mBox, "Launch");
         }
         CpuDeadLoop();  // no timer: the watchdog's bite is the first restart
     }
@@ -287,7 +287,7 @@ STATIC VOID Stop(BOOLEAN EnterTerminal)
     gBS->SetTimer(Events[0], TimerCancel, 0);
     gBS->CloseEvent(Events[0]);
     if (EnterTerminal && !ManualRestart) {
-        ErhaiEnterTerminalState(mBox, "Launch");
+        PianoEnterTerminalState(mBox, "Launch");
     }
     gRT->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
 }
@@ -304,8 +304,8 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
     struct stage0_sdam_io Sdam;
     UINT16                Apid = 0;
     stage0_guard_zero(&Guard);
-    if (!EFI_ERROR(ErhaiSdamInit(&Sdam, &Apid))) {
-        (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)ERHAI_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
+    if (!EFI_ERROR(PianoSdamInit(&Sdam, &Apid))) {
+        (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)PIANO_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
         (VOID)stage0_sdam_guard_read(&Sdam, &Guard);
     }
     struct boot_launcher_plan Plan = boot_launcher_plan_for(Guard.launcher);

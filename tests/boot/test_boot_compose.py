@@ -102,13 +102,13 @@ class Compose(unittest.TestCase):
         dtb = H['ensure_splash_dtb'](fdt(), BOARD['splash_base'], BOARD['splash_size'])
         addresses = (BOARD['kernel_load'], 0xB7000000, BOARD['kernel_load'] + 0x100000, 0)
 
-        raw = H['write_v2_boot'](kernel, ramdisk, dtb, b'rdinit=/init erhai.root=x', 0x1E0001A7, addresses)
+        raw = H['write_v2_boot'](kernel, ramdisk, dtb, b'rdinit=/init piano.root=x', 0x1E0001A7, addresses)
         parts = H['read_v2_boot'](raw)
         self.assertFalse(parts['compressed'])
         self.assertEqual(parts['kernel'], kernel)
         self.assertEqual((parts['ramdisk'], parts['dtb']), (ramdisk, dtb))
         self.assertEqual((parts['cmdline'], parts['version'], parts['addresses']),
-                         (b'rdinit=/init erhai.root=x', 0x1E0001A7, addresses))
+                         (b'rdinit=/init piano.root=x', 0x1E0001A7, addresses))
 
         packed = H['write_v2_boot'](gzip_blob(kernel) + dtb, ramdisk, b'', b'rdinit=/init', 0x1E0001A7, addresses)
         unpacked = H['read_v2_boot'](packed)

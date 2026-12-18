@@ -21,7 +21,7 @@ index 6675808..cc177ae 100644
 +_Static_assert(SM8750_PRINTF_LINE_MAX == SERIAL_CONS_BUF_SIZE - 2u,
 +    "printf line limit must match XNU SERIAL_CONS_BUF_SIZE");
 +
- /* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/erhai/board.toml. */
+ /* drivers/nvmem/qcom-spmi-sdam.c: PMK8550 SDAM2 (0x40..0x7f); default 0x68 from boards/piano/board.toml. */
  #define SM8750_SDAM2_PPID 0x071u
  #ifndef SM8750_SLEEP_SDAM_OFFSET
 @@ -538,6 +542,60 @@ sm8750_rpmh_flush_irqs_off(void)

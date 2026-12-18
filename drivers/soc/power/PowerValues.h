@@ -2,7 +2,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-namespace erhaipower {
+namespace pianopower {
 // Active charging path reported from Supply::Path (values match Supply::Path).
 enum ChargePath : uint8_t { PathBase = 0, PathFixed9 = 1, PathPump = 2, PathPps = 3, PathQc9 = 4 };
 // Observations only. The requested limit is neither a rating nor a measurement.
@@ -152,16 +152,16 @@ inline ReserveView reserve(Reserve &r, const PowerValues &p, uint64_t now) {
 // serial number. powerd keeps one health history per serial and the tablet has one internal pack, so the serial is a
 // constant: it is not derived from /chosen/unique-chip-id, the device's identity, which would then appear in every
 // battery report a user pastes. 22 characters, so powerd's Apple manufacture-date decoder (17 or 18) returns nil.
-#ifndef ERHAI_POWER_PACK_SERIAL
-#define ERHAI_POWER_PACK_SERIAL "ERHAI-BATTERY-INTERNAL"
+#ifndef PIANO_POWER_PACK_SERIAL
+#define PIANO_POWER_PACK_SERIAL "PIANO-BATTERY-INTERNAL"
 #endif
-constexpr char kPackSerial[] = ERHAI_POWER_PACK_SERIAL;
+constexpr char kPackSerial[] = PIANO_POWER_PACK_SERIAL;
 static_assert(sizeof(kPackSerial) - 1 == 22, "pack serial length");
 
-#ifndef ERHAI_POWER_MIN_FULL_MAH
-#define ERHAI_POWER_MIN_FULL_MAH 4000
+#ifndef PIANO_POWER_MIN_FULL_MAH
+#define PIANO_POWER_MIN_FULL_MAH 4000
 #endif
-constexpr int64_t kMinFullMah = ERHAI_POWER_MIN_FULL_MAH;
+constexpr int64_t kMinFullMah = PIANO_POWER_MIN_FULL_MAH;
 
 // Retains the last valid cycle count across transient F_SLOW timeouts/errors and ADSP transport resets.
 struct PackCycles {

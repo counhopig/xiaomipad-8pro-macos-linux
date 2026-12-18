@@ -146,7 +146,7 @@ index 0000000..5457721
 +static void
 +tc_trace_init(void)
 +{
-+	PE_parse_boot_argn("erhai-tc-trace", &tc_trace_enabled, sizeof(tc_trace_enabled));
++	PE_parse_boot_argn("piano-tc-trace", &tc_trace_enabled, sizeof(tc_trace_enabled));
 +	if (!tc_trace_enabled) {
 +		return;
 +	}
@@ -239,7 +239,7 @@ index 0000000..5457721
 +	}
 +	char process[32];
 +	proc_selfname(process, sizeof(process));
-+	const bool focused = mac || strcmp(process, "erhai-metal-probe") == 0 ||
++	const bool focused = mac || strcmp(process, "piano-metal-probe") == 0 ||
 +	    strcmp(process, "WindowServer") == 0 || (length == kTCEntryHashSize && tc_trace_watched(hash));
 +	const size_t bytes = MIN(length, (size_t)kTCEntryHashSize);
 +	const unsigned int origin = 1 + caller * 4 + (mac ? 1 : exec ? 2 : 0);

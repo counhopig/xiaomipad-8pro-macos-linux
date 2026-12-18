@@ -1,17 +1,17 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Scalar and notification formats from qcom_battmgr.c, erhai-v0.12.2.
+/* Scalar and notification formats from qcom_battmgr.c, piano-v0.12.2.
  * The dispatcher also checks the channel epoch and charger service generation. */
 #pragma once
 #include "BatteryBattmgr.h"
 #include "BatteryText.h"
 
-static inline void erhai_battery_init(PbmState *state)
+static inline void piano_battery_init(PbmState *state)
 {
     pagani_bm_init(state);
     state->layout = PbmLayoutOplus;
 }
 
-static inline int erhai_battery_receive(PbmState *state, const uint8_t *data, uint32_t length)
+static inline int piano_battery_receive(PbmState *state, const uint8_t *data, uint32_t length)
 {
     if (data && length >= 12 && pbat_le32(data) == PBM_OWNER) {
         uint32_t op = pbat_le32(data + 8), type = pbat_le32(data + 4);
@@ -35,11 +35,11 @@ static inline int erhai_battery_receive(PbmState *state, const uint8_t *data, ui
 
 /* OPLUS READ_PDOS. The first two words are PPS imax/vmax, followed by raw
  * source objects in wire order. The advertised list alone is never a contract. */
-#define ERHAI_READ_PDOS 0x10004u
-static inline unsigned erhai_source_pdos(const uint8_t *bytes, unsigned len, uint32_t out[7])
+#define PIANO_READ_PDOS 0x10004u
+static inline unsigned piano_source_pdos(const uint8_t *bytes, unsigned len, uint32_t out[7])
 {
     if (len != 528 || pbat_le32(bytes) != PBM_OWNER || pbat_le32(bytes+4) != PBM_TYPE_REQUEST ||
-        pbat_le32(bytes+8) != ERHAI_READ_PDOS) return 0;
+        pbat_le32(bytes+8) != PIANO_READ_PDOS) return 0;
     unsigned size = pbat_le32(bytes + 524);
     if (size < 12 || size > 512 || (size & 3)) return 0;
     unsigned count = size / 4 - 2;

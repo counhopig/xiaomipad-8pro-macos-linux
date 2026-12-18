@@ -27,8 +27,8 @@ static inline BOOL cfReadBool(CFTypeRef v, BOOL *out) {
     return NO;
 }
 
-static inline ErhaiPowerSample status_read_power(CFTypeRef telRef) {
-    ErhaiPowerSample out = {0};
+static inline PianoPowerSample status_read_power(CFTypeRef telRef) {
+    PianoPowerSample out = {0};
     out.timeToFullMin = 65535;
     out.timeToEmptyMin = 65535;
 

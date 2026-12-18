@@ -7,7 +7,7 @@
 #pragma once
 #include "SmartSensTables.h"
 #include <stddef.h>
-namespace erhaicamera {
+namespace pianocamera {
 enum class Sensor { rear, front };
 enum class Rail { dovdd, rearDvdd, frontDvdd, avdd, vaf, phyRear, phyFront, phyPll };
 constexpr bool shared(Rail r) { return r == Rail::phyRear || r == Rail::phyFront || r == Rail::phyPll; }

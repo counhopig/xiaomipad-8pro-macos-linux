@@ -1,14 +1,14 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Install or remove Ubuntu-side boot-switch utilities, Ext4Dxe.efi on macos_esp,
-# and the 50-erhai-uefi kernel staging hook.
+# and the 50-piano-uefi kernel staging hook.
 #
 # Required live installation order (do NOT run before step 1):
-#   1. Write the Stage 0 image to boot_a (removing any legacy erhai.boot=mainline
+#   1. Write the Stage 0 image to boot_a (removing any legacy piano.boot=mainline
 #      coexistence image so subsequent apt kernel upgrades never rewrite boot_a).
 #   2. Run `install [--ext4-dxe Ext4Dxe.efi]` on Ubuntu to stage Ext4Dxe.efi onto
 #      macos_esp (if not already placed by the installer bundle), install boot-switch
-#      and 50-erhai-uefi, remove retired ABL-coexistence artifacts, and checkpoint /boot/erhai.
+#      and 50-piano-uefi, remove retired ABL-coexistence artifacts, and checkpoint /boot/piano.
 set -eu
 
 usage() {
@@ -36,33 +36,33 @@ repo=$(CDPATH= cd -- ../../.. && pwd)
 
 root="${DESTDIR:-}"
 bin_dir="$root/usr/bin"
-kit=/usr/lib/erhai/boot-switch
+kit=/usr/lib/piano/boot-switch
 kit_dir="$root$kit"
 actions_dir="$root/usr/share/polkit-1/actions"
 apps_dir="$root/usr/share/applications"
 unit_dir="$root/etc/systemd/system"
 wants_dir="$unit_dir/graphical.target.wants"
 multi_wants_dir="$unit_dir/multi-user.target.wants"
-hooks_dir="$root/usr/lib/erhai/switch/ubuntu-set.d"
-uefi_hook="$hooks_dir/50-erhai-uefi"
-legacy_coexist_hook="$hooks_dir/50-erhai-macos"
-legacy_macos_desktop="$apps_dir/org.erhai.macos.restart.desktop"
-legacy_macos_policy="$actions_dir/org.erhai.macos.restart.policy"
-legacy_macos_libexec="$root/usr/libexec/erhai-macos"
-legacy_coexist_lib="$root/usr/lib/erhai/coexist"
-legacy_android_desktop=/usr/share/applications/erhai-switch-to-android.desktop
-store="$root/var/lib/erhai/switch"
+hooks_dir="$root/usr/lib/piano/switch/ubuntu-set.d"
+uefi_hook="$hooks_dir/50-piano-uefi"
+legacy_coexist_hook="$hooks_dir/50-piano-macos"
+legacy_macos_desktop="$apps_dir/org.piano.macos.restart.desktop"
+legacy_macos_policy="$actions_dir/org.piano.macos.restart.policy"
+legacy_macos_libexec="$root/usr/libexec/piano-macos"
+legacy_coexist_lib="$root/usr/lib/piano/coexist"
+legacy_android_desktop=/usr/share/applications/piano-switch-to-android.desktop
+store="$root/var/lib/piano/switch"
 
 if [ "$mode" = uninstall ]; then
   rm -f "$uefi_hook"
-  rm -f "$wants_dir/erhai-boot-healthy.service" "$unit_dir/erhai-boot-healthy.service"
-  rm -f "$multi_wants_dir/erhai-boot-inventory.service" "$unit_dir/erhai-boot-inventory.service"
-  rm -f "$apps_dir/org.erhai.boot.macos.desktop" "$apps_dir/org.erhai.boot.android.desktop"
-  rm -f "$actions_dir/org.erhai.boot.switch.policy"
+  rm -f "$wants_dir/piano-boot-healthy.service" "$unit_dir/piano-boot-healthy.service"
+  rm -f "$multi_wants_dir/piano-boot-inventory.service" "$unit_dir/piano-boot-inventory.service"
+  rm -f "$apps_dir/org.piano.boot.macos.desktop" "$apps_dir/org.piano.boot.android.desktop"
+  rm -f "$actions_dir/org.piano.boot.switch.policy"
   rm -f "$bin_dir/boot-switch"
   rm -rf "$kit_dir"
   if [ -z "$root" ] && command -v dpkg-divert >/dev/null 2>&1; then
-    dpkg-divert --package erhai-boot-switch --remove --rename \
+    dpkg-divert --package piano-boot-switch --remove --rename \
       --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
   fi
   if [ -z "$root" ] && command -v update-desktop-database >/dev/null 2>&1; then
@@ -71,10 +71,10 @@ if [ "$mode" = uninstall ]; then
   exit 0
 fi
 
-if [ -z "$root" ] && command -v erhai-switch >/dev/null 2>&1; then
-  case "$(erhai-switch status 2>/dev/null || true)" in
-    *'erhai marker in boot: yes'*)
-      echo 'install: boot_a still holds a legacy erhai.boot=mainline image; write the Stage 0 boot_a image first' >&2
+if [ -z "$root" ] && command -v piano-switch >/dev/null 2>&1; then
+  case "$(piano-switch status 2>/dev/null || true)" in
+    *'piano marker in boot: yes'*)
+      echo 'install: boot_a still holds a legacy piano.boot=mainline image; write the Stage 0 boot_a image first' >&2
       exit 1 ;;
   esac
 fi
@@ -95,7 +95,7 @@ if [ -z "$root" ] && { [ -n "$ext4_dxe" ] || [ -e /dev/disk/by-partlabel/macos_e
     echo "install: $esp_dev failed EFI System Partition / macos_esp check" >&2
     exit 1
   fi
-  esp_mnt=$(mktemp -d "${TMPDIR:-/run}/erhai-esp.XXXXXX")
+  esp_mnt=$(mktemp -d "${TMPDIR:-/run}/piano-esp.XXXXXX")
   if [ -n "$ext4_dxe" ]; then
     mount -t vfat -o rw,nodev,noexec,nosuid "$esp_dev" "$esp_mnt"
     mkdir -p "$esp_mnt/EFI/UniXNU"
@@ -128,20 +128,20 @@ install -D -m 0755 "$src_bin" "$bin_dir/boot-switch"
 install -D -m 0755 "$repo/boot/menu/config.py" "$kit_dir/config.py"
 install -D -m 0755 stage-uefi-linux "$kit_dir/stage-uefi-linux"
 install -D -m 0755 sync-desktop-links "$kit_dir/sync-desktop-links"
-install -D -m 0644 org.erhai.boot.switch.policy "$actions_dir/org.erhai.boot.switch.policy"
-install -D -m 0644 org.erhai.boot.macos.desktop "$apps_dir/org.erhai.boot.macos.desktop"
-install -D -m 0644 org.erhai.boot.android.desktop "$apps_dir/org.erhai.boot.android.desktop"
-install -D -m 0644 erhai-boot-healthy.service "$unit_dir/erhai-boot-healthy.service"
-ln -sfn ../erhai-boot-healthy.service "$wants_dir/erhai-boot-healthy.service"
-install -D -m 0644 erhai-boot-inventory.service "$unit_dir/erhai-boot-inventory.service"
-ln -sfn ../erhai-boot-inventory.service "$multi_wants_dir/erhai-boot-inventory.service"
+install -D -m 0644 org.piano.boot.switch.policy "$actions_dir/org.piano.boot.switch.policy"
+install -D -m 0644 org.piano.boot.macos.desktop "$apps_dir/org.piano.boot.macos.desktop"
+install -D -m 0644 org.piano.boot.android.desktop "$apps_dir/org.piano.boot.android.desktop"
+install -D -m 0644 piano-boot-healthy.service "$unit_dir/piano-boot-healthy.service"
+ln -sfn ../piano-boot-healthy.service "$wants_dir/piano-boot-healthy.service"
+install -D -m 0644 piano-boot-inventory.service "$unit_dir/piano-boot-inventory.service"
+ln -sfn ../piano-boot-inventory.service "$multi_wants_dir/piano-boot-inventory.service"
 
 rm -f "$legacy_coexist_hook" "$legacy_macos_desktop" "$legacy_macos_policy"
 rm -rf "$legacy_macos_libexec" "$legacy_coexist_lib"
 ln -sfn "$kit/stage-uefi-linux" "$uefi_hook"
 
 if [ -z "$root" ] && command -v dpkg-divert >/dev/null 2>&1; then
-  dpkg-divert --package erhai-boot-switch --add --rename \
+  dpkg-divert --package piano-boot-switch --add --rename \
     --divert "$legacy_android_desktop.distrib" "$legacy_android_desktop"
 fi
 
@@ -153,11 +153,11 @@ if [ -z "$root" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/s
   systemctl daemon-reload || true
 fi
 
-if [ -z "$root" ] && [ -f /proc/device-tree/chosen/erhai,installed-os ]; then
+if [ -z "$root" ] && [ -f /proc/device-tree/chosen/piano,installed-os ]; then
   "$kit_dir/sync-desktop-links" || true
 fi
 
 if [ -f "$store/ubuntu/kernel.json" ]; then
-  ERHAI_SWITCH_ACTIVATE="${ERHAI_SWITCH_ACTIVATE:-$([ -z "$root" ] && echo 1 || echo 0)}" \
+  PIANO_SWITCH_ACTIVATE="${PIANO_SWITCH_ACTIVATE:-$([ -z "$root" ] && echo 1 || echo 0)}" \
     python3 "$kit_dir/stage-uefi-linux" ${root:+--root "$root"} "$store/ubuntu" "$store/ubuntu"
 fi

@@ -70,7 +70,7 @@ export LD_LIBRARY_PATH=$HOME/.local/lib   # 若 liblzfse 装在 ~/.local/lib
 # 1) 仅构建零写入诊断镜像（RAM boot.img，不改分区）
 python3 tools/build collection --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano
 python3 tools/build boot --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano \
-  --development --reset-after 60 --boot-arg erhai-reset-to=bootloader
+  --development --reset-after 60 --boot-arg piano-reset-to=bootloader
 
 # 2) 构建完整 android-macos 持久化安装包（约 22 GiB）
 python3 tools/build bundle \
@@ -167,7 +167,7 @@ python3 tools/install \
 ```sh
 /usr/local/bin/piano-bench cpu 5 8
 /usr/local/bin/piano-bench stream 64 10 8
-/opt/erhai/libexec/erhai-metal-probe fp32
+/opt/piano/libexec/piano-metal-probe fp32
 ```
 
 CPU 命令先后测单线程和八线程，每段 5 秒。STREAM 报告有效内存带宽。FP32 命令校验输出后给出 GPU 执行时间 `gpu_ms` 和包含主机提交与等待的 `commit_wait_ms`。这些短测无法代表持续性能，也没有调用 NPU。

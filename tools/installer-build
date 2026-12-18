@@ -118,7 +118,7 @@ def native(work):
     runnable(root)
     newc(root, work / 'initramfs.cpio.gz')
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
-    cmdline = b'rdinit=/init erhai.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1'
+    cmdline = b'rdinit=/init piano.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1'
     # Disable deep idle in this short maintenance boot so the hypervisor does
     # not freeze the watchdog while the entire guest is idle.
     payload = hook['write_v2_boot']((work / 'Image').read_bytes(), (work / 'initramfs.cpio.gz').read_bytes(),
@@ -185,7 +185,7 @@ def main():
                                                        addresses=linux['addresses'],
                                                        boot_bytes=build['boot_board']()['boot_bytes'])))
     image = build['container_image'](args.inputs.resolve(), work)
-    cpus = build['build_jobs'](max(1, min(int(os.environ.get('ERHAI_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+    cpus = build['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
     # GNU tar under amd64 emulation on Docker Desktop cannot create nested package directories.
     script = ('import runpy; from pathlib import Path; work = Path("/work"); '
               'build = runpy.run_path("/project/tools/installer-build"); ')

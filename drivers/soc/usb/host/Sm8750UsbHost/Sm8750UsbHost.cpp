@@ -165,7 +165,7 @@ void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  erhai_log::vlogf("Sm8750UsbHost: ", fmt, ap);
+  piano_log::vlogf("Sm8750UsbHost: ", fmt, ap);
   va_end(ap);
 }
 
@@ -444,7 +444,7 @@ void reportRepeater()
   uint8_t st = 0, en = 0, fe = 0, fv = 0;
   const int a = gSpmi.repeaterApid;
   bool ok = spmiByte(a, kRepStatus, st) && spmiByte(a, kRepEnable, en) && spmiByte(a, kRepForceEn5, fe) && spmiByte(a, kRepForceVal5, fv);
-  for (const auto &setting : erhaiusb::repeater) {
+  for (const auto &setting : pianousb::repeater) {
     uint8_t value;
     if (!spmiByte(a, setting.reg, value)) { ok = false; break; }
     note("repeater tuning [%02x] = %02x (board %02x)", setting.reg, value, setting.value);
@@ -470,7 +470,7 @@ void summary(const TypecView &v, bool typecOk, const PinWords &orientPin, const 
              v.partner == Partner::source ? "rp" : v.partner == Partner::usbDevice ? "rd" : v.partner == Partner::audio ? "audio" : "other",
              v.vbus);
   if (orientPin.read)
-    snprintf(line, size, "%s | gpio%u %u | core %s%s%s | phy %s%s | orientation %s%s | role %s", tc, erhaiusb::orientationGpio,
+    snprintf(line, size, "%s | gpio%u %u | core %s%s%s | phy %s%s | orientation %s%s | role %s", tc, pianousb::orientationGpio,
              decodePin(orientPin.cfg, orientPin.io).in, c.coreOn ? "on " : "off", c.coreOn && k.read ? prtcapName(prtcap(k.gctl)) : "",
              c.coreOn && k.read ? (vbusOverride(k) == 3 ? " override" : "") : "", c.phyOn ? "on " : "off",
              q.read ? qmpModeName(q.phyMode) : "", o.known ? orientationName(o.pmic ? o.pmic : o.gpio ? o.gpio : o.qmp) : "-",
@@ -1086,9 +1086,9 @@ struct TraceStore {
   bool panicking = false;   // set by the panic action: from then on a write never waits on the SPMI lock past 2 ms
   void operator()(unsigned off, uint8_t v) const
   {
-    const uint8_t reg = uint8_t(erhaiusb::traceSdamOffset + off);
-    if (__atomic_load_n(&panicking, __ATOMIC_ACQUIRE)) (void)sm8750_sdam_write8_now(erhaiusb::traceSdamPpid, reg, v);
-    else (void)sm8750_sdam_write8(erhaiusb::traceSdamPpid, reg, v);
+    const uint8_t reg = uint8_t(pianousb::traceSdamOffset + off);
+    if (__atomic_load_n(&panicking, __ATOMIC_ACQUIRE)) (void)sm8750_sdam_write8_now(pianousb::traceSdamPpid, reg, v);
+    else (void)sm8750_sdam_write8(pianousb::traceSdamPpid, reg, v);
   }
 };
 trace::Writer<TraceStore> gTrace;
@@ -1152,8 +1152,8 @@ void ponRead(trace::Previous &p, uint8_t *pushed, unsigned capacity)
   const Arbiter a = spmiArbiter(gIo);
   int apid[kPonMaxBlocks] = {-1, -1};
   unsigned mapped = 0;
-  while (a.v7 && mapped < kPonMaxBlocks && mapped < sizeof erhaiusb::ponLogPpids / sizeof erhaiusb::ponLogPpids[0] &&
-         (apid[mapped] = spmiFindApid(gIo, a, erhaiusb::ponLogPpids[mapped]).apid) >= 0)
+  while (a.v7 && mapped < kPonMaxBlocks && mapped < sizeof pianousb::ponLogPpids / sizeof pianousb::ponLogPpids[0] &&
+         (apid[mapped] = spmiFindApid(gIo, a, pianousb::ponLogPpids[mapped]).apid) >= 0)
     ++mapped;
   uint8_t header[3];
   if (!mapped || spmiReadStable(gIo, apid[0], kPonCount, header, sizeof header) != ReadResult::ok) return;
@@ -1179,12 +1179,12 @@ void traceBoot(IOService *self)
   Previous p;
   bool read = true;
   for (unsigned i = 0; i < kBytes && read; ++i)
-    read = !sm8750_sdam_read8(erhaiusb::traceSdamPpid, uint8_t(erhaiusb::traceSdamOffset + i), &p.bytes[i]);
+    read = !sm8750_sdam_read8(pianousb::traceSdamPpid, uint8_t(pianousb::traceSdamOffset + i), &p.bytes[i]);
   uint8_t pushed[kPonReportBytes];
   ponRead(p, pushed, sizeof pushed);
   gPonPos = p.ponNow < 0 ? 0xff : uint8_t(p.ponNow);
   if (!read) {
-    note("trace: SDAM2 %#x..%#x does not read: no trace this boot", erhaiusb::traceSdamOffset, erhaiusb::traceSdamOffset + kBytes - 1);
+    note("trace: SDAM2 %#x..%#x does not read: no trace this boot", pianousb::traceSdamOffset, pianousb::traceSdamOffset + kBytes - 1);
     return;
   }
   char line[kLineMax + 1];
@@ -1202,14 +1202,14 @@ void traceBoot(IOService *self)
     self->setProperty("sm8750-usbhost-last-reset", text);
     self->setProperty("sm8750-usbhost-last-step", p.bytes[0], 8);
   }
-  for (unsigned i = 0; i < kBytes; ++i) (void)sm8750_sdam_write8(erhaiusb::traceSdamPpid, uint8_t(erhaiusb::traceSdamOffset + i), 0);
+  for (unsigned i = 0; i < kBytes; ++i) (void)sm8750_sdam_write8(pianousb::traceSdamPpid, uint8_t(pianousb::traceSdamOffset + i), 0);
   gTraceTick = thread_call_allocate(traceTick, nullptr);
 }
 
 // The controller class level 6 attaches to the nub: Apple's own (path A1) or our three-override subclass (path A2,
 // sm8750-usbhost-a2=1; docs/drivers/usb-host.md §5.4), each with the kext that defines it.
 const char *controllerClass() { return gArgs.a2 ? "Sm8750XhciHost" : "AppleUSBXHCI"; }
-const char *controllerKext() { return gArgs.a2 ? "org.erhai.driver.Sm8750XhciHost" : "com.apple.driver.usb.AppleUSBXHCI"; }
+const char *controllerKext() { return gArgs.a2 ? "org.piano.driver.Sm8750XhciHost" : "com.apple.driver.usb.AppleUSBXHCI"; }
 
 // The controller class's kext and metaclass: Apple's is loaded on demand (its libraries: IOUSBHostFamily, IOAccessoryManager,
 // IOPortFamily, ...); ours is in the collection and loaded at boot (it names those libraries itself), so the load is a no-op.
@@ -1872,7 +1872,7 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
   using namespace sm8750ucsi;
   char ucsi[200];
   if (!ucsiOn) snprintf(ucsi, sizeof ucsi, "off (level 3: port notifications only)");
-  else snprintf(ucsi, sizeof ucsi, "ErhaiPower: %s", w.ucsiReady ? "fresh" : "waiting/stale");
+  else snprintf(ucsi, sizeof ucsi, "PianoPower: %s", w.ucsiReady ? "fresh" : "waiting/stale");
   self->setProperty("sm8750-usbhost-ucsi", ucsi);
   char port[220];
   if (!v.known) snprintf(port, sizeof port, "unknown (no witness yet)");
@@ -1884,10 +1884,10 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
              w.ucsiReady ? powerModeName(w.ucsi.powerMode) : w.panSeen ? muxName(w.pan.mux) : "-");
   self->setProperty("sm8750-usbhost-port", port);
   char orient[160];
-  if constexpr (erhaiusb::hasOrientationGpio)
+  if constexpr (pianousb::hasOrientationGpio)
     snprintf(orient, sizeof orient, "%s (UCSI %s, port notification %s, gpio%u %s, PMIC %s)%s", orientationWord(v.orientation),
              !w.ucsiReady ? "-" : w.ucsiVersion >= kV2_0 ? orientationWord(v.ucsiO) : "- (1.x)", orientationWord(v.panO),
-             erhaiusb::orientationGpio, orientationWord(v.gpioO), orientationWord(v.pmicO),
+             pianousb::orientationGpio, orientationWord(v.gpioO), orientationWord(v.pmicO),
              v.orientationKnown && !v.agree ? ": the witnesses DISAGREE" : "");
   else
     snprintf(orient, sizeof orient, "%s (UCSI %s, port notification %s, PMIC %s)%s", orientationWord(v.orientation),
@@ -1917,7 +1917,7 @@ void portManager(IOService *self)
 {
   using namespace sm8750ucsi;
   const bool ucsiOn = gArgs.level == 4;
-  stage(40, "port manager: ErhaiPower port events and shared connector status");
+  stage(40, "port manager: PianoPower port events and shared connector status");
   gRx.lock = IOSimpleLockAlloc();
   if (!gRx.lock) return;
   static const Sm8750PortClient portClient = {portEvent};
@@ -1984,7 +1984,7 @@ void portManager(IOService *self)
       previous = observed;
     }
     if (viewDirty) {
-      if constexpr (erhaiusb::hasOrientationGpio) {
+      if constexpr (pianousb::hasOrientationGpio) {
         const PinWords orientPin = surveyOrientationPin(load);
         w.gpioRead = orientPin.read;
         w.gpioHigh = orientPin.read && decodePin(orientPin.cfg, orientPin.io).in;
@@ -2003,7 +2003,7 @@ void portManager(IOService *self)
     // The switch and the loan act on the session's view (PortSession): a status in flight leaves it, a confirmed detach ends the
     // connection.
     uint32_t presence = 0;
-    const bool published = ucsiOn && erhaipower::UsbcPresence::read(&presence);
+    const bool published = ucsiOn && pianopower::UsbcPresence::read(&presence);
     const bool detached = session.follow(ready, v, published ? &presence : nullptr);
     if (detached) {
       rs.detached(now);
@@ -2154,7 +2154,7 @@ bool Sm8750UsbHost::start(IOService *provider)
     gArgs.handoff = 0;
   }
   if (gArgs.level == 3 || gArgs.level == 4) {
-    note("level %u: ErhaiPower owns UCSI; handoff %u", gArgs.level, gArgs.handoff);
+    note("level %u: PianoPower owns UCSI; handoff %u", gArgs.level, gArgs.handoff);
     if (gArgs.handoff && usb >= 2) {
       note("usb-a2b shared domain: Sm8750Dwc3 is the sole initializer; borrower waits for ready");
       if (gArgs.smmu != 2) { note("usb-a2b loan refused: requires shared S1"); gArgs.handoff = 0; }
@@ -2226,12 +2226,12 @@ void Sm8750UsbHost::run()
   reportTypec(t, v);
   reportRepeater();
 
-  note("SBU mux: %s at i2c%u address %#x", erhaiusb::muxName, erhaiusb::muxBus, erhaiusb::muxAddress);
+  note("SBU mux: %s at i2c%u address %#x", pianousb::muxName, pianousb::muxBus, pianousb::muxAddress);
   PinWords orientPin = surveyOrientationPin(load);
   if (orientPin.read) {
     const PinDecode d = decodePin(orientPin.cfg, orientPin.io);
     note("pin gpio%u orientation: cfg %08x io %08x: function %u pull %s %u mA output %s, in %u",
-         erhaiusb::orientationGpio, orientPin.cfg, orientPin.io, d.function, pullName(d.pull), d.driveMa,
+         pianousb::orientationGpio, orientPin.cfg, orientPin.io, d.function, pullName(d.pull), d.driveMa,
          d.outputEnable ? "enabled" : "disabled", d.in);
   }
 
@@ -2251,7 +2251,7 @@ void Sm8750UsbHost::run()
 
   const Orientation o = orientation(v, orientPin, q);
   if (orientPin.read)
-    note("orientation: PMIC %s, GPIO%u %s, PHY %s: %s", orientationName(o.pmic), erhaiusb::orientationGpio,
+    note("orientation: PMIC %s, GPIO%u %s, PHY %s: %s", orientationName(o.pmic), pianousb::orientationGpio,
          orientationName(o.gpio), orientationName(o.qmp),
          !o.known ? "no cable (nothing to compare)" : o.agree ? "the witnesses agree" : "the witnesses DISAGREE");
   else

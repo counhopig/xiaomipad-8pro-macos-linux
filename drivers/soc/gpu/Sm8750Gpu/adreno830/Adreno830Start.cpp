@@ -2073,7 +2073,7 @@ bool tierProbe(uint64_t pa,unsigned run,void *cookie)
 }
 void tierProbeLine(const char *line,void *)
 {
-    erhai_log::logLine("Sm8750Gpu: ", line);
+    piano_log::logLine("Sm8750Gpu: ", line);
 }
 #endif
 
@@ -2599,7 +2599,7 @@ void bindPower(Adreno830Device *d)
     power.screenSlumber=!(knobs.screenoff&2u)?A830SlumberOff:(knobs.screenoff&8u)?A830SlumberFull:A830SlumberCxKeep;
 #ifdef ADRENO830_MACOS
     /* sm8750-gpu-idle=2 selects P1 full slumber after sm8750-gpu-idle-ms unless sm8750-gpu-slumber chose
-     * a mode; touchPrewake stays enabled because ErhaiTouch/ErhaiKeyboard wake DCVS directly without polling. */
+     * a mode; touchPrewake stays enabled because PianoTouch/PianoKeyboard wake DCVS directly without polling. */
     gIdle=A830IdleConfig{};
     adreno830_board_idle(&gIdle);
     if(gIdle.mode>=2 && gIdle.slumber && !(d->board->flags&(1u<<Adreno830KnobSlumber))) {
@@ -3127,15 +3127,15 @@ void adreno830_set_os(const Adreno830Os *table) {osTable=table;}
 Adreno830Device *adreno830_device_for_test(void) {return &g830;}
 #endif
 
-extern "C" uint32_t erhai_gpu_max_mhz(void)
+extern "C" uint32_t piano_gpu_max_mhz(void)
 {
     return g830.oppMax.mhz();
 }
-/* The fused bin's GPU levels in kHz, lowest first, up to erhai_gpu_max_mhz (the thermal cooling states). Returns how many (at most
+/* The fused bin's GPU levels in kHz, lowest first, up to piano_gpu_max_mhz (the thermal cooling states). Returns how many (at most
  * capacity written); 0 before S0 selected the table. Lock-free. */
-extern "C" uint32_t erhai_gpu_levels_khz(uint32_t *khz,uint32_t capacity)
+extern "C" uint32_t piano_gpu_levels_khz(uint32_t *khz,uint32_t capacity)
 {
-    const uint32_t top=erhai_gpu_max_mhz()*1000u;
+    const uint32_t top=piano_gpu_max_mhz()*1000u;
     uint32_t n=0;
     for(uint32_t i=0;top && i<g830.votes.levels;++i)
         if(g830.votes.level[i].khz<=top) {
@@ -3144,18 +3144,18 @@ extern "C" uint32_t erhai_gpu_levels_khz(uint32_t *khz,uint32_t capacity)
         }
     return n;
 }
-extern "C" uint32_t erhai_gpu_irq_control(int value)
+extern "C" uint32_t piano_gpu_irq_control(int value)
 {
     if(value>=0)__atomic_store_n(&runtimeIrqWanted,uint32_t(value),__ATOMIC_RELEASE);
     return __atomic_load_n(&runtimeIrqWanted,__ATOMIC_ACQUIRE);
 }
-extern "C" uint32_t erhai_gpu_irq_active(void)
+extern "C" uint32_t piano_gpu_irq_active(void)
 {
     return g830.irq.attached() && !g830.irq.off() && !g830.irq.polled();
 }
 
-extern "C" uint64_t erhai_gpu_fence_irq_wakes(void);
-extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned which)
+extern "C" uint64_t piano_gpu_fence_irq_wakes(void);
+extern "C" uint64_t piano_gpu_irq_diagnostic(unsigned which)
 {
     switch(which) {
     case 0:return g830.irq.attached();
@@ -3165,12 +3165,12 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned which)
     case 4:return g830.irq.fenceIrqs();
     case 5:return g830.fence.irqSeq();
     case 6:return a830_selftest_last.attach_result;
-    case 7:return erhai_gpu_fence_irq_wakes();
+    case 7:return piano_gpu_fence_irq_wakes();
     default:return __atomic_load_n(&adreno830_status.late_wakeups,__ATOMIC_RELAXED);
     }
 }
 
-extern "C" void erhai_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk)
+extern "C" void piano_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk)
 {
     uint32_t rpmh=0xFFu,gx=0x3u;
     if(g830.power_state.accessBegin(false)) {

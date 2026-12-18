@@ -108,10 +108,10 @@ index cd41575..ee1a57e 100644
  	uint8_t pon = 0, misc = 0;
  	bool pon_ok = sm8750_pon_apid >= 0 && sm8750_spmi_read(sm8750_pon_apid, SM8750_PON_RT_STS, &pon, 1) == 0;
  	bool usb_ok = sm8750_typec_apid >= 0 && sm8750_spmi_read(sm8750_typec_apid, 0x0b, &misc, 1) == 0;
--	sm8750_pm_wake_arm(b, sm8750_sleep_wake, pon_ok, pon, erhai_hall != NULL, erhai_hall ? erhai_hall[1] : 0,
+-	sm8750_pm_wake_arm(b, sm8750_sleep_wake, pon_ok, pon, piano_hall != NULL, piano_hall ? piano_hall[1] : 0,
 -	    sm8750_kbd_status != NULL, sm8750_kbd_status ? sm8750_kbd_status[2] : 0, sm8750_kbd_status ? sm8750_kbd_status[3] : 0,
 -	    usb_ok, misc);
-+	sm8750_pm_wake_arm(b, sm8750_sleep_wake, sm8750_pon_apid >= 0, pon_ok, pon, erhai_hall != NULL, erhai_hall ? erhai_hall[1] : 0,
++	sm8750_pm_wake_arm(b, sm8750_sleep_wake, sm8750_pon_apid >= 0, pon_ok, pon, piano_hall != NULL, piano_hall ? piano_hall[1] : 0,
 +	    sm8750_kbd_status != NULL, sm8750_kbd_status ? sm8750_kbd_status[2] : 0, usb_ok, misc);
 +	if (sm8750_kbd_status != NULL && (b->src & SM8750_SRC_KEYBOARD) != 0u) {
 +		/* SM8750 TLMM INTR_STATUS (+0x0c) clears on writing 0 (Linux pinctrl-msm.c / pinctrl-sm8750.c). */
@@ -193,7 +193,7 @@ index cd41575..ee1a57e 100644
  	sm8750_wake_baseline(&base);
 +	/* An open raw Hall baseline can precede the debounced notification.
 +	 * After a closed baseline, the normal lid wake detector stays armed. */
-+	if (erhai_hall != NULL && !(base.src & SM8750_SRC_LID)) {
++	if (piano_hall != NULL && !(base.src & SM8750_SRC_LID)) {
 +		sm8750_s2idle_lid_opened();
 +	}
  	sm8750_wdt_arm();
@@ -248,7 +248,7 @@ index 624c067..2c57a8b 100644
 @@ -97,6 +99,6 @@ __END_DECLS
  #define SM8750_WAKE_TIMER        6   /* sm8750-sleep-max */
  #define SM8750_WAKE_IRQ          7   /* an interrupt other than the poll timer was pending */
- #define SM8750_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by ErhaiKeyboard) */
+ #define SM8750_WAKE_KEYBOARD     8   /* the keyboard's status line (gpio95, latched by PianoKeyboard) */
 -#define SM8750_WAKE_CANCELLED    9   /* k27 0064: a driver cancelled it (sm8750-sleep-cancel=1): nothing was suspended */
 +#define SM8750_WAKE_CANCELLED    9   /* k27 0064: driver veto or stale lid sleep; nothing was suspended */
  

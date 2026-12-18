@@ -8,7 +8,7 @@
 #include "BatteryBattmgr.h"
 #include "PowerValues.h"
 
-namespace erhaipower::bq27z561 {
+namespace pianopower::bq27z561 {
 
 constexpr uint8_t kAddress = 0x55;
 
@@ -298,4 +298,4 @@ inline bool populatePbmState(PbmState &b, const CombinedPack &pack, bool externa
     return true;
 }
 
-}  // namespace erhaipower::bq27z561
+}  // namespace pianopower::bq27z561

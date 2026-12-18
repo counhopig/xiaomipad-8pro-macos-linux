@@ -99,11 +99,11 @@ def main():
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
     destination = Path(os.environ['PIANO_KEYBOARD_OUT']) if os.environ.get('PIANO_KEYBOARD_OUT') else drivers['OUTPUT']
     drivers['compile_driver'](
-        'ErhaiKeyboard',
+        'PianoKeyboard',
         [local / 'PianoKeyboard.cpp', fw_c],
         [local, work, drivers['INCLUDE']],
         defines=['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
-        descriptor=local / 'ErhaiKeyboard.json',
+        descriptor=local / 'PianoKeyboard.json',
         destination=destination,
     )
 

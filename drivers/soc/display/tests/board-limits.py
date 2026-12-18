@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Verify that ErhaiDpuBoard.h derives HiDPI canvas limits, SMMU slot size and ProductID from board.toml."""
+"""Verify that PianoDpuBoard.h derives HiDPI canvas limits, SMMU slot size and ProductID from board.toml."""
 from pathlib import Path
 import os
 import re

@@ -368,7 +368,7 @@ class BootSwitchTests(unittest.TestCase):
         dt = self.work / "fake-dt"
         chosen = dt / "chosen"
         chosen.mkdir(parents=True)
-        prop = chosen / "erhai,installed-os"
+        prop = chosen / "piano,installed-os"
 
         cfg = self.work / "inv-unixnu.toml"
         cfg.write_text(
@@ -422,7 +422,7 @@ class BootSwitchTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("not installed", res.stderr)
 
-        # Malformed (non-4-byte) erhai,installed-os fails closed.
+        # Malformed (non-4-byte) piano,installed-os fails closed.
         prop.write_bytes(b"\x00\x0c")
         for args in (
             ("list", "--config", str(cfg)),
@@ -433,7 +433,7 @@ class BootSwitchTests(unittest.TestCase):
             self.assertNotEqual(res.returncode, 0)
             self.assertIn("expected 4 bytes", res.stderr)
 
-        # sync-desktop-links manages /run/erhai/boot/<os> TryExec symlinks matching the .desktop files.
+        # sync-desktop-links manages /run/piano/boot/<os> TryExec symlinks matching the .desktop files.
         sync_tool = REPO / "tools/boot-switch/linux/sync-desktop-links"
         run_dir = self.work / "run-boot"
         prop.write_bytes(struct.pack(">I", (1 << 2) | (1 << 3)))  # macOS + Linux, no Android
@@ -452,10 +452,10 @@ class BootSwitchTests(unittest.TestCase):
         self.assertFalse((run_dir / "macos").exists())
         self.assertEqual(os.readlink(run_dir / "android"), str(self.bin))
 
-        self.assertIn("TryExec=/run/erhai/boot/macos",
-                      (REPO / "tools/boot-switch/linux/org.erhai.boot.macos.desktop").read_text(encoding="utf-8"))
-        self.assertIn("TryExec=/run/erhai/boot/android",
-                      (REPO / "tools/boot-switch/linux/org.erhai.boot.android.desktop").read_text(encoding="utf-8"))
+        self.assertIn("TryExec=/run/piano/boot/macos",
+                      (REPO / "tools/boot-switch/linux/org.piano.boot.macos.desktop").read_text(encoding="utf-8"))
+        self.assertIn("TryExec=/run/piano/boot/android",
+                      (REPO / "tools/boot-switch/linux/org.piano.boot.android.desktop").read_text(encoding="utf-8"))
 
     def test_linux_install_removes_retired_coexistence_artifacts(self):
         install_script = REPO / "tools/boot-switch/linux/install"
@@ -463,13 +463,13 @@ class BootSwitchTests(unittest.TestCase):
 
         destdir = self.work / "install-destdir"
         retired_files = (
-            destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-macos",
-            destdir / "usr/share/applications/org.erhai.macos.restart.desktop",
-            destdir / "usr/share/polkit-1/actions/org.erhai.macos.restart.policy",
-            destdir / "usr/libexec/erhai-macos/restart",
-            destdir / "usr/libexec/erhai-macos/reboot-macos",
-            destdir / "usr/lib/erhai/coexist/compose-coexist",
-            destdir / "usr/lib/erhai/coexist/avbtool.py",
+            destdir / "usr/lib/piano/switch/ubuntu-set.d/50-piano-macos",
+            destdir / "usr/share/applications/org.piano.macos.restart.desktop",
+            destdir / "usr/share/polkit-1/actions/org.piano.macos.restart.policy",
+            destdir / "usr/libexec/piano-macos/restart",
+            destdir / "usr/libexec/piano-macos/reboot-macos",
+            destdir / "usr/lib/piano/coexist/compose-coexist",
+            destdir / "usr/lib/piano/coexist/avbtool.py",
         )
         for path in retired_files:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -480,29 +480,29 @@ class BootSwitchTests(unittest.TestCase):
 
         for path in retired_files:
             self.assertFalse(path.exists(), f"retired file remained: {path}")
-        self.assertFalse((destdir / "usr/libexec/erhai-macos").exists())
-        self.assertFalse((destdir / "usr/lib/erhai/coexist").exists())
+        self.assertFalse((destdir / "usr/libexec/piano-macos").exists())
+        self.assertFalse((destdir / "usr/lib/piano/coexist").exists())
 
         installed_files = (
             destdir / "usr/bin/boot-switch",
-            destdir / "usr/share/applications/org.erhai.boot.macos.desktop",
-            destdir / "usr/share/applications/org.erhai.boot.android.desktop",
-            destdir / "usr/share/polkit-1/actions/org.erhai.boot.switch.policy",
-            destdir / "usr/lib/erhai/boot-switch/config.py",
-            destdir / "usr/lib/erhai/boot-switch/stage-uefi-linux",
-            destdir / "usr/lib/erhai/boot-switch/sync-desktop-links",
+            destdir / "usr/share/applications/org.piano.boot.macos.desktop",
+            destdir / "usr/share/applications/org.piano.boot.android.desktop",
+            destdir / "usr/share/polkit-1/actions/org.piano.boot.switch.policy",
+            destdir / "usr/lib/piano/boot-switch/config.py",
+            destdir / "usr/lib/piano/boot-switch/stage-uefi-linux",
+            destdir / "usr/lib/piano/boot-switch/sync-desktop-links",
         )
         for path in installed_files:
             self.assertTrue(path.is_file(), f"missing installed file: {path}")
         self.assertEqual(
-            os.readlink(destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-uefi"),
-            "/usr/lib/erhai/boot-switch/stage-uefi-linux",
+            os.readlink(destdir / "usr/lib/piano/switch/ubuntu-set.d/50-piano-uefi"),
+            "/usr/lib/piano/boot-switch/stage-uefi-linux",
         )
 
         subprocess.run(["sh", str(install_script), "--uninstall"], env=env, check=True)
         for path in installed_files:
             self.assertFalse(path.exists(), f"file remained after uninstall: {path}")
-        self.assertFalse((destdir / "usr/lib/erhai/switch/ubuntu-set.d/50-erhai-uefi").is_symlink())
+        self.assertFalse((destdir / "usr/lib/piano/switch/ubuntu-set.d/50-piano-uefi").is_symlink())
 
 
 if __name__ == "__main__":

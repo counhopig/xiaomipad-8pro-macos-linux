@@ -18,7 +18,7 @@ Users lose native extended BLE advertising because bluetoothd disables BT-spec s
 Stock bluetoothd caches LEHardwareModel before 0xfc79 and the shim reports BCM4355.
 
 ## 3. What is the least mechanism needed?
-Update boot-args and chip ID in ErhaiBtHciShim.h instead of emulating VSCs.
+Update boot-args and chip ID in PianoBtHciShim.h instead of emulating VSCs.
 
 ## 4. How do we know it works?
 Host unit test for the shim plus live bluetoothd log confirming native 0x2035..0x203d.
@@ -405,7 +405,7 @@ class PrCheckTests(unittest.TestCase):
             # Case 2: process-name security bypass (proc_selfname / NativeSandboxGrant) in kernel/ or drivers/ fails.
             run_git(repo, 'checkout', '-q', 'main')
             run_git(repo, 'checkout', '-q', '-b', 'bad-sec')
-            (legacy_dir / 'ErhaiGate.cpp').write_text(
+            (legacy_dir / 'PianoGate.cpp').write_text(
                 '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
                 'void check(char *buf) { proc_selfname(buf, 16); }\n'
                 'const char *kKey = "NativeSandboxGrant";\n',
@@ -432,7 +432,7 @@ class PrCheckTests(unittest.TestCase):
             (bm / 'menu_gpl.py').write_text('# SPDX-License-Identifier: GPL-2.0-only\n', encoding='utf-8')
             ul = repo / 'userland/sample'
             ul.mkdir(parents=True)
-            (ul / 'erhai-gpl.c').write_text('// SPDX-License-Identifier: GPL-2.0-only\nint x;\n', encoding='utf-8')
+            (ul / 'piano-gpl.c').write_text('// SPDX-License-Identifier: GPL-2.0-only\nint x;\n', encoding='utf-8')
             run_git(repo, 'add', '.')
             run_git(repo, 'commit', '-q', '-m', 'kernel, boot, userland: test gpl rejection')
             res = self.run_check(repo, '--base', 'main', '--no-tests')
@@ -468,7 +468,7 @@ class PrCheckTests(unittest.TestCase):
             # Case 4: untimed assert_wait( in drivers/ non-test C/C++/header fails.
             run_git(repo, 'checkout', '-q', 'main')
             run_git(repo, 'checkout', '-q', '-b', 'bad-wait')
-            (legacy_dir / 'ErhaiWait.cpp').write_text(
+            (legacy_dir / 'PianoWait.cpp').write_text(
                 '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
                 'void block_forever(void *ev) { assert_wait(ev, 0); }\n',
                 encoding='utf-8',

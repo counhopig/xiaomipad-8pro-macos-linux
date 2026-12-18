@@ -127,7 +127,7 @@ def load_board_config(board_path, gop_path=None):
         spmi = (spmi_src['spmi_core'], spmi_src['spmi_cnfg'], spmi_src['spmi_obsv'], spmi_src['spmi_chnl'])
     else:
         chosen = raw.get('adt', {}).get('chosen', {})
-        torch = (chosen.get('torch') or chosen.get('erhai-torch', {})).get('u64', {})
+        torch = (chosen.get('torch') or chosen.get('piano-torch', {})).get('u64', {})
         need(all(k in torch for k in ('spmi-core', 'spmi-config', 'spmi-observer', 'spmi-channels')),
              f'{board_path}: missing SPMI arbiter base addresses')
         spmi = (torch['spmi-core'], torch['spmi-config'], torch['spmi-observer'], torch['spmi-channels'])
@@ -775,7 +775,7 @@ def seal_boot_image(payload, capacity, avb_meta, avbtool, output_path):
     flags = avb_meta['flags'] if avb_meta else 0
     props = avb_meta['props'] if avb_meta else {}
 
-    salt_seed = bytearray(b'erhai-avb-salt\0boot\0')
+    salt_seed = bytearray(b'piano-avb-salt\0boot\0')
     salt_seed += hashlib.sha256(payload).digest()
     for key in sorted(props):
         salt_seed += key.encode('utf-8') + b'\0' + props[key].encode('utf-8') + b'\0'

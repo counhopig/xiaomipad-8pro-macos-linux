@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Thermal zones and cooling devices as Linux runs them (linux-sm8750 e87020348141, erhai-v1.0.2): trip lists
+// Thermal zones and cooling devices as Linux runs them (linux-sm8750 e87020348141, piano-v1.0.2): trip lists
 // (thermal_core.c thermal_zone_handle_trips), passive polling (monitor_thermal_zone), step_wise (gov_step_wise.c),
 // deepest instance wins (thermal_helpers.c __thermal_cdev_update). Cooling state n is n levels below the fastest.
 #pragma once
 
 #include <stdint.h>
-#include "ErhaiThermalBoard.h"
+#include "PianoThermalBoard.h"
 #include "Scmi.h"
 
 namespace sm8750thermal::envelope {
@@ -20,8 +20,8 @@ enum class Trend : uint8_t { stable, raising, dropping };
 
 struct TripState {
     bool reached = false;
-    int threshold(const erhai::Trip &t) const { return reached ? t.milliC - t.hystMilliC : t.milliC; }
-    bool crosses(const erhai::Trip &t, int milliC) const { return reached ? milliC < threshold(t) : milliC >= t.milliC; }
+    int threshold(const piano::Trip &t) const { return reached ? t.milliC - t.hystMilliC : t.milliC; }
+    bool crosses(const piano::Trip &t, int milliC) const { return reached ? milliC < threshold(t) : milliC >= t.milliC; }
 };
 
 // struct thermal_instance; THERMAL_NO_LIMIT bounds are 0 and the device's maximum state.
@@ -50,10 +50,10 @@ inline int stepWiseTarget(const Instance &in, unsigned cur, unsigned maxState, T
 
 struct Zone {
     static constexpr unsigned kMaxPassive = 2, kMaxInstances = 3;
-    erhai::Trip passive[kMaxPassive]{};
+    piano::Trip passive[kMaxPassive]{};
     Instance instances[kMaxPassive][kMaxInstances]{};
     unsigned passiveCount = 0;
-    erhai::Trip hot{};
+    piano::Trip hot{};
     bool hasHot = false;
     uint32_t pollMs = 0;   // polling-delay-passive
 
@@ -90,29 +90,29 @@ public:
     Zones()
     {
         for (unsigned c = 0; c < 4; ++c) {
-            for (unsigned s = 0; s < erhai::tsens[c].count && s < kTsensSensors; ++s) {
+            for (unsigned s = 0; s < piano::tsens[c].count && s < kTsensSensors; ++s) {
                 Zone &z = tsens[c][s];
-                const bool passive = s >= 1 && s <= erhai::tsens[c].passiveLast;
+                const bool passive = s >= 1 && s <= piano::tsens[c].passiveLast;
                 if (passive && c < 2) {
-                    bindPassive(z, erhai::cpuPassive, c == 0 ? kCpu0 : kCpu1);
-                    z.pollMs = erhai::cpuPollMs;
+                    bindPassive(z, piano::cpuPassive, c == 0 ? kCpu0 : kCpu1);
+                    z.pollMs = piano::cpuPollMs;
                 } else if (passive && c == 2) {
-                    bindPassive(z, erhai::gpuPassive, kGpu);
-                    z.pollMs = erhai::gpuPollMs;
+                    bindPassive(z, piano::gpuPassive, kGpu);
+                    z.pollMs = piano::gpuPollMs;
                 }
                 // gpuss0-7 have no hot trip.
                 if (!(passive && c == 2)) {
-                    z.hot = erhai::tsensHot;
+                    z.hot = piano::tsensHot;
                     z.hasHot = true;
                 }
             }
         }
-        bindPassive(xo, erhai::xoPassive0, kCpu0, kCpu1, kGpu);
-        xo.instances[0][2].lower = erhai::xoGpuLowerState;
-        bindPassive(xo, erhai::xoPassive1, kCpu0, kCpu1);
-        xo.hot = erhai::xoHot;
+        bindPassive(xo, piano::xoPassive0, kCpu0, kCpu1, kGpu);
+        xo.instances[0][2].lower = piano::xoGpuLowerState;
+        bindPassive(xo, piano::xoPassive1, kCpu0, kCpu1);
+        xo.hot = piano::xoHot;
         xo.hasHot = true;
-        xo.pollMs = erhai::xoPollMs;
+        xo.pollMs = piano::xoPollMs;
     }
 
     // Evaluates the zone on a trip crossing (the threshold interrupt) or when its passive poll is due. A sensor without
@@ -167,7 +167,7 @@ public:
     }
 
 private:
-    static void bindPassive(Zone &z, const erhai::Trip &trip, Cdev a, Cdev b = kCdevs, Cdev c = kCdevs)
+    static void bindPassive(Zone &z, const piano::Trip &trip, Cdev a, Cdev b = kCdevs, Cdev c = kCdevs)
     {
         const unsigned i = z.passiveCount++;
         z.passive[i] = trip;
@@ -176,7 +176,7 @@ private:
         z.instances[i][2].cdev = c;
     }
 
-    static void cross(TripState &st, const erhai::Trip &t, int milliC)
+    static void cross(TripState &st, const piano::Trip &t, int milliC)
     {
         if (st.crosses(t, milliC)) st.reached = !st.reached;
     }
@@ -217,7 +217,7 @@ inline unsigned cpuCeilingLevel(const scmi::Domain &dom, unsigned state)
     return state >= dom.count ? 0 : dom.count - 1 - state;
 }
 
-// levels: the GPU driver's levels for the fused bin, lowest first (erhai_gpu_levels_khz). 0 clears the thermal slot.
+// levels: the GPU driver's levels for the fused bin, lowest first (piano_gpu_levels_khz). 0 clears the thermal slot.
 inline uint32_t gpuCeilingKhz(const uint32_t *levels, unsigned n, unsigned state)
 {
     if (!state || !n) return 0;

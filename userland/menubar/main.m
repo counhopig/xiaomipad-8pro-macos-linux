@@ -2,7 +2,7 @@
 // PianoStatus: lightweight macOS menu bar utility for Xiaomi Pad 8 Pro.
 // Displays live CPU/memory/network/charging telemetry in a Retina menu bar
 // item and Apple Control Center–style Bento popover, switches OS via
-// ErhaiBootMailbox, checks GitHub Releases for updates, and shows notices.
+// PianoBootMailbox, checks GitHub Releases for updates, and shows notices.
 #import <AppKit/AppKit.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/QuartzCore.h>
@@ -19,18 +19,18 @@
 #include <sys/sysctl.h>
 #include <time.h>
 
-#ifndef ERHAI_PROJECT_NAME
-#define ERHAI_PROJECT_NAME "xiaomipad-8pro-macos-linux"
+#ifndef PIANO_PROJECT_NAME
+#define PIANO_PROJECT_NAME "xiaomipad-8pro-macos-linux"
 #endif
-#ifndef ERHAI_PROJECT_REPO
-#define ERHAI_PROJECT_REPO "counhopig/xiaomipad-8pro-macos-linux"
+#ifndef PIANO_PROJECT_REPO
+#define PIANO_PROJECT_REPO "counhopig/xiaomipad-8pro-macos-linux"
 #endif
 
 static NSString *const kIdentityVersionPath = @"/Library/Application Support/xiaomipad-8pro-macos-linux/VERSION";
 static NSString *const kIdentityNoticePath  = @"/Library/Application Support/xiaomipad-8pro-macos-linux/NOTICE";
-static NSString *const kProjectName         = @ERHAI_PROJECT_NAME;
-static NSString *const kProjectRepo         = @ERHAI_PROJECT_REPO;
-static NSString *const kProjectURLString    = @"https://github.com/" @ERHAI_PROJECT_REPO;
+static NSString *const kProjectName         = @PIANO_PROJECT_NAME;
+static NSString *const kProjectRepo         = @PIANO_PROJECT_REPO;
+static NSString *const kProjectURLString    = @"https://github.com/" @PIANO_PROJECT_REPO;
 
 static NSString *L(NSString *key) {
     return NSLocalizedString(key, nil);
@@ -69,8 +69,8 @@ static NSString *localizedTargetName(NSString *target) {
     return target;
 }
 
-static ErhaiStatusPrefs defaultStatusPrefs(void) {
-    ErhaiStatusPrefs p;
+static PianoStatusPrefs defaultStatusPrefs(void) {
+    PianoStatusPrefs p;
     p.showCpu = YES;
     p.showMemory = YES;
     p.showBarNetwork = YES;
@@ -103,8 +103,8 @@ static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
     };
 }
 
-static ErhaiStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
-    ErhaiStatusPrefs p;
+static PianoStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
+    PianoStatusPrefs p;
     p.showCpu = [d boolForKey:kPrefShowCpu];
     p.showMemory = [d boolForKey:kPrefShowMemory];
     p.showBarNetwork = [d boolForKey:kPrefShowBarNetwork];
@@ -116,11 +116,11 @@ static ErhaiStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
     p.showPanelPower = [d boolForKey:kPrefShowPanelPower];
     p.showPanelBootSwitch = [d boolForKey:kPrefShowPanelBootSwitch];
     p.expandAllDetails = [d boolForKey:kPrefExpandAllDetails];
-    p.refreshIntervalSec = erhai_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
+    p.refreshIntervalSec = piano_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
     return p;
 }
 
-static void saveStatusPrefs(NSUserDefaults *d, ErhaiStatusPrefs p) {
+static void saveStatusPrefs(NSUserDefaults *d, PianoStatusPrefs p) {
     [d setBool:p.showCpu forKey:kPrefShowCpu];
     [d setBool:p.showMemory forKey:kPrefShowMemory];
     [d setBool:p.showBarNetwork forKey:kPrefShowBarNetwork];
@@ -132,44 +132,44 @@ static void saveStatusPrefs(NSUserDefaults *d, ErhaiStatusPrefs p) {
     [d setBool:p.showPanelPower forKey:kPrefShowPanelPower];
     [d setBool:p.showPanelBootSwitch forKey:kPrefShowPanelBootSwitch];
     [d setBool:p.expandAllDetails forKey:kPrefExpandAllDetails];
-    [d setDouble:erhai_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
+    [d setDouble:piano_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
 }
 
 static void limitedPowerCallback(void *context);
 static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
-@interface ErhaiStatusApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, ErhaiStatusPopoverDelegate>
+@interface PianoStatusApp : NSObject <NSApplicationDelegate, NSPopoverDelegate, PianoStatusPopoverDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSPopover *popover;
 @property (nonatomic, strong) NSMenu *adminMenu;
 @end
 
-@implementation ErhaiStatusApp {
-    ErhaiMetricsCollector *_metrics;
-    ErhaiMenuBarRenderer *_barRenderer;
-    ErhaiStatusPopoverController *_popoverController;
-    ErhaiUpdateController *_updater;
+@implementation PianoStatusApp {
+    PianoMetricsCollector *_metrics;
+    PianoMenuBarRenderer *_barRenderer;
+    PianoStatusPopoverController *_popoverController;
+    PianoUpdateController *_updater;
     NSString *_appVersion;
     NSString *_commitShort;
 
-    ErhaiStatusPrefs _prefs;
+    PianoStatusPrefs _prefs;
     NSString *_lastBarSignature;
     CALayer *_barContentLayer;
-    ErhaiBarLayerState _barState;
+    PianoBarLayerState _barState;
     NSAppearanceName _lastAppearanceName;
     NSStatusBarButton *_observedButton;
 
-    ErhaiCpuSample _cpu;
-    ErhaiMemSample _mem;
-    ErhaiNetSample _net;
-    ErhaiMenuDetails _details;
-    ErhaiPowerSample _power;
+    PianoCpuSample _cpu;
+    PianoMemSample _mem;
+    PianoNetSample _net;
+    PianoMenuDetails _details;
+    PianoPowerSample _power;
     NSProcessInfoThermalState _thermalState;
 
-    double _cpuHistory[kErhaiSparklineCap];
+    double _cpuHistory[kPianoSparklineCap];
     unsigned _cpuHistoryCount;
-    double _rxHistory[kErhaiSparklineCap];
-    double _txHistory[kErhaiSparklineCap];
+    double _rxHistory[kPianoSparklineCap];
+    double _txHistory[kPianoSparklineCap];
     unsigned _netHistoryCount;
 
     BOOL _popoverOpen;
@@ -202,13 +202,13 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _sessionActive = session ? [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] : YES;
     _screenAsleep = CGDisplayIsAsleep(CGMainDisplayID());
 
-    _metrics = [[ErhaiMetricsCollector alloc] init];
-    _barRenderer = [[ErhaiMenuBarRenderer alloc] init];
+    _metrics = [[PianoMetricsCollector alloc] init];
+    _barRenderer = [[PianoMenuBarRenderer alloc] init];
     _appVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
     _commitShort = readInstalledCommit();
     _thermalState = [NSProcessInfo processInfo].thermalState;
 
-    _updater = [[ErhaiUpdateController alloc] initWithCurrentVersion:_appVersion];
+    _updater = [[PianoUpdateController alloc] initWithCurrentVersion:_appVersion];
     __weak typeof(self) weakSelf = self;
     _updater.onStateChange = ^{
         [weakSelf refreshUpdateState];
@@ -293,7 +293,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     btn.action = @selector(togglePopover:);
     [btn sendActionOn:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)];
 
-    _popoverController = [[ErhaiStatusPopoverController alloc] initWithAppVersion:_appVersion
+    _popoverController = [[PianoStatusPopoverController alloc] initWithAppVersion:_appVersion
                                                                        macOSLabel:shortMacOSVersion()
                                                                       commitShort:_commitShort
                                                                             prefs:_prefs];
@@ -350,16 +350,16 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)pushCpuSparklineSample {
     if (!_cpu.valid) return;
-    erhai_sparkline_push(_cpuHistory, kErhaiSparklineCap, &_cpuHistoryCount,
-                         erhai_clamp_percent(_cpu.totalPercent));
+    piano_sparkline_push(_cpuHistory, kPianoSparklineCap, &_cpuHistoryCount,
+                         piano_clamp_percent(_cpu.totalPercent));
 }
 
 - (void)pushNetSparklineSample {
     if (!_net.valid) return;
     unsigned rxCount = _netHistoryCount;
     unsigned txCount = _netHistoryCount;
-    erhai_sparkline_push(_rxHistory, kErhaiSparklineCap, &rxCount, (double)_net.rxBytesPerSec);
-    erhai_sparkline_push(_txHistory, kErhaiSparklineCap, &txCount, (double)_net.txBytesPerSec);
+    piano_sparkline_push(_rxHistory, kPianoSparklineCap, &rxCount, (double)_net.rxBytesPerSec);
+    piano_sparkline_push(_txHistory, kPianoSparklineCap, &txCount, (double)_net.txBytesPerSec);
     _netHistoryCount = rxCount;
 }
 
@@ -370,7 +370,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (context == kAppearanceKVOContext) {
         __weak typeof(self) weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
-            ErhaiStatusApp *strongSelf = weakSelf;
+            PianoStatusApp *strongSelf = weakSelf;
             if (!strongSelf || [strongSelf isSuspended]) return;
             [strongSelf updateStatusBarImage];
         });
@@ -400,7 +400,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (scale < 1.0) scale = [NSScreen mainScreen].backingScaleFactor;
     if (scale < 1.0) scale = 1.0;
 
-    if (!erhai_bar_should_render(&_barState,
+    if (!piano_bar_should_render(&_barState,
                                  [sig isEqualToString:_lastBarSignature],
                                  [appearanceName isEqualToString:_lastAppearanceName],
                                  scale)) {
@@ -421,7 +421,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _lastBarSignature = sig;
     _lastAppearanceName = [appearanceName copy];
 
-    if (erhai_bar_commit_needs_resize(&_barState, newWidth, scale)) {
+    if (piano_bar_commit_needs_resize(&_barState, newWidth, scale)) {
         self.statusItem.length = newWidth;
     }
 
@@ -448,31 +448,31 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)refreshPopoverBootSwitch {
-    [_popoverController updateBootSwitchHaveLinux:erhaiHaveLinux()
-                                      haveAndroid:erhaiHaveAndroid()
-                                      pendingNext:erhaiPendingNext()];
+    [_popoverController updateBootSwitchHaveLinux:pianoHaveLinux()
+                                      haveAndroid:pianoHaveAndroid()
+                                      pendingNext:pianoPendingNext()];
 }
 
 - (void)refreshUpdateState {
     switch (_updater.state) {
-        case ErhaiUpdateStateIdle:
+        case PianoUpdateStateIdle:
             _updateMenuItem.title = L(@"update.check");
             _updateMenuItem.enabled = YES;
             break;
-        case ErhaiUpdateStateChecking:
+        case PianoUpdateStateChecking:
             _updateMenuItem.title = L(@"update.checking");
             _updateMenuItem.enabled = NO;
             break;
-        case ErhaiUpdateStateUpToDate:
+        case PianoUpdateStateUpToDate:
             _updateMenuItem.title = L(@"update.upToDate");
             _updateMenuItem.enabled = YES;
             break;
-        case ErhaiUpdateStateAvailable:
+        case PianoUpdateStateAvailable:
             _updateMenuItem.title = [NSString stringWithFormat:L(@"update.available"),
                                      _updater.latestAvailableVersion ?: @""];
             _updateMenuItem.enabled = YES;
             break;
-        case ErhaiUpdateStateFailed:
+        case PianoUpdateStateFailed:
             _updateMenuItem.title = L(@"update.failed");
             _updateMenuItem.enabled = YES;
             break;
@@ -529,7 +529,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         _idleTimer = nil;
         _idleTimerInterval = 0.0;
 
-        double baseIv = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
+        double baseIv = piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
         double openIv = baseIv < 1.0 ? baseIv : 1.0;
         if (!_popoverTimer) {
             _popoverTimer = [NSTimer timerWithTimeInterval:openIv
@@ -548,7 +548,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
     BOOL showPowerInBar = _prefs.showPower && (!_power.sourceKnown || _power.online || _prefs.showPowerOnBattery);
     BOOL needIdleTimer = _prefs.showCpu || _prefs.showMemory || _prefs.showBarNetwork || showPowerInBar;
-    double desiredIv = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
+    double desiredIv = piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
 
     if (needIdleTimer) {
         if (_idleTimer && fabs(_idleTimerInterval - desiredIv) > 0.05) {
@@ -759,11 +759,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self updateActiveSubscriptions];
 }
 
-#pragma mark - ErhaiStatusPopoverDelegate & Admin Actions
+#pragma mark - PianoStatusPopoverDelegate & Admin Actions
 
-- (void)applyUpdatedPrefs:(ErhaiStatusPrefs)prefs {
+- (void)applyUpdatedPrefs:(PianoStatusPrefs)prefs {
     _prefs = prefs;
-    _prefs.refreshIntervalSec = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
+    _prefs.refreshIntervalSec = piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
     saveStatusPrefs([NSUserDefaults standardUserDefaults], _prefs);
 
     if (_prefs.showCpu && !_cpu.valid) {
@@ -786,12 +786,12 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self updateActiveSubscriptions];
 }
 
-- (void)popoverDidUpdatePrefs:(ErhaiStatusPrefs)prefs {
+- (void)popoverDidUpdatePrefs:(PianoStatusPrefs)prefs {
     [self applyUpdatedPrefs:prefs];
 }
 
 - (void)popoverDidResetDefaultPrefs {
-    ErhaiStatusPrefs defs = defaultStatusPrefs();
+    PianoStatusPrefs defs = defaultStatusPrefs();
     [_popoverController setPrefs:defs];
     [self applyUpdatedPrefs:defs];
 }
@@ -823,7 +823,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)popoverRequestCancelPendingSwitch {
     NSString *err = nil;
-    if (!erhaiPerformSwitch(@"none", NO, &err)) {
+    if (!pianoPerformSwitch(@"none", NO, &err)) {
         if (self.popover.shown) [self.popover performClose:nil];
         NSAlert *errAlert = [[NSAlert alloc] init];
         errAlert.alertStyle = NSAlertStyleWarning;
@@ -848,7 +848,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
 
     NSString *err = nil;
-    if (!erhaiPerformSwitch(target, YES, &err)) {
+    if (!pianoPerformSwitch(target, YES, &err)) {
         NSAlert *errAlert = [[NSAlert alloc] init];
         errAlert.alertStyle = NSAlertStyleWarning;
         errAlert.messageText = L(@"switch.errorTitle");
@@ -870,7 +870,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)handleUpdateAction:(id)sender {
     (void)sender;
-    if (_updater.state == ErhaiUpdateStateAvailable) {
+    if (_updater.state == PianoUpdateStateAvailable) {
         if (self.popover.shown) [self.popover performClose:nil];
         [_updater showChangelogPanel];
     } else {
@@ -931,7 +931,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 @end
 
 static void limitedPowerCallback(void *context) {
-    ErhaiStatusApp *app = (__bridge ErhaiStatusApp *)context;
+    PianoStatusApp *app = (__bridge PianoStatusApp *)context;
     [app handleLimitedPowerEvent];
 }
 
@@ -959,7 +959,7 @@ static int runCliSwitch(int argc, const char *argv[]) {
     NSString *err = nil;
     NSString *nsTarget = [NSString stringWithUTF8String:target];
     BOOL wantRestart = !noRestart && strcasecmp(target, "none") != 0;
-    if (!erhaiPerformSwitch(nsTarget, wantRestart, &err)) {
+    if (!pianoPerformSwitch(nsTarget, wantRestart, &err)) {
         fprintf(stderr, "PianoStatus: %s\n", err ? err.UTF8String : "switch failed");
         return 1;
     }
@@ -975,7 +975,7 @@ int main(int argc, const char *argv[]) {
         }
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        ErhaiStatusApp *delegate = [[ErhaiStatusApp alloc] init];
+        PianoStatusApp *delegate = [[PianoStatusApp alloc] init];
         app.delegate = delegate;
         [app run];
     }

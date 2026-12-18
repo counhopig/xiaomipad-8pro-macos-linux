@@ -24,7 +24,7 @@
  *    table, 4.3.2), and the CNOC rows {CN0 off, CN0 on};
  *  - the ACD table: bit g of enable_by_level for every GMU level with a qcom,acd-level, values in ascending g.
  * The three tables are also kept as ready HFI messages (header with sequence 0; A830Hfi stamps the sequence).
- * The level table is the board's selected one (the fuse's whole bin: 14 levels up to 1100 MHz on erhai's bin 2),
+ * The level table is the board's selected one (the fuse's whole bin: 14 levels up to 1100 MHz on piano's bin 2),
  * with its DT bus-min/bus/bus-max and ACD values. The floor entry (GMU level 0): vote 0, dependency 0xFFFFFFFF, 0 kHz.
  * Pure computation: no hardware access, no allocation, no logging. */
 

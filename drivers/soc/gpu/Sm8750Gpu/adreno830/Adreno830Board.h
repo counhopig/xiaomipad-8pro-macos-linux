@@ -139,7 +139,7 @@ inline constexpr const char *Adreno830SystemDiagName="pagani-diag";
  * floor = the boot level), the fixed GMU level 2 (222 MHz) of pagani-gpu-dcvs=0, the 16 GiB CB0 aperture (2026-10-31: 32 client windows;
  * the context falls back to 4 GiB by itself without a 34-bit input or its 32 MiB of tables, pagani-gpu-va=4 asks for it). coherent defaults
  * to the S8 self-test, which a stage tells apart from an explicit 0 by the flag bit. The register trace is on while the bring-up
- * runs on hardware (it writes nothing unless BootProgress's ramoops log runs). pagani-gpu-irq 0: polled fences (the erhai board
+ * runs on hardware (it writes nothing unless BootProgress's ramoops log runs). pagani-gpu-irq 0: polled fences (the piano board
  * passes 1). */
 static inline void Adreno830KnobDefaults(Adreno830Board::Adreno830Knobs *knobs)
 {

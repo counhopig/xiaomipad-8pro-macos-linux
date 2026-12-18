@@ -2,8 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Publish a staged Ubuntu kernel set into the UEFI Linux boot directory.
 
-Runs on the tablet (or against an offline rootfs with ERHAI_SWITCH_ACTIVATE=0)
-as an erhai-switch-install-ubuntu-images hook without modifying STAGING/boot.img
+Runs on the tablet (or against an offline rootfs with PIANO_SWITCH_ACTIVATE=0)
+as an piano-switch-install-ubuntu-images hook without modifying STAGING/boot.img
 or writing boot_a:
 
     stage-uefi-linux STAGING [SOURCE]
@@ -113,8 +113,8 @@ def checkpoint_dir(path: Path) -> None:
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         os.fsync(fd)
-        if os.environ.get("ERHAI_SWITCH_ACTIVATE") == "0":
-            print("stage-uefi-linux: note: skipped ext4 journal checkpoint (ERHAI_SWITCH_ACTIVATE=0)", file=sys.stderr)
+        if os.environ.get("PIANO_SWITCH_ACTIVATE") == "0":
+            print("stage-uefi-linux: note: skipped ext4 journal checkpoint (PIANO_SWITCH_ACTIVATE=0)", file=sys.stderr)
             return
         try:
             fcntl.ioctl(fd, EXT4_IOC_CHECKPOINT, struct.pack("=I", 0))
@@ -162,7 +162,7 @@ def main(argv: list[str] | None = None) -> int:
     default_rel = _default_boot_dir()
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("staging", type=Path, help="staged Ubuntu triplet directory")
-    parser.add_argument("source", type=Path, nargs="?", help="source directory (passed by erhai-switch)")
+    parser.add_argument("source", type=Path, nargs="?", help="source directory (passed by piano-switch)")
     parser.add_argument("--root", type=Path, default=Path("/"), help="target rootfs prefix")
     parser.add_argument("--boot-dir", type=Path, help=f"override target symlink path (default: <root>{default_rel})")
     args = parser.parse_args(argv)

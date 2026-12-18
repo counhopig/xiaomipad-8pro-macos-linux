@@ -10,15 +10,15 @@ HEADERS := $(wildcard *.h)
 REF_HEADERS := $(wildcard $(REF)/*.h)
 MODELS := $(addprefix $(OUT)/piano/,camera_pix_host camera_af_host camera_live_handover_host)
 .PHONY: test
-$(OUT)/piano/ErhaiCameraBoard.h: board-header.py $(BOARD)
+$(OUT)/piano/PianoCameraBoard.h: board-header.py $(BOARD)
 	python3 board-header.py $(BOARD) $@
-$(OUT)/piano/board: tests/board.cpp $(HEADERS) $(REF_HEADERS) $(OUT)/piano/ErhaiCameraBoard.h
+$(OUT)/piano/board: tests/board.cpp $(HEADERS) $(REF_HEADERS) $(OUT)/piano/PianoCameraBoard.h
 	$(CXX) $(CPPFLAGS) -I$(OUT)/piano $(CXXFLAGS) $< -o $@
-$(OUT)/sim/ErhaiCameraBoard.h: board-header.py tests/smartsens.toml
+$(OUT)/sim/PianoCameraBoard.h: board-header.py tests/smartsens.toml
 	python3 board-header.py tests/smartsens.toml $@
-$(OUT)/camera_host: tests/camera_host.cpp $(HEADERS) $(OUT)/sim/ErhaiCameraBoard.h
+$(OUT)/camera_host: tests/camera_host.cpp $(HEADERS) $(OUT)/sim/PianoCameraBoard.h
 	$(CXX) $(CPPFLAGS) -I$(OUT)/sim $(CXXFLAGS) $< -o $@
-$(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/sim/ErhaiCameraBoard.h
+$(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/sim/PianoCameraBoard.h
 	$(CXX) $(CPPFLAGS) -I$(OUT)/sim $(CXXFLAGS) $< -o $@
 $(MODELS): $(OUT)/piano/%: $(REF)/tests/%.cpp $(REF_HEADERS)
 	mkdir -p $(OUT)/piano
@@ -50,7 +50,7 @@ test-pipeline: $(PIPELINE)
 IDENTIFY := $(OUT)/piano/identify
 .PHONY: test-identify
 $(IDENTIFY): tests/sensor-identity.cpp Sm8750CameraIdentify.h $(REF)/tests/camera_host.cpp $(REF_HEADERS) $(wildcard piano/include/*.h) \
-             $(KEYBOARD)/CmdDb.h ../../common/include/Sm8750MmVotes.h $(OUT)/piano/ErhaiCameraBoard.h $(OUT)/piano/CameraTables.h Makefile
+             $(KEYBOARD)/CmdDb.h ../../common/include/Sm8750MmVotes.h $(OUT)/piano/PianoCameraBoard.h $(OUT)/piano/CameraTables.h Makefile
 	$(CXX) $(CXXFLAGS) -O0 -I$(OUT)/piano -I$(REF) -Ipiano/include -I$(KEYBOARD) -I../../common/include $< -o $@
 test-identify: $(IDENTIFY)
 	$(IDENTIFY)

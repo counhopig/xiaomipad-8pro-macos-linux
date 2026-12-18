@@ -3,7 +3,7 @@
 #include "CameraIsp.h"
 // Caller supplies RGB (3 bytes/pixel), work (3 floats/pixel), BGRA (4 bytes/pixel).
 // Rotation follows demosaic, so it cannot silently change the Bayer phase.
-static inline int erhaiPreview(const uint8_t *raw, uint32_t width, uint32_t height,
+static inline int pianoPreview(const uint8_t *raw, uint32_t width, uint32_t height,
     uint32_t stride, uint32_t bayer, uint32_t black, uint32_t scale,
     float *work, uint8_t *rgb, uint8_t *bgra, Sm8750IspStats *stats)
 {

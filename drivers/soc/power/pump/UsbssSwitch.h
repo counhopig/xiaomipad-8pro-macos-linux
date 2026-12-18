@@ -7,7 +7,7 @@
 #include <stdint.h>
 #include "PumpRegisters.h"
 
-namespace erhaipump::usbss {
+namespace pianopump::usbss {
 
 constexpr uint8_t kSwitchDeviceEnable = 0x80;
 constexpr uint8_t kSwitchDpdmMask = 0x18;      // DNL bit 4, DPR bit 3
@@ -141,4 +141,4 @@ inline int applyDpMode(const UsbssIo &io, bool dp, bool usb, uint8_t orientation
     return 0;
 }
 
-}  // namespace erhaipump::usbss
+}  // namespace pianopump::usbss

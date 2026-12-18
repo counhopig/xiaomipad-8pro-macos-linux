@@ -173,7 +173,7 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
 
 ```sh
 for job in com.unixnu.sm8750-wifi-join com.unixnu.sm8750-wifi-supplicant \
-           com.unixnu.sm8750-wifi-controls org.erhai.wcn7860-firmware \
+           com.unixnu.sm8750-wifi-controls org.piano.wcn7860-firmware \
            com.unixnu.sm8750-airportd-kick; do
   /bin/launchctl bootstrap system "/Library/LaunchDaemons/$job.plist"
 done
@@ -211,11 +211,11 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ### 内置扬声器与 ADSP 固件
 
-`ErhaiAdsp` 从平板原厂调制解调器分区读取固件。构建时由 [FS19xx 生成器](../drivers/board/piano/audio/fs19xx-preset.py) 处理本地 `piano-firmware/fs19xx.fsm`。
+`PianoAdsp` 从平板原厂调制解调器分区读取固件。构建时由 [FS19xx 生成器](../drivers/board/piano/audio/fs19xx-preset.py) 处理本地 `piano-firmware/fs19xx.fsm`。
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
-桌面构建默认包含 `Sm8750Bluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`Sm8750Policy` 及 `s2idle` 系统待机支持（默认启动参数见 [`tools/build`](../tools/build)）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/erhai-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `ERHAI_BUILD_JOBS` 或宿主全部 CPU 核数设置。
+桌面构建默认包含 `Sm8750Bluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`Sm8750Policy` 及 `s2idle` 系统待机支持（默认启动参数见 [`tools/build`](../tools/build)）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/piano-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `PIANO_BUILD_JOBS` 或宿主全部 CPU 核数设置。
 
 ## 显示与外设
 
@@ -249,7 +249,7 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build \
 
 运行 macOS 时，USB 调试设备的产品名是 `piano macOS debug`，固定调试序列号为 `PIANODBG`。升级后，以序列号命名的串口路径可能变化。RAM 安装器使用平板本身的序列号，选择安装目标时不要填 `PIANODBG`。
 
-默认构建已包含 USB NCM 网络与内核日志。`--development` 额外开启无认证 USB root shell、远程 USB HID 输入并打入 `erhai-bt-probe`，仅用于开发者调试测试机，日常使用不要打开，完整边界见[安全说明](../SECURITY.md)。
+默认构建已包含 USB NCM 网络与内核日志。`--development` 额外开启无认证 USB root shell、远程 USB HID 输入并打入 `piano-bt-probe`，仅用于开发者调试测试机，日常使用不要打开，完整边界见[安全说明](../SECURITY.md)。
 
 开发构建的 `boot` 与 `desktop` 还接受 `--boot-arg NAME[=VALUE]`（可重复）：追加一个内核启动参数，与默认参数同名时替换默认值。
 

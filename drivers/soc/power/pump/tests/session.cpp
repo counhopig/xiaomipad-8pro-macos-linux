@@ -13,8 +13,8 @@
 #include <string.h>
 #include <functional>
 #include <vector>
-using namespace erhaipump;
-using erhaipower::PumpStatus;
+using namespace pianopump;
+using pianopower::PumpStatus;
 
 namespace {
 struct Access { uint64_t t; int chip; bool write; uint8_t reg; uint16_t value; };
@@ -652,7 +652,7 @@ void fence() {
 }
 
 // ---- PPS ----
-// "P1234" is a line of drivers/power/supply/erhai_pps.c at the same commit. The source is a PPS supply with a
+// "P1234" is a line of drivers/power/supply/piano_pps.c at the same commit. The source is a PPS supply with a
 // cable and the 2:1 pumps; the charge model writes every request the session publishes and acknowledges it after
 // ackDelayMs (at the next run when 0). Its entry sequence suspends the buck before the first request, so the pumps
 // are the only load here.
@@ -1182,7 +1182,7 @@ void declinedAsk() {
     }
 }
 // 30. Suspend stops an active PPS session and reports non-running, buck-released status immediately
-// via currentStatus() so ErhaiPower cannot stay stuck with ICL = 0; a subsequent step reopens cleanly.
+// via currentStatus() so PianoPower cannot stay stuck with ICL = 0; a subsequent step reopens cleanly.
 void suspendStatus() {
     Bench b;
     b.open(5000);

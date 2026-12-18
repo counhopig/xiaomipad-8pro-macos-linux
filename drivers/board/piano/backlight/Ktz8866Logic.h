@@ -181,7 +181,7 @@ inline void formatSleepLine(char *buf, size_t cap, uint32_t sleepSeq, bool readO
     if (!buf || !cap) return;
     const bool off = readOk && s[0].fullyOff() && s[1].fullyOff();
     snprintf(buf, cap,
-             "ErhaiBacklight: sleep #%u: KTZ8866 lamps %s (code %u/%u, id 0x%x/0x%x, en 0x%x/0x%x)",
+             "PianoBacklight: sleep #%u: KTZ8866 lamps %s (code %u/%u, id 0x%x/0x%x, en 0x%x/0x%x)",
              sleepSeq, off ? "off" : "ON",
              s[0].code, s[1].code,
              unsigned(s[0].id), unsigned(s[1].id),

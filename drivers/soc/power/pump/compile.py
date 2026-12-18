@@ -38,7 +38,7 @@ def write_board_header(board_toml: Path, output: Path) -> None:
         '#pragma once',
         '#include <stdint.h>',
         '#include "PumpSession.h"',
-        'namespace erhaipump {',
+        'namespace pianopump {',
         f'constexpr uint64_t kTlmm = {pump["tlmm"]:#x}ULL;',
         f'constexpr uint8_t kPumpAddress = {pump["address"]:#x};',
         f'constexpr unsigned kPumpPins[2][2] = {{{_pins(pump["primary_pins"])}, {_pins(pump["secondary_pins"])}}};',
@@ -63,11 +63,11 @@ def main() -> None:
     here = Path(__file__).resolve().parent
     work = Path('/build/pump')
     board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
-    write_board_header(board_toml, work / 'ErhaiPumpBoard.h')
+    write_board_header(board_toml, work / 'PianoPumpBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
-    drivers['compile_driver']('ErhaiPump', [here / 'ErhaiPump.cpp'],
+    drivers['compile_driver']('PianoPump', [here / 'PianoPump.cpp'],
                               [here, here.parent, work, repo / 'drivers/common/tlmm'],
-                              descriptor=here / 'ErhaiPump.json')
+                              descriptor=here / 'PianoPump.json')
 
 
 if __name__ == '__main__':

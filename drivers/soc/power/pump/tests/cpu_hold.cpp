@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host unit tests for SUPERVOOC CPU idle exit-latency hold symmetry and TLMM wakeup_enable.
-#include "ErhaiPumpCpuHold.h"
+#include "PianoPumpCpuHold.h"
 #include <Sm8750TlmmIrq.h>
 #include <assert.h>
 #include <stdint.h>
@@ -43,9 +43,9 @@ struct FakeLatencyPort {
 
 int main()
 {
-    using erhaipower::PumpStatus;
-    using erhaipower::PumpWant;
-    using erhaipump::CpuLatencyHold;
+    using pianopower::PumpStatus;
+    using pianopower::PumpWant;
+    using pianopump::CpuLatencyHold;
 
     // 1. Normal completion: pre-step open -> handshake -> fast-charge -> Tail.
     {
@@ -56,7 +56,7 @@ int main()
 
         assert(!CpuLatencyHold::shouldHold(true, false, st, PumpWant::Svooc, false));
         hold.sync(port, CpuLatencyHold::shouldHold(true, false, st, PumpWant::Svooc, true));
-        assert(hold.active() && port.activeSlots == 1 && port.lastLimitUs == erhaipump::kSvoocCpuLatencyLimitUs);
+        assert(hold.active() && port.activeSlots == 1 && port.lastLimitUs == pianopump::kSvoocCpuLatencyLimitUs);
 
         // Running across handshake and delivery never double-acquires.
         st.end = PumpStatus::Running;

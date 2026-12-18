@@ -666,7 +666,7 @@ def _check_new_file_naming(rev, short, path, existing_dirs_cache):
     if bad:
         report('FAIL', 'arch', f'{short}:{path}',
                f'newly added file uses legacy Piano*/piano-* naming ("{bad}"); '
-               'use Sm8750*/Adreno830* (sm8750_*/adreno830_*) for SoC-common code and Erhai*/erhai-* for board modules and tools')
+               'use Sm8750*/Adreno830* (sm8750_*/adreno830_*) for SoC-common code and Piano*/piano-* for board modules and tools')
 
 
 def check_in_tree_naming(head, whole):
@@ -692,7 +692,7 @@ def check_in_tree_naming(head, whole):
             if IN_TREE_LEGACY_DEF.search(cleaned):
                 report('FAIL', 'arch', f'{short}:{path}:{number}',
                        'in-tree promoted module introduces legacy Piano*/piano* class, namespace, or descriptor; '
-                       'use Sm8750*/Adreno830* for SoC modules and Erhai*/Ufs* for board or firmware modules')
+                       'use Sm8750*/Adreno830* for SoC modules and Piano*/Ufs* for board or firmware modules')
 
 
 def check_lines(rev, short, files, pins, imported=False):

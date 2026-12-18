@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // sm8750-usb-shell: a login shell for the Mac on Sm8750Dwc3's port 1 (docs/drivers/usb-device-debug.md section 6).
-// Runs on the tablet's macOS (a LaunchDaemon, org.erhai.sm8750-usb-shell.plist): opens /dev/sm8750usb (the kernel creates it
+// Runs on the tablet's macOS (a LaunchDaemon, org.piano.sm8750-usb-shell.plist): opens /dev/sm8750usb (the kernel creates it
 // with sm8750-usb-shell=1), starts the shell on a pseudo-terminal and copies bytes both ways. A new shell starts whenever the
 // last one exits; /dev/sm8750usb is reopened if it goes away.
 //   sm8750-usb-shell [DEVICE [SHELL]]      defaults: /dev/sm8750usb /bin/zsh
@@ -84,7 +84,7 @@ int main(int argc, char **argv)
         fprintf(stderr, "sm8750-usb-shell: fcntl(master, O_NONBLOCK): %s\n", strerror(errno));
         deviceGone = 1;
       }
-      static const char banner[] = "\r\nERHAI_USB_SHELL_READY\r\nsm8750-usb-shell: a new shell on the tablet (exit starts another)\r\n";
+      static const char banner[] = "\r\nPIANO_USB_SHELL_READY\r\nsm8750-usb-shell: a new shell on the tablet (exit starts another)\r\n";
       char toMaster[4096], toDev[4096];
       _Static_assert(sizeof banner - 1 <= sizeof toDev, "banner fits in toDev");
       size_t toMasterOff = 0, toMasterLen = 0;

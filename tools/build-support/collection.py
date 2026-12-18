@@ -28,7 +28,7 @@ if not MODULES:
 TOPCASE = 'com.apple.driver.AppleTopCaseDriverV2'
 MT_DRIVER = 'com.apple.driver.AppleTopCaseHIDEventDriver'
 MT_RULE = 'Magic Trackpad USB macOS Event Driver - TopCase - 613'
-KEYBOARD = 'org.erhai.driver.ErhaiKeyboard'
+KEYBOARD = 'org.piano.driver.PianoKeyboard'
 COVER_RULE = 'PianoCoverMultitouch'
 MULTITOUCH = 'com.apple.driver.AppleMultitouchDriver'
 
@@ -190,7 +190,7 @@ def verify_bluetooth_stack(path, bluetooth, standin):
         absent = sorted(set(entry.get('OSBundleLibraries', {})) - set(entries))
         if absent:
             problems.append(f'{bundle_id}: unresolved library metadata {", ".join(absent)}')
-    usb_profile = any(b in entries for b in ('org.erhai.driver.Sm8750UsbHostStack', 'org.erhai.driver.Sm8750UsbHostStackA2'))
+    usb_profile = any(b in entries for b in ('org.piano.driver.Sm8750UsbHostStack', 'org.piano.driver.Sm8750UsbHostStackA2'))
     if standin['bundle'] not in executables:
         problems.append('native platform stand-in executable absent')
     for bundle_id in standin.get('stands_in_for', ()):

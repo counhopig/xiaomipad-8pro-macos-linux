@@ -6,8 +6,8 @@
  * Freestanding C11 / C++17 with no headers beyond stage0/handoff.h, so the
  * firmware and the host tests compile the exact same logic.
  */
-#ifndef ERHAI_BOOT_HANDOFF_H
-#define ERHAI_BOOT_HANDOFF_H
+#ifndef PIANO_BOOT_HANDOFF_H
+#define PIANO_BOOT_HANDOFF_H
 
 #if defined(__has_include)
 #  if __has_include("../../boot/stage0/handoff.h")
@@ -506,4 +506,4 @@ static inline int boot_record_entry_failure(
 }
 #endif
 
-#endif /* ERHAI_BOOT_HANDOFF_H */
+#endif /* PIANO_BOOT_HANDOFF_H */

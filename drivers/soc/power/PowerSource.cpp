@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Adapted from UniXNU-xiaomipad8pro Sm8750Battery.cpp, commit 3365412e.
 // Copyright (c) 2026 Leo Zhang. The OPLUS fields report the complete pack.
-#include "ErhaiPowerBoard.h"
+#include "PianoPowerBoard.h"
 #include "PowerSource.h"
 #include "PowerSourceMap.h"
 #include <libkern/c++/OSArray.h>
@@ -32,9 +32,9 @@ class AppleSmartBattery : public IOPMPowerSource {
     AppleSmartBatteryPack *pack = nullptr;
     AppleSmartBatteryBank *bank = nullptr;
     OSString *packSerial = nullptr;
-    erhaipower::PackCycles packCycles;
-    erhaipower::Reserve reserveState;
-    erhaipower::ReserveView reported = {true, false, false, 65535};
+    pianopower::PackCycles packCycles;
+    pianopower::Reserve reserveState;
+    pianopower::ReserveView reported = {true, false, false, 65535};
     void property(const char *name, OSObject *value) {
         const OSSymbol *key = OSSymbol::withCString(name);
         if (key && value) setPSProperty(key, value);
@@ -60,25 +60,25 @@ public:
         OSSafeReleaseNULL(packSerial);
         IOPMPowerSource::free();
     }
-    void initPackSerial() { packSerial = OSString::withCString(erhaipower::kPackSerial); }
+    void initPackSerial() { packSerial = OSString::withCString(pianopower::kPackSerial); }
     void registerPack() {
         if (pack) pack->registerService(kIOServiceSynchronous);
         if (bank) bank->registerService(kIOServiceSynchronous);
     }
-    static uint32_t familyCode(erhaipower::AdapterKind k) {
+    static uint32_t familyCode(pianopower::AdapterKind k) {
         switch (k) {
-        case erhaipower::AdapterKind::UsbHost: return kIOPSFamilyCodeUSBHost;
-        case erhaipower::AdapterKind::UsbCdp: return kIOPSFamilyCodeUSBChargingPortDownstream;
-        case erhaipower::AdapterKind::Dedicated:
-        case erhaipower::AdapterKind::QuickCharge: return kIOPSFamilyCodeUSBChargingPortDedicated;
-        case erhaipower::AdapterKind::Supervooc: return kIOPSFamilyCodeUSBCBrick;
-        case erhaipower::AdapterKind::UsbPd:
-        case erhaipower::AdapterKind::UsbPdPps: return kIOPSFamilyCodeUSBCPD;
-        case erhaipower::AdapterKind::TypeC: return kIOPSFamilyCodeUSBCTypeC;
-        case erhaipower::AdapterKind::None: default: return kIOPSFamilyCodeDisconnected;
+        case pianopower::AdapterKind::UsbHost: return kIOPSFamilyCodeUSBHost;
+        case pianopower::AdapterKind::UsbCdp: return kIOPSFamilyCodeUSBChargingPortDownstream;
+        case pianopower::AdapterKind::Dedicated:
+        case pianopower::AdapterKind::QuickCharge: return kIOPSFamilyCodeUSBChargingPortDedicated;
+        case pianopower::AdapterKind::Supervooc: return kIOPSFamilyCodeUSBCBrick;
+        case pianopower::AdapterKind::UsbPd:
+        case pianopower::AdapterKind::UsbPdPps: return kIOPSFamilyCodeUSBCPD;
+        case pianopower::AdapterKind::TypeC: return kIOPSFamilyCodeUSBCTypeC;
+        case pianopower::AdapterKind::None: default: return kIOPSFamilyCodeDisconnected;
         }
     }
-    void adapter(const erhaipower::PowerValues &p) {
+    void adapter(const pianopower::PowerValues &p) {
         OSDictionary *details = OSDictionary::withCapacity(10);
         if (!details) return;
         if (p.online) {
@@ -125,7 +125,7 @@ public:
     }
     // IOPMPowerSource publishes each registry key separately. Keep the state
     // that qualifies a power reading in the same immutable sample.
-    void powerTelemetry(const erhaipower::PowerValues &p, const Sm8750ChargeContract &c) {
+    void powerTelemetry(const pianopower::PowerValues &p, const Sm8750ChargeContract &c) {
         OSDictionary *telemetry = OSDictionary::withCapacity(14);
         if (!telemetry) return;
         if (p.valid) {
@@ -149,15 +149,15 @@ public:
         property("PowerTelemetryData", telemetry);
         telemetry->release();
     }
-    bool apply(const PbmState &b, const Sm8750ChargeContract &c, const erhaipower::ChargeView &view, uint64_t now) {
+    bool apply(const PbmState &b, const Sm8750ChargeContract &c, const pianopower::ChargeView &view, uint64_t now) {
         bool newPack = false;
         const int32_t *v = b.value;
-        auto p = erhaipower::mapPower(b, c, view, now);
+        auto p = pianopower::mapPower(b, c, view, now);
         packCycles.update(p.hasCycleCount, p.cycleCount);
-        // Development only (never in the default boot-args): erhai-battery-percent=N reports N % in place of the
+        // Development only (never in the default boot-args): piano-battery-percent=N reports N % in place of the
         // gauge, to test the low-battery path without draining the pack. Voltage, current and charge stay the gauge's.
         uint32_t testPercent = 0;
-        if (PE_parse_boot_argn("erhai-battery-percent", &testPercent, sizeof(testPercent)) && testPercent <= 100) {
+        if (PE_parse_boot_argn("piano-battery-percent", &testPercent, sizeof(testPercent)) && testPercent <= 100) {
             p.percent = testPercent;
             number("TestPercent", testPercent);
         }
@@ -165,7 +165,7 @@ public:
         const int64_t net = -(int64_t)v[PbmCurrent];
         const bool charging = p.charging;
         setBatteryInstalled(v[PbmPresent] != 0);
-        const auto r = erhaipower::reserve(reserveState, p, now);
+        const auto r = pianopower::reserve(reserveState, p, now);
         setExternalConnected(r.external);
         setExternalChargeCapable(online && ((pagani_bm_has(&b, PbmUsbCurrent) && v[PbmUsbCurrent] > 0)
             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
@@ -173,14 +173,14 @@ public:
         setIsCharging(charging);
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
-#ifndef ERHAI_POWER_DEVICE_NAME
-#define ERHAI_POWER_DEVICE_NAME "oplus-battmgr"
+#ifndef PIANO_POWER_DEVICE_NAME
+#define PIANO_POWER_DEVICE_NAME "oplus-battmgr"
 #endif
-#ifndef ERHAI_POWER_MANUFACTURER
-#define ERHAI_POWER_MANUFACTURER "OnePlus"
+#ifndef PIANO_POWER_MANUFACTURER
+#define PIANO_POWER_MANUFACTURER "OnePlus"
 #endif
-        OSString *device = OSString::withCString(ERHAI_POWER_DEVICE_NAME);
-        OSString *manufacturer = OSString::withCString(ERHAI_POWER_MANUFACTURER);
+        OSString *device = OSString::withCString(PIANO_POWER_DEVICE_NAME);
+        OSString *manufacturer = OSString::withCString(PIANO_POWER_MANUFACTURER);
         property("DeviceName", device); property("Manufacturer", manufacturer);
         if (packSerial) property("Serial", packSerial);
         OSSafeReleaseNULL(device); OSSafeReleaseNULL(manufacturer);
@@ -250,7 +250,7 @@ public:
         clock_get_calendar_microtime(&sec, &usec);
         if (sec > 0) number("UpdateTime", sec);
         if (r.external != reported.external || r.critical != reported.critical)
-            IOLog("ErhaiPower: battery %lld%%, %d mA: %s%s\n", p.percent, p.amperageMa,
+            IOLog("PianoPower: battery %lld%%, %d mA: %s%s\n", p.percent, p.amperageMa,
                   r.external ? "external power" : online ? "on battery, the source does not carry the load" : "on battery",
                   r.critical ? ", critical: emergency sleep" : "");
         reported = r;
@@ -268,7 +268,7 @@ public:
 };
 OSDefineMetaClassAndStructors(AppleSmartBattery, IOPMPowerSource)
 
-namespace erhaipower {
+namespace pianopower {
 static AppleSmartBattery *published;
 
 void invalidate() { if (published) published->stale(); }

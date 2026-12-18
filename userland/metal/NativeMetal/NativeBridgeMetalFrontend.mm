@@ -1045,7 +1045,7 @@ static bool xpcCodeGen(uint32_t type,const std::vector<uint8_t> &request,NSData 
 static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,NSString **warnings,NSString **failure) {
  static dispatch_once_t once;
  dispatch_once(&once,^{
-  gXpcQueue=dispatch_queue_create("org.erhai.metal-compiler",nullptr);
+  gXpcQueue=dispatch_queue_create("org.piano.metal-compiler",nullptr);
   // Read the compiler version directory from Metal.framework's __cstring without mapping MTLCompiler.framework.
   static const char kFrameworkVersions[]="/System/Library/PrivateFrameworks/MTLCompiler.framework/Versions";
   unsigned long version=0;
@@ -1491,7 +1491,7 @@ static void watchImportPressure() {
  static dispatch_source_t source;
  static int reclaimToken=0;
  dispatch_once(&once,^{
-  (void)notify_register_dispatch("org.erhai.sm8750.gpu-reclaim",&reclaimToken,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),
+  (void)notify_register_dispatch("org.piano.sm8750.gpu-reclaim",&reclaimToken,dispatch_get_global_queue(QOS_CLASS_UTILITY,0),
    ^(int){if(isRenderServer())trimHeldImports(false,0);});
   source=dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE,0,
    DISPATCH_MEMORYPRESSURE_NORMAL|DISPATCH_MEMORYPRESSURE_WARN|DISPATCH_MEMORYPRESSURE_CRITICAL,dispatch_get_global_queue(QOS_CLASS_UTILITY,0));

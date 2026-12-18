@@ -10,14 +10,14 @@
 // serial (SUPERVOOC) and PPS lines of qcom_battmgr_pd_update and the buck
 // tail after them: the model opens and closes the pump session, suspends
 // the buck input for it, writes the PPS entry, requests and revert of
-// erhai_pps.c in the order the firmware needs, and runs the FFC stages when
+// piano_pps.c in the order the firmware needs, and runs the FFC stages when
 // a session ends normally.
 #pragma once
 #include "ChargeCell.h"
 #include "ChargeEnvelope.h"
 #include "ChargeSupply.h"
 
-namespace erhaipower {
+namespace pianopower {
 struct ChargeModel {
     uint32_t fixedMv = 9000, maxInputUA = 3000000, pumpSourceUA = 2000000, otgBoostMa = 0; // board values (otgBoostMa == 0: no OTG source)
     Cell cell;
@@ -54,7 +54,7 @@ struct ChargeModel {
     enum class PpsScript : uint8_t { None, Entry, Request, Revert } ppsScript = PpsScript::None;
     bool ppsRestart = false;          // the charger service restarted: an open PPS session lost its entry
     // The port as a USB source (qcom_battmgr_otg_init and qcom_battmgr_otg_worker at
-    // erhai-v0.12.2): when otgBoostMa > 0, the firmware detects a sink after the AP
+    // piano-v0.12.2): when otgBoostMa > 0, the firmware detects a sink after the AP
     // enabled source detection, then asks for VBUS with a notification; the AP switches
     // the boost with otgBoostMa (boards/piano/board.toml [power].otg_boost_ma).
     bool otgRequest = false;          // the firmware's last OTG notification: a sink wants VBUS
@@ -281,7 +281,7 @@ private:
         // A new attachment starts the connector gate again.
         if (online) { gateSeq = pumpWant.sequence; gateAt = now; }
     }
-    // erhai_pps_available's source limit: the APDO, its current capped at
+    // piano_pps_available's source limit: the APDO, its current capped at
     // 5 A and by the grant (USB property 36) once read.
     void ppsCaps(const Facts &f, const Source &s) {
         if (!online) { ppsApdo = 0; ppsMinMv = ppsMaxMv = ppsLimitMa = ppsGrantMa = 0; return; }
@@ -507,7 +507,7 @@ private:
             return;
         }
         // The pumps are off: the PPS revert. Once it is complete the next
-        // path takes over in this decision (erhai_pps_update's caller reads
+        // path takes over in this decision (piano_pps_update's caller reads
         // the fixed PDO in the same poll), before any session opens again.
         if (ppsRevert(f, now)) { supply.leave(); return; }
         if (supply.ppsDirty) { supply.path = Supply::Pps; return; }
@@ -561,7 +561,7 @@ private:
         supply.path = Supply::Pps;
     }
 
-    // The PPS writes of an open session (erhai_pps.c NEGOTIATE, pps_pdo_set),
+    // The PPS writes of an open session (piano_pps.c NEGOTIATE, pps_pdo_set),
     // once it answered its open: the entry sequence, then each request the
     // session wants. Never a request outside the chosen APDO or above the
     // source's limit. The entry suspends the buck input before its first

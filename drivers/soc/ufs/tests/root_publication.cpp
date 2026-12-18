@@ -11,7 +11,7 @@
 #include <strings.h>
 #include <vector>
 
-#include "Erhai.h"
+#include "Piano.h"
 #include "RootDiagnostics.h"
 
 namespace {

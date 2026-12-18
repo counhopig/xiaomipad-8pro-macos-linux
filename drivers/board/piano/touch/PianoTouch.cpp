@@ -138,8 +138,7 @@
 #include "SmmuStream.h"
 #include "TouchPace.h"
 #include "TouchPower.h"
-#include "PianoTouchClient.h"   // "PianoTouchContact": the last frame with a finger, for PianoKeyboard's tap veto
-#include <ErhaiTouchClient.h>
+#include <PianoTouchClient.h>   // "PianoTouchContact": the last frame with a finger, for PianoKeyboard's tap veto
 #include "PianoCompat.h"        // bridges Sm8750Irq.h, Sm8750PowerContract.h, Sm8750DisplayFollow.h
 #include "PianoPerfInput.h"     // input boost event to Sm8750Dpu / Sm8750Thermal
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
@@ -1658,7 +1657,7 @@ bool PianoTouch::publishMt()
 // recorded; the frame thread takes it at the next touch-down.
 IOReturn PianoTouch::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
-  if (name && (name->isEqualTo(pianotouch::kFunctionPanel) || name->isEqualTo(erhaitouch::kFunctionPanel))) {
+  if (name && name->isEqualTo(pianotouch::kFunctionPanel)) {
     if (p1) {
       fPanelPark.release();
       fWake.kick();
@@ -1676,12 +1675,12 @@ IOReturn PianoTouch::callPlatformFunction(const OSSymbol *name, bool wait, void 
     if (fPanelPark.cancelRequest()) fWake.kick();
     return fPanelPark.state() == PanelPark::held ? kIOReturnSuccess : kIOReturnTimeout;
   }
-  if (name && (name->isEqualTo(pianotouch::kFunctionContact) || name->isEqualTo(erhaitouch::kFunctionContact))) {
+  if (name && name->isEqualTo(pianotouch::kFunctionContact)) {
     if (!p1) return kIOReturnBadArgument;
     *static_cast<uint64_t *>(p1) = __atomic_load_n(&fLastContactMs, __ATOMIC_ACQUIRE);
     return kIOReturnSuccess;
   }
-  if (!name || (!name->isEqualTo(PAT_FUNCTION) && !name->isEqualTo("ErhaiTouchRotation")))
+  if (!name || !name->isEqualTo(PAT_FUNCTION))
     return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
   if (!gArgs.rotate) return kIOReturnUnsupported;
   if (uintptr_t(p1) > 270 || !pat_request(&fRotation, uint32_t(uintptr_t(p1)))) return kIOReturnBadArgument;
@@ -1689,13 +1688,12 @@ IOReturn PianoTouch::callPlatformFunction(const OSSymbol *name, bool wait, void 
   return kIOReturnSuccess;
 }
 
-// The same from user space (IORegistryEntrySetCFProperty): "piano-touch-rotation" / "erhai-touch-rotation" = 0/90/180/270,
+// The same from user space (IORegistryEntrySetCFProperty): "piano-touch-rotation" = 0/90/180/270,
 // from root or the console user (the rotation agent runs as the logged-in user; a user process can choose only among the four rotations).
 IOReturn PianoTouch::setProperties(OSObject *properties)
 {
   OSDictionary *d = OSDynamicCast(OSDictionary, properties);
   OSNumber *degrees = d ? OSDynamicCast(OSNumber, d->getObject(PAT_PROPERTY)) : nullptr;
-  if (!degrees && d) degrees = OSDynamicCast(OSNumber, d->getObject("erhai-touch-rotation"));
   if (!degrees || !gArgs.rotate) return IOService::setProperties(properties);   // as before this override (unsupported)
   if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess &&
       IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeConsoleUser) != kIOReturnSuccess)

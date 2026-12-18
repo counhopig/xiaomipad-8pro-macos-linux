@@ -1,6 +1,6 @@
 # Sm8750Audio
 
-The parts ErhaiAudio and ErhaiAudioOutput build from (`drivers/soc/audio/compile.py`, `drivers/soc/audio-output/compile.py`).
+The parts PianoAudio and PianoAudioOutput build from (`drivers/soc/audio/compile.py`, `drivers/soc/audio-output/compile.py`).
 
 | File | What |
 |---|---|

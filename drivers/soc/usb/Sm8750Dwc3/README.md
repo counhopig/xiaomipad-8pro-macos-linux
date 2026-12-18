@@ -6,8 +6,8 @@ the UEFI in device mode, enumerates on the Mac as CDC-ACM serial ports.
 - port 0, the kernel console: the console log streamed live (replayed from boot when the Mac opens the port) and a kernel
   monitor (`help`, `usb`, `ioreg`, `peek`, `args`, `reset`, `panic`, ...);
 - port 1, the user pipe `/dev/sm8750usb` (`sm8750-usb-shell=1`), for `tooling/native/sm8750-usb-shell` (a shell) or `log stream`;
-- port 2, only with `sm8750-usb-hid=1`: input from the Mac (`tooling/native/erhai-buttons.py`) into a keyboard and a pointer HID
-  device (`Sm8750UsbHID`, ErhaiKeyboard's report descriptors);
+- port 2, only with `sm8750-usb-hid=1`: input from the Mac (`tooling/native/piano-buttons.py`) into a keyboard and a pointer HID
+  device (`Sm8750UsbHID`, PianoKeyboard's report descriptors);
 - only with `sm8750-usb-net=1`: a CDC-NCM network function after the ports, an Ethernet link to the Mac (the Mac's own NCM
   driver; on the tablet `Sm8750UsbNet`, an IOEthernetController, not built-in: en0 is the built-in Wi-Fi's).
 

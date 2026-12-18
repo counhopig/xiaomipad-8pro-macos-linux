@@ -5,7 +5,7 @@
  *   macOS: next <macos|linux|android|menu>, clear-attempts
  *
  * Mailbox writes use `boot/stage0/handoff.h` (PMIC SDAM2 nvmem sysfs on Linux,
- * ErhaiBootMailbox IOKit service on macOS). On Linux, ESP operations verify `macos_esp`
+ * PianoBootMailbox IOKit service on macOS). On Linux, ESP operations verify `macos_esp`
  * via `lsblk` and delegate `unixnu.toml` parsing/updating to `boot/menu/config.py`.
  */
 #include <errno.h>
@@ -152,7 +152,7 @@ static int capture_lsblk(const char *prog, const char *dev, char *out, size_t ca
 }
 
 /*
- * Read /proc/device-tree/chosen/erhai,installed-os (big-endian u32 bitmap).
+ * Read /proc/device-tree/chosen/piano,installed-os (big-endian u32 bitmap).
  * Returns:
  *   1: present and valid; *mask_out receives the decoded bitmap.
  *   0: absent (ENOENT/ENOTDIR, e.g. older firmware or host test without DT).
@@ -166,7 +166,7 @@ static int read_installed_os(stage0_u32 *mask_out)
         if (override && override[0]) dt_dir = override;
     }
     char path[PATH_MAX];
-    if (snprintf(path, sizeof(path), "%s/chosen/erhai,installed-os", dt_dir) >= (int)sizeof(path))
+    if (snprintf(path, sizeof(path), "%s/chosen/piano,installed-os", dt_dir) >= (int)sizeof(path))
         return -1;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
@@ -227,7 +227,7 @@ static int run_config_py(int is_write, const char *toml_path, const char *target
         fprintf(stderr, "boot-switch: unknown operating system '%s' (expected macos, linux or android)\n", target_os);
         return -1;
     }
-    char script[PATH_MAX] = "/usr/lib/erhai/boot-switch/config.py";
+    char script[PATH_MAX] = "/usr/lib/piano/boot-switch/config.py";
     if (getenv("PKEXEC_UID") == NULL) {
         const char *env = getenv("BOOT_SWITCH_CONFIG_PY");
         if (env && env[0] && strlen(env) + 1 < sizeof(script)) strcpy(script, env);
@@ -529,9 +529,9 @@ static int trigger_os_reboot(void)
 
 static int macos_kext_op(const char *key, CFTypeRef val)
 {
-    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBootMailbox"));
+    io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
     if (!s) {
-        fprintf(stderr, "boot-switch: ErhaiBootMailbox kernel service is not loaded\n");
+        fprintf(stderr, "boot-switch: PianoBootMailbox kernel service is not loaded\n");
         return -1;
     }
     CFStringRef k = CFStringCreateWithCString(kCFAllocatorDefault, key, kCFStringEncodingUTF8);
@@ -543,7 +543,7 @@ static int macos_kext_op(const char *key, CFTypeRef val)
     CFRelease(k);
     IOObjectRelease(s);
     if (kr != KERN_SUCCESS) {
-        fprintf(stderr, "boot-switch: ErhaiBootMailbox refused '%s': 0x%x%s\n",
+        fprintf(stderr, "boot-switch: PianoBootMailbox refused '%s': 0x%x%s\n",
                 key, kr, kr == kIOReturnNotPrivileged ? " (run as root / sudo)" : "");
         return -1;
     }

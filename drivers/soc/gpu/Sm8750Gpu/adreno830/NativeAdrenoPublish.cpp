@@ -30,7 +30,7 @@
 #include "NativeAdrenoPublish.h"
 #include "DisplayHold.h"
 #ifdef ADRENO830_MACOS
-extern "C" bool erhai_gpu_diagnostics;
+extern "C" bool piano_gpu_diagnostics;
 #include "NativeAdrenoMapLines.h"   /* UniXNU-piano */
 #include "NativeAdrenoPagedLine.h"   /* UniXNU-piano: GPU-PAGED P1 */
 #include "NativeAdrenoPoolBypass.h"   /* UniXNU-piano: GPU-PAGED P0b */
@@ -48,10 +48,10 @@ struct NativeAdrenoSubmitRefusal {};
 #include "A830PowerState.h"
 #include "A830Recovery.h"
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-#include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
-extern "C" ErhaiTraceRing erhai_trace_gpu;
+#include "FrameTrace.h"   /* piano: the frame timeline ring (Sm8750Gpu.cpp), off by default */
+extern "C" PianoTraceRing piano_trace_gpu;
 extern "C" uint32_t adreno830_dcvs_idle(void);
-extern "C" void erhai_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk);
+extern "C" void piano_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk);
 #endif
 #ifdef ADRENO830_MACOS
 #include "Sm8750GpuIdle.h"   /* UniXNU-piano: the mailbox server's pace (board/Sm8750GpuIdle.h) */
@@ -1079,7 +1079,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
              * the default P0 it is two atomics. A transition or a recovery in progress is waited out like a full ring. */
             A830PowerState *power=adreno830_power_state();
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-            const bool traceSubmit=erhaiTraceOn(&erhai_trace_gpu);
+            const bool traceSubmit=pianoTraceOn(&piano_trace_gpu);
             const uint32_t phaseBefore=traceSubmit && power?uint32_t(power->phase()):0xFu;
             const uint32_t wakesBefore=traceSubmit && power?power->stats().wakes:0u;
             const uint32_t dcvsIdleBefore=traceSubmit?adreno830_dcvs_idle():0u;
@@ -1098,7 +1098,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
                 const uint64_t dt=nowUs()-tAcquire0;
                 acquireUs=dt>0xFFFFFu?0xFFFFFu:uint32_t(dt);
                 woke=power && power->stats().wakes!=wakesBefore?1u:0u;
-                erhai_gpu_gmu_power_state(&rpmhState,&gxPwrClk);
+                piano_gpu_gmu_power_state(&rpmhState,&gxPwrClk);
             }
 #endif
             lockMetered(lock_,Adreno830WaitConnection);
@@ -1123,7 +1123,7 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
                     ((dcvsIdleBefore&1u)<<5)|(woke<<6)|((rpmhState&0xFFu)<<8)|((gxPwrClk&0x3u)<<16)|
                     (uint32_t(power?power->votedLevel():0u)<<24);
                 const uint32_t c=acquireUs|((wptrDelta>0xFFFu?0xFFFu:wptrDelta)<<20);
-                erhaiTraceSlow(&erhai_trace_gpu,kErhaiTraceGpuSubmitState,fenceOut,b,c);
+                pianoTraceSlow(&piano_trace_gpu,kPianoTraceGpuSubmitState,fenceOut,b,c);
             }
 #endif
             if(power)power->release();
@@ -1379,13 +1379,13 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         if(ticket) {
             const uint64_t tc=__atomic_add_fetch(&g.displayHoldTicketed,1ull,__ATOMIC_RELAXED);
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-            ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,1u|(active<<16),uint32_t(pid),uint32_t(tc));
+            PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuDisplayHold,1u|(active<<16),uint32_t(pid),uint32_t(tc));
 #else
             (void)tc;(void)active;
 #endif
         } else {
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-            ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,2u|(active<<16),uint32_t(pid),0u);
+            PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuDisplayHold,2u|(active<<16),uint32_t(pid),0u);
 #endif
         }
         reply.ticket=ticket;
@@ -1397,7 +1397,7 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         IOLockUnlock(g.lock);
         if(!ended)return kIOReturnNotFound;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,3u,uint32_t(req.ticket),uint32_t(boundSeqno));
+        PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuDisplayHold,3u,uint32_t(req.ticket),uint32_t(boundSeqno));
 #else
         (void)boundSeqno;
 #endif
@@ -1409,13 +1409,13 @@ IOReturn AGXDeviceUserClient::displayHoldCall(const void *input,size_t input_siz
         IOLockUnlock(g.lock);
         if(!abandoned)return kIOReturnNotFound;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,4u,uint32_t(req.ticket),0u);
+        PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuDisplayHold,4u,uint32_t(req.ticket),0u);
 #endif
         reply.ticket=req.ticket;
     } else if(req.op==kDisplayHoldOpNoteSync) {
         const uint64_t sc=__atomic_add_fetch(&g.displayHoldSync,1ull,__ATOMIC_RELAXED);
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-        ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuDisplayHold,5u,uint32_t(pid),uint32_t(sc));
+        PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuDisplayHold,5u,uint32_t(pid),uint32_t(sc));
 #else
         (void)sc;
 #endif
@@ -2030,7 +2030,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     static ClientEntry entries[NativeAdrenoMaxClients];
     unsigned listed=0;
     uint32_t signature=2166136261u;
-    for(unsigned s=0;erhai_gpu_diagnostics && s<NativeAdrenoMaxClients;++s) {
+    for(unsigned s=0;piano_gpu_diagnostics && s<NativeAdrenoMaxClients;++s) {
         AGXDeviceUserClient *connection=g.slots[s].connection;
         CoreBox *box=connection?connection->box():nullptr;
         if(!box)continue;
@@ -2050,7 +2050,7 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
     {
         static uint32_t ticks,printedAt,printedSignature;
         ++ticks;
-        if(erhai_gpu_diagnostics && signature!=printedSignature && (!printedAt || ticks-printedAt>=10)) {
+        if(piano_gpu_diagnostics && signature!=printedSignature && (!printedAt || ticks-printedAt>=10)) {
             printedAt=ticks;printedSignature=signature;
             char line[150];   /* the board's ring keeps 159 characters with its "gpu " */
             int at=snprintf(line,sizeof line,"clients %u (peak %u, refused for want of a slot %u):",listed,native_adreno_slot_pressure[0],
@@ -2125,8 +2125,8 @@ extern "C" unsigned native_adreno_client_tick(Adreno830StatusClients *out)
             NativeAdrenoVmPagedStats ps;
             g.vm->pagedStats(&ps);
             const uint64_t signature=NativeAdrenoPagedSignature(ps);
-            /* erhai: the periodic lines only with sm8750-gpu-diagnostics; a refused BoMap or a failed audit prints them anyway. */
-            if(due || failed || (erhai_gpu_diagnostics && signature!=ptSignature && (!ptAt || ticks-ptAt>=30))) {
+            /* piano: the periodic lines only with sm8750-gpu-diagnostics; a refused BoMap or a failed audit prints them anyway. */
+            if(due || failed || (piano_gpu_diagnostics && signature!=ptSignature && (!ptAt || ticks-ptAt>=30))) {
                 ptAt=ticks;ptSignature=signature;
                 for(unsigned row=1;row<=3;++row) {
                     char line[NativeAdrenoMapLineBytes];

@@ -48,9 +48,9 @@ struct PinWords {
 template <class Load> PinWords surveyOrientationPin(Load &&load)
 {
   PinWords p;
-  if constexpr (erhaiusb::hasOrientationGpio) {
-    p.cfg = load(tlmmCfg(erhaiusb::orientationGpio));
-    p.io = load(tlmmIo(erhaiusb::orientationGpio));
+  if constexpr (pianousb::hasOrientationGpio) {
+    p.cfg = load(tlmmCfg(pianousb::orientationGpio));
+    p.io = load(tlmmIo(pianousb::orientationGpio));
     p.read = true;
   }
   return p;

@@ -3,11 +3,11 @@
 // Accessed only while CapturePipeline holds PRM LPASS macro/dcodec votes and TX core MCLK.
 #include <IOKit/IOService.h>
 #include "Hardware.h"
-#include "ErhaiAudioBoard.h"
+#include "PianoAudioBoard.h"
 #include "CaptureHardware.h"
 #include "AudioVa.h"
 
-namespace erhai {
+namespace piano {
 namespace {
 
 Mmio gVaMacro;
@@ -55,20 +55,20 @@ int captureHardwareOn(void *owner) {
     auto *service = static_cast<IOService *>(owner);
     if (gOnline) return 0;
 
-    constexpr int kRoute = ERHAI_AUDIO_MIC_ROUTE;
-    constexpr unsigned kGain = ERHAI_AUDIO_VA_GAIN;
+    constexpr int kRoute = PIANO_AUDIO_MIC_ROUTE;
+    constexpr unsigned kGain = PIANO_AUDIO_VA_GAIN;
     gPinCount = audio_va_pins(kRoute, gPinSpecs);
     if (!gPinCount || gPinCount > AUDIO_VA_PINS) {
         if (service) service->setProperty("CaptureHardwarePhase", "invalid VA DMIC route");
         return -5;
     }
-    if (!gVaMacro.open(ERHAI_AUDIO_VA_MACRO, 0x1000u)) {
+    if (!gVaMacro.open(PIANO_AUDIO_VA_MACRO, 0x1000u)) {
         if (service) service->setProperty("CaptureHardwarePhase", "VA macro map failed");
         gPinCount = 0;
         return -5;
     }
     for (unsigned i = 0; i < gPinCount; ++i) {
-        const uint64_t pa = ERHAI_AUDIO_LPI_TLMM + uint64_t(gPinSpecs[i].gpio) * 0x1000u;
+        const uint64_t pa = PIANO_AUDIO_LPI_TLMM + uint64_t(gPinSpecs[i].gpio) * 0x1000u;
         if (!gLpiPins[i].open(pa, 0x1000u)) {
             if (service) service->setProperty("CaptureHardwarePhase", "LPI DMIC pin map failed");
             unmapAll();
@@ -81,7 +81,7 @@ int captureHardwareOn(void *owner) {
     const int vaRc = pinErrors ? -1 : audio_va_on(&kVaIo, kGain, kRoute, &rb);
     if (vaRc) {
         const unsigned restoreErrors = audio_va_pin_restore(&kLpiIo, gPinStates, gPinCount);
-        IOLog("ErhaiAudio: VA DMIC enable failed route %d pinErrors %u vaRc %d restoreErrors %u\n",
+        IOLog("PianoAudio: VA DMIC enable failed route %d pinErrors %u vaRc %d restoreErrors %u\n",
               kRoute, pinErrors, vaRc, restoreErrors);
         unmapAll();
         if (service) service->setProperty("CaptureHardwarePhase", pinErrors ? "LPI DMIC pin setup failed" : "VA macro enable failed");
@@ -102,7 +102,7 @@ int captureHardwareOff(void *owner) {
     auto *service = static_cast<IOService *>(owner);
     if (!gOnline) return 0;
 
-    constexpr int kRoute = ERHAI_AUDIO_MIC_ROUTE;
+    constexpr int kRoute = PIANO_AUDIO_MIC_ROUTE;
     AudioVaReadback rb = {};
     const int vaRc = audio_va_off(&kVaIo, kRoute, &rb);
     const unsigned pinErrors = audio_va_pin_restore(&kLpiIo, gPinStates, gPinCount);
@@ -114,10 +114,10 @@ int captureHardwareOff(void *owner) {
         service->setProperty("CaptureHardwarePhase", (vaRc || pinErrors) ? "idle (restore mismatch)" : "idle");
     }
     if (vaRc || pinErrors) {
-        IOLog("ErhaiAudio: VA DMIC disable warning vaRc %d pinErrors %u\n", vaRc, pinErrors);
+        IOLog("PianoAudio: VA DMIC disable warning vaRc %d pinErrors %u\n", vaRc, pinErrors);
         return -5;
     }
     return 0;
 }
 
-}  // namespace erhai
+}  // namespace piano

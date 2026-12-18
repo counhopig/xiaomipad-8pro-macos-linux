@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Retina offscreen CGImage renderer for the ErhaiStatus menu bar item
+// Retina offscreen CGImage renderer for the PianoStatus menu bar item
 // (single-line SF Symbol metrics plus optional dual-row network throughput mode).
 #import "MenuBarRenderer.h"
 #import "StatusFormat.h"
@@ -12,7 +12,7 @@ static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
 static const CGFloat kNetDualColWidth = 64.0;
 
-static NSString *formatBarPowerString(ErhaiPowerSample power) {
+static NSString *formatBarPowerString(PianoPowerSample power) {
     if (!power.valid) return @"--";
     StatusPowerDisplay d = status_power_display(power.online, power.telemetry);
     if (d.source == StatusPowerUnknown) return @"--";
@@ -31,7 +31,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     return img;
 }
 
-@implementation ErhaiMenuBarRenderer {
+@implementation PianoMenuBarRenderer {
     NSFont *_barFont;
     NSFont *_netDualFont;
     NSImage *_cpuIcon;
@@ -63,25 +63,25 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     return self;
 }
 
-- (BOOL)shouldShowPowerForPrefs:(ErhaiStatusPrefs)prefs power:(ErhaiPowerSample)power {
+- (BOOL)shouldShowPowerForPrefs:(PianoStatusPrefs)prefs power:(PianoPowerSample)power {
     return prefs.showPower && (power.online || prefs.showPowerOnBattery);
 }
 
-- (NSString *)signatureForPrefs:(ErhaiStatusPrefs)prefs
-                            cpu:(ErhaiCpuSample)cpu
-                         memory:(ErhaiMemSample)mem
-                        network:(ErhaiNetSample)net
-                          power:(ErhaiPowerSample)power {
+- (NSString *)signatureForPrefs:(PianoStatusPrefs)prefs
+                            cpu:(PianoCpuSample)cpu
+                         memory:(PianoMemSample)mem
+                        network:(PianoNetSample)net
+                          power:(PianoPowerSample)power {
     char rxBuf[24] = "0 KB/s";
     char txBuf[24] = "0 KB/s";
     BOOL txDominant = NO;
     if (prefs.showBarNetwork && net.valid) {
-        erhai_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
-        erhai_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
+        piano_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
+        piano_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
         txDominant = (net.txBytesPerSec > net.rxBytesPerSec && net.txBytesPerSec >= 1024ULL);
     }
-    int cpuPct = (prefs.showCpu && cpu.valid) ? (int)llround(erhai_clamp_percent(cpu.totalPercent)) : -1;
-    int memPct = (prefs.showMemory && mem.valid) ? (int)llround(erhai_clamp_percent(mem.usedPercent)) : -1;
+    int cpuPct = (prefs.showCpu && cpu.valid) ? (int)llround(piano_clamp_percent(cpu.totalPercent)) : -1;
+    int memPct = (prefs.showMemory && mem.valid) ? (int)llround(piano_clamp_percent(mem.usedPercent)) : -1;
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
     NSString *pwrVal = showPwr ? formatBarPowerString(power) : @"";
     int fastTier = (power.online && power.pumpSwitching) ? 2 : (power.online && power.hvMv >= 9000u) ? 1 : 0;
@@ -145,11 +145,11 @@ static CGImageRef _Nullable createOffscreenBarImage(
     return image;
 }
 
-- (nullable CGImageRef)createBarCGImageForPrefs:(ErhaiStatusPrefs)prefs
-                                            cpu:(ErhaiCpuSample)cpu
-                                         memory:(ErhaiMemSample)mem
-                                        network:(ErhaiNetSample)net
-                                          power:(ErhaiPowerSample)power
+- (nullable CGImageRef)createBarCGImageForPrefs:(PianoStatusPrefs)prefs
+                                            cpu:(PianoCpuSample)cpu
+                                         memory:(PianoMemSample)mem
+                                        network:(PianoNetSample)net
+                                          power:(PianoPowerSample)power
                                      appearance:(nullable NSAppearance *)appearance
                                           scale:(CGFloat)scale
                                        outWidth:(CGFloat *)outWidth {
@@ -183,8 +183,8 @@ static CGImageRef _Nullable createOffscreenBarImage(
     char txBuf[24] = "0 KB/s";
     BOOL txDominant = NO;
     if (net.valid) {
-        erhai_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
-        erhai_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
+        piano_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
+        piano_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
         txDominant = (net.txBytesPerSec > net.rxBytesPerSec && net.txBytesPerSec >= 1024ULL);
     }
     NSString *rxText = [NSString stringWithUTF8String:rxBuf];
@@ -193,10 +193,10 @@ static CGImageRef _Nullable createOffscreenBarImage(
     NSImage *netIcon = txDominant ? _netUpIcon : _netDownIcon;
 
     NSString *cpuStr = cpu.valid
-        ? [NSString stringWithFormat:@"%d%%", (int)llround(erhai_clamp_percent(cpu.totalPercent))]
+        ? [NSString stringWithFormat:@"%d%%", (int)llround(piano_clamp_percent(cpu.totalPercent))]
         : @"--";
     NSString *memStr = mem.valid
-        ? [NSString stringWithFormat:@"%d%%", (int)llround(erhai_clamp_percent(mem.usedPercent))]
+        ? [NSString stringWithFormat:@"%d%%", (int)llround(piano_clamp_percent(mem.usedPercent))]
         : @"--";
     NSString *pwrStr = formatBarPowerString(power);
     BOOL fastCharge = power.online && (power.pumpSwitching || power.hvMv >= 9000u);

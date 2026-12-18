@@ -189,7 +189,7 @@ index 2ee24dc..1b6b8d6 100644
  }
  
 +/*
-+ * The SoCCP (Linux erhai remoteproc qcom_q6v5_pas.c, the SM8750 SoCCP; sm8750.dtsi remoteproc_soccp). The bootloader
++ * The SoCCP (Linux piano remoteproc qcom_q6v5_pas.c, the SM8750 SoCCP; sm8750.dtsi remoteproc_soccp). The bootloader
 + * leaves an early SoCCP image running in D0 with no bus vote of its own; it reaches DDR through aggre2 and the system NoC.
 + * Until the image Sm8750Power loads (soccp.mbn, PAS 51) has parked itself in D3, the HLOS votes that path for it in every
 + * set (interconnects = <&aggre2_noc MASTER_SOCCP_AGGR_NOC QCOM_ICC_TAG_ALWAYS &mc_virt SLAVE_EBI1 QCOM_ICC_TAG_ALWAYS>,

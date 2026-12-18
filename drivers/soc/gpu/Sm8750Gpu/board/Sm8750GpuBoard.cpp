@@ -42,7 +42,7 @@ const Adreno830Level bin0[] = SM8750_GPU_BIN0_LEVELS, bin1[] = SM8750_GPU_BIN1_L
 const Adreno830Level *const binLevels[Adreno830BinCount] = {bin0, bin1, bin2, bin3, bin4, bin5};
 const uint8_t binCounts[Adreno830BinCount] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, SM8750_GPU_BIN2_COUNT,
                                               SM8750_GPU_BIN3_COUNT, SM8750_GPU_BIN4_COUNT, SM8750_GPU_BIN5_COUNT};
-const uint32_t socIds[] = {618u, 639u};   // SM8750 (618) and SM8750P (639: erhai and piano)
+const uint32_t socIds[] = {618u, 639u};   // SM8750 (618) and SM8750P (639: piano and piano)
 
 void fillBoard(Adreno830Board *b)
 {

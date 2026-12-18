@@ -14,8 +14,8 @@
 #include <string.h>
 #include <string>
 #include <vector>
-using namespace erhaipump;
-namespace ep = erhaipower;
+using namespace pianopump;
+namespace ep = pianopower;
 using ep::PumpStatus;
 using ep::PumpWant;
 

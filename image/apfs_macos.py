@@ -220,7 +220,7 @@ def _verify_overlay(overlay_tar, mounted_root):
 
 
 def _stage_project_root(disk, overlay_tar):
-    with _mount_workspace(prefix='erhai-proj-') as tmp:
+    with _mount_workspace(prefix='piano-proj-') as tmp:
         with mount_apfs_image(disk, Path(tmp) / 'm', readonly=False) as mnt:
             _extract_overlay(overlay_tar, mnt)
 
@@ -243,7 +243,7 @@ def _run_privileged(subcommand, *args, log_path=None):
 
 
 def _verify_project_root(disk, overlay_tar, mounts_file):
-    with _mount_workspace(prefix='erhai-proj-verify-') as tmp:
+    with _mount_workspace(prefix='piano-proj-verify-') as tmp:
         with mount_apfs_image(disk, Path(tmp) / 'm', readonly=True) as mnt:
             _verify_overlay(overlay_tar, mnt)
             if not (mnt / mounts_file).is_file():
@@ -287,7 +287,7 @@ def _rewrite_inventory_prefix(raw_path, dest_path, strip_prefix):
 def _scan_volume(image, label):
     # Only the repository scanner runs here. Its executable stays in the helper's
     # private directory; stdout and stderr were opened by the invoking user.
-    with _mount_workspace(prefix='erhai-scan-') as work:
+    with _mount_workspace(prefix='piano-scan-') as work:
         scanner = work / 'macho-inventory'
         with _cleanup(scanner.unlink, True):
             _run(['/usr/bin/cc', '-O2', HERE / 'macho_inventory.c', '-o', scanner],

@@ -6,20 +6,20 @@
 #   Sm8750Camera    - sm8750-camera=1 reads GCC and TLMM only, otherwise disabled
 #   Sm8750Torch     - sm8750-torch=1 surveys only, 2 enables administrator control, otherwise disabled
 #   Sm8750Dpu        - sm8750-dpu=N (0/absent: probe() declines; 1: survey/BOE GPIO100 check)
-#   ErhaiButtons     - erhai-buttons=N (0/absent: probe() declines)
+#   PianoButtons     - piano-buttons=N (0/absent: probe() declines)
 #   Sm8750Thermal    - starts on IOPlatformExpertDevice (piano PMIH0108/PM8550 ADC connectors)
-#   ErhaiIR          - piano-ir=1 reads TLMM and GCC once, otherwise disabled
-#   ErhaiTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
+#   PianoIR          - piano-ir=1 reads TLMM and GCC once, otherwise disabled
+#   PianoTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
 #   Sm8750Dwc3       - sm8750-usb=N / sm8750-usb-net=1 (piano eUSB2 repeater + SDAM2 trace)
 #   Sm8750Wifi*      - WCN7860 PCIe WLAN + Ethernet + AirLink (waits for userland firmware loader)
 #   Sm8750Bluetooth  - sm8750-bt=N (WCN7860 UART14 + gngbtfw20.mbn / gngbtnv20.b2e via NativeUfs)
-#   ErhaiAdsp        - starts on IOPlatformExpertDevice (piano ADSP memory/GLINK/QRTR)
-#   ErhaiAudio/Out   - provider ErhaiAdsp (piano FS19xx + VA DMIC)
-#   ErhaiPower/Pump  - provider ErhaiAdsp / ErhaiPower (piano BQ27Z561 RO + SC8541 RO)
-#   Sm8750Dp         - listens to USB-C events from ErhaiPower, no link or mux control
-#   ErhaiPenCharger  - provider IOResources/Sm8750TlmmIrq (piano SC96231 RO + Hall GPIOs)
-#   ErhaiBacklight   - erhai-backlight=2 (other/absent: start() declines)
-#   ErhaiKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
+#   PianoAdsp        - starts on IOPlatformExpertDevice (piano ADSP memory/GLINK/QRTR)
+#   PianoAudio/Out   - provider PianoAdsp (piano FS19xx + VA DMIC)
+#   PianoPower/Pump  - provider PianoAdsp / PianoPower (piano BQ27Z561 RO + SC8541 RO)
+#   Sm8750Dp         - listens to USB-C events from PianoPower, no link or mux control
+#   PianoPenCharger  - provider IOResources/Sm8750TlmmIrq (piano SC96231 RO + Hall GPIOs)
+#   PianoBacklight   - piano-backlight=2 (other/absent: start() declines)
+#   PianoKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
 #   Sm8750Sensors    - sm8750-sensors=N (piano ADSP bank 3 + EFI/UniXNU/piano-sensors.pack)
 #   Sm8750UsbHost*   - USB host + xHCI stack (piano DIO4485 RO + TLMM GPIO61 orientation)
 ARMPlatformStandIn
@@ -27,31 +27,31 @@ NativeUfs
 NativeRamBlock
 NativeGopDisplay
 SoftwareAES
-ErhaiBootMailbox
+PianoBootMailbox
 Sm8750Gpu
 Sm8750Video
 Sm8750Camera
 Sm8750Torch
 Sm8750Dpu
-ErhaiButtons
+PianoButtons
 Sm8750Thermal
-ErhaiTouch
-ErhaiIR
+PianoTouch
+PianoIR
 Sm8750Policy
 Sm8750Dwc3
 Sm8750Wifi
 Sm8750WifiEthernet
 Sm8750AirLink
 Sm8750Bluetooth
-ErhaiAdsp
-ErhaiAudio
-ErhaiAudioOutput
-ErhaiPower
+PianoAdsp
+PianoAudio
+PianoAudioOutput
+PianoPower
 Sm8750Dp
-ErhaiPump
-ErhaiPenCharger
-ErhaiBacklight
-ErhaiKeyboard
+PianoPump
+PianoPenCharger
+PianoBacklight
+PianoKeyboard
 Sm8750Sensors
 Sm8750UsbHost
 Sm8750UsbHostStackA2

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Apple Control Center–style Bento popover implementation for ErhaiStatus.
+// Apple Control Center–style Bento popover implementation for PianoStatus.
 #import "StatusPopoverView.h"
 #include <CoreGraphics/CoreGraphics.h>
 #include <math.h>
 #include <string.h>
 
-#ifndef ERHAI_DEVICE_NAME
-#define ERHAI_DEVICE_NAME "Xiaomi Pad 8 Pro"
+#ifndef PIANO_DEVICE_NAME
+#define PIANO_DEVICE_NAME "Xiaomi Pad 8 Pro"
 #endif
-#ifndef ERHAI_AUTHOR_PILL
-#define ERHAI_AUTHOR_PILL "@yzddmr6"
+#ifndef PIANO_AUTHOR_PILL
+#define PIANO_AUTHOR_PILL "@yzddmr6"
 #endif
 
 static NSString *LPop(NSString *key) {
@@ -192,19 +192,19 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 
 #pragma mark - Flipped Layout Container
 
-@interface ErhaiFlippedView : NSView
+@interface PianoFlippedView : NSView
 @end
 
-@implementation ErhaiFlippedView
+@implementation PianoFlippedView
 - (BOOL)isFlipped { return YES; }
 @end
 
 #pragma mark - Header Squircle Icon View
 
-@interface ErhaiSquircleIconView : NSView
+@interface PianoSquircleIconView : NSView
 @end
 
-@implementation ErhaiSquircleIconView {
+@implementation PianoSquircleIconView {
     NSImageView *_symbolView;
 }
 
@@ -232,10 +232,10 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 
 #pragma mark - Hairline Divider & Status Dot Views
 
-@interface ErhaiHairlineView : NSView
+@interface PianoHairlineView : NSView
 @end
 
-@implementation ErhaiHairlineView
+@implementation PianoHairlineView
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     [bentoHairlineColor() setFill];
@@ -243,11 +243,11 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 }
 @end
 
-@interface ErhaiDotView : NSView
+@interface PianoDotView : NSView
 @property (nonatomic, strong) NSColor *dotColor;
 @end
 
-@implementation ErhaiDotView
+@implementation PianoDotView
 - (void)setDotColor:(NSColor *)dotColor {
     _dotColor = dotColor;
     [self setNeedsDisplay:YES];
@@ -262,12 +262,12 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 
 #pragma mark - Bento Card View
 
-@interface ErhaiBentoCardView : NSView
+@interface PianoBentoCardView : NSView
 @property (nonatomic, copy, nullable) void (^onClick)(void);
 @property (nonatomic, strong, nullable) NSColor *tintOverlayColor;
 @end
 
-@implementation ErhaiBentoCardView {
+@implementation PianoBentoCardView {
     NSTrackingArea *_trackingArea;
     BOOL _hovered;
     BOOL _pressed;
@@ -361,13 +361,13 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 
 #pragma mark - Circular Hover Icon Button
 
-@interface ErhaiCircleIconButton : NSView
+@interface PianoCircleIconButton : NSView
 @property (nonatomic, assign) BOOL activeHighlight;
 @property (nonatomic, copy, nullable) void (^onAction)(NSView *sender);
 - (instancetype)initWithFrame:(NSRect)frame symbolName:(NSString *)symbolName pointSize:(CGFloat)ptSize;
 @end
 
-@implementation ErhaiCircleIconButton {
+@implementation PianoCircleIconButton {
     NSImageView *_iconView;
     NSTrackingArea *_tracking;
     BOOL _hovered;
@@ -431,17 +431,17 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 
 #pragma mark - Capsule Pill Badge / Clickable Pill Button
 
-typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
-    ErhaiPillStyleNeutral = 0,
-    ErhaiPillStyleCard,
-    ErhaiPillStyleAccentSubtle,
-    ErhaiPillStyleAccentSolid,
+typedef NS_ENUM(NSInteger, PianoPillStyle) {
+    PianoPillStyleNeutral = 0,
+    PianoPillStyleCard,
+    PianoPillStyleAccentSubtle,
+    PianoPillStyleAccentSolid,
 };
 
-@interface ErhaiPillView : NSView
+@interface PianoPillView : NSView
 @property (nonatomic, copy) NSString *text;
 @property (nonatomic, strong) NSFont *font;
-@property (nonatomic, assign) ErhaiPillStyle pillStyle;
+@property (nonatomic, assign) PianoPillStyle pillStyle;
 @property (nonatomic, assign) CGFloat cornerRadius;
 @property (nonatomic, assign) CGFloat horizontalPadding;
 @property (nonatomic, assign) BOOL enabled;
@@ -450,7 +450,7 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
 - (CGFloat)fittedWidth;
 @end
 
-@implementation ErhaiPillView {
+@implementation PianoPillView {
     NSTrackingArea *_tracking;
     BOOL _hovered;
     BOOL _pressed;
@@ -461,7 +461,7 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     if (!self) return nil;
     _text = @"";
     _font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    _pillStyle = ErhaiPillStyleNeutral;
+    _pillStyle = PianoPillStyleNeutral;
     _cornerRadius = 6.0;
     _horizontalPadding = 7.0;
     _enabled = YES;
@@ -527,21 +527,21 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
     BOOL hi = _enabled && (_hovered || _pressed);
 
     switch (_pillStyle) {
-        case ErhaiPillStyleCard:
+        case PianoPillStyleCard:
             fill = bentoCardFillColor(hi);
             stroke = bentoHairlineColor();
             fg = _enabled ? [NSColor labelColor] : [NSColor tertiaryLabelColor];
             break;
-        case ErhaiPillStyleAccentSolid:
+        case PianoPillStyleAccentSolid:
             fill = [[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.82 : (hi ? 0.92 : 1.0))];
             fg = [NSColor whiteColor];
             break;
-        case ErhaiPillStyleAccentSubtle:
+        case PianoPillStyleAccentSubtle:
             fill = [[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.26 : (hi ? 0.20 : 0.13))];
             stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:0.25];
             fg = [NSColor controlAccentColor];
             break;
-        case ErhaiPillStyleNeutral:
+        case PianoPillStyleNeutral:
         default:
             fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.10 : 0.065))];
             stroke = [[NSColor separatorColor] colorWithAlphaComponent:0.35];
@@ -596,7 +596,7 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
 
 #pragma mark - Smooth CoreGraphics Area Sparkline View
 
-@interface ErhaiSparklineView : NSView
+@interface PianoSparklineView : NSView
 @property (nonatomic, strong) NSColor *primaryColor;
 @property (nonatomic, strong, nullable) NSColor *secondaryColor;
 - (void)setPrimarySamples:(const double *)samples count:(unsigned)count maxScale:(double)maxScale;
@@ -606,9 +606,9 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
                  maxScale:(double)maxScale;
 @end
 
-@implementation ErhaiSparklineView {
-    double _primary[kErhaiSparklineCap];
-    double _secondary[kErhaiSparklineCap];
+@implementation PianoSparklineView {
+    double _primary[kPianoSparklineCap];
+    double _secondary[kPianoSparklineCap];
     unsigned _count;
     BOOL _hasSecondary;
     double _maxScale;
@@ -624,7 +624,7 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
 
 - (void)setPrimarySamples:(const double *)samples count:(unsigned)count maxScale:(double)maxScale {
     _hasSecondary = NO;
-    _count = count > kErhaiSparklineCap ? kErhaiSparklineCap : count;
+    _count = count > kPianoSparklineCap ? kPianoSparklineCap : count;
     if (samples && _count > 0) {
         memcpy(_primary, samples, (size_t)_count * sizeof(double));
     }
@@ -637,7 +637,7 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
                     count:(unsigned)count
                  maxScale:(double)maxScale {
     _hasSecondary = (secondary != NULL);
-    _count = count > kErhaiSparklineCap ? kErhaiSparklineCap : count;
+    _count = count > kPianoSparklineCap ? kPianoSparklineCap : count;
     if (primary && _count > 0) {
         memcpy(_primary, primary, (size_t)_count * sizeof(double));
     }
@@ -649,30 +649,30 @@ typedef NS_ENUM(NSInteger, ErhaiPillStyle) {
 }
 
 static void buildNormalizedPoints(const double *src, unsigned count, double maxScale,
-                                  NSRect plotRect, CGPoint outPts[kErhaiSparklineCap]) {
+                                  NSRect plotRect, CGPoint outPts[kPianoSparklineCap]) {
     double lead = (count > 0) ? src[0] : 0.0;
-    unsigned padCount = kErhaiSparklineCap - count;
-    for (unsigned i = 0; i < kErhaiSparklineCap; ++i) {
+    unsigned padCount = kPianoSparklineCap - count;
+    for (unsigned i = 0; i < kPianoSparklineCap; ++i) {
         double v = (i < padCount) ? lead : src[i - padCount];
         if (!isfinite(v) || v < 0.0) v = 0.0;
         double norm = maxScale > 0.0 ? (v / maxScale) : 0.0;
         if (norm < 0.0) norm = 0.0;
         if (norm > 1.0) norm = 1.0;
-        CGFloat x = plotRect.origin.x + ((CGFloat)i / (CGFloat)(kErhaiSparklineCap - 1)) * plotRect.size.width;
+        CGFloat x = plotRect.origin.x + ((CGFloat)i / (CGFloat)(kPianoSparklineCap - 1)) * plotRect.size.width;
         CGFloat y = plotRect.origin.y + (CGFloat)norm * plotRect.size.height;
         outPts[i] = CGPointMake(x, y);
     }
 }
 
-static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklineCap]) {
+static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklineCap]) {
     CGContextMoveToPoint(ctx, pts[0].x, pts[0].y);
-    for (unsigned i = 1; i + 1 < kErhaiSparklineCap; ++i) {
+    for (unsigned i = 1; i + 1 < kPianoSparklineCap; ++i) {
         CGFloat midX = (pts[i].x + pts[i + 1].x) * 0.5;
         CGFloat midY = (pts[i].y + pts[i + 1].y) * 0.5;
         CGContextAddQuadCurveToPoint(ctx, pts[i].x, pts[i].y, midX, midY);
     }
-    CGPoint prev = pts[kErhaiSparklineCap - 2];
-    CGPoint last = pts[kErhaiSparklineCap - 1];
+    CGPoint prev = pts[kPianoSparklineCap - 2];
+    CGPoint last = pts[kPianoSparklineCap - 1];
     CGContextAddQuadCurveToPoint(ctx, prev.x, prev.y, last.x, last.y);
 }
 
@@ -705,7 +705,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     }
 
     if (_hasSecondary && _secondaryColor) {
-        CGPoint secPts[kErhaiSparklineCap];
+        CGPoint secPts[kPianoSparklineCap];
         buildNormalizedPoints(_secondary, _count, _maxScale, plot, secPts);
         CGContextSaveGState(ctx);
         CGContextBeginPath(ctx);
@@ -718,7 +718,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         CGContextRestoreGState(ctx);
     }
 
-    CGPoint pts[kErhaiSparklineCap];
+    CGPoint pts[kPianoSparklineCap];
     buildNormalizedPoints(_primary, _count, _maxScale, plot, pts);
     NSColor *pColor = _primaryColor ?: [NSColor controlAccentColor];
 
@@ -726,7 +726,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     CGContextSaveGState(ctx);
     CGContextBeginPath(ctx);
     appendSmoothCurve(ctx, pts);
-    CGContextAddLineToPoint(ctx, pts[kErhaiSparklineCap - 1].x, 0.0);
+    CGContextAddLineToPoint(ctx, pts[kPianoSparklineCap - 1].x, 0.0);
     CGContextAddLineToPoint(ctx, pts[0].x, 0.0);
     CGContextClosePath(ctx);
     CGContextClip(ctx);
@@ -757,7 +757,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     CGContextSetLineJoin(ctx, kCGLineJoinRound);
     CGContextStrokePath(ctx);
 
-    CGPoint last = pts[kErhaiSparklineCap - 1];
+    CGPoint last = pts[kPianoSparklineCap - 1];
     CGContextSetFillColorWithColor(ctx, pColor.CGColor);
     CGContextFillEllipseInRect(ctx, CGRectMake(last.x - 2.0, last.y - 2.0, 4.0, 4.0));
 
@@ -768,13 +768,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 
 #pragma mark - Capsule Progress Bar Views (Memory & Battery)
 
-@interface ErhaiCapsuleBarView : NSView
+@interface PianoCapsuleBarView : NSView
 @property (nonatomic, assign) double primaryFraction;
 @property (nonatomic, assign) double secondaryFraction;
 @property (nonatomic, strong) NSColor *barColor;
 @end
 
-@implementation ErhaiCapsuleBarView
+@implementation PianoCapsuleBarView
 
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
@@ -812,82 +812,82 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 
 @end
 
-#pragma mark - ErhaiStatusPopoverController
+#pragma mark - PianoStatusPopoverController
 
-@implementation ErhaiStatusPopoverController {
+@implementation PianoStatusPopoverController {
     NSString *_appVersion;
     NSString *_macOSLabel;
     NSString *_commitShort;
-    ErhaiStatusPrefs _prefs;
+    PianoStatusPrefs _prefs;
 
     BOOL _haveLinux;
     BOOL _haveAndroid;
     NSString *_pendingNext;
-    ErhaiUpdateState _updateState;
+    PianoUpdateState _updateState;
     NSString *_latestVersion;
 
     NSVisualEffectView *_effectView;
-    ErhaiFlippedView *_container;
+    PianoFlippedView *_container;
 
     // Top Header
-    ErhaiFlippedView *_headerRow;
+    PianoFlippedView *_headerRow;
     NSTextField *_titleLabel;
-    ErhaiPillView *_versionPill;
+    PianoPillView *_versionPill;
     NSTextField *_macOSField;
-    ErhaiPillView *_authorPill;
-    ErhaiCircleIconButton *_expandHeaderBtn;
-    ErhaiCircleIconButton *_customizeBtn;
-    ErhaiCircleIconButton *_moreBtn;
+    PianoPillView *_authorPill;
+    PianoCircleIconButton *_expandHeaderBtn;
+    PianoCircleIconButton *_customizeBtn;
+    PianoCircleIconButton *_moreBtn;
 
     // Dashboard Mode views
-    ErhaiFlippedView *_dashboardGroup;
-    ErhaiBentoCardView *_emptyHintCard;
+    PianoFlippedView *_dashboardGroup;
+    PianoBentoCardView *_emptyHintCard;
 
-    ErhaiFlippedView *_computeRow;
-    ErhaiBentoCardView *_cpuCard;
+    PianoFlippedView *_computeRow;
+    PianoBentoCardView *_cpuCard;
     NSTextField *_cpuPctLabel;
-    ErhaiSparklineView *_cpuSparkView;
+    PianoSparklineView *_cpuSparkView;
     NSTextField *_cpuFreqLabel;
-    ErhaiFlippedView *_cpuDetailGroup;
+    PianoFlippedView *_cpuDetailGroup;
     NSTextField *_cpuKvLoadVal;
     NSTextField *_cpuKvSplitVal;
     NSTextField *_cpuKvPrimeVal;
     NSTextField *_cpuKvPerfVal;
 
-    ErhaiBentoCardView *_memCard;
+    PianoBentoCardView *_memCard;
     NSImageView *_memSymbolView;
     NSTextField *_memPctLabel;
-    ErhaiCapsuleBarView *_memBarView;
+    PianoCapsuleBarView *_memBarView;
     NSTextField *_memUsedLabel;
-    ErhaiDotView *_memPressureDot;
+    PianoDotView *_memPressureDot;
     NSTextField *_memPressureLabel;
-    ErhaiFlippedView *_memDetailGroup;
+    PianoFlippedView *_memDetailGroup;
     NSTextField *_memKvAppVal;
     NSTextField *_memKvWiredVal;
     NSTextField *_memKvCompVal;
     NSTextField *_memKvAvailSwapVal;
 
-    ErhaiBentoCardView *_netCard;
+    PianoBentoCardView *_netCard;
     NSImageView *_netSymbolView;
     NSTextField *_netTitleLabel;
-    ErhaiPillView *_netKindPill;
+    PianoPillView *_netKindPill;
     NSTextField *_netSessionLabel;
     NSTextField *_netDownValueLabel;
     NSTextField *_netUpValueLabel;
-    ErhaiSparklineView *_netSparkView;
-    ErhaiFlippedView *_netDetailGroup;
+    PianoSparklineView *_netSparkView;
+    PianoFlippedView *_netDetailGroup;
     NSTextField *_netKvIfaceVal;
     NSTextField *_netKvPacketsVal;
 
-    ErhaiBentoCardView *_powerCard;
+    PianoBentoCardView *_powerCard;
     NSImageView *_powerSymbolView;
     NSTextField *_powerStateLabel;
-    ErhaiPillView *_powerBadgePill;
-    ErhaiCapsuleBarView *_powerBarView;
+    PianoPillView *_powerBadgePill;
+    PianoCapsuleBarView *_powerBarView;
     NSTextField *_powerTimeLabel;
-    ErhaiDotView *_thermalDot;
+    PianoDotView *_thermalDot;
     NSTextField *_thermalLabel;
-    ErhaiFlippedView *_powerDetailGroup;
+    PianoFlippedView *_powerDetailGroup;
     NSTextField *_powerKvInKey;
     NSTextField *_powerKvInVal;
     NSTextField *_powerKvProtoKey;
@@ -896,24 +896,24 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     NSTextField *_powerKvThermVal;
 
     // Hardware & System Card (revealed when expandAllDetails == YES)
-    ErhaiBentoCardView *_hwCard;
+    PianoBentoCardView *_hwCard;
     NSTextField *_hwCommitLabel;
     NSTextField *_hwKvGfxVal;
     NSTextField *_hwKvUfsVal;
     NSTextField *_hwKvSysVal;
 
     // Prominent Expand / Collapse Toggle Button
-    ErhaiPillView *_expandToggleBtn;
+    PianoPillView *_expandToggleBtn;
 
-    ErhaiBentoCardView *_switchCard;
-    ErhaiFlippedView *_pendingBanner;
+    PianoBentoCardView *_switchCard;
+    PianoFlippedView *_pendingBanner;
     NSTextField *_pendingLabel;
-    ErhaiPillView *_pendingCancelPill;
-    ErhaiPillView *_ubuntuBtn;
-    ErhaiPillView *_androidBtn;
+    PianoPillView *_pendingCancelPill;
+    PianoPillView *_ubuntuBtn;
+    PianoPillView *_androidBtn;
 
     // Customize Mode views
-    ErhaiFlippedView *_customizeGroup;
+    PianoFlippedView *_customizeGroup;
     NSButton *_chkBarCpu;
     NSButton *_chkBarMem;
     NSButton *_chkBarNetwork;
@@ -933,7 +933,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 - (instancetype)initWithAppVersion:(NSString *)appVersion
                         macOSLabel:(NSString *)macOSLabel
                        commitShort:(NSString *)commitShort
-                             prefs:(ErhaiStatusPrefs)prefs {
+                             prefs:(PianoStatusPrefs)prefs {
     self = [super initWithNibName:nil bundle:nil];
     if (!self) return nil;
     _appVersion = [appVersion copy] ?: @"0.0.0";
@@ -952,7 +952,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _effectView.blendingMode = NSVisualEffectBlendingModeBehindWindow;
     _effectView.state = NSVisualEffectStateActive;
 
-    _container = [[ErhaiFlippedView alloc] initWithFrame:initRect];
+    _container = [[PianoFlippedView alloc] initWithFrame:initRect];
     _container.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
     [_effectView addSubview:_container];
 
@@ -970,23 +970,23 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 #pragma mark - UI Construction
 
 - (void)buildHeaderRow {
-    _headerRow = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 12.0, kInnerWidth, 38.0)];
+    _headerRow = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 12.0, kInnerWidth, 38.0)];
     [_container addSubview:_headerRow];
 
-    ErhaiSquircleIconView *squircle =
-        [[ErhaiSquircleIconView alloc] initWithFrame:NSMakeRect(0, 2.0, 34.0, 34.0)
+    PianoSquircleIconView *squircle =
+        [[PianoSquircleIconView alloc] initWithFrame:NSMakeRect(0, 2.0, 34.0, 34.0)
                                           symbolName:@"ipad.landscape"];
     [_headerRow addSubview:squircle];
 
     _titleLabel = makeLabel([NSFont systemFontOfSize:13.5 weight:NSFontWeightSemibold],
                             [NSColor labelColor], NSTextAlignmentLeft);
-    _titleLabel.stringValue = @ERHAI_DEVICE_NAME;
+    _titleLabel.stringValue = @PIANO_DEVICE_NAME;
     [_titleLabel sizeToFit];
     [_headerRow addSubview:_titleLabel];
 
     __weak typeof(self) weakSelf = self;
 
-    _versionPill = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(0, 0, 50.0, 16.0)];
+    _versionPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, 50.0, 16.0)];
     _versionPill.font = [NSFont monospacedSystemFontOfSize:10.0 weight:NSFontWeightMedium];
     _versionPill.cornerRadius = 5.5;
     _versionPill.horizontalPadding = 6.0;
@@ -1002,10 +1002,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_macOSField sizeToFit];
     [_headerRow addSubview:_macOSField];
 
-    _authorPill = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(0, 0, 74.0, 16.0)];
-    _authorPill.text = @ERHAI_AUTHOR_PILL;
+    _authorPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, 74.0, 16.0)];
+    _authorPill.text = @PIANO_AUTHOR_PILL;
     _authorPill.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    _authorPill.pillStyle = ErhaiPillStyleAccentSubtle;
+    _authorPill.pillStyle = PianoPillStyleAccentSubtle;
     _authorPill.cornerRadius = 5.5;
     _authorPill.horizontalPadding = 6.0;
     _authorPill.onAction = ^{
@@ -1014,7 +1014,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     };
     [_headerRow addSubview:_authorPill];
 
-    _expandHeaderBtn = [[ErhaiCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 86.0, 6.0, 26.0, 26.0)
+    _expandHeaderBtn = [[PianoCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 86.0, 6.0, 26.0, 26.0)
                                                           symbolName:@"arrow.up.left.and.arrow.down.right"
                                                            pointSize:11.5];
     _expandHeaderBtn.toolTip = LPop(@"header.expand.tip");
@@ -1026,7 +1026,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     };
     [_headerRow addSubview:_expandHeaderBtn];
 
-    _customizeBtn = [[ErhaiCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 56.0, 6.0, 26.0, 26.0)
+    _customizeBtn = [[PianoCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 56.0, 6.0, 26.0, 26.0)
                                                       symbolName:@"slider.horizontal.3"
                                                        pointSize:12.5];
     _customizeBtn.toolTip = LPop(@"header.customize.tip");
@@ -1038,7 +1038,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     };
     [_headerRow addSubview:_customizeBtn];
 
-    _moreBtn = [[ErhaiCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 26.0, 6.0, 26.0, 26.0)
+    _moreBtn = [[PianoCircleIconButton alloc] initWithFrame:NSMakeRect(kInnerWidth - 26.0, 6.0, 26.0, 26.0)
                                                  symbolName:@"ellipsis.circle"
                                                   pointSize:13.5];
     _moreBtn.toolTip = LPop(@"header.more.tip");
@@ -1050,13 +1050,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 }
 
 - (void)buildDashboardViews {
-    _dashboardGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 340.0)];
+    _dashboardGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 340.0)];
     [_container addSubview:_dashboardGroup];
 
     __weak typeof(self) weakSelf = self;
 
     // Empty fallback card when user unchecks all panel modules.
-    _emptyHintCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 58.0)];
+    _emptyHintCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 58.0)];
     NSTextField *emptyLbl = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
                                       [NSColor secondaryLabelColor], NSTextAlignmentCenter);
     emptyLbl.stringValue = LPop(@"panel.empty.hint");
@@ -1069,10 +1069,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_dashboardGroup addSubview:_emptyHintCard];
 
     // 1. Compute Dual-Tile Row (CPU + Memory)
-    _computeRow = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 88.0)];
+    _computeRow = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 88.0)];
     [_dashboardGroup addSubview:_computeRow];
 
-    _cpuCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kTileWidth, 88.0)];
+    _cpuCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kTileWidth, 88.0)];
     [_computeRow addSubview:_cpuCard];
 
     NSImageView *cpuSym = makeSymbolView(@"cpu", 12.0, NSFontWeightMedium, [NSColor controlAccentColor]);
@@ -1091,7 +1091,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _cpuPctLabel.frame = NSMakeRect(96.0, 7.0, 57.0, 21.0);
     [_cpuCard addSubview:_cpuPctLabel];
 
-    _cpuSparkView = [[ErhaiSparklineView alloc] initWithFrame:NSMakeRect(11.0, 33.0, 142.0, 26.0)];
+    _cpuSparkView = [[PianoSparklineView alloc] initWithFrame:NSMakeRect(11.0, 33.0, 142.0, 26.0)];
     _cpuSparkView.primaryColor = [NSColor controlAccentColor];
     [_cpuCard addSubview:_cpuSparkView];
 
@@ -1100,8 +1100,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _cpuFreqLabel.frame = NSMakeRect(11.0, 64.0, 142.0, 15.0);
     [_cpuCard addSubview:_cpuFreqLabel];
 
-    _cpuDetailGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 86.0, kTileWidth, 74.0)];
-    ErhaiHairlineView *cpuSep = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(11.0, 0, kTileWidth - 22.0, 1.0)];
+    _cpuDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 86.0, kTileWidth, 74.0)];
+    PianoHairlineView *cpuSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(11.0, 0, kTileWidth - 22.0, 1.0)];
     [_cpuDetailGroup addSubview:cpuSep];
     addKvRow(_cpuDetailGroup, 6.0,  11.0, 26.0, kTileWidth - 22.0, 10.0, LPop(@"panel.cpu.kv.load"),  &_cpuKvLoadVal);
     addKvRow(_cpuDetailGroup, 23.0, 11.0, 26.0, kTileWidth - 22.0, 10.0, LPop(@"panel.cpu.kv.split"), &_cpuKvSplitVal);
@@ -1110,7 +1110,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_cpuCard addSubview:_cpuDetailGroup];
 
     // Memory Tile
-    _memCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(kTileWidth + kTileGap, 0, kTileWidth, 88.0)];
+    _memCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(kTileWidth + kTileGap, 0, kTileWidth, 88.0)];
     [_computeRow addSubview:_memCard];
 
     _memSymbolView = makeSymbolView(@"square.stack.3d.up", 12.0, NSFontWeightMedium, [NSColor systemGreenColor]);
@@ -1129,7 +1129,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _memPctLabel.frame = NSMakeRect(96.0, 7.0, 57.0, 21.0);
     [_memCard addSubview:_memPctLabel];
 
-    _memBarView = [[ErhaiCapsuleBarView alloc] initWithFrame:NSMakeRect(11.0, 42.5, 142.0, 7.0)];
+    _memBarView = [[PianoCapsuleBarView alloc] initWithFrame:NSMakeRect(11.0, 42.5, 142.0, 7.0)];
     _memBarView.barColor = [NSColor systemGreenColor];
     [_memCard addSubview:_memBarView];
 
@@ -1138,7 +1138,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _memUsedLabel.frame = NSMakeRect(11.0, 64.0, 88.0, 15.0);
     [_memCard addSubview:_memUsedLabel];
 
-    _memPressureDot = [[ErhaiDotView alloc] initWithFrame:NSMakeRect(102.0, 68.0, 6.5, 6.5)];
+    _memPressureDot = [[PianoDotView alloc] initWithFrame:NSMakeRect(102.0, 68.0, 6.5, 6.5)];
     _memPressureDot.dotColor = [NSColor systemGreenColor];
     [_memCard addSubview:_memPressureDot];
 
@@ -1147,8 +1147,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _memPressureLabel.frame = NSMakeRect(104.0, 64.0, 49.0, 15.0);
     [_memCard addSubview:_memPressureLabel];
 
-    _memDetailGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 86.0, kTileWidth, 74.0)];
-    ErhaiHairlineView *memSep = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(11.0, 0, kTileWidth - 22.0, 1.0)];
+    _memDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 86.0, kTileWidth, 74.0)];
+    PianoHairlineView *memSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(11.0, 0, kTileWidth - 22.0, 1.0)];
     [_memDetailGroup addSubview:memSep];
     addKvRow(_memDetailGroup, 6.0,  11.0, 56.0, kTileWidth - 22.0, 10.0, LPop(@"panel.mem.kv.app"),       &_memKvAppVal);
     addKvRow(_memDetailGroup, 23.0, 11.0, 56.0, kTileWidth - 22.0, 10.0, LPop(@"panel.mem.kv.wired"),     &_memKvWiredVal);
@@ -1157,7 +1157,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_memCard addSubview:_memDetailGroup];
 
     // 2. Live Network Card (336 x 78 collapsed / 120 expanded)
-    _netCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 78.0)];
+    _netCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 78.0)];
     [_dashboardGroup addSubview:_netCard];
 
     _netSymbolView = makeSymbolView(@"wifi", 12.0, NSFontWeightMedium, [NSColor controlAccentColor]);
@@ -1171,7 +1171,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _netTitleLabel.frame = NSMakeRect(30.0, 10.0, _netTitleLabel.frame.size.width + 2.0, 16.0);
     [_netCard addSubview:_netTitleLabel];
 
-    _netKindPill = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(NSMaxX(_netTitleLabel.frame) + 6.0, 10.0, 42.0, 15.0)];
+    _netKindPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(NSMaxX(_netTitleLabel.frame) + 6.0, 10.0, 42.0, 15.0)];
     _netKindPill.font = [NSFont systemFontOfSize:9.5 weight:NSFontWeightMedium];
     _netKindPill.cornerRadius = 4.5;
     _netKindPill.horizontalPadding = 5.5;
@@ -1206,20 +1206,20 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _netUpValueLabel.frame = NSMakeRect(138.0, 40.0, 92.0, 20.0);
     [_netCard addSubview:_netUpValueLabel];
 
-    _netSparkView = [[ErhaiSparklineView alloc] initWithFrame:NSMakeRect(234.0, 36.0, 90.0, 28.0)];
+    _netSparkView = [[PianoSparklineView alloc] initWithFrame:NSMakeRect(234.0, 36.0, 90.0, 28.0)];
     _netSparkView.primaryColor = [NSColor systemCyanColor];
     _netSparkView.secondaryColor = [NSColor systemGreenColor];
     [_netCard addSubview:_netSparkView];
 
-    _netDetailGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 78.0, kInnerWidth, 42.0)];
-    ErhaiHairlineView *netSep = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
+    _netDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 78.0, kInnerWidth, 42.0)];
+    PianoHairlineView *netSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
     [_netDetailGroup addSubview:netSep];
     addKvRow(_netDetailGroup, 6.0,  12.0, 68.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.net.kv.iface"),   &_netKvIfaceVal);
     addKvRow(_netDetailGroup, 23.0, 12.0, 68.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.net.kv.packets"), &_netKvPacketsVal);
     [_netCard addSubview:_netDetailGroup];
 
     // 3. Power, Fast-Charge & Thermal Card (336 x 80 collapsed / 136 expanded)
-    _powerCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 80.0)];
+    _powerCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 80.0)];
     [_dashboardGroup addSubview:_powerCard];
 
     _powerSymbolView = makeSymbolView(@"battery.100percent.bolt", 13.0, NSFontWeightMedium, [NSColor systemGreenColor]);
@@ -1231,13 +1231,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _powerStateLabel.frame = NSMakeRect(34.0, 10.0, 146.0, 18.0);
     [_powerCard addSubview:_powerStateLabel];
 
-    _powerBadgePill = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(184.0, 10.0, 140.0, 18.0)];
+    _powerBadgePill = [[PianoPillView alloc] initWithFrame:NSMakeRect(184.0, 10.0, 140.0, 18.0)];
     _powerBadgePill.font = [NSFont monospacedDigitSystemFontOfSize:10.0 weight:NSFontWeightSemibold];
     _powerBadgePill.cornerRadius = 6.0;
     _powerBadgePill.horizontalPadding = 6.5;
     [_powerCard addSubview:_powerBadgePill];
 
-    _powerBarView = [[ErhaiCapsuleBarView alloc] initWithFrame:NSMakeRect(12.0, 38.0, kInnerWidth - 24.0, 6.0)];
+    _powerBarView = [[PianoCapsuleBarView alloc] initWithFrame:NSMakeRect(12.0, 38.0, kInnerWidth - 24.0, 6.0)];
     _powerBarView.barColor = [NSColor systemGreenColor];
     [_powerCard addSubview:_powerBarView];
 
@@ -1246,7 +1246,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _powerTimeLabel.frame = NSMakeRect(12.0, 53.0, 158.0, 16.0);
     [_powerCard addSubview:_powerTimeLabel];
 
-    _thermalDot = [[ErhaiDotView alloc] initWithFrame:NSMakeRect(175.0, 57.5, 6.5, 6.5)];
+    _thermalDot = [[PianoDotView alloc] initWithFrame:NSMakeRect(175.0, 57.5, 6.5, 6.5)];
     _thermalDot.dotColor = [NSColor systemGreenColor];
     [_powerCard addSubview:_thermalDot];
 
@@ -1255,8 +1255,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _thermalLabel.frame = NSMakeRect(182.0, 53.0, 142.0, 16.0);
     [_powerCard addSubview:_thermalLabel];
 
-    _powerDetailGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 78.0, kInnerWidth, 75.0)];
-    ErhaiHairlineView *pwrSep = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
+    _powerDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 78.0, kInnerWidth, 75.0)];
+    PianoHairlineView *pwrSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
     [_powerDetailGroup addSubview:pwrSep];
 
     _powerKvInKey = makeLabel([NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
@@ -1288,7 +1288,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_powerCard addSubview:_powerDetailGroup];
 
     // 4. Hardware & System Telemetry Card (revealed when _expandAllDetails == YES)
-    _hwCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 94.0)];
+    _hwCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 94.0)];
     [_dashboardGroup addSubview:_hwCard];
 
     NSImageView *hwSym = makeSymbolView(@"desktopcomputer", 12.0, NSFontWeightMedium, [NSColor controlAccentColor]);
@@ -1309,16 +1309,16 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         : [NSString stringWithFormat:@"v%@", _appVersion];
     [_hwCard addSubview:_hwCommitLabel];
 
-    ErhaiHairlineView *hwSep = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(12.0, 31.0, kInnerWidth - 24.0, 1.0)];
+    PianoHairlineView *hwSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 31.0, kInnerWidth - 24.0, 1.0)];
     [_hwCard addSubview:hwSep];
     addKvRow(_hwCard, 37.0, 12.0, 72.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.hw.kv.gfx"), &_hwKvGfxVal);
     addKvRow(_hwCard, 54.0, 12.0, 72.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.hw.kv.ufs"), &_hwKvUfsVal);
     addKvRow(_hwCard, 71.0, 12.0, 72.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.hw.kv.sys"), &_hwKvSysVal);
 
     // Prominent Expand / Collapse Toggle Button
-    _expandToggleBtn = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 28.0)];
+    _expandToggleBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 28.0)];
     _expandToggleBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    _expandToggleBtn.pillStyle = ErhaiPillStyleCard;
+    _expandToggleBtn.pillStyle = PianoPillStyleCard;
     _expandToggleBtn.cornerRadius = 9.0;
     _expandToggleBtn.onAction = ^{
         __strong typeof(weakSelf) s = weakSelf;
@@ -1327,19 +1327,19 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_dashboardGroup addSubview:_expandToggleBtn];
 
     // 5. Multi-OS Quick Switch Bar
-    _switchCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 48.0)];
+    _switchCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 48.0)];
     [_dashboardGroup addSubview:_switchCard];
 
-    _pendingBanner = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(12.0, 8.0, kInnerWidth - 24.0, 24.0)];
+    _pendingBanner = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(12.0, 8.0, kInnerWidth - 24.0, 24.0)];
     _pendingLabel = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
                               [NSColor controlAccentColor], NSTextAlignmentLeft);
     _pendingLabel.frame = NSMakeRect(2.0, 4.0, 236.0, 16.0);
     [_pendingBanner addSubview:_pendingLabel];
 
-    _pendingCancelPill = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(254.0, 2.0, 58.0, 20.0)];
+    _pendingCancelPill = [[PianoPillView alloc] initWithFrame:NSMakeRect(254.0, 2.0, 58.0, 20.0)];
     _pendingCancelPill.text = LPop(@"panel.switch.cancel");
     _pendingCancelPill.font = [NSFont systemFontOfSize:10.5 weight:NSFontWeightMedium];
-    _pendingCancelPill.pillStyle = ErhaiPillStyleAccentSubtle;
+    _pendingCancelPill.pillStyle = PianoPillStyleAccentSubtle;
     _pendingCancelPill.cornerRadius = 6.0;
     _pendingCancelPill.onAction = ^{
         __strong typeof(weakSelf) s = weakSelf;
@@ -1348,7 +1348,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_pendingBanner addSubview:_pendingCancelPill];
     [_switchCard addSubview:_pendingBanner];
 
-    _ubuntuBtn = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(12.0, 9.0, 152.0, 30.0)];
+    _ubuntuBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(12.0, 9.0, 152.0, 30.0)];
     _ubuntuBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     _ubuntuBtn.cornerRadius = 8.0;
     _ubuntuBtn.symbolName = @"arrow.clockwise.circle";
@@ -1358,7 +1358,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     };
     [_switchCard addSubview:_ubuntuBtn];
 
-    _androidBtn = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(172.0, 9.0, 152.0, 30.0)];
+    _androidBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(172.0, 9.0, 152.0, 30.0)];
     _androidBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     _androidBtn.cornerRadius = 8.0;
     _androidBtn.symbolName = @"power.circle";
@@ -1379,14 +1379,14 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 }
 
 - (void)buildCustomizeViews {
-    _customizeGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 354.0)];
+    _customizeGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(kPadX, 60.0, kInnerWidth, 354.0)];
     _customizeGroup.hidden = YES;
     [_container addSubview:_customizeGroup];
 
     NSFont *secFont = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
 
     // Card 1: Menu Bar (height 134) — no identity/signature checkboxes per owner spec
-    ErhaiBentoCardView *barCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 134.0)];
+    PianoBentoCardView *barCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 134.0)];
     [_customizeGroup addSubview:barCard];
 
     NSTextField *barSecLbl = makeLabel(secFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
@@ -1415,7 +1415,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [barCard addSubview:_chkBarPower];
     [barCard addSubview:_chkBarPowerBatt];
 
-    ErhaiHairlineView *barSep = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(12.0, 98.0, kInnerWidth - 24.0, 1.0)];
+    PianoHairlineView *barSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 98.0, kInnerWidth - 24.0, 1.0)];
     [barCard addSubview:barSep];
 
     NSTextField *styleLbl = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightRegular],
@@ -1436,7 +1436,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [barCard addSubview:_segNetStyle];
 
     // Card 2: Panel Modules (height 102, y = 142)
-    ErhaiBentoCardView *panelCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 142.0, kInnerWidth, 102.0)];
+    PianoBentoCardView *panelCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 142.0, kInnerWidth, 102.0)];
     [_customizeGroup addSubview:panelCard];
 
     NSTextField *panelSecLbl = makeLabel(secFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
@@ -1466,7 +1466,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [panelCard addSubview:_chkPanelExpandDefault];
 
     // Card 3: Refresh Interval (height 64, y = 252)
-    ErhaiBentoCardView *refCard = [[ErhaiBentoCardView alloc] initWithFrame:NSMakeRect(0, 252.0, kInnerWidth, 64.0)];
+    PianoBentoCardView *refCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 252.0, kInnerWidth, 64.0)];
     [_customizeGroup addSubview:refCard];
 
     NSTextField *refSecLbl = makeLabel(secFont, [NSColor secondaryLabelColor], NSTextAlignmentLeft);
@@ -1491,10 +1491,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     // Footer Row (Reset Defaults + Done, y = 326, height 28)
     __weak typeof(self) weakSelf = self;
 
-    ErhaiPillView *resetBtn = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(0, 326.0, 102.0, 28.0)];
+    PianoPillView *resetBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 326.0, 102.0, 28.0)];
     resetBtn.text = LPop(@"cust.reset");
     resetBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    resetBtn.pillStyle = ErhaiPillStyleCard;
+    resetBtn.pillStyle = PianoPillStyleCard;
     resetBtn.cornerRadius = 8.0;
     resetBtn.onAction = ^{
         __strong typeof(weakSelf) s = weakSelf;
@@ -1502,10 +1502,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     };
     [_customizeGroup addSubview:resetBtn];
 
-    ErhaiPillView *doneBtn = [[ErhaiPillView alloc] initWithFrame:NSMakeRect(kInnerWidth - 94.0, 326.0, 94.0, 28.0)];
+    PianoPillView *doneBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(kInnerWidth - 94.0, 326.0, 94.0, 28.0)];
     doneBtn.text = LPop(@"cust.done");
     doneBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightSemibold];
-    doneBtn.pillStyle = ErhaiPillStyleAccentSolid;
+    doneBtn.pillStyle = PianoPillStyleAccentSolid;
     doneBtn.cornerRadius = 8.0;
     doneBtn.onAction = ^{
         __strong typeof(weakSelf) s = weakSelf;
@@ -1533,7 +1533,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     }
 }
 
-- (void)setPrefs:(ErhaiStatusPrefs)prefs {
+- (void)setPrefs:(PianoStatusPrefs)prefs {
     _prefs = prefs;
     _expandAllDetails = prefs.expandAllDetails;
     if (!self.isViewLoaded) return;
@@ -1559,7 +1559,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _chkPanelSwitch.state = _prefs.showPanelBootSwitch ? NSControlStateValueOn : NSControlStateValueOff;
     _chkPanelExpandDefault.state = _prefs.expandAllDetails ? NSControlStateValueOn : NSControlStateValueOff;
 
-    double iv = erhai_clamp_refresh_interval(_prefs.refreshIntervalSec);
+    double iv = piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
     NSInteger idx = 1;
     if (iv <= 1.2) idx = 0;
     else if (iv <= 3.0) idx = 1;
@@ -1622,12 +1622,12 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 
 - (void)refreshVersionPill {
     if (!_versionPill) return;
-    if (_updateState == ErhaiUpdateStateAvailable && _latestVersion.length > 0) {
+    if (_updateState == PianoUpdateStateAvailable && _latestVersion.length > 0) {
         _versionPill.text = [NSString stringWithFormat:@"↑ v%@", _latestVersion];
-        _versionPill.pillStyle = ErhaiPillStyleAccentSolid;
+        _versionPill.pillStyle = PianoPillStyleAccentSolid;
     } else {
         _versionPill.text = [NSString stringWithFormat:@"v%@", _appVersion];
-        _versionPill.pillStyle = ErhaiPillStyleNeutral;
+        _versionPill.pillStyle = PianoPillStyleNeutral;
     }
     [self refreshHeaderLayout];
 }
@@ -1729,7 +1729,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
 
 #pragma mark - Live Telemetry Updates
 
-- (void)updateReleaseState:(ErhaiUpdateState)state latestVersion:(NSString *)latestVersion {
+- (void)updateReleaseState:(PianoUpdateState)state latestVersion:(NSString *)latestVersion {
     _updateState = state;
     _latestVersion = [latestVersion copy];
     if (self.isViewLoaded) {
@@ -1771,29 +1771,29 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [_androidBtn setNeedsDisplay:YES];
 }
 
-- (void)updateWithCpu:(ErhaiCpuSample)cpu
+- (void)updateWithCpu:(PianoCpuSample)cpu
          cpuSparkline:(const double *)cpuHistory
              cpuCount:(unsigned)cpuCount
-               memory:(ErhaiMemSample)mem
-              details:(ErhaiMenuDetails)details
-              network:(ErhaiNetSample)net
+               memory:(PianoMemSample)mem
+              details:(PianoMenuDetails)details
+              network:(PianoNetSample)net
           rxSparkline:(const double *)rxHistory
           txSparkline:(const double *)txHistory
              netCount:(unsigned)netCount
-                power:(ErhaiPowerSample)power
+                power:(PianoPowerSample)power
          thermalState:(NSProcessInfoThermalState)thermalState {
     if (!self.isViewLoaded) return;
 
     // 1. CPU Tile + Expanded Telemetry
     if (cpu.valid) {
         _cpuPctLabel.stringValue = [NSString stringWithFormat:@"%d%%",
-                                    (int)llround(erhai_clamp_percent(cpu.totalPercent))];
+                                    (int)llround(piano_clamp_percent(cpu.totalPercent))];
     } else {
         _cpuPctLabel.stringValue = @"--";
     }
     [_cpuSparkView setPrimarySamples:cpuHistory count:cpuCount maxScale:100.0];
 
-    NSMutableArray<NSString *> *ghzParts = [NSMutableArray arrayWithCapacity:kErhaiMaxClusters];
+    NSMutableArray<NSString *> *ghzParts = [NSMutableArray arrayWithCapacity:kPianoMaxClusters];
     for (unsigned i = 0; i < details.clusterCount; ++i) {
         if (!details.clusters[i].valid) continue;
         double ghz = (double)details.clusters[i].currentKhz / 1000000.0;
@@ -1853,7 +1853,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     NSString *pText = localizedPressureShort(pLevel);
     if (mem.valid && mem.totalBytes > 0) {
         _memPctLabel.stringValue = [NSString stringWithFormat:@"%d%%",
-                                    (int)llround(erhai_clamp_percent(mem.usedPercent))];
+                                    (int)llround(piano_clamp_percent(mem.usedPercent))];
         uint64_t activeUsed = mem.usedBytes > mem.compressedBytes ? (mem.usedBytes - mem.compressedBytes) : 0;
         _memBarView.primaryFraction = (double)activeUsed / (double)mem.totalBytes;
         _memBarView.secondaryFraction = (double)mem.compressedBytes / (double)mem.totalBytes;
@@ -1905,8 +1905,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     char rxBuf[24] = "0 KB/s";
     char txBuf[24] = "0 KB/s";
     if (net.valid) {
-        erhai_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
-        erhai_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
+        piano_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
+        piano_format_net_rate(net.txBytesPerSec, txBuf, sizeof(txBuf));
     }
     _netDownValueLabel.stringValue = [NSString stringWithUTF8String:rxBuf];
     _netUpValueLabel.stringValue = [NSString stringWithUTF8String:txBuf];
@@ -1915,15 +1915,15 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     NSString *kindText = LPop(@"panel.net.offline");
     if (net.activeLink) {
         switch (net.primaryKind) {
-            case ErhaiNetLinkWiFi:
+            case PianoNetLinkWiFi:
                 symName = @"wifi";
                 kindText = LPop(@"panel.net.wifi");
                 break;
-            case ErhaiNetLinkCellular:
+            case PianoNetLinkCellular:
                 symName = @"antenna.radiowaves.left.and.right";
                 kindText = LPop(@"panel.net.cellular");
                 break;
-            case ErhaiNetLinkEthernet:
+            case PianoNetLinkEthernet:
             default:
                 symName = @"network";
                 kindText = LPop(@"panel.net.usb");
@@ -1939,7 +1939,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _netSymbolView.contentTintColor = net.activeLink ? [NSColor controlAccentColor] : [NSColor tertiaryLabelColor];
 
     _netKindPill.text = kindText;
-    _netKindPill.pillStyle = net.activeLink ? ErhaiPillStyleAccentSubtle : ErhaiPillStyleNeutral;
+    _netKindPill.pillStyle = net.activeLink ? PianoPillStyleAccentSubtle : PianoPillStyleNeutral;
     CGFloat kindW = [_netKindPill fittedWidth];
     _netKindPill.frame = NSMakeRect(NSMaxX(_netTitleLabel.frame) + 6.0, 10.0, kindW, 15.0);
     [_netKindPill setNeedsDisplay:YES];
@@ -1948,8 +1948,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
                                     formatBytesCompact(net.sessionRxBytes),
                                     formatBytesCompact(net.sessionTxBytes)];
 
-    double rxPeak = erhai_sparkline_peak(rxHistory, netCount, 65536.0);
-    double txPeak = erhai_sparkline_peak(txHistory, netCount, 65536.0);
+    double rxPeak = piano_sparkline_peak(rxHistory, netCount, 65536.0);
+    double txPeak = piano_sparkline_peak(txHistory, netCount, 65536.0);
     [_netSparkView setPrimarySamples:rxHistory
                            secondary:txHistory
                               count:netCount
@@ -1978,7 +1978,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     [self refreshHardwareCardWithDetails:details];
 }
 
-- (void)refreshHardwareCardWithDetails:(ErhaiMenuDetails)details {
+- (void)refreshHardwareCardWithDetails:(PianoMenuDetails)details {
     if (details.gpuValid) {
         NSString *gpuStr = (details.gpuMaxMhz > 0 && details.gpuCeilingMhz > 0 && details.gpuCeilingMhz < details.gpuMaxMhz)
             ? [NSString stringWithFormat:@"Adreno 830 · %u/%u MHz", details.gpuCeilingMhz, details.gpuMaxMhz]
@@ -2016,9 +2016,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         NSString *fmt = LPop(@"panel.hw.uptimeFmt");
         BOOL zh = ([fmt rangeOfString:@"已运行"].location != NSNotFound);
         if (zh) {
-            erhai_format_uptime_zh(details.uptimeSeconds, upBuf, sizeof(upBuf));
+            piano_format_uptime_zh(details.uptimeSeconds, upBuf, sizeof(upBuf));
         } else {
-            erhai_format_uptime_en(details.uptimeSeconds, upBuf, sizeof(upBuf));
+            piano_format_uptime_en(details.uptimeSeconds, upBuf, sizeof(upBuf));
         }
         const char *rel = details.kernelRelease[0] != '\0' ? details.kernelRelease : "?";
         NSString *upStr = [NSString stringWithUTF8String:upBuf] ?: @"--";
@@ -2036,8 +2036,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     }
 }
 
-- (void)refreshPowerCardWithPower:(ErhaiPowerSample)power
-                          details:(ErhaiMenuDetails)details
+- (void)refreshPowerCardWithPower:(PianoPowerSample)power
+                          details:(PianoMenuDetails)details
                      thermalState:(NSProcessInfoThermalState)thermalState {
     _thermalDot.dotColor = thermalDotColor(thermalState);
     NSString *thStateText = localizedThermalLabel(thermalState);
@@ -2143,14 +2143,14 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         _powerBadgePill.symbolName = nil;
         _powerBadgePill.text = [NSString stringWithFormat:LPop(@"panel.power.drawBadge"), wStr];
     }
-    _powerBadgePill.pillStyle = isFastCharge ? ErhaiPillStyleAccentSubtle : ErhaiPillStyleNeutral;
+    _powerBadgePill.pillStyle = isFastCharge ? PianoPillStyleAccentSubtle : PianoPillStyleNeutral;
     CGFloat badgeW = MIN(168.0, [_powerBadgePill fittedWidth]);
     _powerBadgePill.frame = NSMakeRect(rightEdge - badgeW, 10.0, badgeW, 18.0);
     [_powerBadgePill setNeedsDisplay:YES];
     _powerStateLabel.frame = NSMakeRect(34.0, 10.0, MAX(108.0, NSMinX(_powerBadgePill.frame) - 38.0), 18.0);
 
     _powerBarView.barColor = gaugeColor;
-    _powerBarView.primaryFraction = erhai_clamp_percent((double)power.percent) / 100.0;
+    _powerBarView.primaryFraction = piano_clamp_percent((double)power.percent) / 100.0;
     _powerBarView.secondaryFraction = 0.0;
     [_powerBarView setNeedsDisplay:YES];
 

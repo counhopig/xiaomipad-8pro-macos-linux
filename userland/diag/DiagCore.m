@@ -605,7 +605,7 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     NSDictionary *kp = copyServiceProps(kbd);
     if (kbd != IO_OBJECT_NULL) IOObjectRelease(kbd);
 
-    io_service_t pen = findService("ErhaiPenCharger");
+    io_service_t pen = findService("PianoPenCharger");
     NSDictionary *pp = copyServiceProps(pen);
     if (pen != IO_OBJECT_NULL) IOObjectRelease(pen);
 
@@ -692,7 +692,7 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     const unsigned depth = trackpadDepth(kbd, 0);
     if (kbd != IO_OBJECT_NULL) IOObjectRelease(kbd);
 
-    io_service_t btn = findService("ErhaiButtons");
+    io_service_t btn = findService("PianoButtons");
     NSDictionary *bp = copyServiceProps(btn);
     if (btn != IO_OBJECT_NULL) IOObjectRelease(btn);
 
@@ -757,12 +757,12 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     [det appendString:@"\n[Physical Buttons]\n"];
     if (bp.count > 0) {
         int64_t raw = 0;
-        propInt64(bp, @"erhai-buttons-stage", &raw);
+        propInt64(bp, @"piano-buttons-stage", &raw);
         int32_t stage = diagInputStage(raw);
         buttons = diagButtonState(stage);
         buttonText = buttons == DiagInputReady ? @"实体按键驱动就绪" :
                      buttons == DiagInputFailed ? @"实体按键初始化失败" : @"实体按键输入尚未确认";
-        appendKV(det, @"Level", propStr(bp, @"erhai-buttons"));
+        appendKV(det, @"Level", propStr(bp, @"piano-buttons"));
         appendKV(det, @"Stage", @(stage).stringValue);
     }
     appendKV(det, @"Status", buttonText);
@@ -803,7 +803,7 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     NSDictionary *dp = copyServiceProps(dpu);
     if (dpu != IO_OBJECT_NULL) IOObjectRelease(dpu);
 
-    io_service_t bl = findService("ErhaiBacklight");
+    io_service_t bl = findService("PianoBacklight");
     NSDictionary *blp = copyServiceProps(bl);
     if (bl != IO_OBJECT_NULL) IOObjectRelease(bl);
 
@@ -821,11 +821,11 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     int64_t c0 = -1, c1 = -1, errs = 0;
     [det appendString:@"\n[Dual KTZ8866]\n"];
     if (blp.count > 0) {
-        propInt64(blp, @"erhai-primary-code", &c0);
-        propInt64(blp, @"erhai-secondary-code", &c1);
-        propInt64(blp, @"erhai-backlight-errors", &errs);
-        appendKV(det, @"Primary Code", [NSString stringWithFormat:@"%lld (sinks %@)", c0, propStr(blp, @"erhai-primary-sinks") ?: @"-"]);
-        appendKV(det, @"Secondary Code", [NSString stringWithFormat:@"%lld (sinks %@)", c1, propStr(blp, @"erhai-secondary-sinks") ?: @"-"]);
+        propInt64(blp, @"piano-primary-code", &c0);
+        propInt64(blp, @"piano-secondary-code", &c1);
+        propInt64(blp, @"piano-backlight-errors", &errs);
+        appendKV(det, @"Primary Code", [NSString stringWithFormat:@"%lld (sinks %@)", c0, propStr(blp, @"piano-primary-sinks") ?: @"-"]);
+        appendKV(det, @"Secondary Code", [NSString stringWithFormat:@"%lld (sinks %@)", c1, propStr(blp, @"piano-secondary-sinks") ?: @"-"]);
         appendKV(det, @"I2C Errors", [NSString stringWithFormat:@"%lld", errs]);
     } else {
         [det appendString:@"  背光驱动未发现\n"];
@@ -965,8 +965,8 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
         free(devs);
     }
 
-    io_service_t adsp = findService("ErhaiAdsp");
-    io_service_t aud = findService("ErhaiAudio");
+    io_service_t adsp = findService("PianoAdsp");
+    io_service_t aud = findService("PianoAudio");
     NSDictionary *ap = copyServiceProps(aud);
     if (adsp != IO_OBJECT_NULL) IOObjectRelease(adsp);
     if (aud != IO_OBJECT_NULL) IOObjectRelease(aud);
@@ -1088,7 +1088,7 @@ static BOOL hasIPv4(NSString *ifName) {
     NSDictionary *bp = copyServiceProps(bat);
     if (bat != IO_OBJECT_NULL) IOObjectRelease(bat);
 
-    io_service_t power = findService("ErhaiPower");
+    io_service_t power = findService("PianoPower");
     NSDictionary *gauges = copyServiceProps(power);
     if (power != IO_OBJECT_NULL) IOObjectRelease(power);
 
@@ -1096,7 +1096,7 @@ static BOOL hasIPv4(NSString *ifName) {
     NSDictionary *tp = copyServiceProps(th);
     if (th != IO_OBJECT_NULL) IOObjectRelease(th);
 
-    io_service_t pump = findService("ErhaiPump");
+    io_service_t pump = findService("PianoPump");
     NSDictionary *pp = copyServiceProps(pump);
     if (pump != IO_OBJECT_NULL) IOObjectRelease(pump);
 
@@ -1111,7 +1111,7 @@ static BOOL hasIPv4(NSString *ifName) {
     NSMutableString *det = [NSMutableString string];
 
     CFTypeRef telemetry = (__bridge CFTypeRef)bp[@"PowerTelemetryData"];
-    ErhaiPowerSample power = status_read_power(telemetry);
+    PianoPowerSample power = status_read_power(telemetry);
     StatusPowerTelemetry t = power.telemetry;
     StatusPowerDisplay display = status_power_display(power.online, t);
     NSMutableDictionary *metrics = [NSMutableDictionary dictionary];

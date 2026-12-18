@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Board routing: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2,
-// sm8750-erhai.dts, lpass-{va,tx,rx}-macro.c and the WCD9390 TX SoundWire DAI.
+// sm8750-piano.dts, lpass-{va,tx,rx}-macro.c and the WCD9390 TX SoundWire DAI.
 #include <IOKit/IOService.h>
 #include "CaptureHardware.h"
 #include "Wcd9390.h"
-#include "ErhaiMicBoard.h"
+#include "PianoMicBoard.h"
 #include "SpmiObserver.h"
 
-extern "C" int erhai_adsp_vrm_enable(const char *resource, uint32_t millivolts);
+extern "C" int piano_adsp_vrm_enable(const char *resource, uint32_t millivolts);
 
-namespace erhai {
+namespace piano {
 namespace {
 SoundWire txBus,rxBus;
 Mmio lpi,resetPin,txMacro,rxMacro,vaMacro;
@@ -179,7 +179,7 @@ int captureHardwareOn(void *owner) {
         unsigned votes = 0;
         int rc = 0;
         for (unsigned i = 0; !rc && i < sizeof(micboard::supply_names) / sizeof(*micboard::supply_names); ++i) {
-            rc = erhai_adsp_vrm_enable(micboard::supply_names[i], micboard::supply_mv[i]);
+            rc = piano_adsp_vrm_enable(micboard::supply_names[i], micboard::supply_mv[i]);
             if (!rc) votes |= 1u << i;
         }
         s->setProperty("CaptureSupplyVotes", votes, 32);

@@ -115,7 +115,7 @@ void Sm8750AirLinkInterface::configureIfnet()
 
 IOReturn Sm8750AirLinkInterface::failActivate(uint32_t stage, IOReturn status)
 {
-  erhai_log::logf("Sm8750AirLinkInterface: ", "activate failed at stage %u (0x%x)", stage, unsigned(status));
+  piano_log::logf("Sm8750AirLinkInterface: ", "activate failed at stage %u (0x%x)", stage, unsigned(status));
   setProperty("Sm8750AirLinkStage", stage, 32);
   retire();
   return status;
@@ -132,7 +132,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   ether_addr mutableMac = mac_;
   if (!IO80211VirtualInterface::init(reinterpret_cast<IO80211Controller *>(controller),
                                      &mutableMac, sm8750_airlink::kAwdlRole, kAwdlPrefix)) {
-    erhai_log::logf("Sm8750AirLinkInterface: ", "activate failed at stage 1 (super::init)");
+    piano_log::logf("Sm8750AirLinkInterface: ", "activate failed at stage 1 (super::init)");
     return kIOReturnError;
   }
 
@@ -219,7 +219,7 @@ IOReturn Sm8750AirLinkInterface::activate(IOService *controller, IOWorkLoop *loo
   bsdPollTimer_->setTimeoutMS(kBsdPollFastMs);
   registerService();
   publishDiagnostics();
-  erhai_log::logf("Sm8750AirLinkInterface: ", "awdl0 activated (radio=%u)", unsigned(radioAttached_));
+  piano_log::logf("Sm8750AirLinkInterface: ", "awdl0 activated (radio=%u)", unsigned(radioAttached_));
   return kIOReturnSuccess;
 }
 

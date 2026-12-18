@@ -11,10 +11,10 @@ import sys
 
 def build(work):
     source = Path(__file__).resolve().parent
-    obj = work / 'erhai-osk.o'
-    ent = work / 'erhai-osk.entitlements.plist'
+    obj = work / 'piano-osk.o'
+    ent = work / 'piano-osk.entitlements.plist'
     root = work / 'install'
-    target = root / 'usr/local/libexec/erhai-osk'
+    target = root / 'usr/local/libexec/piano-osk'
     target.parent.mkdir(parents=True, exist_ok=True)
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
     ent.write_bytes(plistlib.dumps({
@@ -22,15 +22,15 @@ def build(work):
     }))
     subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
                     '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
-                    '-I', source, '-c', source / 'erhai-osk.m', '-o', obj], check=True)
+                    '-I', source, '-c', source / 'piano-osk.m', '-o', obj], check=True)
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
                     '-syslibroot', sdk, '-o', target, obj,
                     '-framework', 'Foundation', '-framework', 'CoreFoundation',
                     '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
     subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
-                    'org.erhai.osk', '--entitlements-xml-file', ent, target], check=True)
+                    'org.piano.osk', '--entitlements-xml-file', ent, target], check=True)
     target.chmod(0o755)
-    launch = root / 'Library/LaunchAgents/org.erhai.osk.plist'
+    launch = root / 'Library/LaunchAgents/org.piano.osk.plist'
     launch.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source / launch.name, launch)
     launch.chmod(0o644)

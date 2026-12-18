@@ -89,7 +89,7 @@ struct PalmFilter {
 ```
 
 ```cpp
-// oneplus-pogo-keyboard.c (erhai-v1.0.2), pogo_kb_report_touchpad(): for an active contact, bit 0
+// oneplus-pogo-keyboard.c (piano-v1.0.2), pogo_kb_report_touchpad(): for an active contact, bit 0
 // of the slot flags is set for a confident finger and cleared when the touchpad IC
 // classifies the contact as a palm (reported there as MT_TOOL_PALM).
 const bool palm = s.down() && !(s.flags & 1);

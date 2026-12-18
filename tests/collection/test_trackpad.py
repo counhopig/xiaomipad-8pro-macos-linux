@@ -22,7 +22,7 @@ class TrackpadBinding(unittest.TestCase):
         }
         self.rules = {collection['MT_RULE']: self.stock}
         self.bundles = [{'CFBundleIdentifier': collection['TOPCASE'], 'IOKitPersonalities': self.rules}]
-        spec = json.loads((REPO / 'drivers/board/piano/keyboard/ErhaiKeyboard.json').read_text())
+        spec = json.loads((REPO / 'drivers/board/piano/keyboard/PianoKeyboard.json').read_text())
         self.bundles.append({'CFBundleIdentifier': spec['bundle'], 'IOKitPersonalities': spec['personalities']})
         self.original = deepcopy(self.stock)
         collection['add_cover_trackpad'](self.bundles)

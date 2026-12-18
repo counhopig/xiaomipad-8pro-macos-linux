@@ -11,7 +11,7 @@
 #include <map>
 #include <string>
 #include <vector>
-using namespace erhaicamera;
+using namespace pianocamera;
 // SmartSens simulator wiring from tests/smartsens.toml. Xiaomi camera wiring is checked separately.
 constexpr BoardSensor rear{0x36,1,24000000,4,600000000,4,115,116,0,0x88c};
 constexpr BoardSensor front{0x10,4,24000000,5,368000000,4,4,5,7,0};
@@ -94,7 +94,7 @@ void ispTests() {
             auto *g=raw+y*stride+x/4*5;
             g[x%4]=value>>2; g[4]=uint8_t((g[4]&~(3u<<(2*(x%4))))|((value&3)<<(2*(x%4))));
         }
-        assert(!erhaiPreview(raw,w,h,stride,phase,64,1,work,rgb,bgra,&st));
+        assert(!pianoPreview(raw,w,h,stride,phase,64,1,work,rgb,bgra,&st));
         assert(st.width==4 && st.height==2);
         for (unsigned i=0;i<8;++i) {
             assert(bgra[4*i+3]==255 && bgra[4*i]>0);
@@ -117,10 +117,10 @@ static void colourTests() {
         auto *g=raw+y*stride+x/4*5;
         g[x%4]=value>>2; g[4]=uint8_t((g[4]&~(3u<<(2*(x%4))))|((value&3)<<(2*(x%4))));
     }
-    assert(!erhaiPreview(raw,w,h,stride,sm8750camera::kSensorBayer,64,1,work,rgb,bgra,&st));
+    assert(!pianoPreview(raw,w,h,stride,sm8750camera::kSensorBayer,64,1,work,rgb,bgra,&st));
     assert(rgb[0]>rgb[2]+40 && rgb[7*3+2]>rgb[7*3]+40);           // left red, right blue (before the rotation)
     assert(bgra[2]<bgra[0] && bgra[7*4+2]>bgra[7*4]);             // rotated 180 degrees into BGRA: blue first, red last
-    assert(!erhaiPreview(raw,w,h,stride,kSm8750CameraRGGB,64,1,work,rgb,bgra,&st));
+    assert(!pianoPreview(raw,w,h,stride,kSm8750CameraRGGB,64,1,work,rgb,bgra,&st));
     assert(rgb[0]<rgb[2] && rgb[7*3+2]<rgb[7*3]);                 // the old report swaps them
 }
 static void srgbTableTests() {

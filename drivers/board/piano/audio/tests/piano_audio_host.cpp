@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include "ErhaiAudioBoard.h"
+#include "PianoAudioBoard.h"
 #include "Sm8750AudioReach.h"
 #include "Sm8750Gpr.h"
 #include "AudioSequence.h"
@@ -59,27 +59,27 @@ unsigned walkBlocks(const uint8_t *pkt, uint32_t n, uint32_t *iid, uint32_t *pid
 }
 
 void testBoardAndAudioReach() {
-    CHECK(ERHAI_AUDIO_BACKEND_FS19XX == 1u);
-    CHECK(ERHAI_AUDIO_CAPTURE_VA_DMIC == 1u);
-    CHECK(ERHAI_AUDIO_TDM_SLOTS == 4u);
-    CHECK(ERHAI_AUDIO_SLOT_WIDTH == 32u);
-    CHECK(ERHAI_AUDIO_SAMPLE_RATE == 48000u);
+    CHECK(PIANO_AUDIO_BACKEND_FS19XX == 1u);
+    CHECK(PIANO_AUDIO_CAPTURE_VA_DMIC == 1u);
+    CHECK(PIANO_AUDIO_TDM_SLOTS == 4u);
+    CHECK(PIANO_AUDIO_SLOT_WIDTH == 32u);
+    CHECK(PIANO_AUDIO_SAMPLE_RATE == 48000u);
     CHECK(AR_TDM_BIT_CLOCK == 6144000u);
-    CHECK(ERHAI_AUDIO_TDM_SYNC_MODE == 1u);
-    CHECK(ERHAI_AUDIO_TDM_DATA_DELAY == 1u);
-    CHECK(ERHAI_AUDIO_TDM_EXTRA_CFG == 0u);
-    CHECK(ERHAI_AUDIO_USE_SPEAKER_MIX == 0u);
-    CHECK(ERHAI_AUDIO_MIC_LPAIF == 3u);
-    CHECK(ERHAI_AUDIO_MIC_CODEC_DMA == 1u);
-    CHECK(ERHAI_AUDIO_MIC_NEED_RX_MCLK == 0u);
-    CHECK(ERHAI_AUDIO_VA_MACRO == 0x07660000ULL);
-    CHECK(ERHAI_AUDIO_LPI_TLMM == 0x07760000ULL);
-    CHECK(erhai_i2c_pins[0] == 64u && erhai_i2c_pins[1] == 65u);
-    CHECK(erhai_tdm_pins[0] == 121u && erhai_tdm_pins[1] == 122u && erhai_tdm_pins[2] == 123u && erhai_tdm_pins[3] == 124u);
-    CHECK(erhai_amp_reset_gpios[0] == 129u && erhai_amp_reset_gpios[1] == 108u &&
-          erhai_amp_reset_gpios[2] == 128u && erhai_amp_reset_gpios[3] == 107u);
-    CHECK(erhai_amp_addresses[0] == 0x35u && erhai_amp_addresses[1] == 0x37u &&
-          erhai_amp_addresses[2] == 0x34u && erhai_amp_addresses[3] == 0x36u);
+    CHECK(PIANO_AUDIO_TDM_SYNC_MODE == 1u);
+    CHECK(PIANO_AUDIO_TDM_DATA_DELAY == 1u);
+    CHECK(PIANO_AUDIO_TDM_EXTRA_CFG == 0u);
+    CHECK(PIANO_AUDIO_USE_SPEAKER_MIX == 0u);
+    CHECK(PIANO_AUDIO_MIC_LPAIF == 3u);
+    CHECK(PIANO_AUDIO_MIC_CODEC_DMA == 1u);
+    CHECK(PIANO_AUDIO_MIC_NEED_RX_MCLK == 0u);
+    CHECK(PIANO_AUDIO_VA_MACRO == 0x07660000ULL);
+    CHECK(PIANO_AUDIO_LPI_TLMM == 0x07760000ULL);
+    CHECK(piano_i2c_pins[0] == 64u && piano_i2c_pins[1] == 65u);
+    CHECK(piano_tdm_pins[0] == 121u && piano_tdm_pins[1] == 122u && piano_tdm_pins[2] == 123u && piano_tdm_pins[3] == 124u);
+    CHECK(piano_amp_reset_gpios[0] == 129u && piano_amp_reset_gpios[1] == 108u &&
+          piano_amp_reset_gpios[2] == 128u && piano_amp_reset_gpios[3] == 107u);
+    CHECK(piano_amp_addresses[0] == 0x35u && piano_amp_addresses[1] == 0x37u &&
+          piano_amp_addresses[2] == 0x34u && piano_amp_addresses[3] == 0x36u);
 
     ArTdm tdm{};
     ar_sm8750_tdm(&tdm);
@@ -96,7 +96,7 @@ void testBoardAndAudioReach() {
     CHECK(le32(buf + off[0] + 12) == 0x0fu && le16(buf + off[0] + 16) == 4u &&
           le16(buf + off[0] + 20) == 1u && le16(buf + off[0] + 24) == 1u);
 
-    // Piano 4-channel speaker MFC has no erhai 4->8 CHMIXER block.
+    // Piano 4-channel speaker MFC has no piano 4->8 CHMIXER block.
     n = ar_config_speaker_mfc(buf, sizeof buf, AR_PORT_APM, 2, &slots4);
     CHECK(n > 0 && walkBlocks(buf, n, iid, pid, off, sz, 8) == 1u);
     CHECK(iid[0] == AR_IID_SPK_MFC && pid[0] == 0x08001024u);
@@ -391,7 +391,7 @@ void mockPinWrite(void *ctx, unsigned pin, unsigned off, uint32_t v) {
 
 void testVaCapture() {
     AudioVaPin pins[AUDIO_VA_PINS]{};
-    const unsigned count = audio_va_pins(ERHAI_AUDIO_MIC_ROUTE, pins);
+    const unsigned count = audio_va_pins(PIANO_AUDIO_MIC_ROUTE, pins);
     CHECK(count == 4u);
     CHECK(pins[0].gpio == 6u && pins[0].cfg == 0x244u && pins[0].drive == 1);
     CHECK(pins[1].gpio == 7u && pins[1].cfg == 0x044u && pins[1].drive == 0);
@@ -410,12 +410,12 @@ void testVaCapture() {
 
     CHECK(audio_va_pin_apply(&pinIo, pins, states, count) == 0u);
     AudioVaReadback rb{};
-    CHECK(audio_va_on(&vaIo, ERHAI_AUDIO_VA_GAIN, ERHAI_AUDIO_MIC_ROUTE, &rb) == 0);
+    CHECK(audio_va_on(&vaIo, PIANO_AUDIO_VA_GAIN, PIANO_AUDIO_MIC_ROUTE, &rb) == 0);
     CHECK((rb.mclk & 1u) == 1u && (rb.mux[0] & 0xf0u) == 0x10u && (rb.mux[1] & 0xf0u) == 0x30u);
     CHECK(hw.vaRegs[VA_TX_VOL(0) / 4] == uint32_t(uint8_t(124 - 84)));
     CHECK(hw.vaRegs[VA_TX_VOL(1) / 4] == uint32_t(uint8_t(124 - 84)));
 
-    CHECK(audio_va_off(&vaIo, ERHAI_AUDIO_MIC_ROUTE, &rb) == 0);
+    CHECK(audio_va_off(&vaIo, PIANO_AUDIO_MIC_ROUTE, &rb) == 0);
     CHECK((hw.vaRegs[VA_MCLK_CONTROL / 4] & 1u) == 0u);
     CHECK(audio_va_pin_restore(&pinIo, states, count) == 0u);
     for (unsigned i = 0; i < 4; ++i) CHECK(hw.pinRegs[i][0] == 0x100u + i);

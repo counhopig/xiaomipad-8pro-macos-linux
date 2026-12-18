@@ -444,7 +444,7 @@ class Flipper {
   // ------------------------------------------------------------------------------------------------- program and latch
   // Vertical downscaling raises the per-pipe clock floor by src_h / dst_h (Linux dpu_plane.c _dpu_plane_calc_clk and
   // dpu_core_perf.c dpu_core_perf_adjusted_mode_clk, clk_inefficiency_factor = 105 in catalog/dpu_12_0_sm8750.h).
-  // On Erhai (dst_w = 848 per pipe, vtotal = 2658, 120 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 360.64 MHz raw /
+  // On Piano (dst_w = 848 per pipe, vtotal = 2658, 120 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 360.64 MHz raw /
   // 378.67 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
   // div 3, MMCX NOM_L1), leaving 34.1% headroom with no runtime clock vote change required.
   void programBase(const Target &t)

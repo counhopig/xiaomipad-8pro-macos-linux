@@ -31,7 +31,7 @@ def main():
     template = GFX / 'template/NativeAdrenoMetal.bundle/Contents'
     (template / 'MacOS').mkdir(parents=True, exist_ok=True)
     # Matches the bundle metadata of the pinned macOS-DroidVM build-metal-plugin.sh.
-    info = dict(CFBundleIdentifier='org.erhai.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal',
+    info = dict(CFBundleIdentifier='org.piano.NativeAdrenoMetal', CFBundleExecutable='NativeAdrenoMetal',
                 CFBundlePackageType='BNDL', CFBundleVersion='1', CFBundleShortVersionString='1',
                 NSPrincipalClass='NativeAdrenoMetalDevice', CFBundleSupportedPlatforms=['MacOSX'],
                 LSMinimumSystemVersion='14.0')
@@ -54,7 +54,7 @@ def main():
     run('/usr/bin/ccache', CC, *flags, '-fobjc-arc', '-c', USERLAND / 'metal-probe/registry.m', '-o', GFX / 'registry.o')
     link(GFX / 'adreno-firmware', [GFX / 'firmware.o', '-framework', 'CoreFoundation', '-framework', 'IOKit', '-lSystem'],
          ['-e', '_main'])
-    link(GFX / 'erhai-metal-probe', [GFX / 'probe.o', GFX / 'registry.o', '-lz', '-framework', 'Foundation',
+    link(GFX / 'piano-metal-probe', [GFX / 'probe.o', GFX / 'registry.o', '-lz', '-framework', 'Foundation',
          '-framework', 'Metal', '-framework', 'IOKit', '-framework', 'IOSurface', '-framework', 'Security',
          '-framework', 'CoreFoundation', '-lobjc', '-lSystem'], ['-e', '_main'])
 

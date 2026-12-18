@@ -22,11 +22,11 @@ def build(work):
     sdk, cc, ld, signer = (os.environ[k] for k in ('SDK', 'CC', 'LD', 'SIGNER'))
     app_name = 'PianoStatus'
     branding = [
-        '-DERHAI_DEVICE_NAME="Xiaomi Pad 8 Pro"',
-        '-DERHAI_PROJECT_NAME="xiaomipad-8pro-macos-linux"',
-        '-DERHAI_PROJECT_REPO="counhopig/xiaomipad-8pro-macos-linux"',
-        '-DERHAI_AUTHOR_PILL="@counhopig"',
-        '-DERHAI_BRANCH="main"',
+        '-DPIANO_DEVICE_NAME="Xiaomi Pad 8 Pro"',
+        '-DPIANO_PROJECT_NAME="xiaomipad-8pro-macos-linux"',
+        '-DPIANO_PROJECT_REPO="counhopig/xiaomipad-8pro-macos-linux"',
+        '-DPIANO_AUTHOR_PILL="@counhopig"',
+        '-DPIANO_BRANCH="main"',
     ]
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', sdk,
              '-Wall', '-Wextra', '-Werror', '-O2', '-fobjc-arc', '-fblocks',
@@ -45,7 +45,7 @@ def build(work):
     binary = macos / app_name
 
     info = {
-        'CFBundleIdentifier': 'org.erhai.status',
+        'CFBundleIdentifier': 'org.piano.status',
         'CFBundleExecutable': app_name,
         'CFBundleName': app_name,
         'CFBundleDisplayName': 'Xiaomi Pad Status',
@@ -81,12 +81,12 @@ def build(work):
         '-lobjc', '-lSystem',
     ], check=True)
     subprocess.run([
-        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.erhai.status',
+        signer, 'sign', '--config-file', '/dev/null', '--binary-identifier', 'org.piano.status',
         str(binary),
     ], check=True)
     binary.chmod(0o755)
 
-    launch = root / 'Library/LaunchAgents/org.erhai.status.plist'
+    launch = root / 'Library/LaunchAgents/org.piano.status.plist'
     launch.parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(source / launch.name, launch)
     launch.chmod(0o644)

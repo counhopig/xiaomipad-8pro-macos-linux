@@ -12,11 +12,11 @@ test_decide(void)
 	/* Unarmed guard takes no action. */
 	assert(sm8750_orderly_decide(false, false, true, 1000ULL, false, 2) == SM8750_ORDERLY_NONE);
 
-	/* RB_PANIC and erhai-reset-to=bootloader preserve current reason. */
+	/* RB_PANIC and piano-reset-to=bootloader preserve current reason. */
 	assert(sm8750_orderly_decide(true, false, true, 1000ULL, true, 2) == SM8750_ORDERLY_PANIC);
 	assert(sm8750_orderly_decide(true, true, true, 1000ULL, false, 2) == SM8750_ORDERLY_KEEP);
 
-	/* One-time selector (erhai-reset-to=normal) already set reason 0. */
+	/* One-time selector (piano-reset-to=normal) already set reason 0. */
 	assert(sm8750_orderly_decide(true, false, true, 1000ULL, false, 0) == SM8750_ORDERLY_ALREADY_NORMAL);
 
 	/* Milestone exec required when need_exec is true. */

@@ -507,7 +507,7 @@ class Stream {
     }
     rear_ = which == Sensor::rear;
     f_ = &kSensors[rear_ ? 0 : 1];
-    const auto mode = erhaicamera::mode(rear_ ? erhaicamera::Sensor::rear : erhaicamera::Sensor::front, !opt.full);
+    const auto mode = pianocamera::mode(rear_ ? pianocamera::Sensor::rear : pianocamera::Sensor::front, !opt.full);
     r_.width = mode.width;
     r_.height = mode.height;
     if (opt.pattern) {

@@ -4,13 +4,13 @@
 #include <map>
 #include <stdio.h>
 #include <string>
-#include "ErhaiPumpBoard.h"
+#include "PianoPumpBoard.h"
 #include "Sc8541Probe.h"
 
 namespace {
 
-using namespace erhaipump;
-using namespace erhaipump::sc8541;
+using namespace pianopump;
+using namespace pianopump::sc8541;
 
 struct FakeSc8541 {
     uint8_t regs[0x40] = {};

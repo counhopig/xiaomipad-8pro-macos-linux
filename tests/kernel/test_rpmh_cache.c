@@ -1082,7 +1082,7 @@ wake_word(const struct sm8750_rpmh_flush_plan *plan, uint32_t addr)
 }
 
 /*
- * The SoCCP's path vote from this board's cmd-db aux data (the AOP's cmd-db as Linux's debugfs dumps it on erhai:
+ * The SoCCP's path vote from this board's cmd-db aux data (the AOP's cmd-db as Linux's debugfs dumps it on piano:
  * MC0 unit 4800000 width 16, SH0/SH1 4800000/64, SN0/SN2/SN3 530000/16, ACV 1/0) and the gate on it and on the boot
  * chain's words, with DRV-2's boot words as the tablet leaves them (SH1 0x20000001, SN2 0x20004001, MM0 0x22e6109f, ACV 0).
  */

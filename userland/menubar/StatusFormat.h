@@ -1,8 +1,8 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Pure-C11 formatting, rate calculation, interval clamping, routing message
  * buffer iteration, interface filtering, and sparkline ring-buffer helpers. */
-#ifndef ERHAI_MENUBAR_STATUS_FORMAT_H
-#define ERHAI_MENUBAR_STATUS_FORMAT_H
+#ifndef PIANO_MENUBAR_STATUS_FORMAT_H
+#define PIANO_MENUBAR_STATUS_FORMAT_H
 
 #include <math.h>
 #include <stdbool.h>
@@ -49,17 +49,17 @@ static inline StatusPowerDisplay status_power_display(bool online, StatusPowerTe
     return d;
 }
 
-enum { kErhaiSparklineCap = 28 };
+enum { kPianoSparklineCap = 28 };
 
 typedef struct {
     double width;
     double scale;
     bool committed;
-} ErhaiBarLayerState;
+} PianoBarLayerState;
 
 /* Returns true when a menu bar refresh must re-rasterize the offscreen CGImage
  * (initial commit, metric/appearance change, or backing scale change). */
-static inline bool erhai_bar_should_render(const ErhaiBarLayerState *state,
+static inline bool piano_bar_should_render(const PianoBarLayerState *state,
                                            bool sig_equal,
                                            bool appearance_equal,
                                            double scale) {
@@ -70,7 +70,7 @@ static inline bool erhai_bar_should_render(const ErhaiBarLayerState *state,
 /* Commits the rendered width and scale into *state and reports whether
  * statusItem.length must change. Steady-state same-width ticks return false so
  * callers only swap CALayer.contents without triggering an AppKit redraw. */
-static inline bool erhai_bar_commit_needs_resize(ErhaiBarLayerState *state,
+static inline bool piano_bar_commit_needs_resize(PianoBarLayerState *state,
                                                  double new_width_pt,
                                                  double scale) {
     if (!state || !isfinite(new_width_pt) || new_width_pt <= 0.0 ||
@@ -89,13 +89,13 @@ typedef struct {
     uint8_t version;
     uint8_t type;
     const uint8_t *payload;
-} ErhaiRtMsgView;
+} PianoRtMsgView;
 
 /* Steps across heterogeneous NET_RT_IFLIST2 records using only the 4-byte
  * { msglen, version, type } header common to RTM_IFINFO2, RTM_NEWADDR, and
  * RTM_NEWMADDR2, so short address records (< sizeof(struct if_msghdr)) never
  * abort iteration before reaching physical en* interfaces. */
-static inline bool erhai_rtmsg_next(const uint8_t *buf, size_t len, size_t *offset, ErhaiRtMsgView *out) {
+static inline bool piano_rtmsg_next(const uint8_t *buf, size_t len, size_t *offset, PianoRtMsgView *out) {
     if (!buf || !offset || !out || *offset + 4u > len) {
         return false;
     }
@@ -112,7 +112,7 @@ static inline bool erhai_rtmsg_next(const uint8_t *buf, size_t len, size_t *offs
     return true;
 }
 
-static inline bool erhai_extract_rt_ifname(const uint8_t *msg, size_t msglen,
+static inline bool piano_extract_rt_ifname(const uint8_t *msg, size_t msglen,
                                            size_t hdr_size, size_t sdl_family_off,
                                            size_t sdl_nlen_off, size_t sdl_data_off,
                                            uint8_t af_link_val,
@@ -138,7 +138,7 @@ static inline bool erhai_extract_rt_ifname(const uint8_t *msg, size_t msglen,
     return true;
 }
 
-static inline uint64_t erhai_compute_net_rate(uint64_t prev_bytes, uint64_t cur_bytes, double dt_sec) {
+static inline uint64_t piano_compute_net_rate(uint64_t prev_bytes, uint64_t cur_bytes, double dt_sec) {
     if (!isfinite(dt_sec) || dt_sec <= 0.05 || cur_bytes <= prev_bytes) {
         return 0;
     }
@@ -155,7 +155,7 @@ static inline uint64_t erhai_compute_net_rate(uint64_t prev_bytes, uint64_t cur_
     return (uint64_t)(rate + 0.5);
 }
 
-static inline const char *erhai_format_net_rate(uint64_t bytes_per_sec, char *buf, size_t cap) {
+static inline const char *piano_format_net_rate(uint64_t bytes_per_sec, char *buf, size_t cap) {
     if (!buf || cap == 0) {
         return "";
     }
@@ -212,7 +212,7 @@ static inline const char *erhai_format_net_rate(uint64_t bytes_per_sec, char *bu
     return buf;
 }
 
-static inline double erhai_clamp_refresh_interval(double sec) {
+static inline double piano_clamp_refresh_interval(double sec) {
     if (isnan(sec) || sec <= 0.0) {
         return 2.0;
     }
@@ -232,7 +232,7 @@ static inline double erhai_clamp_refresh_interval(double sec) {
     return best;
 }
 
-static inline double erhai_clamp_percent(double pct) {
+static inline double piano_clamp_percent(double pct) {
     if (isnan(pct) || pct <= 0.0) {
         return 0.0;
     }
@@ -242,7 +242,7 @@ static inline double erhai_clamp_percent(double pct) {
     return pct;
 }
 
-static inline void erhai_sparkline_push(double *buf, unsigned cap, unsigned *count, double value) {
+static inline void piano_sparkline_push(double *buf, unsigned cap, unsigned *count, double value) {
     if (!buf || cap == 0u || !count) {
         return;
     }
@@ -261,7 +261,7 @@ static inline void erhai_sparkline_push(double *buf, unsigned cap, unsigned *cou
     }
 }
 
-static inline double erhai_sparkline_peak(const double *buf, unsigned count, double floor_val) {
+static inline double piano_sparkline_peak(const double *buf, unsigned count, double floor_val) {
     double peak = (isfinite(floor_val) && floor_val > 0.0) ? floor_val : 1.0;
     if (!buf) {
         return peak;
@@ -274,7 +274,7 @@ static inline double erhai_sparkline_peak(const double *buf, unsigned count, dou
     return peak;
 }
 
-static inline bool erhai_is_counted_net_interface(const char *name) {
+static inline bool piano_is_counted_net_interface(const char *name) {
     if (!name || name[0] == '\0') {
         return false;
     }
@@ -291,7 +291,7 @@ static inline bool erhai_is_counted_net_interface(const char *name) {
     return true;
 }
 
-static inline const char *erhai_format_uptime_en(uint64_t seconds, char *buf, size_t cap) {
+static inline const char *piano_format_uptime_en(uint64_t seconds, char *buf, size_t cap) {
     if (!buf || cap == 0) return "";
     uint64_t mins = seconds / 60ULL;
     uint64_t hours = mins / 60ULL;
@@ -306,7 +306,7 @@ static inline const char *erhai_format_uptime_en(uint64_t seconds, char *buf, si
     return buf;
 }
 
-static inline const char *erhai_format_uptime_zh(uint64_t seconds, char *buf, size_t cap) {
+static inline const char *piano_format_uptime_zh(uint64_t seconds, char *buf, size_t cap) {
     if (!buf || cap == 0) return "";
     uint64_t mins = seconds / 60ULL;
     uint64_t hours = mins / 60ULL;
@@ -321,4 +321,4 @@ static inline const char *erhai_format_uptime_zh(uint64_t seconds, char *buf, si
     return buf;
 }
 
-#endif /* ERHAI_MENUBAR_STATUS_FORMAT_H */
+#endif /* PIANO_MENUBAR_STATUS_FORMAT_H */

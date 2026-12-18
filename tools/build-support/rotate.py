@@ -14,7 +14,7 @@ import tomllib
 
 PROJECT = Path(__file__).resolve().parents[2]
 NAME = 'sm8750-rotated'
-JOB = 'org.erhai.sm8750-rotated.plist'
+JOB = 'org.piano.sm8750-rotated.plist'
 SENSORS = PROJECT / 'drivers/soc/sensors'
 AUTO = SENSORS / 'Sm8750Rotate'
 POLICY = SENSORS / 'Sm8750Sensors'
@@ -76,7 +76,7 @@ def _container_compile():
                     '-framework', 'Foundation', '-framework', 'CoreFoundation', '-framework', 'CoreGraphics',
                     '-framework', 'IOKit', '-lobjc', '-lSystem'], check=True)
     subprocess.run(['/build/graphics-tools/rcodesign', 'sign', '--config-file', '/dev/null',
-                    '--binary-identifier', 'org.erhai.sm8750-rotated', binary], check=True)
+                    '--binary-identifier', 'org.piano.sm8750-rotated', binary], check=True)
 
 
 def artifacts(output, inputs, build):
@@ -99,7 +99,7 @@ def artifacts(output, inputs, build):
     build['ensure_rcodesign'](output, inputs)
     shutil.rmtree(root, ignore_errors=True)
     subprocess.run([sys.executable, SENSORS / 'board-header.py', (PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'),
-                    work / 'ErhaiSensorsBoard.h'], check=True)
+                    work / 'PianoSensorsBoard.h'], check=True)
     build['graphics_compile'](output, inputs, 'rotate.py', build['container_image'](inputs, output))
     temp = work / 'install.tar.tmp'
     with tarfile.open(temp, 'w') as tar:
@@ -124,7 +124,7 @@ def trust(output, base_trustcache):
     digest = tc['cdhash'](binary)
     if not digest or len(digest) != 20:
         raise ValueError('Missing rotation agent CDHash')
-    return tc['trust_bundle']([digest], base_trustcache, namespace='org.erhai.rotate')
+    return tc['trust_bundle']([digest], base_trustcache, namespace='org.piano.rotate')
 
 
 if __name__ == '__main__':

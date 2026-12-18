@@ -13,7 +13,7 @@ import tarfile
 
 REPO = Path(__file__).resolve().parents[2]
 ROM = REPO / 'firmware/vendor/piano/sensors'
-GENERATOR = REPO / 'drivers/soc/sensors/make-erhai-sensor-pack.py'
+GENERATOR = REPO / 'drivers/soc/sensors/make-piano-sensor-pack.py'
 PACK = 'EFI/UniXNU/piano-sensors.pack'
 
 HW_PLATFORM = {0: 'Unknown', 1: 'Surf', 2: 'FFA', 3: 'Fluid', 4: 'SVLTE_FFA', 5: 'SLVTE_SURF',

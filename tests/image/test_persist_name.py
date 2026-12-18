@@ -8,7 +8,7 @@ import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[2]
-SCRIPT = REPO / 'image/erhai-persist.sh'
+SCRIPT = REPO / 'image/piano-persist.sh'
 STUB_MAC = '02aabbccdd00'
 STUB_SUFFIX = STUB_MAC[8:12].upper()
 
@@ -60,8 +60,8 @@ def rewrite_script(stub, root):
         ('/usr/sbin/nvram', f'{stub}/nvram'),
         ('/usr/sbin/sysctl', f'{stub}/sysctl'),
         ('/bin/sleep', f'{stub}/sleep'),
-        ('/private/var/db/erhai-persist', f'{root}/db/erhai-persist'),
-        ('/private/var/db/erhai-clock', f'{root}/db/erhai-clock'),
+        ('/private/var/db/piano-persist', f'{root}/db/piano-persist'),
+        ('/private/var/db/piano-clock', f'{root}/db/piano-clock'),
     ]
     for path in HOST_TOOLS:
         if not Path(path).exists():
@@ -87,8 +87,8 @@ def run_case(name, marked=False, mode='normal'):
             (state / 'ComputerName').write_text(name, encoding='utf-8')
             (state / 'LocalHostName').write_text('before', encoding='utf-8')
         if marked:
-            (root / 'db/erhai-persist').mkdir(mode=0o700)
-            (root / 'db/erhai-persist/named').touch()
+            (root / 'db/piano-persist').mkdir(mode=0o700)
+            (root / 'db/piano-persist/named').touch()
         (tmp / 'persist.sh').write_text(rewrite_script(stub, root), encoding='utf-8')
         env = {
             'PATH': '/usr/bin:/bin:/usr/sbin:/sbin',
@@ -101,7 +101,7 @@ def run_case(name, marked=False, mode='normal'):
                               capture_output=True, text=True, timeout=30)
         calls = (state / 'calls').read_text(encoding='utf-8').splitlines() if (state / 'calls').exists() else []
         final = (state / 'ComputerName').read_text(encoding='utf-8') if (state / 'ComputerName').exists() else None
-        named = (root / 'db/erhai-persist/named').exists()
+        named = (root / 'db/piano-persist/named').exists()
         return proc.returncode, calls, final, named
 
 
@@ -115,9 +115,9 @@ class PersistComputerName(unittest.TestCase):
             ('model-mac', 'Mac', 'normal'),
             ('model-air', 'MacBook Air', 'normal'),
             ('conflict-suffix', 'Mac (2)', 'normal'),
-            ('setup-typographic-apostrophe', 'erhai\u2019s Mac', 'normal'),
-            ('setup-ascii-apostrophe', "erhai's MacBook Pro", 'normal'),
-            ('setup-conflict-suffix', "erhai's MacBook Pro (3)", 'normal'),
+            ('setup-typographic-apostrophe', 'piano\u2019s Mac', 'normal'),
+            ('setup-ascii-apostrophe', "piano's MacBook Pro", 'normal'),
+            ('setup-conflict-suffix', "piano's MacBook Pro (3)", 'normal'),
             ('localhost', 'localhost', 'normal'),
         ]
         want_name = f'Xiaomi Pad 8 Pro ({STUB_SUFFIX})'
@@ -171,7 +171,7 @@ class PersistNvram(unittest.TestCase):
     baseline = 'loader\tdefault\n'
 
     def run_daemon(self, root, dump, status, new_boot=False, missing_baseline=False):
-        db = root / 'db/erhai-persist'
+        db = root / 'db/piano-persist'
         db.mkdir(parents=True)
         (db / 'named').touch()
         (db / 'session').write_text('old-boot\n' if new_boot else 'this-boot\n')
@@ -185,8 +185,8 @@ class PersistNvram(unittest.TestCase):
             'nvram': 'if [ "$1" = -f ]; then touch restored; exit 0; fi\n'
                      f'cat dump\nexit {status}',
             # Observe the periodic save, then make the signal save start from a known file.
-            'sleep': 'cp db/erhai-persist/nvram.txt polled\n'
-                     'cp initial db/erhai-persist/nvram.txt\nkill -TERM "$PPID"',
+            'sleep': 'cp db/piano-persist/nvram.txt polled\n'
+                     'cp initial db/piano-persist/nvram.txt\nkill -TERM "$PPID"',
         }
         (root / 'initial').write_text(self.old)
         for name, body in stubs.items():
@@ -213,7 +213,7 @@ class PersistNvram(unittest.TestCase):
                 proc = self.run_daemon(root, dump, status)
                 self.assertEqual(proc.returncode, 0, proc.stderr)
                 self.assertEqual((root / 'polled').read_text(), expected)
-                saved = root / 'db/erhai-persist/nvram.txt'
+                saved = root / 'db/piano-persist/nvram.txt'
                 self.assertEqual(saved.read_text(), expected)
                 self.assertEqual(saved.samefile(root / 'original-snapshot'), expected == self.old)
 
@@ -223,14 +223,14 @@ class PersistNvram(unittest.TestCase):
             proc = self.run_daemon(root, 'setting\tchanged\n', 0, missing_baseline=True)
             self.assertIn('could not save NVRAM', proc.stdout)
             self.assertEqual((root / 'polled').read_text(), self.old)
-            self.assertTrue((root / 'db/erhai-persist/nvram.txt').samefile(root / 'original-snapshot'))
+            self.assertTrue((root / 'db/piano-persist/nvram.txt').samefile(root / 'original-snapshot'))
 
     def test_failed_boot_read_preserves_state_for_retry(self):
         for dump, status in (('setting\tpartial\n', 1), ('', 0)):
             with self.subTest(status=status), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 proc = self.run_daemon(root, dump, status, new_boot=True)
-                db = root / 'db/erhai-persist'
+                db = root / 'db/piano-persist'
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertEqual((db / 'nvram-boot.txt').read_text(), self.baseline)
                 self.assertEqual((db / 'nvram.txt').read_text(), self.old)

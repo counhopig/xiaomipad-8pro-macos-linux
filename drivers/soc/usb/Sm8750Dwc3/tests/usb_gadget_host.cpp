@@ -159,7 +159,7 @@ struct FakeHal {
   }
   void netRxDone() { ++netDone; }
   void netLink(bool up, uint32_t bps) { linkUp = up; linkBps = bps; ++linkEvents; }
-  // The USB-C port as ErhaiPower publishes it (nothing known by default, as without UCSI) and the glue's VBUS/session override.
+  // The USB-C port as PianoPower publishes it (nothing known by default, as without UCSI) and the glue's VBUS/session override.
   uint32_t detaches = 0;
   bool portEmpty = false, overrideOn = true, awake = true;
   unsigned overrideWrites = 0;

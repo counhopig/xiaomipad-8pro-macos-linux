@@ -6,8 +6,8 @@
 // the TCS reclaimed. A TCS that did not complete is left as it is and never used again. The caller holds the DRV-2 lock (Sm8750Gpu's
 // sm8750_rpmh_drv2_owner) around it, as every other user does.
 // package/Sm8750Bluetooth/BtRpmh.h of this repository (UPSTREAM has its sha256) with the namespace and the command type changed
-// (CameraPower.h's VrmCmd for Sm8750WcnRails.h's Sm8750WcnVrmCmd); the sequence is unchanged (Sm8750Wifi's vrmLocked and ErhaiKeyboard's
-// voteLocked are the same). The register layout is package/ErhaiKeyboard/CmdDb.h's (included, not copied). Level 3 split it in two:
+// (CameraPower.h's VrmCmd for Sm8750WcnRails.h's Sm8750WcnVrmCmd); the sequence is unchanged (Sm8750Wifi's vrmLocked and PianoKeyboard's
+// voteLocked are the same). The register layout is package/PianoKeyboard/CmdDb.h's (included, not copied). Level 3 split it in two:
 // rpmhSend takes each command with its full address (the shared multimedia votes: an ARC's and a BCM's in one TCS), vrmSend adds a
 // VRM resource's base to its registers and calls it; the register sequence is the same.
 #pragma once

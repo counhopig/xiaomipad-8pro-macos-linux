@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026, Leo Zhang. All rights reserved.
 // sm8750-rotated: automatic display rotation on native macOS for piano (docs/drivers/sensors.md section 5a). A launchd agent
-// (org.erhai.sm8750-rotated.plist: the login window's session and each user's, so it acts at the login window too) that
+// (org.piano.sm8750-rotated.plist: the login window's session and each user's, so it acts at the login window too) that
 //   reads    Sm8750Sensors' "sm8750-sensors-edge" (its level 4: "top", "left", "bottom", "right", "none"; a number 0..3 is taken
 //            too) whenever its "sm8750-sensors-seq" moves, polled every 250 ms only while that can matter (Sm8750Sensors at level 4,
 //            the cover not attached; every 5 s while the display sleeps): Sm8750Sensors sets its properties without a notification
@@ -23,10 +23,10 @@
 //   sm8750-rotate-settle=MS (600), -interval=MS (1000), -detach=MS (1500)   the policy's times (AutoRotate.h)
 //   sm8750-rotate-cover=N       2 (default) held at 0 while the cover is attached, 1 turned to 0 at attach only, 0 the cover ignored
 //   sm8750-rotate-test=1        the edge from the preference TestEdge instead of Sm8750Sensors (a test of everything but the sensor)
-// The user's rotation lock: `defaults write org.erhai.sm8750-rotated Locked -bool true`, then `notifyutil -p
-// org.erhai.sm8750-rotated.prefs` (or SIGHUP). Command line, for the USB root shell: --probe (what it sees; changes nothing),
+// The user's rotation lock: `defaults write org.piano.sm8750-rotated Locked -bool true`, then `notifyutil -p
+// org.piano.sm8750-rotated.prefs` (or SIGHUP). Command line, for the USB root shell: --probe (what it sees; changes nothing),
 // --set DEGREES [--touch] (one rotation, read back), --level N (instead of the boot argument), --stderr (the log on stderr too).
-// Log: os_log subsystem org.erhai.sm8750-rotated (`log show --last 5m --predicate 'subsystem == "org.erhai.sm8750-rotated"'`).
+// Log: os_log subsystem org.piano.sm8750-rotated (`log show --last 5m --predicate 'subsystem == "org.piano.sm8750-rotated"'`).
 // Build: tooling/k27/build-sm8750-rotated.sh (the host tests, then arm64, ad-hoc signed by the linker).
 #import <Foundation/Foundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -47,7 +47,7 @@
 #include <time.h>
 #include "AutoRotate.h"
 
-#define APP "org.erhai.sm8750-rotated"
+#define APP "org.piano.sm8750-rotated"
 #define PREFS_NOTIFICATION APP ".prefs"
 #define EDGE_PROPERTY "sm8750-sensors-edge"
 #define SEQ_PROPERTY "sm8750-sensors-seq"

@@ -94,7 +94,7 @@ struct A830RecoveryOps {
 };
 
 struct A830RecoveryConfig {
-    /* Linux erhai-v1.0.2 msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94, a8xx_gpu.c:1336:
+    /* Linux piano-v1.0.2 msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94, a8xx_gpu.c:1336:
      * DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms) halved to 250 ms with CP progress probing, 500 ms no-progress limit. */
     uint32_t watchdogPeriodMs=250;  /* progress check period while work is in flight */
     uint32_t watchdogLimitMs=500;   /* no progress for this long = hang */

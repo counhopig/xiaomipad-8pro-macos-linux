@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Piano (Xiaomi Pad 8 Pro, SM8750) FourSemi FS19xx quad amplifier and TDM pin backend
-// for ErhaiAudio, reusing the hardware-verified Fs19xx, AudioAmps and AudioSafety cores.
+// for PianoAudio, reusing the hardware-verified Fs19xx, AudioAmps and AudioSafety cores.
 #include <IOKit/IOLib.h>
 #include <libkern/libkern.h>
 #include "Hardware.h"
-#include "ErhaiAudioBoard.h"
+#include "PianoAudioBoard.h"
 #include "Fs19xxPresetData.h"
 #include "PianoPins.h"
 #include "BitI2c.h"
@@ -21,7 +21,7 @@ int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst)
 }
 #endif
 
-namespace erhai {
+namespace piano {
 namespace {
 
 struct Pin {
@@ -75,14 +75,14 @@ void sleepUs(void *, uint32_t us) {
 
 bool mapPin(Pin &pin, unsigned number, bool refuseForeign) {
     if (pin.reg.map) return true;
-    if (!pin.reg.open(ERHAI_AUDIO_TLMM + uint64_t(number) * 0x1000u, 0x1000u)) {
-        IOLog("ErhaiAudio: gpio%u map failed\n", number);
+    if (!pin.reg.open(PIANO_AUDIO_TLMM + uint64_t(number) * 0x1000u, 0x1000u)) {
+        IOLog("PianoAudio: gpio%u map failed\n", number);
         return false;
     }
     pin.ctl = pin.reg.read(0);
     pin.io = pin.reg.read(4);
     if (refuseForeign && pianoaudio::foreign(pin.ctl)) {
-        IOLog("ErhaiAudio: gpio%u is routed to island TLMM (ctl %#x), refusing\n", number, pin.ctl);
+        IOLog("PianoAudio: gpio%u is routed to island TLMM (ctl %#x), refusing\n", number, pin.ctl);
         pin.reg.close();
         return false;
     }
@@ -133,7 +133,7 @@ void busDone(void *) {
 
 int ampReset(void *, unsigned slot, int release) {
     if (slot >= kAmpCount) return -1;
-    const unsigned gpio = erhai_amp_reset_gpios[slot];
+    const unsigned gpio = piano_amp_reset_gpios[slot];
     if (!mapPin(gReset[slot], gpio, false)) return -1;
     Pin &pin = gReset[slot];
     // Write output level before enabling output to avoid a glitch; claim eGPIO on gpio107/108.
@@ -189,7 +189,7 @@ bool loadPresetFromEsp(const uint8_t **data, uint32_t *size) {
         }
     }
     if (!foundPart) {
-        IOLog("ErhaiAudio: FS19xx preset ESP partition not available yet\n");
+        IOLog("PianoAudio: FS19xx preset ESP partition not available yet\n");
         return false;
     }
 
@@ -210,16 +210,16 @@ bool loadPresetFromEsp(const uint8_t **data, uint32_t *size) {
                 if (rc == AP_OK) {
                     loaded = true;
                     loadedBytes = n;
-                    IOLog("ErhaiAudio: loaded FS19xx preset from %s:%s (%u bytes)\n", foundPart, path, n);
+                    IOLog("PianoAudio: loaded FS19xx preset from %s:%s (%u bytes)\n", foundPart, path, n);
                     break;
                 }
             }
             if (!loaded) {
-                IOLog("ErhaiAudio: FS19xx preset not found on %s (expected EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm)\n",
+                IOLog("PianoAudio: FS19xx preset not found on %s (expected EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm)\n",
                       foundPart);
             }
         } else {
-            IOLog("ErhaiAudio: failed to mount FAT volume on %s\n", foundPart);
+            IOLog("PianoAudio: failed to mount FAT volume on %s\n", foundPart);
         }
     }
 
@@ -250,7 +250,7 @@ bool acquirePreset(const uint8_t **data, uint32_t *size) {
 
 bool initBus() {
     if (gBusMapped) return true;
-    if (!mapPin(gSda, erhai_i2c_pins[0], true) || !mapPin(gScl, erhai_i2c_pins[1], true)) {
+    if (!mapPin(gSda, piano_i2c_pins[0], true) || !mapPin(gScl, piano_i2c_pins[1], true)) {
         restorePin(gSda);
         restorePin(gScl);
         return false;
@@ -275,14 +275,14 @@ bool tdmPins(bool enable) {
     }
     for (unsigned i = 0; i < 4u; ++i) {
         Pin &pin = gTdm[i];
-        if (!mapPin(pin, erhai_tdm_pins[i], true)) {
+        if (!mapPin(pin, piano_tdm_pins[i], true)) {
             tdmPins(false);
             return false;
         }
         const uint32_t cfg = pianoaudio::tdmCtl(pin.ctl);
         pin.reg.write(0, cfg);
         if (pin.reg.read(0) != cfg) {
-            IOLog("ErhaiAudio: TDM gpio%u CTL readback mismatch\n", erhai_tdm_pins[i]);
+            IOLog("PianoAudio: TDM gpio%u CTL readback mismatch\n", piano_tdm_pins[i]);
             tdmPins(false);
             return false;
         }
@@ -299,7 +299,7 @@ bool ampsProbe() {
     const unsigned present = audio_amps_probe(&gAmps);
     const unsigned allMask = (1u << kAmpCount) - 1u;
     if (present != allMask) {
-        IOLog("ErhaiAudio: FS19xx probe mask %#x (expected %#x)\n", present, allMask);
+        IOLog("PianoAudio: FS19xx probe mask %#x (expected %#x)\n", present, allMask);
         audio_amps_hold(&gAmps);
         return false;
     }
@@ -311,11 +311,11 @@ bool ampsProbe() {
     }
     const int rc = audio_amps_configure(&gAmps, preset, presetBytes, 0);
     if (rc != AudioAmpsOk) {
-        IOLog("ErhaiAudio: FS19xx configure failed: %s (preset: %s, fsm: %s)\n",
+        IOLog("PianoAudio: FS19xx configure failed: %s (preset: %s, fsm: %s)\n",
               audio_amps_error(rc), audio_preset_error(gAmps.preset), fsm_error(gAmps.preset_fsm));
         return false;
     }
-    IOLog("ErhaiAudio: all four FS19xx identified (0x35/0x37/0x34/0x36), stock preset configured, I2C hub pins restored\n");
+    IOLog("PianoAudio: all four FS19xx identified (0x35/0x37/0x34/0x36), stock preset configured, I2C hub pins restored\n");
     return true;
 }
 
@@ -324,18 +324,18 @@ int ampsOn(void *) {
     // Without ADSP VI speaker protection, cap amplifier gain at FS19XX_GAIN_CAP (231, -9 dB).
     int rc = audio_amps_start_capped(&gAmps, FS19XX_GAIN_CAP, FS19XX_GAIN_CAP);
     if (rc != AudioAmpsOk) {
-        IOLog("ErhaiAudio: FS19xx start failed: %s\n", audio_amps_error(rc));
+        IOLog("PianoAudio: FS19xx start failed: %s\n", audio_amps_error(rc));
         return -1;
     }
     rc = audio_amps_unmute(&gAmps);
     if (rc != AudioAmpsOk) {
-        IOLog("ErhaiAudio: FS19xx unmute failed: %s\n", audio_amps_error(rc));
+        IOLog("PianoAudio: FS19xx unmute failed: %s\n", audio_amps_error(rc));
         return -1;
     }
     const unsigned readBad = audio_amps_read(&gAmps);
     const unsigned checkBad = readBad ? readBad : audio_amps_check(&gAmps);
     if (checkBad) {
-        IOLog("ErhaiAudio: FS19xx status check failed (mask %#x), shutting down amplifiers\n", checkBad);
+        IOLog("PianoAudio: FS19xx status check failed (mask %#x), shutting down amplifiers\n", checkBad);
         audio_amps_off(&gAmps);
         return -1;
     }
@@ -346,7 +346,7 @@ int ampsOff(void *) {
     if (!gAmpsInitialized) return 0;
     const unsigned bad = audio_amps_off(&gAmps);
     if (bad) {
-        IOLog("ErhaiAudio: FS19xx shutdown bus error mask %#x (held in reset)\n", bad);
+        IOLog("PianoAudio: FS19xx shutdown bus error mask %#x (held in reset)\n", bad);
         return -1;
     }
     return 0;
@@ -364,4 +364,4 @@ void playbackFilter(int16_t *quadFrames, unsigned frames) {
     audio_chain_run(&gSafetyChain, quadFrames, frames);
 }
 
-}  // namespace erhai
+}  // namespace piano

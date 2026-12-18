@@ -51,8 +51,8 @@ class DebExtractTest(unittest.TestCase):
             tmp = Path(tmp)
             tar_buf = io.BytesIO()
             with tarfile.open(fileobj=tar_buf, mode='w') as tar:
-                payload = b'erhai-deb-test\n'
-                info = tarfile.TarInfo('usr/share/erhai/test.txt')
+                payload = b'piano-deb-test\n'
+                info = tarfile.TarInfo('usr/share/piano/test.txt')
                 info.size = len(payload)
                 info.mode = 0o644
                 tar.addfile(info, io.BytesIO(payload))
@@ -66,7 +66,7 @@ class DebExtractTest(unittest.TestCase):
             dest = tmp / 'out'
             with mock.patch.object(deb_extract.shutil, 'which', return_value=None):
                 deb_extract.extract(deb, dest)
-            self.assertEqual((dest / 'usr/share/erhai/test.txt').read_bytes(), b'erhai-deb-test\n')
+            self.assertEqual((dest / 'usr/share/piano/test.txt').read_bytes(), b'piano-deb-test\n')
 
 
 class TrustGateVirtioFSTest(unittest.TestCase):
@@ -324,7 +324,7 @@ class BuildBoundariesTest(unittest.TestCase):
                 self.assertIn('sm8750-sensors=4', args)
                 self.assertIn(f'sm8750-usb-shell={development}', args)
                 self.assertIn(f'sm8750-usb-hid={development}', args)
-                unused = {'sm8750-torch', 'sm8750-video', 'sm8750-video-vt', 'erhai-touch-inject', 'erhai-keyboard-sim'}
+                unused = {'sm8750-torch', 'sm8750-video', 'sm8750-video-vt', 'piano-touch-inject', 'piano-keyboard-sim'}
                 self.assertFalse(unused.intersection(arg.partition('=')[0] for arg in args))
 
     def test_interrupted_esp_publication_keeps_one_generation(self):

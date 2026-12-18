@@ -1,0 +1,133 @@
+{
+  "copyright": "Copyright © 2026 Leo Zhang; Copyright © 2026 macOS-DroidVM contributors",
+  "name": "PianoTouch",
+  "bundle": "org.piano.driver.PianoTouch",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoTouch/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.iokit.IOHIDFamily": "2.0.0",
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.piano.driver.Sm8750Gpu": "1.0.0"
+  },
+  "personalities": {
+    "PianoTouch": {
+      "CFBundleIdentifier": "org.piano.driver.PianoTouch",
+      "IOClass": "PianoTouch",
+      "IOProviderClass": "IOPlatformExpertDevice",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "PianoTouch"
+    },
+    "PianoTouchHIDEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 20564,
+      "IOProbeScore": 3000
+    },
+    "PianoTouchScreenEventDriver": {
+      "CFBundleIdentifier": "com.apple.iokit.IOHIDFamily",
+      "IOClass": "IOHIDEventDriver",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 6900,
+      "ProductID": 21587,
+      "IOProbeScore": 3000,
+      "DigitizerCollectionDispatch": true,
+      "DisplayIntegrated": true
+    },
+    "PianoTouchMultitouch": {
+      "CFBundleIdentifier": "com.apple.driver.AppleMultitouchDriver",
+      "IOClass": "AppleMultitouchHIDEventDriverV2",
+      "IOProviderClass": "IOHIDInterface",
+      "VendorID": 1452,
+      "ProductID": 641,
+      "LocationID": 1347702016,
+      "DeviceUsagePairs": [
+        {
+          "DeviceUsagePage": 1,
+          "DeviceUsage": 2
+        }
+      ],
+      "IOProbeScore": 5000,
+      "MTEventSource": true,
+      "HIDServiceSupport": false,
+      "BuildAMDWithMTInit": true,
+      "DoReportIntervalHack": true,
+      "TrackpadEmbedded": true,
+      "HIDDisallowRemappingOfPrimaryClick": true,
+      "HIDPointerAccelerationType": "HIDTrackpadAcceleration",
+      "HIDScrollAccelerationType": "HIDTrackpadScrollAcceleration",
+      "HIDScrollResolution": 26214400,
+      "ApplePreferenceCapability": 2,
+      "ApplePreferenceIdentifier": "com.apple.AppleMultitouchTrackpad",
+      "ApplePreferencesDefaultPreferences": {
+        "ActuateDetents": 0,
+        "Clicking": 0,
+        "DragLock": 0,
+        "Dragging": 0,
+        "FirstClickThreshold": 1,
+        "ForceSuppressed": true,
+        "SecondClickThreshold": 1,
+        "TrackpadCornerSecondaryClick": 0,
+        "TrackpadFiveFingerPinchGesture": 2,
+        "TrackpadFourFingerHorizSwipeGesture": 2,
+        "TrackpadFourFingerPinchGesture": 2,
+        "TrackpadFourFingerVertSwipeGesture": 2,
+        "TrackpadHorizScroll": true,
+        "TrackpadMomentumScroll": true,
+        "TrackpadPinch": 1,
+        "TrackpadRightClick": true,
+        "TrackpadRotate": 1,
+        "TrackpadScroll": true,
+        "TrackpadThreeFingerDrag": false,
+        "TrackpadThreeFingerHorizSwipeGesture": 2,
+        "TrackpadThreeFingerTapGesture": 0,
+        "TrackpadThreeFingerVertSwipeGesture": 2,
+        "TrackpadTwoFingerDoubleTapGesture": 1,
+        "TrackpadTwoFingerFromRightEdgeSwipeGesture": 3
+      },
+      "DefaultMultitouchProperties": {
+        "parser-type": 1000,
+        "parser-options": 39,
+        "MTHIDDevice": true,
+        "HIDServiceSupport": true,
+        "HSTouchHIDService": true,
+        "MT Built-In": true,
+        "MTPowerStatsDisable": true,
+        "SupportsGestureScrolling": true,
+        "TrackpadMomentumScroll": true,
+        "TrackpadFourFingerGestures": true,
+        "TrackpadSecondaryClickCorners": true,
+        "TrackpadThreeFingerDrag": true,
+        "ActuationSupported": false,
+        "ForceSupported": false,
+        "HIDPointerReportRate": 120,
+        "HIDPointerAccelerationType": "HIDTrackpadAcceleration",
+        "HIDScrollAccelerationType": "HIDTrackpadScrollAcceleration",
+        "HIDScrollResolution": 26214400,
+        "HIDScrollResolutionX": 26214400,
+        "HIDScrollResolutionY": 26214400,
+        "HIDScrollResolutionZ": 26214400,
+        "IOCFPlugInTypes": {
+          "0516B563-B15B-11DA-96EB-0014519758EF": "AppleMultitouchDriver.kext/Contents/PlugIns/MultitouchHID.plugin"
+        }
+      }
+    }
+  },
+  "vtable": {
+    "class": "PianoTouchHID",
+    "base": "IOHIDDevice",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 334,
+    "ignore_slots": [
+      16
+    ]
+  }
+}

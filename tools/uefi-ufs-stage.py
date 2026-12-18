@@ -41,10 +41,10 @@ def stage(tree, esp_name, linux_rootfs_name, board_name=None):
     sunuefi = ("UfsDmaLayout.c", "UfsDmaLayout.h", "UfsGpt.c", "UfsGpt.h")
     for name in (*common, *sunuefi):
         shutil.copyfile(LOADER / name, dest / name)
-    for name in ("SmmuTakeover.h", "Erhai.h"):
+    for name in ("SmmuTakeover.h", "Piano.h"):
         shutil.copyfile(SOC / name, dest / name)
     shutil.copyfile(ROOT / "firmware/diagnostic/Checkpoint.h", dest / "Checkpoint.h")
-    registers = (SOC / "Erhai.h").read_text().splitlines()
+    registers = (SOC / "Piano.h").read_text().splitlines()
     (dest / "BoardRegisters.h").write_text("/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n" +
         "\n".join(line for line in registers if re.match(r"#define (?:GCC_|UFS_).+\s+0x", line)) + "\n")
     (dest / "BoardPartition.h").write_text(

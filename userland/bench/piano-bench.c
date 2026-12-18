@@ -57,13 +57,13 @@ static void sleep_ms_exact(unsigned ms) {
 }
 
 /* ---- Portable reusable pthread barrier (macOS lacks pthread_barrier_t) ---- */
-typedef struct ErhaiBarrier {
+typedef struct PianoBarrier {
     pthread_mutex_t mu;
     pthread_cond_t cv;
     unsigned target, arrived, gen;
-} ErhaiBarrier;
+} PianoBarrier;
 
-static void barrier_init(ErhaiBarrier *b, unsigned n) {
+static void barrier_init(PianoBarrier *b, unsigned n) {
     pthread_mutex_init(&b->mu, NULL);
     pthread_cond_init(&b->cv, NULL);
     b->target = n;
@@ -71,7 +71,7 @@ static void barrier_init(ErhaiBarrier *b, unsigned n) {
     b->gen = 0;
 }
 
-static void barrier_wait(ErhaiBarrier *b) {
+static void barrier_wait(PianoBarrier *b) {
     pthread_mutex_lock(&b->mu);
     unsigned g = b->gen;
     if (++b->arrived == b->target) {
@@ -84,7 +84,7 @@ static void barrier_wait(ErhaiBarrier *b) {
     pthread_mutex_unlock(&b->mu);
 }
 
-static void barrier_destroy(ErhaiBarrier *b) {
+static void barrier_destroy(PianoBarrier *b) {
     pthread_mutex_destroy(&b->mu);
     pthread_cond_destroy(&b->cv);
 }
@@ -395,8 +395,8 @@ static int cmd_wakeup(double seconds, unsigned interval_us, unsigned stress_thre
         }
     }
 
-    ErhaiDist d;
-    erhaiComputeDist(samples, count, &d);
+    PianoDist d;
+    pianoComputeDist(samples, count, &d);
     printf("samples=%zu interval_us=%u stress_threads=%u min_us=%.2f p50_us=%.2f p95_us=%.2f p99_us=%.2f max_us=%.2f mean_us=%.2f over_1ms=%llu over_5ms=%llu checksum=%016llx\n",
            d.n, interval_us, stress_threads, d.min_v, d.p50, d.p95, d.p99, d.max_v, d.mean,
            (unsigned long long)over_1ms, (unsigned long long)over_5ms, (unsigned long long)checksum);
@@ -412,7 +412,7 @@ typedef struct StreamCtx {
     size_t n;
     unsigned threads, iters;
     double scalar;
-    ErhaiBarrier bar;
+    PianoBarrier bar;
     double *t_copy, *t_scale, *t_add, *t_triad;
 } StreamCtx;
 
@@ -531,11 +531,11 @@ static int cmd_stream(unsigned mb, unsigned iters, unsigned threads) {
     }
     /* Discard iteration 0 (warm-up) when iters > 1 */
     size_t skip = iters > 1 ? 1 : 0;
-    ErhaiDist dc, ds, da, dt;
-    erhaiComputeDist(bw_copy + skip, iters - skip, &dc);
-    erhaiComputeDist(bw_scale + skip, iters - skip, &ds);
-    erhaiComputeDist(bw_add + skip, iters - skip, &da);
-    erhaiComputeDist(bw_triad + skip, iters - skip, &dt);
+    PianoDist dc, ds, da, dt;
+    pianoComputeDist(bw_copy + skip, iters - skip, &dc);
+    pianoComputeDist(bw_scale + skip, iters - skip, &ds);
+    pianoComputeDist(bw_add + skip, iters - skip, &da);
+    pianoComputeDist(bw_triad + skip, iters - skip, &dt);
 
     printf("threads=%u array_mb=%u iters=%u copy_mbs=%.2f scale_mbs=%.2f add_mbs=%.2f triad_mbs=%.2f "
            "copy_best_mbs=%.2f scale_best_mbs=%.2f add_best_mbs=%.2f triad_best_mbs=%.2f checksum=%.3e\n",
@@ -748,18 +748,18 @@ static int write_entire_file(const char *path, const uint8_t *buf, size_t len) {
 static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen,
                                const uint8_t *dbuf, size_t dlen,
                                double refresh_hz) {
-    ErhaiTraceHeader gh = {0}, dh = {0};
-    ErhaiTraceEntry *ge = NULL, *de = NULL;
+    PianoTraceHeader gh = {0}, dh = {0};
+    PianoTraceEntry *ge = NULL, *de = NULL;
     size_t gn = 0, dn = 0;
     int gw = 0, dw = 0;
     if (gbuf && glen) {
-        if (erhaiTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw) != 0) {
+        if (pianoTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw) != 0) {
             fprintf(stderr, "trace: invalid GPU trace buffer\n");
             return 1;
         }
     }
     if (dbuf && dlen) {
-        if (erhaiTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw) != 0) {
+        if (pianoTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw) != 0) {
             free(ge);
             fprintf(stderr, "trace: invalid display trace buffer\n");
             return 1;
@@ -767,9 +767,9 @@ static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen,
     }
     uint32_t numer = dh.denom ? dh.numer : (gh.denom ? gh.numer : 1);
     uint32_t denom = dh.denom ? dh.denom : (gh.denom ? gh.denom : 1);
-    ErhaiTraceSummary sum;
-    int rc = erhaiTraceAnalyzeEntries(ge, gn, gw, de, dn, dw, numer, denom, refresh_hz, &sum);
-    if (rc == 0) erhaiPrintTraceSummaryJson(stdout, &sum);
+    PianoTraceSummary sum;
+    int rc = pianoTraceAnalyzeEntries(ge, gn, gw, de, dn, dw, numer, denom, refresh_hz, &sum);
+    if (rc == 0) pianoPrintTraceSummaryJson(stdout, &sum);
     free(ge);
     free(de);
     return rc ? 1 : 0;
@@ -805,8 +805,8 @@ static int cmd_trace(int argc, char **argv) {
     }
 #ifdef __APPLE__
     if (!strcmp(sub, "on")) {
-        int r1 = sysctl_set_int("machdep.erhai_trace_gpu_on", 1);
-        int r2 = sysctl_set_int("machdep.erhai_trace_display_on", 1);
+        int r1 = sysctl_set_int("machdep.piano_trace_gpu_on", 1);
+        int r2 = sysctl_set_int("machdep.piano_trace_display_on", 1);
         if (r1 != 0 || r2 != 0) {
             fprintf(stderr, "trace on failed (gpu=%d display=%d errno=%d); run as root on a frame-trace kernel\n",
                     r1, r2, errno);
@@ -815,8 +815,8 @@ static int cmd_trace(int argc, char **argv) {
         return 0;
     }
     if (!strcmp(sub, "off")) {
-        int r1 = sysctl_set_int("machdep.erhai_trace_gpu_on", 0);
-        int r2 = sysctl_set_int("machdep.erhai_trace_display_on", 0);
+        int r1 = sysctl_set_int("machdep.piano_trace_gpu_on", 0);
+        int r2 = sysctl_set_int("machdep.piano_trace_display_on", 0);
         return (r1 != 0 || r2 != 0) ? 1 : 0;
     }
     if (!strcmp(sub, "dump")) {
@@ -826,8 +826,8 @@ static int cmd_trace(int argc, char **argv) {
         }
         uint8_t *gb = NULL, *db = NULL;
         size_t gl = 0, dl = 0;
-        if (sysctl_read_blob("machdep.erhai_trace_gpu", &gb, &gl) != 0 ||
-            sysctl_read_blob("machdep.erhai_trace_display", &db, &dl) != 0) {
+        if (sysctl_read_blob("machdep.piano_trace_gpu", &gb, &gl) != 0 ||
+            sysctl_read_blob("machdep.piano_trace_display", &db, &dl) != 0) {
             free(gb); free(db);
             fprintf(stderr, "trace dump: sysctl read failed: %s\n", strerror(errno));
             return 1;
@@ -841,19 +841,19 @@ static int cmd_trace(int argc, char **argv) {
         double secs = argc > 3 ? strtod(argv[3], NULL) : 10.0;
         if (!(secs > 0.0 && secs <= 3600.0)) return 2;
         const char *prefix = argc > 4 ? argv[4] : NULL;
-        if (sysctl_set_int("machdep.erhai_trace_gpu_on", 1) != 0 ||
-            sysctl_set_int("machdep.erhai_trace_display_on", 1) != 0) {
+        if (sysctl_set_int("machdep.piano_trace_gpu_on", 1) != 0 ||
+            sysctl_set_int("machdep.piano_trace_display_on", 1) != 0) {
             fprintf(stderr, "trace capture: enabling sysctls failed (%s)\n", strerror(errno));
             return 1;
         }
         struct timespec delay = {(time_t)secs, (long)((secs - (time_t)secs) * 1e9)};
         while (nanosleep(&delay, &delay) && errno == EINTR) {}
-        (void)sysctl_set_int("machdep.erhai_trace_gpu_on", 0);
-        (void)sysctl_set_int("machdep.erhai_trace_display_on", 0);
+        (void)sysctl_set_int("machdep.piano_trace_gpu_on", 0);
+        (void)sysctl_set_int("machdep.piano_trace_display_on", 0);
         uint8_t *gb = NULL, *db = NULL;
         size_t gl = 0, dl = 0;
-        if (sysctl_read_blob("machdep.erhai_trace_gpu", &gb, &gl) != 0 ||
-            sysctl_read_blob("machdep.erhai_trace_display", &db, &dl) != 0) {
+        if (sysctl_read_blob("machdep.piano_trace_gpu", &gb, &gl) != 0 ||
+            sysctl_read_blob("machdep.piano_trace_display", &db, &dl) != 0) {
             free(gb); free(db);
             fprintf(stderr, "trace capture: reading rings failed (%s)\n", strerror(errno));
             return 1;
@@ -943,7 +943,7 @@ static int cmd_drmframes(double seconds, int want_crtc, double refresh_hz) {
         return 1;
     }
 
-    ErhaiVec flips = {0};
+    PianoVec flips = {0};
     double start = now_sec();
     double deadline = start + seconds;
     char buf[8192];
@@ -971,7 +971,7 @@ static int cmd_drmframes(double seconds, int want_crtc, double refresh_hz) {
             int crtc = -1;
             if (parse_drm_flip_line(line, &ts, &crtc)) {
                 if (chosen_crtc < 0 && crtc >= 0) chosen_crtc = crtc;
-                if (chosen_crtc < 0 || crtc == chosen_crtc) erhaiVecPush(&flips, ts);
+                if (chosen_crtc < 0 || crtc == chosen_crtc) pianoVecPush(&flips, ts);
             }
             line = nl + 1;
         }
@@ -985,12 +985,12 @@ static int cmd_drmframes(double seconds, int want_crtc, double refresh_hz) {
 
     if (refresh_hz <= 0.0) refresh_hz = 120.0;
     double thresh_ms = 2000.0 / refresh_hz;
-    ErhaiVec intervals = {0};
+    PianoVec intervals = {0};
     uint64_t long_frames = 0;
     for (size_t i = 1; i < flips.len; ++i) {
         if (flips.data[i] >= flips.data[i - 1]) {
             double dt_ms = (flips.data[i] - flips.data[i - 1]) * 1000.0;
-            erhaiVecPush(&intervals, dt_ms);
+            pianoVecPush(&intervals, dt_ms);
             if (dt_ms > thresh_ms) ++long_frames;
         }
     }
@@ -998,18 +998,18 @@ static int cmd_drmframes(double seconds, int want_crtc, double refresh_hz) {
                      ? (flips.data[flips.len - 1] - flips.data[0]) : seconds;
     double avg_fps = (flips.len >= 2 && dur > 0.0) ? ((double)(flips.len - 1) / dur) : 0.0;
     double long_pct = intervals.len ? (100.0 * (double)long_frames / (double)intervals.len) : 0.0;
-    ErhaiDist fd_dist;
-    erhaiComputeDist(intervals.data, intervals.len, &fd_dist);
+    PianoDist fd_dist;
+    pianoComputeDist(intervals.data, intervals.len, &fd_dist);
 
     printf("{\n");
     printf("  \"crtc\": %d, \"duration_s\": %.6f, \"avg_fps\": %.3f,\n", chosen_crtc, dur, avg_fps);
     printf("  \"shown_frames\": %zu, \"long_frames\": %llu, \"long_frame_pct\": %.3f, \"long_frame_threshold_ms\": %.3f,\n",
            flips.len, (unsigned long long)long_frames, long_pct, thresh_ms);
-    erhaiPrintDistJson(stdout, "frame_ms", &fd_dist, 0);
+    pianoPrintDistJson(stdout, "frame_ms", &fd_dist, 0);
     printf("}\n");
 
-    erhaiVecFree(&flips);
-    erhaiVecFree(&intervals);
+    pianoVecFree(&flips);
+    pianoVecFree(&intervals);
     return 0;
 }
 
@@ -1150,9 +1150,9 @@ static int cmd_touchlat(unsigned samples, unsigned settle_ms, int x0, int y0, in
     ioctl(ufd, UI_DEV_DESTROY);
     close(ufd);
 
-    ErhaiDist dl, ds;
-    erhaiComputeDist(lat_ms, valid, &dl);
-    erhaiComputeDist(sub_ms, valid_sub, &ds);
+    PianoDist dl, ds;
+    pianoComputeDist(lat_ms, valid, &dl);
+    pianoComputeDist(sub_ms, valid_sub, &ds);
     printf("valid=%zu total=%u min_ms=%.3f p50_ms=%.3f p95_ms=%.3f p99_ms=%.3f max_ms=%.3f mean_ms=%.3f submit_p50_ms=%.3f\n",
            valid, samples, dl.min_v, dl.p50, dl.p95, dl.p99, dl.max_v, dl.mean, ds.p50);
     free(lat_ms);
@@ -1216,7 +1216,7 @@ static int cmd_telemetry(unsigned seconds) {
 
     for (unsigned s = 0; s <= seconds; ++s) {
         int64_t ua = 0, ma = 0;
-        if (ioreg_num("ErhaiPower", "NetChargeCurrentUA", &ua) == 0) {
+        if (ioreg_num("PianoPower", "NetChargeCurrentUA", &ua) == 0) {
             batt_ma[n_batt++] = (double)ua / 1000.0;
         } else if (ioreg_num("AppleSmartBattery", "InstantAmperage", &ma) == 0) {
             batt_ma[n_batt++] = (double)ma;
@@ -1231,8 +1231,8 @@ static int cmd_telemetry(unsigned seconds) {
     size_t m1b = ioreg_u64_array("Sm8750Thermal", "cpu1-residency-ms", r1_b, 32);
     if (ioreg_num("AppleSmartBattery", "Temperature", &t_centi) == 0) end_temp_mc = t_centi * 10;
 
-    ErhaiDist db;
-    erhaiComputeDist(batt_ma, n_batt, &db);
+    PianoDist db;
+    pianoComputeDist(batt_ma, n_batt, &db);
     printf("{\n");
     printf("  \"platform\": \"macos\", \"seconds\": %u,\n", seconds);
     printf("  \"battery\": {\"capacity_pct\": %lld, \"voltage_mv\": %lld, \"start_temp_c\": %.1f, \"end_temp_c\": %.1f, "
@@ -1288,9 +1288,9 @@ static int cmd_telemetry(unsigned seconds) {
     for (size_t i = 0; i < npol; ++i) read_linux_time_in_state(policies.gl_pathv[i], &st_b[i]);
     if (read_i64_file("/sys/class/power_supply/qcom-battmgr-bat/temp", &t_raw) == 0) end_temp_mc = t_raw * 100;
 
-    ErhaiDist db, dg;
-    erhaiComputeDist(batt_ma, n_batt, &db);
-    erhaiComputeDist(gpu_mhz, n_gpu, &dg);
+    PianoDist db, dg;
+    pianoComputeDist(batt_ma, n_batt, &db);
+    pianoComputeDist(gpu_mhz, n_gpu, &dg);
     printf("{\n");
     printf("  \"platform\": \"linux\", \"seconds\": %u,\n", seconds);
     printf("  \"battery\": {\"capacity_pct\": %lld, \"voltage_mv\": %lld, \"start_temp_c\": %.1f, \"end_temp_c\": %.1f, "
@@ -1298,7 +1298,7 @@ static int cmd_telemetry(unsigned seconds) {
            (long long)batt_pct, (long long)batt_mv,
            (double)start_temp_mc / 1000.0, (double)end_temp_mc / 1000.0,
            db.p50, db.mean, db.n);
-    erhaiPrintDistJson(stdout, "gpu_freq_mhz", &dg, 1);
+    pianoPrintDistJson(stdout, "gpu_freq_mhz", &dg, 1);
     printf("  \"cpu_residency_ms\": {\n");
     for (size_t p = 0; p < npol; ++p) {
         size_t n = st_a[p].n < st_b[p].n ? st_a[p].n : st_b[p].n;

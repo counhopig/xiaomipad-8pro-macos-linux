@@ -29,7 +29,7 @@ static inline DiagInputState diagCoverState(int64_t level, int32_t stage, unsign
     return DiagInputPending;
 }
 
-// ErhaiButtons::start publishes step 6 once it has started the HID poll thread.
+// PianoButtons::start publishes step 6 once it has started the HID poll thread.
 static inline DiagInputState diagButtonState(int32_t stage) {
     if (stage < 0) return DiagInputFailed;
     return stage == 6 ? DiagInputReady : DiagInputPending;

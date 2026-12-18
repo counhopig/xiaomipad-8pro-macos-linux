@@ -9,7 +9,7 @@
 //   L1[0] -> L2 for 0-1 GiB; L1[1] invalid; L1[2], L1[3] = 1 GiB identity blocks for 0x80000000-0xffffffff, read-write (what the
 //   bank passed through untranslated before: the boot framebuffer at 0xfc800000 keeps scanning through the switch, and the rest of
 //   DDR below 4 GiB stays reachable as before); L2[128 + k] -> L3 table k for the surface windows: kSlots slots of kSmmuSlotBytes
-//   at IOVA 0x10000000 + kSmmuSlotBytes * n (64 MiB on Erhai for the 150% 4522x3200 canvas), mapped read-only, each
+//   at IOVA 0x10000000 + kSmmuSlotBytes * n (64 MiB on Piano for the 150% 4522x3200 canvas), mapped read-only, each
 //   followed by a guard of 4 pages on a zeroed scratch page (a fetch burst past the last row reads zeros instead of faulting).
 // Format: chosen at run time from what the bank is (CBAR type 1: stage 1, stage 2 bypass, AArch64 descriptors with CBA2R VA64 = 1,
 // MAIR0 attribute 0 = Normal non-cacheable; CBAR type 0: stage 2 only, MemAttr Normal non-cacheable). Nested banks (type 3) and
@@ -75,7 +75,7 @@ constexpr bool descWritable(Stage stage, uint64_t d) { return stage == Stage::s1
 // ---------------------------------------------------------------------------------------------------------- the layout
 constexpr uint32_t kWindowBase = 0x10000000u, kSlotBytes = kSmmuSlotBytes;
 constexpr unsigned kSlots = 4;
-constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot on Erhai (64 MiB)
+constexpr unsigned kSlotPages = kSlotBytes / 4096;               // 16384 PTEs a slot on Piano (64 MiB)
 constexpr unsigned kL3PerSlot = kSlotBytes >> 21;                // 32 level-3 tables (2 MiB each) a slot
 constexpr uint32_t kCursorWindowBase = 0x20000000u, kCursorSlotBytes = 2u << 20;
 constexpr unsigned kCursorSlots = 16;                            // dedicated 2 MiB windows covering WindowServer's cursor pool without live TLBIALL thrash

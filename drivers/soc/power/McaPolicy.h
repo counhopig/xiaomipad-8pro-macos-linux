@@ -9,7 +9,7 @@
 #include "PianoCharging/PianoPower/ChargePolicy.h"
 #include "PianoCharging/PianoPower/GaugeAlerts.h"
 
-namespace erhaipower {
+namespace pianopower {
 enum class McaMode { Off, Observe, Active };
 inline McaMode mcaMode(const char *args) {
     constexpr char key[] = "piano-power-policy", observe[] = "=observe";
@@ -74,7 +74,7 @@ struct McaProtection {
         connectorCool[i] = cool(result,mc,at,now);
     }
     static bool cool(int result, int32_t mc, uint64_t at, uint64_t now) {
-        // Same 3 s freshness window as ErhaiPump.cpp for both thermistors.
+        // Same 3 s freshness window as PianoPump.cpp for both thermistors.
         return !result && at && now >= at && now-at <= 3000 && mc >= 0 && mc < 50000;
     }
 };

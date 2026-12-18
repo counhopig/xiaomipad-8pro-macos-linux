@@ -6,7 +6,7 @@
 #pragma once
 #include "McaInput.h"
 
-namespace erhaipower {
+namespace pianopower {
 static constexpr uint32_t kPropIcl = 0x2008u;
 static constexpr uint32_t kPropFcc = 0x2005u;
 static constexpr uint32_t kPropPdFixed = 0x21019u;

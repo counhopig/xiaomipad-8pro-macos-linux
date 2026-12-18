@@ -78,7 +78,7 @@ Testing on a device is yours to do. Nothing in this repository's documentation a
 ### Layered naming standard
 
 - Names that stock macOS components match or look up are macOS's interface and stay as macOS expects them: IOKit personalities, services a user-space component finds by class or property, and class names the system expects (such as `AppleSmartBattery`). This rule binds only such names.
-- This project's own `Sm8750*` / `Erhai*` classes, service names and `sm8750-*` / `erhai-*` boot-args are not a stable interface during preview; changes may rename them and note it in the release notes.
+- This project's own `Sm8750*` / `Piano*` classes, service names and `sm8750-*` / `piano-*` boot-args are not a stable interface during preview; changes may rename them and note it in the release notes.
 - All **new** SM8750 / Adreno 830 SoC-common directories, classes, and headers must use `Sm8750*` / `Adreno830*` (`sm8750_*` / `adreno830_*`).
 - All **new** Xiaomi Pad 8 Pro board modules and user-facing tools should use `Piano*` / `piano-*`.
 

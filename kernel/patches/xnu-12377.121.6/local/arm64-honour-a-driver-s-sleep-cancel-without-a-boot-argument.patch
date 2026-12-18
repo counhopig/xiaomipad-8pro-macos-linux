@@ -48,7 +48,7 @@ index 498e5b8..fcf5cfe 100644
   * sm8750_s2idle_cancel(who, why), or IOPMrootDomain's callPlatformFunction("sm8750-sleep-cancel", who, why) without linking this
   * kernel, during its kOff (setPowerState) or its PreSleep platform action. The suspend then does not happen: it returns before
   * the park (or abandons the park, as for a CPU that does not park), the platform wake actions run, every driver is taken up
-  * again and the wake reason is "erhai_board.cancelled". The window (sm8750_s2idle_policy.h) opens when the root domain starts taking
+  * again and the wake reason is "piano_board.cancelled". The window (sm8750_s2idle_policy.h) opens when the root domain starts taking
 - * the drivers down and shuts at the freeze; outside it, or without the argument, the request is refused, logged, and the sleep
 - * goes on as before. sm8750-sleep-cancel-test=N: the kernel itself asks, as a driver would, at PreSleep of suspend N.
 + * the drivers down and shuts at the freeze; outside it the request is refused, logged, and the sleep goes on as before. sm8750-sleep-cancel-test=N: the kernel itself asks, as a driver would, at PreSleep of suspend N.

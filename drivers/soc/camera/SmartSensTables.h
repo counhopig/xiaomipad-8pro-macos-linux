@@ -2,11 +2,11 @@
 // Origin: https://github.com/yzddmr6/linux-sm8750 commit 658c139dd9f3f51acd019545febb65f7a7956be2
 // Data extracted from drivers/media/i2c/sc1300cs.c and sc820cs.c.
 // Copyright (c) Qualcomm Innovation Center, Inc. All rights reserved.
-// Original register sequences: TheMojoMan/oneplus-erhai-linux
+// Original register sequences: TheMojoMan/oneplus-piano-linux
 // commit 74ba8ddb4dc8fd930841b6802053b4362b59ce46; Android bus captures.
 #pragma once
 #include <stdint.h>
-namespace erhaicamera {
+namespace pianocamera {
 struct Register { uint16_t address; uint8_t value; };
 inline constexpr Register sc1300cs_mode[] = {
     {0x36e9, 0x80},

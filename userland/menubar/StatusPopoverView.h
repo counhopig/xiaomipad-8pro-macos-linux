@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Apple Control Center–style Bento popover view controller for ErhaiStatus:
+// Apple Control Center–style Bento popover view controller for PianoStatus:
 // Dashboard Mode with Progressive Disclosure ("Expand All Parameters") and
 // inline Customize Mode.
 #import <AppKit/AppKit.h>
@@ -10,10 +10,10 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
-@class ErhaiStatusPopoverController;
+@class PianoStatusPopoverController;
 
-@protocol ErhaiStatusPopoverDelegate <NSObject>
-- (void)popoverDidUpdatePrefs:(ErhaiStatusPrefs)prefs;
+@protocol PianoStatusPopoverDelegate <NSObject>
+- (void)popoverDidUpdatePrefs:(PianoStatusPrefs)prefs;
 - (void)popoverDidResetDefaultPrefs;
 - (void)popoverRequestOpenProjectURL;
 - (void)popoverRequestShowChangelog;
@@ -22,9 +22,9 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)popoverRequestCancelPendingSwitch;
 @end
 
-@interface ErhaiStatusPopoverController : NSViewController
+@interface PianoStatusPopoverController : NSViewController
 
-@property (nonatomic, weak, nullable) id<ErhaiStatusPopoverDelegate> delegate;
+@property (nonatomic, weak, nullable) id<PianoStatusPopoverDelegate> delegate;
 @property (nonatomic, weak, nullable) NSPopover *owningPopover;
 @property (nonatomic, assign, getter=isCustomizeMode) BOOL customizeMode;
 @property (nonatomic, assign) BOOL expandAllDetails;
@@ -32,27 +32,27 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)initWithAppVersion:(NSString *)appVersion
                         macOSLabel:(NSString *)macOSLabel
                        commitShort:(nullable NSString *)commitShort
-                             prefs:(ErhaiStatusPrefs)prefs;
+                             prefs:(PianoStatusPrefs)prefs;
 
-- (void)setPrefs:(ErhaiStatusPrefs)prefs;
+- (void)setPrefs:(PianoStatusPrefs)prefs;
 
-- (void)updateWithCpu:(ErhaiCpuSample)cpu
+- (void)updateWithCpu:(PianoCpuSample)cpu
          cpuSparkline:(const double *)cpuHistory
              cpuCount:(unsigned)cpuCount
-               memory:(ErhaiMemSample)mem
-              details:(ErhaiMenuDetails)details
-              network:(ErhaiNetSample)net
+               memory:(PianoMemSample)mem
+              details:(PianoMenuDetails)details
+              network:(PianoNetSample)net
           rxSparkline:(const double *)rxHistory
           txSparkline:(const double *)txHistory
              netCount:(unsigned)netCount
-                power:(ErhaiPowerSample)power
+                power:(PianoPowerSample)power
          thermalState:(NSProcessInfoThermalState)thermalState;
 
 - (void)updateBootSwitchHaveLinux:(BOOL)haveLinux
                       haveAndroid:(BOOL)haveAndroid
                       pendingNext:(nullable NSString *)pendingNext;
 
-- (void)updateReleaseState:(ErhaiUpdateState)state
+- (void)updateReleaseState:(PianoUpdateState)state
              latestVersion:(nullable NSString *)latestVersion;
 
 @end

@@ -67,7 +67,7 @@ class LinuxUefiStagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             boot_dir = root / STAGE_MOD["_default_boot_dir"]().lstrip("/")
-            env = dict(os.environ, ERHAI_SWITCH_ACTIVATE="0")
+            env = dict(os.environ, PIANO_SWITCH_ACTIVATE="0")
 
             linux1, initrd1, dtb1, cmd1 = write_staging(root / "stg1", "7.4.0-rc2-piano113")
             r1 = subprocess.run(
@@ -90,13 +90,13 @@ class LinuxUefiStagingTests(unittest.TestCase):
             self.assertEqual((boot_dir / "vmlinuz").read_bytes(), linux2)
 
             calls = []
-            with mock.patch.dict(os.environ, {"ERHAI_SWITCH_ACTIVATE": "1"}), mock.patch.object(
+            with mock.patch.dict(os.environ, {"PIANO_SWITCH_ACTIVATE": "1"}), mock.patch.object(
                 STAGE_MOD["fcntl"], "ioctl", side_effect=lambda _fd, req, arg: calls.append((req, bytes(arg))) or 0
             ):
                 STAGE_MOD["checkpoint_dir"](root / "boot")
             self.assertEqual(calls, [(0x4004662B, b"\x00\x00\x00\x00")])
 
-            with mock.patch.dict(os.environ, {"ERHAI_SWITCH_ACTIVATE": "1"}), mock.patch.object(
+            with mock.patch.dict(os.environ, {"PIANO_SWITCH_ACTIVATE": "1"}), mock.patch.object(
                 STAGE_MOD["fcntl"], "ioctl", side_effect=OSError(errno.EPERM, "Operation not permitted")
             ), self.assertRaises(RuntimeError):
                 STAGE_MOD["checkpoint_dir"](root / "boot")

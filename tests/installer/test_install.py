@@ -243,7 +243,7 @@ class FakeSerial:
         }
         for n in main.TRIPLET:
             self.files['/dev/disk/by-partlabel/' + n] = self.live[n]
-            self.files['/run/linux/var/lib/erhai/switch/android/' + n.removesuffix('_a') + '.img'] = self.live[n]
+            self.files['/run/linux/var/lib/piano/switch/android/' + n.removesuffix('_a') + '.img'] = self.live[n]
         self.files['/run/esp/EFI/DARWIN/BOOT.BIN'] = b'old payload'
         self.files['/run/esp/EFI/DARWIN/VERSION'] = json.dumps(version).encode()
         self.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = b'old unixnu efi'
@@ -262,7 +262,7 @@ class FakeSerial:
 
     def inspect(self):
         return (f'MODEL=Xiaomi Pad 8 Pro\nCMDLINE=hwid.project={self.project_id} androidboot.serialno=FIXTURE '
-                'rdinit=/init erhai.installer=1\nSECTOR=4096\nTABLE\n' + captured(self.table) +
+                'rdinit=/init piano.installer=1\nSECTOR=4096\nTABLE\n' + captured(self.table) +
                 '\nMOUNTS\nproc /proc proc rw 0 0\ntmpfs /run tmpfs rw 0 0\n')
 
     def run(self, command, **kwargs):
@@ -376,18 +376,18 @@ class FakeFastboot:
             if Path(args[1]).name == 'uefi_esp':
                 self.trial_boots += 1
                 toml_bytes = self.channel.files.get('/run/esp/EFI/UniXNU/unixnu.toml', b'')
-                if f'erhai-reset-after={main.TRIAL_RESET_SECONDS}'.encode() not in toml_bytes:
+                if f'piano-reset-after={main.TRIAL_RESET_SECONDS}'.encode() not in toml_bytes:
                     raise AssertionError(
-                        f'verify_boot_target must stage erhai-reset-after={main.TRIAL_RESET_SECONDS} before trial boot'
+                        f'verify_boot_target must stage piano-reset-after={main.TRIAL_RESET_SECONDS} before trial boot'
                     )
                 mode = self.channel.trial_boot_mode
                 xnu_logs = (
                     f'[0.100] DarwinBoot XNU entry\n'
-                    f'[0.500] erhai-reset-after: reset at {main.TRIAL_RESET_SECONDS} s\n'
+                    f'[0.500] piano-reset-after: reset at {main.TRIAL_RESET_SECONDS} s\n'
                 )
                 if mode == 'healthy':
                     self.channel.sdam = bytearray(8)
-                    self.channel.pstore_console = xnu_logs + '[48.200] ErhaiBootMailbox: clear-attempts ok\n'
+                    self.channel.pstore_console = xnu_logs + '[48.200] PianoBootMailbox: clear-attempts ok\n'
                 elif mode == 'early_crash':
                     self.channel.sdam = bytearray(b'\x00\x00\x00\x00\x00\x00\x01\xfe')
                     self.channel.pstore_console = ''
@@ -566,7 +566,7 @@ class Acceptance(unittest.TestCase):
         HOOK['seal_boot_image'](
             make_v4_android_raw(cls.android_kernel),
             BOOT_BYTES,
-            dict(rollback_index=3, rollback_index_location=0, flags=0, props={'erhai.stock': '1'}),
+            dict(rollback_index=3, rollback_index_location=0, flags=0, props={'piano.stock': '1'}),
             AVBTOOL,
             android_path,
         )
@@ -587,7 +587,7 @@ class Acceptance(unittest.TestCase):
             output_path=hooked_android_path, board_path=cls.board_toml, gop_path=cls.gop_toml, avbtool_path=AVBTOOL,
         )
         cls.hooked_android_boot = hooked_android_path.read_bytes()
-        cls.installer_bytes = sealed_boot(b'installer rdinit=/init erhai.installer=1', BOOT_BYTES)
+        cls.installer_bytes = sealed_boot(b'installer rdinit=/init piano.installer=1', BOOT_BYTES)
         cls.memory_sha256 = main.memory_identity(memory_record(FDT_12, cls_dir))
 
     @classmethod
@@ -1028,7 +1028,7 @@ class Acceptance(unittest.TestCase):
                     parsed = HOOK['read_android_v4'](written_boot)
                     self.assertEqual(parsed['kernel'], self.android_kernel)
 
-                # Clean unixnu.toml (without trial erhai-reset-after) is restored on ESP before reboot.
+                # Clean unixnu.toml (without trial piano-reset-after) is restored on ESP before reboot.
                 esp_toml = app.channel.files['/run/esp/EFI/UniXNU/unixnu.toml'].decode('utf-8')
                 self.assertNotIn(main.TRIAL_BOOT_ARGS, esp_toml)
                 self.assertEqual(esp_toml, app.file('unixnu_toml').read_text(encoding='utf-8'))

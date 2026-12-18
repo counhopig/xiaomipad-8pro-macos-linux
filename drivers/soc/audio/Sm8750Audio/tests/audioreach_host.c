@@ -43,7 +43,7 @@ int main(void)
 {
     uint8_t b[GPR_MAX_PACKET];
     uint32_t iid[8], id[8], off[8], sz[8];
-    const ArFormat stream4 = {48000, 16, 4}, slots = {48000, 32, ERHAI_AUDIO_TDM_SLOTS}, mic = {48000, 16, 2};
+    const ArFormat stream4 = {48000, 16, 4}, slots = {48000, 32, PIANO_AUDIO_TDM_SLOTS}, mic = {48000, 16, 2};
     GprPacket p;
 
     /* ---- the speaker device graph: LOG -> MFC -> TDM sink; subgraph TX, playback, low latency; container at the stream position. */

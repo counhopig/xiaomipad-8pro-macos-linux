@@ -64,7 +64,7 @@ def main() -> int:
                     "-O2", "-Wall", "-Wextra", "-Werror", *defs, "-c", ROOT / "boot-switch.c", "-o", macos_obj], check=True)
     subprocess.run([ld, "-arch", "arm64e", "-platform_version", "macos", "14.0", "26.1", "-syslibroot", sdk,
                     "-o", macos_bin, macos_obj, "-framework", "IOKit", "-framework", "CoreFoundation", "-lSystem"], check=True)
-    subprocess.run([signer, "sign", "--config-file", "/dev/null", "--binary-identifier", "org.erhai.boot-switch", macos_bin], check=True)
+    subprocess.run([signer, "sign", "--config-file", "/dev/null", "--binary-identifier", "org.piano.boot-switch", macos_bin], check=True)
     shutil.copyfile(macos_bin, install_bin)
     install_bin.chmod(0o755)
 

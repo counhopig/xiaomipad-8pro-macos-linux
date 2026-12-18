@@ -59,7 +59,7 @@ index 5457721..97631b2 100644
  	char process[32];
  	proc_selfname(process, sizeof(process));
 +	const bool gpu = length == kTCEntryHashSize && tc_trace_watched(hash);
- 	const bool focused = mac || strcmp(process, "erhai-metal-probe") == 0 ||
+ 	const bool focused = mac || strcmp(process, "piano-metal-probe") == 0 ||
 -	    strcmp(process, "WindowServer") == 0 || (length == kTCEntryHashSize && tc_trace_watched(hash));
 +	    strcmp(process, "WindowServer") == 0;
  	const size_t bytes = MIN(length, (size_t)kTCEntryHashSize);

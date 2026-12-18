@@ -4,10 +4,10 @@
 // Strict source order from package/PianoPower/ChargeContract.h and PianoMca.c.
 // Reject vendor currents outside standard PD instead of clamping or reordering.
 #pragma once
-#include "ErhaiPowerBoard.h"
+#include "PianoPowerBoard.h"
 #include "ChargeContract.h"
 
-namespace erhaipower {
+namespace pianopower {
 inline bool pianoMcaOs4(const uint8_t *digest) {
     static constexpr uint8_t known[][32] = {{}, PIANO_MCA_OS4_METADATA};
     if (!digest) return false;

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-#include "../ErhaiIR.cpp"
+#include "../PianoIR.cpp"
 #include <set>
 
 static IOPlatformExpertDevice provider;
 
 static void attempt(bool expect, bool canStart = true, bool canPublish = true)
 {
-    ErhaiIR service;
+    PianoIR service;
     service.canStart = canStart;
     service.canPublish = canPublish;
     requests.clear();
@@ -41,7 +41,7 @@ static void attempt(bool expect, bool canStart = true, bool canPublish = true)
 
 int main()
 {
-    ErhaiIR service;
+    PianoIR service;
     for (const char *s : {"", "piano-ir", "piano-ir=0", "piano-ir=2", "piano-ir=01", "piano-ir=-1",
                           "piano-ir-gpi=1", "xpiano-ir=1", "piano-ir=1x", "piano-ir=1 piano-ir",
                           "piano-ir=1\tpiano-ir=1", "piano-ir=0 piano-ir=1", "piano-ir=1 piano-ir=0"}) {

@@ -2,11 +2,11 @@
 // SM8750 apps SMMU stage-1 bank programming follows Sm8750Wifi/WifiSmmuWindow.h.
 // Stream identity comes from the audio IOMMU groups in the board device tree.
 #include "Hardware.h"
-#include "ErhaiAudioBoard.h"
+#include "PianoAudioBoard.h"
 #include "StreamMap.h"
 #include <Sm8750SmmuLock.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
-namespace erhai {
+namespace piano {
 using namespace sm8750wifi::iova;
 namespace {
 Mmio mmu;
@@ -100,7 +100,7 @@ bool preparePcmWindow() {
     if (windowPrepared) return true;
     if (pcm || tables || mmu.map) return false;
     unsigned oas = 0;
-    bool ok = mmu.open(ERHAI_AUDIO_SMMU, ERHAI_AUDIO_SMMU_SIZE);
+    bool ok = mmu.open(PIANO_AUDIO_SMMU, PIANO_AUDIO_SMMU_SIZE);
     if (ok) {
         tables=allocate(3*page); pcm=allocate(pcmBytes);
         ok = tables && pcm;
@@ -125,12 +125,12 @@ bool preparePcmWindow() {
                 ok = smmuGuard.held && findAudioBank(mmu,matches,nMatches,bank,cb,oas) && bind(pa,oas);
                 if (!ok) rolledBack = rollbackSmmu();
             }
-            IOLog("ErhaiAudio: PCM SMMU bank %u matches %u IOVA %#x PA %#llx bytes %u ok %d\n",bank,nMatches,pcmIova,data,pcmBytes,ok);
+            IOLog("PianoAudio: PCM SMMU bank %u matches %u IOVA %#x PA %#llx bytes %u ok %d\n",bank,nMatches,pcmIova,data,pcmBytes,ok);
         }
     }
     if (!ok) {
         if (!rolledBack) {
-            IOLog("ErhaiAudio: SMMU restore failed, keeping PCM and tables pinned\n");
+            IOLog("PianoAudio: SMMU restore failed, keeping PCM and tables pinned\n");
         } else {
             mmu.close(); drop(tables); drop(pcm);
         }
@@ -142,7 +142,7 @@ bool preparePcmWindow() {
 bool preparePlaybackHardware() {
     if (!preparePcmWindow()) return false;
     if (!speakerPinsPrepared) speakerPinsPrepared = tdmPins(true);
-    if (!speakerPinsPrepared) IOLog("ErhaiAudio: TDM pin setup failed\n");
+    if (!speakerPinsPrepared) IOLog("PianoAudio: TDM pin setup failed\n");
     return speakerPinsPrepared;
 }
 void releasePlaybackHardware() {

@@ -124,7 +124,7 @@ def files(settings, originals):
         'ConfigDataInstall': True, 'CriticalUpdateInstall': True})
     # Disable Broadcom scan-enhancement VSCs (0xfe29) on WCN7860; bluetoothd reads
     # ScanEnhancements.DisableScanEnhancements as an NSString ("TRUE" / "YES") while SRS atomic scan VSCs
-    # (0xfdd0 04 01 / 04 39) are translated to standard BT 5.0 Extended Scan (0x2041/0x2042) in ErhaiBtHciShim.
+    # (0xfdd0 04 01 / 04 39) are translated to standard BT 5.0 Extended Scan (0x2041/0x2042) in PianoBtHciShim.
     bt_debug = plistlib.loads(originals[BT_DEBUG]) if BT_DEBUG in originals else {}
     scan_enh = dict(bt_debug.get('ScanEnhancements', {})) if isinstance(bt_debug.get('ScanEnhancements'), dict) else {}
     scan_enh.setdefault('DisableScanEnhancements', 'TRUE')
@@ -181,7 +181,7 @@ def files(settings, originals):
     if settings.get('auto_login'):
         login['autoLoginUser'] = name
         built = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None, microsecond=0)
-        yield 'private/var/db/erhai-build-utc', built.strftime('%m%d%H%M%Y.%S\n').encode(), 0o644, 0, 0
+        yield 'private/var/db/piano-build-utc', built.strftime('%m%d%H%M%Y.%S\n').encode(), 0o644, 0, 0
         key = bytes.fromhex('7d895223d2bcddeaa3b91f')
         padded = password + b'\0'
         padded += bytes(-len(padded) % 12)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Included by ErhaiPower.cpp. Only the worker changes control or policy.
+// Included by PianoPower.cpp. Only the worker changes control or policy.
 // A transport reset discards evidence, never the obligation to restore ICL/FCC/5V.
 static bool liveDomain(const Sm8750AdspHealth &h, uint32_t generation) {
     return h.version == SM8750_ADSP_HEALTH_VERSION && h.dsp_up && !h.fatal &&

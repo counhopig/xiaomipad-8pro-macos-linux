@@ -95,7 +95,7 @@ def linker(output, inputs, stage_file):
             self.wfile.write(json.dumps(result).encode())
 
     try:
-        with tempfile.TemporaryDirectory(prefix='erhai-ld-') as directory:
+        with tempfile.TemporaryDirectory(prefix='piano-ld-') as directory:
             with socketserver.UnixStreamServer(str(Path(directory) / 'ld.sock'), Handler) as server:
                 thread = threading.Thread(target=server.serve_forever)
                 thread.start()

@@ -18,12 +18,12 @@ if channels != 2:
     raise SystemExit('The Xiaomi Pad 8 Pro capture transport exposes interleaved stereo')
 product = board['adt']['product']['string']['product-name']
 manufacturer = product.split()[0]
-(stage/'ErhaiAudioFrontend.h').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
-    '#pragma once\nnamespace erhai_frontend {\n'
+(stage/'PianoAudioFrontend.h').write_text('// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+    '#pragma once\nnamespace piano_frontend {\n'
     f'constexpr unsigned inputChannels = {channels};\n'
     f'constexpr const char *manufacturer = "{manufacturer}";\n'
     '}\n')
 drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
-drivers['compile_driver']('ErhaiAudioOutput',
-    [local / 'ErhaiAudioOutput.cpp', source / 'Sm8750AudioDevice.cpp'],
-    [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], descriptor=local / 'ErhaiAudioOutput.json')
+drivers['compile_driver']('PianoAudioOutput',
+    [local / 'PianoAudioOutput.cpp', source / 'Sm8750AudioDevice.cpp'],
+    [stage, repo / 'drivers/soc/audio', source, drivers['INCLUDE']], descriptor=local / 'PianoAudioOutput.json')

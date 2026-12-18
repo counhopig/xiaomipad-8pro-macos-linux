@@ -11,7 +11,7 @@
 //               NVM, no NVM at all, a hardware error during the download, a failing reset, a malformed version, a stop request)
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. bt_host.cpp -o /tmp/bt_host && /tmp/bt_host
 #include "GeniUart.h"
-#include "ErhaiBtHciShim.h"
+#include "PianoBtHciShim.h"
 #include "HciH4.h"
 #include "QcaCodec.h"
 #include "QcaSim.h"
@@ -304,8 +304,8 @@ static std::vector<uint8_t> leMaskStream()
 static void testLeMask()
 {
   const std::vector<uint8_t> in = leMaskStream();
-  // LE event mask normalization inside ErhaiBtHciShim: 0x101f -> 0x185f when bit 0 set, 0x61a7b/0x1002 untouched.
-  ErhaiBtHciShim shim;
+  // LE event mask normalization inside PianoBtHciShim: 0x101f -> 0x185f when bit 0 set, 0x61a7b/0x1002 untouched.
+  PianoBtHciShim shim;
   shim.resetController();
   size_t off = 0;
   std::vector<uint64_t> froms, tos;

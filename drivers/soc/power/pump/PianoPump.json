@@ -1,0 +1,29 @@
+{
+  "copyright": "Copyright © 2026 UniXNU contributors; Copyright © 2026 Leo Zhang",
+  "name": "PianoPump",
+  "bundle": "org.piano.driver.PianoPump",
+  "version": "1.0.0",
+  "objects": "@OUT@/native-kexts/PianoPump/objects.json",
+  "start": "_native_kext_start",
+  "stop": "_native_kext_stop",
+  "libraries": {
+    "com.apple.kpi.bsd": "18.0.0",
+    "com.apple.kpi.iokit": "18.0.0",
+    "com.apple.kpi.libkern": "18.0.0",
+    "com.apple.kpi.mach": "18.0.0",
+    "com.apple.kpi.private": "18.0.0",
+    "com.apple.kpi.unsupported": "18.0.0",
+    "org.piano.driver.Sm8750Thermal": "1.0.0",
+    "org.piano.driver.PianoPower": "1.0.0"
+  },
+  "personalities": {
+    "PianoPump": {
+      "CFBundleIdentifier": "org.piano.driver.PianoPump",
+      "IOClass": "PianoPump",
+      "IOProviderClass": "IOResources",
+      "IOProbeScore": 100,
+      "IOMatchCategory": "PianoPump",
+      "IOResourceMatch": "Sm8750TlmmIrq"
+    }
+  }
+}

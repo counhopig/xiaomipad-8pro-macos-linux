@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// System metrics collector for ErhaiStatus.
+// System metrics collector for PianoStatus.
 // Closed-popover sampling uses Mach host counters, 64-bit NET_RT_IFLIST2 byte
 // counters, and lightweight IORegistry power telemetry. Detailed CPU clusters,
 // thermal/speed limits, swap, pressure, IPv4 addresses, GPU/display/backlight,
@@ -27,14 +27,14 @@
 #include <sys/time.h>
 #include <time.h>
 
-enum { kErhaiMaxTrackedIfs = 24 };
+enum { kPianoMaxTrackedIfs = 24 };
 
 typedef struct {
     uint16_t index;
     char name[16];
     uint64_t ibytes;
     uint64_t obytes;
-} ErhaiIfCounter;
+} PianoIfCounter;
 
 static BOOL readSysctlU64(const char *name, uint64_t *out) {
     size_t sz = sizeof(*out);
@@ -73,11 +73,11 @@ static int64_t signExtend32IfNeeded(int64_t v) {
     return v;
 }
 
-static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
+static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     return c->maxKhz > 0 ? c->maxKhz : c->currentKhz;
 }
 
-@implementation ErhaiMetricsCollector {
+@implementation PianoMetricsCollector {
     host_t _host;
     vm_size_t _pageSize;
     uint64_t _totalMemBytes;
@@ -87,7 +87,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     uint64_t _prevNice;
     uint64_t _prevSys;
     uint64_t _prevIdle;
-    ErhaiCpuSample _lastCpuSample;
+    PianoCpuSample _lastCpuSample;
 
     uint8_t *_netBuf;
     size_t _netBufCap;
@@ -96,12 +96,12 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     uint64_t _cumulativeRx;
     uint64_t _cumulativeTx;
     unsigned _prevIfCount;
-    ErhaiIfCounter _prevIfs[kErhaiMaxTrackedIfs];
-    ErhaiNetSample _lastNetSample;
+    PianoIfCounter _prevIfs[kPianoMaxTrackedIfs];
+    PianoNetSample _lastNetSample;
     char _wifiBsdName[16];
 
     unsigned _perfLevelCount;
-    unsigned _perfLevelCores[kErhaiMaxClusters];
+    unsigned _perfLevelCores[kPianoMaxClusters];
     unsigned _totalPhysicalCores;
 
     // Looked up lazily: services may finish matching after LaunchAgent startup.
@@ -120,10 +120,10 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     (void)host_page_size(_host, &_pageSize);
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
     _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
-    _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiPower"));
+    _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
     _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
     _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Dpu"));
-    _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
+    _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
     [self resolveWifiInterfaceName];
 
     int total = 0;
@@ -132,7 +132,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
     int levels = 0;
     if (readSysctlInt("hw.nperflevels", &levels) && levels > 0) {
-        if (levels > kErhaiMaxClusters) levels = kErhaiMaxClusters;
+        if (levels > kPianoMaxClusters) levels = kPianoMaxClusters;
         for (int i = 0; i < levels; ++i) {
             char key[64];
             snprintf(key, sizeof(key), "hw.perflevel%d.physicalcpu", i);
@@ -173,19 +173,19 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
 }
 
-- (ErhaiNetLinkKind)classifyInterfaceName:(const char *)name {
-    if (!name || name[0] == '\0') return ErhaiNetLinkNone;
+- (PianoNetLinkKind)classifyInterfaceName:(const char *)name {
+    if (!name || name[0] == '\0') return PianoNetLinkNone;
     if (_wifiBsdName[0] != '\0') {
-        if (strcmp(name, _wifiBsdName) == 0) return ErhaiNetLinkWiFi;
+        if (strcmp(name, _wifiBsdName) == 0) return PianoNetLinkWiFi;
     } else if (strcmp(name, "en0") == 0 || strcmp(name, "en1") == 0) {
-        return ErhaiNetLinkWiFi;
+        return PianoNetLinkWiFi;
     }
-    if (strncmp(name, "pdp_ip", 6) == 0) return ErhaiNetLinkCellular;
-    return ErhaiNetLinkEthernet;
+    if (strncmp(name, "pdp_ip", 6) == 0) return PianoNetLinkCellular;
+    return PianoNetLinkEthernet;
 }
 
-- (ErhaiCpuSample)sampleCpu {
-    ErhaiCpuSample out = {0};
+- (PianoCpuSample)sampleCpu {
+    PianoCpuSample out = {0};
     natural_t cpuCount = 0;
     processor_info_array_t cpuInfo = NULL;
     mach_msg_type_number_t numCpuInfo = 0;
@@ -224,8 +224,8 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     return out;
 }
 
-- (ErhaiMemSample)sampleMemory {
-    ErhaiMemSample out = {0};
+- (PianoMemSample)sampleMemory {
+    PianoMemSample out = {0};
     out.totalBytes = _totalMemBytes;
     vm_statistics64_data_t vm = {0};
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
@@ -244,19 +244,19 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     out.availableBytes = out.totalBytes > out.usedBytes ? (out.totalBytes - out.usedBytes) : 0;
     if (out.totalBytes > 0) {
         double pct = 100.0 * (double)out.usedBytes / (double)out.totalBytes;
-        out.usedPercent = erhai_clamp_percent(pct);
+        out.usedPercent = piano_clamp_percent(pct);
     }
     out.valid = YES;
     return out;
 }
 
-- (ErhaiNetSample)sampleNetwork {
+- (PianoNetSample)sampleNetwork {
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
     if (_haveNetSample && nowNs >= _prevNetNs && (nowNs - _prevNetNs) < 50000000ULL) {
         return _lastNetSample;
     }
 
-    ErhaiNetSample out = {0};
+    PianoNetSample out = {0};
     [self resolveWifiInterfaceName];
 
     int mib[6] = { CTL_NET, PF_ROUTE, 0, 0, NET_RT_IFLIST2, 0 };
@@ -290,7 +290,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
         return _haveNetSample ? _lastNetSample : out;
     }
 
-    ErhaiIfCounter curIfs[kErhaiMaxTrackedIfs];
+    PianoIfCounter curIfs[kPianoMaxTrackedIfs];
     unsigned curIfCount = 0;
     uint64_t tickDeltaRx = 0;
     uint64_t tickDeltaTx = 0;
@@ -300,26 +300,26 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
 
     int bestRank = 0;
     uint64_t bestTraffic = 0;
-    ErhaiNetLinkKind bestKind = ErhaiNetLinkNone;
+    PianoNetLinkKind bestKind = PianoNetLinkNone;
     char bestName[16] = {0};
 
     size_t off = 0;
     const size_t minDlOffset = sizeof(struct if_msghdr2) + offsetof(struct sockaddr_dl, sdl_data);
-    ErhaiRtMsgView view;
-    while (erhai_rtmsg_next(_netBuf, len, &off, &view)) {
+    PianoRtMsgView view;
+    while (piano_rtmsg_next(_netBuf, len, &off, &view)) {
         if (view.type == RTM_IFINFO2 && view.msglen >= minDlOffset) {
             struct if_msghdr2 ifm2;
             memcpy(&ifm2, view.payload, sizeof(ifm2));
             const int reqFlags = IFF_UP | IFF_RUNNING;
             if ((ifm2.ifm_flags & reqFlags) == reqFlags && !(ifm2.ifm_flags & IFF_LOOPBACK)) {
                 char ifname[16];
-                if (erhai_extract_rt_ifname(view.payload, view.msglen,
+                if (piano_extract_rt_ifname(view.payload, view.msglen,
                                             sizeof(struct if_msghdr2),
                                             offsetof(struct sockaddr_dl, sdl_family),
                                             offsetof(struct sockaddr_dl, sdl_nlen),
                                             offsetof(struct sockaddr_dl, sdl_data),
                                             AF_LINK, ifname, sizeof(ifname)) &&
-                    erhai_is_counted_net_interface(ifname)) {
+                    piano_is_counted_net_interface(ifname)) {
                     uint64_t ib = ifm2.ifm_data.ifi_ibytes;
                     uint64_t ob = ifm2.ifm_data.ifi_obytes;
                     totalRxPkts += ifm2.ifm_data.ifi_ipackets;
@@ -341,17 +341,17 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
                         }
                     }
 
-                    if (curIfCount < kErhaiMaxTrackedIfs) {
-                        ErhaiIfCounter *slot = &curIfs[curIfCount++];
+                    if (curIfCount < kPianoMaxTrackedIfs) {
+                        PianoIfCounter *slot = &curIfs[curIfCount++];
                         slot->index = ifm2.ifm_index;
                         memcpy(slot->name, ifname, sizeof(slot->name));
                         slot->ibytes = ib;
                         slot->obytes = ob;
                     }
 
-                    ErhaiNetLinkKind kind = [self classifyInterfaceName:ifname];
+                    PianoNetLinkKind kind = [self classifyInterfaceName:ifname];
                     // Prefer an interface carrying live packets or real received frames over an empty stub en0.
-                    int rank = (ifDelta > 0) ? 4 : ((ib > 0) ? (kind == ErhaiNetLinkWiFi ? 3 : 2) : 1);
+                    int rank = (ifDelta > 0) ? 4 : ((ib > 0) ? (kind == PianoNetLinkWiFi ? 3 : 2) : 1);
                     if (rank > bestRank || (rank == bestRank && ifDelta > bestTraffic)) {
                         bestRank = rank;
                         bestTraffic = ifDelta;
@@ -371,11 +371,11 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     double dtSec = (_haveNetSample && nowNs > _prevNetNs) ? (double)(nowNs - _prevNetNs) / 1e9 : 0.0;
     out.valid = YES;
     out.activeLink = curIfCount > 0;
-    out.primaryKind = out.activeLink ? bestKind : ErhaiNetLinkNone;
+    out.primaryKind = out.activeLink ? bestKind : PianoNetLinkNone;
     memcpy(out.primaryInterface, bestName, sizeof(out.primaryInterface));
     if (_haveNetSample && dtSec <= 15.0) {
-        out.rxBytesPerSec = erhai_compute_net_rate(prevCumRx, _cumulativeRx, dtSec);
-        out.txBytesPerSec = erhai_compute_net_rate(prevCumTx, _cumulativeTx, dtSec);
+        out.rxBytesPerSec = piano_compute_net_rate(prevCumRx, _cumulativeRx, dtSec);
+        out.txBytesPerSec = piano_compute_net_rate(prevCumTx, _cumulativeTx, dtSec);
     } else {
         out.rxBytesPerSec = 0;
         out.txBytesPerSec = 0;
@@ -388,7 +388,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
 
     _prevIfCount = curIfCount;
     if (curIfCount > 0) {
-        memcpy(_prevIfs, curIfs, (size_t)curIfCount * sizeof(ErhaiIfCounter));
+        memcpy(_prevIfs, curIfs, (size_t)curIfCount * sizeof(PianoIfCounter));
     }
     _prevNetNs = nowNs;
     _haveNetSample = YES;
@@ -396,7 +396,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     return out;
 }
 
-- (void)sampleIPv4AddressesInto:(ErhaiMenuDetails *)out primaryInterface:(const char *)primaryIf {
+- (void)sampleIPv4AddressesInto:(PianoMenuDetails *)out primaryInterface:(const char *)primaryIf {
     struct ifaddrs *ifap = NULL;
     if (getifaddrs(&ifap) != 0 || !ifap) return;
 
@@ -407,7 +407,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
         if (ifa->ifa_addr->sa_family != AF_INET) continue;
         if ((ifa->ifa_flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
         if (ifa->ifa_flags & IFF_LOOPBACK) continue;
-        if (!erhai_is_counted_net_interface(ifa->ifa_name)) continue;
+        if (!piano_is_counted_net_interface(ifa->ifa_name)) continue;
 
         char ipBuf[INET_ADDRSTRLEN] = {0};
         const struct sockaddr_in *sin = (const struct sockaddr_in *)ifa->ifa_addr;
@@ -435,15 +435,15 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     freeifaddrs(ifap);
 }
 
-- (ErhaiMenuDetails)sampleMenuDetailsForPrimaryInterface:(const char *)primaryIf {
-    ErhaiMenuDetails out = {0};
+- (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(const char *)primaryIf {
+    PianoMenuDetails out = {0};
 
     if (!_thermal) {
         _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
     }
     io_service_t thermal = _thermal;
     if (thermal) {
-        for (unsigned d = 0; d < kErhaiMaxClusters; ++d) {
+        for (unsigned d = 0; d < kPianoMaxClusters; ++d) {
             char curKey[32], maxKey[32], ceilKey[32], hotKey[32];
             snprintf(curKey, sizeof(curKey), "cpu%u-current-khz", d);
             snprintf(maxKey, sizeof(maxKey), "cpu%u-max-khz", d);
@@ -463,7 +463,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
             if (cfCeil) CFRelease(cfCeil);
             if (cfHot) CFRelease(cfHot);
             if (hasCur || hasMax) {
-                ErhaiClusterInfo *c = &out.clusters[out.clusterCount++];
+                PianoClusterInfo *c = &out.clusters[out.clusterCount++];
                 c->currentKhz = hasCur && cur > 0 ? (uint32_t)cur : 0;
                 c->maxKhz = hasMax && mx > 0 ? (uint32_t)mx : 0;
                 c->ceilingKhz = hasCeil && cl > 0 ? (uint32_t)cl : c->maxKhz;
@@ -501,7 +501,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
                 uint32_t ki = clusterSortKey(&out.clusters[i]);
                 uint32_t kj = clusterSortKey(&out.clusters[j]);
                 if (kj > ki || (kj == ki && out.clusters[j].currentKhz > out.clusters[i].currentKhz)) {
-                    ErhaiClusterInfo tmp = out.clusters[i];
+                    PianoClusterInfo tmp = out.clusters[i];
                     out.clusters[i] = out.clusters[j];
                     out.clusters[j] = tmp;
                 }
@@ -519,7 +519,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
 
     int mode = 0;
-    if (readSysctlInt("kern.erhai_cpu.mode", &mode)) {
+    if (readSysctlInt("kern.piano_cpu.mode", &mode)) {
         out.cpuModeValid = YES;
         out.cpuMode = mode;
     }
@@ -587,7 +587,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     }
 
     if (!_backlight) {
-        _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
+        _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
     }
     if (_backlight) {
         CFTypeRef dpRef = IORegistryEntryCreateCFProperty(_backlight, CFSTR("IODisplayParameters"),
@@ -646,7 +646,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     return out;
 }
 
-- (ErhaiPowerSample)readPowerFull:(BOOL)full {
+- (PianoPowerSample)readPowerFull:(BOOL)full {
     if (!_battery) {
         _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
     }
@@ -654,11 +654,11 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     if (!batt) return status_read_power(NULL);
 
     CFTypeRef telRef = IORegistryEntryCreateCFProperty(batt, CFSTR("PowerTelemetryData"), kCFAllocatorDefault, 0);
-    ErhaiPowerSample out = status_read_power(telRef);
+    PianoPowerSample out = status_read_power(telRef);
     if (telRef) CFRelease(telRef);
 
     if (!_power) {
-        _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiPower"));
+        _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
     }
     if (_power) {
         CFTypeRef polRef = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoChargePolicy"), kCFAllocatorDefault, 0);

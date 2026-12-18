@@ -59,10 +59,10 @@ class MenuConfigTests(unittest.TestCase):
                 self.assertEqual(doc["driver"], [{"path": "/EFI/UniXNU/Ext4Dxe.efi", "connect": True}])
                 linux = next(e for e in doc["entry"] if e["id"] == "linux")
                 self.assertEqual(linux["volume"], "linux_rootfs")
-                self.assertEqual(linux["path"], "/boot/erhai/vmlinuz")
-                self.assertEqual(linux["initrd"], "/boot/erhai/initrd.img")
-                self.assertEqual(linux["dtb"], "/boot/erhai/dtb")
-                self.assertEqual(linux["args_file"], "/boot/erhai/cmdline")
+                self.assertEqual(linux["path"], "/boot/piano/vmlinuz")
+                self.assertEqual(linux["initrd"], "/boot/piano/initrd.img")
+                self.assertEqual(linux["dtb"], "/boot/piano/dtb")
+                self.assertEqual(linux["args_file"], "/boot/piano/cmdline")
             else:
                 self.assertNotIn("driver", doc)
 

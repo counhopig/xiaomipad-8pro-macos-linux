@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// OS switch support for ErhaiStatus: reads OS presence without touching any
-// block device write path, sets ErhaiBootMailbox "request-next", and triggers
+// OS switch support for PianoStatus: reads OS presence without touching any
+// block device write path, sets PianoBootMailbox "request-next", and triggers
 // a normal macOS restart via loginwindow kAERestart.
 #import "BootSwitch.h"
 #include <ApplicationServices/ApplicationServices.h>
@@ -18,7 +18,7 @@ static NSString *canonicalSwitchTarget(NSString *target) {
 }
 
 static BOOL readMailboxBool(CFStringRef key) {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBootMailbox"));
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
     if (!svc) return NO;
     CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, key, kCFAllocatorDefault, 0);
     IOObjectRelease(svc);
@@ -28,16 +28,16 @@ static BOOL readMailboxBool(CFStringRef key) {
     return have;
 }
 
-BOOL erhaiHaveLinux(void) {
+BOOL pianoHaveLinux(void) {
     return readMailboxBool(CFSTR("have-linux"));
 }
 
-BOOL erhaiHaveAndroid(void) {
+BOOL pianoHaveAndroid(void) {
     return readMailboxBool(CFSTR("have-android"));
 }
 
-NSString *erhaiPendingNext(void) {
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBootMailbox"));
+NSString *pianoPendingNext(void) {
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
     if (!svc) return nil;
     CFTypeRef prop = IORegistryEntryCreateCFProperty(svc, CFSTR("pending-next"), kCFAllocatorDefault, 0);
     IOObjectRelease(svc);
@@ -67,16 +67,16 @@ static OSStatus sendLoginWindowRestart(void) {
     return err;
 }
 
-BOOL erhaiPerformSwitch(NSString *target, BOOL restart, NSString **errorOut) {
+BOOL pianoPerformSwitch(NSString *target, BOOL restart, NSString **errorOut) {
     NSString *canonical = canonicalSwitchTarget(target);
     if (!canonical) {
         if (errorOut) *errorOut = [NSString stringWithFormat:@"Unknown boot target '%@'", target];
         return NO;
     }
 
-    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBootMailbox"));
+    io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBootMailbox"));
     if (!svc) {
-        if (errorOut) *errorOut = @"ErhaiBootMailbox kernel service is not available";
+        if (errorOut) *errorOut = @"PianoBootMailbox kernel service is not available";
         return NO;
     }
 
@@ -85,7 +85,7 @@ BOOL erhaiPerformSwitch(NSString *target, BOOL restart, NSString **errorOut) {
     IOObjectRelease(svc);
     if (kr != KERN_SUCCESS) {
         if (errorOut) {
-            *errorOut = [NSString stringWithFormat:@"ErhaiBootMailbox rejected request-next=%@ (0x%x)", canonical, kr];
+            *errorOut = [NSString stringWithFormat:@"PianoBootMailbox rejected request-next=%@ (0x%x)", canonical, kr];
         }
         return NO;
     }

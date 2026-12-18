@@ -31,7 +31,7 @@
 //                     passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
 //                     Sm8750Thermal's passive ceiling (the breadcrumb read, a 5 s tick while ours is in, the put-back after a race)
 // Answers (platform functions on this service, any thread):
-//   "sm8750-policy-power-key"     param1 = the press in ms (ErhaiButtons, on the release of a short press): kIOReturnSuccess when
+//   "sm8750-policy-power-key"     param1 = the press in ms (PianoButtons, on the release of a short press): kIOReturnSuccess when
 //                                consumed (sleep now, or a display wake), kIOReturnUnsupported: send macOS the HID Power usage
 //   "sm8750-policy-keyboard-wake" param1 = bool *: PianoKeyboard may arm its gpio95 latch for a system sleep (0062 bit 16);
 //                                param2 = bool *: gpio95 may wake the display now
@@ -126,7 +126,7 @@ void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
-  erhai_log::vlogf("Sm8750Policy: ", fmt, ap);
+  piano_log::vlogf("Sm8750Policy: ", fmt, ap);
   va_end(ap);
 }
 

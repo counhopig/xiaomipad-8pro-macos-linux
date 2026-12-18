@@ -2,22 +2,22 @@
 // GitHub Releases update checker and Markdown changelog NSPanel.
 // Uses an ephemeral NSURLSession with fixed, non-identifying headers and no cookies or disk cache.
 #import "UpdateChecker.h"
-#import "ErhaiVersion.h"
+#import "PianoVersion.h"
 
-#ifndef ERHAI_PROJECT_NAME
-#define ERHAI_PROJECT_NAME "xiaomipad-8pro-macos-linux"
+#ifndef PIANO_PROJECT_NAME
+#define PIANO_PROJECT_NAME "xiaomipad-8pro-macos-linux"
 #endif
-#ifndef ERHAI_PROJECT_REPO
-#define ERHAI_PROJECT_REPO "counhopig/xiaomipad-8pro-macos-linux"
+#ifndef PIANO_PROJECT_REPO
+#define PIANO_PROJECT_REPO "counhopig/xiaomipad-8pro-macos-linux"
 #endif
-#ifndef ERHAI_BRANCH
-#define ERHAI_BRANCH "main"
+#ifndef PIANO_BRANCH
+#define PIANO_BRANCH "main"
 #endif
 
 static NSString *const kReleasesEndpoint =
-    @"https://api.github.com/repos/" @ERHAI_PROJECT_REPO @"/releases?per_page=10";
+    @"https://api.github.com/repos/" @PIANO_PROJECT_REPO @"/releases?per_page=10";
 static NSString *const kReleasesWebURL =
-    @"https://github.com/" @ERHAI_PROJECT_REPO @"/releases";
+    @"https://github.com/" @PIANO_PROJECT_REPO @"/releases";
 static NSString *const kLastCheckDefaultsKey = @"LastUpdateCheckTimestamp";
 static const NSTimeInterval kAutoCheckIntervalSec = 86400.0;
 
@@ -132,15 +132,15 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     return doc;
 }
 
-@implementation ErhaiReleaseEntry
+@implementation PianoReleaseEntry
 @end
 
-@implementation ErhaiUpdateController {
+@implementation PianoUpdateController {
     NSString *_currentVersion;
     NSURLSession *_session;
     NSURLSessionDataTask *_task;
-    NSArray<ErhaiReleaseEntry *> *_newerReleases;
-    ErhaiReleaseEntry *_currentRelease;
+    NSArray<PianoReleaseEntry *> *_newerReleases;
+    PianoReleaseEntry *_currentRelease;
     NSString *_latestReleaseURL;
     BOOL _hasFetched;
 
@@ -152,7 +152,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     self = [super init];
     if (!self) return nil;
     _currentVersion = [currentVersion copy] ?: @"0.0.0";
-    _state = ErhaiUpdateStateIdle;
+    _state = PianoUpdateStateIdle;
 
     NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
     cfg.URLCache = nil;
@@ -163,7 +163,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     cfg.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
     cfg.HTTPAdditionalHeaders = @{
         @"Accept": @"application/vnd.github+json",
-        @"User-Agent": @ERHAI_PROJECT_NAME,
+        @"User-Agent": @PIANO_PROJECT_NAME,
         @"Accept-Language": @"en",
     };
     _session = [NSURLSession sessionWithConfiguration:cfg];
@@ -178,14 +178,14 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     return _newerReleases.firstObject.displayVersion;
 }
 
-- (void)setState:(ErhaiUpdateState)state {
+- (void)setState:(PianoUpdateState)state {
     _state = state;
     if (self.onStateChange) self.onStateChange();
     if (_panel.visible) [self refreshPanelText];
 }
 
 - (void)checkIfDue {
-    if (_state == ErhaiUpdateStateChecking) return;
+    if (_state == PianoUpdateStateChecking) return;
     double last = [[NSUserDefaults standardUserDefaults] doubleForKey:kLastCheckDefaultsKey];
     double now = [[NSDate date] timeIntervalSince1970];
     if (last > 0 && (now - last) < kAutoCheckIntervalSec) return;
@@ -193,8 +193,8 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
 }
 
 - (void)checkNow {
-    if (_state == ErhaiUpdateStateChecking) return;
-    [self setState:ErhaiUpdateStateChecking];
+    if (_state == PianoUpdateStateChecking) return;
+    [self setState:PianoUpdateStateChecking];
 
     NSURL *url = [NSURL URLWithString:kReleasesEndpoint];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
@@ -222,13 +222,13 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
 - (void)handleReleasesJSON:(NSArray *)json {
     _task = nil;
     if (!json) {
-        [self setState:ErhaiUpdateStateFailed];
+        [self setState:PianoUpdateStateFailed];
         return;
     }
 
     const char *curCStr = _currentVersion.UTF8String;
-    NSMutableArray<ErhaiReleaseEntry *> *newer = [NSMutableArray array];
-    ErhaiReleaseEntry *currentMatch = nil;
+    NSMutableArray<PianoReleaseEntry *> *newer = [NSMutableArray array];
+    PianoReleaseEntry *currentMatch = nil;
 
     for (id item in json) {
         if (![item isKindOfClass:[NSDictionary class]]) continue;
@@ -237,7 +237,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
         NSString *tag = [dict[@"tag_name"] isKindOfClass:[NSString class]] ? dict[@"tag_name"] : nil;
         if (tag.length == 0) continue;
 
-        ErhaiReleaseEntry *entry = [[ErhaiReleaseEntry alloc] init];
+        PianoReleaseEntry *entry = [[PianoReleaseEntry alloc] init];
         entry.tagName = tag;
         entry.displayVersion = stripLeadingV(tag);
         entry.name = [dict[@"name"] isKindOfClass:[NSString class]] ? dict[@"name"] : tag;
@@ -245,7 +245,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
         entry.htmlURL = [dict[@"html_url"] isKindOfClass:[NSString class]] ? dict[@"html_url"] : kReleasesWebURL;
 
         bool ok = false;
-        int cmp = erhai_version_compare_strings(tag.UTF8String, curCStr, &ok);
+        int cmp = piano_version_compare_strings(tag.UTF8String, curCStr, &ok);
         if (!ok) continue;
         if (cmp > 0) {
             [newer addObject:entry];
@@ -254,9 +254,9 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
         }
     }
 
-    [newer sortUsingComparator:^NSComparisonResult(ErhaiReleaseEntry *a, ErhaiReleaseEntry *b) {
+    [newer sortUsingComparator:^NSComparisonResult(PianoReleaseEntry *a, PianoReleaseEntry *b) {
         bool ok = false;
-        int cmp = erhai_version_compare_strings(a.tagName.UTF8String, b.tagName.UTF8String, &ok);
+        int cmp = piano_version_compare_strings(a.tagName.UTF8String, b.tagName.UTF8String, &ok);
         if (!ok || cmp == 0) return NSOrderedSame;
         return cmp > 0 ? NSOrderedAscending : NSOrderedDescending;
     }];
@@ -268,7 +268,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     [[NSUserDefaults standardUserDefaults] setDouble:[[NSDate date] timeIntervalSince1970]
                                               forKey:kLastCheckDefaultsKey];
 
-    [self setState:newer.count > 0 ? ErhaiUpdateStateAvailable : ErhaiUpdateStateUpToDate];
+    [self setState:newer.count > 0 ? PianoUpdateStateAvailable : PianoUpdateStateUpToDate];
 }
 
 - (void)ensurePanel {
@@ -347,12 +347,12 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
 - (void)refreshPanelText {
     if (!_textView) return;
     NSString *markdown = nil;
-    if (_state == ErhaiUpdateStateChecking && !_hasFetched) {
+    if (_state == PianoUpdateStateChecking && !_hasFetched) {
         markdown = L(@"changelog.loading");
     } else if (_newerReleases.count > 0) {
         NSMutableString *buf = [NSMutableString string];
         for (NSUInteger i = 0; i < _newerReleases.count; ++i) {
-            ErhaiReleaseEntry *r = _newerReleases[i];
+            PianoReleaseEntry *r = _newerReleases[i];
             if (i > 0) [buf appendString:@"\n\n"];
             [buf appendFormat:@"## %@\n\n%@", r.name.length > 0 ? r.name : r.tagName,
              r.body.length > 0 ? r.body : L(@"changelog.emptyBody")];
@@ -362,7 +362,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
         markdown = [NSString stringWithFormat:@"## %@\n\n%@",
                     _currentRelease.name.length > 0 ? _currentRelease.name : _currentRelease.tagName,
                     _currentRelease.body.length > 0 ? _currentRelease.body : L(@"changelog.emptyBody")];
-    } else if (_state == ErhaiUpdateStateFailed) {
+    } else if (_state == PianoUpdateStateFailed) {
         markdown = L(@"changelog.fetchFailed");
     } else {
         markdown = [NSString stringWithFormat:L(@"changelog.notFoundForVersion"), _currentVersion];
@@ -374,7 +374,7 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
 
 - (void)showChangelogPanel {
     [self ensurePanel];
-    if (!_hasFetched && _state != ErhaiUpdateStateChecking) {
+    if (!_hasFetched && _state != PianoUpdateStateChecking) {
         [self checkNow];
     }
     [self refreshPanelText];
@@ -388,10 +388,10 @@ static NSAttributedString *renderMarkdownDocument(NSString *markdown) {
     comp.scheme = @"https";
     comp.host = @"github.com";
     if (isChineseLocalization()) {
-        comp.path = @"/" @ERHAI_PROJECT_REPO @"/blob/" @ERHAI_BRANCH @"/docs/INSTALL.md";
+        comp.path = @"/" @PIANO_PROJECT_REPO @"/blob/" @PIANO_BRANCH @"/docs/INSTALL.md";
         comp.fragment = @"升级";
     } else {
-        comp.path = @"/" @ERHAI_PROJECT_REPO @"/blob/" @ERHAI_BRANCH @"/docs/INSTALL.en.md";
+        comp.path = @"/" @PIANO_PROJECT_REPO @"/blob/" @PIANO_BRANCH @"/docs/INSTALL.en.md";
         comp.fragment = @"upgrade";
     }
     if (comp.URL) [[NSWorkspace sharedWorkspace] openURL:comp.URL];

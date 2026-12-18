@@ -5,8 +5,8 @@
 //   oplus_sc8547a.c and oplus_ap_voocphy.c, GPL-2.0-only): the SUPERVOOC session of the primary and secondary
 //   SC8547A: PHY arming, the VOOC frame ladder, the delivery monitor, the connector-temperature gate and the exits;
 //   and its PPS functions: the 2:1 engage, feed and disengage with the 5 s watchdog, and the two-pump share (the
-//   dual PPS sequence of TheMojoMan/oneplus-erhai-linux 110b27276c22);
-//   drivers/power/supply/erhai_pps.c (the PPS logic ported from the charger PPS handling of the same OnePlusOSS
+//   dual PPS sequence of TheMojoMan/oneplus-piano-linux 110b27276c22);
+//   drivers/power/supply/piano_pps.c (the PPS logic ported from the charger PPS handling of the same OnePlusOSS
 //   commit, Copyright (C) 2020-2022 Oplus, GPL-2.0-only; the pump window recovery after Oosl's analysis and draft):
 //   the pump side of the PPS engine (the cell table, the 2:1 servo, full, tail and the exits). The ADSP writes of
 //   the PPS engine belong to the charge model; the UFCS path is not ported.
@@ -19,7 +19,7 @@
 // points that the caller serialises:
 //   step()     the charge model's want (a new attachment detaches first, then the edges of sc8547a_serial_session,
 //              sc8547a_serial_buck_sample and the wired_online of sc8547a_probe_status), then whatever of
-//              sc8547_btb_work and sc8547_attach_work (for PPS, erhai_pps_update) is due; it returns the status
+//              sc8547_btb_work and sc8547_attach_work (for PPS, piano_pps_update) is due; it returns the status
 //              (sc8547a_probe_status, and the PPS request for the model to write) and the delay until it wants to
 //              run again,
 //   irq()      sc8547_irq_handler and sc8547_voocphy_isr, for a falling edge of the primary's interrupt line,
@@ -34,9 +34,9 @@
 #include "ChargePump.h"
 #include "PumpRegisters.h"
 
-namespace erhaipump {
-using erhaipower::PumpStatus;
-using erhaipower::PumpWant;
+namespace pianopump {
+using pianopower::PumpStatus;
+using pianopower::PumpWant;
 
 // Negative results, with the Linux errno values.
 enum : int {
@@ -214,7 +214,7 @@ public:
         btbOffline();
         btb_.tripped = false;
         responded_ = false;
-        exhausted_ = false;   // erhai_pps_detached
+        exhausted_ = false;   // piano_pps_detached
         rehandshakes = missedAsks = rxErrors = txErrors = 0;
         protection_ = false;
         chip_[0].faults = chip_[1].faults = 0;
@@ -275,7 +275,7 @@ private:
     static constexpr int kTempRangeHyst = 10, kTempRangeHigh = 20;
 
     // The PPS profile: sc8547a.c (SC8547_PPS_WATCHDOG_REG, SC8547_PPS_WATCHDOG_MS), the start, ramp and hold of the
-    // stock oplus_chg_pps.c, and the erhai_pps.c parameters.
+    // stock oplus_chg_pps.c, and the piano_pps.c parameters.
     static constexpr uint8_t kPpsWatchdog = 0x14;      // REG09: 2:1, watchdog 5 s (L168)
     static constexpr uint64_t kPpsWatchdogMs = 5000;
     // VBUS_OVP is 6 V + 50 mV a step (0x50 is the 10 V of init_device). The PPS profile writes the vendor's 0x71,
@@ -292,7 +292,7 @@ private:
     static constexpr uint64_t kPpsPollMs = 500;
     static constexpr int kPpsStartMv = 5500;           // PPS_START_DEF_VOL_MV (V47): a bus never above it never rose
     // pps_target_volt_mv: the first request. The charger firmware takes the APDO's range from the first voltage
-    // written (erhai_pps.c), so it is not the stock's 5.5 V seed (V2132); the walk starts from it.
+    // written (piano_pps.c), so it is not the stock's 5.5 V seed (V2132); the walk starts from it.
     static constexpr int kPpsTargetMv = 8400;
     static constexpr unsigned kPpsStartMa = 1000;      // PPS_START_DEF_CURR_MA_THIRD (V55, V1928-1934)
     static constexpr unsigned kPpsMaxMa = 5000;        // pps_target_curr_ma, pps_max_curr_ma
@@ -354,7 +354,7 @@ private:
         unsigned hotCount = 0;
         uint64_t due = 0;
     };
-    // The pump side of struct erhai_pps, and the PPS flags of sc8547a.c.
+    // The pump side of struct piano_pps, and the PPS flags of sc8547a.c.
     struct Pps {
         uint16_t minMv = 0, maxMv = 0, limitMa = 0;   // the source the session was opened for
         int capMv = 0;                                 // the request ceiling
@@ -372,7 +372,7 @@ private:
         uint64_t ackedAt = 0;
         uint64_t fedAt = 0, ibatOverSince = 0, slaveRetryAt = 0;
         int vbat = 0, ibat = 0, soc = 0, temp = 0;     // the gauge of this poll
-        const erhaipower::envelope::Curve *curve = nullptr;
+        const pianopower::envelope::Curve *curve = nullptr;
         unsigned idx = 0, curveMa = 0, samples = 0;
         int curveTemp = 0, curveSoc = 0, dir = 0, pending = 0;
         uint64_t overSince = 0;
@@ -428,12 +428,12 @@ private:
     // Monitor.
     State state_ = Off;
     uint64_t identifyDeadline_ = 0;
-    const erhaipower::envelope::Curve *curve_ = nullptr;
+    const pianopower::envelope::Curve *curve_ = nullptr;
     int curveTemp_ = 0, curveEntryTemp_ = 0, curveEntrySoc_ = 0;
     uint64_t curveNextSample_ = 0;
     unsigned curveFullCount_ = 0;
     bool curveSampled_ = false;
-    erhaipower::envelope::SvoocLcf lcf_;
+    pianopower::envelope::SvoocLcf lcf_;
     int curveTempBounds_[6] = {};
     unsigned thermalMa_ = 0, curveMa_ = 0;
     unsigned curveIdx_ = 0;
@@ -874,7 +874,7 @@ private:
             voocHead_ = kVooc3InvertHead;
             adapter_ = Vooc30;
         } else if (head == kVooc2Head || move == kVooc2Head) {
-            // The 0xA8 sync frame has a VOOC2 head for every adapter; erhai answers it with SVOOC framing.
+            // The 0xA8 sync frame has a VOOC2 head for every adapter; piano answers it with SVOOC framing.
             moveHead_ = head != kVooc2Head;
             voocHead_ = kSvoocInvertHead;
             adapter_ = Svooc;
@@ -958,7 +958,7 @@ private:
     // One curve row a frame, last row first.
     void handleAskBattSysProcess() {
         if (!askBattSys_ || askBattSys_ > 6) return;
-        const uint8_t *row = erhaipower::envelope::svoocBattSys[askBattSys_ - 1];
+        const uint8_t *row = pianopower::envelope::svoocBattSys[askBattSys_ - 1];
         writeMesgMask(kTx0Bit3To7, tx_[0], uint8_t(row[0] | row[1] << 1 | row[2] << 2 | row[3] << 3 | row[4] << 4));
         writeMesgMask(kTx1Bit0To1, tx_[1], uint8_t(row[5] | row[6] << 1));
         if (askBattSys_ == 1) {
@@ -1080,7 +1080,7 @@ private:
             if (cmd == kAskCurrentLevel) requestMissed();
             return valid;
         }
-        if (cmd == kAskBattSysProcess && curveSent_ && !buckReady_) recheck_ = true;   // erhai_charge_try_recheck
+        if (cmd == kAskBattSysProcess && curveSent_ && !buckReady_) recheck_ = true;   // piano_charge_try_recheck
         if (cmd == kAskFastchgOrNot && enable_ && curveSent_ && buckReady_) {
             allowSent_ = true;
             write16(chip_[0], sc8547a::kPredata, kIsVbusOkPredataSvooc);
@@ -1225,7 +1225,7 @@ private:
     }
     // The SOC/temperature table is chosen once per handshake; rows descend after four 500 ms observations.
     bool autoUpdateCurve(int soc, int temp, int mv, int ibus, bool entering) {
-        using namespace erhaipower::envelope;
+        using namespace pianopower::envelope;
         curveSampled_ = false;
         if (entering || !curve_) curveEntrySoc_ = soc;
         const Curve *raw = select(curveEntrySoc_, temp);
@@ -1425,7 +1425,7 @@ private:
         state_ = Deliver;
         if (curveSent_) {
             allowDeadline_ = now_ + kIdentifyMs;
-            recheck_ = true;   // erhai_charge_recheck
+            recheck_ = true;   // piano_charge_recheck
         }
     }
     int serialArmUcp(Chip &c) {
@@ -1515,7 +1515,7 @@ private:
     }
     // The delivery backstop: feed, hard-stop on a fault or over-limit reading, judge full, keep the pair sharing.
     void deliverTick(const Input &in, int gret, int gsoc, int gtemp, int gvbat, int ibat, int vbus) {
-        using erhaipower::envelope::cellCv;
+        using pianopower::envelope::cellCv;
         Chip &m = chip_[0], &s = chip_[1];
         const int cpbat = getVbat(m);   // cell plus the delivery IR drop
         const int cibus = getIbus(m);
@@ -1556,7 +1556,7 @@ private:
         if (gret || gvbat <= kCellMinValidMv || cpbat <= 0 || vbus <= 0 || cibus < 0 || slaveMa < 0 ||
             (!gret && gvbat >= kCellOvpMv) || !autoUpdateCurve(gsoc, gtemp, cpbat, cibusTotal, false)) {
             if (!gret && gtemp >= 0 && gtemp < 510 && gvbat >= kCellOvpMv) {
-                tail_ = true;   // erhai_charge_tail_complete
+                tail_ = true;   // piano_charge_tail_complete
                 autoFinish("buck-tail");
             } else {
                 autoFinish("cell-envelope-or-adc");
@@ -1568,7 +1568,7 @@ private:
         if (cpEnabled_ && curveSampled_) curveFullCount_ = cpbat > fullMv ? curveFullCount_ + 1 : 0;
         const bool lowFull = cpEnabled_ && lcf_.update(gtemp, gvbat, ibat, now_);
         if (curveFullCount_ > 5 || lowFull) {
-            tail_ = true;   // erhai_charge_tail_complete
+            tail_ = true;   // piano_charge_tail_complete
             autoFinish(lowFull ? "low-current-full" : "cp-voltage-full");
             return;
         }
@@ -1659,7 +1659,7 @@ private:
         }
     }
 
-    // ---- PPS (erhai_pps.c and the PPS functions of sc8547a.c) ----
+    // ---- PPS (piano_pps.c and the PPS functions of sc8547a.c) ----
     //
     // The charge model writes every request (USB properties 34 and 35, VOLT then CURR) and the buck suspension
     // (ICL 0, in its entry sequence before the first request); the session publishes them in the status and reads
@@ -1735,16 +1735,16 @@ private:
         return PumpStatus::Idle;
     }
 
-    // The model's side of the session on every step: a changed source (erhai_pps_update with caps_changed), a
+    // The model's side of the session on every step: a changed source (piano_pps_update with caps_changed), a
     // refused request, the end of the entry sequence (its ICL = 0 acknowledged before its first request), and when
     // the current request was first seen acknowledged.
     void ppsWant(const PumpWant &w) {
-        // erhai_pps_available: another APDO or grant clears the exhaustion.
+        // piano_pps_available: another APDO or grant clears the exhaustion.
         if (exhausted_ && w.ppsLimitMa &&
             !sameSource(w, exhaustedSig_[0], exhaustedSig_[1], exhaustedSig_[2]))
             exhausted_ = false;
         if (!ppsRunning()) return;
-        // Another APDO ends the session (erhai_pps_update with caps_changed); a new grant on the same APDO
+        // Another APDO ends the session (piano_pps_update with caps_changed); a new grant on the same APDO
         // (property 36 is read once the firmware chose it, and may change) only moves the servo's target.
         if (w.ppsMinMv != pps_.minMv || w.ppsMaxMv != pps_.maxMv || !w.ppsLimitMa) {
             ppsExit("source-changed", Done);
@@ -1768,7 +1768,7 @@ private:
         }
     }
 
-    // erhai_pps_update.
+    // piano_pps_update.
     void ppsUpdate(const Input &in) {
         if (pps_.engaged && now_ > pps_.fedAt + kPpsWatchdogMs) ppsExit("pump-watchdog-deadline", Done);
         else ppsPoll(in);
@@ -1835,7 +1835,7 @@ private:
         } else if (rc == kETIMEDOUT && !pps_.rose) {
             ppsExit("vbus-not-rising", Declined);
         } else if (rc == kETIMEDOUT) {
-            // erhai_pps.c exhausted_apdo: no session again with these capabilities in this attachment.
+            // piano_pps.c exhausted_apdo: no session again with these capabilities in this attachment.
             exhausted_ = true;
             exhaustedSig_[0] = pps_.minMv;
             exhaustedSig_[1] = pps_.maxMv;
@@ -2100,7 +2100,7 @@ private:
     // pps_cell_limit: the SOC row fixed at the entry, the temperature with hysteresis, the entry refused at the
     // cell CV, one row on after 2500 ms above it, the current never raised within a table.
     unsigned ppsCellLimit(bool entering) {
-        using namespace erhaipower::envelope;
+        using namespace pianopower::envelope;
         Pps &p = pps_;
         const int lastTemp = p.curveTemp;
         if (entering || !p.curve) {
@@ -2160,7 +2160,7 @@ private:
         } else {
             p.fullSw = p.fullHw = 0;
         }
-        if (erhaipower::envelope::tempRegion(p.curveTemp) == erhaipower::envelope::kTempWarm &&
+        if (pianopower::envelope::tempRegion(p.curveTemp) == pianopower::envelope::kTempWarm &&
             mv > kPpsFullWarmMv) {
             if (++p.fullWarm >= kPpsFullCounts) return true;
         } else {
@@ -2222,4 +2222,4 @@ private:
         btb_.hotCount = 0;
     }
 };
-}  // namespace erhaipump
+}  // namespace pianopump

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Populate /run/erhai/boot/<os> TryExec symlinks from /proc/device-tree/chosen/erhai,installed-os."""
+"""Populate /run/piano/boot/<os> TryExec symlinks from /proc/device-tree/chosen/piano,installed-os."""
 import argparse
 import os
 from pathlib import Path
@@ -16,8 +16,8 @@ DESKTOP_TARGETS = (
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--dt-prop", type=Path, default=Path("/proc/device-tree/chosen/erhai,installed-os"))
-    parser.add_argument("--run-dir", type=Path, default=Path("/run/erhai/boot"))
+    parser.add_argument("--dt-prop", type=Path, default=Path("/proc/device-tree/chosen/piano,installed-os"))
+    parser.add_argument("--run-dir", type=Path, default=Path("/run/piano/boot"))
     parser.add_argument("--target", default="/usr/bin/boot-switch")
     args = parser.parse_args()
 

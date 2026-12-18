@@ -6,7 +6,7 @@
 #include <initializer_list>
 #include "McaInput.h"
 
-using namespace erhaipower;
+using namespace pianopower;
 
 struct Sink {
     McaInput in;
@@ -192,7 +192,9 @@ int main() {
     malformed.read(); malformed.read(104,6000); malformed.read(); malformed.read(104,6000);
     assert(!malformed.next());
     malformed.complete(); malformed.complete();
-    assert(!malformed.in.source.unmapped(malformed.c,malformed.now));
+    // OS4 grouped tuples with vendor PPS current (>5 A) stay available as unmapped offers
+    // for McaPolicy/McaPump row-level validation, while strict standard PD decode still rejects them.
+    assert(malformed.in.source.unmapped(malformed.c,malformed.now) && !malformed.c.valid && !malformed.c.pdos);
     assert(malformed.trace("invalid-list") && malformed.trace("3300/11000/6000"));
     malformed.in.source.begin(malformed.c,malformed.now,4,true);
     assert(malformed.trace(nullptr));

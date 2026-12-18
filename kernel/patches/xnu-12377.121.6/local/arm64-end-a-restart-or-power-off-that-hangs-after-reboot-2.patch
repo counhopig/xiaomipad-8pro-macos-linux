@@ -77,7 +77,7 @@ index 614cd8d..f87eb1e 100644
 +	sm8750_reboot_halt = halt != 0;
 +	sm8750_reboot_ns = sm8750_guard_uptime_ns();
 +	sm8750_restart_begin("reboot(2)", 0);
-+	printf("erhai-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
++	printf("piano-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
 +	    sm8750_reboot_ns / NSEC_PER_MSEC, sm8750_reboot_halt ? "power-off" : "restart", sm8750_reboot_grace_s);
 +}
 +
@@ -90,7 +90,7 @@ index 614cd8d..f87eb1e 100644
  	sm8750_guard_last_ns = now;
 +	if (sm8750_reboot_ns != 0 && !sm8750_guard_silent && now - sm8750_reboot_ns > (uint64_t)sm8750_reboot_grace_s * NSEC_PER_SEC) {
 +		sm8750_guard_silent = true;
-+		printf("erhai-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
++		printf("piano-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
 +		    (now - sm8750_reboot_ns) / NSEC_PER_SEC, sm8750_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
 +		delay(200000);
 +		(void)sm8750_psci_call(sm8750_reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
@@ -100,10 +100,10 @@ index 614cd8d..f87eb1e 100644
  		int stuck = sm8750_guard_check_cpus();
  		if (stuck >= 0) {
 @@ -1537,6 +1568,7 @@ static void
- erhai_boot_guard_init(void)
+ piano_boot_guard_init(void)
  {
  	uint32_t secs = 0, ping = 1, cpus = 1, reset_after = 0;
 +	PE_parse_boot_argn("sm8750-reboot-grace", &sm8750_reboot_grace_s, sizeof(sm8750_reboot_grace_s));
- 	if (!PE_parse_boot_argn("erhai-boot-guard", &secs, sizeof(secs)) || secs == 0) {
+ 	if (!PE_parse_boot_argn("piano-boot-guard", &secs, sizeof(secs)) || secs == 0) {
  		return;
  	}

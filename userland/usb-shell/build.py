@@ -20,11 +20,11 @@ def build(work):
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
                     '-syslibroot', sdk, '-o', target, obj, '-lSystem'], check=True)
     subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
-                    'org.erhai.sm8750-usb-shell', target], check=True)
+                    'org.piano.sm8750-usb-shell', target], check=True)
     target.chmod(0o755)
-    launch = root / 'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist'
+    launch = root / 'Library/LaunchDaemons/org.piano.sm8750-usb-shell.plist'
     launch.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copyfile(here / 'org.erhai.sm8750-usb-shell.plist', launch)
+    shutil.copyfile(here / 'org.piano.sm8750-usb-shell.plist', launch)
 
 
 if __name__ == '__main__':

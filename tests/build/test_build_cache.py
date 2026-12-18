@@ -425,7 +425,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
     def test_docker_vm_limits_requested_jobs(self):
         build = runpy.run_path(str(REPO / 'tools/build'))
-        with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, ERHAI_BUILD_JOBS='16'), \
+        with patch.object(sys, 'platform', 'darwin'), patch.dict(os.environ, PIANO_BUILD_JOBS='16'), \
              patch.object(subprocess, 'check_output', return_value='8'):
             self.assertEqual(build['build_jobs'](), '8')
             self.assertEqual(build['build_jobs'](16), '8')
@@ -728,9 +728,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         build_mod = runpy.run_path(str(REPO / 'tools/build'))
         merge, valid = build_mod['merge_boot_args'], build_mod['BOOT_ARG'].fullmatch
         with patch('sys.stdout', io.StringIO()):
-            self.assertEqual(merge('-v erhai-reset-after=900 a=1', ['erhai-reset-after=600', 'erhai-panic-test=1', '-v']),
-                             '-v erhai-reset-after=600 a=1 erhai-panic-test=1')
-        self.assertTrue(valid('erhai-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
+            self.assertEqual(merge('-v piano-reset-after=900 a=1', ['piano-reset-after=600', 'piano-panic-test=1', '-v']),
+                             '-v piano-reset-after=600 a=1 piano-panic-test=1')
+        self.assertTrue(valid('piano-reset-cause-sdam=0x6e') and valid('-v') and valid('a=b,c/d:e'))
         self.assertFalse(valid('a b') or valid('a="b"') or valid("a='b'") or valid('') or valid('a='))
 
     def test_drivers_py_drops_removed_legacy_cli_and_groups(self):
@@ -790,7 +790,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         b0 = build_mod['bluetooth_version']()
         for rel in (
-            'drivers/soc/bluetooth/ErhaiBtHciShim.h',
+            'drivers/soc/bluetooth/PianoBtHciShim.h',
             'drivers/soc/bluetooth/Sm8750Bluetooth.cpp',
             'pins/kernel.lock.toml',
         ):
@@ -812,7 +812,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         version = build['ir_version']
         base = version()
         ir = repo / 'drivers/board/piano/ir'
-        for name in ('ErhaiIR.cpp', 'ErhaiIR.json', 'upstream/PianoIR/IrBus.h',
+        for name in ('PianoIR.cpp', 'PianoIR.json', 'upstream/PianoIR/IrBus.h',
                      'upstream/PianoIR/PianoIR.cpp', 'tests/survey.cpp'):
             path = ir / name
             old = path.read_bytes()
@@ -863,30 +863,30 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertEqual(len(u0), 64)
         self.assertEqual(len(w0), 64)
         self.assertEqual(len(r0), 64)
-        self.assertIn('usr/local/libexec/erhai-osk', util['REQUIRED'])
-        self.assertIn('Library/LaunchAgents/org.erhai.osk.plist', util['REQUIRED'])
-        self.assertIn('usr/local/libexec/erhai-thermald', util['BINARIES'])
-        self.assertIn('usr/local/libexec/erhai-thermald', util['REQUIRED'])
-        self.assertIn('Library/LaunchDaemons/org.erhai.thermald.plist', util['REQUIRED'])
+        self.assertIn('usr/local/libexec/piano-osk', util['REQUIRED'])
+        self.assertIn('Library/LaunchAgents/org.piano.osk.plist', util['REQUIRED'])
+        self.assertIn('usr/local/libexec/piano-thermald', util['BINARIES'])
+        self.assertIn('usr/local/libexec/piano-thermald', util['REQUIRED'])
+        self.assertIn('Library/LaunchDaemons/org.piano.thermald.plist', util['REQUIRED'])
         self.assertIn('Applications/PianoStatus.app/Contents/MacOS/PianoStatus', util['BINARIES'])
         self.assertIn('Applications/PianoStatus.app/Contents/MacOS/PianoStatus', util['REQUIRED'])
         for binary in ('Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag', 'usr/local/bin/hardware-diag'):
             self.assertIn(binary, util['BINARIES'])
             self.assertIn(binary, util['REQUIRED'])
-        agent = plistlib.loads((repo / 'userland/menubar/org.erhai.status.plist').read_bytes())
+        agent = plistlib.loads((repo / 'userland/menubar/org.piano.status.plist').read_bytes())
         self.assertEqual(agent['ProgramArguments'], ['/Applications/PianoStatus.app/Contents/MacOS/PianoStatus'])
         self.assertFalse(any('Camera' in path for path in util['REQUIRED']))
-        self.assertNotIn('usr/local/bin/erhai-pen', util['REQUIRED'])
-        self.assertNotIn('usr/local/bin/erhai-torch', util['BINARIES'])
-        self.assertNotIn('usr/local/bin/erhai-torch', util['REQUIRED'])
+        self.assertNotIn('usr/local/bin/piano-pen', util['REQUIRED'])
+        self.assertIn('usr/local/bin/piano-torch', util['BINARIES'])
+        self.assertIn('usr/local/bin/piano-torch', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/sm8750-torch', util['BINARIES'])
-        self.assertIn('Library/LaunchAgents/org.erhai.status.plist', util['REQUIRED'])
-        self.assertIn('usr/local/bin/erhai-bt-probe', util['DEV_BINARIES'])
-        self.assertIn('usr/local/bin/erhai-bt-probe', util['REQUIRED'])
-        self.assertNotIn('usr/local/bin/erhai-bt-probe', util['BINARIES'])
-        self.assertIn('usr/local/bin/erhai-abi-probe', util['DEV_BINARIES'])
-        self.assertIn('usr/local/bin/erhai-abi-probe', util['REQUIRED'])
-        self.assertNotIn('usr/local/bin/erhai-abi-probe', util['BINARIES'])
+        self.assertIn('Library/LaunchAgents/org.piano.status.plist', util['REQUIRED'])
+        self.assertIn('usr/local/bin/piano-bt-probe', util['DEV_BINARIES'])
+        self.assertIn('usr/local/bin/piano-bt-probe', util['REQUIRED'])
+        self.assertNotIn('usr/local/bin/piano-bt-probe', util['BINARIES'])
+        self.assertIn('usr/local/bin/piano-abi-probe', util['DEV_BINARIES'])
+        self.assertIn('usr/local/bin/piano-abi-probe', util['REQUIRED'])
+        self.assertNotIn('usr/local/bin/piano-abi-probe', util['BINARIES'])
 
         # Utilities track userland sources (including usb-shell patch, osk, bt-probe and abi-probe), diagnostics, and VERSION.
         for rel in (
@@ -894,19 +894,19 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/torch/main.c',
             'userland/torch/args.h',
             'userland/usb-shell/sm8750-usb-shell.c',
-            'userland/osk/erhai-osk.m',
-            'userland/thermald/erhai-thermald.c',
+            'userland/osk/piano-osk.m',
+            'userland/thermald/piano-thermald.c',
             'userland/thermald/build.py',
             'userland/menubar/main.m',
             'userland/menubar/build.py',
-            'userland/bt-probe/erhai-bt-probe.m',
+            'userland/bt-probe/piano-bt-probe.m',
             'userland/bt-probe/build.py',
-            'userland/abi-probe/erhai-abi-probe.c',
+            'userland/abi-probe/piano-abi-probe.c',
             'userland/diag/DiagApp.m',
             'userland/diag/DiagCore.m',
             'userland/diag/Recording.h',
             'userland/diag/StorageBenchmark.h',
-            'userland/menubar/org.erhai.status.plist',
+            'userland/menubar/org.piano.status.plist',
         ):
             p = repo / rel
             orig = p.read_text()
@@ -1021,7 +1021,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('keyboard', groups)
         original = manifest.read_text()
         for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera'),
-                             ('dp', 'Sm8750Dp'), ('video', 'Sm8750Video'), ('ir', 'ErhaiIR')]:
+                             ('dp', 'Sm8750Dp'), ('video', 'Sm8750Video'), ('ir', 'PianoIR')]:
             with self.subTest(module=module):
                 self.assertIn(name, groups)
                 manifest.write_text(original.replace(f'\n{module}\n', '\n'))
@@ -1155,13 +1155,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         st0 = build_mod['storage_version']()
         u0 = util_mod['version']()
         self.assertNotEqual(fw0_ram, fw0_esp)
-        self.assertIn('ErhaiBootMailbox', col_mod['MODULES'])
+        self.assertIn('PianoBootMailbox', col_mod['MODULES'])
         self.assertIn('usr/local/bin/boot-switch', util_mod['BINARIES'])
         self.assertIn('usr/local/bin/boot-switch', util_mod['REQUIRED'])
         for persistent in (False, True):
             art_names = [rel for rel, _ in build_mod['_driver_artifacts'](self.root / 'out', 'storage', persistent)]
-            self.assertIn('native-kexts/ErhaiBootMailbox', art_names)
-            self.assertIn('native-kexts/ErhaiBootMailbox.json', art_names)
+            self.assertIn('native-kexts/PianoBootMailbox', art_names)
+            self.assertIn('native-kexts/PianoBootMailbox.json', art_names)
 
         shared_fw_files = [
             'pins/firmware.lock.toml',
@@ -1213,17 +1213,17 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(util_mod['version'](), u0)
         layout_file.write_text(orig_layout)
 
-        # Scoped board.toml: [boot.stage0] sdam_offset invalidates firmware + utilities and feeds ADT /chosen/erhai-boot;
+        # Scoped board.toml: [boot.stage0] sdam_offset invalidates firmware + utilities and feeds ADT /chosen/piano-boot;
         # unrelated [thermal] invalidates neither.
         board_file = repo / 'boards/piano/board.toml'
         orig_board = board_file.read_text()
-        self.assertNotIn('erhai-boot', orig_board)
+        self.assertNotIn('piano-boot', orig_board)
         id_out = self.root / 'board-identity.toml'
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=True)
         id_cfg = tomllib.loads(id_out.read_text())
-        self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u32'], {'installed-os': 0})
-        self.assertEqual(id_cfg['adt']['chosen']['erhai-boot']['u64'],
+        self.assertEqual(id_cfg['adt']['chosen']['piano-boot']['u32'], {'installed-os': 0})
+        self.assertEqual(id_cfg['adt']['chosen']['piano-boot']['u64'],
                          {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x4b})
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
@@ -1239,14 +1239,14 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(util_mod['version'](), u0)
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
-        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['chosen']['erhai-boot']['u64']['sdam-stage-offset'], 0x71)
+        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['chosen']['piano-boot']['u64']['sdam-stage-offset'], 0x71)
         board_file.write_text(orig_board.replace('sdam_of_suffix = "pmic@0/nvram@7100"', 'sdam_of_suffix = "pmic@0/nvram@7000"'))
         self.assertNotEqual(util_mod['version'](), u0)
         board_file.write_text(orig_board.replace('sdam_offset = 0x50', 'sdam_offset = 0x68'))
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
-        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['chosen']['erhai-boot']['u64']['sdam-offset'], 0x68)
-        board_file.write_text(orig_board + '\n[adt.chosen.erhai-boot.u64]\nsdam-offset = 0x50\n')
+        self.assertEqual(tomllib.loads(id_out.read_text())['adt']['chosen']['piano-boot']['u64']['sdam-offset'], 0x68)
+        board_file.write_text(orig_board + '\n[adt.chosen.piano-boot.u64]\nsdam-offset = 0x50\n')
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}), \
                 self.assertRaisesRegex(ValueError, 'derived from \\[boot.stage0\\]'):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
@@ -1256,8 +1256,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         col0 = build_mod['collection_link_version'](False, '0' * 64, build_mod['driver_versions']())
         for rel in (
             'boot/stage0/handoff.h',
-            'drivers/common/boot-mailbox/ErhaiBootMailbox.cpp',
-            'drivers/common/boot-mailbox/ErhaiBootMailbox.json',
+            'drivers/common/boot-mailbox/PianoBootMailbox.cpp',
+            'drivers/common/boot-mailbox/PianoBootMailbox.json',
             'drivers/common/boot-mailbox/compile.py',
         ):
             p = repo / rel
@@ -1286,20 +1286,20 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                 entry_path.parent.mkdir(parents=True, exist_ok=True)
                 entry_path.write_bytes(b'stub')
         (fake_out / 'graphics/NativeAdrenoMetal.bundle/Info.plist').write_bytes(b'plist')
-        for helper in ('adreno-firmware', 'erhai-metal-probe'):
+        for helper in ('adreno-firmware', 'piano-metal-probe'):
             (fake_out / 'graphics' / helper).write_bytes(b'bin')
         tools_lock = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
-        plist = repo / 'image/org.erhai.boot-healthy.plist'
+        plist = repo / 'image/org.piano.boot-healthy.plist'
         orig_plist = plist.read_text()
         # The cache test needs no proprietary firmware.
         self.enterContext(patch.dict(desk_mod["desktop_recipe"].__globals__, firmware_entries=lambda inputs: (), video_firmware=lambda inputs: None))
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             prof0 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w0')
-        self.assertIn('System/Library/LaunchAgents/org.erhai.boot-healthy.plist', prof0.read_text())
+        self.assertIn('System/Library/LaunchAgents/org.piano.boot-healthy.plist', prof0.read_text())
         staged = {f['path']: f for f in tomllib.loads(prof0.read_text())['file']}
-        self.assertNotIn('System/Library/LaunchDaemons/org.erhai.offline-services.plist', staged)
-        self.assertNotIn('opt/erhai/libexec/erhai-offline-services', staged)
-        self.assertNotIn('erhai-offline-services', prof0.read_text())
+        self.assertNotIn('System/Library/LaunchDaemons/org.piano.offline-services.plist', staged)
+        self.assertNotIn('opt/piano/libexec/piano-offline-services', staged)
+        self.assertNotIn('piano-offline-services', prof0.read_text())
         self.assertNotIn('com.apple.security.cryptexd', prof0.read_text())
         pk0 = vol_mod['project_cache_key'](desk_mod['_recipe_volume_digests'](prof0)['Project'], tools_lock)
         plist.write_text(orig_plist + '<!-- changed -->\n')

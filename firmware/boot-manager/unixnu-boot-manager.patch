@@ -6,12 +6,12 @@ index 4b1e737..65ec1d9 100644
    switch (Entry->Action) {
      case UniXNUActionReset:
        UniXNULog ("action: reset");
-+      ErhaiMenuNoteHealthyExit ();
++      PianoMenuNoteHealthyExit ();
        gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
        break;
      case UniXNUActionShutdown:
        UniXNULog ("action: shutdown");
-+      ErhaiMenuNoteHealthyExit ();
++      PianoMenuNoteHealthyExit ();
        gRT->ResetSystem (EfiResetShutdown, EFI_SUCCESS, 0, NULL);
        break;
      case UniXNUActionExit:
@@ -19,10 +19,10 @@ index 4b1e737..65ec1d9 100644
        return EFI_SUCCESS;
 +    case UniXNUActionAndroid:
 +      UniXNULog ("action: android");
-+      return ErhaiBootActionAndroid ();
++      return PianoBootActionAndroid ();
 +    case UniXNUActionFastboot:
 +      UniXNULog ("action: fastboot");
-+      return ErhaiBootActionFastboot ();
++      return PianoBootActionFastboot ();
      default:
        break;
    }
@@ -48,7 +48,7 @@ index 4b1e737..65ec1d9 100644
    }
  
 +  if ((Entry->Type != UniXNUEntryXnu) && (Entry->ArgsFile != NULL)) {
-+    Status = ErhaiLoadEntryArgs (Entry->Volume, Entry->ArgsFile, Entry->Args, &LoadedArgs);
++    Status = PianoLoadEntryArgs (Entry->Volume, Entry->ArgsFile, Entry->Args, &LoadedArgs);
 +    if (EFI_ERROR (Status)) {
 +      UniXNULog ("boot: cannot read args_file %s: %r", Entry->ArgsFile, Status);
 +      goto Done;
@@ -74,8 +74,8 @@ index 4b1e737..65ec1d9 100644
    }
  
    UniXNULog ("boot: starting %s", Entry->Path);
-+  ErhaiBeforeStartEntry (Entry->Id);
-+  ErhaiMenuWatchdogKick ();
++  PianoBeforeStartEntry (Entry->Id);
++  PianoMenuWatchdogKick ();
    ExitData     = NULL;
    ExitDataSize = 0;
    Status       = gBS->StartImage (Image, &ExitDataSize, &ExitData);
@@ -145,7 +145,7 @@ index 59db487..6f19d9a 100644
    Entry->Volume = Config->Volume;
    AsciiSPrint (Origin, sizeof (Origin), "entry %a", (Entry->Id != NULL) ? Entry->Id : "?");
 +  if (TomlGetString (Table, "volume", NULL) != NULL) {
-+    Entry->Volume = ErhaiFindPartitionByName (TomlGetString (Table, "volume", NULL));
++    Entry->Volume = PianoFindPartitionByName (TomlGetString (Table, "volume", NULL));
 +    if (Entry->Volume == NULL) {
 +      ConfigError (Config, "%a: volume '%a' not found", Origin, TomlGetString (Table, "volume", NULL));
 +    }
@@ -187,7 +187,7 @@ index 59db487..6f19d9a 100644
    Config->EntryCount -= Actions;
  
    Found = 0;
-+  if (ErhaiHasEmbeddedDarwinBundle ()) {
++  if (PianoHasEmbeddedDarwinBundle ()) {
 +    Entry = GrowArray ((VOID **)&Config->Entries, &Config->EntryCount, sizeof (UNIXNU_ENTRY));
 +    if (Entry != NULL) {
 +      Found++;
@@ -262,7 +262,7 @@ index 08f07b8..b56b407 100644
    }
  
 +  if (!EFI_ERROR (Status) && (Entry->Type == UniXNUEntryLinux)) {
-+    Status = ErhaiTransplantLinuxFdt (Tree);
++    Status = PianoTransplantLinuxFdt (Tree);
 +  }
 +
    if (!EFI_ERROR (Status)) {
@@ -322,85 +322,85 @@ index e3a1220..f20cd5e 100644
    );
  
 +EFI_STATUS
-+ErhaiBootActionAndroid (
++PianoBootActionAndroid (
 +  VOID
 +  );
 +
 +EFI_STATUS
-+ErhaiBootActionFastboot (
++PianoBootActionFastboot (
 +  VOID
 +  );
 +
 +VOID
-+ErhaiApplyStage0Handoff (
++PianoApplyStage0Handoff (
 +  IN OUT UNIXNU_CONFIG  *Config
 +  );
 +
 +UINT32
-+ErhaiGetInstalledOs (
++PianoGetInstalledOs (
 +  VOID
 +  );
 +
 +VOID
-+ErhaiMenuWatchdogKick (
++PianoMenuWatchdogKick (
 +  VOID
 +  );
 +
 +BOOLEAN
-+ErhaiHasEmbeddedDarwinBundle (
++PianoHasEmbeddedDarwinBundle (
 +  VOID
 +  );
 +
 +VOID
-+ErhaiMenuNoteHealthyExit (
++PianoMenuNoteHealthyExit (
 +  VOID
 +  );
 +
 +VOID
-+ErhaiBeforeStartEntry (
++PianoBeforeStartEntry (
 +  IN CONST CHAR8  *EntryId OPTIONAL
 +  );
 +
 +VOID
-+ErhaiAfterEntryReturned (
++PianoAfterEntryReturned (
 +  IN CONST CHAR8  *EntryId OPTIONAL
 +  );
 +
 +VOID
-+ErhaiHandleEntryFailed (
++PianoHandleEntryFailed (
 +  IN CONST UNIXNU_CONFIG  *Config,
 +  IN UINTN                FailedIndex,
 +  IN CONST UNIXNU_ENTRY   *Entry
 +  );
 +
 +BOOLEAN
-+ErhaiSelectAutoTarget (
++PianoSelectAutoTarget (
 +  IN  CONST UNIXNU_CONFIG  *Config,
 +  OUT UINTN                *OutIndex
 +  );
 +
 +UINTN
-+ErhaiGetResumeCountdownSec (
++PianoGetResumeCountdownSec (
 +  IN CONST UNIXNU_CONFIG  *Config
 +  );
 +
 +VOID
-+ErhaiEnterTerminal (
++PianoEnterTerminal (
 +  VOID
 +  );
 +
 +EFI_HANDLE
-+ErhaiFindPartitionByName (
++PianoFindPartitionByName (
 +  IN CONST CHAR8  *Name
 +  );
 +
 +EFI_STATUS
-+ErhaiTransplantLinuxFdt (
++PianoTransplantLinuxFdt (
 +  IN OUT VOID  *Tree
 +  );
 +
 +EFI_STATUS
-+ErhaiLoadEntryArgs (
++PianoLoadEntryArgs (
 +  IN  EFI_HANDLE    Volume,
 +  IN  CONST CHAR16  *ArgsFile,
 +  IN  CONST CHAR16  *ExtraArgs OPTIONAL,
@@ -558,7 +558,7 @@ index c54a57a..6df1e8f 100644
    UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
    UniXNUInjectAcpi (&Config, &Stats);
 +
-+  ErhaiApplyStage0Handoff (&Config);
++  PianoApplyStage0Handoff (&Config);
  
    UniXNUUiInit (&Config, &Ui);
  
@@ -606,7 +606,7 @@ index c54a57a..6df1e8f 100644
      //
      UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"'%s' returned: %r", Entry->Title, Status);
      UniXNULog ("menu: entry %u returned %r", (UINT32)Index, Status);
-+    ErhaiHandleEntryFailed (&Config, Index, Entry);
++    PianoHandleEntryFailed (&Config, Index, Entry);
      gBS->SetWatchdogTimer (0, 0, 0, NULL);
 -    Countdown = FALSE;
 +    MenuMode = UniXNUMenuAfterFailure;
@@ -642,7 +642,7 @@ index e3e4619..fd3fc80 100644
 +  OUT UINTN      *Signaled
 +  )
 +{
-+  ErhaiMenuWatchdogKick ();
++  PianoMenuWatchdogKick ();
 +  return gBS->WaitForEvent (EventCount, Events, Signaled);
 +}
 +
@@ -823,7 +823,7 @@ index e3e4619..fd3fc80 100644
 +  if (IsTools) {
 +    RemainingMs = -1;
 +  } else if (Mode == UniXNUMenuAfterFailure) {
-+    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++    if (PianoSelectAutoTarget (Config, &AutoIndex)) {
 +      CountdownTarget   = AutoIndex;
 +      CountdownTerminal = FALSE;
 +    } else {
@@ -834,7 +834,7 @@ index e3e4619..fd3fc80 100644
 +    if (HasInput) {
 +      RemainingMs = -1;
 +    } else {
-+      if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++      if (PianoSelectAutoTarget (Config, &AutoIndex)) {
 +        CountdownTarget   = AutoIndex;
 +        CountdownTerminal = FALSE;
 +      } else {
@@ -843,9 +843,9 @@ index e3e4619..fd3fc80 100644
 +      RemainingMs = (INTN)IdleLimitMs;
 +    }
 +  } else if (Config->Timeout == 0) {
-+    if (!ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++    if (!PianoSelectAutoTarget (Config, &AutoIndex)) {
 +      UniXNULog ("menu: timeout 0, no bootable system, entering terminal state");
-+      ErhaiEnterTerminal ();
++      PianoEnterTerminal ();
 +      return Config->DefaultIndex;
 +    }
 +    UniXNULog (
@@ -856,7 +856,7 @@ index e3e4619..fd3fc80 100644
 +    return AutoIndex;
    } else {
 -    RemainingMs = Config->Timeout * 1000;
-+    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++    if (PianoSelectAutoTarget (Config, &AutoIndex)) {
 +      CountdownTarget   = AutoIndex;
 +      CountdownTerminal = FALSE;
 +      RemainingMs       = Config->Timeout * 1000;
@@ -912,10 +912,10 @@ index e3e4619..fd3fc80 100644
 +    if (IsTools) {
 +      return 0;
 +    }
-+    if (ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++    if (PianoSelectAutoTarget (Config, &AutoIndex)) {
 +      return AutoIndex;
 +    }
-+    ErhaiEnterTerminal ();
++    PianoEnterTerminal ();
      return Config->DefaultIndex;
    }
  
@@ -964,7 +964,7 @@ index e3e4619..fd3fc80 100644
 +            UniXNULog ("menu: timeout, no bootable system, entering terminal state");
 +            gBS->SetTimer (Timer, TimerCancel, 0);
 +            gBS->CloseEvent (Timer);
-+            ErhaiEnterTerminal ();
++            PianoEnterTerminal ();
 +            return Config->DefaultIndex;
 +          }
 +          UniXNULog ("menu: timeout, booting %u", (UINT32)CountdownTarget);
@@ -980,14 +980,14 @@ index e3e4619..fd3fc80 100644
 +            Selected = 0;
 +            break;
 +          }
-+          if (!ErhaiSelectAutoTarget (Config, &AutoIndex)) {
++          if (!PianoSelectAutoTarget (Config, &AutoIndex)) {
 +            UniXNULog ("menu: idle timeout, no bootable system, entering terminal state");
 +            gBS->SetTimer (Timer, TimerCancel, 0);
 +            gBS->CloseEvent (Timer);
-+            ErhaiEnterTerminal ();
++            PianoEnterTerminal ();
 +            return Config->DefaultIndex;
 +          }
-+          UINTN  ResumeSec = ErhaiGetResumeCountdownSec (Config);
++          UINTN  ResumeSec = PianoGetResumeCountdownSec (Config);
 +          if (ResumeSec == 0) {
 +            UniXNULog ("menu: idle timeout, booting %u", (UINT32)AutoIndex);
 +            Selected = AutoIndex;
@@ -1410,7 +1410,7 @@ index 2128590..6d0504e 100644
    UiOcLike.c
 +  UiPicker.c
    Volume.c
-+  ErhaiBootBridge.c
++  PianoBootBridge.c
  
  [Packages]
 +  ArmPkg/ArmPkg.dec

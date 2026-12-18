@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host test of HidInput.h (the input port's command parser and line framing) and of the report layouts against the descriptors the
-// HID devices declare (package/ErhaiKeyboard/HidDescriptors.h): every report the parser builds must have the size and report ID
+// HID devices declare (package/PianoKeyboard/HidDescriptors.h): every report the parser builds must have the size and report ID
 // that a walk of the descriptor gives.
-//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../ErhaiKeyboard hid_input_host.cpp -o /tmp/hid_input_host && /tmp/hid_input_host
+//   c++ -std=c++20 -Wall -Wextra -Werror -I.. -I../../PianoKeyboard hid_input_host.cpp -o /tmp/hid_input_host && /tmp/hid_input_host
 #include "HidInput.h"
 #include "UsbHidDescriptors.h"
 #include "Wn8030Touchpad.h"
@@ -16,7 +16,7 @@ static int failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c); ++failures; } } while (0)
 
 static_assert(kKeyboardReportBytes == sm8750_hid::kKeyboardBytes && kConsumerReportBytes == sm8750_hid::kConsumerBytes &&
-              kPointerReportBytes == sm8750_hid::kPointerBytes, "report sizes are ErhaiKeyboard's");
+              kPointerReportBytes == sm8750_hid::kPointerBytes, "report sizes are PianoKeyboard's");
 static_assert(kReportKeyboard == sm8750_hid::kIdKeyboard && kReportConsumer == sm8750_hid::kIdConsumer, "report IDs");
 
 // Input report sizes (bytes, the ID byte included when the descriptor uses IDs) by report ID, from a HID 1.11 descriptor walk.
@@ -46,7 +46,7 @@ static std::map<unsigned, unsigned> inputReports(const uint8_t *d, unsigned n)
 
 static HidCommand parse(const char *s) { return parseHidCommand(s); }
 
-// hid_input_host FILE: every line of FILE must parse (tooling/native/test_sm8750_input.py feeds it what erhai-buttons.py sends).
+// hid_input_host FILE: every line of FILE must parse (tooling/native/test_sm8750_input.py feeds it what piano-buttons.py sends).
 static int parseFile(const char *path)
 {
   FILE *f = std::fopen(path, "r");

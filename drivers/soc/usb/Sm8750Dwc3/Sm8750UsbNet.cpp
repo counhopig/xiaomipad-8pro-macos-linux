@@ -360,7 +360,7 @@ void netThread(void *arg, wait_result_t)
       for (unsigned i = 0; i < 3; ++i) last[i] = sum[i];
       char line[512];
       counts(line, sizeof line);
-      erhai_log::logLine("Sm8750Dwc3: net: ", line);
+      piano_log::logLine("Sm8750Dwc3: net: ", line);
     }
   }
 }

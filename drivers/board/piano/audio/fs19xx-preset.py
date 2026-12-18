@@ -3,7 +3,7 @@
 """Optionally embed a verified stock FourSemi fs19xx.fsm preset when staged locally.
 
 If no preset file is staged at build time, emits PIANO_FS19XX_EMBEDDED_PRESET=0 so
-ErhaiAudio loads the verified stock preset from the tablet ESP at runtime via NativeUfs.
+PianoAudio loads the verified stock preset from the tablet ESP at runtime via NativeUfs.
 """
 import hashlib
 import os

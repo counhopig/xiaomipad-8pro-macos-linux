@@ -4,9 +4,9 @@
 // SM8750 hardware specification: linux-sm8750 658c139dd9f3f51acd019545febb65f7a7956be2,
 // drivers/soundwire/qcom.c and the WCD9390 SDW port configuration.
 #include "SoundWire.h"
-#include "ErhaiMicBoard.h"
+#include "PianoMicBoard.h"
 
-namespace erhai {
+namespace piano {
 namespace {
 constexpr unsigned fifoStatus=0x5050, irqStatus=0x5000, irqClear=0x5008;
 constexpr unsigned transactionErrors=(1u<<4)|(1u<<5)|(1u<<6)|(1u<<7)|(1u<<9)|(1u<<19);

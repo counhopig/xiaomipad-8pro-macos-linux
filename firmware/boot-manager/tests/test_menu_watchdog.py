@@ -12,7 +12,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PATCH = HERE.parent / "unixnu-boot-manager.patch"
-LINKED = [HERE.parent / "ErhaiBootBridge.c", HERE.parent / "UiPicker.c"]
+LINKED = [HERE.parent / "PianoBootBridge.c", HERE.parent / "UiPicker.c"]
 FUNCTION = re.compile(r"^(?:[A-Za-z_][\w ]*[ *])?(\w+) ?\((?!.*;\s*$)")
 MAX_STALL_US = 1000000
 FEEDERS = {"MenuWait", "UniXNUBootEntry"}
@@ -59,14 +59,14 @@ def violations(lines):
     lines = list(lines)
     found = []
     wait = [l for l in lines if l[2] == "MenuWait"]
-    kick = [i for i, l in enumerate(wait) if l[3] == "  ErhaiMenuWatchdogKick ();"]
+    kick = [i for i, l in enumerate(wait) if l[3] == "  PianoMenuWatchdogKick ();"]
     waits = [i for i, l in enumerate(wait) if "WaitForEvent (" in l[3]]
     if not kick or not waits or kick[0] > waits[0]:
         found.append("MenuWait must feed the watchdog unconditionally before it waits")
     for path, number, function, text in lines:
         if re.search(r"\bWaitForEvent ?\(", text) and function != "MenuWait":
             found.append(f"{path}:{number}: {function or '?'} waits without MenuWait: {text.strip()}")
-        if re.match(r"\s+ErhaiMenuWatchdogKick ?\(", text) and function not in FEEDERS:
+        if re.match(r"\s+PianoMenuWatchdogKick ?\(", text) and function not in FEEDERS:
             found.append(f"{path}:{number}: {function or '?'} feeds the watchdog outside MenuWait: {text.strip()}")
         stall = re.search(r"\bStall ?\(\s*([^)]*)\)", text)
         if stall and not (stall.group(1).isdigit() and int(stall.group(1)) <= MAX_STALL_US):
@@ -84,8 +84,8 @@ class MenuWatchdog(unittest.TestCase):
         self.assertEqual(len(violations(boot_manager_lines(own))), 1)
 
     def test_rejects_a_conditional_feed(self):
-        gated = PATCH.read_text().replace("+  ErhaiMenuWatchdogKick ();\n+  return gBS->WaitForEvent",
-                                          "+  if (Feed) {\n+    ErhaiMenuWatchdogKick ();\n+  }\n"
+        gated = PATCH.read_text().replace("+  PianoMenuWatchdogKick ();\n+  return gBS->WaitForEvent",
+                                          "+  if (Feed) {\n+    PianoMenuWatchdogKick ();\n+  }\n"
                                           "+  return gBS->WaitForEvent", 1)
         self.assertEqual(violations(boot_manager_lines(gated)),
                          ["MenuWait must feed the watchdog unconditionally before it waits"])

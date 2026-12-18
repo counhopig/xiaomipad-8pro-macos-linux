@@ -61,7 +61,7 @@ STAGE0_META_MAGIC = b'STAGE0-META-V1\0\0'
 STAGE0_SDAM_BYTES = 8
 # XNU 0056 timed reset. The first piano desktop trial cleared SDAM2 and reset at 180 s.
 TRIAL_RESET_SECONDS = 180
-TRIAL_BOOT_ARGS = f'erhai-reset-after={TRIAL_RESET_SECONDS}'
+TRIAL_BOOT_ARGS = f'piano-reset-after={TRIAL_RESET_SECONDS}'
 TRIAL_RECONNECT_SECONDS = TRIAL_RESET_SECONDS + FASTBOOT_TIMEOUT
 SYSTEM_DISK_LIMIT = ('System disk transfer is preview-only on piano. Large sparse fastboot flashes have '
                      'disconnected after the erase. This installer does not include the RAM streaming transfer.')
@@ -175,7 +175,7 @@ class Installer:
         words = cmdline[1].split()
         need(any(token in words for token in CFG['cmdline_match']), 'Wrong board project ID')
         need('androidboot.serialno=' + self.args.serial in words, 'Serial port belongs to a different tablet')
-        need('rdinit=/init' in words and 'erhai.installer=1' in words, 'Not running the RAM installer')
+        need('rdinit=/init' in words and 'piano.installer=1' in words, 'Not running the RAM installer')
         mounts = raw.partition('\nMOUNTS\n')[2]
         need(not re.search(r'^/dev/(?:sd|disk/)', mounts, re.M), 'A storage filesystem is already mounted')
         self.raw = raw
@@ -255,22 +255,22 @@ class Installer:
             # A stock GPT alone does not prove a stock boot. Refuse installer, Linux and Stage 0 markers.
             raw_boot = (current / 'boot_a.img').read_bytes()
             head = raw_boot[:4096]
-            need(b'erhai.installer=1' not in head,
+            need(b'piano.installer=1' not in head,
                  'boot_a holds the RAM installer that an earlier installation put there before it stopped; it is not '
                  'the original Android boot. Run again with that installation\'s Android backup, '
                  '--android-backup EARLIER_WORK/backup/android, or first flash EARLIER_WORK/backup/current/boot_a.img '
                  'to boot_a')
-            need(b'erhai.boot=mainline' not in head, 'Current boot is Linux; supply --android-backup')
+            need(b'piano.boot=mainline' not in head, 'Current boot is Linux; supply --android-backup')
             need(STAGE0_META_MAGIC not in raw_boot, 'Current boot already carries Stage 0; supply --android-backup')
             source = 'current-stock-layout'
             for name in TRIPLET:
                 os.link(current / (name + '.img'), android / (name + '.img'))
         elif any(p.name == 'linux_rootfs' for p in self.table.parts):
-            source = 'erhai-switch-android-archive'
+            source = 'piano-switch-android-archive'
             self.channel.run('installer-device android-archive')
             try:
                 for name in TRIPLET:
-                    remote = '/run/linux/var/lib/erhai/switch/android/' + name.removesuffix('_a') + '.img'
+                    remote = '/run/linux/var/lib/piano/switch/android/' + name.removesuffix('_a') + '.img'
                     path = android / (name + '.img')
                     self.channel.download(remote, path)
                     expected = self.channel.run('sha256sum ' + quote(remote)).split()[0]
@@ -397,7 +397,7 @@ class Installer:
         elif any(p.name == 'linux_rootfs' for p in self.table.parts):
             self.preview('installer-device android-archive')
             for name in TRIPLET:
-                remote = '/run/linux/var/lib/erhai/switch/android/' + name.removesuffix('_a') + '.img'
+                remote = '/run/linux/var/lib/piano/switch/android/' + name.removesuffix('_a') + '.img'
                 self.preview('download ' + remote + ' -> ' + str(self.work / 'backup/android' / (name + '.img')))
                 self.preview('sha256sum ' + remote)
             self.preview('umount /run/linux')
@@ -456,7 +456,7 @@ class Installer:
             ]
             need(not modified_aux,
                  f'Live {", ".join(modified_aux)} differ from stock Android; this installer does not write those '
-                 'partitions. Restore stock Android first (e.g. tools/install restore-android or erhai-switch) before '
+                 'partitions. Restore stock Android first (e.g. tools/install restore-android or piano-switch) before '
                  f'installing --layout {self.args.layout}')
         rehook = not (keep and self.keeps_boot(backup_dir / 'current/boot_a.img'))
         if rehook:
@@ -559,7 +559,7 @@ class Installer:
         self.preview('installer-device sensors')
         self.preview('download /run/sensors/persist.tar -> ' + str(self.work / 'sensors/persist.tar'))
         self.preview('sha256sum /run/sensors/persist.tar')
-        self.preview('make-erhai-sensor-pack.py -> ' + str(self.work / 'sensors/piano-sensors.pack'))
+        self.preview('make-piano-sensor-pack.py -> ' + str(self.work / 'sensors/piano-sensors.pack'))
 
     def sensor_pack(self):
         """This tablet's sensor pack, built on the host from its persist registry and SoC identity; the RAM
@@ -722,7 +722,7 @@ class Installer:
         """
         esp = CFG['disk'] + str(table.part('macos_esp').number)
         boot_sha = digest(boot_target)
-        trial_args = f'{TRIAL_BOOT_ARGS} erhai-reset-to=bootloader'
+        trial_args = f'{TRIAL_BOOT_ARGS} piano-reset-to=bootloader'
         trial_toml = self.work / 'unixnu-trial.toml'
         trial_toml.write_text(
             menu_config.generate_unixnu_toml(
@@ -842,7 +842,7 @@ class Installer:
     def linux_next(self):
         print('Linux partitions are created; populate linux_rootfs and linux_data without rewriting boot_a:')
         print('NEXT Stage tools/boot-switch/linux/install (DESTDIR=<mounted-rootfs>) into your Ubuntu rootfs so '
-              '/boot/erhai is populated, then erase and flash linux_rootfs and linux_data in fastboot:')
+              '/boot/piano is populated, then erase and flash linux_rootfs and linux_data in fastboot:')
         for name in ('linux_rootfs', 'linux_data'):
             print('  ' + shlex.join([*self.fb.base, 'erase', name]))
             print('  ' + shlex.join([*self.fb.base, '-S', '256M', 'flash', name, f'/path/to/{name}.img']))
@@ -1005,7 +1005,7 @@ class Installer:
                 '# piano-update-trial\n' + menu_config.generate_unixnu_toml(
                     trial_systems,
                     board_config=self.board_toml,
-                    macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS + " erhai-reset-to=bootloader"),
+                    macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS + " piano-reset-to=bootloader"),
                 ),
                 encoding='utf-8',
             )

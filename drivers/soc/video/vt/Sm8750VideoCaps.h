@@ -61,7 +61,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     "avc1",
     "avcC",
     "Sm8750Video native AVC",
-    "org.erhai.sm8750video.decoder.avc",
+    "org.piano.sm8750video.decoder.avc",
     "avc",
   },
   {
@@ -79,7 +79,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     "hvc1",
     "hvcC",
     "Sm8750Video native HEVC Main Main10",
-    "org.erhai.sm8750video.decoder.hevc",
+    "org.piano.sm8750video.decoder.hevc",
     "hevc",
   },
   {
@@ -97,7 +97,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     "vp09",
     "vpcC",
     "Sm8750Video native VP9",
-    "org.erhai.sm8750video.decoder.vp9",
+    "org.piano.sm8750video.decoder.vp9",
     "vp9",
   },
   {
@@ -115,7 +115,7 @@ constexpr CodecCaps kCodecs[kCodecCount] = {
     "av01",
     "av1C",
     "Sm8750Video native AV1 Main",
-    "org.erhai.sm8750video.decoder.av1",
+    "org.piano.sm8750video.decoder.av1",
     "av1",
   },
 };

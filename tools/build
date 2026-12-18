@@ -175,7 +175,7 @@ def docker_ncpu():
 
 def build_jobs(requested=None):
     if requested is None:
-        requested = max(1, int(os.environ.get('ERHAI_BUILD_JOBS') or os.cpu_count() or 8))
+        requested = max(1, int(os.environ.get('PIANO_BUILD_JOBS') or os.cpu_count() or 8))
     return str(min(requested, docker_ncpu()) if sys.platform == 'darwin' else requested)
 
 
@@ -436,7 +436,7 @@ def input_version():
 def power_version():
     board = load_board()
     # [power] includes [power.pump]; the pump driver also reads [usb.host] and checks [thermal] connector names;
-    # the board pen charger driver reads [stylus.charger] and links ErhaiPower.
+    # the board pen charger driver reads [stylus.charger] and links PianoPower.
     inputs = {
         'power': board['power'],
         'usb_host': board['usb']['host'],
@@ -522,7 +522,7 @@ def bluetooth_version():
 def ir_version():
     state = hashlib.sha256(audio_tools()['compiler_inputs']('ir'))
     folder = board_driver('ir')
-    for rel in ('ErhaiIR.cpp', 'ErhaiIR.json', 'upstream/PianoIR/IrBus.h'):
+    for rel in ('PianoIR.cpp', 'PianoIR.json', 'upstream/PianoIR/IrBus.h'):
         path = folder / rel
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -548,19 +548,19 @@ def extra_version(name):
 DRIVER_MODULES = {
     'gpu': ['Sm8750Gpu'],
     'usb': ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'],
-    'backlight': ['ErhaiBacklight', 'Sm8750Dpu', 'NativeGopDisplay'],
-    'touch': ['ErhaiTouch'],
-    'ir': ['ErhaiIR'],
-    'input': ['ErhaiButtons'],
+    'backlight': ['PianoBacklight', 'Sm8750Dpu', 'NativeGopDisplay'],
+    'touch': ['PianoTouch'],
+    'ir': ['PianoIR'],
+    'input': ['PianoButtons'],
     'thermal': ['Sm8750Thermal'],
     'policy': ['Sm8750Policy'],
     'video': ['Sm8750Video'],
     'sensors': ['Sm8750Sensors'],
     'bluetooth': ['Sm8750Bluetooth'],
     'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'],
-    'audio': ['ErhaiAdsp', 'ErhaiAudio', 'ErhaiAudioOutput'],
-    'power': ['ErhaiPower', 'ErhaiPump', 'ErhaiPenCharger'],
-    'keyboard': ['ErhaiKeyboard'],
+    'audio': ['PianoAdsp', 'PianoAudio', 'PianoAudioOutput'],
+    'power': ['PianoPower', 'PianoPump', 'PianoPenCharger'],
+    'keyboard': ['PianoKeyboard'],
     'torch': ['Sm8750Torch'],
     'dp': ['Sm8750Dp'],
     'camera': ['Sm8750Camera'],
@@ -599,7 +599,7 @@ def driver_versions(inputs=None):
 def _driver_artifacts(output, group, persistent=False):
     objects = output / 'native-kexts'
     if group == 'storage':
-        common = ['ARMPlatformStandIn', 'NativeRamBlock', 'SoftwareAES', 'ErhaiBootMailbox']
+        common = ['ARMPlatformStandIn', 'NativeRamBlock', 'SoftwareAES', 'PianoBootMailbox']
         items = [(f'native-kexts/{n}', objects / n) for n in common]
         items += [(f'native-kexts/{n}.json', objects / f'{n}.json') for n in common]
         if persistent:
@@ -1105,7 +1105,7 @@ def firmware_version(esp, memory_map, board_config=None):
     board_cfg = tomllib.loads(board_config.read_text())
     layout = _layout_names()
     fw_board = {
-        'spmi': (board_cfg['adt']['chosen'].get('torch') or board_cfg['adt']['chosen']['erhai-torch'])['u64'],
+        'spmi': (board_cfg['adt']['chosen'].get('torch') or board_cfg['adt']['chosen']['piano-torch'])['u64'],
         'input': board_cfg['input'],
         'boot': board_cfg.get('boot', {}),
         'product_name': board_cfg['adt']['product']['string']['product-name'],
@@ -1128,7 +1128,7 @@ def firmware_version(esp, memory_map, board_config=None):
     files += ['firmware/boot-manager/generated/PickerAssets.h']
     files += ['boot/darwin/DarwinBoot/' + name for name in ('Entry.S', 'BootArgs.h', 'WindowSize.h', 'DarwinBoot.c')]
     if esp:
-        files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Erhai.h', 'drivers/soc/ufs/SmmuTakeover.h']
+        files += ['tools/uefi-ufs-stage.py', 'drivers/soc/ufs/Piano.h', 'drivers/soc/ufs/SmmuTakeover.h']
         files += sorted(p.relative_to(REPO).as_posix() for p in (REPO / 'firmware/ufs-loader').iterdir()
                         if p.is_file() and p.suffix in ('.c', '.cpp', '.h', '.inf'))
     for name in files:
@@ -1385,11 +1385,11 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' sm8750-gpu-idle={gpu["idle_mode"]} sm8750-gpu-idle-ddr={gpu["idle_ddr_level"]}')
         rtc_off = board['rtc']['sdam_offset']
         sleep_cfg = board['sleep']
-        args += ' erhai-backlight=2 sm8750-rotate=3 native-gop-display-builtin=1 erhai-buttons=1 sm8750-cpuidle=2'
+        args += ' piano-backlight=2 sm8750-rotate=3 native-gop-display-builtin=1 piano-buttons=1 sm8750-cpuidle=2'
         args += f' sm8750-rtc=1 sm8750-rtc-sdam-offset={rtc_off:#x}'
         if board['reset']['cause_record']:
-            args += f' erhai-reset-cause-sdam={board["sleep"]["sdam_poll_offset"] + 6:#x}'   # the wake-reason byte's high half
-        args += f' erhai-panic-record={config["ramoops_base"] + board["reset"]["panic_record_offset"]:#x}'
+            args += f' piano-reset-cause-sdam={board["sleep"]["sdam_poll_offset"] + 6:#x}'   # the wake-reason byte's high half
+        args += f' piano-panic-record={config["ramoops_base"] + board["reset"]["panic_record_offset"]:#x}'
         # sm8750-gpu-cohtest=1: the GPU self-test proves cached IO coherence (the Adreno SMMU is dma-coherent in Linux's
         # sm8750.dtsi) and then maps GPU-writable shared buffers cached and coherent instead of uncached.
         # Sleep defaults aligned with Linux sm8750.dtsi (domain_ss3 0x0200c354: 7.2 ms entry+exit, 10.15 ms min-residency;
@@ -1403,7 +1403,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                  f' sm8750-sleep-hall-gpio={sleep_cfg["hall_gpio"]} sm8750-sleep-kbd-gpio={sleep_cfg["kbd_gpio"]}'
                  f' sm8750-gpu-suspend=1 sm8750-gpu-cohtest=1 native-ufs-suspend=1 sm8750-wifi-sleepoff=2 sm8750-bt=1'
                  f' bt_pcie_srs=2 bt-transport-override=3')
-        args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 sm8750-dpu-pcc=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 erhai-port-events=1'
+        args += ' sm8750-dpu=2 sm8750-dpu-flip=4 native-gop-display-flip=1 native-gop-display-flip-lossless=1 sm8750-dpu-pcc=1 sm8750-dpu-ahb-vote=1 native-gop-display-night-shift=1 native-gop-display-shot=1 piano-port-events=1'
         args += ' sm8750-sensors=4'
         args += ' sm8750-usb-handoff=1 sm8750-usb-smmu=2 sm8750-usbhost=4 sm8750-usbhost-handoff=6 sm8750-usbhost-a2=1'
         if board_name() == 'piano':
@@ -1416,9 +1416,9 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args = f'-v pstore-console={console:#x} pstore-console-size={config["console_size"]:#x}'
     args += f' sm8750-usb-shell={int(development)} sm8750-usb-hid={int(development)}'
     if reset_after:
-        args += f' erhai-reset-after={reset_after}'
+        args += f' piano-reset-after={reset_after}'
     else:
-        args += ' erhai-boot-guard=180 erhai-boot-guard-exec=WindowServer erhai-reset-to=normal'
+        args += ' piano-boot-guard=180 piano-boot-guard-exec=WindowServer piano-reset-to=normal'
     if boot_args:
         args = merge_boot_args(args, boot_args)
     command += ['--boot-args', args]
@@ -1690,7 +1690,7 @@ def _graphics_cache_items(output):
     return [
         ('NativeAdrenoMetal.bundle', gfx / 'NativeAdrenoMetal.bundle'),
         ('adreno-firmware', gfx / 'adreno-firmware'),
-        ('erhai-metal-probe', gfx / 'erhai-metal-probe'),
+        ('piano-metal-probe', gfx / 'piano-metal-probe'),
     ]
 
 

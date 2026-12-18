@@ -35,7 +35,7 @@ LAYOUTS = {
     "android-linux-macos": ("macos", "linux", "android"),
 }
 EXT4_DRIVER_PATH = "/EFI/UniXNU/Ext4Dxe.efi"
-LINUX_BOOT_DIR = "/boot/erhai"
+LINUX_BOOT_DIR = "/boot/piano"
 
 
 @dataclass(frozen=True)

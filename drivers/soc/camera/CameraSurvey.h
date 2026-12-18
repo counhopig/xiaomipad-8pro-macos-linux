@@ -469,7 +469,7 @@ inline const char *railRefusal(const Survey &s, unsigned i, bool blind)
 // This describes TLMM mux, output enable and latch only. It does not establish pad ownership or voltage.
 inline const Pin *highControlPin(const Survey &s, Sensor which)
 {
-#ifdef ERHAI_CAMERA_REAR_RESET_GPIO
+#ifdef PIANO_CAMERA_REAR_RESET_GPIO
   const unsigned reset = which == Sensor::rear ? kPinRearReset : kPinFrontReset;
   const unsigned avdd = which == Sensor::rear ? kPinRearAvdd : kPinFrontAvdd;
   if (pinDrivenHigh(s.pins[reset].cfg, s.pins[reset].io)) return &kPins[reset];

@@ -10,7 +10,7 @@
 
 namespace {
 
-using namespace erhaipump::usbss;
+using namespace pianopump::usbss;
 
 struct MockUsbss {
     std::map<uint16_t, uint8_t> regs;

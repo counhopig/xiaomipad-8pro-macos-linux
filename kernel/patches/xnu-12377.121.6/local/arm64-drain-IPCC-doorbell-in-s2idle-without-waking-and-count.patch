@@ -157,7 +157,7 @@ index d7352d1..541ee5d 100644
 +/*
 + * IPCC SPI 229 (INTID 261) is not a system wakeup source: clear pending doorbell
 + * signals in place following Linux drivers/mailbox/qcom-ipcc.c (qcom_ipcc_irq_fn),
-+ * count them, and return to s2idle. ErhaiAdsp drains the GLINK FIFO unconditionally
++ * count them, and return to s2idle. PianoAdsp drains the GLINK FIFO unconditionally
 + * on wake so no messages are lost.
 + */
 +static void

@@ -5,8 +5,8 @@
 #include "AdrenoPM4.h"
 #include <IOKit/IOLib.h>
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-#include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
-extern "C" ErhaiTraceRing erhai_trace_gpu;
+#include "FrameTrace.h"   /* piano: the frame timeline ring (Sm8750Gpu.cpp), off by default */
+extern "C" PianoTraceRing piano_trace_gpu;
 extern "C" int proc_selfpid(void);
 #endif
 
@@ -286,7 +286,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
     const size_t now_outstanding=outstandingLocked();
     if(now_outstanding>stats_.peak_jobs)stats_.peak_jobs=now_outstanding;
 #if defined(ADRENO830_MACOS) && !defined(ADRENO830_HOST_TEST)
-    ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuSubmit,value,uint32_t(proc_selfpid()),queue);
+    PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuSubmit,value,uint32_t(proc_selfpid()),queue);
 #endif
     *fence=value;
     return kIOReturnSuccess;

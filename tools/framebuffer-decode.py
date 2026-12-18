@@ -74,7 +74,7 @@ def decode(snapshot, boot_tag=None):
      actual_tag, ticks, row_bytes, pixel_format, copies, header_crc) = fields
     if zlib.crc32(header[:60]) != header_crc:
         raise ValueError('header CRC32 mismatch after complementary-pair vote')
-    if (magic, version) not in ((b'ERHAIFB2', 2), (b'ERHAIFB3', 3)) or header_bytes != HEADER.size:
+    if (magic, version) not in ((b'PIANOFB2', 2), (b'PIANOFB3', 3)) or header_bytes != HEADER.size:
         raise ValueError('unsupported framebuffer record')
     if pixel_format not in (FORMATS if version == 3 else (1,)) or copies != COPIES or not (1 <= width <= 1024 and 1 <= height <= 1024):
         raise ValueError('invalid framebuffer format or geometry')

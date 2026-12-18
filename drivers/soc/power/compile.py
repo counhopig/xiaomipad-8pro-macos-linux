@@ -23,7 +23,7 @@ def write_board_header(board_toml: Path, output: Path) -> bool:
 
     device_name = board.get('device_name', 'xiaomi-bq27z561' if is_piano else 'oplus-battmgr')
     manufacturer = board.get('manufacturer', 'Xiaomi' if is_piano else 'OnePlus')
-    pack_serial = board.get('pack_serial', 'PIANO-BATTERY-INTERNAL' if is_piano else 'ERHAI-BATTERY-INTERNAL')
+    pack_serial = board.get('pack_serial', 'PIANO-BATTERY-INTERNAL' if is_piano else 'PIANO-BATTERY-INTERNAL')
     if len(pack_serial) != 22:
         raise ValueError('[power] pack_serial must be 22 ASCII characters')
 
@@ -51,28 +51,28 @@ def write_board_header(board_toml: Path, output: Path) -> bool:
     output.write_text('\n'.join([
         '// SPDX-License-Identifier: BSD-2-Clause-Patent',
         '#pragma once',
-        f'#define ERHAI_PMIC_CHANNEL {json.dumps(board["glink_channel"])}',
-        f'#define ERHAI_UCSI_CONNECTOR {board["ucsi_connector"]}',
-        f'#define ERHAI_FIXED_PD_MV {board["fixed_pd_mv"]}',
-        f'#define ERHAI_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
-        f'#define ERHAI_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
-        f'#define ERHAI_OTG_BOOST_MA {board["otg_boost_ma"]}',
+        f'#define PIANO_PMIC_CHANNEL {json.dumps(board["glink_channel"])}',
+        f'#define PIANO_UCSI_CONNECTOR {board["ucsi_connector"]}',
+        f'#define PIANO_FIXED_PD_MV {board["fixed_pd_mv"]}',
+        f'#define PIANO_PD_INPUT_MAX_UA {board["fixed_pd_max_input_ua"]}',
+        f'#define PIANO_PUMP_SOURCE_5V_UA {board["pump_source_5v_input_ua"]}',
+        f'#define PIANO_OTG_BOOST_MA {board["otg_boost_ma"]}',
         f'#define PIANO_MCA_OS4_METADATA {digests}',
-        f'#define ERHAI_POWER_DEVICE_NAME {json.dumps(device_name)}',
-        f'#define ERHAI_POWER_MANUFACTURER {json.dumps(manufacturer)}',
-        f'#define ERHAI_POWER_PACK_SERIAL {json.dumps(pack_serial)}',
-        f'#define ERHAI_POWER_CAPACITY_MAH {capacity_mah}u',
-        f'#define ERHAI_POWER_MIN_FULL_MAH {min_full_mah}',
-        f'#define ERHAI_POWER_USE_BQ27Z561 {1 if direct_gauges else 0}',
-        f'#define ERHAI_POWER_ALLOW_OPLUS_BATTMGR {1 if allow_oplus else 0}',
-        f'#define ERHAI_POWER_TLMM {tlmm:#x}ULL',
+        f'#define PIANO_POWER_DEVICE_NAME {json.dumps(device_name)}',
+        f'#define PIANO_POWER_MANUFACTURER {json.dumps(manufacturer)}',
+        f'#define PIANO_POWER_PACK_SERIAL {json.dumps(pack_serial)}',
+        f'#define PIANO_POWER_CAPACITY_MAH {capacity_mah}u',
+        f'#define PIANO_POWER_MIN_FULL_MAH {min_full_mah}',
+        f'#define PIANO_POWER_USE_BQ27Z561 {1 if direct_gauges else 0}',
+        f'#define PIANO_POWER_ALLOW_OPLUS_BATTMGR {1 if allow_oplus else 0}',
+        f'#define PIANO_POWER_TLMM {tlmm:#x}ULL',
         f'#define PIANO_MCA_CONNECTORS {", ".join(json.dumps(n) for n in connectors)}',
         f'#define PIANO_MCA_PUMP_ADDRESS {pump.get("address", 0):#x}u',
-        f'#define ERHAI_POWER_GAUGE_ADDR {gauge_addr:#x}u',
-        f'#define ERHAI_POWER_GAUGE_A_SDA {gauge_pins[0][0]}u',
-        f'#define ERHAI_POWER_GAUGE_A_SCL {gauge_pins[0][1]}u',
-        f'#define ERHAI_POWER_GAUGE_B_SDA {gauge_pins[1][0]}u',
-        f'#define ERHAI_POWER_GAUGE_B_SCL {gauge_pins[1][1]}u',
+        f'#define PIANO_POWER_GAUGE_ADDR {gauge_addr:#x}u',
+        f'#define PIANO_POWER_GAUGE_A_SDA {gauge_pins[0][0]}u',
+        f'#define PIANO_POWER_GAUGE_A_SCL {gauge_pins[0][1]}u',
+        f'#define PIANO_POWER_GAUGE_B_SDA {gauge_pins[1][0]}u',
+        f'#define PIANO_POWER_GAUGE_B_SCL {gauge_pins[1][1]}u',
         '',
     ]))
     return direct_gauges
@@ -87,19 +87,19 @@ def main() -> None:
     work.mkdir(exist_ok=True)
     here = Path(__file__).resolve().parent
     board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
-    direct_gauges = write_board_header(board_toml, work / 'ErhaiPowerBoard.h')
+    direct_gauges = write_board_header(board_toml, work / 'PianoPowerBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
-    sources = [here / 'ErhaiPower.cpp', here / 'PowerSource.cpp',
+    sources = [here / 'PianoPower.cpp', here / 'PowerSource.cpp',
                here / 'protocol/BatteryBattmgr.c', here / 'Sm8750Power/PortEvents.c']
     if direct_gauges:
         sources.append(here / 'PianoCharging/PianoPower/ChargePolicy.c')
         sources.append(here / 'PianoCharging/PianoPower/ChargePumpSession.c')
         sources.append(here / 'PianoCharging/PianoPower/ChargeMipps.c')
     drivers['compile_driver'](
-        'ErhaiPower',
+        'PianoPower',
         sources,
         [here, here / 'protocol', work, here / 'Sm8750Power', repo / 'drivers/common/tlmm'],
-        descriptor=here / 'ErhaiPower.json',
+        descriptor=here / 'PianoPower.json',
     )
 
 

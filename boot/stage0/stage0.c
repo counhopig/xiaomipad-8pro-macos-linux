@@ -11,7 +11,7 @@
  * Hardware register specification (Linux 658c139dd9f3f51acd019545febb65f7a7956be2):
  *   - drivers/spmi/spmi-pmic-arb.c: PMIC arbiter v7 EE 0 observer channels,
  *     PMIC_ARB_MAX_PERIPHS_V7 (1024) and PMIC_ARB_TIMEOUT_US (1000 us).
- *   - arch/arm64/boot/dts/qcom/sm8750-erhai.dts: PON KPDPWR/RESIN (active high)
+ *   - arch/arm64/boot/dts/qcom/sm8750-piano.dts: PON KPDPWR/RESIN (active high)
  *     and PM8550 GPIO6 volume-down (active low, debounce-interval = 15 ms).
  *
  * Built as a single translation unit in .text with -mcmodel=tiny, strict alignment,
@@ -111,7 +111,7 @@ static stage0_u64 read_ticks(void)
 	return t;
 }
 
-/* Linux drivers/spmi/spmi-pmic-arb.c & sm8750-erhai.dts microsecond wait via cntvct_el0. */
+/* Linux drivers/spmi/spmi-pmic-arb.c & sm8750-piano.dts microsecond wait via cntvct_el0. */
 static void wait_us(stage0_u32 us)
 {
 	stage0_u64 freq, span, start;
@@ -270,7 +270,7 @@ static int s0_sdam_write8(void *ctx, stage0_u8 reg, stage0_u8 val)
 	return spmi_write8(c->m, c->apid, reg, val);
 }
 
-/* ---- Buttons (sm8750-erhai.dts: PON active-high, PM8550 GPIO6 active-low, 15 ms debounce) ---- */
+/* ---- Buttons (sm8750-piano.dts: PON active-high, PM8550 GPIO6 active-low, 15 ms debounce) ---- */
 
 static unsigned sample_keys(const struct stage0_meta *m, int pon_apid, int gpio_apid)
 {
@@ -297,7 +297,7 @@ static unsigned sample_keys(const struct stage0_meta *m, int pon_apid, int gpio_
 /*
  * Normal boot adds zero wait when no volume key is held on the initial read.
  * When a volume key reads asserted, confirm across the 15 ms debounce interval
- * from Linux arch/arm64/boot/dts/qcom/sm8750-erhai.dts (debounce-interval = <15>,
+ * from Linux arch/arm64/boot/dts/qcom/sm8750-piano.dts (debounce-interval = <15>,
  * three follow-up samples 5000 us apart).
  */
 static unsigned read_keys(const struct stage0_meta *m, int pon_apid, int gpio_apid)
