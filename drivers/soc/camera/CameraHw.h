@@ -78,15 +78,15 @@ constexpr unsigned kGdscPollUs = 2000;
 constexpr uint32_t kCcDrvAhb = 0x113c4, kCcDrvXo = 0x113c0, kCcGdscClk = 0x1137c, kCcSleepClk = 0x11398;
 // Branches (CBCR offsets; all BRANCH_HALT: CLK_OFF follows the enable within Linux's bound).
 constexpr uint32_t kCcCamTopAhb = 0x113ac, kCcCamTopFastAhb = 0x1139c, kCcCoreAhb = 0x11360, kCcCci0 = 0x11284, kCcCci1 = 0x112a0,
-                   kCcCsid = 0x112d8, kCcCsidCsiphyRx = 0x10020, kCcRearPhy = pianocamera::phyBranch(PIANO_CAMERA_REAR_PHY), kCcRearTimer = pianocamera::phyTimerBranch(PIANO_CAMERA_REAR_PHY),
-                   kCcFrontPhy = pianocamera::phyBranch(PIANO_CAMERA_FRONT_PHY), kCcFrontTimer = pianocamera::phyTimerBranch(PIANO_CAMERA_FRONT_PHY), kCcCamnocRtAxi = 0x11300, kCcIfeLite = 0x11168,
+                   kCcCsid = 0x112d8, kCcCsidCsiphyRx = 0x10020, kCcRearPhy = smartsens::phyBranch(PIANO_CAMERA_REAR_PHY), kCcRearTimer = smartsens::phyTimerBranch(PIANO_CAMERA_REAR_PHY),
+                   kCcFrontPhy = smartsens::phyBranch(PIANO_CAMERA_FRONT_PHY), kCcFrontTimer = smartsens::phyTimerBranch(PIANO_CAMERA_FRONT_PHY), kCcCamnocRtAxi = 0x11300, kCcIfeLite = 0x11168,
                    kCcIfeLiteAhb = 0x111a8, kCcIfeLiteCsid = 0x11194, kCcIfeLiteCphyRx = 0x111a4, kCcTfe0Main = 0x11030;
 constexpr unsigned kBranchPollUs = 500;
 // RCGs (CMD at +0: bit 31 ROOT_OFF, bit 1 ROOT_EN, bit 0 UPDATE; CFG at +4: 4:0 half divider (2 d - 1; 0 and 1 divide by 1), 10:8
 // source, 13:12 M/N mode; M +8, N +0xc, D +0x10). Source 0 is the XO (19.2 MHz) in every camcc parent map and in cambistmclkcc's;
 // the reset value of CFG is 0: XO, undivided.
 constexpr uint32_t kCcSlowAhbRcg = 0x10100, kCcFastAhbRcg = 0x100dc, kCcCci0Rcg = 0x1126c, kCcCphyRxRcg = 0x11068, kCcCsidRcg = 0x112c0,
-                   kCcRearTimerRcg = pianocamera::phyTimerRcg(PIANO_CAMERA_REAR_PHY), kCcFrontTimerRcg = pianocamera::phyTimerRcg(PIANO_CAMERA_FRONT_PHY), kCcCamnocRtAxiRcg = 0x112e8, kCcIfeLiteRcg = 0x11150,
+                   kCcRearTimerRcg = smartsens::phyTimerRcg(PIANO_CAMERA_REAR_PHY), kCcFrontTimerRcg = smartsens::phyTimerRcg(PIANO_CAMERA_FRONT_PHY), kCcCamnocRtAxiRcg = 0x112e8, kCcIfeLiteRcg = 0x11150,
                    kCcIfeLiteCsidRcg = 0x1117c, kCcXoRcg = 0x11364;
 constexpr uint32_t kRcgRootOff = 1u << 31, kRcgRootEn = 1u << 1, kRcgUpdate = 1u << 0;
 constexpr uint32_t kRcgCfg = 4, kRcgM = 8, kRcgN = 0xc, kRcgD = 0x10;
@@ -275,7 +275,7 @@ constexpr SensorFacts kSensors[2] = {
 };
 #ifndef PIANO_CAMERA_REAR_RESET_GPIO
 // Only the host SmartSens model has a PMIC rear reset and a front AVDD LDO.
-constexpr pianocamera::BoardSensor kSensorBoards[] = {
+constexpr smartsens::BoardSensor kSensorBoards[] = {
  {PIANO_CAMERA_REAR_ADDRESS,PIANO_CAMERA_REAR_MCLK,PIANO_CAMERA_REAR_MCLK_HZ,PIANO_CAMERA_REAR_PHY,PIANO_CAMERA_REAR_LINK_HZ,PIANO_CAMERA_LANES,PIANO_CAMERA_REAR_SDA,PIANO_CAMERA_REAR_SCL,0,PIANO_CAMERA_REAR_RESET_PPID},
  {PIANO_CAMERA_FRONT_ADDRESS,PIANO_CAMERA_FRONT_MCLK,PIANO_CAMERA_FRONT_MCLK_HZ,PIANO_CAMERA_FRONT_PHY,PIANO_CAMERA_FRONT_LINK_HZ,PIANO_CAMERA_LANES,PIANO_CAMERA_FRONT_SDA,PIANO_CAMERA_FRONT_SCL,PIANO_CAMERA_FRONT_RESET_GPIO,0},
 };
@@ -340,9 +340,9 @@ constexpr L3Branch kL3Branches[] = {
   {"ife-lite-cphy-rx", kCcIfeLiteCphyRx, true}, {"qdss-debug-xo", kCcQdssDebugXo, true},
 };
 constexpr unsigned kL3BranchCount = sizeof kL3Branches / sizeof kL3Branches[0], kL3BranchPhy = 1, kL3BranchTimer = 2;
-inline uint32_t csiphyBranch(unsigned n) { return pianocamera::phyBranch(n); }
-inline uint32_t csiTimerBranch(unsigned n) { return pianocamera::phyTimerBranch(n); }
-inline uint32_t csiTimerRcg(unsigned n) { return pianocamera::phyTimerRcg(n); }
+inline uint32_t csiphyBranch(unsigned n) { return smartsens::phyBranch(n); }
+inline uint32_t csiTimerBranch(unsigned n) { return smartsens::phyTimerBranch(n); }
+inline uint32_t csiTimerRcg(unsigned n) { return smartsens::phyTimerRcg(n); }
 
 // --- the votes (package/include/Sm8750MmVotes.h): CAMCC's power domains MMCX and MXC at low_svs (DT camcc required-opps; its PLLs
 // run on MXC). MXC is voted (nothing else natively holds it). MMCX is not: the boot display's vote (DRV-2, NOM_L1, which the lit

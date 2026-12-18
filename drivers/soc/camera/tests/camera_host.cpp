@@ -1051,7 +1051,7 @@ struct TestOps {
   };
   bool rearReset(bool high) {
     CHECK(PIANO_CAMERA_REAR_RESET_PPID==0x88c);
-    bool ok=pianocamera::pmicReset(high,
+    bool ok=smartsens::pmicReset(high,
       [&](uint8_t reg,uint8_t &value) { value=b.resetRegs[reg]; return true; },
       [&](uint8_t reg,uint8_t value) { b.resetRegs[reg]=value; return true; });
     b.rearReleased=ok && high;
@@ -1388,7 +1388,7 @@ static void testFailures() {
     verify(r.b);
   }
   std::map<unsigned,uint8_t> regs;
-  CHECK(!pianocamera::pmicReset(true,[&](uint8_t,uint8_t &v){v=0xff;return true;},
+  CHECK(!smartsens::pmicReset(true,[&](uint8_t,uint8_t &v){v=0xff;return true;},
                                    [&](uint8_t r,uint8_t v){regs[r]=v;return true;}));
 }
 static void testClient() {

@@ -527,7 +527,7 @@ class Ops {
     if (a.apid < 0 || a.owner != 0) return false;
     Region channel = {};
     if (!mapRegion(channel, 0x0c500000ull + uint64_t(a.apid)*0x1000, 0x20)) return false;
-    const bool ok = pianocamera::pmicReset(high,
+    const bool ok = smartsens::pmicReset(high,
       [&](uint8_t reg, uint8_t &value) { return pmicRead(nullptr,a.apid,reg,&value,1)==0; },
       [&](uint8_t reg, uint8_t value) {
         return sm8750spmi::write([&](uint32_t off) { return rd32(channel.va+off); },

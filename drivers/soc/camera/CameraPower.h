@@ -668,8 +668,8 @@ class Session {
     const unsigned mclkPin = rear_ ? kPinRearMclk : kPinFrontMclk;
     if (!pinFunc(mclkPin, "MCLK pin")) return fail(kStepPins, Failure::allowlist);
     if (stopHere(kStepPins)) return false;
-    new (sensorStorage_) pianocamera::SmartSens<Adapter>(adapter_, kSensorBoards[rear_ ? 0 : 1],
-        rear_ ? pianocamera::Sensor::rear : pianocamera::Sensor::front);
+    new (sensorStorage_) smartsens::SmartSens<Adapter>(adapter_, kSensorBoards[rear_ ? 0 : 1],
+        rear_ ? smartsens::Sensor::rear : smartsens::Sensor::front);
     sensorConstructed_ = true;
     if (!device().powerOn()) return fail(kStepId, r_.id && r_.id != f_->idValue ? Failure::idMismatch : Failure::idRead);
     r_.idOk = true;
@@ -704,28 +704,28 @@ class Session {
 
   struct Adapter {
     Session *session;
-    bool vote(pianocamera::Rail rail, bool on) {
+    bool vote(smartsens::Rail rail, bool on) {
       auto &s = *session;
       unsigned i = 0;
       switch (rail) {
-      case pianocamera::Rail::dovdd: i=s.rear_ ? kRailRearVddio : kRailFrontVddio; break;
-      case pianocamera::Rail::rearDvdd: i=kRailRearVddd; break;
-      case pianocamera::Rail::frontDvdd: i=kRailFrontDvdd; break;
-      case pianocamera::Rail::avdd: i=s.rear_ ? kRailRearAfvdd : kRailFrontAvdd; break;
-      case pianocamera::Rail::phyRear: i=kRailL3i; break;
-      case pianocamera::Rail::phyFront: i=kRailL1f; break;
-      case pianocamera::Rail::phyPll: i=kRailCsiphy1p2; break;
+      case smartsens::Rail::dovdd: i=s.rear_ ? kRailRearVddio : kRailFrontVddio; break;
+      case smartsens::Rail::rearDvdd: i=kRailRearVddd; break;
+      case smartsens::Rail::frontDvdd: i=kRailFrontDvdd; break;
+      case smartsens::Rail::avdd: i=s.rear_ ? kRailRearAfvdd : kRailFrontAvdd; break;
+      case smartsens::Rail::phyRear: i=kRailL3i; break;
+      case smartsens::Rail::phyFront: i=kRailL1f; break;
+      case smartsens::Rail::phyPll: i=kRailCsiphy1p2; break;
       default: return false;
       }
       if (on) {
-        const int step = rail==pianocamera::Rail::dovdd ? kStepRailFirst :
-            (rail==pianocamera::Rail::rearDvdd || rail==pianocamera::Rail::frontDvdd) ? kStepAvdd : kStepRails;
+        const int step = rail==smartsens::Rail::dovdd ? kStepRailFirst :
+            (rail==smartsens::Rail::rearDvdd || rail==smartsens::Rail::frontDvdd) ? kStepAvdd : kStepRails;
         if (!s.railOn(i, step)) return false;
         return sharedRail(i) || !s.stopHere(step);
       }
       unsigned before=s.r_.offWarnings; s.railOff(i); return s.r_.offWarnings==before;
     }
-    bool reset(const pianocamera::BoardSensor &, bool high) {
+    bool reset(const smartsens::BoardSensor &, bool high) {
       auto &s=*session;
       const bool ok = s.rear_ ? s.ops.rearReset(high) : !s.u_.pin[kPinFrontReset] ?
           s.pinOut(kPinFrontReset, high, "front reset") : s.pinLevel(kPinFrontReset, high, "front reset");
@@ -747,9 +747,9 @@ class Session {
     }
     bool write(unsigned, unsigned reg, unsigned bytes, unsigned value) { return session->sensorWrite(reg,bytes,value); }
   } adapter_{this};
-  alignas(pianocamera::SmartSens<Adapter>) unsigned char sensorStorage_[sizeof(pianocamera::SmartSens<Adapter>)];
+  alignas(smartsens::SmartSens<Adapter>) unsigned char sensorStorage_[sizeof(smartsens::SmartSens<Adapter>)];
   bool sensorConstructed_ = false;
-  pianocamera::SmartSens<Adapter> &device() { return *reinterpret_cast<pianocamera::SmartSens<Adapter> *>(sensorStorage_); }
+  smartsens::SmartSens<Adapter> &device() { return *reinterpret_cast<smartsens::SmartSens<Adapter> *>(sensorStorage_); }
   SensorResult r_;
   Undo u_;
   Survey found_;

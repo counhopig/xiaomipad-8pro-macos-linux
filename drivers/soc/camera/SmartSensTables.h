@@ -6,7 +6,7 @@
 // commit 74ba8ddb4dc8fd930841b6802053b4362b59ce46; Android bus captures.
 #pragma once
 #include <stdint.h>
-namespace pianocamera {
+namespace smartsens {
 struct Register { uint16_t address; uint8_t value; };
 inline constexpr Register sc1300cs_mode[] = {
     {0x36e9, 0x80},
