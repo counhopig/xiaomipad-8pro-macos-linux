@@ -21,6 +21,7 @@ BINARIES = (
     'Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag',
     'usr/local/bin/piano-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
     'usr/local/libexec/piano-osk', 'usr/local/libexec/piano-thermald',
+    'usr/local/libexec/PianoCameraExtension.systemextension/Contents/MacOS/PianoCameraExtension',
 )
 DEV_BINARIES = ('usr/local/bin/piano-bt-probe', 'usr/local/bin/piano-abi-probe')
 REQUIRED = (
@@ -31,8 +32,11 @@ REQUIRED = (
     f'Applications/{STATUS_APP}.app/Contents/Resources/zh-Hans.lproj/Localizable.strings',
     'Applications/HardwareDiag.app/Contents/Info.plist',
     'Applications/HardwareDiag.app/Contents/Resources/AppIcon.icns',
+    'usr/local/libexec/PianoCameraExtension.systemextension/Contents/Info.plist',
+    'usr/local/libexec/PianoCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
     'Library/LaunchDaemons/org.piano.sm8750-usb-shell.plist',
     'Library/LaunchDaemons/org.piano.thermald.plist',
+    'Library/LaunchDaemons/org.piano.camera.extension.plist',
     'Library/LaunchAgents/org.piano.osk.plist',
     'Library/LaunchAgents/org.piano.status.plist',
 )
@@ -83,8 +87,10 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'torch', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'torch', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
+        PROJECT / 'drivers/soc/camera/piano/PianoCamera/PianoCameraABI.h',
+        PROJECT / 'drivers/soc/camera/piano/PianoCamera/CameraIsp.h',
     ]
     if sys.platform == 'darwin':
         paths.append(PROJECT / 'tools/build-support/darling_macos.py')
@@ -116,6 +122,8 @@ def _container_compile():
                         *(v for f in frameworks for v in ('-framework', f)), '-lSystem'], check=True)
         subprocess.run([signer, 'sign', '--config-file', '/dev/null', '--binary-identifier',
                         identifier, binary], check=True)
+    subprocess.run([sys.executable, PROJECT / 'userland/camera-extension/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/usb-shell/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/osk/build.py', work], check=True,

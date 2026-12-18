@@ -15,9 +15,13 @@ def build(recipe, package, glue, generated, output):
     source = Path(__file__).resolve().parent
     package, generated, output = map(lambda p: Path(p).resolve(), (package, generated, output))
     output.mkdir(parents=True, exist_ok=True)
+    tables_dir = source / 'piano/data/camera'
+    tables_gen = source / 'piano/tooling/camera/sensor-tables.py'
+    subprocess.run([sys.executable, str(tables_gen), 'check', str(tables_dir)], check=True)
+    subprocess.run([sys.executable, str(tables_gen), 'header', str(tables_dir), str(generated / 'CameraTables.h')], check=True)
     ccache = '/usr/bin/ccache'
     objects=[]
-    for file in (source/'Sm8750CameraSurvey.cpp', Path(glue).resolve()):
+    for file in (source/'piano/PianoCamera/Sm8750CameraPiano.cpp', Path(glue).resolve()):
         obj=output/(file.stem+'.o')
         args=iter(record['arguments']); command=[ccache] if os.access(ccache, os.X_OK) else []
         for arg in args:
@@ -28,8 +32,10 @@ def build(recipe, package, glue, generated, output):
                 value=next(args)
                 if not value.startswith('-W'): command += [arg,value]
             elif arg not in ('-MD','-MMD','-MP','-g') and not arg.startswith('-W'): command.append(arg)
-        for include in (source, generated, source.parents[1]/'common/include', package/'Sm8750Power',
-                        source.parents[1]/'common/rpmh', source.parents[1]/'common/smmu', source.parents[1]/'common/log'):
+        # Put piano/PianoCamera, generated CameraTables.h, and keyboard's PianoRscIrq.h/CmdDb.h first.
+        for include in (generated, source/'piano/PianoCamera', source.parents[1]/'board/piano/keyboard',
+                        source/'piano/include', source.parents[1]/'common/include', package/'Sm8750Power',
+                        source.parents[1]/'common/smmu', source.parents[1]/'common/log'):
             command += ['-I',str(include)]
         command += ['-DSM8750_KEXT_NAME="Camera"','-UTARGET_OS_OSX','-DTARGET_OS_OSX=1',
                     '-Wno-c99-designator','-Wno-reorder-init-list','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-missing-designated-field-initializers',

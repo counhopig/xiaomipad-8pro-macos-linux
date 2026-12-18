@@ -1,9 +1,16 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 [English](INTEGRATION.en.md)
 
-# 小米平板 8 Pro 相机只读检查
+# 小米平板 8 Pro 相机驱动与 CoreMediaIO 扩展
 
-默认启动时，内核集合里的 `Sm8750Camera` 不会接管设备。仅当启动参数中有且只有一个 `sm8750-camera=1` 时，`Sm8750CameraSurvey.cpp` 才会执行一次检查。裸参数、重复参数和其他值都会跳过检查。
+默认启动时，内核集合里的 `Sm8750Camera`（由 [Sm8750CameraPiano.cpp](piano/PianoCamera/Sm8750CameraPiano.cpp) 编译）不会接管设备，通过启动参数按级别逐步开启（同时兼容 `sm8750-camera*` 与 `piano-camera*` 前缀）：
+
+- `sm8750-camera=1`：只读检查（GCC、CAMCC、MCLKCC、CCI0、QUP2 SE1、10 根 TLMM 引脚、8 路 PMIC LDO 经 SPMI 观察通道、SMMU 流 `0x1c00`），不写入硬件。
+- `sm8750-camera=2`：在只读检查后按序为前后摄上电、读取芯片 ID（后摄 S5KJN1 `0x0000→0x38e1` / 前摄 OV32D40 `0x300a→0x5632`），随后按逆序完全断电复原（可用 `sm8750-camera-sensor=1|2|3` 选单摄或双摄）。
+- `sm8750-camera=3`：有界实机抓帧测试（RAW10 或 `sm8750-camera-pix=1` 走 Spectra TFE 980 硬件 ISP 1080p NV12，支持 GT9764 自动对焦与 AE/AWB），完成后自动断电复原。
+- `sm8750-camera=5`：常驻 `Sm8750CameraUserClient`（ABI v2 三槽 16 MiB 共享环，默认启用硬件 1080p30 NV12 与后摄连续自动对焦），配合 `userland/camera-extension`（`org.piano.camera.extension` LaunchDaemon）向 AVFoundation / CoreMediaIO 暴露前置与后置摄像头（Photo Booth / FaceTime / 浏览器）。
+
+> 注：以上级别仍需在实机上按 `1 → 2 → 3 → 5` 顺序逐级验证硬件供电、传感器 ID 与取景画面。
 
 ## 检查范围
 

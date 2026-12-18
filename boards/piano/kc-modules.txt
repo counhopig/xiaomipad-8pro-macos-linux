@@ -3,8 +3,8 @@
 #   NativeUfs        - native-ufs-root=1 (0/absent: observation-only, controller untouched)
 #   Sm8750Gpu        - sm8750-gpu=N (0/absent: probe() declines)
 #   Sm8750Video      - sm8750-video=0/absent declines the Iris probe, VT off by default
-#   Sm8750Camera    - sm8750-camera=1 reads GCC and TLMM only, otherwise disabled
-#   Sm8750Torch     - sm8750-torch=1 surveys only, 2 enables administrator control, otherwise disabled
+#   Sm8750Camera    - sm8750-camera=1 surveys, 2 probes S5KJN1/OV32D40 IDs, 3 captures test frames, 5 serves live ABI v2 (CoreMediaIO), otherwise disabled
+#   Sm8750Torch     - sm8750-torch=1 surveys only, 2 enables administrator torch (<=100 mA) and hardware-timed flash pulse (<=400 mA, <=300 ms), otherwise disabled
 #   Sm8750Dpu        - sm8750-dpu=N (0/absent: probe() declines; 1: survey/BOE GPIO100 check)
 #   PianoButtons     - piano-buttons=N (0/absent: probe() declines)
 #   Sm8750Thermal    - starts on IOPlatformExpertDevice (piano PMIH0108/PM8550 ADC connectors)

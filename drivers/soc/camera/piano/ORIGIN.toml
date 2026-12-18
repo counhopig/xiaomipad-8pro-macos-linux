@@ -26,6 +26,7 @@ paths = [
     "package/PianoCamera/CciMaster.h",
     "package/PianoCamera/Gt9764.h",
     "package/PianoCamera/LICENSE",
+    "package/PianoCamera/PianoCamera.cpp",
     "package/PianoCamera/PianoCameraABI.h",
     "package/PianoCamera/UPSTREAM",
     "package/PianoCamera/tests/camera_af_host.cpp",
