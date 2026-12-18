@@ -53,6 +53,7 @@
 | :---: | --- | --- |
 | ✅ | macOS 持久化冷启与双系统切换 | BOE 样机通过 v4 `boot_a`、UniXNU 与 `BOOT.BIN` 与 HyperOS 4.0.6.0 引导组件组合后已完成持久化冷启；`PianoStatus.app` 一键切换 Android 4.0.6.0（A 槽）与 Fastboot，以及重启后自动回到 macOS 均已实机验证通过。 |
 | ✅ | 显示 | BOE 面板以 3200×2136 进入桌面。[单层显示实测](docs/HOW-TO-START.md#指针与显示测试)中，指针残影消失，轻负载连续动画期间显示控制器平均每秒翻页 119.91 次。CSOT 面板初始化和时序仅通过主机模拟测试。 |
+| ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`，加载 `vpu35_4v.mbn`）已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264/HEVC 硬件编解码（实测 138–253 fps，0 SMMU 故障）。 |
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向 |
 | ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |
 | ✅ | 扬声器与麦克风 | 四路 FourSemi FS19xx 功放（本机 `fs19xx.fsm`）与 VA DMIC 麦克风已实测可用，逐声道定位待复测。 |

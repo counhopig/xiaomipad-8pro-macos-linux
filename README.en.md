@@ -53,6 +53,7 @@ Verified device: Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `g
 | :---: | --- | --- |
 | ✅ | Persistent macOS boot & dual-boot switch | Persistent cold boot with HyperOS 4.0.6.0 boot components (`v4 boot_a`, UniXNU, and `BOOT.BIN`), one-click `PianoStatus.app` restarts into Android 4.0.6.0 (slot A) and Fastboot, and automatic return to macOS on reboot are verified on the BOE tablet. |
 | ✅ | Display | BOE at 3200×2136. In a [single-layer RAM test](docs/HOW-TO-START.en.md#pointer-and-display-tests), the extra pointer disappeared and the display controller averaged 119.91 new frames/s during continuous light animation. CSOT initialization and timing have only been tested in a host simulation. |
+| ✅ | Hardware video codec (Iris VPU 3.5) | `Sm8750Video` (`sm8750-video=6 sm8750-video-vt=1` with `vpu35_4v.mbn`) verified on hardware: PAS 9 auth, 10/10 collapse/resume cycles, and zero-copy VideoToolbox 1080p H.264/HEVC hardware encode & decode (138–253 fps, 0 SMMU faults). |
 | ✅ | Touchscreen (NT36532E) | `drivers/board/piano/touch`: SPI2 16 MHz + GPIO100 dual-panel detection, BOE firmware `v0x13` + HW-CRC pass; `piano-touch-flip=2` built in for BOE Y-axis orientation |
 | ✅ | Wi-Fi & Bluetooth (WCN7860) | `Sm8750Wifi` (PCIe0 + 8 rails + OS4.0.6.0 firmware) and `Sm8750Bluetooth` (UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`) |
 | ✅ | Speakers & microphone | Four FourSemi FS19xx amps (local `fs19xx.fsm`) and the VA DMIC microphone work on hardware. Per-channel localization still awaits verification. |

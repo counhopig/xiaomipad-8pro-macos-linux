@@ -864,12 +864,17 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
     NSDictionary *vp = copyServiceProps(vid);
     if (vid != IO_OBJECT_NULL) IOObjectRelease(vid);
 
+    io_service_t vt = findService("AppleVideoToolboxParavirtualizationDriver");
+    NSDictionary *vtp = copyServiceProps(vt);
+    if (vt != IO_OBJECT_NULL) IOObjectRelease(vt);
+    BOOL vpuReady = (vp.count > 0 || vtp.count > 0);
+
     [det appendString:@"\n[Kernel Drivers]\n"];
     appendKV(det, @"Sm8750Gpu", gp.count > 0 ? @"已加载" : @"未发现");
-    appendKV(det, @"Sm8750Video (VPU)", vp.count > 0 ? @"已加载" : @"未发现");
+    appendKV(det, @"Sm8750Video (VPU)", vpuReady ? (vtp.count > 0 ? @"已加载 (VideoToolbox)" : @"已加载") : @"未发现");
 
     item.status = (dev != nil && gp.count > 0) ? DiagStatusOK : (dev != nil ? DiagStatusWarn : DiagStatusFail);
-    item.summary = dev ? [NSString stringWithFormat:@"%@ · VPU %@", dev.name, vp.count > 0 ? @"就绪" : @"离线"] : @"Metal 设备不可用";
+    item.summary = dev ? [NSString stringWithFormat:@"%@ · VPU %@", dev.name, vpuReady ? @"就绪" : @"离线"] : @"Metal 设备不可用";
     item.details = det;
     return item;
 }
