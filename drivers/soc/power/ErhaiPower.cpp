@@ -20,6 +20,7 @@
 #include <libkern/c++/OSString.h>
 extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
 #include <Sm8750TlmmPins.h>
+#include "McaPump.h"
 #endif
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSNumber.h>
@@ -56,6 +57,10 @@ static Runtime runtime;
 static bool portEvents;
 #if ERHAI_POWER_USE_BQ27Z561
 static McaMode mode;
+static bool cpBootOn;
+static McaPump mcaPump;
+static McaReadings lastMcaReadings;
+static bool hasLastMcaReadings;
 #endif
 static unsigned chargeLimit;
 static bool inputSuspend;
@@ -325,7 +330,59 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
     static const char *inhibitedBy;
     if (control.blocked() && !inhibitedBy)
         inhibitedBy = result.fault ? result.reason : "exchange";
-    OSDictionary *d = OSDictionary::withCapacity(19);
+    {
+        static const char *lastReason, *lastState;
+        static unsigned lastExp, lastTgt, lastReq;
+        static char traceBuf[1024];
+        static size_t traceLen;
+        const char *st = active() ? control.state() : "observe";
+        const unsigned curIcl = m ? m->icl : 0;
+        if (result.reason != lastReason || st != lastState || control.expected() != lastExp ||
+            control.target() != lastTgt || (m && curIcl != lastReq)) {
+            lastReason = result.reason; lastState = st; lastExp = control.expected();
+            lastTgt = control.target();
+            if (m) lastReq = curIcl;
+            char line[128];
+            int n = m ? snprintf(line, sizeof(line), "%s/%s e=%u hv=%u t=%u pd=%u icl=%u mv=%u ma=%u; ",
+                                 st, result.reason ? result.reason : "-", control.expected(), control.hvVoltage()/1000,
+                                 m->type, unsigned(session.contract.pd),
+                                 m->icl, m->uv/1000, m->ua/1000)
+                      : snprintf(line, sizeof(line), "%s/%s* e=%u hv=%u pd=%u; ",
+                                 st, result.reason ? result.reason : "-", control.expected(), control.hvVoltage()/1000,
+                                 unsigned(session.contract.pd));
+            if (n > 0) {
+                size_t add = size_t(n) < sizeof(line) ? size_t(n) : sizeof(line) - 1;
+                if (traceLen + add >= sizeof(traceBuf)) {
+                    size_t drop = (traceLen + add + 1) - sizeof(traceBuf);
+                    if (drop < traceLen) {
+                        memmove(traceBuf, traceBuf + drop, traceLen - drop);
+                        traceLen -= drop;
+                    } else traceLen = 0;
+                }
+                memcpy(traceBuf + traceLen, line, add);
+                traceLen += add;
+                traceBuf[traceLen] = 0;
+                runtime.service->setProperty("McaTrace", traceBuf);
+                if ((session.contract.rdo && session.contract.rdo != 0x1304b12cu) ||
+                    (session.contract.connected && session.contract.sink && !session.contract.pd)) {
+                    static char extTrace[1024];
+                    static size_t extLen;
+                    if (extLen + add >= sizeof(extTrace)) {
+                        size_t drop = (extLen + add + 1) - sizeof(extTrace);
+                        if (drop < extLen) {
+                            memmove(extTrace, extTrace + drop, extLen - drop);
+                            extLen -= drop;
+                        } else extLen = 0;
+                    }
+                    memcpy(extTrace + extLen, line, add);
+                    extLen += add;
+                    extTrace[extLen] = 0;
+                    runtime.service->setProperty("McaExtTrace", extTrace);
+                }
+            }
+        }
+    }
+    OSDictionary *d = OSDictionary::withCapacity(22);
     auto put = [&](const char *key, unsigned value) {
         OSNumber *n = OSNumber::withNumber(value, 32);
         if (n) { d->setObject(key,n); n->release(); }
@@ -338,12 +395,18 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
         text("Mode",active() ? "active" : "observe");
         if (active()) {
             text("State",control.state());
+            text("HvMode",hvKindName(control.activeHvKind()));
             put("ExpectedMa",control.expected());
             put("TargetMa",control.target());
+            put("HvMv",control.hvVoltage());
+            put("HvOwned",control.isHvOwned());
+            put("HvFailed",control.isHvFailed());
+            put("PpsFailed",control.isPpsFailed());
+            put("FccMa",control.fccCurrent());
             put("Supervised",control.dirty());
             put("Unanswered",control.unanswered());
             put("Inhibited",control.blocked());
-            if (inhibitedBy) text("InhibitedBy",inhibitedBy);
+            if (control.blocked() && inhibitedBy) text("InhibitedBy",inhibitedBy);
         }
         text("Reason",result.reason);
         put("CeilingMa",result.ceiling);
@@ -548,7 +611,7 @@ static uint32_t droppedFrames() {
 #if ERHAI_POWER_USE_BQ27Z561 && !ERHAI_POWER_ALLOW_OPLUS_BATTMGR
 // Publish rejected tuples separately. They must never populate SourcePDOs.
 static void sourceTrace(uint64_t now, bool committed) {
-    if (mode != McaMode::Observe) return;
+    if (mode == McaMode::Off) return;
     static bool visible;
     const auto &source = busInput.source;
     if (visible && (committed || !source.current(session.contract,now))) {
@@ -557,8 +620,11 @@ static void sourceTrace(uint64_t now, bool committed) {
     }
     if (committed) {
         char text[512];
-        if (source.trace(session.contract,now,text,snprintf))
+        if (source.trace(session.contract,now,text,snprintf)) {
             visible = runtime.service->setProperty("McaSourceTrace",text);
+            if (session.contract.rdo && session.contract.rdo != 0x1304b12cu)
+                runtime.service->setProperty("McaExtSourceTrace",text);
+        }
     }
 }
 #endif
@@ -844,6 +910,22 @@ static void publishGaugeDiag(const char *key, const bq27z561::GaugeReading &g) {
     d->release();
 }
 
+static void publishPumpDiag() {
+    if (!cpBootOn || !runtime.service) return;
+    OSDictionary *d = OSDictionary::withCapacity(24);
+    if (!d) return;
+    auto put = [&](const char *k, unsigned v) {
+        if (OSNumber *n = OSNumber::withNumber(v, 32)) { d->setObject(k, n); n->release(); }
+    };
+    auto text = [&](const char *k, const char *v) {
+        if (OSString *s = OSString::withCString(v)) { d->setObject(k, s); s->release(); }
+    };
+    mcaPump.report(put, text);
+    runtime.service->setProperty("PianoChargePump", d);
+    d->release();
+    if (mcaPump.traceText()[0]) runtime.service->setProperty("McaPumpTrace", mcaPump.traceText());
+}
+
 // A port change may arrive while reading the two I2C buses. Only scalar
 // replies and successful UCSI transport ACKs carry no connector event.
 static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &sample, uint64_t now,
@@ -888,12 +970,19 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     reviewedAt = sample.updated_ms;
     reviewedGeneration = sample.generation;
     reviewedDrops = lost;
+    lastMcaReadings = m;
+    hasLastMcaReadings = true;
+    mcaPump.updateVbus(int32_t(m.uv / 1000u), now);
     const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
     const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
     // Observe never advances the expectation. Active advances it by readback alone.
     now = uptimeMs();
-    auto raw = mode == McaMode::Observe ? busInput.source.unmapped(sample,now) : nullptr;
-    reportPolicy(policy.evaluate(sample, session.port, m, health, now, control.expected(), limit, stop, raw), &m, &health);
+    auto raw = mode != McaMode::Off ? busInput.source.unmapped(sample,now) : nullptr;
+    if (!mcaPump.ownsVolt()) {
+        reportPolicy(policy.evaluate(sample, session.port, m, health, now, control.expected(), limit, stop, raw,
+                                     control.isHvOwned(), control.isHvFailed(), control.settlingHv(),
+                                     control.activeHvKind(), control.isPpsFailed()), &m, &health);
+    }
 }
 
 static bool pollDirectGauges(uint64_t now) {
@@ -901,18 +990,20 @@ static bool pollDirectGauges(uint64_t now) {
     const bool forced = refreshNow;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
+    const bool pumpLive = active() && cpBootOn && mcaPump.active();
     bool due = busInput.reviewDue() && reviewing();
     if (!forced && !due && now < directGaugeRefresh) return false;
-    directGaugeRefresh = now + kDirectGaugePeriodMs;
+    directGaugeRefresh = now + (pumpLive ? pumpPeriodMs : kDirectGaugePeriodMs);
 
     const unsigned pinsA[2] = {ERHAI_POWER_GAUGE_A_SDA, ERHAI_POWER_GAUGE_A_SCL};
     const unsigned pinsB[2] = {ERHAI_POWER_GAUGE_B_SDA, ERHAI_POWER_GAUGE_B_SCL};
     static uint32_t gaugeAlarms; // Only this worker samples the two packs.
     McaProtection health{};
     auto &packs = health.pack;
-    packs[0] = readPackBus(pinsA, true, due ? &health : nullptr);
-    packs[1] = readPackBus(pinsB, false, due ? &health : nullptr);
-    if (due) health.finishAlerts(gaugeAlarms);
+    const bool needHealth = due || (active() && cpBootOn);
+    packs[0] = readPackBus(pinsA, true, needHealth ? &health : nullptr);
+    packs[1] = readPackBus(pinsB, false, needHealth ? &health : nullptr);
+    if (needHealth) health.finishAlerts(gaugeAlarms);
     if (mode != McaMode::Off) policy.recordSoc(health, __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED));
     publishGaugeDiag("GaugePackA", packs[0]);
     publishGaugeDiag("GaugePackB", packs[1]);
@@ -921,16 +1012,61 @@ static bool pollDirectGauges(uint64_t now) {
     Sm8750ChargeContract c = session.contract;
     now = uptimeMs();
     const bool externalOnline = sm8750_contract_status_fresh(&c, now) && c.connected && c.sink;
+    if (!externalOnline) hasLastMcaReadings = false;
 
     PbmState &b = session.battery;
     bool valid = false;
     ChargeView view;
     if (bq27z561::populatePbmState(b, combined, externalOnline, view)) {
         takeBusInput(b, view.input, c, now, health);
+        if (externalOnline && cpBootOn && mcaPump.switching() && mcaPump.adcValid() &&
+            mcaPump.adcVbusMv() >= 4000 && mcaPump.adcIbusMa() > 0) {
+            int32_t buckUa = (hasLastMcaReadings && !mcaPump.buckPaused()) ? int32_t(lastMcaReadings.ua) : 0;
+            b.value[PbmUsbVoltage] = mcaPump.adcVbusMv() * 1000;
+            b.value[PbmUsbCurrent] = buckUa + mcaPump.adcIbusMa() * 1000;
+            b.valid |= pagani_bm_bit(PbmUsbVoltage) | pagani_bm_bit(PbmUsbCurrent);
+        }
         const int gaugeFields[4] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
         for (int g : gaugeFields)
             session.readAt[g] = now;
         valid = publish(runtime.service, b, c, view, now);
+    }
+    if (active() && cpBootOn) {
+        if (!due) {
+            constexpr const char *names[2] = {PIANO_MCA_CONNECTORS};
+            for (unsigned i = 0; i < 2; ++i) {
+                int32_t mc = 0;
+                uint64_t at = 0;
+                int rc = sm8750_thermal_connector(names[i], &mc, &at);
+                health.connector(i, rc, mc, at, uptimeMs());
+            }
+        }
+        Sm8750AdspHealth ah{};
+        sm8750_adsp_health(&ah);
+        IOLockLock(runtime.lock);
+        const bool pRunning = runtime.joined && runtime.running;
+        const bool pOnline = session.ready && runtime.up && runtime.epoch == session.epoch && liveDomain(ah, session.pd);
+        IOLockUnlock(runtime.lock);
+        const bool pStop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
+        const unsigned pLimit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+        const bool pHealthy = canIncrease(ah);
+        now = uptimeMs();
+        auto raw = busInput.source.unmapped(session.contract, now);
+        const bool canStart = !control.busy() && !control.isHvOwned() && !control.blocked();
+        mcaPump.syncBuckFromControl(control.expected(), control.fccCurrent());
+        if (mcaPump.active() || canStart) {
+            mcaPump.step(now, session.pd, session.contract,
+                         hasLastMcaReadings ? &lastMcaReadings : nullptr,
+                         health, raw, pLimit, pStop, awake != 0 || pRunning, !pRunning, pOnline, pHealthy);
+        }
+        if (mcaPump.active() && directGaugeRefresh > now + pumpPeriodMs)
+            directGaugeRefresh = now + pumpPeriodMs;
+        IOLockLock(runtime.lock);
+        runtime.supervised = control.dirty() || !mcaPump.sleepReady();
+        if (!runtime.supervised) IOLockWakeup(runtime.lock, &runtime.supervised, false);
+        IOLockUnlock(runtime.lock);
+        keepAwake(control.dirty() || mcaPump.active());
+        publishPumpDiag();
     }
     if (!valid) {
         busInput.cancel(c);
@@ -1185,7 +1321,8 @@ static void worker(void *, wait_result_t) {
         const auto &c = session.contract;
         // A notification also signals command completion. Never raise
         // until CCI resolves it. An unresolved change withdraws the vote.
-        if (decision.safe && (now-reviewedAt >= 5000 || !c.valid || c.connector_event ||
+        if (decision.safe && !mcaPump.ownsVolt() && !control.settlingHv() && !control.hvGrace(now) &&
+            (now-reviewedAt >= 5000 || !c.connected || !c.sink || (c.pd && !c.valid && !c.unmapped) || c.connector_event ||
             (c.notify_pending && (!active() || now-c.notify_ms >= 1000)) ||
             reviewedGeneration != c.generation || reviewedDrops != dropped || !reviewing()))
             reportPolicy({"expired"});
@@ -1249,7 +1386,8 @@ static void worker(void *, wait_result_t) {
             // Local supervision bound: reuse the worker's 250 ms cadence
             // to check health and both thermistors four times per second.
             // This does not run the pump or extend a 1 s write permit.
-            if (control.dirty() && delay > pumpPeriodMs) delay = unsigned(pumpPeriodMs);
+            if ((control.dirty() || mcaPump.active()) && delay > pumpPeriodMs) delay = unsigned(pumpPeriodMs);
+            if ((mcaPump.mippsBusy() || !mcaPump.boardConfigured()) && delay > 10) delay = 10;
 #endif
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
             if (penWait && penWait < delay) delay = penWait;
@@ -1313,6 +1451,8 @@ static bool start(IOService *service) {
     portEvents = events != 0;
 #if ERHAI_POWER_USE_BQ27Z561
     mode = mcaMode(PE_boot_args());
+    cpBootOn = cpBootEnabled(PE_boot_args());
+    mcaPump.init(active() && cpBootOn);
 #endif
     PE_parse_boot_argn("erhai-charge-limit", &chargeLimit, sizeof(chargeLimit));
     if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;

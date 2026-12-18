@@ -1,23 +1,35 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Copyright (c) 2026 Leo Zhang.
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, db63836ae7da5cd70731462f93905010d8fcd364
-// PianoMca.c ICL-only wire format, late-answer tracking and detach floor.
+// PianoMca.c OS4 ICL (0x2008), FCC (0x2005), and Fixed PD Voltage (0x21019) wire controller.
 // The power worker owns the controller for the boot, across transport resets.
 #pragma once
 #include "McaInput.h"
 
 namespace erhaipower {
+static constexpr uint32_t kPropIcl = 0x2008u;
+static constexpr uint32_t kPropFcc = 0x2005u;
+static constexpr uint32_t kPropPdFixed = 0x21019u;
+static constexpr uint32_t kPropPps = 0x21018u;
+static constexpr uint32_t kPropQcVolt = 0x2011u;
+static constexpr uint32_t kPropQcPulse = 0x201du;
+static constexpr uint32_t kPropOtgCfg = 0x201au;
+static constexpr uint32_t kPropCidCfg = 0x201bu;
+static constexpr uint32_t kPropCpState = 0x201cu;
+static constexpr uint32_t kPropVbus = 0x20002u;
+static constexpr uint32_t kPropPdVerified = 0x21011u;
+
 // Protected by runtime.lock. The driver can revoke even a queued write.
 // A write past this point must be counted as possible until proven otherwise.
 struct McaTicket {
-    uint32_t id, ma, event;
+    uint32_t id, prop, val, event;
     uint64_t until;
     bool possible;
-    void arm(uint32_t seq, unsigned value, uint32_t version, uint64_t deadline) {
-        *this = {seq,value,version,deadline,false};
+    void arm(uint32_t seq, uint32_t property, unsigned value, uint32_t version, uint64_t deadline) {
+        *this = {seq,property,value,version,deadline,false};
     }
-    bool allow(uint32_t seq, unsigned value, uint32_t version, uint64_t now) {
-        if (!id || id != seq || ma != value || event != version || now >= until || possible) return false;
+    bool allow(uint32_t seq, uint32_t property, unsigned value, uint32_t version, uint64_t now) {
+        if (!id || id != seq || prop != property || val != value || event != version || now >= until || possible) return false;
         possible = true;
         return true;
     }
@@ -25,66 +37,262 @@ struct McaTicket {
 };
 
 class McaControl {
-    enum Phase { Idle, Raise, Verify, Inspect, Lower, Confirm };
+    enum Phase { Idle, Raise, Verify, RaiseFcc, AskHv, HvSettle, RenewPps, PumpOp, Inspect, Lower, Confirm, LowerFcc, LowerHv };
     Phase phase = Idle;
-    uint32_t id = 0, late = 0;
+    HvKind hvKind = HvKind::None;
+    uint32_t id = 0, late = 0, activeProp = kPropIcl, ppsWord = 0;
+    uint32_t pumpProp = 0, pumpVal = 0;
+    uint8_t pumpData[16] = {}, pumpDoneData[16] = {};
+    uint8_t pumpLen = 0, pumpDoneLen = 0;
+    bool pumpWriteOp = false, pumpDone = false, pumpDoneOk = false, pumpDoneWrite = false;
+    uint32_t pumpDoneProp = 0, pumpDoneVal = 0;
+    uint64_t pumpDoneAt = 0;
     unsigned verified = 100, goal = 100;
-    uint64_t started = 0, dueAt = 0;
-    bool owned = false, inhibit = false;
+    unsigned fccSet = 0, fccGoal = 0;
+    unsigned hvMv = 5000;
+    uint64_t started = 0, dueAt = 0, hvAskedAt = 0, hvConfirmedAt = 0;
+    uint64_t ppsRenewAt = 0, ppsExpiresAt = 0;
+    bool owned = false, fccOwned = false, hvOwned = false;
+    bool hvFailed = false, ppsFailed = false, fccFailed = false, inhibit = false, detached = false;
 
+    void finishRecovery() {
+        id = 0;
+        if (fccOwned) { phase = LowerFcc; dueAt = 0; }
+        else if (hvOwned) { phase = LowerHv; dueAt = 0; }
+        else { phase = Idle; dueAt = 0; if (detached) resetAttach(); }
+    }
     // Linux xiaomi_mca_restore_icl: the ADSP preserves ICL across
     // disconnect. Recheck on the next poll if recovery is inconclusive.
     void inspect(uint64_t at) {
         id = 0;
-        phase = owned ? Inspect : Idle;
-        dueAt = at;
+        if (owned) { phase = Inspect; dueAt = at; }
+        else finishRecovery();
     }
     void dropGoal() {
-        // A refusal or revocation cannot confer ownership of a matching
-        // value set independently by the firmware or another client.
         goal = verified;
         owned = verified > 100;
     }
-    void retry(uint64_t now) { inspect(now+2000); }
+    void retry(uint64_t now) {
+        id = 0;
+        if (phase == LowerFcc || phase == LowerHv) { dueAt = now + 2000; return; }
+        inspect(now + 2000);
+    }
     void failure(uint64_t now, bool possible) {
+        if (phase == RaiseFcc) {
+            id = 0;
+            fccFailed = true;
+            phase = Idle;
+            return;
+        }
+        if (phase == AskHv) {
+            id = 0;
+            if (hvKind == HvKind::Pps) ppsFailed = true;
+            else hvFailed = true;
+            ppsRenewAt = ppsExpiresAt = 0;
+            if (possible) { phase = LowerHv; dueAt = now; }
+            else { hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0; phase = Idle; }
+            return;
+        }
+        if (phase == RenewPps) {
+            id = 0;
+            ppsFailed = true;
+            ppsRenewAt = ppsExpiresAt = 0;
+            inspect(now);
+            return;
+        }
+        if (phase == PumpOp) {
+            id = 0;
+            pumpDone = true;
+            pumpDoneOk = false;
+            pumpDoneProp = pumpProp;
+            pumpDoneVal = pumpVal;
+            pumpDoneLen = 0;
+            pumpDoneWrite = pumpWriteOp;
+            pumpDoneAt = now;
+            phase = Idle;
+            return;
+        }
         if (recovering()) retry(now);
-        else withdraw(now,possible,true);
+        else withdraw(now, possible, true);
     }
 public:
-    bool dirty() const { return owned; }
+    bool dirty() const { return owned || fccOwned || hvOwned; }
     bool blocked() const { return inhibit; }
     bool unanswered() const { return late != 0; }
     bool waiting() const { return id != 0; }
     bool busy() const { return phase != Idle; }
-    bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm; }
-    bool writing() const { return phase == Raise || phase == Lower; }
-    bool due(uint64_t now) const { return busy() && !waiting() && now >= dueAt; }
+    bool isPumpOp() const { return phase == PumpOp; }
+    bool settlingHv() const { return phase == AskHv || phase == HvSettle; }
+    bool hvGrace(uint64_t now) const { return hvMv == 9000 && hvConfirmedAt && now >= hvConfirmedAt && now - hvConfirmedAt < 6000u; }
+    bool ppsRenewDue(uint64_t now) const { return hvKind == HvKind::Pps && hvMv == 9000 && phase == Idle && ppsRenewAt && now >= ppsRenewAt; }
+    bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm || phase == LowerFcc || phase == LowerHv; }
+    bool writing() const { return phase == Raise || phase == RaiseFcc || phase == AskHv || phase == RenewPps || (phase == PumpOp && pumpWriteOp) || phase == Lower || phase == LowerFcc || phase == LowerHv; }
+    bool due(uint64_t now) const { return busy() && phase != HvSettle && !waiting() && now >= dueAt; }
     unsigned expected() const { return verified; }
-    unsigned target() const { return phase == Raise || phase == Verify ? goal : recovering() ? 100 : 0; }
+    unsigned hvVoltage() const { return hvMv; }
+    unsigned fccCurrent() const { return fccSet; }
+    HvKind activeHvKind() const { return hvKind; }
+    bool isHvOwned() const { return hvOwned; }
+    bool isHvFailed() const { return hvFailed; }
+    bool isPpsFailed() const { return ppsFailed; }
+    uint32_t targetProp() const {
+        if (phase == PumpOp) return pumpProp;
+        if (phase == RaiseFcc || phase == LowerFcc) return kPropFcc;
+        if (phase == RenewPps) return kPropPps;
+        if (phase == AskHv) return hvKind == HvKind::Pps ? kPropPps : hvKind == HvKind::Qc ? kPropQcVolt : kPropPdFixed;
+        if (phase == LowerHv) return hvKind == HvKind::Qc ? kPropQcVolt : kPropPdFixed;
+        return kPropIcl;
+    }
+    unsigned target() const {
+        switch (phase) {
+            case PumpOp: return pumpVal;
+            case Raise: case Verify: return goal;
+            case RaiseFcc: return fccGoal;
+            case AskHv: return hvKind == HvKind::Pps ? ppsWord : 9000u;
+            case RenewPps: return ppsWord;
+            case LowerFcc: return 500;
+            case LowerHv: return 5000;
+            case Inspect: case Lower: case Confirm: return 100;
+            default: return 0;
+        }
+    }
     uint32_t request() const { return id; }
     const char *state() const {
         switch (phase) {
+            case PumpOp: return "pump-io";
             case Raise: return "raising";
             case Verify: return "verifying";
+            case RaiseFcc: return "raising-fcc";
+            case AskHv: return hvKind == HvKind::Pps ? "asking-pps" : hvKind == HvKind::Qc ? "asking-qc" : "asking-9v";
+            case HvSettle: return hvKind == HvKind::Pps ? "settling-pps" : hvKind == HvKind::Qc ? "settling-qc" : "settling-9v";
+            case RenewPps: return "renewing-pps";
             case Inspect: return late ? "unanswered" : "checking";
             case Lower: return "restoring";
             case Confirm: return "confirming";
-            default: return owned ? "supervising" : inhibit ? "inhibited" : "idle";
+            case LowerFcc: return "restoring-fcc";
+            case LowerHv: return "restoring-5v";
+            default:
+                if (!dirty()) return inhibit ? "inhibited" : "idle";
+                if (hvMv != 9000) return "supervising";
+                return hvKind == HvKind::Pps ? "supervising-pps" : hvKind == HvKind::Qc ? "supervising-qc" : "supervising-9v";
         }
     }
 
-    bool offer(const McaDecision &d) {
-        const unsigned next = verified == 100 ? 500 : verified+500;
-        if (busy() || inhibit || !d.safe || next != d.next || next > 1500 || next > d.ceiling) return false;
-        goal = next;
-        phase = Raise;
+    void confirmHv(uint64_t now) {
+        if (phase == HvSettle) {
+            hvMv = 9000;
+            hvConfirmedAt = now ? now : 1;
+            phase = Idle;
+        }
+    }
+    bool startPpsRenew() {
+        if (phase != Idle || hvKind != HvKind::Pps || hvMv != 9000 || !ppsWord) return false;
+        phase = RenewPps;
         dueAt = 0;
         return true;
+    }
+    bool startPumpOp(uint32_t prop, uint32_t val, bool isWrite, const uint8_t *blob = nullptr, uint8_t blobLen = 0) {
+        if (phase != Idle || waiting()) return false;
+        phase = PumpOp;
+        pumpProp = prop;
+        pumpVal = val;
+        pumpLen = (blob && blobLen <= 16) ? blobLen : 0;
+        if (pumpLen) {
+            for (unsigned i = 0; i < pumpLen; ++i) pumpData[i] = blob[i];
+            if (pumpLen >= 4) pumpVal = pbat_le32(pumpData);
+        }
+        pumpWriteOp = isWrite;
+        dueAt = 0;
+        return true;
+    }
+    bool takePumpOpDone(uint32_t &prop, uint32_t &val, bool &isWrite, bool &ok, uint64_t &at,
+                        uint8_t outData[16] = nullptr, uint8_t *outLen = nullptr) {
+        if (!pumpDone) return false;
+        pumpDone = false;
+        prop = pumpDoneProp; val = pumpDoneVal; isWrite = pumpDoneWrite; ok = pumpDoneOk; at = pumpDoneAt;
+        if (outData && pumpDoneLen) for (unsigned i = 0; i < pumpDoneLen; ++i) outData[i] = pumpDoneData[i];
+        if (outLen) *outLen = pumpDoneLen;
+        return true;
+    }
+    void syncAfterPump(unsigned iclMa = 100, unsigned fccMa = 500) {
+        if (phase == Idle) {
+            verified = goal = iclMa;
+            owned = iclMa > 100;
+            fccSet = fccMa > 500 ? fccMa : 0;
+            fccOwned = fccSet != 0;
+            hvOwned = false;
+            hvMv = 5000;
+            hvKind = HvKind::None;
+            ppsWord = 0;
+            hvConfirmedAt = ppsRenewAt = ppsExpiresAt = 0;
+        }
+    }
+    void noteDetach() {
+        detached = true;
+        resetAttach();
+    }
+    void resetAttach() {
+        if (!dirty() && !busy()) {
+            detached = false;
+            hvFailed = false;
+            ppsFailed = false;
+            fccFailed = false;
+            if (!unanswered()) inhibit = false;
+            hvKind = HvKind::None;
+            ppsWord = 0;
+            hvMv = 5000;
+            hvConfirmedAt = 0;
+            ppsRenewAt = ppsExpiresAt = 0;
+        }
+    }
+    bool offer(const McaDecision &d) {
+        if (busy() || inhibit || !d.safe) return false;
+        if (d.askHv() && verified == 500 && !hvOwned) {
+            if (d.askHvKind == HvKind::Pps && !ppsFailed && d.ppsWord) {
+                hvKind = HvKind::Pps;
+                ppsWord = d.ppsWord;
+                phase = AskHv;
+                dueAt = 0;
+                return true;
+            }
+            if ((d.askHvKind == HvKind::FixedPd || d.askHvKind == HvKind::Qc) && !hvFailed) {
+                hvKind = d.askHvKind;
+                ppsWord = 0;
+                phase = AskHv;
+                dueAt = 0;
+                return true;
+            }
+        }
+        if (d.fcc && d.fcc != fccSet && !fccFailed && verified >= 500 && d.fcc >= 500 && d.fcc <= 4000) {
+            fccGoal = d.fcc;
+            phase = RaiseFcc;
+            dueAt = 0;
+            return true;
+        }
+        if (d.next > verified && d.next <= 3000 && d.next <= d.ceiling) {
+            goal = d.next;
+            phase = Raise;
+            dueAt = 0;
+            return true;
+        }
+        return false;
     }
     void withdraw(uint64_t now, bool possible, bool fault) {
         if (phase == Raise) {
             if (!possible) dropGoal();
             else if (id) late = id;
+        } else if (phase == AskHv) {
+            if (hvKind == HvKind::Pps) ppsFailed = true;
+            else hvFailed = true;
+            ppsRenewAt = ppsExpiresAt = 0;
+            if (!possible) { hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0; }
+        } else if (phase == HvSettle) {
+            if (hvKind == HvKind::Pps) ppsFailed = true;
+            else hvFailed = true;
+            ppsRenewAt = ppsExpiresAt = 0;
+        } else if (phase == RenewPps) {
+            ppsFailed = true;
+            ppsRenewAt = ppsExpiresAt = 0;
         }
         inhibit |= fault || unanswered();
         inspect(now);
@@ -97,76 +305,127 @@ public:
         return true;
     }
     void expire(uint64_t now, bool possible) {
-        // PianoPower.cpp: the firmware can answer a write after 1 s.
-        // Queue eligibility is checked separately and never lasts 3 s.
-        if (id && now-started >= (writing() && possible ? 3000u : 1000u)) failure(now,possible);
+        if (phase == HvSettle && now - hvAskedAt >= 8000u) {
+            if (hvKind == HvKind::Pps) ppsFailed = true;
+            else hvFailed = true;
+            ppsRenewAt = ppsExpiresAt = 0;
+            phase = LowerHv;
+            dueAt = now;
+            return;
+        }
+        if (hvKind == HvKind::Pps && hvMv == 9000 && !recovering() && phase != AskHv && phase != HvSettle &&
+            ppsExpiresAt && now >= ppsExpiresAt) {
+            ppsFailed = true;
+            ppsRenewAt = ppsExpiresAt = 0;
+            withdraw(now, true, false);
+            return;
+        }
+        if (id && now-started >= (writing() && possible ? 3000u : 1000u)) failure(now, possible);
     }
     template<class Send>
     void send(McaInput &in, uint64_t now, Send submit) {
         if (!due(now) || in.pending || in.source.busy()) return;
         uint8_t p[276]{};
-        pbat_put32(p,PBM_OWNER);
-        pbat_put32(p+4,PBM_TYPE_REQUEST);
-        pbat_put32(p+8,writing() ? 2 : 1);
-        pbat_put32(p+12,0x2008);
-        if (!++in.serial) ++in.serial; // zero denotes no outstanding request
+        const uint32_t prop = targetProp();
+        activeProp = prop;
+        pbat_put32(p, PBM_OWNER);
+        pbat_put32(p+4, PBM_TYPE_REQUEST);
+        pbat_put32(p+8, writing() ? 2 : 1);
+        pbat_put32(p+12, prop);
+        if (!++in.serial) ++in.serial;
         id = in.serial;
-        pbat_put32(p+16,id);
-        if (writing()) pbat_put32(p+20,target());
+        pbat_put32(p+16, id);
+        if (writing()) {
+            if (phase == PumpOp && pumpLen) {
+                for (unsigned i = 0; i < pumpLen; ++i) p[20 + i] = pumpData[i];
+            } else {
+                pbat_put32(p+20, target());
+            }
+        }
         if (phase == Raise) owned = true;
+        else if (phase == RaiseFcc) fccOwned = true;
+        else if (phase == AskHv) hvOwned = true;
         started = now;
-        if (submit(p,sizeof p)) failure(now,false);
+        if (submit(p, sizeof p)) failure(now, false);
     }
     static bool answer(const uint8_t *p, unsigned n) {
-        return n == 280 && pbat_le32(p) == PBM_OWNER && pbat_le32(p+4) == PBM_TYPE_REQUEST &&
-               pbat_le32(p+8) == 2 && pbat_le32(p+12) == 0x2008;
+        if (n != 280 || pbat_le32(p) != PBM_OWNER || pbat_le32(p+4) != PBM_TYPE_REQUEST)
+            return false;
+        const uint32_t op = pbat_le32(p+8), prop = pbat_le32(p+12);
+        if (op == 2) {
+            return prop == kPropIcl || prop == kPropFcc || prop == kPropPdFixed ||
+                   prop == kPropPps || prop == kPropQcVolt || prop == kPropQcPulse ||
+                   prop == kPropCpState || prop == kPropOtgCfg || prop == kPropCidCfg ||
+                   (prop >= 0x21002u && prop <= 0x21009u) || prop == kPropPdVerified;
+        }
+        if (op == 1) {
+            return prop == 0x21003u || prop == 0x21007u || prop == 0x2100fu ||
+                   prop == kPropPdVerified || prop == 0x21013u;
+        }
+        return false;
     }
     bool receive(const uint8_t *p, unsigned n, uint64_t now, bool sameFloorEvent) {
-        if (n != 280 || pbat_le32(p) != PBM_OWNER || pbat_le32(p+4) != PBM_TYPE_REQUEST ||
-            pbat_le32(p+12) != 0x2008) return false;
-        const uint32_t op = pbat_le32(p+8), seq = pbat_le32(p+20);
+        if (n != 280 || pbat_le32(p) != PBM_OWNER || pbat_le32(p+4) != PBM_TYPE_REQUEST) return false;
+        const uint32_t prop = pbat_le32(p+12), op = pbat_le32(p+8), seq = pbat_le32(p+20);
         const bool rejected = pbat_le32(p+16) != 0;
-        if (late && op == 2 && seq == late) {
-            if (rejected) return notSent(seq,now);
-            // The first 100 mA reading may predate a late application.
-            // Only another read *after* the missing answer can settle it.
+        if (late && prop == kPropIcl && op == 2 && seq == late) {
+            if (rejected) return notSent(seq, now);
             late = 0;
             inspect(now);
             return true;
         }
-        if (!id || seq != id || op != (writing() ? 2u : 1u)) return false;
+        if (!id || seq != id || prop != activeProp || op != (writing() ? 2u : 1u)) return false;
         id = 0;
-        // PianoMca.c only accepts a write with retcode == 0. A delayed
-        // success may have applied, a matched refusal did not take the vote.
         if (rejected || now-started >= (writing() ? 3000u : 1000u)) {
-            failure(now,!rejected);
+            failure(now, !rejected);
             return true;
         }
         const uint32_t ma = pbat_le32(p+24);
+        if (phase == PumpOp) {
+            pumpDone = true;
+            pumpDoneOk = true;
+            pumpDoneProp = pumpProp;
+            pumpDoneVal = pumpWriteOp ? pumpVal : ma;
+            pumpDoneLen = pumpWriteOp ? 0 : 16;
+            if (!pumpWriteOp) for (unsigned i = 0; i < 16; ++i) pumpDoneData[i] = p[24 + i];
+            pumpDoneWrite = pumpWriteOp;
+            pumpDoneAt = now;
+            phase = Idle;
+            return true;
+        }
         if (phase == Raise) phase = Verify;
+        else if (phase == RaiseFcc) { fccSet = fccGoal; phase = Idle; }
+        else if (phase == AskHv) {
+            hvAskedAt = now;
+            if (hvKind == HvKind::Pps) { ppsRenewAt = now + 3500u; ppsExpiresAt = now + 8500u; }
+            phase = HvSettle;
+        } else if (phase == RenewPps) {
+            ppsRenewAt = now + 3500u;
+            ppsExpiresAt = now + 8500u;
+            phase = Idle;
+        }
         else if (phase == Lower) phase = Confirm;
+        else if (phase == LowerFcc) { fccOwned = false; fccSet = 0; finishRecovery(); }
+        else if (phase == LowerHv) {
+            hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0;
+            hvConfirmedAt = 0; ppsRenewAt = ppsExpiresAt = 0;
+            phase = Idle;
+            if (detached) resetAttach();
+        }
         else if (phase == Verify) {
-            if (ma != goal) withdraw(now,true,true);
+            if (ma != goal) withdraw(now, true, true);
             else { verified = goal; phase = Idle; }
         } else if (!sameFloorEvent) {
-            // A reply from before a port or PM event cannot authorize a
-            // write or prove that supervision can end. Read again.
             inspect(now);
         } else if (phase == Inspect && ma == 100 && (verified > 100 || !late)) {
-            // OS4 0x2008 reads the aggregate. A standby voter can mask
-            // an accepted HLOS increase. Withdraw it explicitly, as in
-            // xiaomi_mca_restore_icl, then require a fresh confirmation.
             phase = Lower;
         } else if (ma == 100) {
-            // Confirm follows an acknowledged withdrawal. During Inspect
-            // only an unanswered proposal remains here, with no prior step.
             verified = 100;
             if (late) retry(now);
-            else { goal = 100; owned = false; phase = Idle; }
+            else { goal = 100; owned = false; finishRecovery(); }
         } else if (phase == Inspect && ma > 100 && (ma == verified || ma == goal)) {
             phase = Lower;
         } else {
-            // Do not increase a zero/suspended input or replace an unowned vote.
             retry(now);
         }
         return true;

@@ -93,6 +93,8 @@ def main() -> None:
                here / 'protocol/BatteryBattmgr.c', here / 'Sm8750Power/PortEvents.c']
     if direct_gauges:
         sources.append(here / 'PianoCharging/PianoPower/ChargePolicy.c')
+        sources.append(here / 'PianoCharging/PianoPower/ChargePumpSession.c')
+        sources.append(here / 'PianoCharging/PianoPower/ChargeMipps.c')
     drivers['compile_driver'](
         'ErhaiPower',
         sources,

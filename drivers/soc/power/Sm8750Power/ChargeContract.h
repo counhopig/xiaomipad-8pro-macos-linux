@@ -111,7 +111,7 @@ typedef struct {
     /* Published snapshot. valid means PD sink + complete source list + decoded
      * RDO, status_valid also covers an observed non-PD/disconnected source. */
     uint32_t generation, seq;
-    uint8_t valid, status_valid, connector, connected, sink, pd, protocol, object, pdos;
+    uint8_t valid, unmapped, status_valid, connector, connected, sink, pd, protocol, object, pdos;
     uint16_t version, status_change;
     uint32_t cci, rdo, source_pdo[7], mv, ma, source_ma;
     uint32_t status_flags, capabilities;
@@ -153,7 +153,7 @@ static inline void sm8750_contract_clear_pdos(Sm8750ChargeContract *c) {
 static inline void sm8750_contract_clear_source(Sm8750ChargeContract *c) {
     c->stage_unmapped = 0;
     c->pdo_origin = SM8750_CONTRACT_PDO_NONE;
-    c->valid = 0;
+    c->valid = c->unmapped = 0;
     c->mv = c->ma = c->source_ma = 0;
     c->pdos = c->protocol = c->object = 0;
     sm8750_contract_zero(c->source_pdo, (unsigned)sizeof(c->source_pdo));
@@ -304,7 +304,7 @@ static inline void sm8750_contract_publish(Sm8750ChargeContract *c, uint64_t now
               c->pd != c->stage_pd || c->rdo != c->stage_rdo || c->pdos != c->stage_pdos);
     for (i = 0; i != c->stage_pdos; ++i) if (c->status_valid && c->source_pdo[i] != c->stage_pdo[i]) changed = 1;
     if (changed) ++c->generation;
-    c->status_valid = 1; c->valid = (uint8_t)valid;
+    c->status_valid = 1; c->valid = (uint8_t)valid; c->unmapped = (uint8_t)(!valid && c->stage_unmapped);
     c->connected = c->stage_connected; c->sink = c->stage_sink; c->pd = c->stage_pd;
     c->status_flags = c->stage_flags; c->status_change = c->stage_change;
     c->status_bytes = c->stage_status_bytes;
