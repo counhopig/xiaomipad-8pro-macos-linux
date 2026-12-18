@@ -26,7 +26,7 @@ Build locally for your own tablet and supply the Xiaomi firmware locally. [NOTIC
 
 ## Can I use the App Store and iCloud
 
-Apple Account sign-in, the App Store and iCloud have yet to be verified on Xiaomi Pad 8 Pro. Keep a local backup. This port does not support iCloud Advanced Data Protection or FileVault.
+Apple Account sign-in has been verified on Xiaomi Pad 8 Pro with a valid `EFI/DARWIN/IDENTITY.BIN` (avoid switching away from System Settings during the local password prompt, as nested remote views can lose keyboard focus). App Store downloads and iCloud sync still await verification; keep a local backup. This port does not support iCloud Advanced Data Protection or FileVault.
 
 Online system updates do not work either: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, changing versions needs a new installation; an [upgrade](INSTALL.en.md#upgrade) only updates this project's own components.
 

@@ -18,7 +18,7 @@
 
 ## Overview
 
-Build XNU, link the 31 native modules in the [board manifest](boards/piano/kc-modules.txt) and assemble the macOS 27.3 system volume and Android dual-boot components for **Xiaomi Pad 8 Pro** on **x86_64 Linux + Docker**.
+Build XNU, link the 34 native modules in the [board manifest](boards/piano/kc-modules.txt) and assemble the macOS 27.3 system volume and Android dual-boot components for **Xiaomi Pad 8 Pro** on **x86_64 Linux + Docker**.
 
 The tested BOE tablet with 16 GB of RAM and 512 GB of UFS storage cold-booted into **macOS 27.3**. Touch orientation, the 3200×2136 display, Wi-Fi, Bluetooth and speaker playback worked on this unit.
 
@@ -51,12 +51,12 @@ Verified device: Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `g
 
 | Status | Subsystem | Hardware & Implementation Notes |
 | :---: | --- | --- |
-| ✅ | Persistent macOS boot | The BOE tablet reached the desktop through v4 `boot_a`, UniXNU and `BOOT.BIN`. Cold boot and menu switching with the HyperOS 4.0.6.0 boot components still need testing. |
+| ✅ | Persistent macOS boot & dual-boot switch | Persistent cold boot with HyperOS 4.0.6.0 boot components (`v4 boot_a`, UniXNU, and `BOOT.BIN`), one-click `PianoStatus.app` restarts into Android 4.0.6.0 (slot A) and Fastboot, and automatic return to macOS on reboot are verified on the BOE tablet. |
 | ✅ | Display | BOE at 3200×2136. In a [single-layer RAM test](docs/HOW-TO-START.en.md#pointer-and-display-tests), the extra pointer disappeared and the display controller averaged 119.91 new frames/s during continuous light animation. CSOT initialization and timing have only been tested in a host simulation. |
 | ✅ | Touchscreen (NT36532E) | `drivers/board/piano/touch`: SPI2 16 MHz + GPIO100 dual-panel detection, BOE firmware `v0x13` + HW-CRC pass; `piano-touch-flip=2` built in for BOE Y-axis orientation |
 | ✅ | Wi-Fi & Bluetooth (WCN7860) | `Sm8750Wifi` (PCIe0 + 8 rails + OS4.0.6.0 firmware) and `Sm8750Bluetooth` (UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`) |
-| ✅ | Speakers | Four FourSemi FS19xx amps use the local `fs19xx.fsm` preset. Speaker playback works. Individual channels and microphone loopback await verification. |
-| 🟡 | Keyboard cover and trackpad (WN8030) | [Tests on the official cover](docs/HOW-TO-START.en.md#official-keyboard-cover-gestures) confirmed pointing, tapping, pinch zoom and two-finger scrolling to the bottom edge and back without pointer drift. The latest three-finger retest had no reported misses. Four-finger gestures and lid sleep and wake still need device tests. |
+| ✅ | Speakers & microphone | Four FourSemi FS19xx amps (local `fs19xx.fsm`) and the VA DMIC microphone work on hardware. Per-channel localization still awaits verification. |
+| 🟡 | Keyboard cover and trackpad (WN8030) | [Tests on the official cover](docs/HOW-TO-START.en.md#official-keyboard-cover-gestures) confirmed pointing, tapping, pinch zoom, two-finger scrolling to the bottom edge and back without pointer drift, three-finger gestures, and lid-close sleep / lid-open wake. Four-finger gestures and hot-plug still need device tests. |
 | ✅ | UFS and USB device mode | Internal storage is detected and boots macOS. The host enumerated the USB serial and CDC-NCM interfaces. |
 | ✅ | Power, fast charging, buttons and thermal | Full-protocol charging (`piano-power-policy=1 piano-power-cp=1`) is enabled by default and verified on hardware: 6.85 W on 5 V PC USB, 9.14 W on DCP, 14.30 W on 9 V Fixed PD, 21.07 W on 9 V PPS Buck, and ~27–30 W via SC8541 2:1 charge pump + parallel Buck on a 45 W 3 A PPS charger (9.28 V × 3.0 A, dual-pack net current +3,598 mA) with hot-unplug `ICL=100` recovery and sleep/shutdown handover. HyperOS 4 MiPPS 67 W authentication is built in (private keys stay outside git). `PianoStatus.app` and `HardwareDiag.app` report combined input power, protocol badges, pump die temperature and dual-pack telemetry. |
 | 🟡 | Sensors and USB host | Live readings depend on the sensor pack. An empty USB list is expected with no peripherals attached. |
@@ -74,7 +74,7 @@ Default desktop builds include:
 | Default admin user | **`admin`** | Administrator with auto-login enabled |
 | Default password | **`admin`** | Change in System Settings → Users & Groups after first boot |
 | Default hostname | `Xiaomi Pad 8 Pro (XXXX)` | Auto-generated from the last 4 hex digits of the Wi-Fi MAC |
-| Menu bar utility | **`PianoStatus.app`** | Displays `Xiaomi Pad 8 Pro` CPU/memory/network/1-decimal fast-charge wattage & protocol badges (`MiPPS 2:1`/`PPS 2:1`/`PPS 9V`/`PD 9V`/`QC 9V`)/SC8541 die temp/dual-pack/thermal telemetry & one-click OS switcher |
+| Menu bar utility | **`PianoStatus.app`** | Displays `Xiaomi Pad 8 Pro` CPU/memory/network/1-decimal fast-charge wattage & protocol badges (`MiPPS 2:1`/`PPS 2:1`/`PPS 9V`/`PD 9V`/`QC 9V`)/SC8541 die temp/dual-pack/thermal telemetry & one-click restart to Android / Fastboot |
 | Hardware and sensor tests | **`HardwareDiag.app`** / `hardware-diag` | The app shows light, accelerometer orientation and Hall readings, with interactive touch, keys, display, audio, Wi-Fi and BLE tests. The CLI provides snapshots, a Metal test and a storage benchmark. |
 
 ---
