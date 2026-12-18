@@ -375,14 +375,24 @@ static void bypass() {
     assert(!strcmp(s.ctl.state(), "entering-bypass"));
     sendProp(s, kPropChgEnable, 0);
     assert(s.reply());
-    assert(s.ctl.isBypassOwned() && !s.ctl.busy() && !strcmp(s.ctl.state(), "bypass"));
-    // Sleep / withdraw restores ICL=100 AND restores 0x2003=1 before clearing dirty().
+    assert(s.ctl.isBypassOwned() && !s.ctl.busy() && !strcmp(s.ctl.state(), "bypass") && s.ctl.bypassGrace(s.now));
+    // Sleep / withdraw restores ICL=100 AND restores 0x2003=1 before clearing dirty(), keeping bypassGrace active for 4 s.
     s.ctl.withdraw(s.now, false, false);
     s.restore(500);
     assert(s.ctl.dirty() && !strcmp(s.ctl.state(), "restoring-chg"));
     sendProp(s, kPropChgEnable, 1);
     assert(s.reply());
-    assert(!s.ctl.isBypassOwned() && !s.ctl.dirty() && !s.ctl.blocked());
+    assert(!s.ctl.isBypassOwned() && !s.ctl.dirty() && !s.ctl.blocked() && s.ctl.bypassGrace(s.now));
+    assert(!s.ctl.bypassGrace(s.now + 4000));
+    // At 500 mA with both 9 V HV and bypass requested, negotiate 9 V HV before entering bypass.
+    Supply hvFirst;
+    hvFirst.follow(500);
+    McaDecision hvd{"pps-ask", 2500, 0, true, false};
+    hvd.askHvKind = HvKind::Pps;
+    hvd.ppsWord = ((9000u / 20u) << 16) | (3000u / 50u);
+    hvd.wantBypass = true;
+    hvd.bypassReason = "manual";
+    assert(hvFirst.ctl.offer(hvd) && !strcmp(hvFirst.ctl.state(), "asking-pps"));
     // Normal exit from bypass restores 0x2003=1 without dropping ICL.
     s.follow(500);
     assert(s.ctl.offer(d));

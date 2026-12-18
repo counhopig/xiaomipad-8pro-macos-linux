@@ -16,7 +16,7 @@ struct Rig {
     UsbcPanState pan{};
     uint64_t now = 100;
     unsigned expected = 100, limit = 0;
-    bool stop = false, suspended = false, bypassOwned = false, bypassFailed = false, manualBypass = false;
+    bool stop = false, suspended = false, bypassOwned = false, bypassFailed = false, manualBypass = false, bypassGrace = false;
     Rig() {
         c.linked = c.initialized = c.valid = c.status_valid = c.pd = c.connected = c.sink = 1;
         c.generation = 1;
@@ -43,7 +43,7 @@ struct Rig {
         if (refresh) { c.updated_ms = now; ++c.seq; }
         return policy.evaluate(c, pan, data, health, now, expected, limit, stop || suspended,
                                nullptr, false, false, false, HvKind::None, false,
-                               bypassOwned, bypassFailed, manualBypass);
+                               bypassOwned, bypassFailed, manualBypass, bypassGrace);
     }
     void follow(unsigned ma, int ua) {
         expected = ma; data.icl = data.aicl = ma; data.ua = ua;
@@ -183,8 +183,27 @@ static void faults() {
         BLOCK(r.bypassFailed = true; r.health.pack[i].tempDeciC = 149);
         BLOCK(r.health.alertsClear[i] = false); BLOCK(r.health.connectorCool[i] = false);
     }
-    for (unsigned s : {0u,4u,5u,6u,7u,0xffffffffu}) BLOCK(r.data.status = s);
-    for (unsigned s : {1,2,3}) { Rig r; r.data.status = s; assert(r.step().safe && r.step().next == 500); }
+    for (unsigned s : {0u,6u,7u,8u}) { Rig r; r.step(); r.data.status = s; auto d = r.step(); assert(!d.safe && !d.fault); }
+    for (unsigned s : {9u,0xffffffffu}) { Rig r; r.step(); r.data.status = s; auto d = r.step(); assert(!d.safe && d.fault); }
+    for (unsigned s : {1u,2u,3u,4u,5u}) { Rig r; r.data.status = s; assert(r.step().safe && r.step().next == 500); }
+    // Bypass grace window tolerates transient 0x2003/0x2001/0mA states without latching inhibit("charger") or inhibit("bus").
+    {
+        Rig g; g.expected = 500; g.data.icl = 500; g.bypassGrace = true;
+        g.data.enable = 0; g.data.status = 7; g.data.ua = 0;
+        assert(g.step().safe);
+    }
+    // Bypass mode ramps up to 1500 mA headroom even when idle bus current is low, then obeys normal demand above 1500 mA.
+    {
+        Rig bh; bh.expected = 1000; bh.data.icl = 1000; bh.bypassOwned = true; bh.manualBypass = true;
+        bh.data.enable = 0; bh.data.status = 7; bh.data.ua = 200000; // 200 mA < 750 mA normal demand floor
+        bh.step();
+        auto d = bh.step(2000);
+        assert(d.safe && d.next == 1500);
+        bh.expected = 1500; bh.data.icl = 1500;
+        bh.step();
+        d = bh.step(2000);
+        assert(d.safe && !d.next && !strcmp(d.reason, "demand"));
+    }
 #undef BLOCK
     Rig sag;
     sag.data.uv = 4400000;
@@ -258,7 +277,7 @@ static void faultPriority() {
                 case 3: r.data.aiclOn = 2; break;
                 case 4: r.data.icl = 0; break;
                 case 5: r.data.wet = 1; break;
-                case 6: r.data.enable = 0; break;
+                case 6: r.data.suspend = 1; break;
                 case 7: r.health.alertsClear[1] = false; break;
                 case 8: r.health.pumpOff = false; break;
                 case 9: r.health.connectorCool[0] = false; break;

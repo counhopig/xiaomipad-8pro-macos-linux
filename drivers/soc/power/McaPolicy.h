@@ -181,21 +181,23 @@ class McaPolicy {
         piano_charge_decide(&cfg,&x,&buck,&plan);
     }
 
-    static bool busInRange(const McaReadings &m, unsigned expected, unsigned cap, bool hvActive, bool hvSettling) {
+    static bool busInRange(const McaReadings &m, unsigned expected, unsigned cap, bool hvActive, bool hvSettling,
+                           bool allowZeroCurrent = false) {
         // vSafe5V (4.50..5.50 V) or 9 V fixed PD (7.80..10.20 V), or transition window while settling 9 V.
         const unsigned maxMa = expected == 100 ? 500 : expected + 350;
         const unsigned capMa = cap ? cap + 350 : 0;
         const bool vOk = hvSettling ? (m.uv >= 4500000 && m.uv <= 10200000) :
                          hvActive   ? (m.uv >= 7800000 && m.uv <= 10200000) :
                                       (m.uv >= 4500000 && m.uv <= 5500000);
-        return vOk && m.ua && m.ua <= maxMa*1000 && (!capMa || m.ua <= capMa*1000);
+        return vOk && (allowZeroCurrent || m.ua) && m.ua <= maxMa*1000 && (!capMa || m.ua <= capMa*1000);
     }
 
     // On OS4 the producer of McaSource::kPdos appends filtered PPS ranges first,
     // then fixed supplies. Extract safe 5 V fixed, 9 V fixed, and 9 V PPS ratings.
     unsigned groupedOffer(const Sm8750ChargeContract &c, const McaReadings &m, unsigned expected,
                           bool hvActive, bool hvSettling, HvKind activeKind,
-                          unsigned &fixed9Ma, unsigned &pps9Ma, bool &has5v) const {
+                          unsigned &fixed9Ma, unsigned &pps9Ma, bool &has5v,
+                          bool allowZeroCurrent = false) const {
         const bool bypassOff = !plan.charge && (plan.why_off == PIANO_CHG_OFF_LIMIT ||
                                                 plan.why_off == PIANO_CHG_OFF_HOT ||
                                                 plan.why_off == PIANO_CHG_OFF_COLD ||
@@ -225,14 +227,14 @@ class McaPolicy {
             if (activeKind == HvKind::Pps) {
                 if (!pps9) return 0;
                 unsigned ma = pps9 < 2500u ? pps9 : 2500u;
-                return busInRange(m, expected, ma, true, false) ? ma : 0;
+                return busInRange(m, expected, ma, true, false, allowZeroCurrent) ? ma : 0;
             }
             if (!fixed9) return 0;
             unsigned ma = fixed9 < 1600u ? fixed9 : 1600u;
-            return busInRange(m, expected, ma, true, false) ? ma : 0;
+            return busInRange(m, expected, ma, true, false, allowZeroCurrent) ? ma : 0;
         }
         unsigned ma = fixed5Ma < 3000u ? fixed5Ma : 3000u;
-        return busInRange(m, expected, ma, false, hvSettling) ? ma : 0;
+        return busInRange(m, expected, ma, false, hvSettling, allowZeroCurrent) ? ma : 0;
     }
 
     // ChargePolicy.c: 5 V fixed, 9 V fixed PD (OS4 0x21019 caps at 1600 mA), and 9 V PPS buck (2500 mA).
@@ -352,7 +354,8 @@ public:
                          const uint32_t (*unmapped)[3] = nullptr,
                          bool hvOwned = false, bool hvFailed = false, bool hvSettling = false,
                          HvKind activeKind = HvKind::None, bool ppsFailed = false,
-                         bool bypassOwned = false, bool bypassFailed = false, bool manualBypass = false) {
+                         bool bypassOwned = false, bool bypassFailed = false, bool manualBypass = false,
+                         bool bypassGrace = false) {
         recordSoc(h,userLimit);
         // Local age limit: one normal 5 s gauge period, across missing observations.
         const bool consecutive = primed && c.generation == generation && expected == limit &&
@@ -385,8 +388,9 @@ public:
         unsigned object = 0, rating = 0, pps9Ma = 0, contractMv = 5000;
         bool has5v = false;
         unsigned cap = source ? ceiling(c,activeKind,object,rating,pps9Ma,has5v,contractMv) : 0;
+        const bool bypassTolerant = bypassOwned || bypassGrace;
         if (cap || (pdStatus && !c.valid && unmapped)) decide(c,m,h,now,target,stop,cap ? nullptr : unmapped);
-        groupedMa = report == Report::Model ? groupedOffer(c,m,expected,hvActive,hvSettling,activeKind,rating,pps9Ma,has5v) : 0;
+        groupedMa = report == Report::Model ? groupedOffer(c,m,expected,hvActive,hvSettling,activeKind,rating,pps9Ma,has5v,bypassTolerant) : 0;
         if (!source && groupedMa) cap = groupedMa;
         bool isQcCapable = false;
         if (nonPdStatus && !m.otg && !m.verify) {
@@ -404,12 +408,10 @@ public:
         // OS4 stock firmware ships with en-lpd=0 (LpdEnableRaw=0). Keep real wet-port fault veto.
         if (m.wet) return McaDecision::inhibit("liquid");
         if (m.suspend) return McaDecision::inhibit("charger");
-        if (bypassOwned) {
-            // With 0x2003=0 power-path bypass active on OS4, m.enable reads 0 and 0x2001 status reads 0..7 (6/7 = disabled/inhibit).
-            if (m.enable > 1 || m.status > 7) return McaDecision::inhibit("charger");
-        } else {
-            if (m.enable != 1 || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
-        }
+        if (m.enable > 1 || m.status > 8) return McaDecision::inhibit("charger");
+        // Outside bypass/transition grace, allow normal SMB charging/taper/full states (1..5);
+        // treat transient disable/inhibit states (0, 6..8) or firmware enable=0 as recoverable wait.
+        const bool chargerPaused = !bypassTolerant && (m.enable != 1 || m.status < 1 || m.status > 5);
         if (!h.pumpOff) return McaDecision::inhibit("pump");
         bool anyFc = false;
         for (unsigned i = 0; i != 2; ++i) {
@@ -423,7 +425,8 @@ public:
         if (!validExpected(expected)) return McaDecision::inhibit("limit");
         // OS4 AICL status ramps gradually when AiclEnabled=0; verify the 0x2008 ICL readback.
         if (m.icl != expected || m.aiclOn > 1) return McaDecision::inhibit("limit");
-        if (!busInRange(m,expected,cap,hvActive,hvSettling)) return McaDecision::inhibit("bus");
+        if (!busInRange(m,expected,cap,hvActive,hvSettling,bypassTolerant)) return McaDecision::inhibit("bus");
+        if (chargerPaused) return {"charger"};
         // Emergency thermal ceiling (>= 52 C or <= 0 C): withdraw external ICL to 100 mA and restore 0x2003=1.
         bool tempEmergency = m.tbat <= 0 || m.tbat >= 52;
         // JEITA 15..45 C window: outside 15..45 C enters thermal bypass (0x2003=0, keeping external
@@ -471,7 +474,7 @@ public:
         else if (manualBypass && !manualBypassLow) bypassWhy = "manual";
         const bool wantBypass = bypassWhy != nullptr && !bypassFailed;
         if (bypassWhy && bypassFailed) return {thermalHold ? "temperature" : "hold"};
-        if (!wantBypass && !bypassOwned && c.pd && (!plan.charge || !plan.fcc_ma || plan.writes)) return {"model"};
+        if (!wantBypass && !bypassTolerant && c.pd && (!plan.charge || !plan.fcc_ma || plan.writes)) return {"model"};
         unsigned desiredFcc = 0;
         if (hvActive) {
             if (activeKind == HvKind::Pps) desiredFcc = 4000u;
@@ -523,9 +526,11 @@ public:
         if (!hvActive && expected >= 1000 && m.uv < 4650000) return eligible("vbus-hold");
         if (hvActive && expected >= 500 && m.uv < 8300000) return eligible("vbus-hold");
         // Demand check: allow stepping up whenever bus current is at least 75% of expected (or >= 400 mA at 500 mA).
+        // In power-path bypass, still step up to 1500 mA headroom so CPU/GPU bursts stay on external VSYS without pulling from the battery.
+        const bool bypassHeadroom = bypassOwned && expected < 1500u;
         const unsigned slack = expected/4 > 100 ? expected/4 : 100;
         const unsigned minimum = expected > slack ? expected - slack : 100;
-        if (expected > 100 && m.ua/1000 < minimum) {
+        if (!bypassHeadroom && expected > 100 && m.ua/1000 < minimum) {
             auto wait = eligible("demand");
             wait.demandMinMa = minimum;
             return wait;

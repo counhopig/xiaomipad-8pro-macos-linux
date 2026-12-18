@@ -119,7 +119,9 @@ static int sendControl(const uint8_t *p, unsigned n) {
 // True reserves the battery owner for a write, its own readback or a
 // recovery check. No other MCA transaction can consume its reply.
 static bool serviceControl(uint64_t now, bool ready) {
-    if (busInput.takeInterruption() && !control.recovering() && !control.settlingHv() && !control.hvGrace(now)) {
+    const bool transitionIgnore = control.settlingHv() || control.hvGrace(now) ||
+                                  control.settlingBypass() || control.bypassGrace(now);
+    if (busInput.takeInterruption() && !control.recovering() && !transitionIgnore) {
         if (!session.contract.connected || !session.contract.sink) reportPolicy({"detach"});
         else reportPolicy({"readings"});
     }
@@ -168,11 +170,13 @@ static bool serviceControl(uint64_t now, bool ready) {
     const bool possible = ticket && runtime.ticket.possible;
     const bool revoked = ticket && !possible && (runtime.ticket.event != runtime.events || now >= runtime.ticket.until);
     const bool stale = decision.safe && (!online || !healthy || !running || !cool || reviewedDrops != runtime.dropped);
-    // During 5 V -> 9 V settle and the 6 s post-9V UCSI RDO update grace window,
-    // UCSI notifications advance c.generation while switching RDO from 5 V to 9 V.
+    // During 5 V -> 9 V settle, post-9V UCSI RDO grace, and 0x2003 bypass toggle grace,
+    // ADSP/UCSI notifications advance c.generation or send PBM_TYPE_NOTIFY for our own state change.
     // Only withdraw on hard faults, detach, stop/sleep/offline, or settle timeout.
     const bool pumpBusy = mcaPump.ownsVolt() || control.isPumpOp();
-    const bool hvWindow = control.settlingHv() || (control.hvGrace(now) && session.contract.connected && session.contract.sink);
+    const bool linkedSink = session.contract.connected && session.contract.sink;
+    const bool hvWindow = control.settlingHv() ||
+                          ((control.hvGrace(now) || control.settlingBypass() || control.bypassGrace(now)) && linkedSink);
     const bool tempStop = !decision.safe && decision.reason && !__builtin_strcmp(decision.reason, "temperature");
     const bool unsafe = hvWindow ? (decision.fault || tempStop || stale) : (!decision.safe || stale);
     // Withdraw cleanly on non-fault interruptions (sleep, thermal pause, PD contract

@@ -51,7 +51,7 @@ class McaControl {
     unsigned verified = 100, goal = 100;
     unsigned fccSet = 0, fccGoal = 0;
     unsigned hvMv = 5000;
-    uint64_t started = 0, dueAt = 0, hvAskedAt = 0, hvConfirmedAt = 0;
+    uint64_t started = 0, dueAt = 0, hvAskedAt = 0, hvConfirmedAt = 0, bypassChangedAt = 0;
     uint64_t ppsRenewAt = 0, ppsExpiresAt = 0;
     bool owned = false, fccOwned = false, hvOwned = false, bypassOwned = false, bypassGoal = false;
     bool hvFailed = false, ppsFailed = false, fccFailed = false, bypassFailed = false, inhibit = false, detached = false;
@@ -138,7 +138,9 @@ public:
     bool busy() const { return phase != Idle; }
     bool isPumpOp() const { return phase == PumpOp; }
     bool settlingHv() const { return phase == AskHv || phase == HvSettle; }
+    bool settlingBypass() const { return phase == SetBypass || phase == RestoreChg; }
     bool hvGrace(uint64_t now) const { return hvMv == 9000 && hvConfirmedAt && now >= hvConfirmedAt && now - hvConfirmedAt < 6000u; }
+    bool bypassGrace(uint64_t now) const { return bypassChangedAt && now >= bypassChangedAt && now - bypassChangedAt < 4000u; }
     bool ppsRenewDue(uint64_t now) const { return hvKind == HvKind::Pps && hvMv == 9000 && phase == Idle && ppsRenewAt && now >= ppsRenewAt; }
     bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm || phase == RestoreChg || phase == LowerFcc || phase == LowerHv; }
     bool writing() const { return phase == Raise || phase == RaiseFcc || phase == SetBypass || phase == AskHv || phase == RenewPps || (phase == PumpOp && pumpWriteOp) || phase == Lower || phase == RestoreChg || phase == LowerFcc || phase == LowerHv; }
@@ -268,17 +270,12 @@ public:
             ppsWord = 0;
             hvMv = 5000;
             hvConfirmedAt = 0;
+            bypassChangedAt = 0;
             ppsRenewAt = ppsExpiresAt = 0;
         }
     }
     bool offer(const McaDecision &d) {
         if (busy() || inhibit || !d.safe) return false;
-        if (d.wantBypass != bypassOwned && !bypassFailed && (!d.wantBypass || verified >= 500)) {
-            bypassGoal = d.wantBypass;
-            phase = SetBypass;
-            dueAt = 0;
-            return true;
-        }
         if (d.askHv() && verified == 500 && !hvOwned) {
             if (d.askHvKind == HvKind::Pps && !ppsFailed && d.ppsWord) {
                 hvKind = HvKind::Pps;
@@ -294,6 +291,12 @@ public:
                 dueAt = 0;
                 return true;
             }
+        }
+        if (d.wantBypass != bypassOwned && !bypassFailed && (!d.wantBypass || verified >= 500)) {
+            bypassGoal = d.wantBypass;
+            phase = SetBypass;
+            dueAt = 0;
+            return true;
         }
         if (d.fcc && d.fcc != fccSet && !fccFailed && verified >= 500 && d.fcc >= 500 && d.fcc <= 4000) {
             fccGoal = d.fcc;
@@ -379,7 +382,8 @@ public:
         }
         if (phase == Raise) owned = true;
         else if (phase == RaiseFcc) fccOwned = true;
-        else if (phase == SetBypass && bypassGoal) bypassOwned = true;
+        else if (phase == SetBypass) { if (bypassGoal) bypassOwned = true; bypassChangedAt = now ? now : 1; }
+        else if (phase == RestoreChg) bypassChangedAt = now ? now : 1;
         else if (phase == AskHv) hvOwned = true;
         started = now;
         if (submit(p, sizeof p)) failure(now, false);
@@ -431,7 +435,7 @@ public:
         }
         if (phase == Raise) phase = Verify;
         else if (phase == RaiseFcc) { fccSet = fccGoal; phase = Idle; }
-        else if (phase == SetBypass) { bypassOwned = bypassGoal; phase = Idle; }
+        else if (phase == SetBypass) { bypassOwned = bypassGoal; bypassChangedAt = now ? now : 1; phase = Idle; }
         else if (phase == AskHv) {
             hvAskedAt = now;
             if (hvKind == HvKind::Pps) { ppsRenewAt = now + 3500u; ppsExpiresAt = now + 8500u; }
@@ -442,7 +446,7 @@ public:
             phase = Idle;
         }
         else if (phase == Lower) phase = Confirm;
-        else if (phase == RestoreChg) { bypassOwned = false; finishRecovery(); }
+        else if (phase == RestoreChg) { bypassOwned = false; bypassChangedAt = now ? now : 1; finishRecovery(); }
         else if (phase == LowerFcc) { fccOwned = false; fccSet = 0; finishRecovery(); }
         else if (phase == LowerHv) {
             hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0;

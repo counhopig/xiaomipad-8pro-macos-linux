@@ -992,7 +992,8 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
         reportPolicy(policy.evaluate(sample, session.port, m, health, now, control.expected(), limit, stop, raw,
                                      control.isHvOwned(), control.isHvFailed(), control.settlingHv(),
                                      control.activeHvKind(), control.isPpsFailed(),
-                                     control.isBypassOwned(), control.isBypassFailed(), bypass), &m, &health);
+                                     control.isBypassOwned(), control.isBypassFailed(), bypass,
+                                     control.settlingBypass() || control.bypassGrace(now)), &m, &health);
     }
 }
 
@@ -1155,7 +1156,8 @@ static void pump(uint64_t now) {
                 !__builtin_strcmp(r, "hv-ask") || !__builtin_strcmp(r, "qc-ask"));
             const bool initReason = !r || !__builtin_strcmp(r, "source") || !__builtin_strcmp(r, "expired");
             const bool ramping = active() && c.connected && c.sink && !control.blocked() &&
-                (control.settlingHv() || (decision.safe && (decision.next || decision.askHv() || rampReason)) ||
+                (control.settlingHv() || control.settlingBypass() || control.bypassGrace(now) ||
+                 (decision.safe && (decision.next || decision.askHv() || rampReason)) ||
                  (!control.dirty() && initReason));
             s.contractRefresh = now + (ramping ? 500 : 2000);
         }
