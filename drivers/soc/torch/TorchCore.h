@@ -179,11 +179,23 @@ constexpr unsigned kDefaultLevel = 0;
 constexpr unsigned kOnMa = kHardMaxMa;
 // Bound each continuous interval to the PianoTorch default, including repeated ON requests.
 constexpr unsigned kMaxSeconds = 300;
+// Mandatory cooldown between timed flash pulses so callers cannot chain pulses into continuous duty.
+constexpr unsigned kFlashCooldownMs = 1000;
+constexpr unsigned kFlashPollMs = 20;
 inline unsigned clampMa(unsigned ma, unsigned maxMa)
 {
   if (maxMa > kHardMaxMa) maxMa = kHardMaxMa;
   if (maxMa < kTorchMinMa) maxMa = kTorchMinMa;
   return ma < kTorchMinMa ? kTorchMinMa : ma > maxMa ? maxMa : ma;
+}
+inline unsigned clampFlashMa(unsigned ma)
+{
+  return ma < kFlashMinMa ? kFlashMinMa : ma > kFlashHardMaxMa ? kFlashHardMaxMa : ma;
+}
+inline unsigned clampFlashMs(unsigned ms)
+{
+  const unsigned clamped = ms < kFlashMinMs ? kFlashMinMs : ms > kFlashMaxMs ? kFlashMaxMs : ms;
+  return unsigned(flashTimerTicksForMs(clamped)) * kTimerStepMs;
 }
 
 // Clamp at the ABI width so oversized arguments cannot wrap to OFF or to the default timeout.
@@ -267,13 +279,42 @@ class Controller {
     return r;
   }
 
-  // Torch off: channels, module, current to the lowest step. Every step is tried even after a failure.
+  // Hardware-timed photo flash pulse over the wired pair: 12.5 mA/ch steps (IRESOLUTION clear) and
+  // PM8550's per-channel safety timer enabled (10..300 ms). Caller must still run off() afterwards.
+  StepResult flashPulse(uint8_t itarget, uint8_t timerTicks, uint8_t mask = kSm8750ChannelMask)
+  {
+    StepResult r;
+    if (!allowChannels(r, mask)) return r;
+    if (!channelsAvailable(r, mask)) return r;
+    constexpr uint8_t maxItarget = flashItargetForMa(kFlashHardMaxMa);
+    if (!timerTicks || timerTicks > kFlashMaxTimerTicks) {
+      ++r.refused;
+      fail(r, kRegTimer0, timerTicks, 0, "the flash safety timer is outside the 10..300 ms limit");
+      return r;
+    }
+    if (itarget > maxItarget) itarget = maxItarget;
+    bool ok = put(r, kRegChanEn, mask, 0) && put(r, kRegModuleEn, kModuleEnBit, 0);
+    for (unsigned ch = 0; ok && ch < kChannels4ch; ++ch)
+      if (mask & (1u << ch)) ok = put(r, uint8_t(kRegStrobe0 + ch), kStrobeMask, kStrobeSoftwareLevelHigh);
+    ok = ok && put(r, kRegIres, mask, 0);
+    for (unsigned ch = 0; ok && ch < kChannels4ch; ++ch)
+      if (mask & (1u << ch)) ok = put(r, uint8_t(kRegItarget0 + ch), kItargetMask, itarget);
+    const uint8_t timerReg = uint8_t(kTimerEnable | (timerTicks & kTimerValueMask));
+    for (unsigned ch = 0; ok && ch < kChannels4ch; ++ch)
+      if (mask & (1u << ch)) ok = put(r, uint8_t(kRegTimer0 + ch), 0xff, timerReg);
+    ok = ok && put(r, kRegModuleEn, kModuleEnBit, kModuleEnBit) && put(r, kRegChanEn, mask, mask);
+    return r;
+  }
+
+  // Torch/flash off: channels, module, safety timers, current to the lowest step. Every step is tried even after a failure.
   StepResult off(uint8_t mask = kSm8750ChannelMask)
   {
     StepResult r;
     if (!allowChannels(r, mask)) return r;
     putMasked(r, kRegChanEn, mask, 0, true);
     putMasked(r, kRegModuleEn, kModuleEnBit, 0, true);
+    for (unsigned ch = 0; ch < kChannels4ch; ++ch)
+      if (mask & (1u << ch)) putMasked(r, uint8_t(kRegTimer0 + ch), 0xff, 0, true);
     for (unsigned ch = 0; ch < kChannels4ch; ++ch)
       if (mask & (1u << ch)) putMasked(r, uint8_t(kRegItarget0 + ch), kItargetMask, 0, true);
     return r;
@@ -355,7 +396,7 @@ class Controller {
 // ----------------------------------------------------------------------------------------------------------- the guard
 enum class Reason : uint8_t {
   none, user, timeout, bootFoundOn, pmicThermal, pmicCurrent, pmicVoltage, shortCircuit, openCircuit, statusUnreadable, lostState, writeFailed,
-  sleep, shutdown
+  sleep, shutdown, flashDone, flashCooldown, flashActive
 };
 inline const char *reasonName(Reason r)
 {
@@ -374,6 +415,9 @@ inline const char *reasonName(Reason r)
     case Reason::writeFailed: return "a write or its read-back failed";
     case Reason::sleep: return "system sleep";
     case Reason::shutdown: return "shutdown or restart";
+    case Reason::flashDone: return "the flash pulse completed";
+    case Reason::flashCooldown: return "the flash cooldown has not elapsed";
+    case Reason::flashActive: return "a flash pulse is already active";
   }
   return "?";
 }
@@ -446,6 +490,7 @@ class Torch {
     Outcome o;
     Reason refused = Reason::none;
     if (powerBlock_ != Reason::none) refused = powerBlock_;
+    else if (flash_) refused = Reason::flashActive;
     else if (needsOff()) {
       // A stream of ON requests must not starve the OFF retry.
       o = poll(nowMs);
@@ -489,8 +534,83 @@ class Torch {
     }
     if (!lit_ || until < deadlineMs_) deadlineMs_ = until;
     lit_ = true;
+    flash_ = false;
     ma_ = maForItarget(itarget);
     itarget_ = itarget;
+    unreadable_ = 0;
+    o.lit = true;
+    o.ma = ma_;
+    return o;
+  }
+
+  // Hardware-timed photo flash pulse (25..400 mA total, 10..300 ms). Enforces cooldown and never stays on continuously.
+  Outcome flash(uint64_t nowMs, unsigned ma, unsigned ms)
+  {
+    Outcome o;
+    Reason refused = Reason::none;
+    if (powerBlock_ != Reason::none) refused = powerBlock_;
+    else if (flash_) refused = Reason::flashActive;
+    else if (needsOff()) {
+      o = poll(nowMs);
+      refused = Reason::writeFailed;
+    } else if (cooldownUntilMs_ && nowMs < cooldownUntilMs_) {
+      refused = Reason::flashCooldown;
+    }
+    if (refused != Reason::none) {
+      o.reason = refused;
+      o.lit = lit_;
+      o.ma = ma_;
+      return o;
+    }
+    if (lit_ && nowMs >= deadlineMs_) return turnOff(nowMs, Reason::timeout);
+    o.live = ctl_.live();
+    o.sampled = true;
+    Reason fault = electricalFault(o.live, kSm8750ChannelMask);
+    if (fault == Reason::none && !o.live.ok) fault = Reason::statusUnreadable;
+    const bool idle = !(o.live.moduleEn & kModuleEnBit) && !(o.live.chanEn & 0x0f);
+    if (fault == Reason::none && !(lit_ ? o.live.lit(mask_) : idle)) fault = Reason::lostState;
+    if (fault != Reason::none) {
+      if (lit_) return turnOff(nowMs, fault);
+      o.reason = lastReason_ = fault;
+      return o;
+    }
+    const unsigned actualMs = clampFlashMs(ms);
+    const uint8_t ticks = flashTimerTicksForMs(actualMs);
+    const uint8_t itarget = flashItargetForMa(clampFlashMa(ma));
+    mask_ = kSm8750ChannelMask;
+    o.steps = ctl_.flashPulse(itarget, ticks, mask_);
+    if (!o.steps.ok) {
+      o.cleanup = turnOff(nowMs, Reason::writeFailed).steps;
+      o.cleanedUp = true;
+      o.reason = Reason::writeFailed;
+      return o;
+    }
+    o.live = ctl_.live();
+    o.sampled = true;
+    Reason bad = electricalFault(o.live, mask_);
+    if (bad == Reason::none && !o.live.ok) bad = Reason::statusUnreadable;
+    if (bad != Reason::none) {
+      o.cleanup = turnOff(nowMs, bad).steps;
+      o.cleanedUp = true;
+      o.reason = bad;
+      return o;
+    }
+    cooldownUntilMs_ = nowMs + actualMs + kFlashCooldownMs;
+    // A very short pulse (e.g. 10 ms) may already have been extinguished by the PMIC hardware timer before readback.
+    const Faults fl = decodeFaults(o.live.status1, o.live.status2, o.live.status3, mask_);
+    if (!o.live.lit(mask_)) {
+      const Reason doneWhy = fl.timeout ? Reason::flashDone : Reason::lostState;
+      o.cleanup = turnOff(nowMs, doneWhy).steps;
+      o.cleanedUp = true;
+      o.reason = doneWhy;
+      return o;
+    }
+    deadlineMs_ = nowMs + actualMs;
+    lit_ = true;
+    flash_ = true;
+    ma_ = flashMaForItarget(itarget);
+    itarget_ = itarget;
+    flashMs_ = actualMs;
     unreadable_ = 0;
     o.lit = true;
     o.ma = ma_;
@@ -504,12 +624,44 @@ class Torch {
     if (powerBlock_ != Reason::none || !mask_) return o;
     if (!lit_) return turnOff(nowMs, lastReason_);
     if (nowMs >= deadlineMs_) {
-      o.reason = Reason::timeout;
+      if (flash_) {
+        o.live = ctl_.live();
+        o.sampled = true;
+        const Reason fault = o.live.statusOk ? electricalFault(o.live, mask_) : Reason::none;
+        o.reason = fault != Reason::none ? fault : Reason::flashDone;
+      } else {
+        o.reason = Reason::timeout;
+      }
       o.steps = turnOff(nowMs, o.reason).steps;
       return o;
     }
     o.live = ctl_.live();
     o.sampled = true;
+    if (flash_) {
+      const Reason fault = o.live.statusOk ? electricalFault(o.live, mask_) : Reason::none;
+      if (fault != Reason::none) {
+        o.steps = turnOff(nowMs, fault).steps;
+        o.reason = fault;
+        return o;
+      }
+      const Faults fl = o.live.statusOk ? decodeFaults(o.live.status1, o.live.status2, o.live.status3, mask_) : Faults{};
+      if (fl.timeout || (o.live.moduleOk && !(o.live.moduleEn & kModuleEnBit)) ||
+          (o.live.channelsOk && (o.live.chanEn & 0x0f) != mask_)) {
+        const Reason doneWhy = fl.timeout ? Reason::flashDone : Reason::lostState;
+        o.steps = turnOff(nowMs, doneWhy).steps;
+        o.reason = doneWhy;
+        return o;
+      }
+      if (!o.live.ok && ++unreadable_ >= 2) {
+        o.steps = turnOff(nowMs, Reason::statusUnreadable).steps;
+        o.reason = Reason::statusUnreadable;
+        return o;
+      }
+      if (o.live.ok) unreadable_ = 0;
+      o.lit = true;
+      o.ma = ma_;
+      return o;
+    }
     const Reason bad = judge(o.live, unreadable_, mask_);
     if (bad != Reason::none) {
       o.steps = turnOff(nowMs, bad).steps;
@@ -534,7 +686,9 @@ class Torch {
     }
     if (o.steps.ok) mask_ = 0;
     lit_ = false;
+    flash_ = false;
     ma_ = 0;
+    flashMs_ = 0;
     lastReason_ = why == Reason::user && !o.steps.ok ? Reason::writeFailed : why;
     o.reason = lastReason_;
     return o;
@@ -550,16 +704,22 @@ class Torch {
   bool operational() const { return powerBlock_ == Reason::none; }
   bool needsOff() const { return mask_ && !lit_; }
   bool lit() const { return lit_; }
+  bool flashActive() const { return lit_ && flash_; }
   unsigned ma() const { return lit_ ? ma_ : 0; }
   uint8_t itarget() const { return itarget_; }
   Reason lastReason() const { return lastReason_; }
   uint64_t deadlineMs() const { return deadlineMs_; }
+  uint64_t cooldownUntilMs() const { return cooldownUntilMs_; }
   Controller &controller() { return ctl_; }
 
   // One line for the sm8750-torch-state property and the log.
   void describe(uint64_t nowMs, char *out, unsigned size) const
   {
-    if (lit_) {
+    if (lit_ && flash_) {
+      const uint64_t left = deadlineMs_ > nowMs ? (deadlineMs_ - nowMs) : 0;
+      snprintf(out, size, "flash %u mA (%u x %u.%u mA, itarget %u, hw-timer %u ms), off in %llu ms", ma_, kSm8750Channels,
+               (ma_ * 10 / kSm8750Channels) / 10, (ma_ * 10 / kSm8750Channels) % 10, itarget_, flashMs_, (unsigned long long)left);
+    } else if (lit_) {
       const uint64_t left = deadlineMs_ > nowMs ? (deadlineMs_ - nowMs + 999) / 1000 : 0;
       snprintf(out, size, "on %u mA (%u x %u mA, itarget %u), off in %llu s", ma_, kSm8750Channels, ma_ / kSm8750Channels, itarget_, (unsigned long long)left);
     } else if (needsOff()) {
@@ -573,10 +733,10 @@ class Torch {
 
  private:
   Controller ctl_;
-  bool lit_ = false;
-  unsigned ma_ = 0, unreadable_ = 0;
+  bool lit_ = false, flash_ = false;
+  unsigned ma_ = 0, flashMs_ = 0, unreadable_ = 0;
   uint8_t itarget_ = 0, mask_ = 0;
-  uint64_t deadlineMs_ = 0;
+  uint64_t deadlineMs_ = 0, cooldownUntilMs_ = 0;
   Reason lastReason_ = Reason::none, powerBlock_ = Reason::none;
 };
 

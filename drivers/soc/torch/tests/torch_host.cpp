@@ -93,5 +93,58 @@ int main() {
     assert(lamp.request(1, 90, 1).lit);
     live.reg[kRegStatus2] = kSts2Otst1;
     assert(!lamp.poll(2).lit && !live.reg[kRegChanEn]);
-    puts("piano torch survey, wiring, current, deadline, faults and power passed");
+
+    // Hardware-timed 400 mA (<=300 ms) photo flash pulse tests.
+    {
+        Fake fl;
+        fl.reg[kRegType] = kTypeFlash;
+        fl.reg[kRegSubtype] = kSubtype4ch;
+        fl.reg[kRegIres] = 0xcf;   // torch bits initially set on ch0/ch1, unrelated ch2/ch3 preserved
+        Controller fc(fl.bus());
+        assert(!fc.flashPulse(1, 0).ok && !fc.flashPulse(1, 31).ok && !fl.writes);
+        for (unsigned ma = 25; ma <= 400; ma += 25) {
+            auto r = fc.flashPulse(flashItargetForMa(ma), flashTimerTicksForMs(100));
+            assert(r.ok && r.writes == r.readbacks && fl.reg[kRegChanEn] == 3);
+            assert(fl.reg[kRegIres] == 0xcc);   // ch0/ch1 cleared to 12.5 mA flash steps, ch2/ch3 preserved
+            assert(fl.reg[kRegItarget0] == ma / 25 - 1 && fl.reg[kRegItarget0 + 1] == ma / 25 - 1);
+            assert(fl.reg[kRegTimer0] == (kTimerEnable | 10) && fl.reg[kRegTimer0 + 1] == (kTimerEnable | 10));
+            assert(flashMaForItarget(flashItargetForMa(ma)) == ma);
+        }
+        // Oversized itarget clamps to 400 mA (itarget 15); off() clears timers and enables.
+        assert(fc.flashPulse(127, 30).ok && fl.reg[kRegItarget0] == 15 && fl.reg[kRegTimer0] == (kTimerEnable | 30));
+        assert(fc.off().ok && !fl.reg[kRegChanEn] && !fl.reg[kRegModuleEn] && !fl.reg[kRegTimer0] && !fl.reg[kRegTimer0 + 1]);
+
+        Torch ft(fl.bus());
+        // Full 400 mA / 300 ms pulse, clamped even if caller asks more.
+        auto p1 = ft.flash(1000, 900, 900);
+        assert(p1.lit && ft.flashActive() && p1.ma == 400 && ft.deadlineMs() == 1300);
+        assert(fl.reg[kRegIres] == 0xcc && fl.reg[kRegTimer0] == (kTimerEnable | 30));
+        // While flash is active, continuous ON and overlapping flash are refused without writes.
+        const unsigned writesBefore = fl.writes;
+        assert(ft.request(1100, 50, 10).reason == Reason::flashActive && ft.flashActive() && fl.writes == writesBefore);
+        assert(ft.flash(1100, 200, 50).reason == Reason::flashActive && ft.flashActive() && fl.writes == writesBefore);
+        // Poll before expiry stays lit; poll at deadline turns off cleanly.
+        assert(ft.poll(1299).lit && ft.flashActive());
+        auto done = ft.poll(1300);
+        assert(!done.lit && !ft.lit() && !ft.flashActive() && done.reason == Reason::flashDone);
+        assert(!fl.reg[kRegChanEn] && !fl.reg[kRegModuleEn] && !fl.reg[kRegTimer0]);
+        // Cooldown enforced for 1000 ms after pulse end (1300 + 1000 = 2300).
+        const unsigned writesCooldown = fl.writes;
+        assert(ft.flash(2299, 100, 50).reason == Reason::flashCooldown && fl.writes == writesCooldown);
+        // Hardware safety timer expiry reported in STATUS3 ends the pulse early and cleans up.
+        auto p2 = ft.flash(2300, 200, 100);
+        assert(p2.lit && p2.ma == 200 && ft.deadlineMs() == 2400);
+        fl.reg[kRegStatus3] = 0x05;   // ch0+ch1 safety timer expired
+        fl.reg[kRegChanEn] = 0;
+        auto hwDone = ft.poll(2350);
+        assert(!hwDone.lit && hwDone.reason == Reason::flashDone && !fl.reg[kRegModuleEn] && !fl.reg[kRegTimer0]);
+        fl.reg[kRegStatus3] = 0;
+        // Sleep quiesce cancels an active flash pulse immediately.
+        auto p3 = ft.flash(4000, 400, 200);
+        assert(p3.lit && ft.flashActive());
+        auto q = ft.quiesce(4050, Reason::sleep);
+        assert(!q.lit && !ft.lit() && !ft.flashActive() && !fl.reg[kRegChanEn] && !fl.reg[kRegTimer0]);
+        assert(ft.flash(4100, 100, 50).reason == Reason::sleep);
+    }
+    puts("piano torch survey, wiring, current, deadline, flash pulse, cooldown, faults and power passed");
 }

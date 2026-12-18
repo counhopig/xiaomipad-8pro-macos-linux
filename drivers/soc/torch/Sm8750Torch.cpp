@@ -126,7 +126,8 @@ Survey gSurvey;
 // ------------------------------------------------------------------------------------------------------ the control state
 struct Request {
   bool pending;
-  unsigned ma, seconds;
+  bool flash;
+  unsigned ma, duration;   // seconds for torch, ms for flash
   const char *source;
 };
 IOLock *gLock;
@@ -188,7 +189,7 @@ void summary(const Survey &s, const char *refusal, char *out, unsigned size)
            refusal ? "not writable" : "writable");
 }
 
-void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
+void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa, bool flash = false)
 {
   const StepResult &r = o.steps;
   if (o.reason != Reason::none && o.reason != Reason::user && r.ok && !r.writes && !o.cleanedUp) {
@@ -196,6 +197,15 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
     return;
   }
   if (o.lit) {
+    if (flash) {
+      note("flash: %u mA (%u x %u.%u mA, itarget %u, hw-timer) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
+           o.ma, kSm8750Channels, (o.ma * 10 / kSm8750Channels) / 10, (o.ma * 10 / kSm8750Channels) % 10,
+           flashItargetForMa(o.ma), what, r.writes, r.readbacks, o.live.status1, o.live.status2, o.live.status3,
+           o.live.rt, o.live.moduleEn, o.live.chanEn);
+      if (askedMa && askedMa != o.ma)
+        note("flash: %u mA asked, %u mA set (limit %u mA, 12.5 mA steps per channel)", askedMa, o.ma, kFlashHardMaxMa);
+      return;
+    }
     note("on: %u mA (%u x %u mA, itarget %u, clamp %u) for %s; %u writes, %u read back; status %02x %02x %02x rt %02x, enables %02x %02x",
          o.ma, kSm8750Channels, o.ma / kSm8750Channels, itargetForMa(o.ma), clampForMa(kHardMaxMa), what, r.writes, r.readbacks, o.live.status1,
          o.live.status2, o.live.status3, o.live.rt, o.live.moduleEn, o.live.chanEn);
@@ -208,7 +218,8 @@ void logOutcome(const char *what, const Torch::Outcome &o, unsigned askedMa)
     note("failed step: register %#04x wanted %02x read %02x: %s (refused %u)", r.failedReg, r.failedWant, r.failedGot, r.why, r.refused);
   if (o.cleanedUp) {
     const StepResult &off = o.cleanup;
-    note("explicit off after failed activation: %u writes, %u read back%s", off.writes, off.readbacks,
+    note("explicit off after %s: %u writes, %u read back%s",
+         o.reason == Reason::flashDone ? "completed flash pulse" : "failed activation", off.writes, off.readbacks,
          off.ok ? "" : "; OFF UNCONFIRMED");
     if (!off.ok)
       note("failed off step: register %#04x wanted %02x read %02x: %s", off.failedReg, off.failedWant, off.failedGot, off.why);
@@ -224,11 +235,12 @@ void publishState(IOService *self)
   IOLockUnlock(gLock);
 }
 
-void queueLocked(unsigned ma, unsigned seconds, const char *source)
+void queueLocked(unsigned ma, unsigned duration, const char *source, bool flash = false)
 {
   gReq.pending = true;
+  gReq.flash = flash;
   gReq.ma = ma;
-  gReq.seconds = seconds;
+  gReq.duration = duration;
   gReq.source = source ? source : "?";
   IOLockWakeup(gLock, &gReq, false);
 }
@@ -395,7 +407,8 @@ void Sm8750Torch::serve()
       const bool active = gTorch.operational() && (gTorch.lit() || gTorch.needsOff());
       const uint64_t now = nowMs();
       const uint64_t due = gTorch.deadlineMs();
-      const unsigned wait = gTorch.lit() && due < now + 1000 ? (due > now ? unsigned(due - now) : 1) : 1000;
+      const unsigned cadence = gTorch.flashActive() ? kFlashPollMs : 1000;
+      const unsigned wait = gTorch.lit() && due < now + cadence ? (due > now ? unsigned(due - now) : 1) : cadence;
       clock_interval_to_deadline(active ? wait : 60000, kMillisecondScale, &deadline);
       IOLockSleepDeadline(gLock, &gReq, deadline, THREAD_UNINT);
     }
@@ -410,7 +423,7 @@ void Sm8750Torch::serve()
     Torch::Outcome o;
     bool acted = false, polled = false;
     if (r.pending && gTorch.operational()) {
-      o = gTorch.request(now, r.ma, r.seconds);
+      o = r.flash ? gTorch.flash(now, r.ma, r.duration) : gTorch.request(now, r.ma, r.duration);
       acted = true;
     } else if (gTorch.operational() && (gTorch.lit() || gTorch.needsOff())) {
       o = gTorch.poll(now);
@@ -423,8 +436,8 @@ void Sm8750Torch::serve()
 
     if (acted) {
       char what[96];
-      snprintf(what, sizeof what, "%s, %u mA %u s", r.source, r.ma, r.seconds);
-      logOutcome(what, o, r.ma);
+      snprintf(what, sizeof what, r.flash ? "%s, flash %u mA %u ms" : "%s, %u mA %u s", r.source, r.ma, r.duration);
+      logOutcome(what, o, r.ma, r.flash);
       lastLogMs = now;
       lastStatus[0] = o.live.status1;
       lastStatus[1] = o.live.status2;
@@ -482,16 +495,34 @@ void Sm8750Torch::systemWillShutdown(IOOptionBits specifier)
   IOService::systemWillShutdown(specifier);
 }
 
-// An administrator's request (IORegistryEntrySetCFProperties): "sm8750-torch-set" = mA (0 off) or a boolean, "sm8750-torch-seconds"
-// optional. Queued for the thread; the result is in "sm8750-torch-state".
+// An administrator's request (IORegistryEntrySetCFProperties):
+//   torch: "sm8750-torch-set" = mA (0 off) or a boolean, "sm8750-torch-seconds" optional
+//   flash: "sm8750-torch-flash-ma" = 25..400 mA and "sm8750-torch-flash-ms" = 10..300 ms
+// Queued for the thread; the result is in "sm8750-torch-state".
 IOReturn Sm8750Torch::setProperties(OSObject *properties)
 {
   OSDictionary *d = OSDynamicCast(OSDictionary, properties);
   if (!d) return kIOReturnBadArgument;
   OSObject *set = d->getObject(kPropertySet);
-  if (!set) return kIOReturnUnsupported;
+  OSObject *flashMaObj = d->getObject(kPropertyFlashMa);
+  OSObject *flashMsObj = d->getObject(kPropertyFlashMs);
+  if (!set && !flashMaObj && !flashMsObj) return kIOReturnUnsupported;
+  if (set && (flashMaObj || flashMsObj)) return kIOReturnBadArgument;
   if (gArgs.level < 2 || !gLock) return kIOReturnUnsupported;
   if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+  if (flashMaObj || flashMsObj) {
+    OSNumber *maNum = OSDynamicCast(OSNumber, flashMaObj);
+    OSNumber *msNum = OSDynamicCast(OSNumber, flashMsObj);
+    if (!maNum || !msNum) return kIOReturnBadArgument;
+    const uint64_t rawMa = maNum->unsigned64BitValue();
+    const uint64_t rawMs = msNum->unsigned64BitValue();
+    if (rawMa < kFlashMinMa || rawMa > kFlashHardMaxMa || rawMs < kFlashMinMs || rawMs > kFlashMaxMs) return kIOReturnBadArgument;
+    IOLockLock(gLock);
+    const bool ready = gReady && gTorch.operational();
+    if (ready) queueLocked(unsigned(rawMa), unsigned(rawMs), "setProperties", true);
+    IOLockUnlock(gLock);
+    return ready ? kIOReturnSuccess : kIOReturnNotReady;
+  }
   unsigned ma;
   if (OSNumber *n = OSDynamicCast(OSNumber, set)) ma = boundedRequest(n->unsigned64BitValue(), kHardMaxMa);
   else if (OSBoolean *b = OSDynamicCast(OSBoolean, set)) ma = b->isTrue() ? kOnMa : 0;
@@ -508,9 +539,9 @@ IOReturn Sm8750Torch::setProperties(OSObject *properties)
 
 IOReturn Sm8750Torch::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
-  const bool set = name && name->isEqualTo(kFunctionSet), toggle = name && name->isEqualTo(kFunctionToggle),
-             status = name && name->isEqualTo(kFunctionStatus);
-  if (!set && !toggle && !status) return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
+  const bool set = name && name->isEqualTo(kFunctionSet), flash = name && name->isEqualTo(kFunctionFlash),
+             toggle = name && name->isEqualTo(kFunctionToggle), status = name && name->isEqualTo(kFunctionStatus);
+  if (!set && !flash && !toggle && !status) return IOService::callPlatformFunction(name, wait, p1, p2, p3, p4);
   if (!gLock) return kIOReturnNotReady;
   if (status) {
     char *out = static_cast<char *>(p1);
@@ -520,6 +551,16 @@ IOReturn Sm8750Torch::callPlatformFunction(const OSSymbol *name, bool wait, void
     strlcpy(out, gState, size);
     IOLockUnlock(gLock);
     return kIOReturnSuccess;
+  }
+  if (flash) {
+    const unsigned ma = boundedRequest(uintptr_t(p1), kFlashHardMaxMa);
+    const unsigned ms = boundedRequest(uintptr_t(p2), kFlashMaxMs);
+    if (ma < kFlashMinMa || ms < kFlashMinMs) return kIOReturnBadArgument;
+    IOLockLock(gLock);
+    const bool ready = gReady && gTorch.operational();
+    if (ready) queueLocked(ma, ms, p3 ? static_cast<const char *>(p3) : "a driver", true);
+    IOLockUnlock(gLock);
+    return ready ? kIOReturnSuccess : kIOReturnNotReady;
   }
   IOLockLock(gLock);
   const bool ready = gReady && gTorch.operational();

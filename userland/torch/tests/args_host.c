@@ -18,19 +18,32 @@ int main(void)
   assert(!parse_arguments(5, (char *[]){"piano-torch", "on", "10", "1", "0"}, &args));
 
   char number[16];
-  for (int i = 0; i <= 400; ++i) {
+  for (int i = 0; i <= 500; ++i) {
     snprintf(number, sizeof number, "%d", i);
     bool supported = i >= 10 && i <= 100 && i % 10 == 0;
     assert(parse_arguments(4, (char *[]){"piano-torch", "on", number, "1"}, &args) == supported);
     if (supported) assert(args.command == ON && args.ma == i && args.seconds == 1);
     assert(parse_arguments(4, (char *[]){"piano-torch", "on", "100", number}, &args) == (i > 0 && i <= 300));
     if (i > 0 && i <= 300) assert(args.command == ON && args.ma == 100 && args.seconds == i);
+
+    bool flashMa = i >= 25 && i <= 400 && i % 25 == 0;
+    assert(parse_arguments(4, (char *[]){"piano-torch", "flash", number, "100"}, &args) == flashMa);
+    if (flashMa) assert(args.command == FLASH && args.ma == i && args.ms == 100);
+    bool flashMs = i >= 10 && i <= 300 && i % 10 == 0;
+    assert(parse_arguments(4, (char *[]){"piano-torch", "flash", "400", number}, &args) == flashMs);
+    if (flashMs) assert(args.command == FLASH && args.ma == 400 && args.ms == i);
   }
+
+  assert(!parse_arguments(2, (char *[]){"piano-torch", "flash"}, &args));
+  assert(!parse_arguments(3, (char *[]){"piano-torch", "flash", "400"}, &args));
+  assert(!parse_arguments(5, (char *[]){"piano-torch", "flash", "400", "100", "0"}, &args));
 
   char *invalid[] = {"", "-1", "+10", "10 ", " 10", "1e2", "100.0", "10s", "999999999999999999999999999999999"};
   for (unsigned i = 0; i < sizeof invalid / sizeof *invalid; ++i) {
     assert(!parse_arguments(4, (char *[]){"piano-torch", "on", invalid[i], "1"}, &args));
     assert(!parse_arguments(4, (char *[]){"piano-torch", "on", "10", invalid[i]}, &args));
+    assert(!parse_arguments(4, (char *[]){"piano-torch", "flash", invalid[i], "100"}, &args));
+    assert(!parse_arguments(4, (char *[]){"piano-torch", "flash", "100", invalid[i]}, &args));
   }
   return 0;
 }

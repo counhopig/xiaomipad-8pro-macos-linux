@@ -51,14 +51,21 @@ constexpr uint8_t kSts2Thermal = kSts2Otst1 | kSts2Otst2 | kSts2BobThermOverload
 constexpr uint8_t kSts2Current = kSts2BclIbat | kSts2BobIlimS1 | kSts2BobIlimS2;
 constexpr uint8_t kSts2Voltage = kSts2VphLow;
 
-// sm8750-xiaomi-piano.dts led-sources <1 2>, led-max-microamp <100000> across both sinks.
-// The separate flash-max-microamp rating never applies to torch mode.
+// sm8750-xiaomi-piano.dts led-sources <1 2>:
+//   led-max-microamp <100000> across both sinks (continuous torch mode, 5 mA/ch steps).
+//   flash-max-microamp <400000>, flash-max-timeout-us <300000> across both sinks (hardware-timed flash pulse, 12.5 mA/ch steps).
+// The flash rating never applies to continuous torch mode.
 constexpr uint8_t kSm8750ChannelMask = 0x03;
 constexpr unsigned kSm8750Channels = 2;
 constexpr unsigned kHardMaxMa = 100;
+constexpr unsigned kFlashHardMaxMa = 400;
 constexpr unsigned kTorchStepUa = 5000;              // with the IRESOLUTION bit set
 constexpr unsigned kFlashStepUa = 12500;             // with the IRESOLUTION bit clear
 constexpr unsigned kTorchMinMa = kSm8750Channels * kTorchStepUa / 1000;   // 10: one step on each channel
+constexpr unsigned kFlashMinMa = kSm8750Channels * kFlashStepUa / 1000;   // 25: one 12.5 mA step on each channel
+constexpr unsigned kFlashMinMs = kTimerStepMs;                            // 10 ms minimum hardware timer step
+constexpr unsigned kFlashMaxMs = 300;                                     // 300 ms flash-max-timeout-us
+constexpr uint8_t kFlashMaxTimerTicks = uint8_t(kFlashMaxMs / kTimerStepMs);
 
 // ITARGET for a total lamp current split over piano's two channels (Linux's rounding: the per-channel current + 1 uA, divided
 // by the step, minus one; at least 0). 50 mA -> 4 (25 mA a channel), 100 mA -> 9 (50 mA).
@@ -68,7 +75,25 @@ constexpr uint8_t itargetForMa(unsigned totalMa)
   return perUa > kTorchStepUa ? uint8_t(perUa / kTorchStepUa - 1) : uint8_t(0);
 }
 // The lamp current an ITARGET gives with both channels on (torch steps).
-constexpr unsigned maForItarget(uint8_t itarget) { return (unsigned(itarget & kItargetMask) + 1) * kTorchStepUa / 1000 * kSm8750Channels; }
+constexpr unsigned maForItarget(uint8_t itarget) { return (unsigned(itarget & kItargetMask) + 1) * kSm8750Channels * kTorchStepUa / 1000; }
+// Flash pulse ITARGET (IRESOLUTION bit clear: 12.5 mA per channel, 25 mA total per step). 25 mA -> 0, 400 mA -> 15.
+constexpr uint8_t flashItargetForMa(unsigned totalMa)
+{
+  const unsigned perUa = totalMa * 1000 / kSm8750Channels + 1;
+  return perUa > kFlashStepUa ? uint8_t(perUa / kFlashStepUa - 1) : uint8_t(0);
+}
+// The total lamp current an ITARGET gives with both channels on in flash steps (12.5 mA/ch).
+constexpr unsigned flashMaForItarget(uint8_t itarget)
+{
+  return (unsigned(itarget & kItargetMask) + 1) * kSm8750Channels * kFlashStepUa / 1000;
+}
+// Hardware safety timer code for a flash pulse duration in ms (leds-qcom-flash.c: timeout_ms / 10, clamped 1..30).
+constexpr uint8_t flashTimerTicksForMs(unsigned ms)
+{
+  const unsigned clamped = ms < kFlashMinMs ? kFlashMinMs : ms > kFlashMaxMs ? kFlashMaxMs : ms;
+  const unsigned ticks = clamped / kTimerStepMs;
+  return ticks ? (ticks > kFlashMaxTimerTicks ? kFlashMaxTimerTicks : uint8_t(ticks)) : uint8_t(1);
+}
 // Linux's clamp for a lamp limit: the per-channel limit in torch steps, minus one (9 for 100 mA).
 constexpr uint8_t clampForMa(unsigned totalMa)
 {
@@ -125,6 +150,9 @@ inline Faults decodeFaults(uint8_t status1, uint8_t status2, uint8_t status3, ui
   return f;
 }
 
-static_assert(itargetForMa(kHardMaxMa) == 9 && clampForMa(kHardMaxMa) == 9, "two 50 mA channels");
+static_assert(itargetForMa(kHardMaxMa) == 9 && clampForMa(kHardMaxMa) == 9, "two 50 mA torch channels");
+static_assert(flashItargetForMa(kFlashMinMa) == 0 && flashMaForItarget(0) == 25, "two 12.5 mA flash channels");
+static_assert(flashItargetForMa(kFlashHardMaxMa) == 15 && flashMaForItarget(15) == 400, "two 200 mA flash channels");
+static_assert(flashTimerTicksForMs(10) == 1 && flashTimerTicksForMs(80) == 8 && flashTimerTicksForMs(300) == 30, "PM8550 10 ms safety timer");
 }  // namespace sm8750torch
 #endif

@@ -6,12 +6,13 @@
 #include <stdbool.h>
 #include <string.h>
 
-enum command { STATUS, ON, OFF };
+enum command { STATUS, ON, FLASH, OFF };
 
 struct arguments {
   enum command command;
   long long ma;
   long long seconds;
+  long long ms;
 };
 
 static inline bool decimal(const char *text, unsigned limit, long long *value)
@@ -36,11 +37,21 @@ static inline bool parse_arguments(int argc, char *const argv[], struct argument
     else if (strcmp(argv[1], "status") != 0) return false;
     return true;
   }
-  // FlashHw.h: two channels at 5 mA per step, 100 mA total. TorchCore.h: at most 300 s continuously.
-  if (argc != 4 || strcmp(argv[1], "on") != 0 || !decimal(argv[2], 100, &args->ma) || args->ma % 10 ||
-      !decimal(argv[3], 300, &args->seconds)) return false;
-  args->command = ON;
-  return true;
+  if (argc != 4) return false;
+  // FlashHw.h: two channels at 5 mA/ch (10..100 mA continuous, <=300 s) or 12.5 mA/ch (25..400 mA flash pulse, 10..300 ms).
+  if (strcmp(argv[1], "on") == 0) {
+    if (!decimal(argv[2], 100, &args->ma) || args->ma % 10 || !decimal(argv[3], 300, &args->seconds)) return false;
+    args->command = ON;
+    return true;
+  }
+  if (strcmp(argv[1], "flash") == 0) {
+    if (!decimal(argv[2], 400, &args->ma) || args->ma < 25 || args->ma % 25 ||
+        !decimal(argv[3], 300, &args->ms) || args->ms < 10 || args->ms % 10)
+      return false;
+    args->command = FLASH;
+    return true;
+  }
+  return false;
 }
 
 #endif

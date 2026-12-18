@@ -32,6 +32,26 @@ static void show(io_service_t s)
 
 static kern_return_t request(io_service_t s, const struct arguments *a)
 {
+  if (a->command == FLASH) {
+    const void *keys[] = {CFSTR("sm8750-torch-flash-ma"), CFSTR("sm8750-torch-flash-ms")};
+    const void *values[] = {
+        CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &a->ma),
+        CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &a->ms),
+    };
+    if (!values[0] || !values[1]) {
+      if (values[0]) CFRelease(values[0]);
+      if (values[1]) CFRelease(values[1]);
+      return kIOReturnNoMemory;
+    }
+    CFDictionaryRef d = CFDictionaryCreate(kCFAllocatorDefault, keys, values, 2,
+                                           &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(values[0]);
+    CFRelease(values[1]);
+    if (!d) return kIOReturnNoMemory;
+    const kern_return_t r = IORegistryEntrySetCFProperties(s, d);
+    CFRelease(d);
+    return r;
+  }
   const void *keys[] = {CFSTR("sm8750-torch-set"), CFSTR("sm8750-torch-seconds")};
   const void *values[] = {CFNumberCreate(kCFAllocatorDefault, kCFNumberLongLongType, &a->ma), NULL};
   if (!values[0]) return kIOReturnNoMemory;
@@ -56,8 +76,9 @@ int main(int argc, char **argv)
 {
   struct arguments args;
   if (!parse_arguments(argc, argv, &args)) {
-    fprintf(stderr, "usage: piano-torch [status | on MA SECONDS | off]\n"
-                    "MA must be 10 to 100 in steps of 10, SECONDS must be 1 to 300.\n");
+    fprintf(stderr, "usage: piano-torch [status | on MA SECONDS | flash MA MS | off]\n"
+                    "  on:    MA 10..100 (step 10), SECONDS 1..300\n"
+                    "  flash: MA 25..400 (step 25), MS 10..300 (step 10, hardware safety timer)\n");
     return 2;
   }
   io_service_t s = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Torch"));
