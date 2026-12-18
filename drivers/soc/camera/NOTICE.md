@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Third-party notices
 
-The [PianoCamera subset](piano/ORIGIN.toml) from lenzhang/UniXNU-xiaomipad8pro at db63836ae7da5cd70731462f93905010d8fcd364 is GPL-2.0-or-later. Only its survey and board definitions enter the KC. Its power, bus, stream, ISP, autofocus, pixel and handover models, shared IRQ headers and table generator are host-only. The local sensor identification path adapts its power session and PMIC test reader. See [the upstream licence](piano/PianoCamera/LICENSE).
+The [PianoCamera subset](piano/ORIGIN.toml) from lenzhang/UniXNU-xiaomipad8pro at db63836ae7da5cd70731462f93905010d8fcd364 is GPL-2.0-or-later. Only its survey and board definitions enter the KC. Its power, bus, stream, ISP, autofocus, pixel and handover models, shared IRQ headers and table generator are host-only. The local sensor identification and host preview paths adapt its power session, PMIC test reader, ring, live arbiter and stream callbacks. See [the upstream licence](piano/PianoCamera/LICENSE).
 
 The Xiaomi [sensor and D-PHY tables](piano/data/camera/README.md) are GPL-2.0-only, derived from yzddmr6/linux-sm8750 at `7f8d6bedde479a01f4a05d6d0581b43c7fd20a01`. The [data licence](piano/data/LICENSE) covers the three .tbl files. The metadata and generator are GPL-2.0-or-later. The host model also uses the existing BSD-2-Clause-Patent [keyboard command database reader](../../board/piano/keyboard/CmdDb.h).
 

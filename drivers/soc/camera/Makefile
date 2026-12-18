@@ -23,7 +23,7 @@ $(OUT)/camera_sensor_host: tests/camera_sensor_host.cpp $(HEADERS) $(OUT)/sim/Er
 $(MODELS): $(OUT)/piano/%: $(REF)/tests/%.cpp $(REF_HEADERS)
 	mkdir -p $(OUT)/piano
 	$(CXX) $(CXXFLAGS) -pthread -I$(REF) $< -o $@
-test: test-identify test-pipeline $(OUT)/piano/board $(OUT)/camera_host $(OUT)/camera_sensor_host $(MODELS)
+test: test-identify test-preview test-pipeline $(OUT)/piano/board $(OUT)/camera_host $(OUT)/camera_sensor_host $(MODELS)
 	$(OUT)/piano/board
 	set -e; for model in $(MODELS); do "$$model"; done
 	$(OUT)/camera_sensor_host
@@ -54,3 +54,11 @@ $(IDENTIFY): tests/sensor-identity.cpp Sm8750CameraIdentify.h $(REF)/tests/camer
 	$(CXX) $(CXXFLAGS) -O0 -I$(OUT)/piano -I$(REF) -Ipiano/include -I$(KEYBOARD) -I../../common/include $< -o $@
 test-identify: $(IDENTIFY)
 	$(IDENTIFY)
+
+PREVIEW := $(OUT)/piano/preview
+.PHONY: test-preview
+$(PREVIEW): tests/live-preview.cpp Sm8750CameraLive.h $(REF)/tests/camera_host.cpp $(REF_HEADERS) $(wildcard piano/include/*.h) \
+            $(KEYBOARD)/CmdDb.h $(OUT)/piano/CameraTables.h Makefile
+	$(CXX) $(CXXFLAGS) -O0 -I$(OUT)/piano -I$(REF) -Ipiano/include -I$(KEYBOARD) $< -o $@
+test-preview: $(PREVIEW)
+	$(PREVIEW)

@@ -30,6 +30,8 @@ The test powers virtual S5KJN1 and OV32D40 sensors, reads their IDs and exercise
 
 The S5KJN1 uses MCLK1 at 24 MHz and one ID read. The OV32D40 uses MCLK4 at 19.2 MHz and up to five reads. The rear CCI model uses a 19.2 MHz source and a 400 kHz bus. The Linux board describes 37.5 MHz and 1 MHz. The front model uses software I²C in place of QUP2 SE1 at 1 MHz. Actual bus ownership, the privacy LED, sleep and capture permissions remain unverified. No new service or boot option is available.
 
+`make -C drivers/soc/camera test-preview` connects the simulated front and rear RAW10 and NV12 stream callbacks to a host-only preview session (`Sm8750CameraLive.h`), reusing the upstream three-slot ring, handover arbiter and ABI v2 metadata layout. The test uses synthetic frames in memory only and checks exact payload copy isolation, slot pressure, cancellation before, during and after copy, simultaneous stop and handover refusal, plus guard overrun and SMMU fault latching on the simulated stream. The kernel collection still contains only the read-only survey, with no IPC, entitlement check or capture service.
+
 ## Build and check
 
 Use an existing build directory with [prepared inputs](../../../docs/BUILD.en.md). From the repository root, build the driver and run its host tests.

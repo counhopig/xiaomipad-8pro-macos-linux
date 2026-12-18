@@ -428,9 +428,12 @@ UniXNU-xiaomipad8pro, revision db63836ae7da5cd70731462f93905010d8fcd364, GPL-2.0
   capture models, tests and ABI from package/PianoCamera, RPMh and IRQ
   headers from package/include, tooling/camera/sensor-tables.py and the
   data/camera metadata. See ORIGIN.toml and LICENSES/GPL-2.0-or-later.txt.
-  drivers/soc/camera/Sm8750CameraIdentify.h and
-  drivers/soc/camera/tests/sensor-identity.cpp adapt the sensor power
-  session and test model for local host checks under GPL-2.0-or-later.
+  drivers/soc/camera/Sm8750CameraIdentify.h,
+  drivers/soc/camera/tests/sensor-identity.cpp,
+  drivers/soc/camera/Sm8750CameraLive.h and
+  drivers/soc/camera/tests/live-preview.cpp adapt the sensor power
+  session, ring, live arbiter and stream test model for local host
+  checks under GPL-2.0-or-later.
 
 Linux camera register data, GPL-2.0-only
   drivers/soc/camera/piano/data/camera/*.tbl originates in
