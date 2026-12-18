@@ -139,6 +139,13 @@ public:
         discard();
         status = c.seq; // Keep the wire serial across link resets.
     }
+    // Intentional local reset (sleep, wake, control change, recovery): discard
+    // any in-flight read without recording a bus interruption fault.
+    void reset(const Sm8750ChargeContract &c) {
+        interrupted = false;
+        discard();
+        status = c.seq;
+    }
     template<class Send>
     void poll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, Send send, bool inspect = false, bool observe = false) {
         // seq advances on a committed status, even when the PPM lacks GET_PDOS.

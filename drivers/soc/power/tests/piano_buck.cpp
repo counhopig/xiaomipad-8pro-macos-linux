@@ -99,7 +99,8 @@ void compare(bool external, unsigned fault) {
     piano_charge_decide(&cfg,&x,&state,&plan);
     assert(out.fields==5 && !plan.writes && out.icl==plan.icl_ma && out.fcc==plan.fcc_ma);
     assert(out.charge==plan.charge && out.why==plan.why_off && out.unmapped==external);
-    assert(!d.next && d.safe==(fault==0 || fault==1));
+    assert(!d.next && d.safe==(fault==0 || fault==1 || fault==4));
+    if (fault==4) assert(d.wantBypass && !strcmp(d.bypassReason,"limit"));
     if (!fault) assert(out.icl==1500 && out.fcc==1500 && out.charge);
     if (fault==2) assert(!out.charge && out.why==PIANO_CHG_OFF_FAULT && !strcmp(d.reason,"liquid"));
     if (fault==5) assert(!out.charge && out.why==PIANO_CHG_OFF_FAULT);

@@ -353,4 +353,52 @@ static void standby() {
         assert(s.writes==3);
     }
 }
-int main() { standby(); stages(); rollback(); boundaries(); rejected(); gate(); }
+static void bypass() {
+    auto sendProp = [](Supply &s, uint32_t wantProp, uint32_t wantVal) {
+        assert(s.ctl.due(s.now));
+        bool sent = false;
+        s.ctl.send(s.in, s.now, [&](const uint8_t *p, unsigned n) {
+            sent = true;
+            assert(n == sizeof(s.packet) && pbat_le32(p+8) == 2);
+            assert(pbat_le32(p+12) == wantProp && pbat_le32(p+16) == ++s.id && pbat_le32(p+20) == wantVal);
+            memcpy(s.packet, p, n);
+            return 0;
+        });
+        assert(sent);
+    };
+    // Enter bypass at 500 mA, verify state, then withdraw (sleep/shutdown) must restore 0x2003=1.
+    Supply s;
+    s.follow(500);
+    McaDecision d{"ceiling", 1500, 0, true, false};
+    d.wantBypass = true; d.bypassReason = "limit";
+    assert(s.ctl.offer(d));
+    assert(!strcmp(s.ctl.state(), "entering-bypass"));
+    sendProp(s, kPropChgEnable, 0);
+    assert(s.reply());
+    assert(s.ctl.isBypassOwned() && !s.ctl.busy() && !strcmp(s.ctl.state(), "bypass"));
+    // Sleep / withdraw restores ICL=100 AND restores 0x2003=1 before clearing dirty().
+    s.ctl.withdraw(s.now, false, false);
+    s.restore(500);
+    assert(s.ctl.dirty() && !strcmp(s.ctl.state(), "restoring-chg"));
+    sendProp(s, kPropChgEnable, 1);
+    assert(s.reply());
+    assert(!s.ctl.isBypassOwned() && !s.ctl.dirty() && !s.ctl.blocked());
+    // Normal exit from bypass restores 0x2003=1 without dropping ICL.
+    s.follow(500);
+    assert(s.ctl.offer(d));
+    sendProp(s, kPropChgEnable, 0);
+    assert(s.reply() && s.ctl.isBypassOwned());
+    d.wantBypass = false;
+    assert(s.ctl.offer(d) && !strcmp(s.ctl.state(), "leaving-bypass"));
+    sendProp(s, kPropChgEnable, 1);
+    assert(s.reply() && !s.ctl.isBypassOwned() && s.ctl.expected() == 500 && s.ctl.dirty());
+    // Firmware rejection of 0x2003=0 marks bypassFailed without bricking charging.
+    Supply rej;
+    rej.follow(500);
+    d.wantBypass = true;
+    assert(rej.ctl.offer(d));
+    sendProp(rej, kPropChgEnable, 0);
+    assert(rej.reply(0, 1)); // rejected
+    assert(rej.ctl.isBypassFailed() && !rej.ctl.isBypassOwned() && !rej.ctl.busy() && rej.ctl.expected() == 500);
+}
+int main() { standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); }

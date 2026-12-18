@@ -887,6 +887,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSTextField *_powerTimeLabel;
     PianoDotView *_thermalDot;
     NSTextField *_thermalLabel;
+    NSSegmentedControl *_segPowerMode;
     PianoFlippedView *_powerDetailGroup;
     NSTextField *_powerKvInKey;
     NSTextField *_powerKvInVal;
@@ -1218,8 +1219,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     addKvRow(_netDetailGroup, 23.0, 12.0, 68.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.net.kv.packets"), &_netKvPacketsVal);
     [_netCard addSubview:_netDetailGroup];
 
-    // 3. Power, Fast-Charge & Thermal Card (336 x 80 collapsed / 136 expanded)
-    _powerCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 80.0)];
+    // 3. Power, Fast-Charge & Thermal Card (336 x 106 collapsed / 181 expanded)
+    _powerCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 106.0)];
     [_dashboardGroup addSubview:_powerCard];
 
     _powerSymbolView = makeSymbolView(@"battery.100percent.bolt", 13.0, NSFontWeightMedium, [NSColor systemGreenColor]);
@@ -1255,7 +1256,19 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _thermalLabel.frame = NSMakeRect(182.0, 53.0, 142.0, 16.0);
     [_powerCard addSubview:_thermalLabel];
 
-    _powerDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 78.0, kInnerWidth, 75.0)];
+    _segPowerMode = [NSSegmentedControl segmentedControlWithLabels:@[
+        LPop(@"panel.power.mode.100"),
+        LPop(@"panel.power.mode.80"),
+        LPop(@"panel.power.mode.85"),
+        LPop(@"panel.power.mode.bypass"),
+    ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onPowerModeChanged:)];
+    _segPowerMode.controlSize = NSControlSizeSmall;
+    _segPowerMode.segmentDistribution = NSSegmentDistributionFillEqually;
+    _segPowerMode.frame = NSMakeRect(12.0, 75.0, kInnerWidth - 24.0, 22.0);
+    [_powerCard addSubview:_segPowerMode];
+    [self syncPowerModeControl];
+
+    _powerDetailGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 104.0, kInnerWidth, 75.0)];
     PianoHairlineView *pwrSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
     [_powerDetailGroup addSubview:pwrSep];
 
@@ -1566,6 +1579,32 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     else if (iv <= 7.0) idx = 2;
     else idx = 3;
     _segRefresh.selectedSegment = idx;
+    [self syncPowerModeControl];
+}
+
+- (void)syncPowerModeControl {
+    if (!_segPowerMode) return;
+    NSInteger seg = 0;
+    if (_prefs.manualBypass) seg = 3;
+    else if (_prefs.chargeLimitPct == 80) seg = 1;
+    else if (_prefs.chargeLimitPct == 85) seg = 2;
+    else seg = 0;
+    if (_segPowerMode.selectedSegment != seg) {
+        _segPowerMode.selectedSegment = seg;
+    }
+}
+
+- (void)onPowerModeChanged:(id)sender {
+    (void)sender;
+    NSInteger seg = _segPowerMode.selectedSegment;
+    unsigned limit = 0;
+    BOOL bypass = NO;
+    if (seg == 1) limit = 80;
+    else if (seg == 2) limit = 85;
+    else if (seg == 3) bypass = YES;
+    _prefs.chargeLimitPct = limit;
+    _prefs.manualBypass = bypass;
+    [self.delegate popoverRequestSetChargeLimit:limit manualBypass:bypass];
 }
 
 - (void)onCustomizeControlChanged:(id)sender {
@@ -1673,7 +1712,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         _powerCard.hidden = !_prefs.showPanelPower;
         if (_prefs.showPanelPower) {
             if (visibleSections++) y += 8.0;
-            CGFloat pwrH = _expandAllDetails ? 153.0 : 80.0;
+            CGFloat pwrH = _expandAllDetails ? 181.0 : 106.0;
             _powerDetailGroup.hidden = !_expandAllDetails;
             _powerCard.frame = NSMakeRect(0, y, kInnerWidth, pwrH);
             y += pwrH;
@@ -2082,7 +2121,10 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
     NSString *battSym = @"battery.100percent";
     NSColor *gaugeColor = [NSColor systemGreenColor];
-    if (power.charging) {
+    if (power.online && power.bypassActive) {
+        battSym = @"powerplug.fill";
+        gaugeColor = [NSColor systemTealColor];
+    } else if (power.charging) {
         battSym = @"battery.100percent.bolt";
     } else if (power.online) {
         battSym = @"powerplug";
@@ -2110,6 +2152,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
     if (!power.sourceKnown) {
         _powerStateLabel.stringValue = [NSString stringWithFormat:@"%d%%", power.percent];
+    } else if (power.online && power.bypassActive) {
+        _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.bypass"), power.percent];
     } else if (power.charging) {
         _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.charging"), power.percent];
     } else if (power.online && power.fullyCharged) {
@@ -2157,6 +2201,16 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSString *timeStr = nil;
     if (!power.sourceKnown) {
         timeStr = LPop(@"panel.power.unknown");
+    } else if (power.online && power.bypassActive) {
+        if (strcmp(power.bypassReason, "limit") == 0 && power.chargeLimitPct >= 55) {
+            timeStr = [NSString stringWithFormat:LPop(@"panel.power.bypass.limit"), power.chargeLimitPct];
+        } else if (strcmp(power.bypassReason, "thermal") == 0) {
+            timeStr = LPop(@"panel.power.bypass.thermal");
+        } else if (strcmp(power.bypassReason, "full") == 0) {
+            timeStr = LPop(@"panel.power.bypass.full");
+        } else {
+            timeStr = LPop(@"panel.power.bypass.manual");
+        }
     } else if (power.charging) {
         timeStr = formatTimeRemaining(power.timeToFullMin, YES) ?: LPop(@"panel.power.chargingSub");
     } else if (power.online) {
@@ -2165,6 +2219,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         timeStr = formatTimeRemaining(power.timeToEmptyMin, NO) ?: LPop(@"panel.power.batterySub");
     }
     _powerTimeLabel.stringValue = timeStr;
+    [self syncPowerModeControl];
 
     if (d.showContract) {
         _powerKvInKey.stringValue = LPop(@"panel.power.kv.contract");

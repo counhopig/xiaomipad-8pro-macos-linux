@@ -102,13 +102,15 @@ struct McaDecision {
     unsigned pps9Ma = 0;
     bool hvActive = false;
     unsigned fcc = 0;
+    bool wantBypass = false;
+    const char *bypassReason = nullptr;
     bool askHv() const { return askHvKind != HvKind::None; }
     // With AICL disabled a weak source can recover as soon as the vote is
     // removed. Never enter a cycle of raising, sagging and retrying.
     static McaDecision inhibit(const char *reason) { return {reason,0,0,false,true}; }
 };
 class McaPolicy {
-    bool primed = false, held = false;
+    bool primed = false, held = false, thermalHold = false, manualBypassLow = false;
     uint32_t generation = 0, seq = 0, limit = 0;
     uint64_t since = 0, last = 0;
 
@@ -194,8 +196,12 @@ class McaPolicy {
     unsigned groupedOffer(const Sm8750ChargeContract &c, const McaReadings &m, unsigned expected,
                           bool hvActive, bool hvSettling, HvKind activeKind,
                           unsigned &fixed9Ma, unsigned &pps9Ma, bool &has5v) const {
+        const bool bypassOff = !plan.charge && (plan.why_off == PIANO_CHG_OFF_LIMIT ||
+                                                plan.why_off == PIANO_CHG_OFF_HOT ||
+                                                plan.why_off == PIANO_CHG_OFF_COLD ||
+                                                plan.why_off == PIANO_CHG_OFF_FIRMWARE);
         if (!(x.valid & PIANO_CHG_IN_PD_UNMAPPED) || !c.unmapped || c.last_error != SM8750_CONTRACT_RDO ||
-            !plan.charge || plan.writes || m.type < PIANO_CHG_T_PD || m.type > PIANO_CHG_T_PD_VERIFY ||
+            (!plan.charge && !bypassOff) || plan.writes || m.type < PIANO_CHG_T_PD || m.type > PIANO_CHG_T_PD_VERIFY ||
             m.verify || m.otg || !x.pdos) return 0;
         // OS4 0x21012 lists zero or more PPS ranges followed by fixed supplies.
         unsigned fixed5Ma = 0, fixed9 = 0, pps9 = 0;
@@ -345,7 +351,8 @@ public:
                          const McaProtection &h, uint64_t now, unsigned expected, unsigned userLimit, bool stop,
                          const uint32_t (*unmapped)[3] = nullptr,
                          bool hvOwned = false, bool hvFailed = false, bool hvSettling = false,
-                         HvKind activeKind = HvKind::None, bool ppsFailed = false) {
+                         HvKind activeKind = HvKind::None, bool ppsFailed = false,
+                         bool bypassOwned = false, bool bypassFailed = false, bool manualBypass = false) {
         recordSoc(h,userLimit);
         // Local age limit: one normal 5 s gauge period, across missing observations.
         const bool consecutive = primed && c.generation == generation && expected == limit &&
@@ -361,11 +368,12 @@ public:
         if (m.hasLpdControl || m.hasLpdUart)
             report = c.valid ? Report::Controls : Report::UnmappedControls;
         unsigned target = userLimit >= 55 && userLimit <= 100 ? userLimit : 100;
-        unsigned highest = 0;
+        unsigned highest = 0, lowest = 100;
         for (const auto &p : h.pack) {
             // SLUUC54C 12.1.6: INIT=1 means initialization is still active.
             if (!p.ok || bq27z561::hasSentinel(p) || (p.status & bq27z561::kStatusInit)) return McaDecision::inhibit("pack");
             if (unsigned(p.socPct) > highest) highest = unsigned(p.socPct);
+            if (unsigned(p.socPct) < lowest) lowest = unsigned(p.socPct);
         }
         const bool hvActive = hvOwned && !hvSettling && m.uv >= 7800000 && m.uv <= 10200000;
         const bool baseStatus = c.generation && c.linked && c.connected && c.sink && !c.quarantined && !c.connector_event &&
@@ -395,20 +403,47 @@ public:
         }
         // OS4 stock firmware ships with en-lpd=0 (LpdEnableRaw=0). Keep real wet-port fault veto.
         if (m.wet) return McaDecision::inhibit("liquid");
-        if (m.enable != 1 || m.suspend || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
+        if (m.suspend) return McaDecision::inhibit("charger");
+        if (bypassOwned) {
+            // With 0x2003=0 power-path bypass active on OS4, m.enable reads 0 and 0x2001 status reads 0..7 (6/7 = disabled/inhibit).
+            if (m.enable > 1 || m.status > 7) return McaDecision::inhibit("charger");
+        } else {
+            if (m.enable != 1 || m.status < 1 || m.status > 3) return McaDecision::inhibit("charger");
+        }
         if (!h.pumpOff) return McaDecision::inhibit("pump");
+        bool anyFc = false;
         for (unsigned i = 0; i != 2; ++i) {
             const auto &p = h.pack[i];
             if (!m.fv || m.fv > 5360 || p.voltageMv > int((m.fv > 5200 ? 5200 : m.fv)+3600)/2-30)
                 return McaDecision::inhibit("pack");
-            if (!h.alertsClear[i] || (p.status & ((1u<<14)|bq27z561::kStatusFc|bq27z561::kStatusFd))) return McaDecision::inhibit("alarm");
+            if (!h.alertsClear[i] || (p.status & ((1u<<14)|bq27z561::kStatusFd))) return McaDecision::inhibit("alarm");
+            if (p.status & bq27z561::kStatusFc) anyFc = true;
             if (!h.connectorCool[i]) return McaDecision::inhibit("connector");
-            if (p.tempDeciC < 150 || p.tempDeciC >= 420 || m.tbat < 15 || m.tbat >= 42) return McaDecision::inhibit("temperature");
         }
         if (!validExpected(expected)) return McaDecision::inhibit("limit");
         // OS4 AICL status ramps gradually when AiclEnabled=0; verify the 0x2008 ICL readback.
         if (m.icl != expected || m.aiclOn > 1) return McaDecision::inhibit("limit");
         if (!busInRange(m,expected,cap,hvActive,hvSettling)) return McaDecision::inhibit("bus");
+        // Emergency thermal ceiling (>= 52 C or <= 0 C): withdraw external ICL to 100 mA and restore 0x2003=1.
+        bool tempEmergency = m.tbat <= 0 || m.tbat >= 52;
+        // JEITA 15..45 C window: outside 15..45 C enters thermal bypass (0x2003=0, keeping external
+        // VSYS power so the battery stops charging/discharging and cools down faster), resuming at 17..43 C.
+        bool tempOutOfRange = m.tbat < 15 || m.tbat >= 45;
+        bool tempRecovered = m.tbat >= 17 && m.tbat <= 43;
+        bool tempWarm = m.tbat >= 42;
+        for (unsigned i = 0; i != 2; ++i) {
+            const auto &p = h.pack[i];
+            if (p.tempDeciC <= 0 || p.tempDeciC >= 520) tempEmergency = true;
+            if (p.tempDeciC < 150 || p.tempDeciC >= 450) tempOutOfRange = true;
+            if (p.tempDeciC < 170 || p.tempDeciC > 430) tempRecovered = false;
+            if (p.tempDeciC >= 420) tempWarm = true;
+        }
+        if (tempEmergency) {
+            thermalHold = true;
+            return {"temperature"};
+        }
+        if (tempOutOfRange) thermalHold = true;
+        else if (thermalHold && tempRecovered) thermalHold = false;
         if (stop) return {"stop"};
         if (hvSettling) {
             // Wait for VBUS to reach 9 V (8.0..10.0 V) after PPS/Fixed/QC request.
@@ -426,9 +461,17 @@ public:
         } else {
             if (!cap || cap < expected || m.verify || m.otg) return {"contract"};
         }
-        if (held && highest+5 > target) return {"hold"};
-        if (c.pd && (!plan.charge || !plan.fcc_ma || plan.writes)) return {"model"};
-        held = false;
+        if (anyFc && target == 100) held = true;
+        if (held && highest + 5 <= target && !(target == 100 && anyFc)) held = false;
+        if (lowest < 20) manualBypassLow = true;
+        else if (lowest >= 25) manualBypassLow = false;
+        const char *bypassWhy = nullptr;
+        if (thermalHold) bypassWhy = "thermal";
+        else if (held) bypassWhy = (userLimit >= 55 && userLimit < 100) ? "limit" : "full";
+        else if (manualBypass && !manualBypassLow) bypassWhy = "manual";
+        const bool wantBypass = bypassWhy != nullptr && !bypassFailed;
+        if (bypassWhy && bypassFailed) return {thermalHold ? "temperature" : "hold"};
+        if (!wantBypass && !bypassOwned && c.pd && (!plan.charge || !plan.fcc_ma || plan.writes)) return {"model"};
         unsigned desiredFcc = 0;
         if (hvActive) {
             if (activeKind == HvKind::Pps) desiredFcc = 4000u;
@@ -439,6 +482,8 @@ public:
         } else if (!c.pd && expected >= 500) {
             desiredFcc = 1500u;
         }
+        // In the 42..44.9 C warm band, taper battery charge current without starving bus input.
+        if (tempWarm && desiredFcc > 1500u) desiredFcc = 1500u;
         auto eligible = [&](const char *reason, unsigned next = 0, HvKind askKind = HvKind::None, uint32_t ppsW = 0) {
             McaDecision d{reason,cap,next,true,false,object,rating};
             d.askHvKind = askKind;
@@ -446,6 +491,8 @@ public:
             d.pps9Ma = pps9Ma;
             d.hvActive = hvActive;
             d.fcc = desiredFcc;
+            d.wantBypass = wantBypass;
+            d.bypassReason = bypassWhy;
             return d;
         };
         primed = true;
@@ -471,8 +518,8 @@ public:
         }
         unsigned next = nextRung(expected, hvActive ? activeKind : HvKind::None);
         if (!next || next > cap) return eligible("ceiling");
-        // Settle 5 s between higher rungs; avoid sagging on thin cables (4.65 V at 5 V, 8.30 V at 9 V).
-        if (expected > 100 && now-since < 5000) return eligible("settling");
+        // Settle 1.5 s between higher rungs; avoid sagging on thin cables (4.65 V at 5 V, 8.30 V at 9 V).
+        if (expected > 100 && now-since < 1500) return eligible("settling");
         if (!hvActive && expected >= 1000 && m.uv < 4650000) return eligible("vbus-hold");
         if (hvActive && expected >= 500 && m.uv < 8300000) return eligible("vbus-hold");
         // Demand check: allow stepping up whenever bus current is at least 75% of expected (or >= 400 mA at 500 mA).

@@ -17,6 +17,8 @@ static NSString *const kPrefShowPanelPower      = @"ShowPanelPower";
 static NSString *const kPrefShowPanelBootSwitch = @"ShowPanelBootSwitch";
 static NSString *const kPrefExpandAllDetails    = @"ExpandAllDetails";
 static NSString *const kPrefRefreshIntervalSec  = @"RefreshIntervalSec";
+static NSString *const kPrefChargeLimitPct      = @"ChargeLimitPct";
+static NSString *const kPrefManualBypass        = @"ManualBypass";
 
 typedef struct {
     BOOL showCpu;
@@ -32,6 +34,8 @@ typedef struct {
     BOOL showPanelBootSwitch;
     BOOL expandAllDetails;
     double refreshIntervalSec;
+    unsigned chargeLimitPct;
+    BOOL manualBypass;
 } PianoStatusPrefs;
 
 NS_ASSUME_NONNULL_END

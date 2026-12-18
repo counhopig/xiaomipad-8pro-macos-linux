@@ -83,6 +83,8 @@ static PianoStatusPrefs defaultStatusPrefs(void) {
     p.showPanelBootSwitch = YES;
     p.expandAllDetails = NO;
     p.refreshIntervalSec = 2.0;
+    p.chargeLimitPct = 0;
+    p.manualBypass = NO;
     return p;
 }
 
@@ -100,6 +102,8 @@ static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
         kPrefShowPanelBootSwitch: @YES,
         kPrefExpandAllDetails:    @NO,
         kPrefRefreshIntervalSec:  @(2.0),
+        kPrefChargeLimitPct:      @0,
+        kPrefManualBypass:        @NO,
     };
 }
 
@@ -117,6 +121,9 @@ static PianoStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
     p.showPanelBootSwitch = [d boolForKey:kPrefShowPanelBootSwitch];
     p.expandAllDetails = [d boolForKey:kPrefExpandAllDetails];
     p.refreshIntervalSec = piano_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
+    NSInteger lim = [d integerForKey:kPrefChargeLimitPct];
+    p.chargeLimitPct = (lim >= 55 && lim <= 100) ? (unsigned)lim : 0;
+    p.manualBypass = [d boolForKey:kPrefManualBypass];
     return p;
 }
 
@@ -133,6 +140,8 @@ static void saveStatusPrefs(NSUserDefaults *d, PianoStatusPrefs p) {
     [d setBool:p.showPanelBootSwitch forKey:kPrefShowPanelBootSwitch];
     [d setBool:p.expandAllDetails forKey:kPrefExpandAllDetails];
     [d setDouble:piano_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
+    [d setInteger:(NSInteger)p.chargeLimitPct forKey:kPrefChargeLimitPct];
+    [d setBool:p.manualBypass forKey:kPrefManualBypass];
 }
 
 static void limitedPowerCallback(void *context);
@@ -233,6 +242,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                              selector:@selector(onScreenParametersChange:)
                                                  name:NSApplicationDidChangeScreenParametersNotification
                                                object:nil];
+
+    // Re-apply saved smart charge limit / bypass preference to PianoPower on launch.
+    if (_prefs.chargeLimitPct >= 55 || _prefs.manualBypass) {
+        [_metrics applyChargeLimit:_prefs.chargeLimitPct manualBypass:_prefs.manualBypass];
+    }
 
     // Baseline sample so the menu bar renders live metrics immediately.
     _cpu = [_metrics sampleCpu];
@@ -819,6 +833,18 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         [self.popover performClose:nil];
     }
     [self confirmAndSwitchTo:target];
+}
+
+- (void)popoverRequestSetChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass {
+    _prefs.chargeLimitPct = (limitPct >= 55 && limitPct <= 100) ? limitPct : 0;
+    _prefs.manualBypass = bypass;
+    saveStatusPrefs([NSUserDefaults standardUserDefaults], _prefs);
+    [_metrics applyChargeLimit:_prefs.chargeLimitPct manualBypass:_prefs.manualBypass];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        self->_power = [self->_metrics readPowerFull:self->_popoverOpen];
+        [self updateStatusBarImage];
+        if (self->_popoverOpen) [self refreshPopoverTelemetry];
+    });
 }
 
 - (void)popoverRequestCancelPendingSwitch {

@@ -16,7 +16,7 @@ struct Rig {
     UsbcPanState pan{};
     uint64_t now = 100;
     unsigned expected = 100, limit = 0;
-    bool stop = false, suspended = false;
+    bool stop = false, suspended = false, bypassOwned = false, bypassFailed = false, manualBypass = false;
     Rig() {
         c.linked = c.initialized = c.valid = c.status_valid = c.pd = c.connected = c.sink = 1;
         c.generation = 1;
@@ -41,7 +41,9 @@ struct Rig {
     McaDecision step(unsigned delay = 2000, bool refresh = true) {
         now += delay;
         if (refresh) { c.updated_ms = now; ++c.seq; }
-        return policy.evaluate(c, pan, data, health, now, expected, limit, stop || suspended);
+        return policy.evaluate(c, pan, data, health, now, expected, limit, stop || suspended,
+                               nullptr, false, false, false, HvKind::None, false,
+                               bypassOwned, bypassFailed, manualBypass);
     }
     void follow(unsigned ma, int ua) {
         expected = ma; data.icl = data.aicl = ma; data.ua = ua;
@@ -95,8 +97,12 @@ static void ramp() {
         t.c.source_pdo[6] = piano_contract_firmware_pdo_word(3300, 5900, 2150); // 5 V only (no 9 V PPS)
         const unsigned minimum = ma == 500 ? 375 : 750;
         t.follow(ma,minimum*1000-1);
-        for (unsigned i=0; i<3; ++i) t.step();
-        auto d = t.step();
+        t.step(500);
+        for (unsigned i=0; i<2; ++i) {
+            auto s = t.step(500);
+            assert(s.safe && !s.next && !strcmp(s.reason,"settling"));
+        }
+        auto d = t.step(500);
         assert(d.safe && !d.next && !strcmp(d.reason,"demand") && d.demandMinMa==minimum);
         if (ma == 500) {
             t.data.ua = 350000;
@@ -118,15 +124,16 @@ static void ramp() {
         assert(d.safe && d.ceiling == 2150 && d.next == 500);
     }
     r.follow(500,480000);
-    for (int i=0; i<3; ++i) assert(!r.step().next);
-    assert(r.step().next == 1000);
+    assert(!r.step(500).next);
+    assert(!r.step(500).next && !r.step(500).next);
+    assert(r.step(500).next == 1000);
     r.follow(1000,590000);
-    for (int i=0; i<4; ++i) assert(!r.step().next);
+    for (int i=0; i<4; ++i) assert(!r.step(500).next);
     r.data.ua = 900000;
-    assert(r.step().next == 1500);
+    assert(r.step(500).next == 1500);
     r.follow(1500,1450000);
-    for (int i=0; i<3; ++i) assert(!r.step().next);
-    assert(r.step().next == 2000);
+    assert(!r.step(500).next && !r.step(500).next && !r.step(500).next);
+    assert(r.step(500).next == 2000);
     r.c.source_pdo[0] = piano_contract_firmware_pdo_word(5000,5000,1400);
     assert(!r.step().safe);
 
@@ -163,15 +170,17 @@ static void faults() {
     BLOCK(r.data.enable = 0); BLOCK(r.data.aiclOn = 2);
     BLOCK(r.data.icl = 500);
     BLOCK(r.data.uv = 4499999); BLOCK(r.data.uv = 5500001); BLOCK(r.data.ua = 0);
-    BLOCK(r.data.ua = 3500001); BLOCK(r.data.tbat = 14); BLOCK(r.data.tbat = 42);
+    BLOCK(r.data.ua = 3500001); BLOCK(r.data.tbat = 0); BLOCK(r.data.tbat = 52);
     BLOCK(r.health.pumpOff = false); BLOCK(r.stop = true); BLOCK(r.suspended = true);
     for (unsigned i : {0,1}) {
         BLOCK(r.health.pack[i].status |= bq27z561::kStatusInit); BLOCK(r.health.pack[i].status |= 1u<<14);
-        BLOCK(r.health.pack[i].status |= bq27z561::kStatusFc); BLOCK(r.health.pack[i].ok = false);
+        BLOCK(r.health.pack[i].status |= bq27z561::kStatusFd); BLOCK(r.health.pack[i].ok = false);
         BLOCK(r.health.pack[i].voltageMv = 4371);
         BLOCK(r.data.fv = 0xffffffffu); BLOCK(r.data.fv = 0);
         BLOCK(r.data.fv = 4520; r.health.pack[i].voltageMv = 4031);
-        BLOCK(r.health.pack[i].tempDeciC = 420); BLOCK(r.health.pack[i].tempDeciC = 149);
+        BLOCK(r.health.pack[i].tempDeciC = 520); BLOCK(r.health.pack[i].tempDeciC = 0);
+        BLOCK(r.bypassFailed = true; r.health.pack[i].tempDeciC = 450);
+        BLOCK(r.bypassFailed = true; r.health.pack[i].tempDeciC = 149);
         BLOCK(r.health.alertsClear[i] = false); BLOCK(r.health.connectorCool[i] = false);
     }
     for (unsigned s : {0u,4u,5u,6u,7u,0xffffffffu}) BLOCK(r.data.status = s);
@@ -191,15 +200,15 @@ static void faults() {
     partial.policy.recordSoc(partial.health, 80);
     partial.policy.invalidate();
     partial.health.pack[1].socPct = 79;
-    assert(!partial.step().safe && !partial.step().safe);
+    { auto d = partial.step(); assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "limit")); }
     partial.health.pack[1].socPct = 75;
     partial.data.aiclOn = 2;
     assert(!partial.step().safe);
     partial.health.pack[1].socPct = 79;
     partial.data.aiclOn = 0;
-    assert(!partial.step().safe && !partial.step().safe);
+    { auto d = partial.step(); assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "limit")); }
     partial.health.pack[1].socPct = 75;
-    assert(partial.step().safe && partial.step().next);
+    { auto d = partial.step(); assert(d.safe && !d.wantBypass && d.next); }
     Rig r;
     r.step();
     ++r.c.generation;
@@ -211,32 +220,36 @@ static void faults() {
         Rig t;
         t.limit = limit;
         t.health.pack[1].socPct = limit == 0 ? 100 : limit;
-        assert(!t.step().safe);
+        auto d = t.step();
+        assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, limit == 0 ? "full" : "limit"));
         t.policy.invalidate();
         t.c.connected = 0;
         assert(!t.step().safe);
         t.c.connected = 1;
         --t.health.pack[1].socPct;
-        assert(!t.step().safe);
+        d = t.step();
+        assert(d.safe && d.wantBypass);
         t.health.pack[1].socPct -= 4;
-        assert(t.step().safe && t.step().next);
+        d = t.step();
+        assert(d.safe && !d.wantBypass && d.next);
     }
 }
 
 // Clearing a user setting or reacquiring the contract must never erase
 // a fault from a complete review while the worker owns a raised request.
 static void faultPriority() {
-    for (unsigned mode = 0; mode < 6; ++mode) {
-        for (unsigned hazard = 0; hazard < 11; ++hazard) {
+    for (unsigned mode = 0; mode < 7; ++mode) {
+        for (unsigned hazard = 0; hazard < 10; ++hazard) {
             Rig r;
             r.follow(500,490000);
             switch (mode) {
                 case 0: r.stop = true; break;
-                case 1: r.limit = 55; r.health.pack[0].socPct = 55; break;
+                case 1: r.bypassFailed = true; r.limit = 55; r.health.pack[0].socPct = 55; break;
                 case 2: r.data.type = 5; break;
                 case 3: r.c.pdos = 0; break;
                 case 4: r.pan.pending = 1; break;
                 case 5: r.c.connected = 0; break;
+                case 6: r.data.tbat = 52; break;
             }
             switch (hazard) {
                 case 0: break;
@@ -246,15 +259,95 @@ static void faultPriority() {
                 case 4: r.data.icl = 0; break;
                 case 5: r.data.wet = 1; break;
                 case 6: r.data.enable = 0; break;
-                case 7: r.data.tbat = 42; break;
-                case 8: r.health.alertsClear[1] = false; break;
-                case 9: r.health.pumpOff = false; break;
-                case 10: r.health.connectorCool[0] = false; break;
+                case 7: r.health.alertsClear[1] = false; break;
+                case 8: r.health.pumpOff = false; break;
+                case 9: r.health.connectorCool[0] = false; break;
             }
             const auto d = r.step();
             assert(!d.safe && !d.next && d.fault == (hazard != 0));
         }
     }
+}
+
+static void thermalHysteresis() {
+    // 42..44.9 C warm band keeps bus power active while tapering FCC to 1500 mA.
+    Rig hot;
+    hot.follow(1500, 1450000);
+    hot.health.pack[0].tempDeciC = 425;
+    hot.data.tbat = 42;
+    auto d = hot.step(500);
+    assert(d.safe && !d.fault && !d.wantBypass && d.fcc == 1500);
+    // 45..51.9 C enters thermal bypass (0x2003=0) keeping external VSYS power, holds until <= 43.0 C.
+    hot.health.pack[0].tempDeciC = 450;
+    hot.data.tbat = 44;
+    d = hot.step(500);
+    assert(d.safe && !d.fault && d.wantBypass && !strcmp(d.bypassReason, "thermal"));
+    // While bypassOwned=true, m.enable==0 and status 0..7 (OS4 6/7 = charge disabled) are valid.
+    hot.bypassOwned = true;
+    hot.data.enable = 0;
+    hot.data.status = 6;
+    hot.health.pack[0].tempDeciC = 435;
+    hot.data.tbat = 43;
+    d = hot.step(500);
+    assert(d.safe && !d.fault && d.wantBypass && !strcmp(d.bypassReason, "thermal"));
+    hot.data.status = 7;
+    hot.health.pack[0].tempDeciC = 430;
+    hot.data.tbat = 43;
+    d = hot.step(500);
+    assert(d.safe && !d.fault && !d.wantBypass);
+    // >= 52 C emergency thermal stop withdraws ICL to 100 mA without latching permanent inhibit.
+    hot.health.pack[0].tempDeciC = 520;
+    d = hot.step(500);
+    assert(!d.safe && !d.fault && !strcmp(d.reason, "temperature"));
+
+    // Low-temperature bypass (< 15 C) holds until >= 17.0 C, then resumes.
+    Rig cold;
+    cold.health.pack[0].tempDeciC = 149;
+    cold.health.pack[1].tempDeciC = 160;
+    cold.data.tbat = 15;
+    d = cold.step(500);
+    assert(d.safe && !d.fault && d.wantBypass && !strcmp(d.bypassReason, "thermal"));
+    cold.health.pack[0].tempDeciC = 165;
+    cold.health.pack[1].tempDeciC = 170;
+    cold.data.tbat = 17;
+    d = cold.step(500);
+    assert(d.safe && !d.fault && d.wantBypass);
+    cold.health.pack[0].tempDeciC = 170;
+    d = cold.step(500);
+    assert(d.safe && !d.fault && !d.wantBypass);
+
+    // Manual bypass holds current SOC when >= 20 %, auto-resumes below 20 % until 25 %.
+    Rig man;
+    man.manualBypass = true;
+    man.health.pack[0].socPct = 55;
+    man.health.pack[1].socPct = 55;
+    d = man.step(500);
+    assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "manual"));
+    man.health.pack[0].socPct = 19;
+    d = man.step(500);
+    assert(d.safe && !d.wantBypass);
+    man.health.pack[0].socPct = 24;
+    d = man.step(500);
+    assert(d.safe && !d.wantBypass);
+    man.health.pack[0].socPct = 25;
+    d = man.step(500);
+    assert(d.safe && d.wantBypass && !strcmp(d.bypassReason, "manual"));
+
+    // Full-charge flag (kStatusFc) triggers full bypass rather than an alarm fault.
+    Rig full;
+    full.health.pack[0].status |= bq27z561::kStatusFc;
+    d = full.step(500);
+    assert(d.safe && !d.fault && d.wantBypass && !strcmp(d.bypassReason, "full"));
+
+    // Intentional McaInput::reset() discards an in-flight review without flagging an interruption fault.
+    Rig r;
+    r.c.updated_ms = 100;
+    r.c.seq = 1;
+    McaInput in;
+    in.poll(r.c, r.now, 0, [](const uint8_t *, unsigned) { return 0; }, true);
+    assert(in.inReview());
+    in.reset(r.c);
+    assert(!in.inReview() && !in.takeInterruption());
 }
 
 static void readings() {
@@ -531,4 +624,4 @@ static void offers() {
     r.c.connector_event = 1;
     assert(!r.step().fixed9Ma);
 }
-int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); readings(); }
+int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); thermalHysteresis(); readings(); }

@@ -668,6 +668,13 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
             int64_t v = 0;
             if (cfReadInt64(pol, CFSTR("HvMv"), &v) && v > 0 && v <= UINT32_MAX) out.hvMv = (uint32_t)v;
             if (cfReadInt64(pol, CFSTR("ExpectedMa"), &v) && v > 0 && v <= UINT32_MAX) out.expectedMa = (uint32_t)v;
+            if (cfReadInt64(pol, CFSTR("BypassActive"), &v)) out.bypassActive = (v != 0);
+            if (cfReadInt64(pol, CFSTR("ManualBypass"), &v)) out.manualBypass = (v != 0);
+            if (cfReadInt64(pol, CFSTR("ChargeLimitPct"), &v) && v >= 0 && v <= 100) out.chargeLimitPct = (unsigned)v;
+            CFTypeRef brRef = CFDictionaryGetValue(pol, CFSTR("BypassReason"));
+            if (brRef && CFGetTypeID(brRef) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)brRef, out.bypassReason, sizeof(out.bypassReason), kCFStringEncodingUTF8);
+            }
             CFTypeRef hmRef = CFDictionaryGetValue(pol, CFSTR("HvMode"));
             if (hmRef && CFGetTypeID(hmRef) == CFStringGetTypeID()) {
                 CFStringGetCString((CFStringRef)hmRef, out.hvMode, sizeof(out.hvMode), kCFStringEncodingUTF8);
@@ -771,6 +778,20 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     }
 
     return out;
+}
+
+- (BOOL)applyChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass {
+    if (!_power) {
+        _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoPower"));
+    }
+    if (!_power) return NO;
+    unsigned clampedLimit = (limitPct >= 55 && limitPct <= 100) ? limitPct : 0;
+    NSDictionary *props = @{
+        @"piano-charge-limit": @(clampedLimit),
+        @"piano-charge-bypass": @(bypass ? 1 : 0),
+    };
+    kern_return_t kr = IORegistryEntrySetCFProperties(_power, (__bridge CFDictionaryRef)props);
+    return kr == KERN_SUCCESS;
 }
 
 @end

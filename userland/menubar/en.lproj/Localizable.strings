@@ -36,10 +36,19 @@
 "panel.net.packets.val" = "Rx %@ · Tx %@ · Err %@";
 
 "panel.power.charging" = "Charging · %d%%";
+"panel.power.bypass" = "Bypass · %d%%";
 "panel.power.full" = "Full · %d%%";
 "panel.power.external" = "Plugged In · %d%%";
 "panel.power.battery" = "On Battery · %d%%";
 "panel.power.unavailable" = "Power Unavailable";
+"panel.power.mode.100" = "100%";
+"panel.power.mode.80" = "80%";
+"panel.power.mode.85" = "85%";
+"panel.power.mode.bypass" = "Bypass";
+"panel.power.bypass.limit" = "Bypass · %u%% Limit";
+"panel.power.bypass.full" = "Bypass · Full";
+"panel.power.bypass.thermal" = "Bypass · Thermal";
+"panel.power.bypass.manual" = "Bypass · Direct Power";
 "bar.power.net" = "Batt %+.1f W";
 "panel.power.unknown" = "Power source unknown";
 "panel.power.noInput" = "Input —";

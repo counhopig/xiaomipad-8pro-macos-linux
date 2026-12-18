@@ -20,6 +20,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView;
 - (void)popoverRequestSwitchOS:(NSString *)target;
 - (void)popoverRequestCancelPendingSwitch;
+- (void)popoverRequestSetChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass;
 @end
 
 @interface PianoStatusPopoverController : NSViewController

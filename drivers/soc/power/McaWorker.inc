@@ -24,6 +24,7 @@ static bool coolConnectors() {
 static bool isFloorWrite(uint32_t prop, uint32_t val) {
     return (prop == kPropIcl && (val == 100 || (cpBootOn && val == 0))) ||
            (prop == kPropFcc && val == 500) ||
+           (prop == kPropChgEnable && val == 1) ||
            (prop == kPropPdFixed && val == 5000) ||
            (prop == kPropQcVolt && val == 5000) ||
            (prop == kPropCpState && val == 1) ||
@@ -36,6 +37,7 @@ static bool isFloorWrite(uint32_t prop, uint32_t val) {
 static bool isAllowedWrite(uint32_t prop, uint32_t val) {
     if (prop == kPropIcl) return (cpBootOn && val == 0) || (val >= 100 && val <= 3000);
     if (prop == kPropFcc) return val >= 500 && val <= 4000;
+    if (prop == kPropChgEnable) return val <= 1;
     if (prop == kPropPdFixed) return val == 5000 || val == 9000;
     if (prop == kPropQcVolt) return val == 5000 || val == 9000;
     if (prop == kPropQcPulse) return cpBootOn && (val == 0x20u || val == 0x10u);
@@ -119,7 +121,7 @@ static int sendControl(const uint8_t *p, unsigned n) {
 static bool serviceControl(uint64_t now, bool ready) {
     if (busInput.takeInterruption() && !control.recovering() && !control.settlingHv() && !control.hvGrace(now)) {
         if (!session.contract.connected || !session.contract.sink) reportPolicy({"detach"});
-        else reportPolicy(McaDecision::inhibit("readings"));
+        else reportPolicy({"readings"});
     }
     if (!active()) return false;
     {
@@ -171,10 +173,13 @@ static bool serviceControl(uint64_t now, bool ready) {
     // Only withdraw on hard faults, detach, stop/sleep/offline, or settle timeout.
     const bool pumpBusy = mcaPump.ownsVolt() || control.isPumpOp();
     const bool hvWindow = control.settlingHv() || (control.hvGrace(now) && session.contract.connected && session.contract.sink);
-    const bool unsafe = hvWindow ? (decision.fault || stale) : (!decision.safe || stale);
+    const bool tempStop = !decision.safe && decision.reason && !__builtin_strcmp(decision.reason, "temperature");
+    const bool unsafe = hvWindow ? (decision.fault || tempStop || stale) : (!decision.safe || stale);
+    // Withdraw cleanly on non-fault interruptions (sleep, thermal pause, PD contract
+    // transition); only hard faults, revocation, health, connector heat, or offline latch inhibit.
     if (!pumpBusy && (control.dirty() || control.busy()) &&
         ((!control.recovering() && unsafe) || revoked || (!online && control.waiting()))) {
-        control.withdraw(now,possible,decision.fault || (!hvWindow && busInput.inReview()) || revoked || !healthy || !cool || !online);
+        control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online);
         controlChanged = true;
     } else if (control.isPumpOp() && (revoked || (!online && control.waiting()))) {
         control.expire(now + 10000u, possible);
@@ -189,13 +194,14 @@ static bool serviceControl(uint64_t now, bool ready) {
 
     if (changed) {
         busInput.source.changed(session.contract);
-        busInput.cancel(session.contract);
+        busInput.reset(session.contract);
         session.contractRefresh = directGaugeRefresh = 0;
         policy.invalidate();
     }
     if (stale) reportPolicy({!online ? "offline" : !running ? "stop" : !cool ? "connector" : "health"});
     if (decision.safe && decision.hvActive && control.settlingHv()) {
         control.confirmHv(now);
+        session.contractRefresh = 0;
         controlChanged = true;
     }
     if (mcaPump.enabled() && online && !control.busy()) {
@@ -215,7 +221,9 @@ static bool serviceControl(uint64_t now, bool ready) {
             if (awake && control.startPpsRenew()) controlChanged = true;
         }
     }
-    const bool wantAction = decision.askHv() || decision.next ||
+    const bool wantBypassToggle = decision.wantBypass != control.isBypassOwned() &&
+                                  !control.isBypassFailed() && (!decision.wantBypass || control.expected() >= 500);
+    const bool wantAction = wantBypassToggle || decision.askHv() || decision.next ||
                             (decision.fcc && decision.fcc != control.fccCurrent());
     if (!holdForPump &&
         decision.safe && wantAction && !control.busy() && !control.blocked()) {
@@ -224,10 +232,12 @@ static bool serviceControl(uint64_t now, bool ready) {
             keepAwake(true);
             if (!awake) reportPolicy({"assertion"});
             else if (control.offer(decision)) {
-                decision.next = 0;
-                decision.askHvKind = HvKind::None;
-                decision.ppsWord = 0;
-                decision.fcc = 0;
+                if (!wantBypassToggle) {
+                    decision.next = 0;
+                    decision.askHvKind = HvKind::None;
+                    decision.ppsWord = 0;
+                    decision.fcc = 0;
+                }
                 controlChanged = true;
             }
         }
@@ -236,7 +246,7 @@ static bool serviceControl(uint64_t now, bool ready) {
     if (online && control.due(now)) {
         if (control.recovering()) {
             busInput.source.revoke(session.contract);
-            busInput.cancel(session.contract);
+            busInput.reset(session.contract);
         }
         control.send(busInput,now,sendControl);
         controlChanged = true;

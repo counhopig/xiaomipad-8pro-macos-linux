@@ -125,6 +125,10 @@ typedef struct {
     BOOL pumpPresent;
     BOOL pumpSwitching;
     BOOL mippsVerified;
+    BOOL bypassActive;
+    BOOL manualBypass;
+    unsigned chargeLimitPct;
+    char bypassReason[16];    // "none", "limit", "full", "thermal", "manual"
     char hvMode[16];          // "pps", "fixed", "qc", "5v"
     char pumpState[24];       // "idle", "cc", "cv", "opening", etc.
     uint32_t hvMv;
@@ -151,6 +155,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (PianoNetSample)sampleNetwork;
 - (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(nullable const char *)primaryIf;
 - (PianoPowerSample)readPowerFull:(BOOL)full;
+- (BOOL)applyChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass;
 
 @end
 

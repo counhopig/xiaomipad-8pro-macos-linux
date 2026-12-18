@@ -9,6 +9,7 @@
 namespace pianopower {
 static constexpr uint32_t kPropIcl = 0x2008u;
 static constexpr uint32_t kPropFcc = 0x2005u;
+static constexpr uint32_t kPropChgEnable = 0x2003u;
 static constexpr uint32_t kPropPdFixed = 0x21019u;
 static constexpr uint32_t kPropPps = 0x21018u;
 static constexpr uint32_t kPropQcVolt = 0x2011u;
@@ -37,7 +38,7 @@ struct McaTicket {
 };
 
 class McaControl {
-    enum Phase { Idle, Raise, Verify, RaiseFcc, AskHv, HvSettle, RenewPps, PumpOp, Inspect, Lower, Confirm, LowerFcc, LowerHv };
+    enum Phase { Idle, Raise, Verify, RaiseFcc, SetBypass, AskHv, HvSettle, RenewPps, PumpOp, Inspect, Lower, Confirm, RestoreChg, LowerFcc, LowerHv };
     Phase phase = Idle;
     HvKind hvKind = HvKind::None;
     uint32_t id = 0, late = 0, activeProp = kPropIcl, ppsWord = 0;
@@ -52,12 +53,13 @@ class McaControl {
     unsigned hvMv = 5000;
     uint64_t started = 0, dueAt = 0, hvAskedAt = 0, hvConfirmedAt = 0;
     uint64_t ppsRenewAt = 0, ppsExpiresAt = 0;
-    bool owned = false, fccOwned = false, hvOwned = false;
-    bool hvFailed = false, ppsFailed = false, fccFailed = false, inhibit = false, detached = false;
+    bool owned = false, fccOwned = false, hvOwned = false, bypassOwned = false, bypassGoal = false;
+    bool hvFailed = false, ppsFailed = false, fccFailed = false, bypassFailed = false, inhibit = false, detached = false;
 
     void finishRecovery() {
         id = 0;
-        if (fccOwned) { phase = LowerFcc; dueAt = 0; }
+        if (bypassOwned) { phase = RestoreChg; dueAt = 0; }
+        else if (fccOwned) { phase = LowerFcc; dueAt = 0; }
         else if (hvOwned) { phase = LowerHv; dueAt = 0; }
         else { phase = Idle; dueAt = 0; if (detached) resetAttach(); }
     }
@@ -74,7 +76,7 @@ class McaControl {
     }
     void retry(uint64_t now) {
         id = 0;
-        if (phase == LowerFcc || phase == LowerHv) { dueAt = now + 2000; return; }
+        if (phase == RestoreChg || phase == LowerFcc || phase == LowerHv) { dueAt = now + 2000; return; }
         inspect(now + 2000);
     }
     void failure(uint64_t now, bool possible) {
@@ -82,6 +84,19 @@ class McaControl {
             id = 0;
             fccFailed = true;
             phase = Idle;
+            return;
+        }
+        if (phase == SetBypass) {
+            id = 0;
+            if (bypassGoal) {
+                bypassFailed = true;
+                if (possible) { phase = RestoreChg; dueAt = now; }
+                else { bypassOwned = false; phase = Idle; }
+            } else {
+                bypassOwned = true;
+                phase = RestoreChg;
+                dueAt = now + 2000;
+            }
             return;
         }
         if (phase == AskHv) {
@@ -116,7 +131,7 @@ class McaControl {
         else withdraw(now, possible, true);
     }
 public:
-    bool dirty() const { return owned || fccOwned || hvOwned; }
+    bool dirty() const { return owned || fccOwned || hvOwned || bypassOwned; }
     bool blocked() const { return inhibit; }
     bool unanswered() const { return late != 0; }
     bool waiting() const { return id != 0; }
@@ -125,8 +140,8 @@ public:
     bool settlingHv() const { return phase == AskHv || phase == HvSettle; }
     bool hvGrace(uint64_t now) const { return hvMv == 9000 && hvConfirmedAt && now >= hvConfirmedAt && now - hvConfirmedAt < 6000u; }
     bool ppsRenewDue(uint64_t now) const { return hvKind == HvKind::Pps && hvMv == 9000 && phase == Idle && ppsRenewAt && now >= ppsRenewAt; }
-    bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm || phase == LowerFcc || phase == LowerHv; }
-    bool writing() const { return phase == Raise || phase == RaiseFcc || phase == AskHv || phase == RenewPps || (phase == PumpOp && pumpWriteOp) || phase == Lower || phase == LowerFcc || phase == LowerHv; }
+    bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm || phase == RestoreChg || phase == LowerFcc || phase == LowerHv; }
+    bool writing() const { return phase == Raise || phase == RaiseFcc || phase == SetBypass || phase == AskHv || phase == RenewPps || (phase == PumpOp && pumpWriteOp) || phase == Lower || phase == RestoreChg || phase == LowerFcc || phase == LowerHv; }
     bool due(uint64_t now) const { return busy() && phase != HvSettle && !waiting() && now >= dueAt; }
     unsigned expected() const { return verified; }
     unsigned hvVoltage() const { return hvMv; }
@@ -135,8 +150,11 @@ public:
     bool isHvOwned() const { return hvOwned; }
     bool isHvFailed() const { return hvFailed; }
     bool isPpsFailed() const { return ppsFailed; }
+    bool isBypassOwned() const { return bypassOwned; }
+    bool isBypassFailed() const { return bypassFailed; }
     uint32_t targetProp() const {
         if (phase == PumpOp) return pumpProp;
+        if (phase == SetBypass || phase == RestoreChg) return kPropChgEnable;
         if (phase == RaiseFcc || phase == LowerFcc) return kPropFcc;
         if (phase == RenewPps) return kPropPps;
         if (phase == AskHv) return hvKind == HvKind::Pps ? kPropPps : hvKind == HvKind::Qc ? kPropQcVolt : kPropPdFixed;
@@ -148,6 +166,8 @@ public:
             case PumpOp: return pumpVal;
             case Raise: case Verify: return goal;
             case RaiseFcc: return fccGoal;
+            case SetBypass: return bypassGoal ? 0u : 1u;
+            case RestoreChg: return 1u;
             case AskHv: return hvKind == HvKind::Pps ? ppsWord : 9000u;
             case RenewPps: return ppsWord;
             case LowerFcc: return 500;
@@ -163,16 +183,19 @@ public:
             case Raise: return "raising";
             case Verify: return "verifying";
             case RaiseFcc: return "raising-fcc";
+            case SetBypass: return bypassGoal ? "entering-bypass" : "leaving-bypass";
             case AskHv: return hvKind == HvKind::Pps ? "asking-pps" : hvKind == HvKind::Qc ? "asking-qc" : "asking-9v";
             case HvSettle: return hvKind == HvKind::Pps ? "settling-pps" : hvKind == HvKind::Qc ? "settling-qc" : "settling-9v";
             case RenewPps: return "renewing-pps";
             case Inspect: return late ? "unanswered" : "checking";
             case Lower: return "restoring";
             case Confirm: return "confirming";
+            case RestoreChg: return "restoring-chg";
             case LowerFcc: return "restoring-fcc";
             case LowerHv: return "restoring-5v";
             default:
                 if (!dirty()) return inhibit ? "inhibited" : "idle";
+                if (bypassOwned) return "bypass";
                 if (hvMv != 9000) return "supervising";
                 return hvKind == HvKind::Pps ? "supervising-pps" : hvKind == HvKind::Qc ? "supervising-qc" : "supervising-9v";
         }
@@ -237,6 +260,9 @@ public:
             hvFailed = false;
             ppsFailed = false;
             fccFailed = false;
+            bypassFailed = false;
+            bypassOwned = false;
+            bypassGoal = false;
             if (!unanswered()) inhibit = false;
             hvKind = HvKind::None;
             ppsWord = 0;
@@ -247,6 +273,12 @@ public:
     }
     bool offer(const McaDecision &d) {
         if (busy() || inhibit || !d.safe) return false;
+        if (d.wantBypass != bypassOwned && !bypassFailed && (!d.wantBypass || verified >= 500)) {
+            bypassGoal = d.wantBypass;
+            phase = SetBypass;
+            dueAt = 0;
+            return true;
+        }
         if (d.askHv() && verified == 500 && !hvOwned) {
             if (d.askHvKind == HvKind::Pps && !ppsFailed && d.ppsWord) {
                 hvKind = HvKind::Pps;
@@ -293,6 +325,9 @@ public:
         } else if (phase == RenewPps) {
             ppsFailed = true;
             ppsRenewAt = ppsExpiresAt = 0;
+        } else if (phase == SetBypass) {
+            if (bypassGoal && !possible) bypassOwned = false;
+            else bypassOwned = true;
         }
         inhibit |= fault || unanswered();
         inspect(now);
@@ -344,6 +379,7 @@ public:
         }
         if (phase == Raise) owned = true;
         else if (phase == RaiseFcc) fccOwned = true;
+        else if (phase == SetBypass && bypassGoal) bypassOwned = true;
         else if (phase == AskHv) hvOwned = true;
         started = now;
         if (submit(p, sizeof p)) failure(now, false);
@@ -353,7 +389,7 @@ public:
             return false;
         const uint32_t op = pbat_le32(p+8), prop = pbat_le32(p+12);
         if (op == 2) {
-            return prop == kPropIcl || prop == kPropFcc || prop == kPropPdFixed ||
+            return prop == kPropIcl || prop == kPropFcc || prop == kPropChgEnable || prop == kPropPdFixed ||
                    prop == kPropPps || prop == kPropQcVolt || prop == kPropQcPulse ||
                    prop == kPropCpState || prop == kPropOtgCfg || prop == kPropCidCfg ||
                    (prop >= 0x21002u && prop <= 0x21009u) || prop == kPropPdVerified;
@@ -395,6 +431,7 @@ public:
         }
         if (phase == Raise) phase = Verify;
         else if (phase == RaiseFcc) { fccSet = fccGoal; phase = Idle; }
+        else if (phase == SetBypass) { bypassOwned = bypassGoal; phase = Idle; }
         else if (phase == AskHv) {
             hvAskedAt = now;
             if (hvKind == HvKind::Pps) { ppsRenewAt = now + 3500u; ppsExpiresAt = now + 8500u; }
@@ -405,6 +442,7 @@ public:
             phase = Idle;
         }
         else if (phase == Lower) phase = Confirm;
+        else if (phase == RestoreChg) { bypassOwned = false; finishRecovery(); }
         else if (phase == LowerFcc) { fccOwned = false; fccSet = 0; finishRecovery(); }
         else if (phase == LowerHv) {
             hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0;

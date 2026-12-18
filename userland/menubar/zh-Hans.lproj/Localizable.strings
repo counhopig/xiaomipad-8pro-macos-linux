@@ -36,10 +36,19 @@
 "panel.net.packets.val" = "收 %@ · 发 %@ · 错 %@";
 
 "panel.power.charging" = "充电中 · %d%%";
+"panel.power.bypass" = "旁路供电 · %d%%";
 "panel.power.full" = "已充满 · %d%%";
 "panel.power.external" = "外部供电 · %d%%";
 "panel.power.battery" = "电池供电 · %d%%";
 "panel.power.unavailable" = "电源不可用";
+"panel.power.mode.100" = "100%";
+"panel.power.mode.80" = "80%";
+"panel.power.mode.85" = "85%";
+"panel.power.mode.bypass" = "旁路";
+"panel.power.bypass.limit" = "旁路直供 · %u%% 上限";
+"panel.power.bypass.full" = "旁路直供 · 已充满";
+"panel.power.bypass.thermal" = "旁路直供 · 温控保护";
+"panel.power.bypass.manual" = "旁路直供 · 电池静置";
 "bar.power.net" = "电池 %+.1f W";
 "panel.power.unknown" = "供电状态待确认";
 "panel.power.noInput" = "输入未测";

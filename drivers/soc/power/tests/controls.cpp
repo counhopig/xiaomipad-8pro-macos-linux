@@ -16,6 +16,9 @@ static ControlRequest limit(uint64_t v) {
 static ControlRequest suspend(uint64_t v) {
     ControlRequest r; r.suspend = r.suspendNumber = true; r.suspendValue = v; return r;
 }
+static ControlRequest bypass(uint64_t v) {
+    ControlRequest r; r.bypass = r.bypassNumber = true; r.bypassValue = v; return r;
+}
 static ControlRequest both(uint64_t l, uint64_t s) {
     ControlRequest r = limit(l); r.suspend = r.suspendNumber = true; r.suspendValue = s; return r;
 }
@@ -35,14 +38,18 @@ int main() {
     expect("nobody limit", judgeControls(limit(80), nobody), denied);
     expect("nobody limit off", judgeControls(limit(0), nobody), denied);
     expect("nobody suspend", judgeControls(suspend(1), nobody), denied);
+    expect("nobody bypass", judgeControls(bypass(1), nobody), denied);
     expect("nobody resume", judgeControls(suspend(0), nobody), denied);
     expect("nobody both", judgeControls(both(80, 1), nobody), denied);
     expect("nobody bad limit", judgeControls(limit(30), nobody), denied);
 
-    // The console user, as the menu bar agent runs: the limit, not the input.
+    // The console user, as the menu bar agent runs: the limit and bypass, not the input.
     expect("console limit", judgeControls(limit(80), console), apply);
     expect("console limit off", judgeControls(limit(0), console), apply);
     expect("console limit full", judgeControls(limit(100), console), apply);
+    expect("console bypass on", judgeControls(bypass(1), console), apply);
+    expect("console bypass off", judgeControls(bypass(0), console), apply);
+    expect("console bypass bad", judgeControls(bypass(2), console), bad);
     expect("console suspend", judgeControls(suspend(1), console), denied);
     expect("console resume", judgeControls(suspend(0), console), denied);
     // The limit in the same request is not taken either.

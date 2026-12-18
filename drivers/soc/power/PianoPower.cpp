@@ -63,6 +63,7 @@ static McaReadings lastMcaReadings;
 static bool hasLastMcaReadings;
 #endif
 static unsigned chargeLimit;
+static bool manualBypass;
 static bool inputSuspend;
 static bool pdStop;
 static bool refreshNow;
@@ -180,9 +181,12 @@ static void applyControls(const ControlRequest &r) {
     if (!lock) return;
     IOLockLock(lock);
     if (r.limit) __atomic_store_n(&chargeLimit, unsigned(r.limitValue), __ATOMIC_RELAXED);
+    if (r.bypass) __atomic_store_n(&manualBypass, r.bypassValue != 0, __ATOMIC_RELAXED);
     if (r.suspend) __atomic_store_n(&inputSuspend, r.suspendValue != 0, __ATOMIC_RELAXED);
 #if PIANO_POWER_USE_BQ27Z561
-    ++runtime.events; ++runtime.controls;
+    // Only inputSuspend requires immediate control withdrawal; limit/bypass take effect
+    // seamlessly on the next poll without dropping an active 9 V / ICL session.
+    if (r.suspend) { ++runtime.events; ++runtime.controls; }
 #endif
     refreshNow = true;
     signal();
@@ -328,6 +332,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
     decision = result;
     static const char *inhibitedBy;
+    if (!control.blocked()) inhibitedBy = nullptr;
     if (control.blocked() && !inhibitedBy)
         inhibitedBy = result.fault ? result.reason : "exchange";
     {
@@ -403,6 +408,11 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             put("HvFailed",control.isHvFailed());
             put("PpsFailed",control.isPpsFailed());
             put("FccMa",control.fccCurrent());
+            put("BypassActive",control.isBypassOwned());
+            put("BypassFailed",control.isBypassFailed());
+            text("BypassReason",result.bypassReason ? result.bypassReason : "none");
+            put("ChargeLimitPct",__atomic_load_n(&chargeLimit, __ATOMIC_RELAXED));
+            put("ManualBypass",__atomic_load_n(&manualBypass, __ATOMIC_RELAXED));
             put("Supervised",control.dirty());
             put("Unanswered",control.unanswered());
             put("Inhibited",control.blocked());
@@ -961,10 +971,9 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     IOLockUnlock(runtime.lock);
     if (!reviewing()) return;
     if (!complete) {
-        // A failed pair includes low VBUS or nonpositive IBUS. Do not
-        // mistake it for an ordinary gauge refresh with no review due.
-        reportPolicy(attemptedReview ? McaDecision::inhibit("readings") :
-                     McaDecision{sample.valid ? "readings" : "source"});
+        // Withdraw to 100 mA cleanly without permanently latching inhibit when a
+        // mid-review UCSI/PAN notification or PD contract upgrade interrupts the read.
+        reportPolicy(McaDecision{attemptedReview || sample.valid ? "readings" : "source"});
         return;
     }
     reviewedAt = sample.updated_ms;
@@ -974,6 +983,7 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     hasLastMcaReadings = true;
     mcaPump.updateVbus(int32_t(m.uv / 1000u), now);
     const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+    const bool bypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED);
     const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
     // Observe never advances the expectation. Active advances it by readback alone.
     now = uptimeMs();
@@ -981,7 +991,8 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     if (!mcaPump.ownsVolt()) {
         reportPolicy(policy.evaluate(sample, session.port, m, health, now, control.expected(), limit, stop, raw,
                                      control.isHvOwned(), control.isHvFailed(), control.settlingHv(),
-                                     control.activeHvKind(), control.isPpsFailed()), &m, &health);
+                                     control.activeHvKind(), control.isPpsFailed(),
+                                     control.isBypassOwned(), control.isBypassFailed(), bypass), &m, &health);
     }
 }
 
@@ -990,6 +1001,7 @@ static bool pollDirectGauges(uint64_t now) {
     const bool forced = refreshNow;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
+    if (forced && !busInput.inReview() && session.contract.stage == Sm8750ContractIdle) session.contractRefresh = 0;
     const bool pumpLive = active() && cpBootOn && mcaPump.active();
     bool due = busInput.reviewDue() && reviewing();
     if (!forced && !due && now < directGaugeRefresh) return false;
@@ -1052,7 +1064,8 @@ static bool pollDirectGauges(uint64_t now) {
         const bool pHealthy = canIncrease(ah);
         now = uptimeMs();
         auto raw = busInput.source.unmapped(session.contract, now);
-        const bool canStart = !control.busy() && !control.isHvOwned() && !control.blocked();
+        const bool canStart = !control.busy() && !control.isHvOwned() && !control.blocked() &&
+                              !control.isBypassOwned() && !decision.wantBypass;
         mcaPump.syncBuckFromControl(control.expected(), control.fccCurrent());
         if (mcaPump.active() || canStart) {
             mcaPump.step(now, session.pd, session.contract,
@@ -1132,8 +1145,20 @@ static void pump(uint64_t now) {
         sm8750_contract_refresh(&c);
         s.contractRefresh = now + 5000;
 #if PIANO_POWER_USE_BQ27Z561
-        // Match the 2 s xiaomi_mca polling interval while checking the guard fields.
-        if (reviewing()) s.contractRefresh = now + 2000;
+        // Poll at 500 ms while negotiating protocol or ramping ICL; settle back to 2 s at steady state.
+        if (reviewing()) {
+            const char *r = decision.reason;
+            const bool rampReason = r && (
+                !__builtin_strcmp(r, "sample") || !__builtin_strcmp(r, "settling") ||
+                !__builtin_strcmp(r, "hv-settle") || !__builtin_strcmp(r, "hv-ready") ||
+                !__builtin_strcmp(r, "step") || !__builtin_strcmp(r, "pps-ask") ||
+                !__builtin_strcmp(r, "hv-ask") || !__builtin_strcmp(r, "qc-ask"));
+            const bool initReason = !r || !__builtin_strcmp(r, "source") || !__builtin_strcmp(r, "expired");
+            const bool ramping = active() && c.connected && c.sink && !control.blocked() &&
+                (control.settlingHv() || (decision.safe && (decision.next || decision.askHv() || rampReason)) ||
+                 (!control.dirty() && initReason));
+            s.contractRefresh = now + (ramping ? 500 : 2000);
+        }
 #endif
     }
     /* One UCSI transport timeout quarantines the contract until the link is
@@ -1387,6 +1412,8 @@ static void worker(void *, wait_result_t) {
             // to check health and both thermistors four times per second.
             // This does not run the pump or extend a 1 s write permit.
             if ((control.dirty() || mcaPump.active()) && delay > pumpPeriodMs) delay = unsigned(pumpPeriodMs);
+            if (ready && reviewing() && session.contractRefresh > now && session.contractRefresh - now < delay)
+                delay = unsigned(session.contractRefresh - now);
             if ((mcaPump.mippsBusy() || !mcaPump.boardConfigured()) && delay > 10) delay = 10;
 #endif
             const uint32_t penWait = penLink.bridge.remainingTimeoutMs(now);
@@ -1430,7 +1457,7 @@ static void worker(void *, wait_result_t) {
                 session.contractRefresh = 0;
 #if PIANO_POWER_USE_BQ27Z561
                 busInput.source.changed(c);
-                busInput.cancel(c);
+                busInput.reset(c);
                 ++runtime.controls;
                 ++runtime.events;
                 directGaugeRefresh = 0;
@@ -1539,10 +1566,13 @@ public:
         OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
         if (!dict) return kIOReturnBadArgument;
         OSObject *limitObj = dict->getObject("piano-charge-limit");
+        OSObject *bypassObj = dict->getObject("piano-charge-bypass");
         OSObject *suspendObj = dict->getObject("piano-input-suspend");
-        OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *suspend = OSDynamicCast(OSNumber, suspendObj);
+        OSNumber *limit = OSDynamicCast(OSNumber, limitObj), *bypass = OSDynamicCast(OSNumber, bypassObj),
+                 *suspend = OSDynamicCast(OSNumber, suspendObj);
         pianopower::ControlRequest r;
         r.limit = limitObj; r.limitNumber = limit; r.limitValue = limit ? limit->unsigned64BitValue() : 0;
+        r.bypass = bypassObj; r.bypassNumber = bypass; r.bypassValue = bypass ? bypass->unsigned64BitValue() : 0;
         r.suspend = suspendObj; r.suspendNumber = suspend; r.suspendValue = suspend ? suspend->unsigned64BitValue() : 0;
         switch (pianopower::judgeControls(r, callerPrivilege(current_task()))) {
         case pianopower::ControlAnswer::NotPrivileged: return kIOReturnNotPrivileged;
