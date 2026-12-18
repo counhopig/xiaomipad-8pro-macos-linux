@@ -57,10 +57,27 @@ Not available:
 - iCloud Advanced Data Protection. See [above](#can-i-use-the-app-store-and-icloud) for the verification status of other cloud services.
 - online system updates;
 - FileVault disk encryption;
-- x86 apps.
+- x86 apps;
+- legacy OpenGL apps (the graphics stack targets Metal/Turnip without `NSOpenGLPixelFormat`; for terminals such as WezTerm, set `front_end = 'WebGpu'` in `~/.wezterm.lua` to use Metal).
 
 Known limitations:
 See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag finds no peripheral, check the connection and driver availability. Camera, flash and NPU support are pending.
+
+## How do smart power-path bypass and charge limits work
+
+`PianoPower` uses the stock HyperOS 4 ADSP charge-enable register (`0x2003`) to enable hardware power-path bypass (halting battery charging while keeping 5 V / 9 V external power feeding `VSYS`):
+
+- **Default**: charge limit is off (`100%`), automatically switching to bypass once full (`100%`) to avoid trickle wear.
+- **Manual controls**: the **`PianoStatus.app`** battery card provides a persistent **`100% | 80% | 85% | Bypass`** selector. Selecting `80%` or `85%` enters bypass at the cap and resumes charging after a 5% drop; manual `Bypass` engages immediately while auto-topping up from `< 20%` to `25%`.
+- **Thermal & handover safety**: between 42–44.9 °C, `PianoPower` keeps external input active while tapering battery `FCC ≤ 1500 mA`; at 45–51.9 °C or `< 15 °C`, it enters recoverable thermal bypass (resuming within 17–43 °C). Before sleep, shutdown, detach, or fault recovery, the driver always restores `0x2003 = 1`.
+
+## Why do browser tests report 60 Hz
+
+The hardware display pipeline (`Sm8750Dpu`, `119.95 Hz` measured) and macOS `CoreGraphics` run natively at **120 Hz**. If web tests such as TestUFO show 60 Hz in Safari, Safari's default 60 fps power-saving cap is active:
+
+- Open **Safari → Settings → Advanced** and enable **Show features for web developers**;
+- Open **Feature Flags**, search for `60fps`, uncheck **`Prefer Page Rendering Updates near 60fps`**, and restart Safari (or test in Chrome/Edge).
+- macOS Low Power Mode also caps refresh rate at 60 Hz.
 
 ## Which settings differ from native macOS
 

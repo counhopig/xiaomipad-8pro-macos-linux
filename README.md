@@ -52,14 +52,14 @@
 | 状态 | 子系统 | 实测与实现说明 |
 | :---: | --- | --- |
 | ✅ | macOS 持久化冷启与双系统切换 | BOE 样机通过 v4 `boot_a`、UniXNU 与 `BOOT.BIN` 与 HyperOS 4.0.6.0 引导组件组合后已完成持久化冷启；`PianoStatus.app` 一键切换 Android 4.0.6.0（A 槽）与 Fastboot，以及重启后自动回到 macOS 均已实机验证通过。 |
-| ✅ | 显示 | BOE 面板以 3200×2136 进入桌面。[单层显示实测](docs/HOW-TO-START.md#指针与显示测试)中，指针残影消失，轻负载连续动画期间显示控制器平均每秒翻页 119.91 次。CSOT 面板初始化和时序仅通过主机模拟测试。 |
+| ✅ | 显示 | BOE 面板以 3200×2136 @ 120 Hz（实测 `119.95 Hz`）进入桌面。[单层显示实测](docs/HOW-TO-START.md#指针与显示测试)中，指针残影消失，轻负载连续动画期间显示控制器平均每秒翻页 119.91 次（Safari 默认限 60 fps，解除方式见 [FAQ](docs/FAQ.md#为什么浏览器测出来只有-60-hz)）。CSOT 面板初始化和时序仅通过主机模拟测试。 |
 | ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`，加载 `vpu35_4v.mbn`）已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264/HEVC 硬件编解码（实测 138–253 fps，0 SMMU 故障）。 |
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向 |
 | ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |
 | ✅ | 扬声器与麦克风 | 四路 FourSemi FS19xx 功放（本机 `fs19xx.fsm`）与 VA DMIC 麦克风已实测可用，逐声道定位待复测。 |
 | 🟡 | 键盘盖与触控板（WN8030） | [官方键盘盖实测](docs/HOW-TO-START.md#官方键盘盖的触控板手势)中，单指移动、点按、捏合缩放、双指滚到底边再返回、三指手势以及合盖休眠与开盖唤醒均已实机验证通过。四指手势与热拔插待进一步验证。 |
 | ✅ | UFS 与 USB 设备模式 | 内置存储可识别，支持从 UFS 冷启动。主机已识别 USB 串口和 CDC-NCM。 |
-| ✅ | 电源、快充、按键与温控 | 默认启用全协议快充（`piano-power-policy=1 piano-power-cp=1`），实机验证通过：PC USB 5 V 6.85 W、DCP 9.14 W、9 V Fixed PD 14.30 W、9 V PPS Buck 21.07 W，SC8541 2:1 电荷泵 + 并联 Buck 在 45 W PPS 充电器上跑满 9.28 V × 3.0 A（约 27–30 W 合计输入，双电芯净电流 +3,598 mA），支持热拔插恢复与休眠/关机保护；已集成 HyperOS 4 MiPPS 67 W 认证引擎（私钥不入库）。`PianoStatus.app` 与 `HardwareDiag.app` 实时展示合计输入、协议徽章、泵温与双电芯读数。 |
+| ✅ | 电源、快充、智能旁路与温控 | 默认启用全协议快充（`piano-power-policy=1 piano-power-cp=1`）与硬件级智能旁路供电（OS4 `0x2003`），实机验证通过：PC USB 5 V 6.85 W、DCP 9.14 W、9 V Fixed PD 14.30 W、9 V PPS Buck 21.07 W，SC8541 2:1 电荷泵 + 并联 Buck 在 45 W PPS 充电器上跑满 9.28 V × 3.0 A（约 27–30 W 合计输入，双电芯净电流 +3,598 mA），支持快速协商升流、热拔插恢复、JEITA 15–45 °C 温控回退、9 V PD / 5 V 硬件旁路供电（默认关闭电量上限，满电 100% 自动切旁路，支持在 `PianoStatus.app` 手动切换 `100% / 80% / 85% / 旁路`）与休眠/关机前自动恢复；已集成 HyperOS 4 MiPPS 67 W 认证引擎（私钥不入库）。`PianoStatus.app` 与 `HardwareDiag.app` 实时展示合计输入、协议徽章、旁路状态、泵温与双电芯读数。 |
 | 🟡 | 传感器与 USB Host | 实时读数依赖本机传感器包。未接外设时，USB 列表为空属正常现象。 |
 | ⚪ | 内置摄像头与闪光灯 | 一次 RAM 启动中，[相机](drivers/soc/camera/INTEGRATION.md)时钟和引脚读取 36 次、[闪光灯](drivers/soc/torch/README.md)控制器读取 33 次，均成功。检查默认关闭。本次未访问图像传感器，未写入 PMIC，未点灯。内置相机尚无视频源。 |
 | ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |
@@ -75,7 +75,7 @@
 | 默认管理员账户 | **`admin`** | 管理员权限，默认自动登录 |
 | 默认密码 | **`admin`** | 首次进入桌面后请在「系统设置 → 用户与群组」修改 |
 | 默认本机名 | `Xiaomi Pad 8 Pro (XXXX)` | 首次启动自动按 Wi-Fi MAC 后四位生成 |
-| 状态栏工具 | **`PianoStatus.app`** | 顶部菜单栏显示 `Xiaomi Pad 8 Pro` 实时 CPU/内存/网速/1 位小数快充功率与协议徽章（`MiPPS 2:1`/`PPS 2:1`/`PPS 9V`/`PD 9V`/`QC 9V`）/SC8541 泵温/双电芯/温控，支持一键重启到 Android 与 Fastboot |
+| 状态栏工具 | **`PianoStatus.app`** | 顶部菜单栏显示 `Xiaomi Pad 8 Pro` 实时 CPU/内存/网速/1 位小数快充功率与协议徽章（`MiPPS 2:1`/`PPS 2:1`/`PPS 9V`/`PD 9V`/`QC 9V`）/SC8541 泵温/双电芯/温控，内置持久化智能旁路与充电上限切换（`100% \| 80% \| 85% \| 旁路`）及一键重启到 Android / Fastboot |
 | 硬件与传感器检测 | **`HardwareDiag.app`** / `hardware-diag` | 图形界面提供光照、加速度计方向与霍尔读数，支持触控、按键、显示、音频回放、Wi-Fi 和 BLE 交互测试。命令行提供快照、Metal 自检和存储测速。 |
 
 ---
