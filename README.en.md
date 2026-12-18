@@ -41,6 +41,21 @@ This port stands directly on top of two foundational open-source projects:
 
 Additional references come from [`yzddmr6/linux-sm8750`](https://github.com/yzddmr6/linux-sm8750), UniXNU, Droid-VM, Mesa (Turnip), and SunUEFI. Full provenance is recorded in [NOTICE](NOTICE).
 
+### Key Contributions in This Repository
+
+Building on the two upstream foundations above, this repository contributes the following Xiaomi Pad 8 Pro (`piano`) integration and original enhancements:
+
+- **End-to-end pure Linux + Docker `piano` port & full codebase unification**: Integrates all 34 native modules, XNU patches, `/opt/piano` userland layout, `UniXNU.efi` boot configuration, and automatic Data-volume symlink migration (`project-links.sh`) with verified ESP hot-update and trustcache gating.
+- **HyperOS 4 full-protocol fast-charging engine (`PianoPower`)**: Adapts to Xiaomi OS4 ADSP property mappings (`0x21018` PPS, `0x21019` Fixed PD, `0x21012` unmapped PDO tuples, etc.), bringing up 5 V Buck, DCP, 9 V Fixed PD, 9 V PPS Buck (with 3.5 s renewal), 9 V QC, SC8541 2:1 direct charge pump + parallel Buck, and an OS4 MiPPS 67 W authentication engine (keys kept outside git); accelerates protocol negotiation and current ramping by ~4× and fixes post-sleep, thermal, and contract-upgrade 2 W lockout paths.
+- **Hardware smart power-path bypass (OS4 `0x2003`)**: Uses the native ADSP charge-enable switch for 5 V / 9 V hardware power-path bypass with default auto-bypass at 100%, user-selectable 80%/85% charge caps (5% hysteresis), manual bypass (auto top-up from <20% to 25%), JEITA 15–45 °C thermal bypass, a 4 s `bypassGrace` notification window, and mandatory `0x2003 = 1` restoration before sleep, shutdown, or detach.
+- **Iris VPU 3.5 hardware video codec enabled by default**: Integrates and enables `Sm8750Video` (`sm8750-video=6 sm8750-video-vt=1` with `vpu35_4v.mbn`), verified on hardware for zero-copy 1080p H.264/HEVC VideoToolbox encode/decode and sleep/wake cycles, plus `HardwareDiag.app` detection for `AppleVideoToolboxParavirtualizationDriver`.
+- **`PianoStatus.app` & `PianoBootMailbox` usability upgrades**:
+  - Combines Buck + SC8541 input wattage, 1-decimal power readouts, fast-charge protocol badges, pump die temperature, and dual-pack telemetry;
+  - Adds persistent **`100% | 80% | 85% | Bypass`** power-mode controls and bypass status UI in the battery card;
+  - Adds `have-fastboot` and `request-next = "fastboot"` (via PMIC `PPID 0x071:0x48`) to `PianoBootMailbox`, enabling one-click menu-bar restarts into Android (slot A) and Fastboot;
+  - Updates `piano-osk` to detect the physical keyboard cover and suppress unintended on-screen keyboard popups.
+- **Peripheral refinements & gated bring-up harnesses**: Ships BOE touch Y-axis calibration (`piano-touch-flip=2`), NT36532E drift handling, WN8030 keyboard cover packet/multitouch refinements, and host-tested read-only probes for `Sm8750Camera`, `Sm8750Torch`, `Sm8750Dp`, and `PianoIR`.
+
 ---
 
 ## Hardware Support Status

@@ -41,6 +41,21 @@
 
 同时参考了 [`yzddmr6/linux-sm8750`](https://github.com/yzddmr6/linux-sm8750)、UniXNU、Droid-VM、Mesa（Turnip）与 SunUEFI 等社区项目，完整归属见 [NOTICE](NOTICE)。
 
+### 本仓库的主要贡献
+
+在上述两个上游项目的基础上，本仓库完成了面向小米平板 8 Pro（`piano`）的工程整合与多项原创增强：
+
+- **纯 Linux + Docker 单机型完整构建链与全仓 `piano` 独立化**：整合 34 个原生模块、XNU 补丁、`/opt/piano` 用户态目录、`UniXNU.efi` 引导配置与 Data 卷自动迁移脚本（`project-links.sh`），打通纯 Linux 环境编译、签名、信任缓存校验与 ESP 热更新流程。
+- **HyperOS 4 全协议快充引擎（`PianoPower`）**：适配小米 OS4 ADSP 专有属性（`0x21018` PPS、`0x21019` Fixed PD、`0x21012` 未映射 PDO 列表等），实机打通 5 V Buck、DCP、9 V Fixed PD、9 V PPS Buck（3.5 s 续期）、QC 9 V 与 SC8541 2:1 直充电荷泵 + 并联 Buck，集成 OS4 MiPPS 67 W 认证引擎（私钥隔离在仓外）；协议协商与升流提速约 4×，并彻底修复休眠/温控/合约升级导致永久锁死 2 W 的问题。
+- **硬件级智能旁路供电（OS4 `0x2003`）**：原生调用 ADSP 充电开关实现 5 V / 9 V 硬件电源路径旁路，支持默认 100% 满电自动旁路、80%/85% 充电上限（5% 回滞）、手动旁路（<20% 自动补电至 25%）、JEITA 15–45 °C 温控旁路、4 秒 `bypassGrace` 状态过渡宽限及休眠/关机/拔线前强制恢复 `0x2003 = 1`。
+- **Iris VPU 3.5 视频硬编解码默认启用**：接入并默认启用 `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`）与 `vpu35_4v.mbn`，实机跑通 1080p H.264/HEVC 零拷贝 VideoToolbox 编解码与休眠唤醒，并扩展 `HardwareDiag.app` 检测 `AppleVideoToolboxParavirtualizationDriver`。
+- **`PianoStatus.app` 与 `PianoBootMailbox` 日用增强**：
+  - 实时合并展示 Buck + SC8541 合计功率、1 位小数功率、快充协议徽章、泵温与双电芯遥测；
+  - 新增持久化 **`100% | 80% | 85% | 旁路`** 电池电源模式控制与青色旁路状态显示；
+  - 在 `PianoBootMailbox` 新增 `have-fastboot` 与 `request-next = "fastboot"`（经 PMIC `PPID 0x071:0x48`），实现菜单栏一键重启到 Android（A 槽）与 Fastboot；
+  - `piano-osk` 识别键盘保护套连接状态，连接物理键盘时自动抑制虚拟键盘误弹。
+- **外设交互修复与只读硬件探测整合**：内置 BOE 触控 Y 轴校正（`piano-touch-flip=2`）与 NT36532E 漂移处理、优化 WN8030 键盘盖触控板边缘读包与多点上报，并整合 `Sm8750Camera` / `Sm8750Torch` / `Sm8750Dp` / `PianoIR` 只读探测与主机测试套件。
+
 ---
 
 ## 硬件支持状态
