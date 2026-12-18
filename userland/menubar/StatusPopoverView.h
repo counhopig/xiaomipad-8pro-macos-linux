@@ -48,9 +48,9 @@ NS_ASSUME_NONNULL_BEGIN
                 power:(PianoPowerSample)power
          thermalState:(NSProcessInfoThermalState)thermalState;
 
-- (void)updateBootSwitchHaveLinux:(BOOL)haveLinux
-                      haveAndroid:(BOOL)haveAndroid
-                      pendingNext:(nullable NSString *)pendingNext;
+- (void)updateBootSwitchHaveAndroid:(BOOL)haveAndroid
+                       haveFastboot:(BOOL)haveFastboot
+                        pendingNext:(nullable NSString *)pendingNext;
 
 - (void)updateReleaseState:(PianoUpdateState)state
              latestVersion:(nullable NSString *)latestVersion;

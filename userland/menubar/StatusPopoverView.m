@@ -9,7 +9,7 @@
 #define PIANO_DEVICE_NAME "Xiaomi Pad 8 Pro"
 #endif
 #ifndef PIANO_AUTHOR_PILL
-#define PIANO_AUTHOR_PILL "@yzddmr6"
+#define PIANO_AUTHOR_PILL "@counhopig"
 #endif
 
 static NSString *LPop(NSString *key) {
@@ -126,8 +126,8 @@ static NSColor *pressureColorForLevel(int level) {
 
 static NSString *localizedBootTargetName(NSString *target) {
     NSString *lower = target.lowercaseString;
-    if ([lower isEqualToString:@"linux"] || [lower isEqualToString:@"ubuntu"]) return LPop(@"switch.target.linux");
     if ([lower isEqualToString:@"android"]) return LPop(@"switch.target.android");
+    if ([lower isEqualToString:@"fastboot"] || [lower isEqualToString:@"bootloader"]) return LPop(@"switch.target.fastboot");
     if ([lower isEqualToString:@"macos"]) return LPop(@"switch.target.macos");
     if ([lower isEqualToString:@"menu"]) return LPop(@"switch.target.menu");
     return target;
@@ -820,8 +820,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSString *_commitShort;
     PianoStatusPrefs _prefs;
 
-    BOOL _haveLinux;
     BOOL _haveAndroid;
+    BOOL _haveFastboot;
     NSString *_pendingNext;
     PianoUpdateState _updateState;
     NSString *_latestVersion;
@@ -909,8 +909,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     PianoFlippedView *_pendingBanner;
     NSTextField *_pendingLabel;
     PianoPillView *_pendingCancelPill;
-    PianoPillView *_ubuntuBtn;
     PianoPillView *_androidBtn;
+    PianoPillView *_fastbootBtn;
 
     // Customize Mode views
     PianoFlippedView *_customizeGroup;
@@ -941,7 +941,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _commitShort = [commitShort copy];
     _prefs = prefs;
     _expandAllDetails = prefs.expandAllDetails;
-    _haveLinux = YES;
+    _haveFastboot = YES;
     return self;
 }
 
@@ -1348,17 +1348,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     [_pendingBanner addSubview:_pendingCancelPill];
     [_switchCard addSubview:_pendingBanner];
 
-    _ubuntuBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(12.0, 9.0, 152.0, 30.0)];
-    _ubuntuBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
-    _ubuntuBtn.cornerRadius = 8.0;
-    _ubuntuBtn.symbolName = @"arrow.clockwise.circle";
-    _ubuntuBtn.onAction = ^{
-        __strong typeof(weakSelf) s = weakSelf;
-        if (s) [s.delegate popoverRequestSwitchOS:@"linux"];
-    };
-    [_switchCard addSubview:_ubuntuBtn];
-
-    _androidBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(172.0, 9.0, 152.0, 30.0)];
+    _androidBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(12.0, 9.0, 152.0, 30.0)];
     _androidBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
     _androidBtn.cornerRadius = 8.0;
     _androidBtn.symbolName = @"power.circle";
@@ -1367,6 +1357,16 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         if (s) [s.delegate popoverRequestSwitchOS:@"android"];
     };
     [_switchCard addSubview:_androidBtn];
+
+    _fastbootBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(172.0, 9.0, 152.0, 30.0)];
+    _fastbootBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
+    _fastbootBtn.cornerRadius = 8.0;
+    _fastbootBtn.symbolName = @"arrow.clockwise.circle";
+    _fastbootBtn.onAction = ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (s) [s.delegate popoverRequestSwitchOS:@"fastboot"];
+    };
+    [_switchCard addSubview:_fastbootBtn];
 
     [self refreshBootSwitchCard];
 }
@@ -1701,8 +1701,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
             CGFloat swH = hasPending ? 80.0 : 48.0;
             _pendingBanner.hidden = !hasPending;
             CGFloat btnY = hasPending ? 41.0 : 9.0;
-            _ubuntuBtn.frame = NSMakeRect(12.0, btnY, 152.0, 30.0);
-            _androidBtn.frame = NSMakeRect(172.0, btnY, 152.0, 30.0);
+            _androidBtn.frame = NSMakeRect(12.0, btnY, 152.0, 30.0);
+            _fastbootBtn.frame = NSMakeRect(172.0, btnY, 152.0, 30.0);
             _switchCard.frame = NSMakeRect(0, y, kInnerWidth, swH);
             y += swH;
         }
@@ -1737,13 +1737,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     }
 }
 
-- (void)updateBootSwitchHaveLinux:(BOOL)haveLinux
-                      haveAndroid:(BOOL)haveAndroid
-                      pendingNext:(NSString *)pendingNext {
+- (void)updateBootSwitchHaveAndroid:(BOOL)haveAndroid
+                       haveFastboot:(BOOL)haveFastboot
+                        pendingNext:(NSString *)pendingNext {
     BOOL pendingChanged = ((_pendingNext ?: @"") != (pendingNext ?: @"")) &&
                           ![(_pendingNext ?: @"") isEqualToString:(pendingNext ?: @"")];
-    _haveLinux = haveLinux;
     _haveAndroid = haveAndroid;
+    _haveFastboot = haveFastboot;
     _pendingNext = [pendingNext copy];
     if (!self.isViewLoaded) return;
     [self refreshBootSwitchCard];
@@ -1762,13 +1762,13 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         [_pendingCancelPill setNeedsDisplay:YES];
     }
 
-    _ubuntuBtn.enabled = _haveLinux;
-    _ubuntuBtn.text = _haveLinux ? LPop(@"panel.switch.ubuntu") : LPop(@"panel.switch.ubuntuMissing");
-    [_ubuntuBtn setNeedsDisplay:YES];
-
     _androidBtn.enabled = _haveAndroid;
     _androidBtn.text = _haveAndroid ? LPop(@"panel.switch.android") : LPop(@"panel.switch.androidMissing");
     [_androidBtn setNeedsDisplay:YES];
+
+    _fastbootBtn.enabled = _haveFastboot;
+    _fastbootBtn.text = _haveFastboot ? LPop(@"panel.switch.fastboot") : LPop(@"panel.switch.fastbootMissing");
+    [_fastbootBtn setNeedsDisplay:YES];
 }
 
 - (void)updateWithCpu:(PianoCpuSample)cpu

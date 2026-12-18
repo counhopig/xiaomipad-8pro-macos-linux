@@ -63,7 +63,7 @@ def bundle(info, descriptor):
         raise ValueError('Bundle copyright must be a string')
     info['CFBundleVersion'] = info['CFBundleShortVersionString'] = version()
     prefix = f'{authors}; ' if authors else ''
-    info['NSHumanReadableCopyright'] = prefix + f'Copyright © 2026 yzddmr6 · github.com/{OWNER}/{NAME}'
+    info['NSHumanReadableCopyright'] = prefix + f'Copyright © 2026 counhopig; upstream yzddmr6 & lenzhang · github.com/{OWNER}/{NAME}'
     return info
 
 

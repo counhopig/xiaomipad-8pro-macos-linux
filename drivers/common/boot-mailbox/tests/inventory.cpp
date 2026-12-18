@@ -56,5 +56,11 @@ int main(void)
     assert(!piano_boot_request_allowed(mask, STAGE0_ID_ANDROID));
     assert(piano_boot_request_allowed(mask, STAGE0_ID_MENU));
 
+    /* Restart-reason byte encoding preserves bit 0 and shifts reason into bits 1..7. */
+    assert(piano_boot_encode_restart_reason(0x00u, 2u) == 0x04u);
+    assert(piano_boot_encode_restart_reason(0x01u, 2u) == 0x05u);
+    assert(piano_boot_encode_restart_reason(0x05u, 0u) == 0x01u);
+    assert(piano_boot_encode_restart_reason(0x04u, 0u) == 0x00u);
+
     return 0;
 }

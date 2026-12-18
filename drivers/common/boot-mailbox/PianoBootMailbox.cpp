@@ -9,11 +9,13 @@
 //     by UEFI DarwinLoader once per boot.
 //
 // Actions via IORegistryEntrySetCFProperties:
-//   - "request-next" = "macos" | "linux" | "android" | "menu" | "none"
+//   - "request-next" = "macos" | "linux" | "android" | "menu" | "fastboot" | "none"
 //     (root or the console user, CallerPrivilege.h): rejects OS targets not
 //     present in installed-os, writes the Stage 0 one-shot request to PMIC
-//     SDAM2 via serialized kernel SPMI helpers and clears the guard, or clears
-//     the one-shot request when given "none".
+//     SDAM2 via serialized kernel SPMI helpers and clears the guard; for
+//     "fastboot" sets the PMIC restart reason byte (PPID 0x071 reg 0x48) to
+//     bootloader (2) and freezes boot-guard reason resets; or clears any
+//     pending request when given "none".
 //   - "clear-attempts" = true (root or the console user, for the
 //     LoginWindow/Aqua LaunchAgent): clears the
 //     SDAM2 attempt counters once macOS reaches the login window or desktop.
@@ -21,8 +23,9 @@
 // Read-only IORegistry properties:
 //   - "have-android" (boolean): STAGE0_ID_ANDROID bit from installed-os.
 //   - "have-linux" (boolean): STAGE0_ID_LINUX bit from installed-os.
-//   - "pending-next" (string, present only while a valid SDAM2 request exists):
-//     "macos" | "linux" | "android" | "menu".
+//   - "have-fastboot" (boolean): always true when this mailbox is active.
+//   - "pending-next" (string, present only while a valid request exists):
+//     "macos" | "linux" | "android" | "menu" | "fastboot".
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
@@ -41,9 +44,15 @@
 extern "C" {
 int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
 int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
+int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 }
 
 namespace {
+
+constexpr uint16_t kRestartReasonPpid = 0x071u;
+constexpr uint8_t  kRestartReasonReg = 0x48u;
+constexpr uint8_t  kRestartReasonNormal = 0u;
+constexpr uint8_t  kRestartReasonBootloader = 2u;
 
 unsigned parseTargetName(const char *s)
 {
@@ -98,10 +107,12 @@ private:
     uint16_t  fSdamPpid;
     uint8_t   fSdamOffset;
     uint32_t  fInstalledOs;
+    bool      fFastbootPending;
 
     static int sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val);
     static int sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val);
     struct stage0_sdam_io sdamIo();
+    int writeRestartReasonLocked(uint8_t reason);
 
     void publishPendingLocked();
 
@@ -173,8 +184,10 @@ bool PianoBootMailbox::start(IOService *provider)
     fSdamPpid = static_cast<uint16_t>(ppid);
     fSdamOffset = static_cast<uint8_t>(offset);
     fInstalledOs = installedOs;
+    fFastbootPending = false;
     setProperty("have-android", piano_boot_have_android(fInstalledOs) ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("have-linux", piano_boot_have_linux(fInstalledOs) ? kOSBooleanTrue : kOSBooleanFalse);
+    setProperty("have-fastboot", kOSBooleanTrue);
     IOLockLock(fLock);
     if (hasStageOffset && stageOffset <= 0xFFULL &&
         stage0_sdam_stage_valid_offset(static_cast<stage0_u8>(stageOffset))) {
@@ -190,8 +203,21 @@ bool PianoBootMailbox::start(IOService *provider)
     return true;
 }
 
+int PianoBootMailbox::writeRestartReasonLocked(uint8_t reason)
+{
+    uint8_t oldVal = 0;
+    int err = sm8750_sdam_read8(kRestartReasonPpid, kRestartReasonReg, &oldVal);
+    if (err != 0) return err;
+    const uint8_t newVal = piano_boot_encode_restart_reason(oldVal, reason);
+    return sm8750_sdam_write8(kRestartReasonPpid, kRestartReasonReg, newVal);
+}
+
 void PianoBootMailbox::publishPendingLocked()
 {
+    if (fFastbootPending) {
+        setProperty("pending-next", "fastboot");
+        return;
+    }
     unsigned target = STAGE0_ID_NONE;
     const struct stage0_sdam_io io = sdamIo();
     const char *name = stage0_sdam_request_read(&io, &target) ? targetName(target) : nullptr;
@@ -207,6 +233,7 @@ void PianoBootMailbox::free()
     fSdamPpid = 0;
     fSdamOffset = 0;
     fInstalledOs = 0;
+    fFastbootPending = false;
     if (fLock) {
         IOLockFree(fLock);
         fLock = nullptr;
@@ -230,6 +257,14 @@ IOReturn PianoBootMailbox::setProperties(OSObject *properties)
 
         if (strcasecmp(name, "none") == 0) {
             IOLockLock(fLock);
+            if (fFastbootPending) {
+                const int err = writeRestartReasonLocked(kRestartReasonNormal);
+                if (err != 0) {
+                    IOLockUnlock(fLock);
+                    return kIOReturnIOError;
+                }
+                fFastbootPending = false;
+            }
             const struct stage0_sdam_io io = sdamIo();
             const int cleared = stage0_sdam_request_clear(&io);
             publishPendingLocked();
@@ -237,11 +272,37 @@ IOReturn PianoBootMailbox::setProperties(OSObject *properties)
             return cleared ? kIOReturnSuccess : kIOReturnIOError;
         }
 
+        if (strcasecmp(name, "fastboot") == 0 || strcasecmp(name, "bootloader") == 0) {
+            IOLockLock(fLock);
+            int one = 1;
+            (void)kernel_sysctlbyname("machdep.sm8750_restart_started", nullptr, nullptr, &one, sizeof(one));
+            const struct stage0_sdam_io io = sdamIo();
+            (void)stage0_sdam_request_clear(&io);
+            const int err = writeRestartReasonLocked(kRestartReasonBootloader);
+            if (err == 0) {
+                fFastbootPending = true;
+                publishPendingLocked();
+                IOLog("PianoBootMailbox: request-next=fastboot ok\n");
+            } else {
+                IOLog("PianoBootMailbox: request-next=fastboot failed (%d)\n", err);
+            }
+            IOLockUnlock(fLock);
+            return err == 0 ? kIOReturnSuccess : kIOReturnIOError;
+        }
+
         const unsigned target = parseTargetName(name);
         if (!stage0_id_is_request_target(target)) return kIOReturnBadArgument;
         if (!piano_boot_request_allowed(fInstalledOs, target)) return kIOReturnNotFound;
 
         IOLockLock(fLock);
+        if (fFastbootPending) {
+            const int err = writeRestartReasonLocked(kRestartReasonNormal);
+            if (err != 0) {
+                IOLockUnlock(fLock);
+                return kIOReturnIOError;
+            }
+            fFastbootPending = false;
+        }
         const struct stage0_sdam_io io = sdamIo();
         const int wrote = stage0_sdam_request_write(&io, target);
         if (wrote == 0) (void)stage0_sdam_guard_clear(&io);

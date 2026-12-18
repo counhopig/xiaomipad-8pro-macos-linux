@@ -85,13 +85,13 @@
 
 "panel.switch.pending" = "Next Boot: %@";
 "panel.switch.cancel" = "Cancel";
-"panel.switch.ubuntu" = "Restart to Ubuntu";
-"panel.switch.ubuntuMissing" = "Ubuntu Not Installed";
 "panel.switch.android" = "Restart to Android";
 "panel.switch.androidMissing" = "Android Not Installed";
+"panel.switch.fastboot" = "Restart to Fastboot";
+"panel.switch.fastbootMissing" = "Fastboot Unavailable";
 
-"switch.target.linux" = "Ubuntu";
 "switch.target.android" = "Android";
+"switch.target.fastboot" = "Fastboot";
 "switch.target.macos" = "macOS";
 "switch.target.menu" = "Boot Menu";
 "switch.confirmTitle" = "Restart to %@?";

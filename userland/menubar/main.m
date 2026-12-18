@@ -62,8 +62,8 @@ static NSString *shortMacOSVersion(void) {
 
 static NSString *localizedTargetName(NSString *target) {
     NSString *lower = target.lowercaseString;
-    if ([lower isEqualToString:@"linux"] || [lower isEqualToString:@"ubuntu"]) return L(@"switch.target.linux");
     if ([lower isEqualToString:@"android"]) return L(@"switch.target.android");
+    if ([lower isEqualToString:@"fastboot"] || [lower isEqualToString:@"bootloader"]) return L(@"switch.target.fastboot");
     if ([lower isEqualToString:@"macos"]) return L(@"switch.target.macos");
     if ([lower isEqualToString:@"menu"]) return L(@"switch.target.menu");
     return target;
@@ -448,9 +448,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)refreshPopoverBootSwitch {
-    [_popoverController updateBootSwitchHaveLinux:pianoHaveLinux()
-                                      haveAndroid:pianoHaveAndroid()
-                                      pendingNext:pianoPendingNext()];
+    [_popoverController updateBootSwitchHaveAndroid:pianoHaveAndroid()
+                                       haveFastboot:pianoHaveFastboot()
+                                        pendingNext:pianoPendingNext()];
 }
 
 - (void)refreshUpdateState {
@@ -941,7 +941,7 @@ static int runCliSwitch(int argc, const char *argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--switch") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
-                fprintf(stderr, "PianoStatus: --switch requires <linux|android|none>\n");
+                fprintf(stderr, "PianoStatus: --switch requires <android|fastboot|none>\n");
                 return 2;
             }
             target = argv[++i];

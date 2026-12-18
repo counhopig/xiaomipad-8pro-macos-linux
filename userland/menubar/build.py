@@ -56,7 +56,7 @@ def build(work):
         'LSMinimumSystemVersion': '14.0',
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
-        'NSAppleEventsUsageDescription': 'Restart the tablet into Ubuntu or Android through loginwindow.',
+        'NSAppleEventsUsageDescription': 'Restart the tablet into Android or Fastboot through loginwindow.',
     }
     bundle(info, APP_CONFIG)
     (contents / 'Info.plist').write_bytes(plistlib.dumps(info))

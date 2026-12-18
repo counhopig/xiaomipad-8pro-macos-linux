@@ -47,3 +47,8 @@ static inline bool piano_boot_request_allowed(uint32_t installed_os, unsigned ta
     }
     return stage0_os_installed(installed_os, target) != 0;
 }
+
+static inline uint8_t piano_boot_encode_restart_reason(uint8_t current_byte, uint8_t reason)
+{
+    return static_cast<uint8_t>((current_byte & 0x01u) | static_cast<uint8_t>((reason & 0x7Fu) << 1));
+}

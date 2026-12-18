@@ -11,8 +11,8 @@
 
 static NSString *canonicalSwitchTarget(NSString *target) {
     NSString *lower = [target lowercaseString];
-    if ([lower isEqualToString:@"linux"] || [lower isEqualToString:@"ubuntu"]) return @"linux";
     if ([lower isEqualToString:@"android"]) return @"android";
+    if ([lower isEqualToString:@"fastboot"] || [lower isEqualToString:@"bootloader"]) return @"fastboot";
     if ([lower isEqualToString:@"none"]) return @"none";
     return nil;
 }
@@ -28,12 +28,12 @@ static BOOL readMailboxBool(CFStringRef key) {
     return have;
 }
 
-BOOL pianoHaveLinux(void) {
-    return readMailboxBool(CFSTR("have-linux"));
-}
-
 BOOL pianoHaveAndroid(void) {
     return readMailboxBool(CFSTR("have-android"));
+}
+
+BOOL pianoHaveFastboot(void) {
+    return readMailboxBool(CFSTR("have-fastboot"));
 }
 
 NSString *pianoPendingNext(void) {
