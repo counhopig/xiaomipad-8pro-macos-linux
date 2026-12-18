@@ -890,6 +890,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     ErhaiFlippedView *_powerDetailGroup;
     NSTextField *_powerKvInKey;
     NSTextField *_powerKvInVal;
+    NSTextField *_powerKvProtoKey;
+    NSTextField *_powerKvProtoVal;
     NSTextField *_powerKvBattSysVal;
     NSTextField *_powerKvThermVal;
 
@@ -1253,7 +1255,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _thermalLabel.frame = NSMakeRect(182.0, 53.0, 142.0, 16.0);
     [_powerCard addSubview:_thermalLabel];
 
-    _powerDetailGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 78.0, kInnerWidth, 58.0)];
+    _powerDetailGroup = [[ErhaiFlippedView alloc] initWithFrame:NSMakeRect(0, 78.0, kInnerWidth, 75.0)];
     ErhaiHairlineView *pwrSep = [[ErhaiHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
     [_powerDetailGroup addSubview:pwrSep];
 
@@ -1269,8 +1271,20 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
     _powerKvInVal.frame = NSMakeRect(88.0, 6.0, kInnerWidth - 100.0, 14.0);
     [_powerDetailGroup addSubview:_powerKvInVal];
 
-    addKvRow(_powerDetailGroup, 23.0, 12.0, 74.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.power.kv.battSys"), &_powerKvBattSysVal);
-    addKvRow(_powerDetailGroup, 40.0, 12.0, 74.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.power.kv.thermal"), &_powerKvThermVal);
+    _powerKvProtoKey = makeLabel([NSFont systemFontOfSize:10.5 weight:NSFontWeightRegular],
+                                 [NSColor tertiaryLabelColor], NSTextAlignmentLeft);
+    _powerKvProtoKey.stringValue = LPop(@"panel.power.kv.proto");
+    _powerKvProtoKey.frame = NSMakeRect(12.0, 23.0, 74.0, 14.0);
+    [_powerDetailGroup addSubview:_powerKvProtoKey];
+
+    _powerKvProtoVal = makeLabel([NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium],
+                                 [NSColor secondaryLabelColor], NSTextAlignmentRight);
+    _powerKvProtoVal.stringValue = @"--";
+    _powerKvProtoVal.frame = NSMakeRect(88.0, 23.0, kInnerWidth - 100.0, 14.0);
+    [_powerDetailGroup addSubview:_powerKvProtoVal];
+
+    addKvRow(_powerDetailGroup, 40.0, 12.0, 74.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.power.kv.battSys"), &_powerKvBattSysVal);
+    addKvRow(_powerDetailGroup, 57.0, 12.0, 74.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.power.kv.thermal"), &_powerKvThermVal);
     [_powerCard addSubview:_powerDetailGroup];
 
     // 4. Hardware & System Telemetry Card (revealed when _expandAllDetails == YES)
@@ -1659,7 +1673,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         _powerCard.hidden = !_prefs.showPanelPower;
         if (_prefs.showPanelPower) {
             if (visibleSections++) y += 8.0;
-            CGFloat pwrH = _expandAllDetails ? 136.0 : 80.0;
+            CGFloat pwrH = _expandAllDetails ? 153.0 : 80.0;
             _powerDetailGroup.hidden = !_expandAllDetails;
             _powerCard.frame = NSMakeRect(0, y, kInnerWidth, pwrH);
             y += pwrH;
@@ -2055,6 +2069,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         [_powerBarView setNeedsDisplay:YES];
         _powerTimeLabel.stringValue = @"--";
         _powerKvInVal.stringValue = @"--";
+        _powerKvProtoVal.stringValue = @"--";
         _powerKvBattSysVal.stringValue = @"--";
         return;
     }
@@ -2105,22 +2120,31 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
         _powerStateLabel.stringValue = [NSString stringWithFormat:LPop(@"panel.power.battery"), power.percent];
     }
 
+    BOOL isFastCharge = power.online && (power.pumpSwitching || power.hvMv >= 9000u);
     if (power.online) {
         NSString *tag = rawDesc.length ? rawDesc : LPop(@"panel.power.usbTag");
+        if (power.pumpSwitching) {
+            tag = power.mippsVerified ? @"MiPPS 2:1" : @"PPS 2:1";
+        } else if (power.hvMv >= 9000u) {
+            if (strcmp(power.hvMode, "pps") == 0) tag = @"PPS 9V";
+            else if (strcmp(power.hvMode, "fixed") == 0) tag = @"PD 9V";
+            else if (strcmp(power.hvMode, "qc") == 0) tag = @"QC 9V";
+            else tag = @"9V";
+        }
         NSString *wStr = inputKnown
-            ? [NSString stringWithFormat:d.watts < 10.0 ? @"%.1f W" : @"%.0f W", d.watts]
+            ? [NSString stringWithFormat:d.watts < 100.0 ? @"%.1f W" : @"%.0f W", d.watts]
             : LPop(@"panel.power.noInput");
         _powerBadgePill.symbolName = @"bolt.fill";
         _powerBadgePill.text = [NSString stringWithFormat:@"%@ · %@", truncateComposedString(tag, 10), wStr];
     } else {
         NSString *wStr = d.showLoad
-            ? [NSString stringWithFormat:d.watts < 10.0 ? @"%.1f W" : @"%.0f W", d.watts]
+            ? [NSString stringWithFormat:d.watts < 100.0 ? @"%.1f W" : @"%.0f W", d.watts]
             : @"--";
         _powerBadgePill.symbolName = nil;
         _powerBadgePill.text = [NSString stringWithFormat:LPop(@"panel.power.drawBadge"), wStr];
     }
-    _powerBadgePill.pillStyle = ErhaiPillStyleNeutral;
-    CGFloat badgeW = MIN(148.0, [_powerBadgePill fittedWidth]);
+    _powerBadgePill.pillStyle = isFastCharge ? ErhaiPillStyleAccentSubtle : ErhaiPillStyleNeutral;
+    CGFloat badgeW = MIN(168.0, [_powerBadgePill fittedWidth]);
     _powerBadgePill.frame = NSMakeRect(rightEdge - badgeW, 10.0, badgeW, 18.0);
     [_powerBadgePill setNeedsDisplay:YES];
     _powerStateLabel.frame = NSMakeRect(34.0, 10.0, MAX(108.0, NSMinX(_powerBadgePill.frame) - 38.0), 18.0);
@@ -2148,14 +2172,51 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kErhaiSparklin
                                      power.telemetry.contractMv / 1000.0, power.telemetry.contractMa / 1000.0];
     } else if (power.online) {
         _powerKvInKey.stringValue = LPop(@"panel.power.kv.input");
-        _powerKvInVal.stringValue = inputKnown && power.systemVoltageInMv > 0 && power.systemCurrentInMa > 0
-            ? [NSString stringWithFormat:@"%.2f V · %.2f A",
-               power.systemVoltageInMv / 1000.0, power.systemCurrentInMa / 1000.0] : @"--";
+        if (inputKnown && power.systemVoltageInMv > 0 && power.systemCurrentInMa > 0) {
+            if (power.pumpSwitching && power.pumpTdieValid) {
+                _powerKvInVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.inputPump"),
+                                             power.systemVoltageInMv / 1000.0, power.systemCurrentInMa / 1000.0,
+                                             power.pumpTdieC];
+            } else {
+                _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2f V · %.2f A",
+                                             power.systemVoltageInMv / 1000.0, power.systemCurrentInMa / 1000.0];
+            }
+        } else {
+            _powerKvInVal.stringValue = @"--";
+        }
     } else {
         double v = (double)power.voltageMv / 1000.0;
         double a = fabs((double)power.amperageMa) / 1000.0;
         _powerKvInKey.stringValue = LPop(@"panel.power.kv.cell");
         _powerKvInVal.stringValue = [NSString stringWithFormat:@"%.2f V · %.2f A", v, a];
+    }
+
+    if (power.online && (power.pumpSwitching || power.fastChargeKnown)) {
+        _powerKvProtoKey.stringValue = LPop(@"panel.power.kv.proto");
+        if (power.pumpSwitching) {
+            NSString *pumpLabel = power.mippsVerified ? @"MiPPS 2:1" : @"SC8541 2:1";
+            double pumpW = (double)power.pumpVbusMv * (double)power.pumpIbusMa / 1000000.0;
+            _powerKvProtoVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.pumpActive"),
+                                            pumpLabel, pumpW];
+        } else if (power.hvMv >= 9000u) {
+            NSString *modeName = strcmp(power.hvMode, "pps") == 0 ? @"9V PPS"
+                : strcmp(power.hvMode, "fixed") == 0 ? @"9V PD"
+                : strcmp(power.hvMode, "qc") == 0 ? @"9V QC" : @"9V";
+            _powerKvProtoVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.buckLimit"),
+                                            modeName, power.expectedMa / 1000.0];
+        } else if (power.expectedMa > 0) {
+            _powerKvProtoVal.stringValue = [NSString stringWithFormat:LPop(@"panel.power.val.buckLimit"),
+                                            @"5V Buck", power.expectedMa / 1000.0];
+        } else {
+            _powerKvProtoVal.stringValue = @"--";
+        }
+    } else if (power.dualPackValid) {
+        _powerKvProtoKey.stringValue = LPop(@"panel.power.kv.dualPack");
+        _powerKvProtoVal.stringValue = [NSString stringWithFormat:@"A %.2f V · B %.2f V",
+                                        power.packAVoltMv / 1000.0, power.packBVoltMv / 1000.0];
+    } else {
+        _powerKvProtoKey.stringValue = LPop(@"panel.power.kv.proto");
+        _powerKvProtoVal.stringValue = @"--";
     }
     NSString *net = power.telemetry.batteryKnown
         ? [NSString stringWithFormat:@"%+.1f W", power.telemetry.batteryMw / 1000.0] : @"--";

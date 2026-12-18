@@ -50,9 +50,14 @@
 "panel.power.chargingSub" = "正在充电";
 "panel.power.batterySub" = "电池放电中";
 "panel.power.kv.input" = "外部输入";
+"panel.power.kv.proto" = "快充路径";
+"panel.power.kv.dualPack" = "双电芯";
 "panel.power.kv.cell" = "电芯采样";
 "panel.power.kv.battSys" = "电池 / 整机";
 "panel.power.kv.thermal" = "温控调频";
+"panel.power.val.inputPump" = "%.2f V · %.2f A · 泵 %.0f°C";
+"panel.power.val.pumpActive" = "%@ · 泵 %.1f W";
+"panel.power.val.buckLimit" = "%@ · 限流 %.2f A";
 "panel.power.val.battSys" = "电池 %@ · 整机估算 %@";
 "panel.power.val.therm" = "CPU %.0f°C · 限幅 %u%% · %@";
 

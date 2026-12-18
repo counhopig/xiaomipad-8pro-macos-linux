@@ -119,6 +119,26 @@ typedef struct {
     char adapterDescription[64];
     uint32_t systemVoltageInMv;
     uint32_t systemCurrentInMa;
+
+    // Fast-charge policy, SC8541 2:1 charge pump, and dual-pack gauge telemetry (ErhaiPower).
+    BOOL fastChargeKnown;
+    BOOL pumpPresent;
+    BOOL pumpSwitching;
+    BOOL mippsVerified;
+    char hvMode[16];          // "pps", "fixed", "qc", "5v"
+    char pumpState[24];       // "idle", "cc", "cv", "opening", etc.
+    uint32_t hvMv;
+    uint32_t expectedMa;
+    uint32_t pumpVbusMv;
+    uint32_t pumpIbusMa;
+    uint32_t pumpPeakMw;
+    double pumpTdieC;
+    BOOL pumpTdieValid;
+    BOOL dualPackValid;
+    int packAVoltMv;
+    int packACurrMa;
+    int packBVoltMv;
+    int packBCurrMa;
 } ErhaiPowerSample;
 
 NS_ASSUME_NONNULL_BEGIN

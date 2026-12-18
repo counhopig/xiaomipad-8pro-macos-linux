@@ -106,6 +106,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
 
     // Looked up lazily: services may finish matching after LaunchAgent startup.
     io_service_t _battery;
+    io_service_t _power;
     io_service_t _thermal;
     io_service_t _dpu;
     io_service_t _backlight;
@@ -119,6 +120,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     (void)host_page_size(_host, &_pageSize);
     (void)readSysctlU64("hw.memsize", &_totalMemBytes);
     _battery = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"));
+    _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiPower"));
     _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
     _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Dpu"));
     _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiBacklight"));
@@ -145,6 +147,7 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
 
 - (void)dealloc {
     if (_battery) IOObjectRelease(_battery);
+    if (_power) IOObjectRelease(_power);
     if (_thermal) IOObjectRelease(_thermal);
     if (_dpu) IOObjectRelease(_dpu);
     if (_backlight) IOObjectRelease(_backlight);
@@ -654,7 +657,77 @@ static uint32_t clusterSortKey(const ErhaiClusterInfo *c) {
     ErhaiPowerSample out = status_read_power(telRef);
     if (telRef) CFRelease(telRef);
 
+    if (!_power) {
+        _power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiPower"));
+    }
+    if (_power) {
+        CFTypeRef polRef = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoChargePolicy"), kCFAllocatorDefault, 0);
+        if (polRef && CFGetTypeID(polRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef pol = (CFDictionaryRef)polRef;
+            out.fastChargeKnown = YES;
+            int64_t v = 0;
+            if (cfReadInt64(pol, CFSTR("HvMv"), &v) && v > 0 && v <= UINT32_MAX) out.hvMv = (uint32_t)v;
+            if (cfReadInt64(pol, CFSTR("ExpectedMa"), &v) && v > 0 && v <= UINT32_MAX) out.expectedMa = (uint32_t)v;
+            CFTypeRef hmRef = CFDictionaryGetValue(pol, CFSTR("HvMode"));
+            if (hmRef && CFGetTypeID(hmRef) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)hmRef, out.hvMode, sizeof(out.hvMode), kCFStringEncodingUTF8);
+            }
+        }
+        if (polRef) CFRelease(polRef);
+
+        CFTypeRef cpRef = IORegistryEntryCreateCFProperty(_power, CFSTR("PianoChargePump"), kCFAllocatorDefault, 0);
+        if (cpRef && CFGetTypeID(cpRef) == CFDictionaryGetTypeID()) {
+            CFDictionaryRef cp = (CFDictionaryRef)cpRef;
+            int64_t v = 0;
+            if (cfReadInt64(cp, CFSTR("Present"), &v)) out.pumpPresent = (v != 0);
+            if (cfReadInt64(cp, CFSTR("Switching"), &v)) out.pumpSwitching = (v != 0);
+            if (cfReadInt64(cp, CFSTR("MiPpsVerified"), &v)) out.mippsVerified = (v != 0);
+            if (cfReadInt64(cp, CFSTR("AdcVbusMv"), &v) && v > 0 && v <= UINT32_MAX) out.pumpVbusMv = (uint32_t)v;
+            if (cfReadInt64(cp, CFSTR("AdcIbusMa"), &v) && v > 0 && v <= UINT32_MAX) out.pumpIbusMa = (uint32_t)v;
+            if (cfReadInt64(cp, CFSTR("PeakBusMw"), &v) && v > 0 && v <= UINT32_MAX) out.pumpPeakMw = (uint32_t)v;
+            if (cfReadInt64(cp, CFSTR("AdcTdieDeciC"), &v) && v > 0 && v < 1500) {
+                out.pumpTdieC = (double)v / 10.0;
+                out.pumpTdieValid = YES;
+            }
+            CFTypeRef stRef = CFDictionaryGetValue(cp, CFSTR("State"));
+            if (stRef && CFGetTypeID(stRef) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)stRef, out.pumpState, sizeof(out.pumpState), kCFStringEncodingUTF8);
+            }
+            // Fallback: if kernel telemetry had no inputMw while SC8541 is switching, use SC8541 ADC power.
+            if (out.online && out.pumpSwitching && out.pumpVbusMv >= 4000 && out.pumpIbusMa > 0) {
+                uint64_t cpMw = (uint64_t)out.pumpVbusMv * (uint64_t)out.pumpIbusMa / 1000ULL;
+                if (out.telemetry.inputMw < cpMw) {
+                    out.telemetry.inputMw = cpMw;
+                    out.systemVoltageInMv = out.pumpVbusMv;
+                    out.systemCurrentInMa = out.pumpIbusMa;
+                }
+            }
+        }
+        if (cpRef) CFRelease(cpRef);
+    }
+
     if (full) {
+        if (_power) {
+            CFTypeRef gaRef = IORegistryEntryCreateCFProperty(_power, CFSTR("GaugePackA"), kCFAllocatorDefault, 0);
+            CFTypeRef gbRef = IORegistryEntryCreateCFProperty(_power, CFSTR("GaugePackB"), kCFAllocatorDefault, 0);
+            if (gaRef && CFGetTypeID(gaRef) == CFDictionaryGetTypeID() &&
+                gbRef && CFGetTypeID(gbRef) == CFDictionaryGetTypeID()) {
+                int64_t va = 0, ca = 0, vb = 0, cb = 0;
+                if (cfReadInt64((CFDictionaryRef)gaRef, CFSTR("VoltageMV"), &va) &&
+                    cfReadInt64((CFDictionaryRef)gaRef, CFSTR("CurrentMA"), &ca) &&
+                    cfReadInt64((CFDictionaryRef)gbRef, CFSTR("VoltageMV"), &vb) &&
+                    cfReadInt64((CFDictionaryRef)gbRef, CFSTR("CurrentMA"), &cb) &&
+                    va > 2000 && vb > 2000) {
+                    out.dualPackValid = YES;
+                    out.packAVoltMv = (int)va;
+                    out.packACurrMa = (int)signExtend32IfNeeded(ca);
+                    out.packBVoltMv = (int)vb;
+                    out.packBCurrMa = (int)signExtend32IfNeeded(cb);
+                }
+            }
+            if (gaRef) CFRelease(gaRef);
+            if (gbRef) CFRelease(gbRef);
+        }
         int64_t curCap = 0, maxCap = 100, volt = 0, amp = 0, temp = 0, ttf = 65535, tte = 65535;
         if (regReadInt64(batt, CFSTR(kIOPMPSCurrentCapacityKey), &curCap)) {
             if (regReadInt64(batt, CFSTR(kIOPMPSMaxCapacityKey), &maxCap) && maxCap > 0 && maxCap != 100) {

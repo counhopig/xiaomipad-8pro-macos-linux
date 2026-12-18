@@ -50,9 +50,14 @@
 "panel.power.chargingSub" = "Charging";
 "panel.power.batterySub" = "Battery Power";
 "panel.power.kv.input" = "Input";
+"panel.power.kv.proto" = "Fast Charge";
+"panel.power.kv.dualPack" = "Dual Pack";
 "panel.power.kv.cell" = "Cell";
 "panel.power.kv.battSys" = "Batt / Sys";
 "panel.power.kv.thermal" = "Thermal";
+"panel.power.val.inputPump" = "%.2f V · %.2f A · CP %.0f°C";
+"panel.power.val.pumpActive" = "%@ · CP %.1f W";
+"panel.power.val.buckLimit" = "%@ · Lim %.2f A";
 "panel.power.val.battSys" = "Batt %@ · Est. sys %@";
 "panel.power.val.therm" = "CPU %.0f°C · Cap %u%% · %@";
 
