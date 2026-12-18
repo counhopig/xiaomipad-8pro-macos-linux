@@ -1409,7 +1409,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         if board_name() == 'piano':
             # The built-in panel uses LM0+LM1. DpuCursor.h requires four mixers for DMA4+DMA5.
             # Keep the pointer in WindowServer's desktop so the DPU can flip that surface directly.
-            args += ' piano-touch-flip=2 native-gop-display-hw-cursor=0'
+            # Enable full-protocol OS4 charging (5 V/9 V Buck + SC8541 2:1 charge pump) by default.
+            args += ' piano-touch-flip=2 native-gop-display-hw-cursor=0 piano-power-policy=1 piano-power-cp=1'
     else:
         config = firmware_lock[board_name()]
         console = config['ramoops_base'] + config['console_offset']

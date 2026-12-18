@@ -134,25 +134,19 @@ python3 tools/install \
 - **USB 供电模式** 为 PD 时可看到 **PD 请求对象（RDO）**。只有「协商档位」能确认驱动核验出的电压和电流。即使有请求对象，协商档位也可能缺失。
 - JSON 中对应的可选字段依次为 `inputLimitRequestMa`、`aiclStatusRaw`、`usbPowerOperationMode` 和 `activeRdo`。第一项沿用旧字段名，以兼容已有工具。
 
-#### 如何看 5 V 策略
+#### 全协议快充与电荷泵策略
 
-**日用版默认关闭主动控制。** HardwareDiag 只显示驱动上次的判断。旧版或没有有效报告时可能看不到这一栏。SC8541 的探测是只读的，服务已注册也不能证明快充已启动。
+**`piano` 日用构建默认启用主动充电控制与 SC8541 2:1 电荷泵**（`piano-power-policy=1 piano-power-cp=1`），并在断连、休眠、关机及温控/液检/双电芯告警触发时自动回退并撤回提流请求。若需排查问题，可临时改用 `piano-power-policy=observe`（只读观察）或 `piano-power-policy=0`（关闭主动控制）。
 
-- **只读观察**（`piano-power-policy=observe`）显示限制原因、策略上限和可能的下一档。建议 500 mA 时，实际输入仍以「USB 输入」为准。
-- **主动控制**（`piano-power-policy=1`）只对匹配的 OS4 固件、已核验的 5 V PD 电源及通过保护检查的双电池尝试提流。限流从 100 mA 基线分档请求，最高 1500 mA。不请求升压，不启用电荷泵。
-- 任一电池达到 80% 或更低的用户上限时，策略暂停提流。两块电池都低于上限至少 5 个百分点后才重新评估。条件失效时，驱动会尝试撤销自己的请求。设备断连或关机时无法保证恢复成功。未确认的提流请求可能让本次启动一直无法休眠。
-
-旧版 5 V 临时启动时，电源输入为 5.053 V × 394 mA（约 1.99 W），电池仍在净放电。随后的只读测试中，电脑和独立充电器都报告 394 mA。两次液体检测的启用值和状态值均为零。独立充电器的请求对象还无法匹配固件给出的供电列表。新移植的策略只在主机回放过，实际充电效果仍未知。
-
-`power` 项的 `metrics.chargePolicy` 可显示模式 `mode`、判断 `reason`、上限 `ceilingMa` 和只读建议 `nextMa`。主动模式还有 `state`、预期限流 `expectedMa`、待确认请求 `targetMa` 和禁止提流的原因 `inhibitedBy`。这些字段都不能代替实测电流。`metrics.mcaHandoverUnconfirmed` 表示本次启动曾无法确认电源交接，即使后来已恢复也会保留。
-
-模型建议中的 `modelIclMa`、`modelFccMa` 分别为输入和电池侧电流上限。`modelCharge` 和 `modelWhyOff` 表示模型是否建议充电以及建议暂停的原因码。即使模型建议充电，驱动也可能禁止提流。`modelUnmapped` 为真时，供电列表仅供参考。`lpdEnableRaw` 为 0 表示检测未启用，不能从 `lpdStatusRaw` 为 0 推断接口干燥。缺失的读数保持未知。
-
-只读观察有时会给出 **5 V 输入估算**（`grouped5vMa`）。固件把供电范围和固定电压分组返回，驱动无法核验所选档位。即使估算为 1500 mA，固件限流也可能只有 100 mA。液体检测启用值和状态值均为零时，报告会分别列出读到的控制原值 `lpdControlRaw` 和 `lpdUartControlRaw`。这些控制值无法证明接口干燥。
-
-若采样判断为**输入电流未达到升档条件**，请比较同一轮的 `busMa` 和 `demandMinMa`。例如，模拟请求 500 mA 后，采样 394 mA 低于升档门槛 400 mA，策略会保持当前档位。此前真机测试仍在 100 mA 基线，尚未走到这一步。「USB 输入」可能来自更新的一轮采样。
-
-在有效的 5 V 采样中，若电源另行声明固定 9 V 档位且没有待确认的控制，报告可列出原始对象序号 `fixed9Object` 和该档声明的电流 `fixed9Ma`。仅有覆盖 9 V 的 PPS 范围时不会显示。此项不能证明已协商到 9 V，缺失时也不能判断充电器不支持。
+- **实机验证档位**：
+  - 电脑 USB-C（5 V Buck）：`4.61 V × 1.49 A ≈ 6.85 W`；
+  - 非 PD 5 V DCP 充电器：`4.60 V × 1.99 A ≈ 9.14 W`；
+  - 9 V Fixed PD（`0x21019`）：`9.01 V × 1.59 A ≈ 14.30 W`；
+  - 9 V PPS Buck（`0x21018`，3.5 s 续期）：`8.47 V × 2.49 A ≈ 21.07 W`；
+  - SC8541 2:1 电荷泵 + 并联 Buck（45 W 3 A PPS 充电器）：`9.28 V × 3.0 A`，合计输入约 `27–30 W`，双电芯净电流由 `-3,634 mA` 翻正至 `+3,598 mA`；
+  - HyperOS 4 MiPPS 67 W 认证引擎已集成（`0x2100f`/`0x21011`/`0x21013`，私钥文件 `mipps_keys_local.h` 严格保存在仓库外的构建目录，不会随代码分发；搭配原厂 5 针小米 A-to-C 线可协商至 67 W 档位）。
+- **状态与诊断**：SC8541 开启期间，`PowerTelemetryData` 与 `PianoStatus.app` 会合并上报 Buck 与电荷泵的合计输入功率，并在菜单栏弹窗中展示当前快充协议徽章（`MiPPS 2:1` / `PPS 2:1` / `PPS 9V` / `PD 9V` / `QC 9V`）、SC8541 芯片温度和双电芯电压。
+- `hardware-diag --json` 的 `power` 项在 `metrics.chargePolicy` 中提供 `mode`、`reason`、`ceilingMa`、`state`、`expectedMa`、`targetMa`、`inhibitedBy` 等字段，`metrics.mcaHandoverUnconfirmed` 记录本次启动是否出现过未确认交接。
 
 ### 相机与闪光灯检查
 

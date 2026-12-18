@@ -58,7 +58,7 @@
 | ✅ | 扬声器 | 四路 FourSemi FS19xx 功放，使用本机 `fs19xx.fsm`。已确认外放有声，逐声道和麦克风回放待验证。 |
 | 🟡 | 键盘盖与触控板（WN8030） | [官方键盘盖实测](docs/HOW-TO-START.md#官方键盘盖的触控板手势)中，单指移动、点按和捏合缩放正常，双指滑到底边再返回可连续滚动，指针未漂移。最近一次三指复测未发现漏识别。四指手势、合盖休眠和开盖唤醒待真机验证。 |
 | ✅ | UFS 与 USB 设备模式 | 内置存储可识别，支持从 UFS 冷启动。主机已识别 USB 串口和 CDC-NCM。 |
-| 🟡 | 电源、按键与温控 | HardwareDiag 可检查双电池、连接器温度和按键事件。[USB 输入与电池净功率](docs/HOW-TO-START.md#充电读数)已分开显示。一台设备在 macOS 下报告约 2 W 输入（5.08 V × 0.39 A），机主反馈 Android 充电正常。旧版 5 V 控制实测仍约 2 W。新版默认关闭，已在主机验证模型建议与实际输入分开显示。 |
+| ✅ | 电源、快充、按键与温控 | 默认启用全协议快充（`piano-power-policy=1 piano-power-cp=1`），实机验证通过：PC USB 5 V 6.85 W、DCP 9.14 W、9 V Fixed PD 14.30 W、9 V PPS Buck 21.07 W，SC8541 2:1 电荷泵 + 并联 Buck 在 45 W PPS 充电器上跑满 9.28 V × 3.0 A（约 27–30 W 合计输入，双电芯净电流 +3,598 mA），支持热拔插恢复与休眠/关机保护；已集成 HyperOS 4 MiPPS 67 W 认证引擎（私钥不入库）。`PianoStatus.app` 与 `HardwareDiag.app` 实时展示合计输入、协议徽章、泵温与双电芯读数。 |
 | 🟡 | 传感器与 USB Host | 实时读数依赖本机传感器包。未接外设时，USB 列表为空属正常现象。 |
 | ⚪ | 内置摄像头与闪光灯 | 一次 RAM 启动中，[相机](drivers/soc/camera/INTEGRATION.md)时钟和引脚读取 36 次、[闪光灯](drivers/soc/torch/README.md)控制器读取 33 次，均成功。检查默认关闭。本次未访问图像传感器，未写入 PMIC，未点灯。内置相机尚无视频源。 |
 | ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |
@@ -74,7 +74,7 @@
 | 默认管理员账户 | **`admin`** | 管理员权限，默认自动登录 |
 | 默认密码 | **`admin`** | 首次进入桌面后请在「系统设置 → 用户与群组」修改 |
 | 默认本机名 | `Xiaomi Pad 8 Pro (XXXX)` | 首次启动自动按 Wi-Fi MAC 后四位生成 |
-| 状态栏工具 | **`PianoStatus.app`** | 顶部菜单栏显示 `Xiaomi Pad 8 Pro` 实时 CPU/内存/网速/电源/温控，可请求下次启动的系统 |
+| 状态栏工具 | **`PianoStatus.app`** | 顶部菜单栏显示 `Xiaomi Pad 8 Pro` 实时 CPU/内存/网速/1 位小数快充功率与协议徽章（`MiPPS 2:1`/`PPS 2:1`/`PPS 9V`/`PD 9V`/`QC 9V`）/SC8541 泵温/双电芯/温控，可请求下次启动的系统 |
 | 硬件与传感器检测 | **`HardwareDiag.app`** / `hardware-diag` | 图形界面提供光照、加速度计方向与霍尔读数，支持触控、按键、显示、音频回放、Wi-Fi 和 BLE 交互测试。命令行提供快照、Metal 自检和存储测速。 |
 
 ---

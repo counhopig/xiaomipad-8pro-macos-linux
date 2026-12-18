@@ -58,7 +58,7 @@ Verified device: Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `g
 | ✅ | Speakers | Four FourSemi FS19xx amps use the local `fs19xx.fsm` preset. Speaker playback works. Individual channels and microphone loopback await verification. |
 | 🟡 | Keyboard cover and trackpad (WN8030) | [Tests on the official cover](docs/HOW-TO-START.en.md#official-keyboard-cover-gestures) confirmed pointing, tapping, pinch zoom and two-finger scrolling to the bottom edge and back without pointer drift. The latest three-finger retest had no reported misses. Four-finger gestures and lid sleep and wake still need device tests. |
 | ✅ | UFS and USB device mode | Internal storage is detected and boots macOS. The host enumerated the USB serial and CDC-NCM interfaces. |
-| 🟡 | Power, buttons and thermal readings | HardwareDiag checks both batteries, connector temperature and buttons. It separates [USB input and net battery power](docs/HOW-TO-START.en.md#charging-readings). One tablet reported about 2 W of input (5.08 V × 0.39 A) on macOS. The owner reported normal charging on Android. An earlier 5 V trial still measured about 2 W. The revised policy defaults to off. Host tests verify separate model limits and input readings. |
+| ✅ | Power, fast charging, buttons and thermal | Full-protocol charging (`piano-power-policy=1 piano-power-cp=1`) is enabled by default and verified on hardware: 6.85 W on 5 V PC USB, 9.14 W on DCP, 14.30 W on 9 V Fixed PD, 21.07 W on 9 V PPS Buck, and ~27–30 W via SC8541 2:1 charge pump + parallel Buck on a 45 W 3 A PPS charger (9.28 V × 3.0 A, dual-pack net current +3,598 mA) with hot-unplug `ICL=100` recovery and sleep/shutdown handover. HyperOS 4 MiPPS 67 W authentication is built in (private keys stay outside git). `PianoStatus.app` and `HardwareDiag.app` report combined input power, protocol badges, pump die temperature and dual-pack telemetry. |
 | 🟡 | Sensors and USB host | Live readings depend on the sensor pack. An empty USB list is expected with no peripherals attached. |
 | ⚪ | Internal cameras and flash | In one RAM boot, all 36 [camera](drivers/soc/camera/INTEGRATION.en.md) clock and pin reads and 33 [flash](drivers/soc/torch/README.en.md) controller reads succeeded. These checks are off by default. The test did not access the image sensors, write to the PMIC or turn on the light. The internal cameras have no video source yet. |
 | ⚪ | Hexagon NPU | No verified inference path on macOS. The CDSP reservation overlaps the current sensor and audio allocations. |
@@ -74,7 +74,7 @@ Default desktop builds include:
 | Default admin user | **`admin`** | Administrator with auto-login enabled |
 | Default password | **`admin`** | Change in System Settings → Users & Groups after first boot |
 | Default hostname | `Xiaomi Pad 8 Pro (XXXX)` | Auto-generated from the last 4 hex digits of the Wi-Fi MAC |
-| Menu bar utility | **`PianoStatus.app`** | Displays `Xiaomi Pad 8 Pro` CPU/memory/network/power/thermal telemetry & one-click OS switcher |
+| Menu bar utility | **`PianoStatus.app`** | Displays `Xiaomi Pad 8 Pro` CPU/memory/network/1-decimal fast-charge wattage & protocol badges (`MiPPS 2:1`/`PPS 2:1`/`PPS 9V`/`PD 9V`/`QC 9V`)/SC8541 die temp/dual-pack/thermal telemetry & one-click OS switcher |
 | Hardware and sensor tests | **`HardwareDiag.app`** / `hardware-diag` | The app shows light, accelerometer orientation and Hall readings, with interactive touch, keys, display, audio, Wi-Fi and BLE tests. The CLI provides snapshots, a Metal test and a storage benchmark. |
 
 ---

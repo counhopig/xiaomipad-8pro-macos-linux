@@ -134,25 +134,19 @@ If input stays low, keep the same charger and cable connected, wait about 30 sec
 - In PD mode, **USB power mode** may be accompanied by a **PD request object (RDO)**. Check the contract row for the voltage and current the driver could verify. A request can appear without a verified contract.
 - The optional JSON keys, in order, are `inputLimitRequestMa`, `aiclStatusRaw`, `usbPowerOperationMode` and `activeRdo`. The first key keeps its original name for compatibility.
 
-#### Reading the 5 V policy
+#### Full-protocol fast charging and charge pump policy
 
-**Active control is off by default.** HardwareDiag only displays the driver's last decision. Older builds and missing reports can leave this section blank. The SC8541 probe is read-only. Service registration alone cannot confirm fast charging.
+**`piano` daily builds enable active charging control and the SC8541 2:1 charge pump by default** (`piano-power-policy=1 piano-power-cp=1`). The driver automatically withdraws requests and restores safe limits on unplug, sleep, shutdown, thermal limits, liquid alarms, or battery protection alerts. For troubleshooting, boot with `piano-power-policy=observe` (read-only) or `piano-power-policy=0` (disabled).
 
-- **Observe** (`piano-power-policy=observe`) shows the limiting condition, ceiling and possible next step. If it suggests 500 mA, check USB input for the actual current.
-- **Active** (`piano-power-policy=1`) requires matching OS4 firmware, a verified 5 V PD source and protection checks on both batteries. The driver requests input limits in steps from a 100 mA baseline up to 1500 mA. It never requests higher voltage or enables the charge pump.
-- Increases stop when either pack reaches 80% or a lower user limit. Both packs must fall at least five percentage points below that limit before reassessment. If conditions change the driver attempts to withdraw its own request. Disconnection or shutdown can prevent recovery. An unanswered increase may prevent sleep for the rest of this boot.
-
-An earlier 5 V trial measured 5.053 V × 394 mA (about 1.99 W) with net battery discharge. Later read-only tests showed 394 mA from both a computer and a separate charger. Both reported zero for the liquid detector enable and status. The separate charger's request object also failed to match the firmware list. The new port has only run in host replays. Its effect on charging is unknown.
-
-The `power` item's `metrics.chargePolicy` can include `mode`, `reason`, `ceilingMa` and an observation-only `nextMa`. Active reports can also include `state`, the expected limit `expectedMa`, a pending `targetMa` and the cause of a block in `inhibitedBy`. Use the USB input row for measured current. `metrics.mcaHandoverUnconfirmed` records a missed handover confirmation during this boot, even after later recovery.
-
-The optional `modelIclMa` and `modelFccMa` give suggested input and battery current limits. `modelCharge` and `modelWhyOff` describe the model's recommendation and its reason code for pausing. The driver can still prohibit an increase. A true `modelUnmapped` marks a list used for observation only. When `lpdEnableRaw` is zero, detection is disabled. A zero `lpdStatusRaw` cannot establish that the port is dry. Missing readings remain unknown.
-
-In observe mode, **5 V input estimate** (`grouped5vMa`) can appear when the firmware groups voltage ranges and fixed offers and the selected position cannot be verified. A 1500 mA estimate can coexist with a 100 mA firmware limit. If detector enable and status are both zero, the report lists each available control word as `lpdControlRaw` or `lpdUartControlRaw`. These values cannot establish that the port is dry.
-
-When the reason is **demand**, compare `busMa` with `demandMinMa` from that same decision. In a simulation with a 500 mA request, a 394 mA sample fell below the 400 mA threshold for the next step. The earlier tablet run stayed at the 100 mA baseline and never reached this step. The USB input reading may come from a later poll.
-
-For a qualifying 5 V sample with no pending control, `fixed9Object` and `fixed9Ma` identify the original position and advertised current of a separate fixed 9 V offer. A PPS range covering 9 V does not qualify. These fields do not indicate a negotiated 9 V contract. Missing fields leave support unknown.
+- **Hardware-verified tiers**:
+  - Computer USB-C (5 V Buck): `4.61 V × 1.49 A ≈ 6.85 W`;
+  - Non-PD 5 V DCP adapter: `4.60 V × 1.99 A ≈ 9.14 W`;
+  - 9 V Fixed PD (`0x21019`): `9.01 V × 1.59 A ≈ 14.30 W`;
+  - 9 V PPS Buck (`0x21018`, 3.5 s keepalive): `8.47 V × 2.49 A ≈ 21.07 W`;
+  - SC8541 2:1 charge pump + parallel Buck (45 W 3 A PPS charger): `9.28 V × 3.0 A`, ~`27–30 W` combined input, flipping dual-pack net current from `-3,634 mA` to `+3,598 mA`;
+  - HyperOS 4 MiPPS 67 W authentication (`0x2100f`/`0x21011`/`0x21013`) is integrated; private keys (`mipps_keys_local.h`) stay strictly outside git in the local build directory and enable up to 67 W when paired with a genuine 5-pin Xiaomi A-to-C cable.
+- **Telemetry & UI**: While the SC8541 pump is switching, `PowerTelemetryData` and `PianoStatus.app` report the combined Buck + SC8541 input wattage alongside the active protocol badge (`MiPPS 2:1` / `PPS 2:1` / `PPS 9V` / `PD 9V` / `QC 9V`), SC8541 die temperature, and dual-pack voltages.
+- In `hardware-diag --json`, `power.metrics.chargePolicy` reports `mode`, `reason`, `ceilingMa`, `state`, `expectedMa`, `targetMa`, and `inhibitedBy`, while `metrics.mcaHandoverUnconfirmed` records any unconfirmed handover during the current boot.
 
 ### Camera and light checks
 
