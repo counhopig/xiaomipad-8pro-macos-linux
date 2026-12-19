@@ -320,12 +320,14 @@ class BuildBoundariesTest(unittest.TestCase):
                 self.assertIn('piano-touch-flip=2', args)
                 for name, value in (('native-gop-display-hw-cursor', '0'), ('native-gop-display-flip', '1'),
                                     ('native-gop-display-flip-lossless', '1'),
-                                    ('piano-power-policy', '1'), ('piano-power-cp', '1')):
+                                    ('piano-power-policy', '1'), ('sm8750-video', '6'),
+                                    ('sm8750-video-vt', '1'), ('sm8750-torch', '2'),
+                                    ('sm8750-camera', '5')):
                     self.assertEqual([arg for arg in args if arg.startswith(name + '=')], [name + '=' + value])
                 self.assertIn('sm8750-sensors=4', args)
                 self.assertIn(f'sm8750-usb-shell={development}', args)
                 self.assertIn(f'sm8750-usb-hid={development}', args)
-                unused = {'sm8750-torch', 'sm8750-video', 'sm8750-video-vt', 'piano-touch-inject', 'piano-keyboard-sim'}
+                unused = {'piano-power-cp', 'piano-touch-inject', 'piano-keyboard-sim'}
                 self.assertFalse(unused.intersection(arg.partition('=')[0] for arg in args))
 
     def test_interrupted_esp_publication_keeps_one_generation(self):
