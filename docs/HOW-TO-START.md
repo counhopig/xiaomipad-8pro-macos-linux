@@ -136,23 +136,21 @@ python3 tools/install \
 
 #### 全协议快充与电荷泵策略
 
-**`piano` 日用构建默认启用主动充电控制与 SC8541 2:1 电荷泵**（`piano-power-policy=1 piano-power-cp=1`），并在断连、休眠、关机及温控/液检/双电芯告警触发时自动回退并撤回提流请求。若需排查问题，可临时改用 `piano-power-policy=observe`（只读观察）或 `piano-power-policy=0`（关闭主动控制）。
+**`piano` 日用构建默认启用主动充电控制**（`piano-power-policy=1`，9 V PPS / Fixed PD Buck 与 OS4 `0x2003` 智能旁路供电），并将 SC8541 2:1 电荷泵（`piano-power-cp=1`）保留为 opt-in 以避免第三方 PPS 充电器掉压循环。原厂 OS4 板级初始化写入（`0x201c=1`、`0x201a=OTG_CFG`、`0x201b=0x708`）已通过 `McaBoardConfig` 从 `cpBootOn` 解耦，`piano-power-policy=1` 下即可完成初始化（`PianoChargePolicy.BoardCfgDone=7`）。在断连、休眠、关机及温控/液检/双电芯告警触发时驱动自动回退并撤回提流请求。若需排查问题，可临时改用 `piano-power-policy=observe`（只读观察）或 `piano-power-policy=0`（关闭主动控制）。
 
 - **实机验证档位**：
   - 电脑 USB-C（5 V Buck）：`4.61 V × 1.49 A ≈ 6.85 W`；
   - 非 PD 5 V DCP 充电器：`4.60 V × 1.99 A ≈ 9.14 W`；
   - 9 V Fixed PD（`0x21019`）：`9.01 V × 1.59 A ≈ 14.30 W`；
   - 9 V PPS Buck（`0x21018`，3.5 s 续期）：`8.47 V × 2.49 A ≈ 21.07 W`；
-  - SC8541 2:1 电荷泵 + 并联 Buck（45 W 3 A PPS 充电器）：`9.28 V × 3.0 A`，合计输入约 `27–30 W`，双电芯净电流由 `-3,634 mA` 翻正至 `+3,598 mA`；
+  - SC8541 2:1 电荷泵 + 并联 Buck（opt-in `piano-power-cp=1`，45 W 3 A PPS 充电器）：`9.28 V × 3.0 A`，合计输入约 `27–30 W`，双电芯净电流由 `-3,634 mA` 翻正至 `+3,598 mA`；
   - HyperOS 4 MiPPS 67 W 认证引擎已集成（`0x2100f`/`0x21011`/`0x21013`，私钥文件 `mipps_keys_local.h` 严格保存在仓库外的构建目录，不会随代码分发；搭配原厂 5 针小米 A-to-C 线可协商至 67 W 档位）。
 - **状态与诊断**：SC8541 开启期间，`PowerTelemetryData` 与 `PianoStatus.app` 会合并上报 Buck 与电荷泵的合计输入功率，并在菜单栏弹窗中展示当前快充协议徽章（`MiPPS 2:1` / `PPS 2:1` / `PPS 9V` / `PD 9V` / `QC 9V`）、SC8541 芯片温度和双电芯电压。
 - `hardware-diag --json` 的 `power` 项在 `metrics.chargePolicy` 中提供 `mode`、`reason`、`ceilingMa`、`state`、`expectedMa`、`targetMa`、`inhibitedBy` 等字段，`metrics.mcaHandoverUnconfirmed` 记录本次启动是否出现过未确认交接。
 
 ### 相机与闪光灯检查
 
-在 `HardwareDiag.app` 中查看相机和闪光灯两项，或运行 `hardware-diag --json`。相机的 `PASS` 只表示 AVFoundation 枚举到了内置视频设备。外接摄像头单独计数。在只读检查启动中，`controllerSurvey` 为 `complete` 表示寄存器读取已完成，`controllerLoads` 记录读取次数。`failed` 表示映射出错。这些结果都不能证明传感器已经出图。
-
-闪光灯的 `surveyReported` 只表示驱动返回了报告。程序不会点灯，`lightTested` 为 `false`，发光测试显示未测。日用启动默认关闭两项控制器检查，缺少检查记录属正常现象。
+`piano` 日用构建现已默认启用 `sm8750-torch=2` 与 `sm8750-camera=5`。闪光灯支持 `piano-torch on|off|flash <mA> <ms>`（常亮限 100 mA，硬件定时脉冲最高 400 mA）；相机已通过 `L1 → L2 → L3 → L5` 逐级实机验证（前后摄芯片 ID、RAW10 有界抓帧、1080p @ 30 fps Spectra TFE 980 硬件 ISP 0 丢帧、GT9764 自动对焦及退出后 4 GPIO 全 `No`），并由 `org.piano.camera.extension` 向 AVFoundation 暴露前后摄像头。在 `HardwareDiag.app` 或 `hardware-diag --json` 中可查看设备枚举与只读检查结果。
 
 ### 芯片短时测试
 

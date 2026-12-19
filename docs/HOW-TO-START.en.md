@@ -136,23 +136,21 @@ If input stays low, keep the same charger and cable connected, wait about 30 sec
 
 #### Full-protocol fast charging and charge pump policy
 
-**`piano` daily builds enable active charging control and the SC8541 2:1 charge pump by default** (`piano-power-policy=1 piano-power-cp=1`). The driver automatically withdraws requests and restores safe limits on unplug, sleep, shutdown, thermal limits, liquid alarms, or battery protection alerts. For troubleshooting, boot with `piano-power-policy=observe` (read-only) or `piano-power-policy=0` (disabled).
+**`piano` daily builds enable active charging control by default** (`piano-power-policy=1`, 9 V PPS / Fixed PD Buck and OS4 `0x2003` smart power-path bypass) and keep the SC8541 2:1 charge pump (`piano-power-cp=1`) opt-in to avoid VBUS brownout loops on third-party PPS adapters. `McaBoardConfig` decouples the stock OS4 board-config writes (`0x201c=1`, `0x201a=OTG_CFG`, `0x201b=0x708`) from `cpBootOn`, so `piano-power-policy=1` completes initialization on its own (`PianoChargePolicy.BoardCfgDone=7`). The driver automatically withdraws requests and restores safe limits on unplug, sleep, shutdown, thermal limits, liquid alarms, or battery protection alerts. For troubleshooting, boot with `piano-power-policy=observe` (read-only) or `piano-power-policy=0` (disabled).
 
 - **Hardware-verified tiers**:
   - Computer USB-C (5 V Buck): `4.61 V × 1.49 A ≈ 6.85 W`;
   - Non-PD 5 V DCP adapter: `4.60 V × 1.99 A ≈ 9.14 W`;
   - 9 V Fixed PD (`0x21019`): `9.01 V × 1.59 A ≈ 14.30 W`;
   - 9 V PPS Buck (`0x21018`, 3.5 s keepalive): `8.47 V × 2.49 A ≈ 21.07 W`;
-  - SC8541 2:1 charge pump + parallel Buck (45 W 3 A PPS charger): `9.28 V × 3.0 A`, ~`27–30 W` combined input, flipping dual-pack net current from `-3,634 mA` to `+3,598 mA`;
+  - SC8541 2:1 charge pump + parallel Buck (opt-in `piano-power-cp=1`, 45 W 3 A PPS charger): `9.28 V × 3.0 A`, ~`27–30 W` combined input, flipping dual-pack net current from `-3,634 mA` to `+3,598 mA`;
   - HyperOS 4 MiPPS 67 W authentication (`0x2100f`/`0x21011`/`0x21013`) is integrated; private keys (`mipps_keys_local.h`) stay strictly outside git in the local build directory and enable up to 67 W when paired with a genuine 5-pin Xiaomi A-to-C cable.
 - **Telemetry & UI**: While the SC8541 pump is switching, `PowerTelemetryData` and `PianoStatus.app` report the combined Buck + SC8541 input wattage alongside the active protocol badge (`MiPPS 2:1` / `PPS 2:1` / `PPS 9V` / `PD 9V` / `QC 9V`), SC8541 die temperature, and dual-pack voltages.
 - In `hardware-diag --json`, `power.metrics.chargePolicy` reports `mode`, `reason`, `ceilingMa`, `state`, `expectedMa`, `targetMa`, and `inhibitedBy`, while `metrics.mcaHandoverUnconfirmed` records any unconfirmed handover during the current boot.
 
 ### Camera and light checks
 
-Open both cards in `HardwareDiag.app` or run `hardware-diag --json`. A camera `PASS` means AVFoundation enumerated a built-in video device. External cameras have a separate count. On a read-only survey boot, `controllerSurvey` reports `complete` when the register reads finish or `failed` on a mapping error. `controllerLoads` counts the reads. These observations do not establish whether a sensor can produce frames.
-
-For the light, `surveyReported` means the driver supplied a report. The app never lights the LEDs. It leaves the optical test untested and sets `lightTested` to `false`. Both controller surveys default to off, so a daily boot can have no reports.
+`piano` daily builds now enable `sm8750-torch=2` and `sm8750-camera=5` by default. The flash supports `piano-torch on|off|flash <mA> <ms>` (steady torch capped at 100 mA, hardware-timed pulse up to 400 mA). The cameras passed progressive `L1 → L2 → L3 → L5` hardware verification (front/rear chip IDs, bounded RAW10 capture, 1080p @ 30 fps Spectra TFE 980 hardware ISP with 0 dropped frames, GT9764 autofocus, and all 4 camera GPIOs low when idle) and are exposed to AVFoundation through `org.piano.camera.extension`. Open both cards in `HardwareDiag.app` or run `hardware-diag --json` to inspect enumeration and survey status.
 
 ### Short performance tests
 
