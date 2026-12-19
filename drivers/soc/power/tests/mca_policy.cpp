@@ -165,7 +165,7 @@ static void faults() {
     BLOCK(r.c.pdo_origin = 0); BLOCK(r.c.notify_pending = 1); BLOCK(r.c.sink = 0);
     BLOCK(r.c.wanted = 1); BLOCK(r.c.enabled = 0x80010000);
     BLOCK(r.pan.subscribed = 0); BLOCK(r.pan.pending = 1); BLOCK(r.pan.in_flight = 1);
-    BLOCK(r.data.type = 9); BLOCK(r.data.verify = 1); BLOCK(r.data.otg = 1);
+    BLOCK(r.data.type = 8); BLOCK(r.data.verify = 1); BLOCK(r.data.otg = 1);
     BLOCK(r.data.wet = 1); BLOCK(r.data.suspend = 1);
     BLOCK(r.data.enable = 0); BLOCK(r.data.aiclOn = 2);
     BLOCK(r.data.icl = 500);
@@ -643,4 +643,65 @@ static void offers() {
     r.c.connector_event = 1;
     assert(!r.step().fixed9Ma);
 }
-int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); thermalHysteresis(); readings(); }
+static void unmappedOs4TypeCAndSag() {
+    // Direct OS4 PD adapter reporting APDO-first 0x21012 list, TypeRaw=9, and 5 V/1 A sag to 4525 mV.
+    const uint32_t os4List[7][3] = {
+        {3600, 11000, 4100},
+        {5000, 5000, 3000},
+        {9000, 9000, 3000},
+        {}, {}, {}, {}
+    };
+    auto makeUnmapped = [&](bool pd, unsigned expected, uint32_t uv, uint32_t ua) {
+        Rig r;
+        sm8750_contract_clear_source(&r.c);
+        r.c.pd = pd ? 1 : 0;
+        r.c.unmapped = pd ? 1 : 0;
+        r.c.last_error = pd ? SM8750_CONTRACT_RDO : SM8750_CONTRACT_OK;
+        r.c.rdo = pd ? 0x3301f452u : 0u;
+        r.expected = expected;
+        r.data.icl = expected;
+        r.data.type = PIANO_CHG_T_TYPEC; // TypeRaw=9
+        r.data.uv = uv;
+        r.data.ua = ua;
+        return r;
+    };
+    auto eval = [&](Rig &r, bool ppsFailed = false, unsigned delay = 500) {
+        r.now += delay;
+        r.c.updated_ms = r.now;
+        r.c.seq++;
+        return r.policy.evaluate(r.c, r.pan, r.data, r.health, r.now, r.expected, r.limit, r.stop,
+                                 r.c.pd ? os4List : nullptr, false, false, false,
+                                 HvKind::None, ppsFailed);
+    };
+    // 1. c.pd=1 + TypeRaw=9 + unmapped OS4 list + expected=1000 mA @ 4525 mV -> pps-ask (9 V / 3 A).
+    {
+        Rig r = makeUnmapped(true, 1000, 4525000, 987000);
+        auto d0 = eval(r);
+        assert(d0.safe && !d0.askHv()); // first sample primes consecutive
+        auto d1 = eval(r);
+        assert(d1.safe && d1.askHvKind == HvKind::Pps && d1.ppsWord == encodePpsWord(9000u, 3000u) &&
+               !strcmp(d1.reason, "pps-ask"));
+    }
+    // 2. When PPS already failed, fall back to 9 V Fixed PD ask even at 1000 mA / 4525 mV.
+    {
+        Rig r = makeUnmapped(true, 1000, 4525000, 987000);
+        assert(eval(r, true).safe);
+        auto d1 = eval(r, true);
+        assert(d1.safe && d1.askHvKind == HvKind::FixedPd && !strcmp(d1.reason, "hv-ask"));
+    }
+    // 3. Never relax TypeRaw=9 when c.pd == 0: 1000 mA @ 4525 mV stays at vbus-hold without HV ask.
+    {
+        Rig r = makeUnmapped(false, 1000, 4525000, 987000);
+        assert(eval(r).safe);
+        auto d1 = eval(r, false, 2000);
+        assert(d1.safe && !d1.askHv() && !d1.next && !strcmp(d1.reason, "vbus-hold"));
+    }
+    // 4. Verify/OTG flags still refuse c.pd=1 + TypeRaw=9.
+    for (unsigned mode : {0u, 1u}) {
+        Rig r = makeUnmapped(true, 1000, 4525000, 987000);
+        if (mode == 0) r.data.verify = 1;
+        else r.data.otg = 1;
+        assert(!eval(r).safe);
+    }
+}
+int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); thermalHysteresis(); readings(); unmappedOs4TypeCAndSag(); }

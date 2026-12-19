@@ -387,7 +387,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             }
         }
     }
-    OSDictionary *d = OSDictionary::withCapacity(22);
+    OSDictionary *d = OSDictionary::withCapacity(26);
     auto put = [&](const char *key, unsigned value) {
         OSNumber *n = OSNumber::withNumber(value, 32);
         if (n) { d->setObject(key,n); n->release(); }
@@ -416,6 +416,8 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             put("Supervised",control.dirty());
             put("Unanswered",control.unanswered());
             put("Inhibited",control.blocked());
+            put("BoardCfgDone",mcaPump.boardDone());
+            put("BoardCfgTries",mcaPump.boardTries());
             if (control.blocked() && inhibitedBy) text("InhibitedBy",inhibitedBy);
         }
         text("Reason",result.reason);
@@ -446,6 +448,9 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     // rebuilt channel only lost the replies in flight.
     if (pd != session.pd) model.firmwareReset();
     else model.transportReset();
+#if PIANO_POWER_USE_BQ27Z561
+    if (pd && pd != session.pd) mcaPump.setBoardGeneration(pd);
+#endif
     bzero(&session, sizeof(session));
     session.model = model;
     relinkAt = 0;
@@ -1481,7 +1486,7 @@ static bool start(IOService *service) {
 #if PIANO_POWER_USE_BQ27Z561
     mode = mcaMode(PE_boot_args());
     cpBootOn = cpBootEnabled(PE_boot_args());
-    mcaPump.init(active() && cpBootOn);
+    mcaPump.init(active() && cpBootOn, active());
 #endif
     PE_parse_boot_argn("piano-charge-limit", &chargeLimit, sizeof(chargeLimit));
     if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;

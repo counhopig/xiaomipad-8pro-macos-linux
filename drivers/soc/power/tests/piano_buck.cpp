@@ -126,7 +126,20 @@ void compare(bool external, unsigned fault) {
         trial([](auto &,auto &,auto g){g[1][2]=600;},600);
         trial([](auto &,auto &,auto g){g[1][2]=601;});
         trial([](auto &,auto &,auto g){g[1][0]=g[1][1]=5100;});
-        trial([](auto &,auto &v,auto){v.type=9;});
+        trial([](auto &,auto &v,auto){v.type=8;});
+        trial([](auto &,auto &v,auto){v.type=9;},3000);
+        {
+            auto status = c;
+            auto bus = b;
+            uint32_t group[7][3];
+            memcpy(group,raw,sizeof group);
+            ++status.seq;
+            status.pd = 0; bus.type = 9;
+            auto copy = policy;
+            auto res = copy.evaluate(status,port,bus,h,320,100,80,false,group);
+            assert(!status.valid && !status.ma && !Report(copy).grouped);
+            assert(res.safe && res.ceiling == 1500 && !res.askHv());
+        }
         trial([](auto &,auto &v,auto){v.type=13;});
         trial([](auto &,auto &v,auto){v.otg=1;});
         trial([](auto &,auto &v,auto){v.verify=1;});

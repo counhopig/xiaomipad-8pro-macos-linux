@@ -323,5 +323,17 @@ static void asynchronousNonPd() {
     assert(stuck.step()==1 && stuck.c.cci==0 && !stuck.c.quarantined);
     uint8_t request[544]; assert(!sm8750_contract_next(&stuck.c,deadline,request));
     assert(stuck.c.quarantined && stuck.c.last_error==SM8750_CONTRACT_TIMEOUT && stuck.writes==writes && !stuck.c.status_valid);
+    // SM8750_CONTRACT_RDO on an initialized PPM with a known version refreshes straight via Status (no Probe).
+    Ppm rdoFast; rdoFast.complete();
+    rdoFast.c.valid = 0; rdoFast.c.last_error = SM8750_CONTRACT_RDO;
+    sm8750_contract_refresh(&rdoFast.c);
+    assert(sm8750_contract_next(&rdoFast.c, rdoFast.now + 500, request) > 0);
+    assert(rdoFast.c.stage == Sm8750ContractStatus && rdoFast.c.in_flight == SM8750_CONTRACT_WRITE);
+    // Other errors still re-probe before Status.
+    Ppm otherErr; otherErr.complete();
+    otherErr.c.valid = 0; otherErr.c.last_error = SM8750_CONTRACT_CCI;
+    sm8750_contract_refresh(&otherErr.c);
+    assert(sm8750_contract_next(&otherErr.c, otherErr.now + 500, request) > 0);
+    assert(otherErr.c.stage == Sm8750ContractProbe && otherErr.c.in_flight == SM8750_CONTRACT_READ);
 }
 int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }

@@ -255,8 +255,9 @@ static inline uint32_t sm8750_contract_next(Sm8750ChargeContract *c, uint64_t no
     }
     if (c->stage == Sm8750ContractIdle) {
         if (!c->wanted) return 0;
-        c->wanted = 0; c->stage = c->last_error ? Sm8750ContractProbe : Sm8750ContractStatus;
-        if (!c->version) c->stage = Sm8750ContractProbe;
+        c->wanted = 0;
+        c->stage = (c->last_error && c->last_error != SM8750_CONTRACT_RDO) ? Sm8750ContractProbe : Sm8750ContractStatus;
+        if (!c->initialized || !c->version) c->stage = Sm8750ContractProbe;
         c->stage_unmapped = c->stage_pdos = 0; c->wire = 0;
     }
     if (c->wire == 2 && now_ms < c->poll_ms) return 0;

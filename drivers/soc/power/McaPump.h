@@ -7,6 +7,7 @@
 #include <Sm8750TlmmPins.h>
 #include "Bq27z561Gauge.h"
 #include "ChargeContract.h"
+#include "McaControl.h"
 #include "McaPolicy.h"
 #include "PianoCharging/PianoPower/ChargePump.h"
 #include "PianoCharging/PianoPower/ChargePumpSession.h"
@@ -365,8 +366,7 @@ class McaPump {
     piano_cp_in drv_{};
 
     uint32_t attachSeq_ = 0;
-    uint32_t boardGen_ = 0;
-    uint8_t boardDone_ = 0, boardTries_ = 0;
+    McaBoardConfig boardCfg_{};
     bool wasConnected_ = false;
     bool pdVerified_ = false;
 
@@ -466,8 +466,10 @@ class McaPump {
     }
 
 public:
-    void init(bool enabled) {
+    void init(bool enabled) { init(enabled, enabled); }
+    void init(bool enabled, bool boardCfg) {
         enabled_ = enabled;
+        boardCfg_.init(enabled || boardCfg);
         piano_cp_config_default(&cfg_);
         cfg_.mca = 1;
         cfg_.fast = 1;
@@ -492,11 +494,16 @@ public:
     }
 
     bool enabled() const { return enabled_; }
+    bool boardCfgEnabled() const { return boardCfg_.enabled; }
     bool active() const { return plan_.owns_volt || hw_.switching() || hw_.stopPending() || needHandback5v_ || needRestoreIcl100_; }
     bool ownsVolt() const { return plan_.owns_volt != 0 || needHandback5v_ || needRestoreIcl100_; }
     bool mayStart() const { return enabled_ && mayStartCached_; }
     bool mippsBusy() const { return enabled_ && (mippsActive_ || piano_mipps_cleanup_pending(&mipps_)); }
-    bool boardConfigured() const { return !enabled_ || boardDone_ == 7 || boardTries_ >= 5; }
+    bool boardConfigured() const { return boardCfg_.configured(); }
+    uint8_t boardDone() const { return boardCfg_.done; }
+    uint8_t boardTries() const { return boardCfg_.tries; }
+    void setBoardGeneration(uint32_t serviceGen) { boardCfg_.setGeneration(serviceGen); }
+    void cancelPendingOp() { opInFlight_ = false; opProp_ = 0; }
     bool takePdoRefresh() { bool r = needPdoRefresh_; needPdoRefresh_ = false; return r; }
     bool sleepReady() const { return !enabled_ || (plan_.sleep_ready && !hw_.switching() && !hw_.stopPending() && !needHandback5v_ && !needRestoreIcl100_ && !piano_mipps_cleanup_pending(&mipps_)); }
     bool switching() const { return hw_.switching() || hw_.chgEn(); }
@@ -527,28 +534,14 @@ public:
 
     bool nextMcaOp(uint64_t now, uint32_t &prop, uint32_t &val, bool &isWrite, uint8_t blob[16], uint8_t &blobLen) {
         blobLen = 0;
-        if (!enabled_ || opInFlight_) return false;
+        if ((!enabled_ && !boardCfg_.enabled) || opInFlight_) return false;
         // 0. Stock board configuration on every ADSP charger generation (0x201c=1, 0x201a=OTG_CFG, 0x201b=0x708).
-        if (boardGen_ && boardDone_ != 7 && boardTries_ < 5) {
-            if (!(boardDone_ & 1u)) {
-                prop = 0x201cu; val = 1u; isWrite = true;
-                opInFlight_ = true; opProp_ = prop;
-                return true;
-            }
-            if (!(boardDone_ & 2u)) {
-                static constexpr uint32_t kOtgCfg[4] = {0u, 1u, 0xffffffffu, 0xffffffffu};
-                prop = 0x201au; val = 0u; isWrite = true;
-                for (unsigned i = 0; i < 4; ++i) pbat_put32(blob + 4 * i, kOtgCfg[i]);
-                blobLen = 16;
-                opInFlight_ = true; opProp_ = prop;
-                return true;
-            }
-            if (!(boardDone_ & 4u)) {
-                prop = 0x201bu; val = 0x708u; isWrite = true;
-                opInFlight_ = true; opProp_ = prop;
-                return true;
-            }
+        if (boardCfg_.next(prop, val, isWrite, blob, blobLen)) {
+            opInFlight_ = true; opProp_ = prop;
+            return true;
         }
+        // When piano-power-cp=1 is off, never emit teardown, VBUS-read, MiPPS, or charge-pump ops.
+        if (!enabled_) return false;
         // 1. Safe teardown / handback ops have highest priority.
         if (needHandback5v_) {
             prop = handbackProp_; val = 5000u; isWrite = true;
@@ -567,8 +560,8 @@ public:
         }
         // 2. HyperOS 4 MiPPS 67 W authentication (runs while at 5 V before pump/HV).
         if (mippsActive_ && !mippsOpInFlight_ && now >= mippsWaitUntil_) {
-            const int attachOk = (wasConnected_ && attachSeq_ == mippsAttachSeq_ && boardGen_ == mippsServiceGen_) ? 1 : 0;
-            const int svcOk = (boardGen_ == mippsServiceGen_) ? 1 : 0;
+            const int attachOk = (wasConnected_ && attachSeq_ == mippsAttachSeq_ && boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
+            const int svcOk = (boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
             PianoMippsRequest req{};
             piano_mipps_next(&mipps_, now, attachOk, svcOk, &req);
             if (req.kind == PIANO_MIPPS_REQ_WRITE || req.kind == PIANO_MIPPS_REQ_READ) {
@@ -644,15 +637,8 @@ public:
             mippsWaitUntil_ = now;
             return;
         }
-        if (isWrite && (prop == 0x201cu || prop == 0x201au || prop == 0x201bu)) {
-            if (ok) {
-                if (prop == 0x201cu) boardDone_ |= 1u;
-                else if (prop == 0x201au) boardDone_ |= 2u;
-                else if (prop == 0x201bu) boardDone_ |= 4u;
-                if (boardDone_ == 7u) trace("board-cfg-ok(cp+otg+cid)");
-            } else {
-                ++boardTries_;
-            }
+        if (boardCfg_.complete(prop, isWrite, ok)) {
+            if (boardCfg_.done == McaBoardConfig::kAllDone) trace("board-cfg-ok(cp+otg+cid)");
             return;
         }
         if (!isWrite && prop == 0x20002u) {
@@ -714,11 +700,7 @@ public:
               unsigned userLimit, bool stop, bool awake, bool sleepPending, bool online, bool healthy) {
         if (!enabled_) return;
 
-        if (serviceGen && serviceGen != boardGen_) {
-            boardGen_ = serviceGen;
-            boardDone_ = 0;
-            boardTries_ = 0;
-        }
+        boardCfg_.setGeneration(serviceGen);
 
         const bool connected = c.connected && c.sink;
         if (connected && !wasConnected_) {
@@ -997,7 +979,7 @@ public:
         put("MiPpsKeys", mippsKeys_.count);
         put("MiPpsState", mipps_.state);
         put("MiPpsAdapterId", mipps_.adapter_id);
-        put("BoardDone", boardDone_);
+        put("BoardDone", boardCfg_.done);
         put("ApdoMaxMv", lastApdoMaxMv_);
         put("ApdoMa", lastApdoMa_);
         put("BudgetMa", drv_.source_budget_ma);

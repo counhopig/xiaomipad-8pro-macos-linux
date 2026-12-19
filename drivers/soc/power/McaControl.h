@@ -20,6 +20,64 @@ static constexpr uint32_t kPropCpState = 0x201cu;
 static constexpr uint32_t kPropVbus = 0x20002u;
 static constexpr uint32_t kPropPdVerified = 0x21011u;
 
+// Stock OS4 board configuration sent once per ADSP charger generation regardless of
+// whether the 2:1 charge pump (piano-power-cp=1) is enabled.
+struct McaBoardConfig {
+    static constexpr uint8_t kAllDone = 7u;
+    static constexpr uint8_t kMaxTries = 5u;
+
+    bool enabled = false;
+    uint32_t gen = 0;
+    uint8_t done = 0;
+    uint8_t tries = 0;
+
+    void init(bool on) {
+        enabled = on;
+        gen = 0;
+        done = 0;
+        tries = 0;
+    }
+    void setGeneration(uint32_t serviceGen) {
+        if (serviceGen && serviceGen != gen) {
+            gen = serviceGen;
+            done = 0;
+            tries = 0;
+        }
+    }
+    bool configured() const { return !enabled || done == kAllDone || tries >= kMaxTries; }
+    bool next(uint32_t &prop, uint32_t &val, bool &isWrite, uint8_t blob[16], uint8_t &blobLen) const {
+        blobLen = 0;
+        if (!enabled || !gen || done == kAllDone || tries >= kMaxTries) return false;
+        if (!(done & 1u)) {
+            prop = kPropCpState; val = 1u; isWrite = true;
+            return true;
+        }
+        if (!(done & 2u)) {
+            static constexpr uint32_t kOtgCfg[4] = {0u, 1u, 0xffffffffu, 0xffffffffu};
+            prop = kPropOtgCfg; val = 0u; isWrite = true;
+            for (unsigned i = 0; i < 4; ++i) pbat_put32(blob + 4 * i, kOtgCfg[i]);
+            blobLen = 16;
+            return true;
+        }
+        if (!(done & 4u)) {
+            prop = kPropCidCfg; val = 0x708u; isWrite = true;
+            return true;
+        }
+        return false;
+    }
+    bool complete(uint32_t prop, bool isWrite, bool ok) {
+        if (!isWrite || (prop != kPropCpState && prop != kPropOtgCfg && prop != kPropCidCfg)) return false;
+        if (ok) {
+            if (prop == kPropCpState) done |= 1u;
+            else if (prop == kPropOtgCfg) done |= 2u;
+            else if (prop == kPropCidCfg) done |= 4u;
+        } else if (tries < kMaxTries) {
+            ++tries;
+        }
+        return true;
+    }
+};
+
 // Protected by runtime.lock. The driver can revoke even a queued write.
 // A write past this point must be counted as possible until proven otherwise.
 struct McaTicket {
@@ -276,7 +334,8 @@ public:
     }
     bool offer(const McaDecision &d) {
         if (busy() || inhibit || !d.safe) return false;
-        if (d.askHv() && verified == 500 && !hvOwned) {
+        if (d.askHv() && verified >= 500 && verified <= 1500 && !hvOwned &&
+            (d.askHvKind != HvKind::Qc || verified == 500)) {
             if (d.askHvKind == HvKind::Pps && !ppsFailed && d.ppsWord) {
                 hvKind = HvKind::Pps;
                 ppsWord = d.ppsWord;

@@ -131,7 +131,13 @@ static bool serviceControl(uint64_t now, bool ready) {
         uint8_t pData[16] = {}; uint8_t pLen = 0;
         if (control.takePumpOpDone(pProp, pVal, pWr, pOk, pAt, pData, &pLen)) {
             const bool wasOwning = mcaPump.ownsVolt();
+            const bool wasBoardDone = mcaPump.boardConfigured();
             mcaPump.onMcaOpDone(pProp, pVal, pWr, pOk, pAt, pData, pLen);
+            if (!wasBoardDone && mcaPump.boardConfigured()) {
+                IOLog("PianoPower: board-cfg gen=%u done=0x%x tries=%u\n",
+                      session.pd, mcaPump.boardDone(), mcaPump.boardTries());
+                controlChanged = true;
+            }
             if (mcaPump.takePdoRefresh()) {
                 busInput.source.changed(session.contract);
                 busInput.cancel(session.contract);
@@ -208,13 +214,15 @@ static bool serviceControl(uint64_t now, bool ready) {
         session.contractRefresh = 0;
         controlChanged = true;
     }
-    if (mcaPump.enabled() && online && !control.busy()) {
+    if ((mcaPump.enabled() || mcaPump.boardCfgEnabled()) && online && !control.busy()) {
+        mcaPump.setBoardGeneration(session.pd);
         uint32_t opProp = 0, opVal = 0; bool opWrite = false;
         uint8_t opData[16] = {}; uint8_t opLen = 0;
         if (mcaPump.nextMcaOp(now, opProp, opVal, opWrite, opData, opLen)) {
             keepAwake(true);
             if ((!opWrite || awake || isFloorWrite(opProp, opVal)) &&
                 control.startPumpOp(opProp, opVal, opWrite, opLen ? opData : nullptr, opLen)) controlChanged = true;
+            else mcaPump.cancelPendingOp();
         }
     }
     const bool holdForPump = mcaPump.ownsVolt() || mcaPump.mayStart() || mcaPump.mippsBusy() || !mcaPump.boardConfigured();

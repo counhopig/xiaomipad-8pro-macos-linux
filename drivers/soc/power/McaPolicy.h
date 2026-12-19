@@ -202,8 +202,9 @@ class McaPolicy {
                                                 plan.why_off == PIANO_CHG_OFF_HOT ||
                                                 plan.why_off == PIANO_CHG_OFF_COLD ||
                                                 plan.why_off == PIANO_CHG_OFF_FIRMWARE);
-        if (!(x.valid & PIANO_CHG_IN_PD_UNMAPPED) || !c.unmapped || c.last_error != SM8750_CONTRACT_RDO ||
-            (!plan.charge && !bypassOff) || plan.writes || m.type < PIANO_CHG_T_PD || m.type > PIANO_CHG_T_PD_VERIFY ||
+        if (!(x.valid & PIANO_CHG_IN_PD_UNMAPPED) || !c.pd || !c.unmapped || c.last_error != SM8750_CONTRACT_RDO ||
+            (!plan.charge && !bypassOff) || plan.writes ||
+            (m.type != PIANO_CHG_T_TYPEC && (m.type < PIANO_CHG_T_PD || m.type > PIANO_CHG_T_PD_VERIFY)) ||
             m.verify || m.otg || !x.pdos) return 0;
         // OS4 0x21012 lists zero or more PPS ranges followed by fixed supplies.
         unsigned fixed5Ma = 0, fixed9 = 0, pps9 = 0;
@@ -460,7 +461,8 @@ public:
         if (!c.initialized || (c.enabled & 0xd8050000u) != 0xd8050000u || !port.subscribed ||
             port.enable || port.pending || port.in_flight) return {"notifications"};
         if (c.pd) {
-            if (!cap || cap < expected || m.type < 10 || m.type > 12 || m.verify || m.otg) return {"contract"};
+            const bool pdType = m.type == 9 || (m.type >= 10 && m.type <= 12);
+            if (!cap || cap < expected || !pdType || m.verify || m.otg) return {"contract"};
         } else {
             if (!cap || cap < expected || m.verify || m.otg) return {"contract"};
         }
@@ -506,7 +508,8 @@ public:
         // 1. 9 V PPS (0x21018, up to 2500 mA buck / 22.5 W)
         // 2. 9 V Fixed PD (0x21019, up to 1600 mA / 14.4 W)
         // 3. 9 V HVDCP / QC2 / QC3 (0x2011, up to 2000 mA / 18 W)
-        if (!hvOwned && expected == 500 && m.uv >= 4650000) {
+        if (!hvOwned && ((expected == 500 && m.uv >= 4650000) ||
+                         (c.pd && !bypassOwned && expected >= 500 && expected <= 1500 && m.uv >= 4400000))) {
             if (c.pd && has5v && pps9Ma >= 1000 && !ppsFailed) {
                 unsigned reqMa = pps9Ma < 3000u ? pps9Ma : 3000u;
                 reqMa = (reqMa / 50u) * 50u;

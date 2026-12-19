@@ -393,6 +393,18 @@ static void bypass() {
     hvd.wantBypass = true;
     hvd.bypassReason = "manual";
     assert(hvFirst.ctl.offer(hvd) && !strcmp(hvFirst.ctl.state(), "asking-pps"));
+    // At 1000 mA, PD PPS and Fixed PD HV asks are accepted (hub/cable sag recovery), while QC stays gated at 500 mA.
+    Supply hv1000;
+    hv1000.follow(1000);
+    McaDecision qcd{"qc-ask", 1500, 0, true, false};
+    qcd.askHvKind = HvKind::Qc;
+    assert(!hv1000.ctl.offer(qcd));
+    assert(hv1000.ctl.offer(hvd) && !strcmp(hv1000.ctl.state(), "asking-pps"));
+    Supply hvFixed1000;
+    hvFixed1000.follow(1000);
+    McaDecision fxd{"hv-ask", 1600, 0, true, false};
+    fxd.askHvKind = HvKind::FixedPd;
+    assert(hvFixed1000.ctl.offer(fxd) && !strcmp(hvFixed1000.ctl.state(), "asking-9v"));
     // Normal exit from bypass restores 0x2003=1 without dropping ICL.
     s.follow(500);
     assert(s.ctl.offer(d));
@@ -411,4 +423,86 @@ static void bypass() {
     assert(rej.reply(0, 1)); // rejected
     assert(rej.ctl.isBypassFailed() && !rej.ctl.isBypassOwned() && !rej.ctl.busy() && rej.ctl.expected() == 500);
 }
-int main() { standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); }
+static void boardConfig() {
+    // Stock OS4 board config (0x201c=1, 0x201a=OTG_CFG, 0x201b=0x708) runs per ADSP
+    // charger generation even with the 2:1 charge pump disabled (cpBootOn=false).
+    McaBoardConfig disabled;
+    disabled.init(false);
+    disabled.setGeneration(1);
+    uint32_t prop = 0, val = 0;
+    bool isWrite = false;
+    uint8_t blob[16]{};
+    uint8_t blobLen = 0;
+    assert(disabled.configured());
+    assert(!disabled.next(prop, val, isWrite, blob, blobLen));
+
+    McaBoardConfig cfg;
+    cfg.init(true);
+    assert(!cfg.configured());
+    assert(!cfg.next(prop, val, isWrite, blob, blobLen)); // wait until service generation is non-zero
+
+    auto runOp = [&](Supply &s, uint32_t expectProp, uint32_t expectVal, uint8_t expectLen, bool ok) {
+        assert(cfg.next(prop, val, isWrite, blob, blobLen));
+        assert(prop == expectProp && val == expectVal && isWrite && blobLen == expectLen);
+        if (expectLen == 16) {
+            assert(pbat_le32(blob) == 0u && pbat_le32(blob + 4) == 1u &&
+                   pbat_le32(blob + 8) == 0xffffffffu && pbat_le32(blob + 12) == 0xffffffffu);
+        }
+        assert(s.ctl.startPumpOp(prop, val, isWrite, blobLen ? blob : nullptr, blobLen));
+        assert(s.ctl.isPumpOp() && !s.ctl.dirty());
+        bool called = false;
+        s.ctl.send(s.in, s.now, [&](const uint8_t *p, unsigned n) {
+            called = true;
+            assert(n == 276 && pbat_le32(p) == PBM_OWNER && pbat_le32(p + 4) == PBM_TYPE_REQUEST);
+            assert(pbat_le32(p + 8) == 2u && pbat_le32(p + 12) == expectProp);
+            assert(pbat_le32(p + 16) == ++s.id);
+            if (expectLen == 16) {
+                assert(pbat_le32(p + 20) == 0u && pbat_le32(p + 24) == 1u &&
+                       pbat_le32(p + 28) == 0xffffffffu && pbat_le32(p + 32) == 0xffffffffu);
+                for (unsigned i = 36; i < n; ++i) assert(!p[i]);
+            } else {
+                assert(pbat_le32(p + 20) == expectVal);
+                for (unsigned i = 24; i < n; ++i) assert(!p[i]);
+            }
+            memcpy(s.packet, p, n);
+            return 0;
+        });
+        assert(called && s.reply(0, ok ? 0 : 1));
+        uint32_t dProp = 0, dVal = 0; bool dWr = false, dOk = false; uint64_t dAt = 0;
+        assert(s.ctl.takePumpOpDone(dProp, dVal, dWr, dOk, dAt));
+        assert(dProp == expectProp && dWr && dOk == ok && !s.ctl.busy() && !s.ctl.blocked());
+        assert(cfg.complete(dProp, dWr, dOk));
+    };
+
+    Supply s;
+    cfg.setGeneration(1);
+    assert(!cfg.configured());
+    runOp(s, kPropCpState, 1u, 0, true);
+    assert(cfg.done == 1u && !cfg.configured());
+    runOp(s, kPropOtgCfg, 0u, 16, true);
+    assert(cfg.done == 3u && !cfg.configured());
+    runOp(s, kPropCidCfg, 0x708u, 0, true);
+    assert(cfg.done == 7u && cfg.tries == 0u && cfg.configured());
+    assert(!cfg.next(prop, val, isWrite, blob, blobLen)); // no charge-pump or extra writes
+
+    // Same generation stays complete; a new ADSP charger generation re-sends all three.
+    cfg.setGeneration(1);
+    assert(cfg.done == 7u && cfg.configured());
+    cfg.setGeneration(2);
+    assert(cfg.done == 0u && cfg.tries == 0u && !cfg.configured());
+    runOp(s, kPropCpState, 1u, 0, true);
+    runOp(s, kPropOtgCfg, 0u, 16, true);
+    runOp(s, kPropCidCfg, 0x708u, 0, true);
+    assert(cfg.done == 7u && cfg.configured());
+
+    // Repeated firmware refusals cap at kMaxTries without wedging or inhibiting policy.
+    cfg.setGeneration(3);
+    for (unsigned i = 0; i < McaBoardConfig::kMaxTries; ++i) {
+        assert(!cfg.configured());
+        runOp(s, kPropCpState, 1u, 0, false);
+    }
+    assert(cfg.tries == McaBoardConfig::kMaxTries && cfg.configured());
+    assert(!cfg.next(prop, val, isWrite, blob, blobLen));
+    assert(!s.ctl.blocked() && !s.ctl.dirty());
+}
+int main() { standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); boardConfig(); }
