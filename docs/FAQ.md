@@ -90,7 +90,7 @@
 | 自动登录 `admin`，管理员 | 开 | 同上 |
 | 账户的 SecureToken | 不启用 | 平板没有 Apple 的安全芯片，启用后改不了密码 |
 | 锁屏延时 | 多了一项系统配置 | 没有安全芯片时系统会一熄屏就锁屏；有了这一项，锁屏按原生的延时 |
-| 后台服务 watchdogd、PerfPowerServices、AppSSODaemon、msrpc.* | 关闭 | 这台平板上没有它们要用的硬件或服务，开着只会反复报错 |
+| 后台服务：watchdogd、mobileactivationd、prngseedd、xprotectd、endpointsecurityd，以及下载 Apple 智能模型的 modelcatalogd 和 ModelCatalogAgent | 关闭 | 前五个在这台平板上跑起来有害：反复重启、让调用它们的程序一直等待，或者退出时让内核出错。macOS 把所有不是虚拟机的 Mac 都算作支持 Apple 智能，会给这里没有的神经网络引擎下载几 GB 的模型，所以不下载模型，Apple 智能的功能显示为模型不可用；Spotlight 和 Siri（`com.apple.campo`）以及 SMB、SSO、PerfPowerServices 照常可用。触控 ID、NFC、蜂窝等服务照常运行，自己发现没有硬件，和没有这些硬件的 Mac 一样。清单和每项的原因见 `image/disabled-jobs`。升级时也会在开机时关闭；新版本不再关闭的服务，升级后开机时重新打开 |
 
 壁纸、屏幕保护程序、唤醒时要不要密码和 Spotlight 都和原生一样。安全方面的不同见[安全说明](../SECURITY.md)。
 

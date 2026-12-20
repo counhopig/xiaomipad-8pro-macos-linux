@@ -33,7 +33,6 @@ droidvm/0031-k27-TrustCacheInterface_t-gains-queryWithLength-macO.patch
 droidvm/0032-k27-the-owner-boot-manifest-replaces-the-all-zero-bo.patch
 droidvm/0033-k27-mpo_vnode_check_lookup_preflight-gains-macOS-27-.patch
 droidvm/0034-iokit-log-print-each-distinct-external-method-call-c.patch
-droidvm/0035-k27-deny-exec-exec-of-the-listed-paths-fails-with-EP.patch
 droidvm/0036-k27-diagnostics-sample-name-takes-a-comma-list-the-f.patch
 droidvm/0037-k27-k27_amfi_page_shift-31-what-macOS-27-s-AMFI-read.patch
 droidvm/0038-k27-real-firmlinks-for-the-root-s-writable-entries-a.patch

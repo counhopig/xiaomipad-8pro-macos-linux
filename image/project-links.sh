@@ -1,10 +1,15 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Shared Data directories (/usr/local/bin, /Applications, ...) hold only links to the project image, which a new boot bundle
-# replaces as a whole; keep them to the image's list (OLD<tab>NEW, paths without the leading slash).
+# replaces as a whole; keep them to the image's list (OLD<tab>NEW, paths without the leading slash). On the running system, the
+# jobs that do harm on this tablet (the image's disabled-jobs) stay disabled in launchd's overrides, which only a new install
+# seeds: a job that is loaded but cannot start keeps its clients waiting on its services instead of failing their lookups. The
+# list as last applied is kept on the Data volume, so that a job a later image no longer lists is enabled again.
 set -u
 list=${1:-/opt/piano/share/relocated}
 root=${2:-}
+jobs=/opt/piano/share/disabled-jobs
+applied=/private/var/db/piano-disabled-jobs
 tab=$(printf '\t')
 while IFS="$tab" read -r old new; do
     [ -n "$old" ] && [ -n "$new" ] || continue
@@ -26,3 +31,58 @@ if [ -z "$root" ] && [ -f /private/etc/rc.server ] && ! /usr/bin/grep -q '/opt/p
         /bin/chmod 0755 /private/etc/rc.server &&
         printf 'project-links: migrated /private/etc/rc.server\n'
 fi
+[ -z "$root" ] || exit 0
+# The list's labels without its comments; gui/ ones apply to every account's session.
+listed=" $(/usr/bin/sed -e 's/#.*//' "$jobs" | /usr/bin/tr -s '[:space:]' ' ') "
+uids=
+for home in /Users/*; do
+    uid=$(/usr/bin/stat -f %u "$home" 2>/dev/null) && [ "$uid" -ge 501 ] && uids="$uids $uid"
+done
+targets() {
+    case $1 in
+    gui/*) for uid in $uids; do printf 'gui/%s/%s\n' "$uid" "${1#gui/}"; done ;;
+    *) printf 'system/%s\n' "$1" ;;
+    esac
+}
+# An account's session reads its overrides from disabled.<uid>.plist when launchd creates the session, and launchctl can only
+# change the overrides of a session that exists. So a gui/ entry is written into that file (as a new install's seed writes
+# it), and given to launchd as well when the session is already up.
+db=/private/var/db/com.apple.xpc.launchd
+override() {
+    target=$1 state=$2 domain=${1%/*} label=${1##*/}
+    case $(/bin/launchctl print-disabled "$domain" 2>/dev/null) in
+    *"\"$label\" => $state"*) return 1 ;;
+    esac
+    case $domain in
+    gui/*)
+        file=$db/disabled.${domain#gui/}.plist
+        value=true; [ "$state" = disabled ] || value=false
+        case $(/usr/libexec/PlistBuddy -c "Print :$label" "$file" 2>/dev/null) in
+        "$value") /bin/launchctl print "$domain" >/dev/null 2>&1 || return 1 ;;
+        true | false) /usr/libexec/PlistBuddy -c "Set :$label $value" "$file" ;;
+        *) /usr/libexec/PlistBuddy -c "Add :$label bool $value" "$file" >/dev/null ;;
+        esac
+        /bin/launchctl print "$domain" >/dev/null 2>&1 || return 0
+        ;;
+    esac
+    /bin/launchctl "${state%d}" "$target"
+}
+# Only jobs that this list disabled: launchd's overrides also hold the user's choices (Remote Login, Screen Sharing, ...).
+[ -f "$applied" ] && for job in $(/bin/cat "$applied"); do
+    case $listed in *" $job "*) continue ;; esac
+    for target in $(targets "$job"); do
+        override "$target" enabled && printf 'project-links: enabled %s\n' "$target"
+    done
+done
+for job in $listed; do
+    for target in $(targets "$job"); do
+        override "$target" disabled && printf 'project-links: disabled %s\n' "$target"
+        # A running one goes at the next boot: stopping watchdogd panics the kernel.
+        state=$(/bin/launchctl print "$target" 2>/dev/null) || continue
+        case $state in
+        *"state = running"*) ;;
+        *) /bin/launchctl bootout "$target" && printf 'project-links: removed %s\n' "$target" ;;
+        esac
+    done
+done
+echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"

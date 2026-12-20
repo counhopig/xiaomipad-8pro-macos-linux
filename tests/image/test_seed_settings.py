@@ -32,9 +32,15 @@ def seeded(originals=None, **settings):
 
 class NativeDefaults(unittest.TestCase):
     def test_desktop_keeps_default_media_routing(self):
-        overrides = plistlib.loads(seed.launchd_overrides({'auto_login': True}, None))
+        overrides = plistlib.loads(seed.launchd_overrides(None))
         self.assertNotIn('com.apple.audiomxd', overrides)
-        self.assertIs(overrides['com.apple.watchdogd'], True)
+        for job in ('com.apple.watchdogd', 'com.apple.mobileactivationd', 'com.apple.prngseedd',
+                    'com.apple.security.xprotectd', 'com.apple.endpointsecurity.endpointsecurityd',
+                    'com.apple.modelcatalogd'):
+            self.assertIs(overrides[job], True)
+        for kept in ('com.apple.PerfPowerServices', 'com.apple.AppSSODaemon',
+                     'com.apple.msrpc.wkssvc', 'com.apple.msrpc.mdssvc'):
+            self.assertNotIn(kept, overrides)
 
     def test_a_carried_over_disabled_list_keeps_its_entries(self):
         # The seed adds its own disables to a recipe's disabled.plist and changes nothing else in it.
@@ -42,17 +48,26 @@ class NativeDefaults(unittest.TestCase):
             previous = plistlib.dumps({'com.apple.audiomxd': True, 'com.apple.apsd': True,
                                        'com.apple.security.cryptexd': cryptex_val,
                                        'com.apple.filesystems.fskitd': True, 'other.job': True})
-            for auto in (False, True):
-                with self.subTest(auto_login=auto, cryptexd=cryptex_val):
-                    updated = seed.launchd_overrides({'auto_login': auto}, previous)
-                    overrides = plistlib.loads(updated)
-                    self.assertIs(overrides['com.apple.audiomxd'], True)
-                    self.assertIs(overrides['com.apple.apsd'], True)
-                    self.assertIs(overrides['com.apple.security.cryptexd'], cryptex_val)
-                    self.assertIs(overrides['com.apple.filesystems.fskitd'], True)
-                    self.assertIs(overrides['other.job'], True)
-                    self.assertEqual(updated == previous, not auto)
-                    self.assertEqual(seed.launchd_overrides({'auto_login': auto}, updated), updated)
+            with self.subTest(cryptexd=cryptex_val):
+                updated = seed.launchd_overrides(previous)
+                overrides = plistlib.loads(updated)
+                self.assertIs(overrides['com.apple.audiomxd'], True)
+                self.assertIs(overrides['com.apple.apsd'], True)
+                self.assertIs(overrides['com.apple.security.cryptexd'], cryptex_val)
+                self.assertIs(overrides['com.apple.filesystems.fskitd'], True)
+                self.assertIs(overrides['other.job'], True)
+                self.assertEqual(seed.launchd_overrides(updated), updated)
+
+    def test_account_agents_are_disabled_in_its_overrides(self):
+        self.assertIn('com.apple.ModelCatalogAgent', seed.USER_DISABLED)
+        # Spotlight's interface is Siri AI (com.apple.campo) on this macOS: the account's session must load it.
+        self.assertNotIn('com.apple.campo', seed.USER_DISABLED)
+        self.assertNotIn('com.apple.biometrickitd', seed.DESKTOP_DISABLED)
+        self.assertFalse([job for job in seed.DESKTOP_DISABLED + seed.USER_DISABLED if '/' in job or '#' in job])
+        overrides, *owner = seeded()[f'{seed.DISABLED_DIR}/disabled.501.plist']
+        self.assertEqual(owner, [0o644, 0, 0])
+        self.assertEqual(overrides, dict.fromkeys(seed.USER_DISABLED, True))
+        self.assertFalse(set(seed.USER_DISABLED) & set(plistlib.loads(seed.launchd_overrides(None))))
 
     def test_wallpaper_screen_saver_and_lock_delay_stay_macos_defaults(self):
         for auto in (True, False):

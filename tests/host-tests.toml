@@ -968,6 +968,11 @@ paths = ["tests/image/test_root_inputs.py", "image/", "tools/build-support/deskt
 run = "python3 tests/image/test_root_inputs.py"
 
 [[test]]
+name = "image-project-links"
+paths = ["tests/image/test_project_links.py", "image/project-links.sh", "image/disabled-jobs"]
+run = "python3 tests/image/test_project_links.py"
+
+[[test]]
 name = "image-seed-settings"
 paths = ["tests/image/test_seed_settings.py", "image/"]
 run = "python3 tests/image/test_seed_settings.py"

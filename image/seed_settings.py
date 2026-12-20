@@ -10,7 +10,8 @@ import tomllib
 import uuid
 
 LOGIN = 'Library/Preferences/com.apple.loginwindow.plist'
-DISABLED = 'private/var/db/com.apple.xpc.launchd/disabled.plist'
+DISABLED_DIR = 'private/var/db/com.apple.xpc.launchd'
+DISABLED = DISABLED_DIR + '/disabled.plist'
 USERS = 'private/var/db/dslocal/nodes/Default/users'
 STAFF = 'private/var/db/dslocal/nodes/Default/groups/staff.plist'
 ADMIN = 'private/var/db/dslocal/nodes/Default/groups/admin.plist'
@@ -27,13 +28,11 @@ SKIP_PANES = (
     'TouchIDPrompt UnlockWithWatch Wallpaper Welcome'
 ).split()
 
-# System-domain jobs with no hardware or network behind them on this tablet; Spotlight and cryptexd stay on.
-DESKTOP_DISABLED = (
-    'com.apple.watchdogd', 'com.apple.PerfPowerServices', 'com.apple.PerfPowerServicesExtended',
-    'com.apple.AppSSODaemon',
-    'com.apple.msrpc.wkssvc', 'com.apple.msrpc.netlogon', 'com.apple.msrpc.srvsvc',
-    'com.apple.msrpc.echosvc', 'com.apple.msrpc.lsarpc', 'com.apple.msrpc.mdssvc',
-)
+# Jobs that do harm when they run on this tablet (the image applies the same list at every boot): system-domain labels,
+# and labels after gui/ for each account's session.
+JOBS = [line.split('#', 1)[0].strip() for line in Path(__file__).with_name('disabled-jobs').read_text().splitlines()]
+DESKTOP_DISABLED = tuple(job for job in JOBS if job and not job.startswith('gui/'))
+USER_DISABLED = tuple(job.removeprefix('gui/') for job in JOBS if job.startswith('gui/'))
 
 
 # With Setup Assistant skipped, the recipe's language goes where the assistant writes it: AppleLanguages and
@@ -84,11 +83,10 @@ def input_sources(language):
             'AppleCurrentKeyboardLayoutInputSourceID': 'com.apple.keylayout.ABC'}
 
 
-def launchd_overrides(settings, previous):
+def launchd_overrides(previous, jobs=DESKTOP_DISABLED):
     original = plistlib.loads(previous) if previous is not None else {}
     disabled = original.copy()
-    if settings.get('auto_login'):
-        disabled.update(dict.fromkeys(DESKTOP_DISABLED, True))
+    disabled.update(dict.fromkeys(jobs, True))
     if disabled == original:
         return previous
     return plistlib.dumps(disabled, fmt=plistlib.FMT_BINARY)
@@ -102,7 +100,7 @@ def files(settings, originals):
         return path, plistlib.dumps(values, fmt=plistlib.FMT_BINARY), mode, uid, gid
 
     previous = originals.get(DISABLED)
-    disabled = launchd_overrides(settings, previous)
+    disabled = launchd_overrides(previous)
     if disabled != previous:
         yield DISABLED, disabled, 0o644, 0, 0
     if skips_setup(settings):
@@ -194,5 +192,7 @@ def files(settings, originals):
         login['accessibilitySettings'] = keyboard
         yield updated(home + '/Library/Preferences/com.apple.universalaccess.plist',
                       {**keyboard, 'virtualKeyboardEnabledByAccessibility': True}, uid=uid, gid=20)
+    if USER_DISABLED:
+        yield f'{DISABLED_DIR}/disabled.{uid}.plist', launchd_overrides(None, USER_DISABLED), 0o644, 0, 0
     if login:
         yield updated(LOGIN, login)

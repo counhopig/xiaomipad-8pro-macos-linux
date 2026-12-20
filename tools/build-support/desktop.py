@@ -189,6 +189,7 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     add(PROJECT / 'userland/firmware-loader/org.unixnu.adreno-firmware.plist',
         'Library/LaunchDaemons/org.unixnu.adreno-firmware.plist')
     add(PROJECT / 'image/project-links.sh', 'opt/piano/libexec/piano-project-links', mode=0o755)
+    add(PROJECT / 'image/disabled-jobs', 'opt/piano/share/disabled-jobs')
     add(PROJECT / 'image/org.piano.project-links.plist', 'System/Library/LaunchDaemons/org.piano.project-links.plist')
     add(PROJECT / 'image/piano-persist.sh', 'opt/piano/libexec/piano-persist', mode=0o755)
     add(PROJECT / 'image/org.piano.persist.plist', 'System/Library/LaunchDaemons/org.piano.persist.plist')
@@ -358,7 +359,7 @@ def _recipe_volume_digests(profile_path):
             board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())
             h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
-            for script in ('image/seed_settings.py', 'image/data-template.sh', 'image/build_volumes.py'):
+            for script in ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh', 'image/build_volumes.py'):
                 h.update((PROJECT / script).read_bytes())
         for item in sorted((f for f in cfg.get('file', []) if f['volume'] == vol), key=lambda x: x['path']):
             h.update(item['path'].encode() + b'\0' + str(item.get('mode', 0o644)).encode() + b'\0')
