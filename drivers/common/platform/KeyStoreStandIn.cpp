@@ -51,7 +51,7 @@ constexpr int64_t kMaxGracePeriod = 0x7fffffff;  // MobileKeyBag reads this valu
 constexpr uint64_t kSystemHandle = 0, kLockedState = 1, kUnlockedSinceBoot = 4;
 constexpr uint32_t kStateFlags = 4, kUnlockedState = 0, kMinUserUid = 500;
 constexpr int64_t kLockingState = 2;  // MobileKeyBag's "locking": a lock requested, its grace period running
-constexpr int32_t kStagingHandle = 1, kSessionHandle = -2, kDeviceHandle = -3;
+constexpr int32_t kStagingHandle = 1, kSessionHandle = -2, kDeviceHandle = -3, kAnyCallerDeviceHandle = -6;
 constexpr IOReturn kAksError = static_cast<IOReturn>(0xe00002bc);
 constexpr IOReturn kAksNotFound = static_cast<IOReturn>(0xe00002f0);  // kIOReturnNotFound -> MobileKeyBag -8
 
@@ -1353,11 +1353,12 @@ class AppleKeyStoreUserClient final : public IOUserClient {
     bool hasCap(uint32_t cap) const { return (fCaps & cap) != 0; }
 
     // -3 is the caller's session user's bag (evaluate_session_keybag_handle); a task outside a session gets
-    // the system bag.
+    // the system bag. -6 is the device bag for any caller, as AppleSEPKeyStore's ImplicitHandleTranslate allows for
+    // selectors 7, 17 and 35 only: MKBGetDeviceLockState(DeviceHandle 6) from daemons without a session.
     bool readsDeviceLock(uint64_t raw) const
     {
         int32_t h = 0;
-        return fUid >= kMinUserUid && normHandle(raw, h) && h == kDeviceHandle;
+        return normHandle(raw, h) && ((h == kDeviceHandle && fUid >= kMinUserUid) || h == kAnyCallerDeviceHandle);
     }
 
     // MKBLockDevice and MKBUnlockDevice name the session keybag (-3), or a user's (-uid) when given a user ID.

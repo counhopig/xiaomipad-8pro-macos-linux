@@ -335,11 +335,11 @@ int main()
     IOUserClient *lw = openAs(service, loginwindow, 501);
     IOUserClient *widgets = openAs(service, chronod, 501);
     IOUserClient *btState = openAs(service, bluetoothd, 0);
-    assert(lockState(widgets, -3) == kNeverUnlocked);
+    assert(lockState(widgets, -3) == kNeverUnlocked && lockState(btState, -6) == kNeverUnlocked);
     assert(lockState(widgets, 0) == kUnlocked && lockState(btState, -3) == kUnlocked);
     assert(takeMessages(service).empty());
     assert(unlockDevice(lw, -3, "secret") == kIOReturnSuccess);
-    assert(lockState(widgets, -3) == kUnlocked);
+    assert(lockState(widgets, -3) == kUnlocked && lockState(btState, -6) == kUnlocked);
     assert((takeMessages(service) == Messages{kChanged, kFirstUnlock}));
     assert(service->start(nullptr) && service->publications == 1);
 
@@ -486,7 +486,7 @@ int main()
 
         setGp({0x00});
         assert(lockDevice(lw, -3, false) == kIOReturnSuccess);
-        assert(lockState(widgets, -3) == kLocked);
+        assert(lockState(widgets, -3) == kLocked && lockState(btState, -6) == kLocked && lockState(widgets, -6) == kLocked);
         assert(lockState(widgets, 0) == kUnlocked && lockState(btState, -3) == kUnlocked);
         assert(unlockDevice(lw, -3, nullptr) == kIOReturnNotPermitted);
         assert(unlockDevice(lw, -3, "") == kIOReturnNotPermitted);

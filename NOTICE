@@ -138,6 +138,10 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
   the same revision.
   The DEVELOPMENT sanitizer/debug-tracking strip and 4 KiB macOS free-page
   reserve scaling follow UniXNU/UniXNU 4e9ef649 and 4a4dbb03 (APSL-2.0).
+  local/sched-keep-the-compositor-s-thread-groups-critical-and-fix-c adapts
+  patches/xnu-x1e/0024 of sqlsec/Snapdragon-Hackintosh
+  7ad4c767de76f00c24f1a2bb7c5a42847626f017 (APSL-2.0, as changes to XNU);
+  it carries an Origin: line naming its source.
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
