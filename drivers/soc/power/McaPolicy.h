@@ -78,10 +78,11 @@ struct McaProtection {
         return !result && at && now >= at && now-at <= 3000 && mc >= 0 && mc < 50000;
     }
 };
-enum class HvKind : uint8_t { None, FixedPd, Pps, Qc };
+enum class HvKind : uint8_t { None, FixedPd, FixedPd12, Pps, Qc };
 inline const char *hvKindName(HvKind k) {
     switch (k) {
         case HvKind::Pps: return "pps";
+        case HvKind::FixedPd12: return "fixed12";
         case HvKind::FixedPd: return "fixed";
         case HvKind::Qc: return "qc";
         default: return "5v";
@@ -96,6 +97,7 @@ struct McaDecision {
     unsigned ceiling = 0, next = 0;
     bool safe = false, fault = false;
     unsigned fixed9Object = 0, fixed9Ma = 0;
+    unsigned fixed12Object = 0, fixed12Ma = 0;
     unsigned demandMinMa = 0; // Only on a demand hold, with the corresponding bus sample.
     HvKind askHvKind = HvKind::None;
     uint32_t ppsWord = 0;
@@ -103,8 +105,15 @@ struct McaDecision {
     bool hvActive = false;
     unsigned fcc = 0;
     bool wantBypass = false;
+    // An accepted buck write can wait behind a scalar read. A new decision gets no old vote.
+    bool buckOffered = false;
     const char *bypassReason = nullptr;
     bool askHv() const { return askHvKind != HvKind::None; }
+    bool mustWithdraw(bool transition, bool interrupted) const {
+        if (interrupted || fault) return true;
+        if (safe) return false;
+        return !transition || (reason && (!__builtin_strcmp(reason, "temperature") || !__builtin_strcmp(reason, "stop")));
+    }
     // With AICL disabled a weak source can recover as soon as the vote is
     // removed. Never enter a cycle of raising, sagging and retrying.
     static McaDecision inhibit(const char *reason) { return {reason,0,0,false,true}; }
@@ -182,21 +191,27 @@ class McaPolicy {
     }
 
     static bool busInRange(const McaReadings &m, unsigned expected, unsigned cap, bool hvActive, bool hvSettling,
-                           bool allowZeroCurrent = false) {
-        // vSafe5V (4.50..5.50 V) or 9 V fixed PD (7.80..10.20 V), or transition window while settling 9 V.
+                           bool allowZeroCurrent = false, unsigned targetMv = 9000) {
+        // vSafe5V (4.50..5.50 V), 9 V (7.80..10.20 V), or 12 V fixed PD (10.80..13.20 V), or settle window.
         const unsigned maxMa = expected == 100 ? 500 : expected + 350;
         const unsigned capMa = cap ? cap + 350 : 0;
-        const bool vOk = hvSettling ? (m.uv >= 4500000 && m.uv <= 10200000) :
-                         hvActive   ? (m.uv >= 7800000 && m.uv <= 10200000) :
+        const bool is12 = targetMv == 12000;
+        const bool vOk = hvSettling ? (m.uv >= 4500000 && m.uv <= (is12 ? 13200000u : 10200000u)) :
+                         hvActive   ? (is12 ? (m.uv >= 10800000 && m.uv <= 13200000) : (m.uv >= 7800000 && m.uv <= 10200000)) :
                                       (m.uv >= 4500000 && m.uv <= 5500000);
         return vOk && (allowZeroCurrent || m.ua) && m.ua <= maxMa*1000 && (!capMa || m.ua <= capMa*1000);
     }
 
+    static unsigned fixedOfferMa(HvKind kind, unsigned fixed9, unsigned fixed12) {
+        if (kind == HvKind::FixedPd12) return fixed12 < 1500u ? fixed12 : 1500u;
+        return fixed9 < 1600u ? fixed9 : 1600u;
+    }
+
     // On OS4 the producer of McaSource::kPdos appends filtered PPS ranges first,
-    // then fixed supplies. Extract safe 5 V fixed, 9 V fixed, and 9 V PPS ratings.
+    // then fixed supplies. Extract safe 5 V fixed, 9 V fixed, 12 V fixed, and 9 V PPS ratings.
     unsigned groupedOffer(const Sm8750ChargeContract &c, const McaReadings &m, unsigned expected,
                           bool hvActive, bool hvSettling, HvKind activeKind,
-                          unsigned &fixed9Ma, unsigned &pps9Ma, bool &has5v,
+                          unsigned &fixed9Ma, unsigned &fixed12Ma, unsigned &pps9Ma, bool &has5v,
                           bool allowZeroCurrent = false) const {
         const bool bypassOff = !plan.charge && (plan.why_off == PIANO_CHG_OFF_LIMIT ||
                                                 plan.why_off == PIANO_CHG_OFF_HOT ||
@@ -207,7 +222,7 @@ class McaPolicy {
             (m.type != PIANO_CHG_T_TYPEC && (m.type < PIANO_CHG_T_PD || m.type > PIANO_CHG_T_PD_VERIFY)) ||
             m.verify || m.otg || !x.pdos) return 0;
         // OS4 0x21012 lists zero or more PPS ranges followed by fixed supplies.
-        unsigned fixed5Ma = 0, fixed9 = 0, pps9 = 0;
+        unsigned fixed5Ma = 0, fixed9 = 0, fixed12 = 0, pps9 = 0;
         for (unsigned i = 0; i < x.pdos; ++i) {
             const auto &p = x.pdo[i];
             if (!p[0] || p[0] < 3300 || p[1] < p[0] || p[1] > 21000 || !p[2] || p[2] > 6350) continue;
@@ -215,6 +230,7 @@ class McaPolicy {
                 if (p[0]%50 || p[2] < 100 || p[2] > 5000 || p[2]%10) continue;
                 if (p[0] == 5000 && !fixed5Ma) fixed5Ma = p[2];
                 if (p[0] == 9000 && !fixed9) fixed9 = p[2];
+                if (p[0] == 12000 && !fixed12) fixed12 = p[2];
             } else if (p[0] <= 9000 && p[1] >= 9000 && p[2] >= 1000) {
                 unsigned ma = p[2] > 6000u ? 6000u : p[2];
                 if (ma > pps9) pps9 = ma;
@@ -223,35 +239,37 @@ class McaPolicy {
         if (!fixed5Ma) return 0;
         has5v = true;
         fixed9Ma = fixed9;
+        fixed12Ma = fixed12;
         pps9Ma = pps9;
         if (hvActive) {
             if (activeKind == HvKind::Pps) {
                 if (!pps9) return 0;
                 unsigned ma = pps9 < 2500u ? pps9 : 2500u;
-                return busInRange(m, expected, ma, true, false, allowZeroCurrent) ? ma : 0;
+                return busInRange(m, expected, ma, true, false, allowZeroCurrent, 9000) ? ma : 0;
             }
-            if (!fixed9) return 0;
-            unsigned ma = fixed9 < 1600u ? fixed9 : 1600u;
-            return busInRange(m, expected, ma, true, false, allowZeroCurrent) ? ma : 0;
+            const unsigned ma = fixedOfferMa(activeKind, fixed9, fixed12);
+            const unsigned mv = activeKind == HvKind::FixedPd12 ? 12000u : 9000u;
+            return ma && busInRange(m, expected, ma, true, false, allowZeroCurrent, mv) ? ma : 0;
         }
+        const unsigned settleMv = activeKind == HvKind::FixedPd12 ? 12000u : 9000u;
         unsigned ma = fixed5Ma < 3000u ? fixed5Ma : 3000u;
-        return busInRange(m, expected, ma, false, hvSettling, allowZeroCurrent) ? ma : 0;
+        return busInRange(m, expected, ma, false, hvSettling, allowZeroCurrent, settleMv) ? ma : 0;
     }
 
-    // ChargePolicy.c: 5 V fixed, 9 V fixed PD (OS4 0x21019 caps at 1600 mA), and 9 V PPS buck (2500 mA).
+    // ChargePolicy.c: 5 V fixed, 9 V fixed PD (1600 mA), 12 V fixed PD (1500 mA / 18 W Buck-only), and 9 V PPS buck (2500 mA).
     unsigned ceiling(const Sm8750ChargeContract &c, HvKind activeKind,
-                     unsigned &object, unsigned &rating, unsigned &pps9Ma,
-                     bool &has5v, unsigned &contractMv) {
+                     unsigned &object, unsigned &rating, unsigned &object12, unsigned &rating12,
+                     unsigned &pps9Ma, bool &has5v, unsigned &contractMv) {
         Sm8750ContractDecoded d{};
         if ((c.rdo & (3u<<26)) || !sm8750_contract_decode(c.source_pdo,c.pdos,c.rdo,&d) ||
-            (d.mv != 5000 && d.mv != 9000) || d.mv != c.mv || d.ma != c.ma || d.source_ma != c.source_ma) return 0;
+            (d.mv != 5000 && d.mv != 9000 && d.mv != 12000) || d.mv != c.mv || d.ma != c.ma || d.source_ma != c.source_ma) return 0;
         contractMv = d.mv;
         x.contract_generation = x.contract_link_generation = c.generation;
         x.contract_mv = d.mv; x.contract_ma = d.ma;
         x.contract_protocol = d.protocol; x.contract_object = d.object;
         x.pdos = c.pdos;
         const bool isPps9 = d.mv == 9000 && (activeKind == HvKind::Pps || d.protocol == SM8750_CONTRACT_PPS);
-        const unsigned maxCap = d.mv == 9000 ? (isPps9 ? 2500u : 1600u) : 3000u;
+        const unsigned maxCap = d.mv == 12000 ? 1500u : d.mv == 9000 ? (isPps9 ? 2500u : 1600u) : 3000u;
         unsigned ma = d.ma < maxCap ? d.ma : maxCap;
         for (unsigned i = 0; i < c.pdos; ++i) {
             uint32_t p = c.source_pdo[i];
@@ -262,6 +280,7 @@ class McaPolicy {
                 available = (p&1023u)*10;
                 if (lo == 5000 && available >= 500) has5v = true;
                 if (lo == 9000 && !object) { object = i+1; rating = available; }
+                if (lo == 12000 && !object12) { object12 = i+1; rating12 = available; }
             } else if (p >> 28 == 12) {
                 lo = ((p>>8)&255u)*100;
                 hi = ((p>>17)&255u)*100;
@@ -273,6 +292,7 @@ class McaPolicy {
             }
             if (d.mv == 5000 && lo <= 5000 && hi >= 5000 && available < ma) ma = available;
             if (d.mv == 9000 && !isPps9 && lo == 9000 && hi == 9000 && available < ma) ma = available;
+            if (d.mv == 12000 && lo == 12000 && hi == 12000 && available < ma) ma = available;
         }
         pps9Ma = x.pps9_ma;
         if (isPps9 && pps9Ma && pps9Ma < ma) ma = pps9Ma;
@@ -294,6 +314,12 @@ public:
     void resetLink() { primed = live = false; clearReport(); } // Keep the independent high-pack latch.
     bool hasReport() const { return report != Report::None; }
     void clearReport() { report = Report::None; }
+    // A status commit advances seq even when its timestamp and generation match.
+    bool reviewCurrent(const Sm8750ChargeContract &c, uint32_t generation, uint64_t at, uint64_t now) const {
+        return c.seq == reportSeq && c.generation == generation && c.updated_ms == at &&
+               !c.quarantined && !c.connector_event && sm8750_contract_status_fresh(&c, now) &&
+               (!c.pd || c.valid || c.unmapped);
+    }
     bool retire(const Sm8750ChargeContract &c, uint64_t now, bool current) {
         if (!hasReport()) return false;
         const bool source = report == Report::UnmappedControls ?
@@ -315,10 +341,16 @@ public:
             if (p.ok && unsigned(p.socPct) >= target) held = true;
     }
     static bool validExpected(unsigned expected) {
-        return expected == 100 || expected == 500 || expected == 1000 || expected == 1500 ||
-               expected == 1600 || expected == 2000 || expected == 2500 || expected == 3000;
+        return expected == 100 || expected == 500 || expected == 1000 || expected == 1200 ||
+               expected == 1500 || expected == 1600 || expected == 2000 || expected == 2500 || expected == 3000;
     }
     static unsigned nextRung(unsigned expected, HvKind kind) {
+        if (kind == HvKind::FixedPd12) {
+            if (expected < 500) return 500;
+            if (expected < 1000) return 1000;
+            if (expected < 1500) return 1500;
+            return 0;
+        }
         if (kind == HvKind::FixedPd) {
             if (expected < 500) return 500;
             if (expected < 1000) return 1000;
@@ -329,9 +361,9 @@ public:
         if (kind == HvKind::Qc) {
             if (expected < 500) return 500;
             if (expected < 1000) return 1000;
+            if (expected < 1200) return 1200;
             if (expected < 1500) return 1500;
             if (expected < 1600) return 1600;
-            if (expected < 2000) return 2000;
             return 0;
         }
         if (kind == HvKind::Pps) {
@@ -356,7 +388,7 @@ public:
                          bool hvOwned = false, bool hvFailed = false, bool hvSettling = false,
                          HvKind activeKind = HvKind::None, bool ppsFailed = false,
                          bool bypassOwned = false, bool bypassFailed = false, bool manualBypass = false,
-                         bool bypassGrace = false) {
+                         bool bypassGrace = false, bool hv12Failed = false, bool allowFixed12 = true) {
         recordSoc(h,userLimit);
         // Local age limit: one normal 5 s gauge period, across missing observations.
         const bool consecutive = primed && c.generation == generation && expected == limit &&
@@ -379,25 +411,31 @@ public:
             if (unsigned(p.socPct) > highest) highest = unsigned(p.socPct);
             if (unsigned(p.socPct) < lowest) lowest = unsigned(p.socPct);
         }
-        const bool hvActive = hvOwned && !hvSettling && m.uv >= 7800000 && m.uv <= 10200000;
+        const unsigned targetMv = activeKind == HvKind::FixedPd12 ? 12000u : 9000u;
+        const bool hvActive = hvOwned && !hvSettling &&
+            (activeKind == HvKind::FixedPd12 ? (m.uv >= 10800000 && m.uv <= 13200000) :
+                                               (m.uv >= 7800000 && m.uv <= 10200000));
         const bool baseStatus = c.generation && c.linked && c.connected && c.sink && !c.quarantined && !c.connector_event &&
             sm8750_contract_status_fresh(&c,now) && c.stage == Sm8750ContractIdle &&
             !c.wanted && !c.wire && !c.in_flight && now-c.updated_ms < 1000;
         const bool pdStatus = baseStatus && c.pd;
         const bool nonPdStatus = baseStatus && !c.pd;
         const bool source = pdStatus && sm8750_contract_fresh(&c,now) && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE;
-        unsigned object = 0, rating = 0, pps9Ma = 0, contractMv = 5000;
+        unsigned object = 0, rating = 0, object12 = 0, rating12 = 0, pps9Ma = 0, contractMv = 5000;
         bool has5v = false;
-        unsigned cap = source ? ceiling(c,activeKind,object,rating,pps9Ma,has5v,contractMv) : 0;
+        unsigned cap = source ? ceiling(c,activeKind,object,rating,object12,rating12,pps9Ma,has5v,contractMv) : 0;
         const bool bypassTolerant = bypassOwned || bypassGrace;
         if (cap || (pdStatus && !c.valid && unmapped)) decide(c,m,h,now,target,stop,cap ? nullptr : unmapped);
-        groupedMa = report == Report::Model ? groupedOffer(c,m,expected,hvActive,hvSettling,activeKind,rating,pps9Ma,has5v,bypassTolerant) : 0;
+        groupedMa = report == Report::Model ? groupedOffer(c,m,expected,hvActive,hvSettling,activeKind,rating,rating12,pps9Ma,has5v,bypassTolerant) : 0;
         if (!source && groupedMa) cap = groupedMa;
         bool isQcCapable = false;
         if (nonPdStatus && !m.otg && !m.verify) {
-            if (m.type >= 5 && m.type <= 8) {
+            if (m.type == 5) {
                 isQcCapable = true;
-                cap = hvActive && activeKind == HvKind::Qc ? (m.type == 5 ? 1600u : 2000u) : 1500u;
+                cap = 1200u; // DT in_hvdcp = 1200 mA
+            } else if (m.type >= 6 && m.type <= 8) {
+                isQcCapable = true;
+                cap = hvActive && activeKind == HvKind::Qc ? 1600u : 1500u; // DT in_hvdcp3/3p5 = 1600 mA
             } else if (m.type == 3 || m.type == 15) {
                 cap = 2000u; // DCP / DCP_B
             } else if (m.type == 2 || m.type == 9) {
@@ -426,8 +464,7 @@ public:
         if (!validExpected(expected)) return McaDecision::inhibit("limit");
         // OS4 AICL status ramps gradually when AiclEnabled=0; verify the 0x2008 ICL readback.
         if (m.icl != expected || m.aiclOn > 1) return McaDecision::inhibit("limit");
-        if (!busInRange(m,expected,cap,hvActive,hvSettling,bypassTolerant)) return McaDecision::inhibit("bus");
-        if (chargerPaused) return {"charger"};
+        if (!busInRange(m,expected,cap,hvActive,hvSettling,bypassTolerant,targetMv)) return McaDecision::inhibit("bus");
         // Emergency thermal ceiling (>= 52 C or <= 0 C): withdraw external ICL to 100 mA and restore 0x2003=1.
         bool tempEmergency = m.tbat <= 0 || m.tbat >= 52;
         // JEITA 15..45 C window: outside 15..45 C enters thermal bypass (0x2003=0, keeping external
@@ -446,25 +483,41 @@ public:
             thermalHold = true;
             return {"temperature"};
         }
+        if (chargerPaused) return {"charger"};
         if (tempOutOfRange) thermalHold = true;
         else if (thermalHold && tempRecovered) thermalHold = false;
         if (stop) return {"stop"};
+        if (hvSettling && (!c.linked || !c.connected || !c.sink || m.otg)) return {"source"};
+        // The controller owns the fixed request until handback, even if VBUS has fallen back to 5 V.
+        const bool fixed = (hvSettling || hvOwned) && (activeKind == HvKind::FixedPd || activeKind == HvKind::FixedPd12);
+        if (fixed) {
+            if (!pdStatus || (!hvSettling && !hvActive)) return {"source"};
+            if (source) {
+                if (x.contract_protocol != SM8750_CONTRACT_FIXED || contractMv != targetMv) return {"contract"};
+            } else {
+                // OS4 grouped rows cannot be indexed by the RDO. During settling cap still describes 5 V.
+                const unsigned offered = fixedOfferMa(activeKind, rating, rating12);
+                if (offered < cap) cap = offered;
+            }
+        }
+        if (!hvSettling || fixed) {
+            if (!source && !groupedMa && !(nonPdStatus && cap)) return {"source"};
+            if (!c.initialized || (c.enabled & 0xd8050000u) != 0xd8050000u || !port.subscribed ||
+                port.enable || port.pending || port.in_flight) return {"notifications"};
+            const bool pdType = m.type == 9 || (m.type >= 10 && m.type <= 12);
+            if (!cap || cap < expected || (c.pd && !pdType) || m.verify || m.otg) return {"contract"};
+        }
         if (hvSettling) {
-            // Wait for VBUS to reach 9 V (8.0..10.0 V) after PPS/Fixed/QC request.
-            const bool arrived = m.uv >= 8000000 && m.uv <= 10000000;
+            // Wait for VBUS to reach 9 V (8.0..10.0 V) or 12 V (11.0..13.0 V) after HV request.
+            const bool arrived = activeKind == HvKind::FixedPd12 ? (m.uv >= 11000000 && m.uv <= 13000000)
+                                                                 : (m.uv >= 8000000 && m.uv <= 10000000);
+            if (fixed && !arrived) return {"hv-settle"};
             McaDecision d{arrived ? "hv-ready" : "hv-settle", cap ? cap : 500, 0, true, false, object, rating};
+            d.fixed12Object = object12;
+            d.fixed12Ma = rating12;
             d.hvActive = arrived;
             d.pps9Ma = pps9Ma;
             return d;
-        }
-        if (!source && !groupedMa && !(nonPdStatus && cap)) return {"source"};
-        if (!c.initialized || (c.enabled & 0xd8050000u) != 0xd8050000u || !port.subscribed ||
-            port.enable || port.pending || port.in_flight) return {"notifications"};
-        if (c.pd) {
-            const bool pdType = m.type == 9 || (m.type >= 10 && m.type <= 12);
-            if (!cap || cap < expected || !pdType || m.verify || m.otg) return {"contract"};
-        } else {
-            if (!cap || cap < expected || m.verify || m.otg) return {"contract"};
         }
         if (anyFc && target == 100) held = true;
         if (held && highest + 5 <= target && !(target == 100 && anyFc)) held = false;
@@ -491,6 +544,8 @@ public:
         if (tempWarm && desiredFcc > 1500u) desiredFcc = 1500u;
         auto eligible = [&](const char *reason, unsigned next = 0, HvKind askKind = HvKind::None, uint32_t ppsW = 0) {
             McaDecision d{reason,cap,next,true,false,object,rating};
+            d.fixed12Object = object12;
+            d.fixed12Ma = rating12;
             d.askHvKind = askKind;
             d.ppsWord = ppsW;
             d.pps9Ma = pps9Ma;
@@ -505,15 +560,19 @@ public:
         seq = c.seq; generation = c.generation; limit = expected; last = now;
         if (!consecutive) { since = now; return eligible("sample"); }
         // At 5 V / 500 mA barrier, negotiate highest supported HV protocol:
-        // 1. 9 V PPS (0x21018, up to 2500 mA buck / 22.5 W)
-        // 2. 9 V Fixed PD (0x21019, up to 1600 mA / 14.4 W)
-        // 3. 9 V HVDCP / QC2 / QC3 (0x2011, up to 2000 mA / 18 W)
+        // 1. 9 V PPS (0x21018, up to 2500 mA buck / 22.5 W; or 2:1 pump when enabled)
+        // 2. 12 V Fixed PD (0x21019, 1500 mA / 18 W Buck-only when pump is inactive)
+        // 3. 9 V Fixed PD (0x21019, up to 1600 mA / 14.4 W)
+        // 4. 9 V HVDCP / QC2 / QC3 / QC3+ (0x2011, 1200 mA QC2 / 1600 mA QC3/3+)
         if (!hvOwned && ((expected == 500 && m.uv >= 4650000) ||
                          (c.pd && !bypassOwned && expected >= 500 && expected <= 1500 && m.uv >= 4400000))) {
             if (c.pd && has5v && pps9Ma >= 1000 && !ppsFailed) {
                 unsigned reqMa = pps9Ma < 3000u ? pps9Ma : 3000u;
                 reqMa = (reqMa / 50u) * 50u;
                 if (reqMa >= 1000u) return eligible("pps-ask", 0, HvKind::Pps, encodePpsWord(9000u, reqMa));
+            }
+            if (allowFixed12 && c.pd && has5v && rating12 >= 1500 && !hv12Failed) {
+                return eligible("hv12-ask", 0, HvKind::FixedPd12);
             }
             if (c.pd && has5v && rating >= 1000 && !hvFailed) {
                 return eligible("hv-ask", 0, HvKind::FixedPd);
@@ -524,10 +583,10 @@ public:
         }
         unsigned next = nextRung(expected, hvActive ? activeKind : HvKind::None);
         if (!next || next > cap) return eligible("ceiling");
-        // Settle 1.5 s between higher rungs; avoid sagging on thin cables (4.65 V at 5 V, 8.30 V at 9 V).
+        // Settle 1.5 s between higher rungs; avoid sagging on thin cables (4.65 V at 5 V, 8.30 V at 9 V, 11.10 V at 12 V).
         if (expected > 100 && now-since < 1500) return eligible("settling");
         if (!hvActive && expected >= 1000 && m.uv < 4650000) return eligible("vbus-hold");
-        if (hvActive && expected >= 500 && m.uv < 8300000) return eligible("vbus-hold");
+        if (hvActive && expected >= 500 && m.uv < (activeKind == HvKind::FixedPd12 ? 11100000u : 8300000u)) return eligible("vbus-hold");
         // Demand check: allow stepping up whenever bus current is at least 75% of expected (or >= 400 mA at 500 mA).
         // In power-path bypass, still step up to 1500 mA headroom so CPU/GPU bursts stay on external VSYS without pulling from the battery.
         const bool bypassHeadroom = bypassOwned && expected < 1500u;

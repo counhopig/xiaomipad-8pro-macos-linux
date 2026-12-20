@@ -105,7 +105,7 @@ public:
     void changed(Sm8750ChargeContract &c) {
         result = c.seq == seq ? "changed" : nullptr;
         revoke(c);
-        if (c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE) {
+        if (c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE || c.unmapped) {
             sm8750_contract_clear_source(&c);
             ++c.generation;
             sm8750_contract_refresh(&c);
@@ -161,11 +161,13 @@ public:
                !c.connector_event && sm8750_contract_status_fresh(&c,now);
     }
     using Triplet = uint32_t[3];
-    const Triplet *unmapped(const Sm8750ChargeContract &c, uint64_t now) const {
+    const Triplet *unmapped(const Sm8750ChargeContract &c, uint64_t now, uint64_t *since = nullptr) const {
         unsigned object = c.rdo >> 28;
-        return current(c,now) && !c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO && object && object <= 7 &&
+        const bool valid = current(c,now) && !c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO && object && object <= 7 &&
                step == Complete && c.stage == Sm8750ContractIdle && !c.wanted &&
-               !c.wire && !c.in_flight && now-statusAt < 5000 ? offers : nullptr;
+               !c.wire && !c.in_flight && now-statusAt < 5000;
+        if (since) *since = valid ? statusAt : 0;
+        return valid ? offers : nullptr;
     }
     template<class Format>
     bool trace(const Sm8750ChargeContract &c, uint64_t now, char (&out)[512], Format format) const {

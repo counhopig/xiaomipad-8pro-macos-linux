@@ -28,9 +28,9 @@ class McaInput {
     static constexpr uint64_t kTimeoutMs = 1000; // xiaomi_mca.c: MCA_REQUEST_TIMEOUT = HZ
     static constexpr int32_t kOnlineUv = 4000000; // PianoMca.c ONLINE_UV
     unsigned field = Count;
-    bool pending = false;
+    bool pending = false, deferred = false;
     uint32_t serial = 0, status = 0, generation = 0, drops = 0;
-    uint64_t sent = 0;
+    uint64_t sent = 0, pairAt = 0;
     int32_t uv = 0, ua = 0;
     InputStatus sample;
 
@@ -38,8 +38,9 @@ class McaInput {
         field = Count;
         observeControls = controlRead = uartRead = false;
         inspecting = completeFields = false;
-        pending = false;
+        pending = deferred = false;
         uv = ua = 0;
+        pairAt = 0;
         sample = {};
     }
     void missingPair() {
@@ -55,6 +56,7 @@ class McaInput {
         if (field == Voltage) {
             if (!ok || value < kOnlineUv) { missingPair(); return; }
             uv = value;
+            pairAt = sent; // Voltage precedes Current. The review may finish much later.
         } else if (field == Current) {
             if (!ok || value <= 0) { missingPair(); return; }
             ua = value;
@@ -116,15 +118,47 @@ public:
     // Replies queued during gauge I/O carry no port event. Leave them for
     // dispatch and check the entire queue for a change behind the replies.
     template<class Frame, size_t N>
-    static bool onlyReplies(const Frame (&queue)[N], unsigned head, unsigned count) {
+    static bool onlyReplies(const Frame (&queue)[N], unsigned head, unsigned count, const McaInput *train = nullptr) {
         for (unsigned i = 0; i < count; ++i) {
             const Frame &f = queue[(head+i) % N];
             if (accepts(f.bytes, f.size)) continue;
+            // During GPIO sampling, the next reply may already be queued.
+            // A matching reply preserves the train, but is not consumed here.
+            if (train && train->inspecting && train->pending && train->field < Count &&
+                accepts(f.bytes, f.size, true) && pbat_le32(f.bytes+20) == train->serial &&
+                pbat_le32(f.bytes+12) == properties[train->field]) continue;
             if (f.size != 16 || pbat_le32(f.bytes) != SM8750_CONTRACT_OWNER ||
                 pbat_le32(f.bytes+4) != 1 || pbat_le32(f.bytes+8) != SM8750_CONTRACT_WRITE ||
                 pbat_le32(f.bytes+12)) return false;
         }
         return true;
+    }
+    // Snapshot just the pending protection read. A gauge poll can consume
+    // the pair before a reply arrives during converter I/O.
+    struct GuardRead {
+        uint32_t prop, id, seq, generation, drops;
+        uint64_t sent;
+        enum Result { Other, Terminal, Stop, Source };
+        template<class Frame>
+        Result check(const Frame &f, const Sm8750ChargeContract &c) const {
+            const auto p = f.bytes;
+            if (!prop || !accepts(p, f.size, true) || pbat_le32(p+12) != prop || pbat_le32(p+20) != id)
+                return Other;
+            // Only the first answer counts. A later drop or slow I2C must
+            // not erase a successful reply already in the queue.
+            if (pbat_le32(p+16) || drops != f.drops || seq != c.seq || generation != c.generation ||
+                !c.linked || !c.connected || !c.sink || c.connector_event || c.quarantined ||
+                !sm8750_contract_status_fresh(&c, f.at) || !timely(c, f.at) ||
+                f.at < sent || f.at-sent >= kTimeoutMs) return Terminal;
+            const uint32_t raw = pbat_le32(p+24);
+            if (!(prop == properties[Wet] ? raw : raw & 0xff)) return Terminal;
+            return prop == properties[Otg] ? Source : Stop;
+        }
+    };
+    GuardRead guardRead() const {
+        if (!inspecting || !completeFields || !pending || source.busy() ||
+            (field != Wet && field != Suspend && field != Otg)) return {};
+        return {properties[field],serial,status,generation,drops,sent};
     }
     // A notification can follow an unsafe scalar in the same inbox drain.
     // Drop the partial data, but keep the failed review until the worker
@@ -146,8 +180,9 @@ public:
         discard();
         status = c.seq;
     }
-    template<class Send>
-    void poll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, Send send, bool inspect = false, bool observe = false) {
+    // Retire the old read under the inbox lock. A transport submission
+    // can take another lock, so the worker issues the next read outside.
+    void preparePoll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, bool inspect, bool observe) {
         // seq advances on a committed status, even when the PPM lacks GET_PDOS.
         if (status != c.seq) {
             cancel(c);
@@ -169,10 +204,18 @@ public:
             if (field >= Type) { field = Count; pending = false; }
         }
         if (pending && now - sent >= kTimeoutMs) finish(false);
+    }
+    template<class Send>
+    void sendPoll(uint64_t now, Send send) {
         if (pending || field == Count || source.busy()) return;
         sent = now;
         pending = true;
         if (!read(properties[field], send)) finish(false);
+    }
+    template<class Send>
+    void poll(const Sm8750ChargeContract &c, uint64_t now, uint32_t lost, Send send, bool inspect = false, bool observe = false) {
+        preparePoll(c,now,lost,inspect,observe);
+        sendPoll(now,send);
     }
     void receive(const uint8_t *p, unsigned n, uint64_t now) {
         if (!accepts(p, n, inspecting)) return;
@@ -185,25 +228,42 @@ public:
         finish(!pbat_le32(p+16) && now - sent < kTimeoutMs, pbat_le32(p+24));
     }
     bool complete() const { return ua > 0; }
+    static bool timely(const Sm8750ChargeContract &c, uint64_t now) {
+        return now >= c.updated_ms && now - c.updated_ms < kTimeoutMs;
+    }
     bool inReview() const { return inspecting; }
     bool reviewDue() const { return inspecting && field == Count; }
     bool take(PbmState &b, InputStatus &input, const Sm8750ChargeContract &c, uint64_t now,
-              uint32_t lost, bool stable, McaReadings *review = nullptr) {
+              uint32_t lost, bool stable, McaReadings *review = nullptr, uint64_t *issued = nullptr) {
+        if (issued) *issued = 0;
         if (!complete()) { if (reviewDue()) discard(); return false; }
         bool ready = false;
         if (stable && sameSink(c, now, lost)) {
+            // A protection tick can land between IBUS and the last guard.
+            // Keep the original serial and timestamps. Publish once only.
+            if (deferred || (inspecting && !reviewDue())) {
+                if (!completeFields || !timely(c,now) || c.notify_pending || c.connector_event || c.quarantined) {
+                    discard();
+                    return false;
+                }
+                if (!reviewDue()) {
+                    deferred = true;
+                    return false;
+                }
+            }
             b.value[PbmUsbVoltage] = uv;
             b.value[PbmUsbCurrent] = ua;
             b.valid |= pagani_bm_bit(PbmUsbVoltage) | pagani_bm_bit(PbmUsbCurrent);
             input = sample;
             input.mode = sm8750_contract_power_mode(&c);
             if (c.pd) input.rdo = c.rdo;
-            if (review && reviewDue() && completeFields && now - c.updated_ms < kTimeoutMs) {
+            if (review && reviewDue() && completeFields && timely(c,now)) {
                 *review = {values[Voltage],values[Current],values[Limit],values[Aicl],values[Type],
                            values[Verify],values[Lpd],values[Wet],values[Status],values[Enable],
                            values[Suspend],values[AiclOn],values[Tbat],values[Otg],values[Fv]};
                 if (controlRead) { review->lpdControl = values[LpdControl]; review->hasLpdControl = true; }
                 if (uartRead) { review->lpdUart = values[LpdUart]; review->hasLpdUart = true; }
+                if (issued) *issued = pairAt;
                 ready = true;
             }
         }

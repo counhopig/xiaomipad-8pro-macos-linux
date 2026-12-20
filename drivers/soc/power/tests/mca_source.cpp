@@ -163,7 +163,7 @@ int main() {
     assert(!changed.in.source.unmapped(changed.c,changed.now));
     assert(hole.in.source.unmapped(hole.c,hole.now));
     // The independent source advertises APDO, fixed 5 V, fixed 9 V, no seventh slot.
-    for (int fault = 0; fault < 9; ++fault) {
+    for (int fault = 0; fault < 10; ++fault) {
         Sink s;
         auto sample = [&] {
             s.read();
@@ -181,9 +181,16 @@ int main() {
         if (fault == 4) s.in.source.check(s.c,s.now,5);
         s.complete(fault == 5);
         if (fault == 6) s.now += 5000;
+        const auto generation = s.c.generation;
         if (fault == 7) s.in.source.changed(s.c);
-        if (fault == 8) s.c.wanted = 1;
-        auto raw = s.in.source.unmapped(s.c,s.now);
+        if (fault == 8) sm8750_contract_refresh(&s.c);
+        if (fault == 9) s.in.source.check(s.c,s.now,5);
+        if (fault == 7 || fault == 9)
+            assert(!s.c.unmapped && s.c.wanted && s.c.generation == generation + 1);
+        if (fault == 8) assert(s.c.unmapped && s.c.generation == generation);
+        uint64_t since = 0;
+        auto raw = s.in.source.unmapped(s.c,s.now,&since);
+        assert(since == (fault ? 0 : s.now - 6));
         assert(!s.c.valid && !s.c.pdos && !s.c.mv && !s.c.ma && !s.c.pdo_origin);
         if (fault) assert(!raw);
         else assert(raw && raw[0][0] == 3300 && raw[1][0] == 5000 && raw[2][0] == 9000 && !raw[6][0]);

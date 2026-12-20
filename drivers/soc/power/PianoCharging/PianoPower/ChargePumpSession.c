@@ -38,6 +38,14 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define VBUS_REQ_MARGIN_MV 2000    /* the request at most 2 x VBAT + 2000; the pump's bus above that: a fault */
 #define START_BUS_BELOW_MV 500     /* the bus at the start: within -500 / +300 mV of the request (the cable drop) */
 #define START_BUS_ABOVE_MV 300
+#define START_VBAT_MARGIN_MIN_MV 240  /* arrived VBUS must clear 2 * VBAT by >= 240 mV before CHG_EN */
+#define START_VBAT_MARGIN_GOAL_MV 300 /* compensate charger offset / cable drop up to 2 * VBAT + 300 mV arrived */
+#define START_MCA_MARGIN_MIN_MV 360   /* wider start margin on cp-mca for cable droop under real load */
+#define START_MCA_MARGIN_GOAL_MV 420
+#define START_BUS_COMP_MAX_MV 800u    /* cap start droop compensation above piano_cp_start_mv */
+#define START_COMP_MAX 4u
+#define OPENING_LOW_MARGIN_MV 320     /* shorten first CC wait when post-opening VBUS headroom is tight */
+#define CC_LOW_MARGIN_MV 260          /* prioritize raising VBUS in CC when margin above 2 * VBAT is tight */
 #define START_CONTRACT_MV 100
 #define VOLT_PENDING_MS 2000u      /* a voltage request not answered within this counts as an error */
 #define STOP_STUCK_MS 2000u        /* CHG_EN still set this long after STOP: stuck (the driver's guard stops again) */
@@ -190,6 +198,11 @@ static uint32_t source_budget(const struct piano_cp_in *d)
     return umin(d->source_budget_ma ? d->source_budget_ma : PIANO_CP_BUDGET_VERIFIED_MA, PIANO_CP_BUDGET_VERIFIED_MA);
 }
 
+static uint32_t stage_ibus_cap(const PianoCpConfig *c)
+{
+    return (c->mca && c->fast && !c->parity) ? PIANO_CPS_MCA_STAGE_IBUS_MA : PIANO_CPS_STAGE_IBUS_MA;
+}
+
 static uint32_t source_ibus_budget(const PianoCpSys *sys, const struct piano_cp_in *drv, uint32_t mv)
 {
     uint32_t ma;
@@ -250,7 +263,7 @@ uint32_t piano_cp_ibat_target(const PianoCpConfig *c, const PianoCpSys *sys, con
         /* Shared battery-current envelopes before allocating the SC8541 and buck shares. */
         uint32_t hi = drv->mipps_verified ?
                       (sys->vbat_max_mv < 4144 ? 12000u : sys->vbat_max_mv < 4300 ? 10650u : 9040u) :
-                      (sys->vbat_max_mv < 4300 ? 8000u : 7230u);
+                      (sys->vbat_max_mv < 4300 ? (c->fast ? 9600u : 8000u) : 7230u);
         if (ci.t_cool_c < 18 || sys->t_warm_dc >= 440) hi = umin(hi, 4500u);
         else if (sys->t_warm_dc >= 420) hi = umin(hi, c->fast ? 6000u : 8000u);
         hi = umin(hi, 2u * ci.apdo_ma);
@@ -331,6 +344,10 @@ static int ask_pps(Ctx *x, uint32_t mv, uint32_t renew_ma)
 
 static int32_t qc_measured_mv(const Ctx *x)
 {
+    /* The converter ADC protects the pump. It cannot confirm a pulse on the source. */
+    const PianoCpSys *y = x->sys;
+    if (x->c->mca)
+        return volt_free(x) && y->bus_valid && y->qc_bus_ms > y->qc_ack_ms ? y->vbus_mv : 0;
     if (x->s->state >= PIANO_CPS_OPENING && x->drv->switching && adc_has(x->drv, PIANO_CP_ADC_VBUS))
         return x->drv->adc.vbus_mv;
     return x->sys->bus_valid && (!x->sys->qc_ack_ms || x->sys->qc_bus_ms > x->sys->qc_ack_ms) ? x->sys->vbus_mv : 0;
@@ -344,6 +361,10 @@ static int ask_pulse(Ctx *x, int up)
     if (mv < PIANO_CPS_INPUT_LOST_MV || mv > (int32_t)PIANO_CPS_REQ_MAX_MV) return 0;
     const int32_t requested = mv + (up ? step_mv : -step_mv);
     if (requested < (int32_t)PIANO_CPS_REQ_MIN_MV || (up && requested > (int32_t)ceiling_mv(x))) return 0;
+    if (x->c->mca && x->drv->switching && adc_has(x->drv, PIANO_CP_ADC_VBUS)) {
+        const int32_t bus = x->drv->adc.vbus_mv;
+        if (up ? bus > (int32_t)ceiling_mv(x) - step_mv : bus < (int32_t)PIANO_CPS_REQ_MIN_MV + step_mv) return 0;
+    }
     x->p->out.req_valid |= PIANO_CPS_REQ_QC_PULSE;
     x->p->qc_pulse = up ? PIANO_CHG_QC_UP : PIANO_CHG_QC_DOWN;
     x->s->qc_pulses_want = x->sys->qc_pulses_taken + (up ? 1 : -1);
@@ -362,6 +383,44 @@ static int pps_response(const Ctx *x, int32_t below)
     return y->vbus_mv >= (int32_t)s->req_mv - below && y->vbus_mv <= (int32_t)s->req_mv + START_BUS_ABOVE_MV;
 }
 
+/* Estimate unloaded pack voltage when system load is discharging the parallel packs. */
+static int32_t effective_start_vbat_mv(const PianoCpSys *y)
+{
+    int32_t vbat = y->vbat_max_mv;
+    const int32_t ibat = y->ibat_a_ma + y->ibat_b_ma;
+    if (vbat > 0 && ibat < 0) {
+        int32_t comp = (-ibat) / 20; /* ~50 mV per 1 A total discharge across 2P packs */
+        if (comp > 120) comp = 120;
+        vbat += comp;
+    }
+    return vbat;
+}
+
+static int start_margin_min_mv(const Ctx *x)
+{
+    return (x->c->mca && x->c->fast && !x->c->parity) ? START_MCA_MARGIN_MIN_MV : START_VBAT_MARGIN_MIN_MV;
+}
+
+static int start_margin_goal_mv(const Ctx *x)
+{
+    return (x->c->mca && x->c->fast && !x->c->parity) ? START_MCA_MARGIN_GOAL_MV : START_VBAT_MARGIN_GOAL_MV;
+}
+
+static int start_vbus_headroom_ok(const Ctx *x)
+{
+    if (!x->sys->bus_valid || x->sys->vbat_max_mv <= 0) return 0;
+    const int32_t vbat = (x->c->mca && x->c->fast && !x->c->parity) ? effective_start_vbat_mv(x->sys) : x->sys->vbat_max_mv;
+    return x->sys->vbus_mv >= 2 * vbat + start_margin_min_mv(x);
+}
+
+static uint32_t start_bus_ceiling_mv(const Ctx *x, uint32_t start)
+{
+    const int32_t vbat = (x->c->mca && x->c->fast && !x->c->parity) ? effective_start_vbat_mv(x->sys) : x->sys->vbat_max_mv;
+    uint32_t top = umin(x->sys->apdo_max_mv, PIANO_CPS_REQ_MAX_MV);
+    top = umin(top, 2u * (uint32_t)vbat + VBUS_REQ_MARGIN_MV);
+    return umin(top, start + START_BUS_COMP_MAX_MV);
+}
+
 /* a step of the regulation: +1 up, -n down (n steps of 20 mV for PPS; one pulse for QC) */
 /* charge/mipps2 ladder: a PPS step up only once the previous one is confirmed: the word acknowledged by the firmware, nothing in
  * flight, the bus read and within -1200 / +300 mV of the request (the cable drop allowance, Ubuntu MCA_CP_VBUS_MAX_DELTA_MV), and no
@@ -369,7 +428,8 @@ static int pps_response(const Ctx *x, int32_t below)
 static int up_confirmed(const Ctx *x)
 {
     const PianoCpSys *y = x->sys;
-    if (qc_kind(x->s->active_src)) return y->src_kind == x->s->active_src && !y->volt_pending;
+    if (qc_kind(x->s->active_src))
+        return y->src_kind == x->s->active_src && !y->volt_pending && (!x->c->mca || qc_measured_mv(x) > 0);
     return x->s->active_src == PIANO_CPS_SRC_PPS && !hard_faults(x->drv) && pps_response(x, 1200);
 }
 
@@ -378,6 +438,14 @@ static void step(Ctx *x, int dir, unsigned n)
     if (!dir) return;
     if (dir > 0 && !up_confirmed(x)) {x->p->events |= PIANO_CPS_EV_UNCONFIRMED; return;}
     if (qc_kind(x->s->active_src)) {(void)ask_pulse(x, dir > 0); return;}
+    if (dir > 0 && x->c->mca && x->c->fast && !x->c->parity && x->s->active_src == PIANO_CPS_SRC_PPS) {
+        /* Even with cable droop, fit each 20 mV step inside both current targets at 2:1. */
+        const int32_t bus = (int32_t)x->s->ibus_target_ma - x->drv->adc.ibus_ma;
+        const int32_t pack = (int32_t)x->s->ibat_target_ma - x->sys->ibat_a_ma - x->sys->ibat_b_ma;
+        if (bus < REG_IBUS_PER_STEP_MA || pack < 2 * REG_IBUS_PER_STEP_MA) return;
+        n = umin(n, (uint32_t)bus / REG_IBUS_PER_STEP_MA);
+        n = umin(n, (uint32_t)pack / (2 * REG_IBUS_PER_STEP_MA));
+    }
     const uint32_t d = REG_STEP_MV * (n ? n : 1u);
     const uint32_t top = ceiling_mv(x);
     const uint32_t mv = dir > 0 ? umin(x->s->req_mv + d, top) :
@@ -433,7 +501,7 @@ static void finish(Ctx *x)
     s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->req_ma = 0; s->qc_pulses_want = 0; s->taper_polls = 0;
     s->active_src = PIANO_CPS_SRC_NONE;
     s->mca_authority = s->parallel_managed = s->buck_step = 0;
-    s->start_sent = 0; s->busocp_set = 0; s->busocp_ma = 0; s->tries = 0; s->start_tries = 0; s->ocp_strikes = 0;
+    s->start_sent = 0; s->busocp_set = 0; s->busocp_ma = 0; s->tries = 0; s->start_tries = 0; s->start_comps = 0; s->ocp_strikes = 0;
     s->hold_icl_ma = s->hold_fcc_ma = 0;
     s->ibat_target_ma = s->ibus_target_ma = 0;
     s->derate_ma = ibat_cap_ma(x->c);
@@ -464,7 +532,8 @@ static void begin_exit(Ctx *x, uint8_t reason, uint32_t faults)
     s->exit_reason = reason;
     s->exit_faults = faults;
     x->p->events |= PIANO_CPS_EV_EXIT;
-    const int source_requested = s->req_word || s->req_mv || s->qc_pulses_want;
+    const int source_requested = s->req_word || s->req_mv || s->qc_pulses_want ||
+                                 (x->sys->qc_inherited && qc_kind(s->active_src));
     if (s->start_sent || x->drv->switching || (x->c->mca && source_requested)) {
         set_state(x, PIANO_CPS_STOPPING);
         s->stop_ms = x->now;
@@ -548,7 +617,13 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
     if (!d->mipps_verified && (s->req_ma > PIANO_CP_BUDGET_STANDARD_MA ||
         (x->c->require_auth && s->active_src == PIANO_CPS_SRC_PPS))) return PIANO_CPS_EXIT_AUTH_LOST;
     if (s->active_src == PIANO_CPS_SRC_NONE) return PIANO_CPS_EXIT_CONTRACT;
-    if (s->mca_authority) {
+    if (qc_kind(s->active_src)) {
+        if (y->src_kind != s->active_src || (x->c->mca && !y->mca_ready)) return PIANO_CPS_EXIT_CONTRACT;
+        /* A rejected pulse cannot be retried blindly. A signed count can legitimately return to zero. */
+        if (x->c->mca && s->state >= PIANO_CPS_SET_START && !y->volt_pending &&
+            (s->qc_pulses_want != y->qc_pulses_taken || y->qc_ack_ms < s->request_ms))
+            return PIANO_CPS_EXIT_CONTRACT;
+    } else if (s->mca_authority) {
         if (!y->mca_ready || (s->req_word && (s->req_mv < y->apdo_min_mv || s->req_mv > y->apdo_max_mv ||
             s->req_ma > y->apdo_ma))) return PIANO_CPS_EXIT_CONTRACT;
         if (s->state >= PIANO_CPS_ENABLING && x->now >= s->pps_confirmed_ms + PIANO_CPS_PPS_EXPIRE_MS)
@@ -557,66 +632,91 @@ static uint8_t stop_reason(Ctx *x, uint32_t *faults)
         if (y->contract_valid && !y->contract_pps && !y->volt_pending) return PIANO_CPS_EXIT_CONTRACT;
         if (x->now >= s->contract_ok_ms + START_TIMEOUT_MS) return PIANO_CPS_EXIT_CONTRACT;
         if (x->c->mca && x->now >= s->pps_confirmed_ms + PIANO_CPS_PPS_EXPIRE_MS) return PIANO_CPS_EXIT_CONTRACT;
-    } else if (qc_kind(s->active_src) && y->src_kind != s->active_src) {
-        return PIANO_CPS_EXIT_CONTRACT;
     }
     if (y->mipps_cleanup_pending) return PIANO_CPS_EXIT_CONTRACT;
     if (s->errors >= PIANO_CPS_ERRORS_MAX || (x->c->fast && s->total_errors >= PIANO_CPS_ERRORS_MAX)) return PIANO_CPS_EXIT_ERRORS;
     return PIANO_CPS_EXIT_NONE;
 }
 
-/* the start gates (IDLE -> BUCK_HOLD); 1 when all hold */
-static int may_start(Ctx *x)
+static const char *start_after_wake(Ctx *x)
 {
     const PianoCpConfig *c = x->c;
     const PianoCpSys *y = x->sys;
     const struct piano_cp_in *d = x->drv;
     PianoCpState *s = x->s;
-    if (x->now < s->retry_ms || (c->parity && !restart_margin(y, s))) return 0;
-    if (!d->armed || !d->present || d->lost || d->switching || hard_faults(d)) return 0;
-    const uint32_t settle = c->mca ? PIANO_CPS_MCA_WAKE_SETTLE_MS : WAKE_SETTLE_MS;
-    if (!y->attached || !y->awake || y->sleep_pending || x->now < s->awake_since_ms + settle) return 0;
-    if (y->source_loan) return 0;   /* G3: no pump start while a source loan is admitted or live */
-    if (y->health_hold || (c->mca && (y->safety_stop || !d->ctrl2_valid))) return 0;
-    if (c->mipps && !d->mipps_done) return 0;      /* MiPPS runs before any pump step */
+    if (y->source_loan) return "source-loan";   /* G3: no pump start while a source loan is admitted or live */
+    if (y->health_hold || (c->mca && y->safety_stop)) return "safety";
+    if (c->mca && !d->ctrl2_valid) return "ctrl2";
+    if (c->mipps && !d->mipps_done) return "mipps";      /* MiPPS runs before any pump step */
     if (c->require_auth && (y->src_kind != PIANO_CPS_SRC_PPS || !y->verify_idle ||
-                            !y->pd_authenticated || !d->mipps_verified)) return 0;
+                            !y->pd_authenticated || !d->mipps_verified)) return "auth";
     const int mca = c->mca && y->mca_entry && y->mca_ready && !y->mca_blocked && d->mipps_done && (c->fast || d->mipps_verified);
-    if (!mca && (y->ladder_hold || (c->fast && y->src_kind == PIANO_CPS_SRC_PPS))) return 0;
-    if (c->mca && qc_kind(y->src_kind) && (!y->bus_valid || y->vbus_mv < 8000 || y->vbus_mv > 9600)) return 0;
-    if (y->mipps_cleanup_pending || y->volt_pending) return 0;
-    if (!y->gauges_valid || !y->cells_valid) return 0;
+    if (!mca && (y->ladder_hold || (c->fast && y->src_kind == PIANO_CPS_SRC_PPS))) return "ladder";
+    if (c->mca && qc_kind(y->src_kind) && (!y->bus_valid || y->vbus_mv < 8000 || y->vbus_mv > 9600)) return "qc-bus";
+    if (y->mipps_cleanup_pending || y->volt_pending) return "pending";
+    if (!y->gauges_valid || !y->cells_valid) return "gauges";
     const unsigned entry = umin(y->soc_entry_max ? y->soc_entry_max : (c->soc_entry_max ? c->soc_entry_max : PIANO_CPS_SOC_ENTRY),
                                 PIANO_CPS_SOC_ENTRY);
-    if (y->soc_pct < 0 || (unsigned)y->soc_pct >= entry) return 0;
+    if (y->soc_pct < 0 || (unsigned)y->soc_pct >= entry) return "soc";
     if (y->vbat_min_mv < PIANO_CPS_VBAT_MIN_MV || y->vbat_max_mv <= 0 || y->vbat_max_mv > start_max_mv(c) ||
         (!c->parity && (y->vbat_max_mv >= start_max_mv(c) - START_HYS_MV || y->vbat_max_mv >= cv_mv(c, s) - CV_ENTER_MV)))
-        return 0;
+        return "vbat";
     if (c->parity ? s->cell_zone < PIANO_CPS_PARITY_TBAT_START_MIN : dc_floor(y->t_cool_dc) < tbat_start_min_c(c))
-        return 0;
+        return "tbat-low";
     if (c->parity ? y->t_warm_dc >= 550 : c->mca ? y->t_warm_dc >= 420 :
         dc_ceil(y->t_warm_dc) > PIANO_CPS_TBAT_START_MAX) {
-        return 0;
+        return "tbat-high";
     }
-    if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return 0;
-    if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return 0;
-    if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return 0;
-    if (c->parity && y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_PARITY_IBAT_MAX_MA) return 0;
-    if (!y->contract_valid && !mca) return 0;
+    if (!y->conn_valid || dc_ceil(y->t_conn_dc) >= PIANO_CPS_CONN_MAX_C) return "connector";
+    if (adc_has(d, PIANO_CP_ADC_TDIE) && dc_ceil(d->adc.tdie_dc) >= PIANO_CPS_TDIE_START_MAX) return "tdie";
+    if (iabs(y->ibat_a_ma) >= PIANO_CPS_CELL_OCP_MA || iabs(y->ibat_b_ma) >= PIANO_CPS_CELL_OCP_MA) return "ibat-cell";
+    if (c->parity && y->ibat_a_ma + y->ibat_b_ma > (int32_t)PIANO_CPS_PARITY_IBAT_MAX_MA) return "ibat-total";
+    if (!mca && (!y->contract_valid || (c->mca && qc_kind(y->src_kind)))) return "contract";
     const uint32_t start = piano_cp_start_mv(y->vbat_max_mv);
-    if (!start) return 0;
+    if (!start) return "start-mv";
     if (y->src_kind == PIANO_CPS_SRC_PPS) {
         const uint32_t floor = apdo_floor_ma(c);
         const uint32_t headroom = c->fast ? 0 : PIANO_CPS_APDO_HEADROOM_MV;
-        if (y->apdo_ma < floor || y->apdo_min_mv > start || y->apdo_max_mv < start + headroom) return 0;
+        if (y->apdo_ma < floor || y->apdo_min_mv > start || y->apdo_max_mv < start + headroom) return "apdo";
     } else if (qc_kind(y->src_kind)) {
-        if (!c->qc3) return 0;
+        if (!c->qc3) return "qc-disabled";
     } else {
-        return 0;
+        return "source";
     }
-    if (start + PIANO_CPS_APDO_HEADROOM_MV > PIANO_CPS_REQ_MAX_MV) return 0;
+    if (start + PIANO_CPS_APDO_HEADROOM_MV > PIANO_CPS_REQ_MAX_MV) return "headroom";
     const uint32_t target = piano_cp_ibat_target(c, y, d, s, 0, start);
-    return c->parity ? y->vbat_max_mv <= cell_fv_mv(s) && target > 1500u : target >= PIANO_CPS_EXIT_IBAT_MA + 500u;
+    const int enough = c->parity ? y->vbat_max_mv <= cell_fv_mv(s) && target > 1500u : target >= PIANO_CPS_EXIT_IBAT_MA + 500u;
+    return enough ? 0 : "target";
+}
+
+/* First blocking gate for IDLE -> BUCK_HOLD, or null if eligible. */
+static const char *start_block(Ctx *x, uint8_t *wake_only)
+{
+    const PianoCpConfig *c = x->c;
+    const PianoCpSys *y = x->sys;
+    const struct piano_cp_in *d = x->drv;
+    PianoCpState *s = x->s;
+    if (x->now < s->retry_ms || (c->parity && !restart_margin(y, s))) return "retry";
+    if (!d->armed) return "unarmed";
+    if (!d->present) return "no-pump";
+    if (d->lost || d->switching || hard_faults(d)) return "driver";
+    const uint32_t settle = c->mca ? PIANO_CPS_MCA_WAKE_SETTLE_MS : WAKE_SETTLE_MS;
+    if (!y->attached) return "detached";
+    if (!y->awake || y->sleep_pending) return "sleep";
+    if (x->now < s->awake_since_ms + settle) {
+        /* Only a real decision can defer a competing buck vote.
+         * Probing the target must not advance the live charge curve. */
+        if (wake_only && c->mca && y->mca_entry && y->mca_ready && !y->mca_blocked &&
+            !y->buck_pending && y->bus_valid && (qc_kind(y->src_kind) ||
+            (y->src_kind == PIANO_CPS_SRC_PPS && y->vbus_mv >= 4650 && y->vbus_mv < 6000))) {
+            PianoCpState scratch = *s;
+            Ctx probe = *x;
+            probe.s = &scratch;
+            *wake_only = !start_after_wake(&probe);
+        }
+        return "wake-settle";
+    }
+    return start_after_wake(x);
 }
 
 /* the bus OCP for the bus target: max(target, live ibus) + 1000, within [1000, 7000], reprogrammed on a step's move.
@@ -680,13 +780,13 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     uint32_t stage = umin(target > applied_fcc ? (target - applied_fcc) / 2 : 0,
                           budget > buck ? budget - buck : 0);
     if (s->buck_step > want) s->buck_step = (uint8_t)want;
-    if (s->buck_step < want && !y->buck_pending && y->buck_icl_set_ma == kBuckIcl[s->buck_step] &&
+    if (s->buck_step < want && !y->mca_blocked && !y->buck_pending && y->buck_icl_set_ma == kBuckIcl[s->buck_step] &&
         y->buck_fcc_set_ma == kBuckFcc[s->buck_step]) {
         const unsigned next = s->buck_step + 1;
         const uint32_t share = umax(kBuckIcl[next], live);
         const uint32_t next_stage = umin((target - kBuckFcc[next]) / 2, budget > share ? budget - share : 0);
         stage = umin(stage, next_stage);
-        if (x->drv->adc.ibus_ma <= (int32_t)umin(next_stage, PIANO_CPS_STAGE_IBUS_MA)) s->buck_step++;
+        if (x->drv->adc.ibus_ma <= (int32_t)umin(next_stage, stage_ibus_cap(x->c))) s->buck_step++;
     }
     return stage;
 }
@@ -730,7 +830,7 @@ static int regulate(Ctx *x, int cv)
     } else if (target <= PIANO_CPS_EXIT_IBAT_MA) {begin_exit(x, PIANO_CPS_EXIT_TAPER, 0); return 0;}
     const uint32_t stage = s->parallel_managed ? parallel_target(x, target, cv) :
                            umin(target / 2u, source_ibus_budget(y, d, s->req_mv));
-    const uint32_t ibus_target = umin(stage, x->c->parity ? s->derate_ma : PIANO_CPS_STAGE_IBUS_MA);
+    const uint32_t ibus_target = umin(stage, x->c->parity ? s->derate_ma : stage_ibus_cap(x->c));
     s->ibat_target_ma = target;
     s->ibus_target_ma = ibus_target;
     x->p->ibat_target_ma = target;
@@ -746,7 +846,10 @@ static int regulate(Ctx *x, int cv)
     if (s->active_src != y->src_kind) return 1;   /* the active protocol is retained during an observation gap */
     if (s->mca_authority && y->mca_blocked) return 1;
     if (y->volt_pending) {
-        if (x->now >= s->request_ms + VOLT_PENDING_MS) {request_error(x); s->request_ms = x->now;}
+        if ((!qc_kind(s->active_src) || s->request_ms) && x->now >= s->request_ms + VOLT_PENDING_MS) {
+            request_error(x);
+            s->request_ms = x->now;
+        }
         return 1;
     }
     const int32_t ibus = d->adc.ibus_ma, vbus = d->adc.vbus_mv;
@@ -762,13 +865,22 @@ static int regulate(Ctx *x, int cv)
         unsigned n = (unsigned)((vbus - window) / (int32_t)REG_STEP_MV) + 1u;
         n = n > REG_DOWN_MAX_MV / REG_STEP_MV ? REG_DOWN_MAX_MV / REG_STEP_MV : n;
         step(x, -1, n);
-    } else if (ibus > t + REG_WELL_ABOVE_MA || ibus > (int32_t)PIANO_CPS_STAGE_IBUS_MA) {
+    } else if (ibus > t + REG_WELL_ABOVE_MA || ibus > (int32_t)stage_ibus_cap(x->c)) {
         unsigned n = (unsigned)((ibus - t) / REG_IBUS_PER_STEP_MA);
         n = n < 1u ? 1u : n > REG_DOWN_MAX_MV / REG_STEP_MV ? REG_DOWN_MAX_MV / REG_STEP_MV : n;
         step(x, -1, n);
     } else if (ibus > t + REG_ABOVE_MA || ibat > (int32_t)target + (x->c->parity ? 0 : REG_WELL_ABOVE_MA)) step(x, -1, 1);
-    else if (ibus < t - band && (!x->c->parity || ibat <= (int32_t)target - IBAT_HEADROOM_MA) &&
-             vbus < window - 100 && !(cv && y->vbat_max_mv >= cv_mv(x->c, s) - CV_HOLD_MV)) {
+    else if (!qc_kind(s->active_src) && !cv && x->c->mca && vbus > 0 && y->vbat_max_mv > 0 &&
+             vbus < 2 * y->vbat_max_mv + CC_LOW_MARGIN_MV && vbus < window - 100) {
+        /* If cable droop pulls VBUS close to 2 * VBAT while CC is active, raise immediately. */
+        const int32_t deficit = (2 * y->vbat_max_mv + START_MCA_MARGIN_MIN_MV) - vbus;
+        unsigned n = deficit > 0 ? ((unsigned)deficit + REG_STEP_MV - 1u) / REG_STEP_MV : 1u;
+        if (n < 1u) n = 1u;
+        if (n > 8u) n = 8u;
+        while (n > 1u && vbus + (int32_t)(n * REG_STEP_MV) >= window - 100) n--;
+        step(x, +1, n);
+    } else if (ibus < t - band && (!x->c->parity || ibat <= (int32_t)target - IBAT_HEADROOM_MA) &&
+               vbus < window - 100 && !(cv && y->vbat_max_mv >= cv_mv(x->c, s) - CV_HOLD_MV)) {
         unsigned n = 1u;
         if (x->c->mca && !cv && t - ibus > 400) {
             n = (unsigned)(t - ibus) / (REG_IBUS_PER_STEP_MA * 2u);
@@ -792,7 +904,7 @@ int piano_cp_may_start(const PianoCpConfig *c, const PianoCpSys *sys, const stru
     PianoCpPlan plan;
     zero(&plan, sizeof plan);
     Ctx x = {c, sys, drv, &copy, &plan, sys->now_ms};
-    return may_start(&x);
+    return !start_block(&x, 0);
 }
 
 void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct piano_cp_in *drv, PianoCpState *s,
@@ -848,16 +960,17 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
             break;
         }
         if (drv->lost) {set_state(&x, PIANO_CPS_LATCHED); p->events |= PIANO_CPS_EV_LATCHED; break;}
-        if (may_start(&x)) {
+        p->start_block = start_block(&x, &p->wake_only);
+        if (!p->start_block) {
             set_state(&x, PIANO_CPS_BUCK_HOLD);
-            s->errors = 0; s->tries = 0; s->start_tries = 0; s->ocp_strikes = 0; s->start_sent = 0;
+            s->errors = 0; s->tries = 0; s->start_tries = 0; s->start_comps = 0; s->ocp_strikes = 0; s->start_sent = 0;
             s->hold_icl_ma = sys->buck_icl_set_ma;   /* the input row (5 V or fixed 9 V) the buck holds until the word is ACKed */
             s->hold_fcc_ma = sys->buck_fcc_set_ma;
             s->req_word = 0; s->prev_req_word = 0; s->req_mv = 0; s->qc_pulses_want = 0; s->exit_reason = 0; s->exit_faults = 0;
             s->active_src = sys->src_kind;
             s->active_attach = sys->attach_seq;
             s->active_service = sys->service_generation;
-            s->mca_authority = c->mca && sys->mca_entry && (c->fast || !sys->contract_valid);
+            s->mca_authority = c->mca && sys->mca_entry && (c->fast || !sys->contract_valid || qc_kind(sys->src_kind));
             s->parallel_managed = c->mca && c->fast && sys->src_kind == PIANO_CPS_SRC_PPS;
             s->qc_stalls = s->buck_step = 0;
             s->pps_confirmed_ms = s->pps_sent_ms = 0;
@@ -897,9 +1010,28 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
             const int contract = sys->contract_valid && sys->contract_pps &&
                                  iabs((int32_t)sys->contract_mv - (int32_t)s->req_mv) <= START_CONTRACT_MV;
             if ((s->mca_authority || contract) && pps_response(&x, START_BUS_BELOW_MV)) {
-                s->pps_confirmed_ms = sys->pps_ack_ms;
-                set_state(&x, PIANO_CPS_ENABLING);
-                break;
+                if (start_vbus_headroom_ok(&x)) {
+                    s->pps_confirmed_ms = sys->pps_ack_ms;
+                    set_state(&x, PIANO_CPS_ENABLING);
+                    break;
+                }
+                /* Compensate charger offset, cable drop, and discharge IR drop before enabling CHG_EN. */
+                const int32_t vbat = (x.c->mca && x.c->fast && !x.c->parity) ? effective_start_vbat_mv(sys) : sys->vbat_max_mv;
+                const int32_t goal = 2 * vbat + start_margin_goal_mv(&x);
+                const int32_t need = goal - sys->vbus_mv;
+                const uint32_t boost = need > 0 ? ((uint32_t)need + 19u) / 20u * 20u : 20u;
+                const uint32_t next_mv = s->req_mv + boost;
+                const uint32_t cap = start_bus_ceiling_mv(&x, start);
+                if (s->start_comps < START_COMP_MAX && next_mv > s->req_mv && next_mv <= cap && volt_free(&x)) {
+                    if (ask_pps(&x, next_mv, 0)) {
+                        s->start_comps++;
+                        break;
+                    }
+                }
+                if (s->start_comps >= START_COMP_MAX || next_mv > cap) {
+                    begin_exit(&x, PIANO_CPS_EXIT_START_FAIL, 0);
+                    break;
+                }
             }
             if (now >= s->request_ms + START_TIMEOUT_MS) {
                 request_error(&x);
@@ -939,8 +1071,12 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
     }
     case PIANO_CPS_ENABLING:
         if (!s->start_sent) {
-            if (s->mca_authority && !pps_response(&x, START_BUS_BELOW_MV)) {
+            if (s->active_src == PIANO_CPS_SRC_PPS && s->mca_authority && !pps_response(&x, START_BUS_BELOW_MV)) {
                 if (now >= s->state_ms + START_TIMEOUT_MS) begin_exit(&x, PIANO_CPS_EXIT_CONTRACT, 0);
+                break;
+            }
+            if (s->active_src == PIANO_CPS_SRC_PPS && !start_vbus_headroom_ok(&x)) {
+                set_state(&x, PIANO_CPS_SET_START);
                 break;
             }
             if (qc_kind(s->active_src)) {
@@ -972,9 +1108,16 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
         break;
     case PIANO_CPS_OPENING:
         if (now < s->next_ms) break;
+        if (c->mca && qc_kind(s->active_src) && !qc_measured_mv(&x)) {
+            if (sys->volt_pending && s->request_ms && now >= s->request_ms + VOLT_PENDING_MS) {request_error(&x); s->request_ms = now;}
+            break;
+        }
         if (drv->adc.ibus_ma > OPEN_IBUS_MA) {
+            const int32_t bus_mv = adc_has(drv, PIANO_CP_ADC_VBUS) ? drv->adc.vbus_mv : sys->vbus_mv;
+            const uint32_t delay = (sys->vbat_max_mv > 0 && bus_mv - 2 * sys->vbat_max_mv < OPENING_LOW_MARGIN_MV)
+                                 ? OPEN_STEP_MS : (c->mca ? CC_MCA_MS : CC_MS);
             set_state(&x, PIANO_CPS_CC);
-            s->next_ms = now + (c->mca ? CC_MCA_MS : CC_MS);
+            s->next_ms = now + delay;
             p->events |= PIANO_CPS_EV_OPENED;
             break;
         }
@@ -1075,7 +1218,8 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
         }
     }
     p->state = s->state;
-    p->mca_authority = s->mca_authority && s->state >= PIANO_CPS_ENABLING && s->state <= PIANO_CPS_CV;
+    p->mca_authority = s->mca_authority && s->active_src == PIANO_CPS_SRC_PPS &&
+                       s->state >= PIANO_CPS_ENABLING && s->state <= PIANO_CPS_CV;
     p->owns_volt = (uint8_t)(in_session(s->state) || s->state == PIANO_CPS_STOPPING);
     if (p->owns_volt) {
         p->out.req_valid |= PIANO_CP_REQ_BUCK;
@@ -1086,6 +1230,10 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
         p->out.buck_icl_ma = !s->parallel_managed ? 500u : s->state == PIANO_CPS_STOPPING ?
                              stop_buck_icl(s, now) : hold ? s->hold_icl_ma : kBuckIcl[gear];
         p->out.buck_fcc_ma = s->parallel_managed ? (hold && s->hold_fcc_ma ? s->hold_fcc_ma : kBuckFcc[gear]) : 500u;
+        if (s->mca_authority && sys->mca_blocked) {
+            p->out.buck_icl_ma = umin(p->out.buck_icl_ma, sys->buck_icl_set_ma);
+            p->out.buck_fcc_ma = umin(p->out.buck_fcc_ma, sys->buck_fcc_set_ma);
+        }
     }
     if (!p->ibat_target_ma) {p->ibat_target_ma = s->ibat_target_ma; p->ibus_target_ma = s->ibus_target_ma;}
     p->exit_reason = s->exit_reason;

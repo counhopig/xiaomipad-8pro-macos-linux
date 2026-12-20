@@ -36,6 +36,10 @@ namespace pianopower {
 constexpr uint32_t pdUp = 0x1fffffff;
 constexpr unsigned slots = 32;
 struct Frame {
+#if PIANO_POWER_USE_BQ27Z561
+    uint64_t at;
+    uint32_t drops;
+#endif
     uint32_t epoch, pd, size;
     uint8_t bytes[SM8750_CONTRACT_REQUEST_MAX];
 };
@@ -50,7 +54,8 @@ struct Runtime {
     // All accesses under lock, including from the DSP and PM callbacks.
     McaTicket ticket;
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
-    bool joined, running, supervised;
+    bool joined, running, supervised, pumpBusy;
+    uint64_t resumeAt;
 #endif
 };
 static Runtime runtime;
@@ -270,6 +275,10 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
 #endif
     if (runtime.up && runtime.count < slots) {
         Frame &f = runtime.inbox[(runtime.head + runtime.count++) % slots];
+#if PIANO_POWER_USE_BQ27Z561
+        f.at = uptimeMs();
+        f.drops = runtime.dropped;
+#endif
         f.epoch = runtime.epoch; f.pd = generation; f.size = size;
         memcpy(f.bytes, bytes, size);
     } else ++runtime.dropped;
@@ -615,9 +624,15 @@ static void dispatchPen(const Frame &f) {
 #endif
 
 #if PIANO_POWER_USE_BQ27Z561
-static uint32_t droppedFrames() {
+static bool inspectGuardLocked(const McaInput::GuardRead &, unsigned, const Frame *priorUcsi = nullptr);
+static uint32_t checkBusSource(uint64_t now, const Frame *priorUcsi = nullptr) {
     IOLockLock(runtime.lock);
-    uint32_t lost = runtime.dropped;
+    const uint32_t lost = runtime.dropped;
+    // Loss can advance the source generation. Honor replies queued before
+    // that loss, accounting for an earlier UCSI frame already off the ring.
+    const auto read = busInput.guardRead();
+    if (read.drops != lost) inspectGuardLocked(read,runtime.count,priorUcsi);
+    busInput.source.check(session.contract,now,lost);
     IOLockUnlock(runtime.lock);
     return lost;
 }
@@ -664,6 +679,12 @@ static void dispatch(const Frame &f, uint64_t now) {
         if (active() && control.busy()) {
             IOLockLock(runtime.lock);
             const bool consumed = control.receive(f.bytes,f.size,now,floorEvent == runtime.events);
+            // Stop may precede the first I2C tick. A reply received after
+            // withdrawal cannot schedule a new voltage observation.
+            if (consumed && runtime.ticket.pump && (!runtime.running || !runtime.joined ||
+                !runtime.ticket.until || runtime.ticket.event != runtime.events ||
+                __atomic_load_n(&pdStop,__ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend,__ATOMIC_RELAXED)))
+                mcaPump.suppressReadback();
             if (consumed && runtime.ticket.id != control.request()) runtime.ticket = {};
             IOLockUnlock(runtime.lock);
             if (consumed) { controlChanged = true; return; }
@@ -686,10 +707,11 @@ static void dispatch(const Frame &f, uint64_t now) {
     if (pbat_le32(f.bytes) == SM8750_CONTRACT_OWNER) {
 #if PIANO_POWER_USE_BQ27Z561
         const auto prior = c.seq;
-        busInput.source.check(c, now, droppedFrames());
+        checkBusSource(now,&f);
 #endif
         int change = sm8750_contract_receive(&c, now, f.bytes, f.size);
 #if PIANO_POWER_USE_BQ27Z561
+        mcaPump.observeSource(c);
         if (prior != c.seq) sourceTrace(now,true);
         if (change < 0 || c.notify_pending) busInput.cancel(c);
         if (change == 2 && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE) publishedRating = true;
@@ -894,10 +916,10 @@ static bq27z561::GaugeReading readPackBus(const unsigned pins[2], bool lockI2c5,
                 checks->pumpOff = cp.present && !cp.lastError && !cp.switching && !cp.bypass;
             }
         }
-        bus.close();
     } else {
         g.lastError = -12;
     }
+    bus.close();
     if (lockI2c5) piano_power_i2c5_unlock();
     return g;
 }
@@ -927,7 +949,7 @@ static void publishGaugeDiag(const char *key, const bq27z561::GaugeReading &g) {
 
 static void publishPumpDiag() {
     if (!cpBootOn || !runtime.service) return;
-    OSDictionary *d = OSDictionary::withCapacity(24);
+    OSDictionary *d = OSDictionary::withCapacity(48);
     if (!d) return;
     auto put = [&](const char *k, unsigned v) {
         if (OSNumber *n = OSNumber::withNumber(v, 32)) { d->setObject(k, n); n->release(); }
@@ -941,9 +963,44 @@ static void publishPumpDiag() {
     if (mcaPump.traceText()[0]) runtime.service->setProperty("McaPumpTrace", mcaPump.traceText());
 }
 
+// Worker only. Consume evidence before the last dequeue can expose an
+// empty ring to checkWrite, or before a gauge take discards the train.
+static bool inspectGuardLocked(const McaInput::GuardRead &read, unsigned count, const Frame *priorUcsi) {
+    if (!count || !read.prop || !cpBootOn || !active() || !session.ready ||
+        !runtime.up || runtime.epoch != session.epoch) return false;
+    // During I2C, project earlier port replies on copies. A canceled
+    // request can veto this transfer but cannot tag a new source.
+    auto port = session.port;
+    auto c = session.contract;
+    auto cancels = [&](const Frame &f) {
+        return sm8750_contract_receive(&c,f.at,f.bytes,f.size) < 0 || c.notify_pending ||
+               c.connector_event || c.seq != read.seq || c.generation != read.generation;
+    };
+    bool canceled = priorUcsi && cancels(*priorUcsi);
+    for (unsigned i = 0; i < count; ++i) {
+        const auto &f = runtime.inbox[(runtime.head+i) % slots];
+        if (f.epoch != session.epoch || f.pd != session.pd) continue;
+        const auto owner = pbat_le32(f.bytes);
+        if (owner == SM8750_CONTRACT_OWNER) {
+            canceled |= cancels(f);
+        } else if (owner == USBC_PAN_OWNER) {
+            canceled |= usbc_pan_receive(&port,f.bytes,f.size) == UsbcPanNotified;
+        } else if (McaInput::notified(f.bytes,f.size)) canceled = true;
+        const auto result = read.check(f,session.contract);
+        if (result == McaInput::GuardRead::Other) continue;
+        if (result == McaInput::GuardRead::Terminal) return false;
+        if (canceled) return true;
+        mcaPump.tripGuard(result == McaInput::GuardRead::Source);
+        auto &t = runtime.ticket;
+        if (t.pump && (mcaPump.guardOtg() || !isFloorWrite(t.prop,t.val))) t.until = 0;
+        return true;
+    }
+    return false;
+}
+
 // A port change may arrive while reading the two I2C buses. Only scalar
 // replies and successful UCSI transport ACKs carry no connector event.
-static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &sample, uint64_t now,
+static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &sample, uint64_t now,
                          McaProtection &health) {
     raiseUntil = sample.updated_ms + 1000;
     if (busInput.reviewDue() && reviewing()) {
@@ -958,35 +1015,48 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
         now = uptimeMs();
     }
     uint32_t pd;
-    bool stable = sm8750_qrtr_charger_pd(&pd) == pdUp && pd == session.pd;
+    const bool samePd = sm8750_qrtr_charger_pd(&pd) == pdUp && pd == session.pd;
     IOLockLock(runtime.lock);
-    stable = stable && runtime.up && runtime.epoch == session.epoch;
-    stable = stable && McaInput::onlyReplies(runtime.inbox, runtime.head, runtime.count);
+    now = uptimeMs();
+    const bool sameService = samePd && runtime.up && runtime.epoch == session.epoch;
+    inspectGuardLocked(busInput.guardRead(), runtime.count);
+    const bool stable = sameService && McaInput::onlyReplies(runtime.inbox, runtime.head, runtime.count, &busInput);
     busInput.source.check(session.contract, now, runtime.dropped);
     sample = session.contract;
     // A pending event might only be a completion. Withhold the rating
     // from this publication and leave the command for dispatch to resolve.
-    if (!stable && sample.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE)
+    if (!sameService) {
+        // The session copy predates the gauge reads. Never publish the old service's input.
+        sm8750_contract_invalidate(&sample, SM8750_CONTRACT_CHANGED, 0);
+        hasLastMcaReadings = false;
+    } else if (!stable && sample.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE)
         sm8750_contract_clear_source(&sample);
     McaReadings m{};
     reviewedEvent = runtime.events;
     const bool attemptedReview = busInput.inReview();
-    bool complete = busInput.take(b, input, sample, now, runtime.dropped, stable, &m);
+    uint64_t issued;
+    bool complete = busInput.take(b, input, sample, now, runtime.dropped, stable, &m, &issued);
     const uint32_t lost = runtime.dropped;
     IOLockUnlock(runtime.lock);
-    if (!reviewing()) return;
+    const bool allowed = reviewing();
+    if (cpBootOn) mcaPump.measure(now, session.pd, sample, complete && allowed ? &m : nullptr, issued);
+    if (!allowed) return nullptr;
     if (!complete) {
         // Withdraw to 100 mA cleanly without permanently latching inhibit when a
         // mid-review UCSI/PAN notification or PD contract upgrade interrupts the read.
         reportPolicy(McaDecision{attemptedReview || sample.valid ? "readings" : "source"});
-        return;
+        return nullptr;
     }
+    if (cpBootOn && stable && sample.linked && sample.status_valid && sample.connected && sample.sink &&
+        !sample.notify_pending && !sample.connector_event && !sample.quarantined)
+        mcaPump.reviewGuard(m);
     reviewedAt = sample.updated_ms;
     reviewedGeneration = sample.generation;
     reviewedDrops = lost;
+    control.observeQc(m.type);
     lastMcaReadings = m;
     hasLastMcaReadings = true;
-    mcaPump.updateVbus(int32_t(m.uv / 1000u), now);
+    mcaPump.observeLink(now, session.pd, sample, &m);
     const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
     const bool bypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED);
     const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
@@ -994,12 +1064,15 @@ static void takeBusInput(PbmState &b, InputStatus &input, Sm8750ChargeContract &
     now = uptimeMs();
     auto raw = mode != McaMode::Off ? busInput.source.unmapped(sample,now) : nullptr;
     if (!mcaPump.ownsVolt()) {
+        const bool allowFixed12 = !(cpBootOn && (mcaPump.switching() || mcaPump.ownsVolt() || mcaPump.mayStart()));
         reportPolicy(policy.evaluate(sample, session.port, m, health, now, control.expected(), limit, stop, raw,
                                      control.isHvOwned(), control.isHvFailed(), control.settlingHv(),
                                      control.activeHvKind(), control.isPpsFailed(),
                                      control.isBypassOwned(), control.isBypassFailed(), bypass,
-                                     control.settlingBypass() || control.bypassGrace(now)), &m, &health);
+                                     control.settlingBypass() || control.bypassGrace(now),
+                                     control.isHv12Failed(), allowFixed12), &m, &health);
     }
+    return &lastMcaReadings;
 }
 
 static bool pollDirectGauges(uint64_t now) {
@@ -1011,6 +1084,11 @@ static bool pollDirectGauges(uint64_t now) {
     const bool pumpLive = active() && cpBootOn && mcaPump.active();
     bool due = busInput.reviewDue() && reviewing();
     if (!forced && !due && now < directGaugeRefresh) return false;
+    IOLockLock(runtime.lock);
+    const auto stamp = pumpStamp();
+    const auto pendingGuard = busInput.guardRead();
+    runtime.ticket.pausePump();
+    IOLockUnlock(runtime.lock);
     directGaugeRefresh = now + (pumpLive ? pumpPeriodMs : kDirectGaugePeriodMs);
 
     const unsigned pinsA[2] = {PIANO_POWER_GAUGE_A_SDA, PIANO_POWER_GAUGE_A_SCL};
@@ -1035,13 +1113,15 @@ static bool pollDirectGauges(uint64_t now) {
     PbmState &b = session.battery;
     bool valid = false;
     ChargeView view;
+    const McaReadings *review = nullptr;
     if (bq27z561::populatePbmState(b, combined, externalOnline, view)) {
-        takeBusInput(b, view.input, c, now, health);
-        if (externalOnline && cpBootOn && mcaPump.switching() && mcaPump.adcValid() &&
+        review = takeBusInput(b, view.input, c, now, health);
+        if (externalOnline && c.status_valid && cpBootOn && mcaPump.switching() && mcaPump.adcValid() &&
             mcaPump.adcVbusMv() >= 4000 && mcaPump.adcIbusMa() > 0) {
-            int32_t buckUa = (hasLastMcaReadings && !mcaPump.buckPaused()) ? int32_t(lastMcaReadings.ua) : 0;
+            const int32_t buckUa = mcaPump.buckUa(uptimeMs());
             b.value[PbmUsbVoltage] = mcaPump.adcVbusMv() * 1000;
-            b.value[PbmUsbCurrent] = buckUa + mcaPump.adcIbusMa() * 1000;
+            const int32_t pumpUa = mcaPump.adcIbusMa() * 1000;
+            b.value[PbmUsbCurrent] = buckUa <= INT32_MAX - pumpUa ? buckUa + pumpUa : pumpUa;
             b.valid |= pagani_bm_bit(PbmUsbVoltage) | pagani_bm_bit(PbmUsbCurrent);
         }
         const int gaugeFields[4] = {PbmCapacity, PbmVoltage, PbmCurrent, PbmTemperature};
@@ -1063,32 +1143,82 @@ static bool pollDirectGauges(uint64_t now) {
         sm8750_adsp_health(&ah);
         IOLockLock(runtime.lock);
         const bool pRunning = runtime.joined && runtime.running;
+        if (pRunning && runtime.resumeAt) {
+            mcaPump.noteResume(runtime.resumeAt);
+            runtime.resumeAt = 0;
+        }
         const bool pOnline = session.ready && runtime.up && runtime.epoch == session.epoch && liveDomain(ah, session.pd);
         IOLockUnlock(runtime.lock);
         const bool pStop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
         const unsigned pLimit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
         const bool pHealthy = canIncrease(ah);
         now = uptimeMs();
-        auto raw = busInput.source.unmapped(session.contract, now);
-        const bool canStart = !control.busy() && !control.isHvOwned() && !control.blocked() &&
-                              !control.isBypassOwned() && !decision.wantBypass;
+        uint64_t sourceAt;
+        auto raw = busInput.source.unmapped(session.contract, now, &sourceAt);
+        // Always observe link/unplug/wake transitions even while Buck owns 9 V/12 V or bypass.
+        mcaPump.observeLink(now, session.pd, session.contract, hasLastMcaReadings ? &lastMcaReadings : nullptr);
+        mcaPump.setHostHvMv(control.hvVoltage());
+        const char *skip = mcaPump.active() ? nullptr : control.pumpStartBlock(decision.wantBypass);
+        // Only a later full review can borrow the buck's confirmed QC supply.
+        const bool trial = review && !mcaPump.active() && pOnline && pRunning && !pStop && pHealthy &&
+            mcaPump.boardDone() == McaBoardConfig::kAllDone && !mcaPump.mippsBusy() && !mcaPump.hwFaultLatched() && !mcaPump.guardStop() &&
+            control.canYieldQc(stamp, session.pd, session.contract, *review, decision);
+        if (trial) skip = nullptr;
+        auto checkQc = +[](const McaPumpStamp &before, unsigned limit) -> uint64_t {
+            Sm8750AdspHealth ah{};
+            sm8750_adsp_health(&ah);
+            uint32_t pd;
+            const bool ok = reviewing() && canIncrease(ah) && liveDomain(ah, session.pd) &&
+                            sm8750_qrtr_charger_pd(&pd) == pdUp && pd == session.pd;
+            IOLockLock(runtime.lock);
+            const auto now = uptimeMs();
+            const auto &link = session.contract;
+            const bool grant = ok && !mcaPump.guardStop() && before.same(pumpStamp()) && runtime.running && runtime.joined &&
+                !runtime.ticket.id && runtime.events == reviewedEvent && runtime.dropped == reviewedDrops &&
+                !__atomic_load_n(&pdStop, __ATOMIC_RELAXED) && !__atomic_load_n(&inputSuspend, __ATOMIC_RELAXED) &&
+                !__atomic_load_n(&manualBypass, __ATOMIC_RELAXED) && __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED) == limit &&
+                !link.notify_pending && !link.pd && now < raiseUntil && McaInput::timely(link, now) &&
+                policy.reviewCurrent(link, reviewedGeneration, reviewedAt, now);
+            IOLockUnlock(runtime.lock);
+            return grant ? now : 0;
+        };
         mcaPump.syncBuckFromControl(control.expected(), control.fccCurrent());
-        if (mcaPump.active() || canStart) {
+        if (!skip) {
+            auto checkGuard = [&]() {
+                IOLockLock(runtime.lock);
+                const bool stop = inspectGuardLocked(pendingGuard, runtime.count) || mcaPump.guardStop() ||
+                                  runtime.dropped != stamp.drops || !runtime.up || runtime.epoch != stamp.epoch;
+                IOLockUnlock(runtime.lock);
+                return stop;
+            };
             mcaPump.step(now, session.pd, session.contract,
-                         hasLastMcaReadings ? &lastMcaReadings : nullptr,
-                         health, raw, pLimit, pStop, awake != 0 || pRunning, !pRunning, pOnline, pHealthy);
+                         mcaPump.active() && hasLastMcaReadings ? &lastMcaReadings : review,
+                         health, raw, sourceAt, pLimit, pStop, awake != 0 || pRunning, !pRunning, pOnline, pHealthy, stamp, checkGuard,
+                         trial ? checkQc : nullptr);
+            if (trial) {
+                if (mcaPump.tookQc()) control.yieldQc();
+                else mcaPump.deferQcRise(decision);
+            } else if (review) mcaPump.deferBuckPps(decision, control.expected());
         }
+        mcaPump.noteAdmission(skip, now, c, review, health);
         if (mcaPump.active() && directGaugeRefresh > now + pumpPeriodMs)
             directGaugeRefresh = now + pumpPeriodMs;
         IOLockLock(runtime.lock);
-        runtime.supervised = control.dirty() || !mcaPump.sleepReady();
+        // A guard can also arrive during STOP, after the last raise check.
+        // Preserve an OTG indication before considering any 5 V handback.
+        inspectGuardLocked(pendingGuard, runtime.count);
+        runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
+        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady();
         if (!runtime.supervised) IOLockWakeup(runtime.lock, &runtime.supervised, false);
         IOLockUnlock(runtime.lock);
-        keepAwake(control.dirty() || mcaPump.active());
+        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady());
         publishPumpDiag();
     }
     if (!valid) {
+        IOLockLock(runtime.lock);
+        inspectGuardLocked(busInput.guardRead(),runtime.count);
         busInput.cancel(c);
+        IOLockUnlock(runtime.lock);
         reportPolicy(McaDecision::inhibit("pack"));
         sm8750_contract_clear_source(&c);
         invalidate();
@@ -1221,18 +1351,30 @@ static void pump(uint64_t now) {
     }
 #else
 #if PIANO_POWER_USE_BQ27Z561
-    const uint32_t lost = droppedFrames();
-    busInput.source.check(c, now, lost);
+    const uint32_t lost = checkBusSource(now);
     if (busInput.readSource(c, now, [](const uint8_t *p, unsigned size) {
             return sm8750_adsp_send(runtime.channel, p, size);
         })) return;
+    // next() can expire a contract. Serialize that decision, not GLINK.
+    IOLockLock(runtime.lock);
+    inspectGuardLocked(busInput.guardRead(),runtime.count);
 #endif
     unsigned n = sm8750_contract_next(&c, now, bytes);
 #if PIANO_POWER_USE_BQ27Z561
+    IOLockUnlock(runtime.lock);
     if (n && c.stage == Sm8750ContractStatus && c.in_flight == SM8750_CONTRACT_WRITE)
         busInput.source.begin(c, now, lost, pianoMcaOs4(sm8750_adsp_metadata_sha256()));
 #endif
-    if (n && sm8750_adsp_send(runtime.channel, bytes, n)) sm8750_contract_timeout(&c, now);
+    if (n && sm8750_adsp_send(runtime.channel, bytes, n)) {
+#if PIANO_POWER_USE_BQ27Z561
+        IOLockLock(runtime.lock);
+        inspectGuardLocked(busInput.guardRead(),runtime.count);
+#endif
+        sm8750_contract_timeout(&c, now);
+#if PIANO_POWER_USE_BQ27Z561
+        IOLockUnlock(runtime.lock);
+#endif
+    }
 #endif
 }
 
@@ -1338,6 +1480,10 @@ static void worker(void *, wait_result_t) {
                 break;
             }
             packet = runtime.inbox[runtime.head];
+#if PIANO_POWER_USE_BQ27Z561
+            if (pbat_le32(packet.bytes) == PBM_OWNER) inspectGuardLocked(busInput.guardRead(), 1);
+            if (pbat_le32(packet.bytes) == SM8750_CONTRACT_OWNER) runtime.ticket.pausePump();
+#endif
             runtime.head = (runtime.head + 1) % slots;
             --runtime.count;
             IOLockUnlock(runtime.lock);
@@ -1348,7 +1494,7 @@ static void worker(void *, wait_result_t) {
 #if PIANO_POWER_USE_BQ27Z561
         // Dispatch may already have revoked a published rating. Refresh
         // once even when a dropped event was noticed inside a UCSI reply.
-        busInput.source.check(session.contract, now, droppedFrames());
+        checkBusSource(now);
         if (publishedRating && !session.contract.valid) directGaugeRefresh = 0;
         const auto &c = session.contract;
         // A notification also signals command completion. Never raise
@@ -1359,14 +1505,23 @@ static void worker(void *, wait_result_t) {
             reviewedGeneration != c.generation || reviewedDrops != dropped || !reviewing()))
             reportPolicy({"expired"});
         exclusive = serviceControl(now,ready);
+        // A pending pump reply reserves GLINK. I2C watchdog, protection and stop still run.
+        const bool protect = (control.isPumpOp() || control.pumpUnresolved()) && mcaPump.active();
         // Drain replies that arrived during I2C before checking UCSI timeouts.
-        if (!exclusive && pollDirectGauges(now)) continue;
+        if ((!exclusive || protect) && pollDirectGauges(now)) continue;
 #endif
         if (ready && !exclusive) pump(now);
 #if PIANO_POWER_USE_BQ27Z561 && !PIANO_POWER_ALLOW_OPLUS_BATTMGR
-        if (ready && !exclusive) busInput.poll(session.contract, now, dropped, [](const uint8_t *p, unsigned n) {
-            return sm8750_adsp_send(runtime.channel, p, n);
-        }, reviewing(), mode == McaMode::Observe);
+        if (ready && !exclusive) {
+            const bool inspect = reviewing();
+            IOLockLock(runtime.lock);
+            inspectGuardLocked(busInput.guardRead(),runtime.count);
+            busInput.preparePoll(session.contract,now,dropped,inspect,mode == McaMode::Observe);
+            IOLockUnlock(runtime.lock);
+            busInput.sendPoll(now, [](const uint8_t *p, unsigned n) {
+                return sm8750_adsp_send(runtime.channel, p, n);
+            });
+        }
         // A blocked decision can still carry controls or a model budget.
         // Withdraw them when new requests or events replace the sample. Do not
         // revoke the independent, supervised ICL vote on a routine refresh.
@@ -1463,6 +1618,9 @@ static void worker(void *, wait_result_t) {
                 session.slowRefresh = 0;
                 session.contractRefresh = 0;
 #if PIANO_POWER_USE_BQ27Z561
+                mcaPump.noteSleepWake(slept);
+                runtime.resumeAt = wokeAt;
+                inspectGuardLocked(busInput.guardRead(),runtime.count);
                 busInput.source.changed(c);
                 busInput.reset(c);
                 ++runtime.controls;
@@ -1541,6 +1699,7 @@ public:
                 IOLockLock(r.lock);
                 ++r.events;
                 ++r.controls;
+                if (!r.running) r.resumeAt = pianopower::uptimeMs();
                 r.running = true;
                 pianopower::signal();
                 IOLockUnlock(r.lock);

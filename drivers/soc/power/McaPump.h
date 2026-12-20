@@ -88,8 +88,8 @@ class Sc8541Hw {
         return true;
     }
 
-    template<class Bus>
-    bool writeChecked(Bus &bus, uint8_t reg, uint8_t mask, uint8_t value) {
+    template<class Bus, class Check = bool()>
+    bool writeChecked(Bus &bus, uint8_t reg, uint8_t mask, uint8_t value, const Check *check = nullptr) {
         if (lost_ || !present_) return false;
         if (!writeAllowed(reg, mask, value, wdSaved_)) { fail(PIANO_CP_FAULT_REFUSED); return false; }
         uint8_t old = 0, back = 0;
@@ -100,10 +100,12 @@ class Sc8541Hw {
             if (again != old) { fail(PIANO_CP_FAULT_READBACK); return false; }
         }
         const uint8_t next = uint8_t((old & ~mask) | value);
+        const bool raise = reg == PIANO_CP_REG_BUSOCP && (next & 31) > (old & 31);
+        if (raise && (!check || (*check)())) return false;
         if (!writeRegRaw(bus, reg, next)) return false;
         if (!readReg(bus, reg, &back)) return false;
         if ((back & mask) != value) { fail(PIANO_CP_FAULT_READBACK); return false; }
-        return true;
+        return reg != PIANO_CP_REG_BUSOCP || !check || !(*check)();
     }
 
     template<class Bus>
@@ -117,6 +119,15 @@ class Sc8541Hw {
     }
 
 public:
+    enum class PollResult { Quiet, Unplug, Protection };
+    // No register was read. Preserve pending faults and any guard in progress.
+    void mapFailed(bool missedStop) {
+        ctrl2Valid_ = statValid_ = false;
+        adc_.valid = 0;
+        if (missedStop) stopProven_ = false;
+        faults_ |= PIANO_CP_FAULT_BUS;
+    }
+
     bool present() const { return present_; }
     bool lost() const { return lost_; }
     bool switching() const { return switching_; }
@@ -124,7 +135,6 @@ public:
     bool stopPending() const { return guardAtMs_ != 0; }
     uint32_t busOcpMa() const { return busocpMa_; }
     uint32_t faults() const { return faults_; }
-    const uint8_t *stat() const { return stat_; }
     const piano_cp_adc &adc() const { return adc_; }
     bool kickDue(uint64_t now) const { return switching_ && now >= lastKickMs_ + PIANO_CP_KICK_MS; }
     bool guardDue(uint64_t now) const { return guardAtMs_ && now >= guardAtMs_; }
@@ -174,14 +184,15 @@ public:
     }
 
     template<class Bus>
-    void poll(Bus &bus) {
+    PollResult poll(Bus &bus) {
+        statValid_ = false;
         uint8_t ctrl2 = 0;
         ctrl2Valid_ = readReg(bus, PIANO_CP_REG_CTRL2, &ctrl2);
         chgEn_ = ctrl2Valid_ && (ctrl2 & PIANO_CP_CHG_EN) != 0;
         if (chgEn_) stopProven_ = false;
         if (!switching_ && !chgEn_) {
             adc_.valid = 0;
-            return;
+            return PollResult::Quiet;
         }
         statValid_ = readStatus(bus, stat_);
         bool fault = ctrl2Valid_ && enabledSeen_ && !chgEn_;
@@ -189,9 +200,15 @@ public:
             for (unsigned i = 0; i < sizeof(pianopower::kCpProtectionMask); ++i)
                 fault |= ((stat_[i] | stat_[i + sizeof(pianopower::kCpProtectionMask)]) & pianopower::kCpProtectionMask[i]) != 0;
         }
-        if (fault) faults_ |= PIANO_CP_FAULT_HW;
         enabledSeen_ |= chgEn_;
-        readAdc(bus, &adc_);
+        const bool adcOk = readAdc(bus, &adc_);
+        // Only this poll may classify its own fault. A prior command fault must reach fill().
+        if (!fault) return PollResult::Quiet;
+        if (ctrl2Valid_ && statValid_ &&
+            McaPumpFaultLatch::isDetachSignature(faults_ | PIANO_CP_FAULT_HW, stat_, adcOk, adc_.vbus_mv))
+            return faults_ ? PollResult::Quiet : PollResult::Unplug;
+        faults_ |= PIANO_CP_FAULT_HW;
+        return PollResult::Protection;
     }
 
     template<class Bus>
@@ -209,12 +226,12 @@ public:
         return true;
     }
 
-    template<class Bus>
-    bool setBusOcp(Bus &bus, uint32_t ma, uint64_t now) {
+    template<class Bus, class Check>
+    bool setBusOcp(Bus &bus, uint32_t ma, uint64_t now, const Check &check) {
         if (ma < PIANO_CP_BUSOCP_MIN_MA) ma = PIANO_CP_BUSOCP_MIN_MA;
         if (ma > PIANO_CP_BUSOCP_MAX_MA) ma = PIANO_CP_BUSOCP_MAX_MA;
         ma = PIANO_CP_BUSOCP_MIN_MA + (ma - PIANO_CP_BUSOCP_MIN_MA) / 250u * 250u;
-        if (!writeChecked(bus, PIANO_CP_REG_BUSOCP, 0x9f, PIANO_CP_ENC_BUSOCP(ma))) {
+        if (!writeChecked(bus, PIANO_CP_REG_BUSOCP, 0x9f, PIANO_CP_ENC_BUSOCP(ma), &check)) {
             if (switching_ || lost_) stop(bus, now, 0x4f435053u);
             return false;
         }
@@ -222,8 +239,8 @@ public:
         return true;
     }
 
-    template<class Bus>
-    bool start(Bus &bus, uint32_t busocpMa, uint64_t now) {
+    template<class Bus, class Check>
+    bool start(Bus &bus, uint32_t busocpMa, uint64_t now, const Check &check) {
         if (lost_ || !present_ || switching_ || guardAtMs_) return false;
         uint8_t usbovp = 0;
         if (!readReg(bus, PIANO_CP_REG_USBOVP, &usbovp)) return false;
@@ -256,7 +273,7 @@ public:
             {PIANO_CP_REG_ADC_CTRL1,  0xc3, PIANO_CP_ADC_EN},
         };
         for (const auto &w : seq) {
-            if (!writeChecked(bus, w.reg, w.mask, w.value)) { stop(bus, now, 0x41524d00u); return false; }
+            if (!writeChecked(bus, w.reg, w.mask, w.value, &check)) { stop(bus, now, 0x41524d00u); return false; }
         }
         busocpMa_ = ocp;
         ctrl2ShadowValid_ = false;
@@ -275,7 +292,9 @@ public:
             return false;
         }
         statValid_ = false;
-        if (!writeRegRaw(bus, PIANO_CP_REG_CTRL2, uint8_t(ctrl2Shadow_ | PIANO_CP_CHG_EN))) {
+        // The check releases the runtime lock before I2C. If the veto
+        // arrived after that point, the transfer may already have applied.
+        if (check() || !writeRegRaw(bus, PIANO_CP_REG_CTRL2, uint8_t(ctrl2Shadow_ | PIANO_CP_CHG_EN)) || check()) {
             stop(bus, now, 0x43484745u);
             return false;
         }
@@ -367,8 +386,17 @@ class McaPump {
 
     uint32_t attachSeq_ = 0;
     McaBoardConfig boardCfg_{};
+    McaPumpFaultLatch hwLatch_{};
+    McaPumpAdmission admission_{};
     bool wasConnected_ = false;
     bool pdVerified_ = false;
+    static_assert(McaPumpFaultLatch::kHwFaultBit == PIANO_CP_FAULT_HW, "HW fault bit mismatch");
+    static_assert(McaPumpFaultLatch::kStatBytes == PIANO_CP_STAT_BYTES, "STAT byte count mismatch");
+    static_assert(McaPumpFaultLatch::kProtMask[0] == kCpProtectionMask[0] &&
+                  McaPumpFaultLatch::kProtMask[1] == kCpProtectionMask[1] &&
+                  McaPumpFaultLatch::kProtMask[2] == kCpProtectionMask[2] &&
+                  McaPumpFaultLatch::kProtMask[3] == kCpProtectionMask[3] &&
+                  McaPumpFaultLatch::kProtMask[4] == kCpProtectionMask[4], "protection mask mismatch");
 
     // HyperOS 4 MiPPS 67 W authenticator
     PianoMippsKeys mippsKeys_{};
@@ -377,8 +405,7 @@ class McaPump {
     bool needPdoRefresh_ = false;
     uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0;
     uint64_t mippsWaitUntil_ = 0;
-    uint32_t cachedApdoMin_ = 0, cachedApdoMax_ = 0, cachedApdoMa_ = 0;
-    uint32_t lastApdoMaxMv_ = 0, lastApdoMa_ = 0;
+    McaPumpOffer offer_{};
     uint32_t peakBusMw_ = 0, peakVbusMv_ = 0, peakIbusMa_ = 0;
     int32_t peakIbatMa_ = 0;
 
@@ -387,19 +414,35 @@ class McaPump {
     uint32_t setIcl_ = 100, setFcc_ = 500;
     bool buckReadbackOk_ = false;
     uint32_t ppsPendingWord_ = 0, ppsTakenWord_ = 0;
-    uint64_t ppsAckMs_ = 0, ppsBusMs_ = 0;
+    uint64_t ppsAckMs_ = 0;
     uint8_t qcPendingPulse_ = 0;
     int32_t qcPulsesTaken_ = 0;
-    uint64_t qcAckMs_ = 0, qcBusMs_ = 0;
-    bool needVbusRead_ = false;
+    uint64_t qcAckMs_ = 0;
+    bool needVbusRead_ = false, suppressReadback_ = false;
+    bool guardStop_ = false, guardOtg_ = false;
     bool needHandback5v_ = false;
     bool needRestoreIcl100_ = false;
+    // The last ACK is not a readback of a later, unanswered write. These
+    // obligations survive STOPPING, attach changes and controller resets.
+    bool oweIcl0_ = false, oweFcc500_ = false, raised_ = false, mustStop_ = false;
+    bool correcting() const { return oweIcl0_ || oweFcc500_; }
     uint32_t handbackProp_ = 0x21019u;
-    int32_t freshVbusMv_ = 0;
-    uint64_t freshVbusAt_ = 0;
+    McaPumpBus bus_{};
     bool opInFlight_ = false;
-    uint32_t opProp_ = 0;
+    uint32_t opProp_ = 0, opService_ = 0;
+    // A single step can queue two buck votes and a voltage request. Keep
+    // their own clocks when an earlier request holds the controller.
+    struct Grant {
+        McaPumpStamp stamp;
+        McaPumpOffer source;
+        uint64_t at, classAt;
+        uint32_t type, phase, attach;
+    } iclGrant_{}, fccGrant_{}, voltGrant_{}, sending_{};
+    McaPumpStamp owner_{};
+    uint32_t ownerService_ = 0, inheritedType_ = 0, inheritedGeneration_ = 0;
+    bool ownerPd_ = false, disconnected_ = false, uncertain_ = false;
     bool mayStartCached_ = false;
+    unsigned hostHvMv_ = 5000;
 
     char traceBuf_[1024] = {};
     size_t traceLen_ = 0;
@@ -422,19 +465,21 @@ class McaPump {
     }
 
     template<class Fn>
-    void withI2c5(Fn fn) {
+    bool withI2c5(Fn fn) {
         const unsigned pins[2] = {PIANO_POWER_GAUGE_A_SDA, PIANO_POWER_GAUGE_A_SCL};
         sm8750tlmm::I2cBus bus;
         piano_power_i2c5_lock();
-        if (bus.map(PIANO_POWER_TLMM, pins)) {
+        const bool mapped = bus.map(PIANO_POWER_TLMM, pins);
+        if (mapped) {
             sm8750i2c::I2cTiming timing = sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs);
             nanoseconds_to_absolutetime(100000ULL, &timing.busFree);
             nanoseconds_to_absolutetime(50000000ULL, &timing.stretch);
             bus.take(timing);
             fn(bus);
-            bus.close();
         }
+        bus.close();   // SDA can have mapped even if SCL did not
         piano_power_i2c5_unlock();
+        return mapped;
     }
 
     static bool bestApdo(const Sm8750ChargeContract &c, const uint32_t (*unmapped)[3],
@@ -495,22 +540,71 @@ public:
 
     bool enabled() const { return enabled_; }
     bool boardCfgEnabled() const { return boardCfg_.enabled; }
-    bool active() const { return plan_.owns_volt || hw_.switching() || hw_.stopPending() || needHandback5v_ || needRestoreIcl100_; }
-    bool ownsVolt() const { return plan_.owns_volt != 0 || needHandback5v_ || needRestoreIcl100_; }
-    bool mayStart() const { return enabled_ && mayStartCached_; }
+    bool active() const { return ownsVolt() || switching() || hw_.stopPending(); }
+    bool ownsVolt() const {
+        // A reset can finish the session before a write settles. Keep
+        // observing intervening detach events and preserve the old votes.
+        const bool pending = opInFlight_ && (opProp_ == kPropIcl || opProp_ == kPropFcc ||
+            opProp_ == kPropPps || opProp_ == kPropQcPulse || opProp_ == kPropPdFixed || opProp_ == kPropQcVolt);
+        return plan_.owns_volt || pending || correcting() || raised_ || needHandback5v_ || needRestoreIcl100_;
+    }
+    bool mayStart() const { return enabled_ && !hwLatch_.latched && hostHvMv_ <= 10000u && mayStartCached_; }
     bool mippsBusy() const { return enabled_ && (mippsActive_ || piano_mipps_cleanup_pending(&mipps_)); }
     bool boardConfigured() const { return boardCfg_.configured(); }
+    bool hwFaultLatched() const { return hwLatch_.latched; }
     uint8_t boardDone() const { return boardCfg_.done; }
     uint8_t boardTries() const { return boardCfg_.tries; }
-    void setBoardGeneration(uint32_t serviceGen) { boardCfg_.setGeneration(serviceGen); }
-    void cancelPendingOp() { opInFlight_ = false; opProp_ = 0; }
+    void setBoardGeneration(uint32_t serviceGen) {
+        if (serviceGen != boardCfg_.gen) mayStartCached_ = false;
+        boardCfg_.setGeneration(serviceGen);
+    }
+    void setHostHvMv(unsigned mv) { hostHvMv_ = mv; }
+    // An idle worker can miss every sleeping tick between kOff and kOn.
+    void noteResume(uint64_t at) {
+        if (st_.was_awake && st_.awake_since_ms < at) st_.awake_since_ms = at;
+        mayStartCached_ = false;
+    }
+    void noteSleepWake(uint64_t sleptMs) { hwLatch_.noteSleepWake(sleptMs); }
+    void observeLink(uint64_t now, uint32_t serviceGen, const Sm8750ChargeContract &c, const McaReadings *m) {
+        if (!enabled_) return;
+        setBoardGeneration(serviceGen);
+        hwLatch_.setGeneration(serviceGen);
+        bus_.observe(now, serviceGen, c);
+        if (!offer_.same(now, serviceGen, c)) offer_ = {};
+        if (!McaPumpAdmission::adapter(now, c, m) || !McaInput::timely(c, now) || (c.pd && !offer_.ma))
+            mayStartCached_ = false;
+        if (!c.linked || !c.connected || !c.sink || !c.pd || c.connector_event || c.quarantined ||
+            serviceGen != mippsServiceGen_) {
+            pdVerified_ = false;
+            mippsAttempted_ = false;
+        }
+        const bool connected = c.connected && c.sink;
+        const int32_t liveVbusMv = m ? int32_t(m->uv / 1000u) : (hw_.adc().valid ? hw_.adc().vbus_mv : 0);
+        const bool sourceKnown = connected && (c.pd || (m && m->type >= 1));
+        if (hwLatch_.observeLink(connected, liveVbusMv, now, sourceKnown, c.pd)) {
+            trace("hw-fault-cleared-unplug");
+        }
+    }
+    void cancelPendingOp() { bus_.reading = false; opInFlight_ = false; opProp_ = 0; }
+    void suppressReadback() { suppressReadback_ = true; }
+    bool sameOpService(uint32_t svc) const { return !opInFlight_ || opService_ == svc; }
     bool takePdoRefresh() { bool r = needPdoRefresh_; needPdoRefresh_ = false; return r; }
-    bool sleepReady() const { return !enabled_ || (plan_.sleep_ready && !hw_.switching() && !hw_.stopPending() && !needHandback5v_ && !needRestoreIcl100_ && !piano_mipps_cleanup_pending(&mipps_)); }
+    bool sleepReady() const {
+        // The finish tick leaves sleep_ready clear for its handback.
+        // active() holds it through the final ACK, even between gauge ticks.
+        return !enabled_ || ((plan_.sleep_ready || plan_.handback) && !active() && !piano_mipps_cleanup_pending(&mipps_));
+    }
     bool switching() const { return hw_.switching() || hw_.chgEn(); }
     bool adcValid() const { return hw_.adc().valid != 0; }
     int32_t adcVbusMv() const { return hw_.adc().vbus_mv; }
     int32_t adcIbusMa() const { return hw_.adc().ibus_ma; }
-    bool buckPaused() const { return setIcl_ == 0u; }
+    int32_t buckUa(uint64_t now) const {
+        if (opInFlight_ && (opProp_ == kPropIcl || opProp_ == kPropFcc || opProp_ == kPropPps || opProp_ == kPropQcPulse))
+            return 0;
+        if (!setIcl_ || wantIcl_ != 0xffffffffu || wantFcc_ != 0xffffffffu || ppsPendingWord_ ||
+            qcPendingPulse_ || needHandback5v_ || needRestoreIcl100_) return 0;
+        return bus_.current(now);
+    }
     const char *stateName() const { return piano_cp_state_name(st_.state); }
     const char *exitName() const { return piano_cp_exit_name(st_.exit_reason); }
     const char *traceText() const { return traceBuf_; }
@@ -523,18 +617,122 @@ public:
         }
     }
 
-    void updateVbus(int32_t mv, uint64_t now) {
-        if (mv >= 4000) {
-            freshVbusMv_ = mv;
-            freshVbusAt_ = now;
-            if (ppsAckMs_ && now >= ppsAckMs_) ppsBusMs_ = now;
-            if (qcAckMs_ && now >= qcAckMs_) qcBusMs_ = now;
+    void measure(uint64_t now, uint32_t serviceGen, const Sm8750ChargeContract &c,
+                 const McaReadings *m, uint64_t issued) {
+        bus_.observe(now, serviceGen, c);
+        if (m && issued <= now && !c.notify_pending) {
+            bus_.pair(issued, *m);
+            if (inheritedType_ && ownsVolt() && m->type != inheritedType_) {
+                uncertain_ = true;
+                revokeRaises();
+            }
         }
+    }
+
+    bool guardStop() const { return guardStop_; }
+    bool guardOtg() const { return guardOtg_; }
+    void tripGuard(bool otg) {
+        guardStop_ = true;
+        guardOtg_ |= otg;
+        mayStartCached_ = false;
+        mustStop_ |= plan_.owns_volt;
+        needVbusRead_ = false;
+        suppressReadback();
+        revokeRaises();
+    }
+    // A later complete clean review can lift the veto. The running
+    // session still owes its stop, even if the new review arrived first.
+    void reviewGuard(const McaReadings &m) {
+        if (!m.wet && !m.suspend && !m.otg && !mustStop_ && !switching() && !hw_.stopPending())
+            guardStop_ = guardOtg_ = false;
+    }
+    void revokeRaises() {
+        // The send deadline bars retries. A possible write keeps its own
+        // completion deadline while the hardware safety checks continue.
+        if (wantIcl_ > 100) wantIcl_ = 0xffffffffu;
+        if (wantFcc_ > 500) wantFcc_ = 0xffffffffu;
+        ppsPendingWord_ = qcPendingPulse_ = 0;
+        sending_.at = 0;
+    }
+    // Inspect every commit, even a detach and reattach in the same drain.
+    // The same adapter's natural RDO transition can advance generation.
+    void observeSource(const Sm8750ChargeContract &c) {
+        if (!ownerService_ || !ownsVolt()) return;
+        if (inheritedType_ && c.status_valid && c.generation != inheritedGeneration_) uncertain_ = true;
+        // STATUS invalidates the published RDO until VERIFY and ACK commit
+        // the replacement. Only a continuous sink can bridge that gap.
+        if (c.connector_event || c.quarantined || !c.linked || (!c.status_valid &&
+            (c.stage == Sm8750ContractIdle || !c.stage_connected || !c.stage_sink || ownerPd_ != bool(c.stage_pd))))
+            uncertain_ = true;
+        if (c.status_valid && (!c.connected || !c.sink || ownerPd_ != bool(c.pd))) {
+            disconnected_ = true;
+            raised_ = false;
+            if (needHandback5v_) {
+                needHandback5v_ = false;
+                if (setIcl_ != 100) needRestoreIcl100_ = true;
+            }
+        }
+        if (disconnected_ || uncertain_) revokeRaises();
+    }
+    static bool guarded(uint32_t p, uint32_t v) {
+        return p == kPropPps || p == kPropQcPulse || (p == kPropIcl && v > 100) ||
+               (p == kPropFcc && v > 500) || ((p == kPropPdFixed || p == kPropQcVolt) && v == 5000);
+    }
+    // Exclusive upper bound for checkWrite. Only the worker reads the
+    // source tables. It freezes this deadline while holding runtime.lock.
+    uint64_t permitUntil(uint64_t now, uint32_t svc, const Sm8750ChargeContract &c, const McaSource &source,
+                         const McaPumpStamp &stamp, uint32_t p, uint32_t v) const {
+        if (guardOtg_ || !opInFlight_ || p != opProp_ || !stamp.clear || !c.linked || !c.connected || !c.sink ||
+            c.connector_event || c.quarantined || !sm8750_contract_status_fresh(&c,now) ||
+            uncertain_ || disconnected_ || ownerService_ != svc || ownerPd_ != bool(c.pd) ||
+            owner_.epoch != stamp.epoch || owner_.drops != stamp.drops) return 0;
+        uint64_t until = c.updated_ms + SM8750_CONTRACT_FRESH_MS + 1;
+        if (inheritedType_) {
+            if (c.notify_pending || c.generation != inheritedGeneration_ || !bus_.live || bus_.type != inheritedType_ ||
+                !McaPumpBus::recent(now, bus_.classAt)) return 0;
+            if (until > bus_.classAt + 5001) until = bus_.classAt + 5001;
+        }
+        if (p == kPropPdFixed || p == kPropQcVolt) {
+            if (!needHandback5v_ || p != handbackProp_ || v != 5000 || (p == kPropPdFixed) != ownerPd_) return 0;
+            return until < now+1000 ? until : now+1000;
+        }
+        if (guardStop_) return 0;
+        const Grant &g = sending_;
+        const auto &o = g.source;
+        if (!g.at || now < g.at || !g.stamp.same(stamp) || g.attach != attachSeq_ || st_.state != g.phase ||
+            svc != o.service || c.generation != o.generation || c.seq != o.seq || c.rdo != o.rdo ||
+            (p == kPropIcl && v != wantIcl_) || (p == kPropFcc && v != wantFcc_) ||
+            (p == kPropPps && v != ppsPendingWord_) || (p == kPropQcPulse && v != qcPendingPulse_)) return 0;
+        if (until > g.at+1000) until = g.at+1000;
+        if (!c.pd) {
+            if ((g.type != PIANO_CHG_T_HVDCP3_B && g.type != PIANO_CHG_T_HVDCP3P5) ||
+                !bus_.live || bus_.type != g.type || bus_.classAt < g.classAt ||
+                !McaPumpBus::recent(now,g.classAt) || !McaPumpBus::recent(now,bus_.classAt)) return 0;
+            if (until > g.classAt+5001) until = g.classAt+5001;
+        } else {
+            uint64_t at = 0;
+            const auto rows = o.grouped ? source.unmapped(c,now,&at) : nullptr;
+            uint32_t lo, hi, ma;
+            if (!o.same(now,svc,c) || o.observed != (o.grouped ? at : c.updated_ms) ||
+                !bestApdo(c,rows,lo,hi,ma) || lo != o.minMv || hi != o.maxMv || ma != o.ma) return 0;
+            if (o.grouped && until > at+5000) until = at+5000;
+            if (p == kPropPps) {
+                const unsigned mv = (v >> 16)*20u, req = (v & 65535u)*50u;
+                const bool verified = drv_.mipps_verified && drv_.post_start_verified;
+                if (!piano_cp_write_allowed(&cfg_,p,v,4) || mv < lo || mv > hi || req > ma ||
+                    (!verified && req > PIANO_CP_BUDGET_STANDARD_MA) ||
+                    (verified && drv_.source_budget_ma && req > drv_.source_budget_ma) ||
+                    mv*req > PIANO_CPS_POWER_MW*1000u) return 0;
+            }
+        }
+        return now < until ? until : 0;
     }
 
     bool nextMcaOp(uint64_t now, uint32_t &prop, uint32_t &val, bool &isWrite, uint8_t blob[16], uint8_t &blobLen) {
         blobLen = 0;
         if ((!enabled_ && !boardCfg_.enabled) || opInFlight_) return false;
+        suppressReadback_ = false;
+        opService_ = boardCfg_.gen;
         // 0. Stock board configuration on every ADSP charger generation (0x201c=1, 0x201a=OTG_CFG, 0x201b=0x708).
         if (boardCfg_.next(prop, val, isWrite, blob, blobLen)) {
             opInFlight_ = true; opProp_ = prop;
@@ -543,24 +741,36 @@ public:
         // When piano-power-cp=1 is off, never emit teardown, VBUS-read, MiPPS, or charge-pump ops.
         if (!enabled_) return false;
         // 1. Safe teardown / handback ops have highest priority.
+        if (correcting()) {
+            // Re-arm on the next protection tick after a rejection. Even
+            // a matching cached setpoint cannot substitute for this ACK.
+            if (wantIcl_ == 0) { prop = kPropIcl; val = 0; }
+            else if (oweFcc500_ && wantFcc_ == 500) { prop = kPropFcc; val = 500; }
+            else return false;
+            isWrite = true;
+            opInFlight_ = true; opProp_ = prop;
+            return true;
+        }
+        if (!plan_.owns_volt && (needHandback5v_ || needRestoreIcl100_) && (switching() || hw_.stopPending())) return false;
         if (needHandback5v_) {
             prop = handbackProp_; val = 5000u; isWrite = true;
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
-        if (needRestoreIcl100_) {
+        if (needRestoreIcl100_ && !plan_.owns_volt) {
             prop = 0x2008u; val = 100u; isWrite = true;
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
         if (needVbusRead_) {
-            prop = 0x20002u; val = 0; isWrite = false;
+            prop = kPropVbus; val = 0; isWrite = false;
+            bus_.reading = bus_.live;
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
         // 2. HyperOS 4 MiPPS 67 W authentication (runs while at 5 V before pump/HV).
         if (mippsActive_ && !mippsOpInFlight_ && now >= mippsWaitUntil_) {
-            const int attachOk = (wasConnected_ && attachSeq_ == mippsAttachSeq_ && boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
+            const int attachOk = (mippsAttempted_ && wasConnected_ && attachSeq_ == mippsAttachSeq_ && boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
             const int svcOk = (boardCfg_.gen == mippsServiceGen_) ? 1 : 0;
             PianoMippsRequest req{};
             piano_mipps_next(&mipps_, now, attachOk, svcOk, &req);
@@ -586,34 +796,38 @@ public:
             mippsWaitUntil_ = req.wait_until_ms;
             if (mipps_.state == PIANO_MIPPS_DONE) {
                 mippsActive_ = false;
-                pdVerified_ = (mipps_.verified != 0);
+                pdVerified_ = attachOk && mipps_.verified;
                 char msg[112];
                 snprintf(msg, sizeof(msg), "mipps-done v=%u id=%08x cmd=%u err=%s",
                          mipps_.verified, mipps_.adapter_id, mipps_.last_cmd, piano_mipps_error_name(mipps_.error));
                 trace(msg);
                 if (pdVerified_) {
-                    cachedApdoMin_ = cachedApdoMax_ = cachedApdoMa_ = 0;
+                    offer_ = {};
                     needPdoRefresh_ = true;
                 }
             }
         }
         if (!ownsVolt()) return false;
         if (wantIcl_ != 0xffffffffu && wantIcl_ != setIcl_) {
+            sending_ = iclGrant_;
             prop = 0x2008u; val = wantIcl_; isWrite = true;
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
         if (wantFcc_ != 0xffffffffu && wantFcc_ != setFcc_) {
+            sending_ = fccGrant_;
             prop = 0x2005u; val = wantFcc_; isWrite = true;
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
         if (ppsPendingWord_) {
+            sending_ = voltGrant_;
             prop = 0x21018u; val = ppsPendingWord_; isWrite = true;
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
         if (qcPendingPulse_) {
+            sending_ = voltGrant_;
             prop = 0x201du; val = qcPendingPulse_; isWrite = true;
             opInFlight_ = true; opProp_ = prop;
             return true;
@@ -622,9 +836,17 @@ public:
     }
 
     void onMcaOpDone(uint32_t prop, uint32_t val, bool isWrite, bool ok, uint64_t now,
-                     const uint8_t *data = nullptr, uint8_t dataLen = 0) {
+                     const uint8_t *data = nullptr, uint8_t dataLen = 0, bool unknown = false) {
+        const bool same = sameOpService(boardCfg_.gen);
         opInFlight_ = false;
         opProp_ = 0;
+        if (!same) {
+            // A reply or timeout from the old charger cannot configure or
+            // spend a retry on the replacement service.
+            if (prop == kPropCpState || prop == kPropOtgCfg || prop == kPropCidCfg) return;
+            if (isWrite && ok) unknown = true;
+            ok = false;
+        }
         if (mippsOpInFlight_) {
             mippsOpInFlight_ = false;
             uint8_t tmp[16] = {};
@@ -641,37 +863,55 @@ public:
             if (boardCfg_.done == McaBoardConfig::kAllDone) trace("board-cfg-ok(cp+otg+cid)");
             return;
         }
-        if (!isWrite && prop == 0x20002u) {
+        if (!isWrite && prop == kPropVbus) {
             needVbusRead_ = false;
-            if (ok && val >= 4000000u) {
-                freshVbusMv_ = int32_t(val / 1000u);
-                freshVbusAt_ = now;
-                if (ppsAckMs_) ppsBusMs_ = now;
-                if (qcAckMs_) qcBusMs_ = now;
-            }
+            bus_.direct(now, ok, val);
             return;
         }
+        if (isWrite) bus_.written(now, prop);
+        const bool voltage = prop == kPropPps || prop == kPropQcPulse;
+        if (isWrite && (ok || unknown) && (voltage || (prop == kPropIcl && val > 100) ||
+                                          (prop == kPropFcc && val > 500))) {
+            if (voltage && !disconnected_) raised_ = true;
+            if (unknown || !sending_.at || (voltage && suppressReadback_)) {
+                // A confirmed late vote is still a known value. Retain a
+                // live VBUS measurement without crediting start or pulses.
+                if (unknown && prop == kPropIcl) oweIcl0_ = true;
+                if (prop == kPropFcc) oweFcc500_ = true;
+                needVbusRead_ = voltage && ok && !suppressReadback_ && plan_.owns_volt && st_.state != PIANO_CPS_STOPPING;
+                if (voltage) ok = false;
+                mustStop_ = plan_.owns_volt;
+                revokeRaises();
+            }
+        }
         if (isWrite && (prop == 0x21019u || prop == 0x2011u) && val == 5000u) {
-            if (ok) {
+            if (ok && needHandback5v_ && !disconnected_ && !uncertain_) {
                 needHandback5v_ = false;
-                ppsTakenWord_ = 0; ppsAckMs_ = 0; ppsBusMs_ = 0;
-                qcPulsesTaken_ = 0; qcAckMs_ = 0; qcBusMs_ = 0;
+                raised_ = false;
+                ppsTakenWord_ = 0; ppsAckMs_ = 0;
+                qcPulsesTaken_ = 0; qcAckMs_ = 0;
                 if (setIcl_ != 100u) needRestoreIcl100_ = true;
                 trace("handback-5v-ok");
             }
             return;
         }
-        if (isWrite && prop == 0x2008u && needRestoreIcl100_ && val == 100u) {
+        if (isWrite && prop == 0x2008u && needRestoreIcl100_ && val == 100u && !plan_.owns_volt) {
             if (ok) { setIcl_ = 100u; buckReadbackOk_ = true; needRestoreIcl100_ = false; }
             return;
         }
         if (isWrite && prop == 0x2008u) {
             if (ok) { setIcl_ = val; buckReadbackOk_ = (val <= 500u); }
+            if (ok && !val) oweIcl0_ = false;
+            // A lost pause may have taken effect even when the last known
+            // value is 100. Restore only once the session has released it.
+            if (unknown && !val) needRestoreIcl100_ = true;
+            if (ok && !plan_.owns_volt && val != 100) needRestoreIcl100_ = true;
             wantIcl_ = 0xffffffffu;
             return;
         }
         if (isWrite && prop == 0x2005u) {
             if (ok) { setFcc_ = val; }
+            if (ok && val == 500) oweFcc500_ = false;
             wantFcc_ = 0xffffffffu;
             return;
         }
@@ -695,38 +935,43 @@ public:
         }
     }
 
+    template<class Check>
     void step(uint64_t now, uint32_t serviceGen, const Sm8750ChargeContract &c,
-              const McaReadings *m, const McaProtection &h, const uint32_t (*unmapped)[3],
-              unsigned userLimit, bool stop, bool awake, bool sleepPending, bool online, bool healthy) {
+              const McaReadings *m, const McaProtection &h, const uint32_t (*unmapped)[3], uint64_t sourceAt,
+              unsigned userLimit, bool stop, bool awake, bool sleepPending, bool online, bool healthy,
+              const McaPumpStamp &stamp, const Check &checkGuard,
+              uint64_t (*checkQc)(const McaPumpStamp &, unsigned) = nullptr) {
         if (!enabled_) return;
 
-        boardCfg_.setGeneration(serviceGen);
-
+        observeLink(now, serviceGen, c, m);
         const bool connected = c.connected && c.sink;
+        const bool sourceKnown = connected && (c.pd || (m && m->type >= 1));
         if (connected && !wasConnected_) {
             ++attachSeq_;
             pdVerified_ = false;
             mippsAttempted_ = false;
-            mippsActive_ = false;
-            mippsOpInFlight_ = false;
-            cachedApdoMin_ = cachedApdoMax_ = cachedApdoMa_ = 0;
-            memset(&mipps_, 0, sizeof(mipps_));
-            ppsTakenWord_ = 0; ppsAckMs_ = 0; ppsBusMs_ = 0;
-            qcPulsesTaken_ = 0; qcAckMs_ = 0; qcBusMs_ = 0;
+            offer_ = {};
+            if (!mippsActive_) memset(&mipps_, 0, sizeof(mipps_));
+            ppsTakenWord_ = 0; ppsAckMs_ = 0;
+            qcPulsesTaken_ = 0; qcAckMs_ = 0;
             ppsPendingWord_ = 0; qcPendingPulse_ = 0;
             wantIcl_ = wantFcc_ = 0xffffffffu;
         } else if (!connected && wasConnected_) {
             pdVerified_ = false;
             mippsAttempted_ = false;
-            cachedApdoMin_ = cachedApdoMax_ = cachedApdoMa_ = 0;
+            offer_ = {};
             ppsPendingWord_ = 0; qcPendingPulse_ = 0;
             wantIcl_ = wantFcc_ = 0xffffffffu;
-            if (setIcl_ == 0u || setIcl_ != 100u) needRestoreIcl100_ = true;
+            if (!plan_.owns_volt && setIcl_ != 100u) needRestoreIcl100_ = true;
         }
         wasConnected_ = connected;
+        const bool running = st_.state >= PIANO_CPS_BUCK_HOLD && st_.state <= PIANO_CPS_CV;
+        const bool sameSession = running && st_.active_attach == attachSeq_ && st_.active_service == serviceGen;
+        const bool admission = !active() && st_.state == PIANO_CPS_IDLE && McaInput::timely(c, now) &&
+                               McaPumpAdmission::adapter(now, c, m);
 
         // Start HyperOS 4 MiPPS authentication on eligible PD adapters (>5 V) before pump/HV starts.
-        if (mippsKeys_.count && !mippsAttempted_ && !mippsActive_ && !ownsVolt() &&
+        if (mippsKeys_.count && admission && !mippsAttempted_ && !mippsActive_ &&
             boardConfigured() && connected && c.pd && online && !stop && m &&
             m->type >= PIANO_CHG_T_PD && m->type <= PIANO_CHG_T_PD_VERIFY &&
             m->uv >= 4000000u && m->uv < 6000000u) {
@@ -748,7 +993,8 @@ public:
         }
 
         // 1. Hardware I2C pass: probe, kick watchdog, guard, poll CTRL2/STAT/ADC.
-        withI2c5([&](sm8750tlmm::I2cBus &bus) {
+        auto poll = Sc8541Hw::PollResult::Quiet;
+        bool ioOk = withI2c5([&](sm8750tlmm::I2cBus &bus) {
             if (!probed_) {
                 probed_ = true;
                 hw_.probe(bus);
@@ -756,14 +1002,24 @@ public:
             if (!hw_.present()) return;
             if (hw_.kickDue(now)) hw_.kick(bus, now);
             if (hw_.guardDue(now)) hw_.guard(bus, now);
-            hw_.poll(bus);
+            poll = hw_.poll(bus);
         });
+        if (!ioOk) hw_.mapFailed(false);
 
         // 2. Build PianoCpSys & piano_cp_in.
         hw_.fill(&drv_, now, enabled_ && online && healthy && !stop, pdVerified_);
+        const int32_t sysVbatNow = (h.pack[0].ok && h.pack[1].ok)
+            ? (h.pack[0].voltageMv > h.pack[1].voltageMv ? h.pack[0].voltageMv : h.pack[1].voltageMv) : 0;
+        if (poll == Sc8541Hw::PollResult::Unplug) trace("hw-detach-ignored");
+        // A command fault was latched when issued. Deliver it to the session exactly once.
+        const bool newlyLatched = poll == Sc8541Hw::PollResult::Protection &&
+            hwLatch_.recordHwFault(drv_.faults, drv_.stat_valid ? drv_.stat : nullptr, sourceKnown, c.pd,
+                                   drv_.adc.valid ? drv_.adc.vbus_mv : -1, drv_.adc.vout_mv, drv_.adc.vbat_mv, sysVbatNow);
+        if (newlyLatched) trace("hw-fault-latched");
+        if (hwLatch_.latched && !(drv_.faults & PIANO_CP_FAULT_HW) && st_.state != PIANO_CPS_STOPPING) drv_.lost = 1;
         if (cfg_.mipps) {
-            const bool willRun = mippsKeys_.count && connected && c.pd &&
-                (mippsActive_ || (mippsAttempted_ && mipps_.state == PIANO_MIPPS_DONE));
+            const bool willRun = mippsKeys_.count && connected && c.pd && mippsAttempted_ &&
+                (mippsActive_ || mipps_.state == PIANO_MIPPS_DONE);
             piano_mipps_fill_cp_in(&mipps_, willRun ? 1 : 0, &drv_);
             drv_.post_start_verified = drv_.mipps_verified;
         }
@@ -780,27 +1036,23 @@ public:
         y.soc_entry_max = uint8_t(targetSoc > 3 ? (targetSoc - 3 < PIANO_CPS_SOC_ENTRY ? targetSoc - 3 : PIANO_CPS_SOC_ENTRY) : 55);
         y.health_hold = 0;
 
-        // Source capability: PPS (mapped or unmapped OS4, retained across transient UCSI re-reads) or QC3-B/QC3.5.
-        uint32_t apdoMin = 0, apdoMax = 0, apdoMa = 0;
-        if (c.pd && bestApdo(c, unmapped, apdoMin, apdoMax, apdoMa)) {
-            cachedApdoMin_ = apdoMin;
-            cachedApdoMax_ = apdoMax;
-            cachedApdoMa_ = apdoMa;
-        } else if (connected && c.pd && cachedApdoMa_) {
-            apdoMin = cachedApdoMin_;
-            apdoMax = cachedApdoMax_;
-            apdoMa = cachedApdoMa_;
+        // Only a running session can bridge a temporary absence in the same publication.
+        const bool held = sameSession && st_.active_src == PIANO_CPS_SRC_PPS;
+        uint32_t lo = 0, hi = 0, ma = 0;
+        if ((admission || held) && c.pd && c.rdo && !c.notify_pending && bestApdo(c, unmapped, lo, hi, ma)) {
+            offer_ = {serviceGen, c.generation, c.seq, c.rdo, lo, hi, ma, c.valid ? c.updated_ms : sourceAt, !c.valid};
+            if (!offer_.same(now, serviceGen, c)) offer_ = {};
+        } else if (!held || (!c.notify_pending && (c.valid || unmapped))) {
+            offer_ = {};
         }
-        if (connected && c.pd && apdoMa) {
-            lastApdoMaxMv_ = apdoMax;
-            lastApdoMa_ = apdoMa;
+        y.mca_blocked = c.notify_pending || opInFlight_ || correcting();
+        if (offer_.ma) {
             y.src_kind = PIANO_CPS_SRC_PPS;
-            y.apdo_min_mv = apdoMin;
-            y.apdo_max_mv = apdoMax;
-            y.apdo_ma = apdoMa;
+            y.apdo_min_mv = offer_.minMv;
+            y.apdo_max_mv = offer_.maxMv;
+            y.apdo_ma = offer_.ma;
             y.mca_ready = 1;
             y.mca_entry = 1;
-            y.mca_blocked = 0;
             if (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE) {
                 y.contract_valid = 1;
                 y.contract_mv = c.mv;
@@ -809,7 +1061,9 @@ public:
                 if (sm8750_contract_decode(c.source_pdo, c.pdos, c.rdo, &d))
                     y.contract_pps = (d.protocol == SM8750_CONTRACT_PPS) ? 1 : 0;
             }
-        } else if (!c.pd && m && (m->type == PIANO_CHG_T_HVDCP3_B || m->type == PIANO_CHG_T_HVDCP3P5)) {
+        } else if ((admission || (sameSession && st_.active_src != PIANO_CPS_SRC_PPS)) && !c.pd && m &&
+                   McaPumpBus::recent(now, bus_.classAt) && bus_.type == m->type &&
+                   (m->type == PIANO_CHG_T_HVDCP3_B || m->type == PIANO_CHG_T_HVDCP3P5)) {
             y.src_kind = (m->type == PIANO_CHG_T_HVDCP3P5) ? PIANO_CPS_SRC_QC35 : PIANO_CPS_SRC_QC3B;
             y.mca_ready = 1;
             y.mca_entry = 1;
@@ -818,15 +1072,15 @@ public:
         y.pd_authenticated = pdVerified_ ? 1 : 0;
         y.mipps_cleanup_pending = (mippsActive_ || piano_mipps_cleanup_pending(&mipps_)) ? 1 : 0;
 
-        // Bus voltage/current: prefer freshVbusMv (updated by 0x20002 readback or McaReadings).
-        if (m && m->uv >= 4000000u) {
-            updateVbus(int32_t(m->uv / 1000u), now);
-        }
-        if (freshVbusMv_ >= 4000 && now - freshVbusAt_ <= 5000u) {
+        // ADC samples protect the switching converter. Only an MCA response
+        // can confirm a source request or measure the parallel buck share.
+        const uint64_t busAt = bus_.voltage(now);
+        const int32_t ua = buckUa(now);
+        if (busAt) {
             y.bus_valid = 1;
-            y.vbus_mv = freshVbusMv_;
-            y.ibus_ma = m ? int32_t(m->ua / 1000u) : (hw_.adc().valid ? hw_.adc().ibus_ma : 0);
-        } else if (hw_.adc().valid && hw_.adc().vbus_mv >= 4000) {
+            y.vbus_mv = bus_.mv;
+            y.ibus_ma = ua / 1000;
+        } else if (hw_.switching() && hw_.adc().valid && hw_.adc().vbus_mv >= 4000) {
             y.bus_valid = 1;
             y.vbus_mv = hw_.adc().vbus_mv;
             y.ibus_ma = hw_.adc().ibus_ma;
@@ -835,26 +1089,29 @@ public:
         // Buck state
         y.buck_icl_set_ma = setIcl_;
         y.buck_fcc_set_ma = setFcc_;
-        y.buck_pending = (opInFlight_ && (opProp_ == 0x2008u || opProp_ == 0x2005u)) ? 1 : 0;
+        y.buck_pending = opInFlight_ || correcting();
         y.buck_readback = buckReadbackOk_ ? 1 : 0;
-        if (m && m->ua > 0) {
+        if (ua >= 1000) {
             y.buck_ibus_valid = 1;
-            y.buck_ibus_ma = int32_t(m->ua / 1000u);
+            y.buck_ibus_ma = ua / 1000;
         }
 
         // Safety stop: wet port, OTG, suspended, or gauge alarms
         const bool packAlarm = (h.pack[0].ok && (h.pack[0].status & ((1u << 14) | bq27z561::kStatusFc | bq27z561::kStatusFd))) ||
                                (h.pack[1].ok && (h.pack[1].status & ((1u << 14) | bq27z561::kStatusFc | bq27z561::kStatusFd)));
         y.safety_stop = ((m && (m->wet || m->otg || m->suspend)) || !h.alertsClear[0] || !h.alertsClear[1] || packAlarm || stop || !healthy) ? 1 : 0;
+        if (checkGuard() || mustStop_ || (running && (uncertain_ || disconnected_ || owner_.epoch != stamp.epoch ||
+            owner_.drops != stamp.drops || owner_.controls != stamp.controls))) y.safety_stop = 1;
 
         // Voltage ACK tracking
         y.pps_taken_word = ppsTakenWord_;
         y.pps_ack_ms = ppsAckMs_;
-        y.pps_bus_ms = ppsBusMs_;
+        y.pps_bus_ms = ppsAckMs_ ? busAt : 0;
         y.qc_pulses_taken = qcPulsesTaken_;
+        y.qc_inherited = inheritedType_ && plan_.owns_volt;
         y.qc_ack_ms = qcAckMs_;
-        y.qc_bus_ms = qcBusMs_;
-        y.volt_pending = (opInFlight_ && (opProp_ == 0x21018u || opProp_ == 0x201du)) ? 1 : 0;
+        y.qc_bus_ms = busAt;
+        y.volt_pending = qcPendingPulse_ || opInFlight_ || correcting() || (st_.state == PIANO_CPS_IDLE && ownsVolt());
 
         // Gauges (both packs)
         const auto &a = h.pack[0], &b = h.pack[1];
@@ -875,26 +1132,64 @@ public:
             y.t_conn_dc = h.deciC[0] > h.deciC[1] ? h.deciC[0] : h.deciC[1];
         }
 
-        // Check mayStart before deciding
-        mayStartCached_ = piano_cp_may_start(&cfg_, &y, &drv_, &st_) != 0;
+        // During a QC takeover the worker must still own a live grant
+        // after the unlocked I2C poll, including at the exact expiry tick.
+        if (checkQc) {
+            const auto at = checkQc(stamp, userLimit);
+            if (!at || !ioOk || !bus_.voltage(at) || bus_.voltageAt != bus_.classAt ||
+                (y.src_kind != PIANO_CPS_SRC_QC3B && y.src_kind != PIANO_CPS_SRC_QC35)) {
+                y.mca_entry = y.mca_ready = 0;
+            } else y.now_ms = now = at;
+        }
+        // Check mayStart before deciding (never start 2:1 pump while host holds 12 V Fixed PD)
+        mayStartCached_ = !hwLatch_.latched && hostHvMv_ <= 10000u && piano_cp_may_start(&cfg_, &y, &drv_, &st_) != 0;
 
         const uint8_t was = st_.state;
+        const auto oldOcp = st_.busocp_ma;
+        const auto oldSet = st_.busocp_set;
+        const auto oldTime = st_.state_ms;
+        const auto oldBattery = st_.ibat_target_ma;
+        const auto oldBus = st_.ibus_target_ma;
+        const auto oldGear = st_.buck_step;
         piano_cp_decide(&cfg_, &y, &drv_, &st_, &plan_);
+        // A pending request cannot inherit the authorization of a lower
+        // current target, even if the source and phase have not changed.
+        if (opInFlight_ && (st_.ibat_target_ma < oldBattery || st_.ibus_target_ma < oldBus ||
+                            st_.buck_step < oldGear)) revokeRaises();
+        // Keep all protection decisions, including stricter OCP, while the
+        // transport is busy. Do not record a start or increase we withheld.
+        if (opInFlight_ && (plan_.out.action == PIANO_CP_ACT_START ||
+            (plan_.out.action == PIANO_CP_ACT_SET_BUSOCP && plan_.out.busocp_ma > drv_.busocp_ma))) {
+            if (plan_.out.action == PIANO_CP_ACT_START) {
+                st_.start_sent = 0;
+                st_.state_ms = oldTime;
+            }
+            st_.busocp_ma = oldOcp;
+            st_.busocp_set = oldSet;
+            plan_.out.action = PIANO_CP_ACT_NONE;
+        }
 
         // 3. Execute SC8541 hardware action over I2C5.
         if (plan_.out.action != PIANO_CP_ACT_NONE) {
-            withI2c5([&](sm8750tlmm::I2cBus &bus) {
+            const bool mapped = withI2c5([&](sm8750tlmm::I2cBus &bus) {
                 if (plan_.out.action == PIANO_CP_ACT_START) {
                     const uint32_t ocp = plan_.out.busocp_ma > PIANO_CP_BUSOCP_START_MA ? plan_.out.busocp_ma : PIANO_CP_BUSOCP_START_MA;
-                    hw_.start(bus, ocp, now);
+                    if (!hw_.start(bus, ocp, now, checkGuard)) ioOk = false;
                 } else if (plan_.out.action == PIANO_CP_ACT_STOP) {
                     hw_.stop(bus, now, 0x53455353u ^ plan_.out.stop_reason);
                 } else if (plan_.out.action == PIANO_CP_ACT_SET_BUSOCP) {
                     const uint32_t ocp = plan_.out.busocp_ma > PIANO_CP_BUSOCP_START_MA ? plan_.out.busocp_ma : PIANO_CP_BUSOCP_START_MA;
-                    hw_.setBusOcp(bus, ocp, now);
+                    if (!hw_.setBusOcp(bus, ocp, now, checkGuard)) ioOk = false;
                 }
             });
+            if (!mapped) {
+                hw_.mapFailed(plan_.out.action == PIANO_CP_ACT_STOP);
+                ioOk = false;
+            }
         }
+        // Command failures (e.g. hot die at start) have no associated poll sample.
+        if (hwLatch_.recordHwFault(hw_.faults(), nullptr, sourceKnown, c.pd, -1, 0, 0, y.vbat_max_mv))
+            trace("hw-fault-latched");
         if (hw_.switching() && hw_.adc().valid && hw_.adc().vbus_mv > 0 && hw_.adc().ibus_ma > 0) {
             const uint32_t mw = uint32_t(uint64_t(hw_.adc().vbus_mv) * uint64_t(hw_.adc().ibus_ma) / 1000u);
             if (mw > peakBusMw_) {
@@ -907,54 +1202,114 @@ public:
         }
 
         // 4. Queue requested MCA operations.
-        if (plan_.out.req_valid & PIANO_CP_REQ_BUCK) {
-            if (plan_.out.buck_icl_ma != setIcl_) wantIcl_ = plan_.out.buck_icl_ma;
-            if (plan_.out.buck_fcc_ma != setFcc_) wantFcc_ = plan_.out.buck_fcc_ma;
+        if (was == PIANO_CPS_IDLE && plan_.owns_volt) {
+            // The buck's 9 V was acknowledged before any pump pulse.
+            inheritedType_ = checkQc ? bus_.type : 0;
+            inheritedGeneration_ = c.generation;
+            if (inheritedType_) raised_ = true;
+            owner_ = stamp;
+            ownerService_ = serviceGen;
+            ownerPd_ = c.pd;
+            disconnected_ = uncertain_ = false;
         }
-        if ((plan_.out.req_valid & PIANO_CP_REQ_PPS) && plan_.pps_word &&
+        McaPumpOffer source = offer_;
+        if (!c.pd) source = {serviceGen,c.generation,c.seq,c.rdo,0,0,0,c.updated_ms,false};
+        const Grant g{stamp,source,now,bus_.classAt,bus_.type,st_.state,attachSeq_};
+        if (!opInFlight_ && (plan_.out.req_valid & PIANO_CP_REQ_BUCK)) {
+            if (wantIcl_ != plan_.out.buck_icl_ma) iclGrant_ = g;
+            if (wantFcc_ != plan_.out.buck_fcc_ma) fccGrant_ = g;
+            wantIcl_ = plan_.out.buck_icl_ma != setIcl_ ? plan_.out.buck_icl_ma : 0xffffffffu;
+            wantFcc_ = plan_.out.buck_fcc_ma != setFcc_ ? plan_.out.buck_fcc_ma : 0xffffffffu;
+        }
+        if (!opInFlight_ && (plan_.out.req_valid & PIANO_CP_REQ_PPS) && plan_.pps_word &&
             piano_cp_write_allowed(&cfg_, PIANO_CHG_PPS, plan_.pps_word, 4)) {
-            ppsPendingWord_ = plan_.pps_word;
+            if (ppsPendingWord_ != plan_.pps_word) { ppsPendingWord_ = plan_.pps_word; voltGrant_ = g; }
         }
-        if ((plan_.out.req_valid & PIANO_CPS_REQ_QC_PULSE) &&
+        if (!opInFlight_ && (plan_.out.req_valid & PIANO_CPS_REQ_QC_PULSE) &&
             piano_cp_write_allowed(&cfg_, PIANO_CHG_QC_PULSE, plan_.qc_pulse, 4)) {
-            qcPendingPulse_ = plan_.qc_pulse;
+            if (qcPendingPulse_ != plan_.qc_pulse) { qcPendingPulse_ = plan_.qc_pulse; voltGrant_ = g; }
         }
-        if (plan_.handback) {
-            handbackProp_ = (plan_.handback_prop == PIANO_CHG_QC_VOLT) ? 0x2011u : 0x21019u;
-            needHandback5v_ = true;
-            ppsPendingWord_ = 0;
-            qcPendingPulse_ = 0;
-            wantIcl_ = wantFcc_ = 0xffffffffu;
-        } else if (was == PIANO_CPS_STOPPING && (st_.state == PIANO_CPS_IDLE || st_.state == PIANO_CPS_LATCHED)) {
-            if (setIcl_ != 100u) needRestoreIcl100_ = true;
-            ppsPendingWord_ = 0;
-            qcPendingPulse_ = 0;
+        const bool finished = !plan_.owns_volt && (was == PIANO_CPS_STOPPING || (plan_.events & PIANO_CPS_EV_EXIT));
+        if (st_.state == PIANO_CPS_STOPPING || finished) {
+            revokeRaises();
+            needVbusRead_ = false;
+            // A pending FCC can occupy the entire pause window. Retain
+            // the requested zero until it gets its first chance to run.
+            if (!finished && !plan_.out.buck_icl_ma && setIcl_) wantIcl_ = 0;
+            if (setIcl_ > 500) oweIcl0_ = true;
+            if (setFcc_ > 500) oweFcc500_ = true;
+        }
+        if (!plan_.owns_volt) {
+            mustStop_ = false;
+            if ((plan_.handback || raised_) && !disconnected_) {
+                handbackProp_ = ownerPd_ ? kPropPdFixed : kPropQcVolt;
+                needHandback5v_ = true;
+            }
+            if (finished && setIcl_ != 100u) needRestoreIcl100_ = true;
             wantIcl_ = wantFcc_ = 0xffffffffu;
         }
+        if (oweIcl0_) wantIcl_ = 0;
+        if (oweFcc500_) wantFcc_ = 500;
 
-        // Poll VBUS every 250 ms while waiting for SET_START or OPENING PPS voltage to arrive.
-        if ((st_.state == PIANO_CPS_SET_START || st_.state == PIANO_CPS_OPENING) && ppsAckMs_ && !opInFlight_) {
-            needVbusRead_ = true;
-        }
+        // A QC read in the same millisecond as its pulse ACK needs a later sample.
+        // A new RDO can invalidate VBUS while ICL is zero before START.
+        const bool preStart = st_.state == PIANO_CPS_ENABLING && !st_.start_sent &&
+            st_.active_src == PIANO_CPS_SRC_PPS && y.mca_ready && !y.mca_blocked &&
+            !y.volt_pending && st_.req_word && st_.req_word == ppsTakenWord_ &&
+            ppsAckMs_ >= st_.pps_sent_ms && busAt < ppsAckMs_;
+        const bool waitPps = (st_.state == PIANO_CPS_SET_START || st_.state == PIANO_CPS_OPENING || preStart) && ppsAckMs_;
+        const bool waitQc = st_.state >= PIANO_CPS_SET_START && st_.state <= PIANO_CPS_CV &&
+                            st_.active_src != PIANO_CPS_SRC_PPS && y.mca_ready && !y.mca_blocked && busAt <= qcAckMs_;
+        if ((waitPps || waitQc) && !opInFlight_) needVbusRead_ = true;
+
+        // A failed action can invalidate an increase planned by this very step.
+        if (!ioOk || guardStop_) revokeRaises();
 
         // 5. Compact state transition trace for diagnostics.
         if (st_.state != was || plan_.events) {
-            char line[160];
-            if (st_.exit_faults) {
-                const uint8_t *s = hw_.stat();
-                snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d ibat=%d/%d ex=%s f=%x st=%02x%02x%02x%02x%02x/%02x%02x%02x%02x%02x",
+            char line[208];
+            if (st_.exit_faults && poll == Sc8541Hw::PollResult::Protection && drv_.stat_valid) {
+                const uint8_t *s = drv_.stat;
+                snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x st=%02x%02x%02x%02x%02x/%02x%02x%02x%02x%02x",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
                          st_.req_mv, st_.req_ma, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
+                         hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
                          y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults,
                          s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]);
             } else {
-                snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d ibat=%d/%d ex=%s f=%x",
+                snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
                          st_.req_mv, st_.req_ma, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
+                         hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
                          y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults);
             }
             trace(line);
         }
+    }
+
+    // Only consume the matching, unskipped review, never a queued or renewing vote.
+    void deferBuckPps(McaDecision &d, unsigned expected) const {
+        if (enabled_ && boardConfigured() && hw_.present() && !hwLatch_.latched &&
+            st_.state == PIANO_CPS_IDLE && !active() && plan_.wake_only &&
+            expected == 500 && d.safe && !d.fault && !d.wantBypass && !d.buckOffered &&
+            !d.hvActive && d.askHvKind == HvKind::Pps) {
+            d.askHvKind = HvKind::None;
+            d.ppsWord = 0;
+        }
+    }
+
+    bool tookQc() const { return inheritedType_ && (plan_.events & PIANO_CPS_EV_START); }
+    void deferQcRise(McaDecision &d) const {
+        if (plan_.wake_only && !active() && d.next > 500) d.next = 0;
+    }
+    void noteAdmission(const char *skip, uint64_t now, const Sm8750ChargeContract &c,
+                       const McaReadings *review, const McaProtection &h) {
+        const bool admitted = plan_.events & PIANO_CPS_EV_START;
+        const bool checked = !skip && (plan_.start_block || admitted);
+        const char *why = skip ? skip : admitted ? "none" : plan_.start_block ? plan_.start_block :
+            hwLatch_.latched ? "hw-latched" : (plan_.events & PIANO_CPS_EV_STUCK) ? "stuck" :
+            plan_.latched ? "latched" : (plan_.events & PIANO_CPS_EV_EXIT) ? "exit" : "active";
+        admission_.note(why, checked, skip != nullptr, now, c, review, h);
     }
 
     template<class PutNum, class PutText>
@@ -964,7 +1319,20 @@ public:
         put("Lost", hw_.lost() ? 1u : 0u);
         put("Switching", switching() ? 1u : 0u);
         put("OwnsVolt", ownsVolt() ? 1u : 0u);
+        // Keep the preflight bit separate from the decision after attach and wake processing.
         put("MayStart", mayStartCached_ ? 1u : 0u);
+        put("StartChecked", admission_.evaluated ? 1u : 0u);
+        text("MayStartBlock", admission_.current);
+        auto sample = [&](const char *key, const McaPumpAdmission::Sample &s) {
+            if (!s.reason) return;
+            char line[192];
+            snprintf(line, sizeof(line), "%s ms=%llu gen=%u seq=%u rdo=%08x type=%u mv=%u soc=%d/%d tdc=%d/%d",
+                     s.reason, (unsigned long long)s.atMs, s.generation, s.seq, s.rdo, s.type, s.busMv,
+                     s.socA, s.socB, s.tempA, s.tempB);
+            text(key, line);
+        };
+        sample("LastStartCheck", admission_.checked);
+        sample("LastStartSkip", admission_.skipped);
         put("Sessions", st_.sessions);
         put("ReqMv", st_.req_mv);
         put("ReqMa", st_.req_ma);
@@ -978,11 +1346,19 @@ public:
         put("MiPpsVerified", pdVerified_ ? 1u : 0u);
         put("MiPpsKeys", mippsKeys_.count);
         put("MiPpsState", mipps_.state);
-        put("MiPpsAdapterId", mipps_.adapter_id);
+        put("MiPpsAdapterId", mippsAttempted_ ? mipps_.adapter_id : 0u);
         put("BoardDone", boardCfg_.done);
-        put("ApdoMaxMv", lastApdoMaxMv_);
-        put("ApdoMa", lastApdoMa_);
-        put("BudgetMa", drv_.source_budget_ma);
+        put("HwFaultLatched", hwLatch_.latched ? 1u : 0u);
+        put("FaultStatValid", hwLatch_.lastStatValid ? 1u : 0u);
+        put("FaultAdcValid", hwLatch_.lastAdcValid ? 1u : 0u);
+        put("FaultVbusMv", uint32_t(hwLatch_.lastVbusMv > 0 ? hwLatch_.lastVbusMv : 0));
+        put("FaultVoutMv", uint32_t(hwLatch_.lastVoutMv > 0 ? hwLatch_.lastVoutMv : 0));
+        put("FaultVbatMv", uint32_t(hwLatch_.lastVbatMv > 0 ? hwLatch_.lastVbatMv : 0));
+        put("FaultSysVbatMv", uint32_t(hwLatch_.lastSysVbatMv > 0 ? hwLatch_.lastSysVbatMv : 0));
+        put("ApdoMaxMv", offer_.maxMv);
+        put("ApdoMa", offer_.ma);
+        put("BudgetMa", !pdVerified_ && drv_.source_budget_ma > PIANO_CP_BUDGET_STANDARD_MA ?
+                        PIANO_CP_BUDGET_STANDARD_MA : drv_.source_budget_ma);
         put("Faults", st_.exit_faults);
         put("AdcValid", hw_.adc().valid);
         if (hw_.adc().valid) {
@@ -994,6 +1370,12 @@ public:
         }
         text("State", stateName());
         text("ExitReason", exitName());
+        char statHex[16], flagHex[16];
+        const uint8_t *ls = hwLatch_.lastStat;
+        snprintf(statHex, sizeof(statHex), "%02x%02x%02x%02x%02x", ls[0], ls[1], ls[2], ls[3], ls[4]);
+        snprintf(flagHex, sizeof(flagHex), "%02x%02x%02x%02x%02x", ls[5], ls[6], ls[7], ls[8], ls[9]);
+        text("FaultStat", statHex);
+        text("FaultFlag", flagHex);
     }
 };
 

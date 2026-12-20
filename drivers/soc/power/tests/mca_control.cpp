@@ -79,6 +79,7 @@ static void stages() {
     t.ctl.withdraw(t.now,false,true);
     t.restore(500);
     assert(t.ctl.blocked() && !t.ctl.dirty());
+    assert(!strcmp(t.ctl.pumpStartBlock(false), "inhibited"));
     assert(!t.ctl.offer({"step",500,500,true}));
 }
 static void rollback() {
@@ -290,6 +291,33 @@ static void gate() {
     assert(t.allow(9,kIcl,100,79,15001));
     t.again(8);
     assert(t.possible);
+    t.arm(10,kPropQcPulse,0x20,80,17000,true);
+    t.pausePump();
+    assert(!t.allow(10,kPropQcPulse,0x20,80,16000));
+    t.paused = false;
+    assert(t.allow(10,kPropQcPulse,0x20,80,16999));
+    t.pausePump();
+    t.until = 0;
+    assert(t.possible);
+    t.again(10);
+    t.paused = false;
+    assert(!t.possible && !t.allow(10,kPropQcPulse,0x20,80,16999));
+    t.arm(11,kPropPdFixed,9000,81,18000);
+    t.pausePump();
+    assert(t.allow(11,kPropPdFixed,9000,81,17000));
+    for (bool staged : {false,true}) {
+        Supply pending;
+        auto &ctl = pending.ctl;
+        assert(ctl.startPumpOp(kPropQcPulse,0x20,true));
+        if (staged) ctl.send(pending.in,1000,[](const uint8_t *,unsigned) { return 0; });
+        assert(ctl.waiting() == staged);
+        ctl.cancelPump(1007);
+        uint32_t p, v;
+        bool w, ok;
+        uint64_t at;
+        assert(ctl.takePumpOpDone(p,v,w,ok,at) && p == kPropQcPulse && v == 0x20 && w && !ok && at == 1007);
+        assert(!ctl.takePumpOpDone(p,v,w,ok,at) && !ctl.busy());
+    }
 }
 // The OS4 getter returns the minimum of active voters. A temporary 100 mA
 // standby request masks a larger HLOS vote without replacing it.
@@ -376,6 +404,7 @@ static void bypass() {
     sendProp(s, kPropChgEnable, 0);
     assert(s.reply());
     assert(s.ctl.isBypassOwned() && !s.ctl.busy() && !strcmp(s.ctl.state(), "bypass") && s.ctl.bypassGrace(s.now));
+    assert(!strcmp(s.ctl.pumpStartBlock(false), "bypass"));
     // Sleep / withdraw restores ICL=100 AND restores 0x2003=1 before clearing dirty(), keeping bypassGrace active for 4 s.
     s.ctl.withdraw(s.now, false, false);
     s.restore(500);
@@ -399,6 +428,45 @@ static void bypass() {
     McaDecision qcd{"qc-ask", 1500, 0, true, false};
     qcd.askHvKind = HvKind::Qc;
     assert(!hv1000.ctl.offer(qcd));
+    for (unsigned type : {PIANO_CHG_T_HVDCP3_B, PIANO_CHG_T_HVDCP3P5}) {
+        Supply q;
+        q.follow(500);
+        McaPumpStamp stamp{1, 2, 0, 3, true};
+        Sm8750ChargeContract link{};
+        link.generation = 4;
+        McaReadings m{};
+        m.icl = 500;
+        m.type = type;
+        McaDecision high{"sample", 1600, 0, true};
+        high.hvActive = true;
+        auto allow = [&] { return q.ctl.canYieldQc(stamp, 5, link, m, high); };
+        assert(q.ctl.offer(qcd));
+        q.ctl.rememberQc(stamp, 5, link.generation, type);
+        sendProp(q, kPropQcVolt, 9000);
+        assert(!allow() && q.reply() && !allow());
+        q.ctl.confirmHv(q.now);
+        assert(allow() && q.ctl.hvGrace(q.now));
+        ++stamp.events;
+        assert(!allow());
+        --stamp.events;
+        ++link.generation;
+        assert(!allow());
+        --link.generation;
+        m.icl = 1000;
+        assert(!allow());
+        m.icl = 500;
+        high.wantBypass = true;
+        assert(!allow());
+        high.wantBypass = false;
+        assert(allow() && !q.ctl.canYieldQc(stamp, 6, link, m, high));
+        McaControl replacement = q.ctl;
+        replacement.observeQc(PIANO_CHG_T_SDP);
+        replacement.observeQc(type);
+        assert(!replacement.canYieldQc(stamp, 5, link, m, high));
+        q.ctl.yieldQc();
+        assert(!allow() && !q.ctl.isHvOwned() && !q.ctl.hvGrace(q.now));
+        assert(q.ctl.expected() == 500 && q.ctl.hvVoltage() == 9000);
+    }
     assert(hv1000.ctl.offer(hvd) && !strcmp(hv1000.ctl.state(), "asking-pps"));
     Supply hvFixed1000;
     hvFixed1000.follow(1000);
@@ -505,4 +573,584 @@ static void boardConfig() {
     assert(!cfg.next(prop, val, isWrite, blob, blobLen));
     assert(!s.ctl.blocked() && !s.ctl.dirty());
 }
-int main() { standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); boardConfig(); }
+static void pumpFaultLatch() {
+    McaPumpFaultLatch l;
+    l.setGeneration(1);
+    assert(!l.latched && !l.detachedTimerActive);
+
+    // Non-HW faults do not latch.
+    uint8_t stat[McaPumpFaultLatch::kStatBytes] = {0x00, 0x00, 0x22, 0x20, 0x00, 0x00, 0x20, 0x00, 0x00, 0x08};
+    assert(!l.recordHwFault(0x01u, stat));
+    assert(!l.latched);
+
+    // First PIANO_CP_FAULT_HW (0x40) latches and snapshots the raw 10-byte status/flag dump.
+    assert(l.recordHwFault(McaPumpFaultLatch::kHwFaultBit, stat));
+    assert(l.latched && l.lastFaults == 0x40u);
+    assert(l.lastStat[1] == 0x00 && l.lastStat[2] == 0x22 && l.lastStat[3] == 0x20 &&
+           l.lastStat[6] == 0x20 && l.lastStat[9] == 0x08);
+    // Repeated HW fault while latched keeps latch and returns newly=false.
+    assert(!l.recordHwFault(0x40u, stat));
+    assert(l.latched);
+
+    // Brief unplug (500 ms at VBUS < 4000 mV) followed by reconnect must keep the latch set.
+    assert(!l.observeLink(false, 0, 1000));
+    assert(l.latched && l.detachedTimerActive);
+    assert(!l.observeLink(false, 3500, 1500));
+    assert(l.latched);
+    assert(!l.observeLink(true, 5000, 1600));
+    assert(l.latched && !l.detachedTimerActive);
+
+    // Unplugged with VBUS still >= 4000 mV must not advance or clear the unplug timer.
+    assert(!l.observeLink(false, 4500, 2000));
+    assert(l.latched && !l.detachedTimerActive);
+    assert(!l.observeLink(false, 4000, 6000));
+    assert(l.latched && !l.detachedTimerActive);
+
+    // Connected with VBUS < 4000 mV also must not clear the latch.
+    assert(!l.observeLink(true, 0, 7000));
+    assert(!l.observeLink(true, 0, 12000));
+    assert(l.latched && !l.detachedTimerActive);
+
+    // Split unplugs (< 3000 ms each) separated by a brief reconnect do not accumulate.
+    assert(!l.observeLink(false, 0, 13000));
+    assert(!l.observeLink(false, 0, 15500)); // 2500 ms
+    assert(!l.observeLink(true, 5000, 15600));
+    assert(l.latched && !l.detachedTimerActive);
+
+    // Fresh fault while disconnected resets any running unplug timer.
+    assert(!l.observeLink(false, 0, 16000));
+    assert(!l.observeLink(false, 0, 18500)); // 2500 ms
+    assert(!l.recordHwFault(0x40u, stat));
+    assert(l.latched && !l.detachedTimerActive);
+    assert(!l.observeLink(false, 0, 19000)); // starts fresh at 19000
+    assert(!l.observeLink(false, 0, 21999)); // 2999 ms
+    assert(l.latched);
+    // Sustained unplug >= 3000 ms with VBUS < 4000 mV clears the latch.
+    assert(l.observeLink(false, 0, 22000));
+    assert(!l.latched && !l.detachedTimerActive);
+    // While unlatched, continuing unplugged does not emit spurious clear transitions.
+    assert(!l.observeLink(false, 0, 30000));
+    assert(!l.latched);
+
+    // Edge case: now == 0 works with detachedTimerActive.
+    assert(l.recordHwFault(0x40u, stat));
+    assert(!l.observeLink(false, 0, 0));
+    assert(l.latched && l.detachedTimerActive);
+    assert(!l.observeLink(false, 0, 2999));
+    assert(l.latched);
+    assert(l.observeLink(false, 0, 3000));
+    assert(!l.latched);
+
+    // A new ADSP charger generation clears the latch while keeping last fault bytes for diag.
+    assert(l.recordHwFault(0x40u, stat));
+    l.setGeneration(1);
+    assert(l.latched);
+    l.setGeneration(2);
+    assert(!l.latched && l.lastStat[6] == 0x20 && l.lastStat[9] == 0x08);
+
+    // Sleep/wake handling:
+    // (a) Short sleep (< 3000 ms) does not arm wokeFromSleep.
+    assert(l.recordHwFault(0x40u, stat, true, true));
+    l.noteSleepWake(2999);
+    assert(!l.wokeFromSleep);
+    assert(!l.observeLink(true, 4957, 1000, true, false));
+    assert(l.latched);
+    // (b) Long sleep (>= 3000 ms) waking on the SAME PD adapter stays latched.
+    l.noteSleepWake(7200000);
+    assert(!l.observeLink(true, 9000, 2000, true, true));
+    assert(l.latched && !l.wokeFromSleep);
+    // (c) Long sleep (>= 3000 ms) waking unplugged clears immediately.
+    l.noteSleepWake(7200000);
+    assert(l.observeLink(false, 0, 3000, false, false));
+    assert(!l.latched && !l.wokeFromSleep);
+    // (d) Long sleep (>= 3000 ms) waking on PC USB SDP (non-PD) after PD fault clears immediately.
+    assert(l.recordHwFault(0x40u, stat, true, true, 8111, 4055, 4040, 3990));
+    assert(l.lastVbusMv == 8111 && l.lastVoutMv == 4055 && l.lastVbatMv == 4040 && l.lastSysVbatMv == 3990);
+    l.noteSleepWake(7200000);
+    assert(l.observeLink(true, 4957, 4000, true, false));
+    assert(!l.latched && !l.wokeFromSleep);
+    // Fault ADC snapshot preserved across unplug/wake for ioreg inspection.
+    assert(l.lastVbusMv == 8111 && l.lastVoutMv == 4055 && l.lastVbatMv == 4040 && l.lastSysVbatMv == 3990);
+
+    // Phase 3 unplug signature filter (real Cuktech 10 mini unplug during CV):
+    // VBUS=341 mV, stat[2]=0x22 (VAC1/VAC2/VBUS_PRESENT 0x1c cleared), only 0x19=0x20 & 0x1c=0x08.
+    uint8_t unplug[McaPumpFaultLatch::kStatBytes] = {0x00, 0x00, 0x22, 0x20, 0x00, 0x00, 0x20, 0x00, 0x00, 0x08};
+    assert(McaPumpFaultLatch::isDetachSignature(0x40u, unplug, true, 341));
+    assert(McaPumpFaultLatch::isDetachSignature(0x40u, unplug, true, 0));
+    assert(McaPumpFaultLatch::isDetachSignature(0x40u, unplug, true, 1999));
+    // Must STILL latch if VBUS >= 2000 mV, ADC invalid, presence bits set, combined faults, or extra protection bit.
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, unplug, true, 2000));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, unplug, true, 8100));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, unplug, true, -1));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, unplug, false, 341));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u | 0x01u, unplug, true, 341));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x01u, unplug, true, 341));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, nullptr, true, 341));
+    uint8_t present = unplug[2] | 0x1cu; // 0x3e online
+    uint8_t bad[McaPumpFaultLatch::kStatBytes];
+    // Losing CHG_EN with no protection flags is a real fault, even on a low bus.
+    for (unsigned flags : {0u, 1u, 2u}) {
+        memset(bad, 0, sizeof(bad));
+        if (flags & 1) bad[6] = 0x20;
+        if (flags & 2) bad[9] = 0x08;
+        assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 341));
+    }
+    assert(l.lastStatValid && l.lastAdcValid);
+    assert(l.recordHwFault(0x40u, nullptr, true, true));
+    assert(!l.lastStatValid && !l.lastAdcValid && !l.lastVbusMv && !l.lastVbatMv && !l.lastSysVbatMv);
+    for (auto v : l.lastStat) assert(!v);
+    memcpy(bad, unplug, sizeof(bad)); bad[2] = present;
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 341));
+    memcpy(bad, unplug, sizeof(bad)); bad[2] = 0x26; // only one presence bit still set
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 341));
+    // Any extra protection bit in STAT or FLAG rejects detach classification.
+    const unsigned extraIdx[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    const uint8_t extraBit[]  = {0x02, 0x04, 0x80, 0x01, 0x10, 0x10, 0x80, 0x40, 0x40, 0x10};
+    for (unsigned i = 0; i < 10; ++i) {
+        memcpy(bad, unplug, sizeof(bad));
+        bad[extraIdx[i]] |= extraBit[i];
+        assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 341));
+    }
+}
+static void admission() {
+    Supply s;
+    assert(!s.ctl.pumpStartBlock(false));
+    assert(!strcmp(s.ctl.pumpStartBlock(true), "bypass"));
+    s.start();
+    assert(!strcmp(s.ctl.pumpStartBlock(false), "control-busy"));
+
+    McaPumpAdmission a;
+    Sm8750ChargeContract c{};
+    const uint64_t t = (1ULL << 32) + 42;
+    c.updated_ms = t;
+    c.linked = c.connected = c.sink = c.status_valid = c.pd = 1;
+    c.generation = 7; c.seq = 42; c.rdo = 0x6303843cu;
+    McaProtection h{};
+    h.pack[0].ok = h.pack[1].ok = true;
+    h.pack[0].socPct = 90; h.pack[1].socPct = 91;
+    h.pack[0].tempDeciC = 412; h.pack[1].tempDeciC = 392;
+    McaReadings m{};
+    m.type = PIANO_CHG_T_PPS; m.uv = 9060000;
+    a.note("soc", true, false, t, c, &m, h);
+    assert(a.evaluated && !strcmp(a.current, "soc") && !a.skipped.reason);
+    assert(a.checked.atMs == t && a.checked.seq == 42 && a.checked.generation == 7 && a.checked.rdo == c.rdo);
+    assert(a.checked.socA == 90 && a.checked.socB == 91 && a.checked.tempA == 412 && a.checked.tempB == 392);
+    ++c.seq;
+    a.note("hv-owned", false, true, t+1, c, &m, h);
+    assert(!a.evaluated && a.skipped.atMs == t+1 && a.skipped.seq == 43 && a.skipped.busMv == 9060);
+
+    // An active step, skipped disconnect, stale RDO on PC and incomplete reads cannot erase either record.
+    a.note("active", false, false, t+2, c, &m, h);
+    c.connected = 0;
+    a.note("control-busy", false, true, t+3, c, &m, h);
+    ++c.generation; ++c.seq; c.connected = 1; c.pd = 0;
+    a.note("source", true, false, t+4, c, &m, h);
+    m.type = 1; m.uv = 4953000;
+    a.note("bypass", false, true, t+5, c, &m, h);
+    c.pd = 1;
+    a.note("contract", true, false, t+6, c, &m, h);
+    m.type = PIANO_CHG_T_PD;
+    a.note("soc", true, false, t+7, c, nullptr, h);
+    a.note("hv-owned", false, true, t+8, c, nullptr, h);
+    c.connector_event = 1;
+    a.note("gauges", true, false, t+9, c, &m, h);
+    c.connector_event = 0;
+    a.note("hv-owned", false, true, t+60000, c, &m, h);
+    assert(a.checked.atMs == t && a.skipped.atMs == t+1);
+
+    c.updated_ms += 60001; ++c.generation; ++c.seq; c.rdo = 0x3303843cu;
+    a.note("none", true, false, c.updated_ms, c, &m, h);
+    assert(a.checked.generation == 9 && a.checked.rdo == c.rdo && a.checked.seq == 45);
+    assert(!strcmp(a.checked.reason, "none") && a.skipped.atMs == t+1);
+    m.type = PIANO_CHG_T_HVDCP3P5; c.pd = 0;
+    a.note("qc-bus", true, false, c.updated_ms+1, c, &m, h);
+    assert(a.checked.type == m.type && !a.checked.rdo && a.checked.atMs == c.updated_ms+1);
+}
+static void fixedPd12() {
+    auto sendProp = [](Supply &s, uint32_t wantProp, uint32_t wantVal) {
+        assert(s.ctl.due(s.now));
+        bool sent = false;
+        s.ctl.send(s.in, s.now, [&](const uint8_t *p, unsigned n) {
+            sent = true;
+            assert(n == sizeof(s.packet) && pbat_le32(p + 8) == 2);
+            assert(pbat_le32(p + 12) == wantProp && pbat_le32(p + 16) == ++s.id && pbat_le32(p + 20) == wantVal);
+            memcpy(s.packet, p, n);
+            return 0;
+        });
+        assert(sent);
+    };
+    Supply s;
+    s.follow(500);
+    McaDecision d12{"hv12-ask", 1500, 0, true, false};
+    d12.askHvKind = HvKind::FixedPd12;
+    assert(s.ctl.offer(d12) && !strcmp(s.ctl.state(), "asking-12v"));
+    sendProp(s, kPropPdFixed, 12000u);
+    assert(s.reply() && !strcmp(s.ctl.state(), "settling-12v"));
+    s.ctl.confirmHv(s.now);
+    assert(s.ctl.hvVoltage() == 12000u && !strcmp(s.ctl.state(), "supervising-12v") && s.ctl.hvGrace(s.now));
+    assert(!strcmp(s.ctl.pumpStartBlock(false), "hv-owned"));
+    assert(!s.ctl.hvGrace(s.now + 6000u));
+    // Withdraw / detach always lowers back to safe 5000 mV.
+    s.ctl.withdraw(s.now, false, false);
+    s.restore(500);
+    assert(!strcmp(s.ctl.state(), "restoring-5v"));
+    sendProp(s, kPropPdFixed, 5000u);
+    assert(s.reply() && s.ctl.hvVoltage() == 5000u && !s.ctl.isHvOwned());
+
+    // Firmware rejection of 12 V marks hv12Failed ONLY (not hvFailed), allowing 9 V Fixed PD fallback.
+    Supply rej;
+    rej.follow(500);
+    assert(rej.ctl.offer(d12));
+    sendProp(rej, kPropPdFixed, 12000u);
+    assert(rej.reply(0, 1));
+    assert(rej.ctl.isHv12Failed() && !rej.ctl.isHvFailed() && rej.ctl.hvVoltage() == 5000u);
+    McaDecision d9{"hv-ask", 1600, 0, true, false};
+    d9.askHvKind = HvKind::FixedPd;
+    assert(rej.ctl.offer(d9) && !strcmp(rej.ctl.state(), "asking-9v"));
+    sendProp(rej, kPropPdFixed, 9000u);
+    assert(rej.reply() && !strcmp(rej.ctl.state(), "settling-9v"));
+    rej.ctl.withdraw(rej.now, false, false);
+    rej.restore(500);
+    sendProp(rej, kPropPdFixed, 5000u);
+    assert(rej.reply());
+    rej.ctl.noteDetach();
+    assert(!rej.ctl.isHv12Failed() && !rej.ctl.isHvFailed());
+}
+static void sourceOffer() {
+    const uint64_t base = (1ull << 32) + 19;
+    Sm8750ChargeContract c{};
+    c.linked = c.status_valid = c.connected = c.pd = c.sink = c.unmapped = 1;
+    c.last_error = SM8750_CONTRACT_RDO;
+    c.updated_ms = base + 8;
+    c.generation = 3; c.seq = 7; c.rdo = 0x6303843cu;
+    McaPumpOffer a{5, 3, 7, c.rdo, 5000, 11000, 5000, base, true};
+    assert(a.same(base+4999,5,c));
+    assert(!a.same(base+5000,5,c) && !a.same(base+4999,6,c));
+    assert(!a.same(base+7,5,c));
+    assert(McaInput::timely(c,base+1007) && !McaInput::timely(c,base+1008));
+    McaReadings m{}; m.type = PIANO_CHG_T_PPS;
+    assert(McaPumpAdmission::adapter(base+8,c,&m));
+    c.notify_pending = 1;
+    assert(a.same(base+100,5,c) && !McaPumpAdmission::adapter(base+100,c,&m));
+    c.notify_pending = 0;
+    for (unsigned field=0; field<11; ++field) {
+        auto q = c;
+        switch(field) {
+        case 0: q.linked = 0; break;
+        case 1: q.connected = 0; break;
+        case 2: q.sink = 0; break;
+        case 3: q.pd = 0; break;
+        case 4: q.seq++; break;
+        case 5: q.generation++; break;
+        case 6: q.rdo++; break;
+        case 7: q.status_valid = 0; break;
+        case 8: q.connector_event = 1; break;
+        case 9: q.quarantined = 1; break;
+        case 10: q.unmapped = 0; break;
+        }
+        assert(!a.same(base+100,5,q));
+    }
+    c.unmapped = 0; c.valid = 1; c.pdos = 2; c.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
+    a.grouped = false; a.observed = c.updated_ms;
+    assert(a.same(c.updated_ms+15000,5,c) && !a.same(c.updated_ms+15001,5,c));
+    c.pdo_origin = SM8750_CONTRACT_PDO_UCSI;
+    assert(!a.same(c.updated_ms,5,c));
+}
+
+// Periodic I2C protection polls can land between any two MCA scalars.
+static void interruptedSamples() {
+    constexpr uint64_t t = (1ull << 32) + 100;
+    Sm8750ChargeContract c{};
+    c.linked = c.status_valid = c.connected = c.sink = 1;
+    c.generation = 7; c.seq = 44; c.updated_ms = t;
+    struct Frame {
+        unsigned size = 280;
+        uint8_t bytes[280]{};
+    };
+    const unsigned data[] = {9000000,491000,500,500,PIANO_CHG_T_HVDCP3P5,0,0,0,2,1,0,0,33,0,5200,1,1};
+    auto request = [&](McaInput &in, unsigned i, bool observe = false) {
+        Frame f;
+        in.poll(c,t+10+i*3,4,[&](const uint8_t *p,unsigned n) {
+            assert(n == 276);
+            memcpy(f.bytes,p,16);
+            pbat_put32(f.bytes+20,pbat_le32(p+16));
+            pbat_put32(f.bytes+24,data[i]);
+            return 0;
+        },true,observe);
+        assert(pbat_le32(f.bytes+20));
+        return f;
+    };
+    auto take = [&](McaInput &in, const Sm8750ChargeContract &src, uint64_t at, bool ready,
+                    unsigned drops = 4, bool stable = true) {
+        PbmState b{};
+        InputStatus status{};
+        McaReadings m{};
+        uint64_t issued = 123;
+        assert(in.take(b,status,src,at,drops,stable,&m,&issued) == ready);
+        assert(issued == (ready ? t+10 : 0));
+        assert(b.value[PbmUsbVoltage] == (ready ? 9000000 : 0));
+        assert(b.value[PbmUsbCurrent] == (ready ? 491000 : 0));
+        assert(m.type == (ready ? data[4] : 0));
+        if (ready) assert(m.icl == 500 && m.fv == 5200);
+    };
+    for (unsigned n : {15u,17u}) {
+        McaInput in;
+        for (unsigned i = 0; i != n; ++i) {
+            auto f = request(in,i,n == 17);
+            const auto at = t+10+i*3;
+            Frame q[3]{};
+            q[2] = f;
+            if (i >= 4) {
+                assert(!McaInput::onlyReplies(q,2,1));
+                assert(McaInput::onlyReplies(q,2,1,&in));
+                pbat_put32(q[2].bytes+20,999);
+                assert(!McaInput::onlyReplies(q,2,1,&in));
+                in.receive(q[2].bytes,f.size,at);
+                q[2] = f;
+                q[0] = f;
+                pbat_put32(q[0].bytes+4,PBM_TYPE_NOTIFY);
+                assert(!McaInput::onlyReplies(q,2,2,&in));
+                pbat_put32(q[2].bytes+12,i == 4 ? 0x2019u : 0x2000cu);
+                assert(!McaInput::onlyReplies(q,2,1,&in));
+            }
+            take(in,c,at,false);
+            in.receive(f.bytes,f.size,at+1);
+            in.receive(f.bytes,f.size,at+1); // duplicate
+            if (i+1 < n) {
+                take(in,c,at+2,false);
+                assert(in.inReview() && !in.reviewDue());
+            } else {
+                assert(in.reviewDue());
+                auto late = in;
+                take(late,c,t+1000,false);
+                assert(!late.inReview());
+                take(in,c,t+999,true);
+                take(in,c,t+999,false);
+            }
+        }
+    }
+    McaInput pair;
+    for (unsigned i : {0u,1u}) {
+        auto f = request(pair,i);
+        if (i) {
+            auto zero = pair;
+            auto reply = f;
+            pbat_put32(reply.bytes+24,0);
+            zero.receive(reply.bytes,reply.size,t+15);
+            take(zero,c,t+16,false);
+            assert(!zero.inReview());
+        }
+        pair.receive(f.bytes,f.size,t+11+i*3);
+    }
+    {
+        auto late = pair;
+        take(late,c,t+999,false);
+        assert(late.inReview());
+        take(late,c,t+1000,false);
+        assert(!late.inReview());
+    }
+    take(pair,c,t+15,false);
+    auto limit = request(pair,2);
+    for (unsigned change = 0; change < 10; ++change) {
+        auto in = pair;
+        auto src = c;
+        switch (change) {
+            case 0: ++src.seq; break;
+            case 1: ++src.generation; break;
+            case 2: src.notify_pending = 1; break;
+            case 3: src.connector_event = 1; break;
+            case 4: src.quarantined = 1; break;
+            case 5: src.sink = 0; break;
+            case 6: in.cancel(src); assert(in.takeInterruption()); break;
+            case 7: in.reset(src); assert(!in.takeInterruption()); break;
+        }
+        take(in,src,t+17,false,change == 8 ? 5 : 4,change != 9);
+        in.receive(limit.bytes,limit.size,t+18);
+        assert(!in.inReview());
+        take(in,c,t+19,false);
+    }
+    pbat_put32(limit.bytes+16,1);
+    pair.receive(limit.bytes,limit.size,t+17);
+    auto aicl = request(pair,3);
+    take(pair,c,t+20,false);
+    pair.receive(aicl.bytes,aicl.size,t+21);
+    assert(!pair.inReview());
+    take(pair,c,t+22,false);
+}
+
+static void measurements() {
+    const uint64_t t = (1ull << 32) + 71;
+    Sm8750ChargeContract c{};
+    c.linked = c.status_valid = c.connected = c.sink = c.pd = c.unmapped = 1;
+    c.rdo = 0x6303843c; c.last_error = SM8750_CONTRACT_RDO;
+    c.generation = 7; c.seq = 44; c.updated_ms = t;
+    McaReadings m{};
+    for (int fault : {0,1,2,3,4}) {
+        McaInput in;
+        const uint32_t v[] = {5100000,491000,100,100,11,0,1,0,2,1,0,0,33,0,5200};
+        unsigned i = 0;
+        for (uint32_t val : v) {
+            uint8_t reply[280]{};
+            const auto at = t+2+3*i;
+            in.poll(c,at,4,[&](const uint8_t *p,unsigned n) {
+                assert(n == 276);
+                memcpy(reply,p,16);
+                pbat_put32(reply+16,fault == 1 && !i);
+                pbat_put32(reply+20,pbat_le32(p+16));
+                pbat_put32(reply+24,val);
+                return 0;
+            },true);
+            in.receive(reply,sizeof reply,at+2);
+            ++i;
+        }
+        uint64_t issued = 123;
+        InputStatus status{};
+        PbmState battery{};
+        bool ok = in.take(battery,status,c,t+(fault == 2 ? 1000 : 999),fault == 3 ? 5 : 4,fault != 4,&m,&issued);
+        assert(ok == !fault && issued == (ok ? t+2 : 0));
+    }
+    McaPumpBus b{};
+    m.type = PIANO_CHG_T_HVDCP3_B;
+    b.pair(t,m);
+    assert(!b.classAt);
+    b.observe(t,3,c);
+    b.pair(t+2,m);
+    assert(b.type == PIANO_CHG_T_HVDCP3_B && b.classAt == t+2 && b.recent(t+5002,b.classAt) && !b.recent(t+5003,b.classAt));
+    m.type = PIANO_CHG_T_TYPEC;
+    b.pair(0,m);
+    b.pair(t+1,m);
+    b.pair(t+2,m);
+    assert(b.type == PIANO_CHG_T_HVDCP3_B && b.classAt == t+2);
+    assert(b.current(t+1) == 0 && b.current(t+2) == 491000 && b.voltage(t+2) == t+2);
+    assert(b.voltage(t+5002) && !b.voltage(t+5003) && b.current(t+5002) && !b.current(t+5003));
+    b.written(t+4,kPropIcl);
+    assert(b.type == PIANO_CHG_T_HVDCP3_B && b.classAt == t+2 && !b.currentAt);
+    b.pair(t+4,m);
+    assert(b.type == PIANO_CHG_T_TYPEC && b.classAt == t+4);
+    assert(!b.current(t+4) && b.voltage(t+4) == t+4);
+    b.pair(t+5,m);
+    assert(b.current(t+5));
+    b.written(t+6,kPropFcc);
+    b.pair(t+5,m);
+    assert(!b.current(t+6));
+    b.pair(t+7,m);
+    assert(b.current(t+7));
+    for (auto prop : {kPropPps,kPropQcPulse}) {
+        b.written(t+8,prop);
+        b.pair(t+8,m);
+        assert(!b.voltage(t+8) && !b.current(t+8));
+        b.reading = true;
+        b.direct(t+8,true,8300000);
+        ++c.seq;
+        b.observe(t+8,3,c);
+        b.pair(t+8,m);
+        assert(b.voltage(t+8) == t+8 && b.mv == 8300 && !b.current(t+8));
+        b.written(t+8,prop);
+        assert(!b.voltage(t+8));
+        b.reading = true;
+        b.direct(t+9,false,8320000);
+        assert(!b.voltage(t+9));
+        b.direct(t+10,true,8320000);
+        assert(!b.voltage(t+10));
+        b.pair(t+11,m);
+        assert(b.voltage(t+11) == t+11 && b.current(t+11));
+        b.reading = true;
+        b.direct(t+12,true,8420000);
+        b.pair(t+11,m);
+        assert(b.mv == 8420 && b.classAt == t+11);
+    }
+    for (int edge = 0; edge < 9; ++edge) {
+        auto x = c;
+        if (edge == 0) ++x.generation;
+        if (edge == 1) x.sink = 0;
+        if (edge == 2) x.connected = 0;
+        if (edge == 3) x.pd = 0;
+        if (edge == 4) x.quarantined = 1;
+        if (edge == 5) x.connector_event = 1;
+        if (edge == 6) x.status_valid = 0;
+        if (edge == 7) ++x.rdo;
+        b.observe(t+14,3,c);
+        b.pair(t+14,m);
+        b.reading = true;
+        b.observe(t+15,edge == 8 ? 4 : 3,x);
+        b.observe(t+16,3,c);
+        b.direct(t+17,true,8320000);
+        assert(!b.voltage(t+17) && !b.current(t+17) && !b.type && !b.classAt);
+    }
+    // The wire owner filters the old response even if the property is reissued.
+    Supply s;
+    s.now = t;
+    auto send = [&] {
+        assert(s.ctl.startPumpOp(kPropVbus,0,false));
+        s.ctl.send(s.in,s.now,[&](const uint8_t *p, unsigned n) {
+            assert(n == sizeof s.packet && pbat_le32(p+12) == kPropVbus && pbat_le32(p+16) == ++s.id);
+            memcpy(s.packet,p,n);
+            return 0;
+        });
+    };
+    uint32_t prop, val;
+    uint64_t at;
+    bool wr, ok;
+    send();
+    s.now += 1000;
+    s.ctl.expire(s.now,false);
+    assert(s.ctl.takePumpOpDone(prop,val,wr,ok,at) && !ok);
+    s.in.reset(c);
+    assert(!s.reply(8300000,0,1));
+    send();
+    assert(!s.reply(8300000,0,1) && s.ctl.waiting());
+    assert(s.reply(5000000) && s.ctl.takePumpOpDone(prop,val,wr,ok,at));
+    assert(ok && !wr && val == 5000000 && prop == kPropVbus && at == s.now);
+}
+
+static void pumpDelivery() {
+    Supply s;
+    auto send = [&](bool write) {
+        assert(!s.ctl.pumpUnresolved());
+        assert(s.ctl.startPumpOp(write ? kPropFcc : kPropVbus,write ? 1000 : 0,write));
+        s.ctl.send(s.in,s.now,[&](const uint8_t *p, unsigned n) {
+            assert(n == sizeof s.packet && pbat_le32(p+16) == ++s.id);
+            memcpy(s.packet,p,n);
+            return 0;
+        });
+        assert(s.ctl.waiting() && s.ctl.pumpUnresolved() == write);
+    };
+    auto take = [&](bool write, bool success, bool uncertain) {
+        uint32_t prop, val;
+        uint64_t at;
+        bool wr, ok, unknown = !uncertain;
+        assert(!s.ctl.waiting() && s.ctl.pumpUnresolved() == write);
+        assert(!s.ctl.startPumpOp(kPropIcl,0,true));
+        assert(s.ctl.takePumpOpDone(prop,val,wr,ok,at,nullptr,nullptr,&unknown));
+        assert(prop == (write ? kPropFcc : kPropVbus) && val == (write ? 1000u : 0u));
+        assert(wr == write && ok == success && unknown == uncertain && at == s.now);
+        assert(!s.ctl.pumpUnresolved() && !s.ctl.takePumpOpDone(prop,val,wr,ok,at));
+    };
+    send(true);
+    s.now += 2999;
+    s.ctl.expire(s.now,true);
+    assert(s.ctl.waiting());
+    s.ctl.expire(++s.now,true);
+    take(true,false,true);
+    send(true);
+    assert(!s.reply(0,0,s.id-1) && !s.reply(0,0,s.id,1));
+    assert(s.ctl.waiting() && s.reply(0,5));
+    take(true,false,false);
+    send(true);
+    assert(s.reply());
+    take(true,true,false);
+    assert(!s.reply());
+    send(true);
+    s.now += 2999;
+    assert(s.reply());
+    take(true,false,true);
+    send(true);
+    s.ctl.cancelPump(++s.now);
+    take(true,false,false);
+    send(false);
+    s.now += 1000;
+    s.ctl.expire(s.now,false);
+    take(false,false,false);
+}
+
+int main() { interruptedSamples(); pumpDelivery(); measurements(); sourceOffer(); standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); boardConfig(); pumpFaultLatch(); admission(); fixedPd12(); }

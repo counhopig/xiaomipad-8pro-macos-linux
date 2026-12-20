@@ -93,13 +93,14 @@ typedef struct {
     uint32_t apdo_min_mv, apdo_max_mv, apdo_ma;   /* PPS: the APDO the session uses */
     uint8_t contract_valid;  /* a validated contract now (ChargePolicy's strict contract) */
     uint8_t contract_pps;    /* and it is a PPS one */
-    uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, 5 V admission, unresolved observation */
+    uint8_t mca_ready, mca_entry, mca_blocked;  /* current scoped capability, admission, unresolved observation */
     uint32_t contract_mv, contract_ma;
     uint8_t mipps_cleanup_pending;   /* ChargeMipps.h: no voltage request while set */
     uint8_t verify_idle, pd_authenticated;
     uint8_t ladder_hold;     /* charge/mipps2: the buck's ladder is not at a stage the pump may start from (piano_charge_cp_sys) */
     /* the firmware's bus reading */
     uint8_t bus_valid;
+    uint8_t qc_inherited;     /* responsible for a confirmed buck QC request even before pulse one */
     int32_t vbus_mv, ibus_ma;
     /* the buck as the firmware took it */
     uint32_t buck_icl_set_ma, buck_fcc_set_ma;
@@ -139,7 +140,7 @@ typedef struct {
     uint8_t exit_reason;
     uint32_t exit_faults;
     uint64_t state_ms, next_ms, retry_ms, awake_since_ms, request_ms, stop_ms;
-    uint8_t was_awake, tries, start_tries, ocp_strikes, start_sent, busocp_set;
+    uint8_t was_awake, tries, start_tries, start_comps, ocp_strikes, start_sent, busocp_set;
     uint8_t start_fails;             /* chgfast floor: START_FAIL exits this attach; 2 latch the pump (cleared on a new attach) */
     uint32_t req_mv, req_ma, req_word, prev_req_word, busocp_ma;
     uint32_t hold_icl_ma, hold_fcc_ma;   /* the buck's input row taken over at START; kept in SET_START until the word is ACKed */
@@ -173,7 +174,9 @@ typedef struct {
     uint8_t sleep_ready;         /* the pump reads off and the session holds nothing */
     uint8_t latched;
     uint8_t mca_authority;       /* a confirmed MCA-backed PPS session currently holds the source */
+    uint8_t wake_only;           /* only the wake delay blocks entry on this review */
     uint32_t events;
+    const char *start_block;     /* first failed IDLE gate, static storage. EV_START marks admission. */
 } PianoCpPlan;
 
 #define PIANO_CPS_LATCH_DEFAULT 3u
@@ -189,7 +192,8 @@ typedef struct {
 #define PIANO_CPS_TDIE_DERATE 120         /* from 120 degC: -200 mA a poll, down to 1000 mA */
 #define PIANO_CPS_TDIE_RELEASE 115        /* below: back a quarter as fast */
 #define PIANO_CPS_TDIE_EXIT 125           /* stock die_temp_max */
-#define PIANO_CPS_STAGE_IBUS_MA 3800u     /* (8000 / 2 - 200) */
+#define PIANO_CPS_STAGE_IBUS_MA 3800u     /* (8000 / 2 - 200) legacy/parity single-pump cap */
+#define PIANO_CPS_MCA_STAGE_IBUS_MA 4800u /* Phase 3 cp-mca 45-50 W cap (below DT gl_third_pps 5000 mA) */
 #define PIANO_CPS_POWER_MW 67000u         /* stock max_power 67000 */
 #define PIANO_CPS_IBAT_MAX_MA 12000u      /* CP-SPEC IBAT 12000 (Ubuntu 12400): the lower */
 #define PIANO_CPS_CELL_OCP_MA 7000        /* CP-SPEC cell OCP 7000, one pack, absolute */

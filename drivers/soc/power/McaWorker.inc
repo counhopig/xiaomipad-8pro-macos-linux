@@ -34,11 +34,11 @@ static bool isFloorWrite(uint32_t prop, uint32_t val) {
            (prop == kPropPdVerified && val == 0);
 }
 
-static bool isAllowedWrite(uint32_t prop, uint32_t val) {
+static bool isAllowedWrite(uint32_t prop, uint32_t val, bool pumpBusy) {
     if (prop == kPropIcl) return (cpBootOn && val == 0) || (val >= 100 && val <= 3000);
     if (prop == kPropFcc) return val >= 500 && val <= 4000;
     if (prop == kPropChgEnable) return val <= 1;
-    if (prop == kPropPdFixed) return val == 5000 || val == 9000;
+    if (prop == kPropPdFixed) return val == 5000 || val == 9000 || (val == 12000 && !pumpBusy);
     if (prop == kPropQcVolt) return val == 5000 || val == 9000;
     if (prop == kPropQcPulse) return cpBootOn && (val == 0x20u || val == 0x10u);
     if (prop == kPropCpState) return val == 1;
@@ -61,13 +61,20 @@ static int checkWrite(const uint8_t *p, uint32_t n, int again) {
     if (n != 276 || pbat_le32(p) != PBM_OWNER || pbat_le32(p+4) != PBM_TYPE_REQUEST ||
         pbat_le32(p+8) != 2) return 0;
     const uint32_t prop = pbat_le32(p+12), id = pbat_le32(p+16), val = pbat_le32(p+20);
-    if (!isAllowedWrite(prop, val)) return 0;
     const bool floor = isFloorWrite(prop, val);
     Sm8750AdspHealth h{};
     if (!again) sm8750_adsp_health(&h);
     const bool raiseOk = !again && !floor && canIncrease(h) && coolConnectors();
     IOLockLock(runtime.lock);
     bool allow = false;
+    if (!isAllowedWrite(prop, val, runtime.pumpBusy)) {
+        if (!again && id == runtime.ticket.id) {
+            runtime.ticket.until = 0;
+            signal();
+        }
+        IOLockUnlock(runtime.lock);
+        return 0;
+    }
     if (again) {
         if (id == runtime.ticket.id) runtime.ticket.again(id);
         else if (!floor && prop == kPropIcl) { runtime.unsentRaise = id; signal(); }
@@ -84,6 +91,20 @@ static int checkWrite(const uint8_t *p, uint32_t n, int again) {
     return allow;
 }
 
+// Worker only, under runtime.lock. The asynchronous callback needs just
+// the immutable ticket and the pause while the worker parses new evidence.
+static McaPumpStamp pumpStamp() {
+    return {runtime.epoch,runtime.events,runtime.dropped,runtime.controls,
+            runtime.up && runtime.epoch == session.epoch && !runtime.count};
+}
+static uint64_t pumpDeadline(uint64_t now, uint32_t prop, uint32_t val) {
+    if (hasLastMcaReadings && lastMcaReadings.otg) return 0;
+    if (!isFloorWrite(prop,val) && (!hasLastMcaReadings || lastMcaReadings.wet || lastMcaReadings.suspend ||
+        !runtime.joined || !runtime.running || __atomic_load_n(&pdStop,__ATOMIC_RELAXED) ||
+        __atomic_load_n(&inputSuspend,__ATOMIC_RELAXED))) return 0;
+    return mcaPump.permitUntil(now,session.pd,session.contract,busInput.source,pumpStamp(),prop,val);
+}
+
 static int sendControl(const uint8_t *p, unsigned n) {
     const bool write = pbat_le32(p+8) == 2;
     const uint32_t prop = pbat_le32(p+12), val = pbat_le32(p+20);
@@ -92,19 +113,21 @@ static int sendControl(const uint8_t *p, unsigned n) {
     bool valid = runtime.up && runtime.epoch == session.epoch;
     if (write) {
         if (!raise && prop != kPropIcl) {
-            // FCC=500 and vSafe5V=5000 are unconditional safe recovery floors.
+            // Pump handback also requires continuity with the original source.
             floorEvent = runtime.events;
             floorUntil = uptimeMs() + 1000;
         }
         uint32_t event = control.isPumpOp() ? runtime.events : (raise ? reviewedEvent : floorEvent);
-        uint64_t until = control.isPumpOp() ? (uptimeMs() + 1000) : (raise ? raiseUntil : floorUntil);
+        const bool guard = control.isPumpOp() && McaPump::guarded(prop,val);
+        uint64_t until = guard ? pumpDeadline(uptimeMs(),prop,val) :
+                         control.isPumpOp() ? (uptimeMs() + 1000) : (raise ? raiseUntil : floorUntil);
         valid = valid && !runtime.count && runtime.events == event && uptimeMs() < until;
         if (raise) valid = valid && awake && runtime.joined && runtime.running;
         if (valid) {
             runtime.supervised = true;
             runtime.permitEpoch = session.epoch;
             runtime.permitPd = session.pd;
-            runtime.ticket.arm(pbat_le32(p+16),prop,val,event,until);
+            runtime.ticket.arm(pbat_le32(p+16),prop,val,event,until,guard);
         }
     } else if (control.recovering()) {
         floorEvent = runtime.events;
@@ -119,28 +142,47 @@ static int sendControl(const uint8_t *p, unsigned n) {
 // True reserves the battery owner for a write, its own readback or a
 // recovery check. No other MCA transaction can consume its reply.
 static bool serviceControl(uint64_t now, bool ready) {
-    const bool transitionIgnore = control.settlingHv() || control.hvGrace(now) ||
-                                  control.settlingBypass() || control.bypassGrace(now);
-    if (busInput.takeInterruption() && !control.recovering() && !transitionIgnore) {
+    const auto inTransition = [](uint64_t at) {
+        return control.settlingHv() || control.hvGrace(at) || control.settlingBypass() || control.bypassGrace(at);
+    };
+    if (busInput.takeInterruption() && !control.recovering() && !inTransition(now)) {
         if (!session.contract.connected || !session.contract.sink) reportPolicy({"detach"});
         else reportPolicy({"readings"});
     }
     if (!active()) return false;
+    mcaPump.observeSource(session.contract);
     {
         uint32_t pProp = 0, pVal = 0; bool pWr = false, pOk = false; uint64_t pAt = 0;
         uint8_t pData[16] = {}; uint8_t pLen = 0;
-        if (control.takePumpOpDone(pProp, pVal, pWr, pOk, pAt, pData, &pLen)) {
+        bool unknown = false;
+        if (control.takePumpOpDone(pProp, pVal, pWr, pOk, pAt, pData, &pLen, &unknown)) {
             const bool wasOwning = mcaPump.ownsVolt();
             const bool wasBoardDone = mcaPump.boardConfigured();
-            mcaPump.onMcaOpDone(pProp, pVal, pWr, pOk, pAt, pData, pLen);
+            if (pOk && pWr) {
+                IOLockLock(runtime.lock);
+                // An old reply can account for delivery, never for recovery on a replacement link.
+                if (!ready || !runtime.up || runtime.permitEpoch != runtime.epoch ||
+                    runtime.epoch != session.epoch || runtime.permitPd != session.pd) {
+                    pOk = false;
+                    unknown = true;
+                } else if (McaPump::guarded(pProp,pVal) && !pumpDeadline(uptimeMs(),pProp,pVal)) {
+                    if (isFloorWrite(pProp,pVal)) pOk = false;
+                    else mcaPump.revokeRaises();
+                }
+                IOLockUnlock(runtime.lock);
+            }
+            mcaPump.onMcaOpDone(pProp, pVal, pWr, pOk, pAt, pData, pLen, unknown);
             if (!wasBoardDone && mcaPump.boardConfigured()) {
                 IOLog("PianoPower: board-cfg gen=%u done=0x%x tries=%u\n",
                       session.pd, mcaPump.boardDone(), mcaPump.boardTries());
                 controlChanged = true;
             }
             if (mcaPump.takePdoRefresh()) {
+                IOLockLock(runtime.lock);
+                inspectGuardLocked(busInput.guardRead(),runtime.count);
                 busInput.source.changed(session.contract);
                 busInput.cancel(session.contract);
+                IOLockUnlock(runtime.lock);
                 sm8750_contract_refresh(&session.contract);
                 session.contractRefresh = 0;
                 directGaugeRefresh = 0;
@@ -150,6 +192,9 @@ static bool serviceControl(uint64_t now, bool ready) {
                 policy.invalidate();
                 controlChanged = true;
             }
+            IOLockLock(runtime.lock);
+            runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
+            IOLockUnlock(runtime.lock);
         }
     }
     if (!session.contract.connected) {
@@ -160,8 +205,10 @@ static bool serviceControl(uint64_t now, bool ready) {
     Sm8750AdspHealth h{};
     sm8750_adsp_health(&h);
     const bool healthy = canIncrease(h);
-    const bool cool = !control.dirty() || control.recovering() || coolConnectors();
+    const bool cool = (!control.dirty() && !mcaPump.ownsVolt()) || control.recovering() || coolConnectors();
     IOLockLock(runtime.lock);
+    // Health checks and lock acquisition can cross a grant, grace or settle deadline.
+    now = uptimeMs();
     if (runtime.unsentRaise) {
         controlChanged |= control.notSent(runtime.unsentRaise,now);
         runtime.unsentRaise = 0;
@@ -175,24 +222,38 @@ static bool serviceControl(uint64_t now, bool ready) {
     const bool ticket = control.writing() && control.waiting() && runtime.ticket.id == control.request();
     const bool possible = ticket && runtime.ticket.possible;
     const bool revoked = ticket && !possible && (runtime.ticket.event != runtime.events || now >= runtime.ticket.until);
-    const bool stale = decision.safe && (!online || !healthy || !running || !cool || reviewedDrops != runtime.dropped);
-    // During 5 V -> 9 V settle, post-9V UCSI RDO grace, and 0x2003 bypass toggle grace,
-    // ADSP/UCSI notifications advance c.generation or send PBM_TYPE_NOTIFY for our own state change.
-    // Only withdraw on hard faults, detach, stop/sleep/offline, or settle timeout.
-    const bool pumpBusy = mcaPump.ownsVolt() || control.isPumpOp();
-    const bool linkedSink = session.contract.connected && session.contract.sink;
-    const bool hvWindow = control.settlingHv() ||
-                          ((control.hvGrace(now) || control.settlingBypass() || control.bypassGrace(now)) && linkedSink);
-    const bool tempStop = !decision.safe && decision.reason && !__builtin_strcmp(decision.reason, "temperature");
-    const bool unsafe = hvWindow ? (decision.fault || tempStop || stale) : (!decision.safe || stale);
+    // RDO changes can be our own transition. Stop and sink loss still require handback
+    // even between an AskHv ACK and the first eligible high-voltage sample.
+    const auto &c = session.contract;
+    const bool lostSink = !c.linked || !c.connected || !c.sink || (hasLastMcaReadings && lastMcaReadings.otg);
+    const bool stale = !online || !healthy || !running || !cool || reviewedDrops != runtime.dropped || lostSink;
+    const bool pumpBusy = mcaPump.active() || mcaPump.switching() || control.isPumpOp();
+    const bool guarded = control.isPumpOp() && control.writing() && McaPump::guarded(control.targetProp(),control.target());
+    const bool invalidPump = !mcaPump.sameOpService(session.pd) || (guarded &&
+        ((!isFloorWrite(control.targetProp(),control.target()) && stale) || !pumpDeadline(now,control.targetProp(),control.target())));
+    if (pumpBusy && (stale || (invalidPump && !isFloorWrite(control.targetProp(),control.target()))))
+        mcaPump.revokeRaises();
+    if (ticket && runtime.ticket.pump) {
+        if (invalidPump || !online || runtime.ticket.event != runtime.events) runtime.ticket.until = 0;
+        runtime.ticket.paused = false;
+    }
+    const auto offerStamp = pumpStamp();
+    const bool permit = !pumpBusy && !stale && decision.safe && !decision.fault && grant && now < raiseUntil &&
+                        policy.reviewCurrent(c, reviewedGeneration, reviewedAt, now);
+    // A fresh grant cannot authorize a previous decision's deferred write. If a send
+    // was already possible, keep its accounting but bar retry after an 'again' callback.
+    const bool invalidVote = !control.isPumpOp() && control.writing() &&
+        !isFloorWrite(control.targetProp(), control.target()) && (!permit || !decision.buckOffered);
+    if (invalidVote && possible) runtime.ticket.until = 0;
+    const bool unsafe = decision.mustWithdraw(inTransition(now), stale) || (invalidVote && !possible);
     // Withdraw cleanly on non-fault interruptions (sleep, thermal pause, PD contract
     // transition); only hard faults, revocation, health, connector heat, or offline latch inhibit.
     if (!pumpBusy && (control.dirty() || control.busy()) &&
         ((!control.recovering() && unsafe) || revoked || (!online && control.waiting()))) {
         control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online);
         controlChanged = true;
-    } else if (control.isPumpOp() && (revoked || (!online && control.waiting()))) {
-        control.expire(now + 10000u, possible);
+    } else if (control.isPumpOp() && !possible && (revoked || invalidPump || !online)) {
+        control.cancelPump(now);
         controlChanged = true;
     }
     uint32_t before = control.request();
@@ -200,37 +261,46 @@ static bool serviceControl(uint64_t now, bool ready) {
     control.expire(now,possible);
     if (before != control.request() || beforeState != control.state()) controlChanged = true;
     if (runtime.ticket.id != control.request()) runtime.ticket = {};
-    IOLockUnlock(runtime.lock);
-
-    if (changed) {
-        busInput.source.changed(session.contract);
-        busInput.reset(session.contract);
-        session.contractRefresh = directGaugeRefresh = 0;
-        policy.invalidate();
-    }
-    if (stale) reportPolicy({!online ? "offline" : !running ? "stop" : !cool ? "connector" : "health"});
-    if (decision.safe && decision.hvActive && control.settlingHv()) {
+    if (permit && decision.hvActive && control.settlingHv() && control.isHvOwned() && !control.waiting()) {
         control.confirmHv(now);
         session.contractRefresh = 0;
         controlChanged = true;
     }
+    if (changed) {
+        inspectGuardLocked(busInput.guardRead(),runtime.count);
+        busInput.source.changed(session.contract);
+        busInput.reset(session.contract);
+    }
+    IOLockUnlock(runtime.lock);
+
+    if (changed) {
+        session.contractRefresh = directGaugeRefresh = 0;
+        policy.invalidate();
+    }
+    if (stale && decision.safe)
+        reportPolicy({!online ? "offline" : !running ? "stop" : !cool ? "connector" : lostSink ? "detach" : "health"});
     if ((mcaPump.enabled() || mcaPump.boardCfgEnabled()) && online && !control.busy()) {
         mcaPump.setBoardGeneration(session.pd);
         uint32_t opProp = 0, opVal = 0; bool opWrite = false;
         uint8_t opData[16] = {}; uint8_t opLen = 0;
         if (mcaPump.nextMcaOp(now, opProp, opVal, opWrite, opData, opLen)) {
             keepAwake(true);
-            if ((!opWrite || awake || isFloorWrite(opProp, opVal)) &&
+            IOLockLock(runtime.lock);
+            const bool admit = !opWrite || !McaPump::guarded(opProp,opVal) ||
+                ((isFloorWrite(opProp,opVal) || !stale) && pumpDeadline(uptimeMs(),opProp,opVal));
+            IOLockUnlock(runtime.lock);
+            if (!admit && !isFloorWrite(opProp,opVal)) mcaPump.revokeRaises();
+            if (admit && (!opWrite || awake || isFloorWrite(opProp, opVal)) &&
                 control.startPumpOp(opProp, opVal, opWrite, opLen ? opData : nullptr, opLen)) controlChanged = true;
             else mcaPump.cancelPendingOp();
         }
     }
-    const bool holdForPump = mcaPump.ownsVolt() || mcaPump.mayStart() || mcaPump.mippsBusy() || !mcaPump.boardConfigured();
-    if (!holdForPump &&
-        decision.safe && !control.busy() && !control.blocked() && control.ppsRenewDue(now)) {
-        if (grant && now < raiseUntil) {
-            keepAwake(true);
-            if (awake && control.startPpsRenew()) controlChanged = true;
+    const bool holdForPump = pumpBusy || mcaPump.mayStart() || mcaPump.mippsBusy() || !mcaPump.boardConfigured();
+    if (!holdForPump && permit && !control.busy() && !control.blocked() && control.ppsRenewDue(now)) {
+        keepAwake(true);
+        if (awake && control.startPpsRenew()) {
+            decision.buckOffered = true;
+            controlChanged = true;
         }
     }
     const bool wantBypassToggle = decision.wantBypass != control.isBypassOwned() &&
@@ -239,11 +309,14 @@ static bool serviceControl(uint64_t now, bool ready) {
                             (decision.fcc && decision.fcc != control.fccCurrent());
     if (!holdForPump &&
         decision.safe && wantAction && !control.busy() && !control.blocked()) {
-        if (!grant || now >= raiseUntil) reportPolicy({"expired"});
+        if (!permit) reportPolicy({"expired"});
         else {
             keepAwake(true);
             if (!awake) reportPolicy({"assertion"});
             else if (control.offer(decision)) {
+                if (decision.askHvKind == HvKind::Qc && hasLastMcaReadings)
+                    control.rememberQc(offerStamp, session.pd, c.generation, lastMcaReadings.type);
+                decision.buckOffered = true;
                 if (!wantBypassToggle) {
                     decision.next = 0;
                     decision.askHvKind = HvKind::None;
@@ -255,10 +328,13 @@ static bool serviceControl(uint64_t now, bool ready) {
         }
     }
     if (control.recovering()) policy.invalidate();
-    if (online && control.due(now)) {
+    if (online && control.due(now) && (!pumpBusy || control.isPumpOp() || control.recovering())) {
         if (control.recovering()) {
+            IOLockLock(runtime.lock);
+            inspectGuardLocked(busInput.guardRead(),runtime.count);
             busInput.source.revoke(session.contract);
             busInput.reset(session.contract);
+            IOLockUnlock(runtime.lock);
         }
         control.send(busInput,now,sendControl);
         controlChanged = true;
@@ -266,13 +342,14 @@ static bool serviceControl(uint64_t now, bool ready) {
     if (controlChanged) {
         controlChanged = false;
         IOLockLock(runtime.lock);
-        runtime.supervised = control.dirty() || !mcaPump.sleepReady();
+        runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
+        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady();
         if (!runtime.supervised) IOLockWakeup(runtime.lock,&runtime.supervised,false);
         IOLockUnlock(runtime.lock);
-        keepAwake(control.dirty() || mcaPump.active());
+        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady());
         reportPolicy(decision);
     }
-    return control.waiting();
+    return control.waiting() || (control.pumpUnresolved() && !control.isPumpOp());
 }
 
 // The worker alone does the I/O. A missed deadline does not release its

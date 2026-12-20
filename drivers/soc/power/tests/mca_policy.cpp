@@ -289,6 +289,22 @@ static void faultPriority() {
 }
 
 static void thermalHysteresis() {
+    // A charger pause is tolerated during a transition. An emergency still requires handback.
+    for (unsigned source : {0u, 1u, 2u}) {
+        for (int temp : {0, 52}) {
+            Rig r;
+            r.data.status = 0;
+            auto paused = r.step();
+            assert(!strcmp(paused.reason, "charger") && !paused.mustWithdraw(true, false));
+            if (!source) r.data.tbat = temp;
+            else r.health.pack[source-1].tempDeciC = temp * 10;
+            auto emergency = r.step();
+            assert(!emergency.safe && !emergency.fault && !strcmp(emergency.reason, "temperature"));
+            assert(emergency.mustWithdraw(true, false));
+            r.data.wet = 1;
+            assert(r.step().fault);
+        }
+    }
     // 42..44.9 C warm band keeps bus power active while tapering FCC to 1500 mA.
     Rig hot;
     hot.follow(1500, 1450000);
@@ -704,4 +720,267 @@ static void unmappedOs4TypeCAndSag() {
         assert(!eval(r).safe);
     }
 }
-int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); thermalHysteresis(); readings(); unmappedOs4TypeCAndSag(); }
+static void hvConfirmation() {
+    auto review = [](Rig &r, HvKind kind, bool owned, bool settling, unsigned busMv,
+                     const uint32_t (*raw)[3] = nullptr, unsigned expected = 1000) {
+        r.now += 1600;
+        r.c.updated_ms = r.now;
+        ++r.c.seq;
+        r.follow(expected, (expected - 100u) * 1000u);
+        r.data.uv = busMv * 1000u;
+        // After handback, keep failed HV offers out of the way of the ordinary 5 V ladder.
+        const bool released = kind == HvKind::None;
+        return r.policy.evaluate(r.c, r.pan, r.data, r.health, r.now, expected, 0, false, raw,
+                                 owned, released, settling, kind, released, false, false, false, false, released);
+    };
+    auto refused = [](McaDecision d) {
+        assert(!d.safe && !d.fault && !d.hvActive && !d.next && !d.fcc && !d.askHv() && !d.ppsWord);
+    };
+    auto selectFixed = [](Rig &r, unsigned mv, unsigned ma = 1500) {
+        r.c.pdos = 3;
+        r.c.source_pdo[0] = piano_contract_firmware_pdo_word(5000, 5000, 3000);
+        r.c.source_pdo[1] = piano_contract_firmware_pdo_word(9000, 9000, 3000);
+        r.c.source_pdo[2] = piano_contract_firmware_pdo_word(12000, 12000, 2000);
+        r.c.object = mv == 5000 ? 1 : mv == 9000 ? 2 : 3;
+        r.c.rdo = (unsigned(r.c.object) << 28) | ((ma / 10) << 10) | (ma / 10);
+        r.c.protocol = SM8750_CONTRACT_FIXED;
+        r.c.mv = mv; r.c.ma = ma; r.c.source_ma = mv == 12000 ? 2000 : 3000;
+        ++r.c.generation;
+    };
+    auto selectPps = [](Rig &r, unsigned mv) {
+        r.c.source_pdo[6] = piano_contract_firmware_pdo_word(3300, 12000, 2150);
+        r.c.rdo = (7u << 28) | ((mv / 20) << 9) | 40u;
+        r.c.protocol = SM8750_CONTRACT_PPS; r.c.object = 7; r.c.mv = mv; r.c.ma = 2000;
+    };
+    for (unsigned mv : {9000u, 12000u}) {
+        const auto kind = mv == 9000 ? HvKind::FixedPd : HvKind::FixedPd12;
+        const unsigned limit = mv == 9000 ? 1600 : 1500;
+        for (unsigned other : {5000u, mv == 9000 ? 12000u : 9000u}) {
+            Rig r;
+            selectFixed(r, other);
+            refused(review(r, kind, false, true, mv)); // AskHv before ACK
+            refused(review(r, kind, true, true, mv));
+            for (int i = 0; i < 2; ++i) refused(review(r, kind, true, false, mv));
+            selectFixed(r, mv);
+            assert(review(r, kind, true, true, mv).hvActive);
+            auto first = review(r, kind, true, false, mv);
+            assert(first.safe && first.hvActive && !first.next);
+            assert(review(r, kind, true, false, mv).next == 1500);
+        }
+        // A fresh review cannot inherit the previous decision's pending 3000 mA vote.
+        Rig f;
+        selectFixed(f, mv);
+        auto normal = review(f, kind, true, false, mv);
+        assert(normal.safe && normal.fcc == 3000);
+        normal.buckOffered = true;
+        f.health.pack[0].tempDeciC = 420;
+        auto warm = review(f, kind, true, false, mv);
+        assert(normal.buckOffered && warm.safe && warm.fcc == 1500 && !warm.buckOffered);
+        Rig r;
+        selectFixed(r, mv, 900);
+        refused(review(r, kind, true, true, mv));
+        selectFixed(r, mv, 2000);
+        refused(review(r, kind, true, true, 5000));
+        r.pan.pending = 1;
+        refused(review(r, kind, true, true, mv));
+        r.pan.pending = 0;
+        auto ready = review(r, kind, true, true, mv);
+        assert(ready.safe && ready.hvActive && ready.ceiling == limit);
+        for (int i = 0; i < 2; ++i) refused(review(r, kind, true, false, 5000));
+        selectFixed(r, 5000);
+        for (int i = 0; i < 2; ++i) refused(review(r, kind, true, false, 5000));
+        assert(!review(r, HvKind::None, false, false, 5000).next);
+        assert(review(r, HvKind::None, false, false, 5000).next == 1500);
+        auto low = review(r, kind, true, true, 4400);
+        assert(!low.safe && low.fault && !strcmp(low.reason, "bus"));
+        selectFixed(r, mv);
+        r.c.notify_pending = 1;
+        refused(review(r, kind, true, true, mv));
+        r.c.notify_pending = 0;
+        r.data.verify = 1;
+        refused(review(r, kind, true, true, mv));
+        r.data.verify = 0;
+        r.c.rdo = 0; // no usable decoded contract
+        refused(review(r, kind, true, true, mv));
+        sm8750_contract_clear_source(&r.c);
+        r.c.pd = 0; r.data.type = 3;
+        refused(review(r, kind, true, true, mv));
+        refused(review(r, kind, true, false, mv));
+
+        // A historical OS4 object position cannot identify a grouped row. Check the target separately from 5 V.
+        Rig g;
+        sm8750_contract_clear_source(&g.c);
+        g.c.unmapped = 1; g.c.last_error = SM8750_CONTRACT_RDO; g.c.rdo = 0x1304b12cu;
+        uint32_t rows[7][3] = {{3600, 11000, 4100}, {5000, 5000, 3000}, {mv, mv, 0}};
+        refused(review(g, kind, true, true, mv, rows));
+        rows[2][2] = 900;
+        refused(review(g, kind, true, true, mv, rows));
+        rows[2][2] = 1000;
+        refused(review(g, kind, true, true, 5000, rows));
+        auto equal = review(g, kind, true, true, mv, rows);
+        assert(equal.safe && equal.hvActive && equal.ceiling == 1000);
+        assert(review(g, kind, true, false, mv, rows).hvActive);
+        rows[2][2] = 3000;
+        refused(review(g, kind, true, true, mv, rows, mv == 9000 ? 2000 : 1600));
+        assert(review(g, kind, true, true, mv, rows).ceiling == limit);
+        for (int i = 0; i < 2; ++i) refused(review(g, kind, true, false, 5000, rows));
+        assert(!review(g, HvKind::None, false, false, 5000, rows).next);
+        assert(review(g, HvKind::None, false, false, 5000, rows).next == 1500);
+
+        Rig pps;
+        selectPps(pps, mv);
+        refused(review(pps, kind, true, true, mv));
+        refused(review(pps, kind, true, false, mv));
+    }
+    for (auto kind : {HvKind::FixedPd, HvKind::FixedPd12, HvKind::Pps, HvKind::Qc}) {
+        Rig r;
+        const unsigned mv = kind == HvKind::FixedPd12 ? 12000 : 9000;
+        if (kind == HvKind::Qc) {
+            sm8750_contract_clear_source(&r.c);
+            r.c.pd = 0; r.data.type = 6;
+        } else if (kind == HvKind::Pps) selectPps(r, mv);
+        else selectFixed(r, mv);
+        assert(review(r, kind, true, true, mv).hvActive);
+        r.data.otg = 1;
+        refused(review(r, kind, true, true, mv));
+        r.data.otg = 0;
+        for (auto *role : {&r.c.linked, &r.c.connected, &r.c.sink}) {
+            *role = 0;
+            refused(review(r, kind, true, true, mv));
+            *role = 1;
+        }
+        assert(review(r, kind, true, true, mv).hvActive);
+    }
+}
+static void fixedPd12AndQcLimits() {
+    auto eval = [](Rig &r, unsigned expected, uint32_t uv, uint32_t ua,
+                   bool hvOwned = false, bool hvFailed = false, bool hvSettling = false,
+                   HvKind kind = HvKind::None, bool ppsFailed = false,
+                   bool hv12Failed = false, bool allowFixed12 = true,
+                   const uint32_t (*raw)[3] = nullptr) {
+        r.data.uv = uv; r.data.ua = ua; r.data.icl = expected;
+        r.c.updated_ms = r.now;
+        ++r.c.seq;
+        return r.policy.evaluate(r.c, r.pan, r.data, r.health, r.now, expected, 0, false, raw,
+                                 hvOwned, hvFailed, hvSettling, kind, ppsFailed,
+                                 false, false, false, false, hv12Failed, allowFixed12);
+    };
+    // 1. Fixed PD 5V/9V/12V (no PPS): prefers 12 V Fixed PD Buck (1500 mA / 18 W).
+    {
+        Rig r;
+        r.c.source_pdo[0] = piano_contract_firmware_pdo_word(5000, 5000, 3000);
+        r.c.source_pdo[1] = piano_contract_firmware_pdo_word(9000, 9000, 3000);
+        r.c.source_pdo[2] = piano_contract_firmware_pdo_word(12000, 12000, 2000);
+        r.c.source_pdo[3] = 0;
+        r.c.pdos = 3;
+        r.c.rdo = (1u << 28) | (50u << 10) | 50u;
+        r.c.mv = 5000; r.c.ma = 500; r.c.source_ma = 3000;
+        assert(eval(r, 500, 5000000, 480000).safe);
+        auto d = eval(r, 500, 5000000, 480000);
+        assert(d.safe && d.askHvKind == HvKind::FixedPd12 && !strcmp(d.reason, "hv12-ask"));
+        assert(d.fixed12Object == 3 && d.fixed12Ma == 2000);
+        // When pump owns/is eligible (allowFixed12=false), skip 12 V and offer 9 V.
+        auto dNo12 = eval(r, 500, 5000000, 480000, false, false, false, HvKind::None, false, false, false);
+        assert(dNo12.safe && dNo12.askHvKind == HvKind::FixedPd && !strcmp(dNo12.reason, "hv-ask"));
+        // When 12 V already failed, fall back to 9 V Fixed PD.
+        auto dFb = eval(r, 500, 5000000, 480000, false, false, false, HvKind::None, false, true, true);
+        assert(dFb.safe && dFb.askHvKind == HvKind::FixedPd && !strcmp(dFb.reason, "hv-ask"));
+    }
+    // 2. Supervising 12 V Fixed PD: settling window, vbus-hold < 11.1 V, rung cap 1500 mA, FCC 3000 mA.
+    {
+        Rig r;
+        r.c.source_pdo[0] = piano_contract_firmware_pdo_word(5000, 5000, 3000);
+        r.c.source_pdo[1] = piano_contract_firmware_pdo_word(9000, 9000, 3000);
+        r.c.source_pdo[2] = piano_contract_firmware_pdo_word(12000, 12000, 3000);
+        r.c.source_pdo[3] = 0;
+        r.c.pdos = 3;
+        r.c.rdo = (3u << 28) | (150u << 10) | 150u;
+        r.c.mv = 12000; r.c.ma = 1500; r.c.source_ma = 3000;
+        auto dSet = eval(r, 500, 12020000, 400000, true, false, true, HvKind::FixedPd12);
+        assert(dSet.safe && dSet.hvActive && !strcmp(dSet.reason, "hv-ready"));
+        assert(eval(r, 500, 12020000, 450000, true, false, false, HvKind::FixedPd12).safe);
+        r.now += 1600;
+        auto dHold = eval(r, 500, 11050000, 450000, true, false, false, HvKind::FixedPd12);
+        assert(dHold.safe && !dHold.next && !strcmp(dHold.reason, "vbus-hold"));
+        r.now += 1600;
+        auto dStep = eval(r, 500, 12000000, 450000, true, false, false, HvKind::FixedPd12);
+        assert(dStep.safe && dStep.next == 1000 && dStep.fcc == 3000);
+        assert(eval(r, 1500, 12000000, 1400000, true, false, false, HvKind::FixedPd12).safe);
+        r.now += 1600;
+        auto dCeil = eval(r, 1500, 12000000, 1400000, true, false, false, HvKind::FixedPd12);
+        assert(dCeil.safe && !dCeil.next && dCeil.ceiling == 1500 && !strcmp(dCeil.reason, "ceiling"));
+    }
+    // 3. 9 V PPS beats 12 V Fixed PD when both exist.
+    {
+        const uint32_t os4List[7][3] = {
+            {3600, 11000, 4100},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+            {12000, 12000, 2000},
+            {}, {}, {}
+        };
+        Rig r;
+        r.c.valid = 0; r.c.unmapped = 1; r.c.last_error = SM8750_CONTRACT_RDO;
+        r.c.rdo = 0x1304b12cu; r.c.pd = 1; r.data.type = 11;
+        assert(eval(r, 500, 5000000, 480000, false, false, false, HvKind::None, false, false, true, os4List).safe);
+        auto d = eval(r, 500, 5000000, 480000, false, false, false, HvKind::None, false, false, true, os4List);
+        assert(d.safe && d.askHvKind == HvKind::Pps && !strcmp(d.reason, "pps-ask"));
+    }
+    // 4. QC2 (type=5) caps at 1200 mA / fcc 2600 mA; QC3/3+ (type=6/7/8) cap at 1600 mA / fcc 3600 mA (DT alignment).
+    for (unsigned qcType : {5u, 6u, 7u, 8u}) {
+        Rig r;
+        r.c.pd = 0; r.c.valid = 0; r.c.unmapped = 0; r.c.rdo = 0;
+        r.data.type = qcType;
+        const unsigned wantCap = qcType == 5u ? 1200u : 1600u;
+        const unsigned wantFcc = qcType == 5u ? 2600u : 3600u;
+        assert(eval(r, 1000, 9000000, 950000, true, false, false, HvKind::Qc).safe);
+        r.now += 1600;
+        auto dStep = eval(r, 1000, 9000000, 950000, true, false, false, HvKind::Qc);
+        assert(dStep.safe && dStep.ceiling == wantCap && dStep.next == 1200u && dStep.fcc == wantFcc);
+        assert(eval(r, wantCap, 9000000, (wantCap - 50u) * 1000u, true, false, false, HvKind::Qc).safe);
+        r.now += 1600;
+        auto dCeil = eval(r, wantCap, 9000000, (wantCap - 50u) * 1000u, true, false, false, HvKind::Qc);
+        assert(dCeil.safe && !dCeil.next && dCeil.ceiling == wantCap && !strcmp(dCeil.reason, "ceiling"));
+    }
+}
+static void workerHandoff() {
+    for (bool transition : {false, true}) {
+        for (const char *reason : {"contract", "source", "hv-settle", "readings"}) {
+            McaDecision wait{reason};
+            assert(wait.mustWithdraw(transition, false) == !transition);
+            assert(wait.mustWithdraw(transition, true));
+        }
+        McaDecision ready{"hv-ready", 1500, 0, true};
+        assert(!ready.mustWithdraw(transition, false) && ready.mustWithdraw(transition, true));
+        assert(McaDecision::inhibit("liquid").mustWithdraw(transition, false));
+        assert(McaDecision{"temperature"}.mustWithdraw(transition, false));
+        assert(McaDecision{"stop"}.mustWithdraw(transition, false));
+    }
+    Rig r;
+    auto d = r.step();
+    auto &c = r.c;
+    assert(d.safe && !d.buckOffered);
+    const unsigned gen = c.generation;
+    const uint64_t at = c.updated_ms;
+    auto current = [&] { return r.policy.reviewCurrent(c, gen, at, at); };
+    assert(current());
+    assert(!r.policy.reviewCurrent(c, gen+1, at, at) && !r.policy.reviewCurrent(c, gen, at-1, at));
+    ++c.seq;
+    assert(!current());
+    --c.seq;
+    for (auto *bit : {&c.notify_pending, &c.connector_event, &c.quarantined}) {
+        *bit = 1;
+        assert(!current());
+        *bit = 0;
+    }
+    c.status_valid = 0;
+    assert(!current());
+    c.status_valid = 1;
+    sm8750_contract_clear_source(&c);
+    assert(!current());
+    c.unmapped = 1;
+    assert(current());
+    c.unmapped = c.pd = 0;
+    assert(current());
+}
+int main() { offers(); parser(); port(); ramp(); faults(); faultPriority(); thermalHysteresis(); readings(); unmappedOs4TypeCAndSag(); fixedPd12AndQcLimits(); hvConfirmation(); workerHandoff(); }

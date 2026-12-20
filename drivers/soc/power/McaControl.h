@@ -78,17 +78,259 @@ struct McaBoardConfig {
     }
 };
 
+// Latch SC8541 hardware protection faults (PIANO_CP_FAULT_HW, 0x40) across brief
+// attachSeq blips so the 2:1 pump stays off and falls back to 9 V/12 V Buck instead
+// of retrying. Clears on sustained unplug (>= 3000 ms disconnected with VBUS < 4000 mV),
+// a new ADSP charger generation, or waking from >= 3000 ms sleep with the port unplugged
+// or switched to a different source class (e.g. PD charger -> PC USB SDP).
+struct McaPumpFaultLatch {
+    static constexpr uint32_t kHwFaultBit = 1u << 6;
+    static constexpr uint64_t kUnplugClearMs = 3000u;
+    static constexpr int32_t kOfflineMv = 4000;
+    static constexpr int32_t kDetachVbusMaxMv = 2000;
+    static constexpr unsigned kStatBytes = 10u;
+    static constexpr uint8_t kProtMask[5] = {0xb2u, 0xa4u, 0xc0u, 0x5du, 0x18u};
+    // Bits tolerated only on physical unplug (VBUS < 2 V and VAC1/VAC2/VBUS_PRESENT dropped):
+    // 0x19 bit 5 (0x20, IBUS_UCP_FALL) and 0x17/0x1c bit 3 (0x08, VBUS_ERRORLO).
+    static constexpr uint8_t kDetachAllow[5] = {0x00u, 0x20u, 0x00u, 0x00u, 0x08u};
+
+    static bool isDetachSignature(uint32_t faults, const uint8_t *stat, bool adcValid, int32_t vbusMv) {
+        if (faults != kHwFaultBit || !stat || !adcValid || vbusMv < 0 || vbusMv >= kDetachVbusMaxMv) return false;
+        // Require VAC1/VAC2/VBUS_PRESENT (stat[2] bits 4:2 = 0x1c) all cleared.
+        if ((stat[2] & 0x1cu) != 0) return false;
+        // Require both captured FLAGs. Empty STAT/FLAG can also follow an unexpected CHG_EN drop.
+        for (unsigned i = 0; i < 5u; ++i)
+            if ((stat[i] & kProtMask[i]) || (stat[i + 5u] & kProtMask[i]) != kDetachAllow[i]) return false;
+        return true;
+    }
+
+    bool latched = false;
+    bool detachedTimerActive = false;
+    bool faultSourceKnown = false;
+    bool faultWasPd = false;
+    bool wokeFromSleep = false;
+    uint32_t gen = 0;
+    uint32_t lastFaults = 0;
+    uint64_t detachedSinceMs = 0;
+    int32_t lastVbusMv = 0, lastVoutMv = 0, lastVbatMv = 0, lastSysVbatMv = 0;
+    uint8_t lastStat[kStatBytes] = {};
+    bool lastStatValid = false, lastAdcValid = false;
+
+    void setGeneration(uint32_t serviceGen) {
+        if (serviceGen && serviceGen != gen) {
+            gen = serviceGen;
+            latched = false;
+            detachedTimerActive = false;
+            detachedSinceMs = 0;
+            wokeFromSleep = false;
+            faultSourceKnown = false;
+            faultWasPd = false;
+        }
+    }
+
+    void noteSleepWake(uint64_t sleptMs) {
+        if (sleptMs >= kUnplugClearMs) wokeFromSleep = true;
+    }
+
+    // Returns true on the transition from unlatched to latched.
+    bool recordHwFault(uint32_t faults, const uint8_t *stat, bool sourceKnown = false, bool isPd = false,
+                       int32_t vbusMv = -1, int32_t voutMv = 0, int32_t vbatMv = 0, int32_t sysVbatMv = 0) {
+        if (!(faults & kHwFaultBit)) return false;
+        const bool newly = !latched;
+        latched = true;
+        detachedTimerActive = false;
+        detachedSinceMs = 0;
+        wokeFromSleep = false;
+        if (newly || sourceKnown) {
+            faultSourceKnown = sourceKnown;
+            faultWasPd = sourceKnown && isPd;
+        }
+        lastFaults = faults;
+        lastAdcValid = vbusMv >= 0;
+        lastVbusMv = lastAdcValid ? vbusMv : 0;
+        lastVoutMv = lastAdcValid ? voutMv : 0;
+        lastVbatMv = lastAdcValid ? vbatMv : 0;
+        lastSysVbatMv = sysVbatMv;
+        lastStatValid = stat != nullptr;
+        for (unsigned i = 0; i < kStatBytes; ++i) lastStat[i] = stat ? stat[i] : 0;
+        return newly;
+    }
+
+    // Returns true if a sustained unplug or wake-after-swap just cleared the latch.
+    bool observeLink(bool connected, int32_t vbusMv, uint64_t now, bool sourceKnown = false, bool isPd = false) {
+        if (wokeFromSleep) {
+            if (!connected && vbusMv < kOfflineMv) {
+                const bool wasLatched = latched;
+                latched = false;
+                detachedTimerActive = false;
+                detachedSinceMs = 0;
+                wokeFromSleep = false;
+                return wasLatched;
+            }
+            if (connected) {
+                if (latched && faultSourceKnown && sourceKnown && isPd != faultWasPd) {
+                    latched = false;
+                    detachedTimerActive = false;
+                    detachedSinceMs = 0;
+                    wokeFromSleep = false;
+                    return true;
+                }
+                if (!faultSourceKnown || sourceKnown) wokeFromSleep = false;
+            }
+        }
+        if (!connected && vbusMv < kOfflineMv) {
+            if (!detachedTimerActive) {
+                detachedTimerActive = true;
+                detachedSinceMs = now;
+                return false;
+            }
+            if (now >= detachedSinceMs && now - detachedSinceMs >= kUnplugClearMs) {
+                const bool wasLatched = latched;
+                latched = false;
+                detachedTimerActive = false;
+                detachedSinceMs = 0;
+                return wasLatched;
+            }
+            return false;
+        }
+        detachedTimerActive = false;
+        detachedSinceMs = 0;
+        return false;
+    }
+};
+
+// Grouped offers age from the original statusAt. firstRead times only the four reads.
+// Even an empty list is a new publication. Generation alone cannot identify it.
+struct McaPumpOffer {
+    uint32_t service, generation, seq, rdo, minMv, maxMv, ma;
+    uint64_t observed;
+    bool grouped;
+
+    bool same(uint64_t now, uint32_t svc, const Sm8750ChargeContract &c) const {
+        if (!ma || svc != service || c.generation != generation || c.seq != seq || c.rdo != rdo ||
+            !c.linked || !c.status_valid || !c.connected || !c.pd || !c.sink || c.quarantined || c.connector_event ||
+            now < c.updated_ms || now - c.updated_ms > SM8750_CONTRACT_FRESH_MS || now < observed) return false;
+        return grouped ? !c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO && now - observed < 5000 :
+            c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.pdos && now - observed <= SM8750_CONTRACT_FRESH_MS;
+    }
+};
+
+// An unchanged UCSI refresh advances seq but is not a new voltage reading.
+// The operation owner serializes direct reads. A complete review instead
+// carries the issue time of its first scalar, before either measurement.
+struct McaPumpBus {
+    uint32_t service, generation, rdo;
+    bool pd, live, reading;
+    uint64_t voltageAfter, currentAfter, voltageAt, currentAt;
+    uint64_t classAt;
+    uint32_t type;
+    int32_t mv, ua;
+
+    void observe(uint64_t now, uint32_t svc, const Sm8750ChargeContract &c) {
+        if (!c.linked || !c.connected || !c.sink || !c.status_valid || c.connector_event || c.quarantined ||
+            now < c.updated_ms || now - c.updated_ms > SM8750_CONTRACT_FRESH_MS) {
+            *this = {};
+            return;
+        }
+        if (!live || service != svc || generation != c.generation || rdo != c.rdo || pd != bool(c.pd)) {
+            *this = {};
+            live = true;
+            service = svc;
+            generation = c.generation;
+            rdo = c.rdo;
+            pd = c.pd;
+        }
+    }
+    void pair(uint64_t at, const McaReadings &m) {
+        if (!live || !at) return;
+        if (at > classAt) {
+            classAt = at;
+            type = m.type;
+        }
+        if (at > voltageAfter && at > voltageAt) {
+            voltageAt = at;
+            mv = int32_t(m.uv) / 1000;
+        }
+        if (at > currentAfter && at > currentAt) {
+            currentAt = at;
+            ua = int32_t(m.ua);
+        }
+    }
+    void direct(uint64_t now, bool ok, uint32_t uv) {
+        if (reading && ok && now >= voltageAfter && now >= voltageAt) {
+            voltageAt = now;
+            mv = int32_t(uv) / 1000;
+        }
+        reading = false;
+    }
+    void written(uint64_t now, uint32_t prop) {
+        if (prop == kPropPps || prop == kPropQcPulse || prop == kPropPdFixed || prop == kPropQcVolt) {
+            voltageAfter = now;
+            voltageAt = 0;
+        } else if (prop != kPropIcl && prop != kPropFcc) return;
+        currentAfter = now;
+        currentAt = 0;
+    }
+    static bool recent(uint64_t now, uint64_t at) { return at && now >= at && now - at <= 5000; }
+    uint64_t voltage(uint64_t now) const { return mv >= 4000 && recent(now,voltageAt) ? voltageAt : 0; }
+    int32_t current(uint64_t now) const { return ua > 0 && recent(now,currentAt) ? ua : 0; }
+};
+
+// Preserve a real adapter admission separately from an outer controller veto.
+// Only McaInput::take's complete, same-sink review is eligible for retention.
+struct McaPumpAdmission {
+    struct Sample {
+        const char *reason;
+        uint64_t atMs;
+        uint32_t generation, seq, rdo, type, busMv;
+        int socA, socB, tempA, tempB;
+    } checked{}, skipped{};
+    const char *current = "unseen";
+    bool evaluated = false;
+
+    static bool adapter(uint64_t now, const Sm8750ChargeContract &c, const McaReadings *review) {
+        if (!review || !c.linked || !c.connected || !c.sink || c.connector_event || c.quarantined ||
+            !sm8750_contract_status_fresh(&c, now)) return false;
+        const uint32_t type = review->type;
+        return c.pd ? c.rdo && type >= PIANO_CHG_T_TYPEC && type <= PIANO_CHG_T_PD_VERIFY :
+                      type == PIANO_CHG_T_HVDCP3_B || type == PIANO_CHG_T_HVDCP3P5;
+    }
+
+    void note(const char *reason, bool check, bool skip, uint64_t now, const Sm8750ChargeContract &c,
+              const McaReadings *review, const McaProtection &h) {
+        current = reason;
+        evaluated = check;
+        if ((!check && !skip) || !adapter(now, c, review)) return;
+        const uint32_t type = review->type;
+        const auto &a = h.pack[0], &b = h.pack[1];
+        (skip ? skipped : checked) = {reason, now, c.generation, c.seq, c.pd ? c.rdo : 0u, type, review->uv / 1000u,
+                                      a.ok ? int(a.socPct) : -1, b.ok ? int(b.socPct) : -1,
+                                      a.ok ? int(a.tempDeciC) : -1000, b.ok ? int(b.tempDeciC) : -1000};
+    }
+};
+
+// Captured under runtime.lock before the pump decision. A delayed send
+// cannot adopt a later event, a new channel or a stop/resume cycle.
+struct McaPumpStamp {
+    uint32_t epoch, events, drops, controls;
+    bool clear;
+    bool same(const McaPumpStamp &s) const {
+        return clear && s.clear && epoch == s.epoch && events == s.events && drops == s.drops && controls == s.controls;
+    }
+};
+
 // Protected by runtime.lock. The driver can revoke even a queued write.
 // A write past this point must be counted as possible until proven otherwise.
 struct McaTicket {
     uint32_t id, prop, val, event;
     uint64_t until;
-    bool possible;
-    void arm(uint32_t seq, uint32_t property, unsigned value, uint32_t version, uint64_t deadline) {
-        *this = {seq,property,value,version,deadline,false};
+    bool possible, pump, paused;
+    void arm(uint32_t seq, uint32_t property, unsigned value, uint32_t version, uint64_t deadline, bool guard = false) {
+        *this = {seq,property,value,version,deadline,false,guard,false};
     }
+    void pausePump() { if (pump) paused = true; }
     bool allow(uint32_t seq, uint32_t property, unsigned value, uint32_t version, uint64_t now) {
-        if (!id || id != seq || prop != property || val != value || event != version || now >= until || possible) return false;
+        if (!id || id != seq || prop != property || val != value || event != version || now >= until || possible || paused) return false;
         possible = true;
         return true;
     }
@@ -99,20 +341,23 @@ class McaControl {
     enum Phase { Idle, Raise, Verify, RaiseFcc, SetBypass, AskHv, HvSettle, RenewPps, PumpOp, Inspect, Lower, Confirm, RestoreChg, LowerFcc, LowerHv };
     Phase phase = Idle;
     HvKind hvKind = HvKind::None;
+    McaPumpStamp qcAsk{};
+    uint32_t qcService = 0, qcGeneration = 0, qcType = 0;
     uint32_t id = 0, late = 0, activeProp = kPropIcl, ppsWord = 0;
     uint32_t pumpProp = 0, pumpVal = 0;
     uint8_t pumpData[16] = {}, pumpDoneData[16] = {};
     uint8_t pumpLen = 0, pumpDoneLen = 0;
     bool pumpWriteOp = false, pumpDone = false, pumpDoneOk = false, pumpDoneWrite = false;
+    bool pumpDoneUnknown = false;
     uint32_t pumpDoneProp = 0, pumpDoneVal = 0;
     uint64_t pumpDoneAt = 0;
     unsigned verified = 100, goal = 100;
     unsigned fccSet = 0, fccGoal = 0;
-    unsigned hvMv = 5000;
+    unsigned hvMv = 5000, hvGoalMv = 9000;
     uint64_t started = 0, dueAt = 0, hvAskedAt = 0, hvConfirmedAt = 0, bypassChangedAt = 0;
     uint64_t ppsRenewAt = 0, ppsExpiresAt = 0;
     bool owned = false, fccOwned = false, hvOwned = false, bypassOwned = false, bypassGoal = false;
-    bool hvFailed = false, ppsFailed = false, fccFailed = false, bypassFailed = false, inhibit = false, detached = false;
+    bool hvFailed = false, hv12Failed = false, ppsFailed = false, fccFailed = false, bypassFailed = false, inhibit = false, detached = false;
 
     void finishRecovery() {
         id = 0;
@@ -160,10 +405,11 @@ class McaControl {
         if (phase == AskHv) {
             id = 0;
             if (hvKind == HvKind::Pps) ppsFailed = true;
+            else if (hvKind == HvKind::FixedPd12) hv12Failed = true;
             else hvFailed = true;
             ppsRenewAt = ppsExpiresAt = 0;
             if (possible) { phase = LowerHv; dueAt = now; }
-            else { hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0; phase = Idle; }
+            else { hvOwned = false; hvMv = 5000; hvGoalMv = 9000; hvKind = HvKind::None; ppsWord = 0; phase = Idle; }
             return;
         }
         if (phase == RenewPps) {
@@ -177,6 +423,7 @@ class McaControl {
             id = 0;
             pumpDone = true;
             pumpDoneOk = false;
+            pumpDoneUnknown = pumpWriteOp && possible;
             pumpDoneProp = pumpProp;
             pumpDoneVal = pumpVal;
             pumpDoneLen = 0;
@@ -195,9 +442,10 @@ public:
     bool waiting() const { return id != 0; }
     bool busy() const { return phase != Idle; }
     bool isPumpOp() const { return phase == PumpOp; }
+    bool pumpUnresolved() const { return (isPumpOp() && pumpWriteOp) || (pumpDone && pumpDoneWrite); }
     bool settlingHv() const { return phase == AskHv || phase == HvSettle; }
     bool settlingBypass() const { return phase == SetBypass || phase == RestoreChg; }
-    bool hvGrace(uint64_t now) const { return hvMv == 9000 && hvConfirmedAt && now >= hvConfirmedAt && now - hvConfirmedAt < 6000u; }
+    bool hvGrace(uint64_t now) const { return hvMv == hvGoalMv && hvConfirmedAt && now >= hvConfirmedAt && now - hvConfirmedAt < 6000u; }
     bool bypassGrace(uint64_t now) const { return bypassChangedAt && now >= bypassChangedAt && now - bypassChangedAt < 4000u; }
     bool ppsRenewDue(uint64_t now) const { return hvKind == HvKind::Pps && hvMv == 9000 && phase == Idle && ppsRenewAt && now >= ppsRenewAt; }
     bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm || phase == RestoreChg || phase == LowerFcc || phase == LowerHv; }
@@ -209,9 +457,18 @@ public:
     HvKind activeHvKind() const { return hvKind; }
     bool isHvOwned() const { return hvOwned; }
     bool isHvFailed() const { return hvFailed; }
+    bool isHv12Failed() const { return hv12Failed; }
     bool isPpsFailed() const { return ppsFailed; }
     bool isBypassOwned() const { return bypassOwned; }
     bool isBypassFailed() const { return bypassFailed; }
+    const char *pumpStartBlock(bool wantBypass) const {
+        if (busy()) return "control-busy";
+        if (isHvOwned()) return "hv-owned";
+        if (hvVoltage() > 10000u) return "hv-high";
+        if (blocked()) return "inhibited";
+        if (isBypassOwned() || wantBypass) return "bypass";
+        return nullptr;
+    }
     uint32_t targetProp() const {
         if (phase == PumpOp) return pumpProp;
         if (phase == SetBypass || phase == RestoreChg) return kPropChgEnable;
@@ -228,7 +485,7 @@ public:
             case RaiseFcc: return fccGoal;
             case SetBypass: return bypassGoal ? 0u : 1u;
             case RestoreChg: return 1u;
-            case AskHv: return hvKind == HvKind::Pps ? ppsWord : 9000u;
+            case AskHv: return hvKind == HvKind::Pps ? ppsWord : hvGoalMv;
             case RenewPps: return ppsWord;
             case LowerFcc: return 500;
             case LowerHv: return 5000;
@@ -244,8 +501,8 @@ public:
             case Verify: return "verifying";
             case RaiseFcc: return "raising-fcc";
             case SetBypass: return bypassGoal ? "entering-bypass" : "leaving-bypass";
-            case AskHv: return hvKind == HvKind::Pps ? "asking-pps" : hvKind == HvKind::Qc ? "asking-qc" : "asking-9v";
-            case HvSettle: return hvKind == HvKind::Pps ? "settling-pps" : hvKind == HvKind::Qc ? "settling-qc" : "settling-9v";
+            case AskHv: return hvKind == HvKind::Pps ? "asking-pps" : hvKind == HvKind::FixedPd12 ? "asking-12v" : hvKind == HvKind::Qc ? "asking-qc" : "asking-9v";
+            case HvSettle: return hvKind == HvKind::Pps ? "settling-pps" : hvKind == HvKind::FixedPd12 ? "settling-12v" : hvKind == HvKind::Qc ? "settling-qc" : "settling-9v";
             case RenewPps: return "renewing-pps";
             case Inspect: return late ? "unanswered" : "checking";
             case Lower: return "restoring";
@@ -256,14 +513,41 @@ public:
             default:
                 if (!dirty()) return inhibit ? "inhibited" : "idle";
                 if (bypassOwned) return "bypass";
-                if (hvMv != 9000) return "supervising";
-                return hvKind == HvKind::Pps ? "supervising-pps" : hvKind == HvKind::Qc ? "supervising-qc" : "supervising-9v";
+                if (hvMv != hvGoalMv) return "supervising";
+                return hvKind == HvKind::Pps ? "supervising-pps" : hvKind == HvKind::FixedPd12 ? "supervising-12v" : hvKind == HvKind::Qc ? "supervising-qc" : "supervising-9v";
         }
     }
 
+    void rememberQc(const McaPumpStamp &stamp, uint32_t service, uint32_t generation, uint32_t type) {
+        if (phase == AskHv && hvKind == HvKind::Qc) {
+            qcAsk = stamp;
+            qcService = service;
+            qcGeneration = generation;
+            qcType = type;
+        }
+    }
+    void observeQc(uint32_t type) {
+        if (qcAsk.clear && type != qcType) qcAsk = {};
+    }
+    bool canYieldQc(const McaPumpStamp &stamp, uint32_t service, const Sm8750ChargeContract &c,
+                    const McaReadings &m, const McaDecision &d) const {
+        return phase == Idle && !inhibit && !id && !late && !pumpDone && !bypassOwned &&
+               hvOwned && hvKind == HvKind::Qc && hvConfirmedAt && hvMv == 9000 && !hvFailed &&
+               verified == 500 && m.icl == verified && !m.verify && d.safe && d.hvActive && !d.fault &&
+               !d.buckOffered && !d.wantBypass && !c.pd && !c.notify_pending &&
+               (m.type == PIANO_CHG_T_HVDCP3_B || m.type == PIANO_CHG_T_HVDCP3P5) &&
+               qcAsk.same(stamp) && service == qcService && c.generation == qcGeneration && m.type == qcType;
+    }
+    // Worker only, after the pump has accepted the 5 V return duty.
+    void yieldQc() {
+        hvOwned = false;
+        hvKind = HvKind::None;
+        hvConfirmedAt = 0;
+        qcAsk = {};
+    }
     void confirmHv(uint64_t now) {
         if (phase == HvSettle) {
-            hvMv = 9000;
+            hvMv = hvGoalMv;
             hvConfirmedAt = now ? now : 1;
             phase = Idle;
         }
@@ -274,8 +558,11 @@ public:
         dueAt = 0;
         return true;
     }
+    void cancelPump(uint64_t now) {
+        if (isPumpOp()) failure(now,false);
+    }
     bool startPumpOp(uint32_t prop, uint32_t val, bool isWrite, const uint8_t *blob = nullptr, uint8_t blobLen = 0) {
-        if (phase != Idle || waiting()) return false;
+        if (phase != Idle || waiting() || pumpDone) return false;
         phase = PumpOp;
         pumpProp = prop;
         pumpVal = val;
@@ -289,9 +576,10 @@ public:
         return true;
     }
     bool takePumpOpDone(uint32_t &prop, uint32_t &val, bool &isWrite, bool &ok, uint64_t &at,
-                        uint8_t outData[16] = nullptr, uint8_t *outLen = nullptr) {
+                        uint8_t outData[16] = nullptr, uint8_t *outLen = nullptr, bool *unknown = nullptr) {
         if (!pumpDone) return false;
         pumpDone = false;
+        if (unknown) *unknown = pumpDoneUnknown;
         prop = pumpDoneProp; val = pumpDoneVal; isWrite = pumpDoneWrite; ok = pumpDoneOk; at = pumpDoneAt;
         if (outData && pumpDoneLen) for (unsigned i = 0; i < pumpDoneLen; ++i) outData[i] = pumpDoneData[i];
         if (outLen) *outLen = pumpDoneLen;
@@ -305,6 +593,7 @@ public:
             fccOwned = fccSet != 0;
             hvOwned = false;
             hvMv = 5000;
+            hvGoalMv = 9000;
             hvKind = HvKind::None;
             ppsWord = 0;
             hvConfirmedAt = ppsRenewAt = ppsExpiresAt = 0;
@@ -318,6 +607,7 @@ public:
         if (!dirty() && !busy()) {
             detached = false;
             hvFailed = false;
+            hv12Failed = false;
             ppsFailed = false;
             fccFailed = false;
             bypassFailed = false;
@@ -327,6 +617,7 @@ public:
             hvKind = HvKind::None;
             ppsWord = 0;
             hvMv = 5000;
+            hvGoalMv = 9000;
             hvConfirmedAt = 0;
             bypassChangedAt = 0;
             ppsRenewAt = ppsExpiresAt = 0;
@@ -338,13 +629,24 @@ public:
             (d.askHvKind != HvKind::Qc || verified == 500)) {
             if (d.askHvKind == HvKind::Pps && !ppsFailed && d.ppsWord) {
                 hvKind = HvKind::Pps;
+                hvGoalMv = 9000;
                 ppsWord = d.ppsWord;
                 phase = AskHv;
                 dueAt = 0;
                 return true;
             }
+            if (d.askHvKind == HvKind::FixedPd12 && !hv12Failed) {
+                hvKind = HvKind::FixedPd12;
+                hvGoalMv = 12000;
+                ppsWord = 0;
+                phase = AskHv;
+                dueAt = 0;
+                return true;
+            }
             if ((d.askHvKind == HvKind::FixedPd || d.askHvKind == HvKind::Qc) && !hvFailed) {
+                qcAsk = {};
                 hvKind = d.askHvKind;
+                hvGoalMv = 9000;
                 ppsWord = 0;
                 phase = AskHv;
                 dueAt = 0;
@@ -377,11 +679,13 @@ public:
             else if (id) late = id;
         } else if (phase == AskHv) {
             if (hvKind == HvKind::Pps) ppsFailed = true;
+            else if (hvKind == HvKind::FixedPd12) hv12Failed = true;
             else hvFailed = true;
             ppsRenewAt = ppsExpiresAt = 0;
-            if (!possible) { hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0; }
+            if (!possible) { hvOwned = false; hvMv = 5000; hvGoalMv = 9000; hvKind = HvKind::None; ppsWord = 0; }
         } else if (phase == HvSettle) {
             if (hvKind == HvKind::Pps) ppsFailed = true;
+            else if (hvKind == HvKind::FixedPd12) hv12Failed = true;
             else hvFailed = true;
             ppsRenewAt = ppsExpiresAt = 0;
         } else if (phase == RenewPps) {
@@ -404,6 +708,7 @@ public:
     void expire(uint64_t now, bool possible) {
         if (phase == HvSettle && now - hvAskedAt >= 8000u) {
             if (hvKind == HvKind::Pps) ppsFailed = true;
+            else if (hvKind == HvKind::FixedPd12) hv12Failed = true;
             else hvFailed = true;
             ppsRenewAt = ppsExpiresAt = 0;
             phase = LowerHv;
@@ -483,6 +788,7 @@ public:
         if (phase == PumpOp) {
             pumpDone = true;
             pumpDoneOk = true;
+            pumpDoneUnknown = false;
             pumpDoneProp = pumpProp;
             pumpDoneVal = pumpWriteOp ? pumpVal : ma;
             pumpDoneLen = pumpWriteOp ? 0 : 16;
@@ -508,7 +814,7 @@ public:
         else if (phase == RestoreChg) { bypassOwned = false; bypassChangedAt = now ? now : 1; finishRecovery(); }
         else if (phase == LowerFcc) { fccOwned = false; fccSet = 0; finishRecovery(); }
         else if (phase == LowerHv) {
-            hvOwned = false; hvMv = 5000; hvKind = HvKind::None; ppsWord = 0;
+            hvOwned = false; hvMv = 5000; hvGoalMv = 9000; hvKind = HvKind::None; ppsWord = 0;
             hvConfirmedAt = 0; ppsRenewAt = ppsExpiresAt = 0;
             phase = Idle;
             if (detached) resetAttach();
