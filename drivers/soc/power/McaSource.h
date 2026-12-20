@@ -74,6 +74,8 @@ class McaSource {
     enum { FirstState, FirstList, SecondState, SecondList, Complete, Failed };
     unsigned step = FirstState;
     bool armed = false, pending = false;
+    bool statusSynced = false, hadSource = false, retryPending = false, retryUsed = false;
+    uint32_t retryGen = 0, retryRdo = 0;
     uint32_t offers[7][3] = {};
     // Diagnostic data only. Never supply an unverified list to the contract.
     const char *result = nullptr;
@@ -82,6 +84,17 @@ class McaSource {
     bool haveState = false, haveList = false;
 
     uint32_t property() const { return step == FirstList || step == SecondList ? kPdos : kPdState; }
+    void abort(Sm8750ChargeContract &c, bool transient) {
+        const bool canRetry = transient && !retryUsed && !c.connector_event && !c.quarantined &&
+            c.linked && c.stage_pd && c.stage_connected && c.stage_sink && c.stage_rdo;
+        revoke(c);
+        if (canRetry) {
+            retryUsed = retryPending = true;
+            retryGen = c.generation;
+            retryRdo = c.stage_rdo;
+            sm8750_contract_refresh(&c);
+        }
+    }
 
 public:
     static bool accepts(uint32_t prop) { return prop == kPdState || prop == kPdos; }
@@ -93,6 +106,17 @@ public:
         haveState = haveList = false;
         step = FirstState;
         pending = false;
+        statusSynced = false;
+        hadSource = c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE || c.unmapped;
+        if (retryPending && armed && c.linked && c.connected && c.status_valid) {
+            retryPending = false;
+            retryGen = c.generation;
+            if (c.rdo) retryRdo = c.rdo;
+        } else {
+            retryPending = false;
+            if (!c.connected || !c.linked || !c.status_valid || c.connector_event ||
+                c.rdo != retryRdo || c.generation != retryGen) retryUsed = false;
+        }
         statusAt = now;
         generation = c.generation;
         lost = dropped;
@@ -100,12 +124,18 @@ public:
     }
     void revoke(Sm8750ChargeContract &c) {
         if (armed || c.stage_unmapped) sm8750_contract_clear_pdos(&c);
-        armed = pending = false;
+        armed = pending = retryPending = false;
     }
     void changed(Sm8750ChargeContract &c) {
+        const bool midSource = (armed || c.stage_unmapped) && hadSource && !c.status_valid &&
+            !c.connector_event && !c.quarantined && c.linked &&
+            c.stage_connected && c.stage_sink && c.stage_pd && c.stage_rdo &&
+            ((c.stage == Sm8750ContractAck &&
+              (c.next_stage == Sm8750ContractVerify || c.next_stage == Sm8750ContractCommit)) ||
+             c.stage == Sm8750ContractVerify);
         result = c.seq == seq ? "changed" : nullptr;
         revoke(c);
-        if (c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE || c.unmapped) {
+        if (c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE || c.unmapped || midSource) {
             sm8750_contract_clear_source(&c);
             ++c.generation;
             sm8750_contract_refresh(&c);
@@ -117,6 +147,16 @@ public:
     void check(Sm8750ChargeContract &c, uint64_t now, uint32_t dropped) {
         if (dropped != lost) changed(c);
         if (!armed) return;
+        // Status READ invalidates the old snapshot before Verify runs.
+        // Permit that single generation step while still in Ack(Verify) or Verify.
+        if (c.seq == seq && c.generation == generation + 1 && !statusSynced &&
+            !c.status_valid && c.linked && !c.quarantined && !c.connector_event &&
+            c.stage_connected && c.stage_sink && c.stage_pd && c.stage_rdo &&
+            ((c.stage == Sm8750ContractAck && c.next_stage == Sm8750ContractVerify) ||
+             c.stage == Sm8750ContractVerify)) {
+            generation = c.generation;
+            statusSynced = true;
+        }
         if (c.seq != seq || c.generation != generation || !c.linked || c.quarantined ||
             c.connector_event || now - statusAt >= 5000) revoke(c);
     }
@@ -124,16 +164,21 @@ public:
     bool poll(Sm8750ChargeContract &c, uint64_t now, Read read) {
         if (!armed || c.stage != Sm8750ContractVerify || c.in_flight || c.wire) return false;
         if (step == FirstState && !pending) firstRead = now;
-        if (now - firstRead >= 1000 || c.notify_pending || !c.stage_pd ||
+        const bool expired = now - firstRead >= 1000;
+        if (expired || c.notify_pending || !c.stage_pd ||
             !c.stage_connected || !c.stage_sink || !c.stage_rdo) {
-            result = now - firstRead >= 1000 ? "timeout" : "status";
-            revoke(c);
+            result = expired ? "timeout" : "status";
+            abort(c, !expired && c.notify_pending);
             return false;
         }
         if (pending) return true;
         if (step == Complete) {
             unsigned n = 7;
             while (n && !(offers[n-1][0] | offers[n-1][1] | offers[n-1][2])) --n;
+            if (n) {
+                retryUsed = retryPending = false;
+                retryGen = retryRdo = 0;
+            }
             c.stage_pdos = (uint8_t)piano_contract_firmware_pdos(offers, n, c.stage_pdo);
             Sm8750ContractDecoded selected;
             if (!sm8750_contract_decode(c.stage_pdo, c.stage_pdos, c.stage_rdo, &selected)) {
@@ -147,7 +192,7 @@ public:
         }
         if (step == Failed || !read(property(), request)) {
             if (step != Failed) result = "not-submitted";
-            revoke(c);
+            abort(c, step == Failed && !errorCode);
             return false;
         }
         ++reads;

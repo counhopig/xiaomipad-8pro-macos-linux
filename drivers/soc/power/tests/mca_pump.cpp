@@ -684,8 +684,170 @@ static void bridgeOffer() {
     }
 }
 
+static void statusAdvanceAndRetry() {
+    // End-to-end McaSource::check() + McaPump check on clean rdo!=rdo (0x130280a0 -> 0x6303843c),
+    // verifying zero ex=contract, permitUntil()==0 during transition, single STOPPING-entry
+    // ex=contract diagnostic format, and CCI[7:1]=1 ex=safety without handback-5v-ok.
+    auto makeFrame = [](uint8_t out[64], uint32_t cci, const uint8_t *msg, unsigned msgLen) {
+        memset(out, 0, 64);
+        pbat_put32(out, SM8750_CONTRACT_OWNER); pbat_put32(out + 4, 1); pbat_put32(out + 8, SM8750_CONTRACT_READ);
+        out[12] = 0x20; out[13] = 0x01; pbat_put32(out + 16, cci);
+        if (msg && msgLen) memcpy(out + 28, msg, msgLen);
+    };
+    auto drive = [&](McaPump &pump, McaSource &src, Sm8750ChargeContract &c, uint64_t &now,
+                     uint32_t rdo, bool allowPermitCheck, uint32_t pv, uint32_t svc, const McaPumpStamp &stamp) {
+        uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{}, rep[64]{}, msg[9]{};
+        const uint32_t flags = (3u << 16) | (1u << 19);
+        pbat_put32(msg, flags); pbat_put32(msg + 4, rdo);
+        uint32_t serial = 500, reads = 0;
+        for (int iter = 0; iter < 40 && (c.stage != Sm8750ContractIdle || c.wanted || c.in_flight || c.notify_pending); ++iter) {
+            src.check(c, now, 0);
+            uint32_t prop = 0, id = 0; bool issued = false;
+            if (src.poll(c, now, [&](uint32_t p, uint32_t &rid) { prop = p; rid = id = ++serial; issued = true; ++reads; return true; })) {
+                if (issued) {
+                    uint8_t payload[84]{};
+                    if (prop == 0x2100eu) pbat_put32(payload, 2);
+                    else {
+                        const uint32_t rows[3][3] = {{5000, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}};
+                        for (unsigned i = 0; i < 3; ++i)
+                            for (unsigned j = 0; j < 3; ++j)
+                                pbat_put32(payload + 12 * i + 4 * j, rows[i][j]);
+                    }
+                    src.receive(prop, id, 0, payload);
+                }
+                if (allowPermitCheck) assert(!pump.permitUntil(now, svc, c, src, stamp, kPropPps, pv));
+                ++now; continue;
+            }
+            unsigned n = sm8750_contract_next(&c, now, req);
+            if (!n) { ++now; continue; }
+            if (c.stage == Sm8750ContractStatus && c.in_flight == SM8750_CONTRACT_WRITE) src.begin(c, now, 0, true);
+            if (c.in_flight == SM8750_CONTRACT_WRITE) {
+                memset(rep, 0, 16); pbat_put32(rep, SM8750_CONTRACT_OWNER); pbat_put32(rep + 4, 1); pbat_put32(rep + 8, SM8750_CONTRACT_WRITE);
+                src.check(c, now, 0); sm8750_contract_receive(&c, now, rep, 16); pump.observeSource(c);
+                uint8_t ntf[24]{}; pbat_put32(ntf, SM8750_CONTRACT_OWNER); pbat_put32(ntf + 4, 1); pbat_put32(ntf + 8, SM8750_CONTRACT_NOTIFY);
+                src.check(c, now, 0); sm8750_contract_receive(&c, now, ntf, 24); pump.observeSource(c);
+            } else {
+                uint32_t cci = c.stage == Sm8750ContractAck ? (1u << 29) :
+                    (c.stage == Sm8750ContractStatus || c.stage == Sm8750ContractVerify) ? ((1u << 31) | (9u << 8)) : (1u << 31);
+                makeFrame(rep, cci, (c.stage == Sm8750ContractStatus || c.stage == Sm8750ContractVerify) ? msg : nullptr, 9);
+                src.check(c, now, 0); sm8750_contract_receive(&c, now, rep, 64); pump.observeSource(c);
+            }
+            if (allowPermitCheck) assert(!pump.permitUntil(now, svc, c, src, stamp, kPropPps, pv));
+            ++now;
+        }
+        return reads;
+    };
+    const McaPumpStamp stamp{1, 1, 0, 1, true};
+    auto setup = [&](Session &s, McaSource &src, uint32_t &pv) {
+        s.pump.init(true);
+        s.pump.setBoardGeneration(s.service);
+        s.drain();
+        s.packs.pumpOff = true;
+        for (unsigned i = 0; i < 2; ++i) {
+            s.packs.pack[i].voltageMv = i ? 3816 : 3790;
+            s.packs.pack[i].currentMa = i ? -1470 : -908;
+            s.packs.pack[i].socPct = i ? 42 : 41;
+            s.packs.pack[i].tempDeciC = i ? 358 : 393;
+        }
+        sm8750_contract_init(&s.source);
+        s.source.linked = s.source.initialized = s.source.pdo_fallback = 1;
+        s.source.enabled = 0xd8050000u; s.source.version = 0x0120; s.source.generation = 8; s.source.seq = 83;
+        sm8750_contract_refresh(&s.source);
+        assert(drive(s.pump, src, s.source, s.now, 0x130280a0u, false, 0, s.service, stamp) == 4);
+        assert(s.source.unmapped && !s.source.valid);
+        uint64_t at = 0; auto raw = src.unmapped(s.source, s.now, &at);
+        s.sample = {};
+        s.sample.uv = 4848000u; s.sample.ua = 500000u; s.sample.icl = 500;
+        s.sample.type = PIANO_CHG_T_PPS; s.sample.enable = 1; s.sample.status = 1; s.sample.tbat = 38; s.sample.fv = 5200;
+        s.pump.syncBuckFromControl(500, 500);
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
+        s.now += PIANO_CPS_MCA_WAKE_SETTLE_MS + 100;
+        sm8750_contract_refresh(&s.source);
+        assert(drive(s.pump, src, s.source, s.now, 0x130280a0u, false, 0, s.service, stamp) == 4);
+        raw = src.unmapped(s.source, s.now, &at);
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
+        assert(s.in("buck-hold"));
+        for (int i = 0; i < 2; ++i) { uint32_t p = 0, v = 0; bool w = false; uint8_t b[16]{}, l = 0; if (s.pump.nextMcaOp(s.now, p, v, w, b, l)) s.pump.onMcaOpDone(p, v, w, true, s.now); }
+        s.now += 100;
+        s.packs.pack[0].voltageMv = 3780; s.packs.pack[1].voltageMv = 3799;
+        s.packs.pack[0].currentMa = -1715; s.packs.pack[1].currentMa = -1854;
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
+        assert(s.in("set-start"));
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
+        uint32_t pp = 0; bool w = false; uint8_t b[16]{}, l = 0;
+        for (int t = 0; t < 3; ++t) {
+            assert(s.pump.nextMcaOp(s.now, pp, pv, w, b, l));
+            if (w && pp == kPropPps) break;
+            s.pump.onMcaOpDone(pp, pv, w, true, s.now);
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
+        }
+        assert(w && pp == kPropPps);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+    };
+    {   // Clean rdo!=rdo succeeds on first UCSI cycle with zero ex=contract.
+        Session s; McaSource src; uint32_t pv = 0;
+        setup(s, src, pv);
+        sm8750_contract_refresh(&s.source);
+        assert(drive(s.pump, src, s.source, s.now, 0x6303843cu, true, pv, s.service, stamp) == 4);
+        assert(s.source.unmapped && s.source.rdo == 0x6303843cu && !s.source.wanted);
+        uint64_t at = 0; auto raw = src.unmapped(s.source, s.now, &at);
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
+        assert(s.in("set-start") && !strcmp(s.pump.exitName(), "none"));
+    }
+    {   // ex=contract diagnostic trace logs ce/sv/unm/stg/w/n/unc/g/q once on entering stopping.
+        Session s; McaSource src; uint32_t pv = 0;
+        setup(s, src, pv);
+        s.source.unmapped = 0; s.source.valid = 0; s.source.wanted = 0; s.source.stage = Sm8750ContractIdle;
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, nullptr, 0, 100, false, true, false, true, true, stamp, []() { return false; });
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+        for (int i = 0; i < 6 && !s.in("idle"); ++i) {
+            s.now += PIANO_CP_GUARD_MS;
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, nullptr, 0, 100, false, true, false, true, true, stamp, []() { return false; });
+        }
+        assert(s.in("idle"));
+        const char *tr = s.pump.traceText();
+        const char *hit = strstr(tr, "set-start->stopping ");
+        assert(hit && strstr(hit, "ce=0 sv=1 unm=0 stg=0 w=0 n=0 unc=0 g=8 q="));
+        assert(!strstr(hit, " st="));
+        const char *idleLine = strstr(tr, "stopping->idle ");
+        assert(idleLine && !strstr(idleLine, "stg="));
+    }
+    {   // CCI[7:1]=1 remains ex=safety without handback-5v-ok.
+        Session s; McaSource src; uint32_t pv = 0;
+        setup(s, src, pv);
+        uint8_t ntf[24]{}, rep[64]{}, req[SM8750_CONTRACT_REQUEST_MAX]{};
+        pbat_put32(ntf, SM8750_CONTRACT_OWNER); pbat_put32(ntf + 4, 1); pbat_put32(ntf + 8, SM8750_CONTRACT_NOTIFY);
+        sm8750_contract_receive(&s.source, ++s.now, ntf, 24);
+        s.pump.observeSource(s.source);
+        assert(sm8750_contract_next(&s.source, ++s.now, req) > 0);
+        makeFrame(rep, 1u << 1, nullptr, 0);
+        sm8750_contract_receive(&s.source, ++s.now, rep, 64);
+        s.pump.observeSource(s.source);
+        assert(!s.pump.permitUntil(s.now, s.service, s.source, src, stamp, kPropPps, pv));
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, nullptr, 0, 100, false, true, false, true, true, stamp, []() { return false; });
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "safety"));
+        for (int i = 0; i < 12; ++i) {
+            uint32_t p = 0, v = 0; bool w = false; uint8_t b[16]{}, l = 0;
+            if (s.pump.nextMcaOp(s.now, p, v, w, b, l)) {
+                const bool permitted = s.pump.permitUntil(s.now, s.service, s.source, src, stamp, p, v) != 0;
+                if (w && p == kPropPdFixed) assert(!permitted);
+                s.pump.onMcaOpDone(p, v, w, permitted, s.now);
+            }
+            s.now += PIANO_CP_GUARD_MS;
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, nullptr, 0, 100, false, true, false, true, true, stamp, []() { return false; });
+            if (s.in("idle") && !s.pump.active()) break;
+        }
+        assert(s.in("idle") && !strstr(s.pump.traceText(), "handback-5v-ok"));
+    }
+}
+
 int main() {
     bridgeOffer();
+    statusAdvanceAndRetry();
     missedSleep();
     firstPps();
     beforeStart();

@@ -1292,7 +1292,7 @@ public:
 
         // 5. Compact state transition trace for diagnostics.
         if (st_.state != was || plan_.events) {
-            char line[208];
+            char line[240];
             if (st_.exit_faults && poll == Sc8541Hw::PollResult::Protection && drv_.stat_valid) {
                 const uint8_t *s = drv_.stat;
                 snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x st=%02x%02x%02x%02x%02x/%02x%02x%02x%02x%02x",
@@ -1301,6 +1301,15 @@ public:
                          hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
                          y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults,
                          s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]);
+            } else if (was != PIANO_CPS_STOPPING && st_.state == PIANO_CPS_STOPPING &&
+                       st_.exit_reason == PIANO_CPS_EXIT_CONTRACT) {
+                snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x ce=%u sv=%u unm=%u stg=%u w=%u n=%u unc=%u g=%u q=%u",
+                         piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
+                         st_.req_mv, st_.req_ma, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
+                         hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
+                         y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults,
+                         c.connector_event, c.status_valid, c.unmapped, c.stage, c.wanted, c.notify_pending,
+                         uncertain_ ? 1u : 0u, c.generation, c.seq);
             } else {
                 snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
