@@ -353,7 +353,339 @@ static void missedSleep() {
     }
 }
 
+static void encodePdoList(uint8_t payload[84], const uint32_t list[7][3]) {
+    memset(payload, 0, 84);
+    for (unsigned i = 0; i < 7; ++i)
+        for (unsigned j = 0; j < 3; ++j)
+            pbat_put32(payload + 12 * i + 4 * j, list[i][j]);
+}
+
+static void fillGroupedSource(McaSource &src, Sm8750ChargeContract &c, uint64_t now,
+                              uint32_t rdo, uint32_t gen, uint32_t seq, const uint32_t list[7][3]) {
+    sm8750_contract_init(&c);
+    c.linked = c.initialized = c.pdo_fallback = 1;
+    c.enabled = 0xd8050000u;
+    c.stage = Sm8750ContractStatus;
+    c.in_flight = SM8750_CONTRACT_WRITE;
+    c.generation = gen;
+    c.seq = seq;
+    src.begin(c, now, 0, true);
+    c.stage = Sm8750ContractVerify;
+    c.in_flight = c.wire = 0;
+    c.stage_pd = c.stage_connected = c.stage_sink = 1;
+    c.stage_rdo = rdo;
+    c.stage_flags = (3u << 16) | (1u << 19);
+    for (unsigned i = 0; i < 4; ++i) {
+        uint32_t prop = 0, id = 0;
+        assert(src.poll(c, now + i, [&](uint32_t p, uint32_t &outId) { prop = p; id = outId = 200 + i; return true; }));
+        uint8_t payload[84]{};
+        if (prop == 0x2100eu) pbat_put32(payload, 2);
+        else encodePdoList(payload, list);
+        src.receive(prop, id, 0, payload);
+    }
+    assert(!src.poll(c, now + 4, [](uint32_t, uint32_t &) { return false; }));
+    assert(c.stage_pdos == 0 && c.stage_unmapped == 1);
+    sm8750_contract_publish(&c, now + 5);
+    assert(!c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO);
+}
+
+// CUKTECH 10 mini: APDO before Fixed PDOs -> invalid-list (c.unmapped=1, c.valid=0).
+// A running PPS session must bridge same-source refreshes without dropping offer_ or
+// weakening permitUntil(), and fail closed on every invalid/detached/expired state.
+static void bridgeOffer() {
+    static const uint32_t kCuktech[7][3] = {
+        {5000, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000},
+    };
+    static const uint32_t kDowngraded[7][3] = {
+        {5000, 11000, 2000}, {5000, 5000, 3000}, {9000, 9000, 3000},
+    };
+    auto setupSetStart = [](Session &s, McaSource &src, uint32_t &ppsProp, uint32_t &ppsVal) {
+        s.source = {};
+        s.sample.uv = 4849000;
+        s.sample.ua = 500000;
+        s.sample.type = PIANO_CHG_T_PPS;
+        for (unsigned i = 0; i < 2; ++i) {
+            s.packs.pack[i].voltageMv = i ? 3606 : 3590;
+            s.packs.pack[i].currentMa = i ? -939 : -856;
+            s.packs.pack[i].socPct = 3 - i;
+            s.packs.pack[i].tempDeciC = 242;
+        }
+        s.pump.init(true, true);
+        s.pump.setBoardGeneration(s.service);
+        s.pump.syncBuckFromControl(500, 500);
+        s.drain();
+        fillGroupedSource(src, s.source, s.now, 0x130280a0u, 8, 67, kCuktech);
+        s.now += 10;
+        auto noop = []() { return false; };
+        auto stepSrc = [&]() {
+            uint64_t at = 0;
+            auto raw = src.unmapped(s.source, s.now, &at);
+            s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at,
+                        100, false, true, false, true, true, McaPumpStamp{1, 1, 0, 1, true}, noop);
+        };
+        stepSrc();
+        s.now += PIANO_CPS_MCA_WAKE_SETTLE_MS + 100;
+        fillGroupedSource(src, s.source, s.now, 0x130280a0u, 8, s.source.seq - 1, kCuktech);
+        s.now += 10;
+        stepSrc();
+        assert(s.in("buck-hold"));
+        s.drain();
+        s.now += 100;
+        stepSrc();
+        assert(s.in("set-start"));
+        stepSrc();
+        bool w = false; uint8_t b[16]{}, l = 0;
+        for (int tries = 0; tries < 3; ++tries) {
+            assert(s.pump.nextMcaOp(s.now, ppsProp, ppsVal, w, b, l));
+            if (w && ppsProp == kPropPps) break;
+            s.pump.onMcaOpDone(ppsProp, ppsVal, w, true, s.now);
+            stepSrc();
+        }
+        assert(w && ppsProp == kPropPps);
+    };
+    auto stepRaw = [](Session &s, McaSource &src) {
+        uint64_t at = 0;
+        auto raw = src.unmapped(s.source, s.now, &at);
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at,
+                    100, false, true, false, true, true, McaPumpStamp{1, 1, 0, 1, true}, []() { return false; });
+    };
+    auto noOp = [](Session &s) {
+        uint32_t p = 0, v = 0; bool w = false; uint8_t b[16]{}, l = 0;
+        return !s.pump.nextMcaOp(s.now, p, v, w, b, l);
+    };
+
+    // Case A: PBM_OWNER notify -> McaSource::changed(c) after 0x21018 ACK bridges until 4-read republish.
+    // Note (Case C boundary): McaPump itself does not misclassify an in-flight notify as ex=contract;
+    // real McaWorker.inc keeps fail-closed ex=safety via revokeRaises() if a notify arrives in-flight
+    // or in the same inbox drain.
+    {
+        Session s; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(s, src, pp, pv);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+        s.now += 50;
+        src.changed(s.source);
+        s.pump.observeSource(s.source);
+        assert(s.pump.permitUntil(s.now, s.service, s.source, src, McaPumpStamp{1, 1, 0, 1, true}, kPropPps, pv) == 0);
+        stepRaw(s, src);
+        assert(s.in("set-start") && noOp(s)); // bridged, y.mca_blocked=1, no wasted kPropVbus
+        // Complete 4-read republish with new gen=9, rdo=0x6303843c -> permit returns, kPropVbus fires once.
+        s.now += 50;
+        fillGroupedSource(src, s.source, s.now, 0x6303843cu, 9, s.source.seq, kCuktech);
+        s.now += 10;
+        stepRaw(s, src);
+        assert(s.in("set-start"));
+        uint32_t p = 0, v = 0; bool w = false; uint8_t b[16]{}, l = 0;
+        assert(s.pump.nextMcaOp(s.now, p, v, w, b, l) && !w && p == kPropVbus);
+    }
+
+    // Case B: UCSI Verify mid-transition (status_valid=0, stage=Verify, stage_rdo=0x6303843c).
+    {
+        Session s; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(s, src, pp, pv);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+        s.now += 50;
+        s.source.status_valid = 0;
+        s.source.unmapped = 0;
+        s.source.stage = Sm8750ContractVerify;
+        s.source.stage_connected = s.source.stage_sink = s.source.stage_pd = 1;
+        s.source.stage_rdo = 0x6303843cu;
+        assert(s.pump.permitUntil(s.now, s.service, s.source, src, McaPumpStamp{1, 1, 0, 1, true}, kPropPps, pv) == 0);
+        stepRaw(s, src);
+        assert(s.in("set-start") && noOp(s));
+        s.now += 50;
+        fillGroupedSource(src, s.source, s.now, 0x6303843cu, 9, s.source.seq, kCuktech);
+        s.now += 10;
+        stepRaw(s, src);
+        assert(s.in("set-start"));
+    }
+
+    // Negative 1: sm8750_contract_fail(CHANGED) without observeSource() must clear offer_ and exit.
+    {
+        Session s; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(s, src, pp, pv);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+        s.now += 50;
+        sm8750_contract_fail(&s.source, SM8750_CONTRACT_CHANGED, 0);
+        assert(!s.source.status_valid && s.source.stage == Sm8750ContractIdle && !s.source.quarantined);
+        stepRaw(s, src);
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+    }
+
+    // Negative 2: Status->Ack detach / role-flip without observeSource() must clear offer_ and exit.
+    for (int flip = 0; flip < 3; ++flip) {
+        Session s; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(s, src, pp, pv);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+        s.now += 50;
+        s.source.status_valid = 0;
+        s.source.unmapped = 0;
+        s.source.stage = Sm8750ContractAck;
+        s.source.stage_connected = (flip != 0);
+        s.source.stage_sink = (flip != 1);
+        s.source.stage_pd = (flip != 2);
+        s.source.stage_rdo = 0x6303843cu;
+        stepRaw(s, src);
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+    }
+
+    // Negative 3: Probe / Reset / Capability stages (both status_valid=0 and 1) must clear offer_ and exit.
+    for (uint8_t stg : {Sm8750ContractProbe, Sm8750ContractReset, Sm8750ContractCapability}) {
+        for (uint8_t sv : {0, 1}) {
+            Session s; McaSource src; uint32_t pp = 0, pv = 0;
+            setupSetStart(s, src, pp, pv);
+            s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+            s.now += 50;
+            s.source.status_valid = sv;
+            s.source.stage = stg;
+            s.source.stage_connected = s.source.stage_sink = s.source.stage_pd = 1;
+            s.source.stage_rdo = 0x6303843cu;
+            stepRaw(s, src);
+            assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+        }
+    }
+
+    // Negative 4: notify_pending=1 dual cases (standard PD + unmapped grouped PD).
+    {
+        // (a) Standard PD with notify_pending=1 preserves offer_, blocks writes, emits zero kPropVbus reads.
+        Session s;
+        s.reach("set-start");
+        s.source.valid = 1; s.source.unmapped = 0;
+        s.source.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE;
+        s.source.pdos = 2;
+        s.source.source_pdo[0] = (100u << 10) | 300u;
+        s.source.source_pdo[1] = (12u << 28) | (110u << 17) | (50u << 8) | 100u;
+        s.source.notify_pending = 1;
+        unsigned reads = s.reads;
+        s.tick();
+        assert(s.in("set-start") && s.reads == reads);
+
+        // (b) Unmapped grouped PD with notify_pending=1 preserves offer_ with permitUntil()==0,
+        // and clears immediately when status_valid=0 and stage=Idle.
+        Session u; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(u, src, pp, pv);
+        u.pump.onMcaOpDone(pp, pv, true, true, u.now);
+        u.now += 50;
+        u.source.notify_pending = 1;
+        assert(u.pump.permitUntil(u.now, u.service, u.source, src, McaPumpStamp{1, 1, 0, 1, true}, kPropPps, pv) == 0);
+        stepRaw(u, src);
+        assert(u.in("set-start") && noOp(u));
+        u.source.status_valid = 0;
+        u.source.stage = Sm8750ContractIdle;
+        u.now += 50;
+        stepRaw(u, src);
+        assert(u.in("stopping") && !strcmp(u.pump.exitName(), "contract"));
+    }
+
+    // Negative 5: Periodic c.wanted=1 (offer_.same()==true, source.unmapped()==nullptr) blocks writes/reads;
+    // finished McaSource failure (Idle, !wanted, !wire, !in_flight, !notify_pending, !valid, !unmapped) exits.
+    {
+        Session s; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(s, src, pp, pv);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+        s.now += 50;
+        s.source.wanted = 1;
+        assert(!src.unmapped(s.source, s.now));
+        stepRaw(s, src);
+        assert(s.in("set-start") && noOp(s)); // offerLive=false -> y.mca_blocked=1
+        // Completed failure with nothing refreshing must clear immediately.
+        s.source.wanted = 0;
+        s.source.unmapped = 0;
+        s.now += 50;
+        stepRaw(s, src);
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+    }
+
+    // Negative 6: Bridge age expiry (>= 5000 ms for grouped) and APDO downgrade (2000 mA < 5000 mA).
+    {
+        Session s; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(s, src, pp, pv);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+        s.now += 5000;
+        src.changed(s.source);
+        stepRaw(s, src);
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+    }
+    {
+        Session s; McaSource src; uint32_t pp = 0, pv = 0;
+        setupSetStart(s, src, pp, pv);
+        s.pump.onMcaOpDone(pp, pv, true, true, s.now);
+        s.now += 50;
+        fillGroupedSource(src, s.source, s.now, 0x6303843cu, 9, s.source.seq, kDowngraded);
+        s.now += 10;
+        stepRaw(s, src);
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+    }
+
+    // Edge: CC/CV at ICL=0 after a same-source refresh clears bus_.voltageAt -> exactly ONE post-refresh
+    // kPropVbus read fires when y.mca_ready && !y.mca_blocked, advancing pps_confirmed_ms past 8000 ms.
+    for (const char *phase : {"cc", "cv"}) {
+        Session s;
+        s.reach("cc");
+        if (!strcmp(phase, "cv")) {
+            s.packs.pack[0].voltageMv = s.packs.pack[1].voltageMv = 4470;
+            Bus::adc(PIANO_CP_ADC_VBAT, 3576);
+            Bus::adc(PIANO_CP_ADC_VOUT, 3576);
+            for (unsigned i = 0; i < 20 && !s.in("cv"); ++i) s.tick();
+            assert(s.in("cv"));
+            s.drain(); // settle buck back to ICL=0/FCC=500 in CV
+        }
+        s.sample.ua = 0;
+        s.pauseReads = true;
+        if (!strcmp(phase, "cc")) {
+            s.packs.pack[0].voltageMv = s.packs.pack[1].voltageMv = 3950;
+            Bus::adc(PIANO_CP_ADC_VBAT, 3160);
+            Bus::adc(PIANO_CP_ADC_VOUT, 3160);
+        } else {
+            s.packs.pack[0].voltageMv = s.packs.pack[1].voltageMv = 4510;
+            Bus::adc(PIANO_CP_ADC_VBAT, 3608);
+            Bus::adc(PIANO_CP_ADC_VOUT, 3608);
+        }
+        bool gotPps = false;
+        for (int i = 0; i < 20 && !gotPps; ++i) {
+            s.tick();
+            uint32_t p = 0, v = 0; bool w = false; uint8_t b[16]{}, l = 0;
+            if (s.pump.nextMcaOp(s.now, p, v, w, b, l)) {
+                if (w && p == kPropPps) {
+                    s.sample.uv = (v >> 16) * 20000;
+                    s.pump.onMcaOpDone(p, v, true, true, s.now);
+                    gotPps = true;
+                } else {
+                    s.pump.onMcaOpDone(p, w ? v : s.sample.uv, w, true, s.now);
+                }
+            }
+        }
+        // Trigger a new PPS step in CC/CV and confirm post-refresh single kPropVbus re-arm crosses 8000 ms.
+        assert(gotPps);
+        const unsigned readsBefore = s.reads;
+        ++s.source.generation;
+        ++s.source.seq;
+        s.source.updated_ms = s.now;
+        s.tick(); // bus_.observe resets voltageAt=0 -> rearmBus schedules ONE kPropVbus read
+        uint32_t p = 0, v = 0; bool w = false; uint8_t b[16]{}, l = 0;
+        assert(s.pump.nextMcaOp(s.now, p, v, w, b, l) && !w && p == kPropVbus);
+        s.pump.onMcaOpDone(p, s.sample.uv, false, true, s.now);
+        ++s.reads;
+        // Subsequent tick at busAt >= ppsAckMs_ must NOT loop kPropVbus reads.
+        s.tick();
+        {
+            uint32_t np = 0, nv = 0; bool nw = false; uint8_t nb[16]{}, nl = 0;
+            const bool hasOp = s.pump.nextMcaOp(s.now, np, nv, nw, nb, nl);
+            assert(!(hasOp && !nw && np == kPropVbus));
+            assert(s.reads == readsBefore + 1);
+            if (hasOp) s.pump.onMcaOpDone(np, nw ? nv : s.sample.uv, nw, true, s.now);
+        }
+        // Cross 8000 ms PIANO_CPS_PPS_EXPIRE_MS without ex=contract!
+        s.now += PIANO_CPS_PPS_EXPIRE_MS + 100;
+        s.source.updated_ms = s.now;
+        s.tick();
+        assert(strcmp(s.pump.exitName(), "contract") != 0);
+    }
+}
+
 int main() {
+    bridgeOffer();
     missedSleep();
     firstPps();
     beforeStart();

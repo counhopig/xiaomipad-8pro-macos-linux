@@ -510,6 +510,22 @@ class McaPump {
         return ma != 0;
     }
 
+    bool canBridgeOffer(uint64_t now, uint32_t serviceGen, const Sm8750ChargeContract &c) const {
+        if (!offer_.ma || offer_.service != serviceGen || !c.linked || c.quarantined ||
+            c.connector_event || uncertain_ || disconnected_ || now < offer_.observed) return false;
+        const bool offerFresh = offer_.grouped ? (now - offer_.observed < 5000u)
+                                               : (now - offer_.observed <= SM8750_CONTRACT_FRESH_MS);
+        if (!offerFresh) return false;
+        const bool continuousPd = c.status_valid
+            ? (c.connected && c.sink && c.pd && now >= c.updated_ms && now - c.updated_ms <= SM8750_CONTRACT_FRESH_MS)
+            : (c.stage >= Sm8750ContractPdos0 && c.stage <= Sm8750ContractCommit &&
+               c.stage_connected && c.stage_sink && c.stage_pd && c.stage_rdo != 0);
+        const bool refreshing = c.stage == Sm8750ContractIdle
+            ? (c.notify_pending || c.wanted || c.wire || c.in_flight)
+            : (c.stage >= Sm8750ContractStatus && c.stage <= Sm8750ContractNotifyRead);
+        return continuousPd && refreshing;
+    }
+
 public:
     void init(bool enabled) { init(enabled, enabled); }
     void init(bool enabled, bool boardCfg) {
@@ -570,7 +586,10 @@ public:
         setBoardGeneration(serviceGen);
         hwLatch_.setGeneration(serviceGen);
         bus_.observe(now, serviceGen, c);
-        if (!offer_.same(now, serviceGen, c)) offer_ = {};
+        const bool heldPps = st_.state >= PIANO_CPS_BUCK_HOLD && st_.state <= PIANO_CPS_CV &&
+                             st_.active_src == PIANO_CPS_SRC_PPS &&
+                             st_.active_attach == attachSeq_ && st_.active_service == serviceGen;
+        if (!offer_.same(now, serviceGen, c) && !(heldPps && canBridgeOffer(now, serviceGen, c))) offer_ = {};
         if (!McaPumpAdmission::adapter(now, c, m) || !McaInput::timely(c, now) || (c.pd && !offer_.ma))
             mayStartCached_ = false;
         if (!c.linked || !c.connected || !c.sink || !c.pd || c.connector_event || c.quarantined ||
@@ -1037,15 +1056,18 @@ public:
         y.health_hold = 0;
 
         // Only a running session can bridge a temporary absence in the same publication.
+        bool offerLive = false;
         const bool held = sameSession && st_.active_src == PIANO_CPS_SRC_PPS;
+        const bool bridgeOk = held && canBridgeOffer(now, serviceGen, c);
         uint32_t lo = 0, hi = 0, ma = 0;
         if ((admission || held) && c.pd && c.rdo && !c.notify_pending && bestApdo(c, unmapped, lo, hi, ma)) {
             offer_ = {serviceGen, c.generation, c.seq, c.rdo, lo, hi, ma, c.valid ? c.updated_ms : sourceAt, !c.valid};
             if (!offer_.same(now, serviceGen, c)) offer_ = {};
-        } else if (!held || (!c.notify_pending && (c.valid || unmapped))) {
+            else offerLive = true;
+        } else if (!held || (!c.notify_pending && (c.valid || unmapped)) || !bridgeOk) {
             offer_ = {};
         }
-        y.mca_blocked = c.notify_pending || opInFlight_ || correcting();
+        y.mca_blocked = c.notify_pending || opInFlight_ || correcting() || (offer_.ma && !offerLive);
         if (offer_.ma) {
             y.src_kind = PIANO_CPS_SRC_PPS;
             y.apdo_min_mv = offer_.minMv;
@@ -1253,14 +1275,17 @@ public:
 
         // A QC read in the same millisecond as its pulse ACK needs a later sample.
         // A new RDO can invalidate VBUS while ICL is zero before START.
-        const bool preStart = st_.state == PIANO_CPS_ENABLING && !st_.start_sent &&
-            st_.active_src == PIANO_CPS_SRC_PPS && y.mca_ready && !y.mca_blocked &&
-            !y.volt_pending && st_.req_word && st_.req_word == ppsTakenWord_ &&
+        const bool rearmBus = st_.active_src == PIANO_CPS_SRC_PPS &&
+            ((st_.state == PIANO_CPS_ENABLING && !st_.start_sent) || st_.state == PIANO_CPS_CC || st_.state == PIANO_CPS_CV) &&
+            y.mca_ready && !y.mca_blocked && !y.volt_pending && st_.req_word && st_.req_word == ppsTakenWord_ &&
             ppsAckMs_ >= st_.pps_sent_ms && busAt < ppsAckMs_;
-        const bool waitPps = (st_.state == PIANO_CPS_SET_START || st_.state == PIANO_CPS_OPENING || preStart) && ppsAckMs_;
+        const bool waitPps = (st_.state == PIANO_CPS_SET_START || st_.state == PIANO_CPS_OPENING || rearmBus) &&
+                             y.mca_ready && !y.mca_blocked && ppsAckMs_;
         const bool waitQc = st_.state >= PIANO_CPS_SET_START && st_.state <= PIANO_CPS_CV &&
                             st_.active_src != PIANO_CPS_SRC_PPS && y.mca_ready && !y.mca_blocked && busAt <= qcAckMs_;
         if ((waitPps || waitQc) && !opInFlight_) needVbusRead_ = true;
+        else if (st_.active_src == PIANO_CPS_SRC_PPS && y.mca_ready && y.mca_blocked && !opInFlight_)
+            needVbusRead_ = false;
 
         // A failed action can invalidate an increase planned by this very step.
         if (!ioOk || guardStop_) revokeRaises();
