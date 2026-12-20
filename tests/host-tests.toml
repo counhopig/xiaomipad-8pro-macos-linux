@@ -447,6 +447,40 @@ c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=
 '''
 
 [[test]]
+name = "gpu-hang-diagnostics"
+paths = ["drivers/soc/gpu/"]
+run = '''
+python3 - "$OUT/diag.inc" <<'PY'
+from pathlib import Path
+import sys
+a=Path('drivers/soc/gpu/Sm8750Gpu/adreno830')
+def part(name,start,end,extra=""):
+    s=(a/name).read_text()
+    i=s.index(start)
+    j=s.index(end,i)
+    return s[i:j]+extra+"\n"
+with open(sys.argv[1],'w') as h:
+    h.write(part("../board/Sm8750Gpu.cpp","enum : unsigned { RingLines","uintptr_t ringLock()"))
+    h.write(part("../board/Sm8750Gpu.cpp","void ringPush(const char *prefix","\n}","\n}"))
+    h.write(part("../board/Sm8750Gpu.cpp",'extern "C" void boot_progress_gpu_event(const char *text)\n{',"\n}","\n}"))
+    h.write(part("A830PowerState.h","enum A830FaultCause :","\n};","\n};"))
+    h.write(part("A830Irq.h","enum A830FaultKind :","extern \"C\" A830FaultReport a830_fault_last"))
+    h.write(part("A830Recovery.h","struct A830HangSnapshot {","\n};","\n};"))
+    h.write(part("Adreno830Start.cpp","uint8_t faultCause(uint8_t kind)","void hookGmuFault("))
+    source=(a/"NativeAdrenoPublish.cpp").read_text()
+    start=source.index('extern "C" void native_adreno_note_hang_snapshot(const A830HangSnapshot *s)\n{')
+    end=start
+    # The subsequent owner list is a separate, best-effort record.
+    for _ in range(3):
+        end=source.index("boot_progress_gpu_event(line);",end)+len("boot_progress_gpu_event(line);")
+    h.write(source[start:end]+"\n}\n")
+PY
+c++ -std=c++20 -Wall -Wextra -Werror -O1 -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -DADRENO830_MACOS -I"$OUT" drivers/soc/gpu/tests/hang-diagnostics.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "gpu-hang-recovery"
 paths = ["drivers/soc/gpu/"]
 run = '''

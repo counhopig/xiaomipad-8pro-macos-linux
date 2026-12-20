@@ -2375,15 +2375,17 @@ extern "C" void native_adreno_note_hang_snapshot(const A830HangSnapshot *s)
     if(!s)return;
     static const char *const causes[]={"none","hang detect","CP HW error","watchdog: no progress","GMU fault","GMU watchdog",
                                        "WPTR fence","self-test","slumber","wake","HFI"};
+    /* RingBytes leaves 155 characters after "gpu " and NUL. Keep all
+     * three records complete at full width, including the 7-bit UCHE client. */
     char line[176];
-    snprintf(line,sizeof line,"hang snapshot 1/3: %s (detail %#llx), fence %u of %u submitted, RBBM %08x/%08x INT0 %08x, CX %s GX %s",
+    snprintf(line,sizeof line,"hang snapshot 1/3: %s (detail %#llx), fence %u of %u, RBBM %08x/%08x INT0 %08x, CX %s GX %s",
         s->cause<sizeof causes/sizeof causes[0]?causes[s->cause]:"?",(unsigned long long)s->detail,s->fence,s->lastSubmitted,
         s->rbbmStatus,s->rbbmStatus1,s->int0Status,s->cxOn?"on":"off",s->gxOn?"on":"off");
     boot_progress_gpu_event(line);
     snprintf(line,sizeof line,"hang snapshot 2/3: RPTR %u WPTR %u, BR IB1 %#llx+%u IB2 %#llx+%u, RL error %08x %08x",s->cpRptr,s->cpWptr,
         (unsigned long long)s->ib1Base,s->ib1Rem,(unsigned long long)s->ib2Base,s->ib2Rem,s->cpRlError[0],s->cpRlError[1]);
     boot_progress_gpu_event(line);
-    snprintf(line,sizeof line,"hang snapshot 3/3: BR hw %08x int %08x pipe %08x prot %08x, BV hw %08x int %08x, GPU bank FSR %08x FAR %#llx"
+    snprintf(line,sizeof line,"hang snapshot 3/3: BR hw %08x int %08x pipe %08x prot %08x BV hw %08x int %08x FSR %08x FAR %#llx"
         " UCHE client %u",s->pipeHwFault[0],s->pipeIntStatus[0],s->pipeStatus[0],s->pipeProtect[0],s->pipeHwFault[1],s->pipeIntStatus[1],
         s->smmuFsr[0],(unsigned long long)s->smmuFar[0],s->ucheClientPf);
     boot_progress_gpu_event(line);

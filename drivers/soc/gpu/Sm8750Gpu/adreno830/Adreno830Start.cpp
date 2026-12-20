@@ -1896,7 +1896,10 @@ uint8_t faultCause(uint8_t kind)
 }
 void irqDeviceLost(void *,const A830FaultReport *report)
 {
-    g830.recovery.report(faultCause(report->kind),report->detail);
+    /* INT0 is sampled again after the interrupt has been acknowledged.
+     * Keep the triggering batch separate from that later register value. */
+    const bool irq=report->kind==A830IrqFaultHang || report->kind==A830IrqFaultCpHwError;
+    g830.recovery.report(faultCause(report->kind),irq && !report->detail ? report->int_status : report->detail);
 }
 void hookGmuFault(void *,uint16_t reason,uint32_t info,uint32_t ao)
 {
