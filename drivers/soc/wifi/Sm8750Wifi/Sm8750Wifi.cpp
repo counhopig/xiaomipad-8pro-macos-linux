@@ -324,10 +324,11 @@ void readArgs()
   // +8 s and +20 s the services whose shutdown is not acknowledged yet and those with a power change in progress: macOS's own
   // "Halt/Restart Timed Out" (30 s, every reboot of the 27.3 line, with or without this driver) names nothing.
   gArgs.haltWatch = bootArg("sm8750-wifi-haltwatch", 0);
-  // For daily use on battery (boot 10q): sm8750-wifi-ps=1 turns the station's power save on once the port is open (it dozes
-  // between beacons after sm8750-wifi-psidle=MS without traffic, default 200); the root-only sysctl machdep.sm8750_wifi_ps
-  // turns it on (1) or off (0) at run time, each change logged.
-  gArgs.ps = bootArg("sm8750-wifi-ps", 0) ? 1 : 0;
+  // Station power save (Linux ath12k/wifi7/hw.c supports_sta_ps on WCN7850/7860, ath12k/mac.c ath12k_mac_vif_setup_ps,
+  // and cfg80211 WIPHY_FLAG_PS_ON_BY_DEFAULT): enabled by default once the port is open (dozing between beacons after
+  // sm8750-wifi-psidle=MS without traffic, default 200 ms) and paused while concurrent AWDL (vdev 1) is active.
+  // Override with sm8750-wifi-ps=0 or machdep.sm8750_wifi_ps=0.
+  gArgs.ps = bootArg("sm8750-wifi-ps", 1) ? 1 : 0;
   gArgs.psIdleMs = bootArg("sm8750-wifi-psidle", 200);
   if (!gArgs.psIdleMs || gArgs.psIdleMs > 10000) gArgs.psIdleMs = 200;
   // sm8750-wifi-phy=N (boot 10r): the most wanted PHY of a join: 0 legacy (every level up to 10q: TCP about 24 Mbit/s, the 54 Mbit/s
@@ -3313,16 +3314,48 @@ PowerState *gPowerState;
 Options gPowerOptions;
 bool gRadioStopped;
 bool gStopLeftToLadder;   // stopRadio found the ladder's thread still at work and left the power-down to it (review F4)
+IOLock *gParkLock;
+WifiParkGate gParkGate;
+// While kCycle stays set (wifiOffPins() not read back off yet), the radio-off is retried at the old loop's pace.
+constexpr uint32_t kOffPinRetryMs = 20;
+
+struct XnuParkOps {
+  void lock() { IOLockLock(gParkLock); }
+  void unlock() { IOLockUnlock(gParkLock); }
+  void wakeAll() { IOLockWakeup(gParkLock, &gParkGate, false); }
+  void sleepForever() { IOLockSleep(gParkLock, &gParkGate, THREAD_UNINT); }
+  void sleepMs(uint64_t ms) {
+    if (!ms) return;
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(static_cast<uint32_t>(ms), kMillisecondScale, &deadline);
+    IOLockSleepDeadline(gParkLock, &gParkGate, deadline, THREAD_UNINT);
+  }
+};
+
+void parkSignal()
+{
+  if (!gParkLock) return;
+  XnuParkOps ops;
+  gParkGate.signal(ops);
+}
+
+void parkWait(uint32_t seenEpoch, bool hasDeadline, uint64_t waitMs)
+{
+  if (!gParkLock) return;
+  XnuParkOps ops;
+  gParkGate.wait(ops, seenEpoch, hasDeadline, waitMs);
+}
 
 void profileClear();
 
 void stopRadio(const char *why)
 {
-  if (gRadioStopped || gArgs.level < 2) return;
-  gRadioStopped = true;
+  if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) || gArgs.level < 2) return;
+  __atomic_store_n(&gRadioStopped, true, __ATOMIC_RELEASE);
   profileClear();   // the join profile does not outlive the radio
   gStopWhy = why;
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_RELEASE);
+  parkSignal();
   const uint64_t deadline = nowMs() + 2500;   // level 7's fast teardown (each answer 300 ms) fits in it
   while (gLinkRunning && nowMs() < deadline) IOSleep(10);
   note("%s: stopping the radio (the ladder's thread %s)", why, gLinkRunning ? "did not finish in 2.5 s" : "is done");
@@ -3358,6 +3391,7 @@ void parkRadio()
   const uint32_t sleep = __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST);
   gStopWhy = "suspend";
   __atomic_store_n(&gStopRequested, 1u, __ATOMIC_SEQ_CST);
+  parkSignal();
   const uint64_t started = nowMs(), deadline = started + 3500;
   while (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) < sleep && nowMs() < deadline) IOSleep(10);
   if (__atomic_load_n(&gParkedFor, __ATOMIC_SEQ_CST) >= sleep) {
@@ -3407,6 +3441,7 @@ void profileClear()
   gProfileFromMenu = false;
   if (gJoinRequest.nativeOwner) gJoinRequest.cancel();
   IOLockUnlock(gProfileLock);
+  parkSignal();
 }
 
 int sysctlJoin(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -3620,6 +3655,7 @@ extern "C" int sm8750_wifi_net_menu_join_profile(const struct sm8750_wifi_profil
   const uint32_t generation = ++gProfileGeneration;
   gJoinRequest.accept(generation, nowMs(), __atomic_load_n(&gRestarts, __ATOMIC_ACQUIRE));
   IOLockUnlock(gProfileLock);
+  parkSignal();
   note("Sm8750WifiBootJoinReceiptV1: SET20 accepted; Sm8750WifiSET20Generation=%u", generation);
   note("Sm8750WifiMenuJoinProfile: menu join profile set (generation %u): a network name of %u byte(s), %s%s, the access point %s (none of it is logged)",
        generation, unsigned(incoming->ssid_len), sm8750_wifi_security_name(incoming->security),
@@ -3647,6 +3683,7 @@ extern "C" int sm8750_wifi_user_control(uint32_t operation)
     if (!alreadyNative || operation == SM8750_WIFI_USER_OFF) gJoinRequest.cancel();
   }
   IOLockUnlock(gProfileLock);
+  parkSignal();
   note("Sm8750WifiPowerLifecycleV1 request %s serial %u: power %u, join %u, cycle %u",
        operation == SM8750_WIFI_USER_LEAVE ? "leave" : operation == SM8750_WIFI_USER_ON ? "on" : "off",
        WifiUserControl::serial(w), WifiUserControl::power(w) ? 1u : 0u, (w & WifiUserControl::kJoin) ? 1u : 0u,
@@ -5600,8 +5637,12 @@ __attribute__((noinline)) void psTurn()
     gPs.applied = 0;
     gPs.step = 0;
   }
-  const uint32_t want = __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE) ? 1u : 0u;
-  if (want == gPs.applied && gPs.step == 0) return;
+  const bool awdlActive = gAwdlBridge && gAwdlBridge->state != AwdlState::Off;
+  const uint32_t want = (!awdlActive && __atomic_load_n(&gPsWanted, __ATOMIC_ACQUIRE)) ? 1u : 0u;
+  if (want == gPs.applied) {
+    if (!want) gPs.step = 0;
+    if (gPs.step == 0) return;
+  }
   WmiWriter w;
   uint32_t n = 0;
   if (want && gPs.step == 0)
@@ -5623,8 +5664,9 @@ __attribute__((noinline)) void psTurn()
   gPs.step = 0;
   gPs.applied = want;
   ++gPs.changes;
-  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (machdep.sm8750_wifi_ps)",
-       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes);
+  note("level 8: power save %s (the station's mode %u%s), association generation %u, change %u (%s)",
+       want ? "on" : "off", want, want ? ", dozing after the inactivity time" : "", gPs.generation, gPs.changes,
+       awdlActive ? "AWDL active" : "machdep.sm8750_wifi_ps");
 }
 
 // The counters, in lines short enough for the console (boot 10e: the console and the kernel log cut a line at about 250
@@ -7550,6 +7592,12 @@ bool Sm8750Wifi::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   firmwareLock = IOLockAlloc();
   if (!firmwareLock) return false;
+  if (!gParkLock) gParkLock = IOLockAlloc();
+  if (!gParkLock) {
+    IOLockFree(firmwareLock);
+    firmwareLock = nullptr;
+    return false;
+  }
   if (gArgs.level >= 6) allocateLists();
   note("start: sm8750-wifi=%u spmi=%u smmu=%u cmddb=%u hwcg=%u delay=%u repeat=%u samples=%u (WCN7860 %04x:%04x on PCIe0 %#llx)",
        gArgs.level, gArgs.spmi, gArgs.smmu, gArgs.cmddb, gArgs.hwcg, gArgs.delay, gArgs.repeat, gArgs.samples, kEndpointVendor,
@@ -7679,12 +7727,14 @@ IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
   // sm8750-wifi-sleepoff=0 (boot 10k's way; its firmware died during a 60 s sleep): the radio stays on. Nothing is
   // stopped; the ladder's thread is frozen with every other while the system is suspended, and at the wake it finds the
   // association as the firmware kept it, or ended (then the rejoin takes it up again).
-  if (gArgs.level >= 8 && !gArgs.sleepOff && !gRadioStopped) {
+  if (gArgs.level >= 8 && !gArgs.sleepOff && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
     if (state == sm8750power::kOff) {
       __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_ACQ_REL);
+      parkSignal();
       IOLog("Sm8750Wifi: power: a system sleep (%u): the radio stays on (sm8750-wifi-sleepoff=0)\n", gSleeps);
     } else if (state == sm8750power::kOn && gSleeps) {
       __atomic_add_fetch(&gWakes, 1u, __ATOMIC_ACQ_REL);
+      parkSignal();
       IOLog("Sm8750Wifi: power: the wake (%u): the ladder looks at the association\n", gWakes);
     }
     return sm8750power::kAckNow;
@@ -7692,9 +7742,10 @@ IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
   // Level 8's default (sm8750-wifi-sleepoff=2, after boot 10k): at a system sleep the ladder's thread stops the join, powers the
   // radio down and parks it (a thread of this driver's waits for that, the acknowledgement late); at the wake the ladder runs
   // again from level 2 (the restart).
-  if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !gRadioStopped) {
+  if (gArgs.level >= 8 && gArgs.sleepOff == 2 && !__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {
     if (state == sm8750power::kOff) {
       const uint32_t n = __atomic_add_fetch(&gSleeps, 1u, __ATOMIC_SEQ_CST);
+      parkSignal();
       IOLog("Sm8750Wifi: power: a system sleep (%u): the radio is stopped and powered down; the wake brings it up again "
             "(sm8750-wifi-sleepoff=2)\n",
             n);
@@ -7708,11 +7759,12 @@ IOReturn Sm8750Wifi::setPowerState(unsigned long state, IOService *)
     }
     if (state == sm8750power::kOn && gSleeps != gWakes) {
       __atomic_store_n(&gWakes, __atomic_load_n(&gSleeps, __ATOMIC_SEQ_CST), __ATOMIC_SEQ_CST);
+      parkSignal();
       IOLog("Sm8750Wifi: power: the wake (%u): the ladder brings the radio up again (the restart)\n", gWakes);
     }
     return sm8750power::kAckNow;
   }
-  if (state != sm8750power::kOff || gArgs.level < 2 || gRadioStopped) return sm8750power::kAckNow;
+  if (state != sm8750power::kOff || gArgs.level < 2 || __atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) return sm8750power::kAckNow;
   thread_t t = nullptr;
   if (kernel_thread_start(&Sm8750Wifi::stopThread, this, &t) != KERN_SUCCESS) {
     stopRadio("suspend");   // no thread to be had: do it here, late acknowledgement and all
@@ -7859,7 +7911,7 @@ void Sm8750Wifi::run()
     const int end = runPass(pass, power, opt);
     if (!restarts) {
       // a stop that found the ladder still at work left the power-down to it (review F4)
-      if (gRadioStopped && __atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
+      if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE) && __atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
       if (end == kPassUnmap) unmapWindows();
       break;
     }
@@ -8176,7 +8228,8 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
   const uint64_t until = ended + waitMs;
   bool parked = false, woke = false, userParked = false, userRestart = false;
   for (;;) {
-    if (gRadioStopped) {   // a shutdown: stopRadio powered the radio down, unless the ladder still had it (then here)
+    const uint32_t parkEpoch = gParkGate.epoch();
+    if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown: stopRadio powered the radio down, unless the ladder still had it (then here)
       if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
       return false;
     }
@@ -8202,8 +8255,17 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       userRestart = true;
       break;
     }
-    if (userParked && !WifiUserControl::power(gUserControl.read()) &&
-        !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) { IOSleep(20); continue; }
+    const uint32_t parkUser = gUserControl.read();
+    if (userParked && !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) {
+      if (parkUser & WifiUserControl::kCycle) {
+        parkWait(parkEpoch, true, kOffPinRetryMs);
+        continue;
+      }
+      if (!WifiUserControl::power(parkUser)) {
+        parkWait(parkEpoch, false, 0);
+        continue;
+      }
+    }
     if (__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) {
       if (!parked) {
         if (chipOn) {
@@ -8232,7 +8294,7 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
           parked = false;
           continue;
         }
-        if (!WifiUserControl::power(gUserControl.read())) { IOSleep(20); continue; }
+        if (!WifiUserControl::power(gUserControl.read())) continue;
         woke = true;
         break;
       }
@@ -8244,9 +8306,15 @@ bool Sm8750Wifi::restartWait(uint32_t pass, PowerState &power, const Options &op
       }
       if (!untilWake && nowMs() >= until) break;
     }
-    IOSleep(50);
+    if (!untilWake && !__atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST)) {
+      const uint64_t now = nowMs();
+      if (now >= until) break;
+      parkWait(parkEpoch, true, until - now);
+    } else {
+      parkWait(parkEpoch, false, 0);
+    }
   }
-  if (gRadioStopped) {   // a shutdown that came with the wake: no pass begins (review F6)
+  if (__atomic_load_n(&gRadioStopped, __ATOMIC_ACQUIRE)) {   // a shutdown that came with the wake: no pass begins (review F6)
     if (__atomic_load_n(&gStopLeftToLadder, __ATOMIC_SEQ_CST) && gChipHeld) chipDown(power, opt);
     return false;
   }
