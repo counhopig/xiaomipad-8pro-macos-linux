@@ -170,7 +170,6 @@ extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint6
     }
     return -2;
 }
-extern "C" void sm8750_cpu_input_boost(void) { boostInputNow(); }
 
 class Sm8750Thermal : public IOService {
     OSDeclareDefaultStructors(Sm8750Thermal)
@@ -215,6 +214,8 @@ class Sm8750Thermal : public IOService {
     void cleanup();
     static void tick(OSObject *owner, IOTimerEventSource *) { static_cast<Sm8750Thermal *>(owner)->poll(); }
 public:
+    using IOService::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
 };

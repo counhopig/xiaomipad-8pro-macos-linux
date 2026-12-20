@@ -97,9 +97,28 @@ void Dispatch::startStop()
     CHECK(first.get_future().get());
 }
 
-struct IOService { bool start(IOService *) { return true; } };
+using IOReturn = int;
+constexpr IOReturn kIOReturnSuccess = 0;
+struct OSSymbol {
+    const char *text;
+    bool isEqualTo(const char *other) const { return __builtin_strcmp(text, other) == 0; }
+};
+struct IOService {
+    bool start(IOService *) { return true; }
+    const OSSymbol *forwarded = nullptr;
+    bool waited = false;
+    void *args[4]{};
+    virtual IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *a, void *b, void *c, void *d) {
+        forwarded = name;
+        waited = wait;
+        args[0] = a; args[1] = b; args[2] = c; args[3] = d;
+        return -1;
+    }
+};
 struct Sm8750Thermal : IOService {
     bool taskDemand = false, fastSwitchReady = true;
+    using IOService::callPlatformFunction;
+    IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override;
     bool start(IOService *);
     void startPolling() {}
     IOSimpleLock lock, lock1;
@@ -252,9 +271,29 @@ void testInputBoost()
     CHECK(wantPerf > 0 && perf.levels[wantPerf].khz == governor::kInputBoostFloorPerfKhz);
     CHECK(wantPrime > 0 && prime.levels[wantPrime].khz == governor::kInputBoostFloorPrimeKhz);
 
+    // Use the same virtual symbol call as both PianoPerfInput.h producers.
+    IOService *service = &hw;
+    OSSymbol input{"sm8750-perf-input"}, other{"Sm8750DpuInput"};
+    auto notify = [&](uintptr_t source) {
+        CHECK(service->callPlatformFunction(&input, false, reinterpret_cast<void *>(source),
+                                            nullptr, nullptr, nullptr) == kIOReturnSuccess);
+    };
+    CHECK(service->callPlatformFunction(&other, true, &input, &other, &hw, service) == -1);
+    CHECK(hw.forwarded == &other && hw.waited && hw.args[0] == &input && hw.args[1] == &other &&
+          hw.args[2] == &hw && hw.args[3] == service);
+    CHECK(service->callPlatformFunction(nullptr, false, nullptr, nullptr, nullptr, nullptr) == -1);
+    CHECK(!hw.forwarded && !hw.waited && !schedState.inputBoosts);
+    cpuMode = 1;
+    notify(1);
+    cpuMode = 2;
+    schedState.fastSwitchReady = 0;
+    notify(2);
+    schedState.fastSwitchReady = 1;
+    CHECK(!schedState.inputBoosts && !tracker.inputBoostUntilAbs && !hw.mmio && !hw.mmio1);
+
     // Idle domains immediately jump to per-domain input boost floors on touch/keyboard event.
     clockNow = 500000;
-    boostInputNow();
+    notify(1);
     CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
     CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
@@ -265,7 +304,7 @@ void testInputBoost()
 
     // Continuous drag extends the 200 ms deadline without issuing redundant MMIO writes.
     clockNow += 50000;
-    boostInputNow();
+    notify(3);
     CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 2);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == governor::kInputBoostFloorPerfKhz);
     CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
@@ -276,10 +315,27 @@ void testInputBoost()
     schedState.sched[0].nextLevel = 0;
     hw.mmio = 0;
     clockNow += 250000;
-    boostInputNow();
+    notify(2);
     CHECK(hw.mmio == perf.levels[3].key);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], perf.levels[3].khz, 0) ==
           perf.levels[3].khz);
+
+    // A new input cannot jump the firmware interval, even below the floor.
+    auto &ds = schedState.sched[0];
+    ds.maxLevel = 15;
+    const uint64_t ready = ds.lastUpdate + ds.upRateLimitAbs;
+    clockNow = ready - 1;
+    notify(1);
+    CHECK(hw.mmio == perf.levels[3].key && ds.nextLevel == 3);
+    clockNow = ready;
+    notify(2);
+    CHECK(hw.mmio == perf.levels[wantPerf].key && ds.nextLevel == wantPerf);
+    unregisterPerfcontrol();
+    const auto boosts = schedState.inputBoosts, until = tracker.inputBoostUntilAbs;
+    clockNow += schedState.inputBoostDurationAbs;
+    notify(3);
+    CHECK(schedState.inputBoosts == boosts && tracker.inputBoostUntilAbs == until);
+    registerPerfcontrol();  // TestDomain unregisters the active callbacks on destruction.
 }
 
 }  // namespace registered_callbacks
