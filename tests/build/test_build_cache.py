@@ -759,6 +759,31 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         test_file.write_text(test_file.read_text() + '\n')
         self.assertEqual(build_mod['usb_version'](), u0)
 
+    def test_power_and_thermal_keys_track_includes_and_ignore_tests_directories(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers'])
+        build = runpy.run_path(str(repo / 'tools/build'))
+        groups = build['driver_versions']()
+        collection = build['collection_link_version'](True, '0' * 64, groups)
+        for rel, expected in (
+            ('power/McaWorker.inc', {'power'}),
+            ('thermal/SchedulerCallbacks.inc', {'thermal'}),
+            ('thermal/ThermalServiceStart.inc', {'thermal'}),
+            ('power/tests/mca_control.cpp', set()),
+            ('thermal/tests/envelope_governor.cpp', set()),
+            ('thermal/tests/registered_callbacks.inc', set()),
+        ):
+            with self.subTest(path=rel):
+                path = repo / 'drivers/soc' / rel
+                original = path.read_bytes()
+                try:
+                    path.write_bytes(original + b'\n')
+                    updated = build['driver_versions']()
+                    linked = build['collection_link_version'](True, '0' * 64, updated)
+                    self.assertEqual({name for name in groups if groups[name] != updated[name]}, expected)
+                    self.assertEqual(linked != collection, bool(expected))
+                finally:
+                    path.write_bytes(original)
+
     def test_touch_key_tracks_compile_script(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))

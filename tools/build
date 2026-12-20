@@ -448,7 +448,7 @@ def power_version():
     for root in (REPO / 'drivers/soc/power', board_driver('pen-charger')):
         files += sorted(p for p in root.rglob('*')
                         if p.is_file() and 'tests' not in p.relative_to(root).parts
-                        and p.suffix in ('.cpp', '.c', '.h', '.json', '.py'))
+                        and p.suffix in ('.cpp', '.c', '.h', '.inc', '.json', '.py'))
     files.append(REPO / 'drivers/common/tlmm/Sm8750TlmmIrq.h')
     state.update(audio_tools()['compiler_inputs']('power'))
     for path in files:
@@ -468,8 +468,10 @@ def thermal_version():
     state = hashlib.sha256(audio_tools()['compiler_inputs']('thermal'))
     board = load_board()['thermal']
     state.update(json.dumps(board, sort_keys=True).encode())
-    for path in sorted((REPO / 'drivers/soc/thermal').rglob('*')):
-        if path.is_file() and path.suffix in ('.cpp', '.h', '.json', '.py'):
+    tree = REPO / 'drivers/soc/thermal'
+    for path in sorted(tree.rglob('*')):
+        if (path.is_file() and 'tests' not in path.relative_to(tree).parts
+                and path.suffix in ('.cpp', '.h', '.inc', '.json', '.py')):
             state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
 
