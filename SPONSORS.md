@@ -1,8 +1,12 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 捐赠者名单 · Sponsors
 
-感谢以下朋友对本项目的捐赠，macOS 在这台平板上的每一步进展都离不开你们的支持。
-Thank you to everyone below for donating to this project; every step of progress towards macOS on this tablet has been made possible by your support.
+> 以下名单承袭自上游项目 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史捐赠致谢记录，并非本衍生仓 `counhopig/xiaomipad-8pro-macos-linux` 的捐赠者名单。
+>
+> The list below is preserved from upstream [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) to acknowledge its historical donors; it is not a donor list for this derivative repository (`counhopig/xiaomipad-8pro-macos-linux`).
+
+感谢以下朋友对上游项目的捐赠。
+Thank you to everyone below for donating to the upstream project.
 
 如希望匿名或修改称呼，请在 Issues 中留言。
 To be listed anonymously or under a different name, leave a message in Issues.

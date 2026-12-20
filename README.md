@@ -46,7 +46,7 @@
 在上述两个上游项目的基础上，本仓库完成了面向小米平板 8 Pro（`piano`）的工程整合与多项原创增强：
 
 - **纯 Linux + Docker 单机型完整构建链与全仓 `piano` 独立化**：整合 34 个原生模块、XNU 补丁、`/opt/piano` 用户态目录、`UniXNU.efi` 引导配置与 Data 卷自动迁移脚本（`project-links.sh`），打通纯 Linux 环境编译、签名、信任缓存校验与 ESP 热更新流程。
-- **HyperOS 4 全协议快充引擎（`PianoPower`）**：适配小米 OS4 ADSP 专有属性（`0x21018` PPS、`0x21019` Fixed PD、`0x21012` 未映射 PDO 列表等），实机打通 5 V Buck、DCP、9 V Fixed PD、9 V PPS Buck（3.5 s 续期）、QC 9 V 与 SC8541 2:1 直充电荷泵 + 并联 Buck，集成 OS4 MiPPS 67 W 认证引擎（私钥隔离在仓外）；协议协商与升流提速约 4×，并彻底修复休眠/温控/合约升级导致永久锁死 2 W 的问题。
+- **HyperOS 4 全协议快充引擎（`PianoPower`）**：适配小米 OS4 ADSP 专有属性（`0x21018` PPS、`0x21019` Fixed PD、`0x21012` 未映射 PDO 列表等），实机打通 5 V Buck、DCP、9 V Fixed PD、9 V PPS Buck（3.5 s 续期）、QC 9 V 与 opt-in SC8541 2:1 直充电荷泵（`piano-power-cp=1`）+ 并联 Buck，集成 OS4 MiPPS 67 W 认证引擎（私钥隔离在仓外）；协议协商与升流提速约 4×，并彻底修复休眠/温控/合约升级导致永久锁死 2 W 的问题。
 - **硬件级智能旁路供电（OS4 `0x2003`）**：原生调用 ADSP 充电开关实现 5 V / 9 V 硬件电源路径旁路，支持默认 100% 满电自动旁路、80%/85% 充电上限（5% 回滞）、手动旁路（<20% 自动补电至 25%）、JEITA 15–45 °C 温控旁路、4 秒 `bypassGrace` 状态过渡宽限及休眠/关机/拔线前强制恢复 `0x2003 = 1`。
 - **Iris VPU 3.5 视频硬编解码默认启用**：接入并默认启用 `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`）与 `vpu35_4v.mbn`，实机跑通 1080p H.264/HEVC 零拷贝 VideoToolbox 编解码与休眠唤醒，并扩展 `HardwareDiag.app` 检测 `AppleVideoToolboxParavirtualizationDriver`。
 - **`PianoStatus.app` 与 `PianoBootMailbox` 日用增强**：
@@ -54,7 +54,7 @@
   - 新增持久化 **`100% | 80% | 85% | 旁路`** 电池电源模式控制与青色旁路状态显示；
   - 在 `PianoBootMailbox` 新增 `have-fastboot` 与 `request-next = "fastboot"`（经 PMIC `PPID 0x071:0x48`），实现菜单栏一键重启到 Android（A 槽）与 Fastboot；
   - `piano-osk` 识别键盘保护套连接状态，连接物理键盘时自动抑制虚拟键盘误弹。
-- **外设交互修复与只读硬件探测整合**：内置 BOE 触控 Y 轴校正（`piano-touch-flip=2`）与 NT36532E 漂移处理、优化 WN8030 键盘盖触控板边缘读包与多点上报，并整合 `Sm8750Camera` / `Sm8750Torch` / `Sm8750Dp` / `PianoIR` 只读探测与主机测试套件。
+- **外设交互修复、相机/闪光灯与图形稳定性加固**：内置 BOE 触控 Y 轴校正（`piano-touch-flip=2`）与 NT36532E 漂移处理、优化 WN8030 键盘盖触控板边缘读包与多点上报；默认启用 `Sm8750Camera`（`sm8750-camera=5`）与 `Sm8750Torch`（`sm8750-torch=2`），整合 `Sm8750Dp` / `PianoIR` 只读探测；补齐 `Sm8750Thermal` 输入提频回调、`Sm8750Gpu` 挂起与恢复诊断、Metal 异步管线编译与诊断、Turnip `0055`/`0056` 错误路径修复及电荷泵准入/唤醒/QC 交接加固。
 
 ---
 
@@ -67,7 +67,7 @@
 | 状态 | 子系统 | 实测与实现说明 |
 | :---: | --- | --- |
 | ✅ | macOS 持久化冷启与双系统切换 | BOE 样机通过 v4 `boot_a`、UniXNU 与 `BOOT.BIN` 与 HyperOS 4.0.6.0 引导组件组合后已完成持久化冷启；`PianoStatus.app` 一键切换 Android 4.0.6.0（A 槽）与 Fastboot，以及重启后自动回到 macOS 均已实机验证通过。 |
-| ✅ | 显示 | BOE 面板以 3200×2136 @ 120 Hz（实测 `119.95 Hz`）进入桌面。[单层显示实测](docs/HOW-TO-START.md#指针与显示测试)中，指针残影消失，轻负载连续动画期间显示控制器平均每秒翻页 119.91 次（Safari 默认限 60 fps，解除方式见 [FAQ](docs/FAQ.md#为什么浏览器测出来只有-60-hz)）。Turnip `0054-turnip-a830-ubwc-and-generic-clear.patch` 在 Adreno 830/831 上禁用 `supports_uav_ubwc` 与 `has_generic_clear`（保留常规渲染与 swapchain UBWC），实机消除 WindowServer / `PianoStatus` 弹窗闪花。CSOT 面板初始化和时序仅通过主机模拟测试。 |
+| ✅ | 显示 | BOE 面板以 3200×2136 @ 120 Hz（实测 `119.95 Hz`）进入桌面。[单层显示实测](docs/HOW-TO-START.md#指针与显示测试)中，指针残影消失，轻负载连续动画期间显示控制器平均每秒翻页 119.91 次（Safari 默认限 60 fps，解除方式见 [FAQ](docs/FAQ.md#为什么浏览器测出来只有-60-hz)）。Turnip `0054-turnip-a830-ubwc-and-generic-clear.patch` 在 Adreno 830/831 上禁用 `supports_uav_ubwc` 与 `has_generic_clear`（保留常规渲染与 swapchain UBWC），实机消除 WindowServer / `PianoStatus` 弹窗闪花；后续 `0055`/`0056` 修复队列准备失败时的 `submit_mutex` 锁泄漏与动态渲染早退 `cmds` 泄漏，`NativeBridgeMetalFrontend` 补齐异步管线编译与诊断，`Sm8750Gpu` 暴露挂起与恢复诊断。CSOT 面板初始化和时序仅通过主机模拟测试。 |
 | ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`，加载 `vpu35_4v.mbn`）已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264/HEVC 硬件编解码（实测 138–253 fps，0 SMMU 故障）。 |
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向 |
 | ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |

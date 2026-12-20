@@ -31,7 +31,7 @@ body:
     attributes:
       label: 系统版本与构建提交 / Release & Commit SHA
       description: 终端执行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` 并粘贴输出 / Output of `system-firmware-version` from `ioreg`
-      placeholder: xiaomipad-8pro-macos-linux 0.11.0
+      placeholder: xiaomipad-8pro-macos-linux main@9b33889d (upstream base v0.11.0)
     validations:
       required: true
   - type: input

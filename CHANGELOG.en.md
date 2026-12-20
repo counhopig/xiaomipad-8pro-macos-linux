@@ -3,7 +3,13 @@
 
 [中文](CHANGELOG.md)
 
-> The releases below document upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro. Built-in camera, flash and NPU support are still pending.
+> The derivative summary below documents changes in `counhopig/xiaomipad-8pro-macos-linux` on top of upstream `v0.11.0`; section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
+
+## xiaomipad-8pro-macos-linux derivative changes (through `9b33889d`)
+
+- **Graphics and Metal frontend** (`9b33889d`, `a80fb801`, `0fecdccb`, `353a4dee`): adds Turnip `0055` (unlock `submit_mutex` and fix return value on queue setup failure) and `0056` (free `cmds` on early error in `tu_insert_dynamic_cmdbufs`); adds async pipeline compilation and diagnostics in `NativeBridgeMetalFrontend`; exposes Adreno 830 hang and recovery diagnostics in `Sm8750Gpu`; disables `supports_uav_ubwc` and `has_generic_clear` on Adreno 830/831 in Turnip `0054` to eliminate popover flicker.
+- **Power, charging and thermal** (`8accc1fc`, `f4bd8384`, `02c0fbfc`, `71323acb`): hardens charge pump admission, wake timing, QC handoff, and guard ordering; registers the `Sm8750Thermal` input-boost platform callback; tracks included power/thermal sources in driver cache keys; decouples stock OS4 `McaBoardConfig` and fixes direct 9 V PD negotiation.
+- **Cameras, flash and defaults** (`3c6f2caf`, `6ee9f8db`, `88285b48`, `f54462d5`): enables `sm8750-video=6 sm8750-video-vt=1`, `sm8750-torch=2`, and `sm8750-camera=5` by default on `piano` (verified `L1 → L5` on hardware; only the Hexagon NPU remains pending).
 
 ## 0.11.0
 

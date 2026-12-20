@@ -61,7 +61,7 @@ Not available:
 - legacy OpenGL apps (the graphics stack targets Metal/Turnip without `NSOpenGLPixelFormat`; for terminals such as WezTerm, set `front_end = 'WebGpu'` in `~/.wezterm.lua` to use Metal).
 
 Known limitations:
-See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag finds no peripheral, check the connection and driver availability. Camera, flash and NPU support are pending.
+See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag finds no peripheral, check the connection and driver availability. Internal cameras and flash are verified on hardware and enabled by default (`sm8750-camera=5`, `sm8750-torch=2`); only the Hexagon NPU remains pending.
 
 ## How do smart power-path bypass and charge limits work
 

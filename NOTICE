@@ -1,7 +1,9 @@
 SPDX-License-Identifier: BSD-2-Clause-Patent
 
 xiaomipad-8pro-macos-linux — native macOS on Xiaomi Pad 8 Pro
+Based on onepluspad-2pro-macos (yzddmr6/onepluspad-2pro-macos, v0.11.0).
 Copyright (c) 2026 yzddmr6 and contributors
+Copyright (c) 2026 counhopig and xiaomipad-8pro-macos-linux contributors
 
 This project is not affiliated with Apple, Xiaomi, Qualcomm or OnePlus.
 It contains and distributes no Apple files.

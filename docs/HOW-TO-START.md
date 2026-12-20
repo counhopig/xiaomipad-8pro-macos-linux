@@ -112,7 +112,7 @@ python3 tools/install \
 
 ## 5. 日常使用与快速热更新
 
-- **切换系统**　在 UniXNU 的 5 秒倒计时内选 `Android`，只影响下一次启动，默认系统仍为 macOS。也可以从 PianoStatus 请求下一次启动的系统。菜单中的 `Fastboot` 曾未能进入引导程序，需上机复测。
+- **切换系统**　在 UniXNU 的 5 秒倒计时内选 `Android`，只影响下一次启动，默认系统仍为 macOS。也可以从 PianoStatus 请求下一次启动的系统。通过 `PianoStatus.app` 与 `PianoBootMailbox`（PMIC `PPID 0x071:0x48`）切换至 Android（A 槽）与 `Fastboot` 均已实机验证通过。
 - **交互测试**　从「应用程序」打开 `HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。
 - **更新**　使用相同布局和内存图重建安装包，按[升级说明](INSTALL.md#升级)预览 `tools/install update`。若系统盘身份不兼容，停止更新并保留原备份。

@@ -3,7 +3,13 @@
 
 [English](CHANGELOG.en.md)
 
-> 以下是上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史版本记录。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。内置摄像头、闪光灯与 NPU 仍待适配。
+> 本节“本仓衍生变更”记录 `counhopig/xiaomipad-8pro-macos-linux` 基于上游 `v0.11.0` 的主要提交；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
+
+## xiaomipad-8pro-macos-linux 衍生变更（至 `9b33889d`）
+
+- **图形与金属前端**（`9b33889d`、`a80fb801`、`0fecdccb`、`353a4dee`）：新增 Turnip `0055`（队列准备失败时解锁 `submit_mutex` 并修复返回值）与 `0056`（`tu_insert_dynamic_cmdbufs` 早退释放 `cmds`）；`NativeBridgeMetalFrontend` 新增异步管线编译与诊断；`Sm8750Gpu` 暴露 Adreno 830 挂起与恢复诊断；Turnip `0054` 在 Adreno 830/831 禁用 `supports_uav_ubwc` 与 `has_generic_clear` 消除弹窗闪花。
+- **电源、快充与热管理**（`8accc1fc`、`f4bd8384`、`02c0fbfc`、`71323acb`）：加固电荷泵准入、唤醒时序、QC 交接与保护顺序；注册 `Sm8750Thermal` 输入提频平台回调；将电源/热管理被包含源码纳入驱动缓存键；解耦 OS4 `McaBoardConfig` 并修复直插 9 V PD 协商。
+- **相机、闪光灯与默认启用项**（`3c6f2caf`、`6ee9f8db`、`88285b48`、`f54462d5`）：`piano` 默认启用 `sm8750-video=6 sm8750-video-vt=1`、`sm8750-torch=2` 与 `sm8750-camera=5`（通过 `L1 → L5` 实机验收，仅 Hexagon NPU 仍待适配）。
 
 ## 0.11.0
 

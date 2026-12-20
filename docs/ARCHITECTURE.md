@@ -107,7 +107,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 | 子系统 | 参照 | 实现 | 代码所在 |
 | --- | --- | --- | --- |
-| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB（内存图在构建前从本机读出）；Sm8750Thermal 读取硬件温度并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
+| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB（内存图在构建前从本机读出）；Sm8750Thermal 读取硬件温度、注册输入提频平台回调并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
 | 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
 | 显示与图形 | Metal、Turnip | Adreno 830 渲染，DPU 输出 3200×2136 画面，见 [HiDPI](hidpi.md) | `drivers/soc/gpu/`、`drivers/soc/display/` |
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用 | `kernel/`、`image/` |
@@ -117,15 +117,15 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
 | 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | CoreAudio、ADSP | 四路 FS19xx 功放与 VA DMIC 输入路径 | `drivers/board/piano/audio/`、`drivers/soc/audio/` |
-| 电池与充电 | 双 BQ27Z561、小米 MCA、SC8541 | 从电量计计算电池净功率。UCSI 确认本机受电后，配对读取 USB 电压和电流。MCA 策略默认关闭。观察模式只计算建议。PianoPower 用两个电池包的读数、告警和接口温度计算输入与电池限流建议。无法匹配的供电列表只供观察。模型能限制或否决提流，限流写入仍由原有控制器独立核验。主动模式仅在匹配的 OS4 固件与已核验的 5 V 供电下分档请求输入限流，读取反馈并在条件失效时尝试恢复。SC8541 仅做只读探测。 | `drivers/soc/power/` |
+| 电池与充电 | 双 BQ27Z561、小米 MCA、SC8541 | 从电量计计算电池净功率。UCSI 确认本机受电后，配对读取 USB 电压和电流。`piano` 默认启用主动策略 `piano-power-policy=1`（9 V PPS / Fixed PD Buck 与 OS4 `0x2003` 智能旁路供电）；`McaBoardConfig` 独立完成 OS4 板级初始化，SC8541 2:1 电荷泵通过 `piano-power-cp=1` 按需开启（含准入、唤醒时序、QC 交接与保护顺序加固）。Observe 模式仅计算建议，无法匹配的供电列表不越权提流；模型可限制或否决提流，限流写入仍由原有控制器独立核验并在条件失效时回退。 | `drivers/soc/power/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8866 双背光同步与显示熄屏/唤醒 | `drivers/board/piano/backlight/` |
 | 环境光与屏幕旋转 | `IOHIDEventService`、`sm8750-rotated` | 传感器以 lux 上报照度，供 CoreBrightness 使用。自动亮度调节仍待实测。加速度计支持四向旋屏，触控坐标跟随旋转需启用 `piano-touch-rotate=1`（默认关闭）。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
 | 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键唤醒、合上键盘盖熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/piano/input/`、`drivers/soc/power/` |
 | USB-C | macOS: `IOUSBHostFamily`；Linux: `ucsi_glink`、`dwc3` | Type-C UCSI 角色感知与 xHCI 主机控制器借还切换；默认含 CDC-NCM 网络与内核日志，USB 调试 shell、输入注入与 `piano-bt-probe` 仅 `--development` 启用，见[安全说明](../SECURITY.md) | `drivers/soc/usb/`、`drivers/soc/power/`、`userland/usb-shell/` |
-| 视频 | Iris | `Sm8750Video` 已随内核集合打包。默认跳过硬件探测，未启用 VideoToolbox。硬件编解码仍待验证。 | `drivers/soc/video/` |
+| 视频 | Iris | `piano` 默认启用 `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`，加载 `vpu35_4v.mbn`），已实机验证零拷贝 VideoToolbox 1080p H.264/HEVC 硬件编解码与休眠唤醒。 | `drivers/soc/video/` |
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | `Sm8750Dp` 将端口 0 最近一次有效通知发布到 `LastPortEvent`。通道数反映引脚分配。尚无 DP 链路训练和外屏输出。 | `drivers/soc/dp/` |
 | 红外 | GPIO29 上的 SPI15 MOSI | 默认关闭。仅一个 `piano-ir=1` 时在 `PianoIR/BootIRSurvey` 发布一次采样，记录 GPIO 输出、引脚和锁存均低的条件、GCC 分支原值及 CLK_SEL 0 配置。不发射，不测实时频率。 | [红外采样](../drivers/board/piano/ir/PianoIR.cpp) |
-| 相机与闪光灯 | GCC、TLMM 与 PM8550 | `sm8750-camera=1` 仅读取时钟和引脚。`sm8750-torch=1` 通过 SPMI 观察通道读取状态，不点灯。两项均默认关闭。 | [相机](../drivers/soc/camera/INTEGRATION.md)、[闪光灯](../drivers/soc/torch/README.md) |
+| 相机与闪光灯 | GCC、TLMM 与 PM8550 | `piano` 默认启用 `sm8750-camera=5`（CoreMediaIO ABI v2 实时流，前后摄 1080p30 + Spectra TFE 980 + GT9764 AF）与 `sm8750-torch=2`（PM8550 常亮与 400 mA / ≤300 ms 硬件定时脉冲）；无对应启动参数时驱动仍跳过探测。 | [相机](../drivers/soc/camera/INTEGRATION.md)、[闪光灯](../drivers/soc/torch/README.md) |
 | NPU | Hexagon | 尚无推理驱动。CDSP 的 25 MiB 保留区已有 8 MiB 分给传感器 FastRPC，另有 16 MiB 预留给音频。启动 CDSP 前须消除冲突。 | [DSP 内存分配](../drivers/common/include/Sm8750DspMemory.h) |
 
 ## 名字的来历

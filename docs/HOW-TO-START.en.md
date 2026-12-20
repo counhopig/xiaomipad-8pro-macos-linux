@@ -112,7 +112,7 @@ The installer always boots the v2 maintenance image in RAM via Fastboot. The tes
 
 ## 5. Daily Use & Fast ESP Hot-Updates
 
-- **Switch systems** by choosing `Android` during UniXNU’s five-second countdown. The choice lasts for one boot. macOS remains the default. PianoStatus can also request the next system. The `Fastboot` menu entry has failed on the test tablet and needs retesting.
+- **Switch systems** by choosing `Android` during UniXNU’s five-second countdown. The choice lasts for one boot. macOS remains the default. PianoStatus can also request the next system. Switching to Android (slot A) and `Fastboot` via `PianoStatus.app` and `PianoBootMailbox` (PMIC `PPID 0x071:0x48`) is verified on hardware.
 - **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
 - **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing.
 - **Updates** require a bundle for the same layout and memory map. Preview `tools/install update` as described in [Upgrade](INSTALL.en.md#upgrade). Stop if the system volume identities differ and keep your backups.

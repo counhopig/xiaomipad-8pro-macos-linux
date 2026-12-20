@@ -61,7 +61,7 @@
 - 传统 OpenGL 应用（图形栈基于 Metal/Turnip 实现，不支持旧 `NSOpenGLPixelFormat`；如使用 WezTerm 等终端，在 `~/.wezterm.lua` 中配置 `front_end = 'WebGpu'` 走 Metal 即可运行）。
 
 已知限制：
-设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认是否已连接并且对应驱动已加载。摄像头、闪光灯和 NPU 尚未完成适配。
+设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认是否已连接并且对应驱动已加载。摄像头与闪光灯已实机适配并默认开启（`sm8750-camera=5`、`sm8750-torch=2`），仅 Hexagon NPU 仍待适配。
 
 ## 智能旁路供电与充电上限怎么工作
 
