@@ -1929,6 +1929,68 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "turnip-dynamic-rendering-cmds"
+paths = ["userland/turnip/patches/", "tests/turnip/test_dynamic_rendering_cmds.cpp", "pins/kernel-build.lock.toml"]
+needs = ["MESA_SOURCE"]
+run = '''
+export LC_ALL=C
+pin=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/kernel-build.lock.toml", "rb"))["mesa"]["commit"])')
+mkdir "$OUT/mesa"
+git -C "$MESA_SOURCE" archive "$pin" | tar -x -C "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  patch --batch --forward --fuzz=0 -p1 -d "$OUT/mesa" -i "$PWD/$p" > "$OUT/patch.log" ||
+    { cat "$OUT/patch.log"; exit 1; }
+  if grep -E 'succeeded .*\((offset|fuzz)' "$OUT/patch.log"; then
+    echo "Non-exact hunks in $p"
+    exit 1
+  fi
+done
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_dynamic_rendering.cc" > "$OUT/dynrender_cmds.inc" <<'PY'
+import sys
+from pathlib import Path
+
+text = Path(sys.argv[1]).read_text()
+start = text.index("VkResult\ntu_insert_dynamic_cmdbufs(")
+print('#line 116 "tu_dynamic_rendering.cc"')
+print(text[start:].rstrip())
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -isystem "$OUT" tests/turnip/test_dynamic_rendering_cmds.cpp -o "$OUT/t"
+python3 -c 'import subprocess, sys; subprocess.run([sys.argv[1]], check=True, timeout=10)' "$OUT/t"
+'''
+
+[[test]]
+name = "turnip-queue-submit"
+paths = ["userland/turnip/patches/", "tests/turnip/test_queue_submit.cpp", "pins/kernel-build.lock.toml"]
+needs = ["MESA_SOURCE"]
+run = '''
+src=src/freedreno/vulkan
+git init -q "$OUT"
+mkdir -p "$OUT/$src"
+pin=$(python3 -c 'import tomllib; print(tomllib.load(open("pins/kernel-build.lock.toml", "rb"))["mesa"]["commit"])')
+git -C "$MESA_SOURCE" show "$pin:$src/tu_queue.cc" > "$OUT/$src/tu_queue.cc"
+for patch in userland/turnip/patches/00*.patch; do
+  git -C "$OUT" apply --include="$src/tu_queue.cc" --include="$src/tu_knl_darwin.cc" "$PWD/$patch"
+done
+python3 - "$OUT/$src" > "$OUT/queue_submit.inc" <<'PY'
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+darwin = (root / "tu_knl_darwin.cc").read_text()
+queue = (root / "tu_queue.cc").read_text()
+start = darwin.index("struct tu_darwin_queue_submit {")
+finish = darwin.index("\ndarwin_submit_finish(", start)
+print(darwin[start:darwin.index("\n}", finish) + 2])
+start = queue.index("static VkResult\nqueue_submit_sparse(")
+print(queue[start:queue.index("\nVkResult\ntu_queue_init(", start)])
+PY
+c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -isystem "$OUT" tests/turnip/test_queue_submit.cpp -o "$OUT/t"
+python3 -c 'import subprocess, sys; subprocess.run([sys.argv[1]], check=True, timeout=10)' "$OUT/t"
+'''
+
+[[test]]
 name = "turnip-cs-reset"
 paths = ["userland/turnip/patches/", "tests/turnip/test_cs_reset.cpp"]
 needs = ["MESA_SOURCE"]

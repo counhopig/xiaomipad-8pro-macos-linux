@@ -1,0 +1,72 @@
+Unlock device->submit_mutex and clean up on queue submit setup failure
+
+When tu_insert_dynamic_cmdbufs, tu_submit_create, or either patchpoint
+resolver fails in queue_submit or queue_submit_sparse, release
+device->submit_mutex before returning so subsequent submits or timeline
+notifications on the same thread do not block on a still-held lock.
+
+Also return VK_ERROR_OUT_OF_HOST_MEMORY when tu_submit_create fails in
+queue_submit (instead of returning VK_SUCCESS), run
+resolve_cb_control_patchpoints only after resolve_vis_stream_patchpoints
+succeeds, and finalize dump_cmds once before jumping to out on resolver
+failure.
+
+diff --git a/src/freedreno/vulkan/tu_queue.cc b/src/freedreno/vulkan/tu_queue.cc
+index 145cbf0..a73abdd 100644
+--- a/src/freedreno/vulkan/tu_queue.cc
++++ b/src/freedreno/vulkan/tu_queue.cc
+@@ -384,8 +384,10 @@ queue_submit_sparse(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    pthread_mutex_lock(&device->submit_mutex);
+ 
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
+ 
+    for (uint32_t i = 0; i < vk_submit->buffer_bind_count; i++) {
+       const VkSparseBufferMemoryBindInfo *bind = &vk_submit->buffer_binds[i];
+@@ -480,8 +482,10 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+ 
+    VkResult result =
+       tu_insert_dynamic_cmdbufs(device, &cmd_buffers, &cmdbuf_count);
+-   if (result != VK_SUCCESS)
++   if (result != VK_SUCCESS) {
++      pthread_mutex_unlock(&device->submit_mutex);
+       return result;
++   }
+ 
+    bool has_trace_points = false;
+    static_assert(offsetof(struct tu_cmd_buffer, vk) == 0,
+@@ -494,19 +498,22 @@ queue_submit(struct vk_queue *_queue, struct vk_queue_submit *vk_submit)
+    struct tu_u_trace_submission_data *u_trace_submission_data = NULL;
+ 
+    void *submit = tu_submit_create(device);
+-   if (!submit)
++   if (!submit) {
++      result = VK_ERROR_OUT_OF_HOST_MEMORY;
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto fail_create_submit;
++   }
+ 
+    result = resolve_vis_stream_patchpoints(queue, submit, &dump_cmds,
+                                            cmd_buffers, cmdbuf_count);
+-   if (result != VK_SUCCESS)
+-      goto out;
+-
+-   result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
+-                                           cmd_buffers, cmdbuf_count);
+-
+-   if (result != VK_SUCCESS)
++   if (result == VK_SUCCESS)
++      result = resolve_cb_control_patchpoints(queue, submit, &dump_cmds,
++                                              cmd_buffers, cmdbuf_count);
++   if (result != VK_SUCCESS) {
++      util_dynarray_fini(&dump_cmds);
++      pthread_mutex_unlock(&device->submit_mutex);
+       goto out;
++   }
+ 
+    if (has_trace_points) {
+       tu_u_trace_submission_data_create(
