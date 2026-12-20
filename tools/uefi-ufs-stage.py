@@ -43,6 +43,7 @@ def stage(tree, esp_name, linux_rootfs_name, board_name=None):
         shutil.copyfile(LOADER / name, dest / name)
     for name in ("SmmuTakeover.h", "Piano.h"):
         shutil.copyfile(SOC / name, dest / name)
+    shutil.copyfile(ROOT / "drivers/common/smmu/SmmuAsid.h", dest / "SmmuAsid.h")
     shutil.copyfile(ROOT / "firmware/diagnostic/Checkpoint.h", dest / "Checkpoint.h")
     registers = (SOC / "Piano.h").read_text().splitlines()
     (dest / "BoardRegisters.h").write_text("/* SPDX-License-Identifier: BSD-2-Clause-Patent */\n" +
