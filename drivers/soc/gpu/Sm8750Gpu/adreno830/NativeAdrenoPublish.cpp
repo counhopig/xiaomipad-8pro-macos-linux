@@ -511,17 +511,25 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
         IOLockLock(g.lock);
         /* Nothing to serve: sleep until the render server's connection maps the page (or the doorbell rings). */
         while(!gMailboxOwner || !gMailboxMapped || !gMailboxWords)IOLockSleep(g.lock,&gMailboxDoorbell,THREAD_UNINT);
-        const uint64_t now=nowUs();
-        AbsoluteTime deadline=0;
 #ifdef ADRENO830_MACOS
-        /* 1 ms after a request and 16 ms otherwise was the pace before 2026-11-12 (sm8750-gpu-mailbox-poll=1 keeps it): now a look every
-         * 100 ms while the doorbell rings for the requests, and the display-off wait (board/Sm8750GpuIdle.h). */
-        (void)active_until;
-        clock_interval_to_deadline(gMailboxPace.waitMs(now,__atomic_load_n(&gMailboxDark,__ATOMIC_ACQUIRE)!=0),kMillisecondScale,&deadline);
+        const uint32_t rings_now=__atomic_load_n(&gMailboxRings,__ATOMIC_ACQUIRE);
+        const bool should_sleep=sm8750gpu::mailboxShouldSleep(rings_now,rings_seen,gMailboxWords[1],last,gMailboxWords[2]);
 #else
-        clock_interval_to_deadline(now<active_until?1:16,kMillisecondScale,&deadline);
+        const bool should_sleep=!(gMailboxWords[1]!=last && gMailboxWords[1]!=gMailboxWords[2]);
 #endif
-        IOLockSleepDeadline(g.lock,&gMailboxDoorbell,deadline,THREAD_UNINT);
+        if(should_sleep) {
+            const uint64_t now=nowUs();
+            AbsoluteTime deadline=0;
+#ifdef ADRENO830_MACOS
+            /* 1 ms after a request and 16 ms otherwise was the pace before 2026-11-12 (sm8750-gpu-mailbox-poll=1 keeps it): now a look every
+             * kTrustedMs (1000 ms) while the doorbell rings for the requests, and the display-off wait (board/Sm8750GpuIdle.h). */
+            (void)active_until;
+            clock_interval_to_deadline(gMailboxPace.waitMs(now,__atomic_load_n(&gMailboxDark,__ATOMIC_ACQUIRE)!=0),kMillisecondScale,&deadline);
+#else
+            clock_interval_to_deadline(now<active_until?1:16,kMillisecondScale,&deadline);
+#endif
+            IOLockSleepDeadline(g.lock,&gMailboxDoorbell,deadline,THREAD_UNINT);
+        }
         AGXDeviceUserClient *owner=gMailboxOwner;
         if(owner)owner->retain();
         IOLockUnlock(g.lock);
@@ -538,10 +546,13 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
 #ifdef ADRENO830_MACOS
             if(gMailboxPace.request(nowUs(),rang)) {
                 char line[200];
-                snprintf(line,sizeof line,"mailbox: %s (%u requests found after a ring, %u without)%s",
-                         gMailboxPace.trusted()?"the render server rings the doorbell: a look every 100 ms, no 1 ms polling"
-                                               :"requests without the doorbell: polled again (1 ms for a second after each, else 16 ms)",
-                         gMailboxPace.rung,gMailboxPace.unrung,gMailboxPace.trusted()?"":"; trusted again only while one in 64 at most is unrung");
+                if (gMailboxPace.trusted()) {
+                    snprintf(line,sizeof line,"mailbox: the render server rings the doorbell: a look every %u ms, no 1 ms polling (%u requests found after a ring, %u without)",
+                             sm8750gpu::kTrustedMs,gMailboxPace.rung,gMailboxPace.unrung);
+                } else {
+                    snprintf(line,sizeof line,"mailbox: requests without the doorbell: polled again (1 ms for a second after each, else 16 ms) (%u requests found after a ring, %u without); trusted again only while one in 64 at most is unrung",
+                             gMailboxPace.rung,gMailboxPace.unrung);
+                }
                 boot_progress_gpu_event(line);
             }
 #endif
@@ -643,9 +654,9 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
     strlcpy(box->name,name_,sizeof box->name);
     bool decoder=false;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano (gpu/slots2): also on the 256 GiB table, whose decoder slot 63 nobody else takes (the 64 GiB table's slot 58 stays as
+    /* UniXNU-piano (gpu/slots2): also on the 512 GiB table, whose decoder slot 63 nobody else takes (the 64 GiB table's slot 58 stays as
      * it was: never handed out, the decoder takes an ordinary slot there). */
-    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows256G)) {
+    if(!kernel && (g.windows==NativeAdrenoClientWindows16G || g.windows==NativeAdrenoClientWindows512G)) {
         proc_t process=current_proc();
         if(process && csproc_get_platform_binary(process))
             decoder=NativeAdrenoDecoderClient(true,cs_identity_get(process));
@@ -705,15 +716,12 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
         box->core.setAllocationCancel(&closing_);
         /* The queue meter's attribution (ARCHITECTURE 4.13.5): the render server's jobs, in whatever slot it got, against everyone's. */
         box->core.setRenderServer(render_server);
+        box->core.setClientFlags(NativeAdrenoClientRoleFlags(kernel || render_server,decoder,g.windows,slot));
         if(terms.reserve)
             (void)box->core.setReserve(NativeAdrenoVmRenderReserveObjects,NativeAdrenoVmRenderReserveSpans,
                 NativeAdrenoMemory::poolBytes()/NativeAdrenoPoolRenderShare);
         status=kernel?box->core.setScope(0,0,0):
             box->core.setScope(slot*NativeAdrenoAbiMaxQueues,g.windows[slot].start,g.windows[slot].bytes);
-#ifdef ADRENO830_MACOS
-        /* UniXNU-piano (gpu/slots2): the slot's per-object limit (1 GiB but in slot 0 on the 256 GiB table; 0 elsewhere: the window's) */
-        if(!status && !kernel)status=box->core.setObjectLimit(NativeAdrenoClientObjectLimit(g.windows,slot));
-#endif
         if(status) {
             noteMountFailure(3,status,slot);
             box->core.releaseAll(&g.clock,0);
@@ -2234,11 +2242,11 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     service->setProperty("NativeAdrenoClientSlots",(unsigned long long)NativeAdrenoClientWindowCount(windows),32);
     service->setProperty("NativeAdrenoClientVaEndMiB",(unsigned long long)(NativeAdrenoClientWindowsEnd(windows)>>20),32);
     service->setProperty("NativeAdrenoClientWindowMiB",(unsigned long long)(windows[NativeAdrenoLargeSlots+1].bytes>>20),32);
-    /* gpu/slots2: an ordinary slot's per-object limit in MiB (Query's max_bo_bytes: its window's unless the table caps it) and the GPU
-     * input size the clients get (Query's input_bits). */
+    /* gpu/slots2: an ordinary slot's per-object limit in MiB (Query's max_bo_bytes: its window's, at most NativeAdrenoMemoryMaxBytes) and
+     * the GPU input size the clients get (Query's input_bits). */
     {
-        const uint64_t cap=NativeAdrenoClientObjectLimit(windows,NativeAdrenoLargeSlots+1),window=windows[NativeAdrenoLargeSlots+1].bytes;
-        const uint64_t object=cap && cap<window?cap:window<NativeAdrenoMemoryMaxBytes?window:uint64_t(NativeAdrenoMemoryMaxBytes);
+        const uint64_t window=windows[NativeAdrenoLargeSlots+1].bytes;
+        const uint64_t object=window<NativeAdrenoMemoryMaxBytes?window:uint64_t(NativeAdrenoMemoryMaxBytes);
         service->setProperty("NativeAdrenoClientObjectMiB",(unsigned long long)(object>>20),32);
         service->setProperty("NativeAdrenoClientInputBits",(unsigned long long)input_bits,32);
         /* one console line ("Sm8750Gpu: gpu windows: ...") whatever the trace: the table the boot runs with */

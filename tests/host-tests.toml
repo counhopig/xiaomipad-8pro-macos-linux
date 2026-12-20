@@ -586,6 +586,27 @@ c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=
 '''
 
 [[test]]
+name = "gpu-client-windows"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoMemory.h",
+  "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.h",
+  "drivers/soc/gpu/tests/client-windows.cpp",
+]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -I"$a" -Idrivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K -Idrivers/common/include \
+  drivers/soc/gpu/tests/client-windows.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "gpu-error-contract"
 paths = ["drivers/soc/gpu/"]
 run = '''
@@ -612,6 +633,11 @@ done
 c++ -std=c++23 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
+
+[[test]]
+name = "gpu-idle"
+paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuIdle.h", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_idle.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "power-battmgr"
@@ -1488,6 +1514,45 @@ paths = [
 ]
 needs = ["MESA_SOURCE"]
 run = "python3 tests/turnip/run_builtin_variant_test.py"
+
+[[test]]
+name = "turnip-bo-cache-slot-budget"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.h",
+  "userland/turnip/patches/0039-turnip-darwin-bo-cache-panel-budget.patch",
+  "tests/turnip/test_bo_cache_slot_budget.cpp",
+]
+run = '''
+python3 - <<'PY' > "$OUT/bo_cache_default.inc"
+from pathlib import Path
+lines = []
+in_fn = False
+for raw in Path("userland/turnip/patches/0039-turnip-darwin-bo-cache-panel-budget.patch").read_text().splitlines():
+    if raw.startswith(("---", "+++", "@@", "-")):
+        continue
+    text = raw[1:] if raw.startswith(("+", " ")) else raw
+    if text == "static uint64_t":
+        in_fn = True
+        lines = [text]
+        continue
+    if in_fn:
+        lines.append(text)
+        if text == "}":
+            break
+assert lines and "darwin_cache_default_mb" in "\n".join(lines)
+print("\n".join(lines))
+PY
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -isystem "$OUT/host" -isystem "$a/tests" -I"$a" -Idrivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K -Idrivers/common/include \
+  tests/turnip/test_bo_cache_slot_budget.cpp -o "$OUT/t"
+"$OUT/t"
+'''
 
 [[test]]
 name = "turnip-error-contract"
