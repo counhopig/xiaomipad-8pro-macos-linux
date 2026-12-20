@@ -2510,3 +2510,110 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
   -I"$OUT" tests/kernel/test_userspace_abi.c -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "turnip-disk-cache-process-dir"
+paths = ["userland/turnip/patches/", "tests/turnip/disk_cache_process_dir.py", "tests/turnip/test_disk_cache_process_dir.c"]
+needs = ["MESA_SOURCE"]
+run = '''
+mkdir "$OUT/mesa"
+git -C "$MESA_SOURCE" archive 6faf5977d56fb4d7b859a6047590e30b2573f811 | tar -x -C "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  LC_ALL=C patch --batch --forward --fuzz=0 -s -p1 -d "$OUT/mesa" -i "$PWD/$p" || exit 1
+done
+PYTHONDONTWRITEBYTECODE=1 python3 tests/turnip/disk_cache_process_dir.py "$OUT/mesa" > "$OUT/disk_cache_process_dir.inc"
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" \
+  tests/turnip/test_disk_cache_process_dir.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "turnip-va-segregation"
+paths = [
+  "userland/turnip/patches/0058-turnip-darwin-va-segregate-small-bos.patch",
+  "userland/turnip/patches/0059-turnip-darwin-va-no-32b-rollover.patch",
+  "tests/turnip/test_va_segregation.cpp",
+]
+run = '''
+git init -q "$OUT/mesa"
+for p in userland/turnip/patches/00*.patch; do
+  if grep -q 'src/freedreno/vulkan/tu_knl_darwin\.cc' "$p"; then
+    git -C "$OUT/mesa" apply --include=src/freedreno/vulkan/tu_knl_darwin.cc "$PWD/$p"
+  fi
+done
+python3 - "$OUT/mesa/src/freedreno/vulkan/tu_knl_darwin.cc" > "$OUT/tu_va_slice.inc" <<'PY'
+import sys
+src = open(sys.argv[1]).read()
+start = src.index("static int\ndarwin_va_cmp_address(")
+end = src.index("\nstatic void\ndarwin_free_iova(", start)
+print(src[start:end])
+PY
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/turnip/test_va_segregation.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+# metal2vulkan's device tests of the unheld colors left out of render passes, on the patched pin, under lavapipe.
+[[test]]
+name = "metal-unheld-colors"
+paths = [
+  "userland/metal/patches/unheld-memoryless-colors-left-out.patch",
+  "userland/metal/patches/series",
+  "pins/metal2vulkan.lock.toml",
+]
+needs = ["BUILD"]
+run = '''
+pin() { python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); print(d[sys.argv[2]][sys.argv[3]])' "$@"; }
+SRC="$OUT/metal2vulkan"
+git clone -q --no-checkout "$BUILD/metal/metal2vulkan" "$SRC"
+git -C "$SRC" checkout -q "$(pin pins/metal2vulkan.lock.toml source commit)"
+for p in $(grep -v '^#' userland/metal/patches/series); do git -C "$SRC" apply "$PWD/userland/metal/patches/$p"; done
+TOOLS="$BUILD/metal/rustup/toolchains/$(pin pins/metal2vulkan.lock.toml rust toolchain)-x86_64-unknown-linux-gnu/bin"
+mkdir "$OUT/bin"
+printf '#!/bin/sh\nexec docker run --rm -i --network none --platform linux/amd64 %s llvm-as "$@"\n' \
+  "$(pin pins/kernel-build.lock.toml container image)" > "$OUT/bin/llvm-as"
+chmod +x "$OUT/bin/llvm-as"
+cd "$SRC"
+PATH="$OUT/bin:$TOOLS:$PATH" RUSTC="$TOOLS/rustc" RUSTC_WRAPPER= RUSTFLAGS="--cfg m2v_cpu_icd" \
+  CARGO_TARGET_DIR="$OUT/target" VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.json \
+  "$TOOLS/cargo" test -q -p metal2vulkan-runtime --lib -- tests::unheld_colors
+'''
+
+[[test]]
+name = "metal-shader-disk-cache-dir"
+paths = ["userland/metal/NativeMetal/SharedShaderCache.h", "tests/metal/test_shader_disk_cache_dir.cpp"]
+run = '''
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_shader_disk_cache_dir.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-memory-reclaim"
+paths = [
+  "userland/metal/patches/reclaim-preallocated-and-ahead-blocks.patch",
+  "userland/metal/patches/series",
+  "tests/metal/memory_reclaim.py",
+  "tests/metal/test_memory_reclaim.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/memory_reclaim.py \
+  userland/metal/patches/reclaim-preallocated-and-ahead-blocks.patch > "$OUT/memory_reclaim.rs"
+MEMORY_RECLAIM_HELPERS="$OUT/memory_reclaim.rs" rustc --edition 2021 -D warnings --test \
+  tests/metal/test_memory_reclaim.rs -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "metal-oom-relief-retry"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.h",
+  "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs",
+  "userland/metal/NativeMetal/bridge/NativeMetalPurge.rs",
+  "tests/metal/oom_relief_retry.py",
+  "tests/metal/test_oom_relief_retry.cpp",
+  "tests/metal/test_oom_relief_bridge.rs",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/oom_relief_retry.py "$OUT"
+'''

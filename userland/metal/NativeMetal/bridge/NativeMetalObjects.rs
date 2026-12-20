@@ -9,7 +9,7 @@ use metal2vulkan::reflection::{ArrayType, PointerType, StructMember, StructType,
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
 use metal2vulkan::library::{FunctionConstantValue, FunctionConstantValues};
 use metal2vulkan::metal::{
-    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, IndexType, PixelFormat, PrimitiveTopologyClass,
+    BindingAccess, BlendFactor, BlendOperation, ColorWriteMask, CompareFunction, CullMode, DataType, DepthClipMode, IndexType, PixelFormat, PrimitiveTopologyClass,
     PrimitiveType, RenderStages, ResourceUsage, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter, StencilOperation, TextureType,
     TessellationControlPointIndexType, TessellationFactorFormat, TessellationFactorStepFunction, TessellationPartitionMode, TextureSwizzle,
     TextureSwizzleChannels, TextureUsage,
@@ -20,10 +20,10 @@ use metal2vulkan::pipeline::{
     TessellationDescriptor, TileRenderPipelineDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use metal2vulkan_runtime::{
-    BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, FamilyRow, FeatureRow, GpuFamily, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
+    BinaryArchive, BinaryArchiveDescriptor, BlitCommandEncoder, Error as RuntimeError, FamilyRow, FeatureRow, GpuFamily, MemoryKind, RowState, BlitOption, Buffer, ClearColor, CommandBuffer, CommandQueue, ComputeCommandEncoder,
     ComputePipelineState, Deallocator, DebugMessage, DepthStencilState, Device, DeviceOptions, MessageSeverity, MessageSink, Event, EventRef, Fence, Function, Heap, HeapDescriptor, HeapType, HostMemory, IoSurfacePlane, IoSurfaceYCbCr, Library, LoadAction,
     Origin, PipelineOption, PipelineOptions, PurgeableState, PrivateCount, PrivateFlag, PrivateProperties, MAX_COLOR_ATTACHMENTS, Region, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineState, ResourceOptions,
-    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
+    SamplerState, ScissorRect, SharedEvent, SharedEventListener, Size, StoreAction, StoreActionOptions, Texture, TextureDescriptor, Viewport, VisibilityResultMode,
 };
 use crate::purge::{Cause, Purge, Resource};
 use std::cell::RefCell;
@@ -38,6 +38,7 @@ use metal2vulkan::metal::{BarrierScope, IndirectCommandType};
 
 thread_local! {
     static LAST: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LAST_DEVICE_OOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The system allocator, counting the bytes and blocks it holds for the bridge and the runtime (nmb_heap_counts): what of a process's
@@ -406,6 +407,7 @@ pub(crate) fn set_error(why: String) {
 
 /// Runs `body`, turning an error or a panic into the per-thread reason and `fallback`.
 fn guard<T>(fallback: T, body: impl FnOnce() -> Result<T, String>) -> T {
+    LAST_DEVICE_OOM.with(|oom| oom.set(false));
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
         Ok(Ok(value)) => value,
         Ok(Err(why)) => {
@@ -413,6 +415,7 @@ fn guard<T>(fallback: T, body: impl FnOnce() -> Result<T, String>) -> T {
             fallback
         }
         Err(payload) => {
+            LAST_DEVICE_OOM.with(|oom| oom.set(false));
             let why = payload.downcast_ref::<String>().map(String::as_str)
                 .or_else(|| payload.downcast_ref::<&str>().copied()).unwrap_or("unknown panic payload");
             set_error(format!("panic in the Metal runtime: {why}"));
@@ -466,6 +469,21 @@ fn e<E: std::fmt::Debug>(what: &'static str) -> impl FnOnce(E) -> String {
     move |error| format!("{what}: {error:?}")
 }
 
+/// Typed classification of runtime allocation errors so the frontend relieves memory and retries only on device/host OOM,
+/// never on automatic-heap exhaustion (`MemoryKind::Heap`), device loss, or descriptor misuse.
+pub(crate) fn is_device_oom(error: &RuntimeError) -> bool {
+    matches!(error, RuntimeError::OutOfMemory(MemoryKind::Device | MemoryKind::Host))
+}
+
+pub(crate) fn er(what: &'static str) -> impl FnOnce(RuntimeError) -> String {
+    move |error| {
+        if is_device_oom(&error) {
+            LAST_DEVICE_OOM.with(|oom| oom.set(true));
+        }
+        format!("{what}: {error:?}")
+    }
+}
+
 fn options(value: u64) -> Result<ResourceOptions, String> {
     ResourceOptions::from_raw(value).map_err(e("resource options"))
 }
@@ -476,6 +494,11 @@ pub extern "C" fn nmb_last_error() -> *const c_char {
         let last = last.borrow();
         if last.is_empty() { c"".as_ptr() } else { last.as_ptr() as *const c_char }
     })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_last_error_is_device_oom() -> bool {
+    LAST_DEVICE_OOM.with(|oom| oom.get())
 }
 
 /// The GPU scanout's half-float conversion kernel (shaders/scanout_convert.ll), assembled to AIR at build time.
@@ -631,20 +654,13 @@ fn flow_bits() -> u32 {
 }
 
 /// # Safety
-/// `loader` and `cache` are C strings.
+/// `loader` and `cache` are C strings; `worker_start`, if given, is a process-lifetime, thread-safe callback.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_device_open(loader: *const c_char, cache: *const c_char) -> *mut NmbDevice {
-    // SAFETY: unchanged loader/cache contract, with default worker scheduling.
-    unsafe { nmb_device_open_with_worker_start(loader, cache, None) }
-}
-
-/// # Safety
-/// `loader` and `cache` are C strings; `worker_start` is a process-lifetime, thread-safe callback.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn nmb_device_open_with_worker_start(
+pub unsafe extern "C" fn nmb_device_open(
     loader: *const c_char,
     cache: *const c_char,
     worker_start: Option<extern "C" fn()>,
+    encode_thread: bool,
 ) -> *mut NmbDevice {
     guard(std::ptr::null_mut(), || {
         if loader.is_null() || cache.is_null() {
@@ -666,8 +682,9 @@ pub unsafe extern "C" fn nmb_device_open_with_worker_start(
         options.policy.pipeline_waits = metal2vulkan::device::PipelineWaitPolicy::Exact;
         // Render encoder calls are checked at the call and lowered on the device's lowering thread, so the program's thread does not
         // pay for them (the render server's main thread spent most of the plugin's CPU time lowering). A refusal only the lowering
-        // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call.
-        if flow_bits() & 1 != 0 {
+        // finds fails the command buffer, naming the call. `metal-flow=` without bit 1 keeps the lowering at the call. A frontend
+        // that encodes on its own thread lowers there: a second thread behind it only waited for the lowering slot.
+        if !encode_thread && flow_bits() & 1 != 0 {
             options.policy.render_lowering = metal2vulkan::device::RenderLoweringPolicy::Worker;
         }
         let records = (!cache.to_bytes().is_empty() && flow_bits() & 4 != 0).then(|| PipelineRecords::open(cache.to_string_lossy().as_ref())).flatten();
@@ -1196,13 +1213,15 @@ pub extern "C" fn nmb_device_release_kept_memory(device: *const NmbDevice) -> us
 }
 
 /// Discard the device's resources that are Volatile or Empty and idle (NativeMetalPurge.rs): `cause` 0 for the system's memory
-/// pressure signal, which takes every such resource, 1 for the age timer, which takes those idle for `idle_ms`. The bytes discarded.
+/// pressure signal, which takes every such resource, 1 for the age timer, which takes those idle for `idle_ms`, 2 for allocation
+/// OOM relief, which takes every such resource without charging OS pressure or age counts. The bytes discarded.
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_device_purge(device: *const NmbDevice, cause: u32, idle_ms: u64) -> u64 {
     guard(0, || {
         let cause = match cause {
             0 => Cause::Pressure,
             1 => Cause::Age,
+            2 => Cause::Oom,
             _ => return Err(format!("purge cause {cause}")),
         };
         Ok(get(device)?.3.sweep(cause, Duration::from_millis(idle_ms)))
@@ -1686,7 +1705,7 @@ pub unsafe extern "C" fn nmb_buffer_new(device: *mut NmbDevice, length: u64, opt
             let bytes = unsafe { std::slice::from_raw_parts(bytes as *const u8, length as usize) };
             device.0.new_buffer_with_bytes(bytes, options)
         };
-        Ok(boxed(NmbBuffer::of(Resource::kept(&device.3, buffer.map_err(e("buffer"))?, (length, options)))?))
+        Ok(boxed(NmbBuffer::of(Resource::kept(&device.3, buffer.map_err(er("buffer"))?, (length, options)))?))
     })
 }
 
@@ -1863,7 +1882,7 @@ unsafe fn no_copy(device: *mut NmbDevice, pointer: *mut c_void, length: u64, opt
             }
             buffer
         };
-        Ok(boxed(NmbBuffer::of(Resource::fixed(buffer.map_err(e("no-copy buffer"))?))?))
+        Ok(boxed(NmbBuffer::of(Resource::fixed(buffer.map_err(er("no-copy buffer"))?))?))
     })
 }
 
@@ -1913,7 +1932,7 @@ pub extern "C" fn nmb_heap_new(device: *mut NmbDevice, heap_type: u64, size: u64
             return Err("sparse heaps are not implemented".into());
         }
         let options = options(options_word)?;
-        let heap = device.0.new_heap(&HeapDescriptor::new(heap_type, size, options)).map_err(e("heap"))?;
+        let heap = device.0.new_heap(&HeapDescriptor::new(heap_type, size, options)).map_err(er("heap"))?;
         Ok(boxed(NmbHeap(Resource::kept(&device.3, heap, (heap_type, size, options)))))
     })
 }
@@ -1972,7 +1991,7 @@ pub extern "C" fn nmb_heap_new_buffer(heap: *const NmbHeap, length: u64, options
         let (tie, heap) = (get(heap)?.0.tie(), get(heap)?.0.live()?);
         let options = options(options_word)?;
         let buffer = if offset == u64::MAX { heap.new_buffer(length, options) } else { heap.new_buffer_at_offset(length, options, offset) };
-        Ok(boxed(NmbBuffer::of(Resource::tied(buffer.map_err(e("heap buffer"))?, tie))?))
+        Ok(boxed(NmbBuffer::of(Resource::tied(buffer.map_err(er("heap buffer"))?, tie))?))
     })
 }
 
@@ -1983,7 +2002,7 @@ pub extern "C" fn nmb_heap_new_texture(heap: *const NmbHeap, descriptor: *const 
         let (tie, heap) = (get(heap)?.0.tie(), get(heap)?.0.live()?);
         let descriptor = texture_descriptor(descriptor)?;
         let texture = if offset == u64::MAX { heap.new_texture(&descriptor) } else { heap.new_texture_at_offset(&descriptor, offset) };
-        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(e("heap texture"))?, tie))))
+        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(er("heap texture"))?, tie))))
     })
 }
 
@@ -2092,7 +2111,7 @@ pub extern "C" fn nmb_texture_new(device: *mut NmbDevice, descriptor: *const Nmb
     guard(std::ptr::null_mut(), || {
         let descriptor = texture_descriptor(descriptor)?;
         let device = get(device)?;
-        let texture = device.0.new_texture(&descriptor).map_err(e("texture"))?;
+        let texture = device.0.new_texture(&descriptor).map_err(er("texture"))?;
         // A drawable's texture is the display's: never discarded.
         Ok(boxed(NmbTexture(match descriptor.is_drawable {
             true => Resource::fixed(texture),
@@ -2113,7 +2132,7 @@ pub extern "C" fn nmb_texture_new_on_buffer(buffer: *mut NmbBuffer, descriptor: 
         } else {
             buffer.new_texture(&descriptor, offset, bytes_per_row)
         };
-        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(e("texture over buffer"))?, tie))))
+        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(er("texture over buffer"))?, tie))))
     })
 }
 
@@ -2135,18 +2154,18 @@ pub extern "C" fn nmb_texture_new_on_surface(buffer: *mut NmbBuffer, descriptor:
             // makes the texture with its image, as it was always made, and uses that from then on.
             if ycbcr_planes_on() {
                 let light = buffer.new_texture_with_iosurface_plane(&descriptor, surface.with_ycbcr(facts.with_planes_alone()));
-                let light = light.map_err(e("texture over surface"))?;
+                let light = light.map_err(er("texture over surface"))?;
                 if !light.is_planes_alone() {
                     return Ok(boxed(NmbTexture(Resource::tied(light, tie))));
                 }
                 let (buffer, whole) = (Buffer::clone(&buffer), surface.with_ycbcr(facts));
-                let make = move || buffer.new_texture_with_iosurface_plane(&descriptor, whole).map_err(e("texture over surface"));
+                let make = move || buffer.new_texture_with_iosurface_plane(&descriptor, whole).map_err(er("texture over surface"));
                 return Ok(boxed(NmbTexture(Resource::forms(light, tie, make))));
             }
             surface = surface.with_ycbcr(facts);
         }
         let texture = buffer.new_texture_with_iosurface_plane(&descriptor, surface);
-        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(e("texture over surface"))?, tie))))
+        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(er("texture over surface"))?, tie))))
     })
 }
 
@@ -2187,7 +2206,7 @@ pub extern "C" fn nmb_texture_new_linear(buffer: *mut NmbBuffer, descriptor: *co
         let descriptor = texture_descriptor(descriptor)?;
         let (tie, buffer) = (get(buffer)?.0.tie(), get(buffer)?.0.live()?);
         let texture = buffer.new_linear_texture(&descriptor, offset, bytes_per_row, bytes_per_image);
-        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(e("linear texture"))?, tie))))
+        Ok(boxed(NmbTexture(Resource::tied(texture.map_err(er("linear texture"))?, tie))))
     })
 }
 
@@ -2210,7 +2229,7 @@ pub extern "C" fn nmb_texture_new_view(texture: *mut NmbTexture, format: u64, ki
             let ranges = (l[0]..l[0].checked_add(l[1]).ok_or("levels overflow")?, s[0]..s[0].checked_add(s[1]).ok_or("slices overflow")?);
             t.new_texture_view_with_levels_slices(format, raw::<TextureType>(kind, "texture type")?, ranges.0, ranges.1)
         };
-        Ok(boxed(NmbTexture(Resource::tied(view.map_err(e("texture view"))?, tie))))
+        Ok(boxed(NmbTexture(Resource::tied(view.map_err(er("texture view"))?, tie))))
     })
 }
 
@@ -4135,7 +4154,7 @@ pub extern "C" fn nmb_icb_new(device: *mut NmbDevice, descriptor: *const NmbIndi
         out.inherit_front_facing_winding = d.inherit_front_facing_winding != 0;
         out.inherit_triangle_fill_mode = d.inherit_triangle_fill_mode != 0;
         let icb = get(device)?.0.new_indirect_command_buffer(&out, max_count, options(options_word)?)
-            .map_err(e("indirect command buffer"))?;
+            .map_err(er("indirect command buffer"))?;
         Ok(boxed(NmbIndirectCommandBuffer(icb)))
     })
 }
@@ -4756,11 +4775,74 @@ pub extern "C" fn nmb_render_set_line_width(encoder: *mut NmbEncoder, width: f32
     })
 }
 
+/// `setDepthClipMode:` (`MTLDepthClipMode`).
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_clip_mode(encoder: *mut NmbEncoder, mode: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_depth_clip_mode(raw::<DepthClipMode>(mode, "depth clip mode")?).map_err(e("depth clip mode"))?;
+        Ok(true)
+    })
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn nmb_render_set_visibility_mode(encoder: *mut NmbEncoder, mode: u64, offset: u64) -> bool {
     guard(false, || {
         let mode = VisibilityResultMode::from_raw(mode).map_err(e("visibility result mode"))?;
         render(encoder)?.set_visibility_result_mode(mode, offset).map_err(e("visibility result mode"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_color_store_action(encoder: *mut NmbEncoder, action: u64, index: u32) -> bool {
+    guard(false, || {
+        render(encoder)?.set_color_store_action(StoreAction::from_raw(action).map_err(e("store action"))?, index)
+            .map_err(e("color store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_color_store_action_options(encoder: *mut NmbEncoder, options: u64, index: u32) -> bool {
+    guard(false, || {
+        render(encoder)?.set_color_store_action_options(StoreActionOptions::from_raw(options).map_err(e("store action options"))?, index)
+            .map_err(e("color store action options"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_depth_store_action(StoreAction::from_raw(action).map_err(e("store action"))?)
+            .map_err(e("depth store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_depth_store_action_options(encoder: *mut NmbEncoder, options: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_depth_store_action_options(StoreActionOptions::from_raw(options).map_err(e("store action options"))?)
+            .map_err(e("depth store action options"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_stencil_store_action(encoder: *mut NmbEncoder, action: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_stencil_store_action(StoreAction::from_raw(action).map_err(e("store action"))?)
+            .map_err(e("stencil store action"))?;
+        Ok(true)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nmb_render_set_stencil_store_action_options(encoder: *mut NmbEncoder, options: u64) -> bool {
+    guard(false, || {
+        render(encoder)?.set_stencil_store_action_options(StoreActionOptions::from_raw(options).map_err(e("store action options"))?)
+            .map_err(e("stencil store action options"))?;
         Ok(true)
     })
 }
@@ -4956,7 +5038,7 @@ pub extern "C" fn nmb_texture_new_view_swizzle(texture: *mut NmbTexture, format:
         let channels = swizzle_of(swizzle)?.unwrap_or(TextureSwizzleChannels::DEFAULT);
         let view = t.new_texture_view_with_swizzle(raw::<PixelFormat>(format, "pixel format")?, raw::<TextureType>(kind, "texture type")?,
                                                    ranges.0, ranges.1, channels);
-        Ok(boxed(NmbTexture(Resource::tied(view.map_err(e("texture view"))?, tie))))
+        Ok(boxed(NmbTexture(Resource::tied(view.map_err(er("texture view"))?, tie))))
     })
 }
 

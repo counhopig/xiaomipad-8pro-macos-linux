@@ -98,6 +98,7 @@ enum tu_bo_alloc_flags {
    TU_BO_ALLOC_REPLAYABLE = 1 << 2,
    TU_BO_ALLOC_INTERNAL_RESOURCE = 1 << 3,
    TU_BO_ALLOC_IMPLICIT_SYNC = 1 << 4,
+   TU_BO_ALLOC_NO_32B_ROLLOVER = 1 << 7,
 };
 
 enum tu_sparse_vma_flags {
@@ -916,7 +917,7 @@ static void darwin_ask_reclaim(struct darwin_retire_state *retire) {
    notify_post("org.piano.sm8750.gpu-reclaim");
 }
 static bool darwin_past_bo_limit(struct tu_device *, uint64_t, const char *) { return false; }
-static bool darwin_cache_get(struct darwin_retire_state *, uint64_t, bool, bool, bool, struct darwin_cached_bo *) { return false; }
+static bool darwin_cache_get(struct darwin_retire_state *, uint64_t, bool, bool, bool, bool, struct darwin_cached_bo *) { return false; }
 static void darwin_note_large_bo(struct tu_device *, uint64_t) {}
 static struct tu_bo *tu_device_lookup_bo(struct tu_device *, uint32_t handle) { return &g_bo_slots[handle]; }
 static const char *tu_debug_bos_add(struct tu_device *, uint64_t, const char *name) { return name; }

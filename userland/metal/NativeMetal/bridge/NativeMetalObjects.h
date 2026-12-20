@@ -29,6 +29,8 @@ typedef struct NmbEvent NmbEvent;
 typedef struct NmbFence NmbFence;
 
 const char *nmb_last_error(void);
+/* Whether the last failed call on this thread returned Vulkan OutOfMemory(Device) or OutOfMemory(Host) (never Heap or DeviceLost). */
+bool nmb_last_error_is_device_oom(void);
 /* The bridge's embedded AIR fixtures: the runtime's own runtime_examples and kernel_function_constant_gate_fold. */
 const void *nmb_fixture_air(size_t *length);
 // The GPU scanout's half-float conversion kernel as AIR bitcode (GpuScanoutPresenter.h).
@@ -37,12 +39,10 @@ const void *nmb_function_constant_air(size_t *length);
 
 /* Where a Rust panic's message and place go, before it unwinds (any thread, once per panic): the runtime's own threads catch none. */
 void nmb_set_panic_note(void (*note)(const char *what));
-/* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders. */
-NmbDevice *nmb_device_open(const char *loader, const char *cache);
-/* Device workers call this once before starting work. The callback must be
- * thread-safe, return promptly and remain callable for the process lifetime.
- * A null callback preserves the ordinary device-open scheduling. */
-NmbDevice *nmb_device_open_with_worker_start(const char *loader, const char *cache, void (*worker_start)(void));
+/* loader: a library exporting vkGetInstanceProcAddr (Turnip on the tablet). cache: a writable directory for translated shaders.
+ * worker_start, if not null, is called once by each device worker before it starts work; it must be thread-safe, return
+ * promptly and remain callable for the process lifetime. encode_thread: the caller encodes on a thread of its own. */
+NmbDevice *nmb_device_open(const char *loader, const char *cache, void (*worker_start)(void), bool encode_thread);
 void nmb_device_release(NmbDevice *);
 size_t nmb_device_name(const NmbDevice *, char *out, size_t size);
 uint64_t nmb_device_max_buffer_length(const NmbDevice *);
@@ -106,7 +106,8 @@ size_t nmb_device_release_kept_memory(const NmbDevice *);
  * of it lives (a view, a texture over it, a resource placed in it), neither its CPU pointer nor its GPU address was handed out, and no
  * call is inside it. Its handle stays valid: NonVolatile places it again and answers Empty, and any other use of it places it again
  * with zeroed memory. NATIVE_METAL_PURGE=0 in the environment when the device opens discards nothing.
- * nmb_device_purge: cause 0 (memory pressure) discards every such resource, cause 1 (age) those idle for idle_ms; the bytes discarded.
+ * nmb_device_purge: cause 0 (memory pressure) discards every such resource, cause 1 (age) those idle for idle_ms,
+ * cause 2 (allocation OOM) every such resource without charging OS pressure or age counts; returns the bytes discarded.
  * nmb_device_purge_pending: the resources a later call may still discard. nmb_purge_age_ms: the age to pass (the runtime's spare
  * block age). nmb_device_purge_counts, sixteen words: resources and bytes discarded by pressure, then by age; resources and bytes
  * placed again by a NonVolatile request, then by another use; Empty answers for discarded contents; bytes discarded now; bytes that
@@ -540,6 +541,12 @@ bool nmb_compute_dispatch_indirect(NmbEncoder *, NmbBuffer *, uint64_t offset, c
 
 bool nmb_render_set_pipeline(NmbEncoder *, NmbRenderPipeline *);
 bool nmb_render_set_depth_stencil(NmbEncoder *, NmbDepthStencil *);
+bool nmb_render_set_color_store_action(NmbEncoder *, uint64_t action, uint32_t index);
+bool nmb_render_set_color_store_action_options(NmbEncoder *, uint64_t options, uint32_t index);
+bool nmb_render_set_depth_store_action(NmbEncoder *, uint64_t action);
+bool nmb_render_set_depth_store_action_options(NmbEncoder *, uint64_t options);
+bool nmb_render_set_stencil_store_action(NmbEncoder *, uint64_t action);
+bool nmb_render_set_stencil_store_action_options(NmbEncoder *, uint64_t options);
 bool nmb_render_set_viewport(NmbEncoder *, const double viewport[6]);
 bool nmb_render_set_scissor(NmbEncoder *, const uint64_t rect[4]);
 bool nmb_render_set_raster(NmbEncoder *, uint64_t cull_mode, uint64_t winding, uint64_t fill_mode);
@@ -547,6 +554,7 @@ bool nmb_render_set_stencil_reference(NmbEncoder *, uint32_t front, uint32_t bac
 bool nmb_render_set_blend_color(NmbEncoder *, const float color[4]);
 bool nmb_render_set_depth_bias(NmbEncoder *, float bias, float slope_scale, float clamp);
 bool nmb_render_set_line_width(NmbEncoder *, float width);
+bool nmb_render_set_depth_clip_mode(NmbEncoder *, uint64_t mode);
 bool nmb_render_set_visibility_mode(NmbEncoder *, uint64_t mode, uint64_t offset);
 bool nmb_render_draw(NmbEncoder *, uint64_t primitive, uint32_t start, uint32_t count, uint32_t instances, uint32_t base_instance);
 /* NULL indices: drawPrimitives:indirectBuffer:; otherwise the indexed indirect draw. */
