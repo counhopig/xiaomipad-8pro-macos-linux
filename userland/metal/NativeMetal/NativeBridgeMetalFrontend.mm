@@ -959,7 +959,7 @@ static void shaderCacheWrite(NSString *name,NSData *metallib,NSString *warnings)
  }
 }
 // For refusal texts: the compiler version directory ("32023", ...) and stitched libraries made and refused.
-static char gCompilerLoaded[16]="untried";
+static std::atomic<const char *> gCompilerLoaded{"untried"};
 static std::atomic<uint32_t> gStitchMade,gStitchFailed;
 static const uint64_t kDefaultLLVMVersion=0x7d17;   // 32023, the stock macOS compiler version directory
 static dispatch_queue_t gXpcQueue;
@@ -1064,7 +1064,8 @@ static NSData *codeGenRequest(uint32_t type,const std::vector<uint8_t> &request,
   }
   if(!version)version=kDefaultLLVMVersion;
   snprintf(gCompilerVersion,sizeof gCompilerVersion,"%lu",version);
-  strlcpy(gCompilerLoaded,gCompilerVersion,sizeof gCompilerLoaded);
+  // A render refusal can read this without entering codeGenRequest. Publish the completed, immutable version.
+  gCompilerLoaded.store(gCompilerVersion,std::memory_order_release);
   GLOG(@"native-metal: Metal compiler service version %s (the request's llvmVersion)",gCompilerVersion);
   CC_SHA256_CTX context;CC_SHA256_Init(&context);
   CC_SHA256_Update(&context,gCompilerVersion,(CC_LONG)strlen(gCompilerVersion));
@@ -6855,7 +6856,7 @@ static void reportUnreadableLibrary(NSString *path) {
  NSString *warnings=nil,*failure=nil;
  NSData *metallib=compileMetalSource(source,compileArguments(options),&warnings,&failure);
  if(!metallib) {
-  NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded);
+  NBLOG(@"native-metal: newLibraryWithSource: %@ | compiler %s",[failure substringToIndex:MIN(failure.length,(NSUInteger)300)],gCompilerLoaded.load(std::memory_order_acquire));
   if(error)*error=[NSError errorWithDomain:MTLLibraryErrorDomain code:MTLLibraryErrorCompileFailure userInfo:@{NSLocalizedDescriptionKey:failure}];
   return nil;
  }
@@ -7003,21 +7004,37 @@ static void computeRefused(id<MTLFunction> function,NSString *why) {
  NBComputePipeline *state=[NBComputePipeline new];state.handle=handle;state.label=d.label;gPipelines++;
  if(error)*error=nil;return (id<MTLComputePipelineState>)state;
 }
+// Only deferred requests share this serial queue. A synchronous client may still compile concurrently.
+// ARC captures the descriptor snapshot or function and the caller's block before submission returns.
+static void makePipelineAsync(dispatch_block_t make) {
+ static dispatch_queue_t const queue=dispatch_queue_create("org.piano.metal-pipelines",DISPATCH_QUEUE_SERIAL);
+ dispatch_async(queue,^{ @autoreleasepool {make();} });
+}
+// Client code may request another pipeline and wait for its completion. Keep it off the creation queue.
+static void deliverPipeline(dispatch_block_t completion) {
+ dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0),^{ @autoreleasepool {completion();} });
+}
 // iPadOS 27's QuartzCore builds its backdrop compute pipelines (Liquid Glass luma, backdrop capture) with this short form: unanswered, the
 // render server got nil and aborted with "Metal failed to build compute pipeline" on the first backdrop (a respring).
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d completionHandler:(void (^)(id<MTLComputePipelineState>,NSError *))handler {
- NSError *error=nil;
- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:&error];
- if(handler)handler(state,error);
+ MTLComputePipelineDescriptor *snapshot=[d copy];
+ makePipelineAsync(^{
+  NSError *error=nil;
+  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:snapshot options:MTLPipelineOptionNone reflection:nil error:&error];
+  if(handler)deliverPipeline(^{handler(state,error);});
+ });
 }
 - (id<MTLComputePipelineState>)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d error:(NSError **)error {
  return [(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
 }
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)d options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ MTLComputePipelineDescriptor *snapshot=[d copy];
+ makePipelineAsync(^{
+  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithDescriptor:snapshot options:options reflection:&reflection error:&error];
+  deliverPipeline(^{handler(state,reflection,error);});
+ });
 }
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)error {
  return [(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:MTLPipelineOptionNone reflection:nil error:error];
@@ -7061,12 +7078,20 @@ static void computeRefused(id<MTLFunction> function,NSString *why) {
  // the vertex and fragment shader hashes of the last program this thread built; the pass records of the frame trace name a pass's
  // heaviest fragment shader by the same hash). One line per fragment hash, at most 512.
  if(handle && diagOn()) {
-  static void (*lastProgram)(uint32_t *,uint32_t *)=nullptr;static std::atomic<bool> looked{false};
-  if(!looked.load() && !gLoaderPath.empty()) {
-   if(void *turnip=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD)){lastProgram=(void (*)(uint32_t *,uint32_t *))dlsym(turnip,"tu_darwin_last_program");looked.store(true);}
+  // A failed NOLOAD is retryable. Pin one successful open before resolving the symbol once, even when absent.
+  static std::atomic<void *> turnip{nullptr};
+  void *library=turnip.load(std::memory_order_acquire);
+  if(!library && !gLoaderPath.empty()) {
+   if(void *opened=dlopen(gLoaderPath.c_str(),RTLD_NOW|RTLD_NOLOAD)) {
+    if(turnip.compare_exchange_strong(library,opened,std::memory_order_acq_rel,std::memory_order_acquire))library=opened;
+    else dlclose(opened);
+   }
   }
   uint32_t vs=0,fs=0;
-  if(lastProgram)lastProgram(&vs,&fs);
+  if(library) {
+   static const auto lastProgram=(void (*)(uint32_t *,uint32_t *))dlsym(library,"tu_darwin_last_program");
+   if(lastProgram)lastProgram(&vs,&fs);
+  }
   if(fs) {
    static std::mutex seenLock;static std::set<uint32_t> seen;
    bool fresh=false;{std::lock_guard<std::mutex> lock(seenLock);fresh=seen.size()<512 && seen.insert(fs).second;}
@@ -7096,7 +7121,7 @@ static void computeRefused(id<MTLFunction> function,NSString *why) {
   NSString *why=[NSString stringWithFormat:@"%@ | frag %@ linked %lu+%lu (%@) preloaded %lu stitched %u/%u compiler %s",lastError(),d.fragmentFunction.name,
       (unsigned long)d.fragmentLinkedFunctions.functions.count,(unsigned long)d.fragmentLinkedFunctions.privateFunctions.count,
       [names componentsJoinedByString:@","],(unsigned long)d.fragmentPreloadedLibraries.count,gStitchMade.load(),
-      gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded];
+      gStitchMade.load()+gStitchFailed.load(),gCompilerLoaded.load(std::memory_order_acquire)];
   static std::atomic<int> told{0};
   if(told.fetch_add(1)<64)NBLOG(@"native-metal: render pipeline refused: %@",why);else noteProblem([@"render pipeline: " stringByAppendingString:why]);
   if(error)*error=nbError([@"render pipeline: " stringByAppendingString:why]);
@@ -7106,8 +7131,6 @@ static void computeRefused(id<MTLFunction> function,NSString *why) {
  if(dumpDescribes())state.dumpInfo=renderDumpInfo(d);
  return (id<MTLRenderPipelineState>)state;
 }
-// The asynchronous forms make the pipeline on the caller's thread and call the handler before returning, as the library's
-// newFunctionWithName:constantValues:completionHandler: does (RenderBox's pipeline loader, Core Image's bilateral solver).
 // A tile pipeline (MTLTileRenderPipelineDescriptor): the runtime compiles the tile function as a compute kernel under the descriptor's
 // colour formats; a render encoder dispatches it per tile of its pass.
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
@@ -7148,29 +7171,44 @@ static void computeRefused(id<MTLFunction> function,NSString *why) {
 }
 - (void)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                                completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:d options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ MTLTileRenderPipelineDescriptor *snapshot=[d copy];
+ makePipelineAsync(^{
+  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithTileDescriptor:snapshot options:options reflection:&reflection error:&error];
+  deliverPipeline(^{handler(state,reflection,error);});
+ });
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
- NSError *error=nil;id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d error:&error];
- handler(state,error);
+ MTLRenderPipelineDescriptor *snapshot=[d copy];
+ makePipelineAsync(^{
+  NSError *error=nil;
+  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot error:&error];
+  deliverPipeline(^{handler(state,error);});
+ });
 }
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
- id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:d options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ MTLRenderPipelineDescriptor *snapshot=[d copy];
+ makePipelineAsync(^{
+  NSError *error=nil;MTLRenderPipelineReflection *reflection=nil;
+  id<MTLRenderPipelineState> state=[(id<MTLDevice>)self newRenderPipelineStateWithDescriptor:snapshot options:options reflection:&reflection error:&error];
+  deliverPipeline(^{handler(state,reflection,error);});
+ });
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
- NSError *error=nil;id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
- handler(state,error);
+ makePipelineAsync(^{
+  NSError *error=nil;
+  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function error:&error];
+  deliverPipeline(^{handler(state,error);});
+ });
 }
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)function options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
- NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
- id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
- handler(state,reflection,error);
+ makePipelineAsync(^{
+  NSError *error=nil;MTLComputePipelineReflection *reflection=nil;
+  id<MTLComputePipelineState> state=[(id<MTLDevice>)self newComputePipelineStateWithFunction:function options:options reflection:&reflection error:&error];
+  deliverPipeline(^{handler(state,reflection,error);});
+ });
 }
 // SPI: a precompiled pipeline library (RenderBox.framework/default.pipelinelib) holds Apple GPU binaries. None is opened; the caller logs the
 // error and builds its pipelines from the shader library instead (RB::Device::render_pipeline_state).

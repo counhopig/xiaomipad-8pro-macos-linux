@@ -2071,6 +2071,26 @@ SHENG_DIAG=1 TEST_RENDER_SERVER=1 TEST_DUMP_ARMED=1 "$OUT/t"
 '''
 
 [[test]]
+name = "metal-pipeline-diagnostics"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_pipeline_diagnostics"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_pipeline_diagnostics.py "$OUT"
+c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/metal/test_pipeline_diagnostics.cpp -o "$OUT/t"
+"$OUT/t" compiler
+"$OUT/t" program
+"$OUT/t" missing
+'''
+
+[[test]]
+name = "metal-pipeline-async"
+paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_pipeline_async"]
+needs = ["METAL_SDK"]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_pipeline_async.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
 name = "metal-device-query-abi"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.h", "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs", "tests/metal/test_device_query_abi"]
 needs = ["METAL_SDK"]
