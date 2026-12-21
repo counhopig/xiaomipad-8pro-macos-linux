@@ -37,7 +37,7 @@ Default desktop builds ship with:
 Stage external inputs outside the repository (for example `~/piano-macos/inputs/`):
 1. **Apple toolchains & macOS IPSW** (see [docs/BUILD.en.md](BUILD.en.md)):
    - `KDK 26.5.2 (25F84)`, `iPhoneOS26.5.sdk`, `MacOSX26.1.sdk`
-   - macOS 27.3 (`26C5035r`) IPSW + SystemOS / AppOS Cryptex images & TrustCaches
+   - macOS 27.3 (`26C62`) IPSW + SystemOS / AppOS Cryptex images & TrustCaches
 2. **Xiaomi Pad 8 Pro (`piano`) stock firmware** (place under `inputs/piano-firmware/`, see [build inputs](BUILD.en.md#inputs)):
    - Touch: `novatek_nt36532_piano_fw_boe.bin`, `novatek_nt36532_piano_fw_csot.bin`
    - Keyboard cover: `MCU_Upgrade.bin`

@@ -43,7 +43,7 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
   --work "$WORK"
 ```
 
-Check the system disk size, program and input identities, backup and proposed changes to `boot_a` before adding `--execute`. The update replaces ESP components and preserves user files, GPT, accounts and boot menu settings.
+The preview inspects the live APFS store on the tablet, compares the System volume UUID and `root_code_sha256`, and reports whether the system volumes or `boot_a` need updating. When the installed system matches, `--execute` updates only the ESP boot files. When moving to a newer macOS build (for example `26C5035r -> 26C62`, or repairing with `--reinstall-system`), the installer streams the new System and Preboot volumes into free blocks over the RAM installer's `blkstream` channel, drops page caches and verifies SHA-256 readback before committing the new APFS checkpoint, and leaves the Data and VM volumes, accounts, GPT, and boot menu untouched (`BOOT.PREV.BIN` is removed because it targeted the replaced system). Do not downgrade to an older macOS build with `update`, as a Data volume used by a newer macOS may not be compatible with an older one.
 
 A change to Stage 0 or board UEFI requires backing up and rebuilding v4 `boot_a` with the Android kernel. A layout without Android can receive an ESP-only update when `boot_a` already matches. The trial boots `uefi-esp.img` from RAM and checks for six zero guard bytes in PMIC SDAM2. The installer checks the entire `boot_a` by readback after writing. These checks leave final cold boot unverified. Test macOS, Android and slot A separately.
 

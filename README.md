@@ -22,7 +22,7 @@
 
 16 GB 内存、512 GB UFS 的 BOE 机型已从内置存储冷启动进入 **macOS 27.3 桌面**。实测触控方向正确，3200×2136 显示、Wi-Fi、蓝牙和扬声器可用。
 
-> **安装限制**　当前 `tools/install install` 只提供通过 USB 连接平板的只读预览。小米 ABL 曾在传输约 21 GiB 的系统盘时掉线。实机使用的 RAM 流式写入工具尚未集成。已有系统的升级与恢复条件见[安装与恢复](docs/INSTALL.md)。
+> **安装与升级说明**　全新安装 `tools/install install` 仍为只读预览（小米 ABL 曾在 fastboot 刷写约 21 GiB 稀疏系统盘时断连）；已有系统的升级 `tools/install update` 现已内置 RAM-Linux 原始 USB 流式写入器（`blkstream`），支持跨版本原地替换 System/Preboot 卷（如 `26C5035r -> 26C62`）并保留 Data 卷。详见[安装与恢复](docs/INSTALL.md)。
 
 > **构建与备份**　仓库含源码、配置和 GPL 模块 `socinfo.ko`，来源见 [NOTICE](NOTICE)。Apple 文件和小米专有固件须在本地准备。请勿分发构建产物。保留与系统版本匹配的原厂 GPT、`boot_a`、`init_boot_a` 和 `vendor_boot_a` 备份。
 

@@ -37,7 +37,7 @@
 在宿主机仓库外部准备输入目录（例如 `~/piano-macos/inputs/`）：
 1. **Apple 开发组件与系统镜像**（详见 [docs/BUILD.md](BUILD.md)）：
    - `KDK 26.5.2 (25F84)`、`iPhoneOS26.5.sdk`、`MacOSX26.1.sdk`
-   - macOS 27.3 (`26C5035r`) IPSW 及对应 SystemOS / AppOS Cryptex 镜像与 TrustCache
+   - macOS 27.3 (`26C62`) IPSW 及对应 SystemOS / AppOS Cryptex 镜像与 TrustCache
 2. **小米平板 8 Pro（`piano`）原厂固件**（放至 `inputs/piano-firmware/`，具体要求见[构建输入](BUILD.md#输入)）：
    - 触控：`novatek_nt36532_piano_fw_boe.bin`、`novatek_nt36532_piano_fw_csot.bin`
    - 键盘盖：`MCU_Upgrade.bin`

@@ -22,7 +22,7 @@ Build XNU, link the 34 native modules in the [board manifest](boards/piano/kc-mo
 
 The tested BOE tablet with 16 GB of RAM and 512 GB of UFS storage cold-booted into **macOS 27.3**. Touch orientation, the 3200×2136 display, Wi-Fi, Bluetooth and speaker playback worked on this unit.
 
-> **Installation limit**　`tools/install install` only previews the layout over USB. Xiaomi ABL disconnected while transferring the roughly 21 GiB system disk. The RAM streaming tool used on the test tablet is separate from this installer. See [installation and recovery](docs/INSTALL.en.md) for existing systems.
+> **Installation & upgrades**　Fresh `tools/install install` remains preview-only (Xiaomi ABL disconnected during roughly 21 GiB fastboot sparse flashes). Upgrades on existing systems (`tools/install update`) now include an integrated RAM-Linux raw USB block streamer (`blkstream`) that replaces System and Preboot volumes in place across macOS builds (e.g. `26C5035r -> 26C62`) while keeping the Data volume intact. See [installation and recovery](docs/INSTALL.en.md).
 
 > **Build inputs and backups**　The repository includes source, configuration and the GPL module `socinfo.ko`. See [NOTICE](NOTICE) for provenance. Supply Apple files and proprietary Xiaomi firmware locally. Keep build outputs private. Save the stock GPT and matching `boot_a`, `init_boot_a` and `vendor_boot_a` images.
 

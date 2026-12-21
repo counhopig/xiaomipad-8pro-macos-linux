@@ -7,7 +7,7 @@
 
 ## 准备
 
-按[快速上手](HOW-TO-START.md)准备主机、固件和本机内存图，按[构建说明](BUILD.md)生成安装包。USB 权限规则为 `tools/installer/70-piano-macos-installer.rules`。进入引导程序 Fastboot 后，把示例路径和序列号替换成本机实际值。
+按[快速上手](HOW-TO-START.md)准备主机和固件，按[构建说明](BUILD.md)生成安装包。USB 权限规则为 `tools/installer/70-piano-macos-installer.rules`。进入引导程序 Fastboot 后，把示例路径和序列号替换成本机实际值。
 
 ```sh
 fastboot devices
@@ -43,7 +43,7 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
   --work "$WORK"
 ```
 
-系统盘大小、程序和输入标识都匹配后，检查预览里是否需要重写 `boot_a`，并确认已有备份可用。使用 `--execute` 更新 ESP 启动文件。更新保留用户文件、分区表、原有账号和启动菜单配置。
+预览会读取平板上当前的 APFS 容器，比对 System 卷 UUID 和程序标识（`root_code_sha256`），并确认是否需要替换系统卷或重写 `boot_a`。若系统卷一致，追加 `--execute` 仅更新 ESP 启动文件；若升级到新版本 macOS（例如 `26C5035r -> 26C62`，或主动指定 `--reinstall-system` 修复系统），安装器会在 RAM 维护环境内通过 `blkstream` 将新 System 和 Preboot 卷写入空闲块、清页缓存回读校验后再提交新 APFS checkpoint，并完整保留 Data、VM、原有账号、分区表和启动菜单配置（`BOOT.PREV.BIN` 因对应旧系统会被移除）。注意不要跨版本降级到更早的 macOS，因为新版 macOS 使用过的 Data 卷未必兼容旧系统。
 
 如果 Stage 0 或板级 UEFI 变化，更新还会备份并重新合成含 Android 内核的 v4 `boot_a`。没有 Android 的布局只能在无需重写 `boot_a` 时更新 ESP。试启动临时运行包中的 `uefi-esp.img`，检查 PMIC SDAM2 的六个计数字节是否全部清零。写入后会对整个 `boot_a` 回读校验。RAM 试启动和哈希相符都不能单独证明最终镜像能冷启动。请分别验证 macOS、Android 和 A 槽状态。
 
