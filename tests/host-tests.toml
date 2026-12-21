@@ -2886,3 +2886,7 @@ name = "gpu-metal-plugin-select"
 paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750MetalPlugin.h", "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp", "drivers/soc/gpu/Sm8750Gpu/tests/test_metal_plugin_select.cpp"]
 run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/tests/test_metal_plugin_select.cpp -o $OUT/t && $OUT/t"
 
+[[test]]
+name = "metal-v2-wiring"
+paths = ["pins/metal-v2.lock.toml", "tools/build", "tools/build-support/metal_v2.py", "tools/build-support/desktop.py", "userland/metal-v2/f1-tools/f1_pac_rewrite.py", "tests/build/test_metal_v2_wiring.py"]
+run = "python3 -m unittest tests/build/test_metal_v2_wiring.py"

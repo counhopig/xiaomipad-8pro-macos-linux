@@ -1419,6 +1419,39 @@ def compile_metal(output, inputs, image):
         image, 'python3', '/project/tools/build-support/metal.py')
 
 
+def compile_metal_v2(output, inputs, image):
+    directory = output / 'metal-v2'
+    directory.mkdir(parents=True, exist_ok=True)
+    shutil.rmtree(directory / 'NativeAdrenoMetalV2.bundle', ignore_errors=True)
+    v2_pin = tomllib.loads((REPO / 'pins/metal-v2.lock.toml').read_text())
+    mesa = directory / 'mesa'
+    reset_checkout('mesa-v2', v2_pin['mesa'], inputs, mesa)
+    patch = REPO / 'userland/metal-v2/patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch'
+    run('patch', '--batch', '--forward', '-s', '-p1', '-d', mesa, '-i', patch)
+    sdk = (inputs / PIN['mac_sdk']['directory']).resolve()
+    if not (sdk / 'SDKSettings.json').is_file() or digest(sdk / 'SDKSettings.json') != PIN['mac_sdk']['settings_sha256']:
+        sys.exit(f'Copy the macOS 26.1 SDK from Xcode to {sdk}')
+    mounts = ['-v', f'{sdk}:/macos-sdk:ro', '-e', 'MACOS_SDK=/macos-sdk']
+    offline = all((inputs / name).is_dir() for name in ('rustup', 'cargo'))
+    if offline:
+        mounts += ['-v', f"{(inputs / 'rustup').resolve()}:/rustup:ro",
+                   '-v', f"{(inputs / 'cargo').resolve()}:/cargo-ro:ro"]
+    jobs = build_jobs()
+    network = ['--network', 'none', '-e', 'CARGO_NET_OFFLINE=true'] if offline else []
+    run('docker', 'run', '--rm', '--platform', 'linux/amd64', *network, '--user', f'{os.getuid()}:{os.getgid()}',
+        '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
+        '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs), '-w', '/build/metal-v2',
+        '-e', 'HOME=/build/metal-v2', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
+        image, 'python3', '/project/tools/build-support/metal_v2.py')
+
+
+def metal_v2(output, inputs, *, image=None):
+    bundle = output / 'metal-v2/NativeAdrenoMetalV2.bundle'
+    graphics_product(output, inputs, 'metal-v2', [('NativeAdrenoMetalV2.bundle', bundle)], None, image,
+                     lambda image: compile_metal_v2(output, inputs, image))
+    print(bundle)
+
+
 def turnip_sources(output, inputs):
     directory = output / 'turnip'
     directory.mkdir(parents=True, exist_ok=True)
@@ -1508,10 +1541,16 @@ def graphics_versions(builtin_pack=None, *, image=''):
     if builtin_pack is not None:
         turnip.update(b'\0builtin-pack\0')
         turnip.update(builtin_pack)
+    metal_v2_hash = hashlib.sha256(common)
+    if image:
+        metal_v2_hash.update(image.encode())
+    update(metal_v2_hash, [REPO / 'pins/metal-v2.lock.toml', REPO / 'tools/build-support/metal_v2.py',
+                           REPO / 'userland/metal-v2'])
     signed = hashlib.sha256((metal.hexdigest() + turnip.hexdigest()).encode())
     update(signed, [REPO / 'tools/build-support/graphics.py', REPO / 'userland/metal',
                     REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe'])
-    return {'metal': metal.hexdigest(), 'turnip': turnip.hexdigest(), 'graphics': signed.hexdigest()}
+    return {'metal': metal.hexdigest(), 'metal-v2': metal_v2_hash.hexdigest(),
+            'turnip': turnip.hexdigest(), 'graphics': signed.hexdigest()}
 
 
 def graphics_product(output, inputs, name, items, builtin_pack, image, build, *, hardlink_items=()):
@@ -1736,7 +1775,7 @@ def main():
     layouts = layout_mod['LAYOUTS']
     presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'metal', 'turnip-source', 'turnip', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle'])
+    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'metal', 'metal-v2', 'turnip-source', 'turnip', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle'])
     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
@@ -1877,6 +1916,7 @@ def _dispatch(args, output, inputs, mode, data_size):
             return
     if args.target == 'desktop':
         graphics(output, inputs)
+        metal_v2(output, inputs)
         module = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
         work = module['build'](output, inputs, args.recipe, data_size, development=args.development,
                                cryptex_in_system=args.cryptex_in_system)
@@ -1897,6 +1937,9 @@ def _dispatch(args, output, inputs, mode, data_size):
         return
     if args.target == 'metal':
         metal(output, inputs)
+        return
+    if args.target == 'metal-v2':
+        metal_v2(output, inputs)
         return
     if args.target == 'volumes':
         builder = runpy.run_path(str(REPO / 'tools/build-support/volumes.py'))

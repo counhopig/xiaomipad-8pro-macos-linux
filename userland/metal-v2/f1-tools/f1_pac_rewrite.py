@@ -224,8 +224,11 @@ def default_rewrite_script() -> Path:
     here = Path(__file__).resolve()
     candidates = [
         here.parent.parent / "stage4-tools" / "rust-pac-rewrite.py",
-        here.parents[4] / "reference" / "Snapdragon-Hackintosh" / "tools" / "stage4-native-metal" / "rust-pac-rewrite.py",
     ]
+    if len(here.parents) > 4:
+        candidates.append(
+            here.parents[4] / "reference" / "Snapdragon-Hackintosh" / "tools" / "stage4-native-metal" / "rust-pac-rewrite.py"
+        )
     for cand in candidates:
         if cand.is_file():
             return cand
