@@ -46,7 +46,7 @@
 在上述两个上游项目的基础上，本仓库完成了面向小米平板 8 Pro（`piano`）的工程整合与多项原创增强：
 
 - **纯 Linux + Docker 单机型完整构建链与全仓 `piano` 独立化**：整合 34 个原生模块、XNU 补丁、`/opt/piano` 用户态目录、`UniXNU.efi` 引导配置与 Data 卷自动迁移脚本（`project-links.sh`），打通纯 Linux 环境编译、签名、信任缓存校验与 ESP 热更新流程。
-- **HyperOS 4 全协议快充引擎（`PianoPower`）**：适配小米 OS4 ADSP 专有属性（`0x21018` PPS、`0x21019` Fixed PD、`0x21012` 未映射 PDO 列表等），实机打通 5 V Buck、DCP、9 V Fixed PD、9 V PPS Buck（3.5 s 续期）、QC 9 V 与 opt-in SC8541 2:1 直充电荷泵（`piano-power-cp=1`）+ 并联 Buck，集成 OS4 MiPPS 67 W 认证引擎（私钥隔离在仓外）；协议协商与升流提速约 4×，并彻底修复休眠/温控/合约升级导致永久锁死 2 W 的问题。
+- **HyperOS 4 全协议快充引擎（`PianoPower`）**：适配小米 OS4 ADSP 专有属性（`0x21018` PPS、`0x21019` Fixed PD、`0x21012` 未映射 PDO 列表等），实机打通 5 V Buck、DCP、9 V Fixed PD、9 V PPS Buck（3.5 s 续期）、QC 9 V 与 opt-in SC8541 2:1 直充电荷泵（`piano-power-cp=1`）+ 并联 Buck，集成 OS4 MiPPS 67 W 认证引擎（私钥隔离在仓外）；协议协商与升流提速约 4×，修复休眠/温控/合约升级导致永久锁死 2 W 及 OS4 RDO 切换时 `McaSource::check()` 提前撤回导致 `set-start -> ex=contract` 回落的问题。
 - **硬件级智能旁路供电（OS4 `0x2003`）**：原生调用 ADSP 充电开关实现 5 V / 9 V 硬件电源路径旁路，支持默认 100% 满电自动旁路、80%/85% 充电上限（5% 回滞）、手动旁路（<20% 自动补电至 25%）、JEITA 15–45 °C 温控旁路、4 秒 `bypassGrace` 状态过渡宽限及休眠/关机/拔线前强制恢复 `0x2003 = 1`。
 - **Iris VPU 3.5 视频硬编解码默认启用**：接入并默认启用 `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`）与 `vpu35_4v.mbn`，实机跑通 1080p H.264/HEVC 零拷贝 VideoToolbox 编解码与休眠唤醒，并扩展 `HardwareDiag.app` 检测 `AppleVideoToolboxParavirtualizationDriver`。
 - **`PianoStatus.app` 与 `PianoBootMailbox` 日用增强**：
@@ -54,7 +54,7 @@
   - 新增持久化 **`100% | 80% | 85% | 旁路`** 电池电源模式控制与青色旁路状态显示；
   - 在 `PianoBootMailbox` 新增 `have-fastboot` 与 `request-next = "fastboot"`（经 PMIC `PPID 0x071:0x48`），实现菜单栏一键重启到 Android（A 槽）与 Fastboot；
   - `piano-osk` 识别键盘保护套连接状态，连接物理键盘时自动抑制虚拟键盘误弹。
-- **外设交互修复、相机/闪光灯与图形稳定性加固**：内置 BOE 触控 Y 轴校正（`piano-touch-flip=2`）与 NT36532E 漂移处理、优化 WN8030 键盘盖触控板边缘读包与多点上报；默认启用 `Sm8750Camera`（`sm8750-camera=5`）与 `Sm8750Torch`（`sm8750-torch=2`），整合 `Sm8750Dp` / `PianoIR` 只读探测；补齐 `Sm8750Thermal` 输入提频回调、`Sm8750Gpu` 挂起与恢复诊断、Metal 异步管线编译与诊断、Turnip `0055`/`0056` 错误路径修复及电荷泵准入/唤醒/QC 交接加固。
+- **内核调度、存储/温控与全栈图形/无线优化**：合入 XNU ARM64 EL0 `mach_absolute_time` 快速路径、SM8750 6+2 Oryon 拓扑/12 MiB L2 ADT、WindowServer 合成线程组 clutch 调度与 `KeyStoreStandIn` handle `-6`；通过 `image/disabled-jobs` 与 `project-links.sh` 精确禁用 7 项有害后台服务并移除 `k27-deny-exec`（保留 Spotlight/应用程序/SMB/SSO）；`Sm8750Thermal` 后台锁六核（`allClusters=0`）治 105 °C 冲顶；`NativeUfs` 启用每 bank 独立 SMMU ASID、150 ms Auto-Hibern8（`AHIT=0xc96`）与硬件一致性 DMA；GPU 放宽 512 GiB 地址空间（WindowServer 63.5 GiB / 应用 7 GiB）、休眠掩码与低唤醒邮箱；补齐 Metal P0（未用 memoryless 附件解绑、内存池空闲回收、`DontCareStore`、OOM 重试、磁盘着色器缓存、异步管线编译）与 Turnip `0001..0060`；Wi-Fi 启用 AWDL A-MSDU、默认 STA 省电与事件驱动通路；默认启用 `Sm8750Camera`（`sm8750-camera=5`）与 `Sm8750Torch`（`sm8750-torch=2`），内置 BOE 触控 Y 轴校正（`piano-touch-flip=2`）与 WN8030 键盘盖多点修复。
 
 ---
 
@@ -67,14 +67,14 @@
 | 状态 | 子系统 | 实测与实现说明 |
 | :---: | --- | --- |
 | ✅ | macOS 持久化冷启与双系统切换 | BOE 样机通过 v4 `boot_a`、UniXNU 与 `BOOT.BIN` 与 HyperOS 4.0.6.0 引导组件组合后已完成持久化冷启；`PianoStatus.app` 一键切换 Android 4.0.6.0（A 槽）与 Fastboot，以及重启后自动回到 macOS 均已实机验证通过。 |
-| ✅ | 显示 | BOE 面板以 3200×2136 @ 120 Hz（实测 `119.95 Hz`）进入桌面。[单层显示实测](docs/HOW-TO-START.md#指针与显示测试)中，指针残影消失，轻负载连续动画期间显示控制器平均每秒翻页 119.91 次（Safari 默认限 60 fps，解除方式见 [FAQ](docs/FAQ.md#为什么浏览器测出来只有-60-hz)）。Turnip `0054-turnip-a830-ubwc-and-generic-clear.patch` 在 Adreno 830/831 上禁用 `supports_uav_ubwc` 与 `has_generic_clear`（保留常规渲染与 swapchain UBWC），实机消除 WindowServer / `PianoStatus` 弹窗闪花；后续 `0055`/`0056` 修复队列准备失败时的 `submit_mutex` 锁泄漏与动态渲染早退 `cmds` 泄漏，`NativeBridgeMetalFrontend` 补齐异步管线编译与诊断，`Sm8750Gpu` 暴露挂起与恢复诊断。CSOT 面板初始化和时序仅通过主机模拟测试。 |
-| ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`，加载 `vpu35_4v.mbn`）已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264/HEVC 硬件编解码（实测 138–253 fps，0 SMMU 故障）。 |
+| ✅ | 显示与图形（GPU / Metal / Turnip） | BOE 面板以 3200×2136 @ 120 Hz（实测 `119.95 Hz`）进入桌面。[单层显示实测](docs/HOW-TO-START.md#指针与显示测试)中，指针残影消失，轻负载连续动画期间显示控制器平均每秒翻页 119.91 次（Safari 默认限 60 fps，解除方式见 [FAQ](docs/FAQ.md#为什么浏览器测出来只有-60-hz)）。`Sm8750Gpu` 放宽至 512 GiB 地址空间（实机核验 WindowServer 63.5 GiB、应用 7.0 GiB、0 recovery/故障）、休眠清 `CX_MISC_INT_0_MASK` 与 1000 ms 空闲邮箱唤醒；Metal 前端已实机验证未用 memoryless 颜色附件解绑、内存池空闲回收（WindowServer RSS ~649 MiB）、`DontCareStore`、OOM 重试、磁盘着色器缓存与异步管线编译；Turnip `0001..0060`（含 `0054` 消除弹窗闪花与 `0055..0060` 锁/泄漏/地址修复）已实机验证。CSOT 面板初始化和时序仅通过主机模拟测试。 |
+| ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`，加载 `vpu35_4v.mbn`）已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264/HEVC 硬件编解码（实测 138–253 fps，0 SMMU 故障），并静默常规 SMMU 日志、将账本迁至 `IOMalloc`。 |
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：SPI2 16 MHz + GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向 |
-| ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |
+| ✅ | Wi-Fi 与蓝牙（WCN7860） | `Sm8750Wifi`（PCIe0 + 8 路供电 + OS4.0.6.0 固件，支持 AWDL A-MSDU、默认 STA 省电 `sm8750_wifi_ps=1` 与事件驱动通路）与 `Sm8750Bluetooth`（UART14 + `PM8550VE_F` GPIO3 `BT_EN` + `gngbtfw20`/`gngbtnv20.b2e`） |
 | ✅ | 扬声器与麦克风 | 四路 FourSemi FS19xx 功放（本机 `fs19xx.fsm`）与 VA DMIC 麦克风已实测可用，逐声道定位待复测。 |
 | 🟡 | 键盘盖与触控板（WN8030） | [官方键盘盖实测](docs/HOW-TO-START.md#官方键盘盖的触控板手势)中，单指移动、点按、捏合缩放、双指滚到底边再返回、三指手势以及合盖休眠与开盖唤醒均已实机验证通过。四指手势与热拔插待进一步验证。 |
-| ✅ | UFS 与 USB 设备模式 | 内置存储可识别，支持从 UFS 冷启动。主机已识别 USB 串口和 CDC-NCM。 |
-| ✅ | 电源、快充、智能旁路与温控 | 默认启用 `piano-power-policy=1`（9 V PPS / Fixed PD Buck 与 OS4 `0x2003` 硬件级智能旁路供电），SC8541 2:1 电荷泵（`piano-power-cp=1`）改为 opt-in 以避免第三方 PPS 充电器掉压循环。`McaBoardConfig` 将原厂 OS4 板级初始化写入（`0x201c=1`、`0x201a=OTG_CFG`、`0x201b=0x708`）从 `cpBootOn` 解耦（实机确认 `BoardCfgDone=7`、`PumpOff=1`），并在 `McaPolicy` / `McaControl` / `ChargeContract` 修复直插 OS4 PD 9 V 协商。实机验证通过：PC USB 5 V 6.85 W、DCP 9.14 W、9 V Fixed PD 14.30 W、9 V PPS Buck 21.07 W，及 opt-in 电荷泵 + 并联 Buck 在 45 W PPS 充电器上跑满 9.28 V × 3.0 A（约 27–30 W，双电芯净电流 +3,598 mA）；支持 JEITA 15–45 °C 温控回退、9 V PD / 5 V 旁路（`PianoStatus.app` 支持切换 `100% / 80% / 85% / 旁路`）与休眠/关机前恢复；已集成 HyperOS 4 MiPPS 67 W 认证引擎（私钥不入库）。 |
+| ✅ | UFS、SMMU 与 USB 设备模式 | `NativeUfs` 实机验证每 bank 独立 SMMU ASID（`bank=82 asid=82`）、150 ms Auto-Hibern8（`AHIT=0xc96`）、硬件一致性 DMA 与 `NativeRamBlock` 5 stages，零 SMMU/UFS 故障；`F_NOCACHE` 128 MiB 实测写 `1,609.5 MiB/s` / 读 `1,275.5 MiB/s`。主机已识别 USB 串口和 CDC-NCM。 |
+| ✅ | 电源、快充、智能旁路与温控 | 默认启用 `piano-power-policy=1`（9 V PPS / Fixed PD Buck 与 OS4 `0x2003` 硬件级智能旁路供电），SC8541 2:1 电荷泵（`piano-power-cp=1`）保持 opt-in。`McaBoardConfig` 解耦原厂 OS4 板级初始化（`BoardCfgDone=7`）；`23badacf` 修复 OS4 干净 RDO 切换时 `McaSource::check()` 提前撤销 `armed` 导致的 `set-start -> ex=contract` 回落，并已在实机 3 A PPS PD 充电器下零故障跑通 `set-start -> enabling -> opening -> cc -> detach`（`8.54–9.20 V`、双电芯峰值净入 `3,347 mA`、`Faults=0`，插回 PC USB 无缝恢复 5 V 6.85 W；酷态科 10 号 mini 67 W / MiPPS 高功率 2:1 实测待回家复验）。温控 `allClusters=0` 后台锁六核与 6+2 Oryon 拓扑/12 MiB L2 已实机验证，亮屏稳态 CPU/GPU 约 42–43 °C（140 nits 静置约 4.5 W），不再 105 °C 冲顶；launchd 精确 7 项禁用已落盘并保留 Spotlight。 |
 | 🟡 | 传感器与 USB Host | 实时读数依赖本机传感器包。未接外设时，USB 列表为空属正常现象。 |
 | ✅ | 内置摄像头与闪光灯 | `tools/build` 已对 `piano` 默认启用 `sm8750-torch=2` 与 `sm8750-camera=5`。[闪光灯](drivers/soc/torch/README.md) `on/off/flash`（含 400 mA 硬件定时拍照脉冲）实机通过。[相机](drivers/soc/camera/INTEGRATION.md)完成 `L1 → L2 → L3 → L5` 逐级实机验收：后摄 S5KJN1（`0x38e1`）与前摄 OV32D40（`0x5632`）芯片 ID、单摄 RAW10 2 帧 AE 收敛、常驻前后摄 1080p @ 30 fps Spectra TFE 980 硬件 ISP 0 丢帧与 GT9764 自动对焦通过，空闲退出断电复原 4 个相机 GPIO 全 `No`。 |
 | ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |

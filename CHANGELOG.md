@@ -5,10 +5,11 @@
 
 > 本节“本仓衍生变更”记录 `counhopig/xiaomipad-8pro-macos-linux` 基于上游 `v0.11.0` 的主要提交；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
-## xiaomipad-8pro-macos-linux 衍生变更（至 `9b33889d`）
+## xiaomipad-8pro-macos-linux 衍生变更（至 `23badacf`）
 
-- **图形与金属前端**（`9b33889d`、`a80fb801`、`0fecdccb`、`353a4dee`）：新增 Turnip `0055`（队列准备失败时解锁 `submit_mutex` 并修复返回值）与 `0056`（`tu_insert_dynamic_cmdbufs` 早退释放 `cmds`）；`NativeBridgeMetalFrontend` 新增异步管线编译与诊断；`Sm8750Gpu` 暴露 Adreno 830 挂起与恢复诊断；Turnip `0054` 在 Adreno 830/831 禁用 `supports_uav_ubwc` 与 `has_generic_clear` 消除弹窗闪花。
-- **电源、快充与热管理**（`8accc1fc`、`f4bd8384`、`02c0fbfc`、`71323acb`）：加固电荷泵准入、唤醒时序、QC 交接与保护顺序；注册 `Sm8750Thermal` 输入提频平台回调；将电源/热管理被包含源码纳入驱动缓存键；解耦 OS4 `McaBoardConfig` 并修复直插 9 V PD 协商。
+- **电源、PPS 2:1 电荷泵与温控**（`23badacf`、`e099fa22`、`dfb13701`、`8accc1fc`、`f4bd8384`、`02c0fbfc`、`71323acb`）：修复 OS4 干净 RDO 切换时 `McaSource::check()` 提前撤销 `armed` 导致 `set-start -> ex=contract` 回落的根因，补齐 Verify/Commit 中途刷新、≤1 次有界瞬态重试及 `STOPPING` 一次性诊断日志（实机 3 A PPS PD 充电器全状态机零故障验证通过 `8.54–9.20 V`、双电芯峰值 `+3,347 mA`、`Faults=0`，酷态科 10 号 mini 67 W / MiPPS 高功率 2:1 待回家复测）；`Sm8750Thermal` 默认 `allClusters=0` 后台锁六核、输入提频调至 2.4 GHz OPP 并去掉 `holdFreq`（实机稳态 CPU/GPU 约 42–43 °C，140 nits 静置约 4.5 W）；解耦 OS4 `McaBoardConfig` 并修复直插 9 V PD 协商。
+- **Launchd、内核调度、ADT 与 UFS/SMMU**（`4f6f1aff`、`f25f087f`、`f6def741`、`910955c1`）：移植上游 `7e91e2a7` 精确 7 项有害后台服务禁用表（`image/disabled-jobs` + `project-links.sh`），移除 `k27-deny-exec` 与 XNU 补丁 `0035`，保留 Spotlight/应用程序/SMB/SSO；合入 ARM64 EL0 `mach_absolute_time` 快速路径、SM8750 6+2 Oryon 拓扑/12 MiB L2 ADT、WindowServer 合成线程组 clutch 调度、`persona`/`work_interval` 接口与 `KeyStoreStandIn` handle `-6`；`NativeUfs` 启用每 bank 独立 SMMU ASID（`bank=82 asid=82`）、150 ms Auto-Hibern8（`AHIT=0xc96`）与硬件一致性 DMA，配合 `NativeRamBlock` 5 stages 实机 `F_NOCACHE` 128 MiB 测得写 `1,609.5 MiB/s` / 读 `1,275.5 MiB/s` 且零故障。
+- **图形、Metal、Turnip、显示、Wi-Fi 与视频**（`a67d6820`、`0317e76c`、`81174737`、`89b5d247`、`3f679b75`、`9b33889d`、`a80fb801`、`0fecdccb`、`353a4dee`）：合入 22 补丁 Rust `metal2vulkan` P0（未用 memoryless 颜色附件解绑、内存池空闲回收、Adreno 830 `DontCareStore`、渲染编码器唤醒、去冗余 lowering 线程、OOM 重试、延迟 present、着色器磁盘缓存与异步管线编译）及 Turnip `0001..0060`；`Sm8750Gpu` 放宽 512 GiB 地址空间（实机 WindowServer 63.5 GiB / 应用 7.0 GiB）、休眠清 `CX_MISC_INT_0_MASK`、660 MHz 唤醒提频与 1000 ms 空闲邮箱唤醒；Display 优化 `DisplayHold`/翻页/ICC/`FrameInfo`；Wi-Fi 修复 AWDL A-MSDU、默认 STA 省电并去轮询；Video 静默常规 SMMU 日志并改用 `IOMalloc` 账本。
 - **相机、闪光灯与默认启用项**（`3c6f2caf`、`6ee9f8db`、`88285b48`、`f54462d5`）：`piano` 默认启用 `sm8750-video=6 sm8750-video-vt=1`、`sm8750-torch=2` 与 `sm8750-camera=5`（通过 `L1 → L5` 实机验收，仅 Hexagon NPU 仍待适配）。
 
 ## 0.11.0
