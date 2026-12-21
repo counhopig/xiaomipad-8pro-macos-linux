@@ -10,7 +10,7 @@
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
 [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[快速上手（How to Start）](docs/HOW-TO-START.md) · [硬件支持状态](#硬件支持状态) · [默认账户与内置工具](#默认账户与内置工具) · [上游致谢](#上游项目与致谢) · [许可与免责声明](#许可与免责声明) · [English](README.en.md)
+[交给 AI Agent 上手](#交给-ai-agent-上手) · [快速上手（How to Start）](docs/HOW-TO-START.md) · [硬件支持状态](#硬件支持状态) · [默认账户与内置工具](#默认账户与内置工具) · [上游致谢](#上游项目与致谢) · [许可与免责声明](#许可与免责声明) · [English](README.en.md)
 
 </div>
 
@@ -29,6 +29,26 @@
 ---
 
 > **双启动前提**　UniXNU 的 Android 菜单项请求启动当前槽位的 Android。安装前请先确认 Android 能从 A 槽正常开机。OTA 后即使 B 槽可用，A 槽校验信息也可能与共享系统分区不匹配。详见[槽位检查](docs/HOW-TO-START.md#23-平板状态检查)。
+
+## 交给 AI Agent 上手
+
+如果你使用 Claude Code、Codex、Cursor、Antigravity 等 AI 编程代理，直接把下面这段提示词粘贴给它，它会按[开发规范](AGENTS.md)、[快速上手指南](docs/HOW-TO-START.md)、[构建文档](docs/BUILD.md)与[安装与恢复](docs/INSTALL.md)自动检查本机环境、准备输入、编译或引导安全操作：
+
+```text
+请先阅读本仓库根目录的 AGENTS.md、README.md、docs/HOW-TO-START.md、docs/BUILD.md 和 docs/INSTALL.md，然后帮我完成小米平板 8 Pro（piano）原生 macOS 27.3 的构建 / 调试 / 升级工作：
+
+1. 环境与输入体检：检查当前 x86_64 Linux 宿主机依赖（Docker、python3、fastboot/adb、liblzfse、磁盘空间）以及我的本地 --inputs 目录缺少哪些 Apple 文件或小米原厂固件，列出清晰清单并指导补齐。
+2. 硬件安全铁律（严禁违反）：
+   - 未经我明确确认，绝不刷写平板内置存储（UFS）、不修改 GPT 分区表、不覆盖原厂备份。
+   - 涉及真机操作前，先确认 A 槽 Android 可正常启动，并核验原厂 GPT、boot_a、init_boot_a、vendor_boot_a 备份完整。
+   - 调试验证优先使用纯 RAM 的 fastboot boot 或 tools/install 的只读预览模式。
+3. 工程与验证规范：
+   - 构建产物必须输出到仓库目录之外；严禁将任何 Apple 文件或小米专有固件加入 git。
+   - 如有代码改动，必须补齐并运行对应宿主单测（ASan/UBSan）和 python3 tools/pr-check，确保 0 FAIL 后再汇报。
+   - 如我想体验原生零转译 Metal V2（AIR -> NIR -> IR3 -> PM4），可提示我切换到 main-native 分支并使用 machdep.sm8750_gpu_metal_v2 灰度测试。
+
+先检查我的仓库状态、宿主机环境与 USB 设备连接情况，再告诉我下一步该做什么。
+```
 
 ## 上游项目与致谢
 
