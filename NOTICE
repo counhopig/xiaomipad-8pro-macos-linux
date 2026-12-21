@@ -857,3 +857,14 @@ Xiaomi Pad 8 Pro (piano) port provenance
   drivers/soc/display/Sm8750Dpu/DpuScaleLut.h holds the SM8750 QSEED3LITE
   scaler coefficient table sep1DLUTs from vendor.img /lib64/libqseed3.so
   (LicenseRef-OnePlus-C34-Stock), recorded in pins/stock-license-status.lock.toml.
+
+Snapdragon8Elite-Hackintosh (mccding), commits 17ff3d2c / 343da589 / dba4d8e2,
+MIT / BSD-2-Clause-Patent
+  drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.cpp and
+  drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830slumberguard.cpp adapt
+  the GPU slumber SMMU TLB invalidation guard and host regression tests
+  (extended here with a recovery-/transition-aware clientClose wait clock).
+  drivers/soc/display/NativeGopDisplay/GopCompose.h, NativeGopDisplay.cpp
+  and tests/gop_host.cpp adapt 2-plane &BGA surface normalization for
+  zero-copy DPU flips and the deduplicated piano-gop-flip-diag logger.
+

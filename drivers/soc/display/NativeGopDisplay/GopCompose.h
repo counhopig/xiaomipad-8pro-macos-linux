@@ -35,26 +35,31 @@ constexpr uint32_t fourcc(char a, char b, char c, char d)
 static constexpr uint32_t kFormatBGRA = fourcc('B', 'G', 'R', 'A');
 static constexpr uint32_t kFormatRGhA = fourcc('R', 'G', 'h', 'A');
 static constexpr uint32_t kFormatB3A8 = fourcc('b', '3', 'a', '8');
-// '&BGA': Apple's lossless-compressed spelling of BGRA, one plane. macOS 27.3's WindowServer takes it for its framebuffers on the
+// '&BGA': Apple's lossless-compressed spelling of BGRA. macOS 27.3's WindowServer takes it for its framebuffers on the
 // Mac17,11 identity (2026-11-13, ram-k273-desk-dev-s1b: "a frame surface 3200x2136 format 0x26424741 row 3200 ... is not read").
-// Nothing here compresses: the Metal plugin's frontend renders a planar surface at its plane's address and rows, so plane 0 holds
-// plain BGRA rows (NativeGopDisplay::openSource reads it as such).
+// Nothing here compresses: the Metal plugin's frontend renders the surface at its planes' addresses and rows, so the rows hold
+// plain BGRA (NativeGopDisplay::openSource reads them as such) — one plane or the macOS 27.3 two-plane layout (plane 0 linear
+// pixels at width * 4, plus a metadata tail).
 static constexpr uint32_t kFormatBGRALossless = fourcc('&', 'B', 'G', 'A');
 
-// The layout a zero-copy flip offers Sm8750Dpu (native-gop-display-flip-lossless=1, docs/drivers/dpu.md §4.1): an '&BGA' surface with
-// one plane of 4-byte elements is offered as plain 'BGRA' at plane 0's offset and rows (the top-level row of such a surface is not its
-// pixel pitch: flip4 logged "row 3200" for a 3200-wide frame); every other surface keeps its top-level layout and format, which
-// Sm8750Dpu refuses or takes exactly as before. Nothing is read or decoded here; Sm8750Dpu's checks stay the bounds authority.
+// The layout a zero-copy flip offers Sm8750Dpu (native-gop-display-flip-lossless=1, docs/drivers/dpu.md §4.1): an '&BGA' surface is
+// offered as plain 'BGRA' when its rows span the pixel pitch — plane 0's offset and rows for one or more 4-byte planes, or the
+// top-level offset and rows when no plane accessor is reported and baseRowBytes spans width * 4; every other surface keeps its
+// top-level layout and format, which Sm8750Dpu refuses or takes as before. Sm8750Dpu's checks stay the bounds authority.
 struct FlipLayout {
     uint64_t offset, rowBytes;
     uint32_t format;
 };
 
 inline FlipLayout flipLayout(uint32_t format, uint32_t planes, uint64_t baseOffset, uint64_t baseRowBytes, uint64_t planeOffset,
-                             uint64_t planeRowBytes, uint64_t planeBytesPerElement, bool losslessEnabled)
+                             uint64_t planeRowBytes, uint64_t planeBytesPerElement, bool losslessEnabled, uint64_t width = 0)
 {
-    if (losslessEnabled && format == kFormatBGRALossless && planes == 1 && planeBytesPerElement == 4)
-        return {planeOffset, planeRowBytes, kFormatBGRA};
+    if (losslessEnabled && format == kFormatBGRALossless && width <= UINT64_MAX / 4) {
+        if (planes >= 1 && planeBytesPerElement == 4 && planeRowBytes >= width * 4)
+            return {planeOffset, planeRowBytes, kFormatBGRA};
+        if (planes == 0 && width > 0 && baseRowBytes >= width * 4)
+            return {baseOffset, baseRowBytes, kFormatBGRA};
+    }
     return {baseOffset, baseRowBytes, format};
 }
 static constexpr uint32_t kBlack = 0xff000000u;

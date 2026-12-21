@@ -158,31 +158,48 @@ static void testPixels()
   CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
 }
 
-// native-gop-display-flip-lossless: which layout a flip offers Sm8750Dpu (flip4 2026-11-15: '&BGA' frames, top-level row 3392)
+// native-gop-display-flip-lossless: which layout a flip offers Sm8750Dpu (one-plane and 27.3 two-plane '&BGA' surfaces)
 static void testFlipLayout()
 {
-  // enabled, '&BGA' with one plane of 4-byte elements: plane 0's offset and rows, as 'BGRA'
-  FlipLayout l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true);
+  // enabled, '&BGA' with one plane of 4-byte elements spanning the pixel pitch: plane 0's offset and rows, as 'BGRA'
+  FlipLayout l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true, 3392);
   CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
-  l = flipLayout(kFormatBGRALossless, 1, 64, 3392, 4096, 13632, 4, true);
+  l = flipLayout(kFormatBGRALossless, 1, 64, 3392, 4096, 13632, 4, true, 3392);
   CHECK(l.format == kFormatBGRA && l.offset == 4096 && l.rowBytes == 13632);
+  // macOS 27.3 two-plane '&BGA' (3200x2136, plane 0 row 12800 = 3200 * 4): normalized like one plane
+  l = flipLayout(kFormatBGRALossless, 2, 0, 12800, 0, 12800, 4, true, 3200);
+  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 12800);
+  // two-plane '&BGA' whose plane 0 row is below pixel pitch: unchanged
+  l = flipLayout(kFormatBGRALossless, 2, 0, 3200, 0, 3200, 4, true, 3200);
+  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3200);
+  // no plane accessor with top-level row spanning pixel pitch: top level as 'BGRA'
+  l = flipLayout(kFormatBGRALossless, 0, 0, 12800, 0, 0, 0, true, 3200);
+  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 12800);
+  // no plane accessor with top-level row below pixel pitch: unchanged
+  l = flipLayout(kFormatBGRALossless, 0, 0, 3392, 0, 0, 0, true, 3392);
+  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
+  // default width = 0: planar branch still normalizes 4-byte plane, no-plane branch does not
+  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true);
+  CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
+  l = flipLayout(kFormatBGRALossless, 0, 0, 13568, 0, 0, 0, true);
+  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 13568);
   // disabled: the original layout and format (Sm8750Dpu refuses it by format, the frame is copied)
-  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, false);
+  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, false, 3392);
   CHECK(l.format == kFormatBGRALossless && l.offset == 0 && l.rowBytes == 3392);
-  // no plane, two planes, other element sizes: unchanged
-  l = flipLayout(kFormatBGRALossless, 0, 0, 3392, 0, 0, 0, true);
+  l = flipLayout(kFormatBGRALossless, 2, 0, 12800, 0, 12800, 4, false, 3200);
+  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 12800);
+  // other element sizes or width overflow: unchanged
+  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 27136, 8, true, 3392);
   CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
-  l = flipLayout(kFormatBGRALossless, 2, 0, 3392, 0, 13568, 4, true);
-  CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
-  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 27136, 8, true);
+  l = flipLayout(kFormatBGRALossless, 1, 0, 3392, 0, 13568, 4, true, UINT64_MAX);
   CHECK(l.format == kFormatBGRALossless && l.rowBytes == 3392);
   // plain 'BGRA' keeps its top-level layout whatever the switch and the plane values
-  l = flipLayout(kFormatBGRA, 1, 128, 13568, 4096, 99, 4, true);
+  l = flipLayout(kFormatBGRA, 1, 128, 13568, 4096, 99, 4, true, 3392);
   CHECK(l.format == kFormatBGRA && l.offset == 128 && l.rowBytes == 13568);
-  l = flipLayout(kFormatBGRA, 0, 0, 13568, 0, 0, 0, false);
+  l = flipLayout(kFormatBGRA, 0, 0, 13568, 0, 0, 0, false, 3392);
   CHECK(l.format == kFormatBGRA && l.offset == 0 && l.rowBytes == 13568);
   // other formats are never renamed
-  l = flipLayout(kFormatRGhA, 1, 0, 27136, 0, 27136, 4, true);
+  l = flipLayout(kFormatRGhA, 1, 0, 27136, 0, 27136, 4, true, 3392);
   CHECK(l.format == kFormatRGhA && l.rowBytes == 27136);
 }
 

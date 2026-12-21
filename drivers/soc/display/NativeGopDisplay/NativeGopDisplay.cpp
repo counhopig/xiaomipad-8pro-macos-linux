@@ -589,9 +589,9 @@ private:
     uint64_t fDpuLookupNext;          // mach time of the next lookup while none was found
     uint64_t fFlips, fFlipCopies;
     // native-gop-display-flip-lossless=1 (default 0): an '&BGA' frame (WindowServer's framebuffers on 27.3) is offered to Sm8750Dpu as
-    // plain 'BGRA' at its plane 0 (gopcompose::flipLayout); off, Sm8750Dpu refuses it by format and it is copied as before.
+    // plain 'BGRA' at its pixel-pitch rows (gopcompose::flipLayout); off, Sm8750Dpu refuses it by format and it is copied as before.
     // The switch is also machdep.native_gop_flip_lossless (root writes 0/1, flip mode only): one boot compares copied and flipped frames.
-    bool fLosslessLayoutLogged;
+    char fFlipDiag[192]{};
     uint64_t fLosslessFlips;
     IOSurface *fFlippedSurface = nullptr;         // copy thread: last flipped base surface (retained while DPU scans it)
     gopcompose::BaseGeometry fFlippedGeometry{};  // copy thread: geometry used when fFlippedSurface was flipped
@@ -2376,21 +2376,43 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     request->version = kSm8750DpuFlipVersion;
     request->keepBase = keepBase ? 1u : 0u;
     bool normalized = false;
+    uint32_t gopFormat = 0, gopPlanes = 0;
+    uint64_t gopBaseOffset = 0, gopBaseRowBytes = 0, gopPlaneOffset = 0, gopPlaneRowBytes = 0, gopPlaneBpe = 0;
     if (!keepBase && surface) {
-        const uint32_t format = ioSurfacePixelFormat(surface), planes = ioSurfacePlaneCount(surface);
+        gopFormat = ioSurfacePixelFormat(surface);
+        gopPlanes = ioSurfacePlaneCount(surface);
+        gopBaseOffset = ioSurfaceBaseOffset(surface);
+        gopBaseRowBytes = ioSurfaceBytesPerRow(surface);
         // plane 0 is read only for an '&BGA' surface that has one (no plane accessor with a plane count of 0)
-        const bool planar = format == gopcompose::kFormatBGRALossless && planes >= 1;
-        const gopcompose::FlipLayout layout = gopcompose::flipLayout(
-            format, planes, ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface), planar ? ioSurfacePlaneOffset(surface, 0) : 0,
-            planar ? ioSurfacePlaneBytesPerRow(surface, 0) : 0, planar ? ioSurfacePlaneBytesPerElement(surface, 0) : 0,
-            __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0);
-        normalized = format == gopcompose::kFormatBGRALossless && layout.format == gopcompose::kFormatBGRA;
+        const bool planar = gopFormat == gopcompose::kFormatBGRALossless && gopPlanes >= 1;
+        if (planar) {
+            gopPlaneOffset = ioSurfacePlaneOffset(surface, 0);
+            gopPlaneRowBytes = ioSurfacePlaneBytesPerRow(surface, 0);
+            gopPlaneBpe = ioSurfacePlaneBytesPerElement(surface, 0);
+        }
+        const uint64_t width = ioSurfaceWidth(surface), height = ioSurfaceHeight(surface);
+        gopcompose::FlipLayout layout = gopcompose::flipLayout(
+            gopFormat, gopPlanes, gopBaseOffset, gopBaseRowBytes, gopPlaneOffset, gopPlaneRowBytes, gopPlaneBpe,
+            __atomic_load_n(&gFlipLossless, __ATOMIC_ACQUIRE) != 0, width);
+        normalized = gopFormat == gopcompose::kFormatBGRALossless && layout.format == gopcompose::kFormatBGRA;
+        // Sm8750Dpu's checkSurface stays the bounds authority; reject an obviously out-of-bounds normalized
+        // layout before offering (the 27.3 two-plane surface holds plane 0 plus a metadata tail).
+        if (normalized) {
+            IOMemoryDescriptor *memory = ioSurfaceMemory(surface);
+            const uint64_t length = memory ? static_cast<uint64_t>(memory->getLength()) : 0;
+            const bool overflows = height > 0 && (layout.rowBytes > UINT64_MAX / height ||
+                                                  layout.offset > UINT64_MAX - height * layout.rowBytes);
+            if (overflows || (length > 0 && layout.offset + height * layout.rowBytes > length)) {
+                layout = gopcompose::FlipLayout{gopBaseOffset, gopBaseRowBytes, gopFormat};
+                normalized = false;
+            }
+        }
         request->surface = surface;
         request->memory = ioSurfaceMemory(surface);
         request->offset = layout.offset;
         request->rowBytes = layout.rowBytes;
-        request->width = ioSurfaceWidth(surface);
-        request->height = ioSurfaceHeight(surface);
+        request->width = width;
+        request->height = height;
         if (geometry) {
             request->sourceX = geometry->source.x;
             request->sourceY = geometry->source.y;
@@ -2398,13 +2420,9 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
             request->sourceHeight = geometry->source.h;
         }
         request->format = layout.format;
-        request->planes = planes;
+        // A normalized '&BGA' request carries one plane of 4-byte pixels; Sm8750Dpu refuses r.planes > 1.
+        request->planes = normalized ? 1 : gopPlanes;
         request->copyUs = fCopies ? static_cast<uint32_t>(fCopyNs / fCopies / 1000) : 0;
-        if (normalized && !fLosslessLayoutLogged) {
-            fLosslessLayoutLogged = true;
-            GOPLOG("flip '&BGA': plane 0 offset %llu row %llu, 4-byte pixels -> 'BGRA' request (linear; no decode, no copy)\n",
-                  request->offset, request->rowBytes);
-        }
     }
     if (!keepBase && !surface) {
         request->cursor.op = kSm8750DpuCursorHide;
@@ -2429,6 +2447,21 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
     void *handoff = producerComplete ? reinterpret_cast<void *>(kSm8750DpuFlipProducerComplete) : nullptr;
     if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess)
         return false;
+    if (!keepBase && surface && (gopFormat == gopcompose::kFormatBGRALossless || request->result != kSm8750DpuFlipShown)) {
+        char diag[192];
+        snprintf(diag, sizeof(diag),
+                 "fmt=%#x planes=%u w=%llu h=%llu baseOff=%llu baseRow=%llu p0Off=%llu p0Row=%llu p0Bpe=%llu norm=%u result=%s",
+                 gopFormat, gopPlanes, static_cast<unsigned long long>(request->width),
+                 static_cast<unsigned long long>(request->height), static_cast<unsigned long long>(gopBaseOffset),
+                 static_cast<unsigned long long>(gopBaseRowBytes), static_cast<unsigned long long>(gopPlaneOffset),
+                 static_cast<unsigned long long>(gopPlaneRowBytes), static_cast<unsigned long long>(gopPlaneBpe),
+                 normalized ? 1u : 0u, sm8750DpuFlipResultName(request->result));
+        if (strcmp(diag, fFlipDiag) != 0) {
+            strlcpy(fFlipDiag, diag, sizeof(fFlipDiag));
+            GOPLOG("flip diag: %s\n", diag);
+            setProperty("piano-gop-flip-diag", diag);
+        }
+    }
     static unsigned refusals;
     if ((surface || keepBase) && request->result != kSm8750DpuFlipShown && refusals++ < 8)
         GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s%s; copied\n", sm8750DpuFlipResultName(request->result),
