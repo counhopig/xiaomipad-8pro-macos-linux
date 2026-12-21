@@ -36,6 +36,73 @@ if [ -z "$root" ] && [ -f /private/etc/rc.server ] && ! /usr/bin/grep -q '/opt/p
         printf 'project-links: migrated /private/etc/rc.server\n'
 fi
 [ -z "$root" ] || exit 0
+# Enforce disabled-jobs and hardware defaults before the one-time-per-build Data template sync so harmful daemons cannot
+# race with login while the template copies. The list's labels without its comments; gui/ ones apply to every account's session.
+listed=" $(/usr/bin/sed -e 's/#.*//' "$jobs" | /usr/bin/tr -s '[:space:]' ' ') "
+uids=
+for home in /Users/*; do
+    uid=$(/usr/bin/stat -f %u "$home" 2>/dev/null) && [ "$uid" -ge 501 ] && uids="$uids $uid"
+done
+targets() {
+    case $1 in
+    gui/*) for uid in $uids; do printf 'gui/%s/%s\n' "$uid" "${1#gui/}"; done ;;
+    *) printf 'system/%s\n' "$1" ;;
+    esac
+}
+# An account's session reads its overrides from disabled.<uid>.plist when launchd creates the session, and launchctl can only
+# change the overrides of a session that exists. So a gui/ entry is written into that file (as a new install's seed writes
+# it), and given to launchd as well when the session is already up.
+db=/private/var/db/com.apple.xpc.launchd
+override() {
+    target=$1 state=$2 domain=${1%/*} label=${1##*/}
+    case $(/bin/launchctl print-disabled "$domain" 2>/dev/null) in
+    *"\"$label\" => $state"*) return 1 ;;
+    esac
+    case $domain in
+    gui/*)
+        file=$db/disabled.${domain#gui/}.plist
+        value=true; [ "$state" = disabled ] || value=false
+        case $(/usr/libexec/PlistBuddy -c "Print :$label" "$file" 2>/dev/null) in
+        "$value") /bin/launchctl print "$domain" >/dev/null 2>&1 || return 1 ;;
+        true | false) /usr/libexec/PlistBuddy -c "Set :$label $value" "$file" ;;
+        *) /usr/libexec/PlistBuddy -c "Add :$label bool $value" "$file" >/dev/null ;;
+        esac
+        /bin/launchctl print "$domain" >/dev/null 2>&1 || return 0
+        ;;
+    esac
+    /bin/launchctl "${state%d}" "$target"
+}
+# Only jobs that this list disabled: launchd's overrides also hold the user's choices (Remote Login, Screen Sharing, ...).
+[ -f "$applied" ] && for job in $(/bin/cat "$applied"); do
+    case $listed in *" $job "*) continue ;; esac
+    for target in $(targets "$job"); do
+        override "$target" enabled && printf 'project-links: enabled %s\n' "$target"
+    done
+done
+for job in $listed; do
+    for target in $(targets "$job"); do
+        override "$target" disabled && printf 'project-links: disabled %s\n' "$target"
+        state=$(/bin/launchctl print "$target" 2>/dev/null) || continue
+        # Stopping a running watchdogd panics the kernel, so let it go at the next boot;
+        # other harmful jobs (mobileactivationd, modelcatalogd, ...) are booted out right away.
+        case $target in
+        system/com.apple.watchdogd)
+            case $state in
+            *"state = running"*) continue ;;
+            esac
+            ;;
+        esac
+        /bin/launchctl bootout "$target" && printf 'project-links: removed %s\n' "$target"
+    done
+done
+echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"
+bt=/Library/Preferences/com.apple.MobileBluetooth.debug
+/usr/bin/defaults read "$bt" ScanEnhancements 2>/dev/null | /usr/bin/grep -q DisableScanEnhancements &&
+    /usr/bin/defaults delete "$bt" ScanEnhancements && printf 'project-links: %s ScanEnhancements removed\n' "$bt"
+ss=/Library/Preferences/com.apple.ScreenSharingServer
+/usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' ||
+    { /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
+        printf 'project-links: %s preventHighPerformanceConnections\n' "$ss"; }
 # Apple's template of the Data volume, which the System volume carries: an installation fills a new Data volume from it
 # (image/data-template.sh), and an update that replaced the System volume brings its own. Once for each system build, the
 # Data volume follows it. What System Integrity Protection keeps for Apple's installers alone (a template path that
@@ -95,64 +162,3 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
     done < /usr/share/firmlinks
     printf '%s\n' "$build" > "$stamp.new" && /bin/mv -f "$stamp.new" "$stamp"
 fi
-# The list's labels without its comments; gui/ ones apply to every account's session.
-listed=" $(/usr/bin/sed -e 's/#.*//' "$jobs" | /usr/bin/tr -s '[:space:]' ' ') "
-uids=
-for home in /Users/*; do
-    uid=$(/usr/bin/stat -f %u "$home" 2>/dev/null) && [ "$uid" -ge 501 ] && uids="$uids $uid"
-done
-targets() {
-    case $1 in
-    gui/*) for uid in $uids; do printf 'gui/%s/%s\n' "$uid" "${1#gui/}"; done ;;
-    *) printf 'system/%s\n' "$1" ;;
-    esac
-}
-# An account's session reads its overrides from disabled.<uid>.plist when launchd creates the session, and launchctl can only
-# change the overrides of a session that exists. So a gui/ entry is written into that file (as a new install's seed writes
-# it), and given to launchd as well when the session is already up.
-db=/private/var/db/com.apple.xpc.launchd
-override() {
-    target=$1 state=$2 domain=${1%/*} label=${1##*/}
-    case $(/bin/launchctl print-disabled "$domain" 2>/dev/null) in
-    *"\"$label\" => $state"*) return 1 ;;
-    esac
-    case $domain in
-    gui/*)
-        file=$db/disabled.${domain#gui/}.plist
-        value=true; [ "$state" = disabled ] || value=false
-        case $(/usr/libexec/PlistBuddy -c "Print :$label" "$file" 2>/dev/null) in
-        "$value") /bin/launchctl print "$domain" >/dev/null 2>&1 || return 1 ;;
-        true | false) /usr/libexec/PlistBuddy -c "Set :$label $value" "$file" ;;
-        *) /usr/libexec/PlistBuddy -c "Add :$label bool $value" "$file" >/dev/null ;;
-        esac
-        /bin/launchctl print "$domain" >/dev/null 2>&1 || return 0
-        ;;
-    esac
-    /bin/launchctl "${state%d}" "$target"
-}
-# Only jobs that this list disabled: launchd's overrides also hold the user's choices (Remote Login, Screen Sharing, ...).
-[ -f "$applied" ] && for job in $(/bin/cat "$applied"); do
-    case $listed in *" $job "*) continue ;; esac
-    for target in $(targets "$job"); do
-        override "$target" enabled && printf 'project-links: enabled %s\n' "$target"
-    done
-done
-for job in $listed; do
-    for target in $(targets "$job"); do
-        override "$target" disabled && printf 'project-links: disabled %s\n' "$target"
-        # A running one goes at the next boot: stopping watchdogd panics the kernel.
-        state=$(/bin/launchctl print "$target" 2>/dev/null) || continue
-        case $state in
-        *"state = running"*) ;;
-        *) /bin/launchctl bootout "$target" && printf 'project-links: removed %s\n' "$target" ;;
-        esac
-    done
-done
-echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"
-bt=/Library/Preferences/com.apple.MobileBluetooth.debug
-/usr/bin/defaults read "$bt" ScanEnhancements 2>/dev/null | /usr/bin/grep -q DisableScanEnhancements &&
-    /usr/bin/defaults delete "$bt" ScanEnhancements && printf 'project-links: %s ScanEnhancements removed\n' "$bt"
-ss=/Library/Preferences/com.apple.ScreenSharingServer
-/usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' ||
-    { /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
-        printf 'project-links: %s preventHighPerformanceConnections\n' "$ss"; }

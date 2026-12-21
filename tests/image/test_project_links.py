@@ -172,14 +172,20 @@ class DisabledJobs(unittest.TestCase):
         self.assertEqual([c for c in calls if c.startswith('disable ')], ['disable system/a.job'])
         self.assertEqual(record, ['a.job'])
 
-    def test_running_job_is_not_booted_out_but_loaded_idle_job_is(self):
+    def test_running_watchdogd_is_kept_while_other_running_and_idle_jobs_are_booted_out(self):
         calls, _, _, _ = run(
-            ['run.job', 'idle.job'],
-            running=['system/run.job'],
+            ['com.apple.watchdogd', 'com.apple.mobileactivationd', 'idle.job', 'gui/com.apple.ModelCatalogAgent'],
+            running=['system/com.apple.watchdogd', 'system/com.apple.mobileactivationd', 'gui/501/com.apple.ModelCatalogAgent'],
             loaded=['system/idle.job'],
+            uids=[501],
+            sessions=[501],
         )
-        self.assertIn('disable system/run.job', calls)
-        self.assertNotIn('bootout system/run.job', calls)
+        self.assertIn('disable system/com.apple.watchdogd', calls)
+        self.assertNotIn('bootout system/com.apple.watchdogd', calls)
+        self.assertIn('disable system/com.apple.mobileactivationd', calls)
+        self.assertIn('bootout system/com.apple.mobileactivationd', calls)
+        self.assertIn('disable gui/501/com.apple.ModelCatalogAgent', calls)
+        self.assertIn('bootout gui/501/com.apple.ModelCatalogAgent', calls)
         self.assertIn('disable system/idle.job', calls)
         self.assertIn('bootout system/idle.job', calls)
 
@@ -340,6 +346,52 @@ class DataTemplate(unittest.TestCase):
             printed = boot(tmp, '26D1')
             self.assertEqual(text('Library/Apple/XProtect/changed'), 'new')
             self.assertIn('added /Library/New/a.plist', printed)
+
+    def test_disabled_jobs_run_before_data_template_sync(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            events = tmp / 'events'
+            events.write_text('')
+            template = tmp / 'template'
+            tree(template, {'Library/Apple/a': 'new'})
+            (tmp / 'rootless.conf').write_text(f'\t\t\t{template}/Library/Apple\n')
+            (tmp / 'firmlinks').write_text('')
+            (tmp / 'data').mkdir()
+            (tmp / 'jobs').write_text('com.apple.mobileactivationd\n')
+            (tmp / 'relocated').write_text('')
+            (tmp / 'launchctl').write_text(
+                f'#!/bin/sh\nif [ "$1" = disable ]; then echo "disable:$2" >> "{events}"; exit 0; fi\nexit 113\n'
+            )
+            (tmp / 'sw_vers').write_text(f'#!/bin/sh\necho "sw_vers" >> "{events}"\necho 26C62\n')
+            (tmp / 'ditto').write_text(
+                f'#!/bin/sh\necho "ditto" >> "{events}"\nmkdir -p "$(dirname "$2")" && cp -a "$1" "$2"\n'
+            )
+            for tool in ('launchctl', 'sw_vers', 'ditto'):
+                (tmp / tool).chmod(0o755)
+            text = SCRIPT.read_text()
+            for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/usr/bin/defaults', 'true'),
+                             ('/usr/bin/sw_vers', tmp / 'sw_vers'), ('/usr/bin/ditto', tmp / 'ditto'),
+                             ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
+                             ('/System/Library/Templates/Data', tmp / 'template'),
+                             ('/System/Volumes/Data', tmp / 'data'),
+                             ('/private/var/db/piano-data-template', tmp / 'stamp'),
+                             ('/usr/share/firmlinks', tmp / 'firmlinks'),
+                             ('/opt/piano/share/disabled-jobs', tmp / 'jobs'),
+                             ('/private/var/db/piano-disabled-jobs', tmp / 'applied'),
+                             ('/private/etc/rc.server', tmp / 'no-rc-server'),
+                             ('"$root"/usr/local/bin/* "$root"/Applications/*', '')]:
+                assert str(old) in text, old
+                text = text.replace(str(old), str(new))
+            for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed',
+                         '/usr/bin/tr', '/bin/cat', '/bin/cp', '/bin/mv', '/bin/mkdir', '/bin/ls', '/bin/rm', '/bin/ln'):
+                text = text.replace(tool, shutil.which(Path(tool).name))
+            subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')],
+                           env={'PATH': '/usr/bin:/bin'}, capture_output=True, check=True)
+            order = events.read_text().splitlines()
+            self.assertIn('disable:system/com.apple.mobileactivationd', order)
+            self.assertIn('ditto', order)
+            self.assertLess(order.index('disable:system/com.apple.mobileactivationd'), order.index('sw_vers'))
+            self.assertLess(order.index('disable:system/com.apple.mobileactivationd'), order.index('ditto'))
 
 
 if __name__ == '__main__':
