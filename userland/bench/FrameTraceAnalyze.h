@@ -34,6 +34,8 @@ typedef struct PianoTraceSummary {
     PianoDist frame_ms;
     PianoDist submit_to_program_ms;
     PianoDist gpu_render_ms;
+    PianoDist gpu_prior_overlap_ms;
+    PianoDist gpu_final_tail_ms;
     PianoDist fence_wait_ms;
     PianoDist fence_to_flip_ms;
     PianoDist flip_latch_ms;
@@ -194,6 +196,7 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
     if (refresh_hz <= 0.0) refresh_hz = 120.0;
     out->long_frame_threshold_ms = (2000.0 / refresh_hz);
 
+    PianoVec v_prior = {0}, v_tail = {0};
     PianoVec v_frame = {0}, v_s2p = {0}, v_gpu = {0}, v_fwait = {0};
     PianoVec v_f2f = {0}, v_flip = {0}, v_latch_us = {0}, v_p2s = {0}, v_s2s = {0}, v_gfreq = {0};
 
@@ -280,6 +283,8 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
             if (e->kind == kPianoTraceFenceDone && c && !c->has_fence_done && e->t >= c->program_t) {
                 c->fence_done_t = e->t;
                 c->has_fence_done = 1;
+                // A merged DisplayHold can cover the programmed fence with a later one (HoldFenceCover).
+                if (e->b != 0 && (e->c & 5u) == 5u) c->fence = e->b;
             } else if (e->kind == kPianoTraceFlipRequest && c) {
                 c->flip_req_t = e->t;
                 c->has_flip_req = 1;
@@ -328,10 +333,22 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
                         }
                         if (found_sub) {
                             for (size_t r = 0; r < n_ret; ++r) {
-                                if (rets[r].t >= gsub_t && (int32_t)(rets[r].done - c->fence) >= 0) {
-                                    pianoVecPush(&v_gpu, pianoTicksToMs(rets[r].t - gsub_t, numer, denom));
-                                    break;
+                                const GpuRet *ret = &rets[r];
+                                // A830Fence::queuePass reports (prev, done], excluding recovery skips.
+                                if (ret->t < gsub_t || (int32_t)(c->fence - ret->prev) <= 0 ||
+                                    (int32_t)(ret->done - c->fence) < 0)
+                                    continue;
+                                pianoVecPush(&v_gpu, pianoTicksToMs(ret->t - gsub_t, numer, denom));
+                                // Only an isolated retirement with an observed predecessor has a split point.
+                                // NativeAdrenoFenceSeq.h reserves fence zero at rollover.
+                                uint32_t next = ret->prev == UINT32_MAX ? 1 : ret->prev + 1;
+                                if (r && rets[r - 1].done == ret->prev && ret->done == next) {
+                                    uint64_t prior = rets[r - 1].t;
+                                    uint64_t split = prior > gsub_t ? prior : gsub_t;
+                                    pianoVecPush(&v_prior, pianoTicksToMs(split - gsub_t, numer, denom));
+                                    pianoVecPush(&v_tail, pianoTicksToMs(ret->t - split, numer, denom));
                                 }
+                                break;
                             }
                         }
                     }
@@ -349,6 +366,8 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
     pianoComputeDist(v_frame.data, v_frame.len, &out->frame_ms);
     pianoComputeDist(v_s2p.data, v_s2p.len, &out->submit_to_program_ms);
     pianoComputeDist(v_gpu.data, v_gpu.len, &out->gpu_render_ms);
+    pianoComputeDist(v_prior.data, v_prior.len, &out->gpu_prior_overlap_ms);
+    pianoComputeDist(v_tail.data, v_tail.len, &out->gpu_final_tail_ms);
     pianoComputeDist(v_fwait.data, v_fwait.len, &out->fence_wait_ms);
     pianoComputeDist(v_f2f.data, v_f2f.len, &out->fence_to_flip_ms);
     pianoComputeDist(v_flip.data, v_flip.len, &out->flip_latch_ms);
@@ -358,6 +377,7 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
     pianoComputeDist(v_gfreq.data, v_gfreq.len, &out->gpu_freq_mhz);
 
     free(subs); free(rets);
+    pianoVecFree(&v_prior); pianoVecFree(&v_tail);
     pianoVecFree(&v_frame); pianoVecFree(&v_s2p); pianoVecFree(&v_gpu); pianoVecFree(&v_fwait);
     pianoVecFree(&v_f2f); pianoVecFree(&v_flip); pianoVecFree(&v_latch_us);
     pianoVecFree(&v_p2s); pianoVecFree(&v_s2s); pianoVecFree(&v_gfreq);
@@ -387,6 +407,8 @@ static inline void pianoPrintTraceSummaryJson(FILE *fp, const PianoTraceSummary 
     pianoPrintDistJson(fp, "frame_ms", &s->frame_ms, 1);
     pianoPrintDistJson(fp, "submit_to_program_ms", &s->submit_to_program_ms, 1);
     pianoPrintDistJson(fp, "gpu_render_ms", &s->gpu_render_ms, 1);
+    pianoPrintDistJson(fp, "gpu_prior_overlap_ms", &s->gpu_prior_overlap_ms, 1);
+    pianoPrintDistJson(fp, "gpu_final_tail_ms", &s->gpu_final_tail_ms, 1);
     pianoPrintDistJson(fp, "fence_wait_ms", &s->fence_wait_ms, 1);
     pianoPrintDistJson(fp, "fence_to_flip_ms", &s->fence_to_flip_ms, 1);
     pianoPrintDistJson(fp, "flip_latch_ms", &s->flip_latch_ms, 1);
