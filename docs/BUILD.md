@@ -5,26 +5,22 @@
 
 安装、升级和恢复见[安装说明](INSTALL.md)。SDK 的 `settings_sha256` 仅校验 `SDKSettings.json`，不校验整个 SDK；获取来源为锁文件所列 Apple Developer Downloads。
 
-在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程，且它能以 SYS_ADMIN、SYS_PTRACE 和 `seccomp=unconfined` 启动容器（Apple 链接器容器；rootless Docker 和 Podman 可能拒绝）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。`tools/pr-check` 运行的主机测试另需 `rustc`（`sudo apt install rustc`）。输入和输出目录均放在仓外。内核、驱动、板级固件在固定 Ubuntu 快照的本地 x86_64 容器里编译。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统盘另外需要 Apple 输入和系统盘映像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统盘、空种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
+在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程（单一无特权原生 `ld64-957.1` 容器，不再需要 Darling、SYS_ADMIN/SYS_PTRACE 或 Apple CLTools）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。`tools/pr-check` 运行的主机测试另需 `rustc`（`sudo apt install rustc`）。输入和输出目录均放在仓外。内核、驱动、图形库、用户态与板级固件全部在固定 Ubuntu 快照的本地 x86_64 容器里编译（设置 `PIANO_PULL_IMAGE=1` 可拉取预构建镜像）。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统盘另外需要 Apple 输入和系统盘映像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统盘、空种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
 
 ## Apple Silicon 构建主机
 
-在 Mac 上构建是社区贡献的第二种方式。维护者的发布和回归都在 x86_64 Linux 主机上进行，Mac 上的构建路径依靠社区测试。
-
-安装 Python 3.12 或更新版本、Xcode 命令行工具和可运行 `linux/amd64` 镜像的 Docker Desktop。为 Docker 虚拟机分配至少 8 个 CPU 和 14 GiB 内存。在仓外本地 APFS 卷为新输出预留 75 GiB，输入和 Docker 镜像另计。两种主机使用同一套锁定 SDK。下载 IPSW 成员需要 Python 的 `cryptography` 包，LZFSE 解码由 macOS Compression 库提供。
-
-编译器仍运行在锁定的 Linux 镜像中。在 Mac 上，离线图形编译容器经 Docker 标准输入输出请求沙箱中的 `ld-classic`，链接器从锁定的 CLTools 包提取。macOS 主机暂不支持单容器的系统盘：`volumes`、`desktop`、`bundle` 和带 Data 种子的 `boot` 请在 Linux 主机上构建，在 Mac 上运行会直接报错退出。Mac 上可以构建内核、内核集合、固件、不带种子的启动镜像、图形组件以及 Wi-Fi、旋转等工具。
+`tools/build` 仅支持 x86_64 Linux 主机；在 Apple Silicon Mac 上请使用 Linux 虚拟机构建，或仅使用 `tools/install` 预览/刷写已构建好的安装包。
 
 ## 目标平板的内存表
 
-在目标平板上运行 Ubuntu，将 ABL 设备树直接传给构建主机上的提取器。输出 JSON 只含物理 DDR 区间、ABL 授权区及其与固定保留区的交集，省去设备身份与校准信息。
+UEFI SEC（`BuildDynamicMemoryMap`）与 `DarwinLoader` 每次开机都会直接解析 ABL 传入的实时设备树（FDT），动态生成 UEFI 内存图与 ADT `/chosen` 内存属性，并叠加 `boards/piano/piano.dts` 与 `boards/piano/board.toml` 中声明的板级固定保留区（显示、CVP 邮箱/控制台、ADSP、Video 等）。因此构建时不再需要提前提取 `piano-memory.json` 或传入 `--memory-map`，同一份安装包可直接用于 8/12/16 GB 内存版本的小米平板 8 Pro。安装器在 `inspect`、安装与升级写入前仍会用同一套规则校验平板的实时设备树，遇无法处理的 FDT 时直接拒绝。
+
+如需离线检查某台设备的 FDT 布局，可手动运行提取器：
 
 ```sh
 ssh user@tablet 'sudo -n cat /sys/firmware/fdt' | \
-  python3 tools/piano-memory.py --fdt /dev/stdin --output /path/to/inputs/piano-memory.json
+  python3 tools/piano-memory.py --fdt /dev/stdin --output /tmp/piano-memory.json
 ```
-
-平板没装 Ubuntu 时，由 `tools/build bundle --serial DEVICE_SERIAL` 通过 RAM 安装器只读取出，见[独立安装器与安装包](#独立安装器与安装包)。`firmware`、`boot`、`desktop` 和 `bundle` 目标默认读取此文件。可用 `--memory-map /path/to/map.json` 指定同一目标机的另一份内存表。不同内存容量的机型分别取图。固件和 XNU 将内核集合放在首段高位授权区，跳过跨度内的洞，并在 EFI 交接后回收可用低页。最终 EFI 图保留 Runtime 与仍在使用的设备缓冲，内核按实际接管的低页计入 VM。安装包记下构建所用内存表的摘要；安装和升级在写入之前与平板实际的内存表比对，不符即拒绝。内存表相同的平板可共用同一安装包（安装时按机生成身份）；内存表不同时须重新构建。
 
 ## 完整桌面构建
 
@@ -61,7 +57,7 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 ## 输入
 
-构建默认使用 `piano`。请按[快速上手](HOW-TO-START.md)将本机固件放在 `--inputs` 下的 `piano-firmware/`，并准备本机内存图。
+构建默认使用 `piano`。请按[快速上手](HOW-TO-START.md)将本机固件放在 `--inputs` 下的 `piano-firmware/`。
 
 构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`Sm8750Dp` 只接收 USB-C 通知。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。构建会按 `pins/vendor-firmware.lock.toml` 检查长度和摘要。
 
@@ -72,9 +68,7 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 | `iPhoneOS26.5.sdk/` | Xcode 26.5 的 iPhoneOS SDK，位于 `Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/`，供 XNU 使用。在 Linux 上用 `tools/apple-sdk` 从 `.xip` 取出（见[下文](#在-linux-上取得-apple-sdk)）。 |
 | `MacOSX26.1.sdk/` | Xcode 26.1 的 macOS SDK，位于 `Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/`，供内核扩展和桌面程序使用。在 Linux 上用 `tools/apple-sdk` 取出；从 Mac 复制时复制 SDK 目录内容并保留内部符号链接。 |
 | `Kernel_Debug_Kit_26.5.2_build_25F84.dmg` | Apple Developer Downloads 的同版 KDK（需要登录）。`.dmg` 原样放在此处：构建在 Linux 上直接读取它并核对 SHA-256。 |
-| `piano-memory.json` | 本机内存表，见[上文](#目标平板的内存表)。 |
-| `CLTools-052-59890.pkg` | 可选，固定版 Apple Command Line Tools 软件包。构建从中提取内核运行库。 |
-| `apple/<构建号>/<文件名>` | 可选，从 Apple 锁文件指定的同版 IPSW 提取的成员。内核集合使用 `26A434/kernelcache.release.vma2` 和 `26C5035r/kernelcache.release.mac17j`。系统卷的 Apple URL 失效时，提供 26C5035r 的三个系统镜像（明文名见锁文件）、静态信任缓存以及 System 和 App 信任缓存。 |
+| `apple/<构建号>/<文件名>` | 可选，从 Apple 锁文件指定的同版 IPSW 提取的成员。内核集合与显示 ABI 直接使用 `26C5035r/kernelcache.release.mac17j`（不再需要 `26A434`）。系统卷的 Apple URL 失效时，提供 26C5035r 的三个系统镜像（明文名见锁文件）、静态信任缓存以及 System 和 App 信任缓存。 |
 | `piano-ubuntu-v1.6.7-boot.zip` | 构建脚本自动下载，核对 ZIP 的 SHA-256，提取 `boot/boot-ram-maintenance.img` 后核验镜像、内核和 DTB。离线时可预放 ZIP 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img`。见[内核构建锁](../pins/kernel-build.lock.toml)。 |
 
 离线构建可以把其余锁定文件按 `filename` 放入输入目录。可选的 Git 缓存放在 `git/` 下，名称为 `builder`、`xnu`、`bootstrap_cmds-linux`、`cctools-port-linux`、`refer-libdispatch`、`refer-libplatform`、`refer-AvailabilityVersions`、`ArmCpu`、`ArmDTPlatform`、`native` 和 `lzfse`。`git/uefi/` 是 UEFI 源码及按固件锁文件路径检出的子模块。构建器的固定提交和它自己的锁文件确定 Linux 工具适配层、cctools、MIG、平台库和生成的 IIG 头文件。
@@ -125,7 +119,7 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `metal` 编译仓内的 Metal 前端与桥接源码（`userland/metal/NativeMetal`）和插件入口（`userland/metal/macOS-DroidVM`），按 `userland/metal/patches/series` 给固定的 metal2vulkan 打补丁，生成支持单平面 IOSurface 的前端、插件入口、错误报告模块和 arm64e Rust 静态桥接库。前三个对象位于 `metal/`，桥接库位于 `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`。在线构建从 Rust 官方源取得固定日期的 nightly，通过 Cargo.lock 获取 crates。离线可提供 `git/metal2vulkan`、标准 `rustup/` 和 `cargo/` 缓存（含 rust-src 和 crates 注册表）。
 
-`turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 使用 Darling 内的 Apple ld-classic 编译链接 arm64e 动态库。`graphics` 另外链接原生 Metal bundle，用固定版本的 rcodesign 完成封装签名，并构建固件加载器和 Metal 探测工具，输出位于 `graphics/`。本段可选的本地下载缓存为 `debs_20260608.zip` 和 `apple-codesign-0.29.0-x86_64-unknown-linux-musl.tar.gz`。Darling 在独立本地 Docker 容器中使用 SYS_ADMIN 和 SYS_PTRACE 运行。Linux 交叉编译器通过本地链接请求套接字调用 ld-classic。
+`turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 在单一无特权构建容器内使用原生 `ld64-957.1` 编译链接 arm64e 动态库，并由 `macho-weak-self-binds.py` 修复弱自绑定。`graphics` 另外链接原生 Metal bundle，并用内置的固定版本 `rcodesign` 为 Metal bundle、`adreno-firmware` 和 `piano-metal-probe` 完成签名，输出位于 `graphics/`。
 
 ### 导出 A830 内置着色器包
 
@@ -236,12 +230,10 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build \
-  --layout android-macos --serial DEVICE_SERIAL
+  --layout android-macos
 ```
 
-`--layout` 支持四种形态：`macos`（单系统）、`android-macos`、`linux-macos` 和 `android-linux-macos`；另支持 `--disk-gib 256|512`（默认 `512`）、`--disk-sectors`、`--android-gib` 与 `--linux-gib` 自定义各系统容量。命令在第一步之前检查主机程序和库、Docker 和平台专用工具（Linux 还检查 Apple 链接器容器的权限和 `/dev/kvm`）、输出目录和 Docker 所在文件系统的剩余空间、内存表或 `--serial`，以及 Apple 输入及其 SHA-256，一次列出全部问题后退出，不开始构建。随后先构建 XNU 内核：这一步用到 iPhoneOS SDK 和 KDK，Apple 输入有问题时几分钟内就停下。然后构建 `stage0.bin` 和带发布的 Linux 内核的 RAM 安装器；然后构建桌面，固定为安装所用的配置（`--esp --persistent-data --reset-after 0`）；最后将 `UniXNU.efi`（含 Linux 布局另加 `Ext4Dxe.efi`）、`unixnu.toml`、`stage0.bin`、`boot-esp-persistent.img` 和系统映像打包到输出目录的 `bundle-<layout>/`，并打印安装预览命令。系统盘大小按布局和磁盘与分区参数自动计算，取 `macos` 分区容得下的最大值：同一次构建组装这个大小的系统盘，再生成它的空种子。安装包不带任何一台平板的身份：设备树里的 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和 Wi‑Fi 地址是占位值，安装时由安装器为每台平板生成，见[安装](INSTALL.md#安装)；同内存表的平板可共用同一安装包，内存表不符须重编，见[目标平板的内存表](#目标平板的内存表)。
-
-`--inputs` 里没有内存表 `piano-memory.json` 时，`--serial` 让命令在 RAM 安装器构建好之后、桌面构建开始之前，临时启动平板一次，只读取出内存表存入 `--inputs`，平板随后回到 fastboot。为此在开始前把平板置于 bootloader fastboot 并接好 USB，主机按[准备](INSTALL.md#准备)装好串口规则。已有内存表（例如按[上文](#目标平板的内存表)从 Ubuntu 取得）时可以省略 `--serial`，命令不碰平板。
+`--layout` 支持四种形态：`macos`（单系统）、`android-macos`、`linux-macos` 和 `android-linux-macos`；另支持 `--disk-gib 256|512`（默认 `512`）、`--disk-sectors`、`--android-gib` 与 `--linux-gib` 自定义各系统容量。命令在第一步之前检查主机程序和库、Docker、`/dev/kvm`、输出目录和 Docker 所在文件系统的剩余空间以及 Apple 输入及其 SHA-256，一次列出全部问题后退出，不开始构建。随后先构建 XNU 内核：这一步用到 iPhoneOS SDK 和 KDK，Apple 输入有问题时几分钟内就停下。然后构建 `stage0.bin` 和带发布的 Linux 内核的 RAM 安装器；然后构建桌面，固定为安装所用的配置（`--esp --persistent-data --reset-after 0`）；最后将 `UniXNU.efi`（含 Linux 布局另加 `Ext4Dxe.efi`）、`unixnu.toml`、`stage0.bin`、`boot-esp-persistent.img` 和系统映像打包到输出目录的 `bundle-<layout>/`，并打印安装预览命令。系统盘大小按布局和磁盘与分区参数自动计算，取 `macos` 分区容得下的最大值：同一次构建组装这个大小的系统盘，再生成它的空种子。安装包不带任何一台平板的身份或固定内存表：设备树里的 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和 Wi‑Fi 地址是占位值，安装时由安装器为每台平板生成，见[安装](INSTALL.md#安装)；内存表在每次开机时从实时 ABL FDT 动态计算，见[目标平板的内存表](#目标平板的内存表)。构建全程不连接平板。
 
 在已经跑过 `desktop` 的输出目录上，内核、驱动、固件、图形库和系统盘按各自的输入核对后复用，系统盘大小与布局不符时重建，随后重打 BOOT.BIN。RAM 安装器、启动镜像和安装包每次重新生成。同一输出目录先后打两种布局时，系统盘和 BOOT.BIN 按后一种重建；先打好的安装包自带 BOOT.BIN 和系统盘存储，不受影响。加 `--dry-run` 先做上述检查，再只列出将执行的命令，以及系统盘会复用还是重建。
 
@@ -270,15 +262,14 @@ python3 tests/installer/test_transport.py -v
 python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer
 ```
 
-输出 `installer.img`、`initramfs.cpio.gz`、`initramfs.list`、`root/init` 和 `build.json`。RAM 环境通过 ACM 串口通信，不自动挂载内部文件系统；磁盘先设为只读。主机 900 秒没有发来命令，或一条命令运行满 900 秒时，它普通复位回到 fastboot（可用 `--session-seconds` 调整）；它还带 Gunyah 看门狗喂狗和明确的 `RESTART2("bootloader")` 回程工具。短时维护启动禁用深 idle，避免 hypervisor 在全机 idle 时冻结看门狗。首次用只读检查入口，必要时同时提取本机内存授权图：
+输出 `installer.img`、`initramfs.cpio.gz`、`initramfs.list`、`root/init` 和 `build.json`。RAM 环境通过 ACM 串口通信，不自动挂载内部文件系统；磁盘先设为只读。主机 900 秒没有发来命令，或一条命令运行满 900 秒时，它普通复位回到 fastboot（可用 `--session-seconds` 调整）；它还带 Gunyah 看门狗喂狗和明确的 `RESTART2("bootloader")` 回程工具。短时维护启动禁用深 idle，避免 hypervisor 在全机 idle 时冻结看门狗。首次用只读检查入口校验分区表与实时 FDT 内存规则：
 
 ```sh
 python3 tools/install inspect --serial DEVICE_SERIAL \
-  --installer-image /path/to/ram-installer/installer.img \
-  --memory-output /path/to/memory.json
+  --installer-image /path/to/ram-installer/installer.img
 ```
 
-将此 JSON 作为桌面构建的 `--memory-map`。`tools/boot-hook.py --android` 保留原厂 v4 内核和回滚索引。`--no-android` 的独立 v2 输出不能用于本机持久化写入。安装器试启动的是 RAM 中的 `uefi-esp.img`，最终 `boot_a` 的冷启动需要单独验证。可单独构建 Stage 0。
+`tools/boot-hook.py --android` 保留原厂 v4 内核和回滚索引。`--no-android` 的独立 v2 输出不能用于本机持久化写入。安装器试启动的是 RAM 中的 `uefi-esp.img`，最终 `boot_a` 的冷启动需要单独验证。可单独构建 Stage 0。
 
 ```sh
 tools/build stage0 --inputs /path/to/inputs --output /path/to/build
@@ -303,7 +294,7 @@ python3 tools/installer-pack --inputs /path/to/inputs \
   --disk /path/to/build/desktop/volumes/disk.img --payload /path/to/build/BOOT.BIN \
   --stage0 /path/to/build/stage0.bin --uefi-esp /path/to/build/boot-esp-persistent.img \
   --esp-files /path/to/esp-files \
-  --layout android-macos --memory-map /path/to/piano-memory.json --version "$(cat VERSION)" --output /path/to/bundle
+  --layout android-macos --version "$(cat VERSION)" --output /path/to/bundle
 ```
 
 查询和打包时使用相同的 `--layout` 和容量参数。打包器会核对 `disk.img` 和 BOOT.BIN 里的空白磁盘种子，两者都要与查询结果等大。用 `--esp-files /path/to/esp-files` 传入 `EFI/UniXNU/` 及其他共用文件，保留它们在 ESP 中的相对路径。每台设备的传感器数据和身份文件单独生成，不放入安装包。

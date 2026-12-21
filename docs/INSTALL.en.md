@@ -7,7 +7,7 @@ This guide covers Xiaomi Pad 8 Pro (`piano`). The test tablet has 16 GB RAM, 512
 
 ## Preparation
 
-Follow [How to Start](HOW-TO-START.en.md) to prepare the host, firmware and memory map, then [build a bundle](BUILD.en.md). The USB permission file is `tools/installer/70-piano-macos-installer.rules`. Enter bootloader Fastboot and substitute the actual serial and paths below.
+Follow [How to Start](HOW-TO-START.en.md) to prepare the host and firmware, then [build a bundle](BUILD.en.md). The USB permission file is `tools/installer/70-piano-macos-installer.rules`. Enter bootloader Fastboot and substitute the actual serial and paths below.
 
 ```sh
 fastboot devices

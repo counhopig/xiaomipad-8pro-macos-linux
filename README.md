@@ -99,7 +99,7 @@
 
 ## 快速开始
 
-以下示例使用实测 512 GB 机型的 124552192 个 4096 字节扇区，分配 16 GiB 给 Android。请按目标平板的 GPT 和内存图调整。预览会临时启动 RAM 维护环境，操作前先保存工作。
+以下示例使用实测 512 GB 机型的 124552192 个 4096 字节扇区，分配 16 GiB 给 Android。请按目标平板的 GPT 调整（UEFI 与 DarwinLoader 会在每次启动时按 ABL 实时设备树动态计算内存表，同一安装包支持 8/12/16 GB 机型）。预览会临时启动 RAM 维护环境，操作前先保存工作。
 
 [快速上手指南](docs/HOW-TO-START.md)列出了构建依赖、固件清单、启动菜单和诊断工具的用法。
 
@@ -110,8 +110,7 @@ export LD_LIBRARY_PATH=$HOME/.local/lib
 # 1. 构建完整 android-macos 持久化安装包（约 22 GiB）
 python3 tools/build bundle \
   --inputs /path/to/inputs --output /path/to/out-piano \
-  --layout android-macos --disk-sectors 124552192 --android-gib 16 \
-  --memory-map /path/to/inputs/piano-memory.json
+  --layout android-macos --disk-sectors 124552192 --android-gib 16
 
 # 2. 通过 USB 预览分区布局，不写入系统盘
 python3 tools/install --serial "${SERIAL:?Set SERIAL first}" \
@@ -120,8 +119,9 @@ python3 tools/install --serial "${SERIAL:?Set SERIAL first}" \
   --work /path/to/install-piano
 
 # 3. 回归测试
-python3 -m unittest tests.boot.test_memory_map tests.boot.test_boot_hook \
-  tests.boot.test_boot_compose tests.build.test_build_cache tests.image.test_persist_name
+python3 -m unittest tests.boot.test_memory_map tests.boot.test_dynamic_memory \
+  tests.boot.test_boot_hook tests.boot.test_boot_compose \
+  tests.build.test_build_cache tests.image.test_persist_name
 ```
 
 更多底层文档见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/BUILD.md](docs/BUILD.md) 与 [docs/FAQ.md](docs/FAQ.md)。

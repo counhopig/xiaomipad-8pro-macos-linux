@@ -99,7 +99,7 @@ Change the default password after first login. ESP updates preserve existing acc
 
 ## Quick Start
 
-This example uses the tested 512 GB tablet with 124552192 sectors of 4096 bytes each and reserves 16 GiB for Android. Use the target tablet’s GPT and memory map. Save open work before the preview boots a temporary RAM environment.
+This example uses the tested 512 GB tablet with 124552192 sectors of 4096 bytes each and reserves 16 GiB for Android. Use the target tablet’s GPT sector count (UEFI and DarwinLoader compute the memory map dynamically from ABL’s live device tree on every boot, so one bundle serves 8/12/16 GB SKUs). Save open work before the preview boots a temporary RAM environment.
 
 See [How to Start](docs/HOW-TO-START.en.md) for prerequisites, firmware inputs, menu options and diagnostics.
 
@@ -110,8 +110,7 @@ export LD_LIBRARY_PATH=$HOME/.local/lib
 # 1. Build the full android-macos persistent install bundle (~22 GiB)
 python3 tools/build bundle \
   --inputs /path/to/inputs --output /path/to/out-piano \
-  --layout android-macos --disk-sectors 124552192 --android-gib 16 \
-  --memory-map /path/to/inputs/piano-memory.json
+  --layout android-macos --disk-sectors 124552192 --android-gib 16
 
 # 2. Preview the partition layout over USB. No system disk write.
 python3 tools/install --serial "${SERIAL:?Set SERIAL first}" \
@@ -120,8 +119,9 @@ python3 tools/install --serial "${SERIAL:?Set SERIAL first}" \
   --work /path/to/install-piano
 
 # 3. Run regression tests
-python3 -m unittest tests.boot.test_memory_map tests.boot.test_boot_hook \
-  tests.boot.test_boot_compose tests.build.test_build_cache tests.image.test_persist_name
+python3 -m unittest tests.boot.test_memory_map tests.boot.test_dynamic_memory \
+  tests.boot.test_boot_hook tests.boot.test_boot_compose \
+  tests.build.test_build_cache tests.image.test_persist_name
 ```
 
 See also [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md), [docs/BUILD.en.md](docs/BUILD.en.md), and [docs/FAQ.en.md](docs/FAQ.en.md).

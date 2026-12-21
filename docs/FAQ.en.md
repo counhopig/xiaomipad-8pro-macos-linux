@@ -20,7 +20,7 @@ The build outputs (`BOOT.BIN`, the kernel collection, the system disk and the bu
 
 - They contain Apple files. You obtain the macOS system files, the SDKs and the Kernel Debug Kit from Apple yourself, under Apple's software license agreements; this repository neither contains nor distributes Apple files, and whether your use complies with Apple's licenses is for you to confirm.
 - They link together code under incompatible licenses. Several drivers taken from Linux are GPL-2.0-only; compiled into the kernel collection, they are linked with the APSL-2.0 XNU kernel and Apple's own kernel extensions, and such a combination cannot be redistributed. The files are listed in [NOTICE](../NOTICE).
-- A bundle is built for a target memory map, and installation and upgrades compare it with the tablet's actual memory map and refuse a mismatch; tablets with the same memory map can share one bundle (identity is generated per tablet at installation), while a different memory map requires rebuilding, see [Target memory map](BUILD.en.md#target-memory-map).
+- A bundle carries no per-tablet identity (generated at installation), and UEFI/DarwinLoader compute the memory map dynamically from ABL's live device tree on every boot (see [Target memory map](BUILD.en.md#target-memory-map)).
 
 Build locally for your own tablet and supply the Xiaomi firmware locally. [NOTICE](../NOTICE) records the origins of the shared configuration and the maintenance kernel module. See [preparation](INSTALL.en.md#preparation) for the requirements.
 

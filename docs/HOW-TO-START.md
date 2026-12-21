@@ -45,8 +45,8 @@
    - 视频固件位于 `Sm8750Video/vpu35_4v.mbn`
    - GPU 固件位于 `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
    - 无线：`WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
-3. **本机内存图与维护内核**：
-   - `piano-memory.json`（从本机运行态 FDT 导出）
+3. **维护内核（动态内存表）**：
+   - UEFI 与 DarwinLoader 在每次开机时从 ABL 实时设备树动态计算内存表，构建不再需要 `piano-memory.json` 或 `--memory-map`。
    - 构建时自动获取维护镜像。离线时将 `piano-ubuntu-v1.6.7-boot.zip` 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img` 放在 `inputs/`。
 
 ### 2.3 平板状态检查
@@ -78,8 +78,7 @@ python3 tools/build bundle \
   --output ~/piano-macos/out-piano \
   --layout android-macos \
   --disk-sectors 124552192 \
-  --android-gib 16 \
-  --memory-map ~/piano-macos/inputs/piano-memory.json
+  --android-gib 16
 ```
 
 产物位于 `~/piano-macos/out-piano/bundle-android-macos/`。
@@ -115,7 +114,7 @@ python3 tools/install \
 - **切换系统**　在 UniXNU 的 5 秒倒计时内选 `Android`，只影响下一次启动，默认系统仍为 macOS。也可以从 PianoStatus 请求下一次启动的系统。通过 `PianoStatus.app` 与 `PianoBootMailbox`（PMIC `PPID 0x071:0x48`）切换至 Android（A 槽）与 `Fastboot` 均已实机验证通过。
 - **交互测试**　从「应用程序」打开 `HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。
-- **更新**　使用相同布局和内存图重建安装包，按[升级说明](INSTALL.md#升级)预览 `tools/install update`。若系统盘身份不兼容，停止更新并保留原备份。
+- **更新**　使用相同布局重建安装包，按[升级说明](INSTALL.md#升级)预览 `tools/install update`。若系统盘身份不兼容，停止更新并保留原备份。
 
 ---
 

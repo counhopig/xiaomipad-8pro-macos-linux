@@ -45,8 +45,8 @@ Stage external inputs outside the repository (for example `~/piano-macos/inputs/
    - Iris video firmware in `Sm8750Video/vpu35_4v.mbn`
    - GPU firmware in `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
    - Wireless: `WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
-3. **Memory map & maintenance kernel**:
-   - `piano-memory.json` (exported from the tablet's live FDT)
+3. **Maintenance kernel (dynamic memory maps)**:
+   - UEFI and DarwinLoader compute the memory map dynamically from ABL's live FDT on every boot; `piano-memory.json` and `--memory-map` are no longer needed.
    - The build fetches the maintenance image automatically. Offline, place `piano-ubuntu-v1.6.7-boot.zip` or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img` under `inputs/`.
 
 ### 2.3 Tablet Prerequisites
@@ -78,8 +78,7 @@ python3 tools/build bundle \
   --output ~/piano-macos/out-piano \
   --layout android-macos \
   --disk-sectors 124552192 \
-  --android-gib 16 \
-  --memory-map ~/piano-macos/inputs/piano-memory.json
+  --android-gib 16
 ```
 
 Outputs are written to `~/piano-macos/out-piano/bundle-android-macos/`.
@@ -115,7 +114,7 @@ The installer always boots the v2 maintenance image in RAM via Fastboot. The tes
 - **Switch systems** by choosing `Android` during UniXNU’s five-second countdown. The choice lasts for one boot. macOS remains the default. PianoStatus can also request the next system. Switching to Android (slot A) and `Fastboot` via `PianoStatus.app` and `PianoBootMailbox` (PMIC `PPID 0x071:0x48`) is verified on hardware.
 - **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
 - **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing.
-- **Updates** require a bundle for the same layout and memory map. Preview `tools/install update` as described in [Upgrade](INSTALL.en.md#upgrade). Stop if the system volume identities differ and keep your backups.
+- **Updates** require a bundle for the same layout. Preview `tools/install update` as described in [Upgrade](INSTALL.en.md#upgrade). Stop if the system volume identities differ and keep your backups.
 
 ---
 
