@@ -31,14 +31,19 @@
 #include <libkern/copyio.h>   // copyin / copyout of the requesting task's buffers
 #include <net/if_media.h>     // IFM_IEEE80211 / IFM_AUTO: the SIOCGIFMEDIA answer of sheng bit 0x20
 #include <net/kpi_interfacefilter.h>
+#include <net/net_kev.h>
 #include <IOKit/IOUserClient.h>
+#include <sys/codesign.h>
 #include <sys/kern_event.h>
-#include <sys/proc.h>     // proc_selfname, proc_selfpid: who asked for a scan
+#include <sys/proc.h>     // proc_selfname, proc_selfpid, proc_selfcsflags, proc_uniqueid
 #include <sys/sockio.h>   // SIOCGIFMEDIA
 #include <sys/sysctl.h>
+#include <sys/ubc.h>      // cs_identity_get
 #include "WifiApple80211.h"
 #include "Sm8750WifiUcTransport.h"
 #include "Sm8750WifiRadio.h"
+
+extern "C" uint64_t proc_uniqueid(proc_t);
 
 // The KPI's private poster (Unsupported.exports): kev_msg_post refuses Apple's vendor code, which the apple80211 events carry.
 extern "C" int sm8750_kev_post_msg(struct kev_msg *) __asm__("_kev_post_msg");
@@ -105,6 +110,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   unsigned fOtherCount = 0;
 
   static errno_t filterIoctl(void *cookie, ifnet_t, protocol_family_t, unsigned long cmd, void *arg);
+  static void filterEvent(void *cookie, ifnet_t, protocol_family_t, const struct kev_msg *event);
   static void filterDetached(void *cookie, ifnet_t);
   static void attachTick(thread_call_param_t self, thread_call_param_t);
   static bool interfacePublished(void *self, void *, IOService *, IONotifier *);
@@ -124,7 +130,7 @@ class Sm8750Wifi80211 : public Sm8750WifiEthernet {
   void postEvent(uint32_t code, const sm8750wifi::a80211::LinkEvent &link = {});
   void postDriverAvailable(bool available, const char *why);
   void syncDriverAvailable(bool force, const char *why);
-  void waitAssociationOutcome();
+  void waitAssociationOutcome(bool enterprise);
   void scanStarted(sm8750wifi::a80211::ScanEndKind kind, uint32_t serial);
   void radioScanEnds();
   void noteOtherIoctl(unsigned long cmd);
@@ -211,6 +217,20 @@ static sm8750wifi::a80211::Caller wifiCaller(task_t task, bool ioctl)
   OSSafeReleaseNULL(entitlement);
   c.administrator = IOUserClient::clientHasPrivilege(task, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
   return c;
+}
+
+// Verify the calling process is platform-signed com.apple.eapolclient holding com.apple.wlan.authentication,
+// returning its monotonic XNU process unique ID (0 if not). Checked outside fLock.
+static uint64_t nativeEapolClientId()
+{
+  proc_t process = current_proc();
+  if (!process || !(proc_selfcsflags() & CS_VALID) || !csproc_get_platform_binary(process)) return 0;
+  const char *identity = cs_identity_get(process);
+  if (!identity || strcmp(identity, "com.apple.eapolclient") != 0) return 0;
+  OSObject *entitlement = IOUserClient::copyClientEntitlement(current_task(), sm8750wifi::a80211::kWlanEntitlement);
+  const bool entitled = entitlement == kOSBooleanTrue;
+  OSSafeReleaseNULL(entitlement);
+  return entitled ? proc_uniqueid(process) : 0;
 }
 
 #include "Sm8750Wifi80211Uc.h"
@@ -495,6 +515,7 @@ void Sm8750Wifi80211::attachStep()
   filter.iff_cookie = this;
   filter.iff_name = "org.piano.driver.Sm8750Wifi80211";
   filter.iff_protocol = 0;   // every protocol's ioctls
+  filter.iff_event = &Sm8750Wifi80211::filterEvent;
   filter.iff_ioctl = &Sm8750Wifi80211::filterIoctl;
   filter.iff_detached = &Sm8750Wifi80211::filterDetached;
   retain();   // the filter's reference, given back in filterDetached
@@ -571,10 +592,33 @@ errno_t Sm8750Wifi80211::filterIoctl(void *cookie, ifnet_t, protocol_family_t, u
   return EOPNOTSUPP;   // not ours: the protocol and the interface handle it as before
 }
 
+// XNU dlil_event_internal passes the filter protocol as argument three. The attached family is in dv[0].
+void Sm8750Wifi80211::filterEvent(void *cookie, ifnet_t, protocol_family_t, const struct kev_msg *event)
+{
+  if (!event || event->vendor_code != KEV_VENDOR_APPLE || event->kev_class != KEV_NETWORK_CLASS ||
+      event->kev_subclass != KEV_DL_SUBCLASS ||
+      (event->event_code != KEV_DL_PROTO_ATTACHED && event->event_code != KEV_DL_PROTO_DETACHED) ||
+      !event->dv[0].data_ptr || event->dv[0].data_length != sizeof(kev_dl_proto_data)) return;
+  // Apple eap8021x EAP8021X.fproj/eapol_socket.c:64,194, EAPOL_802_1_X_FAMILY for NDRV_SETDMXSPEC.
+  constexpr uint32_t kEapolFamily = 0x8021ec;
+  const auto *data = static_cast<const kev_dl_proto_data *>(event->dv[0].data_ptr);
+  if (data->proto_family != kEapolFamily) return;
+  auto *self = static_cast<Sm8750Wifi80211 *>(cookie);
+  if (event->event_code == KEV_DL_PROTO_ATTACHED)
+    __atomic_add_fetch(&self->fEapListeners, 1u, __ATOMIC_RELEASE);
+  else {
+    // Ignore detach for a binding older than this filter.
+    uint32_t count = __atomic_load_n(&self->fEapListeners, __ATOMIC_RELAXED);
+    while (count && !__atomic_compare_exchange_n(&self->fEapListeners, &count, count - 1, false,
+                                                  __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {}
+  }
+}
+
 // The stack has freed the filter (our detach, or the interface's own teardown): nothing may be detached after this.
 void Sm8750Wifi80211::filterDetached(void *cookie, ifnet_t)
 {
   auto *self = static_cast<Sm8750Wifi80211 *>(cookie);
+  __atomic_store_n(&self->fEapListeners, 0u, __ATOMIC_RELEASE);
   self->fFilter = nullptr;
   self->fFilterGone = true;
   self->release();
@@ -691,6 +735,9 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   fState->awdlEnabled = sm8750_wifi_airlink_available() != 0;
   Answer a = handle(*fState, kIdentity, set, rq, io, fScratch, haveRegChannels ? &regChannels : nullptr);
   const uint32_t generation = fState->association.generation, result = fState->association.result;
+  const bool assocEnterprise = fState->association.associated &&
+                               sm8750_wifi_auth_type_is_enterprise(fState->association.authType) != 0;
+  const uint32_t assocLinkGeneration = fState->association.linkGeneration;
   const bool traceJoin = !set && type == kAssociateResult && !a.error && generation &&
                          (generation != fPolledGeneration || result != fPolledResult);
   if (traceJoin) {
@@ -702,9 +749,34 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
   IOLockUnlock(fLock);
   const uint32_t asked = ask.nameCount, askedType = ask.scanType;
   scanAskWipe(ask);   // (the names stay in `probe` until the radio has them)
+  if (!set && !a.error && assocEnterprise && assocLinkGeneration &&
+      (type == kBssid || type == kSsid || type == kAuthType)) {
+    if (const uint64_t owner = nativeEapolClientId()) sm8750_wifi_enterprise_observe(assocLinkGeneration, owner);
+  }
+  if (a.effects & kDoCipherKey) {
+    const uint64_t owner = nativeEapolClientId();
+    if (!owner) {
+      a.error = EACCES;
+    } else if (a.cipherKeyClear) {
+      a.error = sm8750_wifi_enterprise_set_pmk(a.cipherKeyLinkGeneration, owner, nullptr, 0);
+    } else if (a.cipherKeyHasPmk) {
+      constexpr uint32_t kPmkOffset = sizeof(NativeMskHeader);
+      uint8_t pmk[kNativePmkBytes] = {};
+      if (!rq.data || rq.data > UINT64_MAX - kPmkOffset ||
+          io.copyIn(io.ctx, rq.data + kPmkOffset, pmk, sizeof pmk) != 0) {
+        a.error = EFAULT;
+      } else {
+        a.error = sm8750_wifi_enterprise_set_pmk(a.cipherKeyLinkGeneration, owner, pmk, sizeof pmk);
+      }
+      sm8750wifi::a80211::detail::wipe(reinterpret_cast<volatile uint8_t *>(pmk), sizeof pmk);
+    }
+    note80211("%s: Sm8750WifiEnterprisePmkV1 SET3 %s gen %u -> %d", fIfName,
+              a.cipherKeyClear ? "clear" : "pmk", unsigned(a.cipherKeyLinkGeneration), a.error);
+  }
   if (traceJoin) note80211("Sm8750WifiAppleJoinV1 GET21 generation %u result %u", generation, result);
   if (set && type == kAssociate) {
     if (a.associationProfile) {
+      const bool enterprise = sm8750_wifi_security_is_enterprise(a.associationProfileData.security) != 0;
       const int e = sm8750_wifi_net_menu_join_profile(&a.associationProfileData);
       sm8750_wifi_profile_wipe(&a.associationProfileData);
       if (e) {
@@ -714,7 +786,8 @@ errno_t Sm8750Wifi80211::apple80211(bool set, sm8750wifi::a80211::Req &rq, const
         char caller[32] = {};
         proc_selfname(caller, sizeof caller);
         note80211("Sm8750WifiSET20SourceV1 accepted caller=%s", !strcmp(caller, "airportd") ? "airportd" : "other");
-        waitAssociationOutcome();
+        waitAssociationOutcome(enterprise);
+        syncAssociation(true);
       }
     } else if (a.error) {
       if (a.associationHeaderValid) {
@@ -975,7 +1048,7 @@ void Sm8750Wifi80211::syncDriverAvailable(bool force, const char *why)
 // saw no current network, passed airportd's AlreadyAssoc gate, and its own association began with "Will disassociate due to new
 // association request": every join was cut ~170 ms in (generations 4..11+ after a toggle). Waiting here, outside every lock, until
 // the station is authorized, failed, superseded or powered off (bounded) lets the next request find the network current.
-void Sm8750Wifi80211::waitAssociationOutcome()
+void Sm8750Wifi80211::waitAssociationOutcome(bool enterprise)
 {
   const unsigned waitMs = sm8750_wifi_assoc_radio_usable() ? kAssociateWaitMs : 20000;
   struct sm8750_wifi_assoc_snapshot raw = {};
@@ -993,6 +1066,7 @@ void Sm8750Wifi80211::waitAssociationOutcome()
     if (raw.join_generation != generation) { outcome = "superseded"; break; }
     if (!raw.power) { outcome = "power off"; break; }
     if (raw.authorized) { outcome = "authorized"; break; }
+    if (enterprise && raw.associated && sm8750_wifi_auth_type_is_enterprise(raw.auth_type)) { outcome = "associated (EAP)"; break; }
     if (raw.associate_result == 2 || raw.associate_result == 9) { outcome = raw.associate_result == 9 ? "timed out" : "failed"; break; }
     if (elapsedNs >= uint64_t(waitMs) * 1000000ull) { outcome = raw.associated ? "associated, not yet authorized" : "timeout"; break; }
   }
@@ -1196,6 +1270,7 @@ void Sm8750Wifi80211::syncAssociation(bool emit, bool powerSetAccepted)
   next.opMode = raw.op_mode ? raw.op_mode : kOpModeStation;
   next.result = raw.associate_result;
   next.generation = raw.join_generation;
+  next.linkGeneration = raw.link_generation;
   next.state = raw.state;
   next.phyKind = raw.phy_kind;
   next.bandwidthMhz = raw.bandwidth_mhz ? raw.bandwidth_mhz : 20;

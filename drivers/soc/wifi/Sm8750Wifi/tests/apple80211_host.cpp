@@ -686,6 +686,58 @@ int main()
     CHECK(r.associate().error == 0);
     CHECK(r.ask(true, kCipherKey, 148).error == 0);
     CHECK(r.ask(false, 9999, 16).error == kErrUnsupported);
+    // SET 3 (CIPHER_KEY): 148-byte native eapolclient MSK record (cipher 9 primary, cipher 7 preauth)
+    {
+      Rig e;
+      e.st.association.associated = true;
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE;
+      e.st.association.linkGeneration = 42;
+      std::memset(e.user.mem.data(), 0, kNativeMskRecordBytes);
+      e.put32(0, 1);
+      e.put32(4, kNativeMskBytes);
+      e.put32(8, kNativeMskPrimary);
+      e.put32(12, 0);
+      Answer k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyHasPmk && !k.cipherKeyClear &&
+            k.cipherKeyLinkGeneration == 42);
+      // WPA2-Enterprise-SHA256 / WPA3-Enterprise 128-bit uses the same primary MSK handoff.
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyHasPmk && k.cipherKeyLinkGeneration == 42);
+      // Zero keyLength clears the pending PMK.
+      e.put32(4, 0);
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyClear && !k.cipherKeyHasPmk &&
+            k.cipherKeyLinkGeneration == 42);
+      // Preauthentication record (cipher 7) returns EOPNOTSUPP.
+      e.put32(8, kNativeMskPreauth);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrUnsupported);
+      // Malformed header fields or non-148 B length during Enterprise are refused with EINVAL.
+      e.put32(8, kNativeMskPrimary);
+      e.put32(4, 32);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(4, kNativeMskBytes);
+      e.put32(12, 1);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(12, 0);
+      e.put32(0, 2);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes).error == kErrInval);
+      e.put32(0, 1);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes - 1).error == kErrInval);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes + 1).error == kErrInval);
+      CHECK(e.ask(true, kCipherKey, kNativeMskRecordBytes, false).error == kErrInval);
+      // Non-enterprise / disconnected: primary MSK still routes to kDoCipherKey (gen 0) so caller verification
+      // and late teardown clear stay consistent; legacy non-MSK records remain idempotent.
+      e.st.association.authType = SM8750_WIFI_AUTH_WPA2_PSK;
+      e.put32(4, 0);
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && (k.effects & kDoCipherKey) && k.cipherKeyClear && k.cipherKeyLinkGeneration == 0);
+      e.put32(8, 5);   // legacy CCMP cipher record on PSK
+      k = e.ask(true, kCipherKey, kNativeMskRecordBytes);
+      CHECK(k.error == 0 && !(k.effects & kDoCipherKey));
+      k = e.ask(true, kCipherKey, 64);
+      CHECK(k.error == 0 && !(k.effects & kDoCipherKey));
+    }
     // Country SET has a version word. The country already set is done; another is the firmware's to set: the kext is asked
     // (kDoSetCountry) and the state keeps the old country until the firmware's domain changes.
     std::memset(r.user.mem.data(), 0, 8);
@@ -1291,6 +1343,31 @@ int main()
     PhyChoice leg;
     const PhyMetrics mLeg = phyMetrics(leg, se);
     CHECK(mLeg.bandwidthMhz == 20 && mLeg.nss == 1 && mLeg.mcs == 0 && mLeg.rateMbps == 54u);
+  }
+
+  // ---- Enterprise SET 20 (0x0004 / 0x0800 with zero credential) and GET 2 AUTH_TYPE reporting
+  {
+    Rig r;
+    r.wpaFlags = 0x0004;
+    Answer a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(a.error == 0 && a.associationProfile &&
+          a.associationProfileData.security == Sm8750WifiSecWpa2Enterprise && a.associationProfileData.psk_len == 0);
+    r.wpaFlags = 0x0800;
+    a = r.associate(sizeof(AssociateRequest27), 0, 0);
+    CHECK(a.error == 0 && a.associationProfile &&
+          a.associationProfileData.security == Sm8750WifiSecWpa2EnterpriseSha256 && a.associationProfileData.psk_len == 0);
+    // Reject enterprise flags carrying a PSK or non-zero cipher
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == kErrInval && !a.associationProfile);
+    r.wpaFlags = 0x0004;
+    a = r.associate(sizeof(AssociateRequest27), 10, 13);
+    CHECK(a.error == kErrInval && !a.associationProfile);
+    // GET 2 AUTH_TYPE reports 0x0004 for WPA2-Enterprise and 0x0800 for WPA2-Enterprise-SHA256
+    r.st.association.associated = true;
+    r.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0004u);
+    r.st.association.authType = SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256;
+    CHECK(r.ask(false, kAuthType, 16).error == 0 && r.u32(8) == 0x0800u);
   }
 
   if (failures) {

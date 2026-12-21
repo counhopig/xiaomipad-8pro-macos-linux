@@ -623,11 +623,12 @@ struct Association {
   int32_t rssi = -95;
   int32_t noise = -95;
   uint32_t rate = 0;
-  uint8_t authType = 1;
+  uint8_t authType = SM8750_WIFI_AUTH_OPEN;
   uint8_t cipher = 0;
   uint8_t opMode = kOpModeStation;
   uint32_t result = 0;
   uint32_t generation = 0;
+  uint32_t linkGeneration = 0;
   uint32_t state = kStateInit;
   uint8_t phyKind = 0;         // 0=legacy, 1=HT, 2=VHT, 3=HE
   uint8_t bandwidthMhz = 20;
@@ -771,7 +772,24 @@ enum : uint32_t {
   kDoRefreshScan = 0x4,    // (asked before the handler runs for SCAN_REQ: the kext refreshes the snapshot first)
   kDoSetCountry = 0x10,    // SET 51 for another country: the kext has the firmware set Answer::country (its answer is the error)
   kDoVirtualIfCreate = 0x20,  // SET 94 for role=6 (AWDL): hand off (virtualIfMac, virtualIfRole) to Sm8750AirLink
+  kDoCipherKey = 0x40,        // SET 3 (148 B native MSK record): verify eapolclient and pass PMK/clear to Sm8750Wifi
 };
+
+// macOS 27.3 eapolclient submits the 64-byte EAP MSK through SET CIPHER_KEY (IOC 3) using a 148-byte
+// record: {u32 version=1, u32 keyLength (0=clear, 64=MSK), u32 cipher (9=primary MSK, 7=preauth),
+// u32 index=0, u8 key[64] at +0x10, ...}. IEEE 802.11 PMK is key[0..31] (RFC 5247 §1.2).
+struct NativeMskHeader {
+  uint32_t version;
+  uint32_t keyLength;
+  uint32_t cipher;
+  uint32_t index;
+};
+static_assert(sizeof(NativeMskHeader) == 16);
+constexpr uint32_t kNativeMskRecordBytes = 148;
+constexpr uint32_t kNativeMskPrimary = 9;
+constexpr uint32_t kNativeMskPreauth = 7;
+constexpr uint32_t kNativeMskBytes = 64;
+constexpr uint32_t kNativePmkBytes = 32;
 
 struct Answer {
   int error = 0;           // the ioctl's result (0 or an errno)
@@ -779,6 +797,8 @@ struct Answer {
   uint32_t wrote = 0;      // bytes copied out (the log line's "wrote")
   bool accepted = false;   // answered by an accept mode, not by a handler of ours
   bool associationProfile = false;  // SET 20 parsed into associationProfileData below
+  bool cipherKeyClear = false;      // kDoCipherKey: keyLength == 0 (invalidate pending PMK)
+  bool cipherKeyHasPmk = false;     // kDoCipherKey: keyLength == 64 (PMK at rq.data + sizeof(NativeMskHeader))
   bool powerOn = false;            // requested SET19 state, published only by the owner
   uint32_t associationProblem = kAssociateProblemNone;
   uint32_t associationLayout = 0;
@@ -790,6 +810,7 @@ struct Answer {
   uint32_t associationCredentialCipher = 0;
   bool associationHeaderValid = false;
   sm8750_wifi_profile associationProfileData = {};
+  uint32_t cipherKeyLinkGeneration = 0;
   char country[3] = {};            // kDoSetCountry: the country asked for
   uint32_t virtualIfRole = 0;      // kDoVirtualIfCreate: requested virtual interface role
   uint8_t virtualIfMac[6] = {};    // kDoVirtualIfCreate: requested MAC address
@@ -935,13 +956,15 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   // Associate2's selector is open-system (1); the upper word is the upper
   // authentication bit field of a keyed request: WPA_PSK 0x02, WPA2_PSK 0x08
   // (27.3 menu join), SHA256_PSK 0x0400, WPA3_SAE 0x1000, and the 0x10 / 0x40
-  // encodings of the host fixtures.  Reject a keyed request without one of them
-  // and an open request with any.
+  // encodings of the host fixtures. Enterprise requests carry WPA2_8021X
+  // (0x0004) or SHA256_8021X / WPA3-Enterprise 128-bit (0x0800) with zero
+  // credential because macOS eapolclient owns EAP and delivers the MSK later.
   const uint32_t selector = layout == sizeof(AssociateRequest27) ? a.associationHeader8 : uint32_t(wire.legacy.auth_lower);
   const uint32_t flags = layout == sizeof(AssociateRequest27) ? a.associationHeaderC : uint32_t(wire.legacy.auth_upper);
   const bool wpa2Flags = flags == 0x02 || flags == 0x08 || flags == 0x10 || flags == 0x40 || flags == 0x0400;
   const bool saeFlags = flags == 0x1000;
-  if (selector != 1 || (network->key_length ? (!wpa2Flags && !saeFlags) : flags != 0)) {
+  const bool enterprise = (flags == 0x0004 || flags == 0x0800) && network->key_length == 0 && network->key_cipher == 0;
+  if (selector != 1 || (network->key_length ? (!wpa2Flags && !saeFlags) : (flags != 0 && !enterprise))) {
     associateProblem(a, kAssociateProblemAuth, layout);
     wipe(reinterpret_cast<volatile uint8_t *>(&wire), sizeof wire);
     return false;
@@ -969,7 +992,10 @@ inline bool parseAssociate(const Req &rq, const UserIo &io, Answer &a)
   sm8750_wifi_profile &p = a.associationProfileData;
   p.magic = SM8750_WIFI_PROFILE_MAGIC;
   p.version = SM8750_WIFI_PROFILE_VERSION;
-  p.security = !network->key_length ? Sm8750WifiSecOpen : saeFlags ? Sm8750WifiSecSae : Sm8750WifiSecWpa2Psk;
+  p.security = enterprise ? (flags == 0x0800 ? Sm8750WifiSecWpa2EnterpriseSha256 : Sm8750WifiSecWpa2Enterprise)
+             : !network->key_length ? Sm8750WifiSecOpen
+             : saeFlags ? Sm8750WifiSecSae
+                        : Sm8750WifiSecWpa2Psk;
   p.ssid_len = uint8_t(network->ssid_length);
   for (uint32_t i = 0; i < network->ssid_length; ++i) p.ssid[i] = network->ssid[i];
   bool bssid = false;
@@ -1159,7 +1185,49 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       }
       a.effects |= kDoDisassociate;
       return a;
-    case kCipherKey:
+    case kCipherKey: {
+      // Validate only the 16-byte header of the 148-byte macOS 27.3 eapolclient MSK record
+      // (cipher 9 primary, cipher 7 preauth). Caller identity verification and reading the
+      // 32-byte IEEE 802.11 PMK prefix (never the trailing EMSK) run outside fLock in
+      // Sm8750Wifi80211::apple80211().
+      const bool enterprise = s.association.associated &&
+                              sm8750_wifi_auth_type_is_enterprise(s.association.authType) != 0;
+      if (rq.length == kNativeMskRecordBytes && rq.data) {
+        uint8_t rawHdr[sizeof(NativeMskHeader)] = {};
+        const int copyErr = copyIn(rq, io, rawHdr, sizeof rawHdr);
+        if (copyErr) {
+          a.error = copyErr;
+          return a;
+        }
+        auto le32 = [&](uint32_t off) {
+          return uint32_t(rawHdr[off]) | (uint32_t(rawHdr[off + 1]) << 8) | (uint32_t(rawHdr[off + 2]) << 16) |
+                 (uint32_t(rawHdr[off + 3]) << 24);
+        };
+        const NativeMskHeader hdr = {le32(0), le32(4), le32(8), le32(12)};
+        if (hdr.version == 1 && hdr.cipher == kNativeMskPreauth) {
+          a.error = kErrUnsupported;
+          return a;
+        }
+        if (hdr.version == 1 && hdr.cipher == kNativeMskPrimary && hdr.index == 0 &&
+            (hdr.keyLength == 0 || hdr.keyLength == kNativeMskBytes)) {
+          a.effects |= kDoCipherKey;
+          a.cipherKeyClear = hdr.keyLength == 0;
+          a.cipherKeyHasPmk = hdr.keyLength == kNativeMskBytes;
+          a.cipherKeyLinkGeneration = enterprise ? s.association.linkGeneration : 0u;
+          a.error = 0;
+          return a;
+        }
+        a.error = enterprise ? kErrInval : 0;
+        return a;
+      }
+      if (enterprise) {
+        a.error = kErrInval;
+        return a;
+      }
+      // Legacy non-enterprise bind command from airportd: accept idempotently.
+      a.error = 0;
+      return a;
+    }
     case kAuthType:
     case kRsnIe:
       // The native supplicant owns the join.  airportd may still issue these
@@ -1313,10 +1381,12 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = copyOut(rq, io, r, resultBytes(*r), a); }
     return a;
   case kAuthType: {
-    const uint32_t upper = s.association.authType == 4 ? 0x1000u
-                         : s.association.authType == 3 ? 0x0400u
-                         : s.association.authType == 2 ? 0x0008u
-                                                       : 0u;
+    const uint32_t upper = s.association.authType == SM8750_WIFI_AUTH_WPA3_SAE ? 0x1000u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_ENTERPRISE_SHA256 ? 0x0800u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_PSK_SHA256 ? 0x0400u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_PSK ? 0x0008u
+                         : s.association.authType == SM8750_WIFI_AUTH_WPA2_ENTERPRISE ? 0x0004u
+                                                                                      : 0u;
     w[0] = 1; w[1] = 1; w[2] = upper; w[3] = 0;
     a.error = copyOut(rq, io, w, 16, a);
     return a;

@@ -46,6 +46,7 @@ static_assert(sizeof(sm8750_wifi_8021x_request) == 8, "the request's size is par
 static_assert(sizeof(sm8750_wifi_8021x_result) == 12, "the result's size is part of the boundary");
 static_assert(sizeof(sm8750_wifi_8021x_profile) == 108, "the profile message's size is part of the boundary");
 static_assert(sizeof(sm8750_wifi_8021x_auth) == 126, "the authentication message's size is part of the boundary");
+static_assert(sizeof(sm8750_wifi_8021x_pmk) == 40, "the PMK message's size is part of the boundary");
 
 // ---------------------------------------------------------------------------------------------- the client's requests
 enum NetRequestKind : uint32_t {
@@ -234,6 +235,21 @@ inline uint32_t netBuildAuthRx(uint8_t *m, uint32_t capacity, uint32_t seq, uint
   return length;
 }
 
+inline uint32_t netBuildPmk(uint8_t *m, uint32_t capacity, uint32_t seq, uint32_t generation,
+                            const uint8_t pmk[SM8750_WIFI_8021X_PMK_BYTES])
+{
+  const uint32_t length = kNetHdrBytes + sizeof(sm8750_wifi_8021x_pmk);
+  if (!m || !pmk || !generation || capacity < length) return 0;
+  sm8750_wifi_8021x_pmk body = {};
+  body.version = SM8750_WIFI_8021X_PMK_VERSION;
+  body.generation = generation;
+  netdetail::copy(body.pmk, pmk, SM8750_WIFI_8021X_PMK_BYTES);
+  netHeader(m, SM8750_WIFI_8021X_PMK, length, seq);
+  netdetail::copy(m + kNetHdrBytes, reinterpret_cast<const uint8_t *>(&body), sizeof body);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(&body), sizeof body);
+  return length;
+}
+
 // ------------------------------------------------------------------------------------------------ EAPOL frames
 // Our RSN element (and optional 3-byte SAE H2E RSNXE) as the association request carries it (WifiDot11.h builds the same bytes):
 // 22 bytes without PMKID, 40 bytes with 1 SAE PMKID, plus 3 bytes when saeH2e is enabled.
@@ -280,7 +296,56 @@ struct EapolKind {
   uint32_t message = 0;
   uint32_t type = 0, descriptor = 0, keyInfo = 0, keyDataLength = 0;
 };
-constexpr uint32_t kEapolTypeKey = 3;
+constexpr uint32_t kEapolTypeEap = 0, kEapolTypeStart = 1, kEapolTypeLogoff = 2, kEapolTypeKey = 3;
+constexpr uint32_t kNativeEapolHeaderBytes = 14 + 4 + 4;   // Ethernet + EAPOL + fixed 4-byte EAP header
+
+inline bool netIsEapol(const uint8_t *header)
+{
+  return header[12] == uint8_t(kEtherTypeEapol >> 8) && header[13] == uint8_t(kEtherTypeEapol);
+}
+
+// Validate a native macOS eapolclient (PF_NDRV on en0) EAPOL frame.
+// RX accepts EAP-Packet (type 0) from AP -> station (allowing trailing Ethernet padding);
+// TX accepts EAP-Packet (0), EAPOL-Start (1), or EAPOL-Logoff (2) from station -> AP.
+// EAPOL-Key (type 3) is always rejected here and stays strictly on the private 802.1X socket.
+inline bool netNativeEapol(const uint8_t *frame, uint32_t headerBytes, uint32_t length, const uint8_t *source,
+                           const uint8_t *destination, bool tx)
+{
+  if (!frame || !source || !destination || headerBytes < 18 || length < 18 ||
+      length > 14 + SM8750_WIFI_8021X_EAPOL_MAX)
+    return false;
+  if (!netIsEapol(frame)) return false;
+  for (unsigned i = 0; i < 6; ++i)
+    if (frame[i] != destination[i] || frame[6 + i] != source[i]) return false;
+  const uint32_t type = frame[15], body = uint32_t(frame[16]) << 8 | frame[17];
+  if (body > length - 18 || (tx && body != length - 18)) return false;
+  if (type == kEapolTypeEap) {
+    if (headerBytes < kNativeEapolHeaderBytes || body < 4) return false;
+    const uint32_t eapLen = uint32_t(frame[20]) << 8 | frame[21];
+    return tx ? (eapLen == body) : (eapLen >= 4 && eapLen <= body);
+  }
+  return tx && body == 0 && (type == kEapolTypeStart || type == kEapolTypeLogoff);
+}
+
+enum class NetTraffic : uint8_t { data, nativeEap, handshake };
+
+struct NetInterfaceTx {
+  bool open = false;
+  NetTraffic traffic = NetTraffic::data;
+};
+
+// Classify an en0 TX frame against the current link state. Any 0x888e frame on en0 is rejected
+// unless it is a valid native EAP/Start/Logoff frame on an active Enterprise association.
+inline NetInterfaceTx netInterfaceTx(bool enterprise, bool txData, bool txEapol, const uint8_t *header,
+                                     uint32_t headerBytes, uint32_t length, const uint8_t *own, const uint8_t *bssid)
+{
+  if (!header || headerBytes < 14 || length < 14) return {};
+  if (netIsEapol(header)) {
+    if (!enterprise || !txEapol) return {};
+    return {netNativeEapol(header, headerBytes, length, own, bssid, true), NetTraffic::nativeEap};
+  }
+  return {txData, NetTraffic::data};
+}
 constexpr uint32_t kEapolKeyInfoPairwise = 1u << 3, kEapolKeyInfoInstall = 1u << 6, kEapolKeyInfoAck = 1u << 7,
                    kEapolKeyInfoMic = 1u << 8, kEapolKeyInfoSecure = 1u << 9, kEapolKeyInfoEncrypted = 1u << 12;
 constexpr uint32_t kEapolKeyFixedBytes = 4 + 95;   // the 802.1X header and the key frame's fields up to its data length
@@ -330,8 +395,9 @@ constexpr uint32_t kNetQueueSlots = SM8750_WIFI_NET_QUEUE_SLOTS;
 struct NetFrame {
   uint16_t length = 0;
   uint8_t csumFlags = 0;
-  bool eapol = false;
+  NetTraffic traffic = NetTraffic::data;
   uint8_t bytes[SM8750_WIFI_NET_FRAME_MAX];
+  bool isControl() const { return traffic != NetTraffic::data; }
 };
 struct NetQueue {
   // The slots are the owner's: the kext allocates them once at its start, up to kNetQueueSlots (~800 KiB: not in its static
@@ -355,9 +421,10 @@ inline uint32_t netDataCapacity(const NetQueue &q)
 enum class NetOffer { queued, down, full, retry, badFrame };
 
 template <class Copy>
-inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy,
+inline NetOffer netOffer(NetQueue &q, bool open, NetTraffic traffic, bool canRetry, uint32_t length, Copy copy,
                          uint32_t csumFlags = 0)
 {
+  const bool control = traffic != NetTraffic::data;
   if (!open) return NetOffer::down;
   if (length < 14 || length > SM8750_WIFI_NET_FRAME_MAX) return NetOffer::badFrame;
   if (q.slots < 2 || netQueueCount(q) == q.slots - 1 || (!control && q.dataCount >= netDataCapacity(q))) {
@@ -370,7 +437,7 @@ inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, ui
   if (!copy(f)) return NetOffer::badFrame;
   if (!control) ++q.dataCount;
   f.csumFlags = control ? 0 : uint8_t(csumFlags & SM8750_WIFI_CSUM_MASK);
-  f.eapol = control;
+  f.traffic = traffic;
   f.length = uint16_t(length);
   q.head = (q.head + 1) % q.slots;
   const uint32_t used = netQueueCount(q);
@@ -379,9 +446,16 @@ inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, ui
   return NetOffer::queued;
 }
 
+template <class Copy>
+inline NetOffer netOffer(NetQueue &q, bool open, bool control, bool canRetry, uint32_t length, Copy copy,
+                         uint32_t csumFlags = 0)
+{
+  return netOffer(q, open, control ? NetTraffic::handshake : NetTraffic::data, canRetry, length, copy, csumFlags);
+}
+
 inline bool netQueuePut(NetQueue &q, const uint8_t *frame, uint32_t length, bool eapol)
 {
-  return frame && netOffer(q, true, eapol, false, length, [&](NetFrame &f) {
+  return frame && netOffer(q, true, eapol ? NetTraffic::handshake : NetTraffic::data, false, length, [&](NetFrame &f) {
     netdetail::copy(f.bytes, frame, length);
     return true;
   }) == NetOffer::queued;
@@ -402,9 +476,10 @@ inline const NetFrame *netQueuePeek(const NetQueue &q) { return q.head == q.tail
 inline void netQueuePop(NetQueue &q, bool sent)
 {
   if (q.head == q.tail) return;
-  if (!q.slot[q.tail].eapol) --q.dataCount;
+  if (!q.slot[q.tail].isControl()) --q.dataCount;
   q.slot[q.tail].length = 0;
   q.slot[q.tail].csumFlags = 0;
+  q.slot[q.tail].traffic = NetTraffic::data;
   q.tail = (q.tail + 1) % q.slots;
   if (sent) ++q.sent;
   else ++q.dropped;
@@ -718,5 +793,136 @@ inline bool netSaeAuthTake(SaePortAuthQueue &q, sm8750_wifi_8021x_auth &outAuth,
   --q.count;
   return true;
 }
+
+// Per-association native Enterprise PMK handoff state (guarded by gPortLock in the kext).
+// Tracks the authenticated com.apple.eapolclient process unique ID that observed the active link generation:
+// - Allows process reuse across reconnects/roams/switches once that process queries the new generation
+//   (GET BSSID / GET SSID / GET AUTH_TYPE), while rejecting stale SET 3 calls from prior rounds.
+// - Allows in-session EAP re-authentication from the bound process (or a restarted eapolclient that
+//   re-observes the generation) on the same generation.
+// - SET 3(clear) never binds an unbound caller, preventing stale teardown cleanup from claiming a new round.
+enum class NetPmkResult : uint8_t { ok, notConnected, stale, invalid };
+
+struct NetEnterprisePmk {
+  uint32_t generation = 0;
+  uint64_t boundOwner = 0;
+  bool pending = false;
+  bool delivered = false;
+  uint32_t rev = 0;
+  uint8_t pmk[SM8750_WIFI_8021X_PMK_BYTES] = {};
+};
+
+inline void netEnterprisePmkReset(NetEnterprisePmk &p, uint32_t generation = 0)
+{
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+  p.generation = generation;
+  p.boundOwner = 0;
+  p.pending = false;
+  p.delivered = false;
+  p.rev = 0;
+}
+
+inline bool netEnterprisePmkObserve(NetEnterprisePmk &p, uint32_t linkGeneration, uint64_t owner)
+{
+  if (!p.generation || linkGeneration != p.generation || !owner) return false;
+  if (p.boundOwner != owner) {
+    netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+    p.pending = false;
+    p.boundOwner = owner;
+    ++p.rev;
+  }
+  return true;
+}
+
+inline NetPmkResult netEnterprisePmkClear(NetEnterprisePmk &p, uint32_t linkGeneration, uint64_t owner)
+{
+  if (!owner) return NetPmkResult::invalid;
+  if (!p.generation) return NetPmkResult::ok;
+  if (!linkGeneration || linkGeneration != p.generation) return NetPmkResult::stale;
+  if (p.boundOwner != 0 && p.boundOwner != owner) return NetPmkResult::stale;
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+  p.pending = false;
+  ++p.rev;
+  return NetPmkResult::ok;
+}
+
+inline NetPmkResult netEnterprisePmkSet(NetEnterprisePmk &p, uint32_t linkGeneration, uint64_t owner,
+                                        const uint8_t *pmk, uint32_t pmkLen)
+{
+  if (!pmk || pmkLen != SM8750_WIFI_8021X_PMK_BYTES || !owner) return NetPmkResult::invalid;
+  if (!p.generation) return NetPmkResult::notConnected;
+  if (!linkGeneration || linkGeneration != p.generation || p.boundOwner != owner) return NetPmkResult::stale;
+  netdetail::copy(p.pmk, pmk, SM8750_WIFI_8021X_PMK_BYTES);
+  p.pending = true;
+  ++p.rev;
+  return NetPmkResult::ok;
+}
+
+inline bool netEnterprisePmkTake(NetEnterprisePmk &p, uint32_t linkGeneration,
+                                 uint8_t outPmk[SM8750_WIFI_8021X_PMK_BYTES])
+{
+  if (!outPmk || !p.pending || !p.generation || p.generation != linkGeneration) return false;
+  netdetail::copy(outPmk, p.pmk, SM8750_WIFI_8021X_PMK_BYTES);
+  netdetail::wipe(reinterpret_cast<volatile uint8_t *>(p.pmk), sizeof p.pmk);
+  p.pending = false;
+  p.delivered = true;
+  return true;
+}
+
+// RFC 3748 section 2, step 3: the authenticator has one outstanding Request. Keep a private copy only across
+// association -> station-up, when the AP can already transmit but en0 cannot yet answer.
+enum class NetEapRx : uint8_t { ignore, held, direct };
+struct NetEarlyEap {
+  uint32_t length = 0, link = 0, join = 0, revision = 0;
+  uint8_t bytes[14 + SM8750_WIFI_8021X_EAPOL_MAX] = {};
+
+  void clear()
+  {
+    netdetail::wipe(bytes, length);
+    length = 0;
+  }
+
+  NetEapRx receive(const uint8_t *frame, uint32_t size, int state, const NetEnterprisePmk &port,
+                   uint32_t profile, const uint8_t *ap, const uint8_t *own)
+  {
+    if (!netNativeEapol(frame, size, size, ap, own, false)) return NetEapRx::ignore;
+    // RFC 3748 section 4.1: a Request has a Type after the EAP header.
+    const uint32_t eapLength = (uint32_t(frame[20]) << 8) | frame[21];
+    const bool request = frame[18] == 1 && eapLength >= 5 && frame[22] != 0;
+    // The AP may retransmit after station-up but before the socket registers. Replace in place, keeping
+    // the original association and revocation fence until the next drain.
+    const bool replace = state == SM8750_WIFI_LINK_EAP && length && request;
+    if (!replace && state != SM8750_WIFI_LINK_DOWN) {
+      if (request) clear();
+      return NetEapRx::direct;
+    }
+    if (!port.generation || (!replace && port.boundOwner) || !request) return NetEapRx::ignore;
+    clear();
+    netdetail::copy(bytes, frame, size);
+    length = size;
+    if (replace) return NetEapRx::held;
+    link = port.generation;
+    join = profile;
+    revision = port.rev;
+    return NetEapRx::held;
+  }
+
+  // Only the first owner observation may intervene. A clear, key or subsequent owner advances rev again.
+  // The worker consumes before calling en0, then wipes the borrowed bytes after the synchronous copy.
+  uint32_t take(const NetEnterprisePmk &port, uint32_t profile, const uint8_t *ap, const uint8_t *own, bool listening)
+  {
+    if (!length) return 0;
+    if (link != port.generation || join != profile || port.pending || port.delivered ||
+        port.rev != revision + (port.boundOwner ? 1u : 0u) ||
+        !netNativeEapol(bytes, length, length, ap, own, false)) {
+      clear();
+      return 0;
+    }
+    if (!listening) return 0;
+    const uint32_t size = length;
+    length = 0;
+    return size;
+  }
+};
 
 }  // namespace sm8750wifi
