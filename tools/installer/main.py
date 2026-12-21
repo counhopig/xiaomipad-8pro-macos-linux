@@ -15,6 +15,7 @@ import re
 import runpy
 import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -100,15 +101,6 @@ def save_json(path, obj):
         os.fsync(stream.fileno())
 
 
-def memory_identity(record):
-    """SHA-256 of the RAM layout that tools/piano-memory.py derives from a memory map (the record its extract()
-    returns for a live device tree, or the piano-memory.json saved from one): the DDR banks, the main range, the
-    holes in it and the low runs outside it, which a build compiles into its firmware and device tree."""
-    layout = runpy.run_path(str(MEMORY_RULES))['physical_layout'](record['banks'], record['granted'], record['reserved'])
-    fields = {name: layout[name] for name in ('banks', 'main', 'excluded', 'outside')}
-    return hashlib.sha256(json.dumps(fields, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-
-
 class Installer:
     def __init__(self, args, fastboot=None, serial=None, board_toml=BOARD_TOML, gop_toml=GOP_TOML):
         self.args = args
@@ -189,27 +181,19 @@ class Installer:
         print('Returned to fastboot without issuing storage write commands.')
 
     def inspect(self):
-        if self.args.memory_output:
-            save_json(self.args.memory_output, self.live_memory())
-            print('Saved board memory grant: ' + str(self.args.memory_output))
+        self.check_memory()
 
-    def live_memory(self):
-        """This tablet's memory map, extracted from its live device tree."""
+    def check_memory(self):
+        """Refuse a tablet whose live device tree the boot firmware could not turn into a memory map: SEC and
+        DarwinLoader apply the same rules at every boot."""
         with tempfile.TemporaryDirectory() as temporary:
             fdt = Path(temporary) / 'live.dtb'
             self.channel.download('/sys/firmware/fdt', fdt)
-            return runpy.run_path(str(MEMORY_RULES))['extract'](fdt)
-
-    def check_memory(self):
-        """The bundle's firmware and device tree carry the memory map it was built with; on a tablet with another
-        map (12 GB and 16 GB models, or a map copied from someone else's inputs) macOS would fail at the first
-        start after the disk was erased. Read-only, before anything is written."""
-        expected = self.manifest.get('memory_sha256')
-        need(expected, 'This bundle does not record the memory map it was built for; rebuild it')
-        need(memory_identity(self.live_memory()) == expected,
-             'This bundle was built for a different memory map than this tablet\'s (memory_sha256); nothing was '
-             'written. Remove piano-memory.json from the build\'s inputs directory and build the bundle again with '
-             '--serial, which reads this tablet\'s map')
+            try:
+                runpy.run_path(str(MEMORY_RULES))['extract'](fdt)
+            except (ValueError, KeyError, IndexError, struct.error) as error:
+                raise ValueError(f'The boot firmware cannot build a memory map from this tablet\'s device tree ({error}); '
+                                 'nothing was written') from error
 
     def preview(self, command):
         print('PLAN ' + command, flush=True)
@@ -1120,7 +1104,6 @@ def cli(argv=None):
     p.add_argument('--backup', type=Path, help='Saved backup directory for restore-android')
     p.add_argument('--android-backup', type=Path, help='Original full boot_a.img/init_boot_a.img/vendor_boot_a.img')
     p.add_argument('--installer-image', type=Path, help='RAM image, required for restore without a bundle')
-    p.add_argument('--memory-output', type=Path, help='inspect: export this tablet memory map for the build')
     p.add_argument('--port', help='Override the USB ACM path selected by the tablet serial number')
     p.add_argument('--fastboot', default='fastboot', help='Fastboot executable')
     p.add_argument('--erase-android', action='store_true', help='Allow destructive restore-android or resume a previously transferred system disk')

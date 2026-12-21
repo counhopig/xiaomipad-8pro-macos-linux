@@ -36,7 +36,3 @@ def board_dts(board=None):
     if len(files) != 1:
         raise ValueError(f'boards/{name(board)}: expected one .dts file, found {[p.name for p in files]}')
     return files[0]
-
-
-def memory_map(inputs, board=None):
-    return Path(inputs) / f'{name(board)}-memory.json'

@@ -1144,11 +1144,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         desk_mod = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
         vol_mod = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
         kc_mod = runpy.run_path(str(repo / 'tools/boot-build-kc.py'))
-        mem = self.root / 'piano-memory.json'
-        mem.write_text('{"banks": [[2147483648, 4294967296]], "main": [[2147483648, 4294967296]]}\n')
 
-        fw0_ram = build_mod['firmware_version'](False, mem)
-        fw0_esp = build_mod['firmware_version'](True, mem)
+        fw0_ram = build_mod['firmware_version'](False)
+        fw0_esp = build_mod['firmware_version'](True)
         st0 = build_mod['storage_version']()
         u0 = util_mod['version']()
         self.assertNotEqual(fw0_ram, fw0_esp)
@@ -1168,6 +1166,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'boot/darwin/DarwinLoader.inf',
             'boot/darwin/DarwinBundle.c',
             'boot/darwin/DarwinBundle.h',
+            'boot/darwin/PianoMemoryFdt.h',
+            'boot/darwin/PianoMemoryFdt.c',
             'firmware/piano/RtPropertiesLib.c',
             'firmware/piano/RtPropertiesLib.inf',
             'tools/fw-prepare-diagnostic.py',
@@ -1182,8 +1182,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p = repo / rel
             orig = p.read_bytes()
             p.write_bytes(orig + b'\n')
-            self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram, f'{rel} missed in RAM firmware key')
-            self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp, f'{rel} missed in ESP firmware key')
+            self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram, f'{rel} missed in RAM firmware key')
+            self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp, f'{rel} missed in ESP firmware key')
             p.write_bytes(orig)
 
         esp_only_files = [
@@ -1195,8 +1195,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p = repo / rel
             orig = p.read_bytes()
             p.write_bytes(orig + b'\n')
-            self.assertEqual(build_mod['firmware_version'](False, mem), fw0_ram, f'{rel} unexpectedly changed RAM key')
-            self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp, f'{rel} missed in ESP firmware key')
+            self.assertEqual(build_mod['firmware_version'](False), fw0_ram, f'{rel} unexpectedly changed RAM key')
+            self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp, f'{rel} missed in ESP firmware key')
             p.write_bytes(orig)
 
         # Partition label changes in tools/installer/layout.py invalidate the corresponding firmware and utilities keys.
@@ -1204,13 +1204,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         orig_layout = layout_file.read_text()
         self.assertIn("LINUX_ROOTFS_NAME = 'linux_rootfs'", orig_layout)
         layout_file.write_text(orig_layout.replace("LINUX_ROOTFS_NAME = 'linux_rootfs'", "LINUX_ROOTFS_NAME = 'linux_alt'"))
-        self.assertEqual(build_mod['firmware_version'](False, mem), fw0_ram)
-        self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
+        self.assertEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
         layout_file.write_text(orig_layout.replace("ESP_NAME = 'macos_esp'", "ESP_NAME = 'alt_esp'"))
         self.assertNotEqual(util_mod['version'](), u0)
         layout_file.write_text(orig_layout)
 
-        # Scoped board.toml: [boot.stage0] sdam_offset invalidates firmware + utilities and feeds ADT /chosen/piano-boot;
+        # Scoped board.toml: [boot.stage0] sdam_offset and [adsp]/[video] carve-outs invalidate firmware;
         # unrelated [thermal] invalidates neither.
         board_file = repo / 'boards/piano/board.toml'
         orig_board = board_file.read_text()
@@ -1224,15 +1224,21 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                          {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x4b})
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
-        self.assertEqual(build_mod['firmware_version'](True, mem), fw0_esp)
+        self.assertEqual(build_mod['firmware_version'](True), fw0_esp)
         self.assertEqual(util_mod['version'](), u0)
+        board_file.write_text(orig_board.replace('image_size = 0x5780000', 'image_size = 0x5880000'))
+        self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
+        board_file.write_text(orig_board.replace('carveout_size = 0x800000', 'carveout_size = 0x900000'))
+        self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
         board_file.write_text(orig_board.replace('sdam_offset = 0x50', 'sdam_offset = 0x68'))
-        self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram)
-        self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
+        self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
         self.assertNotEqual(util_mod['version'](), u0)
         board_file.write_text(orig_board.replace('sdam_stage_offset = 0x4b', 'sdam_stage_offset = 0x71'))
-        self.assertNotEqual(build_mod['firmware_version'](False, mem), fw0_ram)
-        self.assertNotEqual(build_mod['firmware_version'](True, mem), fw0_esp)
+        self.assertNotEqual(build_mod['firmware_version'](False), fw0_ram)
+        self.assertNotEqual(build_mod['firmware_version'](True), fw0_esp)
         self.assertNotEqual(util_mod['version'](), u0)
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
@@ -1318,7 +1324,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertTrue(product_cache.store_tree(product_cache.resolve(inputs), 'firmware', fw0_esp, items))
         fresh_out = self.root / 'fresh-fw'
         with patch('sys.stdout', new=io.StringIO()):
-            build_mod['firmware'](fresh_out, inputs, esp=True, memory_map=mem)
+            build_mod['firmware'](fresh_out, inputs, esp=True)
         for name in ('piano-esp.fd', 'UniXNU.efi', 'Ext4Dxe.efi'):
             self.assertEqual((fresh_out / name).read_bytes(), name.encode())
         self.assertEqual((fresh_out / 'piano-esp.inputs.sha256').read_text(), fw0_esp)

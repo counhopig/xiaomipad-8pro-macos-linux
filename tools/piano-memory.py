@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Extract shareable physical RAM intervals from the target's live flattened device tree."""
+"""The RAM layout rules boot/darwin/PianoMemoryFdt.c applies at boot: read a live flattened device tree and
+render the board reservations both sides share."""
 import argparse
 import json
 import os
 from pathlib import Path
 import re
 import struct
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = 4096
@@ -57,7 +59,7 @@ def nodes(blob):
         reserves += 16
         if a == n == 0:
             break
-        reserved.append([a, a+n])
+        reserved.append([a, a + n])
     props, stack = {}, []
     while True:
         tag, = struct.unpack_from('>I', blob, off)
@@ -71,9 +73,9 @@ def nodes(blob):
         elif tag == 3:
             n, key = struct.unpack_from('>II', blob, off)
             off += 8
-            key = blob[strings+key:blob.index(0, strings+key)].decode()
-            props.setdefault('/'.join(stack), {})[key] = blob[off:off+n]
-            off = (off+n+3) & ~3
+            key = blob[strings + key:blob.index(0, strings + key)].decode()
+            props.setdefault('/'.join(stack), {})[key] = blob[off:off + n]
+            off = (off + n + 3) & ~3
         elif tag == 9:
             return props, reserved
         elif tag != 4:
@@ -81,10 +83,54 @@ def nodes(blob):
 
 
 def pairs(data):
-    return [[a, a+n] for a, n in struct.iter_unpack('>QQ', data) if n]
+    return [[a, a + n] for a, n in struct.iter_unpack('>QQ', data) if n]
 
 
-def extract(path, dts=None):
+def board_reserved_regions(board_cfg=None, dts=None):
+    """Return (ramoops_start, ramoops_size, [(start, end), ...]) for the board."""
+    dts_path = Path(dts) if dts else board_dts()
+    text = dts_path.read_text()
+    board = text.split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
+    regions = []
+    for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
+        regions.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
+    # Android's live FDT can shorten or omit processor firmware carve-outs checked by Sm8750Adsp / Sm8750Video.
+    if board_cfg is None:
+        board_cfg = tomllib.loads((dts_path.parent / 'board.toml').read_text())
+    adsp = board_cfg['adsp']
+    for base_key, size_key in (('image_base', 'image_size'), ('dtb_base', 'dtb_size'), ('soccp_base', 'soccp_size')):
+        if base_key in adsp and size_key in adsp:
+            regions.append([adsp[base_key], adsp[base_key] + adsp[size_key]])
+    video = board_cfg.get('video', {})
+    if 'carveout_base' in video and 'carveout_size' in video:
+        regions.append([video['carveout_base'], video['carveout_base'] + video['carveout_size']])
+    match = re.search(r'(?:ramoops|cvp)@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>', text)
+    if match is None:
+        raise ValueError(f'{dts_path}: missing ramoops or cvp reserved-memory node')
+    ra, rb = pairs(struct.pack('>4I', *(int(x, 0) for x in match[1].split())))[0]
+    return ra, rb - ra, regions
+
+
+def render_board_reserved_header(board_cfg=None, dts=None):
+    """Generate the shared UEFI and DarwinLoader reservations."""
+    ra, rsize, regions = board_reserved_regions(board_cfg, dts)
+    rows = ',\n'.join(f'    {{{a:#x}ULL, {b:#x}ULL}}' for a, b in regions)
+    return (
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#ifndef PIANO_BOARD_RESERVED_H\n'
+        '#define PIANO_BOARD_RESERVED_H\n'
+        '#include "PianoMemoryFdt.h"\n\n'
+        f'#define PIANO_RAMOOPS_BASE {ra:#x}ULL\n'
+        f'#define PIANO_RAMOOPS_SIZE {rsize:#x}ULL\n'
+        f'#define PIANO_BOARD_RESERVED_COUNT {len(regions)}U\n\n'
+        'static const struct em_range kPianoBoardReserved[PIANO_BOARD_RESERVED_COUNT] = {\n'
+        f'{rows}\n'
+        '};\n'
+        '#endif\n'
+    )
+
+
+def extract(path, dts=None, board_cfg=None):
     dt, retained = nodes(path.read_bytes())
     for node in ('', '/reserved-memory'):
         if any(int.from_bytes(dt[node][key], 'big') != 2 for key in ('#address-cells', '#size-cells')):
@@ -95,38 +141,37 @@ def extract(path, dts=None):
             banks.extend(pairs(v[:16]))
     banks.sort()
     hlos = []
-    for path, prop in dt.items():
+    for node_path, prop in dt.items():
         if prop.get('status', b'okay\0').rstrip(b'\0') not in (b'ok', b'okay'):
             continue
-        if path.count('/') == 1 and prop.get('device_type') == b'memory\0':
+        if node_path.count('/') == 1 and prop.get('device_type') == b'memory\0':
             hlos.extend(pairs(prop['reg']))
-        if path.startswith('/reserved-memory/') and path.count('/') == 2 and 'reg' in prop:
+        if node_path.startswith('/reserved-memory/') and node_path.count('/') == 2 and 'reg' in prop:
             retained.extend(pairs(prop['reg']))
-    layout = physical_layout(banks, hlos, retained, dts)
+    layout = physical_layout(banks, hlos, retained, dts=dts, board_cfg=board_cfg)
     return {name: layout[name] for name in ('banks', 'granted', 'reserved')}
 
 
-def physical_layout(banks, hlos, reserved, dts=None):
+def physical_layout(banks, hlos, reserved, dts=None, board_cfg=None):
     retained = list(reserved)
     for rows in (banks, hlos, reserved):
-        if any(type(a) is not int or type(b) is not int or not 0 <= a < b < 1 << 64 for a,b in rows):
+        if any(type(a) is not int or type(b) is not int or not 0 <= a < b < 1 << 64 for a, b in rows):
             raise ValueError('A RAM interval has invalid endpoints')
     banks = sorted(banks)
-    if any(b > c for (_,b),(c,_) in zip(banks,banks[1:])):
+    if any(b > c for (_, b), (c, _) in zip(banks, banks[1:])):
         raise ValueError('DDR banks overlap')
-    # Include the board's firmware display, hypervisor and ramoops reservations
-    # even when ABL omits their named nodes in the live Linux FDT.
-    board = (Path(dts) if dts else board_dts()).read_text().split('reserved-memory {', 1)[1].split('\n    };', 1)[0]
-    for cells in re.findall(r'\breg\s*=\s*<([^>]+)>', board):
-        retained.extend(pairs(struct.pack('>4I', *(int(x, 0) for x in cells.split()))))
+    # Include the board's firmware display, hypervisor, processor and console reservations
+    # even when ABL omits or shortens their named nodes in the live Linux FDT.
+    _, _, fixed = board_reserved_regions(board_cfg=board_cfg, dts=dts)
+    retained.extend(fixed)
     hlos = merge(hlos)
     if not banks or not hlos or subtract(hlos, banks):
         raise ValueError('Missing or inconsistent DDR banks and ABL grants')
-    held = merge([[a & -PAGE, (b+PAGE-1) & -PAGE] for a,b in retained])
-    free = merge([[(a+PAGE-1) & -PAGE, b & -PAGE] for a,b in subtract(hlos, held)])
+    held = merge([[a & -PAGE, (b + PAGE - 1) & -PAGE] for a, b in retained])
+    free = merge([[(a + PAGE - 1) & -PAGE, b & -PAGE] for a, b in subtract(hlos, held)])
     low = [row for row in free if row[1] <= 1 << 32]
     high = [row for row in free if row[0] >= 1 << 32]
-    if len(low)+len(high) != len(free) or not high:
+    if len(low) + len(high) != len(free) or not high:
         raise ValueError('Unexpected low/high DDR layout')
     span = [high[0][0], high[-1][1]]
     if len(banks) > 16 or len(low) > 128:
@@ -135,113 +180,6 @@ def physical_layout(banks, hlos, reserved, dts=None):
         raise ValueError('The first high grant is not 2 MiB aligned')
     return dict(banks=banks, granted=hlos, reserved=subtract(hlos, free), main=high,
                 excluded=subtract([span], high), outside=low)
-
-
-def load(path, dts=None):
-    if not path or not Path(path).is_file():
-        raise ValueError('Provide --memory-map from tools/piano-memory.py --fdt TARGET.dtb --output <board>-memory.json')
-    record = json.loads(Path(path).read_text())
-    return physical_layout(record['banks'], record['granted'], record['reserved'], dts)
-
-
-def intersection(rows, start, end):
-    return [[max(a,start),min(b,end)] for a,b in rows if a < end and start < b]
-
-
-def fd_map(info, text, dts=None):
-    """Keep boot-owned low buffers until handoff; only offer real ABL pages."""
-    low = info['outside']
-    covered, fixed, rows = [], [], []
-    row_pattern = re.compile(r'\s*\{"([^"]+)",\s*(0x[0-9a-f]+),\s*(0x[0-9a-f]+),\s*(.+?)\},', re.I)
-    def row(name,a,b,attrs):
-        return f'  {{"{name}", {a:#x}ULL, {b-a:#x}ULL, {attrs}}},\n'
-    for line in text.splitlines(keepends=True):
-        match = row_pattern.fullmatch(line.rstrip())
-        if not match:
-            rows.append(line)
-            continue
-        name, addr, size, attrs = match.groups()
-        a = int(addr,16)
-        b = a + int(size,16)
-        spans = intersection(low, a,b)
-        if not spans:
-            rows.append(line)
-            continue
-        covered += spans
-        if name == 'DXE_Heap':
-            # SEC's HOB constructor uses the first contiguous heap by name.
-            for i,(x,y) in enumerate(spans):
-                rows.append(row(name if not i else f'DXE_Heap{i}',x,y,attrs))
-        elif name in ('Kernel','PIL_Reserved'):
-            for i,(x,y) in enumerate(subtract([[a,b]],spans)):
-                rows.append(row(f'{name}Held{i}',x,y,attrs))
-            for i,(x,y) in enumerate(spans):
-                rows.append(row(f'{name}Boot{i}',x,y,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
-        else:
-            rows.append(line)
-            # Device memory, which GetMemoryMap omits, and reserved or runtime
-            # rows stay the firmware's.
-            if any(word in attrs.split(',')[0] for word in ('NoHob','AddDev')) or re.search(r'\b(Reserv|RtData|RtCode|MmIO)\b',attrs):
-                fixed += spans
-    additions = []
-    for i,(a,b) in enumerate(subtract(low,covered)):
-        additions.append(row(f'ABL_Boot{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
-    for i,(a,b) in enumerate(info['main']):
-        additions.append(row('XNU_RAM' if not i else f'XNU_RAM{i}',a,b,'AddMem, SYS_MEM, SYS_MEM_CAP, BsData, WRITE_BACK_XN'))
-    # Map the complete retained console, framebuffer report and pmsg region.
-    dts = (Path(dts) if dts else board_dts()).read_text()
-    match = re.search(r'ramoops@[0-9a-f]+\s*\{[^}]*reg\s*=\s*<([^>]+)>',dts)
-    a,b = pairs(struct.pack('>4I',*(int(x,0) for x in match[1].split())))[0]
-    additions.append(row('Ramoops',a,b,'AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN'))
-    return ''.join(rows).replace('  // Other Memory Regions',''.join(additions)+'  // Other Memory Regions'), subtract(low,fixed)
-
-
-def c_header(info, eligible):
-    main = info['main']
-    lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', 'struct memory_run { UINT64 base, size; };',
-             f'#define MAIN_BASE {main[0][0]:#x}ULL',f'#define MAIN_SPAN {main[-1][1]-main[0][0]:#x}ULL',
-             f'#define MAIN_USABLE {sum(b-a for a,b in main):#x}ULL']
-    for key,rows in [('DdrBanks',info['banks']),('MainHoles',info['excluded']),('OutsideInput',info['outside']),
-                     ('OutsideEligible',eligible)]:
-        elems = ', '.join(f'{{{a:#x}ULL,{b-a:#x}ULL}}' for a,b in rows)
-        lines += [f'static const struct memory_run {key}[] = {{{elems}}};']
-    return '\n'.join(lines)+'\n'
-
-
-def update_adt(blob, info):
-    """Update only /chosen; preserve every unrelated byte and the board identity."""
-    q = lambda n: struct.pack('<Q',n)
-    packed = lambda ranges: b''.join(struct.pack('<QQ',a,b-a) for a,b in ranges)
-    main = info['main']
-    banks = info['banks']
-    patches = {'dram-base':q(banks[0][0]), 'dram-size':q(sum(b-a for a,b in banks)),
-               'darwinboot-dram-banks':packed(banks),'darwinboot-memory-size':q(main[-1][1]-main[0][0]),
-               'darwinboot-memory-excluded':packed(info['excluded']),
-               'darwinboot-memory-outside':packed(info['outside']).ljust(128*16,b'\0')}
-    if len(info['outside'])>128:
-        raise ValueError('Too many outside runs for the pinned kernel')
-    def visit(off, depth):
-        count,children = struct.unpack_from('<II',blob,off)
-        off += 8
-        props = []
-        for _ in range(count):
-            name,n = struct.unpack_from('<32sI',blob,off)
-            data = blob[off+36:off+36+n]
-            props.append((name.rstrip(b'\0'),data))
-            off += 36 + (n+3 & ~3)
-        if depth == 1 and dict(props).get(b'name',b'').rstrip(b'\0') == b'chosen':
-            props = [(k,v) for k,v in props if k.decode() not in patches]
-            props += [(k.encode(),v) for k,v in patches.items()]
-        result=[struct.pack('<II',len(props),children)]
-        for k,v in props:
-            result.extend([struct.pack('<32sI',k,len(v)),v,bytes(-len(v)%4)])
-        for _ in range(children):
-            child,off=visit(off,depth+1)
-            result.append(child)
-        return b''.join(result),off
-    result,end=visit(0,0)
-    if end!=len(blob): raise ValueError('Invalid ADT length')
-    return result
 
 
 if __name__ == '__main__':

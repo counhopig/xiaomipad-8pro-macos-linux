@@ -588,7 +588,6 @@ class Acceptance(unittest.TestCase):
         )
         cls.hooked_android_boot = hooked_android_path.read_bytes()
         cls.installer_bytes = sealed_boot(b'installer rdinit=/init piano.installer=1', BOOT_BYTES)
-        cls.memory_sha256 = main.memory_identity(memory_record(FDT_12, cls_dir))
 
     @classmethod
     def tearDownClass(cls):
@@ -653,7 +652,6 @@ class Acceptance(unittest.TestCase):
             store_bytes=macos_bytes(layout, **sizes),
             root_code_sha256='c' * 64,
             root_inputs_sha256='a' * 64,
-            memory_sha256=self.memory_sha256,
             files=files,
         )
         (bundle / 'install.json').write_text(json.dumps(manifest))
@@ -671,7 +669,7 @@ class Acceptance(unittest.TestCase):
             serial=SERIAL, fastboot='fake-fastboot', bundle=use_bundle,
             installer_image=None, port=None, layout=layout, action=action, work=self.root / (action + '-' + layout),
             erase_android=apply and action != 'update', execute=apply and action == 'update',
-            android_backup=None, backup=None, memory_output=None, next_boot=next_boot,
+            android_backup=None, backup=None, next_boot=next_boot,
         )
         version = dict(version='test-old', disk_bytes=manifest['disk_bytes'], root_code_sha256=manifest['root_code_sha256'],
                        root_inputs_sha256=manifest['root_inputs_sha256'])
@@ -1302,27 +1300,24 @@ class Acceptance(unittest.TestCase):
         for name in main.TRIPLET:
             self.assertEqual((third.work / 'backup/android' / (name + '.img')).read_bytes(), originals[name])
 
-    def test_another_memory_map_stops_before_any_write(self):
-        for action, layout in (('install', 'macos'), ('install', 'linux-macos'), ('update', 'linux-macos')):
+    def test_dynamic_memory_accepts_12gb_and_16gb_and_rejects_corrupt_fdt(self):
+        # One dynamic bundle serves both 12 GB and 16 GB tablets; inspect/install/update validate live FDT integrity.
+        for fdt_blob in (FDT_12, FDT_16):
+            app = self.app(action='inspect', apply=False, table=stock_table())
+            app.channel.files['/sys/firmware/fdt'] = fdt_blob
+            self.run_app(app)
+            self.assertFalse(self.writes(app))
+        for action, layout in (('inspect', 'macos'), ('install', 'macos'), ('install', 'linux-macos'), ('update', 'linux-macos')):
             with self.subTest(action=action, layout=layout):
-                app = self.app(action=action, apply=True, layout=layout, table=stock_table() if layout == 'macos' else None)
+                app = self.app(action=action, apply=(action != 'inspect'), layout=layout,
+                               table=stock_table() if layout == 'macos' else None)
                 app.args.work = app.work = self.root / f'memory-{action}-{layout}'
-                app.channel.files['/sys/firmware/fdt'] = FDT_16
-                with self.assertRaisesRegex(ValueError, 'different memory map'):
+                app.channel.files['/sys/firmware/fdt'] = b'not-a-valid-dtb'
+                with self.assertRaisesRegex(ValueError, 'cannot build a memory map'):
                     self.run_app(app)
                 self.assertFalse(self.writes(app))
                 self.assertFalse(app.work.exists())
                 self.assertEqual(app.channel.commands[-1], 'DOWNLOAD /sys/firmware/fdt')
-        del self.manifest['memory_sha256']
-        (self.bundle / 'install.json').write_text(json.dumps(self.manifest))
-        with self.assertRaisesRegex(ValueError, 'does not record the memory map'):
-            self.run_app(self.app(apply=True, bundle=self.bundle))
-        saved = self.root / 'piano-memory.json'
-        main.save_json(saved, memory_record(FDT_16, self.root))
-        self.assertEqual(main.memory_identity(json.loads(saved.read_text())),
-                         main.memory_identity(memory_record(FDT_16, self.root)))
-        self.assertNotEqual(main.memory_identity(memory_record(FDT_16, self.root)),
-                            main.memory_identity(memory_record(FDT_12, self.root)))
 
     def test_install_with_host_android_backup(self):
         app = self.app(apply=True, layout='linux-macos')
@@ -1417,7 +1412,7 @@ class Acceptance(unittest.TestCase):
                         elif mismatch == 'partition size':
                             app.channel.table = installed_table(layout, android_gib=32)
                         else:
-                            app.channel.files['/sys/firmware/fdt'] = FDT_16
+                            app.channel.files['/sys/firmware/fdt'] = b'not-a-valid-dtb'
                         with self.assertRaisesRegex(ValueError, mismatch.split(' and ')[-1]):
                             self.run_app(app)
                         self.assertFalse(self.writes(app))
@@ -1861,8 +1856,6 @@ class Acceptance(unittest.TestCase):
         uefi_esp.write_bytes(self.uefi_esp_bytes)
         installer_img = pack_dir / 'installer.img'
         installer_img.write_bytes(self.installer_bytes)
-        mem_map = pack_dir / 'piano-memory.json'
-        main.save_json(mem_map, memory_record(FDT_12, pack_dir))
 
         for layout in ('macos', 'android-linux-macos'):
             out_dir = self.root / f'packed-{layout}'
@@ -1888,7 +1881,7 @@ class Acceptance(unittest.TestCase):
                 '--root-code-sha256', 'c' * 64, '--root-inputs-sha256', 'a' * 64,
                 '--payload', str(payload), '--esp-files', str(esp_dir),
                 '--stage0', str(stage0), '--uefi-esp', str(uefi_esp),
-                '--installer-image', str(installer_img), '--memory-map', str(mem_map),
+                '--installer-image', str(installer_img),
             ], check=True, capture_output=True, text=True)
             manifest = json.loads((out_dir / 'install.json').read_text())
             self.assertEqual(manifest['format'], 2)
@@ -1918,7 +1911,7 @@ class Acceptance(unittest.TestCase):
             command = [sys.executable, str(REPO / 'tools/installer-pack'), '--native', '--inputs', str(pack_dir),
                        '--layout', layout, '--version', '0.4.0-test', '--root-code-sha256', 'c' * 64,
                        '--root-inputs-sha256', 'a' * 64, '--esp-files', str(esp_dir), '--stage0', str(stage0),
-                       '--uefi-esp', str(uefi_esp), '--installer-image', str(installer_img), '--memory-map', str(mem_map)]
+                       '--uefi-esp', str(uefi_esp), '--installer-image', str(installer_img)]
             other = out_dir / 'other.img'
             with other.open('wb') as stream:
                 stream.truncate(disk.stat().st_size + 1024 ** 2)

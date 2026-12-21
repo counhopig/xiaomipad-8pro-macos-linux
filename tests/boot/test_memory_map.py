@@ -12,6 +12,7 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[2]
 MEMORY = runpy.run_path(str(REPO / 'tools/piano-memory.py'))
+ORACLE = runpy.run_path(str(REPO / 'tests/boot/memory_oracle.py'))
 ABL = REPO / 'tests/linux_uefi/fixtures/abl.dts'
 ROW = re.compile(r'\s*\{"([^"]+)",\s*(0x[0-9a-fA-F]+)\w*,\s*(0x[0-9a-fA-F]+)\w*,\s*(.+?)\},?\s*$')
 # The firmware's own exception vectors and runtime data stay out of the OS's RAM.
@@ -52,7 +53,7 @@ class MemoryMapTest(unittest.TestCase):
             cls.blob = tree.read_bytes()
             cls.live = MEMORY['extract'](tree)
         cls.layout = MEMORY['physical_layout'](*(cls.live[key] for key in ('banks', 'granted', 'reserved')))
-        cls.staged = rows(MEMORY['fd_map'](cls.layout, board_table())[0])
+        cls.staged = rows(ORACLE['fd_map'](cls.layout, board_table())[0])
         board = tomllib.loads((REPO / 'boards/piano/board.toml').read_text())
         cls.carve_outs = sorted((base, base + size, name) for name, base, size in board['sensors']['reserved'])
         cls.processors = [(board['adsp']['image_base'], board['adsp']['image_base'] + board['adsp']['image_size']),
@@ -86,13 +87,11 @@ class MemoryMapTest(unittest.TestCase):
     def test_reservations_from_abl_and_board(self):
         # ABL starts one grant mid-page. The first 2 KiB cannot be used.
         # The next two reservations come from /memreserve/ and /reserved-memory.
-        # Only the board DTS supplies the ramoops range at the top of RAM.
         self.assertEqual(self.live['reserved'], [[0x81cf4800, 0x81cf5000],
                                                 [0x81cf6000, 0x81cf7000],
-                                                [0xa3500000, 0xa3900000],
-                                                [0xbffe00000, 0xbfff00000]])
+                                                [0xa3500000, 0xa3900000]])
         bare = MEMORY['physical_layout'](self.live['banks'], self.live['granted'], [])
-        self.assertEqual(bare['reserved'], [[0x81cf4800, 0x81cf5000], [0xbffe00000, 0xbfff00000]])
+        self.assertEqual(bare['reserved'], [[0x81cf4800, 0x81cf5000]])
         self.assertEqual(self.live['banks'], [[0x80000000, 0x100000000],
                                              [0x880000000, 0xa00000000],
                                              [0xa00000000, 0xc00000000]])

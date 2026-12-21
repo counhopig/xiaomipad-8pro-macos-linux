@@ -33,6 +33,23 @@ def abl_dtb(path, work, splash_region):
     hook = runpy.run_path(str(ROOT / "tools/boot-hook.py"))
     return hook["ensure_splash_dtb"](path.read_bytes(), gop["framebuffer-base"], gop["framebuffer-size"])
 
+
+def board_dts(dts_path=None):
+    """The board DTS with a placeholder memory node: DarwinLoader sets the RAM properties of /chosen from ABL's live
+    device tree at boot."""
+    if dts_path is None:
+        files = sorted(BOARD.glob("*.dts"))
+        if len(files) != 1:
+            raise ValueError(f"{BOARD}: expected one .dts file")
+        dts_path = files[0]
+    template = Path(dts_path).read_text()
+    marker = "/* XNU_RAM_REG */"
+    node = re.search(r'\bmemory@([\da-fA-F]+)\s*\{[^}]*?' + re.escape(marker), template)
+    if node is None or template.count(marker) != 1:
+        raise ValueError("Expected one XNU_RAM_REG marker in the board memory node")
+    return template.replace('memory@' + node[1], 'memory@80000000').replace(
+        marker, 'reg = <0x0 0x80000000 0x0 0x80000000>;')
+
 def stage_adt_sources(work):
     """Patch temporary copies of the imported generator modules (boot/adt/unixnu)."""
     target = work / "UniXNU"
@@ -167,7 +184,6 @@ def main():
     parser.add_argument("--trust-cache", type=Path)
     parser.add_argument("--root-image", type=Path)
     parser.add_argument("--trust-inventory", type=Path)
-    parser.add_argument("--memory-map", type=Path, required=True)
     parser.add_argument("--unique-chip-id", default=PLACEHOLDER_ECID, metavar="HEX",
                         help="ECID in the device tree (default: a placeholder the loader replaces from the ESP)")
     args = parser.parse_args()
@@ -179,14 +195,11 @@ def main():
     config_path = (args.board_config or BOARD / "board.toml").resolve()
     BOARD = config_path.parent
     os.environ["BOARD"] = BOARD.name
-    board_dts = sorted(BOARD.glob("*.dts"))
-    if len(board_dts) != 1:
+    dts_files = sorted(BOARD.glob("*.dts"))
+    if len(dts_files) != 1:
         parser.error(f"{BOARD}: expected one .dts file")
     board = tomllib.loads(config_path.read_text())
-    board_memory = runpy.run_path(str(ROOT / "tools/fw-prepare-diagnostic.py"))["board_memory"]
-    memory = runpy.run_path(str(ROOT / "tools/piano-memory.py"))
-    layout = memory['load'](args.memory_map, board_dts[0])
-    _, _, dts = board_memory(board, layout, board_dts[0])
+    dts = board_dts(dts_files[0])
     config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD.name]
     BASE_ARGS = f"-v pstore-console={config['ramoops_base'] + config['console_offset']:#x} pstore-console-size={config['console_size']:#x}"
     if args.root_volume_uuid is None:
@@ -234,7 +247,6 @@ def main():
                         "--unique-chip-id", args.unique_chip_id, "--no-bt-address",
                         *(["--data"] if args.data_seed else []), *(["--trust"] if args.trust_cache else [])],
                        check=True, env=dict(os.environ, UNIXNU_RESEARCH=str(work), PYTHONDONTWRITEBYTECODE="1"))
-        tree.write_bytes(memory['update_adt'](tree.read_bytes(), layout))
         fields = [path.read_bytes() if path else b"" for path in (args.kc, tree, args.data_seed, args.trust_cache)]
         if args.project_image:
             # The loader hands the seed field to the block driver whole; the driver finds the second packed disk behind the first.

@@ -48,25 +48,11 @@ def render_boot_board_header(board_cfg):
         f"#define {name:<30} {value:#x}{suffix}\n" for name, value, suffix in values)
 
 
-def check_mailbox_mapping(memory_map_c, base):
-    """Stage 0 writes the mailbox with the MMU off; the firmware must map it uncached to see those writes."""
-    if not base:
-        return
-    for line in memory_map_c.splitlines():
-        m = re.match(r'\s*\{"([^"]+)",\s*(0x[0-9a-fA-F]+)\w*,\s*(0x[0-9a-fA-F]+)\w*,.*,\s*(\w+)\},?\s*$', line)
-        if m and int(m[2], 16) <= base and base + 4096 <= int(m[2], 16) + int(m[3], 16):
-            if "UNCACHED" not in m[4]:
-                raise ValueError(f"Mailbox {base:#x} lies in {m[1]}, mapped {m[4]}; it must be uncached")
-            return
-    raise ValueError(f"Mailbox {base:#x} is not in the firmware memory map")
-
-
 def main():
     repo = Path(__file__).resolve().parents[1]
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path)
     parser.add_argument("--board-config", type=Path, default=repo / "boards" / os.environ.get("BOARD", "piano") / "board.toml")
-    parser.add_argument("--memory-map", type=Path, required=True)
     parser.add_argument("--esp-name", required=True, help="GPT name of the ESP that holds UniXNU.efi")
     args = parser.parse_args()
     if not re.fullmatch("[A-Za-z0-9_-]{1,35}", args.esp_name):
@@ -79,10 +65,6 @@ def main():
     if len(dts) != 1:
         raise ValueError(f"{board_dir}: expected one .dts file")
     board_cfg = tomllib.loads(args.board_config.read_text())
-    board_memory = runpy.run_path(str(repo / "tools/fw-prepare-diagnostic.py"))["board_memory"]
-    mem = runpy.run_path(str(repo / "tools/piano-memory.py"))
-    layout = mem["load"](args.memory_map, dts[0])
-    board_memory(board_cfg, layout, dts[0])
 
     def replace_exact(text, old, new, label):
         if text.count(old) != 1:
@@ -122,12 +104,16 @@ def main():
         "(((U32 (Data + Header + 8) ^ U32 (Data + 8)) & 0x00ffffff) != 0)",
         "DarwinBoot header",
     )
-    readers = replace_exact(readers, "!DarwinWindowSizeValid (*WindowSize)", "*WindowSize != MAIN_SPAN", "DarwinBoot window")
+    readers = replace_exact(readers, "!DarwinWindowSizeValid (*WindowSize)", "*WindowSize != mExpectedWindowSize", "DarwinBoot window")
     (driver / "DarwinReaders.inc").write_text("// SPDX-License-Identifier: BSD-2-Clause-Patent\n" + readers)
 
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
-                 "DarwinBundle.h"):
+                 "DarwinBundle.h", "PianoMemoryFdt.h", "PianoMemoryFdt.c"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
+    memory_rules = runpy.run_path(str(repo / "tools/piano-memory.py"))
+    reservations = memory_rules["render_board_reserved_header"](board_cfg, dts[0])
+    for directory in (board / "Library/MemoryMapLib", driver):
+        (directory / "PianoBoardReserved.h").write_text(reservations)
     shutil.copyfile(repo / "firmware/diagnostic/Checkpoint.h", driver / "Checkpoint.h")
 
     bm_src = repo / "firmware/boot-manager"
@@ -235,22 +221,6 @@ def main():
         f"{board_name}.fdf APRIORI",
     )
     fdf.write_text(replace_exact(s, "  INF " + old, "\n".join("  INF " + m for m in [*mods, app]), f"{board_name}.fdf INF"))
-
-    memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-    mapped, eligible = mem["fd_map"](layout, memory.read_text(), dts[0])
-    memory.write_text(mapped)
-    check_mailbox_mapping(mapped, board_cfg.get("boot", {}).get("stage0", {}).get("mailbox_base", 0))
-    (driver / "PianoMemory.h").write_text(mem["c_header"](layout, eligible))
-
-    sec = firmware / "Silicon/Qualcomm/PakalaPkg/Library/PlatformSecLib/PlatformSec.c"
-    sec.write_text(
-        replace_exact(
-            sec.read_text(),
-            "  if (!MapDiagnosticMailbox",
-            '  checkpoint(box, "SEC enter\\n");\n  if (!MapDiagnosticMailbox',
-            "PlatformSec.c",
-        )
-    )
 
 
 if __name__ == "__main__":

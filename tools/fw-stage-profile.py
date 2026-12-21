@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import sys
 
+REPO = Path(__file__).resolve().parents[1]
 root, diag, secpart = map(Path, sys.argv[1:])
 BOARD = os.environ.get("BOARD") or "piano"
 if BOARD == "piano":
@@ -54,34 +55,55 @@ fdf.write_text(text.split("  !include Include/APRIORI.inc")[0] + f"""  APRIORI D
 
 [FV.FVMAIN_COMPACT]""" + text.split("[FV.FVMAIN_COMPACT]")[1])
 memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
-# The driver's HobLib reads the same physical handoff after SEC enables the MMU.
+mem_dir = memory.parent
+# SEC builds the dynamic memory map from ABL's live FDT before MMU setup; DXE consumers read the base table.
+edit(memory, "gMemoryDescriptor[] = {", "mBaseMemoryDescriptor[] = {")
 if BOARD == "piano":
     text = memory.read_text()
-    replaced, count = re.subn(r'\n};\n\nVOID\nGetMemoryMap', ',\n  {0}\n};\n#include "DiagnosticMemory.c.inc"\n\nVOID\nGetMemoryMap', text, count=1)
+    replaced, count = re.subn(r'\n};\n\nVOID\nGetMemoryMap', '\n};\n#include "DiagnosticMemory.c.inc"\n\nVOID\nGetMemoryMap', text, count=1)
     if count != 1:
         raise ValueError(f"Unexpected source in {memory}")
     memory.write_text(replaced)
 else:
-    edit(memory, "NS_DEVICE}\n};", 'NS_DEVICE},\n  {0}\n};\n#include "DiagnosticMemory.c.inc"')
-edit(memory, '*MemoryDescriptorCount = ARRAY_SIZE (gMemoryDescriptor);', '*MemoryDescriptorCount = mRegionCount;')
-shutil.copyfile(diag.parent / BOARD / "DiagnosticMemory.c.inc", memory.with_name("DiagnosticMemory.c.inc"))
+    edit(memory, "NS_DEVICE}\n};", 'NS_DEVICE}\n};\n#include "DiagnosticMemory.c.inc"')
+edit(
+    memory,
+    "  *MemoryDescriptor      = gMemoryDescriptor;\n  *MemoryDescriptorCount = ARRAY_SIZE (gMemoryDescriptor);",
+    "  *MemoryDescriptor      = mRegionCount ? gMemoryDescriptor : (EFI_MEMORY_REGION_DESCRIPTOR *)mBaseMemoryDescriptor;\n"
+    "  *MemoryDescriptorCount = mRegionCount ? mRegionCount : (UINT8)ARRAY_SIZE (mBaseMemoryDescriptor);",
+)
+edit(mem_dir / "MemoryMapLib.inf", "  MemoryMapLib.c", "  MemoryMapLib.c\n  PianoMemoryFdt.c")
+shutil.copyfile(diag.parent / BOARD / "DiagnosticMemory.c.inc", mem_dir / "DiagnosticMemory.c.inc")
+for name in ("PianoMemoryFdt.h", "PianoMemoryFdt.c"):
+    shutil.copyfile(REPO / "boot/darwin" / name, mem_dir / name)
+
 sec = qcom / "PakalaPkg/Library/PlatformSecLib/PlatformSec.c"
 inf = sec.with_name("PlatformSecLib.inf")
 edit(inf, "  ArmSmmuDetachLib", "  MemoryMapLib")
 trim(sec, "#include <Library/ArmSmmuDetachLib.h>", """#include "Checkpoint.h"
+#include "Handoff.h"
 extern UINT64 gSecEntryArg0;
-BOOLEAN MapDiagnosticMailbox(UINT64 Base, UINT32 Bytes);
+BOOLEAN BuildDynamicMemoryMap(CONST VOID *Fdt, UINT64 Base, UINT32 Bytes);
 
 VOID
 PlatformInitialize (VOID)
 {
   // Preserve the scanout and stream configuration installed by the bootloader.
-  struct mailbox *box = (struct mailbox *)(UINTN)gSecEntryArg0;
-  if (!MapDiagnosticMailbox(box->base, box->size))
+  struct handoff *handoff = (struct handoff *)(UINTN)gSecEntryArg0;
+  struct mailbox *box = &handoff->console;
+  checkpoint(box, "SEC enter\\n");
+  if (!HANDOFF_HAS(handoff, fdt) || handoff->fdt == NULL) {
+    checkpoint(box, "SEC FDT missing\\n");
     system_reset();
+  }
+  if (!BuildDynamicMemoryMap(handoff->fdt, box->base, box->size)) {
+    checkpoint(box, "SEC dynamic memory map failed\\n");
+    system_reset();
+  }
 }
 """)
 shutil.copyfile(diag / "Checkpoint.h", sec.with_name("Checkpoint.h"))
+shutil.copyfile(REPO / "boot/darwin/Handoff.h", sec.with_name("Handoff.h"))
 target = root / f"Binaries/{BIN}/RawFiles/SecParti.cfg"
 target.parent.mkdir(parents=True, exist_ok=True)
 shutil.copyfile(secpart, target)

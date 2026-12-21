@@ -1182,8 +1182,31 @@ run = "python3 tests/boot/test_boot_switch.py"
 
 [[test]]
 name = "memory-map"
-paths = ["tests/boot/test_memory_map.py", "firmware/piano/uefi-piano.patch", "tools/piano-memory.py", "boards/piano/board.toml", "boards/piano/piano.dts", "tests/linux_uefi/fixtures/abl.dts"]
+paths = ["tests/boot/test_memory_map.py", "tests/boot/memory_oracle.py", "firmware/piano/uefi-piano.patch", "tools/piano-memory.py", "boards/piano/board.toml", "boards/piano/piano.dts", "tests/linux_uefi/fixtures/abl.dts"]
 run = "python3 tests/boot/test_memory_map.py"
+
+[[test]]
+name = "dynamic-memory-map"
+paths = [
+  "boot/darwin/PianoMemoryFdt.h",
+  "boot/darwin/PianoMemoryFdt.c",
+  "boot/darwin/DarwinBundle.h",
+  "boot/darwin/DarwinBundle.c",
+  "boot/darwin/DarwinLoader.c",
+  "boot/darwin/MemoryHandoff.inc",
+  "firmware/piano/DiagnosticMemory.c.inc",
+  "firmware/piano/uefi-piano.patch",
+  "tools/piano-memory.py",
+  "tools/fw-stage-profile.py",
+  "tools/boot-stage-darwin.py",
+  "boards/piano/board.toml",
+  "boards/piano/piano.dts",
+  "tests/boot/memory_oracle.py",
+  "tests/boot/test_dynamic_memory.c",
+  "tests/boot/test_dynamic_memory.py",
+  "tests/linux_uefi/fixtures/abl.dts",
+]
+run = "python3 tests/boot/test_dynamic_memory.py"
 
 [[test]]
 name = "linux-fdt-transplant"

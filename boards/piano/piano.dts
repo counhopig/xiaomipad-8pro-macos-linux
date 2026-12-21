@@ -10,18 +10,11 @@
     model = "Xiaomi Pad 8 Pro";
     compatible = "xiaomi,piano", "qcom,sm8750";
 
-    // XNU takes one contiguous DRAM range. DDR region 1 (0x880000000 + 6 GiB) and region 2 (0xa00000000 + 8 GiB) meet at
-    // 0xa00000000; above 0x8c0000000 there is no hole and no reserved-memory node up to 0xc00000000: 13 GiB, the size the
-    // k27 VM kernel already runs with (0051/0052). The lower 0x880000000 window has firmware holes at 0x8af6fd000,
-    // 0x8b5500000 and 0x8b7500000 (docs/hyp-evidence/memory-map-running-dt.txt).
-    // The run top 0xbffe00000 + 1 MiB is the panic region: make-piano-adt.py puts it in /pram and configs/k27-adt.toml's
-    // darwinboot-memory-size (13 GiB less 4 MiB) ends XNU's window below it at every kernel collection block offset.
-    // This base tree reserves it as ramoops below so the firmware memory map keeps it out of XNU_RAM; no DSP reaches
-    // above 4 GiB (PianoDspMemory.h's 32-bit DSP addresses), and the region0 pool runs
-    // (firmware/patches/darwinboot/region0-allow.json) are all below 4 GiB. DarwinBoot stages every
-    // payload inside the window (DarwinBoot.c Boot), so nothing firmware-side references the run tail either.
+    // XNU takes the DDR banks and grants from ABL's live device tree at boot: SEC builds the UEFI memory map and
+    // DarwinLoader populates /chosen/dram-* and /chosen/darwinboot-memory-* dynamically for 8/12/16 GiB SKUs.
     memory@0 {
         device_type = "memory";
+        // Placeholder: DarwinLoader takes the RAM from ABL's live device tree at boot.
         /* XNU_RAM_REG */
     };
 
@@ -36,10 +29,19 @@
             reg = <0x0 0xfc800000 0x0 0x2b00000>;
             no-map;
         };
-        // The panic region pram at the top of the 13 GiB run: the firmware console and panic record.
-        ramoops@bffe00000 {
-            compatible = "ramoops";
-            reg = <0xb 0xffe00000 0x0 0x100000>;
+        // Stock no-map carve-outs inside PIL_Reserved (0x9b000000..0x9ee00000) and the CVP region
+        // (0x9cb00000..0x9d200000) that holds Stage 0's mailbox (0x9cb00000), piano-panic-record
+        // (0x9cb20100), and the pstore console (0x9cba0000..0x9cda0000). Valid on 8/12/16 GB SKUs.
+        lost_reg_mem: reserved@9b09c000 {
+            reg = <0x0 0x9b09c000 0x0 0x4000>;
+            no-map;
+        };
+        cvp_mem: cvp@9cb00000 {
+            reg = <0x0 0x9cb00000 0x0 0x700000>;
+            no-map;
+        };
+        lost_reg_mem2: reserved@9eb80000 {
+            reg = <0x0 0x9eb80000 0x0 0x80000>;
             no-map;
         };
         // Gunyah's own carve-out at EL2 (18 MiB). Outside the XNU window; listed so no tool ever hands it out.

@@ -680,7 +680,6 @@ reserved = [
     ["vm-shared", 0xfc000000, 0x400000],
     ["splash-region", 0xfc800000, 0x2b00000],
     ["llcc-lpi", 0xff800000, 0x800000],
-    ["ramoops", 0xbffe00000, 0x100000],
 ]
 
 [adt.chosen.piano-torch.u64]
