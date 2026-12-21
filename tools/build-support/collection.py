@@ -416,10 +416,13 @@ def main():
     copyrights = load_copyrights(specs, Path('/project/drivers'))
     kernel = WORK / 'out/k27/kernel.macho'
     base = INPUTS / 'desktop_collection.bin'
+    xhci_abi = Path('/project/drivers/soc/usb/host/tooling/k27/xhci-abi.py')
     with tempfile.TemporaryDirectory(dir='/build') as temp:
         staging = Path(temp)
+        routed = staging / 'desktop_collection.ir0.bin'
+        subprocess.run(['python3', xhci_abi, 'route-ir0', base, routed], check=True)
         normalized = staging / 'desktop_collection.normalized.bin'
-        subprocess.run(['python3', support / 'normalize-bluetooth-codeless.py', base, normalized], check=True)
+        subprocess.run(['python3', support / 'normalize-bluetooth-codeless.py', routed, normalized], check=True)
         # The USB profile gates these two IOResources personalities itself.
         bluetooth = None
         if 'Sm8750Bluetooth' in MODULES:

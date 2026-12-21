@@ -720,6 +720,7 @@ def collection_link_version(persistent, kernel_macho_sha, versions):
         REPO / 'tools/build-support/collection.py',
         REPO / 'tools/build-support/normalize-bluetooth-codeless.py',
         REPO / 'tools/build-support/compact-kc-linkedit.py',
+        REPO / 'drivers/soc/usb/host/tooling/k27/xhci-abi.py',
         *sorted((REPO / 'tools/build-support/kc').glob('*.py')),
         REPO / 'kernel/config/desktop-kc-keep.txt',
         REPO / 'VERSION',
