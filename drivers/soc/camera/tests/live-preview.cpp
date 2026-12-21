@@ -88,7 +88,6 @@ static void streams()
     auto peer = std::make_unique<LivePeer>(true);
     CHECK(live.start(*peer,rear ? rearArgs : frontArgs,pixel,noWait));
     Feed ops(rig.b,live,*peer);
-    ops.reserveDma();
     ops.liveLimit = 2;
     StreamOptions o = pixOptions();
     o.pix = pixel;
@@ -362,7 +361,6 @@ static void quarantined()
     auto peer = std::make_unique<LivePeer>(true);
     CHECK(live.start(*peer,frontArgs,false,noWait));
     Feed ops(rig.b,live,*peer);
-    ops.reserveDma();
     ops.liveLimit = 2;
     bool injected = false;
     if (!smmu) rig.b.extraLines = 1;
@@ -385,7 +383,7 @@ static void quarantined()
     Stream<Feed> stream(ops,session,opt);
     const auto r = stream.run(Sensor::front,rig.loader,rig.pmic,rig.so,survey);
     CHECK(injected == smmu && r.failure == (smmu ? StreamFailure::smmu : StreamFailure::guard));
-    CHECK(!ops.leases && !r.cleanOff && !r.bufferFreed && ops.dmaReserve.busy() && rig.b.violations.empty());
+    CHECK(!ops.leases && !r.cleanOff && !r.bufferFreed && rig.b.frees == 0 && rig.b.liveAllocatedBytes > 0 && rig.b.violations.empty());
     CHECK(live.finish(*peer,r) && live.unsafe());
     PianoCameraLiveStatus status{};
     CHECK(live.info(*peer,status) && status.state == kPianoCameraFailed && !status.produced);
