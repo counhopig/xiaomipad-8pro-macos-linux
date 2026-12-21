@@ -145,14 +145,18 @@ XNU kernel patch inputs (derived from Apple XNU, APSL-2.0)
 
 Native build inputs
   tools/build fetches macOS-DroidVM 854aac22da246ae8ddacf253e19ad9b04c37d2dd
-  and invokes its Linux XNU build tools, platform patches and fileset linker
-  in the external build directory. That revision has no top-level licence
-  file; its files are used in the external build directory and are not
-  redistributed. tools/build-support/Dockerfile, the compiler container
-  recipe (GPL-2.0-only, yzddMr6), is third_party/macos/kit/Dockerfile of
-  yzddMr6/GunyahVM a90a5b4c23aebd424a610b21885f22680b2b2695, unchanged.
-  The upstream trees and the container images built from them are external
-  inputs.
+  and invokes its Linux XNU build recipes and platform patches in the
+  external build directory. That revision has no top-level licence file; its
+  files are used in the external build directory and are not redistributed.
+  tools/build-support/Dockerfile (adapted from third_party/macos/kit/Dockerfile
+  of yzddMr6/GunyahVM a90a5b4c23aebd424a610b21885f22680b2b2695, GPL-2.0-only)
+  builds the self-contained Linux container image with LLVM 21, GCC 13,
+  liblzfse1, dtc, python3-cryptography, apple-libtapi 1600.0.11.8 (Apache-2.0
+  with LLVM exception), apple-libdispatch (Apache-2.0), cctools-port
+  1035.1.102-ld64-957.1 (APSL-2.0), markmentovai/bootstrap_cmds mig (APSL-2.0),
+  apple-codesign rcodesign 0.29.0 (MPL-2.0) and openstep_parser 2.0.3
+  (MIT/BSD-2-Clause). The upstream trees and the container image built from
+  them are external inputs.
 
   boot/darwin/DarwinBoot holds Entry.S, BootArgs.h, WindowSize.h and
   DarwinBoot.c of DarwinBootPkg/Driver at UniXNU/DarwinBoot
@@ -164,10 +168,7 @@ Native build inputs
   none24smu/UniXNU 42adb3b4a15b494cad71908c6a91b6347afebf37, unchanged
   (BSD-2-Clause-Patent, the repository licence; Copyright (c) 2026, UniXNU
   contributors). It extracts the headers XNU needs from the Kernel Debug
-  Kit. The builder's Linux toolchain setup installs
-  tools/build-support/openstep_parser-2.0.3-py3-none-any.whl, the PyPI
-  release of openstep_parser 2.0.3 by Ignacio Calderon, unchanged; its
-  metadata declares MIT and the LICENSE it carries is BSD-2-Clause.
+  Kit.
 
   UniXNU-xiaomipad8pro (Leo Zhang), 2438556c77c90c22c7b76e57eb8b40c44b35f1af:
   drivers/soc/usb holds package/PianoDwc3, package/PianoUsbHost/SmmuIdentity.h,
@@ -257,11 +258,8 @@ Native build inputs
   Patch 0060 backports Mesa e9532f4a (Danylo Piliaiev; MIT), the A830
   degenerate-primitive quirk.
 
-  Graphics linking uses the Apple Command Line Tools package locally with
-  Darling e947f0d5a3c6bba27e3631d9bf0da2a9840e6894 (recorded in the
-  builder's compat/xnu-linux/linux/appleclang-sources.json), using the
-  pinned builder's runtime recipe; the Darling release archive is pinned in
-  pins/kernel-build.lock.toml and its packages keep their copyright files.
+  Graphics and userland arm64e linking runs natively on Linux inside the
+  container using cctools-port ld64-957.1 and apple-libtapi 1600.0.11.8.
   Bundle sealing uses the apple-platform-rs/apple-codesign 0.29.0 release
   binary (2312b1e5bd77322c019613e0ca624e222c6c6e08, MPL-2.0; its COPYING
   lists the licences of the bundled crates).

@@ -65,12 +65,8 @@ def version():
     layout = runpy.run_path(str(PROJECT / 'tools/installer/layout.py'))
     meta = {
         'board': os.environ.get('BOARD', 'piano'),
-        'builder': pin['builder'],
         'container': pin['container'],
         'mac_sdk': pin['mac_sdk'],
-        'signer': pin['signer'],
-        'cltools': pin['cltools'],
-        'darling': pin['darling'],
         'boot_switch': {
             'sdam_offset': board['boot']['stage0']['sdam_offset'],
             'sdam_stage_offset': board['boot']['stage0']['sdam_stage_offset'],
@@ -81,12 +77,11 @@ def version():
         },
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
         PROJECT / 'VERSION',
         PROJECT / 'tools/project_identity.py',
         PROJECT / 'tools/build-support/utilities.py',
-        PROJECT / 'tools/build-support/darwin-ld',
-        PROJECT / 'tools/build-support/darling.py',
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
@@ -95,12 +90,9 @@ def version():
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/PianoCameraABI.h',
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/CameraIsp.h',
         # The video service's Info.plist is the video driver's decoder list, built from its sources.
-        *sorted(p for p in (PROJECT / 'drivers/soc/video').rglob('*')
-                if p.is_file() and 'tests' not in p.relative_to(PROJECT).parts),
+        *(p for p in pc['sources'](PROJECT / 'drivers/soc/video')
+          if 'tests' not in p.relative_to(PROJECT).parts),
     ]
-    if sys.platform == 'darwin':
-        paths.append(PROJECT / 'tools/build-support/darling_macos.py')
-    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()
 
@@ -111,8 +103,8 @@ def _container_compile():
     (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
     sdk = os.environ['MACOS_SDK']
     cc = '/usr/lib/ccache/clang'
-    ld = str(PROJECT / 'tools/build-support/darwin-ld')
-    signer = '/build/graphics-tools/rcodesign'
+    ld = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
+    signer = '/usr/local/bin/rcodesign'
     for name, identifier, folder, src_file, frameworks in [
         ('gop-shot', 'org.piano.gop-shot', 'gop-shot', 'gop-shot.c', ('CoreFoundation', 'CoreGraphics', 'ImageIO')),
         ('piano-torch', 'org.unixnu.piano-torch', 'torch', 'main.c', ('CoreFoundation', 'IOKit')),
@@ -177,7 +169,6 @@ def artifacts(output, inputs, build):
             return root
         pc['evict'](cache_root, 'utilities', key)
     shutil.rmtree(root, ignore_errors=True)
-    build['ensure_rcodesign'](output, inputs)
     build['graphics_compile'](output, inputs, 'utilities.py', build['container_image'](inputs, output))
     tar_tmp = work / 'install.tar.tmp'
     with tarfile.open(tar_tmp, 'w') as tar:

@@ -8,14 +8,35 @@ The pin is the UniXNU macOS 27.3 profile's [kernel.prelink] kernelcache_sha256 (
 scripts/unixnu/ipsw.py kernelcache(): the IM4P's payload, macOS compression_tool (LZFSE), the arm64 slice of a fat file.
 """
 import argparse
+import ctypes
+import ctypes.util
 import hashlib
 import struct
-import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 PIN = 'd1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9'
+
+
+def decode_lzfse(payload):
+    name = ctypes.util.find_library('lzfse') or 'liblzfse.so.1'
+    lib = ctypes.CDLL(name)
+    lib.lzfse_decode_scratch_size.restype = ctypes.c_size_t
+    lib.lzfse_decode_buffer.argtypes = [
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_char_p, ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.lzfse_decode_buffer.restype = ctypes.c_size_t
+    scratch = ctypes.create_string_buffer(lib.lzfse_decode_scratch_size())
+    cap = max(len(payload) * 4, 64 << 20)
+    while cap <= 512 << 20:
+        out = ctypes.create_string_buffer(cap)
+        n = lib.lzfse_decode_buffer(out, cap, payload, len(payload), scratch)
+        if 0 < n < cap:
+            return out.raw[:n]
+        cap *= 2
+    sys.exit('LZFSE kernelcache decode failed or exceeded 512 MiB')
 
 
 def der(data, at):
@@ -48,12 +69,7 @@ def main():
     p.add_argument('output', type=Path)
     p.add_argument('--sha256', default=PIN)
     a = p.parse_args()
-    payload = im4p_payload(a.input.read_bytes())
-    with tempfile.TemporaryDirectory() as tmp:
-        packed, raw = Path(tmp) / 'kc.lzfse', Path(tmp) / 'kc.raw'
-        packed.write_bytes(payload)
-        subprocess.run(['/usr/bin/compression_tool', '-decode', '-a', 'lzfse', '-i', packed, '-o', raw], check=True)
-        data = raw.read_bytes()
+    data = decode_lzfse(im4p_payload(a.input.read_bytes()))
     if data[:4] == b'\xca\xfe\xba\xbe':
         count = struct.unpack('>I', data[4:8])[0]
         slices = [struct.unpack('>5I', data[8 + 20 * i:28 + 20 * i]) for i in range(count)]

@@ -241,10 +241,7 @@ def main():
     recipe = tomllib.loads(args.recipe.read_text()) if args.recipe else {}
     if args.recipe:
         recipe['base'] = args.recipe.parent
-    macos = sys.platform == 'darwin'
-    if macos and args.volume == 'Disk':
-        raise SystemExit('macOS hosts do not support the single-container system disk yet; build the desktop on Linux')
-    tools = None if macos else Tools(work, args.release, args.kernel)
+    tools = Tools(work, args.release, args.kernel)
     with tempfile.TemporaryDirectory(dir=work) as tmpdir:
         tmp = Path(tmpdir)
         if args.volume == 'Disk':
@@ -258,15 +255,8 @@ def main():
             return
         disk = tmp / 'project.img'
         empty(disk, (args.size_mib or project_size_mib(recipe)) << 20)
-        if macos:
-            import apfs_macos
-            apfs_macos.format_volume(disk, 'Project', UUID['Project'])
-            archive = tmp / 'overlay.tar'
-            overlay(archive, 'Project', recipe, {}, {})
-            apfs_macos.stage_project(disk, archive, MOUNTS, work / 'Project.log')
-        else:
-            run([tools.mkapfs(), '-L', 'Project', '-u', UUID['Project'], disk])
-            project(tools, disk, tmp, recipe)
+        run([tools.mkapfs(), '-L', 'Project', '-u', UUID['Project'], disk])
+        project(tools, disk, tmp, recipe)
         packed = tmp / 'scratch-project.img'
         print(pack(disk, packed))
         packed.chmod(0o600)

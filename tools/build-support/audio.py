@@ -14,8 +14,8 @@ from pathlib import Path
 PROJECT = Path(__file__).resolve().parents[2]
 AUDIO = PROJECT / 'drivers/soc/audio'
 ADSP = PROJECT / 'drivers/soc/adsp'
-KERNEL_BUILD_KEYS = ('builder', 'container', 'cltools', 'kdk', 'sdk', 'mac_sdk',
-                     'display_reference', 'desktop_collection', 'mac17j_segments')
+KERNEL_BUILD_KEYS = ('builder', 'container', 'kdk', 'sdk', 'mac_sdk',
+                     'desktop_collection', 'mac17j_segments')
 DRIVER_GROUP_FUNCTIONS = {
     'display-abi': ('display_abi',),
     'gpu': ('graphics', 'compile_graphics'),
@@ -47,16 +47,18 @@ def drivers_py_digest(group=None, drivers_path=None):
     raw = drivers_path.read_text(encoding='utf-8')
     if group is None:
         return hashlib.sha256(raw.encode('utf-8')).digest()
+    # Source text, not ast.unparse: unparse output differs between Python releases, and the key must not.
     tree = ast.parse(raw)
     fn_sources = {}
     common_nodes = []
     for node in tree.body:
+        text = ast.get_source_segment(raw, node)
         if isinstance(node, ast.FunctionDef) and node.name in ALL_SCOPED_FUNCTIONS:
-            fn_sources[node.name] = ast.unparse(node)
-        elif isinstance(node, ast.If) and ast.unparse(node.test) == "__name__ == '__main__'":
+            fn_sources[node.name] = text
+        elif isinstance(node, ast.If) and ast.get_source_segment(raw, node.test) == "__name__ == '__main__'":
             continue
         else:
-            common_nodes.append(ast.unparse(node))
+            common_nodes.append(text)
     state = hashlib.sha256('\n'.join(common_nodes).encode('utf-8') + b'\0')
     for fn in DRIVER_GROUP_FUNCTIONS.get(group, ()):
         state.update(fn.encode('utf-8') + b'\0' + fn_sources.get(fn, '').encode('utf-8') + b'\0')
@@ -91,42 +93,42 @@ def is_kernel_abi_patch(patch_path):
 def hash_kernel_abi_patches(digest, project=None):
     """Hash XNU patches that can affect exported headers or kext ABI, skipping .c-only bsd/ patches."""
     project = project or PROJECT
+    pc = runpy.run_path(str(project / 'tools/build-support/product_cache.py'))
     root = project / 'kernel/patches/xnu-12377.121.6'
     abi_patches = {p.relative_to(root).as_posix(): p
-                   for p in sorted(root.rglob('*.patch')) if is_kernel_abi_patch(p)}
+                   for p in pc['sources'](root, '*.patch') if is_kernel_abi_patch(p)}
     series_abi = [e for line in (root / 'series').read_text(encoding='utf-8').splitlines()
                   if (e := line.strip()) and not e.startswith('#') and e in abi_patches]
     digest.update(b'series-abi\0' + '\n'.join(series_abi).encode('utf-8') + b'\0')
-    pc = runpy.run_path(str(project / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](digest, project, [abi_patches[k] for k in sorted(abi_patches)])
 
 
 def compiler_inputs(group=None):
     # Every native kext compiles against the XNU kernel ABI/recipes, the pinned native glue,
-    # the macOS/iOS SDK headers, the display reference ABI, and shared driver headers.
+    # the macOS/iOS SDK headers, the desktop collection display ABI, and shared driver headers.
     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
     meta = {k: pin[k] for k in KERNEL_BUILD_KEYS}
     digest = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+    sources = pc['sources']
     paths = [
         PROJECT / 'pins/kernel.lock.toml',
         PROJECT / 'tools/build-support/kernel.py',
         PROJECT / 'tools/build-support/kdk-headers.py',
-        PROJECT / 'tools/build-support/openstep_parser-2.0.3-py3-none-any.whl',
         PROJECT / 'tools/xnu-tree',
-        *sorted((PROJECT / 'drivers/common/include').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/irq').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/smmu').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/scm').glob('*.*')),
-        *sorted((PROJECT / 'drivers/common/mdt').glob('*.*')),
-        *sorted((PROJECT / 'drivers/common/fat').glob('*.*')),
-        *sorted((PROJECT / 'drivers/common/rpmh').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/hid').glob('*.h')),
+        *sources(PROJECT / 'drivers/common/include', '*.h', recursive=False),
+        *sources(PROJECT / 'drivers/common/irq', '*.h', recursive=False),
+        *sources(PROJECT / 'drivers/common/smmu', '*.h', recursive=False),
+        *sources(PROJECT / 'drivers/common/scm', '*.*', recursive=False),
+        *sources(PROJECT / 'drivers/common/mdt', '*.*', recursive=False),
+        *sources(PROJECT / 'drivers/common/fat', '*.*', recursive=False),
+        *sources(PROJECT / 'drivers/common/rpmh', '*.h', recursive=False),
+        *sources(PROJECT / 'drivers/common/hid', '*.h', recursive=False),
         PROJECT / 'drivers/common/kext/NativeKextGlue.cpp',
-        *sorted((PROJECT / 'drivers/common/log').glob('*.h')),
-        *sorted((PROJECT / 'drivers/common/privilege').glob('*.h')),
+        *sources(PROJECT / 'drivers/common/log', '*.h', recursive=False),
+        *sources(PROJECT / 'drivers/common/privilege', '*.h', recursive=False),
         PROJECT / 'drivers/common/network/include',
     ]
-    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](digest, PROJECT, paths)
     digest.update(b'drivers.py\0' + drivers_py_digest(group) + b'\0')
     hash_kernel_abi_patches(digest, PROJECT)
@@ -139,16 +141,17 @@ def version(inputs=None):
     product = board['adt']['product']['string']['product-name']
     digest = hashlib.sha256(repr((board['audio'], board['adsp'], product)).encode())
     digest.update(compiler_inputs('audio'))
+    sources = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))['sources']
     files = [Path(__file__), PROJECT/'drivers/soc/audio-input/CaptureHardware.h',
              PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h']
     power = PROJECT/'drivers/soc/power'
     for folder in (AUDIO, ADSP, PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
-        files.extend(sorted(p for p in folder.rglob('*') if p.is_file() and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
+        files.extend(p for p in sources(folder) if p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml'))
     board_audio = PROJECT / 'drivers/board' / board_name / 'audio'
     if board_audio.is_dir():
-        files.extend(sorted(p for p in board_audio.rglob('*')
-                            if p.is_file() and 'tests' not in p.relative_to(board_audio).parts
-                            and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml')))
+        files.extend(p for p in sources(board_audio)
+                     if 'tests' not in p.relative_to(board_audio).parts
+                     and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml'))
     if board_name == 'piano' and inputs is not None:
         preset = Path(inputs) / 'piano-firmware/fs19xx.fsm'
         if preset.is_file():

@@ -29,8 +29,6 @@ def _image_tools_digest(tools):
     }
     state.update(json.dumps(meta, sort_keys=True).encode())
     files = ['image/apfs_vm.py', 'image/packed_ramdisk.py']
-    if sys.platform == 'darwin':
-        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
     files += ['image/' + p for name in ('apfsprogs', 'linux-apfs-rw') for p in tools[name].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (REPO / rel).read_bytes() + b'\0')
@@ -181,8 +179,7 @@ def build(output, inputs, recipe, size, *, digests=None, root_identity=None, cry
             env[pin['archive_env']] = str(archive)
 
     def run_volume(volume, extra_args=()):
-        if sys.platform != 'darwin':
-            env['APFS_GUEST_ROOT'] = str(prepare_guest(work, inputs, tools['guest']))
+        env['APFS_GUEST_ROOT'] = str(prepare_guest(work, inputs, tools['guest']))
         command = [sys.executable, IMAGE / 'build_volumes.py', volume, cache, work]
         if recipe:
             command += ['--recipe', recipe.resolve()]

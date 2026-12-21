@@ -13,6 +13,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
@@ -135,72 +136,115 @@ def native(work):
     print(json.dumps(output, indent=2))
 
 
+def installer_version(session_seconds):
+    """Content key covering every source, pin and board option that builds installer.img."""
+    board_name = os.environ.get('BOARD', 'piano')
+    pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+    inst = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+    board = tomllib.loads((REPO / 'boards' / board_name / 'board.toml').read_text())
+    meta = {
+        'board': board_name,
+        'container': pin['container']['image'],
+        'linux_boot_piano': pin['linux_boot_piano'],
+        'debs': inst['deb'],
+        'installer': board['installer'],
+        'stage0': board['boot']['stage0'],
+        'boot_bytes': board['boot']['boot_bytes'],
+        'session_seconds': session_seconds,
+    }
+    state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    pc = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
+    pc['hash_paths'](state, REPO, [
+        REPO / 'tools/installer-build',
+        REPO / 'tools/boot-hook.py',
+        REPO / 'tools/build-support/avbtool.py',
+        REPO / 'tools/build-support/deb_extract.py',
+        REPO / 'boot/installer',
+    ])
+    return state.hexdigest()
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--inputs', type=Path, required=True)
-    p.add_argument('--output', type=Path, required=True, help='New build directory')
+    p.add_argument('--output', type=Path, required=True, help='Build directory for installer.img')
     p.add_argument('--session-seconds', type=int, default=900,
                    help='return to fastboot after this long without a host command, or with one still running')
     args = p.parse_args()
     if args.session_seconds <= 0:
         p.error('RAM installer needs a finite positive recovery deadline')
     work = args.output.resolve()
-    work.mkdir(parents=True)
-    (work / 'inputs').mkdir()
+    work.mkdir(parents=True, exist_ok=True)
+    inputs_dir = args.inputs.resolve()
+    key = installer_version(args.session_seconds)
+    stamp = work / '.installer-version'
+    sealed = work / 'installer.img'
+    if stamp.is_file() and stamp.read_text() == key and sealed.is_file():
+        print(sealed)
+        return
+    pc = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
+    cache_root = pc['resolve'](inputs_dir)
+    cache_items = [('installer.img', sealed), ('build.json', work / 'build.json')]
+    if pc['restore_tree'](cache_root, 'installer', key, cache_items) is not None and sealed.is_file():
+        stamp.write_text(key)
+        print(sealed)
+        return
     build = runpy.run_path(str(REPO / 'tools/build'))
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
-    for pin in lock['deb']:
-        build['stage_file'](pin, args.inputs.resolve(), work / 'inputs' / pin['filename'])
-    linux = build['linux_release'](args.inputs.resolve(), work / 'inputs')
-    (work / 'Image').write_bytes(linux['kernel'])
-    (work / 'linux.dtb').write_bytes(linux['dtb'])
-    # Extract board-specific SDAM / reboot-mode kernel modules from the pinned maintenance ramdisk when present
-    # (e.g. piano builds nvmem_qcom-spmi-sdam.ko and nvmem-reboot-mode.ko as loadable modules).
-    if linux.get('ramdisk'):
-        try:
-            raw_cpio = gzip.decompress(linux['ramdisk'])
-        except OSError:
-            raw_cpio = b''
-        want_mods = {
-            'nvmem_qcom-spmi-sdam.ko': '01-nvmem_qcom-spmi-sdam.ko',
-            'nvmem-reboot-mode.ko': '02-nvmem-reboot-mode.ko',
-        }
-        pos = 0
-        while pos + 110 <= len(raw_cpio) and raw_cpio[pos:pos + 6] == b'070701':
-            namesize = int(raw_cpio[pos + 94:pos + 102], 16)
-            filesize = int(raw_cpio[pos + 54:pos + 62], 16)
-            name_start = pos + 110
-            entry_name = raw_cpio[name_start:name_start + namesize - 1].decode('utf-8', errors='replace')
-            data_start = (name_start + namesize + 3) & ~3
-            entry_data = raw_cpio[data_start:data_start + filesize]
-            pos = (data_start + filesize + 3) & ~3
-            if entry_name == 'TRAILER!!!':
-                break
-            base = Path(entry_name).name
-            if base in want_mods and filesize > 0:
-                dst = work / 'autoload-modules'
-                dst.mkdir(exist_ok=True)
-                (dst / want_mods[base]).write_bytes(entry_data)
-    (work / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
-                                                       addresses=linux['addresses'],
-                                                       boot_bytes=build['boot_board']()['boot_bytes'])))
-    image = build['container_image'](args.inputs.resolve(), work)
-    cpus = build['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
-    # GNU tar under amd64 emulation on Docker Desktop cannot create nested package directories.
-    script = ('import runpy; from pathlib import Path; work = Path("/work"); '
-              'build = runpy.run_path("/project/tools/installer-build"); ')
-    if sys.platform == 'darwin':
-        extract_sysroot(work)
-    else:
-        script += 'build["extract_sysroot"](work); '
-    subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
-                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
-                    '-v', f'{REPO}:/project:ro', '-v', f'{work}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                    '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
-                    '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c',
-                    script + 'build["native"](work)'],
-                   check=True)
-    print(work / 'installer.img')
+    with tempfile.TemporaryDirectory(dir=work, prefix='.installer-') as tmp:
+        stage = Path(tmp)
+        (stage / 'inputs').mkdir()
+        for pin in lock['deb']:
+            build['stage_file'](pin, inputs_dir, stage / 'inputs' / pin['filename'])
+        linux = build['linux_release'](inputs_dir, stage / 'inputs')
+        (stage / 'Image').write_bytes(linux['kernel'])
+        (stage / 'linux.dtb').write_bytes(linux['dtb'])
+        # Extract board-specific SDAM / reboot-mode kernel modules from the pinned maintenance ramdisk when present
+        # (e.g. piano builds nvmem_qcom-spmi-sdam.ko and nvmem-reboot-mode.ko as loadable modules).
+        if linux.get('ramdisk'):
+            try:
+                raw_cpio = gzip.decompress(linux['ramdisk'])
+            except OSError:
+                raw_cpio = b''
+            want_mods = {
+                'nvmem_qcom-spmi-sdam.ko': '01-nvmem_qcom-spmi-sdam.ko',
+                'nvmem-reboot-mode.ko': '02-nvmem-reboot-mode.ko',
+            }
+            pos = 0
+            while pos + 110 <= len(raw_cpio) and raw_cpio[pos:pos + 6] == b'070701':
+                namesize = int(raw_cpio[pos + 94:pos + 102], 16)
+                filesize = int(raw_cpio[pos + 54:pos + 62], 16)
+                name_start = pos + 110
+                entry_name = raw_cpio[name_start:name_start + namesize - 1].decode('utf-8', errors='replace')
+                data_start = (name_start + namesize + 3) & ~3
+                entry_data = raw_cpio[data_start:data_start + filesize]
+                pos = (data_start + filesize + 3) & ~3
+                if entry_name == 'TRAILER!!!':
+                    break
+                base = Path(entry_name).name
+                if base in want_mods and filesize > 0:
+                    dst = stage / 'autoload-modules'
+                    dst.mkdir(exist_ok=True)
+                    (dst / want_mods[base]).write_bytes(entry_data)
+        (stage / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
+                                                            addresses=linux['addresses'],
+                                                            boot_bytes=build['boot_board']()['boot_bytes'])))
+        image = build['container_image'](inputs_dir, stage)
+        cpus = build['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+        script = ('import runpy; from pathlib import Path; work = Path("/work"); '
+                  'build = runpy.run_path("/project/tools/installer-build"); '
+                  'build["extract_sysroot"](work); build["native"](work)')
+        subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
+                        '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
+                        '-v', f'{REPO}:/project:ro', '-v', f'{stage}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+                        '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
+                        '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c', script],
+                       check=True)
+        (stage / 'installer.img').replace(sealed)
+        (stage / 'build.json').replace(work / 'build.json')
+    stamp.write_text(key)
+    pc['store_tree'](cache_root, 'installer', key, cache_items)
+    print(sealed)
 
 
 if __name__ == '__main__':

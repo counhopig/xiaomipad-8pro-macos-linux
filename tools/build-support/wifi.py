@@ -30,10 +30,11 @@ def board():
 def kext_version():
     digest = hashlib.sha256()
     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
+    sources = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))['sources']
     shared = PROJECT / 'drivers/common/include'
     for path in [PROJECT / 'tools/build-support/wifi-kexts.py',
-                 *sorted(p for p in KEXT.rglob('*') if p.is_file() and 'tests' not in p.relative_to(KEXT).parts),
-                 *sorted(p for p in shared.rglob('*') if p.is_file() and 'tests' not in p.relative_to(shared).parts)]:
+                 *(p for p in sources(KEXT) if 'tests' not in p.relative_to(KEXT).parts),
+                 *(p for p in sources(shared) if 'tests' not in p.relative_to(shared).parts)]:
         digest.update(path.relative_to(PROJECT).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     digest.update(json.dumps(board(), sort_keys=True).encode())
     return digest.hexdigest()
@@ -45,14 +46,14 @@ def artifacts_version():
     fw_spec = board()['firmware']
     meta = {'container': pin['container'], 'mac_sdk': pin['mac_sdk'], 'firmware': fw_spec}
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
         PROJECT / 'tools/build-support/wifi.py',
         KEXT / 'Sm8750Wifi/Sm8750WifiNet.h',
         KEXT / 'Sm8750Wifi/WifiProfile.h',
-        *sorted(p for p in SERVICES.rglob('*') if p.is_file() and p.suffix != '.license'),
+        *(p for p in pc['sources'](SERVICES) if p.suffix != '.license'),
         *(PROJECT / 'firmware/vendor' / board_name() / 'WCN7860' / f['name'] for f in fw_spec),
     ]
-    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()
 

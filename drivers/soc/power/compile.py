@@ -83,7 +83,7 @@ def main() -> None:
         write_board_header(Path(sys.argv[2]), Path(sys.argv[3]))
         return
     repo = Path('/project')
-    work = Path('/build/audio')
+    work = Path('/build/power')
     work.mkdir(exist_ok=True)
     here = Path(__file__).resolve().parent
     board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'

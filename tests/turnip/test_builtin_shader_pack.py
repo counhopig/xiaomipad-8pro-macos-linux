@@ -8,6 +8,7 @@ import importlib.util
 import io
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -247,7 +248,7 @@ class BuiltinShaderPackTest(unittest.TestCase):
             with (mock.patch.dict(os.environ, {'TU_BUILTIN_PACK': str(pack_path)}),
                   mock.patch.object(BUILD, 'read_builtin_pack', wraps=BUILD.read_builtin_pack) as read,
                   mock.patch.multiple(BUILD, product_cache_tools=mock.Mock(return_value=cache), metal=mock.Mock(),
-                                      turnip_sources=mock.Mock(), ensure_rcodesign=mock.Mock(),
+                                      turnip_sources=mock.Mock(),
                                       graphics_image=mock.Mock(return_value=IMAGE_ID),
                                       graphics_compile=mock.Mock(side_effect=compile_graphics))):
                 BUILD.graphics(output, output)
@@ -325,10 +326,13 @@ class BuiltinShaderPackTest(unittest.TestCase):
                                           graphics_compile=mock.Mock(side_effect=compile_turnip))):
                     BUILD.main()
                 self.assertEqual((original / 'turnip/libvulkan_freedreno.dylib').read_bytes(), payload)
-            # A new process has neither the staged source nor Docker. Switch a reused output
+            # A new process has neither the staged source nor Docker, only git. Switch a reused output
             # between packed and JIT to catch missing pack keys and missing source-id sidecars.
+            path = root / 'bin'
+            path.mkdir()
+            (path / 'git').symlink_to(shutil.which('git'))
             for filename, payload in ((str(pack_path), pack), ('', b'JIT')):
-                env = dict(os.environ, TU_BUILTIN_PACK=filename, PATH='')
+                env = dict(os.environ, TU_BUILTIN_PACK=filename, PATH=str(path))
                 subprocess.run([sys.executable, *cmd, str(restored)], env=env, check=True, capture_output=True)
                 self.assertEqual((restored / 'turnip/libvulkan_freedreno.dylib').read_bytes(), payload)
                 self.assertEqual((restored / 'turnip/tu-builtin-source-id').read_text(), SOURCE_ID + '\n')
@@ -374,7 +378,7 @@ class BuiltinShaderPackTest(unittest.TestCase):
                   mock.patch.multiple(BUILD, container_image=mock.Mock(return_value='fixed:tag'),
                                       graphics_compile=mock.Mock(side_effect=compile_product),
                                       compile_metal=mock.Mock(side_effect=compile_metal),
-                                      turnip_sources=mock.Mock(), ensure_rcodesign=mock.Mock(),
+                                      turnip_sources=mock.Mock(),
                                       read_builtin_pack=mock.Mock(return_value=None))):
                 standalone = root / 'standalone-metal'
                 run_target('metal', standalone, inputs)
@@ -382,7 +386,7 @@ class BuiltinShaderPackTest(unittest.TestCase):
                 BUILD.compile_metal.assert_called_once_with(standalone, inputs, IMAGE_ID)
                 self.assertEqual((original / 'metal.inputs.sha256').read_text(),
                                  (standalone / 'metal.inputs.sha256').read_text())
-                archive = 'metal/builder/out/metal/bridge/libnative_metal_bridge.a'
+                archive = 'metal/bridge/libnative_metal_bridge.a'
                 self.assertTrue((original / archive).samefile(standalone / archive))
                 BUILD.graphics_compile.reset_mock()
 
@@ -430,11 +434,8 @@ class BuiltinShaderPackTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp)
             pack = with_digest(pack_body())
-            service = {'linker': lambda *_: contextlib.nullcontext(output / 'link-service')}
-            with (mock.patch.object(BUILD.runpy, 'run_path', return_value=service),
-                  mock.patch.multiple(BUILD, checkout=mock.Mock(),
-                                      ensure_mac_sdk=mock.Mock(return_value=output / 'sdk'),
-                                      compile_cache_args=mock.Mock(return_value=[]), run=mock.DEFAULT) as patched):
+            with mock.patch.multiple(BUILD, ensure_mac_sdk=mock.Mock(return_value=output / 'sdk'),
+                                     compile_cache_args=mock.Mock(return_value=[]), run=mock.DEFAULT) as patched:
                 BUILD.graphics_compile(output, output, 'turnip.py', IMAGE_ID, builtin_pack=pack)
             args, kwargs = patched['run'].call_args
             name = f'builtin-pack.{hashlib.sha256(pack).hexdigest()}.bin'
@@ -443,28 +444,6 @@ class BuiltinShaderPackTest(unittest.TestCase):
             self.assertIn(f'TU_BUILTIN_IMAGE_ID={IMAGE_ID}', args)
             self.assertEqual(args[-4], IMAGE_ID)
             self.assertEqual(args[-1], f'--builtin-pack=/build/turnip/{name}')
-            self.assertEqual((output / 'turnip' / name).read_bytes(), pack)
-
-
-    def test_apple_host_compile_passes_the_staged_pack(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp)
-            pack = with_digest(pack_body())
-            native = {'pinned_linker': mock.Mock(return_value=output / 'ld'), 'compile': mock.Mock()}
-            with (mock.patch.object(BUILD.sys, 'platform', 'darwin'),
-                  mock.patch.object(BUILD.runpy, 'run_path',
-                                    side_effect=lambda path: native if path.endswith('darling_macos.py') else {}),
-                  mock.patch.multiple(BUILD, checkout=mock.Mock(), stage_file=mock.Mock(),
-                                      build_jobs=mock.Mock(return_value='4'),
-                                      ensure_mac_sdk=mock.Mock(return_value=output / 'sdk'),
-                                      compile_cache_args=mock.Mock(return_value=[]), run=mock.DEFAULT) as patched):
-                BUILD.graphics_compile(output, output, 'turnip.py', IMAGE_ID, builtin_pack=pack)
-            patched['run'].assert_not_called()
-            docker, image, command, out, _, ld = native['compile'].call_args.args
-            name = f'builtin-pack.{hashlib.sha256(pack).hexdigest()}.bin'
-            self.assertEqual((image, out, ld), (IMAGE_ID, output, output / 'ld'))
-            self.assertIn(f'TU_BUILTIN_IMAGE_ID={IMAGE_ID}', docker)
-            self.assertEqual(command[-1], f'--builtin-pack=/build/turnip/{name}')
             self.assertEqual((output / 'turnip' / name).read_bytes(), pack)
 
 

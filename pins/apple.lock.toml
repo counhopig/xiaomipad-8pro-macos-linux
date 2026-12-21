@@ -23,17 +23,6 @@ board_id = 4
 components = ["KernelCache", "DeviceTree", "StaticTrustCache", "Cryptex1,SystemTrustCache", "Cryptex1,AppTrustCache", "SystemVolume", "Cryptex1,SystemVolume", "Cryptex1,AppVolume", "OS", "Cryptex1,SystemOS", "Cryptex1,AppOS"]
 extra = ["BuildManifest.plist", "Restore.plist"]
 
-[source."26A434"]
-url = "https://updates.cdn-apple.com/2026FallFCS/59241290-5d51-4ca8-9df4-31624b9a4eac/UniversalMac_27.0.1_26A434_Restore.ipsw"
-bytes = 26637307067
-server_sha256 = "2f016638293c3e641b8b25391a76fbc16563b3711915a5551cf8aa0f5598a5c1"
-product = "macOS 27.0.1"
-build = "26A434"
-identity = "vma2macosap"
-chip_id = 65024
-board_id = 32
-components = ["KernelCache"]
-
 # Cryptex1,SystemVolume
 [[member]]
 file = "141-22145-021.dmg.aea.root_hash"
@@ -210,16 +199,3 @@ plain = "141-22233-021.dmg"
 plain_bytes = 14493417472
 plain_sha256 = "40d8282eb8650da9b4d7437a981764c48d47ee4bdc5b8b362248f25ecbce0e70"
 fcs_key_sha256 = "a34c0f8f955b07a43e3fe94484fd9fd9f0117aa69c483651ec9721a2e529850a"
-
-# KernelCache
-[[member]]
-file = "kernelcache.release.vma2"
-source = "26A434"
-component = "KernelCache"
-path = "kernelcache.release.vma2"
-header = 26614008760
-method = 8
-compressed = 23126823
-bytes = 23159655
-crc32 = "86cffb4c"
-sha256 = "a18374a448e74e2582e643385170fe238c55d5db50502479164d099f42625b7d"

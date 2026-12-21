@@ -13,7 +13,7 @@ import tomllib
 
 ROOT = Path('/build/turnip')
 LLVM = Path('/usr/lib/llvm-21/bin')
-LINKER = '/project/tools/build-support/darwin-ld'
+LINKER = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
 BOARD = Path('/project/boards') / os.environ.get('BOARD', 'piano') / 'board.toml'
 BUILD = ROOT / 'compile'
 
@@ -212,7 +212,7 @@ def main():
     subprocess.run(['ninja', '-C', BUILD, '-j' + os.environ.get('JOBS', '8'), product], check=True)
     result = ROOT / product.name
     shutil.copyfile(BUILD / product, result)
-    subprocess.run([sys.executable, ROOT / 'builder/scripts/macho-weak-self-binds-dyldinfo.py', result], check=True)
+    subprocess.run([sys.executable, '/project/tools/build-support/macho-weak-self-binds.py', result], check=True)
     (ROOT / 'tu-builtin-source-id').write_text(source_id + '\n')
     print(result)
 

@@ -45,12 +45,7 @@ def root_code(disk):
     cache covers, from the root-inventory.json beside disk.img. A boot payload fits an installed system when these
     match; the APFS image bytes differ between otherwise identical builds."""
     inventory = json.loads((disk.parent / 'root-inventory.json').read_text())
-    if sys.platform == 'darwin':
-        import trust_gate
-        matches = trust_gate.root_matches(inventory, disk)
-    else:
-        matches = inventory['root_stat'] == disk_stat(disk)
-    need(matches, f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
+    need(inventory['root_stat'] == disk_stat(disk), f'{disk.parent / "root-inventory.json"} does not describe this disk.img; rebuild the volumes')
     records = sorted(inventory['records'], key=lambda r: (r['path'], r['cpu'], r['subtype']))
     return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 

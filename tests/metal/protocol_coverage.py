@@ -6,6 +6,7 @@ NBObject's forwarding as a silent no-op, so a missing one shows up here instead 
 
   python3 tests/metal/protocol_coverage.py BUILD [--list]
 """
+import os
 from pathlib import Path
 import re
 import sys
@@ -123,6 +124,8 @@ def main():
     build = Path(sys.argv[1])
     directory = tomllib.loads((ROOT / 'pins/kernel-build.lock.toml').read_text())['mac_sdk']['directory']
     roots = [build / 'driver-inputs' / directory, build / 'turnip' / directory]
+    if env_sdk := os.environ.get('MACOS_SDK'):
+        roots.insert(0, Path(env_sdk))
     headers = next((r / 'System/Library/Frameworks/Metal.framework/Headers' for r in roots
                     if (r / 'System/Library/Frameworks/Metal.framework/Headers').is_dir()), None)
     if headers is None:

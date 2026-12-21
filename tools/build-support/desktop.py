@@ -231,8 +231,6 @@ def _inventory_tools_key():
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     files = ['image/macho_inventory.c', 'image/trust_gate.py', 'image/apfs_vm.py']
-    if sys.platform == 'darwin':
-        files.extend(('image/apfs_macos.py', 'image/system-macos.toml'))
     files += ['image/' + p for p in tools['linux-apfs-rw'].get('patches', [])]
     for rel in files:
         state.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
@@ -247,9 +245,6 @@ def _write_root_inventory_from(inventory, dest):
 
 
 def final_trustcache(work, inputs):
-    if sys.platform == 'darwin':
-        with tempfile.TemporaryDirectory(dir=work, prefix='.cached-inventory-') as folder:
-            return _final_trustcache(work, inputs, Path(folder))
     return _final_trustcache(work, inputs, work)
 
 
@@ -349,9 +344,6 @@ def _recipe_volume_digests(profile_path):
     hashes = {}
     for vol in ('Data', 'Project'):
         h = hashlib.sha256()
-        if sys.platform == 'darwin':
-            h.update((PROJECT / 'image/apfs_macos.py').read_bytes())
-            h.update((PROJECT / 'image/system-macos.toml').read_bytes())
         if vol == 'Project':
             h.update(json.dumps(cfg.get('project_mounts', [])).encode() + b'\0')
         if vol == 'Data':
@@ -360,13 +352,17 @@ def _recipe_volume_digests(profile_path):
             board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())
             h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
-            for script in ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh', 'image/build_volumes.py'):
-                h.update((PROJECT / script).read_bytes())
+            for rel in ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh',
+                        'image/build_volumes.py'):
+                h.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
         for item in sorted((f for f in cfg.get('file', []) if f['volume'] == vol), key=lambda x: x['path']):
-            h.update(item['path'].encode() + b'\0' + str(item.get('mode', 0o644)).encode() + b'\0')
+            h.update(item['path'].encode() + b'\0')
             if 'link' in item:
                 h.update(item['link'].encode() + b'\0')
                 continue
+            # What image/build_volumes.py overlay() gives the entry: without a mode, the source file's.
+            mode = item.get('mode', Path(item['source']).stat().st_mode & 0o777)
+            h.update(json.dumps([mode, item.get('uid', 0), item.get('gid', 0)]).encode() + b'\0')
             with Path(item['source']).open('rb') as stream:
                 h.update(hashlib.file_digest(stream, 'sha256').digest())
         hashes[vol] = h.hexdigest()

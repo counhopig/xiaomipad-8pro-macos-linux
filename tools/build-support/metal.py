@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Compile the native desktop Metal frontend, plugin objects and Rust bridge from source."""
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import shutil
@@ -10,11 +11,10 @@ import tomllib
 
 PROJECT = Path('/project')
 GFX = Path('/build/metal')
-BUILDER = GFX / 'builder'
 METAL = PROJECT / 'userland/metal/NativeMetal'
 PLUGIN = PROJECT / 'userland/metal/macOS-DroidVM/overlay/metal'
-SDK = BUILDER / 'toolchains/sdks/MacOSX26.1.sdk'
-BRIDGE = BUILDER / 'out/metal/bridge'
+SDK = Path(os.environ.get('MACOS_SDK', '/macos-sdk'))
+BRIDGE = GFX / 'bridge'
 LLVM = Path('/usr/lib/llvm-21/bin')
 
 
@@ -22,18 +22,21 @@ def run(*args, **kwargs):
     subprocess.run([str(a) for a in args], check=True, **kwargs)
 
 
-def _link_sdk():
-    mounted = Path('/macos-sdk')
-    if not mounted.is_dir():
-        return
-    SDK.parent.mkdir(parents=True, exist_ok=True)
-    if SDK.is_symlink():
-        if os.readlink(SDK) == str(mounted):
-            return
-        SDK.unlink()
-    elif SDK.is_dir():
-        shutil.rmtree(SDK)
-    SDK.symlink_to(mounted)
+def _write_arm64e_target_spec(rust, dest):
+    raw = subprocess.check_output(
+        ['rustc', '+' + rust, '-Z', 'unstable-options', '--print', 'target-spec-json',
+         '--target', 'aarch64-apple-darwin'], text=True)
+    spec = json.loads(raw)
+    spec.pop('is-builtin', None)
+    spec['llvm-target'] = 'arm64e-apple-macosx'
+    spec['abi'] = 'pauthtest'
+    spec['llvm-abiname'] = 'pauthtest'
+    spec['metadata'] = {
+        'description': 'ARM64e Apple Darwin with clang arm64e pointer authentication',
+        'host_tools': True, 'std': True, 'tier': 3,
+    }
+    dest.write_text(json.dumps(spec, indent=2) + '\n')
+    return dest
 
 
 def _prepare_cargo_home(cargo_home):
@@ -119,11 +122,12 @@ def _bridge(rust):
                # triple and SDK are the CFLAGS above
                CRATE_CC_NO_DEFAULTS='1')
     target = BRIDGE / 'target'
+    spec = _write_arm64e_target_spec(rust, BRIDGE / 'arm64e-apple-darwin.json')
     log = BRIDGE / 'build.log'
     with log.open('w') as stream:
         result = subprocess.run(['cargo', '+' + rust, 'build', '--release', '--locked', '-Zbuild-std=std,panic_unwind',
                                  '-Zjson-target-spec', '--manifest-path', str(manifest),
-                                 '--target', str(BUILDER / 'configs/arm64e-apple-darwin.json'),
+                                 '--target', str(spec),
                                  '--target-dir', str(target)],
                                 env=env, stdout=stream, stderr=subprocess.STDOUT, timeout=3600)
     if result.returncode:
@@ -132,7 +136,6 @@ def _bridge(rust):
 
 
 def main():
-    _link_sdk()
     units = [('plugin', PLUGIN / 'NativeAdrenoMetalPlugin.mm'),
              ('frontend', METAL / 'NativeBridgeMetalFrontend.mm'),
              ('reporter', METAL / 'abort_reporter.mm')]

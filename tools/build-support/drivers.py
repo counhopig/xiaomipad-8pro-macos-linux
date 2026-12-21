@@ -15,6 +15,7 @@ PROJECT = Path('/project')
 SUPPORT = PROJECT / 'tools/build-support'
 WORK = Path.cwd()
 INPUTS = Path('/build/driver-inputs')
+MACOS_SDK = Path(os.environ.get('MACOS_SDK', '/macos-sdk'))
 DRIVERS = PROJECT / 'drivers'
 COMMON_INCLUDES = [
     DRIVERS / 'common/include',
@@ -116,7 +117,7 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
 
 def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT):
     stage_common_headers()
-    if (INPUTS / PIN['mac_sdk']['directory']).is_dir():
+    if MACOS_SDK.is_dir():
         sdk_headers()
     target = destination / name
     shutil.rmtree(target, ignore_errors=True)
@@ -144,7 +145,7 @@ def _ensure_link(dst, src):
 
 def sdk_headers():
     stage_common_headers()
-    sdk = INPUTS / PIN['mac_sdk']['directory']
+    sdk = MACOS_SDK
     headers = sdk / 'System/Library/Frameworks/Kernel.framework/Headers'
     (INCLUDE / 'IOKit').mkdir(parents=True, exist_ok=True)
     for group in ('storage', 'graphics', 'hidsystem', 'hid', 'hidevent'):
@@ -156,39 +157,14 @@ def sdk_headers():
 
 
 def display_abi():
-    run('make', '-C', INPUTS / 'lzfse', '-j' + os.environ.get('JOBS', '8'))
-    decompress = SUPPORT / 'decompress-kernelcache.py'
-    # Keep its IM4P parser and fat-slice checks, run the pinned Linux LZFSE decoder.
-    linux_tool = INPUTS / 'decompress.py'
-    source = replace_exact(decompress.read_text(), "'/usr/bin/compression_tool', '-decode', '-a', 'lzfse'",
-                           "str(Path(__file__).parent / 'lzfse/build/bin/lzfse'), '-decode'", 'decompress')
-    linux_tool.write_text(source)
-    for key in ('display_reference', 'desktop_collection'):
-        pin = PIN[key]
-        out_bin = INPUTS / (key + '.bin')
-        out_bin.unlink(missing_ok=True)
-        run('python3', linux_tool, INPUTS / 'apple' / pin['build'] / pin['member'], out_bin,
-            '--sha256', pin['sha256'])
-    ref = INPUTS / 'display_reference.bin'
+    pin = PIN['desktop_collection']
     base = INPUTS / 'desktop_collection.bin'
-    family = 'com.apple.iokit.IOMobileGraphicsFamily'
-    classes = ['IOMobileFramebuffer', 'IOMobileFramebufferLegacy', 'IOMFBSwapIORequest']
-    run('python3', SUPPORT / 'check-family-abi.py', '--vtables-only', ref, base,
-        *(f'{cls}@{family}' for cls in classes))
+    base.unlink(missing_ok=True)
+    run('python3', SUPPORT / 'decompress-kernelcache.py', INPUTS / 'apple' / pin['build'] / pin['member'],
+        base, '--sha256', pin['sha256'])
     header = INCLUDE / 'IOMobileFramebufferABI.h'
     header.unlink(missing_ok=True)
-    run('python3', SUPPORT / 'kc/gen-iomfb-abi.py', ref, header)
-    lines = header.read_text().splitlines(keepends=True)
-    updated = []
-    hits = 0
-    for line in lines:
-        if ('iomfbLegacyState' in line or 'static_assert' in line) and '0x1dd8' in line:
-            line = line.replace('0x1dd8', '0x23a0')
-            hits += 1
-        updated.append(line)
-    if hits < 1:
-        raise ValueError('Unexpected IOMobileFramebufferABI.h offset layout')
-    header.write_text(''.join(updated))
+    run('python3', SUPPORT / 'kc/gen-iomfb-abi.py', base, header)
 
 
 def graphics():
@@ -287,7 +263,7 @@ def usb_driver():
     board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())
     (INCLUDE / 'PianoUsbRepeater.inc').write_text(''.join(
         f'{{0x{reg:02x}, 0x{value:02x}}},\n' for reg, value in board['usb']['repeater']['tuning']))
-    headers = INPUTS / PIN['mac_sdk']['directory'] / 'System/Library/Frameworks/Kernel.framework/Headers'
+    headers = MACOS_SDK / 'System/Library/Frameworks/Kernel.framework/Headers'
     usb = DRIVERS / 'soc/usb'
     compile_driver('Sm8750Dwc3', [usb / 'Sm8750Dwc3/Sm8750Dwc3.cpp', usb / 'Sm8750Dwc3/Sm8750UsbNet.cpp'],
                    [usb / 'Sm8750Dwc3', DRIVERS / 'soc/bluetooth', DRIVERS / 'soc/power/Sm8750Power',
@@ -461,7 +437,8 @@ if __name__ == '__main__':
             if group:
                 run_group(group)
     elif sys.argv[1:] == ['--prepare-only']:
-        sdk_headers()
+        if MACOS_SDK.is_dir():
+            sdk_headers()
         display_abi()
     else:
         sys.exit('Usage: drivers.py --prepare-only | --groups GROUP[,GROUP...]')
