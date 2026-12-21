@@ -67,6 +67,9 @@ mkdir "$g/functions/acm.GS0"
 ln -s "$g/functions/acm.GS0" "$g/configs/c.1/acm.GS0"
 set -- /sys/class/udc/*
 echo "${1##*/}" >"$g/UDC"
-# Raw framing avoids prompts, echo, newline translation and terminal signals.
-stty -F /dev/ttyGS0 raw -echo
-exec /bin/installer-server </dev/ttyGS0 >/dev/ttyGS0 2>&1
+# The host installer's channel. PID 1 stays here; a host that reconnects gets a fresh server. Raw framing (no
+# prompts, echo, newline translation or terminal signals) is set on every open, on the descriptor the server reads.
+while :; do
+    { stty raw -echo; installer-server; } </dev/ttyGS0 >/dev/ttyGS0 2>&1
+    sleep 1
+done

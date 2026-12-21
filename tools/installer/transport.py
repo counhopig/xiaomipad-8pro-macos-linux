@@ -11,6 +11,7 @@ from pathlib import Path
 import plistlib
 import select
 import shlex
+import struct
 import subprocess
 import sys
 import termios
@@ -30,6 +31,18 @@ MODEM_HELP = ('ModemManager is running and would type AT commands into the insta
 # Raw bytes per upload command. Each command starts a few processes on the tablet, about a second in all
 # for a 200 MB payload at this size, and one piece still crosses a slow link well within the reply timeout.
 CHUNK = 4 << 20
+BLKSTREAM_MAGIC = b'PBLK'
+BLKSTREAM_OP_WRITE = 1
+BLKSTREAM_OP_FILL_ZERO = 2
+BLKSTREAM_OP_FLUSH = 3
+BLKSTREAM_OP_DONE = 4
+BLKSTREAM_MAX_WRITE_BLOCKS = 1024
+BLKSTREAM_MAX_ZERO_BLOCKS = 65536
+SPARSE_MAGIC = 0xED26FF3A
+SPARSE_RAW = 0xCAC1
+SPARSE_FILL = 0xCAC2
+SPARSE_DONT_CARE = 0xCAC3
+SPARSE_CRC32 = 0xCAC4
 
 
 def quote(value):
@@ -231,6 +244,170 @@ class Serial:
                 if sent * 10 // size > shown:
                     shown = sent * 10 // size
                     print(f'SERIAL upload {sent * 100 // size}% ({sent} of {size} bytes)', flush=True)
+
+    # Matches Serial.run's 180 s per-command timeout in this module for one 4 MiB frame exchange.
+    def stream_sparse(self, device, sparse_path, partition_bytes, *, label=None, frame_timeout=180,
+                      cmd='blkstream', heartbeat=None):
+        """Stream an Android sparse image directly to DEVICE via the tablet's raw blkstream receiver.
+        Validates the sparse file locally before starting blkstream, verifies each 4 MiB WRITE frame by CRC-32
+        on the tablet before pwrite64, and flushes real storage on DONE."""
+        path = Path(sparse_path)
+        file_size = path.stat().st_size
+        with path.open('rb') as stream:
+            hdr = stream.read(28)
+            if len(hdr) != 28:
+                raise ValueError(f'{path}: truncated sparse header')
+            magic, major, minor, file_hdr_sz, chunk_hdr_sz, blk_sz, total_blks, total_chunks, _ = (
+                struct.unpack('<IHHHHIIII', hdr)
+            )
+            if magic != SPARSE_MAGIC or (major, minor) != (1, 0) or file_hdr_sz < 28 or chunk_hdr_sz < 12 or blk_sz != 4096:
+                raise ValueError(f'{path}: unsupported sparse header')
+            if total_blks * 4096 != partition_bytes:
+                raise ValueError(f'{path}: sparse logical size {total_blks * 4096} differs from partition {partition_bytes}')
+            stream.seek(file_hdr_sz)
+            block_pos = 0
+            total_write_blocks = 0
+            for _ in range(total_chunks):
+                ch = stream.read(12)
+                if len(ch) != 12:
+                    raise ValueError(f'{path}: truncated sparse chunk header')
+                kind, _, chunk_sz, total_sz = struct.unpack('<HHII', ch)
+                if total_sz < chunk_hdr_sz:
+                    raise ValueError(f'{path}: invalid sparse chunk total_sz')
+                payload_sz = total_sz - chunk_hdr_sz
+                if kind == SPARSE_RAW:
+                    if payload_sz != chunk_sz * 4096:
+                        raise ValueError(f'{path}: RAW chunk size mismatch')
+                    total_write_blocks += chunk_sz
+                elif kind == SPARSE_FILL:
+                    if payload_sz != 4:
+                        raise ValueError(f'{path}: FILL chunk size mismatch')
+                    total_write_blocks += chunk_sz
+                elif kind == SPARSE_DONT_CARE:
+                    if payload_sz != 0:
+                        raise ValueError(f'{path}: DONT_CARE chunk has payload')
+                elif kind == SPARSE_CRC32:
+                    if chunk_sz != 0 or payload_sz != 4:
+                        raise ValueError(f'{path}: CRC32 chunk size mismatch')
+                else:
+                    raise ValueError(f'{path}: unsupported sparse chunk type {kind:#x}')
+                next_pos = stream.tell() + (chunk_hdr_sz - 12) + payload_sz
+                if next_pos > file_size:
+                    raise ValueError(f'{path}: truncated sparse chunk payload')
+                stream.seek(next_pos)
+                block_pos += chunk_sz
+            if block_pos != total_blks:
+                raise ValueError(f'{path}: sparse chunks cover {block_pos} blocks, expected {total_blks}')
+
+            self.sequence += 1
+            token = f'I{self.sequence}'
+            command = f'{cmd} {quote(device)} {partition_bytes}'
+            if heartbeat is not None:
+                command += ' ' + quote(heartbeat)
+            print('SERIAL ' + (label or command), flush=True)
+            deadline = time.monotonic() + frame_timeout
+            self.write((token + ' ' + command + '\n').encode(), deadline)
+            started = False
+            boot_out = bytearray()
+            while True:
+                line = self.line(deadline)
+                if not started:
+                    if line == f'BEGIN {token}'.encode():
+                        started = True
+                    continue
+                if line == b'READY':
+                    break
+                if line.startswith(f'END {token} '.encode()):
+                    msg = boot_out.decode(errors='replace').strip()
+                    raise RuntimeError(msg or f'blkstream exited before READY ({line.decode(errors="replace")})')
+                boot_out += line + b'\n'
+
+            def send_frame(op, start_block, block_count, payload=b''):
+                crc = (zlib.crc32(payload) & 0xFFFFFFFF) if op == BLKSTREAM_OP_WRITE else 0
+                frame_hdr = struct.pack('<4sIQII', BLKSTREAM_MAGIC, op, start_block, block_count, crc)
+                frame_deadline = time.monotonic() + frame_timeout
+                self.write(frame_hdr, frame_deadline)
+                if payload:
+                    self.write(payload, frame_deadline)
+                reply = self.line(frame_deadline)
+                if reply == b'OK':
+                    return
+                errors = [reply.decode(errors='replace')]
+                drain_deadline = time.monotonic() + 10
+                while not reply.startswith(f'END {token} '.encode()):
+                    try:
+                        reply = self.line(drain_deadline)
+                    except (TimeoutError, ConnectionError):
+                        break
+                    if not reply.startswith(f'END {token} '.encode()):
+                        errors.append(reply.decode(errors='replace'))
+                raise RuntimeError('blkstream failed: ' + '; '.join(e for e in errors if e))
+
+            stream.seek(file_hdr_sz)
+            block_pos = 0
+            done_blocks = 0
+            shown = 0
+            for _ in range(total_chunks):
+                kind, _, chunk_sz, total_sz = struct.unpack('<HHII', stream.read(12))
+                if chunk_hdr_sz > 12:
+                    stream.seek(chunk_hdr_sz - 12, os.SEEK_CUR)
+                if kind == SPARSE_RAW:
+                    rem = chunk_sz
+                    while rem > 0:
+                        step = min(rem, BLKSTREAM_MAX_WRITE_BLOCKS)
+                        data = stream.read(step * 4096)
+                        if len(data) != step * 4096:
+                            raise ValueError(f'{path}: short read in RAW chunk')
+                        send_frame(BLKSTREAM_OP_WRITE, block_pos, step, data)
+                        block_pos += step
+                        done_blocks += step
+                        rem -= step
+                        if total_write_blocks and done_blocks * 10 // total_write_blocks > shown:
+                            shown = done_blocks * 10 // total_write_blocks
+                            print(f'SERIAL stream {done_blocks * 100 // total_write_blocks}% '
+                                  f'({done_blocks * 4096} of {total_write_blocks * 4096} bytes)', flush=True)
+                elif kind == SPARSE_FILL:
+                    pattern = stream.read(4)
+                    if pattern == b'\x00\x00\x00\x00':
+                        rem = chunk_sz
+                        while rem > 0:
+                            step = min(rem, BLKSTREAM_MAX_ZERO_BLOCKS)
+                            send_frame(BLKSTREAM_OP_FILL_ZERO, block_pos, step)
+                            block_pos += step
+                            done_blocks += step
+                            rem -= step
+                            if total_write_blocks and done_blocks * 10 // total_write_blocks > shown:
+                                shown = done_blocks * 10 // total_write_blocks
+                                print(f'SERIAL stream {done_blocks * 100 // total_write_blocks}% '
+                                      f'({done_blocks * 4096} of {total_write_blocks * 4096} bytes)', flush=True)
+                    else:
+                        page = pattern * 1024
+                        rem = chunk_sz
+                        while rem > 0:
+                            step = min(rem, BLKSTREAM_MAX_WRITE_BLOCKS)
+                            send_frame(BLKSTREAM_OP_WRITE, block_pos, step, page * step)
+                            block_pos += step
+                            done_blocks += step
+                            rem -= step
+                            if total_write_blocks and done_blocks * 10 // total_write_blocks > shown:
+                                shown = done_blocks * 10 // total_write_blocks
+                                print(f'SERIAL stream {done_blocks * 100 // total_write_blocks}% '
+                                      f'({done_blocks * 4096} of {total_write_blocks * 4096} bytes)', flush=True)
+                elif kind == SPARSE_DONT_CARE:
+                    block_pos += chunk_sz
+                elif kind == SPARSE_CRC32:
+                    stream.seek(4, os.SEEK_CUR)
+
+            send_frame(BLKSTREAM_OP_DONE, 0, 0)
+            end_deadline = time.monotonic() + frame_timeout
+            tail = bytearray()
+            while True:
+                line = self.line(end_deadline)
+                if line.startswith(f'END {token} '.encode()):
+                    if int(line.split()[-1]):
+                        raise RuntimeError(tail.decode(errors='replace').strip() or 'blkstream exited non-zero')
+                    return
+                tail += line + b'\n'
 
     def reboot_bootloader(self):
         # ACK before reboot; do not require a reply over a disappearing USB link.

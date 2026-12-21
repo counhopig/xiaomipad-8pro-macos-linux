@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""System identity: the desktop build rebuilds the system disk when its inputs change and records the identity beside it;
-the install bundle takes the recorded value, bound to that disk.img."""
+"""The system disk's input identity: the desktop build rebuilds the system disk when its inputs change and records the
+identity beside it."""
 import os
 from pathlib import Path
 import re
@@ -26,7 +26,6 @@ class RootInputs(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         self.desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
-        self.pack = runpy.run_path(str(REPO / 'tools/installer-pack'))
 
     def volumes(self):
         """A desktop directory as the volume build leaves it, with recipe stamps for Data and the project image."""
@@ -46,12 +45,13 @@ class RootInputs(unittest.TestCase):
         root_inputs.record(work, built)
         self.desktop['drop_stale'](directory, digests, built)
         self.assertTrue(all((work / name).is_file() for name in DISK_FILES + OTHER_FILES + (root_inputs.STAMP,)))
-        # What installer-pack puts in the bundle is the value the build wrote, bound to this disk.img.
-        self.assertEqual(self.pack['recorded_inputs'](work / root_inputs.STAMP, work / 'disk.img'), built)
+        # The recorded stamp carries the built identity bound to this disk.img's stat.
+        stamp = root_inputs.recorded(work / root_inputs.STAMP)
+        self.assertEqual(stamp['root_inputs_sha256'], built)
+        self.assertEqual(stamp['disk_stat'], root_inputs.disk_stat(work / 'disk.img'))
         other = work / 'other.img'
         other.write_bytes(b'other')
-        with self.assertRaisesRegex(ValueError, 'describes another file'):
-            self.pack['recorded_inputs'](work / root_inputs.STAMP, other)
+        self.assertNotEqual(stamp['disk_stat'], root_inputs.disk_stat(other))
         # A layout script, an Apple image pin and where the OS cryptex goes are inputs: each change makes the disk stale.
         copy = self.root / 'repo'
         for name in ('pins', 'image', 'boards'):
@@ -86,12 +86,11 @@ class RootInputs(unittest.TestCase):
         root_inputs.record(work, built)
         self.desktop['drop_stale'](directory, dict(digests, Data='e' * 64), built)
         self.assertFalse((work / 'disk.img').exists())
-        # A volume directory without the record has no identity: its disk is rebuilt, and a bundle refuses it.
+        # A volume directory without the record has no identity: its disk is rebuilt.
         directory, work, digests = self.volumes()
         self.desktop['drop_stale'](directory, digests, built)
         self.assertFalse((work / 'disk.img').exists())
-        with self.assertRaisesRegex(ValueError, 'No root-inputs.json beside disk.img'):
-            self.pack['recorded_inputs'](work / root_inputs.STAMP, work / 'disk.img')
+        self.assertIsNone(root_inputs.recorded(work / root_inputs.STAMP))
 
     def test_a_rewritten_disk_no_longer_matches_its_record(self):
         directory, work, digests = self.volumes()
@@ -99,8 +98,7 @@ class RootInputs(unittest.TestCase):
         disk = work / 'disk.img'
         disk.write_bytes(b'rewritten')
         os.utime(disk, ns=(1, 1))
-        with self.assertRaisesRegex(ValueError, 'describes another file'):
-            self.pack['recorded_inputs'](work / root_inputs.STAMP, disk)
+        self.assertNotEqual(root_inputs.recorded(work / root_inputs.STAMP)['disk_stat'], root_inputs.disk_stat(disk))
 
     def test_the_layout_is_read_from_source_text(self):
         # ast.unparse output differs between Python releases: the identity takes each value as written in the file.

@@ -20,7 +20,7 @@ sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config
 sys.path.insert(0, str(REPO / 'image'))
 from packed_ramdisk import split
-from root_inputs import STAMP, disk_stat, recorded
+from root_inputs import disk_stat
 import system_disk
 
 
@@ -50,20 +50,11 @@ def root_code(disk):
     return hashlib.sha256(json.dumps(records, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
-def recorded_inputs(stamp, disk):
-    """The input identity the desktop build recorded for disk.img, checked to be this file's."""
-    record = recorded(stamp)
-    need(record, f'No {STAMP} beside disk.img; rebuild the desktop volumes')
-    need(record['disk_stat'] == disk_stat(disk), f'The {STAMP} beside disk.img describes another file; rebuild the desktop volumes')
-    return record['root_inputs_sha256']
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--inputs', type=Path, help='Pinned tool download cache')
     p.add_argument('--native', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--root-code-sha256', help=argparse.SUPPRESS)
-    p.add_argument('--root-inputs-sha256', help=argparse.SUPPRESS)
     p.add_argument('--installer-image', type=Path)
     p.add_argument('--disk', type=Path, help='The system disk (disk.img) the desktop build made for this layout')
     p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
@@ -114,10 +105,10 @@ def main():
                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
                    '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1',
                    '-e', f'BOARD={os.environ.get("BOARD", "piano")}']
-        # The inventory and the recorded identity name disk.img by device, inode, size and mtime: check them here,
-        # outside the container, and hand their values in.
+        # The inventory names disk.img by device, inode, size and mtime: check it here, outside the container, and hand
+        # its value in.
         disk = args.disk.resolve()
-        native_args = ['--root-code-sha256', root_code(disk), '--root-inputs-sha256', recorded_inputs(disk.parent / STAMP, disk),
+        native_args = ['--root-code-sha256', root_code(disk),
                        '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
                        '--layout', args.layout, '--disk-sectors', str(sizes['disk_sectors'])]
         if args.android_gib is not None:
@@ -160,9 +151,8 @@ def main():
     system_disk.store_header_image(out / 'disk-header.sparse', store_bytes, pages, present)
     add('disk', out / 'disk.sparse', 'disk.sparse')
     add('disk_header', out / 'disk-header.sparse', 'disk-header.sparse')
-    # The installer refuses an update over a system of other code or inputs; memory maps are built at boot.
-    version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk),
-                   root_inputs_sha256=args.root_inputs_sha256 or recorded_inputs(args.disk.parent / STAMP, args.disk))
+    # Memory maps are built at boot; update compares the installed System volume and root_code_sha256.
+    version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk))
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
     disks = payload_disks(args.payload)
     if len(disks) == 2:

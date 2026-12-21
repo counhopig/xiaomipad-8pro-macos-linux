@@ -106,6 +106,10 @@ def native(work):
     subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
                     '-Wl,--build-id=none', REPO / 'boot/installer/reboot-bootloader.S', '-o', root / 'bin/reboot-bootloader'],
                    check=True)
+    subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-O2', '-ffreestanding',
+                    '-fno-builtin', '-Wall', '-Wextra', '-Werror', '-fuse-ld=lld', '-Wl,-s', '-Wl,--build-id=none',
+                    REPO / 'boot/installer/blkstream.c', '-o', root / 'bin/blkstream'],
+                   check=True)
     sdam_of_suffix = stage0['sdam_of_suffix']
     sdam_header_offset = stage0['sdam_header_offset']
     sdam_header_b64 = base64.b64encode(bytes([stage0['sdam_header_value']])).decode('ascii')

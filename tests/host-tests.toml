@@ -1088,13 +1088,18 @@ run = "python3 tests/image/test_state_reporter.py"
 
 [[test]]
 name = "installer"
-paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/piano/board.toml"]
+paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer-pack", "tools/boot-hook.py", "boot/menu/", "boot/installer/device", "boards/piano/board.toml", "image/system_disk.py", "image/apfs-tools/scripts/apfs-add-volumes.py"]
 run = "python3 tests/installer/test_install.py"
 
 [[test]]
 name = "installer-transport"
-paths = ["tests/installer/test_transport.py", "tools/installer/", "boot/installer/server"]
+paths = ["tests/installer/test_transport.py", "tools/installer/", "boot/installer/server", "boot/installer/init"]
 run = "python3 tests/installer/test_transport.py"
+
+[[test]]
+name = "installer-blkstream"
+paths = ["tests/installer/test_blkstream.py", "boot/installer/blkstream.c", "boot/installer/server", "tools/installer/transport.py"]
+run = "python3 tests/installer/test_blkstream.py"
 
 [[test]]
 name = "boot-compose"
