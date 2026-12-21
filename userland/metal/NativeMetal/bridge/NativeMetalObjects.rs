@@ -2169,11 +2169,15 @@ pub extern "C" fn nmb_texture_new_on_surface(buffer: *mut NmbBuffer, descriptor:
     })
 }
 
-/// False where `NATIVE_METAL_YCBCR_PLANES=0` (the boot argument `gpu-ycbcr-planes=0`): every two-plane YCbCr surface texture is then
-/// made with its converted image, as before bridge patch 0035, for a comparison on the same image. Read once.
+/// False where `NATIVE_METAL_YCBCR_PLANES=0` (the boot argument `gpu-ycbcr-planes=0`) or `/private/var/ngpu/debug/no-ycbcr-planes`
+/// exists: every two-plane YCbCr surface texture is then made with its converted image, as before bridge patch 0035, for a
+/// comparison on the same image. Read once.
 fn ycbcr_planes_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("NATIVE_METAL_YCBCR_PLANES").is_none_or(|value| value != "0"))
+    *ON.get_or_init(|| {
+        std::env::var_os("NATIVE_METAL_YCBCR_PLANES").is_none_or(|value| value != "0")
+            && !std::path::Path::new("/private/var/ngpu/debug/no-ycbcr-planes").exists()
+    })
 }
 
 /// The process's two-plane YCbCr surface textures, into the caller's fourteen words: made over their planes alone, made with their

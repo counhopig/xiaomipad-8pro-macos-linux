@@ -1440,6 +1440,14 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "metal-plugin-environment"
+paths = [
+  "userland/metal/macOS-DroidVM/",
+  "tests/metal/plugin_environment.py",
+]
+run = "PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/plugin_environment.py"
+
+[[test]]
 name = "metal-oop-compiler"
 paths = ["userland/metal/NativeMetal/OopCompilerHelpers.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/test_oop_compiler.cpp"]
 run = '''
