@@ -139,8 +139,8 @@ def files(settings, originals):
     verifier = hashlib.pbkdf2_hmac('sha512', password, salt, rounds, 128)
     shadow = plistlib.dumps({'SALTED-SHA512-PBKDF2': dict(entropy=verifier, iterations=rounds, salt=salt)},
                             fmt=plistlib.FMT_BINARY)
-    # Without a Secure Enclave, a password change of a SecureToken-eligible user fails creating the SEP credential
-    # (eDSOperationFailed); DisabledTags makes the account ineligible, as on a Mac without FileVault users.
+    # DisabledTags keeps the default account on the shadow hash alone; the software SecureToken (KeyStoreStandIn aks_fv_*)
+    # serves accounts created later in System Settings.
     record = dict(name=[name], realname=[name], uid=[str(uid)], gid=['20'], home=['/' + home],
                   shell=['/bin/zsh'], generateduid=[str(uuid.uuid4()).upper()], passwd=['********'],
                   authentication_authority=[';ShadowHash;HASHLIST:<SALTED-SHA512-PBKDF2>', ';DisabledTags;SecureToken'],

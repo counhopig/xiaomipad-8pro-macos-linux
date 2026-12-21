@@ -49,6 +49,9 @@ lp-sip1 = 1
 [adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 0
+# No effaceable storage or SEP: apfs.kext then wraps container keybags with its built-in dummy key on an unencrypted
+# volume instead of failing APFSVolumeSetUnlockRecord (ENXIO) on the hardware path.
+no-effaceable-storage = 1
 
 [adt.product.u32]
 # MobileGestalt UniqueDeviceID v2 derives "%08X-%016llX" from /chosen/{chip-id,unique-chip-id}; without it,
