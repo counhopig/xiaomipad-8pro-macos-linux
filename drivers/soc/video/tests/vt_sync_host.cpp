@@ -7,6 +7,7 @@
 #include "../vt/Sm8750VideoVTContract.h"
 #include <cassert>
 #include <cstdio>
+#include <map>
 #include <mutex>
 #include <vector>
 using namespace sm8750video;
@@ -123,7 +124,7 @@ static void asynchronousRegression() {
     stream::completeHeldReply(*held5,plan,tc.sendOk);
     bool heldDemt=false;
     unsigned totalDemts=0;
-    if(!tc.invalidated)for(auto &f:hl.frames)if(f.phase!=stream::Phase::Free&&f.phase!=stream::Phase::Emitted&&f.completion.needsErrorEmit()){
+    for(auto &f:hl.frames)if(stream::exitEmit(f,false,tc.invalidated)){
       if(f.token==5)heldDemt=true;
       ++totalDemts;
       f.phase=stream::Phase::Emitted;
@@ -132,4 +133,72 @@ static void asynchronousRegression() {
     assert(totalDemts==(tc.invalidated?0u:(tc.wantHeldDemt?5u:4u)));
   }
 }
-int main(){success(0);success(2);failures();asynchronousRegression();std::puts("V9 sync host PASS selector-release reentry ACK-before-reply single-owner cancel send-failure deadline async-window4");}
+// A tile session as the worker drives it: the guest (ParavirtualizedVideoDecoder_DecodeTile, 26C5035r 0x196e1275c) emits a
+// tile itself only when its dtil send fails (0x196e12f04), never on a reply, and VideoToolbox ignores DecodeTile's status, so
+// every dtil must end in exactly one emission: the host's TDem or, for a dtil the handler refused, the guest's own.
+struct TileSession {
+  stream::Ledger ledger;
+  bool stopping=false;
+  uint64_t clock=100;
+  std::map<uint64_t,unsigned> tdem,selfEmit,errorReply;
+  // selector3. A handler error, or an immediate reply the transport lost, fails the guest's send.
+  stream::Record *dtil(uint64_t token,uint32_t flags,bool refused=false,bool held=false,bool replyLost=false) {
+    if(refused){++selfEmit[token];return nullptr;}
+    auto *f=ledger.accept(token,flags,false);assert(f);f->completion.begin(flags,200+token,clock);
+    if(!(flags&1)||held)return f;
+    if(replyLost){f->phase=stream::Phase::Emitted;f->completion.forgo();++selfEmit[token];stopping=true;return f;}
+    assert(ledger.publish(token));return f;
+  }
+  // emitCompletion: a copy failure has already recorded the session's first error.
+  bool emit(stream::Record &f,bool firstError=false) {
+    if(stopping||firstError||f.completion.expired(clock)||!f.completion.claimEmit())return false;
+    ++tdem[f.token];f.completion.sent(true);f.phase=stream::Phase::Emitted;return true;
+  }
+  void acknowledge(stream::Record &f) {
+    assert(f.completion.ack());
+    if(f.completion.synchronous)assert(f.completion.claimReply(true,clock));
+    assert(ledger.retire(f.token));
+  }
+  // The worker's exit, in its order: owed TDems, synchronous error replies, held async replies.
+  void exit(bool invalidated) {
+    stopping=true;
+    for(auto &f:ledger.frames)if(stream::exitEmit(f,true,invalidated))++tdem[f.token];
+    for(auto &f:ledger.frames)if(f.phase!=stream::Phase::Free&&f.completion.synchronous){
+      if(f.completion.claimReply(false,clock))++errorReply[f.token];
+      f.phase=stream::Phase::Emitted;
+    }
+    for(auto &f:ledger.frames)if(f.phase==stream::Phase::Admitting){
+      const auto plan=stream::heldCleanupPlan(invalidated,-12911);if(plan.error)++errorReply[f.token];
+      stream::completeHeldReply(f,plan,true);
+    }
+    for(auto &f:ledger.frames)assert(!stream::exitEmit(f,true,invalidated));
+    ledger.cancel();
+  }
+  void once(std::initializer_list<uint64_t> tokens) {for(auto t:tokens)assert(tdem[t]+selfEmit[t]==1);}
+};
+static void tiles() {
+  {TileSession t;t.dtil(1,1,true);t.exit(false);t.once({1});}                                   // refused by the handler
+  {TileSession t;auto *f=t.dtil(1,1);assert(t.emit(*f));t.acknowledge(*f);t.exit(false);t.once({1});}  // async decoded
+  {TileSession t;auto *f=t.dtil(1,0);assert(t.emit(*f));t.acknowledge(*f);t.exit(false);t.once({1});}  // sync decoded
+  {TileSession t;t.dtil(1,1,false,false,true);t.exit(false);t.once({1});}                       // its reply lost
+  for(bool invalidated:{false,true}){
+    {TileSession t;t.dtil(1,1,false,true);t.exit(invalidated);t.once({1});}                     // held reply, decoder failed
+    {TileSession t;t.dtil(1,0);t.exit(invalidated);t.once({1});assert(t.errorReply[1]==1);}     // sync, decoder failed
+    {TileSession t;auto *f=t.dtil(1,1);t.exit(invalidated);assert(!t.emit(*f));t.once({1});}    // async, no picture yet
+  }
+  {TileSession t;auto *f=t.dtil(1,0);assert(t.emit(*f));t.exit(false);t.once({1});assert(t.errorReply[1]==1);} // ACK never came
+  {TileSession t;auto *f=t.dtil(1,1);assert(!t.emit(*f,true));t.exit(false);t.once({1});}       // copy into the canvas failed
+  {TileSession t;auto *f=t.dtil(1,0);t.clock+=stream::Completion::SyncDeadlineMs;assert(!t.emit(*f));t.exit(false);t.once({1});}
+  // A full window: four published, one held, one sync, then two more admitted before the decoder fails.
+  {
+    TileSession t;std::vector<stream::Record *> r;
+    for(uint64_t i=1;i<=4;++i)r.push_back(t.dtil(i,1));
+    r.push_back(t.dtil(5,1,false,true));r.push_back(t.dtil(6,0));
+    assert(t.emit(*r[0]));t.acknowledge(*r[0]);assert(t.emit(*r[1]));
+    t.exit(false);t.once({1,2,3,4,5,6});
+  }
+  // A frame session keeps its rules: a synchronous frame completes with its reply, an invalidated one sends nothing.
+  {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(0,9,0);assert(!stream::exitEmit(f,false,false));}
+  {stream::Record f;f.phase=stream::Phase::Submitted;f.completion.begin(1,9,0);assert(!stream::exitEmit(f,false,true)&&stream::exitEmit(f,false,false));}
+}
+int main(){success(0);success(2);failures();asynchronousRegression();tiles();std::puts("V9 sync host PASS selector-release reentry ACK-before-reply single-owner cancel send-failure deadline async-window4 one-TDem-per-dtil");}

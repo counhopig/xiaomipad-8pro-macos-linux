@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <tuple>
+#include <string>
 #include <vector>
 using namespace sm8750video;
 static int failures;
@@ -28,20 +29,28 @@ struct BitWriter {
     return out;
   }
 };
-static std::vector<uint8_t> makeSps(unsigned profile=77,unsigned poc=0,unsigned refs=2,unsigned width=19,bool fields=false,bool crop=false,unsigned reorder=1,bool gaps=false) {
-  BitWriter b; b.put(profile,8);b.put(profile==66?0xc0:0x40,8);b.put(13,8);b.ue(0);b.ue(0);b.ue(poc);if(!poc)b.ue(1);
+static std::vector<uint8_t> makeSps(unsigned profile=77,unsigned poc=0,unsigned refs=2,unsigned width=19,bool fields=false,bool crop=false,unsigned reorder=1,bool gaps=false,unsigned id=0) {
+  BitWriter b; b.put(profile,8);b.put(profile==66?0xc0:0x40,8);b.put(13,8);b.ue(id);b.ue(0);b.ue(poc);if(!poc)b.ue(1);if(poc==1){b.put(0,1);b.se(-2);b.se(1);b.ue(2);b.se(2);b.se(4);}
   b.ue(refs);b.put(gaps,1);b.ue(width);b.ue(14);b.put(!fields,1);b.put(1,1);b.put(crop,1);
   b.put(1,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);b.put(0,1);
   b.put(1,1);b.put(1,1);b.ue(0);b.ue(0);b.ue(9);b.ue(9);b.ue(reorder);b.ue(refs);
   return b.nal(0x67);
 }
-static std::vector<uint8_t> makePps(bool entropy=true,unsigned groups=0,bool redundant=false,unsigned sps=0) {
-  BitWriter b;b.ue(0);b.ue(sps);b.put(entropy,1);b.put(0,1);b.ue(groups);b.ue(1);b.ue(0);b.put(1,1);b.put(2,2);
+static std::vector<uint8_t> makePps(bool entropy=true,unsigned groups=0,bool redundant=false,unsigned sps=0,unsigned id=0) {
+  BitWriter b;b.ue(id);b.ue(sps);b.put(entropy,1);b.put(0,1);b.ue(groups);b.ue(1);b.ue(0);b.put(1,1);b.put(2,2);
   b.se(-2);b.se(0);b.se(-2);b.put(1,1);b.put(0,1);b.put(redundant,1);return b.nal(0x68);
 }
 static std::vector<uint8_t> avcc(const std::vector<uint8_t> &s,const std::vector<uint8_t> &p) {
   std::vector<uint8_t> out{1,s[1],s[2],s[3],0xff,0xe1,uint8_t(s.size()>>8),uint8_t(s.size())};
   out.insert(out.end(),s.begin(),s.end());out.push_back(1);out.push_back(uint8_t(p.size()>>8));out.push_back(uint8_t(p.size()));out.insert(out.end(),p.begin(),p.end());return out;
+}
+static std::vector<uint8_t> avccSets(const std::vector<std::vector<uint8_t>> &sps,const std::vector<std::vector<uint8_t>> &pps) {
+  std::vector<uint8_t> out{1,sps[0][1],sps[0][2],sps[0][3],0xff,uint8_t(0xe0|sps.size())};
+  for(const auto *list:{&sps,&pps}){
+    if(list==&pps)out.push_back(uint8_t(pps.size()));
+    for(const auto &n:*list){out.push_back(uint8_t(n.size()>>8));out.push_back(uint8_t(n.size()));out.insert(out.end(),n.begin(),n.end());}
+  }
+  return out;
 }
 static std::vector<uint8_t> picture(const avc::Config &c,unsigned type,unsigned frame,unsigned poc,unsigned firstMb=0,bool idr=false,bool reference=true,unsigned pps=0) {
   BitWriter b;b.ue(firstMb);b.ue(type);b.ue(pps);b.put(frame,c.s.frameBits);if(idr)b.ue(0);if(!c.s.pocType)b.put(poc,c.s.pocBits);
@@ -93,9 +102,12 @@ static void streamTests() {
   }
   auto invalidFormat=formatBody;invalidFormat[8]^=1;fdsc.body=invalidFormat.data();fdsc.size=uint32_t(invalidFormat.size());CHECK(!vtcontract::sampleFormat(fdsc,wrapped));
   fdsc.body=formatBody.data();for(unsigned n=0;n<formatBody.size();++n){fdsc.size=n;CHECK(!vtcontract::sampleFormat(fdsc,wrapped));}
-  CHECK(c.same(c));avc::Config different=c;different.pps[2]^=1;CHECK(!c.same(different));
+  CHECK(c.same(c));avc::Config different=c;different.sets[different.setBytes-1]^=1;CHECK(!c.same(different));
   CHECK(!avc::config(nullptr,0,different));
-  for(auto invalid:{makeSps(100),makeSps(77,1),makeSps(77,0,17),makeSps(77,0,2,512),makeSps(77,0,2,19,true),makeSps(77,0,2,19,false,true),makeSps(77,0,2,19,false,false,17)}){
+  // POC type 1 (H.264 8.2.1.2) is the decoder's to derive: the SPS is admitted and its pictures may be reordered.
+  {auto type1=avcc(makeSps(77,1),p);avc::Config t1;CHECK(avc::config(type1.data(),uint32_t(type1.size()),t1)&&t1.pocType==1&&t1.s.maxReorder==1);
+   auto type3=avcc(makeSps(77,3),p);CHECK(!avc::config(type3.data(),uint32_t(type3.size()),t1));}
+  for(auto invalid:{makeSps(100),makeSps(77,0,17),makeSps(77,0,2,512),makeSps(77,0,2,19,true),makeSps(77,0,2,19,false,true),makeSps(77,0,2,19,false,false,17)}){
     auto bad=avcc(invalid,p);CHECK(!avc::config(bad.data(),uint32_t(bad.size()),different));
   }
   for(auto invalid:{makePps(true,1),makePps(true,0,true),makePps(true,0,false,1)}){
@@ -227,7 +239,8 @@ static void avcGapTests() {
   CHECK(vtcontract::normalize(sample.data(), uint32_t(sample.size()), normalized.data(),
                               uint32_t(normalized.size()), cfg, true) == normalized.size());
   CHECK(avc::normalized(normalized.data(), uint32_t(normalized.size()), cfg.avc));
-  CHECK(cfg.avc.spsBytes == spsBytes && !memcmp(normalized.data() + 4, record + 8, spsBytes));
+  CHECK(cfg.avc.setBytes == 8 + spsBytes + 5 && !memcmp(normalized.data(), cfg.avc.sets, cfg.avc.setBytes) &&
+        !memcmp(normalized.data() + 4, record + 8, spsBytes));
 }
 static void hevcContractTests() {
   using namespace vtwire;
@@ -546,8 +559,159 @@ static void chromiumAndSafariSampleTests() {
     CHECK(!vtcontract::inputRequest(req.data(), uint32_t(req.size()), r, &avcCfg) && !strcmp(r.decision, "protected-sample"));
   }
 }
+// The capability table's per-codec limits reach admission: VP9 to 4096 on a side and 36864 blocks (Level 5.2), the others to 8192.
+// avcC with several SPS and PPS (ISO/IEC 14496-15 5.3.3.1): all of them reach the firmware ahead of the first
+// picture, which activates them by id; a second picture geometry or an ambiguous id is refused.
+static void multiSetTests() {
+  const auto s0=makeSps(),s1=makeSps(77,0,4,19,false,false,3,false,1);
+  const auto p0=makePps(),p1=makePps(true,0,false,1,1),p2=makePps(false,0,false,0,2);
+  const auto conf=avccSets({s0,s1},{p0,p1,p2});
+  avc::Config c;CHECK(avc::config(conf.data(),uint32_t(conf.size()),c));
+  CHECK(c.s.id==0&&c.s.refs==2&&c.p.id==0&&c.dpbFrames==4);
+  CHECK(c.parameterBytes()==uint32_t(5*4+s0.size()+s1.size()+p0.size()+p1.size()+p2.size()));
+  codec::Config wrapped;CHECK(codec::parseAvc(conf.data(),uint32_t(conf.size()),wrapped)&&wrapped.dpbFrames()==4u);
+  avc::Config single;const auto one=avcc(s0,p0);CHECK(avc::config(one.data(),uint32_t(one.size()),single)&&!single.same(c)&&single.dpbFrames==2);
+  for(unsigned pps:{0u,1u,2u}){
+    std::vector<uint8_t> sample;appendNal(sample,picture(c,2,0,0,0,true,true,pps));
+    avc::Picture pic;CHECK(avc::accessUnit(sample.data(),uint32_t(sample.size()),c,&pic)&&pic.idr);
+    std::vector<uint8_t> out(sample.size()+c.parameterBytes());
+    CHECK(vtcontract::normalize(sample.data(),uint32_t(sample.size()),out.data(),uint32_t(out.size()),wrapped,true)==out.size()&&
+          !memcmp(out.data(),c.sets,c.setBytes)&&avc::normalized(out.data(),uint32_t(out.size()),c));
+  }
+  for(unsigned n=0;n<conf.size();++n){avc::Config bad;CHECK(!avc::config(conf.data(),n,bad)&&!bad.valid());}
+  for(const auto &bad:{avccSets({s0,makeSps(77,0,2,20,false,false,1,false,1)},{p0}),avccSets({s0,s0},{p0}),
+                       avccSets({s0},{p0,makePps(false)}),avccSets({s0},{p0,p1}),avccSets({s0},{})}){
+    avc::Config out;CHECK(!avc::config(bad.data(),uint32_t(bad.size()),out)&&!out.valid());
+  }
+  // The public BV1sF1rzWERJ High-profile record (avcGapTests) with a second PPS, before its 4:2:0 8-bit extension.
+  const uint8_t record[]={
+    0x01,0x64,0x00,0x33,0xff,0xe1,0x00,0x23,0x27,0x64,0x00,0x33,0xac,0x13,0x1a,0x58,
+    0x4c,0x14,0x79,0x7f,0xfd,0x51,0x81,0x51,0x0d,0xa8,0x08,0x08,0x0a,0x00,0x00,0x03,
+    0x00,0x02,0x00,0x00,0x03,0x00,0x78,0x1e,0x2c,0x49,0x0b,0x01,0x00,0x05,0x28,0xee,
+    0x02,0xbc,0xb0,0xfd,0xf8,0xf8,0x00,
+  };
+  std::vector<uint8_t> two(record,record+43);two.push_back(2);two.insert(two.end(),record+44,record+51);
+  const auto high=makePps(true,0,false,0,1);two.push_back(0);two.push_back(uint8_t(high.size()));two.insert(two.end(),high.begin(),high.end());
+  two.insert(two.end(),record+51,record+55);
+  avc::Config real,realOne;
+  CHECK(avc::config(two.data(),uint32_t(two.size()),real)&&avc::config(record,sizeof record,realOne));
+  CHECK(real.s.width==296&&real.s.height==640&&real.dpbFrames==realOne.dpbFrames&&real.hfiProfile()==4&&real.hfiLevel()==15&&
+        real.setBytes==realOne.setBytes+4+high.size()&&!memcmp(real.sets,realOne.sets,realOne.setBytes));
+}
+// 4:2:2 and 4:4:4 (High 4:2:2 and High 4:4:4 Predictive, or High mislabelled) are not what the decoder does: the
+// format is refused before a session starts. 4:2:0 High is the control.
+static void chromaTests() {
+  for(unsigned profile:{100u,122u,244u})for(unsigned chroma:{1u,2u,3u}){
+    BitWriter b;b.put(profile,8);b.put(0,8);b.put(40,8);b.ue(0);b.ue(chroma);if(chroma==3)b.put(0,1);b.ue(0);b.ue(0);b.put(0,1);b.put(0,1);
+    b.ue(0);b.ue(0);b.ue(2);b.ue(1);b.put(0,1);b.ue(119);b.ue(67);b.put(1,1);b.put(1,1);b.put(0,1);b.put(0,1);
+    const auto sps=b.nal(0x67),conf=avcc(sps,makePps());const bool decodable=profile==100&&chroma==1;
+    avc::Sps parsed;codec::Config cfg;
+    CHECK(avc::sps(sps.data(),uint32_t(sps.size()),parsed)==decodable);
+    CHECK(codec::parseAvc(conf.data(),uint32_t(conf.size()),cfg)==decodable&&cfg.valid()==decodable);
+  }
+}
+// dtil as ParavirtualizedVideoDecoder_DecodeTile (26C5035r 0x196e1275c) writes it: ,til s64, ,tco =32p, ,tcd =32s, ,uui, ,opb
+// =32p, ,dfl and ,sbf; a VTInt32Point or Size is two big-endian int32 (the type's FourCC as its bytes, then rev of each).
+static std::vector<uint8_t> tileRequest(const std::vector<uint8_t> &sample,vtcontract::Placement at,uint32_t flags=1,uint32_t drop=0,
+                                        uint32_t retype=0,bool negative=false) {
+  using namespace vtwire;
+  uint8_t uuid[16]={},canvas[16]={9,8,7,6,5,4,3,2,1,0,1,2,3,4,5,6},head[512]={};Writer w(head,sizeof head);
+  w.header(cc("dtil"),FlagRequest,uuid,31);
+  auto pair=[&](uint32_t key,uint32_t type,uint32_t a,uint32_t b){
+    if(key==drop)return;
+    uint8_t v[8];put32(v,negative?uint32_t(-int32_t(a+2)):a);put32(v+4,b);w.raw(key,key==retype?cc("=s64"):type,v,8);
+  };
+  if(drop!=cc(",til"))w.s64(cc(",til"),77);
+  pair(cc(",tco"),cc("=32p"),at.x,at.y);pair(cc(",tcd"),cc("=32s"),at.width,at.height);
+  if(drop!=cc(",uui"))w.uuid(cc(",uui"),canvas);
+  pair(cc(",opb"),cc("=32p"),at.dx,at.dy);w.u32(cc(",dfl"),flags);
+  std::vector<uint8_t> body;uint32_t count=1,bytes=uint32_t(sample.size());
+  appendAtom(body,cc("nsmp"),&count,4);appendAtom(body,cc("ssiz"),&bytes,4);appendAtom(body,cc("sdat"),sample.data(),bytes);
+  std::vector<uint8_t> sbuf;appendAtom(sbuf,cc("sbuf"),body.data(),uint32_t(body.size()));
+  std::vector<uint8_t> request(head,head+w.size());const auto at0=request.size();request.resize(at0+16+sbuf.size());
+  put32(request.data()+at0,uint32_t(16+sbuf.size()));put32(request.data()+at0+4,cc("para"));put32(request.data()+at0+8,cc(",sbf"));
+  put32(request.data()+at0+12,cc("=sbf"));memcpy(request.data()+at0+16,sbuf.data(),sbuf.size());
+  return request;
+}
+static void tileTests() {
+  using namespace vtwire;
+  hevcfixture::Fixture tile(8,true,512,512);codec::Config cfg;
+  CHECK(codec::parseHevc(tile.hvcc.data(),uint32_t(tile.hvcc.size()),cfg));
+  std::vector<uint8_t> sample;hevcfixture::append(sample,tile.slice());
+  const vtcontract::Placement edge{0,0,448,464,3584,2560};
+  for(uint32_t flags:{0u,1u}){
+    auto request=tileRequest(sample,edge,flags);vtcontract::InputReport r;
+    CHECK(vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,&cfg,true)&&r.token==77&&r.flags==flags&&r.picture.idr);
+    CHECK(r.at.x==0&&r.at.y==0&&r.at.width==448&&r.at.height==464&&r.at.dx==3584&&r.at.dy==2560&&r.canvas[0]==9&&r.canvas[15]==6);
+    CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,&cfg,false)); // no ,frm: not a frame
+  }
+  auto frame=frameRequest(sample);vtcontract::InputReport r;
+  CHECK(!vtcontract::inputRequest(frame.data(),uint32_t(frame.size()),r,&cfg,true));       // no ,til: not a tile
+  for(uint32_t key:{cc(",til"),cc(",tco"),cc(",tcd"),cc(",uui"),cc(",opb")}){
+    auto missing=tileRequest(sample,edge,1,key);CHECK(!vtcontract::inputRequest(missing.data(),uint32_t(missing.size()),r,&cfg,true));
+  }
+  for(uint32_t key:{cc(",tco"),cc(",tcd"),cc(",opb")}){
+    auto retyped=tileRequest(sample,edge,1,0,key);CHECK(!vtcontract::inputRequest(retyped.data(),uint32_t(retyped.size()),r,&cfg,true));
+  }
+  auto negative=tileRequest(sample,edge,1,0,0,true);CHECK(!vtcontract::inputRequest(negative.data(),uint32_t(negative.size()),r,&cfg,true));
+  // The crop lies in the decoded picture, at even offsets; the canvas side is judged with the canvas (placement()).
+  for(const vtcontract::Placement bad:{vtcontract::Placement{2,0,512,512,0,0},vtcontract::Placement{0,0,513,2,0,0},vtcontract::Placement{0,0,0,2,0,0},
+                                       vtcontract::Placement{1,0,2,2,0,0},vtcontract::Placement{0,0,2,2,3,0},vtcontract::Placement{0,0,2,2,0,5}}){
+    auto request=tileRequest(sample,bad);CHECK(!vtcontract::inputRequest(request.data(),uint32_t(request.size()),r,&cfg,true));
+  }
+  auto odd=tileRequest(sample,vtcontract::Placement{0,0,511,1,0,0});CHECK(vtcontract::inputRequest(odd.data(),uint32_t(odd.size()),r,&cfg,true));
+  // A dtil over 2 MiB arrives as fragments of the same type (26C5035r 0x196e12af0); a dfrm cannot finish it.
+  {
+    const auto whole=tileRequest(sample,edge);Param sbf;CHECK(param(whole.data(),uint32_t(whole.size()),cc(",sbf"),sbf));
+    const size_t paraAt=size_t(sbf.value-16-whole.data()),half=sbf.size/2;
+    auto chunk=[&](const uint8_t *bytes,size_t n,bool meta,uint32_t flags){
+      std::vector<uint8_t> out(whole.begin(),whole.begin()+(meta?paraAt:HeaderBytes));put32(out.data()+12,flags);
+      const auto at=out.size();out.resize(at+16+n);put32(out.data()+at,uint32_t(16+n));put32(out.data()+at+4,cc("para"));
+      put32(out.data()+at+8,cc(",sbf"));put32(out.data()+at+12,cc("=sbf"));memcpy(out.data()+at+16,bytes,n);return out;
+    };
+    const auto first=chunk(sbf.value,half,true,FlagFragment),last=chunk(sbf.value+half,sbf.size-half,false,FlagRequest);
+    auto alloc=[](uint32_t n)->void*{return malloc(n);};auto release=[](void *p,uint32_t){free(p);};
+    vtcontract::FragmentAssembler frag;
+    CHECK(!frag.push(first.data(),uint32_t(first.size()),false,alloc,release));
+    CHECK(!frag.push(last.data(),uint32_t(last.size()),true,alloc,release));
+    CHECK(vtcontract::inputRequest(frag.buf,frag.totalBytes(),r,&cfg,true)&&r.token==77&&r.at.dx==3584);
+    frag.reset(release);
+    auto frameLast=last;put32(frameLast.data()+8,cc("dfrm"));
+    CHECK(!frag.push(first.data(),uint32_t(first.size()),false,alloc,release));
+    CHECK(frag.push(frameLast.data(),uint32_t(frameLast.size()),true,alloc,release));
+    frag.reset(release);
+  }
+  // TDsr: the canvas is the decoder's output format, and the tile requirements VideoToolbox's keys name.
+  for(uint32_t format:{cc("420v"),cc("xf20")}){
+    Plist p;const int cba=vtcontract::canvasAttributes(p,format),tdr=vtcontract::tileRequirements(p,*caps::findById(codec::CodecId::Hevc));
+    const int top[]={cba,tdr};const int all=p.array(top,2);
+    uint8_t bytes[2048];const uint32_t n=p.write(all,bytes,sizeof bytes);CHECK(n&&n<sizeof bytes);
+    const std::string text(reinterpret_cast<const char *>(bytes),n);
+    for(const char *key:{"PixelFormatType","IOSurfaceProperties","TileWidthPixelAlignment","TileHeightPixelAlignment","TileByteAlignment",
+                         "MinimumTileWidth","MaximumTileHeight","MinimumDecodableWidth","DecoderCanClipEdges","MaximumCanvasWidth",
+                         "MaximumCanvasRowBytes"})CHECK(text.find(key)!=std::string::npos);
+  }
+}
+static void codecLimitTests()
+{
+  const auto &vp9 = *caps::findById(caps::CodecId::Vp9), &hevc = *caps::findById(caps::CodecId::Hevc);
+  CHECK(caps::dimensionsSupported(vp9, 4096, 2304) && !caps::dimensionsSupported(vp9, 4096, 2320));
+  CHECK(!caps::dimensionsSupported(vp9, 4112, 2048) && !caps::dimensionsSupported(vp9, 8192, 4320));
+  CHECK(caps::dimensionsSupported(hevc, 8192, 4320) && vp9.maxSessions == 6 && hevc.maxSessions == 16);
+  CHECK(vp9.maxLevel == 52);
+  uint8_t vpcc[12] = {1, 0, 0, 0, 0, 51, 0x80, 1, 1, 1, 0, 0};
+  codec::Config c;
+  CHECK(codec::parseVp9(vpcc, sizeof vpcc, 3840, 2160, c) && codec::nativeAdmitted(c));
+  CHECK(!codec::parseVp9(vpcc, sizeof vpcc, 7680, 4320, c));
+  vpcc[5] = 60;
+  CHECK(codec::parseVp9(vpcc, sizeof vpcc, 3840, 2160, c) && !codec::nativeAdmitted(c));
+}
+
 int main() {
-  avcGapTests();
+  codecLimitTests();
+  avcGapTests();tileTests();
+  chromaTests();
+  multiSetTests();
   streamTests();hevcContractTests();chromiumAndSafariSampleTests();capabilitiesTests();vp9AndAv1ContractTests();
   uint8_t sample[252], au[287];
   vtwire::put32(sample,248); memcpy(sample+4,session::kAccessUnit+38,248);

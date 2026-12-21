@@ -218,11 +218,13 @@ static void iso14496Tests() {
   // HEVC Main Still Picture (profile=3, HFI enum 1, H.265 Annex A.3.4 maxDpb=1/reorder=0):
   // 8-bit with bit 36 (general_one_picture_only_constraint_flag, 0xb010) accepted when compat[2]==1
   // (0x70000000), rejected when compat[2]==0 (0x50000000) per H.265 §7.3.3, and 10-bit rejected.
-  struct StillCase { unsigned bits; uint32_t compat; bool expectOk; };
+  // A non-zero default display window (H.265 E.3.1, presentation metadata) is admitted with the conformance window as output.
+  struct StillCase { unsigned bits; uint32_t compat; bool expectOk; bool window; };
   for (const auto &sc : {
-      StillCase{8u, 0x70000000u, true},
-      StillCase{8u, 0x50000000u, false},
-      StillCase{10u, 0x70000000u, false},
+      StillCase{8u, 0x70000000u, true, false},
+      StillCase{8u, 0x70000000u, true, true},
+      StillCase{8u, 0x50000000u, false, false},
+      StillCase{10u, 0x70000000u, false, false},
   }) {
     auto writeStillPtl = [&](Writer &w, uint32_t compat) {
       w.put(0, 2); w.put(0, 1); w.put(3, 5); w.put(compat, 32);
@@ -238,7 +240,10 @@ static void iso14496Tests() {
     s.put(0, 1); s.put(0, 1); s.put(1, 1);
     // VUI present with aspect_ratio_info_present_flag=1, aspect_ratio_idc=0 (Unspecified, H.265 Table E.1).
     s.put(1, 1); s.put(1, 1); s.put(0, 8);
-    s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1);
+    s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1); s.put(0, 1);
+    s.put(sc.window, 1);
+    if (sc.window) { s.ue(2); s.ue(2); s.ue(4); s.ue(4); }
+    s.put(0, 1); s.put(0, 1);
     s.put(0, 1); s.end();
     const Bytes sps = s.nal(33);
     Bytes hvcc = {1, 3, uint8_t(sc.compat >> 24), 0, 0, 0, 0xb0, 0x10, 0, 0, 0, 0, 90,
@@ -251,7 +256,7 @@ static void iso14496Tests() {
     c::Config out;
     if (sc.expectOk) {
       assert(c::parseHevc(hvcc.data(), hvcc.size(), out) && out.valid() && out.s.profile == 3 && out.hfiProfile() == 1);
-      assert(out.s.maxDpb == 1 && out.s.maxReorder == 0);
+      assert(out.s.maxDpb == 1 && out.s.maxReorder == 0 && out.s.width == 1920 && out.s.height == 1080);
     } else {
       assert(!c::parseHevc(hvcc.data(), hvcc.size(), out));
     }
@@ -276,4 +281,106 @@ static void iso14496Tests() {
     assert(sm8750video::avc::sps(nal.data(), nal.size(), parsed) && parsed.width == 1920 && parsed.height == 1088);
   }
 }
-int main(int argc, char **argv) { unit(); x265Tests(); iso14496Tests(); if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1); }
+// Records built field by field: several sets, other chroma formats, PPS slice syntax.
+static Bytes vpsWith(unsigned id) {
+  Writer v; v.put(id, 4); v.put(3, 2); v.put(0, 6); v.put(0, 3); v.put(1, 1); v.put(0xffff, 16); ptl(v, 8);
+  ordering(v); v.put(0, 6); v.ue(0); v.put(0, 1); v.put(0, 1); v.end(); return v.nal(32);
+}
+static void rext(Writer &w) { w.put(0, 2); w.put(0, 1); w.put(4, 5); w.put(0x08000000, 32); w.put(0x9000, 16); w.put(0, 32); w.put(120, 8); }
+static Bytes spsWith(unsigned id, unsigned vps, unsigned width = 1920, unsigned height = 1080, unsigned pocMinus4 = 4,
+                     unsigned depth = 8, unsigned chroma = 1, bool rangeProfile = false) {
+  Writer s; s.put(vps, 4); s.put(0, 3); s.put(1, 1); if (rangeProfile) rext(s); else ptl(s, depth);
+  s.ue(id); s.ue(chroma); if (chroma == 3) s.put(0, 1);
+  s.ue(width); s.ue(height); s.put(0, 1);
+  s.ue(depth - 8); s.ue(depth - 8); s.ue(pocMinus4); ordering(s); s.ue(0); s.ue(3); s.ue(0); s.ue(3); s.ue(0); s.ue(0);
+  s.put(0, 1); s.put(1, 1); s.put(0, 1); s.put(0, 1); s.ue(1); s.ue(1); s.ue(0); s.ue(0); s.put(1, 1);
+  s.put(0, 1); s.put(0, 1); s.put(1, 1); s.put(0, 1); s.put(0, 1); s.end(); return s.nal(33);
+}
+static Bytes ppsWith(unsigned id, unsigned sps, unsigned extraBits = 0, bool outputFlag = false) {
+  Writer p; p.ue(id); p.ue(sps); p.put(0, 1); p.put(outputFlag, 1); p.put(extraBits, 3); p.put(0, 1); p.put(0, 1); p.ue(0); p.ue(0); p.se(0);
+  p.put(0, 1); p.put(0, 1); p.put(0, 1); p.se(0); p.se(0); p.put(0, 1); p.put(0, 1); p.put(0, 1); p.put(0, 1);
+  p.put(0, 1); p.put(1, 1); p.put(0, 1); p.put(0, 1); p.put(0, 1); p.put(0, 1); p.ue(0); p.put(0, 1); p.put(0, 1); p.end(); return p.nal(34);
+}
+static Bytes record(const std::vector<std::pair<unsigned, std::vector<Bytes>>> &arrays, unsigned depth = 8, unsigned chroma = 1, uint8_t profile = 1) {
+  Bytes out = {1, profile, uint8_t(profile == 4 ? 0x08 : 0x40), 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 120, 0xf0, 0, 0xfc,
+               uint8_t(0xfc | chroma), uint8_t(0xf8 + depth - 8), uint8_t(0xf8 + depth - 8), 0, 0, 0x0f, uint8_t(arrays.size())};
+  for (const auto &array : arrays) {
+    out.push_back(0x80 | array.first); out.push_back(uint8_t(array.second.size() >> 8)); out.push_back(uint8_t(array.second.size()));
+    for (const auto &n : array.second) { out.push_back(uint8_t(n.size() >> 8)); out.push_back(uint8_t(n.size())); out.insert(out.end(), n.begin(), n.end()); }
+  }
+  return out;
+}
+// 4:2:2 and 4:4:4 (Range Extensions, or mislabelled Main) are not what the decoder does: the format is refused before a
+// session starts. The same record in 4:2:0 is the control.
+static void chromaTests() {
+  const Bytes vps0 = vpsWith(0), pps0 = ppsWith(0, 0), control = record({{32, {vps0}}, {33, {spsWith(0, 0)}}, {34, {pps0}}});
+  c::Config cfg; assert(c::parseHevc(control.data(), control.size(), cfg) && cfg.valid());
+  for (unsigned chroma : {2u, 3u}) for (bool rangeProfile : {true, false}) {
+    const Bytes bad = record({{32, {vps0}}, {33, {spsWith(0, 0, 1920, 1080, 4, 8, chroma, rangeProfile)}}, {34, {pps0}}}, 8, chroma,
+                             rangeProfile ? 4 : 1);
+    c::Config out; assert(!c::parseHevc(bad.data(), bad.size(), out) && !out.valid());
+  }
+  std::cout << "HEVC_CHROMA_PASS 422_444_refused=1\n";
+}
+// hvcC records with several parameter sets (ISO/IEC 14496-15 8.3.3.1): all go to the firmware and each slice
+// header is read with the PPS it names.
+// The first slice of a picture through slice_pic_order_cnt_lsb, as parseFirstSlicePoc reads it.
+static Bytes sliceWith(unsigned type, unsigned pps, unsigned extraBits, bool outputFlag, unsigned pocBits, unsigned poc) {
+  Writer w; w.put(1, 1); if (type >= 16) w.put(0, 1); w.ue(pps); w.put(0, extraBits); w.ue(type == 19 ? 2 : 1);
+  if (outputFlag) w.put(1, 1);
+  if (type != 19 && type != 20) { w.put(poc, pocBits); w.put(1, 1); }
+  w.se(0); w.ue(0); w.end(); w.put(0x80, 8); return w.nal(type);
+}
+static void multiSetTests() {
+  const Bytes vps0 = vpsWith(0), vps1 = vpsWith(1);
+  const Bytes sps0 = spsWith(0, 0), sps1 = spsWith(1, 1, 1920, 1080, 6);
+  const Bytes pps0 = ppsWith(0, 0), pps1 = ppsWith(1, 1, 2, true), pps2 = ppsWith(2, 0, 1);
+  const Bytes sei{78, 1, 5, 1, 0, 0x80};
+  const Bytes rec = record({{32, {vps0, vps1}}, {33, {sps0, sps1}}, {34, {pps0, pps1, pps2}}, {39, {sei}}});
+  c::Config cfg; assert(c::parseHevc(rec.data(), rec.size(), cfg) && cfg.valid());
+  assert(cfg.s.width == 1920 && cfg.s.height == 1080 && cfg.hevc.s.id == 0 && cfg.hevc.v.id == 0 && cfg.hevc.p.id == 0 && cfg.s.pocBits == 8);
+  uint32_t setBytes = 0;
+  for (const auto *n : {&vps0, &vps1, &sps0, &sps1, &pps0, &pps1, &pps2}) setBytes += 4 + n->size();
+  assert(cfg.parameterBytes() == setBytes);
+  Fixture f; c::Config single; assert(c::parseHevc(f.hvcc.data(), f.hvcc.size(), single) && !cfg.same(single));
+  c::Config again; assert(c::parseHevc(rec.data(), rec.size(), again) && cfg.same(again));
+  // Each picture is read with the PPS its first slice names, and that PPS's SPS.
+  struct Case { unsigned type, pps, extra; bool output; unsigned bits, poc; };
+  for (const Case &k : {Case{19, 0, 0, false, 8, 0}, Case{1, 0, 0, false, 8, 200}, Case{1, 1, 2, true, 10, 1000},
+                        Case{19, 1, 2, true, 10, 0}, Case{1, 2, 1, false, 8, 77}}) {
+    Bytes au; append(au, sliceWith(k.type, k.pps, k.extra, k.output, k.bits, k.poc)); c::Picture picture;
+    assert(c::accessUnit(au.data(), au.size(), cfg, &picture) && picture.hasPoc && picture.pocBits == k.bits && picture.pocLsb == k.poc);
+    Bytes out(au.size() + cfg.parameterBytes());
+    assert(c::normalize(au.data(), au.size(), out.data(), out.size(), cfg, true) == out.size() &&
+           !memcmp(out.data(), cfg.hevc.sets, cfg.hevc.setBytes) && c::normalized(out.data(), out.size(), cfg));
+  }
+  Bytes unknownPps; append(unknownPps, sliceWith(1, 3, 0, false, 8, 1)); assert(!c::accessUnit(unknownPps.data(), unknownPps.size(), cfg));
+  for (size_t size = 0; size < rec.size(); ++size) { c::Config bad; assert(!c::parseHevc(rec.data(), size, bad) && !bad.valid()); }
+  // Refused: a second picture geometry or depth, duplicate ids, a set naming an absent one, a type split over two arrays.
+  for (const auto &bad : {
+         record({{32, {vps0}}, {33, {sps0, spsWith(1, 0, 1280, 720)}}, {34, {pps0}}}),
+         record({{32, {vps0}}, {33, {sps0, sps0}}, {34, {pps0}}}),
+         record({{32, {vps0, vps0}}, {33, {sps0}}, {34, {pps0}}}),
+         record({{32, {vps0}}, {33, {sps0}}, {34, {pps0, ppsWith(0, 0, 1)}}}),
+         record({{32, {vps0}}, {33, {sps0}}, {34, {pps0, ppsWith(1, 1)}}}),
+         record({{32, {vps0}}, {33, {sps0, spsWith(1, 1)}}, {34, {pps0}}}),
+         record({{32, {vps0}}, {33, {sps0}}, {34, {pps0}}, {34, {ppsWith(1, 0)}}})}) {
+    c::Config out; assert(!c::parseHevc(bad.data(), bad.size(), out) && !out.valid());
+  }
+  // The DPB is sized for the largest of the SPSs.
+  {
+    Writer s; s.put(0, 4); s.put(0, 3); s.put(1, 1); ptl(s, 8); s.ue(1); s.ue(1); s.ue(1920); s.ue(1080); s.put(0, 1);
+    s.ue(0); s.ue(0); s.ue(4); s.put(0, 1); s.ue(2); s.ue(1); s.ue(0); s.ue(0); s.ue(3); s.ue(0); s.ue(3); s.ue(0); s.ue(0);
+    s.put(0, 1); s.put(1, 1); s.put(0, 1); s.put(0, 1); s.ue(1); s.ue(1); s.ue(0); s.ue(0); s.put(1, 1);
+    s.put(0, 1); s.put(0, 1); s.put(1, 1); s.put(0, 1); s.put(0, 1); s.end();
+    const Bytes small = s.nal(33), mixed = record({{32, {vps0}}, {33, {small, sps0}}, {34, {ppsWith(0, 1), ppsWith(1, 0)}}});
+    c::Config out; assert(c::parseHevc(mixed.data(), mixed.size(), out) && out.hevc.s.maxDpb == 3 && out.s.maxDpb == 6 && out.s.maxReorder == 2);
+  }
+  std::cout << "HEVC_MULTISET_PASS vps=2 sps=2 pps=3 per-slice-pps=1\n";
+}
+int main(int argc, char **argv) {
+  unit(); x265Tests(); iso14496Tests();
+  chromaTests();
+  multiSetTests();
+  if (argc == 3) corpus(argv[1], argv[2]); else assert(argc == 1);
+}

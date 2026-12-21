@@ -22,6 +22,7 @@ BINARIES = (
     'usr/local/bin/piano-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
     'usr/local/libexec/piano-osk', 'usr/local/libexec/piano-thermald',
     'usr/local/libexec/PianoCameraExtension.systemextension/Contents/MacOS/PianoCameraExtension',
+    'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService',
 )
 DEV_BINARIES = ('usr/local/bin/piano-bt-probe', 'usr/local/bin/piano-abi-probe')
 REQUIRED = (
@@ -34,6 +35,8 @@ REQUIRED = (
     'Applications/HardwareDiag.app/Contents/Resources/AppIcon.icns',
     'usr/local/libexec/PianoCameraExtension.systemextension/Contents/Info.plist',
     'usr/local/libexec/PianoCameraExtension.systemextension/Contents/_CodeSignature/CodeResources',
+    'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/Info.plist',
+    'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/_CodeSignature/CodeResources',
     'Library/LaunchDaemons/org.piano.sm8750-usb-shell.plist',
     'Library/LaunchDaemons/org.piano.thermald.plist',
     'Library/LaunchDaemons/org.piano.camera.extension.plist',
@@ -87,10 +90,13 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'torch', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag')),
+        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'torch', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag', 'video-service')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/PianoCameraABI.h',
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/CameraIsp.h',
+        # The video service's Info.plist is the video driver's decoder list, built from its sources.
+        *sorted(p for p in (PROJECT / 'drivers/soc/video').rglob('*')
+                if p.is_file() and 'tests' not in p.relative_to(PROJECT).parts),
     ]
     if sys.platform == 'darwin':
         paths.append(PROJECT / 'tools/build-support/darling_macos.py')
@@ -135,6 +141,8 @@ def _container_compile():
     subprocess.run([sys.executable, PROJECT / 'userland/diag/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     subprocess.run([sys.executable, PROJECT / 'userland/bt-probe/build.py', work], check=True,
+                   env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
+    subprocess.run([sys.executable, PROJECT / 'userland/video-service/build.py', work], check=True,
                    env=dict(os.environ, SDK=sdk, CC=cc, LD=ld, SIGNER=signer))
     abi_src = PROJECT / 'userland/abi-probe/piano-abi-probe.c'
     abi_obj = work / 'piano-abi-probe.o'

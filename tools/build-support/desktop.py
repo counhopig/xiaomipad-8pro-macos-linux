@@ -30,6 +30,7 @@ PROJECT_MOUNTS = (
     'System/Library/Extensions',
     'System/Library/LaunchAgents',
     'System/Library/LaunchDaemons',
+    'System/Library/Video/Plug-Ins',
     'opt/piano',
 )
 # Shared Data directories stay writable: a component staged in one goes to the image's tree, and the paths text files name are

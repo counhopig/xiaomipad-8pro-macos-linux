@@ -361,7 +361,7 @@ int ensureNativePrepared(EncHostSession *s)
   if (prepRc) {
     sm8750_video_native_enc_close(s->native);
     s->native = 0;
-    return kEncodeMalfunction;
+    return prepRc == -16 ? kEncoderBusy : kEncodeMalfunction;
   }
   s->avccScratchCap = s->geom.bitstream;
   s->sbufScratchCap = s->geom.bitstream + 4096u;
@@ -710,6 +710,11 @@ void sm8750_video_vtenc_destroy(void **sessionSlot)
   teardownEncSession(s);
   IOLockFree(s->lock);
   delete s;
+}
+
+bool sm8750_video_vtenc_owns(const void *session, const uint8_t uuid[16])
+{
+  return session && !memcmp(static_cast<const EncHostSession *>(session)->uuid, uuid, 16);
 }
 
 int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,

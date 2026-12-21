@@ -22,7 +22,7 @@ struct Config {
   uint32_t color = 0x14000003; // unspecified video-signal, limited range
   uint32_t maxDpb = 11;
 
-  bool valid() const { return rawBytes >= 12 && caps::dimensionsSupported(width, height); }
+  bool valid() const { return rawBytes >= 12 && caps::dimensionsSupported(*caps::findById(caps::CodecId::Vp9), width, height); }
   bool same(const Config &c) const {
     return valid() && c.valid() && width == c.width && height == c.height &&
            rawBytes == c.rawBytes && !memcmp(raw, c.raw, rawBytes);
@@ -57,7 +57,7 @@ struct Config {
 inline bool config(const uint8_t *p, uint32_t n, uint32_t width, uint32_t height, Config &c) {
   memset(&c, 0, sizeof(c));
   c.color = 0x14000003u;
-  if (!p || n < 12 || n > MaxConfigBytes || !caps::dimensionsSupported(width, height)) return false;
+  if (!p || n < 12 || n > MaxConfigBytes || !caps::dimensionsSupported(*caps::findById(caps::CodecId::Vp9), width, height)) return false;
   if (p[0] != 1) return false; // only vpcC v1
   const uint32_t profile = p[4];
   const uint32_t level = p[5];

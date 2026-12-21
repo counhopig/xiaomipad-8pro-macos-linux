@@ -28,8 +28,9 @@ struct Buffer {
   uint32_t type = 0, index = 0, off = 0, capacity = 0, size = 0, port = 0;
   uint32_t extIova = 0;
   int extSlot = -1;
+  uint32_t base = kArenaBase;
   bool queued = false, pendingRelease = false, readonly = false, released = false;
-  uint32_t iova() const { return extIova ? extIova : kArenaBase + off; }
+  uint32_t iova() const { return extIova ? extIova : base + off; }
 };
 struct Layout {
   Buffer buf[kSlots] = {};
@@ -41,6 +42,15 @@ struct Layout {
   unsigned rawCount = kMaxN;
   CodecGeometry geo;
   CodecGeometry initGeo;
+  // Where the session's arena sits: its IOVA in the shared bank and the CPU's view of it.
+  uint32_t iovaBase = kArenaBase;
+  volatile uint8_t *cpu = nullptr;
+  void place(uint32_t iova, volatile uint8_t *arena)
+  {
+    iovaBase = iova;
+    cpu = arena;
+    for (unsigned i = 0; i < used; ++i) buf[i].base = iova;
+  }
   uint32_t arenaLimit() const { return kArenaBytes; }
   uint32_t arenaBytes() const {
     if (!general) return kAvcArenaBytes;
@@ -66,6 +76,7 @@ struct Layout {
       return false;
     Buffer &b = buf[used++];
     b = Buffer{};
+    b.base = iovaBase;
     b.type = type;
     b.index = index;
     b.off = uint32_t(off);

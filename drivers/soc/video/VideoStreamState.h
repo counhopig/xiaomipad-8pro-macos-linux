@@ -46,6 +46,8 @@ struct Completion {
   }
   bool expired(uint64_t now) const {return synchronous&&!replied&&now>=deadline;}
   bool claimEmit() {if(emitAttempted||replied)return false;emitAttempted=true;return true;}
+  // The request failed back to the caller, whose own error path completes it.
+  void forgo() {emitAttempted=true;}
   void sent(bool ok) {emitSent=ok;if(!ok)failed=true;}
   bool needsErrorEmit() const {return !synchronous&&!emitSent;}
   bool ack() {if(!emitSent||acknowledged||replied)return false;acknowledged=true;return true;}
@@ -63,6 +65,15 @@ struct Record {
   Phase phase = Phase::Free;
   Completion completion;
 };
+// Whether a stopping session still sends a record its error completion. A synchronous frame completes with its error reply
+// and an invalidated session sends no frame. A tile's caller (VTTileDecompressionSession, 26C5035r 0x196dfcc84) ignores
+// DecodeTile's status, so every tile the host accepted gets exactly one completion whatever stopped the session; claim
+// it before any error reply, which would otherwise own the record.
+inline bool exitEmit(Record &f, bool tiles, bool invalidated) {
+  if (f.phase == Phase::Free) return false;
+  if (tiles) return f.completion.claimEmit();
+  return !invalidated && f.phase != Phase::Emitted && f.completion.needsErrorEmit();
+}
 inline void completeHeldReply(Record &f, const HeldReplyPlan &plan, bool sent) {
   // Only leave the token eligible for cleanup Demt when the deferred dfrm
   // admission reply was both planned and actually delivered on the transport.
@@ -150,17 +161,5 @@ struct Guest {
   bool expired(uint64_t now) const {return type&&!replied&&now>=deadline;}
   void clear(){request=deadline=0;type=0;replied=false;}
   void cancel(){clear();stopped=true;}
-};
-// Exclusivity is independent of per-picture credits. Quiesce failure is sticky.
-struct Owner {
-  enum Phase { Idle, Reserved, Running, Closing, Poisoned } phase = Idle;
-  uint32_t id=0, serial=0;
-  bool owns(uint32_t s) const {return s&&s==id&&(phase==Reserved||phase==Running);}
-  int acquire(uint32_t *s) {if(!s)return -22;if(phase!=Idle||serial==0xffff)return -16;*s=id=0x56360000u|++serial;phase=Reserved;return 0;}
-  bool start(uint32_t s) {if(!owns(s)||phase!=Reserved)return false;phase=Running;return true;}
-  int closing(uint32_t s,bool loans) {if(!owns(s))return -22;if(loans)return -16;phase=Closing;return 0;}
-  // DMA release proves memory safety, not a healthy device. A failed session
-  // must never bootstrap a new physical core in this boot.
-  void closed(bool held,int error=0) {if(phase!=Closing)return;phase=(held||error)?Poisoned:Idle;id=0;}
 };
 } }

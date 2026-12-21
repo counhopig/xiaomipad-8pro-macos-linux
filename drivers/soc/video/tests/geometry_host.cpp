@@ -81,7 +81,7 @@ static void verifyArena(const Layout &l) {
   CHECK(!vsmmu::walk(t, uint32_t(kIovaLimit)));
   CHECK(t.usedPages <= t.pageCount);
   const unsigned last = (l.buf[l.used - 1].off + l.buf[l.used - 1].capacity - 1) / 4096;
-  clearArena(t);
+  clearArena(t, l, l.arenaBytes());
   CHECK(!vsmmu::walk(t, kArenaBase + last * 4096));
   CHECK(vsmmu::walk(t, kIovaBase) == uc[0]);
   CHECK(buildArena(t, l, pages.data()));

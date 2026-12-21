@@ -901,6 +901,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         agent = plistlib.loads((repo / 'userland/menubar/org.piano.status.plist').read_bytes())
         self.assertEqual(agent['ProgramArguments'], ['/Applications/PianoStatus.app/Contents/MacOS/PianoStatus'])
         self.assertIn('usr/local/libexec/PianoCameraExtension.systemextension/Contents/MacOS/PianoCameraExtension', util['BINARIES'])
+        self.assertIn('System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService', util['BINARIES'])
+        self.assertIn('System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/Info.plist', util['REQUIRED'])
         self.assertIn('Library/LaunchDaemons/org.piano.camera.extension.plist', util['REQUIRED'])
         self.assertNotIn('usr/local/bin/piano-pen', util['REQUIRED'])
         self.assertIn('usr/local/bin/piano-torch', util['BINARIES'])
@@ -928,6 +930,9 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/bt-probe/piano-bt-probe.m',
             'userland/bt-probe/build.py',
             'userland/abi-probe/piano-abi-probe.c',
+            'userland/video-service/build.py',
+            'drivers/soc/video/vt/Sm8750VideoCaps.h',
+            'drivers/soc/video/vt/Sm8750VideoVTContract.h',
             'userland/diag/DiagApp.m',
             'userland/diag/DiagCore.m',
             'userland/diag/Recording.h',
