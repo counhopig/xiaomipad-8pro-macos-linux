@@ -923,7 +923,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'userland/torch/args.h',
             'userland/usb-shell/sm8750-usb-shell.c',
             'userland/osk/piano-osk.m',
-            'userland/thermald/piano-thermald.c',
+            'userland/thermald/piano-thermald.m',
             'userland/thermald/build.py',
             'userland/menubar/main.m',
             'userland/menubar/build.py',

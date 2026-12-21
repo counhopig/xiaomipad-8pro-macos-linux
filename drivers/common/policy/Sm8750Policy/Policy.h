@@ -4,7 +4,7 @@
 // the actions; docs/policy.md is the page (signals, the table, what each driver adds).
 //
 // Inputs: the cover's hall sensor and attach bit (PianoKeyboard), the power source (Sm8750Power's AppleSmartBattery), the display
-// power (NativeGopDisplay, a message per change: no polling), macOS Low Power Mode (machdep.sm8750_policy_lpm, which a userland agent mirrors), whether system sleep
+// power (NativeGopDisplay, a message per change: no polling), macOS Low Power Mode (machdep.sm8750_policy_lpm, which piano-thermald mirrors), whether system sleep
 // exists (k27 0062: machdep.sm8750_sleep "on") with its wake mask, Sm8750Thermal's protection state.
 // Outputs: IOPMrootDomain power notifications (the clamshell, clamshell sleep allowed or not, the AC adaptor), user-active
 // requests (display wake), sleep now (the power key), Sm8750Thermal's profile, Sm8750Gpu's GPU ceiling (client 1 of its slots).
@@ -17,7 +17,7 @@
 //                                       has been off for the hold-off (1 s); never gpio97 (not an input here at all)
 //   power key short press            -> display on (or not known): sleep now; display off: display wake; no system sleep, a long
 //                                       press, level 1: macOS's own power key (PianoButtons's HID usage, as today)
-//   Low Power Mode or not on AC      -> Power Saver (Sm8750Thermal's battery caps, the GPU ceiling); on AC without it -> Balanced
+//   Low Power Mode                   -> Power Saver (Sm8750Thermal's Low Power Mode CPU ceiling, the GPU ceiling); without it -> Balanced
 #ifndef SM8750_POLICY_POLICY_H
 #define SM8750_POLICY_POLICY_H
 
@@ -42,8 +42,7 @@ constexpr uint32_t kSleepNow = 1u << 0, kClamshellClosed = 1u << 4, kDisableClam
 // k27 0064: AC lid demand-sleep bit (matches IOPMrootDomain.cpp handlePowerNotification).
 constexpr uint32_t kLidSleepNow = kSleepNow | (1u << 19);
 
-// Sm8750Thermal's profile call ("sm8750-thermal-profile", docs/policy.md 5.2): 0 by the power source (its own at boot), 1 Power Saver,
-// 2 Balanced.
+// Sm8750Thermal's profile call ("sm8750-thermal-profile"): 0 nothing sent yet (no ceiling at boot), 1 Power Saver, 2 Balanced.
 constexpr uint32_t kThermalAuto = 0, kThermalSaver = 1, kThermalBalanced = 2;
 // Sm8750Gpu's ceiling slots (docs/policy.md 5.3, package/Sm8750Gpu/board/Sm8750GpuCeiling.h): a Sm8750Gpu that publishes
 // sm8750-gpu-ceiling-clients >= 2 keeps one slot per caller and runs the GPU at the lowest; the power profile's is client 1, so

@@ -12,8 +12,7 @@
 //                     display is an event, no polling (docs/policy.md 5.6). Its sm8750-display-power-messages (or a message seen) says
 //                     so; a NativeGopDisplay without either (an older KC) is read every 5 s while a keyboard wake could come (the
 //                     hold-off's timing), and that fallback is logged once
-//   machdep.sm8750_policy_lpm   macOS Low Power Mode, written by root (the agent tooling/native/sm8750-policy-agent mirrors
-//                     com.apple.system.lowpowermode into it; by hand: sudo sysctl machdep.sm8750_policy_lpm=1)
+//   machdep.sm8750_policy_lpm   macOS Low Power Mode, written by root: piano-thermald mirrors the system's setting into it
 //   machdep.sm8750_sleep (k27 0062)   "on" = system sleep exists (sm8750-sleep=1), and its wake mask; read once at start. A kernel
 //                     whose OID lacks CTLFLAG_KERN (0062-0064 before 2026-11-12) answers the read with EPERM: then the kernel's own
 //                     boot arguments sm8750-sleep / sm8750-sleep-wake (Policy.h resolveSleep)
@@ -25,7 +24,7 @@
 //                     kIOPMDisableClamshell (closing sleeps or only locks), kIOPMSetACAdaptorConnected (the power source, so its
 //                     clamshell rules see it), kIOPMSleepNow (the power key); requestUserActive (display wake: cover open, power
 //                     key with the display off, gpio95)
-//   Sm8750Thermal      callPlatformFunction("sm8750-thermal-profile", mode): 1 Power Saver with Low Power Mode, 0 otherwise
+//   Sm8750Thermal      callPlatformFunction("sm8750-thermal-profile", mode): 1 Power Saver with Low Power Mode, 2 Balanced without
 //   Sm8750Gpu         callPlatformFunction("sm8750-gpu-ceiling", kHz, client): Power Saver's ceiling (342 MHz, Ubuntu's power-saver),
 //                     0 clears; Sm8750Gpu applies the lower of it and its own maximum. With Sm8750Gpu's slots client 1 (the lowest slot wins: Sm8750Thermal's
 //                     passive ceiling stays in force by itself); without them the shared slot (param2 null), never written over
@@ -45,7 +44,6 @@
 //                           (docs/drivers/keyboard.md 10.3) and with piano-keyboard-lid=0 (else PianoKeyboard tells the clamshell)
 //   sm8750-policy-powerkey=0 the power key stays macOS's                       sm8750-policy-kbd=0  no display wake by gpio95
 //   sm8750-policy-kbd-holdoff=MS  the display off at least MS before gpio95 counts (1000)
-//   sm8750-policy-lpm=1      Low Power Mode on from boot (machdep.sm8750_policy_lpm starts at 1): an unattended test's switch
 //   sm8750-policy-display-tick=1  the 5 s display tick of before 2026-11-12 while a keyboard wake could come, messages or not
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -87,7 +85,7 @@ volatile int32_t sm8750_policy_stage = 0;
 namespace {
 
 struct Args {
-  uint32_t level, lid, powerKey, kbd, holdoffMs, lpm, displayTick, keyboardLid, thermal, thermalGpuMhz, sleep,
+  uint32_t level, lid, powerKey, kbd, holdoffMs, displayTick, keyboardLid, thermal, thermalGpuMhz, sleep,
       sleepWake, lidSleepAC;
 };
 Args gArgs;
@@ -109,7 +107,6 @@ void readArgs()
   gArgs.powerKey = bootArg("sm8750-policy-powerkey", 1);
   gArgs.kbd = bootArg("sm8750-policy-kbd", 1);
   gArgs.holdoffMs = clampArg(bootArg("sm8750-policy-kbd-holdoff", 1000), 0, 10000);
-  gArgs.lpm = bootArg("sm8750-policy-lpm", 0) == 1 ? 1 : 0;
   gArgs.displayTick = bootArg("sm8750-policy-display-tick", 0) == 1 ? 1 : 0;
   // The other drivers' own arguments, read here as they read them (no call needed): PianoKeyboard's clamshell mode, Sm8750Thermal's
   // level and passive GPU ceiling.
@@ -360,15 +357,11 @@ bool Sm8750Policy::start(IOService *provider)
   if (fConfig.displayTick)
     note("sm8750-policy-display-tick=1: the display read every 5 s while a keyboard wake could come, even with its messages (the "
          "behaviour before 2026-11-12)");
-  if (gArgs.lpm) {
-    __atomic_store_n(&gLpm, 1u, __ATOMIC_RELEASE);
-    note("sm8750-policy-lpm=1: Low Power Mode on from boot (machdep.sm8750_policy_lpm=0 turns it off)");
-  }
   gPolicy = this;
   fillOid(gOidStatus, "sm8750_policy", CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, sysctlStatus, "A",
           "Sm8750Policy: inputs, decisions and counters");
   fillOid(gOidLpm, "sm8750_policy_lpm", CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, sysctlLpm, "I",
-          "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by the agent");
+          "Sm8750Policy: macOS Low Power Mode (0/1), mirrored by piano-thermald");
   fillOid(gOidLidArm,"sm8750_policy_lid_arm",CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED,sysctlLidArm,"I","Explicit lid sleep gate; physical polarity observation first");
   sysctl_register_oid(&gOidLidArm);
   sysctl_register_oid(&gOidStatus);
@@ -601,11 +594,9 @@ void Sm8750Policy::perform(const Actions &a, const Inputs &in, bool fromThread)
         if (fromThread) fEngine.profileDone(x.value, r);
         if (r == Result::unsupported && !fProfileMissingLogged) {
           fProfileMissingLogged = true;
-          note("Sm8750Thermal does not take \"sm8750-thermal-profile\" (no CPU frequency control: sm8750-cpufreq < 2, or a Sm8750Thermal "
-               "older than docs/policy.md 5.2): its CPU caps stay by the power source; Low Power Mode on external power changes the GPU "
-               "ceiling only");
+          note("Sm8750Thermal does not take \"sm8750-thermal-profile\": Low Power Mode changes the GPU ceiling only");
         } else if (r == Result::absent) {
-          note("Sm8750Thermal profile %u (%s): no Sm8750Thermal service (inert without sm8750-thermal / sm8750-cpufreq)", x.value, x.why);
+          note("Sm8750Thermal profile %u (%s): no Sm8750Thermal service yet", x.value, x.why);
         } else if (r == Result::taken) {
           note("Sm8750Thermal: %sprofile %u (%s)", would, x.value, x.why);
         }

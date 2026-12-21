@@ -95,6 +95,8 @@ void IOSleep(unsigned)
     std::lock_guard<std::mutex> callback(remoteCpu->callback);
 }
 int cpuMode = 2;
+bool lowPower = false;
+static inline void IOLog(const char *, ...) {}
 
 #include "../SchedulerCallbacks.inc"
 
@@ -109,12 +111,17 @@ void Dispatch::startStop()
 
 using IOReturn = int;
 constexpr IOReturn kIOReturnSuccess = 0;
+constexpr IOReturn kIOReturnBadArgument = -536870206;
 struct OSSymbol {
     const char *text;
     bool isEqualTo(const char *other) const { return __builtin_strcmp(text, other) == 0; }
 };
 struct IOService {
     bool start(IOService *) { return true; }
+    bool lastLowPowerProp = false;
+    void setProperty(const char *key, bool v) {
+        if (__builtin_strcmp(key, "low-power-mode") == 0) lastLowPowerProp = v;
+    }
     const OSSymbol *forwarded = nullptr;
     bool waited = false;
     void *args[4]{};

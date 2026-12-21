@@ -436,6 +436,43 @@ void testMultiThreadContinuityAndSubordinateInteractiveFloor()
     CHECK(perf.levels[scmi::slowestAtLeast(perf, idleReq)].khz == 384000u);
 }
 
+// Low Power Mode: the lower of its ceiling and the user's cap*_khz, rounded down to each domain's levels; a saturated core and
+// the input boost both stay under it; off, the user's cap alone (0: the top level).
+void testLowPowerCap()
+{
+    using governor::effectiveCapKhz;
+    using governor::kLowPowerCapKhz;
+    CHECK(effectiveCapKhz(0, true) == kLowPowerCapKhz);
+    CHECK(effectiveCapKhz(3072000, true) == kLowPowerCapKhz);
+    CHECK(effectiveCapKhz(1785600, true) == 1785600u);
+    CHECK(effectiveCapKhz(0, false) == 0u);
+    CHECK(effectiveCapKhz(3072000, false) == 3072000u);
+
+    const scmi::Domain perf = makeDomain(kPerfOpps), prime = makeDomain(kPrimeOpps);
+    const unsigned perfCap = scmi::fastestAtMost(perf, effectiveCapKhz(0, true));
+    const unsigned primeCap = scmi::fastestAtMost(prime, effectiveCapKhz(0, true));
+    CHECK(perf.levels[perfCap].khz == 2400000u && prime.levels[primeCap].khz == 2246400u);
+    CHECK(scmi::fastestAtMost(prime, effectiveCapKhz(1785600, true)) == 3u);
+
+    constexpr uint64_t kUs = 192ULL;
+    governor::Tracker tr;
+    tr.halfLife = 32000ULL * kUs;
+    governor::ThreadLoad busy{};
+    uint64_t now = 1000ULL * kUs;
+    tr.contextSwitch(6, now, nullptr, &busy, kPrimeOpps[0], kPrimeOpps[15]);
+    now += 200000ULL * kUs;
+    CHECK(tr.liveKhz(6, now, kPrimeOpps[0], kPrimeOpps[15]) == kPrimeOpps[15]);
+    CHECK(tr.domainDemandKhz(1ULL << 6, now, kPrimeOpps[0], kPrimeOpps[15], prime.levels[primeCap].khz, 1) == 2246400u);
+
+    tr.boostInput(now, 200000ULL * kUs);
+    CHECK(tr.domainDemandKhz(1ULL << 0, now, kPerfOpps[0], kPerfOpps[15], perf.levels[perfCap].khz, 0) == 2400000u);
+    governor::SchedutilDomain ds;
+    ds.maxLevel = primeCap;
+    CHECK(ds.clampLevel(scmi::slowestAtLeast(prime, governor::inputBoostTargetKhz(1))) == primeCap);
+    ds.maxLevel = 15;
+    CHECK(prime.levels[ds.clampLevel(scmi::slowestAtLeast(prime, governor::inputBoostTargetKhz(1)))].khz == 2438400u);
+}
+
 void testUninterruptedQuantumRise()
 {
     const auto domain = makeDomain(kPerfOpps);
@@ -603,6 +640,7 @@ int main()
     testGpuVoteFailures();
     testMultiThreadContinuityAndSubordinateInteractiveFloor();
     testUninterruptedQuantumRise();
+    testLowPowerCap();
     registered_callbacks::testRegisteredQuantum();
     registered_callbacks::testUnregister(false);
     registered_callbacks::testUnregister(true);

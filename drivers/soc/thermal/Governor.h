@@ -47,6 +47,16 @@ constexpr uint32_t inputBoostTargetKhz(unsigned domain)
   return domain ? kInputBoostFloorPrimeKhz : kInputBoostFloorPerfKhz;
 }
 
+// macOS Low Power Mode's ceiling on both clusters, rounded down to each domain's SCMI levels (Perf 2.4, Prime 2.2464 GHz):
+// the efficiency knee of the firmware's energy model, the same one the input boost floor above stops at.
+constexpr uint32_t kLowPowerCapKhz = 2400000;
+
+// The ceiling in force: the user's cap*_khz (0 none) and Low Power Mode's, whichever is lower.
+constexpr uint32_t effectiveCapKhz(uint32_t userCapKhz, bool lowPower)
+{
+  return lowPower && (!userCapKhz || userCapKhz > kLowPowerCapKhz) ? kLowPowerCapKhz : userCapKhz;
+}
+
 constexpr uint32_t effectiveTargetKhz(uint32_t thermalCapKhz, uint32_t utilFreqKhz, uint32_t interactiveFloorKhz)
 {
   const uint32_t demand = utilFreqKhz > interactiveFloorKhz ? utilFreqKhz : interactiveFloorKhz;

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// piano-thermald: event-driven root LaunchDaemon bridging Sm8750Thermal's IORegistry
-// "thermal-state" (0..3) property-change notifications to macOS's root-owned
-// "com.apple.system.thermalpressurelevel" notify(3) token consumed by Foundation
-// ProcessInfo.thermalState and powerd. Zero polling or timers.
+// piano-thermald: event-driven root LaunchDaemon. It bridges Sm8750Thermal's IORegistry "thermal-state" (0..3)
+// property-change notifications to macOS's root-owned "com.apple.system.thermalpressurelevel" notify(3) token consumed by
+// Foundation ProcessInfo.thermalState and powerd, and mirrors macOS Low Power Mode into machdep.sm8750_policy_lpm, which
+// Sm8750Policy turns into the CPU and GPU ceilings. Zero polling or timers.
+#import <Foundation/Foundation.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
@@ -13,6 +14,8 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/sysctl.h>
+#include <errno.h>
 
 #include "ThermalNotifyMap.h"
 
@@ -33,6 +36,7 @@ static io_object_t gInterest = 0;
 static int gNotifyToken = NOTIFY_TOKEN_INVALID;
 static uint64_t gLastPressure = PIANO_THERMAL_PRESSURE_UNKNOWN;
 static bool gStderr = false;
+static int gLastLowPower = -1;
 
 static void publish_pressure_level(int64_t rawState, uint64_t pressure)
 {
@@ -58,6 +62,29 @@ static void publish_pressure_level(int64_t rawState, uint64_t pressure)
             os_log_error(gLog, "notify update failed (set=%u post=%u)", setRc, postRc);
         if (gStderr)
             fprintf(stderr, "piano-thermald: notify update failed (set=%u post=%u)\n", setRc, postRc);
+    }
+}
+
+// powerd resolves the per-power-source setting; NSProcessInfo is the public reader of the result, paired with
+// NSProcessInfoPowerStateDidChangeNotification (NSProcessInfo.h).
+static void sync_low_power_mode(void)
+{
+    int lowPower = NSProcessInfo.processInfo.lowPowerModeEnabled ? 1 : 0;
+    if (lowPower == gLastLowPower)
+        return;
+    if (sysctlbyname(PIANO_POLICY_LPM_SYSCTL, NULL, NULL, &lowPower, sizeof lowPower) == 0) {
+        gLastLowPower = lowPower;
+        if (gLog)
+            os_log(gLog, "Low Power Mode %d -> %s", lowPower, PIANO_POLICY_LPM_SYSCTL);
+        if (gStderr)
+            fprintf(stderr, "piano-thermald: Low Power Mode %d -> %s\n", lowPower, PIANO_POLICY_LPM_SYSCTL);
+    } else {
+        const int err = errno;
+        if (gLog)
+            os_log_error(gLog, "Low Power Mode %d: %s not written (errno %d)", lowPower, PIANO_POLICY_LPM_SYSCTL, err);
+        if (gStderr)
+            fprintf(stderr, "piano-thermald: Low Power Mode %d: %s not written (errno %d)\n", lowPower,
+                    PIANO_POLICY_LPM_SYSCTL, err);
     }
 }
 
@@ -147,6 +174,7 @@ int main(int argc, char **argv)
     }
 
     if (doOnce) {
+        sync_low_power_mode();
         io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault,
                                                        IOServiceMatching(PIANO_THERMAL_SERVICE_CLASS));
         if (svc) {
@@ -173,6 +201,15 @@ int main(int argc, char **argv)
         return 1;
     }
     on_service_matched(NULL, gMatchIter);
+
+    [NSNotificationCenter.defaultCenter addObserverForName:NSProcessInfoPowerStateDidChangeNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification *note) {
+                                                    (void)note;
+                                                    sync_low_power_mode();
+                                                }];
+    sync_low_power_mode();
 
     CFRunLoopRun();
     return 0;
