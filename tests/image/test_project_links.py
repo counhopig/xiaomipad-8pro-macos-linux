@@ -103,7 +103,8 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         (tmp / 'launchctl').write_text(LAUNCHCTL)
         (tmp / 'plistbuddy.py').write_text(PLISTBUDDY)
         (tmp / 'plistbuddy').write_text(f'#!/bin/sh\nexec {sys.executable} {tmp / "plistbuddy.py"} "$@"\n')
-        for tool in ('launchctl', 'plistbuddy'):
+        (tmp / 'defaults').write_text('#!/bin/sh\nprintf \'defaults %s\\n\' "$*" >> "$STATE/calls"\ncase $1 in read) exit 1 ;; *) exit 0 ;; esac\n')
+        for tool in ('launchctl', 'plistbuddy', 'defaults'):
             (tmp / tool).chmod(0o755)
         (tmp / 'relocated').write_text('')
         (tmp / 'Users').mkdir()
@@ -117,6 +118,7 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         for old, new in [
             ('/bin/launchctl', tmp / 'launchctl'),
             ('/usr/libexec/PlistBuddy', tmp / 'plistbuddy'),
+            ('/usr/bin/defaults', tmp / 'defaults'),
             ('/private/var/db/com.apple.xpc.launchd', db),
             ('/opt/piano/share/disabled-jobs', tmp / 'disabled-jobs'),
             ('/private/var/db/piano-disabled-jobs', tmp / 'applied'),
@@ -148,6 +150,11 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
 
 
 class DisabledJobs(unittest.TestCase):
+    def test_screen_sharing_offers_no_high_performance_mode(self):
+        calls, _, _, _ = run([])
+        self.assertIn('defaults write /Library/Preferences/com.apple.ScreenSharingServer hostSettings -dict-add '
+                      'preventHighPerformanceConnections -bool true', calls)
+
     def test_a_job_the_list_no_longer_has_is_enabled(self):
         calls, _, record, _ = run(['a.job'], applied=['a.job', 'dropped.job'], overrides=['a.job', 'dropped.job'])
         self.assertIn('enable system/dropped.job', calls)

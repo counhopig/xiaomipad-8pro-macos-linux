@@ -86,18 +86,14 @@ class NativeDefaults(unittest.TestCase):
         self.assertFalse([p for p in entries if p.startswith('Library/LaunchDaemons/')])
         self.assertFalse([p for p in entries if p.startswith('Library/Scripts/')])
 
-    def test_bluetooth_scan_enhancements_disabled_as_string(self):
-        entries = seeded(auto_login=True)
-        bt_debug, mode, uid, gid = entries[seed.BT_DEBUG]
-        self.assertEqual((mode, uid, gid), (0o644, 0, 0))
-        val = bt_debug['ScanEnhancements']['DisableScanEnhancements']
-        self.assertIsInstance(val, str)
-        self.assertEqual(val, 'TRUE')
-        preserved = seeded({seed.BT_DEBUG: plistlib.dumps({'ScanEnhancements': {'OtherKey': 1}, 'Keep': True})})
-        self.assertEqual(preserved[seed.BT_DEBUG][0], {
-            'ScanEnhancements': {'OtherKey': 1, 'DisableScanEnhancements': 'TRUE'},
-            'Keep': True,
-        })
+    def test_bluetooth_scan_enhancements_stay_on(self):
+        # With ScanEnhancements.DisableScanEnhancements set, Classic inquiry ends in error 0x1 and pairing in 0x1f.
+        bt_debug = 'Library/Preferences/com.apple.MobileBluetooth.debug.plist'
+        for auto in (True, False):
+            self.assertNotIn(bt_debug, seeded(auto_login=auto))
+        self.assertNotIn(bt_debug, seeded({bt_debug: plistlib.dumps({'ScanEnhancements': {'OtherKey': 1}})}))
+        links = (Path(__file__).resolve().parents[2] / 'image/project-links.sh').read_text()
+        self.assertIn('/usr/bin/defaults delete "$bt" ScanEnhancements', links)
 
 
 class ScreenLock(unittest.TestCase):
