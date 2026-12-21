@@ -1122,6 +1122,12 @@ paths = ["tests/tools/test_xnu_tree.py", "tools/xnu-tree"]
 run = "python3 tests/tools/test_xnu_tree.py"
 
 [[test]]
+name = "desktop-collection-pins"
+paths = ["pins/apple.lock.toml", "pins/kernel-build.lock.toml", "drivers/soc/wifi/abi/", "drivers/soc/usb/host/data/usb-xhci/",
+         "tests/build/test_desktop_collection.py"]
+run = "python3 -m unittest tests/build/test_desktop_collection.py"
+
+[[test]]
 name = "build-cache"
 paths = ["tools/stock-inputs.py", "drivers/soc/gpu/piano/StockFirmware.h", "tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/piano/board.toml", "boot/stage0/handoff.h", "image/org.piano.boot-healthy.plist"]
 run = "python3 tests/build/test_build_cache.py"

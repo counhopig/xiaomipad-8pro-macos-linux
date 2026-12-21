@@ -80,7 +80,7 @@ struct ClientRule {
 };
 
 // Entitlement-to-capability policy table (evaluated additively in open(); add rows here without changing structure).
-// Verified against macOS 27.3 (26C5035r) OS volume:
+// Verified against macOS 27.3 (26C62) OS volume:
 //   - access-keychain-keys: secd (UID 501 / root), securityd_system, coreauthd
 //   - domain.select + config.set.user_uuid (root): matches only /usr/libexec/applekeystored
 //     (excludes keybagd which lacks domain.select, and opendirectoryd/loginwindow/storagekitd which lack config.set.user_uuid)

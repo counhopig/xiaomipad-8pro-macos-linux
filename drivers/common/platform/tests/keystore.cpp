@@ -289,7 +289,7 @@ int main()
     auto *service = new AppleKeyStore;
     assert(service->init());
 
-    // Real macOS 27.3 caller profiles (verified from 26C5035r OS volume).
+    // Real macOS 27.3 caller profiles (verified from 26C62 OS volume).
     MockTask loginwindow{true, {"com.apple.keystore.config.set", "com.apple.keystore.console",
                                 "com.apple.keystore.device", "com.apple.keystore.device.smart-card",
                                 "com.apple.keystore.domain.console", "com.apple.keystore.stash.access"}};

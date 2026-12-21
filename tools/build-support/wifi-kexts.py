@@ -28,7 +28,7 @@ driver['compile_driver']('Sm8750Wifi', [WIFI / 'Sm8750Wifi.cpp', PIANO / 'WifiFi
 driver['compile_driver']('Sm8750WifiEthernet', [WIFI / 'Sm8750WifiEthernet.cpp'], includes,
                          descriptor=PIANO / 'Sm8750WifiEthernet.json')
 
-# Verify pinned 26C5035r IO80211Family/IOSkywalkFamily/corecapture ABI against the donor KC,
+# Verify pinned 26C62 IO80211Family/IOSkywalkFamily/corecapture ABI against the donor KC,
 # generate Sm8750AirLink base-class headers, compile, remap OSMetaClassBase::Dispatch, and verify objects.
 subprocess.run([sys.executable, AWDL_ABI, 'check-kc', BASE_KC], check=True)
 subprocess.run([sys.executable, AWDL_ABI, 'header', '--out', AIRLINK_GEN], check=True)
@@ -45,7 +45,7 @@ airlink_objs = driver['OUTPUT'] / 'Sm8750AirLink'
 for name in ('Sm8750AirLinkController.o', 'Sm8750AirLinkInterface.o',
              'Sm8750AirLinkInfra.o', 'Sm8750SkywalkQueues.o'):
     obj = airlink_objs / name
-    remapped = obj.with_suffix('.26C5035r.o')
+    remapped = obj.with_suffix('.remapped.o')
     subprocess.run([OBJCOPY, f'--redefine-sym={DISPATCH}', obj, remapped], check=True)
     remapped.replace(obj)
 
