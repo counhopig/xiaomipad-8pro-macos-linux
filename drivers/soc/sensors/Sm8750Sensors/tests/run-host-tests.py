@@ -39,12 +39,13 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PKG = HERE.parent
-REPO_OUT = PKG.parents[1] / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
-POWER = PKG.parent / 'Sm8750Power'
+REPO = PKG.parents[3]
+REPO_OUT = REPO / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
+POWER = REPO / 'drivers/soc/power/Sm8750Power'
 AUTO = PKG.parent / 'Sm8750Rotate'   # AutoStream.c: the streams' off/on lifecycle (level 4)
 PORTABLE = ('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsPb.c', 'SensorsSsc.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsFixed.c',
             'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'FatVolume.c', 'SensorsStream.c', 'SensorsAddon.c')
-INCLUDE = PKG.parent / 'include'   # Sm8750AdspContract.h
+INCLUDE = REPO / 'drivers/common/include'   # Sm8750AdspContract.h
 CFLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
 

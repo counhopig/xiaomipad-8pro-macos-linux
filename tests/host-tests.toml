@@ -905,6 +905,31 @@ paths = ["drivers/soc/usb/Sm8750Dwc3/"]
 run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_gadget_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "usb-ncm"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/ncm_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-smmu-stream"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/smmu_stream_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-handoff"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_handoff_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-log-cursor"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/log_cursor_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-idle"
+paths = ["drivers/soc/usb/Sm8750Dwc3/"]
+run = "c++ -std=c++20 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 drivers/soc/usb/Sm8750Dwc3/tests/usb_idle_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "usb-sleep"
 paths = ["drivers/soc/usb/Sm8750Dwc3/", "drivers/soc/usb/Sm8750UsbHost/", "drivers/soc/usb/common/", "drivers/soc/usb/tests/", "boards/piano/board.toml"]
 run = '''
@@ -2739,3 +2764,33 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/ycbcr_in_place_frontend.py "$OUT"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" tests/metal/test_ycbcr_in_place_frontend.cpp -o "$OUT/t"
 "$OUT/t"
 '''
+
+[[test]]
+name = "torch-args"
+paths = ["userland/torch/"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/torch userland/torch/tests/args_host.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "wifi-controls-desktop-gate"
+paths = ["userland/wifi-services/sm8750-wifi-controls/"]
+run = "cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/wifi-services/sm8750-wifi-controls userland/wifi-services/sm8750-wifi-controls/tests/desktop_gate_host.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-hid-input"
+paths = ["drivers/soc/usb/Sm8750Dwc3/", "drivers/common/hid/", "drivers/board/piano/keyboard/HidDescriptors.h"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/usb/Sm8750Dwc3 -Idrivers/common/hid -Idrivers/board/piano/keyboard drivers/soc/usb/Sm8750Dwc3/tests/hid_input_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "usb-host-common-irq"
+paths = ["drivers/common/irq/", "drivers/soc/usb/host/common/tests/"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/irq drivers/soc/usb/host/common/tests/irq_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "sensors-rotate-host"
+paths = ["drivers/soc/sensors/Sm8750Rotate/", "drivers/soc/sensors/Sm8750Sensors/", "drivers/board/piano/touch/TouchRotation.h", "boards/piano/board.toml"]
+run = "python3 drivers/soc/sensors/Sm8750Rotate/tests/run-host-tests.py --only c"
+
+[[test]]
+name = "sensors-core-host"
+paths = ["drivers/soc/sensors/Sm8750Sensors/", "drivers/soc/power/Sm8750Power/QcomQrtr.c", "drivers/soc/power/Sm8750Power/QcomQrtr.h", "boards/piano/board.toml"]
+run = "python3 drivers/soc/sensors/Sm8750Sensors/tests/run-host-tests.py --only wire --only fixed --only orient"

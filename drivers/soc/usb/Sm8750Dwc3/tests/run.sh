@@ -9,7 +9,8 @@
 set -euo pipefail
 P=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
+python3 -c 'import tomllib, sys; t=tomllib.load(open(sys.argv[1],"rb")); print(*(f"{{{reg:#x},{val:#x}}}," for reg,val in t["usb"]["repeater"]["tuning"]), sep="\n")' "$P/../../../../boards/piano/board.toml" > "$T/PianoUsbRepeater.inc"
 for t in usb_gadget_host ncm_host smmu_stream_host hid_input_host usb_idle_host usb_sleep_host usb_handoff_host usb_cold_host log_cursor_host; do
-  c++ -std=c++20 -Wall -Wextra -Werror -I "$P" -I "$P/../PianoKeyboard" "$P/tests/$t.cpp" -o "$T/$t"
+  c++ -std=c++20 -Wall -Wextra -Werror -I "$T" -I "$P" -I "$P/../../../common/hid" -I "$P/../../../common/include" -I "$P/../../../board/piano/keyboard" "$P/tests/$t.cpp" -o "$T/$t"
   "$T/$t" "$@"
 done
