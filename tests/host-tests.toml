@@ -2329,6 +2329,17 @@ PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_pipeline_async.py "$OUT" "$ME
 '''
 
 [[test]]
+name = "metal-protocol-coverage"
+paths = [
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "tests/metal/protocol_coverage.py",
+  "tests/metal/protocol-coverage-allowlist.txt",
+  "pins/kernel-build.lock.toml",
+]
+needs = ["BUILD"]
+run = 'PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/protocol_coverage.py "$BUILD"'
+
+[[test]]
 name = "metal-device-query-abi"
 paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "userland/metal/NativeMetal/bridge/NativeMetalObjects.h", "userland/metal/NativeMetal/bridge/NativeMetalObjects.rs", "tests/metal/test_device_query_abi"]
 needs = ["METAL_SDK"]
