@@ -1388,6 +1388,10 @@ class Acceptance(unittest.TestCase):
                 app.wait_fastboot_slot_a(timeout=5)
             getvar.assert_called_once_with('current-slot', timeout=4.75)
             main.time.sleep.assert_called_once_with(0.5)
+        with patch.object(main.time, 'monotonic', side_effect=[0, 0.2, 1.0, 2.0, 2.5]), \
+             patch.object(app.fb, 'variable', side_effect=[RuntimeError('Missing fastboot variable current-slot'), 'a']) as getvar:
+            app.wait_fastboot_slot_a(timeout=10)
+            self.assertEqual(getvar.call_count, 2)
         with patch.object(app.fb, 'variable', return_value='b') as getvar:
             with self.assertRaisesRegex(ValueError, 'Active slot changed'):
                 app.wait_fastboot_slot_a(timeout=main.TRIAL_RECONNECT_SECONDS)

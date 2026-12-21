@@ -484,6 +484,8 @@ class Installer:
         # Keep the Android v4 boot image intact. Xiaomi ABL can switch slots
         # if it finds the v2 maintenance image in boot_a.
         self.fb.run('boot', self.file('uefi_esp'))
+        # Let ABL tear down its fastboot USB gadget before polling for the trial's return.
+        time.sleep(5)
         self.wait_fastboot_slot_a(timeout=TRIAL_RECONNECT_SECONDS)
         self.reconnect()
 
@@ -697,8 +699,9 @@ class Installer:
         while (remaining := deadline - time.monotonic()) > 0:
             try:
                 slot = self.fb.variable('current-slot', timeout=min(remaining, FASTBOOT_TIMEOUT))
-            except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-                # USB may disappear during bootloader re-enumeration.
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired, RuntimeError):
+                # USB may disappear during bootloader re-enumeration, or fastboot getvar may print
+                # FAILED (reap_urb...) and exit 0 while the previous fastboot session is tearing down.
                 time.sleep(min(2, max(0, deadline - time.monotonic())))
                 continue
             need(slot == 'a', 'Active slot changed')
