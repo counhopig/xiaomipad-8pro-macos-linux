@@ -9,6 +9,8 @@
 #include "UsbcPan.h"
 #include "ChargeModel.h"
 #include "ChargeControls.h"
+#include "AppleSMCBridge.h"
+#include "SmcChargeLimit.h"
 #include "PumpLink.h"
 #include "PenLink.h"
 #include "UsbcWake.h"
@@ -67,7 +69,9 @@ static McaPump mcaPump;
 static McaReadings lastMcaReadings;
 static bool hasLastMcaReadings;
 #endif
-static unsigned chargeLimit;
+// Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
+// keeps the SMC pair in one snapshot.
+static uint64_t chargeState;
 static bool manualBypass;
 static bool inputSuspend;
 static bool pdStop;
@@ -181,11 +185,38 @@ static void signal() {
     runtime.wake = true;
     IOLockWakeup(runtime.lock, &runtime.wake, true);
 }
+static void wakeWorker() {
+    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return;
+    IOLockLock(lock);
+    refreshNow = true;
+    signal();
+    IOLockUnlock(lock);
+}
+static void storeChargeLimit(unsigned percent) {
+    if (percent == 0 || percent == ChargeModel::kLimitMax) {
+        __atomic_store_n(&chargeState, sm8750power::packSmcChargeState(percent, 0), __ATOMIC_RELAXED);
+        return;
+    }
+    uint64_t state = __atomic_load_n(&chargeState, __ATOMIC_RELAXED);
+    for (;;) {
+        const uint64_t next = sm8750power::packSmcChargeState(percent, sm8750power::unpackSmcChargeState(state).flags);
+        if (__atomic_compare_exchange_n(&chargeState, &state, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return;
+    }
+}
+static bool setSmcChargeLimit(unsigned percent, uint8_t flags) {
+    if (!sm8750power::validSmcChargeLimit(percent)) return false;
+    __atomic_store_n(&chargeState, sm8750power::packSmcChargeState(percent, flags), __ATOMIC_RELAXED);
+    wakeWorker();
+    return true;
+}
+static unsigned chargeLimitNow() { return sm8750power::unpackSmcChargeState(__atomic_load_n(&chargeState, __ATOMIC_RELAXED)).limit; }
 static void applyControls(const ControlRequest &r) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
-    if (r.limit) __atomic_store_n(&chargeLimit, unsigned(r.limitValue), __ATOMIC_RELAXED);
+    if (r.limit) storeChargeLimit(unsigned(r.limitValue));
     if (r.bypass) __atomic_store_n(&manualBypass, r.bypassValue != 0, __ATOMIC_RELAXED);
     if (r.suspend) __atomic_store_n(&inputSuspend, r.suspendValue != 0, __ATOMIC_RELAXED);
 #if PIANO_POWER_USE_BQ27Z561
@@ -420,7 +451,7 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             put("BypassActive",control.isBypassOwned());
             put("BypassFailed",control.isBypassFailed());
             text("BypassReason",result.bypassReason ? result.bypassReason : "none");
-            put("ChargeLimitPct",__atomic_load_n(&chargeLimit, __ATOMIC_RELAXED));
+            put("ChargeLimitPct",chargeLimitNow());
             put("ManualBypass",__atomic_load_n(&manualBypass, __ATOMIC_RELAXED));
             put("Supervised",control.dirty());
             put("Unanswered",control.unanswered());
@@ -589,6 +620,7 @@ static void sample(uint64_t now) {
     view.modelKnown = usbDecided;
     view.online = m.online && !m.unpowered(clock);
     view.holding = m.holdSince && !m.unpowered(clock);
+    view.limitHeld = m.held;
     static_assert(uint8_t(Supply::Base) == PathBase && uint8_t(Supply::Fixed9) == PathFixed9 &&
                   uint8_t(Supply::Pump) == PathPump && uint8_t(Supply::Pps) == PathPps &&
                   uint8_t(Supply::Qc9) == PathQc9, "ChargePath matches Supply::Path");
@@ -788,7 +820,7 @@ static Facts facts(uint64_t now) {
         f.port.pdos = c.pdos < 7 ? c.pdos : 7;
         for (unsigned i = 0; i < f.port.pdos; ++i) f.port.pdo[i] = c.source_pdo[i];
     }
-    f.limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+    f.limit = chargeLimitNow();
     f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
     f.inputSuspend = __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
     return f;
@@ -809,6 +841,7 @@ static void telemetry(uint64_t clock) {
     put("Path", m.supply.path);
     put("PathReason", m.supply.reason);
     put("CellPhase", m.cell.phase);
+    put("ChargeLimit", chargeLimitNow());
     d->setObject("Held", m.held ? kOSBooleanTrue : kOSBooleanFalse);
     applied(d, "ChargeEnable", ChgEn); applied(d, "FloatMV", Fv); applied(d, "ChargeUA", Fcc);
     applied(d, "FullPara", FullPara); applied(d, "SetFull", SetFull);
@@ -1057,7 +1090,7 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
     lastMcaReadings = m;
     hasLastMcaReadings = true;
     mcaPump.observeLink(now, session.pd, sample, &m);
-    const unsigned limit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+    const unsigned limit = chargeLimitNow();
     const bool bypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED);
     const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
     // Observe never advances the expectation. Active advances it by readback alone.
@@ -1100,7 +1133,8 @@ static bool pollDirectGauges(uint64_t now) {
     packs[0] = readPackBus(pinsA, true, needHealth ? &health : nullptr);
     packs[1] = readPackBus(pinsB, false, needHealth ? &health : nullptr);
     if (needHealth) health.finishAlerts(gaugeAlarms);
-    if (mode != McaMode::Off) policy.recordSoc(health, __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED));
+    const unsigned curLimit = chargeLimitNow();
+    if (mode != McaMode::Off) policy.recordSoc(health, curLimit);
     publishGaugeDiag("GaugePackA", packs[0]);
     publishGaugeDiag("GaugePackB", packs[1]);
 
@@ -1116,6 +1150,10 @@ static bool pollDirectGauges(uint64_t now) {
     const McaReadings *review = nullptr;
     if (bq27z561::populatePbmState(b, combined, externalOnline, view)) {
         review = takeBusInput(b, view.input, c, now, health);
+        const unsigned activeLimit = chargeLimitNow();
+        view.limitHeld = active() && reviewing() &&
+            activeLimit >= ChargeModel::kLimitMin && activeLimit < ChargeModel::kLimitMax &&
+            policy.isLimitHeld();
         if (externalOnline && c.status_valid && cpBootOn && mcaPump.switching() && mcaPump.adcValid() &&
             mcaPump.adcVbusMv() >= 4000 && mcaPump.adcIbusMa() > 0) {
             const int32_t buckUa = mcaPump.buckUa(uptimeMs());
@@ -1150,7 +1188,7 @@ static bool pollDirectGauges(uint64_t now) {
         const bool pOnline = session.ready && runtime.up && runtime.epoch == session.epoch && liveDomain(ah, session.pd);
         IOLockUnlock(runtime.lock);
         const bool pStop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
-        const unsigned pLimit = __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED);
+        const unsigned pLimit = chargeLimitNow();
         const bool pHealthy = canIncrease(ah);
         now = uptimeMs();
         uint64_t sourceAt;
@@ -1176,7 +1214,7 @@ static bool pollDirectGauges(uint64_t now) {
             const bool grant = ok && !mcaPump.guardStop() && before.same(pumpStamp()) && runtime.running && runtime.joined &&
                 !runtime.ticket.id && runtime.events == reviewedEvent && runtime.dropped == reviewedDrops &&
                 !__atomic_load_n(&pdStop, __ATOMIC_RELAXED) && !__atomic_load_n(&inputSuspend, __ATOMIC_RELAXED) &&
-                !__atomic_load_n(&manualBypass, __ATOMIC_RELAXED) && __atomic_load_n(&chargeLimit, __ATOMIC_RELAXED) == limit &&
+                !__atomic_load_n(&manualBypass, __ATOMIC_RELAXED) && chargeLimitNow() == limit &&
                 !link.notify_pending && !link.pd && now < raiseUntil && McaInput::timely(link, now) &&
                 policy.reviewCurrent(link, reviewedGeneration, reviewedAt, now);
             IOLockUnlock(runtime.lock);
@@ -1646,8 +1684,9 @@ static bool start(IOService *service) {
     cpBootOn = cpBootEnabled(PE_boot_args());
     mcaPump.init(active() && cpBootOn, active());
 #endif
-    PE_parse_boot_argn("piano-charge-limit", &chargeLimit, sizeof(chargeLimit));
-    if (!ChargeModel::validLimit(chargeLimit)) chargeLimit = 0;
+    unsigned bootLimit = 0;
+    PE_parse_boot_argn("piano-charge-limit", &bootLimit, sizeof(bootLimit));
+    chargeState = sm8750power::packSmcChargeState(sm8750power::validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
     runtime.service = service;
     session.model.fixedMv = PIANO_FIXED_PD_MV;
     session.model.maxInputUA = PIANO_PD_INPUT_MAX_UA;
@@ -1682,8 +1721,16 @@ static bool start(IOService *service) {
     wakePen();    // a pen charger that attached before this start reads readiness now
     usbcWake.notify();
     service->registerService();
+    if (!piano_smc_start(service))
+        IOLog("PianoPower: AppleSMC endpoint did not start\n");
     return true;
 }
+}
+extern "C" uint64_t piano_power_charge_state(void) {
+    return __atomic_load_n(&pianopower::chargeState, __ATOMIC_RELAXED);
+}
+extern "C" bool piano_power_set_smc_charge_limit(unsigned percent, uint8_t flags) {
+    return pianopower::setSmcChargeLimit(percent, flags);
 }
 
 class PianoPower : public IOService {

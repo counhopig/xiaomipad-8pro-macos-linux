@@ -89,7 +89,7 @@ def main() -> None:
     board_toml = repo / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
     direct_gauges = write_board_header(board_toml, work / 'PianoPowerBoard.h')
     drivers = runpy.run_path(str(repo / 'tools/build-support/drivers.py'))
-    sources = [here / 'PianoPower.cpp', here / 'PowerSource.cpp',
+    sources = [here / 'PianoPower.cpp', here / 'PowerSource.cpp', here / 'AppleSMCBridge.cpp',
                here / 'protocol/BatteryBattmgr.c', here / 'Sm8750Power/PortEvents.c']
     if direct_gauges:
         sources.append(here / 'PianoCharging/PianoPower/ChargePolicy.c')

@@ -340,6 +340,7 @@ public:
         for (const auto &p : h.pack)
             if (p.ok && unsigned(p.socPct) >= target) held = true;
     }
+    bool isLimitHeld() const { return held; }
     static bool validExpected(unsigned expected) {
         return expected == 100 || expected == 500 || expected == 1000 || expected == 1200 ||
                expected == 1500 || expected == 1600 || expected == 2000 || expected == 2500 || expected == 3000;

@@ -53,6 +53,14 @@ class AppleSmartBattery : public IOPMPowerSource {
         OSNumber *n = OSNumber::withNumber((uint64_t)value, 64);
         if (n) { dict->setObject(name, n); n->release(); }
     }
+    void chargeReason(uint64_t reason) {
+        // powerd reads ChargerData[NotChargingReason].
+        if (OSDictionary *data = OSDictionary::withCapacity(1)) {
+            telemetryNumber(data, "NotChargingReason", (int64_t)reason);
+            property("ChargerData", data);
+            data->release();
+        }
+    }
 public:
     void free() override {
         OSSafeReleaseNULL(bank);
@@ -171,6 +179,7 @@ public:
             || (pagani_bm_has(&b, PbmUsbCurrentMax) && v[PbmUsbCurrentMax] > 0)
             || charging || (sm8750_contract_status_fresh(&c, now) && c.connected && c.sink)));
         setIsCharging(charging);
+        chargeReason(pianopower::notChargingReason(p, view));
         setAtWarnLevel(r.warn);
         setAtCriticalLevel(r.critical);
 #ifndef PIANO_POWER_DEVICE_NAME
@@ -261,6 +270,7 @@ public:
     }
     void stale() {
         property("TelemetryValid", kOSBooleanFalse);
+        chargeReason(0);
         adapter({});
         powerTelemetry({}, {});
         updateStatus();
