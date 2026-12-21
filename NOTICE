@@ -855,3 +855,7 @@ Xiaomi Pad 8 Pro (piano) port provenance
   Nanosic WN8030 MCU firmware, FourSemi FS19xx speaker preset, QCA/WCN7860
   or ADSP/GPU binaries) are committed here. The build uses local firmware
   inputs and verifies the pinned digests where applicable.
+
+  drivers/soc/display/Sm8750Dpu/DpuScaleLut.h holds the SM8750 QSEED3LITE
+  scaler coefficient table sep1DLUTs from vendor.img /lib64/libqseed3.so
+  (LicenseRef-OnePlus-C34-Stock), recorded in pins/stock-license-status.lock.toml.

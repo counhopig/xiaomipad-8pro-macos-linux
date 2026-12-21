@@ -9,3 +9,11 @@ member = "FV/A1E235DE-E825-4591-9623-C43175811826/SecParti.cfg/RAW"
 sha256 = "6970a330bd67203e7d6c05046ad5bf2f2f5e15cb239bfbbe0f33a556339d1c5e"
 license = "LicenseRef-OnePlus-C34-Stock"
 redistribution_note = "Taken unchanged from OnePlus OTA C.34; no separate redistribution license was found."
+
+[[file]]
+path = "drivers/soc/display/Sm8750Dpu/DpuScaleLut.h"
+image = "vendor.img"
+member = "/lib64/libqseed3.so"
+sha256 = "edf56556ef878c24cfc16d04a57e0cea50bfba2015a1aca85d510f870ecbac39"
+license = "LicenseRef-OnePlus-C34-Stock"
+redistribution_note = "The sep1DLUTs table (1320 bytes from 0x54014) taken unchanged from OnePlus OTA C.34; no separate redistribution license was found."
