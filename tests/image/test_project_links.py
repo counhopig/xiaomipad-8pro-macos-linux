@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host tests for the jobs image/project-links.sh keeps disabled in launchd's overrides."""
+"""Host tests for the jobs image/project-links.sh keeps disabled in launchd's overrides, and for the entries of Apple's
+Data template it adds to the Data volume."""
 from pathlib import Path
 import plistlib
 import shutil
@@ -119,6 +120,7 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
             ('/bin/launchctl', tmp / 'launchctl'),
             ('/usr/libexec/PlistBuddy', tmp / 'plistbuddy'),
             ('/usr/bin/defaults', tmp / 'defaults'),
+            ('/usr/bin/sw_vers', 'true'),
             ('/private/var/db/com.apple.xpc.launchd', db),
             ('/opt/piano/share/disabled-jobs', tmp / 'disabled-jobs'),
             ('/private/var/db/piano-disabled-jobs', tmp / 'applied'),
@@ -227,6 +229,117 @@ class DisabledJobs(unittest.TestCase):
         self.assertIn('disable system/b.job', calls)
         self.assertNotIn('disable system/a.job', calls)
         self.assertEqual(record, ['a.job', 'b.job'])
+
+
+def boot(tmp, build):
+    """One boot of the script on system BUILD, with TMP/template as the System volume's Data template, TMP/rootless.conf as
+    its rootless.conf and TMP/data as the Data volume; returns what it printed."""
+    text = SCRIPT.read_text()
+    (tmp / 'sw_vers').write_text(f'#!/bin/sh\necho {build}\n')
+    # ditto: a directory's contents merged into the target, or a file copied, with their metadata
+    (tmp / 'ditto').write_text('#!/bin/sh\nif [ -d "$1" ]; then mkdir -p "$2" && cp -a "$1/." "$2"; else cp -a "$1" "$2"; fi\n')
+    for tool in ('sw_vers', 'ditto'):
+        (tmp / tool).chmod(0o755)
+    for old, new in [('/bin/launchctl', 'true'), ('/usr/bin/defaults', 'true'), ('/usr/bin/sw_vers', tmp / 'sw_vers'),
+                     ('/usr/bin/ditto', tmp / 'ditto'), ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
+                     ('/System/Library/Templates/Data', tmp / 'template'), ('/System/Volumes/Data', tmp / 'data'),
+                     ('/private/var/db/piano-data-template', tmp / 'stamp'), ('/usr/share/firmlinks', tmp / 'firmlinks'),
+                     ('/opt/piano/share/disabled-jobs', tmp / 'jobs'), ('/private/var/db/piano-disabled-jobs', tmp / 'applied'),
+                     ('/private/etc/rc.server', tmp / 'no-rc-server'),
+                     ('"$root"/usr/local/bin/* "$root"/Applications/*', '')]:
+        assert str(old) in text, old
+        text = text.replace(str(old), str(new))
+    for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed', '/usr/bin/tr', '/bin/cat',
+                 '/bin/cp', '/bin/mv', '/bin/mkdir', '/bin/ls', '/bin/rm', '/bin/ln'):
+        text = text.replace(tool, shutil.which(Path(tool).name))
+    (tmp / 'jobs').write_text('')
+    (tmp / 'relocated').write_text('')
+    return subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')], env={'PATH': '/usr/bin:/bin'},
+                          capture_output=True, text=True).stdout
+
+
+def tree(root, files):
+    for name, text in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if text is None:
+            path.mkdir()
+        else:
+            path.write_text(text)
+
+
+class DataTemplate(unittest.TestCase):
+    def test_a_new_system_brings_apples_paths_and_only_adds_elsewhere(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            template = tmp / 'template'
+            # rootless.conf as macOS has it: no owner, Apple's installers alone; a service, or open (*)
+            (tmp / 'rootless.conf').write_text(''.join(f'{owner}\t\t\t{template}/{path}\n' for owner, path in [
+                ('', 'Library/Apple'), ('', 'System'), ('MobileAsset', 'System/Library/AssetsV2'), ('*', 'System/Library/Caches'),
+                ('', 'Library/Preferences/SystemConfiguration/com.apple.Boot.plist'), ('', 'Applications/Safari.app'),
+                ('SystemPolicyConfiguration', 'private/var/db/SystemPolicyConfiguration'), ('*', 'Users')]) +
+                '# symlinks\n\t\t\t/etc\n')
+            tree(template, {'Library/Apple/XProtect/changed': 'new', 'Library/Apple/XProtect/added': 'added',
+                            'Library/Apple/Unchanged/file': 'same',
+                            'System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MobileDevices.bundle/icon': 'moved',
+                            'System/Library/AssetsV2/asset': 'template asset', 'System/Library/Caches': None,
+                            'Library/Preferences/SystemConfiguration/com.apple.Boot.plist': 'new boot',
+                            'private/var/db/SystemPolicyConfiguration/gke': 'new gke', 'Library/New/a.plist': 'new',
+                            'Library/Fonts/font': 'template font', 'Users/Shared/x': 'template'})
+            (template / 'Applications').mkdir()
+            (template / 'Applications/Safari.app').symlink_to('/System/Cryptexes/App/System/Applications/Safari.app')
+            data = tmp / 'data'
+            tree(data, {'Library/Apple/XProtect/changed': 'old', 'Library/Apple/Unchanged/file': 'same',
+                        'Library/Apple/Gone/file': 'old only', 'Library/Apple/XProtect/gone': 'old only',
+                        'System/Library/CoreServices/CoreTypes.bundle/Contents/Library/MobileDevices-0004.bundle/icon': 'old',
+                        'System/Library/AssetsV2/downloaded': 'MobileAsset\'s', 'System/Library/Caches/cache': 'a cache',
+                        'System/Library/Old/x': 'old only',
+                        'Library/Preferences/SystemConfiguration/com.apple.Boot.plist': 'old boot',
+                        'private/var/db/SystemPolicyConfiguration/gke': 'old gke',
+                        'private/var/db/SystemPolicyConfiguration/SystemPolicy': 'syspolicyd\'s',
+                        'Library/Fonts/font': 'the user\'s font', 'Library/Fonts/mine': 'the user\'s', 'Users/Shared': None})
+            (data / 'Applications').mkdir()
+            (data / 'Applications/Safari.app').symlink_to('/old/Safari.app')
+            (tmp / 'firmlinks').write_text('/Applications\tApplications\n/Library\tLibrary\n/usr/local\tusr/local\n')
+            printed = boot(tmp, '26C62')
+
+            def text(path):
+                return (data / path).read_text()
+            # Apple's: what the template has, changed or new, and nothing it no longer has
+            self.assertEqual(text('Library/Apple/XProtect/changed'), 'new')
+            self.assertEqual(text('Library/Apple/XProtect/added'), 'added')
+            self.assertEqual(text('Library/Apple/Unchanged/file'), 'same')
+            self.assertFalse((data / 'Library/Apple/Gone').exists())
+            self.assertFalse((data / 'Library/Apple/XProtect/gone').exists())
+            core = 'System/Library/CoreServices/CoreTypes.bundle/Contents/Library'
+            self.assertEqual(text(f'{core}/MobileDevices.bundle/icon'), 'moved')
+            self.assertFalse((data / core / 'MobileDevices-0004.bundle').exists())
+            self.assertFalse((data / 'System/Library/Old').exists())
+            self.assertEqual(text('Library/Preferences/SystemConfiguration/com.apple.Boot.plist'), 'new boot')
+            self.assertEqual(str((data / 'Applications/Safari.app').readlink()),
+                             '/System/Cryptexes/App/System/Applications/Safari.app')
+            # what rootless.conf leaves to a service or open, inside Apple's or not, and everything else: only added to
+            self.assertEqual(text('System/Library/AssetsV2/downloaded'), 'MobileAsset\'s')
+            self.assertEqual(text('System/Library/AssetsV2/asset'), 'template asset')
+            self.assertEqual(text('System/Library/Caches/cache'), 'a cache')
+            self.assertEqual(text('private/var/db/SystemPolicyConfiguration/gke'), 'old gke')
+            self.assertEqual(text('private/var/db/SystemPolicyConfiguration/SystemPolicy'), 'syspolicyd\'s')
+            self.assertEqual(text('Library/Fonts/font'), 'the user\'s font')
+            self.assertEqual(text('Library/Fonts/mine'), 'the user\'s')
+            self.assertEqual(text('Library/New/a.plist'), 'new')
+            self.assertEqual(text('Users/Shared/x'), 'template')
+            self.assertTrue((data / 'usr/local').is_dir())
+            self.assertIn('added /Library/New\n', printed)
+            self.assertNotIn('added /Library/New/a.plist', printed)
+            self.assertEqual((tmp / 'stamp').read_text(), '26C62\n')
+            # Once for each build: the same build again changes nothing, though the Data volume differs from the template now.
+            (data / 'Library/Apple/XProtect/changed').write_text('changed again')
+            (data / 'Library/New/a.plist').unlink()
+            self.assertNotIn('project-links: added', boot(tmp, '26C62'))
+            self.assertEqual(text('Library/Apple/XProtect/changed'), 'changed again')
+            printed = boot(tmp, '26D1')
+            self.assertEqual(text('Library/Apple/XProtect/changed'), 'new')
+            self.assertIn('added /Library/New/a.plist', printed)
 
 
 if __name__ == '__main__':
