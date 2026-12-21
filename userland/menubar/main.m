@@ -212,16 +212,17 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSMenuItem *_aboutMenuItem;
 }
 
+- (void)refreshSuspensionState {
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    _sessionActive = session ? [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] : YES;
+    _screenAsleep = CGDisplayIsAsleep(CGMainDisplayID());
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults registerDefaults:defaultPrefsDictionary()];
     _prefs = loadStatusPrefs(defaults);
-
-    // Read actual console/display sleep state: launchd may start the agent while screens are asleep.
-    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
-    _sessionActive = session ? [session[(__bridge NSString *)kCGSessionOnConsoleKey] boolValue] : YES;
-    _screenAsleep = CGDisplayIsAsleep(CGMainDisplayID());
 
     _metrics = [[PianoMetricsCollector alloc] init];
     _barRenderer = [[PianoMenuBarRenderer alloc] init];
@@ -238,6 +239,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self buildStatusBarAndPopover];
     [self buildAdminMenu];
 
+    // Register sleep/wake and console-session observers before reading the initial state so a
+    // launch-time transition during auto-login cannot be missed and leave isSuspended stuck YES.
     NSNotificationCenter *ws = [NSWorkspace sharedWorkspace].notificationCenter;
     [ws addObserver:self selector:@selector(onScreenSleep:) name:NSWorkspaceScreensDidSleepNotification object:nil];
     [ws addObserver:self selector:@selector(onScreenWake:) name:NSWorkspaceScreensDidWakeNotification object:nil];
@@ -254,6 +257,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                              selector:@selector(onScreenParametersChange:)
                                                  name:NSApplicationDidChangeScreenParametersNotification
                                                object:nil];
+
+    [self refreshSuspensionState];
 
     // Re-apply saved smart charge limit / bypass preference to PianoPower on launch.
     if (_prefs.chargeLimitPct >= 55 || _prefs.manualBypass) {
@@ -516,7 +521,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 #pragma mark - Timers, Power Sources, and Zero-Wakeup Sleep Lifecycle
 
 - (BOOL)isSuspended {
-    return _screenAsleep || !_sessionActive;
+    PianoSuspensionState state = { _screenAsleep ? true : false, _sessionActive ? true : false };
+    return piano_is_suspended(state) ? YES : NO;
 }
 
 - (void)attachLimitedPowerSource {
@@ -694,6 +700,34 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 #pragma mark - Popover Opening & NSPopoverDelegate
 
+- (void)presentPopoverRelativeToButton:(NSStatusBarButton *)btn {
+    if (!btn || !btn.window || btn.bounds.size.width <= 0.0 || btn.bounds.size.height <= 0.0) {
+        NSLog(@"PianoStatus: skipping popover show (btn=%d win=%d bounds=%.1fx%.1f)",
+              btn != nil, btn.window != nil,
+              (double)btn.bounds.size.width, (double)btn.bounds.size.height);
+        return;
+    }
+    if ([self isSuspended]) {
+        NSLog(@"PianoStatus: clearing stale suspension state on popover show (asleep=%d session=%d)",
+              (int)_screenAsleep, (int)_sessionActive);
+        PianoSuspensionState awake = piano_wake_for_user_interaction(
+            (PianoSuspensionState){ _screenAsleep ? true : false, _sessionActive ? true : false });
+        _screenAsleep = awake.screen_asleep ? YES : NO;
+        _sessionActive = awake.session_active ? YES : NO;
+    }
+    // Load the content view and boot-switch state before showRelativeToRect: so loadView and
+    // relayoutPopover set preferredContentSize and owningPopover.contentSize outside presentation.
+    (void)_popoverController.view;
+    [self refreshPopoverBootSwitch];
+    NSSize pref = _popoverController.preferredContentSize;
+    if (pref.width > 0.0 && pref.height > 0.0 && !NSEqualSizes(self.popover.contentSize, pref)) {
+        self.popover.contentSize = pref;
+    }
+    [NSApp activateIgnoringOtherApps:YES];
+    [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+    [self.popover.contentViewController.view.window makeKeyWindow];
+}
+
 - (void)stepLaunchOpenPopover:(NSTimer *)timer {
     (void)timer;
     if (_launchOpenStepsLeft == 0) {
@@ -703,8 +737,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     }
     --_launchOpenStepsLeft;
 
+    [self refreshSuspensionState];
     NSStatusBarButton *btn = self.statusItem.button;
-    if ([self isSuspended] || !btn || !btn.window || !btn.window.screen || btn.bounds.size.width <= 0.0) {
+    if ([self isSuspended] || !btn || !btn.window || !btn.window.screen ||
+        btn.bounds.size.width <= 0.0 || btn.bounds.size.height <= 0.0) {
         if (_launchOpenStepsLeft == 0) {
             [_launchOpenTimer invalidate];
             _launchOpenTimer = nil;
@@ -716,13 +752,13 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _launchOpenTimer = nil;
     self.popover.behavior = NSPopoverBehaviorApplicationDefined;
     self.popover.animates = NO;
+    (void)_popoverController.view;
     if (_launchOpenExpanded) {
         _popoverController.expandAllDetails = YES;
     }
     _popoverController.customizeMode = _launchOpenCustomize;
-    [NSApp activateIgnoringOtherApps:YES];
     if (!self.popover.shown) {
-        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+        [self presentPopoverRelativeToButton:btn];
     }
     self.popover.animates = YES;
 }
@@ -751,12 +787,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         [self.popover performClose:nil];
     } else {
         uint64_t nowTick = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (_lastPopoverCloseTick > 0 && nowTick >= _lastPopoverCloseTick &&
-            (nowTick - _lastPopoverCloseTick) < 150000000ULL) {
+        if (piano_popover_click_debounced(_lastPopoverCloseTick, nowTick, 150000000ULL)) {
             return;
         }
-        [NSApp activateIgnoringOtherApps:YES];
-        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+        [self presentPopoverRelativeToButton:btn];
     }
 }
 
@@ -906,10 +940,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     (void)sender;
     NSStatusBarButton *btn = self.statusItem.button;
     if (!btn) return;
+    (void)_popoverController.view;
     _popoverController.customizeMode = YES;
     if (!self.popover.shown) {
-        [NSApp activateIgnoringOtherApps:YES];
-        [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
+        [self presentPopoverRelativeToButton:btn];
     }
 }
 

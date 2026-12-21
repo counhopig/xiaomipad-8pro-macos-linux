@@ -342,6 +342,31 @@ static void test_power_sources(void) {
     assert(status_power_display(false, p).watts < 0.0);
 }
 
+static void test_suspension_and_popover_debounce(void) {
+    PianoSuspensionState active = { false, true };
+    PianoSuspensionState asleep = { true, true };
+    PianoSuspensionState off_console = { false, false };
+    PianoSuspensionState both = { true, false };
+
+    assert(!piano_is_suspended(active));
+    assert(piano_is_suspended(asleep));
+    assert(piano_is_suspended(off_console));
+    assert(piano_is_suspended(both));
+
+    /* Explicit menu bar interaction must clear any stale launch-time suspension. */
+    assert(!piano_is_suspended(piano_wake_for_user_interaction(asleep)));
+    assert(!piano_is_suspended(piano_wake_for_user_interaction(off_console)));
+    assert(!piano_is_suspended(piano_wake_for_user_interaction(both)));
+
+    const uint64_t window = 150000000ULL;
+    assert(!piano_popover_click_debounced(0, 1000ULL, window));
+    assert(!piano_popover_click_debounced(500000000ULL, 400000000ULL, window));
+    assert(piano_popover_click_debounced(500000000ULL, 500000000ULL, window));
+    assert(piano_popover_click_debounced(500000000ULL, 649999999ULL, window));
+    assert(!piano_popover_click_debounced(500000000ULL, 650000000ULL, window));
+    assert(!piano_popover_click_debounced(500000000ULL, 900000000ULL, window));
+}
+
 int main(void) {
     test_power_sources();
     test_net_rate_computation();
@@ -350,6 +375,7 @@ int main(void) {
     test_sparkline_ring_and_helpers();
     test_rt_iflist2_heterogeneous_records();
     test_bar_layer_commit_plan();
+    test_suspension_and_popover_debounce();
     puts("format_test: passed");
     return 0;
 }

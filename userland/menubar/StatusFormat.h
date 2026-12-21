@@ -85,6 +85,31 @@ static inline bool piano_bar_commit_needs_resize(PianoBarLayerState *state,
 }
 
 typedef struct {
+    bool screen_asleep;
+    bool session_active;
+} PianoSuspensionState;
+
+static inline bool piano_is_suspended(PianoSuspensionState state) {
+    return state.screen_asleep || !state.session_active;
+}
+
+/* Explicit menu bar interaction proves the console session and display are awake. */
+static inline PianoSuspensionState piano_wake_for_user_interaction(PianoSuspensionState state) {
+    (void)state;
+    PianoSuspensionState awake = { false, true };
+    return awake;
+}
+
+/* Suppress immediate re-open when transient popover dismissal races with the
+ * same status-bar click; tolerates unset timestamps and non-monotonic reads. */
+static inline bool piano_popover_click_debounced(uint64_t last_close_ns,
+                                                 uint64_t now_ns,
+                                                 uint64_t window_ns) {
+    return last_close_ns > 0 && now_ns >= last_close_ns &&
+           (now_ns - last_close_ns) < window_ns;
+}
+
+typedef struct {
     uint16_t msglen;
     uint8_t version;
     uint8_t type;
