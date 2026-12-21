@@ -14,8 +14,10 @@
 //     present in installed-os, writes the Stage 0 one-shot request to PMIC
 //     SDAM2 via serialized kernel SPMI helpers and clears the guard; for
 //     "fastboot" sets the PMIC restart reason byte (PPID 0x071 reg 0x48) to
-//     bootloader (2) and freezes boot-guard reason resets; or clears any
-//     pending request when given "none".
+//     bootloader (2) and freezes boot-guard reason resets; a pending "fastboot"
+//     request is cleared on kIOMessageSystemWillPowerOff so powering off never
+//     enters fastboot on the next cold boot; or clears any pending request
+//     when given "none".
 //   - "clear-attempts" = true (root or the console user, for the
 //     LoginWindow/Aqua LaunchAgent): clears the
 //     SDAM2 attempt counters once macOS reaches the login window or desktop.
@@ -29,6 +31,7 @@
 
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <libkern/c++/OSBoolean.h>
@@ -39,6 +42,7 @@
 
 #include "../../../boot/stage0/handoff.h"
 #include "BootInventory.h"
+#include <Sm8750PowerContract.h>
 #include "../privilege/CallerPrivilege.h"
 
 extern "C" {
@@ -108,6 +112,7 @@ private:
     uint8_t   fSdamOffset;
     uint32_t  fInstalledOs;
     bool      fFastbootPending;
+    bool      fPmJoined;
 
     static int sdamRead8(void *ctx, stage0_u8 reg, stage0_u8 *val);
     static int sdamWrite8(void *ctx, stage0_u8 reg, stage0_u8 val);
@@ -119,7 +124,10 @@ private:
 public:
     IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
     void free() override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService *whatDevice) override;
+    void systemWillShutdown(IOOptionBits specifier) override;
     IOReturn setProperties(OSObject *properties) override;
 };
 
@@ -199,8 +207,45 @@ bool PianoBootMailbox::start(IOService *provider)
     }
     publishPendingLocked();
     IOLockUnlock(fLock);
+    fPmJoined = true;
+    const IOReturn pmStatus = sm8750power::join(this);
+    if (pmStatus != kIOReturnSuccess) {
+        IOLog("PianoBootMailbox: power tree join failed: 0x%x\n", pmStatus);
+    }
     registerService();
     return true;
+}
+
+void PianoBootMailbox::stop(IOService *provider)
+{
+    if (fPmJoined) {
+        fPmJoined = false;
+        PMstop();
+    }
+    IOService::stop(provider);
+}
+
+IOReturn PianoBootMailbox::setPowerState(unsigned long, IOService *)
+{
+    return sm8750power::kAckNow;
+}
+
+void PianoBootMailbox::systemWillShutdown(IOOptionBits specifier)
+{
+    if (specifier == kIOMessageSystemWillPowerOff && fLock && fSdamPpid != 0 && fSdamOffset != 0) {
+        IOLockLock(fLock);
+        if (fFastbootPending) {
+            if (writeRestartReasonLocked(kRestartReasonNormal) == 0) {
+                fFastbootPending = false;
+                publishPendingLocked();
+                IOLog("PianoBootMailbox: cleared pending fastboot request on power-off\n");
+            } else {
+                IOLog("PianoBootMailbox: failed to clear fastboot request on power-off\n");
+            }
+        }
+        IOLockUnlock(fLock);
+    }
+    IOService::systemWillShutdown(specifier);
 }
 
 int PianoBootMailbox::writeRestartReasonLocked(uint8_t reason)
