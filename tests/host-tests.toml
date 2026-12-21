@@ -2584,6 +2584,43 @@ PATH="$OUT/bin:$TOOLS:$PATH" RUSTC="$TOOLS/rustc" RUSTC_WRAPPER= RUSTFLAGS="--cf
   "$TOOLS/cargo" test -q -p metal2vulkan-runtime --lib -- tests::unheld_colors
 '''
 
+# metal2vulkan's tests of a format 2.2 metallib, a buffer bound as a reference to an array of structs, a raster order group on a color
+# read, a texture slot sampled through an argument buffer's sampler, and infinite varying clamping, on the patched pin.
+[[test]]
+name = "metal-library-compat"
+paths = [
+  "userland/metal/patches/metal-varyings-map-infinities.patch",
+  "userland/metal/patches/metallib-format-2-2.patch",
+  "userland/metal/patches/struct-array-reference.patch",
+  "userland/metal/patches/color-raster-order-groups-take-the-fetch-order.patch",
+  "userland/metal/patches/slot-textures-through-argument-samplers.patch",
+  "userland/metal/patches/series",
+  "pins/metal2vulkan.lock.toml",
+]
+needs = ["BUILD"]
+run = '''
+pin() { python3 -c 'import sys, tomllib; d = tomllib.load(open(sys.argv[1], "rb")); print(d[sys.argv[2]][sys.argv[3]])' "$@"; }
+SRC="$OUT/metal2vulkan"
+git clone -q --no-checkout "$BUILD/metal/metal2vulkan" "$SRC"
+git -C "$SRC" checkout -q "$(pin pins/metal2vulkan.lock.toml source commit)"
+for p in $(grep -v '^#' userland/metal/patches/series); do git -C "$SRC" apply "$PWD/userland/metal/patches/$p"; done
+TOOLS="$BUILD/metal/rustup/toolchains/$(pin pins/metal2vulkan.lock.toml rust toolchain)-x86_64-unknown-linux-gnu/bin"
+mkdir "$OUT/bin"
+printf '#!/bin/sh\nexec docker run --rm -i --network none --platform linux/amd64 %s llvm-as "$@"\n' \
+  "$(pin pins/kernel-build.lock.toml container image)" > "$OUT/bin/llvm-as"
+chmod +x "$OUT/bin/llvm-as"
+cd "$SRC"
+PATH="$OUT/bin:$TOOLS:$PATH" RUSTC="$TOOLS/rustc" RUSTC_WRAPPER= CARGO_TARGET_DIR="$OUT/target" \
+  "$TOOLS/cargo" test -q -p metal2vulkan-air -p metal2vulkan --lib -- \
+    format_2_2 a_reference_to_an_array_of_structs engine_struct_array_reference \
+    a_group_on_a_color_input_takes_the_fetch_s_order \
+    a_slot_texture_samples_through_an_argument_buffer_sampler \
+    the_binder_writes_the_slot_and_the_argument_samplers \
+    a_vertex_stores_infinite_float_varyings_as_signed_max_finite | tee "$OUT/log"
+# Both crates ran tests: a filter that matches none passes.
+[ "$(grep -c '^test result: ok\. [1-9]' "$OUT/log")" -eq 2 ] || exit 1
+'''
+
 [[test]]
 name = "metal-shader-disk-cache-dir"
 paths = ["userland/metal/NativeMetal/SharedShaderCache.h", "tests/metal/test_shader_disk_cache_dir.cpp"]
