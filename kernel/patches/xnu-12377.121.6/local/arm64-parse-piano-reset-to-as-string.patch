@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: counhopig <counhopig@163.com>
+Date: Mon, 21 Dec 2026 19:22:00 +0800
+Subject: [PATCH] arm64: parse piano-reset-to as a string in piano_reset_init
+
+0057 called PE_parse_boot_argn("piano-reset-to", to, sizeof(to)), which
+passes is_str=FALSE in pexpert/gen/bootargs.c and rejects non-numeric
+strings such as "bootloader". As a result, a timed trial boot carrying
+"piano-reset-after=180 piano-reset-to=bootloader" never wrote the PMIC
+SDAM restart reason and rebooted back into macOS instead of landing in
+ABL fastboot.
+
+Use PE_parse_boot_arg_str() here, matching sm8750_boot_guard_init() in
+0063.
+
+---
+ osfmk/arm64/machine_routines.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1624,7 +1624,7 @@ piano_reset_init(void)
+ 	}
+ 	piano_reset_after_ns = (uint64_t)secs * NSEC_PER_SEC;
+ 	char to[16] = "";
+-	if (PE_parse_boot_argn("piano-reset-to", to, sizeof(to)) && strcmp(to, "bootloader") == 0) {
++	if (PE_parse_boot_arg_str("piano-reset-to", to, (int)sizeof(to)) && strcmp(to, "bootloader") == 0) {
+ 		int err = sm8750_set_restart_reason(2, "piano-reset-to");
+ 		if (err != 0) {
+ 			printf("piano-reset-to: SDAM write failed (%d); resets return to the installed OS\n", err);
+-- 
+2.55.0
