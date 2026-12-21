@@ -88,6 +88,7 @@ PianoTraceRing piano_trace_gpu={0,32768,0,nullptr};
 #include "Sm8750GpuCeiling.h"
 #include "Sm8750GpuIdle.h"
 #include "Sm8750GpuSysctl.h"
+#include "Sm8750MetalPlugin.h"
 
 extern "C" uint64_t gPhysBase,gPhysSize,gDramBase;
 #include <Sm8750DisplayFollow.h>
@@ -2165,6 +2166,7 @@ class AGXAccelerator : public IOAccelerator {
   OSDeclareDefaultStructors(AGXAccelerator)
 public:
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
   IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
   OSObject *copyProperty(const OSSymbol *key) const override;
   OSObject *copyProperty(const OSString *key) const override;
@@ -2173,13 +2175,97 @@ public:
 
 OSDefineMetaClassAndStructors(AGXAccelerator, IOAccelerator)
 
+namespace {
+volatile uint32_t gMetalV2;     // sm8750-metal-v2=1 or machdep.sm8750_gpu_metal_v2=1
+volatile int32_t gMetalV2Pid;   // machdep.sm8750_gpu_metal_v2_pid=<pid> (0 = disabled)
+IOLock *gMetalV2Lock;           // serializes gMetalV2 + gAccelerator property updates and stop()
+AGXAccelerator *gAccelerator;
+
+void applyMetalV2PropertiesLocked(uint32_t mode)
+{
+  if (!gAccelerator) return;
+  gAccelerator->setProperty("MetalPluginName", mode ? kSm8750MetalV2Name : kSm8750MetalV1Name);
+  gAccelerator->setProperty("MetalPluginClassName", mode ? kSm8750MetalV2Class : kSm8750MetalV1Class);
+}
+
+int sysctlMetalV2(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gMetalV2, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value != 0 && value != 1) return EINVAL;
+  if (gMetalV2Lock) IOLockLock(gMetalV2Lock);
+  __atomic_store_n(&gMetalV2, uint32_t(value), __ATOMIC_RELEASE);
+  applyMetalV2PropertiesLocked(uint32_t(value));
+  if (gMetalV2Lock) IOLockUnlock(gMetalV2Lock);
+  sm8750_a830_note("Metal plugin switched to %s (machdep.sm8750_gpu_metal_v2=%d)",
+                   value ? kSm8750MetalV2Name : kSm8750MetalV1Name, value);
+  return 0;
+}
+
+int sysctlMetalV2Pid(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
+{
+  int value = int(__atomic_load_n(&gMetalV2Pid, __ATOMIC_ACQUIRE));
+  const int err = sysctl_handle_int(oidp, &value, 0, req);
+  if (err || !req->newptr) return err;
+  if (value < 0) return EINVAL;
+  __atomic_store_n(&gMetalV2Pid, int32_t(value), __ATOMIC_RELEASE);
+  sm8750_a830_note("Metal V2 per-PID opt-in set to %d (machdep.sm8750_gpu_metal_v2_pid)", value);
+  return 0;
+}
+
+void registerMetalV2Sysctls()
+{
+  static bool registered;
+  if (__atomic_exchange_n(&registered, true, __ATOMIC_ACQ_REL)) return;
+  static struct sysctl_oid oidMode;
+  oidMode.oid_parent = &sysctl__machdep_children;
+  oidMode.oid_number = OID_AUTO;
+  oidMode.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oidMode.oid_name = "sm8750_gpu_metal_v2";
+  oidMode.oid_handler = sysctlMetalV2;
+  oidMode.oid_fmt = "I";
+  oidMode.oid_descr = "Metal plugin backend: 0 = NativeAdrenoMetal (Turnip), 1 = NativeAdrenoMetalV2 (zero-translation)";
+  oidMode.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oidMode);
+
+  static struct sysctl_oid oidPid;
+  oidPid.oid_parent = &sysctl__machdep_children;
+  oidPid.oid_number = OID_AUTO;
+  oidPid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oidPid.oid_name = "sm8750_gpu_metal_v2_pid";
+  oidPid.oid_handler = sysctlMetalV2Pid;
+  oidPid.oid_fmt = "I";
+  oidPid.oid_descr = "Opt-in PID for NativeAdrenoMetalV2 while global mode is 0 (0 = off)";
+  oidPid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oidPid);
+}
+}  // namespace
+
 bool AGXAccelerator::start(IOService *provider)
 {
   if (!IOAccelerator::start(provider)) return false;
+  if (!gMetalV2Lock) gMetalV2Lock = IOLockAlloc();
+  const uint32_t mode = bootArg("sm8750-metal-v2", 0) ? 1u : 0u;
+  if (gMetalV2Lock) IOLockLock(gMetalV2Lock);
+  __atomic_store_n(&gMetalV2, mode, __ATOMIC_RELEASE);
+  gAccelerator = this;
+  applyMetalV2PropertiesLocked(mode);
+  if (gMetalV2Lock) IOLockUnlock(gMetalV2Lock);
+  registerMetalV2Sysctls();
   // The processes an XNU sandbox-grant patch would let open the user client (inert without one; NativeAdrenoPublish.h, macOS list).
   registerService();
-  sm8750_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName NativeAdrenoMetal)", provider->getName());
+  sm8750_a830_note("Metal accelerator AGXAccelerator on %s (MetalPluginName %s)", provider->getName(),
+                   mode ? kSm8750MetalV2Name : kSm8750MetalV1Name);
   return true;
+}
+
+void AGXAccelerator::stop(IOService *provider)
+{
+  if (gMetalV2Lock) IOLockLock(gMetalV2Lock);
+  if (gAccelerator == this) gAccelerator = nullptr;
+  if (gMetalV2Lock) IOLockUnlock(gMetalV2Lock);
+  IOAccelerator::stop(provider);
 }
 
 IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)
@@ -2189,6 +2275,17 @@ IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt
 
 static OSObject *notePropertyRead(const char *key, OSObject *value)
 {
+  if (const char *selected = sm8750MetalPluginValue(__atomic_load_n(&gMetalV2, __ATOMIC_ACQUIRE),
+                                                    __atomic_load_n(&gMetalV2Pid, __ATOMIC_ACQUIRE),
+                                                    proc_selfpid(), key)) {
+    const OSString *existing = OSDynamicCast(OSString, value);
+    if (!existing || strcmp(existing->getCStringNoCopy(), selected) != 0) {
+      if (OSString *replacement = OSString::withCString(selected)) {
+        if (value) value->release();
+        value = replacement;
+      }
+    }
+  }
   native_adreno_note_property_read(key);
   static unsigned logged;
   if (key && (!strcmp(key, "MetalPluginName") || !strcmp(key, "MetalPluginClassName") ||

@@ -2880,3 +2880,9 @@ run = "python3 drivers/soc/sensors/Sm8750Sensors/tests/run-host-tests.py --only 
 name = "macho-weak-self-binds"
 paths = ["tools/build-support/macho-weak-self-binds.py", "tests/tools/test_macho_weak_self_binds.py"]
 run = "python3 -m unittest tests/tools/test_macho_weak_self_binds.py"
+
+[[test]]
+name = "gpu-metal-plugin-select"
+paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750MetalPlugin.h", "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp", "drivers/soc/gpu/Sm8750Gpu/tests/test_metal_plugin_select.cpp"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/tests/test_metal_plugin_select.cpp -o $OUT/t && $OUT/t"
+
