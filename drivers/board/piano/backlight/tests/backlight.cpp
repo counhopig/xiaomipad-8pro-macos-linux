@@ -90,6 +90,90 @@ int main() {
     io.regs[1][0x01] = 0x00;
     assert(!pianobacklight::applyLamps(io, [&](unsigned) {}, 1535u, true, 0x3fu, rb));
 
+    // 6. PolicyState::updateRequest coalesces unchanged effective targets and retries after failures
+    {
+        pianobacklight::PolicyState st{};
+        st.ready = true;
+        st.displayPower = true;
+        st.systemAwake = true;
+        st.target = 1488u;
+        st.seq = 0u;
+        st.appliedSeq = 0u;
+        st.appliedOk = true;
+        assert(!st.updateRequest(false, 1488u, false));
+        assert(st.seq == 0u);
+
+        assert(st.updateRequest(false, 1489u, false));
+        assert(st.seq == 1u && st.wantCode() == 1489u);
+        assert(!st.updateRequest(false, 1489u, false));
+        assert(st.seq == 1u);
+
+        assert(st.updateRequest(false, 1488u, false));
+        assert(st.seq == 2u && st.wantCode() == 1488u);
+
+        // Previous sync failed -> same target retries instead of being coalesced.
+        st.appliedSeq = st.seq;
+        st.appliedOk = false;
+        assert(st.updateRequest(false, 1488u, false));
+        assert(st.seq == 3u);
+        st.appliedSeq = st.seq;
+        st.appliedOk = true;
+
+        // While display is off, target updates do not wake I2C; display-on restores the new target.
+        assert(st.updateRequest(true, 0u, false));
+        assert(st.seq == 4u && !st.wantOn() && st.wantCode() == 0u);
+        st.appliedSeq = st.seq;
+        st.appliedOk = true;
+        assert(!st.updateRequest(false, 1200u, false));
+        assert(st.seq == 4u && st.target == 1200u && !st.wantOn());
+        assert(st.updateRequest(true, 0u, true));
+        assert(st.seq == 5u && st.wantOn() && st.wantCode() == 1200u);
+        st.appliedSeq = st.seq;
+        st.appliedOk = true;
+
+        // Forced sync on unchanged state still bumps seq.
+        assert(st.updateRequest(true, 0u, true, true));
+        assert(st.seq == 6u);
+
+        // End-to-end handshake with syncLamps(): transient failure retries, then coalesces.
+        FakeKtz8866 hw;
+        hw.regs[1][0x01] = 0x00;  // force read/verify failure on lamp 1
+        pianobacklight::PolicyState e2e{};
+        e2e.ready = true;
+        e2e.displayPower = true;
+        e2e.systemAwake = true;
+        e2e.target = 1535u;
+        e2e.appliedOk = true;
+        pianobacklight::LampState e2eRb[2]{};
+        auto runSync = [&]() {
+            return pianobacklight::syncLamps(
+                hw, [&](unsigned) {}, 0x3fu,
+                [&](bool &ready, unsigned &code, bool &on, uint64_t &seq) {
+                    ready = e2e.ready;
+                    code = e2e.wantCode();
+                    on = e2e.wantOn();
+                    seq = e2e.seq;
+                },
+                [&](uint64_t seq, bool appliedOk, unsigned, bool, const pianobacklight::LampState[2]) {
+                    e2e.appliedSeq = seq;
+                    e2e.appliedOk = appliedOk;
+                },
+                e2eRb);
+        };
+        assert(e2e.updateRequest(false, 1500u, false));
+        assert(!runSync());
+        assert(e2e.appliedSeq == 1u && !e2e.appliedOk);
+        hw.regs[1][0x01] = 0x20;
+        const unsigned writesBefore = hw.writeCount;
+        assert(e2e.updateRequest(false, 1500u, false));
+        assert(e2e.seq == 2u && runSync());
+        assert(e2e.appliedSeq == 2u && e2e.appliedOk && hw.writeCount > writesBefore);
+        assert(e2eRb[0].code == 1500u && e2eRb[1].code == 1500u);
+        const unsigned writesAfter = hw.writeCount;
+        assert(!e2e.updateRequest(false, 1500u, false));
+        assert(e2e.seq == 2u && hw.writeCount == writesAfter);
+    }
+
     printf("KTZ8866 host tests passed\n");
     return 0;
 }
