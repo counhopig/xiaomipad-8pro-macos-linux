@@ -10,7 +10,7 @@
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
 [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[How to Start](docs/HOW-TO-START.en.md) · [Hardware Status](#hardware-support-status) · [Default Account & Tools](#default-account--built-in-tools) · [Upstream Credits](#upstream-projects--credits) · [License](#license--disclaimer) · [中文](README.md)
+[Paste to AI Agent](#paste-this-to-your-ai-agent) · [How to Start](docs/HOW-TO-START.en.md) · [Hardware Status](#hardware-support-status) · [Default Account & Tools](#default-account--built-in-tools) · [Upstream Credits](#upstream-projects--credits) · [License](#license--disclaimer) · [中文](README.md)
 
 </div>
 
@@ -29,6 +29,26 @@ The tested BOE tablet with 16 GB of RAM and 512 GB of UFS storage cold-booted in
 ---
 
 > **Dual boot** requires a working Android installation on slot A. UniXNU requests Android on the active slot. After an OTA, a working slot B does not establish that slot A still matches the shared system data. See [Tablet prerequisites](docs/HOW-TO-START.en.md#23-tablet-prerequisites).
+
+## Paste This to Your AI Agent
+
+If you use an AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.), paste the prompt below directly into your session. It follows [AGENTS.md](AGENTS.md), [How to Start](docs/HOW-TO-START.en.md), [BUILD](docs/BUILD.en.md), and [INSTALL](docs/INSTALL.en.md) to audit your host, prepare local inputs, build, and guide safe device operations:
+
+```text
+Read AGENTS.md, README.en.md, docs/HOW-TO-START.en.md, docs/BUILD.en.md, and docs/INSTALL.en.md in this repository first, then help me build, test, or update native macOS 27.3 on Xiaomi Pad 8 Pro (piano):
+
+1. Host & input preflight: Check my x86_64 Linux host prerequisites (Docker, python3, fastboot/adb, liblzfse, free disk space) and inspect my local --inputs directory to list any missing Apple files or proprietary Xiaomi firmware with exact instructions to supply them.
+2. Hardware safety rules (strict):
+   - Never flash internal UFS storage, modify the GPT partition table, or overwrite stock backups without my explicit confirmation.
+   - Before any persistent device action, verify Android boots cleanly from slot A and confirm verified backups exist for the stock GPT, boot_a, init_boot_a, and vendor_boot_a.
+   - Prefer RAM-only fastboot boot or tools/install preview mode for verification.
+3. Engineering & verification rules:
+   - Keep all build outputs outside the repository and never commit Apple files or proprietary Xiaomi firmware.
+   - For any code change, run the relevant host unit tests (ASan/UBSan) and python3 tools/pr-check with 0 FAIL before reporting completion.
+   - If I want to try Native Zero-Translation Metal V2 (AIR -> NIR -> IR3 -> PM4), point me to the main-native branch and runtime toggling via machdep.sm8750_gpu_metal_v2.
+
+Start by checking my git status, host environment, and connected USB devices, then propose the next step.
+```
 
 ## Upstream Projects & Credits
 
