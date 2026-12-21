@@ -1098,7 +1098,7 @@ run = "python3 tests/installer/test_transport.py"
 
 [[test]]
 name = "installer-blkstream"
-paths = ["tests/installer/test_blkstream.py", "boot/installer/blkstream.c", "boot/installer/server", "tools/installer/transport.py"]
+paths = ["tests/installer/test_blkstream.py", "boot/installer/blkstream.c", "boot/installer/server", "tools/installer/transport.py", "tools/installer-build"]
 run = "python3 tests/installer/test_blkstream.py"
 
 [[test]]

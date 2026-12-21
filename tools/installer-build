@@ -153,7 +153,7 @@ def installer_version(session_seconds):
         'debs': inst['deb'],
         'installer': board['installer'],
         'stage0': board['boot']['stage0'],
-        'boot_bytes': board['boot']['boot_bytes'],
+        'boot_bytes': board['boot']['stage0']['boot_bytes'],
         'session_seconds': session_seconds,
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())

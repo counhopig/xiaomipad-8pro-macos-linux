@@ -220,6 +220,13 @@ class BlkstreamTest(unittest.TestCase):
                 os.close(master)
                 os.close(slave)
 
+    def test_installer_build_version_key_covers_stage0_boot_bytes(self):
+        import runpy
+        mod = runpy.run_path(str(REPO / 'tools/installer-build'))
+        key = mod['installer_version'](900)
+        self.assertEqual(len(key), 64)
+        self.assertNotEqual(key, mod['installer_version'](600))
+
 
 if __name__ == '__main__':
     unittest.main()
