@@ -446,6 +446,27 @@ c++ -std=c++23 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=
 "$OUT/t"
 '''
 
+# Without -Werror: XnuMemoryFixture.h and the upstream A830 headers do not build warning-free under GCC.
+[[test]]
+name = "gpu-slumber-guard"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.cpp",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/A830PowerState.",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830slumberguard.cpp",
+]
+run = '''
+a=drivers/soc/gpu/Sm8750Gpu/adreno830
+k=drivers/soc/gpu/Sm8750Gpu/kits
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+cc -std=c11 -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$a/platform/sm8750" -I"$a" -Idrivers/common/include -c "$a/platform/sm8750/Sm8750Tsens.c" -o "$OUT/obj/tsens.o"
+c++ -std=c++23 -O1 -Wall -Wextra -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/AdrenoPM4" -I"$k/ArmSmmu4K" -Idrivers/common/include -Idrivers/common/scm -I"$a/platform/sm8750" "$a/tests/test_a830slumberguard.cpp" "$a/A830PowerState.cpp" "$a/A830Recovery.cpp" "$a/A830Dcvs.cpp" "$OUT/obj/tsens.o" -o "$OUT/t"
+ADRENO830_ROOT="$a" "$OUT/t"
+'''
+
 [[test]]
 name = "gpu-hang-diagnostics"
 paths = ["drivers/soc/gpu/"]
