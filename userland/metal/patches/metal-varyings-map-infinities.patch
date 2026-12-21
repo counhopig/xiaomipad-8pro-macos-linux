@@ -77,7 +77,7 @@ diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cach
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 0x8001_0000 | 2142;
+-pub const SEMANTICS_VERSION: u32 = 0x8002_0000 | 2142;
 +pub const SEMANTICS_VERSION: u32 = 0x8003_0000 | 2142;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the

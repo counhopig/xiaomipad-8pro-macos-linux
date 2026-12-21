@@ -188,7 +188,7 @@ index dc4a50897..6e47439b0 100644
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
 -pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2143;
-+pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2144;
++pub const SEMANTICS_VERSION: u32 = 0x8004_0000 | 2145;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
