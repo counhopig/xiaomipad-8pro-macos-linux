@@ -52,6 +52,15 @@ static inline bool sm8750_bt_tty_select_ready(
 	return is_write ? (!st && tx_len < fifo_cap) : (rx_len > 0);
 }
 
+/* Kick the UART worker after a read only when RX previously backpressured, avoiding
+ * spurious kernel-thread wakeups on every normal HCI event read. */
+static inline bool sm8750_bt_tty_read_should_kick(bool taken, bool *rx_backpressured)
+{
+	if (!taken || !rx_backpressured || !*rx_backpressured) return false;
+	*rx_backpressured = false;
+	return true;
+}
+
 #ifdef __cplusplus
 }
 #endif

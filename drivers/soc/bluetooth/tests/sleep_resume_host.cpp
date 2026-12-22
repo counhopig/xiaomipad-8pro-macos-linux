@@ -386,6 +386,16 @@ static void testTtyBlockingWriteAndSelect()
   CHECK(sm8750_bt_tty_select_ready(true, false, ENETDOWN, true, 0, 0, 4096));
   CHECK(sm8750_bt_tty_io_status(false, false, 0) == ENXIO);
   CHECK(sm8750_bt_tty_io_status(true, true, 0) == ENXIO);
+
+  // Backpressure-gated read kick: no spurious wakeups on normal reads, single kick on backpressure recovery.
+  bool bp = false;
+  CHECK(!sm8750_bt_tty_read_should_kick(true, &bp) && !bp);
+  CHECK(!sm8750_bt_tty_read_should_kick(false, &bp) && !bp);
+  bp = true;
+  CHECK(!sm8750_bt_tty_read_should_kick(false, &bp) && bp);
+  CHECK(sm8750_bt_tty_read_should_kick(true, &bp) && !bp);
+  CHECK(!sm8750_bt_tty_read_should_kick(true, &bp) && !bp);
+  CHECK(!sm8750_bt_tty_read_should_kick(true, nullptr));
 }
 
 static void testSleepModeSelection()
