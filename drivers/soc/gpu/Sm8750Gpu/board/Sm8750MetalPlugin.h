@@ -30,3 +30,16 @@ inline const char *sm8750MetalPluginValue(uint32_t globalMode, int32_t targetPid
   if (!strcmp(key, "MetalPluginClassName")) return useV2 ? kSm8750MetalV2Class : kSm8750MetalV1Class;
   return nullptr;
 }
+
+enum class Sm8750MetalPluginSetResult : uint8_t { Apply = 0, NotPrivileged, BadArgument };
+
+// Validates an AGXAccelerator::setProperties("piano-metal-v2") request from root or
+// the active GUI console user (CallerPrivilege.h). Only integer values 0 and 1 are accepted.
+inline Sm8750MetalPluginSetResult sm8750MetalPluginValidateSet(bool privileged, bool isNumber,
+                                                               uint64_t rawValue, uint32_t &outMode)
+{
+  if (!privileged) return Sm8750MetalPluginSetResult::NotPrivileged;
+  if (!isNumber || rawValue > 1u) return Sm8750MetalPluginSetResult::BadArgument;
+  outMode = uint32_t(rawValue);
+  return Sm8750MetalPluginSetResult::Apply;
+}

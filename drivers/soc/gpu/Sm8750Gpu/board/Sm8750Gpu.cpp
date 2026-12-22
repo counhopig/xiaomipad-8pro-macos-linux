@@ -89,6 +89,7 @@ PianoTraceRing piano_trace_gpu={0,32768,0,nullptr};
 #include "Sm8750GpuIdle.h"
 #include "Sm8750GpuSysctl.h"
 #include "Sm8750MetalPlugin.h"
+#include "../../../../common/privilege/CallerPrivilege.h"
 
 extern "C" uint64_t gPhysBase,gPhysSize,gDramBase;
 #include <Sm8750DisplayFollow.h>
@@ -2167,6 +2168,7 @@ class AGXAccelerator : public IOAccelerator {
 public:
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
+  IOReturn setProperties(OSObject *properties) override;
   IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler) override;
   OSObject *copyProperty(const OSSymbol *key) const override;
   OSObject *copyProperty(const OSString *key) const override;
@@ -2188,18 +2190,23 @@ void applyMetalV2PropertiesLocked(uint32_t mode)
   gAccelerator->setProperty("MetalPluginClassName", mode ? kSm8750MetalV2Class : kSm8750MetalV1Class);
 }
 
+void applyMetalV2Mode(uint32_t value, const char *source)
+{
+  if (gMetalV2Lock) IOLockLock(gMetalV2Lock);
+  __atomic_store_n(&gMetalV2, value, __ATOMIC_RELEASE);
+  applyMetalV2PropertiesLocked(value);
+  if (gMetalV2Lock) IOLockUnlock(gMetalV2Lock);
+  sm8750_a830_note("Metal plugin switched to %s (%s=%u)",
+                   value ? kSm8750MetalV2Name : kSm8750MetalV1Name, source, value);
+}
+
 int sysctlMetalV2(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
 {
   int value = int(__atomic_load_n(&gMetalV2, __ATOMIC_ACQUIRE));
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 0 && value != 1) return EINVAL;
-  if (gMetalV2Lock) IOLockLock(gMetalV2Lock);
-  __atomic_store_n(&gMetalV2, uint32_t(value), __ATOMIC_RELEASE);
-  applyMetalV2PropertiesLocked(uint32_t(value));
-  if (gMetalV2Lock) IOLockUnlock(gMetalV2Lock);
-  sm8750_a830_note("Metal plugin switched to %s (machdep.sm8750_gpu_metal_v2=%d)",
-                   value ? kSm8750MetalV2Name : kSm8750MetalV1Name, value);
+  applyMetalV2Mode(uint32_t(value), "machdep.sm8750_gpu_metal_v2");
   return 0;
 }
 
@@ -2266,6 +2273,24 @@ void AGXAccelerator::stop(IOService *provider)
   if (gAccelerator == this) gAccelerator = nullptr;
   if (gMetalV2Lock) IOLockUnlock(gMetalV2Lock);
   IOAccelerator::stop(provider);
+}
+
+IOReturn AGXAccelerator::setProperties(OSObject *properties)
+{
+  OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+  if (!dict) return IOAccelerator::setProperties(properties);
+  OSObject *val = dict->getObject("piano-metal-v2");
+  if (!val) return IOAccelerator::setProperties(properties);
+  if (dict->getCount() != 1) return kIOReturnBadArgument;
+  OSNumber *num = OSDynamicCast(OSNumber, val);
+  uint32_t mode = 0;
+  const bool privileged = callerPrivilege(current_task()) != CallerPrivilege::None;
+  const Sm8750MetalPluginSetResult verdict =
+      sm8750MetalPluginValidateSet(privileged, num != nullptr, num ? num->unsigned64BitValue() : 0u, mode);
+  if (verdict == Sm8750MetalPluginSetResult::NotPrivileged) return kIOReturnNotPrivileged;
+  if (verdict == Sm8750MetalPluginSetResult::BadArgument) return kIOReturnBadArgument;
+  applyMetalV2Mode(mode, "piano-metal-v2");
+  return kIOReturnSuccess;
 }
 
 IOReturn AGXAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties, IOUserClient **handler)

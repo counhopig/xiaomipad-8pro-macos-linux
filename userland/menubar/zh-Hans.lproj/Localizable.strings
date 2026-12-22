@@ -77,6 +77,11 @@
 "panel.hw.uptimeFmt" = "已运行 %@ · XNU %@";
 "panel.hw.usbResetFmt" = "上次复位于 USB 第 %u 步";
 "panel.hw.usbResetPanicFmt" = "上次复位于 USB 第 %u 步（内核 panic）";
+"panel.hw.metal.v1" = "Metal V1 (Turnip)";
+"panel.hw.metal.v2" = "Metal V2 (原生)";
+"panel.hw.metal.hint" = "对新启动的应用生效";
+"metal.errorTitle" = "无法切换 Metal 后端";
+"metal.errorBody" = "AGXAccelerator 拒绝了切换请求，请确认当前为前台控制台用户。";
 
 "power.timeToFullMin" = "约 %u 分钟充满";
 "power.timeToFullHr" = "约 %u 小时 %u 分钟充满";
@@ -136,6 +141,7 @@
 
 "admin.customize" = "自定义显示…";
 "admin.lockRotation" = "锁定屏幕方向";
+"admin.metalV2" = "启用原生 Metal V2（新启动应用）";
 
 "update.check" = "检查更新";
 "update.checking" = "正在检查更新…";

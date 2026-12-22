@@ -48,6 +48,19 @@ int main()
   CHECK(std::strcmp(sm8750MetalPluginValue(1, 0, 100, "MetalPluginClassName"), kSm8750MetalV2Class) == 0);
   CHECK(sm8750MetalPluginValue(1, 0, 100, "Removable") == nullptr);
 
+  // AGXAccelerator::setProperties("piano-metal-v2") privilege and range validation.
+  uint32_t mode = 99u;
+  CHECK(sm8750MetalPluginValidateSet(false, true, 1u, mode) == Sm8750MetalPluginSetResult::NotPrivileged);
+  CHECK(sm8750MetalPluginValidateSet(false, true, 0u, mode) == Sm8750MetalPluginSetResult::NotPrivileged);
+  CHECK(sm8750MetalPluginValidateSet(false, false, 0u, mode) == Sm8750MetalPluginSetResult::NotPrivileged);
+  CHECK(mode == 99u);
+  CHECK(sm8750MetalPluginValidateSet(true, false, 0u, mode) == Sm8750MetalPluginSetResult::BadArgument);
+  CHECK(sm8750MetalPluginValidateSet(true, true, 2u, mode) == Sm8750MetalPluginSetResult::BadArgument);
+  CHECK(sm8750MetalPluginValidateSet(true, true, UINT64_MAX, mode) == Sm8750MetalPluginSetResult::BadArgument);
+  CHECK(mode == 99u);
+  CHECK(sm8750MetalPluginValidateSet(true, true, 1u, mode) == Sm8750MetalPluginSetResult::Apply && mode == 1u);
+  CHECK(sm8750MetalPluginValidateSet(true, true, 0u, mode) == Sm8750MetalPluginSetResult::Apply && mode == 0u);
+
   std::printf("PASS: %u metal-plugin-select checks\n", gChecks);
   return 0;
 }
