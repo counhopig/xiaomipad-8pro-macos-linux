@@ -7743,8 +7743,10 @@ static inline BOOL nmv2_bp_allow(void) {
         if (n == 16u || n == 64u || (n & 255u) == 0u) {
             NmPm4PassEmitStats ps{};
             NmPm4FbGuardStats fb{};
+            NmPm4FlexStats fx{};
             nm_pm4_a740_get_pass_emit_stats(&ps);
             nm_pm4_a740_get_fb_guard_stats(&fb);
+            nm_pm4_a740_get_flex_stats(&fx);
             const uint64_t poolH = self->_diagOwnedPoolHits.load(std::memory_order_relaxed);
             const uint64_t poolM = self->_diagOwnedPoolMisses.load(std::memory_order_relaxed);
             const uint64_t stageA = self->_diagStagingBoAllocs.load(std::memory_order_relaxed);
@@ -7769,7 +7771,8 @@ static inline BOOL nmv2_bp_allow(void) {
             }
             os_log(nm_v2_os_log(),
                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
-                   "fb_gmem=%llu fb_sysmem=%llu pool_h=%llu pool_m=%llu stage_a=%llu "
+                   "fb_gmem=%llu fb_sysmem=%llu flex=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
+                   "pool_h=%llu pool_m=%llu stage_a=%llu "
                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu",
                    n,
                    (unsigned long long)ps.gmem_emitted,
@@ -7778,6 +7781,15 @@ static inline BOOL nmv2_bp_allow(void) {
                    (unsigned long long)nm_pm4_a740_get_msaa_gmem_emitted(),
                    (unsigned long long)fb.gmem_kept,
                    (unsigned long long)fb.sysmem_demoted,
+                   (unsigned long long)fx.by_plan_sysmem,
+                   (unsigned long long)fx.by_zero_draw,
+                   (unsigned long long)fx.by_16x4,
+                   (unsigned long long)fx.by_small_rt,
+                   (unsigned long long)fx.by_load_low_draw,
+                   (unsigned long long)fx.by_max_bins,
+                   (unsigned long long)fx.by_replay_cap,
+                   (unsigned long long)fx.by_ds_persist,
+                   (unsigned long long)fx.by_gmem_plan,
                    (unsigned long long)poolH,
                    (unsigned long long)poolM,
                    (unsigned long long)stageA,
@@ -16044,7 +16056,8 @@ static void nm_v2_note_heap_nil(const char *site, MTLTextureDescriptor *desc,
             usedBytes = _usedBytes;
             freeCount = _freeRanges.size();
             for (const std::pair<uint64_t, uint64_t> &r : _freeRanges) {
-                if (r.second > maxFree) maxFree = r.second;
+                const uint64_t len = (r.second > r.first) ? (r.second - r.first) : 0ULL;
+                if (len > maxFree) maxFree = len;
             }
             purged = _backingPurged ? YES : NO;
         }
@@ -30785,12 +30798,26 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     _pendingIndexedDrawCount = 0u;
     _lastPendingDrawIb = nil;
     if (!_cmdBuf || !_cmdBuf->_batch) return NO;
-    const int32_t rc = nm_v2_batch_draw_indexed_multi(_cmdBuf->_batch, _pendingIndexedDraws, n);
+    BOOL ownsPass = NO;
+    int32_t rc = NM_V2_OK;
+    NMV2_LOCK(_cmdBuf) {
+        ownsPass = (!_ended &&
+                    _passSeq == _cmdBuf->_activePassSeq &&
+                    _cmdBuf->_inRenderPass &&
+                    !_cmdBuf->_committingTailBatch &&
+                    _cmdBuf->_batch != nullptr);
+        if (ownsPass) {
+            rc = nm_v2_batch_draw_indexed_multi(_cmdBuf->_batch, _pendingIndexedDraws, n);
+            if (rc == NM_V2_OK) {
+                _cmdBuf->_hasGpuCommands = YES;
+            }
+        }
+    }
+    if (!ownsPass) return NO;
     if (rc != NM_V2_OK) {
         [self _recordError:rc message:@"nm_v2_batch_draw_indexed_multi failed"];
         return NO;
     }
-    _cmdBuf->_hasGpuCommands = YES;
     return YES;
 }
 
@@ -31540,12 +31567,33 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     }
 
     if (bnd.flags != 0u) {
-        const int32_t rc = nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
-        if (rc != NM_V2_OK) {
-            [self _recordError:rc message:@"nm_v2_batch_commit_draw_bundle failed"];
+        /* Serialize draw-bundle commit against concurrent submit-time auto-end / endEncoding
+         * (same CB-lock pass-ownership transaction as `-endEncoding`) so Weather VFX's
+         * multi-threaded scheduler never hits `PassNotOpen` (`NM_V2_ERR_PLAN = -3`). */
+        BOOL ownsPass = NO;
+        int32_t rc = NM_V2_OK;
+        NMV2_LOCK(_cmdBuf) {
+            ownsPass = (!_ended &&
+                        _passSeq == _cmdBuf->_activePassSeq &&
+                        _cmdBuf->_inRenderPass &&
+                        !_cmdBuf->_committingTailBatch &&
+                        _cmdBuf->_batch != nullptr);
+            if (ownsPass) {
+                rc = nm_v2_batch_commit_draw_bundle(_cmdBuf->_batch, &bnd);
+                if (rc == NM_V2_OK) {
+                    _cmdBuf->_hasGpuCommands = YES;
+                }
+            }
+        }
+        if (!ownsPass) {
             return NO;
         }
-        _cmdBuf->_hasGpuCommands = YES;
+        if (rc != NM_V2_OK) {
+            [self _recordError:rc
+                       message:[NSString stringWithFormat:@"nm_v2_batch_commit_draw_bundle failed (flags=0x%x)",
+                                                          bnd.flags]];
+            return NO;
+        }
     }
     if (pipelineJustChanged) _pipelineStateDirty = NO;
     if (_viewportScissorDirty) _viewportScissorDirty = NO;

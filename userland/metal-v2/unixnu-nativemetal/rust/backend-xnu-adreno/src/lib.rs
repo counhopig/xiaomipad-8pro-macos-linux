@@ -24,11 +24,12 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, as_bytes_mut, device_flags, manifest_flags, map_flag, map_perm, method,
-    params_flags, status_page, NativeAdrenoAbiBoAlloc, NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap,
-    NativeAdrenoAbiBoCpuMapReply, NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree,
-    NativeAdrenoAbiBoImport, NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply,
-    NativeAdrenoAbiDeviceInfo, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
+    access_flags, as_bytes, as_bytes_mut, device_flags, fence_page, manifest_flags, map_flag,
+    map_perm, method, params_flags, status_page, NativeAdrenoAbiBoAlloc,
+    NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
+    NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport,
+    NativeAdrenoAbiBoMap, NativeAdrenoAbiBoMapReply, NativeAdrenoAbiDeviceInfo,
+    NativeAdrenoAbiFencePage, NativeAdrenoAbiParams, NativeAdrenoAbiPriority,
     NativeAdrenoAbiQueue, NativeAdrenoAbiQueueReply, NativeAdrenoAbiStatus, NativeAdrenoAbiSubmit,
     NativeAdrenoAbiSubmitAccess, NativeAdrenoAbiSubmitAccessLegacy, NativeAdrenoAbiSubmitBuffer,
     NativeAdrenoAbiSubmitManifest, NativeAdrenoAbiSubmitManifestFlexHdr, NativeAdrenoAbiSubmitReply,
@@ -112,6 +113,13 @@ struct SharedStatusPagePtr(*const NativeAdrenoSharedStatus);
 // SAFETY: Points to a read-only kernel-mapped shared status page (or stable heap mock in tests),
 // accessed exclusively via atomic seqlock loads until unmapped in Drop.
 unsafe impl Send for SharedStatusPagePtr {}
+
+#[derive(Debug, Clone, Copy)]
+struct FencePagePtr(*const NativeAdrenoAbiFencePage);
+
+// SAFETY: Points to a read-only kernel-mapped `'FNC1'` retired-fence page (or stable heap mock
+// in tests), accessed exclusively via atomic loads until unmapped in Drop.
+unsafe impl Send for FencePagePtr {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum XnuAdrenoError {
@@ -425,6 +433,7 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     pub cpu_invalidate_count: u64,
     pub status_page_poll_hits: u64,
     pub status_page_wait_hits: u64,
+    pub fence_page_wait_hits: u64,
     pub submit_busy_retries: u64,
     last_submitted_fence: u64,
     pub manifest_submit_count: u64,
@@ -436,6 +445,8 @@ pub struct XnuAdrenoBackend<T: XnuAdrenoTransport> {
     manifest_seq: u64,
     scoped_submit_supported: bool,
     status_page: Option<SharedStatusPagePtr>,
+    fence_page: Option<FencePagePtr>,
+    fence_page_epoch: u32,
     cached_fault_epoch: u32,
     cached_suspends: u32,
     cached_recovery_epoch: u32,
@@ -528,10 +539,27 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         };
         let init_snap = status_page.and_then(|p| Self::read_shared_status_raw(p.0));
 
+        // Opportunistically map the PianoA830 `'FNC1'` retired-fence memstore page (type 0x464E)
+        // when `'STAT'` is absent, recording its initial epoch before GET_STATUS.
+        let fence_page = if status_page.is_none() {
+            transport.map_fence_page().map(FencePagePtr)
+        } else {
+            None
+        };
+        let fence_page_epoch = fence_page
+            .map(|p| unsafe {
+                let ep_atom = &*(&(*p.0).epoch as *const u32 as *const AtomicU32);
+                ep_atom.load(Ordering::Acquire)
+            })
+            .unwrap_or(0);
+
         let mut st = NativeAdrenoAbiStatus::default();
         if let Err(e) = transport.call_tunnel(method::GET_STATUS, &[], as_bytes_mut(&mut st)) {
             if let Some(sp) = status_page {
                 transport.unmap_status_page(sp.0);
+            }
+            if let Some(fp) = fence_page {
+                transport.unmap_fence_page(fp.0);
             }
             let close_q = NativeAdrenoAbiQueue { queue: q_rep.queue };
             let _ = transport.call_tunnel(method::CLOSE_QUEUE, as_bytes(&close_q), &mut []);
@@ -600,6 +628,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             cpu_invalidate_count: 0,
             status_page_poll_hits: 0,
             status_page_wait_hits: 0,
+            fence_page_wait_hits: 0,
             submit_busy_retries: 0,
             last_submitted_fence: 0,
             manifest_submit_count: 0,
@@ -609,6 +638,8 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             manifest_seq: 0,
             scoped_submit_supported: true,
             status_page,
+            fence_page,
+            fence_page_epoch,
             cached_fault_epoch,
             cached_suspends,
             cached_recovery_epoch,
@@ -638,7 +669,12 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     pub fn status_page_active(&self) -> bool {
-        self.status_page.is_some() && self.status_epoch_valid
+        (self.status_page.is_some() && self.status_epoch_valid)
+            || (self.fence_page.is_some() && self.fence_page_epoch != 0)
+    }
+
+    pub fn fence_page_active(&self) -> bool {
+        self.fence_page.is_some() && self.fence_page_epoch != 0
     }
 
     /// R16-1: Clean only the cache lines covering `[byte_offset, byte_offset + byte_len)`
@@ -683,6 +719,72 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         self.status_page.map(|p| p.0 as usize)
     }
 
+    /// Raw RO `'FNC1'` retired-fence memstore pointer and expected epoch for lock-free pre-wait peeks.
+    pub fn fence_page_raw_ptr(&self) -> Option<(usize, u32)> {
+        let p = self.fence_page?;
+        if self.fence_page_epoch == 0 {
+            return None;
+        }
+        Some((p.0 as usize, self.fence_page_epoch))
+    }
+
+    /// Lock-free seqlock double-read of `NativeAdrenoAbiFencePage::retired` (Turnip 0050 protocol).
+    /// Returns `Some(retired)` strictly when magic/version match, `flags == 0`, `retired != 0`, and
+    /// `epoch == expected_epoch`; otherwise returns `None` so callers fail closed to `WAIT_FENCE`.
+    pub fn peek_fence_page_retired(ptr: usize, expected_epoch: u32) -> Option<u32> {
+        if ptr == 0 || expected_epoch == 0 {
+            return None;
+        }
+        let fp = ptr as *const NativeAdrenoAbiFencePage;
+        // SAFETY: `fp` points to a read-only 4 KiB kernel-mapped NativeAdrenoAbiFencePage.
+        unsafe {
+            let magic_atom = &*(&(*fp).magic as *const u32 as *const AtomicU32);
+            let ver_atom = &*(&(*fp).version as *const u32 as *const AtomicU32);
+            if magic_atom.load(Ordering::Acquire) != fence_page::MAGIC
+                || ver_atom.load(Ordering::Acquire) != fence_page::VERSION
+            {
+                return None;
+            }
+            let flags_atom = &*(&(*fp).flags as *const u32 as *const AtomicU32);
+            let epoch_atom = &*(&(*fp).epoch as *const u32 as *const AtomicU32);
+            let retired_atom = &*(&(*fp).retired as *const u32 as *const AtomicU32);
+            for _ in 0..4 {
+                let flags1 = flags_atom.load(Ordering::Acquire);
+                let epoch1 = epoch_atom.load(Ordering::Acquire);
+                fence(Ordering::Acquire);
+                let retired = retired_atom.load(Ordering::Acquire);
+                fence(Ordering::Acquire);
+                let flags2 = flags_atom.load(Ordering::Acquire);
+                let epoch2 = epoch_atom.load(Ordering::Acquire);
+                if flags1 == flags2 && epoch1 == epoch2 {
+                    if flags1 != 0 || retired == 0 || epoch1 != expected_epoch {
+                        return None;
+                    }
+                    return Some(retired);
+                }
+            }
+        }
+        None
+    }
+
+    /// Quarter-ring wrap-safe comparison between a `'FNC1'` `retired` seqno and `fence_value`.
+    /// Returns `Some(true)` if retired, `Some(false)` if still in-flight, or `None` if out of window.
+    #[inline]
+    pub fn fence_page_compare(retired: u32, fence_value: u64) -> Option<bool> {
+        if fence_value == 0 || fence_value > u64::from(u32::MAX) {
+            return None;
+        }
+        let f32v = fence_value as u32;
+        let diff = retired.wrapping_sub(f32v) as i32;
+        if diff >= 0 && (diff as u32) < 0x4000_0000 {
+            return Some(true);
+        }
+        if f32v.wrapping_sub(retired) >= 0x4000_0000 {
+            return None;
+        }
+        Some(false)
+    }
+
     /// Lock-free peek of `(flags, submitted, global_retired, max_ring_retired)` from the RO shared status page.
     pub fn peek_status_page_retired(ptr: usize) -> Option<(u32, u32, u32, u32)> {
         if ptr == 0 {
@@ -698,29 +800,39 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Some((s.flags, s.submitted, s.global_retired, max_ring_ret))
     }
 
-    /// 0-trap cross-ring retired check for a submitted fence using the RO shared status page.
-    /// Returns `false` conservatively if status page is unavailable, poisoned, or epoch/gen mismatched.
+    /// 0-trap cross-ring retired check for a submitted fence using the RO shared status page
+    /// or PianoA830 `'FNC1'` retired-fence page.
+    /// Returns `false` conservatively if unavailable, poisoned/flagged, or epoch/gen mismatched.
     pub fn status_page_fence_retired(&self, fence: NmFenceToken) -> bool {
-        if !self.status_epoch_valid
-            || fence.generation != self.address_space_generation
+        if fence.generation != self.address_space_generation
             || fence.value == 0
             || fence.value > u64::from(u32::MAX)
         {
             return false;
         }
-        let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
-            return false;
-        };
-        if (s.flags & status_page::FLAG_POISONED) != 0
-            || s.fault_epoch != self.cached_fault_epoch
-            || s.suspends != self.cached_suspends
-            || s.recovery_epoch != self.cached_recovery_epoch
-        {
-            return false;
+        if self.status_epoch_valid {
+            if let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) {
+                if (s.flags & status_page::FLAG_POISONED) != 0
+                    || s.fault_epoch != self.cached_fault_epoch
+                    || s.suspends != self.cached_suspends
+                    || s.recovery_epoch != self.cached_recovery_epoch
+                {
+                    return false;
+                }
+                let f32v = fence.value as u32;
+                return (s.submitted.wrapping_sub(f32v) as i32) >= 0
+                    && (s.global_retired.wrapping_sub(f32v) as i32) >= 0;
+            }
         }
-        let f32v = fence.value as u32;
-        (s.submitted.wrapping_sub(f32v) as i32) >= 0
-            && (s.global_retired.wrapping_sub(f32v) as i32) >= 0
+        if let Some((fp_ptr, fp_epoch)) = self.fence_page_raw_ptr() {
+            if self.last_submitted_fence == 0 || fence.value > self.last_submitted_fence {
+                return false;
+            }
+            if let Some(retired) = Self::peek_fence_page_retired(fp_ptr, fp_epoch) {
+                return Self::fence_page_compare(retired, fence.value) == Some(true);
+            }
+        }
+        false
     }
 
     pub fn manifest_submit_active(&self) -> bool {
@@ -819,43 +931,65 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         Some(res)
     }
 
-    /// 0-trap userspace fence-completion fast path via the RO shared status page (`M4.9 R2-1`).
+    /// 0-trap userspace fence-completion fast path via the RO shared status page (`M4.9 R2-1`)
+    /// or PianoA830 `'FNC1'` retired-fence memstore page (`0x464E`).
     /// Returns:
     /// - `Some(true)`: fence is guaranteed software-retired (kernel `release(*job)` + imported
     ///   surface cache acquire already completed, and zero new faults/suspends occurred).
     /// - `Some(false)`: `non_blocking` poll confirmed fence is still in-flight while IRQ retire is active.
     /// - `None`: caller must fall through to kernel `WAIT_FENCE`.
     pub fn try_fast_wait_fence(&mut self, fence_value: u64, non_blocking: bool) -> Option<bool> {
-        if fence_value == 0 || fence_value > u32::MAX as u64 || !self.status_epoch_valid {
+        if fence_value == 0 || fence_value > u32::MAX as u64 {
             return None;
         }
-        let sp = self.status_page?;
-        let s = Self::read_shared_status_raw(sp.0)?;
-        if (s.flags & status_page::FLAG_POISONED) != 0
-            || s.fault_epoch != self.cached_fault_epoch
-            || s.suspends != self.cached_suspends
-            || s.recovery_epoch != self.cached_recovery_epoch
-        {
-            return None;
-        }
-        let fence32 = fence_value as u32;
-        if (s.submitted.wrapping_sub(fence32) as i32) < 0 {
-            return None;
-        }
-        if (s.global_retired.wrapping_sub(fence32) as i32) >= 0 {
-            self.status_page_wait_hits += 1;
-            return Some(true);
-        }
-        if non_blocking && (s.flags & status_page::FLAG_IRQ_RETIRE) != 0 {
-            let mut max_ring_ret = s.ring_retired[0];
-            if (s.flags & status_page::FLAG_PREEMPTION) != 0
-                && (s.ring_retired[1].wrapping_sub(max_ring_ret) as i32) > 0
-            {
-                max_ring_ret = s.ring_retired[1];
+        if self.status_epoch_valid {
+            if let Some(sp) = self.status_page {
+                let s = Self::read_shared_status_raw(sp.0)?;
+                if (s.flags & status_page::FLAG_POISONED) != 0
+                    || s.fault_epoch != self.cached_fault_epoch
+                    || s.suspends != self.cached_suspends
+                    || s.recovery_epoch != self.cached_recovery_epoch
+                {
+                    return None;
+                }
+                let fence32 = fence_value as u32;
+                if (s.submitted.wrapping_sub(fence32) as i32) < 0 {
+                    return None;
+                }
+                if (s.global_retired.wrapping_sub(fence32) as i32) >= 0 {
+                    self.status_page_wait_hits += 1;
+                    return Some(true);
+                }
+                if non_blocking && (s.flags & status_page::FLAG_IRQ_RETIRE) != 0 {
+                    let mut max_ring_ret = s.ring_retired[0];
+                    if (s.flags & status_page::FLAG_PREEMPTION) != 0
+                        && (s.ring_retired[1].wrapping_sub(max_ring_ret) as i32) > 0
+                    {
+                        max_ring_ret = s.ring_retired[1];
+                    }
+                    if (max_ring_ret.wrapping_sub(fence32) as i32) < 0 {
+                        self.status_page_wait_hits += 1;
+                        return Some(false);
+                    }
+                }
+                return None;
             }
-            if (max_ring_ret.wrapping_sub(fence32) as i32) < 0 {
-                self.status_page_wait_hits += 1;
-                return Some(false);
+        }
+        if let Some((fp_ptr, fp_epoch)) = self.fence_page_raw_ptr() {
+            if self.last_submitted_fence == 0 || fence_value > self.last_submitted_fence {
+                return None;
+            }
+            let retired = Self::peek_fence_page_retired(fp_ptr, fp_epoch)?;
+            match Self::fence_page_compare(retired, fence_value)? {
+                true => {
+                    self.fence_page_wait_hits += 1;
+                    return Some(true);
+                }
+                false if non_blocking => {
+                    self.fence_page_wait_hits += 1;
+                    return Some(false);
+                }
+                false => return None,
             }
         }
         None
@@ -1377,12 +1511,10 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         }
     }
 
-    /// 0-trap retirement of completed PM4 ring spans via RO shared status page with strict
-    /// poisoned/epoch validation and safe 32-bit modular fence wrap bounds (`span < 2^30`).
+    /// 0-trap retirement of completed PM4 ring spans via RO shared status page or PianoA830
+    /// `'FNC1'` retired-fence page with strict poisoned/epoch validation and safe 32-bit modular
+    /// fence wrap bounds (`span < 2^30`).
     fn retire_pm4_ring_from_status_page(&mut self) {
-        if !self.status_epoch_valid {
-            return;
-        }
         let has_pending = self
             .pm4_ring
             .as_ref()
@@ -1390,16 +1522,33 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         if !has_pending {
             return;
         }
-        let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
+        enum FastRetiredSource {
+            StatusPage { submitted: u32, global_retired: u32 },
+            FencePage { retired: u32 },
+        }
+        let src = if self.status_epoch_valid {
+            let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
+                return;
+            };
+            if (s.flags & status_page::FLAG_POISONED) != 0
+                || s.fault_epoch != self.cached_fault_epoch
+                || s.suspends != self.cached_suspends
+                || s.recovery_epoch != self.cached_recovery_epoch
+            {
+                return;
+            }
+            FastRetiredSource::StatusPage {
+                submitted: s.submitted,
+                global_retired: s.global_retired,
+            }
+        } else if let Some((fp_ptr, fp_epoch)) = self.fence_page_raw_ptr() {
+            let Some(retired) = Self::peek_fence_page_retired(fp_ptr, fp_epoch) else {
+                return;
+            };
+            FastRetiredSource::FencePage { retired }
+        } else {
             return;
         };
-        if (s.flags & status_page::FLAG_POISONED) != 0
-            || s.fault_epoch != self.cached_fault_epoch
-            || s.suspends != self.cached_suspends
-            || s.recovery_epoch != self.cached_recovery_epoch
-        {
-            return;
-        }
         let cur_gen = self.address_space_generation;
         let mut free_now = false;
         if let Some(ref mut ring) = self.pm4_ring {
@@ -1425,9 +1574,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
                 {
                     break;
                 }
-                let f32v = front.fence.value as u32;
-                let retired = (s.submitted.wrapping_sub(f32v) as i32) >= 0
-                    && (s.global_retired.wrapping_sub(f32v) as i32) >= 0;
+                let retired = match src {
+                    FastRetiredSource::StatusPage {
+                        submitted,
+                        global_retired,
+                    } => {
+                        let f32v = front.fence.value as u32;
+                        (submitted.wrapping_sub(f32v) as i32) >= 0
+                            && (global_retired.wrapping_sub(f32v) as i32) >= 0
+                    }
+                    FastRetiredSource::FencePage { retired } => {
+                        Self::fence_page_compare(retired, front.fence.value) == Some(true)
+                    }
+                };
                 if retired {
                     ring.in_flight.pop_front();
                 } else {
@@ -1447,13 +1606,19 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     /// Stage B.4: Lazy zero-timeout `WAIT_FENCE(0)` retirement for kernels without a mapped
-    /// shared status page (e.g. `PianoA830` where `self.status_page.is_none()`). Probes the
-    /// midpoint in-flight fence once the ring passes 50% fill / 16 spans (or immediately when
-    /// `force == true` on ring-full), retiring half the ring in O(1) without sleeping or
-    /// triggering fallback transient IB BO allocations / ASID TLB wipes.
+    /// shared status page or healthy `'FNC1'` fence page. Probes the midpoint in-flight fence
+    /// once the ring passes 50% fill / 16 spans (or immediately when `force == true` on
+    /// ring-full), retiring half the ring in O(1) without sleeping or triggering fallback
+    /// transient IB BO allocations / ASID TLB wipes.
     fn retire_pm4_ring_without_status_page(&mut self, force: bool) {
         if self.status_page.is_some() {
             return;
+        }
+        if let Some((fp_ptr, fp_epoch)) = self.fence_page_raw_ptr() {
+            if Self::peek_fence_page_retired(fp_ptr, fp_epoch).is_some() {
+                self.retire_pm4_ring_from_status_page();
+                return;
+            }
         }
         let cur_gen = self.address_space_generation;
         let (probe_mid, probe_front) = {
@@ -1708,22 +1873,39 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
     }
 
     /// G4-1: 0-trap proactive retirement of GPU-completed `pending_ibs` via the RO shared status
-    /// page (`global_retired` is the cross-ring minimum retired fence across ring 0 & ring 1).
+    /// page or PianoA830 `'FNC1'` retired-fence page.
     fn retire_completed_ibs_from_status_page(&mut self) {
         self.retire_pm4_ring_from_status_page();
-        if self.pending_ibs.is_empty() || !self.status_epoch_valid {
+        if self.pending_ibs.is_empty() {
             return;
         }
-        let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
+        enum FastRetiredSource {
+            StatusPage { submitted: u32, global_retired: u32 },
+            FencePage { retired: u32 },
+        }
+        let src = if self.status_epoch_valid {
+            let Some(s) = self.status_page.and_then(|p| Self::read_shared_status_raw(p.0)) else {
+                return;
+            };
+            if (s.flags & status_page::FLAG_POISONED) != 0
+                || s.fault_epoch != self.cached_fault_epoch
+                || s.suspends != self.cached_suspends
+                || s.recovery_epoch != self.cached_recovery_epoch
+            {
+                return;
+            }
+            FastRetiredSource::StatusPage {
+                submitted: s.submitted,
+                global_retired: s.global_retired,
+            }
+        } else if let Some((fp_ptr, fp_epoch)) = self.fence_page_raw_ptr() {
+            let Some(retired) = Self::peek_fence_page_retired(fp_ptr, fp_epoch) else {
+                return;
+            };
+            FastRetiredSource::FencePage { retired }
+        } else {
             return;
         };
-        if (s.flags & status_page::FLAG_POISONED) != 0
-            || s.fault_epoch != self.cached_fault_epoch
-            || s.suspends != self.cached_suspends
-            || s.recovery_epoch != self.cached_recovery_epoch
-        {
-            return;
-        }
         self.retry_quarantined_ibs();
         let pressure = self.is_memory_pressure();
         let mut remaining = VecDeque::with_capacity(self.pending_ibs.len());
@@ -1731,10 +1913,18 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
             let retired = ib.as_generation == self.address_space_generation
                 && ib.fence.value > 0
                 && ib.fence.value <= u64::from(u32::MAX)
-                && {
-                    let f32v = ib.fence.value as u32;
-                    (s.submitted.wrapping_sub(f32v) as i32) >= 0
-                        && (s.global_retired.wrapping_sub(f32v) as i32) >= 0
+                && match src {
+                    FastRetiredSource::StatusPage {
+                        submitted,
+                        global_retired,
+                    } => {
+                        let f32v = ib.fence.value as u32;
+                        (submitted.wrapping_sub(f32v) as i32) >= 0
+                            && (global_retired.wrapping_sub(f32v) as i32) >= 0
+                    }
+                    FastRetiredSource::FencePage { retired } => {
+                        Self::fence_page_compare(retired, ib.fence.value) == Some(true)
+                    }
                 };
             if retired {
                 self.push_or_free_retired_ib(ib, pressure);
@@ -3016,6 +3206,9 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
             if let Some(sp) = self.status_page.take() {
                 self.transport.unmap_status_page(sp.0);
             }
+            if let Some(fp) = self.fence_page.take() {
+                self.transport.unmap_fence_page(fp.0);
+            }
             return;
         }
         let tokens: Vec<NmResourceToken> = self.bos.values().map(|b| b.token).collect();
@@ -3030,6 +3223,9 @@ impl<T: XnuAdrenoTransport> Drop for XnuAdrenoBackend<T> {
         self.retry_quarantined_raw_bos();
         if let Some(sp) = self.status_page.take() {
             self.transport.unmap_status_page(sp.0);
+        }
+        if let Some(fp) = self.fence_page.take() {
+            self.transport.unmap_fence_page(fp.0);
         }
     }
 }
@@ -5442,5 +5638,70 @@ mod tests {
             bk.pm4_ring_in_flight_count() < 24,
             "zero-timeout WAIT_FENCE(0) probe must retire completed ring spans"
         );
+    }
+
+    #[test]
+    fn a830_fence_page_0x464e_zero_trap_wait_pm4_ring_retire_and_fail_closed() {
+        assert_eq!(core::mem::size_of::<NativeAdrenoAbiFencePage>(), 24);
+
+        let mut tr = MockXnuTransport::default();
+        tr.chip_id_override = Some(ADRENO830_CHIP_ID);
+        tr.params_flags = params_flags::HOST_IMPORT | params_flags::GPU_PRIVATE_A830;
+        tr.enable_fence_page = true;
+        tr.auto_retire_status_page = false;
+        let mut bk = XnuAdrenoBackend::new(tr, 1).unwrap();
+        assert!(bk.status_page.is_none());
+        assert!(bk.fence_page_active());
+        assert!(bk.status_page_active());
+        assert!(bk.fence_page_raw_ptr().is_some());
+
+        let ib = [0x7010_0001u32; 64];
+        let f1 = bk.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        let f2 = bk.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+
+        // While retired == 0 (never retired yet), fail closed to None -> WAIT_FENCE.
+        assert_eq!(bk.try_fast_wait_fence(f1.value, true), None);
+        assert!(!bk.status_page_fence_retired(f1));
+
+        // Publish retired == f1: f1 retires in 0 traps, f2 reports in-flight (non-blocking) in 0 traps!
+        bk.transport_mut().publish_mock_fence_page(f1.value as u32, 0, 1);
+        assert_eq!(bk.try_fast_wait_fence(f1.value, false), Some(true));
+        assert!(bk.status_page_fence_retired(f1));
+        assert_eq!(bk.try_fast_wait_fence(f2.value, true), Some(false));
+        assert_eq!(bk.try_fast_wait_fence(f2.value, false), None);
+        assert_eq!(bk.transport().wait_fence_calls, 0);
+        assert_eq!(bk.fence_page_wait_hits, 2);
+
+        // 24 submissions with auto-retire via 'FNC1' retire PM4 ring spans with ZERO WAIT_FENCE traps!
+        bk.transport_mut().auto_retire_status_page = true;
+        for _ in 0..24 {
+            let _ = bk.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        }
+        assert_eq!(bk.transport().wait_fence_calls, 0);
+        assert!(bk.pm4_ring_in_flight_count() <= 1);
+
+        // Fail-closed: any non-zero flag (LOST / POLLING / RECOVERING) or epoch bump rejects fast path.
+        let latest = bk.last_submitted_fence;
+        for bad_flag in [
+            fence_page::FLAG_LOST,
+            fence_page::FLAG_POLLING,
+            fence_page::FLAG_RECOVERING,
+        ] {
+            bk.transport_mut().publish_mock_fence_page(latest as u32, bad_flag, 1);
+            assert_eq!(bk.try_fast_wait_fence(latest, true), None);
+            assert!(!bk.status_page_fence_retired(NmFenceToken::new(
+                BackendKind::XnuAdreno as u32,
+                bk.queue_id() as u32,
+                bk.address_space_generation(),
+                latest,
+            )));
+        }
+        bk.transport_mut().publish_mock_fence_page(latest as u32, 0, 2);
+        assert_eq!(bk.try_fast_wait_fence(latest, true), None);
+
+        // Wrap-safe quarter-ring comparison across 32-bit boundary.
+        assert_eq!(XnuAdrenoBackend::<MockXnuTransport>::fence_page_compare(2, u64::from(u32::MAX)), Some(true));
+        assert_eq!(XnuAdrenoBackend::<MockXnuTransport>::fence_page_compare(u32::MAX, 2), Some(false));
+        assert_eq!(XnuAdrenoBackend::<MockXnuTransport>::fence_page_compare(1, 0x5000_0000), None);
     }
 }

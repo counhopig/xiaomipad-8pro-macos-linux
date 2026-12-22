@@ -964,6 +964,8 @@ pub struct NmV2Device {
     next_batch_id: AtomicU64,
     /// Highest fence value already retired in `DeviceInner` (0-lock fast-path return for `nm_v2_wait_fence`).
     retired_fence: Arc<AtomicU64>,
+    /// Highest fence value submitted to the kernel (lock-free bound check for `'FNC1'` fence-page waits).
+    submitted_fence: AtomicU64,
     /// Unlocked submit counter for throttling `/tmp/nm_prof_trigger_*` existence checks outside `d.inner`.
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     prof_poll_seq: AtomicU64,
@@ -974,6 +976,9 @@ pub struct NmV2Device {
     queue_id: u32,
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     status_page_ptr: Option<usize>,
+    /// Immutable PianoA830 `'FNC1'` retired-fence page `(ptr, initial_epoch)` for 0-trap waits.
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    fence_page_ptr: Option<(usize, u32)>,
     /// Leaf lock (always acquired AFTER `inner` if nested, never before) for lock-free-to-`inner`
     /// `nm_v2_resource_mark_cpu_written[_range]` queuing, drained at commit / CPU-read / destroy.
     pending_cpu_writes: Mutex<Vec<(NmResourceToken, Option<(u64, u64)>)>>,
@@ -1128,6 +1133,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
     let queue_id = backend.queue_id() as u32;
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     let status_page_ptr = backend.status_page_raw_ptr();
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    let fence_page_ptr = backend.fence_page_raw_ptr();
     let registry = ResourceRegistry::new(backend.address_space_generation(), limits);
     let batch_pools = Arc::new(Mutex::new(BatchPools::default()));
     let retired_fence = Arc::new(AtomicU64::new(0));
@@ -1136,6 +1143,7 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         chip_id,
         next_batch_id: AtomicU64::new(1),
         retired_fence: Arc::clone(&retired_fence),
+        submitted_fence: AtomicU64::new(0),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         prof_poll_seq: AtomicU64::new(0),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -1144,6 +1152,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         queue_id,
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         status_page_ptr,
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        fence_page_ptr,
         pending_cpu_writes: Mutex::new(Vec::with_capacity(64)),
         pending_destroys: Mutex::new(Vec::with_capacity(64)),
         pending_destroys_nonempty: AtomicBool::new(false),
@@ -9664,6 +9674,8 @@ fn batch_commit_impl(
         }
         g.submitted_fences.insert(fence.value, fence);
         g.last_submitted_fence = g.last_submitted_fence.max(fence.value);
+        d.submitted_fence
+            .store(g.last_submitted_fence, Ordering::Release);
         lrz_commit_pin.disarm_locked(&mut g);
         vsc_commit_pin.disarm_locked(&mut g);
         unsafe {
@@ -10096,6 +10108,57 @@ pub extern "C" fn nm_v2_wait_fence(
                                 }
                             }
                         }
+                    } else if let Some((fp_ptr, fp_epoch)) = d.fence_page_ptr {
+                        let sub = d.submitted_fence.load(Ordering::Acquire);
+                        if sub > 0 && fence_value <= sub {
+                            if let Some(retired) =
+                                XnuAdrenoBackend::<ActiveTransport>::peek_fence_page_retired(fp_ptr, fp_epoch)
+                            {
+                                match XnuAdrenoBackend::<ActiveTransport>::fence_page_compare(retired, fence_value) {
+                                    Some(true) => {
+                                        hw_already_retired = true;
+                                        hw_retired_u64 = u64::from(retired).max(fence_value);
+                                    }
+                                    Some(false) if timeout_ns == 0 => {
+                                        return NM_V2_ERR_TIMEOUT;
+                                    }
+                                    Some(false) => {
+                                        let spin_ns = nm_v2_wait_spin_budget_ns().min(timeout_ns);
+                                        if spin_ns > 0 {
+                                            let spin_limit = std::time::Duration::from_nanos(spin_ns);
+                                            let t0 = std::time::Instant::now();
+                                            let mut iters: u32 = 0;
+                                            loop {
+                                                match XnuAdrenoBackend::<ActiveTransport>::peek_fence_page_retired(
+                                                    fp_ptr, fp_epoch,
+                                                ) {
+                                                    Some(sret) => {
+                                                        match XnuAdrenoBackend::<ActiveTransport>::fence_page_compare(
+                                                            sret, fence_value,
+                                                        ) {
+                                                            Some(true) => {
+                                                                hw_already_retired = true;
+                                                                hw_retired_u64 = u64::from(sret).max(fence_value);
+                                                                break;
+                                                            }
+                                                            Some(false) => {}
+                                                            None => break,
+                                                        }
+                                                    }
+                                                    None => break,
+                                                }
+                                                iters = iters.wrapping_add(1);
+                                                if (iters & 7) == 0 && t0.elapsed() >= spin_limit {
+                                                    break;
+                                                }
+                                                core::hint::spin_loop();
+                                            }
+                                        }
+                                    }
+                                    None => {}
+                                }
+                            }
+                        }
                     }
                 }
                 if !hw_already_retired {
@@ -10115,6 +10178,17 @@ pub extern "C" fn nm_v2_wait_fence(
                                         && (global_retired.wrapping_sub(fence_value as u32) as i32) >= 0
                                     {
                                         hw_retired_u64 = u64::from(global_retired).max(fence_value);
+                                    }
+                                }
+                            } else if let Some((fp_ptr, fp_epoch)) = d.fence_page_ptr {
+                                if let Some(retired) =
+                                    XnuAdrenoBackend::<ActiveTransport>::peek_fence_page_retired(fp_ptr, fp_epoch)
+                                {
+                                    if XnuAdrenoBackend::<ActiveTransport>::fence_page_compare(
+                                        retired, fence_value,
+                                    ) == Some(true)
+                                    {
+                                        hw_retired_u64 = u64::from(retired).max(fence_value);
                                     }
                                 }
                             }
@@ -18362,6 +18436,42 @@ mod tests {
                                        info.token_kind, info.token_flags),
                 NM_V2_OK
             );
+        }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn a830_fence_page_retires_submitted_fences_without_status_page() {
+        let mut tr = backend_xnu_adreno::transport::MockXnuTransport::default();
+        tr.chip_id_override = Some(native_metal_schema::ADRENO830_CHIP_ID);
+        tr.params_flags = backend_xnu_adreno::abi::params_flags::HOST_IMPORT
+            | backend_xnu_adreno::abi::params_flags::GPU_PRIVATE_A830;
+        tr.enable_fence_page = true;
+        tr.auto_retire_status_page = false;
+        let backend = XnuAdrenoBackend::new(tr, 1).expect("open mock A830 backend");
+        assert!(backend.fence_page_active());
+        let dev = device_create_with_backend(backend);
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        assert!(!batch.is_null());
+        let mut fence_val = 0u64;
+        assert_eq!(nm_v2_batch_commit(dev, batch, &mut fence_val), NM_V2_OK);
+        assert!(fence_val > 0);
+        nm_v2_batch_destroy(batch);
+
+        {
+            let d = unsafe { &*dev };
+            let mut g = d.inner.lock().expect("lock device");
+            assert_eq!(g.submitted_fences.len(), 1);
+            g.backend.transport_mut().publish_mock_fence_page(fence_val as u32, 0, 1);
+            g.poll_status_page_retire();
+            assert!(
+                g.submitted_fences.is_empty(),
+                "poll_status_page_retire must retire completed fences via A830 'FNC1' fence page"
+            );
+            assert!(d.retired_fence.load(Ordering::Acquire) >= fence_val);
+            assert_eq!(g.backend.transport().wait_fence_calls, 0);
         }
         nm_v2_device_destroy(dev);
     }

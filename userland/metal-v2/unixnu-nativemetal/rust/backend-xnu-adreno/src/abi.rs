@@ -97,6 +97,17 @@ pub mod status_page {
     pub const FLAG_PREEMPTION: u32 = 1 << 2;
 }
 
+/// Read-only shared retired-fence memstore page exported by PianoA830
+/// (`drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h` `NativeAdrenoFencePageType`).
+pub mod fence_page {
+    pub const MEMORY_TYPE: u32 = 0x464E; // 'FN'
+    pub const MAGIC: u32 = 0x464E_4331; // 'FNC1'
+    pub const VERSION: u32 = 2;
+    pub const FLAG_LOST: u32 = 1 << 0;
+    pub const FLAG_POLLING: u32 = 1 << 1;
+    pub const FLAG_RECOVERING: u32 = 1 << 2;
+}
+
 pub mod device_flags {
     pub const CLIENT_IOVA: u32 = 1;
     pub const CACHED_COHERENT: u32 = 2;
@@ -416,6 +427,17 @@ pub struct NativeAdrenoAbiQueue {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NativeAdrenoAbiQueueReply {
     pub queue: u64,
+}
+
+#[repr(C)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NativeAdrenoAbiFencePage {
+    pub magic: u32,
+    pub version: u32,
+    pub retired: u32,
+    pub flags: u32,
+    pub epoch: u32,
+    pub reserved: u32,
 }
 
 #[repr(C)]

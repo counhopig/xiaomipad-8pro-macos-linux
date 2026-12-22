@@ -4157,7 +4157,16 @@ impl CommandPlan {
                                 } => {
                                     let tiles = rp.render_width.div_ceil(bin_width.max(1))
                                         * rp.render_height.div_ceil(bin_height.max(1));
-                                    let single_draw_load_store = !has_fb_fetch_barrier
+                                    // On Adreno 830, UBWC is disabled and heap/owned colour targets
+                                    // are Linear, so `single_draw_load_store_prefers_sysmem` (which
+                                    // has no blend/fb-fetch visibility and treats multi-tile Linear
+                                    // 1..16-draw passes as WindowServer scanout UI) prematurely
+                                    // demotes blended and multi-draw passes before `pm4-a830`'s
+                                    // blend-aware FlexRender heuristic sees them. Delegate A830
+                                    // Load+Store FlexRender policy to `pm4-a830`.
+                                    let single_draw_load_store = self.chip_id
+                                        != native_metal_schema::ADRENO830_CHIP_ID
+                                        && !has_fb_fetch_barrier
                                         && array_len <= 1
                                         && !sysmem_illegal_ds
                                         && sep_stencil_att_pl.is_none()

@@ -3130,9 +3130,12 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
         return NMV2_OK;
     }
 
-    /* fix8: A830 GMEM resolve writes/loads in 16x4 CCU blocks; demote unpadded
-     * backed LINEAR attachments to SYSMEM (memoryless attachments have bo==NULL
-     * and are never intercepted). */
+    /* fix8: A830 GMEM CCU_RESOLVE loads/stores in 16x4 blocks. Demote unpadded
+     * backed LINEAR attachments to SYSMEM, EXCEPT 1x non-loaded colour targets
+     * and 1x resolve targets whose unaligned edge tiles already store via
+     * exact-rect `emit_gmem_store_cp_blit_a830` (matching `metal-plan`'s
+     * `exact_rect_color_store_ok`). Memoryless attachments have bo==NULL and
+     * are never intercepted. */
     if (!any_missing_backing && !has_memoryless &&
         (desc->sample_count <= 1u) &&
         (desc->rp_flags & NMV2_RP_FLAG_HAS_RESOLVE) == 0u) {
@@ -3143,8 +3146,14 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
                 uint32_t csamp = s->sample_count ? s->sample_count : eff_samples;
                 if (eff_samples > csamp) csamp = eff_samples;
                 uint32_t cpp = rt_info[i].bpp * csamp;
-                uint32_t req_stride = ((s->width + 15u) & ~15u) * cpp;
-                uint64_t req_bytes = (uint64_t)s->stride_bytes * (((uint64_t)s->height + 3ULL) & ~3ULL);
+                bool needs_load = (desc->color[i].load_action == NMV2_LOAD_LOAD);
+                uint32_t req_stride = (!needs_load && csamp == 1u)
+                                          ? (s->width * cpp)
+                                          : (((s->width + 15u) & ~15u) * cpp);
+                uint64_t req_bytes = (!needs_load && csamp == 1u)
+                                         ? ((uint64_t)(s->height - 1u) * (uint64_t)s->stride_bytes +
+                                            (uint64_t)s->width * (uint64_t)cpp)
+                                         : ((uint64_t)s->stride_bytes * (((uint64_t)s->height + 3ULL) & ~3ULL));
                 if ((s->stride_bytes & 63u) != 0u || s->stride_bytes < req_stride ||
                     (s->bo->size > 0ULL && (s->offset > s->bo->size || req_bytes > s->bo->size - s->offset))) {
                     linear_16x4_ok = false;
@@ -3155,8 +3164,9 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
                 nmv2_a830_format_info_t rinfo;
                 if (validate_surface(rs, &rinfo) == NMV2_OK) {
                     uint32_t rcpp = rinfo.bpp * (rs->sample_count ? rs->sample_count : 1u);
-                    uint32_t req_stride = ((rs->width + 15u) & ~15u) * rcpp;
-                    uint64_t req_bytes = (uint64_t)rs->stride_bytes * (((uint64_t)rs->height + 3ULL) & ~3ULL);
+                    uint32_t req_stride = rs->width * rcpp;
+                    uint64_t req_bytes = (uint64_t)(rs->height - 1u) * (uint64_t)rs->stride_bytes +
+                                         (uint64_t)rs->width * (uint64_t)rcpp;
                     if ((rs->stride_bytes & 63u) != 0u || rs->stride_bytes < req_stride ||
                         (rs->bo->size > 0ULL && (rs->offset > rs->bo->size || req_bytes > rs->bo->size - rs->offset))) {
                         linear_16x4_ok = false;

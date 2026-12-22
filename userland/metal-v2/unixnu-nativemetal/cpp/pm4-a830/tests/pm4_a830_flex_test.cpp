@@ -1783,6 +1783,18 @@ int main() {
     const PassCase cases[] = {
         {"flex_clear_2draws_3200x2136_bgra8", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
          NM_LOAD_ACTION_CLEAR, false, 2, false, false, false, ExpectMode::Gmem},
+        {"flex_clear_1draw_512x512_small_rt_gmem", 512, 512, NM_FMT_BGRA8_UNORM, 4, 1,
+         NM_LOAD_ACTION_CLEAR, false, 1, false, false, false, ExpectMode::Gmem},
+        {"flex_dontcare_2draws_512x512_small_rt_gmem", 512, 512, NM_FMT_BGRA8_UNORM, 4, 1,
+         NM_LOAD_ACTION_DONT_CARE, false, 2, false, false, false, ExpectMode::Gmem},
+        {"flex_dontcare_1draw_512x512_small_rt_sysmem", 512, 512, NM_FMT_BGRA8_UNORM, 4, 1,
+         NM_LOAD_ACTION_DONT_CARE, false, 1, false, false, false, ExpectMode::Sysmem},
+        {"flex_load_2blend_1024x512_offscreen_gmem", 1024, 512, NM_FMT_BGRA8_UNORM, 4, 1,
+         NM_LOAD_ACTION_LOAD, false, 2, true, true, false, ExpectMode::Gmem},
+        {"flex_load_4opaque_512x512_small_rt_gmem", 512, 512, NM_FMT_BGRA8_UNORM, 4, 1,
+         NM_LOAD_ACTION_LOAD, false, 4, false, false, false, ExpectMode::Gmem},
+        {"flex_load_3blend_3200x2136_gmem", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
+         NM_LOAD_ACTION_LOAD, false, 3, true, true, false, ExpectMode::Gmem},
         {"flex_load_fbfetch_1draw_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
          NM_LOAD_ACTION_LOAD, false, 1, true, false, true, ExpectMode::Gmem},
         {"flex_load_5blend_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
@@ -1798,6 +1810,84 @@ int main() {
     for (const auto &c : cases) {
         if (!run_case(c)) ++failures;
     }
+    /* Unpadded 1x linear colour RT (305x150, stride=1280, size=1280*150 < 1280*152):
+     * CLEAR+STORE stays in GMEM (exact-rect store_cp_blit on edge tiles), while
+     * LOAD+STORE still demotes via by_16x4 because BLIT_EVENT_LOAD reads 16x4 blocks. */
+    auto run_unpadded_linear_color = [&](const char *name, uint16_t loadAction,
+                                         ExpectMode expect, uint64_t wantBy16x4) {
+        BatchBuilder bb;
+        const uint32_t w = 305u, h = 150u, stride = 1280u;
+        const uint64_t exactSize = static_cast<uint64_t>(stride) * h;
+        bb.add_resource(0x10000000ULL, exactSize, NM_FMT_BGRA8_UNORM, w, h, stride);
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1u;
+        rp.render_width = w;
+        rp.render_height = h;
+        rp.sample_count = 1u;
+        rp.render_mode = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va = 0x10000000ULL;
+        rp.colors[0].size_bytes = exactSize;
+        rp.colors[0].width = w;
+        rp.colors[0].height = h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action = loadAction;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        const uint32_t rp_off = append_payload(bb.payload, rp);
+        bb.add_cmd(NM_CMD_BEGIN_PASS, rp_off, static_cast<uint32_t>(sizeof(rp)));
+        NmRenderPipelinePayload pl{};
+        pl.vs_va = 0x100000ULL;
+        pl.fs_va = 0x200000ULL;
+        pl.vs_instrlen = 1u;
+        pl.fs_instrlen = 1u;
+        pl.vs_full_regs = 16u;
+        pl.fs_full_regs = 16u;
+        pl.vs_out_count = 1u;
+        pl.color_write_mask = 0xFu;
+        pl.blend_enable = 1u;
+        pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pl.ps_output_regid = 0u;
+        pl.sample_count = 1u;
+        const uint32_t pl_off = append_payload(bb.payload, pl);
+        bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pl_off, static_cast<uint32_t>(sizeof(pl)));
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+        }
+        bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+        auto bytes = bb.finalize();
+        nm_pm4_a830_reset_pass_emit_stats();
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+        NmPm4PassEmitStats stats{};
+        NmPm4FlexStats fx{};
+        nm_pm4_a830_get_pass_emit_stats(&stats);
+        nm_pm4_a830_get_flex_stats(&fx);
+        const bool modeOk = (expect == ExpectMode::Gmem)
+            ? (stats.gmem_emitted == 1ULL && stats.sysmem_emitted == 0ULL)
+            : (stats.sysmem_emitted == 1ULL && stats.gmem_emitted == 0ULL);
+        const bool ok = (rc == NM_EMIT_OK) && modeOk && (fx.by_16x4 == wantBy16x4);
+        if (!ok) {
+            std::fprintf(stderr, "[FAIL] %s: rc=%d gmem=%llu sysmem=%llu by_16x4=%llu (want %llu)\n",
+                         name, static_cast<int>(rc),
+                         static_cast<unsigned long long>(stats.gmem_emitted),
+                         static_cast<unsigned long long>(stats.sysmem_emitted),
+                         static_cast<unsigned long long>(fx.by_16x4),
+                         static_cast<unsigned long long>(wantBy16x4));
+            ++failures;
+        } else {
+            std::printf("[PASS] %s: gmem=%llu sysmem=%llu by_16x4=%llu (rc=%d)\n",
+                        name,
+                        static_cast<unsigned long long>(stats.gmem_emitted),
+                        static_cast<unsigned long long>(stats.sysmem_emitted),
+                        static_cast<unsigned long long>(fx.by_16x4),
+                        static_cast<int>(rc));
+        }
+        nm_pm4_a830_result_free(&res);
+    };
+    run_unpadded_linear_color("unpadded_linear_clear_exact_store_gmem", NM_LOAD_ACTION_CLEAR, ExpectMode::Gmem, 0ULL);
+    run_unpadded_linear_color("unpadded_linear_load_demotes_by_16x4", NM_LOAD_ACTION_LOAD, ExpectMode::Sysmem, 1ULL);
     failures += run_case_uav_wfi_defaults();
     failures += run_case_b3a_b2_defaults();
     failures += run_case_caps_honest_apple_families();

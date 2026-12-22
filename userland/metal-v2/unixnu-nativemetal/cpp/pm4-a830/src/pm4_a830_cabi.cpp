@@ -96,6 +96,7 @@ std::atomic<uint64_t> g_fb_sysmem_demoted{0};
 struct NmV2FlexStats {
     std::atomic<uint64_t> gmem{0};
     std::atomic<uint64_t> sysmem{0};
+    std::atomic<uint64_t> by_plan_sysmem{0};
     std::atomic<uint64_t> by_zero_draw{0};
     std::atomic<uint64_t> by_16x4{0};
     std::atomic<uint64_t> by_small_rt{0};
@@ -103,6 +104,7 @@ struct NmV2FlexStats {
     std::atomic<uint64_t> by_max_bins{0};
     std::atomic<uint64_t> by_replay_cap{0};
     std::atomic<uint64_t> by_ds_persist{0};
+    std::atomic<uint64_t> by_gmem_plan{0};
 };
 NmV2FlexStats gFlexStats;
 std::atomic<uint64_t> gFlexPassSeq{0};
@@ -3391,10 +3393,14 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                      rp.stencil_load_action == NMV2_LOAD_CLEAR)) {
                     any_clear = true;
                 }
+                if (rp.use_gmem == 0u) {
+                    gFlexStats.by_plan_sysmem.fetch_add(1ULL, std::memory_order_relaxed);
+                }
                 if (rp.use_gmem != 0u) {
                     if (!pass_has_memoryless && rp.sample_count <= 1u) {
-                        auto is_linear_gmem_16x4_safe = [&](const nmv2_surface_desc_t &s,
-                                                            uint64_t declared_sz) -> bool {
+                        auto is_linear_gmem_safe = [&](const nmv2_surface_desc_t &s,
+                                                       uint64_t declared_sz,
+                                                       bool allow_exact_rect) -> bool {
                             if (!s.bo || s.bo->iova == 0ULL || s.tiled != 0u || s.width == 0u || s.height == 0u) {
                                 return true;
                             }
@@ -3403,14 +3409,20 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                                 return false;
                             }
                             const uint32_t sc = s.sample_count ? s.sample_count : rp.sample_count;
-                            const uint32_t cpp = finfo.bpp * (sc ? sc : 1u);
-                            const uint32_t req_stride = ((s.width + 15u) & ~15u) * cpp;
+                            const uint32_t eff_sc = sc ? sc : 1u;
+                            const uint32_t cpp = finfo.bpp * eff_sc;
+                            const bool exact_ok = allow_exact_rect && eff_sc == 1u;
+                            const uint32_t req_stride = exact_ok
+                                ? (s.width * cpp)
+                                : (((s.width + 15u) & ~15u) * cpp);
                             if ((s.stride_bytes & 63u) != 0u || s.stride_bytes < req_stride) {
                                 return false;
                             }
-                            const uint64_t req_bytes =
-                                static_cast<uint64_t>(s.stride_bytes) *
-                                ((static_cast<uint64_t>(s.height) + 3ULL) & ~3ULL);
+                            const uint64_t req_bytes = exact_ok
+                                ? (static_cast<uint64_t>(s.height - 1u) * static_cast<uint64_t>(s.stride_bytes) +
+                                   static_cast<uint64_t>(s.width) * static_cast<uint64_t>(cpp))
+                                : (static_cast<uint64_t>(s.stride_bytes) *
+                                   ((static_cast<uint64_t>(s.height) + 3ULL) & ~3ULL));
                             if (declared_sz > 0ULL && declared_sz < req_bytes) {
                                 return false;
                             }
@@ -3429,19 +3441,22 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         };
                         bool gmem_linear_safe = true;
                         for (uint32_t i = 0u; i < rp.color_count && gmem_linear_safe; ++i) {
-                            if (!is_linear_gmem_16x4_safe(rp.color[i].surface, rp_pl.colors[i].size_bytes)) {
+                            const bool exact_color_store =
+                                (rp.color[i].load_action != NMV2_LOAD_LOAD);
+                            if (!is_linear_gmem_safe(rp.color[i].surface, rp_pl.colors[i].size_bytes,
+                                                     exact_color_store)) {
                                 gmem_linear_safe = false;
                             }
                         }
                         if (gmem_linear_safe && rp.depth_surface.bo != nullptr) {
-                            if (!is_linear_gmem_16x4_safe(rp.depth_surface, rp_pl.depth_stencil.size_bytes)) {
+                            if (!is_linear_gmem_safe(rp.depth_surface, rp_pl.depth_stencil.size_bytes, false)) {
                                 gmem_linear_safe = false;
                             }
                         }
                         if (gmem_linear_safe && rp.stencil_surface.bo != nullptr) {
                             const uint64_t sep_sz = has_sep_stencil_desc ? sep_stencil_desc.size_bytes
                                                                         : rp_pl.depth_stencil.size_bytes;
-                            if (!is_linear_gmem_16x4_safe(rp.stencil_surface, sep_sz)) {
+                            if (!is_linear_gmem_safe(rp.stencil_surface, sep_sz, false)) {
                                 gmem_linear_safe = false;
                             }
                         }
@@ -3480,22 +3495,22 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             }
                         }
                         if (!any_load) {
-                            bool keep_gmem = false;
-                            if (target_bytes <= (1ULL << 20) && pass_draws < 8u &&
-                                !has_fb_fetch && !any_blend) {
-                                keep_gmem = false;
-                            } else if (pass_draws >= 2u || any_clear || any_blend || has_fb_fetch) {
-                                keep_gmem = true;
-                            } else {
-                                keep_gmem = false;
-                            }
+                            /* On A830 (12 MiB GMEM), <=1 MiB targets fit in a single tile with
+                             * zero draw-replay overhead: CLEAR stays on-chip (avoiding A2D DDR
+                             * clear + CCU/WFI barrier + DDR draw write) and multi-draw passes
+                             * absorb overdraw in GMEM. Only single-draw DONT_CARE opaque writes
+                             * prefer direct SYSMEM. */
+                            const bool keep_gmem =
+                                any_clear || pass_draws >= 2u || any_blend || has_fb_fetch;
                             if (!keep_gmem) {
                                 rp.use_gmem = 0u;
                                 gFlexStats.by_small_rt.fetch_add(1ULL, std::memory_order_relaxed);
                             }
                         } else {
                             const bool keep_gmem = has_fb_fetch ||
-                                (any_blend && pass_draws >= 4u) ||
+                                (any_blend && (pass_draws >= 3u ||
+                                               (target_bytes < (4ULL << 20) && pass_draws >= 2u))) ||
+                                (target_bytes <= (1ULL << 20) && pass_draws >= 4u) ||
                                 (target_bytes >= (4ULL << 20) && pass_draws >= 6u) ||
                                 pass_draws >= 12u;
                             if (!keep_gmem) {
@@ -3533,10 +3548,14 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         }
                     }
                 }
+                const bool wanted_gmem_before_plan = (rp.use_gmem != 0u);
                 nmv2_gmem_plan_t gplan{};
                 nmv2_status_t pst = nmv2_pm4_plan_gmem_pass(&rp, &gplan);
                 if (pst != NMV2_OK) {
                     return fail_at(map_nmv2_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "plan_gmem_pass");
+                }
+                if (wanted_gmem_before_plan && !gplan.use_gmem) {
+                    gFlexStats.by_gmem_plan.fetch_add(1ULL, std::memory_order_relaxed);
                 }
                 rp.use_gmem = gplan.use_gmem ? 1u : 0u;
                 static const uint32_t sFlexMaxBins = []() -> uint32_t {
@@ -4767,6 +4786,20 @@ void nm_pm4_a830_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
     out_stats->sysmem_emitted = g_sysmem_emitted.load(std::memory_order_relaxed);
 }
 
+void nm_pm4_a830_get_flex_stats(NmPm4FlexStats *out_stats) {
+    if (!out_stats) return;
+    std::memset(out_stats, 0, sizeof(*out_stats));
+    out_stats->by_plan_sysmem = gFlexStats.by_plan_sysmem.load(std::memory_order_relaxed);
+    out_stats->by_zero_draw = gFlexStats.by_zero_draw.load(std::memory_order_relaxed);
+    out_stats->by_16x4 = gFlexStats.by_16x4.load(std::memory_order_relaxed);
+    out_stats->by_small_rt = gFlexStats.by_small_rt.load(std::memory_order_relaxed);
+    out_stats->by_load_low_draw = gFlexStats.by_load_low_draw.load(std::memory_order_relaxed);
+    out_stats->by_max_bins = gFlexStats.by_max_bins.load(std::memory_order_relaxed);
+    out_stats->by_replay_cap = gFlexStats.by_replay_cap.load(std::memory_order_relaxed);
+    out_stats->by_ds_persist = gFlexStats.by_ds_persist.load(std::memory_order_relaxed);
+    out_stats->by_gmem_plan = gFlexStats.by_gmem_plan.load(std::memory_order_relaxed);
+}
+
 uint64_t nm_pm4_a830_get_msaa_gmem_emitted(void) {
     return g_msaa_gmem_emitted.load(std::memory_order_relaxed);
 }
@@ -4779,12 +4812,15 @@ void nm_pm4_a830_reset_pass_emit_stats(void) {
     g_fb_sysmem_demoted.store(0ULL, std::memory_order_relaxed);
     gFlexStats.gmem.store(0ULL, std::memory_order_relaxed);
     gFlexStats.sysmem.store(0ULL, std::memory_order_relaxed);
+    gFlexStats.by_plan_sysmem.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_zero_draw.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_16x4.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_small_rt.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_load_low_draw.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_max_bins.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_replay_cap.store(0ULL, std::memory_order_relaxed);
+    gFlexStats.by_ds_persist.store(0ULL, std::memory_order_relaxed);
+    gFlexStats.by_gmem_plan.store(0ULL, std::memory_order_relaxed);
     gFlexPassSeq.store(0ULL, std::memory_order_relaxed);
 }
 
@@ -4871,6 +4907,7 @@ NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
 }
 void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) { nm_pm4_a830_get_fb_guard_stats(out_stats); }
 void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) { nm_pm4_a830_get_pass_emit_stats(out_stats); }
+void nm_pm4_a740_get_flex_stats(NmPm4FlexStats *out_stats) { nm_pm4_a830_get_flex_stats(out_stats); }
 uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) { return nm_pm4_a830_get_msaa_gmem_emitted(); }
 void nm_pm4_a740_reset_pass_emit_stats(void) { nm_pm4_a830_reset_pass_emit_stats(); }
 void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state) { (void)state; }

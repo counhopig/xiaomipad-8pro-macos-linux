@@ -6194,4 +6194,88 @@ mod tests {
         // After VERTEX synced sub[7], subsequent FRAGMENT read has no remaining RAW.
         assert!(ht.record_access(&reg, subs[7], stage_mask::FRAGMENT, ACCESS_READ).is_none());
     }
+
+    #[test]
+    fn a830_delegates_linear_load_store_flex_decision_to_pm4_a830() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction, ADRENO830_CHIP_ID};
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING;
+        let lin_w = 2048u32;
+        let lin_h = 1024u32;
+        let lin_stride = lin_w * 4;
+        let lin_rt = reg
+            .register_resource(
+                NmResourceDescriptor {
+                    token: NmResourceToken {
+                        id: 9701,
+                        generation: 1,
+                        kind: ResourceKind::Texture2D as u16,
+                        flags: 0,
+                    },
+                    gpu_addr: NmGpuAddress {
+                        va: ADRENO740_VA_START + 0x7500_0000,
+                        address_space_generation: 1,
+                        size_bytes: u64::from(lin_stride) * u64::from(lin_h),
+                        align_bytes: 4096,
+                        flags: 0,
+                    },
+                    visibility: NmVisibilityContract {
+                        coherency_mode: CoherencyMode::NonCoherent as u32,
+                        cpu_access_mask: 3,
+                        gpu_access_mask: 3,
+                        capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                    },
+                    layout: ImageLayout::Linear as u16,
+                    pixel_format: PixelFormat::Bgra8Unorm as u16,
+                    width: lin_w,
+                    height: lin_h,
+                    stride_bytes: lin_stride,
+                },
+                None,
+                None,
+            )
+            .unwrap();
+
+        for draws in [1u32, 4, 8, 16] {
+            let mut p = CommandPlan::new(
+                9710 + u64::from(draws),
+                BackendKind::XnuAdreno,
+                0,
+                flags_gmem,
+            );
+            p.set_chip_id(ADRENO830_CHIP_ID);
+            p.begin_render_pass_with_desc(
+                RenderPassDescriptor {
+                    color_attachments: vec![RenderPassAttachment {
+                        texture: lin_rt,
+                        resolve_texture: None,
+                        load_action: LoadAction::Load,
+                        store_action: StoreAction::Store,
+                        clear_value: [0; 4],
+                    }],
+                    depth_stencil_attachment: None,
+                    render_width: lin_w,
+                    render_height: lin_h,
+                    sample_count: 1,
+                    render_mode: RenderMode::Gmem,
+                    stencil_clear_value: 0,
+                    stencil_flags: 0,
+                },
+                true,
+            )
+            .unwrap();
+            for _ in 0..draws {
+                p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            }
+            p.end_render_pass().unwrap();
+            let t = p.freeze_to_batch(&reg, &mut cache, 1).unwrap().telemetry;
+            assert_eq!(
+                (t.gmem_pass_count, t.sysmem_pass_count),
+                (1, 0),
+                "A830 must delegate {draws}-draw linear Load+Store pass to pm4-a830 FlexRender"
+            );
+        }
+    }
 }
