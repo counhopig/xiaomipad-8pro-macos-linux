@@ -121,6 +121,18 @@ struct Report {
   bool version = false;
   char versionText[kHfiVersionChars] = {};
   char summary[240] = {};
+  void reset()
+  {
+    level = 0;
+    error = kOk;
+    failedStep = 0;
+    cycles = cyclesOk = resumesOk = collapses = 0;
+    onUsMax = offUsMax = handshakeUs = 0;
+    ctrlStatus = fsr = debugLines = 0;
+    version = false;
+    versionText[0] = '\0';
+    summary[0] = '\0';
+  }
 };
 
 template <class Hw>
@@ -268,7 +280,7 @@ class Bringup {
   int run(const Options &o)
   {
     opt = o;
-    rep = Report{};
+    rep.reset();
     rep.level = int(o.level);
     if (o.level < 2 || o.level > 6) return kErrArgument;   // inert below sm8750-video=2: nothing is read or written
     power.stopAt = o.stop;
@@ -844,7 +856,7 @@ class Bringup {
     }
     if (l.extSlots.window.count) {
       zcIova.give(l.extSlots.window.base, l.extSlots.window.size);
-      l.extSlots = zerocopy::Slots{};
+      l.extSlots.clear();
     }
     const int rc = unmapArena(l, true);
     (void)retune();
@@ -1193,6 +1205,34 @@ class Bringup {
     }
   }
 
+  // Keep SelfTest (~2 KiB) out of v3()'s stack frame so level 6 firmware.load() -> vn_rdwr() -> APFS
+  // never enters the VFS stack with an unused V4 self-test object allocated on XNU's 16 KiB kernel stack.
+  __attribute__((noinline)) int runV4SelfTest()
+  {
+    session::SelfTest<Bringup<Hw>> test(*this, ladder.layout);
+    int rc = test.run();
+    int outerStep = 0;
+    v4 = test.r;
+    if (rc) {
+      failureRaw(60 + int(v4.failedStage), rc);
+      queueTrace("V4-error"); bankTrace("V4-error"); coreTrace("V4-error"); sfrTrace("V4-error");
+    } else {
+      waitIdle();
+      rc = collapse();
+      if (rc) outerStep = kStepPcPrep;
+      else { rc = resume(false); if (rc) outerStep = kStepResume; }
+    }
+    const int un = teardown();
+    if (!rc && un) { rc = un; outerStep = kStepUnload; }
+    hw.note("V4 outcome first-error %d stage %u decoded %u checksum %s close %d teardown %d dma-held %u",
+            rc, rc ? (v4.error ? v4.failedStage : unsigned(outerStep)) : 0u, v4.decoded, v4.checksum ? "PASS" : "FAIL", v4.close,
+            teardownRc, unsigned(dmaHeld));
+    hw.note("V4 complete ETB %u EBD %u PSC %u RELEASE_DONE %u drain-ack %u LAST %u STOP %u/%u CLOSE %u watchdog %u fault-bits %08x",
+            v4.etb,v4.ebd,v4.psc,v4.releases,unsigned(v4.drainAck),unsigned(v4.last),unsigned(v4.stopRaw),unsigned(v4.stopInput),
+            unsigned(v4.closed),unsigned(watchdogSeen != 0),rep.fsr);
+    return rc ? fail(v4.error ? 60 + int(v4.failedStage) : outerStep, rc) : kOk;
+  }
+
   int v3()
   {
     if (opt.level == 5) hw.note("V4 image contract vid-v4a: same-bank one-AU bounded kernel self-test");
@@ -1246,30 +1286,7 @@ class Bringup {
       hw.note("V5 native core ready INIT/version 1 exclusive 1 no-autonomous-ETB 1");
       return kOk;
     }
-    if (opt.level == 5) {
-      session::SelfTest<Bringup<Hw>> test(*this, ladder.layout);
-      rc = test.run();
-      int outerStep = 0;
-      v4 = test.r;
-      if (rc) {
-        failureRaw(60 + int(v4.failedStage), rc);
-        queueTrace("V4-error"); bankTrace("V4-error"); coreTrace("V4-error"); sfrTrace("V4-error");
-      } else {
-        waitIdle();
-        rc = collapse();
-        if (rc) outerStep = kStepPcPrep;
-        else { rc = resume(false); if (rc) outerStep = kStepResume; }
-      }
-      const int un = teardown();
-      if (!rc && un) { rc = un; outerStep = kStepUnload; }
-      hw.note("V4 outcome first-error %d stage %u decoded %u checksum %s close %d teardown %d dma-held %u",
-              rc, rc ? (v4.error ? v4.failedStage : unsigned(outerStep)) : 0u, v4.decoded, v4.checksum ? "PASS" : "FAIL", v4.close,
-              teardownRc, unsigned(dmaHeld));
-      hw.note("V4 complete ETB %u EBD %u PSC %u RELEASE_DONE %u drain-ack %u LAST %u STOP %u/%u CLOSE %u watchdog %u fault-bits %08x",
-              v4.etb,v4.ebd,v4.psc,v4.releases,unsigned(v4.drainAck),unsigned(v4.last),unsigned(v4.stopRaw),unsigned(v4.stopInput),
-              unsigned(v4.closed),unsigned(watchdogSeen != 0),rep.fsr);
-      return rc ? fail(v4.error ? 60 + int(v4.failedStage) : outerStep, rc) : kOk;
-    }
+    if (opt.level == 5) return runV4SelfTest();
     waitIdle();
     if ((rc = collapse())) return v3fail(kStepPcPrep, rc);
     for (unsigned i = 1; i <= opt.resumes; ++i) {

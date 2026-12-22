@@ -126,12 +126,12 @@ void readArgs()
   gArgs.mmcxFloor = requestedFloor < kMmcxDisplayFloor ? kMmcxDisplayFloor : requestedFloor;
 }
 
-void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-void vnote(const char *fmt, va_list ap)
+__attribute__((noinline, format(printf, 1, 2))) void note(const char *fmt, ...);
+__attribute__((noinline)) void vnote(const char *fmt, va_list ap)
 {
   piano_log::vlogf("Sm8750Video: ", fmt, ap);
 }
-void note(const char *fmt, ...)
+__attribute__((noinline)) void note(const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);
@@ -449,7 +449,7 @@ struct KernelHw {
   // kernel thread and wait up to 60 s for the mount.
   uint8_t *fwBuf = nullptr;
   uint32_t fwSize = 0;
-  int fwRead(const uint8_t **bytes, uint64_t *size)
+  __attribute__((noinline)) int fwRead(const uint8_t **bytes, uint64_t *size)
   {
     fwRelease();
     *bytes = nullptr;

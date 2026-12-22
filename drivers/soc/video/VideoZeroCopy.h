@@ -89,6 +89,13 @@ struct Slots {
     return false;
   }
 
+  void clear()
+  {
+    window = Window{};
+    clock = hits = misses = evictions = restored = leaked = tlbFailures = 0;
+    for (auto &e : entries) e = Slot{};
+  }
+
   bool configure(uint32_t bufferBytes, uint32_t base = vsmmu::kZeroCopyBase,
                  uint32_t size = vsmmu::kZeroCopyBytes)
   {

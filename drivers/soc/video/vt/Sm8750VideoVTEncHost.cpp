@@ -341,7 +341,7 @@ bool sendWithBackpressure(EncHostSession *s, const uint8_t *bytes, uint32_t len)
   }
 }
 
-int ensureNativePrepared(EncHostSession *s)
+__attribute__((noinline)) int ensureNativePrepared(EncHostSession *s)
 {
   if (s->nativePrepared) return 0;
   if (!s->native) {
@@ -689,6 +689,51 @@ bool startEncWorker(EncHostSession *s)
   return true;
 }
 
+__attribute__((noinline)) void sendSupportedProperties(const enc::HostCallbacks &cb, const Header &h, bool hevc)
+{
+  Plist *p = new Plist();
+  if (!p) { sendStatus(cb, h, kNoMemory); return; }
+  uint8_t b[2048];
+  const int root = enc::supportedProperties(*p, hevc);
+  Writer w(b, sizeof b);
+  w.header(h.type, FlagReply, h.uuid, h.request);
+  w.s32(cc(",err"), 0);
+  w.plist(cc(",sup"), *p, root);
+  sendWriter(cb, w, b);
+  delete p;
+}
+
+__attribute__((noinline)) void handleCopyProperty(EncHostSession *s, const enc::HostCallbacks &cb,
+                                                  const Header &h, const uint8_t *m, uint32_t n)
+{
+  Param kp;
+  char key[96] = {};
+  if (!param(m, n, cc(",key"), kp) || kp.type != cc("=pls") ||
+      !plistString(kp.value, kp.size, key, sizeof key)) {
+    sendStatus(cb, h, kParamErr);
+    return;
+  }
+  Plist *p = new Plist();
+  if (!p) { sendStatus(cb, h, kNoMemory); return; }
+  int valNode = -1;
+  IOLockLock(s->lock);
+  const bool active = s->startedSession && !s->stopping;
+  const int rc = s->settings.copyProperty(key, active, *p, valNode);
+  IOLockUnlock(s->lock);
+  if (rc) {
+    delete p;
+    sendStatus(cb, h, rc);
+    return;
+  }
+  uint8_t b[512];
+  Writer w(b, sizeof b);
+  w.header(h.type, FlagReply, h.uuid, h.request);
+  w.s32(cc(",err"), 0);
+  w.plist(cc(",val"), *p, valNode);
+  sendWriter(cb, w, b);
+  delete p;
+}
+
 } // namespace
 
 extern "C" {
@@ -822,48 +867,12 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
   }
 
   switch (h.type) {
-  case cc("esup"): {
-    Plist *p = new Plist();
-    if (!p) { sendStatus(*cb, h, kNoMemory); break; }
-    uint8_t b[2048];
-    const int root = enc::supportedProperties(*p, s->settings.hevc);
-    Writer w(b, sizeof b);
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.plist(cc(",sup"), *p, root);
-    sendWriter(*cb, w, b);
-    delete p;
+  case cc("esup"):
+    sendSupportedProperties(*cb, h, s->settings.hevc);
     break;
-  }
-  case cc("ecop"): {
-    Param kp;
-    char key[96] = {};
-    if (!param(m, n, cc(",key"), kp) || kp.type != cc("=pls") ||
-        !plistString(kp.value, kp.size, key, sizeof key)) {
-      sendStatus(*cb, h, kParamErr);
-      break;
-    }
-    Plist *p = new Plist();
-    if (!p) { sendStatus(*cb, h, kNoMemory); break; }
-    int valNode = -1;
-    IOLockLock(s->lock);
-    const bool active = s->startedSession && !s->stopping;
-    const int rc = s->settings.copyProperty(key, active, *p, valNode);
-    IOLockUnlock(s->lock);
-    if (rc) {
-      delete p;
-      sendStatus(*cb, h, rc);
-      break;
-    }
-    uint8_t b[512];
-    Writer w(b, sizeof b);
-    w.header(h.type, FlagReply, h.uuid, h.request);
-    w.s32(cc(",err"), 0);
-    w.plist(cc(",val"), *p, valNode);
-    sendWriter(*cb, w, b);
-    delete p;
+  case cc("ecop"):
+    handleCopyProperty(s, *cb, h, m, n);
     break;
-  }
   case cc("eset"): {
     Param kp, vp;
     char key[96] = {};
