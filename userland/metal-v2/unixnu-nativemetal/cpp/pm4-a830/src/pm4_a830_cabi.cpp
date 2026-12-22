@@ -84,8 +84,14 @@ static bool scissor_crop_disabled() {
 
 static bool allow_large_sysmem_fb_fetch_enabled() {
     if (g_allowLargeSysmemFbFetch < 0) {
-        const char *e = std::getenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH");
-        g_allowLargeSysmemFbFetch = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+        /* W3 Turbo: default ON now that NMV2_BARRIER_FB_FETCH emits CACHE_CLEAN + WMW
+         * before CACHE_INVALIDATE7. Escape hatches: NMV2_A830_FB_FETCH_FORCE_GMEM=1
+         * or NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH=0. */
+        const char *fg = std::getenv("NMV2_A830_FB_FETCH_FORCE_GMEM");
+        const char *al = std::getenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH");
+        const bool forced_gmem = (fg && fg[0] != '\0' && fg[0] != '0');
+        const bool explicitly_off = (al && al[0] == '0');
+        g_allowLargeSysmemFbFetch = (forced_gmem || explicitly_off) ? 0 : 1;
     }
     return g_allowLargeSysmemFbFetch == 1;
 }
@@ -3962,10 +3968,11 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         gplan.active_bin_y1 = ay1;
                     }
                 }
-                /* W3 opt B1: large (>= 8 MiB, cropped active_tiles >= 4) pure LOAD+STORE
-                 * low-draw (<= 16 draws) color passes fall back to SYSMEM to avoid tens of MB
-                 * of DDR load+store per pass. fb_fetch stays in cropped GMEM unless explicitly
-                 * opted in via NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH=1. */
+                /* W3 opt B1 / Turbo: large (>= 8 MiB, cropped active_tiles >= 4) pure LOAD+STORE
+                 * low-draw (<= 16 draws) color passes (including fb_fetch now that
+                 * NMV2_BARRIER_FB_FETCH preserves UCHE clean-before-invalidate) fall back to
+                 * SYSMEM by default. NMV2_A830_FB_FETCH_FORCE_GMEM=1 or
+                 * NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH=0 keeps fb_fetch in cropped GMEM. */
                 if (sFlexRender && gplan.use_gmem && !pass_has_memoryless && max_samples == 1u &&
                     !has_depth_stencil && !has_msaa_resolve && all_stored_loaded &&
                     rp_target_bytes >= (8ULL << 20) && pass_draws <= 16u &&

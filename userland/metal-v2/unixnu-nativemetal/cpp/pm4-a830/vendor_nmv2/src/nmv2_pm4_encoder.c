@@ -61,11 +61,25 @@ static bool post_blit_wfi_enabled(void) {
 
 #if defined(NM_V2_HOST_TEST)
 static int g_legacyGmemSync = -1;
-void nmv2_pm4_test_reset_env_caches(void) { g_postBlitWfi = -1; g_legacyGmemSync = -1; }
+static int g_disableScissorCropEnc = -1;
+void nmv2_pm4_test_reset_env_caches(void) {
+    g_postBlitWfi = -1;
+    g_legacyGmemSync = -1;
+    g_disableScissorCropEnc = -1;
+}
 bool nmv2_pm4_test_post_blit_wfi_enabled(void) { return post_blit_wfi_enabled(); }
 #else
 static int g_legacyGmemSync = -1;
+static int g_disableScissorCropEnc = -1;
 #endif
+
+static bool scissor_crop_disabled_enc(void) {
+    if (g_disableScissorCropEnc < 0) {
+        const char *e = getenv("NMV2_A830_DISABLE_SCISSOR_CROP");
+        g_disableScissorCropEnc = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+    }
+    return g_disableScissorCropEnc == 1;
+}
 
 bool nmv2_pm4_legacy_gmem_sync_from_env(const char *value) {
     return value != NULL && value[0] != '\0' && value[0] != '0';
@@ -3620,6 +3634,28 @@ static bool gmem_tile_clipped_rect(const nmv2_render_pass_desc_t *desc,
             *out_wx = *out_wy = *out_rx0 = *out_ry0 = *out_rx1 = *out_ry1 = 0u;
             return false;
         }
+        /* W3 Turbo: shrink LOAD/STORE/SCISSOR within the active tile to the 16x4-aligned
+         * intersection with plan->render_area while strictly keeping (wx, wy) aligned to
+         * (tile_x * bin_w, tile_y * bin_h) and gmem_pitch = tile_w * cpp so GMEM TILE6_2
+         * fb_fetch and cp_blit remain hardware-safe. */
+        if (!scissor_crop_disabled_enc()) {
+            uint64_t cx0 = (ax0 > tx0) ? ax0 : tx0;
+            uint64_t cy0 = (ay0 > ty0) ? ay0 : ty0;
+            uint64_t cx1 = (ax1 < tx1) ? ax1 : tx1;
+            uint64_t cy1 = (ay1 < ty1) ? ay1 : ty1;
+            cx0 &= ~15ULL;
+            cy0 &= ~3ULL;
+            cx1 = ((cx1 + 16ULL) & ~15ULL) - 1ULL;
+            cy1 = ((cy1 + 4ULL) & ~3ULL) - 1ULL;
+            if (cx0 < tx0) cx0 = tx0;
+            if (cy0 < ty0) cy0 = ty0;
+            if (cx1 > tx1) cx1 = tx1;
+            if (cy1 > ty1) cy1 = ty1;
+            tx0 = cx0;
+            ty0 = cy0;
+            tx1 = cx1;
+            ty1 = cy1;
+        }
     }
 
     *out_wx = (uint32_t)wx;
@@ -5402,14 +5438,17 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
 
     nmv2_status_t st;
 
-    /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q3): draw-between CCU color barrier.
-     * The caller flags an fb_fetch read-after-write dependency on a dirty RT via
-     * NMV2_BARRIER_FB_FETCH; flush CCU color, wait for idle, invalidate the
-     * bindless descriptor cache so the next fb_read sees freshly-written GMEM. */
+    /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q3) + W3 Turbo: draw-between CCU/UCHE color barrier.
+     * Emit EV_CACHE_CLEAN + CP_WAIT_MEM_WRITES around EV_CACHE_INVALIDATE7 to satisfy the A830
+     * UCHE clean-before-invalidate invariant on both GMEM and SYSMEM fb_fetch paths. */
     if (draw->memory_barrier_mask & NMV2_BARRIER_FB_FETCH) {
         st = emit_event7(stream, NMV2_EV_CCU_FLUSH_COLOR);
         if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+        if (st != NMV2_OK) return st;
         st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
         if (st != NMV2_OK) return st;

@@ -10047,7 +10047,7 @@ fn batch_commit_impl(
                             };
                             let _ = writeln!(
                                 report,
-                                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{}/{}{}{} {} bar={} fl={}{}{}{}{}{} -> {:7.1} us",
+                                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{}/{}{}{} {} bar={} fl={}{}{}{}{} -> {:7.1} us",
                                 idx, kind_s, e.width, e.height, e.mrt, e.tiles, e.draws,
                                 e.c0_fmt, c0_lay, if (e.flags & 256) != 0 { "L" } else { "" }, if (e.flags & 512) != 0 { "S" } else { "" },
                                 ds_s, e.barriers_before,

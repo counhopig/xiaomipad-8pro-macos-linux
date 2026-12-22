@@ -2095,7 +2095,7 @@ int main() {
         {"flex_load_3blend_3200x2136_gmem", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
          NM_LOAD_ACTION_LOAD, false, 3, true, true, false, ExpectMode::Sysmem}, /* W3 opt B1 */
         {"flex_load_fbfetch_1draw_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
-         NM_LOAD_ACTION_LOAD, false, 1, true, false, true, ExpectMode::Gmem},
+         NM_LOAD_ACTION_LOAD, false, 1, true, false, true, ExpectMode::Sysmem}, /* W3 Turbo */
         {"flex_load_5blend_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
          NM_LOAD_ACTION_LOAD, false, 5, true, true, false, ExpectMode::Sysmem}, /* W3 opt B1 */
         {"flex_load_1opaque_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
@@ -2891,40 +2891,135 @@ int main() {
         /* 4. DONT_CARE+STORE with 78x78 scissor -> NOT cropped (20 tiles) */
         const bool c4 = run_ws_case(NM_LOAD_ACTION_DONT_CARE, true, true, 4u, true, 100u, 100u, 78u, 78u, &tiles, &gm, &sy, nullptr) &&
                         gm == 1ULL && tiles == 20u;
-        /* 5. No explicit viewport/scissor -> NOT cropped (20 tiles) */
-        const bool c5 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, false, 0u, 0u, 0u, 0u, &tiles, &gm, &sy, nullptr) &&
-                        gm == 1ULL && tiles == 20u;
+        /* 5. No explicit viewport/scissor -> NOT cropped (20 tiles when kept in GMEM;
+         * default Turbo routes large full-screen fb_fetch to SYSMEM). */
+        const bool c5_sys = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, false, 0u, 0u, 0u, 0u, &tiles, &gm, &sy, nullptr) &&
+                            sy == 1ULL && gm == 0ULL;
+        setenv("NMV2_A830_FB_FETCH_FORCE_GMEM", "1", 1);
+        nmv2_a830_test_reset_env_caches();
+        const bool c5_gmem = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, false, 0u, 0u, 0u, 0u, &tiles, &gm, &sy, nullptr) &&
+                             gm == 1ULL && tiles == 20u;
+        const bool c5 = c5_sys && c5_gmem;
+        unsetenv("NMV2_A830_FB_FETCH_FORCE_GMEM");
+        nmv2_a830_test_reset_env_caches();
         /* 6. Off-screen scissor -> 0 active tiles (0 BIN_RENDER_START) */
         const bool c6 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, true, 4000u, 100u, 50u, 50u, &tiles, &gm, &sy, nullptr) &&
                         gm == 1ULL && tiles == 0u;
         /* 7. Large !fb_fetch LOAD+STORE draws=12 full-screen -> SYSMEM (opt B1) */
         const bool c7 = run_ws_case(NM_LOAD_ACTION_LOAD, false, true, 12u, true, 0u, 0u, 3200u, 2136u, &tiles, &gm, &sy, nullptr) &&
                         sy == 1ULL && gm == 0ULL;
-        /* 8. Large fb_fetch LOAD+STORE draws=12 full-screen -> default stays GMEM (20 tiles) */
+        /* 8. Large fb_fetch LOAD+STORE draws=12 full-screen -> default SYSMEM (W3 Turbo) */
         const bool c8 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 12u, true, 0u, 0u, 3200u, 2136u, &tiles, &gm, &sy, nullptr) &&
-                        gm == 1ULL && tiles == 20u;
-        /* 9. NMV2_A830_DISABLE_SCISSOR_CROP=1 restores 20 tiles on 78x78 scissor */
+                        sy == 1ULL && gm == 0ULL;
+        /* 9. NMV2_A830_DISABLE_SCISSOR_CROP=1 restores 20 tiles on 78x78 scissor (when kept in GMEM) */
         setenv("NMV2_A830_DISABLE_SCISSOR_CROP", "1", 1);
+        setenv("NMV2_A830_FB_FETCH_FORCE_GMEM", "1", 1);
         nmv2_a830_test_reset_env_caches();
+        nmv2_pm4_test_reset_env_caches();
         const bool c9 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, true, 100u, 100u, 78u, 78u, &tiles, &gm, &sy, nullptr) &&
                         gm == 1ULL && tiles == 20u;
-        /* 10. NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH=1 demotes large fb_fetch draws=12 to SYSMEM */
+        /* 10. NMV2_A830_FB_FETCH_FORCE_GMEM=1 rolls back large fb_fetch draws=12 to GMEM (20 tiles) */
         unsetenv("NMV2_A830_DISABLE_SCISSOR_CROP");
-        setenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH", "1", 1);
+        setenv("NMV2_A830_FB_FETCH_FORCE_GMEM", "1", 1);
         nmv2_a830_test_reset_env_caches();
+        nmv2_pm4_test_reset_env_caches();
         const bool c10 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 12u, true, 0u, 0u, 3200u, 2136u, &tiles, &gm, &sy, nullptr) &&
-                         sy == 1ULL && gm == 0ULL;
+                         gm == 1ULL && tiles == 20u;
+        /* 11. NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH=0 also rolls back to GMEM (20 tiles) */
+        unsetenv("NMV2_A830_FB_FETCH_FORCE_GMEM");
+        setenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH", "0", 1);
+        nmv2_a830_test_reset_env_caches();
+        const bool c11 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 12u, true, 0u, 0u, 3200u, 2136u, &tiles, &gm, &sy, nullptr) &&
+                         gm == 1ULL && tiles == 20u;
         unsetenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH");
         nmv2_a830_test_reset_env_caches();
+        nmv2_pm4_test_reset_env_caches();
 
-        if (!(c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10)) {
+        /* 12. Verify gmem_tile_clipped_rect shrinks LOAD/STORE inside tile 0 to 16x4-aligned
+         * sub-rect (96,100)..(191,179) while keeping RB_WINDOW_OFFSET=(0,0) bin-aligned,
+         * and verify NMV2_BARRIER_FB_FETCH emits CCU_FLUSH_COLOR -> CACHE_CLEAN ->
+         * CACHE_INVALIDATE7 -> WMW -> WFI in exact order. */
+        bool c12 = false;
+        bool c13 = false;
+        {
+            BatchBuilder bb;
+            const uint32_t w = 3200u, h = 2136u, stride = w * 4u;
+            const uint64_t sz = static_cast<uint64_t>(stride) * h;
+            bb.add_resource(0x10000000ULL, sz, NM_FMT_BGRA8_UNORM, w, h, stride);
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = w; rp.render_height = h; rp.sample_count = 1u;
+            rp.color_count = 1u; rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.colors[0].va = 0x10000000ULL; rp.colors[0].size_bytes = sz;
+            rp.colors[0].width = w; rp.colors[0].height = h; rp.colors[0].stride_bytes = stride;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = NM_LOAD_ACTION_LOAD; rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].sample_count = 1u;
+            bb.add_cmd(NM_CMD_BEGIN_PASS, append_payload(bb.payload, rp), sizeof(rp));
+            NmRenderPipelinePayload pl{};
+            pl.vs_va = 0x20000000ULL; pl.fs_va = 0x20001000ULL;
+            pl.vs_instrlen = 1u; pl.fs_instrlen = 2u;
+            pl.vs_full_regs = 4u; pl.fs_full_regs = 8u;
+            pl.vs_out_count = 1u; pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pl.blend_enable = 1u;
+            pl.fs_flags = (1u << 8u);
+            pl.color_write_mask = 0xFu; pl.ps_output_regid = 0u; pl.sample_count = 1u;
+            bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, append_payload(bb.payload, pl), sizeof(pl));
+            NmViewportScissorPayload vp{};
+            vp.origin_x = 0.0f; vp.origin_y = 0.0f;
+            vp.width = static_cast<float>(w); vp.height = static_cast<float>(h);
+            vp.znear = 0.0f; vp.zfar = 1.0f;
+            vp.scissor_x = 100u; vp.scissor_y = 100u; vp.scissor_w = 78u; vp.scissor_h = 78u;
+            vp.viewport_count = 1u;
+            bb.add_cmd(NM_CMD_SET_VIEWPORT_SCISSOR, append_payload(bb.payload, vp), sizeof(vp));
+            bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+            bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+            const auto bytes = bb.finalize();
+            NmPm4SegmentedResult res{};
+            if (nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res) == NM_EMIT_OK) {
+                uint32_t res_cntl[3]{};
+                uint32_t win_off = 0xFFFFFFFFu;
+                const int ri = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_RESOLVE_CNTL_0, 3u, res_cntl);
+                const int wi = find_type4_pkt(res.words, res.word_count, NMV2_REG_A6XX_RB_WINDOW_OFFSET, 1u, &win_off);
+                const uint32_t want_tl = nmv2_a8xx_pack_xy14(96u, 100u);
+                const uint32_t want_br = nmv2_a8xx_pack_xy14(191u, 179u);
+                c12 = (ri >= 0 && res_cntl[1] == want_tl && res_cntl[2] == want_br && wi >= 0 && win_off == 0u);
+
+                /* Scan for exact CCU_FLUSH_COLOR -> CACHE_CLEAN -> CACHE_INVALIDATE7 -> WMW -> WFI sequence. */
+                uint32_t i = 0u;
+                int state = 0;
+                while (i < res.word_count) {
+                    const uint32_t hw = res.words[i];
+                    const uint32_t ty = hw >> 28u;
+                    if (ty == 7u) {
+                        const uint32_t op = (hw >> 16u) & 0x7Fu;
+                        const uint32_t cnt = hw & 0x7FFFu;
+                        const uint32_t ev = (op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < res.word_count)
+                                                ? (res.words[i + 1u] & 0xFFu) : 0u;
+                        if (ev == NMV2_EV_CCU_FLUSH_COLOR) state = 1;
+                        else if (state == 1 && ev == NMV2_EV_CACHE_CLEAN) state = 2;
+                        else if (state == 2 && ev == NMV2_EV_CACHE_INVALIDATE7) state = 3;
+                        else if (state == 3 && op == NMV2_CP_WAIT_MEM_WRITES) state = 4;
+                        else if (state == 4 && op == NMV2_CP_WAIT_FOR_IDLE) { c13 = true; break; }
+                        else if (state > 0) state = 0;
+                        i += 1u + cnt;
+                    } else if (ty == 4u) {
+                        i += 1u + (hw & 0x7Fu);
+                    } else {
+                        ++i;
+                    }
+                }
+            }
+            nm_pm4_a830_result_free(&res);
+        }
+
+        if (!(c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10 && c11 && c12 && c13)) {
             std::fprintf(stderr,
-                "[FAIL] w3_scissor_gmem: c1=%d c2=%d c3=%d c4=%d c5=%d c6=%d c7=%d c8=%d c9=%d c10=%d\n",
-                c1, c2, c3, c4, c5, c6, c7, c8, c9, c10);
+                "[FAIL] w3_scissor_gmem: c1=%d c2=%d c3=%d c4=%d c5=%d c6=%d c7=%d c8=%d c9=%d c10=%d c11=%d c12=%d c13=%d\n",
+                c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13);
             ++sf;
         } else {
-            std::printf("[PASS] w3_scissor_gmem: 78x78->1tile, cross->2tiles, offscreen->0, "
-                        "CLEAR/DONT_CARE/novp/disable=20tiles, B1 !fb_fetch->sysmem, fb_fetch opt-in ok\n");
+            std::printf("[PASS] w3_scissor_gmem: 78x78->1tile(96x80 subrect,wx=0), cross->2tiles, offscreen->0, "
+                        "CLEAR/DONT_CARE/novp/disable=20tiles, large fb_fetch->sysmem(rollback ok), fb_fetch clean-before-inv ok\n");
         }
         failures += sf;
     }
