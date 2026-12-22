@@ -2,7 +2,6 @@
 # Piano (Xiaomi Pad 8 Pro, SM8750) board parameters for the base port.
 # Sources: linux-sm8750 sm8750-xiaomi-piano.dts / panel-novatek-nt36532.c / piano-camera.dtsi,
 # UniXNU-piano configs/package/docs, and the 16 GiB running-DT evidence.
-# Sections prefixed TODO(piano) are placeholders for drivers/firmware still carrying piano hardware.
 # Mac17,11 identity for the mac17j collection; board hardware comes from piano.dts.
 [payload.adt]
 chip_id = "6050"
