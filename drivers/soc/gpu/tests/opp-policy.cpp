@@ -518,8 +518,258 @@ static void testInputPrewakeAndBoost()
     adreno830_dcvs_set_ceiling(0);
 }
 
+static void testActiveBusFloorAndIdleDrop()
+{
+    constexpr uint64_t Ms=1000000ull;
+    // 1. Out-of-range activeBusFloor is rejected by init().
+    {
+        resetAll();
+        A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+        CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+        CHECK(recovery.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
+        power.start(1,2);
+        A830DcvsConfig bad;
+        bad.initialLevel=1;bad.initialBus=2;bad.activeBusFloor=12;
+        static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+        CHECK(dcvs.init(bad,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,nullptr)==kIOReturnBadArgument);
+    }
+
+    // 2. Active rendering at 160-660 MHz holds GMU bus >= activeBusFloor (level 7 = 10,688 MB/s),
+    //    higher OPPs keep their higher DT bus, and idle (64 ms quiet) drops GMU bus back to level 2.
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+    c.wakeBoostKhz=0;c.activeBusFloor=7;
+    initBin2(power,recovery,dcvs,c);
+
+    // Active at floor (160 MHz, level 1): bus rises to 7 (10,688 MB/s) instead of DT level 2 (2,137 MB/s).
+    gOps.lastSubmitted=1;gOps.retired=1;
+    dcvs.noteSubmit();
+    gEnv.now+=16*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.isIdle() && dcvs.level()==1 && dcvs.bus()==7);
+
+    // Active at mid OPP (525 MHz, level 6): bus stays at 7 instead of DT level 4 (6,074 MB/s).
+    dcvs.requestBoost(525000,100);
+    gEnv.now+=16*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==525000 && dcvs.bus()==7);
+
+    // Higher OPP (734 MHz, level 9): DT bus 8 (12,449 MB/s) > activeBusFloor 7 wins.
+    dcvs.requestBoost(734000,100);
+    gEnv.now+=16*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.khz(dcvs.level())==734000 && dcvs.bus()==8);
+
+    // After boost expires + 64 ms quiet: idle_ sets and GMU bus drops back to level 2 (preserving 3.9 W idle).
+    gEnv.now+=120*Ms;
+    dcvs.serviceTick(gEnv.now);
+    for(unsigned i=0;i<6;++i) {
+        gEnv.now+=16*Ms;
+        dcvs.serviceTick(gEnv.now);
+    }
+    CHECK(dcvs.isIdle() && dcvs.level()==1 && dcvs.bus()==bins[2][0].bus && dcvs.bus()==2);
+
+    // Next submission clears idle_ and immediately restores bus = 7.
+    gOps.lastSubmitted=2;gOps.retired=1;
+    dcvs.noteSubmit();
+    gEnv.now+=1*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.isIdle() && dcvs.bus()==7);
+
+    // Deadline boost at 342 MHz (bus_max = 3 < 7) must not lower bus below activeBusFloor (7).
+    dcvs.noteFenceDeadline(2,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.deadlineBoostActive(gEnv.now) && dcvs.khz(dcvs.level())==342000 && dcvs.bus()==7);
+    gOps.retired=2;
+
+    // Park (pre-reset cooldown) drops both level and bus back to the lowest OPP's DT bus (level 2).
+    dcvs.park();
+    gEnv.now+=16*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.level()==1 && dcvs.bus()==2);
+
+    // 3. Full slumber wake target (HFI M9) includes activeBusFloor.
+    resetAll();
+    A830PowerState spower;A830Recovery srec;A830Dcvs sdcvs;
+    gQueuePower=&spower;
+    A830PowerConfig pc;pc.slumber=A830SlumberFull;pc.idleMs=200;pc.touchPrewake=true;
+    CHECK(spower.init(pc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    CHECK(srec.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&spower)==kIOReturnSuccess);
+    spower.start(1,2);
+    A830DcvsConfig sc;
+    sc.acd=true;sc.sustainKhz=0;sc.initialLevel=1;sc.initialBus=2;
+    sc.wakeBoostKhz=525000;sc.wakeBoostMs=80;sc.touchBoostKhz=660000;sc.touchHoldMs=300;
+    sc.activeBusFloor=7;
+    static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+    static const Sm8750TsensIo sensors={nullptr,tsens};
+    CHECK(sdcvs.init(sc,table,gIo,gPowerEnv,gDcvsOps,&spower,&srec,&sensors)==kIOReturnSuccess);
+    CHECK(sdcvs.start()==kIOReturnSuccess);
+    gEnv.now+=300*Ms;sdcvs.serviceTick(gEnv.now);
+    gEnv.now+=300*Ms;sdcvs.serviceTick(gEnv.now);
+    CHECK(spower.phase()==A830PowerSlumber);
+    sm8750_gpu_input_boost();
+    gEnv.now+=1*Ms;
+    sdcvs.serviceTick(gEnv.now);
+    CHECK(spower.phase()==A830PowerActive && gOps.lastArgs.bus==7);
+
+    // 4. Single-level table (knobCeiling_==1 && floor_==1 from init):
+    //    - Wake with wakeBoostKhz=0 (submitLevel_ == targetLevel_ == 1) still raises HFI M9 bus to activeBusFloor (7).
+    //    - park() refreshes wake targets even when knobCeiling_ and floor_ are already 1, so waking afterwards uses DT bus (2).
+    static const Adreno830Level oneLevel[1]={{160000u,0x32u,2u,2u,2u,0u,0u}};
+    static const A830DcvsTable oneTable={oneLevel,1,kDdr,12};
+    resetAll();
+    A830PowerState ppower;A830Recovery prec;A830Dcvs pdcvs;
+    gQueuePower=&ppower;
+    A830PowerConfig ppc;ppc.slumber=A830SlumberFull;ppc.idleMs=200;ppc.touchPrewake=true;
+    CHECK(ppower.init(ppc,gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
+    CHECK(prec.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,gRecoveryOps,&ppower)==kIOReturnSuccess);
+    ppower.start(1,2);
+    A830DcvsConfig pc1;
+    pc1.acd=true;pc1.sustainKhz=0;pc1.initialLevel=1;pc1.initialBus=2;
+    pc1.wakeBoostKhz=0;pc1.touchBoostKhz=0;pc1.activeBusFloor=7;
+    CHECK(pdcvs.init(pc1,oneTable,gIo,gPowerEnv,gDcvsOps,&ppower,&prec,&sensors)==kIOReturnSuccess);
+    CHECK(pdcvs.start()==kIOReturnSuccess);
+    CHECK(pdcvs.knobCeiling()==1 && pdcvs.floorLevel()==1);
+    gEnv.now+=300*Ms;pdcvs.serviceTick(gEnv.now);
+    gEnv.now+=300*Ms;pdcvs.serviceTick(gEnv.now);
+    CHECK(ppower.phase()==A830PowerSlumber);
+    CHECK(ppower.wake(A830WakeSubmit)==kIOReturnSuccess);
+    CHECK(gOps.lastArgs.level==1 && gOps.lastArgs.bus==7);
+    gEnv.now+=300*Ms;pdcvs.serviceTick(gEnv.now);
+    gEnv.now+=300*Ms;pdcvs.serviceTick(gEnv.now);
+    CHECK(ppower.phase()==A830PowerSlumber);
+    pdcvs.park();
+    pdcvs.serviceTick(gEnv.now);
+    CHECK(ppower.wake(A830WakeSubmit)==kIOReturnSuccess);
+    CHECK(gOps.lastArgs.level==1 && gOps.lastArgs.bus==2);
+}
+
+static void testDisplayDcvsHooksBeforeStart()
+{
+    // Before dcvs.start() publishes gDcvs, display hooks are safe no-ops.
+    resetAll();
+    pagani_display_vsync(12345,0);
+    pagani_display_late(50000000ull);
+    pagani_display_underrun(1);
+}
+
+static void testDisplayDcvsHooks()
+{
+    constexpr uint64_t Ms=1000000ull;
+    // Active TE pacing via pagani_display_vsync, fallback to timer after teTimeoutMs, late frame, and underrun floor.
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=1;c.initialBus=2;
+    c.wakeBoostKhz=0;c.hostFloorKbps=kDdr[5];c.activeBusFloor=7;
+    initBin2(power,recovery,dcvs,c);
+    gOps.lastSubmitted=1;gOps.retired=1;
+    dcvs.noteSubmit();
+    gEnv.now+=1*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(!dcvs.isIdle() && dcvs.bus()==7);
+
+    // Two 120 Hz TE ticks wake the service thread on the 2nd TE and advance a TE-paced window.
+    const uint32_t wakesBefore=gEnv.wakes;
+    const uint32_t windowsBefore=dcvs.stats().windows;
+    gEnv.now+=8*Ms;
+    pagani_display_vsync(1,0);
+    CHECK(gEnv.wakes==wakesBefore);
+    gEnv.now+=8*Ms;
+    pagani_display_vsync(2,0);
+    CHECK(gEnv.wakes==wakesBefore+1);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().windows==windowsBefore+1);
+
+    // Late frame during a busy window raises lateFrames and lateBoosts.
+    // 19.2 MHz XO clock: 16 ms = 307,200 ticks (> lateBusyPermille).
+    gHw.busyTicks+=16ull*19200ull;
+    const uint32_t lateBefore=dcvs.stats().lateFrames;
+    const uint32_t lateBoostBefore=dcvs.stats().lateBoosts;
+    pagani_display_late(100*Ms);
+    gEnv.now+=8*Ms;pagani_display_vsync(3,0);
+    gEnv.now+=8*Ms;pagani_display_vsync(4,0);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().lateFrames==lateBefore+1 && dcvs.stats().lateBoosts==lateBoostBefore+1);
+
+    // Tighter 4 ms TE intervals (8 ms two-TE window) still wake on the 2nd TE and advance windows cleanly.
+    const uint32_t tightWakes=gEnv.wakes;
+    const uint32_t tightWindows=dcvs.stats().windows;
+    const uint32_t tightLate=dcvs.stats().lateFrames;
+    const uint32_t tightLateBoost=dcvs.stats().lateBoosts;
+    gHw.busyTicks+=8ull*19200ull;
+    pagani_display_late(50*Ms);
+    gEnv.now+=4*Ms;
+    pagani_display_vsync(5,0);
+    CHECK(gEnv.wakes==tightWakes);
+    gEnv.now+=4*Ms;
+    pagani_display_vsync(6,0);
+    CHECK(gEnv.wakes==tightWakes+1);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().windows==tightWindows+1);
+    CHECK(dcvs.stats().lateFrames==tightLate+1 && dcvs.stats().lateBoosts==tightLateBoost+1);
+
+    // After TE stops for teTimeoutMs + quiet idleMs + lateHoldMs (100 ms), DCVS falls back to timer and drops GMU bus back to 2.
+    gEnv.now+=120*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.isIdle() && dcvs.level()==1 && dcvs.bus()==2);
+
+    // Underrun raises host DDR floor from level 5 (6,671 MB/s) to level 6 (8,171 MB/s), then restores level 5 after hold.
+    gOps.hostDdr.clear();
+    pagani_display_underrun(1);
+    gEnv.now+=1000*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().underruns==1 && dcvs.stats().floorRaises==1);
+    CHECK(!gOps.hostDdr.empty() && gOps.hostDdr.back()==kDdr[6]);
+    gEnv.now+=c.underrunHoldMs*Ms+1000*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(gOps.hostDdr.back()==kDdr[5]);
+}
+
+static void testOutOfOrderUnderruns()
+{
+    constexpr uint64_t Ms=1000000ull;
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    A830DcvsConfig c;
+    c.governor=false;c.fixedLevel=6;   // bin 2 level 6 (525 MHz): bus=4, bus_max=6
+    c.acd=true;c.initialLevel=6;c.initialBus=4;c.hostFloorKbps=kDdr[5];
+    initBin2(power,recovery,dcvs,c);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.level()==6 && dcvs.bus()==4);
+
+    // First report N+1 (2): raises host DDR floor once, does not enter busMax_.
+    gOps.hostDdr.clear();
+    pagani_display_underrun(2);
+    gEnv.now+=1000*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().underruns==2 && dcvs.stats().floorRaises==1 && dcvs.stats().busMaxEntries==0);
+    CHECK(!gOps.hostDdr.empty() && gOps.hostDdr.back()==kDdr[6] && dcvs.bus()==4);
+
+    // Stale out-of-order report N (1) must be ignored: no regression, no fake streak, no busMax_ latch.
+    pagani_display_underrun(1);
+    gEnv.now+=1000*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().underruns==2 && dcvs.stats().busMaxEntries==0 && dcvs.bus()==4);
+
+    // Newer report (3) raced by stale (2) before periodic() runs: advances to 3 without false repeat.
+    pagani_display_underrun(3);
+    pagani_display_underrun(2);
+    gEnv.now+=1000*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().underruns==3 && dcvs.stats().busMaxEntries==0 && dcvs.bus()==4);
+
+    // Genuine second consecutive increase (4) still latches busMax_ (bus 4 -> bus_max 6 on next steer()).
+    pagani_display_underrun(4);
+    gEnv.now+=1000*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().underruns==4 && dcvs.stats().busMaxEntries==1);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.bus()==6);
+}
+
 int main()
 {
+    testDisplayDcvsHooksBeforeStart();
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();
@@ -530,6 +780,9 @@ int main()
     testIdleExitWindow();
     testHangcheckAlignment();
     testInputPrewakeAndBoost();
+    testActiveBusFloorAndIdleDrop();
+    testDisplayDcvsHooks();
+    testOutOfOrderUnderruns();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                 "refused and unanswered votes, idle and suspend failures, slumber after a failure, deadline boost, idle-exit window, "
                 "hangcheck, input pre-wake and boost\n");

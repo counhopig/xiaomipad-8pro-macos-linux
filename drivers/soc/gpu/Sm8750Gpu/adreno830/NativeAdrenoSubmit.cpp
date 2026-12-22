@@ -22,8 +22,11 @@ enum : uint32_t {SubmitIndirectBuffer=0x3f,SubmitIbWords=3,SubmitMaxBuffers=(uin
     SubmitReplayMarginWords=256,SubmitCancelledWords=2};
 static_assert(NativeAdrenoSubmitJobWords>=SubmitMaxBuffers*(1+SubmitIbWords)+NativeAdrenoSubmitHoldWords,"a job's words");
 static_assert(NativeAdrenoSubmitJobs==NativeAdrenoSubmitRanges+NativeAdrenoSubmitSharedJobs &&
-              NativeAdrenoSubmitRanges<=sizeof(NativeAdrenoRangeMask)*8,
-              "one reserved job slot per client range, the rest shared");
+              NativeAdrenoSubmitRanges<=sizeof(NativeAdrenoRangeMask)*8 &&
+              NativeAdrenoSubmitRenderServerSharedJobs<NativeAdrenoSubmitSharedJobs &&
+              NativeAdrenoSubmitClientMaxJobs>=1 &&
+              NativeAdrenoSubmitClientMaxJobs-1<=NativeAdrenoSubmitSharedJobs-NativeAdrenoSubmitRenderServerSharedJobs,
+              "one reserved job slot per client range, exclusive render-server shared slots, bounded client depth");
 
 namespace {
 /* Ring fences are 32-bit sequence numbers: a is at or after b. */
@@ -72,10 +75,25 @@ NativeAdrenoSubmit::Job *NativeAdrenoSubmit::findLocked(uint32_t fence)
 NativeAdrenoSubmit::Job *NativeAdrenoSubmit::slotLocked(uint32_t range)
 {
     if(!jobs_[range].active)return &jobs_[range];
-    /* Admission control (ARCHITECTURE 4.17, 5.4): only the render server's range takes the shared slots. */
-    if(range)return nullptr;
-    for(uint32_t i=NativeAdrenoSubmitRanges;i<NativeAdrenoSubmitJobs;++i)if(!jobs_[i].active)return &jobs_[i];
-    return nullptr;
+    /* Admission control (ARCHITECTURE 4.17, 5.4): range 0 (WindowServer) owns NativeAdrenoSubmitRenderServerSharedJobs
+     * exclusive shared slots plus the remaining tail; non-zero ranges may borrow up to NativeAdrenoSubmitClientMaxJobs - 1
+     * slots from the non-reserved tail so multi-pass apps pipeline instead of serializing at depth 1. */
+    if(!range) {
+        for(uint32_t i=NativeAdrenoSubmitRanges;i<NativeAdrenoSubmitJobs;++i)
+            if(!jobs_[i].active)return &jobs_[i];
+        return nullptr;
+    }
+    const uint32_t shared_begin=NativeAdrenoSubmitRanges+NativeAdrenoSubmitRenderServerSharedJobs;
+    uint32_t active_in_range=1;   /* jobs_[range] is active */
+    Job *free_slot=nullptr;
+    for(uint32_t i=shared_begin;i<NativeAdrenoSubmitJobs;++i) {
+        if(jobs_[i].active) {
+            if(jobs_[i].queue/NativeAdrenoSubmitRangeQueues==range)++active_in_range;
+        } else if(!free_slot) {
+            free_slot=&jobs_[i];
+        }
+    }
+    return active_in_range<NativeAdrenoSubmitClientMaxJobs?free_slot:nullptr;
 }
 bool NativeAdrenoSubmit::rangeOutstandingLocked(uint32_t first,uint32_t count,uint32_t context) const
 {
@@ -213,8 +231,9 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         for(size_t j=0;j<handle_count;++j)if(handles[j]==buffer.handle) {known=true;break;}
         if(!known)handles[handle_count++]=buffer.handle;
     }
-    /* A job slot: the range's own one, or (range 0) a shared one. Completed jobs are retired here only when that finds none: the
-     * fence interrupt's retire_call keeps the slots clean, the submit path does not walk the jobs (ARCHITECTURE 5.4). */
+    /* A job slot: the range's own reserved one, or a shared one per slotLocked()'s admission cap. Completed jobs are retired here
+     * only when that finds none: the fence interrupt's retire_call keeps the slots clean, the submit path does not walk the jobs
+     * (ARCHITECTURE 5.4). */
     Job *job=slotLocked(range);
     if(!job) {
         ++stats_.sweeps;
@@ -223,7 +242,7 @@ IOReturn NativeAdrenoSubmit::submit(const NativeAdrenoSubmitBuffer *buffers,size
         job=slotLocked(range);
     }
     if(!job) {
-        /* The range's reserved slot holds the range's own job: the caller has work in flight and waits for its oldest fence. */
+        /* No slot left for this range (its reserved slot is active and its shared cap or pool is full): wait for its oldest fence. */
         ++stats_.busy;
         return SUBMIT_REFUSE(QueueFull,kIOReturnBusy);
     }

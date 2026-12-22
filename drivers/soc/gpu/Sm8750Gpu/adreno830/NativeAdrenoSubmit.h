@@ -7,11 +7,14 @@
 
 /* IBs of one submission: a whole frame, so the ring prologue (cache flush, idle wait, thread switch) runs once per frame. */
 enum : size_t {NativeAdrenoSubmitMaxBuffers=128};
-/* Job slots of the one shared ring (ARCHITECTURE 5.4): every client range (queue / NativeAdrenoSubmitRangeQueues = 0..31, the
- * connection slots of the publish shell, NativeAdrenoMaxClients) owns one reserved slot, the other twelve are shared. Range 0, the
- * render server's, may also take the shared ones; every other range has at most its reserved job in flight (admission control in
- * place of preemption, ARCHITECTURE 4.17). So a caller with nothing in flight always finds its own slot free and is never told Busy
- * for want of a slot. 32 ranges since 2026-10-30 (every app may be a Metal client); a recovery's range masks are 32 bits.
+/* Job slots of the one shared ring (ARCHITECTURE 5.4): every client range (queue / NativeAdrenoSubmitRangeQueues, 0..31 upstream
+ * or 0..63 on macOS, the connection slots of the publish shell, NativeAdrenoMaxClients) owns one reserved slot, and twelve more are
+ * shared (NativeAdrenoSubmitSharedJobs). Range 0, the render server's, owns NativeAdrenoSubmitRenderServerSharedJobs (6) exclusive
+ * shared slots and may also use the remaining 6 general shared slots (up to 13 jobs in flight). Every other range owns its reserved
+ * slot and may borrow up to NativeAdrenoSubmitClientMaxJobs - 1 (2) of those 6 general shared slots (admission control in place of
+ * preemption, ARCHITECTURE 4.17), so a caller with nothing in flight always finds its own slot free and is never told Busy for want
+ * of a slot while multi-pass clients can still pipeline up to 3 jobs. 32 ranges since 2026-10-30 (every app may be a Metal client);
+ * a recovery's range masks are 32 bits upstream.
  * UniXNU-piano (2026-11-22, private GPU-SLOTS.md): 64 ranges on macOS, one per connection slot of the publish shell (an installed session
  * refused every app after 24 GPU connections), so the masks are 64 bits (NativeAdrenoRangeMask) and the ring has 64 reserved + 12
  * shared jobs; the upstream build keeps 32 and 44. */
@@ -25,6 +28,8 @@ enum : uint32_t {
     NativeAdrenoSubmitJobs=NativeAdrenoSubmitRanges+12,
     NativeAdrenoSubmitRangeQueues=8,                       /* NativeAdrenoAbiMaxQueues: one client's queues */
     NativeAdrenoSubmitSharedJobs=NativeAdrenoSubmitJobs-NativeAdrenoSubmitRanges,
+    NativeAdrenoSubmitRenderServerSharedJobs=6,            /* shared slots reserved exclusively for range 0 (WindowServer) */
+    NativeAdrenoSubmitClientMaxJobs=3,                     /* per non-zero range cap: 1 own reserved + up to 2 general shared */
     NativeAdrenoSubmitRetryLimitUs=200000,                 /* the longest in-kernel wait for ring space (ARCHITECTURE 5.4) */
     NativeAdrenoSubmitHistory=64,                          /* fences whose client range is remembered (page-fault attribution) */
     /* UniXNU-piano (2026-11-22, test only): the hold packet in front of a held job (armHold): CP_WAIT_TIMESTAMP (header + 4) on the

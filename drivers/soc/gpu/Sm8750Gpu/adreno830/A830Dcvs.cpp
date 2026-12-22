@@ -53,7 +53,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
             return kIOReturnBadArgument;
     }
     if(!config.windowMs || !config.targetBusyPermille || config.initialLevel<1 || config.initialLevel>table.count ||
-       config.initialBus>=table.ddrLevels || config.underrunFloorLevel>=table.ddrLevels)
+       config.initialBus>=table.ddrLevels || config.underrunFloorLevel>=table.ddrLevels ||
+       config.activeBusFloor>=table.ddrLevels)
         return kIOReturnBadArgument;
     config_=config;table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
     stats_={};
@@ -68,7 +69,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     haveSample_=false;down_=saturated_=0;raisedLast_=false;idle_=false;
     wakeUntil_=touchUntil_=lateUntil_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
-    lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;inputEvents_=inputSeen_=0;
+    lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;inputEvents_=inputSeen_=0;parked_=0;parkApplied_=false;
     boostKhz_=0;boostUntilNs_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
@@ -158,7 +159,11 @@ uint8_t A830Dcvs::busOf(uint8_t level) const
 {
     if(level<1 || level>table_.count)return 0;
     const Adreno830Level &entry=table_.levels[level-1];
-    return busMax_?entry.bus_max:entry.bus;
+    uint8_t bus=busMax_?entry.bus_max:entry.bus;
+    if(config_.activeBusFloor && !__atomic_load_n(&idle_,__ATOMIC_ACQUIRE) &&
+       !__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && bus<config_.activeBusFloor)
+        bus=config_.activeBusFloor;
+    return bus;
 }
 
 uint8_t A830Dcvs::ceiling() const
@@ -198,7 +203,10 @@ void A830Dcvs::updateWakeTargets()
     const uint8_t top=ceiling();
     const uint8_t submit=min8(max8(levelAtLeast(config_.wakeBoostKhz),floor_),top);
     const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),floor_),top);
-    power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
+    const bool useFloor=config_.activeBusFloor && !__atomic_load_n(&parked_,__ATOMIC_ACQUIRE);
+    const uint8_t submitBus=useFloor?max8(busOf(submit),config_.activeBusFloor):busOf(submit);
+    const uint8_t touchBus=useFloor?max8(busOf(touch),config_.activeBusFloor):busOf(touch);
+    power_->setWakeTargets(submit,submitBus,touch,touchBus);
 }
 
 /* ---- hooks -------------------------------------------------------------------------------------------------------- */
@@ -298,7 +306,13 @@ void A830Dcvs::requestBoost(uint32_t khz,uint32_t holdMs,uint32_t capKhz)
     env_.wake(env_.context);
 }
 
-void A830Dcvs::noteUnderruns(uint32_t total) {__atomic_store_n(&underrunTotal_,total,__ATOMIC_RELAXED);}
+void A830Dcvs::noteUnderruns(uint32_t total)
+{
+    uint32_t cur=__atomic_load_n(&underrunTotal_,__ATOMIC_RELAXED);
+    while(total>cur &&
+          !__atomic_compare_exchange_n(&underrunTotal_,&cur,total,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {
+    }
+}
 
 void A830Dcvs::park()
 {
@@ -327,9 +341,11 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         if(now>=nextStatus_)nextStatus_=now+ms(config_.statusMs);
         return nextStatus_;
     }
-    /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
-    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1)) {
-        knobCeiling_=1;floor_=1;
+    /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot.
+     * Refresh wake targets on the first tick after park() even if knobCeiling_/floor_ are already 1, so activeBusFloor
+     * is dropped from the slumber wake targets too. */
+    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (!parkApplied_ || knobCeiling_!=1 || floor_!=1)) {
+        knobCeiling_=1;floor_=1;parkApplied_=true;
         updateWakeTargets();
     }
 #ifdef ADRENO830_MACOS
@@ -701,7 +717,9 @@ void A830Dcvs::steer(uint64_t now)
         }
     }
     const uint8_t level=wanted(now);
-    const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count?table_.levels[level-1].bus_max:busOf(level);
+    const uint8_t baseBus=busOf(level);
+    const uint8_t bus=deadlineBoostActive(now) && level>=1 && level<=table_.count
+        ?max8(baseBus,table_.levels[level-1].bus_max):baseBus;
     vote(now,level,bus,lastBusyPermille_);
 }
 
@@ -821,8 +839,8 @@ void A830Dcvs::periodic(uint64_t now)
     statusBusyNs_=statusNs_=0;
     stats_.level=level_;stats_.bus=bus_;stats_.floor=floor_;stats_.ceiling=ceiling();
     /* Underruns (5.3.6): growth -> host DDR floor up to level 6 (when it is lower) and, when it keeps growing, bus-max. */
-    const uint32_t total=__atomic_load_n(&underrunTotal_,__ATOMIC_RELAXED);
-    if(total!=seenUnderruns_) {
+    const uint32_t total=__atomic_load_n(&underrunTotal_,__ATOMIC_ACQUIRE);
+    if(total>seenUnderruns_) {
         stats_.underruns=total;
         __atomic_store_n(&adreno830_status.underruns,total,__ATOMIC_RELAXED);
         seenUnderruns_=total;

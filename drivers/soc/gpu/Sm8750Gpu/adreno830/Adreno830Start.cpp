@@ -2848,6 +2848,11 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
             idleEvent(e);
         }
     }
+    /* When the host DDR floor sits below level 7 (e.g. idle_ddr_level=5 = 6.67 GB/s shared with 3.3-4.3 GB/s
+     * 120 Hz DPU scanout), hold active GMU DDR votes at least at level 7 (10.69 GB/s) so 160-660 MHz OPPs
+     * are not bandwidth-starved; A830Dcvs drops it once idle_ sets after idleMs (64 ms). */
+    const uint32_t activeBusFloorKbps=adreno830_ddr_kbps(7u);
+    if(activeBusFloorKbps && config.hostFloorKbps<activeBusFloorKbps)config.activeBusFloor=7u;
     A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsHostDdr,dcvsPollFaults,dcvsMemoryRow,dcvsQueueRow,
                            gIdle.mode>=2?dcvsIdleTick:nullptr};
 #else

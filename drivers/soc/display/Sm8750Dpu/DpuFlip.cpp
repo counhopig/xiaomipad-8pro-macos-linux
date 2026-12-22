@@ -48,6 +48,13 @@ uint32_t ioSurfaceCacheMode(const IOSurface *) __asm("__ZNK9IOSurface12getCacheM
 
 extern "C" boolean_t pmap_valid_address(uint64_t);
 extern "C" int arm_aperture_contains_pa(unsigned long long);
+extern "C" {
+// Sm8750Gpu (A830Dcvs.h): Sm8750Dpu.json already depends on org.piano.driver.Sm8750Gpu.
+// All three entry points are lock-free and safe after releasing gIntrLock / gLock.
+void pagani_display_vsync(uint64_t te_mach, uint64_t period_ticks);
+void pagani_display_late(uint64_t late_ns);
+void pagani_display_underrun(uint32_t total);
+}
 
 namespace sm8750dpu {
 namespace smmu {
@@ -467,6 +474,37 @@ volatile bool gServing;            // step 4 ready: requests go to the engine (e
 volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
 sm8750irq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
 IOService *gOwner;
+uint64_t gReportedLateLatches;     // under gLock
+uint64_t gReportedUnderruns;       // under gLock
+
+struct DisplayEvents {
+  bool lateChanged = false;
+  bool underrunChanged = false;
+  uint64_t lateNs = 0;
+  uint32_t underrunTotal = 0;
+};
+
+DisplayEvents takeDisplayEventsLocked()
+{
+  DisplayEvents ev{};
+  if (gFlipper.st.lateLatches != gReportedLateLatches) {
+    gReportedLateLatches = gFlipper.st.lateLatches;
+    ev.lateChanged = true;
+    ev.lateNs = uint64_t(gFlipper.cfg.latchMs) * 1000000ull;
+  }
+  if (gFlipper.st.underruns != gReportedUnderruns) {
+    gReportedUnderruns = gFlipper.st.underruns;
+    ev.underrunChanged = true;
+    ev.underrunTotal = gFlipper.st.underruns > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(gFlipper.st.underruns);
+  }
+  return ev;
+}
+
+void reportDisplayEvents(const DisplayEvents &ev)
+{
+  if (ev.lateChanged) pagani_display_late(ev.lateNs);
+  if (ev.underrunChanged) pagani_display_underrun(ev.underrunTotal);
+}
 
 void KernelHw::handler(void *context)
 {
@@ -477,6 +515,7 @@ void KernelHw::handler(void *context)
   dsb();
   if (bits) {
     __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
+    bool fireVsync = false;
     if (bits & flip::kVsyncIntf1) {
       IOSimpleLock *lock = __atomic_load_n(&gIntrLock, __ATOMIC_ACQUIRE);
       if (lock) IOSimpleLockLock(lock);
@@ -492,8 +531,10 @@ void KernelHw::handler(void *context)
       void *ctx = gVsyncContext;
       if (cb) cb(ctx, irqTs, seq);
       if (lock) IOSimpleLockUnlock(lock);
+      fireVsync = true;
     }
     h->waiter.kick();
+    if (fireVsync) pagani_display_vsync(irqTs, 0);
     return;
   }
   if (h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
@@ -669,8 +710,10 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   const bool before = gFlipper.watching();
   gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
   const bool after = gFlipper.watching();
+  const DisplayEvents ev = takeDisplayEventsLocked();
   if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
   IOLockUnlock(lock);
+  reportDisplayEvents(ev);
   if (after && !before) gWatch.kick();
   return true;
 }
@@ -954,7 +997,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
     const uint64_t refusedStores = gHw.refusedStores;
     const bool curReady = gFlipper.cursorReady;
+    const DisplayEvents ev = takeDisplayEventsLocked();
     IOLockUnlock(lock);
+    reportDisplayEvents(ev);
     publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
     if (failed) {
       IOLockLock(lock);

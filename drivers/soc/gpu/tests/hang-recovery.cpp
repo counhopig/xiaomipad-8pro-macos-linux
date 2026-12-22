@@ -814,6 +814,110 @@ void testSlumberCxMiscMaskAndRestore()
     std::puts("PASS: slumber masks CX_MISC_INT_0_MASK to 0 and wake restores GPU_CC bit31 only");
 }
 
+void testClientSlotAdmissionAndReplay()
+{
+    auto r = std::make_unique<Rig>();
+    setupRig(*r);
+
+    /* Allocate one BO on range 0 (WindowServer) and four non-zero client ranges (1..4). */
+    NativeAdrenoStatus st[5]{};
+    NativeAdrenoUserClient uc[5]{};
+    uint64_t h[5]{};
+    const uint64_t iova[5] = {0x800000, 0x802000, 0x804000, 0x806000, 0x808000};
+    for (unsigned i = 0; i < 5; ++i) {
+        CHECK(uc[i].open(NativeAdrenoAbiVersion, &r->vm, &r->submit, &r->ring, 32, 36) == kIOReturnSuccess);
+        CHECK(uc[i].attachStatus(&st[i]) == kIOReturnSuccess);
+        CHECK(uc[i].setScope(i * NativeAdrenoSubmitRangeQueues, iova[i], 0x2000) == kIOReturnSuccess);
+        h[i] = allocAndMap(uc[i], iova[i]);
+    }
+
+    auto trySubmit = [&](unsigned client, uint32_t *fenceOut) -> IOReturn {
+        NativeAdrenoAbiSubmit req{};
+        req.buffer_count = 1;
+        req.buffers[0] = {h[client], iova[client], 64};
+        NativeAdrenoAbiSubmitReply rep{};
+        const IOReturn rc = uc[client].submit(&req, &rep, nullptr);
+        if (fenceOut) *fenceOut = uint32_t(rep.fence);
+        return rc;
+    };
+
+    /* 1. A non-zero client submits up to NativeAdrenoSubmitClientMaxJobs (3) in flight; the 4th returns Busy. */
+    uint32_t f1 = 0, f2 = 0, f3 = 0, f4 = 0;
+    CHECK(trySubmit(1, &f1) == kIOReturnSuccess && f1 == 1);
+    CHECK(trySubmit(1, &f2) == kIOReturnSuccess && f2 == 2);
+    CHECK(trySubmit(1, &f3) == kIOReturnSuccess && f3 == 3);
+    CHECK(trySubmit(1, &f4) == kIOReturnBusy && f4 == 0);
+
+    /* 2. Retiring the reserved slot's oldest job lets the client submit 1 more (taking its reserved slot back),
+     *    still capped at NativeAdrenoSubmitClientMaxJobs (3) total in flight. */
+    complete(*r, f1);
+    CHECK(trySubmit(1, &f4) == kIOReturnSuccess && f4 == 4);
+    uint32_t fExtra = 0;
+    CHECK(trySubmit(1, &fExtra) == kIOReturnBusy && fExtra == 0);
+
+    /* 3. Three active apps (ranges 1, 2, 3) exhaust all 6 general shared slots (2 each + 3 reserved = 9 in flight).
+     *    A 4th idle app STILL gets its own reserved slot (depth 1) and returns Busy on its 2nd. */
+    uint32_t lastFence = f4;
+    for (unsigned c : {2u, 3u}) {
+        for (uint32_t k = 0; k < NativeAdrenoSubmitClientMaxJobs; ++k) {
+            uint32_t f = 0;
+            CHECK(trySubmit(c, &f) == kIOReturnSuccess && f == ++lastFence);
+        }
+        CHECK(trySubmit(c, &fExtra) == kIOReturnBusy);
+    }
+    uint32_t fApp4 = 0;
+    CHECK(trySubmit(4, &fApp4) == kIOReturnSuccess && fApp4 == ++lastFence);
+    CHECK(trySubmit(4, &fExtra) == kIOReturnBusy);
+
+    /* 4. WindowServer (range 0) STILL has 1 + NativeAdrenoSubmitRenderServerSharedJobs (7) exclusive slots
+     *    even while every general shared slot is occupied by apps, and hits Busy on its 8th. */
+    for (uint32_t k = 0; k < 1u + NativeAdrenoSubmitRenderServerSharedJobs; ++k) {
+        uint32_t f = 0;
+        CHECK(trySubmit(0, &f) == kIOReturnSuccess && f == ++lastFence);
+    }
+    CHECK(trySubmit(0, &fExtra) == kIOReturnBusy);
+    CHECK(r->submit.outstanding() == 17u);
+
+    /* 5. Hang in range 1's oldest surviving job (f2): culprit skipped, range 1's follow-up jobs (f3, f4)
+     *    cancelled as CP_NOP markers, and all innocent multi-job clients (ranges 2, 3, 4) + WindowServer (0)
+     *    replay cleanly within NativeAdrenoSubmitReplayStoreWords. */
+    NativeAdrenoRangeMask ranges = 0;
+    uint32_t oldest = UINT32_MAX;
+    CHECK(r->submit.halt(&ranges, &oldest) == kIOReturnSuccess && oldest == 1u);
+    CHECK(r->submit.cancelContext(uc[1].context()));
+    NativeAdrenoSubmitPlan plan{};
+    CHECK(r->submit.plan(true, &plan) == kIOReturnSuccess);
+    CHECK(plan.mode == NativeAdrenoSubmitPlanReplay && plan.fallback == NativeAdrenoSubmitFallbackNone);
+    CHECK(plan.culprit_range == 1u && plan.culprit_fence == f2);
+    CHECK(plan.replay_count[0] == 1u + NativeAdrenoSubmitRenderServerSharedJobs);
+    CHECK(plan.replay_count[1] == 0u && plan.replay_count[2] == 3u && plan.replay_count[3] == 3u && plan.replay_count[4] == 1u);
+    CHECK(plan.replay_jobs == 14u);
+    restartAndReplay(*r, plan, 14u);
+
+    /* Drain replayed work and verify WindowServer can use all 1 + NativeAdrenoSubmitSharedJobs (13) when idle. */
+    complete(*r, lastFence);
+    CHECK(r->ring.wait(lastFence, &r->ringClock, 1000, nullptr) == NativeAdrenoRingFenceComplete);
+    CHECK(r->submit.retireCompleted() == kIOReturnSuccess && r->submit.outstanding() == 0);
+    for (uint32_t k = 0; k < 1u + NativeAdrenoSubmitSharedJobs; ++k) {
+        uint32_t f = 0;
+        CHECK(trySubmit(0, &f) == kIOReturnSuccess && f == ++lastFence);
+    }
+    CHECK(trySubmit(0, &fExtra) == kIOReturnBusy);
+    complete(*r, lastFence);
+    CHECK(r->ring.wait(lastFence, &r->ringClock, 1000, nullptr) == NativeAdrenoRingFenceComplete);
+    CHECK(r->submit.retireCompleted() == kIOReturnSuccess && r->submit.outstanding() == 0);
+    CHECK(!r->ring.outstanding());
+
+    for (unsigned i = 0; i < 5; ++i)
+        CHECK(uc[i].releaseAll(&r->ringClock, 1000) == kIOReturnSuccess);
+    CHECK(r->submit.detach() == kIOReturnSuccess);
+    CHECK(r->ring.detach() == kIOReturnSuccess);
+    CHECK(r->vm.detach() == kIOReturnSuccess);
+    CHECK(r->tables.retireAfterQuiescence() == kIOReturnSuccess);
+    CHECK(r->tables.release() == kIOReturnSuccess);
+    std::puts("PASS: non-WindowServer clients pipeline up to 3 jobs while WindowServer keeps 7 exclusive slots and replay stays intact");
+}
+
 } // namespace
 
 int main()
@@ -824,6 +928,7 @@ int main()
     testRepeatedHangsRecoverAndOnlyStepFailureLoses();
     testOrphanReclaimMountAndContextScopedClose();
     testSlumberCxMiscMaskAndRestore();
+    testClientSlotAdmissionAndReplay();
     a830HostShutdown();
     return 0;
 }

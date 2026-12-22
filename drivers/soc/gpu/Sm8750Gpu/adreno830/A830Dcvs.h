@@ -71,6 +71,7 @@ struct A830DcvsConfig {
     uint32_t hostFloorKbps=0;           /* host DDR floor after S5 (pagani-gpu-ddr-floor) */
     uint32_t hostBootKbps=0;            /* host DDR boot vote (pagani-gpu-ddr) */
     uint8_t underrunFloorLevel=6;       /* host DDR level held while underruns grow below it (5.3.6) */
+    uint8_t activeBusFloor=0;           /* minimum GMU DDR bus level while active (!idle_ && !parked_); 0 = OPP table bus */
     /* policy (4.16) */
     uint32_t windowMs=16;               /* timer window when no TE arrives */
     uint32_t teTimeoutMs=50;            /* TEs older than this: back to the timer */
@@ -245,7 +246,7 @@ private:
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,inputEvents_=0,inputSeen_=0,parked_=0;
-    bool touchPrimed_=false;
+    bool touchPrimed_=false,parkApplied_=false;
 #ifdef ADRENO830_MACOS
     uint8_t externalCeiling_=0;         /* UniXNU-piano: the level of adreno830_dcvs_set_ceiling's kHz, 0 = none */
 #endif
