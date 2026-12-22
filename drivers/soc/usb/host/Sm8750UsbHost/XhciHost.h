@@ -111,7 +111,8 @@ struct SwitchResult {
   uint32_t gsnpsid = 0, gversion = 0;
   CoreWords found, now;
   bool wasRunning = false, devHalted = false, csftrst = false, gctlReset = false, overrideCleared = false, utmiSelected = false,
-       hostMode = false, clockGatingOff = false;   // clockGatingOff: GCTL.DSBLCLKGTNG set by the switch (it was found clear)
+       pipeSelected = false, pipeFallback = false, hostMode = false,
+       clockGatingOff = false;   // clockGatingOff: GCTL.DSBLCLKGTNG set by the switch (it was found clear)
   uint32_t haltUs = 0, csftrstUs = 0, curmodUs = 0;
   unsigned stores = 0, glueStores = 0;
 };
@@ -125,17 +126,242 @@ template <class Hal> bool glueStore(Hal &h, uint32_t off, uint32_t v, unsigned &
   ++glueStores;
   return true;
 }
+// A QSCRATCH read-modify-write behind its gate: checks glueClocked() BEFORE reading or writing (K:7dffd78b342d).
+template <class Hal> bool glueRmw(Hal &h, uint32_t off, uint32_t clearMask, uint32_t setMask, unsigned &stores, unsigned &glueStores)
+{
+  if (!h.glueClocked()) return false;
+  const uint32_t v = (h.rd(sm8750hw::kQscratch + off) & ~clearMask) | setMask;
+  h.wr(sm8750hw::kQscratch + off, v);
+  ++stores;
+  ++glueStores;
+  return true;
+}
 // The UTMI clock as the PIPE clock (dwc3-qcom's sequence: the PIPE clock off, both selects, the PIPE clock on, 100 us each).
 template <class Hal> bool selectUtmiAsPipe(Hal &h, unsigned &stores, unsigned &glueStores)
 {
   using namespace sm8750hw;
-  const uint64_t cfg = kQscratch + kQsGeneralCfg;
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  if (!glueRmw(h, kQsGeneralCfg, 0u, kQsPipeUtmiClkDis, stores, glueStores)) return false;
   h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) | kQsPipeUtmiClkSel | kQsPipe3PhystatusSw, stores, glueStores)) return false;
+  if (!glueRmw(h, kQsGeneralCfg, 0u, kQsPipeUtmiClkSel | kQsPipe3PhystatusSw, stores, glueStores)) return false;
   h.delayUs(100);
-  if (!glueStore(h, kQsGeneralCfg, h.rd(cfg) & ~kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  if (!glueRmw(h, kQsGeneralCfg, kQsPipeUtmiClkDis, 0u, stores, glueStores)) return false;
   return true;
+}
+// Real QMP USB3 PIPE clock (dwc3-qcom's glitch-free reverse of selectUtmiAsPipe): PIPE clock off, clear UTMI-as-PIPE and SW
+// PHYSTATUS, PIPE clock on, 100 us each. Used when sm8750-usbhost-utmi=0 and the QMP USB3 PCS reports PHY ready.
+template <class Hal> bool selectQmpPipe(Hal &h, unsigned &stores, unsigned &glueStores)
+{
+  using namespace sm8750hw;
+  if (!glueRmw(h, kQsGeneralCfg, 0u, kQsPipeUtmiClkDis, stores, glueStores)) return false;
+  h.delayUs(100);
+  if (!glueRmw(h, kQsGeneralCfg, kQsPipeUtmiClkSel | kQsPipe3PhystatusSw, 0u, stores, glueStores)) return false;
+  h.delayUs(100);
+  if (!glueRmw(h, kQsGeneralCfg, kQsPipeUtmiClkDis, 0u, stores, glueStores)) return false;
+  h.delayUs(100);
+  return true;
+}
+
+// QMP USB3/DP combo PHY Type-C orientation switch with live UEFI calibration snapshot-and-restore.
+// Because asserting DP_COM USB3 reset clears QMP USB3 SerDes/TX/RX/PCS registers to 0, Sm8750UsbHost snapshots the
+// live UEFI-calibrated SM8750 v8 registers once at boot (while PHY READY) and restores them whenever switching
+// DP_COM_TYPEC_CTRL between normal (0x02) and reverse (0x03). Zero hardcoded tuning tables.
+struct QmpUsb3Snapshot {
+  static constexpr uint16_t kSerdesOffs[48] = {
+      0x000, 0x004, 0x010, 0x014, 0x018, 0x01c, 0x020, 0x024, 0x028, 0x02c, 0x030, 0x034, 0x038, 0x03c, 0x048, 0x04c,
+      0x050, 0x054, 0x058, 0x05c, 0x060, 0x064, 0x070, 0x074, 0x078, 0x080, 0x084, 0x088, 0x08c, 0x090, 0x094, 0x098,
+      0x0a8, 0x0ac, 0x0bc, 0x0c0, 0x0cc, 0x0d0, 0x0e8, 0x110, 0x124, 0x140, 0x170, 0x174, 0x1a4, 0x1a8, 0x1ac, 0x1b4,
+  };
+  static constexpr uint16_t kTxOffs[10] = {
+      0x034, 0x038, 0x03c, 0x040, 0x084, 0x08c, 0x090, 0x094, 0x0a4, 0x0e4,
+  };
+  static constexpr uint16_t kRxOffs[40] = {
+      0x008, 0x014, 0x030, 0x034, 0x03c, 0x040, 0x044, 0x04c, 0x050, 0x054, 0x058, 0x060, 0x0d4, 0x0d8, 0x0dc, 0x0ec,
+      0x0f0, 0x0f4, 0x0f8, 0x0fc, 0x110, 0x118, 0x11c, 0x124, 0x15c, 0x160, 0x164, 0x168, 0x16c, 0x170, 0x174, 0x178,
+      0x17c, 0x180, 0x1a0, 0x1a4, 0x1a8, 0x1b0, 0x1e4, 0x1f8,
+  };
+  static constexpr uint16_t kPcsOffs[14] = {
+      0x0c4, 0x0c8, 0x0cc, 0x0d8, 0x0dc, 0x188, 0x190, 0x194, 0x1b0, 0x1c0, 0x1c4, 0x1d0, 0x1dc, 0x1ec,
+  };
+  static constexpr uint16_t kPcsUsbOffs[4] = {
+      0x018, 0x03c, 0x040, 0x044,
+  };
+
+  bool valid = false;
+  unsigned nonZero = 0;
+  uint8_t serdes[48] = {};
+  uint8_t txa[10] = {}, txb[10] = {};
+  uint8_t rxa[40] = {}, rxb[40] = {};
+  uint8_t pcs[14] = {};
+  uint8_t pcsUsb[4] = {};
+
+  template <class Load> void capture(Load load)
+  {
+    nonZero = 0;
+    auto cap = [&](uint32_t base, const uint16_t *offs, uint8_t *dst, unsigned n) {
+      for (unsigned i = 0; i < n; ++i) {
+        const uint8_t v = uint8_t(load(kQmp + base + offs[i]) & 0xffu);
+        dst[i] = v;
+        if (v) ++nonZero;
+      }
+    };
+    cap(kQmpUsb3Serdes, kSerdesOffs, serdes, 48);
+    cap(kQmpTxA, kTxOffs, txa, 10);
+    cap(kQmpTxB, kTxOffs, txb, 10);
+    cap(kQmpRxA, kRxOffs, rxa, 40);
+    cap(kQmpRxB, kRxOffs, rxb, 40);
+    cap(kPcs, kPcsOffs, pcs, 14);
+    cap(kQmpPcsUsb, kPcsUsbOffs, pcsUsb, 4);
+    valid = nonZero > 0;
+  }
+
+  template <class Hal> void restore(Hal &h, unsigned &stores) const
+  {
+    auto put = [&](uint32_t base, const uint16_t *offs, const uint8_t *src, unsigned n) {
+      for (unsigned i = 0; i < n; ++i) {
+        h.wr(kQmp + base + offs[i], src[i]);
+        ++stores;
+      }
+    };
+    put(kQmpUsb3Serdes, kSerdesOffs, serdes, 48);
+    put(kQmpTxA, kTxOffs, txa, 10);
+    put(kQmpTxB, kTxOffs, txb, 10);
+    put(kQmpRxA, kRxOffs, rxa, 40);
+    put(kQmpRxB, kRxOffs, rxb, 40);
+    put(kPcs, kPcsOffs, pcs, 14);
+    put(kQmpPcsUsb, kPcsUsbOffs, pcsUsb, 4);
+  }
+};
+
+struct QmpOrientResult {
+  bool ok = false;
+  bool switched = false;
+  bool skippedDp = false;
+  bool usedBcr = false;
+  bool restoredSnap = false;
+  uint32_t beforeTypec = 0, afterTypec = 0;
+  uint32_t beforeMode = 0, afterMode = 0;
+  uint32_t pcsStatus1 = 0;
+  uint32_t serdesBefore = 0, serdesAfter = 0;
+  uint32_t waitUs = 0;
+  unsigned stores = 0;
+  const char *why = "";
+};
+
+template <class Hal>
+QmpOrientResult qmpSwitchOrientation(Hal &h, bool reverse, const QmpUsb3Snapshot *snap = nullptr, bool allowBcrRetry = true)
+{
+  using namespace sm8750hw;
+  QmpOrientResult r;
+  auto qrd = [&](uint32_t off) { return h.rd(kQmp + off); };
+  auto qwr = [&](uint32_t off, uint32_t v) {
+    h.wr(kQmp + off, v);
+    ++r.stores;
+  };
+  constexpr uint32_t kTypecMask = kTypecPortSelectMux | kTypecPortSelectVal;
+  constexpr uint32_t kOvrdAll = 0x0fu;    // DP reset+mux (1:0) | USB3 reset+mux (3:2)
+  constexpr uint32_t kOvrdUsb3 = 0x0cu;   // USB3 reset+mux (3:2)
+
+  r.beforeMode = qrd(kDpComPhyMode) & 0xffu;
+  r.beforeTypec = qrd(kDpComTypec) & 0xffu;
+  r.pcsStatus1 = qrd(kPcs + kPcsStatus1) & 0xffu;
+  r.serdesBefore = qrd(kQmpUsb3Serdes) & 0xffu;
+  if (r.beforeMode & kPhyModeDp) {
+    r.skippedDp = true;
+    r.afterMode = r.beforeMode;
+    r.afterTypec = r.beforeTypec;
+    r.serdesAfter = r.serdesBefore;
+    r.why = "DP mode active";
+    return r;
+  }
+  const uint32_t wantTypec = kTypecPortSelectMux | (reverse ? kTypecPortSelectVal : 0u);
+  if ((r.beforeTypec & kTypecMask) == wantTypec && (r.beforeMode & kPhyModeUsb3) && !(r.pcsStatus1 & kPcsPhyStatus)) {
+    r.ok = true;
+    r.afterMode = r.beforeMode;
+    r.afterTypec = r.beforeTypec;
+    r.serdesAfter = r.serdesBefore;
+    r.why = "already matching";
+    return r;
+  }
+
+  // Park DWC3 on UTMI-as-PIPE while QMP PCS is stopped/re-oriented so the core never stalls on a stopped PIPE clock.
+  if (!h.glueClocked()) {
+    r.afterMode = r.beforeMode;
+    r.afterTypec = r.beforeTypec;
+    r.serdesAfter = r.serdesBefore;
+    r.why = "glue not clocked for UTMI park";
+    return r;
+  }
+  if (!utmiAsPipeBits(h.rd(kQscratch + kQsGeneralCfg))) {
+    unsigned gStores = 0;
+    if (!selectUtmiAsPipe(h, r.stores, gStores)) {
+      r.afterMode = r.beforeMode;
+      r.afterTypec = r.beforeTypec;
+      r.serdesAfter = r.serdesBefore;
+      r.why = "glue not clocked for UTMI park";
+      return r;
+    }
+  }
+
+  auto attempt = [&](bool pulseBcr, uint32_t timeoutUs) -> bool {
+    // 1. Power off QMP USB3 PCS cleanly (Linux phy-qcom-qmp-combo.c qmp_combo_usb_power_off: SW_RESET, stop, PWRDN).
+    qwr(kPcs + kPcsSwReset, (qrd(kPcs + kPcsSwReset) & 0xffu) | 1u);
+    qwr(kPcs + kPcsStart, (qrd(kPcs + kPcsStart) & 0xffu) & ~3u);
+    qwr(kPcs + kPcsPowerDown, (qrd(kPcs + kPcsPowerDown) & 0xffu) & ~1u);
+    h.delayUs(20);
+
+    // Optional GCC BCR reset pulse (Linux phy-qcom-qmp-combo.c qmp_combo_com_exit + qmp_combo_com_init).
+    if (pulseBcr) {
+      h.wr(kGcc + kGccUsb3PhyPrimBcr, 1u);
+      h.wr(kGcc + kGccUsb3DpPhyPrimBcr, 1u);
+      r.stores += 2;
+      h.delayUs(20);
+      h.wr(kGcc + kGccUsb3PhyPrimBcr, 0u);
+      h.wr(kGcc + kGccUsb3DpPhyPrimBcr, 0u);
+      r.stores += 2;
+      h.delayUs(20);
+      r.usedBcr = true;
+    }
+
+    // 2. Re-program DP_COM Type-C orientation in USB3-only mode and release USB3 PCS reset override.
+    qwr(kDpComPowerDown, (qrd(kDpComPowerDown) & 0xffu) | 1u);
+    qwr(kDpComSwReset, (qrd(kDpComSwReset) & 0xffu) | 1u);
+    qwr(kDpComResetOvrd, (qrd(kDpComResetOvrd) & 0xffu) | kOvrdAll);
+    qwr(kDpComTypec, wantTypec);
+    qwr(kDpComPhyMode, kPhyModeUsb3);
+    qwr(kDpComResetOvrd, (qrd(kDpComResetOvrd) & 0xffu) & ~kOvrdUsb3);
+    qwr(kDpComSwi, (qrd(kDpComSwi) & 0xffu) & ~3u);
+    qwr(kDpComSwReset, (qrd(kDpComSwReset) & 0xffu) & ~1u);
+    h.delayUs(20);
+
+    // 3. Power QMP USB3 PCS on, restore UEFI-calibrated SerDes/TX/RX/PCS registers, and start PHY.
+    qwr(kPcs + kPcsPowerDown, (qrd(kPcs + kPcsPowerDown) & 0xffu) | 1u);
+    h.delayUs(20);
+    if (snap && snap->valid) {
+      snap->restore(h, r.stores);
+      r.restoredSnap = true;
+    }
+    qwr(kPcs + kPcsSwReset, (qrd(kPcs + kPcsSwReset) & 0xffu) & ~1u);
+    qwr(kPcs + kPcsStart, (qrd(kPcs + kPcsStart) & 0xffu) | 3u);
+    for (uint32_t us = 0; us <= timeoutUs; us += 50) {
+      r.pcsStatus1 = qrd(kPcs + kPcsStatus1) & 0xffu;
+      r.waitUs = us;
+      if (!(r.pcsStatus1 & kPcsPhyStatus)) return true;
+      h.delayUs(50);
+    }
+    return false;
+  };
+
+  bool locked = attempt(false, 5000);
+  if (!locked && allowBcrRetry && snap && snap->valid) {
+    locked = attempt(true, 10000);
+  }
+  r.afterMode = qrd(kDpComPhyMode) & 0xffu;
+  r.afterTypec = qrd(kDpComTypec) & 0xffu;
+  r.serdesAfter = qrd(kQmpUsb3Serdes) & 0xffu;
+  r.switched = true;
+  r.ok = locked && ((r.afterTypec & kTypecMask) == wantTypec) && ((r.afterMode & kPhyModeUsb3) != 0);
+  r.why = r.ok ? "ok" : (r.pcsStatus1 & kPcsPhyStatus) ? "pcs status1 timeout" : "dp_com readback mismatch";
+  return r;
 }
 
 // Device (the firmware's, or Sm8750Dwc3's before a timed hand-off) -> host. Order: the device controller stopped and its event
@@ -189,17 +415,35 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     }
     r.overrideCleared = true;
   }
-  if (policy.utmiAsPipe && !utmiAsPipeBits(r.found.qsGeneral)) {
-    if (!selectUtmiAsPipe(h, r.stores, r.glueStores)) {
+  if (policy.utmiAsPipe) {
+    if (!utmiAsPipeBits(r.found.qsGeneral) || (r.found.qsGeneral & kQsPipeUtmiClkDis)) {
+      if (!selectUtmiAsPipe(h, r.stores, r.glueStores)) {
+        r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
+        r.now = readCoreWords(h);
+        return r;
+      }
+      r.utmiSelected = true;
+    }
+  } else if ((r.found.qsGeneral & (kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | kQsPipeUtmiClkDis)) != 0) {
+    if (!selectQmpPipe(h, r.stores, r.glueStores)) {
       r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
       r.now = readCoreWords(h);
       return r;
     }
-    r.utmiSelected = true;
+    r.pipeSelected = true;
   }
   if (mode != kPrtcapHost) {
     wr(kDctl, (rd(kDctl) & ~(kDctlRunStop | kDctlUlstChngReqMask)) | kDctlCsftrst);
     r.csftrst = waitBits(h, kDwc3 + kDctl, kDctlCsftrst, 0, 250000, 1000, &r.csftrstUs);
+    if (!r.csftrst && !policy.utmiAsPipe && (r.pipeSelected || !utmiAsPipeBits(r.found.qsGeneral))) {
+      // QMP PIPE clock did not tick for CSFTRST: fall back glitch-free to UTMI-as-PIPE so USB 2.0 stays alive.
+      if (selectUtmiAsPipe(h, r.stores, r.glueStores)) {
+        r.pipeSelected = false;
+        r.pipeFallback = true;
+        r.utmiSelected = true;
+        r.csftrst = waitBits(h, kDwc3 + kDctl, kDctlCsftrst, 0, 250000, 1000, &r.csftrstUs);
+      }
+    }
     if (!r.csftrst) {
       r.why = "DCTL.CSFTRST did not clear within 250 ms (no PIPE clock?)";
       r.now = readCoreWords(h);
@@ -214,12 +458,16 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     r.gctlReset = true;
   }
   wr(kGusb2PhyCfg, rd(kGusb2PhyCfg) & ~(kGusb2PhySusphy | kGusb2PhyEnblslpm));
-  wr(kGusb3PipeCtl, rd(kGusb3PipeCtl) & ~kGusb3PipeSusphy);
+  uint32_t gusb3 = rd(kGusb3PipeCtl) & ~kGusb3PipeSusphy;
+  if (!policy.utmiAsPipe && !r.pipeFallback) gusb3 |= kGusb3PipeUxExitPx | kGusb3PipeDisRxDetInP3;
+  wr(kGusb3PipeCtl, gusb3);
   const uint32_t gating = needsClockGatingOff(r.gsnpsid, r.gversion) ? kGctlDsblClkGtng : 0;
   r.clockGatingOff = gating && !(rd(kGctl) & kGctlDsblClkGtng);
   wr(kGctl, (rd(kGctl) & ~kGctlPrtcapMask) | kPrtcapHost << kGctlPrtcapShift | gating);
   if (policy.autoRetry) wr(kGuctl, rd(kGuctl) | kGuctlHstInAutoRetry);
-  wr(kGuctl1, rd(kGuctl1) | kGuctl1ResumeOpmodeHsHost);
+  uint32_t guctl1 = rd(kGuctl1) | kGuctl1ResumeOpmodeHsHost;
+  if (!policy.utmiAsPipe && !r.pipeFallback) guctl1 |= kGuctl1ParkmodeDisableSs;
+  wr(kGuctl1, guctl1);
   r.hostMode = waitBits(h, kDwc3 + kGsts, kGstsCurmodMask, 1, 10000, 100, &r.curmodUs);
   r.now = readCoreWords(h);
   if (prtcap(r.now.gctl) != kPrtcapHost) {
@@ -256,6 +504,13 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
   if (!h.glueClocked()) {
     b.why = "the core is not powered/clocked: nothing written";
     return b;
+  }
+  if (sw.pipeSelected && utmiAsPipeBits(sw.found.qsGeneral)) {
+    if (!selectUtmiAsPipe(h, b.stores, b.glueStores) || !utmiAsPipeBits(h.rd(kQscratch + kQsGeneralCfg))) {
+      b.why = "the UTMI-as-PIPE clock configuration was not restored";
+      b.now = readCoreWords(h);
+      return b;
+    }
   }
   if (policy.coreSoftReset == 1 || (policy.coreSoftReset == 2 && needsGctlSoftReset(sw.gsnpsid, sw.gversion))) {
     wr(kGctl, rd(kGctl) | kGctlCoreSoftReset);

@@ -37,7 +37,16 @@ struct Model {
   int csftrstReads = 0, haltReads = 0;
   bool deviceCanHalt = true;
   bool pipeClock = true;   // false: DCTL.CSFTRST never clears (no PIPE clock)
+  bool utmiRescuesPipe = false;   // when pipeClock starts false, selecting UTMI-as-PIPE unblocks CSFTRST
   uint32_t qsGeneral = 0, qsHs = kQsUtmiOtgVbusValid | kQsSwSessvldSel | 0x10, qsSs = kQsLane0PwrPresent;
+  // QMP USB3/DP combo PHY
+  uint32_t qmpPhyMode = kPhyModeUsb3, qmpSwReset = 0, qmpPowerDown = 1, qmpSwi = 0, qmpTypec = kTypecPortSelectMux,
+           qmpResetOvrd = 0;
+  uint32_t qmpPcsSwReset = 0, qmpPcsPowerDown = 1, qmpPcsStart = 3, qmpPcsStatus1 = 0x86u;
+  std::map<uint32_t, uint32_t> qmpRegs{{kQmpUsb3Serdes, 0xc0u}};
+  bool qmpCanLock = true, qmpNeedsSnap = false, qmpNeedsBcr = false, qmpBcrSeen = false;
+  uint32_t qmpBcrAsserted = 0, qmpBcrDeasserted = 0;
+  unsigned qmpBcrStores = 0;
   // xHCI
   uint32_t cap[8] = {0x01100020, 0x02000140, 0x0, 0x0, 0x0220fe6d, 0x480, 0x440, 0x0};   // 64 slots, 1 intr, 2 ports, PPC 1
   uint32_t usbcmd = 0, usbsts = kUsbStsHalted | kUsbStsCnr, pagesize = 1, config = 0, dnctrl = 0;
@@ -195,6 +204,21 @@ struct Model {
   uint32_t rd(uint64_t pa)
   {
     if (pa >= kGcc && pa < kGcc + 0x100000) return gccWord(uint32_t(pa - kGcc));
+    if (pa >= kQmp && pa < kQmp + kQmpBytes) {
+      const uint32_t off = uint32_t(pa - kQmp);
+      if (off == kDpComPhyMode) return qmpPhyMode;
+      if (off == kDpComSwReset) return qmpSwReset;
+      if (off == kDpComPowerDown) return qmpPowerDown;
+      if (off == kDpComSwi) return qmpSwi;
+      if (off == kDpComTypec) return qmpTypec;
+      if (off == kDpComResetOvrd) return qmpResetOvrd;
+      if (off == kPcs + kPcsSwReset) return qmpPcsSwReset;
+      if (off == kPcs + kPcsStatus1) return qmpPcsStatus1;
+      if (off == kPcs + kPcsPowerDown) return qmpPcsPowerDown;
+      if (off == kPcs + kPcsStart) return qmpPcsStart;
+      auto it = qmpRegs.find(off);
+      return it != qmpRegs.end() ? it->second : 0u;
+    }
     if (!coreOn()) violation("a core load with the core unclocked");
     if (pa == kDwc3 + kGsnpsid) return gsnpsid;
     if (pa == kDwc3 + kGversion) return gversion;
@@ -258,12 +282,57 @@ struct Model {
       violation("a store with the core unclocked");
       return;
     }
+    if (pa == kGcc + kGccUsb3PhyPrimBcr || pa == kGcc + kGccUsb3DpPhyPrimBcr) {
+      ++qmpBcrStores;
+      const uint32_t bit = pa == kGcc + kGccUsb3PhyPrimBcr ? 1u : 2u;
+      if (v == 1u) qmpBcrAsserted |= bit;
+      else if (v == 0u && (qmpBcrAsserted & bit)) qmpBcrDeasserted |= bit;
+      if (qmpBcrDeasserted == 3u) qmpBcrSeen = true;
+      return;
+    }
+    if (pa >= kQmp && pa < kQmp + kQmpBytes) {
+      const uint32_t off = uint32_t(pa - kQmp);
+      if (off == kDpComPhyMode) { qmpPhyMode = v; return; }
+      if (off == kDpComSwReset) {
+        qmpSwReset = v;
+        if ((v & 1u) && qmpNeedsSnap) qmpRegs.clear();
+        return;
+      }
+      if (off == kDpComPowerDown) { qmpPowerDown = v; return; }
+      if (off == kDpComSwi) { qmpSwi = v; return; }
+      if (off == kDpComTypec) { qmpTypec = v; return; }
+      if (off == kDpComResetOvrd) { qmpResetOvrd = v; return; }
+      if (off == kPcs + kPcsSwReset) {
+        qmpPcsSwReset = v;
+        if (v & 1u) qmpPcsStatus1 |= kPcsPhyStatus;
+        return;
+      }
+      if (off == kPcs + kPcsPowerDown) { qmpPcsPowerDown = v; return; }
+      if (off == kPcs + kPcsStart) {
+        qmpPcsStart = v;
+        const bool snapOk = !qmpNeedsSnap || (qmpRegs[kQmpUsb3Serdes] == 0xc0u && qmpRegs[kQmpTxA + 0x084u] == 0xf5u &&
+                                              qmpRegs[kQmpRxA + 0x15cu] == 0x3fu && qmpRegs[kPcs + 0x0c4u] == 0xc4u);
+        const bool bcrOk = !qmpNeedsBcr || qmpBcrSeen;
+        if ((v & 3u) == 3u && (qmpPcsPowerDown & 1u) && !(qmpPcsSwReset & 1u) && !(qmpSwReset & 1u) && qmpCanLock && snapOk && bcrOk)
+          qmpPcsStatus1 &= ~kPcsPhyStatus;
+        else
+          qmpPcsStatus1 |= kPcsPhyStatus;
+        return;
+      }
+      qmpRegs[off] = v;
+      return;
+    }
     if (pa >= kQscratch && pa < kQscratch + 0x100) {
       ++glueStores;
       if (!glueOn()) violation("a QSCRATCH store with the glue clocks off (K:7dffd78b342d)");
-      if (pa == kQscratch + kQsGeneralCfg) qsGeneral = v;
-      else if (pa == kQscratch + kQsHsPhyCtrl) qsHs = v;
-      else if (pa == kQscratch + kQsSsPhyCtrl) qsSs = v;
+      if (pa == kQscratch + kQsGeneralCfg) {
+        qsGeneral = v;
+        if (utmiRescuesPipe && utmiAsPipeBits(v) && !(v & kQsPipeUtmiClkDis)) pipeClock = true;
+      } else if (pa == kQscratch + kQsHsPhyCtrl) {
+        qsHs = v;
+      } else if (pa == kQscratch + kQsSsPhyCtrl) {
+        qsSs = v;
+      }
       return;
     }
     if (pa == kDwc3 + kGctl) {
@@ -753,6 +822,127 @@ void testAppleDmaReadback()
   CHECK(appleDmaReadback(h, r.x).failure(window) == nullptr && clean(m));
 }
 
+void testQmpUsb3Pipe()
+{
+  // 1. QMP USB3 PIPE mode (utmiAsPipe=false) clears UTMI-as-PIPE glitch-free, sets SM8750 GUSB3PIPECTL/GUCTL1 quirks,
+  //    and backToDevice() restores UTMI-as-PIPE glitch-free for Sm8750Dwc3.
+  {
+    Model m;
+    m.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | 0x4u;   // 0x0d as Sm8750Dwc3 leaves it
+    TestHal h{m};
+    HostPolicy p;
+    p.utmiAsPipe = false;
+    const SwitchResult sw = hostSwitch(h, p);
+    CHECK(sw.ok && sw.pipeSelected && !sw.pipeFallback && !sw.utmiSelected && clean(m));
+    CHECK(!utmiAsPipeBits(m.qsGeneral) && (m.qsGeneral & kQsPipeUtmiClkDis) == 0 && (m.qsGeneral & 0x4u) == 0x4u);
+    CHECK((m.gusb3 & kGusb3PipeSusphy) == 0);
+    CHECK((m.gusb3 & (kGusb3PipeUxExitPx | kGusb3PipeDisRxDetInP3)) == (kGusb3PipeUxExitPx | kGusb3PipeDisRxDetInP3));
+    CHECK((m.guctl1 & kGuctl1ParkmodeDisableSs) != 0);
+    const BackResult b = backToDevice(h, sw, p);
+    CHECK(b.ok && clean(m));
+    CHECK(utmiAsPipeBits(m.qsGeneral) && (m.qsGeneral & kQsPipeUtmiClkDis) == 0 && (m.qsGeneral & 0x4u) == 0x4u);
+    CHECK((m.gusb3 & kGusb3PipeDisRxDetInP3) == 0);
+    CHECK((m.guctl1 & kGuctl1ParkmodeDisableSs) == 0);
+  }
+  // 2. If QMP PIPE clock does not tick for CSFTRST, hostSwitch falls back cleanly to UTMI-as-PIPE so USB 2.0 stays alive.
+  {
+    Model m;
+    m.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | 0x4u;
+    m.pipeClock = false;
+    m.utmiRescuesPipe = true;
+    TestHal h{m};
+    HostPolicy p;
+    p.utmiAsPipe = false;
+    const SwitchResult sw = hostSwitch(h, p);
+    CHECK(sw.ok && !sw.pipeSelected && sw.pipeFallback && sw.utmiSelected && clean(m));
+    CHECK(utmiAsPipeBits(m.qsGeneral) && (m.qsGeneral & kQsPipeUtmiClkDis) == 0);
+    CHECK((m.gusb3 & kGusb3PipeDisRxDetInP3) == 0);
+    CHECK((m.guctl1 & kGuctl1ParkmodeDisableSs) == 0);
+  }
+}
+
+void testQmpOrientation()
+{
+  // 1. Already normal + PHY ready -> zero stores.
+  {
+    Model m;
+    m.qmpTypec = 0x02020202u;
+    m.qmpPhyMode = 0x01010101u;
+    m.qmpPcsStatus1 = 0x86868686u;
+    TestHal h{m};
+    const QmpOrientResult r = qmpSwitchOrientation(h, false);
+    CHECK(r.ok && !r.switched && r.stores == 0 && (r.afterTypec & 3u) == 2u && clean(m));
+  }
+  // 2. Normal -> reverse switches DP_COM_TYPEC_CTRL to 0x03 and waits for PCS_STATUS1 PHY ready.
+  {
+    Model m;
+    m.qmpTypec = 0x02020202u;
+    m.qmpPhyMode = 0x01010101u;
+    m.qmpPcsStatus1 = 0x86868686u;
+    TestHal h{m};
+    const QmpOrientResult r = qmpSwitchOrientation(h, true);
+    CHECK(r.ok && r.switched && r.stores > 0 && (r.afterTypec & 3u) == 3u && !(r.pcsStatus1 & kPcsPhyStatus));
+    CHECK(m.qmpTypec == 3u && m.qmpPhyMode == 1u && (m.qmpSwReset & 1u) == 0u && (m.qmpResetOvrd & 0x0cu) == 0u);
+    CHECK((m.qmpPcsSwReset & 1u) == 0u && (m.qmpPcsStart & 3u) == 3u && (m.qmpPcsPowerDown & 1u) == 1u);
+    CHECK(r.serdesBefore == 0xc0u && r.serdesAfter == 0xc0u && clean(m));
+  }
+  // 3. Reverse -> normal switches back cleanly.
+  {
+    Model m;
+    m.qmpTypec = 0x03030303u;
+    m.qmpPhyMode = 0x01010101u;
+    m.qmpPcsStatus1 = 0x86868686u;
+    TestHal h{m};
+    const QmpOrientResult r = qmpSwitchOrientation(h, false);
+    CHECK(r.ok && r.switched && (r.afterTypec & 3u) == 2u && !(r.pcsStatus1 & kPcsPhyStatus) && clean(m));
+  }
+  // 4. DP active -> refused with zero stores.
+  {
+    Model m;
+    m.qmpPhyMode = kPhyModeUsb3 | kPhyModeDp;
+    TestHal h{m};
+    const QmpOrientResult r = qmpSwitchOrientation(h, true);
+    CHECK(!r.ok && r.skippedDp && !r.switched && r.stores == 0 && clean(m));
+  }
+  // 5. PCS timeout without snapshot -> ok=false, zero BCR stores, DWC3 left safely parked on UTMI-as-PIPE.
+  {
+    Model m;
+    m.qmpCanLock = false;
+    TestHal h{m};
+    const QmpOrientResult r = qmpSwitchOrientation(h, true, nullptr, true);
+    CHECK(!r.ok && r.switched && (r.pcsStatus1 & kPcsPhyStatus) != 0);
+    CHECK(m.qmpBcrStores == 0 && utmiAsPipeBits(m.qsGeneral) && clean(m));
+  }
+  // 6. Unclocked core/glue -> refused before touching QSCRATCH (zero unclocked MMIO loads/stores).
+  {
+    Model m;
+    m.master = false;
+    TestHal h{m};
+    const QmpOrientResult r = qmpSwitchOrientation(h, true);
+    CHECK(!r.ok && !r.switched && r.stores == 0 && m.glueStores == 0 && clean(m));
+  }
+  // 7. Reset wipes SerDes + needs BCR retry: UEFI snapshot restore + BCR retry recovers PHY READY.
+  {
+    Model m;
+    m.qmpTypec = 0x02020202u;
+    m.qmpPhyMode = 0x01010101u;
+    m.qmpPcsStatus1 = 0x86868686u;
+    m.qmpRegs[kQmpUsb3Serdes] = 0xc0u;
+    m.qmpRegs[kQmpTxA + 0x084u] = 0xf5u;
+    m.qmpRegs[kQmpRxA + 0x15cu] = 0x3fu;
+    m.qmpRegs[kPcs + 0x0c4u] = 0xc4u;
+    m.qmpNeedsSnap = true;
+    m.qmpNeedsBcr = true;
+    TestHal h{m};
+    QmpUsb3Snapshot snap;
+    snap.capture([&](uint64_t pa) { return h.rd(pa); });
+    CHECK(snap.valid && snap.nonZero == 4 && snap.serdes[0] == 0xc0u);
+    const QmpOrientResult r = qmpSwitchOrientation(h, true, &snap, true);
+    CHECK(r.ok && r.switched && r.restoredSnap && r.usedBcr && m.qmpBcrStores == 4);
+    CHECK((r.afterTypec & 3u) == 3u && !(r.pcsStatus1 & kPcsPhyStatus) && r.serdesAfter == 0xc0u && clean(m));
+  }
+}
+
 }  // namespace
 
 int main()
@@ -773,6 +963,8 @@ int main()
   testRings();
   testNeutral();
   testAppleDmaReadback();
+  testQmpUsb3Pipe();
+  testQmpOrientation();
   if (failures) {
     std::printf("xhcihost_host: %d failure(s)\n", failures);
     return 1;
