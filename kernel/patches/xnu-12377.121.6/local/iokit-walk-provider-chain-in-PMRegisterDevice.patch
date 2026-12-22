@@ -1,0 +1,39 @@
+From: counhopig <counhopig@163.com>
+Subject: [PATCH] iokit: walk provider chain in IOPlatformExpert::PMRegisterDevice
+
+Vanilla IOPlatformExpert::PMRegisterDevice(theNub, theDevice) ignores theNub
+and attaches every caller directly to IOPMrootDomain. Without a platform
+override, AppleUSB20XHCIPort and IOUSBHostDevice both attach directly to
+IOPMrootDomain instead of forming a parent-child PM hierarchy, so
+AppleUSB20XHCIPort sees zero power children and suspends Port 1 to U3 right
+after setAddress before IOUSBHostDevice issues GET_DESCRIPTOR.
+
+Walk theNub->getProvider() until finding the nearest ancestor already in
+gIOPowerPlane (guarding against self-cycles), falling back to IOPMrootDomain
+when no provider is in gIOPowerPlane.
+
+diff --git a/iokit/Kernel/IOPlatformExpert.cpp b/iokit/Kernel/IOPlatformExpert.cpp
+--- a/iokit/Kernel/IOPlatformExpert.cpp
++++ b/iokit/Kernel/IOPlatformExpert.cpp
+@@ -554,7 +554,20 @@
+ void
+ IOPlatformExpert::PMRegisterDevice(IOService * theNub, IOService * theDevice)
+ {
+-	root->addPowerChild( theDevice );
++	IOService * parent = theNub;
++
++	while (parent != NULL) {
++		if ((parent != theDevice) && parent->inPlane(gIOPowerPlane)) {
++			break;
++		}
++		parent = parent->getProvider();
++	}
++
++	if (parent == NULL) {
++		parent = root;
++	}
++
++	parent->addPowerChild( theDevice );
+ }
+ 
+ //*********************************************************************************

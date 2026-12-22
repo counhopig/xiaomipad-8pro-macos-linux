@@ -162,3 +162,4 @@ local/codesign-pass-exec-and-the-caller-in-launch-constraint-data.patch
 local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch
 local/arm64-el0-timebase-fasttrap.patch
 local/arm64-parse-piano-reset-to-as-string.patch
+local/iokit-walk-provider-chain-in-PMRegisterDevice.patch
