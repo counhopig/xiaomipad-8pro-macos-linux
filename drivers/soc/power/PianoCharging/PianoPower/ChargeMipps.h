@@ -133,7 +133,7 @@ typedef struct {
     uint8_t challenge[16], response[16];
     const PianoMippsKeys *keys;
     /* diagnostic context captured at the first PIANO_MIPPS_E_GONE transition */
-    uint32_t gone_reason, gone_step, gone_sub, gone_vbus_uv;
+    uint32_t gone_reason, gone_step, gone_sub, gone_cmd, gone_vbus_uv;
 } PianoMipps;
 
 /* Eligibility (STACK.md MiPPS row): a live PD session (fresh UCSI status of a connected PD sink: the VDM exchange needs

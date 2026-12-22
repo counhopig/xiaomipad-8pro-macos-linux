@@ -259,6 +259,7 @@ static void record_gone(PianoMipps *m, uint32_t reason, uint32_t vbus_uv)
         m->gone_reason = reason;
         m->gone_step = m->step;
         m->gone_sub = m->sub;
+        m->gone_cmd = m->cmd;
         m->gone_vbus_uv = vbus_uv;
     }
 }
@@ -365,11 +366,14 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
             return;
         }
         switch (m->sub) {
-        case V_WRITE:
+        case V_WRITE: {
+            /* Ubuntu xiaomi_mca.c / stock xiaomi-mipps-auth settle 500 ms after cmd 4 (seed) and cmd 5 (challenge) before polling. */
+            const uint32_t settle = (m->cmd == 4 || m->cmd == 5) ? 500u : PIANO_MIPPS_POLL_MS;
             m->sub = V_SETTLE;
-            m->wait_until_ms = now_ms + PIANO_MIPPS_POLL_MS;
-            m->deadline_ms = now_ms + PIANO_MIPPS_POLL_MS + vdm_timeout_ms(m->cmd, m->flag);
+            m->wait_until_ms = now_ms + settle;
+            m->deadline_ms = now_ms + settle + vdm_timeout_ms(m->cmd, m->flag);
             return;
+        }
         case V_VBUS: {
             const uint32_t uv = (data && len >= 4) ? le32(data) : 0;
             if (uv < PIANO_MIPPS_VBUS_ONLINE_UV || (uv >= 6000000u && m->state == PIANO_MIPPS_RUNNING)) {

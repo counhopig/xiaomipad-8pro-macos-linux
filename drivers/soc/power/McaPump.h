@@ -517,6 +517,13 @@ class McaPump {
     size_t traceLen_ = 0;
     char ucsiTraceBuf_[512] = {};
     size_t ucsiTraceLen_ = 0;
+    char mippsTraceBuf_[512] = {};
+    size_t mippsTraceLen_ = 0;
+    struct MippsTraceState {
+        bool vbusValid = false, stValid = false;
+        uint32_t vbusStep = 0, vbusCmd = 0, vbusMv = 0;
+        uint32_t stStep = 0, stCmd = 0, stVal = 0;
+    } mippsTrace_{};
     struct UcsiTraceState {
         bool valid = false;
         uint32_t seq = 0, rdo = 0;
@@ -543,6 +550,68 @@ class McaPump {
 
     void trace(const char *msg) {
         appendRing(traceBuf_, sizeof(traceBuf_), traceLen_, msg);
+    }
+
+    void traceMipps(const char *msg) {
+        appendRing(mippsTraceBuf_, sizeof(mippsTraceBuf_), mippsTraceLen_, msg);
+    }
+
+    void traceMippsReply(uint64_t now, uint32_t step, uint32_t cmd, uint32_t prop,
+                         bool isWrite, bool ok, uint32_t val) {
+        char msg[80];
+        if (!ok) {
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u p=%x err",
+                     (unsigned long long)now, step, cmd, prop);
+            traceMipps(msg);
+            return;
+        }
+        if (isWrite) {
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u p=%x ack",
+                     (unsigned long long)now, step, cmd, prop);
+            traceMipps(msg);
+            return;
+        }
+        if (prop == PIANO_MIPPS_PROP_VBUS) {
+            const uint32_t mv = val / 1000u;
+            const uint32_t diff = mv > mippsTrace_.vbusMv ? mv - mippsTrace_.vbusMv : mippsTrace_.vbusMv - mv;
+            if (mippsTrace_.vbusValid && mippsTrace_.vbusStep == step && mippsTrace_.vbusCmd == cmd && diff < 100u)
+                return;
+            mippsTrace_.vbusValid = true;
+            mippsTrace_.vbusStep = step;
+            mippsTrace_.vbusCmd = cmd;
+            mippsTrace_.vbusMv = mv;
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u vbus=%u",
+                     (unsigned long long)now, step, cmd, mv);
+            traceMipps(msg);
+            return;
+        }
+        if (prop == PIANO_MIPPS_PROP_UVDM_STATE) {
+            if (mippsTrace_.stValid && mippsTrace_.stStep == step && mippsTrace_.stCmd == cmd &&
+                mippsTrace_.stVal == val)
+                return;
+            mippsTrace_.stValid = true;
+            mippsTrace_.stStep = step;
+            mippsTrace_.stCmd = cmd;
+            mippsTrace_.stVal = val;
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u st=%u",
+                     (unsigned long long)now, step, cmd, val);
+            traceMipps(msg);
+            return;
+        }
+        if (prop == PIANO_MIPPS_PROP_VERSION) {
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u ver=%x",
+                     (unsigned long long)now, step, cmd, val);
+        } else if (prop == PIANO_MIPPS_PROP_ADAPTER_ID) {
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u id=%x",
+                     (unsigned long long)now, step, cmd, val);
+        } else if (prop == PIANO_MIPPS_PROP_AUTH) {
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u auth=ok",
+                     (unsigned long long)now, step, cmd);
+        } else {
+            snprintf(msg, sizeof(msg), "ms=%llu s=%u c=%u p=%x ok",
+                     (unsigned long long)now, step, cmd, prop);
+        }
+        traceMipps(msg);
     }
 
     void traceUcsi(uint64_t now, const Sm8750ChargeContract &c, int32_t vbusMv) {
@@ -656,6 +725,9 @@ public:
         mippsStartMs_ = 0;
         mippsPollStep_ = mippsVbusPolls_ = 0;
         mippsOfferLo_ = mippsOfferHi_ = mippsOfferMa_ = 0;
+        mippsTraceBuf_[0] = 0;
+        mippsTraceLen_ = 0;
+        mippsTrace_ = {};
 #if PIANO_HAS_LOCAL_MIPPS_KEYS
         if (mippsEnabled_) {
             const unsigned count = unsigned(sizeof(piano_mipps_keys) / sizeof(piano_mipps_keys[0]));
@@ -752,6 +824,7 @@ public:
     const char *exitName() const { return piano_cp_exit_name(st_.exit_reason); }
     const char *traceText() const { return traceBuf_; }
     const char *ucsiTraceText() const { return ucsiTraceBuf_; }
+    const char *mippsTraceText() const { return mippsTraceBuf_; }
 
     void syncBuckFromControl(unsigned expectedIcl, unsigned currentFcc) {
         if (!ownsVolt()) {
@@ -949,11 +1022,12 @@ public:
                 mippsActive_ = false;
                 pdVerified_ = attachOk && mipps_.verified;
                 const uint64_t durMs = (mippsStartMs_ && now >= mippsStartMs_) ? (now - mippsStartMs_) : 0;
-                char msg[192];
+                char msg[224];
                 if (mipps_.error == PIANO_MIPPS_E_GONE) {
                     snprintf(msg, sizeof(msg),
-                             "mipps-done v=%u id=%08x cmd=%u step=%u sub=%u why=%s uv=%u polls=%u dur=%llu err=%s",
-                             mipps_.verified, mipps_.adapter_id, mipps_.last_cmd,
+                             "mipps-done v=%u id=%08x ki=%u cmd=%u gcmd=%u step=%u sub=%u why=%s uv=%u polls=%u dur=%llu err=%s",
+                             mipps_.verified, mipps_.adapter_id, mipps_.key_index,
+                             mipps_.last_cmd, mipps_.gone_cmd,
                              mipps_.gone_step, mipps_.gone_sub,
                              piano_mipps_gone_name(mipps_.gone_reason), mipps_.gone_vbus_uv,
                              mippsVbusPolls_, (unsigned long long)durMs,
@@ -965,8 +1039,8 @@ public:
                         trace("mipps-gone-backoff");
                     }
                 } else {
-                    snprintf(msg, sizeof(msg), "mipps-done v=%u id=%08x cmd=%u polls=%u dur=%llu err=%s",
-                             mipps_.verified, mipps_.adapter_id, mipps_.last_cmd,
+                    snprintf(msg, sizeof(msg), "mipps-done v=%u id=%08x ki=%u cmd=%u polls=%u dur=%llu err=%s",
+                             mipps_.verified, mipps_.adapter_id, mipps_.key_index, mipps_.last_cmd,
                              mippsVbusPolls_, (unsigned long long)durMs,
                              piano_mipps_error_name(mipps_.error));
                     trace(msg);
@@ -1020,12 +1094,16 @@ public:
         }
         if (mippsOpInFlight_) {
             mippsOpInFlight_ = false;
+            const uint32_t preStep = mipps_.step;
+            const uint32_t preCmd = mipps_.cmd;
             uint8_t tmp[16] = {};
             uint32_t len = 0;
+            uint32_t replyWord = 0;
             if (!isWrite && ok) {
                 if (data && dataLen >= 16) { memcpy(tmp, data, 16); len = 16; }
-                else { pbat_put32(tmp, val); len = 4; }
+                else { pbat_put32(tmp, val); len = 4; replyWord = val; }
             }
+            traceMippsReply(now, preStep, preCmd, prop, isWrite, ok, replyWord);
             piano_mipps_reply(&mipps_, now, ok ? 0 : -1, tmp, len);
             mippsWaitUntil_ = now;
             return;
@@ -1167,7 +1245,11 @@ public:
                     mippsOfferLo_ = mippsLo;
                     mippsOfferHi_ = mippsHi;
                     mippsOfferMa_ = mippsMa;
-                    trace("mipps-start");
+                    mippsTrace_ = {};
+                    char msg[64];
+                    snprintf(msg, sizeof(msg), "mipps-start ki=%u", mipps_.key_index);
+                    trace(msg);
+                    traceMipps(msg);
                 }
             }
         }

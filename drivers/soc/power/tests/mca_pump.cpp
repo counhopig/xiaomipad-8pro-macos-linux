@@ -1136,8 +1136,13 @@ static void mippsGoneBackoffAndBootArg() {
 
     hitMippsVbusDrop();
     assert(reportPair(s.pump, "StartDetachFails") == 1u);
+    assert(strstr(s.pump.traceText(), "mipps-start ki=0") != nullptr);
+    assert(strstr(s.pump.traceText(), "ki=0 cmd=1 gcmd=1") != nullptr);
     assert(strstr(s.pump.traceText(), "polls=1 dur=") != nullptr);
     assert(strstr(s.pump.traceText(), "why=vbus-low uv=0") != nullptr);
+    assert(strlen(s.pump.mippsTraceText()) > 0 && strlen(s.pump.mippsTraceText()) < 512);
+    assert(strstr(s.pump.mippsTraceText(), "ack") != nullptr);
+    assert(strstr(s.pump.mippsTraceText(), "vbus=0") != nullptr);
 
     // Short (<5s) VBUS drop / reconnect: 2nd MiPPS E_GONE triggers backoff.
     detachAndRestore(mi45, 1000);
@@ -1180,6 +1185,151 @@ static void mippsGoneBackoffAndBootArg() {
     assert(reportPair(off.pump, "MiPpsKeys") == 0u);
 }
 
+static void mippsSettleAndTrace() {
+    PianoMippsKeys keys{};
+    keys.count = 1;
+    // Distinct sentinel bytes to verify McaMippsTrace never leaks seed/challenge/key material.
+    for (unsigned i = 0; i < 16; ++i) keys.k[0].seed[i] = static_cast<uint8_t>(0xA0u + i);
+    for (unsigned i = 0; i < 32; ++i) keys.k[0].key[i] = static_cast<uint8_t>(0xC0u + i);
+    uint8_t chal[16] = {};
+    for (unsigned i = 0; i < 16; ++i) chal[i] = static_cast<uint8_t>(0xB0u + i);
+
+    // 1. Verify write-ACK settle delay: cmd 1/2/3/6/7 = 10 ms, cmd 4/5 = 500 ms (+ vdm_timeout_ms).
+    auto runCmdUntil = [&](PianoMipps &m, uint64_t &t, bool dropOnCmd4) {
+        static const uint32_t kVdmTimeout[] = {0, 500, 500, 1000, 1500, 2500, 500 /* flag=1 */, 1000};
+        unsigned seenCmdMask = 0;
+        for (int iter = 0; iter < 200; ++iter) {
+            PianoMippsRequest req{};
+            piano_mipps_next(&m, t, 1, 1, &req);
+            if (m.state == PIANO_MIPPS_DONE) break;
+            if (req.kind == PIANO_MIPPS_REQ_NONE) {
+                t = req.wait_until_ms;
+                continue;
+            }
+            const bool isVdmWrite = (req.kind == PIANO_MIPPS_REQ_WRITE &&
+                                     req.prop >= PIANO_MIPPS_PROP_VDM_BASE &&
+                                     req.prop < PIANO_MIPPS_PROP_VDM_BASE + 8u &&
+                                     m.sub == 0 /* V_WRITE */);
+            const uint32_t cmd = m.cmd;
+            uint8_t reply[16] = {};
+            uint32_t rlen = 4;
+            if (req.kind == PIANO_MIPPS_REQ_READ) {
+                if (req.prop == PIANO_MIPPS_PROP_VERSION) {
+                    const uint32_t v = 1u;
+                    memcpy(reply, &v, 4);
+                } else if (req.prop == PIANO_MIPPS_PROP_VBUS) {
+                    const uint32_t uv = (dropOnCmd4 && cmd == 4u) ? 3100000u : 5000000u;
+                    memcpy(reply, &uv, 4);
+                } else if (req.prop == PIANO_MIPPS_PROP_UVDM_STATE) {
+                    memcpy(reply, &cmd, 4);
+                } else if (req.prop == PIANO_MIPPS_PROP_ADAPTER_ID) {
+                    const uint32_t id = 0x1234u;
+                    memcpy(reply, &id, 4);
+                } else if (req.prop == PIANO_MIPPS_PROP_AUTH) {
+                    uint8_t msg[20], digest[32];
+                    memcpy(msg, chal, 16);
+                    msg[16] = 0; msg[17] = 0; msg[18] = 0x12; msg[19] = 0x34;
+                    piano_mipps_hmac_sha256(keys.k[0].key, sizeof(keys.k[0].key), msg, sizeof(msg), digest);
+                    memcpy(reply, digest, 16);
+                    for (unsigned g = 0; g < 4; ++g) {
+                        uint8_t tmp[4] = {reply[4 * g + 3], reply[4 * g + 2], reply[4 * g + 1], reply[4 * g]};
+                        memcpy(reply + 4 * g, tmp, 4);
+                    }
+                    rlen = 16;
+                }
+            }
+            piano_mipps_reply(&m, t, 0, reply, rlen);
+            if (isVdmWrite && m.state == PIANO_MIPPS_RUNNING) {
+                const uint32_t expectedSettle = (cmd == 4u || cmd == 5u) ? 500u : PIANO_MIPPS_POLL_MS;
+                assert(m.wait_until_ms == t + expectedSettle);
+                assert(m.deadline_ms == t + expectedSettle + kVdmTimeout[cmd]);
+                seenCmdMask |= (1u << cmd);
+            }
+            t += 1;
+        }
+        return seenCmdMask;
+    };
+
+    {
+        PianoMipps m{};
+        uint64_t t = 1000;
+        assert(piano_mipps_start(&m, &keys, 0, chal, t) == PIANO_MIPPS_OK);
+        const unsigned seen = runCmdUntil(m, t, false);
+        assert(m.state == PIANO_MIPPS_DONE && m.verified == 1u && m.error == PIANO_MIPPS_OK);
+        for (unsigned cmd = 1; cmd <= 7; ++cmd) assert(seen & (1u << cmd));
+    }
+
+    // 2. cmd 4 hitting vbus-low preserves gone_cmd == 4 even after F_VDM7_FAIL sets last_cmd == 7.
+    {
+        PianoMipps m{};
+        uint64_t t = 2000;
+        assert(piano_mipps_start(&m, &keys, 0, chal, t) == PIANO_MIPPS_OK);
+        (void)runCmdUntil(m, t, true);
+        assert(m.state == PIANO_MIPPS_DONE && m.error == PIANO_MIPPS_E_GONE);
+        assert(m.gone_reason == PIANO_MIPPS_GONE_VBUS_LOW);
+        assert(m.gone_cmd == 4u);
+        assert(m.last_cmd == 7u);
+        assert(m.gone_vbus_uv == 3100000u);
+    }
+
+    // 3. McaMippsTrace records step/cmd/ack/vbus/st with zero key/seed/challenge leakage and <=512B bound.
+    {
+        const uint32_t mi45[7][3] = {
+            {3600, 11000, 4100},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+        };
+        Session s;
+        s.pump.setMippsKeys(keys);
+        s.source.rdo = 0x3301f452u;
+        s.sample.type = PIANO_CHG_T_PPS;
+        s.sample.uv = 4980000;
+        s.source.connected = s.source.sink = 1;
+        s.now += 100;
+        ++s.source.seq;
+        s.source.updated_ms = s.now;
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, mi45, s.now, 100, false, true, false, true, true,
+                    McaPumpStamp{1, 1, 0, 1, true}, [&s]() { return s.pump.guardStop(); });
+        assert(s.pump.mippsBusy());
+
+        uint32_t lastCmdSeen = 0;
+        for (int i = 0; i < 400 && s.pump.mippsBusy(); ++i) {
+            uint32_t prop = 0, val = 0; bool wr = false; uint8_t blob[16] = {}; uint8_t len = 0;
+            if (!s.pump.nextMcaOp(s.now, prop, val, wr, blob, len)) {
+                s.now += 20;
+                continue;
+            }
+            if (wr && prop >= PIANO_MIPPS_PROP_VDM_BASE && prop < PIANO_MIPPS_PROP_VDM_BASE + 8u)
+                lastCmdSeen = prop - PIANO_MIPPS_PROP_VDM_BASE + 1u;
+            uint8_t reply[16] = {};
+            uint8_t rlen = 4;
+            uint32_t rval = val;
+            if (!wr && prop == PIANO_MIPPS_PROP_VERSION) {
+                rval = 1u;
+                memcpy(reply, &rval, 4);
+            } else if (!wr && prop == PIANO_MIPPS_PROP_VBUS) {
+                rval = (lastCmdSeen == 4u) ? 3500000u : 5000000u;
+                memcpy(reply, &rval, 4);
+            } else if (!wr && prop == PIANO_MIPPS_PROP_UVDM_STATE) {
+                rval = lastCmdSeen;
+                memcpy(reply, &rval, 4);
+            }
+            s.pump.onMcaOpDone(prop, rval, wr, true, s.now, reply, rlen, false);
+            s.now += 15;
+        }
+        const char *mt = s.pump.mippsTraceText();
+        assert(strlen(mt) > 0 && strlen(mt) < 512);
+        assert(strstr(mt, "ack") != nullptr);
+        assert(strstr(mt, "vbus=3500") != nullptr);
+        assert(strstr(mt, "st=3") != nullptr);
+        assert(strstr(mt, "a0a1a2") == nullptr);
+        assert(strstr(mt, "b0b1b2") == nullptr);
+        assert(strstr(mt, "c0c1c2") == nullptr);
+        assert(strstr(s.pump.traceText(), "ki=0 cmd=7 gcmd=4") != nullptr);
+    }
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
@@ -1189,6 +1339,7 @@ int main() {
     xiaomi45wAndDetachBackoff();
     ucsiTraceAndMippsGoneReasons();
     mippsGoneBackoffAndBootArg();
+    mippsSettleAndTrace();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);

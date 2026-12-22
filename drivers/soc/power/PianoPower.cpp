@@ -995,6 +995,7 @@ static void publishPumpDiag() {
     d->release();
     if (mcaPump.traceText()[0]) runtime.service->setProperty("McaPumpTrace", mcaPump.traceText());
     if (mcaPump.ucsiTraceText()[0]) runtime.service->setProperty("McaUcsiTrace", mcaPump.ucsiTraceText());
+    if (mcaPump.mippsTraceText()[0]) runtime.service->setProperty("McaMippsTrace", mcaPump.mippsTraceText());
 }
 
 // Worker only. Consume evidence before the last dequeue can expose an
