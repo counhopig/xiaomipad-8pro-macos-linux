@@ -102,6 +102,18 @@ enum {
     PIANO_MIPPS_IDLE = 0, PIANO_MIPPS_RUNNING = 1, PIANO_MIPPS_CLEANUP = 2, PIANO_MIPPS_DONE = 3,
 };
 
+/* Diagnostic-only sub-reasons for PIANO_MIPPS_E_GONE (does not alter error codes or transitions). */
+enum {
+    PIANO_MIPPS_GONE_NONE = 0,
+    PIANO_MIPPS_GONE_SERVICE = 1,
+    PIANO_MIPPS_GONE_ATTACH = 2,
+    PIANO_MIPPS_GONE_VBUS_LOW = 3,
+    PIANO_MIPPS_GONE_VBUS_HIGH = 4,
+    PIANO_MIPPS_GONE_CONFIRM_ATTACH = 5,
+    PIANO_MIPPS_GONE_VBUS_FINAL_LOW = 6,
+    PIANO_MIPPS_GONE_VBUS_FINAL_HIGH = 7,
+};
+
 typedef struct {
     /* the result, valid when state == PIANO_MIPPS_DONE */
     uint32_t state;
@@ -120,6 +132,8 @@ typedef struct {
     int32_t pending_error;
     uint8_t challenge[16], response[16];
     const PianoMippsKeys *keys;
+    /* diagnostic context captured at the first PIANO_MIPPS_E_GONE transition */
+    uint32_t gone_reason, gone_step, gone_sub, gone_vbus_uv;
 } PianoMipps;
 
 /* Eligibility (STACK.md MiPPS row): a live PD session (fresh UCSI status of a connected PD sink: the VDM exchange needs
@@ -145,6 +159,7 @@ int piano_mipps_cleanup_pending(const PianoMipps *m);
 /* The pump's source budget this result allows (PIANO_MIPPS_BUDGET_*). */
 uint32_t piano_mipps_budget_ma(const PianoMipps *m);
 const char *piano_mipps_error_name(int error);
+const char *piano_mipps_gone_name(uint32_t reason);
 /* The session's MiPPS fields of struct piano_cp_in (ChargePump.h): will_run 0 (not eligible: no key, MiPPS off, no PD source with an
  * object above 5 V) gives done 1, not verified, 5000 mA; else done once the engine is DONE, verified, and its budget. */
 void piano_mipps_fill_cp_in(const PianoMipps *m, int will_run, struct piano_cp_in *in);

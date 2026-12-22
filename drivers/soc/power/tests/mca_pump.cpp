@@ -14,7 +14,10 @@ static bool locked;
 extern "C" void piano_power_i2c5_lock() { assert(!locked); locked = true; }
 extern "C" void piano_power_i2c5_unlock() { assert(locked); locked = false; }
 static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
-static void read_random(void *, unsigned) { std::abort(); }
+static void read_random(void *buf, unsigned len) {
+    auto *p = static_cast<unsigned char *>(buf);
+    for (unsigned i = 0; i < len; ++i) p[i] = static_cast<unsigned char>(0x5au ^ i);
+}
 
 namespace sm8750i2c {
 constexpr unsigned kStandardModeNs = 10000;
@@ -980,6 +983,83 @@ static void xiaomi45wAndDetachBackoff() {
     }
 }
 
+static void ucsiTraceAndMippsGoneReasons() {
+    // 1. McaUcsiTrace records state changes with bounded <=512B ring and deduplicates unchanged polls.
+    Session s;
+    s.source.status_flags = (3u << 16); // op_mode = 3 (PD)
+    s.source.rdo = 0x3301f452u;
+    s.sample.uv = 5020000;
+    s.pump.observeLink(1000, s.service, s.source, &s.sample);
+    const size_t firstLen = strlen(s.pump.ucsiTraceText());
+    assert(firstLen > 0 && firstLen < 512);
+    assert(strstr(s.pump.ucsiTraceText(), "ms=1000") != nullptr);
+    assert(strstr(s.pump.ucsiTraceText(), "op=3") != nullptr);
+    assert(strstr(s.pump.ucsiTraceText(), "rdo=3301f452") != nullptr);
+    assert(strstr(s.pump.ucsiTraceText(), "mv=5020") != nullptr);
+    // Identical poll must not append a duplicate entry.
+    s.pump.observeLink(1250, s.service, s.source, &s.sample);
+    assert(strlen(s.pump.ucsiTraceText()) == firstLen);
+    // connector_event + op_mode transition must append a new entry.
+    s.source.seq += 1;
+    s.source.connector_event = 1;
+    s.source.status_flags = 0;
+    s.sample.uv = 4980000;
+    s.pump.observeLink(1369, s.service, s.source, &s.sample);
+    assert(strstr(s.pump.ucsiTraceText(), "ms=1369") != nullptr);
+    assert(strstr(s.pump.ucsiTraceText(), "ce=1") != nullptr);
+    assert(strstr(s.pump.ucsiTraceText(), "op=0") != nullptr);
+    assert(strstr(s.pump.ucsiTraceText(), "mv=4980") != nullptr);
+    // Heavy churn stays strictly bounded under 512 bytes.
+    for (unsigned i = 0; i < 40; ++i) {
+        s.source.seq += 1;
+        s.source.last_error = static_cast<int32_t>(i & 3u);
+        s.pump.observeLink(2000 + i * 10u, s.service, s.source, &s.sample);
+        assert(strlen(s.pump.ucsiTraceText()) < 512);
+    }
+
+    // 2. MiPPS E_GONE records distinct diagnostic sub-reasons without changing error code.
+    PianoMippsKeys keys{};
+    keys.count = 1;
+    uint8_t chal[16] = {};
+    for (unsigned i = 0; i < 16; ++i) chal[i] = static_cast<uint8_t>(i);
+    PianoMipps m{};
+    PianoMippsRequest req{};
+    assert(piano_mipps_start(&m, &keys, 0, chal, 100) == PIANO_MIPPS_OK);
+    piano_mipps_next(&m, 100, 0 /* attach gone */, 1, &req);
+    assert(m.error == PIANO_MIPPS_E_GONE && m.gone_reason == PIANO_MIPPS_GONE_ATTACH);
+    assert(m.gone_step == 1u && strcmp(piano_mipps_gone_name(m.gone_reason), "attach") == 0);
+
+    PianoMipps m2{};
+    assert(piano_mipps_start(&m2, &keys, 0, chal, 200) == PIANO_MIPPS_OK);
+    piano_mipps_next(&m2, 200, 1, 0 /* service gone */, &req);
+    assert(m2.error == PIANO_MIPPS_E_GONE && m2.gone_reason == PIANO_MIPPS_GONE_SERVICE);
+    assert(strcmp(piano_mipps_gone_name(m2.gone_reason), "service") == 0);
+
+    // Advance into P_VDM1 and simulate a VBUS drop (<4 V) reply.
+    PianoMipps m3{};
+    assert(piano_mipps_start(&m3, &keys, 0, chal, 300) == PIANO_MIPPS_OK);
+    for (int i = 0; i < 20; ++i) {
+        piano_mipps_next(&m3, 300 + i * 50u, 1, 1, &req);
+        if (req.kind == PIANO_MIPPS_REQ_NONE) break;
+        uint8_t reply[16] = {};
+        if (req.prop == PIANO_MIPPS_PROP_VERSION) {
+            reply[0] = 1;
+            piano_mipps_reply(&m3, 300 + i * 50u, 0, reply, 4);
+        } else if (req.prop == PIANO_MIPPS_PROP_VBUS) {
+            // 3200 mV (3200000 uV) < 4 V threshold
+            const uint32_t lowUv = 3200000u;
+            memcpy(reply, &lowUv, 4);
+            piano_mipps_reply(&m3, 300 + i * 50u, 0, reply, 4);
+            break;
+        } else {
+            piano_mipps_reply(&m3, 300 + i * 50u, 0, reply, 4);
+        }
+    }
+    assert(m3.error == PIANO_MIPPS_E_GONE && m3.gone_reason == PIANO_MIPPS_GONE_VBUS_LOW);
+    assert(m3.gone_vbus_uv == 3200000u && m3.last_cmd == 1u);
+    assert(strcmp(piano_mipps_gone_name(m3.gone_reason), "vbus-low") == 0);
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
@@ -987,6 +1067,7 @@ int main() {
     firstPps();
     beforeStart();
     xiaomi45wAndDetachBackoff();
+    ucsiTraceAndMippsGoneReasons();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);

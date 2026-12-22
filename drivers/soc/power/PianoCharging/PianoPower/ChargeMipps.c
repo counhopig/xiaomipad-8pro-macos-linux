@@ -253,6 +253,16 @@ static int digest_matches(const PianoMipps *m, uint32_t id)
     return diff == 0;
 }
 
+static void record_gone(PianoMipps *m, uint32_t reason, uint32_t vbus_uv)
+{
+    if (!m->gone_reason) {
+        m->gone_reason = reason;
+        m->gone_step = m->step;
+        m->gone_sub = m->sub;
+        m->gone_vbus_uv = vbus_uv;
+    }
+}
+
 static void req_write_u32(PianoMippsRequest *r, uint32_t prop, uint32_t v)
 {
     r->kind = PIANO_MIPPS_REQ_WRITE; r->prop = prop; r->len = 4; put_le32(r->data, v);
@@ -266,6 +276,7 @@ void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int se
     if (m->awaiting) { req->wait_until_ms = now_ms + PIANO_MIPPS_POLL_MS; return; }   /* a reply is owed */
     if (!service_current) {
         /* a new firmware service starts with no authentication running: nothing to clean, nothing more may be written */
+        record_gone(m, PIANO_MIPPS_GONE_SERVICE, 0);
         m->verified = 0;
         m->adapter_id = 0;
         m->error = PIANO_MIPPS_E_GONE;
@@ -275,7 +286,11 @@ void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int se
         m->step = F_DONE;
         return;
     }
-    if (m->state == PIANO_MIPPS_RUNNING && !attach_current) { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_GONE); }
+    if (m->state == PIANO_MIPPS_RUNNING && !attach_current) {
+        record_gone(m, PIANO_MIPPS_GONE_ATTACH, 0);
+        m->verified = 0;
+        goto_finish(m, PIANO_MIPPS_E_GONE);
+    }
     if (now_ms < m->wait_until_ms) { req->wait_until_ms = m->wait_until_ms; return; }
     if (m->state == PIANO_MIPPS_CLEANUP && m->step == F_VDM7_FAIL && !attach_current) { m->step = F_CLEAR; m->sub = V_WRITE; }
 
@@ -310,7 +325,11 @@ void piano_mipps_next(PianoMipps *m, uint64_t now_ms, int attach_current, int se
     case F_CLEAR: req_write_u32(req, PIANO_MIPPS_PROP_VERIFY_PROCESS, 0); break;
     case P_CONFIRM:
         if (attach_current) advance(m);
-        else { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_GONE); }
+        else {
+            record_gone(m, PIANO_MIPPS_GONE_CONFIRM_ATTACH, 0);
+            m->verified = 0;
+            goto_finish(m, PIANO_MIPPS_E_GONE);
+        }
         req->wait_until_ms = now_ms;
         return;
     case P_DIGEST: {
@@ -354,7 +373,11 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         case V_VBUS: {
             const uint32_t uv = (data && len >= 4) ? le32(data) : 0;
             if (uv < PIANO_MIPPS_VBUS_ONLINE_UV || (uv >= 6000000u && m->state == PIANO_MIPPS_RUNNING)) {
-                if (m->state == PIANO_MIPPS_RUNNING) { m->verified = 0; goto_finish(m, PIANO_MIPPS_E_GONE); }
+                if (m->state == PIANO_MIPPS_RUNNING) {
+                    record_gone(m, uv < PIANO_MIPPS_VBUS_ONLINE_UV ? PIANO_MIPPS_GONE_VBUS_LOW : PIANO_MIPPS_GONE_VBUS_HIGH, uv);
+                    m->verified = 0;
+                    goto_finish(m, PIANO_MIPPS_E_GONE);
+                }
                 else { m->step = F_CLEAR; m->sub = V_WRITE; }
                 return;
             }
@@ -399,7 +422,9 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         return;
     case P_VBUS_FINAL: {
         if (status || !data || len < 4) { failed_hard(m); return; }
-        if (le32(data) < PIANO_MIPPS_VBUS_ONLINE_UV || le32(data) >= 6000000u) {
+        const uint32_t uv = le32(data);
+        if (uv < PIANO_MIPPS_VBUS_ONLINE_UV || uv >= 6000000u) {
+            record_gone(m, uv < PIANO_MIPPS_VBUS_ONLINE_UV ? PIANO_MIPPS_GONE_VBUS_FINAL_LOW : PIANO_MIPPS_GONE_VBUS_FINAL_HIGH, uv);
             m->verified = 0;
             goto_finish(m, PIANO_MIPPS_E_GONE);
             return;
@@ -442,6 +467,20 @@ const char *piano_mipps_error_name(int error)
     case PIANO_MIPPS_E_REJECTED: return "answer matches no adapter ID";
     case PIANO_MIPPS_E_BUSY: return "busy";
     default: return "unknown";
+    }
+}
+
+const char *piano_mipps_gone_name(uint32_t reason)
+{
+    switch (reason) {
+    case PIANO_MIPPS_GONE_SERVICE: return "service";
+    case PIANO_MIPPS_GONE_ATTACH: return "attach";
+    case PIANO_MIPPS_GONE_VBUS_LOW: return "vbus-low";
+    case PIANO_MIPPS_GONE_VBUS_HIGH: return "vbus-high";
+    case PIANO_MIPPS_GONE_CONFIRM_ATTACH: return "confirm-attach";
+    case PIANO_MIPPS_GONE_VBUS_FINAL_LOW: return "vbus-final-low";
+    case PIANO_MIPPS_GONE_VBUS_FINAL_HIGH: return "vbus-final-high";
+    default: return "none";
     }
 }
 

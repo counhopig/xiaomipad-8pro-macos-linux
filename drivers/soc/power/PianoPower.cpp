@@ -994,6 +994,7 @@ static void publishPumpDiag() {
     runtime.service->setProperty("PianoChargePump", d);
     d->release();
     if (mcaPump.traceText()[0]) runtime.service->setProperty("McaPumpTrace", mcaPump.traceText());
+    if (mcaPump.ucsiTraceText()[0]) runtime.service->setProperty("McaUcsiTrace", mcaPump.ucsiTraceText());
 }
 
 // Worker only. Consume evidence before the last dequeue can expose an

@@ -500,22 +500,53 @@ class McaPump {
 
     char traceBuf_[1024] = {};
     size_t traceLen_ = 0;
+    char ucsiTraceBuf_[512] = {};
+    size_t ucsiTraceLen_ = 0;
+    struct UcsiTraceState {
+        bool valid = false;
+        uint32_t seq = 0, rdo = 0;
+        uint8_t connected = 0, sink = 0, pd = 0, opMode = 0, ce = 0, np = 0;
+        int32_t err = 0;
+    } ucsiTrace_{};
 
-    void trace(const char *msg) {
+    static void appendRing(char *buf, size_t cap, size_t &len, const char *msg) {
         size_t n = strlen(msg);
         if (!n) return;
-        if (traceLen_ + n + 3 >= sizeof(traceBuf_)) {
-            size_t drop = (traceLen_ + n + 3) - sizeof(traceBuf_);
-            if (drop < traceLen_) {
-                memmove(traceBuf_, traceBuf_ + drop, traceLen_ - drop);
-                traceLen_ -= drop;
-            } else traceLen_ = 0;
+        if (len + n + 3 >= cap) {
+            size_t drop = (len + n + 3) - cap;
+            if (drop < len) {
+                memmove(buf, buf + drop, len - drop);
+                len -= drop;
+            } else len = 0;
         }
-        memcpy(traceBuf_ + traceLen_, msg, n);
-        traceLen_ += n;
-        traceBuf_[traceLen_++] = ';';
-        traceBuf_[traceLen_++] = ' ';
-        traceBuf_[traceLen_] = 0;
+        memcpy(buf + len, msg, n);
+        len += n;
+        buf[len++] = ';';
+        buf[len++] = ' ';
+        buf[len] = 0;
+    }
+
+    void trace(const char *msg) {
+        appendRing(traceBuf_, sizeof(traceBuf_), traceLen_, msg);
+    }
+
+    void traceUcsi(uint64_t now, const Sm8750ChargeContract &c, int32_t vbusMv) {
+        const uint8_t op = uint8_t(sm8750_contract_power_mode(&c));
+        if (ucsiTrace_.valid && ucsiTrace_.seq == c.seq &&
+            ucsiTrace_.connected == c.connected && ucsiTrace_.sink == c.sink &&
+            ucsiTrace_.pd == c.pd && ucsiTrace_.opMode == op &&
+            ucsiTrace_.ce == c.connector_event && ucsiTrace_.np == c.notify_pending &&
+            ucsiTrace_.rdo == c.rdo && ucsiTrace_.err == c.last_error) {
+            return;
+        }
+        ucsiTrace_ = {true, c.seq, c.rdo, c.connected, c.sink, c.pd, op,
+                      c.connector_event, c.notify_pending, c.last_error};
+        char msg[128];
+        snprintf(msg, sizeof(msg),
+                 "ms=%llu seq=%u c=%u s=%u p=%u op=%u ce=%u np=%u rdo=%x err=%d mv=%d",
+                 (unsigned long long)now, c.seq, c.connected, c.sink, c.pd, op,
+                 c.connector_event, c.notify_pending, c.rdo, c.last_error, vbusMv);
+        appendRing(ucsiTraceBuf_, sizeof(ucsiTraceBuf_), ucsiTraceLen_, msg);
     }
 
     template<class Fn>
@@ -663,6 +694,7 @@ public:
         const bool connected = c.connected && c.sink;
         startDetach_.noteDetachState(connected, now);
         const int32_t liveVbusMv = m ? int32_t(m->uv / 1000u) : (hw_.adc().valid ? hw_.adc().vbus_mv : 0);
+        traceUcsi(now, c, liveVbusMv);
         const bool sourceKnown = connected && (c.pd || (m && m->type >= 1));
         if (hwLatch_.observeLink(connected, liveVbusMv, now, sourceKnown, c.pd)) {
             trace("hw-fault-cleared-unplug");
@@ -691,6 +723,7 @@ public:
     const char *stateName() const { return piano_cp_state_name(st_.state); }
     const char *exitName() const { return piano_cp_exit_name(st_.exit_reason); }
     const char *traceText() const { return traceBuf_; }
+    const char *ucsiTraceText() const { return ucsiTraceBuf_; }
 
     void syncBuckFromControl(unsigned expectedIcl, unsigned currentFcc) {
         if (!ownsVolt()) {
@@ -880,9 +913,19 @@ public:
             if (mipps_.state == PIANO_MIPPS_DONE) {
                 mippsActive_ = false;
                 pdVerified_ = attachOk && mipps_.verified;
-                char msg[112];
-                snprintf(msg, sizeof(msg), "mipps-done v=%u id=%08x cmd=%u err=%s",
-                         mipps_.verified, mipps_.adapter_id, mipps_.last_cmd, piano_mipps_error_name(mipps_.error));
+                char msg[160];
+                if (mipps_.error == PIANO_MIPPS_E_GONE) {
+                    snprintf(msg, sizeof(msg),
+                             "mipps-done v=%u id=%08x cmd=%u step=%u sub=%u why=%s uv=%u err=%s",
+                             mipps_.verified, mipps_.adapter_id, mipps_.last_cmd,
+                             mipps_.gone_step, mipps_.gone_sub,
+                             piano_mipps_gone_name(mipps_.gone_reason), mipps_.gone_vbus_uv,
+                             piano_mipps_error_name(mipps_.error));
+                } else {
+                    snprintf(msg, sizeof(msg), "mipps-done v=%u id=%08x cmd=%u err=%s",
+                             mipps_.verified, mipps_.adapter_id, mipps_.last_cmd,
+                             piano_mipps_error_name(mipps_.error));
+                }
                 trace(msg);
                 if (pdVerified_) {
                     offer_ = {};
