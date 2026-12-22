@@ -1497,6 +1497,46 @@ static void mippsSettleAndTrace() {
         s.pump.deferBuckPps(d, 500u);
         assert(d.askHvKind == HvKind::Pps && d.ppsWord != 0);
     }
+
+    // 6. Wave-5G: non-fault CONTRACT retry cooldown holds deferBuckPps/retryHold so McaPolicy cannot steal 9 V;
+    //    hw-fault-latched immediately releases McaPolicy.
+    {
+        Session s;
+        s.reach("cc");
+        // Drop APDO offer while staying connected -> clean non-fault ex=contract -> 5 s retry cooldown.
+        s.source.rdo = 0;
+        s.tick();
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
+        assert(strstr(s.pump.traceText(), "l=") != nullptr && strstr(s.pump.traceText(), "bm=") != nullptr);
+        s.tick(PIANO_CP_GUARD_MS);
+        s.tick();
+        assert(s.in("idle"));
+        // Restore live APDO offer while still inside the 5 s non-fault retry window.
+        s.source.rdo = 0x6303843cu;
+        s.tick(500);
+        assert(s.in("idle") && s.pump.retryHold());
+        McaDecision d{"pps-ask"};
+        d.safe = true;
+        d.askHvKind = HvKind::Pps;
+        d.ppsWord = encodePpsWord(9000u, 3000u);
+        s.pump.deferBuckPps(d, 500u);
+        assert(!d.askHv() && d.ppsWord == 0);
+    }
+    {
+        // On hw-fault-latched, retryHold() is false and deferBuckPps() releases McaPolicy 9 V immediately.
+        Session s;
+        s.reach("cc");
+        Bus::reg[PIANO_CP_REG_STAT_FIRST] = 0x80; // BAT_OVP latched -> PIANO_CP_FAULT_HW
+        s.tick();
+        Bus::reg[PIANO_CP_REG_STAT_FIRST] = 0;
+        assert(s.pump.hwFaultLatched() && !s.pump.retryHold());
+        McaDecision d{"pps-ask"};
+        d.safe = true;
+        d.askHvKind = HvKind::Pps;
+        d.ppsWord = encodePpsWord(9000u, 3000u);
+        s.pump.deferBuckPps(d, 500u);
+        assert(d.askHvKind == HvKind::Pps && d.ppsWord != 0);
+    }
 }
 
 int main() {

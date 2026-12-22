@@ -296,7 +296,8 @@ static bool serviceControl(uint64_t now, bool ready) {
             else mcaPump.cancelPendingOp();
         }
     }
-    const bool holdForPump = pumpBusy || mcaPump.mayStart() || mcaPump.mippsBusy() || !mcaPump.boardConfigured();
+    const bool holdForPump = pumpBusy || mcaPump.mayStart() || mcaPump.mippsBusy() || !mcaPump.boardConfigured() ||
+                             mcaPump.retryHold();
     if (!holdForPump && permit && !control.busy() && !control.blocked() && control.ppsRenewDue(now)) {
         keepAwake(true);
         if (awake && control.startPpsRenew()) {

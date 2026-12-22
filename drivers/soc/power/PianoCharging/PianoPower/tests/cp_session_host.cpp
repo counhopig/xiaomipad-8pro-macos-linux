@@ -1395,6 +1395,88 @@ static void singlePumpPriority() {
    b.y.vbus_mv = b.d.adc.vbus_mv;
    b.tick(500);
    CHECK(b.s.buck_step == 0);}
+  // 7. Wave-5G: Cuktech 10 mini 38.86 W high-current droop replay (~250 mOhm, 4.66 A combined):
+  //    req_mv=9500 mV, vbus=8321..8366 mV for >15 s past PIANO_CPS_PPS_EXPIRE_MS (8000 ms).
+  //    Must keep 0 EV_UNCONFIRMED, 0 ex=contract, and stay stably in CC.
+  {Bench b;
+   b.c.mca = b.c.fast = b.c.full_charge = 1;
+   b.d.ctrl2_valid = b.d.stat_valid = 1;
+   b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+   b.y.apdo_ma = 6000;
+   b.d.mipps_verified = b.d.post_start_verified = 1;
+   b.d.source_budget_ma = 6000;
+   b.y.vbat_max_mv = 4078; b.y.vbat_min_mv = 3973;
+   b.y.ibat_a_ma = 3684; b.y.ibat_b_ma = 3636;
+   CHECK(b.toCC() && b.s.parallel_managed);
+   b.autoBuck = b.autoAck = false;
+   b.pumpObeys = false;
+   b.s.buck_step = 4;
+   b.y.buck_icl_set_ma = 2500; b.y.buck_fcc_set_ma = 4000;
+   b.y.buck_ibus_valid = 1; b.y.buck_ibus_ma = 2500;
+   b.s.req_mv = 9500; b.s.req_ma = 6000;
+   b.s.req_word = (9500u / 20u) << 16 | (6000u / 50u);
+   b.s.pps_sent_ms = b.now;
+   b.s.pps_confirmed_ms = b.now;
+   b.y.pps_taken_word = b.s.req_word;
+   b.y.pps_ack_ms = b.now + 1;
+   b.y.pps_bus_ms = b.now + 2;
+   b.d.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE) | (1u << PIANO_CP_ADC_VBAT);
+   b.d.adc.ibus_ma = 2120;
+   b.d.adc.vbus_mv = 8347;
+   b.d.adc.vbat_mv = 4078;
+   b.y.vbus_mv = 8347;
+   unsigned unconfirmed = 0;
+   for (int i = 0; i < 36; ++i) { // 18 s > 8000 ms PPS lease
+     b.d.adc.vbus_mv = (i & 1) ? 8321 : 8366;
+     b.y.vbus_mv = b.d.adc.vbus_mv;
+     b.tick(500);
+     if (b.p.events & PIANO_CPS_EV_UNCONFIRMED) ++unconfirmed;
+     if (b.p.out.req_valid & PIANO_CP_REQ_PPS) {
+       b.y.volt_pending = 0;
+       b.y.pps_taken_word = b.p.pps_word;
+       b.y.pps_ack_ms = b.now + 1;
+       b.y.pps_bus_ms = b.now + 2;
+       CHECK(b.s.req_mv <= (uint32_t)b.y.vbus_mv + 1600u);
+     }
+   }
+   CHECK(unconfirmed == 0);
+   CHECK(b.s.state == PIANO_CPS_CC && b.s.exit_reason == PIANO_CPS_EXIT_NONE);}
+  // 8. Wave-5G negative: if adapter genuinely falls back to 5000 mV, must still fail-closed within 8000 ms.
+  {Bench b;
+   b.c.mca = b.c.fast = b.c.full_charge = 1;
+   b.d.ctrl2_valid = b.d.stat_valid = 1;
+   b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+   b.y.apdo_ma = 6000;
+   b.d.mipps_verified = b.d.post_start_verified = 1;
+   b.d.source_budget_ma = 6000;
+   b.y.vbat_max_mv = 4078; b.y.vbat_min_mv = 3973;
+   CHECK(b.toCC() && b.s.parallel_managed);
+   b.autoBuck = b.autoAck = false;
+   b.pumpObeys = false;
+   b.s.buck_step = 4;
+   b.y.buck_icl_set_ma = 2500; b.y.buck_fcc_set_ma = 4000;
+   b.s.req_mv = 9500; b.s.req_ma = 6000;
+   b.s.req_word = (9500u / 20u) << 16 | (6000u / 50u);
+   b.s.pps_sent_ms = b.now;
+   b.s.pps_confirmed_ms = b.now;
+   b.y.pps_taken_word = b.s.req_word;
+   b.y.pps_ack_ms = b.now + 1;
+   b.y.pps_bus_ms = b.now + 2;
+   b.d.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE) | (1u << PIANO_CP_ADC_VBAT);
+   b.d.adc.ibus_ma = 2120;
+   b.d.adc.vbus_mv = 5000;
+   b.d.adc.vbat_mv = 4078;
+   b.y.vbus_mv = 5000;
+   for (int i = 0; i < 20 && b.s.state == PIANO_CPS_CC; ++i) {
+     b.tick(500);
+     if (b.p.out.req_valid & PIANO_CP_REQ_PPS) {
+       b.y.volt_pending = 0;
+       b.y.pps_taken_word = b.p.pps_word;
+       b.y.pps_ack_ms = b.now + 1;
+       b.y.pps_bus_ms = b.now + 2;
+     }
+   }
+   CHECK(b.s.state != PIANO_CPS_CC && b.s.exit_reason == PIANO_CPS_EXIT_CONTRACT);}
 }
 
 static void regulationHeadroom() {

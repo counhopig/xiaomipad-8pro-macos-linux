@@ -51,6 +51,12 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define PARALLEL_RETREAT_IBUS_MA 1800u /* shed parallel buck step if pump is starved below 1.8 A (Wave-5F) */
 #define PARALLEL_ENGAGE_MARGIN_MV 300 /* require real VBUS - 2*VBAT >= 300 mV to step parallel buck up (Wave-5F) */
 #define PARALLEL_RETREAT_MARGIN_MV 240 /* shed parallel buck step if VBUS - 2*VBAT < 240 mV (Wave-5F) */
+#define PPS_CONFIRM_DROOP_MV 1200     /* default cable drop allowance (Ubuntu MCA_CP_VBUS_MAX_DELTA_MV) */
+#define PPS_CONFIRM_HIGH_IBUS_MA 3500u /* combined pump + buck current triggering high-droop allowance (Wave-5G) */
+#define PPS_CONFIRM_HIGH_DROOP_MV 1600 /* allow ~250-300 mOhm cable/port drop at 4-6 A (Wave-5G) */
+#define PPS_HIGH_VBUS_MIN_MV 6500     /* well above 5 V contract to rule out 5 V fallback (Wave-5G) */
+#define PPS_HIGH_VBAT_MARGIN_MV 150   /* real VBUS must clear 2*VBAT + 150 mV for high-droop allowance (Wave-5G) */
+#define PPS_RENEW_PULLBACK_MV 900u    /* pull unconfirmed renewal back toward reachable VBUS + 900 mV (Wave-5G) */
 #define START_BUS_COMP_MAX_MV 800u    /* cap start droop compensation above piano_cp_start_mv */
 #define START_COMP_MAX 4u
 #define OPENING_LOW_MARGIN_MV 320     /* shorten first CC wait when post-opening VBUS headroom is tight */
@@ -430,16 +436,30 @@ static uint32_t start_bus_ceiling_mv(const Ctx *x, uint32_t start)
     return umin(top, start + START_BUS_COMP_MAX_MV);
 }
 
+static int32_t pps_confirm_below_mv(const Ctx *x)
+{
+    const PianoCpSys *y = x->sys;
+    const int32_t pump_ma = adc_has(x->drv, PIANO_CP_ADC_IBUS) && x->drv->adc.ibus_ma > 0 ? x->drv->adc.ibus_ma : 0;
+    const int32_t buck_ma = y->buck_ibus_valid && y->buck_ibus_ma > 0 ? y->buck_ibus_ma : (int32_t)y->buck_icl_set_ma;
+    const uint32_t total_ma = (uint32_t)(pump_ma + buck_ma);
+    if (start_mca_fast(x) && total_ma >= PPS_CONFIRM_HIGH_IBUS_MA &&
+        y->vbus_mv >= PPS_HIGH_VBUS_MIN_MV && y->vbat_max_mv > 0 &&
+        y->vbus_mv >= 2 * y->vbat_max_mv + PPS_HIGH_VBAT_MARGIN_MV) {
+        return PPS_CONFIRM_HIGH_DROOP_MV;
+    }
+    return PPS_CONFIRM_DROOP_MV;
+}
+
 /* a step of the regulation: +1 up, -n down (n steps of 20 mV for PPS; one pulse for QC) */
 /* charge/mipps2 ladder: a PPS step up only once the previous one is confirmed: the word acknowledged by the firmware, nothing in
- * flight, the bus read and within -1200 / +300 mV of the request (the cable drop allowance, Ubuntu MCA_CP_VBUS_MAX_DELTA_MV), and no
- * pump fault. Steps down are never held back. */
+ * flight, the bus read and within -1200 (or -1600 at >=3.5 A combined current while firmly above 5 V and 2*VBAT+150 mV) / +300 mV
+ * of the request, and no pump fault. Steps down are never held back. */
 static int up_confirmed(const Ctx *x)
 {
     const PianoCpSys *y = x->sys;
     if (qc_kind(x->s->active_src))
         return y->src_kind == x->s->active_src && !y->volt_pending && (!x->c->mca || qc_measured_mv(x) > 0);
-    return x->s->active_src == PIANO_CPS_SRC_PPS && !hard_faults(x->drv) && pps_response(x, 1200);
+    return x->s->active_src == PIANO_CPS_SRC_PPS && !hard_faults(x->drv) && pps_response(x, pps_confirm_below_mv(x));
 }
 
 static void step(Ctx *x, int dir, unsigned n)
@@ -456,7 +476,14 @@ static void step(Ctx *x, int dir, unsigned n)
         n = umin(n, (uint32_t)pack / (2 * REG_IBUS_PER_STEP_MA));
     }
     const uint32_t d = REG_STEP_MV * (n ? n : 1u);
-    const uint32_t top = ceiling_mv(x);
+    uint32_t top = ceiling_mv(x);
+    if (dir > 0 && start_mca_fast(x) && x->sys->bus_valid && x->sys->vbus_mv > 0) {
+        /* Never walk req_mv past the active confirmation window minus 200 mV margin. */
+        const uint32_t max_lead = (uint32_t)pps_confirm_below_mv(x) - 200u;
+        const uint32_t lead_cap = ((uint32_t)x->sys->vbus_mv + max_lead) / 20u * 20u;
+        top = umin(top, lead_cap);
+        if (top <= x->s->req_mv) return;
+    }
     const uint32_t mv = dir > 0 ? umin(x->s->req_mv + d, top) :
                                   (x->s->req_mv > d + PIANO_CPS_REQ_MIN_MV ? x->s->req_mv - d : PIANO_CPS_REQ_MIN_MV);
     (void)ask_pps(x, mv, 0);
@@ -988,12 +1015,13 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
     if (sys->src_kind == PIANO_CPS_SRC_PPS && sys->contract_valid && sys->contract_pps) s->contract_ok_ms = now;
     if (c->mca && s->active_src == PIANO_CPS_SRC_PPS && s->state >= PIANO_CPS_ENABLING && s->state <= PIANO_CPS_CV &&
         (s->mca_authority || (sys->contract_valid && sys->contract_pps)) && sys->pps_ack_ms > s->pps_confirmed_ms) {
-        int confirmed = pps_response(&x, 1200);
+        const int32_t below = pps_confirm_below_mv(&x);
+        int confirmed = pps_response(&x, below);
         if (!confirmed && s->mca_authority && (s->state == PIANO_CPS_CC || s->state == PIANO_CPS_CV) &&
             s->prev_req_word && sys->pps_taken_word == s->prev_req_word && sys->bus_valid &&
             sys->mca_ready && !sys->mca_blocked && sys->pps_bus_ms >= sys->pps_ack_ms) {
             const int32_t prev_mv = (int32_t)((s->prev_req_word >> 16) * 20u);
-            confirmed = sys->vbus_mv >= prev_mv - 1200 && sys->vbus_mv <= prev_mv + START_BUS_ABOVE_MV;
+            confirmed = sys->vbus_mv >= prev_mv - below && sys->vbus_mv <= prev_mv + START_BUS_ABOVE_MV;
         }
         if (confirmed) s->pps_confirmed_ms = sys->pps_ack_ms;
     }
@@ -1269,11 +1297,21 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
         !(p->out.req_valid & PIANO_CP_REQ_PPS) && now >= s->pps_sent_ms + VOLT_PENDING_MS) {
         const uint64_t ack = s->pps_confirmed_ms;
         if (ack < s->pps_sent_ms || now >= ack + PIANO_CPS_PPS_REFRESH_MS) {
+            /* If the last request remained unconfirmed while VBUS is alive well above 5 V and 2*VBAT,
+             * pull the renewal voltage back toward a reachable value instead of hammering an unreachable word. */
+            uint32_t renew_mv = s->req_mv;
+            if (ack < s->pps_sent_ms && start_mca_fast(&x) && x.sys->bus_valid &&
+                x.sys->vbus_mv >= PPS_HIGH_VBUS_MIN_MV && x.sys->vbat_max_mv > 0 &&
+                x.sys->vbus_mv >= 2 * x.sys->vbat_max_mv + PPS_HIGH_VBAT_MARGIN_MV) {
+                const uint32_t reachable = ((uint32_t)x.sys->vbus_mv + PPS_RENEW_PULLBACK_MV) / 20u * 20u;
+                const uint32_t floor_mv = ((uint32_t)(2 * x.sys->vbat_max_mv + 200) + 19u) / 20u * 20u;
+                if (reachable < renew_mv && reachable >= floor_mv) renew_mv = reachable;
+            }
             /* chgalign B2: a renewal never asks above the budget now in force. With the post-start re-read gone 0/absent
              * the cap is back at 5000 while the word still carries 6000: ask_pps would refuse a renew above the cap and
              * the 6 A word would sit un-renewed. Clamped, the word steps back to the standard current. */
-            const uint32_t cap = source_ibus_budget(x.sys, x.drv, s->req_mv);
-            (void)ask_pps(&x, s->req_mv, s->req_ma > cap ? cap : s->req_ma);
+            const uint32_t cap = source_ibus_budget(x.sys, x.drv, renew_mv);
+            (void)ask_pps(&x, renew_mv, s->req_ma > cap ? cap : s->req_ma);
         }
     }
     p->state = s->state;

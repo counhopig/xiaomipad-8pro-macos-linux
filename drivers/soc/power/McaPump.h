@@ -1594,13 +1594,15 @@ public:
                          s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]);
             } else if (was != PIANO_CPS_STOPPING && st_.state == PIANO_CPS_STOPPING &&
                        st_.exit_reason == PIANO_CPS_EXIT_CONTRACT) {
-                snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x ce=%u sv=%u unm=%u stg=%u w=%u n=%u unc=%u g=%u q=%u",
+                const unsigned long long leaseAge = (st_.pps_confirmed_ms && now >= st_.pps_confirmed_ms)
+                    ? (unsigned long long)(now - st_.pps_confirmed_ms) : 0ull;
+                snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x ce=%u sv=%u unm=%u stg=%u w=%u n=%u unc=%u g=%u q=%u l=%llu bm=%d",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
                          traceMv, traceMa, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
                          hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
                          y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults,
                          c.connector_event, c.status_valid, c.unmapped, c.stage, c.wanted, c.notify_pending,
-                         uncertain_ ? 1u : 0u, c.generation, c.seq);
+                         uncertain_ ? 1u : 0u, c.generation, c.seq, leaseAge, bus_.mv);
             } else {
                 snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
@@ -1612,10 +1614,19 @@ public:
         }
     }
 
+    // Hold McaPolicy off 9 V during a brief non-fault CONTRACT/BUCK retry cooldown while the APDO is still live.
+    // Never hold on hw-fault-latched, startDetachSuppressed_, LATCHED, taper, thermal, or fault exits.
+    bool retryHold() const {
+        return enabled_ && boardConfigured() && hw_.present() && !hwLatch_.latched && !startDetachSuppressed_ &&
+               st_.state == PIANO_CPS_IDLE && !active() && offer_.ma != 0 &&
+               plan_.start_block && !strcmp(plan_.start_block, "retry") &&
+               (st_.exit_reason == PIANO_CPS_EXIT_CONTRACT || st_.exit_reason == PIANO_CPS_EXIT_BUCK);
+    }
+
     // Only consume the matching, unskipped review, never a queued or renewing vote.
     void deferBuckPps(McaDecision &d, unsigned expected) const {
         if (enabled_ && boardConfigured() && hw_.present() && !hwLatch_.latched && !startDetachSuppressed_ &&
-            st_.state == PIANO_CPS_IDLE && !active() && plan_.wake_only &&
+            st_.state == PIANO_CPS_IDLE && !active() && (plan_.wake_only || retryHold()) &&
             expected == 500 && d.safe && !d.fault && !d.wantBypass && !d.buckOffered &&
             !d.hvActive && d.askHvKind == HvKind::Pps) {
             d.askHvKind = HvKind::None;
