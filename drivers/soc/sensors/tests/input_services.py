@@ -18,10 +18,16 @@ class InputServices(unittest.TestCase):
         driver = (BOARD / 'keyboard/PianoKeyboard.cpp').read_text()
         events = set(re.findall(r'\bpublished\("([^"]+)"\)', driver))
         streams = (SENSORS / 'Sm8750Sensors/Sm8750Sensors.cpp').read_text()
-        self.assertEqual(re.search(r'gKeyboard\s*=\s*\{\s*"([^"]+)"', streams)[1], service)
+        watch = (SENSORS / 'Sm8750Sensors/SensorsWatch.h').read_text()
+        self.assertEqual(re.search(r'kKeyboardClass\s*=\s*"([^"]+)"', watch)[1], service)
         self.assertEqual(re.search(r'gKeyboard\s*=\s*\{\.cls\s*=\s*"([^"]+)"', AGENT)[1], service)
         reads = set(re.findall(r'property\(keyboard,\s*"([^"]+)"', streams))
+        watched_keys = {
+            re.search(r'kKeyboardAttachedKey\s*=\s*"([^"]+)"', watch)[1],
+            re.search(r'kKeyboardHallKey\s*=\s*"([^"]+)"', watch)[1],
+        }
         self.assertEqual(reads, {'piano-keyboard-attached', 'piano-keyboard-hall'})
+        self.assertEqual(watched_keys, reads)
         self.assertLessEqual(reads, events)
         self.assertEqual(re.search(r'#define COVER_PROPERTY "([^"]+)"', AGENT)[1], 'piano-keyboard-attached')
 
