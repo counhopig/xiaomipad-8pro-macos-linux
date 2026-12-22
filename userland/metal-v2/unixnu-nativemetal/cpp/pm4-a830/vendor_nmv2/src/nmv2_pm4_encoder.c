@@ -1907,6 +1907,26 @@ nmv2_status_t nmv2_pm4_emit_segment_end_clean(nmv2_pm4_stream_t *stream,
     return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
 }
 
+static uint32_t nmv2_a8xx_sp_a2d_output_info(const nmv2_a830_format_info_t *src_info,
+                                             const nmv2_a830_format_info_t *dst_info) {
+    /* Mesa tu_clear_blit.cc:681-693: FMT6_10_10_10_2_UNORM_DEST outputs via
+     * FMT6_16_16_16_16_FLOAT, and HALF_PRECISION applies only to f16 / R11G11B10F sources. */
+    enum nmv2_a6xx_format out_fmt = dst_info->fmt;
+    if (out_fmt == NMV2_FMT6_10_10_10_2_UNORM_DEST) {
+        out_fmt = NMV2_FMT6_16_16_16_16_FLOAT;
+    }
+    const bool half_prec =
+        src_info->fmt == NMV2_FMT6_16_FLOAT ||
+        src_info->fmt == NMV2_FMT6_16_16_FLOAT ||
+        src_info->fmt == NMV2_FMT6_16_16_16_16_FLOAT ||
+        src_info->fmt == NMV2_FMT6_11_11_10_FLOAT;
+    return (half_prec ? 1u : 0u) |
+           (((uint32_t)dst_info->a2d_out_type & 0x3u) << 1) |
+           (((uint32_t)out_fmt & 0xFFu) << 3) |
+           (dst_info->is_srgb ? (1u << 11) : 0u) |
+           (0xFu << 12);
+}
+
 static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
                                        const nmv2_surface_desc_t *surface,
                                        const nmv2_a830_format_info_t *finfo,
@@ -1961,12 +1981,8 @@ static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
                            ((uint32_t)NMV2_TEX_2D & 0x7u) << 29);
     if (st != NMV2_OK) return st;
 
-    uint32_t sp_a2d = (finfo->r2d_ifmt == NMV2_R2D_FLOAT16 ? 1u : 0u) |
-                      (((uint32_t)finfo->a2d_out_type & 0x3u) << 1) |
-                      (((uint32_t)finfo->fmt & 0xFFu) << 3) |
-                      (finfo->is_srgb ? (1u << 11) : 0u) |
-                      (0xFu << 12);
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO,
+                           nmv2_a8xx_sp_a2d_output_info(finfo, finfo));
     if (st != NMV2_OK) return st;
 
     /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX on TILE6_3 so TPL1 & RB/A2D agree. */
@@ -2084,7 +2100,9 @@ nmv2_status_t nmv2_pm4_pack_tex_desc_a830(const nmv2_surface_desc_t *surf,
     uint32_t miplvls_minus_1 = (surf->mip_levels > 1u) ? (surf->mip_levels - 1u) : 0u;
     uint32_t tex_line_bits = surf->stride_bytes * 8u;
     uint64_t layer_bytes = (uint64_t)surf->stride_bytes * (uint64_t)surf->height;
-    const bool tile_all = (surf->tiled != 0u && surf->mip_levels > 1u);
+    /* Mesa fd6_layout.c:163-173: no linear fallback exists for tiled surfaces, so TILE_ALL
+     * must stay set for single-mip TILE6_3 textures as well (width < 16). */
+    const bool tile_all = (surf->tiled != 0u);
     if (tile_all) {
         const uint64_t pyr_bytes = nmv2_tiled_depth_per_layer_bytes(surf, &finfo);
         if (pyr_bytes != 0ULL) layer_bytes = pyr_bytes;
@@ -2413,7 +2431,8 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
         (dtile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : dinfo.swap;
     bool copy_fast = (!linear_filter && !sinfo.is_srgb && !dinfo.is_srgb &&
                       sr.width == dr.width && sr.height == dr.height &&
-                      sinfo.fmt == dinfo.fmt && eff_src_swap == eff_dst_swap);
+                      sinfo.fmt == dinfo.fmt && eff_src_swap == eff_dst_swap &&
+                      stile == NMV2_TILE6_LINEAR && dtile == NMV2_TILE6_LINEAR);
 
     uint32_t blt_cntl = (((uint32_t)dinfo.fmt & 0xFFu) << 8) |
                         (0xFu << 20) |
@@ -2427,12 +2446,8 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
                            ((uint32_t)NMV2_TEX_2D & 0x7u) << 29);
     if (st != NMV2_OK) return st;
 
-    uint32_t sp_a2d = (sinfo.r2d_ifmt == NMV2_R2D_FLOAT16 ? 1u : 0u) |
-                      (((uint32_t)dinfo.a2d_out_type & 0x3u) << 1) |
-                      (((uint32_t)dinfo.fmt & 0xFFu) << 3) |
-                      (dinfo.is_srgb ? (1u << 11) : 0u) |
-                      (0xFu << 12);
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO,
+                           nmv2_a8xx_sp_a2d_output_info(&sinfo, &dinfo));
     if (st != NMV2_OK) return st;
 
     /* TPL1_A2D source uses FMT6_10_10_10_2_UNORM (0x36) while RB/A2D dest uses _DEST (0x37). */
@@ -2714,10 +2729,15 @@ static inline uint64_t nmv2_align_up_gmem_a830(uint64_t bytes) {
 
 static inline uint32_t nmv2_calc_arr_pitch_div64(const nmv2_surface_desc_t *surf,
                                                  enum nmv2_a6xx_tile_mode tile,
-                                                 uint32_t cpp) {
+                                                 const nmv2_a830_format_info_t *finfo,
+                                                 uint32_t samples) {
+    const uint32_t eff_samples = samples ? samples : 1u;
+    const uint32_t cpp = finfo->bpp * eff_samples;
     uint64_t h = (uint64_t)surf->height;
     if (tile == NMV2_TILE6_3) {
-        const uint64_t h_align = (cpp <= 1u) ? 32ULL : 16ULL;
+        /* Mesa fd6_layout.c:83-85: 1 Bpp and 1x RG8 (2-comp, 2 Bpp) align height to 32. */
+        const uint64_t h_align =
+            (cpp <= 1u || (nmv2_tiled_is_r8g8_2comp(finfo) && eff_samples == 1u)) ? 32ULL : 16ULL;
         h = (h + h_align - 1ULL) & ~(h_align - 1ULL);
     }
     uint64_t bytes = (uint64_t)surf->stride_bytes * h;
@@ -2792,8 +2812,8 @@ static nmv2_status_t emit_rb_resolve_attachment(nmv2_pm4_stream_t *stream,
     enum nmv2_a3xx_msaa_samples sys_samples = sys_surf ? map_msaa_samples_u32(sys_surf->sample_count) : NMV2_MSAA_ONE;
     uint64_t va = sys_surf ? surface_iova(sys_surf) : 0ULL;
     uint32_t pitch = sys_surf ? ((sys_surf->stride_bytes >> 6) & 0xFFFFu) : 0u;
-    uint32_t sys_cpp = sys_info->bpp * ((sys_surf && sys_surf->sample_count) ? sys_surf->sample_count : 1u);
-    uint32_t arr_pitch = sys_surf ? nmv2_calc_arr_pitch_div64(sys_surf, tile, sys_cpp) : 0u;
+    uint32_t sys_sc = (sys_surf && sys_surf->sample_count) ? sys_surf->sample_count : 1u;
+    uint32_t arr_pitch = sys_surf ? nmv2_calc_arr_pitch_div64(sys_surf, tile, sys_info, sys_sc) : 0u;
 
     uint32_t sys_regs[5] = {
         nmv2_a8xx_rb_resolve_system_buffer_info(tile, 0u, sys_samples, res_swap, sys_info->fmt, 0u),
@@ -2899,12 +2919,8 @@ static nmv2_status_t emit_gmem_store_cp_blit_a830(nmv2_pm4_stream_t *stream,
                            ((uint32_t)NMV2_TEX_2D & 0x7u) << 29);
     if (st != NMV2_OK) return st;
 
-    uint32_t sp_a2d = (dst_info->r2d_ifmt == NMV2_R2D_FLOAT16 ? 1u : 0u) |
-                      (((uint32_t)dst_info->a2d_out_type & 0x3u) << 1) |
-                      (((uint32_t)dst_info->fmt & 0xFFu) << 3) |
-                      (dst_info->is_srgb ? (1u << 11) : 0u) |
-                      (0xFu << 12);
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO,
+                           nmv2_a8xx_sp_a2d_output_info(dst_info, dst_info));
     if (st != NMV2_OK) return st;
 
     /* Mesa tu_clear_blit.cc:5623-5672 (store_cp_blit<A8XX>):
@@ -3693,12 +3709,8 @@ static nmv2_status_t emit_sysmem_msaa_resolve_blit_a830(nmv2_pm4_stream_t *strea
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_TPL1_A2D_BLT_CNTL,
                            ((uint32_t)NMV2_TEX_2D & 0x7u) << 29);
     if (st != NMV2_OK) return st;
-    uint32_t sp_a2d = (sinfo->r2d_ifmt == NMV2_R2D_FLOAT16 ? 1u : 0u) |
-                      (((uint32_t)dinfo->a2d_out_type & 0x3u) << 1) |
-                      (((uint32_t)dinfo->fmt & 0xFFu) << 3) |
-                      (dinfo->is_srgb ? (1u << 11) : 0u) |
-                      (0xFu << 12);
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO,
+                           nmv2_a8xx_sp_a2d_output_info(sinfo, dinfo));
     if (st != NMV2_OK) return st;
 
     /* SRC = the MSAA surface; SAMPLES_AVERAGE only for non-integer formats
@@ -4202,8 +4214,9 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             enum nmv2_a3xx_color_swap mrt_swap = (tile == NMV2_TILE6_3) ? NMV2_SWAP_WZYX : rt_info[i].swap;
             uint32_t buf_info = nmv2_a8xx_rb_mrt_buf_info(rt_info[i].fmt, tile, mrt_swap);
             uint32_t pitch = rt_has_backing[i] ? ((surf->stride_bytes >> 6) & 0xFFFFu) : 0u;
-            uint32_t rt_cpp = rt_info[i].bpp * (surf->sample_count ? surf->sample_count : eff_samples);
-            uint32_t arr_pitch = rt_has_backing[i] ? nmv2_calc_arr_pitch_div64(surf, tile, rt_cpp) : 0u;
+            uint32_t rt_sc = surf->sample_count ? surf->sample_count : eff_samples;
+            uint32_t arr_pitch = rt_has_backing[i]
+                ? nmv2_calc_arr_pitch_div64(surf, tile, &rt_info[i], rt_sc) : 0u;
             uint32_t mrt_regs[6] = {
                 buf_info,
                 pitch,

@@ -1834,6 +1834,236 @@ static int run_case_tiled63_bgra8_swap_wzyx() {
     return failures;
 }
 
+static int run_case_tiled63_color_hardening() {
+    int failures = 0;
+    auto check = [&](bool cond, const char *msg) {
+        if (!cond) {
+            std::fprintf(stderr, "[FAIL] tiled63_color_hardening: %s\n", msg);
+            ++failures;
+        }
+    };
+
+    /* 1. TPL1 descriptors (descriptors_a830.cpp): TILE_ALL=1 for all TILE6_3 (including narrow
+     * width < 16 color), MIN_LINE_OFFSET=pitchalign_rel (Mesa fd6_view.cc:366),
+     * MIN_ARRAY_SLIZE_OFFSET=1 only for 3D (Mesa fd6_view.cc:415-417). */
+    auto check_cabi_desc = [&](uint32_t w, uint32_t h, uint32_t d, uint32_t mips,
+                               uint16_t fmt, uint16_t layout, uint8_t tex_type,
+                               uint32_t want_tile, uint32_t want_tile_all,
+                               uint32_t want_swap, uint32_t want_min_slice,
+                               bool expect_min_line_from_t63) {
+        NmA830Tiled63Layout t63{};
+        uint32_t stride = 0u;
+        if (layout == NM_LAYOUT_TILED_6_3) {
+            if (nm_a830_compute_tiled63_layout(w, h, fmt, 1u, mips, &t63) != NM_EMIT_OK) {
+                check(false, "compute_tiled63_layout failed");
+                return;
+            }
+            stride = t63.pixel_pitch;
+        }
+        NmA830TextureDescParams p{};
+        p.gpu_va = 0x10000000ULL;
+        p.width = w;
+        p.height = h;
+        p.depth_or_layers = d;
+        p.mip_levels = mips;
+        p.sample_count = 1u;
+        p.stride_bytes = stride;
+        p.pixel_format = fmt;
+        p.layout = layout;
+        p.tex_type = tex_type;
+        uint32_t dw[16]{};
+        if (nm_a830_pack_texture_descriptor_ex(&p, nullptr, 0.0f, dw) != NM_EMIT_OK) {
+            check(false, "nm_a830_pack_texture_descriptor_ex failed");
+            return;
+        }
+        const uint32_t got_tile = dw[4] & 0x3u;
+        const uint32_t got_tile_all = (dw[4] >> 4u) & 0x1u;
+        const uint32_t got_swap = (dw[3] >> 8u) & 0x3u;
+        const uint32_t got_line_bits = dw[6] & 0xFFFFFFu;
+        const uint32_t got_min_line = (dw[6] >> 24u) & 0xFu;
+        const uint32_t got_min_slice = (dw[7] >> 24u) & 0xFu;
+        check(got_tile == want_tile, "TEX_MEMOBJ_4.TILE_MODE mismatch");
+        check(got_tile_all == want_tile_all, "TEX_MEMOBJ_4.TILE_ALL mismatch");
+        check(got_swap == want_swap, "TEX_MEMOBJ_3.SWAP mismatch");
+        check(got_min_slice == want_min_slice, "TEX_MEMOBJ_7.MIN_ARRAY_SLIZE_OFFSET mismatch");
+        if (expect_min_line_from_t63) {
+            check(got_line_bits == t63.pixel_pitch * 8u, "TEX_MEMOBJ_6.TEX_LINE_OFFSET mismatch");
+            check(got_min_line == t63.pitchalign_rel, "TEX_MEMOBJ_6.MIN_LINE_OFFSET mismatch");
+        }
+    };
+
+    /* Narrow color TILE6_3 (width < 16) — Dock blur / mip tail case. */
+    check_cabi_desc(8u, 8u, 1u, 1u, NM_FMT_BGRA8_UNORM, NM_LAYOUT_TILED_6_3, NM_A740_TEX_2D,
+                    NMV2_TILE6_3, 1u, NMV2_SWAP_WZYX, 0u, true);
+    check_cabi_desc(256u, 256u, 1u, 1u, NM_FMT_RGBA16_FLOAT, NM_LAYOUT_TILED_6_3, NM_A740_TEX_2D,
+                    NMV2_TILE6_3, 1u, NMV2_SWAP_WZYX, 0u, true);
+    check_cabi_desc(64u, 40u, 1u, 1u, NM_FMT_RG8_UNORM, NM_LAYOUT_TILED_6_3, NM_A740_TEX_2D,
+                    NMV2_TILE6_3, 1u, NMV2_SWAP_WZYX, 0u, true);
+    /* 3D texture must keep MIN_ARRAY_SLIZE_OFFSET=1 (4096 >> 12). */
+    check_cabi_desc(32u, 32u, 4u, 1u, NM_FMT_RGBA8_UNORM, NM_LAYOUT_TILED_6_3, NM_A740_TEX_3D,
+                    NMV2_TILE6_3, 1u, NMV2_SWAP_WZYX, 1u, true);
+    /* Linear 2D texture must keep TILE_ALL=0 and MIN_ARRAY_SLIZE_OFFSET=0. */
+    check_cabi_desc(32u, 32u, 1u, 1u, NM_FMT_RGBA8_UNORM, NM_LAYOUT_LINEAR, NM_A740_TEX_2D,
+                    NMV2_TILE6_LINEAR, 0u, NMV2_SWAP_WZYX, 0u, false);
+
+    /* 2. nmv2_pm4_pack_tex_desc_a830: TILE_ALL=1 for 1-mip and multi-mip TILE6_3;
+     * pins the documented fix14 §1B B3b divergence (MIN_LINE_OFFSET=0 on 1-mip,
+     * pitchalign_rel on multi-mip). */
+    {
+        NmA830Tiled63Layout t63{};
+        check(nm_a830_compute_tiled63_layout(8u, 8u, NM_FMT_BGRA8_UNORM, 1u, 1u, &t63) == NM_EMIT_OK,
+              "narrow bgra8 layout");
+        nmv2_bo_t bo{};
+        bo.handle = 1ULL;
+        bo.iova = 0x10000000ULL;
+        bo.size = t63.total_bo_bytes;
+        nmv2_surface_desc_t surf{};
+        surf.bo = &bo;
+        surf.width = 8u;
+        surf.height = 8u;
+        surf.depth = 1u;
+        surf.stride_bytes = t63.pixel_pitch;
+        surf.format = NMV2_FMT_BGRA8_UNORM;
+        surf.sample_count = 1u;
+        surf.mip_levels = 1u;
+        surf.array_layers = 1u;
+        surf.tiled = 1u;
+        uint32_t dw[NMV2_A830_TEX_DESC_DWORDS]{};
+        check(nmv2_pm4_pack_tex_desc_a830(&surf, dw) == NMV2_OK, "pack 1-mip narrow bgra8");
+        check((dw[4] & 0x3u) == NMV2_TILE6_3, "nmv2 1-mip tile_mode");
+        check(((dw[4] >> 4u) & 0x1u) == 1u, "nmv2 1-mip tile_all must be 1");
+        check(((dw[3] >> 8u) & 0x3u) == NMV2_SWAP_WZYX, "nmv2 1-mip swap must be WZYX");
+        check(((dw[6] >> 24u) & 0xFu) == 0u, "nmv2 1-mip min_line_offset pinned at 0");
+
+        surf.width = 32u;
+        surf.height = 32u;
+        surf.mip_levels = 4u;
+        check(nm_a830_compute_tiled63_layout(32u, 32u, NM_FMT_BGRA8_UNORM, 1u, 4u, &t63) == NM_EMIT_OK,
+              "multi-mip bgra8 layout");
+        surf.stride_bytes = t63.pixel_pitch;
+        bo.size = t63.total_bo_bytes;
+        check(nmv2_pm4_pack_tex_desc_a830(&surf, dw) == NMV2_OK, "pack multi-mip bgra8");
+        check(((dw[4] >> 4u) & 0x1u) == 1u, "nmv2 multi-mip tile_all must be 1");
+        check(((dw[6] >> 24u) & 0xFu) == t63.pitchalign_rel, "nmv2 multi-mip min_line_offset");
+    }
+
+    /* 3. RB_MRT_ARRAY_PITCH for 1x RG8 TILE6_3 uses h_align=32 (128x40 -> stride=256,
+     * aligned h=64 -> 16384 B >> 6 = 256; wrong h_align=16 would give h=48 -> 192). */
+    {
+        NmA830Tiled63Layout t63{};
+        check(nm_a830_compute_tiled63_layout(128u, 40u, NM_FMT_RG8_UNORM, 1u, 1u, &t63) == NM_EMIT_OK,
+              "rg8 128x40 layout");
+        check(t63.pixel_pitch == 256u && t63.pixel_height_aligned == 64u, "rg8 128x40 expected 256x64");
+        std::vector<uint32_t> words(2048u, 0u);
+        nmv2_bo_t ib_bo{1ULL, 0x20000000ULL, words.size() * 4ULL};
+        nmv2_bo_t rt_bo{2ULL, 0x30000000ULL, t63.total_bo_bytes};
+        nmv2_pm4_stream_t stream{};
+        check(nmv2_pm4_init(&stream, words.data(), static_cast<uint32_t>(words.size()),
+                            &ib_bo, ib_bo.iova) == NMV2_OK, "pm4_init rg8");
+        nmv2_render_pass_desc_t rp{};
+        rp.render_width = 128u;
+        rp.render_height = 40u;
+        rp.sample_count = 1u;
+        rp.color_count = 1u;
+        rp.color[0].surface.bo = &rt_bo;
+        rp.color[0].surface.width = 128u;
+        rp.color[0].surface.height = 40u;
+        rp.color[0].surface.depth = 1u;
+        rp.color[0].surface.stride_bytes = t63.pixel_pitch;
+        rp.color[0].surface.format = NMV2_FMT_RG8_UNORM;
+        rp.color[0].surface.sample_count = 1u;
+        rp.color[0].surface.mip_levels = 1u;
+        rp.color[0].surface.array_layers = 1u;
+        rp.color[0].surface.tiled = 1u;
+        rp.color[0].load_action = NMV2_LOAD_LOAD;
+        rp.color[0].store_action = NMV2_STORE_STORE;
+        nmv2_gmem_plan_t plan{};
+        plan.valid = 1u;
+        plan.use_gmem = 0u;
+        check(nmv2_pm4_emit_render_pass_begin_planned(&stream, &rp, &plan) == NMV2_OK,
+              "emit rg8 sysmem rp");
+        uint32_t mrt[6]{};
+        const int idx = find_type4_pkt(words.data(), stream.word_count,
+                                       NMV2_REG_A6XX_RB_MRT_BUF_INFO(0), 6u, mrt);
+        check(idx >= 0, "RB_MRT_BUF_INFO(0) emitted for rg8");
+        if (idx >= 0) {
+            check(mrt[2] == 256u, "RG8 128x40 RB_MRT_ARRAY_PITCH must be 256 (h_align=32)");
+        }
+    }
+
+    /* 4 & 5. A2D SP_A2D_OUTPUT_INFO & RB_A2D_BLT_CNTL.COPY (bit 30). */
+    auto run_a2d = [&](nmv2_pixel_format_t fmt, uint32_t src_tiled, uint32_t dst_tiled,
+                       uint32_t *out_blt_cntl, uint32_t *out_sp_a2d) -> bool {
+        NmA830Tiled63Layout t63{};
+        const uint16_t nm_fmt =
+            (fmt == NMV2_FMT_BGR10A2_UNORM) ? NM_FMT_BGR10A2_UNORM :
+            (fmt == NMV2_FMT_RGBA16_FLOAT)  ? NM_FMT_RGBA16_FLOAT  :
+            (fmt == NMV2_FMT_RG11B10_FLOAT) ? NM_FMT_RG11B10_FLOAT : NM_FMT_RGBA8_UNORM;
+        if (nm_a830_compute_tiled63_layout(64u, 64u, nm_fmt, 1u, 1u, &t63) != NM_EMIT_OK) {
+            return false;
+        }
+        std::vector<uint32_t> words(2048u, 0u);
+        nmv2_bo_t ib_bo{1ULL, 0x20000000ULL, words.size() * 4ULL};
+        nmv2_bo_t sbo{2ULL, 0x30000000ULL, t63.total_bo_bytes};
+        nmv2_bo_t dbo{3ULL, 0x40000000ULL, t63.total_bo_bytes};
+        nmv2_pm4_stream_t stream{};
+        if (nmv2_pm4_init(&stream, words.data(), static_cast<uint32_t>(words.size()),
+                          &ib_bo, ib_bo.iova) != NMV2_OK) {
+            return false;
+        }
+        nmv2_surface_desc_t src{};
+        src.bo = &sbo; src.width = 64u; src.height = 64u; src.depth = 1u;
+        src.stride_bytes = t63.pixel_pitch; src.format = fmt;
+        src.sample_count = 1u; src.mip_levels = 1u; src.array_layers = 1u;
+        src.tiled = src_tiled;
+        nmv2_surface_desc_t dst = src;
+        dst.bo = &dbo; dst.tiled = dst_tiled;
+        nmv2_rect_t r{0u, 0u, 64u, 64u};
+        if (nmv2_pm4_emit_blit_2d_surfaces(&stream, &src, &r, &dst, &r, false) != NMV2_OK) {
+            return false;
+        }
+        uint32_t b = 0u, s = 0u;
+        if (find_type4_pkt(words.data(), stream.word_count,
+                           NMV2_REG_A6XX_RB_A2D_BLT_CNTL, 1u, &b) < 0 ||
+            find_type4_pkt(words.data(), stream.word_count,
+                           NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO, 1u, &s) < 0) {
+            return false;
+        }
+        *out_blt_cntl = b;
+        *out_sp_a2d = s;
+        return true;
+    };
+
+    uint32_t blt = 0u, sp = 0u;
+    check(run_a2d(NMV2_FMT_BGR10A2_UNORM, 1u, 1u, &blt, &sp), "a2d bgr10a2");
+    check(((sp >> 3u) & 0xFFu) == NMV2_FMT6_16_16_16_16_FLOAT,
+          "BGR10A2 SP_A2D_OUTPUT_INFO must encode FMT6_16_16_16_16_FLOAT");
+    check((sp & 0x1u) == 0u, "BGR10A2 SP_A2D_OUTPUT_INFO HALF_PRECISION must be 0");
+
+    check(run_a2d(NMV2_FMT_RGBA16_FLOAT, 1u, 1u, &blt, &sp), "a2d rgba16f");
+    check(((sp >> 3u) & 0xFFu) == NMV2_FMT6_16_16_16_16_FLOAT && (sp & 0x1u) == 1u,
+          "RGBA16F SP_A2D_OUTPUT_INFO must encode FMT6_16_16_16_16_FLOAT + HALF_PRECISION=1");
+
+    check(run_a2d(NMV2_FMT_RG11B10_FLOAT, 1u, 1u, &blt, &sp), "a2d rg11b10f");
+    check(((sp >> 3u) & 0xFFu) == NMV2_FMT6_11_11_10_FLOAT && (sp & 0x1u) == 1u,
+          "RG11B10F SP_A2D_OUTPUT_INFO must encode FMT6_11_11_10_FLOAT + HALF_PRECISION=1");
+
+    check(run_a2d(NMV2_FMT_RGBA8_UNORM, 1u, 0u, &blt, &sp), "a2d rgba8 tiled->linear");
+    check(((blt >> 30u) & 0x1u) == 0u, "TILE6_3->LINEAR must clear RB_A2D_BLT_CNTL.COPY");
+
+    check(run_a2d(NMV2_FMT_RGBA8_UNORM, 0u, 1u, &blt, &sp), "a2d rgba8 linear->tiled");
+    check(((blt >> 30u) & 0x1u) == 0u, "LINEAR->TILE6_3 must clear RB_A2D_BLT_CNTL.COPY");
+
+    check(run_a2d(NMV2_FMT_RGBA8_UNORM, 0u, 0u, &blt, &sp), "a2d rgba8 linear->linear");
+    check(((blt >> 30u) & 0x1u) == 1u, "LINEAR->LINEAR same-format RGBA8 keeps COPY=1");
+
+    if (failures == 0) {
+        std::printf("[PASS] tiled63_color_hardening: TPL1 TILE_ALL/MIN_LINE_OFFSET/MIN_SLICE, "
+                    "RG8 h_align=32, SP_A2D_OUTPUT_INFO, and A2D COPY verified\n");
+    }
+    return failures;
+}
+
 int main() {
     int astcFailures = 0;
     /* ASTC 4x4 @256x256: 64 blocks/row * 16B = 1024B pitch, 64 block rows -> exactly 64 KiB. */
@@ -1959,6 +2189,7 @@ int main() {
     run_unpadded_linear_color("unpadded_linear_load_demotes_by_16x4", NM_LOAD_ACTION_LOAD, ExpectMode::Sysmem, 1ULL);
     failures += run_case_uav_wfi_defaults();
     failures += run_case_tiled63_bgra8_swap_wzyx();
+    failures += run_case_tiled63_color_hardening();
     failures += run_case_b3a_b2_defaults();
     failures += run_case_caps_honest_apple_families();
     failures += run_case_src1_dual_src_blend();

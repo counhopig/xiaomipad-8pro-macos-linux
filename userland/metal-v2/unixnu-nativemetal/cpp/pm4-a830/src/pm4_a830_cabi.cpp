@@ -3862,7 +3862,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             tp.mip_levels = 1u;
                             tp.sample_count = rp.sample_count;
                             tp.pixel_format = att.pixel_format;
-                            tp.layout = att.layout;
+                            /* Use effective surface tiling (scanout overrides may force linear). */
+                            tp.layout = rp.color[rt].surface.tiled ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
                             tp.tex_type = (rp.sample_count > 1u) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
                             NmEmitStatus tst = nm_a830_pack_texture_descriptor(&tp, fb_info.tex_desc[rt]);
                             if (tst != NM_EMIT_OK) {
