@@ -514,7 +514,7 @@ def _copy_kept(rev, path):
     return blob is not None and blob.strip() in _blobs(rev)
 
 
-QUOTED_INCLUDE = re.compile(r'^\s*#\s*include\s*"([^"]+)"')
+QUOTED_INCLUDE = re.compile(r'^\s*#\s*(?:include|import)\s*"([^"]+)"')
 
 
 def _in_tree(rev, path):
@@ -597,10 +597,22 @@ def _run_from(rev, path, seen=()):
     return False
 
 
+def _module_removed(rev, path):
+    """Whether rev removes, whole, the directory of code a test sits in or whose tests/ holds it."""
+    here = os.path.dirname(path)
+    module = os.path.dirname(here) if os.path.basename(here) in TEST_DIRS else here
+    if not module or _in_tree(rev, module):
+        return False
+    listed = git('ls-tree', '-r', '--name-only', f'{rev}^', '--', module + '/', check=False) or ''
+    return any(not is_test(other) for other in listed.splitlines())
+
+
 def _guards_live_code(rev, path):
     """A test deleted at rev that guarded code still running: something rev keeps ran it, and all it builds is still
-    there. A test nothing ran cannot fail, and one whose code goes with it has nothing left to check."""
-    return _run_from(rev, path) and all(_in_tree(rev, s) for s in _subjects(f'{rev}^', path, {path}))
+    there. A test nothing ran cannot fail, and one whose code goes with it, named or as the whole directory it tests,
+    has nothing left to check."""
+    return (not _module_removed(rev, path) and _run_from(rev, path)
+            and all(_in_tree(rev, s) for s in _subjects(f'{rev}^', path, {path})))
 
 
 IDENTIFIER = re.compile(r'\b[A-Za-z_]\w{2,}\b')
