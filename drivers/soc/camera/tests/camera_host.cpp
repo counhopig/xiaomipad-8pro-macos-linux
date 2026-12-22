@@ -1522,7 +1522,6 @@ struct LiveRun {
     opt.pattern = false;
     opt.ae = false;
     opt.live = true;
-    opt.pollUs = 5000;   // 5 ms simulated poll keeps ASan guard scans fast without changing 33 ms frame timing
     r.b.strictWmOff = true;
     r.ops.liveLimit = 8;
   }
@@ -1913,7 +1912,6 @@ static void testSmmuL3ScatterGatherAndLifecycle() {
       opt.pattern = false;
       opt.ae = false;
       opt.live = true;
-      opt.pollUs = 5000;
       r.ops.liveFrames = 0;
       r.ops.liveLimit = 4;
       r.ops.liveSequence = 0;
