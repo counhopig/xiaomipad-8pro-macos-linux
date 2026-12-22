@@ -405,6 +405,60 @@ class McaPump {
     bool needPdoRefresh_ = false;
     uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0;
     uint64_t mippsWaitUntil_ = 0;
+    // Guard against pre-switching set-start -> detach hard-reset loops across rapid reconnects.
+    // Reuses ChargePumpSession.c RETRY_OTHER_MS (30s) window and RETRY_TAPER_MS (5m) backoff,
+    // and McaPumpBus::recent (5s) continuous disconnect window to tell hard-reset from unplug.
+    static constexpr uint64_t kDetachRetryWindowMs = 30000u;
+    static constexpr uint64_t kDetachBackoffMs = 300000u;
+    static constexpr uint64_t kTrueUnplugClearMs = 5000u; // McaControl.h:274 McaPumpBus::recent
+    static constexpr uint8_t  kDetachFailLimit = 2u;
+    struct StartDetachGuard {
+        uint32_t minMv = 0, maxMv = 0, ma = 0;
+        uint8_t fails = 0;
+        uint64_t lastFailMs = 0, suppressUntilMs = 0, detachedSinceMs = 0;
+        bool matches(uint32_t lo, uint32_t hi, uint32_t cur) const {
+            return ma != 0 && minMv == lo && maxMv == hi && ma == cur;
+        }
+        bool suppressed(uint64_t now, uint32_t lo, uint32_t hi, uint32_t cur) const {
+            return suppressUntilMs && now < suppressUntilMs && matches(lo, hi, cur);
+        }
+        void noteDetachState(bool connected, uint64_t now) {
+            if (!connected) {
+                if (!detachedSinceMs) detachedSinceMs = now;
+            } else if (detachedSinceMs) {
+                if (now >= detachedSinceMs && now - detachedSinceMs >= kTrueUnplugClearMs) {
+                    clearOnProgress();
+                }
+                detachedSinceMs = 0;
+            }
+        }
+        bool recordEarlyDetach(uint64_t now, uint32_t lo, uint32_t hi, uint32_t cur) {
+            if (!cur) return false;
+            if (!matches(lo, hi, cur) || !lastFailMs || now < lastFailMs ||
+                now - lastFailMs > kDetachRetryWindowMs) {
+                minMv = lo; maxMv = hi; ma = cur;
+                fails = 1;
+            } else if (fails < 255) {
+                ++fails;
+            }
+            lastFailMs = now;
+            if (fails >= kDetachFailLimit) {
+                suppressUntilMs = now + kDetachBackoffMs;
+                return true;
+            }
+            return false;
+        }
+        void clearOnProgress() {
+            minMv = maxMv = ma = 0;
+            fails = 0;
+            lastFailMs = suppressUntilMs = 0;
+        }
+    } startDetach_{};
+    uint32_t sessionOfferLo_ = 0, sessionOfferHi_ = 0, sessionOfferMa_ = 0;
+    uint32_t lastReqMv_ = 0, lastReqMa_ = 0;
+    bool sessionReachedSwitching_ = false;
+    bool startDetachSuppressed_ = false;
+
     McaPumpOffer offer_{};
     uint32_t peakBusMw_ = 0, peakVbusMv_ = 0, peakIbusMa_ = 0;
     int32_t peakIbatMa_ = 0;
@@ -482,8 +536,16 @@ class McaPump {
         return mapped;
     }
 
+    static bool isPrivateXiaomiApdo(uint32_t lo, uint32_t hi, uint32_t ma) {
+        // Xiaomi private MiPPS APDOs advertise a 3.6 V floor with >3 A current
+        // (e.g. Xiaomi 45W C2C: 3600/11000/4100). Standard USB PD PPS starts at
+        // 3.3 V or 5.0 V (e.g. Cuktech 10 mini: 5000/11000/5000).
+        return lo == 3600u && hi >= 9000u && hi <= 21000u && ma > 3000u;
+    }
+
     static bool bestApdo(const Sm8750ChargeContract &c, const uint32_t (*unmapped)[3],
-                         uint32_t &minMv, uint32_t &maxMv, uint32_t &ma) {
+                         uint32_t &minMv, uint32_t &maxMv, uint32_t &ma,
+                         bool allowPrivateUnmapped = true) {
         minMv = maxMv = ma = 0;
         if (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.pdos) {
             for (unsigned i = 0; i < c.pdos && i < 7; ++i) {
@@ -501,6 +563,7 @@ class McaPump {
             for (unsigned i = 0; i < 7; ++i) {
                 const uint32_t lo = unmapped[i][0], hi = unmapped[i][1], cur = unmapped[i][2];
                 if (!lo || lo >= hi) continue;
+                if (!allowPrivateUnmapped && isPrivateXiaomiApdo(lo, hi, cur)) continue;
                 if (lo >= 3300 && hi >= 9000 && hi <= 21000 && cur >= 1500 && cur <= 6350) {
                     const uint32_t clamped = cur > 6000u ? 6000u : cur;
                     if (clamped > ma) { minMv = lo; maxMv = hi; ma = clamped; }
@@ -598,6 +661,7 @@ public:
             mippsAttempted_ = false;
         }
         const bool connected = c.connected && c.sink;
+        startDetach_.noteDetachState(connected, now);
         const int32_t liveVbusMv = m ? int32_t(m->uv / 1000u) : (hw_.adc().valid ? hw_.adc().vbus_mv : 0);
         const bool sourceKnown = connected && (c.pd || (m && m->type >= 1));
         if (hwLatch_.observeLink(connected, liveVbusMv, now, sourceKnown, c.pd)) {
@@ -733,7 +797,7 @@ public:
             const auto rows = o.grouped ? source.unmapped(c,now,&at) : nullptr;
             uint32_t lo, hi, ma;
             if (!o.same(now,svc,c) || o.observed != (o.grouped ? at : c.updated_ms) ||
-                !bestApdo(c,rows,lo,hi,ma) || lo != o.minMv || hi != o.maxMv || ma != o.ma) return 0;
+                !bestApdo(c,rows,lo,hi,ma,pdVerified_) || lo != o.minMv || hi != o.maxMv || ma != o.ma) return 0;
             if (o.grouped && until > at+5000) until = at+5000;
             if (p == kPropPps) {
                 const unsigned mv = (v >> 16)*20u, req = (v & 65535u)*50u;
@@ -1057,13 +1121,19 @@ public:
 
         // Only a running session can bridge a temporary absence in the same publication.
         bool offerLive = false;
+        startDetachSuppressed_ = false;
         const bool held = sameSession && st_.active_src == PIANO_CPS_SRC_PPS;
         const bool bridgeOk = held && canBridgeOffer(now, serviceGen, c);
         uint32_t lo = 0, hi = 0, ma = 0;
-        if ((admission || held) && c.pd && c.rdo && !c.notify_pending && bestApdo(c, unmapped, lo, hi, ma)) {
-            offer_ = {serviceGen, c.generation, c.seq, c.rdo, lo, hi, ma, c.valid ? c.updated_ms : sourceAt, !c.valid};
-            if (!offer_.same(now, serviceGen, c)) offer_ = {};
-            else offerLive = true;
+        if ((admission || held) && c.pd && c.rdo && !c.notify_pending && bestApdo(c, unmapped, lo, hi, ma, pdVerified_)) {
+            if (!held && startDetach_.suppressed(now, lo, hi, ma)) {
+                offer_ = {};
+                startDetachSuppressed_ = true;
+            } else {
+                offer_ = {serviceGen, c.generation, c.seq, c.rdo, lo, hi, ma, c.valid ? c.updated_ms : sourceAt, !c.valid};
+                if (!offer_.same(now, serviceGen, c)) offer_ = {};
+                else offerLive = true;
+            }
         } else if (!held || (!c.notify_pending && (c.valid || unmapped)) || !bridgeOk) {
             offer_ = {};
         }
@@ -1233,6 +1303,26 @@ public:
             ownerService_ = serviceGen;
             ownerPd_ = c.pd;
             disconnected_ = uncertain_ = false;
+            sessionOfferLo_ = offer_.minMv;
+            sessionOfferHi_ = offer_.maxMv;
+            sessionOfferMa_ = offer_.ma;
+            lastReqMv_ = lastReqMa_ = 0;
+            sessionReachedSwitching_ = false;
+        }
+        if (st_.req_mv != 0) {
+            lastReqMv_ = st_.req_mv;
+            lastReqMa_ = st_.req_ma;
+        }
+        if ((plan_.events & PIANO_CPS_EV_ENABLED) ||
+            (st_.state >= PIANO_CPS_OPENING && st_.state <= PIANO_CPS_CV)) {
+            sessionReachedSwitching_ = true;
+            startDetach_.clearOnProgress();
+        }
+        if ((plan_.events & PIANO_CPS_EV_EXIT) && st_.exit_reason == PIANO_CPS_EXIT_DETACH &&
+            !sessionReachedSwitching_ && sessionOfferMa_ != 0) {
+            if (startDetach_.recordEarlyDetach(now, sessionOfferLo_, sessionOfferHi_, sessionOfferMa_)) {
+                trace("set-start-detach-backoff");
+            }
         }
         McaPumpOffer source = offer_;
         if (!c.pd) source = {serviceGen,c.generation,c.seq,c.rdo,0,0,0,c.updated_ms,false};
@@ -1292,12 +1382,14 @@ public:
 
         // 5. Compact state transition trace for diagnostics.
         if (st_.state != was || plan_.events) {
+            const uint32_t traceMv = st_.req_mv ? st_.req_mv : ((plan_.events & PIANO_CPS_EV_EXIT) ? lastReqMv_ : 0u);
+            const uint32_t traceMa = st_.req_ma ? st_.req_ma : ((plan_.events & PIANO_CPS_EV_EXIT) ? lastReqMa_ : 0u);
             char line[240];
             if (st_.exit_faults && poll == Sc8541Hw::PollResult::Protection && drv_.stat_valid) {
                 const uint8_t *s = drv_.stat;
                 snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x st=%02x%02x%02x%02x%02x/%02x%02x%02x%02x%02x",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
-                         st_.req_mv, st_.req_ma, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
+                         traceMv, traceMa, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
                          hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
                          y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults,
                          s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]);
@@ -1305,7 +1397,7 @@ public:
                        st_.exit_reason == PIANO_CPS_EXIT_CONTRACT) {
                 snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x ce=%u sv=%u unm=%u stg=%u w=%u n=%u unc=%u g=%u q=%u",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
-                         st_.req_mv, st_.req_ma, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
+                         traceMv, traceMa, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
                          hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
                          y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults,
                          c.connector_event, c.status_valid, c.unmapped, c.stage, c.wanted, c.notify_pending,
@@ -1313,7 +1405,7 @@ public:
             } else {
                 snprintf(line, sizeof(line), "%s->%s ev=%x v=%u i=%u bus=%d/%d vout=%d vbat=%d/%d ibat=%d/%d ex=%s f=%x",
                          piano_cp_state_name(was), piano_cp_state_name(st_.state), plan_.events,
-                         st_.req_mv, st_.req_ma, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
+                         traceMv, traceMa, hw_.adc().vbus_mv, hw_.adc().ibus_ma,
                          hw_.adc().vout_mv, hw_.adc().vbat_mv, y.vbat_max_mv,
                          y.ibat_a_ma, y.ibat_b_ma, piano_cp_exit_name(st_.exit_reason), st_.exit_faults);
             }
@@ -1394,6 +1486,8 @@ public:
         put("BudgetMa", !pdVerified_ && drv_.source_budget_ma > PIANO_CP_BUDGET_STANDARD_MA ?
                         PIANO_CP_BUDGET_STANDARD_MA : drv_.source_budget_ma);
         put("Faults", st_.exit_faults);
+        put("StartDetachFails", startDetach_.fails);
+        put("StartDetachSuppressed", startDetachSuppressed_ ? 1u : 0u);
         put("AdcValid", hw_.adc().valid);
         if (hw_.adc().valid) {
             put("AdcVbusMv", uint32_t(hw_.adc().vbus_mv > 0 ? hw_.adc().vbus_mv : 0));

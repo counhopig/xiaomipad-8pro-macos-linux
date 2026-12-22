@@ -845,12 +845,148 @@ static void statusAdvanceAndRetry() {
     }
 }
 
+static void xiaomi45wAndDetachBackoff() {
+    auto stepRows = [](Session &s, const uint32_t rows[7][3], unsigned ms = 250) {
+        s.now += ms;
+        if (!s.source.notify_pending) {
+            ++s.source.seq;
+            s.source.updated_ms = s.now;
+        }
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.measure(s.now, s.service, s.source, s.sample.ua ? &s.sample : nullptr, s.now);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                    McaPumpStamp{1, 1, 0, 1, true}, [&s]() { return s.pump.guardStop(); });
+        s.drain();
+    };
+    auto reportPair = [](const McaPump &p, const char *k) -> uint32_t {
+        uint32_t val = 0;
+        p.report([&](const char *key, uint32_t v) { if (!strcmp(key, k)) val = v; },
+                 [](const char *, const char *) {});
+        return val;
+    };
+
+    // 1. Xiaomi 45W C2C (3600/11000/4100 + 5000/5000/3000 + 9000/9000/3000, MiPpsKeys=0, unmapped):
+    // McaPump must skip the unauthenticated private 3600 mV APDO on the first tick, leaving
+    // McaPolicy free to negotiate standard PD 9V/3A with zero detach resets.
+    {
+        Session s;
+        const uint32_t mi45[7][3] = {
+            {3600, 11000, 4100},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+        };
+        s.source.rdo = 0x3301f452u;
+        s.sample.uv = 4980000;
+        s.sample.type = PIANO_CHG_T_PPS;
+        for (int i = 0; i < 20; ++i) stepRows(s, mi45);
+        assert(s.in("idle") && !s.requests && !s.pump.ownsVolt() && !s.pump.mayStart());
+        McaDecision d{"pps-ask"};
+        d.safe = true;
+        d.askHvKind = HvKind::Pps;
+        d.ppsWord = encodePpsWord(9000u, 3000u);
+        s.pump.deferBuckPps(d, 500u);
+        assert(d.askHvKind == HvKind::Pps && d.ppsWord == encodePpsWord(9000u, 3000u));
+    }
+
+    // 2. Generic set-start -> detach loop breaker: 2 rapid pre-switching detaches on the same
+    // fingerprint (3300/11000/4100) suppress 2:1 pump and let McaPolicy take 9V/3A; a different
+    // fingerprint (Cuktech 10 mini 5000/11000/5000) is unaffected, and a >=5s unplug clears backoff.
+    {
+        Session s;
+        const uint32_t quirky[7][3] = {
+            {3300, 11000, 4100},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+        };
+        const uint32_t cuktech[7][3] = {
+            {5000, 11000, 5000},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+        };
+        auto hitSetStartThenDetach = [&]() {
+            s.sample.uv = 5000000;
+            s.source.connected = s.source.sink = 1;
+            stepRows(s, quirky, PIANO_CPS_MCA_WAKE_SETTLE_MS);
+            for (int i = 0; i < 10 && !s.in("set-start"); ++i) stepRows(s, quirky);
+            assert(s.in("set-start"));
+            // Send first PPS request so lastReqMv_/lastReqMa_ are populated, then drop the link.
+            stepRows(s, quirky);
+            s.source.connected = s.source.sink = 0;
+            stepRows(s, quirky, 200);
+            for (int i = 0; i < 6 && !s.in("idle"); ++i) stepRows(s, quirky, PIANO_CP_GUARD_MS);
+            assert(s.in("idle"));
+        };
+
+        hitSetStartThenDetach();
+        assert(reportPair(s.pump, "StartDetachFails") == 1u);
+        assert(!strstr(s.pump.traceText(), "v=0 i=0 ex=detach"));
+
+        // Rapid reconnect (<5s): 2nd set-start -> detach triggers backoff.
+        s.source.connected = s.source.sink = 1;
+        stepRows(s, quirky, 1200);
+        hitSetStartThenDetach();
+        assert(reportPair(s.pump, "StartDetachFails") == 2u);
+        assert(strstr(s.pump.traceText(), "set-start-detach-backoff") != nullptr);
+
+        // Rapid reconnect again: pump must stay suppressed and yield to McaPolicy.
+        s.source.connected = s.source.sink = 1;
+        stepRows(s, quirky, 1200);
+        stepRows(s, quirky, PIANO_CPS_MCA_WAKE_SETTLE_MS);
+        assert(s.in("idle") && !s.pump.mayStart() && reportPair(s.pump, "StartDetachSuppressed") == 1u);
+        McaDecision d{"pps-ask"};
+        d.safe = true;
+        d.askHvKind = HvKind::Pps;
+        d.ppsWord = encodePpsWord(9000u, 3000u);
+        s.pump.deferBuckPps(d, 500u);
+        assert(d.askHvKind == HvKind::Pps && d.ppsWord != 0);
+
+        // Different charger fingerprint (Cuktech 10 mini 5000/11000/5000) is never blocked.
+        s.source.connected = s.source.sink = 0;
+        stepRows(s, cuktech, 500);
+        s.source.connected = s.source.sink = 1;
+        stepRows(s, cuktech, 500);
+        stepRows(s, cuktech, PIANO_CPS_MCA_WAKE_SETTLE_MS);
+        for (int i = 0; i < 6 && s.in("idle"); ++i) stepRows(s, cuktech);
+        assert((s.in("buck-hold") || s.in("set-start")) && reportPair(s.pump, "StartDetachSuppressed") == 0u);
+        s.source.connected = s.source.sink = 0;
+        stepRows(s, cuktech, 200);
+        for (int i = 0; i < 6 && !s.in("idle"); ++i) stepRows(s, cuktech, PIANO_CP_GUARD_MS);
+
+        // True long unplug (>=5s) clears backoff so quirky fingerprint may retry.
+        Session s2;
+        s2.sample.uv = 5000000;
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            s2.source.connected = s2.source.sink = 1;
+            stepRows(s2, quirky, PIANO_CPS_MCA_WAKE_SETTLE_MS);
+            for (int i = 0; i < 10 && !s2.in("set-start"); ++i) stepRows(s2, quirky);
+            assert(s2.in("set-start"));
+            s2.source.connected = s2.source.sink = 0;
+            stepRows(s2, quirky, 200);
+            for (int i = 0; i < 6 && !s2.in("idle"); ++i) stepRows(s2, quirky, PIANO_CP_GUARD_MS);
+        }
+        assert(reportPair(s2.pump, "StartDetachFails") == 2u);
+        s2.source.connected = s2.source.sink = 0;
+        stepRows(s2, quirky, 6000);
+        s2.source.connected = s2.source.sink = 1;
+        stepRows(s2, quirky, 250);
+        assert(reportPair(s2.pump, "StartDetachFails") == 0u);
+    }
+
+    // 3. Cuktech 10 mini (5000/11000/5000, MiPpsKeys=0) retains full 2:1 charge pump operation.
+    {
+        Session c;
+        c.reach("cc");
+        assert(c.in("cc") && Bus::on());
+    }
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
     missedSleep();
     firstPps();
     beforeStart();
+    xiaomi45wAndDetachBackoff();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);
