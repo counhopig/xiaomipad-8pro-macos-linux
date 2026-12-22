@@ -39,6 +39,7 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IONotifier.h>
 #include <IOKit/hidevent/IOHIDEventService.h>
 #include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSBoolean.h>
@@ -56,6 +57,7 @@
 #include <machine/machine_routines.h>
 #include <Sm8750AdspContract.h>
 #include <Sm8750PowerContract.h>
+#include "SensorsWatch.h"
 extern "C" {
 #include "FatVolume.h"
 #include "SensorsAddon.h"
@@ -801,55 +803,30 @@ void ssClosePort(void *, int stream)
   gStreamServer[stream] = Sm8750QrtrServer{};
 }
 
-// The services whose properties are the streams' conditions, found by class:
-// looked up every 2 s for 2 minutes, then every 30 s; retained once found. Their property-change messages (NativeGopDisplay's
-// sm8750-display-power, PianoKeyboard's cover) wake the main thread at once; the properties are read on each of its passes.
-struct Watched {
-  const char *cls;
-  IOService *service;
-  uint64_t next;
-  unsigned lookups;
-  IONotifier *interest;
-};
-Watched gDisplay = {"NativeGopDisplay", nullptr, 0, 0, nullptr},
-        gKeyboard = {"PianoKeyboard", nullptr, 0, 0, nullptr};
+// The services whose properties are the streams' conditions, followed by publish notifications:
+// NativeGopDisplay through Sm8750DisplayFollow.h (sm8750-display-power), PianoKeyboard through gIOFirstPublishNotification
+// (piano-keyboard-attached / piano-keyboard-hall) and an interest notification registered on publication.
+sm8750sensors::ConditionWatch gWatch;
 
-// Runs in the sender's context (NativeGopDisplay's gated power change, PianoKeyboard's thread): only wakes the main thread.
-IOReturn conditionChanged(void *, void *, UInt32 type, IOService *, void *, vm_size_t)
+void conditionWake(void *)
 {
-  if (type == kIOMessageServicePropertyChange) wake(&gMainEvents, kEvConditions);
-  return kIOReturnSuccess;
+  wake(&gMainEvents, kEvConditions);
 }
 
-IOService *findServiceByClass(const char *cls)
+void conditionFound(void *, const char *cls, bool interested)
 {
-  if (!cls) return nullptr;
-  OSDictionary *matching = IOService::serviceMatching(cls);
-  IOService *service = matching ? IOService::copyMatchingService(matching) : nullptr;
-  OSSafeReleaseNULL(matching);
-  if (!service) {
-    IOService *provider = gSelf->getProvider();
-    OSIterator *it = provider ? provider->getChildIterator(gIOServicePlane) : nullptr;
-    while (OSObject *o = it ? it->getNextObject() : nullptr)
-      if (o->metaCast(cls) && (service = OSDynamicCast(IOService, o))) {
-        service->retain();
-        break;
-      }
-    OSSafeReleaseNULL(it);
-  }
-  return service;
+  note("streams: found %s (its properties are conditions of the streams%s)",
+       cls, interested ? ", its changes wake the thread" : "");
 }
 
-IOService *watched(Watched &w, uint64_t now)
+void startConditionWatches()
 {
-  if (w.service || now < w.next) return w.service;
-  w.next = now + (++w.lookups < 60 ? 2000 : 30000);
-  w.service = findServiceByClass(w.cls);
-  if (w.service) {
-    w.interest = w.service->registerInterest(gIOGeneralInterest, conditionChanged, nullptr, nullptr);
-    note("streams: found %s (its properties are conditions of the streams%s)", w.cls, w.interest ? ", its changes wake the thread" : "");
+  if (!gWatch.startDisplay(conditionWake, conditionFound, nullptr)) {
+    note("streams: failed to watch NativeGopDisplay");
   }
-  return w.service;
+  if (!gWatch.startKeyboard(conditionWake, conditionFound, nullptr)) {
+    note("streams: failed to watch PianoKeyboard");
+  }
 }
 
 // A number or boolean property of a watched service: its value, or fallback when absent.
@@ -865,11 +842,11 @@ int64_t property(IOService *s, const char *key, int64_t fallback)
 
 const char *gLightWhy = "?", *gAccelWhy = "?";
 
-SsConditions readConditions(uint64_t now)
+SsConditions readConditions()
 {
   SsConditions c;
-  IOService *display = watched(gDisplay, now), *keyboard = watched(gKeyboard, now);
-  c.display = int(property(display, "sm8750-display-power", -1));   // unknown (not yet published) counts as on
+  IOService *keyboard = gWatch.keyboard();
+  c.display = gWatch.displayState();   // unknown (not yet published) counts as on
   c.lid = int(property(keyboard, "piano-keyboard-hall", -1));
   c.attached = property(keyboard, "piano-keyboard-attached", 0) == 1;
   if (!gArgs.als) {
@@ -1246,6 +1223,7 @@ void Sm8750Sensors::run()
   if (gEngine) {   // joined once this loop runs, so that a sleep's kOff always finds the thread that acknowledges it
     const IOReturn r = sm8750power::join(this);
     note("streams: joined the power tree (%#x): a system sleep disables them first", r);
+    startConditionWatches();
   }
   for (;;) {
     waitEvents(&gMainEvents, waitMs);
@@ -1346,7 +1324,7 @@ uint32_t Sm8750Sensors::runStreams(uint64_t t, int state, int reason, const Sm87
     }
   }
   ss_from_list(gEngine, gClient);
-  const SsConditions c = readConditions(t);
+  const SsConditions c = readConditions();
   ss_conditions(gEngine, &c);
   if (asleep != engineAsleep) {
     engineAsleep = asleep;
