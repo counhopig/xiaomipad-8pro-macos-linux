@@ -82,7 +82,7 @@ sensors)
     ;;
 version)
     mkdir -p /run/esp
-    n=$(sgdisk --print "$DISK" | awk '$NF == "macos_esp" {print $1}')
+    n=$(sgdisk --print "$DISK" 2>/dev/null | awk '$NF == "macos_esp" {print $1}')
     test -n "$n"
     mount -t vfat -o ro "$DISK$n" /run/esp
     if [ -f /run/esp/EFI/DARWIN/VERSION ]; then cat /run/esp/EFI/DARWIN/VERSION; else echo unknown; fi

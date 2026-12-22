@@ -846,9 +846,16 @@ class Installer:
         text = self.channel.run('installer-device version')
         print('Installed VERSION: ' + text)
         print('Candidate VERSION: ' + self.manifest['version'])
-        try:
-            installed = json.loads(text)
-        except json.JSONDecodeError:
+        installed = None
+        for candidate in (text, *(line.strip() for line in reversed(text.splitlines()) if line.strip().startswith('{'))):
+            try:
+                parsed = json.loads(candidate)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(parsed, dict):
+                installed = parsed
+                break
+        if installed is None:
             return None
         if self.manifest.get('project_sha256'):
             before = installed.get('project_sha256') if isinstance(installed, dict) else None
