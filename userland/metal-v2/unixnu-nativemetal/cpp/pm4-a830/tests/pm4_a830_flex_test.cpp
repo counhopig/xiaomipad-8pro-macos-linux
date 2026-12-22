@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // fix13 Stage 1 §2A/§2E: A830 FlexRender/GMEM planner host tests.
 #include "pm4_a830/pm4_a830_cabi.h"
+#include "pm4_a830/pm4_a830_regs_ext.h"
 #include "pm4_a830/layout_a830.h"
 #include "pm4_a830/descriptors_a830.h"
 #include "native_metal/command_batch.h"
@@ -1971,6 +1972,293 @@ int main() {
     failures += run_case_maps_mt_b3_mixed_attachments();
     failures += run_case_maps_mt_b5_multitile_clip_isolation();
     failures += run_case_maps_mt_b6_indirect_sync();
+    {
+        auto count_reg_to_mem = [](const uint32_t *words, uint32_t n, uint32_t expected_reg,
+                                   uint64_t base_va, uint32_t max_slots,
+                                   uint32_t *out_bad_reg, uint32_t *out_bad_va) -> uint32_t {
+            uint32_t hits = 0u;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t h = words[i];
+                const uint32_t type = h >> 28u;
+                if (type == 7u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == PM4_A830_PKT_CP_REG_TO_MEM && cnt == 3u && i + 3u < n) {
+                        const uint32_t w0 = words[i + 1u];
+                        const uint32_t reg = w0 & 0x3FFFFu;
+                        const bool is64 = (w0 & (1u << 30u)) != 0u;
+                        const uint64_t va = static_cast<uint64_t>(words[i + 2u]) |
+                                            (static_cast<uint64_t>(words[i + 3u]) << 32u);
+                        if (!is64 || reg != expected_reg) {
+                            if (out_bad_reg) *out_bad_reg = reg;
+                        }
+                        if (base_va != 0ULL) {
+                            const bool aligned = ((va & 7ULL) == 0ULL);
+                            const bool in_range = (va >= base_va) &&
+                                                  (va < base_va + static_cast<uint64_t>(max_slots) * 8ULL);
+                            if (!aligned || !in_range) {
+                                if (out_bad_va) *out_bad_va = 1u;
+                            }
+                        }
+                        ++hits;
+                    }
+                    i += 1u + cnt;
+                } else if (type == 4u) {
+                    const uint32_t cnt = h & 0x7Fu;
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+
+        /* Build a mixed batch: GMEM RP (192x64 CLEAR+draw) + barrier + SYSMEM RP (256x128 LOAD+draw) + BLIT_FILL + BLIT_CBUF. */
+        BatchBuilder bb;
+        const uint64_t gmem_va = 0x10000000ULL;
+        const uint64_t sys_va  = 0x10200000ULL;
+        const uint64_t buf_va  = 0x10400000ULL;
+        const uint32_t g_stride = 192u * 4u;
+        const uint32_t s_stride = 256u * 4u;
+        bb.add_resource(gmem_va, static_cast<uint64_t>(g_stride) * 64ULL, NM_FMT_BGRA8_UNORM, 192u, 64u, g_stride);
+        bb.add_resource(sys_va, static_cast<uint64_t>(s_stride) * 128ULL, NM_FMT_BGRA8_UNORM, 256u, 128u, s_stride);
+
+        NmRenderPipelinePayload pso{};
+        pso.vs_instrlen = 2u; pso.fs_instrlen = 5u;
+        pso.vs_full_regs = 4u; pso.fs_full_regs = 6u; pso.fs_half_regs = 8u;
+        pso.vs_va = 0x20000000ULL; pso.fs_va = 0x20001000ULL;
+        pso.vs_out_count = 1u;
+        pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+        pso.blend_enable = 1u;
+        pso.color_write_mask = 0xFu;
+        pso.ps_output_regid = 0u;
+        pso.sample_count = 1u;
+        const uint32_t pso_off = append_payload(bb.payload, pso);
+
+        /* Pass 0: GMEM CLEAR+STORE with 1 blended draw */
+        NmRenderPassBeginPayload rp0{};
+        rp0.render_width = 192u; rp0.render_height = 64u; rp0.sample_count = 1u;
+        rp0.color_count = 1u; rp0.render_mode = NM_RENDER_MODE_GMEM;
+        rp0.colors[0].va = gmem_va; rp0.colors[0].size_bytes = static_cast<uint64_t>(g_stride) * 64ULL;
+        rp0.colors[0].width = 192u; rp0.colors[0].height = 64u; rp0.colors[0].stride_bytes = g_stride;
+        rp0.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp0.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp0.colors[0].load_action = NM_LOAD_ACTION_CLEAR; rp0.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp0.colors[0].sample_count = 1u;
+        bb.add_cmd(NM_CMD_BEGIN_PASS, append_payload(bb.payload, rp0), sizeof(rp0));
+        bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pso_off, sizeof(pso));
+        bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+        bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+
+        /* Explicit barrier between passes (host -> graphics so it is emitted) */
+        NmCommandRecord bar{};
+        bar.opcode = NM_CMD_BARRIER;
+        bar.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        bar.inline_args[0] = static_cast<uint64_t>(NM_STAGE_HOST);
+        bar.inline_args[1] = static_cast<uint64_t>(NM_STAGE_FRAGMENT);
+        bb.cmds.push_back(bar);
+
+        /* Pass 1: SYSMEM LOAD+STORE with 1 draw */
+        NmRenderPassBeginPayload rp1{};
+        rp1.render_width = 256u; rp1.render_height = 128u; rp1.sample_count = 1u;
+        rp1.color_count = 1u; rp1.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp1.colors[0].va = sys_va; rp1.colors[0].size_bytes = static_cast<uint64_t>(s_stride) * 128ULL;
+        rp1.colors[0].width = 256u; rp1.colors[0].height = 128u; rp1.colors[0].stride_bytes = s_stride;
+        rp1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp1.colors[0].layout = NM_LAYOUT_LINEAR;
+        rp1.colors[0].load_action = NM_LOAD_ACTION_LOAD; rp1.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp1.colors[0].sample_count = 1u;
+        bb.add_cmd(NM_CMD_BEGIN_PASS, append_payload(bb.payload, rp1), sizeof(rp1));
+        bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pso_off, sizeof(pso));
+        bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+        bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+
+        /* BLIT_FILL + BLIT_CBUF */
+        bb.add_cmd(NM_CMD_BLIT_FILL_BUFFER, 0u, 0u, buf_va, 256ULL, 0x11223344ULL);
+        bb.add_cmd(NM_CMD_BLIT_COPY_BUFFER, 0u, 0u, buf_va, buf_va + 256ULL, 128ULL);
+
+        const auto bytes = bb.finalize();
+        int pf = 0;
+
+        /* 1. Unarmed: 0 CP_REG_TO_MEM packets and profile_take returns 0. */
+        {
+            NmPm4SegmentedResult res{};
+            const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+            uint32_t bad_reg = 0u, bad_va = 0u;
+            const uint32_t r2m = count_reg_to_mem(res.words, res.word_count, 0x08E7u, 0ULL, 0u, &bad_reg, &bad_va);
+            NmPm4PassProfileEntry entries[8]{};
+            uint32_t tot = 99u, bs = 0u, be = 0u;
+            const uint32_t n = nm_pm4_a830_profile_take(entries, 8u, &tot, &bs, &be);
+            if (rc != NM_EMIT_OK || r2m != 0u || n != 0u || tot != 0u || bs != UINT32_MAX || be != UINT32_MAX) {
+                std::fprintf(stderr, "[FAIL] a830_prof_unarmed: rc=%d r2m=%u n=%u tot=%u bs=%u be=%u\n",
+                             static_cast<int>(rc), r2m, n, tot, bs, be);
+                ++pf;
+            }
+            nm_pm4_a830_result_free(&res);
+        }
+
+        /* 2. Invalid arm args (unaligned VA, max_slots < 2) must stay unarmed. */
+        {
+            nm_pm4_a830_profile_arm(0x30000004ULL, 64u);
+            NmPm4SegmentedResult res{};
+            const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+            const uint32_t r2m = count_reg_to_mem(res.words, res.word_count, 0x08E7u, 0ULL, 0u, nullptr, nullptr);
+            if (rc != NM_EMIT_OK || r2m != 0u) {
+                std::fprintf(stderr, "[FAIL] a830_prof_unaligned_guard: rc=%d r2m=%u\n", static_cast<int>(rc), r2m);
+                ++pf;
+            }
+            nm_pm4_a830_result_free(&res);
+
+            nm_pm4_a830_profile_arm(0x30000000ULL, 1u);
+            NmPm4SegmentedResult res2{};
+            const NmEmitStatus rc2 = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res2);
+            const uint32_t r2m2 = count_reg_to_mem(res2.words, res2.word_count, 0x08E7u, 0ULL, 0u, nullptr, nullptr);
+            if (rc2 != NM_EMIT_OK || r2m2 != 0u) {
+                std::fprintf(stderr, "[FAIL] a830_prof_small_slots_guard: rc=%d r2m=%u\n", static_cast<int>(rc2), r2m2);
+                ++pf;
+            }
+            nm_pm4_a830_result_free(&res2);
+        }
+
+        /* 3. Armed: emits 64-bit CP_REG_TO_MEM targeting A830 CP_ALWAYS_ON_COUNTER (0x08E7). */
+        {
+            constexpr uint64_t kTsVa = 0x30000000ULL;
+            constexpr uint32_t kMaxSlots = 64u;
+            nm_pm4_a830_profile_arm(kTsVa, kMaxSlots);
+            NmPm4SegmentedResult res{};
+            const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+            uint32_t bad_reg = 0u, bad_va = 0u;
+            const uint32_t r2m = count_reg_to_mem(res.words, res.word_count, 0x08E7u, kTsVa, kMaxSlots, &bad_reg, &bad_va);
+            NmPm4PassProfileEntry entries[8]{};
+            uint32_t tot = 0u, bs = UINT32_MAX, be = UINT32_MAX;
+            const uint32_t n = nm_pm4_a830_profile_take(entries, 8u, &tot, &bs, &be);
+            /* Expect 4 entries (GMEM RP, SYSMEM RP, BLIT_FILL, BLIT_CBUF) and 10 slots (batch start/end + 4*2). */
+            const bool shape_ok = (rc == NM_EMIT_OK) && (bad_reg == 0u) && (bad_va == 0u) &&
+                                  (r2m == 10u) && (tot == 10u) && (bs == 0u) && (be == 9u) && (n == 4u);
+            bool entries_ok = shape_ok;
+            if (shape_ok) {
+                entries_ok = entries_ok &&
+                    entries[0].kind == 1u && entries[0].width == 192u && entries[0].height == 64u &&
+                    entries[0].draws == 1u && entries[0].mrt == 1u && entries[0].tiles >= 1u &&
+                    entries[0].c0_fmt == NM_FMT_BGRA8_UNORM &&
+                    (entries[0].flags & (1u << 9)) != 0u &&  /* c0_store */
+                    (entries[0].flags & (1u << 11)) != 0u && /* blend */
+                    (entries[0].fs_stats & 0x3Fu) == 6u &&
+                    ((entries[0].fs_stats >> 6u) & 0x3Fu) == 8u &&
+                    (entries[0].fs_stats & (1u << 13u)) != 0u && /* W64 */
+                    ((entries[0].fs_stats >> 17u) & 0xFFu) == 5u &&
+                    entries[0].ts_start_slot < entries[0].ts_end_slot &&
+                    entries[1].kind == 2u && entries[1].width == 256u && entries[1].height == 128u &&
+                    (entries[1].flags & (1u << 8)) != 0u &&  /* c0_load */
+                    entries[1].ts_start_slot < entries[1].ts_end_slot &&
+                    entries[2].kind == 4u && entries[2].c0_fmt == 20u && entries[2].width == 256u &&
+                    entries[3].kind == 4u && entries[3].c0_fmt == 21u && entries[3].width == 128u;
+            }
+            if (!entries_ok) {
+                std::fprintf(stderr, "[FAIL] a830_prof_armed: rc=%d bad_reg=0x%x bad_va=%u r2m=%u tot=%u bs=%u be=%u n=%u\n",
+                             static_cast<int>(rc), bad_reg, bad_va, r2m, tot, bs, be, n);
+                ++pf;
+            }
+            nm_pm4_a830_result_free(&res);
+
+            /* Second take must return 0, and next unarmed emit must emit 0 CP_REG_TO_MEM. */
+            const uint32_t n2 = nm_pm4_a830_profile_take(entries, 8u, &tot, &bs, &be);
+            NmPm4SegmentedResult res_after{};
+            const NmEmitStatus rc_after = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res_after);
+            const uint32_t r2m_after = count_reg_to_mem(res_after.words, res_after.word_count, 0x08E7u, 0ULL, 0u, nullptr, nullptr);
+            if (n2 != 0u || rc_after != NM_EMIT_OK || r2m_after != 0u) {
+                std::fprintf(stderr, "[FAIL] a830_prof_disarm: n2=%u rc=%d r2m=%u\n",
+                             n2, static_cast<int>(rc_after), r2m_after);
+                ++pf;
+            }
+            nm_pm4_a830_result_free(&res_after);
+        }
+
+        /* 4. Compute IB-boundary: armed profiler must never split between flush_cs_pipeline_and_pending()
+         *    (SP_CS_BASE write) and CP_EXEC_CS / CP_EXEC_CS_INDIRECT. */
+        {
+            BatchBuilder cbb;
+            const uint64_t cs_va = 0x21000000ULL;
+            const uint64_t buf_va2 = 0x10500000ULL;
+            const uint64_t ind_va = 0x10600000ULL;
+            cbb.add_resource(cs_va, 4096ULL, NM_FMT_R32_UINT, 1024u, 1u, 4096u);
+            cbb.add_resource(buf_va2, 4096ULL, NM_FMT_R32_UINT, 1024u, 1u, 4096u);
+            /* Bind compute pipeline */
+            cbb.add_cmd(NM_CMD_BIND_COMPUTE_PIPELINE, 0u, 0u, cs_va, 4ULL, 4ULL, 0ULL, 1ULL);
+            cbb.cmds.back().resource_start = 0u;
+            cbb.cmds.back().resource_count = 1u;
+            /* Direct dispatch: [0]=gx|gy<<32, [1]=gz, [2]=lx|ly<<32, [3]=lz, [4]=bl_va */
+            cbb.add_cmd(NM_CMD_DISPATCH_COMPUTE, 0u, 0u,
+                        (uint64_t)4u | ((uint64_t)2u << 32u),
+                        1ULL,
+                        (uint64_t)8u | ((uint64_t)8u << 32u),
+                        1ULL,
+                        0ULL);
+            /* Pad with buffer fills to force an IB boundary right before indirect dispatch */
+            for (uint32_t fi = 0u; fi < 16u; ++fi) {
+                cbb.add_cmd(NM_CMD_BLIT_FILL_BUFFER, 0u, 0u, buf_va2, 64ULL, fi);
+            }
+            /* Indirect dispatch near tight max_dwords_per_ib */
+            cbb.add_cmd(NM_CMD_DISPATCH_COMPUTE_INDIRECT, 0u, 0u,
+                        ind_va,
+                        (uint64_t)8u | ((uint64_t)8u << 32u),
+                        1ULL, 0ULL, 0ULL);
+            const auto cbytes = cbb.finalize();
+
+            constexpr uint64_t kTsVa = 0x30000000ULL;
+            constexpr uint32_t kMaxSlots = 128u;
+            NmPm4EmitConfig cfg{};
+            cfg.max_dwords_per_ib = 256u; /* tight boundary forces multi-segment splits */
+            nm_pm4_a830_profile_arm(kTsVa, kMaxSlots);
+            NmPm4SegmentedResult cres{};
+            const NmEmitStatus crc = nm_pm4_a830_emit_batch_inprocess(cbytes.data(), cbytes.size(), 0u, &cfg, &cres);
+            NmPm4PassProfileEntry centries[32]{};
+            uint32_t ctot = 0u, cbs = UINT32_MAX, cbe = UINT32_MAX;
+            const uint32_t cn = nm_pm4_a830_profile_take(centries, 32u, &ctot, &cbs, &cbe);
+            bool saw_direct = false, saw_indirect = false, exec_has_state = true;
+            for (uint32_t ei = 0u; ei < cn; ++ei) {
+                if (centries[ei].kind == 3u && centries[ei].ts_start_slot < centries[ei].ts_end_slot) saw_direct = true;
+                if (centries[ei].kind == 5u && centries[ei].ts_start_slot < centries[ei].ts_end_slot) saw_indirect = true;
+            }
+            for (uint32_t s = 0u; s < cres.segment_count; ++s) {
+                const uint32_t *sw = cres.words + cres.segments[s].word_offset;
+                const uint32_t sn = cres.segments[s].word_count;
+                bool has_exec = false, has_cs_base = false;
+                uint32_t i = 0u;
+                while (i < sn) {
+                    const uint32_t h = sw[i];
+                    const uint32_t ty = h >> 28u;
+                    if (ty == 7u) {
+                        const uint32_t op = (h >> 16u) & 0x7Fu;
+                        if (op == NMV2_CP_EXEC_CS || op == NMV2_CP_EXEC_CS_INDIRECT) has_exec = true;
+                        i += 1u + (h & 0x7FFFu);
+                    } else if (ty == 4u) {
+                        const uint32_t base = (h >> 8u) & 0x3FFFFu;
+                        const uint32_t cnt = h & 0x7Fu;
+                        if (NMV2_REG_A6XX_SP_CS_BASE >= base && NMV2_REG_A6XX_SP_CS_BASE < base + cnt) {
+                            has_cs_base = true;
+                        }
+                        i += 1u + cnt;
+                    } else {
+                        ++i;
+                    }
+                }
+                if (has_exec && !has_cs_base) exec_has_state = false;
+            }
+            if (crc != NM_EMIT_OK || !saw_direct || !saw_indirect || !exec_has_state || cres.segment_count < 2u) {
+                std::fprintf(stderr,
+                             "[FAIL] a830_prof_compute_ib_boundary: rc=%d segs=%u dir=%d ind=%d state=%d cn=%u\n",
+                             static_cast<int>(crc), cres.segment_count, saw_direct ? 1 : 0,
+                             saw_indirect ? 1 : 0, exec_has_state ? 1 : 0, cn);
+                ++pf;
+            }
+            nm_pm4_a830_result_free(&cres);
+        }
+
+        if (pf == 0) {
+            std::printf("[PASS] a830_pass_profiler: 0x08E7 64-bit REG_TO_MEM, unarmed=0, disarm=ok, compute_ib_boundary=ok\n");
+        }
+        failures += pf;
+    }
     std::printf("pm4_a830_flex_test: failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }

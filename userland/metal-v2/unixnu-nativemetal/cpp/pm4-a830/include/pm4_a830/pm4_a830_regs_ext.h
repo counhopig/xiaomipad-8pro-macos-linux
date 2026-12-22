@@ -34,7 +34,9 @@ extern "C" {
 #define PM4_A830_REG_PC_ATTR_BUF_GMEM_SIZE      UINT32_C(0x00009B16)
 #define PM4_A830_REG_PC_BV_POS_BUF_GMEM_SIZE    UINT32_C(0x00009B18)
 #define PM4_A830_REG_PC_DRAWCALL_CNTL_OVERRIDE  UINT32_C(0x00009E0Cu)
-#define PM4_A830_REG_CP_ALWAYS_ON_COUNTER       UINT32_C(0x00000414)
+/* A8XX (Gen8) CP_ALWAYS_ON_COUNTER is 0x08E7/0x08E8 (read-only in CP_PROTECT_GLOBAL[11]),
+ * matching drivers/soc/gpu/Sm8750Gpu/adreno830/A830Regs.h:244 and NativeAdrenoTimer.cpp:9. */
+#define PM4_A830_REG_CP_ALWAYS_ON_COUNTER       UINT32_C(0x000008E7)
 #define PM4_A830_REG_RBBM_PERFCTR_CP(i)         (UINT32_C(0x00000400) + 2u * (uint32_t)(i))
 
 #define PM4_A830_PKT_CP_REG_TO_MEM              UINT32_C(0x3E) /* adreno_pm4.xml:302 */

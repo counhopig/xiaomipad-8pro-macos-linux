@@ -717,6 +717,35 @@ impl Drop for DeviceInner {
     }
 }
 
+struct ProfInFlightGuard<'a>(&'a core::sync::atomic::AtomicBool);
+
+impl<'a> ProfInFlightGuard<'a> {
+    #[cfg(any(test, all(target_os = "macos", not(feature = "host-mock"))))]
+    fn try_acquire(flag: &'a core::sync::atomic::AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl<'a> Drop for ProfInFlightGuard<'a> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn prof_in_flight_guard_enforces_single_writer() {
+    let flag = core::sync::atomic::AtomicBool::new(false);
+    let g1 = ProfInFlightGuard::try_acquire(&flag);
+    assert!(g1.is_some());
+    assert!(ProfInFlightGuard::try_acquire(&flag).is_none());
+    drop(g1);
+    assert!(!flag.load(Ordering::Acquire));
+    assert!(ProfInFlightGuard::try_acquire(&flag).is_some());
+}
+
 impl DeviceInner {
     fn root_bo_token(&self, tok: NmResourceToken) -> NmResourceToken {
         self.view_to_root.get(&tok.id).copied().unwrap_or(tok)
@@ -969,6 +998,9 @@ pub struct NmV2Device {
     /// Unlocked submit counter for throttling `/tmp/nm_prof_trigger_*` existence checks outside `d.inner`.
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     prof_poll_seq: AtomicU64,
+    /// Single-flight guard ensuring at most one concurrent submit writes `profile_ts_bo`.
+    #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+    prof_in_flight: core::sync::atomic::AtomicBool,
     /// Immutable kernel wait-fence handle `(connect, selector)` for unlocked `WAIT_FENCE` syscalls.
     #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
     wait_fence_handle: Option<(u32, u32)>,
@@ -1146,6 +1178,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
         submitted_fence: AtomicU64::new(0),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         prof_poll_seq: AtomicU64::new(0),
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        prof_in_flight: core::sync::atomic::AtomicBool::new(false),
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         wait_fence_handle,
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -8849,6 +8883,8 @@ fn batch_commit_impl(
             let mut prof_from_trigger = false;
             let mut prof_trigger_path: Option<String> = None;
             #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+            let mut prof_guard: Option<ProfInFlightGuard<'_>> = None;
+            #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
             {
                 static PROF_ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let prof_on = *PROF_ENABLED.get_or_init(|| {
@@ -8898,49 +8934,55 @@ fn batch_commit_impl(
                     }
                 }
                 if (prof_on && has_work && sub_idx >= 30 && (sub_idx % 40) == 0) || trigger_hit {
-                    prof_from_trigger = trigger_hit;
-                    let need_prof_alloc = match g.profile_ts_bo {
-                        Some((saved_gen, tok, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => {
-                            prof_va = va;
-                            prof_cpu = ptr;
-                            prof_tok = Some(tok);
-                            false
-                        }
-                        _ => true,
-                    };
-                    if need_prof_alloc {
-                        if let Some((_, old_tok, _, _)) = g.profile_ts_bo.take() {
-                            let _ = g.backend.free_bo(old_tok);
-                        }
-                        const PROF_BO_BYTES: u64 = 16 * 1024;
-                        let req = ResourceAllocRequest {
-                            kind: ResourceKind::Buffer as u16,
-                            size_bytes: PROF_BO_BYTES,
-                            align_bytes: 4096,
-                            layout: ImageLayout::Linear as u16,
-                            pixel_format: 0,
-                            width: PROF_BO_BYTES as u32,
-                            height: 1,
-                            stride_bytes: PROF_BO_BYTES as u32,
-                            visibility: NmVisibilityContract {
-                                coherency_mode: CoherencyMode::OwnedCoherent as u32,
-                                cpu_access_mask: 3,
-                                gpu_access_mask: 3,
-                                capability_flags: 0,
-                            },
-                            external_handle: None,
+                    if let Some(guard) = ProfInFlightGuard::try_acquire(&d.prof_in_flight) {
+                        prof_guard = Some(guard);
+                        prof_from_trigger = trigger_hit;
+                        let need_prof_alloc = match g.profile_ts_bo {
+                            Some((saved_gen, tok, va, ptr)) if saved_gen == as_gen && va != 0 && ptr != 0 => {
+                                prof_va = va;
+                                prof_cpu = ptr;
+                                prof_tok = Some(tok);
+                                false
+                            }
+                            _ => true,
                         };
-                        if let Ok(desc) = g.backend.allocate_or_import(&req) {
-                            if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
-                                if !ptr.is_null() && len >= PROF_BO_BYTES as usize {
-                                    unsafe { core::ptr::write_bytes(ptr, 0, PROF_BO_BYTES as usize); }
-                                    let _ = g.backend.make_gpu_visible(desc.token);
-                                    prof_va = desc.gpu_addr.va;
-                                    prof_cpu = ptr as usize;
-                                    prof_tok = Some(desc.token);
-                                    g.profile_ts_bo = Some((as_gen, desc.token, prof_va, prof_cpu));
+                        if need_prof_alloc {
+                            if let Some((_, old_tok, _, _)) = g.profile_ts_bo.take() {
+                                let _ = g.backend.free_bo(old_tok);
+                            }
+                            const PROF_BO_BYTES: u64 = 16 * 1024;
+                            let req = ResourceAllocRequest {
+                                kind: ResourceKind::Buffer as u16,
+                                size_bytes: PROF_BO_BYTES,
+                                align_bytes: 4096,
+                                layout: ImageLayout::Linear as u16,
+                                pixel_format: 0,
+                                width: PROF_BO_BYTES as u32,
+                                height: 1,
+                                stride_bytes: PROF_BO_BYTES as u32,
+                                visibility: NmVisibilityContract {
+                                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                                    cpu_access_mask: 3,
+                                    gpu_access_mask: 3,
+                                    capability_flags: 0,
+                                },
+                                external_handle: None,
+                            };
+                            if let Ok(desc) = g.backend.allocate_or_import(&req) {
+                                if let Some((ptr, len)) = g.backend.bo_cpu_ptr(desc.token) {
+                                    if !ptr.is_null() && len >= PROF_BO_BYTES as usize {
+                                        unsafe { core::ptr::write_bytes(ptr, 0, PROF_BO_BYTES as usize); }
+                                        let _ = g.backend.make_gpu_visible(desc.token);
+                                        prof_va = desc.gpu_addr.va;
+                                        prof_cpu = ptr as usize;
+                                        prof_tok = Some(desc.token);
+                                        g.profile_ts_bo = Some((as_gen, desc.token, prof_va, prof_cpu));
+                                    }
                                 }
                             }
+                        }
+                        if prof_va == 0 {
+                            prof_guard = None;
                         }
                     }
                 }
@@ -8951,13 +8993,13 @@ fn batch_commit_impl(
             if vsc_va != 0 {
                 g.vsc_commit_pins = g.vsc_commit_pins.saturating_add(1);
             }
-            Ok((as_gen, prepared, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path))
+            Ok((as_gen, prepared, lrz_va, lrz_bytes, lrz_reset, lrz_invals, vsc_va, vsc_bytes, prof_va, prof_cpu, prof_tok, prof_from_trigger, prof_trigger_path, { #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))] { prof_guard } #[cfg(any(not(target_os = "macos"), test, feature = "host-mock"))] { () } }))
                 }
             }
         };
         // Return the warm plan outside `d.inner` so `reset_for_reuse()` never stalls other threads.
         d.checkin_plan(taken_plan);
-        let (as_gen, prepared, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path) = match phase1_res {
+        let (as_gen, prepared, lrz_scratch_va, lrz_scratch_bytes, lrz_reset_tracker, lrz_invals, vsc_bo_va, vsc_bo_bytes, prof_ts_va, prof_ts_cpu, prof_ts_tok, prof_from_trigger, prof_trigger_path, _prof_guard) = match phase1_res {
             Ok(v) => v,
             Err(rc) => {
                 d.checkin_wire_buf(wire_buf);
@@ -9480,6 +9522,18 @@ fn batch_commit_impl(
         }
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
+        if let Some(ptok) = prof_ts_tok {
+            if prof_ts_va != 0 && !scoped_imports.iter().any(|e| e.token.id == ptok.id) {
+                // Pin `profile_ts_bo` in this submit's kernel manifest for the full fence lifetime.
+                scoped_imports.push(ScopedImportAccess {
+                    token: ptok,
+                    is_write: true,
+                    cpu_tag: 0,
+                });
+            }
+        }
+
+        #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
         if seg_res.segment_count == 0
             && !disable_empty_batch_elide
             && g.last_submitted_fence > 0
@@ -9878,6 +9932,32 @@ fn batch_commit_impl(
                         total_draws,
                         total_bar
                     );
+                    if !entries.is_empty() && total_us > 0.0 {
+                        let mut ranked: Vec<(usize, f64)> = entries
+                            .iter()
+                            .enumerate()
+                            .map(|(i, e)| (i, to_us(e.ts_start_slot, e.ts_end_slot)))
+                            .collect();
+                        ranked.sort_by(|a, b| b.1.total_cmp(&a.1));
+                        let _ = writeln!(report, "  [TOP {} by GPU us]:", ranked.len().min(10));
+                        for (rank, (idx, us)) in ranked.iter().take(10).enumerate() {
+                            let e = &entries[*idx];
+                            let pct = (us / total_us) * 100.0;
+                            let k = match e.kind {
+                                1 => "GMEM",
+                                2 => "SYSMEM",
+                                3 => "COMPUTE",
+                                4 => "BLIT",
+                                5 => "CS_IND",
+                                _ => "OTHER",
+                            };
+                            let _ = writeln!(
+                                report,
+                                "    {}. #{:02} {:7} {:4}x{:<4} tiles={:<2} draws={:<4} fmt=f{:<3} -> {:7.1} us ({:5.1}%)",
+                                rank + 1, idx, k, e.width, e.height, e.tiles, e.draws, e.c0_fmt, us, pct
+                            );
+                        }
+                    }
                     for (idx, e) in entries.iter().enumerate() {
                         let us = to_us(e.ts_start_slot, e.ts_end_slot);
                         if us >= 100.0 || entries.len() <= 30 || prof_from_trigger {
