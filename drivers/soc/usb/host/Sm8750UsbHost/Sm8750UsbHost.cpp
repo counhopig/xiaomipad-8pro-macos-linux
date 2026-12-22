@@ -70,6 +70,7 @@
 #include "AppleDmaReadback.h"
 #include "HostTrace.h"
 #include "NubInterrupt.h"
+#include "NubPowerPolicy.h"
 #include "SmmuStream.h"
 #include "ChargerPmic.h"
 #include "Sm8750Irq.h"
@@ -1019,6 +1020,24 @@ namespace {
 
 Sm8750UsbHostNub *gNub;
 IOService *gAppleXhci;   // retained once seen
+sm8750usbhost::UsbPowerInputs gNubPowerInputs;
+
+void applyNubPowerProperties(Sm8750UsbHostNub *nub, const sm8750usbhost::NubPowerProfile &pwr)
+{
+  const uint8_t builtInByte = pwr.builtIn ? 1u : 0u;
+  if (OSData *bi = OSData::withBytes(&builtInByte, 1)) {
+    nub->setProperty("built-in", bi);
+    bi->release();
+  }
+  nub->setProperty("AAPL,current-available", uint64_t(pwr.currentAvailableMa), 32);
+  nub->setProperty("AAPL,current-extra", uint64_t(pwr.currentExtraMa), 32);
+  nub->setProperty("AAPL,max-port-current", uint64_t(pwr.maxCurrentPerPortMa), 32);
+  nub->setProperty("AAPL,current-in-sleep", uint64_t(pwr.sleepCurrentAvailableMa), 32);
+  nub->setProperty("AAPL,current-available-in-sleep", uint64_t(pwr.sleepCurrentAvailableMa), 32);
+  nub->setProperty("AAPL,max-port-current-in-sleep", uint64_t(pwr.sleepMaxPortCurrentMa), 32);
+  nub->setProperty("u1-init-disable", pwr.disableU1Init);
+  nub->setProperty("u2-init-disable", pwr.disableU2Init);
+}
 
 // The nub, attached to the platform expert as QcomDwc3 does (the provider chain Apple's family sees above a PCI controller ends
 // at the platform too). Not registered yet.
@@ -1355,8 +1374,13 @@ bool appleUp()
   }
   // sm8750.dtsi snps,usb2-lpm-disable (XHCI_HW_LPM_DISABLE): keep AppleUSBXHCI off USB 2.0 hardware LPM.
   gNub->setProperty("UsbHostControllerUSB2LPMPolicy", uint64_t(0), 32);
-  note("nub: %s attached to the platform expert (memory %#llx + %#x, interrupt 0 = %s)", gNub->getName(), (unsigned long long)kXhci,
-       kXhciBytes, gArgs.irq ? "SPI 133 through ArmCpu, polled if Sm8750Dwc3 has it" : "polled (sm8750-usbhost-irq=0)");
+  const auto nubPower = sm8750usbhost::selectNubPowerProfile(gNubPowerInputs);
+  applyNubPowerProperties(gNub, nubPower);
+  note("nub: %s attached to the platform expert (memory %#llx + %#x, interrupt 0 = %s, power %s %u+%u/%u mA)",
+       gNub->getName(), (unsigned long long)kXhci, kXhciBytes,
+       gArgs.irq ? "SPI 133 through ArmCpu, polled if Sm8750Dwc3 has it" : "polled (sm8750-usbhost-irq=0)",
+       sm8750usbhost::usbPowerSourceName(nubPower.source), nubPower.currentAvailableMa, nubPower.currentExtraMa,
+       nubPower.maxCurrentPerPortMa);
   char what[160] = "nub only (sm8750-usbhost-attach=0)";
   if (gArgs.attach == 1)
     snprintf(what, sizeof what, "%s through its personality (registerService)", controllerClass());
@@ -2044,6 +2068,12 @@ void portManager(IOService *self)
         gLoanFailure = "none";
         if (!free) loanFailure("gadget-release");
         else traceStep(trace::kReleased);
+        gNubPowerInputs = sm8750usbhost::UsbPowerInputs{};
+        gNubPowerInputs.vbusDirection = v.vbus;
+        gNubPowerInputs.sinkHost = (v.vbus == 0);
+        gNubPowerInputs.superSpeedActive = false;
+        gNubPowerInputs.otgBoostLimitMa = pianousb::otgBoostMa;
+        gNubPowerInputs.diagnostic = diagnostic;
         const bool ok = free && liveUp(gLive);
         if (!ok) {
           gLoan.returning();
@@ -2276,6 +2306,16 @@ void Sm8750UsbHost::run()
   }
 
   if (gArgs.level == 5 || gArgs.level == 6) {
+    gNubPowerInputs = sm8750usbhost::UsbPowerInputs{};
+    if (t.ok && v.attached) {
+      gNubPowerInputs.vbusDirection = v.sourceMode ? 1 : (v.vbus ? 0 : -1);
+      gNubPowerInputs.sinkHost = (gNubPowerInputs.vbusDirection == 0);
+      gNubPowerInputs.pdPartnerSourceMa = uint16_t(v.rpMa <= 65535u ? v.rpMa : 65535u);
+      gNubPowerInputs.externalPowerPresent = (gNubPowerInputs.vbusDirection == 0 && v.rpMa >= 1500u);
+    }
+    gNubPowerInputs.superSpeedActive = false;
+    gNubPowerInputs.otgBoostLimitMa = pianousb::otgBoostMa;
+    gNubPowerInputs.diagnostic = (gNubPowerInputs.vbusDirection < 0);
     char host[200];
     hostSession(host, sizeof host);
     setProperty("sm8750-usbhost-host", host);

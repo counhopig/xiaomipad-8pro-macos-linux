@@ -15,6 +15,9 @@ def main():
     board = tomllib.loads(args.board.read_text())
     usb = board["usb"]
     mux = usb["host"]
+    otg_boost_ma = board.get("power", {}).get("otg_boost_ma", 500)
+    if not isinstance(otg_boost_ma, int) or isinstance(otg_boost_ma, bool) or not 0 <= otg_boost_ma <= 65535:
+        raise SystemExit(f"otg_boost_ma {otg_boost_ma!r}: expected integer mA in 0..65535")
     stage0 = board["boot"]["stage0"]
     trace = mux["trace_sdam_offset"]
     taken = {
@@ -53,6 +56,7 @@ def main():
         f"constexpr unsigned orientationGpio = {orientation_gpio if orientation_gpio is not None else 0};",
         f"constexpr uint16_t traceSdamPpid = {stage0['sdam_ppid']:#x};",
         f"constexpr uint8_t traceSdamOffset = {trace:#x};",
+        f"constexpr uint16_t otgBoostMa = {otg_boost_ma}u;",
         f"constexpr uint16_t ponLogPpids[] = {{{', '.join(f'{v:#x}' for v in mux['pon_log_ppids'])}}};",
         "constexpr struct { uint8_t reg, value; } repeater[] = {",
         *rows, "};", "}", "",

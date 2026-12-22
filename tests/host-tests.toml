@@ -2943,6 +2943,22 @@ paths = ["drivers/common/irq/", "drivers/soc/usb/host/common/tests/"]
 run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/irq drivers/soc/usb/host/common/tests/irq_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "usb-host-nub-power"
+paths = [
+  "drivers/soc/usb/host/board-header.py",
+  "drivers/soc/usb/host/Sm8750UsbHost/NubPowerPolicy.h",
+  "drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp",
+  "drivers/soc/usb/host/Sm8750UsbHost/tests/nub_power_host.cpp",
+  "boards/piano/board.toml",
+]
+run = '''
+python3 drivers/soc/usb/host/board-header.py boards/piano/board.toml "$OUT/PianoUsbHostBoard.h"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT" \
+  -Idrivers/soc/usb/host/Sm8750UsbHost drivers/soc/usb/host/Sm8750UsbHost/tests/nub_power_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "usb-host-ucsi"
 paths = ["drivers/soc/usb/host/", "drivers/soc/usb/Sm8750Dwc3/", "drivers/common/include/", "boards/piano/board.toml"]
 run = '''
