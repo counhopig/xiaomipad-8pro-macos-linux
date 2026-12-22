@@ -225,6 +225,8 @@ typedef struct NmPm4PassProfileEntry {
     uint32_t ts_end_slot;
     uint32_t barriers_before;
     uint32_t fs_stats;    /* bits0..5=max_full_regs, 6..11=max_half_regs, 12=spill, 13=w64, 14=late_z, 15=kill, 16=prefetch, 17..24=max_instrlen, 25=fb_fetch */
+    uint16_t sc_w;
+    uint16_t sc_h;
 } NmPm4PassProfileEntry;
 
 void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);

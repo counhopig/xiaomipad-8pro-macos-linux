@@ -283,6 +283,8 @@ struct NmPm4PassProfileEntry {
     ts_end_slot: u32,
     barriers_before: u32,
     fs_stats: u32,
+    sc_w: u16,
+    sc_h: u16,
 }
 
 pub const NM_V2_OK: i32 = 0;
@@ -10032,15 +10034,27 @@ fn batch_commit_impl(
                             } else {
                                 String::new()
                             };
+                            let sc_s = if (e.flags & 8192) != 0 {
+                                if e.sc_w == 0 && e.sc_h == 0 {
+                                    " sc=EMPTY".to_string()
+                                } else if (e.sc_w as u32) < e.width || (e.sc_h as u32) < e.height {
+                                    format!(" sc={}x{}", e.sc_w, e.sc_h)
+                                } else {
+                                    " sc=FULL".to_string()
+                                }
+                            } else {
+                                " sc=FULL".to_string()
+                            };
                             let _ = writeln!(
                                 report,
-                                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{}/{}{}{} {} bar={} fl={}{}{}{} -> {:7.1} us",
+                                "  #{:02} {:8} {:4}x{:<4} mrt={} tiles={:<2} draws={:<4} c0=f{}/{}{}{} {} bar={} fl={}{}{}{}{}{} -> {:7.1} us",
                                 idx, kind_s, e.width, e.height, e.mrt, e.tiles, e.draws,
                                 e.c0_fmt, c0_lay, if (e.flags & 256) != 0 { "L" } else { "" }, if (e.flags & 512) != 0 { "S" } else { "" },
                                 ds_s, e.barriers_before,
                                 if (e.flags & 1024) != 0 { "F" } else { "." },
                                 if (e.flags & 2048) != 0 { "B" } else { "." },
                                 if (e.flags & 4096) != 0 { "R" } else { "." },
+                                sc_s,
                                 fs_s,
                                 us
                             );

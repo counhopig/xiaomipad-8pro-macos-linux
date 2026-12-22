@@ -22,6 +22,7 @@
 #include "nmv2_pm4_a830.h"
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
@@ -68,6 +69,25 @@ bool force_1x_ds_sysmem_enabled(void) {
             nmv2_force_1x_ds_sysmem_from_env(std::getenv("NM_V2_FORCE_1X_DS_SYSMEM")) ? 1 : 0;
     }
     return g_force1xDsSysmem == 1;
+}
+
+static int g_disableScissorCrop = -1;
+static int g_allowLargeSysmemFbFetch = -1;
+
+static bool scissor_crop_disabled() {
+    if (g_disableScissorCrop < 0) {
+        const char *e = std::getenv("NMV2_A830_DISABLE_SCISSOR_CROP");
+        g_disableScissorCrop = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+    }
+    return g_disableScissorCrop == 1;
+}
+
+static bool allow_large_sysmem_fb_fetch_enabled() {
+    if (g_allowLargeSysmemFbFetch < 0) {
+        const char *e = std::getenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH");
+        g_allowLargeSysmemFbFetch = (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+    }
+    return g_allowLargeSysmemFbFetch == 1;
 }
 
 struct FailSiteState {
@@ -3513,6 +3533,12 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
 
                 bool pass_uses_fb_fetch = false;
                 bool pass_uses_blend = false;
+                bool pass_has_queries = (rp.rp_flags & NMV2_RP_FLAG_HAS_QUERIES) != 0u;
+                bool scissor_crop_possible = true;
+                bool has_any_clip_rect = false;
+                bool cur_has_clip = false;
+                uint32_t cur_cx0 = 0u, cur_cy0 = 0u, cur_cx1 = 0u, cur_cy1 = 0u;
+                uint32_t sc_u_x0 = UINT32_MAX, sc_u_y0 = UINT32_MAX, sc_u_x1 = 0u, sc_u_y1 = 0u;
                 uint32_t pass_draws = 0u;
                 uint32_t prof_max_full_regs = 0u;
                 uint32_t prof_max_half_regs = 0u;
@@ -3521,7 +3547,73 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 uint64_t pass_cmd_words_upper = 0ULL;
                 for (uint32_t scan = ci + 1u; scan < end_ci; ++scan) {
                     const uint32_t sop = commands[scan].opcode;
-                    if (sop == NM_CMD_BIND_RENDER_PIPELINE) {
+                    if (sop == NM_CMD_SET_VISIBILITY_RESULT) {
+                        pass_has_queries = true;
+                        pass_cmd_words_upper +=
+                            (static_cast<uint64_t>(commands[scan].payload_bytes) + 3ULL) / 4ULL + 32ULL;
+                    } else if (sop == NM_CMD_SET_VIEWPORT_SCISSOR) {
+                        pass_cmd_words_upper +=
+                            (static_cast<uint64_t>(commands[scan].payload_bytes) + 3ULL) / 4ULL + 32ULL;
+                        if (commands[scan].payload_bytes >= sizeof(NmViewportScissorPayload)) {
+                            NmViewportScissorPayload vp{};
+                            std::memcpy(&vp, payload_base + commands[scan].payload_offset, sizeof(vp));
+                            if (vp.viewport_count > 1u ||
+                                !std::isfinite(vp.origin_x) || !std::isfinite(vp.origin_y) ||
+                                !std::isfinite(vp.width) || !std::isfinite(vp.height)) {
+                                scissor_crop_possible = false;
+                                cur_has_clip = false;
+                            } else {
+                                const double rw_d = static_cast<double>(rp.render_width);
+                                const double rh_d = static_cast<double>(rp.render_height);
+                                double vfx0 = std::min(static_cast<double>(vp.origin_x),
+                                                       static_cast<double>(vp.origin_x) + static_cast<double>(vp.width));
+                                double vfx1 = std::max(static_cast<double>(vp.origin_x),
+                                                       static_cast<double>(vp.origin_x) + static_cast<double>(vp.width));
+                                double vfy0 = std::min(static_cast<double>(vp.origin_y),
+                                                       static_cast<double>(vp.origin_y) + static_cast<double>(vp.height));
+                                double vfy1 = std::max(static_cast<double>(vp.origin_y),
+                                                       static_cast<double>(vp.origin_y) + static_cast<double>(vp.height));
+                                vfx0 = std::clamp(std::floor(vfx0), 0.0, rw_d);
+                                vfx1 = std::clamp(std::ceil(vfx1), 0.0, rw_d);
+                                vfy0 = std::clamp(std::floor(vfy0), 0.0, rh_d);
+                                vfy1 = std::clamp(std::ceil(vfy1), 0.0, rh_d);
+                                uint32_t cx0 = static_cast<uint32_t>(vfx0);
+                                uint32_t cy0 = static_cast<uint32_t>(vfy0);
+                                uint32_t cx1 = static_cast<uint32_t>(vfx1);
+                                uint32_t cy1 = static_cast<uint32_t>(vfy1);
+                                const bool has_vp = (vp.width != 0.0f && vp.height != 0.0f);
+                                const bool has_sc = (vp.scissor_w > 0u && vp.scissor_h > 0u);
+                                if (has_sc) {
+                                    const uint32_t sx0 = std::min<uint32_t>(vp.scissor_x, rp.render_width);
+                                    const uint32_t sy0 = std::min<uint32_t>(vp.scissor_y, rp.render_height);
+                                    const uint32_t sx1 = static_cast<uint32_t>(std::min<uint64_t>(
+                                        static_cast<uint64_t>(vp.scissor_x) + static_cast<uint64_t>(vp.scissor_w),
+                                        static_cast<uint64_t>(rp.render_width)));
+                                    const uint32_t sy1 = static_cast<uint32_t>(std::min<uint64_t>(
+                                        static_cast<uint64_t>(vp.scissor_y) + static_cast<uint64_t>(vp.scissor_h),
+                                        static_cast<uint64_t>(rp.render_height)));
+                                    if (has_vp) {
+                                        cx0 = std::max(cx0, sx0);
+                                        cy0 = std::max(cy0, sy0);
+                                        cx1 = std::min(cx1, sx1);
+                                        cy1 = std::min(cy1, sy1);
+                                    } else {
+                                        cx0 = sx0; cy0 = sy0; cx1 = sx1; cy1 = sy1;
+                                    }
+                                }
+                                if (has_vp || has_sc) {
+                                    cur_has_clip = true;
+                                    cur_cx0 = cx0; cur_cy0 = cy0;
+                                    cur_cx1 = cx1; cur_cy1 = cy1;
+                                } else {
+                                    cur_has_clip = false;
+                                }
+                            }
+                        } else {
+                            scissor_crop_possible = false;
+                            cur_has_clip = false;
+                        }
+                    } else if (sop == NM_CMD_BIND_RENDER_PIPELINE) {
                         pass_cmd_words_upper += 192ULL;
                         if (commands[scan].payload_bytes >= sizeof(NmRenderPipelinePayload)) {
                             NmRenderPipelinePayload spl{};
@@ -3580,6 +3672,15 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         if (cmd_draws == 0u) cmd_draws = 1u;
                         pass_draws += cmd_draws;
                         pass_cmd_words_upper += static_cast<uint64_t>(cmd_draws) * 384ULL;
+                        if (!cur_has_clip) {
+                            scissor_crop_possible = false;
+                        } else if (cur_cx1 > cur_cx0 && cur_cy1 > cur_cy0) {
+                            sc_u_x0 = std::min(sc_u_x0, cur_cx0);
+                            sc_u_y0 = std::min(sc_u_y0, cur_cy0);
+                            sc_u_x1 = std::max(sc_u_x1, cur_cx1);
+                            sc_u_y1 = std::max(sc_u_y1, cur_cy1);
+                            has_any_clip_rect = true;
+                        }
                     } else {
                         pass_cmd_words_upper +=
                             (static_cast<uint64_t>(commands[scan].payload_bytes) + 3ULL) / 4ULL + 32ULL;
@@ -3618,6 +3719,62 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     (rp.depth_load_action == NMV2_LOAD_CLEAR ||
                      rp.stencil_load_action == NMV2_LOAD_CLEAR)) {
                     any_clear = true;
+                }
+                /* W3 opt A: strict pure LOAD+STORE predicate for scissor/viewport active_bin crop.
+                 * Every stored/resolved attachment must use LOAD_LOAD (no CLEAR, no DONT_CARE+STORE),
+                 * no visibility queries, and every draw must have an explicit clamped clip rect. */
+                bool all_stored_loaded = !any_clear;
+                for (uint32_t i = 0u; i < rp.color_count && all_stored_loaded; ++i) {
+                    if (rp_pl.colors[i].pixel_format != NM_FMT_NONE &&
+                        rp.color[i].store_action != NMV2_STORE_DONT_CARE &&
+                        rp.color[i].load_action != NMV2_LOAD_LOAD) {
+                        all_stored_loaded = false;
+                    }
+                }
+                if (all_stored_loaded && rp.depth_surface.bo != nullptr &&
+                    rp.depth_store_action != NMV2_STORE_DONT_CARE &&
+                    rp.depth_load_action != NMV2_LOAD_LOAD) {
+                    all_stored_loaded = false;
+                }
+                if (all_stored_loaded && rp.stencil_surface.bo != nullptr &&
+                    rp.stencil_store_action != NMV2_STORE_DONT_CARE &&
+                    rp.stencil_load_action != NMV2_LOAD_LOAD) {
+                    all_stored_loaded = false;
+                }
+                const bool pure_load_store_crop_ok =
+                    all_stored_loaded && !pass_has_queries && (pass_draws > 0u) && scissor_crop_possible;
+                const bool prof_sc_valid = (pass_draws > 0u) && scissor_crop_possible;
+                const uint32_t prof_sc_w =
+                    (prof_sc_valid && has_any_clip_rect && sc_u_x1 > sc_u_x0) ? (sc_u_x1 - sc_u_x0) : 0u;
+                const uint32_t prof_sc_h =
+                    (prof_sc_valid && has_any_clip_rect && sc_u_y1 > sc_u_y0) ? (sc_u_y1 - sc_u_y0) : 0u;
+                const bool apply_scissor_crop =
+                    !scissor_crop_disabled() && pure_load_store_crop_ok && !has_msaa_resolve &&
+                    (!has_any_clip_rect || sc_u_x0 > 0u || sc_u_y0 > 0u ||
+                     sc_u_x1 < rp.render_width || sc_u_y1 < rp.render_height);
+                if (apply_scissor_crop && !has_depth_stencil && rp.sample_count <= 1u) {
+                    rp.rp_flags |= NMV2_RP_FLAG_TILE_CULL;
+                    rp.has_render_area = 1u;
+                    if (has_any_clip_rect) {
+                        rp.render_area.x = sc_u_x0;
+                        rp.render_area.y = sc_u_y0;
+                        rp.render_area.width = sc_u_x1 - sc_u_x0;
+                        rp.render_area.height = sc_u_y1 - sc_u_y0;
+                    } else {
+                        rp.render_area.x = 0u;
+                        rp.render_area.y = 0u;
+                        rp.render_area.width = 0u;
+                        rp.render_area.height = 0u;
+                    }
+                }
+                uint64_t rp_target_bytes = 0ULL;
+                for (uint32_t i = 0u; i < rp.color_count; ++i) {
+                    nmv2_a830_format_info_t finfo{};
+                    if (nmv2_a830_map_pixel_format(rp.color[i].surface.format, &finfo) == NMV2_OK && finfo.bpp > 0u) {
+                        const uint64_t w = rp.color[i].surface.width ? rp.color[i].surface.width : rp.render_width;
+                        const uint64_t h = rp.color[i].surface.height ? rp.color[i].surface.height : rp.render_height;
+                        rp_target_bytes += w * h * static_cast<uint64_t>(finfo.bpp);
+                    }
                 }
                 if (rp.use_gmem == 0u) {
                     gFlexStats.by_plan_sysmem.fetch_add(1ULL, std::memory_order_relaxed);
@@ -3784,6 +3941,47 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     gFlexStats.by_gmem_plan.fetch_add(1ULL, std::memory_order_relaxed);
                 }
                 rp.use_gmem = gplan.use_gmem ? 1u : 0u;
+                /* W3 opt A: apply active_bin crop for all eligible pure LOAD+STORE GMEM passes
+                 * (including 1x DS LOAD+STORE where plan_gmem_pass skips color-only tile_cull). */
+                if (apply_scissor_crop && gplan.use_gmem && !pass_has_memoryless && max_samples == 1u) {
+                    const uint32_t tw = gplan.tile_w ? gplan.tile_w : 96u;
+                    const uint32_t th = gplan.tile_h ? gplan.tile_h : 32u;
+                    if (!has_any_clip_rect) {
+                        gplan.active_bin_x0 = 0u;
+                        gplan.active_bin_y0 = 0u;
+                        gplan.active_bin_x1 = 0u;
+                        gplan.active_bin_y1 = 0u;
+                    } else if (sc_u_x1 > sc_u_x0 && sc_u_y1 > sc_u_y0) {
+                        const uint32_t ax0 = sc_u_x0 / tw;
+                        const uint32_t ay0 = sc_u_y0 / th;
+                        const uint32_t ax1 = std::min<uint32_t>(gplan.nbins_x, (sc_u_x1 + tw - 1u) / tw);
+                        const uint32_t ay1 = std::min<uint32_t>(gplan.nbins_y, (sc_u_y1 + th - 1u) / th);
+                        gplan.active_bin_x0 = ax0;
+                        gplan.active_bin_y0 = ay0;
+                        gplan.active_bin_x1 = ax1;
+                        gplan.active_bin_y1 = ay1;
+                    }
+                }
+                /* W3 opt B1: large (>= 8 MiB, cropped active_tiles >= 4) pure LOAD+STORE
+                 * low-draw (<= 16 draws) color passes fall back to SYSMEM to avoid tens of MB
+                 * of DDR load+store per pass. fb_fetch stays in cropped GMEM unless explicitly
+                 * opted in via NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH=1. */
+                if (sFlexRender && gplan.use_gmem && !pass_has_memoryless && max_samples == 1u &&
+                    !has_depth_stencil && !has_msaa_resolve && all_stored_loaded &&
+                    rp_target_bytes >= (8ULL << 20) && pass_draws <= 16u &&
+                    (!has_fb_fetch || allow_large_sysmem_fb_fetch_enabled())) {
+                    const uint32_t cropped_tiles =
+                        (gplan.active_bin_x1 > gplan.active_bin_x0 &&
+                         gplan.active_bin_y1 > gplan.active_bin_y0)
+                            ? ((gplan.active_bin_x1 - gplan.active_bin_x0) *
+                               (gplan.active_bin_y1 - gplan.active_bin_y0))
+                            : 0u;
+                    if (cropped_tiles >= 4u) {
+                        gplan.use_gmem = 0u;
+                        rp.use_gmem = 0u;
+                        gFlexStats.by_load_low_draw.fetch_add(1ULL, std::memory_order_relaxed);
+                    }
+                }
                 static const uint32_t sFlexMaxBins = []() -> uint32_t {
                     const char *names[2] = {"NATIVE_METAL_FLEX_MAX_BINS", "NMV2_FLEX_MAX_BINS"};
                     for (const char *name : names) {
@@ -3882,10 +4080,14 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 }
                 /* 4 Carbon §2d-2: estimate pass capacity before entry to eliminate status=-11 */
                 uint32_t num_tiles = 1u;
-                if (gplan.use_gmem && gplan.active_bin_x1 > gplan.active_bin_x0 &&
-                    gplan.active_bin_y1 > gplan.active_bin_y0) {
-                    num_tiles = (gplan.active_bin_x1 - gplan.active_bin_x0) *
-                                (gplan.active_bin_y1 - gplan.active_bin_y0);
+                if (gplan.use_gmem) {
+                    if (gplan.active_bin_x1 > gplan.active_bin_x0 &&
+                        gplan.active_bin_y1 > gplan.active_bin_y0) {
+                        num_tiles = (gplan.active_bin_x1 - gplan.active_bin_x0) *
+                                    (gplan.active_bin_y1 - gplan.active_bin_y0);
+                    } else if (apply_scissor_crop) {
+                        num_tiles = 0u;
+                    }
                 }
                 uint64_t est_dw = gplan.use_gmem
                     ? (static_cast<uint64_t>(num_tiles) * (256ULL + static_cast<uint64_t>(pass_draws) * 320ULL))
@@ -4023,10 +4225,12 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     g_fb_gmem_kept.fetch_add(1ULL, std::memory_order_relaxed);
                     if (gplan.active_bin_x1 <= gplan.active_bin_x0 ||
                         gplan.active_bin_y1 <= gplan.active_bin_y0) {
-                        pst = nmv2_pm4_emit_render_pass_begin_planned(&ctx.stream, &rp, &gplan);
-                        if (pst != NMV2_OK) return fail_at(map_nmv2_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_begin");
-                        pst = nmv2_pm4_emit_render_pass_end_planned(&ctx.stream, &rp, &gplan);
-                        if (pst != NMV2_OK) return fail_at(map_nmv2_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_end");
+                        if (!apply_scissor_crop) {
+                            pst = nmv2_pm4_emit_render_pass_begin_planned(&ctx.stream, &rp, &gplan);
+                            if (pst != NMV2_OK) return fail_at(map_nmv2_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_begin");
+                            pst = nmv2_pm4_emit_render_pass_end_planned(&ctx.stream, &rp, &gplan);
+                            if (pst != NMV2_OK) return fail_at(map_nmv2_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_end");
+                        }
                     } else if (use_gmem_pass_keep) {
                         bool gmem_pass_open = false;
                         for (uint32_t ty = gplan.active_bin_y0; ty < gplan.active_bin_y1; ++ty) {
@@ -4172,6 +4376,11 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     if (pass_uses_fb_fetch) pflags |= (1u << 10);
                     if (pass_uses_blend) pflags |= (1u << 11);
                     if (has_msaa_resolve) pflags |= (1u << 12);
+                    if (prof_sc_valid) {
+                        pflags |= (1u << 13);
+                        e.sc_w = static_cast<uint16_t>(std::min<uint32_t>(prof_sc_w, 0xFFFFu));
+                        e.sc_h = static_cast<uint16_t>(std::min<uint32_t>(prof_sc_h, 0xFFFFu));
+                    }
                     e.flags = pflags;
                     e.c0_fmt = (rp.color_count > 0u) ? rp_pl.colors[0].pixel_format : 0u;
                     e.ds_fmt = has_depth_stencil ? rp_pl.depth_stencil.pixel_format : 0u;
@@ -5005,6 +5214,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
 extern "C" void nmv2_a830_test_reset_env_caches(void) {
     g_barrierWfiKept = -1;
     g_force1xDsSysmem = -1;
+    g_disableScissorCrop = -1;
+    g_allowLargeSysmemFbFetch = -1;
 }
 extern "C" int nmv2_a830_test_barrier_wfi_kept(void) { return barrier_wfi_kept() ? 1 : 0; }
 extern "C" int nmv2_a830_test_force_1x_ds_sysmem(void) { return force_1x_ds_sysmem_enabled() ? 1 : 0; }

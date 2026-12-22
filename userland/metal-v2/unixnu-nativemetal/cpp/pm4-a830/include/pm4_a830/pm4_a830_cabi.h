@@ -133,6 +133,8 @@ typedef struct NmPm4PassProfileEntry {
     uint32_t ts_end_slot;
     uint32_t barriers_before;
     uint32_t fs_stats;
+    uint16_t sc_w;
+    uint16_t sc_h;
 } NmPm4PassProfileEntry;
 #endif /* NATIVE_METAL_PM4_A740_CABI_H */
 

@@ -2093,11 +2093,11 @@ int main() {
         {"flex_load_4opaque_512x512_small_rt_gmem", 512, 512, NM_FMT_BGRA8_UNORM, 4, 1,
          NM_LOAD_ACTION_LOAD, false, 4, false, false, false, ExpectMode::Gmem},
         {"flex_load_3blend_3200x2136_gmem", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
-         NM_LOAD_ACTION_LOAD, false, 3, true, true, false, ExpectMode::Gmem},
+         NM_LOAD_ACTION_LOAD, false, 3, true, true, false, ExpectMode::Sysmem}, /* W3 opt B1 */
         {"flex_load_fbfetch_1draw_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
          NM_LOAD_ACTION_LOAD, false, 1, true, false, true, ExpectMode::Gmem},
         {"flex_load_5blend_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
-         NM_LOAD_ACTION_LOAD, false, 5, true, true, false, ExpectMode::Gmem},
+         NM_LOAD_ACTION_LOAD, false, 5, true, true, false, ExpectMode::Sysmem}, /* W3 opt B1 */
         {"flex_load_1opaque_3200x2136", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
          NM_LOAD_ACTION_LOAD, false, 1, false, false, false, ExpectMode::Sysmem},
         {"flex_replay_cap_20bins_x200_ds", 3200, 2136, NM_FMT_BGRA8_UNORM, 4, 1,
@@ -2789,6 +2789,144 @@ int main() {
             }
         }
         failures += wf;
+    }
+    /* W3 opt A/B1: pure LOAD+STORE scissor active_bin crop + large LOAD+STORE SYSMEM routing + sc=WxH profiler tag. */
+    {
+        auto count_marker = [](const uint32_t *words, uint32_t n, uint32_t marker) -> uint32_t {
+            uint32_t hits = 0u;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t h = words[i];
+                const uint32_t ty = h >> 28u;
+                if (ty == 7u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == NMV2_CP_SET_MARKER && cnt >= 1u && i + 1u < n &&
+                        (words[i + 1u] & 0x7Fu) == (marker & 0x7Fu)) {
+                        ++hits;
+                    }
+                    i += 1u + cnt;
+                } else if (ty == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+        auto run_ws_case = [&](uint16_t load_act, bool fb_fetch, bool blend, uint32_t draws,
+                               bool set_vp, uint32_t sc_x, uint32_t sc_y, uint32_t sc_w, uint32_t sc_h,
+                               uint32_t *out_tiles_emitted, uint64_t *out_gmem, uint64_t *out_sysmem,
+                               NmPm4PassProfileEntry *out_prof) -> bool {
+            BatchBuilder bb;
+            const uint32_t w = 3200u, h = 2136u, stride = w * 4u;
+            const uint64_t sz = static_cast<uint64_t>(stride) * h;
+            bb.add_resource(0x10000000ULL, sz, NM_FMT_BGRA8_UNORM, w, h, stride);
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = w; rp.render_height = h; rp.sample_count = 1u;
+            rp.color_count = 1u; rp.render_mode = NM_RENDER_MODE_GMEM;
+            rp.colors[0].va = 0x10000000ULL; rp.colors[0].size_bytes = sz;
+            rp.colors[0].width = w; rp.colors[0].height = h; rp.colors[0].stride_bytes = stride;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp.colors[0].layout = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action = load_act; rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].sample_count = 1u;
+            bb.add_cmd(NM_CMD_BEGIN_PASS, append_payload(bb.payload, rp), sizeof(rp));
+            NmRenderPipelinePayload pl{};
+            pl.vs_va = 0x20000000ULL; pl.fs_va = 0x20001000ULL;
+            pl.vs_instrlen = 1u; pl.fs_instrlen = 2u;
+            pl.vs_full_regs = 4u; pl.fs_full_regs = 8u;
+            pl.vs_out_count = 1u; pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pl.blend_enable = blend ? 1u : 0u;
+            pl.fs_flags = fb_fetch ? (1u << 8u) : 0u;
+            pl.color_write_mask = 0xFu; pl.ps_output_regid = 0u; pl.sample_count = 1u;
+            bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, append_payload(bb.payload, pl), sizeof(pl));
+            if (set_vp) {
+                NmViewportScissorPayload vp{};
+                vp.origin_x = 0.0f; vp.origin_y = 0.0f;
+                vp.width = static_cast<float>(w); vp.height = static_cast<float>(h);
+                vp.znear = 0.0f; vp.zfar = 1.0f;
+                vp.scissor_x = sc_x; vp.scissor_y = sc_y; vp.scissor_w = sc_w; vp.scissor_h = sc_h;
+                vp.viewport_count = 1u;
+                bb.add_cmd(NM_CMD_SET_VIEWPORT_SCISSOR, append_payload(bb.payload, vp), sizeof(vp));
+            }
+            for (uint32_t d = 0u; d < draws; ++d) {
+                bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+            }
+            bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+            const auto bytes = bb.finalize();
+            nm_pm4_a830_reset_pass_emit_stats();
+            if (out_prof) nm_pm4_a830_profile_arm(0x30000000ULL, 64u);
+            NmPm4SegmentedResult res{};
+            const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
+            NmPm4PassEmitStats st{};
+            nm_pm4_a830_get_pass_emit_stats(&st);
+            if (out_prof) {
+                uint32_t tot = 0u, bs = 0u, be = 0u;
+                (void)nm_pm4_a830_profile_take(out_prof, 1u, &tot, &bs, &be);
+            }
+            *out_tiles_emitted = count_marker(res.words, res.word_count, NMV2_RM6_BIN_RENDER_START);
+            *out_gmem = st.gmem_emitted;
+            *out_sysmem = st.sysmem_emitted;
+            nm_pm4_a830_result_free(&res);
+            return rc == NM_EMIT_OK;
+        };
+
+        int sf = 0;
+        unsetenv("NMV2_A830_DISABLE_SCISSOR_CROP");
+        unsetenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH");
+        nmv2_a830_test_reset_env_caches();
+
+        uint32_t tiles = 0u; uint64_t gm = 0u, sy = 0u;
+        NmPm4PassProfileEntry pe{};
+        /* 1. Pure LOAD+STORE 78x78 scissor -> 1 tile (not 20) + profiler sc=78x78 */
+        const bool c1 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, true, 100u, 100u, 78u, 78u, &tiles, &gm, &sy, &pe) &&
+                        gm == 1ULL && tiles == 1u && pe.tiles == 1u &&
+                        (pe.flags & (1u << 13)) != 0u && pe.sc_w == 78u && pe.sc_h == 78u;
+        /* 2. Cross-tile scissor (straddles x=960) -> 2 tiles */
+        const bool c2 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, true, 950u, 100u, 40u, 40u, &tiles, &gm, &sy, nullptr) &&
+                        gm == 1ULL && tiles == 2u;
+        /* 3. LOAD_CLEAR with 78x78 scissor -> NOT cropped (20 tiles) */
+        const bool c3 = run_ws_case(NM_LOAD_ACTION_CLEAR, true, true, 4u, true, 100u, 100u, 78u, 78u, &tiles, &gm, &sy, nullptr) &&
+                        gm == 1ULL && tiles == 20u;
+        /* 4. DONT_CARE+STORE with 78x78 scissor -> NOT cropped (20 tiles) */
+        const bool c4 = run_ws_case(NM_LOAD_ACTION_DONT_CARE, true, true, 4u, true, 100u, 100u, 78u, 78u, &tiles, &gm, &sy, nullptr) &&
+                        gm == 1ULL && tiles == 20u;
+        /* 5. No explicit viewport/scissor -> NOT cropped (20 tiles) */
+        const bool c5 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, false, 0u, 0u, 0u, 0u, &tiles, &gm, &sy, nullptr) &&
+                        gm == 1ULL && tiles == 20u;
+        /* 6. Off-screen scissor -> 0 active tiles (0 BIN_RENDER_START) */
+        const bool c6 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, true, 4000u, 100u, 50u, 50u, &tiles, &gm, &sy, nullptr) &&
+                        gm == 1ULL && tiles == 0u;
+        /* 7. Large !fb_fetch LOAD+STORE draws=12 full-screen -> SYSMEM (opt B1) */
+        const bool c7 = run_ws_case(NM_LOAD_ACTION_LOAD, false, true, 12u, true, 0u, 0u, 3200u, 2136u, &tiles, &gm, &sy, nullptr) &&
+                        sy == 1ULL && gm == 0ULL;
+        /* 8. Large fb_fetch LOAD+STORE draws=12 full-screen -> default stays GMEM (20 tiles) */
+        const bool c8 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 12u, true, 0u, 0u, 3200u, 2136u, &tiles, &gm, &sy, nullptr) &&
+                        gm == 1ULL && tiles == 20u;
+        /* 9. NMV2_A830_DISABLE_SCISSOR_CROP=1 restores 20 tiles on 78x78 scissor */
+        setenv("NMV2_A830_DISABLE_SCISSOR_CROP", "1", 1);
+        nmv2_a830_test_reset_env_caches();
+        const bool c9 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 4u, true, 100u, 100u, 78u, 78u, &tiles, &gm, &sy, nullptr) &&
+                        gm == 1ULL && tiles == 20u;
+        /* 10. NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH=1 demotes large fb_fetch draws=12 to SYSMEM */
+        unsetenv("NMV2_A830_DISABLE_SCISSOR_CROP");
+        setenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH", "1", 1);
+        nmv2_a830_test_reset_env_caches();
+        const bool c10 = run_ws_case(NM_LOAD_ACTION_LOAD, true, true, 12u, true, 0u, 0u, 3200u, 2136u, &tiles, &gm, &sy, nullptr) &&
+                         sy == 1ULL && gm == 0ULL;
+        unsetenv("NMV2_A830_ALLOW_LARGE_SYSMEM_FB_FETCH");
+        nmv2_a830_test_reset_env_caches();
+
+        if (!(c1 && c2 && c3 && c4 && c5 && c6 && c7 && c8 && c9 && c10)) {
+            std::fprintf(stderr,
+                "[FAIL] w3_scissor_gmem: c1=%d c2=%d c3=%d c4=%d c5=%d c6=%d c7=%d c8=%d c9=%d c10=%d\n",
+                c1, c2, c3, c4, c5, c6, c7, c8, c9, c10);
+            ++sf;
+        } else {
+            std::printf("[PASS] w3_scissor_gmem: 78x78->1tile, cross->2tiles, offscreen->0, "
+                        "CLEAR/DONT_CARE/novp/disable=20tiles, B1 !fb_fetch->sysmem, fb_fetch opt-in ok\n");
+        }
+        failures += sf;
     }
     std::printf("pm4_a830_flex_test: failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
