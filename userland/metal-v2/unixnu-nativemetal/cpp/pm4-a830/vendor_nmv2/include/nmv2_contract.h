@@ -73,6 +73,7 @@ extern "C" {
 #define NMV2_RP_FLAG_SECONDARY       (1u << 4) /* secondary / non-primary command buffer */
 #define NMV2_RP_FLAG_USES_FB_FETCH   (1u << 5) /* Stage C-C3: framebuffer fetch (WS) forces GMEM binning */
 #define NMV2_RP_FLAG_DEFER_SYSMEM_END_FLUSH (1u << 6) /* fix10 Q3b: defer SYSMEM rp_end UCHE clean/inv+WMW+WFI */
+#define NMV2_RP_FLAG_DEFER_GMEM_END_FLUSH   (1u << 7) /* W3: keep CCU/VPC GMEM region + hot UCHE across consecutive GMEM passes */
 
 /* -------------------------------------------------------------------------- */
 /* Status & Core Enumerations                                                 */

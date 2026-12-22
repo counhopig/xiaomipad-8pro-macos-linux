@@ -818,6 +818,8 @@ struct EmitContext {
     bool barrier_cche_invalidated = false;
     bool barrier_wfi_done = false;
     bool sysmem_end_flush_deferred = false;
+    bool gmem_region_active = false;
+    bool gmem_resolved_uche_stale = false;
     /* Stage B.3 O(1) open-addressing BO ref dedup per segment (epoch-cleared, zero alloc). */
     static constexpr uint32_t kBoRefHashSize = 512u;
     struct BoRefHashSlot {
@@ -885,6 +887,12 @@ static nmv2_status_t begin_segment(EmitContext &ctx) {
     return emit_gen8_silicon_invariants(&ctx.stream);
 }
 
+/* Worst-case emitted size of nmv2_pm4_emit_gmem_region_exit(stream, true):
+ *   CP_SET_VISIBILITY_OVERRIDE(2) + CP_SET_MODE(2) + emit_bin_size_a830(25) +
+ *   VSC_BIN_SIZE(2) + RB_BUFFER_CNTL(2) + RB_CLEAR_TARGET(2) + emit_ccu_cntl(2) +
+ *   emit_vpc_gmem_carveout(15) + CACHE_CLEAN/INVALIDATE7/WFI(5) = 57 dwords. */
+static constexpr uint32_t kGmemRegionExitReserveDwords = 64u;
+
 static NmEmitStatus flush_segment(EmitContext &ctx) {
     if (ctx.stream.word_count == 0u) return NM_EMIT_OK;
     /* Stage B.3 (segment-end CCU + UCHE clean, Turnip vkEndCommandBuffer parity):
@@ -892,6 +900,30 @@ static NmEmitStatus flush_segment(EmitContext &ctx) {
      * always clean dirty CCU color/depth (out-of-pass A2D blits / SYSMEM passes) AND UCHE
      * before closing a top-level segment so DRAM/SLC observes every write coherently.
      */
+    if (ctx.gmem_region_active) {
+        if (ctx.stream.word_count + kGmemRegionExitReserveDwords > ctx.max_dwords_per_ib) {
+            return NM_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+        const bool need_uche = ctx.gmem_resolved_uche_stale ||
+                               ((ctx.cs_uche_dirty || ctx.has_gpu_writes) && !ctx.barrier_uche_cleaned);
+        const nmv2_status_t gest = nmv2_pm4_emit_gmem_region_exit(&ctx.stream, need_uche);
+        if (gest != NMV2_OK) {
+            return map_nmv2_status(gest);
+        }
+        ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
+        ctx.gmem_region_active = false;
+        ctx.gmem_resolved_uche_stale = false;
+        ctx.cs_uche_dirty = false;
+        ctx.ccu_or_a2d_dirty = false;
+        ctx.ccu_depth_dirty = false;
+        ctx.has_gpu_writes = false;
+        if (need_uche) {
+            ctx.barrier_uche_cleaned = true;
+            ctx.barrier_uche_invalidated = true;
+            ctx.barrier_cche_invalidated = true;
+            ctx.barrier_wfi_done = true;
+        }
+    }
     const bool need_ccu_color = ctx.ccu_or_a2d_dirty && !ctx.barrier_ccu_cleaned;
     const bool need_ccu_depth = ctx.ccu_depth_dirty && !ctx.barrier_ccu_cleaned;
     const bool need_uche = (ctx.cs_uche_dirty || ctx.has_gpu_writes || need_ccu_color || need_ccu_depth) &&
@@ -1007,8 +1039,9 @@ static void add_cmd_refs(EmitContext &ctx,
 
 static NmEmitStatus ensure_room_or_split(EmitContext &ctx, uint32_t need_dwords, uint32_t new_bos) {
     const uint32_t cur_bos = static_cast<uint32_t>(ctx.bo_refs.size()) - ctx.cur_seg_bo_start;
-    /* Stage B.3: Always reserve 24 dwords of tail headroom for flush_segment's CCU + UCHE clean. */
-    if (ctx.stream.word_count + need_dwords + 24u <= ctx.max_dwords_per_ib &&
+    /* Stage B.3 / W3: reserve tail headroom for flush_segment's CCU/UCHE clean & GMEM exit. */
+    const uint32_t tail_reserve = ctx.gmem_region_active ? kGmemRegionExitReserveDwords : 24u;
+    if (ctx.stream.word_count + need_dwords + tail_reserve <= ctx.max_dwords_per_ib &&
         cur_bos + new_bos <= ctx.max_bos_per_ib) {
         return NM_EMIT_OK;
     }
@@ -1016,6 +1049,42 @@ static NmEmitStatus ensure_room_or_split(EmitContext &ctx, uint32_t need_dwords,
     if (st != NM_EMIT_OK) return st;
     const nmv2_status_t bst = begin_segment(ctx);
     return map_nmv2_status(bst);
+}
+
+static NmEmitStatus exit_gmem_region_if_needed(EmitContext &ctx, bool force_uche = false) {
+    if (!ctx.gmem_region_active) {
+        return NM_EMIT_OK;
+    }
+    if (force_uche) {
+        ctx.gmem_resolved_uche_stale = true;
+    }
+    if (ctx.stream.word_count + kGmemRegionExitReserveDwords > ctx.max_dwords_per_ib) {
+        const NmEmitStatus fst = flush_segment(ctx);
+        if (fst != NM_EMIT_OK) {
+            return fst;
+        }
+        return map_nmv2_status(begin_segment(ctx));
+    }
+    const bool need_uche = ctx.gmem_resolved_uche_stale ||
+                           ((ctx.cs_uche_dirty || ctx.has_gpu_writes) && !ctx.barrier_uche_cleaned);
+    ctx.gmem_region_active = false;
+    ctx.gmem_resolved_uche_stale = false;
+    const nmv2_status_t gest = nmv2_pm4_emit_gmem_region_exit(&ctx.stream, need_uche);
+    if (gest != NMV2_OK) {
+        return map_nmv2_status(gest);
+    }
+    ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
+    ctx.cs_uche_dirty = false;
+    ctx.ccu_or_a2d_dirty = false;
+    ctx.ccu_depth_dirty = false;
+    ctx.has_gpu_writes = false;
+    if (need_uche) {
+        ctx.barrier_uche_cleaned = true;
+        ctx.barrier_uche_invalidated = true;
+        ctx.barrier_cche_invalidated = true;
+        ctx.barrier_wfi_done = true;
+    }
+    return NM_EMIT_OK;
 }
 
 static NmEmitStatus flush_deferred_sysmem_if_needed(EmitContext &ctx) {
@@ -3145,6 +3214,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_DISPATCH_COMPUTE: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem cs");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -3231,6 +3304,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_DISPATCH_COMPUTE_INDIRECT: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem ind");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -3901,6 +3978,12 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 ctx.gfx.fs_const = StageConstShadow{};
                 ctx.gfx.vs_ubo_mask = 0u;
                 ctx.gfx.fs_ubo_mask = 0u;
+                if (!gplan.use_gmem && ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) {
+                        return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem sysmem");
+                    }
+                }
                 if ((gplan.use_gmem || pass_uses_fb_fetch) && ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) {
@@ -3933,6 +4016,7 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 const GfxStateShadow pass_entry_gfx = ctx.gfx;
                 ctx.cur_seg_flags |= NM_IB_SEG_CONTAINS_RENDER_PASS;
                 const uint32_t prof_rp_start = t_prof.active ? emit_prof_ts(false) : UINT32_MAX;
+                bool defer_this_gmem_end = false;
                 if (gplan.use_gmem) {
                     g_gmem_emitted.fetch_add(1ULL, std::memory_order_relaxed);
                     if (rp.sample_count > 1u) g_msaa_gmem_emitted.fetch_add(1ULL, std::memory_order_relaxed);
@@ -3998,6 +4082,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             }
                         }
                         if (gmem_pass_open) {
+                            if (!nmv2_pm4_legacy_gmem_sync_enabled()) {
+                                rp.rp_flags |= NMV2_RP_FLAG_DEFER_GMEM_END_FLUSH;
+                                defer_this_gmem_end = true;
+                            }
                             pst = nmv2_pm4_emit_gmem_pass_end(&ctx.stream, &rp, &gplan);
                             if (pst != NMV2_OK) return fail_at(map_nmv2_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_pass_end");
                             gmem_pass_open = false;
@@ -4101,7 +4189,22 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     e.fs_stats = fs_s;
                     t_prof.entries.push_back(e);
                 }
-                if (defer_this_sysmem_end) {
+                if (defer_this_gmem_end) {
+                    ctx.gmem_region_active = true;
+                    ctx.gmem_resolved_uche_stale = true;
+                    ctx.ccu_or_a2d_dirty = false;
+                    ctx.ccu_depth_dirty = false;
+                    ctx.cs_uche_dirty = false;
+                    ctx.has_gpu_writes = false;
+                    ctx.sysmem_end_flush_deferred = false;
+                    ctx.in_compute_mode = false;
+                    if (cur_cs.valid) cur_cs.pipeline_dirty = true;
+                    ctx.barrier_ccu_cleaned = true;
+                    ctx.barrier_uche_cleaned = false;
+                    ctx.barrier_uche_invalidated = false;
+                    ctx.barrier_cche_invalidated = false;
+                    ctx.barrier_wfi_done = true;
+                } else if (defer_this_sysmem_end) {
                     const bool had_ds = (rp.depth_surface.bo != nullptr) || (rp.stencil_surface.bo != nullptr);
                     ctx.ccu_or_a2d_dirty = true;
                     ctx.ccu_depth_dirty = ctx.ccu_depth_dirty || had_ds;
@@ -4121,6 +4224,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     ctx.cs_uche_dirty = false;
                     ctx.has_gpu_writes = false;
                     ctx.sysmem_end_flush_deferred = false;
+                    ctx.gmem_region_active = false;
+                    ctx.gmem_resolved_uche_stale = false;
                     ctx.in_compute_mode = false;
                     if (cur_cs.valid) cur_cs.pipeline_dirty = true;
                     ctx.barrier_ccu_cleaned = true;
@@ -4138,6 +4243,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_BLIT_FILL_BUFFER: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem blit");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -4155,6 +4264,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_BLIT_COPY_BUFFER: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem blit");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -4172,6 +4285,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_BLIT_CLEAR_TEXTURE: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem blit");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -4220,6 +4337,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_BLIT_COPY_TEXTURE: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem blit");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -4262,6 +4383,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
             }
             case NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE:
             case NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem blit");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -4385,6 +4510,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 break;
             }
             case NM_CMD_BLIT_GENERATE_MIPMAPS: {
+                if (ctx.gmem_region_active) {
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+                    if (gest != NM_EMIT_OK) return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "exit gmem blit");
+                }
                 if (ctx.sysmem_end_flush_deferred) {
                     const NmEmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
@@ -4477,7 +4606,9 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             break;
                         }
                         if ((dst_s & ~kGfxDst) == 0ULL) {
-                            const bool clean_d = ((src_s & NM_STAGE_DEPTH_STENCIL) != 0ULL) || ctx.ccu_depth_dirty;
+                            const bool clean_d =
+                                (!ctx.barrier_ccu_cleaned && (src_s & NM_STAGE_DEPTH_STENCIL) != 0ULL) ||
+                                ctx.ccu_depth_dirty;
                             if (ctx.barrier_ccu_cleaned && ctx.barrier_uche_invalidated && ctx.barrier_cche_invalidated && ctx.barrier_wfi_done && !clean_d) {
                                 break;
                             }
@@ -4494,6 +4625,7 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             ctx.ccu_or_a2d_dirty = false;
                             ctx.ccu_depth_dirty = false;
                             ctx.cs_uche_dirty = false;
+                            ctx.gmem_resolved_uche_stale = false;
                             ctx.barrier_ccu_cleaned = true;
                             ctx.barrier_uche_cleaned = true;
                             ctx.barrier_uche_invalidated = true;
@@ -4613,8 +4745,20 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         const bool need_full_ccu_inv = ((res_hints & 16u) != 0u) || ((src_s | dst_s) & NM_STAGE_HOST) != 0ULL;
                         nmv2_status_t st;
                         if (need_full_ccu_inv) {
-                            st = nmv2_pm4_emit_gmem_sysmem_barrier(
-                                &ctx.stream, false, true, true, need_clean || effective_inv);
+                            if (ctx.gmem_region_active) {
+                                const bool need_ccu_clean = ctx.ccu_or_a2d_dirty || ctx.ccu_depth_dirty;
+                                const NmEmitStatus gest =
+                                    exit_gmem_region_if_needed(ctx, need_clean || effective_inv);
+                                if (gest != NM_EMIT_OK) {
+                                    return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "barrier gmem exit");
+                                }
+                                st = need_ccu_clean
+                                    ? nmv2_pm4_emit_gmem_sysmem_barrier(&ctx.stream, false, true, true, false)
+                                    : NMV2_OK;
+                            } else {
+                                st = nmv2_pm4_emit_gmem_sysmem_barrier(
+                                    &ctx.stream, false, true, true, need_clean || effective_inv);
+                            }
                         } else {
                             st = nmv2_pm4_emit_rb_to_tpl1_barrier(
                                 &ctx.stream, true, ctx.ccu_depth_dirty || ((src_s & NM_STAGE_DEPTH_STENCIL) != 0ULL),
@@ -4624,7 +4768,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         ctx.ccu_or_a2d_dirty = false;
                         ctx.ccu_depth_dirty = false;
                         ctx.cs_uche_dirty = false;
-                        if (effective_inv || need_full_ccu_inv) ctx.cp_mem_write_dirty = false;
+                        if (effective_inv || need_full_ccu_inv) {
+                            ctx.cp_mem_write_dirty = false;
+                            ctx.gmem_resolved_uche_stale = false;
+                        }
                         ctx.barrier_ccu_cleaned = true;
                         ctx.has_gpu_writes = false;
                         ctx.barrier_uche_cleaned = true;
@@ -4646,6 +4793,7 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             st = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_EVENT_WRITE7, &ev_inv, 1u);
                             if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "bar inv");
                             ctx.cp_mem_write_dirty = false;
+                            ctx.gmem_resolved_uche_stale = false;
                         }
                         st = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_MEM_WRITES, nullptr, 0u);
                         if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "bar wmw");
@@ -4682,9 +4830,22 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
             case NM_CMD_PRESENT_SCANOUT: {
                 ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                 ctx.in_compute_mode = false;
-                const nmv2_status_t st = nmv2_pm4_emit_gmem_sysmem_barrier(
-                    &ctx.stream, false, true, true, true);
-                if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "fence/present");
+                if (ctx.gmem_region_active) {
+                    const bool need_ccu_clean = ctx.ccu_or_a2d_dirty || ctx.ccu_depth_dirty;
+                    const NmEmitStatus gest = exit_gmem_region_if_needed(ctx, true);
+                    if (gest != NM_EMIT_OK) {
+                        return fail_at(gest, __FILE__, __LINE__, ci, cmd.opcode, "fence/present gmem exit");
+                    }
+                    if (need_ccu_clean) {
+                        const nmv2_status_t st = nmv2_pm4_emit_gmem_sysmem_barrier(
+                            &ctx.stream, false, true, true, false);
+                        if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "fence/present");
+                    }
+                } else {
+                    const nmv2_status_t st = nmv2_pm4_emit_gmem_sysmem_barrier(
+                        &ctx.stream, false, true, true, true);
+                    if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "fence/present");
+                }
                 if (cmd.opcode == NM_CMD_SIGNAL_FENCE && cmd.inline_args[0] != 0ULL) {
                     const uint64_t ev_va = cmd.inline_args[0];
                     const uint64_t ev_val = cmd.inline_args[1];
@@ -4759,6 +4920,13 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
         const NmEmitStatus bl_st = flush_pending_bl_only();
         if (bl_st != NM_EMIT_OK) {
             return fail_at(bl_st, __FILE__, __LINE__, 0u, 0u, "final cs bl flush");
+        }
+    }
+
+    if (ctx.gmem_region_active) {
+        const NmEmitStatus gest = exit_gmem_region_if_needed(ctx);
+        if (gest != NM_EMIT_OK) {
+            return fail_at(gest, __FILE__, __LINE__, 0u, 0u, "final exit gmem");
         }
     }
 

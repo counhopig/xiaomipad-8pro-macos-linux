@@ -420,6 +420,11 @@ uint32_t nmv2_pm4_ws_gmem_mode(void);
  * `NM_V2_POST_BLIT_WFI=1` restores the fix14 per-blit fence. The pure table is public so the host
  * suite can pin it; reset/query entry points exist only in host-test builds. */
 bool nmv2_pm4_post_blit_wfi_from_env(const char *value);
+/* W3 GMEM sync optimization switch: default ON (fast path);
+ * NMV2_A830_LEGACY_GMEM_SYNC=1 restores legacy per-pass L2 wipe, double WFI, and CCU/VPC flip. */
+bool nmv2_pm4_legacy_gmem_sync_from_env(const char *value);
+bool nmv2_pm4_legacy_gmem_sync_enabled(void);
+nmv2_status_t nmv2_pm4_emit_gmem_region_exit(nmv2_pm4_stream_t *stream, bool clean_and_inv_uche);
 #if defined(NM_V2_HOST_TEST)
 void nmv2_pm4_test_reset_env_caches(void);
 bool nmv2_pm4_test_post_blit_wfi_enabled(void);

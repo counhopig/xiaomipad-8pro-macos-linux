@@ -60,9 +60,23 @@ static bool post_blit_wfi_enabled(void) {
 }
 
 #if defined(NM_V2_HOST_TEST)
-void nmv2_pm4_test_reset_env_caches(void) { g_postBlitWfi = -1; }
+static int g_legacyGmemSync = -1;
+void nmv2_pm4_test_reset_env_caches(void) { g_postBlitWfi = -1; g_legacyGmemSync = -1; }
 bool nmv2_pm4_test_post_blit_wfi_enabled(void) { return post_blit_wfi_enabled(); }
+#else
+static int g_legacyGmemSync = -1;
 #endif
+
+bool nmv2_pm4_legacy_gmem_sync_from_env(const char *value) {
+    return value != NULL && value[0] != '\0' && value[0] != '0';
+}
+bool nmv2_pm4_legacy_gmem_sync_enabled(void) {
+    if (g_legacyGmemSync < 0) {
+        g_legacyGmemSync =
+            nmv2_pm4_legacy_gmem_sync_from_env(getenv("NMV2_A830_LEGACY_GMEM_SYNC")) ? 1 : 0;
+    }
+    return g_legacyGmemSync == 1;
+}
 
 static uint64_t nmv2_b6_monotonic_ns(void) {
     struct timespec ts;
@@ -2018,19 +2032,36 @@ static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_BLIT, &blit_op, 1u);
     if (st != NMV2_OK) return st;
 
-    st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
+    if (nmv2_pm4_legacy_gmem_sync_enabled()) {
+        st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
+        if (st != NMV2_OK) return st;
+        return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+    }
+    /* W3: A2D clear only writes the matching Color/Depth CCU (never RB_RESOLVE), and the
+     * trailing WFI subsumes WMW. Keep UCHE clean+inv so subsequent TPL1 reads stay coherent. */
+    st = emit_event7(stream, finfo->is_depth ? NMV2_EV_CCU_CLEAN_DEPTH : NMV2_EV_CCU_CLEAN_COLOR);
     if (st != NMV2_OK) return st;
-    st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
-    if (st != NMV2_OK) return st;
-    st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
-    if (st != NMV2_OK) return st;
+    b6_on_ccu_clean(stream);
     st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
     if (st != NMV2_OK) return st;
+    b6_on_uche_clean(stream);
     st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
+    b6_on_uche_inv(stream);
+    st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
     if (st != NMV2_OK) return st;
-    return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+    b6_on_wfi(stream);
+    return NMV2_OK;
 }
 
 static bool nmv2_tiled_is_r8g8_2comp(const nmv2_a830_format_info_t *finfo) {
@@ -2502,19 +2533,36 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_BLIT, &blit_op, 1u);
     if (st != NMV2_OK) return st;
 
-    st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
+    if (nmv2_pm4_legacy_gmem_sync_enabled()) {
+        st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
+        if (st != NMV2_OK) return st;
+        return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+    }
+    /* W3: A2D copy only writes the matching dest CCU (never RB_RESOLVE), and trailing WFI
+     * subsumes WMW. Keep UCHE clean+inv so subsequent TPL1 reads see the blitted surface. */
+    st = emit_event7(stream, dinfo.is_depth ? NMV2_EV_CCU_CLEAN_DEPTH : NMV2_EV_CCU_CLEAN_COLOR);
     if (st != NMV2_OK) return st;
-    st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
-    if (st != NMV2_OK) return st;
-    st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
-    if (st != NMV2_OK) return st;
+    b6_on_ccu_clean(stream);
     st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
     if (st != NMV2_OK) return st;
+    b6_on_uche_clean(stream);
     st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
+    b6_on_uche_inv(stream);
+    st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
     if (st != NMV2_OK) return st;
-    return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+    b6_on_wfi(stream);
+    return NMV2_OK;
 }
 
 nmv2_status_t nmv2_pm4_emit_blit_2d(nmv2_pm4_stream_t *stream, const nmv2_blit_desc_t *blit) {
@@ -4481,6 +4529,42 @@ gmem_tile_clear_load:
     return NMV2_OK;
 }
 
+nmv2_status_t nmv2_pm4_emit_gmem_region_exit(nmv2_pm4_stream_t *stream, bool clean_and_inv_uche) {
+    if (!stream) {
+        return NMV2_ERR_INVALID_ARG;
+    }
+    uint32_t zero = 0u, one = 1u;
+    nmv2_status_t st;
+    st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_SET_VISIBILITY_OVERRIDE, &one, 1u);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_SET_MODE, &zero, 1u);
+    if (st != NMV2_OK) return st;
+    st = emit_bin_size_a830(stream, 0u, 0u, NMV2_RENDERING_PASS, true);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VSC_BIN_SIZE, 0u);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_RB_BUFFER_CNTL, 0x3FFu);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_RB_CLEAR_TARGET, 0u);
+    if (st != NMV2_OK) return st;
+    st = emit_ccu_cntl(stream, false);
+    if (st != NMV2_OK) return st;
+    st = emit_vpc_gmem_carveout(stream, false);
+    if (st != NMV2_OK) return st;
+    if (clean_and_inv_uche) {
+        st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+        if (st != NMV2_OK) return st;
+        b6_on_uche_clean(stream);
+        st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
+        if (st != NMV2_OK) return st;
+        b6_on_uche_inv(stream);
+        st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+        if (st != NMV2_OK) return st;
+        b6_on_wfi(stream);
+    }
+    return NMV2_OK;
+}
+
 static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
                                           const nmv2_render_pass_desc_t *desc,
                                           const nmv2_gmem_plan_t *plan,
@@ -4521,6 +4605,7 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
          * (mode>=8) when this pass-end emitted no resolve work at all. */
         bool resolved_any = false;
         bool emitted_ccu_resolve = false;
+        bool used_cp_blit = false;
 
         st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
         if (st != NMV2_OK) return st;
@@ -4564,6 +4649,7 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
                                                           rx0, ry0, rx1, ry1);
                         if (st != NMV2_OK) return st;
                         resolved_any = true;
+                        used_cp_blit = true;
                     } else {
                         uint32_t csamp = csurf->sample_count ? csurf->sample_count : eff_samples;
                         if (eff_samples > csamp) csamp = eff_samples;
@@ -4594,6 +4680,7 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
                                                           rx0, ry0, rx1, ry1);
                         if (st != NMV2_OK) return st;
                         resolved_any = true;
+                        used_cp_blit = true;
                     } else {
                         st = emit_rb_resolve_attachment(stream, NMV2_BLIT_EVENT_STORE,
                                                         &desc->color_resolve[i], &rinfo,
@@ -4663,10 +4750,21 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
 
         if (gphase == NMV2_GMEM_PHASE_TILE_FAST) {
             /* P2 Step 1 Q4 (4 Carbon / Mesa tu_cmd_buffer.cc:3921-3923):
-             * 1x WFI + RM6_BIN_RENDER_END only; keep GMEM active, skip 0x1a / CCU_INV / UCHE wipe. */
-            st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
-            if (st != NMV2_OK) return st;
-            b6_on_wfi(stream);
+             * 1x WFI + RM6_BIN_RENDER_END only; keep GMEM active, skip 0x1a / CCU_INV / UCHE wipe.
+             * W3: when !nmv2_pm4_legacy_gmem_sync_enabled(), skip the tile-end WFI if no hardware resolve
+             * left GMEM (either nothing was stored, or emit_gmem_store_cp_blit_a830 already
+             * emitted its own MAPS-B4 CCU_CLEAN_COLOR + WFI). */
+            const bool cp_blit_already_waited =
+                used_cp_blit && !emitted_ccu_resolve && post_blit_wfi_enabled();
+            const bool need_tile_wfi =
+                nmv2_pm4_legacy_gmem_sync_enabled() ||
+                emitted_ccu_resolve ||
+                (resolved_any && !cp_blit_already_waited);
+            if (need_tile_wfi) {
+                st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+                if (st != NMV2_OK) return st;
+                b6_on_wfi(stream);
+            }
             return emit_marker(stream, NMV2_RM6_BIN_RENDER_END, false);
         }
 
@@ -4686,6 +4784,24 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
         if (st != NMV2_OK) return st;
 
 gmem_pass_sysmem_teardown:
+        if (!nmv2_pm4_legacy_gmem_sync_enabled() &&
+            (desc->rp_flags & NMV2_RP_FLAG_DEFER_GMEM_END_FLUSH) != 0u) {
+            /* W3 fast path: keep CCU/VPC in GMEM region and keep the 3 MiB UCHE L2 hot across
+             * consecutive GMEM passes. Still invalidate on-chip CCU color/depth tags and wait
+             * once so EV_CCU_RESOLVE_CLEAN completes before the next pass reuses gmem_offset=0.
+             * Any transition out of GMEM (SYSMEM/CS/BLIT/segment end) calls
+             * nmv2_pm4_emit_gmem_region_exit; any TPL1 hazard barrier flushes/invalidates UCHE. */
+            st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+            if (st != NMV2_OK) return st;
+            b6_on_ccu_inv(stream);
+            st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_DEPTH);
+            if (st != NMV2_OK) return st;
+            b6_on_ccu_inv(stream);
+            st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+            if (st != NMV2_OK) return st;
+            b6_on_wfi(stream);
+            return NMV2_OK;
+        }
 
         /* Restore clean sysmem defaults strictly on BR | CONCURRENT_BIN_DISABLE
          * after GMEM render pass (matches Turnip tu_emit_cache_flush_ccu + sysmem
@@ -4715,6 +4831,22 @@ gmem_pass_sysmem_teardown:
         st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_DEPTH);
         if (st != NMV2_OK) return st;
         b6_on_ccu_inv(stream);
+        if (!nmv2_pm4_legacy_gmem_sync_enabled()) {
+            /* W3: fold UCHE clean+invalidate into the single pre-region-switch WFI, eliminating
+             * the redundant trailing WMW + second WFI on every non-deferred GMEM pass end. */
+            st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+            if (st != NMV2_OK) return st;
+            b6_on_uche_clean(stream);
+            st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
+            if (st != NMV2_OK) return st;
+            b6_on_uche_inv(stream);
+            st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+            if (st != NMV2_OK) return st;
+            b6_on_wfi(stream);
+            st = emit_ccu_cntl(stream, false);
+            if (st != NMV2_OK) return st;
+            return emit_vpc_gmem_carveout(stream, false);
+        }
         if (b6_mode >= 8u) {
             /* B4: single trailing WFI (Mesa tu6_emit_flushes consolidation).
              * WFI subsumes WMW for the invalidate writeback ordering. */

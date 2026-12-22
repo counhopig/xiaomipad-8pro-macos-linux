@@ -2490,6 +2490,306 @@ int main() {
         }
         failures += pf;
     }
+    /* W3: GMEM sync reduction & NMV2_A830_LEGACY_GMEM_SYNC=1 rollback verification. */
+    {
+        auto count_pkt7 = [](const uint32_t *words, uint32_t n, uint32_t op) -> uint32_t {
+            uint32_t cnt_hits = 0u;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t h = words[i];
+                const uint32_t type = h >> 28u;
+                if (type == 7u) {
+                    if (((h >> 16u) & 0x7Fu) == op) ++cnt_hits;
+                    i += 1u + (h & 0x7FFFu);
+                } else if (type == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return cnt_hits;
+        };
+        auto count_event = [](const uint32_t *words, uint32_t n, uint32_t ev) -> uint32_t {
+            uint32_t hits = 0u;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t h = words[i];
+                const uint32_t type = h >> 28u;
+                if (type == 7u) {
+                    const uint32_t op = (h >> 16u) & 0x7Fu;
+                    const uint32_t cnt = h & 0x7FFFu;
+                    if (op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < n &&
+                        (words[i + 1u] & 0xFFu) == (ev & 0xFFu)) {
+                        ++hits;
+                    }
+                    i += 1u + cnt;
+                } else if (type == 4u) {
+                    i += 1u + (h & 0x7Fu);
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+        auto count_reg_writes = [](const uint32_t *words, uint32_t n, uint32_t reg) -> uint32_t {
+            uint32_t hits = 0u;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t h = words[i];
+                const uint32_t type = h >> 28u;
+                if (type == 4u) {
+                    const uint32_t base = (h >> 8u) & 0x3FFFFu;
+                    const uint32_t cnt = h & 0x7Fu;
+                    if (reg >= base && reg < base + cnt) ++hits;
+                    i += 1u + cnt;
+                } else if (type == 7u) {
+                    i += 1u + (h & 0x7FFFu);
+                } else {
+                    ++i;
+                }
+            }
+            return hits;
+        };
+
+        auto make_3gmem_batch = [&](bool barrier_between_0_and_1) -> std::vector<uint8_t> {
+            BatchBuilder bb;
+            const uint32_t w = 192u, h = 64u, stride = w * 4u;
+            const uint64_t sz = static_cast<uint64_t>(stride) * h;
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                bb.add_resource(0x10000000ULL + k * 0x100000ULL, sz, NM_FMT_BGRA8_UNORM, w, h, stride);
+            }
+            NmRenderPipelinePayload pso{};
+            pso.vs_instrlen = 1u; pso.fs_instrlen = 1u;
+            pso.vs_full_regs = 4u; pso.fs_full_regs = 4u;
+            pso.vs_va = 0x20000000ULL; pso.fs_va = 0x20001000ULL;
+            pso.vs_out_count = 1u; pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pso.color_write_mask = 0xFu; pso.ps_output_regid = 0u; pso.sample_count = 1u;
+            const uint32_t pso_off = append_payload(bb.payload, pso);
+            for (uint32_t k = 0u; k < 3u; ++k) {
+                if (barrier_between_0_and_1 && k == 1u) {
+                    NmCommandRecord bar{};
+                    bar.opcode = NM_CMD_BARRIER;
+                    bar.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+                    bar.inline_args[0] = static_cast<uint64_t>(NM_STAGE_COLOR_OUTPUT);
+                    bar.inline_args[1] = static_cast<uint64_t>(NM_STAGE_FRAGMENT);
+                    bar.inline_args[2] = 1ULL;
+                    bb.cmds.push_back(bar);
+                }
+                NmRenderPassBeginPayload rp{};
+                rp.render_width = w; rp.render_height = h; rp.sample_count = 1u;
+                rp.color_count = 1u; rp.render_mode = NM_RENDER_MODE_GMEM;
+                rp.colors[0].va = 0x10000000ULL + k * 0x100000ULL;
+                rp.colors[0].size_bytes = sz;
+                rp.colors[0].width = w; rp.colors[0].height = h; rp.colors[0].stride_bytes = stride;
+                rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp.colors[0].layout = NM_LAYOUT_LINEAR;
+                rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR; rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+                rp.colors[0].sample_count = 1u;
+                bb.add_cmd(NM_CMD_BEGIN_PASS, append_payload(bb.payload, rp), sizeof(rp));
+                bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pso_off, sizeof(pso));
+                bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+                bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+            }
+            return bb.finalize();
+        };
+
+        int wf = 0;
+        if (nmv2_pm4_legacy_gmem_sync_from_env(nullptr) ||
+            nmv2_pm4_legacy_gmem_sync_from_env("") ||
+            nmv2_pm4_legacy_gmem_sync_from_env("0") ||
+            !nmv2_pm4_legacy_gmem_sync_from_env("1")) {
+            std::fprintf(stderr, "[FAIL] w3_gmem_sync_env_table\n");
+            ++wf;
+        }
+
+        const auto b3 = make_3gmem_batch(false);
+        const auto b3_bar = make_3gmem_batch(true);
+
+        /* Fast path (default, env unset). */
+        unsetenv("NMV2_A830_LEGACY_GMEM_SYNC");
+        nmv2_pm4_test_reset_env_caches();
+        NmPm4SegmentedResult fast_res{};
+        const NmEmitStatus fast_rc = nm_pm4_a830_emit_batch_inprocess(b3.data(), b3.size(), 0u, nullptr, &fast_res);
+        const uint32_t fast_inv7 = count_event(fast_res.words, fast_res.word_count, NMV2_EV_CACHE_INVALIDATE7);
+        const uint32_t fast_wfi  = count_pkt7(fast_res.words, fast_res.word_count, NMV2_CP_WAIT_FOR_IDLE);
+        const uint32_t fast_wmw  = count_pkt7(fast_res.words, fast_res.word_count, NMV2_CP_WAIT_MEM_WRITES);
+        const uint32_t fast_ccu  = count_reg_writes(fast_res.words, fast_res.word_count, NMV2_REG_A8XX_RB_CCU_CACHE_CNTL);
+        const uint32_t fast_th   = count_pkt7(fast_res.words, fast_res.word_count, NMV2_CP_THREAD_CONTROL);
+        nm_pm4_a830_result_free(&fast_res);
+
+        /* Fast path with RB->FS barrier between pass 0 and pass 1. */
+        NmPm4SegmentedResult bar_res{};
+        const NmEmitStatus bar_rc = nm_pm4_a830_emit_batch_inprocess(b3_bar.data(), b3_bar.size(), 0u, nullptr, &bar_res);
+        const uint32_t bar_inv7 = count_event(bar_res.words, bar_res.word_count, NMV2_EV_CACHE_INVALIDATE7);
+        const uint32_t bar_ccu  = count_reg_writes(bar_res.words, bar_res.word_count, NMV2_REG_A8XX_RB_CCU_CACHE_CNTL);
+        nm_pm4_a830_result_free(&bar_res);
+
+        /* Legacy rollback path (NMV2_A830_LEGACY_GMEM_SYNC=1). */
+        setenv("NMV2_A830_LEGACY_GMEM_SYNC", "1", 1);
+        nmv2_pm4_test_reset_env_caches();
+        NmPm4SegmentedResult leg_res{};
+        const NmEmitStatus leg_rc = nm_pm4_a830_emit_batch_inprocess(b3.data(), b3.size(), 0u, nullptr, &leg_res);
+        const uint32_t leg_inv7 = count_event(leg_res.words, leg_res.word_count, NMV2_EV_CACHE_INVALIDATE7);
+        const uint32_t leg_wfi  = count_pkt7(leg_res.words, leg_res.word_count, NMV2_CP_WAIT_FOR_IDLE);
+        const uint32_t leg_wmw  = count_pkt7(leg_res.words, leg_res.word_count, NMV2_CP_WAIT_MEM_WRITES);
+        const uint32_t leg_ccu  = count_reg_writes(leg_res.words, leg_res.word_count, NMV2_REG_A8XX_RB_CCU_CACHE_CNTL);
+        const uint32_t leg_th   = count_pkt7(leg_res.words, leg_res.word_count, NMV2_CP_THREAD_CONTROL);
+        nm_pm4_a830_result_free(&leg_res);
+
+        /* A2D clear fast vs legacy: drops RESOLVE_CLEAN, opposite CCU clean, and WMW. */
+        auto emit_color_clear = [&](uint32_t *out_res_cl, uint32_t *out_d_cl,
+                                    uint32_t *out_c_cl, uint32_t *out_wmw, uint32_t *out_inv7) -> bool {
+            std::vector<uint32_t> words(512u, 0u);
+            nmv2_bo_t ib_bo{1ULL, 0x20000000ULL, words.size() * 4ULL};
+            nmv2_bo_t rt_bo{2ULL, 0x30000000ULL, 64u * 64u * 4u};
+            nmv2_pm4_stream_t s{};
+            if (nmv2_pm4_init(&s, words.data(), static_cast<uint32_t>(words.size()), &ib_bo, ib_bo.iova) != NMV2_OK) {
+                return false;
+            }
+            nmv2_surface_desc_t surf{};
+            surf.bo = &rt_bo; surf.width = 64u; surf.height = 64u; surf.stride_bytes = 256u;
+            surf.format = NMV2_FMT_BGRA8_UNORM; surf.sample_count = 1u;
+            nmv2_rect_t r{0u, 0u, 64u, 64u};
+            float cc[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+            if (nmv2_pm4_emit_clear_2d(&s, &surf, &r, cc) != NMV2_OK) return false;
+            *out_res_cl = count_event(words.data(), s.word_count, NMV2_EV_CCU_RESOLVE_CLEAN);
+            *out_d_cl   = count_event(words.data(), s.word_count, NMV2_EV_CCU_CLEAN_DEPTH);
+            *out_c_cl   = count_event(words.data(), s.word_count, NMV2_EV_CCU_CLEAN_COLOR);
+            *out_wmw    = count_pkt7(words.data(), s.word_count, NMV2_CP_WAIT_MEM_WRITES);
+            *out_inv7   = count_event(words.data(), s.word_count, NMV2_EV_CACHE_INVALIDATE7);
+            return true;
+        };
+        uint32_t lr = 0, ld = 0, lc = 0, lw = 0, li = 0;
+        const bool cl_leg_ok = emit_color_clear(&lr, &ld, &lc, &lw, &li);
+        unsetenv("NMV2_A830_LEGACY_GMEM_SYNC");
+        nmv2_pm4_test_reset_env_caches();
+        uint32_t fr = 0, fd = 0, fc = 0, fw = 0, fi = 0;
+        const bool cl_fast_ok = emit_color_clear(&fr, &fd, &fc, &fw, &fi);
+
+        const bool gmem_ok =
+            (fast_rc == NM_EMIT_OK) && (leg_rc == NM_EMIT_OK) && (bar_rc == NM_EMIT_OK) &&
+            (fast_inv7 == 1u) && (leg_inv7 == 3u) &&
+            (fast_wfi < leg_wfi) && (fast_wmw < leg_wmw) &&
+            (fast_ccu < leg_ccu) && (fast_th < leg_th) &&
+            (bar_inv7 == 2u) && (bar_ccu == fast_ccu);
+        const bool clear_ok =
+            cl_leg_ok && cl_fast_ok &&
+            (lr == 1u && ld == 1u && lw == 1u) &&
+            (fr == 0u && fd == 0u && fc == 1u && fw == 0u && fi == 1u);
+        if (!gmem_ok || !clear_ok) {
+            std::fprintf(stderr,
+                "[FAIL] w3_gmem_sync: fast(inv7=%u wfi=%u wmw=%u ccu=%u th=%u) "
+                "bar(inv7=%u ccu=%u) leg(inv7=%u wfi=%u wmw=%u ccu=%u th=%u) "
+                "clr_fast(r=%u d=%u c=%u w=%u i=%u) clr_leg(r=%u d=%u c=%u w=%u i=%u)\n",
+                fast_inv7, fast_wfi, fast_wmw, fast_ccu, fast_th,
+                bar_inv7, bar_ccu,
+                leg_inv7, leg_wfi, leg_wmw, leg_ccu, leg_th,
+                fr, fd, fc, fw, fi, lr, ld, lc, lw, li);
+            ++wf;
+        } else {
+            std::printf("[PASS] w3_gmem_sync: inv7 %u->%u wfi %u->%u wmw %u->%u ccu %u->%u th %u->%u "
+                        "(bar inv7=%u ccu=%u, clear -3 sync ops)\n",
+                        leg_inv7, fast_inv7, leg_wfi, fast_wfi, leg_wmw, fast_wmw,
+                        leg_ccu, fast_ccu, leg_th, fast_th, bar_inv7, bar_ccu);
+        }
+
+        /* W3 review regressions:
+         * 1. Exact dword count of nmv2_pm4_emit_gmem_region_exit fits within 64-dword reserve.
+         * 2. HOST/full-CCU barrier, SIGNAL_FENCE, and PRESENT_SCANOUT after a deferred GMEM pass
+         *    must fully restore all GMEM binning/mode registers (not just CCU/VPC) without
+         *    duplicating CACHE_INVALIDATE7. */
+        {
+            std::vector<uint32_t> ew(128u, 0u);
+            nmv2_bo_t ebo{1ULL, 0x20000000ULL, ew.size() * 4ULL};
+            nmv2_pm4_stream_t es{};
+            bool exit_sz_ok =
+                (nmv2_pm4_init(&es, ew.data(), static_cast<uint32_t>(ew.size()), &ebo, ebo.iova) == NMV2_OK) &&
+                (nmv2_pm4_emit_gmem_region_exit(&es, true) == NMV2_OK) &&
+                (es.word_count == 57u) && (es.word_count <= 64u);
+            uint32_t dw_uche = es.word_count;
+            uint32_t dw_nouche = 0u;
+            if (exit_sz_ok) {
+                nmv2_pm4_stream_t es2{};
+                exit_sz_ok =
+                    (nmv2_pm4_init(&es2, ew.data(), static_cast<uint32_t>(ew.size()), &ebo, ebo.iova) == NMV2_OK) &&
+                    (nmv2_pm4_emit_gmem_region_exit(&es2, false) == NMV2_OK) &&
+                    (es2.word_count == 52u) && (es2.word_count <= 64u);
+                dw_nouche = es2.word_count;
+            }
+            if (!exit_sz_ok) {
+                std::fprintf(stderr, "[FAIL] w3_gmem_exit_size: dw_uche=%u dw_nouche=%u (want 57/52 <= 64)\n",
+                             dw_uche, dw_nouche);
+                ++wf;
+            }
+
+            auto make_gmem_then_cmd = [&](uint32_t tail_op) -> std::vector<uint8_t> {
+                BatchBuilder bb;
+                const uint32_t w = 192u, h = 64u, stride = w * 4u;
+                const uint64_t sz = static_cast<uint64_t>(stride) * h;
+                bb.add_resource(0x10000000ULL, sz, NM_FMT_BGRA8_UNORM, w, h, stride);
+                NmRenderPipelinePayload pso{};
+                pso.vs_instrlen = 1u; pso.fs_instrlen = 1u;
+                pso.vs_full_regs = 4u; pso.fs_full_regs = 4u;
+                pso.vs_va = 0x20000000ULL; pso.fs_va = 0x20001000ULL;
+                pso.vs_out_count = 1u; pso.mrt0_format = NM_FMT_BGRA8_UNORM;
+                pso.color_write_mask = 0xFu; pso.ps_output_regid = 0u; pso.sample_count = 1u;
+                const uint32_t pso_off = append_payload(bb.payload, pso);
+                NmRenderPassBeginPayload rp{};
+                rp.render_width = w; rp.render_height = h; rp.sample_count = 1u;
+                rp.color_count = 1u; rp.render_mode = NM_RENDER_MODE_GMEM;
+                rp.colors[0].va = 0x10000000ULL; rp.colors[0].size_bytes = sz;
+                rp.colors[0].width = w; rp.colors[0].height = h; rp.colors[0].stride_bytes = stride;
+                rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp.colors[0].layout = NM_LAYOUT_LINEAR;
+                rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR; rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+                rp.colors[0].sample_count = 1u;
+                bb.add_cmd(NM_CMD_BEGIN_PASS, append_payload(bb.payload, rp), sizeof(rp));
+                bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, pso_off, sizeof(pso));
+                bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+                bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+                NmCommandRecord tail{};
+                tail.opcode = tail_op;
+                if (tail_op == NM_CMD_BARRIER) {
+                    tail.flags = NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+                    tail.inline_args[0] = static_cast<uint64_t>(NM_STAGE_COLOR_OUTPUT);
+                    tail.inline_args[1] = static_cast<uint64_t>(NM_STAGE_HOST);
+                    tail.inline_args[2] = 1ULL | 16ULL;
+                }
+                bb.cmds.push_back(tail);
+                return bb.finalize();
+            };
+
+            const uint32_t tail_ops[3] = {
+                NM_CMD_BARRIER, NM_CMD_SIGNAL_FENCE, NM_CMD_PRESENT_SCANOUT
+            };
+            const char *tail_names[3] = { "host_barrier", "signal_fence", "present_scanout" };
+            for (int ti = 0; ti < 3; ++ti) {
+                const auto tb = make_gmem_then_cmd(tail_ops[ti]);
+                NmPm4SegmentedResult tres{};
+                const NmEmitStatus trc =
+                    nm_pm4_a830_emit_batch_inprocess(tb.data(), tb.size(), 0u, nullptr, &tres);
+                const uint32_t vis_ovr = count_pkt7(tres.words, tres.word_count, NMV2_CP_SET_VISIBILITY_OVERRIDE);
+                const uint32_t vsc_bin = count_reg_writes(tres.words, tres.word_count, NMV2_REG_A8XX_VSC_BIN_SIZE);
+                const uint32_t rb_buf  = count_reg_writes(tres.words, tres.word_count, NMV2_REG_A7XX_RB_BUFFER_CNTL);
+                const uint32_t rb_clr  = count_reg_writes(tres.words, tres.word_count, NMV2_REG_A7XX_RB_CLEAR_TARGET);
+                const uint32_t inv7    = count_event(tres.words, tres.word_count, NMV2_EV_CACHE_INVALIDATE7);
+                const bool ok = (trc == NM_EMIT_OK) &&
+                    (vis_ovr >= 2u) && (vsc_bin >= 2u) && (rb_buf >= 2u) && (rb_clr >= 2u) &&
+                    (inv7 == 1u);
+                if (!ok) {
+                    std::fprintf(stderr,
+                        "[FAIL] w3_gmem_exit_%s: rc=%d vis_ovr=%u vsc_bin=%u rb_buf=%u rb_clr=%u inv7=%u\n",
+                        tail_names[ti], static_cast<int>(trc), vis_ovr, vsc_bin, rb_buf, rb_clr, inv7);
+                    ++wf;
+                }
+                nm_pm4_a830_result_free(&tres);
+            }
+            if (wf == 0) {
+                std::printf("[PASS] w3_gmem_exit_full_reset: size=%u/%u<=64, "
+                            "host_barrier/signal_fence/present_scanout reset all binning regs with 1x inv7\n",
+                            dw_uche, dw_nouche);
+            }
+        }
+        failures += wf;
+    }
     std::printf("pm4_a830_flex_test: failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }
