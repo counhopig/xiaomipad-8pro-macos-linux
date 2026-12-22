@@ -1700,7 +1700,7 @@ static bool start(IOService *service) {
 #if PIANO_POWER_USE_BQ27Z561
     mode = mcaMode(PE_boot_args());
     cpBootOn = cpBootEnabled(PE_boot_args());
-    mcaPump.init(active() && cpBootOn, active());
+    mcaPump.init(active() && cpBootOn, active(), mippsBootEnabled(PE_boot_args()));
 #endif
     unsigned bootLimit = 0;
     PE_parse_boot_argn("piano-charge-limit", &bootLimit, sizeof(bootLimit));

@@ -40,6 +40,18 @@ inline bool cpBootEnabled(const char *args) {
     return false;
 }
 
+inline bool mippsBootEnabled(const char *args) {
+    constexpr char offKey[] = "piano-power-mipps=0";
+    constexpr size_t n = sizeof(offKey) - 1;
+    while (args && *args) {
+        while (*args == ' ' || *args == '\t') ++args;
+        const char *begin = args;
+        while (*args && *args != ' ' && *args != '\t') ++args;
+        if (size_t(args - begin) == n && !__builtin_memcmp(begin, offKey, n)) return false;
+    }
+    return true;
+}
+
 class Sc8541Hw {
     bool present_ = false, lost_ = false, switching_ = false, wdOwned_ = false;
     bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
@@ -401,10 +413,13 @@ class McaPump {
     // HyperOS 4 MiPPS 67 W authenticator
     PianoMippsKeys mippsKeys_{};
     PianoMipps mipps_{};
+    bool mippsEnabled_ = true;
     bool mippsActive_ = false, mippsAttempted_ = false, mippsOpInFlight_ = false;
     bool needPdoRefresh_ = false;
     uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0;
-    uint64_t mippsWaitUntil_ = 0;
+    uint32_t mippsPollStep_ = 0, mippsVbusPolls_ = 0;
+    uint32_t mippsOfferLo_ = 0, mippsOfferHi_ = 0, mippsOfferMa_ = 0;
+    uint64_t mippsWaitUntil_ = 0, mippsStartMs_ = 0;
     // Guard against pre-switching set-start -> detach hard-reset loops across rapid reconnects.
     // Reuses ChargePumpSession.c RETRY_OTHER_MS (30s) window and RETRY_TAPER_MS (5m) backoff,
     // and McaPumpBus::recent (5s) continuous disconnect window to tell hard-reset from unplug.
@@ -621,9 +636,10 @@ class McaPump {
     }
 
 public:
-    void init(bool enabled) { init(enabled, enabled); }
-    void init(bool enabled, bool boardCfg) {
+    void init(bool enabled) { init(enabled, enabled, true); }
+    void init(bool enabled, bool boardCfg, bool mippsEnabled = true) {
         enabled_ = enabled;
+        mippsEnabled_ = mippsEnabled;
         boardCfg_.init(enabled || boardCfg);
         piano_cp_config_default(&cfg_);
         cfg_.mca = 1;
@@ -637,15 +653,27 @@ public:
         drv_ = {};
         memset(&mippsKeys_, 0, sizeof(mippsKeys_));
         memset(&mipps_, 0, sizeof(mipps_));
+        mippsStartMs_ = 0;
+        mippsPollStep_ = mippsVbusPolls_ = 0;
+        mippsOfferLo_ = mippsOfferHi_ = mippsOfferMa_ = 0;
 #if PIANO_HAS_LOCAL_MIPPS_KEYS
-        const unsigned count = unsigned(sizeof(piano_mipps_keys) / sizeof(piano_mipps_keys[0]));
-        mippsKeys_.count = count < PIANO_MIPPS_KEYS_MAX ? count : PIANO_MIPPS_KEYS_MAX;
-        for (unsigned i = 0; i < mippsKeys_.count; ++i) {
-            memcpy(mippsKeys_.k[i].seed, piano_mipps_keys[i].seed, 16);
-            memcpy(mippsKeys_.k[i].key, piano_mipps_keys[i].key, 32);
+        if (mippsEnabled_) {
+            const unsigned count = unsigned(sizeof(piano_mipps_keys) / sizeof(piano_mipps_keys[0]));
+            mippsKeys_.count = count < PIANO_MIPPS_KEYS_MAX ? count : PIANO_MIPPS_KEYS_MAX;
+            for (unsigned i = 0; i < mippsKeys_.count; ++i) {
+                memcpy(mippsKeys_.k[i].seed, piano_mipps_keys[i].seed, 16);
+                memcpy(mippsKeys_.k[i].key, piano_mipps_keys[i].key, 32);
+            }
+            if (mippsKeys_.count) cfg_.mipps = 1;
         }
-        if (mippsKeys_.count) cfg_.mipps = 1;
 #endif
+    }
+
+    void setMippsKeys(const PianoMippsKeys &keys) {
+        if (!mippsEnabled_) return;
+        mippsKeys_ = keys;
+        if (mippsKeys_.count > PIANO_MIPPS_KEYS_MAX) mippsKeys_.count = PIANO_MIPPS_KEYS_MAX;
+        cfg_.mipps = mippsKeys_.count != 0 ? 1 : 0;
     }
 
     bool enabled() const { return enabled_; }
@@ -659,7 +687,7 @@ public:
         return plan_.owns_volt || pending || correcting() || raised_ || needHandback5v_ || needRestoreIcl100_;
     }
     bool mayStart() const { return enabled_ && !hwLatch_.latched && hostHvMv_ <= 10000u && mayStartCached_; }
-    bool mippsBusy() const { return enabled_ && (mippsActive_ || piano_mipps_cleanup_pending(&mipps_)); }
+    bool mippsBusy() const { return enabled_ && mippsEnabled_ && (mippsActive_ || piano_mipps_cleanup_pending(&mipps_)); }
     bool boardConfigured() const { return boardCfg_.configured(); }
     bool hwFaultLatched() const { return hwLatch_.latched; }
     uint8_t boardDone() const { return boardCfg_.done; }
@@ -903,6 +931,13 @@ public:
                     }
                 } else {
                     val = 0;
+                    if (prop == PIANO_MIPPS_PROP_VBUS) {
+                        if (mipps_.step != mippsPollStep_) {
+                            mippsPollStep_ = mipps_.step;
+                            mippsVbusPolls_ = 0;
+                        }
+                        ++mippsVbusPolls_;
+                    }
                 }
                 opInFlight_ = true;
                 mippsOpInFlight_ = true;
@@ -913,21 +948,31 @@ public:
             if (mipps_.state == PIANO_MIPPS_DONE) {
                 mippsActive_ = false;
                 pdVerified_ = attachOk && mipps_.verified;
-                char msg[160];
+                const uint64_t durMs = (mippsStartMs_ && now >= mippsStartMs_) ? (now - mippsStartMs_) : 0;
+                char msg[192];
                 if (mipps_.error == PIANO_MIPPS_E_GONE) {
                     snprintf(msg, sizeof(msg),
-                             "mipps-done v=%u id=%08x cmd=%u step=%u sub=%u why=%s uv=%u err=%s",
+                             "mipps-done v=%u id=%08x cmd=%u step=%u sub=%u why=%s uv=%u polls=%u dur=%llu err=%s",
                              mipps_.verified, mipps_.adapter_id, mipps_.last_cmd,
                              mipps_.gone_step, mipps_.gone_sub,
                              piano_mipps_gone_name(mipps_.gone_reason), mipps_.gone_vbus_uv,
+                             mippsVbusPolls_, (unsigned long long)durMs,
                              piano_mipps_error_name(mipps_.error));
+                    trace(msg);
+                    if (!mipps_.verified && mippsOfferMa_ &&
+                        startDetach_.recordEarlyDetach(now, mippsOfferLo_, mippsOfferHi_, mippsOfferMa_)) {
+                        startDetachSuppressed_ = true;
+                        trace("mipps-gone-backoff");
+                    }
                 } else {
-                    snprintf(msg, sizeof(msg), "mipps-done v=%u id=%08x cmd=%u err=%s",
+                    snprintf(msg, sizeof(msg), "mipps-done v=%u id=%08x cmd=%u polls=%u dur=%llu err=%s",
                              mipps_.verified, mipps_.adapter_id, mipps_.last_cmd,
+                             mippsVbusPolls_, (unsigned long long)durMs,
                              piano_mipps_error_name(mipps_.error));
+                    trace(msg);
                 }
-                trace(msg);
                 if (pdVerified_) {
+                    startDetach_.clearOnProgress();
                     offer_ = {};
                     needPdoRefresh_ = true;
                 }
@@ -1097,12 +1142,16 @@ public:
                                McaPumpAdmission::adapter(now, c, m);
 
         // Start HyperOS 4 MiPPS authentication on eligible PD adapters (>5 V) before pump/HV starts.
-        if (mippsKeys_.count && admission && !mippsAttempted_ && !mippsActive_ &&
+        startDetachSuppressed_ = false;
+        if (mippsEnabled_ && mippsKeys_.count && admission && !mippsAttempted_ && !mippsActive_ &&
             boardConfigured() && connected && c.pd && online && !stop && m &&
             m->type >= PIANO_CHG_T_PD && m->type <= PIANO_CHG_T_PD_VERIFY &&
             m->uv >= 4000000u && m->uv < 6000000u) {
-            uint32_t maxMv = 0, tmpMin = 0, tmpMa = 0;
-            if (bestApdo(c, unmapped, tmpMin, maxMv, tmpMa) || (c.rdo && c.rdo != 0x1304b12cu)) {
+            uint32_t mippsLo = 0, mippsHi = 0, mippsMa = 0;
+            const bool hasApdo = bestApdo(c, unmapped, mippsLo, mippsHi, mippsMa, true);
+            if (hasApdo && startDetach_.suppressed(now, mippsLo, mippsHi, mippsMa)) {
+                startDetachSuppressed_ = true;
+            } else if (hasApdo || (c.rdo && c.rdo != 0x1304b12cu)) {
                 uint8_t challenge[16] = {};
                 uint32_t keyChoice = 0;
                 read_random(challenge, sizeof(challenge));
@@ -1113,6 +1162,11 @@ public:
                     mippsServiceGen_ = serviceGen;
                     mippsAttachSeq_ = attachSeq_;
                     mippsWaitUntil_ = now;
+                    mippsStartMs_ = now;
+                    mippsPollStep_ = mippsVbusPolls_ = 0;
+                    mippsOfferLo_ = mippsLo;
+                    mippsOfferHi_ = mippsHi;
+                    mippsOfferMa_ = mippsMa;
                     trace("mipps-start");
                 }
             }
@@ -1164,7 +1218,6 @@ public:
 
         // Only a running session can bridge a temporary absence in the same publication.
         bool offerLive = false;
-        startDetachSuppressed_ = false;
         const bool held = sameSession && st_.active_src == PIANO_CPS_SRC_PPS;
         const bool bridgeOk = held && canBridgeOffer(now, serviceGen, c);
         uint32_t lo = 0, hi = 0, ma = 0;
@@ -1177,8 +1230,14 @@ public:
                 if (!offer_.same(now, serviceGen, c)) offer_ = {};
                 else offerLive = true;
             }
-        } else if (!held || (!c.notify_pending && (c.valid || unmapped)) || !bridgeOk) {
-            offer_ = {};
+        } else {
+            uint32_t supLo = 0, supHi = 0, supMa = 0;
+            if (!startDetachSuppressed_ && !held && !pdVerified_ && c.pd && c.rdo && !c.notify_pending &&
+                bestApdo(c, unmapped, supLo, supHi, supMa, true) &&
+                startDetach_.suppressed(now, supLo, supHi, supMa)) {
+                startDetachSuppressed_ = true;
+            }
+            if (!held || (!c.notify_pending && (c.valid || unmapped)) || !bridgeOk) offer_ = {};
         }
         y.mca_blocked = c.notify_pending || opInFlight_ || correcting() || (offer_.ma && !offerLive);
         if (offer_.ma) {
@@ -1458,7 +1517,7 @@ public:
 
     // Only consume the matching, unskipped review, never a queued or renewing vote.
     void deferBuckPps(McaDecision &d, unsigned expected) const {
-        if (enabled_ && boardConfigured() && hw_.present() && !hwLatch_.latched &&
+        if (enabled_ && boardConfigured() && hw_.present() && !hwLatch_.latched && !startDetachSuppressed_ &&
             st_.state == PIANO_CPS_IDLE && !active() && plan_.wake_only &&
             expected == 500 && d.safe && !d.fault && !d.wantBypass && !d.buckOffered &&
             !d.hvActive && d.askHvKind == HvKind::Pps) {

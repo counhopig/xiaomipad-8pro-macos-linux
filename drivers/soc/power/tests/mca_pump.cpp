@@ -1060,6 +1060,126 @@ static void ucsiTraceAndMippsGoneReasons() {
     assert(strcmp(piano_mipps_gone_name(m3.gone_reason), "vbus-low") == 0);
 }
 
+static void mippsGoneBackoffAndBootArg() {
+    assert(mippsBootEnabled("piano-power-policy=1 piano-power-cp=1"));
+    assert(mippsBootEnabled("piano-power-mipps=1"));
+    assert(!mippsBootEnabled("piano-power-policy=1 piano-power-mipps=0"));
+
+    // Simulate 2 rapid MiPPS E_GONE (vbus-low at P_VDM1) drops on Xiaomi 45W C2C (3600/11000/4100):
+    // must record polls=1 & dur=, trigger StartDetachGuard backoff on the 2nd drop, block the 3rd
+    // MiPPS attempt, yield immediately to McaPolicy (9V/3A), and clear after a >5s unplug.
+    const uint32_t mi45[7][3] = {
+        {3600, 11000, 4100},
+        {5000, 5000, 3000},
+        {9000, 9000, 3000},
+    };
+    const uint32_t cuktech[7][3] = {
+        {5000, 11000, 5000},
+        {5000, 5000, 3000},
+        {9000, 9000, 3000},
+    };
+    Session s;
+    PianoMippsKeys keys{};
+    keys.count = 1;
+    s.pump.setMippsKeys(keys);
+    s.source.rdo = 0x3301f452u;
+    s.sample.type = PIANO_CHG_T_PPS;
+    s.sample.uv = 4980000;
+
+    auto reportPair = [](const McaPump &p, const char *k) -> uint32_t {
+        uint32_t val = 0;
+        p.report([&](const char *key, uint32_t v) { if (!strcmp(key, k)) val = v; },
+                 [](const char *, const char *) {});
+        return val;
+    };
+    auto stepRows = [&](const uint32_t rows[7][3], uint64_t dt = 50) {
+        s.now += dt;
+        ++s.source.seq;
+        s.source.updated_ms = s.now;
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                    McaPumpStamp{1, 1, 0, 1, true}, [&s]() { return s.pump.guardStop(); });
+    };
+    auto runMippsOp = [&](const uint32_t rows[7][3], bool dropVbus) -> bool {
+        uint32_t prop = 0, val = 0; bool wr = false; uint8_t blob[16] = {}; uint8_t len = 0;
+        if (!s.pump.nextMcaOp(s.now, prop, val, wr, blob, len)) return false;
+        uint8_t reply[16] = {};
+        if (!wr && prop == PIANO_MIPPS_PROP_VBUS) {
+            const uint32_t uv = dropVbus ? 0u : 5000000u;
+            memcpy(reply, &uv, 4);
+            s.pump.onMcaOpDone(prop, uv, false, true, s.now, reply, 4, false);
+        } else if (!wr && prop == PIANO_MIPPS_PROP_VERSION) {
+            reply[0] = 1;
+            s.pump.onMcaOpDone(prop, 1, false, true, s.now, reply, 4, false);
+        } else {
+            s.pump.onMcaOpDone(prop, val, wr, true, s.now, reply, 4, false);
+        }
+        (void)rows;
+        return true;
+    };
+    auto detachAndRestore = [&](const uint32_t rows[7][3], uint64_t dt) {
+        s.source.connected = s.source.sink = 0;
+        stepRows(rows, dt);
+        s.drain();
+    };
+    auto hitMippsVbusDrop = [&]() {
+        s.source.connected = s.source.sink = 1;
+        stepRows(mi45, 100);
+        assert(s.pump.mippsBusy());
+        for (int i = 0; i < 40 && s.pump.mippsBusy(); ++i) {
+            s.now += 15;
+            s.source.updated_ms = s.now;
+            if (!runMippsOp(mi45, true)) s.now += 15;
+        }
+        assert(!s.pump.mippsBusy());
+    };
+
+    hitMippsVbusDrop();
+    assert(reportPair(s.pump, "StartDetachFails") == 1u);
+    assert(strstr(s.pump.traceText(), "polls=1 dur=") != nullptr);
+    assert(strstr(s.pump.traceText(), "why=vbus-low uv=0") != nullptr);
+
+    // Short (<5s) VBUS drop / reconnect: 2nd MiPPS E_GONE triggers backoff.
+    detachAndRestore(mi45, 1000);
+    hitMippsVbusDrop();
+    assert(reportPair(s.pump, "StartDetachFails") == 2u);
+    assert(strstr(s.pump.traceText(), "mipps-gone-backoff") != nullptr);
+
+    // 3rd short reconnect: both MiPPS and 2:1 pump must stay suppressed; McaPolicy is unblocked.
+    detachAndRestore(mi45, 1000);
+    s.source.connected = s.source.sink = 1;
+    stepRows(mi45, 200);
+    assert(!s.pump.mippsBusy() && !s.pump.mayStart() && reportPair(s.pump, "StartDetachSuppressed") == 1u);
+    McaDecision d{"pps-ask"};
+    d.safe = true;
+    d.askHvKind = HvKind::Pps;
+    d.ppsWord = encodePpsWord(9000u, 3000u);
+    s.pump.deferBuckPps(d, 500u);
+    assert(d.askHvKind == HvKind::Pps && d.ppsWord == encodePpsWord(9000u, 3000u));
+
+    // Different charger fingerprint (Cuktech 10 mini 5000/11000/5000) is unaffected.
+    detachAndRestore(cuktech, 500);
+    s.source.connected = s.source.sink = 1;
+    stepRows(cuktech, 500);
+    assert(reportPair(s.pump, "StartDetachSuppressed") == 0u);
+
+    // Genuine >5s unplug clears backoff completely.
+    detachAndRestore(mi45, 500);
+    s.source.connected = s.source.sink = 0;
+    stepRows(mi45, 6000);
+    s.source.connected = s.source.sink = 1;
+    stepRows(mi45, 200);
+    assert(reportPair(s.pump, "StartDetachFails") == 0u);
+    assert(reportPair(s.pump, "StartDetachSuppressed") == 0u);
+    assert(s.pump.mippsBusy());
+
+    // piano-power-mipps=0 disables MiPPS even when keys are loaded.
+    Session off;
+    off.pump.init(true, true, false);
+    off.pump.setMippsKeys(keys);
+    assert(reportPair(off.pump, "MiPpsKeys") == 0u);
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
@@ -1068,6 +1188,7 @@ int main() {
     beforeStart();
     xiaomi45wAndDetachBackoff();
     ucsiTraceAndMippsGoneReasons();
+    mippsGoneBackoffAndBootArg();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);
