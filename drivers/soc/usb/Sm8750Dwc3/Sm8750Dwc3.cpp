@@ -78,6 +78,7 @@
 #include "BtRpmh.h"           // package/Sm8750Bluetooth: one VRM transaction on apps DRV-2 (and PianoKeyboard's CmdDb.h lookup)
 #include "ChargerPmic.h"      // package/Sm8750Power: the PMIC's Type-C block, found read only (only where no other kext reads it)
 #include "Sm8750Irq.h"
+#include <Sm8750UsbSpiMux.h>
 #include "../../power/UsbcWake.h"   // PianoPower's USB-C presence word
 #include <Sm8750PowerContract.h>
 #include <Sm8750Spmi.h>   // the SPMI lock and the transactions every kext shares
@@ -1896,7 +1897,7 @@ void usbStatus()
   cprintf("sleep: %s (disconnect and restore); %u sleeps, %u wakes; QSCRATCH writes recorded %u (lost %u)\n", sleepStateName(gSleep.state()), gSleep.sleeps(), gSleep.wakes(), gSleep.deferred(), gSleep.lost());
   cprintf("wait: %s, tier %s; SPI 133: %s, %llu handled, %llu strays, %u missed\n",
           !gArgs.idle ? "1 ms loop (sm8750-usb-idle=0)" : gIrqMode ? "interrupt" : "polled, adaptive", tierName(gTier),
-          gIrqLine.up ? (gIrqLine.tripped ? "disabled (storm)" : "attached") : "not attached", (unsigned long long)gIrqLine.count(),
+          gIrqLine.up ? (gIrqLine.tripped ? "disabled (storm)" : "attached") : "not attached", (unsigned long long)sm8750_usb_spi133_count(),
           (unsigned long long)gIrqLine.strays, gIrqMiss.total);
   if (gArgs.hid)
     cprintf("hid: keyboard %s pointer %s; port 2 DTR %x; %u commands (keyboard %u consumer %u pointer %u), %u releases, %u auto-releases, "
@@ -1931,6 +1932,7 @@ void coreInterrupt(void *)
     return;
   }
   if (gIrqLine.stray()) {
+    sm8750_usb_spi133_trip(sm8750usb::kSpiOwnerDevice);
     wr32(gDwc.va + GEVNTSIZ, size | GEVNTSIZ_INTMASK);
     dsb();
     gWake.kick();
@@ -1940,9 +1942,18 @@ void coreInterrupt(void *)
 bool attachCoreInterrupt()
 {
   const uint32_t id = sm8750irq::intid(sm8750irq::kSpiDwc3);
-  const IOReturn r = gIrqLine.attach(id, false, coreInterrupt, nullptr);
+  uint64_t window = 0;
+  nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);
+  gIrqLine.id = id;
+  gIrqLine.edge = false;
+  gIrqLine.tripped = false;
+  gIrqLine.guard = sm8750irq::stormGuard(window, 2000);
+  const int rc = sm8750_usb_spi133_claim(sm8750usb::kSpiOwnerDevice, coreInterrupt, nullptr, 1, &gIrqLine.readback, &gIrqLine.router);
+  const IOReturn r = rc == 0 ? kIOReturnSuccess : IOReturn(rc);
+  gIrqLine.result = r;
+  gIrqLine.up = (r == kIOReturnSuccess);
   const uint32_t rb = gIrqLine.readback;
-  gHal.note("irq: SPI %u (INTID %u, level) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
+  gHal.note("irq: SPI %u (INTID %u, level, shared mux) %s (%#x): readback %#x (group 1 %u, enabled %u, edge %u, priority %#x), router %#llx; %s",
             sm8750irq::kSpiDwc3, id, r == kIOReturnSuccess ? "attached" : "NOT attached", r, rb, rb & 1, (rb >> 1) & 1, (rb >> 2) & 1,
             (rb >> 8) & 0xff, (unsigned long long)gIrqLine.router,
             r == kIOReturnSuccess ? "events wake the USB thread (periods: busy 10 ms, port open 20 ms, configured 200 ms, no host 1 s)"
@@ -1955,7 +1966,9 @@ void irqOff(const char *why)
   gIrqMode = false;
   gHal.wr(dwc3::GEVNTSIZ, dwc3::GEVNTSIZ_INTMASK | Layout::kEventBytes);
   gHal.barrier();
-  gHal.note("irq: off (%s): %llu handled, %llu strays, %u missed; polled from now on", why, (unsigned long long)gIrqLine.count(),
+  sm8750_usb_spi133_release(sm8750usb::kSpiOwnerDevice);
+  gIrqLine.up = false;
+  gHal.note("irq: off (%s): %llu handled, %llu strays, %u missed; released SPI 133 mux", why, (unsigned long long)sm8750_usb_spi133_count(),
             (unsigned long long)gIrqLine.strays, gIrqMiss.total);
 }
 
@@ -2009,6 +2022,7 @@ bool sleepStep()
       gHal.wr(GEVNTSIZ, GEVNTSIZ_INTMASK | Layout::kEventBytes);
       gHal.barrier();
     }
+    if (o.maskIrq) sm8750_usb_spi133_mask(sm8750usb::kSpiOwnerDevice);
     if (o.halt && gResumeReady) {
       const bool halted = gGadget.sleepDisconnect();
       __atomic_store_n(&gDomainConfigured, 0u, __ATOMIC_RELEASE);
@@ -2052,6 +2066,7 @@ bool sleepStep()
       replayQscratch();
       gResumeReady = takeover(false, true);
     }
+    if (gResumeReady && gIrqMode) sm8750_usb_spi133_unmask(sm8750usb::kSpiOwnerDevice);
     if (!gResumeReady) {
       IOLockLock(gSleepLock);
       gSleep.restoreFailed();
@@ -2252,7 +2267,7 @@ bool takeoverRetry(bool coldStart, bool prepared = false)
 bool coldRestart(uint32_t sim, const char *why)
 {
   note("cold restart (%s): the device controller stopped, then%s the cold start and the takeover", why, sim ? " the test hook," : "");
-  if (gIrqMode) irqOff("a cold restart: polled from now on");
+  if (gIrqMode) irqOff("cold restart");
   if (glueClocked()) {
     gGadget.halt(100);
     gHal.wr(dwc3::GEVNTSIZ, dwc3::GEVNTSIZ_INTMASK | Layout::kEventBytes);
@@ -2284,7 +2299,7 @@ bool wedgeRecover()
   }
   ++gWedgeRow;
   ++gWedgeTotal;
-  if (gIrqMode) irqOff("a controller recovery: polled from now on");
+  if (gIrqMode) irqOff("controller recovery");
   const bool dwc31 = (gSnpsId >> 16) != 0x5533;
   gHal.note("wedge recovery %u (%u in a row, at most %u): %s: RUN_STOP off, DCTL.CSFTRST, the device side again, RUN_STOP on; the Mac sees a "
             "detach and enumerates afresh", gWedgeTotal, gWedgeRow, kWedgeTries, gGadget.wedgeReason());
@@ -2293,6 +2308,10 @@ bool wedgeRecover()
   gHal.note("wedge recovery %u: %s (soft reset %u us; DCTL %08x DSTS %08x GEVNTCOUNT %08x; recoveries %u, wedges %u)", gWedgeTotal,
             ok ? "soft reset done, running: waiting for the Mac" : "the soft reset or the restart did not go through; tried again in 1 s",
             waited, gHal.rd(DCTL), gHal.rd(DSTS), gHal.rd(GEVNTCOUNT), gGadget.stats.recoveries, gGadget.stats.wedges);
+  if (ok && gArgs.irq && !gIrqMode) {
+    gIrqMiss = sm8750irq::missGuard(3);
+    gIrqMode = attachCoreInterrupt();
+  }
   if (!ok) IOSleep(1000);
   return true;
 }
@@ -2373,6 +2392,10 @@ void usbThread(void *prepared, wait_result_t)
       }
       if (why) {
         const bool ok = coldRestart(sim, why);
+        if (ok && gArgs.irq && !gIrqMode) {
+          gIrqMiss = sm8750irq::missGuard(3);
+          gIrqMode = attachCoreInterrupt();
+        }
         lastReport = nowNs();
         lastActivity = lastEvent = lastReport / 1000000;
         if (!ok) {
@@ -2384,6 +2407,8 @@ void usbThread(void *prepared, wait_result_t)
           note("cold restart: no takeover went through; parked for a hand-off (sm8750-usb-handoff=1)");
           handoffSet(kHoFailed);
           handoffPark();
+          gIrqMiss = sm8750irq::missGuard(3);
+          gIrqMode = gArgs.irq && attachCoreInterrupt();
         }
         continue;
       }
@@ -2399,7 +2424,8 @@ void usbThread(void *prepared, wait_result_t)
       if (release) {
         if (!handoffRelease()) { handoffPark(); continue; }
         handoffPark();
-        gIrqMode = false;   // after a hand-off the thread polls (the line may be Apple's xHCI's by then)
+        gIrqMiss = sm8750irq::missGuard(3);
+        gIrqMode = gArgs.irq && attachCoreInterrupt();
         lastReport = nowNs();
         lastActivity = lastEvent = lastReport / 1000000;
         continue;
@@ -2454,7 +2480,8 @@ void usbThread(void *prepared, wait_result_t)
     if (events || moved || kicked) lastActivity = now;
     kicked = false;
     if (events) continue;   // as before: more may have come meanwhile
-    if (gIrqMode && !gIrqLine.live()) irqOff("storm: the line stayed up with nothing to mask; disabled at the GIC");
+    if (gIrqMode && (!gIrqLine.live() || !sm8750_usb_spi133_live(sm8750usb::kSpiOwnerDevice)))
+      irqOff("storm: the line stayed up with nothing to mask; disabled at the GIC");
     UsbActivity a{};
     a.configured = gGadget.configured();
     a.netUp = gGadget.netLinkUp();
@@ -2491,7 +2518,7 @@ void usbThread(void *prepared, wait_result_t)
     if (wakes.due(nowNs() / 1000000, &w)) {
       gHal.note("idle: %u wakeups in %u s, irq %u (kick %u, timer %u; passes busy %u open %u configured %u no-host %u; %s; link state %u, "
                 "configuration %u; SPI 133 count %llu)", w.wakeups, w.seconds, w.irqs, w.kicks, w.timeouts, passes[0], passes[1], passes[2],
-                passes[3], gIrqMode ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, (unsigned long long)gIrqLine.count());
+                passes[3], gIrqMode ? "interrupt" : "polled", a.linkState, gGadget.stats.configuration, (unsigned long long)sm8750_usb_spi133_count());
       for (uint32_t &n : passes) n = 0;
     }
   }

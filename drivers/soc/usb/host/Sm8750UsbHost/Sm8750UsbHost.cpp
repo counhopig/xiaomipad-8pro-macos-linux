@@ -74,6 +74,7 @@
 #include "SmmuStream.h"
 #include "ChargerPmic.h"
 #include "Sm8750Irq.h"
+#include <Sm8750UsbSpiMux.h>
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
 #include "PortRole.h"         // the witnesses and the role switch
 #include "UsbHandoff.h"       // Sm8750Dwc3's side of the hand-off (package/Sm8750Dwc3)
@@ -864,28 +865,27 @@ NubIrq gNubIrq;
 
 void lineMask()
 {
-  NubIrq &q = gNubIrq;
-  if (q.line.up && q.line.gicd) {
-    wr32(q.line.gicd + sm8750irq::gicdIcenabler(q.line.id), sm8750irq::gicdBit(q.line.id));
-    dsb();
-  }
+  sm8750_usb_spi133_mask(sm8750usb::kSpiOwnerHost);
 }
 void lineUnmask()
 {
-  NubIrq &q = gNubIrq;
-  if (q.line.up && q.line.gicd && !q.line.tripped) {
-    wr32(q.line.gicd + 0x100 + 4 * (q.line.id / 32), sm8750irq::gicdBit(q.line.id));   // GICD_ISENABLER
-    dsb();
-  }
+  if (!gNubIrq.line.tripped) sm8750_usb_spi133_unmask(sm8750usb::kSpiOwnerHost);
 }
 void nubSleep(unsigned ms) { IOSleep(ms); }
 // Delivery off, the line masked, nothing in flight; endSession closes the session as well (enables are refused until appleUp opens
-// the next one). Apple's own unregisterInterrupt never closes it: its work loop registers source 0 again within the same session.
+// the next one) and releases SPI 133 back to the shared mux so Sm8750Dwc3 can reclaim it on host->device handoff. Apple's own
+// unregisterInterrupt never closes it: its work loop registers source 0 again within the same session.
 bool nubQuiesce(bool endSession)
 {
   NubIrq &q = gNubIrq;
   lineMask();
-  return endSession ? q.src.close(nubSleep, 1000) : q.src.quiesce(nubSleep, 1000);
+  const bool ok = endSession ? q.src.close(nubSleep, 1000) : q.src.quiesce(nubSleep, 1000);
+  if (endSession && ok) {
+    sm8750_usb_spi133_release(sm8750usb::kSpiOwnerHost);
+    q.line.up = false;
+    q.lineTried = false;
+  }
+  return ok;
 }
 
 // Primary interrupt context (ArmCpu's handler, before the EOI): Apple's filter runs here and disables the source until its work
@@ -898,7 +898,8 @@ void nubPrimary(void *)
     // A line that does not stop: off at the distributor for good (on every entry, in case an enable re-enabled it while the guard
     // tripped), and the poll thread takes the source over.
     const bool first = !q.line.tripped;
-    q.line.disable();
+    q.line.tripped = true;
+    sm8750_usb_spi133_trip(sm8750usb::kSpiOwnerHost);
     if (first) {
       q.polled = true;
       q.pollWake.kick();
@@ -942,7 +943,7 @@ void startPollThread()
 const char *nubPath()
 {
   const NubIrq &q = gNubIrq;
-  return !q.polled ? "SPI 133" : q.line.tripped ? "polled (SPI 133 stormed)" : gArgs.irq ? "polled (SPI 133 taken)" : "polled (sm8750-usbhost-irq=0)";
+  return !q.polled ? "SPI 133 (shared mux)" : q.line.tripped ? "polled (SPI 133 stormed)" : gArgs.irq ? "polled (SPI 133 unavailable)" : "polled (sm8750-usbhost-irq=0)";
 }
 
 }  // namespace
@@ -962,21 +963,27 @@ IOReturn Sm8750UsbHostNub::registerInterrupt(int source, OSObject *target, IOInt
   if (source != 0 || !handler) return kIOReturnNoInterrupt;
   if (q.src.registered()) return kIOReturnNoResources;
   if (gArgs.irq && !q.lineTried) {
-    // The first registration of the boot takes the line unless Sm8750Dwc3 has it (sm8750-usb-irq=1). There is no detach: the line
-    // stays ours, masked whenever the source is not enabled.
+    // Claim SPI 133 from the shared ARMPlatformStandIn mux for this host session (released in nubQuiesce(true)).
     q.lineTried = true;
     uint64_t window = 0;
     nanoseconds_to_absolutetime(100 * 1000 * 1000ull, &window);
     q.storm = sm8750irq::stormGuard(window, 20000);
-    const IOReturn r = q.line.attach(sm8750irq::intid(sm8750hw::kDwc3Spi), false, nubPrimary, nullptr);
+    q.line.id = sm8750irq::intid(sm8750hw::kDwc3Spi);
+    q.line.edge = false;
+    q.line.tripped = false;
+    const int rc = sm8750_usb_spi133_claim(sm8750usb::kSpiOwnerHost, nubPrimary, nullptr, 0,
+                                           &q.line.readback, &q.line.router);
+    const IOReturn r = rc == 0 ? kIOReturnSuccess : IOReturn(rc);
+    q.line.result = r;
+    q.line.up = (r == kIOReturnSuccess);
     if (r == kIOReturnSuccess)
-      note("nub: SPI %u (INTID %u, level) attached, readback %#x router %#llx; masked until enabled", sm8750hw::kDwc3Spi, q.line.id,
-           q.line.readback, (unsigned long long)q.line.router);
+      note("nub: SPI %u (INTID %u, level, shared mux) claimed, readback %#x router %#llx; masked until enabled",
+           sm8750hw::kDwc3Spi, q.line.id, q.line.readback, (unsigned long long)q.line.router);
     else
-      note("nub: SPI %u not attached (%#x: taken by Sm8750Dwc3's sm8750-usb-irq=1?): polled every 1 ms", sm8750hw::kDwc3Spi, r);
+      note("nub: SPI %u mux claim failed (%#x): polled every 1 ms", sm8750hw::kDwc3Spi, r);
   }
   lineMask();   // registered disabled: until enableInterrupt
-  q.polled = !q.line.live();
+  q.polled = !sm8750_usb_spi133_live(sm8750usb::kSpiOwnerHost);
   startPollThread();
   if (!q.src.install(target, handler, refCon, this)) return kIOReturnNoResources;
   if (q.logged < 8) {
@@ -1378,7 +1385,7 @@ bool appleUp()
   applyNubPowerProperties(gNub, nubPower);
   note("nub: %s attached to the platform expert (memory %#llx + %#x, interrupt 0 = %s, power %s %u+%u/%u mA)",
        gNub->getName(), (unsigned long long)kXhci, kXhciBytes,
-       gArgs.irq ? "SPI 133 through ArmCpu, polled if Sm8750Dwc3 has it" : "polled (sm8750-usbhost-irq=0)",
+       gArgs.irq ? "SPI 133 through shared mux" : "polled (sm8750-usbhost-irq=0)",
        sm8750usbhost::usbPowerSourceName(nubPower.source), nubPower.currentAvailableMa, nubPower.currentExtraMa,
        nubPower.maxCurrentPerPortMa);
   char what[160] = "nub only (sm8750-usbhost-attach=0)";

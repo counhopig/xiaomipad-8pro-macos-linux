@@ -296,6 +296,7 @@ def platform_standin():
     compile_driver('ARMPlatformStandIn', [plat / 'ARMPlatformStandIn.cpp',
                    plat / 'UsbCableKeys.cpp',
                    plat / 'UsbHostStandIn.cpp',
+                   plat / 'UsbSpiMux.cpp',
                    DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
                    plat / 'SepManagerStandIn.cpp',
                    plat / 'KeyStoreStandIn.cpp',

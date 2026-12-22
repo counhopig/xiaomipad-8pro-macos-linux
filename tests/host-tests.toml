@@ -150,6 +150,11 @@ c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-
 '''
 
 [[test]]
+name = "platform-usb-spi-mux"
+paths = ["drivers/common/include/Sm8750UsbSpiMux.h", "drivers/common/platform/UsbSpiMux.cpp", "drivers/common/platform/tests/test_usb_spi_mux_host.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include drivers/common/platform/tests/test_usb_spi_mux_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "sm8750-policy"
 paths = ["drivers/common/policy/", "drivers/board/piano/keyboard/"]
 run = '''
