@@ -1310,6 +1310,9 @@ static void singlePumpPriority() {
   {Bench b = parallelCc(2000, 3900, true);
    CHECK(b.s.buck_step == 4);
    b.y.vbat_max_mv = 4300; b.y.vbat_min_mv = 4290;
+   // Simulate gradual VBAT rise where VBUS has tracked above 2*4300 mV (not a sudden <240 mV droop event).
+   b.d.adc.vbus_mv = 9000;
+   b.y.vbus_mv = 9000;
    b.tick(500);
    CHECK(b.s.state == PIANO_CPS_CC && b.s.ibat_target_ma == 9040u);
    CHECK(b.s.buck_step == 3 && b.p.out.buck_icl_ma == 2000u && b.p.out.buck_fcc_ma == 3000u);
@@ -1330,6 +1333,68 @@ static void singlePumpPriority() {
    CHECK(b.s.state == PIANO_CPS_CC && b.s.ibat_target_ma == 9600u);
    CHECK(b.s.buck_step == 3 && b.y.buck_icl_set_ma == 2000u && b.y.buck_fcc_set_ma == 3000u);
    CHECK(b.s.ibus_target_ma == 3300u);}
+  // 6. Wave-5F: Cuktech 10 mini 6 A MiPPS replay (apdo_ma=6000, budget=5800, opening->cc ibus=812 mA):
+  //    - parallel buck MUST stay at 0 while pump is still ramping (<3200 mA) or VBUS margin <300 mV;
+  //    - req_ma ramps smoothly 2000 -> 4000 -> 6000 mA (never jumping 2000 -> 6000 in one shot);
+  //    - once pump carries >=3200 mA with >=300 mV margin, parallel buck engages one step at a time;
+  //    - if cable sag narrows margin <240 mV or starves ibus <1800 mA, buck_step retreats immediately.
+  {Bench b;
+   b.c.mca = b.c.fast = b.c.full_charge = 1;
+   b.d.ctrl2_valid = b.d.stat_valid = 1;
+   b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+   b.y.apdo_ma = 6000;
+   b.d.mipps_verified = b.d.post_start_verified = 1;
+   b.d.source_budget_ma = 6000;
+   b.y.vbat_max_mv = 3811; b.y.vbat_min_mv = 3764;
+   b.y.ibat_a_ma = -856; b.y.ibat_b_ma = -617;
+   CHECK(b.toCC() && b.s.parallel_managed);
+   b.autoBuck = b.autoAck = false;
+   b.pumpObeys = false;
+   b.d.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE) | (1u << PIANO_CP_ADC_VBAT);
+   b.d.adc.ibus_ma = 812;
+   b.d.adc.vbus_mv = 2 * 3811 + 350;
+   b.d.adc.vbat_mv = 3811;
+   b.y.vbus_mv = b.d.adc.vbus_mv;
+   CHECK(b.s.req_ma == 2000u && b.s.buck_step == 0);
+   // First CC update ramps req_ma 2000 -> 4000, NOT 6000; buck_step remains 0 at ibus=812 mA.
+   b.tick(500);
+   CHECK(b.s.buck_step == 0);
+   if (b.p.out.req_valid & PIANO_CP_REQ_PPS) CHECK(b.p.out.pps_ma == 4000u);
+   (void)finishVotes(b);
+   b.d.adc.vbus_mv = 2 * 3811 + 350;
+   b.y.vbus_mv = b.d.adc.vbus_mv;
+   // Second CC update ramps req_ma 4000 -> 6000; buck_step still remains 0 at ibus=812 mA.
+   b.tick(500);
+   CHECK(b.s.buck_step == 0 && b.s.req_ma == 6000u);
+   (void)finishVotes(b);
+   // Pump climbs to 3400 mA but VBUS margin is only +250 mV (< 300 mV): still must NOT engage buck.
+   b.d.adc.ibus_ma = 3400;
+   b.d.adc.vbus_mv = 2 * 3811 + 250;
+   b.y.vbus_mv = b.d.adc.vbus_mv;
+   b.tick(500);
+   CHECK(b.s.buck_step == 0);
+   (void)finishVotes(b);
+   // Pump at 3400 mA AND margin +350 mV (>= 300 mV): buck steps 0 -> 1 cleanly (one step only).
+   b.d.adc.vbus_mv = 2 * 3811 + 350;
+   b.y.vbus_mv = b.d.adc.vbus_mv;
+   b.tick(500);
+   CHECK(b.s.buck_step == 1);
+   (void)finishVotes(b);
+   b.tick(500);
+   CHECK(b.s.buck_step == 2);
+   (void)finishVotes(b);
+   // Cable sag narrows margin to +200 mV (< 240 mV): immediately retreats 2 -> 1.
+   b.d.adc.vbus_mv = 2 * 3811 + 200;
+   b.y.vbus_mv = b.d.adc.vbus_mv;
+   b.tick(500);
+   CHECK(b.s.buck_step == 1);
+   (void)finishVotes(b);
+   // Pump starved to 1500 mA (< 1800 mA): immediately retreats 1 -> 0.
+   b.d.adc.ibus_ma = 1500;
+   b.d.adc.vbus_mv = 2 * 3811 + 350;
+   b.y.vbus_mv = b.d.adc.vbus_mv;
+   b.tick(500);
+   CHECK(b.s.buck_step == 0);}
 }
 
 static void regulationHeadroom() {

@@ -45,6 +45,12 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define START_MCA_HEADROOM_GOAL_MV 320 /* target real VBUS - 2*VBAT when compensating charger droop */
 #define START_MCA_HEADROOM_CAP_MV 340 /* hard cap above 2*VBAT + measured droop during SET_START */
 #define START_SOFT_IBUS_MA 2000u      /* soft-start PPS current limit before switching stabilizes (Ubuntu xiaomi_mca 2 A) */
+#define CC_REQ_MA_STEP_MA 2000u       /* ramp CC PPS req_ma smoothly (2000 -> 4000 -> 6000 mA) */
+#define PARALLEL_ENGAGE_IBUS_MA 3200u /* require pump >= 3.2 A before engaging parallel buck (Wave-5F) */
+#define PARALLEL_STEP_IBUS_MA 2500u   /* require pump >= 2.5 A before stepping parallel buck higher (Wave-5F) */
+#define PARALLEL_RETREAT_IBUS_MA 1800u /* shed parallel buck step if pump is starved below 1.8 A (Wave-5F) */
+#define PARALLEL_ENGAGE_MARGIN_MV 300 /* require real VBUS - 2*VBAT >= 300 mV to step parallel buck up (Wave-5F) */
+#define PARALLEL_RETREAT_MARGIN_MV 240 /* shed parallel buck step if VBUS - 2*VBAT < 240 mV (Wave-5F) */
 #define START_BUS_COMP_MAX_MV 800u    /* cap start droop compensation above piano_cp_start_mv */
 #define START_COMP_MAX 4u
 #define OPENING_LOW_MARGIN_MV 320     /* shorten first CC wait when post-opening VBUS headroom is tight */
@@ -331,10 +337,14 @@ static int ask_pps(Ctx *x, uint32_t mv, uint32_t renew_ma)
     mv = mv / 20u * 20u;
     if (mv > ceiling_mv(x) || mv < umax(PIANO_CPS_REQ_MIN_MV, x->sys->apdo_min_mv)) return 0;
     uint32_t cap = source_ibus_budget(x->sys, x->drv, mv);
-    if (x->c->mca && x->c->fast && !x->c->parity &&
-        (x->s->state == PIANO_CPS_SET_START || x->s->state == PIANO_CPS_ENABLING ||
-         x->s->state == PIANO_CPS_OPENING)) {
-        cap = umin(cap, START_SOFT_IBUS_MA);
+    if (x->c->mca && x->c->fast && !x->c->parity) {
+        if (x->s->state == PIANO_CPS_SET_START || x->s->state == PIANO_CPS_ENABLING ||
+            x->s->state == PIANO_CPS_OPENING) {
+            cap = umin(cap, START_SOFT_IBUS_MA);
+        } else if (x->s->state == PIANO_CPS_CC && x->s->req_ma &&
+                   cap > x->s->req_ma + CC_REQ_MA_STEP_MA) {
+            cap = x->s->req_ma + CC_REQ_MA_STEP_MA;
+        }
     }
     if (cap < 1000 || renew_ma > cap) return 0;
     const uint32_t ma = renew_ma ? renew_ma : cap, word = make_word(mv, ma);
@@ -783,15 +793,26 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     unsigned want = !cv && y->vbat_max_mv < 4480 && (target >= 9000 || x->c->full_charge) ?
         (target > 10000 && source > 5200 ? 4 : target > 8000 && source > 4200 ? 3 :
          target > 5000 && source > 2700 ? 2 : target >= 3500 && source >= 2000 ? 1 : 0) : 0;
+    const int32_t live_ibus = adc_has(x->drv, PIANO_CP_ADC_IBUS) ? x->drv->adc.ibus_ma : 0;
+    const int32_t live_vbus = adc_has(x->drv, PIANO_CP_ADC_VBUS) ? x->drv->adc.vbus_mv : y->vbus_mv;
+    const int32_t margin_mv = (live_vbus > 0 && y->vbat_max_mv > 0) ? (live_vbus - 2 * y->vbat_max_mv) : 0;
+    const int mca_fast = !x->c->parity && x->c->mca && x->c->fast;
     /* In cp-mca fast mode (non-parity), keep the SC8541 2:1 pump in single-stage mode when the
      * usable adapter budget fits within the single stage (e.g. standard <= 5 A PPS), or before
      * engaging parallel buck if the single pump already covers the target. Once parallel buck is
      * engaged on a > 5 A source, keep it active across the 4300 mV step and tdie derating so it
      * steps down smoothly instead of slamming to 0 and dumping load onto the SC8541. */
     const uint32_t pump_cap = stage_ibus_cap(x->c);
-    if (!x->c->parity && x->c->mca && x->c->fast && (budget <= pump_cap || (!s->buck_step && target <= 2u * pump_cap))) want = 0;
+    if (mca_fast && (budget <= pump_cap || (!s->buck_step && target <= 2u * pump_cap))) want = 0;
     /* Wired rows with a parallel vote allow at most 3500 mA PMIC FCC. */
     if (x->c->parity && s->skin_stage) want = umin(want, 3);
+    /* Wave-5F: if parallel buck is active and cable sag narrows VBUS headroom below 240 mV or
+     * starves the SC8541 below 1800 mA, shed one step immediately to restore line voltage. */
+    if (mca_fast && s->buck_step && !cv && !y->buck_pending &&
+        ((live_vbus > 0 && y->vbat_max_mv > 0 && margin_mv < PARALLEL_RETREAT_MARGIN_MV) ||
+         live_ibus < (int32_t)PARALLEL_RETREAT_IBUS_MA)) {
+        if (want >= s->buck_step) want = s->buck_step - 1u;
+    }
     uint32_t stage = umin(target > applied_fcc ? (target - applied_fcc) / 2 : 0,
                           budget > buck ? budget - buck : 0);
     if (s->buck_step > want) s->buck_step = (uint8_t)want;
@@ -800,8 +821,19 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
         const unsigned next = s->buck_step + 1;
         const uint32_t share = umax(kBuckIcl[next], live);
         const uint32_t next_stage = umin((target - kBuckFcc[next]) / 2, budget > share ? budget - share : 0);
-        stage = umin(stage, next_stage);
-        if (x->drv->adc.ibus_ma <= (int32_t)umin(next_stage, stage_ibus_cap(x->c))) s->buck_step++;
+        if (mca_fast) {
+            const int margin_ok = live_vbus > 0 && y->vbat_max_mv > 0 && margin_mv >= PARALLEL_ENGAGE_MARGIN_MV;
+            const int ibus_ok = s->buck_step == 0 ? live_ibus >= (int32_t)PARALLEL_ENGAGE_IBUS_MA
+                                                  : live_ibus >= (int32_t)PARALLEL_STEP_IBUS_MA;
+            if (margin_ok && ibus_ok) {
+                stage = umin(stage, next_stage);
+                /* Match regulate()'s +REG_ABOVE_MA deadband so approaching next_stage from above does not stall at 3360 mA. */
+                if (live_ibus <= (int32_t)umin(next_stage, pump_cap) + REG_ABOVE_MA) s->buck_step++;
+            }
+        } else {
+            stage = umin(stage, next_stage);
+            if (x->drv->adc.ibus_ma <= (int32_t)umin(next_stage, pump_cap)) s->buck_step++;
+        }
     }
     return stage;
 }
@@ -905,11 +937,11 @@ static int regulate(Ctx *x, int cv)
         }
         step(x, +1, n);
     }
-    /* Lift the 2 A SET_START/ENABLING/OPENING soft-start limit once CC is stably switching if step() did not already send a PPS word. */
+    /* Lift the 2 A SET_START/ENABLING/OPENING soft-start limit smoothly in CC if step() did not already send a PPS word. */
     if (!cv && !(x->p->out.req_valid & PIANO_CP_REQ_PPS) && start_mca_fast(x) &&
         s->active_src == PIANO_CPS_SRC_PPS) {
         const uint32_t full_cap = source_ibus_budget(y, d, s->req_mv);
-        if (s->req_ma < umin(ibus_target, full_cap) && volt_free(x) && up_confirmed(x))
+        if (s->req_ma < umin(ibus_target + y->buck_icl_set_ma, full_cap) && volt_free(x) && up_confirmed(x))
             (void)ask_pps(x, s->req_mv, 0);
     }
     return 1;
