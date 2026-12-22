@@ -54,6 +54,7 @@ class MetalV2WiringTests(unittest.TestCase):
         self.assertIn("'metal-v2'", build_src)
         self.assertIn('def metal_v2(', build_src)
         self.assertIn('metal_v2(output, inputs)', build_src)
+        self.assertIn('sm8750-metal-v2=1 piano-metal-v2-ws=1', build_src)
         desktop_src = (REPO / 'tools/build-support/desktop.py').read_text(encoding='utf-8')
         self.assertIn("BUNDLE_V2 = 'NativeAdrenoMetalV2.bundle'", desktop_src)
         self.assertIn("output / 'metal-v2' / BUNDLE_V2", desktop_src)

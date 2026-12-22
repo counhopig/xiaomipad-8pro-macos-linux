@@ -1348,8 +1348,10 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             # Keep the pointer in WindowServer's desktop so the DPU can flip that surface directly.
             # Enable OS4 5 V/9 V PPS Buck + smart power-path bypass (keep SC8541 2:1 charge pump
             # opt-in to avoid VBUS brownout loops on third-party PPS adapters), Iris VPU 3.5
-            # VideoToolbox hardware decode/encode, torch, and live camera by default.
-            args += ' piano-touch-flip=2 native-gop-display-hw-cursor=0 piano-power-policy=1 sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5'
+            # VideoToolbox hardware decode/encode, torch, live camera, and full-desktop Native
+            # Zero-Translation Metal V2 (fallback: --boot-arg sm8750-metal-v2=0 piano-metal-v2-ws=0,
+            # PianoStatus live V1/V2 toggle, or /Library/GPUBundles/NativeAdrenoMetalV2.disable_ws).
+            args += ' piano-touch-flip=2 native-gop-display-hw-cursor=0 piano-power-policy=1 sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5 sm8750-metal-v2=1 piano-metal-v2-ws=1'
     else:
         config = firmware_lock[board_name()]
         console = config['ramoops_base'] + config['console_offset']
