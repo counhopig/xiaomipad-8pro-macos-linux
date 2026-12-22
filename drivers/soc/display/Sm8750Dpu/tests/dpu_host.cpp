@@ -124,7 +124,7 @@ static void testGate()
     CHECK(soc.in(kDispCc, 0x20000) == 0);
     CHECK(soc.in(kMdss, 0x94000) == 0);
     CHECK(soc.in(kDsi[0], 0x3000) == 0);
-    CHECK(soc.loads.size() == 2);
+    CHECK(soc.loads.size() == (kPanelHasIdGpio ? 4u : 2u));
   }
   {   // AHB branch off: DISPCC read, nothing of MDSS
     Soc soc;
@@ -163,12 +163,14 @@ static void testGate()
     survey(s, [&](uint64_t pa) { return soc.load(pa); });
     CHECK(s.clocks.readable);
     unsigned bad = 0;
+    const uint64_t panelIdPage = kTlmm + uint64_t(kPanelIdGpio) * kTlmmStride;
     for (uint64_t pa : soc.loads) {
       const bool ok = pa == kGcc + kGccDispAhb || pa == kGcc + kGccDispHfAxi || (pa >= kDispCc && pa < kDispCc + 0x20000) ||
                       (pa >= kMdss && pa < kMdp + kMdpBytes) || (pa >= kDsi[0] && pa < kDsi[0] + kDsiBytes) ||
                       (pa >= kDsi[1] && pa < kDsi[1] + kDsiBytes) ||
                       (pa >= kDsiPhy[0] && pa < kDsiPhy[0] + kDsiPhyLanes + kPhyLaneCount * kDsiPhyLaneStride) ||
-                      (pa >= kDsiPhy[1] && pa < kDsiPhy[1] + kDsiPhyLanes + kPhyLaneCount * kDsiPhyLaneStride);
+                      (pa >= kDsiPhy[1] && pa < kDsiPhy[1] + kDsiPhyLanes + kPhyLaneCount * kDsiPhyLaneStride) ||
+                      (kPanelHasIdGpio && (pa == panelIdPage || pa == panelIdPage + 4));
       bad += !ok;
     }
     CHECK(bad == 0);
@@ -439,9 +441,10 @@ static void testPcc()
   d.pcc[kPccCoef[2][2] / 4] = 0x4ccd;   // blue 0.6: a warm Night Light matrix
   p = viewPcc(d);
   CHECK(!p.identity && p.m[2][2] == 600);
-  CHECK(kPccCoef[0][0] == 0x10 && kPccCoef[0][1] == 0x14 && kPccCoef[1][0] == 0x1c && kPccCoef[2][2] == 0x30);
-  d.pcc[0x14 / 4] = 0x1000;   // output R from input G (msm's PCC_GREEN_R_OFF): an off-diagonal term of row R
-  CHECK(viewPcc(d).m[0][1] == 125 && viewPcc(d).m[1][0] == 0);
+  CHECK(kPccCoef[0][0] == 0x10 && kPccCoef[0][1] == 0x1c && kPccCoef[1][0] == 0x14 && kPccCoef[2][2] == 0x30);
+  d.pcc[0x1c / 4] = 0x1000;   // output R from input G (SM8750 input-major grouping: +0x1c = in G -> out R)
+  d.pcc[0x14 / 4] = 0x2000;   // output G from input R (SM8750 input-major grouping: +0x14 = in R -> out G)
+  CHECK(viewPcc(d).m[0][1] == 125 && viewPcc(d).m[1][0] == 250);
 }
 
 static void testTiming()
