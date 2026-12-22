@@ -105,6 +105,7 @@ struct NmV2FlexStats {
     std::atomic<uint64_t> by_replay_cap{0};
     std::atomic<uint64_t> by_ds_persist{0};
     std::atomic<uint64_t> by_gmem_plan{0};
+    std::atomic<uint64_t> pure_uche_sp{0};
 };
 NmV2FlexStats gFlexStats;
 std::atomic<uint64_t> gFlexPassSeq{0};
@@ -4335,6 +4336,7 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         ctx.barrier_wfi_done && ctx.barrier_uche_invalidated && ctx.barrier_cche_invalidated) {
                         break;
                     }
+                    gFlexStats.pure_uche_sp.fetch_add(1ULL, std::memory_order_relaxed);
                     /* fix14 §2 A4 -> fix15a 变更1: a pure SP (UAV / buffer) -> SP (UCHE) hazard needs
                      * the UCHE L2 clean + invalidate plus `CP_WAIT_MEM_WRITES`, and - fix15a ruling -
                      * still the whole-GPU `CP_WAIT_FOR_IDLE` by default (fix13 parity). Only
@@ -4798,6 +4800,7 @@ void nm_pm4_a830_get_flex_stats(NmPm4FlexStats *out_stats) {
     out_stats->by_replay_cap = gFlexStats.by_replay_cap.load(std::memory_order_relaxed);
     out_stats->by_ds_persist = gFlexStats.by_ds_persist.load(std::memory_order_relaxed);
     out_stats->by_gmem_plan = gFlexStats.by_gmem_plan.load(std::memory_order_relaxed);
+    out_stats->pure_uche_sp = gFlexStats.pure_uche_sp.load(std::memory_order_relaxed);
 }
 
 uint64_t nm_pm4_a830_get_msaa_gmem_emitted(void) {
@@ -4821,6 +4824,7 @@ void nm_pm4_a830_reset_pass_emit_stats(void) {
     gFlexStats.by_replay_cap.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_ds_persist.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_gmem_plan.store(0ULL, std::memory_order_relaxed);
+    gFlexStats.pure_uche_sp.store(0ULL, std::memory_order_relaxed);
     gFlexPassSeq.store(0ULL, std::memory_order_relaxed);
 }
 

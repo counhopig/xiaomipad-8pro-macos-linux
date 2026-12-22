@@ -7772,6 +7772,7 @@ static inline BOOL nmv2_bp_allow(void) {
             os_log(nm_v2_os_log(),
                    "nmv2-pass-emit submits=%u gmem=%llu sysmem=%llu a740_demote=%llu msaa_gmem=%llu "
                    "fb_gmem=%llu fb_sysmem=%llu flex=%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu/%llu "
+                   "uche_sp=%llu "
                    "pool_h=%llu pool_m=%llu stage_a=%llu "
                    "ios_h=%llu ios_ah=%llu ios_m=%llu ios_e=%llu ios_rej=%llu/%llu/%llu/%llu nc_h=%llu nc_m=%llu th=%llu tm=%llu sa=%llu",
                    n,
@@ -7790,6 +7791,7 @@ static inline BOOL nmv2_bp_allow(void) {
                    (unsigned long long)fx.by_replay_cap,
                    (unsigned long long)fx.by_ds_persist,
                    (unsigned long long)fx.by_gmem_plan,
+                   (unsigned long long)fx.pure_uche_sp,
                    (unsigned long long)poolH,
                    (unsigned long long)poolM,
                    (unsigned long long)stageA,
@@ -15039,6 +15041,12 @@ static void nm_v2_decode_pvrtc1_rgba8(const uint8_t *src, uint32_t width, uint32
                         (unsigned long long)viewOffset, (unsigned long long)viewBytes, detail);
         return nil;
     }
+    if (_desc.textureType != MTLTextureType3D && levelRange.length > 0 && sliceRange.length > 0) {
+        nm_v2_resource_set_subresource_range(
+            dev, viewInfo.token_id, viewInfo.token_generation,
+            (uint32_t)vBaseMip, (uint32_t)levelRange.length,
+            (uint32_t)(_baseArrayLayer + sliceRange.location), (uint32_t)sliceRange.length);
+    }
 
     const NSUInteger viewD = (_desc.textureType == MTLTextureType3D)
         ? ((_desc.depth >> levelRange.location) ? (_desc.depth >> levelRange.location) : 1)
@@ -15695,6 +15703,72 @@ static inline BOOL nm_v2_diag_sky_enabled() {
     return sEnabled;
 }
 
+// Opt-in switch for A830 1x non-scanout color TILE6_3 (both MTLHeap and standalone Private).
+// Default OFF until A830 color TILE6_3 (incl. TEX_MEMOBJ_6.MIN_LINE_OFFSET & macrotile swizzle)
+// is validated end-to-end on real silicon. Enable explicitly with NATIVE_METAL_A830_ENABLE_HEAP_TILED=1.
+static inline BOOL nm_v2_a830_color_tile_enabled(void) {
+    static const BOOL sEnabled = []() {
+        const char *e = getenv("NATIVE_METAL_A830_ENABLE_HEAP_TILED");
+        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
+    }();
+    return sEnabled;
+}
+
+// Strict intersection of uncompressed 1x1 color formats supported by BOTH pm4-a830
+// descriptors_a830.cpp AND vendor_nmv2/src/nmv2_pm4_encoder.c (excludes BC/ASTC/ETC2/EAC,
+// YCbCr, depth/stencil, 4:2:2, and rare formats absent from nmv2_a830_map_pixel_format).
+static inline BOOL nm_v2_a830_color_tile63_format_supported(uint16_t fmt) {
+    switch (fmt) {
+        case NM_FMT_A8_UNORM:
+        case NM_FMT_R8_UNORM:
+        case NM_FMT_R8_SNORM:
+        case NM_FMT_R8_UINT:
+        case NM_FMT_R8_SINT:
+        case NM_FMT_R16_UNORM:
+        case NM_FMT_R16_SNORM:
+        case NM_FMT_R16_UINT:
+        case NM_FMT_R16_SINT:
+        case NM_FMT_R16_FLOAT:
+        case NM_FMT_RG8_UNORM:
+        case NM_FMT_RG8_SNORM:
+        case NM_FMT_RG8_UINT:
+        case NM_FMT_RG8_SINT:
+        case NM_FMT_R32_UINT:
+        case NM_FMT_R32_SINT:
+        case NM_FMT_R32_FLOAT:
+        case NM_FMT_RG16_UNORM:
+        case NM_FMT_RG16_SNORM:
+        case NM_FMT_RG16_UINT:
+        case NM_FMT_RG16_SINT:
+        case NM_FMT_RG16_FLOAT:
+        case NM_FMT_RGBA8_UNORM:
+        case NM_FMT_RGBA8_UNORM_SRGB:
+        case NM_FMT_RGBA8_SNORM:
+        case NM_FMT_RGBA8_UINT:
+        case NM_FMT_RGBA8_SINT:
+        case NM_FMT_BGRA8_UNORM:
+        case NM_FMT_BGRA8_UNORM_SRGB:
+        case NM_FMT_RGB10A2_UNORM:
+        case NM_FMT_RGB10A2_UINT:
+        case NM_FMT_BGR10A2_UNORM:
+        case NM_FMT_RG11B10_FLOAT:
+        case NM_FMT_RG32_UINT:
+        case NM_FMT_RG32_SINT:
+        case NM_FMT_RG32_FLOAT:
+        case NM_FMT_RGBA16_UNORM:
+        case NM_FMT_RGBA16_SNORM:
+        case NM_FMT_RGBA16_UINT:
+        case NM_FMT_RGBA16_SINT:
+        case NM_FMT_RGBA16_FLOAT:
+        case NM_FMT_RGBA32_UINT:
+        case NM_FMT_RGBA32_SINT:
+        case NM_FMT_RGBA32_FLOAT:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
 // Shared heap color texture layout decision used identically by both
 // heapTextureSizeAndAlignWithDescriptor: and _newHeapTextureWithDescriptor:
 // so explicit placement offsets and allocated sizes always match bit-for-bit.
@@ -15767,12 +15841,15 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
             return NM_LAYOUT_UBWC_4;
         }
     }
-    static const BOOL sEnableA830HeapTiled = []() {
-        const char *e = getenv("NATIVE_METAL_A830_ENABLE_HEAP_TILED");
-        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
-    }();
-    if (chipId == NM_ADRENO830_CHIP_ID && !sEnableA830HeapTiled) {
-        return NM_LAYOUT_LINEAR;
+    if (chipId == NM_ADRENO830_CHIP_ID) {
+        if (!nm_v2_a830_color_tile_enabled() ||
+            desc.storageMode != MTLStorageModePrivate ||
+            nm_v2_is_depth_stencil_format(fmt) ||
+            nm_v2_block_width(fmt) != 1u ||
+            nm_v2_block_height(fmt) != 1u ||
+            !nm_v2_a830_color_tile63_format_supported(fmt)) {
+            return NM_LAYOUT_LINEAR;
+        }
     }
     NmA740Tiled63Layout tiled{};
     if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height,
@@ -21527,25 +21604,25 @@ static void nm_v2_apply_residency_allocs_to_batch(NmV2CommandBatch *batch,
                     b->_noCopyRoot->_everGpuWritten.store(true, std::memory_order_release);
                     if (bb) os_unfair_lock_unlock(&bb->_didModifyFastLock);
                 }
-                nm_v2_batch_use_resource(batch, b->_res.token_id, b->_res.token_generation,
-                                         b->_res.token_kind, b->_res.token_flags, 1u);
+                nm_v2_batch_add_residency(batch, b->_res.token_id, b->_res.token_generation,
+                                          b->_res.token_kind, b->_res.token_flags, 1u);
             }
         } else if ([a isKindOfClass:[NMV2Texture class]]) {
             NMV2Texture *t = (NMV2Texture *)a;
             const uint32_t isWr = (t->_desc && (t->_desc.usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget))) ? 1u : 0u;
             if (t->_res.token_id != 0) {
-                nm_v2_batch_use_resource(batch, t->_res.token_id, t->_res.token_generation,
-                                         t->_res.token_kind, t->_res.token_flags, isWr);
+                nm_v2_batch_add_residency(batch, t->_res.token_id, t->_res.token_generation,
+                                          t->_res.token_kind, t->_res.token_flags, isWr);
             }
             if (t->_plane1Res.token_id != 0) {
-                nm_v2_batch_use_resource(batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                                         t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWr);
+                nm_v2_batch_add_residency(batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
+                                          t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWr);
             }
         } else if ([a isKindOfClass:[NMV2Heap class]]) {
             NMV2Heap *h = (NMV2Heap *)a;
             if (h->_res.token_id != 0) {
-                nm_v2_batch_use_resource(batch, h->_res.token_id, h->_res.token_generation,
-                                         h->_res.token_kind, h->_res.token_flags, 0u);
+                nm_v2_batch_add_residency(batch, h->_res.token_id, h->_res.token_generation,
+                                          h->_res.token_kind, h->_res.token_flags, 0u);
             }
         }
     }
@@ -28661,19 +28738,23 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     if (!_cmdBuf || !_cmdBuf->_batch) return;
     for (NMV2DeclaredResourceEntry *entry in _declaredResources) {
         if (!entry || !entry->_resource) continue;
-        const uint32_t isWrite = (entry->_usage & MTLResourceUsageWrite) ? 1u : 0u;
+        const BOOL reqRead = ((entry->_usage & MTLResourceUsageRead) != 0);
+        const BOOL reqWrite = ((entry->_usage & MTLResourceUsageWrite) != 0) &&
+                              !nm_v2_resource_is_gpu_ro(entry->_resource);
+        const uint32_t accessMask = (reqRead ? NM_V2_ACCESS_READ : 0u) |
+                                    (reqWrite ? NM_V2_ACCESS_WRITE : 0u);
         if ([entry->_resource isKindOfClass:[NMV2Buffer class]]) {
             NMV2Buffer *b = (NMV2Buffer *)entry->_resource;
             if (b->_res.token_id != 0) {
-                nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
-                                         b->_res.token_kind, b->_res.token_flags, isWrite);
+                nm_v2_batch_use_resource_ex(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
+                                            b->_res.token_kind, b->_res.token_flags, accessMask);
             }
         } else if ([entry->_resource isKindOfClass:[NMV2Texture class]]) {
             NMV2Texture *t = (NMV2Texture *)entry->_resource;
             if (t->_res.token_id != 0) {
-                const int32_t rc = nm_v2_batch_use_resource(
+                const int32_t rc = nm_v2_batch_use_resource_ex(
                     _cmdBuf->_batch, t->_res.token_id, t->_res.token_generation,
-                    t->_res.token_kind, t->_res.token_flags, isWrite);
+                    t->_res.token_kind, t->_res.token_flags, accessMask);
                 if (rc != NM_V2_OK) {
                     NMV2_LOCK(_cmdBuf) {
                         if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute replay useResource texture failed");
@@ -28681,9 +28762,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 }
             }
             if (t->_plane1Res.token_id != 0) {
-                const int32_t p1rc = nm_v2_batch_use_resource(
+                const int32_t p1rc = nm_v2_batch_use_resource_ex(
                     _cmdBuf->_batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                    t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWrite);
+                    t->_plane1Res.token_kind, t->_plane1Res.token_flags, accessMask);
                 if (p1rc != NM_V2_OK) {
                     NMV2_LOCK(_cmdBuf) {
                         if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(p1rc, @"compute replay useResource YCbCr plane1 failed");
@@ -28708,8 +28789,10 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 }
 - (void)useResource:(id<MTLResource>)resource usage:(MTLResourceUsage)usage {
     if (!_cmdBuf || !_cmdBuf->_batch || !resource) return;
+    const BOOL reqRead = ((usage & MTLResourceUsageRead) != 0);
     const BOOL isWriteBool = ((usage & MTLResourceUsageWrite) != 0) && !nm_v2_resource_is_gpu_ro(resource);
-    const uint32_t isWrite = isWriteBool ? 1u : 0u;
+    const uint32_t accessMask = (reqRead ? NM_V2_ACCESS_READ : 0u) |
+                                (isWriteBool ? NM_V2_ACCESS_WRITE : 0u);
     std::vector<NMV2CmdPhysAccess> resAcc;
     if ([resource isKindOfClass:[NMV2Buffer class]]) {
         NMV2Buffer *b = (NMV2Buffer *)resource;
@@ -28798,22 +28881,22 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
 
     if ([resource isKindOfClass:[NMV2Buffer class]]) {
         NMV2Buffer *b = (NMV2Buffer *)resource;
-        nm_v2_batch_use_resource(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
-                                 b->_res.token_kind, b->_res.token_flags, isWrite);
+        nm_v2_batch_use_resource_ex(_cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
+                                    b->_res.token_kind, b->_res.token_flags, accessMask);
     } else if ([resource isKindOfClass:[NMV2Texture class]]) {
         NMV2Texture *t = (NMV2Texture *)resource;
-        const int32_t rc = nm_v2_batch_use_resource(
+        const int32_t rc = nm_v2_batch_use_resource_ex(
             _cmdBuf->_batch, t->_res.token_id, t->_res.token_generation,
-            t->_res.token_kind, t->_res.token_flags, isWrite);
+            t->_res.token_kind, t->_res.token_flags, accessMask);
         if (rc != NM_V2_OK) {
             NMV2_LOCK(_cmdBuf) {
                 if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"compute useResource texture failed");
             }
         }
         if (t->_plane1Res.token_id != 0) {
-            const int32_t p1rc = nm_v2_batch_use_resource(
+            const int32_t p1rc = nm_v2_batch_use_resource_ex(
                 _cmdBuf->_batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWrite);
+                t->_plane1Res.token_kind, t->_plane1Res.token_flags, accessMask);
             if (p1rc != NM_V2_OK) {
                 NMV2_LOCK(_cmdBuf) {
                     if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(p1rc, @"compute useResource YCbCr plane1 failed");
@@ -31945,11 +32028,13 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
     (void)stages;
     if (_ended || !_cmdBuf || !_cmdBuf->_batch || !resource) return;
     if (_pendingIndexedDrawCount > 0u && ![self _flushPendingIndexedDraws]) return;
+    const BOOL reqRead = ((usage & MTLResourceUsageRead) != 0);
     const BOOL reqWrite = ((usage & MTLResourceUsageWrite) != 0);
     const BOOL isWriteBool = reqWrite && !nm_v2_resource_is_gpu_ro(resource);
-    const uint32_t isWrite = isWriteBool ? 1u : 0u;
+    const uint32_t accessMask = (reqRead ? NM_V2_ACCESS_READ : 0u) |
+                                (isWriteBool ? NM_V2_ACCESS_WRITE : 0u);
     const uintptr_t rPtr = (uintptr_t)(__bridge const void *)resource;
-    const uint32_t reqBit = isWriteBool ? 3u : 1u; // Write subsumes read
+    const uint32_t reqBit = accessMask ? accessMask : 4u; // Preserve exact read vs write-only vs residency-only
     const size_t memoIdx = ((rPtr >> 4) ^ (rPtr >> 12)) & 31u;
     if (NMV2Buffer *b = nm_v2_as_buffer(resource)) {
         if (b->_res.token_id != 0) {
@@ -31967,9 +32052,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 nm_v2_append_buffer_subrange_access(acc, b, 0ULL, (uint64_t)b->_length, isWriteBool);
                 if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
             }
-            const int32_t rc = nm_v2_batch_use_resource(
+            const int32_t rc = nm_v2_batch_use_resource_ex(
                 _cmdBuf->_batch, b->_res.token_id, b->_res.token_generation,
-                b->_res.token_kind, b->_res.token_flags, isWrite);
+                b->_res.token_kind, b->_res.token_flags, accessMask);
             if (rc != NM_V2_OK) {
                 NMV2_LOCK(_cmdBuf) {
                     if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"render useResource buffer failed");
@@ -32009,9 +32094,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 nm_v2_append_texture_accesses(acc, t, isWriteBool);
                 if (![_cmdBuf _recordCommandAccesses:acc allowSplit:NO outDidSplit:nullptr]) return;
             }
-            const int32_t rc = nm_v2_batch_use_resource(
+            const int32_t rc = nm_v2_batch_use_resource_ex(
                 _cmdBuf->_batch, t->_res.token_id, t->_res.token_generation,
-                t->_res.token_kind, t->_res.token_flags, isWrite);
+                t->_res.token_kind, t->_res.token_flags, accessMask);
             if (rc != NM_V2_OK) {
                 NMV2_LOCK(_cmdBuf) {
                     if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(rc, @"render useResource texture failed");
@@ -32019,9 +32104,9 @@ destinationBytesPerImage:(NSUInteger)destinationBytesPerImage {
                 return;
             }
             if (t->_plane1Res.token_id != 0) {
-                const int32_t p1rc = nm_v2_batch_use_resource(
+                const int32_t p1rc = nm_v2_batch_use_resource_ex(
                     _cmdBuf->_batch, t->_plane1Res.token_id, t->_plane1Res.token_generation,
-                    t->_plane1Res.token_kind, t->_plane1Res.token_flags, isWrite);
+                    t->_plane1Res.token_kind, t->_plane1Res.token_flags, accessMask);
                 if (p1rc != NM_V2_OK) {
                     NMV2_LOCK(_cmdBuf) {
                         if (!_cmdBuf->_error) _cmdBuf->_error = nm_make_error(p1rc, @"render useResource YCbCr plane1 failed");
@@ -34600,6 +34685,115 @@ static void nm_v2_log_nil_tex(const char *method, const char *reason,
         }
         nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
         return tex;
+    }
+
+    // Wave-2 A830 (opt-in): Route standalone MTLStorageModePrivate 1x 2D non-scanout, uncompressed
+    // color textures (width >= 16, height >= 16, mips == 1, layers == 1, RT/storage/unknown usage)
+    // to TILE6_3 only when NATIVE_METAL_A830_ENABLE_HEAP_TILED=1. Default OFF pending A830 silicon
+    // validation; strictly excludes IOSurface/shared/managed/MSAA/DS/BC/ASTC/multi-mip/multi-slice.
+    const MTLTextureUsage standaloneUsage = desc.usage;
+    const BOOL standaloneUsageOk =
+        (standaloneUsage == MTLTextureUsageUnknown ||
+         (standaloneUsage & (MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite)) != 0);
+    if (nm_v2_state_chip_id(st) == NM_ADRENO830_CHIP_ID &&
+        nm_v2_a830_color_tile_enabled() &&
+        standaloneUsageOk &&
+        !isDepthStencil &&
+        !is3D &&
+        sampleCount == 1 &&
+        mips == 1 &&
+        layers == 1 &&
+        desc.storageMode == MTLStorageModePrivate &&
+        (desc.textureType == MTLTextureType2D ||
+         (desc.textureType == MTLTextureType2DArray && layers == 1)) &&
+        desc.width >= 16 && desc.height >= 16 &&
+        nm_v2_is_bc_format(fmt) == 0u &&
+        nm_v2_block_width(fmt) == 1u &&
+        nm_v2_block_height(fmt) == 1u &&
+        nm_v2_a830_color_tile63_format_supported(fmt)) {
+        NmA740Tiled63Layout tiled{};
+        if (nm_a740_compute_tiled63_layout((uint32_t)desc.width, (uint32_t)desc.height, fmt,
+                                           1u, 1u, &tiled) == NM_EMIT_OK) {
+            const uint8_t colorStorageMode = (uint8_t)desc.storageMode;
+            const uint64_t tiledPoolBytes = nm_v2_quantize_pool_bytes(
+                (size_t)std::max<uint64_t>(tiled.total_bo_bytes, kNMV2OwnedPoolTexMinBytes));
+            const BOOL poolEligible = (tiledPoolBytes >= kNMV2OwnedPoolTexMinBytes &&
+                                       tiledPoolBytes <= nm_v2_owned_tex_pool_max_single_bytes());
+            const uint64_t allocRequest = poolEligible ? tiledPoolBytes : tiled.total_bo_bytes;
+            NmV2ResourceInfo info{};
+            uint64_t poolEpoch = 0ULL;
+            BOOL gotBo = poolEligible && [st _popOwnedBoForKind:NM_RES_TEXTURE_2D
+                                                     storageMode:colorStorageMode
+                                                      allocBytes:tiledPoolBytes
+                                                          layout:NM_LAYOUT_TILED_6_3
+                                                     pixelFormat:fmt
+                                                           width:(uint32_t)desc.width
+                                                          height:(uint32_t)desc.height
+                                                     strideBytes:tiled.pixel_pitch
+                                                     sampleCount:1u
+                                                         outInfo:&info
+                                                        outEpoch:&poolEpoch];
+            if (gotBo && !info.cpu_ptr) {
+                nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                       info.token_kind, info.token_flags);
+                info = NmV2ResourceInfo{};
+                poolEpoch = 0ULL;
+                gotBo = NO;
+            }
+            if (gotBo) {
+                const int32_t rrc = nm_v2_resource_reconfigure_texture(
+                    st->_dev, info.token_id, info.token_generation, fmt, NM_LAYOUT_TILED_6_3,
+                    (uint32_t)desc.width, (uint32_t)desc.height, tiled.pixel_pitch, 1u);
+                if (rrc != NM_V2_OK) {
+                    nm_v2_resource_destroy(st->_dev, info.token_id, info.token_generation,
+                                           info.token_kind, info.token_flags);
+                    info = NmV2ResourceInfo{};
+                    poolEpoch = 0ULL;
+                    gotBo = NO;
+                }
+            }
+            if (!gotBo) {
+                poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+                if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, allocRequest, 4096,
+                                                     fmt, NM_LAYOUT_TILED_6_3,
+                                                     (uint32_t)desc.width, (uint32_t)desc.height,
+                                                     tiled.pixel_pitch, 0, &info) == NM_V2_OK) {
+                    gotBo = YES;
+                } else {
+                    [st _reclaimGpuMemoryForAllocFailure];
+                    poolEpoch = poolEligible ? [st _currentOwnedBoPoolEpoch] : 0ULL;
+                    info = NmV2ResourceInfo{};
+                    if (nm_v2_resource_alloc_with_layout(st->_dev, NM_RES_TEXTURE_2D, allocRequest, 4096,
+                                                         fmt, NM_LAYOUT_TILED_6_3,
+                                                         (uint32_t)desc.width, (uint32_t)desc.height,
+                                                         tiled.pixel_pitch, 0, &info) == NM_V2_OK) {
+                        gotBo = YES;
+                    }
+                }
+            }
+            if (gotBo) {
+                NMV2Texture *tex = [[NMV2Texture alloc] init];
+                tex->_device = (id<MTLDevice>)self;
+                tex->_backendBox = st->_backendBox;
+                tex->_res = info;
+                tex->_desc = [desc copy];
+                tex->_bytesPerRow = tiled.pixel_pitch;
+                tex->_bytesPerImage = (NSUInteger)tiled.layer_size;
+                tex->_layerSizeBytes = tiled.layer_size;
+                tex->_bufferOffset = 0;
+                tex->_nmPixelFormat = fmt;
+                tex->_layout = NM_LAYOUT_TILED_6_3;
+                tex->_hwSampleCount = 1u;
+                const uint64_t tiledActual = info.size_bytes ? info.size_bytes : allocRequest;
+                tex->boActualAllocBytes = tiledActual;
+                if (poolEligible && poolEpoch != 0ULL) {
+                    tex->_ownedPoolEpoch = poolEpoch;
+                    tex->_ownedPoolAllocBytes = tiledActual;
+                }
+                nm_v2_init_swizzle_from_channels(desc.swizzle, tex->_swizzle);
+                return tex;
+            }
+        }
     }
 
     // Phase 3 Layer 6: Multi-mip and/or multi-slice (2DArray / Cube) Linear color texture layout.

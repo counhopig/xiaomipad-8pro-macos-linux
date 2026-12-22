@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // fix13 Stage 1 §2A/§2E: A830 FlexRender/GMEM planner host tests.
 #include "pm4_a830/pm4_a830_cabi.h"
+#include "pm4_a830/layout_a830.h"
+#include "pm4_a830/descriptors_a830.h"
 #include "native_metal/command_batch.h"
 #include "nmv2_pm4_a830.h"
 
@@ -330,10 +332,13 @@ static int run_case_uav_wfi_defaults() {
         bb.add_cmd(NM_CMD_BARRIER, 0u, 0u, 0ULL /*src_stages*/, 0ULL /*dst_stages*/,
                    4ULL /*res_hints: buffers*/);
         auto bytes = bb.finalize();
+        nm_pm4_a830_reset_pass_emit_stats();
         NmPm4SegmentedResult res{};
         const NmEmitStatus rc = nm_pm4_a830_emit_batch_inprocess(bytes.data(), bytes.size(), 0u, nullptr, &res);
         int wfis = 0;
         int waitMemWrites = 0;
+        NmPm4FlexStats fx{};
+        nm_pm4_a830_get_flex_stats(&fx);
         if (rc == NM_EMIT_OK) {
             /* PM4 header decode per nmv2_pm4_type7_header()/type-4 layout: type-7 = 0x70000000 |
              * count | parity<<15 | opcode<<16 | parity<<23 (opcode 7 bits, count = payload dwords). */
@@ -356,11 +361,12 @@ static int run_case_uav_wfi_defaults() {
                          nm_pm4_a830_last_error_detail() ? nm_pm4_a830_last_error_detail() : "");
         }
         nm_pm4_a830_result_free(&res);
-        /* The branch marker: exactly one CP_WAIT_MEM_WRITES in both modes proves we are inside
-         * `pure_uche_sp`; without it the WFI delta would be meaningless. */
-        if (waitMemWrites != 1) {
-            std::fprintf(stderr, "[FAIL] bo_align_and_uav_wfi_defaults: pure_uche_sp not hit "
-                                 "(CP_WAIT_MEM_WRITES=%d)\n", waitMemWrites);
+        /* The branch marker: exactly one CP_WAIT_MEM_WRITES and pure_uche_sp == 1 in both modes
+         * proves we are inside `pure_uche_sp` and the telemetry counter matches 1:1. */
+        if (waitMemWrites != 1 || fx.pure_uche_sp != 1ULL) {
+            std::fprintf(stderr, "[FAIL] bo_align_and_uav_wfi_defaults: pure_uche_sp mismatch "
+                                 "(CP_WAIT_MEM_WRITES=%d pure_uche_sp=%llu)\n",
+                         waitMemWrites, static_cast<unsigned long long>(fx.pure_uche_sp));
             wfis = -1000;
         }
         return wfis;
@@ -1765,6 +1771,68 @@ static int run_case_large_sysmem_indexed_sequence() {
     return failures;
 }
 
+static int run_case_tiled63_bgra8_swap_wzyx() {
+    int failures = 0;
+    NmA830Tiled63Layout t63{};
+    if (nm_a830_compute_tiled63_layout(256u, 256u, NM_FMT_BGRA8_UNORM, 1u, 1u, &t63) != NM_EMIT_OK) {
+        std::fprintf(stderr, "[FAIL] tiled63_bgra8_swap_wzyx: compute_tiled63_layout failed\n");
+        return 1;
+    }
+    nmv2_bo_t bo{};
+    bo.handle = 1ULL;
+    bo.iova = 0x10000000ULL;
+    bo.size = t63.total_bo_bytes;
+    nmv2_surface_desc_t surf{};
+    surf.bo = &bo;
+    surf.width = 256u;
+    surf.height = 256u;
+    surf.depth = 1u;
+    surf.stride_bytes = t63.pixel_pitch;
+    surf.format = NMV2_FMT_BGRA8_UNORM;
+    surf.sample_count = 1u;
+    surf.mip_levels = 1u;
+    surf.array_layers = 1u;
+    uint32_t lin_dw[NMV2_A830_TEX_DESC_DWORDS]{};
+    uint32_t t63_dw[NMV2_A830_TEX_DESC_DWORDS]{};
+    surf.tiled = 0u;
+    if (nmv2_pm4_pack_tex_desc_a830(&surf, lin_dw) != NMV2_OK) ++failures;
+    surf.tiled = 1u;
+    if (nmv2_pm4_pack_tex_desc_a830(&surf, t63_dw) != NMV2_OK) ++failures;
+    const uint32_t lin_swap = (lin_dw[3] >> 8u) & 0x3u;
+    const uint32_t t63_swap = (t63_dw[3] >> 8u) & 0x3u;
+    const uint32_t t63_tile = t63_dw[4] & 0x3u;
+    if (lin_swap != static_cast<uint32_t>(NMV2_SWAP_WXYZ) ||
+        t63_swap != static_cast<uint32_t>(NMV2_SWAP_WZYX) ||
+        t63_tile != static_cast<uint32_t>(NMV2_TILE6_3)) {
+        std::fprintf(stderr,
+                     "[FAIL] tiled63_bgra8_swap_wzyx: lin_swap=%u t63_swap=%u t63_tile=%u\n",
+                     lin_swap, t63_swap, t63_tile);
+        ++failures;
+    } else {
+        std::printf("[PASS] tiled63_bgra8_swap_wzyx: lin_swap=%u t63_swap=%u t63_tile=%u\n",
+                    lin_swap, t63_swap, t63_tile);
+    }
+    NmA830TextureDescParams p{};
+    p.gpu_va = bo.iova;
+    p.width = 256u;
+    p.height = 256u;
+    p.depth_or_layers = 1u;
+    p.mip_levels = 1u;
+    p.sample_count = 1u;
+    p.stride_bytes = t63.pixel_pitch;
+    p.pixel_format = NM_FMT_BGRA8_UNORM;
+    p.layout = NM_LAYOUT_TILED_6_3;
+    p.tex_type = NM_A740_TEX_2D;
+    uint32_t cabi_dw[16]{};
+    if (nm_a830_pack_texture_descriptor_ex(&p, nullptr, 0.0f, cabi_dw) != NM_EMIT_OK ||
+        ((cabi_dw[3] >> 8u) & 0x3u) != static_cast<uint32_t>(NMV2_SWAP_WZYX) ||
+        (cabi_dw[4] & 0x3u) != static_cast<uint32_t>(NMV2_TILE6_3)) {
+        std::fprintf(stderr, "[FAIL] tiled63_bgra8_swap_wzyx: cabi pack mismatch\n");
+        ++failures;
+    }
+    return failures;
+}
+
 int main() {
     int astcFailures = 0;
     /* ASTC 4x4 @256x256: 64 blocks/row * 16B = 1024B pitch, 64 block rows -> exactly 64 KiB. */
@@ -1889,6 +1957,7 @@ int main() {
     run_unpadded_linear_color("unpadded_linear_clear_exact_store_gmem", NM_LOAD_ACTION_CLEAR, ExpectMode::Gmem, 0ULL);
     run_unpadded_linear_color("unpadded_linear_load_demotes_by_16x4", NM_LOAD_ACTION_LOAD, ExpectMode::Sysmem, 1ULL);
     failures += run_case_uav_wfi_defaults();
+    failures += run_case_tiled63_bgra8_swap_wzyx();
     failures += run_case_b3a_b2_defaults();
     failures += run_case_caps_honest_apple_families();
     failures += run_case_src1_dual_src_blend();

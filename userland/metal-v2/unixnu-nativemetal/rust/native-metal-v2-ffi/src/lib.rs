@@ -2857,6 +2857,43 @@ pub extern "C" fn nm_v2_resource_set_sample_count(
     })
 }
 
+/// Records the exact `(mip, slice)` subresource range on a live texture or texture view so
+/// `metal-plan` can distinguish disjoint subviews sharing a parent texture during self-feedback
+/// analysis without weakening fail-closed checks on overlapping or unknown views.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_resource_set_subresource_range(
+    dev: *mut NmV2Device,
+    token_id: u64,
+    token_generation: u32,
+    base_mip: u32,
+    mip_count: u32,
+    base_slice: u32,
+    slice_count: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if dev.is_null() || token_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let d = unsafe { &*dev };
+        let Ok(mut g) = d.inner.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = token_from_raw(token_id, token_generation, 0, 0);
+        match g.registry.set_subresource_range(
+            tok,
+            metal_plan::SubresourceRange {
+                base_mip,
+                mip_count,
+                base_slice,
+                slice_count,
+            },
+        ) {
+            Ok(()) => NM_V2_OK,
+            Err(_) => NM_V2_ERR_PLAN,
+        }
+    })
+}
+
 /// fix14 §1B B1: pool reuse of a texture BO must also carry the caller's sample count. A pooled
 /// `4x MSAA` BO may never be handed to a `1x` request (and vice versa): the layout pitch scales
 /// with `samples`, and a silently accepted cross-sample reconfigure left the Rust side with
@@ -6231,6 +6268,65 @@ pub extern "C" fn nm_v2_batch_use_resource(
             ACCESS_READ
         };
         p.use_resource(token_from_raw(res_id, res_gen, res_kind, res_flags), mask);
+        NM_V2_OK
+    })
+}
+
+/// Exact-access variant of `nm_v2_batch_use_resource` (`bit 0 = READ`, `bit 1 = WRITE`).
+/// When `access_mask == 0`, pins residency in `explicit_leases` without polluting pass hazards.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_use_resource_ex(
+    batch: *mut NmV2CommandBatch,
+    res_id: u64,
+    res_gen: u32,
+    res_kind: u16,
+    res_flags: u16,
+    access_mask: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || res_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let tok = token_from_raw(res_id, res_gen, res_kind, res_flags);
+        let mask = access_mask & (ACCESS_READ | ACCESS_WRITE);
+        if mask == 0 {
+            p.add_residency(tok, 0);
+        } else {
+            p.use_resource(tok, mask);
+        }
+        NM_V2_OK
+    })
+}
+
+/// Residency-only declaration (for `useResidencySet:`): keeps the resource resident in the
+/// batch's lease set without asserting active-pass read/write hazards or self-feedback loops.
+#[unsafe(no_mangle)]
+pub extern "C" fn nm_v2_batch_add_residency(
+    batch: *mut NmV2CommandBatch,
+    res_id: u64,
+    res_gen: u32,
+    res_kind: u16,
+    res_flags: u16,
+    is_write: u32,
+) -> i32 {
+    guard_ffi(|| {
+        if batch.is_null() || res_id == 0 {
+            return NM_V2_ERR_INVALID_ARG;
+        }
+        let b = unsafe { &*batch };
+        let Ok(mut p) = b.plan.lock() else {
+            return NM_V2_ERR_FAULT;
+        };
+        let mask = if is_write != 0 {
+            ACCESS_READ | ACCESS_WRITE
+        } else {
+            ACCESS_READ
+        };
+        p.add_residency(token_from_raw(res_id, res_gen, res_kind, res_flags), mask);
         NM_V2_OK
     })
 }
@@ -18473,6 +18569,165 @@ mod tests {
             assert!(d.retired_fence.load(Ordering::Acquire) >= fence_val);
             assert_eq!(g.backend.transport().wait_fence_calls, 0);
         }
+        nm_v2_device_destroy(dev);
+    }
+
+    #[test]
+    fn wave2_ffi_residency_and_subresource_range_stay_gmem() {
+        let mut tr = backend_xnu_adreno::transport::MockXnuTransport::default();
+        tr.chip_id_override = Some(native_metal_schema::ADRENO830_CHIP_ID);
+        tr.params_flags = backend_xnu_adreno::abi::params_flags::HOST_IMPORT
+            | backend_xnu_adreno::abi::params_flags::GPU_PRIVATE_A830;
+        let backend = XnuAdrenoBackend::new(tr, 1).expect("open mock A830 backend");
+        let dev = device_create_with_backend(backend);
+
+        let t63 = metal_plan::compute_tiled63_layout(
+            256,
+            256,
+            PixelFormat::Bgra8Unorm as u16,
+            1,
+            1,
+        )
+        .expect("t63 layout");
+        let mut parent = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_alloc_with_layout(
+                dev,
+                ResourceKind::Texture2D as u16,
+                u64::from(t63.total_bo_bytes) * 2,
+                4096,
+                PixelFormat::Bgra8Unorm as u16,
+                ImageLayout::Tiled6_3 as u16,
+                256,
+                256,
+                t63.pixel_pitch,
+                0,
+                &mut parent,
+            ),
+            NM_V2_OK
+        );
+        let mut v_s0 = NmV2ResourceInfo::default();
+        let mut v_s1 = NmV2ResourceInfo::default();
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                parent.token_id,
+                parent.token_generation,
+                parent.token_kind,
+                parent.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                0,
+                u64::from(t63.total_bo_bytes),
+                PixelFormat::Bgra8Unorm as u16,
+                256,
+                256,
+                t63.pixel_pitch,
+                &mut v_s0,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_create_view_with_layout(
+                dev,
+                parent.token_id,
+                parent.token_generation,
+                parent.token_kind,
+                parent.token_flags,
+                ResourceKind::TextureView as u16,
+                ImageLayout::Tiled6_3 as u16,
+                u64::from(t63.total_bo_bytes),
+                u64::from(t63.total_bo_bytes),
+                PixelFormat::Bgra8Unorm as u16,
+                256,
+                256,
+                t63.pixel_pitch,
+                &mut v_s1,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_set_subresource_range(dev, v_s0.token_id, v_s0.token_generation, 0, 1, 0, 1),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_resource_set_subresource_range(dev, v_s1.token_id, v_s1.token_generation, 0, 1, 1, 1),
+            NM_V2_OK
+        );
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        let mut rp = NmV2RenderPassDesc::default();
+        rp.colors[0] = NmV2RenderAttachmentDesc {
+            token_id: v_s0.token_id,
+            token_generation: v_s0.token_generation,
+            token_kind: v_s0.token_kind,
+            token_flags: v_s0.token_flags,
+            load_action: LoadAction::Clear as u32,
+            store_action: StoreAction::Store as u32,
+            clear_value: [0; 4],
+        };
+        rp.color_count = 1;
+        rp.render_width = 256;
+        rp.render_height = 256;
+        rp.sample_count = 1;
+        rp.render_mode = RenderMode::Gmem as u32;
+        assert_eq!(nm_v2_batch_begin_render_pass(batch, &rp), NM_V2_OK);
+        assert_eq!(
+            nm_v2_batch_add_residency(
+                batch,
+                v_s0.token_id,
+                v_s0.token_generation,
+                v_s0.token_kind,
+                v_s0.token_flags,
+                1,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_use_resource_ex(
+                batch,
+                v_s0.token_id,
+                v_s0.token_generation,
+                v_s0.token_kind,
+                v_s0.token_flags,
+                ACCESS_WRITE,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(
+            nm_v2_batch_use_resource_ex(
+                batch,
+                v_s1.token_id,
+                v_s1.token_generation,
+                v_s1.token_kind,
+                v_s1.token_flags,
+                ACCESS_READ,
+            ),
+            NM_V2_OK
+        );
+        assert_eq!(nm_v2_batch_end_render_pass(batch), NM_V2_OK);
+
+        let prepared = {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().expect("lock device");
+            let b = unsafe { &*batch };
+            let mut p = b.plan.lock().expect("lock plan");
+            let mut cache = metal_plan::CacheOwnershipTracker::default();
+            let mut scratch = metal_plan::PrepareScratch::default();
+            p.prepare_inprocess_in_place_with_scratch(
+                &g.registry,
+                &mut cache,
+                1,
+                &mut scratch,
+                metal_plan::PreparedVecs::default(),
+            )
+            .expect("prepare batch")
+        };
+        assert_eq!(prepared.telemetry.gmem_pass_count, 1);
+        assert_eq!(prepared.telemetry.sysmem_pass_count, 0);
+
+        nm_v2_batch_destroy(batch);
         nm_v2_device_destroy(dev);
     }
 }

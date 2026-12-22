@@ -126,6 +126,10 @@ int32_t nm_v2_resource_alloc_storage(NmV2Device *dev, uint16_t kind, uint64_t si
                                      uint32_t *out_gpu_access_mask,
                                      NmV2ResourceInfo *out_res);
 int32_t nm_v2_resource_set_sample_count(NmV2Device *dev, uint64_t token_id, uint32_t sample_count);
+int32_t nm_v2_resource_set_subresource_range(NmV2Device *dev, uint64_t token_id,
+                                             uint32_t token_generation, uint32_t base_mip,
+                                             uint32_t mip_count, uint32_t base_slice,
+                                             uint32_t slice_count);
 /* fix14 §1B B1: `sample_count` is supplied by the caller and validated against the layout, then
  * written back into the device's sample-count table (0 is treated as 1). */
 int32_t nm_v2_resource_reconfigure_texture(NmV2Device *dev, uint64_t token_id,
@@ -603,8 +607,14 @@ typedef struct NmV2RenderPipelineLinkageExt {
 int32_t nm_v2_compute_linear_mip_layout(uint32_t width0, uint32_t height0, uint16_t pixel_format,
                                         uint32_t mip_levels, uint32_t array_layers,
                                         NmV2LinearMipLayout *out_layout);
+#define NM_V2_ACCESS_READ  (1u << 0)
+#define NM_V2_ACCESS_WRITE (1u << 1)
 int32_t nm_v2_batch_use_resource(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
+int32_t nm_v2_batch_use_resource_ex(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
+                                    uint16_t res_kind, uint16_t res_flags, uint32_t access_mask);
+int32_t nm_v2_batch_add_residency(NmV2CommandBatch *batch, uint64_t res_id, uint32_t res_gen,
+                                  uint16_t res_kind, uint16_t res_flags, uint32_t is_write);
 int32_t nm_v2_batch_dispatch_compute_indirect(NmV2CommandBatch *batch,
                                               uint64_t ind_id, uint32_t ind_gen,
                                               uint16_t ind_kind, uint16_t ind_flags,

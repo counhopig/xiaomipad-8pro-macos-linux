@@ -3570,6 +3570,207 @@ mod tests {
             assert_eq!(frozen_rwar.telemetry.gmem_fused_pass_count, 0);
         }
 
+        // 11d: Wave-2 self-feedback precision: residency-only and write-only declarations must
+        // NOT trigger real_self_feedback_loop; write-before-read must NOT hide a later read in
+        // `scan_seen`; disjoint (mip, slice) subviews of the same root texture stay GMEM even
+        // when backing VA ranges overlap, while same subview or unknown/parent view fails closed.
+        {
+            let as_gen = reg.address_space_generation();
+            let res_buf_desc = |id: u64, va: u64, size: u64, w: u32, h: u32| NmResourceDescriptor {
+                token: NmResourceToken {
+                    id,
+                    generation: 1,
+                    kind: ResourceKind::TextureView as u16,
+                    flags: 0,
+                },
+                gpu_addr: NmGpuAddress {
+                    va,
+                    address_space_generation: as_gen,
+                    size_bytes: size,
+                    align_bytes: 4096,
+                    flags: 0,
+                },
+                visibility: NmVisibilityContract {
+                    coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                    cpu_access_mask: 0,
+                    gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                    capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                },
+                layout: ImageLayout::Tiled6_3 as u16,
+                pixel_format: PixelFormat::Bgra8Unorm as u16,
+                width: w,
+                height: h,
+                stride_bytes: compute_tiled63_layout(w, h, PixelFormat::Bgra8Unorm as u16, 1, 1)
+                    .unwrap()
+                    .pixel_pitch,
+            };
+            let t63 = compute_tiled63_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1).unwrap();
+            let parent_sz = u64::from(t63.total_bo_bytes) * 4;
+            let parent = reg
+                .register_resource(
+                    NmResourceDescriptor {
+                        token: NmResourceToken {
+                            id: 950,
+                            generation: 1,
+                            kind: ResourceKind::Texture2D as u16,
+                            flags: 0,
+                        },
+                        gpu_addr: NmGpuAddress {
+                            va: 0x0001_8000_0000,
+                            address_space_generation: as_gen,
+                            size_bytes: parent_sz,
+                            align_bytes: 4096,
+                            flags: 0,
+                        },
+                        visibility: NmVisibilityContract {
+                            coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                            cpu_access_mask: 0,
+                            gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                            capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+                        },
+                        layout: ImageLayout::Tiled6_3 as u16,
+                        pixel_format: PixelFormat::Bgra8Unorm as u16,
+                        width: 256,
+                        height: 256,
+                        stride_bytes: t63.pixel_pitch,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+            let view_m0_s0 = reg
+                .register_resource(res_buf_desc(951, 0x0001_8000_0000, parent_sz, 256, 256), Some(parent), None)
+                .unwrap();
+            let view_m1_s0 = reg
+                .register_resource(res_buf_desc(952, 0x0001_8000_0000, parent_sz, 256, 256), Some(parent), None)
+                .unwrap();
+            let view_m0_s1 = reg
+                .register_resource(res_buf_desc(953, 0x0001_8000_0000, parent_sz, 256, 256), Some(parent), None)
+                .unwrap();
+            let view_m0_s0_dup = reg
+                .register_resource(res_buf_desc(954, 0x0001_8000_0000, parent_sz, 256, 256), Some(parent), None)
+                .unwrap();
+            reg.set_subresource_range(view_m0_s0, SubresourceRange { base_mip: 0, mip_count: 1, base_slice: 0, slice_count: 1 }).unwrap();
+            reg.set_subresource_range(view_m1_s0, SubresourceRange { base_mip: 1, mip_count: 1, base_slice: 0, slice_count: 1 }).unwrap();
+            reg.set_subresource_range(view_m0_s1, SubresourceRange { base_mip: 0, mip_count: 1, base_slice: 1, slice_count: 1 }).unwrap();
+            reg.set_subresource_range(view_m0_s0_dup, SubresourceRange { base_mip: 0, mip_count: 1, base_slice: 0, slice_count: 1 }).unwrap();
+
+            let pool_tok = reg
+                .register_resource(
+                    NmResourceDescriptor {
+                        token: NmResourceToken {
+                            id: 955,
+                            generation: 1,
+                            kind: ResourceKind::DescriptorPool as u16,
+                            flags: 0,
+                        },
+                        gpu_addr: NmGpuAddress {
+                            va: 0x0001_9000_0000,
+                            address_space_generation: as_gen,
+                            size_bytes: 4096,
+                            align_bytes: 4096,
+                            flags: 0,
+                        },
+                        visibility: NmVisibilityContract {
+                            coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                            cpu_access_mask: 0,
+                            gpu_access_mask: ACCESS_READ,
+                            capability_flags: 0,
+                        },
+                        layout: ImageLayout::Linear as u16,
+                        pixel_format: PixelFormat::None as u16,
+                        width: 0,
+                        height: 0,
+                        stride_bytes: 0,
+                    },
+                    None,
+                    None,
+                )
+                .unwrap();
+
+            let make_rp_tex = |tex: NmResourceToken| RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: tex,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                    resolve_texture: None,
+                }],
+                depth_stencil_attachment: None,
+                render_width: 256,
+                render_height: 256,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            };
+
+            // (a) add_residency (even with READ|WRITE) inside pass stays GMEM.
+            let mut p_res = CommandPlan::new(2030, BackendKind::XnuAdreno, 0, flags_all);
+            p_res.begin_render_pass_with_desc(make_rp_tex(view_m0_s0), true).unwrap();
+            p_res.add_residency(view_m0_s0, ACCESS_READ | ACCESS_WRITE);
+            p_res.bind_render_pipeline(pso).unwrap();
+            p_res.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p_res.end_render_pass().unwrap();
+            let f_res = p_res.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(f_res.telemetry.gmem_pass_count, 1, "add_residency must not trigger self-feedback");
+            assert_eq!(f_res.telemetry.sysmem_pass_count, 0);
+
+            // (b) write-only use_resource inside pass stays GMEM.
+            let mut p_wo = CommandPlan::new(2031, BackendKind::XnuAdreno, 0, flags_all);
+            p_wo.begin_render_pass_with_desc(make_rp_tex(view_m0_s0), true).unwrap();
+            p_wo.use_resource(view_m0_s0, ACCESS_WRITE);
+            p_wo.bind_render_pipeline(pso).unwrap();
+            p_wo.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p_wo.end_render_pass().unwrap();
+            let f_wo = p_wo.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(f_wo.telemetry.gmem_pass_count, 1, "write-only use_resource must not trigger self-feedback");
+            assert_eq!(f_wo.telemetry.sysmem_pass_count, 0);
+
+            // (c) write-only followed by read of same target MUST still catch self-feedback.
+            let mut p_wr = CommandPlan::new(2032, BackendKind::XnuAdreno, 0, flags_all);
+            p_wr.begin_render_pass_with_desc(make_rp_tex(view_m0_s0), true).unwrap();
+            p_wr.use_resource(view_m0_s0, ACCESS_WRITE);
+            p_wr.use_resource(view_m0_s0, ACCESS_READ);
+            p_wr.bind_render_pipeline(pso).unwrap();
+            p_wr.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p_wr.end_render_pass().unwrap();
+            let f_wr = p_wr.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(f_wr.telemetry.sysmem_pass_count, 1, "read after write-only must still fail closed");
+
+            // (d) bindless write-only stays GMEM; bindless read fails closed.
+            let mut p_bwo = CommandPlan::new(2033, BackendKind::XnuAdreno, 0, flags_all);
+            p_bwo.begin_render_pass_with_desc(make_rp_tex(view_m0_s0), true).unwrap();
+            p_bwo.set_graphics_bindless_with_refs(0, pool_tok, vec![(view_m0_s0, ACCESS_WRITE)]).unwrap();
+            p_bwo.bind_render_pipeline(pso).unwrap();
+            p_bwo.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+            p_bwo.end_render_pass().unwrap();
+            let f_bwo = p_bwo.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+            assert_eq!(f_bwo.telemetry.gmem_pass_count, 1, "bindless write-only must not trigger self-feedback");
+
+            // (e) disjoint mip and disjoint slice subviews stay GMEM; same subview and parent fail closed.
+            for (cid, sample_tok, expect_gmem, label) in [
+                (2034u64, view_m1_s0, true, "disjoint mip"),
+                (2035u64, view_m0_s1, true, "disjoint slice"),
+                (2036u64, view_m0_s0_dup, false, "same (mip, slice)"),
+                (2037u64, parent, false, "parent without range"),
+            ] {
+                let mut p = CommandPlan::new(cid, BackendKind::XnuAdreno, 0, flags_all);
+                p.begin_render_pass_with_desc(make_rp_tex(view_m0_s0), true).unwrap();
+                p.use_resource(sample_tok, ACCESS_READ);
+                p.bind_render_pipeline(pso).unwrap();
+                p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+                p.end_render_pass().unwrap();
+                let f = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+                if expect_gmem {
+                    assert_eq!(f.telemetry.gmem_pass_count, 1, "{label} should stay GMEM");
+                    assert_eq!(f.telemetry.sysmem_pass_count, 0, "{label} must not demote");
+                } else {
+                    assert_eq!(f.telemetry.sysmem_pass_count, 1, "{label} must fail closed to SYSMEM");
+                }
+            }
+        }
+
         // 12. #250.3A regression: Multi-viewport P1 (SetViewportsScissors count > 1) MUST NOT fuse into P2!
         {
             let mut plan = CommandPlan::new(2016, BackendKind::XnuAdreno, 0, flags_all);
@@ -6277,5 +6478,131 @@ mod tests {
                 "A830 must delegate {draws}-draw linear Load+Store pass to pm4-a830 FlexRender"
             );
         }
+    }
+
+    #[test]
+    fn buffer_backed_textures_with_disjoint_subresource_fail_closed_self_feedback() {
+        use native_metal_schema::{LoadAction, PrimitiveType, RenderMode, StoreAction};
+
+        let mut reg = ResourceRegistry::new(1, MemoryLimits::default());
+        let mut cache = CacheOwnershipTracker::default();
+        let flags_gmem = batch_flags::RELEASE_NO_SAMPLING | batch_flags::ALLOW_GMEM_BINNING;
+        let as_gen = reg.address_space_generation();
+        let base_va = ADRENO740_VA_START + 0x7600_0000;
+        let t63 = compute_tiled63_layout(256, 256, PixelFormat::Bgra8Unorm as u16, 1, 1).unwrap();
+        let slab_sz = u64::from(t63.total_bo_bytes) * 2;
+
+        let backing_buf = reg
+            .register_resource(
+                make_buffer_desc(9800, base_va, slab_sz, as_gen, CoherencyMode::OwnedCoherent),
+                None,
+                None,
+            )
+            .unwrap();
+        let mk_buf_tex = |id: u64, va: u64, size: u64| NmResourceDescriptor {
+            token: NmResourceToken {
+                id,
+                generation: 1,
+                kind: ResourceKind::Texture2D as u16,
+                flags: 0,
+            },
+            gpu_addr: NmGpuAddress {
+                va,
+                address_space_generation: as_gen,
+                size_bytes: size,
+                align_bytes: 4096,
+                flags: 0,
+            },
+            visibility: NmVisibilityContract {
+                coherency_mode: CoherencyMode::OwnedCoherent as u32,
+                cpu_access_mask: 0,
+                gpu_access_mask: ACCESS_READ | ACCESS_WRITE,
+                capability_flags: visibility_flags::GMEM_APPROVED_BY_BACKEND,
+            },
+            layout: ImageLayout::Tiled6_3 as u16,
+            pixel_format: PixelFormat::Bgra8Unorm as u16,
+            width: 256,
+            height: 256,
+            stride_bytes: t63.pixel_pitch,
+        };
+        let tex_a = reg
+            .register_resource(
+                mk_buf_tex(9801, base_va, u64::from(t63.total_bo_bytes)),
+                Some(backing_buf),
+                None,
+            )
+            .unwrap();
+        // Overlapping byte range inside the same MTLBuffer/slab, but disjoint local (mip, slice).
+        let tex_b = reg
+            .register_resource(
+                mk_buf_tex(9802, base_va + 4096, u64::from(t63.total_bo_bytes)),
+                Some(backing_buf),
+                None,
+            )
+            .unwrap();
+        reg.set_subresource_range(
+            tex_a,
+            SubresourceRange { base_mip: 0, mip_count: 1, base_slice: 0, slice_count: 1 },
+        )
+        .unwrap();
+        reg.set_subresource_range(
+            tex_b,
+            SubresourceRange { base_mip: 1, mip_count: 1, base_slice: 1, slice_count: 1 },
+        )
+        .unwrap();
+
+        let mut p = CommandPlan::new(9810, BackendKind::XnuAdreno, 0, flags_gmem);
+        p.begin_render_pass_with_desc(
+            RenderPassDescriptor {
+                color_attachments: vec![RenderPassAttachment {
+                    texture: tex_a,
+                    resolve_texture: None,
+                    load_action: LoadAction::Clear,
+                    store_action: StoreAction::Store,
+                    clear_value: [0; 4],
+                }],
+                depth_stencil_attachment: None,
+                render_width: 256,
+                render_height: 256,
+                sample_count: 1,
+                render_mode: RenderMode::Gmem,
+                stencil_clear_value: 0,
+                stencil_flags: 0,
+            },
+            true,
+        )
+        .unwrap();
+        p.use_resource(tex_b, ACCESS_READ);
+        p.draw_primitives(PrimitiveType::TriangleList, 0, 3, 1, 0).unwrap();
+        p.end_render_pass().unwrap();
+
+        let frozen = p.freeze_to_batch(&reg, &mut cache, 1).unwrap();
+        assert_eq!(
+            (frozen.telemetry.gmem_pass_count, frozen.telemetry.sysmem_pass_count),
+            (0, 1),
+            "buffer-backed textures with overlapping bytes and disjoint local (mip, slice) must fail closed to SYSMEM"
+        );
+        let hdr = validate_command_batch(&frozen.batch_bytes, 1).unwrap();
+        let rec_sz = core::mem::size_of::<native_metal_schema::NmCommandRecord>();
+        let begin_cmd = (0..hdr.command_count as usize)
+            .map(|i| unsafe {
+                core::ptr::read_unaligned(
+                    frozen.batch_bytes[hdr.commands_offset as usize + i * rec_sz..]
+                        .as_ptr()
+                        .cast::<native_metal_schema::NmCommandRecord>(),
+                )
+            })
+            .find(|c| c.opcode == native_metal_schema::CommandOpcode::BeginPass as u16)
+            .expect("BeginPass command must be present");
+        let pl_off = hdr.payload_offset as usize + begin_cmd.payload_offset as usize;
+        let pl = unsafe {
+            core::ptr::read_unaligned(
+                frozen.batch_bytes[pl_off..]
+                    .as_ptr()
+                    .cast::<native_metal_schema::NmRenderPassBeginPayload>(),
+            )
+        };
+        assert_eq!(pl.render_mode, RenderMode::Sysmem as u32);
+        assert_eq!(begin_cmd.inline_args[2] & 1, 1, "PASS_FLAG_SELF_FEEDBACK bit must be set");
     }
 }

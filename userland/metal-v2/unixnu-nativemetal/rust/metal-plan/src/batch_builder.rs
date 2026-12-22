@@ -752,6 +752,13 @@ impl CommandPlan {
             && self.active_pass_desc.is_none()
     }
 
+    /// Residency-only declaration (e.g. `useResidencySet:`): keeps the resource pinned in
+    /// `explicit_leases` without adding it to `pass_use_resources` or asserting active-pass
+    /// shader read/write hazards that could spuriously trigger `PASS_FLAG_SELF_FEEDBACK`.
+    pub fn add_residency(&mut self, token: NmResourceToken, access_mask: u32) {
+        self.explicit_leases.add(token, access_mask);
+    }
+
     pub fn use_resource(&mut self, token: NmResourceToken, access_mask: u32) {
         self.explicit_leases.add(token, access_mask);
         if self.active_pass_id != 0 {
@@ -3020,27 +3027,39 @@ impl CommandPlan {
         // Pre-scan passes for real self-feedback loops (same pass binds an active color/depth
         // attachment for shader/UBO/vertex read — matching both token ID AND backing GPU VA
         // range so aliased texture views/heaps are caught too, #214). Never blanket-force SYSMEM!
+        // Only genuinely readable accesses (`(acc & ACCESS_READ) != 0` or stage read slots) may
+        // trigger `PASS_FLAG_SELF_FEEDBACK`; residency-only or write-only declarations never do.
         let pass_flags = &mut scratch.pass_flags;
         {
+            static SELF_FB_DIAG_COUNT: std::sync::atomic::AtomicU32 =
+                std::sync::atomic::AtomicU32::new(0);
+            let log_self_fb = log_vsc_enabled();
             let mut scan_pid: u32 = 0;
             let mut scan_self_fb = false;
             let mut scan_color_fb = false;
             let mut scan_uav_w = false;
             let mut scan_color_count: usize = 0;
             let mut scan_targets_alias_buf = false;
-            // Each entry: (token_id, backing_va_start, backing_va_end)
+            // Each entry: (token_id, root_token_id, backing_va_start, backing_va_end, subresource_range)
             let scan_targets = &mut scratch.scan_targets;
             let scan_seen = &mut scratch.scan_seen;
             scan_seen.clear();
-            let token_va_range = |tok: NmResourceToken| -> (u64, u64) {
+            let token_scan_info = |tok: NmResourceToken| -> (u64, u64, u64, Option<crate::resource::SubresourceRange>) {
                 registry
                     .get_live(tok)
                     .map(|m| {
                         let va = m.descriptor.gpu_addr.va;
                         let sz = m.descriptor.gpu_addr.size_bytes;
-                        (va, va.saturating_add(sz))
+                        let root_id = if m.root_is_heap
+                            || m.root_token.kind == native_metal_schema::ResourceKind::Buffer as u16
+                        {
+                            0
+                        } else {
+                            m.root_token.id
+                        };
+                        (root_id, va, va.saturating_add(sz), m.subresource_range)
                     })
-                    .unwrap_or((0, 0))
+                    .unwrap_or((0, 0, 0, None))
             };
             let target_can_alias_buf = |tok: NmResourceToken| -> bool {
                 registry.get_live(tok).map_or(true, |m| {
@@ -3051,25 +3070,55 @@ impl CommandPlan {
                 })
             };
             // Returns (matched_any, matched_color).
-            let matches_target_kind = |tok: NmResourceToken,
-                                       targets: &[(u64, u64, u64)],
+            let matches_target_kind = |source: &str,
+                                       pass_id: u32,
+                                       tok: NmResourceToken,
+                                       acc: u32,
+                                       targets: &[(u64, u64, u64, u64, Option<crate::resource::SubresourceRange>)],
                                        color_count: usize,
                                        seen: &mut crate::FxHashSet<(u64, u32)>|
              -> (bool, bool) {
                 if targets.is_empty() || !seen.insert((tok.id, tok.generation)) {
                     return (false, false);
                 }
-                let (va, end) = token_va_range(tok);
+                let (root_id, va, end, sub) = token_scan_info(tok);
                 let mut hit_any = false;
                 let mut hit_color = false;
-                for (ti, &(tid, tva, tend)) in targets.iter().enumerate() {
-                    if tok.id == tid
-                        || (va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end)
-                    {
-                        hit_any = true;
-                        if ti < color_count {
-                            hit_color = true;
+                for (ti, &(tid, troot, tva, tend, tsub)) in targets.iter().enumerate() {
+                    let same_tok = tok.id == tid;
+                    let va_ovl = va != 0 && end > va && tva != 0 && tend > tva && va < tend && tva < end;
+                    if !same_tok && !va_ovl {
+                        continue;
+                    }
+                    // Disjoint (mip, slice) subviews of the same non-heap root texture cannot
+                    // form a self-feedback loop. If either side lacks exact range metadata or
+                    // roots do not match, fail closed and keep self-feedback enabled.
+                    if !same_tok && troot != 0 && root_id == troot {
+                        if let (Some(a), Some(b)) = (sub, tsub) {
+                            if !a.overlaps(&b) {
+                                continue;
+                            }
                         }
+                    }
+                    if log_self_fb && !hit_any {
+                        if SELF_FB_DIAG_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 16 {
+                            eprintln!(
+                                "[nmv2-self-fb] src={} pass={} target=(id={} va=0x{:x} sz={}) match=(id={} va=0x{:x} sz={}) acc=0x{:x}",
+                                source,
+                                pass_id,
+                                tid,
+                                tva,
+                                tend.saturating_sub(tva),
+                                tok.id,
+                                va,
+                                end.saturating_sub(va),
+                                acc,
+                            );
+                        }
+                    }
+                    hit_any = true;
+                    if ti < color_count {
+                        hit_color = true;
                     }
                 }
                 (hit_any, hit_color)
@@ -3091,14 +3140,14 @@ impl CommandPlan {
                                 if a.texture.id == 0 {
                                     continue;
                                 }
-                                let (va, end) = token_va_range(a.texture);
-                                scan_targets.push((a.texture.id, va, end));
+                                let (root_id, va, end, sub) = token_scan_info(a.texture);
+                                scan_targets.push((a.texture.id, root_id, va, end, sub));
                                 if target_can_alias_buf(a.texture) {
                                     scan_targets_alias_buf = true;
                                 }
                                 if let Some(rt) = a.resolve_texture {
-                                    let (rva, rend) = token_va_range(rt);
-                                    scan_targets.push((rt.id, rva, rend));
+                                    let (rroot, rva, rend, rsub) = token_scan_info(rt);
+                                    scan_targets.push((rt.id, rroot, rva, rend, rsub));
                                     if target_can_alias_buf(rt) {
                                         scan_targets_alias_buf = true;
                                     }
@@ -3107,8 +3156,8 @@ impl CommandPlan {
                             scan_color_count = scan_targets.len();
                             if let Some(ds) = rp.depth_stencil_attachment {
                                 if !pass_depth_read_only.get(*pass_id as usize).copied().unwrap_or(false) {
-                                    let (va, end) = token_va_range(ds.texture);
-                                    scan_targets.push((ds.texture.id, va, end));
+                                    let (root_id, va, end, sub) = token_scan_info(ds.texture);
+                                    scan_targets.push((ds.texture.id, root_id, va, end, sub));
                                     if target_can_alias_buf(ds.texture) {
                                         scan_targets_alias_buf = true;
                                     }
@@ -3116,20 +3165,29 @@ impl CommandPlan {
                             }
                             if let Some(st) = pass_separate_stencil_for(&self.pass_separate_stencil, *pass_id) {
                                 if !pass_stencil_read_only.get(*pass_id as usize).copied().unwrap_or(false) {
-                                    let (va, end) = token_va_range(st.texture);
-                                    scan_targets.push((st.texture.id, va, end));
+                                    let (root_id, va, end, sub) = token_scan_info(st.texture);
+                                    scan_targets.push((st.texture.id, root_id, va, end, sub));
                                     if target_can_alias_buf(st.texture) {
                                         scan_targets_alias_buf = true;
                                     }
                                 }
                             }
                             if let Some(used) = self.pass_use_resources.get(pass_id) {
-                                for &(tok, _) in used {
+                                for &(tok, acc) in used {
                                     if tok.kind == native_metal_schema::ResourceKind::Heap as u16 {
                                         continue;
                                     }
+                                    // Residency-only or write-only useResource: declarations cannot
+                                    // read an active attachment. Skip before `matches_target_kind`
+                                    // so `scan_seen` does not hide a subsequent read of `tok`.
+                                    if (acc & ACCESS_READ) == 0 {
+                                        continue;
+                                    }
                                     let (hit_any, hit_color) = matches_target_kind(
+                                        "use_res",
+                                        *pass_id,
                                         tok,
+                                        acc,
                                         &scan_targets,
                                         scan_color_count,
                                         scan_seen,
@@ -3169,14 +3227,20 @@ impl CommandPlan {
                     } if scan_pid != 0 => {
                         let referenced_resources = referenced_resources.of(&arenas.resource_refs);
                         if (!scan_self_fb || !scan_color_fb) && !scan_targets.is_empty() {
-                            for &(tok, _) in referenced_resources {
+                            for &(tok, acc) in referenced_resources {
+                                if (acc & ACCESS_READ) == 0 {
+                                    continue;
+                                }
                                 if !scan_targets_alias_buf
                                     && tok.kind == native_metal_schema::ResourceKind::Buffer as u16
                                 {
                                     continue;
                                 }
                                 let (hit_any, hit_color) = matches_target_kind(
+                                    "bindless",
+                                    scan_pid,
                                     tok,
+                                    acc,
                                     &scan_targets,
                                     scan_color_count,
                                     scan_seen,
@@ -3207,7 +3271,7 @@ impl CommandPlan {
                     | PlannedOp::SetGraphicsConstantsIndirect { buffer, .. }
                         if scan_pid != 0 && scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) =>
                     {
-                        let (hit_any, hit_color) = matches_target_kind(*buffer, &scan_targets, scan_color_count, scan_seen);
+                        let (hit_any, hit_color) = matches_target_kind("ubo", scan_pid, *buffer, ACCESS_READ, &scan_targets, scan_color_count, scan_seen);
                         if hit_any {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -3219,7 +3283,7 @@ impl CommandPlan {
                     }
                     PlannedOp::SetVertexBuffers { bindings, .. } if scan_pid != 0 && scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) => {
                         for b in bindings.of(&arenas.vb_bindings) {
-                            let (hit_any, hit_color) = matches_target_kind(b.buffer, &scan_targets, scan_color_count, scan_seen);
+                            let (hit_any, hit_color) = matches_target_kind("vb", scan_pid, b.buffer, ACCESS_READ, &scan_targets, scan_color_count, scan_seen);
                             if hit_any {
                                 scan_self_fb = true;
                                 set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -3231,7 +3295,7 @@ impl CommandPlan {
                         }
                     }
                     PlannedOp::DrawIndexedPrimitives { index_buffer, .. } if scan_pid != 0 && scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) => {
-                        let (hit_any, hit_color) = matches_target_kind(*index_buffer, &scan_targets, scan_color_count, scan_seen);
+                        let (hit_any, hit_color) = matches_target_kind("ib", scan_pid, *index_buffer, ACCESS_READ, &scan_targets, scan_color_count, scan_seen);
                         if hit_any {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -3244,7 +3308,7 @@ impl CommandPlan {
                     PlannedOp::DrawPrimitivesIndirect {
                         indirect_buffer, ..
                     } if scan_pid != 0 && scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) => {
-                        let (hit_any, hit_color) = matches_target_kind(*indirect_buffer, &scan_targets, scan_color_count, scan_seen);
+                        let (hit_any, hit_color) = matches_target_kind("indirect", scan_pid, *indirect_buffer, ACCESS_READ, &scan_targets, scan_color_count, scan_seen);
                         if hit_any {
                             scan_self_fb = true;
                             set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -3260,7 +3324,7 @@ impl CommandPlan {
                         ..
                     } if scan_pid != 0 && scan_targets_alias_buf && (!scan_self_fb || !scan_color_fb) => {
                         for tok in [*index_buffer, *indirect_buffer] {
-                            let (hit_any, hit_color) = matches_target_kind(tok, &scan_targets, scan_color_count, scan_seen);
+                            let (hit_any, hit_color) = matches_target_kind("indirect", scan_pid, tok, ACCESS_READ, &scan_targets, scan_color_count, scan_seen);
                             if hit_any {
                                 scan_self_fb = true;
                                 set_pass_flag(pass_flags, scan_pid, PASS_FLAG_SELF_FEEDBACK);
@@ -4203,11 +4267,8 @@ impl CommandPlan {
                                 }
                             };
                             if pl.render_mode == RenderMode::Sysmem as u32 {
-                                static LOG_VSC: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                                 static SYSMEM_CNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                                let log_vsc = *LOG_VSC.get_or_init(|| {
-                                    matches!(std::env::var("NATIVE_METAL_LOG_VSC").as_deref(), Ok(v) if !v.is_empty() && v != "0")
-                                });
+                                let log_vsc = log_vsc_enabled();
                                 if log_vsc {
                                     let n = SYSMEM_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                                     if n <= 15 || (n % 500) == 0 {
@@ -7124,6 +7185,14 @@ pub struct PreparedInProcessBatch {
     pub telemetry: BatchTelemetryStats,
 }
 
+#[inline]
+fn log_vsc_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(std::env::var("NATIVE_METAL_LOG_VSC").as_deref(), Ok(v) if !v.is_empty() && v != "0")
+    })
+}
+
 const PASS_FLAG_SELF_FEEDBACK: u8 = 1 << 0;
 const PASS_FLAG_UAV_WRITES: u8 = 1 << 1;
 const PASS_FLAG_MIDPASS_BARRIER: u8 = 1 << 2;
@@ -7155,7 +7224,7 @@ pub struct PrepareScratch {
     pass_ds_read_only: Vec<bool>,
     pass_depth_read_only: Vec<bool>,
     pass_stencil_read_only: Vec<bool>,
-    scan_targets: Vec<(u64, u64, u64)>,
+    scan_targets: Vec<(u64, u64, u64, u64, Option<crate::resource::SubresourceRange>)>,
     scan_seen: crate::FxHashSet<(u64, u32)>,
     hoist_att_domains: Vec<(NmResourceToken, crate::resource::AliasDomain)>,
     hoist_seen: crate::FxHashMap<(u64, u32, u16, u16), usize>,

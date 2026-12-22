@@ -169,6 +169,45 @@ impl LastUseFences {
     }
 }
 
+/// Exact `(mip, slice)` subresource range for texture view alias discrimination.
+/// `mip_count == 0` or `slice_count == 0` is treated as unknown and fails closed on overlap checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubresourceRange {
+    pub base_mip: u32,
+    pub mip_count: u32,
+    pub base_slice: u32,
+    pub slice_count: u32,
+}
+
+impl SubresourceRange {
+    #[inline]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if self.mip_count == 0
+            || self.slice_count == 0
+            || other.mip_count == 0
+            || other.slice_count == 0
+        {
+            return true;
+        }
+        let Some(a_mip_end) = self.base_mip.checked_add(self.mip_count) else {
+            return true;
+        };
+        let Some(b_mip_end) = other.base_mip.checked_add(other.mip_count) else {
+            return true;
+        };
+        let Some(a_slice_end) = self.base_slice.checked_add(self.slice_count) else {
+            return true;
+        };
+        let Some(b_slice_end) = other.base_slice.checked_add(other.slice_count) else {
+            return true;
+        };
+        self.base_mip < b_mip_end
+            && other.base_mip < a_mip_end
+            && self.base_slice < b_slice_end
+            && other.base_slice < a_slice_end
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ManagedResource {
     pub descriptor: NmResourceDescriptor,
@@ -188,6 +227,8 @@ pub struct ManagedResource {
     /// Precomputed alias domain for O(1) hazard and aliasing queries.
     pub alias_domain: AliasDomain,
     pub aliasable: bool,
+    /// Optional `(mip, slice)` subresource range for non-3D texture views sharing a root texture.
+    pub subresource_range: Option<SubresourceRange>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -660,9 +701,35 @@ impl ResourceRegistry {
                 effective_heap_range,
                 alias_domain,
                 aliasable: false,
+                subresource_range: None,
             },
         );
         Ok(token)
+    }
+
+    /// Associates a `(mip, slice)` subresource range with a live texture or texture view.
+    /// Used by self-feedback analysis to distinguish disjoint subviews sharing a root texture.
+    pub fn set_subresource_range(
+        &mut self,
+        token: NmResourceToken,
+        range: SubresourceRange,
+    ) -> Result<(), ResourceError> {
+        let entry = self
+            .resources
+            .get_mut(&token.id)
+            .ok_or(ResourceError::InvalidToken)?;
+        if entry.descriptor.token.generation != token.generation
+            || entry.state != ResourceLifecycleState::Live
+        {
+            return Err(ResourceError::ResourceNotLive(token));
+        }
+        entry.subresource_range =
+            if range.mip_count > 0 && range.slice_count > 0 {
+                Some(range)
+            } else {
+                None
+            };
+        Ok(())
     }
 
     /// Marks a heap-backed sub-resource as aliasable (`-[MTLResource makeAliasable]`).

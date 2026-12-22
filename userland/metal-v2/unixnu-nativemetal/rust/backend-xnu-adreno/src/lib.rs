@@ -24,7 +24,7 @@ use native_metal_schema::{
 };
 
 use crate::abi::{
-    access_flags, as_bytes, as_bytes_mut, device_flags, fence_page, manifest_flags, map_flag,
+    access_flags, as_bytes, as_bytes_mut, fence_page, manifest_flags, map_flag,
     map_perm, method, params_flags, status_page, NativeAdrenoAbiBoAlloc,
     NativeAdrenoAbiBoAllocReply, NativeAdrenoAbiBoCpuMap, NativeAdrenoAbiBoCpuMapReply,
     NativeAdrenoAbiBoCpuUnmap, NativeAdrenoAbiBoFree, NativeAdrenoAbiBoImport,
@@ -365,6 +365,7 @@ fn arm64_clean_invalidate_dcache_range(ptr: *const u8, len: usize) {
 
 const PM4_RING_BYTES: usize = 4 * 1024 * 1024;
 const PM4_RING_BYTES_A830: usize = 8 * 1024 * 1024;
+#[cfg(any(test, target_os = "macos"))]
 const PM4_RING_INITIAL_BYTES_CLIENT: usize = 256 * 1024;
 const PM4_RING_MAX_SUBMIT_BYTES: usize = 2 * 1024 * 1024;
 const PM4_RING_MIN_FREE_IOVA: u64 = 16 * 1024 * 1024;

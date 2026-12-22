@@ -2106,7 +2106,10 @@ nmv2_status_t nmv2_pm4_pack_tex_desc_a830(const nmv2_surface_desc_t *surf,
     out_dw[0] = nmv2_a8xx_tex_memobj_0(va);
     out_dw[1] = nmv2_a8xx_tex_memobj_1(va, tex_type, depth);
     out_dw[2] = nmv2_a8xx_tex_memobj_2(surf->width, surf->height, msaa);
-    out_dw[3] = nmv2_a8xx_tex_memobj_3(finfo.fmt, finfo.swap,
+    /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX when tiled, so TPL1 must agree. */
+    enum nmv2_a3xx_color_swap eff_swap =
+        (tile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : finfo.swap;
+    out_dw[3] = nmv2_a8xx_tex_memobj_3(finfo.fmt, eff_swap,
                                        NMV2_A8XX_SWIZ_X, NMV2_A8XX_SWIZ_Y,
                                        NMV2_A8XX_SWIZ_Z, NMV2_A8XX_SWIZ_W);
     out_dw[4] = nmv2_a8xx_tex_memobj_4(tile, 0u, 0u, tile_all ? 1u : 0u, finfo.is_srgb ? 1u : 0u, 0u);
