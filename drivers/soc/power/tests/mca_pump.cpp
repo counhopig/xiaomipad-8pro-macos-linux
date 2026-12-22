@@ -858,7 +858,7 @@ int main() {
     start.reach("cc");
     start.tick();
     start.tick();
-    assert(start.requests >= 3 && start.icl > 0 && start.fcc > 500 && Bus::on());
+    assert(start.requests >= 3 && start.icl == 0 && start.fcc == 500 && Bus::on());
     start.sample.wet = 1;
     start.tick();
     assert(!Bus::on() && start.in("stopping"));

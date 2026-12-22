@@ -1117,8 +1117,8 @@ static void startDroopComp() {
 static void phase3Cap50W() {
   CHECK(PIANO_CP_BUSOVP_MV == 12000u && PIANO_CP_BUSOVP_ALM_MV == 11500u);
   CHECK(PIANO_CPS_STAGE_IBUS_MA == 3800u && PIANO_CPS_MCA_STAGE_IBUS_MA == 4800u);
-  // 1. Active cp-mca fast path (non-parity) with parallel buck capped at 0/500:
-  //    raises ibat target to 9600 mA and pump ibus_target to 4300 mA (above legacy 3800 mA), BUSOCP = 5250 mA.
+  // 1. Active cp-mca fast path (non-parity) on standard 5 A PPS keeps parallel buck idle (buck_step=0):
+  //    raises ibat target to 9600 mA and pump ibus_target to full 4800 mA stage cap, BUSOCP = 6750 mA.
   {Bench b;
    b.c.mca = 1; b.c.fast = 1; b.c.parity = 0;
    b.d.ctrl2_valid = 1; b.d.stat_valid = 1;
@@ -1130,12 +1130,13 @@ static void phase3Cap50W() {
    CHECK(b.until(PIANO_CPS_CC, 40000));
    b.ticks(300);
    CHECK(b.s.state == PIANO_CPS_CC);
+   CHECK(b.s.buck_step == 0);
    CHECK(b.s.ibat_target_ma == 9600u);
-   CHECK(b.s.ibus_target_ma == 4300u && b.s.ibus_target_ma > PIANO_CPS_STAGE_IBUS_MA);
-   CHECK(b.d.adc.ibus_ma >= 4300 - 200 - 140 && b.d.adc.ibus_ma <= 4300 + 100 + 140);
-   CHECK(b.d.busocp_ma == 5250u && b.d.busocp_ma <= PIANO_CP_BUSOCP_MAX_MA);
+   CHECK(b.s.ibus_target_ma == PIANO_CPS_MCA_STAGE_IBUS_MA);
+   CHECK(b.d.adc.ibus_ma >= 4800 - 200 - 140 && b.d.adc.ibus_ma <= 4800 + 100 + 140);
+   CHECK(b.d.busocp_ma == 6750u && b.d.busocp_ma <= PIANO_CP_BUSOCP_MAX_MA);
    CHECK(b.raisesAboveCeiling == 0);}
-  // 2. Active cp-mca fast path without parallel buck share reaches full 4800 mA stage cap and BUSOCP = 5750 mA.
+  // 2. Active cp-mca fast path without parallel buck share reaches full 4800 mA stage cap and BUSOCP = 6750 mA.
   {Bench b;
    b.c.mca = 1; b.c.fast = 1; b.c.parity = 0;
    b.d.ctrl2_valid = 1; b.d.stat_valid = 1;
@@ -1150,7 +1151,7 @@ static void phase3Cap50W() {
    CHECK(b.s.state == PIANO_CPS_CC);
    CHECK(b.s.ibus_target_ma == PIANO_CPS_MCA_STAGE_IBUS_MA);
    CHECK(b.d.adc.ibus_ma >= 4800 - 200 - 140 && b.d.adc.ibus_ma <= 4800 + 100 + 140);
-   CHECK(b.d.busocp_ma == 5750u && b.d.busocp_ma <= PIANO_CP_BUSOCP_MAX_MA);
+   CHECK(b.d.busocp_ma == 6750u && b.d.busocp_ma <= PIANO_CP_BUSOCP_MAX_MA);
    CHECK(b.raisesAboveCeiling == 0);}
   // 3. Legacy non-mca path stays capped at 3800 mA / BUSOCP = 4750 mA.
   {Bench leg;
@@ -1196,11 +1197,16 @@ static unsigned finishVotes(Bench &b) {
   return icl + fcc;
 }
 
-static Bench parallelCc(int live, int mv = 3900) {
+static Bench parallelCc(int live, int mv = 3900, bool verified67w = false) {
   Bench b;
   b.c.mca = b.c.fast = b.c.full_charge = 1;
   b.d.ctrl2_valid = b.d.stat_valid = 1;
   b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+  if (verified67w) {
+    b.y.apdo_ma = 6000;
+    b.d.mipps_verified = b.d.post_start_verified = 1;
+    b.d.source_budget_ma = 6000;
+  }
   b.y.vbat_max_mv = mv; b.y.vbat_min_mv = mv - 10;
   CHECK(b.toCC() && b.s.parallel_managed);
   b.autoBuck = b.autoAck = false;
@@ -1220,12 +1226,82 @@ static Bench parallelCc(int live, int mv = 3900) {
   }
   CHECK(pps && !b.writesWhilePending && !b.raisesAboveCeiling);
   CHECK(b.s.state == PIANO_CPS_CC && b.s.parallel_managed);
+  if (verified67w && mv == 3900) {
+    CHECK(votes == 8 && b.s.buck_step == 4);
+    CHECK(b.y.buck_icl_set_ma == 2500 && b.y.buck_fcc_set_ma == 4000);
+    // source=6000 -> budget=5800.
+    // live=1500 caps applied_fcc at 2*1500=3000 -> (12000-3000)/2=4500 vs 5800-1500=4300 -> 4300 mA.
+    // live=0 falls back to nominal ICL=2500 / FCC=4000 -> min(4000, 3300) = 3300 mA.
+    // live=2000 -> (12000-4000)/2=4000 vs 5800-2000=3800 -> 3800 mA.
+    const unsigned expected = live == 1500 ? 4300u : live == 2000 ? 3800u : 3300u;
+    CHECK(b.s.ibat_target_ma == 12000u && b.s.ibus_target_ma == expected);
+    return b;
+  }
   if (mv != 3900) return b;
-  CHECK(votes == 6 && b.s.buck_step == 3);
-  CHECK(b.y.buck_icl_set_ma == 2000 && b.y.buck_fcc_set_ma == 3000);
-  CHECK(b.s.ibat_target_ma == 9600 && b.s.ibus_target_ma == (live == 1500 ? 3300u : 2800u));
-  CHECK(b.d.busocp_ma == (live == 1500 ? 4250u : 3750u));
+  CHECK(votes == 0 && b.s.buck_step == 0);
+  CHECK(b.y.buck_icl_set_ma == 0 && b.y.buck_fcc_set_ma == 500);
+  CHECK(b.s.ibat_target_ma == 9600u && b.s.ibus_target_ma == PIANO_CPS_MCA_STAGE_IBUS_MA);
+  CHECK(b.d.busocp_ma == 6750u);
   return b;
+}
+
+static void singlePumpPriority() {
+  // 1. High-SOC standard 5 A PPS (vbat=4380 mV, target=7230 mA): no phantom Buck FCC deduction,
+  //    and BUSOCP keeps >= 1750 mA transient headroom (rounded up to 5500 mA, never slashed to 4500 mA).
+  {Bench b = parallelCc(0, 4380);
+   CHECK(b.s.buck_step == 0 && b.y.buck_icl_set_ma == 0 && b.y.buck_fcc_set_ma == 500);
+   CHECK(b.s.ibat_target_ma == 7230u && b.s.ibus_target_ma == 3615u);
+   CHECK(b.d.busocp_ma == 5500u);
+   // Crossing 4300 mV while live IBUS is 4040 mA must keep BUSOCP >= 6000 mA until current settles.
+   b.d.adc.ibus_ma = 4040;
+   b.tick(500);
+   CHECK(b.d.busocp_ma >= 6000u && b.d.busocp_ma <= PIANO_CP_BUSOCP_MAX_MA);}
+  // 2. 3 A PPS adapter (apdo_ma=3000, budget=2800): stays single-pump at 2800 mA (never splits on headroom).
+  {Bench b;
+   b.c.mca = b.c.fast = b.c.full_charge = 1;
+   b.d.ctrl2_valid = b.d.stat_valid = 1;
+   b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+   b.y.apdo_ma = 3000; b.d.source_budget_ma = 3000;
+   b.y.vbat_max_mv = 3900; b.y.vbat_min_mv = 3890;
+   CHECK(b.toCC() && b.s.parallel_managed);
+   b.ticks(100);
+   CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 0);
+   CHECK(b.s.ibat_target_ma == 6000u && b.s.ibus_target_ma == 2800u);}
+  // 3. Verified 67 W MiPPS (> 5 A, target=12000 mA) engages parallel buck and respects live current;
+  //    CV transition still drops parallel buck cleanly back to 0/500.
+  {(void)parallelCc(0, 3900, true);
+   (void)parallelCc(1500, 3900, true);
+   Bench b = parallelCc(2000, 3900, true);
+   b.y.vbat_max_mv = 4440; b.y.vbat_min_mv = 4430;
+   b.tick(500);
+   CHECK(b.s.state == PIANO_CPS_CV && !b.p.out.buck_icl_ma);
+   CHECK(finishVotes(b) == 2 && b.y.buck_readback && !b.y.volt_pending);
+   CHECK(b.y.buck_icl_set_ma == 0 && b.y.buck_fcc_set_ma == 500);}
+  // 4. Verified 67 W MiPPS crossing 4300 mV (12000 -> 9040 mA) while already in parallel mode
+  //    steps buck down smoothly (4 -> 3) instead of slamming to 0 and chattering.
+  {Bench b = parallelCc(2000, 3900, true);
+   CHECK(b.s.buck_step == 4);
+   b.y.vbat_max_mv = 4300; b.y.vbat_min_mv = 4290;
+   b.tick(500);
+   CHECK(b.s.state == PIANO_CPS_CC && b.s.ibat_target_ma == 9040u);
+   CHECK(b.s.buck_step == 3 && b.p.out.buck_icl_ma == 2000u && b.p.out.buck_fcc_ma == 3000u);
+   CHECK(finishVotes(b) == 2);
+   b.tick(500);
+   CHECK(b.s.state == PIANO_CPS_CC && b.s.buck_step == 3);
+   CHECK(b.y.buck_icl_set_ma == 2000u && b.y.buck_fcc_set_ma == 3000u);
+   CHECK(b.s.ibus_target_ma == 3020u);}
+  // 5. Verified 67 W MiPPS under SC8541 thermal derate (tdie >= 120 C) driving target <= 9600 mA
+  //    keeps parallel buck engaged instead of shutting it off and dumping load back onto the pump.
+  {Bench b = parallelCc(2000, 3900, true);
+   CHECK(b.s.buck_step == 4 && b.s.ibat_target_ma == 12000u);
+   b.d.adc.tdie_dc = 1200;
+   for (int i = 0; i < 12; ++i) {
+     b.tick(500);
+     (void)finishVotes(b);
+   }
+   CHECK(b.s.state == PIANO_CPS_CC && b.s.ibat_target_ma == 9600u);
+   CHECK(b.s.buck_step == 3 && b.y.buck_icl_set_ma == 2000u && b.y.buck_fcc_set_ma == 3000u);
+   CHECK(b.s.ibus_target_ma == 3300u);}
 }
 
 static void regulationHeadroom() {
@@ -1245,16 +1321,22 @@ static void regulationHeadroom() {
     {1500, -100, 0}, {1500, 0, 0}, {1500, 279, 0}, {1500, 280, 20}, {1500, 399, 20},
     {1500, 400, 20}, {1500, 559, 20}, {1500, 560, 40}, {1500, 2800, 160}, {0, 0, 0}
   };
+  const Bench mid = parallelCc(0, 4350);   // ibus_target=3615 < 4800 stage cap: exercises +/-100 mA deadband
   for (const auto &p : low) {
-    Bench b = cc;
+    Bench b = mid;
     sample(b, p.busGap, p.batteryGap, 200);
     b.tick(500);
-    const int delta = (int)b.s.req_mv - (int)cc.s.req_mv;
+    const int delta = (int)b.s.req_mv - (int)mid.s.req_mv;
     if (delta != p.delta) std::fprintf(stderr, "bus gap %d mA, pack gap %d mA, got %+d mV, expected %+d mV\n",
                                        p.busGap, p.batteryGap, delta, p.delta);
     CHECK(b.s.state == PIANO_CPS_CC && delta == p.delta);
     if (p.delta > 0) CHECK(b.p.out.req_valid & PIANO_CP_REQ_PPS);
   }
+  // At ibus_target == stage_ibus_cap (4800 mA), any ibus overshoot above stage_ibus_cap steps down immediately.
+  {Bench b = cc;
+   sample(b, -50, 1800, 200);
+   b.tick(500);
+   CHECK(b.s.state == PIANO_CPS_CC && b.s.req_mv == cc.s.req_mv - 20u);}
   for (int gap : {200, 201}) {
     Bench b = cc;
     sample(b, gap, 1800, 500); b.tick(500);
@@ -1291,7 +1373,7 @@ static void regulationHeadroom() {
     b.y.vbat_max_mv = mv; b.y.vbat_min_mv = mv - 10;
     b.tick(500);
     CHECK(b.s.state == PIANO_CPS_CV && !b.p.out.buck_icl_ma);
-    CHECK(finishVotes(b) == 2 && b.y.buck_readback && !b.y.volt_pending);
+    CHECK(finishVotes(b) == 0 && b.y.buck_readback && !b.y.volt_pending);
     CHECK(b.y.buck_icl_set_ma == 0 && b.y.buck_fcc_set_ma == 500);
     b.d.adc.ibus_ma = 1000; b.d.adc.vbus_mv = b.y.vbus_mv = 2 * mv + 400;
     b.y.ibat_a_ma = b.y.ibat_b_ma = 1000;
@@ -1307,6 +1389,7 @@ static void regulationHeadroom() {
 int main() {
   wakePps();
   regulationHeadroom();
+  singlePumpPriority();
   startDiagnostics();
   phase3Cap50W();
   startDroopComp();

@@ -68,6 +68,7 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define DERATE_FLOOR_MA 1000u
 #define DERATE_BACK_MA 50u         /* a quarter as fast */
 #define BUSOCP_MARGIN_MA 1000u
+#define BUSOCP_MCA_MARGIN_MA 1750u /* absorb 10-15 W SoC load bursts & switching ripple above average IBUS */
 #define BUSOCP_STEP_MA 250u        /* reprogram when the wanted value moves by at least one register step */
 #define START_HYS_MV 13            /* start below the limit by this (the curve's own start hysteresis) */
 
@@ -719,15 +720,19 @@ static const char *start_block(Ctx *x, uint8_t *wake_only)
     return start_after_wake(x);
 }
 
-/* the bus OCP for the bus target: max(target, live ibus) + 1000, within [1000, 7000], reprogrammed on a step's move.
+/* the bus OCP for the bus target: max(target, live ibus) + margin (1750 mA rounded up on cp-mca non-parity,
+ * 1000 mA rounded down otherwise), within [1000, 7000], reprogrammed on a step's move.
  * Never slash hardware BUSOCP below live bus current during a sudden thermal/CV target drop before PPS steps down. */
 static void busocp(Ctx *x, uint32_t ibus_target)
 {
     uint32_t floor = ibus_target;
     if (x->c->mca && adc_has(x->drv, PIANO_CP_ADC_IBUS) && x->drv->adc.ibus_ma > (int32_t)floor)
         floor = (uint32_t)x->drv->adc.ibus_ma;
-    uint32_t want = umin(umax(floor + BUSOCP_MARGIN_MA, PIANO_CP_BUSOCP_MIN_MA), PIANO_CP_BUSOCP_MAX_MA);
-    want = want / BUSOCP_STEP_MA * BUSOCP_STEP_MA;
+    const uint32_t margin = (x->c->mca && !x->c->parity) ? BUSOCP_MCA_MARGIN_MA : BUSOCP_MARGIN_MA;
+    uint32_t want = umin(umax(floor + margin, PIANO_CP_BUSOCP_MIN_MA), PIANO_CP_BUSOCP_MAX_MA);
+    want = (x->c->mca && !x->c->parity)
+        ? umin((want + BUSOCP_STEP_MA - 1u) / BUSOCP_STEP_MA * BUSOCP_STEP_MA, PIANO_CP_BUSOCP_MAX_MA)
+        : want / BUSOCP_STEP_MA * BUSOCP_STEP_MA;
     const uint32_t had = x->s->busocp_ma;
     if (x->p->out.action == PIANO_CP_ACT_NONE && (!x->s->busocp_set || (want > had ? want - had : had - want) >= BUSOCP_STEP_MA)) {
         x->p->out.action = PIANO_CP_ACT_SET_BUSOCP;
@@ -768,13 +773,25 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     const uint32_t live = y->buck_ibus_valid && y->buck_ibus_ma > 0 ? (uint32_t)y->buck_ibus_ma : 0;
     /* Reserve the pending vote until there is a current observation taken after its ACK. */
     uint32_t buck = y->buck_ibus_valid ? live : y->buck_icl_set_ma;
-    if (y->buck_pending || y->buck_icl_set_ma != kBuckIcl[s->buck_step] || y->buck_fcc_set_ma != kBuckFcc[s->buck_step]) {
+    const int buck_settled = !y->buck_pending && y->buck_icl_set_ma == kBuckIcl[s->buck_step] &&
+                             y->buck_fcc_set_ma == kBuckFcc[s->buck_step];
+    if (!buck_settled) {
         buck = umax(buck, kBuckIcl[s->buck_step]);
         if (s->buck_step) applied_fcc = umax(applied_fcc, kBuckFcc[s->buck_step]);
+    } else if (y->buck_ibus_valid) {
+        /* Cap the FCC deduction at what the parallel buck is actually drawing. */
+        applied_fcc = umin(applied_fcc, 2u * live);
     }
     unsigned want = !cv && y->vbat_max_mv < 4480 && (target >= 9000 || x->c->full_charge) ?
         (target > 10000 && source > 5200 ? 4 : target > 8000 && source > 4200 ? 3 :
          target > 5000 && source > 2700 ? 2 : target >= 3500 && source >= 2000 ? 1 : 0) : 0;
+    /* In cp-mca fast mode (non-parity), keep the SC8541 2:1 pump in single-stage mode when the
+     * usable adapter budget fits within the single stage (e.g. standard <= 5 A PPS), or before
+     * engaging parallel buck if the single pump already covers the target. Once parallel buck is
+     * engaged on a > 5 A source, keep it active across the 4300 mV step and tdie derating so it
+     * steps down smoothly instead of slamming to 0 and dumping load onto the SC8541. */
+    const uint32_t pump_cap = stage_ibus_cap(x->c);
+    if (!x->c->parity && x->c->mca && x->c->fast && (budget <= pump_cap || (!s->buck_step && target <= 2u * pump_cap))) want = 0;
     /* Wired rows with a parallel vote allow at most 3500 mA PMIC FCC. */
     if (x->c->parity && s->skin_stage) want = umin(want, 3);
     uint32_t stage = umin(target > applied_fcc ? (target - applied_fcc) / 2 : 0,
