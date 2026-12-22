@@ -1461,7 +1461,9 @@ class Stream {
              r_.wmStopped, blocked, targetPending_, r_.stats.guardFirstBad, guardBadValue_);
   }
 
-  bool checkLiveDma(int step)
+  // A poll reads only the fault status: the guard is a scan of the arena's tail, and an overrun stays inside it until
+  // the frame's BUF_DONE, where it is checked before the CPU takes the frame.
+  bool checkLiveDma(int step, bool guard = true)
   {
     if (!opt.live || !u_.route || !u_.dma) return true;
     if (ops.rd(kSmmu + plan_.window.cb + iova::kCbFsr) & iova::kFsrFaults) {
@@ -1469,7 +1471,7 @@ class Stream {
       quarantineDma();
       return fail(step, StreamFailure::smmu, "live DMA translation fault; resources quarantined");
     }
-    if (!guardIntact()) {
+    if (guard && !guardIntact()) {
       liveGuardIntact_ = false;
       quarantineDma();
       return fail(step, StreamFailure::guard, "live DMA guard changed; resources quarantined");
@@ -1544,7 +1546,7 @@ class Stream {
       // Drain that target to BUF_DONE under the same bounded deadline first.
       const bool cancelled = opt.live && ops.liveCancelled();
       if (cancelled && !targetPending_) return false;
-      if (!checkLiveDma(kStepL3Stream)) return false;
+      if (!checkLiveDma(kStepL3Stream, false)) return false;
       ++r_.polls;
       const uint32_t top = ops.rd(c + kCsidTopStatus), buf = ops.rd(c + kCsidBufStatus), rx = ops.rd(c + kCsidRxStatus),
                      rdi = ops.rd(c + kCsidRdiStatus);
@@ -2348,7 +2350,7 @@ class Stream {
     const uint64_t c = t_->csid;
     for (;;) {
       if (ops.liveCancelled()) return false;
-      if (!checkLiveDma(kStepL3Stream)) return false;
+      if (!checkLiveDma(kStepL3Stream, false)) return false;
       ++r_.polls;
       const uint32_t top = ops.rd(c + pix::kCsidTopStatus), buf = ops.rd(c + pix::kCsidBufStatus),
                      rx = ops.rd(c + pix::kCsidRxStatus), ipp = ops.rd(c + pix::kCsidIppStatus);
