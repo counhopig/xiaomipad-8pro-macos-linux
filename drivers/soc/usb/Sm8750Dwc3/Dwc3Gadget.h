@@ -87,6 +87,7 @@ public:
   // Local debounce (drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp followPort, live dmesg ~0.3 ms UCSI refresh blip):
   // wait 500 ms of continuous fresh empty status before dropping RUN_STOP so PC/COM7 never disconnects on glitches.
   static constexpr uint64_t kEmptyDebounceUs = 500000;
+  static constexpr uint64_t kNonPdExitDebounceUs = 1000000; // ignore <1 s BC1.2-pending glitches on wall chargers
 
   void setWallIdleEnabled(bool on) { wallIdleEnabled_ = on; }
   bool wallIdleEnabled() const { return wallIdleEnabled_; }
@@ -113,6 +114,7 @@ public:
     wallIdle_ = false;
     hostSeen_ = false;
     emptySinceUs_ = 0;
+    nonPdSinceUs_ = 0;
     wallIdleEntries_ = 0;
     wallIdleExits_ = 0;
     lastUsbcRole_ = kRoleUnknown;
@@ -423,6 +425,7 @@ public:
     lastUsbcRole_ = role;
     const uint64_t now = h->nowUs();
     if (!wallIdle_) {
+      nonPdSinceUs_ = 0;
       if (role == kRoleEmpty) {
         if (!emptySinceUs_) emptySinceUs_ = now ? now : 1;
         else if (now >= emptySinceUs_ && now - emptySinceUs_ >= kEmptyDebounceUs)
@@ -439,8 +442,16 @@ public:
       return;
     }
     emptySinceUs_ = 0;
-    if (role == kRoleDataHost || role == kRoleNonPdSink)
-      exitWallIdle(role == kRoleDataHost ? "PC/DFP/debug attached" : "non-PD sink attached");
+    if (role == kRoleDataHost) {
+      nonPdSinceUs_ = 0;
+      exitWallIdle("PC/DFP/SDP/CDP attached");
+    } else if (role == kRoleNonPdSink) {
+      if (!nonPdSinceUs_) nonPdSinceUs_ = now ? now : 1;
+      else if (now >= nonPdSinceUs_ && now - nonPdSinceUs_ >= kNonPdExitDebounceUs)
+        exitWallIdle("non-PD sink sustained 1 s");
+    } else {
+      nonPdSinceUs_ = 0;
+    }
   }
 
   void enterWallIdle(const char *why)
@@ -457,6 +468,7 @@ public:
     ++wallIdleEntries_;
     hostSeen_ = false;
     emptySinceUs_ = 0;
+    nonPdSinceUs_ = 0;
     h->note("wall-idle enter %u (%s): DCTL %08x DSTS %08x (%s), override %s",
             wallIdleEntries_, why, h->rd(DCTL), h->rd(DSTS), halted ? "halted" : "halt-timeout",
             overrideCleared ? "off" : "unchanged");
@@ -473,6 +485,7 @@ public:
     const bool ok = initDevice();
     stats = kept;
     wallIdle_ = false;
+    nonPdSinceUs_ = 0;
     ++wallIdleExits_;
     if (!ok || !run(50))
       h->note("wall-idle exit %u (%s): device did not restart (ok=%u DCTL %08x DSTS %08x)",
@@ -615,6 +628,7 @@ private:
   bool wallIdle_ = false;             // RUN_STOP=0 and session override cleared for wall charger / empty port
   bool hostSeen_ = false;             // a USB host reset/connected since the last disconnect/detach
   uint64_t emptySinceUs_ = 0;         // start of continuous kRoleEmpty window for debounce
+  uint64_t nonPdSinceUs_ = 0;         // start of continuous kRoleNonPdSink window before exiting wall-idle
   uint32_t wallIdleEntries_ = 0, wallIdleExits_ = 0;
   uint8_t lastUsbcRole_ = kRoleUnknown;
   bool wedged_ = false;               // markWedged(): no endpoint command until recover()

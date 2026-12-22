@@ -53,16 +53,42 @@ struct UsbcRole {
     static constexpr uint32_t kNonPdSink = 5;      // fresh & connected & sink & !pd & mode != TypeC 3.0A & partner != DFP/Debug
     static constexpr uint32_t kOther = 6;          // fresh & connected & !sink (provider / OTG)
 
+    static constexpr uint32_t kMcaUnknown = 0;
+    static constexpr uint32_t kMcaSdp = 1;
+    static constexpr uint32_t kMcaCdp = 2;
+    static constexpr uint64_t kReadingsMaxAgeMs = 5000u; // matches PianoPower.cpp:1565 review freshness window (commit dc7ab7f7)
+
+    static uint32_t freshChargerType(bool fresh, bool connected, bool sink,
+                                     bool connectorEvent, bool quarantined,
+                                     bool hasReadings, uint32_t readingsGen, uint32_t contractGen,
+                                     uint64_t readingsAt, uint64_t now, uint32_t readingsType)
+    {
+        if (!fresh || !connected || !sink || connectorEvent || quarantined) return kMcaUnknown;
+        if (!hasReadings || !readingsGen || readingsGen != contractGen) return kMcaUnknown;
+        if (now < readingsAt || now - readingsAt >= kReadingsMaxAgeMs) return kMcaUnknown;
+        return readingsType;
+    }
+
     static uint32_t classify(bool fresh, bool connected, bool sink, bool pd,
-                             uint32_t powerMode, uint32_t partnerType)
+                             uint32_t powerMode, uint32_t partnerType,
+                             uint32_t chargerType = kMcaUnknown)
     {
         if (!fresh) return kUnknown;
         if (!connected) return kEmpty;
-        if (partnerType == 1u || partnerType == 5u) return kDataHost; // UCSI kPartnerDfp / kPartnerDebug
+        // Confirmed SDP/CDP data host always wins, including PD docks/PCs.
+        if (chargerType == kMcaSdp || chargerType == kMcaCdp) return kDataHost;
+        // Explicit debug accessory with no charger classification stays data host.
+        if (partnerType == 5u && chargerType == kMcaUnknown) return kDataHost;
         if (!sink) return kOther;
+        // PD wall chargers can report partnerType=1 (DFP) or bounce across op=0/2/3/4/5.
         if (pd) return kWallCharger;
+        if (chargerType != kMcaUnknown) return kWallCharger; // DCP/FLOAT/HVDCP*/TypeC/PD/PPS/PD_VERIFY/ACA/DCP_B
+        // With chargerType still unknown, hold on unnegotiated op=0 and pre-PD Type-C 3.0A (op=5).
+        if (powerMode == 0u) return kUnknown;
         if (powerMode == 5u) return kTypec3Charger; // UCSI kModeTypec3_0 (transient before PD on wall chargers)
-        return kNonPdSink;
+        if (partnerType == 1u) return kDataHost;    // UCSI kPartnerDfp (non-PD C-to-C host)
+        if (powerMode == 1u || powerMode == 2u) return kNonPdSink; // fallback until BC1.2 reports SDP/CDP/DCP
+        return kUnknown;
     }
 #ifdef KERNEL
     static bool read(uint32_t *word)

@@ -143,14 +143,55 @@ static void testUsbcRole()
     check(UsbcRole::classify(false, true, true, true, 3, 0) == UsbcRole::kUnknown, "stale PD wall charger -> unknown");
     check(UsbcRole::classify(true, false, false, false, 0, 0) == UsbcRole::kEmpty, "fresh empty");
     check(UsbcRole::classify(true, true, true, false, 1, 1) == UsbcRole::kDataHost, "PC DFP");
-    check(UsbcRole::classify(true, true, true, true, 3, 1) == UsbcRole::kDataHost, "Mac PD DFP");
+    check(UsbcRole::classify(true, true, true, false, 1, 0, 1) == UsbcRole::kDataHost, "PC USB-A-to-C SDP");
+    check(UsbcRole::classify(true, true, true, false, 2, 0, 2) == UsbcRole::kDataHost, "PC BC CDP");
+    check(UsbcRole::classify(true, true, true, true, 3, 0, 1) == UsbcRole::kDataHost, "PD dock/PC with SDP");
+    check(UsbcRole::classify(true, true, true, true, 3, 1, 1) == UsbcRole::kDataHost, "Mac PD DFP with SDP");
+    check(UsbcRole::classify(true, true, true, true, 3, 1, 0) == UsbcRole::kWallCharger, "PD wall charger reporting DFP");
+    check(UsbcRole::classify(true, true, true, true, 3, 1, 11) == UsbcRole::kWallCharger, "Xiaomi 45W PD+PPS reporting DFP");
     check(UsbcRole::classify(true, true, true, false, 1, 5) == UsbcRole::kDataHost, "debug accessory");
     check(UsbcRole::classify(true, true, true, true, 3, 0) == UsbcRole::kWallCharger, "PD wall charger");
     check(UsbcRole::classify(true, true, true, false, 5, 0) == UsbcRole::kTypec3Charger, "Type-C 3.0A pre-PD charger");
-    check(UsbcRole::classify(true, true, true, false, 1, 0) == UsbcRole::kNonPdSink, "USB-A-to-C PC (default mode, partner none)");
-    check(UsbcRole::classify(true, true, true, false, 2, 0) == UsbcRole::kNonPdSink, "BC1.2 sink (partner none)");
-    check(UsbcRole::classify(true, true, true, false, 4, 0) == UsbcRole::kNonPdSink, "Type-C 1.5A sink (partner none)");
+    check(UsbcRole::classify(true, true, true, false, 5, 1, 0) == UsbcRole::kTypec3Charger, "Type-C 3.0A pre-PD with transient DFP");
+    check(UsbcRole::classify(true, true, true, false, 0, 0, 0) == UsbcRole::kUnknown, "unnegotiated op=0 holds state");
+    check(UsbcRole::classify(true, true, true, false, 0, 1, 0) == UsbcRole::kUnknown, "unnegotiated op=0 transient DFP holds state");
+    check(UsbcRole::classify(true, true, true, false, 2, 0, 3) == UsbcRole::kWallCharger, "DCP charger");
+    check(UsbcRole::classify(true, true, true, false, 2, 0, 11) == UsbcRole::kWallCharger, "transient !pd PPS charger");
+    check(UsbcRole::classify(true, true, true, false, 1, 0, 6) == UsbcRole::kWallCharger, "QC3 charger");
+    check(UsbcRole::classify(true, true, true, false, 1, 0) == UsbcRole::kNonPdSink, "USB-A-to-C PC (default mode, type unknown)");
+    check(UsbcRole::classify(true, true, true, false, 2, 0) == UsbcRole::kNonPdSink, "BC1.2 sink (type unknown)");
+    check(UsbcRole::classify(true, true, true, false, 4, 0) == UsbcRole::kUnknown, "Type-C 1.5A (type unknown) waits for BC1.2");
     check(UsbcRole::classify(true, true, false, true, 3, 2) == UsbcRole::kOther, "provider/OTG");
+
+    // Gating against stale SDP=1 / PPS=11 across unplug, generation change, events, or age.
+    const uint32_t staleSdpGen = UsbcRole::freshChargerType(true, true, true, false, false, true, 5, 6, 1000, 1200, 1);
+    check(staleSdpGen == UsbcRole::kMcaUnknown, "stale SDP across generation gated to unknown");
+    check(UsbcRole::classify(true, true, true, true, 3, 1, staleSdpGen) == UsbcRole::kWallCharger,
+          "stale SDP across generation cannot wake DWC3 on PD wall charger");
+    const uint32_t staleSdpCe = UsbcRole::freshChargerType(true, true, true, true, false, true, 6, 6, 1000, 1200, 1);
+    check(staleSdpCe == UsbcRole::kMcaUnknown, "stale SDP during connector_event gated");
+    const uint32_t staleSdpAge = UsbcRole::freshChargerType(true, true, true, false, false, true, 6, 6, 1000, 6000, 1);
+    check(staleSdpAge == UsbcRole::kMcaUnknown, "expired SDP (>=5s) gated");
+    const uint32_t staleSdpUnfresh = UsbcRole::freshChargerType(false, true, true, false, false, true, 6, 6, 1000, 1200, 1);
+    check(staleSdpUnfresh == UsbcRole::kMcaUnknown, "stale SDP when !fresh gated");
+
+    const uint32_t stalePpsGen = UsbcRole::freshChargerType(true, true, true, false, false, true, 5, 6, 1000, 1200, 11);
+    check(stalePpsGen == UsbcRole::kMcaUnknown, "stale PPS across generation gated to unknown");
+    check(UsbcRole::classify(true, true, true, false, 1, 1, stalePpsGen) == UsbcRole::kDataHost,
+          "stale PPS across generation cannot lock C-to-C PC in wall-idle");
+    check(UsbcRole::classify(true, true, true, false, 2, 0, stalePpsGen) == UsbcRole::kNonPdSink,
+          "stale PPS across generation cannot lock BC1.2 PC in wall-idle");
+    const uint32_t stalePpsQuar = UsbcRole::freshChargerType(true, true, true, false, true, true, 6, 6, 1000, 1200, 11);
+    check(stalePpsQuar == UsbcRole::kMcaUnknown, "stale PPS during quarantine gated");
+    const uint32_t stalePpsNoSink = UsbcRole::freshChargerType(true, true, false, false, false, true, 6, 6, 1000, 1200, 11);
+    check(stalePpsNoSink == UsbcRole::kMcaUnknown, "stale PPS when !sink gated");
+    const uint32_t stalePpsZeroGen = UsbcRole::freshChargerType(true, true, true, false, false, true, 0, 0, 1000, 1200, 11);
+    check(stalePpsZeroGen == UsbcRole::kMcaUnknown, "uninitialized gen=0 gated");
+    const uint32_t stalePpsClock = UsbcRole::freshChargerType(true, true, true, false, false, true, 6, 6, 2000, 1999, 11);
+    check(stalePpsClock == UsbcRole::kMcaUnknown, "future readings timestamp gated");
+    const uint32_t freshSdp = UsbcRole::freshChargerType(true, true, true, false, false, true, 6, 6, 1000, 1200, 1);
+    check(freshSdp == UsbcRole::kMcaSdp && UsbcRole::classify(true, true, true, false, 2, 0, freshSdp) == UsbcRole::kDataHost,
+          "same-gen fresh SDP immediately returns kDataHost");
 }
 
 }  // namespace

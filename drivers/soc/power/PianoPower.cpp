@@ -68,6 +68,13 @@ static bool cpBootOn;
 static McaPump mcaPump;
 static McaReadings lastMcaReadings;
 static bool hasLastMcaReadings;
+static uint32_t lastMcaReadingsGeneration;
+static uint64_t lastMcaReadingsAt;
+static void clearLastMcaReadings() {
+    hasLastMcaReadings = false;
+    lastMcaReadingsGeneration = 0;
+    lastMcaReadingsAt = 0;
+}
 #endif
 // Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
 // keeps the SMC pair in one snapshot.
@@ -517,6 +524,7 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
 #if PIANO_POWER_USE_BQ27Z561
     busInput.source.revoke(session.contract);
     policy.resetLink();
+    clearLastMcaReadings();
     reportPolicy({ready ? reviewing() ? "source" : "firmware" : "offline"});
     busInput.cancel(session.contract);
     directGaugeRefresh = 0;
@@ -1063,7 +1071,7 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
     if (!sameService) {
         // The session copy predates the gauge reads. Never publish the old service's input.
         sm8750_contract_invalidate(&sample, SM8750_CONTRACT_CHANGED, 0);
-        hasLastMcaReadings = false;
+        clearLastMcaReadings();
     } else if (!stable && sample.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE)
         sm8750_contract_clear_source(&sample);
     McaReadings m{};
@@ -1089,8 +1097,16 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
     reviewedGeneration = sample.generation;
     reviewedDrops = lost;
     control.observeQc(m.type);
-    lastMcaReadings = m;
-    hasLastMcaReadings = true;
+    if (stable && sample.linked && sample.status_valid && sample.connected && sample.sink &&
+        !sample.notify_pending && !sample.connector_event && !sample.quarantined &&
+        sm8750_contract_status_fresh(&sample, now)) {
+        lastMcaReadings = m;
+        hasLastMcaReadings = true;
+        lastMcaReadingsGeneration = sample.generation;
+        lastMcaReadingsAt = now;
+    } else {
+        clearLastMcaReadings();
+    }
     mcaPump.observeLink(now, session.pd, sample, &m);
     const unsigned limit = chargeLimitNow();
     const bool bypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED);
@@ -1143,8 +1159,9 @@ static bool pollDirectGauges(uint64_t now) {
     const bq27z561::CombinedPack combined = bq27z561::combinePacks(packs, 2);
     Sm8750ChargeContract c = session.contract;
     now = uptimeMs();
-    const bool externalOnline = sm8750_contract_status_fresh(&c, now) && c.connected && c.sink;
-    if (!externalOnline) hasLastMcaReadings = false;
+    const bool externalOnline = sm8750_contract_status_fresh(&c, now) && c.connected && c.sink &&
+                                !c.connector_event && !c.quarantined;
+    if (!externalOnline) clearLastMcaReadings();
 
     PbmState &b = session.battery;
     bool valid = false;
@@ -1475,10 +1492,19 @@ static void publishPresence() {
     const Sm8750ChargeContract &c = session.contract;
     __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
     if (roleWord) {
-        const bool fresh = sm8750_contract_status_fresh(&c, uptimeMs()) != 0;
+        const uint64_t now = uptimeMs();
+        const bool fresh = sm8750_contract_status_fresh(&c, now) != 0;
+#if PIANO_POWER_USE_BQ27Z561
+        const uint32_t chargerType = UsbcRole::freshChargerType(
+            fresh, c.connected != 0, c.sink != 0, c.connector_event != 0, c.quarantined != 0,
+            hasLastMcaReadings, lastMcaReadingsGeneration, c.generation,
+            lastMcaReadingsAt, now, uint32_t(lastMcaReadings.type));
+#else
+        const uint32_t chargerType = 0u;
+#endif
         const uint32_t role = UsbcRole::classify(
             fresh, c.connected != 0, c.sink != 0, c.pd != 0,
-            sm8750_contract_power_mode(&c), (c.status_flags >> 29) & 7u);
+            sm8750_contract_power_mode(&c), (c.status_flags >> 29) & 7u, chargerType);
         __atomic_store_n(roleWord, role, __ATOMIC_RELEASE);
     }
 }
@@ -1565,7 +1591,10 @@ static void worker(void *, wait_result_t) {
         // A pending pump reply reserves GLINK. I2C watchdog, protection and stop still run.
         const bool protect = (control.isPumpOp() || control.pumpUnresolved()) && mcaPump.active();
         // Drain replies that arrived during I2C before checking UCSI timeouts.
-        if ((!exclusive || protect) && pollDirectGauges(now)) continue;
+        if ((!exclusive || protect) && pollDirectGauges(now)) {
+            publishPresence();
+            continue;
+        }
 #endif
         if (ready && !exclusive) pump(now);
 #if PIANO_POWER_USE_BQ27Z561 && !PIANO_POWER_ALLOW_OPLUS_BATTMGR

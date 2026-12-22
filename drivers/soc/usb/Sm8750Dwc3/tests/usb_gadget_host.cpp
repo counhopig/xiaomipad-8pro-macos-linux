@@ -1580,7 +1580,8 @@ static void wallIdleScenario(bool quiet)
 
   {
     // 9. Fresh boot straight onto a PD wall charger enters wall-idle immediately;
-    //    USB-A-to-C PC (non-PD sink) exits wall-idle cleanly and re-enumerates.
+    //    short 300 ms kRoleNonPdSink glitch stays in wall-idle; sustained 1000 ms
+    //    kRoleNonPdSink (PC without BC1.2) exits wall-idle cleanly and re-enumerates.
     FakeHal h;
     h.quiet = quiet;
     G g{};
@@ -1590,6 +1591,18 @@ static void wallIdleScenario(bool quiet)
     CHECK(g.init() && g.run(10));
     g.tick(G::kRoleWallCharger);
     CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn && g.wallIdleEntries() == 1);
+    g.tick(G::kRoleNonPdSink);
+    h.now += 300000;
+    g.tick(G::kRoleNonPdSink);
+    CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn && g.wallIdleExits() == 0);
+    g.tick(G::kRoleWallCharger);
+    h.now += 1000000;
+    g.tick(G::kRoleNonPdSink);
+    CHECK(g.wallIdle() && g.wallIdleExits() == 0);
+    h.now += 999999;
+    g.tick(G::kRoleNonPdSink);
+    CHECK(g.wallIdle() && g.wallIdleExits() == 0);
+    h.now += 1;
     g.tick(G::kRoleNonPdSink);
     CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && g.wallIdleExits() == 1);
     enumerate(h, g, 4, G::kRoleNonPdSink);

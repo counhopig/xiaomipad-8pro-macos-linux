@@ -275,6 +275,7 @@ static bool serviceControl(uint64_t now, bool ready) {
 
     if (changed) {
         session.contractRefresh = directGaugeRefresh = 0;
+        clearLastMcaReadings();
         policy.invalidate();
     }
     if (stale && decision.safe)
