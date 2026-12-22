@@ -3023,6 +3023,160 @@ int main() {
         }
         failures += sf;
     }
+
+    /* W4B: EmitContext buffer reuse (borrowed & non-borrowed), overlapping ResVaIndex (>16),
+     * and stack/heap constant packet equivalence. */
+    {
+        int wf = 0;
+        auto build_overlap_batch = [&](uint32_t extra_res, bool scanout_first, bool include_cs_consts) {
+            BatchBuilder bb;
+            const uint32_t w = 256u, h = 256u, stride = 1024u;
+            const uint64_t sz = static_cast<uint64_t>(stride) * h;
+            const uint64_t rt_va = 0x50000000ULL;
+            auto add_res_flags = [&](uint64_t va, uint64_t sz_r, uint16_t layout,
+                                     uint32_t cap_flags, uint32_t coh) {
+                bb.add_resource(va, sz_r, NM_FMT_BGRA8_UNORM, w, h, stride);
+                auto &rd = bb.resources.back();
+                rd.layout = layout;
+                rd.visibility.capability_flags = cap_flags;
+                rd.visibility.coherency_mode = coh;
+            };
+            if (scanout_first) {
+                /* Earlier overlapping resource with SCANOUT flag must win (first-match parity). */
+                add_res_flags(rt_va, sz * 2ULL, NM_LAYOUT_TILED_6_3,
+                              NM_VIS_SCANOUT_COMPATIBLE, NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
+                add_res_flags(rt_va, sz, NM_LAYOUT_TILED_6_3, 0u, 0u);
+            } else {
+                /* Earlier overlapping private resource must win over later scanout parent. */
+                add_res_flags(rt_va, sz, NM_LAYOUT_TILED_6_3, 0u, 0u);
+                add_res_flags(rt_va, sz * 2ULL, NM_LAYOUT_TILED_6_3,
+                              NM_VIS_SCANOUT_COMPATIBLE, NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
+            }
+            for (uint32_t i = 0u; i < extra_res; ++i) {
+                const uint64_t va = 0x60000000ULL + static_cast<uint64_t>(i) * 0x10000ULL;
+                add_res_flags(va, 0x10000ULL, NM_LAYOUT_LINEAR, 0u, 0u);
+            }
+            /* High-address non-wrapping sentinel range to exercise binary-search upper bound. */
+            add_res_flags(0xF000000000ULL, 0x2000ULL, NM_LAYOUT_LINEAR, 0u, 0u);
+
+            NmRenderPassBeginPayload rp{};
+            rp.render_width = w; rp.render_height = h; rp.sample_count = 1u;
+            rp.color_count = 1u; rp.render_mode = NM_RENDER_MODE_SYSMEM;
+            rp.colors[0].va = rt_va; rp.colors[0].size_bytes = sz;
+            rp.colors[0].width = w; rp.colors[0].height = h; rp.colors[0].stride_bytes = stride;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+            rp.colors[0].load_action = NM_LOAD_ACTION_LOAD; rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].sample_count = 1u;
+            bb.add_cmd(NM_CMD_BEGIN_PASS, append_payload(bb.payload, rp), sizeof(rp));
+            NmRenderPipelinePayload pl{};
+            pl.vs_va = 0x100000ULL; pl.fs_va = 0x200000ULL;
+            pl.vs_instrlen = 1u; pl.fs_instrlen = 2u;
+            pl.vs_full_regs = 4u; pl.fs_full_regs = 8u;
+            pl.vs_out_count = 1u; pl.mrt0_format = NM_FMT_BGRA8_UNORM;
+            pl.color_write_mask = 0xFu; pl.ps_output_regid = 0u; pl.sample_count = 1u;
+            bb.add_cmd(NM_CMD_BIND_RENDER_PIPELINE, append_payload(bb.payload, pl), sizeof(pl));
+            bb.add_cmd(NM_CMD_DRAW_PRIMITIVES, 0u, 0u, NM_PRIM_TRIANGLE_LIST, (uint64_t)3ULL << 32u, 1ULL);
+            bb.add_cmd(NM_CMD_END_PASS, 0u, 0u);
+
+            if (include_cs_consts) {
+                const uint64_t cs_va = 0x70000000ULL;
+                add_res_flags(cs_va, 256ULL, NM_LAYOUT_LINEAR, 0u, 0u);
+                const uint32_t cs_ri = static_cast<uint32_t>(bb.resources.size() - 1u);
+                bb.add_cmd(NM_CMD_BIND_COMPUTE_PIPELINE, 0u, 0u, cs_va, 80ULL, 4ULL, 0ULL, 0ULL);
+                bb.cmds.back().resource_start = cs_ri;
+                bb.cmds.back().resource_count = 1u;
+                /* Small constant payload (stack fast path: <= 64 vec4s, non-16B multiple tail pad). */
+                std::vector<uint8_t> small_c(20u, 0x5Au);
+                const uint32_t small_off = static_cast<uint32_t>(bb.payload.size());
+                bb.payload.insert(bb.payload.end(), small_c.begin(), small_c.end());
+                bb.add_cmd(NM_CMD_SET_GRAPHICS_CONSTANTS, small_off, static_cast<uint32_t>(small_c.size()),
+                           5ULL /* CS */, 0ULL /* dst vec4 */);
+                /* Large constant payload (heap fallback: 70 vec4s = 1120 bytes > 64 vec4s). */
+                std::vector<uint8_t> large_c(70u * 16u, 0x3Cu);
+                const uint32_t large_off = static_cast<uint32_t>(bb.payload.size());
+                bb.payload.insert(bb.payload.end(), large_c.begin(), large_c.end());
+                bb.add_cmd(NM_CMD_SET_GRAPHICS_CONSTANTS, large_off, static_cast<uint32_t>(large_c.size()),
+                           5ULL /* CS */, 4ULL /* dst vec4 */);
+                bb.add_cmd(NM_CMD_DISPATCH_COMPUTE, 0u, 0u,
+                           (1ULL << 32u) | 1ULL, 1ULL, (1ULL << 32u) | 1ULL, 1ULL, 0ULL);
+            }
+            return bb.finalize();
+        };
+
+        const auto b_scan_small = build_overlap_batch(2u, true, false);
+        const auto b_scan_large = build_overlap_batch(24u, true, true);
+        const auto b_priv_large = build_overlap_batch(24u, false, false);
+
+        NmPm4SegmentedResult r1{}, r2{}, r3{}, r4{};
+        const NmEmitStatus s1 = nm_pm4_a830_emit_batch_inprocess_borrowed(
+            b_scan_small.data(), b_scan_small.size(), 0u, nullptr, &r1);
+        std::vector<uint32_t> w1(r1.words, r1.words + r1.word_count);
+        nm_pm4_a830_release_borrowed();
+
+        const NmEmitStatus s2 = nm_pm4_a830_emit_batch_inprocess_borrowed(
+            b_scan_large.data(), b_scan_large.size(), 0u, nullptr, &r2);
+        char d2[256]{};
+        std::snprintf(d2, sizeof(d2), "%s", nm_pm4_a830_last_error_detail());
+        std::vector<uint32_t> w2(r2.words, r2.words + r2.word_count);
+        nm_pm4_a830_release_borrowed();
+
+        /* Re-emit b_scan_large reusing thread-local buffers and verify byte-exact determinism. */
+        const NmEmitStatus s3 = nm_pm4_a830_emit_batch_inprocess_borrowed(
+            b_scan_large.data(), b_scan_large.size(), 0u, nullptr, &r3);
+        const bool same_words = (s2 == NM_EMIT_OK && s3 == NM_EMIT_OK &&
+                                 r3.word_count == w2.size() &&
+                                 std::memcmp(r3.words, w2.data(), w2.size() * 4u) == 0);
+        nm_pm4_a830_release_borrowed();
+
+        const NmEmitStatus s4 = nm_pm4_a830_emit_batch_inprocess(
+            b_priv_large.data(), b_priv_large.size(), 0u, nullptr, &r4);
+        const bool ok_basic = (s1 == NM_EMIT_OK && s2 == NM_EMIT_OK && s3 == NM_EMIT_OK &&
+                               s4 == NM_EMIT_OK && !w1.empty() && same_words);
+        /* Verify small CS constant tail zero-padding (byte 20..31 of payload) & large const emitted. */
+        bool found_small_pad = false;
+        bool found_large_const = false;
+        for (uint32_t i = 0u; i + 11u < w2.size(); ++i) {
+            if ((w2[i] >> 28u) == 7u && ((w2[i] >> 16u) & 0x7Fu) == NMV2_CP_LOAD_STATE6_FRAG) {
+                const uint32_t cnt = w2[i] & 0x7FFFu;
+                const uint32_t hdr0 = w2[i + 1u];
+                const uint32_t num_units = (hdr0 >> 22u) & 0x3FFu;
+                if (num_units == 2u && cnt >= 11u &&
+                    w2[i + 4u] == 0x5A5A5A5Au && w2[i + 8u] == 0x5A5A5A5Au &&
+                    w2[i + 9u] == 0x00000000u && w2[i + 10u] == 0x00000000u &&
+                    w2[i + 11u] == 0x00000000u) {
+                    found_small_pad = true;
+                }
+                if (num_units == 70u && cnt >= 283u && w2[i + 4u] == 0x3C3C3C3Cu) {
+                    found_large_const = true;
+                }
+            }
+        }
+        /* First-match overlap: scanout_first forces TILE6_LINEAR, priv_first keeps TILE6_3. */
+        uint32_t scan_mrt[6]{}, priv_mrt[6]{};
+        const bool ok_scan = find_type4_pkt(w2.data(), static_cast<uint32_t>(w2.size()),
+                                            NMV2_REG_A6XX_RB_MRT_BUF_INFO(0), 6u, scan_mrt) >= 0;
+        const bool ok_priv = find_type4_pkt(r4.words, r4.word_count,
+                                            NMV2_REG_A6XX_RB_MRT_BUF_INFO(0), 6u, priv_mrt) >= 0;
+        const uint32_t scan_mrt_info = scan_mrt[0];
+        const uint32_t priv_mrt_info = priv_mrt[0];
+        const bool overlap_parity = ok_scan && ok_priv &&
+                                    ((scan_mrt_info & (3u << 8u)) == 0u) &&
+                                    ((priv_mrt_info & (3u << 8u)) != 0u);
+        nm_pm4_a830_result_free(&r4);
+
+        if (!(ok_basic && found_small_pad && found_large_const && overlap_parity)) {
+            std::fprintf(stderr,
+                "[FAIL] w4b_cpu_hotpath: s=%d,%d,%d,%d detail='%s' ok_basic=%d same=%d small_pad=%d large=%d overlap=%d (scan=0x%x priv=0x%x)\n",
+                (int)s1, (int)s2, (int)s3, (int)s4, d2,
+                ok_basic, same_words, found_small_pad, found_large_const, overlap_parity,
+                scan_mrt_info, priv_mrt_info);
+            ++wf;
+        } else {
+            std::printf("[PASS] w4b_cpu_hotpath: borrowed buffer reuse deterministic, ResVaIndex overlap parity ok, "
+                        "CS const stack/heap tail pad ok\n");
+        }
+        failures += wf;
+    }
     std::printf("pm4_a830_flex_test: failures=%d\n", failures);
     return failures == 0 ? 0 : 1;
 }

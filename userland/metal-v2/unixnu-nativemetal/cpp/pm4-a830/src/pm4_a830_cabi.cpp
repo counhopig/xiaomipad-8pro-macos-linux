@@ -113,6 +113,17 @@ thread_local std::vector<NmFenceDependency> t_borrowed_fences;
 thread_local std::vector<uint32_t> t_borrowed_ib2_words;
 thread_local std::vector<NmPm4Ib2Patch> t_borrowed_ib2_patches;
 thread_local bool t_borrowed_active = false;
+struct ResVaRange {
+    uint64_t lo = 0ULL;
+    uint64_t end = 0ULL;
+    uint64_t max_end = 0ULL;
+    uint32_t orig_idx = 0u;
+    bool has_nonzero_size = false;
+};
+thread_local std::vector<uint32_t> t_emit_scratch;
+thread_local std::vector<nmv2_pm4_cabi_const_span_t> t_emit_vs_spans;
+thread_local std::vector<nmv2_pm4_cabi_const_span_t> t_emit_fs_spans;
+thread_local std::vector<ResVaRange> t_emit_res_va_ranges;
 
 struct PassProfileState {
     bool armed = false;
@@ -377,20 +388,6 @@ static bool resource_is_scanout(const NmResourceDescriptor &rd) {
            (rd.visibility.coherency_mode == NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
 }
 
-static const NmResourceDescriptor *find_resource_by_va(const NmResourceDescriptor *res,
-                                                       uint32_t res_count,
-                                                       uint64_t va) {
-    if (!res || va == 0ULL) return nullptr;
-    for (uint32_t i = 0u; i < res_count; ++i) {
-        const uint64_t lo = res[i].gpu_addr.va;
-        const uint64_t sz = res[i].gpu_addr.size_bytes;
-        if (lo != 0ULL && va >= lo && (sz == 0ULL || va < lo + sz)) {
-            return &res[i];
-        }
-    }
-    return nullptr;
-}
-
 static nmv2_status_t emit_gen8_silicon_invariants(nmv2_pm4_stream_t *stream) {
     nmv2_status_t st;
     /* sysmem_vpc_pos_buf_size = 65536 (Mesa freedreno_devices.py a8xx_base) */
@@ -466,10 +463,24 @@ static nmv2_status_t emit_load_state6_constants(nmv2_pm4_stream_t *stream,
         (stage == 4u) ? NMV2_SB6_FS_SHADER : NMV2_SB6_VS_SHADER;
     const uint32_t pkt_op =
         (stage == 4u || stage == 5u) ? NMV2_CP_LOAD_STATE6_FRAG : NMV2_CP_LOAD_STATE6_GEOM;
-    std::vector<uint32_t> pkt(3u + dwords, 0u);
+    constexpr uint32_t kStackVec4Cap = 64u;
+    uint32_t stack_pkt[3u + kStackVec4Cap * 4u];
+    std::vector<uint32_t> heap_pkt;
+    uint32_t *pkt = stack_pkt;
+    const uint32_t pkt_dw = 3u + dwords;
+    if (vec4s > kStackVec4Cap) {
+        heap_pkt.resize(pkt_dw);
+        pkt = heap_pkt.data();
+    }
     pkt[0] = nmv2_a8xx_load_state6_0(dst_off_vec4, NMV2_ST6_CONSTANTS, NMV2_SS6_DIRECT, blk, vec4s);
+    pkt[1] = 0u;
+    pkt[2] = 0u;
     std::memcpy(&pkt[3], bytes, byte_len);
-    return nmv2_pm4_emit_pkt7(stream, pkt_op, pkt.data(), static_cast<uint32_t>(pkt.size()));
+    const uint32_t payload_bytes = dwords * 4u;
+    if (payload_bytes > byte_len) {
+        std::memset(reinterpret_cast<uint8_t *>(&pkt[3]) + byte_len, 0, payload_bytes - byte_len);
+    }
+    return nmv2_pm4_emit_pkt7(stream, pkt_op, pkt, pkt_dw);
 }
 
 static nmv2_status_t emit_load_state6_constants_indirect(nmv2_pm4_stream_t *stream,
@@ -542,8 +553,7 @@ static nmv2_status_t emit_mem_write_u32(nmv2_pm4_stream_t *stream,
 
 static void populate_surface_from_att(const NmRenderPassAttachmentDesc &att,
                                       uint32_t sample_count,
-                                      const NmResourceDescriptor *resources,
-                                      uint32_t res_count,
+                                      const NmResourceDescriptor *rd,
                                       nmv2_bo_t *out_bo,
                                       nmv2_surface_desc_t *out_surf) {
     std::memset(out_bo, 0, sizeof(*out_bo));
@@ -555,7 +565,6 @@ static void populate_surface_from_att(const NmRenderPassAttachmentDesc &att,
     nmv2_pixel_format_t pf = NMV2_FMT_RGBA8_UNORM;
     (void)map_nm_to_nmv2_pixel_format(att.pixel_format, &pf);
 
-    const NmResourceDescriptor *rd = find_resource_by_va(resources, res_count, att.va);
     const bool scanout = rd ? resource_is_scanout(*rd) : false;
     /* Scanout IOSurfaces MUST be TILE6_LINEAR; GpuPrivate RTs may use uncompressed TILE6_3. */
     const uint32_t tiled = scanout ? 0u : ((att.layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u);
@@ -859,11 +868,175 @@ struct EmitContext {
     nmv2_bo_t cmd_bo{};
     nmv2_pm4_stream_t stream{};
     std::vector<uint32_t> scratch;
+    std::vector<nmv2_pm4_cabi_const_span_t> vs_spans;
+    std::vector<nmv2_pm4_cabi_const_span_t> fs_spans;
+    std::vector<ResVaRange> res_va_ranges;
+    bool res_va_index_built = false;
     uint64_t bl_gfx_va[8]{};
     uint64_t bl_cs_va[8]{};
     GfxStateShadow gfx{};
     uint32_t pass_seq = 0u;
 };
+
+struct EmitContextBufGuard {
+    EmitContext &ctx;
+    bool reused_borrowed_vecs = false;
+    bool committed_borrowed = false;
+
+    explicit EmitContextBufGuard(EmitContext &c) : ctx(c) {
+        t_emit_scratch.clear();
+        t_emit_vs_spans.clear();
+        t_emit_fs_spans.clear();
+        t_emit_res_va_ranges.clear();
+        ctx.scratch.swap(t_emit_scratch);
+        ctx.vs_spans.swap(t_emit_vs_spans);
+        ctx.fs_spans.swap(t_emit_fs_spans);
+        ctx.res_va_ranges.swap(t_emit_res_va_ranges);
+        if (!t_borrowed_active) {
+            reused_borrowed_vecs = true;
+            t_borrowed_words.clear();
+            t_borrowed_segs.clear();
+            t_borrowed_bos.clear();
+            t_borrowed_relocs.clear();
+            t_borrowed_fences.clear();
+            t_borrowed_ib2_words.clear();
+            t_borrowed_ib2_patches.clear();
+            ctx.words.swap(t_borrowed_words);
+            ctx.segments.swap(t_borrowed_segs);
+            ctx.bo_refs.swap(t_borrowed_bos);
+            ctx.relocs.swap(t_borrowed_relocs);
+            ctx.fences.swap(t_borrowed_fences);
+            ctx.ib2_words.swap(t_borrowed_ib2_words);
+            ctx.ib2_patches.swap(t_borrowed_ib2_patches);
+        }
+    }
+
+    void commit_borrowed() {
+        committed_borrowed = true;
+        t_borrowed_words.swap(ctx.words);
+        t_borrowed_segs.swap(ctx.segments);
+        t_borrowed_bos.swap(ctx.bo_refs);
+        t_borrowed_relocs.swap(ctx.relocs);
+        t_borrowed_fences.swap(ctx.fences);
+        t_borrowed_ib2_words.swap(ctx.ib2_words);
+        t_borrowed_ib2_patches.swap(ctx.ib2_patches);
+        t_borrowed_active = true;
+    }
+
+    ~EmitContextBufGuard() {
+        if (ctx.scratch.capacity() <= 262144u) {
+            ctx.scratch.clear();
+            t_emit_scratch.swap(ctx.scratch);
+        }
+        if (ctx.vs_spans.capacity() <= 1024u) {
+            ctx.vs_spans.clear();
+            t_emit_vs_spans.swap(ctx.vs_spans);
+        }
+        if (ctx.fs_spans.capacity() <= 1024u) {
+            ctx.fs_spans.clear();
+            t_emit_fs_spans.swap(ctx.fs_spans);
+        }
+        if (ctx.res_va_ranges.capacity() <= 16384u) {
+            ctx.res_va_ranges.clear();
+            t_emit_res_va_ranges.swap(ctx.res_va_ranges);
+        }
+        if (!committed_borrowed && reused_borrowed_vecs && !t_borrowed_active) {
+            if (ctx.words.capacity() <= 1048576u) {
+                ctx.words.clear();
+                t_borrowed_words.swap(ctx.words);
+            }
+            if (ctx.segments.capacity() <= 16384u) {
+                ctx.segments.clear();
+                t_borrowed_segs.swap(ctx.segments);
+            }
+            if (ctx.bo_refs.capacity() <= 65536u) {
+                ctx.bo_refs.clear();
+                t_borrowed_bos.swap(ctx.bo_refs);
+            }
+            if (ctx.relocs.capacity() <= 65536u) {
+                ctx.relocs.clear();
+                t_borrowed_relocs.swap(ctx.relocs);
+            }
+            if (ctx.fences.capacity() <= 4096u) {
+                ctx.fences.clear();
+                t_borrowed_fences.swap(ctx.fences);
+            }
+            if (ctx.ib2_words.capacity() <= 262144u) {
+                ctx.ib2_words.clear();
+                t_borrowed_ib2_words.swap(ctx.ib2_words);
+            }
+            if (ctx.ib2_patches.capacity() <= 65536u) {
+                ctx.ib2_patches.clear();
+                t_borrowed_ib2_patches.swap(ctx.ib2_patches);
+            }
+        }
+    }
+};
+
+static const NmResourceDescriptor *find_resource_by_va_ctx(EmitContext &ctx,
+                                                           const NmResourceDescriptor *res,
+                                                           uint32_t res_count,
+                                                           uint64_t va,
+                                                           bool require_nonzero_size) {
+    if (!res || va == 0ULL || res_count == 0u) return nullptr;
+    if (res_count <= 16u) {
+        for (uint32_t i = 0u; i < res_count; ++i) {
+            const uint64_t lo = res[i].gpu_addr.va;
+            const uint64_t sz = res[i].gpu_addr.size_bytes;
+            if (lo != 0ULL && va >= lo &&
+                (require_nonzero_size ? (sz > 0ULL && va < lo + sz) : (sz == 0ULL || va < lo + sz))) {
+                return &res[i];
+            }
+        }
+        return nullptr;
+    }
+    if (!ctx.res_va_index_built) {
+        ctx.res_va_index_built = true;
+        ctx.res_va_ranges.clear();
+        ctx.res_va_ranges.reserve(res_count);
+        for (uint32_t i = 0u; i < res_count; ++i) {
+            const uint64_t lo = res[i].gpu_addr.va;
+            const uint64_t sz = res[i].gpu_addr.size_bytes;
+            if (lo == 0ULL) continue;
+            if (sz > 0ULL) {
+                const uint64_t end = lo + sz;
+                if (end < lo) continue; /* unsigned wrap: va >= lo && va < lo + sz is always false */
+                ctx.res_va_ranges.push_back({lo, end, 0ULL, i, true});
+            } else {
+                ctx.res_va_ranges.push_back({lo, UINT64_MAX, 0ULL, i, false});
+            }
+        }
+        std::sort(ctx.res_va_ranges.begin(), ctx.res_va_ranges.end(),
+                  [](const ResVaRange &a, const ResVaRange &b) {
+                      if (a.lo != b.lo) return a.lo < b.lo;
+                      return a.orig_idx < b.orig_idx;
+                  });
+        uint64_t running_max = 0ULL;
+        for (auto &e : ctx.res_va_ranges) {
+            if (e.end > running_max) running_max = e.end;
+            e.max_end = running_max;
+        }
+    }
+    const auto &ranges = ctx.res_va_ranges;
+    if (ranges.empty()) return nullptr;
+    const auto it = std::upper_bound(
+        ranges.begin(), ranges.end(), va,
+        [](uint64_t q, const ResVaRange &e) { return q < e.lo; });
+    size_t k = static_cast<size_t>(it - ranges.begin());
+    uint32_t best_idx = UINT32_MAX;
+    while (k > 0u) {
+        const auto &e = ranges[k - 1u];
+        if (e.max_end < va || (va != UINT64_MAX && e.max_end == va)) {
+            break;
+        }
+        if ((!require_nonzero_size || e.has_nonzero_size) &&
+            (!e.has_nonzero_size || va < e.end)) {
+            if (e.orig_idx < best_idx) best_idx = e.orig_idx;
+        }
+        --k;
+    }
+    return (best_idx != UINT32_MAX) ? &res[best_idx] : nullptr;
+}
 
 static inline void reset_barrier_satisfied(EmitContext &ctx) {
     ctx.barrier_ccu_cleaned = false;
@@ -1414,10 +1587,8 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
     ctx.gfx.bl_dirty_mask = 0u;
 
     /* 2. Build CABI delayed state payload (emitted inside encoder AFTER SP_UPDATE_CNTL) */
-    std::vector<nmv2_pm4_cabi_const_span_t> vs_spans;
-    std::vector<nmv2_pm4_cabi_const_span_t> fs_spans;
-    build_const_spans(ctx.gfx.vs_const, vs_spans);
-    build_const_spans(ctx.gfx.fs_const, fs_spans);
+    build_const_spans(ctx.gfx.vs_const, ctx.vs_spans);
+    build_const_spans(ctx.gfx.fs_const, ctx.fs_spans);
 
     nmv2_pm4_cabi_draw_state_t cabi{};
     if (pipe_st && pipe_st->valid) {
@@ -1433,11 +1604,11 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
         cabi.znear_clip_disable = static_cast<uint8_t>(ctx.dyn_znear_clip_disable);
         cabi.zfar_clip_disable = static_cast<uint8_t>(ctx.dyn_zfar_clip_disable);
     }
-    cabi.vs_const_spans = vs_spans.empty() ? nullptr : vs_spans.data();
-    cabi.vs_const_span_count = static_cast<uint32_t>(vs_spans.size());
+    cabi.vs_const_spans = ctx.vs_spans.empty() ? nullptr : ctx.vs_spans.data();
+    cabi.vs_const_span_count = static_cast<uint32_t>(ctx.vs_spans.size());
     cabi.vs_const_max_vec4 = ctx.gfx.vs_const.max_vec4;
-    cabi.fs_const_spans = fs_spans.empty() ? nullptr : fs_spans.data();
-    cabi.fs_const_span_count = static_cast<uint32_t>(fs_spans.size());
+    cabi.fs_const_spans = ctx.fs_spans.empty() ? nullptr : ctx.fs_spans.data();
+    cabi.fs_const_span_count = static_cast<uint32_t>(ctx.fs_spans.size());
     cabi.fs_const_max_vec4 = ctx.gfx.fs_const.max_vec4;
     cabi.vs_ubo_mask = ctx.gfx.vs_ubo_mask;
     std::memcpy(cabi.vs_ubo_desc, ctx.gfx.vs_ubo_desc, sizeof(cabi.vs_ubo_desc));
@@ -1576,9 +1747,6 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
     nmv2_ir3_shader_t vs{};
     nmv2_ir3_shader_t fs{};
     bool has_pipe = false;
-    std::vector<uint32_t> vs_imm_storage;
-    std::vector<uint32_t> fs_imm_storage;
-    std::vector<nmv2_bo_t> bo_holders(32);
     CabiPipelineState pipe_st{};
     CabiVfdState vfd_st{};
     bool has_explicit_scissor = false;
@@ -2920,6 +3088,7 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
     }
 
     EmitContext ctx{};
+    EmitContextBufGuard ctx_buf_guard(ctx);
     if (config) {
         if (config->max_dwords_per_ib >= 256u) ctx.max_dwords_per_ib = config->max_dwords_per_ib;
         if (config->max_bo_refs_per_ib > 0u) {
@@ -3458,7 +3627,9 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     if (rp_pl.colors[i].layout == NM_LAYOUT_UBWC_4) {
                         return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "color UBWC unsupported");
                     }
-                    populate_surface_from_att(rp_pl.colors[i], rp.sample_count, resources, hdr.resource_count, &cbo[i], &rp.color[i].surface);
+                    populate_surface_from_att(rp_pl.colors[i], rp.sample_count,
+                                              find_resource_by_va_ctx(ctx, resources, hdr.resource_count, rp_pl.colors[i].va, false),
+                                              &cbo[i], &rp.color[i].surface);
                     rp.color[i].load_action = static_cast<nmv2_load_action_t>(rp_pl.colors[i].load_action);
                     rp.color[i].store_action = static_cast<nmv2_store_action_t>(rp_pl.colors[i].store_action);
                     for (uint32_t k = 0u; k < 4u; ++k) {
@@ -3479,7 +3650,9 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "resolve UBWC unsupported");
                         }
                         if (rdesc.pixel_format != NM_FMT_NONE && rdesc.va != 0ULL) {
-                            populate_surface_from_att(rdesc, 1u, resources, hdr.resource_count, &rbo[i], &rp.color_resolve[i]);
+                            populate_surface_from_att(rdesc, 1u,
+                                                      find_resource_by_va_ctx(ctx, resources, hdr.resource_count, rdesc.va, false),
+                                                      &rbo[i], &rp.color_resolve[i]);
                             rp.rp_flags |= NMV2_RP_FLAG_HAS_RESOLVE;
                         }
                     }
@@ -3500,7 +3673,9 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     if (rp_pl.depth_stencil.layout == NM_LAYOUT_UBWC_4) {
                         return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "ds UBWC unsupported");
                     }
-                    populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count, resources, hdr.resource_count, &dbo, &rp.depth_surface);
+                    populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count,
+                                              find_resource_by_va_ctx(ctx, resources, hdr.resource_count, rp_pl.depth_stencil.va, false),
+                                              &dbo, &rp.depth_surface);
                     rp.depth_load_action = static_cast<nmv2_load_action_t>(rp_pl.depth_stencil.load_action);
                     rp.depth_store_action = static_cast<nmv2_store_action_t>(rp_pl.depth_stencil.store_action);
                     uint32_t dc = rp_pl.depth_stencil.clear_value[0];
@@ -3519,7 +3694,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         if (sep_stencil_desc.layout == NM_LAYOUT_UBWC_4) {
                             return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "sep stencil UBWC unsupported");
                         }
-                        populate_surface_from_att(sep_stencil_desc, rp.sample_count, resources, hdr.resource_count,
+                        populate_surface_from_att(sep_stencil_desc, rp.sample_count,
+                                                  find_resource_by_va_ctx(ctx, resources, hdr.resource_count, sep_stencil_desc.va, false),
                                                   &sbo, &rp.stencil_surface);
                         rp.stencil_load_action = static_cast<nmv2_load_action_t>(sep_stencil_desc.load_action);
                         rp.stencil_store_action = static_cast<nmv2_store_action_t>(sep_stencil_desc.store_action);
@@ -3816,14 +3992,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                                 return false;
                             }
                             const uint64_t va = s.bo->iova + s.offset;
-                            for (uint32_t bi = 0u; bi < hdr.resource_count; ++bi) {
-                                const uint64_t bva = resources[bi].gpu_addr.va;
-                                const uint64_t bsz = resources[bi].gpu_addr.size_bytes;
-                                if (bva != 0ULL && bsz > 0ULL && va >= bva && va < bva + bsz) {
-                                    if ((va - bva) + req_bytes > bsz) {
-                                        return false;
-                                    }
-                                    break;
+                            if (const NmResourceDescriptor *rd =
+                                    find_resource_by_va_ctx(ctx, resources, hdr.resource_count, va, true)) {
+                                if ((va - rd->gpu_addr.va) + req_bytes > rd->gpu_addr.size_bytes) {
+                                    return false;
                                 }
                             }
                             return true;
@@ -5163,14 +5335,7 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
     }
 
     if (borrowed) {
-        t_borrowed_words = std::move(ctx.words);
-        t_borrowed_segs = std::move(ctx.segments);
-        t_borrowed_bos = std::move(ctx.bo_refs);
-        t_borrowed_relocs = std::move(ctx.relocs);
-        t_borrowed_fences = std::move(ctx.fences);
-        t_borrowed_ib2_words = std::move(ctx.ib2_words);
-        t_borrowed_ib2_patches = std::move(ctx.ib2_patches);
-        t_borrowed_active = true;
+        ctx_buf_guard.commit_borrowed();
         out_result->words = t_borrowed_words.empty() ? nullptr : t_borrowed_words.data();
         out_result->word_count = static_cast<uint32_t>(t_borrowed_words.size());
         out_result->segments = t_borrowed_segs.empty() ? nullptr : t_borrowed_segs.data();

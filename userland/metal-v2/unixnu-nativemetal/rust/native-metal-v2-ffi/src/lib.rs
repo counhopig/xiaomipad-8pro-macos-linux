@@ -549,6 +549,8 @@ struct DeviceInner {
     prepare_scratch: metal_plan::PrepareScratch,
     /// R15-3 / R16-4: Reusable Phase 3 submit scratch buffers (eliminates per-commit Vec/HashMap allocs).
     clean_roots_scratch: Vec<(NmResourceToken, Option<(u32, u64)>)>,
+    clean_roots_seen_scratch: metal_plan::FxHashSet<u64>,
+    import_seed_map_scratch: metal_plan::FxHashMap<u64, Option<u32>>,
     scoped_imports_scratch: Vec<ScopedImportAccess>,
     scoped_idx_scratch: metal_plan::FxHashMap<u64, usize>,
     lease_ancestors_scratch: Vec<(NmResourceToken, u32)>,
@@ -1251,6 +1253,8 @@ fn device_create_with_backend(backend: XnuAdrenoBackend<ActiveTransport>) -> *mu
             retired_fence,
             prepare_scratch: metal_plan::PrepareScratch::default(),
             clean_roots_scratch: Vec::with_capacity(32),
+            clean_roots_seen_scratch: metal_plan::FxHashSet::default(),
+            import_seed_map_scratch: metal_plan::FxHashMap::default(),
             scoped_imports_scratch: Vec::with_capacity(64),
             scoped_idx_scratch: metal_plan::FxHashMap::default(),
             lease_ancestors_scratch: Vec::with_capacity(128),
@@ -8466,6 +8470,9 @@ fn validate_and_slice_segments_with_ib2<'a>(
 ) -> Result<(Vec<&'a [u32]>, Vec<Vec<Ib2Patch>>), i32> {
     let mut slices = Vec::with_capacity(segs.len());
     let mut ib_index_to_slice: Vec<(u32, usize)> = Vec::with_capacity(segs.len());
+    let mut ib_index_sorted = true;
+    let mut prev_ib_index = 0u32;
+    let mut have_prev_ib = false;
     for s in segs {
         if s.word_count == 0 {
             continue;
@@ -8478,14 +8485,30 @@ fn validate_and_slice_segments_with_ib2<'a>(
         if end > all_words.len() {
             return Err(NM_V2_ERR_EMIT);
         }
+        if have_prev_ib && s.ib_index <= prev_ib_index {
+            ib_index_sorted = false;
+        }
+        prev_ib_index = s.ib_index;
+        have_prev_ib = true;
         let idx = slices.len();
         slices.push(&all_words[start..end]);
         ib_index_to_slice.push((s.ib_index, idx));
     }
     let mut per_seg_patches: Vec<Vec<Ib2Patch>> = vec![Vec::new(); slices.len()];
     for p in ib2_patches {
-        let Some(&(_, slice_idx)) = ib_index_to_slice.iter().find(|&&(ib_i, _)| ib_i == p.segment_index) else {
-            return Err(NM_V2_ERR_EMIT);
+        let slice_idx = if ib_index_sorted {
+            let Ok(pos) = ib_index_to_slice.binary_search_by_key(&p.segment_index, |&(ib_i, _)| ib_i)
+            else {
+                return Err(NM_V2_ERR_EMIT);
+            };
+            ib_index_to_slice[pos].1
+        } else {
+            let Some(&(_, idx)) =
+                ib_index_to_slice.iter().find(|&&(ib_i, _)| ib_i == p.segment_index)
+            else {
+                return Err(NM_V2_ERR_EMIT);
+            };
+            idx
         };
         let ib2_start = p.ib2_word_offset as usize;
         let ib2_len = p.ib2_word_count as usize;
@@ -9257,17 +9280,34 @@ fn batch_commit_impl(
         //     returns `Ok(())`, closing both Phase-2-error and two-queue interleaving races, and
         // (3) GPU writes via a view mark the root BO `GpuDirty` so CPU readbacks invalidate.
         g.managed_roots_phase3.clear();
-        for entry in import_seeds {
-            if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
-                g.managed_roots_phase3.insert(entry.token_id);
+        let mut import_seed_map = core::mem::take(&mut g.import_seed_map_scratch);
+        import_seed_map.clear();
+        if !import_seeds.is_empty() {
+            import_seed_map.reserve(import_seeds.len().saturating_sub(import_seed_map.len()));
+            for entry in import_seeds {
+                if entry.reserved == NM_V2_IMPORT_SEED_FLAG_MANAGED_NOCOPY && entry.token_id != 0 {
+                    g.managed_roots_phase3.insert(entry.token_id);
+                }
+                match import_seed_map.entry(entry.token_id) {
+                    std::collections::hash_map::Entry::Vacant(e) => {
+                        e.insert(Some(entry.seed));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut e) => {
+                        if *e.get() != Some(entry.seed) {
+                            e.insert(None);
+                        }
+                    }
+                }
             }
         }
         let mut clean_roots = core::mem::take(&mut g.clean_roots_scratch);
         clean_roots.clear();
+        let mut clean_roots_seen = core::mem::take(&mut g.clean_roots_seen_scratch);
+        clean_roots_seen.clear();
         for action in &frozen.required_cache_actions {
             if let CacheAction::MakeGpuVisible(tok) = *action {
                 let root_tok = g.root_bo_token(tok);
-                if !clean_roots.iter().any(|(r, _)| r.id == root_tok.id) {
+                if clean_roots_seen.insert(root_tok.id) {
                     clean_roots.push((root_tok, None));
                 }
             }
@@ -9279,20 +9319,20 @@ fn batch_commit_impl(
             let is_managed_nocopy = !g.managed_roots_phase3.is_empty()
                 && g.managed_roots_phase3.contains(&root_tok.id);
             if is_managed_nocopy {
-                let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);
-                if let Some(d) = root_desc {
-                    let needs_clean = (d.visibility.capability_flags
-                        & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
-                        != 0
-                        || d.visibility.coherency_mode
-                            == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
-                    if needs_clean {
-                        let cur_gen = g.root_cpu_write_gen.get(&root_tok.id).copied().unwrap_or(0);
-                        let cleaned_gen = g.root_cleaned_cpu_gen.get(&root_tok.id).copied();
-                        if cleaned_gen != Some(cur_gen)
-                            && !clean_roots.iter().any(|(r, _)| r.id == root_tok.id)
-                        {
-                            clean_roots.push((root_tok, Some((cur_gen, d.gpu_addr.size_bytes))));
+                if !clean_roots_seen.contains(&root_tok.id) {
+                    let root_desc = g.registry.get_live(root_tok).ok().map(|m| m.descriptor);
+                    if let Some(d) = root_desc {
+                        let needs_clean = (d.visibility.capability_flags
+                            & native_metal_schema::visibility_flags::REQUIRES_CPU_CLEAN_BEFORE_GPU)
+                            != 0
+                            || d.visibility.coherency_mode
+                                == native_metal_schema::CoherencyMode::HostImportExplicitMaint as u32;
+                        if needs_clean {
+                            let cur_gen = g.root_cpu_write_gen.get(&root_tok.id).copied().unwrap_or(0);
+                            let cleaned_gen = g.root_cleaned_cpu_gen.get(&root_tok.id).copied();
+                            if cleaned_gen != Some(cur_gen) && clean_roots_seen.insert(root_tok.id) {
+                                clean_roots.push((root_tok, Some((cur_gen, d.gpu_addr.size_bytes))));
+                            }
                         }
                     }
                 }
@@ -9303,7 +9343,7 @@ fn batch_commit_impl(
                     .map(|d| g.cache.prepare_for_gpu(d, access));
                 match root_action {
                     Some(CacheAction::MakeGpuVisible(r)) => {
-                        if !clean_roots.iter().any(|(x, _)| x.id == r.id) {
+                        if clean_roots_seen.insert(r.id) {
                             clean_roots.push((r, None));
                             extra_clean_calls = extra_clean_calls.saturating_add(1);
                             extra_clean_bytes = extra_clean_bytes.saturating_add(
@@ -9411,7 +9451,15 @@ fn batch_commit_impl(
             clean_roots.clear();
             g.clean_roots_scratch = clean_roots;
         }
+        if clean_roots_seen.capacity() <= 1024 {
+            clean_roots_seen.clear();
+            g.clean_roots_seen_scratch = clean_roots_seen;
+        }
         if let Some((root_tok, e)) = clean_err {
+            if import_seed_map.capacity() <= 1024 {
+                import_seed_map.clear();
+                g.import_seed_map_scratch = import_seed_map;
+            }
             g.last_error = format!("make_gpu_visible(tok={}) failed: {:?}", root_tok.id, e);
             return NM_V2_ERR_BACKEND;
         }
@@ -9450,29 +9498,21 @@ fn batch_commit_impl(
         let prepared_submit = match prepared_submit {
             Ok(p) => p,
             Err(e) => {
+                if import_seed_map.capacity() <= 1024 {
+                    import_seed_map.clear();
+                    g.import_seed_map_scratch = import_seed_map;
+                }
                 g.last_error = format!("lifecycle.prepare_submit failed: {:?}", e);
                 return NM_V2_ERR_PLAN;
             }
         };
 
         // Helper: build non-zero `P0-B1` `cpu_tag` strictly from commit-time `IOSurfaceGetSeed()`
-        // combined with per-root-BO in-process CPU write generation. Any non-IOSurface import
-        // (absent from `import_seeds`) or conflicting duplicate seed conservatively gets `0`.
+        // combined with per-root-BO in-process CPU write generation via O(1) `import_seed_map`.
+        // Any non-IOSurface import (absent from `import_seeds`) or conflicting duplicate seed
+        // (`None`) conservatively gets `0`.
         let compute_cpu_tag = |root_id: u64, root_gens: &metal_plan::FxHashMap<u64, u32>| -> u64 {
-            if import_seeds.is_empty() {
-                return 0;
-            }
-            let mut matched_seed: Option<u32> = None;
-            for entry in import_seeds {
-                if entry.token_id == root_id {
-                    match matched_seed {
-                        None => matched_seed = Some(entry.seed),
-                        Some(prev) if prev == entry.seed => {}
-                        Some(_) => return 0,
-                    }
-                }
-            }
-            let Some(seed) = matched_seed else {
+            let Some(Some(seed)) = import_seed_map.get(&root_id).copied() else {
                 return 0;
             };
             let cpu_gen = root_gens.get(&root_id).copied().unwrap_or(0);
@@ -9521,6 +9561,10 @@ fn batch_commit_impl(
                 idx_by_id.clear();
                 g.scoped_idx_scratch = idx_by_id;
             }
+        }
+        if import_seed_map.capacity() <= 1024 {
+            import_seed_map.clear();
+            g.import_seed_map_scratch = import_seed_map;
         }
 
         #[cfg(all(target_os = "macos", not(test), not(feature = "host-mock")))]
@@ -15098,6 +15142,141 @@ mod tests {
             validate_and_slice_segments_with_ib2(&all_words, &segs, &ib2_words, &bad_oob),
             Err(NM_V2_ERR_EMIT)
         );
+        // Unsorted ib_index falls back cleanly to exact segment lookup.
+        let segs_unsorted = [segs[2], segs[0]];
+        let (uslices, ugrouped) =
+            validate_and_slice_segments_with_ib2(&all_words, &segs_unsorted, &ib2_words, &patches)
+                .unwrap();
+        assert_eq!(uslices.len(), 2);
+        assert_eq!(uslices[0], &[5, 6, 7, 8, 9, 10]);
+        assert_eq!(uslices[1], &[1, 2, 3, 4]);
+        assert_eq!(ugrouped[0][0].ib2_word_offset, 10);
+        assert_eq!(ugrouped[1][0].ib2_word_offset, 0);
+    }
+
+    #[test]
+    fn w4b_import_seed_map_handles_duplicates_conflicts_and_many_imports() {
+        let mut mock = backend_xnu_adreno::transport::MockXnuTransport::default();
+        mock.params_flags |= backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST
+            | backend_xnu_adreno::abi::params_flags::SUBMIT_MANIFEST_SEED
+            | backend_xnu_adreno::abi::params_flags::STATUS_PAGE;
+        let backend = XnuAdrenoBackend::new(mock, 1).expect("connect mock backend");
+        let dev = device_create_with_backend(backend);
+        assert!(!dev.is_null());
+
+        let mut backings: Vec<Vec<u8>> = Vec::new();
+        let mut bufs: Vec<NmV2ResourceInfo> = Vec::new();
+        let mut seeds: Vec<NmV2ImportSeed> = Vec::new();
+        for i in 0..32u32 {
+            let mut backing = vec![0u8; 8192];
+            let host_addr = ((backing.as_mut_ptr() as usize + 4095) & !4095) as u64;
+            backings.push(backing);
+            let mut info = NmV2ResourceInfo::default();
+            let mut eff = 0u32;
+            assert_eq!(
+                nm_v2_resource_alloc_ex(
+                    dev,
+                    ResourceKind::Buffer as u16,
+                    4096,
+                    4096,
+                    PixelFormat::None as u16,
+                    ImageLayout::Linear as u16,
+                    0,
+                    0,
+                    0,
+                    host_addr,
+                    ACCESS_READ | ACCESS_WRITE,
+                    &mut eff,
+                    &mut info,
+                ),
+                NM_V2_OK
+            );
+            seeds.push(NmV2ImportSeed {
+                token_id: info.token_id,
+                seed: 100 + i,
+                reserved: 0,
+            });
+            bufs.push(info);
+        }
+        // Duplicate matching seed for bufs[0] stays valid.
+        seeds.push(NmV2ImportSeed {
+            token_id: bufs[0].token_id,
+            seed: 100,
+            reserved: 0,
+        });
+        // Conflicting duplicate seed for bufs[1] must force cpu_tag = 0.
+        seeds.push(NmV2ImportSeed {
+            token_id: bufs[1].token_id,
+            seed: 999,
+            reserved: 0,
+        });
+        // Third matching entry after conflict must keep cpu_tag = 0 (sticky).
+        seeds.push(NmV2ImportSeed {
+            token_id: bufs[1].token_id,
+            seed: 101,
+            reserved: 0,
+        });
+
+        let mut batch: *mut NmV2CommandBatch = core::ptr::null_mut();
+        assert_eq!(nm_v2_batch_create(dev, &mut batch), NM_V2_OK);
+        for info in &bufs {
+            assert_eq!(
+                nm_v2_batch_use_resource(
+                    batch,
+                    info.token_id,
+                    info.token_generation,
+                    info.token_kind,
+                    info.token_flags,
+                    0,
+                ),
+                NM_V2_OK
+            );
+        }
+        // Emit one tiny copy so the batch produces a real PM4 submit (not empty-batch elided).
+        assert_eq!(
+            nm_v2_batch_blit_copy_buffer(
+                batch,
+                bufs[0].token_id,
+                bufs[0].token_generation,
+                bufs[0].token_kind,
+                bufs[0].token_flags,
+                0,
+                bufs[1].token_id,
+                bufs[1].token_generation,
+                bufs[1].token_kind,
+                bufs[1].token_flags,
+                0,
+                256,
+            ),
+            NM_V2_OK
+        );
+        let mut fence = 0u64;
+        assert_eq!(
+            nm_v2_batch_commit_with_seeds(
+                dev,
+                batch,
+                seeds.as_ptr(),
+                seeds.len() as u32,
+                &mut fence
+            ),
+            NM_V2_OK
+        );
+        {
+            let d = unsafe { &*dev };
+            let g = d.inner.lock().unwrap();
+            let last = &g.backend.transport().last_manifest_accesses;
+            assert_eq!(last.len(), bufs.len());
+            let mut tags: Vec<u64> = last.iter().map(|a| a.3).collect();
+            tags.sort_unstable();
+            let mut expected: Vec<u64> = (0..32u32)
+                .map(|i| if i == 1 { 0u64 } else { (1u64 << 63) | u64::from(100 + i) })
+                .collect();
+            expected.sort_unstable();
+            assert_eq!(tags, expected);
+        }
+        nm_v2_batch_destroy(batch);
+        nm_v2_device_destroy(dev);
+        drop(backings);
     }
 
     #[test]
