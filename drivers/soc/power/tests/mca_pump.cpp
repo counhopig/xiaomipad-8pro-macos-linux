@@ -210,7 +210,6 @@ static void missedPoll(const char *state) {
 static void actionError(bool missingMap) {
     Session s;
     s.reach("cc");
-    s.tick();
     const unsigned requests = s.requests, rises = s.rises;
     assert(s.adc && Bus::on());
     if (missingMap) Bus::failMap = Bus::maps + 2;
@@ -400,7 +399,7 @@ static void bridgeOffer() {
         {5000, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000},
     };
     static const uint32_t kDowngraded[7][3] = {
-        {5000, 11000, 2000}, {5000, 5000, 3000}, {9000, 9000, 3000},
+        {5000, 11000, 1500}, {5000, 5000, 3000}, {9000, 9000, 3000},
     };
     auto setupSetStart = [](Session &s, McaSource &src, uint32_t &ppsProp, uint32_t &ppsVal) {
         s.source = {};
@@ -1328,6 +1327,176 @@ static void mippsSettleAndTrace() {
         assert(strstr(mt, "c0c1c2") == nullptr);
         assert(strstr(s.pump.traceText(), "ki=0 cmd=7 gcmd=4") != nullptr);
     }
+
+    // 4. Wave-5D: McaMippsTrace extracts replyWord from data[0..3] even when dataLen == 16 (McaControl.h:794).
+    {
+        const uint32_t mi45[7][3] = {
+            {3600, 10000, 4100},
+            {3600, 11000, 4100},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+        };
+        Session s;
+        s.pump.setMippsKeys(keys);
+        s.source.rdo = 0x3301f452u;
+        s.sample.type = PIANO_CHG_T_PPS;
+        s.sample.uv = 4980000;
+        s.source.connected = s.source.sink = 1;
+        s.now += 100;
+        ++s.source.seq;
+        s.source.updated_ms = s.now;
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, mi45, s.now, 100, false, true, false, true, true,
+                    McaPumpStamp{1, 1, 0, 1, true}, [&s]() { return s.pump.guardStop(); });
+        assert(s.pump.mippsBusy());
+
+        uint32_t lastCmdSeen = 0;
+        bool seenVbus4980 = false, seenSt1 = false, seenIdAa87 = false;
+        for (int i = 0; i < 400 && s.pump.mippsBusy(); ++i) {
+            uint32_t prop = 0, val = 0; bool wr = false; uint8_t blob[16] = {}; uint8_t len = 0;
+            if (!s.pump.nextMcaOp(s.now, prop, val, wr, blob, len)) {
+                s.now += 20;
+                continue;
+            }
+            if (wr && prop >= PIANO_MIPPS_PROP_VDM_BASE && prop < PIANO_MIPPS_PROP_VDM_BASE + 8u)
+                lastCmdSeen = prop - PIANO_MIPPS_PROP_VDM_BASE + 1u;
+            uint8_t reply[16] = {};
+            if (!wr && prop == PIANO_MIPPS_PROP_VERSION) {
+                const uint32_t v = 1u;
+                memcpy(reply, &v, 4);
+            } else if (!wr && prop == PIANO_MIPPS_PROP_VBUS) {
+                const uint32_t uv = 4980000u;
+                memcpy(reply, &uv, 4);
+            } else if (!wr && prop == PIANO_MIPPS_PROP_UVDM_STATE) {
+                memcpy(reply, &lastCmdSeen, 4);
+            } else if (!wr && prop == PIANO_MIPPS_PROP_ADAPTER_ID) {
+                const uint32_t id = 0x0000aa87u;
+                memcpy(reply, &id, 4);
+            } else if (!wr && prop == PIANO_MIPPS_PROP_AUTH) {
+                for (unsigned j = 0; j < 16; ++j) reply[j] = static_cast<uint8_t>(0xD0u + j);
+            }
+            // Deliberately pass val=0 and dataLen=16 to match McaControl.h:793-795.
+            s.pump.onMcaOpDone(prop, wr ? val : 0u, wr, true, s.now, reply, wr ? 0u : 16u, false);
+            const char *cur = s.pump.mippsTraceText();
+            if (strstr(cur, "vbus=4980")) seenVbus4980 = true;
+            if (strstr(cur, "st=1")) seenSt1 = true;
+            if (strstr(cur, "id=aa87")) seenIdAa87 = true;
+            s.now += 15;
+        }
+        const char *mt = s.pump.mippsTraceText();
+        assert(seenVbus4980 && seenSt1 && seenIdAa87);
+        assert(strlen(mt) > 0 && strlen(mt) < 512);
+        assert(strstr(mt, "id=aa87") != nullptr);
+        assert(strstr(mt, "d0d1d2") == nullptr);
+        assert(strstr(mt, "vbus=0;") == nullptr);
+        assert(strstr(mt, "id=0;") == nullptr);
+    }
+
+    // 5. Wave-5D: bestApdo() prefers higher maxMv (3600/11000/4100 over 3600/10000/4100) on equal current,
+    //    and pdVerified_ does NOT clear StartDetachGuard so 2 rapid enabling->detach drops trigger 5m backoff.
+    {
+        auto reportPair = [](const McaPump &p, const char *k) -> uint32_t {
+            uint32_t val = 0;
+            p.report([&](const char *key, uint32_t v) { if (!strcmp(key, k)) val = v; },
+                     [](const char *, const char *) {});
+            return val;
+        };
+        const uint32_t preAuth[7][3] = {
+            {3600, 11000, 4100},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+        };
+        const uint32_t postAuth[7][3] = {
+            {3600, 10000, 4100},
+            {3600, 11000, 4100},
+            {5000, 5000, 3000},
+            {9000, 9000, 3000},
+        };
+        Session s;
+        s.pump.setMippsKeys(keys);
+        s.source.rdo = 0x3301f452u;
+        s.sample.type = PIANO_CHG_T_PPS;
+        s.sample.uv = 4980000;
+        auto swapGroups = [](uint8_t out[16], const uint8_t in[16]) {
+            for (unsigned g = 0; g < 4; ++g)
+                for (unsigned b = 0; b < 4; ++b) out[4 * g + b] = in[4 * g + 3 - b];
+        };
+        auto stepRows = [&](const uint32_t rows[7][3], uint64_t dt = 50) {
+            s.now += dt;
+            ++s.source.seq;
+            s.source.updated_ms = s.now;
+            s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&s]() { return s.pump.guardStop(); });
+        };
+        auto runVerifiedMippsAuth = [&](const uint32_t rows[7][3]) {
+            s.source.connected = s.source.sink = 1;
+            stepRows(rows, 100);
+            assert(s.pump.mippsBusy());
+            uint32_t lastCmd = 0;
+            uint8_t chal[16] = {};
+            for (int i = 0; i < 400 && s.pump.mippsBusy(); ++i) {
+                uint32_t prop = 0, val = 0; bool wr = false; uint8_t blob[16] = {}; uint8_t len = 0;
+                if (!s.pump.nextMcaOp(s.now, prop, val, wr, blob, len)) { s.now += 20; continue; }
+                if (wr && prop >= PIANO_MIPPS_PROP_VDM_BASE && prop < PIANO_MIPPS_PROP_VDM_BASE + 8u) {
+                    lastCmd = prop - PIANO_MIPPS_PROP_VDM_BASE + 1u;
+                    if (lastCmd == 5u && len == 16) swapGroups(chal, blob);
+                }
+                uint8_t reply[16] = {};
+                if (!wr && prop == PIANO_MIPPS_PROP_VERSION) { const uint32_t v = 1u; memcpy(reply, &v, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_VBUS) { const uint32_t uv = 4980000u; memcpy(reply, &uv, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_UVDM_STATE) { memcpy(reply, &lastCmd, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_ADAPTER_ID) { const uint32_t id = 0x1234u; memcpy(reply, &id, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_AUTH) {
+                    uint8_t msg[20], digest[32];
+                    memcpy(msg, chal, 16);
+                    msg[16] = 0; msg[17] = 0; msg[18] = 0x12; msg[19] = 0x34;
+                    piano_mipps_hmac_sha256(keys.k[0].key, sizeof(keys.k[0].key), msg, sizeof(msg), digest);
+                    swapGroups(reply, digest);
+                }
+                s.pump.onMcaOpDone(prop, wr ? val : 0u, wr, true, s.now, reply, wr ? 0u : 16u, false);
+                s.now += 15;
+            }
+            assert(!s.pump.mippsBusy() && reportPair(s.pump, "MiPpsVerified") == 1u);
+        };
+        auto hitVerifiedEnablingDetach = [&](const uint32_t rows[7][3]) {
+            for (int i = 0; i < 12 && !s.in("enabling"); ++i) {
+                stepRows(rows, 100);
+                s.drain();
+            }
+            assert(s.in("enabling") || s.in("set-start"));
+            s.source.connected = s.source.sink = 0;
+            stepRows(rows, 200);
+            for (int i = 0; i < 6 && !s.in("idle"); ++i) stepRows(rows, PIANO_CP_GUARD_MS);
+            assert(s.in("idle"));
+            s.drain();
+        };
+        // Crash #1 after real MiPPS verification: must select 11000 mV and record StartDetachFails == 1.
+        runVerifiedMippsAuth(preAuth);
+        stepRows(postAuth, PIANO_CPS_MCA_WAKE_SETTLE_MS);
+        assert(reportPair(s.pump, "ApdoMaxMv") == 11000u && reportPair(s.pump, "ApdoMa") == 4100u);
+        hitVerifiedEnablingDetach(postAuth);
+        assert(reportPair(s.pump, "StartDetachFails") == 1u);
+        // Short (<5s) reboot -> MiPPS verifies AGAIN: pdVerified_ must NOT clear StartDetachFails!
+        s.now += 1000;
+        runVerifiedMippsAuth(preAuth);
+        assert(reportPair(s.pump, "StartDetachFails") == 1u);
+        // Crash #2 triggers 5m backoff and suppresses the 3rd attempt (even if maxMv drops to 10000).
+        stepRows(postAuth, PIANO_CPS_MCA_WAKE_SETTLE_MS);
+        hitVerifiedEnablingDetach(postAuth);
+        assert(reportPair(s.pump, "StartDetachFails") == 2u);
+        assert(strstr(s.pump.traceText(), "set-start-detach-backoff") != nullptr);
+        const uint32_t only10[7][3] = {{3600, 10000, 4100}, {5000, 5000, 3000}};
+        s.source.connected = s.source.sink = 1;
+        stepRows(only10, 1000);
+        assert(s.in("idle") && !s.pump.mippsBusy() && reportPair(s.pump, "StartDetachSuppressed") == 1u);
+        McaDecision d{"pps-ask"};
+        d.safe = true;
+        d.askHvKind = HvKind::Pps;
+        d.ppsWord = encodePpsWord(9000u, 3000u);
+        s.pump.deferBuckPps(d, 500u);
+        assert(d.askHvKind == HvKind::Pps && d.ppsWord != 0);
+    }
 }
 
 int main() {
@@ -1347,6 +1516,8 @@ int main() {
     start.reach("cc");
     start.tick();
     start.tick();
+    assert(start.requests >= 2 && start.icl == 0 && start.fcc == 500 && Bus::on());
+    start.tick(500);
     assert(start.requests >= 3 && start.icl == 0 && start.fcc == 500 && Bus::on());
     start.sample.wet = 1;
     start.tick();

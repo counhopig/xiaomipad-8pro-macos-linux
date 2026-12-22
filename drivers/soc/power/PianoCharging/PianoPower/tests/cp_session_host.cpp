@@ -1043,11 +1043,11 @@ static void ladder() {
    CHECK(!piano_cp_may_start(&b.c, &b.y, &b.d, &b.s));}   // not idle: no second start
 }
 
-// Phase 1.5: Cuktech 10 mini (-184 mV offset/cable drop) caused VBUS (8096 mV) < 2 * VBAT rebound (8120 mV),
-// tripping SC8541 VBUS_ERRORLO + IBUS_UCP_FALL (f=0x40). SET_START must compensate up before CHG_EN.
+// Wave-5D: Cuktech 10 mini (-184 mV droop) still compensates cleanly while Xiaomi 45W C2C (-12 mV stiff)
+// proceeds straight from 7740 mV without overshooting to 8100 mV, and SET_START/ENABLING soft-start at 2000 mA.
 static void startDroopComp() {
-  // 1. Real Cuktech 10 mini discharge replay: vbat=3990, ibat=-1015/-869 (-1884 mA), droop=-184 mV.
-  //    IR-drop estimate +94 mV -> vbat_eff=4084 -> goal arrived=8588 -> boosts 8280 to 8780 (arrived 8596).
+  // 1. Cuktech 10 mini discharge replay: vbat=3990, ibat=-1015/-869 (-1884 mA), droop=-184 mV.
+  //    Arrived 8096 mV (< 2*3990+260=8240) boosts toward real 2*3990+320=8300 (cap 7980+184+340=8500): 8500 -> 8316 mV.
   {Bench b;
    b.c.mca = 1; b.c.fast = 1;
    b.d.ctrl2_valid = 1; b.d.stat_valid = 1;
@@ -1060,12 +1060,40 @@ static void startDroopComp() {
    CHECK(b.until(PIANO_CPS_ENABLING, 15000));
    CHECK(b.ppsWords.size() >= 2);
    const uint32_t mv0 = (b.ppsWords[0] >> 16) * 20u;
+   const uint32_t ma0 = (b.ppsWords[0] & 0xffffu) * 50u;
    const uint32_t mv1 = (b.ppsWords[1] >> 16) * 20u;
-   CHECK(mv0 == 8280u && mv1 == 8780u);
-   CHECK(b.y.vbus_mv == 8596);
-   // Even after +70 mV VBAT rebound (4060 mV) AND -154 mV cable droop @ 1.34 A, VBUS stays well above 2*4060=8120 mV.
-   CHECK(b.y.vbus_mv - 154 > 2 * 4060 + 300);
+   const uint32_t ma1 = (b.ppsWords[1] & 0xffffu) * 50u;
+   CHECK(mv0 == 8280u && ma0 == 2000u && mv1 == 8500u && ma1 == 2000u);
+   CHECK(b.y.vbus_mv == 8316);
+   // Even after +70 mV VBAT rebound (4060 mV) AND -154 mV cable droop @ 1.34 A, VBUS clears 2*4060=8120 mV.
+   CHECK(b.y.vbus_mv - 154 > 2 * 4060);
    CHECK(b.until(PIANO_CPS_OPENING, 5000));
+   CHECK(b.until(PIANO_CPS_CC, 10000));
+   b.ticks(20);
+   CHECK(b.s.req_ma == 5000u);
+   CHECK(b.raisesAboveCeiling == 0);}
+  // 1b. Stiff Xiaomi 45W C2C replay: vbat=3720, ibat=-924/-897 (-1821 mA), droop=-12 mV, apdo=4100 mA.
+  //     First request 7740 mV (arrived 7728 mV, +288 mV >= 260 mV) enters ENABLING directly with 2000 mA soft-start,
+  //     never overshooting to 8060-8100 mV, then lifts to full 4100 mA once in CC.
+  {Bench b;
+   b.c.mca = 1; b.c.fast = 1;
+   b.d.ctrl2_valid = 1; b.d.stat_valid = 1;
+   b.d.mipps_verified = 1; b.d.post_start_verified = 1; b.d.source_budget_ma = 6000;
+   b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+   b.y.buck_icl_set_ma = 1600; b.y.buck_fcc_set_ma = 3000;
+   b.y.apdo_min_mv = 3600; b.y.apdo_max_mv = 11000; b.y.apdo_ma = 4100;
+   b.y.vbat_max_mv = 3720; b.y.vbat_min_mv = 3706;
+   b.y.ibat_a_ma = -924; b.y.ibat_b_ma = -897;
+   b.busDroopMv = 12;
+   b.run();
+   CHECK(b.until(PIANO_CPS_ENABLING, 15000));
+   CHECK(b.ppsWords.size() == 1);
+   const uint32_t mv0 = (b.ppsWords[0] >> 16) * 20u;
+   const uint32_t ma0 = (b.ppsWords[0] & 0xffffu) * 50u;
+   CHECK(mv0 == 7740u && ma0 == 2000u && b.y.vbus_mv == 7728);
+   CHECK(b.until(PIANO_CPS_CC, 10000));
+   b.ticks(20);
+   CHECK(b.s.req_ma == 4100u);
    CHECK(b.raisesAboveCeiling == 0);}
   // 2. When APDO ceiling prevents reaching safe headroom, exit START_FAIL without ever starting CHG_EN.
   {Bench b;

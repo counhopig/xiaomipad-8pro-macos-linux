@@ -432,7 +432,8 @@ class McaPump {
         uint8_t fails = 0;
         uint64_t lastFailMs = 0, suppressUntilMs = 0, detachedSinceMs = 0;
         bool matches(uint32_t lo, uint32_t hi, uint32_t cur) const {
-            return ma != 0 && minMv == lo && maxMv == hi && ma == cur;
+            (void)hi;
+            return ma != 0 && minMv == lo && ma == cur;
         }
         bool suppressed(uint64_t now, uint32_t lo, uint32_t hi, uint32_t cur) const {
             return suppressUntilMs && now < suppressUntilMs && matches(lo, hi, cur);
@@ -669,7 +670,8 @@ class McaPump {
                 uint32_t lo = ((p >> 8) & 255u) * 100u;
                 uint32_t hi = ((p >> 17) & 255u) * 100u;
                 uint32_t cur = (p & 127u) * 50u;
-                if (lo >= 3300 && hi >= 9000 && hi <= 21000 && cur >= 1500 && cur > ma) {
+                if (lo >= 3300 && hi >= 9000 && hi <= 21000 && cur >= 1500 &&
+                    (cur > ma || (cur == ma && hi > maxMv))) {
                     minMv = lo; maxMv = hi; ma = cur;
                 }
             }
@@ -681,7 +683,7 @@ class McaPump {
                 if (!allowPrivateUnmapped && isPrivateXiaomiApdo(lo, hi, cur)) continue;
                 if (lo >= 3300 && hi >= 9000 && hi <= 21000 && cur >= 1500 && cur <= 6350) {
                     const uint32_t clamped = cur > 6000u ? 6000u : cur;
-                    if (clamped > ma) { minMv = lo; maxMv = hi; ma = clamped; }
+                    if (clamped > ma || (clamped == ma && hi > maxMv)) { minMv = lo; maxMv = hi; ma = clamped; }
                 }
             }
         }
@@ -1046,7 +1048,7 @@ public:
                     trace(msg);
                 }
                 if (pdVerified_) {
-                    startDetach_.clearOnProgress();
+                    // Do not clear StartDetachGuard here: MiPPS auth passing does not prove the pump survived CHG_EN=1.
                     offer_ = {};
                     needPdoRefresh_ = true;
                 }
@@ -1101,7 +1103,8 @@ public:
             uint32_t replyWord = 0;
             if (!isWrite && ok) {
                 if (data && dataLen >= 16) { memcpy(tmp, data, 16); len = 16; }
-                else { pbat_put32(tmp, val); len = 4; replyWord = val; }
+                else { pbat_put32(tmp, val); len = 4; }
+                replyWord = (data && dataLen >= 4) ? pbat_le32(data) : val;
             }
             traceMippsReply(now, preStep, preCmd, prop, isWrite, ok, replyWord);
             piano_mipps_reply(&mipps_, now, ok ? 0 : -1, tmp, len);
@@ -1272,7 +1275,19 @@ public:
         hw_.fill(&drv_, now, enabled_ && online && healthy && !stop, pdVerified_);
         const int32_t sysVbatNow = (h.pack[0].ok && h.pack[1].ok)
             ? (h.pack[0].voltageMv > h.pack[1].voltageMv ? h.pack[0].voltageMv : h.pack[1].voltageMv) : 0;
-        if (poll == Sc8541Hw::PollResult::Unplug) trace("hw-detach-ignored");
+        if (poll == Sc8541Hw::PollResult::Unplug) {
+            if (drv_.stat_valid) {
+                const uint8_t *s = drv_.stat;
+                char msg[112];
+                snprintf(msg, sizeof(msg),
+                         "hw-detach-ignored bus=%d st=%02x%02x%02x%02x%02x fl=%02x%02x%02x%02x%02x",
+                         drv_.adc.valid ? drv_.adc.vbus_mv : -1,
+                         s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7], s[8], s[9]);
+                trace(msg);
+            } else {
+                trace("hw-detach-ignored");
+            }
+        }
         // A command fault was latched when issued. Deliver it to the session exactly once.
         const bool newlyLatched = poll == Sc8541Hw::PollResult::Protection &&
             hwLatch_.recordHwFault(drv_.faults, drv_.stat_valid ? drv_.stat : nullptr, sourceKnown, c.pd,
@@ -1497,8 +1512,8 @@ public:
             lastReqMv_ = st_.req_mv;
             lastReqMa_ = st_.req_ma;
         }
-        if ((plan_.events & PIANO_CPS_EV_ENABLED) ||
-            (st_.state >= PIANO_CPS_OPENING && st_.state <= PIANO_CPS_CV)) {
+        if ((plan_.events & PIANO_CPS_EV_OPENED) ||
+            (st_.state >= PIANO_CPS_CC && st_.state <= PIANO_CPS_CV)) {
             sessionReachedSwitching_ = true;
             startDetach_.clearOnProgress();
         }

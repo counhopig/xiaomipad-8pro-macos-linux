@@ -40,8 +40,11 @@ static int32_t dc_ceil(int32_t dc) {return dc >= 0 ? (dc + 9) / 10 : -(-dc / 10)
 #define START_BUS_ABOVE_MV 300
 #define START_VBAT_MARGIN_MIN_MV 240  /* arrived VBUS must clear 2 * VBAT by >= 240 mV before CHG_EN */
 #define START_VBAT_MARGIN_GOAL_MV 300 /* compensate charger offset / cable drop up to 2 * VBAT + 300 mV arrived */
-#define START_MCA_MARGIN_MIN_MV 360   /* wider start margin on cp-mca for cable droop under real load */
-#define START_MCA_MARGIN_GOAL_MV 420
+#define START_MCA_MARGIN_MIN_MV 360   /* wider CC droop boost threshold on cp-mca */
+#define START_MCA_HEADROOM_MIN_MV 260 /* minimum real VBUS - 2*VBAT headroom before CHG_EN on cp-mca */
+#define START_MCA_HEADROOM_GOAL_MV 320 /* target real VBUS - 2*VBAT when compensating charger droop */
+#define START_MCA_HEADROOM_CAP_MV 340 /* hard cap above 2*VBAT + measured droop during SET_START */
+#define START_SOFT_IBUS_MA 2000u      /* soft-start PPS current limit before switching stabilizes (Ubuntu xiaomi_mca 2 A) */
 #define START_BUS_COMP_MAX_MV 800u    /* cap start droop compensation above piano_cp_start_mv */
 #define START_COMP_MAX 4u
 #define OPENING_LOW_MARGIN_MV 320     /* shorten first CC wait when post-opening VBUS headroom is tight */
@@ -327,7 +330,12 @@ static int ask_pps(Ctx *x, uint32_t mv, uint32_t renew_ma)
     if (x->s->active_src != PIANO_CPS_SRC_PPS || x->sys->src_kind != PIANO_CPS_SRC_PPS || !volt_free(x)) return 0;
     mv = mv / 20u * 20u;
     if (mv > ceiling_mv(x) || mv < umax(PIANO_CPS_REQ_MIN_MV, x->sys->apdo_min_mv)) return 0;
-    const uint32_t cap = source_ibus_budget(x->sys, x->drv, mv);
+    uint32_t cap = source_ibus_budget(x->sys, x->drv, mv);
+    if (x->c->mca && x->c->fast && !x->c->parity &&
+        (x->s->state == PIANO_CPS_SET_START || x->s->state == PIANO_CPS_ENABLING ||
+         x->s->state == PIANO_CPS_OPENING)) {
+        cap = umin(cap, START_SOFT_IBUS_MA);
+    }
     if (cap < 1000 || renew_ma > cap) return 0;
     const uint32_t ma = renew_ma ? renew_ma : cap, word = make_word(mv, ma);
     if (x->s->req_word && x->s->req_word != word) x->s->prev_req_word = x->s->req_word;
@@ -384,41 +392,31 @@ static int pps_response(const Ctx *x, int32_t below)
     return y->vbus_mv >= (int32_t)s->req_mv - below && y->vbus_mv <= (int32_t)s->req_mv + START_BUS_ABOVE_MV;
 }
 
-/* Estimate unloaded pack voltage when system load is discharging the parallel packs. */
-static int32_t effective_start_vbat_mv(const PianoCpSys *y)
+static int start_mca_fast(const Ctx *x)
 {
-    int32_t vbat = y->vbat_max_mv;
-    const int32_t ibat = y->ibat_a_ma + y->ibat_b_ma;
-    if (vbat > 0 && ibat < 0) {
-        int32_t comp = (-ibat) / 20; /* ~50 mV per 1 A total discharge across 2P packs */
-        if (comp > 120) comp = 120;
-        vbat += comp;
-    }
-    return vbat;
+    return x->c->mca && x->c->fast && !x->c->parity;
 }
 
 static int start_margin_min_mv(const Ctx *x)
 {
-    return (x->c->mca && x->c->fast && !x->c->parity) ? START_MCA_MARGIN_MIN_MV : START_VBAT_MARGIN_MIN_MV;
+    return start_mca_fast(x) ? START_MCA_HEADROOM_MIN_MV : START_VBAT_MARGIN_MIN_MV;
 }
 
 static int start_margin_goal_mv(const Ctx *x)
 {
-    return (x->c->mca && x->c->fast && !x->c->parity) ? START_MCA_MARGIN_GOAL_MV : START_VBAT_MARGIN_GOAL_MV;
+    return start_mca_fast(x) ? START_MCA_HEADROOM_GOAL_MV : START_VBAT_MARGIN_GOAL_MV;
 }
 
 static int start_vbus_headroom_ok(const Ctx *x)
 {
     if (!x->sys->bus_valid || x->sys->vbat_max_mv <= 0) return 0;
-    const int32_t vbat = (x->c->mca && x->c->fast && !x->c->parity) ? effective_start_vbat_mv(x->sys) : x->sys->vbat_max_mv;
-    return x->sys->vbus_mv >= 2 * vbat + start_margin_min_mv(x);
+    return x->sys->vbus_mv >= 2 * x->sys->vbat_max_mv + start_margin_min_mv(x);
 }
 
 static uint32_t start_bus_ceiling_mv(const Ctx *x, uint32_t start)
 {
-    const int32_t vbat = (x->c->mca && x->c->fast && !x->c->parity) ? effective_start_vbat_mv(x->sys) : x->sys->vbat_max_mv;
     uint32_t top = umin(x->sys->apdo_max_mv, PIANO_CPS_REQ_MAX_MV);
-    top = umin(top, 2u * (uint32_t)vbat + VBUS_REQ_MARGIN_MV);
+    top = umin(top, 2u * (uint32_t)x->sys->vbat_max_mv + VBUS_REQ_MARGIN_MV);
     return umin(top, start + START_BUS_COMP_MAX_MV);
 }
 
@@ -907,6 +905,13 @@ static int regulate(Ctx *x, int cv)
         }
         step(x, +1, n);
     }
+    /* Lift the 2 A SET_START/ENABLING/OPENING soft-start limit once CC is stably switching if step() did not already send a PPS word. */
+    if (!cv && !(x->p->out.req_valid & PIANO_CP_REQ_PPS) && start_mca_fast(x) &&
+        s->active_src == PIANO_CPS_SRC_PPS) {
+        const uint32_t full_cap = source_ibus_budget(y, d, s->req_mv);
+        if (s->req_ma < umin(ibus_target, full_cap) && volt_free(x) && up_confirmed(x))
+            (void)ask_pps(x, s->req_mv, 0);
+    }
     return 1;
 }
 
@@ -1032,13 +1037,18 @@ void piano_cp_decide(const PianoCpConfig *c, const PianoCpSys *sys, const struct
                     set_state(&x, PIANO_CPS_ENABLING);
                     break;
                 }
-                /* Compensate charger offset, cable drop, and discharge IR drop before enabling CHG_EN. */
-                const int32_t vbat = (x.c->mca && x.c->fast && !x.c->parity) ? effective_start_vbat_mv(sys) : sys->vbat_max_mv;
-                const int32_t goal = 2 * vbat + start_margin_goal_mv(&x);
+                /* Compensate charger offset and cable droop toward real 2 * VBAT + goal without overshooting stiff adapters. */
+                const int32_t droop = (int32_t)s->req_mv > sys->vbus_mv ? (int32_t)s->req_mv - sys->vbus_mv : 0;
+                const int32_t goal = 2 * sys->vbat_max_mv + start_margin_goal_mv(&x);
                 const int32_t need = goal - sys->vbus_mv;
                 const uint32_t boost = need > 0 ? ((uint32_t)need + 19u) / 20u * 20u : 20u;
-                const uint32_t next_mv = s->req_mv + boost;
-                const uint32_t cap = start_bus_ceiling_mv(&x, start);
+                uint32_t next_mv = s->req_mv + boost;
+                uint32_t cap = start_bus_ceiling_mv(&x, start);
+                if (start_mca_fast(&x)) {
+                    const uint32_t hard_cap = (2u * (uint32_t)sys->vbat_max_mv + (uint32_t)droop + START_MCA_HEADROOM_CAP_MV) / 20u * 20u;
+                    cap = umin(cap, hard_cap);
+                    if (next_mv > cap && cap > s->req_mv) next_mv = cap;
+                }
                 if (s->start_comps < START_COMP_MAX && next_mv > s->req_mv && next_mv <= cap && volt_free(&x)) {
                     if (ask_pps(&x, next_mv, 0)) {
                         s->start_comps++;
