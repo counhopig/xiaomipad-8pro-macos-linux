@@ -136,8 +136,10 @@ struct Args {
   uint32_t coldWait;  // sm8750-usb-cold-wait=S: no bus reset this long after RUN_STOP: a cold start (default 15, 0: no link watch)
   uint32_t wedgeSim;  // sm8750-usb-wedge-sim=N: the test hook of the controller recovery: 5 s after wake N the gadget is marked wedged
                       // as a timed-out endpoint command would mark it (USB-WEDGE.md; default 0, never in the daily arguments)
+  uint32_t wallIdle;  // sm8750-dwc3-wall-idle: 1 (default) release DCTL.RUN_STOP and session override on PD wall chargers / empty port
 };
 Args gArgs;
+IOService *gSelf;
 
 uint32_t bootArg(const char *name, uint32_t fallback)
 {
@@ -178,6 +180,7 @@ void readArgs()
   gArgs.coldWait = bootArg("sm8750-usb-cold-wait", cold::kWatchDefaultS);
   if (gArgs.coldWait > 3600) gArgs.coldWait = 3600;
   gArgs.wedgeSim = bootArg("sm8750-usb-wedge-sim", 0);
+  gArgs.wallIdle = bootArg("sm8750-dwc3-wall-idle", 1) != 0;
 }
 
 // -------------------------------------------------------------------------------------------------------------------- MMIO
@@ -1776,7 +1779,16 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
     }
   }
   if (gHal.rd(DCTL) & DCTL_RUN_STOP) note("the firmware left RUN_STOP set (DSTS %08x)", gHal.rd(DSTS));
+  static_assert(Gadget<KernelHal>::kRoleUnknown == pianopower::UsbcRole::kUnknown &&
+                Gadget<KernelHal>::kRoleEmpty == pianopower::UsbcRole::kEmpty &&
+                Gadget<KernelHal>::kRoleWallCharger == pianopower::UsbcRole::kWallCharger &&
+                Gadget<KernelHal>::kRoleTypec3Charger == pianopower::UsbcRole::kTypec3Charger &&
+                Gadget<KernelHal>::kRoleDataHost == pianopower::UsbcRole::kDataHost &&
+                Gadget<KernelHal>::kRoleNonPdSink == pianopower::UsbcRole::kNonPdSink &&
+                Gadget<KernelHal>::kRoleOther == pianopower::UsbcRole::kOther,
+                "UsbcRole constants must match Dwc3Gadget");
   gGadget.bind(&gHal, ports, uint16_t(gArgs.pid), gArgs.trace, net);
+  gGadget.setWallIdleEnabled(gArgs.wallIdle != 0);
   if (!gGadget.halt(100)) note("no halt within 100 ms (DSTS %08x): continuing with the soft reset", gHal.rd(DSTS));
   stage(13, "takeover: DMA memory");
   if (!dmaAlloc()) { stage(-13, "takeover: DMA memory"); return false; }
@@ -2382,7 +2394,7 @@ void usbThread(void *prepared, wait_result_t)
       const char *why = nullptr;
       if (coldAskDue(ms, &sim)) {
         why = "asked on the console";
-      } else if (gWatch.armed) {
+      } else if (gWatch.armed && !gGadget.wallIdle()) {
         const cold::WatchDo d = gWatch.step(ms, gGadget.stats.resets != 0 || gGadget.stats.connects != 0);
         if (d == cold::WatchDo::coldStart) why = "no bus reset from a host since the last run (the link watch)";
         if (d == cold::WatchDo::giveUp)
@@ -2432,10 +2444,40 @@ void usbThread(void *prepared, wait_result_t)
       }
     }
     const bool kept = gSleep.state() == SleepState::kept;   // until the freeze: polled, the interrupt left masked
+    uint32_t usbcRole = pianopower::UsbcRole::kUnknown;
+    pianopower::UsbcRole::read(&usbcRole);
+    const bool wasWallIdle = gGadget.wallIdle();
     const unsigned events = gGadget.poll();
     const bool moved = logPump();
     gGadget.pump();
-    gGadget.tick();
+    gGadget.tick(uint8_t(usbcRole));
+    const bool nowWallIdle = gGadget.wallIdle();
+    if (!wasWallIdle && nowWallIdle) {
+      if (gLines[kPortConsole] & 1) consoleClosed();
+      IOLockLock(gLock);
+      for (uint16_t &line : gLines) line = 0;
+      IOLockUnlock(gLock);
+    }
+    if (gSelf) {
+      static bool pubInit = false, pubIdle = false;
+      static uint32_t pubRunStop = 2, pubEntries = 0, pubExits = 0, pubRole = 0xff;
+      const uint32_t runStop = (gHal.rd(dwc3::DCTL) & dwc3::DCTL_RUN_STOP) ? 1u : 0u;
+      const uint32_t entries = gGadget.wallIdleEntries(), exits = gGadget.wallIdleExits();
+      if (!pubInit || nowWallIdle != pubIdle || runStop != pubRunStop ||
+          entries != pubEntries || exits != pubExits || usbcRole != pubRole) {
+        pubInit = true;
+        pubIdle = nowWallIdle;
+        pubRunStop = runStop;
+        pubEntries = entries;
+        pubExits = exits;
+        pubRole = usbcRole;
+        gSelf->setProperty("sm8750-dwc3-wall-idle", nowWallIdle);
+        gSelf->setProperty("sm8750-dwc3-run-stop", runStop, 32);
+        gSelf->setProperty("sm8750-dwc3-wall-idle-entries", entries, 32);
+        gSelf->setProperty("sm8750-dwc3-wall-idle-exits", exits, 32);
+        gSelf->setProperty("sm8750-dwc3-usbc-role", usbcRole, 32);
+      }
+    }
     if (gSleep.state() == SleepState::awake) {   // the controller recovery (USB-WEDGE.md) and its test hook
       if (gWedgeSimAtMs && nowNs() / 1000000 >= gWedgeSimAtMs) {
         gWedgeSimAtMs = 0;
@@ -2496,8 +2538,9 @@ void usbThread(void *prepared, wait_result_t)
     a.sinceEventMs = now - lastEvent;
     gTier = usbTier(a);
     ++passes[unsigned(gTier)];
-    const uint32_t period = periodMs(gTier, gIrqMode && !kept ? kIrqPeriods : kPolledPeriods);
-    if (gIrqMode && !kept) {   // unmask: events already pending raise the line at once
+    uint32_t period = periodMs(gTier, gIrqMode && !kept ? kIrqPeriods : kPolledPeriods);
+    if (gGadget.wallIdle() && period > 250) period = 250;
+    if (gIrqMode && !kept && !gGadget.wallIdle()) {   // unmask: events already pending raise the line at once
       gHal.wr(dwc3::GEVNTSIZ, Layout::kEventBytes);
       gHal.barrier();
     }
@@ -2837,6 +2880,8 @@ bool Sm8750Dwc3::start(IOService *provider)
   if (gArgs.hid && gArgs.level < 2) note("sm8750-usb-hid needs sm8750-usb=2: no HID input");
   if (gArgs.net && gArgs.level < 2) note("sm8750-usb-net needs sm8750-usb=2: no network function");
   setProperty("sm8750-usb", gArgs.level, 32);
+  setProperty("sm8750-dwc3-wall-idle-enabled", gArgs.wallIdle, 32);
+  gSelf = this;
   gLock = IOLockAlloc();
   gSleepLock = IOLockAlloc();   // the sleep guard: QSCRATCH writes (the takeover, a monitor poke) and setPowerState
   gHandoffLock = IOLockAlloc();

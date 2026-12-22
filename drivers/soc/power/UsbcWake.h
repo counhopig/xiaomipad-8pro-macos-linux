@@ -40,6 +40,43 @@ struct UsbcPresence {
 #endif
 };
 
+// Fresh USB-C partner/power role published by PianoPower alongside PianoUsbcPresence
+// so Sm8750Dwc3 can release DCTL.RUN_STOP (D+ pull-up) on wall chargers without losing
+// PC/COM7 across transient UCSI stale (fresh=0) refresh windows.
+struct UsbcRole {
+    static constexpr const char *kResource = "PianoUsbcRole";
+    static constexpr uint32_t kUnknown = 0;        // UCSI not fresh / notify pending: hold state
+    static constexpr uint32_t kEmpty = 1;          // fresh & !connected
+    static constexpr uint32_t kWallCharger = 2;    // fresh & connected & sink & pd & partner != DFP/Debug
+    static constexpr uint32_t kTypec3Charger = 3;  // fresh & connected & sink & !pd & mode==TypeC 3.0A & partner != DFP/Debug
+    static constexpr uint32_t kDataHost = 4;       // fresh & connected & partner in {DFP, Debug}
+    static constexpr uint32_t kNonPdSink = 5;      // fresh & connected & sink & !pd & mode != TypeC 3.0A & partner != DFP/Debug
+    static constexpr uint32_t kOther = 6;          // fresh & connected & !sink (provider / OTG)
+
+    static uint32_t classify(bool fresh, bool connected, bool sink, bool pd,
+                             uint32_t powerMode, uint32_t partnerType)
+    {
+        if (!fresh) return kUnknown;
+        if (!connected) return kEmpty;
+        if (partnerType == 1u || partnerType == 5u) return kDataHost; // UCSI kPartnerDfp / kPartnerDebug
+        if (!sink) return kOther;
+        if (pd) return kWallCharger;
+        if (powerMode == 5u) return kTypec3Charger; // UCSI kModeTypec3_0 (transient before PD on wall chargers)
+        return kNonPdSink;
+    }
+#ifdef KERNEL
+    static bool read(uint32_t *word)
+    {
+        static const volatile uint32_t *published;
+        if (!published)
+            if (OSData *d = OSDynamicCast(OSData, IOService::getResourceService()->getProperty(kResource)))
+                if (d->getLength() == sizeof(uint32_t)) published = static_cast<const volatile uint32_t *>(d->getBytesNoCopy());
+        *word = published ? __atomic_load_n(published, __ATOMIC_ACQUIRE) : kUnknown;
+        return published != nullptr;
+    }
+#endif
+};
+
 struct UsbcWakeKey {
     bool ready = false;
     bool valid = false;

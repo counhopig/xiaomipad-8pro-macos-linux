@@ -82,6 +82,19 @@ public:
   uint16_t lineState[kPorts];
   uint8_t lineCoding[kPorts][7];
 
+  static constexpr uint8_t kRoleUnknown = 0, kRoleEmpty = 1, kRoleWallCharger = 2, kRoleTypec3Charger = 3,
+                                   kRoleDataHost = 4, kRoleNonPdSink = 5, kRoleOther = 6;
+  // Local debounce (drivers/soc/usb/Sm8750Dwc3/Sm8750Dwc3.cpp followPort, live dmesg ~0.3 ms UCSI refresh blip):
+  // wait 500 ms of continuous fresh empty status before dropping RUN_STOP so PC/COM7 never disconnects on glitches.
+  static constexpr uint64_t kEmptyDebounceUs = 500000;
+
+  void setWallIdleEnabled(bool on) { wallIdleEnabled_ = on; }
+  bool wallIdleEnabled() const { return wallIdleEnabled_; }
+  bool wallIdle() const { return wallIdle_; }
+  uint32_t wallIdleEntries() const { return wallIdleEntries_; }
+  uint32_t wallIdleExits() const { return wallIdleExits_; }
+  uint8_t lastUsbcRole() const { return lastUsbcRole_; }
+
   // traceEvents: how many events after each bus reset are logged one by one (with the EP0 state), 0 for none. net: the CDC-NCM
   // function after the ports (sm8750-usb-net=1); without it the device is the ACM-only one, descriptors and behaviour unchanged.
   void bind(Hal *hal, unsigned ports, uint16_t product, uint32_t traceEvents = 0, bool net = false)
@@ -97,6 +110,12 @@ public:
     noProgress = 0;
     setupPending = false;
     overrideCleared = false;   // the takeover sets the override after this
+    wallIdle_ = false;
+    hostSeen_ = false;
+    emptySinceUs_ = 0;
+    wallIdleEntries_ = 0;
+    wallIdleExits_ = 0;
+    lastUsbcRole_ = kRoleUnknown;
     fifoPlan = TxFifoPlan{};
     netStats = ncm::NetStats{};
     netStats.ntbInSize = ncm::kNtbMax;
@@ -153,6 +172,8 @@ public:
   {
     using namespace dwc3;
     wedged_ = false;   // after a core soft reset (the takeover, recover()): no command of before is active any more
+    wallIdle_ = false;
+    emptySinceUs_ = 0;
     uint8_t *m = h->dma();
     for (uint32_t i = 0; i < Layout::kEventBytes; ++i) m[Layout::kEvents + i] = 0;
     const uint64_t ring = h->dmaPhys() + Layout::kEvents;
@@ -185,6 +206,7 @@ public:
     pendNetAlt = false;
     phase = kIdle;
     setupPending = false;
+    hostSeen_ = false;
     noProgress = 0;
     resyncNotes = 0;
     ep0Mps = 64;
@@ -316,9 +338,10 @@ public:
   // core's own control state machine is back in its SETUP phase and the host's next request lands. Arming SETUP alone left the
   // core owing that stage: no SETUP completed any more (energy-e4 after wake 2, USB-WEDGE.md). While a host is attached but has
   // not configured the device: a snapshot every 2 s (at most 30 per bus reset). Nothing while wedged (the USB thread recovers).
-  void tick()
+  void tick(uint8_t role = kRoleUnknown)
   {
-    followPort();
+    followPort(role);
+    if (wallIdle_) return;
     const uint64_t now = h->nowUs();
     if (!stats.connects || wedged_) return;
     if ((phase == kData || phase == kWaitStatus || phase == kStatus) && now - ep0Since > 1000000) {
@@ -365,23 +388,98 @@ public:
   // one; the reconnect watchdog starts over, its budget and its 10 s, so it does not act on the session that ended. A partner, or
   // nothing known, sets the override again: the default, which every takeover sets (Linux: the role back to device, or run_stop's
   // pre_run_stop). A write the Hal could not make (asleep) waits for a later pass.
-  void followPort()
+  void followPort(uint8_t role = kRoleUnknown)
   {
     uint32_t detaches = 0;
     const bool empty = h->usbcEmpty(&detaches);
-    if (detaches != detachesSeen && h->sessionOverride(false)) {
-      h->note("USB-C detach %u (UCSI): VBUS/session override cleared, reconnect budget reset", detaches);
-      detachesSeen = detaches;
-      overrideCleared = true;
-      reconnects = 0;
-      lastSetupUs = h->nowUs();
-      recoveryRow = 0;   // the controller recovery's budget too: it may have run out on the last partner
-      recoveryGaveUp = false;
+    const bool detached = detaches != detachesSeen;
+    if (detached) {
+      hostSeen_ = false;
+      if (!wallIdleEnabled_) {
+        if (h->sessionOverride(false)) {
+          h->note("USB-C detach %u (UCSI): VBUS/session override cleared, reconnect budget reset", detaches);
+          detachesSeen = detaches;
+          overrideCleared = true;
+          reconnects = 0;
+          lastSetupUs = h->nowUs();
+          recoveryRow = 0;   // the controller recovery's budget too: it may have run out on the last partner
+          recoveryGaveUp = false;
+        }
+      } else {
+        detachesSeen = detaches;
+        reconnects = 0;
+        lastSetupUs = h->nowUs();
+        recoveryRow = 0;
+        recoveryGaveUp = false;
+      }
     }
-    if (overrideCleared && !empty && h->sessionOverride(true)) {
-      h->note("USB-C port in use or not known (UCSI): VBUS/session override set");
-      overrideCleared = false;
+    if (!wallIdleEnabled_) {
+      if (overrideCleared && !empty && h->sessionOverride(true)) {
+        h->note("USB-C port in use or not known (UCSI): VBUS/session override set");
+        overrideCleared = false;
+      }
+      return;
     }
+    lastUsbcRole_ = role;
+    const uint64_t now = h->nowUs();
+    if (!wallIdle_) {
+      if (role == kRoleEmpty) {
+        if (!emptySinceUs_) emptySinceUs_ = now ? now : 1;
+        else if (now >= emptySinceUs_ && now - emptySinceUs_ >= kEmptyDebounceUs)
+          enterWallIdle("USB-C empty (debounced)");
+      } else {
+        emptySinceUs_ = 0;
+        if (role == kRoleWallCharger && !hostSeen_ && !configured()) {
+          enterWallIdle("PD wall charger (no DFP/debug partner)");
+        } else if ((role == kRoleDataHost || role == kRoleNonPdSink) && overrideCleared && h->sessionOverride(true)) {
+          h->note("USB-C port in use (UCSI role %u): VBUS/session override set", role);
+          overrideCleared = false;
+        }
+      }
+      return;
+    }
+    emptySinceUs_ = 0;
+    if (role == kRoleDataHost || role == kRoleNonPdSink)
+      exitWallIdle(role == kRoleDataHost ? "PC/DFP/debug attached" : "non-PD sink attached");
+  }
+
+  void enterWallIdle(const char *why)
+  {
+    using namespace dwc3;
+    if (wallIdle_ || wedged_ || !deviceRole()) return;
+    wakePhy();
+    h->wr(DEVTEN, 0);
+    drainEvents();
+    busReset(false);
+    const bool halted = halt(100);
+    if (h->sessionOverride(false)) overrideCleared = true;
+    wallIdle_ = true;
+    ++wallIdleEntries_;
+    hostSeen_ = false;
+    emptySinceUs_ = 0;
+    h->note("wall-idle enter %u (%s): DCTL %08x DSTS %08x (%s), override %s",
+            wallIdleEntries_, why, h->rd(DCTL), h->rd(DSTS), halted ? "halted" : "halt-timeout",
+            overrideCleared ? "off" : "unchanged");
+  }
+
+  void exitWallIdle(const char *why)
+  {
+    using namespace dwc3;
+    if (!wallIdle_ || wedged_ || !deviceRole()) return;
+    if (!h->sessionOverride(true)) return;   // asleep: retry after wake
+    overrideCleared = false;
+    const GadgetStats kept = stats;
+    poll();
+    const bool ok = initDevice();
+    stats = kept;
+    wallIdle_ = false;
+    ++wallIdleExits_;
+    if (!ok || !run(50))
+      h->note("wall-idle exit %u (%s): device did not restart (ok=%u DCTL %08x DSTS %08x)",
+              wallIdleExits_, why, ok ? 1u : 0u, h->rd(DCTL), h->rd(DSTS));
+    else
+      h->note("wall-idle exit %u (%s): device re-initialized, RUN_STOP=1 (DCTL %08x DSTS %08x)",
+              wallIdleExits_, why, h->rd(DCTL), h->rd(DSTS));
   }
 
   // A system sleep without a host kept (UsbSleep.h): RUN_STOP off (the host sees a detach), the endpoints and the address
@@ -513,6 +611,12 @@ private:
   uint32_t snapshots, reconnects;
   uint32_t detachesSeen = 0;          // followPort(): the USB-C detaches acted on
   bool overrideCleared = false;       // followPort() cleared the override (a takeover sets it)
+  bool wallIdleEnabled_ = false;      // opt-in (Sm8750Dwc3 enables by default unless sm8750-dwc3-wall-idle=0)
+  bool wallIdle_ = false;             // RUN_STOP=0 and session override cleared for wall charger / empty port
+  bool hostSeen_ = false;             // a USB host reset/connected since the last disconnect/detach
+  uint64_t emptySinceUs_ = 0;         // start of continuous kRoleEmpty window for debounce
+  uint32_t wallIdleEntries_ = 0, wallIdleExits_ = 0;
+  uint8_t lastUsbcRole_ = kRoleUnknown;
   bool wedged_ = false;               // markWedged(): no endpoint command until recover()
   const char *wedgeWhy = "";
   uint32_t wedgeInfo = 0;
@@ -691,6 +795,7 @@ private:
       if (lineState[p]) { lineState[p] = 0; h->lineState(p, 0); }
     phase = kIdle;
     setupPending = false;
+    hostSeen_ = false;
     noProgress = 0;
   }
 
@@ -752,16 +857,19 @@ private:
     switch (devEventType(e)) {
     case DEVT_DISCONNECT:
       ++stats.disconnects;
+      hostSeen_ = false;
       h->note("disconnect");
       busReset(false);
       break;
     case DEVT_RESET:
       ++stats.resets;
+      hostSeen_ = true;
       h->note("bus reset (DSTS %08x)", h->rd(DSTS));
       busReset(true);
       break;
     case DEVT_CONNECT_DONE: {
       ++stats.connects;
+      hostSeen_ = true;
       const uint32_t speed = h->rd(DSTS) & DSTS_CONNECTSPD_MASK;
       stats.speed = uint8_t(speed);
       highSpeed = speed == SPEED_HS;

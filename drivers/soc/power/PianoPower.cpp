@@ -1452,6 +1452,7 @@ static void feedPump(uint64_t now) {
 // indication invalidates it, so a refresh or a repeated reply leaves the word as it is.
 static void publishPresence() {
     static uint32_t *word;
+    static uint32_t *roleWord;
     if (!word) {
         const uint32_t unknown = 0;
         OSData *d = OSData::withBytes(&unknown, sizeof unknown);
@@ -1460,8 +1461,24 @@ static void publishPresence() {
         IOService::publishResource(UsbcPresence::kResource, d);
         d->release();
     }
+    if (!roleWord) {
+        const uint32_t unknown = UsbcRole::kUnknown;
+        OSData *d = OSData::withBytes(&unknown, sizeof unknown);
+        if (d) {
+            roleWord = static_cast<uint32_t *>(const_cast<void *>(d->getBytesNoCopy()));
+            IOService::publishResource(UsbcRole::kResource, d);
+            d->release();
+        }
+    }
     const Sm8750ChargeContract &c = session.contract;
     __atomic_store_n(word, UsbcPresence::next(*word, c.status_valid, c.connected), __ATOMIC_RELEASE);
+    if (roleWord) {
+        const bool fresh = sm8750_contract_status_fresh(&c, uptimeMs()) != 0;
+        const uint32_t role = UsbcRole::classify(
+            fresh, c.connected != 0, c.sink != 0, c.pd != 0,
+            sm8750_contract_power_mode(&c), (c.status_flags >> 29) & 7u);
+        __atomic_store_n(roleWord, role, __ATOMIC_RELEASE);
+    }
 }
 
 static void pumpPen(bool ready, uint64_t now) {

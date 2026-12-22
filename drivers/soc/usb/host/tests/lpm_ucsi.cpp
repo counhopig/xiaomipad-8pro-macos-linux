@@ -136,6 +136,23 @@ static void testPresence()
     check(is(UsbcPresence::kEmpty, 3), "a partner, then empty: a detach");
 }
 
+static void testUsbcRole()
+{
+    using pianopower::UsbcRole;
+    check(UsbcRole::classify(false, false, false, false, 0, 0) == UsbcRole::kUnknown, "stale disconnected -> unknown");
+    check(UsbcRole::classify(false, true, true, true, 3, 0) == UsbcRole::kUnknown, "stale PD wall charger -> unknown");
+    check(UsbcRole::classify(true, false, false, false, 0, 0) == UsbcRole::kEmpty, "fresh empty");
+    check(UsbcRole::classify(true, true, true, false, 1, 1) == UsbcRole::kDataHost, "PC DFP");
+    check(UsbcRole::classify(true, true, true, true, 3, 1) == UsbcRole::kDataHost, "Mac PD DFP");
+    check(UsbcRole::classify(true, true, true, false, 1, 5) == UsbcRole::kDataHost, "debug accessory");
+    check(UsbcRole::classify(true, true, true, true, 3, 0) == UsbcRole::kWallCharger, "PD wall charger");
+    check(UsbcRole::classify(true, true, true, false, 5, 0) == UsbcRole::kTypec3Charger, "Type-C 3.0A pre-PD charger");
+    check(UsbcRole::classify(true, true, true, false, 1, 0) == UsbcRole::kNonPdSink, "USB-A-to-C PC (default mode, partner none)");
+    check(UsbcRole::classify(true, true, true, false, 2, 0) == UsbcRole::kNonPdSink, "BC1.2 sink (partner none)");
+    check(UsbcRole::classify(true, true, true, false, 4, 0) == UsbcRole::kNonPdSink, "Type-C 1.5A sink (partner none)");
+    check(UsbcRole::classify(true, true, false, true, 3, 2) == UsbcRole::kOther, "provider/OTG");
+}
+
 }  // namespace
 
 int main()
@@ -143,6 +160,7 @@ int main()
     testUcsiWakeTracker();
     testUsbcWakeSlot();
     testPresence();
+    testUsbcRole();
     if (gFailures) return 1;
     std::printf("usb-host-lpm-ucsi: ok\n");
     return 0;

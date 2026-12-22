@@ -1492,6 +1492,125 @@ static void acmRxScenarios(bool quiet)
   std::printf("ACM RX: exact 512 B HS and 64 B FS writes without ZLP, multi-packet stream, full-ring backpressure and re-arm\n");
 }
 
+// Wall-charger idle mode (sm8750-dwc3-wall-idle): keeps RUN_STOP=1 on early boot / PC DFP / stale fresh=0 blips /
+// short <500 ms empty glitches, drops RUN_STOP=0 + session override on confirmed PD wall charger or debounced empty
+// port, stays idle across Xiaomi 45W C2C Type-C 3.0A -> PD -> stale bounces, and re-initializes + raises RUN_STOP=1
+// when PC (DFP or non-PD USB-A-to-C sink) reconnects so COM7 enumerates again.
+static void wallIdleScenario(bool quiet)
+{
+  auto enumerate = [](FakeHal &h, G &g, uint16_t addr, uint8_t role) {
+    h.devEvent(DEVT_RESET);
+    h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+    h.devEvent(DEVT_CONNECT_DONE);
+    g.poll();
+    g.pump();
+    g.tick(role);
+    controlNoData(h, g, setupBytes(0x00, 5, addr, 0, 0));
+    controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  };
+
+  {
+    FakeHal h;
+    h.quiet = quiet;
+    G g{};
+    g.bind(&h, 2, kProduct, 0, false);
+    g.setWallIdleEnabled(true);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init() && g.run(10));
+
+    // 1. Early boot (UCSI not ready / unknown): default device mode stays armed.
+    g.tick(G::kRoleUnknown);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn);
+
+    // 2. PC DFP enumerates cleanly.
+    enumerate(h, g, 5, G::kRoleDataHost);
+    CHECK(g.configured() && !g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP));
+
+    // 3. Repeated 2 s UCSI stale (fresh=0 -> kRoleUnknown) blips never drop RUN_STOP or COM7.
+    for (int i = 0; i < 5; ++i) {
+      h.now += 2000000;
+      g.tick(G::kRoleUnknown);
+      CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && g.configured());
+      h.now += 300;
+      g.tick(G::kRoleDataHost);
+      CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && g.configured());
+    }
+
+    // 4. Transient <500 ms kRoleEmpty glitch never drops RUN_STOP or COM7.
+    h.now += 10000;
+    g.tick(G::kRoleEmpty);
+    h.now += 400000;
+    g.tick(G::kRoleEmpty);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && g.configured());
+    g.tick(G::kRoleDataHost);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && g.configured());
+
+    // 5. Even a misclassified kRoleWallCharger while PC host is active does not drop RUN_STOP.
+    g.tick(G::kRoleWallCharger);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && g.configured());
+
+    // 6. Real unplug (kRoleEmpty >= 500 ms): enters wall-idle, clears RUN_STOP and override, masks DEVTEN.
+    h.detaches = 1;
+    h.portEmpty = true;
+    h.now += 10000;
+    g.tick(G::kRoleEmpty);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP));
+    h.now += 500000;
+    g.tick(G::kRoleEmpty);
+    CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn && h.regs[DEVTEN] == 0);
+    CHECK(!g.configured() && g.wallIdleEntries() == 1 && g.wallIdleExits() == 0);
+
+    // 7. Xiaomi 45W C2C attaches and bounces Type-C 3.0A -> PD -> stale: stays in wall-idle.
+    h.portEmpty = false;
+    g.tick(G::kRoleTypec3Charger);
+    g.tick(G::kRoleWallCharger);
+    h.now += 1369000;
+    g.tick(G::kRoleUnknown);
+    g.tick(G::kRoleTypec3Charger);
+    g.tick(G::kRoleWallCharger);
+    CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn && g.wallIdleExits() == 0);
+
+    // 8. Re-plug PC (DFP): exits wall-idle, sets override, re-inits device, raises RUN_STOP=1, re-enumerates COM7.
+    g.tick(G::kRoleDataHost);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && h.regs[DEVTEN] != 0);
+    CHECK(g.wallIdleEntries() == 1 && g.wallIdleExits() == 1);
+    enumerate(h, g, 9, G::kRoleDataHost);
+    CHECK(g.configured() && g.stats.address == 9 && g.stats.cmdErrors == 0 && g.stats.cmdTimeouts == 0);
+  }
+
+  {
+    // 9. Fresh boot straight onto a PD wall charger enters wall-idle immediately;
+    //    USB-A-to-C PC (non-PD sink) exits wall-idle cleanly and re-enumerates.
+    FakeHal h;
+    h.quiet = quiet;
+    G g{};
+    g.bind(&h, 2, kProduct, 0, false);
+    g.setWallIdleEnabled(true);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init() && g.run(10));
+    g.tick(G::kRoleWallCharger);
+    CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn && g.wallIdleEntries() == 1);
+    g.tick(G::kRoleNonPdSink);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && g.wallIdleExits() == 1);
+    enumerate(h, g, 4, G::kRoleNonPdSink);
+    CHECK(g.configured() && g.stats.address == 4);
+  }
+
+  {
+    // 10. Rollback (sm8750-dwc3-wall-idle=0): kRoleWallCharger keeps RUN_STOP=1.
+    FakeHal h;
+    h.quiet = quiet;
+    G g{};
+    g.bind(&h, 2, kProduct, 0, false);
+    g.setWallIdleEnabled(false);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init() && g.run(10));
+    g.tick(G::kRoleWallCharger);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && g.wallIdleEntries() == 0);
+  }
+  std::printf("wall-idle: PC DFP/stale/glitch immunity, PD wall-charger release, C2C bounce hold, PC reconnect, rollback\n");
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
@@ -1501,6 +1620,7 @@ int main(int argc, char **argv)
   recoveryAcrossDetach(argc < 2);
   wedgeScenarios(argc < 2);
   acmRxScenarios(argc < 2);
+  wallIdleScenario(argc < 2);
   goldenDescriptors();
   scenario(2, false, argc < 2);
   scenario(3, false, argc < 2);
