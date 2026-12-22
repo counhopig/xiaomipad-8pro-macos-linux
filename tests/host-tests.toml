@@ -1622,6 +1622,21 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 '''
 
 [[test]]
+name = "metal-frame-pacing"
+paths = [
+  "userland/metal/NativeMetal/FramePacing.h",
+  "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm",
+  "tools/build-support/graphics.py",
+  "tests/metal/frame_pacing.py",
+  "tests/metal/test_frame_pacing.cpp",
+]
+run = '''
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/frame_pacing.py
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal/NativeMetal tests/metal/test_frame_pacing.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-submit-batch-bookkeeping"
 paths = [
   "userland/metal/patches/metal-submit-batch-bookkeeping.patch",
@@ -2391,11 +2406,11 @@ c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 
 [[test]]
 name = "metal-submit-frontend"
-paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
+paths = ["userland/metal/NativeMetal/FramePacing.h", "userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal/submit_frontend.py", "tests/metal/test_submit_frontend.cpp"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/submit_frontend.py "$OUT"
 c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT" tests/metal/test_submit_frontend.cpp -o "$OUT/t"
+  -Iuserland/metal/NativeMetal -I"$OUT" tests/metal/test_submit_frontend.cpp -o "$OUT/t"
 unset SHENG_DIAG TEST_RENDER_SERVER TEST_DUMP_ARMED NATIVE_METAL_DUMP_CB
 "$OUT/t"
 SHENG_DIAG=1 NATIVE_METAL_DUMP_CB=5:2 "$OUT/t"

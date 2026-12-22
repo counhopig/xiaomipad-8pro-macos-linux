@@ -54,11 +54,11 @@ def main():
     plugin = GFX / 'NativeAdrenoMetal'
     objects = [METAL / n for n in ('plugin.o', 'frontend.o', 'reporter.o')]
     objects += [METAL / 'bridge/libnative_metal_bridge.a']
-    flags = ['-F' + str(frameworks_dir), '-bundle', '-dead_strip', '-S']
+    flags = ['-F' + str(frameworks_dir), '-F' + str(SDK / 'System/Library/PrivateFrameworks'), '-bundle', '-dead_strip', '-S']
     frameworks = ['Foundation', 'Metal', 'IOSurface', 'IOKit', 'CoreFoundation', 'IOGPU']
     # Libraries follow the static archive, as in the native bundle recipe.
     link(plugin, [*objects, *(v for f in frameworks for v in ('-framework', f)),
-                  '-lobjc', '-lc++', '-lSystem', '-liconv'], flags)
+                  '-weak_framework', 'FramePacing', '-lobjc', '-lc++', '-lSystem', '-liconv'], flags)
     run(sys.executable, USERLAND / 'metal/prepare-bundle.py', template.parent, plugin,
         BASE / 'turnip/libvulkan_freedreno.dylib', GFX / 'NativeAdrenoMetal.bundle',
         '--signer', SIGNER)
