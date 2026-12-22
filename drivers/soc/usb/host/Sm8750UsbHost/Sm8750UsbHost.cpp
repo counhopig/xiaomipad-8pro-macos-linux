@@ -132,7 +132,7 @@ void readArgs()
   if (gArgs.back > 3600) gArgs.back = 3600;
   gArgs.csr = bootArg("sm8750-usbhost-csr", 2);
   if (gArgs.csr > 2) gArgs.csr = 2;
-  gArgs.utmi = bootArg("sm8750-usbhost-utmi", 1) != 0;
+  gArgs.utmi = bootArg("sm8750-usbhost-utmi", 0) != 0;
   gArgs.qmpOrient = bootArg("sm8750-usbhost-qmp-orient", 1) != 0;
   gArgs.reset = bootArg("sm8750-usbhost-reset", 0) != 0;
   gArgs.smmu = bootArg("sm8750-usbhost-smmu", gArgs.level == 6 ? 2 : 1);

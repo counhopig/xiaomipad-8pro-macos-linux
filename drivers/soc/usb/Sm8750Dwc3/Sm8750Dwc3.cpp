@@ -166,7 +166,7 @@ void readArgs()
   gArgs.net = bootArg("sm8750-usb-net", 0);
   gArgs.netTxFlow = bootArg("sm8750-usb-net-txflow", 0);
   gArgs.netFifo = bootArg("sm8750-usb-net-fifo", 1);
-  gArgs.irq = bootArg("sm8750-usb-irq", 0);
+  gArgs.irq = bootArg("sm8750-usb-irq", 1);
   gArgs.idle = bootArg("sm8750-usb-idle", 1);
   gArgs.handoff = bootArg("sm8750-usb-handoff", 0);
   if (!gArgs.idle) gArgs.irq = 0;   // the old loop is the old loop

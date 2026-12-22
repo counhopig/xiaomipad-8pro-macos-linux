@@ -5,6 +5,15 @@
 
 > This repository uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 1.1.0
+
+2026-12-22
+
+- **Dual-role zero-polling SPI 133 interrupt mux, USB 3.2 QMP PIPE orientation switching, `PMRegisterDevice` hierarchy, and publish-driven touch binding** (`911473b0`, `fb01340b`, `9354697e`, `85d48ed6`, `b594c05e`, `a0c748b9`, `6ed0491f`):
+  - **Shared GICv3 SPI 133 interrupt mux (default `sm8750-usb-irq=1`)** (`b594c05e`): adds `Sm8750UsbSpiMux` (`drivers/common/include/Sm8750UsbSpiMux.h`, `drivers/common/platform/UsbSpiMux.cpp`) inside `ARMPlatformStandIn` to attach INTID 165 (SPI 133) once and atomically hand ownership between `Sm8750Dwc3` (Device mode) and `Sm8750UsbHostNub` (Host mode) with lock-free `SEQ_CST` Dekker ordering (verified by 10-scenario ASan+UBSan test `platform-usb-spi-mux`); verified live across s2idle sleep/wake and two Device ↔ Host round-trips with zero missed IRQs and zero storms (`1,400/1,400` hardware SPI 133 IRQs with 0 strays / 0 polls during the Host mouse session; `4,122` handled / 0 missed after Device reclaim).
+  - **USB 3.2 5 Gbps QMP PIPE + live UEFI calibration snapshot-and-restore (default `sm8750-usbhost-utmi=0`, fallback `--boot-arg sm8750-usbhost-utmi=1`)** (`a0c748b9`, `6ed0491f`): adds clock-gated `glueRmw()`, `selectQmpPipe()`, `QmpUsb3Snapshot` (capturing 166 live UEFI-calibrated SM8750 QMP v8 registers at boot with zero hardcoded tuning tables), `qmpSwitchOrientation()` (DP-active guard, UTMI-as-PIPE parking, snapshot restore, optional GCC BCR retry), glitch-free UTMI fallback on `DCTL.CSFTRST` timeout, and `backToDevice()` UTMI restoration (verified by 9 new scenarios in `xhcihost_host`); verified live on hardware (`155/166` non-zero UEFI calibration registers captured at boot, 1.4 ms `reverse (0x03) -> normal (0x02)` orientation flip with `bcr 0`, 0.6 s enumeration of Logitech mouse `046d:c52b`), and extends `liveUp()` `readyEnd` from 1 s to 5 s so peripherals plugged right after s2idle wake wait for `IOPMrootDomain` power-on cleanly.
+  - **XNU `PMRegisterDevice` hierarchy, USB Host nub power policy, and publish-driven touch `displayUUID`** (`fb01340b`, `9354697e`, `911473b0`, `85d48ed6`): walks the provider chain in `IOPlatformExpert::PMRegisterDevice` to build real parent-child PM hierarchy (preventing `AppleUSB20XHCIPort` from suspending Port 1 to U3 right after `setAddress`); publishes Apple USB nub power budgets (`1250 mA` OTG boost on `piano`, `900+350/1250 mA` for SuperSpeed) and U1/U2 LPM properties via `NubPowerPolicy`; binds `PianoTouch`'s `displayUUID` from `NativeGopDisplay` publish notifications with zero polling; and adds the Xiaomi Pad 8 Pro macOS community QQ group (`1138820925`) to both READMEs.
+
 ## 1.0.0
 
 2026-12-22

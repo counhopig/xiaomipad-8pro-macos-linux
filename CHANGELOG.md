@@ -5,6 +5,15 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 1.1.0
+
+2026-12-22
+
+- **USB-C 双角色零轮询 SPI 133 中断复用、USB 3.2 QMP PIPE 正反盲插、`PMRegisterDevice` 电源层级与触摸事件驱动绑定**（`911473b0`、`fb01340b`、`9354697e`、`85d48ed6`、`b594c05e`、`a0c748b9`、`6ed0491f`）：
+  - **共享 GICv3 SPI 133 中断多路复用（默认启用 `sm8750-usb-irq=1`）**（`b594c05e`）：在 `ARMPlatformStandIn` 中新增 `Sm8750UsbSpiMux`（`drivers/common/include/Sm8750UsbSpiMux.h`、`drivers/common/platform/UsbSpiMux.cpp`），一次性挂载 INTID 165（SPI 133）并以无锁 `SEQ_CST` Dekker 同步在 `Sm8750Dwc3`（Device 模式）与 `Sm8750UsbHostNub`（Host 模式）之间原子移交所有权（含 10 场景 ASan+UBSan 单测 `platform-usb-spi-mux`）；实机验证休眠/唤醒与两次 Device ↔ Host 往返零丢中断、零风暴（Host 外接鼠标 `1,400/1,400` 硬件中断、0 strays、0 polls；Device 回收后累计 `4,122` 次硬件中断、0 missed）。
+  - **USB 3.2 5 Gbps QMP PIPE + 实时 UEFI 校准快照与正反盲插（默认启用 `sm8750-usbhost-utmi=0`，可 `--boot-arg sm8750-usbhost-utmi=1` 回退）**（`a0c748b9`、`6ed0491f`）：在 `XhciHost.h` / `Sm8750UsbHost.cpp` 新增时钟门控 `glueRmw()`、`selectQmpPipe()`、`QmpUsb3Snapshot`（开机零硬编码表捕获 166 个 SM8750 QMP v8 校准寄存器）、`qmpSwitchOrientation()`（DP 占用保护、UTMI 停泊、快照恢复、BCR 重试）及 `DCTL.CSFTRST` 超时自动无毛刺回退 UTMI、`backToDevice()` 恢复 UTMI（新增 9 场景主机测试）；实机捕获 `155/166` 有效 UEFI 校准寄存器，1.4 ms 完成 `reverse (0x03) -> normal (0x02)` 实时翻转（`bcr 0`），0.6 s 枚举外接鼠标（`046d:c52b`），并将唤醒期 `AppleUSBXHCI` 上电等待 `readyEnd` 由 1 s 放宽至 5 s 以避免唤醒瞬间插外设误判超时。
+  - **XNU `PMRegisterDevice` 电源层级、USB Host 功率预算与触摸 publish-UUID**（`fb01340b`、`9354697e`、`911473b0`、`85d48ed6`）：为 XNU 补齐 `IOPlatformExpert::PMRegisterDevice` 沿 provider 链挂接真实父子电源层级（消除 `AppleUSB20XHCIPort` 误挂 `IOPMrootDomain` 导致 `setAddress` 后立即挂起 U3 的问题）；在 `Sm8750UsbHostNub` 发布 `NubPowerPolicy` 功率预算（`piano` OTG 升压 `1250 mA`、USB 3.x `900+350/1250 mA`）与 U1/U2 LPM 属性；`PianoTouch` 改由 `NativeGopDisplay` publish 通知零轮询绑定 `displayUUID`；同步在 README 加入小米平板 8 Pro macOS 交流群（QQ 群 `1138820925`）。
+
 ## 1.0.0
 
 2026-12-22
