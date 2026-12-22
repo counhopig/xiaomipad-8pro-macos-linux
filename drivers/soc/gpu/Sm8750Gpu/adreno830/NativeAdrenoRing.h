@@ -105,9 +105,14 @@ struct NativeAdrenoRingWptrStats {
     uint32_t slow;       /* writes that needed more than NativeAdrenoRingWptrSlowAfter retries (recorded, ARCHITECTURE 4.13.2) */
     uint32_t failures;   /* writes still dropped after the last retry: the ring is poisoned, the device goes to recovery */
 };
+/* sm8750-gpu-switch-l2 (default 1, conservative): 1 keeps CACHE_FLUSH7 + CACHE_INVALIDATE7 + CP_WAIT_FOR_IDLE on non-cold
+ * framed prologues; 0 omits them (Phase B A/B switch under coh 2 with shared CB0 TTBR0). Cold resets always emit the full sequence. */
+extern "C" volatile uint32_t native_adreno_ring_switch_l2;
 enum : uint32_t {
-    NativeAdrenoRingPrologueWords = 11,      /* framed prologue without the context entry */
-    NativeAdrenoRingResetWords = 28,         /* a6xx_set_pagetable()'s A8XX context entry (two SRAM init writes) */
+    NativeAdrenoRingPrologueWords = 11,      /* framed prologue with L2 flush/inv/WFI */
+    NativeAdrenoRingLightPrologueWords = 6,  /* framed prologue without L2 flush/inv/WFI (switch_l2=0, non-cold) */
+    NativeAdrenoRingResetWords = 28,         /* cold reset: a6xx_set_pagetable()'s A8XX entry (two SRAM init writes) */
+    NativeAdrenoRingSwitchWords = 6,         /* light context switch (shared CB0 TTBR0): SYNC_THREADS|BOTH + RESET_CONTEXT_STATE(0xf) + SYNC_THREADS|BR */
     NativeAdrenoRingFenceWords = 7,          /* kernel submissions: CP_SCRATCH_GLOBAL[2] + CACHE_CLEAN|IRQ timestamp */
     NativeAdrenoRingFramedFenceWords = 31,   /* user submissions: scratch, BV timestamp, BR wait, ring timestamp */
     NativeAdrenoRingGapWords = 8,            /* never filled: a full ring is never mistaken for an empty one */
@@ -128,22 +133,22 @@ class NativeAdrenoRing final {
     uint64_t ring_iova_=0,fence_iova_=0;
     uint32_t next_=0,rptr_shadow_=0,completed_=0,submissions_=0,replays_=0;
     uint64_t issued_=0;   /* low word is the ABI fence, high word counts wraps */
-    bool attached_=false,poisoned_=false,reset_pending_=false;
+    bool attached_=false,poisoned_=false,cold_reset_=false,switch_pending_=false;
     uint32_t context_=0;
     IOReturn poison();
     void enter() const;
     void leave() const;
     IOReturn writeWptr(uint32_t value);
     uint32_t readShadow();
-    /* wait: the fence a context entry waits for (the newest issued one; a replay's: the fence replayed before it). */
-    IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t *end);
+    /* wait: the fence a cold context entry waits for (the newest issued one; a replay's: the fence replayed before it). */
+    IOReturn emitPrologue(uint32_t at,bool cold_reset,bool context_switch,bool switch_l2,uint32_t wait,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn publish(uint32_t from,uint32_t to);
-    uint32_t extraWords(bool framed,bool reset) const;
+    uint32_t extraWords(bool framed,bool cold_reset,bool context_switch,bool switch_l2=true) const;
     /* replay (nonzero, framed only): the submission takes that issued fence again, behind fence after; the numbering does not move. */
     IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,uint32_t source,uint32_t replay=0,
-        uint32_t after=0);
+        uint32_t after=0,uint32_t context=0);
     NativeAdrenoRingFence poll(uint32_t fence,const NativeAdrenoRingClock *,uint32_t timeout_us,uint32_t *observed,bool retire);
     void noteCompleted(uint32_t value);
 public:
@@ -169,17 +174,21 @@ public:
      * kIOReturnBusy: the ring is full now (retry after a completion, see waitForSpace); kIOReturnNoResources: the stream can
      * never fit this ring. */
     IOReturn submit(const uint32_t *words,size_t word_count,uint32_t *fence);
-    /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
-     * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. source
-     * (NativeAdrenoRingSourceRender or External) changes no word: it only goes to the stamp, for the queue meter's attribution. */
-    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal);
+    /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait). On a cold reset
+     * (attach, recover, requestContextReset) it emits the full A8XX context entry; on a normal client change (shared CB0 TTBR0) it
+     * emits the lightweight context switch. Passing nonzero context updates context tracking only after the submission commits. */
+    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,uint32_t source=NativeAdrenoRingSourceExternal,
+        uint32_t context=0);
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
      * receives the new write index, which the CP has consumed everything at when CP_RB_RPTR equals it (A830Cp::waitIdle). */
     IOReturn submitRaw(const uint32_t *words,size_t word_count,uint32_t *wptr);
-    /* The next framed submission starts with the context entry (a new user client, as Linux does per context). */
-    void requestContextReset() {reset_pending_=true;}
-    /* The client whose submission comes next; a change of client is a context switch (a6xx_set_pagetable()). */
-    void useContext(uint32_t context) {if(context!=context_) {context_=context;reset_pending_=true;}}
+    /* The next framed submission starts with the full cold context entry (attach/recovery/explicit reset). */
+    void requestContextReset() {cold_reset_=true;switch_pending_=false;}
+    /* The client whose submission comes next; a change of client schedules a lightweight context switch (unless a cold reset is
+     * already pending). Prefer passing context to submitFramed()/replayFramed() so refused submissions do not mutate state. */
+    void useContext(uint32_t context) {if(context!=context_) {context_=context;if(!cold_reset_)switch_pending_=true;}}
+    static void setSwitchL2(bool enabled) {__atomic_store_n(&native_adreno_ring_switch_l2,enabled?1u:0u,__ATOMIC_RELEASE);}
+    static bool switchL2() {return __atomic_load_n(&native_adreno_ring_switch_l2,__ATOMIC_ACQUIRE)!=0;}
     /* Completion of an issued fence: the waiter's sleep when installed, else polling the memptrs fence with the clock (each
      * round calls clock->idle). Never writes registers and never advances the ring. Timeout is not poison. Retires: the
      * completed fence advances. */
@@ -209,9 +218,10 @@ public:
      * words are the job's packets as submitFramed() got them. Busy when they do not fit now; BadArgument for a fence outside (after,
      * lastSubmitted()]. The numbering does not move (lastSubmitted() stays). */
     IOReturn replayFramed(const uint32_t *words,size_t word_count,uint32_t fence,uint32_t after,
-        uint32_t source=NativeAdrenoRingSourceExternal);
-    /* The ring words one framed submission of word_count words takes (reset: with the context entry), without the gap. */
-    static uint32_t framedWords(size_t word_count,bool reset);
+        uint32_t source=NativeAdrenoRingSourceExternal,uint32_t context=0);
+    /* The ring words one framed submission of word_count words takes (cold_reset: full 28-word cold entry; otherwise steady-state), without the gap. */
+    static uint32_t framedWords(size_t word_count,bool cold_reset);
+    static uint32_t framedWords(size_t word_count,bool cold_reset,bool context_switch,bool switch_l2=true);
     uint32_t replays() const {return replays_;}
     size_t memptrsBytes() const {return fence_bytes_;}
     /* The CP_INDIRECT_BUFFER packet that ends just before ring index rptr (what a thread whose read pointer is rptr executes):

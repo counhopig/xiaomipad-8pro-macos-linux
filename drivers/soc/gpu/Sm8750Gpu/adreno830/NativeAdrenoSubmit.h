@@ -72,11 +72,7 @@ static constexpr IOReturn NativeAdrenoSubmitRetry=IOReturn(0xe00002dbu);
 #if defined(kIOReturnNoSpace)
 static_assert(NativeAdrenoSubmitRetry==kIOReturnNoSpace,"NativeAdrenoSubmitRetry is kIOReturnNoSpace's value");
 #endif
-struct NativeAdrenoSubmitBuffer {
-    uint64_t handle;
-    uint64_t iova;
-    size_t bytes;      /* Complete indirect-buffer range in bytes. */
-};
+using NativeAdrenoSubmitBuffer=NativeAdrenoVmSubmitEntry;
 struct NativeAdrenoSubmitStats {
     uint32_t submissions,completed,timeouts,poisoned_jobs;
     uint32_t busy,retries,abandoned,sweeps;   /* Busy answers, NativeAdrenoSubmitRetry answers, jobs dropped by recover(), on-demand retires */
@@ -194,8 +190,8 @@ public:
      *     whose completion frees room: sleep on it without any lock, then submit again (at most NativeAdrenoSubmitRetryLimitUs);
      *   kIOReturnNoResources: the submission cannot fit even into the empty ring (never for <= 128 IBs and a ring >= 8 KiB);
      *   kIOReturnBadArgument / NotReady / IOError (poisoned) as before. Nothing is referenced or written unless it succeeds.
-     * context (nonzero) is the submitting client's GPU context: NativeAdrenoRing::useContext runs under the Ring lock right before
-     * the words, so a client switch carries the ring's context entry exactly in front of that client's submission. source
+     * context (nonzero) is the submitting client's GPU context: passed straight into NativeAdrenoRing::submitFramed under the Ring
+     * lock so a client switch carries the context entry only when the submission actually commits. source
      * (NativeAdrenoRingSourceRender for the render server's connections, else External) goes with the words to the ring's stamp:
      * the queue meter's attribution (ARCHITECTURE 4.13.5); it changes nothing else. UniXNU-piano: refusal (optional) receives why
      * a refused submission was refused (NativeAdrenoSubmitRefusal; untouched on success). */

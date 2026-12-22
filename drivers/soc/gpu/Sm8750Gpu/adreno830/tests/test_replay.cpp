@@ -256,15 +256,20 @@ static uint32_t submitJob(uint32_t range,uint32_t n=1,IOReturn want=kIOReturnSuc
 }
 static uint32_t wptr() {return cp.regs[Wptr];}
 static void later() {gEnv.now+=31ull*1000000000;}   /* outside the "3rd within 60 s" window of the previous recovery */
-/* The framed submission at ring index at: n IBs (the hold first when held), its fence in the scratch write and the BR timestamp, the
- * context entry (reset) waiting for waitFor; returns the index after it. */
-static uint32_t checkFramed(uint32_t at,bool reset,uint32_t n,uint32_t seq,uint32_t waitFor,bool held=false)
+/* The framed submission at ring index at: n IBs (the hold first when held), its fence in the scratch write and the BR timestamp;
+ * cold_reset carries the full 28-word entry waiting for waitFor, context_switch carries the 6-word light switch; returns the index after it. */
+static uint32_t checkFramed(uint32_t at,bool cold_reset,uint32_t n,uint32_t seq,uint32_t waitFor,bool held=false,bool context_switch=false)
 {
-    if(reset) {
+    if(cold_reset) {
         CHECK((ringmem[at+2]>>16&0x7fu)==0x14 && (ringmem[at+2]&0x3fffu)==4);   /* CP_WAIT_TIMESTAMP on the memptrs fence */
         CHECK(ringmem[at+3]==0 && ringmem[at+4]==uint32_t(MemptrsIova+4) && ringmem[at+6]==waitFor);
+    } else if(context_switch) {
+        CHECK((ringmem[at+2]>>16&0x7fu)==0x17 && ringmem[at+3]==0x80000003u);   /* SYNC_THREADS | BOTH */
+        CHECK((ringmem[at+4]>>16&0x7fu)==0x1f && ringmem[at+5]==0xf);           /* CP_RESET_CONTEXT_STATE(0xf) */
+        CHECK((ringmem[at+6]>>16&0x7fu)==0x17 && ringmem[at+7]==0x80000001u);   /* SYNC_THREADS | BR */
     }
-    uint32_t user=at+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0);
+    const uint32_t entry=cold_reset?uint32_t(NativeAdrenoRingResetWords):(context_switch?uint32_t(NativeAdrenoRingSwitchWords):0u);
+    uint32_t user=at+NativeAdrenoRingPrologueWords+entry;
     if(held) {
         CHECK((ringmem[user]>>16&0x7fu)==0x14 && (ringmem[user]&0x3fffu)==4);   /* the hold: CP_WAIT_TIMESTAMP ... */
         CHECK(ringmem[user+1]==0 && ringmem[user+2]==uint32_t(uint64_t(MemptrsIova)+NativeAdrenoSubmitHoldOffset) && ringmem[user+3]==0 &&
@@ -289,7 +294,7 @@ static void testReplay()
     const uint32_t hogAt=wptr();
     const uint32_t f2=submitJob(HOG,2);                               /* 2: the CP stops in it */
     CHECK(W->submit.holdArmed()==0 && W->submit.heldFence()==f2 && W->submit.stats().holds==1);
-    checkFramed(hogAt,true,2,f2,f1,true);
+    checkFramed(hogAt,false,2,f2,f1,true,true);
     const uint32_t f3=submitJob(WS,3),f4=submitJob(BENCH),f5=submitJob(WS);   /* 3, 4, 5 behind it */
     CHECK(f1==1 && f2==2 && f3==3 && f4==4 && f5==5 && W->object.deviceReferences()==6);
     complete(f1,0);
@@ -315,8 +320,8 @@ static void testReplay()
      * change of client, waiting for the fence before it (the restart, then the jobs replayed). */
     CHECK(W->ring.lastSubmitted()==f5 && W->ring.replays()==3);
     uint32_t at=checkFramed(0,true,3,f3,f2);
-    at=checkFramed(at,true,1,f4,f3);
-    at=checkFramed(at,true,1,f5,f4);
+    at=checkFramed(at,false,1,f4,f3,false,true);
+    at=checkFramed(at,false,1,f5,f4,false,true);
     CHECK(wptr()==at);
     /* Fences: the culprit's passed at the restart (its waiter wakes to its fault, its references went); the others wait for the CP. */
     CHECK(W->submit.completed(f2) && !W->submit.completed(f3) && W->object.deviceReferences()==4);
@@ -378,7 +383,7 @@ static void testDriverCauseAndIdle()
           !p.fault_ranges && p.replay_jobs==2 && p.first_replay==f2 && p.last_replay==f3 && gOps.fence==f1);
     CHECK(gShell.faults(WS)==0 && gShell.faults(BENCH)==0 && gShell.faults(HOG)==0);
     uint32_t at=checkFramed(0,true,1,f2,f1);
-    checkFramed(at,true,1,f3,f2);
+    checkFramed(at,false,1,f3,f2,false,true);
     complete(f3,0);
     CHECK(W->submit.waitAll(&ringclock,1000)==kIOReturnSuccess);
     later();
@@ -497,13 +502,13 @@ static void testFallbacks()
     CHECK(gShell.plan.fallback==NativeAdrenoSubmitFallbackPoisoned &&
           gShell.plan.fault_ranges==(NativeAdrenoRangeBit(WS)|NativeAdrenoRangeBit(BENCH)) && !W->submit.poisoned() &&
           W->submit.outstanding()==0 && W->object.deviceReferences()==1);
-    /* No room: WindowServer's thirteen frames of 128 IBs, the bench's and one of 30 IBs fill the ring (8002 of 8192 words); with the
-     * margin they would not fit again. */
+    /* No room: WindowServer's thirteen frames of 128 IBs, the bench's and one of 30 IBs fill the ring (7958 of 8192 words: cold first,
+     * light switch with SYNC_THREADS|BR on bench + range 9); with the margin they would not fit again. */
     boot();
     for(uint32_t i=0;i<1+NativeAdrenoSubmitSharedJobs;++i)submitJob(WS,NativeAdrenoSubmitMaxBuffers);
     submitJob(BENCH,NativeAdrenoSubmitMaxBuffers);
     const uint32_t last=submitJob(9,30);
-    CHECK(last==15 && wptr()==8002);
+    CHECK(last==15 && wptr()==7958);
     CHECK(gRecovery.recover(A830FaultGmu,1)==kIOReturnSuccess);
     CHECK(gShell.plan.fallback==NativeAdrenoSubmitFallbackRoom && gShell.plan.restart==last && gShell.faults(WS)==1 &&
           gShell.faults(BENCH)==1 && W->submit.outstanding()==0);
@@ -631,6 +636,27 @@ static void testDailyLine()
     CHECK(gShell.faults(WS)>=1 && W->ring.replays()==0);   /* WindowServer faulted with the rest (the old fail-all) */
 }
 
+/* A cancelled job replayed after releaseLocked() must keep its original context when handed to replayFramed(). */
+static void testCancelledReplayPreservesContext()
+{
+    boot();
+    const uint32_t f1=submitJob(WS);
+    const uint32_t f2=submitJob(HOG);
+    const uint32_t f3=submitJob(BENCH);
+    CHECK(W->submit.cancelContext(contextOf(BENCH)));
+    complete(f1,0);
+    CHECK(gRecovery.recover(A830FaultWatchdog,1)==kIOReturnSuccess);
+    CHECK(gShell.plan.culprit_fence==f2 && gShell.plan.replay_jobs==0 && W->submit.stats().abandoned==1);
+    const uint32_t afterCancel=wptr();
+    CHECK(afterCancel==NativeAdrenoRingPrologueWords+NativeAdrenoRingResetWords+2+NativeAdrenoRingFramedFenceWords);
+    complete(f3,afterCancel);
+    /* BENCH submitting next must stay steady-state (no spurious context switch), proving releaseLocked() did not zero job.context. */
+    const uint32_t f4=submitJob(BENCH);
+    CHECK(f4==f3+1 && wptr()==checkFramed(afterCancel,false,1,f4,0,false,false));
+    complete(f4,wptr());
+    CHECK(W->submit.waitAll(&ringclock,1000)==kIOReturnSuccess && W->object.deviceReferences()==1);
+}
+
 int main()
 {
     adreno830_profile_value=A830ProfileDesign;
@@ -644,6 +670,7 @@ int main()
     testAbSwitch();
     testRingReplay();
     testDailyLine();
+    testCancelledReplayPreservesContext();
     delete W;W=nullptr;
     std::printf("PASS: A830 recovery replay end to end: culprit alone faulted (WindowServer kept), innocent jobs replayed with their own "
                 "fences and context entries, S6 at the restart fence, the hold packet, culprit on the final fence, driver causes "

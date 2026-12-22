@@ -109,10 +109,11 @@ static int exposed(Path &p,bool write_combined=true)
         return kIOReturnBadArgument;
     return p.submit.attach(&p.vm,&p.ring);
 }
-/* The ring index right after a submission of n IB packets, from the ring index before it (and whether it carried the context entry). */
-static uint32_t after(uint32_t at,uint32_t n,bool reset)
+/* The ring index right after a submission of n IB packets, from the ring index before it (cold_reset vs light context_switch). */
+static uint32_t after(uint32_t at,uint32_t n,bool cold_reset,bool context_switch=false)
 {
-    return at+NativeAdrenoRingPrologueWords+(reset?NativeAdrenoRingResetWords:0)+4*n+NativeAdrenoRingFramedFenceWords;
+    const uint32_t entry=cold_reset?uint32_t(NativeAdrenoRingResetWords):(context_switch?uint32_t(NativeAdrenoRingSwitchWords):0u);
+    return at+NativeAdrenoRingPrologueWords+entry+4*n+NativeAdrenoRingFramedFenceWords;
 }
 /* The CP finished everything up to fence (and consumed the ring up to rptr). */
 static void complete(uint32_t fence,uint32_t rptr)
@@ -151,12 +152,12 @@ int main()
         CHECK(p.object.deviceReferences()==1 && p.submit.stats().references_retired==1 && p.vm.idle(p.handle));
         CHECK(p.submit.wait(1,&ringclock,1000)==kIOReturnSuccess); /* retired job: the CP passed it */
         CHECK(p.submit.wait(2,&ringclock,1000)==kIOReturnBadArgument); /* never submitted */
-        /* The same client again: no context entry; another client: the entry again. */
+        /* The same client again: no context entry; another client: lightweight context switch (shared CB0 TTBR0). */
         const uint32_t second=cp.regs[0x0807];
-        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && fence==2 && cp.regs[0x0807]==after(second,1,false));
+        CHECK(p.submit.submit(&buffer,1,0,&fence,nullptr,5)==kIOReturnSuccess && fence==2 && cp.regs[0x0807]==after(second,1,false,false));
         complete(2,cp.regs[0x0807]);
         const uint32_t third=cp.regs[0x0807];
-        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnSuccess && fence==3 && cp.regs[0x0807]==after(third,1,true));
+        CHECK(p.submit.submit(&buffer,1,8,&fence,nullptr,6)==kIOReturnSuccess && fence==3 && cp.regs[0x0807]==after(third,1,false,true));
         complete(3,cp.regs[0x0807]);
         CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0 && p.object.deviceReferences()==1);
         CHECK(p.submit.detach()==kIOReturnSuccess);
@@ -252,13 +253,18 @@ int main()
         CHECK(cp.regs[0x0807]==wptr && p.object.deviceReferences()==references && p.submit.stats().retries==1);
         /* Range 0 (work in flight) is told Busy for the same reason (here: no slot first). */
         CHECK(p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,0,&fence,&retry)==kIOReturnBusy);
-        /* The retry loop: the first sleep sees the CP finish fence 1 and consume its words; the submission then gets in. */
+        /* Range 0 with an INVALID IB while its slots are full must STILL return BadArgument, not Busy. */
+        NativeAdrenoSubmitBuffer bad{p.handle+99,0x800000,256};
+        CHECK(p.submit.submit(&bad,1,0,&fence,&retry)==kIOReturnBadArgument && !fence);
+        /* The retry loop: the first sleep sees the CP finish fence 1 and consume its words; the submission then gets in.
+         * Client 7's refused retry above must NOT have mutated context_, so this commit still emits a context switch. */
         uint64_t fake=0;unsigned sleeps=0,calls=0;
         IOReturn status=NativeAdrenoSubmitWithRetry(
             [&](uint32_t *r) {++calls;return p.submit.submit(many,NativeAdrenoSubmitMaxBuffers,16,&fence,r,7);},
             [&](uint32_t f,uint64_t deadline) {++sleeps;CHECK(f==1 && deadline==200000);complete(1,after(0,NativeAdrenoSubmitMaxBuffers,true));fake+=100;},
             [&] {return fake;});
         CHECK(status==kIOReturnSuccess && fence==15 && calls==2 && sleeps==1);
+        CHECK(cp.regs[0x0807]==(after(wptr,NativeAdrenoSubmitMaxBuffers,false,true)&8191u));
         /* Nothing frees room: after 200 ms the caller gets Busy (Turnip then retries), never an error. */
         fake=0;sleeps=0;calls=0;
         status=NativeAdrenoSubmitWithRetry(
@@ -266,12 +272,17 @@ int main()
             [&](uint32_t f,uint64_t) {++sleeps;CHECK(f==2);fake+=50000;},
             [&] {return fake;});
         CHECK(status==kIOReturnBusy && sleeps==4 && calls==5 && !fence);
+        /* Client 8's refused retries must NOT have overwritten ring context tracking (client 7 remains steady-state). */
+        complete(15,cp.regs[0x0807]);
+        const uint32_t wptr_before_7=cp.regs[0x0807];
+        CHECK(p.submit.submit(&many[0],1,16,&fence,nullptr,7)==kIOReturnSuccess && fence==16);
+        CHECK(cp.regs[0x0807]==after(wptr_before_7,1,false,false));
         /* A loop that never sees the internal status: it passes every other answer through at once. */
         calls=0;
         status=NativeAdrenoSubmitWithRetry([&](uint32_t *) {++calls;return kIOReturnBadArgument;},[&](uint32_t,uint64_t) {CHECK(0);},
             [&] {return fake;});
         CHECK(status==kIOReturnBadArgument && calls==1);
-        complete(15,cp.regs[0x0807]);
+        complete(16,cp.regs[0x0807]);
         CHECK(p.submit.waitAll(&ringclock,1000)==kIOReturnSuccess && p.submit.outstanding()==0);
         CHECK(p.submit.detach()==kIOReturnSuccess);
         ++cases;
@@ -496,6 +507,53 @@ int main()
         NativeAdrenoSubmit idle;
         CHECK(idle.rangesInFlight(0,1,&ranges)==kIOReturnNotReady && ranges==0);
         ++historyCases;
+    }
+    /* Batch VM helpers: prepareSubmissionBatch validation/rollback, noteUseBatch, retireJobsBatch partial-failure compaction,
+     * and retireCompleted() retiring multiple jobs in one batch. */
+    {
+        Path p;CHECK(exposed(p)==kIOReturnSuccess);
+        NativeAdrenoMemory extra[2];
+        uint64_t h1=0,h2=0;
+        CHECK(extra[0].allocate(8192,40,false,8192)==kIOReturnSuccess && extra[0].makeWriteCombined()==kIOReturnSuccess);
+        CHECK(extra[1].allocate(8192,40,false,8192)==kIOReturnSuccess && extra[1].makeWriteCombined()==kIOReturnSuccess);
+        CHECK(p.vm.map(&extra[0],0,0x804000,3,0,2,&h1)==kIOReturnSuccess);
+        CHECK(p.vm.map(&extra[1],0,0x808000,3,0,2,&h2)==kIOReturnSuccess);
+        /* prepareSubmissionBatch: error ordering (index 0 invalid handle wins over index 1 bad bytes), dedup, hold + rollback. */
+        NativeAdrenoVmSubmitEntry badOrder[2]={{0,0x800000,256},{h1,0x804000,3}};
+        uint64_t outHandles[4]{};size_t outCount=0,outHeld=0;
+        NativeAdrenoVmSubmitFailure fail{};
+        CHECK(p.vm.prepareSubmissionBatch(badOrder,2,0xfffffu*4u,outHandles,4,&outCount,true,&outHeld,&fail)==kIOReturnBadArgument);
+        CHECK(fail.stage==NativeAdrenoVmSubmitStageHandle && fail.index==0 && !outHeld);
+        /* Hold failure on second unique handle rolls back first handle's reference under the same lock. */
+        extra[0].quarantine();
+        NativeAdrenoVmSubmitEntry holdFail[3]={{p.handle,0x800000,256},{p.handle,0x800000,256},{h1,0x804000,256}};
+        CHECK(p.vm.prepareSubmissionBatch(holdFail,3,0xfffffu*4u,outHandles,4,&outCount,true,&outHeld,&fail)==kIOReturnNotReady);
+        CHECK(fail.stage==NativeAdrenoVmSubmitStageHold && fail.index==1 && outCount==2 && !outHeld);
+        CHECK(p.object.deviceReferences()==1 && extra[0].deviceReferences()==1);
+        /* Successful batch prepare + noteUseBatch + retireJobsBatch partial-failure compaction. */
+        NativeAdrenoVmSubmitEntry good[3]={{p.handle,0x800000,256},{h2,0x808000,256},{p.handle,0x800000,256}};
+        CHECK(p.vm.prepareSubmissionBatch(good,3,0xfffffu*4u,outHandles,4,&outCount,true,&outHeld,&fail)==kIOReturnSuccess);
+        CHECK(outCount==2 && outHeld==2 && p.object.deviceReferences()==2 && extra[1].deviceReferences()==2);
+        CHECK(p.vm.noteUseBatch(outHandles,outCount,7)==kIOReturnSuccess);
+        CHECK(p.vm.lastUse(p.handle)==7 && p.vm.lastUse(h2)==7);
+        uint64_t mixed[3]={p.handle,h2+999,h2};
+        NativeAdrenoVmRetireJob rjob{mixed,3,3,7,0,kIOReturnNotReady};
+        CHECK(p.vm.retireJobsBatch(&rjob,1)==kIOReturnBadArgument);
+        CHECK(rjob.retired==2 && rjob.pending==1 && rjob.status==kIOReturnBadArgument && mixed[0]==h2+999);
+        CHECK(p.object.deviceReferences()==1 && extra[1].deviceReferences()==1 && !p.vm.lastUse(p.handle) && !p.vm.lastUse(h2));
+        /* Multiple completed jobs retired in one retireCompleted() call, and Busy submit preserves ring context. */
+        uint32_t fence=0;
+        NativeAdrenoSubmitBuffer b0{p.handle,0x800000,256},b2{h2,0x808000,256};
+        CHECK(p.submit.submit(&b0,1,0,&fence,nullptr,5)==kIOReturnSuccess && fence==1);
+        const uint32_t after1=cp.regs[0x0807];
+        CHECK(p.submit.submit(&b2,1,8,&fence,nullptr,6)==kIOReturnSuccess && fence==2);
+        CHECK(cp.regs[0x0807]==after(after1,1,false,true));
+        complete(2,cp.regs[0x0807]);
+        CHECK(p.submit.retireCompleted()==kIOReturnSuccess && p.submit.outstanding()==0);
+        CHECK(p.object.deviceReferences()==1 && extra[1].deviceReferences()==1);
+        /* Clean up extra mappings (extra[0] is quarantined, so skip unmap on it; only detach vm after unmapping valid ones). */
+        CHECK(p.vm.unmap(h2)==kIOReturnSuccess && extra[1].release()==kIOReturnSuccess);
+        ++cases;
     }
     std::printf("PASS: %u fence history cases (the client range of each issued fence for the page-fault attribution: in-flight "
         "intervals, empty, past the issued fence, a kernel fence unknown, kept after retirement, forgotten after 64 and by a new "

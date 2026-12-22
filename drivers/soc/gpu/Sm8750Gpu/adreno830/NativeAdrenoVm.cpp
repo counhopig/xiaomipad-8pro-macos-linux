@@ -770,22 +770,28 @@ IOReturn NativeAdrenoVm::setTableWalkCoherent(bool coherent)
     coherent_walk_=coherent;
     return kIOReturnSuccess;
 }
-IOReturn NativeAdrenoVm::cleanForSubmission()
+IOReturn NativeAdrenoVm::cleanForSubmissionLocked()
 {
-    if(!attached_)return kIOReturnNotReady;
-    VM_LOCKED;
     if(poisoned_)return kIOReturnNotReady;
     uint64_t p0b_spans=0;   /* GPU-PAGED P0b: the submission's walk of physical pages */
-    for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
-        const Mapping &m=mappings_[slot];
-        if(m.memory->publishForDevice(0,m.memory->bytes(),false,distrust_write_combined_))return fail(ArmSmmu4KIoError);
-        p0b_spans+=m.memory->spanCount();
+    if(maintained_head_!=UINT32_MAX) {
+        for(uint32_t slot=maintained_head_;slot!=UINT32_MAX;slot=mappings_[slot].next) {
+            const Mapping &m=mappings_[slot];
+            if(m.memory->publishForDevice(0,m.memory->bytes(),false,distrust_write_combined_))return fail(ArmSmmu4KIoError);
+            p0b_spans+=m.memory->spanCount();
+        }
     }
     NativeAdrenoP0bAdd(&native_adreno_p0b_submit[0],1);
     NativeAdrenoP0bAdd(&native_adreno_p0b_submit[1],maintained_count_);
     NativeAdrenoP0bAdd(&native_adreno_p0b_submit[2],p0b_spans);
     native_adreno_coherent_skips[2]=native_adreno_coherent_skips[2]+(maintained_count_?0:1);
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::cleanForSubmission()
+{
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    return cleanForSubmissionLocked();
 }
 size_t NativeAdrenoVm::maintainedCount() const
 {
@@ -1018,6 +1024,138 @@ IOReturn NativeAdrenoVm::retireJobAfterCompletion(uint64_t handle,uint32_t fence
      * before it can age out of the half-range comparison while the BO is idle. */
     if(fence && record->last_use==fence)record->last_use=0;
     return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::prepareSubmissionBatch(const NativeAdrenoVmSubmitEntry *entries,size_t count,size_t max_ib_bytes,
+    uint64_t *out_handles,size_t max_handles,size_t *out_handle_count,bool do_hold,size_t *out_held,
+    NativeAdrenoVmSubmitFailure *failure)
+{
+    if(out_handle_count)*out_handle_count=0;
+    if(out_held)*out_held=0;
+    if(failure)*failure={};
+    if(!entries || !count || !out_handles || !out_handle_count || max_handles<count)return kIOReturnBadArgument;
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    const auto failEntry=[&](uint8_t stage,IOReturn status,size_t index,uint64_t mapped_iova=0,size_t mapped_bytes=0,
+        unsigned permissions=0)->IOReturn {
+        if(failure)*failure={index,mapped_iova,mapped_bytes,permissions,stage};
+        return status;
+    };
+    Mapping *fast[32]{};
+    size_t handle_count=0;
+    for(size_t i=0;i<count;++i) {
+        const NativeAdrenoVmSubmitEntry &entry=entries[i];
+        if(!entry.handle)return failEntry(NativeAdrenoVmSubmitStageHandle,kIOReturnBadArgument,i);
+        if(!entry.bytes || (entry.bytes&3) || entry.bytes>max_ib_bytes)
+            return failEntry(NativeAdrenoVmSubmitStageBytes,kIOReturnBadArgument,i);
+        Mapping *mapping=find(entry.handle);
+        if(!mapping)return failEntry(NativeAdrenoVmSubmitStageNotMapped,kIOReturnBadArgument,i);
+        const uint64_t mapped_iova=mapping->iova;
+        const size_t mapped_bytes=mapping->memory->bytes();
+        const unsigned permissions=mapping->permissions;
+        if(mapping->mapped_spans!=mapping->spans)
+            return failEntry(NativeAdrenoVmSubmitStageNotMapped,kIOReturnNotReady,i,mapped_iova,mapped_bytes,permissions);
+        if(!(permissions&ArmSmmu4KRead) || entry.iova<mapped_iova || entry.iova-mapped_iova>mapped_bytes ||
+            entry.bytes>mapped_bytes-(entry.iova-mapped_iova))
+            return failEntry(NativeAdrenoVmSubmitStageRange,kIOReturnBadArgument,i,mapped_iova,mapped_bytes,permissions);
+        bool known=false;
+        for(size_t j=0;j<handle_count;++j)if(out_handles[j]==entry.handle) {known=true;break;}
+        if(!known) {
+            if(handle_count<32)fast[handle_count]=mapping;
+            out_handles[handle_count++]=entry.handle;
+        }
+    }
+    *out_handle_count=handle_count;
+    if(!do_hold)return kIOReturnSuccess;
+    size_t held=0;
+    for(;held<handle_count;++held) {
+        Mapping *record=held<32?fast[held]:find(out_handles[held]);
+        IOReturn status=kIOReturnBadArgument;
+        if(record) {
+            if(record->jobs==UINT32_MAX)status=kIOReturnNoResources;
+            else status=record->memory->holdForDevice();
+        }
+        if(status) {
+            for(size_t r=held;r>0;) {
+                --r;
+                Mapping *held_record=r<32?fast[r]:find(out_handles[r]);
+                if(held_record && held_record->jobs) {
+                    (void)held_record->memory->retireAfterQuiescence();
+                    --held_record->jobs;
+                }
+            }
+            return failEntry(NativeAdrenoVmSubmitStageHold,status,held);
+        }
+        ++record->jobs;
+    }
+    const IOReturn cleaned=cleanForSubmissionLocked();
+    if(cleaned) {
+        if(!poisoned_) {
+            for(size_t r=held;r>0;) {
+                --r;
+                Mapping *held_record=r<32?fast[r]:find(out_handles[r]);
+                if(held_record && held_record->jobs) {
+                    (void)held_record->memory->retireAfterQuiescence();
+                    --held_record->jobs;
+                }
+            }
+        } else if(out_held) {
+            *out_held=held;
+        }
+        return failEntry(NativeAdrenoVmSubmitStageClean,cleaned,SIZE_MAX);
+    }
+    if(out_held)*out_held=held;
+    return kIOReturnSuccess;
+}
+IOReturn NativeAdrenoVm::noteUseBatch(const uint64_t *handles,size_t count,uint64_t fence)
+{
+    if(!handles || !fence)return kIOReturnBadArgument;
+    if(!count)return kIOReturnSuccess;
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    IOReturn status=kIOReturnSuccess;
+    for(size_t i=0;i<count;++i) {
+        Mapping *record=find(handles[i]);
+        if(!record) {status=kIOReturnBadArgument;continue;}
+        if(!record->last_use || int32_t(uint32_t(fence)-uint32_t(record->last_use))>0)record->last_use=fence;
+    }
+    return status;
+}
+IOReturn NativeAdrenoVm::retireJobsBatch(NativeAdrenoVmRetireJob *jobs,size_t job_count)
+{
+    if(!job_count)return kIOReturnSuccess;
+    if(!jobs)return kIOReturnBadArgument;
+    if(!attached_)return kIOReturnNotReady;
+    VM_LOCKED;
+    if(poisoned_)return kIOReturnNotReady;
+    IOReturn first_error=kIOReturnSuccess;
+    for(size_t j=0;j<job_count;++j) {
+        NativeAdrenoVmRetireJob &job=jobs[j];
+        job.pending=0;job.retired=0;job.status=kIOReturnSuccess;
+        if(!job.handles && job.count) {
+            job.status=kIOReturnBadArgument;
+            if(!first_error)first_error=job.status;
+            continue;
+        }
+        uint32_t pending=0;
+        for(uint32_t i=0;i<job.count;++i) {
+            const uint64_t handle=job.handles[i];
+            Mapping *record=find(handle);
+            const IOReturn status=(!record || !record->jobs)?kIOReturnBadArgument:record->memory->retireAfterQuiescence();
+            if(status) {
+                job.status=status;
+                if(!first_error)first_error=status;
+                job.handles[pending++]=handle;
+            } else {
+                --record->jobs;
+                if(job.fence && record->last_use==job.fence)record->last_use=0;
+                ++job.retired;
+            }
+        }
+        job.pending=pending;
+    }
+    return first_error;
 }
 
 /* ---------------------------------------------------------------------------------------------------------------------------------

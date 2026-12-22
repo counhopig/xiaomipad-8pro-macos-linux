@@ -131,6 +131,35 @@ extern "C" int (*native_adreno_cached_read32)(uint64_t physical,uint32_t *value)
  * DRAM (a fresh uncached mapping) read it. A line that differs is cleaned and invalidated and DRAM read again: when DRAM then holds the
  * cached copy the line was dirty (*dirty), when DRAM is unchanged it was a stale clean copy (*stale). 0 on success. */
 extern "C" int (*native_adreno_line_audit)(uint64_t physical,size_t bytes,uint32_t *dirty,uint32_t *stale);
+struct NativeAdrenoVmSubmitEntry {
+    uint64_t handle;
+    uint64_t iova;
+    size_t bytes;      /* Complete indirect-buffer range in bytes. */
+};
+enum NativeAdrenoVmSubmitStage : uint8_t {
+    NativeAdrenoVmSubmitStageNone=0,
+    NativeAdrenoVmSubmitStageHandle=1,      /* entry.handle == 0 */
+    NativeAdrenoVmSubmitStageBytes=2,       /* !bytes, misaligned, or > max_ib_bytes */
+    NativeAdrenoVmSubmitStageNotMapped=3,   /* unknown handle or mapped_spans != spans */
+    NativeAdrenoVmSubmitStageRange=4,       /* unreadable or outside [mapped_iova, +mapped_bytes) */
+    NativeAdrenoVmSubmitStageHold=5,        /* jobs == UINT32_MAX or holdForDevice() failed */
+    NativeAdrenoVmSubmitStageClean=6,       /* submission cache maintenance failed */
+};
+struct NativeAdrenoVmSubmitFailure {
+    size_t index=SIZE_MAX;
+    uint64_t mapped_iova=0;
+    size_t mapped_bytes=0;
+    unsigned permissions=0;
+    uint8_t stage=NativeAdrenoVmSubmitStageNone;
+};
+struct NativeAdrenoVmRetireJob {
+    uint64_t *handles=nullptr;
+    uint32_t count=0;
+    uint32_t pending=0;
+    uint32_t fence=0;
+    uint32_t retired=0;
+    IOReturn status=kIOReturnSuccess;
+};
 class NativeAdrenoVm final {
     struct Mapping {
         NativeAdrenoMemory *memory=nullptr;
@@ -196,6 +225,7 @@ class NativeAdrenoVm final {
     IOReturn mapLocked(NativeAdrenoMemory *,unsigned,uint64_t,unsigned,unsigned,unsigned,uint64_t *);
     void lock() const;
     void unlock() const;
+    IOReturn cleanForSubmissionLocked();
     /* UniXNU-piano (2026-11-23, GPU-PAGED P1, private P1-GATE.md): paged mode. The table pages come from chunks_ (contiguous, zeroed,
      * kernel-mapped, held for the device for the VM's life) through a free list linked by each free page's first word; every list and
      * table change happens under the VM lock, a chunk is allocated only by growTables outside it (its own grow lock). ranges_ holds
@@ -304,6 +334,16 @@ public:
     /* Only a scheduler's actual successful GPU completion may call this.
      * A timeout, interrupt bit alone or CPU-written timestamp is insufficient. */
     IOReturn retireJobAfterCompletion(uint64_t handle,uint32_t fence=0);
+    /* Batch submit path (one VM lock): validates entries[0..count) in order, deduplicates handles into out_handles[0..max_handles),
+     * and when do_hold is true holds a job reference on every distinct mapping and runs submission cache maintenance. On a hold
+     * failure, every reference taken by this call is rolled back under the same lock. */
+    IOReturn prepareSubmissionBatch(const NativeAdrenoVmSubmitEntry *entries,size_t count,size_t max_ib_bytes,
+        uint64_t *out_handles,size_t max_handles,size_t *out_handle_count,
+        bool do_hold,size_t *out_held=nullptr,NativeAdrenoVmSubmitFailure *failure=nullptr);
+    /* Updates last_use for handles[0..count) under one VM lock. */
+    IOReturn noteUseBatch(const uint64_t *handles,size_t count,uint64_t fence);
+    /* Retires all handles in jobs[0..job_count) under one VM lock, compacting unretired handles back to job.handles[0..job.pending). */
+    IOReturn retireJobsBatch(NativeAdrenoVmRetireJob *jobs,size_t job_count);
     /* The fence the CP writes when a submission completed (memptrs + 4, the BR fence; 32 bits wrap) for unmap and idle. Null:
      * a mapping that was ever used counts as busy. */
     void setFenceSource(const volatile uint32_t *completed);

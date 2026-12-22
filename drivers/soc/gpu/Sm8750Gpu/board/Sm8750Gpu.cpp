@@ -61,6 +61,7 @@ extern "C" { bool piano_gpu_diagnostics = false; }
 #include "A830Recovery.h"
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoMemory.h"
+#include "NativeAdrenoRing.h"
 #include "A830GpuTier.h"
 #include <IOKit/IODeviceTreeSupport.h>
 #include "NativeAdrenoPoolBypass.h"   // GPU-PAGED P0b: machdep.sm8750_gpu_pool_bypass, machdep.sm8750_gpu_paged
@@ -1909,6 +1910,7 @@ IOService *Sm8750Gpu::probe(IOService *provider, SInt32 *score)
 {
   gLevel = bootArg("sm8750-gpu", 0);
   NativeAdrenoMemory::setUnmappedUser(bootArg("sm8750-gpu-user-vm", 0) == 1);
+  NativeAdrenoRing::setSwitchL2(bootArg("sm8750-gpu-switch-l2", 1) != 0);
   // GPU-PAGED P1: the VM's mode and its limits, before the bring-up thread reaches S3
   __atomic_store_n(&native_adreno_gpu_mem_paged, gpuMemPagedArg() ? 1u : 0u, __ATOMIC_RELEASE);
   const uint32_t capMib = bootArg("sm8750-gpu-mem-cap-mib", 0);
@@ -2033,6 +2035,9 @@ bool Sm8750Gpu::start(IOService *provider)
   sm8750_a830_note("wire workers: sm8750-gpu-wire-workers=%u (GPU-PAGED P1b): user BOs of >= 1 MiB %s (machdep.sm8750_gpu_wire_workers, "
           "machdep.sm8750_gpu_wire)", unsigned(__atomic_load_n(&native_adreno_wire_workers, __ATOMIC_ACQUIRE)),
           __atomic_load_n(&native_adreno_wire_workers, __ATOMIC_ACQUIRE) ? "are wired as parts at the same time" : "are wired whole, as before");
+  sm8750_a830_note("ring switch-l2: sm8750-gpu-switch-l2=%u (%s)",
+          NativeAdrenoRing::switchL2() ? 1u : 0u,
+          NativeAdrenoRing::switchL2() ? "L2 flush/inv/WFI kept on framed prologues" : "omitted on non-cold framed prologues");
   sm8750_a830_note("start: sm8750-gpu=%u (A830 chip %#x, k27 native kext, polled)", gLevel, 0x44050001u);
   if (gTraceSync) {
     gRing.stamp = static_cast<uint64_t *>(IOMallocZero(size_t(RingLines) * sizeof(uint64_t)));

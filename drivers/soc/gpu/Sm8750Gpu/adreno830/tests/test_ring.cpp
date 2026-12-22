@@ -239,13 +239,24 @@ int main()
         CHECK(lastThread(first,first+11)==A8XX_CP_THREAD_BOTH && ring[first+11]==words[0]);
         consume(2);
         r.useContext(8);
-        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && peer.regs[0x807]==first+(11+2+31)+first);
         const uint32_t third=first+11+2+31;
-        CHECK(op(ring[third+2])==0x14 && ring[third+6]==2);   /* the new context waits for the last fence */
-        CHECK(lastThread(third,third+39)==A8XX_CP_THREAD_BOTH && ring[third+39]==words[0]);
+        const uint32_t sw=NativeAdrenoRingPrologueWords+NativeAdrenoRingSwitchWords+2+NativeAdrenoRingFramedFenceWords;
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && peer.regs[0x807]==third+sw);
+        /* Lightweight switch (shared CB0 TTBR0): no WAIT_TIMESTAMP, no LRZ flush, no perfctr SRAM init, no 0x31, no 0x19F poll.
+         * SYNC_THREADS|BR follows CP_RESET_CONTEXT_STATE(0xf) so CACHE_FLUSH7/CACHE_INVALIDATE7/WFI execute only on BR. */
+        CHECK(op(ring[third])==0x17 && ring[third+1]==0x80000001u);
+        CHECK(op(ring[third+2])==0x17 && ring[third+3]==0x80000003u && op(ring[third+4])==0x1f && ring[third+5]==0xf);
+        CHECK(op(ring[third+6])==0x17 && ring[third+7]==0x80000001u);
+        CHECK(op(ring[third+8])==0x46 && ring[third+9]==0x32 && op(ring[third+10])==0x46 && ring[third+11]==0x33 &&
+              op(ring[third+12])==0x26 && (ring[third+12]&0x3fffu)==0);
+        CHECK(op(ring[third+13])==0x17 && ring[third+14]==3 && op(ring[third+15])==0x65 && ring[third+16]==0x101);
+        CHECK(findPacket(third,third+17,0x449,false)==third+17 && findPacket(third,third+17,0x5e8,false)==third+17 &&
+              findPacket(third,third+17,0x19f,true)==third+17);
+        CHECK(lastThread(third,third+17)==A8XX_CP_THREAD_BOTH && ring[third+17]==words[0]);
+        /* Explicit cold reset (requestContextReset) emits the full 28-word cold entry again. */
         r.requestContextReset();
         consume(3);
-        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && op(ring[third+first+2])==0x14);
+        CHECK(r.submitFramed(words,2,&fence)==kIOReturnSuccess && op(ring[third+sw+2])==0x14 && ring[third+sw+6]==3);
         std::memcpy(byProfile[profile],ring,sizeof(ring));
     }
     CHECK(!std::memcmp(byProfile[A830ProfileDesign],byProfile[A830ProfileAnnibale],sizeof(ring)));
@@ -503,6 +514,81 @@ int main()
         CHECK(r.recover(&last)==kIOReturnSuccess && last==6);
         CHECK(r.submitFramed(one,1,&fence,E)==kIOReturnSuccess && fence==7 && stampFlags.back()==(E|C));   /* after a recovery */
         ++stampCases;
+    }
+    /* Phase B switch_l2=0/1 A/B switch: cold resets always keep the full 39-word prologue (including L2 flush/inv/WFI);
+     * non-cold framed prologues drop CACHE_FLUSH7 + CACHE_INVALIDATE7 + WFI when switch_l2=0 (6 steady, 12 switch). */
+    {
+        reset();NativeAdrenoRing r;CHECK(attach(r)==kIOReturnSuccess);
+        const uint32_t words[2]={0xbbbb0001,0xbbbb0002};
+        uint32_t fence=0;
+        NativeAdrenoRing::setSwitchL2(false);
+        CHECK(!NativeAdrenoRing::switchL2());
+        CHECK(r.submitFramed(words,2,&fence,NativeAdrenoRingSourceRender,7)==kIOReturnSuccess && fence==1);
+        const uint32_t afterCold=NativeAdrenoRing::framedWords(2,true,false,false);
+        CHECK(afterCold==39+2+31 && peer.regs[0x807]==afterCold);
+        CHECK(op(ring[30])==0x46 && ring[31]==0x32 && op(ring[32])==0x46 && ring[33]==0x33 && op(ring[34])==0x26);
+        consume(1);
+        /* Same client, switch_l2=0: 6-word prologue (SYNC_THREADS|BR, BOTH, IFPC_DISABLE). */
+        CHECK(r.submitFramed(words,2,&fence,NativeAdrenoRingSourceRender,7)==kIOReturnSuccess && fence==2);
+        const uint32_t afterSteady=afterCold+NativeAdrenoRing::framedWords(2,false,false,false);
+        CHECK(afterSteady-afterCold==6+2+31 && peer.regs[0x807]==afterSteady);
+        CHECK(op(ring[afterCold])==0x17 && ring[afterCold+1]==0x80000001u);
+        CHECK(op(ring[afterCold+2])==0x17 && ring[afterCold+3]==3);
+        CHECK(op(ring[afterCold+4])==0x65 && ring[afterCold+5]==0x101 && ring[afterCold+6]==words[0]);
+        consume(2);
+        /* Context switch, switch_l2=0: 12-word prologue (SYNC_THREADS|BR, SYNC_THREADS|BOTH, RESET_CONTEXT_STATE, SYNC_THREADS|BR, BOTH, IFPC_DISABLE). */
+        CHECK(r.submitFramed(words,2,&fence,NativeAdrenoRingSourceExternal,8)==kIOReturnSuccess && fence==3);
+        const uint32_t afterSwitch=afterSteady+NativeAdrenoRing::framedWords(2,false,true,false);
+        CHECK(afterSwitch-afterSteady==12+2+31 && peer.regs[0x807]==afterSwitch);
+        CHECK(op(ring[afterSteady])==0x17 && ring[afterSteady+1]==0x80000001u);
+        CHECK(op(ring[afterSteady+2])==0x17 && ring[afterSteady+3]==0x80000003u);
+        CHECK(op(ring[afterSteady+4])==0x1f && ring[afterSteady+5]==0xf);
+        CHECK(op(ring[afterSteady+6])==0x17 && ring[afterSteady+7]==0x80000001u);
+        CHECK(op(ring[afterSteady+8])==0x17 && ring[afterSteady+9]==3);
+        CHECK(op(ring[afterSteady+10])==0x65 && ring[afterSteady+11]==0x101 && ring[afterSteady+12]==words[0]);
+        /* Re-enabling switch_l2 restores L2 flush/inv/WFI immediately (11 steady, 17 switch), with SYNC_THREADS|BR before L2 ops. */
+        NativeAdrenoRing::setSwitchL2(true);
+        CHECK(NativeAdrenoRing::switchL2());
+        consume(3);
+        CHECK(r.submitFramed(words,2,&fence,NativeAdrenoRingSourceExternal,8)==kIOReturnSuccess && fence==4);
+        CHECK(peer.regs[0x807]-afterSwitch==11+2+31);
+        consume(4);
+        const uint32_t beforeSwitchOn=afterSwitch+11+2+31;
+        CHECK(r.submitFramed(words,2,&fence,NativeAdrenoRingSourceRender,7)==kIOReturnSuccess && fence==5);
+        CHECK(peer.regs[0x807]-beforeSwitchOn==17+2+31);
+        CHECK(op(ring[beforeSwitchOn+4])==0x1f && ring[beforeSwitchOn+5]==0xf);
+        CHECK(op(ring[beforeSwitchOn+6])==0x17 && ring[beforeSwitchOn+7]==0x80000001u);
+        CHECK(op(ring[beforeSwitchOn+8])==0x46 && ring[beforeSwitchOn+9]==0x32);
+        CHECK(op(ring[beforeSwitchOn+10])==0x46 && ring[beforeSwitchOn+11]==0x33);
+        CHECK(op(ring[beforeSwitchOn+12])==0x26 && (ring[beforeSwitchOn+12]&0x3fffu)==0);
+        ++cases;
+    }
+    /* submitFramed(..., context) that returns Busy or NoResources must NOT mutate context_, cold_reset_, or switch_pending_. */
+    {
+        reset();NativeAdrenoRing r;CHECK(attach(r)==kIOReturnSuccess);r.setWaiter(&stampingHook);
+        static uint32_t big[8192];
+        const uint32_t one[1]={0x1234};uint32_t fence=0;
+        /* Refused first submit (NoResources) must keep cold_reset_=true for the next valid submit. */
+        CHECK(r.submitFramed(big,8192,&fence,NativeAdrenoRingSourceExternal,9)==kIOReturnNoResources);
+        CHECK(r.submitFramed(one,1,&fence,NativeAdrenoRingSourceRender,5)==kIOReturnSuccess && fence==1);
+        CHECK(stampFlags.back()==(NativeAdrenoRingSourceRender|NativeAdrenoRingStampContext));
+        const uint32_t afterFirst=peer.regs[0x807];
+        CHECK(afterFirst==39+1+31);
+        /* Fill ring almost full with client 5 so client 6 hits Busy (need 49 words for light switch + 1 + fence). */
+        CHECK(r.submitFramed(big,8050,&fence,NativeAdrenoRingSourceRender,5)==kIOReturnSuccess && fence==2);
+        const uint32_t afterFill=peer.regs[0x807];
+        CHECK(afterFill-afterFirst==11+8050+31);
+        CHECK(r.submitFramed(one,1,&fence,NativeAdrenoRingSourceExternal,6)==kIOReturnBusy && fence==0);
+        consume(2);
+        /* Client 5 submits again: NO spurious context switch because client 6's Busy did not pollute context_. */
+        CHECK(r.submitFramed(one,1,&fence,NativeAdrenoRingSourceRender,5)==kIOReturnSuccess && fence==3);
+        CHECK(stampFlags.back()==NativeAdrenoRingSourceRender && ((peer.regs[0x807]-afterFill)&8191u)==11+1+31);
+        /* Client 6 retries now that space is free: gets its lightweight context switch. */
+        const uint32_t after3=peer.regs[0x807];
+        CHECK(r.submitFramed(one,1,&fence,NativeAdrenoRingSourceExternal,6)==kIOReturnSuccess && fence==4);
+        CHECK(stampFlags.back()==(NativeAdrenoRingSourceExternal|NativeAdrenoRingStampContext));
+        CHECK(((peer.regs[0x807]-after3)&8191u)==17+1+31);
+        ++cases;
     }
     std::printf("PASS: ring stamps for the queue meter: %u cases (kernel and framed submissions stamped once with their fence "
                 "between publication and the barrier, under the ring lock; raw packets, refusals and hook-less waiters never; "
