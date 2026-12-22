@@ -1846,7 +1846,9 @@ bool liveUp(LiveHost &h, unsigned hintOrientation = 0)
       return false;
     }
     const XhciAt at = xhciAt(h.x);
-    const uint64_t readyEnd = nowMs() + 1000;
+    // Allow up to 5 s for AppleUSBXHCI to enter power state 3 and assert USBCMD.RUN (during a system wake
+    // IOPMrootDomain queues new power children behind display/Wi-Fi wake transitions for >1 s).
+    const uint64_t readyEnd = nowMs() + 5000;
     while ((gHal.rd(at.op + kOpUsbSts) & kUsbStsHalted) && nowMs() < readyEnd && nowMs() < gHostDeadline) IOSleep(10);
     bool portsPowered = h.x.maxPorts != 0;
     for (unsigned i = 1; i <= h.x.maxPorts; ++i) {
@@ -1859,6 +1861,7 @@ bool liveUp(LiveHost &h, unsigned hintOrientation = 0)
                           !portsPowered ? "apple-root-power" : nowMs() >= gHostDeadline ? "apple-ready-deadline" : nullptr;
     if (notReady) {
       note("usb-a2d Apple ready USBCMD %08x USBSTS %08x ports %u PPC %u powered %u", cmd, sts, h.x.maxPorts, h.x.ppc, portsPowered);
+      applePmLine("not ready");
       loanFailure(notReady);
       gReturnSafe = appleDown(h.x) && hostEnd(nullptr, h.sw, true);
       return false;
