@@ -282,7 +282,7 @@ bool write_all(int fd, const uint8_t *buf, size_t len) {
     return true;
 }
 
-bool fsync_fd(int fd) {
+[[maybe_unused]] bool fsync_fd(int fd) {
 #ifdef F_FULLFSYNC
     if (::fcntl(fd, F_FULLFSYNC) == 0) return true;
 #endif
@@ -927,23 +927,17 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     }
 
     const bool wrote = write_all(fd, file_buf.data(), file_buf.size());
-    const bool synced = wrote && fsync_fd(fd);
     const bool closed = (::close(fd) == 0);
-    if (!synced || !closed) {
+    if (!wrote || !closed) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
     }
 
+    // Rebuildable SHA-256-verified shader cache: same-directory temp write + atomic rename()
+    // prevents torn entries without stalling the calling thread on synchronous F_FULLFSYNC/fsync().
     if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
         (void)::unlink(tmp_path.c_str());
         return NM_AIR_CACHE_ERR_IO;
-    }
-
-    // Best-effort parent directory fsync for crash durability
-    const int dfd = ::open(sub.c_str(), O_RDONLY);
-    if (dfd >= 0) {
-        (void)::fsync(dfd);
-        (void)::close(dfd);
     }
     return NM_AIR_CACHE_STORED;
 }

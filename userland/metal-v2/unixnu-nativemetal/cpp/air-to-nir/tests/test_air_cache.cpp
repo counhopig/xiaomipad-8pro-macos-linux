@@ -647,6 +647,42 @@ int main(int argc, char **argv) {
         std::printf("[PASS] NMAIRPK1 read-only mmap pack loader (hit, miss, bad_magic, bad_offset, bad_sha) verified\n");
     }
 
+    // 6. Verify atomic rename store leaves no stray .tmp files in the cache shard directory.
+    {
+        NmAirCompileRequest areq{};
+        areq.metallib_bytes = bnd.data();
+        areq.metallib_size = bnd.size();
+        areq.function_name = "tri_vs";
+        areq.flags = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        NmAirCacheKey akey{};
+        if (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_740, &areq, &akey) != NM_AIR_OK) {
+            std::fprintf(stderr, "FAIL: atomic rename check compute_key failed\n");
+            return 1;
+        }
+        const std::string shard = cache_dir + "/" + std::string(akey.hex, 2) + "/" +
+                                  std::string(akey.hex + 2, 2);
+        DIR *dp = ::opendir(shard.c_str());
+        if (!dp) {
+            std::fprintf(stderr, "FAIL: opendir shard %s failed\n", shard.c_str());
+            return 1;
+        }
+        size_t tmp_count = 0;
+        size_t entry_count = 0;
+        while (struct dirent *ent = ::readdir(dp)) {
+            const std::string name(ent->d_name);
+            if (name.size() >= 4 && name.compare(name.size() - 4, 4, ".tmp") == 0) ++tmp_count;
+            if (name.size() >= 6 && name.compare(name.size() - 6, 6, ".nmir3") == 0) ++entry_count;
+        }
+        ::closedir(dp);
+        if (tmp_count != 0 || entry_count == 0) {
+            std::fprintf(stderr, "FAIL: shard %s tmp_count=%zu entry_count=%zu\n",
+                         shard.c_str(), tmp_count, entry_count);
+            return 1;
+        }
+        std::printf("[PASS] Atomic no-fsync cache store left 0 .tmp files and %zu readable entry(ies)\n",
+                    entry_count);
+    }
+
     nm_air_compiler_destroy(comp);
     std::printf("ALL ATOMIC PIPELINE CACHE TESTS PASSED!\n");
     return 0;
