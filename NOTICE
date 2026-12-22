@@ -867,4 +867,10 @@ MIT / BSD-2-Clause-Patent
   drivers/soc/display/NativeGopDisplay/GopCompose.h, NativeGopDisplay.cpp
   and tests/gop_host.cpp adapt 2-plane &BGA surface normalization for
   zero-copy DPU flips and the deduplicated piano-gop-flip-diag logger.
+  userland/metal-v2 imports the Native Zero-Translation Metal V2 stack
+  (UniXNU/NativeMetal AIR -> NIR -> IR3 -> PM4 compiler, Adreno 830 PM4
+  encoder, Rust FFI staticlib, Objective-C++ IOGPUMetalDevice bundle,
+  PAC rewrite helpers, and Mesa 85fda3b Darwin/Gen8 patch;
+  BSD-2-Clause-Patent, Copyright (c) 2026 UniXNU contributors / mccding),
+  recorded in userland/metal-v2/ORIGIN.toml and pins/metal-v2.lock.toml.
 

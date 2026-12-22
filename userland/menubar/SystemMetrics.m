@@ -110,6 +110,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     io_service_t _thermal;
     io_service_t _dpu;
     io_service_t _backlight;
+    io_service_t _accel;
 }
 
 - (instancetype)init {
@@ -124,6 +125,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     _thermal = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Thermal"));
     _dpu = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("Sm8750Dpu"));
     _backlight = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoBacklight"));
+    _accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
     [self resolveWifiInterfaceName];
 
     int total = 0;
@@ -151,6 +153,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
     if (_thermal) IOObjectRelease(_thermal);
     if (_dpu) IOObjectRelease(_dpu);
     if (_backlight) IOObjectRelease(_backlight);
+    if (_accel) IOObjectRelease(_accel);
     if (_host) mach_port_deallocate(mach_task_self(), _host);
     free(_netBuf);
 }
@@ -562,6 +565,22 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         }
     }
 
+    int metalV2 = 0;
+    if (readSysctlInt("machdep.sm8750_gpu_metal_v2", &metalV2)) {
+        out.metalV2Valid = YES;
+        out.metalV2Enabled = (metalV2 != 0);
+        static BOOL checkedBundle = NO;
+        static BOOL bundlePresent = NO;
+        if (!checkedBundle) {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            bundlePresent =
+                [fm fileExistsAtPath:@"/System/Library/Extensions/NativeAdrenoMetalV2.bundle"] ||
+                [fm fileExistsAtPath:@"/Library/GPUBundles/NativeAdrenoMetalV2.bundle"];
+            checkedBundle = YES;
+        }
+        out.metalV2BundlePresent = bundlePresent;
+    }
+
     CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(CGMainDisplayID());
     if (dmode) {
         size_t pw = CGDisplayModeGetPixelWidth(dmode);
@@ -791,6 +810,18 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         @"piano-charge-bypass": @(bypass ? 1 : 0),
     };
     kern_return_t kr = IORegistryEntrySetCFProperties(_power, (__bridge CFDictionaryRef)props);
+    return kr == KERN_SUCCESS;
+}
+
+- (BOOL)setMetalV2Enabled:(BOOL)enabled {
+    if (!_accel) {
+        _accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    }
+    if (!_accel) return NO;
+    NSDictionary *props = @{
+        @"piano-metal-v2": @(enabled ? 1 : 0),
+    };
+    kern_return_t kr = IORegistryEntrySetCFProperties(_accel, (__bridge CFDictionaryRef)props);
     return kr == KERN_SUCCESS;
 }
 

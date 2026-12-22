@@ -1,0 +1,173 @@
+# Mesa 85fda3b36405bcaea8bffc64aa4f2651dc90770d (26.2.0-devel)
+# MIT. Native Metal V2 F1 compiler archives only.
+
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -985,6 +985,7 @@
+ endif
+ 
+ with_gfx_compute = [
++  with_tools.contains('freedreno'),
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -197,6 +197,9 @@
+ {
+    const struct ir3_compiler *compiler = v->compiler;
+ 
++   if (!compiler->info->props.supports_double_threadsize)
++      return false;
++
+    /* If the user forced a particular wavesize respect that. */
+    if (v->shader_options.real_wavesize == IR3_SINGLE_ONLY)
+       return false;
+@@ -598,7 +601,8 @@
+       info->max_reg = MAX2(info->max_reg, min_reg_count - 1);
+ 
+    /* TODO this is different for earlier gens, but earlier gens don't use this */
+-   info->subgroup_size = v->info.double_threadsize ? 128 : 64;
++   info->subgroup_size = compiler->info->threadsize_base *
++                         (info->double_threadsize ? 2 : 1);
+ 
+    unsigned reg_independent_max_waves =
+       ir3_get_reg_independent_max_waves(v, info->double_threadsize);
+@@ -2064,6 +2068,8 @@
+    case 3:
+       return opc != OPC_DP2ACC && opc != OPC_DP4ACC;
+    case 4:
++      if (compiler->gen >= 8)
++         return false;
+       return opc != OPC_RCP;
+    default:
+       return false;
+
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -317,6 +317,14 @@
+          compiler->delay_slots.alu_to_alu = 2;
+          compiler->delay_slots.non_alu = 5;
+          compiler->delay_slots.cat3_src2_read = 1;
++      } else if (compiler->gen >= 8) {
++         compiler->delay_slots.alu_to_alu = 3;
++         compiler->delay_slots.non_alu = 6;
++         compiler->delay_slots.cat3_src2_read = 2;
++         compiler->max_const_pipeline = 511;
++         compiler->max_const_frag = 511;
++         compiler->max_const_geom = 511;
++         compiler->max_const_compute = 511;
+       }
+    } else {
+       compiler->max_const_pipeline = 512;
+
+diff --git a/src/freedreno/ir3/ir3_delay.c b/src/freedreno/ir3/ir3_delay.c
+--- a/src/freedreno/ir3/ir3_delay.c
++++ b/src/freedreno/ir3/ir3_delay.c
+@@ -69,8 +69,21 @@
+    if (is_meta(assigner) || is_meta(consumer))
+       return 0;
+ 
+-   if (writes_addr0(assigner) || writes_addr1(assigner))
+-      return compiler->delay_slots.non_alu;
++   if (writes_addr0(assigner) || writes_addr1(assigner)) {
++      if (compiler->gen >= 8)
++         return MAX2(compiler->delay_slots.non_alu, 6);
++      if (assigner->opc == OPC_MOV)
++         return compiler->delay_slots.non_alu;
++      else
++         return 0;
++   }
++
++   if (compiler->gen >= 8 && (writes_addr0(consumer) || writes_addr1(consumer)))
++      return MAX2(compiler->delay_slots.non_alu, 6);
++
++   if (compiler->gen >= 8 &&
++       (assigner->opc == OPC_DP2ACC || assigner->opc == OPC_DP4ACC))
++      return MAX2(compiler->delay_slots.non_alu, 6);
+ 
+    if (soft && needs_ss(compiler, assigner, consumer))
+       return soft_ss_delay(assigner);
+
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -532,9 +532,13 @@
+       unsigned src_cycle =
+          state->cycle + ir3_src_read_delay(compiler, instr, n);
+ 
++      const bool consumer_alu =
++         is_alu(instr) &&
++         !(compiler->gen >= 8 && (writes_addr0(instr) || writes_addr1(instr)));
++
+       for (unsigned elem = 0; elem < elems; elem++, num++) {
+          unsigned ready_cycle =
+-            *get_ready_slot(state, src, num, is_alu(instr), true);
++            *get_ready_slot(state, src, num, consumer_alu, true);
+          delay = MAX2(delay, MAX2(ready_cycle, src_cycle) - src_cycle);
+ 
+          /* Increment cycle for ALU instructions with (rptN) where sources are
+@@ -604,9 +608,13 @@
+                   reset_ready_slot = true;
+                } else if ((dst->flags & IR3_REG_PREDICATE) ||
+                           reg_num(dst) == REG_A0) {
+-                  delay = compiler->delay_slots.non_alu;
++                  delay = MAX2(compiler->delay_slots.non_alu, 6);
+                   if (!matching_size)
+                      continue;
++               } else if (compiler->gen >= 8 &&
++                          (instr->opc == OPC_DP2ACC ||
++                           instr->opc == OPC_DP4ACC)) {
++                  delay = MAX2(compiler->delay_slots.non_alu, 6);
+                } else {
+                   delay = (consumer_alu && matching_size)
+                              ? compiler->delay_slots.alu_to_alu
+
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,16 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* Darwin does not let EL0 read CTR_EL0 (the instruction raises SIGILL, which would take down whichever system process hosts the
++    * driver). The Adreno 740 hosts are Cortex cores with 64-byte data cache lines: CWG = DminLine = 4 (16 words). A line size that is
++    * too small only costs extra cache maintenance operations; one that is too large would skip lines. */
++   return (4u << 24) | (4u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
+
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -360,8 +360,17 @@
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+-   if (phys_pages <= 0 || page_size <= 0)
+-      return false;
++   if (phys_pages <= 0 || page_size <= 0) {
++#if DETECT_OS_APPLE
++      /* A sandbox may refuse the sysctls behind _SC_PHYS_PAGES (hw.physmem, hw.pagesize) and still allow hw.memsize: iOS's
++       * WebKit GPU process does, and its GPU heap came out 0 bytes, so every allocation failed. */
++      size_t len = sizeof(*size);
++      int mib[2] = {CTL_HW, HW_MEMSIZE};
++      return sysctl(mib, 2, size, &len, NULL, 0) == 0 && *size;
++#else
++      return false;
++#endif
++   }
+ 
+    *size = (uint64_t)phys_pages * (uint64_t)page_size;
+    return true;

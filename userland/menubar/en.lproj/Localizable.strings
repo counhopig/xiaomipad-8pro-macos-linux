@@ -77,6 +77,11 @@
 "panel.hw.uptimeFmt" = "Up %@ · XNU %@";
 "panel.hw.usbResetFmt" = "last reset at USB step %u";
 "panel.hw.usbResetPanicFmt" = "last reset at USB step %u (panic)";
+"panel.hw.metal.v1" = "Metal V1 (Turnip)";
+"panel.hw.metal.v2" = "Metal V2 (Native)";
+"panel.hw.metal.hint" = "Applies to newly launched apps";
+"metal.errorTitle" = "Unable to Switch Metal Backend";
+"metal.errorBody" = "AGXAccelerator rejected the backend change. Make sure you are the active console user.";
 
 "power.timeToFullMin" = "~%u min to full";
 "power.timeToFullHr" = "~%uh %um to full";
@@ -136,6 +141,7 @@
 
 "admin.customize" = "Customize Display…";
 "admin.lockRotation" = "Lock Rotation";
+"admin.metalV2" = "Use Native Metal V2 (New Apps)";
 
 "update.check" = "Check for Updates";
 "update.checking" = "Checking for Updates…";

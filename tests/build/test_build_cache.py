@@ -1453,6 +1453,15 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('bt-transport-override=3', tokens)
         self.assertLess(tokens.index('bt_pcie_srs=2'), tokens.index('bt-transport-override=3'))
 
+    def test_metal_v2_ws_boot_arg_in_command_line_head(self):
+        kc_mod = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
+        filler = ' '.join(f'k{i}=1' for i in range(180))
+        raw = f'sheng-smp=1 {filler} sm8750-metal-v2=1 piano-metal-v2-ws=1'
+        head, tail = kc_mod['split_boot_args'](raw)
+        self.assertIsNotNone(tail)
+        tokens = head.decode('ascii').split()
+        self.assertIn('piano-metal-v2-ws=1', tokens)
+
 
 if __name__ == '__main__':
     unittest.main()

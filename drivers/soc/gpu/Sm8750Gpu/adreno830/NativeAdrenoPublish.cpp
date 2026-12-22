@@ -28,6 +28,7 @@
 #include <kern/sched_prim.h>
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
+#include "NativeAdrenoTunnel.h"
 #include "DisplayHold.h"
 #ifdef ADRENO830_MACOS
 extern "C" bool piano_gpu_diagnostics;
@@ -135,7 +136,7 @@ extern "C" __attribute__((weak)) int boot_log_export_put(uint32_t,uint32_t,uint3
 /* DCVS (A830Dcvs.cpp, ARCHITECTURE 4.16): one call per accepted submission, lock-free (the wake boost and the idle detection). A weak
  * empty default keeps the shell linkable without the governor; A830Dcvs.cpp's definition replaces it. */
 extern "C" __attribute__((weak)) void adreno830_dcvs_submit(void) {}
-enum : uint32_t {NativeAdrenoTunnelMagic=0x4e544e4c /* 'NTNL' */,NativeAdrenoExportMethod=0x7100,NativeAdrenoExportMaxPiece=3968,
+enum : uint32_t {NativeAdrenoExportMethod=0x7100,NativeAdrenoExportMaxPiece=3968,
                  NativeAdrenoMarkerDoorbell=0x7db0};
 extern "C" {volatile uint32_t native_adreno_export_stats[4];}   /* [0] pieces taken, [1] refused, [2] last generation, [3] its total bytes */
 #ifdef ADRENO830_MACOS
@@ -1615,6 +1616,45 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
     native_adreno_metal_diag.ext_selector=selector;
     native_adreno_metal_diag.ext_in=arguments?arguments->structureInputSize:0xffff;
     native_adreno_metal_diag.ext_out=arguments?arguments->structureOutputSize:0xffff;
+    if(arguments) {
+        const NativeAdrenoTunnelRequest tunnel=nativeAdrenoDecodeTunnel(
+            arguments->structureInput,arguments->structureInputSize,arguments->structureOutputSize,
+            arguments->scalarInputCount,arguments->scalarOutputCount,
+            arguments->structureInputDescriptor!=nullptr,arguments->structureOutputDescriptor!=nullptr);
+        if(tunnel.kind==NativeAdrenoTunnelProbe) {
+            native_adreno_metal_diag.probes=native_adreno_metal_diag.probes+1;
+            native_adreno_metal_diag.ext_status=uint32_t(kIOReturnSuccess);
+            return kIOReturnSuccess;
+        }
+        if(tunnel.kind==NativeAdrenoTunnelMalformed) {
+            native_adreno_metal_diag.ext_status=uint32_t(kIOReturnBadArgument);
+            return kIOReturnBadArgument;
+        }
+        if(tunnel.kind==NativeAdrenoTunnelCall) {
+            native_adreno_metal_diag.tunnel_calls=native_adreno_metal_diag.tunnel_calls+1;
+            /* Expose ABI v2 methods 1..16 (Query..BoImport) over the tunnel.
+             * Direct selector 17 (DisplayHold) stays direct-only so Metal V2's
+             * SET_PRIORITY (method 17, 8 B in / 0 B out) receives kIOReturnUnsupported
+             * instead of colliding with DisplayHold as kIOReturnBadArgument.
+             * Handoff/Export/Frontend methods (0x7000..0x7101) remain excluded because
+             * Piano presents through IOMFB/Sm8750Dpu rather than NativeGOPPresenter. */
+            if(tunnel.method<NativeAdrenoMethodQuery || tunnel.method>NativeAdrenoMethodBoImport) {
+                native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
+                return kIOReturnUnsupported;
+            }
+            const IOExternalMethodDispatch &entry=table[tunnel.method-1];
+            const size_t outSize=arguments->structureOutputSize;
+            void *outBuf=outSize?arguments->structureOutput:nullptr;
+            if(tunnel.payload_size!=entry.checkStructureInputSize || outSize!=entry.checkStructureOutputSize ||
+               (outSize && !outBuf)) {
+                native_adreno_metal_diag.ext_status=uint32_t(kIOReturnBadArgument);
+                return kIOReturnBadArgument;
+            }
+            const IOReturn result=run(tunnel.method,tunnel.payload,tunnel.payload_size,outBuf,outSize);
+            native_adreno_metal_diag.ext_status=uint32_t(result);
+            return result;
+        }
+    }
     if(selector<1 || selector>sizeof(table)/sizeof(table[0])) {
         native_adreno_metal_diag.ext_status=uint32_t(kIOReturnUnsupported);
         return kIOReturnUnsupported;

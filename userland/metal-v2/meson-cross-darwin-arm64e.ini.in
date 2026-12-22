@@ -1,0 +1,34 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Meson cross-compilation file template for Darwin arm64e (macOS 14.0+ / MacOSX26.1.sdk)
+# on Debian Linux (darwin-a830-cc / darwin-a830-cxx / ld64.lld-24).
+# Rendered by docs/native-metal-v2/f1-graft/stage_f1_tree.py or build-bundle-f1-a830-debian.sh.
+
+[binaries]
+c = '@CC@'
+cpp = '@CXX@'
+objc = '@OBJC@'
+objcpp = '@OBJCPP@'
+ar = '@AR@'
+strip = '@STRIP@'
+pkg-config = '/usr/bin/false'
+cmake = '/usr/bin/false'
+
+[built-in options]
+c_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@', '-fPIC', '-fstack-protector-strong']
+cpp_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@', '-fPIC', '-fstack-protector-strong']
+objc_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@', '-fPIC', '-fstack-protector-strong']
+objcpp_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@', '-fPIC', '-fstack-protector-strong']
+c_link_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@']
+cpp_link_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@']
+objc_link_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@']
+objcpp_link_args = ['-target', 'arm64e-apple-macos14.0', '-isysroot', '@SDK@']
+
+[properties]
+sys_root = '@SDK@'
+needs_exe_wrapper = true
+
+[host_machine]
+system = 'darwin'
+cpu_family = 'aarch64'
+cpu = 'arm64e'
+endian = 'little'

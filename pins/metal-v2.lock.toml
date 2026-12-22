@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Independent pin for the Mesa IR3/NIR compiler checkout and nightly Rust
+# toolchain used to build NativeAdrenoMetalV2.bundle (tools/build-support/metal_v2.py).
+
+[mesa]
+url = "https://gitlab.freedesktop.org/mesa/mesa.git"
+commit = "85fda3b36405bcaea8bffc64aa4f2651dc90770d"
+
+[rust]
+toolchain = "nightly-2026-09-05"
+components = ["rust-src"]
