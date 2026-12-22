@@ -32,7 +32,7 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 Check capacity, protected partitions, the start of `userdata` and the proposed layout. The example reserves 16 GiB for Android data. **Stop at the preview. Never run individual erase or flash commands from the plan.**
 
-The test tablet disconnected during a roughly 21 GiB sparse disk transfer after the old installer had erased data. The successful installation used a separate RAM streaming tool. This installer lacks that transfer path. The installer always boots the v2 maintenance image in RAM via Fastboot. Writing that image to `boot_a` previously caused a slot change. Standalone v2 Stage 0 has a different header and rollback index from stock v4 and has no persistent boot validation on this tablet.
+The test tablet disconnected during a roughly 21 GiB sparse disk transfer after the old installer had erased data. RAM-Linux `blkstream` streaming is currently integrated only in `tools/install update` (for replacing System and Preboot inside an existing APFS store), not in fresh install or reinstall. The installer always boots the v2 maintenance image in RAM via Fastboot. Writing that image to `boot_a` previously caused a slot change. Standalone v2 Stage 0 has a different header and rollback index from stock v4 and has no persistent boot validation on this tablet.
 
 ## Upgrade
 

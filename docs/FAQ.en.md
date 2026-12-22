@@ -28,7 +28,7 @@ Build locally for your own tablet and supply the Xiaomi firmware locally. [NOTIC
 
 Apple Account sign-in has been verified on Xiaomi Pad 8 Pro with a valid `EFI/DARWIN/IDENTITY.BIN` (avoid switching away from System Settings during the local password prompt, as nested remote views can lose keyboard focus). App Store downloads and iCloud sync still await verification; keep a local backup. This port does not support iCloud Advanced Data Protection or FileVault.
 
-Online system updates do not work either: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, changing versions needs a new installation; an [upgrade](INSTALL.en.md#upgrade) only updates this project's own components.
+Online system updates do not work: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, you can run an [upgrade](INSTALL.en.md#upgrade) (`tools/install update`) to stream the new System and Preboot volumes over RAM-Linux `blkstream` while preserving the Data volume and personal files (do not downgrade across macOS builds).
 
 You can install apps by downloading their arm64 versions from the developers' websites, including apps with only an ad-hoc signature. x86 apps do not run.
 

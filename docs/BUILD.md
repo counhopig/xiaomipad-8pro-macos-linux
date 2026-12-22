@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# 在 Linux 或 Apple Silicon Mac 上构建
+# 在 Linux 上构建
 
 [English](BUILD.en.md)
 
@@ -44,7 +44,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 此次构建生成 `boot-esp-persistent.img` 和独立的 `BOOT.BIN`。前者包含 shim、板级 UEFI 和 ABL 设备树，后者包含 KC、Apple 设备树、系统盘的空种子、项目映像和信任缓存。`tools/build boot` 同样接受 `--esp`，可传入已有的空种子、项目映像与信任缓存。
 
-在 macOS 上，启动镜像和 `BOOT.BIN` 成对发布到输出目录下的 `boot-esp-persistent/` 或 `boot-esp/`。同时读取两个文件时，请先解析一次该目录引用。每次成功重建会在构建目录中保留上一代产物。
+每次成功构建均在输出目录下生成成对的 `boot-esp-persistent.img` 与 `BOOT.BIN`；使用新的输出目录可保留上一代产物。
 
 ESP 固件单独构建到 `firmware-esp/`，产物为 `piano-esp.fd`。已有输出目录中的内核、匹配的内核集合、图形和系统盘可继续使用。UFS 读盘源码随仓在 `firmware/ufs-loader/`。UEFI 按 GPT 类型及 `macos_esp` 名称识别只读窗口，从 FAT32 文件 `EFI/DARWIN/BOOT.BIN` 读取载荷。
 
@@ -103,7 +103,7 @@ tools/build boot --inputs /path/to/inputs --output /path/to/build
 
 Linux 构建主机需要 x86_64 QEMU、可访问的 `/dev/kvm`、busybox-static、GNU tar、cpio、make、gcc-13、dpkg-deb，以及内核工具使用的 libelf 运行库。`desktop` 和 `volumes` 从固定 Ubuntu 快照取得辅助虚拟机的内核镜像、通用头文件及 amd64 generic 头文件，将三份包（约 31.5 MiB）解到输出目录，再编译 APFS 模块。构建主机可以继续使用自己的内核。离线构建时，将 `pins/image-tools.lock.toml` 中三项 `guest.debs` 的文件按原名放在 `--inputs` 目录。APFS 读写在一次性 Linux 辅助虚拟机内对本地镜像执行。
 
-macOS 主机暂不能组装或扫描系统盘，见 [Apple Silicon 构建主机](#apple-silicon-构建主机)。
+构建仅在 x86_64 Linux 主机组装和扫描系统盘，见 [Apple Silicon 构建主机](#apple-silicon-构建主机)。
 
 ```sh
 tools/build volumes --inputs /path/to/inputs --output /path/to/build
@@ -117,7 +117,9 @@ tools/build volumes --inputs /path/to/inputs --output /path/to/build
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal` 编译仓内的 Metal 前端与桥接源码（`userland/metal/NativeMetal`）和插件入口（`userland/metal/macOS-DroidVM`），按 `userland/metal/patches/series` 给固定的 metal2vulkan 打补丁，生成支持单平面 IOSurface 的前端、插件入口、错误报告模块和 arm64e Rust 静态桥接库。前三个对象位于 `metal/`，桥接库位于 `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`。在线构建从 Rust 官方源取得固定日期的 nightly，通过 Cargo.lock 获取 crates。离线可提供 `git/metal2vulkan`、标准 `rustup/` 和 `cargo/` 缓存（含 rust-src 和 crates 注册表）。
+`metal-v2`（`main` 默认启用的原生零转译后端）编译仓内的 `userland/metal-v2/`（`AIR -> NIR -> IR3 -> PM4`，锁定 Mesa `85fda3b` 与 Rust nightly 于 `pins/metal-v2.lock.toml`），在单一无特权构建容器内经原生 `ld64-957.1` 链接、PAC 跳板重写并签名生成 `NativeAdrenoMetalV2.bundle`，随桌面阶段打入只读项目映像与 `graphics.trustcache`。离线可提供 `git/mesa-v2` 与共享的 `rustup/`、`cargo/` 缓存。
+
+`metal`（V1 Turnip 回退路径）编译仓内的 Metal 前端与桥接源码（`userland/metal/NativeMetal`）和插件入口（`userland/metal/macOS-DroidVM`），按 `userland/metal/patches/series` 给固定的 metal2vulkan 打补丁，生成支持单平面 IOSurface 的前端、插件入口、错误报告模块和 arm64e Rust 静态桥接库。前三个对象位于 `metal/`，桥接库位于 `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`。在线构建从 Rust 官方源取得固定日期的 nightly，通过 Cargo.lock 获取 crates。离线可提供 `git/metal2vulkan`、标准 `rustup/` 和 `cargo/` 缓存（含 rust-src 和 crates 注册表）。
 
 `turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 在单一无特权构建容器内使用原生 `ld64-957.1` 编译链接 arm64e 动态库，并由 `macho-weak-self-binds.py` 修复弱自绑定。`graphics` 另外链接原生 Metal bundle，并用内置的固定版本 `rcodesign` 为 Metal bundle、`adreno-firmware` 和 `piano-metal-probe` 完成签名，输出位于 `graphics/`。
 

@@ -52,12 +52,12 @@ Linux 主机
 | 平面 1：板级契约与引导交接（Board Contract & Boot Handoff） | `boards/<板>/board.toml`、`boot/`、`firmware/` | `board.toml` 是物理地址、GPIO、总线、电压与时序的唯一真源；Stage 0、PMIC SDAM2 跨复位信箱、板级 UEFI / `UniXNU.efi` 与 `DarwinBoot` 生成 Apple 设备树并完成 EL1 交接，不修改原厂 XBL/TZ/Gunyah/ABL |
 | 平面 2：内核核心与 Darwin 26 ABI 边界（Kernel Core & Darwin 26 ABI Boundary） | `kernel/patches/<xnu 版本>/` | EL1 4 KiB 页 XNU 内核补丁序列（严格与 `series` 一一对应）；对齐 Darwin 26 / macOS 27.3 系统调用、描述符语义与 IOKit KPI/vtable 边界；调用者鉴权只走 UID 或 entitlement，绝不按进程名或全局沙盒豁免放行 |
 | 平面 3：SoC 互连、电源、温控与调度闭环平面（SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane） | `drivers/common/`、`drivers/soc/{thermal,power,adsp}/`、`kernel/` | 统一 RPMh 活跃/睡眠 TCS 缓存、PDC 唤醒路由、LLCC 与 Stage-1 SMMU 隔离；基于就绪队列与 QoS 的 CPU/GMU 协同调频、结温/壳温闭环温控与系统热通知桥接、双电池电量计和 USB 输入功率采样及 `s2idle` 电源轨塌缩 |
-| 平面 4：统一图形、显示与多媒体管线（Unified Graphics, Display & Media Pipeline） | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/{turnip,metal}/` | 围绕四项显式原语协同工作：`FenceTimeline`（单调 64 位栅栏序列、只读共享 memstore 与硬件中断唤醒，禁止驱动无超时 `assert_wait`）、`SwapChain`（硬件 VSync、多管线 DPU 扫描与 HiDPI 缩放）、`GpuVm`（一致性 Stage-1 SMMU 虚拟地址空间与确定性容量回收）、`ZeroCopySurface`（跨 Adreno 830 / Turnip / Metal、DPU 与 Iris VPU 3.5 VideoToolbox 的零拷贝 `IOSurface` 共享） |
+| 平面 4：统一图形、显示与多媒体管线（Unified Graphics, Display & Media Pipeline） | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/{metal-v2,turnip,metal}/` | 围绕四项显式原语协同工作：`FenceTimeline`（单调 64 位栅栏序列、只读共享 memstore 与硬件中断唤醒，禁止驱动无超时 `assert_wait`）、`SwapChain`（硬件 VSync、多管线 DPU 扫描与 HiDPI 缩放）、`GpuVm`（一致性 Stage-1 SMMU 虚拟地址空间与确定性容量回收）、`ZeroCopySurface`（跨 Adreno 830 / 原生 Metal V2 & Turnip V1、DPU 与 Iris VPU 3.5 VideoToolbox 的零拷贝 `IOSurface` 共享） |
 | 平面 5：原版用户态集成与零修改策略（Stock Userland Integration & Zero-Modification Policy） | `image/`、`userland/` | `macos` 分区上系统盘里的 Apple 系统卷保持原样只读（只写入卷组字段）；本项目所有框架、守护进程、固件与签名工具统一装入 `BOOT.BIN` 的只读项目映像与信任缓存叠加挂载，通过标准 macOS 服务与属性契约接入原版桌面栈 |
 
 ### 去补丁栈化规则
 
-`drivers/` 下全部驱动均为仓内直管 C/C++ 源码，不再以 `.patch` 补丁栈挂载外部驱动仓库；内核集合链接器脚本也已内置于 `tools/build-support/kc/`。保留的少量上游整树导入目录（如 `drivers/common/crypto/`、`image/apfs-tools/`、`userland/metal/NativeMetal/` 与 `userland/metal/macOS-DroidVM/`）在树根通过 `ORIGIN.toml` 写明来源提交，后续直接在源码树内迭代并用 `tools/upstream-diff` 核对上游变动。大型第三方项目 `metal2vulkan` 与 `Mesa` 不收进仓内，本项目对它们的改动分别以 `userland/metal/patches/` 与 `userland/turnip/patches/` 下的补丁序列维护，顺序只看 `series`。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
+`drivers/` 下全部驱动均为仓内直管 C/C++ 源码，不再以 `.patch` 补丁栈挂载外部驱动仓库；内核集合链接器脚本也已内置于 `tools/build-support/kc/`。保留的少量上游整树导入目录（如 `drivers/common/crypto/`、`image/apfs-tools/`、`userland/metal-v2/`、`userland/metal/NativeMetal/` 与 `userland/metal/macOS-DroidVM/`）在树根通过 `ORIGIN.toml` 写明来源提交，后续直接在源码树内迭代并用 `tools/upstream-diff` 核对上游变动。大型第三方项目 `metal2vulkan` 与 `Mesa` 不收进仓内，本项目对它们的改动分别以 `userland/metal/patches/`（按 `series` 顺序）与 `userland/turnip/patches/`（按文件名序）下的补丁序列维护。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
 
 ## 启动方式
 
@@ -107,9 +107,9 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 | 子系统 | 参照 | 实现 | 代码所在 |
 | --- | --- | --- | --- |
-| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；按目标内存图接管可用内存，16 GB 机型约 14.8 GiB（内存图在构建前从本机读出）；Sm8750Thermal 读取硬件温度、注册输入提频平台回调并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
+| CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；开机时由 UEFI/DarwinLoader 从 ABL 实时设备树动态计算内存表，16 GB 机型约 14.8 GiB 可用；Sm8750Thermal 读取硬件温度、注册输入提频平台回调并按负载调频，保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
 | 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
-| 显示与图形 | Metal、Turnip | Adreno 830 渲染，DPU 输出 3200×2136 画面，见 [HiDPI](hidpi.md) | `drivers/soc/gpu/`、`drivers/soc/display/` |
+| 显示与图形 | 原生 Metal V2、Turnip V1 | Adreno 830 原生零转译渲染（保留 Turnip V1 回退），DPU 输出 3200×2136 画面，见 [HiDPI](hidpi.md) | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/metal-v2/` |
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用 | `kernel/`、`image/` |
 | 触屏 | macOS: `IOHIDDevice`；Linux: `nt36532` | 控制器初始化、固件通信、原生多点触控 HID 输入及 `piano-osk` 自动屏幕键盘。单个电极的信号低于连通区域阈值的四倍时，不能开始或确认新触点。触点结束且丢帧后确认触屏已松开，基线才可继续更新。弱单点轻触可能漏报，电极持续偏高可能让丢帧后的输入一直无法恢复。 | `drivers/board/piano/touch/`、`userland/osk/` |
 | 主动笔 | NT36532 | 默认关闭笔扫描，调试模式仅记录笔数据。尚未向 macOS 发布独立的 HID 笔设备。 | `drivers/board/piano/touch/` |

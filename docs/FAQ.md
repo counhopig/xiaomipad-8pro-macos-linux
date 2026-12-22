@@ -28,7 +28,7 @@
 
 小米平板 8 Pro 上在有效 `EFI/DARWIN/IDENTITY.BIN` 环境下已实测通过 Apple 账户登录（登录确认本地密码时请勿在系统设置弹窗中途切换窗口，以免嵌套远程视图丢失键盘焦点）。App Store 下载和 iCloud 同步仍待独立验证，请保留本地备份。此移植暂不支持 iCloud 高级数据保护和 FileVault。
 
-系统在线更新也用不了：系统是在你的电脑上按固定的 macOS 版本组装的。本项目适配新的 macOS 版本后，需要重新安装才能换版本；[升级](INSTALL.md#升级)只更新本项目自己的组件。
+系统在线更新用不了：系统是在你的电脑上按固定的 macOS 版本组装的。本项目适配新的 macOS 版本后，可用[升级](INSTALL.md#升级)（`tools/install update`）在 RAM 维护环境中通过 `blkstream` 替换 System 与 Preboot 卷并完整保留 Data 卷与个人数据（切勿跨版本降级）。
 
 应用可以从开发者的网站下载 arm64 版本安装，包括只有 ad-hoc 签名的应用。x86 应用不能运行。
 

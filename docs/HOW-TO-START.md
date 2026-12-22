@@ -19,7 +19,7 @@
 | 默认密码 | **`admin`** | 首次进入系统后请在「系统设置 → 用户与群组」及时修改 |
 | 默认本机名 | `Xiaomi Pad 8 Pro (XXXX)` | 首次启动自动按 Wi-Fi MAC 后四位生成，可在「关于本机」修改 |
 | 触屏方向参数 | `piano-touch-flip=2` | 已内置于 `piano` 的 `BOOT.BIN`，适配 BOE 面板（`gpio100=1`） |
-| 菜单栏状态工具 | **`PianoStatus.app`** | 显示 CPU/内存/网速/双电池功耗/温控，可请求下一次启动已安装的系统 |
+| 菜单栏状态工具 | **`PianoStatus.app`** | 显示 CPU/内存/网速/快充功率与协议/双电池功耗/温控，内置充电上限与旁路切换、一键 Metal V1/V2 切换、旋转锁定及重启到 Android/Fastboot |
 | 外设与传感器检测 | **`HardwareDiag.app`** / `hardware-diag` | 图形界面提供光照、加速度计方向与霍尔读数，支持触控、按键、显示、音频回放、Wi-Fi 和 BLE 交互测试。命令行提供快照、Metal 自检和存储测速。 |
 
 > 如需在构建阶段自定义账号、密码或预装文件，可通过 `--recipe /path/to/recipe.toml` 覆盖默认值。
@@ -103,7 +103,7 @@ python3 tools/install \
 
 ### 4.2 预览后停止
 
-小米引导程序曾在通过 Fastboot 传输约 21 GiB 的 `disk.sparse` 时断连，旧流程此前已清空数据。样机使用独立的 RAM 维护环境流式传输完成安装。当前安装器没有这项功能，因此全新安装和只重装 macOS 都止于预览。不要逐条执行预览中的擦除或写入命令。
+小米引导程序曾在通过 Fastboot 传输约 21 GiB 的 `disk.sparse` 时断连，旧流程此前已清空数据。目前 `blkstream` 流式传输已集成至 `tools/install update`（用于已装系统在线替换 System 与 Preboot 卷并保留 Data），而全新安装和 `--keep-android-linux` 重装仍止于预览。不要逐条执行预览中的擦除或写入命令。
 
 安装器始终通过 Fastboot 在 RAM 中启动 v2 维护镜像。样机持久启动使用保留原厂内核和回滚索引的 v4 `boot_a`。RAM 中的 UEFI 试启动只能验证 UEFI 到 macOS 的路径。最终镜像的回读校验与断电冷启动需分别验证。
 
@@ -114,7 +114,7 @@ python3 tools/install \
 - **切换系统**　在 UniXNU 的 5 秒倒计时内选 `Android`，只影响下一次启动，默认系统仍为 macOS。也可以从 PianoStatus 请求下一次启动的系统。通过 `PianoStatus.app` 与 `PianoBootMailbox`（PMIC `PPID 0x071:0x48`）切换至 Android（A 槽）与 `Fastboot` 均已实机验证通过。
 - **交互测试**　从「应用程序」打开 `HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。
-- **更新**　使用相同布局重建安装包，按[升级说明](INSTALL.md#升级)预览 `tools/install update`。若系统盘身份不兼容，停止更新并保留原备份。
+- **更新**　使用相同布局重建安装包，按[升级说明](INSTALL.md#升级)预览并执行 `tools/install update`。系统卷一致时仅更新 ESP；跨版本升级时自动经 `blkstream` 替换 System 与 Preboot 并保留 Data 卷（禁止降级）。
 
 ---
 

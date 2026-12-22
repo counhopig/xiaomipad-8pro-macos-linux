@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# Building on Linux or Apple Silicon Macs
+# Building on Linux
 
 [中文](BUILD.md)
 
@@ -44,7 +44,7 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --per
 
 This produces `boot-esp-persistent.img` and a separate `BOOT.BIN`. The boot image contains the shim, board UEFI and ABL device tree. The bundle contains the KC, Apple device tree, the system disk's empty seed, project image and trust cache. The `boot` target also accepts `--esp` with an existing empty seed, project image and trust cache.
 
-On macOS, the boot image and `BOOT.BIN` for each mode are in the same published directory, `boot-esp-persistent/` or `boot-esp/`, under the output directory. Resolve that directory once when consuming both files. Each successful rebuild retains its previous generation in the build directory.
+Each build writes the matched `boot-esp-persistent.img` and `BOOT.BIN` pair under the output directory; use a fresh output directory to keep the previous generation intact.
 
 The ESP firmware uses its own `firmware-esp/` build tree and `piano-esp.fd` output. An existing output directory can supply the kernel, matching collection, graphics and system disk. The UFS reader sources are in `firmware/ufs-loader/`. UEFI identifies the read-only window by its ESP type GUID and `macos_esp` GPT name and opens `EFI/DARWIN/BOOT.BIN` on FAT32.
 
@@ -103,7 +103,7 @@ The desktop build finishes bundle metadata, signing and all file overlays before
 
 A Linux build host needs x86_64 QEMU with access to `/dev/kvm`, busybox-static, GNU tar, cpio, make, gcc-13, dpkg-deb, and the libelf runtime used by the kernel tools. The `desktop` and `volumes` targets fetch the guest kernel image, common headers and amd64 generic headers from a fixed Ubuntu snapshot, extract the three packages (about 31.5 MiB) into the output directory, and build the APFS module there. The host keeps its own kernel. For offline builds, place the three files named under `guest.debs` in `pins/image-tools.lock.toml` directly in `--inputs`. A disposable Linux guest reads and writes the local APFS images.
 
-macOS hosts cannot assemble or scan the system disk yet; see [Apple Silicon build host](#apple-silicon-build-host).
+System disk assembly and scanning run only on x86_64 Linux hosts; see [Apple Silicon build host](#apple-silicon-build-host).
 
 ```sh
 tools/build volumes --inputs /path/to/inputs --output /path/to/build
@@ -117,7 +117,9 @@ This writes `volumes/disk.img` (the system disk: an ISC container holding xART a
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal` compiles the in-tree Metal frontend and bridge sources (`userland/metal/NativeMetal`) and plugin entry point (`userland/metal/macOS-DroidVM`), and patches the pinned metal2vulkan with the series in `userland/metal/patches/series`. It produces the single-plane IOSurface frontend, plugin entry point, error reporter and arm64e Rust bridge archive. The three objects are under `metal/`, and the archive is under `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`. Online builds use the dated official Rust nightly and Cargo.lock. Offline inputs can include `git/metal2vulkan` and the standard `rustup/` and `cargo/` caches, including rust-src and the crate registry.
+`metal-v2` (the default zero-translation backend on `main`) builds the in-tree `userland/metal-v2/` stack (`AIR -> NIR -> IR3 -> PM4`, pinning Mesa `85fda3b` and Rust nightly in `pins/metal-v2.lock.toml`), links it with native `ld64-957.1` inside the single unprivileged build container, applies PAC trampoline rewriting, and signs `NativeAdrenoMetalV2.bundle` for staging into the read-only Project image and `graphics.trustcache`. Offline builds can supply `git/mesa-v2` alongside the shared `rustup/` and `cargo/` caches.
+
+`metal` (the Turnip V1 fallback path) compiles the in-tree Metal frontend and bridge sources (`userland/metal/NativeMetal`) and plugin entry point (`userland/metal/macOS-DroidVM`), and patches the pinned metal2vulkan with the series in `userland/metal/patches/series`. It produces the single-plane IOSurface frontend, plugin entry point, error reporter and arm64e Rust bridge archive. The three objects are under `metal/`, and the archive is under `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`. Online builds use the dated official Rust nightly and Cargo.lock. Offline inputs can include `git/metal2vulkan` and the standard `rustup/` and `cargo/` caches, including rust-src and the crate registry.
 
 `turnip-source` takes the pinned upstream Mesa, applies the series in `userland/turnip/patches` in order (each file names its origin) and prepares the native driver ABI headers under `turnip/mesa` and `turnip/abi`. Supply an optional mirror as `git/mesa`. The `turnip` target links the arm64e dylib with native `ld64-957.1` inside the single unprivileged build container and fixes weak self-binds via `macho-weak-self-binds.py`. `graphics` also links the native Metal bundle and signs the bundle, `adreno-firmware`, and `piano-metal-probe` with the container's pinned `rcodesign`, writing outputs under `graphics/`.
 

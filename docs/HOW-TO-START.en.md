@@ -19,7 +19,7 @@ Default desktop builds ship with:
 | Default password | **`admin`** | Change immediately in System Settings → Users & Groups |
 | Default hostname | `Xiaomi Pad 8 Pro (XXXX)` | Auto-generated from the last 4 hex digits of Wi-Fi MAC on first boot |
 | Touch orientation | `piano-touch-flip=2` | Built into `piano` `BOOT.BIN` for BOE panels (`gpio100=1`) |
-| Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/dual-battery/thermal HUD + one-click OS switching |
+| Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/fast-charge/dual-battery/thermal HUD, charge-limit & bypass controls, one-click Metal V1/V2 toggle, rotation lock, and restart to Android/Fastboot |
 | Hardware diagnostics | **`HardwareDiag.app`** / `hardware-diag` | The app shows light, accelerometer orientation and Hall readings, with interactive touch, keys, display, audio, Wi-Fi and BLE tests. The CLI provides snapshots, a Metal test and a storage benchmark. |
 
 > To customize the account name, password, or overlay files at build time, pass `--recipe /path/to/recipe.toml`.
@@ -103,7 +103,7 @@ On the tested 512 GB unit the plan leaves LUN0 partitions 1–33 intact. It rese
 
 ### 4.2 Stop after the preview
 
-Xiaomi ABL disconnected during a Fastboot transfer of a roughly 21 GiB `disk.sparse` after the original installer had erased data. The test tablet was installed with a separate RAM streaming tool. Until that method is integrated, both fresh installs and macOS reinstalls stop at preview. Never replay individual erase or flash commands from a plan.
+Xiaomi ABL disconnected during a Fastboot transfer of a roughly 21 GiB `disk.sparse` after the original installer had erased data. RAM-Linux `blkstream` streaming is integrated for `tools/install update` (in-place System + Preboot upgrades preserving Data), while fresh installs and `--keep-android-linux` reinstalls remain preview-only. Never replay individual erase or flash commands from a plan.
 
 The installer always boots the v2 maintenance image in RAM via Fastboot. The test tablet boots from a v4 `boot_a` that preserves the stock kernel and rollback index. The RAM trial checks the path from UEFI to macOS. Final image readback and cold boot require separate verification.
 
@@ -114,7 +114,7 @@ The installer always boots the v2 maintenance image in RAM via Fastboot. The tes
 - **Switch systems** by choosing `Android` during UniXNU’s five-second countdown. The choice lasts for one boot. macOS remains the default. PianoStatus can also request the next system. Switching to Android (slot A) and `Fastboot` via `PianoStatus.app` and `PianoBootMailbox` (PMIC `PPID 0x071:0x48`) is verified on hardware.
 - **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
 - **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing.
-- **Updates** require a bundle for the same layout. Preview `tools/install update` as described in [Upgrade](INSTALL.en.md#upgrade). Stop if the system volume identities differ and keep your backups.
+- **Updates** require a bundle for the same layout. Preview and run `tools/install update` as described in [Upgrade](INSTALL.en.md#upgrade): matching system volumes update only the ESP, while newer macOS builds stream updated System and Preboot volumes over `blkstream` and preserve Data (never downgrade).
 
 ---
 

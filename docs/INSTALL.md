@@ -32,7 +32,7 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 检查本机磁盘容量、原厂保护分区、`userdata` 起点及分配方案。示例中 16 GiB 是 Android 数据区大小。**预览后停止，不要照抄计划中的擦除或刷写命令。**
 
-样机的引导程序在传输约 21 GiB 稀疏系统盘时断连，旧流程在传输前已擦除数据。实际装机使用单独的 RAM 流式传输工具。当前仓库尚未集成这条传输路径。安装器始终通过 Fastboot 在 RAM 中启动 v2 维护镜像。将其写入 `boot_a` 曾导致引导程序切槽。独立 v2 Stage 0 镜像的格式和回滚索引与原厂 v4 镜像不同，未在本机验证持久启动。
+样机的引导程序在传输约 21 GiB 稀疏系统盘时断连，旧流程在传输前已擦除数据。RAM 维护环境的 `blkstream` 流式写入当前仅接入 `tools/install update`（在已有 APFS 容器内替换 System 与 Preboot 卷），尚未接入全新安装与重装路径。安装器始终通过 Fastboot 在 RAM 中启动 v2 维护镜像。将其写入 `boot_a` 曾导致引导程序切槽。独立 v2 Stage 0 镜像的格式和回滚索引与原厂 v4 镜像不同，未在本机验证持久启动。
 
 ## 升级
 
