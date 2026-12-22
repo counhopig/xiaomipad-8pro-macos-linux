@@ -95,7 +95,7 @@ inline void emitLines(const char *prefix, const char *text, Emit &&emit)
 }
 
 template <typename Emit>
-inline void vemitf(const char *prefix, Emit &&emit, const char *fmt, va_list ap)
+__attribute__((noinline)) inline void vemitf(const char *prefix, Emit &&emit, const char *fmt, va_list ap)
 {
   char buf[kFormatBufSize];
   const int n = vsnprintf(buf, sizeof(buf), fmt, ap);
@@ -104,17 +104,17 @@ inline void vemitf(const char *prefix, Emit &&emit, const char *fmt, va_list ap)
 }
 
 #ifdef PIANO_LOG_HAVE_IOLOG
-inline void logLine(const char *prefix, const char *text)
+__attribute__((noinline)) inline void logLine(const char *prefix, const char *text)
 {
   emitLines(prefix, text, [](const char *line) { IOLog("%s\n", line); });
 }
 
-inline void vlogf(const char *prefix, const char *fmt, va_list ap)
+__attribute__((noinline)) inline void vlogf(const char *prefix, const char *fmt, va_list ap)
 {
   vemitf(prefix, [](const char *line) { IOLog("%s\n", line); }, fmt, ap);
 }
 
-__attribute__((format(printf, 2, 3))) inline void logf(const char *prefix, const char *fmt, ...)
+__attribute__((noinline, format(printf, 2, 3))) inline void logf(const char *prefix, const char *fmt, ...)
 {
   va_list ap;
   va_start(ap, fmt);

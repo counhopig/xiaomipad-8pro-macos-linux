@@ -726,7 +726,7 @@ bool descriptor(Client *c,const Header &h,const uint8_t *m,uint32_t n,contract::
     IOLog("Sm8750VideoVT V9d: HEVC decline pid %d request %llu size %ux%u native-reserve 0 before-PAS-HFI 1 status %d\n",c->pid,h.request,r.width,r.height,kUnsupported);
   return valid;
 }
-void attributes(Session *s,uint32_t codedW,uint32_t codedH) {
+__attribute__((noinline)) void attributes(Session *s,uint32_t codedW,uint32_t codedH) {
   Plist *p=new Plist();if(!p){failure(s,10,kNoMemory);return;}
   uint8_t b[768];
   const int attrs=contract::pixelBufferAttributes(*p,s->config.s.width,s->config.s.height,codedW,codedH,s->config.pixelFormat(),s->config.depth);
@@ -740,19 +740,22 @@ void attributes(Session *s,uint32_t codedW,uint32_t codedH) {
 }
 // dsta, or dsts for a tile session, which first tells the guest (TDsr, one way as 26C5035r's host 0x1972097c4 sends it)
 // the canvas it writes and the tiles it takes.
-int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
+__attribute__((noinline)) int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
   IOLockLock(s->lock);const bool started=s->started||s->stopping;IOLockUnlock(s->lock);if(started)return kBadState;
   contract::FormatReport r;if(!descriptor(s->client,h,m,n,r,&s->config)||s->config.format()!=s->selectedCodec)return kUnsupported;
-  uint8_t requirements[1024];Writer w(requirements,sizeof requirements);
+  uint8_t *requirements=tiles?static_cast<uint8_t *>(IOMalloc(1024)):nullptr;
+  if(tiles&&!requirements)return kNoMemory;
+  Writer w(requirements,tiles?1024u:0u);
   if(tiles){
-    Plist *p=new Plist();if(!p)return kNoMemory;
+    Plist *p=new Plist();if(!p){IOFree(requirements,1024);return kNoMemory;}
     const int cba=contract::canvasAttributes(*p,s->config.pixelFormat());
     const int tdr=contract::tileRequirements(*p,*sm8750video::caps::findById(s->config.codec()));
     w.header(cc("TDsr"),0,s->uuid,0);w.plist(cc(",cba"),*p,cba);w.plist(cc(",tdr"),*p,tdr);delete p;
-    if(!w.ok())return kNoMemory;
+    if(!w.ok()){IOFree(requirements,1024);return kNoMemory;}
   }
-  const int rc=sm8750_video_native_open(&s->native);if(rc)return rc==-16?kNotAvailableNow:kDecodeError;
+  const int rc=sm8750_video_native_open(&s->native);if(rc){if(requirements)IOFree(requirements,1024);return rc==-16?kNotAvailableNow:kDecodeError;}
   if(const int prc=sm8750_video_native_prepare(s->native,&s->config)){
+    if(requirements)IOFree(requirements,1024);
     s->closeError=sm8750_video_native_close(s->native);s->native=0;return prc==-16?kNotAvailableNow:kDecodeError;
   }
   const auto initAttr=sm8750video::zerocopy::directAttributes(s->config.s.width,s->config.s.height,
@@ -760,9 +763,9 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
   s->dpbaExtRight=initAttr.extendedPixelsRight;
   s->dpbaExtBottom=initAttr.extendedPixelsBottom;
   s->tiles=tiles;s->started=true;s->workerRunning=true;thread_t t=nullptr;
-  if(kernel_thread_start(worker,s,&t)!=KERN_SUCCESS){s->workerRunning=false;s->stopping=true;s->closeError=sm8750_video_native_close(s->native);s->native=0;return kNoMemory;}
+  if(kernel_thread_start(worker,s,&t)!=KERN_SUCCESS){if(requirements)IOFree(requirements,1024);s->workerRunning=false;s->stopping=true;s->closeError=sm8750_video_native_close(s->native);s->native=0;return kNoMemory;}
   thread_deallocate(t);
-  if(tiles)send(s->client,w,requirements);else attributes(s,s->config.s.codedWidth,s->config.s.codedHeight);
+  if(tiles){send(s->client,w,requirements);IOFree(requirements,1024);}else attributes(s,s->config.s.codedWidth,s->config.s.codedHeight);
   IOLog("Sm8750VideoVT V11: %s native session %u %ux%u codec %08x profile %u level %u depth %u\n",tiles?"dsts tile":"dsta",
         s->native,s->config.s.width,s->config.s.height,s->config.format(),s->config.s.profile,s->config.s.level,s->config.depth);
   return 0;
@@ -842,7 +845,7 @@ int queue(Session *s,const uint8_t *m,uint32_t n,uint64_t request,contract::Inpu
   }
   return rc;
 }
-void inventory(Client *c,const Header &h) {
+__attribute__((noinline)) void inventory(Client *c,const Header &h) {
   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[4096];int entries[sm8750video::caps::kCodecCount]={};
   const bool ready=sm8750_video_native_ready();
   unsigned n=0;
@@ -856,7 +859,7 @@ void inventory(Client *c,const Header &h) {
   Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.plist(h.type==cc("decs")?cc(",dec"):cc(",enc"),*p,list);w.u32(cc(",ver"),6);send(c,w,b);delete p;
   IOLog("Sm8750VideoVT V11: inventory version6 avc1 hvc1 vp09 av01 ready %u count %u rating400 (pid %d)\n",unsigned(ready),n,c->pid);
 }
-void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
+__attribute__((noinline)) void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   int32_t codec=0,version=0;
   const sm8750video::caps::CodecCaps *ccaps = paramS32(m,n,cc(",cod"),codec) ? sm8750video::caps::findByFourcc(uint32_t(codec)) : nullptr;
   const bool supported=ccaps&&paramS32(m,n,cc(",ver"),version)&&version==6&&sm8750_video_native_ready();
@@ -867,7 +870,7 @@ void capabilities(Client *c,const Header &h,const uint8_t *m,uint32_t n){
   IOLog("Sm8750VideoVT V11: dcap codec %08x version6 maxLevel %u maxBits %u (pid %d)\n",
         uint32_t(codec),ccaps->maxLevel,ccaps->maxBitDepth,c->pid);
 }
-void properties(Client *c,const Header &h,bool value) {
+__attribute__((noinline)) void properties(Client *c,const Header &h,bool value) {
   Plist *p=new Plist();if(!p){status(c,h,kNoMemory);return;}uint8_t b[512];int root;
   if(value){
     Session *s=find(c,h.uuid);bool hardware=false;

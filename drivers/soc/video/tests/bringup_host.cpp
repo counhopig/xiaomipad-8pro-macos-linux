@@ -1944,6 +1944,19 @@ static void testZeroCopyLifecycle()
     CHECK(x.m->count("smmu global-sync") == gsyncPreEvict);
     CHECK(x.b->unbindAllExternalBuffers(lease, rel, true) == kOk);
     for (unsigned i = 0; i < 5; ++i) CHECK(pins[i].released);
+    // Dirty remaining counters and an entry to ensure Slots::clear() resets every field in place.
+    lease.extSlots.hits = 7;
+    lease.extSlots.leaked = 2;
+    lease.extSlots.tlbFailures = 3;
+    lease.extSlots.entries[0].active = true;
+    lease.extSlots.entries[0].iova = 0x1000;
+    CHECK(x.b->releaseResidentSession(lease) == kOk);
+    CHECK(lease.extSlots.window.count == 0 && lease.extSlots.window.stride == 0 &&
+          lease.extSlots.activeCount() == 0 && !lease.extSlots.entries[0].active &&
+          lease.extSlots.entries[0].iova == 0 && lease.extSlots.clock == 0 &&
+          lease.extSlots.hits == 0 && lease.extSlots.misses == 0 &&
+          lease.extSlots.evictions == 0 && lease.extSlots.restored == 0 &&
+          lease.extSlots.leaked == 0 && lease.extSlots.tlbFailures == 0);
   }
 }
 
