@@ -9,9 +9,10 @@
 ![board](https://img.shields.io/badge/board-Xiaomi%20Pad%208%20Pro%20%28piano%29-blue)
 ![status](https://img.shields.io/badge/macOS%2027.3-Native%20Metal%20V2-brightgreen)
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
+[![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#交流群)
 [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[交给 AI Agent 上手](#交给-ai-agent-上手) · [快速上手（How to Start）](docs/HOW-TO-START.md) · [硬件支持状态](#硬件支持状态) · [默认账户与内置工具](#默认账户与内置工具) · [上游致谢](#上游项目与致谢) · [许可与免责声明](#许可与免责声明) · [English](README.en.md)
+[交给 AI Agent 上手](#交给-ai-agent-上手) · [快速上手（How to Start）](docs/HOW-TO-START.md) · [硬件支持状态](#硬件支持状态) · [默认账户与内置工具](#默认账户与内置工具) · [上游致谢](#上游项目与致谢) · [交流群](#交流群) · [许可与免责声明](#许可与免责声明) · [English](README.en.md)
 
 </div>
 
@@ -152,6 +153,18 @@ python3 -m unittest tests.boot.test_memory_map tests.boot.test_dynamic_memory \
 ```
 
 更多底层文档见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/BUILD.md](docs/BUILD.md) 与 [docs/FAQ.md](docs/FAQ.md)。
+
+---
+
+## 交流群
+
+欢迎加入小米平板 8 Pro 原生 macOS 交流群，一起交流构建经验、实机测试反馈与日常使用技巧：
+
+- **QQ 交流群**：**`1138820925`**
+
+<div align="center">
+  <img src="docs/images/qq-group.jpg" width="260" alt="小米平板 8 Pro macOS QQ 交流群 1138820925" />
+</div>
 
 ---
 

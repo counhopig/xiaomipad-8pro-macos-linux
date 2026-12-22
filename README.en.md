@@ -9,9 +9,10 @@
 ![board](https://img.shields.io/badge/board-Xiaomi%20Pad%208%20Pro%20%28piano%29-blue)
 ![status](https://img.shields.io/badge/macOS%2027.3-Native%20Metal%20V2-brightgreen)
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
+[![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#community)
 [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[Paste to AI Agent](#paste-this-to-your-ai-agent) · [How to Start](docs/HOW-TO-START.en.md) · [Hardware Status](#hardware-support-status) · [Default Account & Tools](#default-account--built-in-tools) · [Upstream Credits](#upstream-projects--credits) · [License](#license--disclaimer) · [中文](README.md)
+[Paste to AI Agent](#paste-this-to-your-ai-agent) · [How to Start](docs/HOW-TO-START.en.md) · [Hardware Status](#hardware-support-status) · [Default Account & Tools](#default-account--built-in-tools) · [Upstream Credits](#upstream-projects--credits) · [Community](#community) · [License](#license--disclaimer) · [中文](README.md)
 
 </div>
 
@@ -152,6 +153,18 @@ python3 -m unittest tests.boot.test_memory_map tests.boot.test_dynamic_memory \
 ```
 
 See also [docs/ARCHITECTURE.en.md](docs/ARCHITECTURE.en.md), [docs/BUILD.en.md](docs/BUILD.en.md), and [docs/FAQ.en.md](docs/FAQ.en.md).
+
+---
+
+## Community
+
+Join the Xiaomi Pad 8 Pro native macOS community group to share build tips, hardware test reports, and daily-use feedback:
+
+- **QQ Group**: **`1138820925`**
+
+<div align="center">
+  <img src="docs/images/qq-group.jpg" width="260" alt="Xiaomi Pad 8 Pro macOS QQ Group 1138820925" />
+</div>
 
 ---
 
