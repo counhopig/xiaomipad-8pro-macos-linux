@@ -133,6 +133,7 @@
 #include "TouchInject.h"
 #include "TouchScreenHid.h"
 #include "TouchNative.h"
+#include "TouchDisplaySync.h"   // NativeGopDisplay IOMFBUUID reader and displayUUID sync latch
 #include "Se2Bus.h"
 #include "PianoTouchCalibration.h"   // generated (tooling/k27/gen-touch-calibration.py) into the ignored out/ tree
 #include "SmmuStream.h"
@@ -477,34 +478,6 @@ uint32_t smmuRead(uint32_t off) { return rd32(gSmmu.va + off); }
 
 }  // namespace
 
-// The panel's display UUID: NativeGopDisplay's IOMFBUUID on the instance that drives the panel (not D6's, whose personality carries the
-// role piano-dp-fake): the UUID WindowServer gives that display (CGDisplayCreateUUIDFromDisplayID; touch-native2 read the same string).
-namespace {
-bool panelDisplayUuid(char *out, size_t size)
-{
-  bool found = false;
-  OSDictionary *match = IOService::serviceMatching("NativeGopDisplay");
-  if (!match) return false;
-  if (OSIterator *it = IOService::getMatchingServices(match)) {
-    while (OSObject *o = it->getNextObject()) {
-      IOService *svc = OSDynamicCast(IOService, o);
-      if (!svc) continue;
-      const OSString *role = OSDynamicCast(OSString, svc->getProperty("NativeGopDisplayRole"));
-      if (role && (role->isEqualTo("piano-dp-fake") || role->isEqualTo("sm8750-dp-fake"))) continue;
-      const OSString *u = OSDynamicCast(OSString, svc->getProperty("IOMFBUUID"));
-      if (u && screenUuidValid(u->getCStringNoCopy())) {
-        strlcpy(out, u->getCStringNoCopy(), size);
-        found = true;
-        break;
-      }
-    }
-    it->release();
-  }
-  match->release();
-  return found;
-}
-}  // namespace
-
 // --------------------------------------------------------------------------------------------------------------- the HID device
 // The IOHIDDevice subclass of package/PianoInput's PianoHIDDevice and PianoKeyboard's PianoKeyboardHID (UPSTREAM) with the
 // pointer descriptor of TouchHid.h (made for the scroll resolution and the pinch's modifiers before start).
@@ -680,7 +653,8 @@ class PianoTouch : public IOService {
   volatile int fNativeUuidOnService = -1;
   volatile uint32_t fNativeRepublishes = 0, fNativeDropped = 0;
   const char *volatile fNativeUuidSource = "none";
-  uint64_t fNativeDeferredMs = 0, fNativeDeferredTryMs = 0;   // the touch screen waits for the panel's display UUID (frame thread)
+  IOService *fNativeEventService = nullptr;   // retained under fScreenLock
+  touchdisplay::DisplayUuidLatch fDisplayUuidLatch;
   BusKind fBus = BusKind::none;
   geni_spi fSpi = {};
   IOBufferMemoryDescriptor *fDma = nullptr;
@@ -791,7 +765,7 @@ class PianoTouch : public IOService {
   static bool amdPublished(void *target, void *refCon, IOService *service, IONotifier *notifier);
   bool publishNative(bool first);
   int republishNative(const char *uuid);
-  void nativeDeferred(uint64_t now);
+  void syncDisplayUuid();
   void deliverNative(const NativeOut &o);
   bool sendNative(const uint8_t *bytes);
   void flushReleases();
@@ -915,17 +889,13 @@ bool PianoTouch::start(IOService *provider)
   // The native touch screen (piano-touch-native=1|2; machdep.piano_touch_native).
   if (gArgs.native && gArgs.level >= 2) {
     fScreenLock = IOLockAlloc();
-    if (gArgs.nativeUuid[0]) {
+    if (!fScreenLock) note("native: FAILED: no lock: no touch screen");
+    else if (gArgs.nativeUuid[0]) {
       strlcpy(fNativeUuid, gArgs.nativeUuid, sizeof fNativeUuid);
       fNativeUuidSource = "piano-touch-native-uuid";
-    } else if (panelDisplayUuid(fNativeUuid, sizeof fNativeUuid)) {
-      fNativeUuidSource = "NativeGopDisplay";
-    }
-    if (!fScreenLock) note("native: FAILED: no lock: no touch screen");
-    else if (fNativeUuid[0]) publishNative(true);
-    else {
-      fNativeDeferredMs = nowMs();
-      note("native: the panel's display UUID (NativeGopDisplay IOMFBUUID) is not there yet: the touch screen waits for it (at most 60 s)");
+      publishNative(true);
+    } else {
+      note("native: waiting for NativeGopDisplay publish notification for displayUUID");
     }
   }
   else if (gArgs.native) note("native: piano-touch-native=%u needs piano-touch=2: no touch screen", gArgs.native);
@@ -1581,6 +1551,15 @@ bool PianoTouch::eventServicePublished(void *target, void *, IOService *service,
       } else {
         self->fNativeUuidOnService = 0;
       }
+      if (self->fScreenLock) {
+        IOService *prevEv = nullptr;
+        service->retain();
+        IOLockLock(self->fScreenLock);
+        prevEv = self->fNativeEventService;
+        self->fNativeEventService = service;
+        IOLockUnlock(self->fScreenLock);
+        OSSafeReleaseNULL(prevEv);
+      }
       note("native: event service %s published on the touch screen: DisplayIntegrated %d, Built-In %d, collection dispatch %d, primary "
            "usage %#x/%#x, displayUUID %s", self->fNativeDriver, self->fNativeDispInt, self->fNativeBuiltIn, self->fNativeCollection,
            self->fNativePage, self->fNativeUsage, self->fNativeUuidOnService == 1 ? self->fNativeUuid : "none");
@@ -1917,27 +1896,44 @@ bool PianoTouch::publishNative(bool first)
   return true;
 }
 
-// The frame thread while the touch screen waits for the panel's display UUID: a look every 500 ms; after 60 s it is published without one
-// (touch-native1's state: WindowServer then delivers no touch; logged).
-void PianoTouch::nativeDeferred(uint64_t now)
+// Synchronize displayUUID received from NativeGopDisplay's publish notification on the frame thread when idle.
+void PianoTouch::syncDisplayUuid()
 {
-  if (trackerLive(fTracker) || !gestureIdle(fGesture) || !mtIdle(fMt)) return;
-  if (now - fNativeDeferredTryMs < 500) return;
-  fNativeDeferredTryMs = now;
+  if (!fScreenLock || trackerLive(fTracker) || !gestureIdle(fGesture) || !mtIdle(fMt)) return;
+  IOLockLock(fScreenLock);
+  const bool busy = fScreenReplacing || fScreenInputBusy || !nativeIdle(fNative) || fNativeDelivery.retry;
+  IOLockUnlock(fScreenLock);
+  if (busy) return;
   char uuid[sizeof fNativeUuid] = {};
-  if (panelDisplayUuid(uuid, sizeof uuid)) {
-    IOLockLock(fScreenLock);
+  if (!fDisplayUuidLatch.takePending(fScreenLock, uuid, sizeof uuid)) return;
+  IOLockLock(fScreenLock);
+  if (fScreenReplacing) {
+    IOLockUnlock(fScreenLock);
+    __atomic_store_n(&fDisplayUuidLatch.pending, 1u, __ATOMIC_RELEASE);
+    return;
+  }
+  PianoTouchScreen *screen = fScreen;
+  IOService *evSvc = fNativeEventService;
+  const bool needPublish = (screen == nullptr);
+  const bool changed = strcmp(fNativeUuid, uuid) != 0;
+  if (needPublish || changed) {
     strlcpy(fNativeUuid, uuid, sizeof fNativeUuid);
     fNativeUuidSource = "NativeGopDisplay";
-    IOLockUnlock(fScreenLock);
-    note("native: the panel's display UUID is there after %llu ms", (unsigned long long)(now - fNativeDeferredMs));
-  } else if (now - fNativeDeferredMs < 60000) {
-    return;
-  } else {
-    note("native: no display UUID of the panel after 60 s: the touch screen is published without one (no touch will reach an app)");
   }
-  __atomic_store_n(&fNativeDeferredMs, 0, __ATOMIC_RELAXED);
-  publishNative(true);
+  if (!needPublish && changed) {
+    if (screen) screen->retain();
+    if (evSvc) evSvc->retain();
+  }
+  IOLockUnlock(fScreenLock);
+  if (needPublish) {
+    publishNative(true);
+  } else if (changed) {
+    const int onSvc = touchdisplay::updateScreenDisplayUuid(screen, evSvc, uuid);
+    if (onSvc >= 0) fNativeUuidOnService = onSvc;
+    note("native: synchronized displayUUID %s from NativeGopDisplay (event service %d)", uuid, onSvc);
+    OSSafeReleaseNULL(evSvc);
+    OSSafeReleaseNULL(screen);
+  }
 }
 
 // Root's "uuid=U": the touch screen published again with the display UUID (WindowServer and BackBoard read a service's displayUUID
@@ -1954,9 +1950,12 @@ int PianoTouch::republishNative(const char *uuid)
   }
   fScreenReplacing = true;
   fScreen = nullptr;
+  IOService *oldEv = fNativeEventService;
+  fNativeEventService = nullptr;
   strlcpy(fNativeUuid, uuid, sizeof fNativeUuid);
   fNativeUuidSource = "uuid=";
   IOLockUnlock(fScreenLock);
+  OSSafeReleaseNULL(oldEv);
   fNativeUuidOnService = -1;
   fNativeDriver = "none";
   old->terminate();
@@ -2086,7 +2085,7 @@ void PianoTouch::nativeStatus(char *out, size_t size)
          fNative.maxFingers, fNativeSwitches, fSent, fGesture.taps, fRotation.shown);
   append(out, size, used, " uuid=%s uuidsrc=%s uuidservice=%d republishes=%u dropped=%u deferred=%u", fNativeUuid[0] ? fNativeUuid : "none",
          fNativeUuidSource, fNativeUuidOnService, fNativeRepublishes, fNativeDropped,
-         __atomic_load_n(&fNativeDeferredMs, __ATOMIC_RELAXED) ? 1u : 0u);
+         fDisplayUuidLatch.hasPending() ? 1u : 0u);
   if (fScreenLock) IOLockUnlock(fScreenLock);
   // The serving thread publishes fPin after armIrq(). The slot generation counts GPIO162
   // deliveries in the handler, plus one waiter kick if the shared line trips.
@@ -2493,12 +2492,26 @@ void PianoTouch::serve()
     note("frames: piano-touch-noedge=%u: also read without an announced frame (busy %u ms after the last read, at rest %u ms, with the "
          "display off %u ms), the rules before 2026-11-12 (A/B only)", pace.blindMs, pace.noEdgeMs(false), pace.noEdgeMs(true), kMutedReadMs);
   fPower.followDisplay = gArgs.display != 0;
+  const bool watchUuid = gArgs.native && gArgs.level >= 2 && fScreenLock && !gArgs.nativeUuid[0];
+  if (fPower.followDisplay || watchUuid) {
+    sm8750display::Follow::PublishedCallback onPublished = watchUuid
+        ? +[](void *context, IOService *display) {
+            auto *self = static_cast<PianoTouch *>(context);
+            if (self->fDisplayUuidLatch.record(display, self->fScreenLock, &self->fScreen))
+              self->fWake.kick();
+          }
+        : nullptr;
+    fDisplayFollow.start(
+        [](void *context, int state) {
+          auto *self = static_cast<PianoTouch *>(context);
+          if (self->fPower.followDisplay && state == sm8750display::kOn &&
+              __atomic_exchange_n(&self->fDarkDisplayResume, 0u, __ATOMIC_ACQ_REL))
+            self->displayKick();
+        },
+        this,
+        onPublished);
+  }
   if (fPower.followDisplay) {
-    fDisplayFollow.start([](void *context, int state) {
-      auto *self = static_cast<PianoTouch *>(context);
-      if (state == sm8750display::kOn && __atomic_exchange_n(&self->fDarkDisplayResume, 0u, __ATOMIC_ACQ_REL))
-        self->displayKick();
-    }, this);
     fMutedDark.start(pianocompat::dark::kSlotTouch, [](void *context) {
       auto *self = static_cast<PianoTouch *>(context);
       if (self->fMutedDark.active()) __atomic_store_n(&self->fDarkDisplayResume, 1u, __ATOMIC_RELEASE);
@@ -2554,7 +2567,7 @@ void PianoTouch::serve()
       if (!back) note("recovery: controller unavailable, retry in %u s", kWatchdogRetryMs / 1000);
       continue;
     }
-    if (__atomic_load_n(&fNativeDeferredMs, __ATOMIC_RELAXED)) nativeDeferred(now);
+    if (fDisplayUuidLatch.hasPending()) syncDisplayUuid();
     now = nowMs();
     if (fFramesStopped) {   // wait for the retry deadline or a power transition
       const uint32_t seen = fWake.now();
