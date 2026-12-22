@@ -620,6 +620,70 @@ void testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp()
     }
 }
 
+void testCpuDdrVoterAndVote()
+{
+    CpuDdrVoter voter;
+    // Idle desktop and interactive UI floor keep CPU DDR vote strictly at 0 (falls back to idle L5).
+    for (unsigned i = 0; i < 10; ++i)
+        CHECK(voter.step(kPerfOpps[4], kPrimeOpps[0], false) == 0u);
+    CHECK(voter.step(kPerfOpps[7], kPrimeOpps[3], false) == 0u);  // 1.78 GHz / 1.69 GHz interactive floor
+    CHECK(voter.step(kPerfOpps[10], kPrimeOpps[5], false) == 0u); // 2.40 GHz / 2.25 GHz (below solo/high threshold)
+
+    // Single-cluster high load raises within 1 tick (100 ms) to L8.
+    CHECK(voter.step(kPerfOpps[11], kPrimeOpps[0], false) == kCpuDdrL8Kbps);  // Perf >= 2.745 GHz
+    // Brief 2-tick idle dip holds L8 (no thrash).
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == kCpuDdrL8Kbps);
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == kCpuDdrL8Kbps);
+    // 3rd consecutive idle tick drops cleanly to 0.
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == 0u);
+
+    // Prime >= 2.5 GHz alone -> L8; Prime >= 2.5 GHz + Perf >= 2.4 GHz -> L9; Prime >= 3.32 GHz + Perf >= 2.4 GHz -> L10.
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[7], false) == kCpuDdrL8Kbps);
+    CHECK(voter.step(kPerfOpps[10], kPrimeOpps[7], false) == kCpuDdrL9Kbps);
+    CHECK(voter.step(kPerfOpps[10], kPrimeOpps[11], false) == kCpuDdrL10Kbps);
+
+    // Stepping down across fluctuating lower levels drops to the highest demand seen in the 3-tick window.
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[7], false) == kCpuDdrL10Kbps);   // raw L8
+    CHECK(voter.step(kPerfOpps[10], kPrimeOpps[7], false) == kCpuDdrL10Kbps);  // raw L9
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == kCpuDdrL9Kbps);    // raw 0 -> drops to peak L9
+
+    // Recovering to >= active cancels the down counter.
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == kCpuDdrL9Kbps);
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == kCpuDdrL9Kbps);
+    CHECK(voter.step(kPerfOpps[10], kPrimeOpps[7], false) == kCpuDdrL9Kbps);
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == kCpuDdrL9Kbps);
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == kCpuDdrL9Kbps);
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[0], false) == 0u);
+
+    // Suppression (lowPowerMode, Serious/Critical thermal stage, display off) withdraws to 0 immediately.
+    CHECK(voter.step(kPerfOpps[15], kPrimeOpps[15], false) == kCpuDdrL10Kbps);
+    CHECK(voter.step(kPerfOpps[15], kPrimeOpps[15], true) == 0u);
+    CHECK(voter.activeKbps == 0u && voter.downTicks == 0u && voter.downPeakKbps == 0u);
+    // Clearing suppression with low CPU stays at 0; high CPU raises on tick 1.
+    CHECK(voter.step(kPerfOpps[2], kPrimeOpps[0], false) == 0u);
+    CHECK(voter.step(kPerfOpps[0], kPrimeOpps[11], false) == kCpuDdrL9Kbps);
+
+    // CpuDdrVote deduplicates repeats and retries failed votes (including failed 0 withdrawals).
+    CpuDdrVote vote;
+    bool online = false;
+    unsigned calls = 0;
+    uint32_t lastSent = UINT32_MAX;
+    auto send = [&](uint32_t kbps) { ++calls; lastSent = kbps; return online; };
+    vote.update(kCpuDdrL10Kbps, send);
+    CHECK(calls == 1 && lastSent == kCpuDdrL10Kbps && vote.acceptedKbps == 0u);
+    online = true;
+    vote.update(kCpuDdrL10Kbps, send);
+    CHECK(calls == 2 && vote.acceptedKbps == kCpuDdrL10Kbps);
+    vote.update(kCpuDdrL10Kbps, send);
+    CHECK(calls == 2);
+    online = false;
+    vote.update(0u, send);
+    CHECK(calls == 3 && lastSent == 0u && vote.acceptedKbps == kCpuDdrL10Kbps);
+    online = true;
+    vote.update(0u, send);
+    CHECK(calls == 4 && lastSent == 0u && vote.acceptedKbps == 0u);
+}
+
 #include "registered_callbacks.inc"
 
 }  // namespace
@@ -650,5 +714,6 @@ int main()
     registered_callbacks::testDropWithoutIdleAndBackgroundFloorExclusion();
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
+    testCpuDdrVoterAndVote();
     return 0;
 }

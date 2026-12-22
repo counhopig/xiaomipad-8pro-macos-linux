@@ -238,6 +238,71 @@ struct GpuVote {
     }
 };
 
+// Dynamic CPU-driven host DDR floor policy (Sm8750Thermal 100 ms poll -> Sm8750Gpu "sm8750-ddr-floor").
+// Levels match SM8750_GPU_DDR_KBPS indices 8..10 so pure CPU memory-bound workloads escape idle_ddr_level=5
+// (6,671,875 kBps) while idle desktop stays strictly at 0 (falling back to L5).
+constexpr uint32_t kCpuDdrL8Kbps = 12449218u;   // 12.45 GB/s
+constexpr uint32_t kCpuDdrL9Kbps = 14398437u;   // 14.40 GB/s
+constexpr uint32_t kCpuDdrL10Kbps = 16500000u;  // 16.50 GB/s
+constexpr uint32_t kCpuDdrPerfHighKhz = 2400000u;
+constexpr uint32_t kCpuDdrPerfSoloKhz = 2745600u;
+constexpr uint32_t kCpuDdrPrimeHighKhz = 2500000u;
+constexpr uint32_t kCpuDdrPrimePeakKhz = 3321600u;
+
+inline uint32_t cpuDdrRawTarget(uint32_t perfKhz, uint32_t primeKhz)
+{
+    if (primeKhz >= kCpuDdrPrimePeakKhz && perfKhz >= kCpuDdrPerfHighKhz) return kCpuDdrL10Kbps;
+    if (primeKhz >= kCpuDdrPrimePeakKhz ||
+        (primeKhz >= kCpuDdrPrimeHighKhz && perfKhz >= kCpuDdrPerfHighKhz)) return kCpuDdrL9Kbps;
+    if (primeKhz >= kCpuDdrPrimeHighKhz || perfKhz >= kCpuDdrPerfSoloKhz) return kCpuDdrL8Kbps;
+    return 0u;
+}
+
+// Asymmetric hysteresis: 1 high poll tick raises immediately (within 100 ms), 3 consecutive lower ticks
+// (300 ms) are required before stepping down to the highest demand seen in that window (or 0).
+// Any suppression condition (Low Power Mode, Serious/Critical thermal stage, display off) withdraws to 0 immediately.
+struct CpuDdrVoter {
+    static constexpr unsigned kDownTicks = 3u;
+    uint32_t activeKbps = 0;
+    uint32_t downPeakKbps = 0;
+    unsigned downTicks = 0;
+
+    uint32_t step(uint32_t perfKhz, uint32_t primeKhz, bool suppress)
+    {
+        if (suppress) {
+            activeKbps = 0;
+            downPeakKbps = 0;
+            downTicks = 0;
+            return 0u;
+        }
+        const uint32_t raw = cpuDdrRawTarget(perfKhz, primeKhz);
+        if (raw >= activeKbps) {
+            activeKbps = raw;
+            downPeakKbps = 0;
+            downTicks = 0;
+            return activeKbps;
+        }
+        if (downTicks == 0 || raw > downPeakKbps) downPeakKbps = raw;
+        if (++downTicks >= kDownTicks) {
+            activeKbps = downPeakKbps;
+            downPeakKbps = 0;
+            downTicks = 0;
+        }
+        return activeKbps;
+    }
+};
+
+struct CpuDdrVote {
+    uint32_t acceptedKbps = 0;
+
+    template <typename Vote>
+    void update(uint32_t targetKbps, Vote vote)
+    {
+        if (targetKbps == acceptedKbps) return;
+        if (vote(targetKbps)) acceptedKbps = targetKbps;
+    }
+};
+
 // Thermal_Level_Warning. Only Warning (100) and Trap (110) act: IOPMrootDomain sets thermalWarningState, powerd creates
 // /private/var/run/thermal/.thermalpressure, ThermalTrap shows its warning and sleeps the system or traps the screen.
 // Linux takes no action before the critical trip, which halts here, so neither is sent.

@@ -708,6 +708,35 @@ paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuCeiling.h", "drivers/soc/gpu/
 run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_ceiling.cpp -o "$OUT/t" && "$OUT/t"'
 
 [[test]]
+name = "gpu-host-ddr"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/A830HostDdr.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp",
+  "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp",
+  "drivers/soc/gpu/Sm8750Gpu/board/tests/test_host_ddr.cpp",
+]
+run = '''
+python3 - "$OUT/host_ddr_ops.inc" <<'PY'
+from pathlib import Path
+import sys
+s = Path("drivers/soc/gpu/Sm8750Gpu/adreno830/Adreno830Start.cpp").read_text()
+def part(start, end):
+    i = s.index(start)
+    j = s.index(end, i)
+    return s[i:j] + "\n"
+with open(sys.argv[1], "w") as out:
+    out.write("#ifdef ADRENO830_MACOS\n")
+    out.write(part("struct HostVotes {", "#ifdef ADRENO830_MACOS\n/* ===== UniXNU-piano: the idle votes"))
+    out.write(part("int idleVotesDown()", "uint64_t dcvsIdleTick("))
+    out.write(part('extern "C" int32_t adreno830_host_ddr_set_cpu_floor(', 'extern "C" void adreno830_host_votes('))
+PY
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -Idrivers/soc/gpu/Sm8750Gpu/adreno830 -I"$OUT" \
+  drivers/soc/gpu/Sm8750Gpu/board/tests/test_host_ddr.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "gpu-llcc-island"
 paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750LlccIsland.h", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp"]
 run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp -o "$OUT/t" && "$OUT/t"'

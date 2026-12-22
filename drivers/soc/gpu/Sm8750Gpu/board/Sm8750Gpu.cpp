@@ -53,6 +53,7 @@ extern "C" { bool piano_gpu_diagnostics = false; }
 #include "Sm8750Gpu.h"
 #include "VendorFirmware.h"
 #include "Sm8750GpuRows.h"
+#include "A830HostDdr.h"
 #include "A830Idle.h"
 #include "A830Dcvs.h"
 #include "Adreno830Status.h"
@@ -1531,6 +1532,18 @@ namespace {
 A830SuspendConfig gSuspendConfig;
 A830SuspendMachine gSuspend;
 IOService *gService;            // the Sm8750Gpu instance
+uint32_t gCpuDdrPropKbps;
+IOReturn ddrFloorSet(uintptr_t kbps)
+{
+  if (kbps > UINT32_MAX) return kIOReturnBadArgument;
+  const IOReturn ret = adreno830_host_ddr_set_cpu_floor(uint32_t(kbps));
+  if (ret == kIOReturnSuccess && gService) {
+    const uint32_t applied = adreno830_host_ddr_cpu_floor();
+    if (__atomic_exchange_n(&gCpuDdrPropKbps, applied, __ATOMIC_ACQ_REL) != applied)
+      gService->setProperty("cpu-ddr-floor-kbps", applied, 32);
+  }
+  return ret;
+}
 IOService *gDpu;                // Sm8750Dpu, looked up at kOff (retained until kOn)
 thread_call_t gPmCall;
 unsigned long gPmTarget;
@@ -1997,6 +2010,7 @@ bool Sm8750Gpu::start(IOService *provider)
   registerGpuControls();
   registerGpuDeadlineBoost();
   setProperty("sm8750-gpu-ceiling-clients", sm8750gpu::kCeilingClients, 32);   // docs/policy.md §5.3: one slot per caller
+  setProperty("cpu-ddr-floor-kbps", 0ULL, 32);
   suspendConfigure(gLevel);
   if (gSuspendConfig.enabled) {
     // The platform sleep and wake actions (the host votes): installed from these properties when start() returns.
@@ -2136,6 +2150,10 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
   // per change of the ceiling in force, the first 8 then every 10th, 100th, ...
   if (functionName && functionName->isEqualTo("sm8750-gpu-ceiling"))
     return ceilingSet(uintptr_t(param2), uintptr_t(param1));
+  // Sm8750Thermal's dynamic CPU load host DDR bandwidth floor (A830HostDdr.h): param1 = target uint32_t kBps (0 withdraws).
+  // Aggregated with base/idle and DPU underrun floors via max under HostVotes; ignored while the suspend gate is shut.
+  if (functionName && functionName->isEqualTo("sm8750-ddr-floor"))
+    return ddrFloorSet(uintptr_t(param1));
   // A boost floor (Sm8750GpuBoost.h; boost342 / GPU-DAILY.md): param1 0 = the input boost, 1..16 a GMU level, else MHz; param2 the
   // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Only with
   // sm8750-gpu-boost=1 (machdep.sm8750_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.

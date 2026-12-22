@@ -24,6 +24,7 @@
 #include <stdarg.h>
 #include <Adreno830OppMax.h>
 #ifdef ADRENO830_MACOS
+#include "A830HostDdr.h"
 #include "A830Idle.h"
 #include "A830Suspend.h"
 #endif
@@ -2656,19 +2657,35 @@ struct HostVotes {
     HostVotes &operator=(const HostVotes &)=delete;
 };
 bool suspendGateShut() {return g830.power_bound && g830.power_state.suspended();}
+A830HostDdrVoter gHostDdr;   /* single-point max-voter for base, underrun, and CPU host DDR floors (under HostVotes) */
+int applyHostDdrLocked()
+{
+    const uint32_t target=gHostDdr.effective();
+    if((g830.host.held&Sm8750RpmhHeldDdr) && g830.host.ddr_kbps==target)return Sm8750RpmhOk;
+    return Sm8750RpmhHostDdr(&g830.host,target);
+}
 #endif
+uint32_t gIdleDdrFloorKbps;   /* the host DDR vote while the GPU is not idle: S5's floor, or in mode 2 the display's (stageDcvs) */
 IOReturn dcvsHostDdr(void *,uint32_t kbps)
 {
 #ifdef ADRENO830_MACOS
     HostVotes votes;
     if(suspendGateShut())return kIOReturnNotReady;   /* UniXNU-piano: the suspend owns the host votes until it resumed */
-#endif
+    const uint32_t prev=gHostDdr.underrunFloorKbps;
+    gHostDdr.underrunFloorKbps=kbps>gIdleDdrFloorKbps?kbps:0u;
+    const int rc=applyHostDdrLocked();
+    if(rc!=Sm8750RpmhOk) {
+        gHostDdr.underrunFloorKbps=prev;
+        return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
+#else
     return Sm8750RpmhHostDdr(&g830.host,kbps)==Sm8750RpmhOk?kIOReturnSuccess:kIOReturnIOError;
+#endif
 }
 #ifdef ADRENO830_MACOS
 /* ===== UniXNU-piano: the idle votes (A830Idle.h, sm8750-gpu-idle=2) ============================================================ */
 A830IdleVotes gIdleVotes;
-uint32_t gIdleDdrFloorKbps;   /* the host DDR vote while the GPU is not idle: S5's floor, or in mode 2 the display's (stageDcvs) */
 struct IdleReport {
     uint64_t periodStart=0,downSince=0,downNs=0;
     uint32_t downs=0,ups=0,slumbers=0,wakes=0,maxWakeUs=0;   /* in the period */
@@ -2693,8 +2710,10 @@ void idleEvent(A830IdleEvent event)
 int idleVotesDown()
 {
     const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
-    int rc=Sm8750RpmhOk;
-    if(floor && floor<g830.host.ddr_kbps)rc=Sm8750RpmhHostDdr(&g830.host,floor);
+    const uint32_t prev=gHostDdr.baseFloorKbps;
+    if(floor && floor<gHostDdr.baseFloorKbps)gHostDdr.baseFloorKbps=floor;
+    int rc=applyHostDdrLocked();
+    if(rc!=Sm8750RpmhOk)gHostDdr.baseFloorKbps=prev;
     if(!rc)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl);
     return rc;
 }
@@ -2702,7 +2721,10 @@ int idleVotesUp()
 {
     const Adreno830Board *b=g830.board;
     int rc=Sm8750RpmhHostRails(&g830.host,int(b->knobs.rails));
-    const int ddr=g830.host.ddr_kbps==gIdleDdrFloorKbps?int(Sm8750RpmhOk):Sm8750RpmhHostDdr(&g830.host,gIdleDdrFloorKbps);
+    const uint32_t prev=gHostDdr.baseFloorKbps;
+    gHostDdr.baseFloorKbps=gIdleDdrFloorKbps;
+    const int ddr=applyHostDdrLocked();
+    if(ddr!=Sm8750RpmhOk)gHostDdr.baseFloorKbps=prev;
     return rc?rc:ddr;
 }
 uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
@@ -2848,6 +2870,7 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
             idleEvent(e);
         }
     }
+    gHostDdr.reset(gIdleDdrFloorKbps);
     /* When the host DDR floor sits below level 7 (e.g. idle_ddr_level=5 = 6.67 GB/s shared with 3.3-4.3 GB/s
      * 120 Hz DPU scanout), hold active GMU DDR votes at least at level 7 (10.69 GB/s) so 160-660 MHz OPPs
      * are not bandwidth-starved; A830Dcvs drops it once idle_ sets after idleMs (64 ms). */
@@ -3101,6 +3124,47 @@ extern "C" int32_t adreno830_resume_gpu(bool wake,A830SuspendReport *report)
     return r->result;
 }
 
+extern "C" int32_t adreno830_host_ddr_set_cpu_floor(uint32_t kbps)
+{
+    if(!adreno830_running())return kIOReturnNotReady;
+    HostVotes votes;
+    if(!g830.power_bound || !g830.host.drv2 || suspendGateShut())return kIOReturnNotReady;
+    const Adreno830Board *b=g830.board;
+    if(kbps && b && b->ddr_levels) {
+        const uint32_t top=adreno830_ddr_kbps(b->ddr_levels-1u);
+        if(top && kbps>top)kbps=top;
+    }
+    const uint32_t prev=gHostDdr.cpuFloorKbps;
+    if(kbps==prev)return kIOReturnSuccess;
+    gHostDdr.cpuFloorKbps=kbps;
+    const int rc=applyHostDdrLocked();
+    if(rc!=Sm8750RpmhOk) {
+        gHostDdr.cpuFloorKbps=prev;
+        return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
+}
+extern "C" uint32_t adreno830_host_ddr_cpu_floor(void)
+{
+    if(!adreno830_running())return 0u;
+    HostVotes votes;
+    return gHostDdr.cpuFloorKbps;
+}
+extern "C" void adreno830_host_ddr_sources(uint32_t *baseKbps,uint32_t *underrunKbps,uint32_t *cpuKbps,uint32_t *effectiveKbps)
+{
+    if(!adreno830_running()) {
+        if(baseKbps)*baseKbps=0u;
+        if(underrunKbps)*underrunKbps=0u;
+        if(cpuKbps)*cpuKbps=0u;
+        if(effectiveKbps)*effectiveKbps=0u;
+        return;
+    }
+    HostVotes votes;
+    if(baseKbps)*baseKbps=gHostDdr.baseFloorKbps;
+    if(underrunKbps)*underrunKbps=gHostDdr.underrunFloorKbps;
+    if(cpuKbps)*cpuKbps=gHostDdr.cpuFloorKbps;
+    if(effectiveKbps)*effectiveKbps=gHostDdr.effective();
+}
 extern "C" void adreno830_host_votes(uint32_t *ddrKbps,uint32_t *cxVlvl,uint32_t *mxVlvl,bool *votesDown)
 {
     A830SuspendReport r{};
@@ -3126,6 +3190,8 @@ extern "C" void adreno830_start_reset(void)
     new (&g830) Adreno830Device();
 #ifdef ADRENO830_MACOS
     gSaved=SuspendSaved{};   /* UniXNU-piano */
+    gHostDdr=A830HostDdrVoter{};
+    gIdleDdrFloorKbps=0u;
 #endif
 
     memset(&cmdDbSnapshot,0,sizeof cmdDbSnapshot);
