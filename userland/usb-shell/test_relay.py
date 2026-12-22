@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import plistlib
 import select
 import shutil
 import subprocess
@@ -168,6 +169,13 @@ class Sm8750UsbShellRelayTest(unittest.TestCase):
                 except BlockingIOError:
                     pass
         return bytes(got), off
+
+    def test_launchd_plist_uses_interactive_process_type(self):
+        plist_path = self.source_path.parent / 'org.piano.sm8750-usb-shell.plist'
+        with plist_path.open('rb') as f:
+            plist = plistlib.load(f)
+        self.assertEqual(plist.get('Label'), 'org.piano.sm8750-usb-shell')
+        self.assertEqual(plist.get('ProcessType'), 'Interactive')
 
     def test_basic_relay_and_respawn(self):
         self.start_helper({'TEST_MODE': 'echo'})
