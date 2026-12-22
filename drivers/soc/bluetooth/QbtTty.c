@@ -70,6 +70,7 @@ static struct {
     struct bt_termios64 termios;
     uint32_t speed;
     bool tx_dirty;
+    bool rx_backpressured;
     uint64_t tx_session;
     uint32_t rx_head,rx_len,tx_head,tx_len;
     uint8_t rx[BT_TTY_FIFO],tx[BT_TTY_FIFO];
@@ -163,7 +164,11 @@ uint32_t qbt_transport_receive(const uint8_t *data,uint32_t n)
     if(!bt_tty.open || bt_tty.closing || bt_tty.boot) {
         bt_tty.rx_dropped+=n;lck_mtx_unlock(&bt_tty_lock);return n;
     }
-    if(n>BT_TTY_FIFO-bt_tty.rx_len) n=BT_TTY_FIFO-bt_tty.rx_len;
+    const uint32_t avail=BT_TTY_FIFO-bt_tty.rx_len;
+    if(n>avail) {
+        bt_tty.rx_backpressured=true;
+        n=avail;
+    }
     if(n) {
         bt_tty_fifo_put(bt_tty.rx,bt_tty.rx_head,&bt_tty.rx_len,data,n);
         bt_tty_wake_readers();
@@ -239,6 +244,7 @@ static int bt_tty_open(dev_t dev __unused,int flags __unused,int devtype __unuse
     }
     bt_tty.open=true;
     bt_tty.tx_dirty=false;
+    bt_tty.rx_backpressured=false;
     bt_tty.rx_head=bt_tty.rx_len=bt_tty.tx_head=bt_tty.tx_len=0;
     bt_tty_termios_default();
     int boot=bt_tty.boot;
@@ -264,6 +270,7 @@ static int bt_tty_close(dev_t dev __unused,int flags __unused,int devtype __unus
     lck_mtx_lock(&bt_tty_lock);
     bt_tty.closing=(bt_tty.boot==0);
     bt_tty.open=false;
+    bt_tty.rx_backpressured=false;
     bt_tty_cancel_drain();
     bt_tty_wake_readers();bt_tty_wake_writers();
     BT_LOG("[bluetooth tty] close rx_dropped=%llu",bt_tty.rx_dropped);
@@ -297,9 +304,10 @@ static int bt_tty_read(dev_t dev __unused,struct uio *uio,int ioflag)
         lck_mtx_lock(&bt_tty_lock);
         if(error) break;
     }
+    const bool kick=sm8750_bt_tty_read_should_kick(taken,&bt_tty.rx_backpressured);
     lck_mtx_unlock(&bt_tty_lock);
-    /* Room in the FIFO: the owner offers what it held back. */
-    if(taken) bt_kick();
+    /* Room in the FIFO: wake the owner only if RX previously backpressured. */
+    if(kick) bt_kick();
     return error;
 }
 static int bt_tty_write(dev_t dev __unused,struct uio *uio,int ioflag)

@@ -706,6 +706,7 @@ inline int uartUp(Bringup &b, const Hw &hw, const Options &o)
   uo.baud = kInitBaud;
   uo.hwFlow = true;
   uo.interrupts = false;
+  uo.rxWatermark = u.rx.depth / 2u;
   const UartPlan plan = planUart(uo, u.qupVersion, u.rx.depth, p.levels, p.levelCount);
   if (!plan.ok) return failed(kStepSeInit, kBtClock);
   for (unsigned i = 0; i < plan.count; ++i) {
@@ -884,6 +885,7 @@ inline int uartResume(Bringup &b, const Hw &hw, const Options &o)
   p.rcgHz = u.rcgHz = u.clock.sourceHz;
   detail::seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
   UartOptions uo; uo.baud = p.baud; uo.hwFlow = true; uo.loopback = false; uo.interrupts = false;
+  uo.rxWatermark = u.rx.depth / 2u;
   const UartPlan plan = planUart(uo, u.qupVersion, u.rx.depth, p.levels, p.levelCount);
   if (!plan.ok) return fail(kBtClock);
   for (unsigned i = 0; i < plan.count; ++i) {
