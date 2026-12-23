@@ -1088,7 +1088,7 @@ impl<T: XnuAdrenoTransport> XnuAdrenoBackend<T> {
         let mut p = NativeAdrenoAbiParams::default();
         self.transport.call_tunnel(method::QUERY, &[], as_bytes_mut(&mut p))?;
         self.params = p;
-        let pressure = (p.flags & params_flags::MEMORY_PRESSURE) != 0;
+        let pressure = self.is_memory_pressure();
         if pressure {
             self.purge_ib_pool();
         }
@@ -5704,5 +5704,37 @@ mod tests {
         assert_eq!(XnuAdrenoBackend::<MockXnuTransport>::fence_page_compare(2, u64::from(u32::MAX)), Some(true));
         assert_eq!(XnuAdrenoBackend::<MockXnuTransport>::fence_page_compare(u32::MAX, 2), Some(false));
         assert_eq!(XnuAdrenoBackend::<MockXnuTransport>::fence_page_compare(1, 0x5000_0000), None);
+    }
+
+    #[test]
+    fn a830_gpu_private_flag_does_not_trigger_memory_pressure_or_purge_pool() {
+        let ib = [0x7010_0001u32, 0u32];
+
+        // A830: bit 2 (4) means GPU_PRIVATE_A830, NOT MEMORY_PRESSURE; IB pool must stay intact.
+        let mut tr_a830 = MockXnuTransport::default();
+        tr_a830.chip_id_override = Some(ADRENO830_CHIP_ID);
+        tr_a830.params_flags = params_flags::HOST_IMPORT | params_flags::GPU_PRIVATE_A830;
+        let mut a830 = XnuAdrenoBackend::new(tr_a830, 1).unwrap();
+        a830.set_pm4_ring_enabled(false);
+        assert!(a830.is_a830());
+        let f_a830 = a830.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        assert!(a830.wait(f_a830, 1_000_000).unwrap());
+        let _ = a830.retire(f_a830).unwrap();
+        assert_eq!(a830.pooled_ib_count(), 1);
+        assert_eq!(a830.has_memory_pressure().unwrap(), false);
+        assert_eq!(a830.pooled_ib_count(), 1);
+
+        // Non-A830: bit 2 (4) means MEMORY_PRESSURE; IB pool must be purged.
+        let tr_legacy = MockXnuTransport::default();
+        let mut legacy = XnuAdrenoBackend::new(tr_legacy, 1).unwrap();
+        legacy.set_pm4_ring_enabled(false);
+        assert!(!legacy.is_a830());
+        let f_legacy = legacy.submit_ibs(&[&ib], None, 1_000_000).unwrap();
+        assert!(legacy.wait(f_legacy, 1_000_000).unwrap());
+        let _ = legacy.retire(f_legacy).unwrap();
+        assert_eq!(legacy.pooled_ib_count(), 1);
+        legacy.transport_mut().params_flags = params_flags::MEMORY_PRESSURE;
+        assert_eq!(legacy.has_memory_pressure().unwrap(), true);
+        assert_eq!(legacy.pooled_ib_count(), 0);
     }
 }
