@@ -1708,6 +1708,7 @@ class Acceptance(unittest.TestCase):
                 self.run_app(app_trial_fail)
             self.assertEqual(app_trial_fail.channel.live['boot_a'], live_before)
             self.assertEqual(app_trial_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+            self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app_trial_fail.channel.files)
             self.assertEqual([c[-2] for c in app_trial_fail.fb.commands if 'flash' in c], [])
 
         # boot_a readback mismatch restores backup boot_a and ESP files, then raises ValueError.
@@ -1726,6 +1727,7 @@ class Acceptance(unittest.TestCase):
             self.run_app(app_readback_fail)
         self.assertEqual(app_readback_fail.channel.live['boot_a'], live_before)
         self.assertEqual(app_readback_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app_readback_fail.channel.files)
         flashes = [c[-2] for c in app_readback_fail.fb.commands if 'flash' in c]
         self.assertEqual(flashes, ['boot_a', 'boot_a'])
 
@@ -2298,6 +2300,161 @@ class Acceptance(unittest.TestCase):
         streamed = [c.split()[2] for c in app.channel.commands if c.startswith('STREAM ')]
         self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
         self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', app.channel.files)
+
+    def test_update_interrupted_after_system_commit(self):
+        # Power loss right after APFS checkpoint commit (copy.sparse), before ESP updates.
+        FakeSystem.changed = True
+        first = self.app(action='update', apply=True)
+        first.args.work = first.work = self.root / 'txn-after-commit-1'
+        first.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'old-system prev payload'
+        orig_stream = first.channel.stream_sparse
+
+        def cut_after_commit(device, sparse_path, partition_bytes, **kwargs):
+            orig_stream(device, sparse_path, partition_bytes, **kwargs)
+            if Path(sparse_path).name == 'copy.sparse':
+                raise ConnectionError('simulated power loss after APFS commit')
+
+        first.channel.stream_sparse = cut_after_commit
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' in first.channel.files)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        # Power died between copy.sparse and updating the txn marker; PREPARED with replace=True
+        # must still drive full ESP completion and old-bundle cleanup on retry.
+        self.assertEqual(txn['state'], 'PREPARED')
+        self.assertTrue(txn['replace'])
+
+        # Retry after reboot: APFS already holds the new system (changed = False).
+        FakeSystem.changed = False
+        retry = self.app(action='update', apply=True)
+        retry.args.work = retry.work = self.root / 'txn-after-commit-2'
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.version = dict(first.channel.version)
+        self.run_app(retry)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], retry.file('uni_xnu_efi').read_bytes())
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in retry.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in retry.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in retry.channel.files)
+
+    def test_update_interrupted_after_version_write(self):
+        # Power loss after writing BOOT.BIN and VERSION, before UniXNU.efi and BOOT.PREV.BIN cleanup.
+        FakeSystem.changed = True
+        first = self.app(action='update', apply=True)
+        first.args.work = first.work = self.root / 'txn-after-version-1'
+        first.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'old-system prev payload'
+        orig_run = first.channel.run
+
+        def cut_after_version(command, **kwargs):
+            res = orig_run(command, **kwargs)
+            if 'mv /run/esp/EFI/DARWIN/VERSION.NEW /run/esp/EFI/DARWIN/VERSION' in command:
+                raise ConnectionError('simulated power loss after VERSION write')
+            return res
+
+        first.channel.run = cut_after_version
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' in first.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' in first.channel.files)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual(txn['state'], 'SYSTEM_COMMITTED')
+        self.assertTrue(txn['replace'])
+
+        # Retry: VERSION now matches manifest and APFS matches new system (naive replace == False).
+        FakeSystem.changed = False
+        retry = self.app(action='update', apply=True)
+        retry.args.work = retry.work = self.root / 'txn-after-version-2'
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.version = dict(
+            version=retry.manifest['version'],
+            root_code_sha256=retry.manifest['root_code_sha256'],
+            disk_bytes=retry.manifest['disk_bytes'],
+        )
+        self.run_app(retry)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], retry.file('uni_xnu_efi').read_bytes())
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in retry.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in retry.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in retry.channel.files)
+
+    def test_update_retry_removes_incompatible_previous_bundle(self):
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True)
+        app.args.work = app.work = self.root / 'cleanup-incompatible-prev'
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'] = app.file('payload').read_bytes()
+        app.channel.files['/run/esp/EFI/DARWIN/VERSION'] = app.file('version').read_bytes()
+        app.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = app.file('uni_xnu_efi').read_bytes()
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'incompatible prev payload'
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = (b'0' * 64 + b'\n')
+        self.run_app(app)
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in app.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in app.channel.files)
+
+    def test_update_rollback_clears_txn_and_allows_different_bundle_retry(self):
+        # Bundle A triggers a boot_a re-hook whose UEFI trial fails and rolls back.
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle_a, manifest_a = self.make_bundle('android-macos', self.root / 'bundle-a-fail')
+        (bundle_a / 'uefi_esp').write_bytes(other_uefi)
+        manifest_a['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest_a['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle_a / 'install.json').write_text(json.dumps(manifest_a))
+
+        first = self.app(action='update', apply=True, layout='android-macos', bundle=bundle_a)
+        first.args.work = first.work = self.root / 'rollback-bundle-a'
+        first.channel.trial_boot_mode = 'xnu_hang'
+        live_before = first.channel.live['boot_a']
+        with self.assertRaisesRegex(ValueError, 'boot_a was unchanged and backed-up ESP files were restored'):
+            self.run_app(first)
+        self.assertEqual(first.channel.live['boot_a'], live_before)
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in first.channel.files)
+
+        # Switching to a different fixed bundle B (new version + new root_code_sha256)
+        # must succeed without being blocked by a stale UPDATE.TXN.
+        bundle_b, manifest_b = self.make_bundle('android-macos', self.root / 'bundle-b-fixed')
+        manifest_b['version'] = 'fixed-bundle-b'
+        manifest_b['root_code_sha256'] = 'c' * 64
+        new_payload = b'fixed-payload-bundle-b'
+        (bundle_b / 'payload').write_bytes(new_payload)
+        manifest_b['files']['payload']['bytes'] = len(new_payload)
+        manifest_b['files']['payload']['sha256'] = sha(new_payload)
+        (bundle_b / 'install.json').write_text(json.dumps(manifest_b))
+
+        FakeSystem.changed = True
+        try:
+            retry = self.app(action='update', apply=True, layout='android-macos', bundle=bundle_b)
+            retry.args.work = retry.work = self.root / 'retry-bundle-b'
+            retry.channel.files = dict(first.channel.files)
+            retry.channel.live = dict(first.channel.live)
+            retry.channel.version = dict(first.channel.version)
+            self.run_app(retry)
+            self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], new_payload)
+            self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in retry.channel.files)
+            self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in retry.channel.files)
+            self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in retry.channel.files)
+        finally:
+            FakeSystem.changed = False
+
+    def test_update_same_system_rotation_keeps_new_compatible_prev_bundle(self):
+        # When an old stale BOOT.PREV.ID exists on a same-system update whose payload
+        # rotates BOOT.BIN -> BOOT.PREV.BIN with a fresh compatible BOOT.PREV.ID,
+        # need_prev_cleanup must not delete the newly rotated BOOT.PREV.*.
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True)
+        app.args.work = app.work = self.root / 'rotate-replaces-stale-prev-id'
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'stale prev payload'
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = (b'0' * 64 + b'\n')
+        self.run_app(app)
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], b'old payload')
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'],
+                         (app.manifest['root_code_sha256'].lower() + '\n').encode('ascii'))
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app.channel.files)
 
     def test_interrupted_trial_menu_refuses_before_writing_system(self):
         other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)

@@ -132,6 +132,63 @@ static BOOLEAN darwin_hex_nibble(CHAR8 c, UINT8 *out)
     return FALSE;
 }
 
+static BOOLEAN darwin_parse_hex64(const UINT8 *data, UINTN len, UINT8 out[32])
+{
+    if (!data || len != 64U) return FALSE;
+    for (UINTN i = 0; i < 32U; ++i) {
+        UINT8 hi = 0, lo = 0;
+        if (!darwin_hex_nibble((CHAR8)data[i * 2U], &hi) ||
+            !darwin_hex_nibble((CHAR8)data[i * 2U + 1U], &lo)) {
+            return FALSE;
+        }
+        out[i] = (UINT8)((hi << 4) | lo);
+    }
+    return TRUE;
+}
+
+static BOOLEAN darwin_is_ws(UINT8 c)
+{
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+static BOOLEAN darwin_extract_root_code_sha256(const UINT8 *data, UINTN len, UINT8 out[32])
+{
+    static const CHAR8 kKey[] = "\"root_code_sha256\"";
+    const UINTN kKeyLen = sizeof(kKey) - 1U;
+    if (!data || len < kKeyLen + 68U) return FALSE;
+    for (UINTN i = 0; i + kKeyLen <= len; ++i) {
+        if (CompareMem(data + i, kKey, kKeyLen) != 0) continue;
+        UINTN pos = i + kKeyLen;
+        while (pos < len && darwin_is_ws(data[pos])) ++pos;
+        if (pos >= len || data[pos] != ':') continue;
+        ++pos;
+        while (pos < len && darwin_is_ws(data[pos])) ++pos;
+        if (pos >= len || data[pos] != '"') return FALSE;
+        ++pos;
+        if (pos + 64U >= len || data[pos + 64U] != '"') return FALSE;
+        return darwin_parse_hex64(data + pos, 64U, out);
+    }
+    return FALSE;
+}
+
+BOOLEAN darwin_prev_bundle_compatible(const UINT8 *version_data, UINTN version_bytes,
+                                      const UINT8 *prev_id_data, UINTN prev_id_bytes)
+{
+    UINT8 version_sha[32];
+    UINT8 prev_sha[32];
+    if (!version_data || !prev_id_data) return FALSE;
+    while (prev_id_bytes > 0U && darwin_is_ws(prev_id_data[0])) {
+        ++prev_id_data;
+        --prev_id_bytes;
+    }
+    while (prev_id_bytes > 0U && darwin_is_ws(prev_id_data[prev_id_bytes - 1U])) {
+        --prev_id_bytes;
+    }
+    if (!darwin_extract_root_code_sha256(version_data, version_bytes, version_sha)) return FALSE;
+    if (!darwin_parse_hex64(prev_id_data, prev_id_bytes, prev_sha)) return FALSE;
+    return CompareMem(version_sha, prev_sha, sizeof(version_sha)) == 0;
+}
+
 // Mirrors XNU iokit/Kernel/IONVRAM.cpp parseVariableName() + libkern/uuid/uuid.c uuid_parse().
 static BOOLEAN darwin_parse_nvram_key(const CHAR8 *key, UINTN key_len,
                                       const UINT8 default_guid[16],
@@ -544,6 +601,51 @@ static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const
         if (outPages) *outPages = pages;
     }
     return status;
+}
+
+static BOOLEAN ReadSmallEspFile(EFI_FILE_PROTOCOL *root, CONST CHAR16 *path, UINT8 *buf, UINTN cap, UINTN *outLen)
+{
+    EFI_FILE_PROTOCOL *file = NULL;
+    UINT64 size = 0;
+    *outLen = 0;
+    if (EFI_ERROR(root->Open(root, &file, (CHAR16 *)path, EFI_FILE_MODE_READ, 0))) return FALSE;
+    EFI_STATUS status = file->SetPosition(file, MAX_UINT64);
+    if (!EFI_ERROR(status)) status = file->GetPosition(file, &size);
+    if (!EFI_ERROR(status)) status = file->SetPosition(file, 0);
+    if (!EFI_ERROR(status) && size > 0 && size <= cap) {
+        UINTN read = (UINTN)size;
+        status = file->Read(file, &read, buf);
+        if (!EFI_ERROR(status) && read == (UINTN)size) {
+            *outLen = read;
+        } else {
+            status = EFI_END_OF_FILE;
+        }
+    } else if (!EFI_ERROR(status)) {
+        status = EFI_BAD_BUFFER_SIZE;
+    }
+    file->Close(file);
+    return !EFI_ERROR(status);
+}
+
+BOOLEAN DarwinPrevBundleCompatible(struct mailbox *box, EFI_HANDLE volumeHandle)
+{
+    (VOID)box;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    if (!volumeHandle) return FALSE;
+    if (EFI_ERROR(gBS->HandleProtocol(volumeHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&fs)))
+        return FALSE;
+    if (EFI_ERROR(fs->OpenVolume(fs, &root))) return FALSE;
+
+    UINT8 versionBuf[4096];
+    UINT8 prevIdBuf[128];
+    UINTN versionLen = 0;
+    UINTN prevIdLen = 0;
+    BOOLEAN ok = ReadSmallEspFile(root, DARWIN_VERSION_PATH, versionBuf, sizeof(versionBuf), &versionLen) &&
+                 ReadSmallEspFile(root, DARWIN_PREV_BUNDLE_ID_PATH, prevIdBuf, sizeof(prevIdBuf), &prevIdLen) &&
+                 darwin_prev_bundle_compatible(versionBuf, versionLen, prevIdBuf, prevIdLen);
+    root->Close(root);
+    return ok;
 }
 
 EFI_STATUS DarwinReadBundle(

@@ -28,6 +28,10 @@ typedef struct {
 // Validates a 64-byte v2 IDENTITY.BIN record into out; returns NULL on success or a short reason string.
 const CHAR8 *darwin_identity_parse(const UINT8 *data, UINTN bytes, DEVICE_IDENTITY *out);
 
+// Returns TRUE only when VERSION's root_code_sha256 and BOOT.PREV.ID both hold valid matching 64-hex digests.
+BOOLEAN darwin_prev_bundle_compatible(const UINT8 *version_data, UINTN version_bytes,
+                                      const UINT8 *prev_id_data, UINTN prev_id_bytes);
+
 // Parses an Apple Silicon V3 NVRAM image (/chosen/nvram-proxy-data), routes the key by GUID and
 // IONVRAMSystemVariableList, replaces an existing variable or appends a new one with IEEE CRC-32, and fills the free
 // tail with 0xFF. Leaves nv untouched on failure.
@@ -45,7 +49,12 @@ BOOLEAN darwin_adt_set_chosen_property(UINT8 *tree, UINTN *tlen, UINTN cap,
 // Feeds the Gunyah watchdog: EFI_SUCCESS when the hypervisor accepted it.
 EFI_STATUS DarwinPingWatchdog(VOID);
 
-#define DARWIN_PREV_BUNDLE_PATH L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
+#define DARWIN_VERSION_PATH        L"\\EFI\\DARWIN\\VERSION"
+#define DARWIN_PREV_BUNDLE_PATH    L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
+#define DARWIN_PREV_BUNDLE_ID_PATH L"\\EFI\\DARWIN\\BOOT.PREV.ID"
+
+// Returns TRUE only when EFI/DARWIN/BOOT.PREV.ID matches EFI/DARWIN/VERSION's root_code_sha256.
+BOOLEAN DarwinPrevBundleCompatible(struct mailbox *Box, EFI_HANDLE VolumeHandle);
 
 // Reads only EFI/DARWIN/IDENTITY.BIN from a FAT volume (used when booting an embedded RAM bundle with an ESP).
 VOID DarwinReadIdentity(struct mailbox *Box, EFI_HANDLE VolumeHandle, DEVICE_IDENTITY *Identity);

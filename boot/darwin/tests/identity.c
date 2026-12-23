@@ -534,10 +534,59 @@ static void test_adt_upsert(void)
     assert(!darwin_adt_set_root_property(tree, &trunc, cap, "k", (const UINT8 *)"v", 2U));
 }
 
+static void test_prev_bundle_compatibility(void)
+{
+    static const char kShaLower[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    static const char kShaUpper[] =
+        "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    static const char kShaOther[] =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    static const char kVersion[] =
+        "{\"version\":\"1.0\",\"root_code_sha256\":\""
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n";
+    static const char kVersionSpaced[] =
+        "{ \"root_code_sha256\" : \""
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\" }";
+    static const char kPrevWithNewline[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n";
+
+    assert(darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaUpper, strlen(kShaUpper)));
+    assert(darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersionSpaced, strlen(kVersionSpaced),
+        (const UINT8 *)kPrevWithNewline, strlen(kPrevWithNewline)));
+
+    // Mismatch, missing/empty, malformed JSON, wrong length, and non-hex must fail closed.
+    assert(!darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaOther, strlen(kShaOther)));
+    assert(!darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion), NULL, 0));
+    assert(!darwin_prev_bundle_compatible(
+        NULL, 0, (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(!darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion), (const UINT8 *)"", 0));
+    assert(!darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaLower, strlen(kShaLower) - 1U));
+    assert(!darwin_prev_bundle_compatible(
+        (const UINT8 *)"{\"version\":\"1.0\"}", 17U,
+        (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(!darwin_prev_bundle_compatible(
+        (const UINT8 *)"{\"root_code_sha256\":\"zzzz\"}", 27U,
+        (const UINT8 *)kShaLower, strlen(kShaLower)));
+}
+
 int main(int argc, char **argv)
 {
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();
+    test_prev_bundle_compatibility();
     return 0;
 }

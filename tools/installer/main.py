@@ -57,6 +57,10 @@ import system_disk  # noqa: E402
 
 TRIPLET = ('boot_a', 'init_boot_a', 'vendor_boot_a')
 MENU = 'EFI/UniXNU/unixnu.toml'
+UPDATE_TXN = 'EFI/DARWIN/UPDATE.TXN'
+BOOT_PREV_ID = 'EFI/DARWIN/BOOT.PREV.ID'
+UPDATE_TXN_SCHEMA = 1
+UPDATE_TXN_STATES = ('PREPARED', 'SYSTEM_COMMITTED', 'ESP_COMMITTED', 'COMPLETE')
 MEMORY_RULES = REPO / 'tools/piano-memory.py'
 HOOK_TOOL = REPO / 'tools/boot-hook.py'
 AVBTOOL = REPO / 'tools/build-support/avbtool.py'
@@ -138,6 +142,17 @@ def trial_healthy(report, expected_nonce=None):
 def digest(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _is_sha256_hex(value):
+    return isinstance(value, str) and len(value) == 64 and all(c in '0123456789abcdefABCDEF' for c in value)
+
+
+def _prev_id_compatible(prev_id_text, target_root_code_sha256):
+    if prev_id_text is None or not _is_sha256_hex(target_root_code_sha256):
+        return False
+    candidate = prev_id_text.strip()
+    return _is_sha256_hex(candidate) and candidate.lower() == target_root_code_sha256.lower()
 
 
 def save_json(path, obj):
@@ -642,6 +657,66 @@ class Installer:
         need(digest(local) == sha, f'{rel} backup transfer mismatch')
         return Path(local)
 
+    def _write_esp_bytes(self, rel, data, esp_device, *, mount=True):
+        """Stage DATA in RAM, verify SHA-256, and atomically replace /run/esp/REL with sync."""
+        name = PurePosixPath(rel).name
+        staged = f'/run/{name}.NEW'
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        try:
+            want_sha = digest(tmp_path)
+            self.channel.upload(tmp_path, staged)
+            need(self.channel.run('sha256sum ' + staged).split()[0] == want_sha, f'{rel} transfer mismatch')
+        finally:
+            tmp_path.unlink(missing_ok=True)
+        if mount:
+            self.channel.run('blockdev --setrw ' + CFG['disk'])
+            self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o rw {esp_device} /run/esp')
+        try:
+            parent = PurePosixPath(rel).parent.as_posix()
+            self.channel.run(f'mkdir -p /run/esp/{parent}')
+            self.channel.run(f'cp {staged} /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
+            need(self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] == want_sha, f'{rel} update readback mismatch')
+        finally:
+            if mount:
+                self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
+
+    def _make_update_txn(self, state, *, replace_system, previous_root_code=None):
+        files = {
+            role: self.manifest['files'][role]['sha256']
+            for role in ('payload', 'version', 'uni_xnu_efi', 'ext4_dxe')
+            if role in self.manifest['files']
+        }
+        return {
+            'schema': UPDATE_TXN_SCHEMA,
+            'state': state,
+            'replace': bool(replace_system),
+            'target_version': self.manifest['version'],
+            'target_root_code_sha256': self.manifest['root_code_sha256'],
+            'previous_root_code_sha256': previous_root_code,
+            'files': files,
+        }
+
+    def _write_update_txn(self, state, esp_device, *, replace_system, previous_root_code=None, mount=True):
+        payload = (json.dumps(self._make_update_txn(
+            state, replace_system=replace_system, previous_root_code=previous_root_code
+        ), indent=2, sort_keys=True) + '\n').encode('utf-8')
+        self._write_esp_bytes(UPDATE_TXN, payload, esp_device, mount=mount)
+
+    def _remove_esp_files(self, rels, esp_device, *, mount=True):
+        if mount:
+            self.channel.run('blockdev --setrw ' + CFG['disk'])
+            self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o rw {esp_device} /run/esp')
+        try:
+            for rel in rels:
+                self.channel.run(f'rm -f /run/esp/{rel} && sync')
+        finally:
+            if mount:
+                self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
+
     def keep_installed_files(self, kept):
         """Before an installation that keeps Android and Linux rewrites the ESP, keep what update keeps there, the
         tablet's identity and the user's menu configuration, copied into KEPT. Every installation writes an identity, so
@@ -1049,10 +1124,40 @@ class Installer:
             for role, rel, _ in managed:
                 if self.esp_has(rel):
                     live[role] = self.channel.run(f'sha256sum /run/esp/{rel}').split()[0]
-            changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
-                       if live.get(role) != self.manifest['files'][role]['sha256']]
             has_pack, has_toml = self.esp_has(sensors.PACK), self.esp_has(MENU)
             has_prev = self.esp_has('EFI/DARWIN/BOOT.PREV.BIN')
+            has_prev_id = self.esp_has(BOOT_PREV_ID)
+            has_txn = self.esp_has(UPDATE_TXN)
+            txn = None
+            if has_txn:
+                txn_file = self.fetch_esp(UPDATE_TXN, backup / 'UPDATE.TXN')
+                try:
+                    parsed_txn = json.loads(txn_file.read_text(encoding='utf-8'))
+                except (ValueError, UnicodeDecodeError) as error:
+                    raise ValueError(f'Unreadable {UPDATE_TXN} on ESP: {error}') from error
+                need(isinstance(parsed_txn, dict) and parsed_txn.get('schema') == UPDATE_TXN_SCHEMA
+                     and parsed_txn.get('state') in UPDATE_TXN_STATES,
+                     f'Invalid {UPDATE_TXN} state on ESP')
+                if parsed_txn['state'] != 'COMPLETE':
+                    need(parsed_txn.get('target_root_code_sha256') == self.manifest['root_code_sha256']
+                         and parsed_txn.get('target_version') == self.manifest['version'],
+                         'An incomplete update transaction for another bundle is still present on the ESP')
+                    txn = parsed_txn
+            prev_id_text = None
+            if has_prev_id:
+                prev_id_file = self.fetch_esp(BOOT_PREV_ID, backup / 'BOOT.PREV.ID')
+                prev_id_text = prev_id_file.read_text(encoding='utf-8', errors='replace')
+            txn_replace = bool(txn and txn.get('replace'))
+            drop_prev = replace or txn_replace
+            incompatible_prev = (not drop_prev and has_prev_id and
+                                 not _prev_id_compatible(prev_id_text, self.manifest['root_code_sha256']))
+            if drop_prev:
+                managed = [
+                    (role, rel, None if role == 'payload' else prev_rel)
+                    for role, rel, prev_rel in managed
+                ]
+            changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
+                       if live.get(role) != self.manifest['files'][role]['sha256']]
             backed_up = []
             for role, rel, _ in changed:
                 if role in live:
@@ -1068,16 +1173,26 @@ class Installer:
         finally:
             self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
 
+        txn_state = txn['state'] if txn else None
+        need_prev_cleanup = (drop_prev or incompatible_prev) and (has_prev or has_prev_id)
+        will_mutate = bool(new_system or changed or need_prev_cleanup or txn is not None)
+        if will_mutate and txn_state not in ('SYSTEM_COMMITTED', 'ESP_COMMITTED'):
+            self._write_update_txn('PREPARED', esp_device, replace_system=drop_prev, previous_root_code=code)
+
         if new_system:
             self.write_system(new_system)
+            self._write_update_txn('SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code)
 
         pack = None if has_pack else self.sensor_pack()
-        if changed or (replace and has_prev):
+        if changed or need_prev_cleanup:
             for role, rel, _ in changed:
                 staged = '/run/' + PurePosixPath(rel).name + '.NEW'
                 self.channel.upload(self.file(role), staged)
                 need(self.channel.run('sha256sum ' + staged).split()[0] == self.manifest['files'][role]['sha256'],
                      f'{rel} transfer mismatch')
+            rotate_prev_id = (not drop_prev and _is_sha256_hex(code) and
+                              any(role == 'payload' and role in live for role, _, prev_rel in changed if prev_rel))
+            rotated_prev_ok = False
             self.channel.run('blockdev --setrw ' + CFG['disk'])
             self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o rw {esp_device} /run/esp')
             try:
@@ -1090,15 +1205,26 @@ class Installer:
                                 f'cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
                                 f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync'
                             )
+                            if role == 'payload' and rotate_prev_id:
+                                self._write_esp_bytes(
+                                    BOOT_PREV_ID, (code.lower() + '\n').encode('ascii'), esp_device, mount=False
+                                )
+                                rotated_prev_ok = True
                         self.channel.run(
                             f'cp {staged} /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync'
                         )
                         need(self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] ==
                              self.manifest['files'][role]['sha256'], f'{rel} update readback mismatch')
-                if replace and has_prev:
-                    self.channel.run('rm -f /run/esp/EFI/DARWIN/BOOT.PREV.BIN && sync')
+                if need_prev_cleanup and not rotated_prev_ok:
+                    if has_prev:
+                        self.channel.run('rm -f /run/esp/EFI/DARWIN/BOOT.PREV.BIN && sync')
+                    if has_prev_id:
+                        self.channel.run(f'rm -f /run/esp/{BOOT_PREV_ID} && sync')
             finally:
                 self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
+
+        if will_mutate:
+            self._write_update_txn('ESP_COMMITTED', esp_device, replace_system=drop_prev, previous_root_code=code)
 
         if pack:
             self.install_files([(pack, sensors.PACK)], esp_device)
@@ -1137,15 +1263,19 @@ class Installer:
                                  'if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
             if not healthy:
                 # The previous BOOT.BIN is for the system replaced: with a new system, the ESP keeps this bundle's files.
-                if backed_up and not replace:
+                if backed_up and not drop_prev:
                     self.install_files(backed_up, esp_device)
+                # Rollback restored a consistent state (or kept the new ESP with the new system); clear UPDATE.TXN
+                # so retrying with a different fixed bundle is not blocked.
+                if will_mutate or has_txn:
+                    self._remove_esp_files([UPDATE_TXN], esp_device)
                 self.channel.run('installer-device clear-sdam-guard')
                 self.channel.reboot_bootloader()
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
                 need(False,
                      'UEFI trial did not clear the PMIC SDAM2 guard counters and acknowledge the trial; '
                      'boot_a was unchanged' +
-                     ('; ' + REPLACED_ROLLBACK if replace else ' and backed-up ESP files were restored'))
+                     ('; ' + REPLACED_ROLLBACK if drop_prev else ' and backed-up ESP files were restored'))
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
             need(digest(boot_target) == want_boot_sha, 'boot-target.img changed during the UEFI trial')
@@ -1156,14 +1286,19 @@ class Installer:
             got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
             if got != [want_boot_sha]:
                 print('WARNING updated boot_a readback differed; restoring original boot_a.', flush=True)
-                if backed_up and not replace:
+                if backed_up and not drop_prev:
                     self.install_files(backed_up, esp_device)
+                if will_mutate or has_txn:
+                    self._remove_esp_files([UPDATE_TXN], esp_device)
                 self.channel.reboot_bootloader()
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
                 self.fb.flash('boot_a', backup / 'boot_a.img')
                 self.fb.run('reboot')
                 need(False, 'Updated boot_a readback mismatch; restored original boot_a' +
-                     ('; ' + REPLACED_ROLLBACK if replace else ' and ESP files'))
+                     ('; ' + REPLACED_ROLLBACK if drop_prev else ' and ESP files'))
+
+        if will_mutate or has_txn:
+            self._remove_esp_files([UPDATE_TXN], esp_device)
 
         self.channel.reboot_bootloader()
         boot_note = ('boot_a (Stage 0/UEFI) and ESP' if boot_target is not None

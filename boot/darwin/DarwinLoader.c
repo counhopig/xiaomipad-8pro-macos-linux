@@ -152,9 +152,13 @@ DarwinLoaderBoot(
     if (!embedded && haveSdam) {
         struct stage0_guard guard;
         (VOID)stage0_sdam_guard_read(&sdam, &guard);
-        usedPrev = boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV;
-        if (usedPrev) {
-            checkpoint(box, "DarwinBoot BOOT.BIN failed twice; loading BOOT.PREV.BIN\n");
+        if (boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV) {
+            if (DarwinPrevBundleCompatible(box, Request->Volume)) {
+                usedPrev = TRUE;
+                checkpoint(box, "DarwinBoot BOOT.BIN failed twice; loading BOOT.PREV.BIN\n");
+            } else {
+                checkpoint(box, "DarwinBoot BOOT.PREV.BIN incompatible with installed system; skipping fallback\n");
+            }
         }
     }
 
@@ -445,9 +449,12 @@ FailBeforeExit:
         allocated = NULL;
     }
     if (!embedded && !usedPrev) {
-        checkpoint(box, "DarwinBoot primary bundle failed; trying BOOT.PREV.BIN\n");
-        usedPrev = TRUE;
-        goto TryBundle;
+        if (DarwinPrevBundleCompatible(box, Request->Volume)) {
+            checkpoint(box, "DarwinBoot primary bundle failed; trying BOOT.PREV.BIN\n");
+            usedPrev = TRUE;
+            goto TryBundle;
+        }
+        checkpoint(box, "DarwinBoot BOOT.PREV.BIN incompatible with installed system; skipping fallback\n");
     }
     return status;
 }
