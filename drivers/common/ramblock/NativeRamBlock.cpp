@@ -555,7 +555,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
   // Concurrent direct-mode I/O: runs without holding `gate`, delegating to DirectConcurrent.h::directDiskIOConcurrent.
   template<class Seed>
   uint64_t directIOConcurrent(const Seed &seed, IOMemoryDescriptor *buffer, bool write, uint64_t offset,
-                              uint64_t length, unsigned primaryStage, bool *storeError) {
+                              uint64_t length, unsigned primaryStage, bool *storeError, bool *stageLive = nullptr) {
     struct Env {
       NativeRamBlock *self;
       IOMemoryDescriptor *buffer;
@@ -580,7 +580,7 @@ class NativeRamBlock : public IOBlockStorageDevice {
                        : native_ufs_store_read_async(blk, pages, buf, cb, ctx);
       }
     } env = { this, buffer };
-    return directDiskIOConcurrent(seed, overlay, env, primaryStage, write, offset, length, storeError);
+    return directDiskIOConcurrent(seed, overlay, env, primaryStage, write, offset, length, storeError, stageLive);
   }
 
   void storeUnmapOpen();
@@ -1097,10 +1097,11 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
     IOLockUnlock(gate);
 
     bool storeError = false;
+    bool primaryLive = false;
     uint64_t actual = 0;
     if (!(write && __atomic_load_n(&directFailed, __ATOMIC_ACQUIRE))) {
-      actual = isBig ? directIOConcurrent(big, buffer, write, offset, bytes, stageIdx, &storeError)
-                     : directIOConcurrent(sparse, buffer, write, offset, bytes, stageIdx, &storeError);
+      actual = isBig ? directIOConcurrent(big, buffer, write, offset, bytes, stageIdx, &storeError, &primaryLive)
+                     : directIOConcurrent(sparse, buffer, write, offset, bytes, stageIdx, &storeError, &primaryLive);
     }
     if (storeError) {
       if (write) __atomic_store_n(&directFailed, true, __ATOMIC_RELEASE);
@@ -1119,7 +1120,7 @@ BlockIOResult NativeRamBlock::transfer(IOMemoryDescriptor *buffer, UInt64 block,
     IOLockLock(gate);
     activeRangeMask &= ~(1ULL << rangeIdx);
     activeRanges[rangeIdx].used = false;
-    directStageFree |= 1U << stageIdx;
+    if (!primaryLive) directStageFree |= 1U << stageIdx;
     IOLockWakeup(gate, &activeRanges, false);
     IOLockUnlock(gate);
     return {status, actual};

@@ -1412,7 +1412,7 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
     memcpy (&entriesLba, buffer + 72, 8);
     memcpy (&count, buffer + 80, 4);
     memcpy (&size, buffer + 84, 4);
-    if (size < 128 || size > 4096 || count > 512) continue;
+    if (!ufsGptEntryGeometryValid (size, count)) continue;
     for (uint32_t i = 0; i < count && !found; ++i) {
       const uint64_t at = static_cast<uint64_t> (i) * size;
       if (i == 0 || at % 4096 < size) {

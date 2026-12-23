@@ -37,6 +37,13 @@ static uint32_t rootCrc32 (const uint8_t *data, size_t bytes, bool header = fals
   return ~crc;
 }
 
+// Validate GPT partition entry geometry for a 4096-byte sector buffer: entries must be a
+// power-of-two size from 128..4096 bytes dividing 4096 evenly so entries never cross a sector.
+static inline bool ufsGptEntryGeometryValid (uint32_t size, uint32_t count)
+{
+  return size >= 128 && size <= 4096 && (size & (size - 1)) == 0 && (4096 % size) == 0 && count <= 512;
+}
+
 static bool rootEntryUsed (const uint8_t *entry)
 {
   uint8_t used = 0;

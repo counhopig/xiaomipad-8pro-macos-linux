@@ -1315,6 +1315,114 @@ static void testConcurrentFallbackStagingContention ()
   for (unsigned i = 0; i < kStages; ++i) assert (!active[i].used);
 }
 
+// Verify BatchWait::onDone() quarantines only stages completed with live == true while
+// returning normal (!live) extra stages, and propagates primaryStage liveness via stageLive.
+static void testLiveDmaQuarantinesOnlyLiveStage ()
+{
+  constexpr uint64_t kPages = 16;
+  constexpr uint32_t kStagePages = 4;
+  constexpr unsigned kStages = kDirectMaxBatch + 1;
+  struct Seed16 {
+    uint64_t bytes = kPages * 4096;
+    std::vector<uint8_t> data;
+    Seed16 () : data (static_cast<size_t> (kPages * 4096), 0x33) {}
+    const uint8_t *find (uint64_t index) const
+    {
+      return index < kPages ? &data[static_cast<size_t> (index * 4096)] : nullptr;
+    }
+  } seed;
+  uint8_t seedHash[32] = {};
+  VolatileCacheDevice dev (kPages);
+  FuaOps fua { dev };
+  std::vector<uint8_t> bits (static_cast<size_t> (persist::bitmapBlocks (kPages) * 4096), 0);
+  std::vector<uint8_t> dirty (static_cast<size_t> (persist::dirtyBitmapBytes (kPages)), 0);
+  persist::Overlay ov;
+  ov.setDirtyBitmap (dirty.data ());
+  assert (ov.open (fua, kPages, seedHash, false, bits.data ()) == persist::Open::Fresh);
+
+  struct LiveEnv {
+    std::vector<uint8_t> &ioBuf;
+    std::vector<uint8_t> stagePool;
+    uint32_t freeMask;
+    unsigned liveSlot;
+    unsigned callIdx = 0;
+    std::vector<unsigned> taken;
+    std::vector<unsigned> returned;
+
+    LiveEnv (std::vector<uint8_t> &b, unsigned liveIdx)
+      : ioBuf (b), stagePool (static_cast<size_t> (kStages) * kStagePages * 4096, 0),
+        freeMask (((1U << kStages) - 1U) & ~1U), liveSlot (liveIdx) {}
+
+    uint8_t *stageBuf (unsigned idx) { return &stagePool[static_cast<size_t> (idx) * kStagePages * 4096]; }
+    uint32_t stagePages (unsigned) { return kStagePages; }
+    int tryTakeExtraStage ()
+    {
+      const int idx = directTryTakeExtraStage (freeMask, 0);
+      if (idx >= 0) taken.push_back (static_cast<unsigned> (idx));
+      return idx;
+    }
+    void returnExtraStage (unsigned idx)
+    {
+      assert (idx < kStages && !(freeMask & (1U << idx)));
+      freeMask |= 1U << idx;
+      returned.push_back (idx);
+    }
+    uint64_t readBuf (uint64_t off, void *dst, uint64_t len)
+    {
+      memcpy (dst, ioBuf.data () + off, static_cast<size_t> (len));
+      return len;
+    }
+    uint64_t writeBuf (uint64_t off, const void *src, uint64_t len)
+    {
+      memcpy (ioBuf.data () + off, src, static_cast<size_t> (len));
+      return len;
+    }
+    bool readSync (uint64_t, uint32_t, void *) { return true; }
+    bool writeSync (uint64_t, uint32_t, const void *) { return true; }
+    bool markPresent (uint64_t, uint32_t) { return true; }
+    void accountLoaded (uint32_t) {}
+    bool canAsyncBatch () { return true; }
+    void lockWait () {}
+    void unlockWait () {}
+    void sleepWait (void *) { assert (false); }
+    void wakeWait (void *) {}
+    int submitAsync (bool, uint64_t, uint32_t, void *, void (*cb) (void *, int, bool), void *ctx)
+    {
+      const bool isLive = (callIdx++ == liveSlot);
+      cb (ctx, isLive ? 0 : 1, isLive);
+      return kDirectAsyncSubmitted;
+    }
+  };
+
+  // Case 1: Extra stage for chunk 1 finishes with live == true; chunk 0 (primary) and chunk 2 finish !live.
+  {
+    std::vector<uint8_t> wbuf (static_cast<size_t> (12 * 4096), 0x7E);
+    LiveEnv env (wbuf, 1);
+    bool storeErr = false;
+    bool primaryLive = true;
+    const uint64_t got = directDiskIOConcurrent (seed, ov, env, 0, true, 0, wbuf.size (), &storeErr, &primaryLive);
+    assert (got == 0 && storeErr && !primaryLive);
+    assert (env.callIdx == 3 && env.taken.size () == 2);
+    // Extra stage 0 (chunk 1) must remain quarantined; extra stage 1 (chunk 2) must be returned.
+    assert (env.returned.size () == 1 && env.returned[0] == env.taken[1]);
+    assert (!(env.freeMask & (1U << env.taken[0])));
+    assert ((env.freeMask & (1U << env.taken[1])) != 0);
+  }
+
+  // Case 2: Primary stage (chunk 0) finishes with live == true; extra stages finish !live.
+  {
+    std::vector<uint8_t> wbuf (static_cast<size_t> (12 * 4096), 0x5A);
+    LiveEnv env (wbuf, 0);
+    bool storeErr = false;
+    bool primaryLive = false;
+    const uint64_t got = directDiskIOConcurrent (seed, ov, env, 0, true, 0, wbuf.size (), &storeErr, &primaryLive);
+    assert (got == 0 && storeErr && primaryLive);
+    assert (env.callIdx == 3 && env.taken.size () == 2);
+    assert (env.returned.size () == 2);
+    assert (env.freeMask == (((1U << kStages) - 1U) & ~1U));
+  }
+}
+
 } // namespace
 
 int main ()
@@ -1327,6 +1435,7 @@ int main ()
   testLargeUnalignedAndChunkedIO ();
   testExtraStageReservationPreventsStarvation ();
   testConcurrentFallbackStagingContention ();
+  testLiveDmaQuarantinesOnlyLiveStage ();
   std::printf ("ramblock-persist-writeback: all tests passed\n");
   return 0;
 }

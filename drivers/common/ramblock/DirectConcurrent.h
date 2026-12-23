@@ -74,10 +74,11 @@ struct DirectAsyncBatch {
 template<class Seed, class Env>
 static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay &ov, Env &env,
                                        unsigned primaryStage, bool write, uint64_t offset,
-                                       uint64_t length, bool *storeError)
+                                       uint64_t length, bool *storeError, bool *stageLive = nullptr)
 {
   static const uint8_t zero[4096] = {};
   *storeError = false;
+  if (stageLive) *stageLive = false;
   if (!length || offset > seed.bytes || length > seed.bytes - offset) return 0;
   if (!ov.active || (write && ov.readOnly)) return 0;
   const uint64_t lastIndex = (offset + length - 1) / 4096;
@@ -90,13 +91,21 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
     uint32_t pages;
   };
   struct BatchWait {
+    struct Slot {
+      BatchWait *wait;
+      unsigned index;
+    };
     Env *env;
     unsigned pending;
     bool failed;
-    static void onDone(void *ctx, int ok, bool) {
-      auto *w = static_cast<BatchWait *>(ctx);
+    uint32_t liveMask;
+    Slot slots[kDirectMaxBatch];
+    static void onDone(void *ctx, int ok, bool live) {
+      auto *s = static_cast<Slot *>(ctx);
+      auto *w = s->wait;
       w->env->lockWait();
       if (!ok) w->failed = true;
+      if (live) w->liveMask |= 1U << s->index;
       if (w->pending) --w->pending;
       if (!w->pending) w->env->wakeWait(w);
       w->env->unlockWait();
@@ -157,13 +166,14 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
       }
 
       if (canBatch && count > 1) {
-        BatchWait wait = { &env, count, false };
+        BatchWait wait = { &env, count, false, 0, {} };
+        for (unsigned i = 0; i < count; ++i) wait.slots[i] = { &wait, i };
         unsigned submitted = 0;
         bool refused = false;
         for (unsigned i = 0; i < count; ++i) {
           const uint64_t blk = persist::pageBlock(ov.pages, batch[i].pageIndex);
           const int rc = env.submitAsync(write, blk, batch[i].pages, env.stageBuf(batch[i].stageIdx),
-                                         BatchWait::onDone, &wait);
+                                         BatchWait::onDone, &wait.slots[i]);
           if (rc != kDirectAsyncSubmitted) {
             env.lockWait();
             if (rc == kDirectAsyncRefused) refused = true;
@@ -177,9 +187,11 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
         env.lockWait();
         while (wait.pending) env.sleepWait(&wait);
         const bool asyncFailed = wait.failed;
+        const uint32_t liveMask = wait.liveMask;
         env.unlockWait();
 
-        bool batchError = asyncFailed || (!refused && submitted != count);
+        if (stageLive && (liveMask & 1U)) *stageLive = true;
+        bool batchError = asyncFailed || liveMask != 0 || (!refused && submitted != count);
         bool copyError = false;
         if (!batchError) {
           for (unsigned i = 0; i < submitted; ++i) {
@@ -202,7 +214,9 @@ static uint64_t directDiskIOConcurrent(const Seed &seed, const persist::Overlay 
         } else {
           *storeError = true;
         }
-        for (unsigned i = 1; i < count; ++i) env.returnExtraStage(batch[i].stageIdx);
+        for (unsigned i = 1; i < count; ++i) {
+          if (!(liveMask & (1U << i))) env.returnExtraStage(batch[i].stageIdx);
+        }
         if (batchError || copyError) break;
         if (refused) {
           if (submitted == 0) {

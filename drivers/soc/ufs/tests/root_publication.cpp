@@ -304,6 +304,23 @@ void testReadFailures ()
   assert (gReads.size () == 2);
   gFailLba = UINT64_MAX;
 }
+
+void testGptEntryGeometry ()
+{
+  assert (ufsGptEntryGeometryValid (128, 128));
+  assert (ufsGptEntryGeometryValid (128, 512));
+  assert (ufsGptEntryGeometryValid (256, 16));
+  assert (ufsGptEntryGeometryValid (512, 8));
+  assert (ufsGptEntryGeometryValid (1024, 4));
+  assert (ufsGptEntryGeometryValid (2048, 2));
+  assert (ufsGptEntryGeometryValid (4096, 1));
+  assert (!ufsGptEntryGeometryValid (0, 1));
+  assert (!ufsGptEntryGeometryValid (64, 1));
+  assert (!ufsGptEntryGeometryValid (130, 32));
+  assert (!ufsGptEntryGeometryValid (4095, 2));
+  assert (!ufsGptEntryGeometryValid (8192, 1));
+  assert (!ufsGptEntryGeometryValid (128, 513));
+}
 }
 
 int main ()
@@ -321,6 +338,7 @@ int main ()
   testPartitionChecks ();
   testHeaderChecks ();
   testReadFailures ();
+  testGptEntryGeometry ();
   assert (gLogLines);
   puts ("root publication: ok");
 }
