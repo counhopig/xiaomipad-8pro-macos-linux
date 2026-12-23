@@ -12,7 +12,7 @@ constexpr uint32_t kCmdDbMagic = 0x0c0330db;
 // Header: u32 version, u32 magic, 8 slave records of 16 bytes (u16 id, header offset, data offset, entry count, ...), u32 checksum,
 // u32 reserved, then the data area the offsets count from (byte 144). Entries are 24 bytes: an 8-byte id, two u32 priorities, u32
 // address, u16 aux length, u16 aux offset. Returns 0 with the address, -1 not a cmd-db, -2 no such resource, -3 corrupt.
-inline int cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t *address)
+static inline int cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t *address)
 {
   auto u16 = [db](size_t at) { return uint32_t(db[at] | db[at + 1] << 8); };
   auto u32 = [&u16](size_t at) { return u16(at) | u16(at + 2) << 16; };
@@ -40,7 +40,7 @@ inline int cmdDbFind(const uint8_t *db, size_t bytes, const char *name, uint32_t
 struct RscLayout {
   uint32_t tcsStride, cmdStride, irqStatus, irqClear, waitForCmpl, control, status, cmdEnable, cmdMsgid, cmdAddr, cmdData;
 };
-inline RscLayout rscLayout(uint32_t drvId)
+static inline RscLayout rscLayout(uint32_t drvId)
 {
   if (((drvId >> 16) & 0xff) >= 3) return {672, 24, 0x04, 0x08, 0x20, 0x24, 0x28, 0x2c, 0x34, 0x38, 0x3c};
   return {672, 20, 0x04, 0x08, 0x10, 0x14, 0x18, 0x1c, 0x30, 0x34, 0x38};
