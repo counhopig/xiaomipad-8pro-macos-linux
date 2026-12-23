@@ -98,10 +98,15 @@ struct McaPumpFaultLatch {
         if (faults != kHwFaultBit || !stat || !adcValid || vbusMv < 0 || vbusMv >= kDetachVbusMaxMv) return false;
         // Require VAC1/VAC2/VBUS_PRESENT (stat[2] bits 4:2 = 0x1c) all cleared.
         if ((stat[2] & 0x1cu) != 0) return false;
-        // Require both captured FLAGs. Empty STAT/FLAG can also follow an unexpected CHG_EN drop.
-        for (unsigned i = 0; i < 5u; ++i)
-            if ((stat[i] & kProtMask[i]) || (stat[i + 5u] & kProtMask[i]) != kDetachAllow[i]) return false;
-        return true;
+        // Allow any non-empty subset of kDetachAllow (IBUS_UCP_FALL, VBUS_ERRORLO): on fast
+        // unplug VBUS_ERRORLO can fire before IBUS_UCP_FALL debounces. Reject empty STAT/FLAG.
+        uint8_t seen = 0;
+        for (unsigned i = 0; i < 5u; ++i) {
+            const uint8_t fl = stat[i + 5u] & kProtMask[i];
+            if ((stat[i] & kProtMask[i]) || (fl & ~kDetachAllow[i])) return false;
+            seen |= fl;
+        }
+        return seen != 0;
     }
 
     bool latched = false;

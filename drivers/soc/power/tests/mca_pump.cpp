@@ -1539,6 +1539,88 @@ static void mippsSettleAndTrace() {
     }
 }
 
+static void hotUnplugSingleFlag() {
+    auto writeStat = [](const uint8_t st[10]) {
+        memcpy(&Bus::reg[PIANO_CP_REG_STAT_FIRST], st, 10);
+    };
+    auto clearStat = []() {
+        memset(&Bus::reg[PIANO_CP_REG_STAT_FIRST], 0, 10);
+    };
+
+    // 1. Cuktech 47 W hot unplug (st=0000222000, fl=0000000008, VBUS=165 mV):
+    //    VBUS_ERRORLO alone must be ignored as hw-detach-ignored so replug starts a 2nd session.
+    {
+        Session s;
+        s.reach("cc");
+        const uint8_t cuktechUnplug[10] = {0x00, 0x00, 0x22, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08};
+        writeStat(cuktechUnplug);
+        Bus::reg[PIANO_CP_REG_CTRL2] &= ~PIANO_CP_CHG_EN;
+        Bus::adc(PIANO_CP_ADC_VBUS, 44); // 44 * 3.75 mV = 165 mV
+        s.tick();
+        assert(strstr(s.pump.traceText(), "hw-detach-ignored bus=165 st=0000222000 fl=0000000008") != nullptr);
+        assert(!s.pump.hwFaultLatched() && !s.latch);
+        clearStat();
+        // Finish detach, then replug Xiaomi 45 W C2C and confirm a 2nd 2:1 session starts cleanly.
+        s.source.connected = 0;
+        s.source.rdo = 0;
+        s.sample.uv = 0;
+        s.sample.ua = 0;
+        s.tick(PIANO_CP_GUARD_MS);
+        s.tick(500);
+        assert(s.in("idle") && !s.pump.hwFaultLatched());
+        s.source.connected = 1;
+        s.source.rdo = 0x6303843cu;
+        s.sample.uv = 5000000;
+        s.sample.ua = 491000;
+        s.sample.type = PIANO_CHG_T_PPS;
+        Bus::adc(PIANO_CP_ADC_VBUS, 2240);
+        s.reach("cc");
+        assert(Bus::on() && !s.pump.hwFaultLatched());
+    }
+
+    // 2. Online VBUS_PRESENT=1 (st=00003e2000, fl=0020000008, VBUS=7961 mV) MUST latch.
+    {
+        Session s;
+        s.reach("cc");
+        const uint8_t onlineFault[10] = {0x00, 0x00, 0x3e, 0x20, 0x00, 0x00, 0x20, 0x00, 0x00, 0x08};
+        writeStat(onlineFault);
+        Bus::reg[PIANO_CP_REG_CTRL2] &= ~PIANO_CP_CHG_EN;
+        Bus::adc(PIANO_CP_ADC_VBUS, 2123); // 2123 * 3.75 mV = 7961 mV
+        s.tick();
+        clearStat();
+        assert(s.pump.hwFaultLatched() && s.latch);
+        assert(strstr(s.pump.traceText(), "hw-fault-latched") != nullptr);
+    }
+
+    // 3. Single VBUS_ERRORLO paired with any extra protection bit (even at VBUS=165 mV) MUST latch.
+    for (unsigned extra = 0; extra < 2; ++extra) {
+        Session s;
+        s.reach("cc");
+        uint8_t fault[10] = {0x00, 0x00, 0x22, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08};
+        if (extra == 0) fault[6] |= 0x80; // BUS_OCP flag
+        else fault[0] |= 0x80;            // BAT_OVP stat
+        writeStat(fault);
+        Bus::reg[PIANO_CP_REG_CTRL2] &= ~PIANO_CP_CHG_EN;
+        Bus::adc(PIANO_CP_ADC_VBUS, 44);
+        s.tick();
+        clearStat();
+        assert(s.pump.hwFaultLatched() && s.latch);
+    }
+
+    // 4. Empty protection flags (fl=0000000000) even with offline st=0000222000 & VBUS=165 mV MUST latch.
+    {
+        Session s;
+        s.reach("cc");
+        const uint8_t emptyFlags[10] = {0x00, 0x00, 0x22, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
+        writeStat(emptyFlags);
+        Bus::reg[PIANO_CP_REG_CTRL2] &= ~PIANO_CP_CHG_EN;
+        Bus::adc(PIANO_CP_ADC_VBUS, 44);
+        s.tick();
+        clearStat();
+        assert(s.pump.hwFaultLatched() && s.latch);
+    }
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
@@ -1549,6 +1631,7 @@ int main() {
     ucsiTraceAndMippsGoneReasons();
     mippsGoneBackoffAndBootArg();
     mippsSettleAndTrace();
+    hotUnplugSingleFlag();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);

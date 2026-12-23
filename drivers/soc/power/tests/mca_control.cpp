@@ -689,12 +689,26 @@ static void pumpFaultLatch() {
     uint8_t present = unplug[2] | 0x1cu; // 0x3e online
     uint8_t bad[McaPumpFaultLatch::kStatBytes];
     // Losing CHG_EN with no protection flags is a real fault, even on a low bus.
-    for (unsigned flags : {0u, 1u, 2u}) {
-        memset(bad, 0, sizeof(bad));
-        if (flags & 1) bad[6] = 0x20;
-        if (flags & 2) bad[9] = 0x08;
-        assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 341));
-    }
+    memset(bad, 0, sizeof(bad));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 341));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 165));
+    // Single-flag subsets of kDetachAllow (e.g. Cuktech 47 W unplug: st=0000222000, fl=0000000008, VBUS=165 mV)
+    // match only while offline below 2000 mV and with zero extra protection bits.
+    uint8_t singleVbus[McaPumpFaultLatch::kStatBytes] = {0x00, 0x00, 0x22, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08};
+    uint8_t singleUcp[McaPumpFaultLatch::kStatBytes]  = {0x00, 0x00, 0x22, 0x20, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00};
+    assert(McaPumpFaultLatch::isDetachSignature(0x40u, singleVbus, true, 165));
+    assert(McaPumpFaultLatch::isDetachSignature(0x40u, singleUcp, true, 165));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, singleVbus, true, 2000));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, singleUcp, true, 2000));
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, singleVbus, false, 165));
+    memcpy(bad, singleVbus, sizeof(bad)); bad[2] = present;
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 165));
+    memcpy(bad, singleUcp, sizeof(bad)); bad[2] = present;
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 165));
+    memcpy(bad, singleVbus, sizeof(bad)); bad[6] |= 0x80; // BUS_OCP alongside VBUS_ERRORLO
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 165));
+    memcpy(bad, singleVbus, sizeof(bad)); bad[0] |= 0x80; // BAT_OVP STAT alongside VBUS_ERRORLO
+    assert(!McaPumpFaultLatch::isDetachSignature(0x40u, bad, true, 165));
     assert(l.lastStatValid && l.lastAdcValid);
     assert(l.recordHwFault(0x40u, nullptr, true, true));
     assert(!l.lastStatValid && !l.lastAdcValid && !l.lastVbusMv && !l.lastVbatMv && !l.lastSysVbatMv);
