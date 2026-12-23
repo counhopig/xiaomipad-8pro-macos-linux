@@ -69,7 +69,7 @@ See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag 
 
 - **Default**: charge limit is off (`100%`), automatically switching to bypass once full (`100%`) to avoid trickle wear.
 - **Manual controls**: the **`PianoStatus.app`** battery card provides a persistent **`100% | 80% | 85% | Bypass`** selector. Selecting `80%` or `85%` enters bypass at the cap and resumes charging after a 5% drop; manual `Bypass` engages immediately while auto-topping up from `< 20%` to `25%`.
-- **Thermal & handover safety**: between 42–44.9 °C, `PianoPower` keeps external input active while tapering battery `FCC ≤ 1500 mA`; at 45–51.9 °C or `< 15 °C`, it enters recoverable thermal bypass (resuming within 17–43 °C). Before sleep, shutdown, detach, or fault recovery, the driver always restores `0x2003 = 1`.
+- **Thermal & handover safety**: between 42–44.9 °C, `PianoPower` keeps external input active while tapering battery `FCC ≤ 1500 mA`; at 45–51.9 °C or `< 15 °C`, it enters recoverable thermal bypass (resuming within 17–43 °C). System sleep runs `McaSleepHandover` for autonomous safe 5 V Buck charging (retaining `0x2003 = 0` when limit, full, manual, or JEITA bypass applies); shutdown, detach, or fault recovery always restores `0x2003 = 1`.
 
 ## Why do browser tests report 60 Hz
 
