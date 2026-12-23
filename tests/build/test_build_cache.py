@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests for the shared product cache, scoped board keys, userland stamps and the system disk's store image."""
 import ast
+from contextlib import redirect_stdout
 import fcntl
 import hashlib
 import io
@@ -233,6 +234,159 @@ class SystemDiskStoreTest(unittest.TestCase):
         self.assertEqual(set(kinds), {system_disk.RAW, system_disk.DONT_CARE})
         with self.assertRaises(FileExistsError):
             system_disk.store_image(disk, self.root / 'disk.sparse', partition)
+
+    def test_store_image_context_manager_and_close(self):
+        disk = self.root / 'disk.img'
+        with disk.open('wb') as stream:
+            stream.truncate(1 << 20)
+            stream.write(b'\x42' * 4096)
+        sparse = self.root / 'disk.sparse'
+        pages, _, _ = system_disk.store_image(disk, sparse, 2 << 20)
+        with system_disk.StoreImage(sparse, pages) as img:
+            self.assertFalse(img.handle.closed)
+            self.assertEqual(img.pages(0, 1), b'\x42' * 4096)
+        self.assertTrue(img.handle.closed)
+        # Idempotent close()
+        img.close()
+        self.assertTrue(img.handle.closed)
+
+    def test_store_image_closes_handle_on_invalid_header(self):
+        bad = self.root / 'bad.sparse'
+        bad.write_bytes(b'\x00' * 64)
+        opened = []
+        real_open = open
+
+        def tracking_open(*args, **kwargs):
+            handle = real_open(*args, **kwargs)
+            opened.append(handle)
+            return handle
+
+        with patch('builtins.open', side_effect=tracking_open), \
+             self.assertRaisesRegex(ValueError, 'not a store image'):
+            system_disk.StoreImage(bad, 256)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
+
+    def test_update_images_streaming_sha256_matches_concat(self):
+        pages = 32768 * 2
+        bitmap_count = system_disk.bitmap_blocks(pages)
+        raw_store = {0: system_disk.store_header(pages, 0)}
+        for b in range(1, 1 + bitmap_count):
+            raw_store[b] = bytes(system_disk.PAGE)
+
+        def read_blocks(nums):
+            return {n: raw_store[n] for n in nums}
+
+        store = system_disk.Store(read_blocks, pages)
+        first = 0
+        # Write metadata pages spanning both bitmap blocks so changed has 2 blocks (disjoint from commit blocks).
+        writes = {1: b'\xAA' * system_disk.PAGE, 32769: b'\xBB' * system_disk.PAGE}
+        commit = {0: b'\xCC' * system_disk.PAGE, 2: b'\xDD' * system_disk.PAGE}
+        dest = self.root / 'upd'
+        dest.mkdir()
+        updates = []
+        real_sha256 = hashlib.sha256
+
+        class RecordingHash:
+            def __init__(self, data=b''):
+                self._h = real_sha256(data)
+                if data:
+                    updates.append(data)
+
+            def update(self, data):
+                updates.append(data)
+                self._h.update(data)
+
+            def hexdigest(self):
+                return self._h.hexdigest()
+
+        with patch.object(system_disk.hashlib, 'sha256', side_effect=RecordingHash):
+            changed_count, written_pages, (check_blocks, digest) = system_disk.update_images(
+                store, first, writes, [], commit, (1 + bitmap_count + pages) * system_disk.PAGE, dest)
+
+        expected_bitmap_0 = bytearray(system_disk.PAGE)
+        expected_bitmap_0[0] |= (1 << 0) | (1 << 1) | (1 << 2)
+        expected_bitmap_1 = bytearray(system_disk.PAGE)
+        expected_bitmap_1[0] |= 1 << 1
+        expected = {
+            1: bytes(expected_bitmap_0),
+            2: bytes(expected_bitmap_1),
+            1 + bitmap_count + 0: bytes(system_disk.PAGE),
+            1 + bitmap_count + 1: writes[1],
+            1 + bitmap_count + 2: bytes(system_disk.PAGE),
+            1 + bitmap_count + 32769: writes[32769],
+        }
+        self.assertEqual(changed_count, 2)
+        self.assertEqual(written_pages, 4)
+        self.assertEqual(check_blocks, sorted(expected))
+        self.assertEqual(digest, real_sha256(b''.join(expected[b] for b in sorted(expected))).hexdigest())
+        self.assertEqual(len(updates), len(expected))
+        self.assertEqual(updates, [expected[b] for b in sorted(expected)])
+
+    def test_system_update_closes_store_image(self):
+        opened = []
+        real_open = open
+
+        class FakeStoreImage:
+            def __init__(self, path, pages):
+                self.handle = real_open(path, 'rb')
+                opened.append(self.handle)
+
+            def window(self, first):
+                return object()
+
+            def close(self):
+                if not self.handle.closed:
+                    self.handle.close()
+
+        sparse = self.root / 'bundle.sparse'
+        sparse.write_bytes(b'x' * 64)
+
+        class FakeTools:
+            APSB_ROLE = 0
+            APSB_UUID = 0
+            APSB_INCOMPAT = 0
+
+            def Transaction(self, win):
+                class FakeTxn:
+                    sb = bytes(64)
+
+                    def volumes(self):
+                        return []
+                return FakeTxn()
+
+            def u64(self, buf, off):
+                return 0
+
+        class FakeStore:
+            def __init__(self, read, pages):
+                pass
+
+            def window(self, first):
+                return object()
+
+        with patch.object(system_disk, 'StoreImage', FakeStoreImage), \
+             patch.object(system_disk, 'Store', FakeStore), \
+             patch.object(system_disk, 'volume_tools', return_value=FakeTools()), \
+             patch.object(system_disk, 'volumes_of', return_value={0: (0x1, 'A', 0), 2: (0x10, 'B', 0)}):
+            with system_disk.SystemUpdate(lambda nums: {}, 256, image=sparse) as upd:
+                self.assertEqual(len(opened), 1)
+                self.assertFalse(opened[0].closed)
+                self.assertIsNotNone(upd.image)
+            self.assertTrue(opened[0].closed)
+
+        opened.clear()
+        with patch.object(system_disk, 'StoreImage', FakeStoreImage), \
+             patch.object(system_disk, 'Store', FakeStore), \
+             patch.object(system_disk, 'volume_tools', return_value=FakeTools()), \
+             patch.object(system_disk, 'volumes_of', side_effect=[
+                 {0: (0x1, 'A', 0), 2: (0x10, 'B', 0), 1: (0x40, 'DATA-1', 0)},
+                 {0: (0x1, 'A', 0), 2: (0x10, 'B', 0), 1: (0x40, 'DATA-2', 0)},
+             ]), \
+             self.assertRaisesRegex(ValueError, 'laid out otherwise'):
+            system_disk.SystemUpdate(lambda nums: {}, 256, image=sparse)
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
 
     def test_store_refuses_a_disk_that_does_not_fit(self):
         disk = self.root / 'disk.img'
@@ -1461,6 +1615,119 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIsNotNone(tail)
         tokens = head.decode('ascii').split()
         self.assertIn('piano-metal-v2-ws=1', tokens)
+
+
+class KernelEntryCacheTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.output = self.root / 'out'
+        self.inputs = self.root / 'inputs'
+        self.output.mkdir()
+        self.inputs.mkdir()
+        self.kernel = self.output / 'builder/out/k27/kernel.macho'
+        self.stamp = self.kernel.parent / 'kernel.inputs.sha256'
+        self.kernel.parent.mkdir(parents=True)
+        self.build_ns = runpy.run_path(str(REPO / 'tools/build'))
+        self.dispatch = self.build_ns['_dispatch']
+        self.globals = self.dispatch.__globals__
+
+    def _args(self, target, persistent=False):
+        import types
+        return types.SimpleNamespace(
+            target=target, persistent_data=persistent, esp=False, reset_after=300,
+            development=False, data_seed=None, trust_cache=None, root_image=None,
+            project_image=None, boot_arg=[], recipe=None, esp_files=None,
+            dry_run=False, layout=None, disk_gib=512, disk_sectors=None,
+            android_gib=None, linux_gib=None, cryptex_in_system=False,
+        )
+
+    def test_kernel_target_rejects_stale_stamp(self):
+        self.kernel.write_bytes(b'sentinel')
+        self.stamp.write_text('stale-version')
+        events = []
+        kver = self.globals['kernel_version']()
+
+        def fake_update(out, inp):
+            events.append(('update', out, inp))
+            self.kernel.write_bytes(b'rebuilt')
+            self.stamp.write_text(kver)
+
+        def fake_fresh(out, inp, *, replace=False):
+            events.append(('fresh', out, inp, replace))
+
+        orig = {k: self.globals[k] for k in ('update_kernel', 'build_kernel_fresh')}
+        try:
+            self.globals['update_kernel'] = fake_update
+            self.globals['build_kernel_fresh'] = fake_fresh
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.dispatch(self._args('kernel'), self.output, self.inputs, [], 102400)
+        finally:
+            self.globals.update(orig)
+
+        self.assertEqual(events, [('update', self.output, self.inputs)])
+        self.assertEqual(self.kernel.read_bytes(), b'rebuilt')
+        self.assertEqual(self.stamp.read_text(), kver)
+
+    def test_collection_rebuilds_stale_kernel(self):
+        self.kernel.write_bytes(b'sentinel')
+        self.stamp.write_text('stale-version')
+        events = []
+        kver = self.globals['kernel_version']()
+
+        def fake_update(out, inp):
+            events.append('update')
+            self.kernel.write_bytes(b'rebuilt')
+            self.stamp.write_text(kver)
+
+        def fake_fresh(out, inp, *, replace=False):
+            events.append('fresh')
+
+        def fake_collection(out, inp, persistent):
+            events.append(('collection', self.kernel.read_bytes(), persistent))
+
+        orig = {k: self.globals[k] for k in ('update_kernel', 'build_kernel_fresh', 'collection')}
+        try:
+            self.globals['update_kernel'] = fake_update
+            self.globals['build_kernel_fresh'] = fake_fresh
+            self.globals['collection'] = fake_collection
+            self.dispatch(self._args('collection', persistent=True), self.output, self.inputs, ['--persistent-data'], 102400)
+        finally:
+            self.globals.update(orig)
+
+        self.assertEqual(events, ['update', ('collection', b'rebuilt', True)])
+
+    def test_ensure_kernel_reuses_current_and_builds_missing(self):
+        self.assertIn('ensure_kernel', self.globals)
+        ensure = self.globals['ensure_kernel']
+        kver = self.globals['kernel_version']()
+        events = []
+
+        def fake_fresh(out, inp, *, replace=False):
+            events.append('fresh')
+            self.kernel.write_bytes(b'fresh')
+            self.stamp.write_text(kver)
+
+        def fake_update(out, inp):
+            events.append('update')
+
+        orig = {k: self.globals[k] for k in ('update_kernel', 'build_kernel_fresh')}
+        try:
+            self.globals['update_kernel'] = fake_update
+            self.globals['build_kernel_fresh'] = fake_fresh
+            # Missing kernel -> fresh build
+            self.assertEqual(ensure(self.output, self.inputs), self.kernel)
+            self.assertEqual(events, ['fresh'])
+            # Matching stamp -> reuse without rebuilding
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(ensure(self.output, self.inputs, announce=True), self.kernel)
+            self.assertEqual(events, ['fresh'])
+            self.assertEqual(buf.getvalue().strip(), str(self.kernel))
+        finally:
+            self.globals.update(orig)
 
 
 if __name__ == '__main__':

@@ -708,7 +708,8 @@ def collection(output, inputs, persistent):
     image = PIN['container']['image']
     mode = ['--persistent-data'] if persistent else []
     suffix = '-persistent' if persistent else ''
-    kernel_sha = digest(output / 'builder/out/k27/kernel.macho')
+    kernel = ensure_kernel(output, inputs)
+    kernel_sha = digest(kernel)
     link_ver = collection_link_version(persistent, kernel_sha, versions)
     link_stamp = output / f'kernelcollection{suffix}.link-version'
     pc = product_cache_tools()
@@ -865,11 +866,24 @@ def _sync_xnu_headers(output, inputs):
         run('git', '-C', original, 'checkout', '-q', '--detach', lock['git']['xnu']['commit'])
 
 
+def ensure_kernel(output, inputs, *, announce=False):
+    """Ensure builder/out/k27/kernel.macho exists and matches kernel_version()."""
+    kernel = output / 'builder/out/k27/kernel.macho'
+    stamp = kernel.parent / 'kernel.inputs.sha256'
+    kver = kernel_version()
+    if not kernel.is_file():
+        build_kernel_fresh(output, inputs)
+    elif not stamp.is_file() or stamp.read_text() != kver:
+        update_kernel(output, inputs)
+    elif announce:
+        print(kernel)
+    return kernel
+
+
 def ensure_kernel_sdk(output, inputs):
     sources = output / 'builder'
     kver = kernel_version()
-    if not (sources / 'out/k27/kernel.macho').is_file():
-        build_kernel_fresh(output, inputs)
+    ensure_kernel(output, inputs)
     x = sources / 'out/x12377'
     dev = x / 'build/xnu/native-obj/DEVELOPMENT_ARM64_BCM2837'
     sdk_stamp = sources / 'out/k27/kernel.local-sdk.sha256'
@@ -1954,13 +1968,7 @@ def _dispatch(args, output, inputs, mode, data_size):
         stage0(output, inputs)
         return
     if args.target == 'boot':
-        kernel_stamp = output / 'builder/out/k27/kernel.inputs.sha256'
-        kver = kernel_version()
-        if not kernel.is_file():
-            # A fresh output has no kernel to update yet: restore from cache or build from scratch.
-            build_kernel_fresh(output, inputs)
-        elif not kernel_stamp.is_file() or kernel_stamp.read_text() != kver:
-            update_kernel(output, inputs)
+        kernel = ensure_kernel(output, inputs)
         name = 'kernelcollection-persistent.bin' if mode else 'kernelcollection.bin'
         link_stamp = (output / name).with_suffix('.link-version')
         expected_link = collection_link_version(args.persistent_data, digest(kernel), driver_versions(inputs))
@@ -1970,15 +1978,14 @@ def _dispatch(args, output, inputs, mode, data_size):
         pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after, args.development, args.root_image,
                   args.project_image, args.boot_arg)
         return
-    if args.target == 'kernel' and kernel.is_file():
-        print(kernel)
+    if args.target == 'kernel':
+        ensure_kernel(output, inputs, announce=True)
         return
-    if args.target == 'collection' and kernel.is_file():
-        collection(output, inputs, args.persistent_data)
-        return
-    build_kernel_fresh(output, inputs)
     if args.target == 'collection':
+        ensure_kernel(output, inputs)
         collection(output, inputs, args.persistent_data)
+        return
+    raise ValueError(f'Unhandled build target: {args.target}')
 
 
 if __name__ == '__main__':

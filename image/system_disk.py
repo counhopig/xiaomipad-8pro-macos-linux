@@ -326,21 +326,36 @@ class StoreImage:
     def __init__(self, path, pages):
         self.base = 1 + bitmap_blocks(pages)
         self.handle = open(path, 'rb')
-        magic, major, _, file_header, chunk_header, block, total, count, _ = struct.unpack('<IHHHHIIII', self.handle.read(28))
-        if (magic, major, file_header, chunk_header, block) != (SPARSE_MAGIC, 1, 28, 12, PAGE):
-            raise ValueError(f'{path}: not a store image')
-        self.starts, self.chunks = [], []   # each RAW chunk: its first partition block; its blocks and file offset
-        cursor, offset = 0, 28
-        for _ in range(count):
-            kind, _, blocks, size = struct.unpack('<HHII', self.handle.read(12))
-            if kind == RAW:
-                self.starts.append(cursor)
-                self.chunks.append((blocks, offset + 12))
-            elif kind != DONT_CARE:
-                raise ValueError(f'{path}: chunk type {kind:#x} in a store image')
-            offset += size
-            self.handle.seek(offset)
-            cursor += blocks
+        try:
+            magic, major, _, file_header, chunk_header, block, total, count, _ = struct.unpack('<IHHHHIIII', self.handle.read(28))
+            if (magic, major, file_header, chunk_header, block) != (SPARSE_MAGIC, 1, 28, 12, PAGE):
+                raise ValueError(f'{path}: not a store image')
+            self.starts, self.chunks = [], []   # each RAW chunk: its first partition block; its blocks and file offset
+            cursor, offset = 0, 28
+            for _ in range(count):
+                kind, _, blocks, size = struct.unpack('<HHII', self.handle.read(12))
+                if kind == RAW:
+                    self.starts.append(cursor)
+                    self.chunks.append((blocks, offset + 12))
+                elif kind != DONT_CARE:
+                    raise ValueError(f'{path}: chunk type {kind:#x} in a store image')
+                offset += size
+                self.handle.seek(offset)
+                cursor += blocks
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        handle = getattr(self, 'handle', None)
+        if handle is not None and not handle.closed:
+            handle.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def pages(self, page, count):
         """COUNT pages of the disk from page PAGE."""
@@ -458,7 +473,10 @@ def update_images(store, first, writes, copies, commit, partition_bytes, destina
             image.put(store.block(first + b), commit[b])
         image.close()
     check = {**changed, **{store.block(first + b): data for b, data in metadata.items()}}
-    digest = hashlib.sha256(b''.join(check[block] for block in sorted(check))).hexdigest()
+    digest_state = hashlib.sha256()
+    for block in sorted(check):
+        digest_state.update(check[block])
+    digest = digest_state.hexdigest()
     return len(changed), pages, (sorted(check), digest)
 
 
@@ -484,10 +502,27 @@ class SystemUpdate:
     (Data, VM) the same volumes, in the same slots, of the same format; the System and Preboot volumes where it puts them."""
 
     def __init__(self, read, pages, image=None):
+        self._store_image = None
         try:
             self._open(read, pages, image)
         except SystemExit as refusal:   # what apfs-add-volumes.py refuses is a refusal of this update
+            self.close()
             raise ValueError(f'{refusal}; nothing was written') from None
+        except BaseException:
+            self.close()
+            raise
+
+    def close(self):
+        store_image = getattr(self, '_store_image', None)
+        if store_image is not None:
+            store_image.close()
+            self._store_image = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
 
     def _open(self, read, pages, image):
         self.tools = volume_tools()
@@ -504,7 +539,8 @@ class SystemUpdate:
             raise ValueError(f'the installed system disk has no System and Preboot volume in slots {sorted(SYSTEM_SLOTS)}: '
                              'install anew')
         if image:
-            self.image = StoreImage(image, pages).window(self.first)
+            self._store_image = StoreImage(image, pages)
+            self.image = self._store_image.window(self.first)
             new = self.tools.Transaction(self.image)
             self.new = volumes_of(new, self.tools)
             kept = [slot for slot in self.new if slot not in SYSTEM_SLOTS]
