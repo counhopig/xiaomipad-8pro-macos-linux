@@ -366,6 +366,20 @@ c++ -std=c++17 $F drivers/soc/audio/tests/recovery.cpp "$OUT/AudioSequence.o" "$
 '''
 
 [[test]]
+name = "audio-lifecycle"
+paths = ["drivers/soc/audio/Sm8750AudioState.h", "drivers/soc/audio/PianoAudio.cpp", "drivers/soc/audio/tests/lifecycle.cpp"]
+run = '''
+grep -q 'acquireLock()' drivers/soc/audio/PianoAudio.cpp
+grep -q 'loadLock()' drivers/soc/audio/PianoAudio.cpp
+grep -q 'void stop(IOService' drivers/soc/audio/PianoAudio.cpp
+grep -q 'isActiveStartSession(' drivers/soc/audio/PianoAudio.cpp
+! grep -q 'IOLockWakeup([^,]*,&workerExitWait,true)' drivers/soc/audio/PianoAudio.cpp || exit 1
+! grep -q 'IOLockFree(lock)' drivers/soc/audio/PianoAudio.cpp || exit 1
+c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio drivers/soc/audio/tests/lifecycle.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "dp-d0"
 paths = ["drivers/soc/dp/"]
 run = '''

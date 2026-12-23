@@ -8,6 +8,7 @@
 #include "Hardware.h"
 #include "HardwareJobs.h"
 #include "AudioRecovery.h"
+#include "Sm8750AudioState.h"
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
 #include "OutputVolume.h"
@@ -26,6 +27,8 @@ constexpr unsigned answerMs=5000, spfPauseMs=500;
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
 IOService *service;
 IOLock *lock;
+AudioLifecycleController lifecycle;
+uint8_t workerExitWait;
 Sm8750AdspChannel *channel;
 struct Message { uint8_t bytes[GPR_MAX_PACKET]; unsigned size; uint64_t rxTime; };
 RxRing<Message,queueSize> rx;
@@ -56,87 +59,161 @@ struct PlaybackStats {
 PlaybackStats stats;
 uint64_t sessionIrqStart, sessionWakeStart, sessionFallbackStart;
 
+IOLock *loadLock() {
+    return __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+}
+IOLock *acquireLock() {
+    IOLock *current = loadLock();
+    if (current) return current;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&lock, &expected, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+void wakeLocked(IOLock *l) {
+    wakeup=true;
+    IOLockWakeup(l,&wakeup,true);
+}
+void wake() {
+    IOLock *l=loadLock();
+    if(l) wakeLocked(l);
+}
+// Caller holds l. Clears readiness and state back to Stopped once no worker is active.
+IOService *finalizeStoppedLocked() {
+    if(lifecycle.workerStarted() && !lifecycle.workerExited()) return nullptr;
+    available=false;
+    inputAvailable=false;
+    requested=false;
+    channel=nullptr;
+    gChannelRegistrationComplete=false;
+    IOService *toRelease=lifecycle.takeRetained()?service:nullptr;
+    service=nullptr;
+    lifecycle.finishStop();
+    return toRelease;
+}
+// Default 2000 ms matches waitForWorkerExitLocked() in drivers/soc/power/PianoPower.cpp (quiesceMca(true) budget in McaWorker.inc).
+bool waitForWorkerExitLocked(IOLock *l, unsigned timeoutMs = 2000) {
+    uint64_t deadline;
+    clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+    while(!lifecycle.workerExited() && lifecycle.state()==AudioLifecycle::Stopping) {
+        if(IOLockSleepDeadline(l,&workerExitWait,deadline,THREAD_UNINT)==THREAD_TIMED_OUT)
+            return lifecycle.workerExited();
+    }
+    return lifecycle.workerExited();
+}
 void setStreaming(bool on) {
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
     streaming=on;
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
 }
 Sm8750OutputSink snapshotSink() {
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    if(!l) return {};
+    IOLockLock(l);
     Sm8750OutputSink s=outputSink;
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
     return s;
 }
-
-void wake() {
-    wakeup=true;
-    IOLockWakeup(lock,&wakeup,true);
-}
 void linkState(void *,int state) {
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(!lifecycle.acceptsCallbacks()) { IOLockUnlock(l); return; }
     const bool changed=link.state(state);
-    wake(); IOLockUnlock(lock);
+    wakeLocked(l); IOLockUnlock(l);
     if(changed) IOLog("PianoAudio: adsp_apps link callback up=%d\n",state);
 }
 void receive(void *,const uint8_t *data,uint32_t size) {
     const uint64_t rxTime=mach_absolute_time();
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(!lifecycle.acceptsCallbacks()) { IOLockUnlock(l); return; }
     Message *m=size>GPR_MAX_PACKET?nullptr:rx.reserve();
     if(size>GPR_MAX_PACKET) ++rxOversize;
     if(m) { m->size=size; m->rxTime=rxTime; memcpy(m->bytes,data,size); rx.commit(); }
-    wake(); IOLockUnlock(lock);
+    wakeLocked(l); IOLockUnlock(l);
 }
 void running(void *,int out,int input) {
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(!lifecycle.acceptsRequests()) { IOLockUnlock(l); return; }
     const bool wasOut=requested;
     requested=out;
     if(out && !wasOut) ++playbackEpoch;
     pianocapture::requestLocked(input);
-    wake(); IOLockUnlock(lock);
+    wakeLocked(l); IOLockUnlock(l);
 }
 unsigned play(void *,const int16_t *,unsigned count) {
-    IOLockLock(lock);
-    if(requested) stats.droppedFrames+=count;
-    IOLockUnlock(lock);
+    IOLock *l=loadLock();
+    if(!l) return 0;
+    IOLockLock(l);
+    if(lifecycle.acceptsRequests() && requested) stats.droppedFrames+=count;
+    IOLockUnlock(l);
     return 0;
 }
 void bindOutput(void *,const Sm8750OutputSink *sink) {
-    IOLockLock(lock);
-    outputSink=sink?*sink:Sm8750OutputSink{};
-    IOLockUnlock(lock);
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(lifecycle.acceptsRequests()) outputSink=sink?*sink:Sm8750OutputSink{};
+    IOLockUnlock(l);
 }
 void control(void *,int level,int muted) {
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(!lifecycle.acceptsRequests()) { IOLockUnlock(l); return; }
     if(level>=0) volume=level>100?100:level;
     if(muted>=0) mute=muted;
     const uint32_t gainQ15=mute?0u:uint32_t(piano_output_volume_q15(int(volume)));
-    IOLockUnlock(lock);
-    if(service) service->setProperty("PlaybackGainQ15",gainQ15,32);
+    IOService *svc=service;
+    if(svc) svc->retain();
+    IOLockUnlock(l);
+    if(svc) {
+        svc->setProperty("PlaybackGainQ15",gainQ15,32);
+        svc->release();
+    }
 }
 unsigned capture(void *,int16_t *stereo,unsigned count) {
-    IOLockLock(lock);
-    unsigned n=inputAvailable ? pianocapture::popLocked(stereo,count) : 0;
-    IOLockUnlock(lock);
+    IOLock *l=loadLock();
+    if(!l) return 0;
+    IOLockLock(l);
+    unsigned n=(lifecycle.acceptsRequests() && inputAvailable) ? pianocapture::popLocked(stereo,count) : 0;
+    IOLockUnlock(l);
     return n;
 }
 void inputControl(void *,int level,int muted) {
-    IOLockLock(lock);
-    pianocapture::controlLocked(level,muted);
-    IOLockUnlock(lock);
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(lifecycle.acceptsRequests()) pianocapture::controlLocked(level,muted);
+    IOLockUnlock(l);
 }
 const Sm8750PcmTransport transport={"Piano AudioReach",nullptr,periodFrames*depth,240u*4u,
                                     running,play,capture,control,inputControl,bindOutput};
 
-void publishReady(bool out,bool input) {
-    IOLockLock(lock);
+void publishReady(IOService *svc,bool out,bool input) {
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    if(!lifecycle.acceptsRequests()) { out=false; input=false; }
     bool outChanged=available!=out, inputChanged=inputAvailable!=input;
     available=out; inputAvailable=input;
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
     if(!outChanged && !inputChanged) return;
-    if(outChanged) service->setProperty("PlaybackTransportReady",out?kOSBooleanTrue:kOSBooleanFalse);
-    if(inputChanged) service->setProperty("CaptureTransportReady",input?kOSBooleanTrue:kOSBooleanFalse);
-    if(!servicePublished && (out || input)) { servicePublished=true; service->registerService(); }
-    service->messageClients(kIOMessageServicePropertyChange);
+    if(outChanged) svc->setProperty("PlaybackTransportReady",out?kOSBooleanTrue:kOSBooleanFalse);
+    if(inputChanged) svc->setProperty("CaptureTransportReady",input?kOSBooleanTrue:kOSBooleanFalse);
+    if(!servicePublished && (out || input)) { servicePublished=true; svc->registerService(); }
+    svc->messageClients(kIOMessageServicePropertyChange);
 }
 void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
     auto *dst=static_cast<int16_t *>(pcmAt(slot*periodBytes));
@@ -149,7 +226,8 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
     const Sm8750OutputSink sink=snapshotSink();
     unsigned n=sink.pull?sink.pull(sink.context,stereo,periodFrames,hostTime):0;
     if(n>periodFrames) n=periodFrames;
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    IOLockLock(l);
     const unsigned vol=volume;
     const bool muted=mute;
     ++stats.periods;
@@ -157,7 +235,7 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
         ++stats.zeroPadPeriods;
         stats.missingFrames+=periodFrames-n;
     }
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
     const int32_t gain=muted?0:piano_output_volume_q15(int(vol));
     int16_t *out=dst;
     for(unsigned j=0;j<n;++j) {
@@ -226,9 +304,10 @@ void closeGraph(uint32_t currentEpoch) {
         tdmClockHeld=false; cleaning=false; started=false;
         IOLog("PianoAudio: speaker cleanup %s, undo answers refused %u, unanswered %u\n",
               leftovers.uncertain?"unconfirmed":"done",seq.undo_errors,seq.timeouts);
-        IOLockLock(lock);
+        IOLock *l=loadLock();
+        IOLockLock(l);
         const bool wanted=requested && playbackEpoch==openedEpoch;
-        IOLockUnlock(lock);
+        IOLockUnlock(l);
         if(!leftovers.uncertain && wanted && beginGraph(openedEpoch)) return;
         releasePlaybackHardware();
         if(wanted) notifyStopped();
@@ -254,11 +333,12 @@ void closeGraph(uint32_t currentEpoch) {
         service->setProperty("PlaybackLastReturnedPeriods",pump.returned,32);
     }
     PlaybackStats snap;
-    IOLockLock(lock);
+    IOLock *l=loadLock();
+    IOLockLock(l);
     snap=stats;
     stats={};
     streaming=false;
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
     service->setProperty("PlaybackLastPeriods",snap.periods,64);
     service->setProperty("PlaybackLastZeroPadPeriods",snap.zeroPadPeriods,64);
     service->setProperty("PlaybackLastMissingFrames",snap.missingFrames,64);
@@ -362,10 +442,11 @@ void packet(const Message &m) {
                 if(pump.returned>=depth) {
                     priming=false;
                     const uint64_t anchor=primeBaseHost+uint64_t(depth)*periodTicks;
-                    IOLockLock(lock);
+                    IOLock *l=loadLock();
+                    IOLockLock(l);
                     const bool active=requested && openedEpoch==playbackEpoch;
                     const Sm8750OutputSink sink=outputSink;
-                    IOLockUnlock(lock);
+                    IOLockUnlock(l);
                     if(active && sink.ready) {
                         readyNotified=true;
                         sink.ready(sink.context,anchor);
@@ -377,22 +458,40 @@ void packet(const Message &m) {
     pianocapture::packet(m.bytes,m.size,answer,kind);
 }
 void worker(void *,wait_result_t) {
-    service->setProperty("PlaybackStartupPhase","waiting for channel registration");
-    IOLog("PianoAudio: playback worker entered\n");
-    IOLockLock(lock);
-    while (!gChannelRegistrationComplete)
-        IOLockSleep(lock,&gChannelRegistrationComplete,THREAD_UNINT);
-    bool registered = channel != nullptr;
-    IOLockUnlock(lock);
-    IOLog("PianoAudio: initialization gate released, channel registered=%d\n",registered);
-    if (!registered) {
-        IOLockFree(lock);
-        lock = nullptr;
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    IOService *svc=service;
+    const bool canAnnounce=svc!=nullptr && lifecycle.acceptsCallbacks() && !lifecycle.exitRequested();
+    IOLockUnlock(l);
+    if(canAnnounce) {
+        svc->setProperty("PlaybackStartupPhase","waiting for channel registration");
+        IOLog("PianoAudio: playback worker entered\n");
+    }
+    IOLockLock(l);
+    while(!gChannelRegistrationComplete && !lifecycle.exitRequested())
+        IOLockSleep(l,&gChannelRegistrationComplete,THREAD_UNINT);
+    const bool registered=channel!=nullptr && !lifecycle.exitRequested() &&
+                          lifecycle.acceptsCallbacks() && svc!=nullptr;
+    Sm8750AdspChannel *ch=channel;
+    if(!registered) {
+        // Channel registration failed or start rolled back; keep the global lock allocated.
+        // If the waiter already timed out, this exiting worker completes finalization.
+        available=false;
+        inputAvailable=false;
+        requested=false;
+        IOService *toRelease=lifecycle.finishWorkerExit()?finalizeStoppedLocked():nullptr;
+        IOLockWakeup(l,&workerExitWait,false);
+        IOLockUnlock(l);
+        IOLog("PianoAudio: initialization gate released, channel registered=0\n");
+        if(toRelease) toRelease->release();
         return;
     }
+    IOLockUnlock(l);
+    IOLog("PianoAudio: initialization gate released, channel registered=1\n");
     nanoseconds_to_absolutetime(uint64_t(periodFrames)*1000000000ULL/48000ULL,&periodTicks);
-    service->setProperty("PlaybackStartupPhase","waiting for channel up");
-    const bool captureResources=pianocapture::initialize(service,lock,channel,wake);
+    svc->setProperty("PlaybackStartupPhase","waiting for channel up");
+    const bool captureResources=pianocapture::initialize(svc,l,ch,wake);
     bool spfAnnounced=false;
     uint64_t dspCheck=0, droppedSeen=0;
     Sm8750AdspHealth health={};
@@ -402,12 +501,30 @@ void worker(void *,wait_result_t) {
         DspLink seen;
         uint32_t epoch;
         uint64_t dropped;
-        IOLockLock(lock);
+        IOLockLock(l);
+        if(lifecycle.exitRequested()) {
+            IOLockUnlock(l);
+            if(started) {
+                abortGraph(ArSeqErrDspDown,true);
+                releasePlaybackHardware();
+                started=false;
+            }
+            pianocapture::disconnect(true);
+            IOLockLock(l);
+            available=false;
+            inputAvailable=false;
+            requested=false;
+            IOService *toRelease=lifecycle.finishWorkerExit()?finalizeStoppedLocked():nullptr;
+            IOLockWakeup(l,&workerExitWait,false);
+            IOLockUnlock(l);
+            if(toRelease) toRelease->release();
+            return;
+        }
         has=rx.pop(m); seen=link; output=requested; epoch=playbackEpoch; dropped=rx.dropped+rxOversize;
-        IOLockUnlock(lock);
+        IOLockUnlock(l);
         if(dropped!=droppedSeen) {
             droppedSeen=dropped;
-            service->setProperty("AdspReceiveDropped",dropped,64);
+            svc->setProperty("AdspReceiveDropped",dropped,64);
         }
         const uint64_t now=nowMs();
         if(now>=dspCheck) { sm8750_adsp_health(&health); dspCheck=now+100; }
@@ -418,8 +535,8 @@ void worker(void *,wait_result_t) {
             tdmClockHeld=false; acquiringHeldClock=releasingHeldClock=false;
             if(started) abortGraph(ArSeqErrDspDown,true);
             pianocapture::disconnect(true);
-            service->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
-            service->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
+            svc->setProperty("PlaybackStartupPhase","waiting for the DSP to come back");
+            svc->setProperty("CaptureStartupPhase","waiting for the DSP to come back");
         }
         if(events&DspSession::Back) {
             IOLog("PianoAudio: adsp_apps link up: probing SPF\n");
@@ -427,7 +544,7 @@ void worker(void *,wait_result_t) {
             probeDeadline=0; spfAnnounced=false;
             leftovers.reset();
             pianocapture::reconnect();
-            service->setProperty("PlaybackStartupPhase","probing SPF");
+            svc->setProperty("PlaybackStartupPhase","probing SPF");
         }
         if(has) packet(m);
         if(!dsp.down && probe.state!=SpfReady && now>=probeDeadline) {
@@ -435,12 +552,12 @@ void worker(void *,wait_result_t) {
             uint8_t message[GPR_HEADER_BYTES];
             const unsigned bytes=gpr_spf_next(&probe,message);
             if(bytes) {
-                const int result=sm8750_adsp_send(channel,message,bytes);
+                const int result=sm8750_adsp_send(ch,message,bytes);
                 if(probe.queries==1) {
                     IOLog("PianoAudio: first SPF enqueue rc %d token %u port %#x bytes %u\n",result,probe.token,probe.port,bytes);
-                    service->setProperty("PlaybackFirstSpfEnqueueResult",uint64_t(uint32_t(result)),32);
+                    svc->setProperty("PlaybackFirstSpfEnqueueResult",uint64_t(uint32_t(result)),32);
                 }
-                service->setProperty("PlaybackSpfQueries",probe.queries,32);
+                svc->setProperty("PlaybackSpfQueries",probe.queries,32);
                 if(result) gpr_spf_timeout(&probe);
                 probeSentAt=now;
                 probeDeadline=now+(result?spfPauseMs:answerMs);
@@ -448,12 +565,12 @@ void worker(void *,wait_result_t) {
         }
         if(!dsp.down && !spfAnnounced && probe.state==SpfReady) {
             spfAnnounced=true;
-            if(captureResources) service->setProperty("CaptureStartupPhase","idle");
+            if(captureResources) svc->setProperty("CaptureStartupPhase","idle");
             if(amps.probeAtOpen()) {
                 amps.probed(ampsProbe());
-                service->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
+                svc->setProperty("PlaybackAmplifiers",amps.ready?"ready":"probe failed; probed again at the next open");
             }
-            service->setProperty("PlaybackStartupPhase","ready");
+            svc->setProperty("PlaybackStartupPhase","ready");
             IOLog("PianoAudio: AudioReach transports ready (amplifiers %s)\n",amps.ready?"ready":"probed again at the next open");
         }
         const bool ready=!dsp.down && spfAnnounced;
@@ -469,18 +586,18 @@ void worker(void *,wait_result_t) {
         }
         if(probe.state==SpfReady || pianocapture::active())
             pianocapture::advance(now,!started || seq.state!=ArSeqWaiting);
-        publishReady(ready,ready && pianocapture::usable());
-        IOLockLock(lock);
+        publishReady(svc,ready,ready && pianocapture::usable());
+        IOLockLock(l);
         // Run a pending new open after its previous graph has finished unwinding.
         bool needStart=(available && requested && !started && attemptedEpoch!=playbackEpoch) ||
                        (inputAvailable && !pianocapture::active() && pianocapture::needsStartLocked());
-        if(!wakeup && !rx.count && !needStart) {
+        if(!wakeup && !rx.count && !needStart && !lifecycle.exitRequested()) {
             if(started || pianocapture::active() || (link.up && !dsp.down && probe.state!=SpfReady)) {
                 const unsigned waitMs=(started||pianocapture::active())?10:100;
                 const uint64_t sleepStart=nowMs();
                 uint64_t deadline;
                 clock_interval_to_deadline(waitMs,kMillisecondScale,&deadline);
-                IOLockSleepDeadline(lock,&wakeup,deadline,THREAD_UNINT);
+                IOLockSleepDeadline(l,&wakeup,deadline,THREAD_UNINT);
                 const uint64_t wokeAt=nowMs();
                 if(wokeAt>sleepStart+waitMs+1500) {
                     const uint64_t slept=wokeAt-sleepStart;
@@ -489,44 +606,184 @@ void worker(void *,wait_result_t) {
                     for(unsigned s=0;s<AR_PUMP_MAX_SLOTS;++s)
                         if(pump.busy[s]) pump.sent_ms[s]+=uint32_t(slept);
                 }
-            } else IOLockSleep(lock,&wakeup,THREAD_UNINT);
+            } else IOLockSleep(l,&wakeup,THREAD_UNINT);
         }
-        wakeup=false; IOLockUnlock(lock);
+        wakeup=false; IOLockUnlock(l);
     }
+}
+void stopRuntime() {
+    IOLock *l=loadLock();
+    if(!l) return;
+    IOLockLock(l);
+    const AudioStopPlan plan=lifecycle.beginStop();
+    if(plan.clearReady) {
+        available=false;
+        inputAvailable=false;
+        requested=false;
+        wakeLocked(l);
+    }
+    IOLockUnlock(l);
+    if(!plan.waitWorker && !plan.finalizeNow) return;
+    IOService *toRelease=nullptr;
+    bool timedOut=false;
+    IOLockLock(l);
+    if(lifecycle.shouldWaitForWorker()) {
+        lifecycle.requestWorkerExit();
+        available=false;
+        inputAvailable=false;
+        requested=false;
+        IOLockWakeup(l,&gChannelRegistrationComplete,true);
+        wakeLocked(l);
+        if(waitForWorkerExitLocked(l)) {
+            toRelease=finalizeStoppedLocked();
+        } else if(lifecycle.shouldWaitForWorker()) {
+            lifecycle.deferFinalize();
+            timedOut=true;
+        }
+    } else if(lifecycle.canFinalizeStop()) {
+        toRelease=finalizeStoppedLocked();
+    }
+    IOLockUnlock(l);
+    if(timedOut)
+        IOLog("PianoAudio: worker exit timed out; deferring finalize until worker exits\n");
+    else if(toRelease)
+        toRelease->release();
 }
 }
 extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
-    if(!lock) return nullptr;
-    IOLockLock(lock); bool ready=available||inputAvailable; IOLockUnlock(lock);
+    IOLock *l=loadLock();
+    if(!l) return nullptr;
+    IOLockLock(l);
+    const bool ready=lifecycle.hasActiveTransport(available,inputAvailable);
+    IOLockUnlock(l);
     return ready?&transport:nullptr;
 }
 class PianoAudio : public IOService {
     OSDeclareDefaultStructors(PianoAudio);
 public:
     bool start(IOService *provider) override {
-        if(!IOService::start(provider)||service) return false;
-        lock=IOLockAlloc(); if(!lock) return false;
-        static const Sm8750AdspClient client={linkState,receive};
+        if(!IOService::start(provider)) return false;
+        IOLock *l=acquireLock();
+        if(!l) return false;
+        IOLockLock(l);
+        if(!lifecycle.beginStart()) {
+            IOLockUnlock(l);
+            return false;
+        }
+        const uint64_t myToken=lifecycle.startToken();
+        // Retain before launching worker() so service remains valid across
+        // synchronous callbacks, registration rollback, and stop timeouts.
+        retain();
+        lifecycle.setRetained(true);
         service=this;
+        channel=nullptr;
+        gChannelRegistrationComplete=false;
+        rx={}; rxOversize=0;
+        link={};
+        wakeup=requested=available=inputAvailable=servicePublished=false;
+        plan={}; seq={}; pump={}; probe={};
+        commandDeadline=probeDeadline=probeSentAt=0;
+        started=cleaning=streaming=tdmClockHeld=acquiringHeldClock=releasingHeldClock=false;
+        dsp={}; leftovers={}; amps={}; outputSink={};
+        playbackEpoch=openedEpoch=failedEpoch=0; attemptedEpoch=~0u;
+        priming=primeHaveBase=readyNotified=false;
+        stats={};
+        IOLockUnlock(l);
         setProperty("PlaybackStartupPhase","starting worker");
         setProperty("PlaybackTransportReady",kOSBooleanFalse);
         setProperty("CaptureTransportReady",kOSBooleanFalse);
         setProperty("PlaybackGainQ15",uint64_t(piano_output_volume_q15(int(volume))),32);
+        IOLockLock(l);
+        if(!lifecycle.isActiveStartSession(myToken) || lifecycle.state()!=AudioLifecycle::Starting) {
+            IOService *toRelease=lifecycle.isActiveStartSession(myToken)?finalizeStoppedLocked():nullptr;
+            IOLockUnlock(l);
+            if(toRelease) toRelease->release();
+            return false;
+        }
+        lifecycle.setWorkerStarted(true);
+        IOLockUnlock(l);
         thread_t th=THREAD_NULL;
         if(kernel_thread_start(worker,nullptr,&th)!=KERN_SUCCESS) {
-            service=nullptr; IOLockFree(lock); lock=nullptr;
+            IOLockLock(l);
+            if(!lifecycle.isActiveStartSession(myToken)) {
+                IOLockUnlock(l);
+                return false;
+            }
+            lifecycle.setWorkerStarted(false);
+            IOService *toRelease=nullptr;
+            if(lifecycle.state()==AudioLifecycle::Starting) {
+                toRelease=lifecycle.takeRetained()?service:nullptr;
+                service=nullptr;
+                channel=nullptr;
+                gChannelRegistrationComplete=false;
+                lifecycle.abortStartBeforeWorker();
+            } else {
+                toRelease=finalizeStoppedLocked();
+            }
+            IOLockWakeup(l,&workerExitWait,false);
+            IOLockUnlock(l);
+            if(toRelease) toRelease->release();
             return false;
         }
         thread_deallocate(th);
+        static const Sm8750AdspClient client={linkState,receive};
         // The contract may notify synchronously and retains registered clients for the boot.
         Sm8750AdspChannel *registered=sm8750_adsp_channel("adsp_apps",GPR_MAX_PACKET,16,0,&client,nullptr);
-        if(registered) retain();
-        IOLockLock(lock);
-        channel=registered; gChannelRegistrationComplete=true;
-        IOLockWakeup(lock,&gChannelRegistrationComplete,true);
-        IOLockUnlock(lock);
-        if(!registered) return false;
+        IOService *toRelease=nullptr;
+        bool timedOut=false;
+        IOLockLock(l);
+        if(!lifecycle.isActiveStartSession(myToken)) {
+            // Concurrent stop() already finalized this session back to Stopped
+            // (or a newer start() took over); never touch global registration state.
+            IOLockUnlock(l);
+            return false;
+        }
+        channel=registered;
+        gChannelRegistrationComplete=true;
+        if(!registered) {
+            lifecycle.beginStartRollback();
+            lifecycle.requestWorkerExit();
+            IOLockWakeup(l,&gChannelRegistrationComplete,true);
+            wakeLocked(l);
+            if(waitForWorkerExitLocked(l)) {
+                toRelease=finalizeStoppedLocked();
+            } else if(lifecycle.shouldWaitForWorker()) {
+                lifecycle.deferFinalize();
+                timedOut=true;
+            }
+            IOLockUnlock(l);
+            if(timedOut)
+                IOLog("PianoAudio: worker exit timed out during start rollback; deferring finalize\n");
+            else if(toRelease)
+                toRelease->release();
+            return false;
+        }
+        lifecycle.markRunning();
+        if(!lifecycle.acceptsRequests()) {
+            // Concurrent stop() entered Stopping while sm8750_adsp_channel() ran.
+            lifecycle.requestWorkerExit();
+            IOLockWakeup(l,&gChannelRegistrationComplete,true);
+            wakeLocked(l);
+            if(waitForWorkerExitLocked(l)) {
+                toRelease=finalizeStoppedLocked();
+            } else if(lifecycle.shouldWaitForWorker()) {
+                lifecycle.deferFinalize();
+                timedOut=true;
+            }
+            IOLockUnlock(l);
+            if(timedOut)
+                IOLog("PianoAudio: worker exit timed out during concurrent stop; deferring finalize\n");
+            else if(toRelease)
+                toRelease->release();
+            return false;
+        }
+        IOLockWakeup(l,&gChannelRegistrationComplete,true);
+        IOLockUnlock(l);
         return true;
+    }
+    void stop(IOService *provider) override {
+        stopRuntime();
+        IOService::stop(provider);
     }
 };
 OSDefineMetaClassAndStructors(PianoAudio,IOService)
