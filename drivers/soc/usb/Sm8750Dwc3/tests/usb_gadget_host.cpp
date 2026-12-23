@@ -1621,7 +1621,42 @@ static void wallIdleScenario(bool quiet)
     g.tick(G::kRoleWallCharger);
     CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn && g.wallIdleEntries() == 0);
   }
-  std::printf("wall-idle: PC DFP/stale/glitch immunity, PD wall-charger release, C2C bounce hold, PC reconnect, rollback\n");
+  {
+    // 11. Wave-5J P1-wake-dwc3: wake while wall-idle/charger keeps RUN_STOP=0 and override off;
+    //     PC (kRoleDataHost) resumes normally; <500 ms unconfigured PC->wall swap enters wall-idle.
+    CHECK(G::shouldStayWallIdleOnWake(true, true, G::kRoleUnknown));
+    CHECK(G::shouldStayWallIdleOnWake(true, true, G::kRoleWallCharger));
+    CHECK(G::shouldStayWallIdleOnWake(true, false, G::kRoleWallCharger));
+    CHECK(G::shouldStayWallIdleOnWake(true, false, G::kRoleTypec3Charger));
+    CHECK(G::shouldStayWallIdleOnWake(true, false, G::kRoleEmpty));
+    CHECK(!G::shouldStayWallIdleOnWake(true, true, G::kRoleDataHost));
+    CHECK(!G::shouldStayWallIdleOnWake(false, true, G::kRoleWallCharger));
+    // SPI 133 must stay unmasked on PM wake (even in wall-idle) and on wall-idle exit.
+    CHECK(G::shouldUnmaskIrqOnWake(true, true));
+    CHECK(!G::shouldUnmaskIrqOnWake(false, true));
+    CHECK(!G::shouldUnmaskIrqOnWake(true, false));
+    CHECK(G::shouldUnmaskIrqOnExit(true, false, true));
+    CHECK(!G::shouldUnmaskIrqOnExit(true, true, true));
+    CHECK(!G::shouldUnmaskIrqOnExit(false, false, true));
+    CHECK(!G::shouldUnmaskIrqOnExit(true, false, false));
+
+    FakeHal h;
+    h.quiet = quiet;
+    G g{};
+    g.bind(&h, 2, kProduct, 0, false);
+    g.setWallIdleEnabled(true);
+    h.regs[DSTS] = DSTS_DEVCTRLHLT;
+    CHECK(g.init());
+    g.holdWallIdle(G::kRoleWallCharger, "wake test");
+    CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn && h.regs[DEVTEN] == 0);
+    // Plugging PC after wake exits wall-idle immediately.
+    g.tick(G::kRoleDataHost);
+    CHECK(!g.wallIdle() && (h.regs[DCTL] & DCTL_RUN_STOP) && h.overrideOn);
+    // <500 ms swap from unconfigured PC straight to wall charger clears hostSeen_ and enters wall-idle.
+    g.tick(G::kRoleWallCharger);
+    CHECK(g.wallIdle() && !(h.regs[DCTL] & DCTL_RUN_STOP) && !h.overrideOn);
+  }
+  std::printf("wall-idle: PC DFP/stale/glitch immunity, PD wall-charger release, C2C bounce hold, PC reconnect, wake hold, rollback\n");
 }
 
 int main(int argc, char **argv)

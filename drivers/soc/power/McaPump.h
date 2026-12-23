@@ -417,7 +417,7 @@ class McaPump {
     bool mippsEnabled_ = true;
     bool mippsActive_ = false, mippsAttempted_ = false, mippsOpInFlight_ = false;
     bool needPdoRefresh_ = false;
-    uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0;
+    uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0, mippsContractGen_ = 0, mippsRdo_ = 0;
     uint32_t mippsPollStep_ = 0, mippsVbusPolls_ = 0;
     uint32_t mippsOfferLo_ = 0, mippsOfferHi_ = 0, mippsOfferMa_ = 0;
     uint64_t mippsWaitUntil_ = 0, mippsStartMs_ = 0;
@@ -433,8 +433,10 @@ class McaPump {
         uint8_t fails = 0;
         uint64_t lastFailMs = 0, suppressUntilMs = 0, detachedSinceMs = 0;
         bool matches(uint32_t lo, uint32_t hi, uint32_t cur) const {
-            (void)hi;
-            return ma != 0 && minMv == lo && ma == cur;
+            if (ma == 0 || minMv != lo || ma != cur) return false;
+            // Xiaomi private 3.6 V MiPPS APDOs can shift maxMv (10 V vs 11 V) across reset.
+            if (lo == 3600u) return true;
+            return maxMv == hi;
         }
         bool suppressed(uint64_t now, uint32_t lo, uint32_t hi, uint32_t cur) const {
             return suppressUntilMs && now < suppressUntilMs && matches(lo, hi, cur);
@@ -475,6 +477,10 @@ class McaPump {
     uint32_t lastReqMv_ = 0, lastReqMa_ = 0;
     bool sessionReachedSwitching_ = false;
     bool startDetachSuppressed_ = false;
+    bool healthHoldActive_ = false;
+    // Match ChargePumpSession.c start_fails >= 2 non-progress cap: release McaPolicy after 2 consecutive CONTRACT/BUCK exits.
+    static constexpr uint8_t kMaxRetryHold = 2u;
+    uint8_t contractBuckRetries_ = 0;
 
     McaPumpOffer offer_{};
     uint32_t peakBusMw_ = 0, peakVbusMv_ = 0, peakIbusMa_ = 0;
@@ -656,9 +662,11 @@ class McaPump {
 
     static bool isPrivateXiaomiApdo(uint32_t lo, uint32_t hi, uint32_t ma) {
         // Xiaomi private MiPPS APDOs advertise a 3.6 V floor with >3 A current
-        // (e.g. Xiaomi 45W C2C: 3600/11000/4100). Standard USB PD PPS starts at
-        // 3.3 V or 5.0 V (e.g. Cuktech 10 mini: 5000/11000/5000).
-        return lo == 3600u && hi >= 9000u && hi <= 21000u && ma > 3000u;
+        // (e.g. Xiaomi 45W C2C: 3600/11000/4100) or 5-20 V with >5 A current
+        // (e.g. Xiaomi 90W/120W: 5000/20000/6000). Standard USB PD PPS starts at
+        // 3.3 V or 5.0 V and is <= 5 A (e.g. Cuktech 10 mini: 5000/11000/5000).
+        if (lo == 3600u && hi >= 9000u && hi <= 21000u && ma > 3000u) return true;
+        return lo == 5000u && hi >= 19000u && hi <= 21000u && ma > 5000u;
     }
 
     static bool bestApdo(const Sm8750ChargeContract &c, const uint32_t (*unmapped)[3],
@@ -672,6 +680,7 @@ class McaPump {
                 uint32_t lo = ((p >> 8) & 255u) * 100u;
                 uint32_t hi = ((p >> 17) & 255u) * 100u;
                 uint32_t cur = (p & 127u) * 50u;
+                if (!allowPrivateUnmapped && isPrivateXiaomiApdo(lo, hi, cur)) continue;
                 if (lo >= 3300 && hi >= 9000 && hi <= 21000 && cur >= 1500 &&
                     (cur > ma || (cur == ma && hi > maxMv))) {
                     minMv = lo; maxMv = hi; ma = cur;
@@ -695,8 +704,7 @@ class McaPump {
     bool canBridgeOffer(uint64_t now, uint32_t serviceGen, const Sm8750ChargeContract &c) const {
         if (!offer_.ma || offer_.service != serviceGen || !c.linked || c.quarantined ||
             c.connector_event || uncertain_ || disconnected_ || now < offer_.observed) return false;
-        const bool offerFresh = offer_.grouped ? (now - offer_.observed < 5000u)
-                                               : (now - offer_.observed <= SM8750_CONTRACT_FRESH_MS);
+        const bool offerFresh = now - offer_.observed <= SM8750_CONTRACT_FRESH_MS;
         if (!offerFresh) return false;
         const bool continuousPd = c.status_valid
             ? (c.connected && c.sink && c.pd && now >= c.updated_ms && now - c.updated_ms <= SM8750_CONTRACT_FRESH_MS)
@@ -709,6 +717,27 @@ class McaPump {
     }
 
 public:
+    static bool bestApdoForTest(const Sm8750ChargeContract &c, const uint32_t (*unmapped)[3],
+                                uint32_t &minMv, uint32_t &maxMv, uint32_t &ma,
+                                bool allowPrivateUnmapped = true) {
+        return bestApdo(c, unmapped, minMv, maxMv, ma, allowPrivateUnmapped);
+    }
+    static bool detachGuardDistinctTest() {
+        StartDetachGuard g{};
+        // Xiaomi 3.6 V private APDO matches across 10 V / 11 V shift.
+        if (g.recordEarlyDetach(1000, 3600, 10000, 4100)) return false;
+        if (!g.recordEarlyDetach(2000, 3600, 10000, 4100)) return false;
+        if (!g.suppressed(3000, 3600, 10000, 4100)) return false;
+        if (!g.suppressed(3000, 3600, 11000, 4100)) return false;
+        if (g.suppressed(3000, 5000, 11000, 5000)) return false;
+        // Standard 5.0 V PPS distinguishes maxMv (e.g. 5-11V/5A vs 5-20V/5A).
+        StartDetachGuard g2{};
+        if (g2.recordEarlyDetach(1000, 5000, 11000, 5000)) return false;
+        if (!g2.recordEarlyDetach(2000, 5000, 11000, 5000)) return false;
+        if (!g2.suppressed(3000, 5000, 11000, 5000)) return false;
+        if (g2.suppressed(3000, 5000, 20000, 5000)) return false;
+        return true;
+    }
     void init(bool enabled) { init(enabled, enabled, true); }
     void init(bool enabled, bool boardCfg, bool mippsEnabled = true) {
         enabled_ = enabled;
@@ -799,10 +828,18 @@ public:
         if (!offer_.same(now, serviceGen, c) && !(heldPps && canBridgeOffer(now, serviceGen, c))) offer_ = {};
         if (!McaPumpAdmission::adapter(now, c, m) || !McaInput::timely(c, now) || (c.pd && !offer_.ma))
             mayStartCached_ = false;
+        const bool pdSwapped = !ownsVolt() && !mippsActive_ && mippsAttempted_ &&
+            c.status_valid && c.rdo && mippsRdo_ && c.rdo != mippsRdo_ &&
+            c.generation != mippsContractGen_;
         if (!c.linked || !c.connected || !c.sink || !c.pd || c.connector_event || c.quarantined ||
-            serviceGen != mippsServiceGen_) {
+            serviceGen != mippsServiceGen_ || pdSwapped) {
             pdVerified_ = false;
             mippsAttempted_ = false;
+            mippsContractGen_ = 0;
+            mippsRdo_ = 0;
+        } else if (ownsVolt() && pdVerified_ && c.status_valid && c.rdo) {
+            mippsContractGen_ = c.generation;
+            mippsRdo_ = c.rdo;
         }
         const bool connected = c.connected && c.sink;
         startDetach_.noteDetachState(connected, now);
@@ -945,7 +982,7 @@ public:
             uint32_t lo, hi, ma;
             if (!o.same(now,svc,c) || o.observed != (o.grouped ? at : c.updated_ms) ||
                 !bestApdo(c,rows,lo,hi,ma,pdVerified_) || lo != o.minMv || hi != o.maxMv || ma != o.ma) return 0;
-            if (o.grouped && until > at+5000) until = at+5000;
+            if (o.grouped && until > at + SM8750_CONTRACT_FRESH_MS + 1) until = at + SM8750_CONTRACT_FRESH_MS + 1;
             if (p == kPropPps) {
                 const unsigned mv = (v >> 16)*20u, req = (v & 65535u)*50u;
                 const bool verified = drv_.mipps_verified && drv_.post_start_verified;
@@ -1203,9 +1240,10 @@ public:
               const McaReadings *m, const McaProtection &h, const uint32_t (*unmapped)[3], uint64_t sourceAt,
               unsigned userLimit, bool stop, bool awake, bool sleepPending, bool online, bool healthy,
               const McaPumpStamp &stamp, const Check &checkGuard,
-              uint64_t (*checkQc)(const McaPumpStamp &, unsigned) = nullptr) {
+              uint64_t (*checkQc)(const McaPumpStamp &, unsigned) = nullptr, bool healthHold = false) {
         if (!enabled_) return;
 
+        healthHoldActive_ = healthHold;
         observeLink(now, serviceGen, c, m);
         const bool connected = c.connected && c.sink;
         const bool sourceKnown = connected && (c.pd || (m && m->type >= 1));
@@ -1213,6 +1251,9 @@ public:
             ++attachSeq_;
             pdVerified_ = false;
             mippsAttempted_ = false;
+            mippsContractGen_ = 0;
+            mippsRdo_ = 0;
+            contractBuckRetries_ = 0;
             offer_ = {};
             if (!mippsActive_) memset(&mipps_, 0, sizeof(mipps_));
             ppsTakenWord_ = 0; ppsAckMs_ = 0;
@@ -1222,10 +1263,13 @@ public:
         } else if (!connected && wasConnected_) {
             pdVerified_ = false;
             mippsAttempted_ = false;
+            mippsContractGen_ = 0;
+            mippsRdo_ = 0;
+            contractBuckRetries_ = 0;
             offer_ = {};
             ppsPendingWord_ = 0; qcPendingPulse_ = 0;
             wantIcl_ = wantFcc_ = 0xffffffffu;
-            if (!plan_.owns_volt && setIcl_ != 100u) needRestoreIcl100_ = true;
+            if (!plan_.owns_volt && setIcl_ != 100u && (!sleepHandover_ || disconnected_)) needRestoreIcl100_ = true;
         }
         wasConnected_ = connected;
         const bool running = st_.state >= PIANO_CPS_BUCK_HOLD && st_.state <= PIANO_CPS_CV;
@@ -1253,6 +1297,8 @@ public:
                     mippsActive_ = true;
                     mippsServiceGen_ = serviceGen;
                     mippsAttachSeq_ = attachSeq_;
+                    mippsContractGen_ = c.generation;
+                    mippsRdo_ = c.rdo;
                     mippsWaitUntil_ = now;
                     mippsStartMs_ = now;
                     mippsPollStep_ = mippsVbusPolls_ = 0;
@@ -1322,7 +1368,7 @@ public:
         y.sleep_pending = (sleepPending || stop || !online || !healthy) ? 1 : 0;
         const unsigned targetSoc = (userLimit >= 55 && userLimit <= 100) ? userLimit : 100;
         y.soc_entry_max = uint8_t(targetSoc > 3 ? (targetSoc - 3 < PIANO_CPS_SOC_ENTRY ? targetSoc - 3 : PIANO_CPS_SOC_ENTRY) : 55);
-        y.health_hold = 0;
+        y.health_hold = healthHold ? 1 : 0;
 
         // Only a running session can bridge a temporary absence in the same publication.
         bool offerLive = false;
@@ -1526,7 +1572,13 @@ public:
         if ((plan_.events & PIANO_CPS_EV_OPENED) ||
             (st_.state >= PIANO_CPS_CC && st_.state <= PIANO_CPS_CV)) {
             sessionReachedSwitching_ = true;
+            contractBuckRetries_ = 0;
             startDetach_.clearOnProgress();
+        }
+        if ((plan_.events & PIANO_CPS_EV_EXIT) &&
+            (st_.exit_reason == PIANO_CPS_EXIT_CONTRACT || st_.exit_reason == PIANO_CPS_EXIT_BUCK) &&
+            contractBuckRetries_ < 255) {
+            ++contractBuckRetries_;
         }
         if ((plan_.events & PIANO_CPS_EV_EXIT) && st_.exit_reason == PIANO_CPS_EXIT_DETACH &&
             !sessionReachedSwitching_ && sessionOfferMa_ != 0) {
@@ -1567,7 +1619,7 @@ public:
                 handbackProp_ = ownerPd_ ? kPropPdFixed : kPropQcVolt;
                 needHandback5v_ = true;
             }
-            if (finished && setIcl_ != 100u) needRestoreIcl100_ = true;
+            if (finished && setIcl_ != 100u && (!sleepHandover_ || disconnected_)) needRestoreIcl100_ = true;
             wantIcl_ = wantFcc_ = 0xffffffffu;
         }
         if (oweIcl0_) wantIcl_ = 0;
@@ -1625,10 +1677,11 @@ public:
         }
     }
 
-    // Hold McaPolicy off 9 V during a brief non-fault CONTRACT/BUCK retry cooldown while the APDO is still live.
-    // Never hold on hw-fault-latched, startDetachSuppressed_, LATCHED, taper, thermal, or fault exits.
+    // Hold McaPolicy off 9 V during a bounded non-fault CONTRACT/BUCK retry cooldown while the APDO is still live.
+    // Never hold on hw-fault-latched, startDetachSuppressed_, health_hold, LATCHED, taper, thermal, or fault exits.
     bool retryHold() const {
         return enabled_ && boardConfigured() && hw_.present() && !hwLatch_.latched && !startDetachSuppressed_ &&
+               !healthHoldActive_ && contractBuckRetries_ <= kMaxRetryHold &&
                st_.state == PIANO_CPS_IDLE && !active() && offer_.ma != 0 &&
                plan_.start_block && !strcmp(plan_.start_block, "retry") &&
                (st_.exit_reason == PIANO_CPS_EXIT_CONTRACT || st_.exit_reason == PIANO_CPS_EXIT_BUCK);

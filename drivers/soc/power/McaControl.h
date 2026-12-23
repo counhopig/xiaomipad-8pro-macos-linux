@@ -215,7 +215,7 @@ struct McaPumpOffer {
         if (!ma || svc != service || c.generation != generation || c.seq != seq || c.rdo != rdo ||
             !c.linked || !c.status_valid || !c.connected || !c.pd || !c.sink || c.quarantined || c.connector_event ||
             now < c.updated_ms || now - c.updated_ms > SM8750_CONTRACT_FRESH_MS || now < observed) return false;
-        return grouped ? !c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO && now - observed < 5000 :
+        return grouped ? !c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO && now - observed <= SM8750_CONTRACT_FRESH_MS :
             c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE && c.pdos && now - observed <= SM8750_CONTRACT_FRESH_MS;
     }
 };
@@ -561,11 +561,17 @@ public:
         sleepForceSync = forceSync;
         if (t.faultWithdraw) {
             sleepActive = false;
-            if (dirty() || busy()) withdraw(now, waiting(), false);
+            if (dirty() || busy()) { sleepFault = true; withdraw(now, waiting(), false); }
             else sleepDone = true;
             return;
         }
         if (!waiting()) advanceSleep(now);
+    }
+    void abortSleepHandover(uint64_t now, bool possible, bool fault) {
+        sleepActive = false;
+        sleepFault = true;
+        sleepTarget.faultWithdraw = true;
+        withdraw(now, possible, fault);
     }
     void noteWake(bool lowerForHv = false) {
         const bool wasDone = sleepDone, wasBypass = sleepBypass;

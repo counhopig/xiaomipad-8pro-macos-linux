@@ -1787,6 +1787,7 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
                 Gadget<KernelHal>::kRoleNonPdSink == pianopower::UsbcRole::kNonPdSink &&
                 Gadget<KernelHal>::kRoleOther == pianopower::UsbcRole::kOther,
                 "UsbcRole constants must match Dwc3Gadget");
+  const bool wasWallIdle = gGadget.wallIdle();
   gGadget.bind(&gHal, ports, uint16_t(gArgs.pid), gArgs.trace, net);
   gGadget.setWallIdleEnabled(gArgs.wallIdle != 0);
   if (!gGadget.halt(100)) note("no halt within 100 ms (DSTS %08x): continuing with the soft reset", gHal.rd(DSTS));
@@ -1848,16 +1849,27 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
          gHal.rd(GTXFIFOSIZ0 + 12), gHal.rd(GTXFIFOSIZ0 + 16), gHal.rd(GTXFIFOSIZ0 + 20), gHal.rd(GTXFIFOSIZ0 + 24), gHal.rd(GTXFIFOSIZ0 + 28),
          gHal.rd(GTXFIFOSIZ0 + 32));
   stage(18, "takeover: VBUS/session override");
-  if (!sessionValid(true)) note("QSCRATCH readback differs (continuing)");
-  stage(19, "takeover: run");
-  // From here on the host may be enumerating: notes only through the note thread.
-  if (!gGadget.run(50)) {
-    gHal.note("DSTS %08x: the core did not leave halt within 50 ms", gHal.rd(DSTS));
-    return false;
+  uint32_t wakeRole = pianopower::UsbcRole::kUnknown;
+  if (restored) pianopower::UsbcRole::read(&wakeRole);
+  const bool stayWallIdle = restored && Gadget<KernelHal>::shouldStayWallIdleOnWake(
+      gArgs.wallIdle != 0, wasWallIdle, uint8_t(wakeRole));
+  if (stayWallIdle) {
+    gGadget.holdWallIdle(uint8_t(wakeRole), "wake while wall-idle/charger");
+    sm8750_dwc3_stage = 20;
+    gHal.note("stage 20 wall-idle held on wake (role=%u): DCTL %08x DSTS %08x; D+ pull-up deferred",
+              wakeRole, gHal.rd(DCTL), gHal.rd(DSTS));
+  } else {
+    if (!sessionValid(true)) note("QSCRATCH readback differs (continuing)");
+    stage(19, "takeover: run");
+    // From here on the host may be enumerating: notes only through the note thread.
+    if (!gGadget.run(50)) {
+      gHal.note("DSTS %08x: the core did not leave halt within 50 ms", gHal.rd(DSTS));
+      return false;
+    }
+    sm8750_dwc3_stage = 20;
+    gHal.note("stage 20 running: DCFG %08x DCTL %08x DSTS %08x GEVNTCOUNT %08x; waiting for the Mac (VID:PID %04x:%04x)", gHal.rd(DCFG),
+              gHal.rd(DCTL), gHal.rd(DSTS), gHal.rd(GEVNTCOUNT), kVendor, gArgs.pid);
   }
-  sm8750_dwc3_stage = 20;
-  gHal.note("stage 20 running: DCFG %08x DCTL %08x DSTS %08x GEVNTCOUNT %08x; waiting for the Mac (VID:PID %04x:%04x)", gHal.rd(DCFG),
-            gHal.rd(DCTL), gHal.rd(DSTS), gHal.rd(GEVNTCOUNT), kVendor, gArgs.pid);
   if (gRoleRefused)
     gHal.note("role rule: %u core accesses refused so far (the first at %#x): a path reached a device register outside the device role "
               "(or the xHCI outside the host role); report this line", gRoleRefused, gRoleRefusedFirst);
@@ -2078,7 +2090,8 @@ bool sleepStep()
       replayQscratch();
       gResumeReady = takeover(false, true);
     }
-    if (gResumeReady && gIrqMode) sm8750_usb_spi133_unmask(sm8750usb::kSpiOwnerDevice);
+    if (Gadget<KernelHal>::shouldUnmaskIrqOnWake(gResumeReady, gIrqMode))
+      sm8750_usb_spi133_unmask(sm8750usb::kSpiOwnerDevice);
     if (!gResumeReady) {
       IOLockLock(gSleepLock);
       gSleep.restoreFailed();
@@ -2452,6 +2465,8 @@ void usbThread(void *prepared, wait_result_t)
     gGadget.pump();
     gGadget.tick(uint8_t(usbcRole));
     const bool nowWallIdle = gGadget.wallIdle();
+    if (Gadget<KernelHal>::shouldUnmaskIrqOnExit(wasWallIdle, nowWallIdle, gIrqMode))
+      sm8750_usb_spi133_unmask(sm8750usb::kSpiOwnerDevice);
     if (!wasWallIdle && nowWallIdle) {
       if (gLines[kPortConsole] & 1) consoleClosed();
       IOLockLock(gLock);

@@ -53,6 +53,7 @@ extern "C" {
  * non-Xiaomi (or non-PD) adapter then stays exhausted for the attach and the standard ladder (PPS -> PD 9 V / QC 9 V ->
  * 5 V) takes over instead of looping. Reset on the next detach/re-attach. */
 #define PIANO_MIPPS_MAX_TRIES_PER_ATTACH 3u
+#define PIANO_MIPPS_CLEAR_MAX_TRIES 5u
 
 /* The private key file: "PMIPKEY1", u32 LE count (1..PIANO_MIPPS_KEYS_MAX), u32 LE 48, count x {seed[16], key[32]}, then the
  * SHA-256 of everything before it. Parsed by piano_mipps_keys_parse; the bytes are wiped by piano_mipps_keys_wipe. */
@@ -126,7 +127,7 @@ typedef struct {
     uint32_t cleared;            /* 1: 0x21002 = 0 acknowledged */
     uint32_t sent8;              /* always 0: command 8 is never sent (a test checks it) */
     /* the engine's own state */
-    uint32_t step, sub, attempt, cmd, flag, key_index;
+    uint32_t step, sub, attempt, cmd, flag, key_index, clear_tries;
     uint32_t id_next, awaiting;   /* awaiting: a request was given and its reply is owed */
     uint64_t deadline_ms, wait_until_ms;
     int32_t pending_error;

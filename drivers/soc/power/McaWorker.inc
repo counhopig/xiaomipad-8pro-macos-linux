@@ -299,8 +299,8 @@ static bool serviceControl(uint64_t now, bool ready) {
         ((!control.recovering() && unsafe) || revoked || (!online && control.waiting()))) {
         control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online);
         controlChanged = true;
-    } else if (sleepMode && !pumpBusy && (revoked || (!online && control.waiting())) && control.isSleepHandover()) {
-        control.withdraw(now,possible,!online || revoked);
+    } else if (sleepMode && !pumpBusy && (revoked || lostSink || !healthy || !cool || (!online && control.waiting())) && control.isSleepHandover()) {
+        control.abortSleepHandover(now,possible,!online || revoked || !healthy || !cool);
         controlChanged = true;
     } else if (control.isPumpOp() && !possible && (revoked || invalidPump || !online)) {
         control.cancelPump(now);
@@ -314,13 +314,6 @@ static bool serviceControl(uint64_t now, bool ready) {
     if (permit && decision.hvActive && control.settlingHv() && control.isHvOwned() && !control.waiting()) {
         control.confirmHv(now);
         session.contractRefresh = 0;
-        controlChanged = true;
-    }
-    if (wakeReset) {
-        mcaPump.setSleepHandover(false);
-        control.noteWake(!cpBootOn);
-        session.contractRefresh = directGaugeRefresh = 0;
-        policy.invalidate();
         controlChanged = true;
     }
     if (changed) {
@@ -378,7 +371,8 @@ static bool serviceControl(uint64_t now, bool ready) {
                                   !control.isBypassFailed() && (!decision.wantBypass || control.expected() >= 500);
     const bool wantAction = wantBypassToggle || decision.askHv() || decision.next ||
                             (decision.fcc && decision.fcc != control.fccCurrent());
-    if (!holdForPump &&
+    const bool bypassHoldOverride = !pumpBusy && wantBypassToggle && decision.wantBypass;
+    if ((!holdForPump || bypassHoldOverride) &&
         decision.safe && wantAction && !control.busy() && !control.blocked()) {
         if (!permit) reportPolicy({"expired"});
         else {
@@ -419,12 +413,13 @@ static bool serviceControl(uint64_t now, bool ready) {
         const bool pendingSleep = runtime.sleepHandover && !control.sleepHandedOver() && !control.sleepFaulted();
         runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
                              control.isSleepHandover() || pendingSleep;
-        if (control.sleepHandedOver() && runtime.sleepHandover) {
+        const bool sleepDoneNow = control.sleepHandedOver() || (control.sleepFaulted() && !control.dirty() && !control.busy());
+        if (sleepDoneNow && runtime.sleepHandover) {
             runtime.sleepHandover = false;
             runtime.sleepIclMa = runtime.sleepFccMa = 0;
             runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady();
             sp = control.sleepPlan();
-            sleepOkLog = true;
+            sleepOkLog = control.sleepHandedOver();
         }
         if (!runtime.supervised) IOLockWakeup(runtime.lock,&runtime.supervised,false);
         IOLockUnlock(runtime.lock);
@@ -445,7 +440,7 @@ static bool serviceControl(uint64_t now, bool ready) {
 static bool quiesceMca(bool stop) {
     if (!active()) return true;
     IOLockLock(runtime.lock);
-    const bool cpLive = cpBootOn && (runtime.pumpBusy || !mcaPump.sleepReady());
+    const bool cpLive = cpBootOn && (runtime.pumpBusy || runtime.supervised);
     const unsigned budgetMs = stop ? 2000u : (cpLive ? 3000u : 2500u);
     uint64_t deadline;
     clock_interval_to_deadline(budgetMs, kMillisecondScale, &deadline);

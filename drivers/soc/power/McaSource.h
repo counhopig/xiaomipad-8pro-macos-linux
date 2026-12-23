@@ -126,6 +126,20 @@ public:
         if (armed || c.stage_unmapped) sm8750_contract_clear_pdos(&c);
         armed = pending = retryPending = false;
     }
+    // Routine PBM_OWNER notifications (e.g. our own PPS/ICL/FCC ACKs) must not churn
+    // contract generation or wipe a committed healthy source; refresh UCSI instead.
+    // Real detach, PAN, ring overflow, and wake events still call changed() directly.
+    void notifyRefresh(Sm8750ChargeContract &c) {
+        if (!c.linked || !c.connected || !c.sink || c.connector_event || c.quarantined) {
+            changed(c);
+            return;
+        }
+        if (armed && pending) {
+            result = c.seq == seq ? "changed" : nullptr;
+            revoke(c);
+        }
+        sm8750_contract_refresh(&c);
+    }
     void changed(Sm8750ChargeContract &c) {
         const bool midSource = (armed || c.stage_unmapped) && hadSource && !c.status_valid &&
             !c.connector_event && !c.quarantined && c.linked &&
@@ -210,7 +224,7 @@ public:
         unsigned object = c.rdo >> 28;
         const bool valid = current(c,now) && !c.valid && c.unmapped && c.last_error == SM8750_CONTRACT_RDO && object && object <= 7 &&
                step == Complete && c.stage == Sm8750ContractIdle && !c.wanted &&
-               !c.wire && !c.in_flight && now-statusAt < 5000;
+               !c.wire && !c.in_flight && now >= statusAt && now-statusAt <= SM8750_CONTRACT_FRESH_MS;
         if (since) *since = valid ? statusAt : 0;
         return valid ? offers : nullptr;
     }

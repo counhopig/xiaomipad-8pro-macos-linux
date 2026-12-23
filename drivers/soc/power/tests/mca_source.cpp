@@ -180,7 +180,7 @@ int main() {
         assert(!s.in.source.unmapped(s.c,s.now));
         if (fault == 4) s.in.source.check(s.c,s.now,5);
         s.complete(fault == 5);
-        if (fault == 6) s.now += 5000;
+        if (fault == 6) s.now += SM8750_CONTRACT_FRESH_MS + 1;
         const auto generation = s.c.generation;
         if (fault == 7) s.in.source.changed(s.c);
         if (fault == 8) sm8750_contract_refresh(&s.c);
@@ -500,5 +500,43 @@ int main() {
             }
             assert(!s.c.wanted && !s.c.stage_unmapped);
         }
+    }
+    // Wave-5J P0-3: routine PBM_OWNER notifyRefresh() preserves a healthy committed source
+    // without churning generation, aligns unmapped TTL to SM8750_CONTRACT_FRESH_MS (15 s),
+    // and still fails closed on detach/connector_event.
+    {
+        Sink s;
+        s.c.stage_rdo = 0x6303843cu;
+        assert(s.next()); s.in.receive(s.reply, sizeof(s.reply), ++s.now);
+        assert(s.next());
+        pbat_put32(s.reply + 24, 5000); pbat_put32(s.reply + 28, 11000); pbat_put32(s.reply + 32, 5000);
+        pbat_put32(s.reply + 36, 5000); pbat_put32(s.reply + 40, 5000);  pbat_put32(s.reply + 44, 3000);
+        for (unsigned off = 48; off < 108; off += 4) pbat_put32(s.reply + off, 0);
+        s.in.receive(s.reply, sizeof(s.reply), ++s.now);
+        assert(s.next()); s.in.receive(s.reply, sizeof(s.reply), ++s.now);
+        assert(s.next());
+        pbat_put32(s.reply + 24, 5000); pbat_put32(s.reply + 28, 11000); pbat_put32(s.reply + 32, 5000);
+        pbat_put32(s.reply + 36, 5000); pbat_put32(s.reply + 40, 5000);  pbat_put32(s.reply + 44, 3000);
+        for (unsigned off = 48; off < 108; off += 4) pbat_put32(s.reply + off, 0);
+        s.in.receive(s.reply, sizeof(s.reply), ++s.now);
+        assert(!s.next() && s.c.stage_unmapped);
+        s.complete();
+        s.complete();
+        const uint32_t genBefore = s.c.generation;
+        const uint64_t statusAt = 100;
+        assert(s.c.unmapped && !s.c.valid);
+        assert(s.in.source.unmapped(s.c, statusAt + 5000) != nullptr);
+        assert(s.in.source.unmapped(s.c, statusAt + SM8750_CONTRACT_FRESH_MS) != nullptr);
+        assert(s.in.source.unmapped(s.c, statusAt + SM8750_CONTRACT_FRESH_MS + 1) == nullptr);
+        s.in.source.notifyRefresh(s.c);
+        assert(s.c.generation == genBefore && s.c.unmapped && s.c.wanted);
+        // While the refresh is queued (c.wanted=1), unmapped() withholds new admission;
+        // once an unchanged refresh completes without changing RDO/generation, it resumes.
+        assert(s.in.source.unmapped(s.c, statusAt + 6000) == nullptr);
+        s.c.wanted = 0;
+        assert(s.in.source.unmapped(s.c, statusAt + 6000) != nullptr);
+        s.c.connector_event = 1;
+        s.in.source.notifyRefresh(s.c);
+        assert(!s.c.unmapped && s.c.generation == genBefore + 1);
     }
 }

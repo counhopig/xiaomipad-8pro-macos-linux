@@ -716,9 +716,8 @@ static void dispatch(const Frame &f, uint64_t now) {
 #if PIANO_POWER_USE_BQ27Z561 && !PIANO_POWER_ALLOW_OPLUS_BATTMGR
     if (pbat_le32(f.bytes) == PBM_OWNER) {
         if (McaInput::notified(f.bytes, f.size)) {
-            busInput.source.changed(c);
+            busInput.source.notifyRefresh(c);
             busInput.cancel(c);
-            sm8750_contract_refresh(&c);
             return;
         }
         if (active() && control.busy()) {
@@ -1266,10 +1265,12 @@ static bool pollDirectGauges(uint64_t now) {
                 IOLockUnlock(runtime.lock);
                 return stop;
             };
+            const bool pumpManualBypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED) && !policy.isManualBypassLow();
+            const bool pumpHealthHold = policy.isLimitHeld() || pumpManualBypass;
             mcaPump.step(now, session.pd, session.contract,
                          mcaPump.active() && hasLastMcaReadings ? &lastMcaReadings : review,
                          health, raw, sourceAt, pLimit, pStop, awake != 0 || pRunning, !pRunning, pOnline, pHealthy, stamp, checkGuard,
-                         trial ? checkQc : nullptr);
+                         trial ? checkQc : nullptr, pumpHealthHold);
             if (trial) {
                 if (mcaPump.tookQc()) control.yieldQc();
                 else mcaPump.deferQcRise(decision);

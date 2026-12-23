@@ -838,8 +838,8 @@ static void sourceOffer() {
     c.updated_ms = base + 8;
     c.generation = 3; c.seq = 7; c.rdo = 0x6303843cu;
     McaPumpOffer a{5, 3, 7, c.rdo, 5000, 11000, 5000, base, true};
-    assert(a.same(base+4999,5,c));
-    assert(!a.same(base+5000,5,c) && !a.same(base+4999,6,c));
+    assert(a.same(base+SM8750_CONTRACT_FRESH_MS,5,c));
+    assert(!a.same(base+SM8750_CONTRACT_FRESH_MS+1,5,c) && !a.same(base+SM8750_CONTRACT_FRESH_MS,6,c));
     assert(!a.same(base+7,5,c));
     assert(McaInput::timely(c,base+1007) && !McaInput::timely(c,base+1008));
     McaReadings m{}; m.type = PIANO_CHG_T_PPS;
@@ -1335,6 +1335,48 @@ static void sleepHandoverPolicy() {
         sendOp(s, prop, val); assert(prop == kPropFcc && val == 3000u);
         s.ctl.expire(s.now + 3001u, false);
         assert(s.ctl.sleepFaulted() && !s.ctl.isSleepHandover());
+    }
+    // 7. Fault-withdraw while dirty marks sleepFaulted so worker clears pendingSleep after withdraw completes.
+    {
+        Supply s;
+        assert(s.ctl.offer({"step", 3000u, 500u, true}));
+        uint32_t prop = 0, val = 0;
+        sendOp(s, prop, val); s.reply(500u);
+        sendOp(s, prop, val); s.reply(500u);
+        assert(s.ctl.dirty() && !s.ctl.busy());
+        s.ctl.beginSleepHandover({false, true, 100u, 500u, "sleep-fault"}, s.now, false);
+        assert(s.ctl.sleepFaulted() && !s.ctl.isSleepHandover() && s.ctl.recovering());
+    }
+    // 8. Mid-handover veto (lostSink / !cool) via abortSleepHandover() clears sleepActive so
+    //    LowerHv completion never re-enters SleepFcc/SleepIcl/SleepChg and finishes straight to Idle.
+    {
+        Supply s;
+        uint32_t prop = 0, val = 0;
+        assert(s.ctl.offer({"step", 3000u, 500u, true}));
+        sendOp(s, prop, val); s.reply(500u);
+        sendOp(s, prop, val); s.reply(500u);
+        McaDecision ask{"pps-ask"};
+        ask.safe = true; ask.askHvKind = HvKind::Pps; ask.ppsWord = encodePpsWord(9000u, 3000u);
+        assert(s.ctl.offer(ask));
+        sendOp(s, prop, val); s.reply(ask.ppsWord);
+        s.ctl.confirmHv(s.now);
+        assert(s.ctl.isHvOwned());
+        s.ctl.beginSleepHandover({true, false, 3000u, 3000u, "sleep-pd-5v"}, s.now, true);
+        assert(s.ctl.isSleepHandover() && s.ctl.targetProp() == kPropPdFixed);
+        s.ctl.abortSleepHandover(s.now, false, true);
+        assert(!s.ctl.isSleepHandover() && s.ctl.sleepFaulted() && s.ctl.sleepPlan().faultWithdraw);
+        // Drain recovery to Idle; must never emit SleepFcc/SleepIcl/SleepChg (3000 mA).
+        for (unsigned i = 0; i < 6 && (s.ctl.dirty() || s.ctl.busy()); ++i) {
+            sendOp(s, prop, val);
+            assert(!(prop == kPropIcl && val == 3000u) && !(prop == kPropFcc && val == 3000u));
+            s.reply(prop == kPropIcl ? 100u : val);
+            if (prop == kPropIcl && !s.ctl.waiting()) {
+                // Verify/Confirm readback when Inspect/Lower asks ICL=100.
+                if (s.ctl.busy()) { sendOp(s, prop, val); s.reply(100u); }
+            }
+        }
+        assert(!s.ctl.dirty() && !s.ctl.busy() && !s.ctl.isSleepHandover() && s.ctl.sleepFaulted());
+        assert(s.ctl.expected() == 100u && !s.ctl.isHvOwned());
     }
 }
 

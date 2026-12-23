@@ -440,7 +440,15 @@ void piano_mipps_reply(PianoMipps *m, uint64_t now_ms, int status, const uint8_t
         advance(m);   /* best effort: on to command 7 with flag 0 */
         return;
     case F_CLEAR:
-        if (status) { m->wait_until_ms = now_ms + 1000u; return; }   /* owed: retried every second while the service is the same */
+        if (status) {
+            if (++m->clear_tries >= PIANO_MIPPS_CLEAR_MAX_TRIES) {
+                m->step = F_DONE;
+                m->state = PIANO_MIPPS_DONE;
+                return;
+            }
+            m->wait_until_ms = now_ms + 1000u;
+            return;
+        }   /* owed: retried every second while the service is the same, up to PIANO_MIPPS_CLEAR_MAX_TRIES */
         advance(m);
         return;
     default: return;

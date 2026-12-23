@@ -599,12 +599,12 @@ static void bridgeOffer() {
         assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
     }
 
-    // Negative 6: Bridge age expiry (>= 5000 ms for grouped) and APDO downgrade (2000 mA < 5000 mA).
+    // Negative 6: Bridge age expiry (> SM8750_CONTRACT_FRESH_MS for grouped) and APDO downgrade (2000 mA < 5000 mA).
     {
         Session s; McaSource src; uint32_t pp = 0, pv = 0;
         setupSetStart(s, src, pp, pv);
         s.pump.onMcaOpDone(pp, pv, true, true, s.now);
-        s.now += 5000;
+        s.now += SM8750_CONTRACT_FRESH_MS + 1;
         src.changed(s.source);
         stepRaw(s, src);
         assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
@@ -1724,6 +1724,185 @@ static void sleepHandoverRestoresWdAndSkips100mA() {
     assert(s.in("cc") && Bus::on() && !s.pump.hwFaultLatched());
 }
 
+static void wave5jAuditFixes() {
+    // 1. P0-2: CHLS 80% / manualBypass (healthHold=true) stops an active 2:1 CC session
+    //    cleanly with ex=health, hands back 5 V, does not latch, and does not hold retryHold().
+    {
+        struct HoldSession : Session {
+            bool hold = false;
+            void stepHold(unsigned ms = 250) {
+                now += ms;
+                ++source.seq;
+                source.updated_ms = now;
+                const uint32_t rows[7][3] = {{5000, 11000, 5000}, {5000, 5000, 3000}};
+                pump.observeLink(now, service, source, &sample);
+                pump.measure(now, service, source, &sample, now);
+                pump.step(now, service, source, &sample, packs, rows, now, 80, false, true, false, true, true,
+                          McaPumpStamp{1, 1, 0, 1, true}, [this]() { return pump.guardStop(); }, nullptr, hold);
+                drain();
+            }
+        };
+        HoldSession s;
+        s.reach("cc");
+        assert(Bus::on());
+        s.hold = true;
+        for (unsigned i = 0; i < 8 && !s.in("idle"); ++i) s.stepHold(250);
+        assert(s.in("idle") && !Bus::on());
+        assert(!strcmp(s.pump.exitName(), "health"));
+        assert(!s.pump.hwFaultLatched() && !s.latch);
+        assert(s.returns == 1 && !s.pump.retryHold());
+        // Does not restart while healthHold remains true.
+        for (unsigned i = 0; i < 30; ++i) s.stepHold(250);
+        assert(s.in("idle") && !Bus::on());
+    }
+
+    // 2. P0-3: Grouped unmapped offer stays alive past 5 s up to SM8750_CONTRACT_FRESH_MS (15 s).
+    {
+        Session s;
+        s.reach("cc");
+        const uint64_t t0 = s.now;
+        const uint32_t rows[7][3] = {{5000, 11000, 5000}, {5000, 5000, 3000}};
+        // Advance 6 s using the same grouped sourceAt (t0): previously died at 5 s with ex=contract.
+        for (unsigned i = 0; i < 12; ++i) {
+            s.now += 500;
+            s.source.updated_ms = s.now;
+            s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+            s.pump.measure(s.now, s.service, s.source, &s.sample, s.now);
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, t0, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&]() { return s.pump.guardStop(); });
+            s.drain();
+        }
+        assert(s.now - t0 >= 6000u && s.in("cc") && Bus::on());
+        // Step forward in 500 ms ticks so the SC8541 watchdog stays kicked:
+        // stays in cc through SM8750_CONTRACT_FRESH_MS (15 s), then exits with ex=contract past 15 s.
+        while (s.now + 500 <= t0 + SM8750_CONTRACT_FRESH_MS) {
+            s.now += 500;
+            s.source.updated_ms = s.now;
+            s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+            s.pump.measure(s.now, s.service, s.source, &s.sample, s.now);
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, t0, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&]() { return s.pump.guardStop(); });
+            s.drain();
+        }
+        assert(s.in("cc") && Bus::on());
+        s.now = t0 + SM8750_CONTRACT_FRESH_MS + 1;
+        s.source.updated_ms = s.now;
+        s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+        s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, t0, 100, false, true, false, true, true,
+                    McaPumpStamp{1, 1, 0, 1, true}, [&]() { return s.pump.guardStop(); });
+        s.drain();
+        assert(!strcmp(s.pump.exitName(), "contract"));
+    }
+
+    // 3. P0-4: retryHold() is capped after 2 consecutive CONTRACT exits (never holds 9 V forever).
+    {
+        Session s;
+        const uint32_t rows[7][3] = {{5000, 11000, 5000}, {5000, 5000, 3000}};
+        auto causeContractExit = [&]() {
+            s.now += 5000;
+            s.source.updated_ms = s.now;
+            ++s.source.seq;
+            s.source.rdo = 0x6303843cu;
+            s.source.pd = 1; s.source.connected = 1; s.source.sink = 1; s.source.unmapped = 1;
+            s.source.last_error = SM8750_CONTRACT_RDO;
+            s.sample.uv = 5000000; s.sample.ua = 500000; s.sample.type = PIANO_CHG_T_PPS;
+            for (unsigned i = 0; i < 20 && !s.in("buck-hold"); ++i) {
+                s.now += 250; s.source.updated_ms = s.now;
+                s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                            McaPumpStamp{1, 1, 0, 1, true}, [&]() { return s.pump.guardStop(); });
+                s.drain();
+            }
+            assert(s.in("buck-hold"));
+            // Force exit with CONTRACT before EV_OPENED/CC by clearing unmapped offer.
+            s.source.unmapped = 0;
+            s.source.rdo = 0;
+            s.sample.type = PIANO_CHG_T_PD;
+            s.now += 250; s.source.updated_ms = s.now;
+            s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&]() { return s.pump.guardStop(); });
+            s.drain();
+            for (unsigned i = 0; i < 6 && !s.in("idle"); ++i) {
+                s.now += 250; s.source.updated_ms = s.now;
+                s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                            McaPumpStamp{1, 1, 0, 1, true}, [&]() { return s.pump.guardStop(); });
+                s.drain();
+            }
+            // Restore live APDO so retryHold() can evaluate retry cooldown.
+            s.source.unmapped = 1; s.source.rdo = 0x6303843cu;
+            s.sample.type = PIANO_CHG_T_PPS;
+            s.now += 100; s.source.updated_ms = s.now;
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, rows, s.now, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&]() { return s.pump.guardStop(); });
+        };
+        causeContractExit();
+        assert(!strcmp(s.pump.exitName(), "contract") && s.pump.retryHold()); // 1st retry: held
+        causeContractExit();
+        assert(!strcmp(s.pump.exitName(), "contract") && s.pump.retryHold()); // 2nd retry: held
+        causeContractExit();
+        assert(!strcmp(s.pump.exitName(), "contract") && !s.pump.retryHold()); // 3rd: released to McaPolicy!
+    }
+
+    // 4. P1-1: ChargeMipps F_CLEAR stops retrying after PIANO_MIPPS_CLEAR_MAX_TRIES (5) failures.
+    {
+        PianoMippsKeys keys{};
+        keys.count = 1;
+        memset(keys.k[0].seed, 0x11, 16);
+        memset(keys.k[0].key, 0x22, 32);
+        uint8_t chal[16] = {1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
+        PianoMipps m{};
+        uint64_t t = 1000;
+        assert(piano_mipps_start(&m, &keys, 0, chal, t) == PIANO_MIPPS_OK);
+        PianoMippsRequest req{};
+        // Fail P_VERIFY1 immediately so engine enters cleanup -> F_CLEAR.
+        piano_mipps_next(&m, t, 1, 1, &req);
+        assert(req.kind == PIANO_MIPPS_REQ_WRITE && req.prop == PIANO_MIPPS_PROP_VERIFY_PROCESS);
+        piano_mipps_reply(&m, t, -1, nullptr, 0);
+        unsigned clearAttempts = 0;
+        for (unsigned i = 0; i < 10 && piano_mipps_cleanup_pending(&m); ++i) {
+            piano_mipps_next(&m, t, 1, 1, &req);
+            if (req.kind == PIANO_MIPPS_REQ_WRITE && req.prop == PIANO_MIPPS_PROP_VERIFY_PROCESS) {
+                ++clearAttempts;
+                piano_mipps_reply(&m, t, -1, nullptr, 0);
+                t += 1000;
+            } else {
+                t = req.wait_until_ms;
+            }
+        }
+        assert(!piano_mipps_cleanup_pending(&m));
+        assert(m.state == PIANO_MIPPS_DONE && !m.cleared && clearAttempts == PIANO_MIPPS_CLEAR_MAX_TRIES);
+    }
+
+    // 5. P1-2: lo=5000 / hi=20000 / ma=6000 Xiaomi APDO is blocked unauthenticated (MiPpsKeys=0),
+    //    Cuktech 5000/11000/5000 and std 5000/20000/5000 stay admitted, and authenticated 5-20V/6A
+    //    is admitted while clamped <= 11000 mV.
+    {
+        Session s;
+        s.source.valid = 0; s.source.unmapped = 1; s.source.last_error = SM8750_CONTRACT_RDO;
+        s.source.rdo = 0x6303843cu;
+        uint32_t lo = 0, hi = 0, ma = 0;
+        const uint32_t mi90w[7][3] = {{5000, 20000, 6000}, {5000, 5000, 3000}};
+        const uint32_t cuktech[7][3] = {{5000, 11000, 5000}, {5000, 5000, 3000}};
+        const uint32_t std100w[7][3] = {{5000, 20000, 5000}, {5000, 5000, 3000}};
+        assert(!McaPump::bestApdoForTest(s.source, mi90w, lo, hi, ma, false));
+        assert(McaPump::bestApdoForTest(s.source, mi90w, lo, hi, ma, true) && lo == 5000 && hi == 20000 && ma == 6000);
+        assert(McaPump::bestApdoForTest(s.source, cuktech, lo, hi, ma, false) && hi == 11000 && ma == 5000);
+        assert(McaPump::bestApdoForTest(s.source, std100w, lo, hi, ma, false) && hi == 20000 && ma == 5000);
+        // Firmware-PDO symmetry check (5-20V / 6A).
+        Sm8750ChargeContract fw{};
+        fw.valid = 1; fw.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE; fw.pdos = 2;
+        fw.source_pdo[0] = ((5000u / 50u) << 10) | (3000u / 10u);
+        fw.source_pdo[1] = (12u << 28) | ((20000u / 100u) << 17) | ((5000u / 100u) << 8) | (6000u / 50u);
+        assert(!McaPump::bestApdoForTest(fw, nullptr, lo, hi, ma, false));
+        assert(McaPump::bestApdoForTest(fw, nullptr, lo, hi, ma, true) && hi == 20000 && ma == 6000);
+    }
+
+    // 6. P1-3: StartDetachGuard distinguishes different maxMv values.
+    {
+        assert(McaPump::detachGuardDistinctTest());
+    }
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
@@ -1736,6 +1915,7 @@ int main() {
     mippsSettleAndTrace();
     hotUnplugSingleFlag();
     sleepHandoverRestoresWdAndSkips100mA();
+    wave5jAuditFixes();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);

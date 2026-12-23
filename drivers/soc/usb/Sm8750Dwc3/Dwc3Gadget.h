@@ -422,6 +422,7 @@ public:
       }
       return;
     }
+    const uint8_t prevRole = lastUsbcRole_;
     lastUsbcRole_ = role;
     const uint64_t now = h->nowUs();
     if (!wallIdle_) {
@@ -432,6 +433,9 @@ public:
           enterWallIdle("USB-C empty (debounced)");
       } else {
         emptySinceUs_ = 0;
+        if (prevRole == kRoleDataHost && role == kRoleWallCharger && !configured()) {
+          hostSeen_ = false;
+        }
         if (role == kRoleWallCharger && !hostSeen_ && !configured()) {
           enterWallIdle("PD wall charger (no DFP/debug partner)");
         } else if ((role == kRoleDataHost || role == kRoleNonPdSink) && overrideCleared && h->sessionOverride(true)) {
@@ -452,6 +456,35 @@ public:
     } else {
       nonPdSinceUs_ = 0;
     }
+  }
+
+  static bool shouldStayWallIdleOnWake(bool wallIdleEnabled, bool wasWallIdle, uint8_t role)
+  {
+    if (!wallIdleEnabled || role == kRoleDataHost) return false;
+    return wasWallIdle || role == kRoleWallCharger || role == kRoleTypec3Charger || role == kRoleEmpty;
+  }
+
+  // Keep SPI 133 unmasked after PM wake (even in wall-idle, DEVTEN=0/RUN_STOP=0 prevents spurious IRQs)
+  // and ensure it is unmasked when exiting wall-idle so a later PC/COM7 attach never degrades to irqOff().
+  static bool shouldUnmaskIrqOnWake(bool resumeReady, bool irqMode) { return resumeReady && irqMode; }
+  static bool shouldUnmaskIrqOnExit(bool wasWallIdle, bool nowWallIdle, bool irqMode) { return wasWallIdle && !nowWallIdle && irqMode; }
+
+  void holdWallIdle(uint8_t role, const char *why)
+  {
+    using namespace dwc3;
+    if (wedged_ || !deviceRole()) return;
+    h->wr(DEVTEN, 0);
+    drainEvents();
+    if (h->sessionOverride(false)) overrideCleared = true;
+    wallIdle_ = true;
+    lastUsbcRole_ = role;
+    hostSeen_ = false;
+    emptySinceUs_ = 0;
+    nonPdSinceUs_ = 0;
+    ++wallIdleEntries_;
+    h->note("wall-idle hold %u (%s, role=%u): DCTL %08x DSTS %08x, override %s",
+            wallIdleEntries_, why, role, h->rd(DCTL), h->rd(DSTS),
+            overrideCleared ? "off" : "unchanged");
   }
 
   void enterWallIdle(const char *why)
