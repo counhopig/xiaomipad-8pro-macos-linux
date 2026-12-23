@@ -2276,14 +2276,15 @@ void registerMetalV2Sysctls()
 
 bool AGXAccelerator::start(IOService *provider)
 {
-  if (!IOAccelerator::start(provider)) return false;
   if (!gMetalV2Lock) gMetalV2Lock = IOLockAlloc();
+  if (!gMetalV2Lock) return false;
+  if (!IOAccelerator::start(provider)) return false;
   const uint32_t mode = bootArg("sm8750-metal-v2", 0) ? 1u : 0u;
-  if (gMetalV2Lock) IOLockLock(gMetalV2Lock);
+  IOLockLock(gMetalV2Lock);
   __atomic_store_n(&gMetalV2, mode, __ATOMIC_RELEASE);
   gAccelerator = this;
   applyMetalV2PropertiesLocked(mode);
-  if (gMetalV2Lock) IOLockUnlock(gMetalV2Lock);
+  IOLockUnlock(gMetalV2Lock);
   registerMetalV2Sysctls();
   // The processes an XNU sandbox-grant patch would let open the user client (inert without one; NativeAdrenoPublish.h, macOS list).
   registerService();

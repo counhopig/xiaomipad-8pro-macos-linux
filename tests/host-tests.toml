@@ -3061,6 +3061,16 @@ paths = ["tools/build-support/macho-weak-self-binds.py", "tests/tools/test_macho
 run = "python3 -m unittest tests/tools/test_macho_weak_self_binds.py"
 
 [[test]]
+name = "gpu-accelerator-start"
+paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp", "drivers/soc/gpu/Sm8750Gpu/board/Sm8750MetalPlugin.h", "drivers/soc/gpu/Sm8750Gpu/tests/test_accelerator_start.cpp"]
+run = '''
+gpu=drivers/soc/gpu/Sm8750Gpu
+sed -n '/^bool AGXAccelerator::start(/,/^}/p; /^void AGXAccelerator::stop(/,/^}/p' "$gpu/board/Sm8750Gpu.cpp" > "$OUT/accelerator_start.inc"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$gpu/board" -I"$OUT" "$gpu/tests/test_accelerator_start.cpp" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "gpu-metal-plugin-select"
 paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750MetalPlugin.h", "drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp", "drivers/soc/gpu/Sm8750Gpu/tests/test_metal_plugin_select.cpp"]
 run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/tests/test_metal_plugin_select.cpp -o $OUT/t && $OUT/t"
