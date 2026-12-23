@@ -697,23 +697,7 @@ class Installer:
     def install_files(self, files, esp):
         """Write (host file, ESP path) pairs from the RAM installer: each file is staged in RAM and checked before the
         ESP becomes writable, then copied beside its target as .NEW, synced, renamed over it and read back."""
-        for local, target in files:
-            staged = '/run/' + PurePosixPath(target).name
-            self.channel.upload(local, staged)
-            need(self.channel.run('sha256sum ' + staged).split()[0] == digest(local), f'{target} transfer mismatch')
-        self.channel.run('blockdev --setrw ' + CFG['disk'])
-        self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o rw {esp} /run/esp')
-        try:
-            for local, target in files:
-                path = '/run/esp/' + target
-                parent = str(PurePosixPath(path).parent)
-                self.channel.run(
-                    f'mkdir -p {quote(parent)} && cp /run/{PurePosixPath(target).name} {path}.NEW && '
-                    f'sync && mv {path}.NEW {path} && sync'
-                )
-                need(self.channel.run('sha256sum ' + path).split()[0] == digest(local), f'{target} readback mismatch')
-        finally:
-            self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
+        self._esp(esp).install_files(files)
 
     def wait_fastboot_slot_a(self, timeout=FASTBOOT_TIMEOUT):
         deadline = time.monotonic() + timeout

@@ -1851,11 +1851,12 @@ static void worker(void *, wait_result_t) {
 static bool waitForWorkerExitLocked(IOLock *lock, unsigned timeoutMs = 2000) {
     uint64_t deadline;
     clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
-    while (!runtime.lifecycle.workerExited()) {
+    while (!runtime.lifecycle.workerExited() &&
+           runtime.lifecycle.state() == PowerLifecycle::Stopping) {
         if (IOLockSleepDeadline(lock, &runtime.workerExitWait, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
             return runtime.lifecycle.workerExited();
     }
-    return true;
+    return runtime.lifecycle.workerExited();
 }
 static bool start(IOService *service) {
     IOLock *lock = acquireRuntimeLock();
@@ -2039,7 +2040,7 @@ static void stopRuntime() {
         signal();
         if (waitForWorkerExitLocked(lock)) {
             toRelease = finalizeStoppedLocked();
-        } else {
+        } else if (runtime.lifecycle.state() == PowerLifecycle::Stopping) {
             // Defer finalization to the exiting worker (or a later stopRuntime() call)
             // so runtime.service stays valid until the worker actually exits.
             runtime.lifecycle.deferFinalize();

@@ -1356,7 +1356,7 @@ dtc -I dts -O dtb -o "$OUT/linux.dtb" tests/linux_uefi/fixtures/linux.dts
 
 [[test]]
 name = "linux-uefi-staging"
-paths = ["tools/boot-switch/linux/", "boot/menu/config.py", "tests/linux_uefi/test_linux_uefi.py", "tests/linux_uefi/fixtures/"]
+paths = ["tools/boot-switch/linux/", "boot/menu/config.py", "boot/menu/layouts.py", "tests/linux_uefi/test_linux_uefi.py", "tests/linux_uefi/fixtures/"]
 run = "python3 tests/linux_uefi/test_linux_uefi.py"
 
 [[test]]
