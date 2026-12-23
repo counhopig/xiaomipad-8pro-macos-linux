@@ -488,6 +488,7 @@ class BootSwitchTests(unittest.TestCase):
             destdir / "usr/share/applications/org.piano.boot.macos.desktop",
             destdir / "usr/share/applications/org.piano.boot.android.desktop",
             destdir / "usr/share/polkit-1/actions/org.piano.boot.switch.policy",
+            destdir / "usr/lib/piano/boot-switch/layouts.py",
             destdir / "usr/lib/piano/boot-switch/config.py",
             destdir / "usr/lib/piano/boot-switch/stage-uefi-linux",
             destdir / "usr/lib/piano/boot-switch/sync-desktop-links",

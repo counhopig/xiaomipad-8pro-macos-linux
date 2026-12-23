@@ -4,13 +4,26 @@
 import os
 import argparse
 from dataclasses import dataclass
+import importlib.util
 from pathlib import Path
 import re
-import runpy
 import sys
 import tempfile
 import tomllib
 from typing import Sequence
+
+
+def _load_layouts():
+    path = Path(__file__).resolve().with_name("layouts.py")
+    spec = importlib.util.spec_from_file_location("_unixnu_menu_layouts", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Cannot load layout definitions from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_LAYOUT_DEFS = _load_layouts()
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_BOARD_CONFIG = (REPO / "boards" / os.environ.get("BOARD", "piano") / "board.toml")
@@ -22,18 +35,14 @@ DEFAULT_MULTI_TIMEOUT = 5
 # 15 s fits inside the 30 s Gunyah watchdog bark (drivers/watchdog/gunyah_wdt.c)
 # even after a 5 s main-menu feed.
 DEFAULT_FALLBACK_TIMEOUT = 15
-SYSTEM_ORDER = ("macos", "linux", "android")
+SYSTEM_ORDER = _LAYOUT_DEFS.SYSTEM_ORDER
 UTILITY_ACTIONS = (
     ("reset", "Restart", "reset"),
     ("shutdown", "Power off", "shutdown"),
     ("fastboot", "Fastboot", "fastboot"),
 )
-LAYOUTS = {
-    "macos": ("macos",),
-    "android-macos": ("macos", "android"),
-    "linux-macos": ("macos", "linux"),
-    "android-linux-macos": ("macos", "linux", "android"),
-}
+LAYOUTS = _LAYOUT_DEFS.LAYOUTS
+LINUX_ROOTFS_NAME = _LAYOUT_DEFS.LINUX_ROOTFS_NAME
 EXT4_DRIVER_PATH = "/EFI/UniXNU/Ext4Dxe.efi"
 LINUX_BOOT_DIR = "/boot/piano"
 
@@ -172,7 +181,7 @@ def generate_unixnu_toml(
             if macos_spec.args is not None:
                 lines.append(f"args = {_toml_quote(macos_spec.args, 'macos.args')}")
         elif system == "linux":
-            volume = linux_spec.volume or runpy.run_path(str(REPO / "tools/installer/layout.py"))["LINUX_ROOTFS_NAME"]
+            volume = linux_spec.volume or LINUX_ROOTFS_NAME
             lines.append('id = "linux"')
             lines.append(f"title = {_toml_quote(linux_spec.title, 'linux.title')}")
             lines.append('type = "linux"')

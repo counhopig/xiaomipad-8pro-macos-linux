@@ -125,6 +125,7 @@ fi
 mkdir -p "$bin_dir" "$kit_dir" "$actions_dir" "$apps_dir" "$wants_dir" "$multi_wants_dir" "$hooks_dir"
 
 install -D -m 0755 "$src_bin" "$bin_dir/boot-switch"
+install -D -m 0644 "$repo/boot/menu/layouts.py" "$kit_dir/layouts.py"
 install -D -m 0755 "$repo/boot/menu/config.py" "$kit_dir/config.py"
 install -D -m 0755 stage-uefi-linux "$kit_dir/stage-uefi-linux"
 install -D -m 0755 sync-desktop-links "$kit_dir/sync-desktop-links"

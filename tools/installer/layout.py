@@ -3,6 +3,7 @@
 # Origin: https://github.com/yzddmr6/onepluspad-2pro-mainline
 # 0d1d32e870c94e5aff06f5b5b01aa5f3372ceaaf, tools/prepare-dualboot.py (adapted).
 """Read sgdisk reports and plan the supported board layouts. No device IO."""
+import importlib.util
 import os
 import re
 import runpy
@@ -11,6 +12,19 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
+
+
+def _load_layout_defs():
+    path = REPO / 'boot/menu/layouts.py'
+    spec = importlib.util.spec_from_file_location('_piano_shared_layouts', path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f'Cannot load shared layout definitions from {path}')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_LAYOUT_DEFS = _load_layout_defs()
 CFG = tomllib.loads(((REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())['installer']
 SECTOR = CFG['sector_bytes']
 MIB = 1024 ** 2
@@ -26,11 +40,11 @@ LINUX = '0FC63DAF-8483-4772-8E79-3D69D8477DE4'
 ANDROID = '1B81E7E6-F50D-419B-A739-2AEEF8DA3335'
 # Project-defined fixed GPT type GUID for the dedicated macOS NVRAM partition (RFC 4122 v4).
 NVRAM = '7E0056A9-C6BC-4A77-BDBA-D5535F1C827B'
-ESP_NAME = 'macos_esp'
-NVRAM_NAME = 'macos_nvram'
-LINUX_ROOTFS_NAME = 'linux_rootfs'
-MACOS_NAME = 'macos'
-LAYOUT_SYSTEMS = runpy.run_path(str(REPO / 'boot/menu/config.py'))['LAYOUTS']
+ESP_NAME = _LAYOUT_DEFS.ESP_NAME
+NVRAM_NAME = _LAYOUT_DEFS.NVRAM_NAME
+LINUX_ROOTFS_NAME = _LAYOUT_DEFS.LINUX_ROOTFS_NAME
+MACOS_NAME = _LAYOUT_DEFS.MACOS_NAME
+LAYOUT_SYSTEMS = _LAYOUT_DEFS.LAYOUTS
 LAYOUTS = tuple(LAYOUT_SYSTEMS)
 TYPES = {'userdata': ANDROID, LINUX_ROOTFS_NAME: LINUX, 'linux_data': LINUX,
          ESP_NAME: EFI, NVRAM_NAME: NVRAM, MACOS_NAME: APFS}
