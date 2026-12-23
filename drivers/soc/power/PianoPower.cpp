@@ -205,16 +205,6 @@ static void signal() {
     runtime.wake = true;
     IOLockWakeup(runtime.lock, &runtime.wake, true);
 }
-static void wakeWorker() {
-    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
-    if (!lock) return;
-    IOLockLock(lock);
-    if (runtime.lifecycle.acceptsRequests()) {
-        chargeConfig.requestRefresh();
-        signal();
-    }
-    IOLockUnlock(lock);
-}
 static IOLock *loadRuntimeLock() {
     return __atomic_load_n(&runtime.lock, __ATOMIC_ACQUIRE);
 }
