@@ -610,6 +610,16 @@ static void bring_up(void)
     CHECK(std_fseek(fd, -2, 1) == 0 && std_word(8, fd, 4) == 0 && rd32(reply.out[0]) == 3);
     CHECK(std_fseek(fd, -1, 2) == 0 && std_fread(fd, 8, &got, &eof) == 0 && got == 1 && eof && reply.out[1][0] == '\n');
     CHECK(std_fseek(fd, -100, 2) == SSR_EFAILED && std_fseek(fd, 0, 3) == SSR_EFAILED);
+    CHECK(std_fseek(fd, INT32_MIN, 0) == SSR_EFAILED);
+    core.file[fd - 16].position = (uint64_t)INT64_MAX;
+    CHECK(std_fseek(fd, 1, 1) == SSR_EFAILED && std_fseek(fd, INT32_MAX, 1) == SSR_EFAILED);
+    CHECK(std_fseek(fd, 0, 1) == 0 && core.file[fd - 16].position == (uint64_t)INT64_MAX);
+    core.file[fd - 16].position = (uint64_t)INT64_MAX - 5u;
+    CHECK(std_fseek(fd, 6, 1) == SSR_EFAILED);
+    CHECK(std_fseek(fd, 5, 1) == 0 && core.file[fd - 16].position == (uint64_t)INT64_MAX);
+    core.file[fd - 16].position = (uint64_t)INT64_MAX + 1u;
+    CHECK(std_fseek(fd, 0, 1) == SSR_EFAILED);
+    CHECK(std_fseek(fd, 0, 0) == 0 && std_fseek(fd, INT32_MIN, 1) == SSR_EFAILED);
     CHECK(std_word(10, fd, 8) == 0 && rd64(reply.out[0]) == 30);          /* flen */
     CHECK(std_word(13, fd, 4) == 0 && rd32(reply.out[0]) == 0);           /* ferror */
     CHECK(std_one(2, fd) == 0 && std_one(23, fd) == 0 && std_one(14, fd) == 0);

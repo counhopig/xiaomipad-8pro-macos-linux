@@ -464,7 +464,11 @@ static int32_t std_seek(SsrCore *c, const Call *k)
     const int64_t offset = (int32_t)get32(k->in[0].p + 4);
     const uint32_t whence = get32(k->in[0].p + 8);
     const int64_t base = whence == 0 ? 0 : whence == 1 ? (int64_t)f->position : whence == 2 ? (int64_t)e.size : -1;
-    if (base < 0 || base + offset < 0) return SSR_EFAILED;
+    if (base < 0) return SSR_EFAILED;
+    if ((offset > 0 && base > INT64_MAX - offset) ||
+        (offset < 0 && (uint64_t)base < (uint64_t)0 - (uint64_t)offset)) {
+        return SSR_EFAILED;
+    }
     f->position = (uint64_t)(base + offset);
     return SSR_OK;
 }
