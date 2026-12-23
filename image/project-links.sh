@@ -17,23 +17,59 @@ applied=/private/var/db/piano-disabled-jobs
 tab=$(printf '\t')
 while IFS="$tab" read -r old new; do
     [ -n "$old" ] && [ -n "$new" ] || continue
-    if [ "$(/usr/bin/readlink "$root/$old" 2>/dev/null)" != "/$new" ]; then
-        /bin/mkdir -p "$root/$(/usr/bin/dirname "$old")" && /bin/ln -sfn "/$new" "$root/$old" &&
-            printf 'project-links: /%s -> /%s\n' "$old" "$new"
+    entry=$root/$old
+    if [ -L "$entry" ]; then
+        target=$(/usr/bin/readlink "$entry") || continue
+        [ "$target" != "/$new" ] || continue
+        case $target in /opt/piano/* | /opt/erhai/*) ;; *) continue ;; esac
+        /bin/rm -f "$entry" || continue
+    elif [ -e "$entry" ]; then
+        continue
     fi
+    /bin/mkdir -p "$root/$(/usr/bin/dirname "$old")" && /bin/ln -s "/$new" "$entry" &&
+        printf 'project-links: /%s -> /%s\n' "$old" "$new"
 done < "$list"
 # A link to a program that a newer image no longer has.
 for entry in "$root"/usr/local/bin/* "$root"/Applications/*; do
     [ -L "$entry" ] || continue
-    target=$(/usr/bin/readlink "$entry")
+    target=$(/usr/bin/readlink "$entry") || continue
     case $target in
-    /opt/*/*) [ -e "$root$target" ] || { /bin/rm -f "$entry"; printf 'project-links: removed %s\n' "$entry"; } ;;
+    /opt/piano/* | /opt/erhai/*)
+        [ -e "$root$target" ] || { /bin/rm -f "$entry" && printf 'project-links: removed %s\n' "$entry"; } ;;
     esac
 done
-if [ -z "$root" ] && [ -f /private/etc/rc.server ] && ! /usr/bin/grep -q '/opt/piano/libexec/piano-state.sh' /private/etc/rc.server 2>/dev/null; then
-    printf '#!/bin/sh\nset -eu\nexec /bin/sh /opt/piano/libexec/piano-state.sh --watch </dev/null >/dev/console 2>&1\n' > /private/etc/rc.server &&
-        /bin/chmod 0755 /private/etc/rc.server &&
-        printf 'project-links: migrated /private/etc/rc.server\n'
+rc=/private/etc/rc.server
+if [ -z "$root" ] && [ -f "$rc" ] && [ ! -L "$rc" ]; then
+    # Compare the whole seed, including trailing newlines. An administrator can extend the same startup script.
+    seed() {
+        printf '%s\n' '#!/bin/sh' '# SPDX-License-Identifier: BSD-2-Clause-Patent' 'set -eu' || return 1
+        case $3 in
+        install | guarded)
+            printf '%s\n' 'src=/private/var/ngpu/install/NativeAdrenoMetal.bundle' 'dst=/Library/GPUBundles/NativeAdrenoMetal.bundle'
+            if [ "$3" = install ]; then
+                printf '%s\n' '/usr/bin/ditto "$src" "$dst"'
+            else
+                printf '%s\n' 'if [ -d "$src" ] && [ ! -f "$dst/Contents/MacOS/NativeAdrenoMetal" ]; then' \
+                    '    /usr/bin/ditto "$src" "$dst"' 'fi'
+            fi
+            ;;
+        esac
+        printf 'exec /bin/sh %s --watch%s </dev/null >/dev/console 2>&1\n' "$1" "$2"
+    }
+    matches() { seed "$@" | /usr/bin/cmp -s - "$rc"; }
+    reporter=/opt/erhai/libexec/erhai-state.sh
+    script=/Library/Scripts/erhai-state.sh
+    if matches "$reporter" '' watch || matches "$reporter" ' --start-gpu' gpu ||
+        matches "$reporter" ' --start-gpu' guarded || matches "$script" ' --start-gpu' guarded ||
+        matches "$script" ' --start-gpu' install; then
+        if tmp=$(/usr/bin/mktemp "$rc.XXXXXX"); then
+            if seed /opt/piano/libexec/piano-state.sh '' watch > "$tmp" && /bin/chmod 0755 "$tmp" && /bin/mv -f "$tmp" "$rc"; then
+                printf 'project-links: migrated %s\n' "$rc"
+            else
+                /bin/rm -f "$tmp"
+            fi
+        fi
+    fi
 fi
 [ -z "$root" ] || exit 0
 # Enforce disabled-jobs and hardware defaults before the one-time-per-build Data template sync so harmful daemons cannot
@@ -116,6 +152,10 @@ template=/System/Library/Templates/Data
 nl='
 '
 if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
+    # Stage additions on Data so a short copy cannot leave an entry that the next boot skips.
+    set -e
+    work=$(/usr/bin/mktemp -d "$stamp.XXXXXX")
+    trap '/bin/rm -rf "$work"' EXIT
     apple= others=
     while IFS= read -r line; do
         path=${line##*"$tab"}
@@ -128,37 +168,68 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
     holds() { printf '%s' "$others" | { while IFS= read -r other; do case $other in "$1"/*) exit 0 ;; esac; done; exit 1; }; }
     mirror() (
         if holds "$1"; then
-            { [ -d "$template/$1" ] && (cd "$template/$1" && /bin/ls -A); [ -d "$data/$1" ] && (cd "$data/$1" && /bin/ls -A); } |
-                /usr/bin/sort -u | while IFS= read -r child; do claimed "$1/$child" || mirror "$1/$child"; done
+            for dir in "$template/$1" "$data/$1"; do
+                if [ -d "$dir" ]; then (cd "$dir" && /bin/ls -A); fi
+            done > "$work/list"
+            /usr/bin/sort -u "$work/list" > "$work/children"
+            # Each recursive call needs its own open list.
+            {
+                /bin/rm "$work/children"
+                while IFS= read -r child; do
+                    if ! claimed "$1/$child"; then mirror "$1/$child"; fi
+                done
+            } < "$work/children"
             exit 0
         fi
         if [ ! -e "$template/$1" ] && [ ! -L "$template/$1" ]; then
-            /bin/rm -rf "$data/$1" && printf 'project-links: removed /%s\n' "$1"
+            /bin/rm -rf "$data/$1"
+            printf 'project-links: removed /%s\n' "$1"
             exit 0
         fi
         if [ -d "$data/$1" ] && [ ! -L "$data/$1" ] && [ -d "$template/$1" ] && [ ! -L "$template/$1" ]; then
-            (cd "$data/$1" && /usr/bin/find . -depth -print) | while IFS= read -r entry; do
-                [ -e "$template/$1/$entry" ] || [ -L "$template/$1/$entry" ] ||
-                    { /bin/rm -rf "$data/$1/$entry" && printf 'project-links: removed /%s\n' "$1/${entry#./}"; }
-            done
+            (cd "$data/$1" && /usr/bin/find . -depth -print) > "$work/list"
+            while IFS= read -r entry; do
+                if [ ! -e "$template/$1/$entry" ] && [ ! -L "$template/$1/$entry" ]; then
+                    /bin/rm -rf "$data/$1/$entry"
+                    printf 'project-links: removed /%s\n' "$1/${entry#./}"
+                fi
+            done < "$work/list"
         else
             /bin/rm -rf "$data/$1"
         fi
         if [ -L "$template/$1" ]; then
-            /bin/ln -s "$(/usr/bin/readlink "$template/$1")" "$data/$1"
+            target=$(/usr/bin/readlink "$template/$1")
+            /bin/ln -s "$target" "$data/$1"
         else
             /usr/bin/ditto "$template/$1" "$data/$1"
-        fi && printf 'project-links: /%s follows the system\n' "$1"
+        fi
+        printf 'project-links: /%s follows the system\n' "$1"
     )
-    printf '%s' "$apple" | while IFS= read -r path; do
-        { [ -e "$template/$path" ] || [ -L "$template/$path" ]; } && mirror "$path"
-    done
-    (cd "$template" && /usr/bin/find . -print) | while IFS= read -r path; do
-        [ -e "$data/$path" ] || [ -L "$data/$path" ] ||
-            { /bin/cp -Rp "$template/$path" "$data/$path" && printf 'project-links: added %s\n' "${path#.}"; }
-    done
+    printf '%s' "$apple" > "$work/list-apple"
+    while IFS= read -r path; do
+        if [ -e "$template/$path" ] || [ -L "$template/$path" ]; then mirror "$path"; fi
+    done < "$work/list-apple"
+    (cd "$template" && /usr/bin/find . -print) > "$work/list"
+    /bin/mkdir "$work/add"
+    while IFS= read -r path; do
+        if [ ! -e "$data/$path" ] && [ ! -L "$data/$path" ]; then
+            # Move into the parent so a concurrently created directory cannot become the destination directory.
+            staged=$work/add/${path##*/}
+            /bin/cp -Rp "$template/$path" "$staged"
+            /bin/mv -n "$staged" "$data/${path%/*}/"
+            if [ -e "$staged" ] || [ -L "$staged" ]; then
+                printf 'project-links: move skipped for %s\n' "${path#.}" >&2
+                exit 1
+            fi
+            printf 'project-links: added %s\n' "${path#.}"
+        fi
+    done < "$work/list"
     while IFS="$tab" read -r source target; do
-        [ -n "$target" ] && [ ! -e "$data/$target" ] && /bin/mkdir -p "$data/$target" && printf 'project-links: added /%s\n' "$target"
+        if [ -n "$target" ] && [ ! -e "$data/$target" ]; then
+            /bin/mkdir -p "$data/$target"
+            printf 'project-links: added /%s\n' "$target"
+        fi
     done < /usr/share/firmlinks
-    printf '%s\n' "$build" > "$stamp.new" && /bin/mv -f "$stamp.new" "$stamp"
+    printf '%s\n' "$build" > "$work/build"
+    /bin/mv -f "$work/build" "$stamp"
 fi

@@ -237,22 +237,39 @@ class DisabledJobs(unittest.TestCase):
         self.assertEqual(record, ['a.job', 'b.job'])
 
 
-def boot(tmp, build):
+def boot(tmp, build, fail=None):
     """One boot of the script on system BUILD, with TMP/template as the System volume's Data template, TMP/rootless.conf as
-    its rootless.conf and TMP/data as the Data volume; returns what it printed."""
+    its rootless.conf and TMP/data as the Data volume. Return the exit status for injected failures, stdout otherwise."""
     text = SCRIPT.read_text()
     (tmp / 'sw_vers').write_text(f'#!/bin/sh\necho {build}\n')
     # ditto: a directory's contents merged into the target, or a file copied, with their metadata
     (tmp / 'ditto').write_text('#!/bin/sh\nif [ -d "$1" ]; then mkdir -p "$2" && cp -a "$1/." "$2"; else cp -a "$1" "$2"; fi\n')
     for tool in ('sw_vers', 'ditto'):
         (tmp / tool).chmod(0o755)
+    if fail:
+        stub = tmp / 'fail'
+        if fail == 'collision':
+            # A concurrent creator wins. BSD mv -n can return success without moving the source.
+            stub.write_text('#!/bin/sh\nprintf user > "$3/${2##*/}"\nexit 0\n')
+            text = text.replace('/bin/mv -n', f'{stub} -n')
+        else:
+            stub.write_text('#!/bin/sh\n' + ('echo partial > "$3"\n' if fail == '/bin/cp' else '') + 'exit 1\n')
+            if fail == '/bin/mkdir':
+                text = text.replace('/bin/mkdir -p', f'{stub} -p')
+            elif fail == '/bin/rm':
+                text = text.replace('/bin/rm -rf "$data', f'{stub} -rf "$data')
+            else:
+                text = text.replace(fail, str(stub))
+        stub.chmod(0o755)
     for old, new in [('/bin/launchctl', 'true'), ('/usr/bin/defaults', 'true'), ('/usr/bin/sw_vers', tmp / 'sw_vers'),
-                     ('/usr/bin/ditto', tmp / 'ditto'), ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
+                     ('/usr/bin/ditto "$template', str(tmp / 'ditto') + ' "$template'), ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
                      ('/System/Library/Templates/Data', tmp / 'template'), ('/System/Volumes/Data', tmp / 'data'),
                      ('/private/var/db/piano-data-template', tmp / 'stamp'), ('/usr/share/firmlinks', tmp / 'firmlinks'),
                      ('/opt/piano/share/disabled-jobs', tmp / 'jobs'), ('/private/var/db/piano-disabled-jobs', tmp / 'applied'),
-                     ('/private/etc/rc.server', tmp / 'no-rc-server'),
+                     ('/private/etc/rc.server', tmp / 'rc.server'),
                      ('"$root"/usr/local/bin/* "$root"/Applications/*', '')]:
+        if old.split()[0] == fail:
+            continue
         assert str(old) in text, old
         text = text.replace(str(old), str(new))
     for tool in ('/usr/bin/grep', '/usr/bin/find', '/usr/bin/sort', '/usr/bin/readlink', '/usr/bin/sed', '/usr/bin/tr', '/bin/cat',
@@ -260,8 +277,12 @@ def boot(tmp, build):
         text = text.replace(tool, shutil.which(Path(tool).name))
     (tmp / 'jobs').write_text('')
     (tmp / 'relocated').write_text('')
-    return subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')], env={'PATH': '/usr/bin:/bin'},
-                          capture_output=True, text=True).stdout
+    result = subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')], env={'PATH': '/usr/bin:/bin'},
+                            capture_output=True, text=True)
+    if fail:
+        return result.returncode
+    result.check_returncode()
+    return result.stdout
 
 
 def tree(root, files):
@@ -274,7 +295,116 @@ def tree(root, files):
             path.write_text(text)
 
 
+class ProjectLinks(unittest.TestCase):
+    def test_only_project_links_are_replaced_or_removed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree(root, {'usr/local/bin/mine': 'user', 'Applications/Mine.app': None,
+                        'opt/piano/bin/tool': 'new', 'opt/piano/bin/added': 'new'})
+            bins = root / 'usr/local/bin'
+            (bins / 'tool').symlink_to('/opt/erhai/bin/tool')
+            (bins / 'foreign').symlink_to('/opt/vendor/bin/foreign')
+            (bins / 'gone').symlink_to('/opt/piano/bin/gone')
+            (root / 'Applications/Old.app').symlink_to('/opt/erhai/Applications/Old.app')
+            (root / 'Applications/Other.app').symlink_to('/opt/homebrew/Other.app')
+            listing = root / 'relocated'
+            listing.write_text(''.join(f'usr/local/bin/{name}\topt/piano/bin/{name}\n'
+                                       for name in ('mine', 'tool', 'added', 'foreign')) +
+                               'Applications/Mine.app\topt/piano/Applications/Mine.app\n')
+            for attempt in range(2):
+                result = subprocess.run(['sh', SCRIPT, listing, root], capture_output=True, check=True)
+                self.assertEqual((bins / 'mine').read_text(), 'user')
+                self.assertFalse(list((root / 'Applications/Mine.app').iterdir()))
+                self.assertEqual(str((bins / 'foreign').readlink()), '/opt/vendor/bin/foreign')
+                self.assertTrue((root / 'Applications/Other.app').is_symlink())
+                self.assertFalse((bins / 'gone').is_symlink())
+                self.assertFalse((root / 'Applications/Old.app').is_symlink())
+                for name in ('tool', 'added'):
+                    self.assertEqual(str((bins / name).readlink()), f'/opt/piano/bin/{name}')
+                if attempt:
+                    self.assertFalse(result.stdout)
+
+    def test_only_unmodified_regular_rc_seeds_migrate(self):
+        seed = (SCRIPT.parent / 'desktop-rc.sh').read_text()
+        old = seed.replace('piano', 'erhai')
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            rc = tmp / 'rc.server'
+            (tmp / 'stamp').write_text('same\n')
+            for custom in ('#!/bin/sh\necho user\n', old + 'echo user\n', old + '\n', seed):
+                rc.write_text(custom)
+                boot(tmp, 'same')
+                self.assertEqual(rc.read_text(), custom)
+            rc.unlink()
+            (tmp / 'mine').write_text(old)
+            rc.symlink_to(tmp / 'mine')
+            boot(tmp, 'same')
+            self.assertTrue(rc.is_symlink())
+            self.assertEqual(rc.read_text(), old)
+            rc.unlink()
+            rc.write_text(old)
+            boot(tmp, 'same', fail='/bin/chmod')
+            self.assertEqual(rc.read_text(), old)
+            gpu = old.replace('--watch', '--watch --start-gpu')
+            paths = ('src=/private/var/ngpu/install/NativeAdrenoMetal.bundle\n'
+                     'dst=/Library/GPUBundles/NativeAdrenoMetal.bundle\n')
+            install = '/usr/bin/ditto "$src" "$dst"\n'
+            guarded = paths + 'if [ -d "$src" ] && [ ! -f "$dst/Contents/MacOS/NativeAdrenoMetal" ]; then\n    ' + install + 'fi\n'
+            script = gpu.replace('/opt/erhai/libexec/', '/Library/Scripts/')
+            for legacy in (old, gpu, gpu.replace('exec ', guarded + 'exec '),
+                           script.replace('exec ', guarded + 'exec '), script.replace('exec ', paths + install + 'exec ')):
+                rc.write_text(legacy)
+                boot(tmp, 'same')
+                self.assertEqual(rc.read_text(), seed)
+                self.assertNotIn('migrated', boot(tmp, 'same'))
+
+
 class DataTemplate(unittest.TestCase):
+    def test_skipped_move_never_reuses_staged_content(self):
+        for kind in ('file', 'directory', 'dangling'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                tree(tmp, {'template': None, 'data': None, 'rootless.conf': '', 'firmlinks': ''})
+                for name in ('first', 'second'):
+                    path = tmp / 'template' / name
+                    if kind == 'file':
+                        path.write_text(name)
+                    elif kind == 'directory':
+                        path.mkdir()
+                    else:
+                        path.symlink_to('absent')
+                self.assertNotEqual(boot(tmp, 'new', fail='collision'), 0)
+                self.assertFalse((tmp / 'stamp').exists())
+                self.assertFalse(list(tmp.glob('stamp.*')))
+                winner, = (tmp / 'data').iterdir()
+                self.assertEqual(winner.read_text(), 'user')
+                boot(tmp, 'new')
+                self.assertEqual(winner.read_text(), 'user')
+                self.assertEqual((tmp / 'stamp').read_text(), 'new\n')
+                self.assertEqual(len(list((tmp / 'data').iterdir())), 2)
+
+    def test_failed_sync_keeps_old_stamp_and_retries(self):
+        for tool in ('/bin/cp', '/usr/bin/ditto', '/usr/bin/find', '/bin/ls', '/usr/bin/sort',
+                     '/bin/rm', '/bin/mkdir', '/bin/ln', '/usr/bin/readlink', '/bin/mv'):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as tmp:
+                tmp = Path(tmp)
+                template = tmp / 'template'
+                tree(template, {'System/Apple/file': 'new', 'missing': 'complete'})
+                (template / 'System/link').symlink_to('Apple')
+                tree(tmp / 'data', {'System/Apple/gone': 'obsolete', 'System/Open/mine': 'user'})
+                (tmp / 'rootless.conf').write_text(f'\t{template}/System\n*\t{template}/System/Open\n')
+                (tmp / 'firmlinks').write_text('/local\tlocal\n')
+                stamp = tmp / 'stamp'
+                stamp.write_text('old\n')
+                status = boot(tmp, 'new', fail=tool)
+                self.assertEqual(stamp.read_text(), 'old\n')
+                self.assertNotEqual(status, 0)
+                boot(tmp, 'new')
+                self.assertEqual(stamp.read_text(), 'new\n')
+                self.assertEqual((tmp / 'data/missing').read_text(), 'complete')
+                self.assertEqual((tmp / 'data/System/Open/mine').read_text(), 'user')
+                self.assertTrue((tmp / 'data/local').is_dir())
+
     def test_a_new_system_brings_apples_paths_and_only_adds_elsewhere(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
@@ -370,7 +500,7 @@ class DataTemplate(unittest.TestCase):
                 (tmp / tool).chmod(0o755)
             text = SCRIPT.read_text()
             for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/usr/bin/defaults', 'true'),
-                             ('/usr/bin/sw_vers', tmp / 'sw_vers'), ('/usr/bin/ditto', tmp / 'ditto'),
+                             ('/usr/bin/sw_vers', tmp / 'sw_vers'), ('/usr/bin/ditto "$template', str(tmp / 'ditto') + ' "$template'),
                              ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
                              ('/System/Library/Templates/Data', tmp / 'template'),
                              ('/System/Volumes/Data', tmp / 'data'),
