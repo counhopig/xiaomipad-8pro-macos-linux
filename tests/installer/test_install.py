@@ -338,8 +338,11 @@ class FakeSerial:
             return 'No problems found. 1230 free sectors available.'
         elif command.endswith('done < /run/blocks | sha256sum'):
             return FakeSystem.readback + '  -'
-        elif command.startswith('rm -f /run/esp/'):
-            self.files.pop(shlex.split(command)[2], None)
+        elif command.startswith('rm -f '):
+            for path in shlex.split(command)[2:]:
+                if path == '&&':
+                    break
+                self.files.pop(path, None)
         elif command.startswith('sha256sum '):
             path = shlex.split(command)[1]
             name = path.removeprefix('/dev/disk/by-partlabel/')
@@ -1040,7 +1043,7 @@ class Acceptance(unittest.TestCase):
         self.assertEqual((app.work / 'identity/IDENTITY.BIN').read_bytes(), tablet)
         self.assertEqual((app.work / 'kept/IDENTITY.BIN.prev').read_bytes(), tablet)
         self.assertNotIn('/run/esp/' + main.MENU, app.channel.files)
-        self.assertNotIn('UPLOAD /run/unixnu.toml', app.channel.commands)
+        self.assertFalse(any(c.startswith('UPLOAD ') and 'unixnu.toml' in c for c in app.channel.commands))
         # Every installation writes an identity: an ESP without a readable one is refused, in the read-only plan
         # too, before any write.
         for name, installed in (('none', None), ('unreadable', b'not an identity')):
@@ -2748,6 +2751,117 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(restore.channel.table, original_table())
                 self.assertEqual([c[-2] for c in restore.fb.commands if 'flash' in c],
                                  ['init_boot_a', 'vendor_boot_a', 'boot_a'])
+
+    def test_esp_install_files_same_basename_distinct_paths(self):
+        self.enterContext(contextlib.redirect_stdout(self.log))
+        channel = self.app().channel
+        esp = main.Esp(channel, '/dev/esp', CFG['disk'])
+        file_a = self.root / 'a.bin'
+        file_b = self.root / 'b.bin'
+        file_a.write_bytes(b'alpha-payload-content')
+        file_b.write_bytes(b'beta-payload-content-different')
+        esp.install_files([(file_a, 'EFI/A/test.bin'), (file_b, 'EFI/B/test.bin')])
+        self.assertEqual(channel.files['/run/esp/EFI/A/test.bin'], b'alpha-payload-content')
+        self.assertEqual(channel.files['/run/esp/EFI/B/test.bin'], b'beta-payload-content-different')
+        self.assertFalse(any(p.startswith('/run/stage-') for p in channel.files))
+        uploads = [c for c in channel.commands if c.startswith('UPLOAD /run/stage-')]
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(len(set(uploads)), 2)
+
+        # Staging files are also cleaned up when an exception occurs mid-batch.
+        orig_run = channel.run
+
+        def fail_on_second_copy(command):
+            if 'EFI/B/test.bin.NEW' in command:
+                raise RuntimeError('simulated write failure')
+            return orig_run(command)
+
+        channel.run = fail_on_second_copy
+        with self.assertRaisesRegex(RuntimeError, 'simulated write failure'):
+            esp.install_files([(file_a, 'EFI/A/test.bin'), (file_b, 'EFI/B/test.bin')])
+        self.assertFalse(any(p.startswith('/run/stage-') for p in channel.files))
+
+    def test_installer_device_unmounts_on_success_and_failure(self):
+        script_src = REPO / 'boot/installer/device'
+        syntax = subprocess.run(['sh', '-n', str(script_src)], capture_output=True, text=True)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+
+        def make_env(case_name, *, fail_sha=False, fail_cat=False, version_present=True):
+            case = self.root / f'dev-{case_name}'
+            fake_bin = case / 'bin'
+            run_linux = case / 'run/linux'
+            run_esp = case / 'run/esp'
+            partlabels = case / 'partlabels'
+            log_file = case / 'ops.log'
+            for d in (fake_bin, run_linux / 'var/lib/piano/switch/android', run_esp / 'EFI/DARWIN', partlabels):
+                d.mkdir(parents=True)
+            for img in ('boot', 'init_boot', 'vendor_boot'):
+                (run_linux / 'var/lib/piano/switch/android' / f'{img}.img').write_bytes(b'1234')
+            if version_present:
+                (run_esp / 'EFI/DARWIN/VERSION').write_text('{"version":"test-1"}\n')
+            board_cfg = case / 'installer-board'
+            board_cfg.write_text('DISK=/dev/sda\n')
+            patched = script_src.read_text()
+            patched = patched.replace('/etc/installer-board', str(board_cfg))
+            patched = patched.replace('/run/linux', str(run_linux))
+            patched = patched.replace('/run/esp', str(run_esp))
+            patched = patched.replace('/dev/disk/by-partlabel/', str(partlabels) + '/')
+            script = case / 'device'
+            script.write_text(patched)
+            script.chmod(0o755)
+
+            def add_tool(name, body):
+                tool = fake_bin / name
+                tool.write_text('#!/bin/sh\n' + body)
+                tool.chmod(0o755)
+
+            add_tool('sgdisk', 'echo " 12 100 200 100 MiB 8300 linux_rootfs"\necho " 13 201 300 100 MiB EF00 macos_esp"\n')
+            add_tool('mount', f'echo "MOUNT $*" >> "{log_file}"\n')
+            add_tool('umount', f'echo "UMOUNT $1 PWD=$(pwd)" >> "{log_file}"\n')
+            add_tool('blockdev', 'echo 4\n')
+            add_tool('sha256sum', 'exit 1\n' if fail_sha else 'exit 0\n')
+            if fail_cat:
+                add_tool('cat', 'exit 1\n')
+            env = dict(os.environ, PATH=f'{fake_bin}:{os.environ.get("PATH", "")}')
+            return script, log_file, run_linux, run_esp, env
+
+        # android-archive: success unmounts with CWD outside /run/linux.
+        script, log_file, run_linux, _, env = make_env('archive-ok')
+        res = subprocess.run(['sh', str(script), 'android-archive'], env=env, capture_output=True, text=True)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        lines = log_file.read_text().splitlines()
+        self.assertEqual(len([l for l in lines if l.startswith('MOUNT ')]), 1)
+        umounts = [l for l in lines if l.startswith(f'UMOUNT {run_linux} ')]
+        self.assertEqual(len(umounts), 1)
+        self.assertNotIn(str(run_linux), umounts[0].split('PWD=', 1)[1])
+
+        # android-archive: failure in sha256sum still unmounts via EXIT trap with CWD outside /run/linux.
+        script, log_file, run_linux, _, env = make_env('archive-fail', fail_sha=True)
+        res = subprocess.run(['sh', str(script), 'android-archive'], env=env, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+        lines = log_file.read_text().splitlines()
+        self.assertEqual(len([l for l in lines if l.startswith('MOUNT ')]), 1)
+        umounts = [l for l in lines if l.startswith(f'UMOUNT {run_linux} ')]
+        self.assertEqual(len(umounts), 1)
+        self.assertNotIn(str(run_linux), umounts[0].split('PWD=', 1)[1])
+
+        # version: success (with VERSION present and absent) unmounts /run/esp.
+        for present, expected in ((True, '{"version":"test-1"}'), (False, 'unknown')):
+            script, log_file, _, run_esp, env = make_env(f'version-ok-{present}', version_present=present)
+            res = subprocess.run(['sh', str(script), 'version'], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout.strip(), expected)
+            lines = log_file.read_text().splitlines()
+            self.assertEqual(len([l for l in lines if l.startswith('MOUNT ')]), 1)
+            self.assertEqual(len([l for l in lines if l.startswith(f'UMOUNT {run_esp} ')]), 1)
+
+        # version: failure in cat still unmounts /run/esp via EXIT trap.
+        script, log_file, _, run_esp, env = make_env('version-fail', fail_cat=True)
+        res = subprocess.run(['sh', str(script), 'version'], env=env, capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+        lines = log_file.read_text().splitlines()
+        self.assertEqual(len([l for l in lines if l.startswith('MOUNT ')]), 1)
+        self.assertEqual(len([l for l in lines if l.startswith(f'UMOUNT {run_esp} ')]), 1)
 
     def test_accepts_piano_project_id_and_rejects_unknown(self):
         for pid in ('9',):

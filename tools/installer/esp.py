@@ -92,22 +92,33 @@ class Esp:
             _commit()
 
     def install_files(self, files):
-        for local, target in files:
-            staged = f'/run/{PurePosixPath(target).name}'
-            self.channel.upload(local, staged)
-            _need(self.channel.run(f'sha256sum {staged}').split()[0] == _sha256_file(local),
-                  f'{target} transfer mismatch')
-        with self.mount_rw():
-            for local, target in files:
-                parent = PurePosixPath(target).parent.as_posix()
-                staged = f'/run/{PurePosixPath(target).name}'
-                self.channel.run(f'mkdir -p {self.mountpoint}/{parent}')
-                self.channel.run(
-                    f'cp {staged} {self.mountpoint}/{target}.NEW && sync && '
-                    f'mv {self.mountpoint}/{target}.NEW {self.mountpoint}/{target} && sync'
-                )
-                _need(self.channel.run(f'sha256sum {self.mountpoint}/{target}').split()[0] == _sha256_file(local),
-                      f'{target} readback mismatch')
+        staged_entries = [
+            (local, target, f'/run/stage-{index}-{PurePosixPath(target).name}')
+            for index, (local, target) in enumerate(files)
+        ]
+        uploaded = []
+        try:
+            for local, target, staged in staged_entries:
+                self.channel.upload(local, staged)
+                uploaded.append(staged)
+                _need(self.channel.run(f'sha256sum {staged}').split()[0] == _sha256_file(local),
+                      f'{target} transfer mismatch')
+            with self.mount_rw():
+                for local, target, staged in staged_entries:
+                    parent = PurePosixPath(target).parent.as_posix()
+                    self.channel.run(f'mkdir -p {self.mountpoint}/{parent}')
+                    self.channel.run(
+                        f'cp {staged} {self.mountpoint}/{target}.NEW && sync && '
+                        f'mv {self.mountpoint}/{target}.NEW {self.mountpoint}/{target} && sync'
+                    )
+                    _need(self.channel.run(f'sha256sum {self.mountpoint}/{target}').split()[0] == _sha256_file(local),
+                          f'{target} readback mismatch')
+        finally:
+            if uploaded:
+                try:
+                    self.channel.run('rm -f ' + ' '.join(uploaded))
+                except Exception:
+                    pass
 
     def remove(self, rels, *, mount=True, verify=False):
         def _do_remove():
