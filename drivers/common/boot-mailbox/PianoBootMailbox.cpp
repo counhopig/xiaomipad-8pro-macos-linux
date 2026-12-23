@@ -334,13 +334,22 @@ IOReturn PianoBootMailbox::setProperties(OSObject *properties)
         if (strcasecmp(name, "fastboot") == 0 || strcasecmp(name, "bootloader") == 0) {
             IOLockLock(fLock);
             const struct stage0_sdam_io io = sdamIo();
-            (void)stage0_sdam_request_clear(&io);
-            const int err = writeRestartReasonLocked(kRestartReasonBootloader);
+            const int err = piano_boot_request_fastboot(
+                [&]() { (void)stage0_sdam_request_clear(&io); },
+                []() {
+                    // k27 0069: mark restart started before writing the reason so the boot
+                    // guard cannot overwrite it while the request is in flight.
+                    int one = 1;
+                    const int marked = kernel_sysctlbyname("machdep.sm8750_restart_started", nullptr, nullptr, &one, sizeof(one));
+                    if (marked != 0) {
+                        IOLog("PianoBootMailbox: no machdep.sm8750_restart_started (%d): the boot guard may still rewrite the restart reason\n", marked);
+                    }
+                    return marked;
+                },
+                [&]() { return writeRestartReasonLocked(kRestartReasonBootloader); },
+                [&]() { publishPendingLocked(); },
+                fFastbootPending);
             if (err == 0) {
-                int one = 1;
-                (void)kernel_sysctlbyname("machdep.sm8750_restart_started", nullptr, nullptr, &one, sizeof(one));
-                fFastbootPending = true;
-                publishPendingLocked();
                 IOLog("PianoBootMailbox: request-next=fastboot ok\n");
             } else {
                 IOLog("PianoBootMailbox: request-next=fastboot failed (%d)\n", err);

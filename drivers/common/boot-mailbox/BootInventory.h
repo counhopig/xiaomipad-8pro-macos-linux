@@ -52,3 +52,20 @@ static inline uint8_t piano_boot_encode_restart_reason(uint8_t current_byte, uin
 {
     return static_cast<uint8_t>((current_byte & 0x01u) | static_cast<uint8_t>((reason & 0x7Fu) << 1));
 }
+
+template <typename ClearRequest, typename MarkRestartStarted, typename WriteReason, typename PublishPending>
+static inline int piano_boot_request_fastboot(ClearRequest &&clearRequest,
+                                              MarkRestartStarted &&markRestartStarted,
+                                              WriteReason &&writeReason,
+                                              PublishPending &&publishPending,
+                                              bool &fastbootPending)
+{
+    clearRequest();
+    (void)markRestartStarted();
+    const int err = writeReason();
+    if (err == 0) {
+        fastbootPending = true;
+        publishPending();
+    }
+    return err;
+}

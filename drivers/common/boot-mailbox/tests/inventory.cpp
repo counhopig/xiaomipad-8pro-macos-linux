@@ -62,5 +62,53 @@ int main(void)
     assert(piano_boot_encode_restart_reason(0x05u, 0u) == 0x01u);
     assert(piano_boot_encode_restart_reason(0x04u, 0u) == 0x00u);
 
+    /* request-next=fastboot marks restart started strictly before writing the restart reason. */
+    {
+        enum Event { kClear = 1, kMark = 2, kWrite = 3, kPublish = 4 };
+        Event log[4] = {};
+        unsigned n = 0;
+        bool pending = false;
+        const int err = piano_boot_request_fastboot(
+            [&]() { log[n++] = kClear; },
+            [&]() { log[n++] = kMark; return 0; },
+            [&]() { log[n++] = kWrite; return 0; },
+            [&]() { log[n++] = kPublish; },
+            pending);
+        assert(err == 0 && pending);
+        assert(n == 4 && log[0] == kClear && log[1] == kMark && log[2] == kWrite && log[3] == kPublish);
+    }
+
+    /* Even when mark fails (e.g. ENOENT on older kernels), write still proceeds and publishes on success. */
+    {
+        enum Event { kClear = 1, kMark = 2, kWrite = 3, kPublish = 4 };
+        Event log[4] = {};
+        unsigned n = 0;
+        bool pending = false;
+        const int err = piano_boot_request_fastboot(
+            [&]() { log[n++] = kClear; },
+            [&]() { log[n++] = kMark; return 2; },
+            [&]() { log[n++] = kWrite; return 0; },
+            [&]() { log[n++] = kPublish; },
+            pending);
+        assert(err == 0 && pending);
+        assert(n == 4 && log[0] == kClear && log[1] == kMark && log[2] == kWrite && log[3] == kPublish);
+    }
+
+    /* Failed reason write marks restart started first, but does not set pending or publish. */
+    {
+        enum Event { kClear = 1, kMark = 2, kWrite = 3, kPublish = 4 };
+        Event log[4] = {};
+        unsigned n = 0;
+        bool pending = false;
+        const int err = piano_boot_request_fastboot(
+            [&]() { log[n++] = kClear; },
+            [&]() { log[n++] = kMark; return 0; },
+            [&]() { log[n++] = kWrite; return -5; },
+            [&]() { log[n++] = kPublish; },
+            pending);
+        assert(err == -5 && !pending);
+        assert(n == 3 && log[0] == kClear && log[1] == kMark && log[2] == kWrite);
+    }
+
     return 0;
 }
