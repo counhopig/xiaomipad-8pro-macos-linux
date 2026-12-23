@@ -287,7 +287,8 @@ enum SaeTick : uint32_t { kSaeTickNone = 0, kSaeTickRetry, kSaeTickFail };
 
 inline SaeTick saeRelayTick(SaeRelay &r, uint64_t nowMs, uint32_t maxTries, uint32_t frameWaitMs)
 {
-  if (r.state == kSaeOff || r.state == kSaeDone || !r.deadline || nowMs <= r.deadline) return kSaeTickNone;
+  if (r.state == kSaeOff || r.state == kSaeDone || r.state == kSaeRejected || !r.deadline || nowMs <= r.deadline)
+    return kSaeTickNone;
   if (r.frameOut && r.tries < maxTries) {
     ++r.tries;
     r.deadline = nowMs + frameWaitMs;

@@ -1149,6 +1149,7 @@ public:
     void destroy()
     {
         if (fCall) {
+            thread_call_cancel(fCall);
             thread_call_free(fCall);
             fCall = nullptr;
         }

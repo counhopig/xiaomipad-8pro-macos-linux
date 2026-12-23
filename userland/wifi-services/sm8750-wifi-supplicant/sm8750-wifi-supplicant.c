@@ -232,6 +232,10 @@ static void put_be16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = 
 static void mic_of(uint8_t akm, const uint8_t kck[16], const uint8_t *frame, size_t len, uint8_t mic[16])
 {
   uint8_t copy[SM8750_WIFI_8021X_EAPOL_MAX];
+  if (len < K_DATA || len > SM8750_WIFI_8021X_EAPOL_MAX) {
+    memset(mic, 0, 16);
+    return;
+  }
   memcpy(copy, frame, len);
   memset(copy + K_MIC, 0, 16);
   if (akm_uses_sha256(akm)) {
@@ -443,7 +447,7 @@ static uint64_t le64_of(const uint8_t *p)
 // One received EAPOL frame; returns 1 when the keys went to the kext (the caller then authorizes), 0 otherwise, <0 to leave.
 static int on_eapol(const uint8_t pmk[32], struct handshake *h, const uint8_t *f, size_t len, send_fn send, void *ctx)
 {
-  if (len < K_DATA || f[1] != 3 || f[K_DESC] != 2) { say("an EAPOL frame of %zu bytes that is not an RSN key frame: ignored", len); return 0; }
+  if (len < K_DATA || len > SM8750_WIFI_8021X_EAPOL_MAX || f[1] != 3 || f[K_DESC] != 2) { say("an EAPOL frame of %zu bytes that is not an RSN key frame: ignored", len); return 0; }
   uint16_t info = be16(f + K_INFO), data_len = be16(f + K_DATALEN), ver = key_desc_version(h->akm);
   if ((size_t)K_DATA + data_len > len || (info & KI_VERSION) != ver) {
     say("a key frame of %zu bytes with key data %u or descriptor version %u (expected %u): ignored",
@@ -1026,7 +1030,7 @@ static int run(const char *profile_path, bool once)
     } else if (hd.type == SM8750_WIFI_8021X_EAPOL_RX && body_len >= sizeof(struct sm8750_wifi_8021x_eapol)) {
       struct sm8750_wifi_8021x_eapol e;
       memcpy(&e, body, sizeof e);
-      if (e.generation != h.generation || sizeof e + e.pdu_len > body_len) {
+      if (e.generation != h.generation || e.pdu_len > SM8750_WIFI_8021X_EAPOL_MAX || sizeof e + e.pdu_len > body_len) {
         wipe(msg, sizeof msg);
         continue;
       }

@@ -378,11 +378,23 @@ static int publish(void) {
     AppleVideoToolboxParavirtualizationDriver *driver = OSTypeAlloc(AppleVideoToolboxParavirtualizationDriver);
     if (!driver || !resources || !driver->init() || !driver->attach(resources)) {
         OSSafeReleaseNULL(driver);
+        OSSafeReleaseNULL(capture);
+        droidvm_vtpv_capture_pa = 0;
+        if (captureLock) {
+            IOLockFree(captureLock);
+            captureLock = nullptr;
+        }
         return -1;
     }
     if (!driver->start(resources)) {
         driver->detach(resources);
         driver->release();
+        OSSafeReleaseNULL(capture);
+        droidvm_vtpv_capture_pa = 0;
+        if (captureLock) {
+            IOLockFree(captureLock);
+            captureLock = nullptr;
+        }
         return -1;
     }
     driver->release();

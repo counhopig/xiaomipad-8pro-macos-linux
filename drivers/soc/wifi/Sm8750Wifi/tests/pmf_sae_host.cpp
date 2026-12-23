@@ -742,6 +742,15 @@ static void testSaeWireAndRelay()
   for (uint8_t b : rel.pmkid) CHECK(b == 0);
   for (uint8_t b : rel.lastPayload) CHECK(b == 0);
   for (uint8_t b : rel.relayPayload) CHECK(b == 0);
+  // A rejected exchange ignores ticks past its deadline without timing out or changing state
+  rel.state = kSaeRejected;
+  rel.frameOut = true;
+  rel.tries = 0;
+  rel.deadline = 1000;
+  const uint32_t prevTimeouts = rel.timeouts;
+  CHECK(saeRelayTick(rel, 5000, 2, 1000) == kSaeTickNone && rel.state == kSaeRejected &&
+        rel.tries == 0 && rel.timeouts == prevTimeouts);
+  saeRelayReset(rel);
 }
 
 static std::vector<uint8_t> buildWmiMgmtRxEvent(const uint8_t *frame, uint32_t frameLen)
