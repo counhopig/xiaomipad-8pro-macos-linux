@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build native macOS components in an external output directory on x86_64 Linux."""
 import argparse
+from dataclasses import dataclass
 import fcntl
 import functools
 import hashlib
@@ -517,80 +518,104 @@ def extra_version(name):
     return state.hexdigest()
 
 
-DRIVER_MODULES = {
-    'gpu': ['Sm8750Gpu'],
-    'usb': ['Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'],
-    'backlight': ['PianoBacklight', 'Sm8750Dpu', 'NativeGopDisplay'],
-    'touch': ['PianoTouch'],
-    'ir': ['PianoIR'],
-    'input': ['PianoButtons'],
-    'thermal': ['Sm8750Thermal'],
-    'policy': ['Sm8750Policy'],
-    'video': ['Sm8750Video'],
-    'sensors': ['Sm8750Sensors'],
-    'bluetooth': ['Sm8750Bluetooth'],
-    'wifi': ['Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'],
-    'audio': ['PianoAdsp', 'PianoAudio', 'PianoAudioOutput'],
-    'power': ['PianoPower', 'PianoPump', 'PianoPenCharger'],
-    'keyboard': ['PianoKeyboard'],
-    'torch': ['Sm8750Torch'],
-    'dp': ['Sm8750Dp'],
-    'camera': ['Sm8750Camera'],
-}
+@dataclass(frozen=True)
+class DriverGroup:
+    name: str
+    modules: tuple[str, ...]
+    version_fn: object
+    builder: str = 'drivers.py'
+    extra_artifacts: tuple[str, ...] = ()
+    always_enabled: bool = False
+    persistent_split: bool = False
+    split_module: str | None = None
+    custom_build: object = None
+
+
+def _build_wifi(output, inputs, image):
+    in_container(output, inputs, image, 'wifi-kexts.py')
+
+
+def _build_keyboard(output, inputs, image):
+    kbd_compile = '/project/' + board_driver('keyboard').relative_to(REPO).as_posix() + '/compile.py'
+    keyboard_env = ('PIANO_KEYBOARD_FW=/build/driver-inputs/piano-firmware/MCU_Upgrade.bin'
+                    if (inputs / 'piano-firmware/MCU_Upgrade.bin').is_file() else 'PIANO_KEYBOARD_NO_FIRMWARE=1')
+    in_container(output, inputs, image, kbd_compile, extra_env=(keyboard_env,))
+
+
+def _build_audio(output, inputs, image):
+    audio_env = ()
+    if (inputs / 'piano-firmware/fs19xx.fsm').is_file():
+        audio_env = ('FS19XX_PRESET_PATH=/build/driver-inputs/piano-firmware/fs19xx.fsm',)
+    in_container(output, inputs, image, '/project/drivers/soc/audio/compile.py', extra_env=audio_env)
+    in_container(output, inputs, image, '/project/drivers/soc/audio-output/compile.py')
+
+
+def _build_power(output, inputs, image):
+    in_container(output, inputs, image, '/project/drivers/soc/power/compile.py')
+    in_container(output, inputs, image, '/project/drivers/soc/power/pump/compile.py')
+    pen_compile = '/project/' + board_driver('pen-charger').relative_to(REPO).as_posix() + '/compile.py'
+    in_container(output, inputs, image, pen_compile)
+
+
+DRIVER_GROUPS = (
+    DriverGroup('storage', ('ARMPlatformStandIn', 'NativeRamBlock', 'SoftwareAES', 'PianoBootMailbox', 'NativeUfs'),
+                lambda _inputs: storage_version(), always_enabled=True, persistent_split=True,
+                split_module='NativeUfs'),
+    DriverGroup('gpu', ('Sm8750Gpu',), lambda _inputs: gpu_version()),
+    DriverGroup('usb', ('Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'), lambda _inputs: usb_version(),
+                extra_artifacts=('Sm8750UsbHostStackA2.json',)),
+    DriverGroup('backlight', ('PianoBacklight', 'Sm8750Dpu', 'NativeGopDisplay'), lambda _inputs: backlight_version()),
+    DriverGroup('touch', ('PianoTouch',), lambda inputs: touch_version(inputs)),
+    DriverGroup('ir', ('PianoIR',), lambda _inputs: ir_version()),
+    DriverGroup('input', ('PianoButtons',), lambda _inputs: input_version()),
+    DriverGroup('thermal', ('Sm8750Thermal',), lambda _inputs: thermal_version()),
+    DriverGroup('policy', ('Sm8750Policy',), lambda _inputs: policy_version()),
+    DriverGroup('video', ('Sm8750Video',), lambda _inputs: video_version()),
+    DriverGroup('sensors', ('Sm8750Sensors',), lambda _inputs: sensors_version()),
+    DriverGroup('bluetooth', ('Sm8750Bluetooth',), lambda _inputs: bluetooth_version()),
+    DriverGroup('wifi', ('Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'),
+                lambda _inputs: wifi_tools()['kext_version'](), builder='custom', custom_build=_build_wifi),
+    DriverGroup('audio', ('PianoAdsp', 'PianoAudio', 'PianoAudioOutput'),
+                lambda inputs: audio_tools()['version'](inputs), builder='custom', custom_build=_build_audio),
+    DriverGroup('power', ('PianoPower', 'PianoPump', 'PianoPenCharger'),
+                lambda _inputs: power_version(), builder='custom', custom_build=_build_power),
+    DriverGroup('keyboard', ('PianoKeyboard',), lambda inputs: keyboard_version(inputs),
+                builder='custom', custom_build=_build_keyboard),
+    DriverGroup('torch', ('Sm8750Torch',), lambda _inputs: extra_version('torch')),
+    DriverGroup('dp', ('Sm8750Dp',), lambda _inputs: extra_version('dp')),
+    DriverGroup('camera', ('Sm8750Camera',), lambda _inputs: extra_version('camera'),
+                extra_artifacts=('Sm8750Camera.json.license',)),
+)
+DRIVER_GROUP_BY_NAME = {g.name: g for g in DRIVER_GROUPS}
+DRIVER_MODULES = {g.name: list(g.modules) for g in DRIVER_GROUPS if not g.always_enabled}
 
 
 def driver_versions(inputs=None):
     modules = set(runpy.run_path(str(REPO / 'tools/build-support/collection.py'))['MODULES'])
-    keys = {
-        'gpu': gpu_version,
-        'usb': usb_version,
-        'backlight': backlight_version,
-        'touch': lambda: touch_version(inputs),
-        'ir': ir_version,
-        'input': input_version,
-        'thermal': thermal_version,
-        'policy': policy_version,
-        'video': video_version,
-        'sensors': sensors_version,
-        'bluetooth': bluetooth_version,
-        'wifi': lambda: wifi_tools()['kext_version'](),
-        'audio': lambda: audio_tools()['version'](inputs),
-        'power': power_version,
-        'keyboard': lambda: keyboard_version(inputs),
-        'torch': lambda: extra_version('torch'),
-        'dp': lambda: extra_version('dp'),
-        'camera': lambda: extra_version('camera'),
+    return {
+        spec.name: spec.version_fn(inputs)
+        for spec in DRIVER_GROUPS
+        if spec.always_enabled or not modules.isdisjoint(spec.modules)
     }
-    versions = {'storage': storage_version()}
-    for group, names in DRIVER_MODULES.items():
-        if not modules.isdisjoint(names):
-            versions[group] = keys[group]()
-    return versions
 
 
 def _driver_artifacts(output, group, persistent=False):
+    spec = DRIVER_GROUP_BY_NAME[group]
     objects = output / 'native-kexts'
-    if group == 'storage':
-        common = ['ARMPlatformStandIn', 'NativeRamBlock', 'SoftwareAES', 'PianoBootMailbox']
+    if spec.persistent_split:
+        common = [n for n in spec.modules if n != spec.split_module]
         items = [(f'native-kexts/{n}', objects / n) for n in common]
         items += [(f'native-kexts/{n}.json', objects / f'{n}.json') for n in common]
-        if persistent:
-            pers = output / 'persistent-kexts'
-            items += [('persistent-kexts/NativeUfs', pers / 'NativeUfs'),
-                      ('persistent-kexts/NativeUfs.json', pers / 'NativeUfs.json')]
-        else:
-            items += [('native-kexts/NativeUfs', objects / 'NativeUfs'),
-                      ('native-kexts/NativeUfs.json', objects / 'NativeUfs.json')]
+        target_dir, prefix = (output / 'persistent-kexts', 'persistent-kexts') if persistent else (objects, 'native-kexts')
+        items += [(f'{prefix}/{spec.split_module}', target_dir / spec.split_module),
+                  (f'{prefix}/{spec.split_module}.json', target_dir / f'{spec.split_module}.json')]
         return items
-    modules = DRIVER_MODULES[group]
     items = []
-    for n in modules:
+    for n in spec.modules:
         items.append((n, objects / n))
         items.append((f'{n}.json', objects / f'{n}.json'))
-    if group == 'usb':
-        items.append(('Sm8750UsbHostStackA2.json', objects / 'Sm8750UsbHostStackA2.json'))
-    if group == 'camera':
-        items.append(('Sm8750Camera.json.license', objects / 'Sm8750Camera.json.license'))
+    for extra in spec.extra_artifacts:
+        items.append((extra, objects / extra))
     return items
 
 
@@ -605,15 +630,17 @@ def _artifacts_present(items):
 
 
 def _driver_stamp(output, group, persistent=False):
-    if group == 'storage' and persistent:
-        return output / 'persistent-kexts/storage-inputs.sha256'
-    return output / 'native-kexts' / f'{group}-inputs.sha256'
+    spec = DRIVER_GROUP_BY_NAME[group]
+    if spec.persistent_split and persistent:
+        return output / f'persistent-kexts/{spec.name}-inputs.sha256'
+    return output / 'native-kexts' / f'{spec.name}-inputs.sha256'
 
 
 def _driver_cache_category(group, persistent=False):
-    if group == 'storage':
-        return 'drivers/storage-rw' if persistent else 'drivers/storage-ro'
-    return 'drivers/' + group
+    spec = DRIVER_GROUP_BY_NAME[group]
+    if spec.persistent_split:
+        return f'drivers/{spec.name}-rw' if persistent else f'drivers/{spec.name}-ro'
+    return f'drivers/{spec.name}'
 
 
 def ensure_driver_groups(output, inputs, versions, persistent=False):
@@ -640,31 +667,17 @@ def ensure_driver_groups(output, inputs, versions, persistent=False):
 
     drivers_py_groups = []
     for group in missing:
-        if group == 'storage':
-            drivers_py_groups.append('storage-rw' if persistent else 'storage-ro')
-        elif group in ('gpu', 'usb', 'backlight', 'touch', 'input', 'thermal', 'policy',
-                       'video', 'sensors', 'bluetooth', 'torch', 'dp', 'camera', 'ir'):
-            drivers_py_groups.append(group)
+        spec = DRIVER_GROUP_BY_NAME[group]
+        if spec.builder == 'drivers.py':
+            drivers_py_groups.append(
+                (f'{spec.name}-rw' if persistent else f'{spec.name}-ro') if spec.persistent_split else spec.name
+            )
     if drivers_py_groups:
         in_container(output, inputs, image, 'drivers.py', '--groups', ','.join(drivers_py_groups))
-    if 'wifi' in missing:
-        in_container(output, inputs, image, 'wifi-kexts.py')
-    if 'keyboard' in missing:
-        kbd_compile = '/project/' + board_driver('keyboard').relative_to(REPO).as_posix() + '/compile.py'
-        keyboard_env = ('PIANO_KEYBOARD_FW=/build/driver-inputs/piano-firmware/MCU_Upgrade.bin'
-                        if (inputs / 'piano-firmware/MCU_Upgrade.bin').is_file() else 'PIANO_KEYBOARD_NO_FIRMWARE=1')
-        in_container(output, inputs, image, kbd_compile, extra_env=(keyboard_env,))
-    if 'audio' in missing:
-        audio_env = ()
-        if (inputs / 'piano-firmware/fs19xx.fsm').is_file():
-            audio_env = ('FS19XX_PRESET_PATH=/build/driver-inputs/piano-firmware/fs19xx.fsm',)
-        in_container(output, inputs, image, '/project/drivers/soc/audio/compile.py', extra_env=audio_env)
-        in_container(output, inputs, image, '/project/drivers/soc/audio-output/compile.py')
-    if 'power' in missing:
-        in_container(output, inputs, image, '/project/drivers/soc/power/compile.py')
-        in_container(output, inputs, image, '/project/drivers/soc/power/pump/compile.py')
-        pen_compile = '/project/' + board_driver('pen-charger').relative_to(REPO).as_posix() + '/compile.py'
-        in_container(output, inputs, image, pen_compile)
+    for group in missing:
+        spec = DRIVER_GROUP_BY_NAME[group]
+        if spec.custom_build is not None:
+            spec.custom_build(output, inputs, image)
 
     for group in missing:
         ver = versions[group]
@@ -1894,7 +1907,7 @@ def _dispatch(args, output, inputs, mode, data_size):
         update_kernel(output, inputs)
         return
     if args.target in ('torch', 'dp', 'camera'):
-        ensure_driver_groups(output, inputs, {args.target: extra_version(args.target)})
+        ensure_driver_groups(output, inputs, {args.target: DRIVER_GROUP_BY_NAME[args.target].version_fn(inputs)})
         return
     if args.target in ('utilities', 'desktop'):
         output.mkdir(parents=True, exist_ok=True)

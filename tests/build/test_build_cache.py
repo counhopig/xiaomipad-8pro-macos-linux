@@ -1730,5 +1730,108 @@ class KernelEntryCacheTest(unittest.TestCase):
             self.globals.update(orig)
 
 
+class DriverGroupRegistryTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.build_ns = runpy.run_path(str(REPO / 'tools/build'))
+        self.globals = self.build_ns['ensure_driver_groups'].__globals__
+
+    def test_driver_groups_table_drives_versions_artifacts_stamps_and_dispatch(self):
+        self.assertIn('DriverGroup', self.globals)
+        self.assertIn('DRIVER_GROUPS', self.globals)
+        DriverGroup = self.globals['DriverGroup']
+        groups = self.globals['DRIVER_GROUPS']
+        names = [g.name for g in groups]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertTrue(all(g.modules for g in groups))
+        self.assertEqual(
+            self.globals['DRIVER_MODULES'],
+            {g.name: list(g.modules) for g in groups if not g.always_enabled},
+        )
+        # Register a synthetic custom group and verify the whole pipeline honors it with zero dispatch edits.
+        out = self.root / 'out'
+        inputs = self.root / 'inputs'
+        out.mkdir()
+        inputs.mkdir()
+        built = []
+        stored = []
+        synth = DriverGroup(
+            name='synth',
+            modules=('SynthMod',),
+            version_fn=lambda _inp: 'a' * 64,
+            builder='custom',
+            extra_artifacts=('SynthExtra.json',),
+            always_enabled=True,
+            custom_build=lambda o, i, img: (
+                built.append((o, i, img)),
+                (o / 'native-kexts/SynthMod').mkdir(parents=True, exist_ok=True),
+                (o / 'native-kexts/SynthMod/SynthMod.o').write_bytes(b'obj'),
+                (o / 'native-kexts/SynthMod.json').write_text('{}'),
+                (o / 'native-kexts/SynthExtra.json').write_text('{}'),
+            ),
+        )
+        orig_groups = self.globals['DRIVER_GROUPS']
+        orig_by_name = self.globals['DRIVER_GROUP_BY_NAME']
+        orig_env = self.globals['ensure_driver_compile_env']
+        orig_stage = self.globals['stage_piano_firmware']
+        orig_pc = self.globals['product_cache_tools']
+        fake_pc = {
+            'resolve': lambda _inp: self.root / 'cache',
+            'restore_tree': lambda *a, **kw: None,
+            'store_tree': lambda _root, cat, key, items, **kw: stored.append((cat, key, [r for r, _ in items])),
+        }
+        try:
+            self.globals['DRIVER_GROUPS'] = (*orig_groups, synth)
+            self.globals['DRIVER_GROUP_BY_NAME'] = {**orig_by_name, 'synth': synth}
+            self.globals['ensure_driver_compile_env'] = lambda *a, **kw: None
+            self.globals['stage_piano_firmware'] = lambda *a, **kw: None
+            self.globals['product_cache_tools'] = lambda: fake_pc
+
+            versions = self.globals['driver_versions'](inputs)
+            self.assertEqual(versions['synth'], 'a' * 64)
+            self.assertEqual(self.globals['_driver_cache_category']('synth', False), 'drivers/synth')
+            self.assertEqual(self.globals['_driver_stamp'](out, 'synth', False),
+                             out / 'native-kexts/synth-inputs.sha256')
+            self.assertEqual([r for r, _ in self.globals['_driver_artifacts'](out, 'synth', False)],
+                             ['SynthMod', 'SynthMod.json', 'SynthExtra.json'])
+
+            # Missing artifacts -> builds, writes stamp, stores cache.
+            self.globals['ensure_driver_groups'](out, inputs, {'synth': 'a' * 64})
+            self.assertEqual(len(built), 1)
+            self.assertEqual((out / 'native-kexts/synth-inputs.sha256').read_text(), 'a' * 64)
+            self.assertEqual(stored, [('drivers/synth', 'a' * 64, ['SynthMod', 'SynthMod.json', 'SynthExtra.json'])])
+
+            # Current stamp + artifacts present -> reuses without rebuilding.
+            self.globals['ensure_driver_groups'](out, inputs, {'synth': 'a' * 64})
+            self.assertEqual(len(built), 1)
+
+            # Missing object file even with matching stamp -> triggers rebuild.
+            (out / 'native-kexts/SynthMod/SynthMod.o').unlink()
+            self.globals['ensure_driver_groups'](out, inputs, {'synth': 'a' * 64})
+            self.assertEqual(len(built), 2)
+
+            # Failed build -> does not overwrite stamp or publish cache entry.
+            def fail_build(*_a):
+                raise RuntimeError('compile failed')
+            failing = DriverGroup(
+                name='synth', modules=('SynthMod',), version_fn=lambda _inp: 'b' * 64,
+                builder='custom', extra_artifacts=('SynthExtra.json',),
+                always_enabled=True, custom_build=fail_build,
+            )
+            self.globals['DRIVER_GROUP_BY_NAME'] = {**orig_by_name, 'synth': failing}
+            with self.assertRaisesRegex(RuntimeError, 'compile failed'):
+                self.globals['ensure_driver_groups'](out, inputs, {'synth': 'b' * 64})
+            self.assertEqual((out / 'native-kexts/synth-inputs.sha256').read_text(), 'a' * 64)
+            self.assertEqual(len(stored), 2)
+        finally:
+            self.globals['DRIVER_GROUPS'] = orig_groups
+            self.globals['DRIVER_GROUP_BY_NAME'] = orig_by_name
+            self.globals['ensure_driver_compile_env'] = orig_env
+            self.globals['stage_piano_firmware'] = orig_stage
+            self.globals['product_cache_tools'] = orig_pc
+
+
 if __name__ == '__main__':
     unittest.main()
