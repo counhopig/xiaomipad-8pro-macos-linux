@@ -57,6 +57,8 @@ struct Runtime {
     McaTicket ticket;
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
     bool joined, running, supervised, pumpBusy;
+    bool sleepHandover, sleepAllowCharge, wakeReset;
+    uint32_t sleepIclMa, sleepFccMa;
     uint64_t resumeAt;
 #endif
 };
@@ -70,6 +72,9 @@ static McaReadings lastMcaReadings;
 static bool hasLastMcaReadings;
 static uint32_t lastMcaReadingsGeneration;
 static uint64_t lastMcaReadingsAt;
+static McaProtection lastHealth;
+static bool hasLastHealth;
+static uint64_t lastHealthAt;
 static void clearLastMcaReadings() {
     hasLastMcaReadings = false;
     lastMcaReadingsGeneration = 0;
@@ -1129,6 +1134,7 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
 static bool pollDirectGauges(uint64_t now) {
     IOLockLock(runtime.lock);
     const bool forced = refreshNow;
+    const bool sleepWant = runtime.sleepHandover;
     refreshNow = false;
     IOLockUnlock(runtime.lock);
     if (forced && !busInput.inReview() && session.contract.stage == Sm8750ContractIdle) session.contractRefresh = 0;
@@ -1147,7 +1153,8 @@ static bool pollDirectGauges(uint64_t now) {
     static uint32_t gaugeAlarms; // Only this worker samples the two packs.
     McaProtection health{};
     auto &packs = health.pack;
-    const bool needHealth = due || (active() && cpBootOn);
+    const bool needHealth = due || (active() && cpBootOn) ||
+        (active() && sleepWant && (!hasLastHealth || now - lastHealthAt > 5000u));
     packs[0] = readPackBus(pinsA, true, needHealth ? &health : nullptr);
     packs[1] = readPackBus(pinsB, false, needHealth ? &health : nullptr);
     if (needHealth) health.finishAlerts(gaugeAlarms);
@@ -1185,6 +1192,17 @@ static bool pollDirectGauges(uint64_t now) {
         for (int g : gaugeFields)
             session.readAt[g] = now;
         valid = publish(runtime.service, b, c, view, now);
+    }
+    if (needHealth) {
+        if (!health.thermistor[0] || !health.thermistor[1]) {
+            constexpr const char *names[2] = {PIANO_MCA_CONNECTORS};
+            for (unsigned i = 0; i < 2; ++i) {
+                int32_t mc = 0; uint64_t at = 0;
+                const int rc = sm8750_thermal_connector(names[i], &mc, &at);
+                health.connector(i, rc, mc, at, uptimeMs());
+            }
+        }
+        lastHealth = health; hasLastHealth = true; lastHealthAt = uptimeMs();
     }
     if (active() && cpBootOn) {
         if (!due) {
@@ -1265,10 +1283,12 @@ static bool pollDirectGauges(uint64_t now) {
         // Preserve an OTG indication before considering any 5 V handback.
         inspectGuardLocked(pendingGuard, runtime.count);
         runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
-        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady();
+        const bool pendingSleep = runtime.sleepHandover && !control.sleepHandedOver() && !control.sleepFaulted();
+        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
+                             control.isSleepHandover() || pendingSleep;
         if (!runtime.supervised) IOLockWakeup(runtime.lock, &runtime.supervised, false);
         IOLockUnlock(runtime.lock);
-        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady());
+        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() || pendingSleep);
         publishPumpDiag();
     }
     if (!valid) {
@@ -1653,13 +1673,14 @@ static void worker(void *, wait_result_t) {
             IOLockLock(runtime.lock);
         }
         if (!runtime.count && !runtime.wake) {
+            const bool sleepWantLoop = runtime.sleepHandover;
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
 #if PIANO_POWER_USE_BQ27Z561
             // Local supervision bound: reuse the worker's 250 ms cadence
             // to check health and both thermistors four times per second.
             // This does not run the pump or extend a 1 s write permit.
-            if ((control.dirty() || mcaPump.active()) && delay > pumpPeriodMs) delay = unsigned(pumpPeriodMs);
+            if ((control.dirty() || mcaPump.active() || sleepWantLoop) && delay > pumpPeriodMs) delay = unsigned(pumpPeriodMs);
             if (ready && reviewing() && session.contractRefresh > now && session.contractRefresh - now < delay)
                 delay = unsigned(session.contractRefresh - now);
             if ((mcaPump.mippsBusy() || !mcaPump.boardConfigured()) && delay > 10) delay = 10;
@@ -1792,6 +1813,9 @@ public:
             if (state == sm8750power::kOn) {
                 auto &r = pianopower::runtime;
                 IOLockLock(r.lock);
+                r.sleepHandover = false;
+                r.wakeReset = true;
+                r.sleepIclMa = r.sleepFccMa = 0;
                 ++r.events;
                 ++r.controls;
                 if (!r.running) r.resumeAt = pianopower::uptimeMs();

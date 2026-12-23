@@ -55,6 +55,14 @@ static bool isAllowedWrite(uint32_t prop, uint32_t val, bool pumpBusy) {
     return false;
 }
 
+static bool sleepWriteAllowedLocked(uint32_t prop, uint32_t val) {
+    return runtime.sleepHandover && runtime.sleepIclMa &&
+        ((prop == kPropIcl && val == runtime.sleepIclMa) ||
+         (prop == kPropFcc && val == runtime.sleepFccMa) ||
+         (prop == kPropChgEnable && val == (runtime.sleepAllowCharge ? 1u : 0u)) ||
+         ((prop == kPropPdFixed || prop == kPropQcVolt) && val == 5000u));
+}
+
 // Runs immediately before GLINK submission and, if blocked, after each
 // unsuccessful attempt. Never consult the worker's mutable state here.
 static int checkWrite(const uint8_t *p, uint32_t n, int again) {
@@ -67,6 +75,7 @@ static int checkWrite(const uint8_t *p, uint32_t n, int again) {
     const bool raiseOk = !again && !floor && canIncrease(h) && coolConnectors();
     IOLockLock(runtime.lock);
     bool allow = false;
+    const bool sleepOk = sleepWriteAllowedLocked(prop, val);
     if (!isAllowedWrite(prop, val, runtime.pumpBusy)) {
         if (!again && id == runtime.ticket.id) {
             runtime.ticket.until = 0;
@@ -80,7 +89,7 @@ static int checkWrite(const uint8_t *p, uint32_t n, int again) {
         else if (!floor && prop == kPropIcl) { runtime.unsentRaise = id; signal(); }
     } else if (runtime.up && !runtime.count && runtime.permitEpoch == runtime.epoch &&
              liveDomain(h,runtime.permitPd) && (floor || (raiseOk && runtime.joined &&
-             runtime.running && !__atomic_load_n(&pdStop,__ATOMIC_RELAXED) &&
+             (runtime.running || sleepOk) && !__atomic_load_n(&pdStop,__ATOMIC_RELAXED) &&
              !__atomic_load_n(&inputSuspend,__ATOMIC_RELAXED))))
         allow = runtime.ticket.allow(id,prop,val,runtime.events,uptimeMs());
     if (!again && !allow && id == runtime.ticket.id) {
@@ -112,17 +121,20 @@ static int sendControl(const uint8_t *p, unsigned n) {
     IOLockLock(runtime.lock);
     bool valid = runtime.up && runtime.epoch == session.epoch;
     if (write) {
-        if (!raise && prop != kPropIcl) {
-            // Pump handback also requires continuity with the original source.
+        const bool sleepWrite = sleepWriteAllowedLocked(prop, val);
+        if ((!raise && prop != kPropIcl) || sleepWrite) {
+            // Pump handback and autonomous sleep handover also require continuity with the original source.
             floorEvent = runtime.events;
             floorUntil = uptimeMs() + 1000;
         }
-        uint32_t event = control.isPumpOp() ? runtime.events : (raise ? reviewedEvent : floorEvent);
+        uint32_t event = control.isPumpOp() ? runtime.events : (raise && !sleepWrite ? reviewedEvent : floorEvent);
         const bool guard = control.isPumpOp() && McaPump::guarded(prop,val);
         uint64_t until = guard ? pumpDeadline(uptimeMs(),prop,val) :
-                         control.isPumpOp() ? (uptimeMs() + 1000) : (raise ? raiseUntil : floorUntil);
+                         control.isPumpOp() ? (uptimeMs() + 1000) : (raise && !sleepWrite ? raiseUntil : floorUntil);
         valid = valid && !runtime.count && runtime.events == event && uptimeMs() < until;
-        if (raise) valid = valid && awake && runtime.joined && runtime.running;
+        if (raise && !sleepWrite) valid = valid && awake && runtime.joined && runtime.running;
+        else if (sleepWrite) valid = valid && runtime.joined &&
+            !__atomic_load_n(&pdStop,__ATOMIC_RELAXED) && !__atomic_load_n(&inputSuspend,__ATOMIC_RELAXED);
         if (valid) {
             runtime.supervised = true;
             runtime.permitEpoch = session.epoch;
@@ -188,7 +200,9 @@ static bool serviceControl(uint64_t now, bool ready) {
                 directGaugeRefresh = 0;
             }
             if (wasOwning && !mcaPump.ownsVolt()) {
-                control.syncAfterPump(100, 500);
+                const bool sleepHand = mcaPump.sleepHandover();
+                control.syncAfterPump(sleepHand ? mcaPump.setIclMa() : 100u,
+                                      sleepHand ? mcaPump.setFccMa() : 500u);
                 policy.invalidate();
                 controlChanged = true;
             }
@@ -217,6 +231,9 @@ static bool serviceControl(uint64_t now, bool ready) {
     seenControls = runtime.controls;
     const bool running = runtime.joined && runtime.running && !changed &&
         !__atomic_load_n(&pdStop,__ATOMIC_RELAXED) && !__atomic_load_n(&inputSuspend,__ATOMIC_RELAXED);
+    const bool sleepMode = runtime.sleepHandover && !runtime.running;
+    const bool wakeReset = runtime.wakeReset;
+    runtime.wakeReset = false;
     const bool online = ready && runtime.up && runtime.epoch == session.epoch && liveDomain(h,session.pd);
     const bool grant = runtime.events == reviewedEvent && !runtime.count && runtime.dropped == reviewedDrops;
     const bool ticket = control.writing() && control.waiting() && runtime.ticket.id == control.request();
@@ -242,15 +259,48 @@ static bool serviceControl(uint64_t now, bool ready) {
                         policy.reviewCurrent(c, reviewedGeneration, reviewedAt, now);
     // A fresh grant cannot authorize a previous decision's deferred write. If a send
     // was already possible, keep its accounting but bar retry after an 'again' callback.
-    const bool invalidVote = !control.isPumpOp() && control.writing() &&
+    const bool invalidVote = !sleepMode && !control.isPumpOp() && control.writing() &&
         !isFloorWrite(control.targetProp(), control.target()) && (!permit || !decision.buckOffered);
     if (invalidVote && possible) runtime.ticket.until = 0;
+    const bool sleepKeep = sleepMode && !control.sleepHandedOver() && !control.sleepFaulted();
     const bool unsafe = decision.mustWithdraw(inTransition(now), stale) || (invalidVote && !possible);
-    // Withdraw cleanly on non-fault interruptions (sleep, thermal pause, PD contract
-    // transition); only hard faults, revocation, health, connector heat, or offline latch inhibit.
-    if (!pumpBusy && (control.dirty() || control.busy()) &&
+    char sleepMsg[128] = {};
+    // Withdraw cleanly on non-fault interruptions (thermal pause, PD contract transition,
+    // shutdown). System sleep runs an autonomous 5 V Buck handover instead of 100 mA.
+    if (sleepMode && !pumpBusy && mcaPump.sleepReady() &&
+        !control.isSleepHandover() && !control.sleepHandedOver() && !control.sleepFaulted()) {
+        uint64_t sourceAt = 0;
+        auto raw = busInput.source.unmapped(session.contract, now, &sourceAt);
+        const bool pStop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
+        const bool bypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED);
+        const bool healthFresh = hasLastHealth && now >= lastHealthAt && now - lastHealthAt <= 15000u;
+        const bool readingFresh = hasLastMcaReadings && now >= lastMcaReadingsAt && now - lastMcaReadingsAt <= 15000u;
+        const unsigned fixed5 = extractFixed5vMa(session.contract, raw);
+        const McaSleepTarget target = computeSleepHandover(
+            session.contract, readingFresh ? &lastMcaReadings : nullptr,
+            healthFresh ? &lastHealth : nullptr, fixed5,
+            online && healthy, cpBootOn && mcaPump.hwFaultLatched(), control.blocked(),
+            pStop, policy.isLimitHeld(), policy.isThermalHold(), bypass, policy.isManualBypassLow(),
+            control.isBypassFailed());
+        runtime.sleepAllowCharge = target.allowCharge;
+        runtime.sleepIclMa = target.faultWithdraw ? 0u : target.iclMa;
+        runtime.sleepFccMa = target.faultWithdraw ? 0u : (target.allowCharge ? target.fccMa : 500u);
+        const bool forceSync = cpBootOn && mcaPump.sleepHandover();
+        control.beginSleepHandover(target, now, forceSync);
+        mcaPump.setSleepHandover(false);
+        snprintf(sleepMsg, sizeof(sleepMsg), "sleep-handover reason=%s icl=%u fcc=%u chg=%u",
+                 target.reason, target.iclMa, target.allowCharge ? target.fccMa : 500u,
+                 target.allowCharge ? 1u : 0u);
+        controlChanged = true;
+    } else if (sleepMode && (pumpBusy || !mcaPump.sleepReady()) && cpBootOn) {
+        mcaPump.setSleepHandover(true);
+        directGaugeRefresh = 0;
+    } else if (!sleepMode && !pumpBusy && (control.dirty() || control.busy()) &&
         ((!control.recovering() && unsafe) || revoked || (!online && control.waiting()))) {
         control.withdraw(now,possible,decision.fault || revoked || !healthy || !cool || !online);
+        controlChanged = true;
+    } else if (sleepMode && !pumpBusy && (revoked || (!online && control.waiting())) && control.isSleepHandover()) {
+        control.withdraw(now,possible,!online || revoked);
         controlChanged = true;
     } else if (control.isPumpOp() && !possible && (revoked || invalidPump || !online)) {
         control.cancelPump(now);
@@ -266,6 +316,13 @@ static bool serviceControl(uint64_t now, bool ready) {
         session.contractRefresh = 0;
         controlChanged = true;
     }
+    if (wakeReset) {
+        mcaPump.setSleepHandover(false);
+        control.noteWake(!cpBootOn);
+        session.contractRefresh = directGaugeRefresh = 0;
+        policy.invalidate();
+        controlChanged = true;
+    }
     if (changed) {
         inspectGuardLocked(busInput.guardRead(),runtime.count);
         busInput.source.changed(session.contract);
@@ -273,6 +330,18 @@ static bool serviceControl(uint64_t now, bool ready) {
     }
     IOLockUnlock(runtime.lock);
 
+    if (sleepMsg[0]) {
+        if (runtime.service) runtime.service->setProperty("McaSleepHandover", sleepMsg);
+        IOLog("PianoPower: %s\n", sleepMsg);
+    }
+
+    if (wakeReset) {
+        mcaPump.setSleepHandover(false);
+        control.noteWake(!cpBootOn);
+        session.contractRefresh = directGaugeRefresh = 0;
+        policy.invalidate();
+        controlChanged = true;
+    }
     if (changed) {
         session.contractRefresh = directGaugeRefresh = 0;
         clearLastMcaReadings();
@@ -343,25 +412,46 @@ static bool serviceControl(uint64_t now, bool ready) {
     }
     if (controlChanged) {
         controlChanged = false;
+        bool sleepOkLog = false;
+        McaSleepTarget sp{};
         IOLockLock(runtime.lock);
         runtime.pumpBusy = mcaPump.switching() || mcaPump.ownsVolt();
-        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady();
+        const bool pendingSleep = runtime.sleepHandover && !control.sleepHandedOver() && !control.sleepFaulted();
+        runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
+                             control.isSleepHandover() || pendingSleep;
+        if (control.sleepHandedOver() && runtime.sleepHandover) {
+            runtime.sleepHandover = false;
+            runtime.sleepIclMa = runtime.sleepFccMa = 0;
+            runtime.supervised = control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady();
+            sp = control.sleepPlan();
+            sleepOkLog = true;
+        }
         if (!runtime.supervised) IOLockWakeup(runtime.lock,&runtime.supervised,false);
         IOLockUnlock(runtime.lock);
-        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady());
+        if (sleepOkLog)
+            IOLog("PianoPower: sleep-handover-ok reason=%s icl=%u fcc=%u chg=%u\n",
+                  sp.reason, sp.iclMa, sp.allowCharge ? sp.fccMa : 500u, sp.allowCharge ? 1u : 0u);
+        keepAwake(control.dirty() || control.pumpUnresolved() || !mcaPump.sleepReady() ||
+                  (sleepKeep && !control.sleepHandedOver() && !control.sleepFaulted()));
         reportPolicy(decision);
     }
     return control.waiting() || (control.pumpUnresolved() && !control.isPumpOp());
 }
 
 // The worker alone does the I/O. A missed deadline does not release its
-// obligation. Reserve 100 ms locally for scheduling and PM cancellation
-// within the 1 s synchronous budget. Shutdown uses 2 s like PianoPower.
+// obligation. Sleep handover allows up to 3000 ms with SC8541 active (500 ms stop
+// guard + 5 V return + autonomous 5 V Buck writes) or 2500 ms for Buck-only.
+// Shutdown uses 2 s like PianoPower.
 static bool quiesceMca(bool stop) {
     if (!active()) return true;
-    uint64_t deadline;
-    clock_interval_to_deadline(stop ? 2000 : 1000-100,kMillisecondScale,&deadline);
     IOLockLock(runtime.lock);
+    const bool cpLive = cpBootOn && (runtime.pumpBusy || !mcaPump.sleepReady());
+    const unsigned budgetMs = stop ? 2000u : (cpLive ? 3000u : 2500u);
+    uint64_t deadline;
+    clock_interval_to_deadline(budgetMs, kMillisecondScale, &deadline);
+    runtime.sleepHandover = !stop;
+    runtime.sleepIclMa = runtime.sleepFccMa = 0;
+    if (!stop) runtime.supervised = true;
     runtime.running = false;
     ++runtime.controls;
     ++runtime.events;
@@ -369,6 +459,10 @@ static bool quiesceMca(bool stop) {
     while (runtime.supervised)
         if (IOLockSleepDeadline(runtime.lock,&runtime.supervised,deadline,THREAD_UNINT) == THREAD_TIMED_OUT) break;
     const bool done = !runtime.supervised;
+    if (!done) {
+        runtime.sleepHandover = false;
+        runtime.sleepIclMa = runtime.sleepFccMa = 0;
+    }
     IOLockUnlock(runtime.lock);
     if (!done) runtime.service->setProperty("McaHandoverUnconfirmed",kOSBooleanTrue);
     return done;

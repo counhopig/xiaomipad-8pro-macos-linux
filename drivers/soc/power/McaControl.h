@@ -342,8 +342,78 @@ struct McaTicket {
     void again(uint32_t seq) { if (seq == id) possible = false; }
 };
 
+// Autonomous 5 V Buck sleep handover aligned with ChargePolicy.c handover() (Ubuntu v1.1.0).
+// Faults, detach, wet port, OTG, stop, and emergency heat still fall back to withdraw() (100 mA).
+struct McaSleepTarget {
+    bool allowCharge = false, faultWithdraw = false;
+    unsigned iclMa = 100, fccMa = 500;
+    const char *reason = "sleep-withdraw";
+};
+
+inline unsigned extractFixed5vMa(const Sm8750ChargeContract &c, const uint32_t (*unmapped)[3]) {
+    if (c.valid && c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE) {
+        for (unsigned i = 0; i < c.pdos; ++i) {
+            const uint32_t p = c.source_pdo[i];
+            if (p && !(p >> 30) && ((p >> 10) & 1023u) * 50u == 5000u) return (p & 1023u) * 10u;
+        }
+        return 0;
+    }
+    if (c.unmapped && unmapped)
+        for (unsigned i = 0; i < 7u; ++i)
+            if (unmapped[i][0] == 5000u && unmapped[i][1] == 5000u && unmapped[i][2]) return unmapped[i][2];
+    return 0;
+}
+
+inline McaSleepTarget computeSleepHandover(const Sm8750ChargeContract &c, const McaReadings *m,
+                                           const McaProtection *h, unsigned fixed5Ma,
+                                           bool healthy, bool hwFaultLatched, bool inhibited,
+                                           bool stop, bool limitHeld, bool thermalHold,
+                                           bool manualBypass, bool manualBypassLow, bool bypassFailed) {
+    auto failClosed = [](const char *why) -> McaSleepTarget { return {false, true, 100u, 500u, why}; };
+    if (!c.linked || !c.connected || !c.sink || c.quarantined || c.connector_event) return failClosed("sleep-detached");
+    if (stop) return failClosed("sleep-stop");
+    if (!healthy || hwFaultLatched || inhibited) return failClosed("sleep-fault");
+    if (!m || !h) return failClosed("sleep-missing-sample");
+    if (m->wet) return failClosed("sleep-liquid");
+    if (m->otg || m->suspend || m->enable > 1 || m->status > 8) return failClosed("sleep-charger");
+    if (!h->pumpOff) return failClosed("sleep-pump-on");
+    if (!h->alertsClear[0] || !h->alertsClear[1]) return failClosed("sleep-alarm");
+    if (!h->connectorCool[0] || !h->connectorCool[1]) return failClosed("sleep-connector-hot");
+    // JEITA & emergency temperature gates (matching McaPolicy.h thresholds).
+    bool tempEmergency = m->tbat <= 0 || m->tbat >= 52, tempOut = thermalHold || m->tbat < 15 || m->tbat >= 45;
+    bool tempWarm = m->tbat >= 42, anyFc = false;
+    for (unsigned i = 0; i < 2u; ++i) {
+        const auto &p = h->pack[i];
+        if (!p.ok || bq27z561::hasSentinel(p) || (p.status & bq27z561::kStatusInit)) return failClosed("sleep-pack");
+        if (p.status & ((1u << 14) | bq27z561::kStatusFd)) return failClosed("sleep-alarm");
+        if (p.status & bq27z561::kStatusFc) anyFc = true;
+        if (p.tempDeciC <= 0 || p.tempDeciC >= 520) tempEmergency = true;
+        if (p.tempDeciC < 150 || p.tempDeciC >= 450) tempOut = true;
+        if (p.tempDeciC >= 420) tempWarm = true;
+    }
+    if (tempEmergency) return failClosed("sleep-temp-emergency");
+    // Autonomous 5 V ceilings matching ChargePolicy.h PIANO_CHG_ICL_5V_STOCK_MAX and McaPolicy.h rows.
+    unsigned iclMa = 0;
+    const char *why = "sleep-buck-5v";
+    if (c.pd) { iclMa = fixed5Ma >= 500u ? (fixed5Ma < 3000u ? fixed5Ma : 3000u) : 1500u; why = "sleep-pd-5v"; }
+    else if (m->type == PIANO_CHG_T_DCP || m->type == PIANO_CHG_T_OCP) { iclMa = 2000u; why = "sleep-dcp-5v"; }
+    else if (m->type >= PIANO_CHG_T_HVDCP3 && m->type <= PIANO_CHG_T_HVDCP3P5) { iclMa = 1500u; why = "sleep-qc3-5v"; }
+    else if (m->type == PIANO_CHG_T_HVDCP) { iclMa = 1200u; why = "sleep-qc2-5v"; }
+    else if (m->type == PIANO_CHG_T_CDP || m->type == PIANO_CHG_T_TYPEC) { iclMa = 1500u; why = "sleep-cdp-5v"; }
+    else if (m->type == PIANO_CHG_T_SDP || m->type == PIANO_CHG_T_FLOAT) { iclMa = 500u; why = "sleep-sdp-5v"; }
+    else return failClosed("sleep-unknown-src");
+    // CHLS/full/manual bypass or JEITA out-of-range: 0x2003=0 at <= 1500 mA (McaPolicy.h bypass headroom).
+    if (tempOut || limitHeld || anyFc || (manualBypass && !manualBypassLow)) {
+        if (bypassFailed) return failClosed(tempOut ? "sleep-temp-hold" : "sleep-limit-hold");
+        return {false, false, iclMa < 1500u ? iclMa : 1500u, 500u,
+                tempOut ? "sleep-thermal-bypass" : limitHeld ? "sleep-limit-bypass" : anyFc ? "sleep-full-bypass" : "sleep-manual-bypass"};
+    }
+    // 42..44.9 C warm taper cap (McaPolicy.h).
+    return {true, false, iclMa, (tempWarm && iclMa > 1500u) ? 1500u : iclMa, why};
+}
+
 class McaControl {
-    enum Phase { Idle, Raise, Verify, RaiseFcc, SetBypass, AskHv, HvSettle, RenewPps, PumpOp, Inspect, Lower, Confirm, RestoreChg, LowerFcc, LowerHv };
+    enum Phase { Idle, Raise, Verify, RaiseFcc, SetBypass, AskHv, HvSettle, RenewPps, PumpOp, Inspect, Lower, Confirm, RestoreChg, LowerFcc, LowerHv, SleepFcc, SleepIcl, SleepChg };
     Phase phase = Idle;
     HvKind hvKind = HvKind::None;
     McaPumpStamp qcAsk{};
@@ -363,6 +433,30 @@ class McaControl {
     uint64_t ppsRenewAt = 0, ppsExpiresAt = 0;
     bool owned = false, fccOwned = false, hvOwned = false, bypassOwned = false, bypassGoal = false;
     bool hvFailed = false, hv12Failed = false, ppsFailed = false, fccFailed = false, bypassFailed = false, inhibit = false, detached = false;
+    bool sleepActive = false, sleepDone = false, sleepBypass = false, sleepFault = false;
+    bool sleepFccDone = false, sleepIclDone = false, sleepChgDone = false, sleepForceSync = false;
+    McaSleepTarget sleepTarget{};
+
+    void advanceSleep(uint64_t now) {
+        if (!sleepActive || sleepTarget.faultWithdraw) return;
+        if (hvOwned) { phase = LowerHv; dueAt = now; return; }
+        if (sleepTarget.allowCharge) {
+            if (bypassOwned) { phase = RestoreChg; dueAt = now; return; }
+            if (!sleepFccDone && (sleepForceSync || fccSet != sleepTarget.fccMa)) { phase = SleepFcc; dueAt = now; return; }
+            if (!sleepIclDone && (sleepForceSync || verified != sleepTarget.iclMa)) { phase = SleepIcl; dueAt = now; return; }
+            sleepBypass = false;
+        } else {
+            if (!sleepFccDone && (sleepForceSync || fccSet != 500u)) { phase = SleepFcc; dueAt = now; return; }
+            if (!sleepIclDone && (sleepForceSync || verified != sleepTarget.iclMa)) { phase = SleepIcl; dueAt = now; return; }
+            if (!sleepChgDone && !bypassOwned) { phase = SleepChg; dueAt = now; return; }
+            sleepBypass = true;
+        }
+        verified = goal = sleepTarget.iclMa;
+        fccSet = sleepTarget.allowCharge ? sleepTarget.fccMa : 500u;
+        owned = false; fccOwned = false; hvOwned = false; bypassOwned = false;
+        sleepActive = false; sleepDone = true; sleepForceSync = false;
+        phase = Idle; dueAt = 0;
+    }
 
     void finishRecovery() {
         id = 0;
@@ -437,10 +531,54 @@ class McaControl {
             phase = Idle;
             return;
         }
+        if (phase == SleepFcc || phase == SleepIcl || phase == SleepChg) {
+            id = 0;
+            sleepFault = true;
+            sleepActive = false;
+            sleepTarget.faultWithdraw = true;
+            withdraw(now, possible, false);
+            return;
+        }
         if (recovering()) retry(now);
         else withdraw(now, possible, true);
     }
 public:
+    bool isSleepHandover() const { return sleepActive; }
+    bool sleepHandedOver() const { return sleepDone; }
+    bool sleepFaulted() const { return sleepFault; }
+    const McaSleepTarget &sleepPlan() const { return sleepTarget; }
+    bool allowSleepWrite(uint32_t prop, uint32_t val) const {
+        if (!sleepActive || sleepTarget.faultWithdraw) return false;
+        if ((prop == kPropPdFixed || prop == kPropQcVolt) && val == 5000u) return true;
+        if (prop == kPropChgEnable) return val == (sleepTarget.allowCharge ? 1u : 0u);
+        if (prop == kPropFcc) return val == (sleepTarget.allowCharge ? sleepTarget.fccMa : 500u);
+        if (prop == kPropIcl) return val == sleepTarget.iclMa;
+        return false;
+    }
+    void beginSleepHandover(const McaSleepTarget &t, uint64_t now, bool forceSync = false) {
+        sleepTarget = t; sleepActive = true;
+        sleepDone = sleepBypass = sleepFault = sleepFccDone = sleepIclDone = sleepChgDone = false;
+        sleepForceSync = forceSync;
+        if (t.faultWithdraw) {
+            sleepActive = false;
+            if (dirty() || busy()) withdraw(now, waiting(), false);
+            else sleepDone = true;
+            return;
+        }
+        if (!waiting()) advanceSleep(now);
+    }
+    void noteWake(bool lowerForHv = false) {
+        const bool wasDone = sleepDone, wasBypass = sleepBypass;
+        sleepActive = sleepDone = sleepFault = sleepBypass = false;
+        sleepFccDone = sleepIclDone = sleepChgDone = sleepForceSync = false;
+        if (wasDone) {
+            if (wasBypass) bypassOwned = true;
+            else { owned = verified > 100u; fccOwned = fccSet > 500u; }
+            if (lowerForHv && !bypassOwned && verified > 1500u && phase == Idle) {
+                owned = true; phase = Lower; dueAt = 0;
+            }
+        }
+    }
     bool dirty() const { return owned || fccOwned || hvOwned || bypassOwned; }
     bool blocked() const { return inhibit; }
     bool unanswered() const { return late != 0; }
@@ -453,8 +591,8 @@ public:
     bool hvGrace(uint64_t now) const { return hvMv == hvGoalMv && hvConfirmedAt && now >= hvConfirmedAt && now - hvConfirmedAt < 6000u; }
     bool bypassGrace(uint64_t now) const { return bypassChangedAt && now >= bypassChangedAt && now - bypassChangedAt < 4000u; }
     bool ppsRenewDue(uint64_t now) const { return hvKind == HvKind::Pps && hvMv == 9000 && phase == Idle && ppsRenewAt && now >= ppsRenewAt; }
-    bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm || phase == RestoreChg || phase == LowerFcc || phase == LowerHv; }
-    bool writing() const { return phase == Raise || phase == RaiseFcc || phase == SetBypass || phase == AskHv || phase == RenewPps || (phase == PumpOp && pumpWriteOp) || phase == Lower || phase == RestoreChg || phase == LowerFcc || phase == LowerHv; }
+    bool recovering() const { return phase == Inspect || phase == Lower || phase == Confirm || phase == RestoreChg || phase == LowerFcc || phase == LowerHv || phase == SleepFcc || phase == SleepIcl || phase == SleepChg; }
+    bool writing() const { return phase == Raise || phase == RaiseFcc || phase == SetBypass || phase == AskHv || phase == RenewPps || (phase == PumpOp && pumpWriteOp) || phase == Lower || phase == RestoreChg || phase == LowerFcc || phase == LowerHv || phase == SleepFcc || phase == SleepIcl || phase == SleepChg; }
     bool due(uint64_t now) const { return busy() && phase != HvSettle && !waiting() && now >= dueAt; }
     unsigned expected() const { return verified; }
     unsigned hvVoltage() const { return hvMv; }
@@ -476,8 +614,8 @@ public:
     }
     uint32_t targetProp() const {
         if (phase == PumpOp) return pumpProp;
-        if (phase == SetBypass || phase == RestoreChg) return kPropChgEnable;
-        if (phase == RaiseFcc || phase == LowerFcc) return kPropFcc;
+        if (phase == SetBypass || phase == RestoreChg || phase == SleepChg) return kPropChgEnable;
+        if (phase == RaiseFcc || phase == LowerFcc || phase == SleepFcc) return kPropFcc;
         if (phase == RenewPps) return kPropPps;
         if (phase == AskHv) return hvKind == HvKind::Pps ? kPropPps : hvKind == HvKind::Qc ? kPropQcVolt : kPropPdFixed;
         if (phase == LowerHv) return hvKind == HvKind::Qc ? kPropQcVolt : kPropPdFixed;
@@ -490,6 +628,9 @@ public:
             case RaiseFcc: return fccGoal;
             case SetBypass: return bypassGoal ? 0u : 1u;
             case RestoreChg: return 1u;
+            case SleepChg: return 0u;
+            case SleepFcc: return sleepTarget.allowCharge ? sleepTarget.fccMa : 500u;
+            case SleepIcl: return sleepTarget.iclMa;
             case AskHv: return hvKind == HvKind::Pps ? ppsWord : hvGoalMv;
             case RenewPps: return ppsWord;
             case LowerFcc: return 500;
@@ -515,6 +656,9 @@ public:
             case RestoreChg: return "restoring-chg";
             case LowerFcc: return "restoring-fcc";
             case LowerHv: return "restoring-5v";
+            case SleepFcc: return "sleep-fcc";
+            case SleepIcl: return "sleep-icl";
+            case SleepChg: return "sleep-chg";
             default:
                 if (!dirty()) return inhibit ? "inhibited" : "idle";
                 if (bypassOwned) return "bypass";
@@ -803,26 +947,61 @@ public:
             phase = Idle;
             return true;
         }
-        if (phase == Raise) phase = Verify;
-        else if (phase == RaiseFcc) { fccSet = fccGoal; phase = Idle; }
-        else if (phase == SetBypass) { bypassOwned = bypassGoal; bypassChangedAt = now ? now : 1; phase = Idle; }
+        if (phase == Raise) {
+            if (sleepActive && !sleepTarget.faultWithdraw) { advanceSleep(now); return true; }
+            phase = Verify;
+        }
+        else if (phase == RaiseFcc) {
+            fccSet = fccGoal;
+            if (sleepActive && !sleepTarget.faultWithdraw) advanceSleep(now);
+            else phase = Idle;
+        }
+        else if (phase == SetBypass) {
+            bypassOwned = bypassGoal; bypassChangedAt = now ? now : 1;
+            if (sleepActive && !sleepTarget.faultWithdraw) advanceSleep(now);
+            else phase = Idle;
+        }
         else if (phase == AskHv) {
             hvAskedAt = now;
             if (hvKind == HvKind::Pps) { ppsRenewAt = now + 3500u; ppsExpiresAt = now + 8500u; }
-            phase = HvSettle;
+            if (sleepActive && !sleepTarget.faultWithdraw) advanceSleep(now);
+            else phase = HvSettle;
         } else if (phase == RenewPps) {
             ppsRenewAt = now + 3500u;
             ppsExpiresAt = now + 8500u;
-            phase = Idle;
+            if (sleepActive && !sleepTarget.faultWithdraw) advanceSleep(now);
+            else phase = Idle;
         }
         else if (phase == Lower) phase = Confirm;
-        else if (phase == RestoreChg) { bypassOwned = false; bypassChangedAt = now ? now : 1; finishRecovery(); }
+        else if (phase == RestoreChg) {
+            bypassOwned = false; bypassChangedAt = now ? now : 1;
+            if (sleepActive && !sleepTarget.faultWithdraw) advanceSleep(now);
+            else finishRecovery();
+        }
         else if (phase == LowerFcc) { fccOwned = false; fccSet = 0; finishRecovery(); }
         else if (phase == LowerHv) {
             hvOwned = false; hvMv = 5000; hvGoalMv = 9000; hvKind = HvKind::None; ppsWord = 0;
             hvConfirmedAt = 0; ppsRenewAt = ppsExpiresAt = 0;
-            phase = Idle;
-            if (detached) resetAttach();
+            if (sleepActive && !sleepTarget.faultWithdraw) {
+                advanceSleep(now);
+            } else {
+                phase = Idle;
+                if (detached) resetAttach();
+            }
+        }
+        else if (phase == SleepFcc) {
+            fccSet = sleepTarget.allowCharge ? sleepTarget.fccMa : 500u;
+            sleepFccDone = true;
+            advanceSleep(now);
+        } else if (phase == SleepIcl) {
+            verified = goal = sleepTarget.iclMa;
+            sleepIclDone = true;
+            advanceSleep(now);
+        } else if (phase == SleepChg) {
+            bypassOwned = true;
+            bypassChangedAt = now ? now : 1;
+            sleepChgDone = true;
+            advanceSleep(now);
         }
         else if (phase == Verify) {
             if (ma != goal) withdraw(now, true, true);

@@ -145,6 +145,7 @@ public:
     bool switching() const { return switching_; }
     bool chgEn() const { return chgEn_; }
     bool stopPending() const { return guardAtMs_ != 0; }
+    bool wdOwned() const { return wdOwned_; }
     uint32_t busOcpMa() const { return busocpMa_; }
     uint32_t faults() const { return faults_; }
     const piano_cp_adc &adc() const { return adc_; }
@@ -492,6 +493,7 @@ class McaPump {
     bool guardStop_ = false, guardOtg_ = false;
     bool needHandback5v_ = false;
     bool needRestoreIcl100_ = false;
+    bool sleepHandover_ = false;
     // The last ACK is not a readback of a later, unanswered write. These
     // obligations survive STOPPING, attach changes and controller resets.
     bool oweIcl0_ = false, oweFcc500_ = false, raised_ = false, mustStop_ = false;
@@ -758,12 +760,21 @@ public:
         // observing intervening detach events and preserve the old votes.
         const bool pending = opInFlight_ && (opProp_ == kPropIcl || opProp_ == kPropFcc ||
             opProp_ == kPropPps || opProp_ == kPropQcPulse || opProp_ == kPropPdFixed || opProp_ == kPropQcVolt);
-        return plan_.owns_volt || pending || correcting() || raised_ || needHandback5v_ || needRestoreIcl100_;
+        return plan_.owns_volt || pending || correcting() || raised_ || needHandback5v_ || (needRestoreIcl100_ && !sleepHandover_);
     }
     bool mayStart() const { return enabled_ && !hwLatch_.latched && hostHvMv_ <= 10000u && mayStartCached_; }
     bool mippsBusy() const { return enabled_ && mippsEnabled_ && (mippsActive_ || piano_mipps_cleanup_pending(&mipps_)); }
     bool boardConfigured() const { return boardCfg_.configured(); }
     bool hwFaultLatched() const { return hwLatch_.latched; }
+    bool wdOwned() const { return hw_.wdOwned(); }
+    bool sleepHandover() const { return sleepHandover_; }
+    uint32_t setIclMa() const { return setIcl_; }
+    uint32_t setFccMa() const { return setFcc_; }
+    void setSleepHandover(bool on) {
+        sleepHandover_ = on;
+        if (on && !disconnected_ && !plan_.owns_volt && !switching() && !hw_.stopPending())
+            needRestoreIcl100_ = false;
+    }
     uint8_t boardDone() const { return boardCfg_.done; }
     uint8_t boardTries() const { return boardCfg_.tries; }
     void setBoardGeneration(uint32_t serviceGen) {
@@ -976,7 +987,7 @@ public:
             opInFlight_ = true; opProp_ = prop;
             return true;
         }
-        if (needRestoreIcl100_ && !plan_.owns_volt) {
+        if (needRestoreIcl100_ && !plan_.owns_volt && !sleepHandover_) {
             prop = 0x2008u; val = 100u; isWrite = true;
             opInFlight_ = true; opProp_ = prop;
             return true;
@@ -1142,7 +1153,7 @@ public:
                 raised_ = false;
                 ppsTakenWord_ = 0; ppsAckMs_ = 0;
                 qcPulsesTaken_ = 0; qcAckMs_ = 0;
-                if (setIcl_ != 100u) needRestoreIcl100_ = true;
+                if (setIcl_ != 100u && (!sleepHandover_ || disconnected_)) needRestoreIcl100_ = true;
                 trace("handback-5v-ok");
             }
             return;
@@ -1156,8 +1167,8 @@ public:
             if (ok && !val) oweIcl0_ = false;
             // A lost pause may have taken effect even when the last known
             // value is 100. Restore only once the session has released it.
-            if (unknown && !val) needRestoreIcl100_ = true;
-            if (ok && !plan_.owns_volt && val != 100) needRestoreIcl100_ = true;
+            if (unknown && !val && (!sleepHandover_ || disconnected_)) needRestoreIcl100_ = true;
+            if (ok && !plan_.owns_volt && val != 100 && (!sleepHandover_ || disconnected_)) needRestoreIcl100_ = true;
             wantIcl_ = 0xffffffffu;
             return;
         }

@@ -1167,4 +1167,175 @@ static void pumpDelivery() {
     take(false,false,false);
 }
 
-int main() { interruptedSamples(); pumpDelivery(); measurements(); sourceOffer(); standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); boardConfig(); pumpFaultLatch(); admission(); fixedPd12(); }
+static void sleepHandoverPolicy() {
+    auto mkContract = [](bool pd) {
+        Sm8750ChargeContract c{};
+        c.linked = c.connected = c.sink = c.status_valid = 1;
+        c.pd = pd ? 1 : 0;
+        c.generation = 1;
+        return c;
+    };
+    auto mkReadings = [](uint32_t type, int32_t tbat = 30) {
+        McaReadings m{};
+        m.type = type;
+        m.enable = 1;
+        m.status = 1;
+        m.tbat = tbat;
+        return m;
+    };
+    auto mkHealth = [](int32_t tdc = 300, uint16_t st = 0) {
+        McaProtection h{};
+        h.pumpOff = true;
+        for (unsigned i = 0; i < 2; ++i) {
+            h.pack[i].ok = true;
+            h.pack[i].tempDeciC = tdc;
+            h.pack[i].voltageMv = 3900;
+            h.pack[i].socPct = 45;
+            h.pack[i].status = st;
+            h.alertsClear[i] = true;
+            h.connectorCool[i] = true;
+        }
+        return h;
+    };
+    auto sendOp = [](Supply &s, uint32_t &prop, uint32_t &val) {
+        assert(s.ctl.due(s.now));
+        s.ctl.send(s.in, s.now, [&](const uint8_t *p, unsigned n) {
+            assert(n == sizeof(s.packet));
+            prop = pbat_le32(p + 12);
+            val = pbat_le32(p + 20);
+            ++s.id;
+            memcpy(s.packet, p, n);
+            return 0;
+        });
+    };
+
+    // 1. Source classification: PD 5V/3A (mapped & unmapped), DCP, QC3, QC2, CDP/Type-C, SDP.
+    auto pdC = mkContract(true);
+    pdC.valid = 1; pdC.pdo_origin = SM8750_CONTRACT_PDO_FIRMWARE; pdC.pdos = 1;
+    pdC.source_pdo[0] = ((5000u / 50u) << 10) | (3000u / 10u);
+    assert(extractFixed5vMa(pdC, nullptr) == 3000u);
+    auto pdM = mkReadings(PIANO_CHG_T_PPS);
+    auto h = mkHealth();
+    auto t = computeSleepHandover(pdC, &pdM, &h, 3000u, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 3000u && t.fccMa == 3000u);
+    // Unmapped OS4 PD list extraction.
+    Sm8750ChargeContract unm = mkContract(true);
+    unm.unmapped = 1;
+    const uint32_t rows[7][3] = {{5000, 11000, 4100}, {5000, 5000, 3000}};
+    assert(extractFixed5vMa(unm, rows) == 3000u);
+    // Unknown 5 V PDO rating falls back conservatively to 1500 mA.
+    t = computeSleepHandover(pdC, &pdM, &h, 0u, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 1500u && t.fccMa == 1500u);
+    // DCP/OCP, QC3, QC2, CDP/Type-C, SDP.
+    auto nonPd = mkContract(false);
+    auto dcp = mkReadings(PIANO_CHG_T_DCP);
+    t = computeSleepHandover(nonPd, &dcp, &h, 0, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 2000u && t.fccMa == 2000u);
+    auto qc3 = mkReadings(PIANO_CHG_T_HVDCP3P5);
+    t = computeSleepHandover(nonPd, &qc3, &h, 0, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 1500u && t.fccMa == 1500u);
+    auto qc2 = mkReadings(PIANO_CHG_T_HVDCP);
+    t = computeSleepHandover(nonPd, &qc2, &h, 0, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 1200u && t.fccMa == 1200u);
+    auto cdp = mkReadings(PIANO_CHG_T_CDP);
+    t = computeSleepHandover(nonPd, &cdp, &h, 0, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 1500u && t.fccMa == 1500u);
+    auto sdp = mkReadings(PIANO_CHG_T_SDP);
+    t = computeSleepHandover(nonPd, &sdp, &h, 0, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 500u && t.fccMa == 500u);
+
+    // 2. Warm band (42..44.9 C) tapers FCC to 1500 mA; out-of-range JEITA & CHLS 80% enter bypass (0x2003=0).
+    auto warmH = mkHealth(430);
+    auto warmM = mkReadings(PIANO_CHG_T_PPS, 43);
+    t = computeSleepHandover(pdC, &warmM, &warmH, 3000u, true, false, false, false, false, false, false, false, false);
+    assert(t.allowCharge && !t.faultWithdraw && t.iclMa == 3000u && t.fccMa == 1500u);
+    auto hotH = mkHealth(460);
+    t = computeSleepHandover(pdC, &pdM, &hotH, 3000u, true, false, false, false, false, false, false, false, false);
+    assert(!t.allowCharge && !t.faultWithdraw && t.iclMa == 1500u && t.fccMa == 500u);
+    // CHLS 80% limit reached on PD and on PC USB (SDP capped at 500 mA).
+    t = computeSleepHandover(pdC, &pdM, &h, 3000u, true, false, false, false, true, false, false, false, false);
+    assert(!t.allowCharge && !t.faultWithdraw && t.iclMa == 1500u && t.fccMa == 500u);
+    t = computeSleepHandover(nonPd, &sdp, &h, 0, true, false, false, false, true, false, false, false, false);
+    assert(!t.allowCharge && !t.faultWithdraw && t.iclMa == 500u && t.fccMa == 500u);
+    // If bypass failed, CHLS/thermal fails closed to withdraw().
+    t = computeSleepHandover(pdC, &pdM, &h, 3000u, true, false, false, false, true, false, false, false, true);
+    assert(!t.allowCharge && t.faultWithdraw && t.iclMa == 100u && t.fccMa == 500u);
+
+    // 3. Safety vetoes fail closed to 5 V / 500 mA FCC / 100 mA ICL.
+    auto emergH = mkHealth(520);
+    assert(computeSleepHandover(pdC, &pdM, &emergH, 3000u, true, false, false, false, false, false, false, false, false).faultWithdraw);
+    auto connHot = mkHealth(); connHot.connectorCool[0] = false;
+    assert(computeSleepHandover(pdC, &pdM, &connHot, 3000u, true, false, false, false, false, false, false, false, false).faultWithdraw);
+    auto wetM = pdM; wetM.wet = 1;
+    assert(computeSleepHandover(pdC, &wetM, &h, 3000u, true, false, false, false, false, false, false, false, false).faultWithdraw);
+    assert(computeSleepHandover(pdC, &pdM, &h, 3000u, true, true, false, false, false, false, false, false, false).faultWithdraw);
+    assert(computeSleepHandover(pdC, nullptr, &h, 3000u, true, false, false, false, false, false, false, false, false).faultWithdraw);
+    auto off = pdC; off.connected = 0;
+    assert(computeSleepHandover(off, &pdM, &h, 3000u, true, false, false, false, false, false, false, false, false).faultWithdraw);
+
+    // 4. McaControl handover from 9 V PPS strictly orders LowerHv (5000 mV) -> SleepFcc (3000) -> SleepIcl (3000).
+    {
+        Supply s;
+        uint32_t prop = 0, val = 0;
+        s.follow(500);
+        McaDecision ask{"pps-ask"}; ask.safe = true; ask.askHvKind = HvKind::Pps; ask.ppsWord = encodePpsWord(9000u, 3000u);
+        assert(s.ctl.offer(ask));
+        sendOp(s, prop, val); assert(prop == kPropPps && val == ask.ppsWord); s.reply(ask.ppsWord);
+        s.ctl.confirmHv(s.now);
+        assert(s.ctl.isHvOwned() && s.ctl.hvVoltage() == 9000u);
+        McaSleepTarget target{true, false, 3000u, 3000u, "sleep-pd-5v"};
+        s.ctl.beginSleepHandover(target, s.now, false);
+        assert(s.ctl.isSleepHandover());
+        assert(s.ctl.allowSleepWrite(kPropPdFixed, 5000u));
+        assert(s.ctl.allowSleepWrite(kPropFcc, 3000u));
+        assert(s.ctl.allowSleepWrite(kPropIcl, 3000u));
+        assert(!s.ctl.allowSleepWrite(kPropIcl, 100u));
+        assert(!s.ctl.allowSleepWrite(kPropPdFixed, 9000u));
+        sendOp(s, prop, val); assert(prop == kPropPdFixed && val == 5000u); s.reply(5000u);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 3000u); s.reply(3000u);
+        sendOp(s, prop, val); assert(prop == kPropIcl && val == 3000u); s.reply(3000u);
+        assert(s.ctl.sleepHandedOver() && !s.ctl.isSleepHandover() && !s.ctl.dirty());
+        assert(s.ctl.expected() == 3000u && s.ctl.fccCurrent() == 3000u && !s.ctl.isHvOwned());
+        // Wake in CP mode keeps 3000 mA until pump takes over; wake in Buck-only lowers to re-ask 9 V PPS.
+        s.ctl.noteWake(false);
+        assert(s.ctl.dirty() && s.ctl.expected() == 3000u && !s.ctl.busy());
+        s.ctl.beginSleepHandover(target, s.now, true);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 3000u); s.reply(3000u);
+        sendOp(s, prop, val); assert(prop == kPropIcl && val == 3000u); s.reply(3000u);
+        assert(s.ctl.sleepHandedOver() && !s.ctl.dirty());
+        s.ctl.noteWake(true);
+        assert(s.ctl.dirty() && s.ctl.recovering() && s.ctl.targetProp() == kPropIcl && s.ctl.target() == 100u);
+    }
+
+    // 5. CHLS 80% sleep handover from 9 V Fixed: LowerHv -> SleepFcc(500) -> SleepIcl(1500) -> SleepChg(0).
+    {
+        Supply s;
+        uint32_t prop = 0, val = 0;
+        s.follow(500);
+        McaDecision ask{"hv-ask"}; ask.safe = true; ask.askHvKind = HvKind::FixedPd;
+        assert(s.ctl.offer(ask));
+        sendOp(s, prop, val); assert(prop == kPropPdFixed && val == 9000u); s.reply(9000u);
+        s.ctl.confirmHv(s.now);
+        McaSleepTarget bypass{false, false, 1500u, 500u, "sleep-limit-bypass"};
+        s.ctl.beginSleepHandover(bypass, s.now, false);
+        sendOp(s, prop, val); assert(prop == kPropPdFixed && val == 5000u); s.reply(5000u);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 500u); s.reply(500u);
+        sendOp(s, prop, val); assert(prop == kPropIcl && val == 1500u); s.reply(1500u);
+        sendOp(s, prop, val); assert(prop == kPropChgEnable && val == 0u); s.reply(0u);
+        assert(s.ctl.sleepHandedOver() && !s.ctl.dirty());
+        s.ctl.noteWake(false);
+        assert(s.ctl.isBypassOwned() && s.ctl.dirty());
+    }
+
+    // 6. Failure during sleep handover fails closed to withdraw() (100 mA).
+    {
+        Supply s;
+        uint32_t prop = 0, val = 0;
+        s.ctl.beginSleepHandover({true, false, 3000u, 3000u, "sleep-pd-5v"}, s.now, true);
+        sendOp(s, prop, val); assert(prop == kPropFcc && val == 3000u);
+        s.ctl.expire(s.now + 3001u, false);
+        assert(s.ctl.sleepFaulted() && !s.ctl.isSleepHandover());
+    }
+}
+
+int main() { interruptedSamples(); pumpDelivery(); measurements(); sourceOffer(); standby(); stages(); rollback(); boundaries(); rejected(); gate(); bypass(); boardConfig(); pumpFaultLatch(); admission(); fixedPd12(); sleepHandoverPolicy(); }

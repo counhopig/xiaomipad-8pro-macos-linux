@@ -1621,6 +1621,109 @@ static void hotUnplugSingleFlag() {
     }
 }
 
+static void sleepHandoverRestoresWdAndSkips100mA() {
+    struct SleepSession : Session {
+        bool pRunning = true;
+        uint32_t iclWrites[16] = {};
+        unsigned nIclWrites = 0;
+        unsigned handbacks5v = 0;
+        void drainTracked() {
+            for (int i = 0; i < 12; ++i) {
+                uint32_t prop, value;
+                bool write;
+                uint8_t blob[16]{}, size = 0;
+                if (!pump.nextMcaOp(now, prop, value, write, blob, size)) return;
+                if (write && prop == kPropIcl) {
+                    if (nIclWrites < 16) iclWrites[nIclWrites++] = value;
+                    icl = value;
+                }
+                if (write && prop == kPropFcc) fcc = value;
+                if (write && prop == kPropPps) {
+                    ++requests;
+                    sample.uv = (value >> 16) * 20000;
+                    Bus::adc(PIANO_CP_ADC_VBUS, sample.uv / 3750);
+                }
+                if (write && prop == kPropPdFixed) {
+                    assert(value == 5000 && !Bus::on());
+                    sample.uv = 5000000;
+                    ++returns;
+                    ++handbacks5v;
+                }
+                if (!write && prop == kPropVbus) value = sample.uv;
+                pump.onMcaOpDone(prop, value, write, true, now);
+            }
+            assert(false);
+        }
+        void stepSleep(unsigned ms = 250) {
+            now += ms;
+            ++source.seq;
+            source.updated_ms = now;
+            const uint32_t rows[7][3] = {{5000, 11000, 5000}, {5000, 5000, 3000}};
+            pump.observeLink(now, service, source, &sample);
+            pump.measure(now, service, source, &sample, now);
+            pump.step(now, service, source, &sample, packs, rows, now, 100, false, true, !pRunning, true, true,
+                      McaPumpStamp{1, 1, 0, 1, true}, [this]() { return pump.guardStop(); });
+            drainTracked();
+        }
+    };
+
+    SleepSession s;
+    s.reach("cc");
+    assert(Bus::on() && s.pump.wdOwned());
+    assert((Bus::reg[PIANO_CP_REG_CTRL3] & PIANO_CP_WD_MASK) == PIANO_CP_WD_ACTIVE);
+
+    // Enter sleep handover while 2:1 pump is switching.
+    s.nIclWrites = 0;
+    s.handbacks5v = 0;
+    s.pRunning = false;
+    s.pump.setSleepHandover(true);
+    for (unsigned i = 0; i < 8 && !s.pump.sleepReady(); ++i) s.stepSleep(250);
+    assert(s.pump.sleepReady());
+    assert(!strcmp(s.pump.exitName(), "sleep"));
+    assert(!Bus::on());
+    assert(!s.pump.wdOwned());
+    assert((Bus::reg[PIANO_CP_REG_CTRL3] & PIANO_CP_WD_MASK) == 0);
+    assert(s.handbacks5v == 1);
+    assert(!s.pump.hwFaultLatched());
+    for (unsigned i = 0; i < s.nIclWrites; ++i) assert(s.iclWrites[i] != 100u);
+
+    // McaControl hands off straight to autonomous 5 V / 3 A Buck charging (never 0 mA / 100 mA).
+    McaControl ctl;
+    McaInput in;
+    ctl.syncAfterPump(s.pump.setIclMa(), s.pump.setFccMa());
+    ctl.beginSleepHandover({true, false, 3000u, 3000u, "sleep-pd-5v"}, s.now, true);
+    uint32_t sentProp = 0, sentVal = 0;
+    auto sendOp = [&](const uint8_t *p, unsigned) {
+        sentProp = pbat_le32(p + 12);
+        sentVal = pbat_le32(p + 20);
+        return 0;
+    };
+    auto replyOp = [&](uint32_t prop, uint32_t val) {
+        uint8_t r[280] = {};
+        pbat_put32(r, PBM_OWNER); pbat_put32(r + 4, PBM_TYPE_REQUEST);
+        pbat_put32(r + 8, 2); pbat_put32(r + 12, prop);
+        pbat_put32(r + 20, ctl.request()); pbat_put32(r + 24, val);
+        assert(ctl.receive(r, sizeof(r), s.now, true));
+    };
+    ctl.send(in, s.now, sendOp);
+    assert(sentProp == kPropFcc && sentVal == 3000u);
+    replyOp(kPropFcc, 3000u);
+    ctl.send(in, s.now, sendOp);
+    assert(sentProp == kPropIcl && sentVal == 3000u);
+    replyOp(kPropIcl, 3000u);
+    assert(ctl.sleepHandedOver() && !ctl.dirty());
+    assert(ctl.expected() == 3000u && ctl.fccCurrent() == 3000u);
+
+    // Wake up: clear handover state, wait WAKE_SETTLE_MS, verify 2nd 2:1 pump session enters cc cleanly.
+    s.pRunning = true;
+    s.pump.setSleepHandover(false);
+    s.pump.noteResume(s.now);
+    ctl.noteWake(false);
+    s.pump.syncBuckFromControl(ctl.expected(), ctl.fccCurrent());
+    for (unsigned i = 0; i < 60 && !s.in("cc"); ++i) s.stepSleep(250);
+    assert(s.in("cc") && Bus::on() && !s.pump.hwFaultLatched());
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
@@ -1632,6 +1735,7 @@ int main() {
     mippsGoneBackoffAndBootArg();
     mippsSettleAndTrace();
     hotUnplugSingleFlag();
+    sleepHandoverRestoresWdAndSkips100mA();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);
