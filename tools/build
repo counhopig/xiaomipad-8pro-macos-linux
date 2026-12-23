@@ -368,7 +368,8 @@ def backlight_version():
     display_root = REPO / 'drivers/soc/display'
     files += [p for p in sources(display_root) if 'tests' not in p.relative_to(display_root).parts]
     files += [REPO / 'userland/gop-shot/GopShot.h', board_file('gop.toml'),
-              REPO / 'drivers/soc/frametrace/FrameTrace.h']
+              REPO / 'drivers/soc/frametrace/FrameTrace.h',
+              REPO / 'drivers/soc/gpu/DisplayHold.h']
     for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -421,7 +422,7 @@ def power_version():
         files += [p for p in sources(root)
                   if 'tests' not in p.relative_to(root).parts
                   and p.suffix in ('.cpp', '.c', '.h', '.inc', '.json', '.py')]
-    files.append(REPO / 'drivers/common/tlmm/Sm8750TlmmIrq.h')
+    files += sources(REPO / 'drivers/common/tlmm', '*.h', recursive=False)
     state.update(audio_tools()['compiler_inputs']('power'))
     for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -512,6 +513,8 @@ def extra_version(name):
         cam_cfg = load_board()['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
         files += [REPO / 'drivers/soc/power/Sm8750Power/SpmiObserver.h',
+                  REPO / 'drivers/board/piano/keyboard/CmdDb.h',
+                  REPO / 'drivers/board/piano/keyboard/PianoRscIrq.h',
                   REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
     for root in (REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu'):
         files += [p for p in sources(root) if p.suffix in ('.cpp', '.h', '.py', '.json', '.tbl')]

@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import runpy
 import shutil
 import struct
@@ -1835,6 +1836,165 @@ class DriverGroupRegistryTest(unittest.TestCase):
             self.globals['ensure_driver_compile_env'] = orig_env
             self.globals['stage_piano_firmware'] = orig_stage
             self.globals['product_cache_tools'] = orig_pc
+
+    def test_cross_directory_driver_includes_invalidate_cache_keys(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers', 'userland', 'boot'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        by_name = build_mod['DRIVER_GROUP_BY_NAME']
+        active_groups = set(build_mod['driver_versions']())
+
+        inc_re = re.compile(r'^\s*#\s*include\s*([<"])([^>"]+)[>"]', re.M)
+        comment_re = re.compile(r'/\*.*?\*/|//[^\n]*', re.S)
+
+        common_inc = [
+            'drivers/common/include',
+            'drivers/common/irq',
+            'drivers/common/smmu',
+            'drivers/common/scm',
+            'drivers/common/mdt',
+            'drivers/common/fat',
+            'drivers/common/rpmh',
+            'drivers/common/hid',
+            'drivers/common/log',
+        ]
+        staged_headers = {
+            'Sm8750SmmuLock.h': 'drivers/common/smmu/Sm8750SmmuLock.h',
+            'DramStage1.h': 'drivers/common/smmu/DramStage1.h',
+            'LogLine.h': 'drivers/common/log/LogLine.h',
+            'FrameTrace.h': 'drivers/soc/frametrace/FrameTrace.h',
+            'DisplayHold.h': 'drivers/soc/gpu/DisplayHold.h',
+        }
+        group_inc = {
+            'storage': ['drivers/common/crypto', 'drivers/common/boot-mailbox', *common_inc],
+            'gpu': ['drivers/soc/gpu/Sm8750Gpu/adreno830', 'drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750',
+                    'drivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K', 'drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4',
+                    'drivers/soc/gpu/Sm8750Gpu/board', 'drivers/soc/gpu', *common_inc],
+            'usb': ['drivers/soc/usb/Sm8750Dwc3', 'drivers/soc/usb/host/Sm8750UsbHost', 'drivers/soc/bluetooth',
+                    'drivers/soc/power/Sm8750Power', *common_inc],
+            'backlight': ['drivers/soc/display/dpu', 'drivers/soc/display', 'userland/gop-shot', *common_inc],
+            'touch': ['drivers/board/piano/touch', *common_inc],
+            'ir': ['drivers/board/piano/ir', *common_inc],
+            'input': ['drivers/board/piano/input/PianoButtons', *common_inc],
+            'thermal': ['drivers/soc/thermal', *common_inc],
+            'policy': ['drivers/common/policy/Sm8750Policy', *common_inc],
+            'video': ['drivers/soc/video', 'drivers/soc/video/vt', *common_inc],
+            'sensors': ['drivers/soc/sensors/Sm8750Sensors', 'drivers/soc/sensors/Sm8750Rotate', *common_inc],
+            'bluetooth': ['drivers/soc/bluetooth', 'drivers/soc/power/Sm8750Power', *common_inc],
+            'wifi': ['drivers/soc/wifi/Sm8750Wifi', 'drivers/soc/wifi/Sm8750AirLink', 'drivers/soc/wifi/include', *common_inc],
+            'audio': ['drivers/soc/audio', 'drivers/soc/audio/Sm8750Audio', 'drivers/soc/audio-output', 'drivers/soc/audio-input',
+                      'drivers/soc/adsp', 'drivers/board/piano/audio', 'drivers/soc/power/Sm8750Power', *common_inc],
+            'power': ['drivers/soc/power', 'drivers/soc/power/protocol', 'drivers/soc/power/Sm8750Power',
+                      'drivers/soc/power/pump', 'drivers/board/piano/pen-charger', 'drivers/common/tlmm', *common_inc],
+            'keyboard': ['drivers/board/piano/keyboard', *common_inc],
+            'torch': ['drivers/soc/torch', *common_inc],
+            'dp': ['drivers/soc/dp', *common_inc],
+            'camera': ['drivers/soc/camera/piano/PianoCamera', 'drivers/board/piano/keyboard',
+                       'drivers/soc/camera/piano/include', 'drivers/common/include',
+                       'drivers/soc/power/Sm8750Power', 'drivers/common/smmu', 'drivers/common/log'],
+        }
+        group_prefixes = (
+            ('drivers/soc/ufs/', 'storage'),
+            ('drivers/common/ramblock/', 'storage'),
+            ('drivers/common/platform/', 'storage'),
+            ('drivers/common/crypto/', 'storage'),
+            ('drivers/common/boot-mailbox/', 'storage'),
+            ('drivers/soc/gpu/', 'gpu'),
+            ('drivers/soc/usb/', 'usb'),
+            ('drivers/board/piano/backlight/', 'backlight'),
+            ('drivers/soc/display/', 'backlight'),
+            ('drivers/board/piano/touch/', 'touch'),
+            ('drivers/board/piano/ir/', 'ir'),
+            ('drivers/board/piano/input/', 'input'),
+            ('drivers/soc/thermal/', 'thermal'),
+            ('drivers/common/policy/', 'policy'),
+            ('drivers/soc/video/', 'video'),
+            ('drivers/soc/sensors/', 'sensors'),
+            ('drivers/soc/bluetooth/', 'bluetooth'),
+            ('drivers/soc/wifi/', 'wifi'),
+            ('drivers/soc/audio/', 'audio'),
+            ('drivers/soc/audio-output/', 'audio'),
+            ('drivers/soc/audio-input/', 'audio'),
+            ('drivers/soc/adsp/', 'audio'),
+            ('drivers/board/piano/audio/', 'audio'),
+            ('drivers/soc/power/', 'power'),
+            ('drivers/board/piano/pen-charger/', 'power'),
+            ('drivers/board/piano/keyboard/', 'keyboard'),
+            ('drivers/soc/torch/', 'torch'),
+            ('drivers/soc/dp/', 'dp'),
+            ('drivers/soc/camera/', 'camera'),
+        )
+
+        def group_of(rel_str):
+            for prefix, grp in group_prefixes:
+                if rel_str.startswith(prefix):
+                    return grp
+            return None
+
+        def resolve_include(src_path, inc, grp):
+            cand = (src_path.parent / inc).resolve()
+            if cand.is_file() and cand.is_relative_to(repo):
+                return cand.relative_to(repo).as_posix()
+            for inc_dir in group_inc.get(grp, ()):
+                cand = (repo / inc_dir / inc).resolve()
+                if cand.is_file() and cand.is_relative_to(repo):
+                    return cand.relative_to(repo).as_posix()
+            return staged_headers.get(inc)
+
+        target_groups = {}
+        for path in sorted((repo / 'drivers').rglob('*')):
+            if not path.is_file() or path.suffix not in ('.c', '.cc', '.cpp', '.h', '.hpp', '.inc'):
+                continue
+            rel = path.relative_to(repo).as_posix()
+            if any(part in ('tests', 'Test', 'test') for part in path.relative_to(repo).parts):
+                continue
+            if 'PianoCharging/' in rel or rel == 'drivers/board/piano/ir/upstream/PianoIR/PianoIR.cpp':
+                continue
+            grp = group_of(rel)
+            if grp not in active_groups:
+                continue
+            seen = {rel}
+            queue = [path]
+            while queue:
+                cur = queue.pop()
+                stripped = comment_re.sub('', cur.read_text(encoding='utf-8', errors='replace'))
+                for _, inc in inc_re.findall(stripped):
+                    tgt = resolve_include(cur, inc, grp)
+                    if not tgt or tgt in seen:
+                        continue
+                    seen.add(tgt)
+                    if group_of(tgt) != grp:
+                        target_groups.setdefault(tgt, {}).setdefault(grp, []).append(rel)
+                    queue.append(repo / tgt)
+
+        for required in (
+            'drivers/common/geni/GeniSerial.h',
+            'drivers/board/piano/keyboard/CmdDb.h',
+            'drivers/board/piano/keyboard/PianoRscIrq.h',
+            'drivers/common/tlmm/Sm8750TlmmPins.h',
+            'drivers/common/tlmm/Sm8750TimedI2c.h',
+            'drivers/soc/gpu/DisplayHold.h',
+            'drivers/common/include/Sm8750SpmiObserverCore.h',
+        ):
+            self.assertIn(required, target_groups, f'Expected cross-directory header {required} to be discovered')
+
+        base = {grp: by_name[grp].version_fn(None) for grp in active_groups}
+        missing = []
+        for tgt, grp_map in sorted(target_groups.items()):
+            hdr = repo / tgt
+            orig = hdr.read_bytes()
+            try:
+                hdr.write_bytes(orig + b'\n')
+                for grp, srcs in sorted(grp_map.items()):
+                    if by_name[grp].version_fn(None) == base[grp]:
+                        missing.append((grp, tgt, sorted(set(srcs))))
+            finally:
+                hdr.write_bytes(orig)
+
+        self.assertEqual(
+            missing, [],
+            'Cross-directory headers did not invalidate dependent build cache keys: '
+            + ', '.join(f'{grp} <- {tgt} (via {srcs[0]})' for grp, tgt, srcs in missing),
+        )
 
 
 if __name__ == '__main__':

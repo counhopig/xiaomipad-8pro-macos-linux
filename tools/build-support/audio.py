@@ -122,6 +122,7 @@ def compiler_inputs(group=None):
         *sources(PROJECT / 'drivers/common/scm', '*.*', recursive=False),
         *sources(PROJECT / 'drivers/common/mdt', '*.*', recursive=False),
         *sources(PROJECT / 'drivers/common/fat', '*.*', recursive=False),
+        *sources(PROJECT / 'drivers/common/geni', '*.h', recursive=False),
         *sources(PROJECT / 'drivers/common/rpmh', '*.h', recursive=False),
         *sources(PROJECT / 'drivers/common/hid', '*.h', recursive=False),
         PROJECT / 'drivers/common/kext/NativeKextGlue.cpp',
