@@ -132,61 +132,12 @@ static BOOLEAN darwin_hex_nibble(CHAR8 c, UINT8 *out)
     return FALSE;
 }
 
-static BOOLEAN darwin_parse_hex64(const UINT8 *data, UINTN len, UINT8 out[32])
-{
-    if (!data || len != 64U) return FALSE;
-    for (UINTN i = 0; i < 32U; ++i) {
-        UINT8 hi = 0, lo = 0;
-        if (!darwin_hex_nibble((CHAR8)data[i * 2U], &hi) ||
-            !darwin_hex_nibble((CHAR8)data[i * 2U + 1U], &lo)) {
-            return FALSE;
-        }
-        out[i] = (UINT8)((hi << 4) | lo);
-    }
-    return TRUE;
-}
-
-static BOOLEAN darwin_is_ws(UINT8 c)
-{
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
-
-static BOOLEAN darwin_extract_root_code_sha256(const UINT8 *data, UINTN len, UINT8 out[32])
-{
-    static const CHAR8 kKey[] = "\"root_code_sha256\"";
-    const UINTN kKeyLen = sizeof(kKey) - 1U;
-    if (!data || len < kKeyLen + 68U) return FALSE;
-    for (UINTN i = 0; i + kKeyLen <= len; ++i) {
-        if (CompareMem(data + i, kKey, kKeyLen) != 0) continue;
-        UINTN pos = i + kKeyLen;
-        while (pos < len && darwin_is_ws(data[pos])) ++pos;
-        if (pos >= len || data[pos] != ':') continue;
-        ++pos;
-        while (pos < len && darwin_is_ws(data[pos])) ++pos;
-        if (pos >= len || data[pos] != '"') return FALSE;
-        ++pos;
-        if (pos + 64U >= len || data[pos + 64U] != '"') return FALSE;
-        return darwin_parse_hex64(data + pos, 64U, out);
-    }
-    return FALSE;
-}
-
 BOOLEAN darwin_prev_bundle_compatible(const UINT8 *version_data, UINTN version_bytes,
                                       const UINT8 *prev_id_data, UINTN prev_id_bytes)
 {
-    UINT8 version_sha[32];
-    UINT8 prev_sha[32];
-    if (!version_data || !prev_id_data) return FALSE;
-    while (prev_id_bytes > 0U && darwin_is_ws(prev_id_data[0])) {
-        ++prev_id_data;
-        --prev_id_bytes;
-    }
-    while (prev_id_bytes > 0U && darwin_is_ws(prev_id_data[prev_id_bytes - 1U])) {
-        --prev_id_bytes;
-    }
-    if (!darwin_extract_root_code_sha256(version_data, version_bytes, version_sha)) return FALSE;
-    if (!darwin_parse_hex64(prev_id_data, prev_id_bytes, prev_sha)) return FALSE;
-    return CompareMem(version_sha, prev_sha, sizeof(version_sha)) == 0;
+    return darwin_prev_bundle_compatible_raw(
+        version_data, (dpc_size)version_bytes,
+        prev_id_data, (dpc_size)prev_id_bytes) ? TRUE : FALSE;
 }
 
 // Mirrors XNU iokit/Kernel/IONVRAM.cpp parseVariableName() + libkern/uuid/uuid.c uuid_parse().
@@ -637,8 +588,8 @@ BOOLEAN DarwinPrevBundleCompatible(struct mailbox *box, EFI_HANDLE volumeHandle)
         return FALSE;
     if (EFI_ERROR(fs->OpenVolume(fs, &root))) return FALSE;
 
-    UINT8 versionBuf[4096];
-    UINT8 prevIdBuf[128];
+    UINT8 versionBuf[DARWIN_VERSION_MAX_BYTES];
+    UINT8 prevIdBuf[DARWIN_PREV_ID_MAX_BYTES];
     UINTN versionLen = 0;
     UINTN prevIdLen = 0;
     BOOLEAN ok = ReadSmallEspFile(root, DARWIN_VERSION_PATH, versionBuf, sizeof(versionBuf), &versionLen) &&

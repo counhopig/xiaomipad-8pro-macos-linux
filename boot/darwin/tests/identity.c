@@ -580,6 +580,38 @@ static void test_prev_bundle_compatibility(void)
     assert(!darwin_prev_bundle_compatible(
         (const UINT8 *)"{\"root_code_sha256\":\"zzzz\"}", 27U,
         (const UINT8 *)kShaLower, strlen(kShaLower)));
+
+    // 4-state parity with boot menu via shared DarwinPrevCompat.h helper:
+    // 1. present + compatible -> 1
+    assert(darwin_prev_bundle_usable(
+        1, (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaLower, strlen(kShaLower)) == 1);
+    // 2. present + missing ID -> 0
+    assert(darwin_prev_bundle_usable(
+        1, (const UINT8 *)kVersion, strlen(kVersion),
+        NULL, 0U) == 0);
+    // 3. present + mismatch -> 0
+    assert(darwin_prev_bundle_usable(
+        1, (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaOther, strlen(kShaOther)) == 0);
+    // 4. absent (even with compatible VERSION + ID) -> 0
+    assert(darwin_prev_bundle_usable(
+        0, (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaLower, strlen(kShaLower)) == 0);
+
+    // Wrapper matches raw shared helper on every state.
+    assert((darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaLower, strlen(kShaLower)) ? 1 : 0) ==
+        darwin_prev_bundle_compatible_raw(
+            (const dpc_u8 *)kVersion, (dpc_size)strlen(kVersion),
+            (const dpc_u8 *)kShaLower, (dpc_size)strlen(kShaLower)));
+    assert((darwin_prev_bundle_compatible(
+        (const UINT8 *)kVersion, strlen(kVersion),
+        (const UINT8 *)kShaOther, strlen(kShaOther)) ? 1 : 0) ==
+        darwin_prev_bundle_compatible_raw(
+            (const dpc_u8 *)kVersion, (dpc_size)strlen(kVersion),
+            (const dpc_u8 *)kShaOther, (dpc_size)strlen(kShaOther)));
 }
 
 int main(int argc, char **argv)

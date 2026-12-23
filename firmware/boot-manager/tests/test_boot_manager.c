@@ -13,6 +13,7 @@
 #include "../BootHandoff.h"
 #include "../ButtonsLogic.h"
 #include "../PickerLogic.h"
+#include "../../../boot/darwin/DarwinPrevCompat.h"
 
 #define STATIC        static
 #define CONST         const
@@ -821,6 +822,67 @@ static void test_trial_ack_separated_from_guard_clear(void)
     assert(stage0_sdam_trial_clear(&sdam, trial_off) == 0);
 }
 
+static void test_prev_bundle_menu_parity(void)
+{
+    static const char *const entries[] = { "macos", "linux", "android" };
+    static const char kShaMatch[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    static const char kShaMismatch[] =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    static const char kVersion[] =
+        "{\"version\":\"1.0\",\"root_code_sha256\":\""
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n";
+
+    struct {
+        int prev_bin_exists;
+        const char *version;
+        const char *prev_id;
+        int expect_has_prev;
+    } cases[4] = {
+        /* 1. present + compatible */
+        { 1, kVersion, kShaMatch, 1 },
+        /* 2. present + missing ID */
+        { 1, kVersion, NULL, 0 },
+        /* 3. present + mismatch */
+        { 1, kVersion, kShaMismatch, 0 },
+        /* 4. absent (even with valid VERSION + matching ID) */
+        { 0, kVersion, kShaMatch, 0 },
+    };
+
+    for (unsigned i = 0U; i < 4U; ++i) {
+        size_t vlen = cases[i].version ? strlen(cases[i].version) : 0U;
+        size_t ilen = cases[i].prev_id ? strlen(cases[i].prev_id) : 0U;
+        int has_prev = darwin_prev_bundle_usable(
+            cases[i].prev_bin_exists,
+            (const dpc_u8 *)cases[i].version, (dpc_size)vlen,
+            (const dpc_u8 *)cases[i].prev_id, (dpc_size)ilen);
+        assert(has_prev == cases[i].expect_has_prev);
+
+        /* After 2 BOOT.BIN failures: compatible prev allows fallback; otherwise pause with no fallback notice. */
+        struct stage0_record h;
+        stage0_record_zero(&h);
+        h.attempts[STAGE0_ATTEMPT_BOOT_BIN] = 2U;
+        h.attempts[STAGE0_ID_MACOS] = 2U;
+        struct boot_menu_decision d = boot_apply_handoff_policy_ex(entries, 3, 0, 0, &h, has_prev);
+        if (cases[i].expect_has_prev) {
+            assert(boot_entry_should_pause("macos", &h, has_prev) == 0);
+            assert(d.menu_countdown_sec == 0);
+            assert(d.notice != NULL && strstr(d.notice, "previous BOOT.BIN") != NULL);
+
+            /* After 4 total macOS failures, even compatible prev pauses. */
+            h.attempts[STAGE0_ID_MACOS] = 4U;
+            assert(boot_entry_should_pause("macos", &h, has_prev) == 1);
+            struct boot_menu_decision d4 = boot_apply_handoff_policy_ex(entries, 3, 0, 0, &h, has_prev);
+            assert(d4.menu_countdown_sec == -1);
+            assert(d4.notice != NULL && strstr(d4.notice, "macOS failed twice") != NULL);
+        } else {
+            assert(boot_entry_should_pause("macos", &h, has_prev) == 1);
+            assert(d.menu_countdown_sec == -1);
+            assert(d.notice != NULL && strstr(d.notice, "previous BOOT.BIN") == NULL);
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
@@ -831,6 +893,7 @@ int main(int argc, char **argv)
     test_installed_os_inventory_and_filtering();
     test_picker_layout_touch_and_assets();
     test_trial_ack_separated_from_guard_clear();
+    test_prev_bundle_menu_parity();
 
 #ifdef UNIXNU_TOML_SRC
     if (argc == 5) {

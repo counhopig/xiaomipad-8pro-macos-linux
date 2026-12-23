@@ -108,7 +108,7 @@ def main():
     (driver / "DarwinReaders.inc").write_text("// SPDX-License-Identifier: BSD-2-Clause-Patent\n" + readers)
 
     for name in ("Handoff.h", "MemoryHandoff.inc", "DarwinLoader.c", "DarwinLoader.inf", "DarwinBundle.c",
-                 "DarwinBundle.h", "PianoMemoryFdt.h", "PianoMemoryFdt.c"):
+                 "DarwinBundle.h", "DarwinPrevCompat.h", "PianoMemoryFdt.h", "PianoMemoryFdt.c"):
         shutil.copyfile(repo / "boot/darwin" / name, driver / name)
     memory_rules = runpy.run_path(str(repo / "tools/piano-memory.py"))
     reservations = memory_rules["render_board_reserved_header"](board_cfg, dts[0])
@@ -140,6 +140,7 @@ def main():
     (unixnu_lib / "PianoBootBoard.h").write_text(board_header)
     shutil.copyfile(repo / "boot/stage0/handoff.h", unixnu_lib / "stage0_handoff.h")
     shutil.copyfile(repo / "boot/darwin/Handoff.h", unixnu_lib / "Handoff.h")
+    shutil.copyfile(repo / "boot/darwin/DarwinPrevCompat.h", unixnu_lib / "DarwinPrevCompat.h")
     shutil.copyfile(bm_src / "BootHandoff.h", unixnu_lib / "BootHandoff.h")
     shutil.copyfile(bm_src / "PianoSdam.h", unixnu_lib / "PianoSdam.h")
     shutil.copyfile(bm_src / "PianoBootTerminal.h", unixnu_lib / "PianoBootTerminal.h")

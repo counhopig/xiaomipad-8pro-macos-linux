@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
+#include "DarwinPrevCompat.h"
 #ifndef DARWIN_IDENTITY_HOST_TEST
 #include <Uefi.h>
 #endif
@@ -48,10 +49,6 @@ BOOLEAN darwin_adt_set_chosen_property(UINT8 *tree, UINTN *tlen, UINTN cap,
 #ifndef DARWIN_IDENTITY_HOST_TEST
 // Feeds the Gunyah watchdog: EFI_SUCCESS when the hypervisor accepted it.
 EFI_STATUS DarwinPingWatchdog(VOID);
-
-#define DARWIN_VERSION_PATH        L"\\EFI\\DARWIN\\VERSION"
-#define DARWIN_PREV_BUNDLE_PATH    L"\\EFI\\DARWIN\\BOOT.PREV.BIN"
-#define DARWIN_PREV_BUNDLE_ID_PATH L"\\EFI\\DARWIN\\BOOT.PREV.ID"
 
 // Returns TRUE only when EFI/DARWIN/BOOT.PREV.ID matches EFI/DARWIN/VERSION's root_code_sha256.
 BOOLEAN DarwinPrevBundleCompatible(struct mailbox *Box, EFI_HANDLE VolumeHandle);
