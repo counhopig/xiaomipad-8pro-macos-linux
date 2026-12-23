@@ -149,6 +149,219 @@ static void testLifecycleConcurrentStopDuringStart() {
     assert(lc.state() == PowerLifecycle::Stopped);
 }
 
+static void testLifecycleDeferredFinalizeAfterTimeout() {
+    // Path A: stop() times out while worker is still running, then worker exits later and finalizes.
+    {
+        LifecycleController lc;
+        int releases = 0;
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.setRetained(true);
+        lc.markRunning();
+
+        const StopPlan p1 = lc.beginStop();
+        assert(p1.clearSnapshotLock && p1.runQuiesce && p1.waitWorker && !p1.finalizeNow);
+        lc.requestWorkerExit();
+        // Simulated timeout: do NOT call finishStop(); defer finalize to exiting worker.
+        lc.deferFinalize();
+        assert(lc.deferredFinalize());
+        assert(lc.state() == PowerLifecycle::Stopping);
+        assert(lc.isRetained());
+        assert(!lc.beginStart());
+
+        // Worker later exits and becomes responsible for finalizing and releasing exactly once.
+        assert(lc.finishWorkerExit());
+        if (lc.takeRetained()) ++releases;
+        lc.finishStop();
+        assert(releases == 1);
+        assert(!lc.isRetained());
+        assert(!lc.deferredFinalize());
+        assert(lc.state() == PowerLifecycle::Stopped);
+
+        // Subsequent stop() is a no-op; no double release.
+        const StopPlan after = lc.beginStop();
+        assert(!after.waitWorker && !after.finalizeNow && !after.runQuiesce);
+        if (lc.takeRetained()) ++releases;
+        assert(releases == 1);
+
+        // Clean restart succeeds.
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.markRunning();
+        assert(lc.state() == PowerLifecycle::Running);
+    }
+
+    // Path B: timeout followed by worker exiting without finalizing, then second stop() finalizes once.
+    {
+        LifecycleController lc;
+        int releases = 0;
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.setRetained(true);
+        lc.markRunning();
+
+        const StopPlan p1 = lc.beginStop();
+        assert(p1.waitWorker);
+        lc.requestWorkerExit();
+        lc.deferFinalize();
+
+        // Worker exits at the boundary after timeout before second stop() acquires lock.
+        const StopPlan p2 = lc.beginStop();
+        assert(!p2.runQuiesce && !p2.clearSnapshotLock);
+        // If worker had not yet called finishWorkerExit(), mark exited and finalize on p2.
+        lc.markWorkerExited();
+        const StopPlan p3 = lc.beginStop();
+        assert(!p3.waitWorker && p3.finalizeNow);
+        if (lc.takeRetained()) ++releases;
+        lc.finishStop();
+        assert(releases == 1);
+        assert(!lc.isRetained());
+        assert(!lc.deferredFinalize());
+        assert(lc.state() == PowerLifecycle::Stopped);
+        assert(lc.beginStart());
+        lc.markRunning();
+        assert(lc.state() == PowerLifecycle::Running);
+    }
+
+    // Path C: worker exits while stop() is still waiting (not deferred); stopper alone releases once.
+    {
+        LifecycleController lc;
+        int releases = 0;
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.setRetained(true);
+        lc.markRunning();
+
+        (void)lc.beginStop();
+        lc.requestWorkerExit();
+        assert(!lc.finishWorkerExit()); // not deferred: worker leaves finalization to stopper
+        assert(lc.workerExited());
+        assert(lc.isRetained());
+        if (lc.takeRetained()) ++releases;
+        lc.finishStop();
+        assert(releases == 1);
+        assert(lc.state() == PowerLifecycle::Stopped);
+    }
+
+    // Path D: worker exits at the exact timeout boundary (re-check workerExited() observes true
+    // and finalizes immediately without leaving Stopping or retained_ set).
+    {
+        LifecycleController lc;
+        int releases = 0;
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.setRetained(true);
+        lc.markRunning();
+
+        const StopPlan p = lc.beginStop();
+        assert(p.waitWorker && !p.finalizeNow);
+        lc.requestWorkerExit();
+
+        // Simulate waitForWorkerExitLocked() receiving THREAD_TIMED_OUT right after worker set exited.
+        const bool timedOut = true;
+        assert(!lc.finishWorkerExit()); // not deferred yet
+        const bool exitedAtTimeout = timedOut ? lc.workerExited() : true;
+        assert(exitedAtTimeout);
+        if (exitedAtTimeout) {
+            if (lc.takeRetained()) ++releases;
+            lc.finishStop();
+        } else {
+            lc.deferFinalize();
+        }
+        assert(releases == 1);
+        assert(!lc.deferredFinalize());
+        assert(!lc.isRetained());
+        assert(lc.state() == PowerLifecycle::Stopped);
+    }
+}
+
+static void testLifecycleStopBeforeWorkerStartAndStaleStop2() {
+    // Race 1: stop() arrives during Starting && !workerStarted_.
+    // Neither Stop #1 nor Stop #2 may finalize early; start() observes Stopping before launching
+    // the worker, finalizes back to Stopped without launching an orphan thread, and next start() works.
+    {
+        LifecycleController lc;
+        assert(lc.beginStart());
+        assert(lc.state() == PowerLifecycle::Starting && !lc.workerStarted());
+
+        const StopPlan s1 = lc.beginStop();
+        assert(s1.clearSnapshotLock && !s1.runQuiesce && !s1.waitWorker && !s1.finalizeNow);
+        assert(lc.state() == PowerLifecycle::Stopping);
+        assert(lc.startPendingFinalize());
+        assert(!lc.canFinalizeStop());
+
+        // Second concurrent stop() while start() still holds init phase must also stay hands-off.
+        const StopPlan s2 = lc.beginStop();
+        assert(!s2.clearSnapshotLock && !s2.runQuiesce && !s2.waitWorker && !s2.finalizeNow);
+        assert(!lc.canFinalizeStop());
+
+        // start() re-acquires lock before setWorkerStarted(true), sees state != Starting, and finalizes.
+        assert(lc.state() != PowerLifecycle::Starting);
+        assert(!lc.workerStarted());
+        lc.finishStop();
+        assert(lc.state() == PowerLifecycle::Stopped);
+        assert(!lc.startPendingFinalize());
+        assert(!lc.isRetained());
+
+        // Subsequent start() succeeds cleanly.
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.setRetained(true);
+        lc.markRunning();
+        assert(lc.state() == PowerLifecycle::Running);
+    }
+
+    // Race 2: Stop #1 times out and defers; Stop #2 captures stale plan.waitWorker=true and unlocks;
+    // worker finishes deferred finalize and a new session starts; Stop #2 re-acquires lock and must
+    // inspect live state (not stale plan.waitWorker), never clearing new session state or waiting.
+    {
+        LifecycleController lc;
+        int releases = 0;
+        int up = 1;
+        int count = 3;
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.setRetained(true);
+        lc.markRunning();
+
+        // Stop #1 times out and defers finalization to worker.
+        const StopPlan s1 = lc.beginStop();
+        assert(s1.waitWorker);
+        lc.requestWorkerExit();
+        lc.deferFinalize();
+
+        // Stop #2 grabs stale plan.waitWorker=true and unlocks.
+        const StopPlan s2 = lc.beginStop();
+        assert(s2.waitWorker);
+
+        // Worker completes deferred finalize while Stop #2 is unlocked.
+        assert(lc.finishWorkerExit());
+        if (lc.takeRetained()) ++releases;
+        lc.finishStop();
+        assert(releases == 1 && lc.state() == PowerLifecycle::Stopped);
+
+        // New session starts (or stays Stopped); Stop #2 re-acquires lock.
+        assert(lc.beginStart());
+        lc.setWorkerStarted(true);
+        lc.setRetained(true);
+        lc.markRunning();
+        up = 1;
+        count = 7;
+
+        const bool shouldWait = (lc.state() == PowerLifecycle::Stopping &&
+                                 lc.workerStarted() &&
+                                 !lc.workerExited());
+        const bool shouldFinalize = lc.canFinalizeStop();
+        assert(!shouldWait);
+        assert(!shouldFinalize);
+        // Live session state is completely untouched.
+        assert(lc.state() == PowerLifecycle::Running);
+        assert(lc.isRetained());
+        assert(up == 1 && count == 7);
+        assert(releases == 1);
+    }
+}
+
 static void testChargeConfigAtomicSnapshots() {
     ChargeConfigStore store;
     store.reset(80, 0x05);
@@ -227,6 +440,8 @@ int main() {
     testLifecycleNormalAndStopOrder();
     testLifecycleStartFailures();
     testLifecycleConcurrentStopDuringStart();
+    testLifecycleDeferredFinalizeAfterTimeout();
+    testLifecycleStopBeforeWorkerStartAndStaleStop2();
     testChargeConfigAtomicSnapshots();
     puts("power_state: OK");
     return 0;

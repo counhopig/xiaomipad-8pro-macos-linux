@@ -20,6 +20,7 @@ struct StopPlan {
     bool runQuiesce = false;
     bool waitWorker = false;
     bool clearSnapshotLock = false;
+    bool finalizeNow = false;
 };
 
 // Lifecycle contract (all transitions serialized under runtime.lock):
@@ -29,7 +30,9 @@ struct StopPlan {
 // - stop() clears snapshotLock so new external readers immediately bail out, leaves the worker
 //   running while quiesceMca(true) completes withdrawal, then requests worker exit and waits
 //   for workerExited before clearing runtime.service and balancing service->release().
-// - If waiting for worker exit times out, runtime.service and the retain stay held to avoid UAF.
+// - If waiting for worker exit times out, stop() marks deferredFinalize() and leaves
+//   runtime.service and the retain held to avoid UAF; the exiting worker (or a later stop()
+//   once workerExited is observed) finalizes state back to Stopped and releases outside the lock.
 class LifecycleController {
 public:
     bool beginStart() {
@@ -39,12 +42,17 @@ public:
         workerStarted_ = false;
         workerExited_ = false;
         retained_ = false;
+        deferredFinalize_ = false;
+        startPendingFinalize_ = false;
         return true;
     }
 
     void setWorkerStarted(bool started) {
         workerStarted_ = started;
-        if (started) workerExited_ = false;
+        if (started) {
+            workerExited_ = false;
+            startPendingFinalize_ = false;
+        }
     }
 
     void setRetained(bool retained) { retained_ = retained; }
@@ -65,6 +73,8 @@ public:
         exitRequested_ = false;
         workerExited_ = false;
         retained_ = false;
+        deferredFinalize_ = false;
+        startPendingFinalize_ = false;
     }
 
     void beginStartRollback() {
@@ -76,6 +86,7 @@ public:
     StopPlan beginStop() {
         StopPlan plan{};
         if (state_ == PowerLifecycle::Stopped) return plan;
+        const bool wasStarting = (state_ == PowerLifecycle::Starting);
         const bool wasRunning = (state_ == PowerLifecycle::Running);
         const bool wasStopping = (state_ == PowerLifecycle::Stopping);
         state_ = PowerLifecycle::Stopping;
@@ -83,16 +94,39 @@ public:
             plan.clearSnapshotLock = true;
             plan.runQuiesce = wasRunning;
         }
+        // When stop() interrupts Starting before the worker thread starts, leave
+        // cleanup to start() so concurrent stop() calls never reset state early.
+        if (wasStarting && !workerStarted_) startPendingFinalize_ = true;
         plan.waitWorker = workerStarted_ && !workerExited_;
+        plan.finalizeNow = !startPendingFinalize_ && (!workerStarted_ || workerExited_);
         return plan;
+    }
+
+    bool canFinalizeStop() const {
+        return state_ == PowerLifecycle::Stopping &&
+               !startPendingFinalize_ &&
+               (!workerStarted_ || workerExited_);
     }
 
     void requestWorkerExit() {
         if (state_ == PowerLifecycle::Stopping && workerStarted_) exitRequested_ = true;
     }
 
+    void deferFinalize() {
+        if (state_ == PowerLifecycle::Stopping && workerStarted_ && !workerExited_) {
+            deferredFinalize_ = true;
+        }
+    }
+
     void markWorkerExited() {
         if (workerStarted_) workerExited_ = true;
+    }
+
+    // Marks the worker exited and returns true when the stopper already timed out and
+    // delegated finalization + release to this exiting worker.
+    bool finishWorkerExit() {
+        if (workerStarted_) workerExited_ = true;
+        return state_ == PowerLifecycle::Stopping && deferredFinalize_;
     }
 
     void finishStop() {
@@ -101,6 +135,8 @@ public:
         exitRequested_ = false;
         workerStarted_ = false;
         workerExited_ = false;
+        deferredFinalize_ = false;
+        startPendingFinalize_ = false;
     }
 
     PowerLifecycle state() const { return state_; }
@@ -112,6 +148,8 @@ public:
     bool workerStarted() const { return workerStarted_; }
     bool workerExited() const { return workerExited_; }
     bool isRetained() const { return retained_; }
+    bool deferredFinalize() const { return deferredFinalize_; }
+    bool startPendingFinalize() const { return startPendingFinalize_; }
 
 private:
     PowerLifecycle state_ = PowerLifecycle::Stopped;
@@ -119,6 +157,8 @@ private:
     bool workerStarted_ = false;
     bool workerExited_ = false;
     bool retained_ = false;
+    bool deferredFinalize_ = false;
+    bool startPendingFinalize_ = false;
 };
 
 // Complete consistent snapshot of requested charge policy/controls consumed by McaWorker

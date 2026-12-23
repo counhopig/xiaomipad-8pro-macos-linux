@@ -1632,6 +1632,15 @@ static void pumpPen(bool ready, uint64_t now) {
     if (notify) wakePen();
 }
 
+static IOService *finalizeStoppedLocked() {
+    if (runtime.lifecycle.workerStarted() && !runtime.lifecycle.workerExited())
+        return nullptr;
+    IOService *toRelease = runtime.lifecycle.takeRetained() ? runtime.service : nullptr;
+    runtime.service = nullptr;
+    runtime.lifecycle.finishStop();
+    return toRelease;
+}
+
 static void worker(void *, wait_result_t) {
     IOLock *lock = loadRuntimeLock();
     IOLockLock(lock);
@@ -1639,31 +1648,33 @@ static void worker(void *, wait_result_t) {
         IOLockSleep(lock, &runtime.registered, THREAD_UNINT);
     bool registered = runtime.channel != nullptr && !runtime.lifecycle.exitRequested();
     if (!registered) {
-        // Channel registration failed or start rolled back; keep runtime.lock allocated
-        // until start() / stopRuntime() finishes waiting on workerExitWait.
-        runtime.lifecycle.markWorkerExited();
+        // Channel registration failed or start rolled back; keep runtime.lock allocated.
+        // If the waiter already timed out, this exiting worker completes finalization.
+        IOService *toRelease = runtime.lifecycle.finishWorkerExit() ? finalizeStoppedLocked() : nullptr;
         IOLockWakeup(lock, &runtime.workerExitWait, true);
         IOLockUnlock(lock);
+        if (toRelease) toRelease->release();
         return;
     }
     IOLockUnlock(lock);
     for (;;) {
         Frame packet;
-        IOLockLock(runtime.lock);
+        IOLockLock(lock);
         if (runtime.lifecycle.exitRequested()) {
-            IOLockUnlock(runtime.lock);
+            IOLockUnlock(lock);
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR || PIANO_POWER_USE_BQ27Z561
             keepAwake(false);
 #endif
-            IOLockLock(runtime.lock);
-            runtime.lifecycle.markWorkerExited();
-            IOLockWakeup(runtime.lock, &runtime.workerExitWait, true);
-            IOLockUnlock(runtime.lock);
+            IOLockLock(lock);
+            IOService *toRelease = runtime.lifecycle.finishWorkerExit() ? finalizeStoppedLocked() : nullptr;
+            IOLockWakeup(lock, &runtime.workerExitWait, true);
+            IOLockUnlock(lock);
+            if (toRelease) toRelease->release();
             return;
         }
         bool up = runtime.up;
         uint32_t epoch = runtime.epoch, dropped = runtime.dropped;
-        IOLockUnlock(runtime.lock);
+        IOLockUnlock(lock);
         uint32_t pd;
         bool ready = sm8750_qrtr_charger_pd(&pd) == pdUp && up;
         if (session.epoch != epoch || session.pd != pd || session.ready != ready) {
@@ -1672,9 +1683,9 @@ static void worker(void *, wait_result_t) {
         // Drain every queued reply before running deadline/refresh logic so an answer
         // received during or right after s2idle is never spuriously timed out.
         for (;;) {
-            IOLockLock(runtime.lock);
+            IOLockLock(lock);
             if (!runtime.count || runtime.epoch != epoch || runtime.up != up) {
-                IOLockUnlock(runtime.lock);
+                IOLockUnlock(lock);
                 break;
             }
             packet = runtime.inbox[runtime.head];
@@ -1684,7 +1695,7 @@ static void worker(void *, wait_result_t) {
 #endif
             runtime.head = (runtime.head + 1) % slots;
             --runtime.count;
-            IOLockUnlock(runtime.lock);
+            IOLockUnlock(lock);
             if (ready) dispatch(packet, uptimeMs());
         }
         uint64_t now = uptimeMs();
@@ -1715,10 +1726,10 @@ static void worker(void *, wait_result_t) {
 #if PIANO_POWER_USE_BQ27Z561 && !PIANO_POWER_ALLOW_OPLUS_BATTMGR
         if (ready && !exclusive) {
             const bool inspect = reviewing();
-            IOLockLock(runtime.lock);
+            IOLockLock(lock);
             inspectGuardLocked(busInput.guardRead(),runtime.count);
             busInput.preparePoll(session.contract,now,dropped,inspect,mode == McaMode::Observe);
-            IOLockUnlock(runtime.lock);
+            IOLockUnlock(lock);
             busInput.sendPoll(now, [](const uint8_t *p, unsigned n) {
                 return sm8750_adsp_send(runtime.channel, p, n);
             });
@@ -1727,10 +1738,10 @@ static void worker(void *, wait_result_t) {
         // Withdraw them when new requests or events replace the sample. Do not
         // revoke the independent, supervised ICL vote on a routine refresh.
         if (policy.hasReport()) {
-            IOLockLock(runtime.lock);
+            IOLockLock(lock);
             const bool current = runtime.events == reviewedEvent && runtime.dropped == reviewedDrops &&
                                  runtime.up && runtime.epoch == session.epoch;
-            IOLockUnlock(runtime.lock);
+            IOLockUnlock(lock);
             if (policy.retire(c,uptimeMs(),current && ready && reviewing())) {
                 decision.next = 0;
                 reportPolicy(decision);
@@ -1743,7 +1754,7 @@ static void worker(void *, wait_result_t) {
 #endif
         feedPump(now);
         publishPresence();
-        IOLockLock(runtime.lock);
+        IOLockLock(lock);
         bool notifyUsbc = false;
         if (portEvents && runtime.epoch == session.epoch) {
             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
@@ -1763,9 +1774,9 @@ static void worker(void *, wait_result_t) {
             notifyUsbc = usbcWakeTracker.observe(key);
         }
         if (notifyUsbc) {
-            IOLockUnlock(runtime.lock);
+            IOLockUnlock(lock);
             usbcWake.notify();
-            IOLockLock(runtime.lock);
+            IOLockLock(lock);
         }
         if (!runtime.count && !runtime.wake && !runtime.lifecycle.exitRequested()) {
             const bool sleepWantLoop = runtime.sleepHandover;
@@ -1791,11 +1802,11 @@ static void worker(void *, wait_result_t) {
             if (pumping || penWait) {
                 assert_wait_deadline_with_leeway(reinterpret_cast<event_t>(&runtime.wake), THREAD_UNINT,
                                                  TIMEOUT_URGENCY_SYS_CRITICAL, deadline, 0);
-                IOLockUnlock(runtime.lock);
+                IOLockUnlock(lock);
                 thread_block(THREAD_CONTINUE_NULL);
-                IOLockLock(runtime.lock);
+                IOLockLock(lock);
             } else {
-                IOLockSleepDeadline(runtime.lock, &runtime.wake, deadline, THREAD_UNINT);
+                IOLockSleepDeadline(lock, &runtime.wake, deadline, THREAD_UNINT);
             }
             uint64_t wokeAt = uptimeMs();
             if (wokeAt > sleepStart + delay + 1500) {
@@ -1832,16 +1843,17 @@ static void worker(void *, wait_result_t) {
             }
         }
         runtime.wake = false;
-        IOLockUnlock(runtime.lock);
+        IOLockUnlock(lock);
         if (dropped) number("DroppedMessages", dropped);
     }
 }
+// Default 2000 ms matches quiesceMca(true)'s shutdown budget in McaWorker.inc.
 static bool waitForWorkerExitLocked(IOLock *lock, unsigned timeoutMs = 2000) {
     uint64_t deadline;
     clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
     while (!runtime.lifecycle.workerExited()) {
         if (IOLockSleepDeadline(lock, &runtime.workerExitWait, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
-            return false;
+            return runtime.lifecycle.workerExited();
     }
     return true;
 }
@@ -1887,15 +1899,28 @@ static bool start(IOService *service) {
     session.model.otgBoostMa = PIANO_OTG_BOOST_MA;
     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
     IOLockLock(lock);
+    if (runtime.lifecycle.state() != PowerLifecycle::Starting) {
+        IOService *toRelease = finalizeStoppedLocked();
+        IOLockUnlock(lock);
+        if (toRelease) toRelease->release();
+        return false;
+    }
     runtime.lifecycle.setWorkerStarted(true);
     IOLockUnlock(lock);
     thread_t th;
     if (kernel_thread_start(worker, nullptr, &th) != KERN_SUCCESS) {
         IOLockLock(lock);
         runtime.lifecycle.setWorkerStarted(false);
-        runtime.lifecycle.abortStartBeforeWorker();
-        runtime.service = nullptr;
+        IOService *toRelease = nullptr;
+        if (runtime.lifecycle.state() == PowerLifecycle::Starting) {
+            runtime.lifecycle.abortStartBeforeWorker();
+            runtime.service = nullptr;
+        } else {
+            toRelease = finalizeStoppedLocked();
+        }
+        IOLockWakeup(lock, &runtime.workerExitWait, true);
         IOLockUnlock(lock);
+        if (toRelease) toRelease->release();
         return false;
     }
     thread_deallocate(th);
@@ -1907,11 +1932,10 @@ static bool start(IOService *service) {
     if (!ch) {
         runtime.lifecycle.beginStartRollback();
         IOLockWakeup(lock, &runtime.registered, true);
-        waitForWorkerExitLocked(lock);
-        if (runtime.lifecycle.workerExited()) {
-            runtime.service = nullptr;
-            runtime.lifecycle.finishStop();
-        }
+        if (waitForWorkerExitLocked(lock))
+            (void)finalizeStoppedLocked();
+        else
+            runtime.lifecycle.deferFinalize();
         IOLockUnlock(lock);
         return false;
     }
@@ -1919,15 +1943,14 @@ static bool start(IOService *service) {
     const bool becameRunning = runtime.lifecycle.acceptsRequests();
     if (!becameRunning) {
         // Concurrent stop() entered Stopping while sm8750_adsp_channel() ran.
-        // Do not retain or republish; ensure the worker exits and state returns to Stopped.
+        // Do not retain or republish; wait for worker exit or defer finalize to it.
         runtime.lifecycle.requestWorkerExit();
         IOLockWakeup(lock, &runtime.registered, true);
         signal();
-        waitForWorkerExitLocked(lock);
-        if (runtime.lifecycle.workerExited()) {
-            runtime.service = nullptr;
-            runtime.lifecycle.finishStop();
-        }
+        if (waitForWorkerExitLocked(lock))
+            (void)finalizeStoppedLocked();
+        else
+            runtime.lifecycle.deferFinalize();
         IOLockUnlock(lock);
         return false;
     }
@@ -2002,23 +2025,32 @@ static void stopRuntime() {
         }
     }
 #endif
-    if (!plan.waitWorker) return;
+    if (!plan.waitWorker && !plan.finalizeNow) return;
     IOService *toRelease = nullptr;
+    bool timedOut = false;
     IOLockLock(lock);
-    runtime.lifecycle.requestWorkerExit();
-    runtime.up = false;
-    runtime.count = 0;
-    IOLockWakeup(lock, &runtime.registered, true);
-    signal();
-    const bool exited = waitForWorkerExitLocked(lock);
-    if (exited) {
-        toRelease = runtime.lifecycle.takeRetained() ? runtime.service : nullptr;
-        runtime.service = nullptr;
-        runtime.lifecycle.finishStop();
+    if (runtime.lifecycle.state() == PowerLifecycle::Stopping &&
+        runtime.lifecycle.workerStarted() &&
+        !runtime.lifecycle.workerExited()) {
+        runtime.lifecycle.requestWorkerExit();
+        runtime.up = false;
+        runtime.count = 0;
+        IOLockWakeup(lock, &runtime.registered, true);
+        signal();
+        if (waitForWorkerExitLocked(lock)) {
+            toRelease = finalizeStoppedLocked();
+        } else {
+            // Defer finalization to the exiting worker (or a later stopRuntime() call)
+            // so runtime.service stays valid until the worker actually exits.
+            runtime.lifecycle.deferFinalize();
+            timedOut = true;
+        }
+    } else if (runtime.lifecycle.canFinalizeStop()) {
+        toRelease = finalizeStoppedLocked();
     }
     IOLockUnlock(lock);
-    if (!exited)
-        IOLog("PianoPower: worker exit timed out; keeping service retained\n");
+    if (timedOut)
+        IOLog("PianoPower: worker exit timed out; deferring finalize until worker exits\n");
     else if (toRelease)
         toRelease->release();
 }
