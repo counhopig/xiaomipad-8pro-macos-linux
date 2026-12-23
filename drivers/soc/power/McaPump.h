@@ -417,7 +417,7 @@ class McaPump {
     bool mippsEnabled_ = true;
     bool mippsActive_ = false, mippsAttempted_ = false, mippsOpInFlight_ = false;
     bool needPdoRefresh_ = false;
-    uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0, mippsContractGen_ = 0, mippsRdo_ = 0;
+    uint32_t mippsServiceGen_ = 0, mippsAttachSeq_ = 0;
     uint32_t mippsPollStep_ = 0, mippsVbusPolls_ = 0;
     uint32_t mippsOfferLo_ = 0, mippsOfferHi_ = 0, mippsOfferMa_ = 0;
     uint64_t mippsWaitUntil_ = 0, mippsStartMs_ = 0;
@@ -828,18 +828,13 @@ public:
         if (!offer_.same(now, serviceGen, c) && !(heldPps && canBridgeOffer(now, serviceGen, c))) offer_ = {};
         if (!McaPumpAdmission::adapter(now, c, m) || !McaInput::timely(c, now) || (c.pd && !offer_.ma))
             mayStartCached_ = false;
-        const bool pdSwapped = !ownsVolt() && !mippsActive_ && mippsAttempted_ &&
-            c.status_valid && c.rdo && mippsRdo_ && c.rdo != mippsRdo_ &&
-            c.generation != mippsContractGen_;
+        // Never clear MiPPS verification on ActiveRDO/generation changes while continuously connected:
+        // unlocking vendor APDOs after auth makes ADSP update ActiveRDO (e.g. 3301f452->4301f452,
+        // 7301f464->7301f478). Reset only on real detach, connector_event, non-PD, or service reset.
         if (!c.linked || !c.connected || !c.sink || !c.pd || c.connector_event || c.quarantined ||
-            serviceGen != mippsServiceGen_ || pdSwapped) {
+            serviceGen != mippsServiceGen_) {
             pdVerified_ = false;
             mippsAttempted_ = false;
-            mippsContractGen_ = 0;
-            mippsRdo_ = 0;
-        } else if (ownsVolt() && pdVerified_ && c.status_valid && c.rdo) {
-            mippsContractGen_ = c.generation;
-            mippsRdo_ = c.rdo;
         }
         const bool connected = c.connected && c.sink;
         startDetach_.noteDetachState(connected, now);
@@ -1251,8 +1246,6 @@ public:
             ++attachSeq_;
             pdVerified_ = false;
             mippsAttempted_ = false;
-            mippsContractGen_ = 0;
-            mippsRdo_ = 0;
             contractBuckRetries_ = 0;
             offer_ = {};
             if (!mippsActive_) memset(&mipps_, 0, sizeof(mipps_));
@@ -1263,8 +1256,6 @@ public:
         } else if (!connected && wasConnected_) {
             pdVerified_ = false;
             mippsAttempted_ = false;
-            mippsContractGen_ = 0;
-            mippsRdo_ = 0;
             contractBuckRetries_ = 0;
             offer_ = {};
             ppsPendingWord_ = 0; qcPendingPulse_ = 0;
@@ -1297,8 +1288,6 @@ public:
                     mippsActive_ = true;
                     mippsServiceGen_ = serviceGen;
                     mippsAttachSeq_ = attachSeq_;
-                    mippsContractGen_ = c.generation;
-                    mippsRdo_ = c.rdo;
                     mippsWaitUntil_ = now;
                     mippsStartMs_ = now;
                     mippsPollStep_ = mippsVbusPolls_ = 0;

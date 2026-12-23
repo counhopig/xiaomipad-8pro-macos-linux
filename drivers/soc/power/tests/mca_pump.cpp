@@ -1903,6 +1903,158 @@ static void wave5jAuditFixes() {
     }
 }
 
+static void mippsActiveRdoRefreshStaysVerified() {
+    auto reportVal = [](const McaPump &p, const char *k) -> uint32_t {
+        uint32_t val = 0;
+        p.report([&](const char *key, uint32_t v) { if (!strcmp(key, k)) val = v; },
+                 [](const char *, const char *) {});
+        return val;
+    };
+    auto countOccurrences = [](const char *hay, const char *needle) -> unsigned {
+        unsigned n = 0;
+        const size_t len = strlen(needle);
+        for (const char *p = hay; p && (p = strstr(p, needle)) != nullptr; p += len) ++n;
+        return n;
+    };
+    auto swapGroups = [](uint8_t out[16], const uint8_t in[16]) {
+        for (unsigned g = 0; g < 4; ++g)
+            for (unsigned b = 0; b < 4; ++b) out[4 * g + b] = in[4 * g + 3 - b];
+    };
+    PianoMippsKeys keys{};
+    keys.count = 1;
+    memset(keys.k[0].seed, 0x33, 16);
+    memset(keys.k[0].key, 0x44, 32);
+
+    struct Case {
+        uint32_t rdoBefore, rdoAfter;
+        uint32_t adapterId;
+        uint32_t rows[7][3];
+    } const cases[] = {
+        {0x3301f452u, 0x4301f452u, 0x0000aa87u, {{3600, 11000, 4100}, {5000, 5000, 3000}, {9000, 9000, 3000}}},
+        {0x7301f464u, 0x7301f478u, 0x0000a819u, {{5000, 11000, 5000}, {5000, 5000, 3000}, {9000, 9000, 3000}}},
+    };
+    for (const auto &tc : cases) {
+        Session s;
+        s.pump.setMippsKeys(keys);
+        s.source.rdo = tc.rdoBefore;
+        s.source.generation = 8;
+        s.sample.type = PIANO_CHG_T_PPS;
+        s.sample.uv = 4980000;
+        auto stepRows = [&](uint64_t dt = 50) {
+            s.now += dt;
+            ++s.source.seq;
+            s.source.updated_ms = s.now;
+            s.pump.observeLink(s.now, s.service, s.source, &s.sample);
+            s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, tc.rows, s.now, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&s]() { return s.pump.guardStop(); });
+        };
+        auto finishMipps = [&]() {
+            uint32_t lastCmd = 0;
+            uint8_t chal[16] = {};
+            for (int i = 0; i < 400 && s.pump.mippsBusy(); ++i) {
+                uint32_t prop = 0, val = 0; bool wr = false; uint8_t blob[16] = {}; uint8_t len = 0;
+                if (!s.pump.nextMcaOp(s.now, prop, val, wr, blob, len)) { s.now += 20; continue; }
+                if (wr && prop >= PIANO_MIPPS_PROP_VDM_BASE && prop < PIANO_MIPPS_PROP_VDM_BASE + 8u) {
+                    lastCmd = prop - PIANO_MIPPS_PROP_VDM_BASE + 1u;
+                    if (lastCmd == 5u && len == 16) swapGroups(chal, blob);
+                }
+                uint8_t reply[16] = {};
+                if (!wr && prop == PIANO_MIPPS_PROP_VERSION) { const uint32_t v = 1u; memcpy(reply, &v, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_VBUS) { const uint32_t uv = 4980000u; memcpy(reply, &uv, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_UVDM_STATE) { memcpy(reply, &lastCmd, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_ADAPTER_ID) { memcpy(reply, &tc.adapterId, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_AUTH) {
+                    uint8_t msg[20], digest[32];
+                    memcpy(msg, chal, 16);
+                    msg[16] = uint8_t(tc.adapterId >> 24);
+                    msg[17] = uint8_t(tc.adapterId >> 16);
+                    msg[18] = uint8_t(tc.adapterId >> 8);
+                    msg[19] = uint8_t(tc.adapterId);
+                    piano_mipps_hmac_sha256(keys.k[0].key, sizeof(keys.k[0].key), msg, sizeof(msg), digest);
+                    swapGroups(reply, digest);
+                }
+                s.pump.onMcaOpDone(prop, wr ? val : 0u, wr, true, s.now, reply, wr ? 0u : 16u, false);
+                s.now += 15;
+            }
+        };
+
+        // 1. Run first MiPPS auth on initial ActiveRDO.
+        stepRows(100);
+        assert(s.pump.mippsBusy());
+        finishMipps();
+        assert(!s.pump.mippsBusy() && reportVal(s.pump, "MiPpsVerified") == 1u);
+        assert(countOccurrences(s.pump.traceText(), "mipps-start") == 1u);
+
+        // 2. Simulate ADSP ActiveRDO + generation update right after auth unlocks new APDOs
+        //    (no detach, connector_event == 0). Must stay verified, never re-run MiPPS, and enter set-start.
+        s.source.rdo = tc.rdoAfter;
+        s.source.generation++;
+        s.source.connected = 1;
+        s.source.sink = 1;
+        s.source.connector_event = 0;
+        bool sawBuckHold = false, sawSetStart = false;
+        for (unsigned i = 0; i < 20 && !sawSetStart; ++i) {
+            stepRows(250);
+            assert(reportVal(s.pump, "MiPpsVerified") == 1u);
+            assert(countOccurrences(s.pump.traceText(), "mipps-start") == 1u);
+            if (s.in("buck-hold")) sawBuckHold = true;
+            if (s.in("set-start")) sawSetStart = true;
+            s.drain();
+        }
+        assert(sawBuckHold && sawSetStart);
+
+        // 3. Genuine detach (!connected) or connector_event MUST clear MiPpsVerified and allow re-auth.
+        for (unsigned kind = 0; kind < 2; ++kind) {
+            Session r;
+            r.pump.setMippsKeys(keys);
+            r.source.rdo = tc.rdoBefore;
+            r.sample.type = PIANO_CHG_T_PPS;
+            r.sample.uv = 4980000;
+            r.now += 100; ++r.source.seq; r.source.updated_ms = r.now;
+            r.pump.observeLink(r.now, r.service, r.source, &r.sample);
+            r.pump.step(r.now, r.service, r.source, &r.sample, r.packs, tc.rows, r.now, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&r]() { return r.pump.guardStop(); });
+            uint32_t lastCmd = 0; uint8_t chal[16] = {};
+            for (int i = 0; i < 400 && r.pump.mippsBusy(); ++i) {
+                uint32_t prop = 0, val = 0; bool wr = false; uint8_t blob[16] = {}; uint8_t len = 0;
+                if (!r.pump.nextMcaOp(r.now, prop, val, wr, blob, len)) { r.now += 20; continue; }
+                if (wr && prop >= PIANO_MIPPS_PROP_VDM_BASE && prop < PIANO_MIPPS_PROP_VDM_BASE + 8u) {
+                    lastCmd = prop - PIANO_MIPPS_PROP_VDM_BASE + 1u;
+                    if (lastCmd == 5u && len == 16) swapGroups(chal, blob);
+                }
+                uint8_t reply[16] = {};
+                if (!wr && prop == PIANO_MIPPS_PROP_VERSION) { const uint32_t v = 1u; memcpy(reply, &v, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_VBUS) { const uint32_t uv = 4980000u; memcpy(reply, &uv, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_UVDM_STATE) { memcpy(reply, &lastCmd, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_ADAPTER_ID) { memcpy(reply, &tc.adapterId, 4); }
+                else if (!wr && prop == PIANO_MIPPS_PROP_AUTH) {
+                    uint8_t msg[20], digest[32];
+                    memcpy(msg, chal, 16);
+                    msg[16] = uint8_t(tc.adapterId >> 24);
+                    msg[17] = uint8_t(tc.adapterId >> 16);
+                    msg[18] = uint8_t(tc.adapterId >> 8);
+                    msg[19] = uint8_t(tc.adapterId);
+                    piano_mipps_hmac_sha256(keys.k[0].key, sizeof(keys.k[0].key), msg, sizeof(msg), digest);
+                    swapGroups(reply, digest);
+                }
+                r.pump.onMcaOpDone(prop, wr ? val : 0u, wr, true, r.now, reply, wr ? 0u : 16u, false);
+                r.now += 15;
+            }
+            assert(reportVal(r.pump, "MiPpsVerified") == 1u);
+            if (kind == 0) r.source.connected = 0;
+            else r.source.connector_event = 1;
+            r.now += 50; ++r.source.seq; r.source.updated_ms = r.now;
+            r.pump.observeLink(r.now, r.service, r.source, &r.sample);
+            assert(reportVal(r.pump, "MiPpsVerified") == 0u);
+            r.source.connected = 1; r.source.connector_event = 0;
+            r.now += 50; ++r.source.seq; r.source.updated_ms = r.now;
+            r.pump.step(r.now, r.service, r.source, &r.sample, r.packs, tc.rows, r.now, 100, false, true, false, true, true,
+                        McaPumpStamp{1, 1, 0, 1, true}, [&r]() { return r.pump.guardStop(); });
+            assert(r.pump.mippsBusy() && countOccurrences(r.pump.traceText(), "mipps-start") == 2u);
+        }
+    }
+}
+
 int main() {
     bridgeOffer();
     statusAdvanceAndRetry();
@@ -1916,6 +2068,7 @@ int main() {
     hotUnplugSingleFlag();
     sleepHandoverRestoresWdAndSkips100mA();
     wave5jAuditFixes();
+    mippsActiveRdoRefreshStaysVerified();
     Session start;
     Bus::failMap = Bus::maps + 1;
     start.tick(PIANO_CPS_MCA_WAKE_SETTLE_MS);
