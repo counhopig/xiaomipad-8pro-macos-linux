@@ -253,6 +253,7 @@ class FakeSerial:
         self.files['/sys/firmware/fdt'] = FDT_12
         self.sensors_fail = False
         self.sdam = bytearray(8)
+        self.trial = bytearray(2)
         self.pstore_console = ''
         self.trial_boot_mode = 'healthy'
         self.project_id = '9'
@@ -279,12 +280,16 @@ class FakeSerial:
                 raise RuntimeError('SOC0 soc_id 639\nSensor read did not finish within 60 seconds\n')
             self.files['/run/sensors/persist.tar'] = registry_tar()
             return SOCINFO
-        if command == 'installer-device clear-boot-state':
+        if command == 'installer-device clear-boot-state' or command.startswith('installer-device clear-boot-state '):
+            parts = command.split()
+            nonce = int(parts[2]) if len(parts) == 3 else 1
             self.sdam = bytearray(b'\x00\x00\x00\x00\x00\x00\x01\xfe')
+            self.trial = bytearray([nonce, (~nonce) & 0xFF])
             self.pstore_console = ''
             return ''
         if command == 'installer-device clear-sdam-guard':
             self.sdam = bytearray(8)
+            self.trial = bytearray(2)
             return ''
         if command.startswith('installer-device set-next-boot '):
             target = command.split()[2]
@@ -294,7 +299,8 @@ class FakeSerial:
             return ''
         if command == 'installer-device check-default-boot':
             b64 = base64.b64encode(self.sdam).decode('ascii') if self.sdam is not None else 'bad!'
-            return f'SDAM_B64={b64}\nCONSOLE\n{self.pstore_console}'
+            trial_b64 = base64.b64encode(self.trial).decode('ascii') if self.trial is not None else 'bad!'
+            return f'SDAM_B64={b64}\nTRIAL_B64={trial_b64}\nCONSOLE\n{self.pstore_console}'
         test = re.fullmatch(r'if \[ -f (\S+) \]; then echo present; fi', command)
         if test:
             return 'present' if test[1] in self.files else ''
@@ -428,7 +434,16 @@ class FakeFastboot:
                 )
                 if mode == 'healthy':
                     self.channel.sdam = bytearray(8)
-                    self.channel.pstore_console = xnu_logs + '[48.200] PianoBootMailbox: clear-attempts ok\n'
+                    if self.channel.trial and (self.channel.trial[0] ^ self.channel.trial[1]) == 0xFF:
+                        acked = self.channel.trial[0] | 0x80
+                        self.channel.trial = bytearray([acked, (~acked) & 0xFF])
+                    self.channel.pstore_console = xnu_logs + '[48.200] PianoBootMailbox: trial-ack ok\n[48.201] PianoBootMailbox: clear-attempts ok\n'
+                elif mode == 'terminal_recovery':
+                    # Simulates PianoBootTerminal.h -> PianoWriteFastbootRebootReason()
+                    # calling stage0_sdam_guard_clear() without macOS reaching boot-ok.
+                    # Guard bytes become 0, but trial token stays pending (ACK bit clear).
+                    self.channel.sdam = bytearray(8)
+                    self.channel.pstore_console = '[0.050] UniXNULaunchDxe fastboot reason written\n'
                 elif mode == 'early_crash':
                     self.channel.sdam = bytearray(b'\x00\x00\x00\x00\x00\x00\x01\xfe')
                     self.channel.pstore_console = ''
@@ -463,21 +478,46 @@ class FakeFastboot:
 
 class MailboxReport(unittest.TestCase):
     def test_only_an_explicit_sdam_clear_passes(self):
-        def report(raw):
-            return 'SDAM_B64=' + base64.b64encode(raw).decode('ascii') + '\nCONSOLE\n'
+        def ack(nonce):
+            val = nonce | 0x80
+            return bytes([val, (~val) & 0xFF])
 
-        good = report(bytes(8))
-        self.assertTrue(main.trial_healthy(good))
-        self.assertTrue(main.trial_healthy(report(b'\x01\xfe' + bytes(6))))
+        def report(raw, trial=ack(1)):
+            return ('SDAM_B64=' + base64.b64encode(raw).decode('ascii') +
+                    '\nTRIAL_B64=' + base64.b64encode(trial).decode('ascii') + '\nCONSOLE\n')
+
+        good = report(bytes(8), ack(0x42))
+        self.assertTrue(main.trial_healthy(good, expected_nonce=0x42))
+        self.assertTrue(main.trial_healthy(report(b'\x01\xfe' + bytes(6), ack(0x42)), expected_nonce=0x42))
+        self.assertFalse(main.trial_healthy(good, expected_nonce=0x43))
         for index in range(2, 8):
             broken = bytearray(8)
             broken[index] = 0xfe
-            self.assertFalse(main.trial_healthy(report(broken)))
+            self.assertFalse(main.trial_healthy(report(broken, ack(0x42)), expected_nonce=0x42))
+        for bad_trial in (bytes(2), b'\x42\xbd', b'\x80\x7f', b'\xc2\x00', b'\xff\x00', bytes(1), bytes(3)):
+            with self.subTest(bad_trial=bad_trial):
+                self.assertFalse(main.trial_healthy(report(bytes(8), bad_trial), expected_nonce=0x42))
         for invalid in ('', 'CONSOLE\n' + good, good + good, good.replace('=', '=!', 1),
                         good.replace('=', '=é', 1), good.replace('=', '=\n', 1),
+                        'SDAM_B64=' + base64.b64encode(bytes(8)).decode('ascii') + '\nCONSOLE\n',
                         report(bytes(7)), report(bytes(9)), report(b'\0\0\0\xff' + bytes(4))):
             with self.subTest(invalid=invalid):
                 self.assertFalse(main.trial_healthy(invalid))
+
+    def test_trial_fastboot_without_macos_ack_is_rejected(self):
+        # Firmware Fastboot recovery calls stage0_sdam_guard_clear(), leaving
+        # SDAM_B64=AAAAAAAAAAA= (all zeros) with no macOS trial ack (either absent
+        # legacy report, zeroed trial bytes, or still-pending [nonce, ~nonce]).
+        cleared_no_ack = 'SDAM_B64=' + base64.b64encode(bytes(8)).decode('ascii') + '\nCONSOLE\n'
+        self.assertFalse(main.trial_healthy(cleared_no_ack, expected_nonce=0x2a))
+        pending_only = ('SDAM_B64=' + base64.b64encode(bytes(8)).decode('ascii') +
+                        '\nTRIAL_B64=' + base64.b64encode(bytes([0x2a, (~0x2a) & 0xFF])).decode('ascii') +
+                        '\nCONSOLE\n')
+        self.assertFalse(main.trial_healthy(pending_only, expected_nonce=0x2a))
+        zero_trial = ('SDAM_B64=' + base64.b64encode(bytes(8)).decode('ascii') +
+                      '\nTRIAL_B64=' + base64.b64encode(bytes(2)).decode('ascii') +
+                      '\nCONSOLE\n')
+        self.assertFalse(main.trial_healthy(zero_trial, expected_nonce=0x2a))
 
     def test_device_mailbox_commands(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -501,6 +541,7 @@ class MailboxReport(unittest.TestCase):
             blob = bytearray(128)
             blob[0x44] = 0x04
             blob[0x50:0x58] = b'\x00\x00\x01\xfe\x00\x00\x01\xfe'
+            blob[0x7d:0x7f] = b'\x2a\xd5'
             nvmem_file.write_bytes(blob)
 
             (root / 'board').write_text(
@@ -508,6 +549,7 @@ class MailboxReport(unittest.TestCase):
                 'SDAM_HEADER_OFFSET=68\n'
                 'SDAM_HEADER_B64=BA==\n'
                 'SDAM_OFFSET=80\n'
+                'SDAM_TRIAL_OFFSET=125\n'
             )
             (root / 'pstore').mkdir()
             console = root / 'pstore/console-ramoops-0'
@@ -527,6 +569,7 @@ class MailboxReport(unittest.TestCase):
             self.assertEqual(report.returncode, 0, report.stderr)
             text = report.stdout.decode()
             self.assertIn('SDAM_B64=' + base64.b64encode(bytes(blob[0x50:0x58])).decode('ascii') + '\n', text)
+            self.assertIn('TRIAL_B64=' + base64.b64encode(bytes(blob[0x7d:0x7f])).decode('ascii') + '\n', text)
             self.assertEqual(text.partition('\nCONSOLE\n')[2], 'trial boot\n')
             self.assertEqual(bytes(wrong_blob), (wrong_hdr / 'nvmem').read_bytes())
 
@@ -538,11 +581,15 @@ class MailboxReport(unittest.TestCase):
             self.assertTrue(console.exists())
 
             (root / 'spmi_sdam1.hidden').rename(good)
-            self.assertEqual(run('clear-boot-state').returncode, 0)
+            self.assertEqual(run('clear-boot-state', '66').returncode, 0)
             self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x00\x00\x00\x00\x00\x00\x01\xfe')
+            self.assertEqual(nvmem_file.read_bytes()[0x7d:0x7f], bytes([66, (~66) & 0xFF]))
             self.assertFalse(console.exists())
+            self.assertNotEqual(run('clear-boot-state', '0').returncode, 0)
+            self.assertNotEqual(run('clear-boot-state', '128').returncode, 0)
             self.assertEqual(run('clear-sdam-guard').returncode, 0)
             self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x00' * 8)
+            self.assertEqual(nvmem_file.read_bytes()[0x7d:0x7f], b'\x00' * 2)
 
             # Seed non-zero guard counters (0x52..0x57) and boot-stage bytes (0x70..0x71).
             seeded = bytearray(nvmem_file.read_bytes())
@@ -1146,6 +1193,15 @@ class Acceptance(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, '(?s)boot_a was NOT written.*UniXNU menu.*macOS.*RAM installer.*resume'):
             self.run_app(timed_out)
         self.assertEqual(timed_out.channel.live['boot_a'], self.android_boot_bytes)
+
+    def test_trial_terminal_recovery_is_not_success(self):
+        app = self.app(apply=True, layout='android-macos', table=stock_table())
+        app.args.work = app.work = self.root / 'trial-terminal-recovery'
+        app.channel.trial_boot_mode = 'terminal_recovery'
+        with self.assertRaisesRegex(ValueError, 'trial'):
+            self.run_app(app)
+        self.assertEqual(app.channel.live['boot_a'], self.android_boot_bytes)
+        self.assertFalse([c for c in app.fb.commands if 'flash' in c and c[-2] == 'boot_a'])
 
         # Stop in fastboot on a bad readback.
         self.log = io.StringIO()

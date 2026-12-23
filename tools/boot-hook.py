@@ -180,6 +180,27 @@ def load_board_config(board_path, gop_path=None):
     if reboot_off is not None:
         need(not (sdam_stage_offset <= reboot_off < sdam_stage_offset + 2),
              f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reboot_reason {reboot_off:#x}')
+    sdam_trial_offset = stage0.get('sdam_trial_offset')
+    if sdam_trial_offset is not None:
+        need(isinstance(sdam_trial_offset, int) and not isinstance(sdam_trial_offset, bool)
+             and 0x45 <= sdam_trial_offset <= 0x7E,
+             f'{board_path}: sdam_trial_offset {sdam_trial_offset!r} must lie inside 0x45..0x7e for 2 bytes')
+        trial_end = sdam_trial_offset + 1
+        need(not any(b in SDAM_RESERVED for b in range(sdam_trial_offset, sdam_trial_offset + 2)),
+             f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps reserved SDAM bytes')
+        need(not (sdam_trial_offset < sdam_offset + 8 and sdam_offset < sdam_trial_offset + 2),
+             f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps boot mailbox {sdam_offset:#x}..{sdam_offset + 7:#x}')
+        need(not (sdam_trial_offset < sdam_stage_offset + 2 and sdam_stage_offset < sdam_trial_offset + 2),
+             f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps boot stage {sdam_stage_offset:#x}..{stage_end:#x}')
+        if poll_off is not None:
+            need(not (sdam_trial_offset < poll_off + 8 and poll_off < sdam_trial_offset + 2),
+                 f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps sleep forensics {poll_off:#x}..{poll_off + 7:#x}')
+        if rtc_off is not None:
+            need(not (sdam_trial_offset < rtc_off + 4 and rtc_off < sdam_trial_offset + 2),
+                 f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps RTC offset {rtc_off:#x}..{rtc_off + 3:#x}')
+        if reboot_off is not None:
+            need(not (sdam_trial_offset <= reboot_off < sdam_trial_offset + 2),
+                 f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps reboot_reason {reboot_off:#x}')
     sdam_of_suffix = pick('sdam_of_suffix')
     need(isinstance(sdam_of_suffix, str) and sdam_of_suffix and not sdam_of_suffix.startswith('/')
          and not any(c.isspace() for c in sdam_of_suffix),
@@ -213,6 +234,7 @@ def load_board_config(board_path, gop_path=None):
         sdam_ppid=sdam_ppid,
         sdam_offset=sdam_offset,
         sdam_stage_offset=sdam_stage_offset,
+        sdam_trial_offset=sdam_trial_offset,
         sdam_of_suffix=sdam_of_suffix,
         sdam_header_offset=sdam_header_offset,
         sdam_header_value=sdam_header_value,

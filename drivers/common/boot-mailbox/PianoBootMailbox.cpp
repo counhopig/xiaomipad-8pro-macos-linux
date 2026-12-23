@@ -5,6 +5,7 @@
 //   - sdam-ppid (u64, required, 0x001..0xFFF)
 //   - sdam-offset (u64, required, 0x40..0x78)
 //   - sdam-stage-offset (u64, optional, 0x45..0x7E): 2-byte boot-stage marker (+0 current, +1 previous)
+//   - sdam-trial-offset (u64, optional, 0x45..0x7E): 2-byte trial ack pair ([val, ~val])
 //   - installed-os (u32 LE, optional, default 0): bit STAGE0_ID_* bitmap written
 //     by UEFI DarwinLoader once per boot.
 //
@@ -110,6 +111,7 @@ private:
     IOLock   *fLock;
     uint16_t  fSdamPpid;
     uint8_t   fSdamOffset;
+    uint8_t   fSdamTrialOffset;
     uint32_t  fInstalledOs;
     bool      fFastbootPending;
     bool      fPmJoined;
@@ -173,10 +175,12 @@ bool PianoBootMailbox::start(IOService *provider)
     uint64_t ppid = 0;
     uint64_t offset = 0;
     uint64_t stageOffset = 0;
+    uint64_t trialOffset = 0;
     uint32_t installedOs = 0;
     const bool hasPpid = readDtU64(node, "sdam-ppid", ppid);
     const bool hasOffset = readDtU64(node, "sdam-offset", offset);
     const bool hasStageOffset = readDtU64(node, "sdam-stage-offset", stageOffset);
+    const bool hasTrialOffset = readDtU64(node, "sdam-trial-offset", trialOffset);
     (void)readDtU32(node, "installed-os", installedOs);
     node->release();
 
@@ -191,6 +195,15 @@ bool PianoBootMailbox::start(IOService *provider)
 
     fSdamPpid = static_cast<uint16_t>(ppid);
     fSdamOffset = static_cast<uint8_t>(offset);
+    fSdamTrialOffset = 0;
+    if (hasTrialOffset && trialOffset <= 0xFFULL &&
+        stage0_sdam_trial_valid_offset(static_cast<stage0_u8>(trialOffset)) &&
+        !(trialOffset < offset + STAGE0_SDAM_BYTES && offset < trialOffset + STAGE0_SDAM_TRIAL_BYTES)) {
+        fSdamTrialOffset = static_cast<uint8_t>(trialOffset);
+    } else if (hasTrialOffset) {
+        IOLog("PianoBootMailbox: ignoring invalid sdam-trial-offset 0x%llx\n",
+              static_cast<unsigned long long>(trialOffset));
+    }
     fInstalledOs = installedOs;
     fFastbootPending = false;
     setProperty("have-android", piano_boot_have_android(fInstalledOs) ? kOSBooleanTrue : kOSBooleanFalse);
@@ -277,6 +290,7 @@ void PianoBootMailbox::free()
 {
     fSdamPpid = 0;
     fSdamOffset = 0;
+    fSdamTrialOffset = 0;
     fInstalledOs = 0;
     fFastbootPending = false;
     if (fLock) {
@@ -364,8 +378,17 @@ IOReturn PianoBootMailbox::setProperties(OSObject *properties)
         IOLockLock(fLock);
         const struct stage0_sdam_io io = sdamIo();
         const int rc = stage0_sdam_guard_clear(&io);
+        int trialRc = 0;
+        if (rc == 0 && fSdamTrialOffset != 0) {
+            trialRc = stage0_sdam_trial_ack(&io, fSdamTrialOffset);
+            if (trialRc > 0) {
+                IOLog("PianoBootMailbox: trial-ack ok\n");
+            } else if (trialRc < 0) {
+                IOLog("PianoBootMailbox: trial-ack failed (%d)\n", trialRc);
+            }
+        }
         IOLockUnlock(fLock);
-        if (rc == 0) {
+        if (rc == 0 && trialRc >= 0) {
             IOLog("PianoBootMailbox: clear-attempts ok\n");
             return kIOReturnSuccess;
         }

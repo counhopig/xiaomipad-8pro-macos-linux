@@ -114,12 +114,16 @@ def native(work):
     sdam_header_offset = stage0['sdam_header_offset']
     sdam_header_b64 = base64.b64encode(bytes([stage0['sdam_header_value']])).decode('ascii')
     sdam_offset = stage0['sdam_offset']
+    sdam_trial_offset = stage0['sdam_trial_offset']
+    if sdam_trial_offset is None:
+        raise ValueError(f'{board}: missing sdam_trial_offset in [boot.stage0]')
     options = json.loads((work / 'options.json').read_text())
     seconds = options['session_seconds']
     (root / 'etc/installer-board').write_text(
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
         f'SDAM_OF_SUFFIX={sdam_of_suffix}\nSDAM_HEADER_OFFSET={sdam_header_offset}\n'
-        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={sdam_offset}\nSESSION_SECONDS={seconds}\n')
+        f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={sdam_offset}\n'
+        f'SDAM_TRIAL_OFFSET={sdam_trial_offset}\nSESSION_SECONDS={seconds}\n')
     runnable(root)
     newc(root, work / 'initramfs.cpio.gz')
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')

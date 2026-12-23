@@ -778,6 +778,49 @@ static void test_picker_layout_touch_and_assets(void)
     }
 }
 
+static void test_trial_ack_separated_from_guard_clear(void)
+{
+    stage0_u8 sdam_regs[128];
+    struct stage0_sdam_io sdam = { bm_sdam_read8, bm_sdam_write8, sdam_regs, 0x50U };
+    struct stage0_guard g = { 1U, 1U, 1U, 1U };
+    memset(sdam_regs, 0, sizeof(sdam_regs));
+    sdam_regs[0x44] = 0x04U;
+    assert(stage0_sdam_guard_write(&sdam, &g) == 0);
+
+    /* Guard clear must NOT acknowledge or disturb the separate trial ack pair. */
+    const stage0_u8 trial_off = 0x7DU;
+    stage0_u8 nonce = 0U;
+    int acked = 0;
+    assert(stage0_sdam_trial_write_pending(&sdam, trial_off, 0x00U) == -1);
+    assert(stage0_sdam_trial_write_pending(&sdam, trial_off, 0x80U) == -1);
+    assert(stage0_sdam_trial_write_pending(&sdam, 0x44U, 0x2AU) == -1);
+    assert(stage0_sdam_trial_write_pending(&sdam, 0x7FU, 0x2AU) == -1);
+    assert(stage0_sdam_trial_write_pending(&sdam, trial_off, 0x2AU) == 0);
+    assert(stage0_sdam_trial_read(&sdam, trial_off, &nonce, &acked) == 1 && nonce == 0x2AU && acked == 0);
+
+    /* Simulate firmware Fastboot recovery calling stage0_sdam_guard_clear(). */
+    assert(stage0_sdam_guard_clear(&sdam) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 0 && g.launcher == 0U && g.macos == 0U && g.linux_os == 0U);
+    assert(stage0_sdam_trial_read(&sdam, trial_off, &nonce, &acked) == 1 && nonce == 0x2AU && acked == 0);
+
+    /* Only macOS boot-ok calls stage0_sdam_trial_ack(); it transitions pending -> acked once. */
+    assert(stage0_sdam_trial_ack(&sdam, trial_off) == 1);
+    assert(stage0_sdam_trial_read(&sdam, trial_off, &nonce, &acked) == 1 && nonce == 0x2AU && acked == 1);
+    assert(stage0_sdam_trial_ack(&sdam, trial_off) == 0);
+
+    /* Absent, zeroed, and corrupt trial bytes are rejected and never acked. */
+    assert(stage0_sdam_trial_clear(&sdam, trial_off) == 0);
+    assert(stage0_sdam_trial_read(&sdam, trial_off, &nonce, &acked) == 0);
+    assert(stage0_sdam_trial_ack(&sdam, trial_off) == 0);
+    sdam_regs[trial_off] = 0x2AU;
+    sdam_regs[trial_off + 1U] = 0x00U;
+    assert(stage0_sdam_trial_read(&sdam, trial_off, &nonce, &acked) == 0);
+    assert(stage0_sdam_trial_ack(&sdam, trial_off) == 0);
+
+    /* Clean reset of test registers. */
+    assert(stage0_sdam_trial_clear(&sdam, trial_off) == 0);
+}
+
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
@@ -787,6 +830,7 @@ int main(int argc, char **argv)
     test_piano_buttons_logic();
     test_installed_os_inventory_and_filtering();
     test_picker_layout_touch_and_assets();
+    test_trial_ack_separated_from_guard_clear();
 
 #ifdef UNIXNU_TOML_SRC
     if (argc == 5) {

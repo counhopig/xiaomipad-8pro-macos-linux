@@ -464,6 +464,17 @@ class Stage0AndBootHookTests(unittest.TestCase):
         self.assertNotIn(reboot_off, stage_range)
         self.assertEqual(stage_range & stock_dt_cells, set())
         self.assertEqual(stage_range & observed_firmware_bytes, set())
+        trial_off = board['sdam_trial_offset']
+        self.assertIsNotNone(trial_off)
+        trial_range = set(range(trial_off, trial_off + 2))
+        self.assertTrue(trial_range.issubset(set(range(0x45, 0x80))))
+        self.assertEqual(trial_range & mailbox_range, set())
+        self.assertEqual(trial_range & stage_range, set())
+        self.assertEqual(trial_range & sleep_range, set())
+        self.assertEqual(trial_range & rtc_range, set())
+        self.assertNotIn(reboot_off, trial_range)
+        self.assertEqual(trial_range & stock_dt_cells, set())
+        self.assertEqual(trial_range & observed_firmware_bytes, set())
 
 
 if __name__ == '__main__':

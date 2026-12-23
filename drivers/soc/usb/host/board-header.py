@@ -27,6 +27,8 @@ def main():
         "RTC offset": (board["rtc"]["sdam_offset"], 4),
         "restart reason": (board["boot"]["menu"]["reboot_reason_offset"], 1),
     }
+    if "sdam_trial_offset" in stage0:
+        taken["trial ack"] = (stage0["sdam_trial_offset"], 2)
     if not 0x45 <= trace <= 0x7f - 3:
         raise SystemExit(f"trace_sdam_offset {trace:#x}: 4 bytes inside SDAM2 0x45..0x7f")
     for name, (first, count) in taken.items():

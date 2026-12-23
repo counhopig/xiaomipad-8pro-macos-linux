@@ -997,10 +997,11 @@ type = "89A12DE1-5E41-4CB3-8B4C-B1441EB5DA38"
 # CVP carveout 0x9cb00000 (radius 7 MiB); first 4 KiB page is the Stage 0/UEFI diagnostic mailbox.
 mailbox_base = 0x9cb00000
 # PMIC SDAM2 (pmk8550 nvram@7100, SID 0, PPID 0x071). Piano firmware uses 0x48/0x49/0x4a, 0x70, 0x72..0x75;
-# this port places its 8-byte mailbox at 0x50..0x57 and 2-byte stage marker at 0x4b..0x4c.
+# this port places its 8-byte mailbox at 0x50..0x57, 2-byte stage marker at 0x4b..0x4c, and 2-byte trial ack at 0x7d..0x7e.
 sdam_ppid = 0x071
 sdam_offset = 0x50
 sdam_stage_offset = 0x4b
+sdam_trial_offset = 0x7d
 sdam_of_suffix = "pmic@0/nvram@7100"
 sdam_header_offset = 0x44
 sdam_header_value = 0x04

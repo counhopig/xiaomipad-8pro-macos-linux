@@ -119,6 +119,23 @@ static inline const char *stage0_boot_stage_name(stage0_u8 val)
 	}
 }
 
+/* ---- PMIC SDAM2 2-byte trial acknowledgement pair ([val, ~val]) ---- */
+
+#define STAGE0_SDAM_TRIAL_BYTES      2u
+#define STAGE0_SDAM_TRIAL_ACK_FLAG   0x80u /* set exclusively by macOS boot-ok mailbox path */
+#define STAGE0_SDAM_TRIAL_NONCE_MASK 0x7Fu
+
+static inline int stage0_sdam_trial_valid_offset(stage0_u8 reg)
+{
+	return reg >= 0x45u &&
+	       ((unsigned)reg + STAGE0_SDAM_TRIAL_BYTES) <= STAGE0_SDAM_MAX_END;
+}
+
+static inline int stage0_sdam_trial_valid_nonce(stage0_u8 nonce)
+{
+	return nonce >= 1u && nonce <= STAGE0_SDAM_TRIAL_NONCE_MASK;
+}
+
 /* Attempt counter slots in `attempts[4]` and pause/fallback thresholds. */
 #define STAGE0_ATTEMPT_BOOT_BIN 0u
 #define STAGE0_MAX_ATTEMPTS     2u
@@ -543,6 +560,123 @@ static inline int stage0_sdam_stage_write(
 	if (io->read8(io->ctx, stage_offset, &rb) != 0 || rb != stage)
 		return -1;
 	return 0;
+}
+
+static inline int stage0_sdam_trial_write_raw_pair(
+	const struct stage0_sdam_io *io,
+	stage0_u8 trial_offset,
+	stage0_u8 val,
+	int clear_when_zero)
+{
+	stage0_u8 reg1, b0, b1;
+
+	if (!io || !io->write8 || !stage0_sdam_trial_valid_offset(trial_offset))
+		return -1;
+	reg1 = (stage0_u8)(trial_offset + 1u);
+	if (clear_when_zero && val == 0u) {
+		b0 = 0u;
+		b1 = 0u;
+		if (io->write8(io->ctx, trial_offset, b0) != 0 ||
+		    io->write8(io->ctx, reg1, b1) != 0)
+			return -1;
+	} else {
+		/* Write complement byte first so a torn write is never paired. */
+		b0 = val;
+		b1 = (stage0_u8)~val;
+		if (io->write8(io->ctx, reg1, b1) != 0 ||
+		    io->write8(io->ctx, trial_offset, b0) != 0)
+			return -1;
+	}
+	if (io->read8) {
+		stage0_u8 rb0 = (stage0_u8)~b0, rb1 = (stage0_u8)~b1;
+
+		if (io->read8(io->ctx, trial_offset, &rb0) != 0 ||
+		    io->read8(io->ctx, reg1, &rb1) != 0)
+			return -1;
+		if (rb0 != b0 || rb1 != b1)
+			return -1;
+	}
+	return 0;
+}
+
+/* Returns 1 if a valid paired trial byte is present (pending or acked), 0 otherwise. */
+static inline int stage0_sdam_trial_read(
+	const struct stage0_sdam_io *io,
+	stage0_u8 trial_offset,
+	stage0_u8 *nonce_out,
+	int *acked_out)
+{
+	stage0_u8 pair[2] = { 0u, 0u };
+	stage0_u8 val = 0u, nonce = 0u;
+
+	if (nonce_out)
+		*nonce_out = 0u;
+	if (acked_out)
+		*acked_out = 0;
+	if (!io || !io->read8 || !stage0_sdam_trial_valid_offset(trial_offset))
+		return 0;
+	if (io->read8(io->ctx, trial_offset, &pair[0]) != 0 ||
+	    io->read8(io->ctx, (stage0_u8)(trial_offset + 1u), &pair[1]) != 0)
+		return 0;
+	if (!stage0_pair_decode(pair[0], pair[1], &val))
+		return 0;
+	nonce = (stage0_u8)(val & STAGE0_SDAM_TRIAL_NONCE_MASK);
+	if (!stage0_sdam_trial_valid_nonce(nonce))
+		return 0;
+	if (nonce_out)
+		*nonce_out = nonce;
+	if (acked_out)
+		*acked_out = (val & STAGE0_SDAM_TRIAL_ACK_FLAG) != 0u ? 1 : 0;
+	return 1;
+}
+
+static inline int stage0_sdam_trial_write_pending(
+	const struct stage0_sdam_io *io,
+	stage0_u8 trial_offset,
+	stage0_u8 nonce)
+{
+	if (!stage0_sdam_trial_valid_nonce(nonce))
+		return -1;
+	return stage0_sdam_trial_write_raw_pair(io, trial_offset, nonce, 0);
+}
+
+static inline int stage0_sdam_trial_clear(
+	const struct stage0_sdam_io *io,
+	stage0_u8 trial_offset)
+{
+	return stage0_sdam_trial_write_raw_pair(io, trial_offset, 0u, 1);
+}
+
+/*
+ * Acknowledge a pending trial token (called exclusively by macOS boot-ok).
+ * Returns:
+ *   1: valid pending token found and acknowledged (nonce | ACK_FLAG verified)
+ *   0: no pending token (absent, already acked, or corrupt) -- nothing written
+ *  -1: invalid args/offset or SDAM I/O failure
+ */
+static inline int stage0_sdam_trial_ack(
+	const struct stage0_sdam_io *io,
+	stage0_u8 trial_offset)
+{
+	stage0_u8 pair[2] = { 0u, 0u };
+	stage0_u8 val = 0u, nonce = 0u;
+
+	if (!io || !io->read8 || !io->write8 || !stage0_sdam_trial_valid_offset(trial_offset))
+		return -1;
+	if (io->read8(io->ctx, trial_offset, &pair[0]) != 0 ||
+	    io->read8(io->ctx, (stage0_u8)(trial_offset + 1u), &pair[1]) != 0)
+		return -1;
+	if (!stage0_pair_decode(pair[0], pair[1], &val))
+		return 0;
+	if ((val & STAGE0_SDAM_TRIAL_ACK_FLAG) != 0u)
+		return 0;
+	nonce = (stage0_u8)(val & STAGE0_SDAM_TRIAL_NONCE_MASK);
+	if (!stage0_sdam_trial_valid_nonce(nonce))
+		return 0;
+	if (stage0_sdam_trial_write_raw_pair(
+		    io, trial_offset, (stage0_u8)(nonce | STAGE0_SDAM_TRIAL_ACK_FLAG), 0) != 0)
+		return -1;
+	return 1;
 }
 
 /* ---- CRC-32 and MMIO primitives for same-boot DRAM handoff (+0x40) ---- */

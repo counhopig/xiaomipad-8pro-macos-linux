@@ -150,6 +150,7 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
     sdam_ppid = stage0.get("sdam_ppid")
     sdam_offset = stage0.get("sdam_offset")
     sdam_stage_offset = stage0.get("sdam_stage_offset")
+    sdam_trial_offset = stage0.get("sdam_trial_offset")
     piano_boot_u64 = []
     if sdam_ppid is not None:
         piano_boot_u64.append(f"sdam-ppid = {sdam_ppid:#x}\n")
@@ -157,6 +158,8 @@ def write_identity_with_tail(src, dst, tail, persistent=False):
         piano_boot_u64.append(f"sdam-offset = {sdam_offset:#x}\n")
     if sdam_stage_offset is not None:
         piano_boot_u64.append(f"sdam-stage-offset = {sdam_stage_offset:#x}\n")
+    if sdam_trial_offset is not None:
+        piano_boot_u64.append(f"sdam-trial-offset = {sdam_trial_offset:#x}\n")
     if piano_boot_u64:
         out = (
             out.rstrip("\n")

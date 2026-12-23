@@ -1221,7 +1221,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         id_cfg = tomllib.loads(id_out.read_text())
         self.assertEqual(id_cfg['adt']['chosen']['piano-boot']['u32'], {'installed-os': 0})
         self.assertEqual(id_cfg['adt']['chosen']['piano-boot']['u64'],
-                         {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x4b})
+                         {'sdam-ppid': 0x71, 'sdam-offset': 0x50, 'sdam-stage-offset': 0x4b, 'sdam-trial-offset': 0x7d})
 
         board_file.write_text(orig_board.replace('settle_us = 200', 'settle_us = 250'))
         self.assertEqual(build_mod['firmware_version'](True), fw0_esp)

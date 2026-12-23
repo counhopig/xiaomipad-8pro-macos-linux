@@ -89,15 +89,28 @@ version)
     umount /run/esp
     ;;
 clear-boot-state)
+    nonce=${2:-1}
+    case "$nonce" in
+        ''|*[!0-9]*) echo "Invalid trial nonce: $nonce" >&2; exit 1 ;;
+    esac
+    [ "$nonce" -ge 1 ] && [ "$nonce" -le 127 ] || { echo "Trial nonce out of range: $nonce" >&2; exit 1; }
     nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
     printf '\000\000\000\000\000\000\001\376' | dd of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
     chk=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
     [ "$chk" = "AAAAAAAAAf4=" ] || { echo "SDAM2 trial sentinel readback mismatch: $chk" >&2; exit 1; }
+    inv=$((255 - nonce))
+    # Write complement first so a torn write is never paired; leave guard bytes untouched.
+    printf "\\$(printf '%03o' "$inv")" | dd of="$nv" bs=1 count=1 seek="$((SDAM_TRIAL_OFFSET + 1))" conv=notrunc status=none
+    printf "\\$(printf '%03o' "$nonce")" | dd of="$nv" bs=1 count=1 seek="$SDAM_TRIAL_OFFSET" conv=notrunc status=none
+    want_trial=$(printf "\\$(printf '%03o' "$nonce")\\$(printf '%03o' "$inv")" | base64 | tr -d '\n')
+    chk_trial=$(dd if="$nv" bs=1 count=2 skip="$SDAM_TRIAL_OFFSET" status=none | base64 | tr -d '\n')
+    [ "$chk_trial" = "$want_trial" ] || { echo "SDAM2 trial token readback mismatch: $chk_trial" >&2; exit 1; }
     rm -f /sys/fs/pstore/* 2>/dev/null || :
     ;;
 clear-sdam-guard)
     nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
     dd if=/dev/zero of="$nv" bs=1 count=8 seek="$SDAM_OFFSET" conv=notrunc status=none
+    dd if=/dev/zero of="$nv" bs=1 count=2 seek="$SDAM_TRIAL_OFFSET" conv=notrunc status=none
     ;;
 set-next-boot)
     # One-shot request [target, ~target] at SDAM_OFFSET+0..+1 (boot/stage0/handoff.h).
@@ -117,7 +130,8 @@ set-next-boot)
 check-default-boot)
     nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
     sdam_b64=$(dd if="$nv" bs=1 count=8 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')
-    printf 'SDAM_B64=%s\nCONSOLE\n' "$sdam_b64"
+    trial_b64=$(dd if="$nv" bs=1 count=2 skip="$SDAM_TRIAL_OFFSET" status=none | base64 | tr -d '\n')
+    printf 'SDAM_B64=%s\nTRIAL_B64=%s\nCONSOLE\n' "$sdam_b64" "$trial_b64"
     cat /sys/fs/pstore/console-ramoops* 2>/dev/null || :
     ;;
 *) echo 'Unknown installer operation' >&2; exit 1 ;;

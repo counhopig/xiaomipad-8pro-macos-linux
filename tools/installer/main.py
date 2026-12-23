@@ -14,6 +14,7 @@ import os
 from pathlib import Path, PurePosixPath
 import re
 import runpy
+import secrets
 import shlex
 import shutil
 import struct
@@ -63,6 +64,9 @@ BOARD_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')
 GOP_TOML = (REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'gop.toml')
 STAGE0_META_MAGIC = b'STAGE0-META-V1\0\0'
 STAGE0_SDAM_BYTES = 8
+STAGE0_SDAM_TRIAL_BYTES = 2
+STAGE0_SDAM_TRIAL_ACK_FLAG = 0x80
+STAGE0_SDAM_TRIAL_NONCE_MASK = 0x7F
 # XNU 0056 timed reset. The first piano desktop trial cleared SDAM2 and reset at 180 s.
 TRIAL_RESET_SECONDS = 180
 TRIAL_BOOT_ARGS = f'piano-reset-after={TRIAL_RESET_SECONDS}'
@@ -76,22 +80,59 @@ REPLACED_ROLLBACK = ('the system was replaced, so the ESP keeps this bundle\'s B
                      'back, run update with the previous installation bundle: it puts that system back and keeps the Data volume')
 
 
-def trial_healthy(report):
-    """boot/installer/device emits the SDAM snapshot before the previous console log."""
-    lines = report.splitlines()
-    if (len(lines) < 2 or not lines[0].startswith('SDAM_B64=') or lines[1] != 'CONSOLE' or
-            any(line.startswith('SDAM_B64=') for line in lines[2:])):
-        return False
-    encoded = lines[0].removeprefix('SDAM_B64=')
+def trial_nonce():
+    """Return a fresh non-zero 7-bit trial nonce (1..127) for SDAM2 trial acknowledgement."""
+    return secrets.randbelow(STAGE0_SDAM_TRIAL_NONCE_MASK) + 1
+
+
+def _decode_strict_b64(encoded, expected_len):
     try:
         raw = base64.b64decode(encoded, validate=True)
     except (ValueError, binascii.Error):
+        return None
+    if len(raw) != expected_len or base64.b64encode(raw).decode('ascii') != encoded:
+        return None
+    return raw
+
+
+def trial_healthy(report, expected_nonce=None):
+    """Require both cleared SDAM2 guard counters AND a matching macOS trial ack token.
+
+    boot/installer/device emits:
+      SDAM_B64=<8-byte base64>
+      TRIAL_B64=<2-byte base64>
+      CONSOLE
+      <previous console log>
+
+    Firmware Fastboot/terminal recovery (PianoBootTerminal.h) clears only the guard
+    counters via stage0_sdam_guard_clear(); only macOS PianoBootMailbox clear-attempts
+    sets STAGE0_SDAM_TRIAL_ACK_FLAG on the pending trial token.
+    """
+    lines = report.splitlines()
+    if (len(lines) < 3 or not lines[0].startswith('SDAM_B64=') or
+            not lines[1].startswith('TRIAL_B64=') or lines[2] != 'CONSOLE' or
+            any(line.startswith(('SDAM_B64=', 'TRIAL_B64=')) for line in lines[3:])):
+        return False
+    raw = _decode_strict_b64(lines[0].removeprefix('SDAM_B64='), STAGE0_SDAM_BYTES)
+    trial_raw = _decode_strict_b64(lines[1].removeprefix('TRIAL_B64='), STAGE0_SDAM_TRIAL_BYTES)
+    if raw is None or trial_raw is None:
         return False
     # handoff.h stage0_sdam_guard_clear writes six literal zeros. An invalid
     # complement (e.g. 00 fe after a torn clear) is not evidence of success.
     # Bytes 0..1 are the independent one-shot request.
-    return (len(raw) == STAGE0_SDAM_BYTES and raw[2:] == bytes(STAGE0_SDAM_BYTES - 2)
-            and base64.b64encode(raw).decode('ascii') == encoded)
+    if raw[2:] != bytes(STAGE0_SDAM_BYTES - 2):
+        return False
+    # Trial ack pair is [val, ~val] with ACK flag (bit 7) set and nonce in 1..127.
+    if (trial_raw[0] ^ trial_raw[1]) != 0xFF:
+        return False
+    if (trial_raw[0] & STAGE0_SDAM_TRIAL_ACK_FLAG) == 0:
+        return False
+    nonce = trial_raw[0] & STAGE0_SDAM_TRIAL_NONCE_MASK
+    if not (1 <= nonce <= STAGE0_SDAM_TRIAL_NONCE_MASK):
+        return False
+    if expected_nonce is not None and nonce != expected_nonce:
+        return False
+    return True
 
 
 def digest(path):
@@ -727,7 +768,8 @@ class Installer:
         )
         self.reconnect()
         self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp)
-        self.channel.run('installer-device clear-boot-state')
+        nonce = trial_nonce()
+        self.channel.run(f'installer-device clear-boot-state {nonce}')
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
@@ -744,7 +786,7 @@ class Installer:
             ) from None
         report = self.channel.run('installer-device check-default-boot')
         (self.work / 'trial-boot-report.log').write_text(report, encoding='utf-8')
-        healthy = trial_healthy(report)
+        healthy = trial_healthy(report, expected_nonce=nonce)
         try:
             self.install_files([(self.kept_menu() or self.file('unixnu_toml'), MENU)], esp)
             if not healthy:
@@ -754,7 +796,8 @@ class Installer:
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
         need(healthy,
-             'RAM UEFI trial did not clear the PMIC SDAM2 guard counters; boot_a was not written')
+             'RAM UEFI trial did not clear the PMIC SDAM2 guard counters and acknowledge the trial; '
+             'boot_a was not written')
         need(digest(boot_target) == boot_sha, 'boot-target.img changed during the RAM UEFI trial')
         return boot_sha
 
@@ -1073,7 +1116,8 @@ class Installer:
                 encoding='utf-8',
             )
             self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp_device)
-            self.channel.run('installer-device clear-boot-state')
+            nonce = trial_nonce()
+            self.channel.run(f'installer-device clear-boot-state {nonce}')
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
             try:
@@ -1083,7 +1127,7 @@ class Installer:
                 raise TimeoutError(f'UEFI trial did not return ({exc}). boot_a is unchanged. '
                                    f'{recovery} on macos_esp before retrying. ESP backups are in {backup}.') from None
             report = self.channel.run('installer-device check-default-boot')
-            healthy = trial_healthy(report)
+            healthy = trial_healthy(report, expected_nonce=nonce)
             if has_toml:
                 self.install_files([(backup / 'unixnu.toml', 'EFI/UniXNU/unixnu.toml')], esp_device)
             else:
@@ -1099,7 +1143,8 @@ class Installer:
                 self.channel.reboot_bootloader()
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
                 need(False,
-                     'UEFI trial did not clear the PMIC SDAM2 guard counters; boot_a was unchanged' +
+                     'UEFI trial did not clear the PMIC SDAM2 guard counters and acknowledge the trial; '
+                     'boot_a was unchanged' +
                      ('; ' + REPLACED_ROLLBACK if replace else ' and backed-up ESP files were restored'))
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
