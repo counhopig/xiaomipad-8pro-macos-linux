@@ -29,6 +29,7 @@
 #include "NativeAdrenoUserClient.h"
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoTunnel.h"
+#include "NativeAdrenoMailboxState.h"
 #include "DisplayHold.h"
 #ifdef ADRENO830_MACOS
 extern "C" bool piano_gpu_diagnostics;
@@ -233,6 +234,8 @@ IOBufferMemoryDescriptor *gFencePageDesc=nullptr;
 volatile NativeAdrenoAbiFencePage *gFencePage=nullptr;
 bool gPollerStarted=false,gMailboxMapped=false;
 uint32_t gMailboxDoorbell;   /* event only */
+uint32_t gMailboxResetWait;  /* event only */
+adreno830::MailboxState<AGXDeviceUserClient> gMailboxState{};
 #ifdef ADRENO830_MACOS
 /* UniXNU-piano (2026-11-12, docs/power.md "Idle wakeups by driver"): the server's pace (board/Sm8750GpuIdle.h). The doorbell's rings
  * are counted (a request found after one is a rung request: the doorbell is trusted once they are the rule), the display's state comes
@@ -538,7 +541,7 @@ extern "C" int native_adreno_residency_line(unsigned slot,bool closed,char *line
 void nativeAdrenoMailboxPoller(void *,wait_result_t)
 {
     thread_set_thread_name(current_thread(),"adreno830-mailbox");
-    uint32_t last=0;
+    uint32_t last=0,seen_epoch=0;
     uint64_t active_until=0;
 #ifdef ADRENO830_MACOS
     uint32_t rings_seen=__atomic_load_n(&gMailboxRings,__ATOMIC_ACQUIRE);
@@ -546,7 +549,8 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
     for(;;) {
         IOLockLock(g.lock);
         /* Nothing to serve: sleep until the render server's connection maps the page (or the doorbell rings). */
-        while(!gMailboxOwner || !gMailboxMapped || !gMailboxWords)IOLockSleep(g.lock,&gMailboxDoorbell,THREAD_UNINT);
+        while(!gMailboxState.hasWordsReady(gMailboxWords!=nullptr))IOLockSleep(g.lock,&gMailboxDoorbell,THREAD_UNINT);
+        gMailboxState.syncEpoch(seen_epoch,last);
 #ifdef ADRENO830_MACOS
         const uint32_t rings_now=__atomic_load_n(&gMailboxRings,__ATOMIC_ACQUIRE);
         const bool should_sleep=sm8750gpu::mailboxShouldSleep(rings_now,rings_seen,gMailboxWords[1],last,gMailboxWords[2]);
@@ -566,10 +570,14 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
 #endif
             IOLockSleepDeadline(g.lock,&gMailboxDoorbell,deadline,THREAD_UNINT);
         }
-        AGXDeviceUserClient *owner=gMailboxOwner;
-        if(owner)owner->retain();
+        AGXDeviceUserClient *owner=gMailboxState.beginPoller(gMailboxWords!=nullptr);
+        if(!owner) {
+            IOLockUnlock(g.lock);
+            continue;
+        }
+        gMailboxState.syncEpoch(seen_epoch,last);
+        owner->retain();
         IOLockUnlock(g.lock);
-        if(!owner)continue;
 #ifdef ADRENO830_MACOS
         const uint32_t rings=__atomic_load_n(&gMailboxRings,__ATOMIC_ACQUIRE);
         const bool rang=rings!=rings_seen;
@@ -612,6 +620,9 @@ void nativeAdrenoMailboxPoller(void *,wait_result_t)
             __asm__ volatile("dmb sy" ::: "memory");
         }
         owner->release();
+        IOLockLock(g.lock);
+        if(gMailboxState.endPoller())IOLockWakeup(g.lock,&gMailboxResetWait,false);
+        IOLockUnlock(g.lock);
     }
 }
 
@@ -698,6 +709,11 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
             decoder=NativeAdrenoDecoderClient(true,cs_identity_get(process));
     }
 #endif
+    /* Allocate the mailbox descriptor outside g.lock (avoid wired allocations under lock). */
+    IOBufferMemoryDescriptor *spareMailbox=nullptr;
+    if(!kernel && render_server && !__atomic_load_n(&gMailbox,__ATOMIC_ACQUIRE))
+        spareMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
+    AGXDeviceUserClient *oldMailbox=nullptr;
     IOLockLock(g.lock);
     /* An in-flight recovery or render-server close ends with a wakeup (the gate reopened or lost, the connection gone); only a signal
      * to the opener ends the wait otherwise. */
@@ -723,6 +739,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
     if(status) {
         if(orphanBusy)noteMountFailure(1,kIOReturnBusy,0);
         IOLockUnlock(g.lock);
+        if(spareMailbox)spareMailbox->release();
         delete box;IOLockFree(lock);
         return status;
     }
@@ -746,6 +763,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
                 if(status!=kIOReturnSuccess) {
                     if(orphanBusy)noteMountFailure(1,kIOReturnBusy,0);
                     IOLockUnlock(g.lock);
+                    if(spareMailbox)spareMailbox->release();
                     delete box;IOLockFree(lock);
                     return status;
                 }
@@ -801,23 +819,34 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
     }
     /* The mailbox page and its server thread belong to the render server's connection in slot 0 only. */
     if(!status && terms.mailbox) {
-        if(!gMailbox) {
-            gMailbox=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,4096,4096);
-            if(gMailbox)gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());
+        if(!gMailbox && spareMailbox) {
+            __atomic_store_n(&gMailbox,spareMailbox,__ATOMIC_RELEASE);
+            gMailboxWords=static_cast<volatile uint32_t *>(gMailbox->getBytesNoCopy());
+            spareMailbox=nullptr;
         }
+        while(!gMailboxState.canStartReset())
+            IOLockSleep(g.lock,&gMailboxResetWait,THREAD_UNINT);
+        retain();
+        oldMailbox=gMailboxState.beginReset(this);
+        gMailboxOwner=gMailboxState.owner;
+        gMailboxMapped=gMailboxState.mapped;
+        while(!gMailboxState.canFinishReset())
+            IOLockSleep(g.lock,&gMailboxResetWait,THREAD_UNINT);
         if(gMailboxWords) {
             memset(const_cast<uint32_t *>(gMailboxWords),0,4096);
             gMailboxWords[0]=NativeAdrenoMailboxMagic;
-            gMailboxMapped=false;
             if(!gPollerStarted) {
                 thread_t thread=nullptr;
                 if(kernel_thread_start(nativeAdrenoMailboxPoller,nullptr,&thread)==KERN_SUCCESS) {thread_deallocate(thread);gPollerStarted=true;}
             }
         }
-        if(gMailboxOwner)gMailboxOwner->release();
-        retain();gMailboxOwner=this;
+        gMailboxState.endReset();
+        IOLockWakeup(g.lock,&gMailboxResetWait,false);
+        IOLockWakeup(g.lock,&gMailboxDoorbell,true);
     }
     IOLockUnlock(g.lock);
+    if(oldMailbox)oldMailbox->release();
+    if(spareMailbox)spareMailbox->release();
     if(box)delete box;
     if(lock)IOLockFree(lock);
     return status;
@@ -852,7 +881,7 @@ IOReturn AGXDeviceUserClient::clientClose()
     dropViews(0);
     AGXDeviceUserClient *mailbox=nullptr;
     IOLockLock(g.lock);
-    if(gMailboxOwner==this) {mailbox=gMailboxOwner;gMailboxOwner=nullptr;gMailboxMapped=false;}
+    if(gMailboxState.clearOwner(this)) {mailbox=this;gMailboxOwner=nullptr;gMailboxMapped=false;}
     if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);
     IOLockUnlock(g.lock);
     if(lock_) {
