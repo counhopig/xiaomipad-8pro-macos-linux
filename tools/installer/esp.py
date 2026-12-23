@@ -1,0 +1,116 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""ESP mount, inspection, atomic write, and verified removal helpers over the RAM installer."""
+from contextlib import contextmanager
+import hashlib
+import os
+from pathlib import Path, PurePosixPath
+import tempfile
+
+
+def _sha256_file(path):
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _need(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+class Esp:
+    def __init__(self, channel, device, disk, mountpoint='/run/esp'):
+        self.channel = channel
+        self.device = device
+        self.disk = disk
+        self.mountpoint = mountpoint
+
+    def _umount(self):
+        self.channel.run(f'if grep -q " {self.mountpoint} " /proc/mounts; then umount {self.mountpoint}; fi')
+
+    @contextmanager
+    def mount_ro(self):
+        self.channel.run(f'mkdir -p {self.mountpoint} && mount -t vfat -o ro {self.device} {self.mountpoint}')
+        try:
+            yield self
+        finally:
+            self._umount()
+
+    @contextmanager
+    def mount_rw(self):
+        self.channel.run(f'blockdev --setrw {self.disk}')
+        self.channel.run(f'mkdir -p {self.mountpoint} && mount -t vfat -o rw {self.device} {self.mountpoint}')
+        try:
+            yield self
+        finally:
+            self._umount()
+
+    def exists(self, rel):
+        return self.channel.run(f'if [ -f {self.mountpoint}/{rel} ]; then echo present; fi') == 'present'
+
+    def fetch(self, rel, local):
+        sha = self.channel.run(f'sha256sum {self.mountpoint}/{rel}').split()[0]
+        self.channel.download(f'{self.mountpoint}/{rel}', local)
+        _need(_sha256_file(local) == sha, f'{rel} backup transfer mismatch')
+        return Path(local)
+
+    def write_bytes(self, rel, data, *, mount=True):
+        name = PurePosixPath(rel).name
+        staged = f'/run/{name}.NEW'
+        with tempfile.NamedTemporaryFile(delete=False) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(data)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        try:
+            want_sha = _sha256_file(tmp_path)
+            self.channel.upload(tmp_path, staged)
+            _need(self.channel.run(f'sha256sum {staged}').split()[0] == want_sha, f'{rel} transfer mismatch')
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
+        def _commit():
+            parent = PurePosixPath(rel).parent.as_posix()
+            self.channel.run(f'mkdir -p {self.mountpoint}/{parent}')
+            self.channel.run(
+                f'cp {staged} {self.mountpoint}/{rel}.NEW && sync && '
+                f'mv {self.mountpoint}/{rel}.NEW {self.mountpoint}/{rel} && sync'
+            )
+            _need(self.channel.run(f'sha256sum {self.mountpoint}/{rel}').split()[0] == want_sha,
+                  f'{rel} update readback mismatch')
+
+        if mount:
+            with self.mount_rw():
+                _commit()
+        else:
+            _commit()
+
+    def install_files(self, files):
+        for local, target in files:
+            staged = f'/run/{PurePosixPath(target).name}'
+            self.channel.upload(local, staged)
+            _need(self.channel.run(f'sha256sum {staged}').split()[0] == _sha256_file(local),
+                  f'{target} transfer mismatch')
+        with self.mount_rw():
+            for local, target in files:
+                parent = PurePosixPath(target).parent.as_posix()
+                staged = f'/run/{PurePosixPath(target).name}'
+                self.channel.run(f'mkdir -p {self.mountpoint}/{parent}')
+                self.channel.run(
+                    f'cp {staged} {self.mountpoint}/{target}.NEW && sync && '
+                    f'mv {self.mountpoint}/{target}.NEW {self.mountpoint}/{target} && sync'
+                )
+                _need(self.channel.run(f'sha256sum {self.mountpoint}/{target}').split()[0] == _sha256_file(local),
+                      f'{target} readback mismatch')
+
+    def remove(self, rels, *, mount=True, verify=False):
+        def _do_remove():
+            for rel in rels:
+                self.channel.run(f'rm -f {self.mountpoint}/{rel} && sync')
+                if verify:
+                    _need(not self.exists(rel), f'Failed to remove {self.mountpoint}/{rel}')
+
+        if mount:
+            with self.mount_rw():
+                _do_remove()
+        else:
+            _do_remove()

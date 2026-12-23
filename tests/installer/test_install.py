@@ -2465,6 +2465,105 @@ class Acceptance(unittest.TestCase):
                          (app.manifest['root_code_sha256'].lower() + '\n').encode('ascii'))
         self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app.channel.files)
 
+    def test_update_cross_version_resume_after_system_commit_skips_stream(self):
+        # Cross-version upgrade (old ESP VERSION root_code_sha256 != target) interrupted
+        # right after SYSTEM_COMMITTED. Retry must perform ZERO APFS STREAM writes while
+        # still dropping BOOT.PREV.*, updating ESP/VERSION/boot_a, and clearing UPDATE.TXN.
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle, manifest = self.make_bundle('android-macos', self.root / 'bundle-xver-resume')
+        (bundle / 'uefi_esp').write_bytes(other_uefi)
+        manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle / 'install.json').write_text(json.dumps(manifest))
+
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        app.args.work = app.work = self.root / 'xver-resume'
+        old_root_code = '0' * 64
+        app.channel.version = dict(
+            version='old-version',
+            root_code_sha256=old_root_code,
+            disk_bytes=manifest['disk_bytes'],
+        )
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'old-system prev payload'
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = (old_root_code + '\n').encode('ascii')
+        app.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'] = json.dumps(
+            main.make_update_txn('SYSTEM_COMMITTED', manifest, replace_system=True, previous_root_code=old_root_code)
+        ).encode('utf-8')
+        live_before = app.channel.live['boot_a']
+        self.run_app(app)
+        streamed = [c for c in app.channel.commands if c.startswith('STREAM ')]
+        self.assertEqual(streamed, [])
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/VERSION'], app.file('version').read_bytes())
+        self.assertEqual(app.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], app.file('uni_xnu_efi').read_bytes())
+        self.assertNotEqual(app.channel.live['boot_a'], live_before)
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in app.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in app.channel.files)
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app.channel.files)
+
+    def test_update_refuses_txn_from_different_build_with_same_version_and_root_code(self):
+        bundle_a, manifest_a = self.make_bundle('android-macos', self.root / 'bundle-txn-a')
+        bundle_b, manifest_b = self.make_bundle('android-macos', self.root / 'bundle-txn-b')
+        # Same version & root_code_sha256, different payload (BOOT.BIN).
+        alt_payload = b'different-boot-bin-same-version'
+        (bundle_b / 'payload').write_bytes(alt_payload)
+        manifest_b['files']['payload']['bytes'] = len(alt_payload)
+        manifest_b['files']['payload']['sha256'] = sha(alt_payload)
+        (bundle_b / 'install.json').write_text(json.dumps(manifest_b))
+        self.assertEqual(manifest_a['version'], manifest_b['version'])
+        self.assertEqual(manifest_a['root_code_sha256'], manifest_b['root_code_sha256'])
+
+        app = self.app(action='update', apply=True, layout='android-macos', bundle=bundle_b)
+        app.args.work = app.work = self.root / 'txn-diff-payload'
+        app.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'] = json.dumps(
+            main.make_update_txn('SYSTEM_COMMITTED', manifest_a, replace_system=True)
+        ).encode('utf-8')
+        with self.assertRaisesRegex(ValueError, 'another bundle'):
+            self.run_app(app)
+        self.assertFalse(self.writes(app))
+
+    def test_update_aborts_before_boot_a_flash_when_trial_menu_cleanup_fails(self):
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle, manifest = self.make_bundle('android-macos', self.root / 'bundle-cleanup-fail')
+        (bundle / 'uefi_esp').write_bytes(other_uefi)
+        manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle / 'install.json').write_text(json.dumps(manifest))
+
+        for fail_mode in ('mount_fail', 'rm_fail', 'still_present'):
+            with self.subTest(fail_mode=fail_mode):
+                app = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+                app.args.work = app.work = self.root / f'cleanup-fail-{fail_mode}'
+                # No pre-existing unixnu.toml so cleanup takes the esp.remove([MENU], verify=True) branch.
+                del app.channel.files['/run/esp/' + main.MENU]
+                live_before = app.channel.live['boot_a']
+                orig_run = app.channel.run
+                trial_done = False
+
+                def inject_failure(command, **kwargs):
+                    nonlocal trial_done
+                    if command == 'installer-device check-default-boot':
+                        trial_done = True
+                    if trial_done:
+                        if fail_mode == 'mount_fail' and 'mount -t vfat -o rw' in command:
+                            raise RuntimeError('simulated mount failure')
+                        if fail_mode == 'rm_fail' and command == f'rm -f /run/esp/{main.MENU} && sync':
+                            raise RuntimeError('simulated rm failure')
+                        if fail_mode == 'still_present' and command == f'rm -f /run/esp/{main.MENU} && sync':
+                            return ''  # Pretend rm silently failed without removing file.
+                    return orig_run(command, **kwargs)
+
+                app.channel.run = inject_failure
+                with self.assertRaises((RuntimeError, ValueError)):
+                    self.run_app(app)
+                self.assertEqual(app.channel.live['boot_a'], live_before)
+                self.assertFalse([c for c in app.fb.commands if 'flash' in c and c[-2] == 'boot_a'])
+
     def test_interrupted_trial_menu_refuses_before_writing_system(self):
         other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
         other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),

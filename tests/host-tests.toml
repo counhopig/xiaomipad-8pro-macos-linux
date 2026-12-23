@@ -1211,6 +1211,11 @@ paths = ["tests/installer/test_install.py", "tools/installer/", "tools/installer
 run = "python3 tests/installer/test_install.py"
 
 [[test]]
+name = "installer-transaction"
+paths = ["tests/installer/test_transaction.py", "tools/installer/transaction.py", "tools/installer/esp.py", "tools/installer/trial.py", "tools/installer/recovery.py"]
+run = "python3 tests/installer/test_transaction.py"
+
+[[test]]
 name = "installer-transport"
 paths = ["tests/installer/test_transport.py", "tools/installer/", "boot/installer/server", "boot/installer/init"]
 run = "python3 tests/installer/test_transport.py"
