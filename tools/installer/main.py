@@ -596,14 +596,6 @@ class Installer:
     def _esp(self, esp_device):
         return Esp(self.channel, esp_device, CFG['disk'])
 
-    def esp_has(self, rel):
-        """The ESP mounted at /run/esp has the file REL."""
-        return Esp(self.channel, '', CFG['disk']).exists(rel)
-
-    def fetch_esp(self, rel, local):
-        """Copy REL from the ESP mounted at /run/esp to LOCAL, checked against its SHA-256 on the tablet."""
-        return Esp(self.channel, '', CFG['disk']).fetch(rel, local)
-
     def _write_esp_bytes(self, rel, data, esp_device, *, mount=True):
         """Stage DATA in RAM, verify SHA-256, and atomically replace /run/esp/REL with sync."""
         self._esp(esp_device).write_bytes(rel, data, mount=mount)
@@ -627,13 +619,11 @@ class Installer:
         tablet's identity and the user's menu configuration, copied into KEPT. Every installation writes an identity, so
         an ESP without a readable one is an installation stopped before it wrote the identity back: refused."""
         kept.mkdir(parents=True, exist_ok=True)
-        self.channel.run(f'mkdir -p /run/esp; mount -t vfat -o ro {CFG["disk"]}{self.table.part("macos_esp").number} /run/esp')
-        try:
-            existing = (self.fetch_esp(identity.FILE, kept / 'IDENTITY.BIN.prev').read_bytes()
-                        if self.esp_has(identity.FILE) else None)
-            menu = self.fetch_esp(MENU, kept / 'unixnu.toml') if self.esp_has(MENU) else None
-        finally:
-            self.channel.run('if grep -q " /run/esp " /proc/mounts; then umount /run/esp; fi')
+        device = CFG['disk'] + str(self.table.part('macos_esp').number)
+        with self._esp(device).mount_ro() as esp:
+            existing = (esp.fetch(identity.FILE, kept / 'IDENTITY.BIN.prev').read_bytes()
+                        if esp.exists(identity.FILE) else None)
+            menu = esp.fetch(MENU, kept / 'unixnu.toml') if esp.exists(MENU) else None
         refusal = ('The ESP {}; an installation that keeps Android and Linux keeps the tablet\'s identity, so nothing was '
                    'written. If an earlier installation stopped after rewriting the ESP, finish it with tools/install '
                    'resume, its --bundle and --work, and --execute')

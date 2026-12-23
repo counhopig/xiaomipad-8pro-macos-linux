@@ -812,6 +812,14 @@ class Acceptance(unittest.TestCase):
             finally:
                 self.assertEqual(serial.call_count, expected_reconnects)
 
+    def test_esp_read_only_unmount_uses_installer_applet(self):
+        channel = self.app().channel
+        esp = main.Esp(channel, '/dev/esp', CFG['disk'])
+        with self.assertRaisesRegex(RuntimeError, 'read failed'):
+            with esp.mount_ro():
+                raise RuntimeError('read failed')
+        self.assertEqual(channel.commands[-1], 'umount /run/esp')
+
     def test_esp_mount_preserves_disk_protection(self):
         self.enterContext(contextlib.redirect_stdout(self.log))
         for initial in (True, False):
@@ -837,7 +845,9 @@ class Acceptance(unittest.TestCase):
                                 raise RuntimeError(failure)
                     self.assertEqual(channel.read_only, initial)
                     if failure != 'mount':
-                        self.assertIn('umount /run/esp', channel.commands[-2 if initial else -1])
+                        self.assertEqual('umount /run/esp', channel.commands[-2 if initial else -1])
+                    else:
+                        self.assertFalse(any('umount' in cmd for cmd in channel.commands))
                     if initial:
                         self.assertEqual(channel.commands[-1], 'blockdev --setro ' + CFG['disk'])
 

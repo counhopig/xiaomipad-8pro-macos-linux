@@ -25,7 +25,7 @@ class Esp:
         self.mountpoint = mountpoint
 
     def _umount(self):
-        self.channel.run(f'if grep -q " {self.mountpoint} " /proc/mounts; then umount {self.mountpoint}; fi')
+        self.channel.run(f'umount {self.mountpoint}')
 
     @contextmanager
     def mount_ro(self):
