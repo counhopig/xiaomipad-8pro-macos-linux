@@ -1189,6 +1189,11 @@ paths = ["userland/menubar/StatusFormat.h", "userland/menubar/tests/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/format_test.c -lm -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "menubar-thermal-keys"
+paths = ["userland/menubar/SystemMetrics.m", "drivers/soc/thermal/Sm8750Thermal.cpp", "userland/menubar/tests/thermal_keys_test.py"]
+run = "python3 userland/menubar/tests/thermal_keys_test.py"
+
+[[test]]
 name = "video-service-info"
 paths = ["userland/video-service/", "drivers/soc/video/", "boards/piano/board.toml", "pins/vendor-firmware.lock.toml"]
 run = "python3 userland/video-service/tests/test_info.py"

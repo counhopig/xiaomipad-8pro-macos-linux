@@ -451,7 +451,7 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
             snprintf(curKey, sizeof(curKey), "cpu%u-current-khz", d);
             snprintf(maxKey, sizeof(maxKey), "cpu%u-max-khz", d);
             snprintf(ceilKey, sizeof(ceilKey), "cpu%u-ceiling-khz", d);
-            snprintf(hotKey, sizeof(hotKey), "cpu%u-hottest-deci-c", d);
+            snprintf(hotKey, sizeof(hotKey), "cpu%u-temp-deci-c", d);
             CFStringRef cfCur = CFStringCreateWithCString(kCFAllocatorDefault, curKey, kCFStringEncodingUTF8);
             CFStringRef cfMax = CFStringCreateWithCString(kCFAllocatorDefault, maxKey, kCFStringEncodingUTF8);
             CFStringRef cfCeil = CFStringCreateWithCString(kCFAllocatorDefault, ceilKey, kCFStringEncodingUTF8);
