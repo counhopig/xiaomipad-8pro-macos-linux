@@ -32,6 +32,7 @@
 #include "OutputVolume.h"
 #include "AudioControl.h"
 #include "AudioControlNotification.h"
+#include "AudioNotificationPort.h"
 #include "AudioCapture.h"
 #include "AudioDataSource.h"
 #include "AudioLevelDictionary.h"
@@ -172,8 +173,8 @@ class Sm8750AudioUserClient : public IOUserClient {
     typedef IOUserClient super;
     Sm8750AudioDevice *device;
     bool startedIO;
-    mach_port_t notificationPort = MACH_PORT_NULL;
-    io_user_reference_t notificationRefCon = 0;
+    IOLock *notificationLock = nullptr;
+    sm8750audio::NotificationPortSlot<mach_port_t, io_user_reference_t> notification;
 public:
     bool start(IOService *provider) override;
     void free() override;
@@ -677,12 +678,24 @@ void Sm8750AudioDevice::run() {
 
 bool Sm8750AudioUserClient::start(IOService *provider) {
     device = OSDynamicCast(Sm8750AudioDevice, provider);
-    if (!device || !super::start(provider)) return false;
+    if (!device) return false;
+    if (!notificationLock) {
+        notificationLock = IOLockAlloc();
+        if (!notificationLock) return false;
+    }
+    if (!super::start(provider)) return false;
     device->publish(this);
     return true;
 }
 
 IOReturn Sm8750AudioUserClient::clientClose() {
+    mach_port_t old = MACH_PORT_NULL;
+    if (notificationLock) {
+        IOLockLock(notificationLock);
+        old = notification.close();
+        IOLockUnlock(notificationLock);
+    }
+    if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
     if (startedIO && device) device->stopIO();
     startedIO = false;
     if (!isInactive()) terminate();
@@ -690,11 +703,14 @@ IOReturn Sm8750AudioUserClient::clientClose() {
 }
 
 void Sm8750AudioUserClient::free() {
-    if (notificationPort != MACH_PORT_NULL) {
-        IOUserClient::releaseNotificationPort(notificationPort);
-        notificationPort = MACH_PORT_NULL;
+    if (notificationLock) {
+        IOLockLock(notificationLock);
+        const mach_port_t old = notification.close();
+        IOLockUnlock(notificationLock);
+        if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
+        IOLockFree(notificationLock);
+        notificationLock = nullptr;
     }
-    notificationRefCon = 0;
     super::free();
 }
 
@@ -748,12 +764,15 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
         return kIOReturnSuccess;
     case 4: {                                              // SetNominalSampleRate: the one rate there is
         int64_t rate = 0;
-        if (a->structureInputSize == sizeof rate) memcpy(&rate, a->structureInput, sizeof rate);
+        if (a->structureInputSize == sizeof rate) {
+            if (!a->structureInput) return kIOReturnBadArgument;
+            memcpy(&rate, a->structureInput, sizeof rate);
+        }
         return rate == fixed64(Rate) ? kIOReturnSuccess : kIOReturnUnsupported;
     }
     case 5: {                                              // SetStreamCurrentFormat: only the published format
         struct { int64_t rate; uint32_t id, flags, bytesPerPacket, framesPerPacket, bytesPerFrame, channels, bits, reserved; } f;
-        if (a->scalarInputCount < 1 || a->structureInputSize != sizeof f) return kIOReturnBadArgument;
+        if (a->scalarInputCount < 1 || a->structureInputSize != sizeof f || !a->structureInput) return kIOReturnBadArgument;
         memcpy(&f, a->structureInput, sizeof f);
         return f.rate == fixed64(Rate) && f.id == FormatLinearPCM && f.channels == device->channels() && f.bits == 16
             ? kIOReturnSuccess : kIOReturnUnsupported;
@@ -779,28 +798,30 @@ IOReturn Sm8750AudioUserClient::setProperties(OSObject *properties) {
 }
 
 mach_msg_return_t Sm8750AudioUserClient::sendControlNotification(uint32_t controlID, uint32_t applied) {
-    mach_port_t port = notificationPort;
-    if (port == MACH_PORT_NULL) return MACH_SEND_INVALID_DEST;
-    Sm8750Audio2NotificationMessage message;
-    sm8750_audio_control_notification(&message, port, controlID, applied);
-    return mach_msg_send_from_kernel(&message.header, message.header.msgh_size);
+    if (!notificationLock) return MACH_SEND_INVALID_DEST;
+    mach_msg_return_t result = MACH_SEND_INVALID_DEST;
+    IOLockLock(notificationLock);
+    // Leaf lock: mach_msg_send_from_kernel only interacts with Mach IPC and never re-enters this client.
+    notification.withActive([&](mach_port_t port, io_user_reference_t) {
+        Sm8750Audio2NotificationMessage message;
+        sm8750_audio_control_notification(&message, port, controlID, applied);
+        result = mach_msg_send_from_kernel(&message.header, message.header.msgh_size);
+    });
+    IOLockUnlock(notificationLock);
+    return result;
 }
 
 IOReturn Sm8750AudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) {
     if (type != 0) return kIOReturnBadArgument;
-    if (port != MACH_PORT_NULL) {
-        if (notificationPort != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(notificationPort);
-        notificationRefCon = refCon;
-        __sync_synchronize();
-        notificationPort = port;
-    } else {
-        mach_port_t old = notificationPort;
-        notificationRefCon = 0;
-        __sync_synchronize();
-        notificationPort = MACH_PORT_NULL;
-        if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
+    if (!notificationLock) {
+        if (port != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(port);
+        return kIOReturnNotReady;
     }
-    return kIOReturnSuccess;
+    IOLockLock(notificationLock);
+    const auto res = notification.set(port, refCon);
+    IOLockUnlock(notificationLock);
+    if (res.toRelease != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(res.toRelease);
+    return res.accepted ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
 // The superclass link is the third word (libkern/c++/OSMetaClass.h: vtable, reserved, superClassLink). The new parent must derive

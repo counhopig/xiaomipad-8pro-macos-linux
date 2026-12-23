@@ -380,6 +380,17 @@ c++ -std=c++17 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-
 '''
 
 [[test]]
+name = "audio-notification-port"
+paths = ["drivers/soc/audio/Sm8750Audio/AudioNotificationPort.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp", "drivers/soc/audio/Sm8750Audio/tests/notification_port_host.cpp"]
+run = '''
+grep -q 'notificationLock = IOLockAlloc()' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+grep -q 'IOLockFree(notificationLock)' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+grep -q 'if (!a->structureInput) return kIOReturnBadArgument;' drivers/soc/audio/Sm8750Audio/Sm8750AudioDevice.cpp
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio/Sm8750Audio drivers/soc/audio/Sm8750Audio/tests/notification_port_host.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "dp-d0"
 paths = ["drivers/soc/dp/"]
 run = '''
