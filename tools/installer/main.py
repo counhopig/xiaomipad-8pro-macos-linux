@@ -921,28 +921,58 @@ class Installer:
         esp = self._esp(esp_device)
         macos_device = CFG['disk'] + str(self.table.part(MACOS_NAME).number)
         has_ext4 = 'ext4_dxe' in self.manifest['files']
+        prev_bin = 'EFI/DARWIN/BOOT.PREV.BIN'
         base_managed = [
-            ('payload', 'EFI/DARWIN/BOOT.BIN', 'EFI/DARWIN/BOOT.PREV.BIN'),
+            ('payload', 'EFI/DARWIN/BOOT.BIN', prev_bin),
             ('version', 'EFI/DARWIN/VERSION', None),
             ('uni_xnu_efi', 'EFI/UniXNU/UniXNU.efi', 'EFI/UniXNU/UniXNU.prev.efi'),
         ]
         if has_ext4:
             base_managed.append(('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi', None))
 
-        # Preview plan (read-only) before any ESP inspection in --execute mode.
-        if not self.apply:
-            preview_decision = decide_update(
+        def read_decision(directory):
+            has_txn = esp.exists(UPDATE_TXN)
+            txn = None
+            if has_txn:
+                txn_file = esp.fetch(UPDATE_TXN, directory / 'UPDATE.TXN')
+                txn = parse_update_txn(txn_file.read_text(encoding='utf-8'), self.manifest)
+            decision = decide_update(
                 system_differs=system.differs(),
                 installed_root_code=code,
                 target_root_code=self.manifest['root_code_sha256'],
                 reinstall_system=reinstall,
-                txn=None,
+                txn=txn,
             )
-            managed = [
-                (role, rel, None if (role == 'payload' and preview_decision.drop_prev) else prev_rel)
-                for role, rel, prev_rel in base_managed
-            ]
-            if preview_decision.replace_system:
+            changed = []
+            rotate_prev_id = False
+            for role, rel, prev_rel in base_managed:
+                live_sha = self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] if esp.exists(rel) else None
+                if live_sha == self.manifest['files'][role]['sha256']:
+                    continue
+                if live_sha is None or (role == 'payload' and decision.drop_prev):
+                    prev_rel = None
+                if role == 'payload' and prev_rel:
+                    rotate_prev_id = _is_sha256_hex(code)
+                changed.append((role, rel, prev_rel, live_sha))
+
+            has_prev_id = esp.exists(BOOT_PREV_ID)
+            remove_prev = decision.drop_prev
+            if has_prev_id:
+                prev_id_file = esp.fetch(BOOT_PREV_ID, directory / 'BOOT.PREV.ID')
+                prev_id = prev_id_file.read_text(encoding='utf-8', errors='replace')
+                remove_prev = remove_prev or not _prev_id_compatible(prev_id, self.manifest['root_code_sha256'])
+            to_remove = []
+            if remove_prev and not rotate_prev_id:
+                if esp.exists(prev_bin):
+                    to_remove.append(prev_bin)
+                if has_prev_id:
+                    to_remove.append(BOOT_PREV_ID)
+            return decision, changed, rotate_prev_id, to_remove, has_txn
+
+        if not self.apply:
+            with tempfile.TemporaryDirectory() as temporary, esp.mount_ro():
+                decision, changed, rotate_prev_id, to_remove, _ = read_decision(Path(temporary))
+            if decision.replace_system:
                 need(system.image is not None,
                      'The installed system is not this bundle\'s and this bundle carries none: run update with the '
                      'installation bundle, which replaces the system and keeps the Data volume')
@@ -962,30 +992,30 @@ class Installer:
                              'as it was')
                 for name in system_disk.UPDATE_IMAGES[2:]:
                     self.preview(f'blkstream {macos_device} {self.manifest["store_bytes"]} < {self.work / "system-update" / name}')
-                self.preview('remove EFI/DARWIN/BOOT.PREV.BIN (the previous BOOT.BIN is for the replaced system)')
+            elif decision.is_resuming:
+                print(f'System: {system.system(system.installed)[0]}, resuming from {decision.resume_state}; '
+                      'the macos partition is not written', flush=True)
             else:
                 print(f'System: {system.system(system.installed)[0]}, this bundle\'s; the macos partition is not written', flush=True)
-            backup = self.work / 'update-backup' / (time.strftime('%Y%m%dT%H%M%SZ', time.gmtime()) + f'-{time.time_ns()}')
             self.preview('download /dev/disk/by-partlabel/boot_a (verify Stage 0 and board UEFI match bundle; '
                          're-hook and trial-boot if changed)')
-            self.preview(f'mkdir -p /run/esp; mount -t vfat -o ro {esp_device} /run/esp')
-            for _, rel, _ in managed:
-                self.preview(f'if [ -f /run/esp/{rel} ]; then sha256sum /run/esp/{rel}; fi')
-            self.preview(f'test -f /run/esp/{sensors.PACK}')
-            self.preview('umount /run/esp')
             self.preview('when the ESP has no sensor pack:')
             self.preview_sensor_read()
-            for role, rel, prev_rel in managed:
+            for role, rel, prev_rel, _ in changed:
                 name = PurePosixPath(rel).name
                 self.preview(f'upload {self.file(role)} -> /run/{name}.NEW; sha256sum /run/{name}.NEW')
                 if prev_rel:
-                    self.preview(f'when /run/esp/{rel} changes: cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
+                    self.preview(f'cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
                                  f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync')
+                    if role == 'payload' and rotate_prev_id:
+                        self.preview(f'write {BOOT_PREV_ID} with the installed root code hash')
                 self.preview(f'cp /run/{name}.NEW /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync')
+            if to_remove:
+                self.preview('remove ' + ' and '.join(to_remove))
             self.preview('when boot_a Stage 0 or board UEFI differs: re-hook boot_a in the host work directory, '
                          f'trial the bundle UEFI in RAM with "{TRIAL_BOOT_ARGS}", verify PMIC SDAM2 guard counters clear, '
                          'then flash boot_a and readback; otherwise reboot via fastboot (boot_a untouched)')
-            self.verify_files([role for role, _, _ in managed] + ['stage0', 'uefi_esp'])
+            self.verify_files([role for role, _, _ in base_managed] + ['stage0', 'uefi_esp'])
             with tempfile.TemporaryDirectory() as temporary:
                 boot_copy = Path(temporary) / 'boot_a.img'
                 self.channel.download('/dev/disk/by-partlabel/boot_a', boot_copy)
@@ -1032,45 +1062,16 @@ class Installer:
         backup.mkdir(parents=True, exist_ok=True)
         # Read ESP state and UPDATE.TXN BEFORE deciding whether to replace the APFS system volumes.
         with esp.mount_ro():
-            live = {}
-            for role, rel, _ in base_managed:
-                if esp.exists(rel):
-                    live[role] = self.channel.run(f'sha256sum /run/esp/{rel}').split()[0]
+            decision, changed, rotate_prev_id, to_remove, has_txn = read_decision(backup)
             has_pack, has_toml = esp.exists(sensors.PACK), esp.exists(MENU)
-            has_prev = esp.exists('EFI/DARWIN/BOOT.PREV.BIN')
-            has_prev_id = esp.exists(BOOT_PREV_ID)
-            has_txn = esp.exists(UPDATE_TXN)
-            txn = None
-            if has_txn:
-                txn_file = esp.fetch(UPDATE_TXN, backup / 'UPDATE.TXN')
-                txn = parse_update_txn(txn_file.read_text(encoding='utf-8'), self.manifest)
-            prev_id_text = None
-            if has_prev_id:
-                prev_id_file = esp.fetch(BOOT_PREV_ID, backup / 'BOOT.PREV.ID')
-                prev_id_text = prev_id_file.read_text(encoding='utf-8', errors='replace')
-            decision = decide_update(
-                system_differs=system.differs(),
-                installed_root_code=code,
-                target_root_code=self.manifest['root_code_sha256'],
-                reinstall_system=reinstall,
-                txn=txn,
-            )
             replace = decision.replace_system
             drop_prev = decision.drop_prev
-            incompatible_prev = (not drop_prev and has_prev_id and
-                                 not _prev_id_compatible(prev_id_text, self.manifest['root_code_sha256']))
-            managed = [
-                (role, rel, None if (role == 'payload' and drop_prev) else prev_rel)
-                for role, rel, prev_rel in base_managed
-            ]
-            changed = [(role, rel, prev_rel) for role, rel, prev_rel in managed
-                       if live.get(role) != self.manifest['files'][role]['sha256']]
             backed_up = []
-            for role, rel, _ in changed:
-                if role in live:
+            for _, rel, _, live_sha in changed:
+                if live_sha is not None:
                     dst = backup / PurePosixPath(rel).name
                     self.channel.download('/run/esp/' + rel, dst)
-                    need(digest(dst) == live[role], f'{rel} backup transfer mismatch')
+                    need(digest(dst) == live_sha, f'{rel} backup transfer mismatch')
                     backed_up.append((dst, rel))
             if boot_target is not None and has_toml:
                 menu = esp.fetch(MENU, backup / 'unixnu.toml')
@@ -1094,8 +1095,7 @@ class Installer:
         else:
             print(f'System: {system.system(system.installed)[0]}, this bundle\'s; the macos partition is not written', flush=True)
 
-        need_prev_cleanup = (drop_prev or incompatible_prev) and (has_prev or has_prev_id)
-        will_mutate = bool(new_system or changed or need_prev_cleanup or txn is not None)
+        will_mutate = bool(new_system or changed or to_remove or decision.is_resuming)
         if will_mutate and not decision.skip_prepare_write:
             self._write_update_txn('PREPARED', esp_device, replace_system=drop_prev, previous_root_code=code)
 
@@ -1104,21 +1104,18 @@ class Installer:
             self._write_update_txn('SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code)
 
         pack = None if has_pack else self.sensor_pack()
-        if changed or need_prev_cleanup:
-            for role, rel, _ in changed:
+        if changed or to_remove:
+            for role, rel, _, _ in changed:
                 staged = '/run/' + PurePosixPath(rel).name + '.NEW'
                 self.channel.upload(self.file(role), staged)
                 need(self.channel.run('sha256sum ' + staged).split()[0] == self.manifest['files'][role]['sha256'],
                      f'{rel} transfer mismatch')
-            rotate_prev_id = (not drop_prev and _is_sha256_hex(code) and
-                              any(role == 'payload' and role in live for role, _, prev_rel in changed if prev_rel))
-            rotated_prev_ok = False
             with esp.mount_rw():
                 if changed:
                     self.channel.run('mkdir -p /run/esp/EFI/DARWIN /run/esp/EFI/UniXNU')
-                    for role, rel, prev_rel in changed:
+                    for role, rel, prev_rel, _ in changed:
                         staged = '/run/' + PurePosixPath(rel).name + '.NEW'
-                        if prev_rel and role in live:
+                        if prev_rel:
                             self.channel.run(
                                 f'cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
                                 f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync'
@@ -1127,14 +1124,12 @@ class Installer:
                                 esp.write_bytes(
                                     BOOT_PREV_ID, (code.lower() + '\n').encode('ascii'), mount=False
                                 )
-                                rotated_prev_ok = True
                         self.channel.run(
                             f'cp {staged} /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync'
                         )
                         need(self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] ==
                              self.manifest['files'][role]['sha256'], f'{rel} update readback mismatch')
-                if need_prev_cleanup and not rotated_prev_ok:
-                    to_remove = (['EFI/DARWIN/BOOT.PREV.BIN'] if has_prev else []) + ([BOOT_PREV_ID] if has_prev_id else [])
+                if to_remove:
                     esp.remove(to_remove, mount=False)
 
         if will_mutate:
@@ -1168,6 +1163,7 @@ class Installer:
                                    f'{recovery} on macos_esp before retrying. ESP backups are in {backup}.') from None
             report = self.channel.run('installer-device check-default-boot')
             healthy = trial_healthy(report, expected_nonce=nonce)
+            esp = self._esp(esp_device)
             restore_or_remove_trial_menu(
                 esp, MENU, has_toml=has_toml, backup_menu_path=backup / 'unixnu.toml',
                 install_files=self.install_files,
@@ -1194,6 +1190,7 @@ class Installer:
             self.fb.run('reboot', 'bootloader')
             self.wait_fastboot_slot_a()
             self.reconnect()
+            esp = self._esp(esp_device)
             got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
             if got != [want_boot_sha]:
                 print('WARNING updated boot_a readback differed; restoring original boot_a.', flush=True)

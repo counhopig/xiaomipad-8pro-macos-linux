@@ -37,12 +37,19 @@ class Esp:
 
     @contextmanager
     def mount_rw(self):
-        self.channel.run(f'blockdev --setrw {self.disk}')
-        self.channel.run(f'mkdir -p {self.mountpoint} && mount -t vfat -o rw {self.device} {self.mountpoint}')
+        read_only = self.channel.run(f'blockdev --getro {self.disk}')
+        _need(read_only in ('0', '1'), f'Cannot determine read-only state of {self.disk}')
         try:
-            yield self
+            if read_only == '1':
+                self.channel.run(f'blockdev --setrw {self.disk}')
+            self.channel.run(f'mkdir -p {self.mountpoint} && mount -t vfat -o rw {self.device} {self.mountpoint}')
+            try:
+                yield self
+            finally:
+                self._umount()
         finally:
-            self._umount()
+            if read_only == '1':
+                self.channel.run(f'blockdev --setro {self.disk}')
 
     def exists(self, rel):
         return self.channel.run(f'if [ -f {self.mountpoint}/{rel} ]; then echo present; fi') == 'present'

@@ -257,6 +257,7 @@ class FakeSerial:
         self.pstore_console = ''
         self.trial_boot_mode = 'healthy'
         self.project_id = '9'
+        self.read_only = True
 
     def close(self):
         pass
@@ -269,6 +270,10 @@ class FakeSerial:
     def run(self, command, **kwargs):
         self.commands.append(command)
         print('SERIAL ' + command)
+        if command == 'blockdev --getro ' + CFG['disk']:
+            return str(int(self.read_only))
+        if command in ('blockdev --setrw ' + CFG['disk'], 'blockdev --setro ' + CFG['disk']):
+            self.read_only = command.startswith('blockdev --setro')
         if command == 'installer-device inspect':
             return self.inspect()
         if command == 'installer-device boot-info':
@@ -784,6 +789,57 @@ class Acceptance(unittest.TestCase):
         app = main.Installer(args, fb, serial, board_toml=self.board_toml, gop_toml=self.gop_toml)
         app.reconnect = app.connect
         return app
+
+    def run_reconnecting_update(self, app, expected_reconnects):
+        device = app.channel
+
+        class Session:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+            def __getattr__(self, name):
+                if self.closed:
+                    raise AssertionError(f'{name} on closed installer channel')
+                return getattr(device, name)
+
+        del app.reconnect
+        app.channel = Session()
+        with patch.object(main, 'preflight'), patch.object(main, 'Serial', side_effect=lambda *a, **kw: Session()) as serial:
+            try:
+                self.run_app(app)
+            finally:
+                self.assertEqual(serial.call_count, expected_reconnects)
+
+    def test_esp_mount_preserves_disk_protection(self):
+        self.enterContext(contextlib.redirect_stdout(self.log))
+        for initial in (True, False):
+            for failure in (None, 'mount', 'body', 'umount'):
+                with self.subTest(initial=initial, failure=failure):
+                    channel = self.app().channel
+                    channel.read_only = initial
+                    run = channel.run
+
+                    def inject(command):
+                        result = run(command)
+                        if ((failure == 'mount' and 'mount -t vfat' in command) or
+                                (failure == 'umount' and 'umount /run/esp' in command)):
+                            raise RuntimeError(failure)
+                        return result
+
+                    channel.run = inject
+                    esp = main.Esp(channel, '/dev/esp', CFG['disk'])
+                    with self.assertRaisesRegex(RuntimeError, failure) if failure else contextlib.nullcontext():
+                        with esp.mount_rw():
+                            self.assertFalse(channel.read_only)
+                            if failure == 'body':
+                                raise RuntimeError(failure)
+                    self.assertEqual(channel.read_only, initial)
+                    if failure != 'mount':
+                        self.assertIn('umount /run/esp', channel.commands[-2 if initial else -1])
+                    if initial:
+                        self.assertEqual(channel.commands[-1], 'blockdev --setro ' + CFG['disk'])
 
     def run_app(self, app):
         with contextlib.redirect_stdout(self.log):
@@ -1667,7 +1723,12 @@ class Acceptance(unittest.TestCase):
                 app = self.app(action='update', apply=True, layout=target_layout, bundle=bundle)
                 app.args.work = app.work = self.root / f'rehook-{label}'
                 live_before = app.channel.live['boot_a']
-                self.run_app(app)
+                menu = '/run/esp/' + main.MENU
+                if label == 'stage0-am':
+                    del app.channel.files[menu]
+                original_menu = app.channel.files.get(menu)
+                self.run_reconnecting_update(app, 2)
+                self.assertEqual(app.channel.files.get(menu), original_menu)
                 self.assertNotEqual(app.channel.live['boot_a'], live_before)
                 self.assertEqual(HOOK['read_android_v4'](app.channel.live['boot_a'])['kernel'], self.android_kernel)
                 flashes = [c for c in app.fb.commands if 'flash' in c]
@@ -1714,7 +1775,7 @@ class Acceptance(unittest.TestCase):
             live_before = app_trial_fail.channel.live['boot_a']
             app_trial_fail.channel.trial_boot_mode = mode
             with self.assertRaisesRegex(ValueError, 'boot_a was unchanged and backed-up ESP files were restored'):
-                self.run_app(app_trial_fail)
+                self.run_reconnecting_update(app_trial_fail, 1)
             self.assertEqual(app_trial_fail.channel.live['boot_a'], live_before)
             self.assertEqual(app_trial_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
             self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app_trial_fail.channel.files)
@@ -1733,7 +1794,7 @@ class Acceptance(unittest.TestCase):
 
         app_readback_fail.channel.run = wrong_readback
         with self.assertRaisesRegex(ValueError, 'Updated boot_a readback mismatch; restored original boot_a and ESP'):
-            self.run_app(app_readback_fail)
+            self.run_reconnecting_update(app_readback_fail, 2)
         self.assertEqual(app_readback_fail.channel.live['boot_a'], live_before)
         self.assertEqual(app_readback_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
         self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app_readback_fail.channel.files)
@@ -2390,6 +2451,31 @@ class Acceptance(unittest.TestCase):
         self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in retry.channel.files)
         self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in retry.channel.files)
 
+    def test_update_previous_bundle_without_rotation(self):
+        for missing in (False, True):
+            with self.subTest(missing=missing):
+                self.log = io.StringIO()
+                app = self.app(action='update')
+                app.work = app.args.work = self.root / f'no-rotation-{missing}'
+                files = app.channel.files
+                prev = '/run/esp/EFI/DARWIN/BOOT.PREV.BIN'
+                identity_path = '/run/esp/' + main.BOOT_PREV_ID
+                files[prev] = b'previous'
+                if missing:
+                    del files['/run/esp/EFI/DARWIN/BOOT.BIN']
+                    files[identity_path] = b'stale'
+                else:
+                    files['/run/esp/EFI/DARWIN/BOOT.BIN'] = app.file('payload').read_bytes()
+                    files[identity_path] = app.manifest['root_code_sha256'].encode()
+                self.run_app(app)
+                self.assertNotIn('BOOT.PREV.BIN.NEW', self.log.getvalue())
+                self.assertEqual('PLAN remove EFI/DARWIN/BOOT.PREV' in self.log.getvalue(), missing)
+                self.assertFalse(self.writes(app))
+                app.apply = True
+                self.run_app(app)
+                self.assertEqual(prev in files, not missing)
+                self.assertEqual(identity_path in files, not missing)
+
     def test_update_retry_removes_incompatible_previous_bundle(self):
         FakeSystem.changed = False
         app = self.app(action='update', apply=True)
@@ -2399,6 +2485,12 @@ class Acceptance(unittest.TestCase):
         app.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = app.file('uni_xnu_efi').read_bytes()
         app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'incompatible prev payload'
         app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = (b'0' * 64 + b'\n')
+        app.apply = False
+        self.run_app(app)
+        self.assertIn('PLAN remove EFI/DARWIN/BOOT.PREV.BIN and EFI/DARWIN/BOOT.PREV.ID', self.log.getvalue())
+        self.assertNotIn('BOOT.PREV.BIN.NEW', self.log.getvalue())
+        self.assertFalse(self.writes(app))
+        app.apply = True
         self.run_app(app)
         self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in app.channel.files)
         self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in app.channel.files)
@@ -2452,12 +2544,19 @@ class Acceptance(unittest.TestCase):
     def test_update_same_system_rotation_keeps_new_compatible_prev_bundle(self):
         # When an old stale BOOT.PREV.ID exists on a same-system update whose payload
         # rotates BOOT.BIN -> BOOT.PREV.BIN with a fresh compatible BOOT.PREV.ID,
-        # need_prev_cleanup must not delete the newly rotated BOOT.PREV.*.
+        # cleanup must not delete the newly rotated BOOT.PREV.*.
         FakeSystem.changed = False
         app = self.app(action='update', apply=True)
         app.args.work = app.work = self.root / 'rotate-replaces-stale-prev-id'
         app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'stale prev payload'
         app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = (b'0' * 64 + b'\n')
+        app.apply = False
+        self.run_app(app)
+        self.assertIn('BOOT.PREV.BIN.NEW', self.log.getvalue())
+        self.assertIn('PLAN write EFI/DARWIN/BOOT.PREV.ID', self.log.getvalue())
+        self.assertNotIn('PLAN remove EFI/DARWIN/BOOT.PREV', self.log.getvalue())
+        self.assertFalse(self.writes(app))
+        app.apply = True
         self.run_app(app)
         self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
         self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], b'old payload')
@@ -2493,6 +2592,17 @@ class Acceptance(unittest.TestCase):
             main.make_update_txn('SYSTEM_COMMITTED', manifest, replace_system=True, previous_root_code=old_root_code)
         ).encode('utf-8')
         live_before = app.channel.live['boot_a']
+        app.apply = False
+        self.run_app(app)
+        preview = self.log.getvalue()
+        self.assertIn('resuming from SYSTEM_COMMITTED', preview)
+        self.assertNotIn('PLAN blkstream', preview)
+        self.assertNotIn('BOOT.PREV.BIN.NEW', preview)
+        self.assertIn('BOOT.PREV.BIN', preview)
+        self.assertIn('BOOT.PREV.ID', preview)
+        self.assertFalse(self.writes(app))
+        self.assertFalse(app.work.exists())
+        app.apply = True
         self.run_app(app)
         streamed = [c for c in app.channel.commands if c.startswith('STREAM ')]
         self.assertEqual(streamed, [])
@@ -2521,9 +2631,12 @@ class Acceptance(unittest.TestCase):
         app.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'] = json.dumps(
             main.make_update_txn('SYSTEM_COMMITTED', manifest_a, replace_system=True)
         ).encode('utf-8')
-        with self.assertRaisesRegex(ValueError, 'another bundle'):
-            self.run_app(app)
-        self.assertFalse(self.writes(app))
+        for execute in (False, True):
+            with self.subTest(execute=execute):
+                app.apply = execute
+                with self.assertRaisesRegex(ValueError, 'another bundle'):
+                    self.run_app(app)
+                self.assertFalse(self.writes(app))
 
     def test_update_aborts_before_boot_a_flash_when_trial_menu_cleanup_fails(self):
         other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
