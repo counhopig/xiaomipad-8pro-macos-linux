@@ -15,6 +15,7 @@
 #include <sys/proc.h>
 #include <kern/task.h>
 #include "Sm8750VideoVTContract.h"
+#include "Sm8750VideoVTParavirtState.h"
 
 static IOBufferMemoryDescriptor *capture;
 extern "C" {
@@ -197,29 +198,32 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
     if (size > MaxSendBytes) { droidvm_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
     if (size > MaxSendBytes + page_size) { droidvm_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
-    if (!queue) {
-        queue = IOSharedDataQueue::withCapacity(QueueBytes);
-        if (!queue) { droidvm_vtpv_buffer_fail = 1; return kIOReturnNoMemory; }
-        IOMemoryDescriptor *memory = queue->getMemoryDescriptor();
-        queueMap = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
-        OSSafeReleaseNULL(memory);
-        if (!queueMap) { droidvm_vtpv_buffer_fail = 2; return kIOReturnNoMemory; }
+    if (!sm8750video::vtparavirt::ensureQueuePair(
+            queue, queueMap,
+            [] { return IOSharedDataQueue::withCapacity(QueueBytes); },
+            [this](IOSharedDataQueue *q) -> IOMemoryMap * {
+                IOMemoryDescriptor *memory = q->getMemoryDescriptor();
+                IOMemoryMap *map = memory ? memory->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
+                OSSafeReleaseNULL(memory);
+                return map;
+            },
+            [](IOSharedDataQueue *q) { OSSafeReleaseNULL(q); },
+            [](IOMemoryMap *m) { OSSafeReleaseNULL(m); },
+            droidvm_vtpv_buffer_fail)) {
+        return kIOReturnNoMemory;
     }
-    if (!send || size > capacity) {
-        IOBufferMemoryDescriptor *buffer =
-            IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
-                                                      size, page_size);
-        IOMemoryMap *map = buffer ? buffer->createMappingInTask(owner, 0, kIOMapAnywhere) : nullptr;
-        if (!map) {
-            droidvm_vtpv_buffer_fail = buffer ? 4 : 3;
-            OSSafeReleaseNULL(buffer);
-            return kIOReturnNoMemory;
-        }
-        OSSafeReleaseNULL(sendMap);
-        OSSafeReleaseNULL(send);
-        send = buffer;
-        sendMap = map;
-        capacity = size;
+    if (!sm8750video::vtparavirt::ensureSendPair(
+            send, sendMap, capacity, size,
+            [](uint64_t bytes) {
+                return IOBufferMemoryDescriptor::inTaskWithOptions(
+                    kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryKernelUserShared),
+                    bytes, page_size);
+            },
+            [this](IOBufferMemoryDescriptor *b) { return b->createMappingInTask(owner, 0, kIOMapAnywhere); },
+            [](IOBufferMemoryDescriptor *b) { OSSafeReleaseNULL(b); },
+            [](IOMemoryMap *m) { OSSafeReleaseNULL(m); },
+            droidvm_vtpv_buffer_fail)) {
+        return kIOReturnNoMemory;
     }
     out[0] = capacity;
     out[1] = sendMap->getAddress();
@@ -305,17 +309,19 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
         break;
     case 1: case 2:
         if (a->structureInputSize != 16 || !a->structureInput) { result = kIOReturnBadArgument; break; }
-        { unsigned found = uuidCount;
-          for (unsigned i = 0; i < uuidCount; ++i) if (!memcmp(uuids[i], a->structureInput, 16)) { found = i; break; }
-          if (selector == 1) {
+        { if (selector == 1) {
+            unsigned found = uuidCount;
+            for (unsigned i = 0; i < uuidCount; ++i) if (!memcmp(uuids[i], a->structureInput, 16)) { found = i; break; }
             if (found == uuidCount) {
               if (uuidCount == 32) { result = kIOReturnNoResources; break; }
               memcpy(uuids[uuidCount++], a->structureInput, 16);
               droidvm_vtpv_uuids = droidvm_vtpv_uuids + 1;
             }
           } else {
-            if (found == uuidCount) { result = kIOReturnBadArgument; break; }
-            memcpy(uuids[found], uuids[--uuidCount], 16);
+            if (!sm8750video::vtparavirt::removeUuid(uuids, uuidCount, static_cast<const uint8_t *>(a->structureInput))) {
+              result = kIOReturnBadArgument;
+              break;
+            }
           }
           result = kIOReturnSuccess;
         }
@@ -342,15 +348,14 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
     droidvm_vtpv_notify_type = type;
     if (type != 0) { droidvm_vtpv_notify_result = kIOReturnBadArgument; return kIOReturnBadArgument; }
     IOLockLock(lock);
-    IOReturn result = kIOReturnNotReady;
-    if (!queue) {
-        uint64_t out[3];
-        result = buffers(FirstSendBytes, out);
-    }
-    if (queue) {
-        queue->setNotificationPort(port);
-        result = kIOReturnSuccess;
-    }
+    const IOReturn result = IOReturn(sm8750video::vtparavirt::registerPort(
+        queue, queueMap,
+        [this] {
+            uint64_t out[3];
+            return int(buffers(FirstSendBytes, out));
+        },
+        [port](IOSharedDataQueue *q) { q->setNotificationPort(port); },
+        kIOReturnSuccess, kIOReturnNotReady));
     IOLockUnlock(lock);
     droidvm_vtpv_notify_result = uint32_t(result);
     IOLog("Sm8750VideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
