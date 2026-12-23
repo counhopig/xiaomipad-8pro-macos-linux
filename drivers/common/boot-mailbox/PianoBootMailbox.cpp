@@ -333,12 +333,12 @@ IOReturn PianoBootMailbox::setProperties(OSObject *properties)
 
         if (strcasecmp(name, "fastboot") == 0 || strcasecmp(name, "bootloader") == 0) {
             IOLockLock(fLock);
-            int one = 1;
-            (void)kernel_sysctlbyname("machdep.sm8750_restart_started", nullptr, nullptr, &one, sizeof(one));
             const struct stage0_sdam_io io = sdamIo();
             (void)stage0_sdam_request_clear(&io);
             const int err = writeRestartReasonLocked(kRestartReasonBootloader);
             if (err == 0) {
+                int one = 1;
+                (void)kernel_sysctlbyname("machdep.sm8750_restart_started", nullptr, nullptr, &one, sizeof(one));
                 fFastbootPending = true;
                 publishPendingLocked();
                 IOLog("PianoBootMailbox: request-next=fastboot ok\n");

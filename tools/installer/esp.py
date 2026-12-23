@@ -68,28 +68,42 @@ class Esp:
             tmp.write(data)
             tmp.flush()
             os.fsync(tmp.fileno())
+        uploaded = False
+        ok = False
         try:
-            want_sha = _sha256_file(tmp_path)
-            self.channel.upload(tmp_path, staged)
-            _need(self.channel.run(f'sha256sum {staged}').split()[0] == want_sha, f'{rel} transfer mismatch')
-        finally:
-            tmp_path.unlink(missing_ok=True)
+            try:
+                want_sha = _sha256_file(tmp_path)
+                self.channel.upload(tmp_path, staged)
+                uploaded = True
+                _need(self.channel.run(f'sha256sum {staged}').split()[0] == want_sha, f'{rel} transfer mismatch')
+            finally:
+                tmp_path.unlink(missing_ok=True)
 
-        def _commit():
-            parent = PurePosixPath(rel).parent.as_posix()
-            self.channel.run(f'mkdir -p {self.mountpoint}/{parent}')
-            self.channel.run(
-                f'cp {staged} {self.mountpoint}/{rel}.NEW && sync && '
-                f'mv {self.mountpoint}/{rel}.NEW {self.mountpoint}/{rel} && sync'
-            )
-            _need(self.channel.run(f'sha256sum {self.mountpoint}/{rel}').split()[0] == want_sha,
-                  f'{rel} update readback mismatch')
+            def _commit():
+                parent = PurePosixPath(rel).parent.as_posix()
+                self.channel.run(f'mkdir -p {self.mountpoint}/{parent}')
+                self.channel.run(
+                    f'cp {staged} {self.mountpoint}/{rel}.NEW && sync && '
+                    f'mv {self.mountpoint}/{rel}.NEW {self.mountpoint}/{rel} && sync'
+                )
+                _need(self.channel.run(f'sha256sum {self.mountpoint}/{rel}').split()[0] == want_sha,
+                      f'{rel} update readback mismatch')
 
-        if mount:
-            with self.mount_rw():
+            if mount:
+                with self.mount_rw():
+                    _commit()
+            else:
                 _commit()
-        else:
-            _commit()
+            ok = True
+        finally:
+            if uploaded:
+                if ok:
+                    self.channel.run(f'rm -f {staged}')
+                else:
+                    try:
+                        self.channel.run(f'rm -f {staged}')
+                    except Exception:
+                        pass
 
     def install_files(self, files):
         staged_entries = [

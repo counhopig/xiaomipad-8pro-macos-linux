@@ -76,34 +76,48 @@ int sm8750_wifi_profile_read_file(struct sm8750_wifi_profile *out, struct sm8750
 {
     vfs_context_t ctx = vfs_context_kernel();
     vnode_t dir = NULLVP, vp = NULLVP;
-    static uint8_t text[PROFILE_MAX];
+    uint8_t *text = 0;
     uint64_t size = 0;
     int error;
     *problem = 0;
     error = vnode_lookup(PROFILE_DIR, VNODE_LOOKUP_NOFOLLOW, &dir, ctx);
-    if (error) return ENOENT;
+    if (error) {
+        if (error != ENOENT) *problem = "the directory could not be looked up";
+        return error == ENOENT ? ENOENT : EIO;
+    }
     *problem = checkOwner(dir, ctx, 1, 0, 0);
     vnode_put(dir);
     if (*problem) return EPERM;
     error = vnode_open(SM8750_WIFI_PROFILE_PATH, FREAD, 0, VNODE_LOOKUP_NOFOLLOW, &vp, ctx);
-    if (error) return ENOENT;
+    if (error) {
+        if (error != ENOENT) *problem = "the file could not be opened";
+        return error == ENOENT ? ENOENT : EIO;
+    }
     *problem = checkOwner(vp, ctx, 0, &size, stamp);
     if (!*problem && (!size || size > PROFILE_MAX)) *problem = "the file is empty or larger than 4 KiB";
     if (*problem) {
         vnode_close(vp, FREAD, ctx);
         return EPERM;
     }
+    text = (uint8_t *)IOMallocData((vm_size_t)size);
+    if (!text) {
+        vnode_close(vp, FREAD, ctx);
+        *problem = "out of memory reading the profile file";
+        return ENOMEM;
+    }
     int resid = (int)size;
     error = vn_rdwr(UIO_READ, vp, (caddr_t)text, (int)size, 0, UIO_SYSSPACE, IO_NOAUTH, vfs_context_ucred(ctx), &resid,
                     vfs_context_proc(ctx));
     vnode_close(vp, FREAD, ctx);
     if (error || resid) {
-        wipe(text, sizeof text);
+        wipe(text, (size_t)size);
+        IOFreeData(text, (vm_size_t)size);
         *problem = "the file could not be read whole";
         return EIO;
     }
     *problem = sm8750_wifi_profile_parse(text, (uint32_t)size, out);
-    wipe(text, sizeof text);
+    wipe(text, (size_t)size);
+    IOFreeData(text, (vm_size_t)size);
     if (*problem) {
         sm8750_wifi_profile_wipe(out);
         return EINVAL;

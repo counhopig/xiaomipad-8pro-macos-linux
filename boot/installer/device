@@ -75,7 +75,7 @@ sensors)
     ) >/run/sensors/report 2>&1 &
     worker=$!
     # The trapped signal interrupts wait even when the worker cannot be killed.
-    trap 'kill -9 "$worker" 2>/dev/null; cat /run/sensors/report; echo "Sensor read did not finish within 60 seconds"; exit 1' USR1
+    trap 'kill -9 "$worker" 2>/dev/null; kill "$timer" 2>/dev/null || :; umount /run/persist 2>/dev/null || :; cat /run/sensors/report; echo "Sensor read did not finish within 60 seconds"; exit 1' USR1
     (sleep 60; kill -USR1 $$) &
     timer=$!
     status=0

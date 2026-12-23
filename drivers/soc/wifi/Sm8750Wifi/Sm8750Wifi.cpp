@@ -3917,7 +3917,7 @@ __attribute__((noinline)) bool profileFileCheck(const char *when)
   const int r = sm8750_wifi_profile_read_file(&fromFile, &read, &problem);
   // a version whose text was refused or not read whole is not read again until it changes; a refusal for its owner or mode
   // (or its directory's) is tried again at each check
-  if (r == 0 || r == EINVAL || r == EIO) {
+  if (r == 0 || r == EINVAL || (r == EIO && read.size)) {
     gProfileStamp = read;
     gProfileStampValid = true;
   }

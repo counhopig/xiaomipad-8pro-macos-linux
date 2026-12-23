@@ -943,6 +943,8 @@ class Installer:
                     prev_rel = None
                 if role == 'payload' and prev_rel:
                     rotate_prev_id = _is_sha256_hex(code)
+                    if not rotate_prev_id:
+                        prev_rel = None
                 changed.append((role, rel, prev_rel, live_sha))
 
             has_prev_id = esp.exists(BOOT_PREV_ID)
