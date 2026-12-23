@@ -407,7 +407,9 @@ class AGXDeviceUserClient : public IOUserClient {
     size_t max_views_=0;
     View *viewSlot(uint32_t token) {return views_ && token && token<=max_views_?&views_[token-1]:nullptr;}
     View *views_=nullptr;   /* on the heap: the client object must stay within the kernel allocator's fixed-size classes */
-    void dropViews(uint32_t token);
+    void dropAllViews();
+    IOMemoryDescriptor *detachTokenViewLocked(uint32_t token);
+    void releaseViewMappings(IOMemoryDescriptor *view);
     static IOReturn action(OSObject *target,void *reference,IOExternalMethodArguments *arguments);
     IOReturn run(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size);
     IOReturn locked(uint32_t method,const void *input,size_t input_size,void *output,size_t output_size,NativeAdrenoFailureSnapshot *failure=nullptr);
@@ -852,34 +854,42 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
     if(lock)IOLockFree(lock);
     return status;
 }
-/* Removes the cached view(s) of token (0 = all) and tears down every user mapping of them, so the BO's pages are never freed while a user
- * PTE still points at them, whether or not the client unmapped. */
-void AGXDeviceUserClient::dropViews(uint32_t token)
+void AGXDeviceUserClient::releaseViewMappings(IOMemoryDescriptor *view)
+{
+    /* Each returned map comes retained (OSPtr is a plain pointer in this kernel) and that is the last reference outside the
+     * descriptor's own list: releasing it frees the map, which unmaps the user range. */
+    for(;;) {
+        IOMemoryMap *map=removeMappingForDescriptor(view);
+        if(!map)break;
+        map->release();
+        native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;
+    }
+    view->release();
+}
+/* Removes every cached view on connection close/free and tears down all user mappings, so no BO pages stay mapped after teardown. */
+void AGXDeviceUserClient::dropAllViews()
 {
     for(;;) {
         IOMemoryDescriptor *view=nullptr;
         if(lock_)lockMetered(lock_,Adreno830WaitConnection);
-        if(token) {View *v=viewSlot(token);if(v && v->descriptor && v->token==token) {view=v->descriptor;v->descriptor=nullptr;v->token=0;}}
-        else if(views_)for(size_t i=0;i<max_views_;++i) {View &v=views_[i];if(v.descriptor) {view=v.descriptor;v.descriptor=nullptr;v.token=0;break;}}
+        if(views_)for(size_t i=0;i<max_views_;++i) {View &v=views_[i];if(v.descriptor) {view=v.descriptor;v.descriptor=nullptr;v.token=0;break;}}
         if(lock_)IOLockUnlock(lock_);
         if(!view)return;
-        /* Each returned map comes retained (OSPtr is a plain pointer in this kernel) and that is the last reference outside the
-         * descriptor's own list: releasing it frees the map, which unmaps the user range. */
-        for(;;) {
-            IOMemoryMap *map=removeMappingForDescriptor(view);
-            if(!map)break;
-            map->release();
-            native_adreno_metal_diag.forced_unmaps=native_adreno_metal_diag.forced_unmaps+1;
-        }
-        view->release();
+        releaseViewMappings(view);
     }
+}
+/* Detaches one cached BO view while holding lock_ (never treating token 0 as a wildcard). Caller releases its mappings outside lock_
+ * so immediate token reuse by BoAlloc/BoCpuMap never observes a stale descriptor. */
+IOMemoryDescriptor *AGXDeviceUserClient::detachTokenViewLocked(uint32_t token)
+{
+    return adreno830::detachTokenView(views_,max_views_,token);
 }
 IOReturn AGXDeviceUserClient::clientClose()
 {
     /* Signal fence waiters and retry loops before waiting on core/connection locks. */
     if(__atomic_exchange_n(&closing_,1u,__ATOMIC_ACQ_REL))return kIOReturnSuccess;
     if(A830Fence *fence=A830Fence::instance())fence->wakeAll();
-    dropViews(0);
+    dropAllViews();
     AGXDeviceUserClient *mailbox=nullptr;
     IOLockLock(g.lock);
     if(gMailboxState.clearOwner(this)) {mailbox=this;gMailboxOwner=nullptr;gMailboxMapped=false;}
@@ -973,7 +983,7 @@ void AGXDeviceUserClient::free()
 {
     handoffClosed();   /* freed without a close (never expected) */
     if(g.lock) {IOLockLock(g.lock);if(g.displayHold.releaseOwner(this))IOLockWakeup(g.lock,&g.displayHoldWait,false);IOLockUnlock(g.lock);}
-    dropViews(0);
+    dropAllViews();
     if(views_) {IODelete(views_,View,max_views_);views_=nullptr;}
     if(box_ && live_ && g.lock) {
         /* Freed without a close (never expected: clientDied closes): the slot must not keep a pointer to this object. */
@@ -1062,7 +1072,7 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
         /* The BO's pages are mapped non-cacheable by the GPU, so the client needs a view of the same raw physical spans the SMMU maps
          * with the matching cache mode (a mapping of the buffer descriptor with another cache mode is not reliable). A BO's pages can
          * come scattered, one span per page: the descriptor takes them all, as many as the GPU's own table accepts. The descriptor
-         * does not retain the pages: the client must unmap before BoCpuUnmap/BoFree (dropViews forces it). */
+         * does not retain the pages: the client must unmap before BoCpuUnmap/BoFree (dropAllViews/detachTokenViewLocked forces it). */
         enum {MaxSpans=65536};
         const size_t count=backing->spanCount();
         if(!count || count>MaxSpans)status=kIOReturnNoResources;
@@ -1149,11 +1159,16 @@ IOReturn AGXDeviceUserClient::lockMapOrFree(uint32_t method,const void *input,si
     if(lock_)lockMetered(lock_,Adreno830WaitConnection);
     IOReturn status;
     bool gated=false;
+    uint32_t freed_token=0;
+    IOMemoryDescriptor *detachedView=nullptr;
     if(lock_ && live_) {
         A830PowerState *power=adreno830_power_state();
         gated=!recovering() && !lost() && !closing() && (!power || power->accessBegin(false));
         if(gated) {
+            if(method==NativeAdrenoMethodBoFree && input && input_size==sizeof(NativeAdrenoAbiBoFree))
+                freed_token=box_->core.tokenOf(static_cast<const NativeAdrenoAbiBoFree *>(input)->handle);
             status=box_->core.dispatch(method,input,input_size,output,output_size,&g.clock);
+            if(!status && freed_token)detachedView=detachTokenViewLocked(freed_token);
             if(power)power->accessEnd(false);
         } else {
             status=kIOReturnNotReady;
@@ -1169,6 +1184,7 @@ IOReturn AGXDeviceUserClient::lockMapOrFree(uint32_t method,const void *input,si
     }
 #endif
     if(lock_)IOLockUnlock(lock_);
+    if(detachedView)releaseViewMappings(detachedView);
     return status;
 }
 /* WaitFence (ARCHITECTURE 4.13.3): one zero-timeout core call under the connection lock validates the fence and reaps it when it already
@@ -1418,24 +1434,10 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
      * kernel is attributable to one ABI method. */
     native_adreno_metal_diag.inflight=method+1;
     native_adreno_metal_diag.inflight_since_calls=native_adreno_metal_diag.calls;
-    /* The CPU views of the connection's BOs (clientMemoryForType), for the external methods and the mailbox alike (the mailbox used to
-     * bypass this, so a BoCpuUnmap through it left the view and its user mapping behind). A view is shared by every CPU mapping of its
-     * BO and dropViews removes all of them: only the last lease takes the view down; the earlier ones leave their mapping until it, or
-     * the client unmaps it itself (IOConnectUnmapMemory64 works on the cached view). A BO that is freed loses whatever view is left,
-     * so no user mapping outlives its pages and a later BO with the same token never gets the old view. */
-    uint32_t freed_token=0;
-    if(method==NativeAdrenoMethodBoCpuUnmap && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap) && connection->lock_) {
-        const uint32_t token=static_cast<const NativeAdrenoAbiBoCpuUnmap *>(input)->token;
-        lockMetered(connection->lock_,Adreno830WaitConnection);
-        const uint32_t leases=connection->live_?connection->box_->core.mappingLeases(token):0;
-        IOLockUnlock(connection->lock_);
-        if(leases>1)native_adreno_view_kept=native_adreno_view_kept+1;
-        else connection->dropViews(token);
-    } else if(method==NativeAdrenoMethodBoFree && input && input_size==sizeof(NativeAdrenoAbiBoFree) && connection->lock_) {
-        lockMetered(connection->lock_,Adreno830WaitConnection);
-        freed_token=connection->live_?connection->box_->core.tokenOf(static_cast<const NativeAdrenoAbiBoFree *>(input)->handle):0;
-        IOLockUnlock(connection->lock_);
-    }
+    /* The CPU views of the connection's BOs (clientMemoryForType), for the external methods and the mailbox alike. A view is shared by
+     * every CPU mapping of its BO: BoCpuUnmap validates and decrements the lease under lock_ first, and only a successful last-lease
+     * release detaches the view while still holding lock_ (mappings released after unlock). BoFree similarly detaches the freed token's
+     * view inside lockMapOrFree() before releasing lock_, so immediate token reuse never hands out the old BO's descriptor. */
     IOReturn status;
     if(method==NativeAdrenoMethodWaitFence)status=connection->waitFence(input,input_size,output,output_size);
     else if(method==NativeAdrenoMethodSubmit)status=connection->submit(input,input_size,output,output_size,refusal);
@@ -1477,10 +1479,27 @@ static IOReturn runCore(AGXDeviceUserClient *connection,uint32_t method,const vo
             IOLockUnlock(g.lock);
         }
     }
+    else if(method==NativeAdrenoMethodBoCpuUnmap) {
+        IOMemoryDescriptor *detachedView=nullptr;
+        if(connection->lock_) {
+            lockMetered(connection->lock_,Adreno830WaitConnection);
+            status=connection->live_?connection->box_->core.dispatch(method,input,input_size,output,output_size,&g.clock):kIOReturnNotReady;
+            if(!status && input && input_size==sizeof(NativeAdrenoAbiBoCpuUnmap) && connection->live_) {
+                const uint32_t token=static_cast<const NativeAdrenoAbiBoCpuUnmap *>(input)->token;
+                if(token) {
+                    if(connection->box_->core.mappingLeases(token)>0)native_adreno_view_kept=native_adreno_view_kept+1;
+                    else detachedView=connection->detachTokenViewLocked(token);
+                }
+            }
+            IOLockUnlock(connection->lock_);
+        } else {
+            status=kIOReturnNotReady;
+        }
+        if(detachedView)connection->releaseViewMappings(detachedView);
+    }
     else {
         status=connection->locked(method,input,input_size,output,output_size,snapshot);
     }
-    if(freed_token && !status)connection->dropViews(freed_token);
     native_adreno_metal_diag.inflight=0;
     native_adreno_metal_diag.calls=native_adreno_metal_diag.calls+1;
     native_adreno_metal_diag.last_selector=method;

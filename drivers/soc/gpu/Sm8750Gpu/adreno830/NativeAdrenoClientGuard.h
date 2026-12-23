@@ -23,6 +23,21 @@ inline bool canMapBo(bool closing, bool live)
     return !closing && live;
 }
 
+// Atomically detaches one cached BO view slot while lock_ is held (never
+// treating token 0 as a wildcard). Releasing the descriptor's mappings happens
+// after lock_ is dropped so token recycling can never expose a stale view.
+template<typename ViewSlot>
+auto detachTokenView(ViewSlot *slots, size_t maxViews, uint32_t token) -> decltype(slots[0].descriptor)
+{
+    if (!slots || !token || token > maxViews) return nullptr;
+    ViewSlot &v = slots[token - 1];
+    if (!v.descriptor || v.token != token) return nullptr;
+    auto desc = v.descriptor;
+    v.descriptor = nullptr;
+    v.token = 0;
+    return desc;
+}
+
 inline void copyBounded(char *dst, size_t cap, const char *src)
 {
     if (!cap) return;

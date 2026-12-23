@@ -295,6 +295,330 @@ static void testConcurrentNoteMarkerStateUpdates() {
     assert(std::strcmp(r2, "X") == 0);
 }
 
+struct FakeViewSlot {
+    uint32_t token = 0;
+    FakeDesc *descriptor = nullptr;
+};
+
+struct BoEntry {
+    uint64_t handle = 0;
+    uint32_t token = 0;
+    uint32_t leases = 0;
+    bool active = false;
+    bool unreleasable = false;
+};
+
+struct FakeUnmapClient {
+    static constexpr int kOk = 0;
+    static constexpr int kBadArg = -536870206; // kIOReturnBadArgument (0xe00002c2)
+    static constexpr int kBusy = -536870187;   // kIOReturnBusy (0xe00002d5)
+    static constexpr int kNotReady = -536870184;
+    static constexpr size_t kMaxViews = 2;
+
+    std::mutex lock;
+    bool open = true;
+    bool live = true;
+    std::atomic<bool> closing{false};
+    std::atomic<uint32_t> viewKept{0};
+    std::atomic<uint32_t> forcedUnmaps{0};
+    BoEntry entries[kMaxViews]{};
+    FakeViewSlot views[kMaxViews]{};
+    std::vector<FakeDesc *> ownedViews;
+
+    FakeDesc *newViewLocked() {
+        auto *d = new FakeDesc();
+        d->mapped.store(true, std::memory_order_release);
+        ownedViews.push_back(d);
+        return d;
+    }
+
+    ~FakeUnmapClient() {
+        for (FakeDesc *d : ownedViews) {
+            assert(d->refs.load(std::memory_order_relaxed) == 0);
+            delete d;
+        }
+    }
+
+    FakeUnmapClient() {
+        entries[0] = {0x101u, 1u, 1u, true, false};
+        views[0] = {1u, newViewLocked()};
+        entries[1] = {0x202u, 2u, 1u, true, false};
+        views[1] = {2u, newViewLocked()};
+    }
+
+    BoEntry *findByHandle(uint64_t handle) {
+        for (auto &e : entries) {
+            if (e.active && e.handle == handle) return &e;
+        }
+        return nullptr;
+    }
+
+    uint32_t leasesForToken(uint32_t token) const {
+        for (const auto &e : entries) {
+            if (e.active && e.token == token) return e.leases;
+        }
+        return 0u;
+    }
+
+    FakeDesc *detachTokenViewLocked(uint32_t token) {
+        return adreno830::detachTokenView(views, kMaxViews, token);
+    }
+
+    void releaseViewMappings(FakeDesc *view) {
+        view->mapped.store(false, std::memory_order_release);
+        forcedUnmaps.fetch_add(1u, std::memory_order_relaxed);
+        view->release();
+    }
+
+    int boAllocRecycle(uint64_t handle, uint32_t *outToken) {
+        std::lock_guard<std::mutex> guard(lock);
+        if (!live || !open || closing.load(std::memory_order_acquire)) return kNotReady;
+        for (size_t i = 0; i < kMaxViews; ++i) {
+            if (!entries[i].active) {
+                const uint32_t token = uint32_t(i + 1);
+                entries[i] = {handle, token, 0u, true, false};
+                if (outToken) *outToken = token;
+                return kOk;
+            }
+        }
+        return kBusy;
+    }
+
+    int cpuMap(uint64_t handle, uint32_t *outToken, FakeDesc **outView = nullptr) {
+        std::lock_guard<std::mutex> guard(lock);
+        if (!live || !open || closing.load(std::memory_order_acquire)) return kNotReady;
+        BoEntry *e = findByHandle(handle);
+        if (!e || e->unreleasable || !e->token) return kBadArg;
+        ++e->leases;
+        FakeViewSlot &slot = views[e->token - 1];
+        if (!slot.descriptor) {
+            slot.token = e->token;
+            slot.descriptor = newViewLocked();
+        }
+        if (outToken) *outToken = e->token;
+        if (outView) *outView = slot.descriptor;
+        return kOk;
+    }
+
+    int boFree(uint64_t handle,
+               std::atomic<bool> *afterUnlock = nullptr, std::atomic<bool> *allowRelease = nullptr) {
+        FakeDesc *detached = nullptr;
+        int status = kOk;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (!open || !live) status = kNotReady;
+            else {
+                BoEntry *e = findByHandle(handle);
+                if (!e || e->unreleasable) status = kBadArg;
+                else if (e->leases > 0u) status = kBusy;
+                else {
+                    const uint32_t freedToken = e->token;
+                    e->active = false;
+                    e->handle = 0u;
+                    e->token = 0u;
+                    detached = detachTokenViewLocked(freedToken);
+                }
+            }
+        }
+        if (detached && afterUnlock) afterUnlock->store(true, std::memory_order_release);
+        if (detached && allowRelease) {
+            while (!allowRelease->load(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        if (detached) releaseViewMappings(detached);
+        return status;
+    }
+
+    int cpuUnmap(uint64_t handle, uint32_t token, uint32_t reserved,
+                 std::atomic<bool> *afterUnlock = nullptr, std::atomic<bool> *allowRelease = nullptr) {
+        FakeDesc *detached = nullptr;
+        int status = kOk;
+        {
+            std::lock_guard<std::mutex> guard(lock);
+            if (!open || !live) status = kNotReady;
+            else if (reserved != 0u) status = kBadArg;
+            else {
+                BoEntry *e = findByHandle(handle);
+                if (!e || e->unreleasable || !e->token || e->token != token) status = kBadArg;
+                else if (e->leases == 0u) status = kBusy;
+                else {
+                    --e->leases;
+                    if (e->leases > 0u) viewKept.fetch_add(1u, std::memory_order_relaxed);
+                    else detached = detachTokenViewLocked(token);
+                }
+            }
+        }
+        if (detached && afterUnlock) afterUnlock->store(true, std::memory_order_release);
+        if (detached && allowRelease) {
+            while (!allowRelease->load(std::memory_order_acquire)) std::this_thread::yield();
+        }
+        if (detached) releaseViewMappings(detached);
+        return status;
+    }
+
+    void teardownAll() {
+        closing.store(true, std::memory_order_release);
+        for (auto &v : views) {
+            FakeDesc *toDrop = nullptr;
+            {
+                std::lock_guard<std::mutex> guard(lock);
+                toDrop = v.descriptor;
+                v.descriptor = nullptr;
+                v.token = 0u;
+            }
+            if (toDrop) toDrop->release();
+        }
+    }
+};
+
+static void testBoCpuUnmapZeroTokenLeavesAllViewsIntact() {
+    FakeUnmapClient client;
+    FakeDesc *v0 = client.views[0].descriptor;
+    FakeDesc *v1 = client.views[1].descriptor;
+    assert(adreno830::detachTokenView(client.views, FakeUnmapClient::kMaxViews, 0u) == nullptr);
+
+    assert(client.cpuUnmap(0u, 0u, 0u) == FakeUnmapClient::kBadArg);
+    assert(client.views[0].descriptor == v0 && v0->mapped.load());
+    assert(client.entries[0].leases == 1u);
+    assert(client.views[1].descriptor == v1 && v1->mapped.load());
+    assert(client.entries[1].leases == 1u);
+    assert(client.forcedUnmaps.load() == 0u);
+    client.teardownAll();
+}
+
+static void testBoCpuUnmapInvalidHandleOrReservedKeepsActiveView() {
+    FakeUnmapClient client;
+    FakeDesc *v0 = client.views[0].descriptor;
+    FakeDesc *v1 = client.views[1].descriptor;
+    assert(client.cpuUnmap(0x202u, 1u, 0u) == FakeUnmapClient::kBadArg);
+    assert(client.cpuUnmap(0x101u, 1u, 1u) == FakeUnmapClient::kBadArg);
+    assert(client.cpuUnmap(0x999u, 1u, 0u) == FakeUnmapClient::kBadArg);
+
+    assert(client.views[0].descriptor == v0 && v0->mapped.load());
+    assert(client.entries[0].leases == 1u);
+    assert(client.views[1].descriptor == v1 && v1->mapped.load());
+    assert(client.entries[1].leases == 1u);
+    assert(client.forcedUnmaps.load() == 0u);
+
+    // Valid unmap of the sole lease detaches and tears down only token 1.
+    assert(client.cpuUnmap(0x101u, 1u, 0u) == FakeUnmapClient::kOk);
+    assert(client.views[0].descriptor == nullptr && !v0->mapped.load());
+    assert(client.entries[0].leases == 0u);
+    assert(client.views[1].descriptor == v1 && v1->mapped.load());
+    assert(client.forcedUnmaps.load() == 1u);
+    client.teardownAll();
+}
+
+static void testBoCpuUnmapConcurrentMapDetachesBeforeUnlock() {
+    // 1. Deterministic window: unmap detaches old view under lock_ before unlocking;
+    // concurrent cpuMap allocates a brand-new descriptor and is untouched when the
+    // unmapper finishes releasing the detached old view outside lock_.
+    {
+        FakeUnmapClient client;
+        FakeDesc *oldView = client.views[0].descriptor;
+        std::atomic<bool> afterUnlock{false};
+        std::atomic<bool> allowRelease{false};
+        int unmapRc = -1;
+
+        std::thread unmapper([&] {
+            unmapRc = client.cpuUnmap(0x101u, 1u, 0u, &afterUnlock, &allowRelease);
+        });
+        while (!afterUnlock.load(std::memory_order_acquire)) std::this_thread::yield();
+
+        uint32_t tok = 0u;
+        FakeDesc *newView = nullptr;
+        assert(client.cpuMap(0x101u, &tok, &newView) == FakeUnmapClient::kOk && tok == 1u);
+        assert(newView != nullptr && newView != oldView);
+        assert(newView->mapped.load());
+
+        allowRelease.store(true, std::memory_order_release);
+        unmapper.join();
+
+        assert(unmapRc == FakeUnmapClient::kOk);
+        assert(oldView->refs.load() == 0 && !oldView->mapped.load());
+        assert(client.entries[0].leases == 1u);
+        assert(client.views[0].descriptor == newView && newView->mapped.load());
+        assert(client.forcedUnmaps.load() == 1u);
+        client.teardownAll();
+    }
+
+    // 2. Multithreaded stress: whenever leases > 0 under lock_, cached view must exist and be mapped.
+    {
+        FakeUnmapClient client;
+        std::atomic<bool> stop{false};
+        std::atomic<int> invariantViolations{0};
+
+        std::thread mapper([&] {
+            for (int i = 0; i < 2000; ++i) {
+                uint32_t tok = 0u;
+                assert(client.cpuMap(0x101u, &tok) == FakeUnmapClient::kOk && tok == 1u);
+                {
+                    std::lock_guard<std::mutex> guard(client.lock);
+                    if (client.entries[0].leases > 0u &&
+                        (client.views[0].descriptor == nullptr || !client.views[0].descriptor->mapped.load())) {
+                        invariantViolations.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+                (void)client.cpuUnmap(0x101u, 1u, 0u);
+            }
+            stop.store(true, std::memory_order_release);
+        });
+
+        std::thread unmapper([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                (void)client.cpuUnmap(0x101u, 1u, 0u);
+                (void)client.cpuUnmap(0u, 0u, 0u);
+                (void)client.cpuUnmap(0x202u, 1u, 0u);
+                std::lock_guard<std::mutex> guard(client.lock);
+                if (client.entries[0].leases > 0u &&
+                    (client.views[0].descriptor == nullptr || !client.views[0].descriptor->mapped.load())) {
+                    invariantViolations.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+
+        mapper.join();
+        unmapper.join();
+        assert(invariantViolations.load() == 0);
+        client.teardownAll();
+    }
+}
+
+static void testBoFreeImmediateTokenReuseDetachesOldViewAtomically() {
+    FakeUnmapClient client;
+    // Simulate a lingering stale view on an unleased BO A (token 1, handle 0x101).
+    FakeDesc *oldView = client.views[0].descriptor;
+    client.entries[0].leases = 0u;
+
+    // Pause BoFree right after unlocking lock_ (before releaseViewMappings(oldView) runs).
+    std::atomic<bool> afterUnlock{false};
+    std::atomic<bool> allowRelease{false};
+    int freeRc = -1;
+
+    std::thread freer([&] {
+        freeRc = client.boFree(0x101u, &afterUnlock, &allowRelease);
+    });
+    while (!afterUnlock.load(std::memory_order_acquire)) std::this_thread::yield();
+
+    // Immediately recycle token 1 for BO B (handle 0x303) and map it before oldView finishes tearing down.
+    uint32_t recycledToken = 0u;
+    assert(client.boAllocRecycle(0x303u, &recycledToken) == FakeUnmapClient::kOk && recycledToken == 1u);
+    uint32_t mappedToken = 0u;
+    FakeDesc *newView = nullptr;
+    assert(client.cpuMap(0x303u, &mappedToken, &newView) == FakeUnmapClient::kOk && mappedToken == 1u);
+    assert(newView != nullptr && newView != oldView);
+    assert(client.views[0].descriptor == newView && newView->mapped.load());
+
+    // Now let BoFree release the detached old view outside lock_.
+    allowRelease.store(true, std::memory_order_release);
+    freer.join();
+
+    assert(freeRc == FakeUnmapClient::kOk);
+    assert(oldView->refs.load() == 0 && !oldView->mapped.load());
+    assert(client.views[0].descriptor == newView && newView->mapped.load() && newView->refs.load() == 1);
+    assert(client.forcedUnmaps.load() == 1u);
+    client.teardownAll();
+}
+
 } // namespace
 
 int main() {
@@ -303,6 +627,10 @@ int main() {
     testHandoffOnlyClientRespectsClosingWithoutLock();
     testConcurrentCloseAndAllThreeMapPaths();
     testConcurrentNoteMarkerStateUpdates();
+    testBoCpuUnmapZeroTokenLeavesAllViewsIntact();
+    testBoCpuUnmapInvalidHandleOrReservedKeepsActiveView();
+    testBoCpuUnmapConcurrentMapDetachesBeforeUnlock();
+    testBoFreeImmediateTokenReuseDetachesOldViewAtomically();
     std::puts("PASS: gpu-client-lifecycle");
     return 0;
 }
