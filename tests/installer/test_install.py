@@ -394,6 +394,15 @@ class FakeSystem:
             return dict(plan, bitmap_blocks=1, pages=5, check=([1, 2, 9], FakeSystem.written))
         return plan, write
 
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
 
 class FakeFastboot:
     def __init__(self, serial):

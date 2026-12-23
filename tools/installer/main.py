@@ -1022,7 +1022,10 @@ class Installer:
         systems = LAYOUT_SYSTEMS[self.manifest['layout']]
         need((self.existing == 'linux-macos') == ('linux' in systems), 'Linux presence differs from bundle layout')
         need(self.table.part(MACOS_NAME).size == self.manifest['store_bytes'], 'macos partition size differs from bundle')
-        system = self.installed_system()
+        with self.installed_system() as system:
+            return self._update_with_system(system, installed, systems)
+
+    def _update_with_system(self, system, installed, systems):
         code = installed.get('root_code_sha256') if isinstance(installed, dict) else None
         replace = getattr(self.args, 'reinstall_system', False) or system.differs() or code != self.manifest['root_code_sha256']
         new_system = None

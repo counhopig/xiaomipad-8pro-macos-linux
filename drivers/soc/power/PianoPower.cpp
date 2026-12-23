@@ -2039,19 +2039,22 @@ public:
             if (state == sm8750power::kOff && !pianopower::quiesceMca(false))
                 sm8750power::cancelSystemSleep("PianoPower","input limit restoration unconfirmed");
             if (state == sm8750power::kOn) {
-                auto &r = pianopower::runtime;
-                IOLockLock(r.lock);
-                if (r.lifecycle.acceptsRequests()) {
-                    r.sleepHandover = false;
-                    r.wakeReset = true;
-                    r.sleepIclMa = r.sleepFccMa = 0;
-                    ++r.events;
-                    ++r.controls;
-                    if (!r.running) r.resumeAt = pianopower::uptimeMs();
-                    r.running = true;
-                    pianopower::signal();
+                IOLock *lock = pianopower::loadRuntimeLock();
+                if (lock) {
+                    auto &r = pianopower::runtime;
+                    IOLockLock(lock);
+                    if (r.lifecycle.acceptsRequests()) {
+                        r.sleepHandover = false;
+                        r.wakeReset = true;
+                        r.sleepIclMa = r.sleepFccMa = 0;
+                        ++r.events;
+                        ++r.controls;
+                        if (!r.running) r.resumeAt = pianopower::uptimeMs();
+                        r.running = true;
+                        pianopower::signal();
+                    }
+                    IOLockUnlock(lock);
                 }
-                IOLockUnlock(r.lock);
             }
         }
         return sm8750power::kAckNow;

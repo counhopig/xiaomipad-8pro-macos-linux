@@ -1902,7 +1902,6 @@ def _dispatch(args, output, inputs, mode, data_size):
                disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
                android_gib=args.android_gib, linux_gib=args.linux_gib, cryptex_in_system=args.cryptex_in_system)
         return
-    kernel = output / 'builder/out/k27/kernel.macho'
     if args.target == 'kernel-update':
         update_kernel(output, inputs)
         return
