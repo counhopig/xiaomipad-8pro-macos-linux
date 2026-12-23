@@ -64,12 +64,63 @@ static void ffi_fence_store_max(nmv2_a830_ffi_ctx_t *ctx, uint64_t fence) {
     }
 }
 
-static inline uint32_t align_up_u32(uint32_t v, uint32_t align) {
-    return (v + align - 1u) & ~(align - 1u);
-}
-
 static inline uint64_t align_up_u64(uint64_t v, uint64_t align) {
     return (v + align - 1ULL) & ~(align - 1ULL);
+}
+
+static bool slab_align_up_u32(uint32_t v, uint32_t align, uint32_t *out) {
+    if (!out || align == 0u || (align & (align - 1u)) != 0u) return false;
+    const uint64_t mask = (uint64_t)align - 1ULL;
+    const uint64_t aligned = ((uint64_t)v + mask) & ~mask;
+    if (aligned > 0xFFFFFFFFULL) return false;
+    *out = (uint32_t)aligned;
+    return true;
+}
+
+/* Scans [align_up(start, align), slab_bytes] for the lowest aligned range
+ * [off, off + need) that does not overlap any active (including un-reclaimed
+ * retired) slab slot. Each collision strictly advances cand past at least one
+ * active slot's end, bounding the outer loop to at most slot_count + 1 steps. */
+static bool slab_scan_from(const nmv2_slab_alloc_t *slots,
+                           uint32_t slot_count,
+                           uint32_t slab_bytes,
+                           uint64_t start,
+                           uint32_t need,
+                           uint32_t align,
+                           uint32_t *out_off) {
+    if (!slots || !out_off || need == 0u || need > slab_bytes ||
+        align == 0u || (align & (align - 1u)) != 0u) {
+        return false;
+    }
+    uint64_t cand = align_up_u64(start, (uint64_t)align);
+    for (uint32_t iter = 0u; iter <= slot_count; ++iter) {
+        if (cand + (uint64_t)need > (uint64_t)slab_bytes) {
+            return false;
+        }
+        const uint64_t cand_end = cand + (uint64_t)need;
+        uint64_t max_end = 0u;
+        bool collided = false;
+        for (uint32_t i = 0u; i < slot_count; ++i) {
+            const nmv2_slab_alloc_t *sl = &slots[i];
+            if (!sl->active || sl->size == 0u) continue;
+            const uint64_t s_start = (uint64_t)sl->offset;
+            const uint64_t s_end = s_start + (uint64_t)sl->size;
+            if (cand < s_end && s_start < cand_end) {
+                collided = true;
+                if (s_end > max_end) max_end = s_end;
+            }
+        }
+        if (!collided) {
+            *out_off = (uint32_t)cand;
+            return true;
+        }
+        const uint64_t next = align_up_u64(max_end, (uint64_t)align);
+        if (next <= cand) {
+            return false;
+        }
+        cand = next;
+    }
+    return false;
 }
 
 static uint32_t read_retired_fence_fast(const nmv2_a830_ffi_ctx_t *ctx) {
@@ -359,15 +410,22 @@ nmv2_status_t nmv2_a830_ffi_alloc(nmv2_a830_ffi_ctx_t *ctx,
     if (sst != NMV2_OK) return sst;
     reclaim_retired_slab_slots(ctx);
 
-    const uint32_t need = align_up_u32((uint32_t)req->size_bytes, align);
-    uint32_t off = align_up_u32(ctx->slab_head, align);
-    if ((uint64_t)off + need > NMV2_A830_HOST_IMPORT_SLAB_BYTES) {
-        off = 0u;
-        reclaim_retired_slab_slots(ctx);
-    }
-    if ((uint64_t)off + need > NMV2_A830_HOST_IMPORT_SLAB_BYTES ||
-        ctx->slab_used + need > NMV2_A830_HOST_IMPORT_SLAB_BYTES) {
+    uint32_t need = 0u;
+    if (!slab_align_up_u32((uint32_t)req->size_bytes, align, &need) ||
+        need == 0u || need > NMV2_A830_HOST_IMPORT_SLAB_BYTES) {
         return NMV2_ERR_OOM;
+    }
+
+    uint32_t off = 0u;
+    if (!slab_scan_from(ctx->slab_slots, NMV2_A830_RING_SLAB_MAX_SLOTS,
+                        NMV2_A830_HOST_IMPORT_SLAB_BYTES,
+                        ctx->slab_head, need, align, &off)) {
+        reclaim_retired_slab_slots(ctx);
+        if (!slab_scan_from(ctx->slab_slots, NMV2_A830_RING_SLAB_MAX_SLOTS,
+                            NMV2_A830_HOST_IMPORT_SLAB_BYTES,
+                            0u, need, align, &off)) {
+            return NMV2_ERR_OOM;
+        }
     }
 
     uint32_t slot_idx = NMV2_A830_RING_SLAB_MAX_SLOTS;

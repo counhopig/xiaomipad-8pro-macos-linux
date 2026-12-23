@@ -3122,3 +3122,18 @@ run = '''
 CARGO_TARGET_DIR="$OUT/target" CARGO_INCREMENTAL=0 \
   cargo test --offline --manifest-path userland/metal-v2/unixnu-nativemetal/rust/backend-xnu-adreno/Cargo.toml
 '''
+
+[[test]]
+name = "metal-v2-ring-slab"
+paths = [
+  "userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi/include/",
+  "userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi/src/nmv2_transport_a830_ffi.c",
+  "userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi/vendor_nmv2/src/nmv2_transport_iokit.c",
+  "userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi/tests/test_ring_slab.c",
+]
+run = '''
+t=userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi
+cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$t/include" -I"$t/vendor_nmv2/include" \
+  "$t/src/nmv2_transport_a830_ffi.c" "$t/tests/test_ring_slab.c" -o "$OUT/t" && "$OUT/t"
+'''

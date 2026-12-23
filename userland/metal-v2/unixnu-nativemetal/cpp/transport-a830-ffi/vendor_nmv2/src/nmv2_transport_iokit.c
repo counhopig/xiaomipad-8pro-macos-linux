@@ -757,7 +757,8 @@ static void reap_pending_async_bos(nmv2_transport_t *t, bool force_drain) {
              * cache/pending; on failure the claimed entry stays pending (retryable). */
             if (!overflow_reserve_locked(m3, (uint32_t)(sizeof(victims) / sizeof(victims[0])))) {
                 for (uint32_t j = 0u; j < m3->pending_count; j++) {
-                    if (m3->pending[j].claimed && m3->pending[j].bo.handle == ent.bo.handle) {
+                    if (m3->pending[j].claimed && m3->pending[j].bo.handle == ent.bo.handle &&
+                        m3->pending[j].retire_fence == probe_fences[i]) {
                         m3->pending[j].claimed = false;
                         break;
                     }
