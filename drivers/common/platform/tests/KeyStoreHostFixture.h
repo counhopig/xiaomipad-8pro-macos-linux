@@ -110,6 +110,10 @@ inline bool thread_call_cancel(thread_call_t call)
     call->delayed = false;
     return was;
 }
+inline bool thread_call_cancel_wait(thread_call_t call)
+{
+    return thread_call_cancel(call);
+}
 inline bool thread_call_free(thread_call_t call)
 {
     gThreadCalls.erase(call);

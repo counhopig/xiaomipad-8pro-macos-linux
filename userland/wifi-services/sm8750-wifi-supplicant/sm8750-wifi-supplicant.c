@@ -636,11 +636,30 @@ static int read_profile(const char *path, struct profile *p)
   return 0;
 }
 
+static int hex_nibble(uint8_t c)
+{
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+  if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+  return -1;
+}
+
+static bool parse_hex_byte(const char *s, uint8_t *out)
+{
+  int hi = hex_nibble((uint8_t)s[0]);
+  int lo = hex_nibble((uint8_t)s[1]);
+  if (hi < 0 || lo < 0) return false;
+  *out = (uint8_t)((hi << 4) | lo);
+  return true;
+}
+
 static int pmk_of_profile(const struct profile *p, uint8_t pmk[32])
 {
   size_t pl = p->psk_len;
   if (pl == 64) {                                   // a raw PSK in hex
-    for (int i = 0; i < 32; i++) { unsigned v; if (sscanf(p->psk + 2 * i, "%2x", &v) != 1) return -1; pmk[i] = (uint8_t)v; }
+    for (int i = 0; i < 32; i++) {
+      if (!parse_hex_byte(p->psk + 2 * i, &pmk[i])) return -1;
+    }
     return 0;
   }
   return pmk_from_passphrase(p->psk, p->ssid, p->ssid_len, pmk);

@@ -778,7 +778,7 @@ static int32_t unpack(SsrCore *c, uint32_t sc, uint32_t length, Call *k)
     k->method = (sc >> 24) & 0x1f;
     if (k->in_count > kMaxBuffers || k->out_count > kMaxBuffers || (sc & 0xff)) return SSR_EBADPARM;
     for (unsigned i = 0; i < k->in_count; ++i) {
-        if (length - at < 4 || at > length) return SSR_EBADPARM;
+        if (at > length || length - at < 4) return SSR_EBADPARM;
         const uint32_t n = get32(blob + at);
         at += 4;
         k->in[i].n = n;

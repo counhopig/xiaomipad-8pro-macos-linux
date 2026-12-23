@@ -230,7 +230,8 @@ static int run_config_py(int is_write, const char *toml_path, const char *target
     char script[PATH_MAX] = "/usr/lib/piano/boot-switch/config.py";
     if (getenv("PKEXEC_UID") == NULL) {
         const char *env = getenv("BOOT_SWITCH_CONFIG_PY");
-        if (env && env[0] && strlen(env) + 1 < sizeof(script)) strcpy(script, env);
+        if (env && env[0] && strlen(env) + 1 < sizeof(script))
+            (void)snprintf(script, sizeof(script), "%s", env);
     }
     if (access(script, R_OK) != 0) {
         char exe[PATH_MAX];
@@ -279,7 +280,8 @@ static int resolve_verified_esp_device(char *part_dev, size_t cap)
                 resolved, BOOT_SWITCH_DEFAULT_ESP);
         return -1;
     }
-    strcpy(part_dev, resolved);
+    int pn = snprintf(part_dev, cap, "%s", resolved);
+    if (pn < 0 || (size_t)pn >= cap) return -1;
     return 0;
 }
 
@@ -306,7 +308,10 @@ static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out,
     while (fscanf(fp, "%4095s %4095s %63s %255s %*d %*d\n", dev, mnt, fstype, opts) == 4) {
         if (strcmp(realpath(dev, dev_real) ? dev_real : dev, part_dev) != 0) continue;
         if (need_rw && !has_mount_opt(opts, "rw")) continue;
-        if (strlen(mnt) + 1 < cap) { strcpy(mnt_out, mnt); found = 1; break; }
+        if (strlen(mnt) + 1 < cap) {
+            int mn = snprintf(mnt_out, cap, "%s", mnt);
+            if (mn >= 0 && (size_t)mn < cap) { found = 1; break; }
+        }
     }
     fclose(fp);
     return found;
@@ -384,8 +389,8 @@ static int find_sdam_nvmem(char *out, size_t cap)
         int hdr_ok = (check_sdam_header(fd, NULL) == 0);
         close(fd);
         if (!hdr_ok) continue;
-        if (strlen(nvmem_path) + 1 > cap) continue;
-        strcpy(out, nvmem_path);
+        int nn = snprintf(out, cap, "%s", nvmem_path);
+        if (nn < 0 || (size_t)nn >= cap) continue;
         found = 1;
         break;
     }
@@ -625,7 +630,12 @@ int main(int argc, char **argv)
         CFStringRef v = CFStringCreateWithCString(kCFAllocatorDefault, canonical, kCFStringEncodingUTF8);
         int rc = macos_kext_op("request-next", v);
         CFRelease(v);
-        return (rc == 0 && (opts.no_reboot || trigger_os_reboot() == 0)) ? 0 : 1;
+        if (rc != 0) return 1;
+        if (!opts.no_reboot && trigger_os_reboot() != 0) {
+            (void)macos_kext_op("request-next", CFSTR("none"));
+            return 1;
+        }
+        return 0;
 #endif
     }
 

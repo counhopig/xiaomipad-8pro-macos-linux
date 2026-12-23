@@ -549,6 +549,11 @@ int main(void)
         )
         subprocess.run([str(exe)], check=True)
 
+    def test_no_strcpy_and_macos_rollback(self):
+        src = (REPO / "tools/boot-switch/boot-switch.c").read_text(encoding="utf-8")
+        self.assertNotIn("strcpy(", src)
+        self.assertIn('macos_kext_op("request-next", CFSTR("none"))', src)
+
 
 if __name__ == "__main__":
     unittest.main()

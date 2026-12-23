@@ -970,7 +970,7 @@ public:
     void destroy()
     {
         if (fExpiry) {
-            thread_call_cancel(fExpiry);
+            thread_call_cancel_wait(fExpiry);
             thread_call_free(fExpiry);
             fExpiry = nullptr;
         }
@@ -1149,7 +1149,7 @@ public:
     void destroy()
     {
         if (fCall) {
-            thread_call_cancel(fCall);
+            thread_call_cancel_wait(fCall);
             thread_call_free(fCall);
             fCall = nullptr;
         }
