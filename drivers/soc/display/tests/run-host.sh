@@ -162,6 +162,10 @@ $CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
   "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"
 
+$CXX_BIN -std=c++20 -O1 -pthread $FLAGS \
+  "drivers/soc/display/NativeGopDisplay/tests/swap_wait_lock_host.cpp" -o "$OUT/swap_wait_lock_host"
+"$OUT/swap_wait_lock_host"
+
 if [ -f "boards/piano/board.toml" ] && [ -f "drivers/soc/display/tests/piano-panel.cpp" ]; then
   mkdir -p "$OUT/piano"
   python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/piano/PianoDpuBoard.h"

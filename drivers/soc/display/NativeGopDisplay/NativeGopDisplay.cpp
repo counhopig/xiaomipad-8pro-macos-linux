@@ -309,6 +309,7 @@ public:
     IOService *probe(IOService *, SInt32 *) override;
     bool start(IOService *) override;
     void stop(IOService *) override;
+    void free() override;
     bool start_hardware() override;
     IOReturn stop_hardware_gated() override;
     IOReturn swap_begin_gated() override;
@@ -481,12 +482,12 @@ private:
     // draws the newest state asked for (GopCompose.h's slot: the jobs it had no time for are merged into the next). A swap that must
     // wait for its job (native-gop-display-defer) leaves the family's current slot for fInFlight, so the swaps behind it are
     // programmed into the same next commit; it completes from the work loop (fJobDone) once that job is done.
-    IOLock *fCopyLock;
+    IOLock *fCopyLock = nullptr;
     gopcompose::Slot fSlot;           // fCopyLock: the waiting job (its base and overlay retained)
     gopcompose::Busy fBusy;           // fCopyLock: the job the thread draws
     uint64_t fDoneSerial;             // fCopyLock: the last job done
     uint64_t fWaitSerial;             // fCopyLock: the job the oldest swap in flight needs done (0: none waits)
-    bool fCopyStop, fCopyThreadDone;
+    bool fCopyStop = false, fCopyThreadDone = false, fCopyThreadStarted = false;
     uint64_t fCopiesSkipped;
     gopcompose::Pipeline fPipe;       // the work loop's: the layers (their surfaces retained), the refresh countdown
     gopcompose::PanelState fPanel;    // the copy thread's: what the panel shows
@@ -1083,22 +1084,47 @@ bool NativeGopDisplay::start(IOService *provider)
     fShotRegistered = false;
     fShotEpoch = 0;
     fShotBusy = {};
-    fCopyLock = IOLockAlloc();
-    fSwapWaitLock = IOLockAlloc();
+    if (!__atomic_load_n(&fCopyLock, __ATOMIC_ACQUIRE)) {
+        if (IOLock *alloc = IOLockAlloc())
+            __atomic_store_n(&fCopyLock, alloc, __ATOMIC_RELEASE);
+    }
+    if (!__atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE)) {
+        if (IOLock *alloc = IOLockAlloc())
+            __atomic_store_n(&fSwapWaitLock, alloc, __ATOMIC_RELEASE);
+    }
+    IOLock *const copyLock = __atomic_load_n(&fCopyLock, __ATOMIC_ACQUIRE);
+    IOLock *const waitLock = __atomic_load_n(&fSwapWaitLock, __ATOMIC_ACQUIRE);
     fSwapTimeline.reset();
     fSwapSync.reset();
-    fSwapWaitStopping = false;
-    fSwapWaitActive = 0;
+    if (waitLock) {
+        IOLockLock(waitLock);
+        fSwapWaitStopping = false;
+        fSwapWaitActive = 0;
+        IOLockUnlock(waitLock);
+    }
     fSubmittingSwaps = 0;
+    if (copyLock) {
+        IOLockLock(copyLock);
+        fCopyStop = false;
+        fCopyThreadDone = false;
+        fCopyThreadStarted = (waitLock != nullptr);
+        IOLockUnlock(copyLock);
+    }
     thread_t copier = nullptr;
-    if (!fCopyLock || !fSwapWaitLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
+    if (!copyLock || !waitLock || kernel_thread_start(copyThreadMain, this, &copier) != KERN_SUCCESS) {
         GOPLOG("no copy thread\n");
-        if (fCopyLock)
-            IOLockFree(fCopyLock);
-        fCopyLock = nullptr;
-        if (fSwapWaitLock)
-            IOLockFree(fSwapWaitLock);
-        fSwapWaitLock = nullptr;
+        if (copyLock) {
+            IOLockLock(copyLock);
+            fCopyThreadStarted = false;
+            fCopyStop = true;
+            IOLockUnlock(copyLock);
+        }
+        if (waitLock) {
+            IOLockLock(waitLock);
+            fSwapWaitStopping = true;
+            thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
+            IOLockUnlock(waitLock);
+        }
         OSSafeReleaseNULL(fScanoutMap);
         fScanout = nullptr;
         return false;
@@ -1178,6 +1204,15 @@ void NativeGopDisplay::stop(IOService *provider)
     OSSafeReleaseNULL(fVsyncEvent);
     OSSafeReleaseNULL(fJobDone);
     OSSafeReleaseNULL(fDpuSlices);
+}
+
+void NativeGopDisplay::free()
+{
+    if (IOLock *const lock = __atomic_exchange_n(&fSwapWaitLock, static_cast<IOLock *>(nullptr), __ATOMIC_ACQ_REL))
+        IOLockFree(lock);
+    if (IOLock *const lock = __atomic_exchange_n(&fCopyLock, static_cast<IOLock *>(nullptr), __ATOMIC_ACQ_REL))
+        IOLockFree(lock);
+    IOMobileFramebufferLegacy::free();
 }
 
 // Called by IOMobileFramebufferLegacy::start before it creates the default surface and registers the service (it tests bit 0).
@@ -1720,9 +1755,7 @@ void NativeGopDisplay::stopSwapWaiters()
     thread_wakeup(reinterpret_cast<event_t>(&fSwapTimeline));
     while (fSwapWaitActive != 0)
         IOLockSleep(lock, &fSwapWaitActive, THREAD_UNINT);
-    __atomic_store_n(&fSwapWaitLock, static_cast<IOLock *>(nullptr), __ATOMIC_RELEASE);
     IOLockUnlock(lock);
-    IOLockFree(lock);
 }
 
 // On the work loop, where the family's queues and its current slot hold still: with nothing queued, current or in flight and no
@@ -3269,22 +3302,27 @@ static void invalidateRows(const gopcompose::RowSource &source, int64_t x0, int6
 
 void NativeGopDisplay::stopCopies()
 {
-    if (!fCopyLock)
+    IOLock *const lock = __atomic_load_n(&fCopyLock, __ATOMIC_ACQUIRE);
+    if (!lock)
         return;
-    IOLockLock(fCopyLock);
+    IOLockLock(lock);
+    if (!fCopyThreadStarted) {
+        fCopyStop = true;
+        IOLockUnlock(lock);
+        return;
+    }
     fCopyStop = true;
-    IOLockWakeup(fCopyLock, &fSlot, true);
+    IOLockWakeup(lock, &fSlot, true);
     while (!fCopyThreadDone)
-        IOLockSleep(fCopyLock, &fCopyThreadDone, THREAD_UNINT);
+        IOLockSleep(lock, &fCopyThreadDone, THREAD_UNINT);
     const bool left = fSlot.busy;
     const Job job = fSlot.job;
     fSlot = gopcompose::Slot();
-    IOLockUnlock(fCopyLock);
+    fCopyThreadStarted = false;
+    IOLockUnlock(lock);
     if (left)
         releaseJob(job);
     setFlippedSurface(nullptr, {});
-    IOLockFree(fCopyLock);
-    fCopyLock = nullptr;
 }
 
 // A kept map let go: its memory's prepare() completed (the map's descriptor is the one prepared), the map and the surface released.
