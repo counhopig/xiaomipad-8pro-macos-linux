@@ -942,11 +942,11 @@ void Sm8750Bluetooth::sleepInterruptibleMs(uint32_t ms)
 
 void Sm8750Bluetooth::destroyResources()
 {
-  fUartIrq.destroy();
   if (fTransport) {
-    qbt_transport_unregister_sysctls();
+    qbt_transport_detach();
     fTransport = false;
   }
+  fUartIrq.destroy();
   if (fShim) {
     fShim->~PianoBtHciShim();
     IOFreeData(fShim, sizeof(PianoBtHciShim));

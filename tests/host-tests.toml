@@ -190,6 +190,21 @@ paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/worker_lifecycle_host.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "bluetooth-qbt-detach"
+paths = ["drivers/soc/bluetooth/"]
+run = '''
+mkdir -p "$OUT/host/sys" "$OUT/host/kern" "$OUT/host/miscfs/devfs"
+for h in sys/param.h sys/systm.h sys/conf.h sys/errno.h sys/fcntl.h sys/kauth.h sys/proc.h sys/select.h sys/sysctl.h sys/uio.h sys/vnode.h kern/locks.h kern/thread.h miscfs/devfs/devfs.h; do
+  : > "$OUT/host/$h"
+done
+# GCC has no clang/Darwin #pragma unused; blank it in a staged copy so line numbers stay 1:1.
+sed 's/^#pragma unused(.*$//' drivers/soc/bluetooth/QbtTty.c > "$OUT/QbtTty.c"
+cc -std=c11 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -I"$OUT/host" -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/qbt_detach_host.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "bluetooth-nvm"
 paths = ["drivers/soc/bluetooth/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/bluetooth drivers/soc/bluetooth/tests/nvm.cpp -o $OUT/t && $OUT/t"
