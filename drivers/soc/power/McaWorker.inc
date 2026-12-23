@@ -89,8 +89,7 @@ static int checkWrite(const uint8_t *p, uint32_t n, int again) {
         else if (!floor && prop == kPropIcl) { runtime.unsentRaise = id; signal(); }
     } else if (runtime.up && !runtime.count && runtime.permitEpoch == runtime.epoch &&
              liveDomain(h,runtime.permitPd) && (floor || (raiseOk && runtime.joined &&
-             (runtime.running || sleepOk) && !__atomic_load_n(&pdStop,__ATOMIC_RELAXED) &&
-             !__atomic_load_n(&inputSuspend,__ATOMIC_RELAXED))))
+             (runtime.running || sleepOk) && !chargeConfig.snapshot().stopRequested())))
         allow = runtime.ticket.allow(id,prop,val,runtime.events,uptimeMs());
     if (!again && !allow && id == runtime.ticket.id) {
         runtime.ticket.until = 0;
@@ -109,8 +108,7 @@ static McaPumpStamp pumpStamp() {
 static uint64_t pumpDeadline(uint64_t now, uint32_t prop, uint32_t val) {
     if (hasLastMcaReadings && lastMcaReadings.otg) return 0;
     if (!isFloorWrite(prop,val) && (!hasLastMcaReadings || lastMcaReadings.wet || lastMcaReadings.suspend ||
-        !runtime.joined || !runtime.running || __atomic_load_n(&pdStop,__ATOMIC_RELAXED) ||
-        __atomic_load_n(&inputSuspend,__ATOMIC_RELAXED))) return 0;
+        !runtime.joined || !runtime.running || chargeConfig.snapshot().stopRequested())) return 0;
     return mcaPump.permitUntil(now,session.pd,session.contract,busInput.source,pumpStamp(),prop,val);
 }
 
@@ -133,8 +131,7 @@ static int sendControl(const uint8_t *p, unsigned n) {
                          control.isPumpOp() ? (uptimeMs() + 1000) : (raise && !sleepWrite ? raiseUntil : floorUntil);
         valid = valid && !runtime.count && runtime.events == event && uptimeMs() < until;
         if (raise && !sleepWrite) valid = valid && awake && runtime.joined && runtime.running;
-        else if (sleepWrite) valid = valid && runtime.joined &&
-            !__atomic_load_n(&pdStop,__ATOMIC_RELAXED) && !__atomic_load_n(&inputSuspend,__ATOMIC_RELAXED);
+        else if (sleepWrite) valid = valid && runtime.joined && !chargeConfig.snapshot().stopRequested();
         if (valid) {
             runtime.supervised = true;
             runtime.permitEpoch = session.epoch;
@@ -229,8 +226,8 @@ static bool serviceControl(uint64_t now, bool ready) {
     }
     const bool changed = seenControls != runtime.controls;
     seenControls = runtime.controls;
-    const bool running = runtime.joined && runtime.running && !changed &&
-        !__atomic_load_n(&pdStop,__ATOMIC_RELAXED) && !__atomic_load_n(&inputSuspend,__ATOMIC_RELAXED);
+    const ChargeRequestSnapshot req = chargeConfig.snapshot();
+    const bool running = runtime.joined && runtime.running && !changed && !req.stopRequested();
     const bool sleepMode = runtime.sleepHandover && !runtime.running;
     const bool wakeReset = runtime.wakeReset;
     runtime.wakeReset = false;
@@ -271,8 +268,8 @@ static bool serviceControl(uint64_t now, bool ready) {
         !control.isSleepHandover() && !control.sleepHandedOver() && !control.sleepFaulted()) {
         uint64_t sourceAt = 0;
         auto raw = busInput.source.unmapped(session.contract, now, &sourceAt);
-        const bool pStop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
-        const bool bypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED);
+        const bool pStop = req.stopRequested();
+        const bool bypass = req.manualBypass;
         const bool healthFresh = hasLastHealth && now >= lastHealthAt && now - lastHealthAt <= 15000u;
         const bool readingFresh = hasLastMcaReadings && now >= lastMcaReadingsAt && now - lastMcaReadingsAt <= 15000u;
         const unsigned fixed5 = extractFixed5vMa(session.contract, raw);

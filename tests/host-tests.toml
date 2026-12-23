@@ -767,6 +767,11 @@ paths = ["drivers/soc/power/SmcChargeLimit.h", "drivers/soc/power/ChargeModel.h"
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/smc.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-state"
+paths = ["drivers/soc/power/Sm8750PowerState.h", "drivers/soc/power/PianoPower.cpp", "drivers/soc/power/McaWorker.inc", "drivers/soc/power/tests/power_state.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power -Idrivers/soc/power/protocol drivers/soc/power/tests/power_state.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "power-reserve"
 paths = ["drivers/soc/power/PowerValues.h", "drivers/soc/power/tests/reserve.cpp"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/reserve.cpp -o $OUT/t && $OUT/t"

@@ -11,6 +11,7 @@
 #include "ChargeControls.h"
 #include "AppleSMCBridge.h"
 #include "SmcChargeLimit.h"
+#include "Sm8750PowerState.h"
 #include "PumpLink.h"
 #include "PenLink.h"
 #include "UsbcWake.h"
@@ -35,6 +36,11 @@ extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
 #include <kern/thread.h>
 
 namespace pianopower {
+using sm8750power::ChargeConfigStore;
+using sm8750power::ChargeRequestSnapshot;
+using sm8750power::LifecycleController;
+using sm8750power::PowerLifecycle;
+using sm8750power::StopPlan;
 constexpr uint32_t pdUp = 0x1fffffff;
 constexpr unsigned slots = 32;
 struct Frame {
@@ -49,6 +55,8 @@ struct Runtime {
     IOService *service;
     Sm8750AdspChannel *channel;
     IOLock *lock;
+    LifecycleController lifecycle;
+    uint8_t workerExitWait;
     bool registered, up, wake;
     uint32_t epoch, head, count, dropped;
     Frame inbox[slots];
@@ -81,19 +89,19 @@ static void clearLastMcaReadings() {
     lastMcaReadingsAt = 0;
 }
 #endif
-// Low 32 bits hold the charge limit; high 32 bits hold CHLS byte 1. One atomic
-// keeps the SMC pair in one snapshot.
-static uint64_t chargeState;
-static bool manualBypass;
-static bool inputSuspend;
-static bool pdStop;
-static bool refreshNow;
+// Single owner for charge limit, CHLS byte 1, manual bypass, input suspend, pdStop,
+// and refresh requests; serialized under runtime.lock with a lock-free SMC mirror.
+static ChargeConfigStore chargeConfig;
 static uint64_t asleep;            // s2idle time; the charge model runs on awake time
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR || PIANO_POWER_USE_BQ27Z561
 static IOPMDriverAssertionID awake; // held while the AP supervises a charge
 #endif
 static uint64_t relinkAt, relinkMs; // UCSI quarantine recovery
 static uint32_t relinks;
+// Published copy of runtime.lock for cross-driver readers (Sm8750UsbcObservation,
+// PumpLink, PenLink, AppleSMCBridge). Cleared on stop() so new callers return early;
+// runtime.lock itself is NEVER freed once exposed so in-flight readers and ADSP
+// callbacks (which have no close/unregister API) cannot hit a freed lock.
 static IOLock *snapshotLock;
 static Sm8750UsbcObservation observation;
 static uint32_t observationGeneration;
@@ -144,7 +152,7 @@ extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
     uint32_t pd;
     if (sm8750_qrtr_charger_pd(&pd) != pdUp) return;
     IOLockLock(lock);
-    if (runtime.up && pd == observationPD) *out = observation;
+    if (runtime.lifecycle.acceptsRequests() && runtime.up && pd == observationPD) *out = observation;
     IOLockUnlock(lock);
 }
 
@@ -201,42 +209,88 @@ static void wakeWorker() {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
-    refreshNow = true;
-    signal();
+    if (runtime.lifecycle.acceptsRequests()) {
+        chargeConfig.requestRefresh();
+        signal();
+    }
     IOLockUnlock(lock);
 }
-static void storeChargeLimit(unsigned percent) {
-    if (percent == 0 || percent == ChargeModel::kLimitMax) {
-        __atomic_store_n(&chargeState, sm8750power::packSmcChargeState(percent, 0), __ATOMIC_RELAXED);
+static IOLock *loadRuntimeLock() {
+    return __atomic_load_n(&runtime.lock, __ATOMIC_ACQUIRE);
+}
+static IOLock *acquireRuntimeLock() {
+    IOLock *lock = loadRuntimeLock();
+    if (lock) return lock;
+    IOLock *fresh = IOLockAlloc();
+    if (!fresh) return nullptr;
+    IOLock *expected = nullptr;
+    if (__atomic_compare_exchange_n(&runtime.lock, &expected, fresh, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        return fresh;
+    }
+    IOLockFree(fresh);
+    return expected;
+}
+static ChargeRequestSnapshot readChargeRequest() {
+    IOLock *lock = loadRuntimeLock();
+    if (!lock) return chargeConfig.snapshot();
+    IOLockLock(lock);
+    const ChargeRequestSnapshot snap = chargeConfig.snapshot();
+    IOLockUnlock(lock);
+    return snap;
+}
+static void setPdStopFlag(bool stop) {
+    IOLock *lock = loadRuntimeLock();
+    if (!lock) {
+        chargeConfig.setPdStop(stop);
         return;
     }
-    uint64_t state = __atomic_load_n(&chargeState, __ATOMIC_RELAXED);
-    for (;;) {
-        const uint64_t next = sm8750power::packSmcChargeState(percent, sm8750power::unpackSmcChargeState(state).flags);
-        if (__atomic_compare_exchange_n(&chargeState, &state, next, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
-            return;
+    IOLockLock(lock);
+    if (chargeConfig.setPdStop(stop)) {
+#if PIANO_POWER_USE_BQ27Z561
+        ++runtime.events;
+        ++runtime.controls;
+#endif
+        signal();
     }
+    IOLockUnlock(lock);
 }
 static bool setSmcChargeLimit(unsigned percent, uint8_t flags) {
     if (!sm8750power::validSmcChargeLimit(percent)) return false;
-    __atomic_store_n(&chargeState, sm8750power::packSmcChargeState(percent, flags), __ATOMIC_RELAXED);
-    wakeWorker();
-    return true;
+    IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
+    if (!lock) return false;
+    IOLockLock(lock);
+    if (!runtime.lifecycle.acceptsRequests()) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    const bool ok = chargeConfig.setSmcLimit(percent, flags);
+    if (ok) signal();
+    IOLockUnlock(lock);
+    return ok;
 }
-static unsigned chargeLimitNow() { return sm8750power::unpackSmcChargeState(__atomic_load_n(&chargeState, __ATOMIC_RELAXED)).limit; }
+static unsigned chargeLimitNow() {
+    return sm8750power::unpackSmcChargeState(chargeConfig.smcChargeStateAtomic()).limit;
+}
 static void applyControls(const ControlRequest &r) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
-    if (r.limit) storeChargeLimit(unsigned(r.limitValue));
-    if (r.bypass) __atomic_store_n(&manualBypass, r.bypassValue != 0, __ATOMIC_RELAXED);
-    if (r.suspend) __atomic_store_n(&inputSuspend, r.suspendValue != 0, __ATOMIC_RELAXED);
+    if (!runtime.lifecycle.acceptsRequests()) {
+        IOLockUnlock(lock);
+        return;
+    }
+    const bool withdraw = chargeConfig.applyControlUpdate(
+        r.limit, unsigned(r.limitValue),
+        r.bypass, r.bypassValue != 0,
+        r.suspend, r.suspendValue != 0);
 #if PIANO_POWER_USE_BQ27Z561
     // Only inputSuspend requires immediate control withdrawal; limit/bypass take effect
     // seamlessly on the next poll without dropping an active 9 V / ICL session.
-    if (r.suspend) { ++runtime.events; ++runtime.controls; }
+    if (withdraw) { ++runtime.events; ++runtime.controls; }
+#else
+    (void)withdraw;
 #endif
-    refreshNow = true;
     signal();
     IOLockUnlock(lock);
 }
@@ -247,6 +301,10 @@ extern "C" void piano_power_pump_sync(const PumpStatus *status, bool recheck, Pu
     if (!lock) return;
     const uint64_t now = uptimeMs();
     IOLockLock(lock);
+    if (!runtime.lifecycle.acceptsRequests()) {
+        IOLockUnlock(lock);
+        return;
+    }
     // A changed report or the session's request runs the model at once (a refresh cycle, then a decision).
     if (recheck || *status != pumpLink.status) {
         pumpLink.recheck = true;
@@ -262,13 +320,17 @@ extern "C" void piano_power_pump_power(const PumpPower *power) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return;
     IOLockLock(lock);
-    pumpLink.power = *power;
+    if (runtime.lifecycle.acceptsRequests()) pumpLink.power = *power;
     IOLockUnlock(lock);
 }
 extern "C" uint32_t piano_power_pen_hboost_request(uint8_t code) {
     IOLock *lock = __atomic_load_n(&snapshotLock, __ATOMIC_ACQUIRE);
     if (!lock) return 0;
     IOLockLock(lock);
+    if (!runtime.lifecycle.acceptsRequests()) {
+        IOLockUnlock(lock);
+        return 0;
+    }
     const uint32_t seq = penLink.bridge.submit(code);
     signal();
     IOLockUnlock(lock);
@@ -279,11 +341,17 @@ extern "C" void piano_power_pen_hboost_state(PenHboostState *out) {
     *out = {};
     if (!lock) return;
     IOLockLock(lock);
-    *out = penLink.bridge.snapshot();
+    if (runtime.lifecycle.acceptsRequests()) *out = penLink.bridge.snapshot();
     IOLockUnlock(lock);
 }
 static void link(void *, int up) {
-    IOLockLock(runtime.lock);
+    IOLock *lock = loadRuntimeLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    if (!runtime.lifecycle.acceptsCallbacks()) {
+        IOLockUnlock(lock);
+        return;
+    }
     if (runtime.up != bool(up)) {
         runtime.up = up; ++runtime.epoch;
 #if PIANO_POWER_USE_BQ27Z561
@@ -291,10 +359,11 @@ static void link(void *, int up) {
 #endif
     }
     signal();
-    IOLockUnlock(runtime.lock);
+    IOLockUnlock(lock);
 }
 static void receive(void *, const uint8_t *bytes, uint32_t size) {
-    if (!bytes || size < 12 || size > sizeof(Frame::bytes)) return;
+    IOLock *lock = loadRuntimeLock();
+    if (!bytes || size < 12 || size > sizeof(Frame::bytes) || !lock) return;
     uint32_t owner = pbat_le32(bytes), generation;
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR
     const bool wanted = (owner == PBM_OWNER || owner == SM8750_CONTRACT_OWNER ||
@@ -308,7 +377,11 @@ static void receive(void *, const uint8_t *bytes, uint32_t size) {
 #endif
 #endif
     if (!wanted || sm8750_qrtr_charger_pd(&generation) != pdUp) return;
-    IOLockLock(runtime.lock);
+    IOLockLock(lock);
+    if (!runtime.lifecycle.acceptsCallbacks()) {
+        IOLockUnlock(lock);
+        return;
+    }
 #if PIANO_POWER_USE_BQ27Z561
     // Invalidate before enqueue. The worker removes an event from the ring
     // before dispatching it, and a full ring may never dispatch it at all.
@@ -377,8 +450,10 @@ static void connector(uint64_t now, Sm8750ChargeContract &c = session.contract);
 #if PIANO_POWER_USE_BQ27Z561
 // One registry object per result, so a reason never describes a different limit.
 static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
-                         const McaProtection *health = nullptr) {
+                         const McaProtection *health = nullptr,
+                         const ChargeRequestSnapshot *reqPtr = nullptr) {
     if (mode == McaMode::Off) return;
+    const ChargeRequestSnapshot reqSnap = reqPtr ? *reqPtr : readChargeRequest();
     if (!m) policy.clearReport();
     if (!result.safe) policy.invalidate();
     if (active() && (control.blocked() || control.recovering())) result.next = 0;
@@ -463,8 +538,8 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
             put("BypassActive",control.isBypassOwned());
             put("BypassFailed",control.isBypassFailed());
             text("BypassReason",result.bypassReason ? result.bypassReason : "none");
-            put("ChargeLimitPct",chargeLimitNow());
-            put("ManualBypass",__atomic_load_n(&manualBypass, __ATOMIC_RELAXED));
+            put("ChargeLimitPct",reqSnap.limitPct);
+            put("ManualBypass",reqSnap.manualBypass);
             put("Supervised",control.dirty());
             put("Unanswered",control.unanswered());
             put("Inhibited",control.blocked());
@@ -727,7 +802,7 @@ static void dispatch(const Frame &f, uint64_t now) {
             // withdrawal cannot schedule a new voltage observation.
             if (consumed && runtime.ticket.pump && (!runtime.running || !runtime.joined ||
                 !runtime.ticket.until || runtime.ticket.event != runtime.events ||
-                __atomic_load_n(&pdStop,__ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend,__ATOMIC_RELAXED)))
+                chargeConfig.snapshot().stopRequested()))
                 mcaPump.suppressReadback();
             if (consumed && runtime.ticket.id != control.request()) runtime.ticket = {};
             IOLockUnlock(runtime.lock);
@@ -832,9 +907,10 @@ static Facts facts(uint64_t now) {
         f.port.pdos = c.pdos < 7 ? c.pdos : 7;
         for (unsigned i = 0; i < f.port.pdos; ++i) f.port.pdo[i] = c.source_pdo[i];
     }
-    f.limit = chargeLimitNow();
-    f.stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED);
-    f.inputSuspend = __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
+    const ChargeRequestSnapshot req = readChargeRequest();
+    f.limit = req.limitPct;
+    f.stop = req.pdStop;
+    f.inputSuspend = req.inputSuspend;
     return f;
 }
 
@@ -850,10 +926,11 @@ static void telemetry(uint64_t clock) {
     auto put = [&](const char *key, uint64_t value) {
         if (OSNumber *n = OSNumber::withNumber(value, 64)) { d->setObject(key, n); n->release(); }
     };
+    const ChargeRequestSnapshot req = readChargeRequest();
     put("Path", m.supply.path);
     put("PathReason", m.supply.reason);
     put("CellPhase", m.cell.phase);
-    put("ChargeLimit", chargeLimitNow());
+    put("ChargeLimit", req.limitPct);
     d->setObject("Held", m.held ? kOSBooleanTrue : kOSBooleanFalse);
     applied(d, "ChargeEnable", ChgEn); applied(d, "FloatMV", Fv); applied(d, "ChargeUA", Fcc);
     applied(d, "FullPara", FullPara); applied(d, "SetFull", SetFull);
@@ -880,7 +957,7 @@ static void telemetry(uint64_t clock) {
     d->setObject("OTGRequest", m.otgRequest ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGVbus", m.otgVbus ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("OTGSourceDetection", m.otgReady ? kOSBooleanTrue : kOSBooleanFalse);
-    d->setObject("InputSuspendRequested", __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED) ? kOSBooleanTrue : kOSBooleanFalse);
+    d->setObject("InputSuspendRequested", req.inputSuspend ? kOSBooleanTrue : kOSBooleanFalse);
     d->setObject("InputSuspended", m.supply.suspended ? kOSBooleanTrue : kOSBooleanFalse);
     runtime.service->setProperty("ChargeModel", d);
     d->release();
@@ -1112,9 +1189,10 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
         clearLastMcaReadings();
     }
     mcaPump.observeLink(now, session.pd, sample, &m);
-    const unsigned limit = chargeLimitNow();
-    const bool bypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED);
-    const bool stop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
+    const ChargeRequestSnapshot req = readChargeRequest();
+    const unsigned limit = req.limitPct;
+    const bool bypass = req.manualBypass;
+    const bool stop = req.stopRequested();
     // Observe never advances the expectation. Active advances it by readback alone.
     now = uptimeMs();
     auto raw = mode != McaMode::Off ? busInput.source.unmapped(sample,now) : nullptr;
@@ -1125,16 +1203,16 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
                                      control.activeHvKind(), control.isPpsFailed(),
                                      control.isBypassOwned(), control.isBypassFailed(), bypass,
                                      control.settlingBypass() || control.bypassGrace(now),
-                                     control.isHv12Failed(), allowFixed12), &m, &health);
+                                     control.isHv12Failed(), allowFixed12), &m, &health, &req);
     }
     return &lastMcaReadings;
 }
 
 static bool pollDirectGauges(uint64_t now) {
     IOLockLock(runtime.lock);
-    const bool forced = refreshNow;
+    const ChargeRequestSnapshot reqStart = chargeConfig.consumeRefresh();
+    const bool forced = reqStart.refreshPending;
     const bool sleepWant = runtime.sleepHandover;
-    refreshNow = false;
     IOLockUnlock(runtime.lock);
     if (forced && !busInput.inReview() && session.contract.stage == Sm8750ContractIdle) session.contractRefresh = 0;
     const bool pumpLive = active() && cpBootOn && mcaPump.active();
@@ -1221,10 +1299,11 @@ static bool pollDirectGauges(uint64_t now) {
             mcaPump.noteResume(runtime.resumeAt);
             runtime.resumeAt = 0;
         }
+        const ChargeRequestSnapshot pReq = chargeConfig.snapshot();
         const bool pOnline = session.ready && runtime.up && runtime.epoch == session.epoch && liveDomain(ah, session.pd);
         IOLockUnlock(runtime.lock);
-        const bool pStop = __atomic_load_n(&pdStop, __ATOMIC_RELAXED) || __atomic_load_n(&inputSuspend, __ATOMIC_RELAXED);
-        const unsigned pLimit = chargeLimitNow();
+        const bool pStop = pReq.stopRequested();
+        const unsigned pLimit = pReq.limitPct;
         const bool pHealthy = canIncrease(ah);
         now = uptimeMs();
         uint64_t sourceAt;
@@ -1247,10 +1326,10 @@ static bool pollDirectGauges(uint64_t now) {
             IOLockLock(runtime.lock);
             const auto now = uptimeMs();
             const auto &link = session.contract;
+            const ChargeRequestSnapshot qReq = chargeConfig.snapshot();
             const bool grant = ok && !mcaPump.guardStop() && before.same(pumpStamp()) && runtime.running && runtime.joined &&
                 !runtime.ticket.id && runtime.events == reviewedEvent && runtime.dropped == reviewedDrops &&
-                !__atomic_load_n(&pdStop, __ATOMIC_RELAXED) && !__atomic_load_n(&inputSuspend, __ATOMIC_RELAXED) &&
-                !__atomic_load_n(&manualBypass, __ATOMIC_RELAXED) && chargeLimitNow() == limit &&
+                !qReq.stopRequested() && !qReq.manualBypass && qReq.limitPct == limit &&
                 !link.notify_pending && !link.pd && now < raiseUntil && McaInput::timely(link, now) &&
                 policy.reviewCurrent(link, reviewedGeneration, reviewedAt, now);
             IOLockUnlock(runtime.lock);
@@ -1265,7 +1344,7 @@ static bool pollDirectGauges(uint64_t now) {
                 IOLockUnlock(runtime.lock);
                 return stop;
             };
-            const bool pumpManualBypass = __atomic_load_n(&manualBypass, __ATOMIC_RELAXED) && !policy.isManualBypassLow();
+            const bool pumpManualBypass = pReq.manualBypass && !policy.isManualBypassLow();
             const bool pumpHealthHold = policy.isLimitHeld() || pumpManualBypass;
             mcaPump.step(now, session.pd, session.contract,
                          mcaPump.active() && hasLastMcaReadings ? &lastMcaReadings : review,
@@ -1318,10 +1397,10 @@ static void pump(uint64_t now) {
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR
     PbmState &b = s.battery;
     IOLockLock(runtime.lock);
-    const bool recheck = pumpLink.recheck || refreshNow;
+    const ChargeRequestSnapshot pumpReq = chargeConfig.consumeRefresh();
+    const bool recheck = pumpLink.recheck || pumpReq.refreshPending;
     const bool pumping = s.model.pumpWant.session || pumpLink.status.end == PumpStatus::Running;
     pumpLink.recheck = false;
-    refreshNow = false;
     IOLockUnlock(runtime.lock);
     if (recheck) s.refresh = 0;
 #endif
@@ -1554,19 +1633,34 @@ static void pumpPen(bool ready, uint64_t now) {
 }
 
 static void worker(void *, wait_result_t) {
-    IOLockLock(runtime.lock);
-    while (!runtime.registered) IOLockSleep(runtime.lock, &runtime.registered, THREAD_UNINT);
-    bool registered = runtime.channel != nullptr;
-    IOLockUnlock(runtime.lock);
+    IOLock *lock = loadRuntimeLock();
+    IOLockLock(lock);
+    while (!runtime.registered && !runtime.lifecycle.exitRequested())
+        IOLockSleep(lock, &runtime.registered, THREAD_UNINT);
+    bool registered = runtime.channel != nullptr && !runtime.lifecycle.exitRequested();
     if (!registered) {
-        // No callbacks are registered. The preparatory worker is the last lock user.
-        IOLockFree(runtime.lock);
-        bzero(&runtime, sizeof(runtime));
+        // Channel registration failed or start rolled back; keep runtime.lock allocated
+        // until start() / stopRuntime() finishes waiting on workerExitWait.
+        runtime.lifecycle.markWorkerExited();
+        IOLockWakeup(lock, &runtime.workerExitWait, true);
+        IOLockUnlock(lock);
         return;
     }
+    IOLockUnlock(lock);
     for (;;) {
         Frame packet;
         IOLockLock(runtime.lock);
+        if (runtime.lifecycle.exitRequested()) {
+            IOLockUnlock(runtime.lock);
+#if PIANO_POWER_ALLOW_OPLUS_BATTMGR || PIANO_POWER_USE_BQ27Z561
+            keepAwake(false);
+#endif
+            IOLockLock(runtime.lock);
+            runtime.lifecycle.markWorkerExited();
+            IOLockWakeup(runtime.lock, &runtime.workerExitWait, true);
+            IOLockUnlock(runtime.lock);
+            return;
+        }
         bool up = runtime.up;
         uint32_t epoch = runtime.epoch, dropped = runtime.dropped;
         IOLockUnlock(runtime.lock);
@@ -1673,7 +1767,7 @@ static void worker(void *, wait_result_t) {
             usbcWake.notify();
             IOLockLock(runtime.lock);
         }
-        if (!runtime.count && !runtime.wake) {
+        if (!runtime.count && !runtime.wake && !runtime.lifecycle.exitRequested()) {
             const bool sleepWantLoop = runtime.sleepHandover;
             uint64_t deadline;
             unsigned delay = !ready ? 1000 : session.contract.stage != Sm8750ContractIdle ? 100 : 1000;
@@ -1742,10 +1836,38 @@ static void worker(void *, wait_result_t) {
         if (dropped) number("DroppedMessages", dropped);
     }
 }
+static bool waitForWorkerExitLocked(IOLock *lock, unsigned timeoutMs = 2000) {
+    uint64_t deadline;
+    clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+    while (!runtime.lifecycle.workerExited()) {
+        if (IOLockSleepDeadline(lock, &runtime.workerExitWait, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+            return false;
+    }
+    return true;
+}
 static bool start(IOService *service) {
-    if (runtime.service) return false;
-    runtime.lock = IOLockAlloc();
-    if (!runtime.lock) return false;
+    IOLock *lock = acquireRuntimeLock();
+    if (!lock) return false;
+    IOLockLock(lock);
+    if (!runtime.lifecycle.beginStart()) {
+        IOLockUnlock(lock);
+        return false;
+    }
+    runtime.service = service;
+    runtime.channel = nullptr;
+    runtime.registered = false;
+    runtime.up = false;
+    runtime.wake = false;
+    runtime.head = runtime.count = runtime.dropped = 0;
+#if PIANO_POWER_USE_BQ27Z561
+    runtime.ticket = {};
+    runtime.events = runtime.controls = runtime.permitEpoch = runtime.permitPd = runtime.unsentRaise = 0;
+    runtime.joined = runtime.running = runtime.supervised = runtime.pumpBusy = false;
+    runtime.sleepHandover = runtime.sleepAllowCharge = runtime.wakeReset = false;
+    runtime.sleepIclMa = runtime.sleepFccMa = 0;
+    runtime.resumeAt = 0;
+#endif
+    IOLockUnlock(lock);
     uint32_t events = 1;
     PE_parse_boot_argn("piano-port-events", &events, sizeof(events));
     portEvents = events != 0;
@@ -1756,37 +1878,94 @@ static bool start(IOService *service) {
 #endif
     unsigned bootLimit = 0;
     PE_parse_boot_argn("piano-charge-limit", &bootLimit, sizeof(bootLimit));
-    chargeState = sm8750power::packSmcChargeState(sm8750power::validSmcChargeLimit(bootLimit) ? bootLimit : 0, 0);
-    runtime.service = service;
+    IOLockLock(lock);
+    chargeConfig.reset(bootLimit, 0);
+    IOLockUnlock(lock);
     session.model.fixedMv = PIANO_FIXED_PD_MV;
     session.model.maxInputUA = PIANO_PD_INPUT_MAX_UA;
     session.model.pumpSourceUA = PIANO_PUMP_SOURCE_5V_UA;
     session.model.otgBoostMa = PIANO_OTG_BOOST_MA;
     flag("ChargerServiceReady", false); flag("TelemetryValid", false); flag("PMICChannelUp", false);
+    IOLockLock(lock);
+    runtime.lifecycle.setWorkerStarted(true);
+    IOLockUnlock(lock);
     thread_t th;
     if (kernel_thread_start(worker, nullptr, &th) != KERN_SUCCESS) {
-        IOLockFree(runtime.lock); bzero(&runtime, sizeof(runtime)); return false;
+        IOLockLock(lock);
+        runtime.lifecycle.setWorkerStarted(false);
+        runtime.lifecycle.abortStartBeforeWorker();
+        runtime.service = nullptr;
+        IOLockUnlock(lock);
+        return false;
     }
     thread_deallocate(th);
     static const Sm8750AdspClient client = {link, receive};
     Sm8750AdspChannel *ch = sm8750_adsp_channel(PIANO_PMIC_CHANNEL, 1024, 8, 0, &client, nullptr);
-    if (ch) service->retain();
-    IOLockLock(runtime.lock);
-    runtime.channel = ch; runtime.registered = true;
-    IOLockWakeup(runtime.lock, &runtime.registered, true);
-    IOLockUnlock(runtime.lock);
-    if (!ch) return false;
-    __atomic_store_n(&snapshotLock, runtime.lock, __ATOMIC_RELEASE);
+    IOLockLock(lock);
+    runtime.channel = ch;
+    runtime.registered = true;
+    if (!ch) {
+        runtime.lifecycle.beginStartRollback();
+        IOLockWakeup(lock, &runtime.registered, true);
+        waitForWorkerExitLocked(lock);
+        if (runtime.lifecycle.workerExited()) {
+            runtime.service = nullptr;
+            runtime.lifecycle.finishStop();
+        }
+        IOLockUnlock(lock);
+        return false;
+    }
+    runtime.lifecycle.markRunning();
+    const bool becameRunning = runtime.lifecycle.acceptsRequests();
+    if (!becameRunning) {
+        // Concurrent stop() entered Stopping while sm8750_adsp_channel() ran.
+        // Do not retain or republish; ensure the worker exits and state returns to Stopped.
+        runtime.lifecycle.requestWorkerExit();
+        IOLockWakeup(lock, &runtime.registered, true);
+        signal();
+        waitForWorkerExitLocked(lock);
+        if (runtime.lifecycle.workerExited()) {
+            runtime.service = nullptr;
+            runtime.lifecycle.finishStop();
+        }
+        IOLockUnlock(lock);
+        return false;
+    }
+    service->retain();
+    runtime.lifecycle.setRetained(true);
+    __atomic_store_n(&snapshotLock, lock, __ATOMIC_RELEASE);
+    IOLockWakeup(lock, &runtime.registered, true);
+    IOLockUnlock(lock);
 #if PIANO_POWER_USE_BQ27Z561
     if (active()) {
+        IOLockLock(lock);
+        const bool stillRunning = runtime.lifecycle.acceptsRequests();
+        IOLockUnlock(lock);
+        if (!stillRunning) return false;
         const bool joined = sm8750power::join(service) == kIOReturnSuccess;
-        if (!joined) service->PMstop();
-        IOLockLock(runtime.lock);
-        runtime.joined = joined;
-        signal();
-        IOLockUnlock(runtime.lock);
+        if (!joined) {
+            service->PMstop();
+        } else {
+            bool undoJoin = false;
+            IOLockLock(lock);
+            if (runtime.lifecycle.acceptsRequests()) {
+                runtime.joined = true;
+                signal();
+            } else {
+                undoJoin = true;
+            }
+            IOLockUnlock(lock);
+            if (undoJoin) {
+                service->PMstop();
+                return false;
+            }
+        }
     }
 #endif
+    IOLockLock(lock);
+    const bool canPublish = runtime.lifecycle.acceptsRequests();
+    IOLockUnlock(lock);
+    if (!canPublish) return false;
     wakePump();   // a pump that attached before this start hands its report over now
     wakePen();    // a pen charger that attached before this start reads readiness now
     usbcWake.notify();
@@ -1795,9 +1974,57 @@ static bool start(IOService *service) {
         IOLog("PianoPower: AppleSMC endpoint did not start\n");
     return true;
 }
+static void stopRuntime() {
+    IOLock *lock = loadRuntimeLock();
+    if (!lock) return;
+    IOLockLock(lock);
+    const StopPlan plan = runtime.lifecycle.beginStop();
+    if (plan.runQuiesce) {
+        chargeConfig.setPdStop(true);
+#if PIANO_POWER_USE_BQ27Z561
+        ++runtime.events;
+        ++runtime.controls;
+#endif
+    }
+    if (plan.clearSnapshotLock)
+        __atomic_store_n(&snapshotLock, nullptr, __ATOMIC_RELEASE);
+    IOLockUnlock(lock);
+#if PIANO_POWER_USE_BQ27Z561
+    if (plan.runQuiesce) {
+        quiesceMca(true);
+        if (active()) {
+            IOLockLock(lock);
+            const bool joined = runtime.joined;
+            runtime.joined = false;
+            IOService *svc = runtime.service;
+            IOLockUnlock(lock);
+            if (joined && svc) svc->PMstop();
+        }
+    }
+#endif
+    if (!plan.waitWorker) return;
+    IOService *toRelease = nullptr;
+    IOLockLock(lock);
+    runtime.lifecycle.requestWorkerExit();
+    runtime.up = false;
+    runtime.count = 0;
+    IOLockWakeup(lock, &runtime.registered, true);
+    signal();
+    const bool exited = waitForWorkerExitLocked(lock);
+    if (exited) {
+        toRelease = runtime.lifecycle.takeRetained() ? runtime.service : nullptr;
+        runtime.service = nullptr;
+        runtime.lifecycle.finishStop();
+    }
+    IOLockUnlock(lock);
+    if (!exited)
+        IOLog("PianoPower: worker exit timed out; keeping service retained\n");
+    else if (toRelease)
+        toRelease->release();
+}
 }
 extern "C" uint64_t piano_power_charge_state(void) {
-    return __atomic_load_n(&pianopower::chargeState, __ATOMIC_RELAXED);
+    return pianopower::chargeConfig.smcChargeStateAtomic();
 }
 extern "C" bool piano_power_set_smc_charge_limit(unsigned percent, uint8_t flags) {
     return pianopower::setSmcChargeLimit(percent, flags);
@@ -1814,38 +2041,29 @@ public:
             if (state == sm8750power::kOn) {
                 auto &r = pianopower::runtime;
                 IOLockLock(r.lock);
-                r.sleepHandover = false;
-                r.wakeReset = true;
-                r.sleepIclMa = r.sleepFccMa = 0;
-                ++r.events;
-                ++r.controls;
-                if (!r.running) r.resumeAt = pianopower::uptimeMs();
-                r.running = true;
-                pianopower::signal();
+                if (r.lifecycle.acceptsRequests()) {
+                    r.sleepHandover = false;
+                    r.wakeReset = true;
+                    r.sleepIclMa = r.sleepFccMa = 0;
+                    ++r.events;
+                    ++r.controls;
+                    if (!r.running) r.resumeAt = pianopower::uptimeMs();
+                    r.running = true;
+                    pianopower::signal();
+                }
                 IOLockUnlock(r.lock);
             }
         }
         return sm8750power::kAckNow;
     }
     void systemWillShutdown(IOOptionBits specifier) override {
-        __atomic_store_n(&pianopower::pdStop,true,__ATOMIC_RELAXED);
+        pianopower::setPdStopFlag(true);
         pianopower::quiesceMca(true);
         IOService::systemWillShutdown(specifier);
     }
 #endif
     void stop(IOService *provider) override {
-        __atomic_store_n(&pianopower::pdStop,true,__ATOMIC_RELAXED);
-#if PIANO_POWER_USE_BQ27Z561
-        pianopower::quiesceMca(true);
-        if (pianopower::active()) {
-            auto &r = pianopower::runtime;
-            IOLockLock(r.lock);
-            bool joined = r.joined;
-            r.joined = false;
-            IOLockUnlock(r.lock);
-            if (joined) PMstop();
-        }
-#endif
+        pianopower::stopRuntime();
         IOService::stop(provider);
     }
     IOReturn setProperties(OSObject *properties) override {
