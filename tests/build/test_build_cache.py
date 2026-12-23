@@ -869,6 +869,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             'drivers/soc/usb/host/Sm8750UsbHost/Sm8750UsbHost.cpp',
             'drivers/soc/usb/host/tooling/k27/xhci-abi.py',
             'drivers/soc/power/UsbcWake.h',
+            'drivers/soc/bluetooth/BtRpmh.h',
         ):
             p = repo / rel
             orig = p.read_text()
@@ -937,6 +938,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for rel in (
             'drivers/soc/bluetooth/PianoBtHciShim.h',
             'drivers/soc/bluetooth/Sm8750Bluetooth.cpp',
+            'drivers/soc/power/Sm8750Power/SpmiObserver.h',
             'pins/kernel.lock.toml',
         ):
             p = repo / rel
