@@ -31,6 +31,7 @@ void *operator new(size_t, void *) noexcept;
 #define SM8750_WCN_RAILS_KERNEL
 #include <Sm8750WcnRails.h>
 #include "BtBringup.h"
+#include "BtWorkerLifecycle.h"
 #include "Address.h"
 #include "qbt_transport.h"
 #include <sys/errno.h>
@@ -663,7 +664,12 @@ int hwPmicWrite(void *, uint8_t reg, uint8_t value)
 }
 
 volatile bool gAbort;
-bool hwCancelled(void *) { return __atomic_load_n(&gAbort, __ATOMIC_ACQUIRE); }
+volatile bool gStopRequested;
+bool hwCancelled(void *)
+{
+  return __atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) ||
+         __atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE);
+}
 
 const Hw gHw = {nullptr, hwRead, hwWrite, hwUdelay, hwMsleep, hwNow, hwVoteLock, hwPmuLock, hwRailsGet, hwRailsPut,
                 hwBtEnInfo, hwPmicRead, hwPmicWrite, hwCancelled, hwStep};
@@ -853,6 +859,10 @@ void reportSetup(const SetupResult &r, const Port &p, bool haveAddress)
 class Sm8750Bluetooth : public IOService {
   OSDeclareDefaultStructors(Sm8750Bluetooth)
   void run();
+  void finishWorker();
+  void destroyResources();
+  void sleepInterruptibleMs(uint32_t ms);
+  bool stopRequested() const;
   void survey();
   void levels();
   bool publishRadio();
@@ -862,6 +872,16 @@ class Sm8750Bluetooth : public IOService {
   static void transportWake(void *);
   static int transportPower(void *, bool);
   static void thread(void *self, wait_result_t);
+  // Matches PianoPower.cpp waitForWorkerExitLocked() 2000 ms teardown budget
+  // (covers BtBringup.h portSend() 1000 ms TX deadline with headroom).
+  static constexpr uint32_t kStopWaitMs = 2000;
+  // Matches QbtTty.c btopen/btboot/btpower 30 s wait bound so idle waits are
+  // always bounded while still waking immediately via fUartIrq.kick().
+  static constexpr uint32_t kIdleWaitMs = 30000;
+  IOLock *fLifecycleLock = nullptr;
+  BtWorkerLifecycle fLifecycle;
+  uint8_t fStopEvent = 0;
+  uint8_t fWorkerExitEvent = 0;
   IOLock *fLock = nullptr;
   bool fWant = false, fSuspended = false, fUartSuspended = false, fJoined = false;
   unsigned fRuns = 0;
@@ -883,6 +903,7 @@ class Sm8750Bluetooth : public IOService {
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
   void stop(IOService *provider) override;
+  void free() override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
   void systemWillShutdown(IOOptionBits specifier) override;
   void quiesce(const char *why);
@@ -898,60 +919,223 @@ IOService *Sm8750Bluetooth::probe(IOService *provider, SInt32 *score)
   return IOService::probe(provider, score);
 }
 
-bool Sm8750Bluetooth::start(IOService *provider)
+bool Sm8750Bluetooth::stopRequested() const
 {
-  if (!IOService::start(provider)) return false;
-  note("start: delay=%u nvm-bid=0x%04x (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN PPID 0x%03x)", gArgs.delay,
-       gArgs.nvmBoardOverride, (unsigned long long)kSe6, kSpiUart14, kBtEnPpid);
-  fLock = IOLockAlloc();
-  if (!fLock || !fUartIrq.init(fLock, &fWant)) {
-    stage(-1, "no lock");
-    return true;
-  }
-  {
-    void *shimMem = IOMallocZeroData(sizeof(PianoBtHciShim));
-    if (!shimMem) {
-      stage(-1, "no HCI shim buffer");
-      return true;
-    }
-    fShim = ::new (shimMem) PianoBtHciShim();
-    fShim->resetController();
-    if (!publishRadio()) {
-      stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
-      return true;
-    }
-    const qbt_transport_ops ops = {this, transportWake, transportPower};
-    const int error = qbt_transport_init(&ops);
-    if (error) {
-      note("bt-path1: transport initialization failed (%d)", error);
-      return true;
-    }
-    fTransport = true;
-    publishResource("Sm8750BluetoothStack", this);
-    note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
-  }
-  fJoined = sm8750power::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
-  thread_t t = nullptr;
-  if (kernel_thread_start(&Sm8750Bluetooth::thread, this, &t) != KERN_SUCCESS) {
-    stage(-1, "no thread");
-    fBootError = ENOMEM;
-    if (fTransport) transportResult();
-    return true;
-  }
-  thread_deallocate(t);
-  return true;
+  return __atomic_load_n(&gStopRequested, __ATOMIC_SEQ_CST);
 }
 
-void Sm8750Bluetooth::stop(IOService *provider)
+void Sm8750Bluetooth::sleepInterruptibleMs(uint32_t ms)
+{
+  if (!ms || stopRequested()) return;
+  if (!fLifecycleLock) {
+    IOSleep(ms);
+    return;
+  }
+  uint64_t deadline = 0;
+  clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+  IOLockLock(fLifecycleLock);
+  while (!fLifecycle.stopRequested()) {
+    if (IOLockSleepDeadline(fLifecycleLock, &fStopEvent, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) break;
+  }
+  IOLockUnlock(fLifecycleLock);
+}
+
+void Sm8750Bluetooth::destroyResources()
 {
   fUartIrq.destroy();
-  if (fTransport) qbt_transport_unregister_sysctls();
+  if (fTransport) {
+    qbt_transport_unregister_sysctls();
+    fTransport = false;
+  }
   if (fShim) {
     fShim->~PianoBtHciShim();
     IOFreeData(fShim, sizeof(PianoBtHciShim));
     fShim = nullptr;
   }
+}
+
+void Sm8750Bluetooth::finishWorker()
+{
+  IOLock *lock = fLifecycleLock;
+  if (!lock) return;
+  IOLockLock(lock);
+  const BtFinalizeActions act = fLifecycle.finishWorkerExit();
+  IOLockWakeup(lock, &fWorkerExitEvent, false);
+  IOLockUnlock(lock);
+  // If releaseService is false, the stopper owns teardown and may free `this`
+  // immediately after waking; do not touch any member after unlock.
+  if (act.destroyResources) destroyResources();
+  if (act.releaseService) release();
+}
+
+bool Sm8750Bluetooth::start(IOService *provider)
+{
+  if (!IOService::start(provider)) return false;
+  note("start: delay=%u nvm-bid=0x%04x (WCN7860 Bluetooth on QUP2 SE6 %#llx \"UART14\", SPI %u, BT_EN PPID 0x%03x)", gArgs.delay,
+       gArgs.nvmBoardOverride, (unsigned long long)kSe6, kSpiUart14, kBtEnPpid);
+  if (!fLifecycleLock) fLifecycleLock = IOLockAlloc();
+  if (!fLifecycleLock) {
+    stage(-1, "no lock");
+    return true;
+  }
+  IOLockLock(fLifecycleLock);
+  if (!fLifecycle.beginStart()) {
+    IOLockUnlock(fLifecycleLock);
+    return true;
+  }
+  __atomic_store_n(&gStopRequested, false, __ATOMIC_SEQ_CST);
+  __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
+  IOLockUnlock(fLifecycleLock);
+
+  auto abortEarly = [&]() {
+    IOLockLock(fLifecycleLock);
+    const BtFinalizeActions act = fLifecycle.abortStartBeforeWorker();
+    IOLockUnlock(fLifecycleLock);
+    if (act.destroyResources) destroyResources();
+    if (act.releaseService) release();
+    return true;
+  };
+
+  fLock = IOLockAlloc();
+  if (!fLock || !fUartIrq.init(fLock, &fWant)) {
+    stage(-1, "no lock");
+    return abortEarly();
+  }
+  {
+    void *shimMem = IOMallocZeroData(sizeof(PianoBtHciShim));
+    if (!shimMem) {
+      stage(-1, "no HCI shim buffer");
+      return abortEarly();
+    }
+    fShim = ::new (shimMem) PianoBtHciShim();
+    fShim->resetController();
+    if (!publishRadio()) {
+      stage(-500, "bt-path1: no valid address or bluetooth service; the H4 endpoint stays absent");
+      return abortEarly();
+    }
+    const qbt_transport_ops ops = {this, transportWake, transportPower};
+    const int error = qbt_transport_init(&ops);
+    if (error) {
+      note("bt-path1: transport initialization failed (%d)", error);
+      return abortEarly();
+    }
+    fTransport = true;
+    publishResource("Sm8750BluetoothStack", this);
+    note("bt-path1: bluetooth service published, address present, POSIX H4 endpoint requested at 3200000");
+  }
+  const bool joined = !stopRequested() && sm8750power::join(this) == kIOReturnSuccess;   // kOff takes the radio down before a sleep
+
+  IOLockLock(fLifecycleLock);
+  if (!fLifecycle.beginWorkerLaunch()) {
+    const BtFinalizeActions act = fLifecycle.finalizeStopped();
+    IOLockUnlock(fLifecycleLock);
+    if (act.destroyResources) destroyResources();
+    if (joined) PMstop();
+    if (act.releaseService) release();
+    return true;
+  }
+  fJoined = joined;
+  retain();
+  fLifecycle.setRetained(true);
+  IOLockUnlock(fLifecycleLock);
+
+  thread_t t = nullptr;
+  if (kernel_thread_start(&Sm8750Bluetooth::thread, this, &t) != KERN_SUCCESS) {
+    stage(-1, "no thread");
+    fBootError = ENOMEM;
+    if (fTransport && !stopRequested()) transportResult();
+    IOLockLock(fLifecycleLock);
+    const BtFinalizeActions act = fLifecycle.finishThreadStartFailure();
+    IOLockWakeup(fLifecycleLock, &fWorkerExitEvent, false);
+    IOLockUnlock(fLifecycleLock);
+    if (act.destroyResources) destroyResources();
+    if (act.releaseService) release();
+    return true;
+  }
+  thread_deallocate(t);
+  IOLockLock(fLifecycleLock);
+  fLifecycle.markRunning();
+  IOLockUnlock(fLifecycleLock);
+  return true;
+}
+
+void Sm8750Bluetooth::stop(IOService *provider)
+{
+  if (!fLifecycleLock) {
+    destroyResources();
+    if (fJoined) {
+      fJoined = false;
+      PMstop();
+    }
+    IOService::stop(provider);
+    return;
+  }
+
+  BtStopPlan plan{};
+  BtFinalizeActions act{};
+  bool stopPm = false;
+  IOLockLock(fLifecycleLock);
+  plan = fLifecycle.beginStop();
+  if (plan.signalStop) {
+    __atomic_store_n(&gStopRequested, true, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
+    IOLockWakeup(fLifecycleLock, &fStopEvent, false);
+    if (fJoined) {
+      fJoined = false;
+      stopPm = true;
+    }
+  } else if (fLifecycle.state() == BtLifecycleState::Stopped) {
+    if (fLifecycle.claimResourceDestroy()) act.destroyResources = true;
+    if (fJoined) {
+      fJoined = false;
+      stopPm = true;
+    }
+  }
+  IOLockUnlock(fLifecycleLock);
+
+  // Wake any worker blocked in idle wait or IRQ sleep outside fLifecycleLock.
+  if (plan.signalStop && plan.waitWorker) fUartIrq.kick();
+
+  if (plan.waitWorker || plan.finalizeNow) {
+    IOLockLock(fLifecycleLock);
+    if (fLifecycle.shouldWaitForWorker()) {
+      uint64_t deadline = 0;
+      clock_interval_to_deadline(kStopWaitMs, kMillisecondScale, &deadline);
+      while (fLifecycle.shouldWaitForWorker()) {
+        if (IOLockSleepDeadline(fLifecycleLock, &fWorkerExitEvent, deadline, THREAD_UNINT) == THREAD_TIMED_OUT) {
+          break;
+        }
+      }
+    }
+    if (fLifecycle.shouldWaitForWorker()) {
+      // Worker has not exited yet: leave fUartIrq, sysctls, fShim, and the
+      // retained service reference intact for the worker to clean up on exit.
+      fLifecycle.deferFinalize();
+    } else if (fLifecycle.canFinalizeStop()) {
+      act = fLifecycle.finalizeStopped();
+    }
+    IOLockUnlock(fLifecycleLock);
+  }
+
+  if (act.destroyResources) destroyResources();
+  if (stopPm) PMstop();
   IOService::stop(provider);
+  if (act.releaseService) release();
+}
+
+void Sm8750Bluetooth::free()
+{
+  // free() runs only after all retains (including the worker thread's) are dropped.
+  destroyResources();
+  if (fLock) {
+    IOLockFree(fLock);
+    fLock = nullptr;
+  }
+  if (fLifecycleLock) {
+    IOLockFree(fLifecycleLock);
+    fLifecycleLock = nullptr;
+  }
+  IOService::free();
 }
 
 void Sm8750Bluetooth::thread(void *self, wait_result_t)
@@ -1000,8 +1184,9 @@ int Sm8750Bluetooth::transportPower(void *context, bool enabled)
 {
   Sm8750Bluetooth *self = static_cast<Sm8750Bluetooth *>(context);
   if (!enabled) return ENOTSUP;
+  if (self->stopRequested()) return ENETDOWN;
   IOLockLock(self->fLock);
-  if (self->fSuspended) { IOLockUnlock(self->fLock); return ENETDOWN; }
+  if (self->fSuspended || self->stopRequested()) { IOLockUnlock(self->fLock); return ENETDOWN; }
   // Re-run hardware bring-up when a previous bring-up or runtime TX failure left the controller down.
   if ((!gB.up || self->fBootError) && self->fBootError != EAGAIN) {
     self->fWant = true;
@@ -1023,6 +1208,13 @@ uint8_t gStream[QBT_TTY_FIFO_BYTES];
 
 void Sm8750Bluetooth::transportResult()
 {
+  if (stopRequested()) {
+    fUartIrq.mask(true);
+    setProperty("sm8750-bt-irq-active", false);
+    if (fTransport) qbt_transport_boot_result(ENETDOWN, gB.setup.build, kOperBaud);
+    setProperty("sm8750-bt-host-ready", false);
+    return;
+  }
   if (!fBootError) {
     const bool freshBringup = (gB.port.raw != gStream);
     gB.port.raw = gStream;
@@ -1296,7 +1488,7 @@ void Sm8750Bluetooth::levels()
   int rc = Sm8750BtFwNotReady;
   for (unsigned i = 0; i < 30 && rc == Sm8750BtFwNotReady && !hwCancelled(nullptr); ++i) {
     rc = sm8750_bt_firmware_open(&partition);
-    if (rc == Sm8750BtFwNotReady) IOSleep(1000);
+    if (rc == Sm8750BtFwNotReady) sleepInterruptibleMs(1000);
   }
   if (rc) {
     note("no firmware partition (%d: %s)", rc, sm8750_bt_firmware_error(rc));
@@ -1356,15 +1548,28 @@ void Sm8750Bluetooth::levels()
 
 void Sm8750Bluetooth::run()
 {
+  if (stopRequested()) {
+    finishWorker();
+    return;
+  }
   if (gArgs.delay) {
     note("waiting %u s", gArgs.delay);
-    IOSleep(gArgs.delay * 1000);
+    sleepInterruptibleMs(gArgs.delay * 1000);
+  }
+  if (stopRequested()) {
+    finishWorker();
+    return;
   }
   survey();
+  if (stopRequested()) {
+    finishWorker();
+    return;
+  }
   IOLockLock(fLock);
-  fWant = !fSuspended;
+  fWant = !fSuspended && !stopRequested();
   for (;;) {
-    while (fSuspended || (!fWant && !fPowerRequest && (!fTransport || fBootError))) {
+    if (stopRequested()) break;
+    while (!stopRequested() && (fSuspended || (!fWant && !fPowerRequest && (!fTransport || fBootError)))) {
       if (fTransport && !qbt_transport_active()) {
         if (fSessionActive) {
           fShim->resetSession();
@@ -1372,48 +1577,67 @@ void Sm8750Bluetooth::run()
         }
         qbt_transport_finish_close();
       }
-      IOLockSleep(fLock, &fWant, THREAD_UNINT);
+      const uint32_t obs = fUartIrq.wake.load();
+      if (stopRequested()) break;
+      if (!fSuspended && (fWant || fPowerRequest || (fTransport && !fBootError))) break;
+      if (assert_wait_timeout(static_cast<event_t>(&fWant), THREAD_UNINT, kIdleWaitMs, kMillisecondScale) ==
+          THREAD_WAITING) {
+        if (!stopRequested() && fUartIrq.wake.load() == obs) {
+          IOLockUnlock(fLock);
+          thread_block(THREAD_CONTINUE_NULL);
+          IOLockLock(fLock);
+        } else {
+          clear_wait(current_thread(), THREAD_AWAKENED);
+        }
+      }
     }
+    if (stopRequested()) break;
     if (fWant) {
       fWant = false;
       fPowerRequest = false;
       levels();
+      if (stopRequested()) break;
     }
     // A BlueTool request on an initialized controller only acknowledges the
     // current result. It never races or repeats firmware download.
     if (fPowerRequest) {
       fPowerRequest = false;
       transportResult();
+      if (stopRequested()) break;
     }
     bool slept = false, fastYield = false;
-    if (fTransport && !fBootError && gB.up && !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE)) {
+    if (fTransport && !fBootError && gB.up && !hwCancelled(nullptr)) {
       const uint32_t obs = fUartIrq.wake.load();
       const uint64_t rxBefore = gB.port.rxBytes, txBefore = fTxPackets, shimBefore = fShimRxDelivered;
       pump();
+      if (stopRequested()) break;
       const bool rxPending = (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
       const bool drainPending = __atomic_load_n(&qbt_transport_drain_waiters, __ATOMIC_ACQUIRE) != 0;
       const bool attached = qbt_transport_active();
       const bool txWork = attached && fShim->hasTxWork();
-      const bool idle = !fWant && !fPowerRequest && !fSuspended && !fBootError &&
+      const bool idle = !stopRequested() && !fWant && !fPowerRequest && !fSuspended && !fBootError &&
                         !__atomic_load_n(&gAbort, __ATOMIC_ACQUIRE) &&
                         !gB.port.rawHave && !qbt_transport_tx_pending() &&
                         !txWork && !fShim->hasDrainableRx() && !drainPending;
       slept = fUartIrq.sleepIfIdle(idle, obs, rxPending);
-      const bool rxNow = !slept && !fSuspended && gB.uart.clocked &&
+      const bool rxNow = !slept && !stopRequested() && !fSuspended && gB.uart.clocked &&
                          (detail::seRd(gB.port, kRxFifoStatus) & kRxWordsMask) != 0;
-      // Never put stalled/backpressured shim RX buffers into fastYield: let IOSleep(1) pace retries.
+      // Never put stalled/backpressured shim RX buffers into fastYield: let sleepInterruptibleMs(1) pace retries.
       fastYield = !slept && (gB.port.rxBytes != rxBefore || fTxPackets != txBefore ||
                              fShimRxDelivered != shimBefore || txWork ||
                              fWant || fPowerRequest || fSuspended ||
                              fUartIrq.wake.load() != obs ||
                              (rxNow && gB.port.rawHave < gB.port.rawCap));
     }
-    if (!slept) {
+    if (!slept && !stopRequested()) {
       IOLockUnlock(fLock);
-      if (!fastYield) IOSleep(1);  // GeniUart.h polled fallback if IRQ unattached, draining TX, or RX-backpressured
+      if (!fastYield && !stopRequested()) sleepInterruptibleMs(1);  // GeniUart.h polled fallback if IRQ unattached, draining TX, or RX-backpressured
       IOLockLock(fLock);
     }
   }
+  if (gB.up || gB.power.railsHeld || gB.uart.clocked || gB.uart.engineUp) tearDownRadio(ENETDOWN);
+  IOLockUnlock(fLock);
+  finishWorker();
 }
 
 void Sm8750Bluetooth::tearDownRadio(int err)
@@ -1444,7 +1668,7 @@ void Sm8750Bluetooth::quiesce(const char *why)
   const bool wasUp = gB.up;
   tearDownRadio(ENETDOWN);
   fSuspended = true;
-  __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
+  if (!stopRequested()) __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
   IOLockUnlock(fLock);
   note("%s: the radio is off (%s; BT_EN low, the UART stopped, the clock votes and the rails let go; rails state %#x)", why,
        wasUp ? "it was up" : "it was not up", sm8750_wcn_load(&sm8750_wcn_rails_state));
@@ -1452,12 +1676,12 @@ void Sm8750Bluetooth::quiesce(const char *why)
 
 IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
 {
-  if (!fLock) return sm8750power::kAckNow;
+  if (!fLock || stopRequested()) return sm8750power::kAckNow;
   if (state == sm8750power::kOff) {
     __atomic_store_n(&gAbort, true, __ATOMIC_RELEASE);
     IOLockLock(fLock);
-    if (fSuspended) {
-      __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
+    if (fSuspended || stopRequested()) {
+      if (!stopRequested()) __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
       IOLockUnlock(fLock);
       return sm8750power::kAckNow;
     }
@@ -1467,7 +1691,7 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
       if (rc == kBtOk) {
         fSuspended = true;
         fUartSuspended = true;
-        __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
+        if (!stopRequested()) __atomic_store_n(&gAbort, false, __ATOMIC_RELEASE);
         const size_t buffered = gB.port.rawHave;
         IOLockUnlock(fLock);
         note("system sleep: UART parked at %u baud (BT_EN high, rails %#x kept, %zu RX bytes buffered)", gB.port.baud,
@@ -1480,6 +1704,10 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
     return sm8750power::kAckNow;
   }
   IOLockLock(fLock);
+  if (stopRequested()) {
+    IOLockUnlock(fLock);
+    return sm8750power::kAckNow;
+  }
   if (fSuspended) {
     fSuspended = false;
     if (fUartSuspended) {
@@ -1513,6 +1741,6 @@ IOReturn Sm8750Bluetooth::setPowerState(unsigned long state, IOService *)
 
 void Sm8750Bluetooth::systemWillShutdown(IOOptionBits specifier)
 {
-  if (fLock) quiesce("shutdown or restart");
+  if (fLock && !stopRequested()) quiesce("shutdown or restart");
   IOService::systemWillShutdown(specifier);
 }
