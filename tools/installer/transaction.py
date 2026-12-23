@@ -143,13 +143,19 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
                   reinstall_system=False, txn=None):
     """Decide whether to replace APFS volumes and drop BOOT.PREV.* for this update run.
 
-    When resuming an incomplete transaction that already reached SYSTEM_COMMITTED
-    (or later) for this exact bundle:
-      - If the APFS system already matches (not system_differs) and the user did
-        not force --reinstall-system, return replace_system=False (zero APFS
-        writes) while preserving drop_prev from txn['replace'].
-      - If the APFS system unexpectedly still differs without --reinstall-system,
-        fail closed rather than silently re-writing system volumes.
+    When resuming an incomplete transaction for this exact bundle:
+      - If the transaction already reached SYSTEM_COMMITTED (or later):
+        - If the APFS system already matches (not system_differs) and the user did
+          not force --reinstall-system, return replace_system=False (zero APFS
+          writes) while preserving drop_prev from txn['replace'].
+        - If the APFS system unexpectedly still differs without --reinstall-system,
+          fail closed rather than silently re-writing system volumes.
+      - If the transaction is still PREPARED with replace=True and matches the
+        target root code, power may have been lost after copy.sparse committed to
+        APFS but before UPDATE.TXN advanced to SYSTEM_COMMITTED. When
+        not system_differs and not reinstall_system, skip the duplicate APFS write
+        (replace_system=False, drop_prev=True, skip_prepare_write=True) so main.py
+        advances directly to SYSTEM_COMMITTED and completes the ESP update.
     """
     if not is_sha256_hex(target_root_code):
         raise ValueError('Target root_code_sha256 is invalid')
@@ -179,6 +185,18 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
         return UpdateDecision(
             replace_system=replace_system,
             drop_prev=drop_prev,
+            resume_state=resume_state,
+            is_resuming=True,
+            skip_prepare_write=True,
+        )
+
+    txn_target = txn.get('target_root_code_sha256') if txn is not None else None
+    txn_matches_target = is_sha256_hex(txn_target) and txn_target.lower() == norm_target
+    if (resume_state == 'PREPARED' and txn.get('replace') is True and
+            txn_matches_target and not reinstall_system and not system_differs):
+        return UpdateDecision(
+            replace_system=False,
+            drop_prev=True,
             resume_state=resume_state,
             is_resuming=True,
             skip_prepare_write=True,

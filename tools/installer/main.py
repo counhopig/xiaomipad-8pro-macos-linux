@@ -1094,35 +1094,46 @@ class Installer:
         if new_system:
             self.write_system(new_system)
             self._write_update_txn('SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code)
+        elif decision.is_resuming and decision.resume_state == 'PREPARED' and drop_prev:
+            self._write_update_txn('SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code)
 
         pack = None if has_pack else self.sensor_pack()
         if changed or to_remove:
-            for role, rel, _, _ in changed:
-                staged = '/run/' + PurePosixPath(rel).name + '.NEW'
-                self.channel.upload(self.file(role), staged)
-                need(self.channel.run('sha256sum ' + staged).split()[0] == self.manifest['files'][role]['sha256'],
-                     f'{rel} transfer mismatch')
-            with esp.mount_rw():
-                if changed:
-                    self.channel.run('mkdir -p /run/esp/EFI/DARWIN /run/esp/EFI/UniXNU')
-                    for role, rel, prev_rel, _ in changed:
-                        staged = '/run/' + PurePosixPath(rel).name + '.NEW'
-                        if prev_rel:
-                            self.channel.run(
-                                f'cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
-                                f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync'
-                            )
-                            if role == 'payload' and rotate_prev_id:
-                                esp.write_bytes(
-                                    BOOT_PREV_ID, (code.lower() + '\n').encode('ascii'), mount=False
+            staged_files = []
+            try:
+                for role, rel, _, _ in changed:
+                    staged = '/run/' + PurePosixPath(rel).name + '.NEW'
+                    staged_files.append(staged)
+                    self.channel.upload(self.file(role), staged)
+                    need(self.channel.run('sha256sum ' + staged).split()[0] == self.manifest['files'][role]['sha256'],
+                         f'{rel} transfer mismatch')
+                with esp.mount_rw():
+                    if changed:
+                        self.channel.run('mkdir -p /run/esp/EFI/DARWIN /run/esp/EFI/UniXNU')
+                        for role, rel, prev_rel, _ in changed:
+                            staged = '/run/' + PurePosixPath(rel).name + '.NEW'
+                            if prev_rel:
+                                self.channel.run(
+                                    f'cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
+                                    f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync'
                                 )
-                        self.channel.run(
-                            f'cp {staged} /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync'
-                        )
-                        need(self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] ==
-                             self.manifest['files'][role]['sha256'], f'{rel} update readback mismatch')
-                if to_remove:
-                    esp.remove(to_remove, mount=False)
+                                if role == 'payload' and rotate_prev_id:
+                                    esp.write_bytes(
+                                        BOOT_PREV_ID, (code.lower() + '\n').encode('ascii'), mount=False
+                                    )
+                            self.channel.run(
+                                f'cp {staged} /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync'
+                            )
+                            need(self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] ==
+                                 self.manifest['files'][role]['sha256'], f'{rel} update readback mismatch')
+                    if to_remove:
+                        esp.remove(to_remove, mount=False)
+            finally:
+                if staged_files:
+                    try:
+                        self.channel.run('rm -f ' + ' '.join(shlex.quote(p) for p in staged_files))
+                    except Exception:
+                        pass
 
         if will_mutate:
             self._write_update_txn('ESP_COMMITTED', esp_device, replace_system=drop_prev, previous_root_code=code)

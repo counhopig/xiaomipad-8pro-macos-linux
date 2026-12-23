@@ -140,10 +140,32 @@ class TransactionIdentityTests(unittest.TestCase):
                 self.assertFalse(d.is_resuming)
                 self.assertFalse(d.skip_prepare_write)
 
-        # 3. PREPARED txn: still needs APFS replace on cross-version or system_differs.
+        # 3. PREPARED txn:
+        #    - replace=True, matching target, not reinstall_system, not system_differs:
+        #      target APFS volumes are already committed; skip duplicate write and advance to SYSTEM_COMMITTED.
         prep_rep = txn_mod.make_update_txn('PREPARED', m, replace_system=True)
         d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
                                   target_root_code=new_code, txn=prep_rep)
+        self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
+                         (False, True, True, 'PREPARED', True))
+
+        #    - replace=True with system_differs=True (interrupted before copy.sparse committed): must replace.
+        d = txn_mod.decide_update(system_differs=True, installed_root_code=old_code,
+                                  target_root_code=new_code, txn=prep_rep)
+        self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
+                         (True, True, True, 'PREPARED', False))
+
+        #    - replace=True with reinstall_system=True: must honor explicit reinstall.
+        d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
+                                  target_root_code=new_code, reinstall_system=True, txn=prep_rep)
+        self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
+                         (True, True, True, 'PREPARED', False))
+
+        #    - replace=True with mismatched txn target_root_code_sha256: must NOT skip replace.
+        other_m = _manifest(root_code=old_code)
+        prep_other = txn_mod.make_update_txn('PREPARED', other_m, replace_system=True)
+        d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
+                                  target_root_code=new_code, txn=prep_other)
         self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                          (True, True, True, 'PREPARED', False))
 

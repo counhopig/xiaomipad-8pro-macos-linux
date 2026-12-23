@@ -2414,13 +2414,88 @@ class Acceptance(unittest.TestCase):
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.version = dict(first.channel.version)
+        txn_states = []
+        orig_write_txn = retry._write_update_txn
+
+        def record_txn(state, *args, **kwargs):
+            txn_states.append(state)
+            return orig_write_txn(state, *args, **kwargs)
+
+        retry._write_update_txn = record_txn
+        stream_calls = []
+        orig_retry_stream = retry.channel.stream_sparse
+
+        def record_stream(*args, **kwargs):
+            stream_calls.append(args)
+            return orig_retry_stream(*args, **kwargs)
+
+        retry.channel.stream_sparse = record_stream
         self.run_app(retry)
+        self.assertEqual(stream_calls, [])
+        self.assertEqual([c for c in retry.channel.commands if c.startswith('STREAM ')], [])
+        self.assertEqual(txn_states, ['SYSTEM_COMMITTED', 'ESP_COMMITTED'])
         self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
         self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
         self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], retry.file('uni_xnu_efi').read_bytes())
+        self.assertFalse([p for p in retry.channel.files if p.startswith('/run/') and p.endswith('.NEW')])
         self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in retry.channel.files)
         self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in retry.channel.files)
         self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in retry.channel.files)
+
+    def test_update_prepared_resume_with_system_differs_replaces_and_cleans_staged(self):
+        # Power loss BEFORE copy.sparse commits: UPDATE.TXN is PREPARED (replace=True) and
+        # system.differs() is still True, so resume MUST still replace APFS volumes.
+        FakeSystem.changed = True
+        first = self.app(action='update', apply=True)
+        first.args.work = first.work = self.root / 'txn-before-commit-1'
+        first.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'old-system prev payload'
+        orig_stream = first.channel.stream_sparse
+
+        def cut_before_commit(device, sparse_path, partition_bytes, **kwargs):
+            if Path(sparse_path).name == 'commit.sparse':
+                raise ConnectionError('simulated power loss before APFS commit')
+            orig_stream(device, sparse_path, partition_bytes, **kwargs)
+
+        first.channel.stream_sparse = cut_before_commit
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual(txn['state'], 'PREPARED')
+        self.assertTrue(txn['replace'])
+
+        retry = self.app(action='update', apply=True)
+        retry.args.work = retry.work = self.root / 'txn-before-commit-2'
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.version = dict(first.channel.version)
+        self.run_app(retry)
+        streamed = [c.split()[2] for c in retry.channel.commands if c.startswith('STREAM ')]
+        self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
+        self.assertFalse([p for p in retry.channel.files if p.startswith('/run/') and p.endswith('.NEW')])
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+
+    def test_update_cleans_staged_files_on_esp_error_without_masking(self):
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True)
+        app.args.work = app.work = self.root / 'staged-cleanup-err'
+        orig_run = app.channel.run
+
+        failed = False
+
+        def fail_on_mv(command, **kwargs):
+            nonlocal failed
+            if 'mv /run/esp/EFI/DARWIN/VERSION.NEW /run/esp/EFI/DARWIN/VERSION' in command:
+                failed = True
+                raise RuntimeError('injected ESP write error')
+            if failed and command.startswith('rm -f /run/'):
+                orig_run(command, **kwargs)
+                raise RuntimeError('cleanup failure must not mask original error')
+            return orig_run(command, **kwargs)
+
+        app.channel.run = fail_on_mv
+        with self.assertRaisesRegex(RuntimeError, 'injected ESP write error'):
+            self.run_app(app)
+        self.assertFalse([p for p in app.channel.files if p.startswith('/run/') and p.endswith('.NEW')])
 
     def test_update_interrupted_after_version_write(self):
         # Power loss after writing BOOT.BIN and VERSION, before UniXNU.efi and BOOT.PREV.BIN cleanup.
