@@ -1507,6 +1507,7 @@ class Stream {
           if (!nextPublish || at > nextPublish + 66667) nextPublish = at;
           nextPublish += 66667;
           ops.cacheInvalidate(d_.cpu, r_.frameBytes);
+          if (!checkLiveDma(kStepL3Stream)) break;
           ops.liveFrame(d_.cpu, r_, sequence_, sofTicks_, missing);
         } else {
           ops.livePaced(missing);
@@ -1631,6 +1632,7 @@ class Stream {
         }
       }
       if (now >= frameDeadline_ || ((!opt.live || opt.liveProbeFrames) && now >= deadline_)) {
+        if (opt.live && !checkLiveDma(kStepL3Stream)) return false;
         if (opt.live && targetPending_) quarantineDma();
         ops.note("checkpoint step=320 sensor=%u event=timeout top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x polls=%u", rear_ ? 1 : 2,
                  top, buf, rx, rdi, ops.rd(wm + kWmCfg), r_.polls);
@@ -2401,6 +2403,7 @@ class Stream {
         }
       }
       if (now >= frameDeadline_) {
+        if (!checkLiveDma(kStepL3Stream)) return false;
         ops.note("checkpoint step=320 sensor=%u event=pix-timeout top=%08x buf=%08x rx=%08x ipp=%08x seen top=%08x rx=%08x ipp=%08x "
                  "sof=%u eof=%u polls=%u",
                  rear_ ? 1 : 2, top, buf, rx, ipp, r_.topOr, r_.rxOr, r_.rdiOr, r_.sof, r_.eof, r_.polls);
@@ -2504,6 +2507,7 @@ class Stream {
       if (!checkLiveDma(kStepL3Stream) || ops.liveCancelled()) break;
       const uint8_t *frame = d_.cpu + uint64_t(done) * pix::frameSlotBytes(g_);
       ops.cacheInvalidate(frame, g_.frameBytes);
+      if (!checkLiveDma(kStepL3Stream)) break;
       if (r_.bufDone <= 3 || (opt.liveDiagnostics && r_.bufDone <= 20)) {
         const uint8_t *uv = frame + g_.yBytes, *mid = frame + size_t(g_.outH / 2) * g_.stride + g_.outW / 2;
         ops.note("pix frame sensor=%u n=%u slot=%u seq=%llu y0=%02x%02x%02x%02x ymid=%02x%02x%02x%02x uv0=%02x%02x%02x%02x armed=%u",

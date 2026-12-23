@@ -9,7 +9,7 @@
 
 `CameraPreview.h` 复用软件 ISP，按 RAW10 的 Bayer 相位去马赛克、扣除调用者提供的黑电平，再将图像旋转 180° 并输出 BGRA。传感器配置保留原生读出（BGGR，不镜像不翻转），输出 ABI 应报告 BGGR 和黑电平 64，避免重复翻转。
 
-小米平板的内核集合只包含[只读检查](INTEGRATION.md)。构建时会排除 `Sm8750Camera.cpp` 中的 SmartSens 取景路径。
+小米平板的内核扩展由 `build-kext.py` 编译 `piano/PianoCamera/Sm8750CameraPiano.cpp`（使用 `piano/PianoCamera/CameraStream.h`），包含 OV32D40/S5KJN1 取景路径与 DMA 故障隔离。顶层目录保留独立的 SmartSens 传感器表、软件 ISP 模拟与只读检查参考实现（详见 [INTEGRATION.md](INTEGRATION.md)），其 SmartSens 取景路径不参与 `piano` 扩展构建。
 
 `camera_host.cpp` 覆盖 L1–L4、全尺寸、故障下电、共享轨保持、SMMU 写锁和 UserClient 帧租约；`camera_sensor_host.cpp` 单独验证传感器表、增益编码、Bayer 相位和旋转。
 

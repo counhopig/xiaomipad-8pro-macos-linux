@@ -1163,6 +1163,7 @@ class Stream {
       } else if (sofTicks_ && sequence_ > completedSequence_) {
         const uint64_t missing = sequence_ - completedSequence_ - 1;
         ops.cacheInvalidate(frameCpu(), r_.frameBytes);
+        if (!checkLiveDma(kStepL3Stream)) break;
         ops.liveFrame(frameCpu(), r_, sequence_, sofTicks_, missing);
         completedSequence_ = sequence_;
       } else {
@@ -1335,6 +1336,7 @@ class Stream {
         }
       }
       if (now >= frameDeadline_ || ((!opt.live || (opt.liveProbeFrames && !draining_)) && now >= deadline_)) {
+        if (opt.live && !checkLiveDma(kStepL3Stream)) return false;
         if (opt.live && targetPending_) quarantineDma();
         ops.note("checkpoint step=320 sensor=%u event=timeout top=%08x buf=%08x rx=%08x rdi=%08x wm=%08x polls=%u", rear_ ? 1 : 2,
                  top, buf, rx, rdi, ops.rd(wm + kWmCfg), r_.polls);

@@ -9,7 +9,7 @@
 
 `CameraPreview.h` reuses the software ISP to demosaic RAW10 according to its Bayer phase, subtract the caller's black level, then rotate the image 180 degrees and emit BGRA. Sensor configuration retains the native readout (BGGR, no mirror or flip). The output ABI must report BGGR and black level 64, avoiding a second rotation.
 
-The piano KC uses only the [read-only survey](INTEGRATION.en.md). The SmartSens capture path in `Sm8750Camera.cpp` is excluded.
+The piano kext is built by `build-kext.py` from `piano/PianoCamera/Sm8750CameraPiano.cpp` (against `piano/PianoCamera/CameraStream.h`), which carries the OV32D40/S5KJN1 live preview paths and DMA fault quarantine. The top-level directory keeps the separate SmartSens tables, software ISP simulator, and read-only survey reference (see [INTEGRATION.en.md](INTEGRATION.en.md)); its SmartSens capture path is excluded from the piano kext build.
 
 `camera_host.cpp` covers L1–L4, full readout, failure shutdown, shared-rail retention, SMMU write locking and UserClient frame leases. `camera_sensor_host.cpp` separately validates sensor tables, gain encoding, Bayer phase and rotation.
 
