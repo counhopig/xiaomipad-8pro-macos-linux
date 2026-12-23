@@ -123,6 +123,10 @@ class AppleVideoToolboxParavirtualizationUserClient : public IOUserClient {
     IOSharedDataQueue *queue;
     IOMemoryMap *queueMap;
     uint64_t capacity;
+    // Lock order: lock -> sendLock.
+    // sendToGuest() takes only sendLock (never lock) to read queue and call queue->enqueue().
+    // buffers() allocates and maps under lock, then takes sendLock only to publish queue/queueMap.
+    // registerNotificationPort() takes sendLock under lock around q->setNotificationPort(port).
     IOLock *sendLock;     // the queue has one producer at a time: the guest's thread and the host's workers both send
     void *host;
     uint8_t uuids[32][16];
@@ -209,6 +213,11 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
             },
             [](IOSharedDataQueue *q) { OSSafeReleaseNULL(q); },
             [](IOMemoryMap *m) { OSSafeReleaseNULL(m); },
+            [this](auto &&publish) {
+                IOLockLock(sendLock);
+                publish();
+                IOLockUnlock(sendLock);
+            },
             droidvm_vtpv_buffer_fail)) {
         return kIOReturnNoMemory;
     }
@@ -354,7 +363,11 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
             uint64_t out[3];
             return int(buffers(FirstSendBytes, out));
         },
-        [port](IOSharedDataQueue *q) { q->setNotificationPort(port); },
+        [this, port](IOSharedDataQueue *q) {
+            IOLockLock(sendLock);
+            q->setNotificationPort(port);
+            IOLockUnlock(sendLock);
+        },
         kIOReturnSuccess, kIOReturnNotReady));
     IOLockUnlock(lock);
     droidvm_vtpv_notify_result = uint32_t(result);

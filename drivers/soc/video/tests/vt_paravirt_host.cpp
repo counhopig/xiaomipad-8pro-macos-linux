@@ -2,12 +2,16 @@
 // Host ASan+UBSan regression test for Sm8750VideoVTParavirtState.h:
 //   - paired queue/queueMap and send/sendMap commit and rollback on failure;
 //   - registerNotificationPort() propagates buffers() errors without binding a port;
-//   - overlap-safe UUID removal when deleting the last UUID.
+//   - overlap-safe UUID removal when deleting the last UUID;
+//   - concurrent sendToGuest vs buffers()/registerNotificationPort() lock serialization.
 #include "../vt/Sm8750VideoVTParavirtState.h"
+#include <atomic>
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 
 namespace {
 
@@ -34,6 +38,7 @@ static void testQueueMapFailureLeavesPairNullAndRetrySucceeds() {
         [&](FakeObj *) -> FakeObj * { ++mapAllocs; return new FakeObj{0x1000}; },
         [&](FakeObj *q) { ++queueFrees; delete q; },
         [&](FakeObj *m) { ++mapFrees; delete m; },
+        [](auto &&publish) { publish(); },
         failStep));
     assert(failStep == 1 && !queue && !queueMap);
     assert(queueAllocs == 0 + 1 && queueFrees == 0 && mapAllocs == 0);
@@ -46,6 +51,7 @@ static void testQueueMapFailureLeavesPairNullAndRetrySucceeds() {
         [&](FakeObj *) -> FakeObj * { ++mapAllocs; return nullptr; },
         [&](FakeObj *q) { ++queueFrees; delete q; },
         [&](FakeObj *m) { ++mapFrees; delete m; },
+        [](auto &&publish) { publish(); },
         failStep));
     assert(failStep == 2 && !queue && !queueMap);
     assert(queueAllocs == 2 && queueFrees == 1 && mapAllocs == 1 && mapFrees == 0);
@@ -58,6 +64,7 @@ static void testQueueMapFailureLeavesPairNullAndRetrySucceeds() {
         [&](FakeObj *) -> FakeObj * { ++mapAllocs; return new FakeObj{0x4000}; },
         [&](FakeObj *q) { ++queueFrees; delete q; },
         [&](FakeObj *m) { ++mapFrees; delete m; },
+        [](auto &&publish) { publish(); },
         failStep));
     assert(failStep == 0 && queue && queueMap);
     assert(queueMap->addr == 0x4000);
@@ -69,6 +76,7 @@ static void testQueueMapFailureLeavesPairNullAndRetrySucceeds() {
         [&](FakeObj *) -> FakeObj * { ++mapAllocs; return new FakeObj{0x6000}; },
         [&](FakeObj *q) { ++queueFrees; delete q; },
         [&](FakeObj *m) { ++mapFrees; delete m; },
+        [](auto &&publish) { publish(); },
         failStep));
     assert(queueAllocs == 3 && mapAllocs == 2);
 
@@ -223,6 +231,148 @@ static void testRemoveUuidNoSelfOverlap() {
     assert(!sm8750video::vtparavirt::removeUuid(uuids, count, u1));
 }
 
+static void testConcurrentPublishAndSetPortSerializeWithSendLock() {
+    struct SyncQueue {
+        // Non-atomic fields deliberately catch any missing lock serialization under ASan/UBSan.
+        int activeOps = 0;
+        int port = 0;
+        uint64_t enqueued = 0;
+        uint64_t portSets = 0;
+        uint64_t seenPortSum = 0;
+
+        bool enqueue() {
+            const int enter = ++activeOps;
+            assert(enter == 1);
+            seenPortSum += uint64_t(port);
+            ++enqueued;
+            std::this_thread::yield();
+            const int exit = --activeOps;
+            assert(exit == 0);
+            return true;
+        }
+
+        void setNotificationPort(int p) {
+            const int enter = ++activeOps;
+            assert(enter == 1);
+            port = p;
+            ++portSets;
+            std::this_thread::yield();
+            const int exit = --activeOps;
+            assert(exit == 0);
+        }
+    };
+
+    struct ModelClient {
+        std::mutex lock;
+        std::mutex sendLock;
+        SyncQueue *queue = nullptr;
+        FakeObj *queueMap = nullptr;
+        volatile uint32_t failStep = 0;
+        uint64_t publishCalls = 0;
+
+        static bool &holdingSendLock() {
+            thread_local bool held = false;
+            return held;
+        }
+
+        ~ModelClient() {
+            delete queueMap;
+            delete queue;
+        }
+
+        int buffersLocked() {
+            const bool ok = sm8750video::vtparavirt::ensureQueuePair(
+                queue, queueMap,
+                []() -> SyncQueue * {
+                    assert(!holdingSendLock());
+                    std::this_thread::yield();
+                    return new SyncQueue();
+                },
+                [](SyncQueue *) -> FakeObj * {
+                    assert(!holdingSendLock());
+                    std::this_thread::yield();
+                    return new FakeObj{0x7000};
+                },
+                [](SyncQueue *q) {
+                    assert(!holdingSendLock());
+                    delete q;
+                },
+                [](FakeObj *m) {
+                    assert(!holdingSendLock());
+                    delete m;
+                },
+                [this](auto &&publish) {
+                    std::lock_guard<std::mutex> sg(sendLock);
+                    holdingSendLock() = true;
+                    ++publishCalls;
+                    publish();
+                    holdingSendLock() = false;
+                },
+                failStep);
+            return ok ? kOk : kNoMemory;
+        }
+
+        bool sendToGuest() {
+            std::lock_guard<std::mutex> sg(sendLock);
+            holdingSendLock() = true;
+            const bool sent = queue && queue->enqueue();
+            holdingSendLock() = false;
+            return sent;
+        }
+
+        int registerNotificationPort(int port) {
+            std::lock_guard<std::mutex> lg(lock);
+            return sm8750video::vtparavirt::registerPort(
+                queue, queueMap,
+                [this] { return buffersLocked(); },
+                [this, port](SyncQueue *q) {
+                    std::lock_guard<std::mutex> sg(sendLock);
+                    holdingSendLock() = true;
+                    q->setNotificationPort(port);
+                    holdingSendLock() = false;
+                },
+                kOk, kNotReady);
+        }
+    };
+
+    uint64_t totalSent = 0;
+    uint64_t totalPortSets = 0;
+    for (int round = 0; round < 64; ++round) {
+        ModelClient client;
+        std::atomic<bool> stop{false};
+
+        std::thread sender([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                (void)client.sendToGuest();
+            }
+        });
+
+        std::thread control([&] {
+            if (round % 2 == 0) {
+                std::lock_guard<std::mutex> lg(client.lock);
+                assert(client.buffersLocked() == kOk);
+            }
+            for (int p = 1; p <= 24; ++p) {
+                assert(client.registerNotificationPort(p) == kOk);
+            }
+            stop.store(true, std::memory_order_release);
+        });
+
+        control.join();
+        sender.join();
+
+        assert(client.queue && client.queueMap);
+        assert(client.publishCalls == 1);
+        assert(client.queue->port == 24);
+        assert(client.queue->portSets == 24);
+        assert(client.queue->activeOps == 0);
+        totalSent += client.queue->enqueued;
+        totalPortSets += client.queue->portSets;
+    }
+    assert(totalPortSets == 64 * 24);
+    (void)totalSent;
+}
+
 } // namespace
 
 int main() {
@@ -230,6 +380,7 @@ int main() {
     testSendMapFailurePreservesPriorPair();
     testRegisterNotificationPortPropagatesFailure();
     testRemoveUuidNoSelfOverlap();
+    testConcurrentPublishAndSetPortSerializeWithSendLock();
     std::puts("PASS: video-vt-paravirt");
     return 0;
 }

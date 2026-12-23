@@ -1037,6 +1037,11 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       IOLockUnlock(s->lock);
       if (!startEncWorker(s)) return kNoMemory;
       IOLockLock(s->lock);
+      if (!s->startedSession || s->stopping || s->firstError || s->completeWanted ||
+          s->pendingCount >= kPendingCap || findSlotByToken(s, token)) {
+        IOLockUnlock(s->lock);
+        return kBadState;
+      }
     }
     FrameSlot *slot = nullptr;
     for (auto &f : s->slots) if (f.state == FrameSlot::Free) { slot = &f; break; }

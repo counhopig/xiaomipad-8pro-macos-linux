@@ -11,11 +11,15 @@ namespace sm8750video::vtparavirt {
 
 // Allocates and maps the shared data queue into locals and commits both only
 // after mapping succeeds so queue != nullptr <=> queueMap != nullptr holds.
+// publishPair(commit) runs the pointer publish (e.g. under sendLock) so
+// concurrent readers holding only sendLock observe a consistent pair without
+// holding sendLock across allocation, mapping, or release.
 template<typename Queue, typename Map, typename AllocQueue, typename MapQueue,
-         typename ReleaseQueue, typename ReleaseMap>
+         typename ReleaseQueue, typename ReleaseMap, typename PublishPair>
 bool ensureQueuePair(Queue *&queue, Map *&queueMap,
                      AllocQueue &&allocQueue, MapQueue &&mapQueue,
                      ReleaseQueue &&releaseQueue, ReleaseMap &&releaseMap,
+                     PublishPair &&publishPair,
                      volatile uint32_t &failStep)
 {
     if (queue && queueMap) return true;
@@ -30,10 +34,16 @@ bool ensureQueuePair(Queue *&queue, Map *&queueMap,
         failStep = 2;
         return false;
     }
-    if (queueMap) releaseMap(queueMap);
-    if (queue) releaseQueue(queue);
-    queue = newQueue;
-    queueMap = newQueueMap;
+    Queue *oldQueue = nullptr;
+    Map *oldMap = nullptr;
+    publishPair([&] {
+        oldQueue = queue;
+        oldMap = queueMap;
+        queue = newQueue;
+        queueMap = newQueueMap;
+    });
+    if (oldMap) releaseMap(oldMap);
+    if (oldQueue) releaseQueue(oldQueue);
     return true;
 }
 
