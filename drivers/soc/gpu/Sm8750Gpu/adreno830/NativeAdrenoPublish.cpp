@@ -30,6 +30,7 @@
 #include "NativeAdrenoPublish.h"
 #include "NativeAdrenoTunnel.h"
 #include "NativeAdrenoMailboxState.h"
+#include "NativeAdrenoClientGuard.h"
 #include "DisplayHold.h"
 #ifdef ADRENO830_MACOS
 extern "C" bool piano_gpu_diagnostics;
@@ -992,20 +993,34 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
 {
     if(memory)*memory=nullptr;
     if(!memory || !options)return kIOReturnBadArgument;
+    if(closing())return kIOReturnNotReady;
     IOReturn status=kIOReturnNotFound;
     if(type==NativeAdrenoScanoutType) {
-        if(!live_ && !handoffOnly_)return kIOReturnNotReady;
+        bool ready=false;
+        if(lock_) {
+            lockMetered(lock_,Adreno830WaitConnection);
+            ready=adreno830::canMapScanout(closing(),live_,handoffOnly_);
+            IOLockUnlock(lock_);
+        } else {
+            ready=adreno830::canMapScanout(closing(),false,handoffOnly_);
+        }
+        if(!ready)return kIOReturnNotReady;
         IOMemoryDescriptor *scanout=native_gop_handoff_memory();
         if(!scanout)return kIOReturnNotReady;
+        if(closing()) {scanout->release();return kIOReturnNotReady;}
         *memory=scanout;                        /* already retained for the caller */
         *options=kIOMapAnywhere|kIOMapInhibitCache;   /* firmware framebuffer: device memory, never cached by the CPU */
         return kIOReturnSuccess;
     }
     if(type==NativeAdrenoMailboxType)return kIOReturnUnsupported;
     if(type==NativeAdrenoFencePageType) {
-        if(!live_ || !gFencePageDesc)return kIOReturnNotReady;
-        gFencePageDesc->retain();
-        *memory=gFencePageDesc;
+        if(!lock_)return kIOReturnNotReady;
+        lockMetered(lock_,Adreno830WaitConnection);
+        IOMemoryDescriptor *fence=adreno830::canMapFencePage(closing(),live_)?gFencePageDesc:nullptr;
+        if(fence)fence->retain();
+        IOLockUnlock(lock_);
+        if(!fence)return kIOReturnNotReady;
+        *memory=fence;
         *options=kIOMapAnywhere|kIOMapReadOnly|kIOMapDefaultCache;
         return kIOReturnSuccess;
     }
@@ -1017,18 +1032,19 @@ IOReturn AGXDeviceUserClient::clientMemoryForType(UInt32 type,IOOptionBits *opti
      * (the client's cache flags replace these in IOUserClient::mapClientMemory64 either way). */
     const IOOptionBits cache=g.info && (g.info->flags&NativeAdrenoDeviceCachedCoherent)?kIOMapDefaultCache:kIOMapInhibitCache;
     lockMetered(lock_,Adreno830WaitConnection);
+    if(!adreno830::canMapBo(closing(),live_)) {IOLockUnlock(lock_);return kIOReturnNotReady;}
     if(!views_ && max_views_)views_=IONewZero(View,max_views_);
     if(!views_) {IOLockUnlock(lock_);return kIOReturnNoMemory;}
     View *v=viewSlot(type);
     if(v && v->descriptor && v->token==type) {
         v->descriptor->retain();*memory=v->descriptor;*options=kIOMapAnywhere|cache;
-        if(NativeAdrenoMemory *b=live_?box_->core.memoryForToken(type):nullptr)
+        if(NativeAdrenoMemory *b=box_->core.memoryForToken(type))
             if(b->unmapped())*options=kIOMapAnywhere|(b->writeCombined()?kIOMapWriteCombineCache:kIOMapDefaultCache);
         native_adreno_view_diag[2]=native_adreno_view_diag[2]+1;
         IOLockUnlock(lock_);
         return kIOReturnSuccess;
     }
-    NativeAdrenoMemory *backing=live_?box_->core.memoryForToken(type):nullptr;
+    NativeAdrenoMemory *backing=box_->core.memoryForToken(type);
     if(backing && backing->unmapped()) {
         if(!v || v->descriptor)status=kIOReturnNoResources;
         else {
@@ -1695,22 +1711,9 @@ IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodA
 }
 /* Progress markers: open types 0x4147xxxx (xxxx nonzero) are not connections. The plugin sends one before and after each step so that a
  * sandbox that admits neither selectors nor mapping, or a crash, still leaves a trace of how far it got. Always kIOReturnUnsupported. */
+static adreno830::MarkerStreamState gMarkerState;   /* guarded by g.lock */
 static IOReturn noteMarker(uint32_t value)
 {
-    const uint32_t slot=native_adreno_metal_diag.marks_total&15;
-    /* Text stream into the rows table, two characters per marker: 0xC000|row starts a row. Not counted as markers. */
-    if(value>=0x8000) {
-        static unsigned row=48,length;
-        if(value>=0xC000) {
-            row=value&0x3f;length=0;
-            if(row<48)memset(native_adreno_metal_rows[row],0,sizeof(native_adreno_metal_rows[row]));
-            native_adreno_metal_rows_seq=native_adreno_metal_rows_seq+1;
-        } else if(row<48) {
-            const char pair[2]={char((value>>7)&0x7f),char(value&0x7f)};
-            for(unsigned i=0;i<2;++i)if(pair[i] && length<sizeof(native_adreno_metal_rows[row])-1)native_adreno_metal_rows[row][length++]=pair[i];
-        }
-        return kIOReturnUnsupported;
-    }
     if(value==NativeAdrenoMarkerDoorbell) {
         /* The mailbox doorbell: the server thread looks at the page now instead of at its next poll. */
 #ifdef ADRENO830_MACOS
@@ -1719,35 +1722,37 @@ static IOReturn noteMarker(uint32_t value)
         if(g.lock) {IOLockLock(g.lock);IOLockWakeup(g.lock,&gMailboxDoorbell,false);IOLockUnlock(g.lock);}
         return kIOReturnUnsupported;
     }
+    if(!g.lock)return kIOReturnUnsupported;
+    /* Text stream into the rows table, two characters per marker: 0xC000|row starts a row. Not counted as markers. */
+    if(value>=0x8000) {
+        IOLockLock(g.lock);
+        gMarkerState.applyRow(value,native_adreno_metal_rows,native_adreno_metal_rows_seq);
+        IOLockUnlock(g.lock);
+        return kIOReturnUnsupported;
+    }
     if(value>=0x7000 && value<0x8000) {
         /* One character per marker into report2 (0x7fff starts a line) or report (0x7ffe): needs no connection, so the plugin's Turnip
          * watchdog can report while Turnip itself holds its connection slot. A line from a process other than the render server goes
          * to that process's own row (the render server rewrites report2 every ten seconds). */
-        static uint32_t length;
-        static char *line=native_adreno_metal_diag.report2;
-        static_assert(sizeof(native_adreno_metal_diag.report)==sizeof(native_adreno_metal_diag.report2),"stream lines");
+        char who[20]={};
+        bool clientLine=false;
         if(value==0x7fff || value==0x7ffe) {
-            line=value==0x7fff?native_adreno_metal_diag.report2:native_adreno_metal_diag.report;
-            char who[20]={};
             proc_selfname(who,sizeof who);
-            if(value==0x7fff && !callerIsRenderServer()) {
-                for(auto &entry:native_adreno_client_text) {
-                    if(!entry.name[0]) strlcpy(entry.name,who,sizeof entry.name);
-                    if(!strncmp(entry.name,who,sizeof entry.name)) {line=entry.text;break;}
-                }
-            }
-            memset(line,0,sizeof(native_adreno_metal_diag.report2));length=0;
+            clientLine=value==0x7fff && !callerIsRenderServer();
         }
-        else if(value<0x7100 && length<sizeof(native_adreno_metal_diag.report2)-1) {line[length++]=char(value&0xff);line[length]=0;}
+        static_assert(sizeof(native_adreno_metal_diag.report)==sizeof(native_adreno_metal_diag.report2),"stream lines");
+        IOLockLock(g.lock);
+        gMarkerState.applyLine(value,clientLine,who,native_adreno_metal_diag.report2,native_adreno_metal_diag.report,
+            sizeof(native_adreno_metal_diag.report2),native_adreno_client_text);
+        IOLockUnlock(g.lock);
         return kIOReturnUnsupported;
     }
-    native_adreno_metal_diag.marks[slot]=value;
-    native_adreno_metal_diag.marks_total=native_adreno_metal_diag.marks_total+1;
-    if(value==1) {
-        memcpy(native_adreno_metal_diag.starter[2],native_adreno_metal_diag.starter[1],17);
-        memcpy(native_adreno_metal_diag.starter[1],native_adreno_metal_diag.starter[0],17);
+    IOLockLock(g.lock);
+    if(gMarkerState.recordMark(value,native_adreno_metal_diag.marks_total,native_adreno_metal_diag.marks,
+        native_adreno_metal_diag.starter)) {
         proc_selfname(native_adreno_metal_diag.starter[0],17);
     }
+    IOLockUnlock(g.lock);
     return kIOReturnUnsupported;
 }
 /* The only bound on connections is concurrency: NativeAdrenoMaxClients at a time (ARCHITECTURE 6.2). */
