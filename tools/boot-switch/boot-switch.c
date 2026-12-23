@@ -283,6 +283,20 @@ static int resolve_verified_esp_device(char *part_dev, size_t cap)
     return 0;
 }
 
+static int has_mount_opt(const char *opts, const char *key)
+{
+    if (!opts || !key || !*key) return 0;
+    size_t klen = strlen(key);
+    for (const char *p = opts; *p; ) {
+        const char *end = strchr(p, ',');
+        size_t len = end ? (size_t)(end - p) : strlen(p);
+        if (len == klen && strncmp(p, key, klen) == 0) return 1;
+        if (!end) break;
+        p = end + 1;
+    }
+    return 0;
+}
+
 static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out, size_t cap)
 {
     FILE *fp = fopen("/proc/mounts", "r");
@@ -291,7 +305,7 @@ static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out,
     int found = 0;
     while (fscanf(fp, "%4095s %4095s %63s %255s %*d %*d\n", dev, mnt, fstype, opts) == 4) {
         if (strcmp(realpath(dev, dev_real) ? dev_real : dev, part_dev) != 0) continue;
-        if (need_rw && strncmp(opts, "rw,", 3) != 0 && strcmp(opts, "rw") != 0 && !strstr(opts, ",rw,")) continue;
+        if (need_rw && !has_mount_opt(opts, "rw")) continue;
         if (strlen(mnt) + 1 < cap) { strcpy(mnt_out, mnt); found = 1; break; }
     }
     fclose(fp);

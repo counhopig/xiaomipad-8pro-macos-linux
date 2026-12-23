@@ -303,6 +303,83 @@ class TransportTest(unittest.TestCase):
             stty_entries = stty_log.read_text().splitlines()
             self.assertEqual(stty_entries, [f'{proc.pid} raw -echo', f'{proc.pid} raw -echo'])
 
+    def test_serial_retries_on_spurious_blocking_io(self):
+        ser = object.__new__(Serial)
+        ser.fd = 99
+        ser.partial = b''
+        ser.lines = transport.deque()
+
+        write_calls = []
+
+        def fake_write(fd, view):
+            write_calls.append(bytes(view))
+            if len(write_calls) == 1:
+                raise BlockingIOError(11, 'temporarily unavailable')
+            return 2 if len(write_calls) == 2 else len(view)
+
+        read_calls = 0
+
+        def fake_read(fd, size):
+            nonlocal read_calls
+            read_calls += 1
+            if read_calls == 1:
+                raise BlockingIOError(11, 'temporarily unavailable')
+            return b'ok\r\n'
+
+        with unittest.mock.patch.object(transport.select, 'select', lambda r, w, e, t: (r, w, e)), \
+                unittest.mock.patch.object(transport.os, 'write', fake_write), \
+                unittest.mock.patch.object(transport.os, 'read', fake_read):
+            ser.write(b'hello', time.monotonic() + 5)
+            self.assertEqual(ser.line(time.monotonic() + 5), b'ok')
+
+        self.assertEqual(write_calls, [b'hello', b'hello', b'llo'])
+        self.assertEqual(read_calls, 2)
+
+    def test_serial_blocking_io_respects_deadline(self):
+        ser = object.__new__(Serial)
+        ser.fd = 99
+        ser.partial = b''
+        ser.lines = transport.deque()
+
+        def always_block(*_args):
+            raise BlockingIOError(11, 'temporarily unavailable')
+
+        with unittest.mock.patch.object(transport.select, 'select', lambda r, w, e, t: (r, w, e)), \
+                unittest.mock.patch.object(transport.os, 'write', always_block), \
+                unittest.mock.patch.object(transport.os, 'read', always_block):
+            # Already-expired deadline must fail immediately without sleeping.
+            with unittest.mock.patch.object(transport.time, 'sleep') as sleep:
+                expired = time.monotonic() - 1
+                with self.assertRaisesRegex(TimeoutError, '^Serial write timed out$'):
+                    ser.write(b'hello', expired)
+                with self.assertRaisesRegex(TimeoutError, '^Serial response timed out$'):
+                    ser.line(expired)
+                sleep.assert_not_called()
+
+            # Repeated spurious readiness with a live deadline must yield boundedly and time out.
+            sleeps = []
+            real_sleep = time.sleep
+
+            def record_sleep(duration):
+                sleeps.append(duration)
+                real_sleep(duration)
+
+            with unittest.mock.patch.object(transport.time, 'sleep', record_sleep):
+                start = time.monotonic()
+                with self.assertRaisesRegex(TimeoutError, '^Serial write timed out$'):
+                    ser.write(b'hello', time.monotonic() + 0.02)
+                self.assertLess(time.monotonic() - start, 1.0)
+                self.assertTrue(sleeps)
+                self.assertTrue(all(0 < s <= 0.005 for s in sleeps), sleeps)
+
+                sleeps.clear()
+                start = time.monotonic()
+                with self.assertRaisesRegex(TimeoutError, '^Serial response timed out$'):
+                    ser.line(time.monotonic() + 0.02)
+                self.assertLess(time.monotonic() - start, 1.0)
+                self.assertTrue(sleeps)
+                self.assertTrue(all(0 < s <= 0.005 for s in sleeps), sleeps)
+
 
 if __name__ == '__main__':
     unittest.main()

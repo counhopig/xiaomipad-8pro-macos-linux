@@ -505,6 +505,50 @@ class BootSwitchTests(unittest.TestCase):
             self.assertFalse(path.exists(), f"file remained after uninstall: {path}")
         self.assertFalse((destdir / "usr/lib/piano/switch/ubuntu-set.d/50-piano-uefi").is_symlink())
 
+    def test_has_mount_opt_exact_token_matching(self):
+        src = (REPO / "tools/boot-switch/boot-switch.c").read_text(encoding="utf-8")
+        self.assertIn('has_mount_opt(opts, "rw")', src)
+        start = src.index("static int has_mount_opt(")
+        end = src.index("\n}\n", start) + 3
+        fn = src[start:end]
+        driver = self.work / "test_mount_opt.c"
+        exe = self.work / "test_mount_opt"
+        driver.write_text(
+            "#include <assert.h>\n#include <stddef.h>\n#include <string.h>\n"
+            + fn
+            + """
+int main(void)
+{
+    assert(has_mount_opt("rw", "rw") == 1);
+    assert(has_mount_opt("rw,relatime", "rw") == 1);
+    assert(has_mount_opt("relatime,rw,errors=remount-ro", "rw") == 1);
+    assert(has_mount_opt("relatime,rw", "rw") == 1);
+    assert(has_mount_opt("relatime,,rw", "rw") == 1);
+    assert(has_mount_opt(NULL, "rw") == 0);
+    assert(has_mount_opt("rw", NULL) == 0);
+    assert(has_mount_opt(NULL, NULL) == 0);
+    assert(has_mount_opt("rw", "") == 0);
+    assert(has_mount_opt("", "") == 0);
+    assert(has_mount_opt("", "rw") == 0);
+    assert(has_mount_opt("ro", "rw") == 0);
+    assert(has_mount_opt("rwx", "rw") == 0);
+    assert(has_mount_opt("norw", "rw") == 0);
+    assert(has_mount_opt("rw_foo", "rw") == 0);
+    assert(has_mount_opt("foo,ro", "rw") == 0);
+    assert(has_mount_opt("ro,rwx,norw,rw_foo,rw=1", "rw") == 0);
+    return 0;
+}
+""",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["cc", "-std=c11", "-O1", "-Wall", "-Wextra", "-Werror",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+             str(driver), "-o", str(exe)],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
+
 
 if __name__ == "__main__":
     unittest.main()

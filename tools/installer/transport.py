@@ -170,13 +170,28 @@ class Serial:
         while view:
             if not select.select([], [self.fd], [], max(0, deadline - time.monotonic()))[1]:
                 raise TimeoutError('Serial write timed out')
-            view = view[os.write(self.fd, view):]
+            try:
+                written = os.write(self.fd, view)
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Serial write timed out')
+                time.sleep(min(0.005, remaining))
+                continue
+            view = view[written:]
 
     def line(self, deadline):
         while not self.lines:
             if not select.select([self.fd], [], [], max(0, deadline - time.monotonic()))[0]:
                 raise TimeoutError('Serial response timed out')
-            chunk = os.read(self.fd, 1 << 20)
+            try:
+                chunk = os.read(self.fd, 1 << 20)
+            except BlockingIOError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('Serial response timed out')
+                time.sleep(min(0.005, remaining))
+                continue
             if not chunk:
                 raise ConnectionError('Installer serial disconnected')
             *complete, self.partial = (self.partial + chunk).split(b'\n')
