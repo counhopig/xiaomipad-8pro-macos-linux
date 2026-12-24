@@ -531,6 +531,7 @@ class SystemUpdate:
         self.live = self.store.window(self.first)
         installed = self.tools.Transaction(self.live)
         self.installed = volumes_of(installed, self.tools)
+        self.installed_xid = self.tools.u64(installed.sb, 16)
         # apfs_modified_by: the programs that last wrote each volume, newest first
         self.writers = {index: [bytes(apsb[at:at + 32]).split(b'\0')[0].decode(errors='replace') for at in range(320, 704, 48)
                                 if apsb[at]] for index, _, _, apsb in installed.volumes()}

@@ -259,6 +259,8 @@ class FakeSerial:
         self.trial_boot_mode = 'healthy'
         self.project_id = '9'
         self.read_only = True
+        self.apfs_xid = 7
+        self.apfs_pending_xid = None
 
     def close(self):
         pass
@@ -365,6 +367,9 @@ class FakeSerial:
     def stream_sparse(self, device, sparse_path, partition_bytes, **kwargs):
         self.commands.append(f'STREAM {device} {Path(sparse_path).name} {partition_bytes}')
         print(f'SERIAL stream {sparse_path} -> {device}')
+        if Path(sparse_path).name == 'commit.sparse' and self.apfs_pending_xid is not None:
+            self.apfs_xid = self.apfs_pending_xid
+            self.apfs_pending_xid = None
 
     def reboot_bootloader(self):
         self.commands.append('reboot-bootloader')
@@ -382,9 +387,11 @@ class FakeSystem:
     def __init__(self, installer):
         if FakeSystem.refusal:
             raise ValueError(FakeSystem.refusal)
+        self._channel = installer.channel
         self.image = installer.file('disk') if 'disk' in installer.manifest['files'] else None
         self.installed = {0: 'OLD-SYSTEM' if FakeSystem.changed else 'SYSTEM', 2: 'PREBOOT'}
         self.new = {0: 'SYSTEM', 2: 'PREBOOT'} if self.image else None
+        self.installed_xid = self._channel.apfs_xid
         installer.blocks_read = 3
 
     def system(self, volumes):
@@ -394,12 +401,14 @@ class FakeSystem:
         return self.new is not None and self.installed != self.new
 
     def replace(self, partition_bytes):
-        plan = dict(installed=self.installed, new=self.new, xid=(7, 8), metadata_blocks=2, data_blocks=3, freed_blocks=5,
-                    preboot_writers=['linux-apfs'])
+        target_xid = self.installed_xid + 1
+        plan = dict(installed=self.installed, new=self.new, xid=(self.installed_xid, target_xid),
+                    metadata_blocks=2, data_blocks=3, freed_blocks=5, preboot_writers=['linux-apfs'])
 
         def write(destination):
             for name in main.system_disk.UPDATE_IMAGES:
                 (destination / name).write_bytes(name.encode())
+            self._channel.apfs_pending_xid = target_xid
             return dict(plan, bitmap_blocks=1, pages=5, check=([1, 2, 9], FakeSystem.written))
         return plan, write
 
@@ -2407,14 +2416,17 @@ class Acceptance(unittest.TestCase):
         # must still drive full ESP completion and old-bundle cleanup on retry.
         self.assertEqual(txn['state'], 'PREPARED')
         self.assertTrue(txn['replace'])
+        self.assertEqual((txn['pre_xid'], txn['target_xid']), (7, 8))
+        self.assertEqual(first.channel.apfs_xid, 8)
 
-        # Retry after reboot: APFS already holds the new system (changed = False).
+        # Retry after reboot: APFS already holds the new system (changed = False, xid = 8).
         FakeSystem.changed = False
         retry = self.app(action='update', apply=True)
         retry.args.work = retry.work = self.root / 'txn-after-commit-2'
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.version = dict(first.channel.version)
+        retry.channel.apfs_xid = first.channel.apfs_xid
         txn_states = []
         orig_write_txn = retry._write_update_txn
 
@@ -2463,12 +2475,15 @@ class Acceptance(unittest.TestCase):
         txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
         self.assertEqual(txn['state'], 'PREPARED')
         self.assertTrue(txn['replace'])
+        self.assertEqual((txn['pre_xid'], txn['target_xid']), (7, 8))
+        self.assertEqual(first.channel.apfs_xid, 7)
 
         retry = self.app(action='update', apply=True)
         retry.args.work = retry.work = self.root / 'txn-before-commit-2'
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.version = dict(first.channel.version)
+        retry.channel.apfs_xid = first.channel.apfs_xid
         self.run_app(retry)
         streamed = [c.split()[2] for c in retry.channel.commands if c.startswith('STREAM ')]
         self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
@@ -2523,6 +2538,8 @@ class Acceptance(unittest.TestCase):
         txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
         self.assertEqual(txn['state'], 'SYSTEM_COMMITTED')
         self.assertTrue(txn['replace'])
+        self.assertEqual((txn['pre_xid'], txn['target_xid']), (7, 8))
+        self.assertEqual(first.channel.apfs_xid, 8)
 
         # Retry: VERSION now matches manifest and APFS matches new system (naive replace == False).
         FakeSystem.changed = False
@@ -2530,6 +2547,7 @@ class Acceptance(unittest.TestCase):
         retry.args.work = retry.work = self.root / 'txn-after-version-2'
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
+        retry.channel.apfs_xid = first.channel.apfs_xid
         retry.channel.version = dict(
             version=retry.manifest['version'],
             root_code_sha256=retry.manifest['root_code_sha256'],
@@ -2542,6 +2560,180 @@ class Acceptance(unittest.TestCase):
         self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.BIN' not in retry.channel.files)
         self.assertTrue('/run/esp/EFI/DARWIN/BOOT.PREV.ID' not in retry.channel.files)
         self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in retry.channel.files)
+
+    def _same_uuid_cross_code_update(self, name):
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True)
+        app.args.work = app.work = self.root / name
+        app.channel.version = dict(
+            version='test-old',
+            disk_bytes=app.manifest['disk_bytes'],
+            root_code_sha256='0' * 64,
+        )
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = b'old-system prev payload'
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = (b'0' * 64 + b'\n')
+        return app
+
+    def test_update_same_uuid_interrupted_at_write_system_entry_retries_apfs(self):
+        # Same System/Preboot UUIDs, different root_code_sha256: power loss at write_system() entry (0 writes).
+        first = self._same_uuid_cross_code_update('same-uuid-entry-1')
+
+        def cut_at_entry(_write):
+            raise ConnectionError('simulated power loss at write_system entry')
+
+        first.write_system = cut_at_entry
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual(txn['state'], 'PREPARED')
+        self.assertTrue(txn['replace'])
+        self.assertEqual((txn['pre_xid'], txn['target_xid']), (7, 8))
+        self.assertEqual(first.channel.apfs_xid, 7)
+
+        retry = self._same_uuid_cross_code_update('same-uuid-entry-2')
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.apfs_xid = first.channel.apfs_xid
+        self.run_app(retry)
+        streamed = [c.split()[2] for c in retry.channel.commands if c.startswith('STREAM ')]
+        self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
+        self.assertEqual(retry.channel.apfs_xid, 8)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.ID', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+
+    def test_update_same_uuid_interrupted_after_pages_before_commit_retries_apfs(self):
+        # Same System/Preboot UUIDs, different root_code_sha256: power loss after pages/bitmap written, before commit.
+        first = self._same_uuid_cross_code_update('same-uuid-pages-1')
+        orig_stream = first.channel.stream_sparse
+
+        def cut_before_commit(device, sparse_path, partition_bytes, **kwargs):
+            if Path(sparse_path).name == 'commit.sparse':
+                raise ConnectionError('simulated power loss after data/bitmap pages')
+            orig_stream(device, sparse_path, partition_bytes, **kwargs)
+
+        first.channel.stream_sparse = cut_before_commit
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        self.assertEqual([c.split()[2] for c in first.channel.commands if c.startswith('STREAM ')],
+                         ['pages.sparse', 'bitmap.sparse'])
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual((txn['state'], txn['pre_xid'], txn['target_xid']), ('PREPARED', 7, 8))
+        self.assertEqual(first.channel.apfs_xid, 7)
+
+        retry = self._same_uuid_cross_code_update('same-uuid-pages-2')
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.apfs_xid = first.channel.apfs_xid
+        self.run_app(retry)
+        streamed = [c.split()[2] for c in retry.channel.commands if c.startswith('STREAM ')]
+        self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
+        self.assertEqual(retry.channel.apfs_xid, 8)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.ID', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+
+    def test_update_same_uuid_interrupted_after_commit_skips_apfs_and_advances(self):
+        # Same System/Preboot UUIDs, different root_code_sha256: power loss after checkpoint commit,
+        # before SYSTEM_COMMITTED is written to ESP.
+        first = self._same_uuid_cross_code_update('same-uuid-after-commit-1')
+        orig_stream = first.channel.stream_sparse
+
+        def cut_after_commit(device, sparse_path, partition_bytes, **kwargs):
+            orig_stream(device, sparse_path, partition_bytes, **kwargs)
+            if Path(sparse_path).name == 'copy.sparse':
+                raise ConnectionError('simulated power loss after APFS commit')
+
+        first.channel.stream_sparse = cut_after_commit
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual((txn['state'], txn['pre_xid'], txn['target_xid']), ('PREPARED', 7, 8))
+        self.assertEqual(first.channel.apfs_xid, 8)
+
+        retry = self._same_uuid_cross_code_update('same-uuid-after-commit-2')
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.apfs_xid = first.channel.apfs_xid
+        written_txns = []
+        orig_write_txn = retry._write_update_txn
+
+        def record_txn(state, *args, **kwargs):
+            written_txns.append((state, kwargs.get('pre_xid'), kwargs.get('target_xid')))
+            return orig_write_txn(state, *args, **kwargs)
+
+        retry._write_update_txn = record_txn
+        self.run_app(retry)
+        self.assertEqual([c for c in retry.channel.commands if c.startswith('STREAM ')], [])
+        self.assertEqual(written_txns, [('SYSTEM_COMMITTED', 7, 8), ('ESP_COMMITTED', 7, 8)])
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], retry.file('uni_xnu_efi').read_bytes())
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.ID', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+
+    def test_update_same_uuid_interrupted_after_esp_version_skips_apfs(self):
+        # Same System/Preboot UUIDs, different root_code_sha256: power loss after ESP VERSION is written.
+        first = self._same_uuid_cross_code_update('same-uuid-after-version-1')
+        orig_run = first.channel.run
+
+        def cut_after_version(command, **kwargs):
+            res = orig_run(command, **kwargs)
+            if 'mv /run/esp/EFI/DARWIN/VERSION.NEW /run/esp/EFI/DARWIN/VERSION' in command:
+                raise ConnectionError('simulated power loss after VERSION write')
+            return res
+
+        first.channel.run = cut_after_version
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual((txn['state'], txn['pre_xid'], txn['target_xid']), ('SYSTEM_COMMITTED', 7, 8))
+        self.assertEqual(first.channel.apfs_xid, 8)
+
+        retry = self._same_uuid_cross_code_update('same-uuid-after-version-2')
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.version = dict(
+            version=retry.manifest['version'],
+            root_code_sha256=retry.manifest['root_code_sha256'],
+            disk_bytes=retry.manifest['disk_bytes'],
+        )
+        self.run_app(retry)
+        self.assertEqual([c for c in retry.channel.commands if c.startswith('STREAM ')], [])
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], retry.file('uni_xnu_efi').read_bytes())
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.ID', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+
+    def test_update_replace_false_prepared_resume_clears_stale_xids(self):
+        # Resuming a PREPARED (replace=False) transaction that carried stale pre_xid/target_xid
+        # must rewrite PREPARED and ESP_COMMITTED without resurrecting those XIDs.
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True)
+        app.args.work = app.work = self.root / 'stale-xids-replace-false'
+        app.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'] = json.dumps(
+            main.make_update_txn('PREPARED', app.manifest, replace_system=False, pre_xid=7, target_xid=8)
+        ).encode('utf-8')
+        written_txns = []
+        orig_write_txn = app._write_update_txn
+
+        def record_txn(state, *args, **kwargs):
+            written_txns.append((state, kwargs.get('pre_xid'), kwargs.get('target_xid')))
+            return orig_write_txn(state, *args, **kwargs)
+
+        app._write_update_txn = record_txn
+        self.run_app(app)
+        self.assertEqual([c for c in app.channel.commands if c.startswith('STREAM ')], [])
+        self.assertEqual(written_txns, [('PREPARED', None, None), ('ESP_COMMITTED', None, None)])
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', app.channel.files)
 
     def test_update_previous_bundle_without_rotation(self):
         for missing in (False, True):

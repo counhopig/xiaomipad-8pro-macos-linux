@@ -143,30 +143,71 @@ class TransactionIdentityTests(unittest.TestCase):
 
         # 3. PREPARED txn:
         #    - replace=True, matching target, not reinstall_system, not system_differs:
-        #      target APFS volumes are already committed; skip duplicate write and advance to SYSTEM_COMMITTED.
-        prep_rep = txn_mod.make_update_txn('PREPARED', m, replace_system=True)
+        #      - Case A: valid (pre_xid, target_xid) and current_xid == target_xid proves commit
+        #        succeeded -> skip duplicate APFS write and advance to SYSTEM_COMMITTED.
+        prep_rep = txn_mod.make_update_txn('PREPARED', m, replace_system=True, pre_xid=7, target_xid=8)
+        self.assertEqual((prep_rep['pre_xid'], prep_rep['target_xid']), (7, 8))
         d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
-                                  target_root_code=new_code, txn=prep_rep)
+                                  target_root_code=new_code, txn=prep_rep, current_xid=8)
         self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                          (False, True, True, 'PREPARED', True))
 
-        #    - replace=True with system_differs=True (interrupted before copy.sparse committed): must replace.
-        d = txn_mod.decide_update(system_differs=True, installed_root_code=old_code,
-                                  target_root_code=new_code, txn=prep_rep)
+        #      - Case B: valid (pre_xid, target_xid) and current_xid == pre_xid proves commit did
+        #        NOT happen -> MUST re-execute APFS replacement even when volume UUIDs match!
+        d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
+                                  target_root_code=new_code, txn=prep_rep, current_xid=7)
         self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                          (True, True, True, 'PREPARED', False))
 
-        #    - replace=True with reinstall_system=True: must honor explicit reinstall.
-        d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
-                                  target_root_code=new_code, reinstall_system=True, txn=prep_rep)
+        #      - Case C1: legacy PREPARED missing pre_xid/target_xid when UUIDs match -> fail closed.
+        prep_legacy = txn_mod.make_update_txn('PREPARED', m, replace_system=True)
+        self.assertNotIn('pre_xid', prep_legacy)
+        self.assertNotIn('target_xid', prep_legacy)
+        for xid in (None, 7, 8):
+            with self.subTest(legacy_xid=xid):
+                with self.assertRaisesRegex(ValueError, '--reinstall-system'):
+                    txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
+                                          target_root_code=new_code, txn=prep_legacy, current_xid=xid)
+
+        #      - Case C2: unexpected/missing/invalid current_xid when UUIDs match -> fail closed.
+        for bad_live_xid in (None, 0, 6, 9, True, -1, '8'):
+            with self.subTest(bad_live_xid=bad_live_xid):
+                with self.assertRaisesRegex(ValueError, '--reinstall-system'):
+                    txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
+                                          target_root_code=new_code, txn=prep_rep, current_xid=bad_live_xid)
+
+        #    - replace=True with system_differs=True:
+        #      - current_xid == pre_xid -> proved NOT committed; must replace.
+        d = txn_mod.decide_update(system_differs=True, installed_root_code=old_code,
+                                  target_root_code=new_code, txn=prep_rep, current_xid=7)
         self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                          (True, True, True, 'PREPARED', False))
+        #      - legacy txn missing xids -> old UUIDs visibly on disk; safe to replace.
+        d = txn_mod.decide_update(system_differs=True, installed_root_code=old_code,
+                                  target_root_code=new_code, txn=prep_legacy, current_xid=7)
+        self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
+                         (True, True, True, 'PREPARED', False))
+        #      - recorded xids with current_xid != pre_xid -> contradictory/unexpected; fail closed.
+        for bad_live_xid in (None, 6, 8, 9, False):
+            with self.subTest(differs_bad_xid=bad_live_xid):
+                with self.assertRaisesRegex(ValueError, '--reinstall-system'):
+                    txn_mod.decide_update(system_differs=True, installed_root_code=old_code,
+                                          target_root_code=new_code, txn=prep_rep, current_xid=bad_live_xid)
+
+        #    - replace=True with reinstall_system=True overrides fail-closed and forces replacement.
+        for txn_case, live_xid in ((prep_rep, 8), (prep_rep, 9), (prep_rep, None), (prep_legacy, 7)):
+            with self.subTest(reinstall_override=txn_case.get('pre_xid'), live_xid=live_xid):
+                d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
+                                          target_root_code=new_code, reinstall_system=True,
+                                          txn=txn_case, current_xid=live_xid)
+                self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
+                                 (True, True, True, 'PREPARED', False))
 
         #    - replace=True with mismatched txn target_root_code_sha256: must NOT skip replace.
         other_m = _manifest(root_code=old_code)
-        prep_other = txn_mod.make_update_txn('PREPARED', other_m, replace_system=True)
+        prep_other = txn_mod.make_update_txn('PREPARED', other_m, replace_system=True, pre_xid=7, target_xid=8)
         d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
-                                  target_root_code=new_code, txn=prep_other)
+                                  target_root_code=new_code, txn=prep_other, current_xid=8)
         self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                          (True, True, True, 'PREPARED', False))
 
@@ -191,6 +232,24 @@ class TransactionIdentityTests(unittest.TestCase):
                         (d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                         (False, orig_replace, True, state, True),
                     )
+                    # With recorded xids: exact target_xid or higher (booted since commit) succeeds;
+                    # lower xid (pre_xid) fails closed unless --reinstall-system is passed.
+                    txn_xid = txn_mod.make_update_txn(state, m, replace_system=orig_replace, pre_xid=7, target_xid=8)
+                    for ok_xid in (8, 12):
+                        d_ok = txn_mod.decide_update(
+                            system_differs=False, installed_root_code=old_code,
+                            target_root_code=new_code, txn=txn_xid, current_xid=ok_xid,
+                        )
+                        self.assertEqual(
+                            (d_ok.replace_system, d_ok.drop_prev, d_ok.is_resuming, d_ok.resume_state, d_ok.skip_prepare_write),
+                            (False, orig_replace, True, state, True),
+                        )
+                    for bad_xid in (None, 0, 7, 6, False):
+                        with self.assertRaisesRegex(ValueError, state):
+                            txn_mod.decide_update(
+                                system_differs=False, installed_root_code=old_code,
+                                target_root_code=new_code, txn=txn_xid, current_xid=bad_xid,
+                            )
                     # Unexpected system_differs=True fails closed unless --reinstall-system is passed.
                     with self.assertRaisesRegex(ValueError, state):
                         txn_mod.decide_update(
@@ -204,6 +263,62 @@ class TransactionIdentityTests(unittest.TestCase):
                     self.assertTrue(repaired.replace_system)
                     self.assertTrue(repaired.drop_prev)
                     self.assertTrue(repaired.skip_prepare_write)
+
+    def test_update_txn_xid_validation(self):
+        m = _manifest()
+        valid = txn_mod.make_update_txn('PREPARED', m, replace_system=True, pre_xid=7, target_xid=8)
+        parsed = txn_mod.parse_update_txn(json.dumps(valid), m)
+        self.assertEqual((parsed['pre_xid'], parsed['target_xid']), (7, 8))
+
+        # Legacy txn without xid fields still parses cleanly.
+        legacy = txn_mod.make_update_txn('PREPARED', m, replace_system=True)
+        parsed_legacy = txn_mod.parse_update_txn(json.dumps(legacy), m)
+        self.assertNotIn('pre_xid', parsed_legacy)
+        self.assertNotIn('target_xid', parsed_legacy)
+
+        bad_pairs = (
+            (0, 1),
+            (0, 8),
+            (7, None),
+            (None, 8),
+            (8, 8),
+            (9, 8),
+            (-1, 8),
+            (True, 8),
+            (7, True),
+            ('7', 8),
+            (7, '8'),
+            (7.0, 8),
+            (7, 8.0),
+        )
+        for pre, target in bad_pairs:
+            with self.subTest(make_pair=(pre, target)):
+                with self.assertRaises(ValueError):
+                    txn_mod.make_update_txn('PREPARED', m, replace_system=True, pre_xid=pre, target_xid=target)
+
+        bad_dicts = (
+            {**legacy, 'pre_xid': 0, 'target_xid': 1},
+            {**legacy, 'pre_xid': 0},
+            {**legacy, 'pre_xid': 7},
+            {**legacy, 'target_xid': 8},
+            {**legacy, 'pre_xid': None, 'target_xid': None},
+            {**legacy, 'pre_xid': 8, 'target_xid': 8},
+            {**legacy, 'pre_xid': 9, 'target_xid': 8},
+            {**legacy, 'pre_xid': -1, 'target_xid': 8},
+            {**legacy, 'pre_xid': True, 'target_xid': 8},
+            {**legacy, 'pre_xid': 7, 'target_xid': False},
+            {**legacy, 'pre_xid': '7', 'target_xid': 8},
+            {**legacy, 'pre_xid': 7, 'target_xid': 8.5},
+        )
+        for bad in bad_dicts:
+            with self.subTest(bad_txn=bad):
+                with self.assertRaisesRegex(ValueError, 'xid'):
+                    txn_mod.parse_update_txn(json.dumps(bad), m)
+                with self.assertRaisesRegex(ValueError, 'xid'):
+                    txn_mod.decide_update(
+                        system_differs=False, installed_root_code='0' * 64,
+                        target_root_code=m['root_code_sha256'], txn=bad, current_xid=8,
+                    )
 
 
 class RecoveryRollbackTests(unittest.TestCase):

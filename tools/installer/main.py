@@ -604,14 +604,18 @@ class Installer:
         """Stage DATA in RAM, verify SHA-256, and atomically replace /run/esp/REL with sync."""
         self._esp(esp_device).write_bytes(rel, data, mount=mount)
 
-    def _make_update_txn(self, state, *, replace_system, previous_root_code=None):
+    def _make_update_txn(self, state, *, replace_system, previous_root_code=None,
+                         pre_xid=None, target_xid=None):
         return make_update_txn(
-            state, self.manifest, replace_system=replace_system, previous_root_code=previous_root_code
+            state, self.manifest, replace_system=replace_system, previous_root_code=previous_root_code,
+            pre_xid=pre_xid, target_xid=target_xid,
         )
 
-    def _write_update_txn(self, state, esp_device, *, replace_system, previous_root_code=None, mount=True):
+    def _write_update_txn(self, state, esp_device, *, replace_system, previous_root_code=None,
+                          pre_xid=None, target_xid=None, mount=True):
         payload = (json.dumps(self._make_update_txn(
-            state, replace_system=replace_system, previous_root_code=previous_root_code
+            state, replace_system=replace_system, previous_root_code=previous_root_code,
+            pre_xid=pre_xid, target_xid=target_xid,
         ), indent=2, sort_keys=True) + '\n').encode('utf-8')
         self._write_esp_bytes(UPDATE_TXN, payload, esp_device, mount=mount)
 
@@ -936,6 +940,7 @@ class Installer:
                 target_root_code=self.manifest['root_code_sha256'],
                 reinstall_system=reinstall,
                 txn=txn,
+                current_xid=system.installed_xid,
             )
             changed = []
             rotate_prev_id = False
@@ -963,11 +968,11 @@ class Installer:
                     to_remove.append(prev_bin)
                 if has_prev_id:
                     to_remove.append(BOOT_PREV_ID)
-            return decision, changed, rotate_prev_id, to_remove, has_txn
+            return decision, changed, rotate_prev_id, to_remove, has_txn, txn
 
         if not self.apply:
             with tempfile.TemporaryDirectory() as temporary, esp.mount_ro():
-                decision, changed, rotate_prev_id, to_remove, _ = read_decision(Path(temporary))
+                decision, changed, rotate_prev_id, to_remove, _, _ = read_decision(Path(temporary))
             if decision.replace_system:
                 need(system.image is not None,
                      'The installed system is not this bundle\'s and this bundle carries none: run update with the '
@@ -1058,7 +1063,7 @@ class Installer:
         backup.mkdir(parents=True, exist_ok=True)
         # Read ESP state and UPDATE.TXN BEFORE deciding whether to replace the APFS system volumes.
         with esp.mount_ro():
-            decision, changed, rotate_prev_id, to_remove, has_txn = read_decision(backup)
+            decision, changed, rotate_prev_id, to_remove, has_txn, txn = read_decision(backup)
             has_pack, has_toml = esp.exists(sensors.PACK), esp.exists(MENU)
             replace = decision.replace_system
             drop_prev = decision.drop_prev
@@ -1075,6 +1080,8 @@ class Installer:
                      'An interrupted UEFI trial menu is still installed. Restore the original unixnu.toml '
                      'from the earlier update backup, or remove the trial menu if no menu existed.')
 
+        txn_pre_xid = txn.get('pre_xid') if txn is not None else None
+        txn_target_xid = txn.get('target_xid') if txn is not None else None
         new_system = None
         if replace:
             need(system.image is not None,
@@ -1082,6 +1089,7 @@ class Installer:
                  'installation bundle, which replaces the system and keeps the Data volume')
             self.verify_files(['disk'])
             plan, new_system = system.replace(self.manifest['store_bytes'])
+            txn_pre_xid, txn_target_xid = plan['xid']
             gib = (plan['metadata_blocks'] + plan['data_blocks']) * system_disk.PAGE / GIB
             print(f'System: {plan["installed"][0]} -> {plan["new"][0]}: the System and Preboot volumes are replaced in '
                   f'checkpoint {plan["xid"][1]}; the Data volume and the other volumes are not written', flush=True)
@@ -1093,13 +1101,25 @@ class Installer:
 
         will_mutate = bool(new_system or changed or to_remove or decision.is_resuming)
         if will_mutate and not decision.skip_prepare_write:
-            self._write_update_txn('PREPARED', esp_device, replace_system=drop_prev, previous_root_code=code)
+            if not new_system:
+                txn_pre_xid = txn_target_xid = None
+            self._write_update_txn(
+                'PREPARED', esp_device, replace_system=drop_prev, previous_root_code=code,
+                pre_xid=txn_pre_xid,
+                target_xid=txn_target_xid,
+            )
 
         if new_system:
             self.write_system(new_system)
-            self._write_update_txn('SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code)
+            self._write_update_txn(
+                'SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+            )
         elif decision.is_resuming and decision.resume_state == 'PREPARED' and drop_prev:
-            self._write_update_txn('SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code)
+            self._write_update_txn(
+                'SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+            )
 
         pack = None if has_pack else self.sensor_pack()
         if changed or to_remove:
@@ -1149,7 +1169,10 @@ class Installer:
                         print(f'warning: failed to clean up staged files: {exc}', file=sys.stderr)
 
         if will_mutate:
-            self._write_update_txn('ESP_COMMITTED', esp_device, replace_system=drop_prev, previous_root_code=code)
+            self._write_update_txn(
+                'ESP_COMMITTED', esp_device, replace_system=drop_prev, previous_root_code=code,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+            )
 
         if pack:
             self.install_files([(pack, sensors.PACK)], esp_device)
