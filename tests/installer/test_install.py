@@ -1816,13 +1816,66 @@ class Acceptance(unittest.TestCase):
             return orig_ch_run(command, **kw)
 
         app_readback_fail.channel.run = wrong_readback
-        with self.assertRaisesRegex(ValueError, 'Updated boot_a readback mismatch; restored original boot_a and ESP'):
-            self.run_reconnecting_update(app_readback_fail, 2)
+        with self.assertRaisesRegex(ValueError, 'Updated boot_a readback mismatch; restored original boot_a and ESP.*readback verified'):
+            self.run_reconnecting_update(app_readback_fail, 3)
         self.assertEqual(app_readback_fail.channel.live['boot_a'], live_before)
         self.assertEqual(app_readback_fail.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
         self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app_readback_fail.channel.files)
         flashes = [c[-2] for c in app_readback_fail.fb.commands if 'flash' in c]
         self.assertEqual(flashes, ['boot_a', 'boot_a'])
+
+        # When BOTH updated boot_a readback AND restored original boot_a readback fail,
+        # UPDATE.TXN must be preserved, fastboot reboot must NOT run, and the manual flash command is printed.
+        app_double_fail = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        app_double_fail.args.work = app_double_fail.work = self.root / 'readback-double-fail'
+        orig_double_run = app_double_fail.channel.run
+
+        def always_wrong_readback(command, **kw):
+            flashes = [c for c in app_double_fail.fb.commands if 'flash' in c]
+            if command == 'sha256sum /dev/disk/by-partlabel/boot_a' and len(flashes) >= 1:
+                return '0' * 64 + '  /dev/disk/by-partlabel/boot_a\n'
+            return orig_double_run(command, **kw)
+
+        app_double_fail.channel.run = always_wrong_readback
+        with self.assertRaises(ValueError) as ctx:
+            self.run_reconnecting_update(app_double_fail, 3)
+        msg = str(ctx.exception)
+        self.assertIn('original boot_a restore readback failed', msg)
+        self.assertIn('preserved EFI/DARWIN/UPDATE.TXN', msg)
+        self.assertIn('flash boot_a', msg)
+        self.assertIn(str(app_double_fail.work), msg)
+        self.assertIn('/run/esp/EFI/DARWIN/UPDATE.TXN', app_double_fail.channel.files)
+        self.assertNotIn(('reboot',), app_double_fail.fb.commands)
+        self.assertEqual([c[-2] for c in app_double_fail.fb.commands if 'flash' in c], ['boot_a', 'boot_a'])
+
+        # When updated boot_a fails readback, original boot_a restores and verifies, but ESP rollback
+        # is incomplete (e.g. legacy resumed txn without original_esp), stay in fastboot instead of rebooting.
+        app_mixed_esp = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        app_mixed_esp.args.work = app_mixed_esp.work = self.root / 'readback-incomplete-esp'
+        app_mixed_esp.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'] = (bundle / 'payload').read_bytes()
+        app_mixed_esp.channel.files['/run/esp/EFI/DARWIN/VERSION'] = (bundle / 'version').read_bytes()
+        app_mixed_esp.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = (bundle / 'uni_xnu_efi').read_bytes()
+        app_mixed_esp.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'] = json.dumps(
+            main.make_update_txn('ESP_COMMITTED', manifest, replace_system=False)
+        ).encode('utf-8')
+        orig_mixed_run = app_mixed_esp.channel.run
+
+        def first_flash_wrong_readback(command, **kw):
+            flashes = [c for c in app_mixed_esp.fb.commands if 'flash' in c]
+            if command == 'sha256sum /dev/disk/by-partlabel/boot_a' and len(flashes) == 1:
+                return '0' * 64 + '  /dev/disk/by-partlabel/boot_a\n'
+            return orig_mixed_run(command, **kw)
+
+        app_mixed_esp.channel.run = first_flash_wrong_readback
+        with self.assertRaises(ValueError) as ctx:
+            self.run_reconnecting_update(app_mixed_esp, 3)
+        msg = str(ctx.exception)
+        self.assertIn('boot_a readback verified', msg)
+        self.assertIn('stopped in fastboot because ESP rollback was incomplete', msg)
+        self.assertIn('UPDATE.TXN was preserved', msg)
+        self.assertIn('/run/esp/EFI/DARWIN/UPDATE.TXN', app_mixed_esp.channel.files)
+        self.assertNotIn(('reboot',), app_mixed_esp.fb.commands)
+        self.assertEqual([c[-2] for c in app_mixed_esp.fb.commands if 'flash' in c], ['boot_a', 'boot_a'])
 
         # With the system replaced, a failed UEFI trial leaves boot_a unchanged while keeping the new BOOT.BIN on ESP.
         FakeSystem.changed = True
@@ -2860,7 +2913,140 @@ class Acceptance(unittest.TestCase):
         self.assertIn('update-backup/', msg)
         self.assertIn('update --execute', msg)
         self.assertEqual(app.channel.live['boot_a'], live_before)
-        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app.channel.files)
+        self.assertIn('/run/esp/EFI/DARWIN/UPDATE.TXN', app.channel.files)
+
+    def test_update_cross_run_esp_rollback_recovers_via_prev_copy(self):
+        # Run 1 updates BOOT.BIN (rotating old BOOT.BIN -> BOOT.PREV.BIN) then disconnects.
+        # Run 2 resumes, updates VERSION and UniXNU.efi, hits UEFI trial failure.
+        # Because BOOT.PREV.BIN matches original_esp['EFI/DARWIN/BOOT.BIN'] and Run 2 backed up
+        # VERSION + UniXNU.efi, rollback recovers everything, verifies hashes, and clears UPDATE.TXN.
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle, manifest = self.make_bundle('android-macos', self.root / 'bundle-xrun-prev')
+        (bundle / 'uefi_esp').write_bytes(other_uefi)
+        manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle / 'install.json').write_text(json.dumps(manifest))
+
+        FakeSystem.changed = False
+        first = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        first.args.work = first.work = self.root / 'xrun-prev-1'
+        orig_boot = first.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN']
+        orig_ver = first.channel.files['/run/esp/EFI/DARWIN/VERSION']
+        orig_efi = first.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi']
+        orig_run = first.channel.run
+
+        def cut_after_boot_bin(command, **kwargs):
+            res = orig_run(command, **kwargs)
+            if 'mv /run/esp/EFI/DARWIN/BOOT.BIN.NEW /run/esp/EFI/DARWIN/BOOT.BIN' in command:
+                raise ConnectionError('simulated USB disconnect after BOOT.BIN')
+            return res
+
+        first.channel.run = cut_after_boot_bin
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual(txn['original_esp'], {
+            'EFI/DARWIN/BOOT.BIN': sha(orig_boot),
+            'EFI/DARWIN/VERSION': sha(orig_ver),
+            'EFI/UniXNU/UniXNU.efi': sha(orig_efi),
+        })
+        self.assertEqual(first.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], orig_boot)
+
+        retry = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        retry.args.work = retry.work = self.root / 'xrun-prev-2'
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.version = dict(first.channel.version)
+        retry.channel.trial_boot_mode = 'xnu_hang'
+        with self.assertRaisesRegex(ValueError, 'backed-up ESP files were restored'):
+            self.run_app(retry)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], orig_boot)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], orig_ver)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], orig_efi)
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+
+    def test_update_cross_run_esp_rollback_preserves_txn_when_unrecoverable(self):
+        # Run 1 updates BOOT.BIN and VERSION (no .prev copy for VERSION) then disconnects.
+        # Run 2 resumes, updates UniXNU.efi, hits UEFI trial failure.
+        # Because original VERSION cannot be recovered, rollback MUST NOT leave a mixed ESP
+        # (must leave UniXNU.efi untouched), MUST preserve UPDATE.TXN, and MUST report incomplete rollback.
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle, manifest = self.make_bundle('android-macos', self.root / 'bundle-xrun-unrec')
+        (bundle / 'uefi_esp').write_bytes(other_uefi)
+        manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle / 'install.json').write_text(json.dumps(manifest))
+
+        FakeSystem.changed = False
+        first = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        first.args.work = first.work = self.root / 'xrun-unrec-1'
+        orig_run = first.channel.run
+
+        def cut_after_version(command, **kwargs):
+            res = orig_run(command, **kwargs)
+            if 'mv /run/esp/EFI/DARWIN/VERSION.NEW /run/esp/EFI/DARWIN/VERSION' in command:
+                raise ConnectionError('simulated USB disconnect after VERSION')
+            return res
+
+        first.channel.run = cut_after_version
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+
+        retry = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        retry.args.work = retry.work = self.root / 'xrun-unrec-2'
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.version = dict(first.channel.version)
+        retry.channel.trial_boot_mode = 'xnu_hang'
+        with self.assertRaises(ValueError) as ctx:
+            self.run_app(retry)
+        msg = str(ctx.exception)
+        self.assertIn('incomplete', msg)
+        self.assertIn('EFI/DARWIN/VERSION', msg)
+        self.assertIn('UPDATE.TXN was preserved', msg)
+        self.assertNotIn('backed-up ESP files were restored', msg)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], (bundle / 'payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], (bundle / 'version').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], (bundle / 'uni_xnu_efi').read_bytes())
+        self.assertIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+
+    def test_update_reinstall_system_post_commit_writes_fresh_prepared_txn(self):
+        # Resuming SYSTEM_COMMITTED with --reinstall-system must write a fresh PREPARED txn
+        # with the new (pre_xid, target_xid) before streaming the new APFS system.
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True)
+        app.args.reinstall_system = True
+        app.args.work = app.work = self.root / 'reinstall-post-commit'
+        app.channel.apfs_xid = 10
+        app.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'] = json.dumps(
+            main.make_update_txn('SYSTEM_COMMITTED', app.manifest, replace_system=True, pre_xid=7, target_xid=8)
+        ).encode('utf-8')
+        events = []
+        orig_write_txn = app._write_update_txn
+        orig_write_system = app.write_system
+
+        def record_txn(state, *args, **kwargs):
+            events.append((state, kwargs.get('pre_xid'), kwargs.get('target_xid')))
+            return orig_write_txn(state, *args, **kwargs)
+
+        def record_system(writer):
+            events.append(('WRITE_SYSTEM', None, None))
+            return orig_write_system(writer)
+
+        app._write_update_txn = record_txn
+        app.write_system = record_system
+        self.run_app(app)
+        self.assertEqual(events, [
+            ('PREPARED', 10, 11),
+            ('WRITE_SYSTEM', None, None),
+            ('SYSTEM_COMMITTED', 10, 11),
+            ('ESP_COMMITTED', 10, 11),
+        ])
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', app.channel.files)
 
     def test_update_same_system_rotation_keeps_new_compatible_prev_bundle(self):
         # When an old stale BOOT.PREV.ID exists on a same-system update whose payload

@@ -95,10 +95,28 @@ BOOT_V4_REQUIRED = ('A persistent boot_a rewrite on piano requires the Android v
 # An update that replaced the system and then could not write boot_a keeps the ESP files that go with the new system.
 REPLACED_ROLLBACK = ('the system was replaced, so the ESP keeps this bundle\'s BOOT.BIN, which goes with it. To go '
                      'back, run update with the previous installation bundle: it puts that system back and keeps the Data volume')
-# An ESP_COMMITTED resume without in-memory backups did not restore ESP files written by an earlier interrupted run.
+# An ESP_COMMITTED resume without recoverable original_esp did not restore ESP files written by an earlier run.
 UNBACKED_ESP_ROLLBACK = ('ESP files were written in an earlier interrupted run and were NOT restored by this run '
-                         '(no in-memory backup was taken); restore from the earlier update-backup/ directory or '
-                         'retry update --execute with a fixed bundle')
+                         '(no in-memory backup was taken); UPDATE.TXN was preserved on the ESP. Restore from the '
+                         'earlier update-backup/ directory or retry update --execute with a fixed bundle')
+
+
+def _esp_rollback_detail(rollback, *, for_boot_mismatch=False):
+    if rollback.skipped_for_new_system:
+        return '; ' + REPLACED_ROLLBACK
+    if not rollback.complete:
+        if rollback.unrestored_paths:
+            missing = ', '.join(rollback.unrestored_paths)
+            return (f'; ESP rollback was incomplete (could not restore: {missing}); '
+                    f'{UPDATE_TXN} was preserved on the ESP. Restore from an earlier update-backup/ directory '
+                    'or retry update --execute with a fixed bundle')
+        return '; ' + UNBACKED_ESP_ROLLBACK
+    if rollback.restored_esp:
+        if not rollback.restored_paths and rollback.removed_paths:
+            return (' and newly created ESP files removed'
+                    if for_boot_mismatch else ' and newly created ESP files were removed')
+        return ' and ESP files' if for_boot_mismatch else ' and backed-up ESP files were restored'
+    return ''
 
 
 def digest(path):
@@ -605,17 +623,17 @@ class Installer:
         self._esp(esp_device).write_bytes(rel, data, mount=mount)
 
     def _make_update_txn(self, state, *, replace_system, previous_root_code=None,
-                         pre_xid=None, target_xid=None):
+                         pre_xid=None, target_xid=None, original_esp=None):
         return make_update_txn(
             state, self.manifest, replace_system=replace_system, previous_root_code=previous_root_code,
-            pre_xid=pre_xid, target_xid=target_xid,
+            pre_xid=pre_xid, target_xid=target_xid, original_esp=original_esp,
         )
 
     def _write_update_txn(self, state, esp_device, *, replace_system, previous_root_code=None,
-                          pre_xid=None, target_xid=None, mount=True):
+                          pre_xid=None, target_xid=None, original_esp=None, mount=True):
         payload = (json.dumps(self._make_update_txn(
             state, replace_system=replace_system, previous_root_code=previous_root_code,
-            pre_xid=pre_xid, target_xid=target_xid,
+            pre_xid=pre_xid, target_xid=target_xid, original_esp=original_esp,
         ), indent=2, sort_keys=True) + '\n').encode('utf-8')
         self._write_esp_bytes(UPDATE_TXN, payload, esp_device, mount=mount)
 
@@ -762,6 +780,16 @@ class Installer:
              'boot_a was not written')
         need(digest(boot_target) == boot_sha, 'boot-target.img changed during the RAM UEFI trial')
         return boot_sha
+
+    def _flash_and_verify_boot_a(self, image_path, expected_sha):
+        """Flash IMAGE_PATH to boot_a, reboot into RAM Linux, and verify full SHA-256 readback."""
+        need(digest(image_path) == expected_sha, f'{image_path} changed before flashing boot_a')
+        self.fb.flash('boot_a', image_path)
+        self.fb.run('reboot', 'bootloader')
+        self.wait_fastboot_slot_a()
+        self.reconnect()
+        got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
+        return got == [expected_sha]
 
     def flash_verified_boot(self, boot_target):
         """Write the unchanged boot_a candidate once, then compare its full SHA-256."""
@@ -927,6 +955,7 @@ class Installer:
         ]
         if has_ext4:
             base_managed.append(('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi', None))
+        esp_prev_map = {rel: prev_rel for _, rel, prev_rel in base_managed if prev_rel}
 
         def read_decision(directory):
             has_txn = esp.exists(UPDATE_TXN)
@@ -943,9 +972,11 @@ class Installer:
                 current_xid=system.installed_xid,
             )
             changed = []
+            live_esp_hashes = {}
             rotate_prev_id = False
             for role, rel, prev_rel in base_managed:
                 live_sha = self.channel.run(f'sha256sum {shlex.quote(f"/run/esp/{rel}")}').split()[0] if esp.exists(rel) else None
+                live_esp_hashes[rel] = live_sha
                 if live_sha == self.manifest['files'][role]['sha256']:
                     continue
                 if live_sha is None or (role == 'payload' and decision.drop_prev):
@@ -968,11 +999,11 @@ class Installer:
                     to_remove.append(prev_bin)
                 if has_prev_id:
                     to_remove.append(BOOT_PREV_ID)
-            return decision, changed, rotate_prev_id, to_remove, has_txn, txn
+            return decision, changed, rotate_prev_id, to_remove, has_txn, txn, live_esp_hashes
 
         if not self.apply:
             with tempfile.TemporaryDirectory() as temporary, esp.mount_ro():
-                decision, changed, rotate_prev_id, to_remove, _, _ = read_decision(Path(temporary))
+                decision, changed, rotate_prev_id, to_remove, _, _, _ = read_decision(Path(temporary))
             if decision.replace_system:
                 need(system.image is not None,
                      'The installed system is not this bundle\'s and this bundle carries none: run update with the '
@@ -1042,10 +1073,13 @@ class Installer:
             if not boot_ok and 'android' not in systems:
                 raise ValueError(BOOT_V4_REQUIRED)
             boot_target = None
+            orig_boot_sha = None
             if not boot_ok:
                 boot_backup = backup / 'boot_a.img'
                 backup.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(boot_copy, boot_backup)
+                orig_boot_sha = expected_boot
+                need(digest(boot_backup) == orig_boot_sha, 'boot_a backup copy mismatch')
                 self.work.mkdir(parents=True, exist_ok=True)
                 boot_target = self.work / 'boot-target.img'
                 runpy.run_path(str(HOOK_TOOL))['hook_boot_image'](
@@ -1063,10 +1097,11 @@ class Installer:
         backup.mkdir(parents=True, exist_ok=True)
         # Read ESP state and UPDATE.TXN BEFORE deciding whether to replace the APFS system volumes.
         with esp.mount_ro():
-            decision, changed, rotate_prev_id, to_remove, has_txn, txn = read_decision(backup)
+            decision, changed, rotate_prev_id, to_remove, has_txn, txn, live_esp_hashes = read_decision(backup)
             has_pack, has_toml = esp.exists(sensors.PACK), esp.exists(MENU)
             replace = decision.replace_system
             drop_prev = decision.drop_prev
+            original_esp = txn.get('original_esp') if decision.is_resuming else live_esp_hashes
             backed_up = []
             for _, rel, _, live_sha in changed:
                 if live_sha is not None:
@@ -1107,18 +1142,19 @@ class Installer:
                 'PREPARED', esp_device, replace_system=drop_prev, previous_root_code=code,
                 pre_xid=txn_pre_xid,
                 target_xid=txn_target_xid,
+                original_esp=original_esp,
             )
 
         if new_system:
             self.write_system(new_system)
             self._write_update_txn(
                 'SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code,
-                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid, original_esp=original_esp,
             )
         elif decision.is_resuming and decision.resume_state == 'PREPARED' and drop_prev:
             self._write_update_txn(
                 'SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code,
-                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid, original_esp=original_esp,
             )
 
         pack = None if has_pack else self.sensor_pack()
@@ -1171,7 +1207,7 @@ class Installer:
         if will_mutate:
             self._write_update_txn(
                 'ESP_COMMITTED', esp_device, replace_system=drop_prev, previous_root_code=code,
-                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid, original_esp=original_esp,
             )
 
         if pack:
@@ -1215,44 +1251,48 @@ class Installer:
                     esp=esp, install_files=self.install_files, backed_up=backed_up,
                     drop_prev=drop_prev, clear_txn=will_mutate or has_txn,
                     channel=self.channel, clear_sdam=True,
+                    original_esp=original_esp, is_resuming=decision.is_resuming,
+                    esp_prev_map=esp_prev_map,
                 )
                 self.channel.reboot_bootloader()
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-                if rollback.skipped_for_new_system:
-                    detail = '; ' + REPLACED_ROLLBACK
-                elif rollback.restored_esp:
-                    detail = ' and backed-up ESP files were restored'
-                else:
-                    detail = '; ' + UNBACKED_ESP_ROLLBACK
+                detail = _esp_rollback_detail(rollback, for_boot_mismatch=False)
                 need(False,
                      'UEFI trial did not clear the PMIC SDAM2 guard counters and acknowledge the trial; '
                      'boot_a was unchanged' + detail)
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
             need(digest(boot_target) == want_boot_sha, 'boot-target.img changed during the UEFI trial')
-            self.fb.flash('boot_a', boot_target)
-            self.fb.run('reboot', 'bootloader')
-            self.wait_fastboot_slot_a()
-            self.reconnect()
-            esp = self._esp(esp_device)
-            got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
-            if got != [want_boot_sha]:
+            if not self._flash_and_verify_boot_a(boot_target, want_boot_sha):
                 print('WARNING updated boot_a readback differed; restoring original boot_a.', flush=True)
-                rollback = rollback_update_esp(
-                    esp=esp, install_files=self.install_files, backed_up=backed_up,
-                    drop_prev=drop_prev, clear_txn=will_mutate or has_txn,
-                )
                 self.channel.reboot_bootloader()
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-                self.fb.flash('boot_a', backup / 'boot_a.img')
+                restored_boot = self._flash_and_verify_boot_a(backup / 'boot_a.img', orig_boot_sha)
+                esp = self._esp(esp_device)
+                rollback = rollback_update_esp(
+                    esp=esp, install_files=self.install_files, backed_up=backed_up,
+                    drop_prev=drop_prev, clear_txn=(will_mutate or has_txn) and restored_boot,
+                    original_esp=original_esp, is_resuming=decision.is_resuming,
+                    esp_prev_map=esp_prev_map,
+                )
+                detail = _esp_rollback_detail(rollback, for_boot_mismatch=True)
+                self.channel.reboot_bootloader()
+                need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+                if not restored_boot:
+                    flash_cmd = shlex.join([*self.fb.base, 'flash', 'boot_a', str(backup / 'boot_a.img')])
+                    esp_note = detail if detail else '; ESP files were left unchanged'
+                    need(False,
+                         f'Updated boot_a readback mismatch AND original boot_a restore readback failed; '
+                         f'stopped in fastboot and preserved {UPDATE_TXN} on the ESP. '
+                         f'Re-flash the backup before booting: {flash_cmd}{esp_note}')
+                if not rollback.complete and not rollback.skipped_for_new_system:
+                    need(False,
+                         f'Updated boot_a readback mismatch; restored original boot_a '
+                         f'(boot_a readback verified), but stopped in fastboot because ESP rollback '
+                         f'was incomplete{detail}')
                 self.fb.run('reboot')
-                if rollback.skipped_for_new_system:
-                    detail = '; ' + REPLACED_ROLLBACK
-                elif rollback.restored_esp:
-                    detail = ' and ESP files'
-                else:
-                    detail = '; ' + UNBACKED_ESP_ROLLBACK
-                need(False, 'Updated boot_a readback mismatch; restored original boot_a' + detail)
+                need(False, 'Updated boot_a readback mismatch; restored original boot_a' + detail
+                     + ' (boot_a readback verified)')
 
         if will_mutate or has_txn:
             self._remove_esp_files([UPDATE_TXN], esp_device)

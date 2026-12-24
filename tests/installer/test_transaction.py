@@ -260,9 +260,82 @@ class TransactionIdentityTests(unittest.TestCase):
                         system_differs=True, installed_root_code=old_code,
                         target_root_code=new_code, reinstall_system=True, txn=txn,
                     )
+                    self.assertEqual(repaired.system_action, txn_mod.SystemAction.REPLACE)
                     self.assertTrue(repaired.replace_system)
                     self.assertTrue(repaired.drop_prev)
-                    self.assertTrue(repaired.skip_prepare_write)
+                    self.assertFalse(repaired.skip_prepare_write)
+                    repaired_same = txn_mod.decide_update(
+                        system_differs=False, installed_root_code=old_code,
+                        target_root_code=new_code, reinstall_system=True, txn=txn_xid,
+                        current_xid=7,
+                    )
+                    self.assertEqual(repaired_same.system_action, txn_mod.SystemAction.REPLACE)
+                    self.assertTrue(repaired_same.replace_system)
+                    self.assertTrue(repaired_same.drop_prev)
+                    self.assertFalse(repaired_same.skip_prepare_write)
+
+    def test_update_decision_invariants(self):
+        for bad_kwargs in (
+            dict(system_action='replace', replace_system=True, drop_prev=True,
+                 resume_state=None, is_resuming=False, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=True, drop_prev=True,
+                 resume_state=None, is_resuming=True, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.KEEP, replace_system=False, drop_prev=False,
+                 resume_state='PREPARED', is_resuming=False, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=False, drop_prev=True,
+                 resume_state=None, is_resuming=False, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.KEEP, replace_system=True, drop_prev=True,
+                 resume_state=None, is_resuming=False, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=True, drop_prev=False,
+                 resume_state=None, is_resuming=False, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=True, drop_prev=True,
+                 resume_state='SYSTEM_COMMITTED', is_resuming=True, skip_prepare_write=True),
+            dict(system_action=txn_mod.SystemAction.ALREADY_COMMITTED, replace_system=False, drop_prev=False,
+                 resume_state=None, is_resuming=False, skip_prepare_write=True),
+            dict(system_action=txn_mod.SystemAction.ALREADY_COMMITTED, replace_system=False, drop_prev=False,
+                 resume_state='SYSTEM_COMMITTED', is_resuming=True, skip_prepare_write=False),
+        ):
+            with self.subTest(bad_kwargs=bad_kwargs):
+                with self.assertRaises(ValueError):
+                    txn_mod.UpdateDecision(**bad_kwargs)
+
+    def test_update_txn_original_esp_validation(self):
+        m = _manifest()
+        orig = {
+            'EFI/DARWIN/BOOT.BIN': 'A' * 64,
+            'EFI/DARWIN/VERSION': 'b' * 64,
+            'EFI/UniXNU/Ext4Dxe.efi': None,
+        }
+        raw = txn_mod.make_update_txn('PREPARED', m, replace_system=False, original_esp=orig)
+        parsed = txn_mod.parse_update_txn(json.dumps(raw), m)
+        self.assertEqual(parsed['original_esp'], {
+            'EFI/DARWIN/BOOT.BIN': 'a' * 64,
+            'EFI/DARWIN/VERSION': 'b' * 64,
+            'EFI/UniXNU/Ext4Dxe.efi': None,
+        })
+        legacy = txn_mod.make_update_txn('PREPARED', m, replace_system=False)
+        parsed_legacy = txn_mod.parse_update_txn(json.dumps(legacy), m)
+        self.assertNotIn('original_esp', parsed_legacy)
+
+        for bad_orig in (
+            None,
+            {},
+            [],
+            'not-a-dict',
+            {'/EFI/DARWIN/BOOT.BIN': 'a' * 64},
+            {'EFI/../BOOT.BIN': 'a' * 64},
+            {'EFI\\DARWIN\\BOOT.BIN': 'a' * 64},
+            {'EFI/DARWIN/\x00BOOT.BIN': 'a' * 64},
+            {'EFI/DARWIN/BOOT.BIN': 'short'},
+            {'EFI/DARWIN/BOOT.BIN': 123},
+            {'': 'a' * 64},
+        ):
+            with self.subTest(bad_orig=bad_orig):
+                if bad_orig is not None:
+                    with self.assertRaises(ValueError):
+                        txn_mod.make_update_txn('PREPARED', m, replace_system=False, original_esp=bad_orig)
+                with self.assertRaisesRegex(ValueError, 'original_esp'):
+                    txn_mod.parse_update_txn(json.dumps({**legacy, 'original_esp': bad_orig}), m)
 
     def test_update_txn_xid_validation(self):
         m = _manifest()
@@ -389,6 +462,79 @@ class RecoveryRollbackTests(unittest.TestCase):
         self.assertEqual(esp.removed, [txn_mod.UPDATE_TXN])
         self.assertFalse(res.restored_esp)
         self.assertEqual(res.restored_paths, ())
+        self.assertFalse(res.skipped_for_new_system)
+
+        # 4. Resuming legacy txn without original_esp does NOT restore or clear UPDATE.TXN.
+        esp = self._FakeEsp()
+        ch = self._FakeChannel()
+        installed = []
+        res = rec_mod.rollback_update_esp(
+            esp=esp,
+            install_files=lambda files, dev: installed.append((files, dev)),
+            backed_up=[(Path('/tmp/BOOT.BIN'), 'EFI/DARWIN/BOOT.BIN')],
+            drop_prev=False,
+            clear_txn=True,
+            channel=ch,
+            clear_sdam=True,
+            original_esp=None,
+            is_resuming=True,
+        )
+        self.assertEqual(installed, [])
+        self.assertEqual(esp.removed, [])
+        self.assertEqual(ch.commands, ['installer-device clear-sdam-guard'])
+        self.assertFalse(res.restored_esp)
+        self.assertFalse(res.complete)
+        self.assertFalse(res.skipped_for_new_system)
+
+        # 5. Removing only newly-created ESP files marks rollback complete and restored_esp=True.
+        import contextlib
+
+        class _LiveEsp:
+            def __init__(self, files):
+                self.device = '/dev/fake-esp'
+                self.mountpoint = '/run/esp'
+                self.files = dict(files)
+                self.removed = []
+                self.channel = self
+
+            @contextlib.contextmanager
+            def mount_ro(self):
+                yield self
+
+            @contextlib.contextmanager
+            def mount_rw(self):
+                yield self
+
+            def exists(self, rel):
+                return rel in self.files
+
+            def run(self, cmd):
+                path = cmd.split()[1].strip("'")
+                rel = path.removeprefix(self.mountpoint + '/')
+                return self.files[rel] + '  ' + path
+
+            def remove(self, rels, *, mount=True, verify=False):
+                for rel in rels:
+                    self.removed.append(rel)
+                    self.files.pop(rel, None)
+
+        live_esp = _LiveEsp({'EFI/UniXNU/Ext4Dxe.efi': 'e' * 64})
+        installed = []
+        res = rec_mod.rollback_update_esp(
+            esp=live_esp,
+            install_files=lambda files, dev: installed.append((files, dev)),
+            backed_up=[],
+            drop_prev=False,
+            clear_txn=True,
+            original_esp={'EFI/UniXNU/Ext4Dxe.efi': None},
+            is_resuming=True,
+        )
+        self.assertEqual(installed, [])
+        self.assertEqual(live_esp.removed, ['EFI/UniXNU/Ext4Dxe.efi', txn_mod.UPDATE_TXN])
+        self.assertTrue(res.complete)
+        self.assertTrue(res.restored_esp)
+        self.assertEqual(res.restored_paths, ())
+        self.assertEqual(res.removed_paths, ('EFI/UniXNU/Ext4Dxe.efi',))
         self.assertFalse(res.skipped_for_new_system)
 
 
