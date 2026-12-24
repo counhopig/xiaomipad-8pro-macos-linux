@@ -27,6 +27,7 @@ using sm8750spmi_observer::kStatusErrors;
 using sm8750spmi_observer::resultName;
 using sm8750spmi_observer::spmiArbiter;
 using sm8750spmi_observer::spmiFindApid;
+using sm8750spmi_observer::spmiRead;
 using sm8750spmi_observer::spmiRead8;
 
 constexpr uint32_t kObsvData = sm8750spmi_observer::kObsvData0;

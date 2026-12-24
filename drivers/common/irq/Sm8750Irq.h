@@ -177,6 +177,20 @@ struct MissGuard {
 };
 constexpr MissGuard missGuard(uint32_t limit) { return MissGuard{limit, 0, 0, false}; }
 
+// The longest wait of a thread whose interrupt or kick may come at any time: once a minute it looks anyway, so one that got lost never
+// parks it for good.
+constexpr uint32_t kLongestWaitMs = 60000;
+
+// The earliest of a loop's deadlines, in ms of any clock (0: none).
+struct Earliest {
+  uint64_t at;
+  void add(uint64_t t)
+  {
+    if (t && (!at || t < at)) at = t;
+  }
+  uint32_t waitMs(uint64_t now) const { return at && at <= now ? 1 : at && at - now < kLongestWaitMs ? uint32_t(at - now) : kLongestWaitMs; }
+};
+
 // Loop wake-ups per window (default 60 s), for the rate-limited "<driver>: idle: N wakeups in 60 s, irq M" line.
 enum class Woke : uint8_t { timeout, irq, kick };
 struct WakeStats {
