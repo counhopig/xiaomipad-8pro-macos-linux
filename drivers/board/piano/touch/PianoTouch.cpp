@@ -757,6 +757,7 @@ class PianoTouch : public IOService {
   void latchIrq(bool restore = false);
   void clearLatch();
   void armIrq();
+  void releaseIrq();
   void watchEventServices();
   bool publish();
   bool publishMt();
@@ -1070,17 +1071,25 @@ void PianoTouch::run()
 {
   fStartMs = nowMs();
   fChip.bus = Bus{this, busXfer, busSleep, 0, 0};
-  const bool download = step(3, "bus: SE2 (GENI) or SPI by hand on gpio40-43") && busUp() &&
+  const bool busReady = step(3, "bus: SE2 (GENI) or SPI by hand on gpio40-43") && busUp();
+  if (busReady) {
+    latchIrq();   // Latch gpio162 before the download to keep the new firmware's first frame.
+    // Publish Sm8750TlmmIrq before identify/firmware upload so dependents (PianoPump,
+    // PianoPenCharger) do not stall if the touch controller or its firmware file fails.
+    armIrq();
+  }
+  const bool download = busReady &&
                         step(4, "identify: engine reset, trim ID, memory map") && identify() &&
                         step(5, "firmware: lcd-id, host download with the hardware CRC");
-  if (download) latchIrq();   // Latch gpio162 before the download to keep the new firmware's first frame.
   const bool ready = download && firmware() &&
                      step(6, "start: payload length, firmware info, calibration, baseline, operating mode") && startScanning() &&
                      step(7, "frames: gpio162 edges latched and polled, a frame read per edge");
-  if (ready) armIrq();
   // Publish the startup result here. Resume also calls firmware() and startScanning().
   setProperty("piano-touch-stage", uint64_t(uint32_t(piano_touch_stage)), 32);
-  if (!ready) return;
+  if (!ready) {
+    releaseIrq();
+    return;
+  }
   serve();
   __atomic_store_n(&fServing, false, __ATOMIC_RELEASE);   // setPowerState(off) no longer waits for a frame thread
 }
@@ -1487,7 +1496,7 @@ void PianoTouch::armIrq()
     note("frames: gpio162 does not map: nothing announces a frame, one read per %u ms without an edge (the level-1 loop)", kNoEdgeOldMs);
     return;
   }
-  note("frames: gpio162 CTL %08x INTR_CFG %08x (rising edge latched since step 5, not enabled), level %u, latched %u",
+  note("frames: gpio162 CTL %08x INTR_CFG %08x (rising edge latched, not enabled), level %u, latched %u",
        rd32(pinVa(kIrq) + kCtl), rd32(pinVa(kIrq) + kIntrCfg), level(kIrq), rd32(pinVa(kIrq) + kIntrStatus) & 1);
   if (!gArgs.irq || !gArgs.idleMs) return;
   // The same latch, and its interrupt on the TLMM summary line (enabled only while an idle frame's edge is waited for).
@@ -1498,6 +1507,22 @@ void PianoTouch::armIrq()
          "interrupt", sm8750irq::kSpiTlmmSummary, sm8750irq::intid(sm8750irq::kSpiTlmmSummary), fPin.slot, fPin.armed, fPin.masked);
   else
     note("frames: gpio162 interrupt NOT used (%s): idle frames' edges by 1 ms polls", why);
+}
+
+void PianoTouch::releaseIrq()
+{
+  if (fPin.ok && fPin.s) {
+    // Keep INTR_CFG masked and return the slot: a pin left enabled without a slot
+    // would hold the shared TLMM summary line asserted with nobody to answer it.
+    fPin.mask();
+    __atomic_store_n(&fPin.s->gpio1[fPin.slot], 0u, __ATOMIC_RELEASE);
+    __atomic_fetch_and(&fPin.s->claimed, ~(1u << fPin.slot), __ATOMIC_RELEASE);
+    fPin.ok = false;
+  } else if (fIrqArmed && gPin[kIrq].page.va) {
+    wr32(pinVa(kIrq) + kIntrCfg, rd32(pinVa(kIrq) + kIntrCfg) & ~1u);
+    dsb();
+  }
+  fIrqLive = false;
 }
 
 // --------------------------------------------------------------------------------------------------------------- HID (level 2)
