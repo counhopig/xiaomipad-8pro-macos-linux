@@ -2101,10 +2101,10 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
 #ifdef ADRENO830_MACOS
     /* UniXNU-piano: sm8750-gpu-hang-ms (adreno830_board_hang_ms, 0: the 2000 ms default) for the fence watchdog, as for the recovery's. */
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,adreno830_board_hang_ms(),0,fenceSignalled,d};
+                                 0,adreno830_board_hang_ms(),0,fenceSignalled,d,0};
 #else
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
-                                 0,0,0,fenceSignalled,d};
+                                 0,0,0,fenceSignalled,d,0};
 #endif
     if((r=d->fence.start(fence))!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,1,r,0,r);
     /* The completion waits, and the queue meter's stamp of every fenced submission (ARCHITECTURE 4.13.5). */
@@ -3245,7 +3245,6 @@ void bwCallDelayed(void *ctx,uint64_t deadline) {a830CallEnterDelayed(static_cas
 void bwCallCancel(void *ctx) {a830CallCancel(static_cast<KernelBandwidthState *>(ctx)->laterCall);}
 int bwSend(void *ctx,uint32_t avg,uint32_t peak)
 {return Sm8750RpmhHostDdr(&static_cast<KernelBandwidthState *>(ctx)->host,avg,peak);}
-}
 static bool bandwidthVotesActive(void) {return gBw.votes.active();}
 static void bandwidthReportLegacyFloor(uint32_t peakKbps)
 {gBw.votes.need(SM8750_BANDWIDTH_UNDERRUN,{0u,peakKbps});}
@@ -3280,6 +3279,7 @@ static bool bandwidthSentPeak(uint32_t *peak)
     const auto r=gBw.votes.report();
     if(peak)*peak=r.sent.peak;
     return true;
+}
 }
 extern "C" void sm8750_bandwidth(unsigned user,uint32_t average_kbps,uint32_t peak_kbps)
 {gBw.votes.need(user,{average_kbps,peak_kbps},true);}
