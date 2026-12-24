@@ -56,7 +56,7 @@ struct TlmmPin : sm8750irq::tlmm::Pin {
   }
 
   bool open(const char *who, unsigned gpioValue, uintptr_t pageVa, sm8750irq::tlmm::Trigger t, char *why, size_t whySize,
-            bool preserveLatch)
+            bool preserveLatch, unsigned sharedWakeSlot = sm8750irq::tlmm::kSlots)
   {
     ok = false;
     gpio = gpioValue;
@@ -79,7 +79,9 @@ struct TlmmPin : sm8750irq::tlmm::Pin {
       const uint32_t bit = 1u << i, before = __atomic_fetch_or(&s->claimed, bit, __ATOMIC_ACQ_REL);
       if (before & bit) continue;
       slot = i;
+      wakeSlot = sm8750irq::tlmm::resolveWakeSlot(i, sharedWakeSlot, sm8750irq::tlmm::kSlots);
       s->masked[i] = masked;
+      s->wakeSlot[i] = wakeSlot;
       __atomic_store_n(&s->gpio1[i], gpio + 1, __ATOMIC_RELEASE);
       ok = true;
       return true;

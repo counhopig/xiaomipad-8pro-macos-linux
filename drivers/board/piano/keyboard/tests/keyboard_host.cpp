@@ -1473,6 +1473,15 @@ static void testIrqWait()
         p.waitMs(PollMode::slow, false, false, false) == 200);
   CHECK(p.waitMs(PollMode::active, true, false, false) == 500 && p.waitMs(PollMode::idle, true, false, false) == 500 &&
         p.waitMs(PollMode::slow, true, false, false) == 500);
+  // With the hall sensor on a shared TLMM wake slot, waits run to the insurance read interval (1 s / 5 s / 10 s).
+  CHECK(p.waitMs(PollMode::active, true, false, false, false, true) == 1000 &&
+        p.waitMs(PollMode::idle, true, false, false, false, true) == 5000 &&
+        p.waitMs(PollMode::slow, true, false, false, false, true) == 10000);
+  CHECK(pianoirq::tlmm::resolveWakeSlot(3, 8, 8) == 3);
+  CHECK(pianoirq::tlmm::resolveWakeSlot(4, 3, 8) == 3);
+  CHECK(pianoirq::tlmm::resolveWakeSlot(4, 0, 8) == 0);
+  CHECK(pianoirq::tlmm::resolveWakeSlot(4, 7, 8) == 7);
+  CHECK(pianoirq::tlmm::resolveWakeSlot(4, 99, 8) == 4);
   CHECK(p.waitMs(PollMode::idle, true, true, false) == 0 && p.waitMs(PollMode::idle, false, true, false) == 0);
   CHECK(p.waitMs(PollMode::idle, true, false, true) == 1000 && p.waitMs(PollMode::idle, false, false, true) == 1000);
   PollConfig slowHall;

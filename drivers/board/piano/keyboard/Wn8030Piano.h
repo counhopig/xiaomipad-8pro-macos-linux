@@ -1413,12 +1413,14 @@ class PollPlan {
   // How long the loop waits for gpio97 (docs/power-irq.md §6). Polled: the mode's sleep. With the interrupt live the wait ends
   // early on the edge, so its timeout only bounds the bookkeeping: the read-every interval, at most the hall sensor's period
   // (500 ms), in every mode; a burst (a frame with reports just read) never waits; after 50 read errors in a row 1 s.
-  uint32_t waitMs(PollMode m, bool irqLive, bool burst, bool erroring, bool quiet = false) const
+  // With the hall sensor on its own shared TLMM summary slot (hallIrqLive), waits need not wake every hallMs to poll it.
+  uint32_t waitMs(PollMode m, bool irqLive, bool burst, bool erroring, bool quiet = false, bool hallIrqLive = false) const
   {
     if (burst) return 0;
     if (erroring) return 1000;
     if (!irqLive) return sleepMs(m);
     const uint32_t every = readIntervalMs(m, quiet);
+    if (hallIrqLive) return every;
     return every < cfg_.hallMs ? every : cfg_.hallMs;
   }
   // One wakeup of the loop in mode m. Every 60 s (from the first wakeup) a minute's summary is ready for takeMinute().
