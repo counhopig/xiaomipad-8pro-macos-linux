@@ -260,7 +260,14 @@ class FakeSerial:
         self.project_id = '9'
         self.read_only = True
         self.apfs_xid = 7
+        self.apfs_checkpoint_block = 107
+        self.apfs_checkpoint_sha256 = sha(b'apfs-checkpoint-xid-7')
         self.apfs_pending_xid = None
+        self.apfs_pending_checkpoint_block = None
+        self.apfs_pending_checkpoint_sha256 = None
+        self.apfs_commit_blocks = None
+        self.apfs_commit_digest = None
+        self.last_blocks = []
 
     def close(self):
         pass
@@ -339,7 +346,16 @@ class FakeSerial:
             self.table = replace(self.table, parts=[parts[n] for n in sorted(parts)])
         elif command.startswith('sgdisk --verify'):
             return 'No problems found. 1230 free sectors available.'
+        elif command.startswith("printf 'READY\\n'; head -c ") and command.endswith(' > /run/blocks'):
+            blocks = []
+            for line in kwargs.get('data', b'').decode('ascii').splitlines():
+                start, count = map(int, line.split())
+                blocks.extend(range(start, start + count))
+            self.last_blocks = blocks
+            return ''
         elif command.endswith('done < /run/blocks | sha256sum'):
+            if self.apfs_commit_blocks is not None and self.last_blocks == self.apfs_commit_blocks:
+                return self.apfs_commit_digest + '  -'
             return FakeSystem.readback + '  -'
         elif command.startswith('rm -f '):
             for path in shlex.split(command)[2:]:
@@ -368,8 +384,13 @@ class FakeSerial:
         self.commands.append(f'STREAM {device} {Path(sparse_path).name} {partition_bytes}')
         print(f'SERIAL stream {sparse_path} -> {device}')
         if Path(sparse_path).name == 'commit.sparse' and self.apfs_pending_xid is not None:
-            self.apfs_xid = self.apfs_pending_xid
+            if FakeSystem.commit_readback is None:
+                self.apfs_xid = self.apfs_pending_xid
+                self.apfs_checkpoint_block = self.apfs_pending_checkpoint_block
+                self.apfs_checkpoint_sha256 = self.apfs_pending_checkpoint_sha256
             self.apfs_pending_xid = None
+            self.apfs_pending_checkpoint_block = None
+            self.apfs_pending_checkpoint_sha256 = None
 
     def reboot_bootloader(self):
         self.commands.append('reboot-bootloader')
@@ -383,6 +404,7 @@ class FakeSystem:
     refusal = None
     written = 'f' * 64   # the SHA-256 of the blocks the system images write before their commit
     readback = written   # and of what the macos partition reads back there
+    commit_readback = None   # when set, overrides the post-commit 2-block readback digest and simulates non-persistence
 
     def __init__(self, installer):
         if FakeSystem.refusal:
@@ -392,6 +414,8 @@ class FakeSystem:
         self.installed = {0: 'OLD-SYSTEM' if FakeSystem.changed else 'SYSTEM', 2: 'PREBOOT'}
         self.new = {0: 'SYSTEM', 2: 'PREBOOT'} if self.image else None
         self.installed_xid = self._channel.apfs_xid
+        self.installed_checkpoint_block = self._channel.apfs_checkpoint_block
+        self.installed_checkpoint_sha256 = self._channel.apfs_checkpoint_sha256
         installer.blocks_read = 3
 
     def system(self, volumes):
@@ -402,14 +426,27 @@ class FakeSystem:
 
     def replace(self, partition_bytes):
         target_xid = self.installed_xid + 1
+        commit_block = 100 + target_xid
+        commit_data = f'apfs-checkpoint-xid-{target_xid}'.encode()
+        commit_sha256 = sha(commit_data)
+        commit_blocks = sorted([1000, 1000 + commit_block])
+        commit_digest = sha(commit_data + commit_data)
         plan = dict(installed=self.installed, new=self.new, xid=(self.installed_xid, target_xid),
+                    commit_block=commit_block, commit_sha256=commit_sha256,
                     metadata_blocks=2, data_blocks=3, freed_blocks=5, preboot_writers=['linux-apfs'])
 
         def write(destination):
             for name in main.system_disk.UPDATE_IMAGES:
                 (destination / name).write_bytes(name.encode())
             self._channel.apfs_pending_xid = target_xid
-            return dict(plan, bitmap_blocks=1, pages=5, check=([1, 2, 9], FakeSystem.written))
+            self._channel.apfs_pending_checkpoint_block = commit_block
+            self._channel.apfs_pending_checkpoint_sha256 = commit_sha256
+            self._channel.apfs_commit_blocks = commit_blocks
+            self._channel.apfs_commit_digest = (
+                FakeSystem.commit_readback if FakeSystem.commit_readback is not None else commit_digest
+            )
+            return dict(plan, bitmap_blocks=1, pages=5, check=([1, 2, 9], FakeSystem.written),
+                        commit_check=(commit_blocks, commit_digest))
         return plan, write
 
     def close(self):
@@ -727,7 +764,9 @@ class Acceptance(unittest.TestCase):
         system_patch = patch.object(main.Installer, 'installed_system', lambda installer: FakeSystem(installer))
         system_patch.start()
         self.addCleanup(system_patch.stop)
-        FakeSystem.changed, FakeSystem.refusal, FakeSystem.readback = False, None, FakeSystem.written
+        FakeSystem.changed, FakeSystem.refusal, FakeSystem.readback, FakeSystem.commit_readback = (
+            False, None, FakeSystem.written, None
+        )
 
     def make_bundle(self, layout='macos', directory=None, **sizes):
         bundle = Path(directory) if directory else (self.root / f'bundle-{layout}')
@@ -2412,10 +2451,15 @@ class Acceptance(unittest.TestCase):
                     drop_idx = next(j for j, c in enumerate(cmds) if j > bitmap_idx and 'drop_caches' in c)
                     check_idx = next(j for j, c in enumerate(cmds) if j > drop_idx and 'done < /run/blocks | sha256sum' in c)
                     commit_idx = next(j for j, c in enumerate(cmds) if c.startswith('STREAM ') and 'commit.sparse' in c)
+                    copy_idx = next(j for j, c in enumerate(cmds) if c.startswith('STREAM ') and 'copy.sparse' in c)
+                    post_drop_idx = next(j for j, c in enumerate(cmds) if j > copy_idx and 'drop_caches' in c)
+                    post_check_idx = next(j for j, c in enumerate(cmds) if j > post_drop_idx and 'done < /run/blocks | sha256sum' in c)
                     self.assertLess(bitmap_idx, drop_idx)
                     self.assertLess(drop_idx, check_idx)
                     self.assertLess(check_idx, commit_idx)
-                    self.assertIn('blockdev --setro ' + CFG['disk'], cmds[commit_idx:])
+                    self.assertLess(copy_idx, post_drop_idx)
+                    self.assertLess(post_drop_idx, post_check_idx)
+                    self.assertIn('blockdev --setro ' + CFG['disk'], cmds[post_check_idx:])
                     self.assertFalse((app.work / 'system-update').exists())
                     self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', app.channel.files)
                     self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
@@ -2480,6 +2524,8 @@ class Acceptance(unittest.TestCase):
         retry.channel.live = dict(first.channel.live)
         retry.channel.version = dict(first.channel.version)
         retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
         txn_states = []
         orig_write_txn = retry._write_update_txn
 
@@ -2537,6 +2583,8 @@ class Acceptance(unittest.TestCase):
         retry.channel.live = dict(first.channel.live)
         retry.channel.version = dict(first.channel.version)
         retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
         self.run_app(retry)
         streamed = [c.split()[2] for c in retry.channel.commands if c.startswith('STREAM ')]
         self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
@@ -2601,6 +2649,8 @@ class Acceptance(unittest.TestCase):
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
         retry.channel.version = dict(
             version=retry.manifest['version'],
             root_code_sha256=retry.manifest['root_code_sha256'],
@@ -2647,6 +2697,8 @@ class Acceptance(unittest.TestCase):
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
         self.run_app(retry)
         streamed = [c.split()[2] for c in retry.channel.commands if c.startswith('STREAM ')]
         self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
@@ -2680,6 +2732,8 @@ class Acceptance(unittest.TestCase):
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
         self.run_app(retry)
         streamed = [c.split()[2] for c in retry.channel.commands if c.startswith('STREAM ')]
         self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
@@ -2712,17 +2766,24 @@ class Acceptance(unittest.TestCase):
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
         written_txns = []
         orig_write_txn = retry._write_update_txn
 
         def record_txn(state, *args, **kwargs):
-            written_txns.append((state, kwargs.get('pre_xid'), kwargs.get('target_xid')))
+            written_txns.append((state, kwargs.get('pre_xid'), kwargs.get('target_xid'),
+                                 kwargs.get('target_checkpoint_block'), kwargs.get('target_checkpoint_sha256')))
             return orig_write_txn(state, *args, **kwargs)
 
         retry._write_update_txn = record_txn
         self.run_app(retry)
         self.assertEqual([c for c in retry.channel.commands if c.startswith('STREAM ')], [])
-        self.assertEqual(written_txns, [('SYSTEM_COMMITTED', 7, 8), ('ESP_COMMITTED', 7, 8)])
+        expected_proof = (txn['target_checkpoint_block'], txn['target_checkpoint_sha256'])
+        self.assertEqual(written_txns, [
+            ('SYSTEM_COMMITTED', 7, 8, *expected_proof),
+            ('ESP_COMMITTED', 7, 8, *expected_proof),
+        ])
         self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
         self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
         self.assertEqual(retry.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'], retry.file('uni_xnu_efi').read_bytes())
@@ -2752,6 +2813,8 @@ class Acceptance(unittest.TestCase):
         retry.channel.files = dict(first.channel.files)
         retry.channel.live = dict(first.channel.live)
         retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
         retry.channel.version = dict(
             version=retry.manifest['version'],
             root_code_sha256=retry.manifest['root_code_sha256'],
@@ -2787,6 +2850,90 @@ class Acceptance(unittest.TestCase):
         self.assertEqual([c for c in app.channel.commands if c.startswith('STREAM ')], [])
         self.assertEqual(written_txns, [('PREPARED', None, None), ('ESP_COMMITTED', None, None)])
         self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', app.channel.files)
+
+    def test_update_same_uuid_imposter_xid_fails_closed(self):
+        # Same UUID, different root_code_sha256: crash at write_system() entry (XID 7, target 8),
+        # then an external APFS transaction bumps live XID to 8 with a different checkpoint hash.
+        first = self._same_uuid_cross_code_update('imposter-xid-1')
+
+        def cut_at_entry(_write):
+            raise ConnectionError('simulated power loss at write_system entry')
+
+        first.write_system = cut_at_entry
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual((txn['state'], txn['pre_xid'], txn['target_xid']), ('PREPARED', 7, 8))
+        self.assertEqual(txn['target_checkpoint_block'], 108)
+        self.assertEqual(txn['target_checkpoint_sha256'], sha(b'apfs-checkpoint-xid-8'))
+        version_before = first.channel.files['/run/esp/EFI/DARWIN/VERSION']
+
+        retry = self._same_uuid_cross_code_update('imposter-xid-2')
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.apfs_xid = 8
+        retry.channel.apfs_checkpoint_block = 108
+        retry.channel.apfs_checkpoint_sha256 = sha(b'external-apfs-txn-imposter-8')
+        with self.assertRaisesRegex(ValueError, '--reinstall-system'):
+            self.run_app(retry)
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], version_before)
+        self.assertIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
+        self.assertEqual(json.loads(retry.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])['state'], 'PREPARED')
+        self.assertEqual([c for c in retry.channel.commands if c.startswith('STREAM ')], [])
+
+    def test_update_unpersisted_commit_blocks_fails_before_system_committed(self):
+        # commit.sparse and copy.sparse report success without persisting the 2 commit blocks.
+        # write_system() post-commit readback must catch the mismatch before SYSTEM_COMMITTED.
+        FakeSystem.changed = True
+        FakeSystem.commit_readback = '0' * 64
+        app = self.app(action='update', apply=True)
+        app.args.work = app.work = self.root / 'unpersisted-commit-blocks'
+        version_before = app.channel.files['/run/esp/EFI/DARWIN/VERSION']
+        with self.assertRaisesRegex(ValueError, 'commit blocks .* did not read back'):
+            self.run_app(app)
+        streamed = [c.split()[2] for c in app.channel.commands if c.startswith('STREAM ')]
+        self.assertEqual(streamed, ['pages.sparse', 'bitmap.sparse', 'commit.sparse', 'copy.sparse'])
+        self.assertEqual(app.channel.commands[-1], 'blockdev --setro ' + CFG['disk'])
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/VERSION'], version_before)
+        txn = json.loads(app.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual(txn['state'], 'PREPARED')
+        self.assertEqual((txn['pre_xid'], txn['target_xid']), (7, 8))
+        self.assertEqual(txn['target_checkpoint_block'], 108)
+        self.assertEqual(txn['target_checkpoint_sha256'], sha(b'apfs-checkpoint-xid-8'))
+
+    def test_update_same_uuid_genuine_post_commit_crash_resumes_without_rewrite(self):
+        # Genuine commit persists matching XID, checkpoint block, and SHA-256, then crashes
+        # right before SYSTEM_COMMITTED is written. Resume proves the commit cryptographically
+        # and finishes ESP updates with zero APFS streams.
+        first = self._same_uuid_cross_code_update('genuine-post-commit-1')
+        orig_write_txn = first._write_update_txn
+
+        def cut_before_system_committed(state, *args, **kwargs):
+            if state == 'SYSTEM_COMMITTED':
+                raise ConnectionError('simulated crash before SYSTEM_COMMITTED')
+            return orig_write_txn(state, *args, **kwargs)
+
+        first._write_update_txn = cut_before_system_committed
+        with self.assertRaises(ConnectionError):
+            self.run_app(first)
+        self.assertEqual(first.channel.apfs_xid, 8)
+        self.assertEqual(first.channel.apfs_checkpoint_block, 108)
+        self.assertEqual(first.channel.apfs_checkpoint_sha256, sha(b'apfs-checkpoint-xid-8'))
+        txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
+        self.assertEqual(txn['state'], 'PREPARED')
+
+        retry = self._same_uuid_cross_code_update('genuine-post-commit-2')
+        retry.channel.files = dict(first.channel.files)
+        retry.channel.live = dict(first.channel.live)
+        retry.channel.apfs_xid = first.channel.apfs_xid
+        retry.channel.apfs_checkpoint_block = first.channel.apfs_checkpoint_block
+        retry.channel.apfs_checkpoint_sha256 = first.channel.apfs_checkpoint_sha256
+        self.run_app(retry)
+        self.assertEqual([c for c in retry.channel.commands if c.startswith('STREAM ')], [])
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], retry.file('payload').read_bytes())
+        self.assertEqual(retry.channel.files['/run/esp/EFI/DARWIN/VERSION'], retry.file('version').read_bytes())
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', retry.channel.files)
+        self.assertNotIn('/run/esp/EFI/DARWIN/UPDATE.TXN', retry.channel.files)
 
     def test_update_previous_bundle_without_rotation(self):
         for missing in (False, True):

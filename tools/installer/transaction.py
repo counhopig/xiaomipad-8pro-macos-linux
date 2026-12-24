@@ -98,6 +98,47 @@ def _extract_txn_xids(txn):
     return (pre_xid, target_xid)
 
 
+def _validate_checkpoint_proof(checkpoint_block, checkpoint_sha256, xids):
+    if checkpoint_block is None and checkpoint_sha256 is None:
+        return None
+    if checkpoint_block is None or checkpoint_sha256 is None:
+        raise ValueError(
+            f'Invalid {UPDATE_TXN} checkpoint proof: '
+            f'target_checkpoint_block={checkpoint_block!r}, target_checkpoint_sha256={checkpoint_sha256!r}'
+        )
+    if xids is None:
+        raise ValueError(
+            f'Invalid {UPDATE_TXN} checkpoint proof: '
+            'target_checkpoint_block/target_checkpoint_sha256 require pre_xid/target_xid'
+        )
+    if not _is_valid_xid(checkpoint_block) or not is_sha256_hex(checkpoint_sha256):
+        raise ValueError(
+            f'Invalid {UPDATE_TXN} checkpoint proof: '
+            f'target_checkpoint_block={checkpoint_block!r}, target_checkpoint_sha256={checkpoint_sha256!r}'
+        )
+    return (checkpoint_block, checkpoint_sha256.lower())
+
+
+def _extract_txn_checkpoint(txn, xids):
+    if txn is None:
+        return None
+    has_block = 'target_checkpoint_block' in txn
+    has_sha = 'target_checkpoint_sha256' in txn
+    if not has_block and not has_sha:
+        return None
+    if not (has_block and has_sha):
+        raise ValueError(f'Invalid {UPDATE_TXN} checkpoint proof on ESP')
+    if xids is None:
+        raise ValueError(
+            f'Invalid {UPDATE_TXN} checkpoint proof on ESP: requires pre_xid/target_xid'
+        )
+    block = txn.get('target_checkpoint_block')
+    sha = txn.get('target_checkpoint_sha256')
+    if not _is_valid_xid(block) or not is_sha256_hex(sha):
+        raise ValueError(f'Invalid {UPDATE_TXN} checkpoint proof on ESP')
+    return (block, sha.lower())
+
+
 def _is_safe_esp_rel_path(value):
     if not isinstance(value, str) or not value:
         return False
@@ -127,11 +168,13 @@ def _validate_original_esp(original_esp):
 
 
 def make_update_txn(state, manifest, *, replace_system, previous_root_code=None,
-                    pre_xid=None, target_xid=None, original_esp=None):
+                    pre_xid=None, target_xid=None, original_esp=None,
+                    target_checkpoint_block=None, target_checkpoint_sha256=None):
     """Construct an UPDATE.TXN payload bound to the full target bundle identity."""
     if state not in UPDATE_TXN_STATES:
         raise ValueError(f'Invalid {UPDATE_TXN} state: {state!r}')
     xids = _validate_xid_pair(pre_xid, target_xid)
+    checkpoint = _validate_checkpoint_proof(target_checkpoint_block, target_checkpoint_sha256, xids)
     norm_original_esp = _validate_original_esp(original_esp)
     ident = bundle_identity(manifest)
     txn = {
@@ -146,6 +189,8 @@ def make_update_txn(state, manifest, *, replace_system, previous_root_code=None,
     }
     if xids is not None:
         txn['pre_xid'], txn['target_xid'] = xids
+    if checkpoint is not None:
+        txn['target_checkpoint_block'], txn['target_checkpoint_sha256'] = checkpoint
     if norm_original_esp is not None:
         txn['original_esp'] = norm_original_esp
     return txn
@@ -189,13 +234,16 @@ def parse_update_txn(text, target_manifest):
     txn_bundle_sha = parsed.get('bundle_sha256')
     if not is_sha256_hex(txn_bundle_sha) or txn_bundle_sha.lower() != ident['bundle_sha256']:
         raise ValueError(mismatch_msg)
-    _extract_txn_xids(parsed)
+    xids = _extract_txn_xids(parsed)
+    checkpoint = _extract_txn_checkpoint(parsed, xids)
     result = {
         **parsed,
         'bundle_sha256': txn_bundle_sha.lower(),
         'target_root_code_sha256': txn_root_code.lower(),
         'files': norm_files,
     }
+    if checkpoint is not None:
+        result['target_checkpoint_block'], result['target_checkpoint_sha256'] = checkpoint
     if 'original_esp' in parsed:
         raw_original_esp = parsed.get('original_esp')
         if raw_original_esp is None:
@@ -212,26 +260,22 @@ class SystemAction(Enum):
 
 @dataclass(frozen=True)
 class UpdateDecision:
-    replace_system: bool
+    system_action: SystemAction
     drop_prev: bool
     resume_state: str | None
-    is_resuming: bool
     skip_prepare_write: bool
-    system_action: SystemAction = SystemAction.KEEP
+
+    @property
+    def replace_system(self):
+        return self.system_action is SystemAction.REPLACE
+
+    @property
+    def is_resuming(self):
+        return self.resume_state is not None
 
     def __post_init__(self):
         if not isinstance(self.system_action, SystemAction):
             raise ValueError(f'Invalid system_action: {self.system_action!r}')
-        if self.is_resuming != (self.resume_state is not None):
-            raise ValueError(
-                f'Inconsistent resume state: is_resuming={self.is_resuming!r}, '
-                f'resume_state={self.resume_state!r}'
-            )
-        if self.replace_system != (self.system_action is SystemAction.REPLACE):
-            raise ValueError(
-                f'Inconsistent replace_system={self.replace_system!r} for '
-                f'system_action={self.system_action.value!r}'
-            )
         if self.replace_system and not self.drop_prev:
             raise ValueError('replace_system=True requires drop_prev=True')
         if self.replace_system and self.skip_prepare_write:
@@ -245,7 +289,8 @@ class UpdateDecision:
 
 
 def decide_update(*, system_differs, installed_root_code, target_root_code,
-                  reinstall_system=False, txn=None, current_xid=None):
+                  reinstall_system=False, txn=None, current_xid=None,
+                  current_checkpoint_block=None, current_checkpoint_sha256=None):
     """Decide whether to replace APFS volumes and drop BOOT.PREV.* for this update run.
 
     Volume UUID equality alone (not system_differs) cannot prove an APFS replacement
@@ -255,21 +300,27 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
         - system_differs=True without --reinstall-system -> fail closed (ValueError).
         - system_differs=False with recorded (pre_xid, target_xid) and observed
           current_xid < target_xid (or missing/invalid) without --reinstall-system -> fail closed.
-        - reinstall_system=True -> replace_system=True, drop_prev=True, skip_prepare_write=False
+        - system_differs=False with current_xid == target_xid, recorded checkpoint proof,
+          and missing or mismatched live checkpoint proof -> fail closed.
+        - reinstall_system=True -> REPLACE, drop_prev=True, skip_prepare_write=False
           so a fresh PREPARED transaction records the new checkpoint bounds before APFS writes.
-        - system_differs=False without --reinstall-system -> system_action=ALREADY_COMMITTED,
+        - system_differs=False without --reinstall-system -> ALREADY_COMMITTED,
           preserve drop_prev from txn['replace'], skip_prepare_write=True.
       - PREPARED with replace=True, matching target_root_code_sha256, not reinstall_system:
-        - not system_differs, valid (pre_xid, target_xid), current_xid == target_xid
-          -> proved committed: replace_system=False, drop_prev=True, skip_prepare_write=True.
+        - not system_differs, valid (pre_xid, target_xid), current_xid == target_xid,
+          and matching (target_checkpoint_block, target_checkpoint_sha256)
+          -> proved committed: ALREADY_COMMITTED, drop_prev=True, skip_prepare_write=True.
+        - not system_differs, valid (pre_xid, target_xid), current_xid == target_xid,
+          but missing legacy checkpoint proof or mismatched/missing live checkpoint proof
+          -> fail closed (ValueError).
         - not system_differs, valid (pre_xid, target_xid), current_xid == pre_xid
-          -> proved NOT committed: replace_system=True, drop_prev=True, skip_prepare_write=False.
+          -> proved NOT committed: REPLACE, drop_prev=True, skip_prepare_write=False.
         - not system_differs, legacy txn missing xids OR current_xid neither pre_xid nor target_xid
           (including None/invalid) -> fail closed (ValueError).
         - system_differs, valid (pre_xid, target_xid), current_xid == pre_xid
-          -> proved NOT committed: replace_system=True, drop_prev=True, skip_prepare_write=False.
+          -> proved NOT committed: REPLACE, drop_prev=True, skip_prepare_write=False.
         - system_differs, legacy txn missing xids
-          -> old UUIDs visibly on disk: replace_system=True, drop_prev=True, skip_prepare_write=False.
+          -> old UUIDs visibly on disk: REPLACE, drop_prev=True, skip_prepare_write=False.
         - system_differs, valid (pre_xid, target_xid), current_xid != pre_xid
           -> contradictory/unexpected disk state: fail closed (ValueError).
     """
@@ -278,9 +329,14 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
     norm_target = target_root_code.lower()
     norm_installed = installed_root_code.lower() if is_sha256_hex(installed_root_code) else None
     resume_state = txn['state'] if txn is not None else None
-    is_resuming = txn is not None
     txn_replace = bool(txn and txn.get('replace'))
     xids = _extract_txn_xids(txn)
+    checkpoint = _extract_txn_checkpoint(txn, xids)
+    live_cp_block = current_checkpoint_block if _is_valid_xid(current_checkpoint_block) else None
+    live_cp_sha = current_checkpoint_sha256.lower() if is_sha256_hex(current_checkpoint_sha256) else None
+    live_checkpoint = (live_cp_block, live_cp_sha) if (
+        live_cp_block is not None and live_cp_sha is not None
+    ) else None
     post_commit = resume_state in POST_SYSTEM_COMMIT_STATES
 
     if post_commit:
@@ -292,10 +348,8 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
                 )
             return UpdateDecision(
                 system_action=SystemAction.REPLACE,
-                replace_system=True,
                 drop_prev=True,
                 resume_state=resume_state,
-                is_resuming=True,
                 skip_prepare_write=False,
             )
         if not reinstall_system and xids is not None:
@@ -304,21 +358,23 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
                     f'{UPDATE_TXN} is {resume_state} (target xid {xids[1]}) but the live APFS checkpoint '
                     f'is {current_xid!r}; verify disk state or re-run with --reinstall-system'
                 )
+            if current_xid == xids[1] and checkpoint is not None and live_checkpoint != checkpoint:
+                raise ValueError(
+                    f'{UPDATE_TXN} is {resume_state} (target xid {xids[1]}, checkpoint block {checkpoint[0]}) '
+                    f'but the live APFS checkpoint does not match (block={current_checkpoint_block!r}); '
+                    'verify disk state or re-run with --reinstall-system'
+                )
         if reinstall_system:
             return UpdateDecision(
                 system_action=SystemAction.REPLACE,
-                replace_system=True,
                 drop_prev=True,
                 resume_state=resume_state,
-                is_resuming=True,
                 skip_prepare_write=False,
             )
         return UpdateDecision(
             system_action=SystemAction.ALREADY_COMMITTED,
-            replace_system=False,
             drop_prev=txn_replace,
             resume_state=resume_state,
-            is_resuming=True,
             skip_prepare_write=True,
         )
 
@@ -336,21 +392,29 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
                 )
             pre_xid, target_xid = xids
             if live_xid == target_xid:
+                if checkpoint is None:
+                    raise ValueError(
+                        f'{UPDATE_TXN} is PREPARED (target_xid={target_xid}) without checkpoint block '
+                        'and SHA-256 proof, so APFS commit cannot be verified when volume UUIDs match; '
+                        'verify disk state or re-run with --reinstall-system'
+                    )
+                if live_checkpoint != checkpoint:
+                    raise ValueError(
+                        f'{UPDATE_TXN} is PREPARED (target_xid={target_xid}, checkpoint block {checkpoint[0]}) '
+                        f'but the live APFS checkpoint does not match (block={current_checkpoint_block!r}), '
+                        'so commit cannot be verified; verify disk state or re-run with --reinstall-system'
+                    )
                 return UpdateDecision(
                     system_action=SystemAction.ALREADY_COMMITTED,
-                    replace_system=False,
                     drop_prev=True,
                     resume_state=resume_state,
-                    is_resuming=True,
                     skip_prepare_write=True,
                 )
             if live_xid == pre_xid:
                 return UpdateDecision(
                     system_action=SystemAction.REPLACE,
-                    replace_system=True,
                     drop_prev=True,
                     resume_state=resume_state,
-                    is_resuming=True,
                     skip_prepare_write=False,
                 )
             raise ValueError(
@@ -366,10 +430,8 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
             )
         return UpdateDecision(
             system_action=SystemAction.REPLACE,
-            replace_system=True,
             drop_prev=True,
             resume_state=resume_state,
-            is_resuming=True,
             skip_prepare_write=False,
         )
 
@@ -377,9 +439,7 @@ def decide_update(*, system_differs, installed_root_code, target_root_code,
     drop_prev = bool(replace_system or txn_replace)
     return UpdateDecision(
         system_action=SystemAction.REPLACE if replace_system else SystemAction.KEEP,
-        replace_system=replace_system,
         drop_prev=drop_prev,
         resume_state=resume_state,
-        is_resuming=is_resuming,
         skip_prepare_write=False,
     )

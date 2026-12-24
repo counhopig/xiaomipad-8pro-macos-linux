@@ -143,14 +143,59 @@ class TransactionIdentityTests(unittest.TestCase):
 
         # 3. PREPARED txn:
         #    - replace=True, matching target, not reinstall_system, not system_differs:
-        #      - Case A: valid (pre_xid, target_xid) and current_xid == target_xid proves commit
-        #        succeeded -> skip duplicate APFS write and advance to SYSTEM_COMMITTED.
-        prep_rep = txn_mod.make_update_txn('PREPARED', m, replace_system=True, pre_xid=7, target_xid=8)
+        #      - Case A: valid (pre_xid, target_xid) + checkpoint block/sha256 matching live
+        #        checkpoint proves commit succeeded -> skip duplicate APFS write and advance.
+        cp_block = 108
+        cp_sha = 'c' * 64
+        prep_rep = txn_mod.make_update_txn(
+            'PREPARED', m, replace_system=True, pre_xid=7, target_xid=8,
+            target_checkpoint_block=cp_block, target_checkpoint_sha256=cp_sha.upper(),
+        )
         self.assertEqual((prep_rep['pre_xid'], prep_rep['target_xid']), (7, 8))
-        d = txn_mod.decide_update(system_differs=False, installed_root_code=old_code,
-                                  target_root_code=new_code, txn=prep_rep, current_xid=8)
+        self.assertEqual((prep_rep['target_checkpoint_block'], prep_rep['target_checkpoint_sha256']),
+                         (cp_block, cp_sha))
+        d = txn_mod.decide_update(
+            system_differs=False, installed_root_code=old_code,
+            target_root_code=new_code, txn=prep_rep, current_xid=8,
+            current_checkpoint_block=cp_block, current_checkpoint_sha256=cp_sha,
+        )
         self.assertEqual((d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                          (False, True, True, 'PREPARED', True))
+        #      - Case A2: case-insensitive live sha256 match succeeds.
+        d = txn_mod.decide_update(
+            system_differs=False, installed_root_code=old_code,
+            target_root_code=new_code, txn=prep_rep, current_xid=8,
+            current_checkpoint_block=cp_block, current_checkpoint_sha256=cp_sha.upper(),
+        )
+        self.assertEqual(d.system_action, txn_mod.SystemAction.ALREADY_COMMITTED)
+        #      - Case A3: live_xid == target_xid with mismatched/missing checkpoint block or sha256
+        #        (e.g. another APFS txn bumped XID to target_xid) -> fail closed.
+        for bad_block, bad_sha in (
+            (None, None),
+            (cp_block, None),
+            (None, cp_sha),
+            (cp_block + 1, cp_sha),
+            (cp_block, 'd' * 64),
+            (True, cp_sha),
+            (0, cp_sha),
+            (cp_block, 'not-hex'),
+        ):
+            with self.subTest(bad_block=bad_block, bad_sha=bad_sha):
+                with self.assertRaisesRegex(ValueError, '--reinstall-system'):
+                    txn_mod.decide_update(
+                        system_differs=False, installed_root_code=old_code,
+                        target_root_code=new_code, txn=prep_rep, current_xid=8,
+                        current_checkpoint_block=bad_block, current_checkpoint_sha256=bad_sha,
+                    )
+        #      - Case A4: legacy PREPARED with XIDs only (no checkpoint proof) and live_xid == target_xid
+        #        when UUIDs match -> fail closed.
+        prep_xid_only = txn_mod.make_update_txn('PREPARED', m, replace_system=True, pre_xid=7, target_xid=8)
+        with self.assertRaisesRegex(ValueError, 'checkpoint block'):
+            txn_mod.decide_update(
+                system_differs=False, installed_root_code=old_code,
+                target_root_code=new_code, txn=prep_xid_only, current_xid=8,
+                current_checkpoint_block=cp_block, current_checkpoint_sha256=cp_sha,
+            )
 
         #      - Case B: valid (pre_xid, target_xid) and current_xid == pre_xid proves commit did
         #        NOT happen -> MUST re-execute APFS replacement even when volume UUIDs match!
@@ -232,18 +277,46 @@ class TransactionIdentityTests(unittest.TestCase):
                         (d.replace_system, d.drop_prev, d.is_resuming, d.resume_state, d.skip_prepare_write),
                         (False, orig_replace, True, state, True),
                     )
-                    # With recorded xids: exact target_xid or higher (booted since commit) succeeds;
-                    # lower xid (pre_xid) fails closed unless --reinstall-system is passed.
-                    txn_xid = txn_mod.make_update_txn(state, m, replace_system=orig_replace, pre_xid=7, target_xid=8)
-                    for ok_xid in (8, 12):
-                        d_ok = txn_mod.decide_update(
-                            system_differs=False, installed_root_code=old_code,
-                            target_root_code=new_code, txn=txn_xid, current_xid=ok_xid,
-                        )
-                        self.assertEqual(
-                            (d_ok.replace_system, d_ok.drop_prev, d_ok.is_resuming, d_ok.resume_state, d_ok.skip_prepare_write),
-                            (False, orig_replace, True, state, True),
-                        )
+                    # With recorded xids and checkpoint proof:
+                    # - exact target_xid with matching checkpoint succeeds;
+                    # - exact target_xid with missing, partial, or mismatched checkpoint fails closed;
+                    # - higher xid (booted since commit) succeeds regardless of checkpoint;
+                    # - lower xid (pre_xid) fails closed unless --reinstall-system is passed.
+                    txn_xid = txn_mod.make_update_txn(
+                        state, m, replace_system=orig_replace, pre_xid=7, target_xid=8,
+                        target_checkpoint_block=cp_block, target_checkpoint_sha256=cp_sha,
+                    )
+                    d_ok = txn_mod.decide_update(
+                        system_differs=False, installed_root_code=old_code,
+                        target_root_code=new_code, txn=txn_xid, current_xid=8,
+                        current_checkpoint_block=cp_block, current_checkpoint_sha256=cp_sha,
+                    )
+                    self.assertEqual(
+                        (d_ok.replace_system, d_ok.drop_prev, d_ok.is_resuming, d_ok.resume_state, d_ok.skip_prepare_write),
+                        (False, orig_replace, True, state, True),
+                    )
+                    d_booted = txn_mod.decide_update(
+                        system_differs=False, installed_root_code=old_code,
+                        target_root_code=new_code, txn=txn_xid, current_xid=12,
+                        current_checkpoint_block=cp_block + 4, current_checkpoint_sha256='e' * 64,
+                    )
+                    self.assertEqual(
+                        (d_booted.replace_system, d_booted.drop_prev, d_booted.is_resuming, d_booted.resume_state, d_booted.skip_prepare_write),
+                        (False, orig_replace, True, state, True),
+                    )
+                    for bad_block, bad_sha in (
+                        (None, None),
+                        (cp_block + 1, cp_sha),
+                        (cp_block, 'd' * 64),
+                        (cp_block, None),
+                        (None, cp_sha),
+                    ):
+                        with self.assertRaisesRegex(ValueError, state):
+                            txn_mod.decide_update(
+                                system_differs=False, installed_root_code=old_code,
+                                target_root_code=new_code, txn=txn_xid, current_xid=8,
+                                current_checkpoint_block=bad_block, current_checkpoint_sha256=bad_sha,
+                            )
                     for bad_xid in (None, 0, 7, 6, False):
                         with self.assertRaisesRegex(ValueError, state):
                             txn_mod.decide_update(
@@ -275,25 +348,41 @@ class TransactionIdentityTests(unittest.TestCase):
                     self.assertFalse(repaired_same.skip_prepare_write)
 
     def test_update_decision_invariants(self):
+        # Derived properties follow the four orthogonal stored fields.
+        d_keep = txn_mod.UpdateDecision(
+            system_action=txn_mod.SystemAction.KEEP, drop_prev=False,
+            resume_state=None, skip_prepare_write=False,
+        )
+        self.assertFalse(d_keep.replace_system)
+        self.assertFalse(d_keep.is_resuming)
+        d_rep = txn_mod.UpdateDecision(
+            system_action=txn_mod.SystemAction.REPLACE, drop_prev=True,
+            resume_state='PREPARED', skip_prepare_write=False,
+        )
+        self.assertTrue(d_rep.replace_system)
+        self.assertTrue(d_rep.is_resuming)
+        d_done = txn_mod.UpdateDecision(
+            system_action=txn_mod.SystemAction.ALREADY_COMMITTED, drop_prev=True,
+            resume_state='SYSTEM_COMMITTED', skip_prepare_write=True,
+        )
+        self.assertFalse(d_done.replace_system)
+        self.assertTrue(d_done.is_resuming)
+        self.assertEqual(
+            set(txn_mod.UpdateDecision.__dataclass_fields__),
+            {'system_action', 'drop_prev', 'resume_state', 'skip_prepare_write'},
+        )
+
         for bad_kwargs in (
-            dict(system_action='replace', replace_system=True, drop_prev=True,
-                 resume_state=None, is_resuming=False, skip_prepare_write=False),
-            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=True, drop_prev=True,
-                 resume_state=None, is_resuming=True, skip_prepare_write=False),
-            dict(system_action=txn_mod.SystemAction.KEEP, replace_system=False, drop_prev=False,
-                 resume_state='PREPARED', is_resuming=False, skip_prepare_write=False),
-            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=False, drop_prev=True,
-                 resume_state=None, is_resuming=False, skip_prepare_write=False),
-            dict(system_action=txn_mod.SystemAction.KEEP, replace_system=True, drop_prev=True,
-                 resume_state=None, is_resuming=False, skip_prepare_write=False),
-            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=True, drop_prev=False,
-                 resume_state=None, is_resuming=False, skip_prepare_write=False),
-            dict(system_action=txn_mod.SystemAction.REPLACE, replace_system=True, drop_prev=True,
-                 resume_state='SYSTEM_COMMITTED', is_resuming=True, skip_prepare_write=True),
-            dict(system_action=txn_mod.SystemAction.ALREADY_COMMITTED, replace_system=False, drop_prev=False,
-                 resume_state=None, is_resuming=False, skip_prepare_write=True),
-            dict(system_action=txn_mod.SystemAction.ALREADY_COMMITTED, replace_system=False, drop_prev=False,
-                 resume_state='SYSTEM_COMMITTED', is_resuming=True, skip_prepare_write=False),
+            dict(system_action='replace', drop_prev=True,
+                 resume_state=None, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.REPLACE, drop_prev=False,
+                 resume_state=None, skip_prepare_write=False),
+            dict(system_action=txn_mod.SystemAction.REPLACE, drop_prev=True,
+                 resume_state='SYSTEM_COMMITTED', skip_prepare_write=True),
+            dict(system_action=txn_mod.SystemAction.ALREADY_COMMITTED, drop_prev=False,
+                 resume_state=None, skip_prepare_write=True),
+            dict(system_action=txn_mod.SystemAction.ALREADY_COMMITTED, drop_prev=False,
+                 resume_state='SYSTEM_COMMITTED', skip_prepare_write=False),
         ):
             with self.subTest(bad_kwargs=bad_kwargs):
                 with self.assertRaises(ValueError):
@@ -388,6 +477,70 @@ class TransactionIdentityTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'xid'):
                     txn_mod.parse_update_txn(json.dumps(bad), m)
                 with self.assertRaisesRegex(ValueError, 'xid'):
+                    txn_mod.decide_update(
+                        system_differs=False, installed_root_code='0' * 64,
+                        target_root_code=m['root_code_sha256'], txn=bad, current_xid=8,
+                    )
+
+    def test_update_txn_checkpoint_proof_validation(self):
+        m = _manifest()
+        sha_upper = 'AB' * 32
+        sha_lower = sha_upper.lower()
+        valid = txn_mod.make_update_txn(
+            'PREPARED', m, replace_system=True, pre_xid=7, target_xid=8,
+            target_checkpoint_block=108, target_checkpoint_sha256=sha_upper,
+        )
+        parsed = txn_mod.parse_update_txn(json.dumps(valid), m)
+        self.assertEqual(parsed['target_checkpoint_block'], 108)
+        self.assertEqual(parsed['target_checkpoint_sha256'], sha_lower)
+
+        # Legacy txns with XIDs only or without XIDs parse cleanly.
+        legacy_xid = txn_mod.make_update_txn('PREPARED', m, replace_system=True, pre_xid=7, target_xid=8)
+        parsed_xid = txn_mod.parse_update_txn(json.dumps(legacy_xid), m)
+        self.assertNotIn('target_checkpoint_block', parsed_xid)
+        self.assertNotIn('target_checkpoint_sha256', parsed_xid)
+        legacy = txn_mod.make_update_txn('PREPARED', m, replace_system=True)
+        parsed_legacy = txn_mod.parse_update_txn(json.dumps(legacy), m)
+        self.assertNotIn('target_checkpoint_block', parsed_legacy)
+        self.assertNotIn('target_checkpoint_sha256', parsed_legacy)
+
+        bad_cases = (
+            (7, 8, 108, None),
+            (7, 8, None, sha_lower),
+            (None, None, 108, sha_lower),
+            (7, 8, 0, sha_lower),
+            (7, 8, -1, sha_lower),
+            (7, 8, True, sha_lower),
+            (7, 8, False, sha_lower),
+            (7, 8, 108.0, sha_lower),
+            (7, 8, '108', sha_lower),
+            (7, 8, 108, 'not-hex'),
+            (7, 8, 108, 'a' * 63),
+            (7, 8, 108, 12345),
+        )
+        for pre, target, block, digest in bad_cases:
+            with self.subTest(make_case=(pre, target, block, digest)):
+                with self.assertRaisesRegex(ValueError, 'checkpoint'):
+                    txn_mod.make_update_txn(
+                        'PREPARED', m, replace_system=True, pre_xid=pre, target_xid=target,
+                        target_checkpoint_block=block, target_checkpoint_sha256=digest,
+                    )
+
+        bad_dicts = (
+            {**legacy_xid, 'target_checkpoint_block': 108},
+            {**legacy_xid, 'target_checkpoint_sha256': sha_lower},
+            {**legacy_xid, 'target_checkpoint_block': None, 'target_checkpoint_sha256': None},
+            {**legacy, 'target_checkpoint_block': 108, 'target_checkpoint_sha256': sha_lower},
+            {**legacy_xid, 'target_checkpoint_block': 0, 'target_checkpoint_sha256': sha_lower},
+            {**legacy_xid, 'target_checkpoint_block': True, 'target_checkpoint_sha256': sha_lower},
+            {**legacy_xid, 'target_checkpoint_block': 108.5, 'target_checkpoint_sha256': sha_lower},
+            {**legacy_xid, 'target_checkpoint_block': 108, 'target_checkpoint_sha256': 'zzzz'},
+        )
+        for bad in bad_dicts:
+            with self.subTest(bad_txn=bad):
+                with self.assertRaisesRegex(ValueError, 'checkpoint'):
+                    txn_mod.parse_update_txn(json.dumps(bad), m)
+                with self.assertRaisesRegex(ValueError, 'checkpoint'):
                     txn_mod.decide_update(
                         system_differs=False, installed_root_code='0' * 64,
                         target_root_code=m['root_code_sha256'], txn=bad, current_xid=8,

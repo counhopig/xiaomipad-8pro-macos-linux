@@ -623,17 +623,23 @@ class Installer:
         self._esp(esp_device).write_bytes(rel, data, mount=mount)
 
     def _make_update_txn(self, state, *, replace_system, previous_root_code=None,
-                         pre_xid=None, target_xid=None, original_esp=None):
+                         pre_xid=None, target_xid=None, original_esp=None,
+                         target_checkpoint_block=None, target_checkpoint_sha256=None):
         return make_update_txn(
             state, self.manifest, replace_system=replace_system, previous_root_code=previous_root_code,
             pre_xid=pre_xid, target_xid=target_xid, original_esp=original_esp,
+            target_checkpoint_block=target_checkpoint_block,
+            target_checkpoint_sha256=target_checkpoint_sha256,
         )
 
     def _write_update_txn(self, state, esp_device, *, replace_system, previous_root_code=None,
-                          pre_xid=None, target_xid=None, original_esp=None, mount=True):
+                          pre_xid=None, target_xid=None, original_esp=None,
+                          target_checkpoint_block=None, target_checkpoint_sha256=None, mount=True):
         payload = (json.dumps(self._make_update_txn(
             state, replace_system=replace_system, previous_root_code=previous_root_code,
             pre_xid=pre_xid, target_xid=target_xid, original_esp=original_esp,
+            target_checkpoint_block=target_checkpoint_block,
+            target_checkpoint_sha256=target_checkpoint_sha256,
         ), indent=2, sort_keys=True) + '\n').encode('utf-8')
         self._write_esp_bytes(UPDATE_TXN, payload, esp_device, mount=mount)
 
@@ -970,6 +976,8 @@ class Installer:
                 reinstall_system=reinstall,
                 txn=txn,
                 current_xid=system.installed_xid,
+                current_checkpoint_block=system.installed_checkpoint_block,
+                current_checkpoint_sha256=system.installed_checkpoint_sha256,
             )
             changed = []
             live_esp_hashes = {}
@@ -1024,6 +1032,8 @@ class Installer:
                              'as it was')
                 for name in system_disk.UPDATE_IMAGES[2:]:
                     self.preview(f'blkstream {macos_device} {self.manifest["store_bytes"]} < {self.work / "system-update" / name}')
+                self.preview('sync && echo 3 > /proc/sys/vm/drop_caches; the commit superblock and its block 0 copy are read '
+                             'back and compared (SHA-256) before recording SYSTEM_COMMITTED')
             elif decision.is_resuming:
                 print(f'System: {system.system(system.installed)[0]}, resuming from {decision.resume_state}; '
                       'the macos partition is not written', flush=True)
@@ -1117,6 +1127,8 @@ class Installer:
 
         txn_pre_xid = txn.get('pre_xid') if txn is not None else None
         txn_target_xid = txn.get('target_xid') if txn is not None else None
+        txn_checkpoint_block = txn.get('target_checkpoint_block') if txn is not None else None
+        txn_checkpoint_sha256 = txn.get('target_checkpoint_sha256') if txn is not None else None
         new_system = None
         if replace:
             need(system.image is not None,
@@ -1125,6 +1137,8 @@ class Installer:
             self.verify_files(['disk'])
             plan, new_system = system.replace(self.manifest['store_bytes'])
             txn_pre_xid, txn_target_xid = plan['xid']
+            txn_checkpoint_block = plan['commit_block']
+            txn_checkpoint_sha256 = plan['commit_sha256']
             gib = (plan['metadata_blocks'] + plan['data_blocks']) * system_disk.PAGE / GIB
             print(f'System: {plan["installed"][0]} -> {plan["new"][0]}: the System and Preboot volumes are replaced in '
                   f'checkpoint {plan["xid"][1]}; the Data volume and the other volumes are not written', flush=True)
@@ -1138,10 +1152,13 @@ class Installer:
         if will_mutate and not decision.skip_prepare_write:
             if not new_system:
                 txn_pre_xid = txn_target_xid = None
+                txn_checkpoint_block = txn_checkpoint_sha256 = None
             self._write_update_txn(
                 'PREPARED', esp_device, replace_system=drop_prev, previous_root_code=code,
                 pre_xid=txn_pre_xid,
                 target_xid=txn_target_xid,
+                target_checkpoint_block=txn_checkpoint_block,
+                target_checkpoint_sha256=txn_checkpoint_sha256,
                 original_esp=original_esp,
             )
 
@@ -1149,12 +1166,18 @@ class Installer:
             self.write_system(new_system)
             self._write_update_txn(
                 'SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code,
-                pre_xid=txn_pre_xid, target_xid=txn_target_xid, original_esp=original_esp,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+                target_checkpoint_block=txn_checkpoint_block,
+                target_checkpoint_sha256=txn_checkpoint_sha256,
+                original_esp=original_esp,
             )
         elif decision.is_resuming and decision.resume_state == 'PREPARED' and drop_prev:
             self._write_update_txn(
                 'SYSTEM_COMMITTED', esp_device, replace_system=True, previous_root_code=code,
-                pre_xid=txn_pre_xid, target_xid=txn_target_xid, original_esp=original_esp,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+                target_checkpoint_block=txn_checkpoint_block,
+                target_checkpoint_sha256=txn_checkpoint_sha256,
+                original_esp=original_esp,
             )
 
         pack = None if has_pack else self.sensor_pack()
@@ -1207,7 +1230,10 @@ class Installer:
         if will_mutate:
             self._write_update_txn(
                 'ESP_COMMITTED', esp_device, replace_system=drop_prev, previous_root_code=code,
-                pre_xid=txn_pre_xid, target_xid=txn_target_xid, original_esp=original_esp,
+                pre_xid=txn_pre_xid, target_xid=txn_target_xid,
+                target_checkpoint_block=txn_checkpoint_block,
+                target_checkpoint_sha256=txn_checkpoint_sha256,
+                original_esp=original_esp,
             )
 
         if pack:
@@ -1312,7 +1338,8 @@ class Installer:
         installer's raw USB ACM stream (blkstream): the new pages, all free in the installed container, then the bitmap
         blocks that mark them present, which leave the container as it was; once the metadata pages and bitmap blocks
         read back from real storage (caches dropped) as written, the checkpoint superblock that commits the new system,
-        and block 0's copy of it. A stop before the commit leaves the installed system, and update starts anew; a stop
+        and block 0's copy of it, which are also read back after dropping caches before recording SYSTEM_COMMITTED.
+        A stop before the commit leaves the installed system, and update starts anew; a stop
         after it leaves the new system, and update with this bundle finishes the ESP."""
         target = self.work / 'system-update'
         shutil.rmtree(target, ignore_errors=True)
@@ -1336,6 +1363,11 @@ class Installer:
             for name in system_disk.UPDATE_IMAGES[2:]:
                 self.channel.stream_sparse(device, target / name, part_bytes, label=f'stream {name} -> {device}')
             self.channel.run('sync && echo 3 > /proc/sys/vm/drop_caches')
+            commit_blocks, expected_commit = plan['commit_check']
+            got_commit = self.macos_blocks(commit_blocks, 'sha256sum').split()[:1]
+            need(got_commit == [expected_commit],
+                 f'The macos partition commit blocks ({len(commit_blocks)} blocks) did not read back what was written; '
+                 'the system commit could not be verified. Re-run update.')
         except (ConnectionError, TimeoutError):
             link_lost = True
             raise
