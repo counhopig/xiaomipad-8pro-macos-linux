@@ -577,24 +577,15 @@ void publish(const char *what)
 
 }  // namespace
 
-IOReturn scanoutRead(Sm8750DpuScanoutRequest *request, Sm8750DpuScanoutDiagnostics *diagnostics)
+IOReturn scanoutRead(Sm8750DpuScanoutRequest *request)
 {
   if (!request || !request->read) return kIOReturnBadArgument;
-  request->changed = false;
   IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
   if (!lock) return kIOReturnNotFound;   // no flip engine
   IOLockLock(lock);
 
   const auto target = gFlipper.current;
   const auto state = gFlipper.state;
-  const auto generation = [] { return gFlipper.st.flips + gFlipper.st.reshows + gFlipper.st.toBoot; };
-  const auto sample = [] {
-    const auto &t = gFlipper.current;
-    const auto &st = gFlipper.st;
-    return Sm8750DpuScanoutSample{true, t.surface, t.base, t.stride, uint32_t(gFlipper.state), st.flips, st.reshows, st.toBoot};
-  };
-  const uint64_t before = generation();
-  if (diagnostics) diagnostics->before = sample();
   const int shown = gFlipper.slots.shown;
   Cookie *cookie = nullptr;
   uint64_t offset = 0;
@@ -615,16 +606,6 @@ IOReturn scanoutRead(Sm8750DpuScanoutRequest *request, Sm8750DpuScanoutDiagnosti
                                  cookie ? target.sourceWidth : 0, cookie ? target.sourceHeight : 0);
   if (temporary) temporary->release();
   gHw.surfaceRelease(cookie);
-  if (request->error) return kIOReturnSuccess;
-
-  IOLockLock(lock);
-  const bool stable = state == gFlipper.state && before == generation() && flip::sameTarget(target, gFlipper.current);
-  request->changed = !stable;
-  if (diagnostics) {
-    diagnostics->after = sample();
-    if (!stable) diagnostics->busy = Sm8750DpuScanoutBusy::changed;
-  }
-  IOLockUnlock(lock);
   return kIOReturnSuccess;
 }
 

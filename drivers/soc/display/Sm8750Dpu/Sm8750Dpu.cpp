@@ -752,7 +752,7 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
   if (flipFunction(name, p1, p2, &result)) return result;
   if (vsyncFunction(name, p1, &result)) return result;
   if (name && name->isEqualTo(kSm8750DpuScanoutFunction))
-    return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1), static_cast<Sm8750DpuScanoutDiagnostics *>(p2));
+    return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));
   if (name && name->isEqualTo("IOPlatformSleepAction")) {
     IOReturn r = kIOReturnSuccess;
     dpuSlicesPlatformFunction(name, p1, p2, p3, &r);

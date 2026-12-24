@@ -626,15 +626,20 @@ struct InFlight {
   };
   Entry entry[N];
   unsigned first = 0, count = 0;
+  // Screenshots reading the surface on the panel. WindowServer draws into a surface again once the swap that took it off the panel
+  // completed, so none does meanwhile; frames keep being programmed and flipped.
+  unsigned readers = 0;
 
   bool empty() const { return !count; }
   bool full() const { return count == N; }
   const Entry &front() const { return entry[first]; }
   uint64_t lastSerial() const { return count ? entry[(first + count - 1) % N].serial : 0; }
+  // A swap programmed now waits: for the ones before it, for a reader, or for the job with this serial (0: none).
+  bool mustWait(uint64_t serial, uint64_t done) const { return count || readers || (serial && done < serial); }
   void push(const Entry &e) { entry[(first + count++) % N] = e; }
   bool popDone(uint64_t done, Entry *out)
   {
-    if (!count || entry[first].serial > done) return false;
+    if (!count || readers || entry[first].serial > done) return false;
     *out = entry[first];
     first = (first + 1) % N;
     --count;

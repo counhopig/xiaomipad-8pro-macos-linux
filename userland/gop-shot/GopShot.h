@@ -17,7 +17,7 @@
 #define GOP_SHOT_BGRA8 0x42475241u        // 'BGRA', 8 bits per channel
 #define GOP_SHOT_BGA 0x26424741u          // '&BGA', linear plane 0 with BGRA8 pixels
 #define GOP_SHOT_ARGB2101010 0x6c313072u  // 'l10r', full-range little-endian ARGB2101010
-#define GOP_SHOT_FLAG_FLIPPED 1u          // scanout changed during copy (frame may mix adjacent frames)
+#define GOP_SHOT_FLAG_FLIPPED 1u          // boot framebuffer only: drawn into during copy (may mix two frames)
 
 enum { GOP_SHOT_BOOT, GOP_SHOT_FLIP };
 

@@ -55,8 +55,8 @@ struct Sm8750DpuVsyncRequest {
 };
 
 // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
-// surface, wiring and CPU map are held. A null surface selects the boot framebuffer. changed is set
-// when the scanout changed during the callback; the copied frame is kept.
+// surface, wiring and CPU map are held; keeping callers from drawing into the surface meanwhile is the caller's job.
+// A null surface selects the boot framebuffer.
 #define kSm8750DpuScanoutFunction "Sm8750DpuScanout"
 class OSObject;
 class IOMemoryMap;
@@ -65,20 +65,6 @@ struct Sm8750DpuScanoutRequest {
               uint32_t width, uint32_t height);
   void *context;
   int error;                  // callback result
-  bool changed;               // scanout changed while reading (caller keeps the frame)
-};
-// Optional second argument to Sm8750DpuScanout for the boot-gated snapshot diagnostic.
-// A sample is available only when the corresponding try-lock succeeded.
-enum class Sm8750DpuScanoutBusy : uint8_t { none, initialLock, finalLock, changed };
-struct Sm8750DpuScanoutSample {
-  bool available = false;
-  bool surface = false;
-  uint32_t base = 0, stride = 0, state = 0;
-  uint64_t flips = 0, reshows = 0, toBoot = 0;
-};
-struct Sm8750DpuScanoutDiagnostics {
-  Sm8750DpuScanoutBusy busy = Sm8750DpuScanoutBusy::none;
-  Sm8750DpuScanoutSample before, after;
 };
 // Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
 constexpr uintptr_t kSm8750DpuFlipProducerComplete = 1;

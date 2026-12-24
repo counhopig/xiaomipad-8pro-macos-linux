@@ -84,6 +84,7 @@ static int read_frame(GopShotHeader **out_frame, GopShotLayout override_layout, 
         *alloc_failed = true;
         return ENOMEM;
     }
+    memset(frame, 0, size);   // fault pages now, not while the kernel holds the displayed frame for copy
     const int error = sysctlbyname(GOP_SHOT_SYSCTL, frame, &size, NULL, 0) != 0 ? errno :
         gop_shot_decode_reply(frame, size, override_layout, layout);
     if (error)
@@ -146,7 +147,7 @@ int main(int argc, char **argv)
     }
     const int flipped = (flags & GOP_SHOT_FLAG_FLIPPED) != 0;
     if (flipped)
-        fputs("gop-shot: scanout flipped during copy (frame may mix adjacent frames)\n", stderr);
+        fputs("gop-shot: the boot framebuffer was drawn into during copy (may mix two frames)\n", stderr);
     fprintf(to_stdout ? stderr : stdout, "source=%s size=%ux%u format=%c%c%c%c layout=%s flipped=%d\n",
             source == GOP_SHOT_FLIP ? "flip" : "boot", width, height, (uint8_t)(format >> 24),
             (uint8_t)(format >> 16), (uint8_t)(format >> 8), (uint8_t)format,

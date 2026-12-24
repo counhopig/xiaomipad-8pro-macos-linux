@@ -39,7 +39,6 @@
 #include "GopFence.h"
 #include "GopFrameInfo.h"
 #include "GopRefresh.h"
-#include "GopShotDiagnostics.h"
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"           // sm8750PrepareSurface: how the copy's kept maps prepare a surface
 #include "../../Sm8750Dpu/tests/prepare_model.h"       // XNU's read-only prepare rule, modelled
 
@@ -2223,20 +2222,26 @@ static void testColorLog()
 
 static void testShotBusyDiagnostics()
 {
-    using namespace gopshot;
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::initialLock) == BusyReason::initialLock);
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::finalLock) == BusyReason::finalLock);
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::changed) == BusyReason::scanoutChanged);
-    CHECK(dpuBusyReason(Sm8750DpuScanoutBusy::none) == BusyReason::dpuBusy);
-    CHECK(!std::strcmp(busyReasonName(BusyReason::oddEpoch), "odd-epoch"));
-    CHECK(!std::strcmp(busyReasonName(BusyReason::finalEpoch), "final-epoch"));
-
-    BusyCounts counts;
-    for (unsigned i = 0; i < unsigned(BusyReason::count); ++i) CHECK(counts.record(BusyReason(i)) == 1);
-    CHECK(counts.record(BusyReason::scanoutChanged) == 2);
-    CHECK(counts.record(BusyReason::initialLock) == 2);
-    CHECK(counts.record(BusyReason::scanoutChanged) == 3);
-    CHECK(counts.byReason[unsigned(BusyReason::finalEpoch)] == 1);
+    // A screenshot holds completed swaps in InFlight until readers drops back to 0.
+    InFlight<int, 4> q;
+    InFlight<int, 4>::Entry out{};
+    CHECK(!q.mustWait(0, 0));
+    q.push({nullptr, 1, 10, 0});
+    CHECK(q.mustWait(0, 10));
+    q.readers = 1;
+    CHECK(!q.popDone(10, &out) && !q.empty());
+    CHECK(q.mustWait(0, 20));
+    q.readers = 2;
+    q.readers -= 1;
+    CHECK(!q.popDone(20, &out));
+    q.readers = 0;
+    CHECK(q.popDone(20, &out) && q.empty());
+    CHECK(!q.mustWait(0, 20));
+    q.readers = 1;
+    CHECK(q.mustWait(0, 20));
+    q.readers = 0;
+    CHECK(!q.mustWait(10, 20));
+    CHECK(q.mustWait(21, 20));
 }
 
 static void testPresentationContent()
