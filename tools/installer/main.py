@@ -356,14 +356,32 @@ class Installer:
              f'Hooked boot_a image ({target.stat().st_size} B) differs from boot_a ({expected_bytes} B)')
         return target
 
-    def keeps_boot(self, boot):
-        """Keep a matching boot_a. Only installation can start from an unhooked image."""
-        hook = runpy.run_path(str(HOOK_TOOL))
-        data = Path(boot).read_bytes()
+    @staticmethod
+    def _inspect_boot_result(path):
         try:
-            hooked = hook['inspect_hooked_boot'](data)
-        except zlib.error as exc:
-            raise ValueError('Invalid compressed kernel in boot_a') from exc
+            return True, runpy.run_path(str(HOOK_TOOL))['inspect_hooked_boot'](Path(path).read_bytes()), None
+        except (ValueError, struct.error, zlib.error) as exc:
+            return False, None, exc
+
+    @classmethod
+    def inspect_boot(cls, path):
+        """(whole, hooked): whether boot_a at PATH parses cleanly rather than being left torn by a power cut."""
+        whole, hooked, _ = cls._inspect_boot_result(path)
+        return whole, hooked
+
+    def keeps_boot(self, boot):
+        """Keep a matching boot_a. Only installation can start from an unhooked or torn image."""
+        hook = runpy.run_path(str(HOOK_TOOL))
+        whole, hooked, err = self._inspect_boot_result(boot)
+        if not whole:
+            if self.args.action == 'update':
+                if isinstance(err, zlib.error):
+                    raise ValueError('Invalid compressed kernel in boot_a') from err
+                raise ValueError(
+                    'boot_a appears truncated or corrupt (possible power cut during boot_a write); '
+                    'supply --android-backup with the original intact boot_a.img or run restore-android'
+                ) from err
+            return False
         if hooked is None:
             need(self.args.action != 'update',
                  'boot_a does not carry the unified Stage 0 boot image; reinstall with a full bundle')
@@ -373,6 +391,7 @@ class Installer:
         need(hooked['have_android'] == android,
              f'boot_a {"holds the" if not android else "has no"} Android kernel, and layout {layout} would '
              f'{"drop" if not android else "add"} it; give the installed layout')
+        data = Path(boot).read_bytes()
         return hook['matches_stage0_and_uefi'](data, stage0_path=self.file('stage0'), uefi_path=self.file('uefi_esp'),
                                                board_path=self.board_toml, gop_path=self.gop_toml)[0]
 
@@ -1084,6 +1103,21 @@ class Installer:
                 self.channel.download('/dev/disk/by-partlabel/boot_a', boot_copy)
                 expected_boot = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[0]
                 need(digest(boot_copy) == expected_boot, 'boot_a transfer mismatch while checking Stage 0')
+                whole, _, err = self._inspect_boot_result(boot_copy)
+                if not whole:
+                    if isinstance(err, zlib.error):
+                        raise ValueError('Invalid compressed kernel in boot_a') from err
+                    if 'android' not in systems:
+                        print('Read-only update plan. boot_a: torn (re-hook required). ' + BOOT_V4_REQUIRED)
+                    elif self.args.android_backup:
+                        print('boot_a: torn (re-hook required from --android-backup)')
+                        print('Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are '
+                              'untouched.')
+                    else:
+                        print('boot_a: torn (re-hook required; supply --android-backup with the original intact boot_a.img)')
+                        print('Read-only update plan. Add --execute to apply updates; the Android partitions and the Data volume are '
+                              'untouched.')
+                    return
                 boot_ok = self.keeps_boot(boot_copy)
                 if not boot_ok and 'android' not in systems:
                     print('Read-only update plan. boot_a: re-hook required. ' + BOOT_V4_REQUIRED)
@@ -1100,7 +1134,27 @@ class Installer:
             self.channel.download('/dev/disk/by-partlabel/boot_a', boot_copy)
             expected_boot = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[0]
             need(digest(boot_copy) == expected_boot, 'boot_a transfer mismatch while checking Stage 0')
-            boot_ok = self.keeps_boot(boot_copy)
+            whole, _, err = self._inspect_boot_result(boot_copy)
+            if not whole and isinstance(err, zlib.error):
+                raise ValueError('Invalid compressed kernel in boot_a') from err
+            if not whole and 'android' not in systems:
+                raise ValueError(BOOT_V4_REQUIRED)
+            if not whole:
+                need(self.args.android_backup is not None,
+                     'boot_a appears truncated or corrupt (possible power cut during boot_a write); '
+                     'supply --android-backup with the original intact boot_a.img or run restore-android')
+                fallback = self.args.android_backup / 'boot_a.img'
+                need(fallback.is_file() and fallback.stat().st_size == boot_copy.stat().st_size,
+                     f'Supply a full original boot_a.img in --android-backup ({boot_copy.stat().st_size} B)')
+                fb_whole, fb_hooked = self.inspect_boot(fallback)
+                need(fb_whole and (fb_hooked is None or fb_hooked['have_android']),
+                     '--android-backup/boot_a.img is not a valid Android boot image')
+                print('WARNING live boot_a is torn; re-hooking from --android-backup/boot_a.img', flush=True)
+                boot_source = fallback
+                boot_ok = False
+            else:
+                boot_ok = self.keeps_boot(boot_copy)
+                boot_source = boot_copy
             if not boot_ok and 'android' not in systems:
                 raise ValueError(BOOT_V4_REQUIRED)
             boot_target = None
@@ -1108,9 +1162,10 @@ class Installer:
             if not boot_ok:
                 boot_backup = backup / 'boot_a.img'
                 backup.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(boot_copy, boot_backup)
-                orig_boot_sha = expected_boot
-                need(digest(boot_backup) == orig_boot_sha, 'boot_a backup copy mismatch')
+                shutil.copyfile(boot_source, boot_backup)
+                orig_boot_sha = digest(boot_backup)
+                if whole:
+                    need(orig_boot_sha == expected_boot, 'boot_a backup copy mismatch')
                 self.work.mkdir(parents=True, exist_ok=True)
                 boot_target = self.work / 'boot-target.img'
                 runpy.run_path(str(HOOK_TOOL))['hook_boot_image'](

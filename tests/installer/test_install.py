@@ -3765,6 +3765,97 @@ class Acceptance(unittest.TestCase):
             self.run_app(bad)
         self.assertFalse(self.writes(bad))
 
+    def test_torn_boot_a_power_cut_recovery(self):
+        # Simulate a power cut mid-boot_a write: new payload truncated before AVB footer.
+        torn_img = bytearray(self.android_boot_bytes)
+        avb = HOOK['parse_avb_footer'](bytes(torn_img))
+        torn_img[:avb['original_size'] - 4096] = self.hooked_android_boot[:avb['original_size'] - 4096]
+        torn_bytes = bytes(torn_img)
+        with self.assertRaises(ValueError):
+            HOOK['inspect_hooked_boot'](torn_bytes)
+
+        torn_path = self.root / 'torn_boot_a.img'
+        torn_path.write_bytes(torn_bytes)
+        self.assertEqual(main.Installer.inspect_boot(torn_path), (False, None))
+
+        # keeps_boot catches ValueError, struct.error, and zlib.error on non-update actions.
+        for exc in (ValueError('AVB payload digest mismatch'), struct.error('unpack'), zlib.error('bad zlib')):
+            inst = self.app(action='install', apply=False, layout='android-macos')
+            fake_hook = {'inspect_hooked_boot': lambda _data, e=exc: (_ for _ in ()).throw(e)}
+            with patch.object(main.runpy, 'run_path', return_value=fake_hook):
+                self.assertFalse(inst.keeps_boot(torn_path))
+
+        # update keeps_boot fails closed with actionable --android-backup guidance.
+        upd_check = self.app(action='update', apply=False, layout='android-macos')
+        with self.assertRaisesRegex(ValueError, '--android-backup'):
+            upd_check.keeps_boot(torn_path)
+
+        bundle, _ = self.make_bundle('android-macos', self.root / 'bundle-torn', android_gib=96)
+        table = installed_table('android-macos', android_gib=96)
+
+        def make_upd(work_name, *, apply, android_backup=None):
+            upd = self.app(action='update', apply=apply, layout='android-macos', bundle=bundle, table=table)
+            upd.work = upd.args.work = self.root / work_name
+            upd.channel.live['boot_a'] = torn_bytes
+            upd.channel.files['/dev/disk/by-partlabel/boot_a'] = torn_bytes
+            if android_backup is not None:
+                upd.args.android_backup = android_backup
+            return upd
+
+        # update preview reports torn boot_a cleanly instead of crashing.
+        bdir = self.root / 'android-orig-preview'
+        bdir.mkdir()
+        (bdir / 'boot_a.img').write_bytes(self.android_boot_bytes)
+        for with_backup in (False, True):
+            upd = make_upd(f'upd-torn-preview-{int(with_backup)}', apply=False,
+                           android_backup=bdir if with_backup else None)
+            self.log.seek(0)
+            self.log.truncate(0)
+            self.run_app(upd)
+            self.assertIn('boot_a: torn', self.log.getvalue())
+            self.assertFalse(self.writes(upd))
+
+        # update --execute without --android-backup fails closed.
+        with self.assertRaisesRegex(ValueError, '--android-backup'):
+            self.run_app(make_upd('upd-torn-no-bk', apply=True))
+
+        # update --execute rejects a torn --android-backup.
+        torn_bk = self.root / 'torn-bk'
+        torn_bk.mkdir()
+        (torn_bk / 'boot_a.img').write_bytes(torn_bytes)
+        with self.assertRaisesRegex(ValueError, 'not a valid Android boot image'):
+            self.run_app(make_upd('upd-torn-bad-bk', apply=True, android_backup=torn_bk))
+
+        # update --execute rejects a non-Android hooked --android-backup.
+        no_android_bk = self.root / 'no-android-bk'
+        no_android_bk.mkdir()
+        (no_android_bk / 'boot_a.img').write_bytes(self.hooked_macos_boot)
+        with self.assertRaisesRegex(ValueError, 'not a valid Android boot image'):
+            self.run_app(make_upd('upd-torn-no-android-bk', apply=True, android_backup=no_android_bk))
+
+        # update --execute with intact --android-backup recovers torn boot_a, runs trial, flashes and verifies.
+        upd_ok = make_upd('upd-torn-recover', apply=True, android_backup=bdir)
+        self.run_app(upd_ok)
+        self.assertEqual([c[-2] for c in upd_ok.fb.commands if 'flash' in c], ['boot_a'])
+        self.assertEqual(upd_ok.channel.live['boot_a'], (upd_ok.work / 'boot-target.img').read_bytes())
+
+        # resume after power cut mid-boot_a flash (torn live boot_a, flash-boot:boot_a pending) re-flashes and verifies.
+        res_app = self.app(action='install', apply=True, layout='android-macos', bundle=bundle)
+        res_app.args.android_gib = 96
+        res_app.work = res_app.args.work = self.root / 'install-cut-boot'
+        self.run_app(res_app)
+        state_path = res_app.work / 'install-state.json'
+        state = json.loads(state_path.read_text())
+        state['completed'] = [k for k in state['completed'] if k != 'flash-boot:boot_a']
+        state_path.write_text(json.dumps(state))
+        resume = self.app(action='resume', apply=True, layout='android-macos', bundle=bundle, table=res_app.channel.table)
+        resume.work = resume.args.work = res_app.work
+        resume.channel.live['boot_a'] = torn_bytes
+        resume.channel.files['/dev/disk/by-partlabel/boot_a'] = torn_bytes
+        self.run_app(resume)
+        self.assertEqual([c[-2] for c in resume.fb.commands if 'flash' in c], ['boot_a'])
+        self.assertEqual(resume.channel.live['boot_a'], (res_app.work / 'boot-target.img').read_bytes())
+
 
 class ZeroImage(unittest.TestCase):
     def test_zero_image_fills_entire_partition_with_zeros(self):
