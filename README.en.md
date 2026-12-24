@@ -5,7 +5,7 @@
 
 **Build native macOS for Xiaomi Pad 8 Pro (SM8750 / `piano`) with x86_64 Linux and Docker**
 
-![version](https://img.shields.io/badge/version-1.2.0-brightgreen)
+![version](https://img.shields.io/badge/version-1.3.0-brightgreen)
 ![board](https://img.shields.io/badge/board-Xiaomi%20Pad%208%20Pro%20%28piano%29-blue)
 ![status](https://img.shields.io/badge/macOS%2027.3-Native%20Metal%20V2-brightgreen)
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
@@ -56,20 +56,25 @@ Start by checking my git status, host environment, and connected USB devices, th
 
 This port stands directly on top of three foundational open-source projects:
 
-1. **[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos)** (based on `v0.11.0`, with ongoing upstream fixes synced through `v0.14.1`)
+1. **[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos)** (based on `v0.11.0`, with ongoing upstream fixes synced through `v0.15.0`)
    - Pure Linux + Docker XNU toolchain, fileset KernelCollection linker, ADT builder, system volume/signing/trustcache pipeline, installer framework, and shared SM8750 SoC driver architecture.
 2. **[`lenzhang/UniXNU-xiaomipad8pro`](https://github.com/lenzhang/UniXNU-xiaomipad8pro)** (referencing `v0.2.2`)
    - Xiaomi Pad 8 Pro (`piano`) hardware bring-up facts, DTS/ADT, kernel patches, and reference board drivers (NT36532E touch, Nanosic WN8030 keyboard cover, dual KTZ8866 backlight, quad FS19xx amplifiers, SC8541 / BQ27Z561 / SC96231, BOE/CSOT panel sequences, etc.).
 3. **[`mccding/Snapdragon8Elite-Hackintosh`](https://github.com/mccding/Snapdragon8Elite-Hackintosh)** (`NativeAdrenoMetalV2`, pinned at `17ff3d2`, `BSD-2-Clause-Patent`)
    - Adreno 830 Native Zero-Translation Metal V2 userspace stack (`AIR -> NIR -> IR3 -> PM4`), integrated with this repository's kernel NTNL tunnel, dual-backend switching, and `PianoStatus` as the default graphics backend on `main`.
 
-Additional references come from [`yzddmr6/linux-sm8750`](https://github.com/yzddmr6/linux-sm8750), UniXNU, Droid-VM, Mesa (Turnip), and SunUEFI. Full provenance is recorded in [NOTICE](NOTICE).
+Additional references come from [`yzddmr6/linux-sm8750`](https://github.com/yzddmr6/linux-sm8750), [`slwyts/Project-SunUEFI`](https://github.com/slwyts/Project-SunUEFI) (SC8541 downshift BUSOCP guard, WN8030 cover sleep, and VA mic HPF restore), UniXNU, Droid-VM, and Mesa (Turnip). Full provenance is recorded in [NOTICE](NOTICE).
 
 ### Key Contributions in This Repository
 
 Building on the two upstream foundations above, this repository contributes the following Xiaomi Pad 8 Pro (`piano`) integration and original enhancements:
 
 - **End-to-end pure Linux + Docker `piano` port & full codebase unification**: Integrates all 34 native modules, XNU patches, `/opt/piano` userland layout, `UniXNU.efi` boot configuration, and automatic Data-volume symlink migration (`project-links.sh`) with verified ESP hot-update and trustcache gating.
+- **v1.3.0 scheduling, interrupt-driven power, peripheral, and installer reliability (referencing `yzddmr6/onepluspad-2pro-macos` `v0.15.0` and `slwyts/Project-SunUEFI`)**:
+  - **CPU/GPU/DDR & display**: Restores symmetric CPU cpufreq rate limiting and preserves `UTIL_EST` across preemptions; adds demand-driven split-BCM DDR voting (8 ms CPU rise debounce, 64 ms drop hysteresis, `piano` 3200×2136 scanout bandwidth); aligns `wakeBoostKhz` to 734 MHz with slow video pacing damping; skips culprit sibling GPU jobs, bans non-render-server clients after 3 hangs in 60 s, allows 10 s busy compute (raising `recovery.busyMs` for valid `10001..60000` ms `sm8750-gpu-hang-ms` overrides and logging init failures); enables DPU SMMU `SCTLR.HUPCF` fault resilience, `gop-shot` frame hold, and Mesa `85fda3b` `ir3_legalize.c` loop-exit fix.
+  - **Interrupt-driven power & sleep**: Moves Wi-Fi rings onto the root-port MSI receiver (GIC SPI 141) and opens AWDL RX selection only after hearing a peer; sleeps `PianoButtons` on PMIC SPMI IRQs; wires `Sm8750Dwc3` `console_pstore_follow` and deadline waits while preserving `Sm8750UsbSpiMux`; uses deadline waits in `Sm8750Sensors`; fixes `piano` Hall PDC wakeup (GPIO 80 / PDC 122 / INTID 665) and `Sm8750TlmmIrq` v2 `wakeSlot`; fixes WN8030 keyboard cover sleep/wake and lid touchpad restore referencing `slwyts/Project-SunUEFI`.
+  - **Peripherals, media, KeyStore & power**: Drains USB isochronous completions and keeps 5 Apple USB kexts (with `AppleAudioClock::Utility::getUSBAudioAlignment()` stub); guards SC8541 downshift BUSOCP and restores VA macro 150 Hz HPF referencing `slwyts/Project-SunUEFI`; rotates four-corner speaker channels with screen orientation; publishes aligned video `IOSurfaceAllocSize` and clean level-6 logs; adds camera `waitForWake()` and CMIO default/busy policy; handles KeyStore 26C62 queries and selector 43 software EC/Kyber reference keys; grants non-root console-user access to `piano-torch`.
+  - **XNU & installer**: Preserves transient shared-cache page faults (`#548`) and adds `piano_panic_trace`; adds `/dev/sde` `boot_a` slot-A successful marking (`boot_slot.py` with `/run` staging, SHA-256 checks, and `/run/installer-hold`), stock GPT restore when backup already holds macOS, torn `boot_a` resume recovery, full reserved macOS account name rejection, `--disk-sectors` hint, and `xnu-tree` `refs/notes/xnu-tree` patch-name preservation.
 - **HyperOS 4 full-protocol fast-charging engine (`PianoPower`)**: Adapts to Xiaomi OS4 ADSP property mappings (`0x21018` PPS, `0x21019` Fixed PD, `0x21012` unmapped PDO tuples, etc.), bringing up 5 V Buck, DCP, 9 V Fixed PD, 9 V PPS Buck (with 3.5 s renewal), 9 V QC, opt-in SC8541 2:1 direct charge pump (`piano-power-cp=1`) + parallel Buck, and an OS4 MiPPS authentication engine (optional local untracked `mipps_keys_local.h`, disabled with `piano-power-mipps=0`, 500 ms `cmd 4/5` settle, retaining `pdVerified_` across `ActiveRDO` updates); adds `StartDetachGuard`, `SET_START` headroom convergence + 2 A soft-start, pump-first ramping with parallel-Buck retreat, high-current PPS confirmation window, `CHLS` 80% / manual-bypass `health_hold`, hot-unplug `isDetachSignature`, generation-stable `PBM_OWNER` refreshes (15 s grouped TTL), 2-strike capped `retryHold()`, autonomous sleep 5 V Buck handover (`McaSleepHandover`), and read-only `McaUcsiTrace` / `McaMippsTrace` / `McaSleepHandover` diagnostics.
 - **Hardware smart power-path bypass (OS4 `0x2003`)**: Uses the native ADSP charge-enable switch for 5 V / 9 V hardware power-path bypass with default auto-bypass at 100%, user-selectable 80%/85% charge caps (5% hysteresis), manual bypass (auto top-up from <20% to 25%), JEITA 15–45 °C thermal bypass, and a 4 s `bypassGrace` notification window; sleep hands over via `McaSleepHandover` to autonomous 5 V Buck (retaining bypass when required), while shutdown or detach always restores `0x2003 = 1`.
 - **Iris VPU 3.5 hardware video codec enabled by default**: Integrates and enables `Sm8750Video` (`sm8750-video=6 sm8750-video-vt=1` with `vpu35_4v.mbn`), verified on hardware for zero-copy 1080p H.264/HEVC VideoToolbox encode/decode and sleep/wake cycles, plus `HardwareDiag.app` detection for `AppleVideoToolboxParavirtualizationDriver`.

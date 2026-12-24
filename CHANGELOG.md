@@ -5,6 +5,33 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 1.3.0
+
+2026-12-25
+
+本版汇总 `cdd7c969..17a0bbdf` 共 60 个优化与修复提交（含同步上游 [`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos) `v0.15.0`、参考 [`slwyts/Project-SunUEFI`](https://github.com/slwyts/Project-SunUEFI) 以及全局 Linus 审计的 P1/P2 修复）。
+
+- **CPU / GPU / DDR 调度、显示与 Mesa 修复**（`99186fed`、`6f4739c5`、`45f2bd7f`、`f7591ae5`、`2d1eb715`、`ffa618c0`、`939a83c5`、`a5fe8844`、`737a31f7`、`d4d016b8`、`b400204e`、`82e62db5`、`e335fe4a`、`ab1cc363`、`5b7028e6`、`17a0bbdf`）：
+  - **对称 CPU 调频与 `UTIL_EST` 保留**（`99186fed`、`6f4739c5`）：恢复单一对称硬件限速，防止 <5 ms 突发后集群滞留高频达 100 ms；按 XNU `scheduling_latency_at_same_basepri` 仅在真正睡眠后衰减 `fiEst`，保留抢占期间的利用率估计（参考 `yzddmr6/onepluspad-2pro-macos` `d459bdf`、`6b11008`）。
+  - **按需 split-BCM DDR 投票**（`45f2bd7f`、`f7591ae5`、`a5fe8844`、`5b7028e6`）：将 SH0/MC0 拆分为平均（四通道总带宽）与峰值（单通道）投票，新增 `Sm8750BandwidthVotes` 聚合器（显示/欠载即时抬升、CPU 簇 8 ms 升频防抖、64 ms 降频回滞），按面板时序计算 `piano` `3200×2136` 扫描带宽（144 Hz `5109350 kB/s`、120/60 Hz `4257792 kB/s`、90 Hz `3193344 kB/s`）；避免在自旋锁内调用 `thread_call` 并支持 `WAKE_UNSAFE` 延迟执行（`sm8750_bandwidth_nowake` / `sm8750_bandwidth_flush`）。
+  - **GPU 提频、挂起隔离与 `busyMs` 审计修复**（`2d1eb715`、`ffa618c0`、`939a83c5`、`17a0bbdf`）：非触控 `wakeBoostKhz` 对齐至 `734 MHz` 并加入慢速视频节奏阻尼（连续 8 帧 ≥1.5 刷新周期且忙度 <50% 时目标 45% 忙度）；`NativeAdrenoSubmit::plan()` 自动将非 0 号故障客户端队列中同源后续任务取消为 `CP_NOP`，60 s 内挂起 3 次的非合成器客户端封禁提交（`#530`），活跃计算允许运行 10 s（`busyMs`）；修复 `sm8750-gpu-hang-ms` 设在 `10001..60000` ms 时未同步抬升 `recovery.busyMs` 导致 `A830Recovery::init()` 静默失败的问题，记录初始化错误并补充 `hang-recovery.cpp` 回归断言（`17a0bbdf`）。
+  - **显示抗瞬态 SMMU 故障、`gop-shot` 与 Mesa `ir3`**（`737a31f7`、`d4d016b8`、`b400204e`、`82e62db5`、`e335fe4a`、`ab1cc363`）：DPU SMMU 开启 `SCTLR.HUPCF` 避免单次故障导致后续取数全黑屏并将 `kSm8750DpuFlipVersion` 升至 `6u`；`gop-shot` 读帧期间保持显示帧持有；`piano-bench` 将指针更新与新帧分开统计（`PIANO_TRACE_VERSION=2u`）；在 `0001-mesa-85fda3b-darwin-a830-gen8.patch` 中合入 `ir3_legalize.c` 循环出口重汇聚修复。
+
+- **中断驱动功耗、休眠卫生、Wi-Fi MSI 与 `piano` 霍尔唤醒**（`00056eb2`、`b5bf6315`、`40ad2f4a`、`8c8e3eb7`、`3f2f7515`、`02cacdc0`、`afb0b95c`、`02482fbe`、`b8c05b86`、`8dbaa4b2`、`ea4c5da9`、`f677a0a3`、`08332791`、`9765f292`、`84b8eb7c`、`2059e6ed`）：
+  - **Wi-Fi MSI 与 AWDL 收敛**（`00056eb2`、`b5bf6315`、`40ad2f4a`、`8c8e3eb7`、`3f2f7515`）：端点 MSI、CE 与数据通路环改由根端口 iMSI-RX（GIC SPI 141）驱动（保留 10 ms 丢中断兜底），补齐 `SpiLine::enable()`、修复 `deferPrinter` 丢唤醒竞争并改用原子 MSI 计数；仅在收到对端 AWDL 帧后开启 AWDL RX 选择（`reo_rx`），关闭时丢弃排队帧；延迟日志线程改为按事件唤醒。
+  - **按键、USB、传感器与休眠唤醒**（`02cacdc0`、`afb0b95c`、`02482fbe`、`b8c05b86`、`8dbaa4b2`、`ea4c5da9`、`f677a0a3`、`08332791`）：`PianoButtons` 改为休眠等待 PMIC SPMI 中断；`Sm8750Dwc3` 接入 `console_pstore_follow` 与截止时间等待并保留 `Sm8750UsbSpiMux`（SPI 133）；`Sm8750Sensors` 亮屏下按流截止时间等待（消除 4 Hz 轮询）；将 `SM8750_PDC_HALL_GPIO` 从一加遗留 GPIO 97 修正为 `piano` 实测霍尔引脚 **GPIO 80（PDC 122 / GIC INTID 665）**；`Sm8750TlmmIrq` 升至 v2 引入 `wakeSlot` 共享唤醒槽，并在 `PianoTouch` 固件上传前发布共享表以防阻塞电源/手写笔驱动。
+  - **WN8030 键盘盖休眠修复**（`9765f292`、`84b8eb7c`、`2059e6ed`）：参考 `slwyts/Project-SunUEFI`（`b70cf46`、`2255795`）解析 `0x28` 休眠报告、已休眠时跳过 `0x25=0`、合盖关触控板并独立跟踪 `touchpadOffByLid_` 以在息屏开盖后亮屏时恢复；收紧覆盖层唤醒截止时间并在 GPIO 80 边沿等待 5 ms 消抖。
+
+- **USB 等时传输、电源安全、音频、视频、相机、KeyStore 与手电筒**（`801b5953`、`7d753e60`、`32f5d5b2`、`28601f1b`、`4124ab95`、`0a68579a`、`0cac3e2c`、`2eb59e0f`、`e9a24334`、`c49430f0`、`4a964d28`、`b16b7c05`、`ec99e656`、`b10e6054`）：
+  - **USB xHCI 等时完成与 5 个 Apple USB kext**（`801b5953`、`7d753e60`）：在 `Sm8750XhciHost` 覆写 `AppleUSBXHCI::primaryInterrupt`（slot 395）排空等时完成并更新 `abi-26C62-mac17j.json`；保留 `AppleUSBTopCaseDriver`、`AppleHIDKeyboard`、`AppleUSBHostiOSDevice`、`usb.cdc.acm`、`AppleUSBAudio`，并在 `ARMPlatformStandIn` 提供 `AppleAudioClock::Utility::getUSBAudioAlignment()` 桩。
+  - **SC8541 降档保护与音频**（`32f5d5b2`、`28601f1b`、`4124ab95`、`0a68579a`、`0cac3e2c`、`2eb59e0f`）：参考 `slwyts/Project-SunUEFI`（`9e6d342`、`f79bf2d`）在并联 Buck 降档前计入泵+Buck 合计电流并在同轮 PPS 降压请求期间推迟收紧 BUSOCP；按屏幕旋转角度映射 `piano` 四角扬声器声道（`SpeakerRoute.h` + `sm8750-rotated`）；参考 `slwyts/Project-SunUEFI`（`216a9635`）在启动稳定 300 ms 后恢复 VA 麦克风 150 Hz HPF 截止频率，并确定性初始化 `gHpfLock`/`gHpfCall` 且断连时安全取消等待。
+  - **视频、相机、KeyStore 与 `piano-torch`**（`e9a24334`、`c49430f0`、`4a964d28`、`b16b7c05`、`ec99e656`、`b10e6054`）：视频属性发布对齐的 `IOSurfaceAllocSize` 并收敛至 level-6 生命周期日志（保留失败诊断环）；相机 `startLive()` 休眠中 `waitForWake()`，前摄发布 `'bltn'` 默认输入策略并将 `kIOReturnBusy` 映射为设备占用错误；`KeyStoreStandIn` 支持 26C62 selector 142/150/`device.uuid` 及 selector 43 软件 NIST P-256/P-384 与 Kyber/ML-KEM 引用密钥；`Sm8750Torch` 允许 root 或活跃控制台用户免 `sudo` 访问。
+
+- **XNU、安装器、构建缓存与测试注册**（`7e40b492`、`ae35aec9`、`66f5321f`、`eadf9c85`、`f5a90a73`、`8eac77ee`、`c9065e6b`、`a424c90f`、`136bd863`、`8e5cc178`、`fd6fbace`、`3b0d8ef4`、`b9600b21`、`56861615`、`17a0bbdf`）：
+  - **XNU 内核**（`7e40b492`、`ae35aec9`、`66f5321f`）：合入瞬态共享缓存缺页重试（`#548`，源自 `GuangYiDing/UniXNU` `67d8112`）；新增 `sm8750_pdc_line_take()` 唤醒中断共享、`console_pstore_follow()` pstore 唤醒及 `piano_panic_trace()` 最多 8 帧调用栈记录。
+  - **安装器可靠性**（`eadf9c85`、`f5a90a73`、`8eac77ee`、`c9065e6b`、`a424c90f`、`136bd863`、`8e5cc178`）：新增 `boot_slot.py` 在 `/dev/sde` GPT 中安全标记 `boot_a` A 槽成功（`umask 077` `/run` 暂存、字节长度与 SHA-256 校验、损坏回滚失败时写入 `/run/installer-hold` 阻止 RAM 安装器重启）；备份已含 macOS 时由 `layout.stock()` 重建原厂 GPT；容忍并可经 `--android-backup` 恢复断电撕裂的 `boot_a`；打印磁盘扇区数与 `--disk-sectors` 提示；`seed_settings.py` 拒绝全部 30 个 macOS 保留账户名。
+  - **构建与测试**（`fd6fbace`、`3b0d8ef4`、`b9600b21`、`56861615`、`17a0bbdf`）：`tools/xnu-tree` 通过本地 `refs/notes/xnu-tree` 保留补丁名与逐字节内容；加固 `tools/build-support/audio.py` 相对路径与 `.hpp`/`.inc` 缓存哈希；在 `tests/host-tests.toml` 注册 `wifi irq_host`、`isochronous_completion.py`、`audio-speaker-route`、`gpu-bandwidth-votes`、`common-pmic-irq` 与 `installer-boot-slot`。
+
 ## 1.2.0
 
 2026-12-24

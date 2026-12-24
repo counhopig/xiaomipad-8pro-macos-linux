@@ -5,7 +5,7 @@
 
 **在 x86_64 Linux + Docker 上为小米平板 8 Pro（SM8750 / `piano`）构建原生 macOS**
 
-![version](https://img.shields.io/badge/version-1.2.0-brightgreen)
+![version](https://img.shields.io/badge/version-1.3.0-brightgreen)
 ![board](https://img.shields.io/badge/board-Xiaomi%20Pad%208%20Pro%20%28piano%29-blue)
 ![status](https://img.shields.io/badge/macOS%2027.3-Native%20Metal%20V2-brightgreen)
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
@@ -56,20 +56,25 @@
 
 本项目直接基于以下三个核心开源仓库整合移植，特此致谢：
 
-1. **[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos)**（基于 `v0.11.0`，并持续同步至 `v0.14.1` 通用修复）
+1. **[`yzddmr6/onepluspad-2pro-macos`](https://github.com/yzddmr6/onepluspad-2pro-macos)**（基于 `v0.11.0`，并持续同步至 `v0.15.0` 通用修复）
    - 提供完整的纯 Linux + Docker XNU 工具链、KernelCollection 链接器、ADT 生成、系统盘构建/签名/信任缓存管线、安装框架以及共享 SM8750 SoC 驱动架构。
 2. **[`lenzhang/UniXNU-xiaomipad8pro`](https://github.com/lenzhang/UniXNU-xiaomipad8pro)**（参考 `v0.2.2`）
    - 提供小米平板 8 Pro（`piano`）的硬件 bring-up 事实、DTS/ADT、内核补丁以及板级驱动参考实现（NT36532E 触控、Nanosic WN8030 键盘盖、双 KTZ8866 背光、4× FS19xx 功放、SC8541 / BQ27Z561 / SC96231、BOE/CSOT 面板初始化序列等）。
 3. **[`mccding/Snapdragon8Elite-Hackintosh`](https://github.com/mccding/Snapdragon8Elite-Hackintosh)**（`NativeAdrenoMetalV2`，锁定 `17ff3d2`，`BSD-2-Clause-Patent`）
    - 提供 Adreno 830 原生零转译 Metal V2 用户态栈（`AIR -> NIR -> IR3 -> PM4`），已与本仓内核 NTNL 隧道、双后端切换与 `PianoStatus` 深度整合为 `main` 默认图形后端。
 
-同时参考了 [`yzddmr6/linux-sm8750`](https://github.com/yzddmr6/linux-sm8750)、UniXNU、Droid-VM、Mesa（Turnip）与 SunUEFI 等社区项目，完整归属见 [NOTICE](NOTICE)。
+同时参考了 [`yzddmr6/linux-sm8750`](https://github.com/yzddmr6/linux-sm8750)、[`slwyts/Project-SunUEFI`](https://github.com/slwyts/Project-SunUEFI)（SC8541 降档 BUSOCP 保护、WN8030 键盘盖休眠与 VA 麦克风 HPF 恢复）、UniXNU、Droid-VM 与 Mesa（Turnip）等社区项目，完整归属见 [NOTICE](NOTICE)。
 
 ### 本仓库的主要贡献
 
 在上述两个上游项目的基础上，本仓库完成了面向小米平板 8 Pro（`piano`）的工程整合与多项原创增强：
 
 - **纯 Linux + Docker 单机型完整构建链与全仓 `piano` 独立化**：整合 34 个原生模块、XNU 补丁、`/opt/piano` 用户态目录、`UniXNU.efi` 引导配置与 Data 卷自动迁移脚本（`project-links.sh`），打通纯 Linux 环境编译、签名、信任缓存校验与 ESP 热更新流程。
+- **v1.3.0 调度、中断功耗、外设与安装器可靠性优化（同步 `yzddmr6/onepluspad-2pro-macos` `v0.15.0` 与 `slwyts/Project-SunUEFI`）**：
+  - **CPU/GPU/DDR 与显示**：恢复对称 CPU 调频限速并在抢占间保留 `UTIL_EST`；新增按需 split-BCM DDR 投票（8 ms CPU 升频防抖、64 ms 降频回滞，适配 `piano` 3200×2136 扫描输出）；`wakeBoostKhz` 对齐至 734 MHz 并阻尼慢速视频节奏；GPU 挂起自动跳过非 0 号范围同源任务、60 s 内 3 次挂起封禁并允许 10 s 活跃计算（`sm8750-gpu-hang-ms` 覆盖 10001..60000 ms 时同步抬升 `busyMs` 并记录初始化错误）；DPU SMMU 启用 `SCTLR.HUPCF` 抗瞬态故障、`gop-shot` 读帧保持及 Mesa `85fda3b` `ir3_legalize.c` 循环出口修复。
+  - **中断驱动功耗与休眠**：Wi-Fi 改走根端口 MSI（GIC SPI 141）且仅在收到对端帧后开启 AWDL RX 选择；`PianoButtons` 改为等待 PMIC SPMI 中断；`Sm8750Dwc3` 接入 `console_pstore_follow` 与截止时间等待并保留 `Sm8750UsbSpiMux`；`Sm8750Sensors` 改为截止时间等待；修正 `piano` 霍尔 PDC 唤醒（GPIO 80 / PDC 122 / INTID 665）与 `Sm8750TlmmIrq` v2 `wakeSlot`；参考 `slwyts/Project-SunUEFI` 修复 WN8030 键盘盖休眠误唤醒、合盖关触控板与唤醒恢复。
+  - **外设、媒体、KeyStore 与电源**：USB xHCI 排空等时完成并保留 5 个 Apple USB kext（补齐 `AppleAudioClock::Utility::getUSBAudioAlignment()` 桩）；参考 `slwyts/Project-SunUEFI` 加入 SC8541 并联 Buck 降档 BUSOCP 保护与 VA 麦克风 150 Hz HPF 恢复；立体声四扬声器按屏幕旋转方向映射声道；视频发布对齐的 `IOSurfaceAllocSize` 并收敛至 level-6 事件日志；相机支持休眠 `waitForWake()` 及 CMIO 默认/占用策略；KeyStore 补齐 26C62 查询与 selector 43 软件 EC/Kyber 引用密钥；`piano-torch` 支持控制台用户免 `sudo` 访问。
+  - **XNU 与安装器**：合入瞬态共享缓存缺页重试（`#548`）与 `piano_panic_trace`；`boot_slot.py` 支持在 `/dev/sde` 标记 `boot_a` A 槽成功（`/run` 暂存、SHA-256 校验与 `/run/installer-hold`），支持含 macOS 备份时重建原厂 GPT、断电撕裂 `boot_a` 恢复、完整保留账户名拦截、`--disk-sectors` 提示与 `xnu-tree` `refs/notes/xnu-tree` 补丁名保留。
 - **HyperOS 4 全协议快充引擎（`PianoPower`）**：适配小米 OS4 ADSP 专有属性（`0x21018` PPS、`0x21019` Fixed PD、`0x21012` 未映射 PDO 列表等），实机打通 5 V Buck、DCP、9 V Fixed PD、9 V PPS Buck（3.5 s 续期）、QC 9 V 与 opt-in SC8541 2:1 直充电荷泵（`piano-power-cp=1`）+ 并联 Buck，集成 OS4 MiPPS 认证引擎（可选本地未跟踪 `mipps_keys_local.h`，`piano-power-mipps=0` 可关闭，`cmd 4/5` 500 ms settle，认证后保留 `pdVerified_` 跨越 `ActiveRDO` 刷新）；引入 `StartDetachGuard`、`SET_START` 实测裕量收敛 + 2 A 软启动、泵优先爬坡与并行 Buck 退让、高电流线损 PPS 确认窗口、`CHLS` 80% / 手动旁路 `health_hold`、热拔线 `isDetachSignature`、`PBM_OWNER` 无刷代号刷新（15 s 分组 TTL）、2 次封顶 `retryHold()` 及休眠自主 5 V Buck 交接（`McaSleepHandover`），并新增 `McaUcsiTrace`、`McaMippsTrace`、`McaSleepHandover` 只读诊断属性。
 - **硬件级智能旁路供电（OS4 `0x2003`）**：原生调用 ADSP 充电开关实现 5 V / 9 V 硬件电源路径旁路，支持默认 100% 满电自动旁路、80%/85% 充电上限（5% 回滞）、手动旁路（<20% 自动补电至 25%）、JEITA 15–45 °C 温控旁路、4 秒 `bypassGrace` 状态过渡宽限；休眠经 `McaSleepHandover` 交接自主 5 V Buck（按需保留旁路），关机/拔线前强制恢复 `0x2003 = 1`。
 - **Iris VPU 3.5 视频硬编解码默认启用**：接入并默认启用 `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`）与 `vpu35_4v.mbn`，实机跑通 1080p H.264/HEVC 零拷贝 VideoToolbox 编解码与休眠唤醒，并扩展 `HardwareDiag.app` 检测 `AppleVideoToolboxParavirtualizationDriver`。

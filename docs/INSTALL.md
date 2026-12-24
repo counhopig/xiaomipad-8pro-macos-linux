@@ -45,7 +45,7 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
 
 预览会读取平板上当前的 APFS 容器，比对 System 卷 UUID 和程序标识（`root_code_sha256`），并确认是否需要替换系统卷或重写 `boot_a`。若系统卷一致，追加 `--execute` 仅更新 ESP 启动文件；若升级到新版本 macOS（例如 `26C5035r -> 26C62`，或主动指定 `--reinstall-system` 修复系统），安装器会在 RAM 维护环境内通过 `blkstream` 将新 System 和 Preboot 卷写入空闲块、清页缓存回读校验后再提交新 APFS checkpoint，并完整保留 Data、VM、原有账号、分区表和启动菜单配置（`BOOT.PREV.BIN` 因对应旧系统会被移除）。升级全程由 `UPDATE.TXN` 事务状态机跟踪，记录并校验 `original_esp` 摘要与 APFS 检查点 `xid`/描述符块/超级块 SHA-256（提交后回读通过才记为 `SYSTEM_COMMITTED`）；遇到中断或试启动失败时按事务回滚 ESP（并在涉及重写 `boot_a` 时完成闭环回读校验）后才清除 `UPDATE.TXN`。注意不要跨版本降级到更早的 macOS，因为新版 macOS 使用过的 Data 卷未必兼容旧系统。
 
-如果 Stage 0 或板级 UEFI 变化，更新还会备份并重新合成含 Android 内核的 v4 `boot_a`。没有 Android 的布局只能在无需重写 `boot_a` 时更新 ESP。试启动临时运行包中的 `uefi-esp.img`，检查 PMIC SDAM2 的六个计数字节是否全部清零。写入后会对整个 `boot_a` 回读校验。RAM 试启动和哈希相符都不能单独证明最终镜像能冷启动。请分别验证 macOS、Android 和 A 槽状态。
+如果 Stage 0 或板级 UEFI 变化，更新还会备份并重新合成含 Android 内核的 v4 `boot_a`。若检测到断电导致的撕裂 `boot_a`，预览会明确报告并仅在提供完整 `--android-backup` 时允许 `--execute` 恢复。没有 Android 的布局只能在无需重写 `boot_a` 时更新 ESP。试启动临时运行包中的 `uefi-esp.img`，检查 PMIC SDAM2 的六个计数字节是否全部清零。写入后会对整个 `boot_a` 回读校验，并经 `boot_slot.py` 在 `/dev/sde` GPT 中安全标记 A 槽成功（远端扇区经 `umask 077` 暂存在 `/run` 并校验长度与 SHA-256，若回滚无法确认则写入 `/run/installer-hold` 阻止 RAM 安装器重启）。RAM 试启动和哈希相符都不能单独证明最终镜像能冷启动。请分别验证 macOS、Android 和 A 槽状态。
 
 ### 只重装 macOS
 
@@ -92,7 +92,7 @@ python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android
 
 ### 恢复 Android
 
-下面预览恢复操作。恢复会清空 `userdata` 和 `metadata`、恢复 GPT 并写回原厂启动三件套。只有确认序列号、磁盘 GUID、原厂 GPT、启动三件套及当前系统版本均匹配后，才可追加 `--erase-android`。校验长度和摘要无法确认备份与当前 OTA 版本兼容。恢复不会还原 `super`、`vbmeta`、`vbmeta_system` 或 `dtbo`。
+下面预览恢复操作。恢复会清空 `userdata` 和 `metadata`、恢复 GPT 并写回原厂启动三件套（若备份的 GPT 已含 macOS 分区，则由 `layout.stock()` 重建原厂分区表以归还完整 `userdata` 容量并保留十六进制分区属性标志）。只有确认序列号、磁盘 GUID、原厂 GPT、启动三件套及当前系统版本均匹配后，才可追加 `--erase-android`。校验长度和摘要无法确认备份与当前 OTA 版本兼容。恢复不会还原 `super`、`vbmeta`、`vbmeta_system` 或 `dtbo`。
 
 ```sh
 python3 tools/install restore-android --serial "$SERIAL" \
