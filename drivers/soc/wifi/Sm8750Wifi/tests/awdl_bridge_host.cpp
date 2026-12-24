@@ -977,6 +977,72 @@ static void testUnicastNoAckRetryAndAmsduRx()
 
 }  // namespace
 
+// The ladder's thread sleeps until something happens unless needsFastWake(): frames that no vdev will ever send must not count.
+static void testQueuedFramesWithoutAVdev()
+{
+  const uint32_t memBytes = 256 * 1024;
+  uint8_t *mem = static_cast<uint8_t *>(std::aligned_alloc(4096, memBytes));
+  std::memset(mem, 0, memBytes);
+  Arena arena;
+  arenaInit(arena, mem, 0x96000000ull, memBytes);
+
+  auto *bridge = new WifiAwdlBridge();
+  HttRx htt;
+  MockRadio radio;
+  AwdlBridgeIo io{&radio, MockRadio::sendWmi, MockRadio::onChan,
+                  MockRadio::onPeer, nullptr, nullptr, MockRadio::setRxFilter};
+  uint64_t t = 1000;
+  auto stepAt = [&](uint64_t dt = 1) {
+    t += dt;
+    bridge->step(io, t, t * 1000, &htt);
+  };
+  const uint8_t selfMac[6] = {0x02, 0x71, 0x72, 0x73, 0x74, 0x75};
+  const uint8_t mdns[6] = {0x33, 0x33, 0x00, 0x00, 0x00, 0xfb};
+  const uint8_t payload[64] = {0x60};
+  uint8_t action[64] = {0xd0};
+  auto queueOneOfEach = [&] {
+    assert(bridge->enqueueData(mdns, 0x86ddu, payload, sizeof payload));
+    assert(bridge->enqueueAction(action, sizeof action, 5745));
+    assert(bridge->enqueuePeerCmd(true, selfMac, 0));
+  };
+
+  // awdl0 is up and AWDL was never asked for: the radio pass has no DMA for it.
+  bridge->setRadioReady(true, 2, 0);
+  queueOneOfEach();
+  stepAt();
+  assert(!bridge->needsFastWake());
+  assert(bridge->stats.tx_data_drop == 1u && bridge->stats.tx_action_err == 1u && radio.wmiCmds.empty());
+
+  // The bring-up is on its way: a frame waits for it.
+  assert(bridge->initDma(arena));
+  sm8750_wifi_awdl_config cfg{};
+  cfg.enabled = 1;
+  cfg.master_channel = 149;
+  cfg.bw_mhz = 80;
+  macCopy(cfg.self_mac, selfMac);
+  macCopy(cfg.bssid, kAwdlDefaultBssid);
+  bridge->setDesiredConfig(cfg);
+  queueOneOfEach();
+  assert(bridge->needsFastWake());
+  stepAt();
+  assert(bridge->state != AwdlState::Off && bridge->dataCount == 1u && bridge->actionCount == 1u);
+
+  // The firmware answers nothing: the delete is never confirmed and no other bring-up follows in this pass.
+  for (int i = 0; i < 40 && bridge->state != AwdlState::Off; ++i) stepAt(kAwdlStepTimeoutMs);
+  assert(bridge->state == AwdlState::Off && bridge->vdevDeleteStuck);
+  stepAt();
+  assert(!bridge->needsFastWake() && bridge->stats.tx_data_drop == 2u);
+
+  // Nor does a frame of this radio pass go out in the next one.
+  queueOneOfEach();
+  bridge->setRadioReady(false, 0, 0);
+  bridge->setRadioReady(true, 2, 0);
+  assert(bridge->dataCount == 0u && bridge->actionCount == 0u && bridge->peerCmdCount == 0u);
+
+  delete bridge;
+  std::free(mem);
+}
+
 int main()
 {
   testFullLifecycleAndData();
@@ -985,6 +1051,7 @@ int main()
   testAuditSafetyGuards();
   testMifTemplateSchedule();
   testUnicastNoAckRetryAndAmsduRx();
+  testQueuedFramesWithoutAVdev();
   std::puts("awdl_bridge_host: bringup, TSF/2048B MIF stamping, peer WMI data TX/retry, A-MSDU RX, RX filter retry, timeouts, audit guards, and teardown PASS");
   return 0;
 }
