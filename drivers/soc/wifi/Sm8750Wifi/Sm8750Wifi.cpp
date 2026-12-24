@@ -478,8 +478,12 @@ void deferPrinter(void *arg, wait_result_t)
   uint32_t phase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
   uint64_t pendingSince = 0, lastWatch = 0;
   unsigned watches = 0;
-  while (__atomic_load_n(&gPrinterRun, __ATOMIC_ACQUIRE)) {
+  for (;;) {
     const uint32_t seen = gPrinterWork.now();
+    // Pair with deferFlush's seq_cst fence before kick() so stopping between the
+    // generation sample and the predicate check cannot lose the wakeup.
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!__atomic_load_n(&gPrinterRun, __ATOMIC_ACQUIRE)) break;
     const uint64_t now = nowMs();
     const uint32_t nowPhase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
     bool pending = __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE) < __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE);
@@ -545,6 +549,7 @@ void deferFlush()
   if (!buffer) return;
   gDeferBuf = nullptr;   // from here note() prints again
   __atomic_store_n(&gPrinterRun, 0u, __ATOMIC_RELEASE);
+  __atomic_thread_fence(__ATOMIC_SEQ_CST);
   gPrinterWork.kick();
   // The helper may be inside IOLog (the console stalls it, not us); what it has not claimed yet is printed here.
   const uint64_t until = nowMs() + 3000;
@@ -1808,9 +1813,9 @@ void irqReport(const char *when)
   const DbiIo dbi;
   const bool open = gMsiReceiver.open;
   note("interrupts %s: %llu taken (MHI %llu, copy engine %llu, data path %llu); SPI %u %s, %llu delivered, %llu stray; receiver "
-       "status %08x mask %08x enable %08x; the MSIs' page %s", when, (unsigned long long)gMsiReceiver.taken,
-       (unsigned long long)gMsiReceiver.takenMhi, (unsigned long long)gMsiReceiver.takenCe,
-       (unsigned long long)gMsiReceiver.takenDp, kMsiSpi, gMsiLine.live() ? "on" : gMsiLine.tripped ? "off (a storm)" : "not attached",
+       "status %08x mask %08x enable %08x; the MSIs' page %s", when, (unsigned long long)gMsiReceiver.takenCount(),
+       (unsigned long long)gMsiReceiver.takenMhiCount(), (unsigned long long)gMsiReceiver.takenCeCount(),
+       (unsigned long long)gMsiReceiver.takenDpCount(), kMsiSpi, gMsiLine.live() ? "on" : gMsiLine.tripped ? "off (a storm)" : "not attached",
        (unsigned long long)gMsiLine.count(), (unsigned long long)gMsiLine.strays, open ? dbi.read(kDbiMsiStatus) : 0,
        open ? dbi.read(kDbiMsiMask) : 0, open ? dbi.read(kDbiMsiEnable) : 0,
        !gMsiPage ? "missing" : *gMsiPage == kMsiPageFill ? "untouched" : "written: the receiver let an MSI by");
@@ -1871,7 +1876,7 @@ struct WorkPort {
   void arm() const { withMsiReceiver([](MsiReceiver &r) { r.arm(DbiIo()); }); }
   bool wait(uint32_t ms) const { return gWork.wait(seen, ms); }
   bool live() const { return gMsiLine.live(); }
-  uint64_t interrupts() const { return gMsiReceiver.taken; }
+  uint64_t interrupts() const { return gMsiReceiver.takenCount(); }
 };
 
 // `entries()`: whether a ring has something for the next turn.
@@ -4416,8 +4421,8 @@ int sysctlDatapath(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   snprintf(line, sizeof line, "depth=%u high_water=%u budget=%u no_buffer=%u ring_full=%u enobufs=%u "
            "stalls=%u resumes=%u family_drops=%u wakes=%llu irq=%llu irq_ce=%llu irq_dp=%llu irq_lost=%u", depth, high, budget,
            buffers, ring, __atomic_load_n(&gNetSendFull, __ATOMIC_RELAXED), stalls, resumes, familyDrops,
-           (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.taken,
-           (unsigned long long)gMsiReceiver.takenCe, (unsigned long long)gMsiReceiver.takenDp, gSleepWatch.lost);
+           (unsigned long long)gWakeStats.totalWakeups, (unsigned long long)gMsiReceiver.takenCount(),
+           (unsigned long long)gMsiReceiver.takenCeCount(), (unsigned long long)gMsiReceiver.takenDpCount(), gSleepWatch.lost);
   return SYSCTL_OUT(req, line, strlen(line) + 1);
 }
 

@@ -49,12 +49,16 @@ struct MsiReceiver {
     io.write(kDbiMsiMask, ~0u);
     io.write(kDbiMsiStatus, vectors);
     (void)io.read(kDbiMsiMask);   // a level line: down before the end of the interrupt
-    ++taken;
-    if (vectors & ((1u << kMsiVectorCe) - 1)) ++takenMhi;
-    if (vectors & 1u << kMsiVectorCe) ++takenCe;
-    if (vectors & 1u << kMsiVectorDp) ++takenDp;
+    __atomic_fetch_add(&taken, 1u, __ATOMIC_RELAXED);
+    if (vectors & ((1u << kMsiVectorCe) - 1)) __atomic_fetch_add(&takenMhi, 1u, __ATOMIC_RELAXED);
+    if (vectors & 1u << kMsiVectorCe) __atomic_fetch_add(&takenCe, 1u, __ATOMIC_RELAXED);
+    if (vectors & 1u << kMsiVectorDp) __atomic_fetch_add(&takenDp, 1u, __ATOMIC_RELAXED);
     return vectors;
   }
+  uint64_t takenCount() const { return __atomic_load_n(&taken, __ATOMIC_RELAXED); }
+  uint64_t takenMhiCount() const { return __atomic_load_n(&takenMhi, __ATOMIC_RELAXED); }
+  uint64_t takenCeCount() const { return __atomic_load_n(&takenCe, __ATOMIC_RELAXED); }
+  uint64_t takenDpCount() const { return __atomic_load_n(&takenDp, __ATOMIC_RELAXED); }
   // The rings are empty and the thread is about to sleep.
   template <class Io>
   void arm(const Io &io)
