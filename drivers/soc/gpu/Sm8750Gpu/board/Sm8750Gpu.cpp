@@ -1072,11 +1072,11 @@ int sysctlGpuRefusals(struct sysctl_oid *,void *,int,struct sysctl_req *req)
   return any?SYSCTL_OUT(req,"",1):SYSCTL_OUT(req,"none\n",6);
 }
 // ---- the boost floor (sm8750-gpu-boost, machdep.sm8750_gpu_boost) ----------------------------------------------------------------
-volatile uint32_t gBoostEnabled;   // sm8750-gpu-boost=1 at start; machdep.sm8750_gpu_boost 0/1 at run time
-uint32_t gBoostArg;                // sm8750-gpu-boost=1 on the command line (never changes)
+volatile uint32_t gBoostEnabled;   // sm8750-gpu-boost=1 by default (=0 disables); machdep.sm8750_gpu_boost 0/1 at run time
+uint32_t gBoostArg;                // sm8750-gpu-boost on the command line (default 1, =0 disables; never changes)
 IOReturn gpuBoost(uintptr_t arg, uintptr_t hold, uintptr_t cap)
 {
-  // Unsupported only without the boot argument (senders stop asking for the boot); switched off at run time: Offline, so the senders
+  // Unsupported only when disabled by sm8750-gpu-boost=0 (senders stop asking for the boot); switched off at run time: Offline, so the senders
   // keep asking and the next switch-on works at once (gpu-boost342a: the A/B's first "off" ended the senders for the rest of the boot).
   if (!gBoostArg) return kIOReturnUnsupported;
   if (!__atomic_load_n(&gBoostEnabled, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
@@ -1096,7 +1096,7 @@ int sysctlGpuBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
   const int err = sysctl_handle_int(oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 0 && value != 1) return EINVAL;
-  if (value && !gBoostArg) return EPERM;   // the boot argument decides whether senders exist at all
+  if (value && !gBoostArg) return EPERM;   // sm8750-gpu-boost=0 decides whether senders exist at all
   __atomic_store_n(&gBoostEnabled, uint32_t(value), __ATOMIC_RELEASE);
   gpuLine("boost %s (machdep.sm8750_gpu_boost; %u requests so far)", value ? "on" : "off", adreno830_dcvs_boost_requests());
   return 0;
@@ -1996,10 +1996,10 @@ bool Sm8750Gpu::start(IOService *provider)
   registerGpuPt();   // GPU-PAGED P1
   configureGpuTier();
   registerGpuTier();
-  gBoostArg = bootArg("sm8750-gpu-boost", 0) == 1 ? 1u : 0u;
+  gBoostArg = bootArg("sm8750-gpu-boost", 1) == 1 ? 1u : 0u;
   __atomic_store_n(&gBoostEnabled, gBoostArg, __ATOMIC_RELEASE);
   // sm8750_a830_note: start() runs before the line ring exists (gpu-boost342a lost these two through gpuLine).
-  if (gBoostArg) sm8750_a830_note("boost: sm8750-gpu-boost=1: the input kexts and callPlatformFunction(\"sm8750-gpu-boost\") raise a floor "
+  if (gBoostArg) sm8750_a830_note("boost: sm8750-gpu-boost=1 (default, =0 disables): the input kexts and callPlatformFunction(\"sm8750-gpu-boost\") raise a floor "
                                  "under every ceiling (machdep.sm8750_gpu_boost)");
   registerGpuRecovery();
   if (bootArg("sm8750-gpu-fault-test", 0) == 1) {
@@ -2160,8 +2160,8 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
   if (functionName && functionName->isEqualTo("sm8750-ddr-floor"))
     return ddrFloorSet(uintptr_t(param1));
   // A boost floor (Sm8750GpuBoost.h; boost342 / GPU-DAILY.md): param1 0 = the input boost, 1..16 a GMU level, else MHz; param2 the
-  // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Only with
-  // sm8750-gpu-boost=1 (machdep.sm8750_gpu_boost switches it at run time); otherwise unsupported, so senders stop asking.
+  // hold in ms (0 = the touch hold). From the input kexts and the CPU agent's boost policy; every ceiling still wins. Enabled by
+  // default (sm8750-gpu-boost=1; =0 disables it, machdep.sm8750_gpu_boost switches it at run time); when =0, unsupported so senders stop asking.
   if (functionName && functionName->isEqualTo("sm8750-gpu-boost"))
     return gpuBoost(uintptr_t(param1), uintptr_t(param2), uintptr_t(param4));
   // The LLCC island (Sm8750PowerContract.h sm8750power::llccIslandReady): param1 = bool *, the two words read again. Any thread.
