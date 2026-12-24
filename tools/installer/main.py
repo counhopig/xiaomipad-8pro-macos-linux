@@ -95,6 +95,10 @@ BOOT_V4_REQUIRED = ('A persistent boot_a rewrite on piano requires the Android v
 # An update that replaced the system and then could not write boot_a keeps the ESP files that go with the new system.
 REPLACED_ROLLBACK = ('the system was replaced, so the ESP keeps this bundle\'s BOOT.BIN, which goes with it. To go '
                      'back, run update with the previous installation bundle: it puts that system back and keeps the Data volume')
+# An ESP_COMMITTED resume without in-memory backups did not restore ESP files written by an earlier interrupted run.
+UNBACKED_ESP_ROLLBACK = ('ESP files were written in an earlier interrupted run and were NOT restored by this run '
+                         '(no in-memory backup was taken); restore from the earlier update-backup/ directory or '
+                         'retry update --execute with a fixed bundle')
 
 
 def digest(path):
@@ -1175,17 +1179,22 @@ class Installer:
                 # The previous BOOT.BIN is for the system replaced: with a new system, the ESP keeps this bundle's files.
                 # Rollback restored a consistent state (or kept the new ESP with the new system); clear UPDATE.TXN
                 # so retrying with a different fixed bundle is not blocked.
-                rollback_update_esp(
+                rollback = rollback_update_esp(
                     esp=esp, install_files=self.install_files, backed_up=backed_up,
                     drop_prev=drop_prev, clear_txn=will_mutate or has_txn,
                     channel=self.channel, clear_sdam=True,
                 )
                 self.channel.reboot_bootloader()
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+                if rollback.skipped_for_new_system:
+                    detail = '; ' + REPLACED_ROLLBACK
+                elif rollback.restored_esp:
+                    detail = ' and backed-up ESP files were restored'
+                else:
+                    detail = '; ' + UNBACKED_ESP_ROLLBACK
                 need(False,
                      'UEFI trial did not clear the PMIC SDAM2 guard counters and acknowledge the trial; '
-                     'boot_a was unchanged' +
-                     ('; ' + REPLACED_ROLLBACK if drop_prev else ' and backed-up ESP files were restored'))
+                     'boot_a was unchanged' + detail)
             self.channel.reboot_bootloader()
             need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
             need(digest(boot_target) == want_boot_sha, 'boot-target.img changed during the UEFI trial')
@@ -1197,7 +1206,7 @@ class Installer:
             got = self.channel.run('sha256sum /dev/disk/by-partlabel/boot_a').split()[:1]
             if got != [want_boot_sha]:
                 print('WARNING updated boot_a readback differed; restoring original boot_a.', flush=True)
-                rollback_update_esp(
+                rollback = rollback_update_esp(
                     esp=esp, install_files=self.install_files, backed_up=backed_up,
                     drop_prev=drop_prev, clear_txn=will_mutate or has_txn,
                 )
@@ -1205,8 +1214,13 @@ class Installer:
                 need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
                 self.fb.flash('boot_a', backup / 'boot_a.img')
                 self.fb.run('reboot')
-                need(False, 'Updated boot_a readback mismatch; restored original boot_a' +
-                     ('; ' + REPLACED_ROLLBACK if drop_prev else ' and ESP files'))
+                if rollback.skipped_for_new_system:
+                    detail = '; ' + REPLACED_ROLLBACK
+                elif rollback.restored_esp:
+                    detail = ' and ESP files'
+                else:
+                    detail = '; ' + UNBACKED_ESP_ROLLBACK
+                need(False, 'Updated boot_a readback mismatch; restored original boot_a' + detail)
 
         if will_mutate or has_txn:
             self._remove_esp_files([UPDATE_TXN], esp_device)

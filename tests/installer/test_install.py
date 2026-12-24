@@ -2629,6 +2629,43 @@ class Acceptance(unittest.TestCase):
         finally:
             FakeSystem.changed = False
 
+    def test_update_esp_committed_resume_trial_fail_reports_unbacked_esp(self):
+        # Earlier interrupted run already wrote the bundle's ESP files and ESP_COMMITTED (replace=False).
+        # Resuming hits a failing UEFI trial with empty backed_up: output must NOT claim ESP files
+        # were restored and must advise restoring from update-backup/ or retrying with a fixed bundle.
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle, manifest = self.make_bundle('android-macos', self.root / 'bundle-esp-committed-unbacked')
+        (bundle / 'uefi_esp').write_bytes(other_uefi)
+        manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle / 'install.json').write_text(json.dumps(manifest))
+
+        FakeSystem.changed = False
+        app = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        app.args.work = app.work = self.root / 'esp-committed-unbacked-trial-fail'
+        app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'] = (bundle / 'payload').read_bytes()
+        app.channel.files['/run/esp/EFI/DARWIN/VERSION'] = (bundle / 'version').read_bytes()
+        app.channel.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = (bundle / 'uni_xnu_efi').read_bytes()
+        app.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'] = json.dumps(
+            main.make_update_txn('ESP_COMMITTED', manifest, replace_system=False)
+        ).encode('utf-8')
+        app.channel.trial_boot_mode = 'xnu_hang'
+        live_before = app.channel.live['boot_a']
+
+        with self.assertRaises(ValueError) as ctx:
+            self.run_app(app)
+        msg = str(ctx.exception)
+        self.assertNotIn('backed-up ESP files were restored', msg)
+        self.assertNotIn('and ESP files', msg)
+        self.assertIn('earlier interrupted run', msg)
+        self.assertIn('NOT restored by this run', msg)
+        self.assertIn('update-backup/', msg)
+        self.assertIn('update --execute', msg)
+        self.assertEqual(app.channel.live['boot_a'], live_before)
+        self.assertTrue('/run/esp/EFI/DARWIN/UPDATE.TXN' not in app.channel.files)
+
     def test_update_same_system_rotation_keeps_new_compatible_prev_bundle(self):
         # When an old stale BOOT.PREV.ID exists on a same-system update whose payload
         # rotates BOOT.BIN -> BOOT.PREV.BIN with a fresh compatible BOOT.PREV.ID,

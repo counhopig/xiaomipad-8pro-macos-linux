@@ -9,6 +9,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 
 import transaction as txn_mod  # noqa: E402
+import recovery as rec_mod  # noqa: E402
 
 
 def _manifest(
@@ -203,6 +204,77 @@ class TransactionIdentityTests(unittest.TestCase):
                     self.assertTrue(repaired.replace_system)
                     self.assertTrue(repaired.drop_prev)
                     self.assertTrue(repaired.skip_prepare_write)
+
+
+class RecoveryRollbackTests(unittest.TestCase):
+    class _FakeEsp:
+        def __init__(self):
+            self.device = '/dev/fake-esp'
+            self.removed = []
+
+        def remove(self, paths):
+            self.removed.extend(paths)
+
+    class _FakeChannel:
+        def __init__(self):
+            self.commands = []
+
+        def run(self, cmd):
+            self.commands.append(cmd)
+
+    def test_rollback_update_esp_distinguishes_all_three_states(self):
+        # 1. drop_prev=True keeps ESP files for the replaced system.
+        esp = self._FakeEsp()
+        ch = self._FakeChannel()
+        installed = []
+        res = rec_mod.rollback_update_esp(
+            esp=esp,
+            install_files=lambda files, dev: installed.append((files, dev)),
+            backed_up=[(Path('/tmp/BOOT.BIN'), 'EFI/DARWIN/BOOT.BIN')],
+            drop_prev=True,
+            clear_txn=True,
+            channel=ch,
+            clear_sdam=True,
+        )
+        self.assertEqual(installed, [])
+        self.assertEqual(esp.removed, [txn_mod.UPDATE_TXN])
+        self.assertEqual(ch.commands, ['installer-device clear-sdam-guard'])
+        self.assertFalse(res.restored_esp)
+        self.assertEqual(res.restored_paths, ())
+        self.assertTrue(res.skipped_for_new_system)
+
+        # 2. drop_prev=False with backed_up restores those files.
+        esp = self._FakeEsp()
+        installed = []
+        backed = [(Path('/tmp/BOOT.BIN'), 'EFI/DARWIN/BOOT.BIN'), (Path('/tmp/VERSION'), 'EFI/DARWIN/VERSION')]
+        res = rec_mod.rollback_update_esp(
+            esp=esp,
+            install_files=lambda files, dev: installed.append((files, dev)),
+            backed_up=backed,
+            drop_prev=False,
+            clear_txn=True,
+        )
+        self.assertEqual(installed, [(backed, '/dev/fake-esp')])
+        self.assertEqual(esp.removed, [txn_mod.UPDATE_TXN])
+        self.assertTrue(res.restored_esp)
+        self.assertEqual(res.restored_paths, ('EFI/DARWIN/BOOT.BIN', 'EFI/DARWIN/VERSION'))
+        self.assertFalse(res.skipped_for_new_system)
+
+        # 3. drop_prev=False with empty backed_up does NOT claim ESP restoration.
+        esp = self._FakeEsp()
+        installed = []
+        res = rec_mod.rollback_update_esp(
+            esp=esp,
+            install_files=lambda files, dev: installed.append((files, dev)),
+            backed_up=[],
+            drop_prev=False,
+            clear_txn=True,
+        )
+        self.assertEqual(installed, [])
+        self.assertEqual(esp.removed, [txn_mod.UPDATE_TXN])
+        self.assertFalse(res.restored_esp)
+        self.assertEqual(res.restored_paths, ())
+        self.assertFalse(res.skipped_for_new_system)
 
 
 if __name__ == '__main__':
