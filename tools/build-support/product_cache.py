@@ -201,7 +201,7 @@ def _verify_entry(entry, expected_roots=()):
     if not isinstance(manifest, dict):
         return None
     fmt = manifest.get('format')
-    if isinstance(fmt, bool) or fmt != CACHE_FORMAT:
+    if type(fmt) is not int or fmt != CACHE_FORMAT:
         return None
     manifest_files = manifest.get('files')
     if not isinstance(manifest_files, dict):
@@ -220,7 +220,8 @@ def _verify_entry(entry, expected_roots=()):
             elif kind == 'file':
                 size = info.get('size')
                 expected_sha = info.get('sha256')
-                if (isinstance(size, bool) or not isinstance(size, int) or size < 0
+                if (type(size) is not int or size < 0
+                        or ('mode' in info and (type(info['mode']) is not int or not (0 <= info['mode'] <= 0o777)))
                         or path.is_symlink() or not path.is_file()
                         or path.stat().st_size != size
                         or not isinstance(expected_sha, str) or not _is_hex_key(expected_sha)

@@ -246,6 +246,30 @@ class ProductCacheTest(unittest.TestCase):
         )
         self.assertIsNone(product_cache._verify_entry(extra_entry, ('d',)))
 
+    def test_restore_tree_evicts_corrupt_manifest_scalar_types_and_modes(self):
+        cache = self.root / 'cache'
+        good_sha = hashlib.sha256(b'ok').hexdigest()
+        cases = [
+            ('floatfmt', {'format': 2.0, 'files': {'f': {'type': 'file', 'size': 2, 'sha256': good_sha}}}),
+            ('floatsize', {'format': 2, 'files': {'f': {'type': 'file', 'size': 2.0, 'sha256': good_sha}}}),
+            ('strmode', {'format': 2, 'files': {'f': {'type': 'file', 'size': 2, 'mode': '755', 'sha256': good_sha}}}),
+            ('boolmode', {'format': 2, 'files': {'f': {'type': 'file', 'size': 2, 'mode': True, 'sha256': good_sha}}}),
+            ('floatmode', {'format': 2, 'files': {'f': {'type': 'file', 'size': 2, 'mode': 420.0, 'sha256': good_sha}}}),
+            ('negmode', {'format': 2, 'files': {'f': {'type': 'file', 'size': 2, 'mode': -1, 'sha256': good_sha}}}),
+            ('bigmode', {'format': 2, 'files': {'f': {'type': 'file', 'size': 2, 'mode': 0o1000, 'sha256': good_sha}}}),
+        ]
+        for idx, (name, manifest_obj) in enumerate(cases):
+            with self.subTest(case=name):
+                key = f'{idx:x}' * 64
+                entry = cache / 'bad' / key
+                entry.mkdir(parents=True)
+                (entry / 'f').write_bytes(b'ok')
+                (entry / '.complete').write_text(json.dumps(manifest_obj))
+                dst = self.root / f'restored-{name}'
+                self.assertIsNone(product_cache.restore_tree(cache, 'bad', key, [('f', dst)]))
+                self.assertFalse(entry.exists())
+                self.assertFalse(dst.exists())
+
     def test_store_tree_is_best_effort_on_oserror(self):
         cache = self.root / 'ro-cache'
         cache.mkdir()
