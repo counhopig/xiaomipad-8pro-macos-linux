@@ -75,8 +75,12 @@ class BuildBoundariesTest(unittest.TestCase):
         self.assertEqual(plistlib.loads(seeded[seed.STAFF])['gid'], ['20'])
         for name, uid in [('alice', '502'), ('someone', '501')]:
             originals[seed.USERS + '/existing.plist'] = plistlib.dumps(dict(name=[name], uid=[uid]))
-            with self.assertRaisesRegex(ValueError, 'user name or UID already present'):
+            with self.assertRaisesRegex(ValueError, 'user name alice or UID 501 already present'):
                 list(seed.files({'user': 'alice', 'password': 'pw'}, originals))
+        for reserved in ('root', 'shared', 'www', 'calendar', 'mysql', 'windowserver'):
+            with self.subTest(reserved=reserved):
+                with self.assertRaisesRegex(ValueError, f'reserved local account name: {reserved}'):
+                    list(seed.files({'user': reserved, 'password': 'pw'}, {}))
 
     def test_failed_boot_rename_restores_published_payload(self):
         publish = runpy.run_path(str(REPO / 'tools/build'))['publish_boot']

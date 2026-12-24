@@ -47,6 +47,13 @@ INPUT_MODES = {'zh-Hans': ('com.apple.inputmethod.SCIM', 'com.apple.inputmethod.
 # unlocking Date & Time in System Settings needs Apple's credential manager, which this hardware lacks.
 TIME_ZONES = {'CN': 'Asia/Shanghai'}
 SYMLINK = 0o120755
+# Short names a new account cannot take: every name without a leading underscore in the Data template's user records (a
+# service account such as _www also answers to www), and Shared, which on the case-insensitive Data volume is the same
+# home folder.
+RESERVED = (
+    'root daemon nobody shared amavisd appowner appserver atsserver calendar clamav cyrusimap devdocs eppc ftp jabber lp '
+    'mailman mcxalr mysql postfix qtss sandbox securityagent spotlight sshd teamsserver tokend unknown windowserver www'
+).split()
 ABC = {'InputSourceKind': 'Keyboard Layout', 'KeyboardLayout ID': 252, 'KeyboardLayout Name': 'ABC'}
 
 
@@ -126,13 +133,15 @@ def files(settings, originals):
         return
     if not re.fullmatch(r'[a-z][a-z0-9_]{0,30}', name):
         raise ValueError('invalid local account name')
+    if name.lower() in RESERVED:
+        raise ValueError(f'reserved local account name: {name}')
     password = settings['password'].encode()
     if not password or b'\0' in password:
         raise ValueError('supply a nonempty account password')
     uid = 501
     accounts = [plistlib.loads(data) for path, data in originals.items() if path.startswith(USERS + '/')]
     if any(name in a.get('name', []) or str(uid) in a.get('uid', []) for a in accounts):
-        raise ValueError('user name or UID already present in Data template')
+        raise ValueError(f'user name {name} or UID {uid} already present in Data template')
     home = 'Users/' + name
     salt = os.urandom(32)
     rounds = 100000
