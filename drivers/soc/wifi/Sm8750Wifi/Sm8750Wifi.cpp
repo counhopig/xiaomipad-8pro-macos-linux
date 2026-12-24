@@ -82,6 +82,7 @@
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
+#include <Sm8750Irq.h>
 #include <Sm8750PowerContract.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
@@ -408,6 +409,8 @@ uint64_t gDeferSince;
 thread_t gDeferThread;
 uint32_t gDeferPhase;                  // bumped at every phase change: the helper prints what is held
 uint32_t gPrinterRun, gPrinterExited;  // the helper runs / has returned (atomics)
+constexpr uint32_t kUntilKicked = ~0u;
+sm8750irq::Waiter gPrinterWork;        // the helper sleeps on it: a line held, a phase change, a deadline set, the end
 // The current level's hard deadline (ms since boot; 0 none), for the ladder's own checks and the helper's watch.
 uint64_t gLevelDeadline;
 uint32_t gLevelNow;
@@ -446,6 +449,7 @@ void note(const char *fmt, ...)
       snprintf(gDeferBuf + (n % kDeferLines) * kDeferBytes, kDeferBytes, "%s [+%llu ms]", line,
                (unsigned long long)(nowMs() - gDeferSince));
       __atomic_store_n(&gDeferCount, n + 1, __ATOMIC_RELEASE);   // the helper reads the line only after this
+      gPrinterWork.kick();
     } else {
       ++gDeferDropped;
     }
@@ -476,17 +480,18 @@ void deferPrinter(void *arg, wait_result_t)
   uint64_t pendingSince = 0, lastWatch = 0;
   unsigned watches = 0;
   while (__atomic_load_n(&gPrinterRun, __ATOMIC_ACQUIRE)) {
-    IOSleep(lastWatch ? 1000 : kDeferTickMs);   // a ladder past its deadline is only watched, once a second
+    const uint32_t seen = gPrinterWork.now();
     const uint64_t now = nowMs();
     const uint32_t nowPhase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
-    const bool pending = __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE) < __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE);
+    bool pending = __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE) < __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE);
     if (!pending) pendingSince = 0;
     else if (!pendingSince) pendingSince = now;
     if (pending && (nowPhase != phase || now - pendingSince >= kDeferAgeMs)) {
-      phase = nowPhase;
       deferPrintHeld(buffer);
+      pending = false;
       pendingSince = 0;
     }
+    phase = nowPhase;
     const uint64_t deadline = __atomic_load_n(&gLevelDeadline, __ATOMIC_ACQUIRE);
     const bool due = !lastWatch || now - lastWatch >= kWatchRepeatMs;
     if (deadline && now > deadline + kWatchGraceMs && watches < kWatchLines && due) {
@@ -498,6 +503,12 @@ void deferPrinter(void *arg, wait_result_t)
             __atomic_load_n(&gLevelNow, __ATOMIC_ACQUIRE), (unsigned long long)(now - deadline), sm8750_wifi_stage,
             __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE));
     }
+    uint64_t next = pending ? pendingSince + kDeferAgeMs : now + kUntilKicked;
+    if (deadline && watches < kWatchLines) {
+      const uint64_t watch = watches ? lastWatch + kWatchRepeatMs : deadline + kWatchGraceMs + 1;
+      if (watch < next) next = watch;
+    }
+    if (next > now) gPrinterWork.wait(seen, uint32_t(next - now));
   }
   __atomic_store_n(&gPrinterExited, 1u, __ATOMIC_RELEASE);
 }
@@ -535,6 +546,7 @@ void deferFlush()
   if (!buffer) return;
   gDeferBuf = nullptr;   // from here note() prints again
   __atomic_store_n(&gPrinterRun, 0u, __ATOMIC_RELEASE);
+  gPrinterWork.kick();
   // The helper may be inside IOLog (the console stalls it, not us); what it has not claimed yet is printed here.
   const uint64_t until = nowMs() + 3000;
   while (!__atomic_load_n(&gPrinterExited, __ATOMIC_ACQUIRE) && nowMs() < until) IOSleep(kDeferTickMs);
@@ -550,7 +562,11 @@ void deferFlush()
 }
 
 // A phase change: the helper prints what is held (a stage, a level 4 phase, a level 5 or 6 step).
-void deferPhase() { __atomic_add_fetch(&gDeferPhase, 1u, __ATOMIC_ACQ_REL); }
+void deferPhase()
+{
+  __atomic_add_fetch(&gDeferPhase, 1u, __ATOMIC_ACQ_REL);
+  gPrinterWork.kick();
+}
 
 void reportStack(const char *where)
 {
@@ -573,6 +589,7 @@ void levelBegin(uint32_t level, uint32_t ms)
 {
   __atomic_store_n(&gLevelNow, level, __ATOMIC_RELEASE);
   __atomic_store_n(&gLevelDeadline, nowMs() + ms, __ATOMIC_RELEASE);
+  gPrinterWork.kick();
 }
 void levelEnd() { __atomic_store_n(&gLevelDeadline, uint64_t(0), __ATOMIC_RELEASE); }
 extern volatile uint32_t gStopRequested;
