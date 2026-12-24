@@ -2552,6 +2552,69 @@ class BootPublicationTest(unittest.TestCase):
         audio_path.write_text(orig_audio, encoding='utf-8')
         self.assertEqual(build_mod['driver_versions'](), base_drivers)
 
+    def test_build_passes_explicit_artifact_helpers_not_globals(self):
+        build_text = (REPO / 'tools/build').read_text(encoding='utf-8')
+        self.assertNotIn('globals()', build_text)
+        build_mod = runpy.run_path(str(REPO / 'tools/build'))
+        helpers = build_mod['_artifact_helpers']()
+        expected_keys = {
+            'PIN',
+            'build_jobs',
+            'compile_cache_args',
+            'container_image',
+            'digest',
+            'graphics_compile',
+        }
+        self.assertEqual(set(helpers.keys()), expected_keys)
+        self.assertIs(helpers['PIN'], build_mod['PIN'])
+        for fn_name in ('build_jobs', 'compile_cache_args', 'container_image', 'digest', 'graphics_compile'):
+            self.assertIs(helpers[fn_name], build_mod[fn_name])
+
+        # Verify every build[...] key accessed by utilities.py, wifi.py, and rotate.py artifacts()
+        # matches the exact set returned by _artifact_helpers(), with no missing or extra keys.
+        accessed = set()
+        for rel in ('utilities.py', 'wifi.py', 'rotate.py'):
+            tree = ast.parse((REPO / 'tools/build-support' / rel).read_text(encoding='utf-8'))
+            artifacts_fn = next(
+                node for node in tree.body
+                if isinstance(node, ast.FunctionDef) and node.name == 'artifacts'
+            )
+            for node in ast.walk(artifacts_fn):
+                if (isinstance(node, ast.Subscript)
+                        and isinstance(node.value, ast.Name)
+                        and node.value.id == 'build'
+                        and isinstance(node.slice, ast.Constant)
+                        and isinstance(node.slice.value, str)):
+                    accessed.add(node.slice.value)
+        self.assertEqual(accessed, set(helpers.keys()))
+
+        # Verify _dispatch passes the explicit helper dict (not the module namespace) to all three builders.
+        seen = {}
+        out = self.root / 'out'
+        inputs = self.root / 'inputs'
+        inputs.mkdir()
+        orig_run_path = runpy.run_path
+        dispatch_globals = build_mod['_dispatch'].__globals__
+        for target in ('utilities', 'wifi', 'rotate'):
+            args = type('Args', (), {
+                'target': target,
+                'trust_cache': None,
+            })()
+            fake_mod = {'artifacts': lambda o, i, ctx, t=target: seen.__setitem__(t, ctx)}
+            with patch.dict(dispatch_globals, {
+                'wifi_tools': lambda: fake_mod,
+                'rotate_tools': lambda: fake_mod,
+                'run': lambda *a, **kw: None,
+            }), patch.object(
+                runpy, 'run_path',
+                side_effect=lambda p, *a, **kw: fake_mod if Path(p).name == 'utilities.py' else orig_run_path(p, *a, **kw),
+            ), redirect_stdout(io.StringIO()):
+                build_mod['_dispatch'](args, out, inputs, [], 0)
+        self.assertEqual(set(seen.keys()), {'utilities', 'wifi', 'rotate'})
+        for target, ctx in seen.items():
+            self.assertEqual(set(ctx.keys()), expected_keys, f'{target} received unexpected helper keys')
+            self.assertNotIn('__name__', ctx)
+
 
 if __name__ == '__main__':
     unittest.main()

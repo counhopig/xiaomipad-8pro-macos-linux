@@ -2029,6 +2029,18 @@ def main():
             pc['prune'](pc['resolve'](inputs))
 
 
+def _artifact_helpers():
+    """Explicit helper context passed to build-support artifact builders."""
+    return {
+        'PIN': PIN,
+        'build_jobs': build_jobs,
+        'compile_cache_args': compile_cache_args,
+        'container_image': container_image,
+        'digest': digest,
+        'graphics_compile': graphics_compile,
+    }
+
+
 def _dispatch(args, output, inputs, mode, data_size):
     if args.target == 'bundle':
         bundle(output, inputs, args.layout, args.recipe and args.recipe.resolve(),
@@ -2044,7 +2056,7 @@ def _dispatch(args, output, inputs, mode, data_size):
         return
     if args.target in ('utilities', 'desktop'):
         output.mkdir(parents=True, exist_ok=True)
-        runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))['artifacts'](output, inputs, globals())
+        runpy.run_path(str(REPO / 'tools/build-support/utilities.py'))['artifacts'](output, inputs, _artifact_helpers())
         if args.target == 'utilities':
             print(output / 'utilities/install.tar')
             return
@@ -2052,7 +2064,7 @@ def _dispatch(args, output, inputs, mode, data_size):
         output.mkdir(parents=True, exist_ok=True)
     if args.target in ('wifi', 'desktop'):
         wifi = wifi_tools()
-        wifi['artifacts'](output, inputs, globals())
+        wifi['artifacts'](output, inputs, _artifact_helpers())
         if args.target == 'wifi':
             current = args.trust_cache or output / 'desktop/volumes/graphics.trustcache'
             merged = output / 'wifi/wifi.trustcache'
@@ -2065,7 +2077,7 @@ def _dispatch(args, output, inputs, mode, data_size):
             return
     if args.target in ('rotate', 'desktop'):
         rot = rotate_tools()
-        rot['artifacts'](output, inputs, globals())
+        rot['artifacts'](output, inputs, _artifact_helpers())
         if args.target == 'rotate':
             current = args.trust_cache or output / 'desktop/volumes/graphics.trustcache'
             merged = output / 'rotate/rotate.trustcache'
