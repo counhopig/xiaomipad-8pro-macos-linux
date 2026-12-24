@@ -3,7 +3,8 @@
  * Enforces:
  *   - Hard assert rejecting OwnedCoherent=2
  *   - params.flags bit 2 (4) decoded as GPU_PRIVATE (never MEMORY_PRESSURE!)
- *   - Shared/Managed/IOSurface routed via HostImport=1 (16 MiB ring slab sub-allocator)
+ *   - Shared/Managed (<= 512 KiB) via 16 MiB HostImport=1 ring slab;
+ *     > 512 KiB, IOSurface, or explicit host_ptr via direct HostImport=1
  *   - GPU-only buffers/shaders/TILE6_3 RTs routed via GpuPrivate=4
  *   - Submit auto-split at 120 BOs (< MaxBuffers=128) via 0x4147 / 3104B / 'NTNL'
  *   - 'FNC1' fast fence page poll + 0x4148 selector 17 DisplayHold
@@ -11,6 +12,7 @@
 
 #include "nmv2_transport_a830_ffi.h"
 
+#include <stdint.h>
 #include <stdlib.h>
 
 #include <string.h>
@@ -66,6 +68,14 @@ static void ffi_fence_store_max(nmv2_a830_ffi_ctx_t *ctx, uint64_t fence) {
 
 static inline uint64_t align_up_u64(uint64_t v, uint64_t align) {
     return (v + align - 1ULL) & ~(align - 1ULL);
+}
+
+static bool align_up_checked_u64(uint64_t v, uint64_t align, uint64_t *out) {
+    if (!out || align == 0u || (align & (align - 1ULL)) != 0ULL) return false;
+    const uint64_t mask = align - 1ULL;
+    if (v > UINT64_MAX - mask) return false;
+    *out = (v + mask) & ~mask;
+    return true;
 }
 
 static bool slab_align_up_u32(uint32_t v, uint32_t align, uint32_t *out) {
@@ -342,13 +352,18 @@ nmv2_status_t nmv2_a830_ffi_alloc(nmv2_a830_ffi_ctx_t *ctx,
 
     const uint32_t align = (req->align_bytes >= 64u) ? req->align_bytes : 64u;
     if ((align & (align - 1u)) != 0u) return NMV2_ERR_INVALID_ARG;
+    const uint64_t host_align = (align > 4096u) ? (uint64_t)align : 4096ULL;
 
     /* 1. GPU-only buffers, shaders, and TILE6_3 RTs -> GpuPrivate=4 */
     if (req->is_gpu_only && !req->is_iosurface && req->host_ptr == 0ULL) {
         if ((ctx->params.flags & NMV2_A830_FLAG_GPU_PRIVATE) == 0u) {
             return NMV2_ERR_UNSUPPORTED;
         }
-        const uint64_t page_sz = align_up_u64(req->size_bytes, 4096ULL);
+        uint64_t page_sz = 0ULL;
+        if (!align_up_checked_u64(req->size_bytes, host_align, &page_sz) ||
+            page_sz > (uint64_t)SIZE_MAX) {
+            return NMV2_ERR_INVALID_ARG;
+        }
         nmv2_bo_t bo;
         memset(&bo, 0, sizeof(bo));
         const nmv2_status_t st = nmv2_transport_bo_alloc(
@@ -368,15 +383,23 @@ nmv2_status_t nmv2_a830_ffi_alloc(nmv2_a830_ffi_ctx_t *ctx,
     /* 2. External IOSurface or explicit host VA or large Shared/Managed -> direct HostImport=1 */
     const uint64_t slab_threshold = 512ULL * 1024ULL;
     if (req->is_iosurface || req->host_ptr != 0ULL || req->size_bytes > slab_threshold) {
-        const uint64_t page_sz = align_up_u64(req->size_bytes, 4096ULL);
+        const uint64_t size_align = (req->host_ptr != 0ULL) ? 4096ULL : host_align;
+        uint64_t page_sz = 0ULL;
+        if (host_align > (uint64_t)SIZE_MAX ||
+            !align_up_checked_u64(req->size_bytes, size_align, &page_sz) ||
+            page_sz > (uint64_t)SIZE_MAX) {
+            return NMV2_ERR_INVALID_ARG;
+        }
         void *host_mem = (void *)(uintptr_t)req->host_ptr;
         bool allocated_here = false;
         if (!host_mem) {
-            if (posix_memalign(&host_mem, 4096u, (size_t)page_sz) != 0 || !host_mem) {
+            if (posix_memalign(&host_mem, (size_t)host_align, (size_t)page_sz) != 0 || !host_mem) {
                 return NMV2_ERR_OOM;
             }
             memset(host_mem, 0, (size_t)page_sz);
             allocated_here = true;
+        } else if ((req->host_ptr & (host_align - 1ULL)) != 0ULL) {
+            return NMV2_ERR_INVALID_ARG;
         }
         nmv2_bo_t bo;
         memset(&bo, 0, sizeof(bo));

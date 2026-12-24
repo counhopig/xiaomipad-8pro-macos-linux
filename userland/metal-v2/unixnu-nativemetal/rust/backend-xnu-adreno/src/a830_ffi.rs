@@ -4,7 +4,12 @@
 //! via `nmv2_transport_a830_ffi.c`, enforcing:
 //! - Hard assert rejecting `OwnedCoherent = 2` (`params_flags & 2`)
 //! - Bit-2 `params_flags & 4` treated as `GPU_PRIVATE` (NEVER `MEMORY_PRESSURE`)
-//! - `HostImport = 1` with a `16 MiB` ring slab sub-allocator + direct import fallback
+//! - `HostImport = 1` routing `<= 512 KiB` allocations into the `16 MiB` ring slab sub-allocator
+//!   (aligning `slab_offset` within its 4 KiB-backed slab buffer, and returning `NMV2_ERR_OOM` /
+//!   `NMV2_ERR_CAPACITY` when full; callers retry after fence retirement) and routing `> 512 KiB`,
+//!   IOSurface, or explicit `host_ptr` allocations to direct `HostImport` (aligning `host_va` to
+//!   power-of-two `max(4096, align_bytes)` while keeping caller-supplied `host_ptr` size rounding
+//!   at 4 KiB; IOKit/kernel `iova` remains 4 KiB-aligned per `nmv2_transport_iokit.c`)
 //! - `GpuPrivate = 4` for GPU-only buffers, shaders, and `TILE6_3` render targets
 //! - Auto-split at `120` BOs (`< MaxBuffers = 128`) over `0x4147` (`Submit = 3104 B`, `'NTNL'`)
 //! - `'FNC1'` fast fence page poll and `0x4148` selector `17` (`DisplayHold`)
@@ -240,7 +245,8 @@ impl A830TransportBridge {
 impl Drop for A830TransportBridge {
     fn drop(&mut self) {
         if !self.ctx.is_null() {
-            // Bounded retryable close; on failure the C side keeps ctx/backing alive (pointer leaked, never freed early).
+            // Bounded retryable close; on timeout/failure the C side keeps ctx and backing live
+            // (pointer intentionally leaked rather than freed while GPU work may still be active).
             let _ = self.close(2_000_000_000);
         }
     }

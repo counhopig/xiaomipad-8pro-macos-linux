@@ -471,12 +471,70 @@ static void test_randomized_stress_disjoint(void) {
     nmv2_a830_ffi_close(ctx);
 }
 
+/* 6. Direct HostImport alignment > 4 KiB, explicit host_ptr alignment, and size overflow guard. */
+static void test_direct_host_import_alignment_and_overflow(void) {
+    reset_stub();
+    nmv2_transport_t t;
+    init_stub_transport(&t);
+    nmv2_a830_ffi_ctx_t *ctx = NULL;
+    assert(nmv2_a830_ffi_open_with_transport(&t, false, &ctx) == NMV2_OK);
+
+    nmv2_a830_ffi_alloc_rep_t rep;
+    nmv2_a830_ffi_alloc_req_t req;
+    memset(&req, 0, sizeof(req));
+    req.size_bytes = 600u * 1024u;
+    req.align_bytes = 65536u;
+    assert(nmv2_a830_ffi_alloc(ctx, &req, &rep) == NMV2_OK);
+    assert(rep.route == NMV2_A830_ROUTE_HOST_IMPORT_DIRECT);
+    assert((rep.host_va % 65536ULL) == 0ULL);
+    assert((rep.size_bytes % 65536ULL) == 0ULL);
+    assert(rep.size_bytes >= req.size_bytes);
+    assert(nmv2_a830_ffi_free(ctx, &rep) == NMV2_OK);
+
+    /* Overflowing size_bytes must return NMV2_ERR_INVALID_ARG without wrap-around. */
+    memset(&req, 0, sizeof(req));
+    req.size_bytes = UINT64_MAX - 16ULL;
+    req.align_bytes = 65536u;
+    assert(nmv2_a830_ffi_alloc(ctx, &req, &rep) == NMV2_ERR_INVALID_ARG);
+
+    req.is_gpu_only = 1u;
+    assert(nmv2_a830_ffi_alloc(ctx, &req, &rep) == NMV2_ERR_INVALID_ARG);
+
+    /* Unaligned caller-supplied host_ptr must be rejected cleanly. */
+    memset(&req, 0, sizeof(req));
+    req.size_bytes = 4096u;
+    req.align_bytes = 65536u;
+    req.host_ptr = UINT64_C(0x10001000);
+    assert(nmv2_a830_ffi_alloc(ctx, &req, &rep) == NMV2_ERR_INVALID_ARG);
+
+    /* Aligned caller-supplied host_ptr with size smaller than align_bytes must not be
+     * rounded up past the caller's buffer end or freed by nmv2_a830_ffi_free(). */
+    void *caller_buf = NULL;
+    assert(posix_memalign(&caller_buf, 65536u, 8192u) == 0 && caller_buf != NULL);
+    memset(caller_buf, 0x3C, 8192u);
+    memset(&req, 0, sizeof(req));
+    req.size_bytes = 8192u;
+    req.align_bytes = 65536u;
+    req.host_ptr = (uint64_t)(uintptr_t)caller_buf;
+    assert(nmv2_a830_ffi_alloc(ctx, &req, &rep) == NMV2_OK);
+    assert(rep.route == NMV2_A830_ROUTE_HOST_IMPORT_DIRECT);
+    assert(rep.host_va == (uint64_t)(uintptr_t)caller_buf);
+    assert(rep.size_bytes == 8192ULL);
+    assert((rep.bo_flags & 0x80000000u) == 0u);
+    assert(nmv2_a830_ffi_free(ctx, &rep) == NMV2_OK);
+    assert(((const uint8_t *)caller_buf)[0] == 0x3Cu);
+    free(caller_buf);
+
+    nmv2_a830_ffi_close(ctx);
+}
+
 int main(void) {
     test_wrap_skips_pinned_slot0();
     test_second_wrap_skips_mid_slab_pin();
     test_unretired_slot_never_overwritten();
     test_oom_fragmentation_and_recovery();
     test_randomized_stress_disjoint();
+    test_direct_host_import_alignment_and_overflow();
     puts("PASS: metal-v2-ring-slab");
     return 0;
 }
