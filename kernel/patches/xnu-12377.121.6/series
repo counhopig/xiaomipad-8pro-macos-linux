@@ -163,3 +163,4 @@ local/vm-build-the-footprint_suspend-sysctls-only-in-DEBUG-kernels.patch
 local/arm64-el0-timebase-fasttrap.patch
 local/arm64-parse-piano-reset-to-as-string.patch
 local/iokit-walk-provider-chain-in-PMRegisterDevice.patch
+local/vm-preserve-transient-shared-cache-page-faults.patch
