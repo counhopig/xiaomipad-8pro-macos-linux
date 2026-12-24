@@ -2616,11 +2616,21 @@ void bindPower(Adreno830Device *d)
     d->power_state.setFaultSink(powerFaultSink,nullptr);
     A830RecoveryConfig recovery;
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano: sm8750-gpu-hang-ms, the no-progress time the software watchdog calls a hang (the board keeps it in 1000..60000). A
+    /* UniXNU-piano: sm8750-gpu-hang-ms, the no-progress time the software watchdog calls a hang (the board keeps it in 250..60000). A
      * full-panel pass at low clocks can run past the 2 s that suit the 13T's iPadOS work. */
-    if(const uint32_t hang_ms=adreno830_board_hang_ms())recovery.watchdogLimitMs=hang_ms;
+    if(const uint32_t hang_ms=adreno830_board_hang_ms()) {
+        recovery.watchdogLimitMs=hang_ms;
+        if(recovery.busyMs<hang_ms)recovery.busyMs=hang_ms;
+    }
 #endif
-    d->recovery.init(recovery,d->power_win,d->power_env,d->power_ops,d->recovery_ops,&d->power_state);
+    const IOReturn recRc=d->recovery.init(recovery,d->power_win,d->power_env,d->power_ops,d->recovery_ops,&d->power_state);
+#ifndef ADRENO830_HOST_TEST
+    if(recRc!=kIOReturnSuccess)
+        IOLog("Sm8750Gpu: gpu recovery init failed (rc %#x, period %u limit %u busy %u)\n",
+              unsigned(recRc),recovery.watchdogPeriodMs,recovery.watchdogLimitMs,recovery.busyMs);
+#else
+    (void)recRc;
+#endif
     d->power_state.start(d->level,d->bus);
 }
 /* The DCVS's GX_BW_PERF_VOTE. An error answer of the GMU (HFI status) comes back as it is, with a line (the first 8, then every

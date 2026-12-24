@@ -1326,6 +1326,11 @@ paths = ["tests/installer/test_blkstream.py", "boot/installer/blkstream.c", "boo
 run = "python3 tests/installer/test_blkstream.py"
 
 [[test]]
+name = "installer-boot-slot"
+paths = ["tests/installer/test_boot_slot.py", "tools/installer/boot_slot.py", "tools/installer/layout.py", "tools/installer/main.py", "boot/installer/init", "boards/piano/board.toml"]
+run = "python3 tests/installer/test_boot_slot.py"
+
+[[test]]
 name = "boot-compose"
 paths = ["tests/boot/test_boot_compose.py", "tools/boot-hook.py", "tools/build-support/avbtool.py", "tools/piano-memory.py", "boards/piano/board.toml"]
 run = "python3 tests/boot/test_boot_compose.py"

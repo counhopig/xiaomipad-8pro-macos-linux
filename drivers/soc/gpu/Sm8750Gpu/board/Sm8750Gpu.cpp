@@ -17,7 +17,7 @@
 //    synchronously instead, from the thread that makes the access, before it (see "the synchronous trace" below).
 //  sm8750-gpu-delay=<s> (default 0): the survey or bring-up thread waits that long first (after the root is up, say), so a hang there
 //  does not also stop the boot.
-//  sm8750-gpu-hang-ms=<ms> (default 0: 2000): the time without progress the fence and recovery watchdogs call a hang (1000..60000).
+//  sm8750-gpu-hang-ms=<ms> (default 0: 500): the time without progress the fence and recovery watchdogs call a hang (250..60000).
 //  The session's GPU events (NativeAdrenoPublish.cpp: failed calls, refused opens, recoveries and their snapshot, page faults, the
 //  device lost, the clients) are printed as "Sm8750Gpu: gpu ..." through the same ring, whatever sm8750-gpu-trace says.
 //  2026-11-11 (docs/drivers/gpu.md "System suspend", "The LLCC island", "Ceiling slots"):

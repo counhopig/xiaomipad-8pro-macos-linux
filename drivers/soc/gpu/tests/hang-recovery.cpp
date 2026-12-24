@@ -468,6 +468,10 @@ void testRecoveringWaiterWakeup()
 struct RecoveryHarness {
     A830PowerState power;
     A830Recovery rec;
+    A830PowerIo io{};
+    A830PowerEnv env{};
+    A830PowerOps pops{};
+    A830RecoveryOps rops{};
     uint32_t regs[0x40000]{};
     uint64_t nowNs = 1000000;
     uint32_t planResult = 0;
@@ -487,11 +491,11 @@ struct RecoveryHarness {
         lastGate = 0xff;
         gateStates.clear();
 
-        A830PowerIo io{this,
+        io = {this,
             [](void *c, uint8_t, uint32_t off) { return static_cast<RecoveryHarness *>(c)->regs[off & 0x3ffffu]; },
             [](void *c, uint8_t, uint32_t off, uint32_t v) { static_cast<RecoveryHarness *>(c)->regs[off & 0x3ffffu] = v; },
             [](void *) {}};
-        A830PowerEnv env{this,
+        env = {this,
             [](void *c) { return static_cast<RecoveryHarness *>(c)->nowNs; },
             [](void *c, uint32_t us) { static_cast<RecoveryHarness *>(c)->nowNs += uint64_t(us) * 1000; },
             [](void *c, uint32_t us) { static_cast<RecoveryHarness *>(c)->nowNs += uint64_t(us) * 1000; },
@@ -504,7 +508,7 @@ struct RecoveryHarness {
                 if (!ready(a) && deadline > h->nowNs) h->nowNs = deadline;
             },
             [](void *, const void *) {}};
-        A830PowerOps pops{};
+        pops = {};
         pops.context = this;
         pops.cxPowerOn = [](void *) -> IOReturn { return kIOReturnSuccess; };
         pops.cxPowerOff = [](void *, uint32_t *w) -> IOReturn { *w = 0; return kIOReturnSuccess; };
@@ -525,7 +529,7 @@ struct RecoveryHarness {
         pops.lastSubmitted = [](void *) -> uint32_t { return 10; };
         pops.retired = [](void *) -> uint32_t { return 9; };
 
-        A830RecoveryOps rops{};
+        rops = {};
         rops.context = this;
         rops.failInflight = [](void *c) -> uint32_t {
             auto *h = static_cast<RecoveryHarness *>(c);
@@ -931,6 +935,29 @@ void testClientSlotAdmissionAndReplay()
     std::puts("PASS: non-WindowServer clients pipeline up to 3 jobs while WindowServer keeps 7 exclusive slots and replay stays intact");
 }
 
+void testRecoveryHangMsOverridesBusyMs()
+{
+    RecoveryHarness h;
+    h.setup();
+
+    /* busyMs < watchdogLimitMs must be rejected by A830Recovery::init(). */
+    A830Recovery rejected;
+    A830RecoveryConfig bad{};
+    bad.watchdogLimitMs = 60000;
+    CHECK(bad.busyMs < bad.watchdogLimitMs);
+    CHECK(rejected.init(bad, h.io, h.env, h.pops, h.rops, &h.power) == kIOReturnBadArgument);
+
+    /* Valid override raising busyMs alongside watchdogLimitMs up to 60000 must succeed. */
+    A830Recovery accepted;
+    A830RecoveryConfig good{};
+    good.watchdogLimitMs = 60000;
+    if (good.busyMs < good.watchdogLimitMs) good.busyMs = good.watchdogLimitMs;
+    CHECK(accepted.init(good, h.io, h.env, h.pops, h.rops, &h.power) == kIOReturnSuccess);
+    CHECK(good.busyMs == 60000);
+
+    std::puts("PASS: A830Recovery::init rejects busyMs < watchdogLimitMs and accepts 60000 ms when busyMs is raised");
+}
+
 } // namespace
 
 int main()
@@ -942,6 +969,7 @@ int main()
     testOrphanReclaimMountAndContextScopedClose();
     testSlumberCxMiscMaskAndRestore();
     testClientSlotAdmissionAndReplay();
+    testRecoveryHangMsOverridesBusyMs();
     a830HostShutdown();
     return 0;
 }
