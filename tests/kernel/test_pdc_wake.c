@@ -11,9 +11,11 @@
 static void
 test_pdc_ranges_and_spicfg(void)
 {
-	assert(sm8750_tlmm_gpio_to_pdc_pin(97u) == 100u);
+	assert(sm8750_tlmm_gpio_to_pdc_pin(80u) == 122u);
+	assert(sm8750_tlmm_gpio_to_pdc_pin(97u) == 0u);
 	assert(sm8750_tlmm_gpio_to_pdc_pin(96u) == 129u);
 	assert(sm8750_pdc_pin_to_intid(1u) == 778u);
+	assert(sm8750_pdc_pin_to_intid(122u) == 665u);
 	assert(sm8750_pdc_pin_to_intid(100u) == 643u);
 	assert(sm8750_pdc_pin_to_intid(129u) == 672u);
 	assert(sm8750_pdc_pin_to_intid(999u) == 0u);
@@ -21,6 +23,8 @@ test_pdc_ranges_and_spicfg(void)
 	uint32_t off = 0u, mask = 0u;
 	assert(sm8750_pdc_spi_cfg_pos(778u, &off, &mask));
 	assert(off == 0xF0u + 23u * 4u && mask == (1u << (746u % 32u)));
+	assert(sm8750_pdc_spi_cfg_pos(665u, &off, &mask));
+	assert(off == 0xF0u + 19u * 4u && mask == (1u << (633u % 32u)));
 	assert(sm8750_pdc_spi_cfg_pos(643u, &off, &mask));
 	assert(off == 0xF0u + 19u * 4u && mask == (1u << (611u % 32u)));
 	assert(!sm8750_pdc_spi_cfg_pos(16u, &off, &mask));

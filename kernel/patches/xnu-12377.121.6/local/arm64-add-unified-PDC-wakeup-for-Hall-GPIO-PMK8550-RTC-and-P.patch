@@ -4,7 +4,7 @@ Date: Sun, 6 Dec 2026 22:40:45 +0800
 Subject: [PATCH] arm64: add unified PDC wakeup for Hall GPIO, PMK8550 RTC, and
  PON
 
-Register INTID 643 (Hall GPIO 97) and INTID 778 (SPMI periph_irq) exclusively via ArmCpu armcpu_spi_attach/armcpu_spi_set_enabled with no direct GICD MMIO, verify PDC v3.2, set TLMM intr_wakeup_enable bit 7 only when bit 6 is set, handle RTC wraparound retry and ALARM_CTRL2 BIT(0) clear merged into sm8750-sleep-max, dispatch SPMI IRQ by owned APID without touching foreign APIDs, and skip 100 ms PON_RT_STS polling when PON IRQ is armed.
+Register INTID 665 (Hall GPIO 80) and INTID 778 (SPMI periph_irq) exclusively via ArmCpu armcpu_spi_attach/armcpu_spi_set_enabled with no direct GICD MMIO, verify PDC v3.2, set TLMM intr_wakeup_enable bit 7 only when bit 6 is set, handle RTC wraparound retry and ALARM_CTRL2 BIT(0) clear merged into sm8750-sleep-max, dispatch SPMI IRQ by owned APID without touching foreign APIDs, and skip 100 ms PON_RT_STS polling when PON IRQ is armed.
 
 diff --git a/osfmk/arm64/sm8750_pdc.h b/osfmk/arm64/sm8750_pdc.h
 new file mode 100644
@@ -17,7 +17,7 @@ index 0000000..14e2a60
 + * Copyright (c) 2026 yzddmr6.
 + *
 + * Pure inline C helpers and SM8750/PMK8550 hardware register models for unified PDC wakeup
-+ * (Hall GPIO 97, PMK8550 RTC alarm, PMK8550 PON power key) over ArmCpu SPIs and SPMI PIC v7.
++ * (Hall GPIO 80, PMK8550 RTC alarm, PMK8550 PON power key) over ArmCpu SPIs and SPMI PIC v7.
 + * Sources (Linux piano-v1.0.2):
 + *   - drivers/irqchip/qcom-pdc.c & arch/arm64/boot/dts/qcom/sm8750.dtsi (pdc@b220000, spi_cfg@164400f0)
 + *   - drivers/pinctrl/qcom/pinctrl-sm8750.c & pinctrl-msm.c (TLMM INTR_CFG wakeup_enable_bit)
@@ -51,9 +51,9 @@ index 0000000..14e2a60
 +
 +#define SM8750_PDC_SPMI_PIN          1u            /* sm8750.dtsi spmi@c400000 <&pdc 1 IRQ_TYPE_LEVEL_HIGH> */
 +#define SM8750_PDC_SPMI_INTID        778u          /* qcom,pdc-ranges <0 745 51>: 745 + 1 + 32 = 778 */
-+#define SM8750_PDC_HALL_GPIO         97u           /* sm8750-piano.dts switch-lid gpio97 */
-+#define SM8750_PDC_HALL_PIN          100u          /* pinctrl-sm8750.c { 97, 100 } */
-+#define SM8750_PDC_HALL_INTID        643u          /* qcom,pdc-ranges <98 609 32>: 609 + (100 - 98) + 32 = 643 */
++#define SM8750_PDC_HALL_GPIO         80u           /* sm8750-xiaomi-piano.dts switch-lid gpio80 */
++#define SM8750_PDC_HALL_PIN          122u          /* linux drivers/pinctrl/qcom/pinctrl-sm8750.c { 80, 122 } */
++#define SM8750_PDC_HALL_INTID        665u          /* linux arch/arm64/boot/dts/qcom/sm8750.dtsi qcom,pdc-ranges <98 609 32>: 609 + (122 - 98) + 32 = 665 */
 +#define SM8750_PDC_KBD_GPIO          96u
 +#define SM8750_PDC_KBD_PIN           129u          /* pinctrl-sm8750.c { 96, 129 } */
 +
