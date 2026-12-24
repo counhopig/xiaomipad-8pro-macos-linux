@@ -2824,7 +2824,8 @@ void NativeGopDisplay::runJob(const Job &job, bool retired, bool covered, bool *
             latchAbs = hwVsyncAbs ? hwVsyncAbs : mach_absolute_time();
         }
         __atomic_store_n(&fLastLatchAbs, latchAbs, __ATOMIC_RELEASE);
-        pianoTrace(fTrace, kPianoTraceShown, uint32_t(job.content), latched ? 1u : 0u,
+        pianoTrace(fTrace, kPianoTraceShown, uint32_t(job.content),
+                   (latched ? 1u : 0u) | (job.kind == Job::kFull ? 2u : 0u) | (job.overlayChanged ? 4u : 0u),
                    static_cast<uint32_t>(__atomic_load_n(&fCalibratedPeriodAbs, __ATOMIC_RELAXED)));
         if (latched) ++fPresentedFlips; else ++fPresentedCopies;
         setProperty("frames-shown", fPresented, 64);

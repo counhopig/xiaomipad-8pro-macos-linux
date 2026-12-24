@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define PIANO_TRACE_MAGIC 0x31525445u  // "ETR1"
-#define PIANO_TRACE_VERSION 1u
+#define PIANO_TRACE_VERSION 2u
 
 // Event kinds. a/b/c meaning per kind; 0 when unused.
 enum {
@@ -34,7 +34,8 @@ enum {
   kPianoTraceFenceDone = 18,    // a: content, b: fence, c: bit0 retired, bit1 GPU answered, bit2 fenced, bit3 refresh job
   kPianoTraceFlipRequest = 19,  // a: content (Sm8750Dpu flip call starts)
   kPianoTraceFlipDone = 20,     // a: content, b: Sm8750Dpu result | latched << 16, c: flush-to-latch us (the call returned)
-  kPianoTraceShown = 21,        // a: content, b: 1 flip latched, 0 copy completed, c: signed us delta (+264 cont time - latchAbs; 0x80000000 if 0)
+  kPianoTraceShown = 21,        // a: content, b: bit0 flip latched (else a completed copy), bit1 a new frame, bit2 the pointer changed,
+                                // c: the refresh period in ticks
   kPianoTraceSwapStart = 22,    // a: swap id, b: return code, c: kLastCompletedSwap
   kPianoTraceSwapWait = 23,     // a: swap id, b: (familyRet & 0xffff) | ((ourRet & 0xffff) << 16), c: packed kLastCompletedSwap & options
   kPianoTraceVsync = 24,        // a: hw vsync seq, b: delta us since previous vsync, c: bit0 piano_vsync_lock, bit1 hw active

@@ -71,26 +71,26 @@ static void test_pipeline_decomposition(void) {
     disp[di++] = (PianoTraceEntry){ms_to_ticks(5.5), kPianoTraceFenceDone, 10, 100, 7};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(6.0), kPianoTraceFlipRequest, 10, 0, 0};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(9.8), kPianoTraceFlipDone, 10, (1u << 16), 3800};
-    disp[di++] = (PianoTraceEntry){ms_to_ticks(10.0), kPianoTraceShown, 10, 1, 0};
+    disp[di++] = (PianoTraceEntry){ms_to_ticks(10.0), kPianoTraceShown, 10, 3, 0};
     /* Frame 2 */
     disp[di++] = (PianoTraceEntry){ms_to_ticks(10.5), kPianoTraceSwapSubmit, 2, 0, 0};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(11.5), kPianoTraceSwapProgram, 2, 101, 11};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(13.5), kPianoTraceFenceDone, 11, 101, 7};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(14.0), kPianoTraceFlipRequest, 11, 0, 0};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(18.0), kPianoTraceFlipDone, 11, (1u << 16), 4000};
-    disp[di++] = (PianoTraceEntry){ms_to_ticks(18.3), kPianoTraceShown, 11, 1, 0};
+    disp[di++] = (PianoTraceEntry){ms_to_ticks(18.3), kPianoTraceShown, 11, 3, 0};
     /* Frame 3 (long frame, 20 ms interval) */
     disp[di++] = (PianoTraceEntry){ms_to_ticks(20.0), kPianoTraceSwapSubmit, 3, 0, 0};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(22.0), kPianoTraceSwapProgram, 3, 102, 12};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(33.5), kPianoTraceFenceDone, 12, 102, 7};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(34.0), kPianoTraceFlipRequest, 12, 0, 0};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(38.0), kPianoTraceFlipDone, 12, (1u << 16), 4000};
-    disp[di++] = (PianoTraceEntry){ms_to_ticks(38.3), kPianoTraceShown, 12, 1, 0};
+    disp[di++] = (PianoTraceEntry){ms_to_ticks(38.3), kPianoTraceShown, 12, 3, 0};
     /* Frame 4 (copy fallback) */
     disp[di++] = (PianoTraceEntry){ms_to_ticks(38.5), kPianoTraceSwapSubmit, 4, 0, 0};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(39.5), kPianoTraceSwapProgram, 4, 103, 13};
     disp[di++] = (PianoTraceEntry){ms_to_ticks(42.0), kPianoTraceFenceDone, 13, 103, 7};
-    disp[di++] = (PianoTraceEntry){ms_to_ticks(46.6), kPianoTraceShown, 13, 0, 0};
+    disp[di++] = (PianoTraceEntry){ms_to_ticks(46.6), kPianoTraceShown, 13, 2, 0};
 
     size_t glen = 0, dlen = 0;
     uint8_t *gbuf = build_ring_blob(16, gi, gpu, &glen);
@@ -160,9 +160,9 @@ static void test_ring_wrap_and_fence_wrap(void) {
 
     PianoTraceEntry disp[4];
     disp[0] = (PianoTraceEntry){ms_to_ticks(11.0), kPianoTraceSwapProgram, 1, 0xfffffffeU, 50};
-    disp[1] = (PianoTraceEntry){ms_to_ticks(15.0), kPianoTraceShown, 50, 1, 0};
+    disp[1] = (PianoTraceEntry){ms_to_ticks(15.0), kPianoTraceShown, 50, 3, 0};
     disp[2] = (PianoTraceEntry){ms_to_ticks(21.0), kPianoTraceSwapProgram, 2, 0x00000002U, 51};
-    disp[3] = (PianoTraceEntry){ms_to_ticks(25.0), kPianoTraceShown, 51, 1, 0};
+    disp[3] = (PianoTraceEntry){ms_to_ticks(25.0), kPianoTraceShown, 51, 3, 0};
 
     PianoTraceSummary s;
     assert(pianoTraceAnalyzeEntries(ge, gn, gw, disp, 4, 0, kNumer, kDenom, 120.0, &s) == 0);
@@ -190,7 +190,7 @@ static void test_fence_known_only_at_fence_done(void) {
     PianoTraceEntry disp[3] = {
         {ms_to_ticks(0.5), kPianoTraceSwapProgram, 1, 0, 10},
         {ms_to_ticks(4.5), kPianoTraceFenceDone, 10, 100, 7},
-        {ms_to_ticks(11.0), kPianoTraceShown, 10, 1, 0},
+        {ms_to_ticks(11.0), kPianoTraceShown, 10, 3, 0},
     };
     PianoTraceSummary s;
     assert(pianoTraceAnalyzeEntries(gpu, 2, 0, disp, 3, 0, kNumer, kDenom, 120.0, &s) == 0);
@@ -213,7 +213,7 @@ static void test_display_fence_intervals(void) {
     PianoTraceEntry disp[] = {
         {ms_to_ticks(1), kPianoTraceSwapProgram, 1, UINT32_MAX, 10},
         {ms_to_ticks(10), kPianoTraceFenceDone, 10, 1, 7},
-        {ms_to_ticks(11), kPianoTraceShown, 10, 1, 0},
+        {ms_to_ticks(11), kPianoTraceShown, 10, 3, 0},
     };
     PianoTraceSummary s;
     assert(pianoTraceAnalyzeEntries(gpu, 4, 0, disp, 3, 0, kNumer, kDenom, 120, &s) == 0);
@@ -255,7 +255,24 @@ static void test_display_fence_intervals(void) {
     assert(s.shown_frames == 1 && !s.gpu_render_ms.n);
 }
 
+/* The pointer moves at every refresh, over frames at every second one. */
+static void test_pointer_moves_are_no_frames(void) {
+    PianoTraceEntry disp[2 * 24];
+    size_t n = 0;
+    for (uint32_t i = 0; i < 24; ++i) {
+        const double t = 10.0 + i * 1000.0 / 120.0;
+        disp[n++] = (PianoTraceEntry){ms_to_ticks(t - 5.0), kPianoTraceSwapProgram, i, 0, i + 1};
+        disp[n++] = (PianoTraceEntry){ms_to_ticks(t), kPianoTraceShown, i + 1, i % 2 ? 5 : 7, 0};
+    }
+    PianoTraceSummary s;
+    assert(pianoTraceAnalyzeEntries(NULL, 0, 0, disp, n, 0, kNumer, kDenom, 120.0, &s) == 0);
+    assert(s.shown_frames == 12 && s.flipped_frames == 12 && approx(s.avg_fps, 60.0, 0.1));
+    assert(s.frame_ms.n == 11 && approx(s.frame_ms.min_v, 1000.0 / 60.0, 0.01) && s.program_to_shown_ms.n == 12);
+    assert(s.pointer_updates == 24 && s.pointer_ms.n == 23 && approx(s.pointer_ms.max_v, 1000.0 / 120.0, 0.01));
+}
+
 int main(void) {
+    test_pointer_moves_are_no_frames();
     test_display_fence_intervals();
     test_pipeline_decomposition();
     test_ring_wrap_and_fence_wrap();

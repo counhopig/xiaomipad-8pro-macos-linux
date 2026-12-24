@@ -27,11 +27,13 @@ typedef struct PianoTraceSummary {
     uint64_t flipped_frames;
     uint64_t copied_frames;
     uint64_t long_frames;
+    uint64_t pointer_updates;
     double long_frame_pct;
     double long_frame_threshold_ms;
     uint64_t gpu_retire_irq;
     uint64_t gpu_retire_polled;
     PianoDist frame_ms;
+    PianoDist pointer_ms;
     PianoDist submit_to_program_ms;
     PianoDist gpu_render_ms;
     PianoDist gpu_prior_overlap_ms;
@@ -196,7 +198,7 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
     if (refresh_hz <= 0.0) refresh_hz = 120.0;
     out->long_frame_threshold_ms = (2000.0 / refresh_hz);
 
-    PianoVec v_prior = {0}, v_tail = {0};
+    PianoVec v_prior = {0}, v_tail = {0}, v_pointer = {0};
     PianoVec v_frame = {0}, v_s2p = {0}, v_gpu = {0}, v_fwait = {0};
     PianoVec v_f2f = {0}, v_flip = {0}, v_latch_us = {0}, v_p2s = {0}, v_s2s = {0}, v_gfreq = {0};
 
@@ -242,7 +244,7 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
     memset(contents, 0, sizeof(contents));
     size_t swap_cursor = 0, content_cursor = 0;
 
-    uint64_t first_shown_t = 0, last_shown_t = 0;
+    uint64_t first_shown_t = 0, last_shown_t = 0, last_pointer_t = 0;
     for (size_t i = 0; i < n_disp; ++i) {
         const PianoTraceEntry *e = &disp[i];
         if (e->kind == kPianoTraceSwapSubmit) {
@@ -296,8 +298,14 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
                     c->has_latch_us = 1;
                 }
             } else if (e->kind == kPianoTraceShown) {
+                if (e->b & 4u) {
+                    ++out->pointer_updates;
+                    if (last_pointer_t) pianoVecPush(&v_pointer, pianoTicksToMs(e->t - last_pointer_t, numer, denom));
+                    last_pointer_t = e->t;
+                }
+                if (!(e->b & 2u)) continue;   // the pointer alone: no frame
                 ++out->shown_frames;
-                if (e->b) ++out->flipped_frames; else ++out->copied_frames;
+                if (e->b & 1u) ++out->flipped_frames; else ++out->copied_frames;
                 if (last_shown_t && e->t >= last_shown_t) {
                     double dt_ms = pianoTicksToMs(e->t - last_shown_t, numer, denom);
                     pianoVecPush(&v_frame, dt_ms);
@@ -364,6 +372,7 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
     if (v_frame.len > 0) out->long_frame_pct = 100.0 * (double)out->long_frames / (double)v_frame.len;
 
     pianoComputeDist(v_frame.data, v_frame.len, &out->frame_ms);
+    pianoComputeDist(v_pointer.data, v_pointer.len, &out->pointer_ms);
     pianoComputeDist(v_s2p.data, v_s2p.len, &out->submit_to_program_ms);
     pianoComputeDist(v_gpu.data, v_gpu.len, &out->gpu_render_ms);
     pianoComputeDist(v_prior.data, v_prior.len, &out->gpu_prior_overlap_ms);
@@ -377,7 +386,7 @@ static inline int pianoTraceAnalyzeEntries(const PianoTraceEntry *gpu, size_t n_
     pianoComputeDist(v_gfreq.data, v_gfreq.len, &out->gpu_freq_mhz);
 
     free(subs); free(rets);
-    pianoVecFree(&v_prior); pianoVecFree(&v_tail);
+    pianoVecFree(&v_prior); pianoVecFree(&v_tail); pianoVecFree(&v_pointer);
     pianoVecFree(&v_frame); pianoVecFree(&v_s2p); pianoVecFree(&v_gpu); pianoVecFree(&v_fwait);
     pianoVecFree(&v_f2f); pianoVecFree(&v_flip); pianoVecFree(&v_latch_us);
     pianoVecFree(&v_p2s); pianoVecFree(&v_s2s); pianoVecFree(&v_gfreq);
@@ -400,11 +409,13 @@ static inline void pianoPrintTraceSummaryJson(FILE *fp, const PianoTraceSummary 
             (unsigned long long)s->shown_frames, (unsigned long long)s->flipped_frames, (unsigned long long)s->copied_frames);
     fprintf(fp, "  \"long_frames\": %llu, \"long_frame_pct\": %.3f, \"long_frame_threshold_ms\": %.3f,\n",
             (unsigned long long)s->long_frames, s->long_frame_pct, s->long_frame_threshold_ms);
+    fprintf(fp, "  \"pointer_updates\": %llu,\n", (unsigned long long)s->pointer_updates);
     fprintf(fp, "  \"gpu_retire_irq\": %llu, \"gpu_retire_polled\": %llu,\n",
             (unsigned long long)s->gpu_retire_irq, (unsigned long long)s->gpu_retire_polled);
     fprintf(fp, "  \"gpu_avg_busy_permille\": %.1f, \"gpu_freq_samples\": %llu,\n",
             s->gpu_avg_busy_permille, (unsigned long long)s->gpu_freq_samples);
     pianoPrintDistJson(fp, "frame_ms", &s->frame_ms, 1);
+    pianoPrintDistJson(fp, "pointer_ms", &s->pointer_ms, 1);
     pianoPrintDistJson(fp, "submit_to_program_ms", &s->submit_to_program_ms, 1);
     pianoPrintDistJson(fp, "gpu_render_ms", &s->gpu_render_ms, 1);
     pianoPrintDistJson(fp, "gpu_prior_overlap_ms", &s->gpu_prior_overlap_ms, 1);
