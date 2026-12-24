@@ -184,9 +184,23 @@ class CoverPower {
   bool shouldSendTouchpadOff(bool lidClosed) const { return lidClosed && !keyboardAsleep_ && touchpadSent_ != 0; }
   bool shouldReplayTouchpad(bool lidClosed) const
   {
-    return !keyboardAsleep_ && running_ && (lidClosed ? touchpadSent_ != 0 : touchpadSent_ == 0);
+    return !keyboardAsleep_ && running_ && (lidClosed ? touchpadSent_ != 0 : (touchpadSent_ == 0 || touchpadOffByLid_));
   }
-  void noteTouchpadSent(uint8_t value) { touchpadSent_ = value ? 1 : 0; }
+  bool shouldRestoreTouchpadOnUnblank(int hall, uint32_t configuredTouchpad) const
+  {
+    return hall != 0 && (touchpadOffByLid_ || (configuredTouchpad == 1 && touchpadSent_ != 1));
+  }
+  void noteTouchpadOffByLid()
+  {
+    touchpadSent_ = 0;
+    touchpadOffByLid_ = true;
+  }
+  void noteTouchpadSent(uint8_t value)
+  {
+    touchpadSent_ = value ? 1 : 0;
+    if (value) touchpadOffByLid_ = false;
+  }
+  bool touchpadOffByLid() const { return touchpadOffByLid_; }
   int8_t touchpadSent() const { return touchpadSent_; }
   void resetTouchpadSent() { touchpadSent_ = -1; }
   static bool releasesInput(Step step) { return step == Step::release || step == Step::blank; }
@@ -251,6 +265,7 @@ class CoverPower {
     if (!connectedBit(state) || wasDetached) {
       keyboardAsleep_ = false;
       touchpadSent_ = -1;
+      touchpadOffByLid_ = false;
     }
     if (!connectedBit(state) || next == KeyboardLink::ok) {
       retry_ = false;
@@ -310,7 +325,7 @@ class CoverPower {
     return Step::none;
   }
   bool enabled_ = false, running_ = true, asleep_ = false, early_ = false;
-  bool quietEnabled_ = false, keyboardAsleep_ = false, lidClosed_ = false;
+  bool quietEnabled_ = false, keyboardAsleep_ = false, lidClosed_ = false, touchpadOffByLid_ = false;
   int8_t touchpadSent_ = -1;
   uint64_t lastEdgeMs_ = 0;
   KeyboardLink link_ = KeyboardLink::detached;

@@ -1119,10 +1119,10 @@ void PianoKeyboard::acceptHall(int level, uint64_t now, const char *when)
         ReadyWait::run([] { return level(kIrq); }, [](unsigned ms) { IOSleep(ms); });
       }
       if (sendCommand(kCmdTouchpad, 0, wasBlanked ? "touchpad off (lid closed while blanked)" : "touchpad off (lid closed)"))
-        fCover.noteTouchpadSent(0);
+        fCover.noteTouchpadOffByLid();
       if (wasBlanked) drive(kSleep, false);
     }
-  } else if (fHall == 1 && gArgs.touchpad == 1 && fCover.shouldReplayTouchpad(false)) {
+  } else if (fHall == 1 && (gArgs.touchpad == 1 || fCover.touchpadOffByLid()) && fCover.shouldReplayTouchpad(false)) {
     if (sendCommand(kCmdTouchpad, 1, "touchpad on (lid open)")) fCover.noteTouchpadSent(1);
   }
 }
@@ -1499,12 +1499,15 @@ bool PianoKeyboard::sendAttachCommands(int light, uint8_t state, const char **at
   // Keep tracing replies even if the refresh changes the raw attach byte.
   fAndroidAttachTrace |= android;
   Command list[kMaxAttachCommands];
-  const uint32_t touchpad = fHall == 0 ? 0u : gArgs.touchpad;
+  const uint32_t touchpad = fHall == 0 ? 0u : (fCover.touchpadOffByLid() && gArgs.touchpad == 2 ? 1u : gArgs.touchpad);
   const unsigned n = attachCommands(fCaps, touchpad, light < 0 ? 101u : uint32_t(light), list, state);
   bool sent = true;
   for (unsigned i = 0; i < n; ++i) {
     const bool ok = sendCommand(list[i], android);
-    if (ok && list[i].cmd == kCmdTouchpad) fCover.noteTouchpadSent(list[i].value);
+    if (ok && list[i].cmd == kCmdTouchpad) {
+      if (fHall == 0) fCover.noteTouchpadOffByLid();
+      else fCover.noteTouchpadSent(list[i].value);
+    }
     if (attachQuery && list[i].cmd == kCmdQueryAttach) *attachQuery = ok ? "0xa1 = 1 sent" : "0xa1 = 1 write failed";
     sent = sent && ok;
   }
@@ -1768,8 +1771,8 @@ void PianoKeyboard::dispatch(const Report &r)
       note("cover power report: 0x28 = %d (%s)", sleepState, sleepState ? "awake" : "asleep");
     if (wasAsleep && sleepState == 1 && fCover.running() && fHall >= 0) {
       if (fHall == 0 && fCover.shouldSendTouchpadOff(true)) {
-        if (sendCommand(kCmdTouchpad, 0, "touchpad off (cover wake, lid closed)")) fCover.noteTouchpadSent(0);
-      } else if (fHall == 1 && gArgs.touchpad == 1 && fCover.shouldReplayTouchpad(false)) {
+        if (sendCommand(kCmdTouchpad, 0, "touchpad off (cover wake, lid closed)")) fCover.noteTouchpadOffByLid();
+      } else if (fHall == 1 && (gArgs.touchpad == 1 || fCover.touchpadOffByLid()) && fCover.shouldReplayTouchpad(false)) {
         if (sendCommand(kCmdTouchpad, 1, "touchpad on (cover wake, lid open)")) fCover.noteTouchpadSent(1);
       }
     }
@@ -2043,7 +2046,7 @@ void PianoKeyboard::blank(const char *why)
     return;
   }
   if (fCover.shouldSendTouchpadOff(fHall == 0)) {
-    if (sendCommand(kCmdTouchpad, 0, "touchpad off (blank, lid closed)")) fCover.noteTouchpadSent(0);
+    if (sendCommand(kCmdTouchpad, 0, "touchpad off (blank, lid closed)")) fCover.noteTouchpadOffByLid();
   }
   const bool sent = sendCommand(kCmdKeyboardPower, 0, "keyboard power off (blank)");
   drive(kSleep, false);
@@ -2065,7 +2068,11 @@ void PianoKeyboard::unblank(const char *why, bool retry)
     if (fCover.retryPending() && !__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE) && pianodisplay::readState(fDisplay) == 1) {
       sendCommand(kCmdKeyboardPower, 1, "keyboard power on (link retry)");
       sendCommand(kCmdQueryAttach, 1, "refresh cover attach state (link retry)");
-      if (fHall == 0 && sendCommand(kCmdTouchpad, 0, "touchpad off (link retry, lid closed)")) fCover.noteTouchpadSent(0);
+      if (fHall == 0) {
+        if (sendCommand(kCmdTouchpad, 0, "touchpad off (link retry, lid closed)")) fCover.noteTouchpadOffByLid();
+      } else if (fCover.shouldRestoreTouchpadOnUnblank(fHall, gArgs.touchpad)) {
+        if (sendCommand(kCmdTouchpad, 1, "touchpad on (link retry, lid open)")) fCover.noteTouchpadSent(1);
+      }
       fKeepaliveMs = nowMs() + 12000;
     }
     return;
@@ -2077,7 +2084,11 @@ void PianoKeyboard::unblank(const char *why, bool retry)
     sent = sendAttachCommands(fBacklight.attach(nowMs()), fAttachByte, &attachQuery);
   } else {
     sent = sendCommand(kCmdKeyboardPower, 1, "keyboard power on (unblank)");
-    if (fHall == 0 && sendCommand(kCmdTouchpad, 0, "touchpad off (unblank, lid closed)")) fCover.noteTouchpadSent(0);
+    if (fHall == 0) {
+      if (sendCommand(kCmdTouchpad, 0, "touchpad off (unblank, lid closed)")) fCover.noteTouchpadOffByLid();
+    } else if (fCover.shouldRestoreTouchpadOnUnblank(fHall, gArgs.touchpad)) {
+      if (sendCommand(kCmdTouchpad, 1, "touchpad on (unblank, lid open)")) fCover.noteTouchpadSent(1);
+    }
   }
   fKeepaliveMs = nowMs() + 12000;
   fPoll.activity(nowMs());

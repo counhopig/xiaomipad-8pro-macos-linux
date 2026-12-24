@@ -1975,6 +1975,32 @@ static void testCoverSleepHygiene()
   cp.observeAttach(0x31);
   CHECK(!cp.keyboardAsleep());
   CHECK(cp.touchpadSent() == -1);
+
+  // Regression: lid-close (0x21=0) -> blank -> lid-open while blanked -> unblank -> must send 0x21=1.
+  CoverPower lid;
+  lid.configure(true);
+  CHECK(lid.display(1, 0) == CoverPower::Step::none);
+  CHECK(lid.shouldSendTouchpadOff(true));
+  lid.noteTouchpadOffByLid();
+  CHECK(lid.touchpadOffByLid() && lid.touchpadSent() == 0);
+  CHECK(lid.display(0, 100) == CoverPower::Step::blank);
+  CHECK(!lid.running() && lid.touchpadOffByLid());
+  // Lid opens while blanked: cannot send immediately because blanked, so flag stays set.
+  lid.setLidClosed(false);
+  CHECK(!lid.shouldReplayTouchpad(false));
+  CHECK(lid.touchpadOffByLid());
+  // Unblank clears touchpadSent_ but preserves touchpadOffByLid_ so 0x21=1 is re-sent
+  // (whether unattached, configured touchpad=1, or configured touchpad=2).
+  CHECK(lid.display(1, 200) == CoverPower::Step::unblank);
+  CHECK(lid.running() && lid.touchpadSent() == -1 && lid.touchpadOffByLid());
+  CHECK(lid.shouldRestoreTouchpadOnUnblank(1, 1));
+  CHECK(lid.shouldRestoreTouchpadOnUnblank(1, 2));
+  CHECK(!lid.shouldRestoreTouchpadOnUnblank(0, 1));
+  lid.noteTouchpadSent(1);
+  CHECK(!lid.touchpadOffByLid() && lid.touchpadSent() == 1);
+  CHECK(!lid.shouldRestoreTouchpadOnUnblank(1, 2));
+  // With explicit touchpad=0 and no lid disable, unblank must not force 0x21=1.
+  CHECK(!lid.shouldRestoreTouchpadOnUnblank(1, 0));
 }
 
 int main(int argc, char **argv)
