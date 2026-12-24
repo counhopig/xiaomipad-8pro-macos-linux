@@ -332,6 +332,35 @@ class ProductCacheTest(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (cache / 'drivers/gpu').iterdir()), [k2, k3])
         self.assertEqual(sorted(p.name for p in (cache / 'drivers/thermal').iterdir()), [k2, k3])
 
+    def test_remove_stale_tmp_does_not_leak_fd_when_locked(self):
+        import errno
+        cache = self.root / 'cache'
+        locked_tmp = cache / 'root' / '.tmp-locked-1234'
+        locked_tmp.mkdir(parents=True)
+        fd = os.open(locked_tmp, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        before = len(os.listdir('/proc/self/fd'))
+        for _ in range(100):
+            product_cache.prune(cache, keep=2)
+        after_prune = len(os.listdir('/proc/self/fd'))
+        self.assertEqual(after_prune, before)
+        self.assertTrue(locked_tmp.is_dir())
+
+        for _ in range(100):
+            product_cache._remove_stale_tmp(locked_tmp)
+        after_direct = len(os.listdir('/proc/self/fd'))
+        self.assertEqual(after_direct, before)
+        self.assertTrue(locked_tmp.is_dir())
+
+        with patch.object(product_cache.fcntl, 'flock', side_effect=OSError(errno.EIO, 'flock error')):
+            for _ in range(100):
+                product_cache._remove_stale_tmp(locked_tmp)
+        after_oserror = len(os.listdir('/proc/self/fd'))
+        self.assertEqual(after_oserror, before)
+        self.assertTrue(locked_tmp.is_dir())
+
 
 class SystemDiskStoreTest(unittest.TestCase):
     """The Android sparse image a bundle installs on the macos partition: the system disk's store, written in one pass."""

@@ -402,12 +402,9 @@ def _remove_stale_tmp(path):
     try:
         fd = os.open(path, os.O_RDONLY)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return
+        _remove_path(path)
     except OSError:
         return
-    try:
-        _remove_path(path)
     finally:
         if fd is not None:
             try:
