@@ -494,6 +494,12 @@ static void testTiming()
   // The modes' totals: 3498 x 2310 at 120 Hz (the panel driver's 969 646 kHz pixel clock), 4620 lines at 60 Hz.
   CHECK(modeHtotal(kModes[1]) == 3498 && modeVtotal(kModes[1]) == 2310 && modeVtotal(kModes[3]) == 4620);
   CHECK(uint64_t(modeHtotal(kModes[1])) * modeVtotal(kModes[1]) * 120 / 1000 == 969645);
+  // Piano 3200x2136 scanout DRAM bandwidth (Linux dpu_plane.c _dpu_plane_calc_bw, bw_inefficiency_factor=120/100).
+  CHECK(scanoutKbps(kModes[0]) == 5109350u);   // 144 Hz
+  CHECK(scanoutKbps(kModes[1]) == 4257792u);   // 120 Hz
+  CHECK(scanoutKbps(kModes[2]) == 3193344u);   // 90 Hz
+  CHECK(scanoutKbps(kModes[3]) == 4257792u);   // 60 Hz (vtotal 4620)
+  CHECK(kScanoutPeakKbps == 800000u);
 }
 
 static void testRefresh()

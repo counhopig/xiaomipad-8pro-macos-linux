@@ -40,8 +40,15 @@
 #include "DpuFlipKernel.h"
 #include "DpuPanel.h"
 #include "Sm8750DpuFlipClient.h"
+#include <Sm8750Bandwidth.h>
 
 using namespace sm8750dpu;
+
+void scanoutBandwidth(bool on)
+{
+  const Mode &mode = kModes[kBootModeIndex];
+  sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, on ? scanoutKbps(mode) : 0u, on ? kScanoutPeakKbps : 0u);
+}
 
 // The writing slices (DpuSlices.cpp).
 bool dpuSlicesWanted();
@@ -823,6 +830,7 @@ void Sm8750Dpu::run()
     if (!dpuSlicesWanted()) {
       const panel::SleepStatus st = panel::readSleepStatus(load);
       const bool active = st.intfRead && ((st.intfEn[0] & 1u) || (st.intfEn[1] & 1u));
+      scanoutBandwidth(active);
       setProperty("sm8750-display-scanout", active ? kOSBooleanTrue : kOSBooleanFalse);
     }
   }

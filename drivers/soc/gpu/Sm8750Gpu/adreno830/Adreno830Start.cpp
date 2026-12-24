@@ -25,6 +25,7 @@
 #include <Adreno830OppMax.h>
 #ifdef ADRENO830_MACOS
 #include "A830HostDdr.h"
+#include "Sm8750BandwidthVotes.h"
 #include "A830Idle.h"
 #include "A830Suspend.h"
 #endif
@@ -1400,7 +1401,7 @@ IOReturn stageSecureCx(Adreno830Device *d,Adreno830Failure *f)
         return refuse(f,A830S2StepCn0,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),d->host.last.tcs,kIOReturnIOError);
     adreno830_status_step(A830S2StepDdr);
     const uint32_t kbps=adreno830_ddr_kbps(b->knobs.ddr_boot);
-    rc=Sm8750RpmhHostDdr(&d->host,kbps);
+    rc=Sm8750RpmhHostDdr(&d->host,0u,kbps);
     recordTcs(d->host.last);
     if(rc!=Sm8750RpmhOk)
         return refuse(f,A830S2StepDdr,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),kbps,kIOReturnIOError);
@@ -1688,7 +1689,7 @@ IOReturn gmuStartOnce(Adreno830Device *d,uint8_t level,uint8_t bus,bool ifpc,Adr
     if(!d->floor_done) {
         adreno830_status_step(A830S5StepDdrFloor);
         if(b->knobs.ddr_floor<b->knobs.ddr_boot) {
-            const int rc=Sm8750RpmhHostDdr(&d->host,adreno830_ddr_kbps(b->knobs.ddr_floor));
+            const int rc=Sm8750RpmhHostDdr(&d->host,0u,adreno830_ddr_kbps(b->knobs.ddr_floor));
             if(rc!=Sm8750RpmhOk) {
                 if(fatal)*fatal=true;
                 return refuse(f,A830S5StepDdrFloor,A830ReasonRpmh,d->host.last.step,uint64_t(int64_t(rc)),
@@ -2658,11 +2659,31 @@ struct HostVotes {
 };
 bool suspendGateShut() {return g830.power_bound && g830.power_state.suspended();}
 A830HostDdrVoter gHostDdr;   /* single-point max-voter for base, underrun, and CPU host DDR floors (under HostVotes) */
+#ifndef ADRENO830_HOST_TEST
+static bool bandwidthVotesActive(void);
+static void bandwidthReportLegacyFloor(uint32_t peakKbps);
+static void bandwidthStart(const Sm8750RpmhIo *drv2,const Sm8750RpmhResources *res);
+static int bandwidthPark(bool scanning);
+static int bandwidthUnpark(void);
+static bool bandwidthSentPeak(uint32_t *peak);
+#else
+static inline bool bandwidthVotesActive(void) {return false;}
+static inline void bandwidthReportLegacyFloor(uint32_t) {}
+static inline void bandwidthStart(const Sm8750RpmhIo *,const Sm8750RpmhResources *) {}
+static inline int bandwidthPark(bool) {return Sm8750RpmhOk;}
+static inline int bandwidthUnpark(void) {return Sm8750RpmhOk;}
+static inline bool bandwidthSentPeak(uint32_t *) {return false;}
+#endif
 int applyHostDdrLocked()
 {
     const uint32_t target=gHostDdr.effective();
-    if((g830.host.held&Sm8750RpmhHeldDdr) && g830.host.ddr_kbps==target)return Sm8750RpmhOk;
-    return Sm8750RpmhHostDdr(&g830.host,target);
+    if(bandwidthVotesActive()) {
+        const uint32_t legacy=gHostDdr.underrunFloorKbps>gHostDdr.cpuFloorKbps?gHostDdr.underrunFloorKbps:gHostDdr.cpuFloorKbps;
+        bandwidthReportLegacyFloor(legacy);
+        return Sm8750RpmhOk;
+    }
+    if((g830.host.held&Sm8750RpmhHeldDdr) && g830.host.ddr_average==0u && g830.host.ddr_peak==target)return Sm8750RpmhOk;
+    return Sm8750RpmhHostDdr(&g830.host,0u,target);
 }
 #endif
 uint32_t gIdleDdrFloorKbps;   /* the host DDR vote while the GPU is not idle: S5's floor, or in mode 2 the display's (stageDcvs) */
@@ -2680,7 +2701,7 @@ IOReturn dcvsHostDdr(void *,uint32_t kbps)
     }
     return kIOReturnSuccess;
 #else
-    return Sm8750RpmhHostDdr(&g830.host,kbps)==Sm8750RpmhOk?kIOReturnSuccess:kIOReturnIOError;
+    return Sm8750RpmhHostDdr(&g830.host,0u,kbps)==Sm8750RpmhOk?kIOReturnSuccess:kIOReturnIOError;
 #endif
 }
 #ifdef ADRENO830_MACOS
@@ -2696,10 +2717,12 @@ uint32_t railVlvl(const Sm8750RpmhArc &arc,uint32_t hlvl) {return hlvl<arc.count
 void idleEvent(A830IdleEvent event)
 {
     const Sm8750RpmhHost &h=g830.host;
-    event.ddrKbps=h.ddr_kbps;
+    uint32_t ddr=h.ddr_peak;
+    (void)bandwidthSentPeak(&ddr);
+    event.ddrKbps=ddr;
     event.ddrLevel=0;
     for(uint8_t level=0;g830.board && level<g830.board->ddr_levels;++level)
-        if(adreno830_ddr_kbps(level)==h.ddr_kbps)event.ddrLevel=level;
+        if(adreno830_ddr_kbps(level)==ddr)event.ddrLevel=level;
     event.cxVlvl=h.res?railVlvl(h.res->cx,h.cx_hlvl):0;
     event.mxVlvl=h.res?railVlvl(h.res->mx,h.mx_hlvl):0;
     adreno830_board_idle_event(&event);
@@ -2709,22 +2732,29 @@ void idleEvent(A830IdleEvent event)
  * = the boot level). Every one of them goes through Sm8750RpmhWriteActive, which takes the DRV-2 lock, as for every vote of this driver. */
 int idleVotesDown()
 {
-    const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
+    int rc=Sm8750RpmhOk;
     const uint32_t prev=gHostDdr.baseFloorKbps;
-    if(floor && floor<gHostDdr.baseFloorKbps)gHostDdr.baseFloorKbps=floor;
-    int rc=applyHostDdrLocked();
-    if(rc!=Sm8750RpmhOk)gHostDdr.baseFloorKbps=prev;
-    if(!rc)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl);
+    if(!bandwidthVotesActive()) {
+        const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
+        if(floor && floor<gHostDdr.baseFloorKbps)gHostDdr.baseFloorKbps=floor;
+        rc=applyHostDdrLocked();
+        if(rc!=Sm8750RpmhOk)gHostDdr.baseFloorKbps=prev;
+    }
+    /* Stage A safety on piano: keep MX at the same rail level (NOM_L1 0x140 default) until MX LOW_SVS 0x40 is hardware-validated. */
+    if(!rc)rc=Sm8750RpmhHostRailsIdle(&g830.host,gIdle.railVlvl,gIdle.railVlvl);
     return rc;
 }
 int idleVotesUp()
 {
     const Adreno830Board *b=g830.board;
     int rc=Sm8750RpmhHostRails(&g830.host,int(b->knobs.rails));
-    const uint32_t prev=gHostDdr.baseFloorKbps;
-    gHostDdr.baseFloorKbps=gIdleDdrFloorKbps;
-    const int ddr=applyHostDdrLocked();
-    if(ddr!=Sm8750RpmhOk)gHostDdr.baseFloorKbps=prev;
+    int ddr=Sm8750RpmhOk;
+    if(!bandwidthVotesActive()) {
+        const uint32_t prev=gHostDdr.baseFloorKbps;
+        gHostDdr.baseFloorKbps=gIdleDdrFloorKbps;
+        ddr=applyHostDdrLocked();
+        if(ddr!=Sm8750RpmhOk)gHostDdr.baseFloorKbps=prev;
+    }
     return rc?rc:ddr;
 }
 uint64_t dcvsIdleTick(void *,uint64_t now,bool quiet,uint64_t lastSubmit)
@@ -2864,14 +2894,15 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
      * this thread still owns the host votes. A failed vote keeps the boot vote (the line says so). */
     if(gIdle.mode>=2 && !(b->flags&(1u<<Adreno830KnobDdrFloor))) {
         const uint32_t floor=adreno830_ddr_kbps(gIdle.ddrLevel);
-        if(floor && floor<d->host.ddr_kbps) {
+        if(floor && floor<d->host.ddr_peak) {
             A830IdleEvent e{};e.kind=A830IdleEventFloor;
-            e.result=Sm8750RpmhHostDdr(&d->host,floor);
+            e.result=Sm8750RpmhHostDdr(&d->host,0u,floor);
             if(e.result==Sm8750RpmhOk)gIdleDdrFloorKbps=config.hostFloorKbps=floor;
             idleEvent(e);
         }
     }
     gHostDdr.reset(gIdleDdrFloorKbps);
+    bandwidthStart(d->host.drv2,d->host.res);
     /* When the host DDR floor sits below level 7 (e.g. idle_ddr_level=5 = 6.67 GB/s shared with 3.3-4.3 GB/s
      * 120 Hz DPU scanout), hold active GMU DDR votes at least at level 7 (10.69 GB/s) so 160-660 MHz OPPs
      * are not bandwidth-starved; A830Dcvs drops it once idle_ sets after idleMs (64 ms). */
@@ -3002,13 +3033,14 @@ bool adreno830_running(void) {return __atomic_load_n(&g830.running,__ATOMIC_ACQU
 /* ===== UniXNU-piano: the system suspend (A830Suspend.h, sm8750-gpu-suspend=1) ================================================= */
 namespace {
 /* The host votes as the suspend found them at PreSleep, put back at PostResume (or kOn). */
-struct SuspendSaved {bool valid;uint32_t held,mx,cx,ddr;} gSaved;
+struct SuspendSaved {bool valid;uint32_t held,mx,cx,ddr_avg,ddr_peak;} gSaved;
 /* (os() here, inside the unnamed namespace: at file scope the kernel's namespace os makes the name ambiguous) */
 void suspendSleepUs(uint32_t us) {os().sleep_us(us);}
 void reportVotes(A830SuspendReport *r,bool after)
 {
     const Sm8750RpmhHost &h=g830.host;
-    const uint32_t ddr=h.held&Sm8750RpmhHeldDdr?h.ddr_kbps:0;
+    uint32_t ddr=h.held&Sm8750RpmhHeldDdr?h.ddr_peak:0;
+    (void)bandwidthSentPeak(&ddr);
     const uint32_t cx=h.res && (h.held&Sm8750RpmhHeldRails)?railVlvl(h.res->cx,h.cx_hlvl):0;
     const uint32_t mx=h.res && (h.held&Sm8750RpmhHeldRails)?railVlvl(h.res->mx,h.mx_hlvl):0;
     if(after) {r->ddrAfter=ddr;r->cxAfter=cx;r->mxAfter=mx;}
@@ -3064,11 +3096,13 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     HostVotes votes;
     const uint64_t begin=nowUs();
     reportVotes(r,false);
-    gSaved={true,h.held,h.mx_hlvl,h.cx_hlvl,h.ddr_kbps};
+    gSaved={true,h.held,h.mx_hlvl,h.cx_hlvl,h.ddr_average,h.ddr_peak};
     int rc=Sm8750RpmhOk;
-    if(h.held&Sm8750RpmhHeldDdr) {
-        const uint32_t ddr=A830SuspendDdrKbps(h.ddr_kbps,scanout,adreno830_ddr_kbps(config->ddrFloorLevel));
-        if(ddr!=h.ddr_kbps)rc=Sm8750RpmhHostDdr(&h,ddr);
+    if(bandwidthVotesActive()) {
+        rc=bandwidthPark(scanout!=A830ScanoutStopped);
+    } else if(h.held&Sm8750RpmhHeldDdr) {
+        const uint32_t ddr=A830SuspendDdrKbps(h.ddr_peak,scanout,adreno830_ddr_kbps(config->ddrFloorLevel));
+        if(ddr!=h.ddr_peak || h.ddr_average!=0u)rc=Sm8750RpmhHostDdr(&h,0u,ddr);
     }
     if(!rc && (h.held&Sm8750RpmhHeldRails)) {
         const uint32_t vlvl=A830SuspendRailVlvl(config->railVlvl,scanout);
@@ -3079,7 +3113,9 @@ extern "C" int32_t adreno830_suspend_votes(uint8_t scanout,const A830SuspendConf
     if(rc) {
         /* What went down comes back (rails first, then the DDR), best effort; the suspend goes on with the votes as they were. */
         (void)Sm8750RpmhHostRailsSet(&h,gSaved.mx,gSaved.cx);
-        if((gSaved.held&Sm8750RpmhHeldDdr) && h.ddr_kbps!=gSaved.ddr)(void)Sm8750RpmhHostDdr(&h,gSaved.ddr);
+        if(bandwidthVotesActive()) (void)bandwidthUnpark();
+        else if((gSaved.held&Sm8750RpmhHeldDdr) && (h.ddr_average!=gSaved.ddr_avg || h.ddr_peak!=gSaved.ddr_peak))
+            (void)Sm8750RpmhHostDdr(&h,gSaved.ddr_avg,gSaved.ddr_peak);
         gSaved.valid=false;
         r->rpmh=rc;r->result=kIOReturnIOError;
     }
@@ -3101,7 +3137,11 @@ extern "C" int32_t adreno830_resume_votes(A830SuspendReport *report)
     const uint64_t begin=nowUs();
     reportVotes(r,false);
     int rc=Sm8750RpmhHostRailsSet(&h,gSaved.mx,gSaved.cx);
-    if(!rc && (gSaved.held&Sm8750RpmhHeldDdr) && h.ddr_kbps!=gSaved.ddr)rc=Sm8750RpmhHostDdr(&h,gSaved.ddr);
+    if(!rc) {
+        if(bandwidthVotesActive()) rc=bandwidthUnpark();
+        else if((gSaved.held&Sm8750RpmhHeldDdr) && (h.ddr_average!=gSaved.ddr_avg || h.ddr_peak!=gSaved.ddr_peak))
+            rc=Sm8750RpmhHostDdr(&h,gSaved.ddr_avg,gSaved.ddr_peak);
+    }
     if(!rc)gSaved.valid=false;
     r->rpmh=rc;r->result=rc?kIOReturnIOError:kIOReturnSuccess;
     r->votesUs=uint32_t(nowUs()-begin);
@@ -3181,6 +3221,76 @@ extern "C" const A830RsccSnap *adreno830_last_rscc_snap(void)
     const A830RsccSnap &s=g830.power_state.lastRsccSnap();
     return s.valid?&s:nullptr;
 }
+#ifndef ADRENO830_HOST_TEST
+namespace {
+struct KernelBandwidthState {
+    Sm8750BandwidthVotes votes{};
+    Sm8750RpmhHost host{};
+    IOLock *mutex=nullptr;
+    IOSimpleLock *spin=nullptr;
+    A830Call *nowCall=nullptr,*laterCall=nullptr;
+};
+constinit KernelBandwidthState gBw;
+
+void bwCall(void *ctx,void *) {static_cast<KernelBandwidthState *>(ctx)->votes.settle();}
+uint64_t bwNow(void *) {return a830Now();}
+uint64_t bwNsToAbs(void *,uint64_t ns) {return a830NsToAbs(ns);}
+void bwMutexLock(void *ctx) {IOLockLock(static_cast<KernelBandwidthState *>(ctx)->mutex);}
+void bwMutexUnlock(void *ctx) {IOLockUnlock(static_cast<KernelBandwidthState *>(ctx)->mutex);}
+uintptr_t bwSpinLock(void *ctx) {return uintptr_t(IOSimpleLockLockDisableInterrupt(static_cast<KernelBandwidthState *>(ctx)->spin));}
+void bwSpinUnlock(void *ctx,uintptr_t state)
+{IOSimpleLockUnlockEnableInterrupt(static_cast<KernelBandwidthState *>(ctx)->spin,IOInterruptState(state));}
+void bwCallNow(void *ctx) {a830CallEnter(static_cast<KernelBandwidthState *>(ctx)->nowCall);}
+void bwCallDelayed(void *ctx,uint64_t deadline) {a830CallEnterDelayed(static_cast<KernelBandwidthState *>(ctx)->laterCall,deadline);}
+void bwCallCancel(void *ctx) {a830CallCancel(static_cast<KernelBandwidthState *>(ctx)->laterCall);}
+int bwSend(void *ctx,uint32_t avg,uint32_t peak)
+{return Sm8750RpmhHostDdr(&static_cast<KernelBandwidthState *>(ctx)->host,avg,peak);}
+}
+static bool bandwidthVotesActive(void) {return gBw.votes.active();}
+static void bandwidthReportLegacyFloor(uint32_t peakKbps)
+{gBw.votes.need(SM8750_BANDWIDTH_UNDERRUN,{0u,peakKbps});}
+static void bandwidthStart(const Sm8750RpmhIo *drv2,const Sm8750RpmhResources *res)
+{
+    if(!drv2 || !res || gBw.votes.active())return;
+    gBw.mutex=IOLockAlloc();
+    gBw.spin=IOSimpleLockAlloc();
+    gBw.nowCall=a830CallAllocate(bwCall,&gBw);
+    gBw.laterCall=a830CallAllocate(bwCall,&gBw);
+    if(!gBw.mutex || !gBw.spin || !gBw.nowCall || !gBw.laterCall)return;
+    Sm8750RpmhHostInit(&gBw.host,drv2,res);
+    const Sm8750BandwidthEnv env={&gBw,bwNow,bwNsToAbs,bwMutexLock,bwMutexUnlock,bwSpinLock,bwSpinUnlock,
+                                  bwCallNow,bwCallDelayed,bwCallCancel,bwSend};
+    (void)gBw.votes.start(env);
+}
+static int bandwidthPark(bool scanning) {return gBw.votes.park(scanning);}
+static int bandwidthUnpark(void) {return gBw.votes.unpark();}
+static bool bandwidthSentPeak(uint32_t *peak)
+{
+    if(!gBw.votes.active())return false;
+    const auto r=gBw.votes.report();
+    if(peak)*peak=r.sent.peak;
+    return true;
+}
+extern "C" void sm8750_bandwidth(unsigned user,uint32_t average_kbps,uint32_t peak_kbps)
+{gBw.votes.need(user,{average_kbps,peak_kbps});}
+extern "C" int sm8750_bandwidth_settle(void) {return gBw.votes.settle();}
+extern "C" void adreno830_bandwidth_report(uint32_t *avgKbps,uint32_t *peakKbps,uint32_t *raised,uint32_t *lowered,
+                                           uint32_t *failed,bool *parked,uint32_t *userAvg,uint32_t *userPeak)
+{
+    const auto r=gBw.votes.report();
+    if(avgKbps)*avgKbps=r.sent.average;
+    if(peakKbps)*peakKbps=r.sent.peak;
+    if(raised)*raised=r.raised;
+    if(lowered)*lowered=r.lowered;
+    if(failed)*failed=r.failed;
+    if(parked)*parked=r.parked;
+    for(unsigned u=0;u<SM8750_BANDWIDTH_USERS;++u) {
+        const auto need=gBw.votes.needOf(u);
+        if(userAvg)userAvg[u]=need.average;
+        if(userPeak)userPeak[u]=need.peak;
+    }
+}
+#endif
 #endif
 
 #ifdef ADRENO830_HOST_TEST

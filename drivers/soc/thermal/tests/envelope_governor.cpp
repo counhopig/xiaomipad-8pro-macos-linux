@@ -686,6 +686,21 @@ void testCpuDdrVoterAndVote()
 
 }  // namespace
 
+void testMemorySteps()
+{
+    CHECK(governor::memoryKbps(0, 748800u) == 547u * 4000u);
+    CHECK(governor::memoryKbps(0, 960000u) == 1353u * 4000u);
+    CHECK(governor::memoryKbps(0, 1785600u) == 2092u * 4000u);
+    CHECK(governor::memoryKbps(0, 2572800u) == 3187u * 4000u);
+    CHECK(governor::memoryKbps(0, 3532800u) == 3686u * 4000u);
+    CHECK(governor::memoryKbps(1, 614400u) == 547u * 4000u);
+    CHECK(governor::memoryKbps(1, 1689600u) == 2092u * 4000u);
+    CHECK(governor::memoryKbps(1, 2841600u) == 3686u * 4000u);
+    CHECK(governor::memoryKbps(1, 3513600u) == 4224u * 4000u);
+    CHECK(governor::memoryKbps(1, 4320000u) == 4761u * 4000u);
+    std::printf("PASS: governor memory steps (memlat table)\n");
+}
+
 int main()
 {
     testCpuFullSpeedBelowPassiveTrip();
@@ -713,6 +728,7 @@ int main()
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     testCpuDdrVoterAndVote();
+    testMemorySteps();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
     return 0;

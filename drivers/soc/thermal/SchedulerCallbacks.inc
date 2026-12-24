@@ -42,6 +42,10 @@ struct FcGuard {
 };
 // The scheduler keeps 64 bytes per thread for the controller (osfmk/arm/thread.h perfcontrol_state).
 static_assert(sizeof(governor::ThreadLoad) <= 64, "perfcontrol state");
+void setFrequency(unsigned d, uint32_t khz) {
+    __atomic_store_n(&schedState.curKhz[d], khz, __ATOMIC_RELEASE);
+    sm8750_bandwidth(SM8750_BANDWIDTH_CPU0 + d, 0u, governor::memoryKbps(d, khz));
+}
 governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
     return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
         static_cast<governor::ThreadLoad *>(thread->perfctl_state) : nullptr;
@@ -83,7 +87,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
-            __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
+            setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
         }
@@ -138,7 +142,7 @@ void boostInputNow() {
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
                                                 mach_absolute_time, governor::FastRequest::RiseOnly);
         if (appliedTarget >= 0) {
-            __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
+            setFrequency(d, dom.levels[appliedTarget].khz);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
         }
     }

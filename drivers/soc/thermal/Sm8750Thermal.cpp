@@ -20,6 +20,7 @@
 #include <sys/reboot.h>
 #include <sys/sysctl.h>
 #include <machine/machine_routines.h>
+#include <Sm8750Bandwidth.h>
 #include <Sm8750DisplayFollow.h>
 #include "Scmi.h"
 #include "PmicAdc.h"
@@ -154,16 +155,6 @@ bool gpuCeiling(unsigned khz) {
     service->release();
     return ret == kIOReturnSuccess;
 }
-bool gpuDdrFloor(uint32_t kbps) {
-    auto *matching = IOService::serviceMatching("Sm8750Gpu");
-    auto *service = matching ? IOService::copyMatchingService(matching) : nullptr;
-    OSSafeReleaseNULL(matching);
-    if (!service) return false;
-    auto ret = service->callPlatformFunction("sm8750-ddr-floor", false,
-                           reinterpret_cast<void *>(uintptr_t(kbps)), nullptr, nullptr, nullptr);
-    service->release();
-    return ret == kIOReturnSuccess;
-}
 }
 // The last good reading of the connector thermistor `name` (board.toml [thermal]) and its uptime in ms: 0, or -61 for
 // a channel without one (not read yet, or failed for the boot), -2 for a name that is not a connector.
@@ -204,7 +195,6 @@ class Sm8750Thermal : public IOService {
     int hottestDeciC[3] = {-2049, -2049, -2049};   // the passive zones of CPU cluster 0, CPU cluster 1 and the GPU
     envelope::GpuVote gpuVote{};
     envelope::CpuDdrVoter cpuDdrVoter{};
-    envelope::CpuDdrVote cpuDdrVote{};
     sm8750display::Follow displayFollow;
     int publishedThermalState = -1;
     uint32_t publishedWarningLevel = UINT32_MAX;
@@ -476,7 +466,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
             }
             const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
             if (committed >= 0) {
-                __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
+                setFrequency(d, dom.levels[committed].khz);
                 if (!critical || applied[d] != committed)
                     __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
                 applied[d] = committed;
@@ -491,7 +481,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
             if (!status) {
                 applied[d] = int(ceiling);
                 __atomic_store_n(&ds.nextLevel, ceiling, __ATOMIC_RELEASE);
-                __atomic_store_n(&schedState.curKhz[d], dom.levels[ceiling].khz, __ATOMIC_RELEASE);
+                setFrequency(d, dom.levels[ceiling].khz);
                 __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             }
         }
@@ -600,8 +590,7 @@ void Sm8750Thermal::poll() {
         }
         publishThermalPressure(envelope::Stage::Critical, speedPct, piano::criticalMilliC / 100);
         cpuDdrVoter.step(0u, 0u, true);
-        cpuDdrVote.update(0u, gpuDdrFloor);
-        setProperty("cpu-ddr-floor-kbps", cpuDdrVote.acceptedKbps, 32);
+        setProperty("cpu-ddr-floor-kbps", 0ULL, 32);
         adreno830_dcvs_park();
         if (!halting) {
             halting = true;
@@ -653,20 +642,15 @@ void Sm8750Thermal::poll() {
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
     const envelope::Stage stage = zones.stage();
-    const bool suppressCpuDdr = __atomic_load_n(&lowPower, __ATOMIC_RELAXED) ||
-                                stage >= envelope::Stage::Serious ||
-                                displayFollow.dark();
-    const uint32_t cpuDdrTarget = cpuDdrVoter.step(
-        __atomic_load_n(&schedState.curKhz[0], __ATOMIC_RELAXED),
-        __atomic_load_n(&schedState.curKhz[1], __ATOMIC_RELAXED),
-        suppressCpuDdr);
-    cpuDdrVote.update(cpuDdrTarget, gpuDdrFloor);
-    setProperty("cpu-ddr-floor-kbps", cpuDdrVote.acceptedKbps, 32);
+    const uint32_t cpu0Bw = governor::memoryKbps(0u, __atomic_load_n(&schedState.curKhz[0], __ATOMIC_RELAXED));
+    const uint32_t cpu1Bw = governor::memoryKbps(1u, __atomic_load_n(&schedState.curKhz[1], __ATOMIC_RELAXED));
+    const uint32_t cpuDdrPeak = cpu0Bw > cpu1Bw ? cpu0Bw : cpu1Bw;
+    setProperty("cpu-ddr-floor-kbps", cpuDdrPeak, 32);
     publishThermalPressure(stage, speedPct, peakCpu);
     if (doLog)
         IOLog("Sm8750Thermal: thermal state %d (CPU %d/%d deci-C, states %u/%u; GPU %d deci-C, state %u, %u kHz; CPU DDR %u kBps)\n",
               sm8750_thermal_state, hottestDeciC[0], hottestDeciC[1], zones.cdev[0].state, zones.cdev[1].state,
-              hottestDeciC[2], gpuState, gpuCap, cpuDdrVote.acceptedKbps);
+              hottestDeciC[2], gpuState, gpuCap, cpuDdrPeak);
     timer->setTimeoutMS(kThermalPeriodMs);
 }
 
@@ -731,7 +715,7 @@ bool Sm8750Thermal::prepareHardware() {
         schedState.maxKhz[d] = domains[d].levels[domains[d].count - 1].khz;
         zones.setMaxState(d, domains[d].count - 1);
         const uint32_t initKhz = saved[d] >= 0 ? domains[d].levels[saved[d]].khz : schedState.maxKhz[d];
-        __atomic_store_n(&schedState.curKhz[d], initKhz, __ATOMIC_RELEASE);
+        setFrequency(d, initKhz);
         __atomic_store_n(&schedState.sched[d].nextLevel, saved[d] >= 0 ? uint32_t(saved[d]) : 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&schedState.sched[d].maxLevel, uint32_t(domains[d].count - 1), __ATOMIC_RELEASE);
         const uint32_t rlUs = governor::rateLimitUs(domains[d], schedState.fcSet[d].rateLimitUs);
@@ -794,9 +778,9 @@ void Sm8750Thermal::stop(IOService *provider) {
         } else {
             scmi::levelSet(channel, domains[d], d, saved[d]);
         }
+        setFrequency(d, domains[d].levels[saved[d]].khz);
     }
     if (gpuVote.acceptedKhz) gpuCeiling(0);
-    if (cpuDdrVote.acceptedKbps) gpuDdrFloor(0);
     __atomic_store_n(&sm8750_thermal_state, -1, __ATOMIC_RELEASE);
     cleanup();
     IOService::stop(provider);

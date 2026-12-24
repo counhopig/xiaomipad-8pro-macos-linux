@@ -381,6 +381,22 @@ inline unsigned loadLevel(const scmi::Domain &dom, unsigned current, unsigned pe
 
 enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
 
+// The DRAM's rate that a cluster needs at a frequency, up to each entry's: sun-v2.dtsi qcom_memlat, ddr, gold and prime.
+struct MemoryStep {
+  uint32_t khz, mhz;
+};
+constexpr MemoryStep kMemorySteps[2][7] = {
+  {{748800, 547}, {960000, 1353}, {1363200, 1555}, {1785600, 2092}, {2572800, 3187}, {3072000, 3686}, {UINT32_MAX, 3686}},
+  {{614400, 547}, {1017600, 1353}, {1689600, 2092}, {2246400, 3187}, {2841600, 3686}, {3513600, 4224}, {UINT32_MAX, 4761}},
+};
+// kB/s of each channel, which is 4 bytes wide.
+constexpr uint32_t memoryKbps(unsigned domain, uint32_t khz)
+{
+  const MemoryStep *step = kMemorySteps[domain];
+  while (step->khz < khz) ++step;
+  return step->mhz * 4000;
+}
+
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
   uint64_t rateLimitAbs = 0;

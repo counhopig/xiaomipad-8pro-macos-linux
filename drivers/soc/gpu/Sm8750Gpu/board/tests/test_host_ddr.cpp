@@ -14,6 +14,7 @@ constexpr int Sm8750RpmhTimeout = -110;
 constexpr uint32_t Sm8750RpmhHeldDdr = 1u;
 
 #define ADRENO830_MACOS 1
+#define ADRENO830_HOST_TEST 1
 #include "A830HostDdr.h"
 
 static unsigned checks;
@@ -28,7 +29,9 @@ constexpr uint32_t kDdrTable[12] = {
 
 struct Adreno830Knobs { uint32_t rails = 1; };
 struct Adreno830Board { uint8_t ddr_levels = 12; Adreno830Knobs knobs{}; };
-struct Sm8750RpmhHost { void *drv2 = nullptr; uint32_t held = 0; uint32_t ddr_kbps = 0; };
+struct Sm8750RpmhIo;
+struct Sm8750RpmhResources;
+struct Sm8750RpmhHost { void *drv2 = nullptr; uint32_t held = 0; uint32_t ddr_average = 0; uint32_t ddr_peak = 0; };
 struct FakeOs {
     int lockDepth = 0;
     int locks = 0;
@@ -61,15 +64,17 @@ int gRailsUp = 0;
 FakeOs &os() { return gOs; }
 bool adreno830_running() { return g830.running; }
 uint32_t adreno830_ddr_kbps(unsigned level) { return level < 12u ? kDdrTable[level] : 0u; }
-int Sm8750RpmhHostDdr(Sm8750RpmhHost *h, uint32_t kbps)
+int Sm8750RpmhHostDdr(Sm8750RpmhHost *h, uint32_t average_kbps, uint32_t peak_kbps)
 {
-    gDdrWrites.push_back(kbps);
-    if (gFailKbps >= 0 && uint32_t(gFailKbps) == kbps) return Sm8750RpmhTimeout;
-    h->ddr_kbps = kbps;
+    CHECK(average_kbps == 0u);
+    gDdrWrites.push_back(peak_kbps);
+    if (gFailKbps >= 0 && uint32_t(gFailKbps) == peak_kbps) return Sm8750RpmhTimeout;
+    h->ddr_average = average_kbps;
+    h->ddr_peak = peak_kbps;
     h->held |= Sm8750RpmhHeldDdr;
     return Sm8750RpmhOk;
 }
-int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *, uint32_t) { ++gRailsDown; return Sm8750RpmhOk; }
+int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *, uint32_t, uint32_t) { ++gRailsDown; return Sm8750RpmhOk; }
 int Sm8750RpmhHostRails(Sm8750RpmhHost *, int) { ++gRailsUp; return Sm8750RpmhOk; }
 
 }  // namespace
@@ -88,7 +93,8 @@ static void resetHarness(uint32_t baseKbps)
     g830.board = &gBoard;
     g830.host.drv2 = reinterpret_cast<void *>(uintptr_t(2));
     g830.host.held = Sm8750RpmhHeldDdr;
-    g830.host.ddr_kbps = baseKbps;
+    g830.host.ddr_average = 0u;
+    g830.host.ddr_peak = baseKbps;
     gIdle = {5, 0x140};
     gIdleDdrFloorKbps = baseKbps;
     gHostDdr.reset(baseKbps);
@@ -142,24 +148,24 @@ int main()
         resetHarness(kL5);
         CHECK(adreno830_host_ddr_set_cpu_floor(kL9) == kIOReturnSuccess);
         CHECK(adreno830_host_ddr_set_cpu_floor(kL9) == kIOReturnSuccess);  // repeat is no-op
-        CHECK(gDdrWrites == std::vector<uint32_t>({kL9}) && g830.host.ddr_kbps == kL9);
+        CHECK(gDdrWrites == std::vector<uint32_t>({kL9}) && g830.host.ddr_peak == kL9);
 
         CHECK(idleVotesDown() == Sm8750RpmhOk && gRailsDown == 1);
-        CHECK(gDdrWrites.size() == 1u && g830.host.ddr_kbps == kL9);
+        CHECK(gDdrWrites.size() == 1u && g830.host.ddr_peak == kL9);
 
         CHECK(dcvsHostDdr(nullptr, kL6) == kIOReturnSuccess && gDdrWrites.size() == 1u);
         uint32_t b = 0, u = 0, c = 0, e = 0;
         adreno830_host_ddr_sources(&b, &u, &c, &e);
         CHECK(b == kL5 && u == kL6 && c == kL9 && e == kL9);
 
-        CHECK(dcvsHostDdr(nullptr, kL5) == kIOReturnSuccess && gDdrWrites.size() == 1u && g830.host.ddr_kbps == kL9);
+        CHECK(dcvsHostDdr(nullptr, kL5) == kIOReturnSuccess && gDdrWrites.size() == 1u && g830.host.ddr_peak == kL9);
         adreno830_host_ddr_sources(&b, &u, &c, &e);
         CHECK(u == 0u && c == kL9 && e == kL9);
 
         CHECK(dcvsHostDdr(nullptr, kL6) == kIOReturnSuccess && gDdrWrites.size() == 1u);
-        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_kbps == kL6);
-        CHECK(idleVotesDown() == Sm8750RpmhOk && g830.host.ddr_kbps == kL6);  // underrun L6 preserved too
-        CHECK(dcvsHostDdr(nullptr, kL5) == kIOReturnSuccess && g830.host.ddr_kbps == kL5);
+        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_peak == kL6);
+        CHECK(idleVotesDown() == Sm8750RpmhOk && g830.host.ddr_peak == kL6);  // underrun L6 preserved too
+        CHECK(dcvsHostDdr(nullptr, kL5) == kIOReturnSuccess && g830.host.ddr_peak == kL5);
         CHECK(gOs.locks == gOs.unlocks && gOs.lockDepth == 0);
     }
 
@@ -167,18 +173,18 @@ int main()
     {
         resetHarness(kL5);
         CHECK(adreno830_host_ddr_set_cpu_floor(99999999u) == kIOReturnSuccess);
-        CHECK(adreno830_host_ddr_cpu_floor() == kL11 && g830.host.ddr_kbps == kL11);
+        CHECK(adreno830_host_ddr_cpu_floor() == kL11 && g830.host.ddr_peak == kL11);
 
         gFailKbps = int(kL8);
         CHECK(adreno830_host_ddr_set_cpu_floor(kL8) == kIOReturnIOError);
-        CHECK(adreno830_host_ddr_cpu_floor() == kL11 && g830.host.ddr_kbps == kL11);
+        CHECK(adreno830_host_ddr_cpu_floor() == kL11 && g830.host.ddr_peak == kL11);
 
-        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_kbps == kL5);
+        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_peak == kL5);
         gFailKbps = int(kL6);
         CHECK(dcvsHostDdr(nullptr, kL6) == kIOReturnIOError);
         uint32_t b = 0, u = 0, c = 0, e = 0;
         adreno830_host_ddr_sources(&b, &u, &c, &e);
-        CHECK(u == 0u && e == kL5 && g830.host.ddr_kbps == kL5);
+        CHECK(u == 0u && e == kL5 && g830.host.ddr_peak == kL5);
         gFailKbps = -1;
     }
 
@@ -190,25 +196,25 @@ int main()
         CHECK(dcvsHostDdr(nullptr, kL6) == kIOReturnNotReady);
         CHECK(gDdrWrites.empty() && adreno830_host_ddr_cpu_floor() == 0u);
         g830.power_state.isSuspended = false;
-        CHECK(adreno830_host_ddr_set_cpu_floor(kL10) == kIOReturnSuccess && g830.host.ddr_kbps == kL10);
-        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_kbps == kL5);
+        CHECK(adreno830_host_ddr_set_cpu_floor(kL10) == kIOReturnSuccess && g830.host.ddr_peak == kL10);
+        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_peak == kL5);
     }
 
     // 6. Explicit base = L11: idleVotesDown lowers base to L5, stopping at active CPU L8;
     //    withdrawing CPU drops to L5; idleVotesUp restores rails then L11.
     {
         resetHarness(kL11);
-        CHECK(adreno830_host_ddr_set_cpu_floor(kL8) == kIOReturnSuccess && gDdrWrites.empty() && g830.host.ddr_kbps == kL11);
+        CHECK(adreno830_host_ddr_set_cpu_floor(kL8) == kIOReturnSuccess && gDdrWrites.empty() && g830.host.ddr_peak == kL11);
         gFailKbps = int(kL8);
         CHECK(idleVotesDown() == Sm8750RpmhTimeout);
         uint32_t b = 0, u = 0, c = 0, e = 0;
         adreno830_host_ddr_sources(&b, &u, &c, &e);
-        CHECK(b == kL11 && c == kL8 && e == kL11 && g830.host.ddr_kbps == kL11);  // base rolled back
+        CHECK(b == kL11 && c == kL8 && e == kL11 && g830.host.ddr_peak == kL11);  // base rolled back
         gFailKbps = -1;
 
-        CHECK(idleVotesDown() == Sm8750RpmhOk && g830.host.ddr_kbps == kL8 && gDdrWrites.back() == kL8);
-        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_kbps == kL5);
-        CHECK(idleVotesUp() == Sm8750RpmhOk && gRailsUp == 1 && g830.host.ddr_kbps == kL11);
+        CHECK(idleVotesDown() == Sm8750RpmhOk && g830.host.ddr_peak == kL8 && gDdrWrites.back() == kL8);
+        CHECK(adreno830_host_ddr_set_cpu_floor(0u) == kIOReturnSuccess && g830.host.ddr_peak == kL5);
+        CHECK(idleVotesUp() == Sm8750RpmhOk && gRailsUp == 1 && g830.host.ddr_peak == kL11);
         CHECK(gOs.locks == gOs.unlocks && gOs.lockDepth == 0);
     }
 

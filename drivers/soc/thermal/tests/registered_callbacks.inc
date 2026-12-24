@@ -14,6 +14,19 @@ enum {
     PERFCONTROL_CLASS_ABOVEUI = 8,
     SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
 };
+enum {
+    SM8750_BANDWIDTH_DISPLAY,
+    SM8750_BANDWIDTH_CPU0,
+    SM8750_BANDWIDTH_CPU1,
+    SM8750_BANDWIDTH_UNDERRUN,
+    SM8750_BANDWIDTH_USERS,
+};
+struct BandwidthNote { unsigned user = 0; uint32_t average = 0, peak = 0; };
+BandwidthNote bandwidthNotes[2]{};
+void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak) {
+    CHECK(user == SM8750_BANDWIDTH_CPU0 || user == SM8750_BANDWIDTH_CPU1);
+    bandwidthNotes[user - SM8750_BANDWIDTH_CPU0] = {user, average, peak};
+}
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; uint64_t scheduling_latency_at_same_basepri = 0; };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {

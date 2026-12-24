@@ -1102,6 +1102,44 @@ int sysctlGpuBoost(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req)
   gpuLine("boost %s (machdep.sm8750_gpu_boost; %u requests so far)", value ? "on" : "off", adreno830_dcvs_boost_requests());
   return 0;
 }
+//   "machdep.sm8750_bandwidth"
+#include <Sm8750Bandwidth.h>
+extern "C" void adreno830_bandwidth_report(uint32_t *avgKbps, uint32_t *peakKbps, uint32_t *raised, uint32_t *lowered,
+                                           uint32_t *failed, bool *parked, uint32_t *userAvg, uint32_t *userPeak);
+int sysctlBandwidth(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  static const char *const names[SM8750_BANDWIDTH_USERS] = {"display", "cpu0", "cpu1", "underrun"};
+  uint32_t avg = 0, peak = 0, raised = 0, lowered = 0, failed = 0;
+  bool parked = false;
+  uint32_t userAvg[SM8750_BANDWIDTH_USERS] = {}, userPeak[SM8750_BANDWIDTH_USERS] = {};
+  uint32_t ddr = 0, cx = 0, mx = 0;
+  bool down = false;
+  adreno830_bandwidth_report(&avg, &peak, &raised, &lowered, &failed, &parked, userAvg, userPeak);
+  adreno830_host_votes(&ddr, &cx, &mx, &down);
+  char text[384];
+  int used = snprintf(text, sizeof text,
+                      "voted %u MB/s, %u in each channel%s; raised %u, lowered %u, failed %u; CX %#x MX %#x\n",
+                      avg / 1000, peak / 1000, parked ? " (asleep)" : "", raised, lowered, failed, cx, mx);
+  for (unsigned user = 0; user < SM8750_BANDWIDTH_USERS && used > 0 && size_t(used) < sizeof text; ++user)
+    used += snprintf(text + used, sizeof text - size_t(used), "%s %u MB/s, %u in each channel\n",
+                     names[user], userAvg[user] / 1000, userPeak[user] / 1000);
+  if (used < 0) used = 0;
+  if (size_t(used) >= sizeof text) used = int(sizeof text) - 1;
+  return SYSCTL_OUT(req, text, size_t(used) + 1);
+}
+void registerBandwidth()
+{
+  static struct sysctl_oid oid;
+  oid.oid_parent = &sysctl__machdep_children;
+  oid.oid_number = OID_AUTO;
+  oid.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  oid.oid_name = "sm8750_bandwidth";
+  oid.oid_handler = sysctlBandwidth;
+  oid.oid_fmt = "A";
+  oid.oid_descr = "who needs how much of the DRAM, and the votes for it";
+  oid.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&oid);
+}
 void registerGpuBoost()
 {
   static struct sysctl_oid oid;
@@ -1990,6 +2028,7 @@ bool Sm8750Gpu::start(IOService *provider)
   gService = this;
   registerGpuRefusals();
   registerGpuBoost();
+  registerBandwidth();
   registerGpuBusy();
   // GPU-PAGED P0b: the pool bypass switch, off unless sm8750-gpu-pool-bypass=1 (machdep.sm8750_gpu_pool_bypass switches it at run time)
   __atomic_store_n(&native_adreno_pool_bypass, bootArg("sm8750-gpu-pool-bypass", 0) == 1 ? 1u : 0u, __ATOMIC_RELEASE);

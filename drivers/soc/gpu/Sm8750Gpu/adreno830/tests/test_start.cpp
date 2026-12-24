@@ -257,10 +257,10 @@ int Sm8750RpmhHostCn0(Sm8750RpmhHost *host)
     return Sm8750RpmhOk;
 }
 #ifdef ADRENO830_MACOS
-int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host,uint32_t vlvl)   /* UniXNU-piano (A830Idle.h): sm8750-gpu-idle=2 only */
+int Sm8750RpmhHostRailsIdle(Sm8750RpmhHost *host,uint32_t mx_vlvl,uint32_t cx_vlvl)   /* UniXNU-piano (A830Idle.h): sm8750-gpu-idle=2 only */
 {
     if(hit("Sm8750RpmhHostRailsIdle"))return Sm8750RpmhTimeout;
-    if(vlvl)counts["rails-idle"]++;
+    if(mx_vlvl || cx_vlvl)counts["rails-idle"]++;
     (void)host;
     return Sm8750RpmhOk;
 }
@@ -285,14 +285,15 @@ static std::vector<uint32_t> ddrVotes;
 #ifdef ADRENO830_MACOS
 static uint32_t ddrFailKbps;   /* UniXNU-piano: a vote of exactly this rate fails (the S10 floor drop of sm8750-gpu-idle=2) */
 #endif
-int Sm8750RpmhHostDdr(Sm8750RpmhHost *host,uint32_t kbps)
+int Sm8750RpmhHostDdr(Sm8750RpmhHost *host,uint32_t average_kbps,uint32_t peak_kbps)
 {
-    if(ioScript.ddr)ioScript.ddr(host->drv2,kbps);
+    (void)average_kbps;
+    if(ioScript.ddr)ioScript.ddr(host->drv2,peak_kbps);
     if(hit("Sm8750RpmhHostDdr"))return Sm8750RpmhTimeout;
 #ifdef ADRENO830_MACOS
-    if(ddrFailKbps && kbps==ddrFailKbps)return Sm8750RpmhTimeout;
+    if(ddrFailKbps && peak_kbps==ddrFailKbps)return Sm8750RpmhTimeout;
 #endif
-    ddrVotes.push_back(kbps);host->held|=Sm8750RpmhHeldDdr;host->ddr_kbps=kbps;
+    ddrVotes.push_back(peak_kbps);host->held|=Sm8750RpmhHeldDdr;host->ddr_average=average_kbps;host->ddr_peak=peak_kbps;
     return Sm8750RpmhOk;
 }
 Sm8750GpuPowerStatus Sm8750GpuPowerOn(const Sm8750GpuPowerIo *io,Sm8750GpuPowerTrace *trace)
