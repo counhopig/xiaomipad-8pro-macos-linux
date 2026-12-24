@@ -14,6 +14,7 @@
 #include "Sm8750PowerState.h"
 #include "PumpLink.h"
 #include "PenLink.h"
+#include "WakeLink.h"
 #include "UsbcWake.h"
 #if PIANO_POWER_USE_BQ27Z561
 #include "Bq27z561Gauge.h"
@@ -109,9 +110,7 @@ static uint32_t observationPD;
 // The charge pump driver's side (PumpLink.h). The wake-up is set without a lock, so the pump can attach before this
 // driver starts; the rest is under runtime.lock.
 struct PumpLinkState {
-    void (*wake)(void *);
-    void *ctx;
-    uint32_t calls;                // wake calls in progress
+    sm8750power::WakeLinkState wakeLink;
     PumpStatus status;             // the session's last report: Facts::pump
     bool recheck;                  // a report changed or asked for a model run
     PumpFeed feed;                 // what the pump gets back
@@ -122,9 +121,7 @@ static PumpLinkState pumpLink;
 // The pen charger driver's side (PenLink.h). Wake callback uses lock-free atomics like pumpLink;
 // bridge state lives under runtime.lock and is driven solely by worker().
 struct PenLinkState {
-    void (*wake)(void *);
-    void *ctx;
-    uint32_t calls;
+    sm8750power::WakeLinkState wakeLink;
     PenHboostBridge bridge;
 };
 static PenLinkState penLink;
@@ -158,39 +155,32 @@ extern "C" void sm8750_usbc_observation(Sm8750UsbcObservation *out) {
 
 // Every field, so a change of any reaches the other side: a field added to ChargePump.h is added here too.
 static void wakePump() {
-    __atomic_add_fetch(&pumpLink.calls, 1, __ATOMIC_SEQ_CST);
-    void (*wake)(void *) = __atomic_load_n(&pumpLink.wake, __ATOMIC_SEQ_CST);
-    void *ctx = __atomic_load_n(&pumpLink.ctx, __ATOMIC_SEQ_CST);
-    if (wake) wake(ctx);
-    __atomic_sub_fetch(&pumpLink.calls, 1, __ATOMIC_SEQ_CST);
+    pumpLink.wakeLink.notify();
 }
 extern "C" bool piano_power_pump_attach(void (*wake)(void *), void *ctx) {
-    if (!wake || __atomic_load_n(&pumpLink.wake, __ATOMIC_SEQ_CST)) return false;
-    __atomic_store_n(&pumpLink.ctx, ctx, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&pumpLink.wake, wake, __ATOMIC_SEQ_CST);
-    return true;
+    return pumpLink.wakeLink.attach(wake, ctx);
 }
 extern "C" void piano_power_pump_detach(void) {
-    __atomic_store_n(&pumpLink.wake, nullptr, __ATOMIC_SEQ_CST);
-    while (__atomic_load_n(&pumpLink.calls, __ATOMIC_SEQ_CST)) IODelay(10);
+    if (!pumpLink.wakeLink.detachBounded([](uint32_t us) { IODelay(us); },
+                                         [](uint32_t ms) { IOSleep(ms); })) {
+        IOLog("PianoPower: pump wake detach timed out after %u ms with %u call(s) in flight\n",
+              sm8750power::kWakeDetachTimeoutMs,
+              __atomic_load_n(&pumpLink.wakeLink.calls, __ATOMIC_SEQ_CST));
+    }
 }
 static void wakePen() {
-    __atomic_add_fetch(&penLink.calls, 1, __ATOMIC_SEQ_CST);
-    void (*wake)(void *) = __atomic_load_n(&penLink.wake, __ATOMIC_SEQ_CST);
-    void *ctx = __atomic_load_n(&penLink.ctx, __ATOMIC_SEQ_CST);
-    if (wake) wake(ctx);
-    __atomic_sub_fetch(&penLink.calls, 1, __ATOMIC_SEQ_CST);
+    penLink.wakeLink.notify();
 }
 extern "C" bool piano_power_pen_attach(void (*wake)(void *), void *ctx) {
-    if (!wake || __atomic_load_n(&penLink.wake, __ATOMIC_SEQ_CST)) return false;
-    __atomic_store_n(&penLink.ctx, ctx, __ATOMIC_SEQ_CST);
-    __atomic_store_n(&penLink.wake, wake, __ATOMIC_SEQ_CST);
-    return true;
+    return penLink.wakeLink.attach(wake, ctx);
 }
 extern "C" void piano_power_pen_detach(void) {
-    __atomic_store_n(&penLink.wake, nullptr, __ATOMIC_SEQ_CST);
-    // Drain any in-progress wake callback using the same 10 us spin as piano_power_pump_detach (PianoPower.cpp).
-    while (__atomic_load_n(&penLink.calls, __ATOMIC_SEQ_CST)) IODelay(10);
+    if (!penLink.wakeLink.detachBounded([](uint32_t us) { IODelay(us); },
+                                        [](uint32_t ms) { IOSleep(ms); })) {
+        IOLog("PianoPower: pen wake detach timed out after %u ms with %u call(s) in flight\n",
+              sm8750power::kWakeDetachTimeoutMs,
+              __atomic_load_n(&penLink.wakeLink.calls, __ATOMIC_SEQ_CST));
+    }
 }
 extern "C" bool sm8750_usbc_wake_attach(void (*wake)(void *), void *ctx) {
     return usbcWake.attach(wake, ctx);

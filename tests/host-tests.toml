@@ -941,6 +941,11 @@ paths = ["drivers/soc/power/PenLink.h", "drivers/soc/power/PianoPower.cpp", "dri
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/power drivers/soc/power/tests/pen_link.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
+name = "power-wake-drain"
+paths = ["drivers/soc/power/WakeLink.h", "drivers/soc/power/PianoPower.cpp", "drivers/soc/power/tests/wake_drain.cpp"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread -Idrivers/soc/power drivers/soc/power/tests/wake_drain.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "tlmm-timed-i2c"
 paths = ["drivers/common/tlmm/"]
 run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/tlmm drivers/common/tlmm/tests/timed-i2c.cpp -o $OUT/t && $OUT/t"
