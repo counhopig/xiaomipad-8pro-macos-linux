@@ -681,7 +681,7 @@ public:
         rx={}; rxOversize=0;
         link={};
         wakeup=requested=available=inputAvailable=servicePublished=false;
-        plan={}; seq={}; pump={}; probe={};
+        plan={}; seq={}; pump={}; ::probe={};
         commandDeadline=probeDeadline=probeSentAt=0;
         started=cleaning=streaming=tdmClockHeld=acquiringHeldClock=releasingHeldClock=false;
         dsp={}; leftovers={}; amps={}; outputSink={};
