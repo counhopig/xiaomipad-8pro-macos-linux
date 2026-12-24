@@ -207,6 +207,7 @@ class Installer:
         self.raw = raw
         self.table = parse(raw)
         self.existing = validate(self.table)
+        print(f'Disk: {self.table.sectors} sectors')
         show(self.table)
 
     def finish_preview(self):
@@ -397,7 +398,8 @@ class Installer:
         # The store holds the system disk for one partition size, the one BOOT.BIN's disk is sized for.
         need(new.part(MACOS_NAME).size == self.manifest['store_bytes'],
              f'This bundle is for a {self.manifest["store_bytes"]}-byte macos partition; the plan gives '
-             f'{new.part(MACOS_NAME).size} (build the bundle for this tablet\'s layout and allocation)')
+             f'{new.part(MACOS_NAME).size}. Build one with --disk-sectors {self.table.sectors} and the --android-gib and '
+             '--linux-gib given here')
         systems = LAYOUT_SYSTEMS[self.args.layout]
         print('Proposed layout (Android and Linux are kept; macOS user data will be lost):' if keep else
               'Proposed layout (all Android, Linux and macOS user data will be lost):')

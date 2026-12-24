@@ -1217,11 +1217,13 @@ class Acceptance(unittest.TestCase):
                                 (bundle_with('header-differs', smaller, smaller, macos_bytes('macos')),
                                  'System disk store size differs'),
                                 (bundle_with('other-partition', smaller, smaller, smaller),
-                                 f'This bundle is for a {smaller}-byte macos')):
+                                 f'This bundle is for a {smaller}-byte macos .* --disk-sectors {CFG["disk_sectors"]} ')):
             with self.subTest(refusal=refusal):
+                self.log = io.StringIO()
                 app = self.app(apply=True, table=stock_table(), bundle=bundle)
                 with self.assertRaisesRegex(ValueError, refusal):
                     self.run_app(app)
+                self.assertIn(f'Disk: {CFG["disk_sectors"]} sectors', self.log.getvalue())
                 self.assertFalse(self.writes(app))
                 self.assertFalse([c for c in app.fb.commands if 'flash' in c])
 
