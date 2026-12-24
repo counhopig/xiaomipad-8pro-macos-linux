@@ -98,6 +98,32 @@ def verify_boot_batch(manifest_path, payload, uefi_esp):
     return manifest
 
 
+def pin_boot_batch_paths(manifest_path, manifest=None, *, verified_payload=None, verified_uefi_esp=None):
+    """Resolve and verify the immutable boot-products/<build-id>/ payload and image paths."""
+    resolved_manifest = Path(manifest_path).resolve()
+    batch_dir = resolved_manifest.parent
+    if manifest is None:
+        manifest = json.loads(resolved_manifest.read_text(encoding='utf-8'))
+    payload_name = manifest.get('payload_filename')
+    image_name = manifest.get('image_filename')
+    need(_is_batch_filename(payload_name) and _is_batch_filename(image_name) and payload_name != image_name,
+         f'Incomplete or invalid boot product manifest: {resolved_manifest}')
+    payload_path = batch_dir / payload_name
+    image_path = batch_dir / image_name
+    need(payload_path.is_file() and not payload_path.is_symlink()
+         and image_path.is_file() and not image_path.is_symlink(),
+         f'Immutable boot batch files are missing or symlinked in {batch_dir}')
+    already_same = (
+        verified_payload is not None
+        and verified_uefi_esp is not None
+        and Path(verified_payload).resolve() == payload_path
+        and Path(verified_uefi_esp).resolve() == image_path
+    )
+    if not already_same:
+        verify_boot_batch(resolved_manifest, payload_path, image_path)
+    return payload_path, image_path
+
+
 def payload_disks(payload):
     """The RAM disks BOOT.BIN carries: the system disk's empty seed and, when it has one, the project image."""
     with payload.open('rb') as stream:
@@ -167,11 +193,12 @@ def main():
     disk_bytes = args.disk.stat().st_size
     need(disk_bytes == capacity * MIB, f'Build the desktop with --layout {args.layout} for this allocation: '
          f'its system disk must be {capacity} MiB, not {disk_bytes / MIB:g}')
-    need(seed_bytes(payload_disks(args.payload)[0]) == disk_bytes,
-         'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
     batch_manifest = find_boot_manifest(args.payload, args.uefi_esp)
     boot_batch_id = args.boot_batch_id
+    payload_path = args.payload
+    uefi_esp_path = args.uefi_esp
     if batch_manifest is not None:
+        batch_manifest = batch_manifest.resolve()
         batch_data = verify_boot_batch(batch_manifest, args.payload, args.uefi_esp)
         manifest_batch_id = batch_data.get('build_id') or batch_manifest.parent.name
         if boot_batch_id is not None:
@@ -180,6 +207,12 @@ def main():
                  f'{manifest_batch_id!r} ({batch_manifest})')
         else:
             boot_batch_id = manifest_batch_id
+        payload_path, uefi_esp_path = pin_boot_batch_paths(
+            batch_manifest, batch_data,
+            verified_payload=args.payload, verified_uefi_esp=args.uefi_esp,
+        )
+    need(seed_bytes(payload_disks(payload_path)[0]) == disk_bytes,
+         'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
     identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
     current_revision = identity['revision']()
     os.umask(0o077)
@@ -206,8 +239,16 @@ def main():
             native_args += ['--android-gib', str(args.android_gib)]
         if args.linux_gib is not None:
             native_args += ['--linux-gib', str(args.linux_gib)]
-        for key in ('installer_image', 'disk', 'payload', 'esp_files', 'stage0', 'uefi_esp'):
-            command += ['-v', f'{getattr(args, key).resolve()}:/input/{key}:ro']
+        host_inputs = {
+            'installer_image': args.installer_image,
+            'disk': args.disk,
+            'payload': payload_path,
+            'esp_files': args.esp_files,
+            'stage0': args.stage0,
+            'uefi_esp': uefi_esp_path,
+        }
+        for key, host_path in host_inputs.items():
+            command += ['-v', f'{host_path.resolve()}:/input/{key}:ro']
             native_args += ['--' + key.replace('_', '-'), '/input/' + key]
         subprocess.run([*command, container, 'python3', '/project/tools/installer-pack', *native_args], check=True)
         print(out / 'install.json')
@@ -220,15 +261,15 @@ def main():
         files[role] = dict(name=destination, bytes=target.stat().st_size, sha256=digest(target))
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     hook['validate_stage0_template'](args.stage0.read_bytes())
-    uefi_info = hook['read_uefi_input'](args.uefi_esp.read_bytes())
+    uefi_info = hook['read_uefi_input'](uefi_esp_path.read_bytes())
     need(bool(uefi_info['dtb']), '--uefi-esp must carry the ABL splash handoff DTB')
-    add('payload', args.payload, 'BOOT.BIN')
+    add('payload', payload_path, 'BOOT.BIN')
     with args.installer_image.open('rb') as stream:
         stream.seek(-64, os.SEEK_END)
         need(stream.read(4) == b'AVBf', 'installer must be AVB sealed')
     add('installer', args.installer_image, 'installer.img')
     add('stage0', args.stage0, 'stage0.bin')
-    add('uefi_esp', args.uefi_esp, 'uefi-esp.img')
+    add('uefi_esp', uefi_esp_path, 'uefi-esp.img')
     add('uni_xnu_efi', args.esp_files / 'EFI/UniXNU/UniXNU.efi', 'UniXNU.efi')
     if 'linux' in LAYOUT_SYSTEMS[args.layout]:
         add('ext4_dxe', args.esp_files / 'EFI/UniXNU/Ext4Dxe.efi', 'Ext4Dxe.efi')
@@ -245,7 +286,7 @@ def main():
     # Memory maps are built at boot; update compares the installed System volume and root_code_sha256.
     version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk))
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
-    disks = payload_disks(args.payload)
+    disks = payload_disks(payload_path)
     if len(disks) == 2:
         version['project_sha256'] = hashlib.sha256(disks[1]).hexdigest()
     (out / 'VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')

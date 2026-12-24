@@ -1291,6 +1291,31 @@ def _boot_batch_matches(batch_dir, expected_manifest):
     return True
 
 
+def _swap_symlink(link_path, target):
+    link_path = Path(link_path)
+    tmp_link = link_path.parent / f'.{link_path.name}.{os.getpid()}.tmp'
+    tmp_link.unlink(missing_ok=True)
+    tmp_link.symlink_to(target)
+    try:
+        os.replace(tmp_link, link_path)
+    except BaseException:
+        tmp_link.unlink(missing_ok=True)
+        raise
+
+
+def _pin_boot_batch(payload, loader):
+    pack = runpy.run_path(str(REPO / 'tools/installer-pack'))
+    manifest = pack['find_boot_manifest'](payload, loader)
+    if manifest is None:
+        return payload, loader
+    resolved_manifest = Path(manifest).resolve()
+    batch_data = pack['verify_boot_batch'](resolved_manifest, payload, loader)
+    return pack['pin_boot_batch_paths'](
+        resolved_manifest, batch_data,
+        verified_payload=payload, verified_uefi_esp=loader,
+    )
+
+
 def publish_boot(stage, output, filename, esp, *, revision=None):
     stage, output = Path(stage), Path(output)
     if not esp:
@@ -1352,15 +1377,6 @@ def publish_boot(stage, output, filename, esp, *, revision=None):
                 batch_manifest.chmod(0o444)
                 batch_stage.rename(batch_dir)
 
-        tmp_link = boot_products / f'.current.{os.getpid()}.tmp'
-        tmp_link.unlink(missing_ok=True)
-        tmp_link.symlink_to(build_id)
-        try:
-            os.replace(tmp_link, current)
-        except BaseException:
-            tmp_link.unlink(missing_ok=True)
-            raise
-
         with tempfile.TemporaryDirectory(dir=output, prefix='.publish-') as tmp_pub:
             tmp_pub = Path(tmp_pub)
             tmp_payload = tmp_pub / 'BOOT.BIN'
@@ -1373,14 +1389,25 @@ def publish_boot(stage, output, filename, esp, *, revision=None):
                 os.link(payload, backup, follow_symlinks=False)
             except FileNotFoundError:
                 pass
-            tmp_payload.replace(payload)
+            prev_current_target = current_target
+            _swap_symlink(current, build_id)
+            payload_replaced = False
             try:
+                tmp_payload.replace(payload)
+                payload_replaced = True
                 tmp_image.replace(output / filename)
             except BaseException:
-                if os.path.lexists(backup):
-                    backup.replace(payload)
-                else:
-                    payload.unlink(missing_ok=True)
+                try:
+                    if payload_replaced:
+                        if os.path.lexists(backup):
+                            backup.replace(payload)
+                        else:
+                            payload.unlink(missing_ok=True)
+                finally:
+                    if prev_current_target is not None:
+                        _swap_symlink(current, prev_current_target)
+                    else:
+                        current.unlink(missing_ok=True)
                 raise
         _prune_boot_batches(boot_products, build_id, keep=3)
     return output / filename
@@ -1917,6 +1944,7 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
         efi_names = ('UniXNU.efi', 'Ext4Dxe.efi') if has_linux else ('UniXNU.efi',)
         for name in efi_names:
             shutil.copyfile(output / name, esp_stage / 'EFI/UniXNU' / name)
+        payload, loader = _pin_boot_batch(payload, loader)
     step('Install bundle', python, REPO / 'tools/installer-pack', '--inputs', inputs,
          '--installer-image', installer / 'installer.img', '--disk', disk, '--payload', payload,
          '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout,

@@ -2505,6 +2505,115 @@ class BootPublicationTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('Boot batch mismatch', res.stderr)
 
+    def test_publish_boot_rolls_back_current_and_payload_on_second_replace_failure(self):
+        publish_boot = self.build_ns['publish_boot']
+        out = self.root / 'rollback-out'
+        out.mkdir()
+        filename = 'boot-esp-persistent.img'
+        current = out / 'boot-products/current'
+
+        # Publish initial batch A.
+        stage_a = self.root / 'stage-a'
+        stage_a.mkdir()
+        (stage_a / 'BOOT.BIN').write_bytes(b'payload-a')
+        (stage_a / filename).write_bytes(b'image-a')
+        publish_boot(stage_a, out, filename, esp=True, revision='revA')
+        batch_a = os.readlink(current)
+
+        # Fail replacing the second top-level file (output/<filename>) while publishing batch B.
+        stage_b = self.root / 'stage-b'
+        stage_b.mkdir()
+        (stage_b / 'BOOT.BIN').write_bytes(b'payload-b')
+        (stage_b / filename).write_bytes(b'image-b')
+        real_replace = Path.replace
+        target_image = out / filename
+
+        def fail_second_replace(src, dst):
+            if Path(dst) == target_image:
+                raise OSError(28, 'No space left on device')
+            return real_replace(src, dst)
+
+        with patch.object(Path, 'replace', fail_second_replace), \
+             self.assertRaisesRegex(OSError, 'No space left on device'):
+            publish_boot(stage_b, out, filename, esp=True, revision='revB')
+
+        # Both top-level files and boot-products/current must remain atomically on batch A.
+        self.assertEqual(os.readlink(current), batch_a)
+        self.assertEqual((out / 'BOOT.BIN').read_bytes(), b'payload-a')
+        self.assertEqual((out / filename).read_bytes(), b'image-a')
+        self.assertEqual((current / 'BOOT.BIN').read_bytes(), b'payload-a')
+        self.assertEqual((current / filename).read_bytes(), b'image-a')
+
+        # When there was no previous current symlink, rollback must unlink current and top-level files.
+        fresh = self.root / 'rollback-fresh'
+        fresh.mkdir()
+        fresh_current = fresh / 'boot-products/current'
+        fresh_image = fresh / filename
+
+        def fail_fresh_replace(src, dst):
+            if Path(dst) == fresh_image:
+                raise OSError(5, 'Input/output error')
+            return real_replace(src, dst)
+
+        with patch.object(Path, 'replace', fail_fresh_replace), \
+             self.assertRaisesRegex(OSError, 'Input/output error'):
+            publish_boot(stage_b, fresh, filename, esp=True, revision='revB')
+
+        self.assertFalse(fresh_current.exists() or fresh_current.is_symlink())
+        self.assertFalse((fresh / 'BOOT.BIN').exists())
+        self.assertFalse(fresh_image.exists())
+
+    def test_pin_boot_batch_uses_immutable_paths_across_top_level_mutation(self):
+        publish_boot = self.build_ns['publish_boot']
+        pin_boot_batch = self.build_ns['_pin_boot_batch']
+        find_boot_manifest = self.pack_ns['find_boot_manifest']
+        verify_boot_batch = self.pack_ns['verify_boot_batch']
+        pin_boot_batch_paths = self.pack_ns['pin_boot_batch_paths']
+
+        out = self.root / 'pin-out'
+        out.mkdir()
+        filename = 'boot-esp-persistent.img'
+        stage_a = self.root / 'pin-stage-a'
+        stage_a.mkdir()
+        (stage_a / 'BOOT.BIN').write_bytes(b'payload-immutable-a')
+        (stage_a / filename).write_bytes(b'image-immutable-a')
+        publish_boot(stage_a, out, filename, esp=True, revision='revA')
+
+        batch_id = os.readlink(out / 'boot-products/current')
+        batch_dir = (out / 'boot-products' / batch_id).resolve()
+
+        # Resolving from mutable top-level paths pins to the immutable batch directory.
+        manifest = find_boot_manifest(out / 'BOOT.BIN', out / filename).resolve()
+        data = verify_boot_batch(manifest, out / 'BOOT.BIN', out / filename)
+        pinned_payload, pinned_image = pin_boot_batch_paths(
+            manifest, data,
+            verified_payload=out / 'BOOT.BIN', verified_uefi_esp=out / filename,
+        )
+        self.assertEqual(pinned_payload, batch_dir / 'BOOT.BIN')
+        self.assertEqual(pinned_image, batch_dir / filename)
+
+        # tools/build _pin_boot_batch resolves the exact same immutable batch files.
+        bp, bi = pin_boot_batch(out / 'BOOT.BIN', out / filename)
+        self.assertEqual((bp, bi), (batch_dir / 'BOOT.BIN', batch_dir / filename))
+
+        # Mutating top-level files after resolution must not alter the pinned immutable batch.
+        (out / 'BOOT.BIN').chmod(0o644)
+        (out / filename).chmod(0o644)
+        (out / 'BOOT.BIN').write_bytes(b'mutated-payload')
+        (out / filename).write_bytes(b'mutated-image')
+        self.assertEqual(pinned_payload.read_bytes(), b'payload-immutable-a')
+        self.assertEqual(pinned_image.read_bytes(), b'image-immutable-a')
+
+        # Standalone inputs without boot-products return unchanged.
+        solo = self.root / 'pin-solo'
+        solo.mkdir()
+        (solo / 'BOOT.BIN').write_bytes(b'solo-p')
+        (solo / 'uefi-esp.img').write_bytes(b'solo-i')
+        self.assertEqual(
+            pin_boot_batch(solo / 'BOOT.BIN', solo / 'uefi-esp.img'),
+            (solo / 'BOOT.BIN', solo / 'uefi-esp.img'),
+        )
+
     def test_compiler_inputs_extracted_from_audio(self):
         build_text = (REPO / 'tools/build').read_text(encoding='utf-8')
         self.assertNotIn("audio_tools()['compiler_inputs']", build_text)
