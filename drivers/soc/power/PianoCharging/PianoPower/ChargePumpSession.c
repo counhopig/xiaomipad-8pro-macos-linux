@@ -755,26 +755,71 @@ static const char *start_block(Ctx *x, uint8_t *wake_only)
     return start_after_wake(x);
 }
 
-/* the bus OCP for the bus target: max(target, live ibus) + margin (1750 mA rounded up on cp-mca non-parity,
- * 1000 mA rounded down otherwise), within [1000, 7000], reprogrammed on a step's move.
- * Never slash hardware BUSOCP below live bus current during a sudden thermal/CV target drop before PPS steps down. */
-static void busocp(Ctx *x, uint32_t ibus_target)
+static const uint16_t kBuckIcl[] = {0, 500, 1500, 2000, 2500};
+static const uint16_t kBuckFcc[] = {500, 1000, 2000, 3000, 4000};
+
+/* the bus OCP for the bus target: max(target, live ibus [+ parallel buck ibus while reducing]) + margin
+ * (1750 mA rounded up on cp-mca non-parity, 1000 mA rounded down otherwise), within [1000, 7000], reprogrammed on a step's move.
+ * Never slash hardware BUSOCP below live bus current (or combined pump + buck current during a buck share downshift) before PPS steps down. */
+static uint32_t busocp_margin(const Ctx *x)
 {
-    uint32_t floor = ibus_target;
-    if (x->c->mca && adc_has(x->drv, PIANO_CP_ADC_IBUS) && x->drv->adc.ibus_ma > (int32_t)floor)
-        floor = (uint32_t)x->drv->adc.ibus_ma;
-    const uint32_t margin = (x->c->mca && !x->c->parity) ? BUSOCP_MCA_MARGIN_MA : BUSOCP_MARGIN_MA;
+    return (x->c->mca && !x->c->parity) ? BUSOCP_MCA_MARGIN_MA : BUSOCP_MARGIN_MA;
+}
+
+static uint32_t busocp_target(const Ctx *x, uint32_t floor)
+{
+    const uint32_t margin = busocp_margin(x);
     uint32_t want = umin(umax(floor + margin, PIANO_CP_BUSOCP_MIN_MA), PIANO_CP_BUSOCP_MAX_MA);
-    want = (x->c->mca && !x->c->parity)
+    return (x->c->mca && !x->c->parity)
         ? umin((want + BUSOCP_STEP_MA - 1u) / BUSOCP_STEP_MA * BUSOCP_STEP_MA, PIANO_CP_BUSOCP_MAX_MA)
         : want / BUSOCP_STEP_MA * BUSOCP_STEP_MA;
+}
+
+static int32_t buck_live_ma(const PianoCpSys *y)
+{
+    if (y->buck_ibus_valid) return y->buck_ibus_ma > 0 ? y->buck_ibus_ma : 0;
+    return (int32_t)y->buck_icl_set_ma;
+}
+
+static int32_t buck_risk_ma(const Ctx *x, uint32_t new_buck_icl)
+{
+    const int32_t live = buck_live_ma(x->sys);
+    /* In parity mode (tight 1 A margin, rounded down), the new buck limit guarantees no minimum,
+     * so guard against the entire measured buck current (Project-SunUEFI f79bf2d).
+     * In non-parity cp-mca fast mode (1.75 A margin, rounded up), guard against the current shed
+     * above the new ICL (equal to full buck current when turning the buck off to 0). */
+    if (x->c->parity) return live;
+    return live > (int32_t)new_buck_icl ? live - (int32_t)new_buck_icl : 0;
+}
+
+static uint32_t next_buck_icl_ma(const PianoCpState *s)
+{
+    return s->parallel_managed ? kBuckIcl[s->buck_step] : 500u;
+}
+
+static void busocp_apply(Ctx *x, uint32_t ibus_target, int buck_reducing, int allow_lower)
+{
+    uint32_t floor = ibus_target;
+    int32_t live = 0;
+    if (x->c->mca && adc_has(x->drv, PIANO_CP_ADC_IBUS) && x->drv->adc.ibus_ma > 0)
+        live = x->drv->adc.ibus_ma;
+    if (x->c->mca && buck_reducing)
+        live += buck_risk_ma(x, next_buck_icl_ma(x->s));
+    if (live > (int32_t)floor) floor = (uint32_t)live;
+    const uint32_t want = busocp_target(x, floor);
     const uint32_t had = x->s->busocp_ma;
+    if (x->s->busocp_set && want < had && !allow_lower) return;
     if (x->p->out.action == PIANO_CP_ACT_NONE && (!x->s->busocp_set || (want > had ? want - had : had - want) >= BUSOCP_STEP_MA)) {
         x->p->out.action = PIANO_CP_ACT_SET_BUSOCP;
         x->p->out.busocp_ma = want;
         x->s->busocp_ma = want;
         x->s->busocp_set = 1;
     }
+}
+
+static void busocp(Ctx *x, uint32_t ibus_target)
+{
+    busocp_apply(x, ibus_target, 0, 1);
 }
 
 /* the die-temperature derate, once per regulation step */
@@ -795,10 +840,7 @@ static void derate(Ctx *x)
 }
 
 /* one regulation step (CC or CV): 1 when the session goes on */
-static const uint16_t kBuckIcl[] = {0, 500, 1500, 2000, 2500};
-static const uint16_t kBuckFcc[] = {500, 1000, 2000, 3000, 4000};
-
-static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
+static uint32_t parallel_target(Ctx *x, uint32_t target, int cv, int *buck_reducing)
 {
     PianoCpState *s = x->s;
     const PianoCpSys *y = x->sys;
@@ -842,7 +884,12 @@ static uint32_t parallel_target(Ctx *x, uint32_t target, int cv)
     }
     uint32_t stage = umin(target > applied_fcc ? (target - applied_fcc) / 2 : 0,
                           budget > buck ? budget - buck : 0);
-    if (s->buck_step > want) s->buck_step = (uint8_t)want;
+    if (s->buck_step > want) {
+        if (buck_reducing) *buck_reducing = 1;
+        s->buck_step = (uint8_t)want;
+    } else if (kBuckIcl[want] < y->buck_icl_set_ma) {
+        if (buck_reducing) *buck_reducing = 1;
+    }
     if (s->buck_step < want && !y->mca_blocked && !y->buck_pending && y->buck_icl_set_ma == kBuckIcl[s->buck_step] &&
         y->buck_fcc_set_ma == kBuckFcc[s->buck_step]) {
         const unsigned next = s->buck_step + 1;
@@ -902,14 +949,56 @@ static int regulate(Ctx *x, int cv)
             s->taper_polls = 0;
         }
     } else if (target <= PIANO_CPS_EXIT_IBAT_MA) {begin_exit(x, PIANO_CPS_EXIT_TAPER, 0); return 0;}
-    const uint32_t stage = s->parallel_managed ? parallel_target(x, target, cv) :
+    const uint8_t prev_buck_step = s->buck_step;
+    const uint32_t prev_ibat_target = s->ibat_target_ma;
+    const uint32_t prev_ibus_target = s->ibus_target_ma;
+    int buck_reducing = 0;
+    const uint32_t stage = s->parallel_managed ? parallel_target(x, target, cv, &buck_reducing) :
                            umin(target / 2u, source_ibus_budget(y, d, s->req_mv));
+    if (!s->parallel_managed && y->buck_icl_set_ma > 500u) buck_reducing = 1;
     const uint32_t ibus_target = umin(stage, x->c->parity ? s->derate_ma : stage_ibus_cap(x->c));
+    /* SC8541 downshift BUSOCP guard (Project-SunUEFI 9e6d342 / f79bf2d):
+     * Before lowering the parallel buck share or tightening BUSOCP, account for the parallel buck's
+     * current (measured when valid, otherwise the configured ICL) so cutting the buck share cannot
+     * transfer load onto the pump under a lowered hardware OCP threshold. */
+    if (buck_reducing) {
+        const int32_t pump_live = adc_has(d, PIANO_CP_ADC_IBUS) && d->adc.ibus_ma > 0 ? d->adc.ibus_ma : 0;
+        const int32_t buck_risk = buck_risk_ma(x, next_buck_icl_ma(s));
+        const uint32_t proposed_ocp = busocp_target(x, umax(ibus_target, (uint32_t)pump_live));
+        const uint32_t need_ocp = (uint32_t)(pump_live + buck_risk) + busocp_margin(x);
+        const int bad_buck_ibus = y->buck_ibus_valid && y->buck_ibus_ma < 0;
+        const int target_down = prev_ibat_target > 0 && target < prev_ibat_target;
+        const int over_hw_cap = s->busocp_set && need_ocp > PIANO_CP_BUSOCP_MAX_MA;
+        if (bad_buck_ibus || ((target_down || over_hw_cap) && proposed_ocp < need_ocp)) {
+            const int32_t vbus_live = adc_has(d, PIANO_CP_ADC_VBUS) ? d->adc.vbus_mv : y->vbus_mv;
+            const int32_t ibat_live = y->ibat_a_ma + y->ibat_b_ma;
+            const int can_step_down = !bad_buck_ibus &&
+                s->active_src == PIANO_CPS_SRC_PPS && s->active_src == y->src_kind &&
+                !(s->mca_authority && y->mca_blocked) && !y->volt_pending &&
+                prev_ibus_target > 0 && pump_live <= (int32_t)umin(prev_ibus_target, stage_ibus_cap(x->c)) &&
+                ibat_live <= (int32_t)target &&
+                y->vbat_max_mv > 0 && vbus_live > 2 * y->vbat_max_mv + 100 &&
+                s->req_mv >= PIANO_CPS_REQ_MIN_MV + 100u;
+            /* Keep the previous buck share and BUSOCP intact in both outcomes:
+             * either step PPS down 100 mV and re-sample, or stop cleanly before reducing buck ICL. */
+            s->buck_step = prev_buck_step;
+            if (can_step_down) {
+                x->p->ibat_target_ma = target;
+                x->p->ibus_target_ma = ibus_target;
+                step(x, -1, 100u / REG_STEP_MV);
+                return 1;
+            }
+            begin_exit(x, PIANO_CPS_EXIT_SAFETY, 0);
+            return 0;
+        }
+    }
     s->ibat_target_ma = target;
     s->ibus_target_ma = ibus_target;
     x->p->ibat_target_ma = target;
     x->p->ibus_target_ma = ibus_target;
-    busocp(x, ibus_target);
+    /* Allow first-time BUSOCP programming and upward raises immediately; defer downward tightening
+     * until after the PPS step-down decision below. */
+    busocp_apply(x, ibus_target, buck_reducing, 0);
     /* one pack well above its share, two polls in a row */
     const int32_t share = (int32_t)(target / 2u) + CELL_SOFT_MARGIN_MA;
     if (iabs(y->ibat_a_ma) > share || iabs(y->ibat_b_ma) > share) {   /* sim (fork B): the magnitude, whatever the gauges' sign */
@@ -971,6 +1060,8 @@ static int regulate(Ctx *x, int cv)
         if (s->req_ma < umin(ibus_target + y->buck_icl_set_ma, full_cap) && volt_free(x) && up_confirmed(x))
             (void)ask_pps(x, s->req_mv, 0);
     }
+    /* Re-evaluate BUSOCP after any PPS step-down decision so tightening never precedes voltage reduction. */
+    busocp_apply(x, ibus_target, buck_reducing, 1);
     return 1;
 }
 

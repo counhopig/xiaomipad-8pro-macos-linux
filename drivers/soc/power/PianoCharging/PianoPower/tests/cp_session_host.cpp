@@ -1561,9 +1561,103 @@ static void regulationHeadroom() {
   }
 }
 
+// Project-SunUEFI 9e6d342 / f79bf2d: thermal downshift 9 A -> 4.4 A while pump=2630 mA and buck=1990 mA
+// must never slash BUSOCP below combined load + margin before PPS steps down or STOP is emitted.
+static void downshiftBusocpGuard() {
+  auto makeTrace = [](bool parity, bool ibatOver, bool buckValid) {
+    Bench b;
+    b.c.mca = 1; b.c.parity = parity ? 1 : 0; b.c.fast = parity ? 0 : 1; b.c.full_charge = 1;
+    b.d.ctrl2_valid = b.d.stat_valid = 1;
+    b.y.mca_entry = b.y.mca_ready = b.y.buck_readback = 1;
+    b.y.apdo_ma = 6000;
+    b.d.mipps_verified = b.d.post_start_verified = 1;
+    b.d.source_budget_ma = 6000;
+    b.y.skin_valid = 1; b.y.t_skin_dc = 370;   // 9 A zone
+    b.y.vbat_max_mv = 4000; b.y.vbat_min_mv = 3990;
+    CHECK(b.toCC());
+    b.autoBuck = b.autoAck = false;
+    b.pumpObeys = false;
+    b.s.parallel_managed = 1;
+    b.s.buck_step = 3;
+    b.s.busocp_set = 1; b.s.busocp_ma = 5250; b.d.busocp_ma = 5250;
+    b.s.ibus_target_ma = 4250;
+    b.s.ibat_target_ma = 9000;
+    b.s.req_mv = 10220; b.s.req_ma = 6000;
+    b.s.req_word = (10220u / 20u) << 16 | (6000u / 50u);
+    b.s.pps_sent_ms = b.now; b.s.pps_confirmed_ms = b.now;
+    b.y.pps_taken_word = b.s.req_word;
+    b.y.pps_ack_ms = b.now + 1; b.y.pps_bus_ms = b.now + 2;
+    b.y.buck_icl_set_ma = 2000; b.y.buck_fcc_set_ma = 3000;
+    b.y.buck_ibus_valid = buckValid ? 1 : 0;
+    b.y.buck_ibus_ma = buckValid ? 1990 : 0;
+    b.d.adc.valid = (1u << PIANO_CP_ADC_IBUS) | (1u << PIANO_CP_ADC_VBUS) | (1u << PIANO_CP_ADC_TDIE) | (1u << PIANO_CP_ADC_VBAT);
+    b.d.adc.ibus_ma = 2630;
+    b.d.adc.vbus_mv = 10000;
+    // In parity mode BUS_HIGH uses VBUS_STAGE_MARGIN_MV (1200 mV); keep VBUS within 2*VBAT+1200 (and below CV).
+    b.y.vbat_max_mv = parity ? 4450 : 4200; b.y.vbat_min_mv = b.y.vbat_max_mv - 10;
+    b.d.adc.vbat_mv = b.y.vbat_max_mv;
+    b.y.vbus_mv = 10000;
+    const int tot = ibatOver ? 4780 : 4200;
+    b.y.ibat_a_ma = tot / 2; b.y.ibat_b_ma = tot - tot / 2;
+    // Skin rises to 39 C: wired_thermal drops 9 A -> 4.4 A (target ibus ~2250 mA, naive BUSOCP 3250/3500 mA).
+    b.y.t_skin_dc = 390;
+    return b;
+  };
+  // 1. Parity mode with ibat above new 4.4 A target: STOP cleanly (non-fault) before reducing buck ICL or BUSOCP.
+  {
+    Bench b = makeTrace(true, true, true);
+    b.tick(700);
+    CHECK(b.p.out.action == PIANO_CP_ACT_STOP);
+    CHECK(b.s.state == PIANO_CPS_STOPPING);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_SAFETY);
+    CHECK(b.s.busocp_ma == 5250u);
+    CHECK(b.s.buck_step == 3u);
+    CHECK(b.s.faults_this_attach == 0u);
+  }
+  // 2. Parity mode with ibat within new 4.4 A target: keep old buck_step/BUSOCP and step PPS down 100 mV first.
+  {
+    Bench b = makeTrace(true, false, true);
+    b.tick(700);
+    CHECK(b.p.out.action == PIANO_CP_ACT_NONE);
+    CHECK(b.s.state == PIANO_CPS_CC);
+    CHECK(b.s.busocp_ma == 5250u);
+    CHECK(b.s.buck_step == 3u);
+    CHECK(b.p.out.buck_icl_ma == 2000u);
+    CHECK((b.p.out.req_valid & PIANO_CP_REQ_PPS) != 0);
+    CHECK(b.p.out.pps_mv == 10120u);
+  }
+  // 3. Conservative fallback when buck_ibus_valid is 0: uses buck_icl_set_ma (2000 mA).
+  {
+    Bench b = makeTrace(true, true, false);
+    b.tick(700);
+    CHECK(b.p.out.action == PIANO_CP_ACT_STOP);
+    CHECK(b.s.busocp_ma == 5250u);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_SAFETY);
+  }
+  // 4. Non-parity cp-mca fast mode with warm cell limiting target to 4.5 A: also guards BUSOCP.
+  {
+    Bench b = makeTrace(false, true, true);
+    b.y.t_warm_dc = 440;   // caps target at 4500 mA
+    b.tick(500);
+    CHECK(b.p.out.action == PIANO_CP_ACT_STOP);
+    CHECK(b.s.busocp_ma == 5250u);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_SAFETY);
+  }
+  // 5. Invalid negative buck_ibus_ma during downshift: STOP cleanly without tightening BUSOCP.
+  {
+    Bench b = makeTrace(true, false, true);
+    b.y.buck_ibus_ma = -100;
+    b.tick(700);
+    CHECK(b.p.out.action == PIANO_CP_ACT_STOP);
+    CHECK(b.s.busocp_ma == 5250u);
+    CHECK(b.s.exit_reason == PIANO_CPS_EXIT_SAFETY);
+  }
+}
+
 int main() {
   wakePps();
   regulationHeadroom();
+  downshiftBusocpGuard();
   singlePumpPriority();
   startDiagnostics();
   phase3Cap50W();
