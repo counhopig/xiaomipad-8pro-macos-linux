@@ -5,4 +5,6 @@ namespace piano {
 // owner is the PianoAudio IOService used for hardware status properties.
 int captureHardwareOn(void *owner);
 int captureHardwareOff(void *owner);
+// Cancel and wait for any deferred capture-hardware callback without touching clocks or MMIO.
+void captureHardwareCancel();
 }

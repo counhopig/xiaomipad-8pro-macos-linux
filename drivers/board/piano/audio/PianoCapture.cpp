@@ -19,6 +19,7 @@ AudioVaPin gPinSpecs[AUDIO_VA_PINS];
 AudioVaPinState gPinStates[AUDIO_VA_PINS];
 unsigned gPinCount;
 bool gOnline;
+bool gHpfCancel;
 AudioVaHpf gHpf;
 IOLock *gHpfLock;
 thread_call_t gHpfCall;
@@ -52,8 +53,29 @@ const AudioVaPinIo kLpiIo = {nullptr, lpiRead, lpiWrite};
 void hpfRestoreTick(thread_call_param_t, thread_call_param_t) {
     if (!gHpfLock) return;
     IOLockLock(gHpfLock);
-    if (gOnline) audio_va_hpf_restore(&kVaIo, &gHpf);
+    if (gOnline && !gHpfCancel) audio_va_hpf_restore(&kVaIo, &gHpf);
     IOLockUnlock(gHpfLock);
+}
+
+void cancelHpfTimer(bool releaseCall) {
+    if (gHpfLock) {
+        IOLockLock(gHpfLock);
+        gHpfCancel = true;
+        if (releaseCall) {
+            gHpf.pending[0] = 0;
+            gHpf.pending[1] = 0;
+        }
+        IOLockUnlock(gHpfLock);
+    } else {
+        gHpfCancel = true;
+    }
+    if (gHpfCall) {
+        thread_call_cancel_wait(gHpfCall);
+        if (releaseCall) {
+            thread_call_free(gHpfCall);
+            gHpfCall = nullptr;
+        }
+    }
 }
 
 void unmapAll() {
@@ -106,9 +128,10 @@ int captureHardwareOn(void *owner) {
 
     if (gHpfLock) IOLockLock(gHpfLock);
     gOnline = true;
+    gHpfCancel = false;
     const bool needHpf = gHpf.pending[0] || gHpf.pending[1];
     if (gHpfLock) IOLockUnlock(gHpfLock);
-    if (needHpf && gHpfCall) {
+    if (needHpf && gHpfLock && gHpfCall) {
         uint64_t deadline = 0;
         clock_interval_to_deadline(AUDIO_VA_HPF_SETTLE_MS, kMillisecondScale, &deadline);
         thread_call_enter_delayed(gHpfCall, deadline);
@@ -127,7 +150,7 @@ int captureHardwareOff(void *owner) {
     if (!gOnline) return 0;
 
     constexpr int kRoute = PIANO_AUDIO_MIC_ROUTE;
-    if (gHpfCall) thread_call_cancel_wait(gHpfCall);
+    cancelHpfTimer(false);
     AudioVaReadback rb = {};
     if (gHpfLock) IOLockLock(gHpfLock);
     const int vaRc = audio_va_off_hpf(&kVaIo, kRoute, &rb, &gHpf);
@@ -145,6 +168,10 @@ int captureHardwareOff(void *owner) {
         return -5;
     }
     return 0;
+}
+
+void captureHardwareCancel() {
+    cancelHpfTimer(true);
 }
 
 }  // namespace piano

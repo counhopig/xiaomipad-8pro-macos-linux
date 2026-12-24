@@ -240,6 +240,7 @@ bool usable() { return hardwareAvailable && !dspLost; }
 void disconnect(bool down) {
     dspLost=down;
     clocksHeld=false;
+    if(down) captureHardwareCancel();
     if(phase==Graph || (phase==Cleanup && cleaningGraph)) { ar_seq_abort(&graph,ArSeqErrDspDown,down); streaming=false; }
     if(phase==ClockUp || phase==ClockDown || (phase==Cleanup && !cleaningGraph)) ar_seq_abort(&clocks,ArSeqErrDspDown,down);
 }

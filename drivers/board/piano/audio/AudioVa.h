@@ -30,6 +30,7 @@ extern "C" {
 #define VA_DMIC_DIV4 2u                   /* 9.6 MHz / 4 = 2.4 MHz */
 #define VA_RATE_48K 4u
 #define VA_HPF_150HZ 2u
+/* Project-SunUEFI 216a9635 / 0772 (sound/soc/codecs/lpass-va-macro.c): 300 ms microphone settling interval. */
 #define AUDIO_VA_HPF_SETTLE_MS 300u
 
 /* Saved per-decimator HPF cutoff (TX_CFG0 bits 6:5) while the 150 Hz startup filter settles. */
