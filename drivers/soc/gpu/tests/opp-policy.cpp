@@ -144,33 +144,37 @@ static void testDeadlineBoost()
     CHECK(dcvs.level()==1);
     adreno830_dcvs_set_ceiling(0);
 
-    // 9. Transient non-input wakeBoost (660 MHz / 80 ms) must not ratchet on the first missed deadline
-    //    even while wakeBoost is already active (level_ == 660 MHz): doubles policy floor 160 -> 342 MHz
-    //    rather than doubling active wakeBoost 660 -> 1100 MHz, while a second consecutive miss still escalates.
+    // 9. Transient non-input wakeBoost (734 MHz / 80 ms) must not ratchet on the first missed deadline
+    //    even while wakeBoost is already active (level_ == 734 MHz): doubles policy floor 160 -> 342 MHz
+    //    rather than doubling active wakeBoost 734 -> 1100 MHz, while consecutive misses still escalate.
     A830DcvsConfig wc;
     wc.acd=true;wc.sustainKhz=0;wc.initialLevel=1;wc.initialBus=2;
-    wc.wakeBoostKhz=660000;wc.wakeBoostMs=80;wc.touchBoostKhz=734000;wc.touchHoldMs=300;
+    wc.wakeBoostKhz=734000;wc.wakeBoostMs=80;wc.touchBoostKhz=734000;wc.touchHoldMs=300;
     initBin2(power,recovery,dcvs,wc);
     for(unsigned i=0;i<10;++i) {
         gEnv.now+=16*Ms;
         dcvs.serviceTick(gEnv.now);
     }
     CHECK(dcvs.level()==1 && dcvs.policyLevel()==1);
-    // Establish active wakeBoost FIRST (steer() sets wakeUntil_ and votes 660 MHz), then trigger a deadline
-    // inside the 80 ms wakeBoost window so pre-fix max8(level_, wanted(now)) would ratchet 660 -> 1100 MHz.
+    // Establish active wakeBoost FIRST (steer() sets wakeUntil_ and votes 734 MHz), then trigger a deadline
+    // inside the 80 ms wakeBoost window so pre-fix max8(level_, wanted(now)) would ratchet 734 -> 1100 MHz.
     gOps.lastSubmitted=40;gOps.retired=39;
     dcvs.noteSubmit();
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().wakeBoosts==1 && dcvs.khz(dcvs.level())==660000);
+    CHECK(dcvs.stats().wakeBoosts==1 && dcvs.khz(dcvs.level())==734000);
     gEnv.now+=5*Ms;
     dcvs.noteFenceDeadline(40,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.stats().deadlineBoosts==1);
-    CHECK(dcvs.khz(dcvs.level())==660000);   // 2x floor (160 -> 342 MHz), not ratcheted above wakeBoost
+    CHECK(dcvs.khz(dcvs.level())==734000);   // 2x floor (160 -> 342 MHz), not ratcheted above wakeBoost
     gOps.lastSubmitted=41;gOps.retired=40;
     dcvs.noteFenceDeadline(41,gEnv.now+1*Ms);
     dcvs.serviceTick(gEnv.now);
-    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==734000);   // consecutive miss still escalates
+    CHECK(dcvs.stats().deadlineBoosts==2 && dcvs.khz(dcvs.level())==734000);   // 2x 342 -> 734 MHz
+    gOps.lastSubmitted=42;gOps.retired=41;
+    dcvs.noteFenceDeadline(42,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==3 && dcvs.khz(dcvs.level())==1100000);  // third consecutive miss escalates
 
     // 10. Interactive touchBoost (734 MHz) and explicit requestBoost (734 MHz) MUST remain in baseLevel
     //     so the first missed frame escalates immediately to ceiling (1100 MHz).
@@ -767,6 +771,66 @@ static void testOutOfOrderUnderruns()
     CHECK(dcvs.bus()==6);
 }
 
+static void testVideoPacingDamping()
+{
+    constexpr uint64_t Ms=1000000ull;
+    constexpr uint64_t RefreshNs=8333333ull;   // 120 Hz
+    A830DcvsConfig c;
+    c.acd=true;c.sustainKhz=0;c.initialLevel=6;c.initialBus=4;   // 525 MHz
+    c.wakeBoostKhz=734000;c.wakeBoostMs=80;c.touchBoostKhz=734000;c.touchHoldMs=300;
+    A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
+    initBin2(power,recovery,dcvs,c);
+    dcvs.serviceTick(gEnv.now);
+
+    // Calibrate 120 Hz TE period and play 10 frames at 60 fps (~16.67 ms apart, ~30% busy = fits in one refresh).
+    gHw.busyTicks=0;
+    uint32_t fence=1;
+    for(unsigned i=0;i<10;++i) {
+        dcvs.noteVsync();
+        gEnv.now+=RefreshNs;
+        dcvs.noteVsync();
+        gEnv.now+=RefreshNs;
+        gOps.lastSubmitted=fence;gOps.retired=fence-1;
+        gHw.busyTicks+=uint64_t(19200ull*5);   // 5 ms busy per 16.67 ms (~300 permille)
+        dcvs.noteSubmit();
+        dcvs.serviceTick(gEnv.now);
+        ++fence;
+    }
+    const uint32_t videoKhz=dcvs.khz(dcvs.level());
+    const uint32_t boostsBefore=dcvs.stats().deadlineBoosts;
+    // A late-phase fence deadline during steady 60 fps low-busy video must not double the clock to 1050/1100 MHz.
+    gOps.lastSubmitted=fence;gOps.retired=fence-1;
+    dcvs.noteFenceDeadline(fence,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==boostsBefore && !dcvs.deadlineBoostActive(gEnv.now));
+    CHECK(dcvs.khz(dcvs.level())==videoKhz);
+
+    // A 120 Hz animation submission (< 1.5 refreshes apart) clears slow-cadence damping immediately.
+    gEnv.now+=RefreshNs;
+    ++fence;
+    gOps.lastSubmitted=fence;gOps.retired=fence-1;
+    dcvs.noteSubmit();
+    dcvs.noteFenceDeadline(fence,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==boostsBefore+1 && dcvs.deadlineBoostActive(gEnv.now));
+
+    // Re-enter 60 fps slow cadence, then touch: active touchBoost must bypass damping.
+    for(unsigned i=0;i<10;++i) {
+        gEnv.now+=2*RefreshNs;
+        ++fence;
+        gOps.lastSubmitted=fence;gOps.retired=fence-1;
+        gHw.busyTicks+=uint64_t(19200ull*5);
+        dcvs.noteSubmit();
+        dcvs.serviceTick(gEnv.now);
+    }
+    sm8750_gpu_input_boost();
+    ++fence;
+    gOps.lastSubmitted=fence;gOps.retired=fence-1;
+    dcvs.noteFenceDeadline(fence,gEnv.now+1*Ms);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.stats().deadlineBoosts==boostsBefore+2 && dcvs.khz(dcvs.level())==1100000);
+}
+
 int main()
 {
     testDisplayDcvsHooksBeforeStart();
@@ -777,6 +841,7 @@ int main()
     testSlumberAfterFailure();
     testThermalVoteRounding();
     testDeadlineBoost();
+    testVideoPacingDamping();
     testIdleExitWindow();
     testHangcheckAlignment();
     testInputPrewakeAndBoost();

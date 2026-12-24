@@ -2851,8 +2851,9 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.hostFloorKbps=adreno830_ddr_kbps(b->knobs.ddr_floor);
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
 #ifdef ADRENO830_MACOS
-    /* SM8750 bin-2 OPPs (Sm8750GpuInputs.h): wake boost 660 MHz for Android KGSL 80 ms burst window, touch boost 734 MHz. */
-    config.wakeBoostKhz=660000;
+    /* SM8750 bin-2 OPPs: align non-touch wake boost with touch boost at 734 MHz (lowest OPP >= 700 MHz)
+     * so keyboard/hotkey animations make the first 120 Hz refresh without falling below touch wake. */
+    config.wakeBoostKhz=734000;
     config.wakeBoostMs=80;
     config.touchBoostKhz=734000;
     if(gIdle.mode>=1)config.idleWindowMs=gIdle.windowMs;

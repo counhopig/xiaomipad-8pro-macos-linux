@@ -85,6 +85,8 @@ struct A830DcvsConfig {
     uint32_t touchBoostKhz=525000,touchHoldMs=300;
     uint16_t lateBusyPermille=500;
     uint32_t lateHoldMs=100;
+    uint16_t slowBusyPermille=450;      /* target busy for slow-cadence video frames (e.g. 60 fps on 120 Hz) */
+    uint16_t slowFrames=8;              /* consecutive submissions >= 1.5 refreshes apart (0 disables) */
     uint32_t deadlineLeadMs=3;          /* Linux msm_fence: trigger boost this long before a display fence deadline */
     uint32_t deadlineBoostHoldMs=50;    /* Linux msm_gpu_devfreq: hold the doubled clock and bus-max before handing back */
     uint32_t sustainKhz=734000;         /* the highest level a burst reaches; 0 = none (every level at once) */
@@ -195,6 +197,7 @@ public:
 private:
     void window(uint64_t now);
     uint8_t decide(uint64_t now,uint32_t busyPermille,bool active);
+    bool unhurried(uint64_t now,uint32_t busyPermille) const;
     void steer(uint64_t now);
     uint8_t wanted(uint64_t now) const;   /* governor level with the running boosts, under the ceilings */
     uint8_t wantedLevel(uint64_t now,bool includeWake) const;
@@ -244,6 +247,8 @@ private:
     uint32_t submits_=0,seenSubmits_=0,windowSubmits_=0,vsyncs_=0,windowVsyncs_=0,late_=0,seenLate_=0,underrunTotal_=0,
              seenUnderruns_=0;
     uint64_t lastSubmitNs_=0,lastVsyncNs_=0,lastWindow_=0;
+    uint64_t tePeriodNs_=0;
+    uint32_t slowSubmits_=0;
     uint32_t seenSeqno_=0,hookedSubmits_=0;   /* ring seqno seen, hook count at that time (submissions without the hook) */
     uint32_t touchSeen_=0,inputEvents_=0,inputSeen_=0,parked_=0;
     bool touchPrimed_=false,parkApplied_=false;

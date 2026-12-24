@@ -70,6 +70,7 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     wakeUntil_=touchUntil_=lateUntil_=0;lateLevel_=0;lastBusyPermille_=0;windowBusyNs_=0;
     submits_=seenSubmits_=vsyncs_=windowVsyncs_=late_=seenLate_=underrunTotal_=seenUnderruns_=0;
     lastSubmitNs_=lastVsyncNs_=lastWindow_=0;touchPrimed_=false;inputEvents_=inputSeen_=0;parked_=0;parkApplied_=false;
+    tePeriodNs_=0;slowSubmits_=0;
     boostKhz_=0;boostUntilNs_=0;
     seenSeqno_=power->submittedSeqno();hookedSubmits_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=statusStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
@@ -216,6 +217,16 @@ void A830Dcvs::noteSubmit()
     const uint64_t now=env_.nowNs(env_.context);
     __atomic_fetch_add(&submits_,1u,__ATOMIC_RELAXED);
     const uint64_t previous=__atomic_exchange_n(&lastSubmitNs_,now,__ATOMIC_ACQ_REL);
+    const uint64_t period=__atomic_load_n(&tePeriodNs_,__ATOMIC_ACQUIRE);
+    if(previous && now>previous && period && config_.slowFrames) {
+        const uint64_t dt=now-previous;
+        if(dt>=ms(config_.idleMs) || dt<period*3/2) {
+            __atomic_store_n(&slowSubmits_,0u,__ATOMIC_RELEASE);
+        } else {
+            const uint32_t slow=__atomic_load_n(&slowSubmits_,__ATOMIC_RELAXED);
+            if(slow<config_.slowFrames)__atomic_store_n(&slowSubmits_,slow+1u,__ATOMIC_RELEASE);
+        }
+    }
     /* One inside a burst at the lowest level is a frame demand did not cover (machdep.sm8750_gpu_busy). */
     const bool burst=now-previous>=ms(config_.burstGapMs);
     if(burst)__atomic_fetch_add(&stats_.burstStarts,1u,__ATOMIC_RELAXED);
@@ -232,7 +243,12 @@ void A830Dcvs::noteInput()
 
 void A830Dcvs::noteVsync()
 {
-    __atomic_store_n(&lastVsyncNs_,env_.nowNs(env_.context),__ATOMIC_RELEASE);
+    const uint64_t now=env_.nowNs(env_.context);
+    const uint64_t prev=__atomic_exchange_n(&lastVsyncNs_,now,__ATOMIC_ACQ_REL);
+    if(prev && now>prev) {
+        const uint64_t dt=now-prev;
+        if(dt>=4000000ull && dt<=20000000ull)__atomic_store_n(&tePeriodNs_,dt,__ATOMIC_RELEASE);
+    }
     const uint32_t count=__atomic_add_fetch(&vsyncs_,1u,__ATOMIC_ACQ_REL);
     /* A window every two TEs, while the GPU is up (asleep, the thread keeps its own touch cadence). */
     if(!(count&1u) && power_->phase()==A830PowerActive)env_.wake(env_.context);
@@ -447,6 +463,7 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         haveSample_=false;
         account(now);
         policy_=floor_;down_=saturated_=0;raisedLast_=false;
+        __atomic_store_n(&slowSubmits_,0u,__ATOMIC_RELEASE);
         deadlineBoostUntil_=0;deadlineBoostLevel_=0;deadlineBoostActive_=false;
         for(unsigned i=0;i<kDeadlineInboxSize;++i)
             if(__atomic_load_n(&deadlineInbox_[i].state,__ATOMIC_ACQUIRE)==2u)
@@ -565,12 +582,24 @@ void A830Dcvs::window(uint64_t now)
     policy_=decide(now,busy,submitted || power_->inFlight());
 }
 
+bool A830Dcvs::unhurried(uint64_t now,uint32_t busyPermille) const
+{
+    /* Slow-cadence video (e.g. 60 fps on a 120 Hz panel) leaves the GPU idle for over half the interval:
+     * no higher clock shows more frames, so suppress deadline doubling while below 50% busy and not touched. */
+    return config_.slowFrames && config_.slowBusyPermille &&
+           busyPermille<config_.lateBusyPermille &&
+           __atomic_load_n(&slowSubmits_,__ATOMIC_ACQUIRE)>=config_.slowFrames &&
+           now>=touchUntil_ &&
+           now>=__atomic_load_n(&boostUntilNs_,__ATOMIC_ACQUIRE);
+}
+
 uint8_t A830Dcvs::decide(uint64_t now,uint32_t busyPermille,bool active)
 {
     if(!config_.governor)return fixedLevel();
-    /* Demand: the frequency that would have kept this window at the target busy (75 %). */
+    /* Demand: the frequency that would have kept this window at the target busy (75 %, or 45 % for slow video cadence). */
     const uint64_t current=khz(level_);
-    const uint64_t demand=current*busyPermille/config_.targetBusyPermille;
+    const uint32_t targetBusy=unhurried(now,busyPermille)?config_.slowBusyPermille:config_.targetBusyPermille;
+    const uint64_t demand=current*busyPermille/targetBusy;
     uint8_t policy=policy_;
     bool raised=false;
     if(busyPermille>=config_.upBusyPermille) {
@@ -678,7 +707,7 @@ void A830Dcvs::checkDeadlineBoost(uint64_t now,uint64_t *nextTrigger)
             earliest=deadlines_[j].triggerNs;
         }
     }
-    if(triggered && config_.governor) {
+    if(triggered && config_.governor && !unhurried(now,lastBusyPermille_)) {
         /* Double from wantedLevel(now, includeWake=false) so transient non-input wakeBoost is not ratcheted
          * by an idle repaint landing inside deadlineLeadMs, while policy, floor, touchBoost, lateLevel,
          * requestBoost, and prior deadlineBoost all escalate on the first missed deadline. */
