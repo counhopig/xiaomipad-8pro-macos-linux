@@ -1,0 +1,209 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Unit tests for APFS checkpoint identity and commit readback helpers in image/system_disk.py."""
+import hashlib
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'image'))
+
+import system_disk  # noqa: E402
+
+
+class SystemDiskCheckpointTests(unittest.TestCase):
+    def _store(self, pages=32768):
+        bitmap_count = system_disk.bitmap_blocks(pages)
+        raw = {0: system_disk.store_header(pages, 0)}
+        for b in range(1, 1 + bitmap_count):
+            raw[b] = bytes(system_disk.PAGE)
+        return system_disk.Store(lambda nums: {n: raw[n] for n in nums}, pages), bitmap_count
+
+    def test_commit_check_of_hashes_partition_blocks_in_sorted_order(self):
+        store, bitmap_count = self._store()
+        first = 100
+        sb = b'\xAB' * system_disk.PAGE
+        commit = {5: sb, 0: sb}
+        blocks, digest = system_disk.commit_check_of(store, first, commit)
+        expected_blocks = [1 + bitmap_count + first, 1 + bitmap_count + first + 5]
+        self.assertEqual(blocks, expected_blocks)
+        self.assertEqual(digest, hashlib.sha256(sb + sb).hexdigest())
+
+    def test_update_images_keeps_three_tuple_return(self):
+        store, bitmap_count = self._store()
+        first = 0
+        writes = {1: b'\x11' * system_disk.PAGE}
+        commit = {0: b'\x22' * system_disk.PAGE, 2: b'\x22' * system_disk.PAGE}
+        with tempfile.TemporaryDirectory() as tmp:
+            changed_count, pages_written, (check_blocks, digest) = system_disk.update_images(
+                store, first, writes, [], commit, (1 + bitmap_count + store.pages) * system_disk.PAGE, Path(tmp)
+            )
+        self.assertEqual(changed_count, 1)
+        self.assertEqual(pages_written, 3)
+        self.assertEqual(len(check_blocks), 4)
+        self.assertEqual(len(digest), 64)
+
+    def test_transaction_exposes_checkpoint_block(self):
+        tools = system_disk.volume_tools()
+        desc_base, desc_blocks = 1, 2
+        data_base, data_blocks = 3, 2
+        omap_block, leaf_block = 5, 6
+        sm_block = 7
+        cib_block = 8
+        ip_bm_block = 9
+
+        def make_nxsb(xid):
+            sb = bytearray(system_disk.PAGE)
+            struct.pack_into('<QQII', sb, 8, 0, xid, 0x80000000 | tools.OBJECT_TYPE_NXSB, 0)
+            sb[32:36] = b'NXSB'
+            struct.pack_into('<II', sb, tools.NX_DESC_BLOCKS, desc_blocks, data_blocks)
+            struct.pack_into('<qq', sb, tools.NX_DESC_BASE, desc_base, data_base)
+            struct.pack_into('<IIIIII', sb, tools.NX_DESC_NEXT, 0, 0, 0, 2, 0, 0)
+            struct.pack_into('<Q', sb, tools.NX_OMAP, omap_block)
+            struct.pack_into('<Q', sb, tools.NX_SPACEMAN, 100)
+            tools.seal(sb)
+            return bytes(sb)
+
+        old_sb = make_nxsb(7)
+        new_sb = make_nxsb(8)
+        cpm = bytearray(system_disk.PAGE)
+        struct.pack_into('<QQII', cpm, 8, desc_base, 8, tools.OBJ_PHYSICAL | tools.OBJECT_TYPE_CHECKPOINT_MAP, 0)
+        struct.pack_into('<II', cpm, 32, tools.CHECKPOINT_MAP_LAST, 1)
+        struct.pack_into('<IIIIQQQ', cpm, 40, 0x80000000 | 0x5, 0, system_disk.PAGE, 0, 0, 100, sm_block)
+        tools.seal(cpm)
+
+        sm = bytearray(system_disk.PAGE)
+        struct.pack_into('<QQII', sm, 8, 100, 8, 0x80000000 | 0x5, 0)
+        struct.pack_into('<I', sm, tools.SM_PER_CHUNK, 16)
+        struct.pack_into('<II', sm, 64, 1, 0)
+        struct.pack_into('<I', sm, tools.SM_IP_BM_SIZE, 1)
+        struct.pack_into('<I', sm, tools.SM_DEV_ADDR, 256)
+        struct.pack_into('<Q', sm, 256, cib_block)
+        struct.pack_into('<Q', sm, tools.SM_IP_COUNT, 1)
+        struct.pack_into('<QQ', sm, tools.SM_IP_BM_BASE, ip_bm_block, 10)
+        struct.pack_into('<I', sm, tools.SM_IP_BITMAP_OFFSET, 272)
+        struct.pack_into('<H', sm, 272, 0)
+        tools.seal(sm)
+
+        cib = bytearray(system_disk.PAGE)
+        struct.pack_into('<QQII', cib, 8, cib_block, 8, tools.OBJ_PHYSICAL | tools.OBJECT_TYPE_CIB, 0)
+        struct.pack_into('<I', cib, 36, 0)
+        tools.seal(cib)
+
+        leaf = bytearray(system_disk.PAGE)
+        struct.pack_into('<QQII', leaf, 8, leaf_block, 8, tools.OBJ_PHYSICAL | 0x2, 0)
+        struct.pack_into('<HHII', leaf, 32, tools.BTNODE_ROOT | 2 | tools.BTNODE_FIXED_KV_SIZE, 0, 0, 0)
+        tools.seal(leaf)
+
+        omap = bytearray(system_disk.PAGE)
+        struct.pack_into('<QQII', omap, 8, omap_block, 8, tools.OBJ_PHYSICAL | tools.OBJECT_TYPE_OMAP, 0)
+        struct.pack_into('<Q', omap, 48, leaf_block)
+        tools.seal(omap)
+
+        blocks = {
+            0: old_sb,
+            desc_base: bytes(cpm),
+            desc_base + 1: new_sb,
+            sm_block: bytes(sm),
+            cib_block: bytes(cib),
+            ip_bm_block: bytes(system_disk.PAGE),
+            omap_block: bytes(omap),
+            leaf_block: bytes(leaf),
+        }
+
+        class FakeSource:
+            def read(self, numbers):
+                return {n: blocks[n] for n in numbers}
+
+        txn = tools.Transaction(FakeSource())
+        self.assertEqual(txn.checkpoint_block, desc_base + 1)
+        self.assertEqual(bytes(txn.sb), new_sb)
+
+    def test_system_update_exposes_checkpoint_identity_and_commit_check(self):
+        pages = 32768
+        bitmap_count = system_disk.bitmap_blocks(pages)
+        installed_sb = b'\x33' * system_disk.PAGE
+        new_sb = b'\x44' * system_disk.PAGE
+        commit_block = 42
+        commit = {0: new_sb, commit_block: new_sb}
+        writes = {10: b'\x55' * system_disk.PAGE}
+        part_bytes = (1 + bitmap_count + pages) * system_disk.PAGE
+
+        class FakeStore:
+            def __init__(self, read, count):
+                self.pages = count
+                self.bitmap = bytearray(bitmap_count * system_disk.PAGE)
+
+            def has(self, page):
+                return 0
+
+            def block(self, page):
+                return 1 + bitmap_count + page
+
+            def window(self, first):
+                return object()
+
+        class FakeTxn:
+            def __init__(self, win):
+                self.checkpoint_block = 17
+                self.sb = bytearray(installed_sb)
+                self.old_xid = 7
+                self.xid = 8
+                self.copies = []
+                self.freed = []
+
+            def volumes(self):
+                return []
+
+            def commit(self):
+                return writes, commit
+
+        class FakeTools:
+            APSB_ROLE = 0
+            APSB_UUID = 0
+            APSB_INCOMPAT = 0
+
+            def Transaction(self, win):
+                return FakeTxn(win)
+
+            def Volume(self, win, block, apsb, files=False):
+                return object()
+
+            def replace_volumes(self, live, sources):
+                return FakeTxn(live)
+
+            def u64(self, buf, off):
+                return 7
+
+        fake_tools = FakeTools()
+        first = 10
+        with patch.object(system_disk, 'Store', FakeStore), \
+             patch.object(system_disk, 'main_window', return_value=first), \
+             patch.object(system_disk, 'volume_tools', return_value=fake_tools), \
+             patch.object(system_disk, 'volumes_of', return_value={0: (0x1, 'OLD', 0), 2: (0x10, 'PRE', 0)}):
+            upd = system_disk.SystemUpdate(lambda nums: {}, pages, image=None)
+            upd.new = {0: (0x1, 'NEW', 0), 2: (0x10, 'PRE', 0)}
+            upd.writers = {0: [], 2: ['linux-apfs']}
+            self.assertEqual(upd.installed_checkpoint_block, 17)
+            self.assertEqual(upd.installed_checkpoint_sha256, hashlib.sha256(installed_sb).hexdigest())
+            plan, write = upd.replace(part_bytes)
+            self.assertEqual(plan['commit_block'], commit_block)
+            self.assertEqual(plan['commit_sha256'], hashlib.sha256(new_sb).hexdigest())
+            self.assertNotIn('commit_check', plan)
+            with tempfile.TemporaryDirectory() as tmp:
+                result = write(Path(tmp))
+            expected_blocks = [1 + bitmap_count + first, 1 + bitmap_count + first + commit_block]
+            self.assertEqual(result['commit_check'], (expected_blocks, hashlib.sha256(new_sb + new_sb).hexdigest()))
+
+            # Reject mismatched block 0 vs checkpoint superblock copies.
+            commit.clear()
+            commit.update({0: b'\x66' * system_disk.PAGE, commit_block: new_sb})
+            with self.assertRaisesRegex(ValueError, 'matching checkpoint superblock pair'):
+                upd.replace(part_bytes)
+
+
+if __name__ == '__main__':
+    unittest.main()

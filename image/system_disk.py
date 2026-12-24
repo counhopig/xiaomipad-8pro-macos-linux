@@ -480,6 +480,16 @@ def update_images(store, first, writes, copies, commit, partition_bytes, destina
     return len(changed), pages, (sorted(check), digest)
 
 
+def commit_check_of(store, first, commit):
+    """The partition blocks of COMMIT ({container block: data}) and the SHA-256 of their contents in block order,
+    to read back after committing the transaction."""
+    check = {store.block(first + b): data for b, data in commit.items()}
+    digest_state = hashlib.sha256()
+    for block in sorted(check):
+        digest_state.update(check[block])
+    return sorted(check), digest_state.hexdigest()
+
+
 # The volumes a system update replaces, by their slot in the main container (build_volumes.VOLUME): the System and Preboot
 # volumes. The Data and VM volumes, and any volume macOS added (its Update volume), stay as they are.
 SYSTEM_SLOTS = {0: 0x1, 2: 0x10}
@@ -532,6 +542,8 @@ class SystemUpdate:
         installed = self.tools.Transaction(self.live)
         self.installed = volumes_of(installed, self.tools)
         self.installed_xid = self.tools.u64(installed.sb, 16)
+        self.installed_checkpoint_block = getattr(installed, 'checkpoint_block', None)
+        self.installed_checkpoint_sha256 = hashlib.sha256(bytes(installed.sb)).hexdigest()
         # apfs_modified_by: the programs that last wrote each volume, newest first
         self.writers = {index: [bytes(apsb[at:at + 32]).split(b'\0')[0].decode(errors='replace') for at in range(320, 704, 48)
                                 if apsb[at]] for index, _, _, apsb in installed.volumes()}
@@ -571,7 +583,14 @@ class SystemUpdate:
             writes, commit = txn.commit()
         except SystemExit as refusal:
             raise ValueError(f'{refusal}; nothing was written') from None
+        checkpoint_blocks = [b for b in commit if b]
+        if len(checkpoint_blocks) != 1 or 0 not in commit or commit[checkpoint_blocks[0]] != commit[0]:
+            raise ValueError('the planned transaction did not produce a matching checkpoint superblock pair; '
+                             'nothing was written')
+        commit_block = checkpoint_blocks[0]
+        commit_sha256 = hashlib.sha256(commit[commit_block]).hexdigest()
         result = dict(installed=self.system(self.installed), new=self.system(self.new), xid=(txn.old_xid, txn.xid),
+                      commit_block=commit_block, commit_sha256=commit_sha256,
                       preboot_writers=self.writers[2],
                       metadata_blocks=len(writes), data_blocks=sum(count for _, _, _, count in txn.copies),
                       freed_blocks=sum(count for _, count in txn.freed))
@@ -579,5 +598,6 @@ class SystemUpdate:
         def write(destination):
             result['bitmap_blocks'], result['pages'], result['check'] = update_images(
                 self.store, self.first, writes, txn.copies, commit, partition_bytes, destination)
+            result['commit_check'] = commit_check_of(self.store, self.first, commit)
             return result
         return result, write
