@@ -1057,6 +1057,7 @@ void PianoKeyboard::pollHall(uint64_t now)
   }
   if (fHall >= 0 && gHallSimLock && simHall(now, edge)) return;
   if (fHall < 0 || (!edge && now < fHallNextMs && fHallDebounce.waitMs(now, 1))) return;
+  if (edge) IOSleep(5);   // contact settle before reading the raw pin (matches Linux gpio_keys default)
   fHallNextMs = now + fPoll.config().hallMs;
   const uint32_t raw = rd32(gHall.page.va + kIo) & 1u;
   const int sample = int(hallOpenFromRaw(raw, gArgs.hallActiveLow));
@@ -1958,7 +1959,16 @@ void PianoKeyboard::serve()
     const bool erroring = fConsecutiveErrors >= 50;
     // The drain may have replaced the cover. Keep arming the actual interrupt.
     const bool stillQuiet = !fConsecutiveErrors && fCover.irqQuiet(after, high);
-    const uint32_t waitMs = fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, erroring, stillQuiet);
+    const uint32_t planWaitMs = fPoll.waitMs(mode, fIrqLive && fPin.live(), fReadAgain, erroring, stillQuiet);
+    uint32_t waitMs = planWaitMs;
+    if (!fReadAgain && !erroring && fIrqLive && fPin.live() && !stillQuiet) {
+      sm8750irq::Earliest due{};
+      due.add(after + planWaitMs);
+      due.add(fCover.nextDeadlineMs());
+      if (fHallNextMs) due.add(fHallNextMs);
+      if (fAttached && fCover.running() && fKeepaliveMs) due.add(fKeepaliveMs);
+      waitMs = due.waitMs(after);
+    }
     edge = waitForEdge(waitMs, mode == PollMode::slow && !fAttached && !fReadAgain && !erroring);
   }
 }

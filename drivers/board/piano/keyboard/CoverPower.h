@@ -277,6 +277,18 @@ class CoverPower {
     return changed;
   }
   bool retryPending() const { return retry_ || retryLowUntil_; }
+  // Earliest clock-driven cover deadline in ms (0: none).
+  uint64_t nextDeadlineMs() const
+  {
+    if (asleep_) return 0;
+    uint64_t best = 0;
+    auto take = [&best](uint64_t t) {
+      if (t && (!best || t < best)) best = t;
+    };
+    if (early_ && display_ == 0) take(earlySince_ + kEarlyWakeMs);
+    if (display_ == 1) take(retryLowUntil_ ? retryLowUntil_ : retryDue_);
+    return best;
+  }
   bool retryDue(uint64_t now) const
   {
     const uint64_t deadline = retryLowUntil_ ? retryLowUntil_ : retryDue_;

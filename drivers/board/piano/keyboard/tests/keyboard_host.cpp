@@ -2003,6 +2003,28 @@ static void testCoverSleepHygiene()
   CHECK(!lid.shouldRestoreTouchpadOnUnblank(1, 0));
 }
 
+static void testCoverDeadlines()
+{
+  CoverPower cp;
+  cp.configure(true);
+  CHECK(cp.nextDeadlineMs() == 0);
+  CHECK(cp.display(0, 1000) == CoverPower::Step::blank);
+  CHECK(cp.nextDeadlineMs() == 0);
+  CHECK(cp.wakeRequest(true, 2000) == CoverPower::Step::unblank);
+  CHECK(cp.nextDeadlineMs() == 2000 + CoverPower::kEarlyWakeMs);
+  CHECK(cp.sleep(true, 2500) == CoverPower::Step::blank);
+  CHECK(cp.nextDeadlineMs() == 0);
+  CHECK(cp.sleep(false, 3000) == CoverPower::Step::none);
+  CHECK(cp.display(1, 3100) == CoverPower::Step::unblank);
+  CHECK(cp.observeAttach(0x43));
+  CHECK(cp.retryTick(4000) == CoverPower::Step::none);
+  CHECK(cp.nextDeadlineMs() == 34000);
+  CHECK(cp.retryTick(34000) == CoverPower::Step::blank);
+  CHECK(cp.nextDeadlineMs() == 35000);
+  CHECK(cp.retryTick(35000) == CoverPower::Step::retryUnblank);
+  CHECK(cp.nextDeadlineMs() == 94000);
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 2 && !std::strcmp(argv[1], "--osk-trace")) {
@@ -2048,6 +2070,7 @@ int main(int argc, char **argv)
   testHallDebounce();
   testHallSim();
   testCoverSleepHygiene();
+  testCoverDeadlines();
   if (failures) {
     std::printf("keyboard_host: %d failure(s)\n", failures);
     return 1;
