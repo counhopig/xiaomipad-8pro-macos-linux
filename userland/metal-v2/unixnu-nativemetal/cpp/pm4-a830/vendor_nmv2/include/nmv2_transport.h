@@ -394,6 +394,18 @@ nmv2_status_t nmv2_transport_raw_call(nmv2_transport_t *t,
                                       void *out_buf,
                                       size_t out_size);
 
+/* L1 amendment A1 (Lead, 2026-12-20, Carbon Round 4 R4-New-1/R4-New-2): helpers the A830 FFI bridge
+ * uses around its raw BoFree path. Not part of NativeAdreno ABI v2; no struct layout change.
+ * nmv2_transport_handle_fence: under the M3 cache lock, reports the transport-level effective fence of
+ *   `handle` (its fence tag if present, else the conservative last submitted fence) and whether the
+ *   transport is CLOSING. NMV2_ERR_INVALID_ARG for a NULL argument or handle 0; NMV2_ERR_OOM if M3
+ *   state cannot be initialized.
+ * nmv2_transport_clear_fence_tag: after a successful synchronous kernel BoFree of `handle`, drops its
+ *   fence tag and counts the free. No-op for NULL, handle 0 or uninitialized M3 state. */
+nmv2_status_t nmv2_transport_handle_fence(nmv2_transport_t *t, uint64_t handle,
+                                          uint64_t *out_fence, bool *out_closing);
+void nmv2_transport_clear_fence_tag(nmv2_transport_t *t, uint64_t handle);
+
 nmv2_status_t nmv2_transport_display_hold_acquire(nmv2_transport_t *t, uint64_t *out_ticket);
 nmv2_status_t nmv2_transport_display_hold_release(nmv2_transport_t *t, uint64_t ticket);
 nmv2_status_t nmv2_transport_display_hold_ping(nmv2_transport_t *t, uint64_t ticket);

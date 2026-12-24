@@ -3179,6 +3179,28 @@ CARGO_TARGET_DIR="$OUT/target" CARGO_INCREMENTAL=0 \
 '''
 
 [[test]]
+name = "gpu-abi-contract"
+paths = [
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
+  "drivers/soc/gpu/Sm8750Gpu/abi/NativeAdrenoABI.h",
+  "drivers/soc/gpu/Sm8750Gpu/tests/test_abi_contract.cpp",
+  "userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/vendor_nmv2/include/nmv2_transport.h",
+  "userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi/vendor_nmv2/include/nmv2_transport.h",
+]
+run = '''
+pm4=userland/metal-v2/unixnu-nativemetal/cpp/pm4-a830/vendor_nmv2/include
+ffi=userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi/vendor_nmv2/include
+cmp -s "$pm4/nmv2_transport.h" "$ffi/nmv2_transport.h"
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$ffi" "$ffi/nmv2_transport.h"
+cc -std=c11 -Wall -Wextra -Werror -fsyntax-only -I"$pm4" "$pm4/nmv2_transport.h"
+flags="-O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all"
+c++ -std=c++20 $flags -Idrivers/soc/gpu/Sm8750Gpu/abi -c drivers/soc/gpu/Sm8750Gpu/tests/test_abi_contract.cpp -o "$OUT/kernel.o"
+c++ -std=c++20 $flags -DABI_CONTRACT_TRANSPORT_TU -I"$ffi" -c drivers/soc/gpu/Sm8750Gpu/tests/test_abi_contract.cpp -o "$OUT/transport.o"
+c++ -std=c++20 $flags "$OUT/kernel.o" "$OUT/transport.o" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "metal-v2-ring-slab"
 paths = [
   "userland/metal-v2/unixnu-nativemetal/cpp/transport-a830-ffi/include/",
