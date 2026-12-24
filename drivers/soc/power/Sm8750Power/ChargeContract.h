@@ -81,9 +81,12 @@ static inline int sm8750_contract_decode(const uint32_t *pdo, unsigned count, ui
         d.source_min_mv = d.source_max_mv = d.mv;
         max_request = (rdo & 1023u) * 10u;
         if (d.mv < 3000 || d.mv > 21000 || d.source_ma < 100 || d.source_ma > 5000 ||
-            d.ma < 100 || d.ma > d.source_ma || max_request < 100 || max_request > d.source_ma) return 0;
-        /* GiveBack changes the low field to a minimum rather than a maximum. */
-        if ((rdo & (1u << 27)) ? max_request > d.ma : max_request < d.ma) return 0;
+            d.ma < 100 || d.ma > d.source_ma) return 0;
+        /* GiveBack uses a minimum. With Capability Mismatch the maximum may
+         * exceed the source PDO, but the operating current must still fit it. */
+        if (rdo & (1u << 27)) {
+            if (max_request > d.ma) return 0;
+        } else if (max_request < d.ma || (max_request > d.source_ma && !(rdo & (1u << 26)))) return 0;
     } else if (kind == 3 && ((p >> 28) & 3u) == 0) {
         d.protocol = SM8750_CONTRACT_PPS;
         d.source_min_mv = ((p >> 8) & 255u) * 100u;

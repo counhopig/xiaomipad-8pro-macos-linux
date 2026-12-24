@@ -21,6 +21,16 @@ static void decoding() {
     assert(!sm8750_contract_decode(list,3,fixedRdo(4,500),&d));
     assert(!sm8750_contract_decode(list,8,fixedRdo(1,500),&d));
     assert(!sm8750_contract_decode(list,3,2u<<28 | 160u<<10 | 159u,&d));
+    // Without GiveBack, max_request > source_ma requires Capability Mismatch (bit 26).
+    assert(!sm8750_contract_decode(list,3,(2u<<28)|(160u<<10)|250u,&d));
+    assert(sm8750_contract_decode(list,3,(2u<<28)|(1u<<26)|(160u<<10)|250u,&d));
+    assert(d.object==2 && d.protocol==SM8750_CONTRACT_FIXED && d.mv==9000 && d.ma==1600 && d.source_ma==2000);
+    // Operating current > source_ma still fails even with Capability Mismatch set.
+    assert(!sm8750_contract_decode(list,3,(2u<<28)|(1u<<26)|(201u<<10)|250u,&d));
+    assert(!d.protocol && !d.mv && !d.ma);
+    // GiveBack (bit 27) turns the low field into minimum operating current (0 mA allowed, > ma rejected).
+    assert(sm8750_contract_decode(list,3,(2u<<28)|(1u<<27)|(160u<<10)|0u,&d));
+    assert(d.object==2 && d.protocol==SM8750_CONTRACT_FIXED && d.mv==9000 && d.ma==1600 && d.source_ma==2000);
     assert(sm8750_contract_decode(list,3,(2u<<28)|(1u<<27)|(160u<<10)|150u,&d));
     assert(!sm8750_contract_decode(list,3,(2u<<28)|(1u<<27)|(160u<<10)|161u,&d));
     assert(sm8750_contract_decode(list,3,ppsRdo(3,9020,1550),&d));
@@ -35,6 +45,7 @@ static void decoding() {
     list[2] |= 1u<<28; // EPR APDO is not PPS
     assert(!sm8750_contract_decode(list,3,ppsRdo(3,9000,500),&d));
 }
+static void firmwarePdoDecode();
 
 struct Ppm {
     Sm8750ChargeContract c{};
@@ -336,4 +347,36 @@ static void asynchronousNonPd() {
     assert(sm8750_contract_next(&otherErr.c, otherErr.now + 500, request) > 0);
     assert(otherErr.c.stage == Sm8750ContractProbe && otherErr.c.in_flight == SM8750_CONTRACT_READ);
 }
-int main() { decoding(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
+static void firmwarePdoDecode() {
+    auto runCase = [](uint32_t rdo, bool expectValid, uint32_t expectMa, uint32_t expectSourceMa) {
+        Ppm fw;
+        fw.missingPdoFeature = true;
+        fw.rdo = rdo;
+        sm8750_contract_allow_firmware_pdos(&fw.c, 1);
+        bool injected = false;
+        for (unsigned i = 0; i < 80 && !fw.c.seq; ++i) {
+            if (!injected && fw.c.stage == Sm8750ContractVerify && !fw.c.in_flight) {
+                fw.c.stage_pdo[0] = fixed(5000, 3000);
+                fw.c.stage_pdo[1] = fixed(9000, 2000);
+                fw.c.stage_pdos = 2;
+                injected = true;
+            }
+            assert(fw.step() >= 0);
+        }
+        assert(injected && fw.c.seq && fw.c.status_valid);
+        if (expectValid) {
+            assert(fw.c.valid && fw.c.pdo_origin == SM8750_CONTRACT_PDO_FIRMWARE);
+            assert(fw.c.protocol == SM8750_CONTRACT_FIXED && fw.c.mv == 9000);
+            assert(fw.c.ma == expectMa && fw.c.source_ma == expectSourceMa);
+        } else {
+            assert(!fw.c.valid && fw.c.pdo_origin == SM8750_CONTRACT_PDO_NONE);
+            assert(fw.c.last_error == SM8750_CONTRACT_RDO);
+        }
+    };
+    runCase((2u << 28) | (1u << 26) | (160u << 10) | 250u, true, 1600u, 2000u);
+    runCase((2u << 28) | (160u << 10) | 250u, false, 0u, 0u);
+    runCase((2u << 28) | (1u << 26) | (201u << 10) | 250u, false, 0u, 0u);
+    runCase((2u << 28) | (1u << 27) | (160u << 10) | 0u, true, 1600u, 2000u);
+    runCase((2u << 28) | (1u << 27) | (160u << 10) | 161u, false, 0u, 0u);
+}
+int main() { decoding(); firmwarePdoDecode(); protocol(); invalidation(); asynchronousNonPd(); std::puts("charge contract: fixed/PPS, zero/stale CONTROL, asynchronous CCI/ACK, fresh non-PD refresh/events and timeout quarantine PASS"); }
