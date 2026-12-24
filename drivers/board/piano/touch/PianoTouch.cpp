@@ -647,6 +647,7 @@ class PianoTouch : public IOService {
   // fScreenLock guards fScreen against that swap while the frame thread hands reports in.
   char fNativeUuid[40] = {};
   IOLock *fScreenLock = nullptr;
+  IOBufferMemoryDescriptor *fScreenReportBuf = nullptr;
   bool fScreenInputBusy = false;   // latest tracker frame, under fScreenLock
   bool fScreenReplacing = false;
   volatile int fNativeUuidOnService = -1;
@@ -899,6 +900,8 @@ bool PianoTouch::start(IOService *provider)
   // The native touch screen (piano-touch-native=1|2; machdep.piano_touch_native).
   if (gArgs.native && gArgs.level >= 2) {
     fScreenLock = IOLockAlloc();
+    if (fScreenLock && !(fScreenReportBuf = IOBufferMemoryDescriptor::withCapacity(kScreenReportBytes, kIODirectionNone)))
+      note("native: report buffer preallocation failed; falling back to per-report allocation");
     if (!fScreenLock) note("native: FAILED: no lock: no touch screen");
     else if (gArgs.nativeUuid[0]) {
       strlcpy(fNativeUuid, gArgs.nativeUuid, sizeof fNativeUuid);
@@ -968,6 +971,7 @@ void PianoTouch::freeFrameBuffers()
   if (fMatrix) IOFreeData(fMatrix, sizeof(Matrix));
   fChip.tx = fChip.rx = fFrame = nullptr;
   fMatrix = nullptr;
+  OSSafeReleaseNULL(fScreenReportBuf);
 }
 
 // ------------------------------------------------------------------------------------------------------------- step 1, 2
@@ -1992,14 +1996,23 @@ int PianoTouch::republishNative(const char *uuid)
   return published ? 0 : EIO;
 }
 
-// The caller owns fScreenLock.
+// The caller owns fScreenLock (frame thread only).
 bool PianoTouch::sendNative(const uint8_t *bytes)
 {
   if (!fScreen) return false;
   gPerfInput.notify(pianoperf::kTouch);
-  IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, kScreenReportBytes, kIODirectionNone);
+  IOBufferMemoryDescriptor *owned = nullptr;
+  IOBufferMemoryDescriptor *report = fScreenReportBuf;
+  void *dst = report && kScreenReportBytes <= report->getCapacity() ? report->getBytesNoCopy() : nullptr;
+  if (dst) {
+    memcpy(dst, bytes, kScreenReportBytes);
+    report->setLength(kScreenReportBytes);
+  } else {
+    owned = IOBufferMemoryDescriptor::withBytes(bytes, kScreenReportBytes, kIODirectionNone);
+    report = owned;
+  }
   const IOReturn rc = report ? fScreen->handleReport(report) : kIOReturnNoMemory;
-  OSSafeReleaseNULL(report);
+  OSSafeReleaseNULL(owned);
   if (rc == kIOReturnOffline) __atomic_add_fetch(&fNativeDropped, 1, __ATOMIC_RELAXED);
   else __atomic_add_fetch(&fNativeSent, 1, __ATOMIC_RELAXED);
   if (rc == kIOReturnSuccess) gGpuBoost.note();
