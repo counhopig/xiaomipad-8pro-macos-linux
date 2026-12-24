@@ -122,7 +122,7 @@ index 3f17969..dee7556 100644
  #define GH_WDT_CONTROL  0x86000005ULL
  #define GH_WDT_STATUS   0x86000006ULL
  #define GH_WDT_PING     0x86000007ULL
-@@ -1406,6 +1407,172 @@ piano_reset_cause_init(void)
+@@ -1406,6 +1407,185 @@ piano_reset_cause_init(void)
  }
  STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_reset_cause_init);
  
@@ -166,6 +166,19 @@ index 3f17969..dee7556 100644
 +	const size_t len = n < 0 ? 0 : (size_t)n < sizeof(text) ? (size_t)n : sizeof(text) - 1;
 +	struct piano_panic_record rec;
 +	piano_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, len);
++	piano_panic_record_store(area, &rec);
++	__builtin_arm_dsb(0xf);
++	/*
++	 * The calls that led here, now that the string is safe: a damaged stack can fault. backtrace() does not walk the interrupt stack.
++	 */
++	uintptr_t pcs[40];
++	unsigned int calls = 0;
++	for (uintptr_t *fp = __builtin_frame_address(0); calls < sizeof(pcs) / sizeof(pcs[0]) && VM_KERNEL_ADDRESS(fp) &&
++	    ml_validate_nofault((vm_offset_t)fp, 2 * sizeof(*fp)); fp = (uintptr_t *)VM_KERNEL_STRIP_PTR(fp[0])) {
++		pcs[calls++] = VM_KERNEL_STRIP_PTR(fp[1]);
++	}
++	const size_t whole = piano_panic_trace(text, len, pcs, calls, caller, vm_kernel_slide);
++	piano_panic_record_fill(&rec, (uint32_t)cpu_number(), caller, vm_kernel_slide, text, whole);
 +	piano_panic_record_store(area, &rec);
 +	__builtin_arm_dsb(0xf);
 +}
@@ -295,7 +308,7 @@ index 3f17969..dee7556 100644
  static int
  sm8750_set_restart_reason(uint8_t reason, const char *who)
  {
-@@ -1581,6 +1748,9 @@ sm8750_pe_halt_restart(unsigned int type)
+@@ -1581,6 +1761,9 @@ sm8750_pe_halt_restart(unsigned int type)
  	const char *name = fn == SM8750_PSCI_SYSTEM_RESET ? "SYSTEM_RESET" : "SYSTEM_OFF";
  	piano_reset_cause_set(panic_active() ? PIANO_RESET_PANIC : fn == SM8750_PSCI_SYSTEM_RESET ? PIANO_RESET_RESTART :
  	    PIANO_RESET_POWER_OFF);
@@ -310,7 +323,7 @@ new file mode 100644
 index 0000000..aa37c1e
 --- /dev/null
 +++ b/osfmk/arm64/piano_panic_record.h
-@@ -0,0 +1,188 @@
+@@ -0,0 +1,221 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * The panic string kept across the reset (osfmk/arm64/machine_routines.c, piano-panic-record=<physical address>): written in the
@@ -343,7 +356,7 @@ index 0000000..aa37c1e
 +	uint32_t len;                   /* bytes of text, at most PIANO_PANIC_TEXT - 1 */
 +	uint64_t caller;                /* the panic's caller, as the panic log prints it */
 +	uint64_t slide;                 /* the kernel's slide: caller - slide is the address in the kernel file */
-+	char text[PIANO_PANIC_TEXT];    /* "panic(cpu N caller 0x...): " is not repeated: the panic string itself */
++	char text[PIANO_PANIC_TEXT];    /* the panic string itself, and piano_panic_trace's addresses */
 +};
 +_Static_assert(sizeof(struct piano_panic_record) == 256, "one record is 256 bytes");
 +
@@ -467,6 +480,39 @@ index 0000000..aa37c1e
 +	rec->caller = caller;
 +	rec->slide = slide;
 +	rec->crc = piano_panic_crc32(raw + 8, sizeof(*rec) - 8);
++}
++
++/*
++ * TEXT (LEN bytes, in PIANO_PANIC_TEXT) with the calls that led to the panic behind it: " <- 0c347ffc 0ae5f598 ...", each return
++ * address's low 32 bits in the kernel file, where the others are 0xfffffff0. PCS: N of them, the newest first; up to CALLER they are
++ * the panic's own and left out. A long text is cut for PIANO_PANIC_TRACE of them. Returns the new length.
++ */
++#define PIANO_PANIC_TRACE       8u
++static inline size_t
++piano_panic_trace(char *text, size_t len, const uintptr_t *pcs, unsigned n, uint64_t caller, uint64_t slide)
++{
++	unsigned first = 0;
++	while (first < n && pcs[first] != caller) {
++		first++;
++	}
++	first = first < n ? first + 1 : 0;
++	const size_t arrow = 3, one = 9, count = n - first < PIANO_PANIC_TRACE ? n - first : PIANO_PANIC_TRACE;
++	const size_t cut = PIANO_PANIC_TEXT - 1 - arrow - count * one;
++	if (count == 0) {
++		return len;
++	}
++	len = len < cut ? len : cut;
++	for (size_t i = 0; i < arrow; i++) {
++		text[len++] = " <-"[i];
++	}
++	for (; first < n && len + one < PIANO_PANIC_TEXT; first++) {
++		const uint32_t pc = (uint32_t)(pcs[first] - slide);
++		text[len++] = ' ';
++		for (int shift = 28; shift >= 0; shift -= 4) {
++			text[len++] = "0123456789abcdef"[pc >> shift & 15];
++		}
++	}
++	return len;
 +}
 +
 +/* REC's copies into AREA: an all-zero REC is what the boot leaves, which reads as no record. */
