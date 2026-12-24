@@ -25,11 +25,11 @@
 //   void note(const char *fmt, ...)                 one "Sm8750Dpu: ..." line
 // Every entry point is called with the caller's lock held (one flip at a time).
 //
-// A missed latch (kLatchTimeoutMs) or an underrun is that frame's alone, as Linux dpu_encoder_phys_vid.c reports and goes on: the
-// frame is refused (the caller copies it) or stays, both counted, and the next frame flips. A flush that timed out stays programmed
-// and may still latch: settle() reads that back before a window is reused. An SMMU fault stops flips for the boot (the translation
-// is not trusted): revert() points the pipes at the boot framebuffer and, once that latched, puts the translation back as found and
-// lets the surfaces go (a pipe that may still fetch a window keeps it mapped: translation off would make its IOVA a PA).
+// A missed latch (kLatchTimeoutMs), an underrun or an SMMU fault is that frame's alone, as Linux reports and goes on
+// (dpu_encoder_phys_vid.c, arm_smmu_context_fault): the frame is refused (the caller copies it) or stays, all counted, and the next
+// frame flips. A flush that timed out stays programmed and may still latch: settle() reads that back before a window is reused.
+// Only a step of the bring-up ladder that fails goes back: revert() points the pipes at the boot framebuffer and, once that latched,
+// puts the translation back as found (a pipe that may still fetch a window keeps it mapped: translation off would make its IOVA a PA).
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
@@ -316,6 +316,7 @@ struct Stats {
   uint64_t latchTimeouts = 0;   // flushes that did not latch within the timeout (that frame refused, the next one flips)
   uint64_t lateLatches = 0;     // ... of which the hardware latched later, found by settle()
   uint64_t underruns = 0;       // underrun events seen at a latch or by the watch (the frame stayed)
+  uint64_t smmuFaults = 0;      // SMMU faults seen there (the frame stayed)
   uint64_t refused[kSm8750DpuFlipResults] = {};
   uint64_t windowStartUs = 0, windowFlips = 0, windowRefused = 0;
   uint64_t cleanSkips = 0, cleanInits = 0, cleanFailures = 0, cleanCheckUs = 0;
@@ -603,6 +604,18 @@ class Flipper {
   {
     if (++st.underruns <= 8 || st.underruns % 1000 == 0)
       hw.note("underrun %08x %s (%llu so far): reported, the frame stays", bits, where, (unsigned long long)st.underruns);
+  }
+  // Linux arm_smmu_context_fault: told, cleared, the frame stays; the bank goes on translating (DpuSmmu.h HUPCF).
+  void noteSmmuFault(const char *where)
+  {
+    const uint32_t f = fsr();
+    if (!(f & smmu::kFsrFaults)) return;
+    if (++st.smmuFaults <= 8 || st.smmuFaults % 1000 == 0)
+      hw.note("SMMU fault %s: fsr %08x far %08x%08x fsynr0 %08x (%llu so far): cleared, the frame stays", where, f,
+              hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo), hw.smmuRd(plan.cb + smmu::kFsynr0),
+              (unsigned long long)st.smmuFaults);
+    SmmuIo io{hw};
+    smmu::clearFault(io, plan.cb);
   }
   void noteLatchTimeout(const Latch &l, const char *what)
   {
@@ -1045,13 +1058,7 @@ class Flipper {
     const uint64_t p0 = hw.nowUs();
     const Latch l = flushCombined(nullptr, &pc.target, -1, pc.slot);
     r.latchUs = l.us;
-    const uint32_t f = fsr();
-    if (f & smmu::kFsrFaults) {
-      hw.note("cursor: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi),
-              hw.smmuRd(plan.cb + smmu::kFarLo), hw.smmuRd(plan.cb + smmu::kFsynr0));
-      revert("an SMMU fault at a cursor flip");
-      return refuse(r, kSm8750DpuFlipFault);
-    }
+    noteSmmuFault("at a cursor flip");
     if (!l.ok) {
       noteLatchTimeout(l, "a cursor flip");
       return refuse(r, kSm8750DpuFlipLatch);
@@ -1165,13 +1172,7 @@ class Flipper {
     const Latch l = flushCombined(baseChanged ? &t : nullptr, curNewProgram ? &pc.target : nullptr,
                                   baseChanged ? s : -1, curNewProgram ? pc.slot : -1);
     r.latchUs = l.us;
-    const uint32_t f = fsr();
-    if (f & smmu::kFsrFaults) {
-      hw.note("flip: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
-              hw.smmuRd(plan.cb + smmu::kFsynr0));
-      revert("an SMMU fault at a flip");
-      return refuse(r, kSm8750DpuFlipFault);
-    }
+    noteSmmuFault("at a flip");
     if (!l.ok) {   // pending keeps the window: the hardware may still latch it
       noteLatchTimeout(l, "a flip");
       return refuse(r, kSm8750DpuFlipLatch);
@@ -1253,19 +1254,13 @@ class Flipper {
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
   }
 
-  // The watch while a surface is shown (the caller's thread, every cfg.watchS): a fault reverts, an underrun is counted. Also the
+  // The watch while a surface is shown (the caller's thread, every cfg.watchS): faults and underruns are told and counted. Also the
   // summary.
   void watch()
   {
     if (state == State::ready && (slots.shown >= 0 || cursorSlots.shown >= 0)) {
-      const uint32_t f = fsr();
-      if (f & smmu::kFsrFaults) {
-        hw.note("watch: SMMU fault: fsr %08x far %08x%08x fsynr0 %08x", f, hw.smmuRd(plan.cb + smmu::kFarHi), hw.smmuRd(plan.cb + smmu::kFarLo),
-                hw.smmuRd(plan.cb + smmu::kFsynr0));
-        revert("an SMMU fault while a surface was shown");
-      } else if (const uint32_t u = underruns()) {
-        noteUnderrun(u, "while a surface was shown");
-      }
+      noteSmmuFault("while a surface was shown");
+      if (const uint32_t u = underruns()) noteUnderrun(u, "while a surface was shown");
     }
     summary(false);
   }
@@ -1335,7 +1330,7 @@ class Flipper {
     hw.note("flips: %llu in the last %llu s (%llu in all: latch mean %llu us max %llu us; %llu shown again; %llu maps mean %llu us; "
             "%llu cleans mean %llu us; %llu back to the boot framebuffer); refused: format %llu planes %llu size %llu stride %llu "
             "align %llu memory %llu slots %llu clean %llu off %llu; copies avoided %llu, CPU time saved ~%llu ms (copies at %llu us mean "
-            "minus %llu ms of flip work); latch timeouts %llu (%llu latched later), underruns %llu; vsync interrupts %llu (%s); state %s",
+            "minus %llu ms of flip work); latch timeouts %llu (%llu latched later), underruns %llu, SMMU faults %llu; vsync interrupts %llu (%s); state %s",
             (unsigned long long)st.windowFlips, (unsigned long long)((now - st.windowStartUs) / 1000000), (unsigned long long)st.flips,
             (unsigned long long)(st.flips ? st.latchUs / st.flips : 0), (unsigned long long)st.latchMaxUs, (unsigned long long)st.reshows,
             (unsigned long long)st.maps, (unsigned long long)(st.maps ? st.mapUs / st.maps : 0), (unsigned long long)st.cleans,
@@ -1347,6 +1342,7 @@ class Flipper {
             (unsigned long long)st.refused[kSm8750DpuFlipOff], (unsigned long long)(st.flips + st.reshows), (unsigned long long)(saved / 1000),
             (unsigned long long)(st.flips + st.reshows ? st.copyUs / (st.flips + st.reshows) : 0), (unsigned long long)(st.workUs / 1000),
             (unsigned long long)st.latchTimeouts, (unsigned long long)st.lateLatches, (unsigned long long)st.underruns,
+            (unsigned long long)st.smmuFaults,
             (unsigned long long)hw.irqCount(), hw.irqLive() ? "live" : "polled",
             state == State::ready ? "serving" : state == State::failed ? "off for the boot (copies)" : "not serving");
     st.formatClean([&](auto... args) { hw.note(args...); });
@@ -1360,15 +1356,14 @@ class Flipper {
   }
 
   // ------------------------------------------------------------------------------------------------------- the safety
-  // No flip from now on (nothing on the panel to undo): the bring-up ladder's failures and an SMMU fault.
+  // A step of the bring-up failed: no flips this boot.
   void fail(const char *why)
   {
     if (state != State::failed) hw.note("B1b off for the boot: %s", why);
     state = State::failed;
     failure = why;
   }
-  // An SMMU fault: the boot framebuffer back, then (once latched) the translation as found and the surfaces let go; flips off for
-  // the boot. Also the ladder's own failed steps.
+  // ... with something to undo: the boot framebuffer back, then (once latched) the translation as found and the surfaces let go.
   void revert(const char *why)
   {
     hw.note("revert: %s: the pipes back to the boot framebuffer", why);

@@ -11,8 +11,8 @@
 //                        framebuffer fallback (the caller copies the frame there and asks for it back with surface = nullptr).
 //   surface == nullptr   back to the boot framebuffer (the caller has just copied a frame there): returns once latched, at once when it
 //                        is on the panel already. kSm8750DpuFlipShown.
-// A missed latch refuses that frame only (kSm8750DpuFlipLatch: the caller copies it); an underrun is counted and the frame stays. An
-// SMMU fault puts the boot framebuffer back and refuses every later request (kSm8750DpuFlipOff).
+// A missed latch refuses that frame only (kSm8750DpuFlipLatch: the caller copies it); an underrun or an SMMU fault is counted and the
+// frame stays.
 // Blocking (a latch wait): call it from a thread, never with a command gate or a spinlock held, never from an interrupt.
 // NativeGopDisplay calls it from its copy thread, after the GPU's fence wait (native-gop-display-flip=1).
 #ifndef SM8750_DPU_FLIP_CLIENT_H
@@ -22,7 +22,7 @@
 
 #define kSm8750DpuServiceClass "Sm8750Dpu"
 #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
-#define kSm8750DpuFlipVersion 5u
+#define kSm8750DpuFlipVersion 6u
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
@@ -85,7 +85,7 @@ constexpr uintptr_t kSm8750DpuFlipProducerComplete = 1;
 
 enum Sm8750DpuFlipResult : uint32_t {
   kSm8750DpuFlipShown = 0,     // latched: on the panel
-  kSm8750DpuFlipOff,           // not serving: sm8750-dpu-flip below 4, not ready yet, or off for the boot after a failure
+  kSm8750DpuFlipOff,           // not serving: sm8750-dpu-flip below 4, not ready yet, or its bring-up failed
   kSm8750DpuFlipFormat,        // not 'BGRA' (8-bit): 'RGhA' half float, 'b3a8' and the rest are copied
   kSm8750DpuFlipPlanes,        // a planar surface
   kSm8750DpuFlipSize,          // source ROI or backing does not fit the guarded SMMU window
@@ -94,9 +94,7 @@ enum Sm8750DpuFlipResult : uint32_t {
   kSm8750DpuFlipMemory,        // the memory could not be prepared, listed (4 KiB pages inside XNU's RAM) or mapped
   kSm8750DpuFlipSlots,         // no window free (all are on screen or pending)
   kSm8750DpuFlipClean,         // required pixel clean failed
-  kSm8750DpuFlipLatch,         // the hardware did not latch: reverted, off for the boot
-  kSm8750DpuFlipFault,         // an SMMU fault: reverted, off for the boot
-  kSm8750DpuFlipUnderrun,      // an underrun: reverted, off for the boot
+  kSm8750DpuFlipLatch,         // the hardware did not latch in time: that frame only
   kSm8750DpuFlipVersionMismatch,
   kSm8750DpuFlipPaused,        // panel asleep or unsafe: keep the request and retry after wake
   kSm8750DpuFlipResults
@@ -155,7 +153,7 @@ inline bool sm8750DpuFlipResultFits(uint32_t bytes)
 inline const char *sm8750DpuFlipResultName(uint32_t r)
 {
   static const char *const names[kSm8750DpuFlipResults] = {"shown", "off", "format", "planes", "size", "stride", "align", "memory",
-                                                           "slots", "clean", "latch", "fault", "underrun", "version", "paused"};
+                                                           "slots", "clean", "latch", "version", "paused"};
   return r < kSm8750DpuFlipResults ? names[r] : "?";
 }
 

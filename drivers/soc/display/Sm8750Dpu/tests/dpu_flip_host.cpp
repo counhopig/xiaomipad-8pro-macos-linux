@@ -80,6 +80,7 @@ struct SmmuModel {
   unsigned syncBusy = 2, syncLeft = 0;
   bool syncStuck = false, ignoreTtbr = false, ignoreSctlrM = false, walkFromLevel0 = false;
   unsigned faultAfter = 0;            // > 0: the n-th translation from now on faults
+  uint32_t badPage = 0;               // this 4 KiB IOVA page always faults
   unsigned translations = 0;
   uint32_t cb() const { return (pages + bank) * 4096; }
   explicit SmmuModel(uint32_t sctlr = 0xe0)
@@ -162,7 +163,8 @@ struct SmmuModel {
       *pa = iova;
       return true;
     }
-    if (faultAfter && !--faultAfter) {
+    if ((rd(cb() + sm::kFsr) & sm::kFsrFaults) && !(rd(cb()) & sm::kSctlrHupcf)) return false;   // terminated until it is cleared
+    if ((faultAfter && !--faultAfter) || (badPage && iova >> 12 == badPage)) {
       fault(iova, 3, 1u << 1);
       return false;
     }
@@ -592,12 +594,11 @@ struct HostHw {
     notes.push_back(line);
     if (verbose) std::printf("Sm8750Dpu: %s\n", line);
   }
-  bool said(const char *needle) const
+  size_t count(const char *needle) const
   {
-    for (auto &n : notes)
-      if (n.find(needle) != std::string::npos) return true;
-    return false;
+    return size_t(std::count_if(notes.begin(), notes.end(), [&](const std::string &n) { return n.find(needle) != std::string::npos; }));
   }
+  bool said(const char *needle) const { return count(needle) != 0; }
 };
 
 // One whole rig: models, the survey of them, the engine.
@@ -747,7 +748,7 @@ static void testPlan()
     const sm::BankRegs found{0xe0, 0, 0x12345000, 0x00030000, 0x80000000, 0xff44, 0};
     const sm::BankRegs w = sm::wantRegs(p, found, 0x8c1000000ull);
     CHECK(w.ttbr0lo == 0xc1000000u && w.ttbr0hi == 0x00030008u && w.tcr == 0x00800020u && w.tcr2 == 0x00038005u && w.mair0 == 0x44);
-    CHECK(w.sctlr == 0x61);   // 0xe0 without CFCFG, with M, CFRE, CFIE: sheng's 0x61
+    CHECK(w.sctlr == 0x161);   // 0xe0 without CFCFG, with M, CFRE, CFIE, HUPCF
   }
   {   // translation on: only with the boot loader's tables verified
     SmmuModel smmu(0x1e5);
@@ -831,7 +832,7 @@ static void testEnable()
     CHECK(ttbr < sync && sync < sctlr && sctlr == r.smmu.writes.size() - 1);
     for (auto &w : r.smmu.writes)   // the TLB operations' ignored values are never 0; MAIR1 is not written
       CHECK((w.second != 0 || (w.first - p.cb != sm::kTlbiAll && w.first - p.cb != sm::kTlbSync)) && w.first - p.cb != sm::kMair1);
-    CHECK(r.smmu.rd(p.cb) == 0x61 && r.smmu.rd(p.cb + sm::kTcr2) == 0x38005 && r.smmu.rd(p.cb + sm::kMair0) == 0x44);
+    CHECK(r.smmu.rd(p.cb) == 0x161 && r.smmu.rd(p.cb + sm::kTcr2) == 0x38005 && r.smmu.rd(p.cb + sm::kMair0) == 0x44);
     // Back as found.
     CHECK(sm::restoreBank(p, found, io));
     const sm::BankRegs now = sm::readBank(io, p.cb);
@@ -1042,7 +1043,7 @@ static void testService()
 {
   Rig r;
   CHECK(r.ready() && r.hw.said("serving flips"));
-  CHECK(r.smmu.rd(r.smmu.cb()) == 0x61);
+  CHECK(r.smmu.rd(r.smmu.cb()) == 0x161);
   FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), c(0x8f0000000ull, 2136ull * 12800),
       d(0x900000000ull + 0x4000000, 2136ull * 12800), e(0x910000000ull, 2136ull * 12800 + 16384);
   Sm8750DpuFlipRequest q = req(&a);
@@ -1345,7 +1346,7 @@ static void testSafety()
     CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.f.st.lateLatches == 1 && r.f.slots.shown != pendingB);
     CHECK(r.f.state == State::ready && r.f.st.latchTimeouts == 1);
   }
-  {   // an SMMU fault at a flip: reverted, translation back as found, every window let go
+  {   // an SMMU fault at a flip: told, counted, cleared; the frame stays and later flips go on
     Rig r;
     CHECK(r.ready());
     FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
@@ -1353,11 +1354,30 @@ static void testSafety()
     CHECK(r.f.request(q) == kSm8750DpuFlipShown);
     r.smmu.faultAfter = 1;
     q = req(&b);
-    CHECK(r.f.request(q) == kSm8750DpuFlipFault && r.f.state == State::failed && !r.f.smmuOn);
-    CHECK(a.refs == 0 && b.refs == 0 && r.hw.liveCookies == 0 && r.smmu.rd(r.smmu.cb()) == 0xe0);
-    CHECK(r.dpu.act(0, kSrc0Addr) == uint32_t(kSplash) && r.hw.said("revert: done"));
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.state == State::ready && r.f.smmuOn);
+    CHECK(a.refs == 1 && b.refs == 1 && r.f.st.smmuFaults == 1 && r.hw.said("SMMU fault at a flip"));
+    CHECK(!(r.smmu.rd(r.smmu.cb() + sm::kFsr) & sm::kFsrFaults));
     r.hw.advance(9000);
-    CHECK(r.dpu.lastFetch[0] == kSplash && r.smmu.onlyBankWrites());
+    CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == b.pages[0] && r.smmu.onlyBankWrites());
+    q = req(&a);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.smmuFaults == 1);
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == a.pages[0] && r.smmu.onlyBankWrites());
+  }
+  {   // a page that keeps faulting costs only itself: the frame's other fetches go on, the flips too, the log does not grow with them
+    Rig r;
+    CHECK(r.ready());
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+    Sm8750DpuFlipRequest q = req(&a);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+    r.smmu.badPage = sm::slotIova(unsigned(r.f.slots.shown)) >> 12;
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch.size() == 3);
+    for (unsigned i = 0; i < 40; ++i) {
+      q = req(i & 1 ? &a : &b);
+      CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1);
+    }
+    CHECK(r.f.state == State::ready && r.f.st.smmuFaults >= 20 && r.hw.count("SMMU fault") == 8);
   }
   {   // an underrun at a flip: counted, the frame stays on the panel, the next one flips
     Rig r;
@@ -1379,10 +1399,12 @@ static void testSafety()
     r.f.watch();
     CHECK(r.f.state == State::ready);
     r.smmu.faultAfter = 1;
-    r.smmu.tlb.clear();
     r.hw.advance(9000);
+    r.hw.advance(9000);
+    CHECK(r.dpu.lastFetch.size() == 4);   // a still picture, whole again before anybody looked
     r.f.watch();
-    CHECK(r.f.state == State::failed && a.refs == 0 && r.hw.said("watch: SMMU fault") && !r.f.watching());
+    CHECK(r.f.state == State::ready && r.f.watching() && a.refs == 1 && r.f.st.smmuFaults == 1);
+    CHECK(r.hw.said("SMMU fault while a surface was shown") && !(r.smmu.rd(r.smmu.cb() + sm::kFsr) & sm::kFsrFaults));
   }
   {   // the watch: an underrun the handler cleared (sticky bits): counted, the surface stays
     Rig r;
@@ -1517,7 +1539,7 @@ static void testCheckSurface()
   q = req(nullptr);
   q.size = 8;
   CHECK(checkSurface(q).result == kSm8750DpuFlipVersionMismatch);
-  CHECK(std::strcmp(sm8750DpuFlipResultName(kSm8750DpuFlipUnderrun), "underrun") == 0 && std::strcmp(sm8750DpuFlipResultName(99), "?") == 0);
+  CHECK(std::strcmp(sm8750DpuFlipResultName(kSm8750DpuFlipPaused), "paused") == 0 && std::strcmp(sm8750DpuFlipResultName(99), "?") == 0);
 }
 
 

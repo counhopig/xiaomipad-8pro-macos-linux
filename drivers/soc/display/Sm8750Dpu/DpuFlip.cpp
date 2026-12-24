@@ -711,7 +711,6 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
   const bool after = gFlipper.watching();
   const DisplayEvents ev = takeDisplayEventsLocked();
-  if (gFlipper.state != flip::State::ready) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
   IOLockUnlock(lock);
   reportDisplayEvents(ev);
   if (after && !before) gWatch.kick();
@@ -808,13 +807,14 @@ int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   return 0;
 }
 
-void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns, uint64_t refusedStores,
-                            bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps)
+void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns, uint64_t smmuFaults,
+                            uint64_t refusedStores, bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps)
 {
   if (!gOwner) return;
   gOwner->setProperty("sm8750-dpu-latch-timeouts", timeouts, 64);
   gOwner->setProperty("sm8750-dpu-late-latches", late, 64);
   gOwner->setProperty("sm8750-dpu-underruns", underruns, 64);
+  gOwner->setProperty("sm8750-dpu-smmu-faults", smmuFaults, 64);
   gOwner->setProperty("sm8750-dpu-refused-stores", refusedStores, 64);
   gOwner->setProperty("sm8750-dpu-cursor-ready", curReady);
   gOwner->setProperty("sm8750-dpu-cursor-flips", curFlips, 64);
@@ -991,25 +991,15 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     const bool paused = __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
     if (!paused) gFlipper.watch();
     const bool watching = !paused && gFlipper.watching();
-    const bool failed = gFlipper.state == flip::State::failed;
-    if (failed) __atomic_store_n(&gServing, false, __ATOMIC_RELEASE);
     const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
+    const uint64_t smmuFaults = gFlipper.st.smmuFaults;
     const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
     const uint64_t refusedStores = gHw.refusedStores;
     const bool curReady = gFlipper.cursorReady;
     const DisplayEvents ev = takeDisplayEventsLocked();
     IOLockUnlock(lock);
     reportDisplayEvents(ev);
-    publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
-    if (failed) {
-      IOLockLock(lock);
-      gFlipper.summary(true);
-      IOLockUnlock(lock);
-      snprintf(what, sizeof what, "off for the boot: %s", gFlipper.failure ? gFlipper.failure : "?");
-      publish(what);
-      stage(-8, "B1b: off for the boot (copies); the revert lines above say why");
-      return;
-    }
+    publishWatchProperties(timeouts, late, underruns, smmuFaults, refusedStores, curReady, curFlips, curOnly, curMaps);
     gWatch.wait(seen, watching ? cfg.watchS * 1000 : 3600u * 1000);
   }
 }
