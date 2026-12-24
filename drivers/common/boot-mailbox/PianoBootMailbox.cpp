@@ -196,9 +196,7 @@ bool PianoBootMailbox::start(IOService *provider)
     fSdamPpid = static_cast<uint16_t>(ppid);
     fSdamOffset = static_cast<uint8_t>(offset);
     fSdamTrialOffset = 0;
-    if (hasTrialOffset && trialOffset <= 0xFFULL &&
-        stage0_sdam_trial_valid_offset(static_cast<stage0_u8>(trialOffset)) &&
-        !(trialOffset < offset + STAGE0_SDAM_BYTES && offset < trialOffset + STAGE0_SDAM_TRIAL_BYTES)) {
+    if (hasTrialOffset && piano_boot_sdam_trial_offset_valid(trialOffset, fSdamOffset)) {
         fSdamTrialOffset = static_cast<uint8_t>(trialOffset);
     } else if (hasTrialOffset) {
         IOLog("PianoBootMailbox: ignoring invalid sdam-trial-offset 0x%llx\n",
@@ -210,12 +208,16 @@ bool PianoBootMailbox::start(IOService *provider)
     setProperty("have-linux", piano_boot_have_linux(fInstalledOs) ? kOSBooleanTrue : kOSBooleanFalse);
     setProperty("have-fastboot", kOSBooleanTrue);
     IOLockLock(fLock);
-    if (hasStageOffset && stageOffset <= 0xFFULL &&
-        stage0_sdam_stage_valid_offset(static_cast<stage0_u8>(stageOffset))) {
-        const struct stage0_sdam_io io = sdamIo();
-        if (stage0_sdam_stage_write(&io, static_cast<stage0_u8>(stageOffset), STAGE0_BOOT_STAGE_XNU) == 0) {
-            IOLog("PianoBootMailbox: boot-stage 0x%02x -> 0x%02x\n",
-                  static_cast<unsigned>(stageOffset), static_cast<unsigned>(STAGE0_BOOT_STAGE_XNU));
+    if (hasStageOffset) {
+        if (piano_boot_sdam_stage_offset_valid(stageOffset, fSdamOffset, fSdamTrialOffset)) {
+            const struct stage0_sdam_io io = sdamIo();
+            if (stage0_sdam_stage_write(&io, static_cast<stage0_u8>(stageOffset), STAGE0_BOOT_STAGE_XNU) == 0) {
+                IOLog("PianoBootMailbox: boot-stage 0x%02x -> 0x%02x\n",
+                      static_cast<unsigned>(stageOffset), static_cast<unsigned>(STAGE0_BOOT_STAGE_XNU));
+            }
+        } else {
+            IOLog("PianoBootMailbox: ignoring invalid/overlapping sdam-stage-offset 0x%llx\n",
+                  static_cast<unsigned long long>(stageOffset));
         }
     }
     publishPendingLocked();

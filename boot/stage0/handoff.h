@@ -78,6 +78,22 @@ static inline int stage0_os_installed(stage0_u32 mask, unsigned id)
 #define STAGE0_SDAM_MIN_OFFSET      0x40u
 #define STAGE0_SDAM_MAX_END         0x80u
 
+static inline int stage0_sdam_ranges_overlap(
+	stage0_u8 a_off,
+	stage0_u8 a_len,
+	stage0_u8 b_off,
+	stage0_u8 b_len)
+{
+	unsigned a_start = (unsigned)a_off;
+	unsigned a_end = a_start + (unsigned)a_len;
+	unsigned b_start = (unsigned)b_off;
+	unsigned b_end = b_start + (unsigned)b_len;
+
+	if (a_len == 0u || b_len == 0u)
+		return 0;
+	return a_start < b_end && b_start < a_end;
+}
+
 /* ---- PMIC SDAM2 2-byte boot-stage marker (+0 current, +1 previous) ---- */
 
 #define STAGE0_SDAM_STAGE_BYTES     2u

@@ -27,6 +27,37 @@ static inline bool piano_boot_decode_installed_os(const uint8_t *bytes, size_t l
     return true;
 }
 
+static inline bool piano_boot_sdam_trial_offset_valid(uint64_t trial_offset, uint8_t mailbox_offset)
+{
+    if (trial_offset > 0xFFULL) {
+        return false;
+    }
+    const stage0_u8 trial = static_cast<stage0_u8>(trial_offset);
+    return stage0_sdam_trial_valid_offset(trial) &&
+           !stage0_sdam_ranges_overlap(trial, STAGE0_SDAM_TRIAL_BYTES, mailbox_offset, STAGE0_SDAM_BYTES);
+}
+
+static inline bool piano_boot_sdam_stage_offset_valid(uint64_t stage_offset,
+                                                      uint8_t mailbox_offset,
+                                                      uint8_t trial_offset)
+{
+    if (stage_offset > 0xFFULL) {
+        return false;
+    }
+    const stage0_u8 stage = static_cast<stage0_u8>(stage_offset);
+    if (!stage0_sdam_stage_valid_offset(stage)) {
+        return false;
+    }
+    if (stage0_sdam_ranges_overlap(stage, STAGE0_SDAM_STAGE_BYTES, mailbox_offset, STAGE0_SDAM_BYTES)) {
+        return false;
+    }
+    if (trial_offset != 0u &&
+        stage0_sdam_ranges_overlap(stage, STAGE0_SDAM_STAGE_BYTES, trial_offset, STAGE0_SDAM_TRIAL_BYTES)) {
+        return false;
+    }
+    return true;
+}
+
 static inline bool piano_boot_have_android(uint32_t installed_os)
 {
     return stage0_os_installed(installed_os, STAGE0_ID_ANDROID) != 0;
