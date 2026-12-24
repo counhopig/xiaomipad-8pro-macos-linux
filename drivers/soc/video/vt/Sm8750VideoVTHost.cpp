@@ -954,14 +954,13 @@ int droidvm_vthost_message(void *host,const uint8_t *m,uint32_t n,const uint32_t
     if(owned||!ccaps)status(c,h,kUnsupported);
     else if(!slot)status(c,h,kNotAvailableNow);
     else{
-      s=new Session();if(s)s->lock=IOLockAlloc();
-      if(!s||!s->lock){delete s;status(c,h,kNoMemory);}
+      Plist *p=new Plist();
+      s=p?new Session():nullptr;if(s)s->lock=IOLockAlloc();
+      if(!p||!s||!s->lock){delete p;delete s;status(c,h,kNoMemory);}
       else{
         s->selectedCodec=uint32_t(codec);s->client=c;memcpy(s->uuid,h.uuid,16);*slot=s;droidvm_vthost_sessions=droidvm_vthost_sessions+1;
-        Plist *p=new Plist();if(!p)status(c,h,kNoMemory);else{
-          uint8_t b[320];const int key=p->string("VTHostBuildVersion"),value=p->string("Sm8750Video native V11 AVC HEVC VP9 AV1");const int info=p->dict(&key,&value,1);
-          Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",hin"),*p,info);send(c,w,b);delete p;
-        }
+        uint8_t b[320];const int key=p->string("VTHostBuildVersion"),value=p->string("Sm8750Video native V11 AVC HEVC VP9 AV1");const int info=p->dict(&key,&value,1);
+        Writer w(b,sizeof b);w.header(h.type,FlagReply,h.uuid,h.request);w.s32(cc(",err"),0);w.u32(cc(",ver"),6);w.plist(cc(",hin"),*p,info);send(c,w,b);delete p;
         IOLog("Sm8750VideoVT V11: +dec selected %s codec %08x pid %d\n",ccaps->vtId,uint32_t(codec),c->pid);
         IOLog("Sm8750VideoVT V6p: session-client per-copy invalidate56 release1 no-address-cache\n");
         IOLog("Sm8750VideoVT V7e: reply-window4 credits8 software-finish no-EOS\n");

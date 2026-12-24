@@ -119,7 +119,8 @@ static void wait_us(stage0_u32 us)
 	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
 	if (!freq)
 		return;
-	span = (freq / 1000000ULL) * (stage0_u64)us + 1ULL;
+	span = (freq / 1000000ULL) * (stage0_u64)us +
+	       ((freq % 1000000ULL) * (stage0_u64)us + 999999ULL) / 1000000ULL;
 	start = read_ticks();
 	while ((read_ticks() - start) < span)
 		;

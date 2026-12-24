@@ -1840,8 +1840,10 @@ class AppleKeyStoreUserClient final : public IOUserClient {
         if (len > kMaxSecretBytes)
             return kIOReturnBadArgument;
         uint8_t secret[kMaxSecretBytes];
-        if (len && copyin(static_cast<user_addr_t>(args->scalarInput[1]), secret, static_cast<size_t>(len)) != 0)
+        if (len && copyin(static_cast<user_addr_t>(args->scalarInput[1]), secret, static_cast<size_t>(len)) != 0) {
+            wipe(secret, static_cast<size_t>(len));
             return kIOReturnBadArgument;
+        }
         uint32_t uid = 0;
         bool matched = false;
         if (len) {

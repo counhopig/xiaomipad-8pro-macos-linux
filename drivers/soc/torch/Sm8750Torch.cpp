@@ -331,6 +331,9 @@ void Sm8750Torch::run()
   if (!gArbiter.v7) {
     note("spmi: arbiter version %#x, %u APIDs: not the v7 layout", gArbiter.version, gArbiter.count);
     stage(-1, "not the SPMI arbiter v7; nothing read");
+    unmapRegion(gCore);
+    unmapRegion(gCnfg);
+    unmapRegion(gObsv);
     return;
   }
   gApid = spmiFindApid(gIo, gArbiter, kPpid);
@@ -338,6 +341,9 @@ void Sm8750Torch::run()
        gApid.owner, gApid.apid < 0 ? " (NOT in the map)" : gApid.owner == 0 ? " (this processor: writes possible)" : " (another EE: our writes would be refused)");
   if (gApid.apid < 0) {
     stage(-1, "the flash module is not in the APID map");
+    unmapRegion(gCore);
+    unmapRegion(gCnfg);
+    unmapRegion(gObsv);
     return;
   }
   gPort.io = &gIo;
@@ -379,6 +385,9 @@ void Sm8750Torch::run()
     IOLockUnlock(gLock);
     publishState(this);
     stage(-3, "no control");
+    unmapRegion(gCore);
+    unmapRegion(gCnfg);
+    unmapRegion(gObsv);
     return;
   }
   gPort.chnl = &gChnlIo;
