@@ -11,6 +11,7 @@
 #include "Sm8750BandwidthVotes.h"
 
 static int failures;
+static thread_local int tSpinDepth;
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #x); ++failures; } } while (0)
 
 using Rate = Sm8750BandwidthRate;
@@ -26,7 +27,6 @@ static constexpr Rate Piano60{4257792u, 800000u};
 
 struct FakeEnv {
     std::atomic<uint64_t> clockNs{1000000};
-    std::atomic<int> spinDepth{0};
     std::atomic<int> armCallDepth{0};
     std::mutex sendMu;
     std::mutex spinMu;
@@ -48,23 +48,23 @@ struct FakeEnv {
         e.spinLock = [](void *c) -> uintptr_t {
             auto *f = static_cast<FakeEnv *>(c);
             f->spinMu.lock();
-            f->spinDepth.fetch_add(1);
+            ++tSpinDepth;
             return 0;
         };
         e.spinUnlock = [](void *c, uintptr_t) {
             auto *f = static_cast<FakeEnv *>(c);
-            f->spinDepth.fetch_sub(1);
+            --tSpinDepth;
             f->spinMu.unlock();
         };
         e.callNow = [](void *c) {
             auto *f = static_cast<FakeEnv *>(c);
-            CHECK(f->spinDepth.load() == 0);
+            CHECK(tSpinDepth == 0);
             std::lock_guard<std::mutex> g(f->stateMu);
             ++f->wokenNow;
         };
         e.callDelayed = [](void *c, uint64_t d) {
             auto *f = static_cast<FakeEnv *>(c);
-            CHECK(f->spinDepth.load() == 0);
+            CHECK(tSpinDepth == 0);
             CHECK(f->armCallDepth.fetch_add(1) == 0);
             {
                 std::lock_guard<std::mutex> g(f->stateMu);
@@ -74,7 +74,7 @@ struct FakeEnv {
         };
         e.callCancel = [](void *c) {
             auto *f = static_cast<FakeEnv *>(c);
-            CHECK(f->spinDepth.load() == 0);
+            CHECK(tSpinDepth == 0);
             CHECK(f->armCallDepth.fetch_add(1) == 0);
             {
                 std::lock_guard<std::mutex> g(f->stateMu);
@@ -85,7 +85,7 @@ struct FakeEnv {
         };
         e.send = [](void *c, uint32_t avg, uint32_t peak) -> int {
             auto *f = static_cast<FakeEnv *>(c);
-            CHECK(f->spinDepth.load() == 0);
+            CHECK(tSpinDepth == 0);
             if (f->refusal) return f->refusal;
             f->sent.push_back({avg, peak});
             return Sm8750RpmhOk;
