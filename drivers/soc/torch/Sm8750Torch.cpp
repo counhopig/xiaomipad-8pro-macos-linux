@@ -7,7 +7,7 @@
 //   sm8750-torch=2  the survey, then torch control: writes only to that peripheral, only TorchCore.h's allowlisted registers,
 //                   each read back; off on the module's own fault and over-temperature bits, a requested time limit, system
 //                   sleep and shutdown. Control: an administrator's IORegistry property or another driver's callPlatformFunction
-//                   (Sm8750TorchClient.h).
+//                   (Sm8750TorchClient.h) or a root/console user's IORegistry property (CallerPrivilege.h).
 // With sm8750-torch omitted or 0 the driver declines in probe() and maps nothing.
 #include <IOKit/IOService.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -16,6 +16,7 @@
 #include <LogLine.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOUserClient.h>
+#include "../../common/privilege/CallerPrivilege.h"
 #include <libkern/libkern.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
@@ -504,7 +505,7 @@ void Sm8750Torch::systemWillShutdown(IOOptionBits specifier)
   IOService::systemWillShutdown(specifier);
 }
 
-// An administrator's request (IORegistryEntrySetCFProperties):
+// A request of root or the console user (IORegistryEntrySetCFProperties):
 //   torch: "sm8750-torch-set" = mA (0 off) or a boolean, "sm8750-torch-seconds" optional
 //   flash: "sm8750-torch-flash-ma" = 25..400 mA and "sm8750-torch-flash-ms" = 10..300 ms
 // Queued for the thread; the result is in "sm8750-torch-state".
@@ -518,7 +519,7 @@ IOReturn Sm8750Torch::setProperties(OSObject *properties)
   if (!set && !flashMaObj && !flashMsObj) return kIOReturnUnsupported;
   if (set && (flashMaObj || flashMsObj)) return kIOReturnBadArgument;
   if (gArgs.level < 2 || !gLock) return kIOReturnUnsupported;
-  if (IOUserClient::clientHasPrivilege(current_task(), kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+  if (callerPrivilege(current_task()) == CallerPrivilege::None) return kIOReturnNotPrivileged;
   if (flashMaObj || flashMsObj) {
     OSNumber *maNum = OSDynamicCast(OSNumber, flashMaObj);
     OSNumber *msNum = OSDynamicCast(OSNumber, flashMsObj);

@@ -95,7 +95,7 @@ int main(int argc, char **argv)
   IOObjectRelease(s);
   if (r != KERN_SUCCESS) {
     fprintf(stderr, "piano-torch: request failed (%#x)%s\n", (unsigned)r,
-            r == kIOReturnNotPrivileged ? " (administrator required)"
+            r == kIOReturnNotPrivileged ? " (root or console user required)"
             : r == kIOReturnUnsupported ? " (control disabled)"
             : r == kIOReturnNotReady ? " (control unavailable)" : "");
     return 1;
