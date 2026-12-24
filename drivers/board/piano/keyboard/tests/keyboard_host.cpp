@@ -1909,6 +1909,74 @@ static void testHallSim()
   }
 }
 
+static void testCoverSleepHygiene()
+{
+  // Vendor 0x28 {len=1, value=0|1} decoding (slwyts/Project-SunUEFI 0747 patch).
+  uint8_t msg[12] = {0x22, 0x00, 0x38, 0x80, 0x28, 0x01, 0x00, 0, 0, 0, 0, 0};
+  Report r{0x22, 12, msg};
+  CHECK(vendorSleepState(r) == 0);
+  msg[6] = 1;
+  CHECK(vendorSleepState(r) == 1);
+  msg[6] = 2;
+  CHECK(vendorSleepState(r) == -1);
+  msg[6] = 0;
+  msg[5] = 2;
+  CHECK(vendorSleepState(r) == -1);
+  msg[5] = 1;
+  msg[2] = 0x30;
+  CHECK(vendorSleepState(r) == -1);
+  msg[2] = 0x38;
+  Report shortR{0x22, 11, msg};
+  CHECK(vendorSleepState(shortR) == -1);
+
+  // SunUEFI b70cf46 + 2255795: cover power sleep hygiene.
+  CoverPower cp;
+  cp.configure(true);
+  CHECK(cp.display(1, 0) == CoverPower::Step::none);
+  CHECK(!cp.keyboardAsleep());
+  CHECK(!cp.shouldSkipPowerOff());
+  // Lid closes while display is on and keyboard awake -> send 0x21=0.
+  CHECK(cp.shouldSendTouchpadOff(true));
+  cp.noteTouchpadSent(0);
+  CHECK(!cp.shouldSendTouchpadOff(true));
+  // Lid opens -> replay 0x21=1.
+  CHECK(cp.shouldReplayTouchpad(false));
+  cp.noteTouchpadSent(1);
+  CHECK(!cp.shouldReplayTouchpad(false));
+
+  // Keyboard reports asleep (0x28=0): skip 0x25=0 on blank/suspend and defer 0x21=0 until wake.
+  cp.setKeyboardAsleep(true);
+  CHECK(cp.keyboardAsleep());
+  CHECK(cp.shouldSkipPowerOff());
+  CHECK(!cp.shouldSendTouchpadOff(true));
+  CHECK(cp.touchpadSent() == -1);
+  CHECK(cp.sleep(true, 100) == CoverPower::Step::blank);
+  CHECK(cp.keyboardAsleep());
+  CHECK(cp.shouldSkipPowerOff());
+  // Waking (unblank) clears keyboardAsleep and resets touchpadSent so lid state replays.
+  CHECK(cp.sleep(false, 200) == CoverPower::Step::unblank);
+  CHECK(!cp.keyboardAsleep());
+  CHECK(!cp.shouldSkipPowerOff());
+  CHECK(cp.shouldSendTouchpadOff(true));
+
+  // Lid closes while screen is blanked and keyboard is still awake -> still send 0x21=0.
+  CHECK(cp.display(0, 300) == CoverPower::Step::blank);
+  CHECK(!cp.running());
+  CHECK(!cp.keyboardAsleep());
+  CHECK(cp.shouldSendTouchpadOff(true));
+  cp.noteTouchpadSent(0);
+  CHECK(!cp.shouldSendTouchpadOff(true));
+  // Fresh attach clears keyboardAsleep and touchpadSent.
+  cp.setKeyboardAsleep(true);
+  cp.observeAttach(0x00);
+  CHECK(!cp.keyboardAsleep());
+  CHECK(cp.touchpadSent() == -1);
+  cp.setKeyboardAsleep(true);
+  cp.observeAttach(0x31);
+  CHECK(!cp.keyboardAsleep());
+  CHECK(cp.touchpadSent() == -1);
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 2 && !std::strcmp(argv[1], "--osk-trace")) {
@@ -1953,6 +2021,7 @@ int main(int argc, char **argv)
   testCoverInputRelease();
   testHallDebounce();
   testHallSim();
+  testCoverSleepHygiene();
   if (failures) {
     std::printf("keyboard_host: %d failure(s)\n", failures);
     return 1;

@@ -341,6 +341,16 @@ inline bool authPayload(const Report &r)
   return v == Vendor::authInit || v == Vendor::authChallenge;
 }
 
+// Vendor 0x28 {length 1, value 0|1}: keyboard cover sleep (0) or wake (1) report
+// (adapted from slwyts/Project-SunUEFI 0747 patch). Returns 0 (asleep), 1 (awake), or -1.
+inline int vendorSleepState(const Report &r)
+{
+  if (r.id != 0x22 && r.id != 0x23 && r.id != 0x24 && r.id != 0x26) return -1;
+  if (r.length < 12 || r.bytes[2] != 0x38 || r.bytes[3] != 0x80) return -1;
+  if (r.bytes[4] == 0x28 && r.bytes[5] == 1 && r.bytes[6] <= 1) return int(r.bytes[6]);
+  return -1;
+}
+
 // piano-keyboard-auth=1: the answer to an authentication message, as the Linux driver gives it with its helper open. A request
 // (0x24, any value) gets the init; the cover's init reply (0x31, its UID at +8: at least 24 bytes) gets the offline s3t1; the
 // cover's challenge (0x32, 16 bytes at +22: at least 38) would need the helper's token, which is not sent.

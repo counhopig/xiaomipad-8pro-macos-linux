@@ -166,6 +166,29 @@ class CoverPower {
   bool running() const { return running_; }
   bool asleep() const { return asleep_; }
   int display() const { return display_; }
+  bool keyboardAsleep() const { return keyboardAsleep_; }
+  void setKeyboardAsleep(bool asleep)
+  {
+    keyboardAsleep_ = asleep;
+    if (asleep) touchpadSent_ = -1;
+  }
+  void setLidClosed(bool closed) { lidClosed_ = closed; }
+  bool lidClosed() const { return lidClosed_; }
+  // slwyts/Project-SunUEFI 2255795: sending 0x25=0 to an already-sleeping WN8030
+  // keyboard behind an idle bridge restarts the bridge and triggers a spurious
+  // GPIO97 cover-state report ~4-5 s later that aborts deep sleep.
+  bool shouldSkipPowerOff() const { return keyboardAsleep_; }
+  // slwyts/Project-SunUEFI b70cf46: a closed cover can keep emitting touchpad 0x19
+  // reports every ~15 ms even after acknowledging 0x25=0. Send 0x21=0 while the
+  // keyboard is still awake; if it is already asleep, replay lid state on wake.
+  bool shouldSendTouchpadOff(bool lidClosed) const { return lidClosed && !keyboardAsleep_ && touchpadSent_ != 0; }
+  bool shouldReplayTouchpad(bool lidClosed) const
+  {
+    return !keyboardAsleep_ && running_ && (lidClosed ? touchpadSent_ != 0 : touchpadSent_ == 0);
+  }
+  void noteTouchpadSent(uint8_t value) { touchpadSent_ = value ? 1 : 0; }
+  int8_t touchpadSent() const { return touchpadSent_; }
+  void resetTouchpadSent() { touchpadSent_ = -1; }
   static bool releasesInput(Step step) { return step == Step::release || step == Step::blank; }
 
   // NativeGopDisplay's piano-display-power: 1 on, 0 off, -1 not known (no NativeGopDisplay, or before WindowServer's first call).
@@ -222,8 +245,13 @@ class CoverPower {
   {
     const KeyboardLink next = keyboardLink(state);
     const bool changed = next != link_;
+    const bool wasDetached = link_ == KeyboardLink::detached;
     if (changed) lastEdgeMs_ = 0;
     link_ = next;
+    if (!connectedBit(state) || wasDetached) {
+      keyboardAsleep_ = false;
+      touchpadSent_ = -1;
+    }
     if (!connectedBit(state) || next == KeyboardLink::ok) {
       retry_ = false;
       retryIndex_ = 0;
@@ -274,13 +302,16 @@ class CoverPower {
     }
     if (!blank && !running_) {
       running_ = true;
+      keyboardAsleep_ = false;
+      touchpadSent_ = -1;
       ++unblanks_;
       return Step::unblank;
     }
     return Step::none;
   }
   bool enabled_ = false, running_ = true, asleep_ = false, early_ = false;
-  bool quietEnabled_ = false;
+  bool quietEnabled_ = false, keyboardAsleep_ = false, lidClosed_ = false;
+  int8_t touchpadSent_ = -1;
   uint64_t lastEdgeMs_ = 0;
   KeyboardLink link_ = KeyboardLink::detached;
   bool retry_ = false;
