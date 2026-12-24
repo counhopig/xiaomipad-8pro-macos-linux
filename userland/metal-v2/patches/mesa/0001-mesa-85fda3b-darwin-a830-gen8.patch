@@ -126,6 +126,61 @@ diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
                 } else {
                    delay = (consumer_alu && matching_size)
                               ? compiler->delay_slots.alu_to_alu
+@@ -1000,6 +1008,24 @@
+    }
+ }
+ 
++/* Whether the block follows a loop whose fibers leave one by one, through a
++ * branch that goes backwards for the others.
++ */
++static bool
++is_loop_exit(struct ir3_block *block)
++{
++   for (unsigned i = 0; i < block->predecessors_count; i++) {
++      struct ir3_block *pred = block->predecessors[i];
++      for (unsigned j = 0; pred->successors[1] && j < 2; j++) {
++         if (pred->successors[j] == block &&
++             pred->successors[!j]->index <= pred->index)
++            return true;
++      }
++   }
++
++   return false;
++}
++
+ /* NOTE: branch instructions are always the last instruction(s)
+  * in the block.  We take advantage of this as we resolve the
+  * branches, since "if (foo) break;" constructs turn into
+@@ -1041,6 +1067,13 @@
+    /* special case for last block: */
+    if (!block->successors[0])
+       return block;
++
++   /* The fibers that left a loop wait right behind it. When the last one jumped
++    * on from there without (jp) the others would never run again.
++    */
++   if (block->reconvergence_point && is_loop_exit(block) &&
++       !list_is_empty(&block->instr_list))
++      return block;
+ 
+    /* NOTE that we may or may not have inserted the jump
+     * in the target block yet, so conditions to resolve
+@@ -1216,11 +1249,11 @@
+ static void
+ mark_jp(struct ir3_block *block)
+ {
+-   /* We only call this on the end block (in kill_sched) or after retargeting
+-    * all jumps to empty blocks (in mark_xvergence_points) so there's no need to
+-    * worry about empty blocks.
++   /* The jump of a loop's exit goes when it leads to the next block, which the
++    * exit then falls through to.
+     */
+-   assert(!list_is_empty(&block->instr_list));
++   while (list_is_empty(&block->instr_list))
++      block = block->successors[0];
+ 
+    struct ir3_instruction *target =
+       list_first_entry(&block->instr_list, struct ir3_instruction, node);
 
 diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
 --- a/src/util/cache_ops_aarch64.c
