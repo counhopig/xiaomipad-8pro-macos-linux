@@ -505,6 +505,15 @@ tdm_slots = 4
 slot_width = 32
 sample_rate = 48000
 speaker_mix = []
+# Stereo source each playback PCM channel carries at a CGDisplayRotation angle (0 left, 1 right),
+# for piano's four corner speakers in TDM slot order: FL (0x35, top-left), FR (0x37, top-right),
+# LS (0x34, bottom-left), RS (0x36, bottom-right) per AudioAmps.h kAmps / AudioSafety.c.
+speaker_route = [
+    [0, 1, 0, 1],  # 0 degrees (landscape, camera up)
+    [1, 1, 0, 0],  # 90 degrees clockwise (bottom edge on left)
+    [1, 0, 1, 0],  # 180 degrees (upside down)
+    [0, 0, 1, 1],  # 270 degrees clockwise (top edge on left)
+]
 
 [power]
 battery_layout = "xiaomi-mca"

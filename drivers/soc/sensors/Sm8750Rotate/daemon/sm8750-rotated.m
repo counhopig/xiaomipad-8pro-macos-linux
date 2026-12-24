@@ -55,6 +55,7 @@
 #define SENSORS_LEVEL_PROPERTY "sm8750-sensors"
 #define COVER_PROPERTY "piano-keyboard-attached"
 #define TOUCH_PROPERTY "piano-touch-rotation"
+#define SPEAKER_PROPERTY "piano-speaker-rotation"
 
 static os_log_t gLog;
 static int gStderr, gLevel, gTestEdges, gRunning;   // gRunning: the agent's loop (not --probe / --set)
@@ -274,7 +275,8 @@ typedef struct {
 } Watched;
 static Watched gSensors = {.cls = "Sm8750Sensors"},
                gKeyboard = {.cls = "PianoKeyboard"},
-               gTouch = {.cls = "PianoTouch"};
+               gTouch = {.cls = "PianoTouch"},
+               gAudio = {.cls = "PianoAudio"};
 static IONotificationPortRef gPort;
 
 static int readNumber(io_service_t s, const char *key, long *out)
@@ -335,6 +337,18 @@ static int pushTouch(int degrees)
     return 1;
 }
 
+// Compared with the angle PianoAudio has, not one remembered here: another session's agent may have written it since.
+static void syncAudio(CGDirectDisplayID display, int shown)
+{
+    long current;
+    if (!gAudio.service || !display || !CGDisplayIsBuiltin(display) || shown < 0 || !onConsole()) return;
+    if (readNumber(gAudio.service, SPEAKER_PROPERTY, &current) && current == shown) return;
+    CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &shown);
+    const kern_return_t kr = IORegistryEntrySetCFProperty(gAudio.service, CFSTR(SPEAKER_PROPERTY), n);
+    CFRelease(n);
+    note("PianoAudio told %d degrees: %s (%#x)", shown, kr == KERN_SUCCESS ? "taken" : "REFUSED", kr);
+}
+
 // ------------------------------------------------------------------------------------------------------------- the policy
 static CFRunLoopTimerRef gTimer, gSensorsTimer;
 static long gSensorsSeq = -1;
@@ -371,6 +385,7 @@ static void runPolicy(void)
             gLastShown = shown;
         }
         if (shown >= 0) par_observed(&gAgent, shown, now);
+        if (gLevel >= 3) syncAudio(display, shown);
         const int can = gLevel >= 2 && gMp.ready && display && !CGDisplayIsAsleep(display) && onConsole();
         const ParDecision d = par_step(&gAgent, now, can);
         if (d.want != gLastWant || d.why != gLastWhy) {
@@ -545,6 +560,12 @@ static void probe(void)
     printf("  %s: %s, %s %s\n", gTouch.cls, gTouch.service ? "found" : "not found", TOUCH_PROPERTY,
            readNumber(gTouch.service, TOUCH_PROPERTY, &v)
                ? (v == 0 ? "0" : v == 90 ? "90" : v == 180 ? "180" : v == 270 ? "270" : "?") : "absent");
+    if (gAudio.service)
+        printf("  %s: found, %s %s\n", gAudio.cls, SPEAKER_PROPERTY,
+               readNumber(gAudio.service, SPEAKER_PROPERTY, &v)
+                   ? (v == 0 ? "0" : v == 90 ? "90" : v == 180 ? "180" : v == 270 ? "270" : "?") : "absent (route uses 0)");
+    else
+        printf("  %s: not found\n", gAudio.cls);
     printf("  session on the console: %d; rotation lock (preference Locked): %d\n", onConsole(), gAgent.locked);
 }
 
@@ -557,13 +578,16 @@ static int setOnce(int degrees, int touch)
         printf("sm8750-rotated --set %d: display %#x at %d degrees: NOT asked: %s\n", degrees, d, before, why);
         return 1;
     }
-    int shown = before;
+    int shown = degreesShown(d);
     for (int i = 0; i < 30 && shown != degrees; ++i) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false);
         shown = degreesShown(d);
     }
     printf("sm8750-rotated --set %d: display %#x %d -> %d degrees: %s\n", degrees, d, before, shown, shown == degrees ? "shown" : "NOT shown in 3 s");
-    if (touch) pushTouch(shown);
+    if (touch && shown >= 0) {
+        pushTouch(shown);
+        syncAudio(d, shown);
+    }
     return shown == degrees ? 0 : 1;
 }
 
@@ -597,6 +621,7 @@ int main(int argc, char **argv)
         watch(&gSensors);
         watch(&gKeyboard);
         watch(&gTouch);
+        watch(&gAudio);
         reloadPrefs();
         if (doProbe) {
             probe();
@@ -617,7 +642,7 @@ int main(int argc, char **argv)
         id display = mpDisplay(d);
         note("start: level %d (%s), map %u/%u/%u/%u, settle %u ms, interval %u ms, detach hold %u ms, cover %s; display %#x (vendor %#x "
              "model %#x) at %d degrees; backend %s (canChangeOrientation %d, hasRotationSensor %d)%s",
-             gLevel, gLevel == 1 ? "observe" : gLevel == 2 ? "rotate" : "rotate + touch", (unsigned)config.rot.degrees[0],
+             gLevel, gLevel == 1 ? "observe" : gLevel == 2 ? "rotate" : "rotate + touch + speakers", (unsigned)config.rot.degrees[0],
              (unsigned)config.rot.degrees[1], (unsigned)config.rot.degrees[2], (unsigned)config.rot.degrees[3], config.rot.settle_ms, config.rot.min_interval_ms, config.detach_hold_ms,
              config.cover_lock == PAR_LOCK_HOLD ? "held at 0 while attached" : config.cover_lock == PAR_LOCK_AT_ATTACH ? "0 at attach" : "ignored",
              d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), degreesShown(d), gMp.why, mpBool(display, gMp.can, -1),

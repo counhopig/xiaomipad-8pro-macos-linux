@@ -33,6 +33,7 @@ lines.append(f'#define PIANO_AUDIO_VA_GAIN {int(capture.get("va_gain", 124))}U')
 def array(key, values):
     lines.append(f'static const unsigned {key}[] = {{' + ', '.join(hex(v) for v in values) + '};')
 array('piano_speaker_mix', audio['speaker_mix'] if audio.get('speaker_mix') else [0])
+array('piano_speaker_route', [v for row in audio['speaker_route'] for v in row])
 array('piano_tdm_pins', audio['tdm_pins'])
 array('piano_i2c_pins', [p for pair in audio['i2c_pins'] for p in pair])
 array('piano_amp_channels', [n for group in audio['amp_channels'] for n in group])

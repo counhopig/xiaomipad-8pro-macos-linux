@@ -3,6 +3,8 @@
 // Portable AudioReach encoders, sequencing and completion tracking are from Sm8750Audio.
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
+#include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSNumber.h>
 #include <kern/thread.h>
 #include <LogLine.h>
 #include "Hardware.h"
@@ -12,6 +14,8 @@
 #include "AudioPcm.h"
 #include "CapturePipeline.h"
 #include "OutputVolume.h"
+#include "SpeakerRoute.h"
+#include "../../common/privilege/CallerPrivilege.h"
 #include "AudioSequence.h"
 #include "Sm8750Gpr.h"
 #include "Sm8750AdspContract.h"
@@ -24,6 +28,7 @@ constexpr unsigned periodFrames=480, periodBytes=periodFrames*4*sizeof(int16_t),
 constexpr unsigned queueSize=40, slots=16;
 // Linux audioreach_send_cmd_sync and q6apm_send_cmd_sync wait 5 s for an answer.
 constexpr unsigned answerMs=5000, spfPauseMs=500;
+constexpr const char *speakerRotationKey="piano-speaker-rotation";
 static_assert(slots*periodBytes<=pcmDirectionBytes,"periods must fit their actual mapping");
 IOService *service;
 IOLock *lock;
@@ -35,6 +40,7 @@ RxRing<Message,queueSize> rx;
 uint64_t rxOversize;
 DspLink link;
 unsigned volume=100;
+uint32_t speakerDegrees;
 bool wakeup, requested, mute, available, inputAvailable, servicePublished;
 // This predicate is shared with a free worker function, not IOService's PM state.
 bool gChannelRegistrationComplete;
@@ -237,11 +243,13 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
     }
     IOLockUnlock(l);
     const int32_t gain=muted?0:piano_output_volume_q15(int(vol));
+    const unsigned *route=piano_speaker_route_for(__atomic_load_n(&speakerDegrees,__ATOMIC_ACQUIRE));
     int16_t *out=dst;
     for(unsigned j=0;j<n;++j) {
         int left=piano_output_scale_sample(stereo[2*j],gain);
         int right=piano_output_scale_sample(stereo[2*j+1],gain);
-        *out++=left; *out++=right; *out++=left; *out++=right;
+        piano_speaker_frame(out,left,right,route);
+        out+=4;
     }
     if(n<periodFrames) bzero(out,(periodFrames-n)*8);
     playbackFilter(dst,periodFrames);
@@ -661,6 +669,21 @@ extern "C" const Sm8750PcmTransport *sm8750_pcm_dsp() {
 class PianoAudio : public IOService {
     OSDeclareDefaultStructors(PianoAudio);
 public:
+    IOReturn setProperties(OSObject *properties) override {
+        auto *dict=OSDynamicCast(OSDictionary,properties);
+        auto *value=dict?dict->getObject(speakerRotationKey):nullptr;
+        if(!value) return IOService::setProperties(properties);
+        auto *number=OSDynamicCast(OSNumber,value);
+        if(!number || dict->getCount()!=1) return kIOReturnBadArgument;
+        if(callerPrivilege(current_task())==CallerPrivilege::None) return kIOReturnNotPrivileged;
+        const uint64_t degrees=number->unsigned64BitValue();
+        if(degrees>270 || !piano_speaker_rotation_valid(uint32_t(degrees))) return kIOReturnBadArgument;
+        lockForArbitration();
+        const bool published=setProperty(speakerRotationKey,degrees,32);
+        if(published) __atomic_store_n(&speakerDegrees,uint32_t(degrees),__ATOMIC_RELEASE);
+        unlockForArbitration();
+        return published?kIOReturnSuccess:kIOReturnNoMemory;
+    }
     bool start(IOService *provider) override {
         if(!IOService::start(provider)) return false;
         IOLock *l=acquireLock();
