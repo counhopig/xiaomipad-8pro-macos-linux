@@ -49,7 +49,7 @@
 //   piano-touch-cpu-hold=US  the CPU latency hold while the panel is busy (default 2000; 0: none)
 //   piano-touch-stop=N       stop before step N (2: the read-only survey alone; 4: the bus up and tested, the controller untouched)
 //   piano-touch-bus=N        0 GENI, falling back to SPI by hand (default); 1 GENI only; 2 SPI by hand only
-//   piano-touch-khz=K        the GENI SPI rate (default 9600; 1000..19200, the DT's maximum)
+//   piano-touch-khz=K        the GENI SPI rate (default 19200, the DT's maximum; 1000..19200; 9600 for rollback)
 //   piano-touch-seirq=N      the engine's interrupt outputs while polled: 2 on (default: the 13T's SE DMA code and K90's driver on
 //                            this SE keep them on, their status bits follow them; ArmCpu leaves every unused SPI disabled at the
 //                            GIC); 1 off; 0 off, then on if the DMA loopback times out
@@ -189,7 +189,7 @@ void readArgs()
   gArgs.level = bootArg("piano-touch", pianoboot::kDefaultTouchLevel);
   gArgs.stop = bootArg("piano-touch-stop", 0);
   gArgs.bus = clampArg(bootArg("piano-touch-bus", 0), 0, 2);
-  gArgs.khz = clampArg(bootArg("piano-touch-khz", 9600), 1000, 19200);
+  gArgs.khz = clampArg(bootArg("piano-touch-khz", 19200), 1000, 19200);
   gArgs.seirq = clampArg(bootArg("piano-touch-seirq", 2), 0, 2);
   gArgs.smmu = bootArg("piano-touch-smmu", 1);
   gArgs.loopback = bootArg("piano-touch-loopback", 1);
@@ -2001,6 +2001,7 @@ bool PianoTouch::sendNative(const uint8_t *bytes)
 {
   if (!fScreen) return false;
   gPerfInput.notify(pianoperf::kTouch);
+  gGpuBoost.note();
   IOBufferMemoryDescriptor *owned = nullptr;
   IOBufferMemoryDescriptor *report = fScreenReportBuf;
   void *dst = report && kScreenReportBytes <= report->getCapacity() ? report->getBytesNoCopy() : nullptr;
@@ -2015,8 +2016,7 @@ bool PianoTouch::sendNative(const uint8_t *bytes)
   OSSafeReleaseNULL(owned);
   if (rc == kIOReturnOffline) __atomic_add_fetch(&fNativeDropped, 1, __ATOMIC_RELAXED);
   else __atomic_add_fetch(&fNativeSent, 1, __ATOMIC_RELAXED);
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
-  else if (__atomic_add_fetch(&fNativeErrors, 1, __ATOMIC_RELAXED) <= 5) note("native: handleReport %#x", rc);
+  if (rc != kIOReturnSuccess && __atomic_add_fetch(&fNativeErrors, 1, __ATOMIC_RELAXED) <= 5) note("native: handleReport %#x", rc);
   return rc == kIOReturnSuccess;
 }
 
