@@ -365,6 +365,21 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 '''
 
 [[test]]
+name = "audio-speaker-route"
+paths = [
+  "drivers/soc/audio/SpeakerRoute.h",
+  "drivers/soc/audio/PianoAudio.cpp",
+  "drivers/soc/audio/board-header.py",
+  "drivers/soc/audio/tests/speaker_route.cpp",
+  "boards/piano/board.toml",
+]
+run = '''
+python3 drivers/soc/audio/board-header.py boards/piano/board.toml "$OUT/PianoAudioBoard.h"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio -I"$OUT" drivers/soc/audio/tests/speaker_route.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "audio-control-wire"
 paths = ["drivers/soc/audio/Sm8750Audio/AudioControl.h", "drivers/soc/audio/Sm8750Audio/AudioControlNotification.h", "drivers/soc/audio/Sm8750Audio/tests/control_host.c", "drivers/soc/audio/tests/host/mach/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/audio/tests/host drivers/soc/audio/Sm8750Audio/tests/control_host.c -lm -o $OUT/t && $OUT/t"
@@ -785,6 +800,16 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "gpu-llcc-island"
 paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750LlccIsland.h", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp"]
 run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp -o "$OUT/t" && "$OUT/t"'
+
+[[test]]
+name = "gpu-bandwidth-votes"
+paths = [
+  "drivers/common/include/Sm8750Bandwidth.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h",
+  "drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.h",
+  "drivers/soc/gpu/tests/bandwidth-votes.cpp",
+]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -Idrivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750 drivers/soc/gpu/tests/bandwidth-votes.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "power-battmgr"
@@ -3069,6 +3094,11 @@ run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fn
 name = "usb-host-common-irq"
 paths = ["drivers/common/irq/", "drivers/soc/usb/host/common/tests/"]
 run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/irq drivers/soc/usb/host/common/tests/irq_host.cpp -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "common-pmic-irq"
+paths = ["drivers/common/irq/Sm8750PmicIrq.h", "drivers/common/irq/tests/pmic_irq.cpp"]
+run = "c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/irq drivers/common/irq/tests/pmic_irq.cpp -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "usb-host-nub-power"
