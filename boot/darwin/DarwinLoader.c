@@ -28,6 +28,21 @@
 
 STATIC UINT64 mExpectedWindowSize;
 
+STATIC BOOLEAN
+CheckedAddAlignU64(UINT64 Base, UINT64 Size, UINT64 Align, UINT64 *Out)
+{
+    if (Align == 0 || (Align & (Align - 1)) != 0 || Base > ~(UINT64)0 - Size) {
+        return FALSE;
+    }
+    UINT64 Sum = Base + Size;
+    UINT64 Mask = Align - 1;
+    if (Sum > ~(UINT64)0 - Mask) {
+        return FALSE;
+    }
+    *Out = (Sum + Mask) & ~Mask;
+    return TRUE;
+}
+
 #include "DarwinReaders.inc"
 #include "MemoryHandoff.inc"
 #include "Handoff.h"
@@ -249,14 +264,26 @@ TryBundle:
     UINT64 slide_in_block = kernel.Base & (SIZE_2MB - 1);
     UINT64 address = ram_base + slide_in_block;
     UINT64 kernel_span = kernel.End - kernel.Base;
-    UINT64 args_pa = ALIGN_VALUE(address + kernel_span, SIZE_16KB);
-    UINT8 *tree = (UINT8 *)(UINTN)(args_pa + EFI_PAGE_SIZE);
+    UINT64 args_pa = 0;
+    UINT64 tree_pa = 0;
+    UINT64 seed_pa = 0;
+    UINT64 trust_pa = 0;
+    UINT64 top = 0;
     UINTN tree_bytes = input->tree_bytes;
     UINTN tree_cap = tree_bytes + DARWIN_ADT_EXTRA_BYTES;
-    UINT64 seed_pa = ALIGN_VALUE((UINTN)tree + tree_cap, EFI_PAGE_SIZE);
-    UINT64 trust_pa = ALIGN_VALUE(seed_pa + input->seed_bytes, EFI_PAGE_SIZE);
-    UINT64 top = ALIGN_VALUE(trust_pa + input->trust_bytes, SIZE_16KB);
-    if (ram_base != memLayout.main_base || tree_cap < tree_bytes || top < address ||
+    BOOLEAN layout_ok =
+        ram_base == memLayout.main_base &&
+        kernel.End >= kernel.Base &&
+        ram_base <= ~(UINT64)0 - slide_in_block &&
+        tree_cap >= tree_bytes &&
+        CheckedAddAlignU64(address, kernel_span, SIZE_16KB, &args_pa) &&
+        args_pa <= ~(UINT64)0 - EFI_PAGE_SIZE &&
+        (tree_pa = args_pa + EFI_PAGE_SIZE,
+         CheckedAddAlignU64(tree_pa, (UINT64)tree_cap, EFI_PAGE_SIZE, &seed_pa)) &&
+        CheckedAddAlignU64(seed_pa, (UINT64)input->seed_bytes, EFI_PAGE_SIZE, &trust_pa) &&
+        CheckedAddAlignU64(trust_pa, (UINT64)input->trust_bytes, SIZE_16KB, &top);
+    UINT8 *tree = (UINT8 *)(UINTN)tree_pa;
+    if (!layout_ok || top < address ||
         top + memLayout.main_span / 64 < top || top + memLayout.main_span / 64 > ram_base + ram_len) {
         checkpoint(box, "KC window full\n");
         status = EFI_OUT_OF_RESOURCES;

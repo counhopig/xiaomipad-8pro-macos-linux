@@ -299,22 +299,52 @@ static int has_mount_opt(const char *opts, const char *key)
     return 0;
 }
 
-static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out, size_t cap)
+static char *next_mount_field(char **cursor)
 {
-    FILE *fp = fopen("/proc/mounts", "r");
+    char *p = *cursor;
+    while (*p == ' ' || *p == '\t') p++;
+    if (!*p || *p == '\n' || *p == '\r') {
+        *cursor = p;
+        return NULL;
+    }
+    char *start = p;
+    while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r') p++;
+    if (*p) *p++ = '\0';
+    *cursor = p;
+    return start;
+}
+
+static int find_existing_mount_file(const char *mounts_path, const char *part_dev, int need_rw,
+                                    char *mnt_out, size_t cap)
+{
+    FILE *fp = fopen(mounts_path, "r");
     if (!fp) return 0;
-    char dev[PATH_MAX], mnt[PATH_MAX], fstype[64], opts[256], dev_real[PATH_MAX];
+    char *line = NULL;
+    size_t line_cap = 0;
+    char dev_real[PATH_MAX];
     int found = 0;
-    while (fscanf(fp, "%4095s %4095s %63s %255s %*d %*d\n", dev, mnt, fstype, opts) == 4) {
+    while (getline(&line, &line_cap, fp) != -1) {
+        char *cursor = line;
+        char *dev = next_mount_field(&cursor);
+        char *mnt = next_mount_field(&cursor);
+        char *fstype = next_mount_field(&cursor);
+        char *opts = next_mount_field(&cursor);
+        if (!dev || !mnt || !fstype || !opts) continue;
         if (strcmp(realpath(dev, dev_real) ? dev_real : dev, part_dev) != 0) continue;
         if (need_rw && !has_mount_opt(opts, "rw")) continue;
-        if (strlen(mnt) + 1 < cap) {
+        if (strlen(mnt) + 1 <= cap) {
             int mn = snprintf(mnt_out, cap, "%s", mnt);
             if (mn >= 0 && (size_t)mn < cap) { found = 1; break; }
         }
     }
+    free(line);
     fclose(fp);
     return found;
+}
+
+static int find_existing_mount(const char *part_dev, int need_rw, char *mnt_out, size_t cap)
+{
+    return find_existing_mount_file("/proc/mounts", part_dev, need_rw, mnt_out, cap);
 }
 
 static int linux_esp_config_op(int is_write, const char *target_os, int have_inv, stage0_u32 inv_mask)

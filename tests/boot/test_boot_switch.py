@@ -549,6 +549,67 @@ int main(void)
         )
         subprocess.run([str(exe)], check=True)
 
+    def test_find_existing_mount_long_options_line(self):
+        src = (REPO / "tools/boot-switch/boot-switch.c").read_text(encoding="utf-8")
+        self.assertIn("getline(", src)
+        snippets = []
+        for sig in (
+            "static int has_mount_opt(",
+            "static char *next_mount_field(",
+            "static int find_existing_mount_file(",
+        ):
+            start = src.index(sig)
+            end = src.index("\n}\n", start) + 3
+            snippets.append(src[start:end])
+
+        mounts = self.work / "fake_mounts"
+        long_opts = "ro," + ",".join(f"opt{i}=xxxxxxxxxx" for i in range(25))  # > 300 bytes
+        self.assertGreater(len(long_opts), 300)
+        long_rw_opts = long_opts + ",rw"
+        mounts.write_text(
+            f"/dev/other_long /mnt/other ext4 {long_opts} 0 0\n"
+            "/dev/short_bad /mnt/bad\n"
+            "/dev/target_ro /mnt/target_ro vfat ro,relatime 0 0\n"
+            "/dev/target_esp /mnt/target_esp vfat rw,relatime 0 0\n"
+            f"/dev/target_long_rw /mnt/target_long_rw vfat {long_rw_opts} 0 0\n",
+            encoding="utf-8",
+        )
+
+        driver = self.work / "test_find_mount.c"
+        exe = self.work / "test_find_mount"
+        driver.write_text(
+            "#include <assert.h>\n"
+            "#include <limits.h>\n"
+            "#include <stdio.h>\n"
+            "#include <stdlib.h>\n"
+            "#include <string.h>\n"
+            "#ifndef PATH_MAX\n#define PATH_MAX 4096\n#endif\n"
+            + "\n".join(snippets)
+            + f"""
+int main(void)
+{{
+    char mnt[PATH_MAX];
+    assert(find_existing_mount_file("{mounts}", "/dev/target_esp", 1, mnt, sizeof(mnt)) == 1);
+    assert(strcmp(mnt, "/mnt/target_esp") == 0);
+    assert(find_existing_mount_file("{mounts}", "/dev/target_long_rw", 1, mnt, sizeof(mnt)) == 1);
+    assert(strcmp(mnt, "/mnt/target_long_rw") == 0);
+    assert(find_existing_mount_file("{mounts}", "/dev/target_ro", 1, mnt, sizeof(mnt)) == 0);
+    assert(find_existing_mount_file("{mounts}", "/dev/target_ro", 0, mnt, sizeof(mnt)) == 1);
+    assert(strcmp(mnt, "/mnt/target_ro") == 0);
+    assert(find_existing_mount_file("{mounts}", "/dev/missing", 0, mnt, sizeof(mnt)) == 0);
+    return 0;
+}}
+""",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            ["cc", "-std=c11", "-D_GNU_SOURCE", "-O1", "-Wall", "-Wextra", "-Werror",
+             "-fsanitize=address,undefined", "-fno-sanitize-recover=all",
+             str(driver), "-o", str(exe)],
+            check=True,
+        )
+        subprocess.run([str(exe)], check=True)
+
     def test_no_strcpy_and_macos_rollback(self):
         src = (REPO / "tools/boot-switch/boot-switch.c").read_text(encoding="utf-8")
         self.assertNotIn("strcpy(", src)

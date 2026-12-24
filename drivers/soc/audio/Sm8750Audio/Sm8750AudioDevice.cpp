@@ -409,8 +409,16 @@ IOReturn Sm8750AudioDevice::apply(OSObject *properties, IORegistryEntry *client)
         if (v >= 0 || m >= 0) {
             auto control = isInput ? gTransport->input_control : gTransport->control;
             if (control) control(gTransport->context, v, m);
-            if (v >= 0) { volumePercent = uint32_t(v); setNumber(this, sm8750_audio_level_key(isInput), volumePercent); controlsChanged = true; }
-            if (m >= 0) { masterMute = m != 0; setProperty(sm8750_audio_mute_key(isInput), masterMute ? kOSBooleanTrue : kOSBooleanFalse); controlsChanged = true; }
+            uint32_t newVol = 0;
+            bool newMute = false;
+            IOLockLock(lock);
+            if (v >= 0) { volumePercent = uint32_t(v); controlsChanged = true; }
+            if (m >= 0) { masterMute = m != 0; controlsChanged = true; }
+            newVol = volumePercent;
+            newMute = masterMute;
+            IOLockUnlock(lock);
+            if (v >= 0) setNumber(this, sm8750_audio_level_key(isInput), newVol);
+            if (m >= 0) setProperty(sm8750_audio_mute_key(isInput), newMute ? kOSBooleanTrue : kOSBooleanFalse);
         }
     }
     if (OSNumber *owner = OSDynamicCast(OSNumber, d->getObject("exclusive access owner"))) {
@@ -748,7 +756,9 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
         if (result == kIOReturnSuccess) result = device->apply(d, this);
         d->release();
         if (!result) {
+            IOLockLock(device->lock);
             const uint32_t applied = id == ControlMute ? (device->masterMute ? 1U : 0U) : device->volumePercent;
+            IOLockUnlock(device->lock);
             const mach_msg_return_t sent = sendControlNotification(id, applied);
             if (__sync_fetch_and_add(&controlLogCount, 1) < 32)
                 IOLog("Sm8750Audio: counted-cval64:raw-integer UCID %u input %llu applied %u count 1 bytes 64 send 0x%x\n",
