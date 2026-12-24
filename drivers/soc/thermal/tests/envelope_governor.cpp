@@ -731,5 +731,6 @@ int main()
     testMemorySteps();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
+    registered_callbacks::testWakeUnsafeRouting();
     return 0;
 }

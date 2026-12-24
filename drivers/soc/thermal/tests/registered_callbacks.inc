@@ -13,6 +13,7 @@ enum {
     PERFCONTROL_CLASS_UI = 7,
     PERFCONTROL_CLASS_ABOVEUI = 8,
     SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
+    PERFCONTROL_CALLOUT_WAKE_UNSAFE = 0x1,
 };
 enum {
     SM8750_BANDWIDTH_DISPLAY,
@@ -21,11 +22,18 @@ enum {
     SM8750_BANDWIDTH_UNDERRUN,
     SM8750_BANDWIDTH_USERS,
 };
-struct BandwidthNote { unsigned user = 0; uint32_t average = 0, peak = 0; };
+struct BandwidthNote { unsigned user = 0; uint32_t average = 0, peak = 0; bool nowake = false; };
 BandwidthNote bandwidthNotes[2]{};
+unsigned bandwidthWakeCalls = 0, bandwidthNowakeCalls = 0;
 void sm8750_bandwidth(unsigned user, uint32_t average, uint32_t peak) {
     CHECK(user == SM8750_BANDWIDTH_CPU0 || user == SM8750_BANDWIDTH_CPU1);
-    bandwidthNotes[user - SM8750_BANDWIDTH_CPU0] = {user, average, peak};
+    ++bandwidthWakeCalls;
+    bandwidthNotes[user - SM8750_BANDWIDTH_CPU0] = {user, average, peak, false};
+}
+void sm8750_bandwidth_nowake(unsigned user, uint32_t average, uint32_t peak) {
+    CHECK(user == SM8750_BANDWIDTH_CPU0 || user == SM8750_BANDWIDTH_CPU1);
+    ++bandwidthNowakeCalls;
+    bandwidthNotes[user - SM8750_BANDWIDTH_CPU0] = {user, average, peak, true};
 }
 struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; uint64_t scheduling_latency_at_same_basepri = 0; };
 struct perfcontrol_cpu_counters {};
@@ -523,6 +531,61 @@ void testEstimateFallsPerSleepNotPerPreemption()
     heavyT.scheduling_latency_at_same_basepri = 10;   // woken 10 us ago
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
     CHECK(heavy.fiEst == est - ((est - left) >> 2));
+}
+
+void testWakeUnsafeRouting()
+{
+    TestDomain hw;
+    bandwidthWakeCalls = 0;
+    bandwidthNowakeCalls = 0;
+    bandwidthNotes[0] = {};
+    bandwidthNotes[1] = {};
+    constexpr uint32_t est = (governor::kUtilOne * 85) / 100;
+    governor::ThreadLoad heavy{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, est, 0};
+    governor::ThreadLoad idleLoad{};
+    perfcontrol_thread_data heavyT{PERFCONTROL_CLASS_NONUI, &heavy};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, &idleLoad};
+
+    // 1. CONTEXT_SWITCH with PERFCONTROL_CALLOUT_WAKE_UNSAFE must route to sm8750_bandwidth_nowake.
+    clockNow = 1000000;
+    heavy.stamp = clockNow;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, PERFCONTROL_CALLOUT_WAKE_UNSAFE, &idleT, &heavyT, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel > 0);
+    CHECK(bandwidthWakeCalls == 0 && bandwidthNowakeCalls == 1 && bandwidthNotes[0].nowake);
+    CHECK(!hw.lock.held);
+
+    // 2. Drop to idle via WAKE_UNSAFE, then wake via WAKE_UNSAFE and verify QUANTUM_EXPIRY uses nowake.
+    clockNow += 2500;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, PERFCONTROL_CALLOUT_WAKE_UNSAFE, &heavyT, &idleT, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 0);
+    CHECK(bandwidthWakeCalls == 0 && bandwidthNowakeCalls == 2 && bandwidthNotes[0].nowake);
+    CHECK(!hw.lock.held);
+
+    // Start a fresh low-level run via WAKE_UNSAFE, then let QUANTUM_EXPIRY raise without WAKE_UNSAFE flag.
+    governor::ThreadLoad runner{clockNow, governor::kUtilOne * 25 / 32, governor::kUtilOne / 16, 0, 0};
+    perfcontrol_thread_data runnerT{PERFCONTROL_CLASS_NONUI, &runner};
+    clockNow += 10000;
+    runner.stamp = clockNow;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, PERFCONTROL_CALLOUT_WAKE_UNSAFE, &idleT, &runnerT, nullptr, nullptr);
+    const unsigned wakeBeforeQ = bandwidthWakeCalls;
+    const unsigned nowakeBeforeQ = bandwidthNowakeCalls;
+    const uint64_t qTime = clockNow + 10000;
+    clockNow = qTime + 1;
+    installed.state_update(QUANTUM_EXPIRY, 0, qTime, 0, &runnerT, nullptr);
+    const unsigned levelAfterQ = schedState.sched[0].nextLevel;
+    CHECK(levelAfterQ > 0);
+    CHECK(bandwidthWakeCalls == wakeBeforeQ && bandwidthNowakeCalls == nowakeBeforeQ + 1 && bandwidthNotes[0].nowake);
+    CHECK(!hw.lock.held);
+
+    // 3. Normal wake-safe CONTEXT_SWITCH routes to sm8750_bandwidth outside fcLock[0].
+    clockNow += 10000;
+    const unsigned wakeBeforeSafe = bandwidthWakeCalls;
+    heavy.stamp = clockNow;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &runnerT, &heavyT, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel > levelAfterQ);
+    CHECK(bandwidthWakeCalls == wakeBeforeSafe + 1 && !bandwidthNotes[0].nowake);
+    CHECK(!hw.lock.held);
+    std::printf("PASS: registered callbacks WAKE_UNSAFE / quantum deferral\n");
 }
 
 }  // namespace registered_callbacks

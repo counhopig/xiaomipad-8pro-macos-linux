@@ -21,6 +21,11 @@ extern "C" {
 // Drops wait 64 ms without more (Linux icc-bwmon). From any context that may wake a thread (including scheduler callbacks,
 // unless PERFCONTROL_CALLOUT_WAKE_UNSAFE). Calls for one user do not overlap.
 void sm8750_bandwidth(unsigned user, uint32_t average_kbps, uint32_t peak_kbps);
+// Wake-unsafe variant for PERFCONTROL_CALLOUT_WAKE_UNSAFE / splsched contexts: updates demand state only and defers
+// thread_call wake/arm/cancel until the next wake-safe sm8750_bandwidth() or sm8750_bandwidth_flush().
+void sm8750_bandwidth_nowake(unsigned user, uint32_t average_kbps, uint32_t peak_kbps);
+// Executes any deferred wake or delayed timer arm/cancel recorded by sm8750_bandwidth_nowake(). Wake-safe context only.
+void sm8750_bandwidth_flush(void);
 // Returns once the DRAM has what was asked for before the call: 0, or an Sm8750Rpmh status. Thread context.
 int sm8750_bandwidth_settle(void);
 #ifdef __cplusplus

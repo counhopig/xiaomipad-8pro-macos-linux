@@ -42,9 +42,14 @@ struct FcGuard {
 };
 // The scheduler keeps 64 bytes per thread for the controller (osfmk/arm/thread.h perfcontrol_state).
 static_assert(sizeof(governor::ThreadLoad) <= 64, "perfcontrol state");
-void setFrequency(unsigned d, uint32_t khz) {
+void reportFrequency(unsigned d, uint32_t khz, bool mayWake = true) {
+    const uint32_t peak = governor::memoryKbps(d, khz);
+    if (mayWake) sm8750_bandwidth(SM8750_BANDWIDTH_CPU0 + d, 0u, peak);
+    else sm8750_bandwidth_nowake(SM8750_BANDWIDTH_CPU0 + d, 0u, peak);
+}
+inline void setFrequency(unsigned d, uint32_t khz, bool mayWake = true) {
     __atomic_store_n(&schedState.curKhz[d], khz, __ATOMIC_RELEASE);
-    sm8750_bandwidth(SM8750_BANDWIDTH_CPU0 + d, 0u, governor::memoryKbps(d, khz));
+    reportFrequency(d, khz, mayWake);
 }
 governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
     return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
@@ -57,7 +62,8 @@ bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
            thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
 }
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
+                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait,
+                     bool wakeUnsafe = false) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
@@ -78,6 +84,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
     if (target == curTarget || (quantum && target < curTarget)) return;
+    bool committed = false;
     auto commit = [&] {
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
@@ -87,9 +94,10 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         const int appliedTarget = ds.commitFast(schedState.fcSet[d], schedState.domains[d], target,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
-            setFrequency(unsigned(d), schedState.domains[d].levels[appliedTarget].khz);
+            __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
+            committed = true;
         }
     };
     if (quantum) {
@@ -101,21 +109,28 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         FcGuard guard(schedState.fcLock[d]);
         commit();
     }
+    if (committed) {
+        // Call outside fcLock[d], and defer thread_call operations when wake-unsafe or at splsched (quantum).
+        const uint32_t latestKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_ACQUIRE);
+        reportFrequency(unsigned(d), latestKhz, !wakeUnsafe && !quantum);
+    }
 }
-void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
+void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t flags,
                    struct perfcontrol_thread_data *offcore, struct perfcontrol_thread_data *oncore,
                    struct perfcontrol_cpu_counters *, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
-                    interactiveFloorEligible(oncore), oncore ? oncore->scheduling_latency_at_same_basepri : 0);
+                    interactiveFloorEligible(oncore), oncore ? oncore->scheduling_latency_at_same_basepri : 0,
+                    (flags & PERFCONTROL_CALLOUT_WAKE_UNSAFE) != 0);
 }
-void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
+void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t flags,
                  struct perfcontrol_thread_data *thread, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     if (event == QUANTUM_EXPIRY && threadLoad(thread))
-        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false, 0);
+        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false, 0,
+                        (flags & PERFCONTROL_CALLOUT_WAKE_UNSAFE) != 0);
 }
 void boostInputNow() {
     CallbackScope scope;
@@ -134,17 +149,23 @@ void boostInputNow() {
         const unsigned target = ds.clampLevel(scmi::slowestAtLeast(dom, governor::inputBoostTargetKhz(d)));
         if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;
         if (!ds.shouldUpdate(now)) continue;
-        FcGuard guard(schedState.fcLock[d]);
-        if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
-            !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
-            __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
-            !schedState.fcSet[d].ready()) return;
-        const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
-                                                mach_absolute_time, governor::FastRequest::RiseOnly);
-        if (appliedTarget >= 0) {
-            setFrequency(d, dom.levels[appliedTarget].khz);
-            __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+        bool committed = false;
+        {
+            FcGuard guard(schedState.fcLock[d]);
+            if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
+                !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
+                !schedState.fcSet[d].ready()) return;
+            const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
+                                                    mach_absolute_time, governor::FastRequest::RiseOnly);
+            if (appliedTarget >= 0) {
+                __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
+                __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
+                committed = true;
+            }
         }
+        if (committed)
+            reportFrequency(d, __atomic_load_n(&schedState.curKhz[d], __ATOMIC_ACQUIRE), true);
     }
 }
 struct sched_perfcontrol_callbacks callbacks;

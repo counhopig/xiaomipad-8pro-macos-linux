@@ -26,6 +26,8 @@ static constexpr Rate Piano60{4257792u, 800000u};
 
 struct FakeEnv {
     std::atomic<uint64_t> clockNs{1000000};
+    std::atomic<int> spinDepth{0};
+    std::atomic<int> armCallDepth{0};
     std::mutex sendMu;
     std::mutex spinMu;
     std::mutex stateMu;
@@ -43,26 +45,47 @@ struct FakeEnv {
         e.nsToAbs = [](void *, uint64_t ns) { return ns; };
         e.mutexLock = [](void *c) { static_cast<FakeEnv *>(c)->sendMu.lock(); };
         e.mutexUnlock = [](void *c) { static_cast<FakeEnv *>(c)->sendMu.unlock(); };
-        e.spinLock = [](void *c) -> uintptr_t { static_cast<FakeEnv *>(c)->spinMu.lock(); return 0; };
-        e.spinUnlock = [](void *c, uintptr_t) { static_cast<FakeEnv *>(c)->spinMu.unlock(); };
+        e.spinLock = [](void *c) -> uintptr_t {
+            auto *f = static_cast<FakeEnv *>(c);
+            f->spinMu.lock();
+            f->spinDepth.fetch_add(1);
+            return 0;
+        };
+        e.spinUnlock = [](void *c, uintptr_t) {
+            auto *f = static_cast<FakeEnv *>(c);
+            f->spinDepth.fetch_sub(1);
+            f->spinMu.unlock();
+        };
         e.callNow = [](void *c) {
             auto *f = static_cast<FakeEnv *>(c);
+            CHECK(f->spinDepth.load() == 0);
             std::lock_guard<std::mutex> g(f->stateMu);
             ++f->wokenNow;
         };
         e.callDelayed = [](void *c, uint64_t d) {
             auto *f = static_cast<FakeEnv *>(c);
-            std::lock_guard<std::mutex> g(f->stateMu);
-            f->delayedDeadline = d;
+            CHECK(f->spinDepth.load() == 0);
+            CHECK(f->armCallDepth.fetch_add(1) == 0);
+            {
+                std::lock_guard<std::mutex> g(f->stateMu);
+                f->delayedDeadline = d;
+            }
+            f->armCallDepth.fetch_sub(1);
         };
         e.callCancel = [](void *c) {
             auto *f = static_cast<FakeEnv *>(c);
-            std::lock_guard<std::mutex> g(f->stateMu);
-            f->delayedDeadline = UINT64_MAX;
-            ++f->cancels;
+            CHECK(f->spinDepth.load() == 0);
+            CHECK(f->armCallDepth.fetch_add(1) == 0);
+            {
+                std::lock_guard<std::mutex> g(f->stateMu);
+                f->delayedDeadline = UINT64_MAX;
+                ++f->cancels;
+            }
+            f->armCallDepth.fetch_sub(1);
         };
         e.send = [](void *c, uint32_t avg, uint32_t peak) -> int {
             auto *f = static_cast<FakeEnv *>(c);
+            CHECK(f->spinDepth.load() == 0);
             if (f->refusal) return f->refusal;
             f->sent.push_back({avg, peak});
             return Sm8750RpmhOk;
@@ -297,6 +320,32 @@ static void testTogether()
     }
 }
 
+static void testWakeUnsafeDeferral()
+{
+    Quiet q;
+    /* Wake-unsafe rise records demand without calling callNow/callDelayed/callCancel. */
+    q.v.need(SM8750_BANDWIDTH_CPU0, {0, 3187 * 4000}, false);
+    CHECK(q.f.woken() == 0 && q.f.deadline() == UINT64_MAX && q.f.cancels == 0 && q.f.sent.empty());
+    /* Flushing arms the 8 ms delayed debounce timer outside spinlock. */
+    q.v.flushDeferred();
+    CHECK(q.f.deadline() != UINT64_MAX && q.f.woken() == 0);
+    q.f.pass(q.v, Window);
+    CHECK(q.f.sent.size() == 1 && q.v.report().sent.peak == 3187 * 4000);
+    /* Wake-unsafe immediate display rise defers callNow until flushDeferred(). */
+    q.v.need(SM8750_BANDWIDTH_DISPLAY, Piano144, false);
+    CHECK(q.f.woken() == 0 && q.f.sent.size() == 1);
+    q.v.flushDeferred();
+    CHECK(q.f.woken() == 1 && q.v.settle() == Sm8750RpmhOk);
+    CHECK(q.v.report().sent == (Rate{Piano144.average, 3187 * 4000}));
+    /* Wake-unsafe drop defers timer arming until next wake-safe call. */
+    q.v.need(SM8750_BANDWIDTH_CPU0, {0, Lowest}, false);
+    CHECK(q.f.deadline() == UINT64_MAX);
+    q.v.need(SM8750_BANDWIDTH_CPU0, {0, Lowest}, true);
+    CHECK(q.f.deadline() != UINT64_MAX);
+    q.f.pass(q.v, Hold);
+    CHECK(q.v.report().sent == (Rate{Piano144.average, Lowest}));
+}
+
 int main()
 {
     testBoot();
@@ -307,6 +356,7 @@ int main()
     testSumsAndSplit();
     testRefusedRetry();
     testSleepParkUnpark();
+    testWakeUnsafeDeferral();
     testTogether();
     if (!failures) std::puts("PASS: bandwidth-votes (piano 3200x2136, 8 ms debounce, 64 ms hold, park/unpark)");
     return failures != 0;

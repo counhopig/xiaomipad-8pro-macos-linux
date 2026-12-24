@@ -70,7 +70,12 @@ public:
         window_=env_.nsToAbs(env_.ctx,uint64_t(WindowMs)*1000000);
         hold_=env_.nsToAbs(env_.ctx,uint64_t(HoldMs)*1000000);
         retry_=UINT64_MAX;
-        armed_=UINT64_MAX;
+        desired_arm_=UINT64_MAX;
+        applied_arm_=UINT64_MAX;
+        arm_busy_=false;
+        arm_dirty_=false;
+        deferred_wake_=false;
+        deferred_send_=false;
         sent_valid_=false;
         report_={};
         return change(Running);
@@ -83,23 +88,63 @@ public:
         return {uint32_t(need>>32),uint32_t(need)};
     }
 
-    void need(unsigned user,Sm8750BandwidthRate rate)
+    void need(unsigned user,Sm8750BandwidthRate rate,bool mayWake=true)
     {
         const uint64_t packed=uint64_t(rate.average)<<32|rate.peak;
-        if(user>=SM8750_BANDWIDTH_USERS || __atomic_load_n(&needs_[user],__ATOMIC_RELAXED)==packed)return;
+        if(user>=SM8750_BANDWIDTH_USERS || __atomic_load_n(&needs_[user],__ATOMIC_RELAXED)==packed) {
+            if(mayWake && __atomic_load_n(&deferred_wake_,__ATOMIC_ACQUIRE))flushDeferred();
+            return;
+        }
         __atomic_store_n(&needs_[user],packed,__ATOMIC_SEQ_CST);
         /* change() counts it when it comes before that. */
         if(__atomic_load_n(&state_,__ATOMIC_SEQ_CST)!=Running)return;
         bool send=false;
+        bool runArm=false;
+        uint64_t armAt=UINT64_MAX;
         const uintptr_t irq=env_.spinLock(env_.ctx);
         const uint64_t now=env_.now(env_.ctx);
         const Sm8750BandwidthRate before=vote_;
         lookLocked(now);                               /* what lasted until now counts, although it ends */
         hearLocked(now,user,rate);
         lookLocked(now);
-        armLocked();
-        send=!(vote_==before);
+        const bool voteChanged=!(vote_==before);
+        if(mayWake) {
+            const bool needSend=voteChanged || __atomic_load_n(&deferred_send_,__ATOMIC_RELAXED);
+            __atomic_store_n(&deferred_send_,false,__ATOMIC_RELAXED);
+            __atomic_store_n(&deferred_wake_,false,__ATOMIC_RELEASE);
+            runArm=scheduleArmLocked(&armAt);
+            send=needSend;
+        } else {
+            const uint64_t wantArm=peekArmDeadlineLocked();
+            if(voteChanged)__atomic_store_n(&deferred_send_,true,__ATOMIC_RELAXED);
+            if(voteChanged || wantArm!=applied_arm_ || wantArm!=desired_arm_)
+                __atomic_store_n(&deferred_wake_,true,__ATOMIC_RELEASE);
+        }
         env_.spinUnlock(env_.ctx,irq);
+        if(mayWake) {
+            if(runArm)flushArm(armAt);
+            if(send)env_.callNow(env_.ctx);
+        }
+    }
+
+    /* Executes any deferred thread_call wake/arm/cancel recorded while mayWake==false. Call from wake-safe context. */
+    void flushDeferred()
+    {
+        if(!__atomic_load_n(&deferred_wake_,__ATOMIC_ACQUIRE) || __atomic_load_n(&state_,__ATOMIC_ACQUIRE)!=Running)return;
+        bool send=false;
+        bool runArm=false;
+        uint64_t armAt=UINT64_MAX;
+        const uintptr_t irq=env_.spinLock(env_.ctx);
+        if(__atomic_load_n(&deferred_wake_,__ATOMIC_RELAXED) && state_==Running) {
+            const Sm8750BandwidthRate before=vote_;
+            lookLocked(env_.now(env_.ctx));
+            send=!(vote_==before) || __atomic_load_n(&deferred_send_,__ATOMIC_RELAXED);
+            __atomic_store_n(&deferred_send_,false,__ATOMIC_RELAXED);
+            __atomic_store_n(&deferred_wake_,false,__ATOMIC_RELEASE);
+            runArm=scheduleArmLocked(&armAt);
+        }
+        env_.spinUnlock(env_.ctx,irq);
+        if(runArm)flushArm(armAt);
         if(send)env_.callNow(env_.ctx);
     }
 
@@ -114,8 +159,12 @@ public:
             const bool send=nextLocked(now,&rate);
             if(!send || status) {
                 retry_=send?now+hold_:UINT64_MAX;
-                armLocked();
+                __atomic_store_n(&deferred_send_,false,__ATOMIC_RELAXED);
+                __atomic_store_n(&deferred_wake_,false,__ATOMIC_RELEASE);
+                uint64_t armAt=UINT64_MAX;
+                const bool runArm=scheduleArmLocked(&armAt);
                 env_.spinUnlock(env_.ctx,irq);
+                if(runArm)flushArm(armAt);
                 env_.mutexUnlock(env_.ctx);
                 return status;
             }
@@ -168,8 +217,11 @@ private:
     uint64_t rose_[SM8750_BANDWIDTH_USERS]{};          /* since when heard_ > counted_; 0: not rising */
     Sm8750BandwidthRate vote_{},parked_{},high_{};     /* high_: the most counted since low_since_ */
     bool low_=false,sent_valid_=false;                 /* low_: less than vote_ is counted */
+    bool arm_busy_=false,arm_dirty_=false;             /* single-owner delayed thread_call transition */
+    bool deferred_wake_=false,deferred_send_=false;    /* pending thread_call update from a wake-unsafe call */
     uint64_t low_since_=0,window_=0,hold_=0;
-    uint64_t retry_=UINT64_MAX,armed_=UINT64_MAX;      /* retry deadline on failure; armed delayed call deadline */
+    uint64_t retry_=UINT64_MAX;                        /* retry deadline on failure */
+    uint64_t desired_arm_=UINT64_MAX,applied_arm_=UINT64_MAX;
     Report report_{};
 
     /* Under spinLock: USER's new word. A cluster's burst that ends within WindowMs never counted. */
@@ -203,8 +255,7 @@ private:
         else {low_=true;low_since_=now;high_=want;}
     }
 
-    /* Under spinLock: arm delayed call for whatever comes first, or cancel when nothing does. */
-    void armLocked()
+    uint64_t peekArmDeadlineLocked() const
     {
         uint64_t at=retry_;
         if(state_==Running) {
@@ -213,10 +264,43 @@ private:
                 for(unsigned user=0;user<SM8750_BANDWIDTH_USERS;++user)
                     if(rose_[user] && rose_[user]+window_<at)at=rose_[user]+window_;
         }
-        if(at==armed_)return;
-        armed_=at;
-        if(at==UINT64_MAX)env_.callCancel(env_.ctx);
-        else env_.callDelayed(env_.ctx,at);
+        return at;
+    }
+
+    /* Under spinLock: claim single-owner transition for callDelayed/callCancel without invoking them under spinLock. */
+    bool scheduleArmLocked(uint64_t *at)
+    {
+        desired_arm_=peekArmDeadlineLocked();
+        if(arm_busy_) {
+            arm_dirty_=true;
+            return false;
+        }
+        if(desired_arm_==applied_arm_)return false;
+        arm_busy_=true;
+        arm_dirty_=false;
+        *at=desired_arm_;
+        return true;
+    }
+
+    /* Outside spinLock and only in wake-safe contexts; strictly serialized by arm_busy_. */
+    void flushArm(uint64_t at)
+    {
+        for(;;) {
+            if(at!=applied_arm_) {
+                if(at==UINT64_MAX)env_.callCancel(env_.ctx);
+                else env_.callDelayed(env_.ctx,at);
+            }
+            const uintptr_t irq=env_.spinLock(env_.ctx);
+            applied_arm_=at;
+            if(!arm_dirty_ && desired_arm_==applied_arm_) {
+                arm_busy_=false;
+                env_.spinUnlock(env_.ctx,irq);
+                return;
+            }
+            arm_dirty_=false;
+            at=desired_arm_;
+            env_.spinUnlock(env_.ctx,irq);
+        }
     }
 
     bool nextLocked(uint64_t now,Sm8750BandwidthRate *send)

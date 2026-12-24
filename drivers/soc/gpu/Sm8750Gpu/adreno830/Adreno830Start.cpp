@@ -3252,11 +3252,21 @@ static void bandwidthReportLegacyFloor(uint32_t peakKbps)
 static void bandwidthStart(const Sm8750RpmhIo *drv2,const Sm8750RpmhResources *res)
 {
     if(!drv2 || !res || gBw.votes.active())return;
-    gBw.mutex=IOLockAlloc();
-    gBw.spin=IOSimpleLockAlloc();
-    gBw.nowCall=a830CallAllocate(bwCall,&gBw);
-    gBw.laterCall=a830CallAllocate(bwCall,&gBw);
-    if(!gBw.mutex || !gBw.spin || !gBw.nowCall || !gBw.laterCall)return;
+    IOLock *mutex=IOLockAlloc();
+    IOSimpleLock *spin=IOSimpleLockAlloc();
+    A830Call *nowCall=a830CallAllocate(bwCall,&gBw);
+    A830Call *laterCall=a830CallAllocate(bwCall,&gBw);
+    if(!mutex || !spin || !nowCall || !laterCall) {
+        if(laterCall)thread_call_free(laterCall);
+        if(nowCall)thread_call_free(nowCall);
+        if(spin)IOSimpleLockFree(spin);
+        if(mutex)IOLockFree(mutex);
+        return;
+    }
+    gBw.mutex=mutex;
+    gBw.spin=spin;
+    gBw.nowCall=nowCall;
+    gBw.laterCall=laterCall;
     Sm8750RpmhHostInit(&gBw.host,drv2,res);
     const Sm8750BandwidthEnv env={&gBw,bwNow,bwNsToAbs,bwMutexLock,bwMutexUnlock,bwSpinLock,bwSpinUnlock,
                                   bwCallNow,bwCallDelayed,bwCallCancel,bwSend};
@@ -3272,7 +3282,10 @@ static bool bandwidthSentPeak(uint32_t *peak)
     return true;
 }
 extern "C" void sm8750_bandwidth(unsigned user,uint32_t average_kbps,uint32_t peak_kbps)
-{gBw.votes.need(user,{average_kbps,peak_kbps});}
+{gBw.votes.need(user,{average_kbps,peak_kbps},true);}
+extern "C" void sm8750_bandwidth_nowake(unsigned user,uint32_t average_kbps,uint32_t peak_kbps)
+{gBw.votes.need(user,{average_kbps,peak_kbps},false);}
+extern "C" void sm8750_bandwidth_flush(void) {gBw.votes.flushDeferred();}
 extern "C" int sm8750_bandwidth_settle(void) {return gBw.votes.settle();}
 extern "C" void adreno830_bandwidth_report(uint32_t *avgKbps,uint32_t *peakKbps,uint32_t *raised,uint32_t *lowered,
                                            uint32_t *failed,bool *parked,uint32_t *userAvg,uint32_t *userPeak)
