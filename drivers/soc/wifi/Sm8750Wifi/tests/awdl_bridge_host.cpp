@@ -127,6 +127,29 @@ static void pushHttPeer(HttRx &htt, bool unmap, uint32_t vdevId, uint16_t peerId
   ++htt.peerEvents;
 }
 
+// A WMI_MGMT_RX event with an AWDL action frame (PSF) from `src`.
+static uint32_t makeMgmtRx(uint8_t *out, uint32_t cap, uint32_t status, const uint8_t src[6], uint64_t tsf)
+{
+  WmiWriter w;
+  wmiBegin(w, out, cap, kWmiEvtMgmtRx);
+  uint8_t *hdr = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
+  wmiPut(hdr, 0, 149);
+  wmiPut(hdr, 4, 48);
+  wmiPut(hdr, 5, status);
+  wmiPut(hdr, 11, uint32_t(-50));
+  wmiPut(hdr, 13, uint32_t(tsf & 0xffffffffu));
+  wmiPut(hdr, 14, uint32_t(tsf >> 32));
+  wmiPut(hdr, 16, 5745);
+  uint8_t *arr = wmiTlv(w, kWmiTagArrayByte, 48);
+  arr[0] = 0xd0u;
+  macCopy(arr + 10, src);
+  arr[24] = kAwdlActionCategoryVendor;
+  arr[25] = 0x00u; arr[26] = 0x17u; arr[27] = 0xf2u; arr[28] = kAwdlActionType;
+  arr[29] = kAwdlActionVersion;
+  arr[30] = kAwdlActionSubtypePsf;
+  return wmiEnd(w);
+}
+
 static void testFullLifecycleAndData()
 {
   const uint32_t memBytes = 256 * 1024;
@@ -363,8 +386,6 @@ static void testRxFilterRetryAndTeardownTimeouts()
     bridge->step(io, t, t * 1000, &htt);
   };
 
-  // Fail radio 1 RX filter enable on bringup; Running MUST retry until both radios are active.
-  radio.rxFilterFailMask = 0x2u;
   for (int i = 0; i < 16 && bridge->state != AwdlState::WaitingBssMap; ++i) stepAt();
   assert(bridge->state == AwdlState::WaitingBssMap);
   pushHttPeer(htt, false, kAwdlVdevId, 20, 0x200, 0x1, kAwdlDefaultBssid);
@@ -372,6 +393,21 @@ static void testRxFilterRetryAndTeardownTimeouts()
   feedVdevStartResp(*bridge, kAwdlVdevId, 0, t * 1000);
   for (int i = 0; i < 10 && bridge->state != AwdlState::Running; ++i) stepAt();
   assert(bridge->state == AwdlState::Running);
+
+  // The selection stays closed, with en0's frames in the reorder unit, until another station's action frame comes.
+  stepAt(5000);
+  uint8_t rxEv[256] = {};
+  uint32_t rxLen = makeMgmtRx(rxEv, sizeof rxEv, 0u, selfMac, 1u);
+  assert(bridge->onWmiEvent(kWmiEvtMgmtRx, rxEv + 4, rxLen - 4, t * 1000, &io));
+  stepAt();
+  assert(bridge->rxFilterMask == 0u && radio.rxFilterCalls == 0u);
+
+  // Fail radio 1 RX filter enable; Running MUST retry until both radios are active.
+  radio.rxFilterFailMask = 0x2u;
+  const uint8_t peerMac[6] = {0x02, 0x61, 0x62, 0x63, 0x64, 0x65};
+  rxLen = makeMgmtRx(rxEv, sizeof rxEv, 0u, peerMac, 2u);
+  assert(bridge->onWmiEvent(kWmiEvtMgmtRx, rxEv + 4, rxLen - 4, t * 1000, &io));
+  stepAt();
   assert(bridge->rxFilterMask == 0x1u && radio.rxFilterApplied == 0x1u);
 
   radio.rxFilterFailMask = 0u;
@@ -404,6 +440,7 @@ static void testRxFilterRetryAndTeardownTimeouts()
   bridge->setDesiredConfig(cfg);
   stepAt();
   assert(!bridge->rxFilterDirty() && bridge->rxFilterMask == 0u && radio.rxFilterApplied == 0u);
+  assert(!bridge->peerHeard);
   assert(bridge->state == AwdlState::Off && bridge->vdevDeleteStuck);
 
   // Resetting the radio pass clears the unconfirmed-delete latch.
@@ -501,28 +538,6 @@ static void testAuditSafetyGuards()
 
   const uint8_t selfMac[6] = {0x02, 0x41, 0x42, 0x43, 0x44, 0x45};
   const uint8_t peerMac[6] = {0x02, 0x51, 0x52, 0x53, 0x54, 0x55};
-
-  // Helper to build a WMI_MGMT_RX AWDL Action event with configurable rx.status and source MAC.
-  auto makeMgmtRx = [](uint8_t *out, uint32_t cap, uint32_t status, const uint8_t src[6], uint64_t tsf) {
-    WmiWriter w;
-    wmiBegin(w, out, cap, kWmiEvtMgmtRx);
-    uint8_t *hdr = wmiStruct(w, kWmiTagMgmtRxHeader, 17);
-    wmiPut(hdr, 0, 149);
-    wmiPut(hdr, 4, 48);
-    wmiPut(hdr, 5, status);
-    wmiPut(hdr, 11, uint32_t(-50));
-    wmiPut(hdr, 13, uint32_t(tsf & 0xffffffffu));
-    wmiPut(hdr, 14, uint32_t(tsf >> 32));
-    wmiPut(hdr, 16, 5745);
-    uint8_t *arr = wmiTlv(w, kWmiTagArrayByte, 48);
-    arr[0] = 0xd0u;
-    macCopy(arr + 10, src);
-    arr[24] = kAwdlActionCategoryVendor;
-    arr[25] = 0x00u; arr[26] = 0x17u; arr[27] = 0xf2u; arr[28] = kAwdlActionType;
-    arr[29] = kAwdlActionVersion;
-    arr[30] = kAwdlActionSubtypePsf;
-    return wmiEnd(w);
-  };
 
   // MGMT RX while AWDL is Off must return false without mutating stats or anchorHwTsf.
   uint8_t rxEv[256] = {};

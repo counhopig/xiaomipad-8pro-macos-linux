@@ -209,6 +209,9 @@ struct WifiAwdlBridge {
   bool vdevDeletePending = false;
   bool vdevDeleteStuck = false;  // Latched until resetRadioPass() if firmware never confirmed VDEV_DELETE
   uint8_t rxFilterMask = 0;  // Bit r = 1 while radio r has HTT MD/MO AWDL RX selection active
+  // An AWDL action frame of another station came since the bring-up. Those need no selection (WMI_MGMT_RX) and precede
+  // any data a peer sends; the selection also takes en0's unicast frames past the reorder unit, so it waits for one.
+  bool peerHeard = false;
   bool startRespSeen = false;
   uint32_t startRespStatus = 0;
   bool stopEvtSeen = false;
@@ -275,6 +278,7 @@ struct WifiAwdlBridge {
     vdevDeletePending = false;
     vdevDeleteStuck = false;
     rxFilterMask = 0;
+    peerHeard = false;
     startRespSeen = false;
     stopEvtSeen = false;
     deleteRespSeen = false;
@@ -616,6 +620,7 @@ struct WifiAwdlBridge {
         if (awdlParseActionFrame(rx.frame, rx.bytes, av)) {
           if (macEquals(av.srcMac, activeSelfMac)) return true;
           ++stats.rx_action;
+          peerHeard = true;
           if (io && io->onRxAction) {
             sm8750_wifi_awdl_rx_action meta{};
             meta.freq_mhz = rx.freq;
@@ -849,7 +854,6 @@ struct WifiAwdlBridge {
       refreshPeerCount();
       nextSyncTxMs = nowMs;
       nextMifTxMs = nowMs;
-      syncRxFilter(io, true);
       enterState(AwdlState::Running, nowMs);
       if (io.onChannelChanged) io.onChannelChanged(io.ctx, activeFreq, activeChannel, activeBwMhz);
       break;
@@ -860,7 +864,7 @@ struct WifiAwdlBridge {
         enterState(AwdlState::TeardownPeers, nowMs);
         return;
       }
-      if (rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
+      if (peerHeard && rxFilterMask != kAwdlRxFilterAllRadios) syncRxFilter(io, true);
       if (configDirty) {
         configDirty = false;
         const bool macOrBssChanged = !macEquals(activeSelfMac, desiredSelfMac) || !macEquals(activeBssid, desiredBssid);
@@ -1135,6 +1139,7 @@ struct WifiAwdlBridge {
     activeFreq = 0;
     activeChannel = 0;
     vdevUp = false;
+    peerHeard = false;
     stats.vdev_up = 0;
     stats.freq_mhz = 0;
     stats.peers_active = 0;
