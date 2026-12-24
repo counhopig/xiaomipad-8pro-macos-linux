@@ -41,6 +41,7 @@ from layout import (
     parse,
     plan,
     show,
+    stock,
     validate,
 )
 from esp import Esp
@@ -502,8 +503,11 @@ class Installer:
             rehook_boot=rehook,
         )
         self.save_state()
-        original = self.table
-        need(parse(self.channel.run('installer-device inspect')) == original, 'GPT changed since planning')
+        self.write_table(self.table, new, cmd)
+        self.finish_install(new)
+
+    def write_table(self, expected, new, cmd):
+        need(parse(self.channel.run('installer-device inspect')) == expected, 'GPT changed since planning')
         if cmd:
             self.channel.run('blockdev --setrw ' + CFG['disk'])
             self.channel.run(shlex.join(cmd))
@@ -511,7 +515,6 @@ class Installer:
             need('No problems found' in checked, 'GPT verification failed; keep backup and stop')
         actual = parse(self.channel.run('installer-device inspect'))
         need(actual == new, 'Written GPT differs from plan')
-        self.finish_install(new)
 
     def reconnect(self, timeout=120):
         if self.channel:
@@ -1396,13 +1399,18 @@ class Installer:
         shutil.rmtree(target)
 
     def restore_android(self):
-        backup, record, original = validate_restore_backup(
+        backup, record, saved = validate_restore_backup(
             backup_dir=self.args.backup, serial=self.args.serial, table=self.table,
             protected_count=len(CFG['protected']), triplet=TRIPLET,
             parse_table=parse, validate_table=validate,
         )
+        need(record.get('android_source'), 'The backup holds no original Android boot')
+        # A backup taken after an earlier macOS install or interrupted repartition is not a stock original;
+        # rebuild the stock table with userdata spanning to the end of the disk.
+        original = stock(saved) if validate(saved).endswith('macos') else saved
+        cmd = commands(self.table, original)
         show(original)
-        self.preview('upload saved gpt.bin to RAM; sgdisk --load-backup=/run/restore-gpt.bin ' + CFG['disk'])
+        self.preview(shlex.join(cmd) if cmd else 'keep the GPT, already the original')
         self.preview('fastboot erase userdata; fastboot erase metadata')
         for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
             self.preview(shlex.join([*self.fb.base, '-S', '256M', 'flash', name, str(backup / 'android' / (name + '.img'))]))
@@ -1410,12 +1418,7 @@ class Installer:
         if not self.apply:
             print('Read-only recovery plan. Add --erase-android to restore and erase Android data.')
             return
-        self.channel.upload(backup / 'gpt.bin', '/run/restore-gpt.bin')
-        need(self.channel.run('sha256sum /run/restore-gpt.bin').split()[0] == record['gpt_sha256'], 'GPT transfer mismatch')
-        self.channel.run('blockdev --setrw ' + CFG['disk'])
-        self.channel.run('sgdisk --load-backup=/run/restore-gpt.bin ' + CFG['disk'])
-        need('No problems found' in self.channel.run('sgdisk --verify ' + CFG['disk']), 'Restored GPT is invalid')
-        need(parse(self.channel.run('installer-device inspect')) == original, 'Restored GPT differs')
+        self.write_table(self.table, original, cmd)
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
         for name in ('userdata', 'metadata'):
@@ -1423,7 +1426,7 @@ class Installer:
         for name in ('init_boot_a', 'vendor_boot_a', 'boot_a'):
             self.fb.flash(name, backup / 'android' / (name + '.img'))
         self.fb.run('reboot')
-        print('Original Android boot and saved GPT restored. Complete Android setup again.')
+        print('Original Android boot and GPT restored. Complete Android setup again.')
         print('This does not recover erased files or old Linux/macOS filesystems. Keep the bootloader unlocked.')
 
 

@@ -3411,14 +3411,75 @@ class Acceptance(unittest.TestCase):
         for apply in (False, True):
             restore = self.app(action='restore-android', apply=apply, table=after)
             restore.args.backup = app.work / 'backup'
-            restore.channel.before = original_table()
             self.run_app(restore)
             if not apply:
                 self.assertFalse(self.writes(restore))
             else:
-                self.assertEqual(restore.channel.table, original_table())
+                # The backup was saved with macOS on disk: Android gets the full stock disk back, not macOS partitions.
+                self.assertEqual(restore.channel.table, stock_table())
                 self.assertEqual([c[-2] for c in restore.fb.commands if 'flash' in c],
                                  ['init_boot_a', 'vendor_boot_a', 'boot_a'])
+
+    def test_restore_stock_table_and_linux_preservation(self):
+        stock_fn = main.stock
+        self.assertEqual(stock_fn(original_table()), stock_table())
+        self.assertEqual(stock_fn(installed_table('macos')), stock_table())
+        self.assertEqual(len(stock_fn(original_table()).parts), len(CFG['protected']) + 1)
+
+        def make_app(work_name, **kwargs):
+            inst = self.app(**kwargs)
+            inst.work = inst.args.work = self.root / work_name
+            return inst
+
+        # Backup taken on a Linux-only table (no macOS) preserves Linux partitions and attribute flags.
+        base = original_table()
+        linux_end = base.last
+        linux = replace(
+            base,
+            parts=[
+                *base.parts[:34],
+                replace(base.parts[34], flags='0000000000000004'),
+                replace(base.parts[35], last=linux_end, flags='0000000000000008'),
+            ],
+        )
+        self.assertEqual(main.validate(linux), 'linux')
+        first = make_app('restore-linux', apply=True, table=linux)
+        self.run_app(first)
+        restore = make_app('restore-linux-run', action='restore-android', apply=True, table=first.channel.table)
+        restore.args.backup = first.work / 'backup'
+        self.run_app(restore)
+        self.assertEqual(restore.channel.table, linux)
+
+        # Backup taken after a macOS-only install restores full stock userdata (no macOS partitions left).
+        macos_only = installed_table('macos')
+        self.assertEqual(main.validate(macos_only), 'macos')
+        second = make_app('restore-macos-saved', apply=True, layout='macos', table=macos_only)
+        second.args.android_backup = first.work / 'backup/android'
+        self.run_app(second)
+        restore_macos = make_app('restore-macos-run', action='restore-android', apply=True, table=second.channel.table)
+        restore_macos.args.backup = second.work / 'backup'
+        self.run_app(restore_macos)
+        self.assertEqual(restore_macos.channel.table, stock_table())
+
+        # Repeating restore when live GPT is already stock emits no sgdisk rewrite and still flashes the triplet.
+        retry = make_app('restore-retry', action='restore-android', apply=True, table=stock_table())
+        retry.args.backup = second.work / 'backup'
+        self.run_app(retry)
+        self.assertEqual(retry.channel.table, stock_table())
+        self.assertFalse(any(c.startswith('sgdisk --set-alignment=') for c in retry.channel.commands))
+        self.assertEqual([c[-2] for c in retry.fb.commands if 'flash' in c],
+                         ['init_boot_a', 'vendor_boot_a', 'boot_a'])
+
+        # Backup missing android_source is rejected.
+        bad_backup = self.root / 'bad-backup'
+        shutil.copytree(second.work / 'backup', bad_backup)
+        rec = json.loads((bad_backup / 'backup.json').read_text())
+        rec.pop('android_source', None)
+        (bad_backup / 'backup.json').write_text(json.dumps(rec))
+        refused = make_app('restore-no-source', action='restore-android', apply=False, table=stock_table())
+        refused.args.backup = bad_backup
+        with self.assertRaisesRegex(ValueError, 'no original Android boot'):
+            self.run_app(refused)
 
     def test_esp_install_files_same_basename_distinct_paths(self):
         self.enterContext(contextlib.redirect_stdout(self.log))

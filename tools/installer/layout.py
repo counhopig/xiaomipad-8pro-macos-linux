@@ -206,6 +206,11 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
     return Table(table.sectors, table.last, table.guid, parts)
 
 
+def stock(table):
+    """TABLE as a tablet leaves the factory: userdata last, to the end of the disk."""
+    return replace(table, parts=table.parts[:PROTECTED_COUNT] + [replace(table.part('userdata'), last=table.last)])
+
+
 def keep_partitions(old, new):
     """NEW for an installation that keeps Android and Linux: OLD as it is, unique GUIDs and attributes included; refused
     when NEW would move or change any partition."""
@@ -222,8 +227,8 @@ def keep_partitions(old, new):
 
 
 def commands(old, new):
-    """Use the distribution GPT writer; rewrite the entries from the first one after the protected fourteen that
-    changes, and preserve userdata identity and flags. None when the table stays as it is."""
+    """Use the distribution GPT writer; rewrite the entries from the first one after the protected prefix that
+    changes, with the identity and flags NEW gives them. None when the table stays as it is."""
     same = PROTECTED_COUNT
     while same < min(len(old.parts), len(new.parts)) and old.parts[same] == new.parts[same]:
         same += 1
@@ -233,11 +238,9 @@ def commands(old, new):
     cmd += [f'--delete={p.number}' for p in old.parts[same:]]
     for p in new.parts[same:]:
         cmd += [f'--new={p.number}:{p.first}:{p.last}', f'--typecode={p.number}:{p.kind}',
-                f'--change-name={p.number}:{p.name}']
+                f'--change-name={p.number}:{p.name}', f'--attributes={p.number}:=:0x{p.flags}']
         if p.guid:
             cmd += [f'--partition-guid={p.number}:{p.guid}']
-        if p.name == 'userdata':
-            cmd += [f'--attributes={p.number}:=:0x{p.flags}']
     return cmd + [CFG['disk']]
 
 
