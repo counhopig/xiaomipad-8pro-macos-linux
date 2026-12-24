@@ -27,6 +27,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config  # noqa: E402
+import esp as esp_mod  # noqa: E402
 import identity  # noqa: E402
 import main  # noqa: E402
 import sensors  # noqa: E402
@@ -2493,8 +2494,11 @@ class Acceptance(unittest.TestCase):
             return orig_run(command, **kwargs)
 
         app.channel.run = fail_on_mv
-        with self.assertRaisesRegex(RuntimeError, 'injected ESP write error'):
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaisesRegex(RuntimeError, 'injected ESP write error'):
             self.run_app(app)
+        self.assertIn('warning: failed to clean up staged files', stderr.getvalue())
+        self.assertIn('cleanup failure must not mask original error', stderr.getvalue())
         self.assertFalse([p for p in app.channel.files if p.startswith('/run/') and p.endswith('.NEW')])
 
     def test_update_interrupted_after_version_write(self):
@@ -2892,6 +2896,166 @@ class Acceptance(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'simulated write failure'):
             esp.install_files([(file_a, 'EFI/A/test.bin'), (file_b, 'EFI/B/test.bin')])
         self.assertFalse(any(p.startswith('/run/stage-') for p in channel.files))
+
+    def test_esp_quotes_shell_metacharacters(self):
+        mp = "/run/esp dir;id"
+        dev = "/dev/esp;echo x"
+        disk = "/dev/sda $(id)"
+        rel = "EFI/BAD;id/file name.bin"
+        rel_cmd = "EFI/$(touch /tmp/pwn)/it's.bin"
+        commands_seen = []
+        downloads = []
+        uploads = []
+        data = b'quoted-payload'
+        digest = sha(data)
+
+        class RecordingChannel:
+            def run(self, command):
+                commands_seen.append(command)
+                if command.startswith('blockdev --getro '):
+                    return '1'
+                if command.startswith('if [ -f '):
+                    return 'present'
+                if command.startswith('sha256sum '):
+                    return digest + '  -'
+                return ''
+
+            def download(self, remote, local):
+                downloads.append(remote)
+                Path(local).write_bytes(data)
+
+            def upload(self, local, remote):
+                uploads.append(remote)
+
+        esp = main.Esp(RecordingChannel(), dev, disk, mountpoint=mp)
+        with esp.mount_ro():
+            self.assertTrue(esp.exists(rel))
+            esp.fetch(rel, self.root / 'fetched.bin')
+        with esp.mount_rw():
+            esp.write_bytes(rel, data, mount=False)
+            esp.remove([rel], mount=False)
+        src = self.root / 'src.bin'
+        src.write_bytes(data)
+        esp.install_files([(src, rel_cmd)])
+
+        q_mp = shlex.quote(mp)
+        q_dev = shlex.quote(dev)
+        q_disk = shlex.quote(disk)
+        q_rel = shlex.quote(f'{mp}/{rel}')
+        q_rel_new = shlex.quote(f'{mp}/{rel}.NEW')
+        q_rel_parent = shlex.quote(f'{mp}/EFI/BAD;id')
+        q_staged = shlex.quote('/run/file name.bin.NEW')
+        q_cmd = shlex.quote(f'{mp}/{rel_cmd}')
+        q_cmd_new = shlex.quote(f'{mp}/{rel_cmd}.NEW')
+        q_cmd_parent = shlex.quote(f'{mp}/EFI/$(touch /tmp/pwn)')
+        q_cmd_staged = shlex.quote("/run/stage-0-it's.bin")
+
+        self.assertIn(f'mkdir -p {q_mp} && mount -t vfat -o ro {q_dev} {q_mp}', commands_seen)
+        self.assertIn(f'umount {q_mp}', commands_seen)
+        self.assertIn(f'blockdev --getro {q_disk}', commands_seen)
+        self.assertIn(f'blockdev --setrw {q_disk}', commands_seen)
+        self.assertIn(f'blockdev --setro {q_disk}', commands_seen)
+        self.assertIn(f'mkdir -p {q_mp} && mount -t vfat -o rw {q_dev} {q_mp}', commands_seen)
+        self.assertIn(f'if [ -f {q_rel} ]; then echo present; fi', commands_seen)
+        self.assertIn(f'sha256sum {q_rel}', commands_seen)
+        self.assertIn(f'sha256sum {q_staged}', commands_seen)
+        self.assertIn(f'mkdir -p {q_rel_parent}', commands_seen)
+        self.assertIn(f'cp {q_staged} {q_rel_new} && sync && mv {q_rel_new} {q_rel} && sync', commands_seen)
+        self.assertIn(f'rm -f {q_staged}', commands_seen)
+        self.assertIn(f'rm -f {q_rel} && sync', commands_seen)
+        self.assertIn(f'sha256sum {q_cmd_staged}', commands_seen)
+        self.assertIn(f'mkdir -p {q_cmd_parent}', commands_seen)
+        self.assertIn(f'cp {q_cmd_staged} {q_cmd_new} && sync && mv {q_cmd_new} {q_cmd} && sync', commands_seen)
+        self.assertIn(f'sha256sum {q_cmd}', commands_seen)
+        self.assertIn(f'rm -f {q_cmd_staged}', commands_seen)
+        self.assertEqual(downloads, [f'{mp}/{rel}'])
+        self.assertEqual(uploads, ['/run/file name.bin.NEW', "/run/stage-0-it's.bin"])
+
+        for bad_rel in (
+            '',
+            '.',
+            '..',
+            '/etc/passwd',
+            '../escape',
+            'EFI/../escape',
+            'EFI/.',
+            'EFI/./file.bin',
+            'EFI//file.bin',
+            'EFI/file.bin/',
+            'EFI/nul\x00file.bin',
+            'EFI/nl\nfile.bin',
+            'EFI/cr\rfile.bin',
+        ):
+            with self.subTest(bad_rel=bad_rel):
+                with self.assertRaises(ValueError):
+                    esp_mod._remote_rel_path(mp, bad_rel)
+                with self.assertRaises(ValueError):
+                    esp.exists(bad_rel)
+                with self.assertRaises(ValueError):
+                    esp.fetch(bad_rel, self.root / 'unused.bin')
+                with self.assertRaises(ValueError):
+                    esp.write_bytes(bad_rel, data, mount=False)
+                with self.assertRaises(ValueError):
+                    esp.install_files([(src, bad_rel)])
+                with self.assertRaises(ValueError):
+                    esp.remove([bad_rel], mount=False)
+
+        for bad_ch in ('\x00', '\n', '\r'):
+            with self.subTest(bad_mountpoint_char=bad_ch):
+                with self.assertRaises(ValueError):
+                    esp_mod._remote_rel_path(f'/run/esp{bad_ch}x', 'EFI/A/file.bin')
+                with self.assertRaises(ValueError):
+                    main.Esp(RecordingChannel(), dev, disk, mountpoint=f'/run/esp{bad_ch}x')
+            with self.subTest(bad_device_char=bad_ch):
+                with self.assertRaises(ValueError):
+                    main.Esp(RecordingChannel(), f'/dev/esp{bad_ch}x', disk, mountpoint=mp)
+            with self.subTest(bad_disk_char=bad_ch):
+                with self.assertRaises(ValueError):
+                    main.Esp(RecordingChannel(), dev, f'/dev/sda{bad_ch}x', mountpoint=mp)
+
+    def test_esp_warns_on_cleanup_errors_without_masking(self):
+        self.enterContext(contextlib.redirect_stdout(self.log))
+        data = b'esp-cleanup-warning-test'
+        src = self.root / 'cleanup.bin'
+        src.write_bytes(data)
+
+        # Esp.write_bytes
+        channel = self.app().channel
+        orig_run = channel.run
+
+        def fail_write_and_cleanup(command):
+            if 'EFI/A/one.bin.NEW' in command:
+                raise RuntimeError('primary write_bytes error')
+            if command.startswith('rm -f /run/one.bin.NEW'):
+                raise RuntimeError('write_bytes cleanup error')
+            return orig_run(command)
+
+        channel.run = fail_write_and_cleanup
+        esp = main.Esp(channel, '/dev/esp', CFG['disk'])
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr), self.assertRaisesRegex(RuntimeError, 'primary write_bytes error'):
+            esp.write_bytes('EFI/A/one.bin', data)
+        self.assertIn('warning: failed to clean up staged ESP file', stderr.getvalue())
+        self.assertIn('write_bytes cleanup error', stderr.getvalue())
+
+        # Esp.install_files
+        channel2 = self.app().channel
+        orig_run2 = channel2.run
+
+        def fail_install_and_cleanup(command):
+            if 'EFI/B/two.bin.NEW' in command:
+                raise RuntimeError('primary install_files error')
+            if command.startswith('rm -f /run/stage-0-two.bin'):
+                raise RuntimeError('install_files cleanup error')
+            return orig_run2(command)
+
+        channel2.run = fail_install_and_cleanup
+        esp2 = main.Esp(channel2, '/dev/esp', CFG['disk'])
+        stderr2 = io.StringIO()
+        with contextlib.redirect_stderr(stderr2), self.assertRaisesRegex(RuntimeError, 'primary install_files error'):
+            esp2.install_files([(src, 'EFI/B/two.bin')])
+        self.assertIn('warning: failed to clean up staged ESP file(s)', stderr2.getvalue())
+        self.assertIn('install_files cleanup error', stderr2.getvalue())
 
     def test_installer_device_unmounts_on_success_and_failure(self):
         script_src = REPO / 'boot/installer/device'

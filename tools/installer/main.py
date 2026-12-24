@@ -940,7 +940,7 @@ class Installer:
             changed = []
             rotate_prev_id = False
             for role, rel, prev_rel in base_managed:
-                live_sha = self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] if esp.exists(rel) else None
+                live_sha = self.channel.run(f'sha256sum {shlex.quote(f"/run/esp/{rel}")}').split()[0] if esp.exists(rel) else None
                 if live_sha == self.manifest['files'][role]['sha256']:
                     continue
                 if live_sha is None or (role == 'payload' and decision.drop_prev):
@@ -1109,26 +1109,35 @@ class Installer:
                     staged = '/run/' + PurePosixPath(rel).name + '.NEW'
                     staged_files.append(staged)
                     self.channel.upload(self.file(role), staged)
-                    need(self.channel.run('sha256sum ' + staged).split()[0] == self.manifest['files'][role]['sha256'],
+                    need(self.channel.run('sha256sum ' + shlex.quote(staged)).split()[0] == self.manifest['files'][role]['sha256'],
                          f'{rel} transfer mismatch')
                 with esp.mount_rw():
                     if changed:
                         self.channel.run('mkdir -p /run/esp/EFI/DARWIN /run/esp/EFI/UniXNU')
                         for role, rel, prev_rel, _ in changed:
                             staged = '/run/' + PurePosixPath(rel).name + '.NEW'
+                            dst = '/run/esp/' + rel
+                            dst_new = dst + '.NEW'
+                            q_staged = shlex.quote(staged)
+                            q_dst = shlex.quote(dst)
+                            q_dst_new = shlex.quote(dst_new)
                             if prev_rel:
+                                prev = '/run/esp/' + prev_rel
+                                prev_new = prev + '.NEW'
+                                q_prev = shlex.quote(prev)
+                                q_prev_new = shlex.quote(prev_new)
                                 self.channel.run(
-                                    f'cp /run/esp/{rel} /run/esp/{prev_rel}.NEW && sync && '
-                                    f'mv /run/esp/{prev_rel}.NEW /run/esp/{prev_rel} && sync'
+                                    f'cp {q_dst} {q_prev_new} && sync && '
+                                    f'mv {q_prev_new} {q_prev} && sync'
                                 )
                                 if role == 'payload' and rotate_prev_id:
                                     esp.write_bytes(
                                         BOOT_PREV_ID, (code.lower() + '\n').encode('ascii'), mount=False
                                     )
                             self.channel.run(
-                                f'cp {staged} /run/esp/{rel}.NEW && sync && mv /run/esp/{rel}.NEW /run/esp/{rel} && sync'
+                                f'cp {q_staged} {q_dst_new} && sync && mv {q_dst_new} {q_dst} && sync'
                             )
-                            need(self.channel.run(f'sha256sum /run/esp/{rel}').split()[0] ==
+                            need(self.channel.run(f'sha256sum {q_dst}').split()[0] ==
                                  self.manifest['files'][role]['sha256'], f'{rel} update readback mismatch')
                     if to_remove:
                         esp.remove(to_remove, mount=False)
@@ -1136,8 +1145,8 @@ class Installer:
                 if staged_files:
                     try:
                         self.channel.run('rm -f ' + ' '.join(shlex.quote(p) for p in staged_files))
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print(f'warning: failed to clean up staged files: {exc}', file=sys.stderr)
 
         if will_mutate:
             self._write_update_txn('ESP_COMMITTED', esp_device, replace_system=drop_prev, previous_root_code=code)
