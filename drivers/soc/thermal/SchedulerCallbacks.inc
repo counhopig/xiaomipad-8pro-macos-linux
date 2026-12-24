@@ -53,13 +53,13 @@ bool interactiveFloorEligible(const struct perfcontrol_thread_data *thread) {
            thread->perfctl_class != PERFCONTROL_CLASS_UTILITY;
 }
 void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
-                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible) {
+                     governor::ThreadLoad *off, governor::ThreadLoad *on, bool floorEligible, uint64_t onWait) {
     const int8_t d = cpu < governor::Tracker::kCores ? schedState.coreDomain[cpu] : -1;
     const uint32_t curKhz = d >= 0 ? __atomic_load_n(&schedState.curKhz[d], __ATOMIC_RELAXED) : 0;
     const uint32_t maxKhz = d >= 0 ? schedState.maxKhz[d] : 0;
     const bool quantum = event == QUANTUM_EXPIRY;
     // A quantum continues the same run. liveKhz() projects it from the last real switch.
-    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible);
+    if (!quantum) tracker.contextSwitch(cpu, timestamp, off, on, curKhz, maxKhz, floorEligible, onWait);
     if (d < 0 || !schedState.domains[d].count ||
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
@@ -104,14 +104,14 @@ void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, ui
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     updateFrequency(event, cpu, timestamp, threadLoad(offcore), threadLoad(oncore),
-                    interactiveFloorEligible(oncore));
+                    interactiveFloorEligible(oncore), oncore ? oncore->scheduling_latency_at_same_basepri : 0);
 }
 void stateUpdate(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t,
                  struct perfcontrol_thread_data *thread, uint64_t *) {
     CallbackScope scope;
     if (!scope.accepts(timestamp)) return;
     if (event == QUANTUM_EXPIRY && threadLoad(thread))
-        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false);
+        updateFrequency(event, cpu, timestamp, nullptr, nullptr, false, 0);
 }
 void boostInputNow() {
     CallbackScope scope;

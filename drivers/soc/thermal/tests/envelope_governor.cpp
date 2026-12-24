@@ -714,5 +714,6 @@ int main()
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     testCpuDdrVoterAndVote();
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
+    registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
     return 0;
 }

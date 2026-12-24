@@ -14,7 +14,7 @@ enum {
     PERFCONTROL_CLASS_ABOVEUI = 8,
     SCHED_PERFCONTROL_CALLBACKS_VERSION_5 = 5,
 };
-struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; };
+struct perfcontrol_thread_data { int perfctl_class; void *perfctl_state; uint64_t scheduling_latency_at_same_basepri = 0; };
 struct perfcontrol_cpu_counters {};
 struct sched_perfcontrol_callbacks {
     unsigned version;
@@ -481,6 +481,35 @@ void testShortBurstIdleDropWithoutStuckClock()
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &idleT, nullptr, nullptr);
     CHECK(schedState.sched[0].nextLevel == 0);
     CHECK(hw.mmio == perf.levels[0].key);
+}
+
+void testEstimateFallsPerSleepNotPerPreemption()
+{
+    TestDomain hw;
+    constexpr uint32_t est = (governor::kUtilOne * 85) / 100, low = governor::kUtilOne / 32;
+    governor::ThreadLoad heavy{10000, low, low, est, 0}, other{10000, low, low, 0, 0};
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+    perfcontrol_thread_data heavyT{PERFCONTROL_CLASS_NONUI, &heavy}, otherT{PERFCONTROL_CLASS_KERNEL, &other};
+    clockNow = 200000;
+    heavyT.scheduling_latency_at_same_basepri = clockNow - heavy.stamp;   // runnable since it left the core
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
+    for (unsigned i = 0; i < 4; ++i) {
+        clockNow += 100;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &heavyT, &otherT, nullptr, nullptr);
+        clockNow += 300;
+        heavyT.scheduling_latency_at_same_basepri = 300;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &otherT, &heavyT, nullptr, nullptr);
+    }
+    CHECK(heavy.fiEst == est);
+
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &heavyT, &idleT, nullptr, nullptr);
+    const uint32_t left = heavy.fiUtil;
+    CHECK(left < est / 2);
+    clockNow += 10000;
+    heavyT.scheduling_latency_at_same_basepri = 10;   // woken 10 us ago
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
+    CHECK(heavy.fiEst == est - ((est - left) >> 2));
 }
 
 }  // namespace registered_callbacks
