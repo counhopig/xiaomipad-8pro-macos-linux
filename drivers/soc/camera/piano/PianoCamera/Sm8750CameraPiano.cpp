@@ -1909,6 +1909,7 @@ class Sm8750CameraUserClient : public IOUserClient {
  private:
   IOReturn liveMethod(uint32_t selector, IOExternalMethodArguments *a);
   IOReturn focusMethod(uint32_t selector, IOExternalMethodArguments *a);
+  bool waitForWake();
   IOReturn startLive(const PianoCameraLiveStartArgs &args);
   IOBufferMemoryDescriptor *ring_ = nullptr;
   uint64_t token_ = 0;
@@ -1955,6 +1956,7 @@ IOReturn Sm8750CameraUserClient::clientClose()
   if (!gServeLock) return kIOReturnNotReady;
   IOLockLock(gServeLock);
   closed_ = true;
+  IOLockWakeup(gServeLock, &gSuspended, false);
   if (token_ && token_ == gLiveToken && gLiveRing.active) cancelLiveLocked();
   IOLockUnlock(gServeLock);
   if (!isInactive()) terminate();
@@ -1965,6 +1967,15 @@ void Sm8750CameraUserClient::free()
 {
   if (ring_) ring_->release();
   IOUserClient::free();
+}
+
+// Under gServeLock. A start during a system sleep waits for the wake: busy tells a client that another stream runs, and the
+// CoreMediaIO extension, reopening the stream the sleep ended, gives up on it.
+bool Sm8750CameraUserClient::waitForWake()
+{
+  while (gSuspended && !closed_)
+    if (IOLockSleep(gServeLock, &gSuspended, THREAD_ABORTSAFE) != THREAD_AWAKENED) return false;
+  return !closed_;
 }
 
 IOReturn Sm8750CameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
@@ -1997,9 +2008,13 @@ IOReturn Sm8750CameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
          args.sensor, from, ready ? "ready" : "refused", (unsigned long long)(waitedNs / 1000000), gLiveStatus.state,
          gLiveStatus.cleanOff, (unsigned long long)gLiveStatus.produced, gHardwareUnsafe);
   }
-  if (closed_ || token_ || gRequestPending || gLiveRing.busy() || !gServing || gSuspended || gHardwareUnsafe) {
-    note("abi2 start failed sensor=%u step=arbitration closed=%u token=%llu pending=%u active=%u serving=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveRing.busy(), gServing, gSuspended, gHardwareUnsafe,
+  if (!waitForWake()) {
+    IOLockUnlock(gServeLock);
+    return kIOReturnAborted;
+  }
+  if (token_ || gRequestPending || gLiveRing.busy() || !gServing || gHardwareUnsafe) {
+    note("abi2 start failed sensor=%u step=arbitration token=%llu pending=%u active=%u serving=%u unsafe=%u result=%#x",
+         args.sensor, (unsigned long long)token_, gRequestPending, gLiveRing.busy(), gServing, gHardwareUnsafe,
          kIOReturnBusy);
     IOLockUnlock(gServeLock);
     return kIOReturnBusy;
@@ -2022,9 +2037,14 @@ IOReturn Sm8750CameraUserClient::startLive(const PianoCameraLiveStartArgs &args)
   // A new mapping can be read even before the first lease.
   memset(ring->getBytesNoCopy(), 0, ringBytes);
   IOLockLock(gServeLock);
-  if (closed_ || token_ || gRequestPending || gLiveRing.busy() || gSuspended || gHardwareUnsafe) {
-    note("abi2 start failed sensor=%u step=publish-arbitration closed=%u token=%llu pending=%u active=%u suspended=%u unsafe=%u result=%#x",
-         args.sensor, closed_, (unsigned long long)token_, gRequestPending, gLiveRing.busy(), gSuspended, gHardwareUnsafe, kIOReturnBusy);
+  if (!waitForWake()) {
+    IOLockUnlock(gServeLock);
+    ring->release();
+    return kIOReturnAborted;
+  }
+  if (token_ || gRequestPending || gLiveRing.busy() || gHardwareUnsafe) {
+    note("abi2 start failed sensor=%u step=publish-arbitration token=%llu pending=%u active=%u unsafe=%u result=%#x",
+         args.sensor, (unsigned long long)token_, gRequestPending, gLiveRing.busy(), gHardwareUnsafe, kIOReturnBusy);
     IOLockUnlock(gServeLock);
     ring->release();
     return kIOReturnBusy;
@@ -2264,6 +2284,7 @@ IOReturn Sm8750Camera::setPowerState(unsigned long state, IOService *)
   if (gServeLock) {
     IOLockLock(gServeLock);
     gSuspended = off;
+    if (!off) IOLockWakeup(gServeLock, &gSuspended, false);
     if (off && gLiveRing.active) cancelLiveLocked();
     IOLockUnlock(gServeLock);
   }

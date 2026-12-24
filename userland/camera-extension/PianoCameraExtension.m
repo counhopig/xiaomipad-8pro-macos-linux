@@ -337,9 +337,23 @@ static IOReturn liveCall(io_connect_t connection, uint32_t op, const void *in, s
   return !result && actual != size ? kIOReturnBadArgument : result;
 }
 
+// AVFoundation error codes (AVError.h) without linking AVFoundation.
+enum {
+  kPianoAVErrorOutOfMemory = -11801,
+  kPianoAVErrorDeviceNotConnected = -11814,
+  kPianoAVErrorDeviceInUseByAnotherApplication = -11815,
+};
+
 static BOOL ioResult(IOReturn status, NSError **outError)
 {
-  if (status && outError) *outError = [NSError errorWithDomain:NSMachErrorDomain code:status userInfo:nil];
+  if (status && outError) {
+    NSInteger avCode = 0;
+    if (status == kIOReturnBusy) avCode = kPianoAVErrorDeviceInUseByAnotherApplication;
+    else if (status == kIOReturnNotFound) avCode = kPianoAVErrorDeviceNotConnected;
+    else if (status == kIOReturnNoMemory) avCode = kPianoAVErrorOutOfMemory;
+    if (avCode) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:avCode userInfo:nil];
+    else *outError = [NSError errorWithDomain:NSMachErrorDomain code:status userInfo:nil];
+  }
   return status == kIOReturnSuccess;
 }
 
@@ -842,14 +856,21 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
 @property(nonatomic, strong) CMIOExtensionDevice *device;
 @property(nonatomic, strong) PianoStreamSource *streamSource;
 - (instancetype)initWithName:(NSString *)name identifier:(NSString *)identifier sensor:(uint32_t)sensor
-                        width:(int32_t)width height:(int32_t)height;
+                        width:(int32_t)width height:(int32_t)height transportType:(uint32_t)transportType
+            canBeDefaultInput:(BOOL)canBeDefaultInput;
 @end
 
-@implementation PianoDeviceSource
+@implementation PianoDeviceSource {
+  uint32_t _transportType;
+  BOOL _canBeDefaultInput;
+}
 - (instancetype)initWithName:(NSString *)name identifier:(NSString *)identifier sensor:(uint32_t)sensor
-                        width:(int32_t)width height:(int32_t)height
+                        width:(int32_t)width height:(int32_t)height transportType:(uint32_t)transportType
+            canBeDefaultInput:(BOOL)canBeDefaultInput
 {
   if (!(self = [super init])) return nil;
+  _transportType = transportType;
+  _canBeDefaultInput = canBeDefaultInput;
   NSUUID *deviceID = [[NSUUID alloc] initWithUUIDString:identifier];
   NSString *streamIdentifier = [identifier stringByReplacingOccurrencesOfString:@"50494E4F00" withString:@"50494E4F01"];
   NSUUID *streamID = [[NSUUID alloc] initWithUUIDString:streamIdentifier];
@@ -869,14 +890,21 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
 
 - (NSSet<CMIOExtensionProperty> *)availableProperties
 {
-  return [NSSet setWithObjects:CMIOExtensionPropertyDeviceTransportType, CMIOExtensionPropertyDeviceModel, nil];
+  return [NSSet setWithObjects:CMIOExtensionPropertyDeviceTransportType, CMIOExtensionPropertyDeviceModel,
+                               CMIOExtensionPropertyDeviceCanBeDefaultInputDevice, nil];
 }
 
 - (CMIOExtensionDeviceProperties *)devicePropertiesForProperties:(NSSet<CMIOExtensionProperty> *)properties error:(NSError **)outError
 {
   CMIOExtensionDeviceProperties *p = [CMIOExtensionDeviceProperties devicePropertiesWithDictionary:@{}];
-  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) p.transportType = @((uint32_t)'bltn');   // built in (kIOAudioDeviceTransportTypeBuiltIn)
+  if ([properties containsObject:CMIOExtensionPropertyDeviceTransportType]) p.transportType = @(_transportType);
   if ([properties containsObject:CMIOExtensionPropertyDeviceModel]) p.model = @"Xiaomi Pad 8 Pro";
+  if ([properties containsObject:CMIOExtensionPropertyDeviceCanBeDefaultInputDevice]) {
+    [p setPropertyState:[CMIOExtensionPropertyState
+                            propertyStateWithValue:@(_canBeDefaultInput)
+                                        attributes:CMIOExtensionPropertyAttributes.readOnlyPropertyAttribute]
+            forProperty:CMIOExtensionPropertyDeviceCanBeDefaultInputDevice];
+  }
   return p;
 }
 
@@ -939,16 +967,21 @@ static BOOL kextLiveReady(void)
   gPix = kextPixelPath();
   os_log(gLog, "camera source mode pix=%u (%{public}s)", gPix,
          gPix ? "hardware ISP NV12 1920x1080 at 30 fps, 420f BT.601" : "RAW10 with the CPU ISP, about 15 fps");
+  // Mark Front Camera 'bltn' + default-eligible and Rear/Pattern 'othr' + non-default so AVFCapture
+  // and CoreMediaIO deterministically select Front Camera instead of hash-ordered Rear Camera.
   PianoDeviceSource *front = [[PianoDeviceSource alloc] initWithName:PIANO_FRONT_NAME identifier:PIANO_FRONT_ID
-      sensor:kPianoCameraFront width:kPianoFrontWidth / 2 height:kPianoFrontHeight / 2];
+      sensor:kPianoCameraFront width:kPianoFrontWidth / 2 height:kPianoFrontHeight / 2
+      transportType:(uint32_t)'bltn' canBeDefaultInput:YES];
   PianoDeviceSource *rear = [[PianoDeviceSource alloc] initWithName:PIANO_REAR_NAME identifier:PIANO_REAR_ID
-      sensor:kPianoCameraRear width:kPianoRearWidth / 2 height:kPianoRearHeight / 2];
+      sensor:kPianoCameraRear width:kPianoRearWidth / 2 height:kPianoRearHeight / 2
+      transportType:(uint32_t)'othr' canBeDefaultInput:NO];
   if (!front || !rear) return nil;
   const BOOL testEnabled = publishTestCamera();
   NSMutableArray *sources = [NSMutableArray arrayWithObjects:front, rear, nil];
   if (testEnabled) {
     PianoDeviceSource *pattern = [[PianoDeviceSource alloc] initWithName:PIANO_PATTERN_NAME
-                                       identifier:PIANO_PATTERN_ID sensor:0 width:1280 height:720];
+                                       identifier:PIANO_PATTERN_ID sensor:0 width:1280 height:720
+                                       transportType:(uint32_t)'othr' canBeDefaultInput:NO];
     if (!pattern) return nil;
     [sources addObject:pattern];
   }
