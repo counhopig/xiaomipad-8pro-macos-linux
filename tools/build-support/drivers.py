@@ -387,22 +387,23 @@ def software_aes():
                    descriptor=crypto / 'SoftwareAES.json')
 
 
-def storage_group(persistent=False):
+def storage_common_group():
     platform_standin()
-    storage_driver(persistent=persistent)
     compile_driver('NativeRamBlock', [DRIVERS / 'common/ramblock/NativeRamBlock.cpp'],
                    [INCLUDE, WORK / 'out/x12377/xnu-m/osfmk'], ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'],
                    descriptor=DRIVERS / 'common/ramblock/NativeRamBlock.json')
-    # drivers/common, like the storage drivers: the same stamp (tools/build storage_version) covers it.
+    # drivers/common, covered by tools/build storage_common_version.
     software_aes()
     run(sys.executable, DRIVERS / 'common/boot-mailbox/compile.py')
 
 
 def run_group(name):
-    if name == 'storage-ro':
-        storage_group(persistent=False)
-    elif name == 'storage-rw':
-        storage_group(persistent=True)
+    if name == 'storage-common':
+        storage_common_group()
+    elif name == 'ufs-ro':
+        storage_driver(persistent=False)
+    elif name == 'ufs-rw':
+        storage_driver(persistent=True)
     elif name == 'backlight':
         backlight()
     elif name == 'touch':

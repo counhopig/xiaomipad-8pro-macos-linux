@@ -926,11 +926,13 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         u0 = build_mod['usb_version']()
-        st0 = build_mod['storage_version']()
+        sc0 = build_mod['storage_common_version']()
+        ufs0 = build_mod['ufs_version']()
         p = repo / 'drivers/common/smmu/DramStage1.h'
         p.write_text(p.read_text() + '\n// smmu test\n')
         self.assertNotEqual(build_mod['usb_version'](), u0)
-        self.assertNotEqual(build_mod['storage_version'](), st0)
+        self.assertNotEqual(build_mod['storage_common_version'](), sc0)
+        self.assertNotEqual(build_mod['ufs_version'](), ufs0)
 
     def test_bluetooth_key_tracks_sources_and_ignores_tests(self):
         repo = cloned_repo(self.root, ['tools', 'drivers', 'pins'])
@@ -1105,7 +1107,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
     def test_storage_key_tracks_platform_keystore(self):
         repo = cloned_repo(self.root, ['tools', 'drivers', 'pins'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
-        st0 = build_mod['storage_version']()
+        sc0 = build_mod['storage_common_version']()
+        ufs0 = build_mod['ufs_version']()
         for rel in (
             'drivers/common/platform/KeyStoreStandIn.cpp',
             'drivers/common/platform/ARMPlatformStandIn.json',
@@ -1115,9 +1118,17 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p = repo / rel
             orig = p.read_text()
             p.write_text(orig + '\n')
-            self.assertNotEqual(build_mod['storage_version'](), st0, f'{rel} did not invalidate storage_version()')
+            self.assertNotEqual(build_mod['storage_common_version'](), sc0, f'{rel} did not invalidate storage_common_version()')
+            self.assertEqual(build_mod['ufs_version'](), ufs0, f'{rel} unexpectedly invalidated ufs_version()')
             p.write_text(orig)
-        self.assertEqual(build_mod['storage_version'](), st0)
+        self.assertEqual(build_mod['storage_common_version'](), sc0)
+        ufs_src = repo / 'drivers/soc/ufs/NativeUfs.cpp'
+        orig_ufs = ufs_src.read_text()
+        ufs_src.write_text(orig_ufs + '\n')
+        self.assertNotEqual(build_mod['ufs_version'](), ufs0)
+        self.assertEqual(build_mod['storage_common_version'](), sc0)
+        ufs_src.write_text(orig_ufs)
+        self.assertEqual(build_mod['ufs_version'](), ufs0)
 
     def test_piano_gpu_firmware_inputs(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
@@ -1304,16 +1315,18 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         fw0_ram = build_mod['firmware_version'](False)
         fw0_esp = build_mod['firmware_version'](True)
-        st0 = build_mod['storage_version']()
+        sc0 = build_mod['storage_common_version']()
         u0 = util_mod['version']()
         self.assertNotEqual(fw0_ram, fw0_esp)
         self.assertIn('PianoBootMailbox', col_mod['MODULES'])
         self.assertIn('usr/local/bin/boot-switch', util_mod['BINARIES'])
         self.assertIn('usr/local/bin/boot-switch', util_mod['REQUIRED'])
-        for persistent in (False, True):
-            art_names = [rel for rel, _ in build_mod['_driver_artifacts'](self.root / 'out', 'storage', persistent)]
-            self.assertIn('native-kexts/PianoBootMailbox', art_names)
-            self.assertIn('native-kexts/PianoBootMailbox.json', art_names)
+        common_arts = [rel for rel, _ in build_mod['_driver_artifacts'](self.root / 'out', 'storage-common', False)]
+        self.assertIn('PianoBootMailbox', common_arts)
+        self.assertIn('PianoBootMailbox.json', common_arts)
+        for persistent, prefix in ((False, 'native-kexts'), (True, 'persistent-kexts')):
+            ufs_arts = [rel for rel, _ in build_mod['_driver_artifacts'](self.root / 'out', 'ufs', persistent)]
+            self.assertEqual(ufs_arts, [f'{prefix}/NativeUfs', f'{prefix}/NativeUfs.json'])
 
         shared_fw_files = [
             'pins/firmware.lock.toml',
@@ -1414,7 +1427,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             kc_mod['write_identity_with_tail'](board_file, id_out, None, persistent=False)
         board_file.write_text(orig_board)
 
-        # Boot-mailbox kext and boot-switch utility inputs invalidate storage_version() / utilities.version().
+        # Boot-mailbox kext and boot-switch utility inputs invalidate storage_common_version() / utilities.version().
         col0 = build_mod['collection_link_version'](False, '0' * 64, build_mod['driver_versions']())
         for rel in (
             'boot/stage0/handoff.h',
@@ -1425,7 +1438,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             p = repo / rel
             orig = p.read_bytes()
             p.write_bytes(orig + b'\n')
-            self.assertNotEqual(build_mod['storage_version'](), st0, f'{rel} did not invalidate storage_version()')
+            self.assertNotEqual(build_mod['storage_common_version'](), sc0, f'{rel} did not invalidate storage_common_version()')
             if rel.endswith('.json'):
                 p.write_text(orig.decode().replace('"1.0.0"', '"1.0.1"'))
                 self.assertNotEqual(
@@ -1837,6 +1850,101 @@ class DriverGroupRegistryTest(unittest.TestCase):
             self.globals['stage_piano_firmware'] = orig_stage
             self.globals['product_cache_tools'] = orig_pc
 
+    def test_storage_common_and_ufs_prevent_cross_version_ro_rw_mixing(self):
+        out = self.root / 'out'
+        inputs = self.root / 'inputs'
+        out.mkdir()
+        inputs.mkdir()
+        common_mods = ('ARMPlatformStandIn', 'NativeRamBlock', 'SoftwareAES', 'PianoBootMailbox')
+        # Strict single ownership: no output path belongs to both storage-common and ufs.
+        common_paths = {p.resolve() for _, p in self.globals['_driver_artifacts'](out, 'storage-common', False)}
+        ufs_ro_paths = {p.resolve() for _, p in self.globals['_driver_artifacts'](out, 'ufs', False)}
+        ufs_rw_paths = {p.resolve() for _, p in self.globals['_driver_artifacts'](out, 'ufs', True)}
+        self.assertEqual(common_paths & ufs_ro_paths, set())
+        self.assertEqual(common_paths & ufs_rw_paths, set())
+        self.assertEqual(ufs_ro_paths & ufs_rw_paths, set())
+        self.assertEqual(self.globals['_driver_cache_category']('storage-common', False), 'drivers/storage-common')
+        self.assertEqual(self.globals['_driver_cache_category']('storage-common', True), 'drivers/storage-common')
+        self.assertEqual(self.globals['_driver_cache_category']('ufs', False), 'drivers/ufs-ro')
+        self.assertEqual(self.globals['_driver_cache_category']('ufs', True), 'drivers/ufs-rw')
+        self.assertEqual(self.globals['_driver_stamp'](out, 'storage-common', True),
+                         out / 'native-kexts/storage-common-inputs.sha256')
+        self.assertEqual(self.globals['_driver_stamp'](out, 'ufs', False),
+                         out / 'native-kexts/ufs-inputs.sha256')
+        self.assertEqual(self.globals['_driver_stamp'](out, 'ufs', True),
+                         out / 'persistent-kexts/ufs-inputs.sha256')
+
+        ver_a, ver_b = 'a' * 64, 'b' * 64
+        invocations = []
+
+        def fake_in_container(_out, _inp, _img, script, *args):
+            self.assertEqual(script, 'drivers.py')
+            self.assertEqual(args[0], '--groups')
+            groups = args[1].split(',')
+            invocations.append(groups)
+            for grp in groups:
+                if grp == 'storage-common':
+                    tag = current_tag['storage-common']
+                    for mod in common_mods:
+                        d = out / 'native-kexts' / mod
+                        d.mkdir(parents=True, exist_ok=True)
+                        (d / f'{mod}.o').write_text(f'{mod}:{tag}')
+                        (out / 'native-kexts' / f'{mod}.json').write_text(json.dumps({'tag': tag}))
+                elif grp == 'ufs-ro':
+                    tag = current_tag['ufs']
+                    d = out / 'native-kexts/NativeUfs'
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / 'NativeUfs.o').write_text(f'NativeUfs:ro:{tag}')
+                    (out / 'native-kexts/NativeUfs.json').write_text(json.dumps({'mode': 'ro', 'tag': tag}))
+                elif grp == 'ufs-rw':
+                    tag = current_tag['ufs']
+                    d = out / 'persistent-kexts/NativeUfs'
+                    d.mkdir(parents=True, exist_ok=True)
+                    (d / 'NativeUfs.o').write_text(f'NativeUfs:rw:{tag}')
+                    (out / 'persistent-kexts/NativeUfs.json').write_text(json.dumps({'mode': 'rw', 'tag': tag}))
+                else:
+                    raise AssertionError(f'unexpected drivers.py group: {grp}')
+
+        orig_env = self.globals['ensure_driver_compile_env']
+        orig_stage = self.globals['stage_piano_firmware']
+        orig_ic = self.globals['in_container']
+        current_tag = {}
+        try:
+            self.globals['ensure_driver_compile_env'] = lambda *a, **kw: None
+            self.globals['stage_piano_firmware'] = lambda *a, **kw: None
+            self.globals['in_container'] = fake_in_container
+
+            # 1. Build RO(A)
+            current_tag.update({'storage-common': 'A', 'ufs': 'A'})
+            self.globals['ensure_driver_groups'](out, inputs, {'storage-common': ver_a, 'ufs': ver_a}, persistent=False)
+            self.assertEqual(invocations[-1], ['storage-common', 'ufs-ro'])
+
+            # 2. Build RW(B): overwrites shared objects in native-kexts/ with B, writes persistent-kexts/NativeUfs with B,
+            # and must leave native-kexts/NativeUfs at A.
+            current_tag.update({'storage-common': 'B', 'ufs': 'B'})
+            self.globals['ensure_driver_groups'](out, inputs, {'storage-common': ver_b, 'ufs': ver_b}, persistent=True)
+            self.assertEqual(invocations[-1], ['storage-common', 'ufs-rw'])
+            for mod in common_mods:
+                self.assertEqual((out / 'native-kexts' / mod / f'{mod}.o').read_text(), f'{mod}:B')
+            self.assertEqual((out / 'native-kexts/NativeUfs/NativeUfs.o').read_text(), 'NativeUfs:ro:A')
+            self.assertEqual((out / 'persistent-kexts/NativeUfs/NativeUfs.o').read_text(), 'NativeUfs:rw:B')
+
+            # 3. Return to RO(A): storage-common must be restored/rebuilt to A (never left at B).
+            current_tag.update({'storage-common': 'A', 'ufs': 'A'})
+            self.globals['ensure_driver_groups'](out, inputs, {'storage-common': ver_a, 'ufs': ver_a}, persistent=False)
+            for mod in common_mods:
+                self.assertEqual((out / 'native-kexts' / mod / f'{mod}.o').read_text(), f'{mod}:A')
+                self.assertEqual(json.loads((out / 'native-kexts' / f'{mod}.json').read_text()), {'tag': 'A'})
+            self.assertEqual((out / 'native-kexts/NativeUfs/NativeUfs.o').read_text(), 'NativeUfs:ro:A')
+            self.assertEqual((out / 'persistent-kexts/NativeUfs/NativeUfs.o').read_text(), 'NativeUfs:rw:B')
+            self.assertEqual((out / 'native-kexts/storage-common-inputs.sha256').read_text(), ver_a)
+            self.assertEqual((out / 'native-kexts/ufs-inputs.sha256').read_text(), ver_a)
+            self.assertEqual((out / 'persistent-kexts/ufs-inputs.sha256').read_text(), ver_b)
+        finally:
+            self.globals['ensure_driver_compile_env'] = orig_env
+            self.globals['stage_piano_firmware'] = orig_stage
+            self.globals['in_container'] = orig_ic
+
     def test_cross_directory_driver_includes_invalidate_cache_keys(self):
         repo = cloned_repo(self.root, ['tools', 'drivers', 'userland', 'boot'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
@@ -1865,7 +1973,8 @@ class DriverGroupRegistryTest(unittest.TestCase):
             'DisplayHold.h': 'drivers/soc/gpu/DisplayHold.h',
         }
         group_inc = {
-            'storage': ['drivers/common/crypto', 'drivers/common/boot-mailbox', *common_inc],
+            'storage-common': ['drivers/common/crypto', 'drivers/common/boot-mailbox', *common_inc],
+            'ufs': common_inc,
             'gpu': ['drivers/soc/gpu/Sm8750Gpu/adreno830', 'drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750',
                     'drivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K', 'drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4',
                     'drivers/soc/gpu/Sm8750Gpu/board', 'drivers/soc/gpu', *common_inc],
@@ -1893,11 +2002,11 @@ class DriverGroupRegistryTest(unittest.TestCase):
                        'drivers/soc/power/Sm8750Power', 'drivers/common/smmu', 'drivers/common/log'],
         }
         group_prefixes = (
-            ('drivers/soc/ufs/', 'storage'),
-            ('drivers/common/ramblock/', 'storage'),
-            ('drivers/common/platform/', 'storage'),
-            ('drivers/common/crypto/', 'storage'),
-            ('drivers/common/boot-mailbox/', 'storage'),
+            ('drivers/soc/ufs/', 'ufs'),
+            ('drivers/common/ramblock/', 'storage-common'),
+            ('drivers/common/platform/', 'storage-common'),
+            ('drivers/common/crypto/', 'storage-common'),
+            ('drivers/common/boot-mailbox/', 'storage-common'),
             ('drivers/soc/gpu/', 'gpu'),
             ('drivers/soc/usb/', 'usb'),
             ('drivers/board/piano/backlight/', 'backlight'),

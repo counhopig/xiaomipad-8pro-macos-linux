@@ -285,13 +285,23 @@ def ensure_collection_env(output, inputs):
     ensure_display_abi(output, inputs, need_header=False)
 
 
-def storage_version():
-    # Storage and common drivers share headers and kext compiler inputs.
-    state = hashlib.sha256(audio_tools()['compiler_inputs']('storage'))
+def storage_common_version():
+    # Shared storage/platform/crypto/mailbox drivers share headers and kext compiler inputs.
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('storage-common'))
     files = [REPO / 'boot/stage0/handoff.h']
-    for folder in ('drivers/common', 'drivers/soc/ufs'):
-        files += [f for f in sources(REPO / folder)
-                  if f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py')]
+    files += [f for f in sources(REPO / 'drivers/common')
+              if f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py')]
+    for f in files:
+        state.update(str(f.relative_to(REPO)).encode() + b'\0' + f.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
+def ufs_version():
+    state = hashlib.sha256(audio_tools()['compiler_inputs']('ufs'))
+    files = [f for f in sources(REPO / 'drivers/soc/ufs')
+             if 'tests' not in f.relative_to(REPO / 'drivers/soc/ufs').parts
+             and f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py')]
+    files += [REPO / 'drivers/common/block-io/DiskIdentity.h']
     for f in files:
         state.update(str(f.relative_to(REPO)).encode() + b'\0' + f.read_bytes() + b'\0')
     return state.hexdigest()
@@ -563,8 +573,10 @@ def _build_power(output, inputs, image):
 
 
 DRIVER_GROUPS = (
-    DriverGroup('storage', ('ARMPlatformStandIn', 'NativeRamBlock', 'SoftwareAES', 'PianoBootMailbox', 'NativeUfs'),
-                lambda _inputs: storage_version(), always_enabled=True, persistent_split=True,
+    DriverGroup('storage-common', ('ARMPlatformStandIn', 'NativeRamBlock', 'SoftwareAES', 'PianoBootMailbox'),
+                lambda _inputs: storage_common_version(), always_enabled=True),
+    DriverGroup('ufs', ('NativeUfs',),
+                lambda _inputs: ufs_version(), always_enabled=True, persistent_split=True,
                 split_module='NativeUfs'),
     DriverGroup('gpu', ('Sm8750Gpu',), lambda _inputs: gpu_version()),
     DriverGroup('usb', ('Sm8750Dwc3', 'Sm8750UsbHost', 'Sm8750XhciHost'), lambda _inputs: usb_version(),
