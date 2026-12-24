@@ -424,37 +424,10 @@ struct WifiAwdlBridge {
   // ---- Ladder-side queries & event hooks ----
   bool rxActive() const { return state == AwdlState::Running && vdevUp; }
   bool rxFilterDirty() const { return rxFilterMask != 0u; }
-  bool hasFreeActionSlot() const
-  {
-    for (uint32_t i = 0; i < kAwdlActionSlotCount; ++i)
-      if (!mgmtSlots[i].busy && mgmtSlots[i].dma.va) return true;
-    return false;
-  }
-  bool hasFreeDataSlot() const
-  {
-    for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
-      if (!mgmtSlots[i].busy && mgmtSlots[i].dma.va) return true;
-    return false;
-  }
   bool hasRetryWaitSlot() const
   {
     for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
       if (mgmtSlots[i].busy && mgmtSlots[i].retryWait) return true;
-    return false;
-  }
-  bool hasDueRetrySlot(uint64_t nowMs) const
-  {
-    for (uint32_t i = kAwdlActionSlotCount; i < kAwdlMgmtBufCount; ++i)
-      if (mgmtSlots[i].busy && mgmtSlots[i].retryWait && nowMs >= mgmtSlots[i].retryAtMs) return true;
-    return false;
-  }
-  bool hasReadyTx() const
-  {
-    if (state != AwdlState::Running) return false;
-    if (actionCount > 0 && hasFreeActionSlot()) return true;
-    if (desiredSyncEnabled && mifTemplateLen >= 40 && nextMifTxMs == 0 && hasFreeActionSlot()) return true;
-    if (hasDueRetrySlot(lastStepMs)) return true;
-    if (dataCount > 0 && hasFreeDataSlot()) return true;
     return false;
   }
   bool needsFastWake() const

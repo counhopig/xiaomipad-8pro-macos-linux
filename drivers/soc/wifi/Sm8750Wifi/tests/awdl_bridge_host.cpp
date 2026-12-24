@@ -252,7 +252,6 @@ static void testFullLifecycleAndData()
   // IPv6 Solicited-Node Multicast (33:33:ff:xx:yy:zz) must be sent verbatim (no unicast rewrite).
   const uint8_t snm[6] = {0x33, 0x33, 0xff, peerMac[3], peerMac[4], peerMac[5]};
   assert(bridge->enqueueData(snm, 0x86ddu, ipv6, 64));
-  assert(bridge->hasReadyTx());
   stepAt();
   assert(bridge->dataWmiInFlight == 1u);
   assert(macEquals(bridge->mgmtSlots[kAwdlActionSlotCount].dma.va + 4, snm));
@@ -637,7 +636,6 @@ static void testAuditSafetyGuards()
   assert(bridge->mgmtInFlight == 0u && bridge->stats.tx_action_timeout == 2u);
   // Queueing another action MUST NOT overwrite either orphaned DMA slot!
   assert(bridge->enqueueAction(shortTlv, sizeof shortTlv, 5745u));
-  assert(!bridge->hasReadyTx());  // no free action slot
   tick();
   assert(bridge->actionCount == 1u && bridge->mgmtSlots[0].descId == slot0Desc);
   // Late completion for slot 0 safely reclaims it without double-counting tx_action_ok!
@@ -759,7 +757,6 @@ static void testMifTemplateSchedule()
   bigMif[29] = kAwdlActionVersion; bigMif[30] = kAwdlActionSubtypeMif;
   bigMif[sizeof(bigMif) - 1] = 0x5au;
   bridge->setMifTemplate(bigMif, sizeof bigMif, 100);
-  assert(bridge->hasReadyTx());
   tick(1);
   assert(bridge->lastMgmtTxLen == sizeof bigMif);
   assert(bridge->mgmtSlots[1].dma.va[sizeof(bigMif) - 1] == 0x5au);
