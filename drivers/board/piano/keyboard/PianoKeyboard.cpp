@@ -1092,9 +1092,9 @@ bool PianoKeyboard::simHall(uint64_t now, bool edge)
 }
 
 // A new accepted hall level: logged, published (with its message), the clamshell (piano-keyboard-lid), the input gate.
-void PianoKeyboard::acceptHall(int level, uint64_t now, const char *when)
+void PianoKeyboard::acceptHall(int hallLevel, uint64_t now, const char *when)
 {
-  fHall = level;
+  fHall = hallLevel;
   ++fHallChanges;
   const bool closed = fHall == 0;
   fCover.setLidClosed(closed);
