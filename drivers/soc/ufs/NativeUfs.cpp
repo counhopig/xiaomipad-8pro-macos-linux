@@ -37,6 +37,7 @@
 #include <LogLine.h>
 #include <Sm8750PowerContract.h>   // UniXNU-piano: native-ufs-suspend=1 (RootPower.h)
 #include "Piano.h"
+#include "HostLifecycle.h"
 #include "UfsSleepClocks.h"
 #include "RootDiagnostics.h"
 #include "RootUnmap.h"
@@ -909,6 +910,15 @@ static bool ufsBusClocksOn (unsigned gdsc, unsigned axi, unsigned ahb, unsigned 
   return (gdsc & 0x80000000U) && on (axi) && on (ahb) && on (aggre);
 }
 
+static bool hostQuiesceQueue (void)
+{
+  if (!gHost.hc) return true;
+  hostWrite (0x24, 0);
+  hostWrite (0x60, 0);
+  if (!hostWaitRegister (0x60, 1, 0)) return false;
+  return !(read32 (gHost.hc, 0x58) || read32 (gHost.hc, 0x78));
+}
+
 static bool hostBringUp (const char **why)
 {
   if (gHost.down) {
@@ -922,6 +932,68 @@ static bool hostBringUp (const char **why)
     *why = "slot PRDT allocation";
     return false;
   }
+  ufs_lifecycle::State lc;
+  auto rollback = [&lc]() {
+    gHost.ready = false;
+    struct RollbackOps {
+      bool quiesceQueue () { return hostQuiesceQueue (); }
+      void markTransportDown () { gHost.down = true; }
+      void releaseRegionB ()
+      {
+        if (gRegionB) {
+          gRegionB->release ();
+          gRegionB = nullptr;
+        }
+      }
+      void releaseListDma ()
+      {
+        if (gListDma) {
+          gListDma->release ();
+          gListDma = nullptr;
+        }
+      }
+      void releaseDma ()
+      {
+        if (gHost.dma) {
+          gHost.dma->release ();
+          gHost.dma = nullptr;
+        }
+        gHost.virt = nullptr;
+        gHost.phys = 0;
+        gHost.dmaBytes = 0;
+      }
+      void resetSlots ()
+      {
+        hostSlotsInit (0, nullptr);
+        native_ufs_slots = 0;
+        native_ufs_list_mode = 0;
+        gUtrlPhys = 0;
+        gDmaLimit = 0;
+        for (unsigned e = 0; e < 32; ++e) gEntrySlot[e] = -1;
+        bzero (gSlotGeom, sizeof (gSlotGeom));
+      }
+      void unmapSmmu ()
+      {
+        gHost.smmuMap.reset ();
+        gHost.smmu = 0;
+        gHost.cb = 0;
+      }
+      void unmapHc ()
+      {
+        gHost.hcMap.reset ();
+        gHost.hc = 0;
+      }
+      void freeLock ()
+      {
+        if (gHost.lock) {
+          IOLockFree (gHost.lock);
+          gHost.lock = nullptr;
+        }
+      }
+    } ops;
+    ufs_lifecycle::executeRollback (lc, ops);
+    return false;
+  };
   // UniXNU-piano: never touch the controller with its power domain or bus clocks off (a stalled bus access hangs the CPU).
   {
     rootStage ("GCC power and clocks");
@@ -941,9 +1013,10 @@ static bool hostBringUp (const char **why)
   }
   rootStage ("controller map");
   gHost.hc = mapPhys (UFS_HC_BASE, UFS_HC_SIZE, gHost.hcMap);
+  lc.hcMapped = gHost.hcMap != nullptr;
   if (!gHost.hc) {
     *why = "controller map";
-    return false;
+    return rollback ();
   }
   IOLog ("NativeUfs: HC cap=%08x ver=%08x hcs=%08x hce=%08x is=%08x\n", read32 (gHost.hc, 0x00), read32 (gHost.hc, 0x08),
          read32 (gHost.hc, 0x30), read32 (gHost.hc, 0x34), read32 (gHost.hc, 0x20));
@@ -959,7 +1032,9 @@ static bool hostBringUp (const char **why)
   const bool wide = read32 (gHost.hc, 0) & 0x01000000;
   const unsigned entries = (read32 (gHost.hc, 0) & 0x1f) + 1;
   unsigned slots = (entries + 1) / 2 < kRegionSlots ? (entries + 1) / 2 : kRegionSlots;
-  gHost.lock = IOLockAlloc ();
+  const bool lockWasPresent = gHost.lock != nullptr;
+  if (!gHost.lock) gHost.lock = IOLockAlloc ();
+  lc.lockAllocated = !lockWasPresent && gHost.lock != nullptr;
   // Smaller regions keep the same layout for their first slots: 16, then 8, then 1.
   const uint32_t sizes[3] = { uint32_t (kDmaBytes), uint32_t (kDmaBytesEightSlots), uint32_t (kDmaBytesOneSlot) };
   const unsigned counts[3] = { kRegionSlots, 8, 1 };
@@ -983,15 +1058,17 @@ static bool hostBringUp (const char **why)
       continue;
     }
     gHost.dma = dma; gHost.virt = virt; gHost.phys = phys; gHost.dmaBytes = bytes;
+    lc.dmaAllocated = true;
   }
   if (!gHost.virt || !gHost.lock) {
-    *why = !gHost.lock ? "dma buffer" : "DMA address/contiguity";
-    return false;
+    *why = !gHost.lock ? "host lock" : "DMA address/contiguity";
+    return rollback ();
   }
   const unsigned regionSlots = gHost.dmaBytes == kDmaBytes ? slots : gHost.dmaBytes == kDmaBytesEightSlots ? (slots < 8 ? slots : 8) : 1;
   IOLog ("NativeUfs: DMA region %u bytes, %u slots\n", gHost.dmaBytes, regionSlots);
   hostSlotGeometryRegionA (regionSlots);
   hostSlotsInit (regionSlots, gHost.lock);
+  lc.slotsInitialized = true;
   native_ufs_slots = gSlotPool.count;
   IOLog ("NativeUfs: slots initialised (%u)\n", gSlotPool.count);
   bzero (gHost.virt, gHost.dmaBytes);
@@ -999,9 +1076,18 @@ static bool hostBringUp (const char **why)
   IOLog ("NativeUfs: DMA region cleared\n");
   uint32_t report[3] = { 0, 0, 0 };
   rootStage ("SMMU and request list");
-  if (!hostStopQueue (why)) return false;
+  if (!hostStopQueue (why)) return rollback ();
   configureStorageStream (kUfsStream, gHost.smmuMap, report, gHost.phys, gHost.dmaBytes);
+  lc.smmuMapped = gHost.smmuMap != nullptr;
+  if (!gHost.smmuMap) {
+    *why = "SMMU map";
+    return rollback ();
+  }
   gHost.smmu = gHost.smmuMap->getVirtualAddress ();
+  if (!gHost.smmu) {
+    *why = "SMMU map";
+    return rollback ();
+  }
   uint32_t idr1 = read32 (gHost.smmu, 0x24);
   gHost.cb = gHost.smmu + ((1U << (((idr1 >> 28) & 7) + 1)) + (report[0] >> 16)) * 4096;
   if (gRootDiagnosticEnabled) {
@@ -1021,20 +1107,21 @@ static bool hostBringUp (const char **why)
     gDmaLimit = limit;
   }
   hostSlotsUpgrade (regionSlots, entries, wide);
-  if (!hostStartQueue (why)) return false;
+  lc.listDmaAllocated = gListDma != nullptr;
+  lc.regionBAllocated = gRegionB != nullptr;
+  lc.queueProgrammed = true;
+  if (!hostStartQueue (why)) return rollback ();
   rootStage ("NOP OUT");
   // NOP OUT proves the transport before touching the SCSI layer.
   if (hostNop () != kIOReturnSuccess) {
-    gHost.ready = false;
     *why = "NOP OUT";
-    return false;
+    return rollback ();
   }
   uint32_t power = 0;
   rootStage ("power mode query");
   if (hostQueryRead (0x03, 0x02, &power) != kIOReturnSuccess) {
-    gHost.ready = false;
     *why = "power mode query";
-    return false;
+    return rollback ();
   }
   gRootDiagnostic.power = power;
   if ((power & 0xff) != 0x11) {
@@ -1043,9 +1130,8 @@ static bool hostBringUp (const char **why)
     uint8_t ssu[6] = { 0x1b, 0, 0, 0, 0x10, 0 };
     uint32_t scsi = 0;
     if (hostScsi (0xd0, ssu, 6, false, 0, 500000, &scsi) != kIOReturnSuccess) {
-      gHost.ready = false;
       *why = "wake (START STOP UNIT)";
-      return false;
+      return rollback ();
     }
     IOSleep (50);
   }
@@ -1069,9 +1155,8 @@ static bool hostBringUp (const char **why)
     if (gHost.down) break;
     IOSleep (10);
   }
-  gHost.ready = false;
   *why = "LUN 0 not ready";
-  return false;
+  return rollback ();
 }
 }
 
