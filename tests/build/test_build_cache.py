@@ -85,10 +85,16 @@ class ProductCacheTest(unittest.TestCase):
         self.assertTrue(product_cache.store_tree(
             cache, 'sample', key, items, metadata={'tag': 2}, hardlink_items=('big.img',), private=True,
         ))
-        # Hardlinked cached artifact is read-only.
-        self.assertEqual(big.stat().st_mode & 0o777, 0o400)
+        # Cached artifact is stored read-only on an independent inode (CoW reflink or copy, never a shared hardlink).
+        cached_big = cache / 'sample' / key / 'big.img'
+        self.assertEqual(cached_big.stat().st_mode & 0o777, 0o400)
+        self.assertNotEqual(cached_big.stat().st_ino, big.stat().st_ino)
         with self.assertRaises(PermissionError):
-            big.open('r+b')
+            cached_big.open('r+b')
+        manifest = json.loads((cache / 'sample' / key / '.complete').read_text())
+        self.assertEqual(manifest['format'], 2)
+        self.assertEqual(manifest['files']['big.img']['sha256'], hashlib.sha256(big.read_bytes()).hexdigest())
+        self.assertEqual(manifest['files']['tree/sub/tool']['sha256'], hashlib.sha256(b'binary').hexdigest())
 
         dst = self.root / 'dst'
         meta = product_cache.restore_tree(
@@ -96,7 +102,9 @@ class ProductCacheTest(unittest.TestCase):
             hardlink_items=('big.img',), sparse_items=('big.img',), private=True,
         )
         self.assertEqual(meta, {'tag': 1})
-        self.assertEqual((dst / 'big.img').stat().st_ino, big.stat().st_ino)
+        self.assertNotEqual((dst / 'big.img').stat().st_ino, cached_big.stat().st_ino)
+        self.assertNotEqual((dst / 'big.img').stat().st_ino, big.stat().st_ino)
+        self.assertEqual((dst / 'big.img').stat().st_mode & 0o777, 0o600)
         self.assertEqual(os.readlink(dst / 'tree/link'), 'sub/tool')
         self.assertEqual(os.readlink(dst / 'tree/dirlink'), 'sub')
         self.assertEqual(os.readlink(dst / 'tree/dangling'), 'does/not/exist')
@@ -119,6 +127,124 @@ class ProductCacheTest(unittest.TestCase):
         (entry / '.complete').unlink()
         self.assertTrue(product_cache.store_tree(cache, 'sample', key, items, metadata={'tag': 4}, private=True))
         self.assertEqual(product_cache.restore_tree(cache, 'sample', key, [('big.img', dst / 'b4')], private=True), {'tag': 4})
+
+    def test_reflink_isolation_digest_corruption_and_format_v1_miss(self):
+        cache = self.root / 'cache'
+        src = self.root / 'item.bin'
+        src.write_bytes(b'1111')
+        key = 'c' * 64
+        self.assertTrue(product_cache.store_tree(
+            cache, 'sample', key, [('item.bin', src)], hardlink_items=('item.bin',),
+        ))
+        cached = cache / 'sample' / key / 'item.bin'
+        dst1 = self.root / 'dst1.bin'
+        self.assertEqual(product_cache.restore_tree(
+            cache, 'sample', key, [('item.bin', dst1)], hardlink_items=('item.bin',),
+        ), {})
+        # Mutating the restored workspace file in-place with identical length must NOT corrupt the cache.
+        self.assertNotEqual(dst1.stat().st_ino, cached.stat().st_ino)
+        dst1.chmod(0o644)
+        dst1.write_bytes(b'2222')
+        self.assertEqual(cached.read_bytes(), b'1111')
+        dst2 = self.root / 'dst2.bin'
+        self.assertEqual(product_cache.restore_tree(
+            cache, 'sample', key, [('item.bin', dst2)], hardlink_items=('item.bin',),
+        ), {})
+        self.assertEqual(dst2.read_bytes(), b'1111')
+
+        # Corrupting the cached file in-place with identical length must fail SHA-256 verification and evict the entry.
+        cached.chmod(0o644)
+        cached.write_bytes(b'2222')
+        dst3 = self.root / 'dst3.bin'
+        self.assertIsNone(product_cache.restore_tree(
+            cache, 'sample', key, [('item.bin', dst3)], hardlink_items=('item.bin',),
+        ))
+        self.assertFalse((cache / 'sample' / key).exists())
+        self.assertFalse(dst3.exists())
+
+        # Legacy format-1 cache manifest cleanly misses and is evicted.
+        legacy_key = 'd' * 64
+        legacy_entry = cache / 'sample' / legacy_key
+        legacy_entry.mkdir(parents=True)
+        (legacy_entry / 'item.bin').write_bytes(b'1111')
+        (legacy_entry / '.complete').write_text(json.dumps({
+            'format': 1,
+            'category': 'sample',
+            'key': legacy_key,
+            'files': {'item.bin': {'type': 'file', 'size': 4, 'mode': 0o644}},
+            'metadata': {},
+        }))
+        dst4 = self.root / 'dst4.bin'
+        self.assertIsNone(product_cache.restore_tree(cache, 'sample', legacy_key, [('item.bin', dst4)]))
+        self.assertFalse(legacy_entry.exists())
+        self.assertFalse(dst4.exists())
+
+    def test_clone_fallback_exec_bit_and_verify_entry_hardening(self):
+        import errno
+        cache = self.root / 'cache'
+        exe = self.root / 'tool'
+        exe.write_bytes(b'exec')
+        exe.chmod(0o755)
+        key = 'e' * 64
+        # ENOSYS / ETXTBSY from FICLONE fall back cleanly to copy without raising.
+        for code in (errno.ENOSYS, errno.ETXTBSY):
+            dst = self.root / f'clone-{code}'
+            with patch.object(product_cache.fcntl, 'ioctl', side_effect=OSError(code, 'fallback')):
+                self.assertFalse(product_cache._clone_file(exe, dst))
+            self.assertFalse(dst.exists())
+        # hardlink_items= preserves exec bit on cached artifact (both public and private).
+        self.assertTrue(product_cache.store_tree(cache, 'exec', key, [('tool', exe)], hardlink_items=('tool',)))
+        cached_exe = cache / 'exec' / key / 'tool'
+        self.assertEqual(cached_exe.stat().st_mode & 0o777, 0o555)
+        restored_exe = self.root / 'restored-tool'
+        self.assertEqual(product_cache.restore_tree(cache, 'exec', key, [('tool', restored_exe)], hardlink_items=('tool',)), {})
+        self.assertEqual(restored_exe.stat().st_mode & 0o777, 0o755)
+
+        good_sha = hashlib.sha256(b'ok').hexdigest()
+
+        def make_entry(name, manifest_obj, extra_setup=None):
+            entry = cache / 'bad' / name
+            if entry.exists():
+                shutil.rmtree(entry)
+            entry.mkdir(parents=True)
+            (entry / 'f').write_bytes(b'ok')
+            if extra_setup:
+                extra_setup(entry)
+            (entry / '.complete').write_text(json.dumps(manifest_obj))
+            return entry
+
+        base = {'format': 2, 'files': {'f': {'type': 'file', 'size': 2, 'sha256': good_sha}}}
+        # Non-dict manifest, bool format, bool size, negative size, non-str symlink target.
+        self.assertIsNone(product_cache._verify_entry(make_entry('nondict', []), ('f',)))
+        self.assertIsNone(product_cache._verify_entry(make_entry('boolfmt', dict(base, format=True)), ('f',)))
+        self.assertIsNone(product_cache._verify_entry(
+            make_entry('boolsize', {'format': 2, 'files': {'f': {'type': 'file', 'size': True, 'sha256': good_sha}}}), ('f',)))
+        self.assertIsNone(product_cache._verify_entry(
+            make_entry('negsize', {'format': 2, 'files': {'f': {'type': 'file', 'size': -1, 'sha256': good_sha}}}), ('f',)))
+        self.assertIsNone(product_cache._verify_entry(
+            make_entry('badlink', {'format': 2, 'files': {'s': {'type': 'symlink', 'target': 123}}}), ('s',)))
+        # Path traversal and leading slash keys rejected.
+        self.assertIsNone(product_cache._verify_entry(
+            make_entry('trav', {'format': 2, 'files': {'../escape': {'type': 'file', 'size': 2, 'sha256': good_sha}}}), ()))
+        self.assertIsNone(product_cache._verify_entry(
+            make_entry('abs', {'format': 2, 'files': {'/etc/passwd': {'type': 'file', 'size': 2, 'sha256': good_sha}}}), ()))
+        # Intermediate symlink parent component rejected.
+        outside = self.root / 'outside'
+        outside.mkdir()
+        (outside / 'f').write_bytes(b'ok')
+        sym_entry = make_entry(
+            'symparent',
+            {'format': 2, 'files': {'sub/f': {'type': 'file', 'size': 2, 'sha256': good_sha}}},
+            extra_setup=lambda e: (e / 'sub').symlink_to(outside),
+        )
+        self.assertIsNone(product_cache._verify_entry(sym_entry, ('sub',)))
+        # Unhashed extra file inside a cached directory root rejected.
+        extra_entry = make_entry(
+            'extradir',
+            {'format': 2, 'files': {'d/f': {'type': 'file', 'size': 2, 'sha256': good_sha}}},
+            extra_setup=lambda e: ((e / 'd').mkdir(), (e / 'd/f').write_bytes(b'ok'), (e / 'd/extra').write_bytes(b'evil')),
+        )
+        self.assertIsNone(product_cache._verify_entry(extra_entry, ('d',)))
 
     def test_store_tree_is_best_effort_on_oserror(self):
         cache = self.root / 'ro-cache'

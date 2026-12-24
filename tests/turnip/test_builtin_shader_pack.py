@@ -387,7 +387,8 @@ class BuiltinShaderPackTest(unittest.TestCase):
                 self.assertEqual((original / 'metal.inputs.sha256').read_text(),
                                  (standalone / 'metal.inputs.sha256').read_text())
                 archive = 'metal/bridge/libnative_metal_bridge.a'
-                self.assertTrue((original / archive).samefile(standalone / archive))
+                self.assertEqual((original / archive).read_bytes(), (standalone / archive).read_bytes())
+                self.assertFalse((original / archive).samefile(standalone / archive))
                 BUILD.graphics_compile.reset_mock()
 
                 docker.side_effect = FileNotFoundError('docker')

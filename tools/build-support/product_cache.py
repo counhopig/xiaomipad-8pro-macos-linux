@@ -5,6 +5,7 @@ import errno
 import fcntl
 import fnmatch
 import functools
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -14,8 +15,9 @@ import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-CACHE_FORMAT = 1
+CACHE_FORMAT = 2
 DEFAULT_KEEP = 2
+FICLONE = 0x40049409
 _SPARSE_BLOCK = 4 * 1024 * 1024
 _HEX = frozenset('0123456789abcdef')
 
@@ -61,31 +63,42 @@ def _copy_sparse(src, dst):
         writer.truncate(size)
 
 
+def _sha256_file(path):
+    """Stream the SHA-256 hex digest of a regular file without loading it into memory."""
+    with Path(path).open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def _clone_file(src, dst):
+    """Try a Linux CoW reflink (FICLONE); return False when unsupported on this filesystem."""
+    try:
+        with src.open('rb') as reader, dst.open('wb') as writer:
+            fcntl.ioctl(writer.fileno(), FICLONE, reader.fileno())
+        return True
+    except OSError as error:
+        dst.unlink(missing_ok=True)
+        if error.errno in (errno.EXDEV, errno.EOPNOTSUPP, errno.EINVAL, errno.ENOTTY,
+                           errno.EBADF, errno.EPERM, errno.EACCES, errno.ENOSYS, errno.ETXTBSY):
+            return False
+        raise
+
+
 def _place_file(src, dst, *, hardlink=False, sparse=False, mode=None):
-    """Atomically place src at dst, using a hard link when requested and on the same filesystem."""
+    """Atomically place src at dst, using a CoW reflink when requested instead of a shared hardlink."""
     src, dst = Path(src), Path(dst)
     dst.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=dst.parent, prefix='.stage-') as temp:
         staged = Path(temp) / dst.name
-        linked = False
-        if hardlink:
-            try:
-                os.link(src, staged)
-                linked = True
-            except OSError as error:
-                if error.errno not in (errno.EXDEV, errno.EPERM, errno.EACCES, errno.EOPNOTSUPP, errno.EMLINK):
-                    raise
-        if not linked:
+        cloned = _clone_file(src, staged) if hardlink else False
+        if not cloned:
             if sparse:
                 _copy_sparse(src, staged)
             else:
                 shutil.copyfile(src, staged)
-            if mode is not None:
-                staged.chmod(mode)
-            else:
-                staged.chmod(src.stat().st_mode & 0o777)
-        elif mode is not None:
+        if mode is not None:
             staged.chmod(mode)
+        else:
+            staged.chmod(src.stat().st_mode & 0o777)
         os.replace(staged, dst)
 
 
@@ -112,11 +125,8 @@ def _restore_dir(src_dir, dst_dir, *, hardlink=False, sparse=False, private=Fals
                     dst_file.symlink_to(os.readlink(src_file))
                 else:
                     raw_mode = src_file.stat().st_mode & 0o777
-                    if hardlink:
-                        mode = None
-                    else:
-                        exec_bit = 0o100 if (raw_mode & 0o111) else 0
-                        mode = (0o600 | exec_bit) if private else (0o644 | (0o111 if exec_bit else 0))
+                    exec_bit = 0o100 if (raw_mode & 0o111) else 0
+                    mode = (0o600 | exec_bit) if private else (0o644 | (0o111 if exec_bit else 0))
                     _place_file(src_file, dst_file, hardlink=hardlink, sparse=sparse, mode=mode)
         if dst_dir.is_symlink() or dst_dir.is_file():
             dst_dir.unlink()
@@ -151,14 +161,33 @@ def _stage_dir(src_dir, dst_dir, manifest_files, rel_prefix, *, hardlink=False, 
             else:
                 st = src_file.stat()
                 exec_bit = 0o100 if (st.st_mode & 0o111) else 0
-                if hardlink:
-                    cache_mode = 0o400
-                elif private:
-                    cache_mode = 0o400 | exec_bit
-                else:
-                    cache_mode = 0o444 | (0o111 if exec_bit else 0)
+                cache_mode = (0o400 | exec_bit) if private else (0o444 | (0o111 if exec_bit else 0))
                 _place_file(src_file, dst_file, hardlink=hardlink, sparse=sparse, mode=cache_mode)
-                manifest_files[key] = {'type': 'file', 'size': st.st_size, 'mode': st.st_mode & 0o777}
+                manifest_files[key] = {
+                    'type': 'file',
+                    'size': dst_file.stat().st_size,
+                    'mode': st.st_mode & 0o777,
+                    'sha256': _sha256_file(dst_file),
+                }
+
+
+def _safe_rel_parts(rel):
+    """Split a manifest-relative POSIX path, rejecting absolute paths, backslashes, or traversal segments."""
+    if not isinstance(rel, str) or not rel or rel.startswith('/') or '\\' in rel:
+        return None
+    parts = rel.split('/')
+    if any(part in ('', '.', '..') for part in parts):
+        return None
+    return parts
+
+
+def _has_parent_symlink(entry, parts):
+    cur = entry
+    for part in parts[:-1]:
+        cur = cur / part
+        if cur.is_symlink():
+            return True
+    return False
 
 
 def _verify_entry(entry, expected_roots=()):
@@ -169,21 +198,62 @@ def _verify_entry(entry, expected_roots=()):
         manifest = json.loads(marker.read_text())
     except (OSError, ValueError):
         return None
-    if manifest.get('format') != CACHE_FORMAT or not isinstance(manifest.get('files'), dict):
+    if not isinstance(manifest, dict):
+        return None
+    fmt = manifest.get('format')
+    if isinstance(fmt, bool) or fmt != CACHE_FORMAT:
+        return None
+    manifest_files = manifest.get('files')
+    if not isinstance(manifest_files, dict):
         return None
     try:
-        for rel in expected_roots:
-            if not (entry / rel).exists() and not (entry / rel).is_symlink():
+        for rel, info in manifest_files.items():
+            parts = _safe_rel_parts(rel)
+            if parts is None or not isinstance(info, dict) or _has_parent_symlink(entry, parts):
                 return None
-        for rel, info in manifest['files'].items():
-            path = entry / rel
+            path = entry.joinpath(*parts)
             kind = info.get('type')
             if kind == 'symlink':
-                if not path.is_symlink() or os.readlink(path) != info.get('target'):
+                target = info.get('target')
+                if not isinstance(target, str) or not path.is_symlink() or os.readlink(path) != target:
                     return None
             elif kind == 'file':
-                if path.is_symlink() or not path.is_file() or path.stat().st_size != info.get('size'):
+                size = info.get('size')
+                expected_sha = info.get('sha256')
+                if (isinstance(size, bool) or not isinstance(size, int) or size < 0
+                        or path.is_symlink() or not path.is_file()
+                        or path.stat().st_size != size
+                        or not isinstance(expected_sha, str) or not _is_hex_key(expected_sha)
+                        or _sha256_file(path) != expected_sha):
                     return None
+            else:
+                return None
+        for rel in expected_roots:
+            parts = _safe_rel_parts(rel)
+            if parts is None or _has_parent_symlink(entry, parts):
+                return None
+            root_path = entry.joinpath(*parts)
+            if not root_path.exists() and not root_path.is_symlink():
+                return None
+            if root_path.is_symlink() or root_path.is_file():
+                if rel not in manifest_files:
+                    return None
+            elif root_path.is_dir():
+                if rel in manifest_files:
+                    return None
+                root_prefix = Path(*parts)
+                for walk_root, dirs, files in os.walk(root_path, followlinks=False):
+                    sub_rel = Path(walk_root).relative_to(root_path)
+                    for name in dirs:
+                        cand = Path(walk_root) / name
+                        if cand.is_symlink():
+                            key = (root_prefix / sub_rel / name).as_posix() if sub_rel != Path('.') else (root_prefix / name).as_posix()
+                            if key not in manifest_files:
+                                return None
+                    for name in files:
+                        key = (root_prefix / sub_rel / name).as_posix() if sub_rel != Path('.') else (root_prefix / name).as_posix()
+                        if key not in manifest_files:
+                            return None
             else:
                 return None
     except OSError:
@@ -231,11 +301,8 @@ def restore_tree(cache_root, category, key, mapping, *, hardlink_items=(), spars
             else:
                 info = manifest['files'].get(rel, {})
                 orig_mode = info.get('mode', src.stat().st_mode & 0o777)
-                if use_link:
-                    mode = None
-                else:
-                    exec_bit = 0o100 if (orig_mode & 0o111) else 0
-                    mode = (0o600 | exec_bit) if private else (0o644 | (0o111 if exec_bit else 0))
+                exec_bit = 0o100 if (orig_mode & 0o111) else 0
+                mode = (0o600 | exec_bit) if private else (0o644 | (0o111 if exec_bit else 0))
                 _place_file(src, dst, hardlink=use_link, sparse=use_sparse, mode=mode)
     except FileNotFoundError:
         _remove_path(entry)
@@ -281,14 +348,14 @@ def store_tree(cache_root, category, key, mapping, *, metadata=None, hardlink_it
             else:
                 st = src.stat()
                 exec_bit = 0o100 if (st.st_mode & 0o111) else 0
-                if use_link:
-                    cache_mode = 0o400
-                elif private:
-                    cache_mode = 0o400 | exec_bit
-                else:
-                    cache_mode = 0o444 | (0o111 if exec_bit else 0)
+                cache_mode = (0o400 | exec_bit) if private else (0o444 | (0o111 if exec_bit else 0))
                 _place_file(src, dst, hardlink=use_link, sparse=use_sparse, mode=cache_mode)
-                manifest_files[rel] = {'type': 'file', 'size': st.st_size, 'mode': st.st_mode & 0o777}
+                manifest_files[rel] = {
+                    'type': 'file',
+                    'size': dst.stat().st_size,
+                    'mode': st.st_mode & 0o777,
+                    'sha256': _sha256_file(dst),
+                }
         manifest = {
             'format': CACHE_FORMAT,
             'category': category,
