@@ -152,7 +152,7 @@ python3 tools/xnu-tree sync /path/to/xnu
 
 The kernel lock defines the Apple revision; local patches are named by topic, and order comes solely from `series`. Use `--reference /path/to/xnu-git` to reuse an existing XNU checkout. Run `python3 tools/xnu-tree export /path/to/xnu` to export local commits by subject and update `series`.
 
-After appending implementation-only XNU patches, `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` fast-forwards the clean generated tree and rebuilds changed kernel objects. Re-run `boot` or `desktop` to relink its collection. Changes to the storage driver sources and shared storage headers trigger a rebuild of their objects. Use a fresh output when changing toolchain pins, kernel headers, graphics sources or the account/volume recipe.
+After appending implementation-only XNU patches, `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` fast-forwards the clean generated tree and rebuilds changed kernel objects. Re-run `boot` or `desktop` to relink its collection. Storage drivers are split into `storage-common` and `ufs` groups (separate `drivers/ufs-ro` / `drivers/ufs-rw` caches and stamps), shared compiler-input hashing lives in `tools/build-support/compiler_inputs.py`, and `product_cache.py` uses format 2 (streaming SHA-256 verification and Linux `FICLONE` CoW reflinks instead of shared mutable hardlinks). Changes to the storage driver sources and shared storage headers trigger a rebuild of their objects. Use a fresh output when changing toolchain pins, kernel headers, graphics sources or the account/volume recipe.
 
 ## Wi-Fi on an existing Data volume (development debugging)
 
@@ -223,6 +223,8 @@ The [board configuration](../boards/piano/board.toml) defines the NT36532 panel,
 ## Version identity
 
 The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version).
+
+`esp=True` boot artifacts are published atomically into immutable `boot-products/<build-id>/` batches switched via the relative `boot-products/current` symlink (rolling back both `current` and top-level compatibility files on publish failure), and pinned by `tools/installer-pack` and `tools/build bundle`. `tools/build-support/release_manifest.py` writes and strictly verifies `REVISION`, `VERSION`, `BUILD-MANIFEST.json`, and `SHA256SUMS`.
 
 Project bundle attribution comes from the required `copyright` field in each driver JSON descriptor. When link descriptors remain in pinned upstream sources, the local same-name JSON owns only bundle metadata. An explicit empty string denotes original project code; the build appends the project copyright. Missing or non-string fields fail the build.
 

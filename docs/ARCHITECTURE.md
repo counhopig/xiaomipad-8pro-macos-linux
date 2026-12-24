@@ -87,7 +87,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 ### 启动守卫与回退
 
-常驻系统用 `--reset-after 0` 构建，由内核启动守卫与 Stage 0 计数共同看护：开机 180 秒内 WindowServer 未执行则复位；桌面就绪后 `org.piano.boot-healthy` 调用 `boot-switch clear-attempts` 清零尝试计数。连续失败时 `UniXNU.efi` 自动优先尝试 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi`，并在菜单停住等待选择。不带 `--reset-after 0` 的构建默认 300 秒后复位。
+常驻系统用 `--reset-after 0` 构建，由内核启动守卫与 Stage 0 计数共同看护：开机 180 秒内 WindowServer 未执行则复位；桌面就绪后 `org.piano.boot-healthy` 调用 `boot-switch clear-attempts` 清零尝试计数。`stage0_sdam_guard_read()` 采用三态返回（非法参数/偏移或 I/O 读取失败返回 `-1` 且不改动输出值，避免误覆盖持久化 SDAM2 计数）。连续失败时 `UniXNU.efi` 经共享的 `boot/darwin/DarwinPrevCompat.h` 校验 `BOOT.PREV.BIN` 与当前系统的兼容性后自动优先尝试 `BOOT.PREV.BIN` 与 `UniXNU.prev.efi`，并在菜单停住等待选择。不带 `--reset-after 0` 的构建默认 300 秒后复位。
 
 ## 存储
 
@@ -108,10 +108,10 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 子系统 | 参照 | 实现 | 代码所在 |
 | --- | --- | --- | --- |
 | CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；开机时由 UEFI/DarwinLoader 从 ABL 实时设备树动态计算内存表，16 GB 机型约 14.8 GiB 可用；Sm8750Thermal 读取硬件温度、注册输入提频平台回调并按负载调频与汇总 DDR 频率下限（`cpu-ddr-floor-kbps`），保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
-| 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
-| 显示与图形 | 原生 Metal V2、Turnip V1 | Adreno 830 原生零转译渲染（保留 Turnip V1 回退；Wave-3/4 支持 PSO/AIR 内存 LRU 缓存、`/tmp/nm_prof_trigger_<pid>` 按 pass GPU 时间戳剖析，以及 `NMV2_A830_LEGACY_GMEM_SYNC`、`NMV2_A830_DISABLE_SCISSOR_CROP` 回滚开关），DPU 输出 3200×2136 画面，见 [HiDPI](hidpi.md) | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/metal-v2/` |
+| 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统；`HostLifecycle.h` 状态机安全回滚部分 `hostBringUp()` 失败状态，并校验 GPT 条目几何与隔离存活 DMA 阶段 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
+| 显示与图形 | 原生 Metal V2、Turnip V1 | Adreno 830 原生零转译渲染（保留 Turnip V1 回退；默认启用 `sm8750-gpu-boost=1` 输入提频与 slumber 预唤醒、`sm8750-gpu-boost=0` 可关闭；Wave-3/4 支持 PSO/AIR 内存 LRU 缓存、`/tmp/nm_prof_trigger_<pid>` 按 pass GPU 时间戳剖析，以及 `NMV2_A830_LEGACY_GMEM_SYNC`、`NMV2_A830_DISABLE_SCISSOR_CROP` 回滚开关；经 `gpu-abi-contract` 91 项跨翻译单元校验 ABI v2 与 `nmv2_transport.h`），DPU 输出 3200×2136 画面，见 [HiDPI](hidpi.md) | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/metal-v2/` |
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用 | `kernel/`、`image/` |
-| 触屏 | macOS: `IOHIDDevice`；Linux: `nt36532` | 控制器初始化、固件通信、原生多点触控 HID 输入及 `piano-osk` 自动屏幕键盘。单个电极的信号低于连通区域阈值的四倍时，不能开始或确认新触点。触点结束且丢帧后确认触屏已松开，基线才可继续更新。弱单点轻触可能漏报，电极持续偏高可能让丢帧后的输入一直无法恢复。 | `drivers/board/piano/touch/`、`userland/osk/` |
+| 触屏 | macOS: `IOHIDDevice`；Linux: `nt36532` | 控制器初始化、固件通信、默认纯原生多点直触（`piano-touch-mt=0`，1–10 指直通 `PianoTouchScreen`、`piano-touch-mt=1` 显式开启）、默认 `19.2 MHz` GENI SPI（`piano-touch-khz=19200`、`9600` 回退）、预分配 HID 缓冲复用（`fScreenReportBuf`）、`handleReport()` 前 GPU 预唤醒及 `piano-osk` 自动屏幕键盘。单个电极的信号低于连通区域阈值的四倍时，不能开始或确认新触点。触点结束且丢帧后确认触屏已松开，基线才可继续更新。弱单点轻触可能漏报，电极持续偏高可能让丢帧后的输入一直无法恢复。 | `drivers/board/piano/touch/`、`userland/osk/` |
 | 主动笔 | NT36532 | 默认关闭笔扫描，调试模式仅记录笔数据。尚未向 macOS 发布独立的 HID 笔设备。 | `drivers/board/piano/touch/` |
 | 键盘盖 | Nanosic WN8030 | I2C6 连接实体键盘盖。单指移动和点按使用指针设备。虚拟多点设备 `PianoKeyboardMT` 使用系统的 USB TopCase 613 配置，通过 `AppleMultitouchTrackpadHIDEventDriver` 提交多指输入。键盘盖保持 GPIO97 高电平时，可单独试用 `piano-keyboard-irq-quiet=2000`。同一次正常连接收到边沿后，若两秒未再收到边沿，会缩短读取间隔。额外轮询可能增加功耗，默认关闭。 | `drivers/board/piano/keyboard/`、`tools/build-support/collection.py` |
 | Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；5 GHz WPA2、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |

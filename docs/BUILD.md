@@ -152,7 +152,7 @@ python3 tools/xnu-tree sync /path/to/xnu
 
 内核锁文件确定 Apple 提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时，加 `--reference /path/to/xnu-git` 复用。在生成的树里修改并提交后，运行 `python3 tools/xnu-tree export /path/to/xnu` 按提交主题导出本地补丁并更新 `series`。
 
-追加仅修改实现的 XNU 补丁后，可运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，将干净的派生树快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。存储驱动源码及共用存储头文件的改动会触发对应对象重编。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
+追加仅修改实现的 XNU 补丁后，可运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，将干净的派生树快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。驱动分组已将存储拆分为 `storage-common` 与 `ufs`（独立 `drivers/ufs-ro` / `drivers/ufs-rw` 缓存与戳记），共享编译输入校验集中在 `tools/build-support/compiler_inputs.py`，产物缓存使用格式 2（`product_cache.py` 流式 SHA-256 校验与 Linux `FICLONE` CoW reflink，不再共享可变硬链接）。存储驱动源码及共用存储头文件的改动会触发对应对象重编。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
 
 ## 在现有 Data 卷上增加 Wi-Fi（开发调试）
 
@@ -223,6 +223,8 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 ## 版本标识
 
 版本来自根目录 `VERSION` 和构建时 Git 提交。见[查看版本](FAQ.md#怎么看版本)。
+
+`esp=True` 的启动产物会原子发布到不可变批次目录 `boot-products/<build-id>/`，经相对软链 `boot-products/current` 切换（发布失败时回滚 `current` 与顶层兼容文件），供 `tools/installer-pack` 与 `tools/build bundle` 锁定读取。`tools/build-support/release_manifest.py` 为发布目录生成并严格校验 `REVISION`、`VERSION`、`BUILD-MANIFEST.json` 与 `SHA256SUMS`。
 
 项目 bundle 的版权来自各驱动 JSON 描述文件的必填 `copyright` 字段；外部描述文件仍从钉住源码取得时，本地同名 JSON 只声明 bundle 元数据。纯原创组件显式写空字符串，构建追加项目版权；缺字段或字段非字符串会失败。
 
