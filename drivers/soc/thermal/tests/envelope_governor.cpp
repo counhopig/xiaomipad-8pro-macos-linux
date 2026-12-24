@@ -479,8 +479,7 @@ void testUninterruptedQuantumRise()
     governor::Tracker tracker;
     tracker.halfLife = 32000;
     governor::SchedutilDomain policy;
-    policy.upRateLimitAbs = governor::rateLimitUs(domain);
-    policy.downRateLimitAbs = governor::downRateLimitUs(domain);
+    policy.rateLimitAbs = governor::rateLimitUs(domain);
     policy.maxLevel = domain.count - 1;
     uint32_t reg = domain.levels[0].key;
     scmi::FastChannel channel{&reg};
@@ -506,23 +505,23 @@ void testUninterruptedQuantumRise()
     CHECK(requested == 1u);
     CHECK(rise(requested) == 1 && reg == domain.levels[1].key);
     CHECK(tracker.coreInteractiveFloorKhz(0, quantum) == 0u);
-    now += policy.upRateLimitAbs - 1;
+    now += policy.rateLimitAbs - 1;
     CHECK(rise(2) < 0);
 
     // The preceding candidate is stale by the time this writer owns the shared domain.
     ++now;
     CHECK(policy.commitFast(channel, domain, 3, clock) == 3);
-    now += policy.upRateLimitAbs;
+    now += policy.rateLimitAbs - 1;
+    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
+    ++now;
     CHECK(rise(requested) < 0);
     policy.maxLevel = 2;
     CHECK(rise(4) < 0);
 
-    // Asymmetric down rate limit: lowering blocks until downRateLimitAbs elapses, while Clamp is immediate.
-    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
-    now += policy.downRateLimitAbs - policy.upRateLimitAbs - 1;
-    CHECK(policy.commitFast(channel, domain, 2, clock) < 0);
-    ++now;
+    // Symmetric hardware rate limit permits lowering once rateLimitAbs elapses, while Clamp is immediate.
     CHECK(policy.commitFast(channel, domain, 2, clock) == 2 && reg == domain.levels[2].key);
+    now += policy.rateLimitAbs - 1;
+    CHECK(policy.commitFast(channel, domain, 1, clock) < 0);
     policy.maxLevel = 1;
     CHECK(policy.commitFast(channel, domain, 1, clock, governor::FastRequest::Clamp) == 1 && reg == domain.levels[1].key);
 }
@@ -532,8 +531,7 @@ void testDelayedSecondDomainWrite()
     const auto dom = makeDomain(kPrimeOpps);
     governor::SchedutilDomain policy[2]{};
     for (auto &ds : policy) {
-        ds.upRateLimitAbs = 100;
-        ds.downRateLimitAbs = 100;
+        ds.rateLimitAbs = 100;
         ds.maxLevel = dom.count - 1;
     }
     uint32_t reg[2]{};
@@ -715,5 +713,6 @@ int main()
     testDelayedSecondDomainWrite();
     testIdleReleaseAndPeriodicDaemonWakeDropsToMinOpp();
     testCpuDdrVoterAndVote();
+    registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     return 0;
 }

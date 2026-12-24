@@ -150,8 +150,7 @@ struct Sm8750Thermal : IOService {
         schedState.domainMask[0] = 1;
         schedState.curKhz[0] = kPerfOpps[0];
         schedState.maxKhz[0] = kPerfOpps[15];
-        schedState.sched[0].upRateLimitAbs = governor::upRateLimitUs(domain);
-        schedState.sched[0].downRateLimitAbs = governor::downRateLimitUs(domain);
+        schedState.sched[0].rateLimitAbs = governor::rateLimitUs(domain);
         schedState.sched[0].maxLevel = 15;
         auto &prime = schedState.domains[1];
         prime = makeDomain(kPrimeOpps);
@@ -160,8 +159,7 @@ struct Sm8750Thermal : IOService {
         schedState.domainMask[1] = 1ULL << 6;
         schedState.curKhz[1] = kPrimeOpps[0];
         schedState.maxKhz[1] = kPrimeOpps[15];
-        schedState.sched[1].upRateLimitAbs = governor::upRateLimitUs(prime);
-        schedState.sched[1].downRateLimitAbs = governor::downRateLimitUs(prime);
+        schedState.sched[1].rateLimitAbs = governor::rateLimitUs(prime);
         schedState.sched[1].maxLevel = 15;
         schedState.fastSwitchReady = 1;
         schedState.inputBoostDurationAbs = uint64_t(governor::kInputBoostDurationMs) * 1000ULL;
@@ -340,7 +338,7 @@ void testInputBoost()
     // A new input cannot jump the firmware interval, even below the floor.
     auto &ds = schedState.sched[0];
     ds.maxLevel = 15;
-    const uint64_t ready = ds.lastUpdate + ds.upRateLimitAbs;
+    const uint64_t ready = ds.lastUpdate + ds.rateLimitAbs;
     clockNow = ready - 1;
     notify(1);
     CHECK(hw.mmio == perf.levels[3].key && ds.nextLevel == 3);
@@ -363,7 +361,7 @@ void testDropWithoutIdleAndBackgroundFloorExclusion()
     // 1. Dropping demand lowers OPP on a thread->thread switch without an intervening idle.
     const unsigned boostLevel = scmi::slowestAtLeast(perf, governor::kInputBoostFloorPerfKhz);
     schedState.inputBoostDurationAbs = 500;
-    schedState.sched[0].downRateLimitAbs = 1000;
+    schedState.sched[0].rateLimitAbs = 1000;
     governor::ThreadLoad bg1{100000, governor::kUtilOne / 16, governor::kUtilOne / 16, 0, 0};
     governor::ThreadLoad bg2{100000, governor::kUtilOne / 16, governor::kUtilOne / 16, 0, 0};
     perfcontrol_thread_data bgT{PERFCONTROL_CLASS_BACKGROUND, &bg1};
@@ -442,6 +440,47 @@ void testDropWithoutIdleAndBackgroundFloorExclusion()
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &lightAT, &lightBT, nullptr, nullptr);
     CHECK((tracker.cores[0].slot & 2047u) < governor::kSlotOne / 2);
     CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[15], kPerfOpps[15], 0, 0) < kPerfOpps[15] / 2);
+}
+
+void testShortBurstIdleDropWithoutStuckClock()
+{
+    TestDomain hw;
+    schedState.coreDomain[6] = 1;
+    const auto &perf = schedState.domains[0];
+    const auto &prime = schedState.domains[1];
+    perfcontrol_thread_data idleT{PERFCONTROL_CLASS_IDLE, nullptr};
+
+    // 1. A 2.5 ms burst raises Prime; once its cores idle, the switch to idle itself must lower the cluster to
+    //    OPP 0: no later switch would, and the next poll is up to 100 ms away.
+    governor::ThreadLoad warm{10000, governor::kUtilOne / 32, governor::kUtilOne / 32,
+                              (governor::kUtilOne * 85) / 100, 0};
+    perfcontrol_thread_data warmT{PERFCONTROL_CLASS_NONUI, &warm};
+    clockNow = 200000;
+    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &warmT, nullptr, nullptr);
+    CHECK(schedState.sched[1].nextLevel > 0 && hw.mmio1 == prime.levels[schedState.sched[1].nextLevel].key);
+
+    clockNow += 2500;
+    installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &warmT, &idleT, nullptr, nullptr);
+    CHECK(schedState.sched[1].nextLevel == 0);
+    CHECK(hw.mmio1 == prime.levels[0].key);
+
+    // 2. The same for a 460 us UI hand-off that had raised Perf to kInteractiveFloorKhz.
+    governor::ThreadLoad uiA{10000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad uiB{10000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    perfcontrol_thread_data uiAT{PERFCONTROL_CLASS_UI, &uiA};
+    perfcontrol_thread_data uiBT{PERFCONTROL_CLASS_UI, &uiB};
+    clockNow = 500000;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &uiAT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &uiBT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiBT, &uiAT, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel > 0 && perf.levels[schedState.sched[0].nextLevel].khz >= governor::kInteractiveFloorKhz);
+
+    clockNow += 60;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &idleT, nullptr, nullptr);
+    CHECK(schedState.sched[0].nextLevel == 0);
+    CHECK(hw.mmio == perf.levels[0].key);
 }
 
 }  // namespace registered_callbacks

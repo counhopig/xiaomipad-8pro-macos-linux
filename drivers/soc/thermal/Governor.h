@@ -111,6 +111,7 @@ inline uint32_t moveToward(uint32_t util, uint32_t target, uint64_t f)
 // Hardware rate limit matching Linux drivers/cpufreq/scmi-cpufreq.c + drivers/cpufreq/cpufreq.c
 // cpufreq_policy_transition_delay_us(): FC rate_limit if nonzero, else SCMI domain rate_limit_us
 // if nonzero, else 1.5x max-OPP transition latency (defaulting to CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS = 1000 us).
+// It holds for rising and falling alike (kernel/sched/cpufreq_schedutil.c sugov_should_update_freq).
 constexpr uint32_t kDefaultLatencyUs = 1000;
 inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
 {
@@ -121,24 +122,6 @@ inline uint32_t rateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
                              : kDefaultLatencyUs;
   const uint32_t delayUs = latUs + (latUs >> 1);
   return delayUs ? delayUs : kDefaultLatencyUs;
-}
-
-// Asymmetric schedutil rate limits (Linux kernel/sched/cpufreq_schedutil.c up/down_rate_limit_us):
-// 500 us ramp-up keeps burst/touch response immediate while cutting 45 us SCMI doorbell churn;
-// 5 ms ramp-down avoids inter-frame dips without holding idle background wakes above OPP0.
-constexpr uint32_t kMinUpRateLimitUs = 500;
-constexpr uint32_t kDownRateLimitUs = 5000;
-
-inline uint32_t upRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
-{
-  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
-  return hw > kMinUpRateLimitUs ? hw : kMinUpRateLimitUs;
-}
-
-inline uint32_t downRateLimitUs(const scmi::Domain &dom, uint32_t fcRateLimitUs = 0)
-{
-  const uint32_t hw = rateLimitUs(dom, fcRateLimitUs);
-  return hw > kDownRateLimitUs ? hw : kDownRateLimitUs;
 }
 
 // Kept in the thread's perfcontrol state (<= 64 B); only the core switching the thread touches it.
@@ -399,17 +382,15 @@ enum class FastRequest { Demand, RiseOnly, SetUnknown, Clamp };
 
 // Per-domain schedutil state shared between IRQ-disabled csw fast-switch and the 100 ms poll loop.
 struct SchedutilDomain {
-  uint64_t upRateLimitAbs = 0;
-  uint64_t downRateLimitAbs = 0;
+  uint64_t rateLimitAbs = 0;
   uint64_t lastUpdate = 0;
   uint32_t nextLevel = 0;
   uint32_t maxLevel = 0;   // atomic upper OPP ceiling (thermal / cap* / fixed* / mode 0/1)
 
-  bool shouldUpdate(uint64_t now, bool rising = true) const
+  bool shouldUpdate(uint64_t now) const
   {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
-    const uint64_t limit = rising ? upRateLimitAbs : (downRateLimitAbs ? downRateLimitAbs : upRateLimitAbs);
-    return !prev || (now >= prev && now - prev >= limit);
+    return !prev || (now >= prev && now - prev >= rateLimitAbs);
   }
 
   unsigned clampLevel(unsigned target) const
@@ -426,10 +407,9 @@ struct SchedutilDomain {
   {
     target = clampLevel(target);
     const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
-    const bool rising = target > current;
-    if ((request == FastRequest::RiseOnly && !rising) ||
+    if ((request == FastRequest::RiseOnly && target <= current) ||
         (request == FastRequest::Demand && target == current) ||
-        (request != FastRequest::Clamp && !shouldUpdate(clock(), rising)) ||
+        (request != FastRequest::Clamp && !shouldUpdate(clock())) ||
         !scmi::fastLevelSet(fc, dom, target)) return -1;
     __atomic_store_n(&lastUpdate, clock(), __ATOMIC_RELEASE);
     __atomic_store_n(&nextLevel, uint32_t(target), __ATOMIC_RELEASE);

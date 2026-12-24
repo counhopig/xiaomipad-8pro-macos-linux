@@ -64,8 +64,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
         __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
     auto &ds = schedState.sched[d];
-    const uint64_t now = mach_absolute_time();
-    if (!ds.shouldUpdate(now, true)) return;
+    if (!ds.shouldUpdate(mach_absolute_time())) return;
     const uint32_t capIdx = __atomic_load_n(&ds.maxLevel, __ATOMIC_ACQUIRE);
     const uint32_t thermalCapKhz =
         capIdx < schedState.domains[d].count ? schedState.domains[d].levels[capIdx].khz : maxKhz;
@@ -74,8 +73,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     unsigned target = scmi::slowestAtLeast(schedState.domains[d], reqKhz);
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
-    const bool rising = target > curTarget;
-    if (target == curTarget || (quantum && !rising) || !ds.shouldUpdate(now, rising)) return;
+    if (target == curTarget || (quantum && target < curTarget)) return;
     auto commit = [&] {
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
@@ -131,7 +129,7 @@ void boostInputNow() {
         auto &ds = schedState.sched[d];
         const unsigned target = ds.clampLevel(scmi::slowestAtLeast(dom, governor::inputBoostTargetKhz(d)));
         if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;
-        if (!ds.shouldUpdate(now, true)) continue;
+        if (!ds.shouldUpdate(now)) continue;
         FcGuard guard(schedState.fcLock[d]);
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
