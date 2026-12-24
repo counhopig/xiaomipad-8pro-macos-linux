@@ -284,7 +284,10 @@ uint64_t ioSurfacePlaneOffset(const IOSurface *, uint32_t) __asm("__ZNK9IOSurfac
 uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface19getPlaneBytesPerRowEj");
 uint64_t ioSurfacePlaneBytesPerElement(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface23getPlaneBytesPerElementEj");
 uint64_t ioSurfacePlaneWidth(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface13getPlaneWidthEj");
-uint64_t ioSurfacePlaneHeight(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface15getPlaneHeightEj");
+uint64_t ioSurfacePlaneHeight(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneHeightEj");
+bool ioSurfaceProhibitsUseCount(const IOSurface *) __asm("__ZNK9IOSurface17prohibitsUseCountEv");
+void ioSurfaceIncrementUseCount(IOSurface *) __asm("__ZN9IOSurface19increment_use_countEv");
+void ioSurfaceDecrementUseCount(IOSurface *) __asm("__ZN9IOSurface19decrement_use_countEv");
 // A cursor surface's glyph rectangle (x, y, width, height) and hot spot (x, y) as six words, returned through x8: AppleParavirtDisplay
 // zeroes 24 bytes and reads them so (program_hardware_cursor_gated +0xb8..+0x110). GopCompose.h's glyphRect checks them.
 struct IOSurfaceOriginAndExtents {
