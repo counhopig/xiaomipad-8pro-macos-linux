@@ -839,11 +839,12 @@ int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   gHw.barrier();
   const uint32_t ms = uint32_t((nowUs() - t0) / 1000);
   const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
+  const uint64_t smmuFaults = gFlipper.st.smmuFaults;
   const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
   const uint64_t refusedStores = gHw.refusedStores;
   const bool curReady = gFlipper.cursorReady;
   IOLockUnlock(lock);
-  publishWatchProperties(timeouts, late, underruns, refusedStores, curReady, curFlips, curOnly, curMaps);
+  publishWatchProperties(timeouts, late, underruns, smmuFaults, refusedStores, curReady, curFlips, curOnly, curMaps);
   char out[192];
   snprintf(out, sizeof out,
            "ok=%u lm0=%08x lm1=%08x lm2=%08x lm3=%08x ctrl=%08x,%08x,%08x,%08x ms=%u",
