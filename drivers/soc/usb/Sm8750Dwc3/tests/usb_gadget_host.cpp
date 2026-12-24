@@ -1659,9 +1659,57 @@ static void wallIdleScenario(bool quiet)
   std::printf("wall-idle: PC DFP/stale/glitch immunity, PD wall-charger release, C2C bounce hold, PC reconnect, wake hold, rollback\n");
 }
 
+// The USB thread sleeps until tickDueUs(): tick() acts then, and a state that names no time needs none.
+static void tickDeadlines()
+{
+  FakeHal h;
+  h.quiet = true;
+  G g{};
+  g.bind(&h, 2, kProduct);
+  h.regs[DSTS] = DSTS_DEVCTRLHLT;
+  h.now = 5000000;
+  CHECK(g.init() && g.run(10));
+  step(g);
+  CHECK(!g.hostThere() && g.tickDueUs() == 0);   // running, no host
+  auto connect = [&] {
+    h.devEvent(DEVT_RESET);
+    h.regs[DSTS] = (h.regs[DSTS] & ~7u) | SPEED_HS;
+    h.devEvent(DEVT_CONNECT_DONE);
+    step(g);
+  };
+  connect();
+  CHECK(g.hostThere());
+  sendSetup(h, g, setupBytes(0x80, 6, 0x0100, 0, 18));   // a status stage that never comes
+  h.complete(1);
+  step(g);
+  h.now = g.tickDueUs() - 1;
+  g.tick();
+  CHECK(g.stats.ep0Timeouts == 0);
+  h.now = g.tickDueUs();
+  g.tick();
+  CHECK(g.stats.ep0Timeouts == 1);
+  controlNoData(h, g, setupBytes(0x00, 5, 5, 0, 0));
+  controlNoData(h, g, setupBytes(0x00, 9, 1, 0, 0));
+  CHECK(g.configured() && g.hostThere() && g.tickDueUs() == 0);   // a configured host that says nothing
+  h.devEvent(DEVT_DISCONNECT);
+  step(g);
+  CHECK(!g.hostThere() && g.tickDueUs() == 0);
+  // A host that stops asking half-way: the reconnects come by the deadlines alone, and the deadlines end.
+  connect();
+  controlNoData(h, g, setupBytes(0x00, 5, 6, 0, 0));
+  unsigned wakes = 0;
+  while (const uint64_t due = g.tickDueUs()) {
+    if (due > h.now) h.now = due;
+    step(g);
+    if (++wakes > 1000) break;
+  }
+  CHECK(g.stats.reconnects == 3 && wakes < 100);
+}
+
 int main(int argc, char **argv)
 {
   (void)argv;
+  tickDeadlines();
   hostRoleRefused();
   sleepCycle(argc < 2);
   portScenario(argc < 2);
