@@ -2284,6 +2284,62 @@ class DriverGroupRegistryTest(unittest.TestCase):
             + ', '.join(f'{grp} <- {tgt} (via {srcs[0]})' for grp, tgt, srcs in missing),
         )
 
+    def test_wave1_inputs_invalidate_cache_keys(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers', 'userland', 'kernel', 'boards'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        audio_mod = runpy.run_path(str(repo / 'tools/build-support/audio.py'))
+        wifi_mod = runpy.run_path(str(repo / 'tools/build-support/wifi.py'))
+        util_mod = runpy.run_path(str(repo / 'tools/build-support/utilities.py'))
+        by_name = build_mod['DRIVER_GROUP_BY_NAME']
+
+        checks = [
+            ('wifi', 'drivers/soc/wifi/Sm8750Wifi/WifiIrq.h', lambda: wifi_mod['kext_version']()),
+            ('audio', 'drivers/board/piano/audio/AudioVa.h', lambda: audio_mod['version']()),
+            ('audio', 'drivers/board/piano/audio/AudioVa.c', lambda: audio_mod['version']()),
+            ('audio', 'drivers/soc/audio-input/CaptureHardware.h', lambda: audio_mod['version']()),
+            ('compiler-inputs-irq', 'drivers/common/irq/Sm8750Irq.h', lambda: by_name['backlight'].version_fn(None)),
+            ('backlight', 'drivers/soc/display/Sm8750Dpu/DpuSmmu.h', lambda: by_name['backlight'].version_fn(None)),
+            ('gpu', 'drivers/soc/frametrace/FrameTrace.h', lambda: by_name['gpu'].version_fn(None)),
+            ('backlight', 'drivers/soc/frametrace/FrameTrace.h', lambda: by_name['backlight'].version_fn(None)),
+            ('utilities', 'drivers/soc/frametrace/FrameTrace.h', lambda: util_mod['version']()),
+            ('keyboard', 'drivers/board/piano/keyboard/Wn8030Piano.h', lambda: by_name['keyboard'].version_fn(None)),
+            ('keyboard', 'drivers/board/piano/keyboard/CoverPower.h', lambda: by_name['keyboard'].version_fn(None)),
+            ('video', 'drivers/soc/video/VideoZeroCopy.h', lambda: by_name['video'].version_fn(None)),
+            ('video', 'drivers/soc/video/vt/Sm8750VideoVTContract.h', lambda: by_name['video'].version_fn(None)),
+            ('utilities', 'drivers/soc/video/vt/Sm8750VideoVTContract.h', lambda: util_mod['version']()),
+            ('storage-common', 'drivers/common/platform/KeyStoreStandIn.cpp', lambda: by_name['storage-common'].version_fn(None)),
+            ('torch', 'drivers/soc/torch/Sm8750Torch.cpp', lambda: by_name['torch'].version_fn(None)),
+            ('usb', 'drivers/soc/usb/host/data/usb-xhci/abi-26C62-mac17j.json', lambda: by_name['usb'].version_fn(None)),
+            ('usb', 'drivers/soc/usb/host/tooling/k27/xhci-abi.py', lambda: by_name['usb'].version_fn(None)),
+            ('collection-link', 'kernel/config/desktop-kc-keep.txt', lambda: build_mod['collection_link_version'](False, '0' * 64, {})),
+            ('utilities', 'userland/bench/FrameTraceAnalyze.h', lambda: util_mod['version']()),
+            ('utilities', 'userland/camera-extension/PianoCameraExtension.m', lambda: util_mod['version']()),
+            ('utilities', 'userland/torch/main.c', lambda: util_mod['version']()),
+        ]
+        for label, rel, key_fn in checks:
+            with self.subTest(label=label, path=rel):
+                target = repo / rel
+                orig = target.read_bytes()
+                before = key_fn()
+                try:
+                    target.write_bytes(orig + b'\n')
+                    self.assertNotEqual(key_fn(), before, f'{label} key ignored edits to {rel}')
+                finally:
+                    target.write_bytes(orig)
+
+        # audio.py also tracks newly added audio-input headers and .inc files, and binds relative paths.
+        base_audio = audio_mod['version']()
+        for new_rel in ('drivers/soc/audio-input/ExtraCapture.h', 'drivers/board/piano/audio/ExtraTable.inc'):
+            extra = repo / new_rel
+            with self.subTest(audio_new=new_rel):
+                try:
+                    extra.write_text('// test\n')
+                    # Clear git ls-files cache inside cloned repo's product_cache module.
+                    audio_fresh = runpy.run_path(str(repo / 'tools/build-support/audio.py'))
+                    self.assertNotEqual(audio_fresh['version'](), base_audio, f'audio key ignored new file {new_rel}')
+                finally:
+                    extra.unlink(missing_ok=True)
+
 
 class BootPublicationTest(unittest.TestCase):
     def setUp(self):

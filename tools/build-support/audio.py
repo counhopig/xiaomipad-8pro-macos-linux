@@ -26,21 +26,23 @@ def version(inputs=None):
     product = board['adt']['product']['string']['product-name']
     digest = hashlib.sha256(repr((board['audio'], board['adsp'], product)).encode())
     digest.update(compiler_inputs('audio'))
-    sources = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))['sources']
-    files = [Path(__file__), PROJECT/'drivers/soc/audio-input/CaptureHardware.h',
-             PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h']
+    pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
+    sources = pc['sources']
+    suffixes = ('.cpp', '.c', '.h', '.hpp', '.inc', '.py', '.json', '.patch', '.toml')
+    files = [Path(__file__), PROJECT/'drivers/soc/wifi/Sm8750Wifi/WifiSmmuWindow.h']
     power = PROJECT/'drivers/soc/power'
-    for folder in (AUDIO, ADSP, PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
-        files.extend(p for p in sources(folder) if p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml'))
+    for folder in (AUDIO, ADSP, PROJECT/'drivers/soc/audio-input', PROJECT/'drivers/soc/audio-output', power/'Sm8750Power'):
+        files.extend(p for p in sources(folder) if p.suffix in suffixes)
     board_audio = PROJECT / 'drivers/board' / board_name / 'audio'
     if board_audio.is_dir():
         files.extend(p for p in sources(board_audio)
                      if 'tests' not in p.relative_to(board_audio).parts
-                     and p.suffix in ('.cpp', '.c', '.h', '.py', '.json', '.patch', '.toml'))
+                     and p.suffix in suffixes)
     if board_name == 'piano' and inputs is not None:
         preset = Path(inputs) / 'piano-firmware/fs19xx.fsm'
         if preset.is_file():
             files.append(preset)
     for path in files:
-        digest.update(path.read_bytes())
+        label = path.relative_to(PROJECT).as_posix() if path.is_relative_to(PROJECT) else path.name
+        digest.update(label.encode() + b'\0' + path.read_bytes() + b'\0')
     return digest.hexdigest()
