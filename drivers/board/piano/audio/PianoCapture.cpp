@@ -2,6 +2,9 @@
 // Piano (Xiaomi Pad 8 Pro, SM8750) LPASS VA macro + LPI DMIC capture hardware backend.
 // Accessed only while CapturePipeline holds PRM LPASS macro/dcodec votes and TX core MCLK.
 #include <IOKit/IOService.h>
+#include <IOKit/IOLocks.h>
+#include <kern/clock.h>
+#include <kern/thread_call.h>
 #include "Hardware.h"
 #include "PianoAudioBoard.h"
 #include "CaptureHardware.h"
@@ -16,6 +19,9 @@ AudioVaPin gPinSpecs[AUDIO_VA_PINS];
 AudioVaPinState gPinStates[AUDIO_VA_PINS];
 unsigned gPinCount;
 bool gOnline;
+AudioVaHpf gHpf;
+IOLock *gHpfLock;
+thread_call_t gHpfCall;
 unsigned gStarts;
 unsigned gStops;
 
@@ -42,6 +48,13 @@ void lpiWrite(void *, unsigned pin, unsigned off, uint32_t value) {
 
 const AudioVaIo kVaIo = {nullptr, vaRead, vaWrite, vaSleep};
 const AudioVaPinIo kLpiIo = {nullptr, lpiRead, lpiWrite};
+
+void hpfRestoreTick(thread_call_param_t, thread_call_param_t) {
+    if (!gHpfLock) return;
+    IOLockLock(gHpfLock);
+    if (gOnline) audio_va_hpf_restore(&kVaIo, &gHpf);
+    IOLockUnlock(gHpfLock);
+}
 
 void unmapAll() {
     for (unsigned i = 0; i < gPinCount; ++i) gLpiPins[i].close();
@@ -76,9 +89,12 @@ int captureHardwareOn(void *owner) {
         }
     }
 
+    if (!gHpfLock) gHpfLock = IOLockAlloc();
+    if (!gHpfCall) gHpfCall = thread_call_allocate(hpfRestoreTick, nullptr);
     const unsigned pinErrors = audio_va_pin_apply(&kLpiIo, gPinSpecs, gPinStates, gPinCount);
     AudioVaReadback rb = {};
-    const int vaRc = pinErrors ? -1 : audio_va_on(&kVaIo, kGain, kRoute, &rb);
+    gHpf = {};
+    const int vaRc = pinErrors ? -1 : audio_va_on_hpf(&kVaIo, kGain, kRoute, &rb, &gHpf);
     if (vaRc) {
         const unsigned restoreErrors = audio_va_pin_restore(&kLpiIo, gPinStates, gPinCount);
         IOLog("PianoAudio: VA DMIC enable failed route %d pinErrors %u vaRc %d restoreErrors %u\n",
@@ -88,7 +104,15 @@ int captureHardwareOn(void *owner) {
         return -5;
     }
 
+    if (gHpfLock) IOLockLock(gHpfLock);
     gOnline = true;
+    const bool needHpf = gHpf.pending[0] || gHpf.pending[1];
+    if (gHpfLock) IOLockUnlock(gHpfLock);
+    if (needHpf && gHpfCall) {
+        uint64_t deadline = 0;
+        clock_interval_to_deadline(AUDIO_VA_HPF_SETTLE_MS, kMillisecondScale, &deadline);
+        thread_call_enter_delayed(gHpfCall, deadline);
+    }
     if (service) {
         service->setProperty("CaptureHardwareStarts", ++gStarts, 32);
         service->setProperty("CaptureVaRoute", uint32_t(kRoute), 32);
@@ -103,11 +127,14 @@ int captureHardwareOff(void *owner) {
     if (!gOnline) return 0;
 
     constexpr int kRoute = PIANO_AUDIO_MIC_ROUTE;
+    if (gHpfCall) thread_call_cancel_wait(gHpfCall);
     AudioVaReadback rb = {};
-    const int vaRc = audio_va_off(&kVaIo, kRoute, &rb);
+    if (gHpfLock) IOLockLock(gHpfLock);
+    const int vaRc = audio_va_off_hpf(&kVaIo, kRoute, &rb, &gHpf);
+    gOnline = false;
+    if (gHpfLock) IOLockUnlock(gHpfLock);
     const unsigned pinErrors = audio_va_pin_restore(&kLpiIo, gPinStates, gPinCount);
     unmapAll();
-    gOnline = false;
 
     if (service) {
         service->setProperty("CaptureHardwareStops", ++gStops, 32);

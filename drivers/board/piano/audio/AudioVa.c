@@ -19,23 +19,46 @@ unsigned audio_va_gain_pick(unsigned boot_gain, unsigned request)
     return boot_gain >= 1u && boot_gain <= AUDIO_VA_GAIN_MAX ? boot_gain : AUDIO_VA_GAIN_DEFAULT;
 }
 
-/* A decimator powered up: its clock, the high-pass zero gate on, the 150 Hz cut-off asked for (a change request around it), the
- * gate off again, then its gain written once more (the gain takes effect only on a running decimator). */
-static void decimator_up(const AudioVaIo *io, unsigned d, uint8_t gain)
+static void hpf_set(const AudioVaIo *io, unsigned d, uint32_t cutoff_bits)
+{
+    field(io, VA_TX_CFG0(d), 3u << 5, cutoff_bits);
+    field(io, VA_TX_GATE(d), 1u << 1, 1u << 1);
+    /* Allow at least one clock cycle for the filter to latch the cutoff. */
+    sleep_ms(io, 1);
+    field(io, VA_TX_GATE(d), 1u << 1, 0);
+}
+
+/* A decimator powered up: its clock, the high-pass zero gate on, the 150 Hz cut-off asked for (a change request around it)
+ * while saving the previous cut-off for later restore (Project-SunUEFI 0772), the gate off again, then its gain written once
+ * more (the gain takes effect only on a running decimator). */
+static void decimator_up(const AudioVaIo *io, unsigned d, uint8_t gain, AudioVaHpf *hpf)
 {
     field(io, VA_TX_CTL(d), 1u << 5, 1u << 5);
     field(io, VA_TX_GATE(d), 1u << 0, 0);
     sleep_ms(io, 1);
-    if ((rd(io, VA_TX_CFG0(d)) >> 5 & 3u) != VA_HPF_150HZ) {
-        field(io, VA_TX_CFG0(d), 3u << 5, VA_HPF_150HZ << 5);
-        field(io, VA_TX_GATE(d), 1u << 1, 1u << 1);
-        sleep_ms(io, 1);
-        field(io, VA_TX_GATE(d), 1u << 1, 0);
+    const uint32_t saved = rd(io, VA_TX_CFG0(d)) & (3u << 5);
+    if (hpf) {
+        hpf->cutoff[d] = saved;
+        hpf->pending[d] = 0;
+    }
+    if ((saved >> 5) != VA_HPF_150HZ) {
+        hpf_set(io, d, VA_HPF_150HZ << 5);
+        if (hpf) hpf->pending[d] = 1;
     }
     sleep_ms(io, 1);
     field(io, VA_TX_GATE(d), 1u << 0, 1u << 0);
     sleep_ms(io, 6);
     wr(io, VA_TX_VOL(d), gain);
+}
+
+void audio_va_hpf_restore(const AudioVaIo *io, AudioVaHpf *hpf)
+{
+    if (!io || !hpf) return;
+    for (unsigned d = 0; d < 2; ++d) {
+        if (!hpf->pending[d]) continue;
+        hpf_set(io, d, hpf->cutoff[d]);
+        hpf->pending[d] = 0;
+    }
 }
 
 static void clock_off(const AudioVaIo *io)
@@ -68,7 +91,7 @@ static void readback(const AudioVaIo *io, AudioVaReadback *rb)
     for (unsigned p = 0; p < 4; ++p) rb->ctl[p] = rd(io, kPairCtl[p]);
 }
 
-int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *rb)
+int audio_va_on_hpf(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *rb, AudioVaHpf *hpf)
 {
     const unsigned pairs = audio_va_pair_mask(route);
     if (!pairs) return -1;
@@ -90,7 +113,7 @@ int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *
         wr(io, VA_TX_VOL(d), g);
         field(io, VA_TX_CFG0(d), 3u << 1, 0);
     }
-    for (unsigned d = 0; d < 2; ++d) decimator_up(io, d, g);
+    for (unsigned d = 0; d < 2; ++d) decimator_up(io, d, g, hpf);
     field(io, VA_DMIC_CFG, 1u << 7, 0);
     const uint32_t ctl = VA_DMIC_DIV4 << 1 | 1u;
     for (unsigned p = 0; p < 4; ++p)
@@ -106,14 +129,20 @@ int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *
         if (pairs & (1u << p)) ok &= (rb->ctl[p] & 0xfu) == ctl;
     if (ok) return 0;
     AudioVaReadback stopped;
-    return audio_va_off(io, route, &stopped) ? -3 : -2;
+    return audio_va_off_hpf(io, route, &stopped, hpf) ? -3 : -2;
 }
 
-int audio_va_off(const AudioVaIo *io, int route, AudioVaReadback *rb)
+int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *rb)
+{
+    return audio_va_on_hpf(io, gain, route, rb, 0);
+}
+
+int audio_va_off_hpf(const AudioVaIo *io, int route, AudioVaReadback *rb, AudioVaHpf *hpf)
 {
     const unsigned pairs = audio_va_pair_mask(route);
     if (!pairs) return -1;
     for (unsigned d = 0; d < 2; ++d) field(io, VA_TX_CTL(d), 1u << 4, 1u << 4);
+    audio_va_hpf_restore(io, hpf);
     for (unsigned p = 0; p < 4; ++p) {
         if (!(pairs & (1u << p))) continue;
         field(io, kPairCtl[p], 1u, 0);
@@ -129,6 +158,11 @@ int audio_va_off(const AudioVaIo *io, int route, AudioVaReadback *rb)
         if (pairs & (1u << p)) ok &= !(rb->ctl[p] & 0xfu);
     clock_off(io);
     return ok ? 0 : -1;
+}
+
+int audio_va_off(const AudioVaIo *io, int route, AudioVaReadback *rb)
+{
+    return audio_va_off_hpf(io, route, rb, 0);
 }
 
 unsigned audio_va_pins(int route, AudioVaPin pins[AUDIO_VA_PINS])

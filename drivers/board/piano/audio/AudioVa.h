@@ -30,6 +30,13 @@ extern "C" {
 #define VA_DMIC_DIV4 2u                   /* 9.6 MHz / 4 = 2.4 MHz */
 #define VA_RATE_48K 4u
 #define VA_HPF_150HZ 2u
+#define AUDIO_VA_HPF_SETTLE_MS 300u
+
+/* Saved per-decimator HPF cutoff (TX_CFG0 bits 6:5) while the 150 Hz startup filter settles. */
+typedef struct {
+    uint32_t cutoff[2];
+    uint8_t pending[2];
+} AudioVaHpf;
 
 /* The decimators' gain as Ubuntu's UCM gives it: a control of 0..124, 84 = 0 dB, 1 dB a step (124: +40 dB). */
 #define AUDIO_VA_GAIN_DEFAULT 124u
@@ -72,7 +79,10 @@ unsigned audio_va_pair_mask(int route);
 /* Returns -1 for invalid route or failed MCLK, -2 for failed route readback
  * after cleanup, -3 if cleanup readback also failed. */
 int audio_va_on(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *rb);
+int audio_va_on_hpf(const AudioVaIo *io, unsigned gain, int route, AudioVaReadback *rb, AudioVaHpf *hpf);
+void audio_va_hpf_restore(const AudioVaIo *io, AudioVaHpf *hpf);
 int audio_va_off(const AudioVaIo *io, int route, AudioVaReadback *rb);
+int audio_va_off_hpf(const AudioVaIo *io, int route, AudioVaReadback *rb, AudioVaHpf *hpf);
 
 /* At most two distinct clock/data pin pairs. The caller maps every selected
  * page before changing pins and retains all mappings through restore. */

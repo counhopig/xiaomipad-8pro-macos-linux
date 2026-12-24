@@ -419,6 +419,33 @@ void testVaCapture() {
     CHECK((hw.vaRegs[VA_MCLK_CONTROL / 4] & 1u) == 0u);
     CHECK(audio_va_pin_restore(&pinIo, states, count) == 0u);
     for (unsigned i = 0; i < 4; ++i) CHECK(hw.pinRegs[i][0] == 0x100u + i);
+
+    // HPF startup cutoff restore (Project-SunUEFI 0772):
+    // 1. After settling, audio_va_hpf_restore restores the saved cutoff per decimator.
+    hw = {};
+    hw.vaRegs[VA_DMIC_CFG / 4] = 0x80u;
+    hw.vaRegs[VA_TX_CFG0(0) / 4] = 1u << 5;   // e.g. 75 Hz prior cutoff
+    hw.vaRegs[VA_TX_CFG0(1) / 4] = 2u << 5;   // already 150 Hz: no restore pending
+    AudioVaHpf hpf{};
+    CHECK(audio_va_on_hpf(&vaIo, PIANO_AUDIO_VA_GAIN, PIANO_AUDIO_MIC_ROUTE, &rb, &hpf) == 0);
+    CHECK(((hw.vaRegs[VA_TX_CFG0(0) / 4] >> 5) & 3u) == VA_HPF_150HZ);
+    CHECK(hpf.pending[0] == 1u && hpf.cutoff[0] == (1u << 5));
+    CHECK(hpf.pending[1] == 0u);
+    audio_va_hpf_restore(&vaIo, &hpf);
+    CHECK(((hw.vaRegs[VA_TX_CFG0(0) / 4] >> 5) & 3u) == 1u && hpf.pending[0] == 0u);
+    CHECK(audio_va_off_hpf(&vaIo, PIANO_AUDIO_MIC_ROUTE, &rb, &hpf) == 0);
+
+    // 2. On short recordings, audio_va_off_hpf restores the saved cutoff while muted before clock off.
+    hw = {};
+    hw.vaRegs[VA_DMIC_CFG / 4] = 0x80u;
+    hw.vaRegs[VA_TX_CFG0(0) / 4] = 0u;        // 4 Hz default cutoff
+    hw.vaRegs[VA_TX_CFG0(1) / 4] = 3u << 5;   // saved non-150 Hz cutoff
+    hpf = {};
+    CHECK(audio_va_on_hpf(&vaIo, PIANO_AUDIO_VA_GAIN, PIANO_AUDIO_MIC_ROUTE, &rb, &hpf) == 0);
+    CHECK(hpf.pending[0] == 1u && hpf.pending[1] == 1u);
+    CHECK(audio_va_off_hpf(&vaIo, PIANO_AUDIO_MIC_ROUTE, &rb, &hpf) == 0);
+    CHECK(((hw.vaRegs[VA_TX_CFG0(0) / 4] >> 5) & 3u) == 0u && hpf.pending[0] == 0u);
+    CHECK(((hw.vaRegs[VA_TX_CFG0(1) / 4] >> 5) & 3u) == 3u && hpf.pending[1] == 0u);
 }
 
 void testRealStockPresetIfPresent(const char *path) {
