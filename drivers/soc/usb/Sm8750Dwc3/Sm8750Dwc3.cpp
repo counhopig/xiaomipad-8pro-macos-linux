@@ -2885,7 +2885,7 @@ bool Sm8750Dwc3::start(IOService *provider)
   gLock = IOLockAlloc();
   gSleepLock = IOLockAlloc();   // the sleep guard: QSCRATCH writes (the takeover, a monitor poke) and setPowerState
   gHandoffLock = IOLockAlloc();
-  gSleep = UsbSleep(false);   // CPU suspend cannot preserve a live host USB session
+  gSleep = UsbSleep();   // CPU suspend cannot preserve a live host USB session
   if (!gLock || !gSleepLock || !gHandoffLock) return false;
   stage(1, "probe: GCC and TCSR (read only)");
   if (!probeClocks()) { stage(-1, "probe: GCC map"); return true; }
