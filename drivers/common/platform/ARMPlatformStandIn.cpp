@@ -32,8 +32,10 @@ void AppleARMFunction::registerFunctionParent(IOService *, IOService *) {}
 namespace AppleAudioClock {
 struct Utility {
     static uint64_t getSynchronousClockDomain(uint64_t, uint64_t);
+    static uint32_t getUSBAudioAlignment();
 };
 uint64_t Utility::getSynchronousClockDomain(uint64_t, uint64_t) {return 0;}
+uint32_t Utility::getUSBAudioAlignment() {return 0;}   // AppleUSBAudio: 0 when the platform has no AppleAudioClock property
 }
 
 // The platform function names the kept kexts pass to callPlatformFunction: nothing implements them here.
