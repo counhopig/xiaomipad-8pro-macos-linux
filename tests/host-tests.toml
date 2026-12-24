@@ -3192,3 +3192,8 @@ cc -std=c11 -O1 -D_POSIX_C_SOURCE=200809L -Wall -Wextra -Werror -fsanitize=addre
   -I"$t/include" -I"$t/vendor_nmv2/include" \
   "$t/src/nmv2_transport_a830_ffi.c" "$t/tests/test_ring_slab.c" -o "$OUT/t" && "$OUT/t"
 '''
+
+[[test]]
+name = "release-manifest"
+paths = ["tools/build-support/release_manifest.py", "tools/installer-pack", "tools/project_identity.py", "tests/tools/test_release_manifest.py"]
+run = "python3 -m unittest tests/tools/test_release_manifest.py"

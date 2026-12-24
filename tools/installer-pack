@@ -129,6 +129,7 @@ def main():
     p.add_argument('--inputs', type=Path, help='Pinned tool download cache')
     p.add_argument('--native', action='store_true', help=argparse.SUPPRESS)
     p.add_argument('--root-code-sha256', help=argparse.SUPPRESS)
+    p.add_argument('--boot-batch-id', help=argparse.SUPPRESS)
     p.add_argument('--installer-image', type=Path)
     p.add_argument('--disk', type=Path, help='The system disk (disk.img) the desktop build made for this layout')
     p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
@@ -169,8 +170,18 @@ def main():
     need(seed_bytes(payload_disks(args.payload)[0]) == disk_bytes,
          'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
     batch_manifest = find_boot_manifest(args.payload, args.uefi_esp)
+    boot_batch_id = args.boot_batch_id
     if batch_manifest is not None:
-        verify_boot_batch(batch_manifest, args.payload, args.uefi_esp)
+        batch_data = verify_boot_batch(batch_manifest, args.payload, args.uefi_esp)
+        manifest_batch_id = batch_data.get('build_id') or batch_manifest.parent.name
+        if boot_batch_id is not None:
+            need(boot_batch_id == manifest_batch_id,
+                 f'--boot-batch-id {boot_batch_id!r} does not match boot product manifest build_id '
+                 f'{manifest_batch_id!r} ({batch_manifest})')
+        else:
+            boot_batch_id = manifest_batch_id
+    identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
+    current_revision = identity['revision']()
     os.umask(0o077)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=args.native)
@@ -181,13 +192,16 @@ def main():
         command = ['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
                    '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
                    '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                   '-e', f'BOARD={os.environ.get("BOARD", "piano")}']
+                   '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
+                   '-e', f'PROJECT_REVISION={current_revision}']
         # The inventory names disk.img by device, inode, size and mtime: check it here, outside the container, and hand
         # its value in.
         disk = args.disk.resolve()
         native_args = ['--root-code-sha256', root_code(disk),
                        '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
                        '--layout', args.layout, '--disk-sectors', str(sizes['disk_sectors'])]
+        if boot_batch_id is not None:
+            native_args += ['--boot-batch-id', boot_batch_id]
         if args.android_gib is not None:
             native_args += ['--android-gib', str(args.android_gib)]
         if args.linux_gib is not None:
@@ -251,6 +265,26 @@ def main():
     add('esp', image, 'esp.fat')
     manifest = dict(format=2, layout=args.layout, **version, store_bytes=store_bytes, files=files)
     (out / 'install.json').write_text(json.dumps(manifest, indent=2) + '\n')
+    build_params = dict(layout=args.layout, disk_sectors=sizes['disk_sectors'],
+                        disk_bytes=disk_bytes, store_bytes=store_bytes)
+    if args.android_gib is not None:
+        build_params['android_gib'] = args.android_gib
+    if args.linux_gib is not None:
+        build_params['linux_gib'] = args.linux_gib
+    precomputed = {entry['name']: {'size': entry['bytes'], 'sha256': entry['sha256']}
+                   for entry in files.values()}
+    release_manifest = runpy.run_path(str(REPO / 'tools/build-support/release_manifest.py'))
+    release_manifest['write_release_manifest'](
+        out,
+        [entry['name'] for entry in files.values()],
+        version=args.version,
+        revision=current_revision,
+        board=os.environ.get('BOARD') or 'piano',
+        boot_batch_id=boot_batch_id,
+        build_params=build_params,
+        write_version=False,
+        precomputed=precomputed,
+    )
     print(out / 'install.json')
     print('Private bundle: contains Apple and possibly per-device inputs. Do not publish it.')
 
