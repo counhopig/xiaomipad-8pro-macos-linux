@@ -24,6 +24,80 @@ from root_inputs import disk_stat
 import system_disk
 
 
+BOOT_BATCH_FORMAT = 1
+_HEX = frozenset('0123456789abcdef')
+
+
+def _is_batch_filename(name):
+    return (isinstance(name, str) and bool(name)
+            and '/' not in name and '\\' not in name
+            and name not in ('.', '..'))
+
+
+def _is_sha256_hex(value):
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX for ch in value)
+
+
+def find_boot_manifest(payload, uefi_esp):
+    """Locate a boot-products batch manifest governing payload or uefi_esp, if one exists."""
+    for path in (payload, uefi_esp):
+        parent = Path(path).resolve().parent
+        current = parent / 'boot-products/current'
+        if current.exists() or current.is_symlink():
+            manifest = current / 'manifest.json'
+            need(manifest.is_file(), f'Boot product manifest is missing or unreadable: {manifest}')
+            return manifest
+        if parent.parent.name == 'boot-products':
+            manifest = parent / 'manifest.json'
+            need(manifest.is_file(), f'Boot product manifest is missing or unreadable: {manifest}')
+            return manifest
+        sibling = parent / 'manifest.json'
+        if sibling.is_file():
+            try:
+                data = json.loads(sibling.read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if isinstance(data, dict) and ('payload_filename' in data or 'image_filename' in data):
+                return sibling
+    return None
+
+
+def verify_boot_batch(manifest_path, payload, uefi_esp):
+    """Verify payload and uefi_esp match the exact same boot-products batch manifest."""
+    manifest_path = Path(manifest_path)
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError) as error:
+        raise ValueError(f'Invalid boot product manifest {manifest_path}: {error}') from error
+    fmt = manifest.get('format') if isinstance(manifest, dict) else None
+    need(isinstance(manifest, dict) and not isinstance(fmt, bool) and fmt == BOOT_BATCH_FORMAT,
+         f'Unsupported boot product manifest format in {manifest_path}')
+    files = manifest.get('files')
+    payload_name = manifest.get('payload_filename')
+    image_name = manifest.get('image_filename')
+    need(isinstance(files, dict)
+         and _is_batch_filename(payload_name)
+         and _is_batch_filename(image_name)
+         and payload_name != image_name,
+         f'Incomplete or invalid boot product manifest: {manifest_path}')
+    batch_id = manifest.get('build_id') or manifest_path.parent.name
+    for role, name, path in (('payload', payload_name, Path(payload)), ('uefi_esp', image_name, Path(uefi_esp))):
+        entry = files.get(name)
+        size = entry.get('size') if isinstance(entry, dict) else None
+        sha = entry.get('sha256') if isinstance(entry, dict) else None
+        need(isinstance(entry, dict)
+             and not isinstance(size, bool) and isinstance(size, int) and size >= 0
+             and _is_sha256_hex(sha),
+             f'Boot product manifest {manifest_path} is missing or invalid {role} entry {name!r}')
+        actual_size = path.stat().st_size
+        actual_sha = digest(path)
+        need(actual_size == size and actual_sha == sha,
+             f'Boot batch mismatch for {role} ({path}) against batch {batch_id} ({manifest_path}): '
+             f'expected size={size} sha256={sha}, '
+             f'got size={actual_size} sha256={actual_sha}')
+    return manifest
+
+
 def payload_disks(payload):
     """The RAM disks BOOT.BIN carries: the system disk's empty seed and, when it has one, the project image."""
     with payload.open('rb') as stream:
@@ -94,6 +168,9 @@ def main():
          f'its system disk must be {capacity} MiB, not {disk_bytes / MIB:g}')
     need(seed_bytes(payload_disks(args.payload)[0]) == disk_bytes,
          'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
+    batch_manifest = find_boot_manifest(args.payload, args.uefi_esp)
+    if batch_manifest is not None:
+        verify_boot_batch(batch_manifest, args.payload, args.uefi_esp)
     os.umask(0o077)
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=args.native)

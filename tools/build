@@ -1243,29 +1243,141 @@ def wifi_country(output):
     return seed_settings.localization(settings)[1].rsplit('_', 1)[-1]
 
 
-def publish_boot(stage, output, filename, esp):
+def _link_or_copy_ro(src, dst):
+    """Copy an immutable batch file into dst via CoW reflink (never a shared hardlink), then mark read-only."""
+    clone_file = product_cache_tools()['_clone_file']
+    if not clone_file(Path(src), Path(dst)):
+        shutil.copyfile(src, dst)
+    Path(dst).chmod(0o444)
+
+
+def _prune_boot_batches(boot_products, active_id, keep=3):
+    candidates = []
+    for child in boot_products.iterdir():
+        if child.name == 'current' or child.name == active_id or child.name.startswith(('.batch-', '.current.')):
+            continue
+        if child.is_symlink() or not child.is_dir():
+            continue
+        try:
+            candidates.append((child.stat().st_mtime_ns, child.name, child))
+        except OSError:
+            continue
+    candidates.sort(reverse=True)
+    for _, _, stale in candidates[max(0, keep - 1):]:
+        shutil.rmtree(stale, ignore_errors=True)
+
+
+def _boot_batch_matches(batch_dir, expected_manifest):
+    manifest_path = batch_dir / 'manifest.json'
+    if not manifest_path.is_file() or manifest_path.is_symlink():
+        return False
+    try:
+        existing = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if existing != expected_manifest:
+        return False
+    for name, info in expected_manifest['files'].items():
+        path = batch_dir / name
+        if path.is_symlink() or not path.is_file():
+            return False
+        if path.stat().st_size != info['size'] or digest(path) != info['sha256']:
+            return False
+    return True
+
+
+def publish_boot(stage, output, filename, esp, *, revision=None):
+    stage, output = Path(stage), Path(output)
     if not esp:
         (stage / filename).replace(output / filename)
         return output / filename
-    # Keep both public filenames for existing callers. Serialize writers and save the old
-    # payload inode so a failure replacing the second file can restore the first.
-    with (output / 'boot-inputs/.publish.lock').open('a') as lock:
+    lock_path = output / 'boot-inputs/.publish.lock'
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Stage an immutable batch under boot-products/<build-id>/, atomically switch
+    # boot-products/current to it, and refresh the top-level compatibility files under lock.
+    with lock_path.open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        payload = output / 'BOOT.BIN'
-        backup = stage / 'previous-payload'
+        staged_payload = stage / 'BOOT.BIN'
+        staged_image = stage / filename
+        payload_size, payload_sha = staged_payload.stat().st_size, digest(staged_payload)
+        image_size, image_sha = staged_image.stat().st_size, digest(staged_image)
+        pair_sha = hashlib.sha256(f'{revision or ""}\0{filename}\0{payload_sha}\0{image_sha}'.encode()).hexdigest()[:16]
+        rev_prefix = re.sub(r'[^A-Za-z0-9._-]+', '-', revision).strip('-') if revision else ''
+        build_id = f'{rev_prefix}-{pair_sha}' if rev_prefix else f'batch-{pair_sha}'
+        manifest = {
+            'format': 1,
+            'build_id': build_id,
+            'image_filename': filename,
+            'payload_filename': 'BOOT.BIN',
+            'files': {
+                'BOOT.BIN': {'sha256': payload_sha, 'size': payload_size},
+                filename: {'sha256': image_sha, 'size': image_size},
+            },
+        }
+        if revision:
+            manifest['revision'] = revision
+
+        boot_products = output / 'boot-products'
+        boot_products.mkdir(parents=True, exist_ok=True)
+        current = boot_products / 'current'
+        current_target = os.readlink(current) if current.is_symlink() else None
+        batch_dir = boot_products / build_id
+        if not _boot_batch_matches(batch_dir, manifest):
+            if batch_dir.exists() or batch_dir.is_symlink():
+                if current_target == build_id or (current.exists() and current.resolve() == batch_dir.resolve()):
+                    raise RuntimeError(f'Active boot batch {batch_dir} does not match expected manifest')
+                if batch_dir.is_symlink() or batch_dir.is_file():
+                    batch_dir.unlink()
+                else:
+                    shutil.rmtree(batch_dir)
+            with tempfile.TemporaryDirectory(dir=boot_products, prefix='.batch-') as tmp_batch:
+                batch_stage = Path(tmp_batch) / build_id
+                batch_stage.mkdir()
+                batch_payload = batch_stage / 'BOOT.BIN'
+                batch_image = batch_stage / filename
+                shutil.copyfile(staged_payload, batch_payload)
+                shutil.copyfile(staged_image, batch_image)
+                if (batch_payload.stat().st_size != payload_size or digest(batch_payload) != payload_sha
+                        or batch_image.stat().st_size != image_size or digest(batch_image) != image_sha):
+                    raise RuntimeError('Boot artifacts changed during publication')
+                batch_payload.chmod(0o444)
+                batch_image.chmod(0o444)
+                batch_manifest = batch_stage / 'manifest.json'
+                batch_manifest.write_text(json.dumps(manifest, sort_keys=True, indent=2) + '\n', encoding='utf-8')
+                batch_manifest.chmod(0o444)
+                batch_stage.rename(batch_dir)
+
+        tmp_link = boot_products / f'.current.{os.getpid()}.tmp'
+        tmp_link.unlink(missing_ok=True)
+        tmp_link.symlink_to(build_id)
         try:
-            os.link(payload, backup, follow_symlinks=False)
-        except FileNotFoundError:
-            pass
-        (stage / 'BOOT.BIN').replace(payload)
-        try:
-            (stage / filename).replace(output / filename)
+            os.replace(tmp_link, current)
         except BaseException:
-            if os.path.lexists(backup):
-                backup.replace(payload)
-            else:
-                payload.unlink()
+            tmp_link.unlink(missing_ok=True)
             raise
+
+        with tempfile.TemporaryDirectory(dir=output, prefix='.publish-') as tmp_pub:
+            tmp_pub = Path(tmp_pub)
+            tmp_payload = tmp_pub / 'BOOT.BIN'
+            tmp_image = tmp_pub / filename
+            _link_or_copy_ro(batch_dir / 'BOOT.BIN', tmp_payload)
+            _link_or_copy_ro(batch_dir / filename, tmp_image)
+            payload = output / 'BOOT.BIN'
+            backup = tmp_pub / 'previous-payload'
+            try:
+                os.link(payload, backup, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            tmp_payload.replace(payload)
+            try:
+                tmp_image.replace(output / filename)
+            except BaseException:
+                if os.path.lexists(backup):
+                    backup.replace(payload)
+                else:
+                    payload.unlink(missing_ok=True)
+                raise
+        _prune_boot_batches(boot_products, build_id, keep=3)
     return output / filename
 
 
@@ -1418,7 +1530,7 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
             '-v', f'{REPO}:/project:ro', *mounts, '-w', '/build', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
             '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', f'PROJECT_REVISION={revision}',
             '-e', 'PYTHONDONTWRITEBYTECODE=1', container_image(inputs, directory), *command)
-        published = publish_boot(stage, output, filename, esp)
+        published = publish_boot(stage, output, filename, esp, revision=revision)
     print(published)
 
 

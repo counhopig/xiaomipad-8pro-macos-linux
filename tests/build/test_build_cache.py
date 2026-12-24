@@ -2232,5 +2232,226 @@ class DriverGroupRegistryTest(unittest.TestCase):
         )
 
 
+class BootPublicationTest(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.build_ns = runpy.run_path(str(REPO / 'tools/build'))
+        self.pack_ns = runpy.run_path(str(REPO / 'tools/installer-pack'))
+
+    def test_publish_boot_creates_immutable_batch_and_rejects_mixed_pair(self):
+        publish_boot = self.build_ns['publish_boot']
+        find_boot_manifest = self.pack_ns['find_boot_manifest']
+        verify_boot_batch = self.pack_ns['verify_boot_batch']
+
+        out = self.root / 'out'
+        out.mkdir()
+        filename = 'boot-esp-persistent.img'
+
+        stage1 = self.root / 'stage1'
+        stage1.mkdir()
+        (stage1 / 'BOOT.BIN').write_bytes(b'payload-v1')
+        (stage1 / filename).write_bytes(b'image-v1')
+        published1 = publish_boot(stage1, out, filename, esp=True, revision='rev111')
+        self.assertEqual(published1, out / filename)
+        self.assertEqual((out / 'BOOT.BIN').read_bytes(), b'payload-v1')
+        self.assertEqual((out / filename).read_bytes(), b'image-v1')
+
+        current = out / 'boot-products/current'
+        self.assertTrue(current.is_symlink())
+        target1 = os.readlink(current)
+        self.assertFalse(os.path.isabs(target1))
+        batch1 = out / 'boot-products' / target1
+        self.assertTrue(batch1.is_dir())
+        m1_path = batch1 / 'manifest.json'
+        m1 = json.loads(m1_path.read_text(encoding='utf-8'))
+        self.assertEqual(m1['format'], 1)
+        self.assertEqual(m1['build_id'], target1)
+        self.assertEqual(m1['revision'], 'rev111')
+        self.assertEqual(m1['payload_filename'], 'BOOT.BIN')
+        self.assertEqual(m1['image_filename'], filename)
+        self.assertEqual(m1['files']['BOOT.BIN'], {
+            'sha256': hashlib.sha256(b'payload-v1').hexdigest(),
+            'size': len(b'payload-v1'),
+        })
+        self.assertEqual(m1['files'][filename], {
+            'sha256': hashlib.sha256(b'image-v1').hexdigest(),
+            'size': len(b'image-v1'),
+        })
+        for name in ('BOOT.BIN', filename, 'manifest.json'):
+            self.assertEqual((batch1 / name).stat().st_mode & 0o777, 0o444)
+
+        found1 = find_boot_manifest(out / 'BOOT.BIN', out / filename)
+        self.assertEqual(found1, current / 'manifest.json')
+        verify_boot_batch(found1, out / 'BOOT.BIN', out / filename)
+
+        # Publish batch 2; batch 1 remains immutable and intact.
+        stage2 = self.root / 'stage2'
+        stage2.mkdir()
+        (stage2 / 'BOOT.BIN').write_bytes(b'payload-v2')
+        (stage2 / filename).write_bytes(b'image-v2')
+        publish_boot(stage2, out, filename, esp=True, revision='rev222')
+        target2 = os.readlink(current)
+        self.assertNotEqual(target2, target1)
+        batch2 = out / 'boot-products' / target2
+        self.assertEqual((batch1 / 'BOOT.BIN').read_bytes(), b'payload-v1')
+        self.assertEqual((batch1 / filename).read_bytes(), b'image-v1')
+        self.assertEqual((batch2 / 'BOOT.BIN').read_bytes(), b'payload-v2')
+        self.assertEqual((batch2 / filename).read_bytes(), b'image-v2')
+        verify_boot_batch(find_boot_manifest(out / 'BOOT.BIN', out / filename), out / 'BOOT.BIN', out / filename)
+
+        # Direct batch directory invocation also locates and validates sibling manifest.json.
+        self.assertEqual(find_boot_manifest(batch1 / 'BOOT.BIN', batch1 / filename), batch1 / 'manifest.json')
+        verify_boot_batch(batch1 / 'manifest.json', batch1 / 'BOOT.BIN', batch1 / filename)
+
+        # Simulated crash leaving top-level BOOT.BIN from batch 2 and image from batch 1:
+        # boot-products/current still points atomically to complete consistent batch 2,
+        # and batch consistency validation rejects the mixed top-level pair.
+        (out / filename).unlink()
+        shutil.copyfile(batch1 / filename, out / filename)
+        self.assertEqual((out / 'BOOT.BIN').read_bytes(), b'payload-v2')
+        self.assertEqual((out / filename).read_bytes(), b'image-v1')
+        self.assertEqual((current / 'BOOT.BIN').read_bytes(), b'payload-v2')
+        self.assertEqual((current / filename).read_bytes(), b'image-v2')
+        with self.assertRaisesRegex(ValueError, 'Boot batch mismatch'):
+            verify_boot_batch(find_boot_manifest(out / 'BOOT.BIN', out / filename), out / 'BOOT.BIN', out / filename)
+        with self.assertRaisesRegex(ValueError, 'Boot batch mismatch'):
+            verify_boot_batch(batch1 / 'manifest.json', batch2 / 'BOOT.BIN', batch1 / filename)
+
+        # Standalone directory with no manifest returns None cleanly.
+        standalone = self.root / 'standalone'
+        standalone.mkdir()
+        (standalone / 'BOOT.BIN').write_bytes(b'solo-payload')
+        (standalone / 'uefi-esp.img').write_bytes(b'solo-image')
+        self.assertIsNone(find_boot_manifest(standalone / 'BOOT.BIN', standalone / 'uefi-esp.img'))
+
+        # Dangling boot-products/current symlink fails closed instead of skipping validation.
+        (out / 'boot-products/current').unlink()
+        (out / 'boot-products/current').symlink_to('missing-batch')
+        with self.assertRaisesRegex(ValueError, 'manifest is missing or unreadable'):
+            find_boot_manifest(out / 'BOOT.BIN', out / filename)
+
+        # Immutable batch files and top-level compatibility files use distinct inodes (never shared hardlinks).
+        self.assertNotEqual((batch2 / 'BOOT.BIN').stat().st_ino, (out / 'BOOT.BIN').stat().st_ino)
+        # Sanitized revision prefix collisions still produce distinct build_ids.
+        sr1, sr2 = self.root / 'sr1', self.root / 'sr2'
+        sr1.mkdir()
+        sr2.mkdir()
+        (sr1 / 'BOOT.BIN').write_bytes(b'same-p')
+        (sr1 / filename).write_bytes(b'same-i')
+        (sr2 / 'BOOT.BIN').write_bytes(b'same-p')
+        (sr2 / filename).write_bytes(b'same-i')
+        publish_boot(sr1, out, filename, esp=True, revision='a/b')
+        id_ab = os.readlink(current)
+        self.assertNotEqual((out / 'boot-products' / id_ab / filename).stat().st_ino, (out / filename).stat().st_ino)
+        publish_boot(sr2, out, filename, esp=True, revision='a:b')
+        id_colon = os.readlink(current)
+        self.assertNotEqual(id_ab, id_colon)
+
+        # Publishing more batches prunes older non-current batches while keeping current + 2 recent.
+        for idx in range(4):
+            sb = self.root / f'prune-{idx}'
+            sb.mkdir()
+            (sb / 'BOOT.BIN').write_bytes(f'p-{idx}'.encode())
+            (sb / filename).write_bytes(f'i-{idx}'.encode())
+            publish_boot(sb, out, filename, esp=True, revision=f'r{idx}')
+        remaining = [p.name for p in (out / 'boot-products').iterdir() if p.is_dir() and not p.is_symlink()]
+        self.assertLessEqual(len(remaining), 3)
+        self.assertIn(os.readlink(current), remaining)
+
+        # Unrelated sibling manifest.json is ignored rather than causing false failures.
+        unrelated = self.root / 'unrelated'
+        unrelated.mkdir()
+        (unrelated / 'BOOT.BIN').write_bytes(b'solo-p')
+        (unrelated / 'uefi-esp.img').write_bytes(b'solo-i')
+        (unrelated / 'manifest.json').write_text(json.dumps({'format': 2, 'layout': 'macos'}))
+        self.assertIsNone(find_boot_manifest(unrelated / 'BOOT.BIN', unrelated / 'uefi-esp.img'))
+
+        # Missing manifest inside boot-products/<id>/ fails closed.
+        missing_dir = out / 'boot-products/incomplete-batch'
+        missing_dir.mkdir(parents=True)
+        (missing_dir / 'BOOT.BIN').write_bytes(b'x')
+        (missing_dir / filename).write_bytes(b'y')
+        with self.assertRaisesRegex(ValueError, 'manifest is missing or unreadable'):
+            find_boot_manifest(missing_dir / 'BOOT.BIN', missing_dir / filename)
+
+        # verify_boot_batch rejects bool format/size, negative size, traversal names, duplicate names, and bad sha256.
+        p_ok = self.root / 'p.bin'
+        i_ok = self.root / 'i.img'
+        p_ok.write_bytes(b'pp')
+        i_ok.write_bytes(b'ii')
+        p_sha = hashlib.sha256(b'pp').hexdigest()
+        i_sha = hashlib.sha256(b'ii').hexdigest()
+        bad_m = self.root / 'bad-manifest.json'
+        for bad_obj in (
+            {'format': True, 'payload_filename': 'BOOT.BIN', 'image_filename': filename,
+             'files': {'BOOT.BIN': {'size': 2, 'sha256': p_sha}, filename: {'size': 2, 'sha256': i_sha}}},
+            {'format': 1, 'payload_filename': 'BOOT.BIN', 'image_filename': filename,
+             'files': {'BOOT.BIN': {'size': True, 'sha256': p_sha}, filename: {'size': 2, 'sha256': i_sha}}},
+            {'format': 1, 'payload_filename': 'BOOT.BIN', 'image_filename': filename,
+             'files': {'BOOT.BIN': {'size': -1, 'sha256': p_sha}, filename: {'size': 2, 'sha256': i_sha}}},
+            {'format': 1, 'payload_filename': '../BOOT.BIN', 'image_filename': filename,
+             'files': {'../BOOT.BIN': {'size': 2, 'sha256': p_sha}, filename: {'size': 2, 'sha256': i_sha}}},
+            {'format': 1, 'payload_filename': 'SAME', 'image_filename': 'SAME',
+             'files': {'SAME': {'size': 2, 'sha256': p_sha}}},
+            {'format': 1, 'payload_filename': 'BOOT.BIN', 'image_filename': filename,
+             'files': {'BOOT.BIN': {'size': 2, 'sha256': p_sha.upper()}, filename: {'size': 2, 'sha256': i_sha}}},
+        ):
+            bad_m.write_text(json.dumps(bad_obj))
+            with self.assertRaises(ValueError):
+                verify_boot_batch(bad_m, p_ok, i_ok)
+
+    def test_installer_pack_cli_rejects_mixed_boot_batch(self):
+        layout_mod = runpy.run_path(str(REPO / 'tools/installer/layout.py'))
+        out = self.root / 'out'
+        out.mkdir()
+        esp_files = self.root / 'esp-files'
+        (esp_files / 'EFI/UniXNU').mkdir(parents=True)
+        (esp_files / 'EFI/UniXNU/UniXNU.efi').write_bytes(b'efi')
+        disk = self.root / 'disk.img'
+        size_bytes = layout_mod['disk_capacity_mib']('macos') * 1024 * 1024
+        with disk.open('wb') as stream:
+            stream.truncate(size_bytes)
+        seed = struct.pack('<8sIIQQ', b'DBRDISK1', 1, 4096, size_bytes, 0)
+        payload1 = struct.pack('<4I1024s', 0, 0, len(seed), 0, b'') + seed
+        payload2 = struct.pack('<4I1024s', 0, 0, len(seed), 1, b'') + seed
+        filename = 'boot-esp-persistent.img'
+        publish_boot = self.build_ns['publish_boot']
+
+        s1 = self.root / 's1'
+        s1.mkdir()
+        (s1 / 'BOOT.BIN').write_bytes(payload1)
+        (s1 / filename).write_bytes(b'img-v1')
+        publish_boot(s1, out, filename, esp=True)
+        b1_image = out / 'boot-products' / os.readlink(out / 'boot-products/current') / filename
+
+        s2 = self.root / 's2'
+        s2.mkdir()
+        (s2 / 'BOOT.BIN').write_bytes(payload2)
+        (s2 / filename).write_bytes(b'img-v2')
+        publish_boot(s2, out, filename, esp=True)
+
+        # Simulate mixed top-level pair: batch-2 BOOT.BIN + batch-1 boot image.
+        (out / filename).unlink()
+        shutil.copyfile(b1_image, out / filename)
+        stage0 = self.root / 'stage0.bin'
+        stage0.write_bytes(b's0')
+        installer_img = self.root / 'installer.img'
+        installer_img.write_bytes(b'inst')
+        pack_out = self.root / 'pack-out'
+        res = subprocess.run([
+            sys.executable, str(REPO / 'tools/installer-pack'),
+            '--native', '--inputs', str(self.root), '--output', str(pack_out),
+            '--layout', 'macos', '--version', '0.0.0-test', '--disk', str(disk),
+            '--root-code-sha256', 'c' * 64,
+            '--payload', str(out / 'BOOT.BIN'), '--uefi-esp', str(out / filename),
+            '--esp-files', str(esp_files), '--stage0', str(stage0),
+            '--installer-image', str(installer_img),
+        ], capture_output=True, text=True)
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn('Boot batch mismatch', res.stderr)
+
+
 if __name__ == '__main__':
     unittest.main()
