@@ -112,8 +112,6 @@ void ioWr(void *, Window w, uint32_t offset, uint32_t value) { wr32(windowBase(w
 void ioDelay(void *, unsigned us) { IODelay(us); }
 const Io gIo = {nullptr, ioRd, ioWr, ioDelay};
 
-const char *resultName(ReadResult r) { return r == ReadResult::ok ? "ok" : r == ReadResult::error ? "error" : "timeout"; }
-
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------ the HID device

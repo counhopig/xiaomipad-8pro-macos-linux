@@ -24,6 +24,7 @@ using sm8750spmi_observer::kSpmiObsv;
 using sm8750spmi_observer::kSpmiObsvBytes;
 using sm8750spmi_observer::kStatusDone;
 using sm8750spmi_observer::kStatusErrors;
+using sm8750spmi_observer::resultName;
 using sm8750spmi_observer::spmiArbiter;
 using sm8750spmi_observer::spmiFindApid;
 using sm8750spmi_observer::spmiRead8;
