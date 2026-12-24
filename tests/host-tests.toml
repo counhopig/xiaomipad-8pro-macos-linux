@@ -1214,6 +1214,11 @@ paths = ["userland/menubar/SystemMetrics.m", "drivers/soc/thermal/Sm8750Thermal.
 run = "python3 userland/menubar/tests/thermal_keys_test.py"
 
 [[test]]
+name = "menubar-boot-switch-rollback"
+paths = ["userland/menubar/BootSwitch.m", "userland/menubar/main.m", "userland/menubar/tests/boot_switch_rollback_test.py"]
+run = "python3 userland/menubar/tests/boot_switch_rollback_test.py"
+
+[[test]]
 name = "video-service-info"
 paths = ["userland/video-service/", "drivers/soc/video/", "boards/piano/board.toml", "pins/vendor-firmware.lock.toml"]
 run = "python3 userland/video-service/tests/test_info.py"

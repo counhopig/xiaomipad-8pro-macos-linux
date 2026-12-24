@@ -82,8 +82,8 @@ BOOL pianoPerformSwitch(NSString *target, BOOL restart, NSString **errorOut) {
 
     NSDictionary *props = @{ @"request-next": canonical };
     kern_return_t kr = IORegistryEntrySetCFProperties(svc, (__bridge CFDictionaryRef)props);
-    IOObjectRelease(svc);
     if (kr != KERN_SUCCESS) {
+        IOObjectRelease(svc);
         if (errorOut) {
             *errorOut = [NSString stringWithFormat:@"PianoBootMailbox rejected request-next=%@ (0x%x)", canonical, kr];
         }
@@ -93,11 +93,23 @@ BOOL pianoPerformSwitch(NSString *target, BOOL restart, NSString **errorOut) {
     if (restart && ![canonical isEqualToString:@"none"]) {
         OSStatus err = sendLoginWindowRestart();
         if (err != noErr) {
+            NSDictionary *rollbackProps = @{ @"request-next": @"none" };
+            kern_return_t rkr = IORegistryEntrySetCFProperties(svc, (__bridge CFDictionaryRef)rollbackProps);
+            IOObjectRelease(svc);
             if (errorOut) {
-                *errorOut = [NSString stringWithFormat:@"Failed to send restart event to loginwindow (%d)", (int)err];
+                if (rkr == KERN_SUCCESS) {
+                    *errorOut = [NSString stringWithFormat:
+                                 @"Failed to send restart event to loginwindow (%d); request-next was rolled back to none",
+                                 (int)err];
+                } else {
+                    *errorOut = [NSString stringWithFormat:
+                                 @"Failed to send restart event to loginwindow (%d) and failed to roll back request-next to none (0x%x); PianoBootMailbox may still be armed",
+                                 (int)err, rkr];
+                }
             }
             return NO;
         }
     }
+    IOObjectRelease(svc);
     return YES;
 }

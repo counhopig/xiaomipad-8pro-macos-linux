@@ -957,6 +957,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
     NSString *err = nil;
     if (!pianoPerformSwitch(target, YES, &err)) {
+        [self refreshPopoverBootSwitch];
         NSAlert *errAlert = [[NSAlert alloc] init];
         errAlert.alertStyle = NSAlertStyleWarning;
         errAlert.messageText = L(@"switch.errorTitle");
