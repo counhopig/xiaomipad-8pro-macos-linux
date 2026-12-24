@@ -2020,6 +2020,7 @@ static void beginRecoveryGate()
  * refused further submissions (kIOReturnNotPermitted) after 3 hangs, each within 60 s of the last. */
 static void chargeCulpritLocked(bool charge_culprit,uint32_t culprit,CoreBox *box)
 {
+    /* 60 s repeat-hang window matching upstream GpuConnection::HangMemory (onepluspad-2pro-macos 98b3139). */
     constexpr uint64_t kClientHangWindowNs=60000000000ULL;
     if(!charge_culprit)native_adreno_hang_culprits[4]=native_adreno_hang_culprits[4]+1;
     else if(culprit>=NativeAdrenoMaxClients)native_adreno_hang_culprits[2]=native_adreno_hang_culprits[2]+1;
