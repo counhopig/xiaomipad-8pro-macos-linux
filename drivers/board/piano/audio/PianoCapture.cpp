@@ -57,25 +57,16 @@ void hpfRestoreTick(thread_call_param_t, thread_call_param_t) {
     IOLockUnlock(gHpfLock);
 }
 
-void cancelHpfTimer(bool releaseCall) {
-    if (gHpfLock) {
-        IOLockLock(gHpfLock);
-        gHpfCancel = true;
-        if (releaseCall) {
-            gHpf.pending[0] = 0;
-            gHpf.pending[1] = 0;
-        }
-        IOLockUnlock(gHpfLock);
-    } else {
-        gHpfCancel = true;
+void cancelHpfTimer(bool clearPending) {
+    if (!gHpfLock) return;
+    IOLockLock(gHpfLock);
+    gHpfCancel = true;
+    if (clearPending) {
+        gHpf.pending[0] = 0;
+        gHpf.pending[1] = 0;
     }
-    if (gHpfCall) {
-        thread_call_cancel_wait(gHpfCall);
-        if (releaseCall) {
-            thread_call_free(gHpfCall);
-            gHpfCall = nullptr;
-        }
-    }
+    IOLockUnlock(gHpfLock);
+    if (gHpfCall) thread_call_cancel_wait(gHpfCall);
 }
 
 void unmapAll() {
@@ -86,9 +77,29 @@ void unmapAll() {
 
 }  // namespace
 
+bool captureHardwareInit() {
+    if (!gHpfLock) gHpfLock = IOLockAlloc();
+    if (!gHpfLock) return false;
+    if (!gHpfCall) gHpfCall = thread_call_allocate(hpfRestoreTick, nullptr);
+    if (!gHpfCall) {
+        IOLockFree(gHpfLock);
+        gHpfLock = nullptr;
+        return false;
+    }
+    return true;
+}
+
 int captureHardwareOn(void *owner) {
     auto *service = static_cast<IOService *>(owner);
-    if (gOnline) return 0;
+    if (!gHpfLock || !gHpfCall) {
+        if (service) service->setProperty("CaptureHardwarePhase", "HPF timer unavailable");
+        return -5;
+    }
+    IOLockLock(gHpfLock);
+    const bool alreadyOnline = gOnline;
+    if (!alreadyOnline) gHpfCancel = false;
+    IOLockUnlock(gHpfLock);
+    if (alreadyOnline) return 0;
 
     constexpr int kRoute = PIANO_AUDIO_MIC_ROUTE;
     constexpr unsigned kGain = PIANO_AUDIO_VA_GAIN;
@@ -111,12 +122,10 @@ int captureHardwareOn(void *owner) {
         }
     }
 
-    if (!gHpfLock) gHpfLock = IOLockAlloc();
-    if (!gHpfCall) gHpfCall = thread_call_allocate(hpfRestoreTick, nullptr);
     const unsigned pinErrors = audio_va_pin_apply(&kLpiIo, gPinSpecs, gPinStates, gPinCount);
     AudioVaReadback rb = {};
-    gHpf = {};
-    const int vaRc = pinErrors ? -1 : audio_va_on_hpf(&kVaIo, kGain, kRoute, &rb, &gHpf);
+    AudioVaHpf hpf = {};
+    const int vaRc = pinErrors ? -1 : audio_va_on_hpf(&kVaIo, kGain, kRoute, &rb, &hpf);
     if (vaRc) {
         const unsigned restoreErrors = audio_va_pin_restore(&kLpiIo, gPinStates, gPinCount);
         IOLog("PianoAudio: VA DMIC enable failed route %d pinErrors %u vaRc %d restoreErrors %u\n",
@@ -126,16 +135,15 @@ int captureHardwareOn(void *owner) {
         return -5;
     }
 
-    if (gHpfLock) IOLockLock(gHpfLock);
+    IOLockLock(gHpfLock);
     gOnline = true;
-    gHpfCancel = false;
-    const bool needHpf = gHpf.pending[0] || gHpf.pending[1];
-    if (gHpfLock) IOLockUnlock(gHpfLock);
-    if (needHpf && gHpfLock && gHpfCall) {
+    gHpf = gHpfCancel ? AudioVaHpf{} : hpf;
+    if (!gHpfCancel && (gHpf.pending[0] || gHpf.pending[1])) {
         uint64_t deadline = 0;
         clock_interval_to_deadline(AUDIO_VA_HPF_SETTLE_MS, kMillisecondScale, &deadline);
         thread_call_enter_delayed(gHpfCall, deadline);
     }
+    IOLockUnlock(gHpfLock);
     if (service) {
         service->setProperty("CaptureHardwareStarts", ++gStarts, 32);
         service->setProperty("CaptureVaRoute", uint32_t(kRoute), 32);

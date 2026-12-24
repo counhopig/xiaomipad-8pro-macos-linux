@@ -205,7 +205,7 @@ void runGraph(uint64_t now,bool allowCommand) {
 }
 bool initialize(IOService *owner,IOLock *sharedLock,Sm8750AdspChannel *ch,void (*notify)()) {
     service=owner; lock=sharedLock; channel=ch;
-    hardwareAvailable=initializeHardwareJobs(lock,notify);
+    hardwareAvailable=initializeHardwareJobs(lock,notify) && captureHardwareInit();
     if(!hardwareAvailable) service->setProperty("CaptureStartupPhase","hardware work allocation failed");
     return hardwareAvailable;
 }
