@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Host test of PianoTouch's multitouch path (piano-touch-mt=1) and the test-only injection, no hardware:
+// Host test of PianoTouch's multitouch path (piano-touch-mt=1, opt-in) and the test-only injection, no hardware:
 //   - MtHid.h: the descriptor parsed (three application collections, report 0x02 with the buttons and X/Y, 0x3F of 16 bytes, 0x44 of
 //     1387 bytes, primary usage Generic Desktop / Mouse); every feature answer's bytes and length, the size answer of report 0x01, the
 //     0xDB bundle's sub-reports each after its length, the 0xD9 surface; the frame header and the bit packing round trip at the
@@ -10,9 +10,10 @@
 //     empty), the pointer engine abandoned without a click; 1:1 millimetres (a 100 px spread = 7.4 mm = the same on the surface);
 //     the right edge; a finger joining and one leaving; palms (a palm at the start, a finger turning palm mid-gesture); the two-finger
 //     tap's right click; one finger untouched by the path (tap and drag as before); disabled = no claim; the rotation's axes;
-//   - the default-on routing (2026-12-02) with the native touch screen published too: a lone finger stays a touch of the screen,
-//     two counted fingers are the trackpad's takeover and the screen's touches are cancelled, the screen gets nothing while the
-//     gesture runs and takes a lone finger again after it; piano-touch-mt=0: no claim ever, both fingers the screen's;
+//   - the routing with the native touch screen published too: under piano-touch-mt=0 (the default), all fingers stay touches of the
+//     screen with zero cancels; under piano-touch-mt=1 (opt-in), a lone finger stays a touch of the screen, two counted fingers are
+//     the trackpad's takeover and the screen's touches are cancelled, the screen gets nothing while the gesture runs and takes a lone
+//     finger again after it;
 //   - gestures()'s fScreenLock discipline (the P1 fix): a strict non-recursive mock lock (a recursive acquire, a double unlock
 //     or a frame that ends holding it flags at once) over every route — the cancel and the native frame under the lock, the
 //     reports to macOS never under it, one acquire and one release on each of them;
@@ -521,10 +522,10 @@ static void testRotation90()
   rig.lift();
 }
 
-// The default-on routing (owner 2026-12-02): PianoTouch::gestures with both HID devices published — the native touch screen (§18,
-// piano-touch-native=1 the default) and the multitouch trackpad (§17, piano-touch-mt=1 the default). A lone finger stays a touch of
-// the screen; two counted fingers are the trackpad's takeover, the screen's touches cancelled; while the gesture runs the screen gets
-// nothing; after every finger lifts the screen takes a lone finger again. piano-touch-mt=0: no claim ever, both fingers the screen's.
+// Routing with the native touch screen (§18, piano-touch-native=1 the default): under piano-touch-mt=0 (the default), no claim ever
+// occurs and all 1..10 fingers go directly to PianoTouchScreen. Under piano-touch-mt=1 (opt-in), a lone finger stays a touch of the
+// screen; two counted fingers are the trackpad's takeover, the screen's touches cancelled; while the gesture runs the screen gets
+// nothing; after every finger lifts the screen takes a lone finger again.
 static void testNativeHandoff()
 {
   Tracker tr;
@@ -577,11 +578,11 @@ static void testNativeHandoff()
     route(true, true);
     now += 8;
   };
-  {  // the defaults: one finger is the screen's, a second counted finger the trackpad's takeover
+  {  // piano-touch-mt=1 (opt-in): one finger is the screen's, a second counted finger the trackpad's takeover
     trackerReset(tr, TrackConfig());
     gestureReset(g, GestureConfig());
     MtConfig mc;
-    mc.enabled = true;   // the compiled default (piano-touch-mt=1; args-governed-defaults.txt pins the reader)
+    mc.enabled = true;   // explicit opt-in (piano-touch-mt=1; default is 0)
     mtReset(r, mc);
     nativeReset(nat, false);
     claimed = nativeReports = 0;
@@ -601,7 +602,7 @@ static void testNativeHandoff()
     // minFrames are both 2 frames), so only the first finger's slot was cancelled: two downs, one cancel in total.
     CHECK(nat.downs == 2 && nat.cancels == 1 && nat.slot[0].state == NativeSlotState::touching);
   }
-  {  // piano-touch-mt=0 (the rollback): no device, no claim; both fingers stay touches of the screen
+  {  // piano-touch-mt=0 (default): no device, no claim; both fingers stay touches of the screen
     trackerReset(tr, TrackConfig());
     gestureReset(g, GestureConfig());
     MtConfig off;
@@ -614,6 +615,43 @@ static void testNativeHandoff()
     CHECK(nat.slot[0].state == NativeSlotState::touching && nat.slot[1].state == NativeSlotState::touching);
     for (int i = 0; i < 6; ++i) frame({});
     CHECK(nativeIdle(nat));
+  }
+  {  // piano-touch-mt=0 (default): 2-, 3-, 4-, 5-finger native-only routing with zero cancels and clean lift
+    trackerReset(tr, TrackConfig());
+    gestureReset(g, GestureConfig());
+    MtConfig off;
+    off.enabled = false;
+    mtReset(r, off);
+    nativeReset(nat, false);
+    claimed = nativeReports = 0;
+    auto frameMtOff = [&](std::vector<InjectContact> pts) {
+      MatrixPoint p[kMaxPoints] = {};
+      InjectScript sc;
+      sc.count = 1;
+      sc.s[0].ms = 0;
+      sc.s[0].n = uint8_t(pts.size());
+      for (unsigned i = 0; i < pts.size(); ++i) sc.s[0].c[i] = pts[i];
+      const unsigned n = injectAt(sc, 0, 200, p);
+      trackerUpdate(tr, p, n, now);
+      route(true, false);
+      now += 8;
+    };
+    const std::vector<InjectContact> allFive{
+      {600, 800, kFingerNodes},
+      {1050, 800, kFingerNodes},
+      {1500, 800, kFingerNodes},
+      {1950, 800, kFingerNodes},
+      {2400, 800, kFingerNodes},
+    };
+    for (unsigned count = 2; count <= 5; ++count) {
+      std::vector<InjectContact> pts(allFive.begin(), allFive.begin() + count);
+      for (int i = 0; i < 4; ++i) frameMtOff(pts);
+      CHECK(claimed == 0 && nat.cancels == 0 && nat.maxFingers == count);
+      for (unsigned s = 0; s < count; ++s) CHECK(nat.slot[s].state == NativeSlotState::touching);
+      for (unsigned s = count; s < kScreenSlots; ++s) CHECK(nat.slot[s].state != NativeSlotState::touching);
+    }
+    for (int i = 0; i < 6; ++i) frameMtOff({});
+    CHECK(claimed == 0 && nat.cancels == 0 && nat.maxFingers == 5 && nativeIdle(nat));
   }
 }
 
@@ -661,7 +699,7 @@ struct ScreenRig {
     trackerReset(tr, TrackConfig());
     gestureReset(g, GestureConfig());
     MtConfig mc;
-    mc.enabled = true;   // the compiled default (piano-touch-mt=1); a test turns the device off with mtHid = false
+    mc.enabled = true;   // opt-in (piano-touch-mt=1); default pure native mode sets mtHid = false
     mtReset(r, mc);
     nativeReset(nat, false);
   }
@@ -760,7 +798,7 @@ static void testGesturesLockFlow()
     CHECK(s.r.mode == MtMode::multi && s.nativeReports == atClaim);
     CHECK(s.lock.acquires == 17 && s.lock.releases == 17 && s.lock.balanced());
   }
-  {  // piano-touch-mt=0 (no mt device) with the screen on: two fingers both the screen's, the native route only
+  {  // piano-touch-mt=0 (default, no mt device) with the screen on: two fingers both the screen's, the native route only
     ScreenRig s;
     s.mtHid = false;
     for (int i = 0; i < 6; ++i) s.frame(two);

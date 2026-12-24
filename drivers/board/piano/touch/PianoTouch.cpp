@@ -71,11 +71,11 @@
 //                            the idle period + 50 ms, the display off every 200 ms; 25..200). Default 0: never (TouchPace.h)
 //   piano-wake-log=S         the "idle: N wakeups" line every S seconds (default 60, 0 none; shared with the other drivers)
 //   piano-touch-trace=1      more frame headers, and contact positions at level 2
-//   piano-touch-mt=1 (the default since 2026-12-02) two or more fingers to macOS's multitouch stack (TouchMt.h, MtHid.h: a second HID
-//                            device, a trackpad of Apple's multitouch family; pinch, rotate, swipes, scrolling with momentum) ahead of
-//                            the native touch screen and the pointer engine alike; one finger keeps the native screen (or the pointer
-//                            without it). The takeover works from both: TouchMt.h's claim cancels the screen's touches
-//   piano-touch-mt=0         the rollback: nothing is published and its router stays idle, as lead/v131y8 (which refused the token)
+//   piano-touch-mt=0         (default) pure native direct multi-touch on PianoTouchScreen for all 1..10 fingers; no virtual trackpad
+//                            or legacy pointer HID device is published when piano-touch-native=1
+//   piano-touch-mt=1         opt-in legacy multitouch trackpad (TouchMt.h, MtHid.h: a second HID device of Apple's multitouch family)
+//                            taking two or more fingers ahead of the native touch screen and the pointer engine; one finger keeps the
+//                            native screen (or the pointer without it). TouchMt.h's claim cancels the screen's touches
 //   piano-touch-mt-scale=PCT the size the surface declares, percent of the panel's (default 100: 1:1 in millimetres; 25..400)
 //   piano-touch-mt-tap=0     no right click from a two-finger tap on the multitouch path (default 1, as without it)
 //   piano-touch-mt-trace=1   every multitouch frame summarised in the log (default: the first 40 and the gestures)
@@ -170,7 +170,7 @@ struct Args {
   uint32_t gestures, holdMs, slopPx, dragDelayMs, scrollPx, scrollRes, scrollInvert, pinch, palmNodes, confirm, fastPeak, cpuHoldUs,
       noEdgeMs;
   uint32_t pm, display, irqStorm;
-  uint32_t mt, mtRefused, mtScale, mtTap, mtTrace, inject, injectMs;
+  uint32_t mt, mtScale, mtTap, mtTrace, inject, injectMs;
   uint32_t native, nativeAxes;
   char nativeUuid[40];
 };
@@ -231,12 +231,11 @@ void readArgs()
   // The power contract (TouchPower.h): the power tree (system sleep, restart), and the display's state.
   gArgs.pm = bootArg("piano-touch-pm", 1);
   gArgs.display = bootArg("piano-touch-display", 1);
-  // The multitouch trackpad (piano-touch-mt, TouchMt.h, MtHid.h): on by default (owner 2026-12-02; lead/v131y8 had the token refused).
-  // piano-touch-mt=0 is the explicit rollback: nothing is published, the router stays idle exactly as in touch-native3. The device
-  // (PianoTouch.json's "PianoTouchMultitouch", AppleMultitouchDriver's V2 event driver on our location ID) takes two or more fingers
-  // ahead of the native touch screen and the pointer engine alike; one finger keeps the native screen (or the pointer without it).
-  gArgs.mt = bootArg("piano-touch-mt", 1);
-  gArgs.mtRefused = gArgs.mt ? 0 : 1;
+  // The multitouch trackpad (piano-touch-mt, TouchMt.h, MtHid.h): off by default so pure native direct multi-touch on
+  // PianoTouchScreen handles all 1..10 fingers. With piano-touch-mt=1 (opt-in for legacy debugging), PianoTouch.json's
+  // "PianoTouchMultitouch" (AppleMultitouchDriver's V2 event driver on our location ID) takes two or more fingers ahead of the
+  // native touch screen and the pointer engine alike; one finger keeps the native screen (or the pointer without it).
+  gArgs.mt = bootArg("piano-touch-mt", 0);
   gArgs.mtScale = clampArg(bootArg("piano-touch-mt-scale", 100), 25, 400);
   gArgs.mtTap = bootArg("piano-touch-mt-tap", 1);
   gArgs.mtTrace = bootArg("piano-touch-mt-trace", 0);
@@ -505,7 +504,7 @@ IOReturn PianoTouchHID::newReportDescriptor(IOMemoryDescriptor **descriptor) con
   return *descriptor ? kIOReturnSuccess : kIOReturnNoMemory;
 }
 
-// ---------------------------------------------------------------------------------------------- the multitouch device (piano-touch-mt=1)
+// -------------------------------------------------------------------------------------- the multitouch device (piano-touch-mt=1, opt-in)
 // MtHid.h's trackpad: its descriptor, identity and feature answers. AppleMultitouchDriver's AppleMultitouchHIDEventDriverV2 takes it
 // (PianoTouch.json "PianoTouchMultitouch", matched on our location ID), builds an AppleMultitouchDevice from the answers, and the
 // MultitouchHID plug-in turns the frames into gestures. Every report asked for is counted (machdep.piano_touch_mt) and the first
@@ -618,7 +617,7 @@ class PianoTouch : public IOService {
   enum class BusKind : uint8_t { none, geni, gpio };
   PianoTouchHID *fHid = nullptr;
   IONotifier *fPublished = nullptr;
-  // The multitouch path (piano-touch-mt=1, TouchMt.h): its device, the driver macOS gave it, its frames.
+  // The multitouch path (piano-touch-mt=1, opt-in, TouchMt.h): its device, the driver macOS gave it, its frames.
   PianoTouchMT *fMtHid = nullptr;
   IONotifier *fAmdPublished = nullptr;
   MtRouter fMt;
@@ -757,6 +756,7 @@ class PianoTouch : public IOService {
   void latchIrq(bool restore = false);
   void clearLatch();
   void armIrq();
+  void watchEventServices();
   bool publish();
   bool publishMt();
   void sendMt(const MtFrameOut &f, uint64_t now);
@@ -829,7 +829,10 @@ bool PianoTouch::start(IOService *provider)
   if (!IOService::start(provider)) return false;
   note("start: piano-touch=%u (%s), stop %u, bus %u (%s), %u kHz, seirq %u, smmu %u, loopback %u, mode %u, baseline %u, stylus %s, "
        "threshold %u, flip %s, poll %u ms, idle %u ms (%s), irq %u, noedge %u ms; firmware BOE %llu bytes, CSOT %llu bytes",
-       gArgs.level, gArgs.level >= 2 ? "HID tablet pointer for macOS" : "log only, nothing for macOS", gArgs.stop, gArgs.bus,
+       gArgs.level,
+       gArgs.level >= 2 ? (gArgs.native == 1 && !gArgs.mt ? "native touch screen for macOS" : "HID input for macOS")
+                        : "log only, nothing for macOS",
+       gArgs.stop, gArgs.bus,
        gArgs.bus == 0 ? "GENI, else by hand" : gArgs.bus == 1 ? "GENI only" : "by hand only", gArgs.khz, gArgs.seirq, gArgs.smmu,
        gArgs.loopback, gArgs.mode, gArgs.baseline, gArgs.stylus ? "on" : "off", gArgs.threshold, kFlipNames[gArgs.flip], gArgs.pollMs,
        gArgs.idleMs, gArgs.idleMs ? "the latch once per idle period at rest" : "every frame at once", gArgs.irq, gArgs.noEdgeMs,
@@ -880,12 +883,19 @@ bool PianoTouch::start(IOService *provider)
     if (gArgs.stop == 3 || !smmuStep) note("stopped before step 3 (bus): piano-touch-stop=%u", gArgs.stop);
     return true;
   }
-  // The HID device from start, as PianoInput and PianoDwc3 publish theirs; it sends nothing until a contact comes.
-  if (gArgs.level >= 2 && !publish()) return true;
-  // The multitouch device (piano-touch-mt=1) and the sysctls (machdep.piano_touch_mt, with piano-touch-inject=1 the injection).
+  // Always watch IOHIDEventService publications when level >= 2 so PianoTouchScreen receives displayUUID even without PianoTouchHID.
+  if (gArgs.level >= 2) {
+    watchEventServices();
+    if (gArgs.native != 1 || gArgs.mt != 0) {
+      if (!publish()) return true;
+    } else {
+      note("HID device: not published (pure native mode: piano-touch-native=1, piano-touch-mt=0)");
+    }
+  }
+  // The multitouch device (piano-touch-mt=1, opt-in) and the sysctls (machdep.piano_touch_mt, with piano-touch-inject=1 the injection).
   if (gArgs.mt && gArgs.level >= 2 && gArgs.gestures) publishMt();
   else if (gArgs.mt) note("mt: piano-touch-mt=1 needs piano-touch=2 and the gestures: no multitouch device");
-  if (gArgs.mtRefused) note("mt: piano-touch-mt=0: the multitouch trackpad is off (the explicit rollback)");
+  else note("mt: off (piano-touch-mt=0, default): pure native direct multi-touch on PianoTouchScreen");
   // The native touch screen (piano-touch-native=1|2; machdep.piano_touch_native).
   if (gArgs.native && gArgs.level >= 2) {
     fScreenLock = IOLockAlloc();
@@ -1487,6 +1497,15 @@ void PianoTouch::armIrq()
 }
 
 // --------------------------------------------------------------------------------------------------------------- HID (level 2)
+void PianoTouch::watchEventServices()
+{
+  if (fPublished) return;
+  if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
+    fPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, eventServicePublished, this, nullptr);
+    matching->release();
+  }
+}
+
 bool PianoTouch::publish()
 {
   PianoTouchHID *hid = OSTypeAlloc(PianoTouchHID);
@@ -1513,10 +1532,6 @@ bool PianoTouch::publish()
   note("HID device: touch screen pointer (absolute X/Y, 3 buttons, wheel and AC Pan at %u counts/inch%s), vendor %#x product %#x, "
        "%u-byte descriptor, registry ID %#llx", gArgs.scrollRes, fReportIds ? "; the keyboard modifiers as report 2" : "", kVendorId,
        kProductId, hid->fDescriptor.length, hid->getRegistryEntryID());
-  if (OSDictionary *matching = IOService::serviceMatching("IOHIDEventService")) {
-    fPublished = IOService::addMatchingNotification(gIOFirstPublishNotification, matching, eventServicePublished, this, nullptr);
-    matching->release();
-  }
   return true;
 }
 
@@ -1621,7 +1636,7 @@ bool PianoTouch::publishMt()
   fMtHid = mt;
   mtReset(fMt, mtConfig());
   fMtEpochMs = nowMs();
-  note("mt: multitouch device published (piano-touch-mt=1): vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u "
+  note("mt: multitouch device published (piano-touch-mt=1, opt-in): vendor %#x product %#x location %#x, %u-byte descriptor, surface %u x %u "
        "(0.01 mm, scale %u %%), registry ID %#llx; two or more fingers go to macOS's multitouch stack, one finger stays the pointer; "
        "two-finger tap %s", kMtVendorId, kMtProductId, kMtLocationId, kMtDescriptor.length, mt->fSurface.width, mt->fSurface.height,
        gArgs.mtScale, mt->getRegistryEntryID(), gArgs.mtTap ? "= right click" : "= nothing of ours");
@@ -1686,6 +1701,7 @@ static pianogpuboost::InputBoostSender gGpuBoost;   // zero-initialised: PianoA8
 
 bool PianoTouch::sendBytes(const uint8_t *bytes, unsigned length)
 {
+  if (!fHid) return false;
   gPerfInput.notify(pianoperf::kTouch);
   IOBufferMemoryDescriptor *report = IOBufferMemoryDescriptor::withBytes(bytes, length, kIODirectionNone);
   const IOReturn rc = report ? fHid->handleReport(report) : kIOReturnNoMemory;
@@ -1765,8 +1781,9 @@ void PianoTouch::gestures(uint64_t now)
     const PatPoint p = pat_rotate(fRotation.shown, t.x, t.y, kPanelW, kPanelH);
     c[n++] = GestureContact{t.id, t.palm, p.x, p.y, t.frames};
   }
-  // The multitouch path first (piano-touch-mt=1, the default): two or more fingers are its ahead of the native touch screen and the
-  // pointer engine alike (pinch, rotate, swipes and momentum are the trackpad's); a lone finger keeps the screen (or the pointer).
+  // The multitouch path (piano-touch-mt=1, opt-in): when published, two or more fingers are its ahead of the native touch screen and
+  // the pointer engine alike (pinch, rotate, swipes and momentum are the trackpad's); a lone finger keeps the screen (or the pointer).
+  // By default (piano-touch-mt=0), all 1..10 fingers go directly to PianoTouchScreen.
   // TouchMt.h's takeover: on the claim the touches the native screen already had are cancelled, and a lone finger the pointer engine
   // holds is abandoned (the pointer goes to the fingers' middle, macOS zooms and scrolls about it).
   // The frame's fScreenLock (taken above) stays one acquire and one release on every route of this function — fScreenLock is not
@@ -2058,7 +2075,13 @@ int PianoTouch::nativeWrite(const char *text, unsigned len)
   for (unsigned i = 0; i < len && text[i] && n + 1 < sizeof w; ++i)
     if (text[i] > ' ') w[n++] = text[i];
   if (!strcmp(w, "on")) __atomic_store_n(&fNativeWant, 1, __ATOMIC_RELEASE);
-  else if (!strcmp(w, "off")) __atomic_store_n(&fNativeWant, 0, __ATOMIC_RELEASE);
+  else if (!strcmp(w, "off")) {
+    if (!fHid) {
+      note("native: \"off\" refused: no legacy pointer HID device published (use piano-touch-native=2 for A/B switching)");
+      return ENOTSUP;
+    }
+    __atomic_store_n(&fNativeWant, 0, __ATOMIC_RELEASE);
+  }
   else if (!strcmp(w, "axes=panel")) __atomic_store_n(&fAxesWant, 1, __ATOMIC_RELEASE);
   else if (!strcmp(w, "axes=desktop")) __atomic_store_n(&fAxesWant, 0, __ATOMIC_RELEASE);
   else if (!strncmp(w, "uuid=", 5)) {

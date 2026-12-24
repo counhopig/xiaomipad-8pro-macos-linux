@@ -121,13 +121,33 @@
       }
     }
   },
-  "vtable": {
-    "class": "PianoTouchHID",
-    "base": "IOHIDDevice",
-    "base_kext": "com.apple.iokit.IOHIDFamily",
-    "slots": 334,
-    "ignore_slots": [
-      16
-    ]
-  }
+  "vtable": [
+    {
+      "class": "PianoTouchHID",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "PianoTouchScreen",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    },
+    {
+      "class": "PianoTouchMT",
+      "base": "IOHIDDevice",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 334,
+      "ignore_slots": [
+        16
+      ]
+    }
+  ]
 }
