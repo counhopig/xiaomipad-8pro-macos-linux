@@ -750,6 +750,12 @@ class Acceptance(unittest.TestCase):
         encode_patch = patch.object(main, 'encode', return_value=None)
         encode_patch.start()
         self.addCleanup(encode_patch.stop)
+        def fake_mark_boot(channel, esp_device, **_kw):
+            channel.run(f'mark-boot {esp_device}')
+            return True
+        mark_patch = patch.object(main.boot_slot, 'request', side_effect=fake_mark_boot)
+        mark_patch.start()
+        self.addCleanup(mark_patch.stop)
         self.temp = tempfile.TemporaryDirectory()
         self.enterContext(patch.object(main.time, 'sleep'))
         self.addCleanup(self.temp.cleanup)
@@ -1062,7 +1068,11 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(app.fb.trial_boots, int(rehook))
                 if not rehook:
                     self.assertEqual(app.channel.live['boot_a'], boot)
-                self.assertIn('installer-device set-next-boot linux', app.channel.commands)
+                self.assertEqual(app.channel.commands[-3:],
+                                 [f'mark-boot /dev/sda{table.part("macos_esp").number}',
+                                  'installer-device set-next-boot linux',
+                                  'reboot-bootloader'])
+                self.assertEqual(app.channel.commands.count(f'mark-boot /dev/sda{table.part("macos_esp").number}'), 1)
                 self.assertNotIn('NEXT Stage', self.log.getvalue())
                 self.assertEqual(app.fb.commands[-1], ('reboot',))
                 # The rewritten ESP ends with the tablet's identity and the user's menu, after a trial boot too.
@@ -1349,6 +1359,19 @@ class Acceptance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'boot_a readback differed.*Stopped in fastboot'):
             self.run_app(app)
         self.assertEqual([c[-2] for c in app.fb.commands if 'flash' in c and c[-2] == 'boot_a'], ['boot_a'])
+        self.assertFalse(any(c.startswith('mark-boot ') for c in app.channel.commands))
+
+    def test_a_damaged_partition_table_leaves_the_tablet_running(self):
+        for action in ('install', 'update'):
+            with self.subTest(action=action):
+                self.log = io.StringIO()
+                app = self.app(action=action, apply=True, layout='linux-macos')
+                app.args.work = app.work = self.root / f'damaged-{action}'
+                with patch.object(main.boot_slot, 'request',
+                                  side_effect=RuntimeError('Do not restart or power off the tablet')):
+                    with self.assertRaisesRegex(RuntimeError, 'Do not restart'):
+                        self.run_app(app)
+                self.assertNotIn(('reboot',), app.fb.commands)
 
     def test_reset_and_resume_at_each_post_gpt_operation(self):
         # Crash at each post-GPT action boundary plus mid-verify-boot.
@@ -2296,11 +2319,13 @@ class Acceptance(unittest.TestCase):
                 readback_idx = max(
                     i for i, e in enumerate(events) if e == ('serial', 'sha256sum /dev/disk/by-partlabel/boot_a')
                 )
+                mark_idx = events.index(('serial', f'mark-boot /dev/sda{app.channel.table.part("macos_esp").number}'))
                 set_idx = events.index(('serial', f'installer-device set-next-boot {target}'))
                 reboot_bl_idx = max(i for i, e in enumerate(events) if e == ('serial', 'reboot-bootloader'))
                 reboot_idx = max(i for i, e in enumerate(events) if e == ('fb', ('reboot',)))
                 self.assertLess(flash_boot_idx, readback_idx)
-                self.assertLess(readback_idx, set_idx)
+                self.assertLess(readback_idx, mark_idx)
+                self.assertLess(mark_idx, set_idx)
                 self.assertLess(set_idx, reboot_bl_idx)
                 self.assertLess(reboot_bl_idx, reboot_idx)
                 self.assertEqual(app.channel.sdam[:2], expected_pair)

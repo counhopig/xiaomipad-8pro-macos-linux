@@ -741,6 +741,8 @@ idle_ddr_level = 5
 [installer]
 # Real LUN0 (/dev/sda, 512 GiB UFS THGJFLT2G46BATPB) GPT captured from Xiaomi Pad 8 Pro (OS4.0.6.0.XPYCNXM).
 disk = "/dev/sda"
+# Real LUN4 (/dev/sde, 96 entries = 3 entry sectors + 1 header sector per copy) holds boot_a (part 13).
+boot_disk = "/dev/sde"
 sector_bytes = 4096
 disk_sectors = 124552192
 last_usable_lba = 124552186
