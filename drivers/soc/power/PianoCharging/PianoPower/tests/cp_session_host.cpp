@@ -1652,6 +1652,32 @@ static void downshiftBusocpGuard() {
     CHECK(b.s.busocp_ma == 5250u);
     CHECK(b.s.exit_reason == PIANO_CPS_EXIT_SAFETY);
   }
+  // 6. Do not tighten BUSOCP downward on the same poll that queues a PPS step-down; tighten on the next settled poll.
+  {
+    Bench b = makeTrace(true, false, true);
+    b.s.buck_step = 1;
+    b.y.buck_icl_set_ma = 500; b.y.buck_fcc_set_ma = 1000;
+    b.y.buck_ibus_ma = 400;
+    b.d.adc.ibus_ma = 2630;   // above lowered 2250 mA target -> queues PPS step-down
+    b.tick(700);
+    CHECK(b.s.state == PIANO_CPS_CC);
+    CHECK((b.p.out.req_valid & PIANO_CP_REQ_PPS) != 0 && b.p.out.pps_mv < 10220u);
+    CHECK(b.p.out.action != PIANO_CP_ACT_SET_BUSOCP);
+    CHECK(b.s.busocp_ma == 5250u);
+    // While volt_pending is still 1, BUSOCP must not tighten prematurely.
+    b.d.adc.ibus_ma = 1800;
+    b.tick(700);
+    CHECK(b.s.state == PIANO_CPS_CC && b.s.busocp_ma == 5250u);
+    // Once PPS is ACKed and settled (no step-down queued), BUSOCP tightens cleanly.
+    b.y.volt_pending = 0;
+    b.y.pps_taken_word = b.p.pps_word;
+    b.y.pps_ack_ms = b.now + 1; b.y.pps_bus_ms = b.now + 2;
+    b.tick(700);
+    CHECK(b.s.state == PIANO_CPS_CC);
+    CHECK(!(b.p.out.req_valid & PIANO_CP_REQ_PPS));
+    CHECK(b.p.out.action == PIANO_CP_ACT_SET_BUSOCP);
+    CHECK(b.s.busocp_ma < 5250u);
+  }
 }
 
 int main() {

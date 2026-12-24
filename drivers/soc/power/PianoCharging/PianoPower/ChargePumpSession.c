@@ -800,12 +800,12 @@ static uint32_t next_buck_icl_ma(const PianoCpState *s)
 static void busocp_apply(Ctx *x, uint32_t ibus_target, int buck_reducing, int allow_lower)
 {
     uint32_t floor = ibus_target;
-    int32_t live = 0;
+    uint32_t live = 0;
     if (x->c->mca && adc_has(x->drv, PIANO_CP_ADC_IBUS) && x->drv->adc.ibus_ma > 0)
-        live = x->drv->adc.ibus_ma;
+        live = (uint32_t)x->drv->adc.ibus_ma;
     if (x->c->mca && buck_reducing)
-        live += buck_risk_ma(x, next_buck_icl_ma(x->s));
-    if (live > (int32_t)floor) floor = (uint32_t)live;
+        live += (uint32_t)buck_risk_ma(x, next_buck_icl_ma(x->s));
+    if (live > floor) floor = live;
     const uint32_t want = busocp_target(x, floor);
     const uint32_t had = x->s->busocp_ma;
     if (x->s->busocp_set && want < had && !allow_lower) return;
@@ -965,7 +965,7 @@ static int regulate(Ctx *x, int cv)
         const int32_t pump_live = adc_has(d, PIANO_CP_ADC_IBUS) && d->adc.ibus_ma > 0 ? d->adc.ibus_ma : 0;
         const int32_t buck_risk = buck_risk_ma(x, next_buck_icl_ma(s));
         const uint32_t proposed_ocp = busocp_target(x, umax(ibus_target, (uint32_t)pump_live));
-        const uint32_t need_ocp = (uint32_t)(pump_live + buck_risk) + busocp_margin(x);
+        const uint32_t need_ocp = (uint32_t)pump_live + (uint32_t)buck_risk + busocp_margin(x);
         const int bad_buck_ibus = y->buck_ibus_valid && y->buck_ibus_ma < 0;
         const int target_down = prev_ibat_target > 0 && target < prev_ibat_target;
         const int over_hw_cap = s->busocp_set && need_ocp > PIANO_CP_BUSOCP_MAX_MA;
@@ -1020,6 +1020,7 @@ static int regulate(Ctx *x, int cv)
     const int32_t t = (int32_t)ibus_target;
     const int32_t band = x->c->fast && s->active_src == PIANO_CPS_SRC_QC3B ? 2000 : REG_BAND_BELOW_MA;
     s->consecutive_i2c = 0;
+    const uint32_t prev_req_mv = s->req_mv;
     /* sim (fork B): above the stage window step down by the excess (at least one step); never step up within 100 mV of it */
     const int32_t window = 2 * y->vbat_max_mv + VBUS_STAGE_MARGIN_MV;
     if (qc_kind(s->active_src) && vbus > (int32_t)ceiling_mv(x)) {
@@ -1060,8 +1061,10 @@ static int regulate(Ctx *x, int cv)
         if (s->req_ma < umin(ibus_target + y->buck_icl_set_ma, full_cap) && volt_free(x) && up_confirmed(x))
             (void)ask_pps(x, s->req_mv, 0);
     }
-    /* Re-evaluate BUSOCP after any PPS step-down decision so tightening never precedes voltage reduction. */
-    busocp_apply(x, ibus_target, buck_reducing, 1);
+    /* Re-evaluate BUSOCP after any PPS step-down decision so tightening never precedes voltage reduction
+     * (McaPump.h executes SET_BUSOCP synchronously before the queued PPS request completes). */
+    const int pps_step_down = (x->p->out.req_valid & PIANO_CP_REQ_PPS) && x->p->out.pps_mv < prev_req_mv;
+    busocp_apply(x, ibus_target, buck_reducing, !pps_step_down);
     return 1;
 }
 
