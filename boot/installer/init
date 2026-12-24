@@ -26,8 +26,12 @@ exec </dev/console >/dev/console 2>&1
 read -r up _ </proc/uptime; echo "${up%.*}" >/run/installer-active
 (
     while sleep 10; do
+        [ ! -f /run/installer-hold ] || continue
         read -r up _ </proc/uptime; read -r last </run/installer-active || last=
-        [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || break
+        [ -z "$last" ] || [ "$((${up%.*} - last))" -lt "$SESSION_SECONDS" ] || {
+            [ ! -f /run/installer-hold ] || continue
+            break
+        }
     done
     sync; reboot-bootloader; reboot -f
 ) &
