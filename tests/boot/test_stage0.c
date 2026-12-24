@@ -717,6 +717,56 @@ static void test_guard_record_and_attempt_lifecycle(void)
 	CHECK(stage0_sdam_request_read(&io, &pending_req) == 1 && pending_req == STAGE0_ID_MACOS,
 	      "SDAM2 request untouched by stage0_sdam_guard_clear");
 	CHECK(stage0_sdam_request_clear(&io) == 1, "clear SDAM2 request");
+
+	/* I/O error handling: read8 failure returns < 0 without touching *out or SDAM2. */
+	struct stage0_guard live = { 2u, 1u, 3u, 4u };
+	stage0_u8 snap[sizeof(s.bytes)];
+	CHECK(stage0_sdam_guard_write(&io, &live) == 0, "seed live guard for I/O error test");
+	memcpy(snap, s.bytes, sizeof(snap));
+
+	struct stage0_guard sentinel = { 7u, 8u, 9u, 10u };
+	struct stage0_sdam_io bad_io = io;
+	bad_io.read8 = NULL;
+	CHECK(stage0_sdam_guard_read(NULL, &sentinel) == -1 &&
+	      stage0_sdam_guard_read(&io, NULL) == -1 &&
+	      stage0_sdam_guard_read(&bad_io, &sentinel) == -1,
+	      "invalid args return -1");
+	bad_io = io;
+	bad_io.base = 0x10u;
+	CHECK(stage0_sdam_guard_read(&bad_io, &sentinel) == -1, "invalid offset returns -1");
+	CHECK(sentinel.launcher == 7u && sentinel.boot_bin == 8u &&
+	      sentinel.macos == 9u && sentinel.linux_os == 10u,
+	      "invalid guard_read leaves *out untouched");
+
+	for (unsigned fail_at = 1u; fail_at <= STAGE0_SDAM_GUARD_BYTES; ++fail_at) {
+		s.read_calls = 0u;
+		s.write_calls = 0u;
+		s.fail_read_at = fail_at;
+		CHECK(stage0_sdam_guard_read(&io, &sentinel) == -1,
+		      "read8 failure at byte %u returns -1", fail_at);
+		CHECK(sentinel.launcher == 7u && sentinel.boot_bin == 8u &&
+		      sentinel.macos == 9u && sentinel.linux_os == 10u,
+		      "read8 failure at byte %u leaves *out untouched", fail_at);
+
+		s.read_calls = 0u;
+		s.write_calls = 0u;
+		s.fail_read_at = fail_at;
+		CHECK(stage0_sdam_guard_note_launcher(&io) == 0u && s.write_calls == 0u &&
+		      memcmp(s.bytes, snap, sizeof(snap)) == 0,
+		      "note_launcher aborts without writing on read8 failure at %u", fail_at);
+
+		s.read_calls = 0u;
+		s.write_calls = 0u;
+		s.fail_read_at = fail_at;
+		CHECK(stage0_sdam_guard_note_linux(&io) == 0u && s.write_calls == 0u &&
+		      memcmp(s.bytes, snap, sizeof(snap)) == 0,
+		      "note_linux aborts without writing on read8 failure at %u", fail_at);
+	}
+
+	s.fail_read_at = 0u;
+	CHECK(stage0_sdam_guard_read(&io, &g) == 1 &&
+	      g.launcher == 2u && g.boot_bin == 1u && g.macos == 3u && g.linux_os == 4u,
+	      "live guard intact after transient read failures");
 }
 
 static void test_boot_stage_marker(void)

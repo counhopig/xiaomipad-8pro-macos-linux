@@ -437,21 +437,22 @@ static inline int stage0_sdam_request_clear(const struct stage0_sdam_io *io)
 	return stage0_sdam_write_pair(io, STAGE0_SDAM_REQ_OFFSET, 0u, 1) == 0 ? 1 : 0;
 }
 
+/*
+ * Returns:
+ *   1  valid read with at least one non-zero counter (*out populated)
+ *   0  valid read with all-zero or unpaired counters (*out zeroed)
+ *  -1  invalid arguments/offset or read8 I/O error (*out left untouched)
+ */
 static inline int stage0_sdam_guard_read(const struct stage0_sdam_io *io, struct stage0_guard *out)
 {
 	stage0_u8 raw[STAGE0_SDAM_GUARD_BYTES];
 	unsigned i;
 
-	if (!out)
-		return 0;
-	stage0_guard_zero(out);
-	if (!stage0_sdam_io_valid(io) || !io->read8)
-		return 0;
+	if (!out || !stage0_sdam_io_valid(io) || !io->read8)
+		return -1;
 	for (i = 0u; i < STAGE0_SDAM_GUARD_BYTES; ++i) {
-		if (io->read8(io->ctx, (stage0_u8)(io->base + STAGE0_SDAM_GUARD_OFFSET + i), &raw[i]) != 0) {
-			stage0_guard_zero(out);
-			return 0;
-		}
+		if (io->read8(io->ctx, (stage0_u8)(io->base + STAGE0_SDAM_GUARD_OFFSET + i), &raw[i]) != 0)
+			return -1;
 	}
 	return stage0_sdam_decode_guard(raw, out);
 }
@@ -479,7 +480,8 @@ static inline stage0_u8 stage0_sdam_guard_note_launcher(const struct stage0_sdam
 
 	if (!stage0_sdam_io_valid(io))
 		return 0u;
-	(void)stage0_sdam_guard_read(io, &g);
+	if (stage0_sdam_guard_read(io, &g) < 0)
+		return 0u;
 	next = stage0_sat_inc_u8(g.launcher);
 	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LAUNCHER_OFFSET, next, 1) != 0)
 		return 0u;
@@ -500,7 +502,8 @@ static inline stage0_u8 stage0_sdam_guard_note_linux(const struct stage0_sdam_io
 
 	if (!stage0_sdam_io_valid(io))
 		return 0u;
-	(void)stage0_sdam_guard_read(io, &g);
+	if (stage0_sdam_guard_read(io, &g) < 0)
+		return 0u;
 	next = stage0_sat_inc_u8(g.linux_os);
 	if (stage0_sdam_write_pair(io, STAGE0_SDAM_LAUNCHER_OFFSET, 0u, 1) != 0)
 		return 0u;

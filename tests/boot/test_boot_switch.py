@@ -71,6 +71,7 @@ int main(int argc, char **argv)
         int has_req = stage0_sdam_request_read(&io, &req);
         struct stage0_guard g;
         int has_guard = stage0_sdam_guard_read(&io, &g);
+        if (has_guard < 0) return 2;
         printf("req=%d:%u guard=%d:%u/%u/%u/%u\n",
                has_req, req, has_guard, g.launcher, g.boot_bin, g.macos, g.linux_os);
         return 0;

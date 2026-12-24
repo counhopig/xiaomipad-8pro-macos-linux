@@ -306,7 +306,9 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
     stage0_guard_zero(&Guard);
     if (!EFI_ERROR(PianoSdamInit(&Sdam, &Apid))) {
         (VOID)stage0_sdam_stage_write(&Sdam, (stage0_u8)PIANO_SDAM_STAGE_OFFSET, STAGE0_BOOT_STAGE_UEFI);
-        (VOID)stage0_sdam_guard_read(&Sdam, &Guard);
+        if (stage0_sdam_guard_read(&Sdam, &Guard) < 0) {
+            stage0_guard_zero(&Guard);
+        }
     }
     struct boot_launcher_plan Plan = boot_launcher_plan_for(Guard.launcher);
 

@@ -372,7 +372,8 @@ static __attribute__((used, noinline)) int stage0_main(const void *fdt, const st
 				(void)stage0_sdam_stage_write(&sdam_io, m->sdam_stage_offset, STAGE0_BOOT_STAGE_STAGE0);
 			if (sdam >= 0 && m->sdam_offset) {
 				(void)stage0_sdam_request_read(&sdam_io, &in.request_target);
-				(void)stage0_sdam_guard_read(&sdam_io, &guard);
+				if (stage0_sdam_guard_read(&sdam_io, &guard) < 0)
+					stage0_guard_zero(&guard);
 			}
 			in.keys = read_keys(m, pon, gpio);
 		}

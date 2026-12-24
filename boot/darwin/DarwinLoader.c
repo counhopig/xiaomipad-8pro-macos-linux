@@ -166,8 +166,9 @@ DarwinLoaderBoot(
     }
     if (!embedded && haveSdam) {
         struct stage0_guard guard;
-        (VOID)stage0_sdam_guard_read(&sdam, &guard);
-        if (boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV) {
+        stage0_guard_zero(&guard);
+        if (stage0_sdam_guard_read(&sdam, &guard) > 0 &&
+            boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV) {
             if (DarwinPrevBundleCompatible(box, Request->Volume)) {
                 usedPrev = TRUE;
                 checkpoint(box, "DarwinBoot BOOT.BIN failed twice; loading BOOT.PREV.BIN\n");

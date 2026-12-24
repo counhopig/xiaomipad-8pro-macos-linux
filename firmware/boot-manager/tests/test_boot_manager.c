@@ -220,7 +220,7 @@ static void emit_handoff_from_sdam(
     stage0_u32 flags)
 {
     struct stage0_guard g;
-    (void)stage0_sdam_guard_read(sdam, &g);
+    assert(stage0_sdam_guard_read(sdam, &g) >= 0);
     stage0_emit_handoff(mailbox, in, out, flags, &g);
 }
 
@@ -883,6 +883,76 @@ static void test_prev_bundle_menu_parity(void)
     }
 }
 
+struct bm_fault_sdam {
+    stage0_u8 bytes[128];
+    unsigned  read_calls;
+    unsigned  write_calls;
+    unsigned  fail_read_at;
+};
+
+static int bm_fault_read8(void *ctx, stage0_u8 reg, stage0_u8 *val)
+{
+    struct bm_fault_sdam *s = (struct bm_fault_sdam *)ctx;
+    ++s->read_calls;
+    if (s->fail_read_at && s->read_calls == s->fail_read_at) return -1;
+    if (reg >= 128U) return -1;
+    *val = s->bytes[reg];
+    return 0;
+}
+
+static int bm_fault_write8(void *ctx, stage0_u8 reg, stage0_u8 val)
+{
+    struct bm_fault_sdam *s = (struct bm_fault_sdam *)ctx;
+    ++s->write_calls;
+    if (reg < 0x40U || reg >= 128U) return -1;
+    s->bytes[reg] = val;
+    return 0;
+}
+
+static void test_sdam_guard_read_io_error(void)
+{
+    struct bm_fault_sdam fs;
+    struct stage0_sdam_io sdam = { bm_fault_read8, bm_fault_write8, &fs, 0x60U };
+    struct stage0_guard live = { 2U, 1U, 3U, 4U };
+    struct stage0_guard sentinel = { 7U, 8U, 9U, 10U };
+    struct stage0_guard g;
+    stage0_u8 snap[sizeof(fs.bytes)];
+
+    memset(&fs, 0, sizeof(fs));
+    assert(stage0_sdam_guard_write(&sdam, &live) == 0);
+    memcpy(snap, fs.bytes, sizeof(snap));
+
+    for (unsigned fail_at = 1U; fail_at <= STAGE0_SDAM_GUARD_BYTES; ++fail_at) {
+        fs.read_calls = 0U; fs.write_calls = 0U; fs.fail_read_at = fail_at;
+        assert(stage0_sdam_guard_read(&sdam, &sentinel) == -1);
+        assert(sentinel.launcher == 7U && sentinel.boot_bin == 8U &&
+               sentinel.macos == 9U && sentinel.linux_os == 10U);
+
+        fs.read_calls = 0U; fs.write_calls = 0U; fs.fail_read_at = fail_at;
+        assert(boot_darwin_record_attempt(&sdam, 0) == -1);
+        assert(fs.write_calls == 0U && memcmp(fs.bytes, snap, sizeof(snap)) == 0);
+
+        fs.read_calls = 0U; fs.write_calls = 0U; fs.fail_read_at = fail_at;
+        assert(boot_darwin_record_attempt(&sdam, 1) == -1);
+        assert(fs.write_calls == 0U && memcmp(fs.bytes, snap, sizeof(snap)) == 0);
+
+        fs.read_calls = 0U; fs.write_calls = 0U; fs.fail_read_at = fail_at;
+        assert(boot_record_entry_failure(&sdam, "linux", 0) == -1);
+        assert(fs.write_calls == 0U && memcmp(fs.bytes, snap, sizeof(snap)) == 0);
+
+        fs.read_calls = 0U; fs.write_calls = 0U; fs.fail_read_at = fail_at;
+        assert(boot_record_entry_failure(&sdam, "macos", 0) == -1);
+        assert(fs.write_calls == 0U && memcmp(fs.bytes, snap, sizeof(snap)) == 0);
+    }
+
+    fs.fail_read_at = 0U;
+    assert(stage0_sdam_guard_read(&sdam, &g) == 1 &&
+           g.launcher == 2U && g.boot_bin == 1U && g.macos == 3U && g.linux_os == 4U);
+    assert(stage0_sdam_guard_clear(&sdam) == 0);
+    assert(stage0_sdam_guard_read(&sdam, &g) == 0 &&
+           g.launcher == 0U && g.boot_bin == 0U && g.macos == 0U && g.linux_os == 0U);
+}
+
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
@@ -894,6 +964,7 @@ int main(int argc, char **argv)
     test_picker_layout_touch_and_assets();
     test_trial_ack_separated_from_guard_clear();
     test_prev_bundle_menu_parity();
+    test_sdam_guard_read_io_error();
 
 #ifdef UNIXNU_TOML_SRC
     if (argc == 5) {

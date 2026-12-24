@@ -209,7 +209,8 @@ VOID PianoAfterEntryReturned(CONST CHAR8 *EntryId)
     UINT16                Apid = 0;
     if (!EFI_ERROR(PianoSdamInit(&Sdam, &Apid))) {
         (VOID)boot_record_entry_failure(&Sdam, EntryId, mCountedCurrentEntry ? 1 : 0);
-        if (stage0_sdam_guard_read(&Sdam, &Guard) != 0 || mHaveHandoffRecord) {
+        int GuardStatus = stage0_sdam_guard_read(&Sdam, &Guard);
+        if (GuardStatus > 0 || (GuardStatus == 0 && mHaveHandoffRecord)) {
             mHandoffRecord.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;
             mHandoffRecord.attempts[STAGE0_ID_MACOS]         = Guard.macos;
             mHandoffRecord.attempts[STAGE0_ID_LINUX]         = Guard.linux_os;
@@ -467,7 +468,7 @@ VOID PianoApplyStage0Handoff(UNIXNU_CONFIG *Config)
                     Handoff.target, Handoff.request_target, Handoff.keys, Handoff.flags, Handoff.boot_mode,
                     Handoff.attempts[0], Handoff.attempts[1], Handoff.attempts[2], Handoff.attempts[3]);
         MenuCheckpoint(Line);
-    } else if (HaveSdam && stage0_sdam_guard_read(&Sdam, &Guard)) {
+    } else if (HaveSdam && stage0_sdam_guard_read(&Sdam, &Guard) > 0) {
         // Temporary RAM boots enter UEFI without Stage 0; still honor active guard counts.
         stage0_record_zero(&Handoff);
         Handoff.attempts[STAGE0_ATTEMPT_BOOT_BIN] = Guard.boot_bin;

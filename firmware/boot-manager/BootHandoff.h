@@ -116,7 +116,9 @@ static inline int boot_darwin_record_attempt(const struct stage0_sdam_io *sdam, 
     if (!sdam) {
         return -1;
     }
-    (void)stage0_sdam_guard_read(sdam, &g);
+    if (stage0_sdam_guard_read(sdam, &g) < 0) {
+        return -1;
+    }
     g.launcher = 0U;
     if (used_prev) {
         if (g.boot_bin < BOOT_GUARD_PAUSE_ATTEMPTS) {
@@ -495,7 +497,9 @@ static inline int boot_record_entry_failure(
     }
     if (bh_str_eq(entry_id, "macos")) {
         struct stage0_guard g;
-        (void)stage0_sdam_guard_read(sdam, &g);
+        if (stage0_sdam_guard_read(sdam, &g) < 0) {
+            return -1;
+        }
         int used_prev = (boot_darwin_select_bundle(g.boot_bin) == BOOT_DARWIN_USE_PREV) ? 1 : 0;
         return boot_darwin_record_attempt(sdam, used_prev);
     }
