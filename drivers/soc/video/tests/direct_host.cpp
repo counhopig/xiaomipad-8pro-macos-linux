@@ -274,6 +274,8 @@ static void planTests()
 }
 
 struct MiniHw {
+  // This model logs nothing; the ladder's answer keeps the layers' lines as they were.
+  bool ladder() const { return true; }
   uint32_t tlbStatus = 0;
   bool tlbStuck = false;
   unsigned bankSyncs = 0;
