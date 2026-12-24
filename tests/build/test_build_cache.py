@@ -2452,6 +2452,53 @@ class BootPublicationTest(unittest.TestCase):
         self.assertNotEqual(res.returncode, 0)
         self.assertIn('Boot batch mismatch', res.stderr)
 
+    def test_compiler_inputs_extracted_from_audio(self):
+        build_text = (REPO / 'tools/build').read_text(encoding='utf-8')
+        self.assertNotIn("audio_tools()['compiler_inputs']", build_text)
+        wifi_text = (REPO / 'tools/build-support/wifi.py').read_text(encoding='utf-8')
+        self.assertNotIn('audio.py', wifi_text)
+
+        repo = cloned_repo(self.root, ['tools', 'drivers', 'kernel'])
+        ci_path = repo / 'tools/build-support/compiler_inputs.py'
+        audio_path = repo / 'tools/build-support/audio.py'
+        ci_mod = runpy.run_path(str(ci_path))
+        audio_mod = runpy.run_path(str(audio_path))
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+
+        for sym in ('KERNEL_BUILD_KEYS', 'DRIVER_GROUP_FUNCTIONS', 'ALL_SCOPED_FUNCTIONS'):
+            self.assertEqual(audio_mod[sym], ci_mod[sym], f'audio.py mismatch for {sym}')
+        for fn in ('drivers_py_digest', 'is_kernel_abi_patch', 'hash_kernel_abi_patches', 'compiler_inputs'):
+            self.assertTrue(callable(audio_mod[fn]), f'audio.py missing callable re-export {fn}')
+
+        # Group-scoped digests are deterministic and consistent between compiler_inputs.py and audio.py.
+        for grp in ('gpu', 'usb', 'storage-common', 'ufs', 'wifi', 'audio'):
+            d1 = ci_mod['compiler_inputs'](grp)
+            d2 = audio_mod['compiler_inputs'](grp)
+            self.assertEqual(d1, d2, f'{grp} digest differs between compiler_inputs.py and audio.py')
+
+        # Modifying compiler_inputs.py itself invalidates compiler_inputs(group) and driver versions.
+        base_ci = {grp: ci_mod['compiler_inputs'](grp) for grp in ('gpu', 'usb', 'storage-common', 'ufs', 'audio')}
+        base_drivers = build_mod['driver_versions']()
+        orig_ci = ci_path.read_text(encoding='utf-8')
+        ci_path.write_text(orig_ci + '\n# cache key probe\n', encoding='utf-8')
+        after_ci = build_mod['driver_versions']()
+        for grp, digest_val in base_ci.items():
+            self.assertNotEqual(ci_mod['compiler_inputs'](grp), digest_val, f'{grp} missed compiler_inputs.py edit')
+        for grp, ver in base_drivers.items():
+            self.assertNotEqual(after_ci[grp], ver, f'{grp} driver version missed compiler_inputs.py edit')
+        ci_path.write_text(orig_ci, encoding='utf-8')
+        self.assertEqual(build_mod['driver_versions'](), base_drivers)
+
+        # Modifying audio.py invalidates audio only, not unrelated driver groups.
+        orig_audio = audio_path.read_text(encoding='utf-8')
+        audio_path.write_text(orig_audio + '\n# audio probe\n', encoding='utf-8')
+        after_audio = build_mod['driver_versions']()
+        self.assertNotEqual(after_audio['audio'], base_drivers['audio'])
+        for grp in ('gpu', 'usb', 'storage-common', 'ufs', 'wifi'):
+            self.assertEqual(after_audio[grp], base_drivers[grp], f'{grp} changed on audio.py edit')
+        audio_path.write_text(orig_audio, encoding='utf-8')
+        self.assertEqual(build_mod['driver_versions'](), base_drivers)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -208,9 +208,9 @@ def display_abi_version():
     for tool in ('decompress-kernelcache.py', 'kc/gen-iomfb-abi.py'):
         p = REPO / 'tools/build-support' / tool
         state.update(p.relative_to(REPO).as_posix().encode() + b'\0' + p.read_bytes() + b'\0')
-    audio = audio_tools()
-    state.update(b'drivers.py\0' + audio['drivers_py_digest']('display-abi') + b'\0')
-    audio['hash_kernel_abi_patches'](state, REPO)
+    shared = compiler_inputs_tools()
+    state.update(b'drivers.py\0' + shared['drivers_py_digest']('display-abi') + b'\0')
+    shared['hash_kernel_abi_patches'](state, REPO)
     return state.hexdigest()
 
 
@@ -287,7 +287,7 @@ def ensure_collection_env(output, inputs):
 
 def storage_common_version():
     # Shared storage/platform/crypto/mailbox drivers share headers and kext compiler inputs.
-    state = hashlib.sha256(audio_tools()['compiler_inputs']('storage-common'))
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('storage-common'))
     files = [REPO / 'boot/stage0/handoff.h']
     files += [f for f in sources(REPO / 'drivers/common')
               if f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py')]
@@ -297,7 +297,7 @@ def storage_common_version():
 
 
 def ufs_version():
-    state = hashlib.sha256(audio_tools()['compiler_inputs']('ufs'))
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('ufs'))
     files = [f for f in sources(REPO / 'drivers/soc/ufs')
              if 'tests' not in f.relative_to(REPO / 'drivers/soc/ufs').parts
              and f.suffix in ('.cpp', '.c', '.h', '.inc', '.hpp', '.patch', '.json', '.py')]
@@ -311,7 +311,7 @@ def gpu_version():
     root = REPO / 'drivers/soc/gpu'
     policy = load_board()['gpu']
     state = hashlib.sha256(json.dumps(policy, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('gpu'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('gpu'))
     state.update((REPO / 'drivers/soc/frametrace/FrameTrace.h').read_bytes())
     for path in (p for p in sources(root) if 'tests' not in p.relative_to(root).parts):
         state.update(path.relative_to(root).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -321,7 +321,7 @@ def gpu_version():
 def usb_version():
     board = load_board()
     state = hashlib.sha256(json.dumps({'usb': board['usb'], 'wifi': board['wifi']}, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('usb'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('usb'))
     # The host driver includes the upstream Sm8750Power and include headers of drivers/soc/power, Sm8750Dwc3 its UsbcWake.h
     # and the shared WCN rails header generated from [wifi].
     for root in (REPO / 'drivers/soc/usb', REPO / 'drivers/soc/power/Sm8750Power'):
@@ -355,7 +355,7 @@ def stage_piano_firmware(output, inputs):
 
 
 def keyboard_version(inputs=None):
-    state = hashlib.sha256(audio_tools()['compiler_inputs']('keyboard'))
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('keyboard'))
     directory = board_driver('keyboard')
     files = [p for p in sources(directory, recursive=False) if p.suffix in ('.cpp', '.h', '.py', '.json')]
     for path in [REPO / 'pins/keyboard.lock.toml', *files]:
@@ -371,7 +371,7 @@ def backlight_version():
     board = load_board()
     spec = {'display': board['display'], 'product-name': board['adt']['product']['string']['product-name']}
     state = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('backlight'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('backlight'))
     state.update(display_abi_version().encode())
     folder = board_driver('backlight')
     files = [p for p in sources(folder) if p.suffix in ('.cpp', '.h', '.py', '.xml', '.json')]
@@ -388,7 +388,7 @@ def backlight_version():
 def touch_version(inputs=None):
     panel = load_board()['display']['panel']
     state = hashlib.sha256(json.dumps(panel, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('touch'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('touch'))
     folder = board_driver('touch')
     files = [p for p in sources(folder, recursive=False) if p.suffix in ('.cpp', '.c', '.h', '.json', '.py')]
     for path in files:
@@ -409,7 +409,7 @@ def rotate_tools():
 def input_version():
     spec = load_board()['input']
     state = hashlib.sha256(json.dumps(spec, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('input'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('input'))
     for tree in (board_driver('input'),):
         for path in (p for p in sources(tree) if 'tests' not in p.relative_to(tree).parts):
             state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -433,10 +433,15 @@ def power_version():
                   if 'tests' not in p.relative_to(root).parts
                   and p.suffix in ('.cpp', '.c', '.h', '.inc', '.json', '.py')]
     files += sources(REPO / 'drivers/common/tlmm', '*.h', recursive=False)
-    state.update(audio_tools()['compiler_inputs']('power'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('power'))
     for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
+
+
+@functools.cache
+def compiler_inputs_tools():
+    return runpy.run_path(str(REPO / 'tools/build-support/compiler_inputs.py'))
 
 
 def audio_tools():
@@ -448,7 +453,7 @@ def wifi_tools():
 
 
 def thermal_version():
-    state = hashlib.sha256(audio_tools()['compiler_inputs']('thermal'))
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('thermal'))
     board = load_board()['thermal']
     state.update(json.dumps(board, sort_keys=True).encode())
     tree = REPO / 'drivers/soc/thermal'
@@ -460,7 +465,7 @@ def thermal_version():
 
 
 def policy_version():
-    state = hashlib.sha256(audio_tools()['compiler_inputs']('policy'))
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('policy'))
     tree = REPO / 'drivers/common/policy'
     for path in (p for p in sources(tree) if 'tests' not in p.relative_to(tree).parts):
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -472,7 +477,7 @@ def video_version():
     pins = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file']
     fw_pin, = [entry for entry in pins if entry['path'] == board['firmware_path']]
     state = hashlib.sha256(json.dumps([board, fw_pin], sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('video'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('video'))
     video = REPO / 'drivers/soc/video'
     files = [p for p in sources(video)
              if 'tests' not in p.relative_to(video).parts and p.suffix != '.license']
@@ -485,7 +490,7 @@ def sensors_version():
     board = load_board()
     inputs = [board['sensors'], board['audio']['smmu'], board['audio']['smmu_size']]
     state = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('sensors'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('sensors'))
     for folder in (REPO / 'drivers/soc/sensors',):
         for path in (p for p in sources(folder) if 'tests' not in p.relative_to(folder).parts):
             state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -495,7 +500,7 @@ def sensors_version():
 def bluetooth_version():
     board = load_board()['wifi']
     state = hashlib.sha256(json.dumps(board, sort_keys=True).encode())
-    state.update(audio_tools()['compiler_inputs']('bluetooth'))
+    state.update(compiler_inputs_tools()['compiler_inputs']('bluetooth'))
     bt_dir = REPO / 'drivers/soc/bluetooth'
     files = [p for p in sources(bt_dir)
              if 'tests' not in p.relative_to(bt_dir).parts and p.suffix != '.license']
@@ -506,7 +511,7 @@ def bluetooth_version():
 
 
 def ir_version():
-    state = hashlib.sha256(audio_tools()['compiler_inputs']('ir'))
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('ir'))
     folder = board_driver('ir')
     for rel in ('PianoIR.cpp', 'PianoIR.json', 'upstream/PianoIR/IrBus.h'):
         path = folder / rel
@@ -517,7 +522,7 @@ def ir_version():
 def extra_version(name):
     # Each extra driver hashes only the board.toml section it reads: torch and dp read none at compile time;
     # camera reads [camera] only (drivers/soc/camera/board-header.py).
-    state = hashlib.sha256(audio_tools()['compiler_inputs'](name))
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs'](name))
     files = []
     if name == 'camera':
         cam_cfg = load_board()['camera']

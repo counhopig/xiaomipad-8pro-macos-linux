@@ -29,7 +29,7 @@ def board():
 
 def kext_version():
     digest = hashlib.sha256()
-    digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/audio.py'))['compiler_inputs']('wifi'))
+    digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/compiler_inputs.py'))['compiler_inputs']('wifi'))
     sources = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))['sources']
     shared = PROJECT / 'drivers/common/include'
     for path in [PROJECT / 'tools/build-support/wifi-kexts.py',
