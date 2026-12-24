@@ -6,6 +6,7 @@ flags, and remote shell execution over the RAM installer channel."""
 import base64
 from contextlib import closing
 import contextlib
+import hashlib
 import io
 from itertools import product
 import os
@@ -158,35 +159,68 @@ class FakeDisk:
 
 
 class FakeChannel:
-    """Minimal RAM installer shell channel serving piano's /dev/sde GPT and /run/esp files."""
+    """Minimal RAM installer shell channel serving piano's /dev/sde GPT and /run/esp files.
 
-    def __init__(self, disk_sectors, *, support_direct=True, disk_ro=True, boot_dev='/dev/sde13'):
+    Mirrors RemoteDisk's staged /run base64 transfer contract, supports independent iflag=direct / oflag=direct probing,
+    chunked reads/writes, injected staging corruption, and injected dd failures."""
+
+    def __init__(
+        self,
+        disk_sectors,
+        *,
+        support_direct=True,
+        support_direct_read=None,
+        support_direct_write=None,
+        disk_ro=True,
+        boot_dev='/dev/sde13',
+        sector=SECTOR,
+        chunk_bytes=None,
+    ):
         self.sectors = dict(disk_sectors)
-        self.support_direct = support_direct
+        self.sector = sector
+        self.support_direct_read = support_direct if support_direct_read is None else support_direct_read
+        self.support_direct_write = support_direct if support_direct_write is None else support_direct_write
         self.disk_ro = {'/dev/sda': True, '/dev/sde': disk_ro}
         self.boot_dev = boot_dev
+        self.chunk_bytes = chunk_bytes
         self.files = {}
         self.commands = []
+        self.sent_payloads = []
         self.flushed = 0
-        self.fail_read_sec = {}
+        self.fail_read_sec = set()
         self.corrupt_once = {}
+        self.corrupt_stage_b64_once = None
+        self.truncate_stage_b64_once = None
+        self.disk_write_count = 0
+
+    def _chunked(self, raw):
+        if not self.chunk_bytes:
+            return raw
+        out = bytearray()
+        for i in range(0, len(raw), self.chunk_bytes):
+            out += raw[i:i + self.chunk_bytes]
+        return bytes(out)
 
     def run(self, command, data=None, quiet=False, **kwargs):
         self.commands.append(command)
+        if data is not None:
+            self.sent_payloads.append(data)
         if command.startswith('if [ -f ') and 'cat ' in command:
             path = shlex.split(command)[3]
             return self.files.get(path, b'').decode('utf-8')
-        if command.startswith("printf 'READY\\n'; head -c ") and '> /run/installer-hold' in command:
-            self.files['/run/installer-hold'] = data
+        if "printf 'READY\\n';" in command and f'> {boot_slot.HOLD}' in command:
+            assert data is not None and data.isascii(), 'HOLD payload must be ASCII base64'
+            raw = self._chunked(data)
+            self.files[boot_slot.HOLD] = base64.b64decode(raw)
             return ''
         if 'readlink -f /dev/disk/by-partlabel/boot_a' in command:
             part = self.boot_dev.rsplit('/', 1)[-1]
             return (
                 f'DEVNAME={part}\n'
                 f'PARTN={BOOT_A}\n'
-                f'START={BOOT_A_FIRST * (SECTOR // 512)}\n'
-                f'SIZE={(BOOT_A_LAST - BOOT_A_FIRST + 1) * (SECTOR // 512)}\n'
-                f'SECTOR={SECTOR}\n'
+                f'START={BOOT_A_FIRST * (self.sector // 512)}\n'
+                f'SIZE={(BOOT_A_LAST - BOOT_A_FIRST + 1) * (self.sector // 512)}\n'
+                f'SECTOR={self.sector}\n'
             )
         m = re.fullmatch(r'blockdev --getro (\S+)', command)
         if m:
@@ -198,34 +232,74 @@ class FakeChannel:
             self.disk_ro[dev] = (m[1] == 'ro')
             return ''
         if 'iflag=direct' in command and 'of=/dev/null' in command:
-            return 'direct' if self.support_direct else 'buffered'
-        if 'dd if=' in command and '| base64' in command:
+            return 'direct' if self.support_direct_read else 'buffered'
+        if 'oflag=direct' in command and 'if=/dev/null' in command and 'of=/dev/null' in command:
+            return 'direct' if self.support_direct_write else 'buffered'
+        if boot_slot.STAGE_READ in command and 'dd if=' in command:
+            # Must NOT pipe dd straight into base64.
+            assert '| base64' not in command
+            assert 'umask 077' in command
+            assert f'stat -c %s {boot_slot.STAGE_READ}' in command
             dev = re.search(r'dd if=(\S+)', command)[1]
             skip = int(re.search(r'skip=(\d+)', command)[1])
             count = int(re.search(r'count=(\d+)', command)[1])
-            if self.support_direct:
+            if self.support_direct_read:
                 assert 'iflag=direct' in command
             else:
                 assert f'blockdev --flushbufs {dev}' in command
             raw = bytearray()
             for i in range(count):
                 sec = skip + i
+                if sec in self.fail_read_sec:
+                    raise RuntimeError(f'dd: error reading {dev}: Input/output error')
                 chunk = self.sectors[sec]
                 if sec in self.corrupt_once:
-                    fn = self.corrupt_once.pop(sec)
-                    chunk = fn(chunk)
+                    chunk = self.corrupt_once.pop(sec)(chunk)
                 raw += chunk
-            return base64.b64encode(bytes(raw)).decode('ascii')
-        if "printf 'READY\\n'; head -c " in command and 'dd of=' in command:
-            dev = re.search(r'dd of=(\S+)', command)[1]
+            encoded = base64.b64encode(self._chunked(bytes(raw))).decode('ascii')
+            # Ensure staged read temp files are cleaned up on success.
+            assert f'rm -f {boot_slot.STAGE_READ} {boot_slot.STAGE_ERR}' in command
+            return encoded
+        if "printf 'READY\\n';" in command and boot_slot.STAGE_BIN in command:
+            # Must NEVER pipe raw binary directly into dd.
+            assert data is not None and data.isascii(), 'RemoteDisk.write must send pure ASCII base64'
+            assert '| dd ' not in command
+            assert 'umask 077' in command
+            assert f'stat -c %s {boot_slot.STAGE_BIN}' in command
+            assert f'sha256sum {boot_slot.STAGE_BIN}' in command
+            assert f'trap "rm -f {boot_slot.STAGE_B64} {boot_slot.STAGE_BIN} {boot_slot.STAGE_ERR}" EXIT' in command
+            want_b64_len = int(re.search(r'head -c (\d+) > ' + re.escape(boot_slot.STAGE_B64), command)[1])
+            want_len = int(re.search(r'\[ "\$got_len" = "(\d+)" \]', command)[1])
+            want_sha = re.search(r'\[ "\$got_sha" = "([0-9a-f]{64})" \]', command)[1]
             seek = int(re.search(r'seek=(\d+)', command)[1])
             count = int(re.search(r'count=(\d+)', command)[1])
             assert 'conv=notrunc,fsync' in command
-            if self.support_direct:
+            if self.support_direct_write:
                 assert 'oflag=direct' in command
-            assert len(data) == count * SECTOR
+            else:
+                assert 'oflag=direct' not in command
+
+            staged_b64 = self._chunked(data)
+            if self.truncate_stage_b64_once is not None:
+                staged_b64 = staged_b64[:self.truncate_stage_b64_once]
+                self.truncate_stage_b64_once = None
+            if len(staged_b64) != want_b64_len:
+                raise RuntimeError(f'staged base64 length mismatch: {len(staged_b64)} != {want_b64_len}')
+            if self.corrupt_stage_b64_once is not None:
+                buf = bytearray(base64.b64decode(staged_b64))
+                buf[self.corrupt_stage_b64_once] ^= 0x01
+                staged_bin = bytes(buf)
+                self.corrupt_stage_b64_once = None
+            else:
+                staged_bin = base64.b64decode(staged_b64)
+            if len(staged_bin) != want_len:
+                raise RuntimeError(f'staged length mismatch: {len(staged_bin)} != {want_len}')
+            got_sha = hashlib.sha256(staged_bin).hexdigest()
+            if got_sha != want_sha:
+                raise RuntimeError(f'staged sha256 mismatch: {got_sha} != {want_sha}')
+            self.disk_write_count += 1
             for i in range(count):
-                self.sectors[seek + i] = data[i * SECTOR:(i + 1) * SECTOR]
+                self.sectors[seek + i] = staged_bin[i * self.sector:(i + 1) * self.sector]
             return ''
         if command == 'sync' or command.startswith('sync && blockdev --flushbufs '):
             self.flushed += 1
@@ -234,7 +308,6 @@ class FakeChannel:
             self.files[dst] = self.files[src]
             return ''
         if command.startswith('sha256sum '):
-            import hashlib
             path = shlex.split(command)[1]
             return hashlib.sha256(self.files[path]).hexdigest() + '  ' + path
         if command.startswith('rm -f '):
@@ -297,6 +370,22 @@ class BootSlotCoreTest(unittest.TestCase):
                 self.assertEqual(saved, [])
                 self.assertEqual(disk.writes, [])
                 self.assertEqual(disk.sectors, sectors)
+
+    def test_refuses_unbootable_slot_a_even_when_active(self):
+        sectors = image(entries(flags={BOOT_A: FLASHED | boot_slot.UNBOOTABLE, BOOT_B: 0x0082 << 48}))
+        disk = FakeDisk(sectors)
+        with self.assertRaisesRegex(ValueError, 'unbootable'):
+            mark(disk, BOOT_A_BOUNDS, lambda _: self.fail('keep must not run'))
+        self.assertEqual(disk.writes, [])
+
+    def test_refuses_invalid_sector_size_and_entry_count(self):
+        disk = FakeDisk(image())
+        disk.sector = 512
+        with self.assertRaisesRegex(ValueError, 'expected 4096'):
+            mark(disk, BOOT_A_BOUNDS, lambda _: self.fail('keep must not run'))
+        disk2 = FakeDisk(image())
+        with self.assertRaisesRegex(ValueError, 'unexpected GPT entry count'):
+            mark(disk2, BOOT_A_BOUNDS, lambda _: self.fail('keep must not run'), expected_entries=64)
 
     def test_refuses_inactive_slot_a_including_captured_piano_state(self):
         for label, a_flags, b_flags in [
@@ -433,6 +522,47 @@ class BootSlotRemoteTest(unittest.TestCase):
         self.assertIn('/run/installer-hold', ch.files)
         with self.assertRaisesRegex(RuntimeError, 'sector 1'):
             request(ch, '/dev/sda37')
+
+    def test_remote_chunked_io_and_asymmetric_direct_flags(self):
+        before = image()
+        ch = FakeChannel(before, support_direct_read=True, support_direct_write=False, chunk_bytes=137)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(request(ch, '/dev/sda37'))
+        self.assertEqual(ch.sectors, MARKED)
+        self.assertTrue(all(p.isascii() for p in ch.sent_payloads))
+
+    def test_remote_staging_sha256_and_length_mismatch_abort_before_write(self):
+        for label, attr, val, pattern in (
+            ('sha256 mismatch', 'corrupt_stage_b64_once', 17, 'sha256 mismatch'),
+            ('truncated base64', 'truncate_stage_b64_once', 100, 'base64 length mismatch'),
+        ):
+            with self.subTest(label=label):
+                before = image()
+                ch = FakeChannel(before)
+                setattr(ch, attr, val)
+                with closing(RemoteDisk(ch, '/dev/sde', SECTOR)) as disk:
+                    with self.assertRaisesRegex(RuntimeError, pattern):
+                        disk.write(1, b'Z' * SECTOR)
+                self.assertEqual(ch.disk_write_count, 0)
+                self.assertEqual(ch.sectors, before)
+
+    def test_remote_read_dd_failure_fails_closed(self):
+        before = image()
+        ch = FakeChannel(before)
+        ch.fail_read_sec.add(1)
+        with closing(RemoteDisk(ch, '/dev/sde', SECTOR)) as disk:
+            with self.assertRaisesRegex(RuntimeError, 'Input/output error'):
+                disk.read(1, 1)
+
+    def test_remote_refuses_non_4096_sector_size(self):
+        before = image()
+        ch = FakeChannel(before, sector=512)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertFalse(request(ch, '/dev/sda37'))
+        self.assertIn('expected 4096', out.getvalue())
+        self.assertEqual(ch.sectors, before)
 
 
 if __name__ == '__main__':
