@@ -43,7 +43,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
     if(!ops.gmuForceOff || !ops.gmuStart || !ops.cpStart || !ops.secureResume || !ops.lastSubmitted || !ops.retired)
         return kIOReturnBadArgument;
     if(!recoveryOps.failInflight || !recoveryOps.gate || !recoveryOps.plan || !recoveryOps.replay)return kIOReturnBadArgument;
-    if(!config.watchdogPeriodMs || config.watchdogLimitMs<config.watchdogPeriodMs || !config.gbifTimeoutUs)
+    if(!config.watchdogPeriodMs || config.watchdogLimitMs<config.watchdogPeriodMs || config.busyMs<config.watchdogLimitMs || !config.gbifTimeoutUs)
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
@@ -336,6 +336,7 @@ bool A830Recovery::watchdogTick(uint64_t now)
     if(power_->phase()!=A830PowerActive || fence==ops_.lastSubmitted(ops_.context)) {wdArmed_=false;return false;}
     if(!power_->accessBegin(true))return false;
     const uint32_t rptr=rd(A830PowerWinGpu,gpuReg(A8XX_CP_RB_RPTR));
+    const bool shading=(rd(A830PowerWinGpu,gpuReg(A8XX_RBBM_STATUS))&A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP)!=0;
     uint32_t lo=0,hi=0,rem=0;
     if(rops_.readPipe) {
         rops_.readPipe(rops_.context,A8XX_PIPE_BR,A8XX_CP_IB1_BASE,&lo);
@@ -347,16 +348,18 @@ bool A830Recovery::watchdogTick(uint64_t now)
     constexpr uint32_t kHangProgressRetries=3;  /* Linux piano-v1.0.2 msm_gpu.h:241 DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
     if(!wdArmed_ || fence!=wdFence_) {
         wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-        wdLastProgress_=now;wdProgressRetries_=0;
+        wdLastProgress_=now;wdLastBusy_=now;wdProgressRetries_=0;
         return false;
     }
+    if(shading)wdLastBusy_=now;
     if((rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_) && wdProgressRetries_<kHangProgressRetries) {
         wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-        wdLastProgress_=now;++wdProgressRetries_;
+        wdLastProgress_=wdLastBusy_=now;++wdProgressRetries_;
         return false;
     }
     wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-    if(now-wdLastProgress_<uint64_t(config_.watchdogLimitMs)*NsPerMs)return false;
+    if(now-wdLastProgress_<uint64_t(config_.busyMs)*NsPerMs &&
+       now-wdLastBusy_<uint64_t(config_.watchdogLimitMs)*NsPerMs)return false;
     wdArmed_=false;wdProgressRetries_=0;
     report(A830FaultWatchdog,uint64_t(rptr)<<32|fence);
     return true;

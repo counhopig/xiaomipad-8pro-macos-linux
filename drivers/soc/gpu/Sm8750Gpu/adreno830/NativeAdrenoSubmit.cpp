@@ -525,6 +525,14 @@ IOReturn NativeAdrenoSubmit::plan(bool charge,NativeAdrenoSubmitPlan *out)
         p.culprit_context=jobs_[order[0]].context;
     }
     const uint32_t skip=p.culprit_fence?1u:0u;
+    /* A non-render-server client that hung the GPU loses its queued sibling jobs too, so each cannot hang the GPU again.
+     * Cancelled jobs replay as CP_NOP markers so fences and pipe timestamps stay ordered. Range 0 (WindowServer / kernel) is exempt. */
+    if(p.culprit_fence && p.culprit_range!=0u) {
+        for(uint32_t i=skip;i<n;++i) {
+            Job &job=jobs_[order[i]];
+            if(job.queue/NativeAdrenoSubmitRangeQueues==p.culprit_range)job.cancelled=true;
+        }
+    }
     if(poisoned_)p.fallback=NativeAdrenoSubmitFallbackPoisoned;
     /* Every fence in (done, issued] must be a job of this object: the replayed jobs complete them, the last one the newest. */
     else if(!atOrAfter(p.issued,p.done) || NativeAdrenoFenceDistance(p.done,p.issued)!=n)p.fallback=NativeAdrenoSubmitFallbackGap;

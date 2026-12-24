@@ -267,8 +267,8 @@ public:
     void escalate(A830FaultKind kind,uint16_t reason,uint64_t detail);
     /* The CP state of the snapshot, as escalate() takes it (thread context; takes the MMIO lock). */
     void snapshot(A830FaultReport *out);
-    /* Progress probe of the software watchdog (thread context): CP_RB_RPTR and the BR IB1 base and remaining size. */
-    bool probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem);
+    /* Progress probe of the software watchdog (thread context): CP_RB_RPTR, BR IB1 base/size, and optional shading-busy bit. */
+    bool probe(uint32_t *rptr,uint64_t *ib1_base,uint32_t *ib1_rem,bool *gpu_busy=nullptr);
     /* Kick retire_call (an observer that saw the fence pass while the interrupt is off). Any context. */
     void kickRetire();
     /* Recovery and slumber (ARCHITECTURE 4.13.4, 4.17): quiesce() reads RBBM_INT_0_STATUS and, when nothing pending is

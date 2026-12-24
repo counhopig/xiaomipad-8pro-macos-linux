@@ -59,6 +59,7 @@ struct A830FenceConfig {
     uint32_t slice_ms;            /* 0: 16 (A830_FENCE_WAIT_SLICE_US) */
     void (*signalled)(void *context);   /* every signal(), interrupt context (A830PowerState::noteRetired); may be null */
     void *signalled_context;
+    uint32_t busy_hang_ms;        /* 0: 10000 while RBBM_STATUS GPU_BUSY_IGN_AHB_CP is set (long compute dispatches) */
 };
 /* How one wait went (optional output). */
 struct A830WaitStats {
@@ -91,7 +92,7 @@ class A830Fence final {
     /* watchdog progress signature */
     uint32_t wd_fence_=0,wd_rptr_shadow_=0,wd_rptr_=0,wd_ib1_rem_=0;
     uint64_t wd_ib1_base_=0;
-    uint32_t wd_stalled_ms_=0,wd_progress_retries_=0;
+    uint32_t wd_stalled_ms_=0,wd_busy_ms_=0,wd_progress_retries_=0;
     A830WatchdogStats wd_stats_{};
     uint32_t wd_lock_=0;
     /* queue meter (4.13.5) */

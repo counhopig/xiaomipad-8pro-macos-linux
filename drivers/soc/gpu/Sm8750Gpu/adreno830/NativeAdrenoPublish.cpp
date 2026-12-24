@@ -182,6 +182,9 @@ struct CoreBox {
     NativeAdrenoStatus status;
     char name[20];   /* the process that opened it (kept for an orphan: the MEM row names who holds the memory) */
     uint32_t quiet_s=0;   /* seconds of native_adreno_client_tick without a call (under g.lock): the slot refusal's table */
+    bool render_server=false;
+    uint32_t hangs=0;     /* hangs within kClientHangWindowNs; non-render-server clients are banned after kClientMaxHangs */
+    uint64_t hung_at_ns=0;
 #ifdef ADRENO830_MACOS
     unsigned slot=NativeAdrenoMaxClients,connection=0;
     int pid=0;
@@ -693,6 +696,7 @@ IOReturn AGXDeviceUserClient::mount(bool kernel,const char *&why)
     proc_selfname(name_,sizeof name_);
     const bool render_server=!kernel && callerIsRenderServer();
     CoreBox *box=new CoreBox;
+    if(box)box->render_server=render_server;
     IOLock *lock=IOLockAlloc();
     if(!box || !lock) {
         if(box)delete box;
@@ -1263,6 +1267,8 @@ IOReturn AGXDeviceUserClient::submit(const void *input,size_t input_size,void *o
             if(lost())return NativeAdrenoReturnNotResponding;
             if(closing())return NativeAdrenoReturnAborted;
             if(!lock_)return kIOReturnNotReady;
+            if(box_ && !box_->render_server && __atomic_load_n(&box_->hangs,__ATOMIC_ACQUIRE)>=3u)
+                return kIOReturnNotPermitted;
             if(recovering()) {*retry_fence=0;return NativeAdrenoSubmitRetry;}
             /* M13 (ARCHITECTURE 4.17): a submission holds the GPU awake; under P1/P2 acquire() wakes it from slumber, under
              * the default P0 it is two atomics. A transition or a recovery in progress is waited out like a full ring. */
@@ -2010,9 +2016,11 @@ static void beginRecoveryGate()
     native_adreno_fault_stats[3]=native_adreno_fault_stats[3]+1;
 }
 /* The hang count of a recovery's culprit (native_adreno_hang_culprits and its client log row), under g.lock: [0] a client connection,
- * [1] the kernel client, [2] nothing in flight, [3] the culprit's range, [4] the driver's own fault. Counted only. */
+ * [1] the kernel client, [2] nothing in flight, [3] the culprit's range, [4] the driver's own fault. Non-render-server clients are
+ * refused further submissions (kIOReturnNotPermitted) after 3 hangs, each within 60 s of the last. */
 static void chargeCulpritLocked(bool charge_culprit,uint32_t culprit,CoreBox *box)
 {
+    constexpr uint64_t kClientHangWindowNs=60000000000ULL;
     if(!charge_culprit)native_adreno_hang_culprits[4]=native_adreno_hang_culprits[4]+1;
     else if(culprit>=NativeAdrenoMaxClients)native_adreno_hang_culprits[2]=native_adreno_hang_culprits[2]+1;
     else {
@@ -2020,6 +2028,12 @@ static void chargeCulpritLocked(bool charge_culprit,uint32_t culprit,CoreBox *bo
         if(box) {
             native_adreno_hang_culprits[0]=native_adreno_hang_culprits[0]+1;
             if(NativeAdrenoClientRecord *record=clientRecord(box->name))record->hangs=record->hangs+1;
+            if(!box->render_server) {
+                const uint64_t nowNs=nowUs()*1000ULL;
+                const uint32_t prev=(!box->hung_at_ns || nowNs-box->hung_at_ns>kClientHangWindowNs)?0u:box->hangs;
+                box->hung_at_ns=nowNs;
+                __atomic_store_n(&box->hangs,prev+1u,__ATOMIC_RELEASE);
+            }
         } else native_adreno_hang_culprits[1]=native_adreno_hang_culprits[1]+1;
     }
 }

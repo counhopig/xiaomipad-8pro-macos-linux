@@ -277,6 +277,21 @@ static void testHangcheckAlignment()
     gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=205;
     CHECK(recovery.watchdogTick(gEnv.now));
     CHECK(recovery.pending() && recovery.stats().reports==1);
+
+    // 3. Active shading/compute behind CP (RBBM_STATUS bit 22) survives past 500 ms and hangs at busyMs (10 s).
+    initBin2(power,recovery,dcvs,c);
+    CHECK(recovery.config().busyMs==10000);
+    gOps.lastSubmitted=30;gOps.retired=29;
+    gHw.at(A830PowerWinGpu,G(A8XX_CP_RB_RPTR))=300;
+    gHw.at(A830PowerWinGpu,G(A8XX_RBBM_STATUS))=A8XX_RBBM_STATUS_CP_BUSY|A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
+    CHECK(!recovery.watchdogTick(gEnv.now));
+    for(unsigned tick=0;tick<39;++tick) {
+        gEnv.now+=250*Ms;
+        CHECK(!recovery.watchdogTick(gEnv.now));   // 9.75 s elapsed with GPU_BUSY_IGN_AHB_CP
+    }
+    gEnv.now+=250*Ms;                              // 10.0 s elapsed
+    CHECK(recovery.watchdogTick(gEnv.now));
+    CHECK(recovery.pending() && recovery.stats().reports==1);
 }
 
 static void testThermalVoteRounding()

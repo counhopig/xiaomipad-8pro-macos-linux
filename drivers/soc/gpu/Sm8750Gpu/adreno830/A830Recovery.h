@@ -97,7 +97,8 @@ struct A830RecoveryConfig {
     /* Linux piano-v1.0.2 msm_gpu.h:240-241, msm_gpu.c:1032-1040, msm_ringbuffer.h:89-94, a8xx_gpu.c:1336:
      * DRM_MSM_HANGCHECK_DEFAULT_PERIOD (500 ms) halved to 250 ms with CP progress probing, 500 ms no-progress limit. */
     uint32_t watchdogPeriodMs=250;  /* progress check period while work is in flight */
-    uint32_t watchdogLimitMs=500;   /* no progress for this long = hang */
+    uint32_t watchdogLimitMs=500;   /* no progress and nothing behind CP busy for this long = hang */
+    uint32_t busyMs=10000;          /* shaders/compute active behind CP: allow up to 10 s (amdgpu lockup_timeout) */
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
 };
 
@@ -175,7 +176,7 @@ private:
     uint64_t pendingDetail_=0;
     bool lost_=false,running_=false,initialized_=false,replaying_=false;
     /* watchdog */
-    uint64_t wdLastProgress_=0;
+    uint64_t wdLastProgress_=0,wdLastBusy_=0;
     uint32_t wdFence_=0,wdRptr_=0,wdIb1Rem_=0,wdProgressRetries_=0;
     uint64_t wdIb1_=0;
     bool wdArmed_=false;

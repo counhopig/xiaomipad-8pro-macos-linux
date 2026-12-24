@@ -879,12 +879,11 @@ void testClientSlotAdmissionAndReplay()
     CHECK(r->submit.outstanding() == 17u);
 
     /* 5. Hang in range 1's oldest surviving job (f2): culprit skipped, range 1's follow-up jobs (f3, f4)
-     *    cancelled as CP_NOP markers, and all innocent multi-job clients (ranges 2, 3, 4) + WindowServer (0)
-     *    replay cleanly within NativeAdrenoSubmitReplayStoreWords. */
+     *    are cancelled as CP_NOP markers automatically by plan() (no manual cancelContext needed), and all
+     *    innocent multi-job clients (ranges 2, 3, 4) + WindowServer (0) replay cleanly within replay store. */
     NativeAdrenoRangeMask ranges = 0;
     uint32_t oldest = UINT32_MAX;
     CHECK(r->submit.halt(&ranges, &oldest) == kIOReturnSuccess && oldest == 1u);
-    CHECK(r->submit.cancelContext(uc[1].context()));
     NativeAdrenoSubmitPlan plan{};
     CHECK(r->submit.plan(true, &plan) == kIOReturnSuccess);
     CHECK(plan.mode == NativeAdrenoSubmitPlanReplay && plan.fallback == NativeAdrenoSubmitFallbackNone);
@@ -894,10 +893,24 @@ void testClientSlotAdmissionAndReplay()
     CHECK(plan.replay_jobs == 14u);
     restartAndReplay(*r, plan, 14u);
 
-    /* Drain replayed work and verify WindowServer can use all 1 + NativeAdrenoSubmitSharedJobs (13) when idle. */
+    /* Drain replayed work and verify WindowServer (range 0) is exempt: hanging job does not cancel its siblings. */
     complete(*r, lastFence);
     CHECK(r->ring.wait(lastFence, &r->ringClock, 1000, nullptr) == NativeAdrenoRingFenceComplete);
     CHECK(r->submit.retireCompleted() == kIOReturnSuccess && r->submit.outstanding() == 0);
+    uint32_t wsFirst = 0, wsSecond = 0;
+    CHECK(trySubmit(0, &wsFirst) == kIOReturnSuccess);
+    CHECK(trySubmit(0, &wsSecond) == kIOReturnSuccess);
+    CHECK(r->submit.halt(&ranges, &oldest) == kIOReturnSuccess && oldest == 0u);
+    NativeAdrenoSubmitPlan wsPlan{};
+    CHECK(r->submit.plan(true, &wsPlan) == kIOReturnSuccess);
+    CHECK(wsPlan.culprit_range == 0u && wsPlan.culprit_fence == wsFirst);
+    CHECK(wsPlan.failed == 1u && wsPlan.replay_jobs == 1u && wsPlan.replay_count[0] == 1u);
+    restartAndReplay(*r, wsPlan, 1u);
+    complete(*r, wsSecond);
+    CHECK(r->ring.wait(wsSecond, &r->ringClock, 1000, nullptr) == NativeAdrenoRingFenceComplete);
+    CHECK(r->submit.retireCompleted() == kIOReturnSuccess && r->submit.outstanding() == 0);
+    lastFence = wsSecond;
+
     for (uint32_t k = 0; k < 1u + NativeAdrenoSubmitSharedJobs; ++k) {
         uint32_t f = 0;
         CHECK(trySubmit(0, &f) == kIOReturnSuccess && f == ++lastFence);
