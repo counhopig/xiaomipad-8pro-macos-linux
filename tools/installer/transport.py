@@ -14,6 +14,7 @@ import shlex
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -229,17 +230,106 @@ class Serial:
             output += line + b'\n'
 
     def download(self, remote, local):
-        """Copy a tablet file or partition to the host, compressed on the tablet: partitions are mostly
-        padding and payloads mostly compressible, so a few times less crosses the line."""
-        encoded = self.run(f'gzip -c <{quote(remote)} | base64', timeout=600, label=f'download {remote} -> {local}')
+        """Copy a tablet file or partition to the host, streaming gzip+base64 directly to disk."""
+        local_path = Path(local)
+        self.sequence += 1
+        token = f'I{self.sequence}'
+        command = f'gzip -c <{quote(remote)} | base64'
+        print(f'SERIAL download {remote} -> {local_path}', flush=True)
+        deadline = time.monotonic() + 600
+        self.write((token + ' ' + command + '\n').encode(), deadline)
+
+        max_err_bytes = 4096
+        err_buf = bytearray()
+        b64_rem = b''
+        saw_b64_pad = False
+        saw_member = False
+        member_open = False
+        decode_error = None
+        decomp = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+        tmp_path = None
+        started = False
+
+        def feed_raw(out, raw):
+            nonlocal decomp, saw_member, member_open
+            data = raw
+            while data:
+                if not member_open:
+                    member_open = True
+                chunk = decomp.decompress(data)
+                if chunk:
+                    out.write(chunk)
+                if decomp.eof:
+                    tail = decomp.unused_data
+                    saw_member = True
+                    member_open = False
+                    decomp = zlib.decompressobj(wbits=16 + zlib.MAX_WBITS)
+                    data = tail
+                    continue
+                break
+
         try:
-            data = gzip.decompress(base64.b64decode(encoded))
-        except (binascii.Error, EOFError, OSError, zlib.error) as error:
-            raise RuntimeError(f'Download of {remote} failed: {error}') from None
-        with Path(local).open('xb') as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
+            with tempfile.NamedTemporaryFile(
+                mode='wb', dir=local_path.parent, prefix='.download-', delete=False
+            ) as out:
+                tmp_path = Path(out.name)
+                while True:
+                    line = self.line(deadline)
+                    if not started:
+                        if line == f'BEGIN {token}'.encode():
+                            started = True
+                        continue
+                    if line.startswith(f'END {token} '.encode()):
+                        rc = int(line.split()[-1])
+                        if rc:
+                            detail = err_buf.decode(errors='replace').strip() or f'exit status {rc}'
+                            raise RuntimeError(f'Download of {remote} failed: {detail}')
+                        if decode_error is not None:
+                            raise RuntimeError(f'Download of {remote} failed: {decode_error}')
+                        try:
+                            if b64_rem:
+                                raw = base64.b64decode(b64_rem, validate=True)
+                                b64_rem = b''
+                                feed_raw(out, raw)
+                            tail = decomp.flush()
+                            if tail:
+                                out.write(tail)
+                            if member_open or decomp.unused_data or not saw_member:
+                                raise zlib.error('truncated or incomplete gzip stream')
+                        except (binascii.Error, EOFError, OSError, zlib.error) as error:
+                            raise RuntimeError(f'Download of {remote} failed: {error}') from None
+                        out.flush()
+                        os.fsync(out.fileno())
+                        break
+                    err_buf += line + b'\n'
+                    if len(err_buf) > max_err_bytes:
+                        del err_buf[:-max_err_bytes]
+                    if decode_error is not None:
+                        continue
+                    stripped = b''.join(line.split())
+                    if not stripped:
+                        continue
+                    if saw_b64_pad:
+                        decode_error = binascii.Error('unexpected data after base64 padding')
+                        continue
+                    combined = b64_rem + stripped
+                    full = len(combined) - (len(combined) % 4)
+                    b64_rem = combined[full:]
+                    if not full:
+                        continue
+                    encoded_block = combined[:full]
+                    if b'=' in encoded_block:
+                        saw_b64_pad = True
+                    try:
+                        raw = base64.b64decode(encoded_block, validate=True)
+                        feed_raw(out, raw)
+                    except (binascii.Error, EOFError, OSError, zlib.error) as error:
+                        decode_error = error
+            os.replace(tmp_path, local_path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
 
     def upload(self, local, remote):
         """Stream a host file to the tablet in CHUNK pieces, each compressed and base64 encoded. One command per

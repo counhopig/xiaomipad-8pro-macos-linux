@@ -3,6 +3,8 @@
 """Exercise real host framing against a PTY and a command-recording executable."""
 import base64
 import contextlib
+import gzip
+import hashlib
 import io
 import json
 import os
@@ -18,8 +20,10 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 import unittest
 import unittest.mock
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'tools/installer'))
@@ -379,6 +383,155 @@ class TransportTest(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 1.0)
                 self.assertTrue(sleeps)
                 self.assertTrue(all(0 < s <= 0.005 for s in sleeps), sleeps)
+
+    def _stream_serial(self, lines, *, initial_sequence=0):
+        ser = object.__new__(Serial)
+        ser.sequence = initial_sequence
+        ser.written = []
+        line_iter = iter(lines)
+        ser.write = lambda data, deadline: ser.written.append(data)
+        ser.line = lambda deadline: next(line_iter)
+        return ser
+
+    def test_download_streams_multimember_gzip_and_unaligned_base64(self):
+        part1 = b'alpha-' * 2048
+        part2 = os.urandom(32768)
+        payload = part1 + part2
+        gz = gzip.compress(part1, mtime=0) + gzip.compress(part2, mtime=0)
+        b64 = base64.b64encode(gz)
+        # Split into irregular modulo-4 lengths with extra ASCII whitespace and blank lines.
+        chunks = [b'   ' + b64[:13] + b'  ', b'', b64[13:30], b'\t' + b64[30:97] + b' ', b64[97:]]
+        lines = [b'noise before begin', b'BEGIN I1', *chunks, b'END I1 0']
+        ser = self._stream_serial(lines)
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'downloaded.bin'
+            with contextlib.redirect_stdout(io.StringIO()):
+                ser.download('/dev/fake', out)
+            self.assertEqual(ser.written, [b"I1 gzip -c </dev/fake | base64\n"])
+            self.assertEqual(out.read_bytes(), payload)
+            self.assertEqual([p.name for p in Path(directory).iterdir()], ['downloaded.bin'])
+
+    def test_download_errors_clean_temp_and_preserve_existing_local(self):
+        valid_gz = gzip.compress(b'hello streaming world', mtime=0)
+        valid_b64 = base64.b64encode(valid_gz)
+        cases = (
+            ('corrupt_base64', [b'BEGIN I1', b'!!!invalid!!!', b'END I1 0']),
+            ('truncated_gzip', [b'BEGIN I1', base64.b64encode(valid_gz[:-5]), b'END I1 0']),
+            ('trailing_garbage_after_gzip', [b'BEGIN I1', base64.b64encode(valid_gz + b'\x1f'), b'END I1 0']),
+            ('empty_stream', [b'BEGIN I1', b'END I1 0']),
+            ('data_after_padding', [b'BEGIN I1', base64.b64encode(b'a'), b'AAAA', b'END I1 0']),
+            ('remote_nonzero', [b'BEGIN I1', b'gzip: missing: No such file', b'END I1 1']),
+            ('remote_nonzero_after_valid_b64', [b'BEGIN I1', valid_b64, b'END I1 2']),
+        )
+        for name, lines in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / 'existing.bin'
+                out.write_bytes(b'preserve-me')
+                ser = self._stream_serial(lines)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaisesRegex(RuntimeError, 'Download of /dev/fake failed'):
+                        ser.download('/dev/fake', out)
+                self.assertEqual(out.read_bytes(), b'preserve-me')
+                self.assertEqual([p.name for p in Path(directory).iterdir()], ['existing.bin'])
+
+        # Mid-stream remote error after >4 KiB of base64 must retain the tail error text.
+        b64_noise = base64.b64encode(os.urandom(4096))
+        noise_lines = [b64_noise[i:i + 76] for i in range(0, len(b64_noise), 76)]
+        tail_lines = [b'BEGIN I1', *noise_lines, b'gzip: read error: Input/output error', b'END I1 1']
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'existing.bin'
+            out.write_bytes(b'preserve-me')
+            ser = self._stream_serial(tail_lines)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, 'Input/output error'):
+                    ser.download('/dev/fake', out)
+            self.assertEqual(out.read_bytes(), b'preserve-me')
+            self.assertEqual([p.name for p in Path(directory).iterdir()], ['existing.bin'])
+
+        # A stray BEGIN line after start must not reset state or be ignored as framing.
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'existing.bin'
+            out.write_bytes(b'preserve-me')
+            ser = self._stream_serial([b'BEGIN I1', b'BEGIN I1', valid_b64, b'END I1 0'])
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(RuntimeError, 'Download of /dev/fake failed'):
+                    ser.download('/dev/fake', out)
+            self.assertEqual(out.read_bytes(), b'preserve-me')
+            self.assertEqual([p.name for p in Path(directory).iterdir()], ['existing.bin'])
+
+        # Disconnect mid-stream also cleans up the temp file and leaves existing local untouched.
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'existing.bin'
+            out.write_bytes(b'preserve-me')
+            ser = object.__new__(Serial)
+            ser.sequence = 0
+            ser.write = lambda data, deadline: None
+            sent = iter([b'BEGIN I1', valid_b64[:12]])
+
+            def disconnected_line(deadline):
+                try:
+                    return next(sent)
+                except StopIteration:
+                    raise ConnectionError('USB unplugged')
+
+            ser.line = disconnected_line
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(ConnectionError, 'USB unplugged'):
+                    ser.download('/dev/fake', out)
+            self.assertEqual(out.read_bytes(), b'preserve-me')
+            self.assertEqual([p.name for p in Path(directory).iterdir()], ['existing.bin'])
+
+    def test_download_streams_with_bounded_memory(self):
+        # 6 MiB incompressible payload generated lazily through a streaming compressor and base64 encoder.
+        block_size = 64 * 1024
+        block_count = 96
+        total_bytes = block_size * block_count
+
+        def make_block(index):
+            seed = hashlib.sha256(index.to_bytes(4, 'big')).digest()
+            # Expand with distinct hashes per 32-byte chunk so gzip cannot compress the stream away.
+            out = bytearray()
+            for chunk_idx in range(block_size // 32):
+                out.extend(hashlib.sha256(seed + chunk_idx.to_bytes(4, 'big')).digest())
+            return bytes(out)
+
+        def make_valid_lines():
+            yield b'BEGIN I1'
+            comp = zlib.compressobj(level=1, wbits=16 + zlib.MAX_WBITS)
+            raw_rem = b''
+            for i in range(block_count):
+                data = raw_rem + comp.compress(make_block(i))
+                full = len(data) - (len(data) % 3)
+                raw_rem = data[full:]
+                if full:
+                    enc = base64.b64encode(data[:full])
+                    for pos in range(0, len(enc), 76):
+                        yield enc[pos:pos + 76]
+            tail = raw_rem + comp.flush()
+            if tail:
+                enc = base64.b64encode(tail)
+                for pos in range(0, len(enc), 76):
+                    yield enc[pos:pos + 76]
+            yield b'END I1 0'
+
+        expected = hashlib.sha256()
+        for i in range(block_count):
+            expected.update(make_block(i))
+
+        ser = self._stream_serial(make_valid_lines())
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / 'streamed.bin'
+            with contextlib.redirect_stdout(io.StringIO()):
+                tracemalloc.start()
+                try:
+                    ser.download('/dev/large', out)
+                    _, peak = tracemalloc.get_traced_memory()
+                finally:
+                    tracemalloc.stop()
+            self.assertEqual(out.stat().st_size, total_bytes)
+            with out.open('rb') as stream:
+                self.assertEqual(hashlib.file_digest(stream, 'sha256').hexdigest(), expected.hexdigest())
+            self.assertLess(peak, 2 * 1024 * 1024, f'peak traced memory {peak} bytes is not bounded')
 
 
 if __name__ == '__main__':
