@@ -1084,6 +1084,7 @@ IOReturn gpuBoost(uintptr_t arg, uintptr_t hold, uintptr_t cap)
   const uint32_t mhzOrLevel = uint32_t(arg), holdMs = uint32_t(hold), capMhz = uint32_t(cap);
   // param4 a cap for the hold (Sm8750Thermal's launch); 0 none
   if (capMhz ? adreno830_dcvs_boost_capped(mhzOrLevel, holdMs, capMhz) : adreno830_dcvs_boost(mhzOrLevel, holdMs)) return kIOReturnNotReady;
+  if (!mhzOrLevel && !holdMs && !capMhz) sm8750_gpu_input_boost();
   const uint32_t n = adreno830_dcvs_boost_requests();
   if (n <= 3 || n % 1000 == 0)
     gpuLine("boost #%u: %u%s for %u ms (sm8750-gpu-boost; every ceiling still wins)", n, mhzOrLevel, mhzOrLevel == 0 ? " (input)" :
