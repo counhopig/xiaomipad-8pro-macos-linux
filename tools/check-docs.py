@@ -14,6 +14,7 @@ are still missing are listed as pending; with --release they fail the check as w
 import argparse
 from collections import Counter
 from pathlib import Path
+import posixpath
 import re
 import subprocess
 import sys
@@ -103,8 +104,18 @@ GITHUB_RELATIVE_PREFIXES = ('../../issues', '../../pulls', '../../releases', '..
 
 def is_github_relative(target):
     path, _, _ = target.partition('#')
-    return any(path == prefix or path.startswith(prefix + '/') or (prefix.endswith('/') and path.startswith(prefix))
-               for prefix in GITHUB_RELATIVE_PREFIXES)
+    norm = posixpath.normpath(path)
+    for prefix in GITHUB_RELATIVE_PREFIXES:
+        if prefix.endswith('/'):
+            if path.startswith(prefix) and norm.startswith(prefix):
+                rest = path[len(prefix):]
+                if rest and '..' not in rest.split('/'):
+                    return True
+        elif (path == prefix or path.startswith(prefix + '/')) and (norm == prefix or norm.startswith(prefix + '/')):
+            rest = path[len(prefix):].lstrip('/')
+            if '..' not in rest.split('/'):
+                return True
+    return False
 
 
 def resolve(doc, target):

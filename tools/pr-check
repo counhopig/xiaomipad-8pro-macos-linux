@@ -961,8 +961,10 @@ def check_tests(commits, diffs):
         if text is None:
             continue
         changed = {p for f in diffs[rev] for p in (f.old, f.new)}
+        changed_non_md = {p for p in changed if not p.endswith('.md')}
         for test in tomllib.loads(text).get('test', []):
-            if not any(p.startswith(tuple(test['paths'])) for p in changed):
+            relevant = changed if any(tp.endswith('.md') for tp in test['paths']) else changed_non_md
+            if not any(p.startswith(tuple(test['paths'])) for p in relevant):
                 continue
             missing = [v for v in test.get('needs', []) if not os.environ.get(v)]
             if missing:

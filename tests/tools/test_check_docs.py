@@ -21,10 +21,20 @@ class CheckDocsTest(unittest.TestCase):
         self.assertIsNone(CHECK_DOCS['resolve'](doc, '../../issues/1'))
         self.assertIsNone(CHECK_DOCS['resolve'](doc, '../../releases/tag/v1.0'))
         self.assertIsNone(CHECK_DOCS['resolve'](doc, '../../blob/main/README.md'))
-        escaped = CHECK_DOCS['resolve'](doc, '../../../../etc/passwd')
-        self.assertIsInstance(escaped, tuple)
-        self.assertIsNone(escaped[0])
-        self.assertIn('escapes repository', escaped[1])
+        self.assertIsNone(CHECK_DOCS['resolve'](doc, '../../tree/main/docs'))
+        for bad in (
+            '../../../../etc/passwd',
+            '../../blob/../../etc/passwd',
+            '../../tree/main/../../../etc/passwd',
+            '../../blob/main/a/../b',
+            '../../issues/../evil',
+        ):
+            with self.subTest(target=bad):
+                escaped = CHECK_DOCS['resolve'](doc, bad)
+                self.assertIsInstance(escaped, tuple)
+                self.assertIsNone(escaped[0])
+                self.assertIn('escapes repository', escaped[1])
+        self.assertFalse(CHECK_DOCS['is_github_relative']('../../blob/'))
 
     def test_rule_errors_reports_missing_contributing_heading(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -64,6 +64,62 @@ class HardwareContractsTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'outside CVP'):
             SDAM['validate_cvp_layout'](self.board, bad_console, self.dts_text)
 
+    def test_parse_dts_cvp_strips_comments_scopes_reserved_memory_and_handles_nested_braces(self):
+        # Commented-out fake cvp@ node must be ignored.
+        commented = '// cvp@dead0000 { reg = <0x0 0xdead0000 0x0 0x1000>; };\n' + self.dts_text
+        self.assertEqual(SDAM['parse_dts_cvp'](commented), (0x9CB00000, 0x700000))
+        block_commented = '/* cvp@dead0000 { reg = <0x0 0xdead0000 0x0 0x1000>; }; */\n' + self.dts_text
+        self.assertEqual(SDAM['parse_dts_cvp'](block_commented), (0x9CB00000, 0x700000))
+
+        # Non-reserved-memory cvp@ node must be ignored.
+        outside = '/ { soc { cvp@dead0000 { reg = <0x0 0xdead0000 0x0 0x1000>; }; }; };\n'
+        with self.assertRaisesRegex(ValueError, 'missing cvp@'):
+            SDAM['parse_dts_cvp'](outside)
+        self.assertEqual(SDAM['parse_dts_cvp'](outside + self.dts_text), (0x9CB00000, 0x700000))
+
+        # Closing brace inside a comment or nested subnode before reg must still parse.
+        nested = '''
+        / {
+            reserved-memory {
+                cvp@e0000000 {
+                    /* note } */
+                    sub { a = <1>; };
+                    reg = <0x0 0xe0000000 0x0 0x2000>;
+                };
+            };
+        };
+        '''
+        self.assertEqual(SDAM['parse_dts_cvp'](nested), (0xE0000000, 0x2000))
+
+        # Multiple cvp@ nodes inside reserved-memory must be rejected.
+        duplicate = '''
+        / {
+            reserved-memory {
+                cvp@e0000000 { reg = <0x0 0xe0000000 0x0 0x2000>; };
+                cvp@e0010000 { reg = <0x0 0xe0010000 0x0 0x2000>; };
+            };
+        };
+        '''
+        with self.assertRaisesRegex(ValueError, 'multiple cvp@'):
+            SDAM['parse_dts_cvp'](duplicate)
+
+    def test_boot_switch_efi_guid_and_esp_label_parity(self):
+        import re
+        layout = runpy.run_path(str(REPO / 'tools/installer/layout.py'))
+        menu_layouts = runpy.run_path(str(REPO / 'boot/menu/layouts.py'))
+        boot_switch_c = (REPO / 'tools/boot-switch/boot-switch.c').read_text(encoding='utf-8')
+        install_sh = (REPO / 'tools/boot-switch/linux/install').read_text(encoding='utf-8')
+        c_guid = re.search(r'#define\s+EFI_SYSTEM_PART_GUID\s+"([^"]+)"', boot_switch_c).group(1)
+        sh_match = re.search(r'if \[ "\$esp_id" != "([0-9a-fA-F-]+) ([^"]+)" \];', install_sh)
+        self.assertIsNotNone(sh_match, 'EFI GUID / label check not found in tools/boot-switch/linux/install')
+        sh_guid, sh_label = sh_match.group(1), sh_match.group(2)
+        expected_guid = layout['EFI'].lower()
+        expected_label = menu_layouts['ESP_NAME']
+        self.assertEqual(layout['ESP_NAME'], expected_label)
+        self.assertEqual(c_guid.lower(), expected_guid)
+        self.assertEqual(sh_guid.lower(), expected_guid)
+        self.assertEqual(sh_label, expected_label)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -848,6 +848,49 @@ class PrCheckTests(unittest.TestCase):
         dups = {cmd[:60]: names for cmd, names in runs.items() if len(names) > 1}
         self.assertEqual(dups, {}, f'duplicate run commands in tests/host-tests.toml: {dups}')
 
+    def test_doc_only_md_edits_skip_non_md_host_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = init_sample_repo(tmp)
+            marker = repo / 'triggered.txt'
+            (repo / 'tests').mkdir(exist_ok=True)
+            (repo / 'drivers/soc/sample').mkdir(parents=True)
+            (repo / 'drivers/soc/sample/README.md').write_text(
+                '<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n# Sample\n', encoding='utf-8')
+            (repo / 'drivers/soc/sample/code.c').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint x;\n', encoding='utf-8')
+            (repo / 'tests/host-tests.toml').write_text(
+                '# SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+                '[[test]]\nname = "code-only"\npaths = ["drivers/soc/sample/"]\n'
+                f'run = "echo code >> {marker}"\n'
+                '[[test]]\nname = "doc-explicit"\npaths = ["drivers/soc/sample/README.md"]\n'
+                f'run = "echo doc >> {marker}"\n',
+                encoding='utf-8',
+            )
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'base: sample driver and tests')
+
+            # Pure .md edit triggers only the test that explicitly lists .md.
+            run_git(repo, 'checkout', '-q', '-b', 'doc-edit')
+            (repo / 'drivers/soc/sample/README.md').write_text(
+                '<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->\n# Sample updated\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'docs: update sample readme')
+            res = self.run_check(repo, '--base', 'main')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(marker.read_text(encoding='utf-8').splitlines(), ['doc'])
+
+            # Code edit triggers code-only.
+            marker.unlink()
+            run_git(repo, 'checkout', '-q', 'main')
+            run_git(repo, 'checkout', '-q', '-b', 'code-edit')
+            (repo / 'drivers/soc/sample/code.c').write_text(
+                '// SPDX-License-Identifier: BSD-2-Clause-Patent\nint x = 1;\n', encoding='utf-8')
+            run_git(repo, 'add', '.')
+            run_git(repo, 'commit', '-q', '-m', 'sample: initialize x')
+            res = self.run_check(repo, '--base', 'main')
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(marker.read_text(encoding='utf-8').splitlines(), ['code'])
+
 
 if __name__ == '__main__':
     unittest.main()

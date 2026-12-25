@@ -72,18 +72,160 @@ def validate_sdam_allocations(board, *, source='board.toml'):
     return allocs
 
 
+def _strip_dts_comments(text):
+    """Strip /* ... */ and // ... comments from DTS text while preserving string literals and newlines."""
+    out = []
+    i = 0
+    n = len(text)
+    in_str = False
+    while i < n:
+        ch = text[i]
+        if in_str:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == '/' and i + 1 < n and text[i + 1] == '/':
+            i += 2
+            while i < n and text[i] != '\n':
+                i += 1
+        elif ch == '/' and i + 1 < n and text[i + 1] == '*':
+            i += 2
+            while i + 1 < n and not (text[i] == '*' and text[i + 1] == '/'):
+                if text[i] == '\n':
+                    out.append('\n')
+                i += 1
+            i += 2 if i + 1 < n else 1
+            out.append(' ')
+        else:
+            out.append(ch)
+            i += 1
+    return ''.join(out)
+
+
+def _scan_braced_block(text, open_brace):
+    """Given the index of '{', return the index of the matching '}' or raise ValueError."""
+    depth = 0
+    in_str = False
+    i = open_brace
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_str:
+            if ch == '\\' and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        else:
+            if ch == '"':
+                in_str = True
+            elif ch == '{':
+                depth += 1
+            elif ch == '}':
+                depth -= 1
+                if depth == 0:
+                    return i
+        i += 1
+    raise ValueError('Unbalanced braces in DTS')
+
+
+def _direct_child_nodes(body):
+    """Yield (header_text, child_body) for direct child nodes inside a DTS node body."""
+    i = 0
+    n = len(body)
+    stmt_start = 0
+    in_str = False
+    while i < n:
+        ch = body[i]
+        if in_str:
+            if ch == '\\' and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+        elif ch == ';':
+            stmt_start = i + 1
+        elif ch == '{':
+            end = _scan_braced_block(body, i)
+            yield body[stmt_start:i].strip(), body[i + 1:end]
+            i = end
+            stmt_start = i + 1
+        i += 1
+
+
+def _strip_child_blocks(body):
+    """Return a DTS node body containing only its direct properties (nested {...} blocks removed)."""
+    out = []
+    i = 0
+    n = len(body)
+    in_str = False
+    while i < n:
+        ch = body[i]
+        if in_str:
+            out.append(ch)
+            if ch == '\\' and i + 1 < n:
+                out.append(body[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+        elif ch == '"':
+            in_str = True
+            out.append(ch)
+        elif ch == '{':
+            i = _scan_braced_block(body, i)
+            out.append(' ')
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
 def parse_dts_cvp(dts_text):
-    """Extract (base, size) of the cvp@<hex> reserved-memory node from a board DTS."""
+    """Extract (base, size) of the sole cvp@<hex> child node inside reserved-memory."""
+    stripped = _strip_dts_comments(dts_text)
+    reserved_blocks = []
+    for header, body in _direct_child_nodes(stripped):
+        # Handle root "/" wrapper node containing reserved-memory (even after /include/ directives).
+        if re.search(r'(?:^|\s)/$', header):
+            for sub_hdr, sub_body in _direct_child_nodes(body):
+                if re.search(r'(?:^|[:\s])reserved-memory$', sub_hdr):
+                    reserved_blocks.append(sub_body)
+        elif re.search(r'(?:^|[:\s])reserved-memory$', header):
+            reserved_blocks.append(body)
+    cvp_nodes = []
+    for rbody in reserved_blocks:
+        for header, body in _direct_child_nodes(rbody):
+            m = re.search(r'(?:^|[:\s])cvp@([0-9a-fA-F]+)$', header)
+            if m:
+                cvp_nodes.append((m.group(1), body))
+    if not cvp_nodes:
+        raise ValueError('DTS is missing cvp@<hex> reserved-memory node with 2-cell reg')
+    if len(cvp_nodes) > 1:
+        raise ValueError(f'DTS has multiple cvp@<hex> reserved-memory nodes ({len(cvp_nodes)})')
+    addr_hex, body = cvp_nodes[0]
+    direct_props = _strip_child_blocks(body)
     match = re.search(
-        r'\bcvp@([0-9a-fA-F]+)\s*\{[^}]*?\breg\s*=\s*<\s*0x[0-9a-fA-F]+\s+(0x[0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+(0x[0-9a-fA-F]+)\s*>',
-        dts_text,
-        re.S,
+        r'\breg\s*=\s*<\s*0x[0-9a-fA-F]+\s+(0x[0-9a-fA-F]+)\s+0x[0-9a-fA-F]+\s+(0x[0-9a-fA-F]+)\s*>',
+        direct_props,
     )
     if match is None:
         raise ValueError('DTS is missing cvp@<hex> reserved-memory node with 2-cell reg')
-    node_addr = int(match.group(1), 16)
-    base = int(match.group(2), 16)
-    size = int(match.group(3), 16)
+    node_addr = int(addr_hex, 16)
+    base = int(match.group(1), 16)
+    size = int(match.group(2), 16)
     if node_addr != base:
         raise ValueError(f'DTS cvp@{node_addr:x} unit address disagrees with reg base {base:#x}')
     return base, size
