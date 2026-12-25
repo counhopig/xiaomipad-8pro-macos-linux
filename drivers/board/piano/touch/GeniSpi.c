@@ -268,7 +268,7 @@ static int transfer_dma(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size
     }
     int tx_done = !tx, rx_done = !rx, status = GENI_ERR_TIMEOUT;
     for (unsigned n = 0; n < s->poll_limit; n++) {
-        if (cancelled(s)) return GENI_ERR_CANCELLED;
+        if (cancelled(s)) { status = GENI_ERR_CANCELLED; break; }
         uint32_t ts = tx ? rd(s, SE_DMA_TX_IRQ_STAT) : 0, rs = rx ? rd(s, SE_DMA_RX_IRQ_STAT) : 0;
         uint32_t ms = rd(s, SE_GENI_M_IRQ_STATUS);
         if (ts) wr(s, SE_DMA_TX_IRQ_CLR, ts);
@@ -341,7 +341,7 @@ int geni_spi_transfer(struct geni_spi *s, const uint8_t *tx, uint8_t *rx, size_t
     int status = GENI_ERR_TIMEOUT;
     if (tx && handle_tx(s, &x) < 0) status = GENI_ERR_IO;
     for (unsigned n = 0; n < s->poll_limit && status == GENI_ERR_TIMEOUT; n++) {
-        if (cancelled(s)) return GENI_ERR_CANCELLED;
+        if (cancelled(s)) { status = GENI_ERR_CANCELLED; break; }
         uint32_t st = rd(s, SE_GENI_M_IRQ_STATUS);
         if (!st) {
             if (s->se.delay_us) s->se.delay_us(s->se.ctx, 1);

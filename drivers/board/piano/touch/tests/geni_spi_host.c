@@ -183,6 +183,8 @@ static void clean_inval(void *c, void *v, size_t l) { (void)c; (void)v; (void)l;
 static void inval(void *c, void *v, size_t l) { (void)c; (void)v; (void)l; cache.inval++; }
 
 static void fill(uint8_t *b, size_t n, unsigned seed) { for (size_t i = 0; i < n; i++) b[i] = (uint8_t)(seed + i * 7 + (i >> 3)); }
+static unsigned gCancelAfter;
+static int cancel_on_poll(void *ctx) { (void)ctx; return gCancelAfter && --gCancelAfter == 0; }
 
 int main(void) {
     struct sim m; struct geni_spi s;
@@ -295,6 +297,21 @@ int main(void) {
         CHECK(m.writes_cancel == 1 && m.writes_abort == 1 && m.fsm_rst == 2);
         m.stuck = 0;
         fill(tx, 12, 1); CHECK(geni_spi_transfer(&s, tx, rx, 12, 0) == 0);
+        // Cancellation mid-poll in DMA mode must halt command + reset both DMA FSMs before returning.
+        m.stuck = 1; m.writes_cancel = m.writes_abort = 0; m.fsm_rst = 0; s.snap_valid = 0;
+        s.cancel_requested = cancel_on_poll; gCancelAfter = 4;
+        CHECK(geni_spi_transfer(&s, tx, rx, 8, 0) == GENI_ERR_CANCELLED && s.snap_valid);
+        CHECK(m.writes_cancel == 1 && m.writes_abort == 1 && m.fsm_rst == 2);
+        s.cancel_requested = 0; m.stuck = 0;
+    }
+    // Cancellation mid-poll in PIO mode must halt the active SE_GENI_M_CMD0 before returning.
+    {
+        uint8_t ptx[8] = {1, 2, 3, 4, 5, 6, 7, 8}, prx[8] = {};
+        make(&m, &s); CHECK(geni_spi_init(&s) == 0 && geni_spi_set_clock(&s, 19200000, 100000000, 0) == 0);
+        m.stuck = 1; m.writes_cancel = m.writes_abort = 0; s.snap_valid = 0;
+        s.cancel_requested = cancel_on_poll; gCancelAfter = 4;
+        CHECK(geni_spi_transfer(&s, ptx, prx, sizeof ptx, 0) == GENI_ERR_CANCELLED && s.snap_valid);
+        CHECK(m.writes_cancel == 1 && m.writes_abort == 1);
     }
     printf("PASS: GeniSpi init, clock, mode, packing, PIO and SE DMA transfers (%zu PIO lengths) against the register model\n", sizeof lens / sizeof *lens);
     return 0;

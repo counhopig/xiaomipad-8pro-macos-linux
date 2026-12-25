@@ -658,6 +658,7 @@ class PianoTouch : public IOService {
   BusKind fBus = BusKind::none;
   geni_spi fSpi = {};
   IOBufferMemoryDescriptor *fDma = nullptr;
+  bool fDmaPrepared = false;
   bool fPinsQup = false, fPinsGpio = false, fIrqArmed = false;
   Chip fChip;
   Image fImage;
@@ -1303,15 +1304,28 @@ bool PianoTouch::geniUp()
       return false;
     }
     constexpr uint32_t kHalf = 64 * 1024;
-    if (!fDma)
+    if (!fDma) {
       fDma = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, IOOptionBits(kIODirectionInOut) | IOOptionBits(kIOMemoryPhysicallyContiguous) |
                                                          IOOptionBits(kIOMemoryMapperNone), 2 * kHalf, 4096);
+      if (fDma && fDma->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+        fDmaPrepared = true;
+      } else if (fDma) {
+        note("geni: DMA buffer prepare failed");
+        OSSafeReleaseNULL(fDma);
+      }
+    }
     IOByteCount contiguous = 0;
-    const uint64_t pa = fDma ? fDma->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone) : 0;
-    uint8_t *va = fDma ? static_cast<uint8_t *>(fDma->getBytesNoCopy()) : nullptr;
+    const uint64_t pa = (fDma && fDmaPrepared) ? fDma->getPhysicalSegment(0, &contiguous, kIOMemoryMapperNone) : 0;
+    uint8_t *va = (fDma && fDmaPrepared) ? static_cast<uint8_t *>(fDma->getBytesNoCopy()) : nullptr;
     if (!va || !pa || (pa & 0xfff) || contiguous < 2 * kHalf) {
       note("geni: no contiguous DMA buffer (pa %#llx, %llu contiguous)", (unsigned long long)pa, (unsigned long long)contiguous);
-      if (!fSpi.dma.tx_virt) OSSafeReleaseNULL(fDma);
+      if (!fSpi.dma.tx_virt) {
+        if (fDma && fDmaPrepared) {
+          fDma->complete();
+          fDmaPrepared = false;
+        }
+        OSSafeReleaseNULL(fDma);
+      }
       return false;
     }
     bzero(va, 2 * kHalf);
