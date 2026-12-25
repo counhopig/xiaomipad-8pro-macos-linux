@@ -343,7 +343,8 @@ static void testPmic()
   CHECK(s.rails[3].chosen == 0 && s.rails[3].reg()->ppid == 0x3a4 && s.rails[3].reg()->millivolts() == 500);
   CHECK(s.rails[4].chosen == -1 && s.rails[4].primary.present && s.rails[4].primary.type == 0x09 && !s.rails[4].reg());
   CHECK(s.rails[2].chosen == -1 && !s.rails[2].primary.present);
-  CHECK(s.pins[0].read && (s.pins[0].regs40[6] & 0x80) && !s.pins[1].present);
+  static_assert(kPmicPinCount == 1, "expected single PMIC pin (BT_EN)");
+  CHECK(s.pins[0].read && (s.pins[0].regs40[6] & 0x80));
   CHECK(m.otherWrites == 0 && m.commands == s.commands);   // the only stores are observer read commands
   Arb old;
   old.core[0] = 0x50000000;
