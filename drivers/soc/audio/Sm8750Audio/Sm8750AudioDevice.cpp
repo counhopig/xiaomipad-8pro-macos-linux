@@ -172,7 +172,9 @@ class Sm8750AudioUserClient : public IOUserClient {
     OSDeclareDefaultStructors(Sm8750AudioUserClient)
     typedef IOUserClient super;
     Sm8750AudioDevice *device;
-    bool startedIO;
+    bool startedIO = false;
+    bool closing = false;
+    bool ioBusy = false;
     IOLock *notificationLock = nullptr;
     sm8750audio::NotificationPortSlot<mach_port_t, io_user_reference_t> notification;
 public:
@@ -404,7 +406,8 @@ IOReturn Sm8750AudioDevice::apply(OSObject *properties, IORegistryEntry *client)
     {
         OSNumber *volume = OSDynamicCast(OSNumber, d->getObject(sm8750_audio_level_key(isInput)));
         OSBoolean *mute = OSDynamicCast(OSBoolean, d->getObject(sm8750_audio_mute_key(isInput)));
-        const int v = volume && volume->unsigned32BitValue() <= 100 ? int(volume->unsigned32BitValue()) : -1;
+        const uint64_t rawVolume = volume ? volume->unsigned64BitValue() : UINT64_MAX;
+        const int v = rawVolume <= 100 ? int(rawVolume) : -1;
         const int m = mute ? (mute->isTrue() ? 1 : 0) : -1;
         if (v >= 0 || m >= 0) {
             auto control = isInput ? gTransport->input_control : gTransport->control;
@@ -691,6 +694,9 @@ bool Sm8750AudioUserClient::start(IOService *provider) {
         notificationLock = IOLockAlloc();
         if (!notificationLock) return false;
     }
+    startedIO = false;
+    closing = false;
+    ioBusy = false;
     if (!super::start(provider)) return false;
     device->publish(this);
     return true;
@@ -698,14 +704,25 @@ bool Sm8750AudioUserClient::start(IOService *provider) {
 
 IOReturn Sm8750AudioUserClient::clientClose() {
     mach_port_t old = MACH_PORT_NULL;
+    bool stop = false;
     if (notificationLock) {
         IOLockLock(notificationLock);
         old = notification.close();
+        closing = true;
+        while (ioBusy) IOLockSleep(notificationLock, &ioBusy, THREAD_UNINT);
+        stop = startedIO;
+        startedIO = false;
+        ioBusy = stop;
         IOLockUnlock(notificationLock);
     }
     if (old != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(old);
-    if (startedIO && device) device->stopIO();
-    startedIO = false;
+    if (stop && device) device->stopIO();
+    if (stop && notificationLock) {
+        IOLockLock(notificationLock);
+        ioBusy = false;
+        IOLockWakeup(notificationLock, &ioBusy, false);
+        IOLockUnlock(notificationLock);
+    }
     if (!isInactive()) terminate();
     return kIOReturnSuccess;
 }
@@ -726,14 +743,47 @@ IOReturn Sm8750AudioUserClient::externalMethod(uint32_t selector, IOExternalMeth
                                               OSObject *, void *) {
     switch (selector) {
     case 0: case 10: {                                     // StartIO, StartIOWithFlags
-        IOReturn r = device->startIO();
+        if (!device || !notificationLock) return kIOReturnNotReady;
+        IOLockLock(notificationLock);
+        while (ioBusy) IOLockSleep(notificationLock, &ioBusy, THREAD_UNINT);
+        if (closing) {
+            IOLockUnlock(notificationLock);
+            return kIOReturnNotOpen;
+        }
+        if (startedIO) {
+            IOLockUnlock(notificationLock);
+            if (selector == 10 && a->scalarOutputCount >= 1) { a->scalarOutput[0] = 0; a->scalarOutputCount = 1; }
+            return kIOReturnSuccess;
+        }
+        ioBusy = true;
+        IOLockUnlock(notificationLock);
+        const IOReturn r = device->startIO();
+        IOLockLock(notificationLock);
         if (!r) startedIO = true;
+        ioBusy = false;
+        IOLockWakeup(notificationLock, &ioBusy, false);
+        IOLockUnlock(notificationLock);
         if (selector == 10 && a->scalarOutputCount >= 1) { a->scalarOutput[0] = 0; a->scalarOutputCount = 1; }
         return r;
     }
-    case 1: case 11:                                       // StopIO, StopIOWithFlags
+    case 1: case 11: {                                     // StopIO, StopIOWithFlags
+        if (!device || !notificationLock) return kIOReturnNotReady;
+        IOLockLock(notificationLock);
+        while (ioBusy) IOLockSleep(notificationLock, &ioBusy, THREAD_UNINT);
+        if (!startedIO) {
+            IOLockUnlock(notificationLock);
+            return kIOReturnSuccess;
+        }
         startedIO = false;
-        return device->stopIO();
+        ioBusy = true;
+        IOLockUnlock(notificationLock);
+        const IOReturn r = device->stopIO();
+        IOLockLock(notificationLock);
+        ioBusy = false;
+        IOLockWakeup(notificationLock, &ioBusy, false);
+        IOLockUnlock(notificationLock);
+        return r;
+    }
     case 2: {                                              // SetControlValue: control UCID, integer raw value
         if (!device || a->scalarInputCount < 2 || a->scalarInput[0] > UINT32_MAX) return kIOReturnBadArgument;
         const uint32_t id = uint32_t(a->scalarInput[0]);
@@ -822,7 +872,10 @@ mach_msg_return_t Sm8750AudioUserClient::sendControlNotification(uint32_t contro
 }
 
 IOReturn Sm8750AudioUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t refCon) {
-    if (type != 0) return kIOReturnBadArgument;
+    if (type != 0) {
+        if (port != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(port);
+        return kIOReturnBadArgument;
+    }
     if (!notificationLock) {
         if (port != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(port);
         return kIOReturnNotReady;

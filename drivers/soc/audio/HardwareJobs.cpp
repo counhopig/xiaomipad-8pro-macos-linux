@@ -17,6 +17,7 @@ void execute(thread_call_param_t,thread_call_param_t) {
     HardwareAction action=pending;
     void *context=owner;
     IOLockUnlock(lock);
+    if(!action) return;
     int rc=action(context);
     IOLockLock(lock);
     result=rc; done=true;
@@ -24,10 +25,28 @@ void execute(thread_call_param_t,thread_call_param_t) {
     IOLockUnlock(lock);
 }
 }
+void cancelHardwareJobs() {
+    IOLock *l=__atomic_load_n(&lock,__ATOMIC_ACQUIRE);
+    if(!l) return;
+    IOLockLock(l);
+    thread_call_t w=work;
+    IOLockUnlock(l);
+    if(w) thread_call_cancel_wait(w);
+    IOLockLock(l);
+    pending=nullptr; owner=nullptr; done=false; result=0;
+    IOLockUnlock(l);
+}
 bool initializeHardwareJobs(IOLock *sharedLock,void (*notify)()) {
-    lock=sharedLock; notifyLocked=notify;
-    work=thread_call_allocate_with_options(execute,nullptr,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
-    return work!=nullptr;
+    cancelHardwareJobs();
+    IOLockLock(sharedLock);
+    __atomic_store_n(&lock,sharedLock,__ATOMIC_RELEASE);
+    notifyLocked=notify;
+    pending=nullptr; owner=nullptr; done=false; result=0;
+    if(!work)
+        work=thread_call_allocate_with_options(execute,nullptr,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+    const bool ok=work!=nullptr;
+    IOLockUnlock(sharedLock);
+    return ok;
 }
 bool hasHardwareAction(HardwareAction action) {
     IOLockLock(lock);

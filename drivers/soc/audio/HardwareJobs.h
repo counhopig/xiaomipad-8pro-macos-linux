@@ -7,4 +7,5 @@ using HardwareAction = int (*)(void *);
 bool initializeHardwareJobs(IOLock *lock, void (*notifyLocked)());
 int runHardwareAction(HardwareAction action, void *owner);
 bool hasHardwareAction(HardwareAction action);
+void cancelHardwareJobs();
 }

@@ -512,12 +512,14 @@ void worker(void *,wait_result_t) {
         IOLockLock(l);
         if(lifecycle.exitRequested()) {
             IOLockUnlock(l);
+            pianocapture::disconnect(true);
+            cancelHardwareJobs();
             if(started) {
                 abortGraph(ArSeqErrDspDown,true);
+                ampsOff(nullptr);
                 releasePlaybackHardware();
                 started=false;
             }
-            pianocapture::disconnect(true);
             IOLockLock(l);
             available=false;
             inputAvailable=false;
