@@ -3306,7 +3306,7 @@ run = "python3 -m unittest tests/boot/test_installer_sdam.py"
 
 [[test]]
 name = "audio-hardware-jobs"
-paths = ["drivers/soc/audio/HardwareJobs.", "drivers/soc/audio/Sm8750Audio/AudioSequence.h", "drivers/soc/audio/board-header.py", "boards/piano/board.toml", "drivers/soc/audio/tests/host/", "drivers/soc/audio/tests/hardware_jobs_host.cpp"]
+paths = ["drivers/soc/audio/HardwareJobs.", "drivers/soc/audio/Sm8750Audio/AudioSequence.h", "drivers/soc/audio/Sm8750Audio/Sm8750AudioReach.h", "drivers/soc/audio/board-header.py", "boards/piano/board.toml", "drivers/soc/audio/tests/host/", "drivers/soc/audio/tests/hardware_jobs_host.cpp"]
 run = '''
 python3 drivers/soc/audio/board-header.py boards/piano/board.toml "$OUT/PianoAudioBoard.h"
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \

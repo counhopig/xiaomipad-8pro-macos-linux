@@ -493,7 +493,6 @@ def extra_version(name):
         cam_cfg = load_board()['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
         files += [REPO / 'drivers/soc/power/Sm8750Power/SpmiObserver.h',
-                  REPO / 'drivers/board/piano/keyboard/CmdDb.h',
                   REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
     for root in (REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu'):
         files += [p for p in sources(root)

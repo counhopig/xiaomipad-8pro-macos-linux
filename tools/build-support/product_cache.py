@@ -18,7 +18,6 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 _PATH_SAFETY = runpy.run_path(str(Path(__file__).resolve().parent / 'path_safety.py'))
-_has_control_chars = _PATH_SAFETY['has_control_chars']
 _safe_rel_parts = _PATH_SAFETY['safe_rel_parts']
 _has_parent_symlink = _PATH_SAFETY['has_parent_symlink']
 CACHE_FORMAT = 2
