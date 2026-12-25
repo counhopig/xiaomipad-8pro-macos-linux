@@ -374,6 +374,34 @@ static void thermalHysteresis() {
     d = full.step(500);
     assert(d.safe && !d.fault && d.wantBypass && !strcmp(d.bypassReason, "full"));
 
+    // PWR-1: thermalHold and already-owned bypass must not emit AskHv at 500 mA / >= 4.65 V.
+    {
+        Rig th;
+        th.expected = 500;
+        th.data.icl = 500;
+        th.data.uv = 4700000;
+        th.data.tbat = 46;
+        th.health.pack[0].tempDeciC = 460;
+        th.health.pack[1].tempDeciC = 460;
+        th.step(500);
+        auto td = th.step(500);
+        assert(td.safe && td.wantBypass && !strcmp(td.bypassReason, "thermal") && td.askHvKind == HvKind::None);
+    }
+    {
+        Rig bo;
+        bo.expected = 500;
+        bo.data.icl = 500;
+        bo.data.uv = 4700000;
+        bo.bypassOwned = true;
+        bo.manualBypass = true;
+        bo.data.enable = 0;
+        bo.data.status = 7;
+        bo.data.ua = 200000;
+        bo.step(500);
+        auto bd = bo.step(500);
+        assert(bd.safe && bd.wantBypass && bd.askHvKind == HvKind::None);
+    }
+
     // Intentional McaInput::reset() discards an in-flight review without flagging an interruption fault.
     Rig r;
     r.c.updated_ms = 100;

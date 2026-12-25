@@ -567,8 +567,9 @@ public:
         // 2. 12 V Fixed PD (0x21019, 1500 mA / 18 W Buck-only when pump is inactive)
         // 3. 9 V Fixed PD (0x21019, up to 1600 mA / 14.4 W)
         // 4. 9 V HVDCP / QC2 / QC3 / QC3+ (0x2011, 1200 mA QC2 / 1600 mA QC3/3+)
-        if (!hvOwned && ((expected == 500 && m.uv >= 4650000) ||
-                         (c.pd && !bypassOwned && expected >= 500 && expected <= 1500 && m.uv >= 4400000))) {
+        if (!hvOwned && !bypassOwned && !thermalHold &&
+            ((expected == 500 && m.uv >= 4650000) ||
+             (c.pd && expected >= 500 && expected <= 1500 && m.uv >= 4400000))) {
             if (c.pd && has5v && pps9Ma >= 1000 && !ppsFailed) {
                 unsigned reqMa = pps9Ma < 3000u ? pps9Ma : 3000u;
                 reqMa = (reqMa / 50u) * 50u;

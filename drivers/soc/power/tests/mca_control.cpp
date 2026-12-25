@@ -422,6 +422,41 @@ static void bypass() {
     hvd.wantBypass = true;
     hvd.bypassReason = "manual";
     assert(hvFirst.ctl.offer(hvd) && !strcmp(hvFirst.ctl.state(), "asking-pps"));
+    // PWR-1: under holdForPump, bypassHoldOverride only allows SetBypass (never AskHv/Raise/RaiseFcc).
+    {
+        Supply bo;
+        bo.follow(500);
+        McaDecision mixed = hvd;
+        mixed.next = 1000;
+        mixed.fcc = 2500;
+        const McaDecision scoped = scopeBypassOverrideOffer(mixed, true, true);
+        assert(scoped.askHvKind == HvKind::None && scoped.ppsWord == 0 && scoped.next == 0 && scoped.fcc == 0);
+        assert(scoped.wantBypass);
+        assert(bo.ctl.offer(scoped) && !strcmp(bo.ctl.state(), "entering-bypass"));
+    }
+    // PWR-2: sleep handover snapshots expire after 3000 ms (matching McaProtection::cool).
+    {
+        assert(sleepSnapshotFresh(true, 1000u, 4000u));
+        assert(!sleepSnapshotFresh(true, 1000u, 5000u));
+        assert(!sleepSnapshotFresh(false, 1000u, 1500u));
+        assert(!sleepSnapshotFresh(true, 5000u, 4000u));
+        Sm8750ChargeContract staleC{};
+        staleC.linked = staleC.connected = staleC.sink = 1;
+        staleC.pd = 1;
+        McaReadings staleM{};
+        staleM.tbat = 25;
+        McaProtection staleH{};
+        staleH.pumpOff = true;
+        staleH.alertsClear[0] = staleH.alertsClear[1] = true;
+        staleH.connectorCool[0] = staleH.connectorCool[1] = true;
+        for (auto &p : staleH.pack) { p.ok = true; p.tempDeciC = 250; p.voltageMv = 4000; }
+        const bool mFresh = sleepSnapshotFresh(true, 1000u, 5000u);
+        const bool hFresh = sleepSnapshotFresh(true, 1000u, 5000u);
+        const McaSleepTarget st = computeSleepHandover(
+            staleC, mFresh ? &staleM : nullptr, hFresh ? &staleH : nullptr,
+            3000u, true, false, false, false, false, false, false, false, false);
+        assert(!st.allowCharge && st.faultWithdraw);
+    }
     // At 1000 mA, PD PPS and Fixed PD HV asks are accepted (hub/cable sag recovery), while QC stays gated at 500 mA.
     Supply hv1000;
     hv1000.follow(1000);

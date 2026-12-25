@@ -270,8 +270,8 @@ static bool serviceControl(uint64_t now, bool ready) {
         auto raw = busInput.source.unmapped(session.contract, now, &sourceAt);
         const bool pStop = req.stopRequested();
         const bool bypass = req.manualBypass;
-        const bool healthFresh = hasLastHealth && now >= lastHealthAt && now - lastHealthAt <= 15000u;
-        const bool readingFresh = hasLastMcaReadings && now >= lastMcaReadingsAt && now - lastMcaReadingsAt <= 15000u;
+        const bool healthFresh = sleepSnapshotFresh(hasLastHealth, lastHealthAt, now);
+        const bool readingFresh = sleepSnapshotFresh(hasLastMcaReadings, lastMcaReadingsAt, now);
         const unsigned fixed5 = extractFixed5vMa(session.contract, raw);
         const McaSleepTarget target = computeSleepHandover(
             session.contract, readingFresh ? &lastMcaReadings : nullptr,
@@ -375,17 +375,20 @@ static bool serviceControl(uint64_t now, bool ready) {
         else {
             keepAwake(true);
             if (!awake) reportPolicy({"assertion"});
-            else if (control.offer(decision)) {
-                if (decision.askHvKind == HvKind::Qc && hasLastMcaReadings)
-                    control.rememberQc(offerStamp, session.pd, c.generation, lastMcaReadings.type);
-                decision.buckOffered = true;
-                if (!wantBypassToggle) {
-                    decision.next = 0;
-                    decision.askHvKind = HvKind::None;
-                    decision.ppsWord = 0;
-                    decision.fcc = 0;
+            else {
+                const McaDecision offerDecision = scopeBypassOverrideOffer(decision, holdForPump, bypassHoldOverride);
+                if (control.offer(offerDecision)) {
+                    if (offerDecision.askHvKind == HvKind::Qc && hasLastMcaReadings)
+                        control.rememberQc(offerStamp, session.pd, c.generation, lastMcaReadings.type);
+                    decision.buckOffered = true;
+                    if (!wantBypassToggle) {
+                        decision.next = 0;
+                        decision.askHvKind = HvKind::None;
+                        decision.ppsWord = 0;
+                        decision.fcc = 0;
+                    }
+                    controlChanged = true;
                 }
-                controlChanged = true;
             }
         }
     }

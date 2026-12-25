@@ -364,6 +364,22 @@ inline unsigned extractFixed5vMa(const Sm8750ChargeContract &c, const uint32_t (
     return 0;
 }
 
+// Sleep handover accepts only snapshots within McaProtection::cool's 3 s active protection window.
+inline constexpr uint64_t kSleepSnapshotFreshMs = 3000u;
+inline bool sleepSnapshotFresh(bool hasSample, uint64_t sampleAt, uint64_t now) {
+    return hasSample && sampleAt && now >= sampleAt && now - sampleAt <= kSleepSnapshotFreshMs;
+}
+// When holdForPump is active, bypassHoldOverride only permits the SetBypass toggle itself.
+inline McaDecision scopeBypassOverrideOffer(McaDecision d, bool holdForPump, bool bypassHoldOverride) {
+    if (holdForPump && bypassHoldOverride) {
+        d.askHvKind = HvKind::None;
+        d.ppsWord = 0;
+        d.next = 0;
+        d.fcc = 0;
+    }
+    return d;
+}
+
 inline McaSleepTarget computeSleepHandover(const Sm8750ChargeContract &c, const McaReadings *m,
                                            const McaProtection *h, unsigned fixed5Ma,
                                            bool healthy, bool hwFaultLatched, bool inhibited,
