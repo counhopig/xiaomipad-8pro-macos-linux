@@ -22,13 +22,25 @@ diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index fc3c1a8..f251ea2 100644
 --- a/osfmk/arm64/sm8750_pm.c
 +++ b/osfmk/arm64/sm8750_pm.c
-@@ -1846,6 +1846,40 @@ sm8750_sleep_hw_setup(void)
+@@ -1846,6 +1846,42 @@ sm8750_sleep_hw_setup(void)
  	    sm8750_pdc_hall_attached ? 1 : 0, sm8750_pdc_spmi_attached ? 1 : 0);
  }
  
 +static uint32_t sm8750_rtc_final_s;   /* the RTC second of sm8750-sleep-max's wake; 0: none */
 +#define SM8750_RTC_FEED_S 10u          /* the Gunyah watchdog's feed (bark 30 s, bite 32 s): as the loop's vtimer feed */
 +#define SM8750_RTC_FEED   (-1)         /* sm8750_handle_spmi_irq: a feed alarm, the suspend goes on */
++
++static int
++sm8750_rtc_alarm_read8(void *ctx __unused, uint8_t reg, uint8_t *val)
++{
++	return sm8750_spmi_read(sm8750_rtc_alarm_apid, reg, val, 1u);
++}
++
++static int
++sm8750_rtc_alarm_write(void *ctx __unused, uint8_t reg, const uint8_t *val, unsigned n)
++{
++	return sm8750_spmi_write(sm8750_rtc_alarm_chnl, reg, val, n);
++}
 +
 +/* Program the alarm for the next feed or the final wake, whichever is first; true when armed. */
 +static bool
@@ -38,22 +50,12 @@ index fc3c1a8..f251ea2 100644
 +	if (target_s == 0u) {
 +		return false;
 +	}
-+	const uint8_t target_le[4] = {
-+		(uint8_t)(target_s & 0xffu),
-+		(uint8_t)((target_s >> 8) & 0xffu),
-+		(uint8_t)((target_s >> 16) & 0xffu),
-+		(uint8_t)((target_s >> 24) & 0xffu),
++	const struct sm8750_rtc_alarm_ops ops = {
++		.read8 = sm8750_rtc_alarm_read8,
++		.write = sm8750_rtc_alarm_write,
++		.ctx = NULL,
 +	};
-+	uint8_t ctrl = 0u, ctrl2 = 0u;
-+	if (sm8750_spmi_read(sm8750_rtc_alarm_apid, SM8750_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0 ||
-+	    sm8750_spmi_read(sm8750_rtc_alarm_apid, SM8750_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u) != 0 ||
-+	    sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_RW_OFF, target_le, 4u) != 0) {
-+		return false;
-+	}
-+	ctrl2 &= (uint8_t)~SM8750_RTC_ALARM_CLR_BIT;
-+	ctrl |= SM8750_RTC_ALARM_EN_BIT;
-+	(void)sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_CTRL2_OFF, &ctrl2, 1u);
-+	if (sm8750_spmi_write(sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_CTRL_OFF, &ctrl, 1u) != 0) {
++	if (!sm8750_rtc_alarm_program(&ops, target_s)) {
 +		return false;
 +	}
 +	sm8750_qpnpint_unmask(sm8750_rtc_alarm_apid, sm8750_rtc_alarm_chnl, SM8750_RTC_ALARM_IRQ_BIT);
@@ -63,7 +65,7 @@ index fc3c1a8..f251ea2 100644
  static void
  sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
  {
-@@ -1876,31 +1910,20 @@ sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
+@@ -1876,31 +1912,20 @@ sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
  			sm8750_qpnpint_unmask(sm8750_pon_apid, sm8750_pon_chnl, SM8750_PON_PWRKEY_IRQ_BIT);
  			sm8750_pdc_pon_armed = true;
  		}
@@ -105,7 +107,7 @@ index fc3c1a8..f251ea2 100644
  			}
  		}
  		if (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed) {
-@@ -2323,9 +2346,12 @@ sm8750_handle_spmi_irq(void)
+@@ -2323,9 +2348,12 @@ sm8750_handle_spmi_irq(void)
  	if (rtc_hit) {
  		sm8750_pdc_rtc_irqs++;
  		sm8750_rtc_alarm_disarm();
@@ -119,7 +121,7 @@ index fc3c1a8..f251ea2 100644
  	}
  	if (pon_hit) {
  		sm8750_pdc_pon_irqs++;
-@@ -2436,6 +2462,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
+@@ -2436,6 +2464,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
  	uint32_t rpmh0[3] = { 0u, 0u, 0u };
  	sm8750_rpmh_read_counts(rpmh0);
  	uint64_t pinged = start;
@@ -127,7 +129,7 @@ index fc3c1a8..f251ea2 100644
  	int reason = 0;
  	sm8750_sleep_last_polls = sm8750_sleep_last_spurious = sm8750_sleep_last_ipis = sm8750_sleep_last_ipcc = 0;
  	sm8750_sdam2_write_forensics(0u, 0u, 0u, 0, sm8750_sdam2_collapse_flags(rpmh0, false));
-@@ -2454,7 +2481,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
+@@ -2454,7 +2483,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
  			sm8750_wdt_ping();
  			pinged = now;
  			sm8750_sdam2_write_forensics((uint32_t)((now - start) / frq), (uint32_t)sm8750_sleep_last_polls,
@@ -136,7 +138,7 @@ index fc3c1a8..f251ea2 100644
  		}
  		/* PDC-armed wakeups idle until the 10 s Gunyah WDT feed instead of polling every 100 ms. */
  		uint64_t step_ticks = need_fast_poll ? poll : wdt_ticks - (now - pinged);
-@@ -2469,6 +2496,12 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
+@@ -2469,6 +2498,12 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
  		uint64_t abs = mach_absolute_time();
  		int l = sm8750_idle_pick(pc, cdp->cpu_number, level, abs, abs + step_abs, &param);
  		(void)sm8750_idle_do(cdp, pc, l, param, sm8750_counter(), false);
@@ -149,7 +151,7 @@ index fc3c1a8..f251ea2 100644
  		uint32_t id = sm8750_take_pending(ipi);
  		if (id == SM8750_INTID_VTIMER) {
  			sm8750_sleep_last_polls++;
-@@ -2484,6 +2517,15 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
+@@ -2484,6 +2519,15 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
  			}
  		} else if (id == SM8750_PDC_SPMI_INTID && (sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed)) {
  			int wr = sm8750_handle_spmi_irq();
@@ -165,7 +167,7 @@ index fc3c1a8..f251ea2 100644
  			if (wr == SM8750_WAKE_IRQ) {
  				sm8750_sleep_last_irq = id;
  			}
-@@ -2499,7 +2541,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
+@@ -2499,7 +2543,7 @@ sm8750_s2idle_loop(struct sm8750_pm_wake *b, cpu_data_t *cdp, struct sm8750_idle_cp
  	}
  	const uint32_t exit_irq = (reason == SM8750_WAKE_IRQ) ? sm8750_sleep_last_irq : 0u;
  	sm8750_sdam2_write_forensics((uint32_t)((sm8750_counter() - start) / frq), (uint32_t)sm8750_sleep_last_polls,

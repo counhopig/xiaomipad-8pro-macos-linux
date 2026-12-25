@@ -418,6 +418,47 @@ test_amc_timeout_marks_stuck_and_preserves_inflight_state(void)
 	assert(diag.tcs == 1u && diag.waited_us == 10u);
 }
 
+static uint32_t
+reject_write_rd32(void *ctx, uint32_t off)
+{
+	struct fake_rsc *r = (struct fake_rsc *)ctx;
+	if (off == sm8750_rpmh_tcs_off(0u, SM8750_RSC_TCS_CMD_ENABLE)) {
+		return 0u; /* refuse readback match on CMD_ENABLE */
+	}
+	return fake_rsc_rd32(r, off);
+}
+
+static void
+reject_write_wr32(void *ctx, uint32_t off, uint32_t val)
+{
+	struct fake_rsc *r = (struct fake_rsc *)ctx;
+	if (off == sm8750_rpmh_tcs_off(0u, SM8750_RSC_TCS_CMD_ENABLE)) {
+		return; /* drop write */
+	}
+	fake_rsc_wr32(r, off, val);
+}
+
+static void
+test_amc_wr32_sync_timeout(void)
+{
+	struct fake_rsc rsc;
+	fake_rsc_init(&rsc);
+	const struct sm8750_rpmh_io io = {
+		.rd32 = reject_write_rd32,
+		.wr32 = reject_write_wr32,
+		.delay_us = fake_rsc_delay_us,
+		.ctx = &rsc,
+	};
+	bool stuck[SM8750_RPMH_ACTIVE_TCS_CNT] = { false, false, false };
+	const struct sm8750_rpmh_cmd cmd = { 0x300B0u, 7u, 1u };
+	struct sm8750_rpmh_tx_diag diag = { 0 };
+	assert(sm8750_rpmh_amc_send_chunk(&io, stuck, &cmd, 1u, &diag) == KERN_OPERATION_TIMED_OUT);
+	assert(stuck[0]);
+	/* AMC trigger must never fire if CMD_ENABLE sync timed out. */
+	assert((rsc.tcs[0].control & SM8750_RSC_TCS_AMC_TRIGGER) == 0u);
+	assert(rsc.irq_enable == 0u);
+}
+
 static void
 test_non_keepalive_bcm_sleep_and_tcs_decode(void)
 {
@@ -1202,6 +1243,7 @@ main(int argc, char **argv)
 	test_amc_ignores_stale_cmd_status_and_orders_cleanup();
 	test_amc_skips_pending_irq_and_preserves_other_irq_bits();
 	test_amc_timeout_marks_stuck_and_preserves_inflight_state();
+	test_amc_wr32_sync_timeout();
 	test_non_keepalive_bcm_sleep_and_tcs_decode();
 	test_boot_bus_votes_taken_into_sleep_set();
 	test_soccp_path_vote_and_gate();

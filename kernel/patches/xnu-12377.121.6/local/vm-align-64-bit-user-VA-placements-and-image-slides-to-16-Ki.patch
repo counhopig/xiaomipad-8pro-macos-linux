@@ -38,7 +38,7 @@ diff --git a/bsd/kern/mach_loader.c b/bsd/kern/mach_loader.c
 index 18cc33d..243a3c8 100644
 --- a/bsd/kern/mach_loader.c
 +++ b/bsd/kern/mach_loader.c
-@@ -845,17 +845,26 @@ load_machfile(
+@@ -845,17 +845,34 @@ load_machfile(
  	 * Compute a random offset for ASLR, and an independent random offset for dyld.
  	 */
  	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
@@ -58,19 +58,27 @@ index 18cc33d..243a3c8 100644
  		aslr_page_offset = random();
 -		aslr_page_offset = (aslr_page_offset % (vm_map_get_max_aslr_slide_pages(map) - 1)) + 1;
 -		aslr_page_offset <<= vm_map_page_shift(map);
-+		aslr_page_offset = (aslr_page_offset % (max_aslr_slots - 1)) + 1;
-+		aslr_page_offset <<= aslr_shift;
++		if (max_aslr_slots > 1) {
++			aslr_page_offset = (aslr_page_offset % (max_aslr_slots - 1)) + 1;
++			aslr_page_offset <<= aslr_shift;
++		} else {
++			aslr_page_offset = 0;
++		}
  
  		dyld_aslr_page_offset = random();
 -		dyld_aslr_page_offset = (dyld_aslr_page_offset %
 -		    (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
 -		dyld_aslr_page_offset <<= vm_map_page_shift(map);
-+		dyld_aslr_page_offset = (dyld_aslr_page_offset % (max_dyld_slots - 1)) + 1;
-+		dyld_aslr_page_offset <<= aslr_shift;
++		if (max_dyld_slots > 1) {
++			dyld_aslr_page_offset = (dyld_aslr_page_offset % (max_dyld_slots - 1)) + 1;
++			dyld_aslr_page_offset <<= aslr_shift;
++		} else {
++			dyld_aslr_page_offset = 0;
++		}
  
  		aslr_page_offset += aslr_section_offset;
  	}
-@@ -1484,7 +1493,13 @@ parse_machfile(
+@@ -1484,7 +1501,13 @@ parse_machfile(
  				 * directly to the given slide.
  				 */
  				mach_vm_address_t max_vm_addr = binresult->max_vm_addr;
@@ -85,7 +93,7 @@ index 18cc33d..243a3c8 100644
  			}
  		}
  
-@@ -3654,9 +3669,18 @@ load_rosetta(
+@@ -3654,9 +3677,22 @@ load_rosetta(
  	}
  
  	if (!(imgp->ip_flags & IMGPF_DISABLE_ASLR)) {
@@ -101,17 +109,23 @@ index 18cc33d..243a3c8 100644
  		slide = random();
 -		slide = (slide % (vm_map_get_max_loader_aslr_slide_pages(map) - 1)) + 1;
 -		slide <<= vm_map_page_shift(map);
-+		slide = (slide % (max_loader_slots - 1)) + 1;
-+		slide <<= aslr_shift;
++		if (max_loader_slots > 1) {
++			slide = (slide % (max_loader_slots - 1)) + 1;
++			slide <<= aslr_shift;
++		} else {
++			slide = 0;
++		}
  	}
  
  	if (imgp->ip_origcputype == CPU_TYPE_X86_64) {
-@@ -3664,6 +3688,9 @@ load_rosetta(
+@@ -3664,6 +3700,11 @@ load_rosetta(
  	}
  
  	rosetta_size = round_page(myresult->max_vm_addr - myresult->min_vm_addr);
 +#if defined(__arm64__) && !__ARM_16K_PG__
-+	rosetta_size = vm_map_round_page(rosetta_size, SIXTEENK_PAGE_MASK);
++	if (myresult->is_64bit_addr) {
++		rosetta_size = vm_map_round_page(rosetta_size, SIXTEENK_PAGE_MASK);
++	}
 +#endif
  	rosetta_load_addr = shared_cache_base - rosetta_size - slide;
  

@@ -241,7 +241,7 @@ index 7a3e388..2c5c30a 100644
  #ifdef KERNEL
  extern uint32_t sm8750_rpmh_drv2_owner;
  kern_return_t sm8750_rpmh_write(uint32_t state, uint32_t addr, uint32_t data);
-@@ -637,4 +653,143 @@ sm8750_rpmh_plan_flush(const struct sm8750_rpmh_cache *c, uint32_t ncpt, struct pi
+@@ -637,4 +653,172 @@ sm8750_rpmh_plan_flush(const struct sm8750_rpmh_cache *c, uint32_t ncpt, struct pi
  	return KERN_SUCCESS;
  }
  
@@ -257,17 +257,18 @@ index 7a3e388..2c5c30a 100644
 +	return sm8750_rpmh_tcs_off(tcs_id, reg) + SM8750_RSC_CMD_STRIDE * cmd_id;
 +}
 +
-+static inline void
++static inline bool
 +sm8750_rpmh_tcs_wr32_sync(const struct sm8750_rpmh_io *io, uint32_t off, uint32_t val)
 +{
 +	io->wr32(io->ctx, off, val);
 +	for (uint32_t i = 0u; i < 1000u; i++) {
 +		if (io->rd32(io->ctx, off) == val) {
-+			return;
++			return true;
 +		}
 +		/* Linux drivers/soc/qcom/rpmh-rsc.c write_tcs_reg_sync */
 +		io->delay_us(io->ctx, 1u);
 +	}
++	return false;
 +}
 +
 +/*
@@ -304,11 +305,16 @@ index 7a3e388..2c5c30a 100644
 +			continue;
 +		}
 +		saved_irq_en = io->rd32(io->ctx, irq_en_off);
-+		sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, saved_irq_en | bit);
++		if (!sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, saved_irq_en | bit)) {
++			stuck[t] = true;
++			return KERN_OPERATION_TIMED_OUT;
++		}
 +		if ((io->rd32(io->ctx, irq_st_off) & bit) != 0u) {
 +			uint32_t cur_en = io->rd32(io->ctx, irq_en_off);
 +			if ((cur_en & bit) != (saved_irq_en & bit)) {
-+				sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit));
++				if (!sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit))) {
++					stuck[t] = true;
++				}
 +			}
 +			continue;
 +		}
@@ -330,14 +336,33 @@ index 7a3e388..2c5c30a 100644
 +		io->wr32(io->ctx, sm8750_rpmh_tcs_cmd_off(tcs, c, SM8750_RSC_TCS_CMD_ADDR), cmds[c].addr);
 +		io->wr32(io->ctx, sm8750_rpmh_tcs_cmd_off(tcs, c, SM8750_RSC_TCS_CMD_DATA), cmds[c].data);
 +	}
-+	sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CMD_ENABLE), mask);
++	if (!sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CMD_ENABLE), mask)) {
++		stuck[tcs] = true;
++		uint32_t cur_en = io->rd32(io->ctx, irq_en_off);
++		if ((cur_en & bit) != (saved_irq_en & bit)) {
++			(void)sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit));
++		}
++		return KERN_OPERATION_TIMED_OUT;
++	}
 +
 +	uint32_t ctrl = io->rd32(io->ctx, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL));
 +	ctrl &= ~SM8750_RSC_TCS_AMC_TRIGGER;
-+	sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), ctrl);
-+	ctrl &= ~SM8750_RSC_TCS_AMC_ENABLE;
-+	sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), ctrl);
-+	sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), SM8750_RSC_TCS_AMC_ENABLE);
++	bool sync_ok = sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), ctrl);
++	if (sync_ok) {
++		ctrl &= ~SM8750_RSC_TCS_AMC_ENABLE;
++		sync_ok = sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), ctrl);
++	}
++	if (sync_ok) {
++		sync_ok = sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), SM8750_RSC_TCS_AMC_ENABLE);
++	}
++	if (!sync_ok) {
++		stuck[tcs] = true;
++		uint32_t cur_en = io->rd32(io->ctx, irq_en_off);
++		if ((cur_en & bit) != (saved_irq_en & bit)) {
++			(void)sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit));
++		}
++		return KERN_OPERATION_TIMED_OUT;
++	}
 +	io->wr32(io->ctx, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL),
 +	    SM8750_RSC_TCS_AMC_ENABLE | SM8750_RSC_TCS_AMC_TRIGGER);
 +
@@ -369,17 +394,21 @@ index 7a3e388..2c5c30a 100644
 +	if (done) {
 +		uint32_t cval = io->rd32(io->ctx, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL)) &
 +		    ~SM8750_RSC_TCS_AMC_TRIGGER;
-+		sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), cval);
-+		cval &= ~SM8750_RSC_TCS_AMC_ENABLE;
-+		sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), cval);
-+		sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CMD_ENABLE), 0u);
-+		io->wr32(io->ctx, irq_clr_off, bit);
++		if (!sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), cval) ||
++		    !sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CONTROL), cval & ~SM8750_RSC_TCS_AMC_ENABLE) ||
++		    !sm8750_rpmh_tcs_wr32_sync(io, sm8750_rpmh_tcs_off(tcs, SM8750_RSC_TCS_CMD_ENABLE), 0u)) {
++			stuck[tcs] = true;
++		} else {
++			io->wr32(io->ctx, irq_clr_off, bit);
++		}
 +	} else {
 +		stuck[tcs] = true;
 +	}
 +	uint32_t cur_en = io->rd32(io->ctx, irq_en_off);
 +	if ((cur_en & bit) != (saved_irq_en & bit)) {
-+		sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit));
++		if (!sm8750_rpmh_tcs_wr32_sync(io, irq_en_off, (cur_en & ~bit) | (saved_irq_en & bit))) {
++			stuck[tcs] = true;
++		}
 +	}
 +	return done ? KERN_SUCCESS : KERN_OPERATION_TIMED_OUT;
 +}

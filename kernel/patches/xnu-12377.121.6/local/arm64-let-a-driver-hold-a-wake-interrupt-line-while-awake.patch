@@ -23,29 +23,36 @@ index 8e9d4be..8a9b514 100644
  #include <arm64/sm8750_ipcc.h>
  #include <arm64/piano_reset_cause.h>   /* the wake-reason byte's high half */
  
-@@ -1680,6 +1681,21 @@ sm8750_typec_find(void)
+@@ -1680,6 +1681,28 @@ sm8750_typec_find(void)
  	return sm8750_spmi_apid((7u << 8) | (typec >> 8));
  }
  
++static bool sm8750_pdc_hall_shared, sm8750_pdc_spmi_shared, sm8750_pdc_spmi_foreign_disabled;
++
 +/*
 + * A driver's handler may have the line while the system is awake (PianoButtons: the PMIC arbiter's). A suspend enables the line
-+ * itself and takes its interrupts by hand, whoever attached it; the driver sets it up again at its wake.
++ * itself and takes its interrupts by hand, whoever attached it. Only disable immediately when we newly own the line; for a
++ * shared line, track ownership so disarm restores it unless a foreign level IRQ forced it off.
 + */
 +static bool
-+sm8750_pdc_line_take(uint32_t intid, bool edge)
++sm8750_pdc_line_take(uint32_t intid, bool edge, bool *shared_out)
 +{
 +	const kern_return_t kr = armcpu_spi_attach(intid, edge, sm8750_pdc_spi_handler, NULL, NULL, NULL);
 +	if (kr != KERN_SUCCESS && kr != kIOReturnExclusiveAccess) {
++		*shared_out = false;
 +		return false;
 +	}
-+	(void)armcpu_spi_set_enabled(intid, false);
++	*shared_out = (kr == kIOReturnExclusiveAccess);
++	if (kr == KERN_SUCCESS) {
++		(void)armcpu_spi_set_enabled(intid, false);
++	}
 +	return true;
 +}
 +
  static void
  sm8750_sleep_hw_setup(void)
  {
-@@ -1720,16 +1736,10 @@ sm8750_sleep_hw_setup(void)
+@@ -1720,16 +1743,10 @@ sm8750_sleep_hw_setup(void)
  	if (sm8750_pdc_ok) {
  		uint32_t hall_pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall);
  		if (hall_pin != 0u && sm8750_pdc_pin_to_intid(hall_pin) == SM8750_PDC_HALL_INTID && piano_hall != NULL) {
@@ -53,14 +60,56 @@ index 8e9d4be..8a9b514 100644
 -				(void)armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, false);
 -				sm8750_pdc_hall_attached = true;
 -			}
-+			sm8750_pdc_hall_attached = sm8750_pdc_line_take(SM8750_PDC_HALL_INTID, true);
++			sm8750_pdc_hall_attached = sm8750_pdc_line_take(SM8750_PDC_HALL_INTID, true, &sm8750_pdc_hall_shared);
  		}
  		if (sm8750_spmi_intr != NULL && sm8750_pdc_pin_to_intid(SM8750_PDC_SPMI_PIN) == SM8750_PDC_SPMI_INTID) {
 -			if (armcpu_spi_attach(SM8750_PDC_SPMI_INTID, false, sm8750_pdc_spi_handler, NULL, NULL, NULL) == KERN_SUCCESS) {
 -				(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, false);
 -				sm8750_pdc_spmi_attached = true;
 -			}
-+			sm8750_pdc_spmi_attached = sm8750_pdc_line_take(SM8750_PDC_SPMI_INTID, false);
++			sm8750_pdc_spmi_attached = sm8750_pdc_line_take(SM8750_PDC_SPMI_INTID, false, &sm8750_pdc_spmi_shared);
  		}
  	}
  	/* Pre-map SPMI SDAM2 channel while VM/MMU allocation is still legal (before s2idle masks IRQs). */
+@@ -1881,6 +1898,7 @@ sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
+ 	sm8750_pdc_hall_armed = false;
+ 	sm8750_pdc_pon_armed = false;
+ 	sm8750_pdc_rtc_armed = false;
++	sm8750_pdc_spmi_foreign_disabled = false;
+ 	if (!sm8750_pdc_ok) {
+ 		return;
+ 	}
+@@ -1970,7 +1988,11 @@ static void
+ sm8750_pdc_disarm_s2idle(void)
+ {
+ 	if (sm8750_pdc_hall_attached) {
+-		(void)armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, false);
++		if (sm8750_pdc_shared_should_restore(sm8750_pdc_hall_shared, sm8750_pdc_hall_armed, false)) {
++			(void)armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, true);
++		} else if (!sm8750_pdc_hall_shared) {
++			(void)armcpu_spi_set_enabled(SM8750_PDC_HALL_INTID, false);
++		}
+ 		uint32_t pin = sm8750_tlmm_gpio_to_pdc_pin(sm8750_gpio_hall);
+ 		if (sm8750_pdc_ok && pin != 0u) {
+ 			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * pin);
+@@ -1984,7 +2006,12 @@ sm8750_pdc_disarm_s2idle(void)
+ 		}
+ 	}
+ 	if (sm8750_pdc_spmi_attached) {
+-		(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, false);
++		const bool spmi_armed = sm8750_pdc_pon_armed || sm8750_pdc_rtc_armed;
++		if (sm8750_pdc_shared_should_restore(sm8750_pdc_spmi_shared, spmi_armed, sm8750_pdc_spmi_foreign_disabled)) {
++			(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, true);
++		} else if (!sm8750_pdc_spmi_shared || sm8750_pdc_spmi_foreign_disabled) {
++			(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, false);
++		}
+ 		if (sm8750_pdc_ok) {
+ 			uint32_t pcfg = sm8750_pdc_rd32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN);
+ 			sm8750_pdc_wr32(SM8750_PDC_IRQ_CFG_BASE + 4u * SM8750_PDC_SPMI_PIN,
+@@ -2110,5 +2137,6 @@ sm8750_handle_spmi_irq(void)
+ 	/* Foreign SPMI APID: never clear or misattribute; disable our line before EOI to prevent a level storm. */
+ 	sm8750_pdc_foreign_spmi++;
++	sm8750_pdc_spmi_foreign_disabled = true;
+ 	(void)armcpu_spi_set_enabled(SM8750_PDC_SPMI_INTID, false);
+ 	__builtin_arm_wsr64(ICC_EOIR1_EL1, SM8750_PDC_SPMI_INTID);
+ 	__builtin_arm_isb(ISB_SY);

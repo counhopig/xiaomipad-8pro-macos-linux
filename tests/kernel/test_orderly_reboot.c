@@ -50,6 +50,19 @@ test_claim_and_release(void)
 	sm8750_restart_guard_leave(&word);
 	assert(sm8750_orderly_claim(&word));
 	sm8750_orderly_release(&word);
+
+	/* Failed SPMI write must release WRITING without setting STARTED. */
+	word = 0;
+	assert(sm8750_orderly_claim(&word));
+	assert(!sm8750_orderly_finish(&word, -1));
+	assert((word & SM8750_RESTART_WRITING) == 0);
+	assert(!sm8750_restart_is_started(&word));
+
+	/* Successful retry marks STARTED and clears WRITING. */
+	assert(sm8750_orderly_claim(&word));
+	assert(sm8750_orderly_finish(&word, 0));
+	assert((word & SM8750_RESTART_WRITING) == 0);
+	assert(sm8750_restart_is_started(&word));
 }
 
 int

@@ -77,7 +77,7 @@ index 5609773..3f17969 100644
  		delay(200000);
  		sm8750_psci_reset();
  		return;   /* still here: the watchdog (no more pets) takes the tablet down within 32 s */
-@@ -1246,6 +1248,164 @@ sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
+@@ -1246,6 +1248,169 @@ sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val)
  	return rb == val ? 0 : -7;
  }
  
@@ -124,9 +124,11 @@ index 5609773..3f17969 100644
 +	if (err != 0) {
 +		return err;
 +	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
 +	err = sm8750_sdam_update_locked(obsv, chnl, reg, mask, val);
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
 +	return err;
 +}
 +
@@ -157,15 +159,18 @@ index 5609773..3f17969 100644
 +	uint64_t end;
 +	nanoseconds_to_absolutetime((uint64_t)SM8750_SPMI_TRY_US * NSEC_PER_USEC, &end);
 +	end += mach_absolute_time();
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	while (!simple_lock_try(&sm8750_spmi_lock, LCK_GRP_NULL)) {
 +		if (mach_absolute_time() >= end) {
++			ml_set_interrupts_enabled(istate);
 +			return -8;
 +		}
 +	}
-+	volatile uint32_t *obsv = sm8750_sdam_cached_obsv, *chnl = sm8750_sdam_cached_chnl;
-+	int err = sm8750_sdam_cached_ppid != ppid || obsv == NULL || chnl == NULL ? -3 :
-+	    sm8750_sdam_update_locked(obsv, chnl, reg, mask, val);
++	struct sm8750_sdam_cache_entry *entry = sm8750_sdam_cache_find_locked(ppid);
++	int err = entry == NULL ? -3 :
++	    sm8750_sdam_update_locked(entry->obsv, entry->chnl, reg, mask, val);
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
 +	return err;
 +}
 +
@@ -242,7 +247,7 @@ index 5609773..3f17969 100644
  static int
  sm8750_set_restart_reason(uint8_t reason, const char *who)
  {
-@@ -1419,6 +1579,8 @@ sm8750_pe_halt_restart(unsigned int type)
+@@ -1419,6 +1584,8 @@ sm8750_pe_halt_restart(unsigned int type)
  		return -1;
  	}
  	const char *name = fn == SM8750_PSCI_SYSTEM_RESET ? "SYSTEM_RESET" : "SYSTEM_OFF";
@@ -251,7 +256,7 @@ index 5609773..3f17969 100644
  	sm8750_restart_begin("PE_halt_restart", 0);
  	printf("piano-psci-halt: PE_halt_restart(%u) at %llu ms: PSCI %s (0x%x) through %s, the restart reason as it is\n", type,
  	    sm8750_guard_uptime_ns() / NSEC_PER_MSEC, name, fn, ml_psci_conduit == ML_PSCI_CONDUIT_SMC ? "smc" : "hvc");
-@@ -1573,6 +1735,7 @@ sm8750_guard_healthy(uint64_t now)
+@@ -1573,6 +1740,7 @@ sm8750_guard_healthy(uint64_t now)
  void
  sm8750_reboot_begin(int halt, int panic)
  {
@@ -259,15 +264,16 @@ index 5609773..3f17969 100644
  	const uint64_t now = sm8750_guard_uptime_ns();
  	const uint64_t milestone = os_atomic_load(&sm8750_guard_milestone_ns, relaxed);
  	const char *why = NULL;
-@@ -1648,6 +1811,7 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1648,7 +1816,8 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+ 		const bool reboot_halt = os_atomic_load(&sm8750_reboot_halt, relaxed);
  		sm8750_guard_silent = true;
  		printf("piano-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
- 		    (now - sm8750_reboot_ns) / NSEC_PER_SEC, sm8750_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
+ 		    (now - reboot_ns) / NSEC_PER_SEC, reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
 +		piano_reset_cause_set(PIANO_RESET_GUARD_HALT);
  		delay(200000);
- 		(void)sm8750_psci_call(sm8750_reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
+ 		(void)sm8750_psci_call(reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
  		return;   /* still here: the watchdog bites within 32 s */
-@@ -1659,6 +1823,7 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1659,6 +1828,7 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  			sm8750_guard_silent = true;
  			printf("piano-boot-guard: CPU %d took no interrupt across %u ticks (a nop IPI each): hung; no more pings, PSCI reset "
  			    "into %s\n", stuck, SM8750_GUARD_QUIET_TICKS, into);
@@ -275,7 +281,7 @@ index 5609773..3f17969 100644
  			delay(200000);
  			sm8750_psci_reset();
  			return;   /* still here: no more pings, the watchdog bites within 32 s */
-@@ -1676,6 +1841,7 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1676,6 +1846,7 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  		printf("piano-boot-guard: not healthy after %u s (no exec of %s yet): PSCI reset into %s\n", sm8750_guard_secs,
  		    sm8750_guard_exec_name, into);
  		sm8750_guard_log();

@@ -18,7 +18,7 @@ index 791c41c..d39ec80 100644
  
  #if defined(XNU_VM_GUEST)
  
-@@ -179,6 +180,380 @@ static int64_t sm8750_psci_version = -1, sm8750_psci_suspend_features = -1, piano_
+@@ -179,6 +180,386 @@ static int64_t sm8750_psci_version = -1, sm8750_psci_suspend_features = -1, piano_
  static volatile uint32_t *sm8750_rpmh_stats;
  static const volatile uint32_t *sm8750_smem;
  
@@ -141,19 +141,25 @@ index 791c41c..d39ec80 100644
 +sm8750_rpmh_lock_acquire(boolean_t *istate_out)
 +{
 +	boolean_t istate = ml_set_interrupts_enabled(FALSE);
-+	/* Linux drivers/soc/qcom/rpmh.c / Sm8750Dwc3.cpp 2s DRV-2 busy wait under interrupt lock. */
-+	for (uint32_t n = 0; n <= 200000u; n++) {
++	/* Bound IRQ-off contention below watchdog thresholds; restore caller IRQs across backoff when enabled. */
++	const uint32_t max_tries = istate ? 50000u : 20000u;
++	for (uint32_t n = 0; n <= max_tries; n++) {
 +		uint32_t expected = 0u;
 +		if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, SM8750_RPMH_LOCK_TAG,
 +		    false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
 +			*istate_out = istate;
 +			return true;
 +		}
-+		if (n == 200000u) {
++		if (n == max_tries) {
 +			break;
 +		}
-+		/* Linux drivers/soc/qcom/rpmh.c 2s DRV-2 lock busy wait under interrupt lock */
++		if (istate) {
++			ml_set_interrupts_enabled(TRUE);
++		}
 +		delay(10);
++		if (istate) {
++			(void)ml_set_interrupts_enabled(FALSE);
++		}
 +	}
 +	ml_set_interrupts_enabled(istate);
 +	return false;
@@ -399,7 +405,7 @@ index 791c41c..d39ec80 100644
  static inline void
  sm8750_append_fmt(size_t *pos, size_t len, int rc)
  {
-@@ -520,7 +895,8 @@ sm8750_pm_probe(void)
+@@ -520,7 +901,8 @@ sm8750_pm_probe(void)
  	    sm8750_psci_suspend_features >= 0 && (sm8750_psci_suspend_features & 2) ? "extended" : "original",
  	    sm8750_psci_suspend_features >= 0 && (sm8750_psci_suspend_features & 1) ? ", OS-initiated mode supported" : "",
  	    sm8750_psci_system_suspend, sm8750_psci_set_mode, sm8750_psci_cpu_off, sm8750_psci_stat);
@@ -409,7 +415,7 @@ index 791c41c..d39ec80 100644
  	sm8750_rpmh_stats = (volatile uint32_t *)ml_io_map(SM8750_RPMH_STATS, 0x1000);
  	sm8750_smem = (const volatile uint32_t *)ml_io_map_with_prot(SM8750_SMEM_PA, SM8750_SMEM_SIZE, VM_PROT_READ);
  	char line[160], smem_line[384];
-@@ -1758,6 +2134,7 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
+@@ -1758,6 +2140,7 @@ sm8750_s2idle_enter(void (*quiesce)(void), void (*active)(void))
  	if (quiesce != NULL) {
  		quiesce();
  	}
@@ -417,7 +423,7 @@ index 791c41c..d39ec80 100644
  	cpu_data_t *cdp = getCpuDatap();
  	struct sm8750_idle_cpu *pc = &sm8750_idle[boot];
  	if (!pc->ready) {
-@@ -1934,6 +2311,15 @@ sm8750_sleep_format(char *buf, size_t len)
+@@ -1934,6 +2317,15 @@ sm8750_sleep_format(char *buf, size_t len)
  			n = len - 1;
  		}
  	}
@@ -433,7 +439,7 @@ index 791c41c..d39ec80 100644
  	if (n < len) {
  		sm8750_append_fmt(&n, len, snprintf(buf + n, len - n, "\n"));
  	}
-@@ -1943,6 +2329,7 @@ sm8750_sleep_format(char *buf, size_t len)
+@@ -1943,6 +2335,7 @@ sm8750_sleep_format(char *buf, size_t len)
  static void
  sm8750_sleep_init(void)
  {
@@ -441,7 +447,7 @@ index 791c41c..d39ec80 100644
  	uint32_t on = 0;
  	if (!PE_parse_boot_argn("sm8750-sleep", &on, sizeof(on)) || on != 1) {
  		return;
-@@ -2094,4 +2481,24 @@ sm8750_s2idle_cancel_test_due(void)
+@@ -2094,4 +2487,24 @@ sm8750_s2idle_cancel_test_due(void)
  	return false;
  }
  

@@ -78,12 +78,106 @@ test_rtc_wraparound_and_spmi_dispatch(void)
 	assert(!rtc_hit && pon_hit && !foreign);
 }
 
+static void
+test_tlmm_clear_polarity_and_shared_restore(void)
+{
+	/* SM8750 TLMM INTR_STATUS (+0x0c) clears on writing 0 (pinctrl-msm.c intr_ack_high=0). */
+	uint32_t sts = 1u;
+	sts = sm8750_tlmm_intr_status_clear_val();
+	assert(sts == 0u);
+
+	/* Shared line restore policy: restore only when shared, armed, and not disabled for a foreign level IRQ. */
+	assert(sm8750_pdc_shared_should_restore(true, true, false));
+	assert(!sm8750_pdc_shared_should_restore(true, true, true));
+	assert(!sm8750_pdc_shared_should_restore(true, false, false));
+	assert(!sm8750_pdc_shared_should_restore(false, true, false));
+}
+
+struct mock_rtc_state {
+	uint8_t ctrl;
+	uint8_t ctrl2;
+	uint32_t rw;
+	uint8_t fail_reg;
+	unsigned writes;
+	uint8_t reg_log[8];
+	uint8_t val_log[8];
+};
+
+static int
+mock_rtc_read8(void *ctx, uint8_t reg, uint8_t *val)
+{
+	struct mock_rtc_state *s = (struct mock_rtc_state *)ctx;
+	if (reg == SM8750_RTC_ALARM_CTRL_OFF) {
+		*val = s->ctrl;
+		return 0;
+	}
+	if (reg == SM8750_RTC_ALARM_CTRL2_OFF) {
+		*val = s->ctrl2;
+		return 0;
+	}
+	return -1;
+}
+
+static int
+mock_rtc_write(void *ctx, uint8_t reg, const uint8_t *val, unsigned n)
+{
+	struct mock_rtc_state *s = (struct mock_rtc_state *)ctx;
+	if (s->writes < 8u) {
+		s->reg_log[s->writes] = reg;
+		s->val_log[s->writes] = val[0];
+	}
+	s->writes++;
+	if (reg == s->fail_reg) {
+		return -1;
+	}
+	if (reg == SM8750_RTC_ALARM_CTRL_OFF && n == 1u) {
+		s->ctrl = val[0];
+		return 0;
+	}
+	if (reg == SM8750_RTC_ALARM_CTRL2_OFF && n == 1u) {
+		s->ctrl2 = val[0];
+		return 0;
+	}
+	if (reg == SM8750_RTC_ALARM_RW_OFF && n == 4u) {
+		s->rw = sm8750_rtc_le32(val);
+		return 0;
+	}
+	return -1;
+}
+
+static void
+test_rtc_alarm_program(void)
+{
+	struct mock_rtc_state s = { .ctrl = SM8750_RTC_ALARM_EN_BIT, .ctrl2 = SM8750_RTC_ALARM_CLR_BIT };
+	const struct sm8750_rtc_alarm_ops ops = { .read8 = mock_rtc_read8, .write = mock_rtc_write, .ctx = &s };
+
+	assert(sm8750_rtc_alarm_program(&ops, 0x12345678u));
+	assert(s.writes == 4u);
+	assert(s.reg_log[0] == SM8750_RTC_ALARM_CTRL_OFF && (s.val_log[0] & SM8750_RTC_ALARM_EN_BIT) == 0u);
+	assert(s.reg_log[1] == SM8750_RTC_ALARM_RW_OFF && s.rw == 0x12345678u);
+	assert(s.reg_log[2] == SM8750_RTC_ALARM_CTRL2_OFF && (s.ctrl2 & SM8750_RTC_ALARM_CLR_BIT) == 0u);
+	assert(s.reg_log[3] == SM8750_RTC_ALARM_CTRL_OFF && (s.ctrl & SM8750_RTC_ALARM_EN_BIT) != 0u);
+
+	/* CTRL2 write failure must abort and leave ALARM_EN cleared. */
+	struct mock_rtc_state bad = {
+		.ctrl = SM8750_RTC_ALARM_EN_BIT,
+		.ctrl2 = SM8750_RTC_ALARM_CLR_BIT,
+		.fail_reg = SM8750_RTC_ALARM_CTRL2_OFF,
+	};
+	const struct sm8750_rtc_alarm_ops bad_ops = { .read8 = mock_rtc_read8, .write = mock_rtc_write, .ctx = &bad };
+	assert(!sm8750_rtc_alarm_program(&bad_ops, 0x99u));
+	assert((bad.ctrl & SM8750_RTC_ALARM_EN_BIT) == 0u);
+	assert(bad.writes == 3u);
+}
+
 int
 main(void)
 {
 	test_pdc_ranges_and_spicfg();
 	test_tlmm_wakeup_present_gating();
 	test_rtc_wraparound_and_spmi_dispatch();
+	test_tlmm_clear_polarity_and_shared_restore();
+	test_rtc_alarm_program();
 	puts("test_pdc_wake: OK");
 	return 0;
 }

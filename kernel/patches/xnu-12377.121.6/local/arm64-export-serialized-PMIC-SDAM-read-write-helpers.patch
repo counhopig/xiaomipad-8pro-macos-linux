@@ -11,21 +11,38 @@ diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
 index f87eb1e..3cd6fca 100644
 --- a/osfmk/arm64/machine_routines.c
 +++ b/osfmk/arm64/machine_routines.c
-@@ -1109,8 +1109,12 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
+@@ -1109,8 +1109,29 @@ piano_reset_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unuse
  #define SDAM_PPID       0x071u
  #define SDAM_REASON     0x48u
  
 -/* Commands on the SPMI channels this file uses (the restart reason, the RTC and its offset cell): one at a time. */
 +/* Commands on the SPMI channels this file uses (the restart reason, the RTC, its offset cell and the boot mailbox): one at a time. */
  static SIMPLE_LOCK_DECLARE(sm8750_spmi_lock, 0);
-+static uint16_t sm8750_sdam_cached_ppid;
-+static uint32_t sm8750_sdam_cached_apid;
-+static volatile uint32_t *sm8750_sdam_cached_obsv;
-+static volatile uint32_t *sm8750_sdam_cached_chnl;
++#define SM8750_SDAM_CACHE_SLOTS 4u
++struct sm8750_sdam_cache_entry {
++	uint16_t ppid;
++	uint32_t apid;
++	volatile uint32_t *obsv;
++	volatile uint32_t *chnl;
++};
++static struct sm8750_sdam_cache_entry sm8750_sdam_cache[SM8750_SDAM_CACHE_SLOTS];
++
++static struct sm8750_sdam_cache_entry *
++sm8750_sdam_cache_find_locked(uint16_t ppid)
++{
++	for (uint32_t i = 0; i < SM8750_SDAM_CACHE_SLOTS; i++) {
++		if (sm8750_sdam_cache[i].ppid == ppid &&
++		    sm8750_sdam_cache[i].obsv != NULL &&
++		    sm8750_sdam_cache[i].chnl != NULL) {
++			return &sm8750_sdam_cache[i];
++		}
++	}
++	return NULL;
++}
  
  static bool
  sm8750_spmi_wait(volatile uint32_t *status)
-@@ -1125,8 +1129,23 @@ sm8750_spmi_wait(volatile uint32_t *status)
+@@ -1125,34 +1146,179 @@ sm8750_spmi_wait(volatile uint32_t *status)
  }
  
  static int
@@ -35,22 +52,39 @@ index f87eb1e..3cd6fca 100644
 +	if (ppid == 0) {
 +		return -3;
 +	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
-+	if (sm8750_sdam_cached_ppid == ppid && sm8750_sdam_cached_obsv != NULL && sm8750_sdam_cached_chnl != NULL) {
-+		*obsv_out = sm8750_sdam_cached_obsv;
-+		*chnl_out = sm8750_sdam_cached_chnl;
++	struct sm8750_sdam_cache_entry *hit = sm8750_sdam_cache_find_locked(ppid);
++	if (hit != NULL) {
++		*obsv_out = hit->obsv;
++		*chnl_out = hit->chnl;
 +		if (apid_out != NULL) {
-+			*apid_out = sm8750_sdam_cached_apid;
++			*apid_out = hit->apid;
 +		}
 +		simple_unlock(&sm8750_spmi_lock);
++		ml_set_interrupts_enabled(istate);
 +		return 0;
 +	}
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
 +
  	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
  	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
  	if (core == NULL || cnfg == NULL) {
-@@ -1139,7 +1158,7 @@ sm8750_set_restart_reason(uint8_t reason, const char *who)
++		if (core != NULL) {
++			ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++		}
++		if (cnfg != NULL) {
++			ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
++		}
+ 		return -1;
+ 	}
+ 	uint32_t version = core[0], count = core[1] & 0x7ff;
+ 	if ((version >> 28) != 7 || count == 0 || count > 1024) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
+ 		return -2;
+ 	}
  	uint32_t apid = count;
  	for (uint32_t i = 0; i < count; i++) {
  		uint32_t map = core[(0x2000 >> 2) + i];
@@ -59,24 +93,62 @@ index f87eb1e..3cd6fca 100644
  			apid = i;
  			break;
  		}
-@@ -1153,6 +1172,88 @@ sm8750_set_restart_reason(uint8_t reason, const char *who)
+ 	}
+ 	if (apid == count) {
++		ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
+ 		return -3;
+ 	}
+ 	vm_offset_t obsv_page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
+ 	volatile uint32_t *obsv = (volatile uint32_t *)(obsv_page + ((0x20ULL * apid) & 0xfff));
+ 	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * apid, 0x1000);
++	ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
++	ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
  	if (obsv_page == 0 || chnl == NULL) {
++		if (obsv_page != 0) {
++			ml_io_unmap(obsv_page, 0x1000);
++		}
++		if (chnl != NULL) {
++			ml_io_unmap((vm_offset_t)(uintptr_t)chnl, 0x1000);
++		}
  		return -4;
  	}
 +
++	istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
-+	if (sm8750_sdam_cached_ppid != ppid) {
-+		sm8750_sdam_cached_ppid = ppid;
-+		sm8750_sdam_cached_apid = apid;
-+		sm8750_sdam_cached_obsv = obsv;
-+		sm8750_sdam_cached_chnl = chnl;
++	struct sm8750_sdam_cache_entry *entry = sm8750_sdam_cache_find_locked(ppid);
++	bool inserted = false;
++	if (entry == NULL) {
++		for (uint32_t i = 0; i < SM8750_SDAM_CACHE_SLOTS; i++) {
++			if (sm8750_sdam_cache[i].ppid == 0) {
++				entry = &sm8750_sdam_cache[i];
++				entry->ppid = ppid;
++				entry->apid = apid;
++				entry->obsv = obsv;
++				entry->chnl = chnl;
++				inserted = true;
++				break;
++			}
++		}
 +	}
-+	*obsv_out = sm8750_sdam_cached_obsv;
-+	*chnl_out = sm8750_sdam_cached_chnl;
++	if (entry == NULL) {
++		simple_unlock(&sm8750_spmi_lock);
++		ml_set_interrupts_enabled(istate);
++		ml_io_unmap(obsv_page, 0x1000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)chnl, 0x1000);
++		return -9;
++	}
++	*obsv_out = entry->obsv;
++	*chnl_out = entry->chnl;
 +	if (apid_out != NULL) {
-+		*apid_out = sm8750_sdam_cached_apid;
++		*apid_out = entry->apid;
 +	}
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
++	if (!inserted) {
++		ml_io_unmap(obsv_page, 0x1000);
++		ml_io_unmap((vm_offset_t)(uintptr_t)chnl, 0x1000);
++	}
 +	return 0;
 +}
 +
@@ -94,11 +166,13 @@ index f87eb1e..3cd6fca 100644
 +	if (err != 0) {
 +		return err;
 +	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
 +	obsv[0] = (1u << 27) | ((uint32_t)reg << 4);
 +	bool ok = sm8750_spmi_wait(&obsv[2]);
 +	uint8_t v = ok ? (uint8_t)obsv[6] : 0;
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
 +	if (!ok) {
 +		return -5;
 +	}
@@ -117,6 +191,7 @@ index f87eb1e..3cd6fca 100644
 +	if (err != 0) {
 +		return err;
 +	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
 +	chnl[4] = (uint32_t)val;
 +	chnl[0] = (0u << 27) | ((uint32_t)reg << 4);
@@ -130,6 +205,7 @@ index f87eb1e..3cd6fca 100644
 +		}
 +	}
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
 +	if (!ok) {
 +		return -6;
 +	}

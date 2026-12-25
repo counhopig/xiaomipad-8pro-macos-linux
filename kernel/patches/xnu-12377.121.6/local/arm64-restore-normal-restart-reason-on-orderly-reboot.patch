@@ -43,7 +43,7 @@ index 3cd6fca..5609773 100644
  #define GH_WDT_CONTROL  0x86000005ULL
  #define GH_WDT_STATUS   0x86000006ULL
  #define GH_WDT_PING     0x86000007ULL
-@@ -1565,20 +1566,71 @@ sm8750_guard_healthy(uint64_t now)
+@@ -1565,20 +1566,73 @@ sm8750_guard_healthy(uint64_t now)
  
  /*
   * reboot(2) has begun (bsd/kern/kern_shutdown.c reboot_kernel, once system_inshutdown is set): userland is torn down and nobody is
@@ -85,13 +85,15 @@ index 3cd6fca..5609773 100644
 +		sm8750_restart_ns = now;
 +		sm8750_restart_who = "reboot(2)";
 +		err = sm8750_set_restart_reason(0, "piano-boot-guard");
-+		sm8750_orderly_release(&sm8750_restart_word);
-+		sm8750_guard_reason_err = err;
-+		if (err == 0) {
-+			sm8750_guard_reason = 0;
++		if (err != 0) {
++			err = sm8750_set_restart_reason(0, "piano-boot-guard");
 +		}
-+		sm8750_guard_decided_ns = now;
-+		sm8750_guard_state = SM8750_GUARD_HEALTHY;
++		sm8750_guard_reason_err = err;
++		if (sm8750_orderly_finish(&sm8750_restart_word, err)) {
++			sm8750_guard_reason = 0;
++			sm8750_guard_decided_ns = now;
++			sm8750_guard_state = SM8750_GUARD_HEALTHY;
++		}
 +		if (err == 0) {
 +			printf("piano-boot-guard: an orderly %s (reboot(2)) at %llu ms after the exec of %s: restart reason normal\n",
 +			    halt ? "power-off" : "restart",
@@ -118,19 +120,18 @@ index 3cd6fca..5609773 100644
 +		    sm8750_guard_reason_name(sm8750_guard_reason));
 +		sm8750_restart_begin("reboot(2)", 0);
 +	}
- 	sm8750_reboot_halt = halt != 0;
--	sm8750_reboot_ns = sm8750_guard_uptime_ns();
+ 	os_atomic_store(&sm8750_reboot_halt, halt != 0, relaxed);
+ 	os_atomic_store(&sm8750_reboot_ns, now, release);
 -	sm8750_restart_begin("reboot(2)", 0);
-+	sm8750_reboot_ns = now;
  	printf("piano-boot-guard: reboot(2) began at %llu ms (%s): if it has not ended in %u s the armed guard ends it\n",
- 	    sm8750_reboot_ns / NSEC_PER_MSEC, sm8750_reboot_halt ? "power-off" : "restart", sm8750_reboot_grace_s);
+ 	    now / NSEC_PER_MSEC, halt != 0 ? "power-off" : "restart", sm8750_reboot_grace_s);
  }
 diff --git a/osfmk/arm64/sm8750_orderly_policy.h b/osfmk/arm64/sm8750_orderly_policy.h
 new file mode 100644
 index 0000000..294cae8
 --- /dev/null
 +++ b/osfmk/arm64/sm8750_orderly_policy.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,74 @@
 +/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 +/*
 + * Boot guard decision on the orderly reboot(2) path (osfmk/arm64/machine_routines.c,
@@ -190,6 +191,18 @@ index 0000000..294cae8
 +{
 +	(void)sm8750_restart_mark(word);
 +	sm8750_restart_guard_leave(word);
++}
++
++/* Mark STARTED only when the restart reason write succeeded; otherwise leave the guard armed for retry/timeout. */
++static inline bool
++sm8750_orderly_finish(uint32_t *word, int err)
++{
++	if (err == 0) {
++		sm8750_orderly_release(word);
++		return true;
++	}
++	sm8750_restart_guard_leave(word);
++	return false;
 +}
 +
 +#endif /* SM8750_ORDERLY_POLICY_H */

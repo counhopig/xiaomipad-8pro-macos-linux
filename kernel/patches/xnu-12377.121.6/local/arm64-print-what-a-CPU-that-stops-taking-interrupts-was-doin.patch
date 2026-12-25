@@ -47,19 +47,21 @@ index 44d6dcf..106977c 100644
  const char *
  piano_panic_console(uint32_t *len)
  {
-@@ -1977,11 +1989,13 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
+@@ -1977,13 +1989,15 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
  		sm8750_guard_max_gap_ns = now - sm8750_guard_last_ns;
  	}
  	sm8750_guard_last_ns = now;
 +	const uint64_t mark = console_pstore_mark();
- 	if (sm8750_reboot_ns != 0 && !sm8750_guard_silent && now - sm8750_reboot_ns > (uint64_t)sm8750_reboot_grace_s * NSEC_PER_SEC) {
+ 	const uint64_t reboot_ns = os_atomic_load(&sm8750_reboot_ns, acquire);
+ 	if (reboot_ns != 0 && !sm8750_guard_silent && now - reboot_ns > (uint64_t)sm8750_reboot_grace_s * NSEC_PER_SEC) {
+ 		const bool reboot_halt = os_atomic_load(&sm8750_reboot_halt, relaxed);
  		sm8750_guard_silent = true;
  		printf("piano-boot-guard: reboot(2) began %llu s ago and has not ended: PSCI %s now; no more pings\n",
- 		    (now - sm8750_reboot_ns) / NSEC_PER_SEC, sm8750_reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
+ 		    (now - reboot_ns) / NSEC_PER_SEC, reboot_halt ? "SYSTEM_OFF" : "SYSTEM_RESET");
  		piano_reset_cause_set(PIANO_RESET_GUARD_HALT);
 +		piano_reset_console_keep(mark);
  		delay(200000);
- 		(void)sm8750_psci_call(sm8750_reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
+ 		(void)sm8750_psci_call(reboot_halt ? SM8750_PSCI_SYSTEM_OFF : SM8750_PSCI_SYSTEM_RESET);
  		return;   /* still here: the watchdog bites within 32 s */
 @@ -1993,7 +2007,13 @@ sm8750_guard_tick(thread_call_param_t p0 __unused, thread_call_param_t p1 __unus
  			sm8750_guard_silent = true;

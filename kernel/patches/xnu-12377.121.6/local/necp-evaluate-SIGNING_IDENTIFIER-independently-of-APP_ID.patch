@@ -44,7 +44,7 @@ index 13e9296..4b1c57a 100644
  		if (compared_policy->condition_mask & NECP_KERNEL_CONDITION_REAL_APP_ID &&
  		    compared_policy->cond_real_app_id != policy->cond_real_app_id) {
  			continue;
-@@ -9204,29 +9209,29 @@ necp_socket_check_policy(struct necp_kernel_socket_policy *kernel_policy,
+@@ -9204,29 +9209,30 @@ necp_socket_check_policy(struct necp_kernel_socket_policy *kernel_policy,
  			}
  		}
  
@@ -64,7 +64,8 @@ index 13e9296..4b1c57a 100644
 +	}
 +
 +	// Check signing identifier independently of APP ID
-+	if (kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
++	if (kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER ||
++	    kernel_policy->condition_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER) {
 +		u_int8_t matched = necp_boolean_state_false;
 +		const char *signing_id __null_terminated = cs_identity_get(proc ? proc : current_proc());
 +		NECP_DATA_TRACE_LOG_CONDITION_SOCKET_STR(debug, socket, "SOCKET", kernel_policy->condition_negated_mask & NECP_KERNEL_CONDITION_SIGNING_IDENTIFIER,
