@@ -1687,7 +1687,6 @@ bool rxPop(RelayMessage &out)
   IOSimpleLockUnlock(gRx.lock);
   return any;
 }
-extern "C" bool sm8750_usbc_wake_attach(void (*wake)(void *), void *ctx);
 void usbcWake(void *) { gPortWake.kick(); }
 // Sm8750Power's port events (Sm8750AdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
 void portEvent(void *, const Sm8750PortEvent *e)

@@ -7,7 +7,6 @@
 #include <libkern/c++/OSSymbol.h>
 #include <kern/thread_call.h>
 #include "Sm8750Adsp.h"
-extern "C" void sm8750_adsp_wake_drain(void);
 
 namespace {
 constexpr char property[]="PianoChargerServiceState";

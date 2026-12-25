@@ -20,7 +20,6 @@
 #include "Sm8750Gpr.h"
 #include "Sm8750AdspContract.h"
 #include "Sm8750PowerContract.h"
-extern "C" void piano_adsp_irq_counters(uint64_t *irqs,uint64_t *wakeups,uint64_t *fallbacks);
 namespace {
 using namespace piano;
 // Linux AudioReach constrains playback periods to 480-frame (10 ms) steps (q6apm-dai.c); depth=4 (40 ms in-flight).

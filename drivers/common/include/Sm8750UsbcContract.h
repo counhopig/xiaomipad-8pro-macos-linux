@@ -10,6 +10,9 @@
 #ifndef SM8750_USBC_CONTRACT_H
 #define SM8750_USBC_CONTRACT_H
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -37,6 +40,8 @@ static inline int sm8750_usbc_observation_fresh(const Sm8750UsbcObservation *s, 
            now_ms >= s->updated_ms && now_ms <= s->expires_ms;
 }
 void sm8750_usbc_observation(Sm8750UsbcObservation *out);
+/* Attach a single wake callback invoked when the USB-C observation changes. */
+bool sm8750_usbc_wake_attach(void (*wake)(void *), void *ctx);
 
 #ifdef __cplusplus
 }

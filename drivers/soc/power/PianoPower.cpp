@@ -4,6 +4,8 @@
 #include "PianoPowerBoard.h"
 #include "PowerSource.h"
 #include "Sm8750AdspContract.h"
+#include <Sm8750BoardTemps.h>
+#include <Sm8750UsbcContract.h>
 #include "UsbcObservation.h"
 #include "PortEvents.h"
 #include "UsbcPan.h"
@@ -22,7 +24,6 @@
 #include "Sm8750PowerContract.h"
 #include "pump/Sc8541Probe.h"
 #include <libkern/c++/OSString.h>
-extern "C" int sm8750_thermal_connector(const char *, int32_t *, uint64_t *);
 #include <Sm8750TlmmPins.h>
 #include "McaPump.h"
 #endif

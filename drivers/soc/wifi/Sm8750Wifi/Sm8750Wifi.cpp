@@ -119,6 +119,7 @@ void piano_wifi_release_firmware();
 #include "WifiUserControl.h"
 #include "WifiSurvey.h"
 #include "WifiWlfw.h"
+#include <Sm8750KernelAbi.h>
 #define SM8750_WCN_RAILS_KERNEL
 #include <Sm8750WcnRails.h>   // the PMU's six rails, shared with Sm8750Bluetooth (docs/drivers/bluetooth.md section 7)
 
@@ -132,8 +133,6 @@ volatile int32_t sm8750_wifi_stage = 0;
 // WifiProfileFile.c: the join profile out of its root-only file (0, ENOENT for no file, else the reason in *problem).
 int sm8750_wifi_profile_read_file(struct sm8750_wifi_profile *out, struct sm8750_wifi_profile_stamp *stamp, const char **problem);
 int sm8750_wifi_profile_file_stamp(struct sm8750_wifi_profile_stamp *stamp);
-// XNU's (osfmk/arm64): the bytes left on the current thread's kernel stack (or the interrupt stack it is on).
-vm_offset_t ml_stack_remaining(void);
 }
 
 namespace {

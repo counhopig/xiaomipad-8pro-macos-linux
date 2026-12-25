@@ -21,6 +21,7 @@
 #include <sys/sysctl.h>
 #include <machine/machine_routines.h>
 #include <Sm8750Bandwidth.h>
+#include <Sm8750BoardTemps.h>
 #include <Sm8750DisplayFollow.h>
 #include "Scmi.h"
 #include "PmicAdc.h"

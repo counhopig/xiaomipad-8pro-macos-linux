@@ -98,6 +98,12 @@ typedef struct {
 void sm8750_adsp_health(Sm8750AdspHealth *out);
 /* Immutable SHA-256 of authenticated DTB and DSP metadata in that order, or NULL before startup. */
 const uint8_t *sm8750_adsp_metadata_sha256(void);
+/* IRQ delivery counters (optional outputs may be NULL). */
+void piano_adsp_irq_counters(uint64_t *irqs, uint64_t *wakeups, uint64_t *fallbacks);
+/* One VRM enable vote by cmd-db resource name; exported for external/debug callers. */
+int piano_adsp_vrm_enable(const char *resource, uint32_t millivolts);
+/* Unconditionally wake the ADSP thread on system resume to drain GLINK FIFOs. */
+void sm8750_adsp_wake_drain(void);
 
 /* The charger domain's state (as in the health): 0 unknown, 0x1fffffff up, ...; *ups (optional) its transitions to up. */
 uint32_t sm8750_qrtr_charger_pd(uint32_t *ups);

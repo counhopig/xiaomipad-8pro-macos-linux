@@ -80,6 +80,7 @@
 #include "Sm8750Irq.h"
 #include <Sm8750UsbSpiMux.h>
 #include "../../power/UsbcWake.h"   // PianoPower's USB-C presence word
+#include <Sm8750KernelAbi.h>
 #include <Sm8750PowerContract.h>
 #include <Sm8750RpmhAbi.h>
 #include <Sm8750SdamAbi.h>
@@ -95,8 +96,6 @@ volatile int32_t sm8750_dwc3_stage = 0;
 volatile int32_t sm8750_dwc3_cold = 0;
 // sys/conf.h's KERNEL_PRIVATE declaration (bsd_stubs.c, exported by the kernel): /dev/sm8750usb's cdevsw marked kqueue-capable.
 int cdevsw_setkqueueok(int, const struct cdevsw *, int);
-// Every line written to the console ring moves this word and wakes who waits on it (osfmk/console/serial_console.c); null: nobody.
-void console_pstore_follow(volatile uint32_t *word);
 // The kernel's sysctl by name (bsd/kern/kern_newsysctl.c), as Sm8750Policy uses it: k27 0069's machdep.sm8750_restart_started, by name,
 // so this kext still links and runs with a kernel that lacks it.
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);

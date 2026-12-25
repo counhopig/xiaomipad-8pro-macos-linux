@@ -77,6 +77,7 @@ static_assert(pixPlanHolds(), "CameraPix.h: the 1080p plan changed");
 using namespace pianocamera;
 using sm8750power::Window;
 
+#include <Sm8750KernelAbi.h>
 #include <Sm8750MmVotes.h>
 #include <Sm8750RscIrq.h>
 #include <Sm8750SharedLocks.h>
@@ -84,8 +85,6 @@ using sm8750power::Window;
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
 volatile int32_t sm8750_camera_stage = 0;
-// XNU's (osfmk/arm64): the bytes left on the current thread's kernel stack (or the interrupt stack it is on).
-vm_offset_t ml_stack_remaining(void);
 }
 
 namespace {

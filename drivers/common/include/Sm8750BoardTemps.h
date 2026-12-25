@@ -54,6 +54,8 @@ extern "C" {
 // Fills *t (t->version must be SM8750_BOARD_TEMPS_VERSION). Returns how many temperatures are valid (0..4), -1 for a null or
 // wrong-version argument (then *t is untouched).
 int sm8750_thermal_board_temps(struct sm8750_board_temps *t);
+// Last good reading of connector thermistor `name` and its uptime in ms: 0, -61 if unavailable, -2 if unknown.
+int sm8750_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs);
 #ifdef __cplusplus
 }
 #endif

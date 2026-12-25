@@ -25,6 +25,7 @@
 #include <kern/sched_prim.h>
 #include <mach/thread_policy.h>
 #include <sys/random.h>
+#include <Sm8750BoardTemps.h>
 #include <Sm8750TlmmIrq.h>
 #include <Sm8750TlmmPins.h>
 #include "PumpSession.h"
@@ -37,8 +38,6 @@
 #include "PianoUsbss.h"
 #include "UsbssSwitch.h"
 
-// Sm8750Thermal: the last good reading of a connector thermistor by its name, with its uptime in ms; 0 or negative.
-extern "C" int sm8750_thermal_connector(const char *name, int32_t *milliC, uint64_t *atMs);
 // Shared i2c5 bus serialization with PianoPower (Pack A BQ27Z561 on GPIO 52/53 on piano).
 extern "C" void piano_power_i2c5_lock(void);
 extern "C" void piano_power_i2c5_unlock(void);
