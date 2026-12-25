@@ -1594,7 +1594,10 @@ void hostSession(char *line, size_t size)
   SwitchResult sw;
   if (!hostSwitchLogged(sw)) {
     snprintf(line, size, "switch FAILED (%s)", sw.why);
-    if (gArgs.back && sw.stores) hostEnd(nullptr, sw, true);
+    if (gArgs.back && sw.stores) {
+      if (canRollbackSwitch(sw)) hostEnd(nullptr, sw, true);
+      else note("standalone switch FAILED: device halt unconfirmed (stores=%u); refusing backToDevice()", sw.stores);
+    }
     return;
   }
   gNubPowerInputs.superSpeedActive = !gArgs.utmi && !sw.pipeFallback && !utmiAsPipeBits(sw.now.qsGeneral);

@@ -954,10 +954,15 @@ int main()
     const SwitchResult sw = hostSwitch(h, HostPolicy());
     CHECK(!sw.ok && !sw.devHalted && sw.stores >= 1 && m.glueStores == 0);
     CHECK(!canRollbackSwitch(sw));
+    // Verify standalone hostSession() rollback predicate (back && stores && canRollbackSwitch(sw)).
+    const bool back = true;
+    CHECK(!(back && sw.stores && canRollbackSwitch(sw)));
     CHECK(prtcap(m.gctl) == kPrtcapDevice && m.xhciStores == 0);
     SwitchResult halted = sw;
     halted.devHalted = true;
     CHECK(canRollbackSwitch(halted));
+    CHECK(back && halted.stores && canRollbackSwitch(halted));
+    CHECK(!(!back && halted.stores && canRollbackSwitch(halted)));
     halted.stores = 0;
     CHECK(!canRollbackSwitch(halted));
   }
