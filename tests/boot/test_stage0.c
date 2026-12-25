@@ -619,6 +619,56 @@ static void test_fdt_bootmode(void)
 	}
 	CHECK(stage0_fdt_bootmode(NULL, sz, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_INVALID,
 	      "NULL FDT is INVALID");
+
+	/* Spec-valid FDT placing dt_strings before dt_struct must parse normally. */
+	stage0_u8 reordered[512];
+	const char *ba = "oplusboot.mode=charger";
+	unsigned ba_len = (unsigned)strlen(ba) + 1u;
+	unsigned r_strings_off = 56u;
+	unsigned r_strings_sz = 9u; /* "bootargs\0" */
+	unsigned r_struct_off = 68u;
+	unsigned r_nlen = 6u; /* "chosen" */
+	unsigned r_prop_off = r_struct_off + 12u + ((r_nlen + 4u) & ~3u);
+	unsigned r_end_off = r_prop_off + 12u + ((ba_len + 3u) & ~3u);
+	unsigned r_struct_sz = (r_end_off + 12u) - r_struct_off;
+	unsigned r_total = r_end_off + 12u;
+	memset(reordered, 0, sizeof(reordered));
+	put_be32(reordered + 0u, 0xd00dfeedu);
+	put_be32(reordered + 4u, r_total);
+	put_be32(reordered + 8u, r_struct_off);
+	put_be32(reordered + 12u, r_strings_off);
+	put_be32(reordered + 16u, 40u);
+	put_be32(reordered + 20u, 17u);
+	put_be32(reordered + 24u, 16u);
+	put_be32(reordered + 32u, r_strings_sz);
+	put_be32(reordered + 36u, r_struct_sz);
+	memcpy(reordered + r_strings_off, "bootargs", 9u);
+	put_be32(reordered + r_struct_off + 0u, 1u);
+	put_be32(reordered + r_struct_off + 4u, 0u);
+	put_be32(reordered + r_struct_off + 8u, 1u);
+	memcpy(reordered + r_struct_off + 12u, "chosen", 7u);
+	put_be32(reordered + r_prop_off + 0u, 3u);
+	put_be32(reordered + r_prop_off + 4u, ba_len);
+	put_be32(reordered + r_prop_off + 8u, 0u);
+	memcpy(reordered + r_prop_off + 12u, ba, ba_len);
+	put_be32(reordered + r_end_off + 0u, 2u);
+	put_be32(reordered + r_end_off + 4u, 2u);
+	put_be32(reordered + r_end_off + 8u, 9u);
+	CHECK(stage0_fdt_bootmode(reordered, r_total, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_CHARGER,
+	      "dt_strings before dt_struct is valid");
+
+	/* dt_strings overlapping dt_struct (both directions) must be rejected. */
+	put_be32(reordered + 12u, r_struct_off - 4u);
+	CHECK(stage0_fdt_bootmode(reordered, r_total, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_INVALID,
+	      "overlapping dt_strings before dt_struct rejected");
+	put_be32(reordered + 12u, r_struct_off + 4u);
+	CHECK(stage0_fdt_bootmode(reordered, r_total, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_INVALID,
+	      "overlapping dt_strings inside dt_struct rejected");
+
+	/* dt_strings pointing inside the 40-byte FDT header must be rejected. */
+	put_be32(reordered + 12u, 20u);
+	CHECK(stage0_fdt_bootmode(reordered, r_total, charger, sizeof(charger), recovery, sizeof(recovery)) == STAGE0_MODE_INVALID,
+	      "dt_strings inside header rejected");
 }
 
 static void test_guard_record_and_attempt_lifecycle(void)

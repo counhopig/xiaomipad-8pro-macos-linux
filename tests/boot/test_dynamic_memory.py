@@ -389,6 +389,43 @@ class DynamicMemoryTest(unittest.TestCase):
         p.write_bytes(fdt)
         self.assert_matches_python_oracle(p)
 
+    def test_python_parser_matches_c_limits_and_bounds(self):
+        base = bytearray(build_fdt(('', [('#address-cells', u32(2)), ('#size-cells', u32(2))], [
+            ('ddr-regions', [
+                ('region0', reg_pairs((0x80000000, 0x80000000))),
+                ('region1', reg_pairs((0x880000000, 0x200000000))),
+            ], []),
+            ('memory', [('device_type', b'memory\0'),
+                        ('reg', reg_pairs((0x80000000, 0x80000000), (0x880000000, 0x200000000)))], []),
+            ('reserved-memory', [('#address-cells', u32(2)), ('#size-cells', u32(2))], []),
+        ])))
+
+        # Truncated header (< 40 bytes), unaligned off_dt_struct, unaligned off_mem_rsvmap, and > 16 MiB totalsize.
+        with self.assertRaises(ValueError):
+            MEMORY['nodes'](bytes(base[:20]))
+        bad_struct_align = bytearray(base)
+        struct.pack_into('>I', bad_struct_align, 8, struct.unpack_from('>I', bad_struct_align, 8)[0] + 2)
+        with self.assertRaises(ValueError):
+            MEMORY['nodes'](bytes(bad_struct_align))
+        bad_rsv_align = bytearray(base)
+        struct.pack_into('>I', bad_rsv_align, 16, 44)
+        with self.assertRaises(ValueError):
+            MEMORY['nodes'](bytes(bad_rsv_align))
+        bad_total = bytearray(base)
+        struct.pack_into('>I', bad_total, 4, MEMORY['MAX_FDT_SIZE'] + 4)
+        with self.assertRaises(ValueError):
+            MEMORY['nodes'](bytes(bad_total))
+
+        # High RAM split into > MAX_MAIN (64) fragments must be rejected just like PianoMemoryFdt.c.
+        holes = [[0x880000000 + i * 0x200000 + 0x100000, 0x880000000 + i * 0x200000 + 0x101000]
+                 for i in range(65)]
+        with self.assertRaises(ValueError):
+            MEMORY['physical_layout'](
+                [[0x80000000, 0x80000000 + 0x80000000], [0x880000000, 0x880000000 + 0x200000000]],
+                [[0x80000000, 0x80000000 + 0x80000000], [0x880000000, 0x880000000 + 0x200000000]],
+                holes,
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

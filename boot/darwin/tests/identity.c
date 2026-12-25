@@ -612,6 +612,21 @@ static void test_prev_bundle_compatibility(void)
         darwin_prev_bundle_compatible_raw(
             (const dpc_u8 *)kVersion, (dpc_size)strlen(kVersion),
             (const dpc_u8 *)kShaOther, (dpc_size)strlen(kShaOther)));
+
+    // JSON nesting and string-literal boundaries: reject nested or quoted-string decoys,
+    // accept root-level keys even after strings containing braces or nested sibling objects.
+    const char *kNested = "{\"nested\":{\"root_code_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}}";
+    const char *kInArray = "{\"items\":[{\"root_code_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]}";
+    const char *kTopArray = "[{\"root_code_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}]";
+    const char *kQuotedDecoy = "{\"note\":\"\\\"root_code_sha256\\\":\\\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\\\"\"}";
+    const char *kAfterBraces = "{\"note\":\"}{[]\",\"nested\":{\"a\":1},\"other\":\"root_code_sha256\",\"root_code_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    const char *kNestedDecoyThenRoot = "{\"nested\":{\"root_code_sha256\":\"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"},\"root_code_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    assert(!darwin_prev_bundle_compatible((const UINT8 *)kNested, strlen(kNested), (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(!darwin_prev_bundle_compatible((const UINT8 *)kInArray, strlen(kInArray), (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(!darwin_prev_bundle_compatible((const UINT8 *)kTopArray, strlen(kTopArray), (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(!darwin_prev_bundle_compatible((const UINT8 *)kQuotedDecoy, strlen(kQuotedDecoy), (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(darwin_prev_bundle_compatible((const UINT8 *)kAfterBraces, strlen(kAfterBraces), (const UINT8 *)kShaLower, strlen(kShaLower)));
+    assert(darwin_prev_bundle_compatible((const UINT8 *)kNestedDecoyThenRoot, strlen(kNestedDecoyThenRoot), (const UINT8 *)kShaLower, strlen(kShaLower)));
 }
 
 int main(int argc, char **argv)

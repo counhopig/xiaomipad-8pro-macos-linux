@@ -133,7 +133,7 @@ set-next-boot)
         *) echo "Unknown next-boot target: ${2:-}" >&2; exit 1 ;;
     esac
     nv=$(sdam_nvmem) || { echo 'PMIC SDAM2 nvmem not found' >&2; exit 1; }
-    # Write complement first so a torn write is never paired; leave +2..+7 guard and 0x70..0x71 untouched.
+    # Write complement first so a torn write is never paired; leave +2..+7 guard and stage marker untouched.
     printf "$inv" | dd of="$nv" bs=1 count=1 seek="$((SDAM_OFFSET + 1))" conv=notrunc status=none
     printf "$val" | dd of="$nv" bs=1 count=1 seek="$SDAM_OFFSET" conv=notrunc status=none
     chk=$(dd if="$nv" bs=1 count=2 skip="$SDAM_OFFSET" status=none | base64 | tr -d '\n')

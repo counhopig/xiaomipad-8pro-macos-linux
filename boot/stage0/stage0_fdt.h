@@ -105,8 +105,12 @@ static inline unsigned stage0_fdt_bootmode(
 		return STAGE0_MODE_INVALID;
 	strings_size = stage0_fdt_u32(fdt + 32u);
 	structure_size = stage0_fdt_u32(fdt + 36u);
-	if (pos < 40u || (pos % 4u) || (structure_size % 4u) || strings < pos ||
-	    strings > total || structure_size > strings - pos || strings_size > total - strings)
+	if (pos < 40u || (pos % 4u) || (structure_size % 4u) ||
+	    pos > total || structure_size > total - pos ||
+	    strings < 40u || strings > total || strings_size > total - strings)
+		return STAGE0_MODE_INVALID;
+	if (structure_size && strings_size &&
+	    pos < strings + strings_size && strings < pos + structure_size)
 		return STAGE0_MODE_INVALID;
 
 	end = pos + structure_size;

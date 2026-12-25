@@ -12,6 +12,12 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 PAGE = 4096
+MAX_BANKS = 16
+MAX_MAIN = 64
+MAX_EXCLUDED = 64
+MAX_OUTSIDE = 128
+MAX_TEMP = 256
+MAX_FDT_SIZE = 16 * 1024 * 1024
 
 
 def board_dts(board=None):
@@ -50,32 +56,68 @@ def subtract(ranges, holes):
 
 
 def nodes(blob):
+    if len(blob) < 40:
+        raise ValueError('Invalid flattened device tree')
     magic, size, off, strings, reserves, _, _, _, string_size, struct_size = struct.unpack_from('>10I', blob)
-    if magic != 0xd00dfeed or size > len(blob) or off + struct_size > size or strings + string_size > size:
+    if magic != 0xd00dfeed or size < 40 or size > MAX_FDT_SIZE or size > len(blob):
+        raise ValueError('Invalid flattened device tree')
+    if (off & 3) != 0 or (reserves & 7) != 0:
+        raise ValueError('Invalid flattened device tree')
+    if off > size or struct_size > size - off:
+        raise ValueError('Invalid flattened device tree')
+    if strings > size or string_size > size - strings:
+        raise ValueError('Invalid flattened device tree')
+    if reserves > size:
         raise ValueError('Invalid flattened device tree')
     reserved = []
     while True:
+        if reserves > size - 16:
+            raise ValueError('Invalid flattened device tree')
         a, n = struct.unpack_from('>QQ', blob, reserves)
         reserves += 16
         if a == n == 0:
             break
+        if n == 0 or a > (1 << 64) - 1 - n or len(reserved) >= MAX_TEMP:
+            raise ValueError('Invalid flattened device tree')
         reserved.append([a, a + n])
+    struct_end = off + struct_size
+    string_end = strings + string_size
     props, stack = {}, []
     while True:
+        if struct_end - off < 4:
+            raise ValueError('Invalid FDT structure token')
         tag, = struct.unpack_from('>I', blob, off)
         off += 4
         if tag == 1:
-            end = blob.index(0, off)
+            end = blob.find(b'\0', off, struct_end)
+            if end < 0:
+                raise ValueError('Invalid FDT node name')
             stack.append(blob[off:end].decode())
-            off = (end + 4) & ~3
+            next_off = (end + 4) & ~3
+            if next_off > struct_end:
+                raise ValueError('Invalid FDT node name')
+            off = next_off
         elif tag == 2:
+            if not stack:
+                raise ValueError('Invalid FDT structure token')
             stack.pop()
         elif tag == 3:
-            n, key = struct.unpack_from('>II', blob, off)
+            if struct_end - off < 8:
+                raise ValueError('Invalid FDT property')
+            n, key_off = struct.unpack_from('>II', blob, off)
             off += 8
-            key = blob[strings + key:blob.index(0, strings + key)].decode()
+            if key_off >= string_size:
+                raise ValueError('Invalid FDT property name')
+            key_start = strings + key_off
+            key_end = blob.find(b'\0', key_start, string_end)
+            if key_end < 0:
+                raise ValueError('Invalid FDT property name')
+            key = blob[key_start:key_end].decode()
+            padded = (n + 3) & ~3
+            if n > struct_end - off or padded > struct_end - off:
+                raise ValueError('Invalid FDT property length')
             props.setdefault('/'.join(stack), {})[key] = blob[off:off + n]
-            off = (off + n + 3) & ~3
+            off += padded
         elif tag == 9:
             return props, reserved
         elif tag != 4:
@@ -164,6 +206,8 @@ def physical_layout(banks, hlos, reserved, dts=None, board_cfg=None):
     # even when ABL omits or shortens their named nodes in the live Linux FDT.
     _, _, fixed = board_reserved_regions(board_cfg=board_cfg, dts=dts)
     retained.extend(fixed)
+    if len(hlos) > MAX_TEMP or len(retained) > MAX_TEMP:
+        raise ValueError('Map exceeds temporary range capacity')
     hlos = merge(hlos)
     if not banks or not hlos or subtract(hlos, banks):
         raise ValueError('Missing or inconsistent DDR banks and ABL grants')
@@ -174,12 +218,14 @@ def physical_layout(banks, hlos, reserved, dts=None, board_cfg=None):
     if len(low) + len(high) != len(free) or not high:
         raise ValueError('Unexpected low/high DDR layout')
     span = [high[0][0], high[-1][1]]
-    if len(banks) > 16 or len(low) > 128:
-        raise ValueError("Map exceeds the XNU DDR or outside range capacity")
+    excluded = subtract([span], high)
+    if (len(banks) > MAX_BANKS or len(high) > MAX_MAIN or
+            len(excluded) > MAX_EXCLUDED or len(low) > MAX_OUTSIDE):
+        raise ValueError("Map exceeds the XNU DDR, main, excluded, or outside range capacity")
     if span[0] % (2 << 20):
         raise ValueError('The first high grant is not 2 MiB aligned')
     return dict(banks=banks, granted=hlos, reserved=subtract(hlos, free), main=high,
-                excluded=subtract([span], high), outside=low)
+                excluded=excluded, outside=low)
 
 
 if __name__ == '__main__':

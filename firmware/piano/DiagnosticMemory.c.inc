@@ -7,15 +7,6 @@
 STATIC EFI_MEMORY_REGION_DESCRIPTOR gMemoryDescriptor[MAX_ARM_MEMORY_REGION_DESCRIPTOR_COUNT];
 STATIC UINT8 mRegionCount = 0;
 
-static BOOLEAN em_name_eq(const CHAR8 *a, const CHAR8 *b)
-{
-    while (*a && *a == *b) {
-        ++a;
-        ++b;
-    }
-    return *a == *b;
-}
-
 static VOID em_format_name(CHAR8 dst[MAX_MEMORY_REGION_NAME_LENGTH], const CHAR8 *prefix, const CHAR8 *suffix, UINT32 idx, BOOLEAN omitZero)
 {
     UINTN p = 0;
@@ -78,17 +69,11 @@ BuildDynamicMemoryMap(CONST VOID *Fdt, UINT64 MailboxBase, UINT32 MailboxBytes)
         baseRegs[i].start = r->Address;
         baseRegs[i].end = r->Address + r->Length;
         baseRegs[i].base_index = i;
-        if (em_name_eq(r->Name, "DXE_Heap")) {
-            baseRegs[i].kind = EM_BASE_DXE_HEAP;
-        } else if (em_name_eq(r->Name, "Kernel") || em_name_eq(r->Name, "PIL_Reserved")) {
-            baseRegs[i].kind = EM_BASE_SPLIT_BOOT;
-        } else if (r->HobOption == NoHob || r->HobOption == AddDev ||
-                   r->MemoryType == Reserv || r->MemoryType == RtData ||
-                   r->MemoryType == RtCode || r->MemoryType == MmIO) {
-            baseRegs[i].kind = EM_BASE_OTHER_FIXED;
-        } else {
-            baseRegs[i].kind = EM_BASE_OTHER_USABLE;
-        }
+        baseRegs[i].kind = em_classify_base_region(
+            r->Name,
+            r->HobOption == NoHob || r->HobOption == AddDev ||
+                r->MemoryType == Reserv || r->MemoryType == RtData ||
+                r->MemoryType == RtCode || r->MemoryType == MmIO);
     }
 
     struct em_fd_plan plan;

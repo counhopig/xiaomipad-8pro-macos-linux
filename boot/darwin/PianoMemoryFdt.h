@@ -59,6 +59,26 @@ struct em_base_region {
     em_u32 base_index;
 };
 
+static inline int em_name_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        ++a;
+        ++b;
+    }
+    return *a == *b;
+}
+
+static inline em_u32 em_classify_base_region(const char *name, int is_fixed)
+{
+    if (em_name_eq(name, "DXE_Heap")) {
+        return EM_BASE_DXE_HEAP;
+    }
+    if (em_name_eq(name, "Kernel") || em_name_eq(name, "PIL_Reserved")) {
+        return EM_BASE_SPLIT_BOOT;
+    }
+    return is_fixed ? EM_BASE_OTHER_FIXED : EM_BASE_OTHER_USABLE;
+}
+
 enum em_fd_source {
     EM_FD_COPY_BASE   = 0,
     EM_FD_DXE_HEAP    = 1,

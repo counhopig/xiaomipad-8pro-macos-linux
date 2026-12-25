@@ -89,34 +89,74 @@ static inline int dpc_parse_hex64(const dpc_u8 *data, dpc_size len, dpc_u8 out[3
 
 static inline int dpc_extract_root_code_sha256(const dpc_u8 *data, dpc_size len, dpc_u8 out[32])
 {
-    static const char kKey[] = "\"root_code_sha256\"";
+    static const char kKey[] = "root_code_sha256";
     const dpc_size kKeyLen = sizeof(kKey) - 1U;
-    if (!data || len < kKeyLen + 68U) {
+    dpc_size depth = 0U;
+    dpc_size i = 0U;
+
+    if (!data || len < kKeyLen + 70U) {
         return 0;
     }
-    for (dpc_size i = 0U; i + kKeyLen <= len; ++i) {
-        if (!dpc_mem_eq(data + i, (const dpc_u8 *)kKey, kKeyLen)) {
+    while (i < len) {
+        dpc_u8 c = data[i];
+        if (c == '{' || c == '[') {
+            if (depth == ~(dpc_size)0) {
+                return 0;
+            }
+            ++depth;
+            ++i;
             continue;
         }
-        dpc_size pos = i + kKeyLen;
-        while (pos < len && dpc_is_ws(data[pos])) {
-            ++pos;
-        }
-        if (pos >= len || data[pos] != ':') {
+        if (c == '}' || c == ']') {
+            if (depth == 0U) {
+                return 0;
+            }
+            --depth;
+            ++i;
             continue;
         }
-        ++pos;
-        while (pos < len && dpc_is_ws(data[pos])) {
-            ++pos;
+        if (c == '"') {
+            dpc_size key_start = i + 1U;
+            dpc_size j = key_start;
+            int k_esc = 0;
+            while (j < len) {
+                if (k_esc) {
+                    k_esc = 0;
+                } else if (data[j] == '\\') {
+                    k_esc = 1;
+                } else if (data[j] == '"') {
+                    break;
+                }
+                ++j;
+            }
+            if (j >= len) {
+                return 0;
+            }
+            if (depth == 1U && (j - key_start) == kKeyLen &&
+                dpc_mem_eq(data + key_start, (const dpc_u8 *)kKey, kKeyLen)) {
+                dpc_size pos = j + 1U;
+                while (pos < len && dpc_is_ws(data[pos])) {
+                    ++pos;
+                }
+                if (pos < len && data[pos] == ':') {
+                    ++pos;
+                    while (pos < len && dpc_is_ws(data[pos])) {
+                        ++pos;
+                    }
+                    if (pos >= len || data[pos] != '"') {
+                        return 0;
+                    }
+                    ++pos;
+                    if (len - pos <= 64U || data[pos + 64U] != '"') {
+                        return 0;
+                    }
+                    return dpc_parse_hex64(data + pos, 64U, out);
+                }
+            }
+            i = j + 1U;
+            continue;
         }
-        if (pos >= len || data[pos] != '"') {
-            return 0;
-        }
-        ++pos;
-        if (len - pos <= 64U || data[pos + 64U] != '"') {
-            return 0;
-        }
-        return dpc_parse_hex64(data + pos, 64U, out);
+        ++i;
     }
     return 0;
 }

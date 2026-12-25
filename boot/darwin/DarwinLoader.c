@@ -232,18 +232,11 @@ TryBundle:
         baseRegs[i].start = baseDesc[i].Address;
         baseRegs[i].end = baseDesc[i].Address + baseDesc[i].Length;
         baseRegs[i].base_index = i;
-        if (AsciiStrCmp(baseDesc[i].Name, "DXE_Heap") == 0) {
-            baseRegs[i].kind = EM_BASE_DXE_HEAP;
-        } else if (AsciiStrCmp(baseDesc[i].Name, "Kernel") == 0 ||
-                   AsciiStrCmp(baseDesc[i].Name, "PIL_Reserved") == 0) {
-            baseRegs[i].kind = EM_BASE_SPLIT_BOOT;
-        } else if (baseDesc[i].HobOption == NoHob || baseDesc[i].HobOption == AddDev ||
-                   baseDesc[i].MemoryType == Reserv || baseDesc[i].MemoryType == RtData ||
-                   baseDesc[i].MemoryType == RtCode || baseDesc[i].MemoryType == MmIO) {
-            baseRegs[i].kind = EM_BASE_OTHER_FIXED;
-        } else {
-            baseRegs[i].kind = EM_BASE_OTHER_USABLE;
-        }
+        baseRegs[i].kind = em_classify_base_region(
+            baseDesc[i].Name,
+            baseDesc[i].HobOption == NoHob || baseDesc[i].HobOption == AddDev ||
+                baseDesc[i].MemoryType == Reserv || baseDesc[i].MemoryType == RtData ||
+                baseDesc[i].MemoryType == RtCode || baseDesc[i].MemoryType == MmIO);
     }
     struct em_fd_plan fdPlan;
     if (!em_build_fd_plan(&memLayout, baseRegs, baseCount,
