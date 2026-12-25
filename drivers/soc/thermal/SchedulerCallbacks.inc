@@ -55,7 +55,9 @@ void reportFrequency(unsigned d, uint32_t khz, bool mayWake = true) {
 void publishBandwidth(unsigned d, uint64_t seq, bool mayWake = true) {
     if (__atomic_load_n(&schedState.bwReportedSeq[d], __ATOMIC_ACQUIRE) >= seq) return;
     for (;;) {
-        if (__atomic_exchange_n(&schedState.bwBusy[d], 1u, __ATOMIC_ACQ_REL) != 0u) return;
+        // Pair SEQ_CST with bwBusy=0 and the bwSeq re-read below so ARM64 cannot lose a wakeup.
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_exchange_n(&schedState.bwBusy[d], 1u, __ATOMIC_SEQ_CST) != 0u) return;
         const uint64_t curSeq = __atomic_load_n(&schedState.bwSeq[d], __ATOMIC_ACQUIRE);
         const uint64_t repSeq = __atomic_load_n(&schedState.bwReportedSeq[d], __ATOMIC_ACQUIRE);
         if (curSeq > repSeq) {
@@ -63,9 +65,9 @@ void publishBandwidth(unsigned d, uint64_t seq, bool mayWake = true) {
             reportFrequency(d, latestKhz, mayWake);
             __atomic_store_n(&schedState.bwReportedSeq[d], curSeq, __ATOMIC_RELEASE);
         }
-        __atomic_store_n(&schedState.bwBusy[d], 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&schedState.bwBusy[d], 0u, __ATOMIC_SEQ_CST);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if (__atomic_load_n(&schedState.bwSeq[d], __ATOMIC_ACQUIRE) <=
+        if (__atomic_load_n(&schedState.bwSeq[d], __ATOMIC_SEQ_CST) <=
             __atomic_load_n(&schedState.bwReportedSeq[d], __ATOMIC_ACQUIRE)) {
             return;
         }
@@ -73,7 +75,7 @@ void publishBandwidth(unsigned d, uint64_t seq, bool mayWake = true) {
 }
 inline void setFrequency(unsigned d, uint32_t khz, bool mayWake = true) {
     __atomic_store_n(&schedState.curKhz[d], khz, __ATOMIC_RELEASE);
-    const uint64_t seq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
+    const uint64_t seq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_SEQ_CST);
     publishBandwidth(d, seq, mayWake);
 }
 governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
@@ -120,7 +122,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
             __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
-            committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
+            committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_SEQ_CST);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
         }
@@ -184,7 +186,7 @@ void boostInputNow() {
                                                     mach_absolute_time, governor::FastRequest::RiseOnly);
             if (appliedTarget >= 0) {
                 __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
-                committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
+                committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_SEQ_CST);
                 __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             }
         }

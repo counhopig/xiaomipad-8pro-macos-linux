@@ -469,7 +469,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
                 const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
                 if (committed >= 0) {
                     __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
-                    committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
+                    committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_SEQ_CST);
                     if (!critical || applied[d] != committed)
                         __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
                     applied[d] = committed;
