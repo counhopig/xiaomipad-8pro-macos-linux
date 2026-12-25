@@ -4,6 +4,65 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+// Immortal per-SPI slot backing armcpu_spi_attach() (which has no detach API): lock and slot
+// stay valid for the lifetime of the kernel so a late SPI after destroy() never dereferences
+// a freed lock or torn-down owner object.
+template <class LockT>
+struct PianoBtIrqSlot {
+  LockT *lock = nullptr;
+  uintptr_t seVa = 0;
+  uint32_t savedSIrqEn = 0;
+  bool hasSavedSIrqEn = false;
+  bool attached = false;
+  volatile uint32_t destroyed = 0;
+  volatile uint32_t irqCount = 0;
+  void *owner = nullptr;
+
+  template <class AllocFn>
+  bool ensureLock(AllocFn alloc)
+  {
+    if (__atomic_load_n(&lock, __ATOMIC_ACQUIRE)) return true;
+    LockT *lk = alloc();
+    if (!lk) return false;
+    __atomic_store_n(&lock, lk, __ATOMIC_RELEASE);
+    return true;
+  }
+
+  template <class LockFn, class UnlockFn, class MaskFn, class KickFn>
+  bool handleIrq(LockFn lockFn, UnlockFn unlockFn, MaskFn maskFn, KickFn kickFn)
+  {
+    LockT *lk = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!lk) return false;
+    bool handled = false;
+    lockFn(lk);
+    if (!__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) && seVa != 0) {
+      maskFn(seVa);
+      __atomic_add_fetch(&irqCount, 1u, __ATOMIC_RELAXED);
+      if (owner) kickFn(owner);
+      handled = true;
+    }
+    unlockFn(lk);
+    return handled;
+  }
+
+  template <class DisableSpiFn, class LockIrqFn, class UnlockIrqFn, class DisarmFn>
+  void destroy(DisableSpiFn disableSpi, LockIrqFn lockIrq, UnlockIrqFn unlockIrq, DisarmFn disarmFn)
+  {
+    __atomic_store_n(&destroyed, 1u, __ATOMIC_SEQ_CST);
+    disableSpi();
+    LockT *lk = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    const auto saved = lockIrq(lk);
+    if (seVa != 0) {
+      disarmFn(seVa, savedSIrqEn, hasSavedSIrqEn);
+      seVa = 0;
+      hasSavedSIrqEn = false;
+    }
+    owner = nullptr;
+    unlockIrq(lk, saved);
+  }
+};
+
 #ifdef KERNEL
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -12,6 +71,7 @@
 #include "BtHw.h"
 #include "GeniUart.h"
 extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t, bool);
 #endif
 
 namespace sm8750bt {
@@ -100,6 +160,65 @@ struct PianoBtGeniIrqOps {
   }
 };
 
+// Immortal per-SPI slot backing armcpu_spi_attach() (which has no detach API): lock and slot
+// stay valid for the lifetime of the kernel so a late SPI after destroy() never dereferences
+// a freed lock or torn-down owner object.
+template <class LockT>
+struct PianoBtIrqSlot {
+  LockT *lock = nullptr;
+  uintptr_t seVa = 0;
+  uint32_t savedSIrqEn = 0;
+  bool hasSavedSIrqEn = false;
+  bool attached = false;
+  volatile uint32_t destroyed = 0;
+  volatile uint32_t irqCount = 0;
+  void *owner = nullptr;
+
+  template <class AllocFn>
+  bool ensureLock(AllocFn alloc)
+  {
+    if (__atomic_load_n(&lock, __ATOMIC_ACQUIRE)) return true;
+    LockT *lk = alloc();
+    if (!lk) return false;
+    __atomic_store_n(&lock, lk, __ATOMIC_RELEASE);
+    return true;
+  }
+
+  template <class LockFn, class UnlockFn, class MaskFn, class KickFn>
+  bool handleIrq(LockFn lockFn, UnlockFn unlockFn, MaskFn maskFn, KickFn kickFn)
+  {
+    LockT *lk = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!lk) return false;
+    bool handled = false;
+    lockFn(lk);
+    if (!__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) && seVa != 0) {
+      maskFn(seVa);
+      __atomic_add_fetch(&irqCount, 1u, __ATOMIC_RELAXED);
+      if (owner) kickFn(owner);
+      handled = true;
+    }
+    unlockFn(lk);
+    return handled;
+  }
+
+  template <class DisableSpiFn, class LockIrqFn, class UnlockIrqFn, class DisarmFn>
+  void destroy(DisableSpiFn disableSpi, LockIrqFn lockIrq, UnlockIrqFn unlockIrq, DisarmFn disarmFn)
+  {
+    __atomic_store_n(&destroyed, 1u, __ATOMIC_SEQ_CST);
+    disableSpi();
+    LockT *lk = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    const auto saved = lockIrq(lk);
+    if (seVa != 0) {
+      disarmFn(seVa, savedSIrqEn, hasSavedSIrqEn);
+      seVa = 0;
+      hasSavedSIrqEn = false;
+    }
+    owner = nullptr;
+    unlockIrq(lk, saved);
+  }
+};
+
 #ifdef KERNEL
 static_assert(PianoBtGeniIrqOps::kRegSIrqStatus == kSIrqStatus &&
               PianoBtGeniIrqOps::kRegSIrqEn == kSIrqEn &&
@@ -110,13 +229,16 @@ static_assert(PianoBtGeniIrqOps::kRegSIrqStatus == kSIrqStatus &&
               "GENI IRQ register mismatch");
 
 struct PianoBtUartIrq {
-  IOSimpleLock *lock = nullptr;
+  using Slot = PianoBtIrqSlot<IOSimpleLock>;
+  static Slot &slot()
+  {
+    static Slot s;
+    return s;
+  }
+
   IOLock *wakeLock = nullptr;
   void *wakeEvent = nullptr;
-  uintptr_t seVa = 0;
-  bool attached = false, hasSavedSIrqEn = false;
-  uint32_t savedSIrqEn = 0;
-  uint64_t irqCount = 0;
+  bool attached = false;
   PianoBtWakeGate wake;
 
   static uint32_t mmioRd(uintptr_t a)
@@ -134,16 +256,22 @@ struct PianoBtUartIrq {
   {
     wakeLock = wl;
     wakeEvent = we;
-    return (lock = IOSimpleLockAlloc()) != nullptr;
+    return slot().ensureLock([] { return IOSimpleLockAlloc(); });
   }
 
   void destroy()
   {
-    mask(true);
-    if (lock) {
-      IOSimpleLockFree(lock);
-      lock = nullptr;
-    }
+    Slot &s = slot();
+    s.destroy(
+        [] { (void)armcpu_spi_set_enabled(kSpiUart14 + 32u, false); },
+        [](IOSimpleLock *lk) { return IOSimpleLockLockDisableInterrupt(lk); },
+        [](IOSimpleLock *lk, IOInterruptState st) { IOSimpleLockUnlockEnableInterrupt(lk, st); },
+        [](uintptr_t va, uint32_t &saved, bool &hasSaved) {
+          PianoBtGeniIrqOps::disarm([&](uint32_t r) { return mmioRd(va + r); },
+                                    [&](uint32_t r, uint32_t v) { mmioWr(va + r, v); },
+                                    saved, hasSaved);
+        });
+    attached = false;
   }
 
   void kick()
@@ -155,62 +283,80 @@ struct PianoBtUartIrq {
 
   static void onIrq(void *ctx)
   {
-    auto *s = static_cast<PianoBtUartIrq *>(ctx);
-    IOSimpleLockLock(s->lock);
-    if (s->seVa) {
-      PianoBtGeniIrqOps::maskInIsr([&](uint32_t r) { return mmioRd(s->seVa + r); },
-                                   [&](uint32_t r, uint32_t v) { mmioWr(s->seVa + r, v); });
-    }
-    IOSimpleLockUnlock(s->lock);
-    __atomic_add_fetch(&s->irqCount, 1u, __ATOMIC_RELAXED);
-    s->kick();
+    auto *s = static_cast<Slot *>(ctx);
+    s->handleIrq(
+        [](IOSimpleLock *lk) { IOSimpleLockLock(lk); },
+        [](IOSimpleLock *lk) { IOSimpleLockUnlock(lk); },
+        [](uintptr_t va) {
+          PianoBtGeniIrqOps::maskInIsr([&](uint32_t r) { return mmioRd(va + r); },
+                                       [&](uint32_t r, uint32_t v) { mmioWr(va + r, v); });
+        },
+        [](void *owner) { static_cast<PianoBtUartIrq *>(owner)->kick(); });
   }
 
   void mask(bool clearVa)
   {
-    if (!lock) return;
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
-    if (seVa) {
-      PianoBtGeniIrqOps::disarm([&](uint32_t r) { return mmioRd(seVa + r); },
-                                [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); },
-                                savedSIrqEn, hasSavedSIrqEn);
+    Slot &s = slot();
+    IOSimpleLock *lk = __atomic_load_n(&s.lock, __ATOMIC_ACQUIRE);
+    if (!lk) return;
+    const IOInterruptState st = IOSimpleLockLockDisableInterrupt(lk);
+    if (s.seVa) {
+      PianoBtGeniIrqOps::disarm([&](uint32_t r) { return mmioRd(s.seVa + r); },
+                                [&](uint32_t r, uint32_t v) { mmioWr(s.seVa + r, v); },
+                                s.savedSIrqEn, s.hasSavedSIrqEn);
     }
     if (clearVa) {
-      seVa = 0;
-      hasSavedSIrqEn = false;
+      s.seVa = 0;
+      s.hasSavedSIrqEn = false;
     }
-    IOSimpleLockUnlockEnableInterrupt(lock, s);
+    IOSimpleLockUnlockEnableInterrupt(lk, st);
   }
 
   IOReturn bindAndAttach(uintptr_t va, uint32_t &rb)
   {
-    if (!lock) return kIOReturnNotReady;
-    const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
-    seVa = va;
-    hasSavedSIrqEn = false;
-    IOSimpleLockUnlockEnableInterrupt(lock, s);
-    if (attached) return kIOReturnSuccess;
+    Slot &s = slot();
+    IOSimpleLock *lk = __atomic_load_n(&s.lock, __ATOMIC_ACQUIRE);
+    if (!lk) return kIOReturnNotReady;
+    const IOInterruptState st = IOSimpleLockLockDisableInterrupt(lk);
+    s.seVa = va;
+    s.hasSavedSIrqEn = false;
+    s.owner = this;
+    __atomic_store_n(&s.destroyed, 0u, __ATOMIC_RELEASE);
+    const bool alreadyAttached = s.attached;
+    IOSimpleLockUnlockEnableInterrupt(lk, st);
+    if (alreadyAttached) {
+      (void)armcpu_spi_set_enabled(kSpiUart14 + 32u, true);
+      attached = true;
+      return kIOReturnSuccess;
+    }
     uint64_t router = 0;
-    const IOReturn rc = armcpu_spi_attach(kSpiUart14 + 32u, false, onIrq, this, &rb, &router);
-    attached = rc == kIOReturnSuccess;
+    const IOReturn rc = armcpu_spi_attach(kSpiUart14 + 32u, false, onIrq, &s, &rb, &router);
+    if (rc == kIOReturnSuccess) {
+      const IOInterruptState st2 = IOSimpleLockLockDisableInterrupt(lk);
+      s.attached = true;
+      IOSimpleLockUnlockEnableInterrupt(lk, st2);
+      attached = true;
+    }
     return rc;
   }
 
   bool sleepIfIdle(bool canSleep, uint32_t obs, bool rxPending)
   {
+    Slot &s = slot();
     return wake.waitIfIdle(
         canSleep, obs, rxPending,
         [&]() -> bool {
-          if (!lock || !attached) return false;
-          const IOInterruptState s = IOSimpleLockLockDisableInterrupt(lock);
-          const bool ok = seVa != 0 &&
-                          PianoBtGeniIrqOps::arm([&](uint32_t r) { return mmioRd(seVa + r); },
-                                                 [&](uint32_t r, uint32_t v) { mmioWr(seVa + r, v); },
-                                                 savedSIrqEn, hasSavedSIrqEn);
-          IOSimpleLockUnlockEnableInterrupt(lock, s);
+          IOSimpleLock *lk = __atomic_load_n(&s.lock, __ATOMIC_ACQUIRE);
+          if (!lk || !attached) return false;
+          const IOInterruptState st = IOSimpleLockLockDisableInterrupt(lk);
+          const bool ok = !__atomic_load_n(&s.destroyed, __ATOMIC_ACQUIRE) && s.seVa != 0 &&
+                          PianoBtGeniIrqOps::arm([&](uint32_t r) { return mmioRd(s.seVa + r); },
+                                                 [&](uint32_t r, uint32_t v) { mmioWr(s.seVa + r, v); },
+                                                 s.savedSIrqEn, s.hasSavedSIrqEn);
+          IOSimpleLockUnlockEnableInterrupt(lk, st);
           return ok;
         },
-        [&] { return seVa && (mmioRd(seVa + kRxFifoStatus) & kRxWordsMask); },
+        [&] { return s.seVa && (mmioRd(s.seVa + kRxFifoStatus) & kRxWordsMask); },
         [&] { return assert_wait(static_cast<event_t>(wakeEvent), THREAD_UNINT) == THREAD_WAITING; },
         [&] { IOLockUnlock(wakeLock); },
         [&] { thread_block(THREAD_CONTINUE_NULL); },
@@ -221,8 +367,9 @@ struct PianoBtUartIrq {
 
   void publish(IOService *svc) const
   {
+    const Slot &s = slot();
     svc->setProperty("sm8750-bt-irq-active", attached);
-    svc->setProperty("sm8750-bt-irq-count", __atomic_load_n(&irqCount, __ATOMIC_RELAXED), 64);
+    svc->setProperty("sm8750-bt-irq-count", __atomic_load_n(&s.irqCount, __ATOMIC_RELAXED), 64);
   }
 };
 #endif

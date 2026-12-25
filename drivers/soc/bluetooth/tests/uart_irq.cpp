@@ -167,12 +167,42 @@ static void testWakeGateRaceFree()
   assert(arms == 0 && asserts == 0 && blocks == 0 && disarms == 0);
 }
 
+static void testImmortalSlotAfterDestroy()
+{
+  struct FakeLock { int held = 0; };
+  FakeLock lock;
+  sm8750bt::PianoBtIrqSlot<FakeLock> slot;
+  assert(slot.ensureLock([&] { return &lock; }));
+  int ownerSentinel = 1;
+  slot.seVa = 0x1000u;
+  slot.owner = &ownerSentinel;
+  slot.attached = true;
+  bool spiEnabled = true;
+  unsigned masks = 0, kicks = 0, disarms = 0;
+
+  assert(slot.handleIrq([](FakeLock *l) { l->held = 1; }, [](FakeLock *l) { l->held = 0; },
+                        [&](uintptr_t) { ++masks; }, [&](void *) { ++kicks; }));
+  assert(masks == 1 && kicks == 1 && slot.irqCount == 1);
+
+  slot.destroy([&] { spiEnabled = false; },
+               [](FakeLock *l) { l->held = 1; return 0; },
+               [](FakeLock *l, int) { l->held = 0; },
+               [&](uintptr_t, uint32_t &, bool &) { assert(!spiEnabled); ++disarms; });
+  assert(!spiEnabled && disarms == 1 && slot.lock == &lock && slot.seVa == 0 && slot.owner == nullptr && slot.destroyed == 1);
+
+  // Late spurious SPI 461 after destroy() returns cleanly without touching freed lock/owner.
+  assert(!slot.handleIrq([](FakeLock *l) { l->held = 1; }, [](FakeLock *l) { l->held = 0; },
+                         [&](uintptr_t) { ++masks; }, [&](void *) { ++kicks; }));
+  assert(masks == 1 && kicks == 1 && slot.irqCount == 1 && lock.held == 0);
+}
+
 }  // namespace
 
 int main()
 {
   testGeniSIrqNarrowAndFlush();
   testWakeGateRaceFree();
-  std::puts("uart_irq: GENI S_IRQ narrowing and race-free wake gate PASS");
+  testImmortalSlotAfterDestroy();
+  std::puts("uart_irq: GENI S_IRQ narrowing, race-free wake gate, and immortal IRQ slot PASS");
   return 0;
 }
