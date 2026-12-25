@@ -222,7 +222,7 @@ struct DpuModel {
   }
   void wr(uint64_t pa, uint32_t v)
   {
-    if ((pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4) {
+    if ((pa & 3u) || ((pa < kMdp || pa > kMdp + kMdpBytes - 4) && !ubwc::isMdssWord(pa))) {   // as KernelHw
       ++refusedStores;
       return;
     }
@@ -628,6 +628,13 @@ struct Rig {
   {
     f.cfg.level = 4;
     return f.ladder(s, m, identity) && f.state == State::ready;
+  }
+  void letGo()
+  {
+    for (unsigned i = 0; i < sm::kSlots; ++i)
+      if (f.slots.slot[i].key) f.evict(i);
+    for (unsigned i = 0; i < sm::kCursorSlots; ++i)
+      if (f.cursorSlots.slot[i].key) f.evictCursor(i);
   }
 };
 
@@ -1093,7 +1100,7 @@ static void testService()
   q.planes = 2;
   CHECK(r.f.request(q) == kSm8750DpuFlipPlanes);
   q = req(&a);
-  q.version = 7;
+  q.version = kSm8750DpuFlipVersion + 1;
   CHECK(r.f.request(q) == kSm8750DpuFlipVersionMismatch);
   FakeSurface small(0x920000000ull, 2135ull * 12800);
   q = req(&small);
@@ -1346,21 +1353,27 @@ static void testSafety()
     CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.f.st.lateLatches == 1 && r.f.slots.shown != pendingB);
     CHECK(r.f.state == State::ready && r.f.st.latchTimeouts == 1);
   }
-  {   // an SMMU fault at a flip: told, counted, cleared; the frame stays and later flips go on
+  {   // an SMMU fault at a flip: told and cleared, the frame stays and the next ones flip, a compressed one too
     Rig r;
     CHECK(r.ready());
-    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800);
+    FakeSurface a(0x8d0000000ull, 2136ull * 12800), b(0x8e0000000ull, 2136ull * 12800), tiles(0x900000000ull, 27787264);
+    const auto clean = [&] { return !(r.smmu.rd(r.smmu.cb() + sm::kFsr) & sm::kFsrFaults); };
     Sm8750DpuFlipRequest q = req(&a);
     CHECK(r.f.request(q) == kSm8750DpuFlipShown);
     r.smmu.faultAfter = 1;
     q = req(&b);
-    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.state == State::ready && r.f.smmuOn);
-    CHECK(a.refs == 1 && b.refs == 1 && r.f.st.smmuFaults == 1 && r.hw.said("SMMU fault at a flip"));
-    CHECK(!(r.smmu.rd(r.smmu.cb() + sm::kFsr) & sm::kFsrFaults));
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.smmuFaults == 1 && r.hw.said("SMMU fault at a flip"));
+    CHECK(r.f.state == State::ready && clean() && r.f.slots.slot[r.f.slots.shown].key == &b && !r.hw.said("revert"));
+    CHECK(r.f.state == State::ready && r.f.smmuOn && a.refs == 1 && b.refs == 1);
     r.hw.advance(9000);
     CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == b.pages[0] && r.smmu.onlyBankWrites());
+    r.smmu.faultAfter = 1;
+    q = req(&tiles);
+    q.flagsBytes = 0x22000;
+    q.flagsRowBytes = 256;
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.f.st.smmuFaults == 2 && r.f.st.compressedFlips == 1 && clean());
     q = req(&a);
-    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.smmuFaults == 1);
+    CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.st.smmuFaults == 2);
     r.hw.advance(9000);
     CHECK(r.dpu.lastFetch.size() == 4 && r.dpu.lastFetch[0] == a.pages[0] && r.smmu.onlyBankWrites());
   }
@@ -1544,6 +1557,86 @@ static void testCheckSurface()
 
 
 // sm8750-dpu-cadence and sm8750-dpu-clean-threads' portable parts (DpuCadence.h), then the flipper's cadence on the 120 Hz model.
+// A frame of the panel's size as SurfacePixels.h lays it out: the pipes decode it, take a plain one again after it with the boot's
+// words, scale it, and get everything back after a sleep.
+static void testCompressed()
+{
+  Rig r(3);
+  CHECK(r.ready() && r.f.ubwcReady);
+  const uint64_t pipe = kMdp + kPipes[0].base;
+  r.dpu.regs[pipe + kCreqLut0] = 0x11223344;
+  r.f.plainRows[0].capture(r.hw, pipe);
+  const std::map<uint64_t, uint32_t> boot = r.dpu.regs;
+  FakeSurface tiles(0x900000000ull, 27787264), rows(0x910000000ull, 2136ull * 12800);
+  const auto compressed = [&] {
+    Sm8750DpuFlipRequest q = req(&tiles);
+    q.flagsBytes = 0x22000;
+    q.flagsRowBytes = 256;
+    return q;
+  };
+  Sm8750DpuFlipRequest q = compressed();
+  CHECK(checkSurface(q).result == kSm8750DpuFlipShown && checkSurface(q).bytes == 27582464);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched);
+  const uint32_t slot = smmu::slotIova(unsigned(r.f.slots.shown));
+  for (unsigned i = 0; i < 4; ++i) {
+    const uint64_t b = kMdp + kPipes[i].base;
+    const auto is = [&](uint32_t off, uint32_t v) { return r.dpu.rd(b + off) == v; };
+    CHECK(is(kSrc0Addr, slot + 0x22000) && is(kSrc2Addr, slot) && is(kYStride0, 12800) && is(kYStride1, 256));
+    CHECK(is(kSrcFormat, 0x800236ffu) && is(kUnpack, 0x03010002) && (r.dpu.rd(b + kOpMode) & 7) == 1 && is(kUbwcStatic, 0xc0000000u));
+    CHECK(is(kFetchConfig, 0x000c0087) && is(kCdpCntl, 0xf) && is(kCreqLut0, 0x44556677) && is(kCreqLut1, 0x00112233));
+    CHECK(is(kSrcXy, i * (kPanelWidth / 4)));
+  }
+  CHECK(r.dpu.rd(kMdss + 0x144) == 0x103e && r.dpu.rd(kMdss + 0x150) == 4 && r.dpu.rd(kMdss + 0x154) == 1);
+  // A plain frame, then the boot framebuffer.
+  q = req(&rows);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+  const auto plain = [&](unsigned i) {
+    for (const uint32_t off : {kUnpack, kOpMode, kUbwcStatic, kFetchConfig, kCdpCntl, kCreqLut0, kCreqLut1, kSrc2Addr, kYStride1}) {
+      const uint64_t at = kMdp + kPipes[i].base + off;
+      const auto was = boot.find(at);
+      if (r.dpu.rd(at) != (was == boot.end() ? 0 : was->second)) return false;
+    }
+    return true;
+  };
+  for (unsigned i = 0; i < 4; ++i) CHECK(plain(i) && r.dpu.rd(kMdp + kPipes[i].base + kSrcFormat) == 0x000236ffu);
+  q = compressed();
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+  q = req(nullptr);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && plain(0) && r.dpu.rd(pipe + kSrcFormat) == 0x000237ffu);
+  // Scaled: the scaler's pixel extension and the decoder in one word.
+  FakeSurface large(0x920000000ull, 33000000);
+  q = req(&large);
+  q.width = q.sourceWidth = 3200;
+  q.height = q.sourceHeight = 2264;
+  q.rowBytes = 12800;
+  q.flagsRowBytes = 256;
+  q.flagsBytes = 147456;
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown);
+  CHECK((r.dpu.rd(pipe + kOpMode) & (scale::kPixelExtension | 7)) == (scale::kPixelExtension | 1));
+  q = compressed();
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && (r.dpu.rd(pipe + kOpMode) & (scale::kPixelExtension | 7)) == 1);
+  // After a sleep that lost every word.
+  r.dpu.regs = boot;
+  r.f.invalidateCleanEpochs();
+  q = compressed();
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.dpu.rd(pipe + kUnpack) == 0x03010002 && r.dpu.rd(kMdss + 0x144) == 0x103e);
+  // The decoder complains: counted, cleared, the frame stays.
+  r.dpu.regs[pipe + kUbwcError] = 0x21;
+  r.f.watch();
+  CHECK(r.f.st.decodeErrors == 1 && r.dpu.rd(pipe + kUbwcError) == ubwc::kErrorClear && r.f.state == State::ready);
+  // Flags that cannot be this frame's, and a path that fetches by address.
+  q = compressed();
+  q.flagsRowBytes = 192;
+  CHECK(r.f.request(q) == kSm8750DpuFlipStride);
+  q = compressed();
+  q.flagsBytes = 0x21000;
+  CHECK(r.f.request(q) == kSm8750DpuFlipAlign);
+  Rig split(1);
+  CHECK(split.ready() && !split.f.ubwcReady);
+  q = compressed();
+  CHECK(split.f.request(q) == kSm8750DpuFlipFormat);
+}
+
 static void testCadence()
 {
   Hist h;
@@ -1654,7 +1747,7 @@ static void testHiDPIValidation()
   q.height = q.sourceHeight = 2848;
   CHECK(r.f.request(q) == kSm8750DpuFlipSize);
   CHECK(r.f.toBoot(q) == kSm8750DpuFlipShown);
-  r.f.revert("validation test cleanup");
+  r.letGo();
   CHECK(r.hw.liveCookies == 0);
 
   Rig r4(3);
@@ -1667,7 +1760,7 @@ static void testHiDPIValidation()
   CHECK(r4.f.fsr() == 0 && r4.f.underruns() == 0);
   q = req(nullptr);
   CHECK(r4.f.toBoot(q) == kSm8750DpuFlipShown);
-  r4.f.revert("4-pipe validation cleanup");
+  r4.letGo();
   CHECK(r4.hw.liveCookies == 0);
 }
 
@@ -1716,12 +1809,6 @@ static void testVblankOffDelay()
   // Advance 5 frames idle: vsync IRQ turns itself off after 4 idle vsyncs.
   r.hw.advance(5 * 8333);
   CHECK((r.dpu.en & kVsyncIntf1) == 0 && !r.f.vblank.enabled);
-
-  // revert() turns vsync off as well.
-  q = req(&a);
-  CHECK(r.f.request(q) == kSm8750DpuFlipShown && (r.dpu.en & kVsyncIntf1) != 0);
-  r.f.revert("vblank test");
-  CHECK((r.dpu.en & kVsyncIntf1) == 0 && !r.f.vblank.enabled);
 }
 
 static Sm8750DpuCursorRequest curReq(FakeSurface *s, int32_t px, int32_t py, uint32_t w = 64, uint32_t h = 64)
@@ -1745,6 +1832,28 @@ static Sm8750DpuCursorRequest curReq(FakeSurface *s, int32_t px, int32_t py, uin
   c.glyphW = int32_t(w);
   c.glyphH = int32_t(h);
   return c;
+}
+
+// No CPU can copy a compressed frame: it is shown without a cursor the pipe does not take. A plain one is refused and copied.
+static void testCompressedOddCursor()
+{
+  Rig r(3);
+  r.hw.attachIrq();
+  CHECK(r.ready() && r.f.cursorReady && r.f.ubwcReady);
+  FakeSurface tiles(0x900000000ull, 27787264), rows(0x910000000ull, 2136ull * 12800);
+  FakeSurface small(0x8e0000000ull, 64ull * 256), large(0x8e0100000ull, 1024ull * 4096);
+  Sm8750DpuFlipRequest q = req(&tiles);
+  q.flagsBytes = 0x22000;
+  q.flagsRowBytes = 256;
+  q.cursor = curReq(&small, 200, 300);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.f.cursorSlots.shown >= 0);
+  q.cursor = curReq(&large, 200, 300, 1024, 1024);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.f.cursorSlots.shown < 0 && !r.f.cursorCurrent.visible());
+  q.cursor = curReq(&small, 200, 300);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.f.cursorSlots.shown >= 0);
+  q = req(&rows);
+  q.cursor = curReq(&large, 200, 300, 1024, 1024);
+  CHECK(r.f.request(q) == kSm8750DpuFlipSize);
 }
 
 static void testCursorPlane()
@@ -1888,7 +1997,7 @@ static void testCursorPlane()
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.cursorProgrammedValid);
   CHECK(lm6Src(0) == cursor::kNoSource && lm6Src(2) == cursor::kNoSource);
 
-  // 7. toBoot() atomically hides active cursor and restores splash; revert() frees all cookies.
+  // 7. toBoot() atomically hides active cursor and restores splash; every window let go frees its cookie.
   q = req(&d0);
   q.cursor = curReq(&c2, 1564, 200);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && r.f.cursorSlots.shown >= 0);
@@ -1897,7 +2006,7 @@ static void testCursorPlane()
   CHECK(r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
   CHECK(lm6Src(0) == cursor::kNoSource && lm6Src(2) == cursor::kNoSource);
   CHECK((r.dpu.rd(ctl + kCtlPipeActive) & (cursor::kFetchBit[0] | cursor::kFetchBit[1])) == 0);
-  r.f.revert("cursor test cleanup");
+  r.letGo();
   CHECK(r.dpu.refusedStores == 0);
   CHECK(r.hw.liveCookies == 0 && c0.refs == 0 && c1.refs == 0 && c2.refs == 0);
   for (auto &ec : extraCursors) CHECK(ec.refs == 0);
@@ -1943,7 +2052,7 @@ static void testCursorOnlyMoves()
 
   q = req(nullptr);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
-  r.f.revert("cursor-only moves cleanup");
+  r.letGo();
   CHECK(r.dpu.refusedStores == 0);
   CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);
 }
@@ -1985,6 +2094,8 @@ int main(int argc, char **argv)
   testSharedPrepare();
   testCheckSurface();
   testHiDPIValidation();
+  testCompressed();
+  testCompressedOddCursor();
   testCadence();
   testVblankOffDelay();
   testCursorPlane();

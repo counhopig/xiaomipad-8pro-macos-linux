@@ -46,7 +46,7 @@ static void test_pipeline_decomposition(void) {
      * Frame 1 (content 10, fence 100): shown at t=10.0 ms (submit 2.0, gpu 2.5->5.0, prog 3.0, fdone 5.5, flip 6.0->9.8, latch 3800us)
      * Frame 2 (content 11, fence 101): shown at t=18.3 ms (interval 8.3 ms, normal)
      * Frame 3 (content 12, fence 102): shown at t=38.3 ms (interval 20.0 ms, long frame > 16.667 ms)
-     * Frame 4 (content 13, fence 103): shown at t=46.6 ms (interval 8.3 ms, copy fallback shown b=0)
+     * Frame 4 (content 13, fence 103): shown at t=46.6 ms (interval 8.3 ms, copy fallback shown b=2)
      */
     PianoTraceEntry gpu[16];
     memset(gpu, 0, sizeof(gpu));

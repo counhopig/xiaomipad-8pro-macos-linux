@@ -6,7 +6,7 @@ CC_BIN="${CC:-cc}"
 CXX_BIN="${CXX:-c++}"
 WARN="-Wall -Wextra -Werror"
 SAN="${SAN_FLAGS--fsanitize=address,undefined -fno-sanitize-recover=all}"
-FLAGS="$WARN $SAN"
+FLAGS="$WARN $SAN -Idrivers/soc/gpu"
 
 python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/PianoDpuBoard.h"
 
@@ -130,7 +130,7 @@ $CXX_BIN -std=c++20 -O1 -pthread $FLAGS -Idrivers/soc/display \
   drivers/soc/display/tests/swap-timeline.cpp -o "$OUT/swap-timeline"
 "$OUT/swap-timeline"
 
-$CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/gpu -I"drivers/soc/display/NativeGopDisplay" \
+$CXX_BIN -std=c++20 -O1 $FLAGS -Idrivers/soc/display/NativeGopDisplay \
   drivers/soc/display/tests/display-hold.cpp -o "$OUT/display-hold"
 "$OUT/display-hold"
 
@@ -158,7 +158,7 @@ $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -I"drivers/soc/display/Sm8750Dpu" \
   "drivers/soc/display/Sm8750Dpu/tests/dpu_pcc_host.cpp" -o "$OUT/dpu_pcc_host"
 "$OUT/dpu_pcc_host"
 
-$CXX_BIN -std=c++20 -O2 $FLAGS -I"drivers/soc/display/NativeGopDisplay" \
+$CXX_BIN -std=c++20 -O2 $FLAGS -Idrivers/common/include -I"drivers/soc/display/NativeGopDisplay" \
   "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"
 

@@ -35,14 +35,11 @@ constexpr uint32_t fourcc(char a, char b, char c, char d)
 static constexpr uint32_t kFormatBGRA = fourcc('B', 'G', 'R', 'A');
 static constexpr uint32_t kFormatRGhA = fourcc('R', 'G', 'h', 'A');
 static constexpr uint32_t kFormatB3A8 = fourcc('b', '3', 'a', '8');
-// '&BGA': Apple's lossless-compressed spelling of BGRA. macOS 27.3's WindowServer takes it for its framebuffers on the
-// Mac17,11 identity (2026-11-13, ram-k273-desk-dev-s1b: "a frame surface 3200x2136 format 0x26424741 row 3200 ... is not read").
-// Nothing here compresses: the Metal plugin's frontend renders the surface at its planes' addresses and rows, so the rows hold
-// plain BGRA (NativeGopDisplay::openSource reads them as such) — one plane or the macOS 27.3 two-plane layout (plane 0 linear
-// pixels at width * 4, plus a metadata tail).
+// '&BGA': SurfacePixels.h describes plane 0 for the driver and display. UBWC tiles can only be shown by the DPU.
+// Piano also receives plain rows with a metadata tail, which the DPU reads from the first plane.
 static constexpr uint32_t kFormatBGRALossless = fourcc('&', 'B', 'G', 'A');
 
-// The layout a zero-copy flip offers Sm8750Dpu (native-gop-display-flip-lossless=1, docs/drivers/dpu.md §4.1): an '&BGA' surface is
+// The layout a zero-copy flip offers Sm8750Dpu (native-gop-display-flip-lossless=1, docs/drivers/dpu.md §4.1): a linear '&BGA' surface is
 // offered as plain 'BGRA' when its rows span the pixel pitch — plane 0's offset and rows for one or more 4-byte planes, or the
 // top-level offset and rows when no plane accessor is reported and baseRowBytes spans width * 4; every other surface keeps its
 // top-level layout and format, which Sm8750Dpu refuses or takes as before. Sm8750Dpu's checks stay the bounds authority.
@@ -182,6 +179,16 @@ struct Tables {
       xr10[value] = value <= 384 ? 0 : value >= 894 ? 255 : static_cast<uint8_t>((value - 384) * 255 / 510);
   }
 };
+// Apple's spellings for a compressed layout: the pixel format of its plain rows, when it holds such (SurfacePixels.h).
+inline uint32_t plainFormat(uint32_t format)
+{
+  switch (format) {
+  case kFormatBGRALossless: return kFormatBGRA;
+  case fourcc('&', 'R', 'h', 'A'): return kFormatRGhA;
+  case fourcc('&', 'b', '3', '8'): return kFormatB3A8;
+  default: return format;
+  }
+}
 inline bool baseFormat(uint32_t format) {return format == kFormatBGRA || format == kFormatRGhA || format == kFormatB3A8;}
 inline unsigned bytesPerPixel(uint32_t format) {return format == kFormatRGhA ? 8 : 4;}
 
@@ -454,8 +461,6 @@ struct Job {
   Kind kind = kNone;
   bool refresh = false;   // a refresh copy (no swap waits for it)
   bool last = false;      // the countdown's last refresh (tick 30): it runs even after a fence-covered frame
-  bool fenced = false;    // wait for the GPU's fence first
-  uint32_t fence = 0;
   bool flip = false;      // flip mode: a full job may be shown by the DPU itself
   // What of layer 0 the job must compose (damage, 2026-11-12): frameAll, the whole panel (a frame without a dirty region, layer 0
   // off, a forced refresh); else only frameDamage (a frame's dirty region, possibly empty; a cursor job's is empty). A refresh of the
@@ -468,86 +473,18 @@ struct Job {
   int32_t x1 = 0, y1 = 0;
   uint64_t serial = 0;    // the order of the jobs: they run in increasing serials
   uint64_t content = 0;   // unchanged by refresh/retry; one presentation per new swap state
-  uint64_t holdWatermark = 0;   // active GPU display-hold watermark at swap admission (0: none)
 };
-// Per-swap GPU sync state captured at swap_submit() admission time, before IOMobileFramebufferLegacy queues the swap behind an
-// earlier frame's VSync/flip. program_hardware_gated() consumes it by swapID so a delayed program step never captures a later
-// frame's DisplayHold watermark or fence.
-struct SwapSync {
-  uint32_t swapID = 0;
-  bool valid = false;
-  uint64_t holdWatermark = 0;
-  bool fenced = false;
-  uint32_t fence = 0;
-};
-struct SwapSyncTable {
-  static constexpr unsigned kSlots = 16;   // matches NativeGopDisplay::fSubmitTime[16]
-  SwapSync slots[kSlots]{};
-
-  void reset()
-  {
-    for (unsigned i = 0; i < kSlots; ++i) slots[i] = SwapSync{};
-  }
-  void record(uint32_t swapID, uint64_t holdWatermark, bool fenced, uint32_t fence)
-  {
-    if (!swapID || (!holdWatermark && !fenced)) return;
-    SwapSync &s = slots[swapID & (kSlots - 1)];
-    s.swapID = swapID;
-    s.valid = true;
-    s.holdWatermark = holdWatermark;
-    s.fenced = fenced;
-    s.fence = fence;
-  }
-  void cancel(uint32_t swapID)
-  {
-    if (!swapID) return;
-    SwapSync &s = slots[swapID & (kSlots - 1)];
-    if (s.valid && s.swapID == swapID) s = SwapSync{};
-  }
-  bool take(uint32_t swapID, SwapSync *out)
-  {
-    if (!swapID || !out) return false;
-    SwapSync &s = slots[swapID & (kSlots - 1)];
-    if (!s.valid || s.swapID != swapID) return false;
-    *out = s;
-    s = SwapSync{};
-    return true;
-  }
-};
-// Tracks the newest ring-0 GPU fence already waited while draining job.holdWatermark so a merged job carrying both
-// holdWatermark and fenced waits on job.fence iff the hold retired cleanly and ring 0 has not already covered job.fence.
-struct HoldFenceCover {
-  uint32_t waitedRing0 = 0;
-  bool hasRing0 = false;
-
-  void noteWaited(uint32_t ring, uint32_t seqno)
-  {
-    if (ring == 0 && (!hasRing0 || static_cast<int32_t>(seqno - waitedRing0) > 0)) {
-      waitedRing0 = seqno;
-      hasRing0 = true;
-    }
-  }
-  bool needsFence(const Job &job, bool holdRetired) const
-  {
-    return holdRetired && job.fenced && (!hasRing0 || static_cast<int32_t>(job.fence - waitedRing0) > 0);
-  }
-};
-// A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the fence of whichever has one, the
-// union of what both had to compose of layer 0 (the frames merged were never drawn, so each one's change is still to show).
+// A waiting job and a newer one: the newer state, the larger kind, a refresh only if both were, the union of what both had to compose of
+// layer 0 (the frames merged were never drawn, so each one's change is still to show).
 inline Job mergeJobs(const Job &older, const Job &newer)
 {
   Job j = newer;
   if (older.kind > j.kind) j.kind = older.kind;
   j.refresh = older.refresh && newer.refresh;
   j.last = j.refresh && (older.last || newer.last);
-  if (!newer.fenced && older.fenced) {
-    j.fenced = true;
-    j.fence = older.fence;
-  }
   j.overlayChanged = older.overlayChanged || newer.overlayChanged;
   j.frameAll = older.frameAll || newer.frameAll;
   j.frameDamage = j.frameAll ? Rect() : unite(older.frameDamage, newer.frameDamage);
-  if (older.holdWatermark > j.holdWatermark) j.holdWatermark = older.holdWatermark;
   return j;
 }
 struct Slot {   // the copy thread's one waiting job (under the caller's lock)
@@ -710,13 +647,13 @@ inline void addRect(Plan &plan, const Rect &r)
 // 2026-11-12): a frame may be composed from its damage: damage copies are on for the boot, the frame's GPU work was fence-covered (a
 // refresh: the frame on screen was), no whole composition is due. Then a frame whose job knows its damage, on a boot framebuffer that
 // is on the panel and holds the composition, recomposes only that damage and the cursor's old and new rectangles; every other frame
-// the whole panel, as before.
+// the whole panel, as before. flipRetry: in flip mode, a job was left undrawn; its retry (a refresh) is offered to the DPU as it was.
 inline Plan planJob(const PanelState &panel, const Job &job, const Rect &cursor, const Rect &whole, bool damageOk = false,
-                    bool hwCursor = false)
+                    bool hwCursor = false, bool flipRetry = false)
 {
   Plan plan;
   if (job.kind == Job::kNone) return plan;
-  if (panel.flipped && job.refresh) return plan;   // the DPU reads the surface itself every frame
+  if (panel.flipped && job.refresh && !flipRetry) return plan;   // the DPU reads the surface itself every frame
   const bool fullJob = job.kind == Job::kFull;
   if (fullJob || panel.flipped || (!panel.current && job.base)) {
     if (panel.flipped && !fullJob) {
@@ -726,8 +663,8 @@ inline Plan planJob(const PanelState &panel, const Job &job, const Rect &cursor,
         plan.cursorOnlyFlip = true;
       }
     }
-    if (job.flip && !job.refresh && fullJob && job.base && (hwCursor || cursor.empty())) plan.tryFlip = true;
-    plan.cursorForced = !hwCursor && job.flip && !cursor.empty();
+    if ((job.refresh ? flipRetry : job.flip) && fullJob && job.base && (hwCursor || cursor.empty())) plan.tryFlip = true;
+    plan.cursorForced = !hwCursor && (job.flip || flipRetry) && !cursor.empty();
     if (damageOk && fullJob && !job.frameAll && panel.current && !panel.flipped) {
       plan.damage = true;
       plan.frameRect = intersect(job.refresh ? panel.sinceFull : job.frameDamage, whole);
@@ -741,7 +678,7 @@ inline Plan planJob(const PanelState &panel, const Job &job, const Rect &cursor,
     plan.rect[0] = whole;
     plan.count = 1;
     plan.full = true;
-    plan.bootBack = job.flip || panel.flipped;
+    plan.bootBack = job.flip || panel.flipped || flipRetry;
     return plan;
   }
   const Damage damage = cursorDamage(panel.cursor, cursor);
@@ -835,18 +772,13 @@ inline bool refreshNeeded(uint32_t policy, bool covered, bool last)
   return true;
 }
 
-// What the copy thread does with a job (after the fence wait of a fenced one). retired: the job's fence passed (true without one, or
-// when the GPU does not answer). panelFinished: the fence the panel's state needs (the newest drawn or refused swap job's) passed.
-// A frame the GPU is still drawing is never read: the previous composition stays, and the work loop retries on the next ticks.
+// What the copy thread does with a job. finished: the GPU wrote what the job reads (true without a GPU). A frame the GPU is still
+// drawing is never read: the previous composition stays, and the work loop retries on the next ticks.
 enum class Verdict : uint8_t {Draw, NotNeeded, Unfinished};
-inline Verdict verdict(const Job &job, bool retired, uint32_t policy, bool covered, bool panelFinished)
+inline Verdict verdict(const Job &job, bool finished, uint32_t policy, bool covered)
 {
-  if (job.refresh) {
-    if (!panelFinished) return Verdict::Unfinished;
-    return refreshNeeded(policy, covered, job.last) ? Verdict::Draw : Verdict::NotNeeded;
-  }
-  if (job.fenced && !retired) return Verdict::Unfinished;
-  return Verdict::Draw;
+  if (!finished) return Verdict::Unfinished;
+  return job.refresh && !refreshNeeded(policy, covered, job.last) ? Verdict::NotNeeded : Verdict::Draw;
 }
 
 // Flip mode returning to the boot framebuffer on Verdict::Unfinished: pure flip mode never composes into the boot framebuffer, so
@@ -900,7 +832,7 @@ struct Pipeline {
   // countdown; layer 0 off ends it. A new frame with a dirty region (and damage on) names what of layer 0 changed; one without, the
   // first after layer 0 was off (the panel is black then, not the frame before), or layer 0 turned off, needs the whole panel; a cursor
   // change alone, nothing of layer 0.
-  Job swapJob(const SwapLayers &swap, bool fenced, uint32_t fence, bool flip, LayerChange *change)
+  Job swapJob(const SwapLayers &swap, bool flip, LayerChange *change)
   {
     *change = applySwap(layers, swap);
     Job job;
@@ -920,8 +852,6 @@ struct Pipeline {
     if (job.kind == Job::kNone) return job;
     ++content;
     job.overlayChanged = change->overlay;
-    job.fenced = fenced;
-    job.fence = fence;
     job.flip = flip;
     snapshot(job);
     job.serial = ++serial;
@@ -956,7 +886,7 @@ struct Pipeline {
     job->serial = ++serial;
     return true;
   }
-  // A tick while the copy thread left a swap's job undrawn (its fence had not passed): the whole panel again from the current state,
+  // A tick while the copy thread left a swap's job undrawn (the GPU had not finished it): the whole panel again from the current state,
   // drawn once the GPU is done.
   bool retryJob(bool unfinished, Job *job)
   {
