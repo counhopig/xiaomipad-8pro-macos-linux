@@ -81,6 +81,14 @@ class FunctionStarts(unittest.TestCase):
         with self.assertRaises(ValueError):
             collection['shift_function_starts'](uleb([0x7f]) + bytes(1), 1)
 
+    def test_empty_blob_returns_unchanged(self):
+        self.assertEqual(collection['shift_function_starts'](b'', 0x1000), b'')
+        self.assertEqual(collection['shift_function_starts'](bytes(4), -0x1000), bytes(4))
+
+    def test_negative_offset_raises(self):
+        with self.assertRaisesRegex(ValueError, 'underflows'):
+            collection['shift_function_starts'](uleb([0x100, 0x20]) + bytes(2), -0x200)
+
 
 if __name__ == '__main__':
     unittest.main()

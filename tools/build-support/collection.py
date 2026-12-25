@@ -292,7 +292,11 @@ def shift_function_starts(blob, delta):
                 break
             values.append(value)
             value = shift = 0
+    if not values:
+        return blob
     values[0] += delta
+    if values[0] < 0:
+        raise ValueError('shifted function start underflows __TEXT')
     out = bytearray()
     for value in values:
         while value >> 7:
