@@ -23,7 +23,7 @@
 /* Linux drivers/spmi/spmi-pmic-arb.c pmic_arb_wait_for_done (1000 us ceiling). */
 #define PIANO_SPMI_POLL_LIMIT_US    1000U
 
-STATIC EFI_STATUS
+static inline EFI_STATUS
 PianoSpmiWaitChannel(UINTN ChannelBase)
 {
     for (UINTN us = 0; us < PIANO_SPMI_POLL_LIMIT_US; ++us) {
@@ -36,7 +36,7 @@ PianoSpmiWaitChannel(UINTN ChannelBase)
     return EFI_TIMEOUT;
 }
 
-STATIC EFI_STATUS
+static inline EFI_STATUS
 PianoSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
 {
     if (Ppid == 0 || OutApid == NULL) {
@@ -60,7 +60,7 @@ PianoSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
     return EFI_NOT_FOUND;
 }
 
-STATIC EFI_STATUS
+static inline EFI_STATUS
 PianoSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
 {
     if (Apid >= PIANO_SPMI_MAX_APIDS || Value == NULL) {
@@ -75,7 +75,7 @@ PianoSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
     return Status;
 }
 
-STATIC EFI_STATUS
+static inline EFI_STATUS
 PianoSdamWriteVerified8(UINT16 Apid, UINT8 Offset, UINT8 Value)
 {
     if (Apid >= PIANO_SPMI_MAX_APIDS) {
@@ -97,7 +97,7 @@ PianoSdamWriteVerified8(UINT16 Apid, UINT8 Offset, UINT8 Value)
 }
 
 #ifdef STAGE0_SDAM_BYTES
-STATIC int
+static inline int
 PianoSdamIoRead8(VOID *Ctx, stage0_u8 Reg, stage0_u8 *Val)
 {
     UINT16 Apid = *(CONST UINT16 *)Ctx;
@@ -109,14 +109,14 @@ PianoSdamIoRead8(VOID *Ctx, stage0_u8 Reg, stage0_u8 *Val)
     return 0;
 }
 
-STATIC int
+static inline int
 PianoSdamIoWrite8(VOID *Ctx, stage0_u8 Reg, stage0_u8 Val)
 {
     UINT16 Apid = *(CONST UINT16 *)Ctx;
     return EFI_ERROR(PianoSdamWriteVerified8(Apid, (UINT8)Reg, (UINT8)Val)) ? -1 : 0;
 }
 
-STATIC EFI_STATUS
+static inline EFI_STATUS
 PianoSdamInit(struct stage0_sdam_io *Io, UINT16 *ApidSlot)
 {
     if (Io == NULL || ApidSlot == NULL || PIANO_SDAM_PPID == 0 ||
