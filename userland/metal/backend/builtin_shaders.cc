@@ -138,11 +138,13 @@ void print(const char *name, unsigned index, struct blob &blob) {
     printf("};\n");
 }
 
-size_t print(unsigned index, const struct ir3_shader_variant *shader) {
+size_t print(unsigned index, struct ir3_shader_variant *shader) {
     struct blob blob;
     blob_init(&blob);
     ir3_blob_write writer{&blob};
-    writer.variant(shader);
+    const ir3_shader_variant *variant = shader;
+    writer.variant(variant);
+    ralloc_free(shader);
     print("tu_builtin_shader", index, blob);
     const size_t size = blob.size;
     blob_finish(&blob);
@@ -159,11 +161,14 @@ size_t printConversion(struct tu_compiler &compiler, unsigned index, void (*conv
     stages[MESA_SHADER_COMPUTE] = nir;
     tu_shader_key_subgroup_size(&keys[MESA_SHADER_COMPUTE], false, false, nullptr, &compiler);
     tu_preprocess_nir(&compiler, nir, &keys[MESA_SHADER_COMPUTE]);
-    if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
+    if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS) {
+        if (compiled[MESA_SHADER_COMPUTE]) tu_shader_free(compiled[MESA_SHADER_COMPUTE], compiler.alloc);
         return 0;
+    }
     struct blob blob;
     blob_init(&blob);
     tu_shader_write(compiled[MESA_SHADER_COMPUTE], &blob);
+    tu_shader_free(compiled[MESA_SHADER_COMPUTE], compiler.alloc);
     print("adreno_conversion", index, blob);
     const size_t size = blob.size;
     blob_finish(&blob);
@@ -195,6 +200,7 @@ int main() {
     printf("};\n");
 
     const size_t decoder = printConversion(compiler, 0, decode), encoder = printConversion(compiler, 1, encode);
+    tu_compiler_finish(&compiler);
     if (!decoder || !encoder)
         return 1;
     printf("[[maybe_unused]] static const struct { const uint8_t *data; size_t size; } adreno_conversions[] = "   // by adreno::Conversion

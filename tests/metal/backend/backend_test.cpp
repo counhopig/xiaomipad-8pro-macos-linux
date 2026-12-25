@@ -924,6 +924,7 @@ int main(int, char **arguments) {
     device = open(1);
     CHECK(device && open(1) == device && !lost(device));
     CHECK(device->limits.workingSetBytes == 8ull << 30 && device->limits.cachedMemory);
+    CHECK(device->limits.maxBufferBytes == 1ull << 32);   // 32-bit shader offsets, even with a larger kernel allocation limit
     CHECK(hostTime(device, 0) == 5000 && hostTime(device, 19200000) == 24005000);    // a second of both
     std::vector<uint8_t> broken = code("kernel");
     broken.resize(broken.size() / 2);

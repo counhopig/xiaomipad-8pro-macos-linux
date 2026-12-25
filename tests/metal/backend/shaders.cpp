@@ -132,6 +132,7 @@ int main(int, char **arguments) {
         {"kernel", kernelShader(options)},
         {"anysize", anySize(options)},
     };
+    bool ok = true;
     for (const auto &[name, nir] : shaders) {
         const mesa_shader_stage stage = nir->info.stage;
         nir_shader *stages[MESA_SHADER_STAGES] = {};
@@ -145,14 +146,25 @@ int main(int, char **arguments) {
         }
         tu_shader_key_subgroup_size(&keys[stage], false, false, nullptr, &compiler);
         tu_preprocess_nir(&compiler, nir, &keys[stage]);
-        if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
-            return 1;
+        if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS) {
+            if (compiled[stage]) tu_shader_free(compiled[stage], compiler.alloc);
+            ok = false;
+            continue;
+        }
         blob code;
         blob_init(&code);
         tu_shader_write(compiled[stage], &code);
         FILE *file = fopen((std::string(arguments[1]) + "/" + name).c_str(), "wb");
-        fwrite(code.data, 1, code.size, file);
-        fclose(file);
+        if (file) {
+            if (fwrite(code.data, 1, code.size, file) != code.size) ok = false;
+            if (fclose(file)) ok = false;
+        } else {
+            ok = false;
+        }
         printf("%s: %zu bytes, %u instructions\n", name, code.size, compiled[stage]->variant->info.instrs_count);
+        blob_finish(&code);
+        tu_shader_free(compiled[stage], compiler.alloc);
     }
+    tu_compiler_finish(&compiler);
+    return ok ? 0 : 1;
 }
