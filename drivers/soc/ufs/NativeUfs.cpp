@@ -1708,7 +1708,7 @@ static bool hostPowerMaskIrq (const char **why)
       return false;
     }
   }
-  // Bounded wait for an in-flight primary ISR (1000 x 10 us = 10 ms) before gating clocks.
+  // Bounded 10 ms ISR drain (1000 x 10 us, matching Sm8750Irq.h / UsbSpiMux.cpp) before gating clocks.
   for (unsigned i = 0; i < 1000 && __atomic_load_n (&gUfsInIsr, __ATOMIC_SEQ_CST) != 0U; ++i)
     IODelay (10);
   if (__atomic_load_n (&gUfsInIsr, __ATOMIC_SEQ_CST) != 0U) {
@@ -1959,10 +1959,22 @@ bool NativeUfs::startRoot (IOService *provider)
 
 void NativeUfs::stop (IOService *provider)
 {
+  // Reject new submissions and fault tests before masking IRQs or draining async workers.
+  if (gHost.lock) {
+    IOLockLock (gHost.lock);
+    gHost.down = true;
+    gHost.ready = false;
+    IOLockUnlock (gHost.lock);
+  } else {
+    gHost.down = true;
+    gHost.ready = false;
+  }
   const char *why = nullptr;
   hostCpuQosQuiesce ();
   hostAsyncDisarmTimeout ();
   (void) hostPowerMaskIrq (&why);
+  gIrqMode = false;
+  native_ufs_irq_mode = 0;
   if (gTimeoutCall) thread_call_cancel_wait (gTimeoutCall);
   if (gCpuQosCall) thread_call_cancel_wait (gCpuQosCall);
   if (gRecoverCall) thread_call_cancel_wait (gRecoverCall);
@@ -1970,14 +1982,6 @@ void NativeUfs::stop (IOService *provider)
     if (gDeliveryCalls[i]) thread_call_cancel_wait (gDeliveryCalls[i]);
   for (unsigned i = 0; i < kSlots; ++i)
     if (gRequeueCalls[i]) thread_call_cancel_wait (gRequeueCalls[i]);
-  if (gHost.lock) {
-    IOLockLock (gHost.lock);
-    gHost.down = true;
-    gHost.ready = false;
-    IOLockUnlock (gHost.lock);
-  }
-  gIrqMode = false;
-  native_ufs_irq_mode = 0;
   if (fPowerJoined) {
     PMstop ();
     fPowerJoined = false;
