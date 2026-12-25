@@ -4,8 +4,8 @@
 
 The tables come from two pinned GPL sources that are read here for their numeric facts only (no text is copied into the
 header): the OnePlus 13T KGSL (adreno-gpulist.h, adreno_gen8.c, gen8_reg.h; ARCHITECTURE 0.2 K/) and Linux drm/msm
-(a8xx_catalog.c, a8xx_gpu.c; L/). Register names of the Linux tables resolve through the Mesa register export kept in
-this repository (docs/inputs/regs/a8xx_regs.txt, MIT); KGSL names through gen8_reg.h.
+(a8xx_catalog.c, a8xx_gpu.c; L/). Register names of the Linux tables resolve through the Mesa register export in
+A830_HWINIT_SOURCES/regs/a8xx_regs.txt; KGSL names through gen8_reg.h.
 
 What is emitted, and from where (ARCHITECTURE 1.3 #8, 4.8, 4.11 step 10, 4.17 P2):
   non-context registers   --variant kgsl (default): KGSL gen8_0_0_nonctxt_regs; --variant linux: Linux a830_nonctxt_regs
@@ -21,17 +21,16 @@ and compares it byte for byte with the one in the repository (exit 1 on any diff
 """
 import argparse
 import hashlib
+import os
 import re
 import sys
 import textwrap
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SCRATCH = Path('/private/tmp/claude-501/-Users-xiaochoumao-Library-Application-Support-Claude-scratch-workspaces-'
-               '8d57cd08-f137-4208-a8b6-3362ffa35fb5-03638cf4-7c10-4079-a7eb-13992523ab3d-scratch-2026-10-29-ff4716/'
-               '5559c563-618d-4813-9848-be3768908d8c/scratchpad')
-K = SCRATCH / 'design/smmu-cp/dl_kgsl13t'
-L = SCRATCH / 'design/smmu-cp/dl_linux'
+SOURCE_DIR = Path(os.environ.get('A830_HWINIT_SOURCES', ROOT / 'docs/inputs'))
+K = SOURCE_DIR / 'kgsl'
+L = SOURCE_DIR / 'linux'
 SOURCES = {   # name: (default path, pinned sha256)
     'kgsl_gpulist': (K / 'adreno-gpulist.h', '7faff3fd1afc101dd1db984a9ca632ce884e8406fa856d4f60632e281077f3f6'),
     'kgsl_gen8': (K / 'adreno_gen8.c', None),
@@ -39,7 +38,7 @@ SOURCES = {   # name: (default path, pinned sha256)
     'linux_catalog': (L / 'drivers_gpu_drm_msm_adreno_a8xx_catalog.c',
                       'a53ef7a20e0c0c9e765a78b9510efa2039671607b5dde7bbfc82f4521aa74afb'),
     'linux_gpu': (L / 'drivers_gpu_drm_msm_adreno_a8xx_gpu.c', None),
-    'mesa_regs': (ROOT / 'docs/inputs/regs/a8xx_regs.txt', None),
+    'mesa_regs': (SOURCE_DIR / 'regs/a8xx_regs.txt', None),
 }
 OUTPUT = ROOT / 'A830HwInit.h'
 PIPES = {'PIPE_NONE': 0, 'PIPE_BR': 1, 'PIPE_BV': 2, 'PIPE_LPAC': 3, 'PIPE_AQE0': 4, 'PIPE_AQE1': 5,

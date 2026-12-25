@@ -664,6 +664,41 @@ paths = ["drivers/soc/gpu/Sm8750Gpu/board/Sm8750LlccIsland.h", "drivers/soc/gpu/
 run = 'c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/gpu/Sm8750Gpu/board drivers/soc/gpu/Sm8750Gpu/board/tests/test_llcc_island.cpp -o "$OUT/t" && "$OUT/t"'
 
 [[test]]
+name = "gpu-a830-zap"
+paths = ["drivers/soc/gpu/", "drivers/common/scm/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_a830zap'
+
+[[test]]
+name = "gpu-a830-units"
+paths = ["drivers/soc/gpu/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_a830cxgate test_hwinit test_pwrup test_sha256'
+
+[[test]]
+name = "gpu-a830-bringup"
+paths = ["drivers/soc/gpu/Sm8750Gpu/", "drivers/soc/gpu/tests/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_a830cp test_a830gmu test_a830gmufw test_a830headers test_a830hfi test_a830irq test_a830powerstate test_a830smmu test_a830suspend test_a830votes'
+
+[[test]]
+name = "gpu-a830-registers"
+paths = ["drivers/soc/gpu/Sm8750Gpu/adreno830/", "pins/mesa.lock.toml"]
+needs = ["METAL_MESA_SOURCE"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$OUT" test_a830regs'
+
+[[test]]
+name = "gpu-paged-boundaries"
+paths = ["drivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K/", "drivers/soc/gpu/Sm8750Gpu/board/tests/test_paged_boundaries.c"]
+run = '''
+g=drivers/soc/gpu/Sm8750Gpu
+kit="$g/kits/ArmSmmu4K"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$kit" "$g/board/tests/test_paged_boundaries.c" "$kit/ArmSmmu4KPaged.c" -o "$OUT/t" && "$OUT/t"
+'''
+
+[[test]]
+name = "gpu-sm8750-platform"
+paths = ["drivers/soc/gpu/", "drivers/common/scm/"]
+run = 'python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --out "$OUT" test_sm8750_aossqmp test_sm8750_llcc test_sm8750_scm test_sm8750_socinfo test_sm8750_tsens'
+
+[[test]]
 name = "power-battmgr"
 paths = ["drivers/soc/power/protocol/"]
 run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all drivers/soc/power/protocol/Test/battmgr.c drivers/soc/power/protocol/BatteryBattmgr.c -o $OUT/t && $OUT/t"

@@ -3,10 +3,10 @@
 /* A830Zap against a model of the secure world behind SMC #0 and a model of the memory it uses. The model checks every
  * register of every SMC, the order of the whole sequence (metadata written and pushed out before PAS_INIT_IMAGE, the
  * region mapped only after PAS_MEM_SETUP and unmapped right after PAS_AUTH_AND_RESET, the metadata page freed only after
- * success), the exact metadata TZ is handed and the exact bytes in the region at authentication. PKX110's
- * gen80000_zap.mbn is read at test time (never copied into the repository): from $A830_ZAP_MBN, else from the device
- * backup next to the repository; synthetic images cover every refusal. */
+ * success), the exact metadata TZ is handed and the exact bytes in the region at authentication. piano's
+ * gen80000_zap.mbn is read at test time from A830_ZAP_MBN or PIANO_GPU_FW_DIR. Synthetic images cover every refusal. */
 #include "A830Zap.h"
+#include "../../../piano/StockFirmware.h"
 #include "Adreno830Status.h"
 #include "NativeAdrenoSha256.h"
 #include <cstdio>
@@ -28,8 +28,6 @@
 namespace {
 constexpr uint64_t MetaPhys=0x987654000ull;      /* a DRAM page of XNU's window, 4 KiB aligned */
 constexpr uint64_t Region=0x9B09A000ull,RegionBytes=0x2000;
-constexpr uint8_t PinnedSha[32]={0x1a,0xa7,0xaf,0x12,0x0c,0x4e,0xda,0x02,0xa3,0x72,0xc6,0xb1,0x93,0xf4,0xea,0xe9,
-                                 0x27,0x2d,0x92,0xe2,0x49,0x43,0x00,0xa1,0xb9,0xbb,0x0d,0x5a,0xd0,0xd9,0x3c,0x43};
 
 enum Event {EvAlloc,EvBarrier,EvInit,EvMemSetup,EvMap,EvAuth,EvUnmap,EvFree,EvRemote,EvOther};
 
@@ -229,13 +227,11 @@ std::vector<uint8_t> readFile(const std::string &path)
 std::string firmwarePath()
 {
     if(const char *env=std::getenv("A830_ZAP_MBN"))return env;
-    std::string here=__FILE__;                                   /* <repo>/tests/test_a830zap.cpp */
-    const size_t cut=here.rfind("/tests/");
-    if(cut==std::string::npos)return "";
-    return here.substr(0,cut)+"/../一加13T原厂备份/GPU固件/gen80000_zap.mbn";
+    if(const char *dir=std::getenv("PIANO_GPU_FW_DIR"))return std::string(dir)+"/gen80000_zap.mbn";
+    return "";
 }
 
-/* The successful first load of an image laid out like PKX110's: the full register script. */
+/* The successful first load of an image laid out like piano's: the full register script. */
 void scriptSuccess(uint32_t span=0x1000)
 {
     answer(expect(0x42000201,0x82,13,MetaPhys,0,0),0,0);
@@ -249,21 +245,23 @@ int main()
     A830ZapImage image;
     unsigned checks=0;
 
-    /* ---- 1. PKX110's gen80000_zap.mbn, when the device backup is on this machine ---- */
+    /* ---- 1. piano's gen80000_zap.mbn, when supplied ---- */
     const std::string path=firmwarePath();
     const std::vector<uint8_t> real=readFile(path);
     bool haveReal=false;
-    if(!real.empty()) {
+    if(!path.empty()) {
+        CHECK(!real.empty(),"cannot read %s",path.c_str());
         uint8_t digest[32];
         NativeAdrenoSha256::hash(real.data(),real.size(),digest);
-        CHECK(real.size()==12088 && std::memcmp(digest,PinnedSha,32)==0,"%s is not the pinned gen80000_zap.mbn",path.c_str());
+        const auto &pin=piano_stock_firmware::kFiles[3];
+        CHECK(real.size()==pin.length && std::memcmp(digest,pin.digest,32)==0,"%s is not the pinned gen80000_zap.mbn",path.c_str());
         haveReal=true;
         CHECK(A830Zap::parseMdt(real.data(),real.size(),&image)==kIOReturnSuccess,"parse: error %u",image.error);
         CHECK(image.entry==0x1000 && image.phnum==3 && image.header_bytes==0x94 && image.hash_index==2 &&
               image.hash_offset==0x2000 && image.hash_bytes==0xF38 && image.loads==1 && image.load.index==1 &&
               image.load.offset==0x1000 && image.load.paddr==0x1000 && image.load.filesz==0x3B4 && image.load.memsz==0x3B4 &&
               image.load.flags==0x08000007 && image.min_paddr==0x1000 && image.max_paddr==0x2000 && image.span==0x1000 &&
-              image.metadata_bytes==0xFCC && image.relocatable && image.error==A830ZapErrorNone,"PKX110 layout");
+              image.metadata_bytes==0xFCC && image.relocatable && image.error==A830ZapErrorNone,"piano layout");
         std::vector<uint8_t> meta(4096,0xee);
         size_t built=0;
         CHECK(A830Zap::buildMetadata(image,meta.data(),meta.size(),&built)==kIOReturnSuccess && built==0xFCC,"metadata");
@@ -286,7 +284,7 @@ int main()
     /* ---- 2. parseMdt and buildMetadata on synthetic images ---- */
     std::vector<uint8_t> v=synthetic();
     CHECK(A830Zap::parseMdt(v.data(),v.size(),&image)==kIOReturnSuccess && image.span==0x1000 && image.relocatable &&
-          image.metadata_bytes==0xFCC,"synthetic PKX110 shape");
+          image.metadata_bytes==0xFCC,"synthetic piano shape");
     struct Refusal {const char *what;void (*mutate)(std::vector<uint8_t> &);A830ZapError error;};
     const Refusal refusals[]={
         {"short",[](std::vector<uint8_t> &x) {x.resize(51);},A830ZapErrorShort},

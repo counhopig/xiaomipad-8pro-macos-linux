@@ -80,13 +80,9 @@ int main()
         const std::string c="printf '#include \"A830HwInit.h\"\\nint main(void){return (int)A830HwInitNonctxt[0].value-0x101;}\\n' | "
             "${CC:-cc} -std=c11 -Wall -Wextra -Werror -x c -I '"+root+"' - -o /dev/null";
         CHECK(std::system(c.c_str())==0);
-        /* The generator re-derives the tables from the pinned KGSL/Linux sources and compares them byte for byte; the sources
-         * live outside the repository (ARCHITECTURE 0.2 K/, L/), so their absence is reported, not failed. */
-        const std::string check="python3 -I '"+root+"/scripts/derive-a830-hwinit.py' --check >/dev/null 2>&1";
-        const std::string sources="test -f '/private/tmp/claude-501/-Users-xiaochoumao-Library-Application-Support-Claude-scratch-"
-            "workspaces-8d57cd08-f137-4208-a8b6-3362ffa35fb5-03638cf4-7c10-4079-a7eb-13992523ab3d-scratch-2026-10-29-ff4716/"
-            "5559c563-618d-4813-9848-be3768908d8c/scratchpad/design/smmu-cp/dl_kgsl13t/adreno-gpulist.h'";
-        if(std::system(sources.c_str())==0) {
+        /* The optional source check consumes a caller-supplied tree with kgsl/, linux/ and regs/. */
+        if(std::getenv("A830_HWINIT_SOURCES")) {
+            const std::string check="python3 -I '"+root+"/scripts/derive-a830-hwinit.py' --check";
             CHECK(std::system(check.c_str())==0);
             std::printf("NOTE: derive-a830-hwinit.py --check passed against the pinned sources\n");
         } else std::printf("NOTE: pinned KGSL/Linux sources absent; generator check skipped\n");

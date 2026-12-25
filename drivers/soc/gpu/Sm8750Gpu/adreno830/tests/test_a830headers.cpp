@@ -4,7 +4,7 @@
  * headers (board, status block, start steps) and the values ARCHITECTURE 3.2-3.6, 4.6.2, 6.4 and 8.2 fix.
  *  1. This translation unit includes A830Regs.h first (no prerequisite header) in C++ (the runner's dialect); the header's
  *     static assertions are evaluated here, the cross-header ones below.
- *  2. At run time the header is compiled on its own as C11 and as C++17 with xcrun clang (the kernel builds it as gnu17 and
+ *  2. At run time the header is compiled on its own as C11 and as C++17 with the host compiler (the kernel builds it as gnu17 and
  *     gnu++2b; tests/test_a830regs.c checks the Mesa offsets at run time). Without a compiler the run reports SKIP for that
  *     part and fails nothing else.
  * host-test: A830Regs.h */
@@ -40,8 +40,8 @@ static_assert(A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_SW_FUSE_VALUE)==0x1000u &&
               A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_TCM_RET_CNTL)==0xE4u,"S2 fuse reads (ARCH 4.4.2)");
 /* DeviceInfo of ARCHITECTURE 6.4 that S9 publishes. */
 static_assert(A830_GMEM_BASE==0x4000000ull && A830_GMEM_BYTES==0xC00000u && A830_UCHE_TRAP_ADDR==0x1FFFFFFFFF000ull &&
-              A830_GPU_VA_CLIENT_BASE==0x20000000ull && A830_GPU_VA_CLIENT_END_4G-A830_GPU_VA_CLIENT_BASE==0xE0000000ull &&
-              A830_GPU_VA_CLIENT_END_2G-A830_GPU_VA_CLIENT_BASE==0x60000000ull && A830_UBWC_SWIZZLE==6u &&
+              A830_GPU_VA_CLIENT_BASE==0x20000000ull && A830_GPU_VA_CLIENT_END_512G==(1ull<<39) &&
+              A830_GPU_VA_CLIENT_END_512G-A830_GPU_VA_CLIENT_BASE==0x7FE0000000ull && A830_UBWC_SWIZZLE==6u &&
               A830_UBWC_MACROTILE_MODE==1u && A830_UBWC_VERSION==5u && A830_HIGHEST_BANK_BIT==16u,"DeviceInfo (ARCH 6.4)");
 /* The CB0 layout of ARCHITECTURE 4.6.2 (the kernel buffers S4 fills and S6 programs). */
 static_assert(A830_GPU_VA_SQE==0x100000ull && A830_GPU_VA_SQE_BYTES==0x1C000u && A830_GPU_VA_AQE==0x180000ull &&
@@ -51,8 +51,7 @@ static_assert(A830_GPU_VA_SQE==0x100000ull && A830_GPU_VA_SQE_BYTES==0x1C000u &&
 /* Timeouts the orchestrator passes on (ARCHITECTURE 3.4 table). */
 static_assert(A830_T_GX_ON_US==1000u && A830_T_CP_IDLE_US==2000000u && A830_T_FW_INIT_US==100000u && A830_T_OOB_US==100000u &&
               A830_T_HFI_ACK_US==1000000u && A830_T_SELFTEST_US==100000u && A830_T_SCM_US==1000000u,"stage wait limits");
-/* B8 per profile: 100 ms designed (4.7.3), 500 ms annibale (kernel-sequences 5.2 step 4, section 14 row 22). */
-static_assert(A830_T_HFI_INIT_US==100000u && A830_T_HFI_INIT_ANNIBALE_US==500000u,"B8 HFI init limits");
+static_assert(A830_T_HFI_INIT_US==100000u,"B8 HFI init timeout");
 /* SCM, votes and SMMU values S2/S3 use. */
 static_assert(A830_SCM_GPU_INIT_REQ==0x9u && A830_ZAP_PAS_ID==13u && A830_CN0_VOTE_ON==0x60000001u &&
               A830_DDR_BOOT_LEVEL==11u && A830_SMMU_GR0_S2CR(3)==0xC0Cu && A830_SMMU_S2CR_CHECK_MASK==0x030303FFu &&
@@ -61,13 +60,10 @@ static_assert(A830_SCM_GPU_INIT_REQ==0x9u && A830_ZAP_PAS_ID==13u && A830_CN0_VO
 /* The status block and the board structure of ARCHITECTURE 3.5 / 8.2. */
 static_assert(sizeof(Adreno830Status)==576 && Adreno830StatusMagic==0x41383330u && Adreno830BoardMagic==0x41383342u &&
               A830SRunning==15 && A830StageCount==11 && A830ReasonCount==25,"status block and stages (ARCH 8.2, 8.3)");
-static_assert(offsetof(Adreno830Status,hfi_late)==20 && offsetof(Adreno830Status,gmu_general11)==188,
-              "the late HFI drain and GENERAL_11 in the former reserved words (ARCH 8.2)");
-static_assert(Adreno830KnobCount==31 && Adreno830KnobTrace==25 && Adreno830KnobMaxLevel==26 && Adreno830KnobIrq==27 &&
-              Adreno830KnobTtarget==28 && Adreno830KnobScreenOff==29 && Adreno830KnobKopt==30 && Adreno830LevelMax==16 &&
-              Adreno830BinCount==6 && Adreno830LlccWindows==6,
-              "board structure (ARCH 3.5, 3.6; the performance switches pagani-gpu-maxlevel and pagani-gpu-irq, the thermal "
-              "loop's pagani-gpu-ttarget, the board-wide pagani-screenoff, then pagani-gpu-kopt last)");
+static_assert(offsetof(Adreno830Status,reserved0)==20 && offsetof(Adreno830Status,reserved1)==188,
+              "preserve status offsets across the transition to per-device queues");
+static_assert(Adreno830KnobCount==23 && Adreno830KnobTrace==20 && Adreno830KnobIrq==21 && Adreno830KnobScreenOff==22 &&
+              Adreno830LevelMax==16 && Adreno830BinCount==6 && Adreno830LlccWindows==6,"A830 board knob and bin layout");
 static_assert(A830_GMU_INITIAL_LEVEL==2u && A830_GMU_COMMON_LEVELS==11u && A830_DDR_LEVELS==12u,
               "the default level table: GMU level 2 (222 MHz) of 11, 12 DDR levels (ARCH 4.1.4)");
 
@@ -88,12 +84,12 @@ static int compile(const std::string &header,const char *language,const char *st
     const std::string text="#include \""+header+"\"\nint a830_regs_unit_marker;\n";
     if(write(fd,text.data(),text.size())!=ssize_t(text.size())) {close(fd);unlink(unit.c_str());return -1;}
     close(fd);
-    const char *argv[]={"xcrun","clang","-x",language,standard,"-Wall","-Wextra","-Werror","-Wpedantic","-fsyntax-only",unit.c_str(),nullptr};
+    const char *argv[]={"cc","-x",language,standard,"-Wall","-Wextra","-Werror","-Wpedantic","-fsyntax-only",unit.c_str(),nullptr};
     pid_t pid=0;
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
     posix_spawn_file_actions_addopen(&actions,1,"/dev/null",O_WRONLY,0);
-    const int spawned=posix_spawnp(&pid,"xcrun",&actions,nullptr,const_cast<char *const *>(argv),environ);
+    const int spawned=posix_spawnp(&pid,"cc",&actions,nullptr,const_cast<char *const *>(argv),environ);
     posix_spawn_file_actions_destroy(&actions);
     int status=0;
     const int result=spawned?-1:waitpid(pid,&status,0)<0?-1:WIFEXITED(status) && !WEXITSTATUS(status)?0:1;
@@ -120,7 +116,7 @@ int main()
     if(c11>0 || cxx17>0) {std::fprintf(stderr,"A830Regs.h alone: C11 %s, C++17 %s\n",c11?"failed":"ok",cxx17?"failed":"ok");return 1;}
     if(c11<0 || cxx17<0) {
         std::printf("PASS: A830Regs.h standalone in C++ with its static assertions, %u spot values and the cross-header facts; "
-                    "SKIP the C11/C++17 compiles (no xcrun clang)\n",spot);
+                    "SKIP the C11/C++17 compiles (no the host compiler)\n",spot);
         return 0;
     }
     std::printf("PASS: A830Regs.h compiles alone as C11 and C++17 (-Wall -Wextra -Werror -Wpedantic) with its static assertions, "

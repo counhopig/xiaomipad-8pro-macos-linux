@@ -163,20 +163,13 @@ extern "C" uint64_t armcpu_spi_count(uint32_t intid)
     FakeGic::Line *l=gGic.find(intid);
     return l?l->count:0;
 }
-extern "C" IOReturn armcpu_spi_disable(uint32_t intid)
+extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid,bool enabled)
 {
     std::lock_guard<std::mutex> g(gGic.m);
     FakeGic::Line *l=gGic.find(intid);
     if(!l)return kIOReturnBadArgument;
-    ++gGic.disables;l->enabled=false;
-    return kIOReturnSuccess;
-}
-extern "C" IOReturn armcpu_spi_enable(uint32_t intid)
-{
-    std::lock_guard<std::mutex> g(gGic.m);
-    FakeGic::Line *l=gGic.find(intid);
-    if(!l)return kIOReturnBadArgument;
-    ++gGic.enables;l->enabled=true;
+    if(enabled)++gGic.enables;else ++gGic.disables;
+    l->enabled=enabled;
     return kIOReturnSuccess;
 }
 #endif
