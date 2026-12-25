@@ -5,7 +5,7 @@
 
 **Build native macOS for Xiaomi Pad 8 Pro (SM8750 / `piano`) with x86_64 Linux and Docker**
 
-![version](https://img.shields.io/badge/version-1.3.1-brightgreen)
+![version](https://img.shields.io/badge/version-1.3.2-brightgreen)
 ![board](https://img.shields.io/badge/board-Xiaomi%20Pad%208%20Pro%20%28piano%29-blue)
 ![status](https://img.shields.io/badge/macOS%2027.3-Native%20Metal%20V2-brightgreen)
 ![build](https://img.shields.io/badge/build-Pure%20Linux%20%2B%20Docker-informational)
