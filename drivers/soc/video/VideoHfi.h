@@ -266,19 +266,24 @@ struct Reply {
 inline bool parse(const uint32_t *buf, uint32_t bytes, Reply &r)
 {
   ++r.headers;
-  if (bytes < kHfiHeaderBytes + kHfiPacketBytes || buf[0] != bytes || buf[0] < kHfiHeaderBytes + kHfiPacketBytes) {
+  if (bytes < kHfiHeaderBytes + kHfiPacketBytes || bytes > kHfiCorePacketBytes ||
+      buf[0] != bytes || buf[0] < kHfiHeaderBytes + kHfiPacketBytes) {
     ++r.malformed;
     return false;
   }
   const uint32_t count = buf[7];
+  if (count > (bytes - kHfiHeaderBytes) / kHfiPacketBytes) {
+    ++r.malformed;
+    return false;
+  }
   uint32_t at = kHfiHeaderBytes;
   for (uint32_t i = 0; i < count; ++i) {   // validate_hdr_packet: every packet within the 4 KiB response buffer and the message
-    if (at + kHfiPacketBytes > bytes) {
+    if (kHfiPacketBytes > bytes - at) {
       ++r.malformed;
       return false;
     }
     const uint32_t size = buf[at / 4];
-    if (size < kHfiPacketBytes || (size & 3) || at + size > bytes) {
+    if (size < kHfiPacketBytes || (size & 3) || size > bytes - at) {
       ++r.malformed;
       return false;
     }
@@ -290,7 +295,15 @@ inline bool parse(const uint32_t *buf, uint32_t bytes, Reply &r)
   }
   at = kHfiHeaderBytes;
   for (uint32_t i = 0; i < count; ++i) {
+    if (kHfiPacketBytes > bytes - at) {
+      ++r.malformed;
+      return false;
+    }
     const uint32_t *p = buf + at / 4, size = p[0], type = p[1], flags = p[2];
+    if (size < kHfiPacketBytes || (size & 3) || size > bytes - at) {
+      ++r.malformed;
+      return false;
+    }
     ++r.packets;
     if ((flags & kHfiFwSystemError) || (type > kHfiSysErrorBegin && type < kHfiSysErrorEnd)) {
       r.sysError = true;

@@ -1137,6 +1137,7 @@ extern "C" int sm8750_video_native_submit(uint32_t sid, const uint8_t *bytes, ui
       !codec::normalized(bytes, size, *format, &pic)) return -22;
   const bool expectNoShow = (format->isAv1() || format->isVp9()) && !pic.showFrame;
   CoreHold hold;
+  if (gSystemSleeping || gBringup.residentCollapsed) return -35;
   NativeOwner *owner = decoder(sid);
   if (!owner || !owner->prepared || owner->error || !owner->config.same(*format) ||
       size > owner->lease.layout.inputBytes()) return -22;
@@ -1163,6 +1164,7 @@ extern "C" int sm8750_video_native_poll(uint32_t sid,native::Frame *frame)
 {
   if (!frame || !gCoreLock) return -22;
   CoreHold hold;
+  if (gSystemSleeping || gBringup.residentCollapsed) return -35;
   NativeOwner *owner = decoder(sid);
   if (!owner) return -22;
   NativeOwner &o = *owner;
@@ -1634,6 +1636,7 @@ extern "C" int sm8750_video_native_enc_submit_input(uint32_t sid, uint32_t index
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gSystemSleeping || gBringup.residentCollapsed) return -35;
   NativeEncOwner *o = encoder(sid);
   return o ? o->tx.submitInput(index, token, forceKeyFrame, dynamicBitrate, dynamicGop, dynamicColorInfo) : -22;
 }
@@ -1642,6 +1645,7 @@ extern "C" int sm8750_video_native_enc_poll(uint32_t sid, native::EncOutput *out
 {
   if (!gCoreLock) return -22;
   CoreHold hold;
+  if (gSystemSleeping || gBringup.residentCollapsed) return -35;
   NativeEncOwner *owner = encoder(sid);
   if (!owner) return -22;
   auto &o = *owner;

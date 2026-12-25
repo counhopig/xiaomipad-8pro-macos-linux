@@ -2052,6 +2052,22 @@ static void testPackets()
   hfi::Reply bad;
   a[8] = 200;   // a packet past the message's end
   CHECK(!hfi::parse(a, 64, bad) && bad.malformed == 1);
+  // 32-bit wrap attempts: at + size must never wrap below bytes, and count must be bounded.
+  hfi::Reply wrap;
+  a[7] = 1;
+  a[8] = 0xffffffe0u;   // 32 + 0xffffffe0 == 0 mod 2^32
+  CHECK(!hfi::parse(a, 64, wrap) && wrap.malformed == 1);
+  hfi::Reply wrap2;
+  a[8] = 0xfffffffcu;
+  CHECK(!hfi::parse(a, 64, wrap2) && wrap2.malformed == 1);
+  hfi::Reply hugeCount;
+  a[7] = 0xffffffffu;
+  a[8] = 32;
+  CHECK(!hfi::parse(a, 64, hugeCount) && hugeCount.malformed == 1);
+  hfi::Reply tooBig;
+  uint32_t big[16] = {kHfiCorePacketBytes + 4, 0, 5, 0, 0, 0, 0, 1};
+  CHECK(!hfi::parse(big, kHfiCorePacketBytes + 4, tooBig) && tooBig.malformed == 1);
+  a[7] = 1;
   a[8] = 32;
   a[0] = 60;
   CHECK(!hfi::parse(a, 64, bad));

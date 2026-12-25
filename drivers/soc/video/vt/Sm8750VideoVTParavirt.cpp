@@ -81,6 +81,10 @@ static void captureMessage(const uint8_t *bytes, uint32_t length, uint32_t direc
         if (captureKeys[i].dir == direction && captureKeys[i].type == type) { dup = true; break; }
     if (!dup && cur < CaptureEntries) {
         uint8_t *region = static_cast<uint8_t *>(capture->getBytesNoCopy());
+        if (!region) {
+            IOLockUnlock(captureLock);
+            return;
+        }
         uint8_t *slot = region + cur * CaptureBytes;
         const uint32_t kept = length < CaptureBytes - 8 ? length : CaptureBytes - 8;
         memcpy(slot + 4, &direction, 4);
@@ -167,13 +171,13 @@ bool AppleVideoToolboxParavirtualizationUserClient::initWithTask(task_t task, vo
 
 bool AppleVideoToolboxParavirtualizationUserClient::start(IOService *provider) {
     if (!super::start(provider)) return false;
-    droidvm_vtpv_opens = droidvm_vtpv_opens + 1;
+    __atomic_fetch_add(&droidvm_vtpv_opens, 1u, __ATOMIC_RELAXED);
     host = droidvm_vthost_client_open(this, sendToGuest, owner, ownerPid);
     return host != nullptr;
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::clientClose() {
-    droidvm_vtpv_closes = droidvm_vtpv_closes + 1;
+    __atomic_fetch_add(&droidvm_vtpv_closes, 1u, __ATOMIC_RELAXED);
     IOLockLock(lock);
     void *closing = host;
     host = nullptr;
@@ -243,7 +247,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, u
 IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length, const uint64_t *surfaces, unsigned count,
                                                                uint64_t *status) {
     if (!send || length < HeaderBytes || length > capacity || length > MaxSendBytes) {
-        droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
+        __atomic_fetch_add(&droidvm_vtpv_refused, 1u, __ATOMIC_RELAXED);
         IOLog("Sm8750VideoVT V5c: send-event decision envelope-rejected status %08x\n",kIOReturnBadArgument);
         return kIOReturnBadArgument;
     }
@@ -264,7 +268,11 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     bool owned = checked.type == vtwire::cc("decs") || checked.type == vtwire::cc("encs");
     for (unsigned i = 0; i < uuidCount; ++i) if (!memcmp(uuids[i], checked.uuid, 16)) owned = true;
     if (!owned) { IOLog("Sm8750VideoVT V5c: send-event request %llu decision uuid-rejected status %08x\n",checked.request,kIOReturnNotPermitted);IOFree(bytes, length); return kIOReturnNotPermitted; }
-    const uint32_t seq = droidvm_vtpv_messages;
+    uint32_t ids[MaxSurfaces];
+    unsigned surfaceCount = 0;
+    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) ids[surfaceCount++] = uint32_t(surfaces[i]);
+    if (captureLock) IOLockLock(captureLock);
+    const uint32_t seq = __atomic_fetch_add(&droidvm_vtpv_messages, 1u, __ATOMIC_RELAXED);
     droidvm_vtpv_record &r = droidvm_vtpv_log[seq % LogEntries];
     r.seq = seq;
     r.pid = uint32_t(ownerPid);
@@ -273,20 +281,18 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::message(uint64_t length,
     r.flags = big32(bytes + 12);
     memcpy(r.uuid, bytes + 16, sizeof r.uuid);
     r.request = big64(bytes + 32);
-    r.surface_count = 0;
-    for (unsigned i = 0; i < count && i < MaxSurfaces && surfaces[i]; ++i) r.surfaces[r.surface_count++] = uint32_t(surfaces[i]);
+    r.surface_count = surfaceCount;
+    for (unsigned i = 0; i < surfaceCount; ++i) r.surfaces[i] = ids[i];
     memset(r.payload, 0, sizeof r.payload);
     memcpy(r.payload, bytes + HeaderBytes, length - HeaderBytes < sizeof r.payload ? length - HeaderBytes : sizeof r.payload);
+    if (captureLock) IOLockUnlock(captureLock);
     captureMessage(bytes, uint32_t(length), 0);
-    droidvm_vtpv_messages = seq + 1;
-    uint32_t ids[MaxSurfaces];
-    for (unsigned i = 0; i < r.surface_count; ++i) ids[i] = r.surfaces[i];
-    const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, r.surface_count) : -1;
+    const int rc = host ? droidvm_vthost_message(host, bytes, uint32_t(length), ids, surfaceCount) : -1;
     if (!host || rc)
         IOLog("Sm8750VideoVT V5c: send-event request %llu flags %u decision %s status %d\n",checked.request,checked.flags,host?"host-transport-rejected":"host-closed",rc);
     IOFree(bytes, length);
     *status = uint64_t(int64_t(rc));
-    if (rc) droidvm_vtpv_refused = droidvm_vtpv_refused + 1;
+    if (rc) __atomic_fetch_add(&droidvm_vtpv_refused, 1u, __ATOMIC_RELAXED);
     return kIOReturnSuccess;
 }
 
@@ -297,14 +303,14 @@ bool AppleVideoToolboxParavirtualizationUserClient::sendToGuest(void *transport,
     IOLockLock(self->sendLock);
     const bool sent = self->queue && self->queue->enqueue(const_cast<uint8_t *>(bytes), size);
     IOLockUnlock(self->sendLock);
-    if (sent) droidvm_vtpv_sent = droidvm_vtpv_sent + 1;
-    else { droidvm_vtpv_dropped = droidvm_vtpv_dropped + 1; IOLog("Sm8750VideoVT V5a: transport DROP size %u\n", size); }
+    if (sent) __atomic_fetch_add(&droidvm_vtpv_sent, 1u, __ATOMIC_RELAXED);
+    else { __atomic_fetch_add(&droidvm_vtpv_dropped, 1u, __ATOMIC_RELAXED); IOLog("Sm8750VideoVT V5a: transport DROP size %u\n", size); }
     return sent;
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                                        IOExternalMethodDispatch *, OSObject *, void *) {
-    if (selector < 8) droidvm_vtpv_selectors[selector] = droidvm_vtpv_selectors[selector] + 1;
+    if (selector < 8) __atomic_fetch_add(&droidvm_vtpv_selectors[selector], 1u, __ATOMIC_RELAXED);
     IOReturn result = kIOReturnUnsupported;
     IOLockLock(lock);
     switch (selector) {
@@ -321,7 +327,7 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
             if (found == uuidCount) {
               if (uuidCount == 32) { result = kIOReturnNoResources; break; }
               memcpy(uuids[uuidCount++], a->structureInput, 16);
-              droidvm_vtpv_uuids = droidvm_vtpv_uuids + 1;
+              __atomic_fetch_add(&droidvm_vtpv_uuids, 1u, __ATOMIC_RELAXED);
             }
           } else {
             if (!sm8750video::vtparavirt::removeUuid(uuids, uuidCount, static_cast<const uint8_t *>(a->structureInput))) {
@@ -350,9 +356,13 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::externalMethod(uint32_t 
 }
 
 IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort(mach_port_t port, UInt32 type, io_user_reference_t) {
-    droidvm_vtpv_notify_calls = droidvm_vtpv_notify_calls + 1;
-    droidvm_vtpv_notify_type = type;
-    if (type != 0) { droidvm_vtpv_notify_result = kIOReturnBadArgument; return kIOReturnBadArgument; }
+    __atomic_fetch_add(&droidvm_vtpv_notify_calls, 1u, __ATOMIC_RELAXED);
+    __atomic_store_n(&droidvm_vtpv_notify_type, type, __ATOMIC_RELAXED);
+    if (type != 0) {
+        if (port != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(port);
+        __atomic_store_n(&droidvm_vtpv_notify_result, uint32_t(kIOReturnBadArgument), __ATOMIC_RELAXED);
+        return kIOReturnBadArgument;
+    }
     IOLockLock(lock);
     const IOReturn result = IOReturn(sm8750video::vtparavirt::registerPort(
         queue, queueMap,
@@ -367,7 +377,8 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
         },
         kIOReturnSuccess, kIOReturnNotReady));
     IOLockUnlock(lock);
-    droidvm_vtpv_notify_result = uint32_t(result);
+    if (result != kIOReturnSuccess && port != MACH_PORT_NULL) IOUserClient::releaseNotificationPort(port);
+    __atomic_store_n(&droidvm_vtpv_notify_result, uint32_t(result), __ATOMIC_RELAXED);
     if(result)IOLog("Sm8750VideoVT V5a: notification type %u pid %d status %08x\n", type, ownerPid, result);
     return result;
 }
@@ -380,14 +391,30 @@ static int publish(void) {
                                                                IOOptionBits(kIOMemoryPhysicallyContiguous),
                                                                CaptureEntries * CaptureBytes, 0x0000fffffffff000ULL);
     captureLock = IOLockAlloc();
+    bool capturePrepared = false;
     if (capture) {
-        bzero(capture->getBytesNoCopy(), CaptureEntries * CaptureBytes);
-        droidvm_vtpv_capture_pa = capture->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+        if (capture->prepare(kIODirectionInOut) == kIOReturnSuccess) {
+            capturePrepared = true;
+            void *buf = capture->getBytesNoCopy();
+            if (buf) {
+                bzero(buf, CaptureEntries * CaptureBytes);
+                droidvm_vtpv_capture_pa = capture->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+            } else {
+                capture->complete();
+                capturePrepared = false;
+                OSSafeReleaseNULL(capture);
+                droidvm_vtpv_capture_pa = 0;
+            }
+        } else {
+            OSSafeReleaseNULL(capture);
+            droidvm_vtpv_capture_pa = 0;
+        }
     }
     IOService *resources = IOService::getResourceService();
     AppleVideoToolboxParavirtualizationDriver *driver = OSTypeAlloc(AppleVideoToolboxParavirtualizationDriver);
     if (!driver || !resources || !driver->init() || !driver->attach(resources)) {
         OSSafeReleaseNULL(driver);
+        if (capturePrepared && capture) capture->complete();
         OSSafeReleaseNULL(capture);
         droidvm_vtpv_capture_pa = 0;
         if (captureLock) {
@@ -399,6 +426,7 @@ static int publish(void) {
     if (!driver->start(resources)) {
         driver->detach(resources);
         driver->release();
+        if (capturePrepared && capture) capture->complete();
         OSSafeReleaseNULL(capture);
         droidvm_vtpv_capture_pa = 0;
         if (captureLock) {
