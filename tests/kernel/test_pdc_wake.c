@@ -13,11 +13,12 @@ test_pdc_ranges_and_spicfg(void)
 {
 	assert(sm8750_tlmm_gpio_to_pdc_pin(80u) == 122u);
 	assert(sm8750_tlmm_gpio_to_pdc_pin(97u) == 0u);
-	assert(sm8750_tlmm_gpio_to_pdc_pin(96u) == 129u);
+	assert(sm8750_tlmm_gpio_to_pdc_pin(95u) == 128u);
+	assert(sm8750_tlmm_gpio_to_pdc_pin(96u) == 0u);
 	assert(sm8750_pdc_pin_to_intid(1u) == 778u);
 	assert(sm8750_pdc_pin_to_intid(122u) == 665u);
 	assert(sm8750_pdc_pin_to_intid(100u) == 643u);
-	assert(sm8750_pdc_pin_to_intid(129u) == 672u);
+	assert(sm8750_pdc_pin_to_intid(128u) == 671u);
 	assert(sm8750_pdc_pin_to_intid(999u) == 0u);
 
 	uint32_t off = 0u, mask = 0u;

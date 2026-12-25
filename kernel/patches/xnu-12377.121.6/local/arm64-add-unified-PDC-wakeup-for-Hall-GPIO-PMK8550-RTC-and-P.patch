@@ -54,8 +54,8 @@ index 0000000..14e2a60
 +#define SM8750_PDC_HALL_GPIO         80u           /* sm8750-xiaomi-piano.dts switch-lid gpio80 */
 +#define SM8750_PDC_HALL_PIN          122u          /* linux drivers/pinctrl/qcom/pinctrl-sm8750.c { 80, 122 } */
 +#define SM8750_PDC_HALL_INTID        665u          /* linux arch/arm64/boot/dts/qcom/sm8750.dtsi qcom,pdc-ranges <98 609 32>: 609 + (122 - 98) + 32 = 665 */
-+#define SM8750_PDC_KBD_GPIO          96u
-+#define SM8750_PDC_KBD_PIN           129u          /* pinctrl-sm8750.c { 96, 129 } */
++#define SM8750_PDC_KBD_GPIO          95u           /* sm8750-xiaomi-piano.dts WN8030 status gpio95 */
++#define SM8750_PDC_KBD_PIN           128u          /* pinctrl-sm8750.c { 95, 128 }, INTID 671 */
 +
 +/* Hall switch contact bounce filter (drivers/input/keyboard/gpio_keys.c) */
 +#define PIANO_HALL_DEBOUNCE_US      5000u
