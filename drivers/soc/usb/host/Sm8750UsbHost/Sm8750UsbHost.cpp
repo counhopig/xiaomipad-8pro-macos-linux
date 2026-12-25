@@ -28,8 +28,8 @@
 //                    stream 0x40 identity-mapped write-back (SmmuIdentity.h) for coherency; the host stack's resource gate
 //                    Sm8750UsbHostStack published first (the stack is linked only with SM8750_USBHOST_STACK=1, and its
 //                    IOResources personalities wait for that gate). With sm8750-usbhost-a2=1 the client is **our own**
-//                    Sm8750XhciHost instead (path A2: package/Sm8750XhciHost, three overrides of the collection's AppleUSBXHCI -
-//                    always-on power, and the 64-bit register read/write pair a DWC3 needs; linked with SM8750_USBHOST_A2=1,
+//                    Sm8750XhciHost instead (path A2: package/Sm8750XhciHost, four overrides of the collection's AppleUSBXHCI -
+//                    always-on power, slot 395 primary interrupt drain, and the 64-bit register read/write pair a DWC3 needs; linked with SM8750_USBHOST_A2=1,
 //                    whose collection has no A1 personality, so only one client can ever match the nub).
 // Levels 5 and 6 refuse while Sm8750Dwc3 owns the controller (sm8750-usb >= 2), except level 5 with sm8750-usbhost-back=S and a
 // sm8750-usb-delay that starts Sm8750Dwc3's takeover at least 30 s after the host session ends (a hand-off by time, no Sm8750Dwc3 code).
@@ -141,8 +141,8 @@ void readArgs()
   if (gArgs.attach > 3) gArgs.attach = 1;
   gArgs.irq = bootArg("sm8750-usbhost-irq", 1) != 0;
   gArgs.probe = bootArg("sm8750-usbhost-probe", 1) != 0;
-  // sm8750-usbhost-a2=1 (level 6): the controller class is our own Sm8750XhciHost (path A2: three overrides of the collection's
-  // AppleUSBXHCI, docs/drivers/usb-host.md §5.4), linked only into a SM8750_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
+  // sm8750-usbhost-a2=1 (level 6): the controller class is our own Sm8750XhciHost (path A2: four overrides of the collection's
+  // AppleUSBXHCI incl. slot 395, docs/drivers/usb-host.md §5.4), linked only into a SM8750_USBHOST_A2=1 collection. 0: Apple's class itself (A1).
   gArgs.a2 = bootArg("sm8750-usbhost-a2", 0) != 0;
   gArgs.handoff = bootArg("sm8750-usbhost-handoff", 0);   // levels 3/4: 0 the decision only, 5 host with our probe, 6 with Apple's xHCI
   if (gArgs.handoff != 5 && gArgs.handoff != 6) gArgs.handoff = 0;
@@ -1282,7 +1282,7 @@ void traceBoot(IOService *self)
   gTraceTick = thread_call_allocate(traceTick, nullptr);
 }
 
-// The controller class level 6 attaches to the nub: Apple's own (path A1) or our three-override subclass (path A2,
+// The controller class level 6 attaches to the nub: Apple's own (path A1) or our four-override subclass (path A2,
 // sm8750-usbhost-a2=1; docs/drivers/usb-host.md §5.4), each with the kext that defines it.
 const char *controllerClass() { return gArgs.a2 ? "Sm8750XhciHost" : "AppleUSBXHCI"; }
 const char *controllerKext() { return gArgs.a2 ? "org.piano.driver.Sm8750XhciHost" : "com.apple.driver.usb.AppleUSBXHCI"; }
@@ -2238,6 +2238,12 @@ IOService *Sm8750UsbHost::probe(IOService *provider, SInt32 *score)
 bool Sm8750UsbHost::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  static volatile uint32_t gStarted = 0;
+  uint32_t expectedStart = 0;
+  if (!__atomic_compare_exchange_n(&gStarted, &expectedStart, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLog("Sm8750UsbHost: duplicate start() refused\n");
+    return false;
+  }
   note("start: sm8750-usbhost=%u delay=%u xhci=%u qmp=%u spmi=%u watch=%u period=%u (DWC3 %#llx, QMP %#llx)",
        gArgs.level, gArgs.delay, gArgs.xhci, gArgs.qmp, gArgs.spmi, gArgs.watch, gArgs.period, (unsigned long long)kXhci,
        (unsigned long long)kQmp);
@@ -2274,8 +2280,8 @@ bool Sm8750UsbHost::start(IOService *provider)
   } else {
     note("level %u: %s; back=%u csr=%u utmi=%u reset=%u smmu=%u slots=%u%s", gArgs.level,
          gArgs.level == 5 ? "host mode with our own xHCI probe (writes the core, its glue and the xHCI; polled)"
-                          : gArgs.a2 ? "host mode with our Sm8750XhciHost on Sm8750UsbHostNub (path A2: three overrides of the "
-                                       "collection's AppleUSBXHCI)"
+                          : gArgs.a2 ? "host mode with our Sm8750XhciHost on Sm8750UsbHostNub (path A2: four overrides of the "
+                                       "collection's AppleUSBXHCI incl. slot 395)"
                                      : "host mode with Apple's AppleUSBXHCI on Sm8750UsbHostNub (path A1: no subclass)",
          gArgs.back, gArgs.csr, gArgs.utmi, gArgs.reset, gArgs.smmu, gArgs.slots, gArgs.level == 6 ? "" : "");
     if (gArgs.level == 6)

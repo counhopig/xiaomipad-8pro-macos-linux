@@ -1387,6 +1387,12 @@ IOService *Sm8750Camera::probe(IOService *provider, SInt32 *score)
 bool Sm8750Camera::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  static volatile uint32_t gStarted = 0;
+  uint32_t expectedStart = 0;
+  if (!__atomic_compare_exchange_n(&gStarted, &expectedStart, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLog("Sm8750Camera: duplicate start() refused\n");
+    return false;
+  }
   sm8750_rsc_irq_start();
   note("start: piano-camera=%u sensor=%u rear-bus=%s mclk24=%u cci=%u kHz i2c-half=%u us pull=%u blind=%u hold=%u ms stop=%u cycles=%u "
        "delay=%u s; survey cc=%u mclkcc=%u blocks=%u qup=%u spmi=%u smmu=%u; votes=%u mmcx-floor=%#x ae=%u target=%u",

@@ -3,7 +3,7 @@
 // kernel (docs/drivers/wifi.md §13.2). New code for this repository.
 //
 // The path: /private/var/db/sm8750-wifi/profile (root:wheel, mode 600, directory 700; the owner places it, never a repository)
-// is read once at boot by /usr/local/libexec/sm8750-wifi-join (the LaunchDaemon com.unixnu.sm8750-wifi-join), which packs it into
+// is read once at boot by /usr/local/libexec/sm8750-wifi-join (the LaunchDaemon org.piano.sm8750-wifi-join), which packs it into
 // the structure below and writes it into the sysctl machdep.sm8750_wifi_join — root only (no CTLFLAG_ANYBODY), never an argument
 // on a command line — and then wipes its own copy. A read of the sysctl returns a status line with lengths only. The kernel
 // keeps the profile in its own memory and clears it when the radio stops; no byte of a name, an address or a passphrase is

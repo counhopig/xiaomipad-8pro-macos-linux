@@ -830,6 +830,12 @@ bool PianoTouch::step(int32_t n, const char *what)
 bool PianoTouch::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  static volatile uint32_t gStarted = 0;
+  uint32_t expectedStart = 0;
+  if (!__atomic_compare_exchange_n(&gStarted, &expectedStart, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLog("PianoTouch: duplicate start() refused\n");
+    return false;
+  }
   note("start: piano-touch=%u (%s), stop %u, bus %u (%s), %u kHz, seirq %u, smmu %u, loopback %u, mode %u, baseline %u, stylus %s, "
        "threshold %u, flip %s, poll %u ms, idle %u ms (%s), irq %u, noedge %u ms; firmware BOE %llu bytes, CSOT %llu bytes",
        gArgs.level,

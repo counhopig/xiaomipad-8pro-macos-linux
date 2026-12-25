@@ -2,9 +2,8 @@
 // Sm8750Gpu's IOKit side (k27 native kext, tooling/k27/kext/Sm8750Gpu.json):
 //  - Sm8750Gpu, matched on the platform expert like Sm8750Dwc3/Sm8750Power: probe() declines unless sm8750-gpu=N is given, so without
 //    the boot argument nothing is mapped, read or published. N=1: the read-only survey (Sm8750GpuSurvey.cpp) around the driver's S0,
-//    which only reads (pins, cmd-db, SMEM, the speed-bin fuse); N=2: the staged bring-up S1..S10 (Adreno830Start.cpp) in polled mode
-//    (no interrupt is attached: the k27 KC has no armcpu_spi_enable/disable, the driver's weak defaults refuse the attach and every
-//    stage takes its polled path), sm8750-gpu-stop=N stopping after S_N. Both run on a
+//    which only reads (pins, cmd-db, SMEM, the speed-bin fuse); N=2: the staged bring-up S1..S10 (Adreno830Start.cpp) with
+//    sm8750-gpu-stop=N stopping after S_N. Both run on a
 //    kernel thread of their own, never in matching.
 //  - AGXAccelerator: the macOS accelerator, an ordinary IOAccelerator subclass of IOGraphicsFamily. Its personality matches the
 //    NativeAdrenoGpuPublished service the driver's S9 registers (only after S0..S8 passed) and carries MetalPluginName

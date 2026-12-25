@@ -800,6 +800,12 @@ IOService *PianoKeyboard::probe(IOService *provider, SInt32 *score)
 bool PianoKeyboard::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  static volatile uint32_t gStarted = 0;
+  uint32_t expectedStart = 0;
+  if (!__atomic_compare_exchange_n(&gStarted, &expectedStart, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLog("PianoKeyboard: duplicate start() refused\n");
+    return false;
+  }
   note("start: piano-keyboard=%u (%s), stop %u, I2C half-bit %u us, poll %u ms, rails %u, touchpad cmd %u, backlight %u, auth %u, "
        "raw %u, fnrow %u, hall %u (pull %u, %s, trace %u), table hall %u, lid %u, firmware %llu bytes",
        gArgs.level, gArgs.level >= 2 ? "HID devices for macOS" : "raw reports logged, nothing for macOS", gArgs.stop, gArgs.halfUs,

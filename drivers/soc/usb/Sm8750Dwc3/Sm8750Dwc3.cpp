@@ -126,7 +126,7 @@ struct Args {
   uint32_t net;       // sm8750-usb-net=1: a CDC-NCM network function after the ports, an Ethernet interface for macOS (Sm8750UsbNet)
   uint32_t netTxFlow; // sm8750-usb-net-txflow=1: stall and retry TX when the frame ring fills (default 0)
   uint32_t netFifo;   // sm8750-usb-net-fifo: 1 (default) the TX FIFO plan for the endpoints in use, 0 keep the sizes the reset left
-  uint32_t irq;       // sm8750-usb-irq=1: the core's interrupt (SPI 133) wakes the USB thread (default 0: polled, adaptive)
+  uint32_t irq;       // sm8750-usb-irq=1: the core's interrupt (SPI 133) wakes the USB thread (default 1: interrupt, else polled)
   uint32_t idle;      // sm8750-usb-idle: 1 (default) the adaptive wait (UsbIdle.h), 0 the old loop (1 ms after every quiet pass)
   uint32_t handoff;   // sm8750-usb-handoff=1: Sm8750UsbHost may borrow the controller for host mode (UsbHandoff.h; default 0)
   cold::Mode cold;    // sm8750-usb-cold=0|1|auto: the inherited state only, always the cold start, or by the inherited state (default)
@@ -2833,6 +2833,12 @@ IOService *Sm8750Dwc3::probe(IOService *provider, SInt32 *score)
 bool Sm8750Dwc3::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  static volatile uint32_t gStarted = 0;
+  uint32_t expectedStart = 0;
+  if (!__atomic_compare_exchange_n(&gStarted, &expectedStart, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLog("Sm8750Dwc3: duplicate start() refused\n");
+    return false;
+  }
   note("start: sm8750-usb=%u phy=%u smmu=%u utmi=%u delay=%u shell=%u hid=%u net=%u irq=%u idle=%u (DWC3 %#llx, SMMU stream %#x, %s)",
        gArgs.level, gArgs.phy, gArgs.smmu, gArgs.utmi, gArgs.delay, gArgs.shell, gArgs.hid, gArgs.net, gArgs.irq, gArgs.idle,
        sm8750hw::kDwc3, sm8750hw::kUsbStream, gArgs.irq ? "interrupt, else polled" : gArgs.idle ? "polled, adaptive" : "polled every 1 ms");

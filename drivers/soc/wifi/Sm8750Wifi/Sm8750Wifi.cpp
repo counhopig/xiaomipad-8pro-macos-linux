@@ -3508,7 +3508,7 @@ void parkRadio()
 }
 
 // ------------------------------------------------------------------------------- level 7's join profile (docs §13.2)
-// machdep.sm8750_wifi_join: written once by root (the LaunchDaemon com.unixnu.sm8750-wifi-join, from the root-only file
+// machdep.sm8750_wifi_join: written once by root (the LaunchDaemon org.piano.sm8750-wifi-join, from the root-only file
 // /private/var/db/sm8750-wifi/profile) with a struct sm8750_wifi_profile; read by anyone as a status line of lengths only. No byte
 // of the name, the addresses or the passphrase is ever logged or returned; the profile is wiped when the radio stops.
 sm8750_wifi_profile gProfile;
@@ -8036,6 +8036,12 @@ IOService *Sm8750Wifi::probe(IOService *provider, SInt32 *score)
 bool Sm8750Wifi::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
+  static volatile uint32_t gStarted = 0;
+  uint32_t expectedStart = 0;
+  if (!__atomic_compare_exchange_n(&gStarted, &expectedStart, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    IOLog("Sm8750Wifi: duplicate start() refused\n");
+    return false;
+  }
   firmwareLock = IOLockAlloc();
   if (!firmwareLock) return false;
   if (gArgs.level >= 6) allocateLists();

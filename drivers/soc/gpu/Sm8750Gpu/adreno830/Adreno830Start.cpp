@@ -2100,7 +2100,7 @@ IOReturn stageFence(Adreno830Device *d,Adreno830Failure *f)
     IOReturn r=d->irq.start(irq);
     if(r!=kIOReturnSuccess)return refuse(f,A830S8StepStart,A830ReasonNoMemory,0,r,0,r);
 #ifdef ADRENO830_MACOS
-    /* UniXNU-piano: sm8750-gpu-hang-ms (adreno830_board_hang_ms, 0: the 2000 ms default) for the fence watchdog, as for the recovery's. */
+    /* UniXNU-piano: sm8750-gpu-hang-ms (adreno830_board_hang_ms, 0: the 500 ms default) for the fence watchdog, as for the recovery's. */
     const A830FenceConfig fence={static_cast<volatile uint32_t *>(const_cast<void *>(d->buffers[GpuBufferMemptrs].cpu)),&d->irq,
                                  0,adreno830_board_hang_ms(),0,fenceSignalled,d,0};
 #else
