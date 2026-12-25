@@ -82,6 +82,7 @@
 #include "../../power/UsbcWake.h"   // PianoPower's USB-C presence word
 #include <Sm8750PowerContract.h>
 #include <Sm8750RpmhAbi.h>
+#include <Sm8750SdamAbi.h>
 #include <Sm8750SharedLocks.h>
 #include <Sm8750Spmi.h>   // the SPMI lock and the transactions every kext shares
 
@@ -602,50 +603,21 @@ void peek(uint64_t pa, uint64_t count)
 }
 
 // ABL boots the installed OS after a reset unless the PMIC restart reason says otherwise: byte 0x48 of the SID 0 SDAM
-// (PPID 0x071), bits 1-7 (2 = bootloader), bit 0 kept. The same SPMI arbiter v7 access as k27 0057's piano-reset-to, here
-// for one reset on request, so an installed system (no piano-reset-to) can be sent to ABL fastboot from the Mac.
+// (PPID 0x071), bits 1-7 (2 = bootloader), bit 0 kept. Uses the kernel's atomic sm8750_sdam_update8 under sm8750_spmi_lock.
 int setRestartReason(uint8_t reason)
 {
-  constexpr uint64_t kCore = 0x0C400000, kCnfg = 0x0C42D000, kObsv = 0x0C440000, kChnl = 0x0C500000;
-  constexpr uint32_t kPpid = 0x071, kOffset = 0x48;
-  Region core = {}, cnfg = {}, obsv = {}, chnl = {};
-  int err = 0;
-  uint32_t apid = 0, count = 0;
-  if (!mapRegion(core, kCore, 0x3000) || !mapRegion(cnfg, kCnfg, 0x1000)) {
-    err = -1;
-  } else if (count = rd32(core.va + 4) & 0x7ff, (rd32(core.va) >> 28) != 7 || !count || count > 1024) {
-    err = -2;
-  } else {
-    for (apid = 0; apid < count; apid++) {
-      const uint32_t map = rd32(core.va + 0x2000 + 4 * apid);
-      if (map && ((map >> 8) & 0xfff) == kPpid && (rd32(cnfg.va + 4 * apid) & 7) == 0) break;
-    }
-    if (apid == count) err = -3;
-    else if (!mapRegion(obsv, kObsv + 0x20ull * apid, 0x20) || !mapRegion(chnl, kChnl + 0x1000ull * apid, 0x20)) err = -4;
+  constexpr uint16_t kPpid = 0x071u;
+  constexpr uint8_t kOffset = 0x48u;
+  const uint8_t value = uint8_t((reason & 0x7fu) << 1);
+  const int err = sm8750_sdam_update8(kPpid, kOffset, 0xfeu, value);
+  if (err != 0) {
+    cprintf("SDAM restart reason update failed (%d)\n", err);
+    return err;
   }
-  // The three transactions (read, write, read back) are Sm8750Spmi.h's, each under the SPMI lock every kext shares.
-  const uintptr_t o = obsv.va, c = chnl.va;
-  auto obsRd = [o](uint32_t off) { return rd32(o + off); };
-  auto obsWr = [o](uint32_t off, uint32_t v) { wr32(o + off, v); };
-  auto chnRd = [c](uint32_t off) { return rd32(c + off); };
-  auto chnWr = [c](uint32_t off, uint32_t v) {
-    wr32(c + off, v);
-    if (off == sm8750spmi::kCmd) dsb();
-  };
-  auto spin = [](unsigned us) { IODelay(us); };
-  uint8_t old = 0;
-  if (!err && sm8750spmi::read(obsRd, obsWr, spin, uint8_t(kOffset), &old, 1) != sm8750spmi::Result::ok) err = -5;
-  if (!err) {
-    const uint8_t value = uint8_t((old & 1) | uint8_t(reason << 1));
-    if (sm8750spmi::write(chnRd, chnWr, spin, uint8_t(kOffset), &value, 1) != sm8750spmi::Result::ok) err = -6;
-    uint8_t now = 0;
-    (void)sm8750spmi::read(obsRd, obsWr, spin, uint8_t(kOffset), &now, 1);
-    cprintf("SDAM restart reason %#04x -> %#04x (APID %u)\n", old, now, apid);
-  }
-  Region *all[] = {&core, &cnfg, &obsv, &chnl};
-  for (Region *r : all)
-    if (r->map) r->map->release();
-  return err;
+  uint8_t now = 0;
+  (void)sm8750_sdam_read8(kPpid, kOffset, &now);
+  cprintf("SDAM restart reason -> %#04x\n", now);
+  return 0;
 }
 
 void usbStatus();
