@@ -347,7 +347,7 @@ static void op_wait(void *c, uint32_t ms)
 }
 
 static const SsrOps ops = {NULL, op_now, op_send, op_wait, op_trace, op_publish, op_prepare, op_pack_size, op_pack_read, op_alloc,
-                           op_admit, op_tellable};
+                           op_admit, op_tellable, NULL};
 
 static void start(uint32_t frame, uint32_t no_ladder, int rule)
 {

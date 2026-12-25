@@ -604,6 +604,7 @@ int opPackRead(void *, uint64_t offset, void *to, uint32_t length)
   return 0;
 }
 void *opAlloc(void *, uint32_t bytes) {return IOMallocData(bytes);}
+void opFree(void *, void *p, uint32_t bytes) {if (p) IOFreeData(p, bytes);}
 int opAdmit(void *) {return guardAdmit();}
 // Session identity belongs to the RPC thread, not to the guard's next generation.
 uint32_t gRpcLink, gRpcCharger;
@@ -616,7 +617,7 @@ int opTellable(void *)
          h.charger_pd == SG_CHARGER_UP && h.link_generation == gRpcLink && h.charger_generation == gRpcCharger;
 }
 const SsrOps kRpcOps = {nullptr, opNow, opSend, opWait, opTrace, opPublish, opPrepare, opPackSize, opPackRead, opAlloc, opAdmit,
-                        opTellable};
+                        opTellable, opFree};
 
 // The arena: checked against the known owners of low DRAM and XNU's window, mapped write-combined, zeroed with 8-byte stores. The mapping
 // takes an alignment fault for an unaligned access on the tablet (s1b, 2026-11-14), as device memory does: SensorsRpc.c touches it only
@@ -643,6 +644,9 @@ bool mapArena()
   gBounce = static_cast<uint8_t *>(IOMallocData(SSR_BOUNCE));
   gShadow = static_cast<uint8_t *>(IOMallocData(SSR_SHADOW_BYTES));
   if (!gArenaMap || !gBounce || !gShadow) {
+    OSSafeReleaseNULL(gArenaMap);
+    if (gBounce) { IOFreeData(gBounce, SSR_BOUNCE); gBounce = nullptr; }
+    if (gShadow) { IOFreeData(gShadow, SSR_SHADOW_BYTES); gShadow = nullptr; }
     snprintf(gArenaText, sizeof gArenaText, "%#llx + %#llx: cannot map", (unsigned long long)pa, (unsigned long long)bytes);
     return false;
   }
@@ -1363,6 +1367,7 @@ IOReturn Sm8750Sensors::setPowerState(unsigned long state, IOService *)
     wake(&gMainEvents, kEvPower);
     return (kSleepWaitMs + 1200) * 1000;   // microseconds: the thread acknowledges within kSleepWaitMs
   }
+  __atomic_store_n(&gAckDue, 0u, __ATOMIC_RELEASE);
   __atomic_store_n(&gAsleep, 0u, __ATOMIC_RELEASE);
   wake(&gMainEvents, kEvPower);
   return kIOPMAckImplied;

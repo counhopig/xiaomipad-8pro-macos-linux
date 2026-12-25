@@ -257,10 +257,16 @@ static void load_pack(SsrCore *c, uint64_t size)
     if (!table) return empty_pack(c, "no memory for its table");
     for (uint32_t done = 0; done < bytes;) {
         const uint32_t chunk = bytes - done < SSR_BOUNCE ? bytes - done : SSR_BOUNCE;
-        if (c->ops->pack_read(CTX, SSP_HEADER + done, table + done, chunk)) return empty_pack(c, "table unreadable");
+        if (c->ops->pack_read(CTX, SSP_HEADER + done, table + done, chunk)) {
+            if (c->ops->free) c->ops->free(CTX, table, bytes);
+            return empty_pack(c, "table unreadable");
+        }
         done += chunk;
     }
-    if (ssp_open(&c->pack, &h, table)) return empty_pack(c, "bad table");
+    if (ssp_open(&c->pack, &h, table)) {
+        if (c->ops->free) c->ops->free(CTX, table, bytes);
+        return empty_pack(c, "bad table");
+    }
     const int override = ssp_find(&c->pack, SSR_LIBRARY_PATH_FILE);
     if (override >= 0) {
         SspEntry e;

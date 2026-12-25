@@ -440,7 +440,7 @@ static void ops_wait(void *c, uint32_t ms)
 static void fastrpc(void)
 {
     static const SsrOps ops = {NULL, ops_now, ops_send, ops_wait, ops_trace, ops_publish, ops_prepare, ops_pack_size, ops_pack_read,
-                               ops_alloc, ops_admit, NULL};
+                               ops_alloc, ops_admit, NULL, NULL};
     arena = aligned_alloc(0x1000, SSR_ARENA_BYTES);
     CHECK(arena);
     memset(arena, 0, SSR_ARENA_BYTES);

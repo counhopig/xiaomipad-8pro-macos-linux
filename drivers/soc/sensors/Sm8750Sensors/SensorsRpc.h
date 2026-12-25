@@ -128,6 +128,8 @@ typedef struct {
     /* Sm8750Sensors (UPSTREAM): asked before the release; 0 withholds it (the DSP shows a fatal sign, another link or charger generation:
      * a dying DSP is never touched). Null: always told. */
     int (*tellable)(void *context);
+    /* Optional: releases memory returned by alloc() when pack loading fails. */
+    void (*free)(void *context, void *p, uint32_t bytes);
 } SsrOps;
 
 typedef struct {

@@ -86,10 +86,15 @@ static int op_pack_size(void *x, uint64_t *size)
     *size = pack_length;
     return SsrPackOk;
 }
+static int fail_pack_read_after = -1;
+static void *last_alloc_ptr;
+static uint32_t last_alloc_bytes, alloc_live, alloc_frees;
 static int op_pack_read(void *x, uint64_t offset, void *to, uint32_t length)
 {
     (void)x;
     CHECK(length <= SSR_BOUNCE);
+    if (fail_pack_read_after == 0) return -1;
+    if (fail_pack_read_after > 0) fail_pack_read_after--;
     if (offset + length > pack_length) return -1;
     memcpy(to, pack_bytes + offset, length);
     return 0;
@@ -97,7 +102,19 @@ static int op_pack_read(void *x, uint64_t offset, void *to, uint32_t length)
 static void *op_alloc(void *x, uint32_t bytes) {
     static uint8_t pool[65536]; static size_t used;
     (void)x; if (bytes > sizeof pool - used) return NULL;
-    void *p = pool + used; used += (bytes + 7u) & ~7u; return p;
+    void *p = pool + used; used += (bytes + 7u) & ~7u;
+    last_alloc_ptr = p;
+    last_alloc_bytes = bytes;
+    alloc_live += bytes;
+    return p;
+}
+static void op_free(void *x, void *p, uint32_t bytes) {
+    (void)x;
+    if (p) {
+        CHECK(p == last_alloc_ptr && bytes == last_alloc_bytes && alloc_live >= bytes);
+        alloc_live -= bytes;
+        alloc_frees++;
+    }
 }
 
 /* The clock runs on while the service waits for something that is no next2; a next2 waits for the DSP's turn. */
@@ -280,7 +297,7 @@ static int op_prepare(void *x)
     return prepare_error;
 }
 
-static const SsrOps ops = {0, op_now, op_send, op_wait, op_trace, op_publish, op_prepare, op_pack_size, op_pack_read, op_alloc, 0, 0};
+static const SsrOps ops = {0, op_now, op_send, op_wait, op_trace, op_publish, op_prepare, op_pack_size, op_pack_read, op_alloc, 0, 0, op_free};
 
 /* ---- the service's thread ---- */
 static int service_stopped;
@@ -908,6 +925,41 @@ static void failures(void)
     pthread_join(thread, 0);
     prepare_error = 0;
     CHECK(core.status.stage == -SsrStSmmu && core.status.error == -16 && dsp.messages == 0 && logged("FAIL st=-3 err=-16"));
+
+    /* load_pack() frees the allocated table on both pack_read() failure and ssp_open() failure */
+    {
+        uint32_t saved_live = alloc_live, saved_frees = alloc_frees;
+        fail_pack_read_after = 1;  /* header succeeds, table read fails */
+        start(1);
+        pthread_create(&thread, 0, service, 0);
+        ssr_core_channel(&core, 1);
+        CHECK(await_next2() && logged("table unreadable"));
+        CHECK(alloc_live == saved_live && alloc_frees == saved_frees + 1);
+        finish(thread);
+        fail_pack_read_after = -1;
+
+        const uint8_t *orig_bytes = pack_bytes;
+        uint32_t orig_len = pack_length;
+        if (orig_len > SSP_HEADER + 20) {
+            uint8_t *copy = malloc(orig_len);
+            CHECK(copy);
+            memcpy(copy, orig_bytes, orig_len);
+            memset(copy + SSP_HEADER, 0xff, orig_len - SSP_HEADER < 32 ? orig_len - SSP_HEADER : 32);
+            saved_live = alloc_live;
+            saved_frees = alloc_frees;
+            start(1);
+            pack_bytes = copy;
+            pack_length = orig_len;
+            pthread_create(&thread, 0, service, 0);
+            ssr_core_channel(&core, 1);
+            CHECK(await_next2() && logged("bad table"));
+            CHECK(alloc_live == saved_live && alloc_frees == saved_frees + 1);
+            finish(thread);
+            pack_bytes = orig_bytes;
+            pack_length = orig_len;
+            free(copy);
+        }
+    }
 }
 
 static unsigned count_lines(const char *text)
