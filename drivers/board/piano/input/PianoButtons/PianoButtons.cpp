@@ -585,17 +585,20 @@ IOReturn PianoButtons::setPowerState(unsigned long state, IOService *)
     while (!fParked && IOLockSleepDeadline(fLock, &fParked, deadline, THREAD_UNINT) != THREAD_TIMED_OUT) {
     }
     const bool parked = fParked;
-    IOLockUnlock(fLock);
     fWentOff = true;
+    IOLockUnlock(fLock);
     note("sleep %u: %s; power key presses %u short (Sm8750Policy took %u, macOS %u), %u long", ++fSleeps,
          parked ? "the key thread is parked (the kernel reads the power key while suspended)"
                 : "the key thread did not park within 500 ms (it parks at its next sample)",
          fPower.shortPresses(), fPolicyTaken, fPolicyPassed, fPower.longPresses());
     return sm8750power::kAckNow;
   }
-  if (!fWentOff) return sm8750power::kAckNow;   // the power tree's first kOn (sm8750power::join)
-  fWentOff = false;
   IOLockLock(fLock);
+  if (!fWentOff) {   // the power tree's first kOn (sm8750power::join)
+    IOLockUnlock(fLock);
+    return sm8750power::kAckNow;
+  }
+  fWentOff = false;
   __atomic_store_n(&fSleepWanted, false, __ATOMIC_RELEASE);
   IOLockWakeup(fLock, &fSleepWanted, false);
   IOLockUnlock(fLock);
