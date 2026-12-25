@@ -5,6 +5,28 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 1.3.1
+
+2026-12-25
+
+本版为补丁加固版，汇总 `v1.3.0` 之后的 38 个全仓深度加固提交（`83a373fd..ecd705d7`），修复 64 项已验证的 P1/P2 缺陷，覆盖启动/固件/XNU、核心 SoC 驱动、板级与音视频外设以及用户态/镜像/安装器/构建管线。
+
+- **启动、固件与本地 XNU 补丁加固**（`ae524ea9`、`358c3467`、`e8824c2b`、`158dc2f8`、`08d7f345`）：
+  - **PDC 唤醒、SPMI/SDAM 与重启守卫**（`ae524ea9`、`158dc2f8`）：修复 SM8750 霍尔 GPIO 80 TLMM `INTR_STATUS` 写 `0` 清中断极性；在 `sm8750_pdc_arm_s2idle()` 失败时完整回滚 PDC/TLMM/PON/RTC，仅在解除 PDC/TLMM/QPNPINT/RTC 锁存后再恢复共享 Hall（`INTID 665`）/SPMI（`INTID 778`）中断线；在全部 `sm8750_spmi_lock` 持锁点关中断并释放临时 `ml_io_map()` 映射、引入 4 槽 PPID 缓存；有序重启仅在 SPMI 写入成功后标记 `STARTED`/`SM8750_GUARD_HEALTHY` 并以 release/acquire 原子序同步 `sm8750_reboot_halt`/`sm8750_reboot_ns`；加固 16 KiB ASLR 槽位边界与 `load_rosetta()`，恢复 NECP `SIGNING_IDENTIFIER` 取反掩码检查，收紧 RPMh 锁竞争上限（关中断 `100000` 步 / 开中断 `200000` 步）并传播 `sm8750_rpmh_tcs_wr32_sync()` 读回超时；同步修复两处本地补丁系列合并上下文冲突。
+  - **UEFI 固件、启动交接与 `GetMap()`**（`358c3467`、`e8824c2b`、`08d7f345`）：加固 `checkpoint()` 与 `UfsRecord()` 诊断邮箱边界；`UfsStop()` 在门铃非零时仍停用 `UTRLRSR` 并调用 `UfsReleaseContext()`；`UfsAttachStream()` 要求 `inputBits` 在 `[36, 39]` 并按 `CTR_EL0.DminLine` 推导缓存行步长；`linux_fdt_transplant()` 按精确名或 `@` 前缀复制全部 `/memory@...` 节点；为 `struct handoff` 追加 `bundle_bytes` 并在 `embedded_manager()` 做完整越界/溢出校验；`Entry.S` 跳过 `< 128` 字节短帧缓冲清零循环；`GetMap()` 预留 `max(32 * Stride, EFI_PAGE_SIZE)` 余量并在 `FreePool()` 后清零指针与容量以防双重释放；`clear-boot-state` 拒绝前导零 nonce 并在独立会话中运行传感器工作进程以防超时残留 `tar`。
+
+- **核心 SoC 驱动与公共 IRQ/`UsbSpiMux` 加固**（`52c4e71e`、`871be802`、`fa24684e`、`f714d734`、`c8342b73`、`cfc32b06`、`2b4a0080`、`d0686a5c`、`1b4958e0`、`5b66073d`、`c6683ede`、`046ae864`、`4b624e4b`）：
+  - **UFS、TLMM IRQ 与 `UsbSpiMux`**（`52c4e71e`、`046ae864`、`871be802`、`fa24684e`）：`hostSuspend()` 在关时钟前先屏蔽 HC `IE`（`0x24`）与 GIC SPI 265 并排空在途 ISR，仅在时钟恢复后解除；`NativeUfs::stop()` 先在 `gHost.lock` 下置 `gHost.down = true`/`gHost.ready = false` 再排空 QoS、屏蔽中断并等待 `thread_call_cancel_wait()`；`native_ufs_part_find()` 校验 `entriesLba >= 2` 与 GPT CRC32，`sysctlFaultTest()` 加锁序列化；`Sm8750Irq`/`Sm8750TlmmIrq` 改用 `SEQ_CST` CAS 保留 `kStateStorm`；`Spi133MuxState` 打包 `(ownerGen << 32) | owner` 消除 `unmask()` ABA，`KernelMuxHal::drainIsr()` 超时返回 `bool` 并 fail-closed 保持屏蔽。
+  - **温控、电源策略、蓝牙、USB Host 与 Wi-Fi**（`f714d734`、`c6683ede`、`c8342b73`、`4b624e4b`、`cfc32b06`、`5b66073d`、`2b4a0080`、`1b4958e0`、`d0686a5c`）：`Sm8750Thermal` 在 `fcLock[d]` 外通过 `SEQ_CST` `bwSeq`/`bwBusy` 串行化按域 DDR 带宽上报（满足 ARM64 弱序一致性）并在单域未就绪时 `continue` 避免跳过另一簇提频；`PianoPower` 为 `AskHv` 增加 `!bypassOwned && !thermalHold` 约束、经 `scopeBypassOverrideOffer()` 限定 `bypassHoldOverride` 仅放行 `SetBypass`，并将 `computeSleepHandover()` 快照新鲜度收紧至 `3000 ms`（对齐 `McaProtection::cool()`）；`PianoBtUartIrq` 以常驻静态 `sm8750bt::PianoBtIrqSlot` 托管 SPI 461 并在销毁时禁用 GIC 中断线（移除重复全局模板）；`Sm8750UsbHost` 增加 `canRollbackSwitch()` 阻止在未确认 Apple 停机或设备 halt 时误调用 `backToDevice()`；`Sm8750Wifi` 将 `deferPrinter()` 运行态隔离至按次分配的 `DeferLogCtx`。
+
+- **`piano` 板级、音频、视频、触控、传感器与按键加固**（`a36a0dfb`、`2f2c27df`、`457c62db`、`96439b9e`、`35743a79`、`d55f5189`、`f1d4e0f5`、`ea9a7b10`）：
+  - **充电泵、音频与按键**（`a36a0dfb`、`2f2c27df`、`f1d4e0f5`、`35743a79`）：`PianoPump` 暴露 `Session::fenceRemainingMs()` 并在 `PumpSleep.h`（`kSleepAckUs = 8000000`、`kSleepRetryMs = 1100`）统一休眠/唤醒状态机，SC8547A 5 s PPS 看门狗栅栏未到期前不提前收尾，且 `kOn` 抵达时取消 `sleepPending` 并保留 `resumed`；`HardwareJobs` 增加 `cancelHardwareJobs()` 复用 `work` 并以 acquire/release 原子序存取持久句柄，`PianoAudio::worker()` 退前排空任务并关功放，`Sm8750AudioDevice` 释放异常通知端口、校验 64 位音量值并在 `notificationLock` 下同步 `startedIO`；`PianoButtons::setPowerState()` 将 `fWentOff` 读写移入 `fLock`。
+  - **视频、触控与传感器**（`457c62db`、`ea9a7b10`、`96439b9e`、`d55f5189`）：`hfi::parse()` 修复 32 位长度回绕并补齐数量/缓冲上限；`Sm8750Video` 在 4 个解码/编码提交与轮询入口检查 `gSystemSleeping`/`residentCollapsed`；`Sm8750VideoVTParavirt` 修复通知端口泄漏、补齐 `capture->prepare()`/`complete()` 与空指针检查，以原子读写同步 `droidvm_vtpv_{buffer_fail,stage,capture_pa}` 并在 `publishLock` 下串行化启动 `publish()`；`PianoTouch::geniUp()` 配对 `fDma->prepare()`/`complete()`，`GeniSpi.c` 取消时转入恢复与 FSM 复位路径；`Sm8750Sensors` 在 `kOn` 以 release 序清零 `gAckDue` 并在 `SensorsRpc::load_pack()`/`mapArena()` 错误路径释放部分分配。
+
+- **用户态、镜像/APFS、安装器与构建管线加固**（`e09b4393`、`99534ada`、`27d04b74`、`c4281045`、`112052ca`、`70c2b2e3`、`6d0c70cd`、`432b6ae2`、`0d1b1571`、`2c9b808e`、`dea5f506`、`ecd705d7`）：
+  - **用户态服务与诊断工具**（`e09b4393`、`99534ada`、`27d04b74`、`c4281045`、`112052ca`、`70c2b2e3`、`6d0c70cd`）：`piano-persist.sh` 按启动会话记录 `baseline-session` 避免中断的开机恢复覆盖并丢失已保存 NVRAM；`PianoCameraExtension.m` 在 `AVFoundationErrorDomain` 下报告 AVError；`sm8750-wifi-supplicant` 改用 `CLOCK_MONOTONIC` 追踪四次握手超时并在 `sock_send()` 短写时返回 `-EMSGSIZE`；`sm8750-rotated` 监听 `gTouch` 终止通知并以 `strtol()` 严格校验 `--set`/`--level`；`piano-bench` 改用 `mkstemp()` 并校验 trace 写入返回值；`piano-bt-probe` 经 `fdopen()` 直接写入 `mkstemps()` 描述符并检查 `ferror()`；`StorageBenchmark.h` 增加 `diagWriteAll()`/`diagReadAll()` 循环重试 `EINTR` 与短 I/O。
+  - **安装器、APFS、缓存与清单**（`432b6ae2`、`0d1b1571`、`2c9b808e`、`dea5f506`、`ecd705d7`）：安装器回滚将 `BOOT.PREV.BIN`、`BOOT.PREV.ID` 与 `UniXNU.prev.efi` 纳入 `original_esp` 并在改动/删除前备份，`write_system()` 扩展断连捕获至 `OSError` 且防止二次清理异常覆盖原始错误，`macos_serial_ports()` 使用 `dict.get()` 规避缺失 `IOObjectInheritance` 键；APFS 检查点扫描器在缺失有效 `NXSB` 时报错退出，`system_disk.copy_into()` 在 `copy_file_range()` 返回 `0` 时抛出 `EOFError`；`desktop.py` 在本地缓存与扫描两条路径均计算并持久化 `_inventory_tools_key()`，`compiler_inputs.py` 将 `run_group` 移出 `ALL_SCOPED_FUNCTIONS` 纳入全部驱动组缓存键，`product_cache.prune()` 增加 60 s 宽限期、`O_NOFOLLOW` 与 inode 复核防误删新建 `.tmp-*` 暂存目录；`release_manifest.py` 要求 `(size, mtime_ns, dev, ino)` 一致才复用预计算 SHA-256；`collection.py:shift_function_starts()` 增加空表返回与负偏移下溢检查。
+
 ## 1.3.0
 
 2026-12-25
