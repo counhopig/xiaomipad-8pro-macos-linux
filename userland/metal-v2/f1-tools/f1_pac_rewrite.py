@@ -221,18 +221,7 @@ def postverify_binary(binary_path: Path, text_lo: int, text_hi: int, rust_text_s
 
 
 def default_rewrite_script() -> Path:
-    here = Path(__file__).resolve()
-    candidates = [
-        here.parent.parent / "stage4-tools" / "rust-pac-rewrite.py",
-    ]
-    if len(here.parents) > 4:
-        candidates.append(
-            here.parents[4] / "reference" / "Snapdragon-Hackintosh" / "tools" / "stage4-native-metal" / "rust-pac-rewrite.py"
-        )
-    for cand in candidates:
-        if cand.is_file():
-            return cand
-    return candidates[0]
+    return Path(__file__).resolve().parent.parent / "stage4-tools" / "rust-pac-rewrite.py"
 
 
 def main() -> int:
