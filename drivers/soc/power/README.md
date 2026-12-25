@@ -6,23 +6,25 @@ Battery, HyperOS 4 fast charging, hardware smart power-path bypass, UCSI Type-C 
 ## Role
 
 - Brings up the ADSP subsystem, GLINK/QRTR router, dual BQ27Z561 gauges, and Xiaomi MCA charging interface (`Sm8750Power/Sm8750Adsp.cpp`, `PianoPower.cpp`).
-- Runs the HyperOS 4 fast-charging engine (`McaPolicy.h`, `McaControl.h`, `McaPump.h`, `McaWorker.inc`), including OS4 `0x2003` smart power-path bypass and autonomous sleep 5 V Buck handover (`McaSleepHandover`).
+- Runs the HyperOS 4 fast-charging engine (`McaPolicy.h`, `McaControl.h`, `McaPump.h`, `McaWorker.inc`), including OS4 `0x2003` smart power-path bypass and autonomous sleep 5 V Buck handover (IORegistry property `McaSleepHandover`, `McaWorker.inc:324`).
 - Coordinates the opt-in SC8541 2:1 direct charge pump (`pump/`, `PumpSleep.h`).
 - Serves the minimal `AppleSMC` / `AppleSMCClient` `CHLS` charge-limit endpoint (`AppleSMCBridge.cpp`, `SmcChargeLimit.h`) and publishes `NotChargingReason` bit 24 while holding at the limit.
-- Owns the UCSI mailbox and publishes locked snapshots (`Sm8750UsbcContract.h`) consumed by `Sm8750UsbHost` and `Sm8750Dwc3`.
+- Owns the UCSI mailbox and publishes locked snapshots (`drivers/common/include/Sm8750UsbcContract.h`) consumed by `Sm8750UsbHost` and `Sm8750Dwc3`.
 
 ## Boot Arguments & Defaults
 
+`PianoAdsp` (`drivers/soc/adsp/PianoAdsp.cpp:66`) calls `sm8750_adsp_start()` unconditionally; there is no `sm8750-power` gate, and `sm8750-power-stop` / `sm8750-power-delay` are not parsed (`gKnobs` in `Sm8750Adsp.cpp:104` is fixed at `{0, 0, 1, 1, 0, 0, 0}`). `pump/PianoPump.cpp` parses no boot arguments directly (`piano-power-cp=1` is parsed by `PianoPower.cpp` via `McaPump.h`).
+
 | Boot arg | Default | Purpose |
 | --- | --- | --- |
-| `sm8750-power` | `2` (desktop via `tools/build`) | `1` read-only ADSP survey, `2` full bring-up |
-| `piano-power-policy` | `1` (desktop) | `1` active 9 V PPS/Fixed PD + OS4 `0x2003` bypass, `observe` read-only proposals, `0` off |
-| `piano-power-cp` | `0` (opt-in) | `1` enables SC8541 2:1 charge pump + parallel Buck |
-| `piano-power-mipps` | enabled with policy | `0` disables MiPPS auth (optional local untracked `mipps_keys_local.h`) |
-| `piano-charge-limit` | unset | Initial charge limit override |
-| `piano-port-events` | `0` | Enable port-event trace forwarding |
-| `sm8750-power-fw` | modem partition | Override joined DSP `.mbn` directory via VFS |
-| `sm8750-power-stop` / `sm8750-power-delay` | unset / `30` | Stop before step `N` / delay bring-up by `S` seconds |
+| `piano-power-policy` | `0` (`1` on desktop via `tools/build`) | `1` active 9 V PPS/Fixed PD + OS4 `0x2003` bypass, `observe` read-only proposals, `0` off (`McaPolicy.h`) |
+| `piano-power-cp` | `0` (opt-in) | `1` enables SC8541 2:1 charge pump + parallel Buck (`McaPump.h`) |
+| `piano-power-mipps` | enabled with policy | `0` disables MiPPS auth (`McaPump.h`; optional local untracked `mipps_keys_local.h`) |
+| `piano-charge-limit` | `0` (unset) | Initial charge limit override (`PianoPower.cpp:1873`) |
+| `piano-port-events` | `1` | Enable port-event trace forwarding; `0` disables (`PianoPower.cpp:1864`) |
+| `piano-battery-percent` | unset (dev-only) | Override reported battery percentage `0..100` (`PowerSource.cpp:168`) |
+| `sm8750-power-fw` | modem partition | Override joined DSP `.mbn` directory via VFS (`Sm8750Adsp.cpp:1121`) |
+| `sm8750-glink-intent-grant` | `1` | Dynamic GLINK intent grant toggle (`Sm8750Adsp.cpp:306,1593`) |
 
 ## Key Files
 

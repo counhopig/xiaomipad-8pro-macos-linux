@@ -15,7 +15,7 @@ WCN7860 Bluetooth driver for SM8750 (`piano`), loading firmware directly from th
 | --- | --- | --- |
 | `sm8750-bt` | `1` (desktop via `tools/build`; `0` off) | Enable Bluetooth driver |
 | `sm8750-bt-nvm-bid` | `kBtNvmBoardOverride` | Override NVM board ID (`16`-bit) |
-| `sm8750-wifi` | checked | Delays bring-up (`2` ticks) and coordinates shared WCN rails when Wi-Fi is active |
+| `sm8750-wifi` | checked | Delays bring-up (`2` seconds, `Sm8750Bluetooth.cpp:75,1556-1557`) and coordinates shared WCN rails when Wi-Fi is active |
 
 ## Key Files
 

@@ -8,7 +8,7 @@ Desktop builds on `piano` enable `sm8750-camera=5` by default in [`tools/build`]
 - `sm8750-camera=1`: read-only hardware survey (GCC, CAMCC, MCLKCC, CCI0, QUP2 SE1, 10 TLMM pins, 8 PMIC LDOs via SPMI observer, SMMU stream `0x1c00`); zero hardware writes.
 - `sm8750-camera=2`: power each selected sensor (`sm8750-camera-sensor=1|2|3`), read its chip ID (rear S5KJN1 `0x0000→0x38e1`, front OV32D40 `0x300a→0x5632`), and power down in reverse order.
 - `sm8750-camera=3`: bounded capture test (RAW10 or the default `piano-camera-pix=1` Spectra TFE 980 hardware ISP 1080p NV12; set `piano-camera-pix=0` to disable; GT9764 autofocus, AE/AWB) followed by full power-down.
-- Level `4` is unused (if passed, the driver runs level `5`).
+- Level `4` is skipped (formerly reserved for the user-space ISP stage; passing `4` runs level `5`).
 - `sm8750-camera=5`: live `Sm8750CameraUserClient` (ABI v2 3-slot 16 MiB ring, 1080p30 NV12 hardware ISP, GT9764 CAF), paired with `userland/camera-extension` (`org.piano.camera.extension` LaunchDaemon) to expose front and rear cameras to AVFoundation / CoreMediaIO apps.
 
 > Progressive `1 → 2 → 3 → 5` verification and on-demand 4 KiB L3 SMMU page tables are complete on the BOE tablet; see [Hardware Support Status](../../../README.en.md#hardware-support-status).
