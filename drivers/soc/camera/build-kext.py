@@ -19,6 +19,20 @@ def build(recipe, package, glue, generated, output):
     tables_gen = source / 'piano/tooling/camera/sensor-tables.py'
     subprocess.run([sys.executable, str(tables_gen), 'check', str(tables_dir)], check=True)
     subprocess.run([sys.executable, str(tables_gen), 'header', str(tables_dir), str(generated / 'CameraTables.h')], check=True)
+    # Generate a local compatibility header for ORIGIN.toml's piano/PianoCamera/CameraRpmh.h
+    # backed by drivers/common/include/Sm8750RscIrq.h (no board/piano/keyboard on -I).
+    (generated / 'PianoRscIrq.h').write_text(
+        '// SPDX-License-Identifier: BSD-2-Clause-Patent\n'
+        '#ifndef PIANO_RSC_IRQ_H\n'
+        '#define PIANO_RSC_IRQ_H\n'
+        '#include <Sm8750RscIrq.h>\n'
+        '#define PIANO_RSC_IRQ_ARG SM8750_RSC_IRQ_ARG\n'
+        'typedef Sm8750RscGuard PianoRscGuard;\n'
+        'static inline void pianoRscDelivered(PianoRscGuard *g) { sm8750RscDelivered(g); }\n'
+        'static inline int pianoRscMissed(PianoRscGuard *g, uint32_t limit) { return sm8750RscMissed(g, limit); }\n'
+        'static inline int pianoRscWaitStep(int l, int d, uint32_t s, uint32_t r, uint32_t *w) { return sm8750RscWaitStep(l, d, s, r, w); }\n'
+        '#endif\n'
+    )
     ccache = '/usr/bin/ccache'
     objects=[]
     for file in (source/'piano/PianoCamera/Sm8750CameraPiano.cpp', Path(glue).resolve()):
@@ -32,10 +46,11 @@ def build(recipe, package, glue, generated, output):
                 value=next(args)
                 if not value.startswith('-W'): command += [arg,value]
             elif arg not in ('-MD','-MMD','-MP','-g') and not arg.startswith('-W'): command.append(arg)
-        # Put piano/PianoCamera, generated CameraTables.h, and keyboard's PianoRscIrq.h/CmdDb.h first.
-        for include in (generated, source/'piano/PianoCamera', source.parents[1]/'board/piano/keyboard',
-                        source/'piano/include', source.parents[1]/'common/include', package/'Sm8750Power',
-                        source.parents[1]/'common/smmu', source.parents[1]/'common/log'):
+        # Put piano/PianoCamera, generated CameraTables.h, common/include (clean PianoRscIrq.h ahead of
+        # ORIGIN.toml's piano/include stub), piano (local CmdDb.h bridge), and common/rpmh ahead of piano/include.
+        for include in (generated, source/'piano/PianoCamera', source.parents[1]/'common/include',
+                        source/'piano', source.parents[1]/'common/rpmh', source/'piano/include',
+                        package/'Sm8750Power', source.parents[1]/'common/smmu', source.parents[1]/'common/log'):
             command += ['-I',str(include)]
         command += ['-DSM8750_KEXT_NAME="Camera"','-UTARGET_OS_OSX','-DTARGET_OS_OSX=1',
                     '-Wno-c99-designator','-Wno-reorder-init-list','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-missing-designated-field-initializers',

@@ -78,6 +78,7 @@ using namespace pianocamera;
 using sm8750power::Window;
 
 #include <Sm8750MmVotes.h>
+#include <Sm8750RscIrq.h>
 #include <Sm8750SharedLocks.h>
 
 extern "C" {
@@ -548,12 +549,12 @@ void rscWr(void *, uint32_t off, uint32_t v)
 void rscSleep(void *, unsigned ms) { IOSleep(ms); }
 // K11 #7 (PianoRscIrq.h): the shared TCS-done line's wake word (SPI 5; PianoCamera wires the callbacks, the host tests
 // leave them null). rscWakeLive is the boot argument's AND the shared state: the sleeps run without the line.
-uint32_t rscWakeNow(void *) { return pianorsc::now(); }
-int rscWakeWait(void *, uint32_t seen, unsigned ms) { return pianorsc::wait(seen, ms); }
-int rscWakeLive(void *) { return gArgs.rscIrq && pianorsc::live(); }
-bool rscArm(void *, uint32_t bit) { return piano_rsc_irq_arm(bit); }
-void rscDisarm(void *) { piano_rsc_irq_disarm(); }
-void rscFinish(void *, uint32_t completed) { piano_rsc_irq_finish(completed); }
+uint32_t rscWakeNow(void *) { return sm8750rsc::now(); }
+int rscWakeWait(void *, uint32_t seen, unsigned ms) { return sm8750rsc::wait(seen, ms); }
+int rscWakeLive(void *) { return gArgs.rscIrq && sm8750rsc::live(); }
+bool rscArm(void *, uint32_t bit) { return sm8750_rsc_irq_arm(bit); }
+void rscDisarm(void *) { sm8750_rsc_irq_disarm(); }
+void rscFinish(void *, uint32_t completed) { sm8750_rsc_irq_finish(completed); }
 const RscIo gRscIo = {nullptr, rscRd, rscWr, rscSleep, rscWakeNow, rscWakeWait, rscWakeLive, rscArm, rscDisarm, rscFinish};
 bool mapRsc()
 {
@@ -1386,7 +1387,7 @@ IOService *Sm8750Camera::probe(IOService *provider, SInt32 *score)
 bool Sm8750Camera::start(IOService *provider)
 {
   if (!IOService::start(provider)) return false;
-  piano_rsc_irq_start();
+  sm8750_rsc_irq_start();
   note("start: piano-camera=%u sensor=%u rear-bus=%s mclk24=%u cci=%u kHz i2c-half=%u us pull=%u blind=%u hold=%u ms stop=%u cycles=%u "
        "delay=%u s; survey cc=%u mclkcc=%u blocks=%u qup=%u spmi=%u smmu=%u; votes=%u mmcx-floor=%#x ae=%u target=%u",
        gArgs.level, gArgs.sensor, gArgs.rearBus ? "gpio" : "cci", gArgs.mclk24, gArgs.cciKhz, gArgs.halfUs, gArgs.pull, gArgs.blind,
