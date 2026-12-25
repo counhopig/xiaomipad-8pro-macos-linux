@@ -20,6 +20,7 @@ void diagnostic(diag_u64 armed_at, const void *fdt)
     const diag_u64 image_bytes = *(const diag_u64 *)(_start + 16);
     const diag_u64 preamble = (diag_u64)(payload + FD_BYTES) - (diag_u64)_start;
     handoff.bundle = image_bytes > preamble ? payload + FD_BYTES : 0;
+    handoff.bundle_bytes = image_bytes > preamble ? image_bytes - preamble : 0;
     handoff.panel_gpio = (const volatile diag_u32 *)PANEL_GPIO_CFG;
     checkpoint(&handoff.console, "UEFI SHIM armed\n");
     panel_reset_checkpoint(&handoff);

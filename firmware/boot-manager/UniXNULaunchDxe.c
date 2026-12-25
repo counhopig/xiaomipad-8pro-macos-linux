@@ -316,8 +316,9 @@ EFI_STATUS EFIAPI UniXNULaunchEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *Sy
     // the installed system in its place.
     struct handoff *Handoff = (struct handoff *)mBox;
     UINT64 ManagerBytes = 0;
-    CONST diag_u8 *Manager = (HANDOFF_HAS(Handoff, bundle) && Handoff->bundle != NULL) ?
-        embedded_manager(Handoff->bundle, &ManagerBytes) : NULL;
+    CONST diag_u8 *Manager = (HANDOFF_HAS(Handoff, bundle) && HANDOFF_HAS(Handoff, bundle_bytes) &&
+                              Handoff->bundle != NULL && Handoff->bundle_bytes != 0) ?
+        embedded_manager(Handoff->bundle, Handoff->bundle_bytes, &ManagerBytes) : NULL;
     if (Manager != NULL) {
         Launch(ImageHandle, L"Embedded UniXNU.efi", NULL, (VOID *)Manager, (UINTN)ManagerBytes, FALSE);
         Stop(FALSE);

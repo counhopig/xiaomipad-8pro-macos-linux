@@ -407,12 +407,16 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
   UINT32     Version;
   UINTN      Attempt;
 
+  *Stride = 0;
   for (Attempt = 0; Attempt < 3; Attempt++) {
     *Size = *Capacity;
     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
     if (*Map != NULL) { FreePool (*Map); }
-    *Capacity = *Size + 32 * sizeof (EFI_MEMORY_DESCRIPTOR);
+    UINTN Slot = (*Stride > sizeof (EFI_MEMORY_DESCRIPTOR)) ? *Stride : sizeof (EFI_MEMORY_DESCRIPTOR);
+    UINTN Slack = 32 * Slot;
+    if (Slack < EFI_PAGE_SIZE) { Slack = EFI_PAGE_SIZE; }
+    *Capacity = *Size + Slack;
     *Map = AllocatePool (*Capacity);
     if (*Map == NULL) { return EFI_OUT_OF_RESOURCES; }
   }

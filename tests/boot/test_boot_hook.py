@@ -312,12 +312,14 @@ class Stage0AndBootHookTests(unittest.TestCase):
             '#include <stdio.h>\n#include <stdlib.h>\n#include "Handoff.h"\n'
             'int main(int argc, char **argv) {\n'
             '    FILE *f = fopen(argv[1], "rb"); long at = atol(argv[2]);\n'
-            '    static diag_u64 words[1 << 16]; if (!f || fseek(f, at, SEEK_SET) || !fread(words, 1, sizeof(words), f)) return 2;\n'
-            '    diag_u64 bytes = 0; const diag_u8 *m = embedded_manager((const struct boot_bundle *)words, &bytes);\n'
+            '    static diag_u64 words[1 << 16]; if (!f || fseek(f, at, SEEK_SET)) return 2;\n'
+            '    size_t n = fread(words, 1, sizeof(words), f); if (!n) return 2;\n'
+            '    diag_u64 bytes = 0; const diag_u8 *m = embedded_manager((const struct boot_bundle *)words, n, &bytes);\n'
             '    if (!m) return 1;\n    fwrite(m, 1, bytes, stdout);\n    return 0;\n}\n')
         (self.work / 'kernel.bin').write_bytes(embedded)
         exe = self.work / 'reader'
-        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-I', str(REPO / 'boot/darwin'), '-I',
+        subprocess.run(['cc', '-std=c11', '-Wall', '-Werror', '-fsanitize=address,undefined', '-fno-sanitize-recover=all',
+                        '-I', str(REPO / 'boot/darwin'), '-I',
                         str(REPO / 'firmware/diagnostic'), str(reader), '-o', str(exe)], check=True)
         found = subprocess.run([str(exe), str(self.work / 'kernel.bin'), str(len(shim))], capture_output=True)
         self.assertEqual(found.returncode, 0)
@@ -325,6 +327,16 @@ class Stage0AndBootHookTests(unittest.TestCase):
         (self.work / 'plain.bin').write_bytes(bundle + bytes(64))
         plain = subprocess.run([str(exe), str(self.work / 'plain.bin'), '0'], capture_output=True)
         self.assertEqual(plain.returncode, 1, 'no boot manager where nothing follows a bundle')
+        # Truncated bundle / missing trailer / overflowing sizes / oversized trailer[1] must all return NULL.
+        (self.work / 'trunc.bin').write_bytes(embedded[len(shim):-1])
+        trunc = subprocess.run([str(exe), str(self.work / 'trunc.bin'), '0'], capture_output=True)
+        self.assertEqual(trunc.returncode, 1, 'truncated manager payload must be rejected')
+        (self.work / 'no_trailer.bin').write_bytes(bundle)
+        no_tr = subprocess.run([str(exe), str(self.work / 'no_trailer.bin'), '0'], capture_output=True)
+        self.assertEqual(no_tr.returncode, 1, 'missing trailer must be rejected')
+        (self.work / 'ovf.bin').write_bytes(struct.pack('<4I1024s', 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, b''))
+        ovf = subprocess.run([str(exe), str(self.work / 'ovf.bin'), '0'], capture_output=True)
+        self.assertEqual(ovf.returncode, 1, 'overflowing section sizes must be rejected')
 
         bad = self.run_cli('--no-android', '--uefi', str(uefi_v2), '--bundle', str(self.work / 'BOOT.BIN'),
                            '-o', str(self.work / 'x.img'))

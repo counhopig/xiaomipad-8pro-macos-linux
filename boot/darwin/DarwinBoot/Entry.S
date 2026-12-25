@@ -14,6 +14,7 @@ ASM_FUNC(DarwinEnter)
   cbz x4, 2f
   lsr x9, x5, #4
   bic x9, x9, #7
+  cbz x9, 2f
   mov w10, #0xFF00
   movk w10, #0xFF00, lsl #16
   mov x11, x4

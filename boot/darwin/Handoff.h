@@ -15,6 +15,7 @@ struct handoff {
     const void *bundle;      // +0x20
     const volatile diag_u32 *panel_gpio;  // +0x28
     const void *fdt;         // +0x30
+    diag_u64 bundle_bytes;   // +0x38
 };
 
 _Static_assert(__builtin_offsetof(struct handoff, console) == 0 &&
@@ -22,7 +23,8 @@ _Static_assert(__builtin_offsetof(struct handoff, console) == 0 &&
                __builtin_offsetof(struct handoff, size) == 28 &&
                __builtin_offsetof(struct handoff, bundle) == 32 &&
                __builtin_offsetof(struct handoff, panel_gpio) == 40 &&
-               __builtin_offsetof(struct handoff, fdt) == 48,
+               __builtin_offsetof(struct handoff, fdt) == 48 &&
+               __builtin_offsetof(struct handoff, bundle_bytes) == 56,
                "struct handoff ABI offsets changed");
 
 #define HANDOFF_HAS(h, field) \
@@ -43,12 +45,35 @@ struct boot_bundle {
 // installed boot manager or bundle from the ESP. Images written to boot_a embed no bundle.
 #define EMBEDDED_MANAGER_MAGIC 0x4d42554e58696e55ULL
 
-static inline const diag_u8 *embedded_manager(const struct boot_bundle *bundle, diag_u64 *bytes)
+static inline const diag_u8 *embedded_manager(const struct boot_bundle *bundle, diag_u64 bundle_bytes, diag_u64 *bytes)
 {
-    diag_u64 end = sizeof(*bundle) + (diag_u64)bundle->kernel_bytes + bundle->tree_bytes + bundle->seed_bytes +
-                   bundle->trust_bytes;
-    const diag_u64 *trailer = (const diag_u64 *)((const diag_u8 *)bundle + ((end + 7) & ~7ULL));
-    if (trailer[0] != EMBEDDED_MANAGER_MAGIC || trailer[1] == 0) {
+    if (!bundle || !bytes || bundle_bytes < sizeof(*bundle)) {
+        return 0;
+    }
+    diag_u64 end = sizeof(*bundle);
+    const diag_u32 sizes[4] = {
+        bundle->kernel_bytes,
+        bundle->tree_bytes,
+        bundle->seed_bytes,
+        bundle->trust_bytes,
+    };
+    for (unsigned i = 0; i < 4; ++i) {
+        if ((diag_u64)sizes[i] > bundle_bytes - end) {
+            return 0;
+        }
+        end += (diag_u64)sizes[i];
+    }
+    diag_u64 pad = (8ULL - (end & 7ULL)) & 7ULL;
+    if (pad > bundle_bytes - end) {
+        return 0;
+    }
+    diag_u64 trailer_off = end + pad;
+    if (bundle_bytes - trailer_off < 16ULL) {
+        return 0;
+    }
+    const diag_u64 *trailer = (const diag_u64 *)((const diag_u8 *)bundle + trailer_off);
+    if (trailer[0] != EMBEDDED_MANAGER_MAGIC || trailer[1] == 0 ||
+        trailer[1] > bundle_bytes - trailer_off - 16ULL) {
         return 0;
     }
     *bytes = trailer[1];
