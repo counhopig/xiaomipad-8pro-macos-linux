@@ -13,6 +13,9 @@ struct SchedState {
     IOSimpleLock *fcLock[2]{};
     uint64_t levelChanges[2]{};
     uint64_t cswUpdates[2]{};
+    uint64_t bwSeq[2]{};         // incremented under fcLock[d] on every commit
+    uint64_t bwReportedSeq[2]{}; // latest seq already submitted to sm8750_bandwidth*
+    uint32_t bwBusy[2]{};        // non-overlapping drain ownership for domain d
     uint64_t inputBoostDurationAbs = 0;
     uint64_t inputBoosts = 0;
     uint32_t callbackState = 0;  // bit 0 admits callbacks, the upper bits count users
@@ -47,9 +50,31 @@ void reportFrequency(unsigned d, uint32_t khz, bool mayWake = true) {
     if (mayWake) sm8750_bandwidth(SM8750_BANDWIDTH_CPU0 + d, 0u, peak);
     else sm8750_bandwidth_nowake(SM8750_BANDWIDTH_CPU0 + d, 0u, peak);
 }
+// Serialize per-domain bandwidth reports outside fcLock[d] so stale commits cannot overwrite
+// a newer frequency floor and calls for one domain never overlap (Sm8750Bandwidth.h).
+void publishBandwidth(unsigned d, uint64_t seq, bool mayWake = true) {
+    if (__atomic_load_n(&schedState.bwReportedSeq[d], __ATOMIC_ACQUIRE) >= seq) return;
+    for (;;) {
+        if (__atomic_exchange_n(&schedState.bwBusy[d], 1u, __ATOMIC_ACQ_REL) != 0u) return;
+        const uint64_t curSeq = __atomic_load_n(&schedState.bwSeq[d], __ATOMIC_ACQUIRE);
+        const uint64_t repSeq = __atomic_load_n(&schedState.bwReportedSeq[d], __ATOMIC_ACQUIRE);
+        if (curSeq > repSeq) {
+            const uint32_t latestKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_ACQUIRE);
+            reportFrequency(d, latestKhz, mayWake);
+            __atomic_store_n(&schedState.bwReportedSeq[d], curSeq, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&schedState.bwBusy[d], 0u, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (__atomic_load_n(&schedState.bwSeq[d], __ATOMIC_ACQUIRE) <=
+            __atomic_load_n(&schedState.bwReportedSeq[d], __ATOMIC_ACQUIRE)) {
+            return;
+        }
+    }
+}
 inline void setFrequency(unsigned d, uint32_t khz, bool mayWake = true) {
     __atomic_store_n(&schedState.curKhz[d], khz, __ATOMIC_RELEASE);
-    reportFrequency(d, khz, mayWake);
+    const uint64_t seq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
+    publishBandwidth(d, seq, mayWake);
 }
 governor::ThreadLoad *threadLoad(struct perfcontrol_thread_data *thread) {
     return thread && thread->perfctl_class != PERFCONTROL_CLASS_IDLE ?
@@ -84,7 +109,7 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
     const uint32_t curTarget = __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED);
     target = ds.clampLevel(target);
     if (target == curTarget || (quantum && target < curTarget)) return;
-    bool committed = false;
+    uint64_t committedSeq = 0;
     auto commit = [&] {
         if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
             !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
@@ -95,9 +120,9 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
                                                 mach_absolute_time, request);
         if (appliedTarget >= 0) {
             __atomic_store_n(&schedState.curKhz[d], schedState.domains[d].levels[appliedTarget].khz, __ATOMIC_RELEASE);
+            committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
             __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
             if (!quantum) __atomic_fetch_add(&schedState.cswUpdates[d], 1u, __ATOMIC_RELAXED);
-            committed = true;
         }
     };
     if (quantum) {
@@ -109,10 +134,9 @@ void updateFrequency(perfcontrol_event event, uint32_t cpu, uint64_t timestamp,
         FcGuard guard(schedState.fcLock[d]);
         commit();
     }
-    if (committed) {
+    if (committedSeq) {
         // Call outside fcLock[d], and defer thread_call operations when wake-unsafe or at splsched (quantum).
-        const uint32_t latestKhz = __atomic_load_n(&schedState.curKhz[d], __ATOMIC_ACQUIRE);
-        reportFrequency(unsigned(d), latestKhz, !wakeUnsafe && !quantum);
+        publishBandwidth(unsigned(d), committedSeq, !wakeUnsafe && !quantum);
     }
 }
 void contextSwitch(perfcontrol_event event, uint32_t cpu, uint64_t timestamp, uint32_t flags,
@@ -149,23 +173,23 @@ void boostInputNow() {
         const unsigned target = ds.clampLevel(scmi::slowestAtLeast(dom, governor::inputBoostTargetKhz(d)));
         if (target <= __atomic_load_n(&ds.nextLevel, __ATOMIC_RELAXED)) continue;
         if (!ds.shouldUpdate(now)) continue;
-        bool committed = false;
+        uint64_t committedSeq = 0;
         {
             FcGuard guard(schedState.fcLock[d]);
             if (!(__atomic_load_n(&schedState.callbackState, __ATOMIC_RELAXED) & kOpen) ||
                 !__atomic_load_n(&schedState.fastSwitchReady, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2 ||
-                !schedState.fcSet[d].ready()) return;
+                __atomic_load_n(&cpuMode, __ATOMIC_RELAXED) != 2) return;
+            if (!schedState.fcSet[d].ready()) continue;
             const int appliedTarget = ds.commitFast(schedState.fcSet[d], dom, target,
                                                     mach_absolute_time, governor::FastRequest::RiseOnly);
             if (appliedTarget >= 0) {
                 __atomic_store_n(&schedState.curKhz[d], dom.levels[appliedTarget].khz, __ATOMIC_RELEASE);
+                committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
                 __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
-                committed = true;
             }
         }
-        if (committed)
-            reportFrequency(d, __atomic_load_n(&schedState.curKhz[d], __ATOMIC_ACQUIRE), true);
+        if (committedSeq)
+            publishBandwidth(d, committedSeq, true);
     }
 }
 struct sched_perfcontrol_callbacks callbacks;

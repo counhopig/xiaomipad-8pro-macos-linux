@@ -732,5 +732,6 @@ int main()
     registered_callbacks::testShortBurstIdleDropWithoutStuckClock();
     registered_callbacks::testEstimateFallsPerSleepNotPerPreemption();
     registered_callbacks::testWakeUnsafeRouting();
+    registered_callbacks::testBandwidthSerializationAndBoostContinue();
     return 0;
 }

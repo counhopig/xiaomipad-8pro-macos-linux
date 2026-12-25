@@ -450,7 +450,7 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
         : 0;
 
     int status = 0;
-    bool committedFast = false;
+    uint64_t committedSeq = 0;
     if (schedState.fcSet[d].ready()) {
         {
             FcGuard guard(schedState.fcLock[d]);
@@ -469,17 +469,17 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
                 const int committed = ds.commitFast(schedState.fcSet[d], dom, desired, mach_absolute_time, request);
                 if (committed >= 0) {
                     __atomic_store_n(&schedState.curKhz[d], dom.levels[committed].khz, __ATOMIC_RELEASE);
+                    committedSeq = __atomic_add_fetch(&schedState.bwSeq[d], 1u, __ATOMIC_ACQ_REL);
                     if (!critical || applied[d] != committed)
                         __atomic_fetch_add(&schedState.levelChanges[d], 1u, __ATOMIC_RELAXED);
                     applied[d] = committed;
-                    committedFast = true;
                 } else if (effectiveMode == 2) {
                     applied[d] = int(current);
                 }
             }
         }
-        if (committedFast)
-            reportFrequency(d, __atomic_load_n(&schedState.curKhz[d], __ATOMIC_ACQUIRE), true);
+        if (committedSeq)
+            publishBandwidth(d, committedSeq, true);
     } else {
         __atomic_store_n(&ds.maxLevel, ceiling, __ATOMIC_RELEASE);
         if (dom.canSet && (critical || applied[d] < 0 || int(ceiling) != applied[d])) {

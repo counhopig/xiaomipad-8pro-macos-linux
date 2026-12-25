@@ -60,10 +60,16 @@ bool IOSimpleLockTryLock(IOSimpleLock *lock)
     lock->held = true;
     return true;
 }
+void (*onLockHook)() = nullptr;
 IOInterruptState IOSimpleLockLockDisableInterrupt(IOSimpleLock *lock)
 {
     CHECK(!lock->held);
     lock->held = true;
+    if (onLockHook) {
+        auto fn = onLockHook;
+        onLockHook = nullptr;
+        fn();
+    }
     return false;
 }
 void IOSimpleLockUnlock(IOSimpleLock *lock)
@@ -586,6 +592,49 @@ void testWakeUnsafeRouting()
     CHECK(bandwidthWakeCalls == wakeBeforeSafe + 1 && !bandwidthNotes[0].nowake);
     CHECK(!hw.lock.held);
     std::printf("PASS: registered callbacks WAKE_UNSAFE / quantum deferral\n");
+}
+
+void testBandwidthSerializationAndBoostContinue()
+{
+    TestDomain hw;
+    const auto &perf = schedState.domains[0];
+    const auto &prime = schedState.domains[1];
+
+    // THM-1: stale high-frequency publish after a newer low-frequency commit must not overwrite the floor.
+    bandwidthWakeCalls = 0;
+    bandwidthNotes[0] = {};
+    schedState.curKhz[0] = perf.levels[15].khz;
+    const uint64_t seqHigh = __atomic_add_fetch(&schedState.bwSeq[0], 1u, __ATOMIC_ACQ_REL);
+    schedState.curKhz[0] = perf.levels[0].khz;
+    const uint64_t seqLow = __atomic_add_fetch(&schedState.bwSeq[0], 1u, __ATOMIC_ACQ_REL);
+    publishBandwidth(0, seqLow, true);
+    CHECK(bandwidthWakeCalls == 1 && bandwidthNotes[0].peak == governor::memoryKbps(0, perf.levels[0].khz));
+    // Preempted thread resuming with seqHigh must not regress the DRAM bandwidth vote.
+    publishBandwidth(0, seqHigh, true);
+    CHECK(bandwidthWakeCalls == 1 && bandwidthNotes[0].peak == governor::memoryKbps(0, perf.levels[0].khz));
+
+    // THM-1: if a newer commit arrives while bwBusy[0] is held, the active publisher loops and submits the latest khz.
+    schedState.bwBusy[0] = 1u;
+    schedState.curKhz[0] = perf.levels[1].khz;
+    const uint64_t seqDuringBusy = __atomic_add_fetch(&schedState.bwSeq[0], 1u, __ATOMIC_ACQ_REL);
+    publishBandwidth(0, seqDuringBusy, true);
+    CHECK(bandwidthWakeCalls == 1);  // non-overlapping contract preserved
+    schedState.bwBusy[0] = 0u;
+    publishBandwidth(0, seqDuringBusy, true);
+    CHECK(bandwidthWakeCalls == 2 && bandwidthNotes[0].peak == governor::memoryKbps(0, perf.levels[1].khz));
+
+    // THM-2: if domain 0 loses readiness between the outer check and fcLock[0], boostInputNow() still boosts domain 1.
+    clockNow = 2000000;
+    schedState.sched[0].nextLevel = 0;
+    schedState.sched[1].nextLevel = 0;
+    hw.mmio = 0;
+    hw.mmio1 = 0;
+    onLockHook = [] { schedState.fcSet[0].chan = nullptr; };
+    boostInputNow();
+    const unsigned wantPrime = scmi::slowestAtLeast(prime, governor::kInputBoostFloorPrimeKhz);
+    CHECK(!onLockHook && hw.mmio == 0 && hw.mmio1 == prime.levels[wantPrime].key);
+    schedState.fcSet[0].chan = &hw.mmio;
+    std::printf("PASS: bandwidth serialization and boostInputNow domain continue\n");
 }
 
 }  // namespace registered_callbacks
