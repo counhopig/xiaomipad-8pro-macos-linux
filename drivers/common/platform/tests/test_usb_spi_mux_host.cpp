@@ -42,11 +42,13 @@ struct FakeHal {
     ++unmasks;
     if (onUnmask) onUnmask(onUnmaskArg);
   }
-  void drainIsr(volatile uint32_t *inIsr)
+  bool drainResult = true;
+  bool drainIsr(volatile uint32_t *inIsr)
   {
     ++drains;
     if (onDrain) onDrain(onDrainArg);
-    CHECK(*inIsr == 0u);
+    if (drainResult) CHECK(*inIsr == 0u);
+    return drainResult && *inIsr == 0u;
   }
 };
 
@@ -145,7 +147,43 @@ int main()
     CHECK(mux.claim(h, kSpiOwnerDevice, devHandler, &devArg, true, &rb, &rt) == 0);
   }
 
-  // 10. Storm trip disables permanently and refuses unmask/reclaim.
+  // 10. Cross-claim ABA during unmask(): release(Device) + claim(Device, unmaskNow=false) must stay masked.
+  {
+    struct AbaCtx { Spi133MuxState *m; FakeHal *hal; int *arg; uint32_t *rb; uint64_t *rt; } actx{&mux, &h, &devArg, &rb, &rt};
+    h.onUnmask = [](void *p) {
+      auto *ac = static_cast<AbaCtx *>(p);
+      ac->hal->onUnmask = nullptr;
+      ac->m->release(*ac->hal, kSpiOwnerDevice);
+      CHECK(ac->m->claim(*ac->hal, kSpiOwnerDevice, devHandler, ac->arg, false, ac->rb, ac->rt) == 0);
+    };
+    h.onUnmaskArg = &actx;
+    mux.unmask(h, kSpiOwnerDevice);
+    h.onUnmask = nullptr;
+    h.onUnmaskArg = nullptr;
+    CHECK(!h.gicdEnabled && mux.liveFor(kSpiOwnerDevice));
+  }
+
+  // 11. Timed-out drainIsr() fails closed without overwriting or nulling ctx.
+  {
+    int altArg = 42;
+    h.drainResult = false;
+    __atomic_store_n(&mux.inIsr, 1u, __ATOMIC_SEQ_CST);
+    mux.release(h, kSpiOwnerDevice);
+    CHECK(__atomic_load_n(&mux.ctx, __ATOMIC_ACQUIRE) == &devArg);
+    CHECK(__atomic_load_n(&mux.handler, __ATOMIC_ACQUIRE) == nullptr);
+    CHECK(__atomic_load_n(&mux.drainFailed, __ATOMIC_ACQUIRE) == 1u);
+    CHECK(!h.gicdEnabled && !mux.liveFor(kSpiOwnerDevice));
+    CHECK(mux.claim(h, kSpiOwnerHost, hostHandler, &altArg, true, &rb, &rt) == -16);
+    CHECK(__atomic_load_n(&mux.ctx, __ATOMIC_ACQUIRE) == &devArg);
+    CHECK(!h.gicdEnabled && !mux.liveFor(kSpiOwnerHost));
+    // Once inIsr drains, claim succeeds again and clears drainFailed.
+    __atomic_store_n(&mux.inIsr, 0u, __ATOMIC_SEQ_CST);
+    h.drainResult = true;
+    CHECK(mux.claim(h, kSpiOwnerDevice, devHandler, &devArg, true, &rb, &rt) == 0);
+    CHECK(__atomic_load_n(&mux.drainFailed, __ATOMIC_ACQUIRE) == 0u);
+  }
+
+  // 12. Storm trip disables permanently and refuses unmask/reclaim.
   mux.trip(h, kSpiOwnerDevice);
   CHECK(!h.gicdEnabled && !mux.liveFor(kSpiOwnerDevice));
   mux.unmask(h, kSpiOwnerDevice);
@@ -156,6 +194,6 @@ int main()
     std::printf("test_usb_spi_mux_host: %d failure(s)\n", gFailures);
     return 1;
   }
-  std::printf("test_usb_spi_mux_host: all 10 scenarios passed\n");
+  std::printf("test_usb_spi_mux_host: all 12 scenarios passed\n");
   return 0;
 }

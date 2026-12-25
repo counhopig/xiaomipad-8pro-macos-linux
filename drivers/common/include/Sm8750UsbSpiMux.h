@@ -17,11 +17,15 @@ constexpr uint32_t kSpiOwnerHost = 2u;     // Sm8750UsbHostNub
 // Thread-context claim()/release() are serialized by claimLock; primaryIsr(), mask(), unmask(), and trip()
 // are strictly lock-free. Dekker SEQ_CST ordering between handler=nullptr and inIsr ensures release()/claim()
 // never overwrite or clear ctx while an in-flight primaryIsr() can still observe the previous handler.
+// ownerState packs (generation << 32) | owner so unmask() rejects cross-claim ABA windows atomically.
 struct Spi133MuxState {
   volatile uint32_t claimLock = 0u;
   volatile uint32_t attached = 0u;
   volatile uint32_t tripped = 0u;
   volatile uint32_t owner = kSpiOwnerNone;
+  volatile uint32_t ownerGen = 0u;
+  volatile uint64_t ownerState = kSpiOwnerNone;
+  volatile uint32_t drainFailed = 0u;
   void (*volatile handler)(void *) = nullptr;
   void *volatile ctx = nullptr;
   volatile uint32_t inIsr = 0u;
@@ -29,6 +33,13 @@ struct Spi133MuxState {
   volatile uint64_t orphans = 0u;
   uint32_t readback = 0u;
   uint64_t router = 0u;
+
+  void setOwnerLocked(uint32_t who)
+  {
+    const uint32_t nextGen = __atomic_add_fetch(&ownerGen, 1u, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&ownerState, (uint64_t(nextGen) << 32) | uint64_t(who), __ATOMIC_SEQ_CST);
+    __atomic_store_n(&owner, who, __ATOMIC_SEQ_CST);
+  }
 
   template <class Hal>
   void lockThreads(Hal &h)
@@ -64,13 +75,18 @@ struct Spi133MuxState {
       }
       __atomic_store_n(&attached, 1u, __ATOMIC_RELEASE);
     }
-    __atomic_store_n(&owner, kSpiOwnerNone, __ATOMIC_SEQ_CST);
+    setOwnerLocked(kSpiOwnerNone);
     h.maskGicd();
     __atomic_store_n(&handler, static_cast<void (*)(void *)>(nullptr), __ATOMIC_SEQ_CST);
-    h.drainIsr(&inIsr);
+    if (!h.drainIsr(&inIsr)) {
+      __atomic_store_n(&drainFailed, 1u, __ATOMIC_SEQ_CST);
+      unlockThreads();
+      return -16;
+    }
+    __atomic_store_n(&drainFailed, 0u, __ATOMIC_RELEASE);
     // All in-flight ISRs have drained; install ctx and owner before publishing handler so fn() never sees owner==None.
     __atomic_store_n(&ctx, c, __ATOMIC_RELEASE);
-    __atomic_store_n(&owner, who, __ATOMIC_SEQ_CST);
+    setOwnerLocked(who);
     __atomic_store_n(&handler, fn, __ATOMIC_SEQ_CST);
     if (rbOut) *rbOut = readback;
     if (rtOut) *rtOut = router;
@@ -90,11 +106,16 @@ struct Spi133MuxState {
       unlockThreads();
       return;
     }
-    __atomic_store_n(&owner, kSpiOwnerNone, __ATOMIC_SEQ_CST);
+    setOwnerLocked(kSpiOwnerNone);
     h.maskGicd();
     __atomic_store_n(&handler, static_cast<void (*)(void *)>(nullptr), __ATOMIC_SEQ_CST);
     // Keep ctx valid until every in-flight primaryIsr() that observed the previous handler has returned.
-    h.drainIsr(&inIsr);
+    if (!h.drainIsr(&inIsr)) {
+      __atomic_store_n(&drainFailed, 1u, __ATOMIC_SEQ_CST);
+      unlockThreads();
+      return;
+    }
+    __atomic_store_n(&drainFailed, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&ctx, static_cast<void *>(nullptr), __ATOMIC_RELEASE);
     unlockThreads();
   }
@@ -110,10 +131,11 @@ struct Spi133MuxState {
   void unmask(Hal &h, uint32_t who)
   {
     if (__atomic_load_n(&tripped, __ATOMIC_SEQ_CST) != 0u) return;
-    if (__atomic_load_n(&owner, __ATOMIC_SEQ_CST) != who) return;
+    const uint64_t snap = __atomic_load_n(&ownerState, __ATOMIC_SEQ_CST);
+    if (uint32_t(snap) != who) return;
     h.unmaskGicd();
-    // Lock-free re-check closes the preemption window against a concurrent release() or trip().
-    if (__atomic_load_n(&owner, __ATOMIC_SEQ_CST) != who ||
+    // Lock-free generation+owner re-check closes both release() and release()+re-claim() ABA windows.
+    if (__atomic_load_n(&ownerState, __ATOMIC_SEQ_CST) != snap ||
         __atomic_load_n(&tripped, __ATOMIC_SEQ_CST) != 0u) {
       h.maskGicd();
     }

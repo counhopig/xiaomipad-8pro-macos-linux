@@ -70,13 +70,18 @@ struct KernelMuxHal {
     dsb();
   }
 
-  void drainIsr(volatile uint32_t *inIsr)
+  bool drainIsr(volatile uint32_t *inIsr)
   {
     // Primary ISR is bounded to a single MMIO read/mask (sub-10 us); wait up to 10 ms (1000 x 10 us, cf. Sm8750Irq.h)
     // for any in-flight primaryIsr() on the boot CPU to finish before mutating ctx/handler.
-    for (unsigned i = 0; i < 1000 && __atomic_load_n(inIsr, __ATOMIC_SEQ_CST) != 0u; ++i) {
+    for (unsigned i = 0; i < 1000; ++i) {
+      if (__atomic_load_n(inIsr, __ATOMIC_SEQ_CST) == 0u) return true;
       IODelay(10);
     }
+    const bool drained = __atomic_load_n(inIsr, __ATOMIC_SEQ_CST) == 0u;
+    if (!drained) IOLog("Sm8750UsbSpiMux: drainIsr timed out with inIsr=%u; keeping ctx and SPI 133 masked\n",
+                        __atomic_load_n(inIsr, __ATOMIC_RELAXED));
+    return drained;
   }
 };
 
