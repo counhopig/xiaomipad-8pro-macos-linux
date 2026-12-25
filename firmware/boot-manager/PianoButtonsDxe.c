@@ -14,22 +14,13 @@
 
 #include "ButtonsLogic.h"
 #include "PianoBootBoard.h"
+#include "PianoSdam.h"
 
-#define SPMI_APID_MAP_OFFSET  0x2000U
-#define SPMI_MAX_APIDS        1024U
-#define SPMI_OBSV_STRIDE      0x20U
-#define SPMI_OBSV_CMD         0x00U
-#define SPMI_OBSV_STATUS      0x08U
-#define SPMI_OBSV_RDATA0      0x18U
-#define SPMI_OP_EXT_READL     1U
-#define SPMI_STATUS_DONE      0x01U
-#define SPMI_STATUS_ERRORS    0x0EU
 #define PMIC_REG_INT_RT_STS   0x10U
 
-// Linux drivers/spmi/spmi-pmic-arb.c pmic_arb_wait_for_done (1000 us ceiling)
-// and drivers/input/keyboard/gpio_keys.c 20 ms poll period (200000 100 ns units).
-#define SPMI_POLL_LIMIT_US    1000U
-#define BUTTON_POLL_100NS     (20ULL * 10000ULL)
+// Linux drivers/input/keyboard/gpio_keys.c 20 ms poll period (200000 100 ns units).
+#define BUTTON_POLL_100NS             (20ULL * 10000ULL)
+#define BUTTON_MAX_CONSECUTIVE_ERRORS 5U
 
 #define KEY_QUEUE_CAP         16U
 #define KEY_NOTIFY_CAP        8U
@@ -68,6 +59,7 @@ STATIC struct piano_btn_state            mBtnState;
 STATIC EFI_INPUT_KEY                     mQueue[KEY_QUEUE_CAP];
 STATIC UINTN                             mHead;
 STATIC UINTN                             mTail;
+STATIC UINT32                            mConsecutiveErrors;
 STATIC volatile BOOLEAN                  mStopped;
 
 STATIC struct {
@@ -75,57 +67,16 @@ STATIC struct {
     EFI_KEY_NOTIFY_FUNCTION Function;
 } mNotifies[KEY_NOTIFY_CAP];
 
-STATIC EFI_STATUS FindEe0Apid(UINT16 Ppid, UINT32 Count, UINT16 *OutApid)
-{
-    BOOLEAN Found = FALSE;
-    BOOLEAN Owned = FALSE;
-    for (UINT32 i = 0; i < Count; ++i) {
-        UINT32 Map = MmioRead32(PIANO_SPMI_CORE + SPMI_APID_MAP_OFFSET + 4U * i);
-        if (Map == 0 || ((Map >> 8) & 0xFFFU) != Ppid) {
-            continue;
-        }
-        UINT32 Owner = MmioRead32(PIANO_SPMI_CONFIG + 4U * i) & 0x7U;
-        if (!Found || Owner == 0) {
-            *OutApid = (UINT16)i;
-            Found    = TRUE;
-            Owned    = (Owner == 0);
-        }
-    }
-    return (Found && Owned) ? EFI_SUCCESS : EFI_ACCESS_DENIED;
-}
-
-STATIC EFI_STATUS SpmiObserverRead8(UINT16 Apid, UINT8 Reg, UINT8 *Value)
-{
-    if (Apid >= SPMI_MAX_APIDS) {
-        return EFI_INVALID_PARAMETER;
-    }
-    UINTN Channel = PIANO_SPMI_OBSERVER + (UINTN)SPMI_OBSV_STRIDE * Apid;
-    MmioWrite32(Channel + SPMI_OBSV_CMD, (SPMI_OP_EXT_READL << 27) | ((UINT32)Reg << 4));
-    // Polling ceiling matches Linux drivers/spmi/spmi-pmic-arb.c pmic_arb_wait_for_done.
-    for (UINTN us = 0; us < SPMI_POLL_LIMIT_US; ++us) {
-        UINT32 Status = MmioRead32(Channel + SPMI_OBSV_STATUS);
-        if ((Status & SPMI_STATUS_DONE) != 0) {
-            if ((Status & SPMI_STATUS_ERRORS) != 0) {
-                return EFI_DEVICE_ERROR;
-            }
-            *Value = (UINT8)MmioRead32(Channel + SPMI_OBSV_RDATA0);
-            return EFI_SUCCESS;
-        }
-        gBS->Stall(1);
-    }
-    return EFI_TIMEOUT;
-}
-
 STATIC EFI_STATUS SampleHardwareKeys(UINT8 *OutKeys)
 {
     UINT8 Pon  = 0;
     UINT8 Gpio = 0xFFU;
-    EFI_STATUS Status = SpmiObserverRead8(mPonApid, PMIC_REG_INT_RT_STS, &Pon);
+    EFI_STATUS Status = PianoSdamRead8(mPonApid, PMIC_REG_INT_RT_STS, &Pon);
     if (EFI_ERROR(Status)) {
         return Status;
     }
     if (PIANO_INPUT_GPIO_VOL_DOWN_BIT != 0 || PIANO_INPUT_GPIO_VOL_UP_BIT != 0) {
-        Status = SpmiObserverRead8(mGpioApid, PMIC_REG_INT_RT_STS, &Gpio);
+        Status = PianoSdamRead8(mGpioApid, PMIC_REG_INT_RT_STS, &Gpio);
         if (EFI_ERROR(Status)) {
             return Status;
         }
@@ -167,10 +118,13 @@ STATIC VOID EFIAPI PollButtons(EFI_EVENT Event, VOID *Context)
     }
     UINT8 Keys = 0;
     if (EFI_ERROR(SampleHardwareKeys(&Keys))) {
-        mStopped = TRUE;
-        gBS->SetTimer(mPollEvent, TimerCancel, 0);
+        if (++mConsecutiveErrors >= BUTTON_MAX_CONSECUTIVE_ERRORS) {
+            mStopped = TRUE;
+            gBS->SetTimer(mPollEvent, TimerCancel, 0);
+        }
         return;
     }
+    mConsecutiveErrors = 0;
     enum piano_btn_event Ev = piano_buttons_step(&mBtnState, Keys);
     switch (Ev) {
         case PIANO_BTN_EVENT_UP:
@@ -305,18 +259,12 @@ STATIC EFI_STATUS EFIAPI ButtonsUnregisterKeyNotify(EFI_SIMPLE_TEXT_INPUT_EX_PRO
 EFI_STATUS EFIAPI PianoButtonsEntry(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable)
 {
     (VOID)ImageHandle;
-    UINT32 Version = MmioRead32(PIANO_SPMI_CORE);
-    UINT32 Count   = MmioRead32(PIANO_SPMI_CORE + 4U) & 0x7FFU;
-    if ((Version >> 28) != 7U || Count == 0 || Count > SPMI_MAX_APIDS) {
-        return EFI_UNSUPPORTED;
-    }
-
-    EFI_STATUS Status = FindEe0Apid(PIANO_INPUT_PON_PPID, Count, &mPonApid);
+    EFI_STATUS Status = PianoSdamFindEe0Apid(PIANO_INPUT_PON_PPID, &mPonApid);
     if (EFI_ERROR(Status)) {
         return Status;
     }
     if (PIANO_INPUT_GPIO_VOL_DOWN_BIT != 0 || PIANO_INPUT_GPIO_VOL_UP_BIT != 0) {
-        Status = FindEe0Apid(PIANO_INPUT_GPIO_PPID, Count, &mGpioApid);
+        Status = PianoSdamFindEe0Apid(PIANO_INPUT_GPIO_PPID, &mGpioApid);
         if (EFI_ERROR(Status)) {
             return Status;
         }

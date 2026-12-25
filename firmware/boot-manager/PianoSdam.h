@@ -63,6 +63,9 @@ PianoSdamFindEe0Apid(UINT16 Ppid, UINT16 *OutApid)
 STATIC EFI_STATUS
 PianoSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
 {
+    if (Apid >= PIANO_SPMI_MAX_APIDS || Value == NULL) {
+        return EFI_INVALID_PARAMETER;
+    }
     UINTN Obsv = PIANO_SPMI_OBSERVER + (UINTN)PIANO_SPMI_OBSV_STRIDE * Apid;
     MmioWrite32(Obsv + PIANO_SPMI_REG_CMD, (PIANO_SPMI_OP_EXT_READL << 27) | ((UINT32)Offset << 4));
     EFI_STATUS Status = PianoSpmiWaitChannel(Obsv);
@@ -75,6 +78,9 @@ PianoSdamRead8(UINT16 Apid, UINT8 Offset, UINT8 *Value)
 STATIC EFI_STATUS
 PianoSdamWriteVerified8(UINT16 Apid, UINT8 Offset, UINT8 Value)
 {
+    if (Apid >= PIANO_SPMI_MAX_APIDS) {
+        return EFI_INVALID_PARAMETER;
+    }
     UINTN Chnl = PIANO_SPMI_CHANNELS + (UINTN)PIANO_SPMI_CHNL_STRIDE * Apid;
     MmioWrite32(Chnl + PIANO_SPMI_REG_WDATA0, Value);
     MmioWrite32(Chnl + PIANO_SPMI_REG_CMD, (PIANO_SPMI_OP_EXT_WRITEL << 27) | ((UINT32)Offset << 4));
@@ -90,6 +96,7 @@ PianoSdamWriteVerified8(UINT16 Apid, UINT8 Offset, UINT8 Value)
     return ReadBack == Value ? EFI_SUCCESS : EFI_DEVICE_ERROR;
 }
 
+#ifdef STAGE0_SDAM_BYTES
 STATIC int
 PianoSdamIoRead8(VOID *Ctx, stage0_u8 Reg, stage0_u8 *Val)
 {
@@ -127,5 +134,6 @@ PianoSdamInit(struct stage0_sdam_io *Io, UINT16 *ApidSlot)
     Io->base   = (stage0_u8)PIANO_SDAM_OFFSET;
     return EFI_SUCCESS;
 }
+#endif /* STAGE0_SDAM_BYTES */
 
 #endif /* PIANO_SDAM_H */

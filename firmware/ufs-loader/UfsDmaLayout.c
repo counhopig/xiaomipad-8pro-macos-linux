@@ -62,7 +62,9 @@ EFI_STATUS UfsCheckReadResponse(CONST VOID *Trd,CONST VOID *Ucd,UINT8 Tag,UINT32
   *Transferred=Requested-Residual;return EFI_SUCCESS;
 }
 BOOLEAN UfsReadSense(CONST VOID *Ucd,UINT8 *Key,UINT8 *Asc,UINT8 *Ascq) {
-  if(Key)*Key=0xFF;if(Asc)*Asc=0xFF;if(Ascq)*Ascq=0xFF;
+  if(Key)*Key=0xFF;
+  if(Asc)*Asc=0xFF;
+  if(Ascq)*Ascq=0xFF;
   if(Ucd==NULL || Key==NULL || Asc==NULL || Ascq==NULL)return FALSE;
   CONST UINT8 *R=(CONST UINT8 *)Ucd+UFS_RESPONSE_OFFSET;
   UINTN Length=((UINTN)R[32]<<8)|R[33],Segment=((UINTN)R[10]<<8)|R[11];

@@ -208,3 +208,67 @@ static inline int darwin_prev_bundle_usable(
 #endif
 
 #endif /* BOOT_DARWIN_PREV_COMPAT_H */
+
+#if defined(DARWIN_PREV_COMPAT_UEFI) && !defined(DARWIN_IDENTITY_HOST_TEST) && !defined(BOOT_DARWIN_PREV_COMPAT_UEFI_H)
+#define BOOT_DARWIN_PREV_COMPAT_UEFI_H
+
+static inline BOOLEAN dpc_read_small_esp_file(
+    EFI_FILE_PROTOCOL *root,
+    CONST CHAR16 *path,
+    UINT8 *buf,
+    UINTN cap,
+    UINTN *out_len)
+{
+    EFI_FILE_PROTOCOL *file = NULL;
+    UINT64 size = 0;
+    *out_len = 0;
+    if (EFI_ERROR(root->Open(root, &file, (CHAR16 *)path, EFI_FILE_MODE_READ, 0))) {
+        return FALSE;
+    }
+    EFI_STATUS status = file->SetPosition(file, MAX_UINT64);
+    if (!EFI_ERROR(status)) {
+        status = file->GetPosition(file, &size);
+    }
+    if (!EFI_ERROR(status)) {
+        status = file->SetPosition(file, 0);
+    }
+    if (!EFI_ERROR(status) && size > 0 && size <= cap) {
+        UINTN read = (UINTN)size;
+        status = file->Read(file, &read, buf);
+        if (!EFI_ERROR(status) && read == (UINTN)size) {
+            *out_len = read;
+        } else {
+            status = EFI_END_OF_FILE;
+        }
+    } else if (!EFI_ERROR(status)) {
+        status = EFI_BAD_BUFFER_SIZE;
+    }
+    file->Close(file);
+    return !EFI_ERROR(status);
+}
+
+static inline BOOLEAN dpc_prev_bundle_compatible_volume(EFI_HANDLE volume_handle)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    if (volume_handle == NULL) {
+        return FALSE;
+    }
+    if (EFI_ERROR(gBS->HandleProtocol(volume_handle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&fs)) ||
+        fs == NULL || EFI_ERROR(fs->OpenVolume(fs, &root)) || root == NULL) {
+        return FALSE;
+    }
+
+    UINT8 version_buf[DARWIN_VERSION_MAX_BYTES];
+    UINT8 prev_id_buf[DARWIN_PREV_ID_MAX_BYTES];
+    UINTN version_len = 0;
+    UINTN prev_id_len = 0;
+    BOOLEAN ok = dpc_read_small_esp_file(root, DARWIN_VERSION_PATH, version_buf, sizeof(version_buf), &version_len) &&
+                 dpc_read_small_esp_file(root, DARWIN_PREV_BUNDLE_ID_PATH, prev_id_buf, sizeof(prev_id_buf), &prev_id_len) &&
+                 darwin_prev_bundle_compatible_raw(version_buf, (dpc_size)version_len,
+                                                   prev_id_buf, (dpc_size)prev_id_len) != 0;
+    root->Close(root);
+    return ok;
+}
+
+#endif /* DARWIN_PREV_COMPAT_UEFI */

@@ -20,6 +20,7 @@
 #include <Protocol/SimpleFileSystem.h>
 
 #include "BootHandoff.h"
+#define DARWIN_PREV_COMPAT_UEFI 1
 #include "DarwinPrevCompat.h"
 #include "Handoff.h"
 #include "PianoBootBoard.h"
@@ -307,56 +308,6 @@ EFI_STATUS PianoBootActionFastboot(VOID)
     return PianoEnterFastboot(GetEntryMailbox(), "Menu");
 }
 
-STATIC BOOLEAN ReadSmallEspFile(EFI_FILE_PROTOCOL *Root, CONST CHAR16 *Path, UINT8 *Buf, UINTN Cap, UINTN *OutLen)
-{
-    EFI_FILE_PROTOCOL *File = NULL;
-    UINT64 Size = 0;
-    *OutLen = 0;
-    if (EFI_ERROR(Root->Open(Root, &File, (CHAR16 *)Path, EFI_FILE_MODE_READ, 0))) {
-        return FALSE;
-    }
-    EFI_STATUS Status = File->SetPosition(File, MAX_UINT64);
-    if (!EFI_ERROR(Status)) Status = File->GetPosition(File, &Size);
-    if (!EFI_ERROR(Status)) Status = File->SetPosition(File, 0);
-    if (!EFI_ERROR(Status) && Size > 0 && Size <= Cap) {
-        UINTN Read = (UINTN)Size;
-        Status = File->Read(File, &Read, Buf);
-        if (!EFI_ERROR(Status) && Read == (UINTN)Size) {
-            *OutLen = Read;
-        } else {
-            Status = EFI_END_OF_FILE;
-        }
-    } else if (!EFI_ERROR(Status)) {
-        Status = EFI_BAD_BUFFER_SIZE;
-    }
-    File->Close(File);
-    return !EFI_ERROR(Status);
-}
-
-STATIC BOOLEAN PrevBundleCompatible(EFI_HANDLE VolumeHandle)
-{
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *Fs = NULL;
-    EFI_FILE_PROTOCOL *Root = NULL;
-    if (VolumeHandle == NULL) {
-        return FALSE;
-    }
-    if (EFI_ERROR(gBS->HandleProtocol(VolumeHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&Fs)) ||
-        Fs == NULL || EFI_ERROR(Fs->OpenVolume(Fs, &Root)) || Root == NULL) {
-        return FALSE;
-    }
-
-    UINT8 VersionBuf[DARWIN_VERSION_MAX_BYTES];
-    UINT8 PrevIdBuf[DARWIN_PREV_ID_MAX_BYTES];
-    UINTN VersionLen = 0;
-    UINTN PrevIdLen = 0;
-    BOOLEAN Ok = ReadSmallEspFile(Root, DARWIN_VERSION_PATH, VersionBuf, sizeof(VersionBuf), &VersionLen) &&
-                 ReadSmallEspFile(Root, DARWIN_PREV_BUNDLE_ID_PATH, PrevIdBuf, sizeof(PrevIdBuf), &PrevIdLen) &&
-                 darwin_prev_bundle_compatible_raw(VersionBuf, (dpc_size)VersionLen,
-                                                   PrevIdBuf, (dpc_size)PrevIdLen) != 0;
-    Root->Close(Root);
-    return Ok;
-}
-
 STATIC stage0_u32 ProbeInstalledOs(
     CONST UNIXNU_CONFIG *Config,
     BOOLEAN HaveAndroid,
@@ -389,7 +340,7 @@ STATIC stage0_u32 ProbeInstalledOs(
     if (MacosVol != NULL) {
         Probe.has_macos_bin  = UniXNUFileExists(MacosVol, DARWIN_BUNDLE_PATH) ? 1 : 0;
         if (UniXNUFileExists(MacosVol, DARWIN_PREV_BUNDLE_PATH)) {
-            Probe.has_macos_prev = PrevBundleCompatible(MacosVol) ? 1 : 0;
+            Probe.has_macos_prev = dpc_prev_bundle_compatible_volume(MacosVol) ? 1 : 0;
         }
     }
     if (HasMacosPrevOut != NULL) {

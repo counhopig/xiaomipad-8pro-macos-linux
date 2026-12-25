@@ -2,7 +2,6 @@
 // Reads the DarwinBoot bundle and this tablet's identity from a FAT volume, and provides the pure-C v2 identity
 // parser, V3 NVRAM variable writer and ADT root property upsert helper.
 #ifndef DARWIN_IDENTITY_HOST_TEST
-#include "DarwinBundle.h"
 #include "Handoff.h"
 #include <Library/ArmSmcLib.h>
 #include <Library/BaseMemoryLib.h>
@@ -10,6 +9,8 @@
 #include <Library/PrintLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Protocol/SimpleFileSystem.h>
+#define DARWIN_PREV_COMPAT_UEFI 1
+#include "DarwinBundle.h"
 #else
 #include <stdbool.h>
 #include <stddef.h>
@@ -554,49 +555,10 @@ static EFI_STATUS ReadBundle(struct mailbox *box, EFI_FILE_PROTOCOL *file, const
     return status;
 }
 
-static BOOLEAN ReadSmallEspFile(EFI_FILE_PROTOCOL *root, CONST CHAR16 *path, UINT8 *buf, UINTN cap, UINTN *outLen)
-{
-    EFI_FILE_PROTOCOL *file = NULL;
-    UINT64 size = 0;
-    *outLen = 0;
-    if (EFI_ERROR(root->Open(root, &file, (CHAR16 *)path, EFI_FILE_MODE_READ, 0))) return FALSE;
-    EFI_STATUS status = file->SetPosition(file, MAX_UINT64);
-    if (!EFI_ERROR(status)) status = file->GetPosition(file, &size);
-    if (!EFI_ERROR(status)) status = file->SetPosition(file, 0);
-    if (!EFI_ERROR(status) && size > 0 && size <= cap) {
-        UINTN read = (UINTN)size;
-        status = file->Read(file, &read, buf);
-        if (!EFI_ERROR(status) && read == (UINTN)size) {
-            *outLen = read;
-        } else {
-            status = EFI_END_OF_FILE;
-        }
-    } else if (!EFI_ERROR(status)) {
-        status = EFI_BAD_BUFFER_SIZE;
-    }
-    file->Close(file);
-    return !EFI_ERROR(status);
-}
-
 BOOLEAN DarwinPrevBundleCompatible(struct mailbox *box, EFI_HANDLE volumeHandle)
 {
     (VOID)box;
-    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
-    EFI_FILE_PROTOCOL *root = NULL;
-    if (!volumeHandle) return FALSE;
-    if (EFI_ERROR(gBS->HandleProtocol(volumeHandle, &gEfiSimpleFileSystemProtocolGuid, (VOID **)&fs)))
-        return FALSE;
-    if (EFI_ERROR(fs->OpenVolume(fs, &root))) return FALSE;
-
-    UINT8 versionBuf[DARWIN_VERSION_MAX_BYTES];
-    UINT8 prevIdBuf[DARWIN_PREV_ID_MAX_BYTES];
-    UINTN versionLen = 0;
-    UINTN prevIdLen = 0;
-    BOOLEAN ok = ReadSmallEspFile(root, DARWIN_VERSION_PATH, versionBuf, sizeof(versionBuf), &versionLen) &&
-                 ReadSmallEspFile(root, DARWIN_PREV_BUNDLE_ID_PATH, prevIdBuf, sizeof(prevIdBuf), &prevIdLen) &&
-                 darwin_prev_bundle_compatible(versionBuf, versionLen, prevIdBuf, prevIdLen);
-    root->Close(root);
-    return ok;
+    return dpc_prev_bundle_compatible_volume(volumeHandle);
 }
 
 EFI_STATUS DarwinReadBundle(

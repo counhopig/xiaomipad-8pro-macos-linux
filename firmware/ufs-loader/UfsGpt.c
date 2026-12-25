@@ -8,7 +8,8 @@ STATIC UINT32 ByteCrc(UINT32 C,UINT8 Byte) {
 }
 UINT32 UfsGptCrc32(CONST VOID *Data,UINTN Bytes) {
   CONST UINT8 *P=Data;UINT32 C=MAX_UINT32;
-  for(UINTN I=0;I<Bytes;++I)C=ByteCrc(C,P[I]);return ~C;
+  for(UINTN I=0;I<Bytes;++I)C=ByteCrc(C,P[I]);
+  return ~C;
 }
 EFI_STATUS UfsGptParseHeader(CONST VOID *Data,UINTN Bytes,UINT64 LastLba,UINT32 BlockBytes,UFS_GPT_HEADER *H) {
   if(Data==NULL || H==NULL || (BlockBytes!=512 && BlockBytes!=4096) || Bytes!=BlockBytes || LastLba<2)return EFI_INVALID_PARAMETER;
