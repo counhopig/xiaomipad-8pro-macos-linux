@@ -279,13 +279,16 @@ static AudioDeviceID findBluetoothOutputDevice(NSString *wantHex, NSString **uid
     return picked;
 }
 
-static bool writeSineWav(const char *path, long freqHz, long seconds)
+static bool writeSineWav(int fd, long freqHz, long seconds)
 {
     const uint32_t rate = 48000, samples = rate * (uint32_t)seconds, dataBytes = samples * 2, riffSize = 36 + dataBytes;
     const uint16_t audioFmt = 1, channels = 1, blockAlign = 2, bitsPerSample = 16;
     const uint32_t fmtLen = 16, byteRate = rate * 2;
-    FILE *fp = fopen(path, "wb");
-    if (!fp) return false;
+    FILE *fp = fdopen(fd, "wb");
+    if (!fp) {
+        close(fd);
+        return false;
+    }
     fwrite("RIFF", 1, 4, fp); fwrite(&riffSize, 4, 1, fp); fwrite("WAVEfmt ", 1, 8, fp);
     fwrite(&fmtLen, 4, 1, fp); fwrite(&audioFmt, 2, 1, fp); fwrite(&channels, 2, 1, fp);
     fwrite(&rate, 4, 1, fp); fwrite(&byteRate, 4, 1, fp); fwrite(&blockAlign, 2, 1, fp);
@@ -294,6 +297,10 @@ static bool writeSineWav(const char *path, long freqHz, long seconds)
     for (uint32_t i = 0; i < samples; ++i) {
         int16_t s = (int16_t)lrint(19660.0 * sin(step * (double)i));
         fwrite(&s, sizeof(s), 1, fp);
+    }
+    if (ferror(fp)) {
+        fclose(fp);
+        return false;
     }
     return fclose(fp) == 0;
 }
@@ -328,9 +335,8 @@ static int runTone(long freqHz, long seconds, NSString *optAddr)
             (void)AudioObjectSetPropertyData(kAudioObjectSystemObject, &defAddr, 0, NULL, sizeof(prevDev), &prevDev);
         return 5;
     }
-    close(fd);
     int rc = 5;
-    if (writeSineWav(wav, freqHz, seconds)) {
+    if (writeSineWav(fd, freqHz, seconds)) {
         pid_t pid = 0;
         char *const args[] = {"/usr/bin/afplay", wav, NULL};
         if (posix_spawnp(&pid, "/usr/bin/afplay", NULL, NULL, args, environ) == 0) {
