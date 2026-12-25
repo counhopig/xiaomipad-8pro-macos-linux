@@ -412,7 +412,7 @@ GetMap (EFI_MEMORY_DESCRIPTOR **Map, UINTN *Capacity, UINTN *Size, UINTN *Key, U
     *Size = *Capacity;
     Status = gBS->GetMemoryMap (Size, *Map, Key, Stride, &Version);
     if (Status != EFI_BUFFER_TOO_SMALL) { return Status; }
-    if (*Map != NULL) { FreePool (*Map); }
+    if (*Map != NULL) { FreePool (*Map); *Map = NULL; *Capacity = 0; }
     UINTN Slot = (*Stride > sizeof (EFI_MEMORY_DESCRIPTOR)) ? *Stride : sizeof (EFI_MEMORY_DESCRIPTOR);
     UINTN Slack = 32 * Slot;
     if (Slack < EFI_PAGE_SIZE) { Slack = EFI_PAGE_SIZE; }
