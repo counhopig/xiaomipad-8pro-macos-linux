@@ -21,8 +21,9 @@ def prepare_scanner(work):
     work.mkdir(parents=True, exist_ok=True)
     project = Path(__file__).resolve().parents[1]
     image = tomllib.loads((project / 'pins/kernel-build.lock.toml').read_text())['container']['image']
-    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
-                    '--memory', '2g', '--cpus', '2', '-v', f'{project}:/project:ro', '-v', f'{work}:/work', image,
+    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none', '--user', f'{os.getuid()}:{os.getgid()}',
+                    '--memory', '2g', '--cpus', '2', '-e', 'PYTHONDONTWRITEBYTECODE=1',
+                    '-v', f'{project}:/project:ro', '-v', f'{work}:/work', image,
                     'gcc', '-O2', '-static', '/project/image/macho_inventory.c', '-o', '/work/macho-inventory'], check=True)
     return work / 'macho-inventory'
 

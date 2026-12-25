@@ -23,6 +23,7 @@ import zipfile
 
 REPO = Path(__file__).resolve().parents[1]
 PIN = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+_HOST_ENV = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))
 
 
 def board_name():
@@ -67,60 +68,22 @@ def run(*args, **kwargs):
 
 
 def digest(path):
-    with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+    return _HOST_ENV['digest'](path)
 
 
 def stage_file(pin, inputs, destination):
-    if destination.is_file() and digest(destination) == pin['sha256']:
-        return
-    source = inputs / pin['filename']
-    if source.is_file():
-        shutil.copyfile(source, destination)
-    elif 'archive' in pin:
-        # The piano release publishes the maintenance boot image inside a ZIP.
-        # Verify the archive through the same cache path and extract only the pinned member.
-        with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
-            archive = Path(tmp) / pin['archive']['filename']
-            stage_file(pin['archive'], inputs, archive)
-            try:
-                with zipfile.ZipFile(archive) as package, package.open(pin['member']) as image:
-                    with destination.open('wb') as output:
-                        shutil.copyfileobj(image, output)
-            except (zipfile.BadZipFile, KeyError) as error:
-                sys.exit(f'Cannot extract {pin["member"]} from {archive.name}: {error}')
-    else:
-        try:
-            with urllib.request.urlopen(pin['url'], timeout=60) as stream, destination.open('wb') as output:
-                shutil.copyfileobj(stream, output)
-        except OSError as error:
-            sys.exit(f'{error}\nSupply the pinned input at {source}')
-    if digest(destination) != pin['sha256']:
-        sys.exit(f'Wrong {pin["filename"]} digest. Supply the pinned input at {source}')
-    if not source.is_file() and inputs.is_dir():
-        # Keep the download where every later step and build looks first, so a pin is fetched once.
-        shutil.copyfile(destination, source)
+    return _HOST_ENV['stage_file'](pin, inputs, destination)
 
 
 def boot_board():
     """Board values of the boot images: the bootloader load window, the splash framebuffer and boot_a."""
-    stage0 = load_board()['boot']['stage0']
-    gop = tomllib.loads(board_file('gop.toml').read_text())['arm-io']['gop-display']['u64']
-    return dict(kernel_load=stage0['kernel_load'], initrd_top=stage0['initrd_top'], dtb_window=stage0['dtb_window'],
-                splash_base=gop['framebuffer-base'], splash_size=gop['framebuffer-size'], boot_bytes=stage0['boot_bytes'])
+    return _HOST_ENV['boot_board'](REPO, board_name())
 
 
 def linux_release(inputs, directory):
     """The released Linux Image and DTB, with the OS version and load addresses of its boot header, from the
     pinned Ubuntu setup boot image (tools/boot-hook.py read_v2_boot)."""
-    pin = PIN['linux_boot_piano']
-    path = directory / pin['filename']
-    stage_file(pin, inputs, path)
-    parts = runpy.run_path(str(REPO / 'tools/boot-hook.py'))['read_v2_boot'](path.read_bytes())
-    if not parts or hashlib.sha256(parts['kernel']).hexdigest() != pin['image_sha256'] or \
-            hashlib.sha256(parts['dtb']).hexdigest() != pin['dtb_sha256']:
-        sys.exit(f'{path}: the Linux Image or DTB differs from the pin')
-    return parts
+    return _HOST_ENV['linux_release'](REPO, PIN, inputs, directory)
 
 
 def checkout(name, pin, inputs, destination, *, objects_only=False):
@@ -173,9 +136,7 @@ def reset_checkout(name, pin, inputs, destination, *, clean_excludes=()):
 
 
 def build_jobs(requested=None):
-    if requested is None:
-        requested = max(1, int(os.environ.get('PIANO_BUILD_JOBS') or os.cpu_count() or 8))
-    return str(requested)
+    return _HOST_ENV['build_jobs'](requested)
 
 
 def in_container(output, inputs, image, script, *args, extra_env=()):
@@ -188,12 +149,16 @@ def in_container(output, inputs, image, script, *args, extra_env=()):
     if (ios_sdk / 'SDKSettings.json').is_file():
         extra_mounts += ['-v', f'{ios_sdk}:/ios-sdk:ro', '-e', 'IOS_SDK=/ios-sdk']
     workdir = '/build/builder' if (output / 'builder').is_dir() else '/build'
-    env_args = [item for kv in extra_env for item in ('-e', kv)]
-    run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none',
-        '--user', f'{os.getuid()}:{os.getgid()}', '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs,
-        '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *extra_mounts, *compile_cache_args(inputs), '-w', workdir,
-        '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'SOURCE_DATE_EPOCH=1794009600',
-        '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}', *env_args, image, 'python3', str(Path('/project/tools/build-support') / script), *args)
+    _HOST_ENV['docker_run'](
+        image,
+        ['python3', str(Path('/project/tools/build-support') / script), *args],
+        jobs=jobs,
+        mounts=['-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *extra_mounts, *compile_cache_args(inputs)],
+        workdir=workdir,
+        env=['HOME=/build', f'BOARD={os.environ.get("BOARD", "piano")}', 'PYTHONDONTWRITEBYTECODE=1',
+             'SOURCE_DATE_EPOCH=1794009600', 'ZERO_AR_DATE=1', f'JOBS={jobs}', *extra_env],
+        runner=lambda cmd, check=True: run(*cmd),
+    )
 
 
 def display_abi_version():
@@ -529,10 +494,10 @@ def extra_version(name):
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())
         files += [REPO / 'drivers/soc/power/Sm8750Power/SpmiObserver.h',
                   REPO / 'drivers/board/piano/keyboard/CmdDb.h',
-                  REPO / 'drivers/board/piano/keyboard/PianoRscIrq.h',
                   REPO / 'drivers/soc/camera/Sm8750Camera.json.license']
     for root in (REPO / 'drivers/soc' / name, REPO / 'drivers/common/smmu'):
-        files += [p for p in sources(root) if p.suffix in ('.cpp', '.h', '.py', '.json', '.tbl')]
+        files += [p for p in sources(root)
+                  if p.name in ('MANIFEST', 'Makefile') or p.suffix in ('.cpp', '.h', '.py', '.json', '.tbl')]
     for path in files:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -1082,18 +1047,7 @@ def update_kernel(output, inputs):
 
 
 def container_image(inputs, directory):
-    tag = PIN['container']['image']
-    if subprocess.run(['docker', 'image', 'inspect', tag], stdout=subprocess.DEVNULL,
-                      stderr=subprocess.DEVNULL).returncode:
-        registry = PIN['container'].get('registry')
-        if registry and os.environ.get('PIANO_PULL_IMAGE') == '1':
-            remote = f'{registry}:{tag.rsplit(":", 1)[1]}'
-            if subprocess.run(['docker', 'pull', '--platform', 'linux/amd64', remote]).returncode == 0:
-                run('docker', 'tag', remote, tag)
-                return tag
-        with (REPO / 'tools/build-support/Dockerfile').open('rb') as stream:
-            run('docker', 'build', '--platform', 'linux/amd64', '-t', tag, '-', stdin=stream)
-    return tag
+    return _HOST_ENV['container_image'](PIN, REPO, inputs, directory)
 
 
 def _layout_names():
@@ -1226,10 +1180,15 @@ def build_firmware(output, inputs, src, esp, board_config):
             staged.rename(build)
     image = container_image(inputs, src)
     jobs = build_jobs()
-    run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
-        '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{build}:/build',
-        '-v', f'{REPO}:/project:ro', '-w', '/build', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}', '-e', f'JOBS={jobs}', image,
-        'bash', '/project/tools/fw-compile-diagnostic.sh')
+    _HOST_ENV['docker_run'](
+        image,
+        ['bash', '/project/tools/fw-compile-diagnostic.sh'],
+        jobs=jobs,
+        mounts=['-v', f'{build}:/build', '-v', f'{REPO}:/project:ro'],
+        workdir='/build',
+        env=['HOME=/build', f'BOARD={os.environ.get("BOARD", "piano")}', f'JOBS={jobs}'],
+        runner=lambda cmd, check=True: run(*cmd),
+    )
     with tempfile.TemporaryDirectory(dir=output) as publication:
         for path, built in products:
             shutil.copyfile(build / f'Build/{board}Pkg/DEBUG_CLANGPDB' / built, Path(publication) / path.name)
@@ -1561,12 +1520,17 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
     revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
     with tempfile.TemporaryDirectory(dir=output, prefix='.pack-boot-') as folder:
         stage = Path(folder)
-        run('docker', 'run', '--rm', '--platform', 'linux/amd64', '--network', 'none', '--user', f'{os.getuid()}:{os.getgid()}',
-            '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build:ro',
-            '-v', f'{stage}:/boot-output',
-            '-v', f'{REPO}:/project:ro', *mounts, '-w', '/build', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
-            '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', '-e', f'PROJECT_REVISION={revision}',
-            '-e', 'PYTHONDONTWRITEBYTECODE=1', container_image(inputs, directory), *command)
+        _HOST_ENV['docker_run'](
+            container_image(inputs, directory),
+            command,
+            jobs=jobs,
+            mounts=['-v', f'{output}:/build:ro', '-v', f'{stage}:/boot-output', '-v', f'{REPO}:/project:ro', *mounts],
+            workdir='/build',
+            env=['HOME=/build', f'BOARD={os.environ.get("BOARD", "piano")}',
+                 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', f'PROJECT_REVISION={revision}',
+                 'PYTHONDONTWRITEBYTECODE=1'],
+            runner=lambda cmd, check=True: run(*cmd),
+        )
         published = publish_boot(stage, output, filename, esp, revision=revision)
     print(published)
 
@@ -1606,12 +1570,17 @@ def compile_metal(output, inputs, image):
         mounts += ['-v', f"{(inputs / 'rustup').resolve()}:/rustup:ro",
                    '-v', f"{(inputs / 'cargo').resolve()}:/cargo-ro:ro"]
     jobs = build_jobs()
-    network = ['--network', 'none', '-e', 'CARGO_NET_OFFLINE=true'] if offline else []
-    run('docker', 'run', '--rm', '--platform', 'linux/amd64', *network, '--user', f'{os.getuid()}:{os.getgid()}',
-        '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
-        '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs), '-w', '/build/metal',
-        '-e', 'HOME=/build/metal', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
-        image, 'python3', '/project/tools/build-support/metal.py')
+    cargo_env = ['CARGO_NET_OFFLINE=true'] if offline else []
+    _HOST_ENV['docker_run'](
+        image,
+        ['python3', '/project/tools/build-support/metal.py'],
+        jobs=jobs,
+        network='none' if offline else None,
+        mounts=['-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs)],
+        workdir='/build/metal',
+        env=['HOME=/build/metal', 'PYTHONDONTWRITEBYTECODE=1', 'ZERO_AR_DATE=1', f'JOBS={jobs}', *cargo_env],
+        runner=lambda cmd, check=True: run(*cmd),
+    )
 
 
 def compile_metal_v2(output, inputs, image):
@@ -1633,13 +1602,18 @@ def compile_metal_v2(output, inputs, image):
         mounts += ['-v', f"{(inputs / 'rustup').resolve()}:/rustup:ro",
                    '-v', f"{(inputs / 'cargo').resolve()}:/cargo-ro:ro"]
     jobs = build_jobs()
-    network = ['--network', 'none', '-e', 'CARGO_NET_OFFLINE=true'] if offline else []
-    run('docker', 'run', '--rm', '--platform', 'linux/amd64', *network, '--user', f'{os.getuid()}:{os.getgid()}',
-        '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
-        '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs), '-w', '/build/metal-v2',
-        '-e', 'HOME=/build/metal-v2', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
-        '-e', f'METAL_V2_IMAGE_ID={image}',
-        image, 'python3', '/project/tools/build-support/metal_v2.py')
+    cargo_env = ['CARGO_NET_OFFLINE=true'] if offline else []
+    _HOST_ENV['docker_run'](
+        image,
+        ['python3', '/project/tools/build-support/metal_v2.py'],
+        jobs=jobs,
+        network='none' if offline else None,
+        mounts=['-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs)],
+        workdir='/build/metal-v2',
+        env=['HOME=/build/metal-v2', 'PYTHONDONTWRITEBYTECODE=1', 'ZERO_AR_DATE=1', f'JOBS={jobs}',
+             f'METAL_V2_IMAGE_ID={image}', *cargo_env],
+        runner=lambda cmd, check=True: run(*cmd),
+    )
 
 
 def metal_v2(output, inputs, *, image=None):
@@ -1693,13 +1667,6 @@ def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
     shared_tmp = output / 'graphics-tmp'
     shared_tmp.mkdir(exist_ok=True)
     jobs = build_jobs()
-    docker = ['docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
-              '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
-              '-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{sdk}:/macos-sdk:ro',
-              *compile_cache_args(inputs), '-w', '/build/turnip', '-e', 'HOME=/build', '-e', f'BOARD={os.environ.get("BOARD", "piano")}', '-e', 'TMPDIR=/build/graphics-tmp',
-              '-e', 'MACOS_SDK=/macos-sdk', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-              '-e', 'PYTHONHASHSEED=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
-              '-e', f'TU_BUILTIN_IMAGE_ID={image}']
     command = ['python3', str(Path('/project/tools/build-support') / script)]
     if builtin_pack is not None:
         name = f'builtin-pack.{hashlib.sha256(builtin_pack).hexdigest()}.bin'
@@ -1708,7 +1675,18 @@ def graphics_compile(output, inputs, script, image, *, builtin_pack=None):
         partial.write_bytes(builtin_pack)
         partial.replace(staged)
         command.append('--builtin-pack=/build/turnip/' + name)
-    run(*docker, image, *command)
+    _HOST_ENV['docker_run'](
+        image,
+        command,
+        jobs=jobs,
+        mounts=['-v', f'{output}:/build', '-v', f'{REPO}:/project:ro', '-v', f'{sdk}:/macos-sdk:ro',
+                *compile_cache_args(inputs)],
+        workdir='/build/turnip',
+        env=['HOME=/build', f'BOARD={os.environ.get("BOARD", "piano")}', 'TMPDIR=/build/graphics-tmp',
+             'MACOS_SDK=/macos-sdk', 'PYTHONDONTWRITEBYTECODE=1', 'PYTHONHASHSEED=1', 'ZERO_AR_DATE=1',
+             f'JOBS={jobs}', f'TU_BUILTIN_IMAGE_ID={image}'],
+        runner=lambda cmd, check=True: run(*cmd),
+    )
 
 
 def read_builtin_pack():
@@ -1895,11 +1873,15 @@ def stage0(output, inputs):
     jobs = build_jobs()
     with tempfile.TemporaryDirectory(dir=output, prefix='.stage0-') as tmp:
         work = Path(tmp)
-        run('docker', 'run', '--rm', '--network', 'none', '--platform', 'linux/amd64',
-            '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs,
-            '--user', f'{os.getuid()}:{os.getgid()}', '-v', f'{work}:/work', '-v', f'{REPO}:/project:ro',
-            '-w', '/work', '-e', 'HOME=/work', '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin',
-            image, 'make', '-s', '-C', '/project/boot/stage0', 'OUT=/work/stage0', 'CC=clang')
+        _HOST_ENV['docker_run'](
+            image,
+            ['make', '-s', '-C', '/project/boot/stage0', 'OUT=/work/stage0', 'CC=clang'],
+            jobs=jobs,
+            mounts=['-v', f'{work}:/work', '-v', f'{REPO}:/project:ro'],
+            workdir='/work',
+            env=['HOME=/work', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin'],
+            runner=lambda cmd, check=True: run(*cmd),
+        )
         (work / 'stage0/stage0.bin').replace(target)
     stamp.write_text(key)
     pc['store_tree'](cache_root, 'stage0', key, [('stage0.bin', target)])

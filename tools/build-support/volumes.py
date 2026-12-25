@@ -37,12 +37,13 @@ def _image_tools_digest(tools):
 
 def disk_cache_key(root_identity, data_digest, size_mib, tools):
     """The system disk: its system part (root_inputs), what fills its Data volume, its size and the tools that write it."""
-    board = tomllib.loads(((REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())
+    ri = runpy.run_path(str(IMAGE / 'root_inputs.py'))
     meta = {'root_identity': root_identity, 'data_digest': data_digest, 'size_mib': size_mib,
-            'keyboard_types': board['desktop']['keyboard_types'], 'tools': _image_tools_digest(tools)}
+            'desktop': ri['load_board_desktop'](REPO), 'tools': _image_tools_digest(tools)}
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
-    for name in ('image/build_volumes.py', 'image/data-template.sh', 'image/seed_settings.py', 'image/disabled-jobs', 'tools/build-support/volumes.py'):
-        state.update(name.encode() + b'\0' + (REPO / name).read_bytes() + b'\0')
+    ri['hash_data_volume_files'](state, REPO)
+    name = 'tools/build-support/volumes.py'
+    state.update(name.encode() + b'\0' + (REPO / name).read_bytes() + b'\0')
     return state.hexdigest()
 
 
@@ -104,7 +105,7 @@ def prepare_guest(work, inputs, guest):
     stamp = root / '.debs.sha256'
     if root.is_dir() and stamp.is_file() and stamp.read_text() == expected:
         return root
-    stage_file = runpy.run_path(str(REPO / 'tools/build'))['stage_file']
+    stage_file = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))['stage_file']
     with tempfile.TemporaryDirectory(dir=base) as temp:
         extracted = Path(temp) / 'root'
         for pin in guest['debs']:

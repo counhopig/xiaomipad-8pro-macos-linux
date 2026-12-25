@@ -14,6 +14,25 @@ import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
 STAMP = 'root-inputs.json'
+DATA_VOLUME_FILES = (
+    'image/build_volumes.py',
+    'image/data-template.sh',
+    'image/seed_settings.py',
+    'image/disabled-jobs',
+)
+
+
+def load_board_desktop(repo=None):
+    base = Path(repo) if repo is not None else REPO
+    board = tomllib.loads((base / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml').read_text())
+    return board['desktop']
+
+
+def hash_data_volume_files(state, repo=None):
+    """Update a SHA-256 hasher with the shared Data-volume generator inputs in canonical order."""
+    base = Path(repo) if repo is not None else REPO
+    for rel in DATA_VOLUME_FILES:
+        state.update(rel.encode() + b'\0' + (base / rel).read_bytes() + b'\0')
 
 
 def identity(cryptex_in_system):

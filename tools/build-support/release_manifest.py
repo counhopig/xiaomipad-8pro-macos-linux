@@ -24,33 +24,15 @@ def _is_sha256_hex(value):
     return isinstance(value, str) and len(value) == 64 and all(ch in _HEX for ch in value)
 
 
-def _has_control_chars(value):
-    return any(ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value)
+_PATH_SAFETY = runpy.run_path(str(Path(__file__).resolve().parent / 'path_safety.py'))
+_has_control_chars = _PATH_SAFETY['has_control_chars']
+_safe_rel_parts = _PATH_SAFETY['safe_rel_parts']
+_has_parent_symlink = _PATH_SAFETY['has_parent_symlink']
 
 
 def _is_nonempty_str(value):
     return (isinstance(value, str) and bool(value) and value == value.strip()
             and not _has_control_chars(value))
-
-
-def _safe_rel_parts(rel):
-    """Split a manifest-relative POSIX path, rejecting absolute paths, backslashes, control chars, or traversal."""
-    if (not isinstance(rel, str) or not rel or rel.startswith('/') or '\\' in rel
-            or _has_control_chars(rel)):
-        return None
-    parts = rel.split('/')
-    if any(part in ('', '.', '..') for part in parts):
-        return None
-    return parts
-
-
-def _has_parent_symlink(base, parts):
-    cur = base
-    for part in parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            return True
-    return False
 
 
 def _sha256_file(path):

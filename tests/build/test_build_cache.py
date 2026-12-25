@@ -224,11 +224,15 @@ class ProductCacheTest(unittest.TestCase):
             make_entry('negsize', {'format': 2, 'files': {'f': {'type': 'file', 'size': -1, 'sha256': good_sha}}}), ('f',)))
         self.assertIsNone(product_cache._verify_entry(
             make_entry('badlink', {'format': 2, 'files': {'s': {'type': 'symlink', 'target': 123}}}), ('s',)))
-        # Path traversal and leading slash keys rejected.
+        # Path traversal, leading slash, and ASCII control-char keys rejected.
         self.assertIsNone(product_cache._verify_entry(
             make_entry('trav', {'format': 2, 'files': {'../escape': {'type': 'file', 'size': 2, 'sha256': good_sha}}}), ()))
         self.assertIsNone(product_cache._verify_entry(
             make_entry('abs', {'format': 2, 'files': {'/etc/passwd': {'type': 'file', 'size': 2, 'sha256': good_sha}}}), ()))
+        self.assertIsNone(product_cache._verify_entry(
+            make_entry('ctrl', {'format': 2, 'files': {'f\n': {'type': 'file', 'size': 2, 'sha256': good_sha}}}), ()))
+        self.assertIsNone(product_cache._verify_entry(
+            make_entry('nul', {'format': 2, 'files': {'f\x00': {'type': 'file', 'size': 2, 'sha256': good_sha}}}), ()))
         # Intermediate symlink parent component rejected.
         outside = self.root / 'outside'
         outside.mkdir()
@@ -936,9 +940,50 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             os.environ.pop('PIANO_BUILD_JOBS', None)
             probs = preflight['check'](out, inp, pin, '0' * 16)
             self.assertFalse(any('CPUs' in p or 'PIANO_BUILD_JOBS' in p for p in probs), probs)
+        with patch('os.cpu_count', return_value=4), patch.dict(os.environ, {'PIANO_BUILD_JOBS': ''}):
+            probs = preflight['check'](out, inp, pin, '0' * 16)
+            self.assertFalse(any('PIANO_BUILD_JOBS' in p for p in probs), probs)
         with patch('os.cpu_count', return_value=4), patch.dict(os.environ, {'PIANO_BUILD_JOBS': '8'}):
             probs = preflight['check'](out, inp, pin, '0' * 16)
             self.assertTrue(any('PIANO_BUILD_JOBS=8' in p for p in probs), probs)
+
+    def test_board_desktop_section_invalidates_both_data_and_disk_cache_keys(self):
+        repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])
+        desktop = runpy.run_path(str(repo / 'tools/build-support/desktop.py'))
+        volumes = runpy.run_path(str(repo / 'tools/build-support/volumes.py'))
+        tools = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
+        profile = self.root / 'profile.toml'
+        profile.write_text('')
+        with patch.object(root_inputs, 'REPO', repo):
+            id0 = root_inputs.identity(False)
+            data0 = desktop['_recipe_volume_digests'](profile)['Data']
+            disk0 = volumes['disk_cache_key'](id0, 'd' * 64, 102400, tools)
+            board = repo / 'boards/piano/board.toml'
+            board.write_text(board.read_text().replace(
+                '[desktop]\n', '[desktop]\nextra_option = true\n', 1))
+            data1 = desktop['_recipe_volume_digests'](profile)['Data']
+            disk1 = volumes['disk_cache_key'](id0, 'd' * 64, 102400, tools)
+        self.assertNotEqual(data0, data1)
+        self.assertNotEqual(disk0, disk1)
+
+    def test_extra_version_hashes_extensionless_manifest_and_makefile(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers', 'boards', 'pins'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        for name, rel in (
+            ('camera', 'drivers/soc/camera/piano/data/camera/MANIFEST'),
+            ('camera', 'drivers/soc/camera/Makefile'),
+            ('dp', 'drivers/soc/dp/MANIFEST'),
+        ):
+            with self.subTest(driver=name, rel=rel):
+                before = build_mod['extra_version'](name)
+                path = repo / rel
+                orig = path.read_bytes()
+                try:
+                    path.write_bytes(orig + b'\n')
+                    after = build_mod['extra_version'](name)
+                finally:
+                    path.write_bytes(orig)
+                self.assertNotEqual(before, after, f'{rel} did not invalidate extra_version({name!r})')
 
     def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])
@@ -2235,8 +2280,9 @@ class DriverGroupRegistryTest(unittest.TestCase):
             'keyboard': ['drivers/board/piano/keyboard', *common_inc],
             'torch': ['drivers/soc/torch', *common_inc],
             'dp': ['drivers/soc/dp', *common_inc],
-            'camera': ['drivers/soc/camera/piano/PianoCamera', 'drivers/board/piano/keyboard',
-                       'drivers/soc/camera/piano/include', 'drivers/common/include',
+            'camera': ['drivers/soc/camera/piano/PianoCamera', 'drivers/common/include',
+                       'drivers/soc/camera/piano', 'drivers/common/rpmh',
+                       'drivers/soc/camera/piano/include',
                        'drivers/soc/power/Sm8750Power', 'drivers/common/smmu', 'drivers/common/log'],
         }
         group_prefixes = (
@@ -2315,8 +2361,7 @@ class DriverGroupRegistryTest(unittest.TestCase):
 
         for required in (
             'drivers/common/geni/GeniSerial.h',
-            'drivers/board/piano/keyboard/CmdDb.h',
-            'drivers/board/piano/keyboard/PianoRscIrq.h',
+            'drivers/common/rpmh/CmdDb.h',
             'drivers/common/tlmm/Sm8750TlmmPins.h',
             'drivers/common/tlmm/Sm8750TimedI2c.h',
             'drivers/soc/gpu/DisplayHold.h',

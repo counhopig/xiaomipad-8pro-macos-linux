@@ -197,14 +197,15 @@ def main():
         stamp.write_text(key)
         print(sealed)
         return
-    build = runpy.run_path(str(REPO / 'tools/build'))
+    host_env = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))
+    build_pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
     with tempfile.TemporaryDirectory(dir=work, prefix='.installer-') as tmp:
         stage = Path(tmp)
         (stage / 'inputs').mkdir()
         for pin in lock['deb']:
-            build['stage_file'](pin, inputs_dir, stage / 'inputs' / pin['filename'])
-        linux = build['linux_release'](inputs_dir, stage / 'inputs')
+            host_env['stage_file'](pin, inputs_dir, stage / 'inputs' / pin['filename'])
+        linux = host_env['linux_release'](REPO, build_pin, inputs_dir, stage / 'inputs')
         (stage / 'Image').write_bytes(linux['kernel'])
         (stage / 'linux.dtb').write_bytes(linux['dtb'])
         # Extract board-specific SDAM / reboot-mode kernel modules from the pinned maintenance ramdisk when present
@@ -236,18 +237,20 @@ def main():
                     (dst / want_mods[base]).write_bytes(entry_data)
         (stage / 'options.json').write_text(json.dumps(dict(session_seconds=args.session_seconds, version=linux['version'],
                                                             addresses=linux['addresses'],
-                                                            boot_bytes=build['boot_board']()['boot_bytes'])))
-        image = build['container_image'](inputs_dir, stage)
-        cpus = build['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+                                                            boot_bytes=host_env['boot_board'](REPO)['boot_bytes'])))
+        image = host_env['container_image'](build_pin, REPO, inputs_dir, stage)
+        cpus = host_env['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
         script = ('import runpy; from pathlib import Path; work = Path("/work"); '
                   'build = runpy.run_path("/project/tools/installer-build"); '
                   'build["extract_sysroot"](work); build["native"](work)')
-        subprocess.run(['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
-                        '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
-                        '-v', f'{REPO}:/project:ro', '-v', f'{stage}:/work', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                        '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
-                        '-e', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', image, 'python3', '-c', script],
-                       check=True)
+        host_env['docker_run'](
+            image,
+            ['python3', '-c', script],
+            jobs=cpus,
+            mounts=['-v', f'{REPO}:/project:ro', '-v', f'{stage}:/work'],
+            env=['PYTHONDONTWRITEBYTECODE=1', f'BOARD={os.environ.get("BOARD", "piano")}',
+                 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin'],
+        )
         (stage / 'installer.img').replace(sealed)
         (stage / 'build.json').replace(work / 'build.json')
     stamp.write_text(key)

@@ -370,12 +370,9 @@ def _recipe_volume_digests(profile_path):
         if vol == 'Data':
             h.update(json.dumps(cfg.get('settings', {}), sort_keys=True).encode() + b'\0')
             # seed_settings.py reads [desktop] (keyboard types) from the board file.
-            board = tomllib.loads(((PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml')).read_text())
-            h.update(json.dumps(board['desktop'], sort_keys=True).encode() + b'\0')
+            h.update(json.dumps(root_inputs.load_board_desktop(PROJECT), sort_keys=True).encode() + b'\0')
             # Everything that decides the seed's contents: a change to any of them rebuilds it.
-            for rel in ('image/seed_settings.py', 'image/disabled-jobs', 'image/data-template.sh',
-                        'image/build_volumes.py'):
-                h.update(rel.encode() + b'\0' + (PROJECT / rel).read_bytes() + b'\0')
+            root_inputs.hash_data_volume_files(h, PROJECT)
         for item in sorted((f for f in cfg.get('file', []) if f['volume'] == vol), key=lambda x: x['path']):
             h.update(item['path'].encode() + b'\0')
             if 'link' in item:

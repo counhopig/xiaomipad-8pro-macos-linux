@@ -51,10 +51,10 @@ def main():
 
     positional = [a for a in argv if not a.startswith('-')]
     base_kc, output = positional[0], Path(positional[2])
-    collection_mod = runpy.run_path(str(SUPPORT / 'collection.py'))
+    kc_hooks = runpy.run_path(str(HERE / 'kc_hooks.py'))
     module.KEPT_POINTER_REBINDS = [
         (amfi_page_shift_slot(base_kc, module.fileset_kc), '_k27_amfi_page_shift'),
-        *collection_mod['extra_rebinds'](base_kc, module.fileset_kc),
+        *kc_hooks['extra_rebinds'](base_kc, module.fileset_kc),
     ]
 
     if copyrights_path is not None:
@@ -64,7 +64,7 @@ def main():
     def prelink_hook(entries):
         if copyrights_path is not None:
             identity_mod['kext_entries'](entries, copyrights)
-        collection_mod['add_cover_trackpad'](entries)
+        kc_hooks['add_cover_trackpad'](entries)
 
     module.PRELINK_INFO_HOOK = prelink_hook
 

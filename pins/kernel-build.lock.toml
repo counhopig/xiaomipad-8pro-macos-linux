@@ -7,7 +7,6 @@ commit = "854aac22da246ae8ddacf253e19ad9b04c37d2dd"
 # of the file's SHA-256, so a changed recipe builds a new image. Change both together.
 [container]
 image = "piano-macos-build:72bd104aabefd5bd"
-registry = "ghcr.io/yzddmr6/erhai-macos-build"
 
 [kdk]
 url = "https://download.developer.apple.com/Developer_Tools/Kernel_Debug_Kit_26.5.2_build_25F84/Kernel_Debug_Kit_26.5.2_build_25F84.dmg"

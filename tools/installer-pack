@@ -220,14 +220,12 @@ def main():
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=args.native)
     if not args.native:
-        build = runpy.run_path(str(REPO / 'tools/build'))
-        container = build['container_image'](args.inputs.resolve(), out)
-        cpus = build['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
-        command = ['docker', 'run', '--rm', '--network=none', '--platform=linux/amd64',
-                   '--memory=14g', '--memory-swap=20g', '--cpus', cpus, '--user', f'{os.getuid()}:{os.getgid()}',
-                   '-v', f'{REPO}:/project:ro', '-v', f'{out}:/output', '-e', 'PYTHONDONTWRITEBYTECODE=1',
-                   '-e', f'BOARD={os.environ.get("BOARD", "piano")}',
-                   '-e', f'PROJECT_REVISION={current_revision}']
+        import tomllib
+        host_env = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))
+        build_pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+        container = host_env['container_image'](build_pin, REPO, args.inputs.resolve(), out)
+        cpus = host_env['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
+        mounts = ['-v', f'{REPO}:/project:ro', '-v', f'{out}:/output']
         # The inventory names disk.img by device, inode, size and mtime: check it here, outside the container, and hand
         # its value in.
         disk = args.disk.resolve()
@@ -249,9 +247,16 @@ def main():
             'uefi_esp': uefi_esp_path,
         }
         for key, host_path in host_inputs.items():
-            command += ['-v', f'{host_path.resolve()}:/input/{key}:ro']
+            mounts += ['-v', f'{host_path.resolve()}:/input/{key}:ro']
             native_args += ['--' + key.replace('_', '-'), '/input/' + key]
-        subprocess.run([*command, container, 'python3', '/project/tools/installer-pack', *native_args], check=True)
+        host_env['docker_run'](
+            container,
+            ['python3', '/project/tools/installer-pack', *native_args],
+            jobs=cpus,
+            mounts=mounts,
+            env=['PYTHONDONTWRITEBYTECODE=1', f'BOARD={os.environ.get("BOARD", "piano")}',
+                 f'PROJECT_REVISION={current_revision}'],
+        )
         print(out / 'install.json')
         return
     files = {}

@@ -136,14 +136,17 @@ def artifacts(output, inputs, build):
     sdk = (inputs / sdk_pin['directory']).resolve()
     if not sdk.is_dir() or build['digest'](sdk / 'SDKSettings.json') != sdk_pin['settings_sha256']:
         raise ValueError(f'Supply the pinned macOS SDK at {sdk}')
+    host_env = runpy.run_path(str(PROJECT / 'tools/build-support/host_env.py'))
     image = build['container_image'](inputs, work)
     jobs = build['build_jobs']()
-    subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none',
-                    '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '--user', f'{os.getuid()}:{os.getgid()}',
-                    '-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
-                    *build['compile_cache_args'](inputs),
-                    '-e', f'BOARD={board_name()}', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', f'JOBS={jobs}', image,
-                    'python3', '/project/tools/build-support/wifi.py'], check=True)
+    host_env['docker_run'](
+        image,
+        ['python3', '/project/tools/build-support/wifi.py'],
+        jobs=jobs,
+        mounts=['-v', f'{output}:/build', '-v', f'{PROJECT}:/project:ro', '-v', f'{sdk}:/sdk:ro',
+                *build['compile_cache_args'](inputs)],
+        env=[f'BOARD={board_name()}', 'PYTHONDONTWRITEBYTECODE=1', f'JOBS={jobs}'],
+    )
     fw = root / 'Library/Firmware/WCN7860'
     fw.mkdir(parents=True, exist_ok=True)
     for f in board()['firmware']:

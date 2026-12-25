@@ -105,15 +105,11 @@ def check(output, inputs, pin, digest):
         problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
                         'enable virtualization and add the user to the kvm group)')
     jobs = os.environ.get('PIANO_BUILD_JOBS')
-    if jobs is not None:
-        try:
-            jobs_n = int(jobs)
-        except ValueError:
-            problems.append(f'host: PIANO_BUILD_JOBS must be a positive integer, got {jobs!r}')
-        else:
-            cpus = os.cpu_count() or 1
-            if jobs_n < 1 or jobs_n > cpus:
-                problems.append(f'host: PIANO_BUILD_JOBS={jobs_n} must be between 1 and this host CPU count ({cpus})')
+    host_env = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))
+    try:
+        host_env['parse_build_jobs'](jobs, max_cpus=os.cpu_count() or 1)
+    except ValueError as error:
+        problems.append(f'host: {error}')
 
     downloads = apple_members(output, inputs, pin)
     if downloads:

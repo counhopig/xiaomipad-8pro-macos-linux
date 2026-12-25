@@ -19,6 +19,7 @@ LINUX = WORK / 'toolchains/linux'
 APPLE_TC = Path('/opt/apple-toolchain')
 IOS_SDK = Path(os.environ.get('IOS_SDK', '/ios-sdk'))
 PIN = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
+XNU_VERSION = tomllib.loads((PROJECT / 'pins/kernel.lock.toml').read_text())['xnu']['version']
 ENV = runpy.run_path(str(WORK / 'scripts/setup-env.py'))
 LOCK = ENV['LOCK']
 JOBS = os.environ['JOBS']
@@ -258,7 +259,7 @@ def compile_platform_object(name, source, obj_name='native-obj'):
     source = Path(source).resolve()
     if name == 'ArmCpu':
         # build-platform-cpu.sh has just regenerated this source from the pinned upstream patches.
-        counts = PROJECT / 'kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch'
+        counts = PROJECT / 'kernel/patches' / XNU_VERSION / 'platform/armcpu-spi-counts.patch'
         run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', counts, cwd=source.parent)
     out = X / 'native-kexts' / name
     out.mkdir(parents=True, exist_ok=True)
@@ -295,7 +296,7 @@ def build_kernel(incremental=False):
     if not incremental:
         shutil.copytree(WORK / 'k27/iig', obj, copy_function=shutil.copy)
     platform = X / 'un/build/platform-12377-arm64e'
-    options = PROJECT / 'kernel/patches/xnu-12377.121.6/platform/armdt-options.patch'
+    options = PROJECT / 'kernel/patches' / XNU_VERSION / 'platform/armdt-options.patch'
     applied = subprocess.run(['patch', '--dry-run', '--reverse', '--force', '--batch', '--fuzz=0', '-p1', '-i', str(options)],
                              cwd=X / 'un', stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if applied.returncode:
@@ -323,9 +324,8 @@ def build_kernel(incremental=False):
     firehose = X / 'fakeroot/usr/local/lib/kernel-arm64e'
     linker = f'-Wl,-no_fixup_chains -Wl,-threaded_starts_section -Wl,-oso_prefix,{WORK}/ -L{firehose} -lfirehose_kernel'
     identity = runpy.run_path(str(PROJECT / 'tools/project_identity.py'))
-    xnu_version = tomllib.loads((PROJECT / 'pins/kernel.lock.toml').read_text())['xnu']['version']
     env = dict(os.environ, KERNEL_BUILDER=identity['OWNER'],
-               KERNEL_BUILD_OBJROOT=f"{identity['NAME']}-{identity['version']()}/{xnu_version}",
+               KERNEL_BUILD_OBJROOT=f"{identity['NAME']}-{identity['version']()}/{XNU_VERSION}",
                XNU_ARCH='arm64e', XNU_OBJ='native', XNU_ARM_DT_PLATFORM='1',
                XNU_ARMCPU='1', XNU_TREE='../k27/xnu', KDK='kdk', XNU_SOURCE_CORECRYPTO14='0',
                CCC_OVERRIDE_OPTIONS='+-Wno-error=missing-designated-field-initializers',

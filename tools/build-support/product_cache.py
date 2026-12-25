@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import sys
@@ -16,6 +17,10 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+_PATH_SAFETY = runpy.run_path(str(Path(__file__).resolve().parent / 'path_safety.py'))
+_has_control_chars = _PATH_SAFETY['has_control_chars']
+_safe_rel_parts = _PATH_SAFETY['safe_rel_parts']
+_has_parent_symlink = _PATH_SAFETY['has_parent_symlink']
 CACHE_FORMAT = 2
 DEFAULT_KEEP = 2
 STALE_TMP_GRACE_SEC = 60
@@ -171,25 +176,6 @@ def _stage_dir(src_dir, dst_dir, manifest_files, rel_prefix, *, hardlink=False, 
                     'mode': st.st_mode & 0o777,
                     'sha256': _sha256_file(dst_file),
                 }
-
-
-def _safe_rel_parts(rel):
-    """Split a manifest-relative POSIX path, rejecting absolute paths, backslashes, or traversal segments."""
-    if not isinstance(rel, str) or not rel or rel.startswith('/') or '\\' in rel:
-        return None
-    parts = rel.split('/')
-    if any(part in ('', '.', '..') for part in parts):
-        return None
-    return parts
-
-
-def _has_parent_symlink(entry, parts):
-    cur = entry
-    for part in parts[:-1]:
-        cur = cur / part
-        if cur.is_symlink():
-            return True
-    return False
 
 
 def _verify_entry(entry, expected_roots=()):
