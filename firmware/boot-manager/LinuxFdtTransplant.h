@@ -96,6 +96,17 @@ static int lfdt_copy_subtree(const void *src, lfdt_i32 src_off, void *dst, lfdt_
     return 0;
 }
 
+static inline int lfdt_node_matches(const char *name, const char *base)
+{
+    if (!name || !base) return 0;
+    while (*base) {
+        if (*name != *base) return 0;
+        ++name;
+        ++base;
+    }
+    return (*name == '\0' || *name == '@') ? 1 : 0;
+}
+
 static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
 {
     static const char *const root_nodes[] = { "hypervisor", "ddr-regions", "memory" };
@@ -103,19 +114,29 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
         return -1;
     }
     for (unsigned i = 0; i < 3u; ++i) {
-        lfdt_i32 src = lfdt_subnode_offset(abl_fdt, 0, root_nodes[i]);
-        if (src < 0) continue;
-        lfdt_i32 nlen = 0;
-        const char *actual = lfdt_get_name(abl_fdt, src, &nlen);
-        if (!actual || nlen <= 0) return -1;
+        int found = 0;
+        for (lfdt_i32 src = lfdt_first_subnode(abl_fdt, 0); src >= 0; src = lfdt_next_subnode(abl_fdt, src)) {
+            lfdt_i32 nlen = 0;
+            const char *actual = lfdt_get_name(abl_fdt, src, &nlen);
+            if (actual && nlen > 0 && lfdt_node_matches(actual, root_nodes[i])) {
+                found = 1;
+                break;
+            }
+        }
+        if (!found) continue;
         for (lfdt_i32 old = lfdt_subnode_offset(linux_fdt, 0, root_nodes[i]);
              old >= 0;
              old = lfdt_subnode_offset(linux_fdt, 0, root_nodes[i])) {
             int rc = lfdt_del_node(linux_fdt, old);
             if (rc < 0) return rc;
         }
-        int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, actual, 0u);
-        if (rc < 0) return rc;
+        for (lfdt_i32 src = lfdt_first_subnode(abl_fdt, 0); src >= 0; src = lfdt_next_subnode(abl_fdt, src)) {
+            lfdt_i32 nlen = 0;
+            const char *actual = lfdt_get_name(abl_fdt, src, &nlen);
+            if (!actual || nlen <= 0 || !lfdt_node_matches(actual, root_nodes[i])) continue;
+            int rc = lfdt_copy_subtree(abl_fdt, src, linux_fdt, 0, actual, 0u);
+            if (rc < 0) return rc;
+        }
     }
     return 0;
 }

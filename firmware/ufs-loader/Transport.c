@@ -186,18 +186,27 @@ EFI_STATUS UfsRead(UINT32 Lba, UINT16 Blocks, VOID *Buffer)
 EFI_STATUS UfsStop(struct mailbox *box)
 {
     if (!mClaimed) return EFI_SUCCESS;
-    if (ReadReg(0x58) || ReadReg(0x78)) return EFI_NOT_READY;
+    EFI_STATUS status = EFI_SUCCESS;
+    if (ReadReg(0x58) || ReadReg(0x78)) status = EFI_NOT_READY;
     checkpoint(box, "UFS queue stopping\n");
     WriteReg(0x60, 0);
-    if (!WaitReg(0x60, 1, 0, 100)) return EFI_TIMEOUT;
-    checkpoint(box, "UFS queue stopped\n");
-    if (ReadReg(0x58) || ReadReg(0x78)) return EFI_NOT_READY;
+    if (!WaitReg(0x60, 1, 0, 100)) {
+        if (!EFI_ERROR(status)) status = EFI_TIMEOUT;
+    } else {
+        checkpoint(box, "UFS queue stopped\n");
+    }
+    if ((ReadReg(0x58) || ReadReg(0x78)) && !EFI_ERROR(status)) status = EFI_NOT_READY;
     checkpoint(box, "UFS SMMU context disabling\n");
-    if (UfsReleaseContext()) return EFI_DEVICE_ERROR;
-    checkpoint(box, "UFS SMMU context disabled\n");
-    if (!(ReadReg(0x34) & 1) || (ReadReg(0x30) & 15) != 15 ||
-        ReadReg(0x58) || ReadReg(0x78) || (ReadReg(0x20) & FATAL_STATUS))
-        return EFI_NOT_READY;
-    mClaimed = FALSE;
-    return EFI_SUCCESS;
+    if (UfsReleaseContext()) {
+        if (!EFI_ERROR(status)) status = EFI_DEVICE_ERROR;
+    } else {
+        checkpoint(box, "UFS SMMU context disabled\n");
+    }
+    if (!EFI_ERROR(status) &&
+        (!(ReadReg(0x34) & 1) || (ReadReg(0x30) & 15) != 15 ||
+         ReadReg(0x58) || ReadReg(0x78) || (ReadReg(0x20) & FATAL_STATUS))) {
+        status = EFI_NOT_READY;
+    }
+    if (!EFI_ERROR(status)) mClaimed = FALSE;
+    return status;
 }

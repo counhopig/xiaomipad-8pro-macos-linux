@@ -43,7 +43,7 @@ extern "C" const char *UfsAttachStream(uint64_t *tables, uint64_t dma, unsigned 
     if (plan.error) return plan.error;
     const auto id = readReg(0x28);
     const unsigned inputBits = ufsSmmuAddressBits(id & 15);
-    if (inputBits < 32 || inputBits > 39 || pages > 512) return "SMMU geometry";
+    if (inputBits < 36 || inputBits > 39 || pages > 512) return "SMMU geometry";
     // A 36-bit walk on this board can start at L0. Both root forms map only
     // the allocated DMA pages at IOVA 1 GiB, with no inherited translations.
     const auto table = reinterpret_cast<uint64_t>(tables);
@@ -52,7 +52,10 @@ extern "C" const char *UfsAttachStream(uint64_t *tables, uint64_t dma, unsigned 
     tables[1024] = (table + 12288) | 3;
     for (unsigned i = 0; i < pages; ++i)
         tables[1536 + i] = (dma + i * 4096) | 0x743ULL | (3ULL << 53);
-    for (unsigned i = 0; i < 16384; i += 64)
+    uint64_t ctr = 0;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    const unsigned stride = 4u << ((ctr >> 16) & 0xfu);
+    for (unsigned i = 0; i < 16384; i += stride)
         __asm__ volatile("dc cvac, %0" :: "r"(table+i) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
     const unsigned cb = (plan.pages + plan.bank) * 4096;
