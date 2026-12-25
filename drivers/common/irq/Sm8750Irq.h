@@ -115,6 +115,18 @@ constexpr unsigned resolveWakeSlot(unsigned slot, uint32_t wakeSlot, unsigned ma
 {
   return wakeSlot < maxSlots ? wakeSlot : slot;
 }
+enum : uint32_t { kStateNone = 0, kStateUp = 1, kStateStorm = 2, kStateRefused = 3 };
+// Transition summary IRQ state after armcpu_spi_attach returns without clobbering kStateStorm
+// if summaryHandler() already tripped the storm guard before attach() returned.
+inline void completeAttachState(volatile uint32_t *state, bool ok)
+{
+  if (ok) {
+    uint32_t expected = kStateNone;
+    __atomic_compare_exchange_n(state, &expected, kStateUp, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+  } else {
+    __atomic_store_n(state, kStateRefused, __ATOMIC_RELEASE);
+  }
+}
 }  // namespace tlmm
 
 // -------------------------------------------------------------------------------------------------- the pure state machines
@@ -405,7 +417,6 @@ namespace tlmm {
 constexpr uint32_t kMagic = 0x50544951u /* 'PTIQ' */, kVersion = 2;
 constexpr unsigned kSlots = 8;
 constexpr const char *kResource = "Sm8750TlmmIrq";
-enum : uint32_t { kStateNone = 0, kStateUp = 1, kStateStorm = 2, kStateRefused = 3 };
 struct Shared {
   uint32_t magic, version, intid, foreign;   // foreign: the first GPIO found enabled to the apps processor + 1 (0 none)
   volatile uint32_t state;
@@ -448,7 +459,7 @@ inline void summaryHandler(void *context)
   if (ours) return;
   bump(s->strays);
   if (o.line.stray()) {
-    s->state = kStateStorm;
+    __atomic_store_n(&s->state, kStateStorm, __ATOMIC_SEQ_CST);
     for (unsigned i = 0; i < kSlots; ++i) kick(&s->gen[i]);
   }
 }
@@ -512,8 +523,8 @@ inline Shared *shared(const char *who, char *why, size_t whySize)
         d->release();
         continue;
       }
-      s->state = r == kIOReturnSuccess ? kStateUp : kStateRefused;
       if (r != kIOReturnSuccess) snprintf(why, whySize, "armcpu_spi_attach(%u): %#x", s->intid, r);
+      completeAttachState(&s->state, r == kIOReturnSuccess);
     }
     IOService::publishResource(kResource, d);
     d->release();

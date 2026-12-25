@@ -186,8 +186,8 @@ inline sm8750irq::tlmm::Shared *shared(const char *who, char *why, size_t whySiz
                 d->release();
                 continue;
             }
-            s->state = r == kIOReturnSuccess ? kStateUp : kStateRefused;
             if (r != kIOReturnSuccess) snprintf(why, whySize, "armcpu_spi_attach(%u): %#x", s->intid, r);
+            completeAttachState(&s->state, r == kIOReturnSuccess);
         }
         IOService::publishResource(kResource, d);
         d->release();

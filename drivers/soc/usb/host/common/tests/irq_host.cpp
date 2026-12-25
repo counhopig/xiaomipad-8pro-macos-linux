@@ -56,6 +56,20 @@ static void testIntrCfg()
   CHECK(resolveWakeSlot(4, 0, 8) == 0);
   CHECK(resolveWakeSlot(4, 7, 8) == 7);
   CHECK(resolveWakeSlot(4, 99, 8) == 4);
+  // Summary IRQ attach completion must never overwrite kStateStorm with kStateUp.
+  {
+    volatile uint32_t state = kStateNone;
+    completeAttachState(&state, true);
+    CHECK(state == kStateUp);
+    state = kStateNone;
+    completeAttachState(&state, false);
+    CHECK(state == kStateRefused);
+    // Simulate summaryHandler tripping the storm guard inside attach() before attach() returns success.
+    state = kStateNone;
+    __atomic_store_n(&state, kStateStorm, __ATOMIC_SEQ_CST);
+    completeAttachState(&state, true);
+    CHECK(state == kStateStorm);
+  }
   // Register offsets.
   CHECK(kBase + 162 * kStride + kIntrStatus == 0x0f1a200cull);
   CHECK(kGpios * kStride <= kBytes);
