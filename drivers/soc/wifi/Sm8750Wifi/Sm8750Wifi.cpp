@@ -102,6 +102,7 @@
 IOReturn piano_wifi_accept_firmware(OSData *&, OSDictionary *, uint64_t, bool *);
 void piano_wifi_release_firmware();
 #include "WifiIrq.h"
+#include "WifiDeferLog.h"
 #include "WifiLink.h"
 #include "WifiMhi.h"
 #include "WifiNet.h"
@@ -401,15 +402,9 @@ inline void stackMark()
 // 480 lines: level 5 now has a line per answer (the board file alone is 21 segments) before level 6's lines.
 constexpr unsigned kDeferLines = 480, kDeferBytes = 300;   // 144 000 bytes of heap while the ladder runs
 constexpr unsigned kDeferTickMs = 50, kDeferAgeMs = 1000, kWatchGraceMs = 2000, kWatchRepeatMs = 30000, kWatchLines = 20;
-char *gDeferBuf;
-unsigned gDeferCount, gDeferDropped;   // gDeferCount: lines written (the ladder's thread only, published with a release store)
-unsigned gDeferPrinted;                // lines printed (claimed one at a time, so the helper and the last flush never repeat one)
-uint64_t gDeferSince;
-thread_t gDeferThread;
-uint32_t gDeferPhase;                  // bumped at every phase change: the helper prints what is held
-uint32_t gPrinterRun, gPrinterExited;  // the helper runs / has returned (atomics)
+using DeferCtx = sm8750wifi::DeferLogCtx<sm8750irq::Waiter>;
+DeferCtx *gDeferCtx;
 constexpr uint32_t kUntilKicked = ~0u;
-sm8750irq::Waiter gPrinterWork;        // the helper sleeps on it: a line held, a phase change, a deadline set, the end
 // The current level's hard deadline (ms since boot; 0 none), for the ladder's own checks and the helper's watch.
 uint64_t gLevelDeadline;
 uint32_t gLevelNow;
@@ -419,7 +414,7 @@ volatile uint32_t gSyncNotes;
 // sm8750-wifi-defer=3: held while the firmware starts (levels 4 and 5, where a console stall once let the firmware die) and
 // printed at once from level 6's start on (after boot 10c, whose last lines were held when the tablet reset).
 volatile uint32_t gSyncAfterLevel5;
-unsigned deferPrintHeld(const char *buffer);
+unsigned deferPrintHeld(DeferCtx *ctx);
 
 void note(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void note(const char *fmt, ...)
@@ -431,42 +426,43 @@ void note(const char *fmt, ...)
   const int n = vsnprintf(line, sizeof line, fmt, ap);
   va_end(ap);
   if (n < 0) line[0] = '\0';
-  if (gDeferBuf && current_thread() == gDeferThread && (gSyncNotes || gSyncAfterLevel5)) {
-    deferPrintHeld(gDeferBuf);
+  DeferCtx *ctx = __atomic_load_n(&gDeferCtx, __ATOMIC_ACQUIRE);
+  if (ctx && current_thread() == static_cast<thread_t>(ctx->thread) && (gSyncNotes || gSyncAfterLevel5)) {
+    deferPrintHeld(ctx);
     const size_t used = strlen(line);
     if (used + 1 < sizeof line)
-      snprintf(line + used, sizeof line - used, " [+%llu ms, printed at once]", (unsigned long long)(nowMs() - gDeferSince));
+      snprintf(line + used, sizeof line - used, " [+%llu ms, printed at once]", (unsigned long long)(nowMs() - ctx->since));
     piano_log::logLine("Sm8750Wifi: ", line);
     return;
   }
-  if (gDeferBuf && current_thread() == gDeferThread) {
+  if (ctx && current_thread() == static_cast<thread_t>(ctx->thread)) {
     // A ring of kDeferLines: a line is written over only once the helper has printed it (level 8 runs for minutes after the
     // ladder's start, and its lines would not fit a buffer that is only filled once).
-    const unsigned n = gDeferCount;
+    const unsigned idx = ctx->count;
     // (a margin of 8 lines: a slot the helper has claimed and is still printing is never written over)
-    if (n - __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE) < kDeferLines - 8) {
-      snprintf(gDeferBuf + (n % kDeferLines) * kDeferBytes, kDeferBytes, "%s [+%llu ms]", line,
-               (unsigned long long)(nowMs() - gDeferSince));
-      __atomic_store_n(&gDeferCount, n + 1, __ATOMIC_RELEASE);   // the helper reads the line only after this
-      gPrinterWork.kick();
+    if (idx - __atomic_load_n(&ctx->printed, __ATOMIC_ACQUIRE) < kDeferLines - 8) {
+      snprintf(ctx->buffer + (idx % kDeferLines) * kDeferBytes, kDeferBytes, "%s [+%llu ms]", line,
+               (unsigned long long)(nowMs() - ctx->since));
+      __atomic_store_n(&ctx->count, idx + 1, __ATOMIC_RELEASE);   // the helper reads the line only after this
+      ctx->work.kick();
     } else {
-      ++gDeferDropped;
+      ++ctx->dropped;
     }
     return;
   }
   piano_log::logLine("Sm8750Wifi: ", line);
 }
 
-// Prints held lines from `buffer` that nobody has printed yet, each claimed first; returns how many this call printed.
-unsigned deferPrintHeld(const char *buffer)
+// Prints held lines from `ctx` that nobody has printed yet, each claimed first; returns how many this call printed.
+unsigned deferPrintHeld(DeferCtx *ctx)
 {
   unsigned printed = 0;
   for (;;) {
-    unsigned at = __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE);
-    const unsigned count = __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE);
+    unsigned at = __atomic_load_n(&ctx->printed, __ATOMIC_ACQUIRE);
+    const unsigned count = __atomic_load_n(&ctx->count, __ATOMIC_ACQUIRE);
     if (at >= count) return printed;
-    if (!__atomic_compare_exchange_n(&gDeferPrinted, &at, at + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
-    piano_log::logLine("Sm8750Wifi: ", buffer + (at % kDeferLines) * kDeferBytes);
+    if (!__atomic_compare_exchange_n(&ctx->printed, &at, at + 1, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) continue;
+    piano_log::logLine("Sm8750Wifi: ", ctx->buffer + (at % kDeferLines) * kDeferBytes);
     ++printed;
   }
 }
@@ -474,23 +470,23 @@ unsigned deferPrintHeld(const char *buffer)
 // The helper: held lines out at every phase change and when one has waited kDeferAgeMs; the level's hard deadline watched.
 void deferPrinter(void *arg, wait_result_t)
 {
-  const char *buffer = static_cast<const char *>(arg);
-  uint32_t phase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
+  DeferCtx *ctx = static_cast<DeferCtx *>(arg);
+  uint32_t phase = __atomic_load_n(&ctx->phase, __ATOMIC_ACQUIRE);
   uint64_t pendingSince = 0, lastWatch = 0;
   unsigned watches = 0;
   for (;;) {
-    const uint32_t seen = gPrinterWork.now();
+    const uint32_t seen = ctx->work.now();
     // Pair with deferFlush's seq_cst fence before kick() so stopping between the
     // generation sample and the predicate check cannot lose the wakeup.
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    if (!__atomic_load_n(&gPrinterRun, __ATOMIC_ACQUIRE)) break;
+    if (!__atomic_load_n(&ctx->run, __ATOMIC_ACQUIRE)) break;
     const uint64_t now = nowMs();
-    const uint32_t nowPhase = __atomic_load_n(&gDeferPhase, __ATOMIC_ACQUIRE);
-    bool pending = __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE) < __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE);
+    const uint32_t nowPhase = __atomic_load_n(&ctx->phase, __ATOMIC_ACQUIRE);
+    bool pending = __atomic_load_n(&ctx->printed, __ATOMIC_ACQUIRE) < __atomic_load_n(&ctx->count, __ATOMIC_ACQUIRE);
     if (!pending) pendingSince = 0;
     else if (!pendingSince) pendingSince = now;
     if (pending && (nowPhase != phase || now - pendingSince >= kDeferAgeMs)) {
-      deferPrintHeld(buffer);
+      deferPrintHeld(ctx);
       pending = false;
       pendingSince = 0;
     }
@@ -500,76 +496,85 @@ void deferPrinter(void *arg, wait_result_t)
     if (deadline && now > deadline + kWatchGraceMs && watches < kWatchLines && due) {
       lastWatch = now;
       ++watches;
-      deferPrintHeld(buffer);
+      deferPrintHeld(ctx);
       IOLog("Sm8750Wifi: watchdog: level %u is %llu ms past its hard deadline (sm8750-wifi-deadline) and the ladder's thread has "
             "not come back; last stage %d, %u line(s) held so far (all printed above)\n",
             __atomic_load_n(&gLevelNow, __ATOMIC_ACQUIRE), (unsigned long long)(now - deadline), sm8750_wifi_stage,
-            __atomic_load_n(&gDeferCount, __ATOMIC_ACQUIRE));
+            __atomic_load_n(&ctx->count, __ATOMIC_ACQUIRE));
     }
     uint64_t next = pending ? pendingSince + kDeferAgeMs : now + kUntilKicked;
     if (deadline && watches < kWatchLines) {
       const uint64_t watch = watches ? lastWatch + kWatchRepeatMs : deadline + kWatchGraceMs + 1;
       if (watch < next) next = watch;
     }
-    if (next > now) gPrinterWork.wait(seen, uint32_t(next - now));
+    if (next > now) ctx->work.wait(seen, uint32_t(next - now));
   }
-  __atomic_store_n(&gPrinterExited, 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&ctx->exited, 1u, __ATOMIC_RELEASE);
 }
 
 void deferStart()
 {
-  if (!gArgs.defer || gDeferBuf) return;
-  char *buffer = static_cast<char *>(IOMallocData(kDeferLines * kDeferBytes));
-  if (!buffer) {
+  if (!gArgs.defer || __atomic_load_n(&gDeferCtx, __ATOMIC_ACQUIRE)) return;
+  DeferCtx *ctx = static_cast<DeferCtx *>(IOMallocData(sizeof(DeferCtx)));
+  char *buffer = ctx ? static_cast<char *>(IOMallocData(kDeferLines * kDeferBytes)) : nullptr;
+  if (!ctx || !buffer) {
+    if (buffer) IOFreeData(buffer, kDeferLines * kDeferBytes);
+    if (ctx) IOFreeData(ctx, sizeof(DeferCtx));
     note("log: no buffer to hold the lines while the firmware starts: they are printed as they come");
     return;
   }
-  gDeferCount = gDeferDropped = gDeferPrinted = 0;
-  gDeferSince = nowMs();
-  gDeferThread = current_thread();
-  __atomic_store_n(&gPrinterRun, 1u, __ATOMIC_RELEASE);
-  __atomic_store_n(&gPrinterExited, 0u, __ATOMIC_RELEASE);
+  memset(ctx, 0, sizeof(*ctx));
+  ctx->buffer = buffer;
+  ctx->since = nowMs();
+  ctx->thread = current_thread();
+  __atomic_store_n(&ctx->run, 1u, __ATOMIC_RELEASE);
+  __atomic_store_n(&ctx->exited, 0u, __ATOMIC_RELEASE);
   // sm8750-wifi-defer=2: no helper (the fifth round's way: everything at the ladder's end, and no watch of the deadlines), the
   // A/B should the helper's console traffic ever be suspected of disturbing the firmware's start.
   thread_t printer = nullptr;
-  const bool helper = gArgs.defer != 2 && kernel_thread_start(&deferPrinter, buffer, &printer) == KERN_SUCCESS;
+  const bool helper = gArgs.defer != 2 && kernel_thread_start(&deferPrinter, ctx, &printer) == KERN_SUCCESS;
   if (helper) thread_deallocate(printer);
-  else __atomic_store_n(&gPrinterExited, 1u, __ATOMIC_RELEASE);
+  else __atomic_store_n(&ctx->exited, 1u, __ATOMIC_RELEASE);
   note("log: from here until the ladder stops, this thread's lines are held with their time since now and printed by %s "
        "(sm8750-wifi-defer=0 prints them at once)",
        helper              ? "a helper thread at every phase change and within a second"
        : gArgs.defer == 2 ? "this thread when the ladder stops (sm8750-wifi-defer=2: no helper thread, no deadline watch)"
                           : "this thread when the ladder stops (no helper thread)");
-  gDeferBuf = buffer;
+  __atomic_store_n(&gDeferCtx, ctx, __ATOMIC_RELEASE);
 }
 
 void deferFlush()
 {
-  char *buffer = gDeferBuf;
-  if (!buffer) return;
-  gDeferBuf = nullptr;   // from here note() prints again
-  __atomic_store_n(&gPrinterRun, 0u, __ATOMIC_RELEASE);
+  DeferCtx *ctx = __atomic_exchange_n(&gDeferCtx, static_cast<DeferCtx *>(nullptr), __ATOMIC_ACQ_REL);
+  if (!ctx) return;
+  __atomic_store_n(&ctx->run, 0u, __ATOMIC_RELEASE);
   __atomic_thread_fence(__ATOMIC_SEQ_CST);
-  gPrinterWork.kick();
+  ctx->work.kick();
   // The helper may be inside IOLog (the console stalls it, not us); what it has not claimed yet is printed here.
   const uint64_t until = nowMs() + 3000;
-  while (!__atomic_load_n(&gPrinterExited, __ATOMIC_ACQUIRE) && nowMs() < until) IOSleep(kDeferTickMs);
-  const unsigned before = __atomic_load_n(&gDeferPrinted, __ATOMIC_ACQUIRE);
-  const unsigned here = deferPrintHeld(buffer);
-  IOLog("Sm8750Wifi: log: %u line(s) held for %llu ms, %u printed by the helper thread and %u now%s\n", gDeferCount,
-        (unsigned long long)(nowMs() - gDeferSince), before, here,
-        __atomic_load_n(&gPrinterExited, __ATOMIC_ACQUIRE) ? "" : " (the helper is still inside the console: its buffer is kept)");
-  if (gDeferDropped)
-    IOLog("Sm8750Wifi: log: %u line(s) came while %u held ones were not printed yet and were not kept\n", gDeferDropped,
+  while (!__atomic_load_n(&ctx->exited, __ATOMIC_ACQUIRE) && nowMs() < until) IOSleep(kDeferTickMs);
+  const bool exited = __atomic_load_n(&ctx->exited, __ATOMIC_ACQUIRE) != 0u;
+  const unsigned before = __atomic_load_n(&ctx->printed, __ATOMIC_ACQUIRE);
+  const unsigned here = deferPrintHeld(ctx);
+  IOLog("Sm8750Wifi: log: %u line(s) held for %llu ms, %u printed by the helper thread and %u now%s\n", ctx->count,
+        (unsigned long long)(nowMs() - ctx->since), before, here,
+        exited ? "" : " (the helper is still inside the console: its buffer is kept)");
+  if (ctx->dropped)
+    IOLog("Sm8750Wifi: log: %u line(s) came while %u held ones were not printed yet and were not kept\n", ctx->dropped,
           kDeferLines);
-  if (__atomic_load_n(&gPrinterExited, __ATOMIC_ACQUIRE)) IOFreeData(buffer, kDeferLines * kDeferBytes);
+  if (exited) {
+    IOFreeData(ctx->buffer, kDeferLines * kDeferBytes);
+    IOFreeData(ctx, sizeof(DeferCtx));
+  }
 }
 
 // A phase change: the helper prints what is held (a stage, a level 4 phase, a level 5 or 6 step).
 void deferPhase()
 {
-  __atomic_add_fetch(&gDeferPhase, 1u, __ATOMIC_ACQ_REL);
-  gPrinterWork.kick();
+  DeferCtx *ctx = __atomic_load_n(&gDeferCtx, __ATOMIC_ACQUIRE);
+  if (!ctx) return;
+  __atomic_add_fetch(&ctx->phase, 1u, __ATOMIC_ACQ_REL);
+  ctx->work.kick();
 }
 
 void reportStack(const char *where)
@@ -593,7 +598,7 @@ void levelBegin(uint32_t level, uint32_t ms)
 {
   __atomic_store_n(&gLevelNow, level, __ATOMIC_RELEASE);
   __atomic_store_n(&gLevelDeadline, nowMs() + ms, __ATOMIC_RELEASE);
-  gPrinterWork.kick();
+  if (DeferCtx *ctx = __atomic_load_n(&gDeferCtx, __ATOMIC_ACQUIRE)) ctx->work.kick();
 }
 void levelEnd() { __atomic_store_n(&gLevelDeadline, uint64_t(0), __ATOMIC_RELEASE); }
 extern volatile uint32_t gStopRequested;

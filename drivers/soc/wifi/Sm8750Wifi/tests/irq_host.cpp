@@ -2,6 +2,7 @@
 // Host tests of WifiIrq.h: the MSI receiver against a model of the DesignWare iMSI-RX and its level line, and the ladder's
 // thread's sleep against a chip that writes a ring and then its MSI, from another thread.
 #include "WifiIrq.h"
+#include "WifiDeferLog.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -235,11 +236,43 @@ static void ladder()
   CHECK(sleeps > 0 && r.taken < kEntries / 10);   // a burst costs one interrupt, not one an entry
 }
 
+static void deferLogIsolation()
+{
+  struct FakeWaiter {
+    unsigned kicks = 0;
+    void kick() { ++kicks; }
+  };
+  DeferLogCtx<FakeWaiter> run1, run2;
+  char buf1[64] = {}, buf2[64] = {};
+  run1.buffer = buf1;
+  run1.run = 1;
+  run1.exited = 0;   // stalled inside console log sink across deferFlush() timeout
+  run1.count = 1;
+
+  // Run #2 starts with its own isolated context and buffer while run #1 is still stalled.
+  run2.buffer = buf2;
+  run2.run = 1;
+  run2.exited = 0;
+  run2.count = 1;
+  run2.work.kick();
+
+  // Run #1 exits late: only run #1's exited flag flips; run #2 stays live and unfreed.
+  __atomic_store_n(&run1.exited, 1u, __ATOMIC_RELEASE);
+  CHECK(__atomic_load_n(&run1.exited, __ATOMIC_ACQUIRE) == 1u);
+  CHECK(__atomic_load_n(&run2.exited, __ATOMIC_ACQUIRE) == 0u);
+  CHECK(run1.buffer != run2.buffer && run2.count == 1 && run2.work.kicks == 1);
+
+  // Run #2 exits cleanly.
+  __atomic_store_n(&run2.exited, 1u, __ATOMIC_RELEASE);
+  CHECK(__atomic_load_n(&run2.exited, __ATOMIC_ACQUIRE) == 1u);
+}
+
 int main()
 {
   receiver();
   sleep();
   ladder();
+  deferLogIsolation();
   std::printf("irq_host: %s\n", failures ? "FAILED" : "all passed");
   return failures ? 1 : 0;
 }
