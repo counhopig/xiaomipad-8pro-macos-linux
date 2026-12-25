@@ -35,6 +35,8 @@
 #include <IOKit/IOMessage.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <notify.h>
 #include <objc/message.h>
 #include <objc/runtime.h>
@@ -495,7 +497,7 @@ static void takeMatches(Watched *w, io_iterator_t iterator)
             continue;
         }
         w->service = s;
-        if (w != &gTouch) IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
+        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
         note("found %s", w->cls);
     }
 }
@@ -591,6 +593,17 @@ static int setOnce(int degrees, int touch)
     return shown == degrees ? 0 : 1;
 }
 
+static int parseStrictInt(const char *arg, int minVal, int maxVal, int *out)
+{
+    if (!arg || !*arg) return 0;
+    char *end = NULL;
+    errno = 0;
+    long value = strtol(arg, &end, 10);
+    if (errno != 0 || end == arg || *end != '\0' || value < minVal || value > maxVal) return 0;
+    *out = (int)value;
+    return 1;
+}
+
 // ------------------------------------------------------------------------------------------------------------- main
 int main(int argc, char **argv)
 {
@@ -599,9 +612,19 @@ int main(int argc, char **argv)
         int doProbe = 0, set = -1, touch = 0, level = -1;
         for (int i = 1; i < argc; ++i) {
             if (!strcmp(argv[i], "--probe")) doProbe = 1;
-            else if (!strcmp(argv[i], "--set") && i + 1 < argc) set = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--set") && i + 1 < argc) {
+                if (!parseStrictInt(argv[++i], 0, 270, &set) || !par_valid_degrees(set)) {
+                    fprintf(stderr, "sm8750-rotated: --set takes 0, 90, 180 or 270\n");
+                    return 2;
+                }
+            }
             else if (!strcmp(argv[i], "--touch")) touch = 1;
-            else if (!strcmp(argv[i], "--level") && i + 1 < argc) level = atoi(argv[++i]);
+            else if (!strcmp(argv[i], "--level") && i + 1 < argc) {
+                if (!parseStrictInt(argv[++i], 0, INT_MAX, &level)) {
+                    fprintf(stderr, "sm8750-rotated: --level takes a non-negative integer\n");
+                    return 2;
+                }
+            }
             else if (!strcmp(argv[i], "--display") && i + 1 < argc) gDisplayOverride = (CGDirectDisplayID)strtoul(argv[++i], NULL, 0);
             else if (!strcmp(argv[i], "--test-edges")) gTestEdges = 1;
             else if (!strcmp(argv[i], "--stderr")) gStderr = 1;
