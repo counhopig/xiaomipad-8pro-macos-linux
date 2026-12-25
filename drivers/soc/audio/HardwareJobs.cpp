@@ -13,23 +13,24 @@ void *owner;
 bool done;
 int result;
 void execute(thread_call_param_t,thread_call_param_t) {
-    IOLockLock(lock);
+    IOLock *l=__atomic_load_n(&lock,__ATOMIC_ACQUIRE);
+    IOLockLock(l);
     HardwareAction action=pending;
     void *context=owner;
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
     if(!action) return;
     int rc=action(context);
-    IOLockLock(lock);
+    IOLockLock(l);
     result=rc; done=true;
     notifyLocked();
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
 }
 }
 void cancelHardwareJobs() {
     IOLock *l=__atomic_load_n(&lock,__ATOMIC_ACQUIRE);
     if(!l) return;
     IOLockLock(l);
-    thread_call_t w=work;
+    thread_call_t w=__atomic_load_n(&work,__ATOMIC_ACQUIRE);
     IOLockUnlock(l);
     if(w) thread_call_cancel_wait(w);
     IOLockLock(l);
@@ -42,31 +43,38 @@ bool initializeHardwareJobs(IOLock *sharedLock,void (*notify)()) {
     __atomic_store_n(&lock,sharedLock,__ATOMIC_RELEASE);
     notifyLocked=notify;
     pending=nullptr; owner=nullptr; done=false; result=0;
-    if(!work)
-        work=thread_call_allocate_with_options(execute,nullptr,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
-    const bool ok=work!=nullptr;
+    thread_call_t w=__atomic_load_n(&work,__ATOMIC_ACQUIRE);
+    if(!w) {
+        w=thread_call_allocate_with_options(execute,nullptr,THREAD_CALL_PRIORITY_KERNEL,THREAD_CALL_OPTIONS_ONCE);
+        __atomic_store_n(&work,w,__ATOMIC_RELEASE);
+    }
+    const bool ok=w!=nullptr;
     IOLockUnlock(sharedLock);
     return ok;
 }
 bool hasHardwareAction(HardwareAction action) {
-    IOLockLock(lock);
+    IOLock *l=__atomic_load_n(&lock,__ATOMIC_ACQUIRE);
+    if(!l) return false;
+    IOLockLock(l);
     bool ours=pending==action;
-    IOLockUnlock(lock);
+    IOLockUnlock(l);
     return ours;
 }
 int runHardwareAction(HardwareAction action,void *context) {
     // Allocation failure leaves the existing output-only synchronous path available.
-    if(!work) return action(context);
-    IOLockLock(lock);
+    thread_call_t w=__atomic_load_n(&work,__ATOMIC_ACQUIRE);
+    if(!w) return action(context);
+    IOLock *l=__atomic_load_n(&lock,__ATOMIC_ACQUIRE);
+    IOLockLock(l);
     if(pending) {
         int rc=ArLocalPending;
         if(pending==action && done) { rc=result; pending=nullptr; done=false; }
-        IOLockUnlock(lock);
+        IOLockUnlock(l);
         return rc;
     }
     pending=action; owner=context; done=false;
-    IOLockUnlock(lock);
-    thread_call_enter(work);
+    IOLockUnlock(l);
+    thread_call_enter(w);
     return ArLocalPending;
 }
 }
