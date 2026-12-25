@@ -119,7 +119,7 @@ tools/build graphics --inputs /path/to/inputs --output /path/to/build
 
 `metal-v2`（`main` 默认启用的原生零转译后端）编译仓内的 `userland/metal-v2/`（`AIR -> NIR -> IR3 -> PM4`，锁定 Mesa `85fda3b` 与 Rust nightly 于 `pins/metal-v2.lock.toml`），在单一无特权构建容器内经原生 `ld64-957.1` 链接、PAC 跳板重写并签名生成 `NativeAdrenoMetalV2.bundle`，随桌面阶段打入只读项目映像与 `graphics.trustcache`。离线可提供 `git/mesa-v2` 与共享的 `rustup/`、`cargo/` 缓存。
 
-`metal`（V1 Turnip 回退路径）编译仓内的 Metal 前端与桥接源码（`userland/metal/NativeMetal`）和插件入口（`userland/metal/macOS-DroidVM`），按 `userland/metal/patches/series` 给固定的 metal2vulkan 打补丁，生成支持单平面 IOSurface 的前端、插件入口、错误报告模块和 arm64e Rust 静态桥接库。前三个对象位于 `metal/`，桥接库位于 `metal/builder/out/metal/bridge/target/arm64e-apple-darwin/release/`。在线构建从 Rust 官方源取得固定日期的 nightly，通过 Cargo.lock 获取 crates。离线可提供 `git/metal2vulkan`、标准 `rustup/` 和 `cargo/` 缓存（含 rust-src 和 crates 注册表）。
+`metal`（V1 Turnip 回退路径）编译仓内的 Metal 前端与桥接源码（`userland/metal/NativeMetal`）和插件入口（`userland/metal/macOS-DroidVM`），按 `userland/metal/patches/series` 给固定的 metal2vulkan 打补丁，生成支持单平面 IOSurface 的前端、插件入口、错误报告模块和 arm64e Rust 静态桥接库。前三个对象位于 `metal/`，桥接库位于 `metal/bridge/target/arm64e-apple-darwin/release/`（并复制到 `metal/bridge/libnative_metal_bridge.a`）。在线构建从 Rust 官方源取得固定日期的 nightly，通过 Cargo.lock 获取 crates。离线可提供 `git/metal2vulkan`、标准 `rustup/` 和 `cargo/` 缓存（含 rust-src 和 crates 注册表）。
 
 `turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 在单一无特权构建容器内使用原生 `ld64-957.1` 编译链接 arm64e 动态库，并由 `macho-weak-self-binds.py` 修复弱自绑定。`graphics` 另外链接原生 Metal bundle，并用内置的固定版本 `rcodesign` 为 Metal bundle、`adreno-firmware` 和 `piano-metal-probe` 完成签名，输出位于 `graphics/`。
 

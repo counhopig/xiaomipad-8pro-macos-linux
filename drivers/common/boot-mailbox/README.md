@@ -5,7 +5,7 @@ Cross-reset boot-target mailbox bridging macOS userspace (`PianoStatus.app`, `bo
 
 ## Role
 
-- Publishes `have-fastboot = true` when active (`PianoBootMailbox.cpp:209`).
+- Publishes `have-fastboot = true` when active (`PianoBootMailbox::start` in `PianoBootMailbox.cpp`).
 - Accepts `request-next` values `"macos"`, `"linux"`, `"android"`, `"menu"`, `"fastboot"`, or `"none"`.
 - `"fastboot"` writes the PMIC restart reason byte (`PPID 0x071`, reg `0x48`) so the next reset lands directly in Fastboot; other targets update the SDAM2 cross-reset slot read by Stage 0.
 - `BootInventory.h` tracks boot inventory metadata.

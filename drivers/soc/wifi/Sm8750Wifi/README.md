@@ -35,7 +35,7 @@ root-port MSI (GIC SPI 141), 5 GHz/DFS RSSI preference, AWDL A-MSDU, default STA
   skips it), and read back and decoded whenever the firmware later reports its crash dump environment or a system error; the
   ladder's lines from the doorbell on are held (`sm8750-wifi-defer=0`), since a console line held this thread for 2 s right
   after mission mode in wifi-4a, and since the sixth round printed by a helper thread at every phase change and within a second,
-  which also watches each level's hard deadline (`sm8750-wifi-deadline`, §10.25); mission mode asserts the device wake doorbell
+  which also watches each level's hard deadline (`sm8750-wifi-deadline`); mission mode asserts the device wake doorbell
   (`sm8750-wifi-wake=0`); the MHI rings sit at multiples of their own length and the context arrays on pages of their own, as the
   MHI host allocates them.
 - `sm8750-wifi=5`: the chip's two IPC router channels (20 out, 21 in) over MHI with their rings and 8 KiB buffers in the same
@@ -84,7 +84,7 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `WifiPbl.h` | portable: level 4 before the doorbell — the chip's power-on reset, the endpoint's MSI switched on, the RAS DES TLP counters, the image hashed as the chip reads it |
 | `WifiIrq.h` | portable: the interrupt from level 4 on — the root port's MSI receiver (GIC SPI 141), masked by the first MSI until the ladder's thread sleeps again, and that thread's sleep: until an interrupt, another thread's kick or a deadline, a second at most, 10 ms while interrupts are lost |
 | `WifiSha256.h` | portable SHA-256 (FIPS 180-4) for that check, after Sm8750Audio's (`UPSTREAM`) |
-| `WifiChannels.h` | portable: level 5's transport — the two IPC router channels' contexts and rings, their preparation and start commands, the receive buffers (only on a running channel 21), a send, the event walk (a completion names the ring element: per-element buffer records and the host's read pointer, §10.25), and the M0 answer |
+| `WifiChannels.h` | portable: level 5's transport — the two IPC router channels' contexts and rings, their preparation and start commands, the receive buffers (only on a running channel 21), a send, the event walk (a completion names the ring element: per-element buffer records and the host's read pointer), and the M0 answer |
 | `WifiRddm.h` | portable: the firmware's crash dump (RDDM) over BHIe — the segments and vector table given before the boot, the receive status, and the bounded decode (the header's files, the failure reason, error-like strings only when there is no reason; the serial masked) |
 | `WifiQmi.h` | portable: the QMI message writer and the typed readers over the copied codec's parse |
 | `WifiWlfw.h` | portable: the WLAN firmware's message set and the step machine, the memory answer, the downloads, the copy-engine configuration and the shadow list, every answer and indication to the owner with its result and error codes, the board file for a board identifier |
@@ -103,7 +103,8 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `WifiProfile.h` | the join profile's structure and rules, shared with `userland/wifi-services/sm8750-wifi-join` |
 | `Sm8750WifiEthernet.cpp` | the macOS side: the built-in primary `en0`, and with level 8 the station's 802.3 frames and link through Sm8750Wifi's boundary; its own kext, matched on Sm8750Wifi from the boot on, linked against Sm8750Wifi |
 | `WifiHw.h` | the register facts, each with its source |
-| `SpmiObserver.h`, `SmmuStream.h`, `FatVolume.c/.h` | copies of Sm8750Power's and Sm8750Dwc3's (`UPSTREAM`; those packages are not modified) |
+| `SmmuStream.h` | namespace-aliasing shim to `drivers/common/smmu/Sm8750SmmuStream.h` |
+| `SpmiObserver.h`, `FatVolume.c/.h` | compatibility bridge to `drivers/common/include/Sm8750SpmiObserverCore.h`; FAT reader lives in `drivers/common/fat/` (`UPSTREAM`) |
 | `tests/wifi_host.cpp` | host tests of level 1 against register models (gates, decoders, SMMU, cmd-db, PMIC) |
 | `tests/bringup_host.cpp` | host tests of levels 2–4: the rail votes and their rules, the pin and PHY order, the link polls and timeouts, configuration space and BAR sizing, the MHI boot, each with injected faults |
 | `tests/irq_host.cpp` | host tests of the interrupt: the receiver against a model of its registers and line, the sleep call by call and against a chip on another thread |
@@ -112,4 +113,4 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `tests/assoc_host.cpp`, `tests/sta_host.cpp` | host tests of level 7: its messages read back as the firmware reads them; the frames, the choice, the reorder queues, the peer map and the whole join against a firmware and access-point model (refusals, silence, a late profile, a disconnect, a stop), and the menu's scans for hidden networks' names before their join |
 | `tests/dp_host.cpp`, `tests/net_host.cpp` | host tests of level 8: the rings' registers, the received frames and their buffers, a frame sent and its completion against a ring model; the 802.1X port's messages, the EAPOL frames, the frame queue and the keys' order |
 
-Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-datapath`, `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, plus `irq_host`). No firmware is in the build. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-datapath` [includes `tests/irq_host.cpp`], `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, and `wifi-iouc-host`). No firmware is in the build. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
