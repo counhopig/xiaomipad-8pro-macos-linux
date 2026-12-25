@@ -533,6 +533,17 @@ class TransportTest(unittest.TestCase):
                 self.assertEqual(hashlib.file_digest(stream, 'sha256').hexdigest(), expected.hexdigest())
             self.assertLess(peak, 2 * 1024 * 1024, f'peak traced memory {peak} bytes is not bounded')
 
+    def test_macos_serial_ports_tolerates_missing_inheritance_key(self):
+        client = {'IOObjectInheritance': ['IOSerialBSDClient'], 'IOCalloutDevice': '/dev/cu.usbmodem123'}
+        no_inherit = {'IOObjectClass': 'UnknownNode', 'IORegistryEntryChildren': [client]}
+        roots = [
+            {'IOObjectClass': 'RootNoInherit', 'IORegistryEntryChildren': []},
+            usb_device('SERIAL-1', children=[no_inherit]),
+        ]
+        payload = plistlib.dumps(roots)
+        with unittest.mock.patch.object(transport.subprocess, 'check_output', return_value=payload):
+            self.assertEqual(transport.macos_serial_ports('SERIAL-1'), {'/dev/cu.usbmodem123'})
+
 
 if __name__ == '__main__':
     unittest.main()

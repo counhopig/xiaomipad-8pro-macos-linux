@@ -3123,8 +3123,11 @@ class Acceptance(unittest.TestCase):
         txn = json.loads(first.channel.files['/run/esp/EFI/DARWIN/UPDATE.TXN'])
         self.assertEqual(txn['original_esp'], {
             'EFI/DARWIN/BOOT.BIN': sha(orig_boot),
+            'EFI/DARWIN/BOOT.PREV.BIN': None,
+            'EFI/DARWIN/BOOT.PREV.ID': None,
             'EFI/DARWIN/VERSION': sha(orig_ver),
             'EFI/UniXNU/UniXNU.efi': sha(orig_efi),
+            'EFI/UniXNU/UniXNU.prev.efi': None,
         })
         self.assertEqual(first.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], orig_boot)
 
@@ -3855,6 +3858,98 @@ class Acceptance(unittest.TestCase):
         self.run_app(resume)
         self.assertEqual([c[-2] for c in resume.fb.commands if 'flash' in c], ['boot_a'])
         self.assertEqual(resume.channel.live['boot_a'], (res_app.work / 'boot-target.img').read_bytes())
+
+
+    def test_update_rollback_preserves_existing_prev_files_on_rotation_and_removal(self):
+        other_shim = make_arm64_image(b'other-bootshim', size=4096, image_size=4096, efi_stub=False)
+        other_uefi = HOOK['write_v2_boot'](other_shim, b'', HOOK['ensure_splash_dtb'](FDT_12, 0xFC800000, 0x2B00000),
+                                           b'', 0, (0xA8000000, 0, 0, 0))
+        bundle, manifest = self.make_bundle('android-macos', self.root / 'bundle-prev-preserve')
+        (bundle / 'uefi_esp').write_bytes(other_uefi)
+        manifest['files']['uefi_esp']['bytes'] = len(other_uefi)
+        manifest['files']['uefi_esp']['sha256'] = sha(other_uefi)
+        (bundle / 'install.json').write_text(json.dumps(manifest))
+
+        FakeSystem.changed = False
+        # Case A: rotation + failed UEFI trial restores BOOT.PREV.BIN, BOOT.PREV.ID, and UniXNU.prev.efi.
+        rot_app = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        rot_app.args.work = rot_app.work = self.root / 'prev-preserve-rot'
+        orig_prev_bin = b'old-boot-prev-bin'
+        orig_prev_id = (manifest['root_code_sha256'] + '\n').encode('ascii')
+        orig_efi_prev = b'old-unixnu-prev-efi'
+        rot_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = orig_prev_bin
+        rot_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = orig_prev_id
+        rot_app.channel.files['/run/esp/EFI/UniXNU/UniXNU.prev.efi'] = orig_efi_prev
+        rot_app.channel.trial_boot_mode = 'xnu_hang'
+        with self.assertRaisesRegex(ValueError, 'backed-up ESP files were restored'):
+            self.run_app(rot_app)
+        self.assertEqual(rot_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], orig_prev_bin)
+        self.assertEqual(rot_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'], orig_prev_id)
+        self.assertEqual(rot_app.channel.files['/run/esp/EFI/UniXNU/UniXNU.prev.efi'], orig_efi_prev)
+
+        # Case B: to_remove deletion + boot_a readback mismatch restores BOOT.PREV.BIN and BOOT.PREV.ID.
+        rm_app = self.app(action='update', apply=True, layout='android-macos', bundle=bundle)
+        rm_app.args.work = rm_app.work = self.root / 'prev-preserve-rm'
+        # Make BOOT.BIN already match bundle so rotate_prev_id stays False, and give BOOT.PREV.ID a stale id.
+        rm_app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'] = (bundle / 'payload').read_bytes()
+        stale_prev_bin = b'stale-prev-bin'
+        stale_prev_id = ('0' * 64 + '\n').encode('ascii')
+        rm_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'] = stale_prev_bin
+        rm_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'] = stale_prev_id
+        rm_app.channel.files['/run/esp/EFI/UniXNU/UniXNU.prev.efi'] = orig_efi_prev
+        orig_flash = rm_app._flash_and_verify_boot_a
+        attempts = [0]
+
+        def fail_first_flash(image, want_sha):
+            attempts[0] += 1
+            if attempts[0] == 1:
+                return False
+            return orig_flash(image, want_sha)
+
+        rm_app._flash_and_verify_boot_a = fail_first_flash
+        with self.assertRaisesRegex(ValueError, 'Updated boot_a readback mismatch'):
+            self.run_app(rm_app)
+        self.assertEqual(rm_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], stale_prev_bin)
+        self.assertEqual(rm_app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.ID'], stale_prev_id)
+        self.assertEqual(rm_app.channel.files['/run/esp/EFI/UniXNU/UniXNU.prev.efi'], orig_efi_prev)
+
+    def test_write_system_preserves_original_error_when_setro_fails(self):
+        import errno
+        for orig_exc in (OSError(errno.EIO, 'disconnected'), RuntimeError('stream boom')):
+            with self.subTest(exc=type(orig_exc).__name__):
+                app = self.app(action='update', apply=True, layout='android-macos')
+                app.args.work = app.work = self.root / f'ws-err-{type(orig_exc).__name__}'
+                app.work.mkdir(parents=True, exist_ok=True)
+                target_file = app.work / 'disk.sparse'
+                target_file.write_bytes(b'x')
+                app.file = lambda role, p=target_file: p
+                app.manifest['store_bytes'] = 4096
+                app.table = type('T', (), {'part': lambda _self, name: type('P', (), {'number': 9})()})()
+
+                def fake_write(target):
+                    for name in main.system_disk.UPDATE_IMAGES:
+                        (target / name).write_bytes(b'')
+                    return {
+                        'pages': 0,
+                        'bitmap_blocks': 0,
+                        'check': ([], ''),
+                        'commit_check': ([], ''),
+                    }
+
+                orig_run = app.channel.run
+
+                def run_fail_setro(command, **kwargs):
+                    if 'blockdev --setro' in command:
+                        raise RuntimeError('channel closed')
+                    return orig_run(command, **kwargs)
+
+                app.channel.run = run_fail_setro
+                def fail_stream(*a, **kw):
+                    raise orig_exc
+                app.channel.stream_sparse = fail_stream
+                with self.assertRaises(type(orig_exc)) as ctx:
+                    app.write_system(fake_write)
+                self.assertIs(ctx.exception, orig_exc)
 
 
 class ZeroImage(unittest.TestCase):

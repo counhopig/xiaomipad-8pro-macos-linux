@@ -110,7 +110,7 @@ def macos_serial_ports(serial):
     pending = [(root, None) for root in roots]
     while pending:
         entry, owner_serial = pending.pop()
-        if 'IOUSBHostDevice' in entry['IOObjectInheritance']:
+        if 'IOUSBHostDevice' in entry.get('IOObjectInheritance', ()):
             owner_serial = entry.get('USB Serial Number')
         if owner_serial == serial and 'IOCalloutDevice' in entry:
             ports.add(entry['IOCalloutDevice'])

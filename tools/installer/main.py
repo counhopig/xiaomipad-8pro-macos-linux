@@ -1001,6 +1001,7 @@ class Installer:
         if has_ext4:
             base_managed.append(('ext4_dxe', 'EFI/UniXNU/Ext4Dxe.efi', None))
         esp_prev_map = {rel: prev_rel for _, rel, prev_rel in base_managed if prev_rel}
+        tracked_prev_files = tuple(dict.fromkeys([prev_bin, BOOT_PREV_ID, *(prev for _, _, prev in base_managed if prev)]))
 
         def read_decision(directory):
             has_txn = esp.exists(UPDATE_TXN)
@@ -1034,7 +1035,13 @@ class Installer:
                         prev_rel = None
                 changed.append((role, rel, prev_rel, live_sha))
 
-            has_prev_id = esp.exists(BOOT_PREV_ID)
+            for prev_rel in tracked_prev_files:
+                live_esp_hashes[prev_rel] = (
+                    self.channel.run(f'sha256sum {shlex.quote(f"/run/esp/{prev_rel}")}').split()[0]
+                    if esp.exists(prev_rel) else None
+                )
+
+            has_prev_id = live_esp_hashes.get(BOOT_PREV_ID) is not None
             remove_prev = decision.drop_prev
             if has_prev_id:
                 prev_id_file = esp.fetch(BOOT_PREV_ID, directory / 'BOOT.PREV.ID')
@@ -1042,7 +1049,7 @@ class Installer:
                 remove_prev = remove_prev or not _prev_id_compatible(prev_id, self.manifest['root_code_sha256'])
             to_remove = []
             if remove_prev and not rotate_prev_id:
-                if esp.exists(prev_bin):
+                if live_esp_hashes.get(prev_bin) is not None:
                     to_remove.append(prev_bin)
                 if has_prev_id:
                     to_remove.append(BOOT_PREV_ID)
@@ -1189,12 +1196,25 @@ class Installer:
             drop_prev = decision.drop_prev
             original_esp = txn.get('original_esp') if decision.is_resuming else live_esp_hashes
             backed_up = []
-            for _, rel, _, live_sha in changed:
-                if live_sha is not None:
-                    dst = backup / PurePosixPath(rel).name
-                    self.channel.download('/run/esp/' + rel, dst)
-                    need(digest(dst) == live_sha, f'{rel} backup transfer mismatch')
-                    backed_up.append((dst, rel))
+            backed_up_rels = set()
+
+            def backup_esp_file(rel, expected_sha):
+                if expected_sha is None or rel in backed_up_rels:
+                    return
+                dst = backup / PurePosixPath(rel).name
+                self.channel.download('/run/esp/' + rel, dst)
+                need(digest(dst) == expected_sha, f'{rel} backup transfer mismatch')
+                backed_up.append((dst, rel))
+                backed_up_rels.add(rel)
+
+            for _, rel, prev_rel, live_sha in changed:
+                backup_esp_file(rel, live_sha)
+                if prev_rel:
+                    backup_esp_file(prev_rel, live_esp_hashes.get(prev_rel))
+            if rotate_prev_id:
+                backup_esp_file(BOOT_PREV_ID, live_esp_hashes.get(BOOT_PREV_ID))
+            for rel in to_remove:
+                backup_esp_file(rel, live_esp_hashes.get(rel))
             if boot_target is not None and has_toml:
                 menu = esp.fetch(MENU, backup / 'unixnu.toml')
                 need(not menu.read_bytes().startswith(b'# piano-update-trial'),
@@ -1445,12 +1465,18 @@ class Installer:
             need(got_commit == [expected_commit],
                  f'The macos partition commit blocks ({len(commit_blocks)} blocks) did not read back what was written; '
                  'the system commit could not be verified. Re-run update.')
-        except (ConnectionError, TimeoutError):
+        except (ConnectionError, TimeoutError, OSError):
             link_lost = True
             raise
         finally:
             if not link_lost:
-                self.channel.run('blockdev --setro ' + CFG['disk'])
+                active_exc = sys.exc_info()[0] is not None
+                try:
+                    self.channel.run('blockdev --setro ' + CFG['disk'])
+                except Exception as exc:
+                    if not active_exc:
+                        raise
+                    print(f'warning: failed to restore read-only mode after error: {exc}', file=sys.stderr)
         shutil.rmtree(target)
 
     def restore_android(self):
