@@ -115,6 +115,8 @@ class Checkpoint:
                 xid, = struct.unpack_from('<Q', data, 16)
                 if latest is None or xid > latest[0]:
                     latest = (xid, desc_base + index, data)
+        if latest is None:
+            raise SystemExit('no valid NXSB checkpoint superblock found')
         self.xid, self.sb_block, self.sb = latest
         desc_index, desc_len = struct.unpack_from('<II', self.sb, 136)
         self.maps = {}

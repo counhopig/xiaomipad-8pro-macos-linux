@@ -94,7 +94,10 @@ def copy_into(source, disk, offset):
         for start, end in data_ranges(src, size):
             done = start
             while done < end:
-                done += os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                copied = os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                if copied == 0:
+                    raise EOFError(f'unexpected short copy from {source} at offset {done}')
+                done += copied
 
 
 def volume_tools(mkapfs=None):

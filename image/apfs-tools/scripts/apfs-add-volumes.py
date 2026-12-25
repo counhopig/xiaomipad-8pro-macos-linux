@@ -367,6 +367,8 @@ class Transaction:
         for number, data in area.items():
             if data[32:36] == b'NXSB' and checksum(data) == data[:8] and (latest is None or u64(data, 16) > u64(latest[1], 16)):
                 latest = (number, data)
+        if latest is None:
+            raise SystemExit('no valid NXSB checkpoint superblock found')
         self.checkpoint_block = latest[0]
         self.sb = bytearray(latest[1])
         self.old_xid = u64(self.sb, 16)

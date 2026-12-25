@@ -204,6 +204,52 @@ class SystemDiskCheckpointTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'matching checkpoint superblock pair'):
                 upd.replace(part_bytes)
 
+    def test_checkpoint_scanners_reject_missing_nxsb(self):
+        import importlib.util
+        tools = system_disk.volume_tools()
+        desc_base, desc_blocks = 1, 2
+        block0 = bytearray(system_disk.PAGE)
+        struct.pack_into('<QQII', block0, 8, 0, 7, 0x80000000 | tools.OBJECT_TYPE_NXSB, 0)
+        block0[32:36] = b'NXSB'
+        struct.pack_into('<II', block0, tools.NX_DESC_BLOCKS, desc_blocks, 2)
+        struct.pack_into('<qq', block0, tools.NX_DESC_BASE, desc_base, 3)
+        tools.seal(block0)
+        blocks = {0: bytes(block0), 1: bytes(system_disk.PAGE), 2: bytes(system_disk.PAGE)}
+
+        class FakeSource:
+            def read(self, numbers):
+                return {n: blocks[n] for n in numbers}
+
+        with self.assertRaisesRegex(SystemExit, 'no valid NXSB'):
+            tools.Transaction(FakeSource())
+
+        grow_path = REPO / 'image/apfs-tools/scripts/grow-data-store.py'
+        spec = importlib.util.spec_from_file_location('grow_data_store', grow_path)
+        grow = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(grow)
+
+        class FakeImage:
+            def __init__(self, buf):
+                self.map = buf
+
+            def block(self, number, kind=None):
+                return bytearray(self.map[number * system_disk.PAGE:(number + 1) * system_disk.PAGE])
+
+        buf = bytearray(4 * system_disk.PAGE)
+        buf[:system_disk.PAGE] = block0
+        with self.assertRaisesRegex(SystemExit, 'no valid NXSB'):
+            grow.Checkpoint(FakeImage(buf))
+
+    def test_copy_into_raises_eof_on_zero_copy_file_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'src.bin'
+            dst = Path(tmp) / 'dst.bin'
+            src.write_bytes(b'x' * 4096)
+            dst.write_bytes(b'\0' * 4096)
+            with patch.object(system_disk.os, 'copy_file_range', return_value=0):
+                with self.assertRaisesRegex(EOFError, 'unexpected short copy'):
+                    system_disk.copy_into(src, dst, 0)
+
 
 if __name__ == '__main__':
     unittest.main()
