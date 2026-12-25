@@ -169,7 +169,7 @@ inline PortStep portStep(PortState &s, const PortEvent &e)
   if (!dpMode && r.before.dp) r.changes |= kChDpExit;
   if (dpMode && r.before.dp && e.pin != r.before.pin) r.changes |= kChPin;
   if (dpMode && !pin.supported) r.changes |= kChUnsupportedPin;
-  if (dpMode && pin.supported && ((pin.lanes == 4) != (e.mux == kMuxDp4))) r.changes |= kChPinMuxMismatch;
+  if (dpMode && pin.supported && e.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) r.changes |= kChPinMuxMismatch;
   // HPD: reported with SVID DP, also in the safe state (SVID DP, no connection: an HPD-low report, Linux's special case).
   const bool hpd = attached && e.dp && e.hpd;
   if (hpd && !r.before.hpd) r.changes |= kChHpdUp;
@@ -203,7 +203,7 @@ inline PlugPlan plugPlan(const PortState &s)
   PlugPlan p;
   if (!s.dp) return p;
   const PinInfo pin = pinInfo(s.pin);
-  if (!pin.supported || s.orientation > 1 || ((pin.lanes == 4) != (s.mux == kMuxDp4))) return p;
+  if (!pin.supported || s.orientation > 1 || s.mux != (pin.usb3 ? kMuxUsb3Dp : kMuxDp4)) return p;
   p.drive = true;
   p.switchEnable = pin.switchEnable;
   p.switchSelect = switchSelect(pin, s.orientation == 1);

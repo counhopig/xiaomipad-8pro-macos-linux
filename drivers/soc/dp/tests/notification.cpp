@@ -31,21 +31,29 @@ int main() {
     assert(sm8750_port_events(&host,&usb)>=0);
     assert(sm8750_port_events(&watcher,&client)>=0);
     assert(!last.event.valid);
-    for (int type : {1,2}) for (unsigned flip=0; flip<=2; ++flip)
+    // Reject non-type-2 PMIC GLINK packets (only type 2 is a notification).
+    for (int type : {0, 1, 3}) {
+        frame[4] = uint8_t(type); frame[13] = 0; frame[14] = 2; frame[20] = 3 | 0x40;
+        assert(!sm8750dp::decodePortEvent(frame, 32).valid);
+        submit(32);
+        assert(!last.event.valid && accepted == 0);
+    }
+    frame[4] = 2;
+    for (unsigned flip=0; flip<=2; ++flip)
         for (unsigned mux=0; mux<=4; ++mux) for (unsigned pin=0; pin<=7; ++pin) {
-            frame[4]=type; frame[13]=flip; frame[14]=mux; frame[20]=pin|0x40;
+            frame[13]=flip; frame[14]=mux; frame[20]=pin|0x40;
             submit(32);
             auto state = last.state();
             bool four = (pin==3 || pin==5) && mux==2;
             bool two = (pin==4 || pin==6) && mux==3;
             unsigned lanes = flip>1 ? 0 : four ? 4 : two ? 2 : 0;
             assert(state.dp==(mux!=0) && state.hpd==state.dp && state.orientation==flip);
-            assert(pianodp::plugPlan(state).lanes==lanes);
+            assert(sm8750dp::plugPlan(state).lanes==lanes);
             assert(last.sequence==sm8750_port_seen());
         }
     frame[13]=1; frame[14]=2; frame[20]=3;
     submit(32);
-    assert(!last.state().hpd && pianodp::plugPlan(last.state()).lanes==4);
+    assert(!last.state().hpd && sm8750dp::plugPlan(last.state()).lanes==4);
     frame[20]|=0x40;
     submit(32);
     assert(last.state().hpd);
@@ -58,10 +66,16 @@ int main() {
     frame[12]=1; submit(32);
     frame[12]=2; submit(32);
     frame[12]=0; frame[8]=0x17; submit(32);
-    assert(usb==accepted+5 && last.sequence==detached && !last.state().attached);
+    // A type-1 response frame with owner 0x800c and opcode 0x16 must not overwrite detach.
+    const unsigned acceptedBeforeBadType = accepted;
+    frame[8]=0x16; frame[4]=1; frame[14]=2; frame[20]=3|0x40;
+    submit(32);
+    assert(accepted==acceptedBeforeBadType && last.sequence==detached && !last.state().attached);
+    frame[4]=2;
+    assert(usb==accepted+7 && last.sequence==detached && !last.state().attached);
     frame[8]=0x16; frame[10]=0;
     submit(32);
     assert(last.state().attached && !last.state().dp && !last.state().hpd);
-    assert(!pianodp::plugPlan(last.state()).lanes);
+    assert(!sm8750dp::plugPlan(last.state()).lanes);
     printf("DP notifications: %u accepted, %u delivered to USB host\n",accepted,usb);
 }

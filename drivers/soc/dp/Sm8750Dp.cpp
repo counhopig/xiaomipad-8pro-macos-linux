@@ -37,7 +37,7 @@ class Sm8750Dp : public IOService {
         auto sample = self->latest;
         IOSimpleLockUnlock(self->lock);
         auto state = sample.state();
-        auto plan = pianodp::plugPlan(state);
+        auto plan = sm8750dp::plugPlan(state);
         OSDictionary *d = OSDictionary::withCapacity(6);
         bool ok = d && d->setObject("Attached", state.attached ? kOSBooleanTrue : kOSBooleanFalse) &&
             d->setObject("HPD", state.hpd ? kOSBooleanTrue : kOSBooleanFalse) &&
