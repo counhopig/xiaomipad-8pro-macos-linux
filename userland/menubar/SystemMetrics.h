@@ -83,9 +83,7 @@ typedef struct {
     uint32_t gpuMaxMhz;
     uint32_t gpuCeilingMhz;
     BOOL gpuIrqActive;
-    BOOL metalV2Valid;
-    BOOL metalV2Enabled;
-    BOOL metalV2BundlePresent;
+    BOOL turnipMetal;
 
     BOOL displayValid;
     uint32_t displayWidthPx;
@@ -159,7 +157,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(nullable const char *)primaryIf;
 - (PianoPowerSample)readPowerFull:(BOOL)full;
 - (BOOL)applyChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass;
-- (BOOL)setMetalV2Enabled:(BOOL)enabled;
 
 @end
 

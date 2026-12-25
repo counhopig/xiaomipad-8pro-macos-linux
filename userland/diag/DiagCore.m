@@ -856,6 +856,14 @@ static AVAudioPCMBuffer *stereoBuffer(AVAudioFrameCount frames) {
         [det appendString:@"  MTLCreateSystemDefaultDevice() 返回 nil\n"];
     }
 
+    io_service_t accelerator = findService("AGXAccelerator");
+    NSDictionary *accel = copyServiceProps(accelerator);
+    if (accelerator != IO_OBJECT_NULL) IOObjectRelease(accelerator);
+    if ([accel[@"MetalPluginName"] isKindOfClass:NSString.class])
+        appendKV(det, @"Metal Plugin", accel[@"MetalPluginName"]);
+    if ([accel[@"MetalPluginClassName"] isKindOfClass:NSString.class])
+        appendKV(det, @"Metal Plugin Class", accel[@"MetalPluginClassName"]);
+
     io_service_t gpu = findService("Sm8750Gpu");
     NSDictionary *gp = copyServiceProps(gpu);
     if (gpu != IO_OBJECT_NULL) IOObjectRelease(gpu);

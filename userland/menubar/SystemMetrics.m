@@ -565,20 +565,12 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         }
     }
 
-    int metalV2 = 0;
-    if (readSysctlInt("machdep.sm8750_gpu_metal_v2", &metalV2)) {
-        out.metalV2Valid = YES;
-        out.metalV2Enabled = (metalV2 != 0);
-        static BOOL checkedBundle = NO;
-        static BOOL bundlePresent = NO;
-        if (!checkedBundle) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            bundlePresent =
-                [fm fileExistsAtPath:@"/System/Library/Extensions/NativeAdrenoMetalV2.bundle"] ||
-                [fm fileExistsAtPath:@"/Library/GPUBundles/NativeAdrenoMetalV2.bundle"];
-            checkedBundle = YES;
-        }
-        out.metalV2BundlePresent = bundlePresent;
+    // Report the plug-in published by the accelerator. A bundle on disk does not imply the service started.
+    if (!_accel) _accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+    if (_accel) {
+        CFTypeRef plugin = IORegistryEntryCreateCFProperty(_accel, CFSTR("MetalPluginName"), kCFAllocatorDefault, 0);
+        out.turnipMetal = plugin && CFEqual(plugin, CFSTR("TurnipMetal"));
+        if (plugin) CFRelease(plugin);
     }
 
     CGDisplayModeRef dmode = CGDisplayCopyDisplayMode(CGMainDisplayID());
@@ -810,18 +802,6 @@ static uint32_t clusterSortKey(const PianoClusterInfo *c) {
         @"piano-charge-bypass": @(bypass ? 1 : 0),
     };
     kern_return_t kr = IORegistryEntrySetCFProperties(_power, (__bridge CFDictionaryRef)props);
-    return kr == KERN_SUCCESS;
-}
-
-- (BOOL)setMetalV2Enabled:(BOOL)enabled {
-    if (!_accel) {
-        _accel = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
-    }
-    if (!_accel) return NO;
-    NSDictionary *props = @{
-        @"piano-metal-v2": @(enabled ? 1 : 0),
-    };
-    kern_return_t kr = IORegistryEntrySetCFProperties(_accel, (__bridge CFDictionaryRef)props);
     return kr == KERN_SUCCESS;
 }
 

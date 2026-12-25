@@ -902,9 +902,6 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSTextField *_hwKvGfxVal;
     NSTextField *_hwKvUfsVal;
     NSTextField *_hwKvSysVal;
-    PianoFlippedView *_metalBackendGroup;
-    NSSegmentedControl *_segMetalBackend;
-    BOOL _showMetalBackend;
 
     // Prominent Expand / Collapse Toggle Button
     PianoPillView *_expandToggleBtn;
@@ -1331,26 +1328,6 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     addKvRow(_hwCard, 54.0, 12.0, 72.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.hw.kv.ufs"), &_hwKvUfsVal);
     addKvRow(_hwCard, 71.0, 12.0, 72.0, kInnerWidth - 24.0, 10.5, LPop(@"panel.hw.kv.sys"), &_hwKvSysVal);
 
-    _metalBackendGroup = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 91.0, kInnerWidth, 48.0)];
-    _metalBackendGroup.hidden = YES;
-    PianoHairlineView *metalSep = [[PianoHairlineView alloc] initWithFrame:NSMakeRect(12.0, 0, kInnerWidth - 24.0, 1.0)];
-    [_metalBackendGroup addSubview:metalSep];
-    _segMetalBackend = [NSSegmentedControl segmentedControlWithLabels:@[
-        LPop(@"panel.hw.metal.v1"),
-        LPop(@"panel.hw.metal.v2"),
-    ] trackingMode:NSSegmentSwitchTrackingSelectOne target:self action:@selector(onMetalBackendChanged:)];
-    _segMetalBackend.controlSize = NSControlSizeSmall;
-    _segMetalBackend.segmentDistribution = NSSegmentDistributionFillEqually;
-    _segMetalBackend.frame = NSMakeRect(12.0, 6.0, kInnerWidth - 24.0, 22.0);
-    _segMetalBackend.selectedSegment = 0;
-    [_metalBackendGroup addSubview:_segMetalBackend];
-    NSTextField *metalHint = makeLabel([NSFont systemFontOfSize:9.5 weight:NSFontWeightRegular],
-                                       [NSColor tertiaryLabelColor], NSTextAlignmentCenter);
-    metalHint.stringValue = LPop(@"panel.hw.metal.hint");
-    metalHint.frame = NSMakeRect(12.0, 31.0, kInnerWidth - 24.0, 13.0);
-    [_metalBackendGroup addSubview:metalHint];
-    [_hwCard addSubview:_metalBackendGroup];
-
     // Prominent Expand / Collapse Toggle Button
     _expandToggleBtn = [[PianoPillView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 28.0)];
     _expandToggleBtn.font = [NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium];
@@ -1630,11 +1607,6 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     [self.delegate popoverRequestSetChargeLimit:limit manualBypass:bypass];
 }
 
-- (void)onMetalBackendChanged:(id)sender {
-    (void)sender;
-    [self.delegate popoverRequestSetMetalV2:(_segMetalBackend.selectedSegment == 1)];
-}
-
 - (void)onCustomizeControlChanged:(id)sender {
     (void)sender;
     _prefs.showCpu = (_chkBarCpu.state == NSControlStateValueOn);
@@ -1749,8 +1721,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         _hwCard.hidden = !_expandAllDetails;
         if (_expandAllDetails) {
             if (visibleSections++) y += 8.0;
-            CGFloat hwH = _showMetalBackend ? 140.0 : 94.0;
-            _metalBackendGroup.hidden = !_showMetalBackend;
+            const CGFloat hwH = 94.0;
             _hwCard.frame = NSMakeRect(0, y, kInnerWidth, hwH);
             y += hwH;
         }
@@ -2057,26 +2028,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
         if (details.gpuIrqActive) {
             gpuStr = [gpuStr stringByAppendingString:@" · IRQ"];
         }
-        if (details.metalV2Valid) {
-            gpuStr = [gpuStr stringByAppendingString:(details.metalV2Enabled ? @" · V2" : @" · V1")];
-        }
-        _hwKvGfxVal.stringValue = gpuStr;
+        _hwKvGfxVal.stringValue = details.turnipMetal ? [gpuStr stringByAppendingString:@" · TurnipMetal"] : gpuStr;
     } else {
-        _hwKvGfxVal.stringValue = details.metalV2Valid
-            ? (details.metalV2Enabled ? @"Adreno 830 · V2" : @"Adreno 830 · V1")
-            : @"Adreno 830";
-    }
-
-    BOOL showMetal = details.metalV2Valid && details.metalV2BundlePresent;
-    if (_segMetalBackend) {
-        NSInteger targetSeg = details.metalV2Enabled ? 1 : 0;
-        if (_segMetalBackend.selectedSegment != targetSeg) {
-            _segMetalBackend.selectedSegment = targetSeg;
-        }
-    }
-    if (showMetal != _showMetalBackend) {
-        _showMetalBackend = showMetal;
-        [self relayoutPopover];
+        _hwKvGfxVal.stringValue = details.turnipMetal ? @"Adreno 830 · TurnipMetal" : @"Adreno 830";
     }
 
     NSMutableArray<NSString *> *ufsParts = [NSMutableArray arrayWithCapacity:3];
