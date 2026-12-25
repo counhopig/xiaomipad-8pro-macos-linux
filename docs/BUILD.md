@@ -5,7 +5,7 @@
 
 安装、升级和恢复见[安装说明](INSTALL.md)。SDK 的 `settings_sha256` 仅校验 `SDKSettings.json`，不校验整个 SDK；获取来源为锁文件所列 Apple Developer Downloads。
 
-在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程（单一无特权原生 `ld64-957.1` 容器，不再需要 Darling、SYS_ADMIN/SYS_PTRACE 或 Apple CLTools）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。`tools/pr-check` 运行的主机测试另需 `rustc`（`sudo apt install rustc`）。输入和输出目录均放在仓外。内核、驱动、图形库、用户态与板级固件全部在固定 Ubuntu 快照的本地 x86_64 容器里编译（若锁文件配置了 `registry`，设置 `PIANO_PULL_IMAGE=1` 可拉取预构建镜像；当前锁文件未配置 `registry`，默认本地构建）。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统盘另外需要 Apple 输入和系统盘映像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统盘、空种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
+在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程（单一无特权原生 `ld64-957.1` 容器，不再需要 Darling、SYS_ADMIN/SYS_PTRACE 或 Apple CLTools）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。图形主机测试另需的依赖见 [Metal 主机检查](METAL.md#主机检查)。输入和输出目录均放在仓外。内核、驱动、图形库、用户态与板级固件全部在固定 Ubuntu 快照的本地 x86_64 容器里编译（若锁文件配置了 `registry`，设置 `PIANO_PULL_IMAGE=1` 可拉取预构建镜像；当前锁文件未配置 `registry`，默认本地构建）。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统盘另外需要 Apple 输入和系统盘映像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统盘、空种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
 
 使用只读输入集时，设置 `PIANO_BUILD_CACHE` 指向单独的可写目录。构建会把 `products/` 和 `compile-cache/` 放在那里，下载的归档只留在输出目录。默认仍在输入目录中缓存。
 
@@ -119,32 +119,9 @@ tools/build volumes --inputs /path/to/inputs --output /path/to/build
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal-v2`（`main` 默认启用的原生零转译后端）编译仓内的 `userland/metal-v2/`（`AIR -> NIR -> IR3 -> PM4`，锁定 Mesa `85fda3b` 与 Rust nightly 于 `pins/metal-v2.lock.toml`），在单一无特权构建容器内经原生 `ld64-957.1` 链接、PAC 跳板重写并签名生成 `NativeAdrenoMetalV2.bundle`，随桌面阶段打入只读项目映像与 `graphics.trustcache`。离线可提供 `git/mesa-v2` 与共享的 `rustup/`、`cargo/` 缓存。
+`graphics` 构建 [TurnipMetal](METAL.md)、进程外 `MTLCompiler` 插件、诊断探针和固件加载器。已签名的驱动包放在 `graphics/TurnipMetal.bundle`。完整 `desktop` 构建会把它安装到 `/System/Library/Extensions`，并将可执行文件和插件纳入信任清单。
 
-`metal`（V1 Turnip 回退路径）编译仓内的 Metal 前端与桥接源码（`userland/metal/NativeMetal`）和插件入口（`userland/metal/macOS-DroidVM`），按 `userland/metal/patches/series` 给固定的 metal2vulkan 打补丁，生成支持单平面 IOSurface 的前端、插件入口、错误报告模块和 arm64e Rust 静态桥接库。前三个对象位于 `metal/`，桥接库位于 `metal/bridge/target/arm64e-apple-darwin/release/`（并复制到 `metal/bridge/libnative_metal_bridge.a`）。在线构建从 Rust 官方源取得固定日期的 nightly，通过 Cargo.lock 获取 crates。离线可提供 `git/metal2vulkan`、标准 `rustup/` 和 `cargo/` 缓存（含 rust-src 和 crates 注册表）。
-
-`turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 在单一无特权构建容器内使用原生 `ld64-957.1` 编译链接 arm64e 动态库，并由 `macho-weak-self-binds.py` 修复弱自绑定。`graphics` 另外链接原生 Metal bundle，并用内置的固定版本 `rcodesign` 为 Metal bundle、`adreno-firmware` 和 `piano-metal-probe` 完成签名，输出位于 `graphics/`。
-
-### 导出 A830 内置着色器包
-
-在构建主机运行以下命令。平板需运行 macOS，并有可加载 arm64e 驱动的 Python 3。先构建 `turnip` 取得源标识，再从 `graphics` 取已签名的动态库。这两步和最后的重建使用同一份源码、输入和构建镜像。
-
-```sh
-unset TU_BUILTIN_PACK
-out=/path/to/build
-inputs=/path/to/inputs
-tools/build turnip --inputs "$inputs" --output "$out"
-tools/build graphics --inputs "$inputs" --output "$out"
-ssh user@tablet 'mkdir -p turnip-export'
-scp tools/piano-turnip-export "$out/turnip/tu-builtin-source-id" \
-    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
-    user@tablet:turnip-export/
-ssh user@tablet 'cd turnip-export && python3 piano-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
-scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
-TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
-```
-
-导出工具用指定的驱动创建 Vulkan 设备，调用驱动导出并校验着色器包，再把包内源标识与动态库旁的 `tu-builtin-source-id` 对照。匹配后才写入目标文件。成功退出码为 0，参数错误为 2，其余失败为 1。
+首次构建会获取 [mesa.lock.toml](../pins/mesa.lock.toml) 固定的 Git 对象和 [metal-compiler.lock.toml](../pins/metal-compiler.lock.toml) 固定的三个 LLVM 21.1.8 源码包，在工作副本上依次应用 [Mesa 补丁](../userland/metal/mesa/series)。保留 `metal-backend/store` 供主机测试使用，将 `PIANO_BUILD_CACHE` 指向共享输入目录之外的可写路径。编译器与驱动共用同一个 Mesa 版本和着色器 ABI。仅有旧版 Mesa 检出目录时仍需获取新提交。
 
 ## 内核源码
 

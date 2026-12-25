@@ -19,7 +19,7 @@ Default desktop builds ship with:
 | Default password | **`admin`** | Change immediately in System Settings → Users & Groups |
 | Default hostname | `Xiaomi Pad 8 Pro (XXXX)` | Auto-generated from the last 4 hex digits of Wi-Fi MAC on first boot |
 | Touch orientation | `piano-touch-flip=2` | Built into `piano` `BOOT.BIN` for BOE panels (`gpio100=1`) |
-| Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/fast-charge/dual-battery/thermal HUD, charge-limit & bypass controls, one-click Metal V1/V2 toggle, rotation lock, and restart to Android/Fastboot |
+| Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/fast-charge/dual-battery/thermal HUD, charge-limit & bypass controls, read-only [TurnipMetal status](METAL.en.md), rotation lock, and restart to Android/Fastboot |
 | Hardware diagnostics | **`HardwareDiag.app`** / `hardware-diag` | The app shows light, accelerometer orientation and Hall readings, with interactive touch, keys, display, audio, Wi-Fi and BLE tests. The CLI provides snapshots, a Metal test and a storage benchmark. |
 
 > To customize the account name, password, or overlay files at build time, pass `--recipe /path/to/recipe.toml`.

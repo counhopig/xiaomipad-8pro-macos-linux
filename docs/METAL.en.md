@@ -1,0 +1,94 @@
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+# TurnipMetal on Xiaomi Pad 8 Pro
+
+[中文](METAL.md) · [Build guide](BUILD.en.md) · [Architecture](ARCHITECTURE.en.md)
+
+This branch builds one driver for Adreno 830. The Linux host tests and the cross-build exercise the interfaces below. WindowServer, GPU power transitions and sustained display operation still need verification on a piano tablet.
+
+## How a frame reaches the panel
+
+1. The [accelerator descriptor](../drivers/soc/gpu/Sm8750Gpu.json) names `TurnipMetal` and `TurnipMetalDevice`. Metal loads `/System/Library/Extensions/TurnipMetal.bundle`. PianoStatus shows the detected plug-in. HardwareDiag also shows the class.
+2. On a shader cache miss, the [driver](../userland/metal/driver/Compiler.mm) passes the target, plug-in path and cache identity to `MTLCompiler`. A separate process runs `Contents/Resources/libAdrenoCompiler.dylib`. The compiler reads AIR bitcode, lowers it to NIR and uses ir3 to produce Adreno code. The driver and compiler exchange the format in [shader_abi.h](../userland/metal/shader_abi.h).
+3. The [backend](../userland/metal/backend/) uses Mesa Turnip and submits through [gpu_abi.h](../drivers/soc/gpu/Sm8750Gpu/gpu_abi.h). The [kernel core](../drivers/soc/gpu/Sm8750Gpu/core/) owns mappings, residency, scheduling and completion. The GPU uses a 39-bit virtual address space. Each connection has handles for buffer objects, queues and timeline events.
+4. The compositor waits on the producers of its base and overlay through [GpuFrame.h](../drivers/soc/gpu/GpuFrame.h). A refresh polls for completion and can leave the last frame displayed. The video encoder waits on its input surface. A screenshot holds swap completion while reading so WindowServer cannot reuse the frame early.
+
+## Build a matched set
+
+Use the SDKs, firmware and container from the [build guide](BUILD.en.md). Set `inputs` to the input directory and `out` to a writable directory outside the repository with room for the full desktop. The commands below keep writable caches under `out` so the input tree can remain read-only.
+
+```sh
+export PIANO_BUILD_CACHE="$out/private"
+tools/build graphics --inputs "$inputs" --output "$out"
+tools/build collection --persistent-data --inputs "$inputs" --output "$out"
+tools/build desktop --layout android-macos --disk-gib 512 --persistent-data --esp \
+    --inputs "$inputs" --output "$out"
+```
+
+The example uses the 512 GiB persistent layout. Select the layout and capacity for the target device. `desktop --esp` packages the kernel collection, project image and trust cache in `BOOT.BIN` and produces the matching `boot-esp-persistent.img` on the host. It does not install them.
+
+| Build input | What must agree |
+| --- | --- |
+| [Mesa](../pins/mesa.lock.toml) and [series](../userland/metal/mesa/series) | Backend and compiler use commit `410402205e4a54f6b596f30afbfa48903b2a574b` and the same ordered patches. The Git object store is `$out/metal-backend/store`. |
+| [LLVM](../pins/metal-compiler.lock.toml) | Three LLVM 21.1.8 source archives supply the bitcode reader and build files. The build verifies their hashes. |
+| [Bundle assembly](../tools/build-support/metal_driver.py) | Hash the unsigned plug-in and then the shader ABI header in one SHA-256 operation. Store the 32-byte digest in `compiler.identity`. Sign the nested plug-in before the containing bundle. |
+| Kernel and system volume | Rebuild both when the GPU ABI changes. Keep the boot products, trust cache, system volume and matching Data seed together. |
+
+The graphics build fetches missing source objects and archives. There is no need to export shaders from a running tablet. To compare upstream, use `tools/upstream-diff` with `drivers/soc/gpu`, `userland/metal` or `tests/metal` as the module. The GPU origin excludes piano's firmware, board inputs and local bandwidth policy.
+
+## Power and scanout
+
+`PianoTouch` requests pre-wake before delivering a native touchscreen HID report. With the default `sm8750-gpu-boost=1`, the DCVS service wakes a sleeping GPU on input and requests a 734 MHz floor for 300 ms after the latest event. The thermal and launch caps apply to the initial wake vote. With screen slumber active, touches on a dark panel do not wake the GPU. Check the run-time switch with `sysctl machdep.sm8750_gpu_boost`.
+
+[Display bandwidth](../drivers/soc/display/Sm8750Dpu/DpuHw.h) for the 3200×2136 panel is independent of CPU requests. The 60 Hz timing has a longer vertical total and uses the same average vote as 120 Hz.
+
+| Refresh | Average kB/s | Peak kB/s per channel |
+| --- | ---: | ---: |
+| 144 Hz | 5,109,350 | 800,000 |
+| 120 Hz | 4,257,792 | 800,000 |
+| 90 Hz | 3,193,344 | 800,000 |
+| 60 Hz | 4,257,792 | 800,000 |
+
+Cluster votes use an 8 ms rise debounce and a 64 ms downvote hold. Wake-unsafe and quantum-expiry callbacks record demand without waking a thread or taking the bandwidth lock. A safe callback flushes that demand. MX stays at NOM_L1 during idle. Consecutive display underruns can raise the GPU bus vote, with a ten-second quiet interval before the extra demand drops.
+
+## Host checks
+
+Use a host with the Mesa development dependencies, LLVM 21 headers and static libraries, `llvm-as`, `libdrm-dev`, Meson and Ninja. The shader tests generate Adreno code and execute the NIR intermediate representation with Mesa’s software Vulkan driver Lavapipe. The Adreno instructions must be tested on hardware. The protocol check requires an extracted arm64e dyld shared cache for the target macOS version.
+
+```sh
+export PYTHONDONTWRITEBYTECODE=1
+export LLVM_AS="${LLVM_AS:-$llvm21/bin/llvm-as}"
+export METAL_MESA_SOURCE="$out/metal-backend/store"
+export METAL_DRIVER="$out/graphics/TurnipMetal.bundle/Contents/MacOS/TurnipMetal"
+export METAL_COMPILER_LAB="$out/metal-lab"
+export PIANO_GPU_FW_DIR="$inputs/piano-firmware/Adreno830"
+python3 tests/metal/compiler/build.py "$METAL_MESA_SOURCE" "$llvm21" "$METAL_COMPILER_LAB"
+python3 -m unittest discover -s tests/metal/compiler
+mkdir -p "$out/backend-host"
+OUT="$out/backend-host" python3 tests/metal/backend/run.py
+python3 tests/metal/driver_contract.py "$MACOS_SHARED_CACHE" "$METAL_DRIVER"
+python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --out "$out/a830-host"
+```
+
+Set `llvm21` to the LLVM prefix and `MACOS_SHARED_CACHE` to the cache directory. If a shared cache restored the entire bundle, point `METAL_MESA_SOURCE` at a Git repository containing the pinned Mesa commit. The [host test table](../tests/host-tests.toml) also covers input, frame waits, UBWC, display bandwidth, thermal scheduling, recovery, application discovery and build-cache invalidation.
+
+## Tablet acceptance and rollback
+
+Keep a known-working boot and desktop set available before installing a test build. After boot, inspect the registry and run the ordinary probes on the tablet.
+
+```sh
+ioreg -r -c AGXAccelerator -l | grep MetalPlugin
+/usr/local/bin/hardware-diag --bench
+probe=/Library/PrivilegedHelperTools/piano-metal-probe
+"$probe" system
+"$probe" surface-sync
+"$probe" tg-barrier
+"$probe" pass-hazard
+"$probe" fp32
+```
+
+- Verify the plug-in and class above, WindowServer login, the first shader compile and repeat launch. Confirm the compiler service can load its signed plug-in and subsequent runs reuse valid shader cache entries.
+- Test scrolling, rotation, scaling, animations and repeated screenshots at every available panel mode. As root, capture a frame with `/usr/local/bin/gop-shot /tmp/frame.png`. Check colors, cursor position, split-pipe seams, underrun counters and SMMU faults under simultaneous GPU and video activity.
+- Exercise idle, first touch, screen blanking, suspend and resume. Check the first rendered frame, cap enforcement, panel power and battery temperature under sustained load. Compare the same workload and display settings with the previous build.
+- Test Core Image, IOSurface sharing and hardware encode/decode. Run the [device conformance cases](../tests/metal/conformance/) on a development device. The intentional fault group requires a separate recovery test window.
+
+For rollback, follow the [recovery guide](INSTALL.en.md#recovery). Keep the boot products, kernel collection, trust cache and desktop from the same known-good build. A plug-in switch cannot change the kernel ABI. Preserve user data and customized startup files. Avoid downgrading macOS on a Data volume already used by a newer release.

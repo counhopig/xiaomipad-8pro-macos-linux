@@ -5,7 +5,7 @@
 
 Installation, upgrades and recovery are in [installation](INSTALL.en.md). SDK `settings_sha256` checks only `SDKSettings.json`, not the entire SDK; acquisition sources are the Apple Developer Downloads pages in the lockfile.
 
-Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach (a single unprivileged native `ld64-957.1` container; Darling, SYS_ADMIN/SYS_PTRACE, and Apple CLTools are no longer needed). Docker refuses more CPUs than the host has, and several build containers request 8, so the host needs at least 8 CPUs. On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks all of this, the disk space and the Apple inputs before its first step and lists every problem at once. The host tests `tools/pr-check` runs also need `rustc` (`sudo apt install rustc`). Keep the input and output directories outside the repository. The kernel, drivers, graphics libraries, userland and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot (if the lockfile configures a `registry`, set `PIANO_PULL_IMAGE=1` to pull the prebuilt image; the current lockfile has no `registry`, so it builds locally). Allow about 8 GiB of working space for a boot image with cached sources. The system disk requires additional space for the Apple inputs and its image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system disk, empty seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
+Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach (a single unprivileged native `ld64-957.1` container; Darling, SYS_ADMIN/SYS_PTRACE, and Apple CLTools are no longer needed). Docker refuses more CPUs than the host has, and several build containers request 8, so the host needs at least 8 CPUs. On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks all of this, the disk space and the Apple inputs before its first step and lists every problem at once. See the [Metal host checks](METAL.en.md#host-checks) for extra graphics test dependencies. Keep the input and output directories outside the repository. The kernel, drivers, graphics libraries, userland and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot (if the lockfile configures a `registry`, set `PIANO_PULL_IMAGE=1` to pull the prebuilt image; the current lockfile has no `registry`, so it builds locally). Allow about 8 GiB of working space for a boot image with cached sources. The system disk requires additional space for the Apple inputs and its image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system disk, empty seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
 
 For a read-only input set, point `PIANO_BUILD_CACHE` at a separate writable directory. The build stores `products/` and `compile-cache/` there and keeps downloaded archives in the output directory. The default remains to cache under the input directory.
 
@@ -119,32 +119,9 @@ This writes `volumes/disk.img` (the system disk: an ISC container holding xART a
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal-v2` (the default zero-translation backend on `main`) builds the in-tree `userland/metal-v2/` stack (`AIR -> NIR -> IR3 -> PM4`, pinning Mesa `85fda3b` and Rust nightly in `pins/metal-v2.lock.toml`), links it with native `ld64-957.1` inside the single unprivileged build container, applies PAC trampoline rewriting, and signs `NativeAdrenoMetalV2.bundle` for staging into the read-only Project image and `graphics.trustcache`. Offline builds can supply `git/mesa-v2` alongside the shared `rustup/` and `cargo/` caches.
+`graphics` builds [TurnipMetal](METAL.en.md), its out-of-process `MTLCompiler` plug-in, the probe and the firmware loader. The signed bundle is written to `graphics/TurnipMetal.bundle`. A full `desktop` build installs it under `/System/Library/Extensions` and includes the executable and plug-in in the trust inventory.
 
-`metal` (the Turnip V1 fallback path) compiles the in-tree Metal frontend and bridge sources (`userland/metal/NativeMetal`) and plugin entry point (`userland/metal/macOS-DroidVM`), and patches the pinned metal2vulkan with the series in `userland/metal/patches/series`. It produces the single-plane IOSurface frontend, plugin entry point, error reporter and arm64e Rust bridge archive. The three objects are under `metal/`, and the archive is under `metal/bridge/target/arm64e-apple-darwin/release/` (copied to `metal/bridge/libnative_metal_bridge.a`). Online builds use the dated official Rust nightly and Cargo.lock. Offline inputs can include `git/metal2vulkan` and the standard `rustup/` and `cargo/` caches, including rust-src and the crate registry.
-
-`turnip-source` takes the pinned upstream Mesa, applies the series in `userland/turnip/patches` in order (each file names its origin) and prepares the native driver ABI headers under `turnip/mesa` and `turnip/abi`. Supply an optional mirror as `git/mesa`. The `turnip` target links the arm64e dylib with native `ld64-957.1` inside the single unprivileged build container and fixes weak self-binds via `macho-weak-self-binds.py`. `graphics` also links the native Metal bundle and signs the bundle, `adreno-firmware`, and `piano-metal-probe` with the container's pinned `rcodesign`, writing outputs under `graphics/`.
-
-### Export an A830 builtin shader pack
-
-Run these commands on the build host. The tablet must be running macOS with a Python 3 interpreter that can load the arm64e driver. Build `turnip` first to obtain its source ID, then take the signed dylib from `graphics`. Use the same checkout, inputs and build image for both stages and the final rebuild.
-
-```sh
-unset TU_BUILTIN_PACK
-out=/path/to/build
-inputs=/path/to/inputs
-tools/build turnip --inputs "$inputs" --output "$out"
-tools/build graphics --inputs "$inputs" --output "$out"
-ssh user@tablet 'mkdir -p turnip-export'
-scp tools/piano-turnip-export "$out/turnip/tu-builtin-source-id" \
-    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
-    user@tablet:turnip-export/
-ssh user@tablet 'cd turnip-export && python3 piano-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
-scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
-TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
-```
-
-The exporter opens the specified driver, creates a Vulkan device and asks the driver to export and validate the pack. It compares the exported source ID with the adjacent `tu-builtin-source-id` before publishing the file. Exit status is 0 on success, 2 for incorrect arguments and 1 on failure.
+The first build fetches the Git object in [mesa.lock.toml](../pins/mesa.lock.toml) and the three LLVM 21.1.8 source archives in [metal-compiler.lock.toml](../pins/metal-compiler.lock.toml). It applies [the Mesa series](../userland/metal/mesa/series) to a work copy. Keep `metal-backend/store` for the host tests and set `PIANO_BUILD_CACHE` to a writable directory outside shared inputs. The compiler and driver share the same Mesa pin and shader ABI. An earlier Mesa checkout alone cannot supply the new revision.
 
 ## Kernel source
 
