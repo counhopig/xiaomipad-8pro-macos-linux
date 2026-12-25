@@ -23,7 +23,7 @@ STAGE0_TOML_STANZA = """
 mailbox_base = 0x9cb00000
 sdam_ppid = 0x071
 sdam_offset = 0x50
-sdam_stage_offset = 0x70
+sdam_stage_offset = 0x4b
 sdam_of_suffix = "pmic@0/nvram@7100"
 sdam_header_offset = 0x44
 sdam_header_value = 0x04
@@ -227,7 +227,9 @@ class Stage0AndBootHookTests(unittest.TestCase):
         uefi2_path = self.work / 'uefi2.img'
         uefi2_path.write_bytes(HOOK['write_v2_boot'](shim2, b'', make_fdt(), b'', 0x1E0001A7, (0x8000, 0x1000000, 0x100, 0x1F00000)))
         self.board_path.write_text(
-            self.board_path.read_text(encoding='utf-8').replace('sdam_offset = 0x50', 'sdam_offset = 0x68'),
+            self.board_path.read_text(encoding='utf-8')
+            .replace('sdam_offset = 0x50', 'sdam_offset = 0x68')
+            .replace('sdam_poll_offset = 0x68', 'sdam_poll_offset = 0x50'),
             encoding='utf-8',
         )
         fresh_v2 = self.work / 'fresh_v2.img'
@@ -438,11 +440,12 @@ class Stage0AndBootHookTests(unittest.TestCase):
             (0x56, 'overlaps boot mailbox'),
             (0x57, 'reserved SDAM'),
             (0x68, 'overlaps sleep forensics'),
-            (0x6F, 'overlaps sleep forensics'),
+            (0x6E, 'overlaps sleep forensics'),
+            (0x70, 'reserved SDAM'),
         ):
             stage_bad = self.work / f'stage-{bad_stage:02x}.toml'
             stage_bad.write_text(
-                self.board_path.read_text(encoding='utf-8').replace('sdam_stage_offset = 0x70', f'sdam_stage_offset = {bad_stage:#x}'),
+                self.board_path.read_text(encoding='utf-8').replace('sdam_stage_offset = 0x4b', f'sdam_stage_offset = {bad_stage:#x}'),
                 encoding='utf-8',
             )
             res = subprocess.run(

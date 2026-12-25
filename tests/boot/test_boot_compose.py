@@ -202,8 +202,12 @@ class Compose(unittest.TestCase):
         self.assertIn('board parameters', reason)
 
         sdam_board = self.root / 'sdam-board.toml'
-        sdam_board.write_text(self.board.read_text(encoding='utf-8').replace('sdam_offset = 0x50', 'sdam_offset = 0x68'),
-                              encoding='utf-8')
+        sdam_board.write_text(
+            self.board.read_text(encoding='utf-8')
+            .replace('sdam_offset = 0x50', 'sdam_offset = 0x68')
+            .replace('sdam_poll_offset = 0x68', 'sdam_poll_offset = 0x50'),
+            encoding='utf-8',
+        )
         ok, reason = H['matches_stage0_and_uefi'](
             hooked_android.read_bytes(), stage0_path=self.stage0, uefi_path=uefi_path,
             board_path=sdam_board, gop_path=self.gop,

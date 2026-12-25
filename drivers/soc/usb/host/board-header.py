@@ -4,7 +4,11 @@
 import argparse
 import json
 from pathlib import Path
+import runpy
 import tomllib
+
+REPO = Path(__file__).resolve().parents[4]
+_SDAM = runpy.run_path(str(REPO / "tools/build-support/sdam.py"))
 
 
 def main():
@@ -20,20 +24,10 @@ def main():
         raise SystemExit(f"otg_boost_ma {otg_boost_ma!r}: expected integer mA in 0..65535")
     stage0 = board["boot"]["stage0"]
     trace = mux["trace_sdam_offset"]
-    taken = {
-        "boot mailbox": (stage0["sdam_offset"], 8),
-        "boot stage": (stage0["sdam_stage_offset"], 2),
-        "sleep forensics": (board["sleep"]["sdam_poll_offset"], 8),   # the reset cause shares its byte +6
-        "RTC offset": (board["rtc"]["sdam_offset"], 4),
-        "restart reason": (board["boot"]["menu"]["reboot_reason_offset"], 1),
-    }
-    if "sdam_trial_offset" in stage0:
-        taken["trial ack"] = (stage0["sdam_trial_offset"], 2)
-    if not 0x45 <= trace <= 0x7f - 3:
-        raise SystemExit(f"trace_sdam_offset {trace:#x}: 4 bytes inside SDAM2 0x45..0x7f")
-    for name, (first, count) in taken.items():
-        if first < trace + 4 and trace < first + count:
-            raise SystemExit(f"trace_sdam_offset {trace:#x}..{trace + 3:#x} overlaps the {name} at {first:#x}")
+    try:
+        _SDAM["validate_sdam_allocations"](board, source=str(args.board))
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from None
     orientation_gpio = mux.get("orientation_gpio")
     if orientation_gpio is None and mux["sbu_mux"] == "dioo,dio4485":
         orientation_gpio = 61

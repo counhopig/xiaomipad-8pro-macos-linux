@@ -3288,3 +3288,13 @@ run = 'c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 name = "metal-v2-compiler-shim"
 paths = ["userland/metal-v2/unixnu-nativemetal/schema/include/", "userland/metal-v2/unixnu-nativemetal/cpp/compiler-shim/"]
 run = 'c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/metal-v2/unixnu-nativemetal/schema/include -Iuserland/metal-v2/unixnu-nativemetal/cpp/compiler-shim/include userland/metal-v2/unixnu-nativemetal/cpp/compiler-shim/tests/compiler_shim_test.cpp userland/metal-v2/unixnu-nativemetal/cpp/compiler-shim/src/*.cpp -o "$OUT/t" && "$OUT/t"'
+
+[[test]]
+name = "hw-contracts"
+paths = ["tools/build-support/sdam.py", "tools/boot-hook.py", "drivers/soc/usb/host/board-header.py", "tools/build-support/kernel.py", "boards/piano/board.toml", "boards/piano/piano.dts", "pins/firmware.lock.toml", "tests/tools/test_hw_contracts.py"]
+run = "python3 -m unittest tests/tools/test_hw_contracts.py"
+
+[[test]]
+name = "check-docs"
+paths = ["tools/check-docs.py", "tests/tools/test_check_docs.py"]
+run = "python3 -m unittest tests/tools/test_check_docs.py"

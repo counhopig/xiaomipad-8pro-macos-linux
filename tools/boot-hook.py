@@ -22,6 +22,7 @@ import hashlib
 import hmac
 import os
 from pathlib import Path
+import runpy
 import stat
 import struct
 import subprocess
@@ -46,8 +47,11 @@ STAGE0_STACK_BYTES = 8192
 RAM_IMAGE_BYTES = 240 << 20  # above it the image overwrites the DTB ABL keeps at the end of its 0xA8000000 window
 BUNDLE_HEADER = 16 + 1024  # struct boot_bundle: four sizes and the command line (boot/darwin/Handoff.h)
 EMBEDDED_MANAGER_MAGIC = 0x4d42554e58696e55  # "UniXNUBM"
-SDAM_STOCK_DT_CELLS = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2}
-SDAM_RESERVED = SDAM_STOCK_DT_CELLS | {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
+_SDAM = runpy.run_path(str(REPO / 'tools/build-support/sdam.py'))
+SDAM_STOCK_DT_CELLS = _SDAM['SDAM_STOCK_DT_CELLS']
+SDAM_RESERVED = _SDAM['SDAM_RESERVED']
+validate_sdam_allocations = _SDAM['validate_sdam_allocations']
+validate_cvp_layout = _SDAM['validate_cvp_layout']
 
 # struct stage0_meta after the 16-byte magic (256 bytes total -> 272 with magic):
 #   Q   stage0_offset
@@ -156,51 +160,20 @@ def load_board_config(board_path, gop_path=None):
     need(isinstance(sdam_ppid, int) and not isinstance(sdam_ppid, bool) and 0 < sdam_ppid <= 0xFFF,
          f'{board_path}: sdam_ppid must be in 0x1..0xfff')
     sdam_offset = pick('sdam_offset')
-    need(isinstance(sdam_offset, int) and not isinstance(sdam_offset, bool) and 0x45 <= sdam_offset <= 0x78,
-         f'{board_path}: sdam_offset {sdam_offset!r} must place 8 bytes inside 0x45..0x7f')
-    need(not any(b in SDAM_RESERVED for b in range(sdam_offset, sdam_offset + 8)),
-         f'{board_path}: sdam_offset {sdam_offset:#x}..{sdam_offset + 7:#x} overlaps reserved SDAM bytes')
     sdam_stage_offset = pick('sdam_stage_offset')
-    need(isinstance(sdam_stage_offset, int) and not isinstance(sdam_stage_offset, bool) and 0x45 <= sdam_stage_offset <= 0x7E,
-         f'{board_path}: sdam_stage_offset {sdam_stage_offset!r} must lie inside 0x45..0x7e for 2 bytes')
-    stage_end = sdam_stage_offset + 1
-    need(not any(b in SDAM_RESERVED for b in range(sdam_stage_offset, sdam_stage_offset + 2)),
-         f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reserved SDAM bytes')
-    need(not (sdam_stage_offset < sdam_offset + 8 and sdam_offset < sdam_stage_offset + 2),
-         f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps boot mailbox {sdam_offset:#x}..{sdam_offset + 7:#x}')
-    poll_off = raw.get('sleep', {}).get('sdam_poll_offset')
-    if poll_off is not None:
-        need(not (sdam_stage_offset < poll_off + 8 and poll_off < sdam_stage_offset + 2),
-             f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps sleep forensics {poll_off:#x}..{poll_off + 7:#x}')
-    rtc_off = raw.get('rtc', {}).get('sdam_offset')
-    if rtc_off is not None:
-        need(not (sdam_stage_offset < rtc_off + 4 and rtc_off < sdam_stage_offset + 2),
-             f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps RTC offset {rtc_off:#x}..{rtc_off + 3:#x}')
-    reboot_off = boot.get('menu', {}).get('reboot_reason_offset')
-    if reboot_off is not None:
-        need(not (sdam_stage_offset <= reboot_off < sdam_stage_offset + 2),
-             f'{board_path}: sdam_stage_offset {sdam_stage_offset:#x}..{stage_end:#x} overlaps reboot_reason {reboot_off:#x}')
     sdam_trial_offset = stage0.get('sdam_trial_offset')
-    if sdam_trial_offset is not None:
-        need(isinstance(sdam_trial_offset, int) and not isinstance(sdam_trial_offset, bool)
-             and 0x45 <= sdam_trial_offset <= 0x7E,
-             f'{board_path}: sdam_trial_offset {sdam_trial_offset!r} must lie inside 0x45..0x7e for 2 bytes')
-        trial_end = sdam_trial_offset + 1
-        need(not any(b in SDAM_RESERVED for b in range(sdam_trial_offset, sdam_trial_offset + 2)),
-             f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps reserved SDAM bytes')
-        need(not (sdam_trial_offset < sdam_offset + 8 and sdam_offset < sdam_trial_offset + 2),
-             f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps boot mailbox {sdam_offset:#x}..{sdam_offset + 7:#x}')
-        need(not (sdam_trial_offset < sdam_stage_offset + 2 and sdam_stage_offset < sdam_trial_offset + 2),
-             f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps boot stage {sdam_stage_offset:#x}..{stage_end:#x}')
-        if poll_off is not None:
-            need(not (sdam_trial_offset < poll_off + 8 and poll_off < sdam_trial_offset + 2),
-                 f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps sleep forensics {poll_off:#x}..{poll_off + 7:#x}')
-        if rtc_off is not None:
-            need(not (sdam_trial_offset < rtc_off + 4 and rtc_off < sdam_trial_offset + 2),
-                 f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps RTC offset {rtc_off:#x}..{rtc_off + 3:#x}')
-        if reboot_off is not None:
-            need(not (sdam_trial_offset <= reboot_off < sdam_trial_offset + 2),
-                 f'{board_path}: sdam_trial_offset {sdam_trial_offset:#x}..{trial_end:#x} overlaps reboot_reason {reboot_off:#x}')
+    validate_sdam_allocations(raw, source=str(board_path))
+    fw_lock = REPO / 'pins/firmware.lock.toml'
+    board_dir = Path(board_path).resolve().parent
+    dts_files = sorted(board_dir.glob('*.dts'))
+    if (fw_lock.is_file() and len(dts_files) == 1
+            and 'reset' in raw and 'panic_record_offset' in raw['reset']
+            and any(len(e) == 3 and e[0] == 'cvp' for e in raw.get('sensors', {}).get('reserved', []))):
+        fw_pins = tomllib.loads(fw_lock.read_text(encoding='utf-8'))
+        board_key = board_dir.name
+        if board_key in fw_pins and 'ramoops_base' in fw_pins[board_key]:
+            validate_cvp_layout(raw, fw_pins[board_key], dts_files[0].read_text(encoding='utf-8'),
+                                source=str(board_path))
     sdam_of_suffix = pick('sdam_of_suffix')
     need(isinstance(sdam_of_suffix, str) and sdam_of_suffix and not sdam_of_suffix.startswith('/')
          and not any(c.isspace() for c in sdam_of_suffix),

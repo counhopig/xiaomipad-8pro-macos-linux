@@ -2037,7 +2037,14 @@ def main():
     if sys.platform != 'linux':
         parser.error('tools/build requires an x86_64 Linux host (use tools/install to flash a prebuilt bundle on macOS)')
     os.environ['BOARD'] = args.board
-    board_dir()
+    bdir = board_dir()
+    sdam_mod = runpy.run_path(str(REPO / 'tools/build-support/sdam.py'))
+    board_cfg = load_board()
+    sdam_mod['validate_sdam_allocations'](board_cfg, source=str(bdir / 'board.toml'))
+    fw_pins = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text(encoding='utf-8'))
+    if args.board in fw_pins and 'ramoops_base' in fw_pins[args.board]:
+        sdam_mod['validate_cvp_layout'](board_cfg, fw_pins[args.board], board_dts().read_text(encoding='utf-8'),
+                                        source=str(bdir / 'board.toml'))
     if args.persistent_data and (args.target not in ('boot', 'desktop', 'collection', 'wifi', 'rotate') or
                                  (args.target == 'boot' and not args.data_seed)):
         parser.error('--persistent-data requires desktop, collection, wifi, or boot with a matching seed and trust cache')

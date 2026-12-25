@@ -1292,7 +1292,9 @@ class Acceptance(unittest.TestCase):
 
         modified_board = self.root / 'modified-board.toml'
         modified_board.write_text(
-            self.board_toml.read_text(encoding='utf-8').replace('sdam_offset = 0x50', 'sdam_offset = 0x68'),
+            self.board_toml.read_text(encoding='utf-8')
+            .replace('sdam_offset = 0x50', 'sdam_offset = 0x68')
+            .replace('sdam_poll_offset = 0x68', 'sdam_poll_offset = 0x50'),
             encoding='utf-8',
         )
         resumed = self.app(action='resume', apply=True, layout='macos', table=app.channel.table, bundle=app.bundle)
