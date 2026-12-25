@@ -43,7 +43,7 @@ index 3cd6fca..5609773 100644
  #define GH_WDT_CONTROL  0x86000005ULL
  #define GH_WDT_STATUS   0x86000006ULL
  #define GH_WDT_PING     0x86000007ULL
-@@ -1565,20 +1566,73 @@ sm8750_guard_healthy(uint64_t now)
+@@ -1565,21 +1566,73 @@ sm8750_guard_healthy(uint64_t now)
  
  /*
   * reboot(2) has begun (bsd/kern/kern_shutdown.c reboot_kernel, once system_inshutdown is set): userland is torn down and nobody is
@@ -62,7 +62,7 @@ index 3cd6fca..5609773 100644
 -sm8750_reboot_begin(int halt)
 +sm8750_reboot_begin(int halt, int panic)
  {
-+	const uint64_t now = sm8750_guard_uptime_ns();
+ 	const uint64_t now = sm8750_guard_uptime_ns();
 +	const uint64_t milestone = os_atomic_load(&sm8750_guard_milestone_ns, relaxed);
 +	const char *why = NULL;
 +	int err;

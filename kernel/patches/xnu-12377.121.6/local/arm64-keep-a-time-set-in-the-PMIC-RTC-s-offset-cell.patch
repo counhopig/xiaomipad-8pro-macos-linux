@@ -56,14 +56,16 @@ index 249a9e0..614cd8d 100644
  static bool
  sm8750_spmi_wait(volatile uint32_t *status)
  {
-@@ -1150,19 +1153,23 @@ sm8750_set_restart_reason(uint8_t reason, const char *who)
+@@ -1150,19 +1153,27 @@ sm8750_set_restart_reason(uint8_t reason, const char *who)
  	if (obsv_page == 0 || chnl == NULL) {
  		return -4;
  	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
  	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
  	if (!sm8750_spmi_wait(&obsv[2])) {
 +		simple_unlock(&sm8750_spmi_lock);
++		ml_set_interrupts_enabled(istate);
  		return -5;
  	}
  	uint8_t old = (uint8_t)obsv[6];
@@ -71,16 +73,18 @@ index 249a9e0..614cd8d 100644
  	chnl[0] = (0u << 27) | (SDAM_REASON << 4);              /* write 1 byte */
  	if (!sm8750_spmi_wait(&chnl[2])) {
 +		simple_unlock(&sm8750_spmi_lock);
++		ml_set_interrupts_enabled(istate);
  		return -6;
  	}
  	obsv[0] = (1u << 27) | (SDAM_REASON << 4);
  	(void)sm8750_spmi_wait(&obsv[2]);
  	uint8_t now = (uint8_t)obsv[6];
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
  	printf("%s: SDAM restart reason 0x%02x -> 0x%02x (APID %u)\n", who, old, now, apid);
  	return (now >> 1) == reason ? 0 : -7;                    /* k27 0063: the read-back must say it */
  }
-@@ -1606,9 +1613,9 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_boot_guard_init);
+@@ -1606,9 +1617,9 @@ STARTUP(EARLY_BOOT, STARTUP_RANK_LAST, piano_boot_guard_init);
   * through EE 0's observer channel like 0057's reads, plus an offset: sm8750-rtc-offset=N when given (UTC - count, measured
   * once against a reference clock), else the 4-byte LE cell at 0x72 of the SID 0 SDAM (PPID 0x071), where Linux's
   * rtc-pm8xxx keeps it in Ubuntu's DT (nvmem cell "offset"; the driver read as the specification only). A stopped counter,
@@ -93,7 +97,7 @@ index 249a9e0..614cd8d 100644
   */
  #include "sm8750_rtc.h"
  
-@@ -1617,6 +1624,9 @@ static volatile uint32_t *sm8750_rtc_obsv;  /* EE 0's observer channels, 0x20 byt
+@@ -1617,6 +1628,9 @@ static volatile uint32_t *sm8750_rtc_obsv;  /* EE 0's observer channels, 0x20 byt
  static int sm8750_rtc_apid = -1;
  static uint32_t sm8750_rtc_offset;
  static bool sm8750_rtc_logged;
@@ -103,22 +107,25 @@ index 249a9e0..614cd8d 100644
  
  /* The APID of a PPID; one owned by EE 0 wins over another (observer reads need no ownership). */
  static int
-@@ -1645,11 +1655,14 @@ sm8750_rtc_spmi_read(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
+@@ -1645,11 +1659,17 @@ sm8750_rtc_spmi_read(void *ctx, uint8_t reg, uint8_t *value, unsigned n)
  	if (n == 0 || n > 8) {
  		return -1;
  	}
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
  	ch[0] = (1u << 27) | ((uint32_t)reg << 4) | (n - 1);   /* extended read */
  	if (!sm8750_spmi_wait(&ch[2])) {
 +		simple_unlock(&sm8750_spmi_lock);
++		ml_set_interrupts_enabled(istate);
  		return -1;
  	}
  	uint32_t lo = ch[6], hi = n > 4 ? ch[7] : 0;
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
  	for (unsigned b = 0; b < n; b++) {
  		value[b] = (uint8_t)((b < 4 ? lo : hi) >> (8 * (b & 3)));
  	}
-@@ -1703,9 +1716,16 @@ sm8750_rtc_setup(void)
+@@ -1703,9 +1723,16 @@ sm8750_rtc_setup(void)
  		}
  		sm8750_rtc_offset = sm8750_rtc_le32(cell);
  		source = "the SDAM cell";
@@ -136,7 +143,7 @@ index 249a9e0..614cd8d 100644
  	return 0;
  }
  
-@@ -1746,6 +1766,51 @@ sm8750_rtc_calendar(clock_sec_t *secs)
+@@ -1746,6 +1773,53 @@ sm8750_rtc_calendar(clock_sec_t *secs)
  	*secs = utc;
  	return 0;
  }
@@ -168,11 +175,13 @@ index 249a9e0..614cd8d 100644
 +		return 0;
 +	}
 +	uint8_t back[4] = {0};
++	boolean_t istate = ml_set_interrupts_enabled(FALSE);
 +	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
 +	sm8750_rtc_sdam_chnl[4] = offset;                                               /* WDATA0, bytes 0..3 */
 +	sm8750_rtc_sdam_chnl[0] = (0u << 27) | ((uint32_t)sm8750_rtc_sdam_cell << 4) | 3; /* extended write, 4 bytes */
 +	const bool written = sm8750_spmi_wait(&sm8750_rtc_sdam_chnl[2]);
 +	simple_unlock(&sm8750_spmi_lock);
++	ml_set_interrupts_enabled(istate);
 +	const bool read = written && sm8750_rtc_spmi_read((void *)(uintptr_t)sm8750_rtc_sdam_apid, sm8750_rtc_sdam_cell, back, 4) == 0;
 +	const bool kept = read && sm8750_rtc_le32(back) == offset;
 +	if (kept) {

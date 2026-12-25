@@ -141,8 +141,8 @@ index 791c41c..d39ec80 100644
 +sm8750_rpmh_lock_acquire(boolean_t *istate_out)
 +{
 +	boolean_t istate = ml_set_interrupts_enabled(FALSE);
-+	/* Bound IRQ-off contention below watchdog thresholds; restore caller IRQs across backoff when enabled. */
-+	const uint32_t max_tries = istate ? 50000u : 20000u;
++	/* Keep IRQ-off contention well below watchdog thresholds while covering multi-chunk TCS flushes. */
++	const uint32_t max_tries = istate ? 200000u : 100000u;
 +	for (uint32_t n = 0; n <= max_tries; n++) {
 +		uint32_t expected = 0u;
 +		if (__atomic_compare_exchange_n(&sm8750_rpmh_drv2_owner, &expected, SM8750_RPMH_LOCK_TAG,

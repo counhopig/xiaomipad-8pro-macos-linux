@@ -22,7 +22,7 @@ diff --git a/osfmk/arm64/sm8750_pm.c b/osfmk/arm64/sm8750_pm.c
 index fc3c1a8..f251ea2 100644
 --- a/osfmk/arm64/sm8750_pm.c
 +++ b/osfmk/arm64/sm8750_pm.c
-@@ -1846,6 +1846,42 @@ sm8750_sleep_hw_setup(void)
+@@ -1846,8 +1846,44 @@ sm8750_sleep_hw_setup(void)
  	    sm8750_pdc_hall_attached ? 1 : 0, sm8750_pdc_spmi_attached ? 1 : 0);
  }
  
@@ -62,6 +62,8 @@ index fc3c1a8..f251ea2 100644
 +	return true;
 +}
 +
+ static void sm8750_rtc_alarm_disarm(void);
+ 
  static void
  sm8750_pdc_arm_s2idle(const struct sm8750_pm_wake *b)
  {

@@ -42,7 +42,7 @@ index f87eb1e..3cd6fca 100644
  
  static bool
  sm8750_spmi_wait(volatile uint32_t *status)
-@@ -1125,34 +1146,179 @@ sm8750_spmi_wait(volatile uint32_t *status)
+@@ -1125,35 +1146,180 @@ sm8750_spmi_wait(volatile uint32_t *status)
  }
  
  static int
@@ -221,6 +221,7 @@ index f87eb1e..3cd6fca 100644
 +	if (err != 0) {
 +		return err;
 +	}
+ 	boolean_t istate = ml_set_interrupts_enabled(FALSE);
  	simple_lock(&sm8750_spmi_lock, LCK_GRP_NULL);
  	obsv[0] = (1u << 27) | (SDAM_REASON << 4);             /* read 1 byte */
  	if (!sm8750_spmi_wait(&obsv[2])) {
