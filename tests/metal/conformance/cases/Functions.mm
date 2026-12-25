@@ -120,7 +120,7 @@ CASE("function.compiling-in-a-sandbox") {
     // A process that may write no file has no cache of its own, and compiles all the same.
     char *problem = nullptr;
     require(!sandbox_init("(version 1) (allow default) (deny file-write*)", 0, &problem), @"no sandbox: %s", problem);
-    require(open("/tmp/erhai-metal-conformance", O_CREAT | O_WRONLY, 0600) < 0, @"the sandbox lets files be written");
+    require(open("/tmp/piano-metal-conformance", O_CREAT | O_WRONLY, 0600) < 0, @"the sandbox lets files be written");
     expectOutput(@"compiled without files", outputOf(kernel(@"kernel void run(device uint4 *out [[buffer(0)]]) { *out = uint4(2, 7, 1, 8); }\n")),
                  {2, 7, 1, 8});
 }

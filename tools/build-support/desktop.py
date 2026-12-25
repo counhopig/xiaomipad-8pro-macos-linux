@@ -18,8 +18,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 SUPPORT = PROJECT / 'tools/build-support'
 sys.path.insert(0, str(PROJECT / 'image'))
 import root_inputs
-BUNDLE = 'NativeAdrenoMetal.bundle'
-BUNDLE_V2 = 'NativeAdrenoMetalV2.bundle'
+BUNDLE = 'TurnipMetal.bundle'
 # Directories of the project image shown read-only over the same path at boot (System/... over the system, others over the Data
 # volume); a view makes the whole directory read-only, so only the project's own or the sealed system's are listed.
 PROJECT_MOUNTS = (
@@ -151,6 +150,8 @@ def display_override(work):
 def desktop_recipe(output, recipe, work, development=False, inputs=None):
     graphics = output / 'graphics'
     bundle = graphics / BUNDLE
+    if not runpy.run_path(str(SUPPORT / 'metal_driver.py'))['bundle_complete'](bundle):
+        raise ValueError(f'Incomplete TurnipMetal bundle: {bundle}')
     options = tomllib.loads(recipe.read_text()) if recipe else {}
     settings = options.get('settings', {})
     if not recipe:
@@ -186,13 +187,6 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
         target = Path('System/Library/Extensions') / BUNDLE / src.relative_to(bundle)
         add(src, str(target), mode=src.stat().st_mode & 0o777)
-    bundle_v2 = output / 'metal-v2' / BUNDLE_V2
-    if not bundle_v2.is_dir():
-        bundle_v2 = graphics / BUNDLE_V2
-    if bundle_v2.is_dir():
-        for src in sorted(path for path in bundle_v2.rglob('*') if path.is_file()):
-            target = Path('System/Library/Extensions') / BUNDLE_V2 / src.relative_to(bundle_v2)
-            add(src, str(target), mode=src.stat().st_mode & 0o777)
     for name in ('adreno-firmware', 'piano-metal-probe'):
         add(graphics / name, 'Library/PrivilegedHelperTools/' + name, mode=0o755)
     add(PROJECT / 'userland/firmware-loader/org.unixnu.adreno-firmware.plist',

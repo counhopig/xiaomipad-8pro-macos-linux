@@ -4,9 +4,9 @@
 implements, one its base class answers, or one the driver refuses by name (REFUSED in Device.h), and so is every optional one that is
 not in UNANSWERED below; every method has the argument types the system calls it with; and everything the driver imports is there.
 
-  driver_contract.py SHARED_CACHE_DIRECTORY NATIVE_ADRENO_METAL [--list]
+  driver_contract.py SHARED_CACHE_DIRECTORY TURNIP_METAL_BINARY [--list]
 
-NATIVE_ADRENO_METAL is what tools/build-support/metal_driver.py links, with its symbols."""
+TURNIP_METAL_BINARY is what tools/build-support/metal_driver.py links, with its symbols."""
 from collections import Counter
 from pathlib import Path
 import re

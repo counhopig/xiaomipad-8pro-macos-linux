@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Metal conformance: whether a device does what Metal documents, seen through the public API only.
 //
-//   erhai-metal-conformance [--driver BUNDLE] [--list | NAME...]
+//   piano-metal-conformance [--driver BUNDLE] [--list | NAME...]
 //
 // Without --driver it tests the system's device; with it, that driver bundle's device, loaded into this program only. NAME is a case
 // or a group ("draw", "draw.base-vertex"); without one every case runs except the group "fault", which hangs and faults the GPU on

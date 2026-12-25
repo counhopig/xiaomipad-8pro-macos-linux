@@ -739,13 +739,9 @@ rails = [["ldoi1", 8, 1, 1096], ["ldob6", 1, 6, 1800], ["ldob7", 1, 7, 2800],
          ["ldog3", 6, 3, 1200], ["ldof1", 5, 1, 880], ["ldoi3", 8, 3, 880]]
 
 [gpu]
-# Same SM8750/Adreno830 memory model as the base; piano's 3200x2136@120 panel needs ~3281 MB/s
-# scanout bandwidth (2x margin = 6562 MB/s -> DDR level 5 = 6671 MB/s, matching A830IdleScanoutLevel).
-memory = "paged"
+# The GPU core derives its memory budget from RAM. Reserve space for the desktop and system services.
 mapped_cap_mib = 0
 render_reserve_mib = 1536
-idle_mode = 2
-idle_ddr_level = 5
 
 [installer]
 # Real LUN0 (/dev/sda, 512 GiB UFS THGJFLT2G46BATPB) GPT captured from Xiaomi Pad 8 Pro (OS4.0.6.0.XPYCNXM).
