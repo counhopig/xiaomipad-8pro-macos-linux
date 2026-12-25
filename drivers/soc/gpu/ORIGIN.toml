@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+commit = "4df59b8b4c245e21fc6b8595118b7ecd28e5df13"
+license = "BSD-2-Clause-Patent AND MIT"
+source_root = "drivers/soc/gpu"
+paths = ["drivers/soc/gpu/Sm8750Gpu", "drivers/soc/gpu/GpuFrame.h", "drivers/soc/gpu/tests"]
+# Xiaomi board inputs, firmware and bandwidth votes are maintained here. The obsolete qualification
+# fixtures require the retired A830Bind and A830Qualification interfaces. The governor and recovery
+# suites under tests/ cover the running clock and power policy.
+exclude = [
+    "drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuInputs.h",
+    "drivers/soc/gpu/Sm8750Gpu/board/sm8750-gpu-inputs.json",
+    "drivers/soc/gpu/Sm8750Gpu/board/sm8750-gpu-inputs.json.license",
+    "drivers/soc/gpu/Sm8750Gpu/board/sm8750-gpu-firmware.json",
+    "drivers/soc/gpu/Sm8750Gpu/board/sm8750-gpu-firmware.json.license",
+    "drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h",
+    "drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.cpp",
+    "drivers/soc/gpu/tests/bandwidth-votes.cpp",
+    "drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_qualification_log.cpp",
+    "drivers/soc/gpu/Sm8750Gpu/board/tests/test_gpu_qualification_top.cpp",
+    "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_a830r3b.cpp",
+    "drivers/soc/gpu/Sm8750Gpu/adreno830/tests/test_r3b_exit.cpp",
+]

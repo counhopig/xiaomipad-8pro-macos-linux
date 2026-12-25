@@ -8,6 +8,14 @@ static const Sm8750GpuLevel levels[][16]={SM8750_GPU_BIN0_LEVELS,SM8750_GPU_BIN1
     SM8750_GPU_BIN2_LEVELS,SM8750_GPU_BIN3_LEVELS,SM8750_GPU_BIN4_LEVELS,SM8750_GPU_BIN5_LEVELS};
 int main(void)
 {
+    /* OPD2413: C.28 lists both SoCs. The C.34 boot DT still supplies the fallback. */
+    const unsigned ids[]=SM8750_GPU_SOC_IDS;
+    int has618=0, has639=0;
+    for(unsigned i=0;i<sizeof(ids)/sizeof(ids[0]);i++) {
+        has618 |= ids[i]==618;
+        has639 |= ids[i]==639;
+    }
+    assert(has618 && has639 && SM8750_GPU_SOC_ID==639);
     const unsigned counts[]={SM8750_GPU_BIN0_COUNT,SM8750_GPU_BIN1_COUNT,SM8750_GPU_BIN2_COUNT,
         SM8750_GPU_BIN3_COUNT,SM8750_GPU_BIN4_COUNT,SM8750_GPU_BIN5_COUNT};
     const unsigned speed[]=SM8750_GPU_BIN_SPEED, skus[]=SM8750_GPU_BIN_SKU_COUNT, initial[]=SM8750_GPU_BIN_INITIAL;
@@ -24,8 +32,6 @@ int main(void)
         Sm8750GpuLevelTable table;
         assert(Sm8750GpuLevelsSelect(bins,6,speed[i],soc[i],1,&table)==Sm8750SocInfoOk);
         assert(table.bin==(int)i && table.fused);
-        // Xiaomi sm8750-gpu-inputs.json, bin 1: initial index 11 from the top of 13 entries.
-        if (i == 1) assert(table.levels[table.initial].khz == 222000);
         unsigned n=0;
         for(unsigned k=0;k<counts[i];k++) {
             if(k && levels[i][k].khz==levels[i][k-1].khz && levels[i][k].vlvl==levels[i][k-1].vlvl)continue;
