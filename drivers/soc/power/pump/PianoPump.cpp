@@ -29,6 +29,7 @@
 #include <Sm8750TlmmPins.h>
 #include "PumpSession.h"
 #include "PianoPumpCpuHold.h"
+#include "PumpSleep.h"
 #include "PumpLink.h"
 #include "PianoPumpBoard.h"
 #include "PumpRegisters.h"
@@ -60,9 +61,10 @@ using sm8750tlmm::kCtlPullUp;
 using Bus = sm8750tlmm::I2cBus;
 
 constexpr uint8_t kRxDataDone = 0x02;     // the RX status byte (0x2f) of the primary
+using sm8750pump::SleepState;
+using sm8750pump::kSleepAckUs;
+using sm8750pump::kSleepRetryMs;
 constexpr uint64_t kConnectorMaxAgeMs = 3000;     // Sm8750Thermal reads the thermistors about once a second
-constexpr uint32_t kSleepAckUs = 5000000;         // the answer to a sleep notification comes within this
-constexpr uint64_t kSleepRetryMs = 1100;          // a failed stop is over once the pumps' 1 s watchdog ran out
 constexpr uint32_t kTelemetryMs = 1000;
 // Bounded idle wait when no pump or telemetry deadline is active (Sm8750Irq.h wakeLogMs 60 s window).
 constexpr uint32_t kIdleWaitMs = 60000;
@@ -168,7 +170,7 @@ class PianoPump : public IOService {
     Session *session = nullptr;
     CpuLatencyHold cpuHold{};
     KernelCpuLatencyPort cpuPort{};
-    bool ready = false, irqAttached = false, switchPresent = false, held = false;
+    bool ready = false, irqAttached = false, switchPresent = false;
     bool usable = false;         // a session of either kind can open: SUPERVOOC (ready) or PPS (the primary pump)
     PumpStatus status{};
     uint8_t activeKind = PumpWant::Svooc;
@@ -184,15 +186,12 @@ class PianoPump : public IOService {
     // Shared with the other threads, under lock.
     IOLock *lock = nullptr;
     bool quit = false, finished = false, threadStarted = false;
-    bool modelWoke = false;        // PianoPower changed its want
+    SleepState sleep{};
     bool dpReqBusy = false, dpReqPending = false, dpReqDone = false;
     bool dpReqDp = false, dpReqUsb = false;
     uint8_t dpReqOrientation = 0;
     int dpReqResult = 0;
     bool powerJoined = false;
-    bool powerSeenOn = false;      // first setPowerState(kOn) arrived (pre-kOn kOff is not a sleep)
-    bool sleepPending = false;     // setPowerState(kOff) waiting for acknowledgeSetPowerState()
-    bool resumed = false;          // setPowerState(kOn) woke the driver from s2idle
 
     static void entry(void *self, wait_result_t) { static_cast<PianoPump *>(self)->run(); }
     static void wakeEntry(void *self);
@@ -291,7 +290,7 @@ int PianoPump::routeDpdm(bool pump)
 void PianoPump::failPendingDp(int err, bool enterHold)
 {
     IOLockLock(lock);
-    if (enterHold) held = true;
+    if (enterHold) sleep.held = true;
     if (dpReqPending) {
         dpReqPending = false;
         dpReqBusy = false;
@@ -316,7 +315,7 @@ void PianoPump::handleDpRequest()
 
     const bool supervoocActive = status.end == PumpStatus::Running && activeKind == PumpWant::Svooc;
     const int ret = !switchPresent ? usbss::kErrNoDev
-                    : held         ? usbss::kErrBusy
+                    : sleep.held   ? usbss::kErrBusy
                                    : usbss::applyDpMode(usbssIo(), dp, usb, orientation, supervoocActive);
 
     IOLockLock(lock);
@@ -335,7 +334,7 @@ int PianoPump::setDpMode(bool dp, bool usb, uint8_t orientation)
         IOLockUnlock(lock);
         return usbss::kErrNoDev;
     }
-    if (held || dpReqBusy) {
+    if (sleep.held || dpReqBusy) {
         IOLockUnlock(lock);
         return usbss::kErrBusy;
     }
@@ -604,7 +603,7 @@ bool PianoPump::frame(uint64_t wokeAt)
 void PianoPump::sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed)
 {
     IOLockLock(lock);
-    const bool pending = sleepPending;
+    const bool pending = sleep.sleepPending;
     IOLockUnlock(lock);
     if (!pending) {
         retryAt = 0;
@@ -613,11 +612,8 @@ void PianoPump::sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed)
     if (retryAt && now < retryAt) return;
     const bool wasRunning = usable && status.end == PumpStatus::Running;
     const int ret = wasRunning ? session->suspend() : 0;
-    if (ret && !retryAt) {
-        retryAt = now + kSleepRetryMs;
-        return;
-    }
-    retryAt = 0;
+    const uint64_t fenceMs = (wasRunning && session) ? session->fenceRemainingMs() : 0;
+    if (SleepState::shouldRetry(ret, now, fenceMs, retryAt)) return;
     if (wasRunning && session) {
         status = session->currentStatus();
         if (ret) {
@@ -630,13 +626,14 @@ void PianoPump::sleepRequest(uint64_t now, uint64_t &retryAt, PumpFeed &feed)
         const PumpPower none = {0, 0, 0};
         piano_power_pump_power(&none);
     }
-    failPendingDp(usbss::kErrBusy, true);
+    bool ack = false;
+    IOLockLock(lock);
+    const bool parked = sleep.commitSleep(ack);
+    IOLockUnlock(lock);
+    if (!parked) return;
+    failPendingDp(usbss::kErrBusy, false);
     cpuHold.release(cpuPort);
     if (irqAttached) irqPin.mask();
-    IOLockLock(lock);
-    const bool ack = sleepPending;
-    sleepPending = false;
-    IOLockUnlock(lock);
     if (ack) acknowledgeSetPowerState();
 }
 
@@ -644,20 +641,18 @@ IOReturn PianoPump::setPowerState(unsigned long state, IOService *)
 {
     if (!lock) return sm8750power::kAckNow;
     if (state != sm8750power::kOff) {
+        bool ack = false;
         IOLockLock(lock);
-        powerSeenOn = true;
-        resumed = true;
+        sleep.onPowerOn(ack);
         IOLockUnlock(lock);
+        if (ack) acknowledgeSetPowerState();
         kick();
         return sm8750power::kAckNow;
     }
     IOLockLock(lock);
-    if (!powerSeenOn || quit || finished) {
-        IOLockUnlock(lock);
-        return sm8750power::kAckNow;
-    }
-    sleepPending = true;
+    const bool defer = sleep.onPowerOff(quit || finished);
     IOLockUnlock(lock);
+    if (!defer) return sm8750power::kAckNow;
     kick();
     return kSleepAckUs;
 }
@@ -667,7 +662,7 @@ void PianoPump::wakeEntry(void *target)
 {
     auto *self = static_cast<PianoPump *>(target);
     IOLockLock(self->lock);
-    self->modelWoke = true;
+    self->sleep.modelWoke = true;
     IOLockUnlock(self->lock);
     self->kick();
 }
@@ -748,7 +743,7 @@ void PianoPump::telemetry(uint64_t now)
     bzero(&t, sizeof t);
     t.ready = status.ready;
     t.ppsReady = status.ppsReady;
-    t.held = held;
+    t.held = sleep.held;
     t.irqLive = irqPin.live();
     t.end = status.end;
     t.responded = status.responded;
@@ -814,11 +809,10 @@ void PianoPump::run()
         const uint32_t seen = sm8750irq::generation(word);
         const uint64_t wokeAt = mach_absolute_time();
         IOLockLock(lock);
-        const bool leaving = quit, resume = resumed && held;
-        resumed = false;
-        if (resume) held = false;
-        if (modelWoke) stepDue = true;
-        modelWoke = false;
+        const bool leaving = quit;
+        bool resume = false, wakeStep = false;
+        sleep.beginTick(resume, wakeStep);
+        if (wakeStep) stepDue = true;
         IOLockUnlock(lock);
         if (leaving) break;
         if (resume) {
@@ -827,19 +821,19 @@ void PianoPump::run()
         }
         // The frame: the latch is cleared and the line enabled again before the handler runs, so an edge during
         // it is not lost.
-        if (ready && !held && irqPin.latched()) {
+        if (ready && !sleep.held && irqPin.latched()) {
             irqPin.clear();
             irqPin.arm();
             if (frame(wokeAt)) stepDue = true;
         }
         sleepRequest(uptimeMs(), sleepRetryAt, feed);
-        if (!held) handleDpRequest();
+        if (!sleep.held) handleDpRequest();
         piano_power_pump_sync(&status, false, &feed);
-        if (usable && !held && (stepDue || (nextAt && mach_absolute_time() >= nextAt))) {
+        if (usable && !sleep.held && (stepDue || (nextAt && mach_absolute_time() >= nextAt))) {
             const bool openingSvooc = feed.want.session &&
                                       feed.want.kind == pianopower::PumpWant::Svooc &&
                                       status.seen != feed.want.sequence;
-            cpuHold.sync(cpuPort, CpuLatencyHold::shouldHold(usable, held, status, session->kind(), openingSvooc));
+            cpuHold.sync(cpuPort, CpuLatencyHold::shouldHold(usable, sleep.held, status, session->kind(), openingSvooc));
             Input in;
             in.want = feed.want;
             in.gauge = {feed.gaugeKnown, feed.soc, feed.temp, feed.mv, feed.ma, feed.gaugeAgeMs};
@@ -856,11 +850,11 @@ void PianoPump::run()
             piano_power_pump_sync(&status, out.recheck, &feed);
         }
         cpuHold.sync(cpuPort,
-                     CpuLatencyHold::shouldHold(usable, held, status,
+                     CpuLatencyHold::shouldHold(usable, sleep.held, status,
                                                 session ? session->kind() : pianopower::PumpWant::Svooc));
         telemetry(uptimeMs());
-        if (usable && !held && stepDue) continue;
-        uint64_t deadline = held ? 0 : nextAt;
+        if (usable && !sleep.held && stepDue) continue;
+        uint64_t deadline = sleep.held ? 0 : nextAt;
         const uint64_t nowAbs = mach_absolute_time(), nowMs = uptimeMs();
         auto sooner = [&](uint64_t atMs) {
             const uint64_t at = nowAbs + ticks((atMs > nowMs ? atMs - nowMs : 0) * 1000000);
@@ -954,8 +948,7 @@ void PianoPump::stop(IOService *provider)
         kick();
         IOLockLock(lock);
         while (!finished) IOLockSleep(lock, &finished, THREAD_UNINT);
-        const bool ack = sleepPending;
-        sleepPending = false;
+        const bool ack = sleep.takePendingAck();
         IOLockUnlock(lock);
         if (ack) acknowledgeSetPowerState();
         threadStarted = false;

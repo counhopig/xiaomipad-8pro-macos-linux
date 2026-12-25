@@ -1205,6 +1205,35 @@ void suspendStatus() {
     printf("  suspend status: PPS stopped cleanly (end=%u, needsBuckOff=%u, seen=%u) and reopens on wake\n",
            unsigned(after.end), unsigned(after.needsBuckOff), after.seen);
 }
+
+// 31. PPS suspend failure engages the 5 s watchdog fence; fenceRemainingMs() keeps sleepRequest()
+// waiting past the 1.1 s SUPERVOOC retry window without falsely reporting stopped/buck-released.
+void suspendPpsFence() {
+    Bench b;
+    b.open(5000);
+    assert(b.runSuspended(20000));
+    assert(b.sim.out.status.end == PumpStatus::Running && b.sim.out.status.delivering && b.sim.out.status.needsBuckOff);
+    b.sim.failChip = 0;
+    b.sim.failReg = 0x07;
+    const uint64_t t0 = b.sim.now;
+    assert(b.sim.s.suspend() == kEAGAIN);
+    const uint64_t rem0 = b.sim.s.fenceRemainingMs();
+    assert(rem0 == 5001);
+    b.sim.failChip = -2;
+    b.sim.now = t0 + 1100;
+    assert(b.sim.s.suspend() == kEAGAIN);
+    assert(b.sim.s.fenceRemainingMs() == 3901);
+    b.sim.now = t0 + 5000;
+    assert(b.sim.s.suspend() == kEAGAIN);
+    assert(b.sim.s.fenceRemainingMs() == 1);
+    b.sim.now = t0 + 5001;
+    assert(b.sim.s.suspend() == 0);
+    assert(b.sim.s.fenceRemainingMs() == 0);
+    const PumpStatus after = b.sim.s.currentStatus();
+    assert(after.end != PumpStatus::Running && !after.delivering && !after.needsBuckOff);
+    printf("  suspend PPS fence: stayed fenced past 1100 ms (rem=%llu), cleared at 5001 ms\n",
+           (unsigned long long)rem0);
+}
 }  // namespace
 
 int main() {
@@ -1238,5 +1267,6 @@ int main() {
     irqDefers();
     declinedAsk();
     suspendStatus();
-    puts("pump session: 30 scenarios ok");
+    suspendPpsFence();
+    puts("pump session: 31 scenarios ok");
 }

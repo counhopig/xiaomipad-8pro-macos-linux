@@ -247,6 +247,11 @@ public:
         return s;
     }
 
+    // Remaining milliseconds on an active post-failure watchdog fence (0 when not fenced).
+    uint64_t fenceRemainingMs() const {
+        return (stopping_ && now_ < offAt_) ? (offAt_ - now_) : 0;
+    }
+
     // Set around a blocking gauge read of the caller while a session runs: frames then keep the pumps fed.
     void gaugeBusy(bool busy) { gaugeReading_ = busy; }
 

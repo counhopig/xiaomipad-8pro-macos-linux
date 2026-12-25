@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Host unit tests for SUPERVOOC CPU idle exit-latency hold symmetry and TLMM wakeup_enable.
 #include "PianoPumpCpuHold.h"
+#include "PumpSleep.h"
 #include <Sm8750TlmmIrq.h>
 #include <assert.h>
 #include <stdint.h>
@@ -156,6 +157,51 @@ int main()
         assert(sm8750tlmm::ReservedRanges::parseDtProperty(cells, sizeof cells, ranges));
         assert(ranges.contains(48) && ranges.contains(51) && !ranges.contains(52));
         assert(!ranges.contains(89) && ranges.contains(90) && ranges.contains(91) && !ranges.contains(92));
+    }
+
+    // 6. SleepState retry budget and kOn-during-sleepPending cancellation.
+    {
+        using sm8750pump::SleepState;
+        using sm8750pump::kSleepAckUs;
+        using sm8750pump::kSleepRetryMs;
+        static_assert(kSleepAckUs > 5001000u, "sleep ack timeout must cover 5 s PPS fence");
+
+        // PPS watchdog fence keeps retrying past 1100 ms until fenceMs drops to 0.
+        uint64_t retryAt = 0;
+        assert(SleepState::shouldRetry(-11, 1000, 5001, retryAt) && retryAt == 6001);
+        assert(SleepState::shouldRetry(-11, 2100, 3901, retryAt) && retryAt == 6001);
+        assert(SleepState::shouldRetry(-11, 6000, 1, retryAt) && retryAt == 6001);
+        assert(!SleepState::shouldRetry(0, 6001, 0, retryAt) && retryAt == 0);
+
+        // Non-fenced failure retries once after kSleepRetryMs, then finalizes.
+        assert(SleepState::shouldRetry(-5, 1000, 0, retryAt) && retryAt == 1000 + kSleepRetryMs);
+        assert(!SleepState::shouldRetry(-5, 1000 + kSleepRetryMs, 0, retryAt) && retryAt == 0);
+
+        // kOn while sleepPending=true (held=false, e.g., during retry wait) cancels sleep and acks once.
+        SleepState s{};
+        bool ack = false, resume = false, stepDue = false;
+        assert(!s.onPowerOff(false));  // pre-kOn kOff ignored
+        s.onPowerOn(ack);
+        assert(!ack && s.powerSeenOn && !s.held && !s.sleepPending);
+        assert(s.onPowerOff(false) && s.sleepPending);
+        s.onPowerOn(ack);
+        assert(ack && !s.sleepPending && !s.held);
+        s.beginTick(resume, stepDue);
+        assert(!resume && stepDue && !s.held);
+        assert(!s.commitSleep(ack) && !ack && !s.held);
+
+        // kOn after commitSleep() (held=true) un-holds on next beginTick().
+        assert(s.onPowerOff(false) && s.sleepPending);
+        assert(s.commitSleep(ack) && ack && s.held && !s.sleepPending);
+        s.onPowerOn(ack);
+        assert(!ack && s.held && s.resumed);
+        s.beginTick(resume, stepDue);
+        assert(resume && stepDue && !s.held && !s.resumed);
+
+        // stop() takes pending ack exactly once.
+        assert(s.onPowerOff(false) && s.sleepPending);
+        assert(s.takePendingAck() && !s.sleepPending);
+        assert(!s.takePendingAck());
     }
 
     return 0;
