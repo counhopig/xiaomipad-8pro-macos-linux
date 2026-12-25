@@ -3298,3 +3298,13 @@ run = "python3 -m unittest tests/tools/test_hw_contracts.py"
 name = "check-docs"
 paths = ["tools/check-docs.py", "tests/tools/test_check_docs.py"]
 run = "python3 -m unittest tests/tools/test_check_docs.py"
+
+[[test]]
+name = "boot-installer-sdam"
+paths = ["boot/installer/device", "boot/stage0/handoff.h", "tests/boot/test_installer_sdam.py"]
+run = "python3 -m unittest tests/boot/test_installer_sdam.py"
+
+[[test]]
+name = "firmware-ufs-loader"
+paths = ["firmware/ufs-loader/"]
+run = 'cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Ifirmware/ufs-loader -Ifirmware/ufs-loader/tests/include firmware/ufs-loader/tests/test_ufs_loader.c firmware/ufs-loader/UfsGpt.c firmware/ufs-loader/UfsDmaLayout.c firmware/ufs-loader/BaseUcs2Utf8Lib.c -o "$OUT/t" && "$OUT/t"'
