@@ -351,7 +351,7 @@ static BOOL ioResult(IOReturn status, NSError **outError)
     if (status == kIOReturnBusy) avCode = kPianoAVErrorDeviceInUseByAnotherApplication;
     else if (status == kIOReturnNotFound) avCode = kPianoAVErrorDeviceNotConnected;
     else if (status == kIOReturnNoMemory) avCode = kPianoAVErrorOutOfMemory;
-    if (avCode) *outError = [NSError errorWithDomain:NSOSStatusErrorDomain code:avCode userInfo:nil];
+    if (avCode) *outError = [NSError errorWithDomain:@"AVFoundationErrorDomain" code:avCode userInfo:nil];
     else *outError = [NSError errorWithDomain:NSMachErrorDomain code:status userInfo:nil];
   }
   return status == kIOReturnSuccess;
