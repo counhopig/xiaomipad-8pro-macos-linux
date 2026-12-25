@@ -62,6 +62,10 @@ class RootInputs(unittest.TestCase):
             script.write_text(script.read_text() + 'true\n')
             changed_script = root_inputs.identity(False)
             script.write_text((REPO / 'image/system-cryptex.sh').read_text())
+            store = copy / 'image/apfs-tools/scripts/data_store.py'
+            store.write_text(store.read_text() + '\n')
+            changed_store = root_inputs.identity(False)
+            store.write_text((REPO / 'image/apfs-tools/scripts/data_store.py').read_text())
             lock = copy / 'pins/apple.lock.toml'
             pin = re.search(r'plain_sha256 = "([0-9a-f]{64})"', lock.read_text())[1]
             lock.write_text(lock.read_text().replace(pin, '0' * 64))
@@ -74,8 +78,8 @@ class RootInputs(unittest.TestCase):
             vm.write_text(vm.read_text() + '\n')
             self.assertEqual(root_inputs.identity(False), built)
         changed_cryptex = root_inputs.identity(True)
-        self.assertEqual(len({built, changed_script, changed_pin, changed_cryptex}), 4)
-        for changed in (changed_script, changed_pin, changed_cryptex):
+        self.assertEqual(len({built, changed_script, changed_store, changed_pin, changed_cryptex}), 5)
+        for changed in (changed_script, changed_store, changed_pin, changed_cryptex):
             directory, work, digests = self.volumes()
             root_inputs.record(work, built)
             self.desktop['drop_stale'](directory, digests, changed)
