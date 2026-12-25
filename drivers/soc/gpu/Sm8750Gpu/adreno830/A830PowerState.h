@@ -265,8 +265,9 @@ public:
     bool ifpcRequested() const {return ifpcWanted_;}
     bool rsccSlept() const {return rsccSlept_;}
     void setRsccSlept(bool slept) {rsccSlept_=slept;}
-    uint8_t targetLevel() const {return __atomic_load_n(&targetLevel_,__ATOMIC_RELAXED);}
-    uint8_t targetBus() const {return __atomic_load_n(&targetBus_,__ATOMIC_RELAXED);}
+    uint16_t targetVote() const {return __atomic_load_n(&targetVote_,__ATOMIC_ACQUIRE);}
+    uint8_t targetLevel() const {return uint8_t(targetVote()>>8);}
+    uint8_t targetBus() const {return uint8_t(targetVote());}
     uint8_t votedLevel() const {return __atomic_load_n(&votedLevel_,__ATOMIC_RELAXED);}
     uint8_t votedBus() const {return __atomic_load_n(&votedBus_,__ATOMIC_RELAXED);}
     uint32_t submittedSeqno() const {return ops_.lastSubmitted(ops_.context);}
@@ -321,7 +322,11 @@ private:
     uint32_t waiters_=0;   /* threads in waitFor; also its wait channel */
     uint64_t lastActivity_=0,sleptAt_=0,idleSince_=0,nextSlumberRow_=0;
     uint32_t seenSubmitted_=0;
-    uint8_t targetLevel_=2,targetBus_=2,submitLevel_=0,submitBus_=0,touchLevel_=0,touchBus_=0;
+    /* The service thread can update the GMU start votes while a submitter is waking the GPU. Publish each
+     * level with its bus in one word. A higher level wins, then the greater bus for equal levels. */
+    static uint16_t vote(uint8_t level,uint8_t bus) {return uint16_t(level)<<8|bus;}
+    uint16_t targetVote_=vote(2,2);
+    uint32_t wakeVotes_=0;
     uint8_t votedLevel_=0,votedBus_=0,slumberMode_=A830SlumberOff;
     bool cxOn_=true,cxLost_=false,cxRestored_=false,rsccSlept_=false,ifpcActive_=false,ifpcWanted_=false,touchPending_=false;
     bool initialized_=false;

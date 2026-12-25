@@ -101,12 +101,14 @@ IOReturn A830Dcvs::start()
     nextWatchdog_=now+(recovery_?ms(recovery_->config().watchdogPeriodMs):0);
     /* pagani-gpu-dcvs=0: one vote of pagani-gpu-perf now (S10, M7); the thread keeps it under the ceilings. */
     if(!config_.governor)vote(now,fixedLevel(),busOf(fixedLevel()),0);
-    __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
+    /* Publish only a service that can consume the input event. Tests drive serviceTick() directly. */
+    if(env_.startThread) {
+        const IOReturn result=env_.startThread(env_.context,threadBody,this);
+        if(result!=kIOReturnSuccess)return result;
+    }
     started_=true;
-    if(!env_.startThread)return kIOReturnSuccess;   /* host tests drive serviceTick() themselves */
-    const IOReturn result=env_.startThread(env_.context,threadBody,this);
-    if(result!=kIOReturnSuccess)started_=false;
-    return result;
+    __atomic_store_n(&gDcvs,this,__ATOMIC_RELEASE);
+    return kIOReturnSuccess;
 }
 
 void A830Dcvs::run()
@@ -292,6 +294,13 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         power_->setScreenOff(off,now);
     }
     sampleInput(now);
+    /* A boost or a lower ceiling may have arrived in the same wake as the touch. Refresh both the pending M9
+     * and the optional wake floors before tick() can start the GMU, while it is still asleep. */
+    if(power_->phase()==A830PowerSlumber) {
+        const uint8_t level=wanted(now);
+        power_->setTarget(level,busOf(level));
+        updateWakeTargets();
+    }
     /* 3. Slumber, pre-wake, IFPC switch. */
     uint64_t next=power_->tick(now);
     const bool active=power_->phase()==A830PowerActive;

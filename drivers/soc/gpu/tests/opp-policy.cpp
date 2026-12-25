@@ -315,6 +315,81 @@ static void testSlumberAfterFailure()
     CHECK(power.stats().entries==entries+1 && power.phase()==A830PowerSlumber);
 }
 
+/* An early input request retries later when the service thread could not be created. */
+static void testStartRefusal()
+{
+    resetAll();
+    A830PowerState power;
+    A830Dcvs dcvs;
+    auto env=gPowerEnv;
+    env.startThread=[](void *,void (*)(void *),void *) {return kIOReturnNoMemory;};
+    CHECK(power.init(A830PowerConfig{},gIo,env,gPowerOps)==0);
+    power.start(2,2);
+    const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+    CHECK(dcvs.init(A830DcvsConfig{},table,gIo,env,gDcvsOps,&power,nullptr,nullptr)==0);
+    CHECK(dcvs.start()==kIOReturnNoMemory);
+    CHECK(!sm8750_gpu_input_boost());
+    CHECK(adreno830_dcvs_boost_requests()==0);
+    CHECK(adreno830_dcvs_boost(734,300)==-1);
+}
+
+static void testPrewakeCeiling()
+{
+    /* A request for a faster level may already be parked in the next GMU start vote when the ceiling changes.
+     * Exercise both a thermal cap and the temporary cap a foreground launch can set. */
+    constexpr uint64_t Ms=1000000ull;
+    for(bool capped:{true,false}) {
+        resetAll();
+        A830PowerState power;
+        A830Dcvs dcvs;
+        A830PowerConfig pc;
+        pc.slumber=A830SlumberFull;pc.idleMs=100;pc.touchPrewake=true;
+        pc.screenSlumber=A830SlumberFull;
+        CHECK(power.init(pc,gIo,gPowerEnv,gPowerOps)==0);
+        power.start(1,2);
+        A830DcvsConfig c;
+        c.acd=true;c.initialLevel=1;c.activeBusFloor=7;
+        const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
+        CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,nullptr,nullptr)==0);
+        CHECK(dcvs.start()==0);
+        auto tick=[&](unsigned ms) {gEnv.now+=ms*Ms;dcvs.serviceTick(gEnv.now);};
+        tick(1);
+        tick(200);
+        tick(200);
+        CHECK(power.phase()==A830PowerSlumber);
+        CHECK(adreno830_dcvs_boost(1100,500)==0);
+        tick(1);
+        CHECK(power.phase()==A830PowerSlumber);
+        CHECK(dcvs.khz(power.targetLevel())==1100000);
+        if(capped)CHECK(adreno830_dcvs_boost_capped(967,200,525)==0);
+        else adreno830_dcvs_set_ceiling(525000);
+        CHECK(sm8750_gpu_input_boost());
+        tick(1);
+        CHECK(power.phase()==A830PowerActive);
+        CHECK(dcvs.khz(gOps.lastArgs.level)==525000);
+        CHECK(gOps.lastArgs.bus>=7);
+        CHECK(dcvs.khz(dcvs.level())==525000);
+        adreno830_dcvs_set_ceiling(0);
+        pagani_screen_state=1;
+        tick(1);
+        tick(210);
+        tick(1100);
+        CHECK(!dcvs.boostCap(gEnv.now));
+        CHECK(power.phase()==A830PowerSlumber);
+        CHECK(power.screenSlept());
+        CHECK(power.screenOff());
+        CHECK(sm8750_gpu_input_boost());
+        tick(1);
+        CHECK(power.phase()==A830PowerSlumber);
+        pagani_screen_state=0;
+        tick(1);
+        CHECK(!power.screenOff());
+        CHECK(power.phase()==A830PowerActive);
+        CHECK(dcvs.khz(gOps.lastArgs.level)==734000);
+        CHECK(gOps.lastArgs.bus>=7);
+    }
+}
+
 static void testInputPrewakeAndBoost()
 {
     constexpr uint64_t Ms=1000000ull;
@@ -416,6 +491,8 @@ static void testScanoutPressure()
 int main()
 {
     CHECK(!sm8750_gpu_input_boost());
+    testStartRefusal();
+    testPrewakeCeiling();
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();

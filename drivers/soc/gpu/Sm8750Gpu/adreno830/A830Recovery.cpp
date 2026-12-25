@@ -274,7 +274,8 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
     stats_.jobsFailed+=rops_.plan(rops_.context,A830FaultBlamesClient(cause),&replayed);
     stats_.jobsReplayed+=replayed;
     /* S4/S5/S6/S7 again (plus S1/S3/S4 restore when CX was off); the GMU starts at the DCVS target. */
-    const uint8_t level=power_->targetLevel(),bus=power_->targetBus();
+    const uint16_t target=power_->targetVote();
+    const uint8_t level=uint8_t(target>>8),bus=uint8_t(target);
     uint16_t step=0,subStep=0;
     const IOReturn result=power_->bringUp(level,bus,!power_->cxOn(),&step,&subStep,showProgress,&progress);
     if(result!=kIOReturnSuccess) {
