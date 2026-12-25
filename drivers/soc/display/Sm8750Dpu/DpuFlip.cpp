@@ -48,13 +48,9 @@ uint32_t ioSurfaceCacheMode(const IOSurface *) __asm("__ZNK9IOSurface12getCacheM
 
 extern "C" boolean_t pmap_valid_address(uint64_t);
 extern "C" int arm_aperture_contains_pa(unsigned long long);
-extern "C" {
-// Sm8750Gpu (A830Dcvs.h): Sm8750Dpu.json already depends on org.piano.driver.Sm8750Gpu.
-// All three entry points are lock-free and safe after releasing gIntrLock / gLock.
-void pagani_display_vsync(uint64_t te_mach, uint64_t period_ticks);
-void pagani_display_late(uint64_t late_ns);
-void pagani_display_underrun(uint32_t total);
-}
+
+// Feed the GPU's DDR floor after releasing the DPU lock. Stale samples are ignored by the governor.
+extern "C" void pagani_display_underrun(uint32_t total);
 
 namespace sm8750dpu {
 namespace smmu {
@@ -202,7 +198,7 @@ class KernelHw {
   }
   void wr(uint64_t pa, uint32_t v)
   {
-    if (!mdss || (pa & 3u) || pa < kMdp || pa > kMdp + kMdpBytes - 4) {   // MDSS top is read only here; nothing outside the DPU
+    if (!mdss || (pa & 3u) || ((pa < kMdp || pa > kMdp + kMdpBytes - 4) && !ubwc::isMdssWord(pa))) {   // nothing else outside the DPU
       ++refusedStores;
       return;
     }
@@ -474,37 +470,6 @@ volatile bool gServing;            // step 4 ready: requests go to the engine (e
 volatile bool gPanelPaused;        // under gLock: no flips or watch while timing is stopped
 sm8750irq::Waiter gWatch;           // the watch thread's wake-up: a surface came on the panel
 IOService *gOwner;
-uint64_t gReportedLateLatches;     // under gLock
-uint64_t gReportedUnderruns;       // under gLock
-
-struct DisplayEvents {
-  bool lateChanged = false;
-  bool underrunChanged = false;
-  uint64_t lateNs = 0;
-  uint32_t underrunTotal = 0;
-};
-
-DisplayEvents takeDisplayEventsLocked()
-{
-  DisplayEvents ev{};
-  if (gFlipper.st.lateLatches != gReportedLateLatches) {
-    gReportedLateLatches = gFlipper.st.lateLatches;
-    ev.lateChanged = true;
-    ev.lateNs = uint64_t(gFlipper.cfg.latchMs) * 1000000ull;
-  }
-  if (gFlipper.st.underruns != gReportedUnderruns) {
-    gReportedUnderruns = gFlipper.st.underruns;
-    ev.underrunChanged = true;
-    ev.underrunTotal = gFlipper.st.underruns > 0xFFFFFFFFull ? 0xFFFFFFFFu : uint32_t(gFlipper.st.underruns);
-  }
-  return ev;
-}
-
-void reportDisplayEvents(const DisplayEvents &ev)
-{
-  if (ev.lateChanged) pagani_display_late(ev.lateNs);
-  if (ev.underrunChanged) pagani_display_underrun(ev.underrunTotal);
-}
 
 void KernelHw::handler(void *context)
 {
@@ -515,7 +480,6 @@ void KernelHw::handler(void *context)
   dsb();
   if (bits) {
     __atomic_fetch_or(&h->sticky, bits, __ATOMIC_RELEASE);
-    bool fireVsync = false;
     if (bits & flip::kVsyncIntf1) {
       IOSimpleLock *lock = __atomic_load_n(&gIntrLock, __ATOMIC_ACQUIRE);
       if (lock) IOSimpleLockLock(lock);
@@ -531,10 +495,8 @@ void KernelHw::handler(void *context)
       void *ctx = gVsyncContext;
       if (cb) cb(ctx, irqTs, seq);
       if (lock) IOSimpleLockUnlock(lock);
-      fireVsync = true;
     }
     h->waiter.kick();
-    if (fireVsync) pagani_display_vsync(irqTs, 0);
     return;
   }
   if (h->line.stray()) h->waiter.kick();   // a storm: the line is off at the GIC now, the waits poll
@@ -585,15 +547,14 @@ IOReturn scanoutRead(Sm8750DpuScanoutRequest *request)
   IOLockLock(lock);
 
   const auto target = gFlipper.current;
-  const auto state = gFlipper.state;
   const int shown = gFlipper.slots.shown;
   Cookie *cookie = nullptr;
   uint64_t offset = 0;
-  if (target.surface && state == flip::State::ready && unsigned(shown) < smmu::kSlots)
+  if (target.surface && gFlipper.state == flip::State::ready && unsigned(shown) < smmu::kSlots)
     cookie = static_cast<Cookie *>(gFlipper.slots.slot[shown].cookie);
   if (cookie) {
-    offset = (target.base - smmu::slotIova(unsigned(shown))) +
-             uint64_t(target.sourceY) * target.stride + uint64_t(target.sourceX) * 4;
+    offset = target.flagsStride ? target.flags - smmu::slotIova(unsigned(shown))
+                                : (target.base - smmu::slotIova(unsigned(shown))) + uint64_t(target.sourceY) * target.stride + uint64_t(target.sourceX) * 4;
     __atomic_add_fetch(&cookie->references, 1, __ATOMIC_RELAXED);
   }
   const bool boot = flip::sameTarget(target, flip::Target{}) && gFlipper.slots.pending < 0;
@@ -603,7 +564,7 @@ IOReturn scanoutRead(Sm8750DpuScanoutRequest *request)
   IOMemoryMap *map = cookie ? cookie->memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapReadOnly) : nullptr;
   IOMemoryMap *temporary = map;
   request->error = request->read(request->context, cookie ? cookie->surface : nullptr, map, offset, target.stride,
-                                 cookie ? target.sourceWidth : 0, cookie ? target.sourceHeight : 0);
+                                 cookie ? target.sourceWidth : 0, cookie ? target.sourceHeight : 0, target.flagsStride ? target.base - target.flags : 0);
   if (temporary) temporary->release();
   gHw.surfaceRelease(cookie);
   return kIOReturnSuccess;
@@ -691,9 +652,9 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   const bool before = gFlipper.watching();
   gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
   const bool after = gFlipper.watching();
-  const DisplayEvents ev = takeDisplayEventsLocked();
+  const uint64_t underruns = gFlipper.st.underruns;
   IOLockUnlock(lock);
-  reportDisplayEvents(ev);
+  if (underruns) pagani_display_underrun(underruns > UINT32_MAX ? UINT32_MAX : uint32_t(underruns));
   if (after && !before) gWatch.kick();
   return true;
 }
@@ -788,19 +749,29 @@ int cleanSkipSysctl(struct sysctl_oid *oid, void *, int, struct sysctl_req *req)
   return 0;
 }
 
-void publishWatchProperties(uint64_t timeouts, uint64_t late, uint64_t underruns, uint64_t smmuFaults,
-                            uint64_t refusedStores, bool curReady, uint64_t curFlips, uint64_t curOnly, uint64_t curMaps)
+// What the registry shows of the flipper, copied under the flip lock.
+struct WatchState {
+  flip::Stats st;
+  uint64_t refusedStores;
+  bool cursorReady;
+};
+WatchState watchState() { return {gFlipper.st, gHw.refusedStores, gFlipper.cursorReady}; }
+void publishWatchProperties(const WatchState &w)
 {
   if (!gOwner) return;
-  gOwner->setProperty("sm8750-dpu-latch-timeouts", timeouts, 64);
-  gOwner->setProperty("sm8750-dpu-late-latches", late, 64);
-  gOwner->setProperty("sm8750-dpu-underruns", underruns, 64);
-  gOwner->setProperty("sm8750-dpu-smmu-faults", smmuFaults, 64);
-  gOwner->setProperty("sm8750-dpu-refused-stores", refusedStores, 64);
-  gOwner->setProperty("sm8750-dpu-cursor-ready", curReady);
-  gOwner->setProperty("sm8750-dpu-cursor-flips", curFlips, 64);
-  gOwner->setProperty("sm8750-dpu-cursor-only-flips", curOnly, 64);
-  gOwner->setProperty("sm8750-dpu-cursor-maps", curMaps, 64);
+  if (w.st.underruns) pagani_display_underrun(w.st.underruns > UINT32_MAX ? UINT32_MAX : uint32_t(w.st.underruns));
+  gOwner->setProperty("sm8750-dpu-latch-timeouts", w.st.latchTimeouts, 64);
+  gOwner->setProperty("sm8750-dpu-late-latches", w.st.lateLatches, 64);
+  gOwner->setProperty("sm8750-dpu-underruns", w.st.underruns, 64);
+  gOwner->setProperty("sm8750-dpu-smmu-faults", w.st.smmuFaults, 64);
+  gOwner->setProperty("sm8750-dpu-refused-stores", w.refusedStores, 64);
+  gOwner->setProperty("sm8750-dpu-cursor-ready", w.cursorReady);
+  gOwner->setProperty("sm8750-dpu-cursor-flips", w.st.cursorFlips, 64);
+  gOwner->setProperty("sm8750-dpu-cursor-only-flips", w.st.cursorOnlyFlips, 64);
+  gOwner->setProperty("sm8750-dpu-cursor-maps", w.st.cursorMaps, 64);
+  gOwner->setProperty("sm8750-dpu-flips", w.st.flips, 64);
+  gOwner->setProperty("sm8750-dpu-compressed-flips", w.st.compressedFlips, 64);
+  gOwner->setProperty("sm8750-dpu-decode-errors", w.st.decodeErrors, 64);
 }
 
 int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
@@ -838,13 +809,9 @@ int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   }
   gHw.barrier();
   const uint32_t ms = uint32_t((nowUs() - t0) / 1000);
-  const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
-  const uint64_t smmuFaults = gFlipper.st.smmuFaults;
-  const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
-  const uint64_t refusedStores = gHw.refusedStores;
-  const bool curReady = gFlipper.cursorReady;
+  const WatchState watched = watchState();
   IOLockUnlock(lock);
-  publishWatchProperties(timeouts, late, underruns, smmuFaults, refusedStores, curReady, curFlips, curOnly, curMaps);
+  publishWatchProperties(watched);
   char out[192];
   snprintf(out, sizeof out,
            "ok=%u lm0=%08x lm1=%08x lm2=%08x lm3=%08x ctrl=%08x,%08x,%08x,%08x ms=%u",
@@ -973,15 +940,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
     const bool paused = __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE);
     if (!paused) gFlipper.watch();
     const bool watching = !paused && gFlipper.watching();
-    const uint64_t timeouts = gFlipper.st.latchTimeouts, late = gFlipper.st.lateLatches, underruns = gFlipper.st.underruns;
-    const uint64_t smmuFaults = gFlipper.st.smmuFaults;
-    const uint64_t curFlips = gFlipper.st.cursorFlips, curOnly = gFlipper.st.cursorOnlyFlips, curMaps = gFlipper.st.cursorMaps;
-    const uint64_t refusedStores = gHw.refusedStores;
-    const bool curReady = gFlipper.cursorReady;
-    const DisplayEvents ev = takeDisplayEventsLocked();
+    const WatchState watched = watchState();
     IOLockUnlock(lock);
-    reportDisplayEvents(ev);
-    publishWatchProperties(timeouts, late, underruns, smmuFaults, refusedStores, curReady, curFlips, curOnly, curMaps);
+    publishWatchProperties(watched);
     gWatch.wait(seen, watching ? cfg.watchS * 1000 : 3600u * 1000);
   }
 }

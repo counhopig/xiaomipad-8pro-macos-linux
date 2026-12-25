@@ -22,7 +22,7 @@
 
 #define kSm8750DpuServiceClass "Sm8750Dpu"
 #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
-#define kSm8750DpuFlipVersion 6u
+#define kSm8750DpuFlipVersion 7u
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
@@ -55,14 +55,15 @@ struct Sm8750DpuVsyncRequest {
 };
 
 // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
-// surface, wiring and CPU map are held; keeping callers from drawing into the surface meanwhile is the caller's job.
+// surface, wiring and CPU map are held; that nobody draws into the surface meanwhile is the caller's to see to.
 // A null surface selects the boot framebuffer.
 #define kSm8750DpuScanoutFunction "Sm8750DpuScanout"
 class OSObject;
 class IOMemoryMap;
+// flagsBytes: not 0 for a compressed surface; offset is its flags' then, the pixels follow them in tiles of stride bytes a row.
 struct Sm8750DpuScanoutRequest {
   int (*read)(void *context, const OSObject *surface, IOMemoryMap *map, uint64_t offset, uint32_t stride,
-              uint32_t width, uint32_t height);
+              uint32_t width, uint32_t height, uint64_t flagsBytes);
   void *context;
   int error;                  // callback result
 };
@@ -114,8 +115,10 @@ struct Sm8750DpuFlipRequest {
   uint32_t keepBase;
   void *surface;              // the IOSurface (an OSObject): the window cache's key; retained while it has a window
   void *memory;               // its IOMemoryDescriptor (retained and prepared while it has a window)
-  uint64_t offset;            // the pixels' offset in that memory (IOSurface base offset)
+  uint64_t offset;            // the pixels' offset in that memory (IOSurface base offset), or their flags'
   uint64_t rowBytes, width, height;
+  uint64_t flagsBytes;        // of a compressed surface (SurfacePixels.h): its flags, right before the pixels
+  uint32_t flagsRowBytes;     // 0: plain rows
   uint32_t format;            // the IOSurface pixel format, e.g. 'BGRA'
   uint32_t planes;            // its plane count (0 or 1 for 'BGRA')
   uint32_t copyUs;            // the caller's mean copy time so far (0: unknown): what a flip saves, for Sm8750Dpu's log
