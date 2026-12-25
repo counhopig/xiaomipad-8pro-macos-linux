@@ -209,7 +209,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSMenuItem *_changelogMenuItem;
     NSMenuItem *_customizeMenuItem;
     NSMenuItem *_rotationLockMenuItem;
-    NSMenuItem *_metalV2MenuItem;
     NSMenuItem *_aboutMenuItem;
 }
 
@@ -366,12 +365,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                                 keyEquivalent:@""];
     _rotationLockMenuItem.target = self;
     [self.adminMenu addItem:_rotationLockMenuItem];
-
-    _metalV2MenuItem = [[NSMenuItem alloc] initWithTitle:L(@"admin.metalV2")
-                                                  action:@selector(toggleMetalV2:)
-                                           keyEquivalent:@""];
-    _metalV2MenuItem.target = self;
-    [self.adminMenu addItem:_metalV2MenuItem];
 
     NSString *aboutTitle = [L(@"about.menu") stringByReplacingOccurrencesOfString:@"xiaomipad-8pro-macos-linux"
                                                                        withString:kProjectName];
@@ -884,11 +877,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView {
     [self refreshUpdateState];
     _rotationLockMenuItem.state = rotationLocked() ? NSControlStateValueOn : NSControlStateValueOff;
-    _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
-    BOOL haveV2 = _details.metalV2Valid && _details.metalV2BundlePresent;
-    _metalV2MenuItem.hidden = !haveV2;
-    _metalV2MenuItem.enabled = haveV2;
-    _metalV2MenuItem.state = _details.metalV2Enabled ? NSControlStateValueOn : NSControlStateValueOff;
     NSPoint pt = NSMakePoint(0.0, anchorView.bounds.size.height + 4.0);
     [self.adminMenu popUpMenuPositioningItem:nil atLocation:pt inView:anchorView];
 }
@@ -910,23 +898,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         [self updateStatusBarImage];
         if (self->_popoverOpen) [self refreshPopoverTelemetry];
     });
-}
-
-- (void)popoverRequestSetMetalV2:(BOOL)enabled {
-    BOOL ok = [_metrics setMetalV2Enabled:enabled];
-    _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
-    if (_popoverOpen) {
-        [self refreshPopoverTelemetry];
-    }
-    if (!ok) {
-        if (self.popover.shown) [self.popover performClose:nil];
-        NSAlert *errAlert = [[NSAlert alloc] init];
-        errAlert.alertStyle = NSAlertStyleWarning;
-        errAlert.messageText = L(@"metal.errorTitle");
-        errAlert.informativeText = L(@"metal.errorBody");
-        [NSApp activateIgnoringOtherApps:YES];
-        [errAlert runModal];
-    }
 }
 
 - (void)popoverRequestCancelPendingSwitch {
@@ -1037,11 +1008,6 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     CFPreferencesSetAppValue(CFSTR("Locked"), rotationLocked() ? kCFBooleanFalse : kCFBooleanTrue, ROTATION_DOMAIN);
     CFPreferencesAppSynchronize(ROTATION_DOMAIN);
     notify_post(ROTATION_PREFS_CHANGED);
-}
-
-- (void)toggleMetalV2:(id)sender {
-    (void)sender;
-    [self popoverRequestSetMetalV2:!_details.metalV2Enabled];
 }
 
 - (void)quitApp:(id)sender {

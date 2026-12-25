@@ -41,8 +41,12 @@ done
 rc=/private/etc/rc.server
 if [ -z "$root" ] && [ -f "$rc" ] && [ ! -L "$rc" ]; then
     # Compare the whole seed, including trailing newlines. An administrator can extend the same startup script.
-    seed() {
+    seed_header() {
         printf '%s\n' '#!/bin/sh' '# SPDX-License-Identifier: BSD-2-Clause-Patent' 'set -eu' || return 1
+    }
+    # These strings only identify unmodified scripts on an older Data volume. Never run the old installer.
+    legacy_seed() {
+        seed_header || return 1
         case $3 in
         install | guarded)
             printf '%s\n' 'src=/private/var/ngpu/install/NativeAdrenoMetal.bundle' 'dst=/Library/GPUBundles/NativeAdrenoMetal.bundle'
@@ -56,14 +60,20 @@ if [ -z "$root" ] && [ -f "$rc" ] && [ ! -L "$rc" ]; then
         esac
         printf 'exec /bin/sh %s --watch%s </dev/null >/dev/console 2>&1\n' "$1" "$2"
     }
-    matches() { seed "$@" | /usr/bin/cmp -s - "$rc"; }
+    matches() { legacy_seed "$@" | /usr/bin/cmp -s - "$rc"; }
+    current_seed() {
+        seed_header || return 1
+        printf '%s\n' 'exec /bin/sh /opt/piano/libexec/piano-state.sh --watch </dev/null >/dev/console 2>&1'
+    }
+    piano=/opt/piano/libexec/piano-state.sh
     reporter=/opt/erhai/libexec/erhai-state.sh
     script=/Library/Scripts/erhai-state.sh
     if matches "$reporter" '' watch || matches "$reporter" ' --start-gpu' gpu ||
         matches "$reporter" ' --start-gpu' guarded || matches "$script" ' --start-gpu' guarded ||
-        matches "$script" ' --start-gpu' install; then
+        matches "$script" ' --start-gpu' install || matches "$piano" ' --start-gpu' gpu ||
+        matches "$piano" ' --start-gpu' guarded || matches "$piano" ' --start-gpu' install; then
         if tmp=$(/usr/bin/mktemp "$rc.XXXXXX"); then
-            if seed /opt/piano/libexec/piano-state.sh '' watch > "$tmp" && /bin/chmod 0755 "$tmp" && /bin/mv -f "$tmp" "$rc"; then
+            if current_seed > "$tmp" && /bin/chmod 0755 "$tmp" && /bin/mv -f "$tmp" "$rc"; then
                 printf 'project-links: migrated %s\n' "$rc"
             else
                 /bin/rm -f "$tmp"

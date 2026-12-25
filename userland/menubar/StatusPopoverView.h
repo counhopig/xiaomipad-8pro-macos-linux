@@ -21,7 +21,6 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)popoverRequestSwitchOS:(NSString *)target;
 - (void)popoverRequestCancelPendingSwitch;
 - (void)popoverRequestSetChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass;
-- (void)popoverRequestSetMetalV2:(BOOL)enabled;
 @end
 
 @interface PianoStatusPopoverController : NSViewController

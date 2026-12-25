@@ -351,7 +351,13 @@ class ProjectLinks(unittest.TestCase):
             install = '/usr/bin/ditto "$src" "$dst"\n'
             guarded = paths + 'if [ -d "$src" ] && [ ! -f "$dst/Contents/MacOS/NativeAdrenoMetal" ]; then\n    ' + install + 'fi\n'
             script = gpu.replace('/opt/erhai/libexec/', '/Library/Scripts/')
-            for legacy in (old, gpu, gpu.replace('exec ', guarded + 'exec '),
+            piano = seed.replace('--watch', '--watch --start-gpu')
+            custom = piano.replace('exec ', guarded + 'exec ') + 'echo user\n'
+            rc.write_text(custom)
+            boot(tmp, 'same')
+            self.assertEqual(rc.read_text(), custom)
+            for legacy in (piano, piano.replace('exec ', paths + install + 'exec '), piano.replace('exec ', guarded + 'exec '),
+                           old, gpu, gpu.replace('exec ', guarded + 'exec '),
                            script.replace('exec ', guarded + 'exec '), script.replace('exec ', paths + install + 'exec ')):
                 rc.write_text(legacy)
                 boot(tmp, 'same')
