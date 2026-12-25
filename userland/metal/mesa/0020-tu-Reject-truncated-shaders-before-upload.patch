@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: counhopig <counhopig@163.com>
+Date: Fri, 25 Dec 2026 09:54:33 +0800
+Subject: [PATCH] tu: Reject truncated shaders before upload
+
+The reader records an overrun while decoding a partial shader. Acting on
+the error only after upload lets tu_upload_variant pass a null mapping to
+memcpy, as caught by UBSan in the backend's truncated shader test. Free
+the partial shader on the existing failure path before it reaches the GPU.
+
+Reference: yzddmr6/onepluspad-2pro-macos
+---
+ src/freedreno/vulkan/tu_shader.cc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 337b12c03..1697d4fa0 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3545,7 +3545,7 @@
+    ir3_blob_read reader { blob, dev->compiler };
+    tu_shader_cache_process_blob(reader, shader);
+ 
+-   if (tu_upload_shader(dev, shader) != VK_SUCCESS) {
++   if (blob->overrun || tu_upload_shader(dev, shader) != VK_SUCCESS) {
+       tu_shader_free(shader, &dev->vk.alloc);
+       return NULL;
+    }

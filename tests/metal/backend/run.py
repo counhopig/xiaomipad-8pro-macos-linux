@@ -10,14 +10,16 @@ REPO = HERE.parents[2]
 
 
 def main():
+    sanitizers = 'address,undefined'
+    os.environ['UBSAN_OPTIONS'] = os.environ.get('UBSAN_OPTIONS', '') + ':halt_on_error=1'
     backend = runpy.run_path(str(REPO / 'tools/build-support/metal_backend.py'))
     run, output = backend['run'], Path(os.environ['OUT']).resolve()
     tree = output / 'mesa'
     backend['prepare'](os.environ['METAL_MESA_SOURCE'], tree)
-    compiler, driver = backend['build'](tree, output, host_includes=HERE / 'include', jobs=os.environ.get('JOBS', '6'),
-                                         driver_options=['b_sanitize=address,undefined', 'b_lundef=false'])
+    compiler, driver = backend['build'](tree, output, host_includes=HERE / 'include',
+                                        jobs=os.environ.get('JOBS', '6'), sanitizers=sanitizers)
 
-    libraries = ['-Wl,--gc-sections', '-lz', '-lm', '-ldl', '-lpthread']
+    libraries = [f'-fsanitize={sanitizers}', '-Wl,--gc-sections', '-lz', '-lm', '-ldl', '-lpthread']
     shaders = output / 'shaders'
     shaders.mkdir(exist_ok=True)
     run('c++', compiler.compile(HERE / 'shaders.cpp', 'tu_shader.cc', output / 'shaders.o'),
@@ -25,7 +27,7 @@ def main():
     run(output / 'compile-shaders', shaders)
     objects = [driver.compile(HERE / name, 'device.cc', output / (name + '.o'), '-I' + str(HERE), '-fexceptions')
                for name in ('backend_test.cpp', 'fake_kernel.cpp')]
-    run('c++', '-fsanitize=address,undefined', *objects, output / 'driver/libadreno.a', *libraries, '-o', output / 'backend-test')
+    run('c++', *objects, output / 'driver/libadreno.a', *libraries, '-o', output / 'backend-test')
     run(output / 'backend-test', shaders)
 
 

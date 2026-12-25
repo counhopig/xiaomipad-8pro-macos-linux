@@ -200,27 +200,33 @@ def darwin_cross(output, sdk):
     return cross
 
 
-def builtin_shaders(compiler, library, output):
+def builtin_shaders(compiler, library, output, link_flags):
     """Compiled at build time by the compiler that goes into the plug-in, for the one GPU there is."""
     program, header = output / 'builtin-shaders', output / 'builtin_shaders.h'
     source = compiler.tree / 'src/freedreno/vulkan/darwin/backend/builtin_shaders.cc'
-    run('c++', compiler.compile(source, 'tu_shader.cc', output / 'builtin-shaders.o', '-std=c++20'), library, '-lz', '-lm', '-ldl', '-lpthread', '-o', program)
+    obj = compiler.compile(source, 'tu_shader.cc', output / 'builtin-shaders.o', '-std=c++20')
+    run('c++', *link_flags, obj, library, '-lz', '-lm', '-ldl', '-lpthread', '-o', program)
     text = output_of(program)
     if not header.is_file() or header.read_text() != text:
         header.write_text(text)
     return header
 
 
-def build(tree, output, sdk=None, host_includes=None, jobs='6', driver_options=()):
+def build(tree, output, sdk=None, host_includes=None, jobs='6', sanitizers=''):
     """For arm64e macOS with an SDK, else for this machine, where HOST_INCLUDES stands in for IOKit and Mach. Returns the host's compiler and
     the driver."""
     output.mkdir(parents=True, exist_ok=True)
     release = ['buildtype=release', 'b_ndebug=true']
     checked = ['buildtype=debugoptimized']
+    link_flags = []
+    if sanitizers:
+        checked.extend([f'b_sanitize={sanitizers}', 'b_lundef=false'])
+        link_flags.append(f'-fsanitize={sanitizers}')
     without_kernel = 'freedreno-kmds=wsl'              # the one that adds nothing to Turnip
     host = Build(tree, output / 'build-host-compiler', [without_kernel, *checked], jobs=jobs)
     host_library = host.archive(output / 'host-compiler/libturnip.a', vulkan=False)
-    driver_options = [*driver_options, 'freedreno-kmds=darwin', f'turnip-builtin-shaders={builtin_shaders(host, host_library, output)}']
+    header = builtin_shaders(host, host_library, output, link_flags)
+    driver_options = ['freedreno-kmds=darwin', f'turnip-builtin-shaders={header}']
     if sdk:
         cross = darwin_cross(output, sdk)
         compiler = Build(tree, output / 'build-compiler', [without_kernel, *release], cross, jobs)
