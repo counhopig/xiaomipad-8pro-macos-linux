@@ -5,6 +5,9 @@
 #define SM8750_RSC_IRQ_H
 
 #include <stdint.h>
+#ifndef __cplusplus
+#include <stdbool.h>
+#endif
 
 #define SM8750_RSC_IRQ_ARG "piano-rsc-irq"
 
@@ -29,11 +32,12 @@ static inline int sm8750RscWaitStep(int irqLive, int guardDead, uint32_t sliceMs
 }
 
 #ifdef KERNEL
-static inline void sm8750_rsc_irq_start() {}
-static inline bool sm8750_rsc_irq_arm(uint32_t) { return false; }
-static inline void sm8750_rsc_irq_disarm() {}
-static inline void sm8750_rsc_irq_finish(uint32_t) {}
+static inline void sm8750_rsc_irq_start(void) {}
+static inline bool sm8750_rsc_irq_arm(uint32_t bit) { (void)bit; return false; }
+static inline void sm8750_rsc_irq_disarm(void) {}
+static inline void sm8750_rsc_irq_finish(uint32_t completed) { (void)completed; }
 
+#ifdef __cplusplus
 namespace sm8750rsc {
 namespace {
 inline bool live() { return false; }
@@ -42,6 +46,7 @@ inline bool wait(uint32_t, uint32_t) { return false; }
 inline uint64_t entries() { return 0; }
 }  // namespace
 }  // namespace sm8750rsc
+#endif  // __cplusplus
 #endif  // KERNEL
 
 #endif
