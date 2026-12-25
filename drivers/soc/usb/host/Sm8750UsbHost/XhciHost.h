@@ -489,6 +489,15 @@ struct BackResult {
   CoreWords now;
   unsigned stores = 0, glueStores = 0;
 };
+// Return true only when a failed hostSwitch() left stores that are safe to unwind via backToDevice().
+// If the core began in device/OTG mode and device halt was unconfirmed, backToDevice() must not assert
+// GCTL.CORESOFTRESET or restore registers under an unhalted device controller.
+inline bool canRollbackSwitch(const SwitchResult &sw)
+{
+  if (!sw.stores) return false;
+  if (prtcap(sw.found.gctl) != kPrtcapHost && !sw.devHalted) return false;
+  return true;
+}
 // Host -> device, the xHCI halted first (xhciStop): GCTL.CORESOFTRESET by the policy, PRTCAPDIR = device, the PHY and GUCTL words,
 // the clock gating and the VBUS/session override as the switch found them (the glue store behind its gate). The UTMI-as-PIPE selection stays
 // (Sm8750Dwc3 selects it for its device mode too). Sm8750Dwc3's takeover then resets and programs the device side itself.

@@ -1637,8 +1637,8 @@ void hostSession(char *line, size_t size)
            vidPid & 0xffff, gNubIrq.src.registers ? nubPath() : "-",
            gArgs.back ? "back to device" : "host kept");
   if (gArgs.back) {
-    appleDown(x);
-    hostEnd(nullptr, sw, true);
+    if (appleDown(x)) hostEnd(nullptr, sw, true);
+    else note("standalone back: Apple stop unconfirmed; refusing backToDevice()");
   }
 }
 
@@ -1807,7 +1807,13 @@ bool liveUp(LiveHost &h, unsigned hintOrientation = 0)
   traceStep(trace::kSwitch);
   if (!hostSwitchLogged(h.sw, hintOrientation)) {
     loanFailure("dwc3-role-switch");
-    if (h.sw.stores) gReturnSafe = hostEnd(nullptr, h.sw, true);
+    if (h.sw.stores) {
+      if (canRollbackSwitch(h.sw)) gReturnSafe = hostEnd(nullptr, h.sw, true);
+      else {
+        gReturnSafe = false;
+        note("hand-off: device halt unconfirmed (stores=%u); refusing backToDevice()", h.sw.stores);
+      }
+    }
     return false;
   }
   gNubPowerInputs.superSpeedActive = !gArgs.utmi && !h.sw.pipeFallback && !utmiAsPipeBits(h.sw.now.qsGeneral);

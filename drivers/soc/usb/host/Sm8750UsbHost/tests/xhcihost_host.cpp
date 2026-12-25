@@ -952,8 +952,14 @@ int main()
     m.deviceCanHalt = false;
     TestHal h{m};
     const SwitchResult sw = hostSwitch(h, HostPolicy());
-    CHECK(!sw.ok && !sw.devHalted && m.glueStores == 0);
+    CHECK(!sw.ok && !sw.devHalted && sw.stores >= 1 && m.glueStores == 0);
+    CHECK(!canRollbackSwitch(sw));
     CHECK(prtcap(m.gctl) == kPrtcapDevice && m.xhciStores == 0);
+    SwitchResult halted = sw;
+    halted.devHalted = true;
+    CHECK(canRollbackSwitch(halted));
+    halted.stores = 0;
+    CHECK(!canRollbackSwitch(halted));
   }
 
   testSwitch();
