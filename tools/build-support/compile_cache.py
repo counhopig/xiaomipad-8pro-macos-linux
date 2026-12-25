@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Shared compile-level cache (ccache and sccache) stored beside the product cache under INPUTS."""
+"""Shared compile-level cache (ccache and sccache) stored beside the product cache."""
+import os
 from pathlib import Path
 
 CCACHE_MAX_SIZE = '8G'
@@ -9,8 +10,8 @@ CONTAINER_ROOT = '/compile-cache'
 
 
 def resolve(inputs):
-    """Return the shared compile cache root under inputs (INPUTS/compile-cache)."""
-    return Path(inputs).resolve() / 'compile-cache'
+    """Keep writable compiler state beside the product cache, even for read-only inputs."""
+    return Path(os.environ.get('PIANO_BUILD_CACHE') or inputs).resolve() / 'compile-cache'
 
 
 def ensure(inputs):

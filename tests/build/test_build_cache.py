@@ -57,10 +57,29 @@ class ProductCacheTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_resolve_is_always_inputs_products(self):
+    def test_default_cache_is_inputs_products(self):
         inputs = self.root / 'inputs'
         inputs.mkdir()
         self.assertEqual(product_cache.resolve(inputs), (inputs / 'products').resolve())
+
+    def test_separate_writable_cache_leaves_inputs_unchanged(self):
+        inputs = self.root / 'inputs'
+        inputs.mkdir()
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        cache = self.root / 'private'
+        archive = self.root / 'mesa.tar'
+        source = self.root / 'source'
+        source.write_bytes(b'archive')
+        pin = dict(filename=archive.name, url=source.as_uri(), sha256=build['digest'](source))
+        with patch.dict(os.environ, PIANO_BUILD_CACHE=str(cache)):
+            self.assertEqual(product_cache.resolve(inputs), cache / 'products')
+            self.assertIn(f'{cache}/compile-cache:/compile-cache', build['compile_cache_args'](inputs))
+            build['stage_file'](pin, inputs, archive)
+            self.assertEqual(archive.read_bytes(), source.read_bytes())
+            self.assertEqual(list(inputs.iterdir()), [])
+        archive.unlink()
+        build['stage_file'](pin, inputs, archive)
+        self.assertEqual((inputs / archive.name).read_bytes(), source.read_bytes())
 
     def test_store_restore_isolation_hardlinks_and_corruption_eviction(self):
         cache = self.root / 'cache'

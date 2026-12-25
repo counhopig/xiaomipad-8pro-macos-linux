@@ -86,7 +86,7 @@ def stage_file(pin, inputs, destination):
             sys.exit(f'{error}\nSupply the pinned input at {source}')
     if digest(destination) != pin['sha256']:
         sys.exit(f'Wrong {pin["filename"]} digest. Supply the pinned input at {source}')
-    if not source.is_file() and inputs.is_dir():
+    if not os.environ.get('PIANO_BUILD_CACHE') and not source.is_file() and inputs.is_dir():
         # Keep the download where every later step and build looks first, so a pin is fetched once.
         shutil.copyfile(destination, source)
 
