@@ -12,7 +12,7 @@
 namespace {
 
 using namespace sm8750usbhost;
-using pianopower::UsbcPresence;
+using sm8750usbc::UsbcPresence;
 
 int gFailures = 0;
 

@@ -75,11 +75,11 @@
 #include "UsbHandoff.h"       // the controller hand-off to Sm8750UsbHost (sm8750-usb-handoff=1)
 #include "UsbCold.h"          // the cold start (sm8750-usb-cold)
 #include "LogCursor.h"        // the console's reader of the kernel log ring
-#include "BtRpmh.h"           // package/Sm8750Bluetooth: one VRM transaction on apps DRV-2 (and PianoKeyboard's CmdDb.h lookup)
+#include <Sm8750BtRpmh.h>    // one VRM transaction on apps DRV-2 (and common/rpmh/CmdDb.h lookup)
 #include "ChargerPmic.h"      // package/Sm8750Power: the PMIC's Type-C block, found read only (only where no other kext reads it)
 #include "Sm8750Irq.h"
 #include <Sm8750UsbSpiMux.h>
-#include "../../power/UsbcWake.h"   // PianoPower's USB-C presence word
+#include <Sm8750UsbcWake.h>   // PianoPower's USB-C presence word
 #include <Sm8750KernelAbi.h>
 #include <Sm8750PowerContract.h>
 #include <Sm8750RpmhAbi.h>
@@ -985,9 +985,9 @@ struct KernelHal {
   bool usbcEmpty(uint32_t *detaches)
   {
     uint32_t w;
-    pianopower::UsbcPresence::read(&w);
-    *detaches = pianopower::UsbcPresence::detaches(w);
-    return pianopower::UsbcPresence::empty(w);
+    sm8750usbc::UsbcPresence::read(&w);
+    *detaches = sm8750usbc::UsbcPresence::detaches(w);
+    return sm8750usbc::UsbcPresence::empty(w);
   }
   // Awake only: in a sleep's kept state the change waits for the wake's takeover to have set the override.
   bool sessionOverride(bool on)
@@ -1748,13 +1748,13 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
     }
   }
   if (gHal.rd(DCTL) & DCTL_RUN_STOP) note("the firmware left RUN_STOP set (DSTS %08x)", gHal.rd(DSTS));
-  static_assert(Gadget<KernelHal>::kRoleUnknown == pianopower::UsbcRole::kUnknown &&
-                Gadget<KernelHal>::kRoleEmpty == pianopower::UsbcRole::kEmpty &&
-                Gadget<KernelHal>::kRoleWallCharger == pianopower::UsbcRole::kWallCharger &&
-                Gadget<KernelHal>::kRoleTypec3Charger == pianopower::UsbcRole::kTypec3Charger &&
-                Gadget<KernelHal>::kRoleDataHost == pianopower::UsbcRole::kDataHost &&
-                Gadget<KernelHal>::kRoleNonPdSink == pianopower::UsbcRole::kNonPdSink &&
-                Gadget<KernelHal>::kRoleOther == pianopower::UsbcRole::kOther,
+  static_assert(Gadget<KernelHal>::kRoleUnknown == sm8750usbc::UsbcRole::kUnknown &&
+                Gadget<KernelHal>::kRoleEmpty == sm8750usbc::UsbcRole::kEmpty &&
+                Gadget<KernelHal>::kRoleWallCharger == sm8750usbc::UsbcRole::kWallCharger &&
+                Gadget<KernelHal>::kRoleTypec3Charger == sm8750usbc::UsbcRole::kTypec3Charger &&
+                Gadget<KernelHal>::kRoleDataHost == sm8750usbc::UsbcRole::kDataHost &&
+                Gadget<KernelHal>::kRoleNonPdSink == sm8750usbc::UsbcRole::kNonPdSink &&
+                Gadget<KernelHal>::kRoleOther == sm8750usbc::UsbcRole::kOther,
                 "UsbcRole constants must match Dwc3Gadget");
   const bool wasWallIdle = gGadget.wallIdle();
   gGadget.bind(&gHal, ports, uint16_t(gArgs.pid), gArgs.trace, net);
@@ -1818,8 +1818,8 @@ bool takeover(bool coldStart, bool restored = false, bool prepared = false)
          gHal.rd(GTXFIFOSIZ0 + 12), gHal.rd(GTXFIFOSIZ0 + 16), gHal.rd(GTXFIFOSIZ0 + 20), gHal.rd(GTXFIFOSIZ0 + 24), gHal.rd(GTXFIFOSIZ0 + 28),
          gHal.rd(GTXFIFOSIZ0 + 32));
   stage(18, "takeover: VBUS/session override");
-  uint32_t wakeRole = pianopower::UsbcRole::kUnknown;
-  if (restored) pianopower::UsbcRole::read(&wakeRole);
+  uint32_t wakeRole = sm8750usbc::UsbcRole::kUnknown;
+  if (restored) sm8750usbc::UsbcRole::read(&wakeRole);
   const bool stayWallIdle = restored && Gadget<KernelHal>::shouldStayWallIdleOnWake(
       gArgs.wallIdle != 0, wasWallIdle, uint8_t(wakeRole));
   if (stayWallIdle) {
@@ -2418,8 +2418,8 @@ void usbThread(void *prepared, wait_result_t)
         continue;
       }
     }
-    uint32_t usbcRole = pianopower::UsbcRole::kUnknown;
-    pianopower::UsbcRole::read(&usbcRole);
+    uint32_t usbcRole = sm8750usbc::UsbcRole::kUnknown;
+    sm8750usbc::UsbcRole::read(&usbcRole);
     const bool wasWallIdle = gGadget.wallIdle();
     const unsigned events = gGadget.poll();
     const bool moved = logPump();

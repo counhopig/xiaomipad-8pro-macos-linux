@@ -6,7 +6,7 @@
 
 namespace {
 
-using namespace pianopower;
+using namespace sm8750usbc;
 
 static int gFailures = 0;
 
@@ -138,7 +138,7 @@ static void testPresence()
 
 static void testUsbcRole()
 {
-    using pianopower::UsbcRole;
+    using sm8750usbc::UsbcRole;
     check(UsbcRole::classify(false, false, false, false, 0, 0) == UsbcRole::kUnknown, "stale disconnected -> unknown");
     check(UsbcRole::classify(false, true, true, true, 3, 0) == UsbcRole::kUnknown, "stale PD wall charger -> unknown");
     check(UsbcRole::classify(true, false, false, false, 0, 0) == UsbcRole::kEmpty, "fresh empty");

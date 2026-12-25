@@ -38,6 +38,8 @@
 #include <kern/thread.h>
 
 namespace pianopower {
+using sm8750usbc::UsbcPresence;
+using sm8750usbc::UsbcRole;
 using sm8750power::ChargeConfigStore;
 using sm8750power::ChargeRequestSnapshot;
 using sm8750power::LifecycleController;
@@ -126,8 +128,8 @@ struct PenLinkState {
     PenHboostBridge bridge;
 };
 static PenLinkState penLink;
-static pianopower::UsbcWakeSlot usbcWake;
-static pianopower::UsbcWakeTracker usbcWakeTracker;
+static sm8750usbc::UsbcWakeSlot usbcWake;
+static sm8750usbc::UsbcWakeTracker usbcWakeTracker;
 static uint32_t gI2c5Busy = 0;
 
 // Serializes shared i2c5 (GPIO 52/53) accesses between Pack A BQ27Z561 and SC8541 probe on piano.
@@ -1741,7 +1743,7 @@ static void worker(void *, wait_result_t) {
             observation = sm8750_usbc_observe(&session.contract, true, ready, now);
             observation.generation = observationGeneration;
             observationPD = session.pd;
-            pianopower::UsbcWakeKey key = {
+            sm8750usbc::UsbcWakeKey key = {
                 observation.ready != 0,
                 observation.valid != 0,
                 session.pd,

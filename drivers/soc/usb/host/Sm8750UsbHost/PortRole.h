@@ -17,7 +17,7 @@
 #include "UsbHostSurvey.h"
 #include "Ucsi.h"
 #include "Sm8750UsbcContract.h"
-#include "../../../power/UsbcWake.h"   // PianoPower's USB-C presence word
+#include <Sm8750UsbcWake.h>   // PianoPower's USB-C presence word
 
 namespace sm8750usbhost {
 
@@ -122,7 +122,7 @@ struct PortSession {
       connected = v.connected;
     }
     if (!presence) return false;
-    const uint32_t n = pianopower::UsbcPresence::detaches(*presence);
+    const uint32_t n = sm8750usbc::UsbcPresence::detaches(*presence);
     const bool detached = counted && n != detaches;
     counted = true;
     detaches = n;

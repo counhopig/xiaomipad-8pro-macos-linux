@@ -2097,7 +2097,7 @@ void portManager(IOService *self)
     // The switch and the loan act on the session's view (PortSession): a status in flight leaves it, a confirmed detach ends the
     // connection.
     uint32_t presence = 0;
-    const bool published = ucsiOn && pianopower::UsbcPresence::read(&presence);
+    const bool published = ucsiOn && sm8750usbc::UsbcPresence::read(&presence);
     const bool detached = session.follow(ready, v, published ? &presence : nullptr);
     if (detached) {
       rs.detached(now);

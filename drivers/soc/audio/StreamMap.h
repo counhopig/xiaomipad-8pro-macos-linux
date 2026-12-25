@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include "PianoAudioBoard.h"
-#include "../wifi/Sm8750Wifi/WifiSmmuWindow.h"
+#include <Sm8750SmmuWindow.h>
 namespace piano {
 using namespace sm8750wifi::iova;
 constexpr unsigned count = sizeof(piano_audio_sids) / sizeof(*piano_audio_sids);
