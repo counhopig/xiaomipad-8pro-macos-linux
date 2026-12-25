@@ -832,6 +832,22 @@ class PrCheckTests(unittest.TestCase):
             self.assertIn('kept/tests/strings_test.py', res.stdout)
             self.assertNotIn('gone/tests', res.stdout)
 
+    def test_host_tests_registry_paths_exist_and_runs_are_unique(self):
+        import collections
+        import tomllib
+        entries = tomllib.loads((REPO / 'tests/host-tests.toml').read_text(encoding='utf-8'))['test']
+        tracked = subprocess.check_output(['git', '-C', str(REPO), 'ls-files'], text=True).splitlines()
+        missing = []
+        runs = collections.defaultdict(list)
+        for entry in entries:
+            runs[entry['run'].strip()].append(entry['name'])
+            for prefix in entry['paths']:
+                if not any(f.startswith(prefix) for f in tracked) and not (REPO / prefix).exists():
+                    missing.append((entry['name'], prefix))
+        self.assertEqual(missing, [], f'stale paths prefixes in tests/host-tests.toml: {missing}')
+        dups = {cmd[:60]: names for cmd, names in runs.items() if len(names) > 1}
+        self.assertEqual(dups, {}, f'duplicate run commands in tests/host-tests.toml: {dups}')
+
 
 if __name__ == '__main__':
     unittest.main()

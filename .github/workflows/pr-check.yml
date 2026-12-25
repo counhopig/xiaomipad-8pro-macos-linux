@@ -5,6 +5,8 @@
 # local build inputs are skipped with a NOTE.
 name: pr-check
 on:
+  push:
+    branches: [main]
   pull_request:
     branches: [main]
     types: [opened, synchronize, reopened, edited]
@@ -16,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
           persist-credentials: false
       - name: Install host test dependencies
@@ -24,17 +26,28 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mtools libssl-dev libfdt-dev
       - name: Fetch the base branch
+        if: github.event_name == 'pull_request'
         env:
           BASE: ${{ github.base_ref }}
         run: git fetch --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE"
       - name: Check
         env:
+          EVENT: ${{ github.event_name }}
           BASE: ${{ github.base_ref }}
+          BEFORE: ${{ github.event.before }}
           BODY: ${{ github.event.pull_request.body }}
         run: |
-          printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
-          checker=tools/pr-check
-          if git show "origin/$BASE:tools/pr-check" > "$RUNNER_TEMP/pr-check" 2>/dev/null; then
-            checker="$RUNNER_TEMP/pr-check"
+          if [ "$EVENT" = "pull_request" ]; then
+            printf '%s\n' "$BODY" > "$RUNNER_TEMP/body.md"
+            checker=tools/pr-check
+            if git show "origin/$BASE:tools/pr-check" > "$RUNNER_TEMP/pr-check" 2>/dev/null; then
+              checker="$RUNNER_TEMP/pr-check"
+            fi
+            python3 "$checker" --base "origin/$BASE" --pr-body "$RUNNER_TEMP/body.md"
+          else
+            base="$BEFORE"
+            if [ -z "$base" ] || [ "$base" = "0000000000000000000000000000000000000000" ]; then
+              base="HEAD~1"
+            fi
+            python3 tools/pr-check --base "$base"
           fi
-          python3 "$checker" --base "origin/$BASE" --pr-body "$RUNNER_TEMP/body.md"

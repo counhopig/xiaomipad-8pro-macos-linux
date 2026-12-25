@@ -92,26 +92,38 @@ def markdown_files():
     listed = subprocess.run(['git', '-C', ROOT, 'ls-files', '-co', '--exclude-standard', '*.md'],
                             capture_output=True, text=True, check=True).stdout.split()
     # A tree imported from upstream (ORIGIN.toml at its root) keeps its Markdown as upstream wrote it.
-    imported = {path.parent for path in ROOT.glob('drivers/**/ORIGIN.toml')}
+    imported = {path.parent for path in ROOT.glob('**/ORIGIN.toml') if '.git' not in path.parts}
     return sorted(ROOT / name for name in set(listed)
                   if (ROOT / name).is_file() and imported.isdisjoint((ROOT / name).parents))
 
 
+GITHUB_RELATIVE_PREFIXES = ('../../issues', '../../pulls', '../../releases', '../../discussions',
+                            '../../blob/', '../../tree/')
+
+
+def is_github_relative(target):
+    path, _, _ = target.partition('#')
+    return any(path == prefix or path.startswith(prefix + '/') or (prefix.endswith('/') and path.startswith(prefix))
+               for prefix in GITHUB_RELATIVE_PREFIXES)
+
+
 def resolve(doc, target):
-    """Repository-relative (path, anchor) of a link, or None for a link that leaves the repository."""
+    """Repository-relative (path, anchor) of a link, or None for an external or allowed GitHub-relative link."""
     if re.match(r'^[a-z][a-z0-9+.-]*:', target, re.I) or target.startswith('//'):
         return None
     path, _, anchor = target.partition('#')
     resolved = (doc.path.parent / path).resolve() if path else doc.path
     if not resolved.is_relative_to(ROOT):
-        return None     # GitHub-relative pages such as ../../issues
+        if is_github_relative(target):
+            return None
+        return None, f'link escapes repository: {target}'
     return resolved.relative_to(ROOT).as_posix(), anchor
 
 
 def normal(doc, target):
     """A link target in a form shared by both languages: no anchor, X.en.md written as X.md."""
     place = resolve(doc, target)
-    if place is None:
+    if place is None or place[0] is None:
         return target
     return re.sub(r'\.en\.md$', '.md', place[0])
 
@@ -135,9 +147,13 @@ def numbered(path, title):
 def rule_errors():
     """CONTRIBUTING.md and CONTRIBUTING.en.md must agree on the number of items in each numbered list of RULES."""
     found = {name: [numbered(ROOT / name, title) for title in titles] for name, titles in RULES.items()}
-    if any(None in lists for lists in found.values()):
-        return []
     errors = []
+    for name, lists in found.items():
+        for title, items in zip(RULES[name], lists):
+            if items is None:
+                errors.append(f'{name}: missing expected heading "{title}"')
+    if errors:
+        return errors
     for index, kind in enumerate(RULES['CONTRIBUTING.en.md']):
         counts = {name: len(lists[index]) for name, lists in found.items()}
         if len(set(counts.values())) > 1:
@@ -159,6 +175,9 @@ def main():
                 continue
             path, anchor = place
             where = f'{doc.rel}:{line}'
+            if path is None:
+                errors.append(f'{where}: {anchor}')
+                continue
             if not (ROOT / path).exists():
                 (pending if image else errors).append(f'{where}: missing {"image" if image else "link target"} {target}')
                 continue
