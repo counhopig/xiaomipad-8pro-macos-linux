@@ -237,6 +237,56 @@ class PersistNvram(unittest.TestCase):
                 self.assertEqual((db / 'session').read_text(), 'old-boot\n')
                 self.assertFalse((root / 'restored').exists())
 
+    def test_interrupted_startup_restore_keeps_saved_nvram(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            db = root / 'db/piano-persist'
+            db.mkdir(parents=True)
+            (db / 'named').touch()
+            (db / 'session').write_text('old-boot\n')
+            (db / 'nvram-boot.txt').write_text(self.baseline)
+            (db / 'nvram.txt').write_text('test_var\tkeep-me\n')
+            (root / 'live-nvram').write_text(self.baseline)
+            stubs = {
+                'sysctl': 'echo this-boot',
+                'nvram': (
+                    'if [ "$1" = -f ]; then\n'
+                    '  key=$(cut -f1 "$2")\n'
+                    '  grep -v "^${key}\t" live-nvram > live-nvram.new || true\n'
+                    '  cat "$2" >> live-nvram.new\n'
+                    '  mv live-nvram.new live-nvram\n'
+                    '  if [ -f crash-after-restore ]; then\n'
+                    '    rm -f crash-after-restore\n'
+                    '    kill -KILL "$PPID"\n'
+                    '  fi\n'
+                    '  exit 0\n'
+                    'fi\n'
+                    'cat live-nvram\n'
+                ),
+                'sleep': 'kill -TERM "$PPID"',
+            }
+            for name, body in stubs.items():
+                cmd = root / name
+                cmd.write_text('#!/bin/sh\n' + body + '\n')
+                cmd.chmod(0o755)
+            (root / 'crash-after-restore').touch()
+            script = root / 'persist.sh'
+            script.write_text(rewrite_script(root, root))
+
+            # First run captures baseline, restores test_var into live NVRAM, then crashes before writing session.
+            first = subprocess.run(['/bin/sh', str(script)], cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(first.returncode, 0)
+            self.assertEqual((db / 'session').read_text(), 'old-boot\n')
+            self.assertIn('test_var\tkeep-me\n', (root / 'live-nvram').read_text())
+            self.assertEqual((db / 'nvram-boot.txt').read_text(), self.baseline)
+
+            # Second run in the same boot must reuse the recorded baseline and keep test_var across save().
+            second = subprocess.run(['/bin/sh', str(script)], cwd=root, capture_output=True, text=True, timeout=10)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual((db / 'session').read_text(), 'this-boot\n')
+            self.assertEqual((db / 'nvram-boot.txt').read_text(), self.baseline)
+            self.assertEqual((db / 'nvram.txt').read_text(), 'test_var\tkeep-me\n')
+
 
 if __name__ == '__main__':
     unittest.main()

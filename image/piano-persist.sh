@@ -49,10 +49,18 @@ save() {
 # A new boot: record what the loader and kernel set, then put back what earlier boots kept.
 session=$(/usr/sbin/sysctl -n kern.bootsessionuuid 2>/dev/null)
 if [ "$session" != "$(/bin/cat "$dir/session" 2>/dev/null)" ]; then
-    if ! current > "$baseline.new" || ! /bin/mv -f "$baseline.new" "$baseline"; then
-        /bin/rm -f "$baseline.new"
-        say "could not capture boot NVRAM"
-        exit 1
+    if [ "$session" != "$(/bin/cat "$dir/baseline-session" 2>/dev/null)" ] || [ ! -f "$baseline" ]; then
+        if ! current > "$baseline.new" || ! /bin/mv -f "$baseline.new" "$baseline"; then
+            /bin/rm -f "$baseline.new"
+            say "could not capture boot NVRAM"
+            exit 1
+        fi
+        if ! printf '%s\n' "$session" > "$dir/baseline-session.new" ||
+            ! /bin/mv -f "$dir/baseline-session.new" "$dir/baseline-session"; then
+            /bin/rm -f "$dir/baseline-session.new"
+            say "could not record baseline session"
+            exit 1
+        fi
     fi
     if [ -s "$saved" ]; then
         keep < "$saved" > "$dir/restore.txt" || exit 1
