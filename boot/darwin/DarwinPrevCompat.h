@@ -259,6 +259,14 @@ static inline BOOLEAN dpc_prev_bundle_compatible_volume(EFI_HANDLE volume_handle
         return FALSE;
     }
 
+    EFI_FILE_PROTOCOL *prev_bin = NULL;
+    if (EFI_ERROR(root->Open(root, &prev_bin, (CHAR16 *)DARWIN_PREV_BUNDLE_PATH, EFI_FILE_MODE_READ, 0)) ||
+        prev_bin == NULL) {
+        root->Close(root);
+        return FALSE;
+    }
+    prev_bin->Close(prev_bin);
+
     UINT8 version_buf[DARWIN_VERSION_MAX_BYTES];
     UINT8 prev_id_buf[DARWIN_PREV_ID_MAX_BYTES];
     UINTN version_len = 0;

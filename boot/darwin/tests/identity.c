@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wchar.h>
 
 typedef uint8_t UINT8;
 typedef uint16_t UINT16;
@@ -629,11 +630,242 @@ static void test_prev_bundle_compatibility(void)
     assert(darwin_prev_bundle_compatible((const UINT8 *)kNestedDecoyThenRoot, strlen(kNestedDecoyThenRoot), (const UINT8 *)kShaLower, strlen(kShaLower)));
 }
 
+/* Mock UEFI environment to exercise the real dpc_prev_bundle_compatible_volume() contract. */
+typedef uint64_t EFI_STATUS;
+typedef void *EFI_HANDLE;
+typedef wchar_t CHAR16;
+#define CONST const
+#define EFI_SUCCESS           0ULL
+#define EFI_NOT_FOUND         0x800000000000000EULL
+#define EFI_END_OF_FILE       0x800000000000001FULL
+#define EFI_BAD_BUFFER_SIZE   0x8000000000000004ULL
+#define EFI_ERROR(s)          (((s) & 0x8000000000000000ULL) != 0)
+#define EFI_FILE_MODE_READ    0x0000000000000001ULL
+#define MAX_UINT64            UINT64_MAX
+
+typedef struct {
+    UINT32 Data1;
+    UINT16 Data2;
+    UINT16 Data3;
+    UINT8  Data4[8];
+} MOCK_EFI_GUID;
+
+static const MOCK_EFI_GUID gEfiSimpleFileSystemProtocolGuid = {0};
+
+typedef struct MOCK_EFI_FILE_PROTOCOL EFI_FILE_PROTOCOL;
+struct MOCK_EFI_FILE_PROTOCOL {
+    EFI_STATUS (*Open)(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **out, CHAR16 *path, UINT64 mode, UINT64 attrs);
+    EFI_STATUS (*Close)(EFI_FILE_PROTOCOL *self);
+    EFI_STATUS (*SetPosition)(EFI_FILE_PROTOCOL *self, UINT64 pos);
+    EFI_STATUS (*GetPosition)(EFI_FILE_PROTOCOL *self, UINT64 *pos);
+    EFI_STATUS (*Read)(EFI_FILE_PROTOCOL *self, UINTN *buf_size, VOID *buf);
+    const UINT8 *data;
+    UINTN len;
+    UINTN pos;
+};
+
+typedef struct {
+    EFI_STATUS (*OpenVolume)(void *self, EFI_FILE_PROTOCOL **root);
+} EFI_SIMPLE_FILE_SYSTEM_PROTOCOL;
+
+typedef struct {
+    EFI_STATUS (*HandleProtocol)(EFI_HANDLE handle, const MOCK_EFI_GUID *guid, VOID **iface);
+} MOCK_BOOT_SERVICES;
+
+static struct {
+    BOOLEAN has_prev_bin;
+    BOOLEAN prev_bin_null_on_success;
+    const char *version_data;
+    const char *prev_id_data;
+    int open_handles;
+    int open_prev_bin_calls;
+    int open_version_calls;
+    int open_prev_id_calls;
+    EFI_FILE_PROTOCOL root;
+    EFI_FILE_PROTOCOL prev_bin_file;
+    EFI_FILE_PROTOCOL version_file;
+    EFI_FILE_PROTOCOL prev_id_file;
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL fs;
+} gMockEsp;
+
+static EFI_STATUS mock_file_close(EFI_FILE_PROTOCOL *self)
+{
+    (void)self;
+    assert(gMockEsp.open_handles > 0);
+    --gMockEsp.open_handles;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS mock_file_set_pos(EFI_FILE_PROTOCOL *self, UINT64 pos)
+{
+    if (pos == MAX_UINT64) {
+        self->pos = self->len;
+    } else if (pos <= self->len) {
+        self->pos = (UINTN)pos;
+    } else {
+        return EFI_END_OF_FILE;
+    }
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS mock_file_get_pos(EFI_FILE_PROTOCOL *self, UINT64 *pos)
+{
+    *pos = (UINT64)self->pos;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS mock_file_read(EFI_FILE_PROTOCOL *self, UINTN *buf_size, VOID *buf)
+{
+    UINTN avail = self->len - self->pos;
+    UINTN n = *buf_size < avail ? *buf_size : avail;
+    if (n > 0) {
+        memcpy(buf, self->data + self->pos, n);
+        self->pos += n;
+    }
+    *buf_size = n;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS mock_root_open(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **out, CHAR16 *path, UINT64 mode, UINT64 attrs)
+{
+    (void)self;
+    (void)attrs;
+    assert(mode == EFI_FILE_MODE_READ);
+    *out = NULL;
+    if (wcscmp(path, L"\\EFI\\DARWIN\\BOOT.PREV.BIN") == 0) {
+        ++gMockEsp.open_prev_bin_calls;
+        if (!gMockEsp.has_prev_bin) {
+            return EFI_NOT_FOUND;
+        }
+        if (gMockEsp.prev_bin_null_on_success) {
+            return EFI_SUCCESS;
+        }
+        gMockEsp.prev_bin_file.pos = 0;
+        *out = &gMockEsp.prev_bin_file;
+        ++gMockEsp.open_handles;
+        return EFI_SUCCESS;
+    }
+    if (wcscmp(path, L"\\EFI\\DARWIN\\VERSION") == 0) {
+        ++gMockEsp.open_version_calls;
+        if (!gMockEsp.version_data) {
+            return EFI_NOT_FOUND;
+        }
+        gMockEsp.version_file.data = (const UINT8 *)gMockEsp.version_data;
+        gMockEsp.version_file.len = strlen(gMockEsp.version_data);
+        gMockEsp.version_file.pos = 0;
+        *out = &gMockEsp.version_file;
+        ++gMockEsp.open_handles;
+        return EFI_SUCCESS;
+    }
+    if (wcscmp(path, L"\\EFI\\DARWIN\\BOOT.PREV.ID") == 0) {
+        ++gMockEsp.open_prev_id_calls;
+        if (!gMockEsp.prev_id_data) {
+            return EFI_NOT_FOUND;
+        }
+        gMockEsp.prev_id_file.data = (const UINT8 *)gMockEsp.prev_id_data;
+        gMockEsp.prev_id_file.len = strlen(gMockEsp.prev_id_data);
+        gMockEsp.prev_id_file.pos = 0;
+        *out = &gMockEsp.prev_id_file;
+        ++gMockEsp.open_handles;
+        return EFI_SUCCESS;
+    }
+    return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS mock_open_volume(void *self, EFI_FILE_PROTOCOL **root)
+{
+    (void)self;
+    *root = &gMockEsp.root;
+    ++gMockEsp.open_handles;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS mock_handle_protocol(EFI_HANDLE handle, const MOCK_EFI_GUID *guid, VOID **iface)
+{
+    (void)guid;
+    if (handle == NULL) {
+        return EFI_NOT_FOUND;
+    }
+    *iface = &gMockEsp.fs;
+    return EFI_SUCCESS;
+}
+
+static MOCK_BOOT_SERVICES gMockBs = { mock_handle_protocol };
+static MOCK_BOOT_SERVICES *gBS = &gMockBs;
+
+#undef DARWIN_IDENTITY_HOST_TEST
+#define DARWIN_PREV_COMPAT_UEFI 1
+#include "DarwinPrevCompat.h"
+
+static void mock_esp_reset(BOOLEAN has_prev_bin, const char *version_data, const char *prev_id_data)
+{
+    memset(&gMockEsp, 0, sizeof(gMockEsp));
+    gMockEsp.has_prev_bin = has_prev_bin;
+    gMockEsp.version_data = version_data;
+    gMockEsp.prev_id_data = prev_id_data;
+    gMockEsp.root.Open = mock_root_open;
+    gMockEsp.root.Close = mock_file_close;
+    gMockEsp.prev_bin_file.Close = mock_file_close;
+    gMockEsp.prev_bin_file.SetPosition = mock_file_set_pos;
+    gMockEsp.prev_bin_file.GetPosition = mock_file_get_pos;
+    gMockEsp.prev_bin_file.Read = mock_file_read;
+    gMockEsp.version_file = gMockEsp.prev_bin_file;
+    gMockEsp.prev_id_file = gMockEsp.prev_bin_file;
+    gMockEsp.fs.OpenVolume = mock_open_volume;
+}
+
+static void test_prev_bundle_compatible_volume(void)
+{
+    static const char kVersion[] =
+        "{\"root_code_sha256\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}";
+    static const char kMatchId[] =
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n";
+    static const char kMismatchId[] =
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+    int dummy_vol = 1;
+    EFI_HANDLE vol = &dummy_vol;
+
+    assert(!dpc_prev_bundle_compatible_volume(NULL));
+
+    // Missing BOOT.PREV.BIN with matching VERSION + BOOT.PREV.ID must fail before reading them.
+    mock_esp_reset(FALSE, kVersion, kMatchId);
+    assert(!dpc_prev_bundle_compatible_volume(vol));
+    assert(gMockEsp.open_prev_bin_calls == 1);
+    assert(gMockEsp.open_version_calls == 0);
+    assert(gMockEsp.open_prev_id_calls == 0);
+    assert(gMockEsp.open_handles == 0);
+
+    // EFI_SUCCESS with NULL file handle must fail cleanly without leaking root.
+    mock_esp_reset(TRUE, kVersion, kMatchId);
+    gMockEsp.prev_bin_null_on_success = TRUE;
+    assert(!dpc_prev_bundle_compatible_volume(vol));
+    assert(gMockEsp.open_handles == 0);
+
+    // Present + matching -> TRUE, zero leaked handles.
+    mock_esp_reset(TRUE, kVersion, kMatchId);
+    assert(dpc_prev_bundle_compatible_volume(vol));
+    assert(gMockEsp.open_prev_bin_calls == 1);
+    assert(gMockEsp.open_version_calls == 1);
+    assert(gMockEsp.open_prev_id_calls == 1);
+    assert(gMockEsp.open_handles == 0);
+
+    // Present + mismatch -> FALSE, zero leaked handles.
+    mock_esp_reset(TRUE, kVersion, kMismatchId);
+    assert(!dpc_prev_bundle_compatible_volume(vol));
+    assert(gMockEsp.open_handles == 0);
+
+    // Present + missing BOOT.PREV.ID -> FALSE, zero leaked handles.
+    mock_esp_reset(TRUE, kVersion, NULL);
+    assert(!dpc_prev_bundle_compatible_volume(vol));
+    assert(gMockEsp.open_handles == 0);
+}
+
 int main(int argc, char **argv)
 {
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();
     test_prev_bundle_compatibility();
+    test_prev_bundle_compatible_volume();
     return 0;
 }
