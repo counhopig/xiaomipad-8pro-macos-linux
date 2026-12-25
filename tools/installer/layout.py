@@ -107,8 +107,9 @@ def parse(text):
                        field(r'Partition unique GUID: ([A-Fa-f0-9-]+)', info).upper(),
                        field(r'Attribute flags: ([A-Fa-f0-9]+)', info))
     # Recorded lsblk output can supply identities for the protected prefix.
+    disk_name = re.escape(Path(CFG['disk']).name)
     for line in text.splitlines():
-        m = re.search(r'\b(sda\d+)\s+\d+\s+4096\s+(\S+)\s+([a-fA-F0-9-]{36})\s+([a-fA-F0-9-]{36})', line)
+        m = re.search(rf'\b({disk_name}\d+)\s+\d+\s+4096\s+(\S+)\s+([a-fA-F0-9-]{{36}})\s+([a-fA-F0-9-]{{36}})', line)
         if m and m[2] not in infos:
             infos[m[2]] = (m[3].upper(), m[4].upper(), '0000000000000000')
     parts = []
@@ -140,7 +141,7 @@ def validate(table):
         need(data.last == table.last, 'Unrecognized stock userdata length')
         return 'stock'
     macos = [ESP_NAME, NVRAM_NAME, MACOS_NAME]
-    need(names in [['linux_rootfs', 'linux_data'], macos, ['linux_rootfs', 'linux_data', *macos]],
+    need(names in [[LINUX_ROOTFS_NAME, 'linux_data'], macos, [LINUX_ROOTFS_NAME, 'linux_data', *macos]],
          'Unrecognized partition layout')
     need(data.size % GIB == 0 and CFG['android_gib'] * GIB <= data.size,
          'Unrecognized Android allocation')
@@ -151,15 +152,15 @@ def validate(table):
         need(part.first % ALIGN == 0, f'Unaligned {part.name}')
         if i:
             need(part.first == tail[i-1].last + 1, 'Gaps in system allocation')
-    if names[0] == 'linux_rootfs':
+    if names[0] == LINUX_ROOTFS_NAME:
         need(tail[0].size == CFG['linux_root_gib'] * GIB, 'Unexpected Linux root size')
-    if 'macos_esp' in names:
-        need(table.part('macos_esp').size == GIB, 'Unexpected ESP size')
+    if ESP_NAME in names:
+        need(table.part(ESP_NAME).size == GIB, 'Unexpected ESP size')
         need(table.part(NVRAM_NAME).size == CFG['macos_nvram_mib'] * MIB, 'Unexpected NVRAM size')
         need(table.part(MACOS_NAME).size >= CFG['macos_gib'] * GIB, 'Unexpected macOS size')
-    if names == ['linux_rootfs', 'linux_data']:
+    if names == [LINUX_ROOTFS_NAME, 'linux_data']:
         return 'linux'
-    if names[0] == 'linux_rootfs':
+    if names[0] == LINUX_ROOTFS_NAME:
         need(table.part('linux_data').size >= ALIGN * SECTOR, 'Unrecognized three-system allocation')
         return 'linux-macos'
     return 'macos'
@@ -192,11 +193,11 @@ def plan(table, layout, disk_bytes, *, android_gib=None, linux_gib=None):
             linux_blocks = align(linux_gib * GIB // SECTOR)
         else:
             linux_blocks = ((table.last + 1 - cursor + ALIGN) // (2 * ALIGN)) * ALIGN
-        add('linux_rootfs', root_blocks)
+        add(LINUX_ROOTFS_NAME, root_blocks)
         add('linux_data', linux_blocks - root_blocks)
     else:
         need(linux_gib is None, '--linux-gib applies only to layouts with Linux')
-    add('macos_esp', GIB // SECTOR)
+    add(ESP_NAME, GIB // SECTOR)
     add(NVRAM_NAME, nvram_bytes // SECTOR)
     add(MACOS_NAME, table.last + 1 - cursor)
     need(parts[-1].size >= CFG['macos_gib'] * GIB, f'The macos partition needs at least {CFG["macos_gib"]} GiB')

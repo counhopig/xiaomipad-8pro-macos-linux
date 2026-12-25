@@ -773,6 +773,32 @@ class Installer:
             return
         raise TimeoutError(f'Timed out waiting for slot-A fastboot after {timeout} s')
 
+    def _run_uefi_trial(self, esp_device, *, systems, trial_toml_name, prefix='',
+                        reconnect=False, timeout_message):
+        """Write a temporary trial menu, clear SDAM boot state with a fresh nonce, RAM-boot UEFI, and check health."""
+        trial_toml = self.work / trial_toml_name
+        trial_toml.write_text(
+            prefix + menu_config.generate_unixnu_toml(
+                systems,
+                board_config=self.board_toml,
+                macos=menu_config.MacosEntry(args=f'{TRIAL_BOOT_ARGS} piano-reset-to=bootloader'),
+            ),
+            encoding='utf-8',
+        )
+        if reconnect:
+            self.reconnect()
+        self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp_device)
+        nonce = trial_nonce()
+        self.channel.run(f'installer-device clear-boot-state {nonce}')
+        self.channel.reboot_bootloader()
+        need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
+        try:
+            self.trial_uefi()
+        except TimeoutError as exc:
+            raise TimeoutError(timeout_message(exc)) from None
+        report = self.channel.run('installer-device check-default-boot')
+        return trial_healthy(report, expected_nonce=nonce), report
+
     def verify_boot_target(self, table, boot_target):
         """Trial the bundle UEFI in RAM. Bind the result to the unchanged host target for readback.
 
@@ -780,37 +806,21 @@ class Installer:
         """
         esp = CFG['disk'] + str(table.part('macos_esp').number)
         boot_sha = digest(boot_target)
-        trial_args = f'{TRIAL_BOOT_ARGS} piano-reset-to=bootloader'
-        trial_toml = self.work / 'unixnu-trial.toml'
-        trial_toml.write_text(
-            menu_config.generate_unixnu_toml(
-                LAYOUT_SYSTEMS[self.args.layout],
-                board_config=self.board_toml,
-                macos=menu_config.MacosEntry(args=trial_args),
-            ),
-            encoding='utf-8',
-        )
-        self.reconnect()
-        self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp)
-        nonce = trial_nonce()
-        self.channel.run(f'installer-device clear-boot-state {nonce}')
-        self.channel.reboot_bootloader()
-        need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-
         resume_cmd = self.resume_command()
-        try:
-            self.trial_uefi()
-        except TimeoutError as exc:
-            raise TimeoutError(
+        healthy, report = self._run_uefi_trial(
+            esp,
+            systems=LAYOUT_SYSTEMS[self.args.layout],
+            trial_toml_name='unixnu-trial.toml',
+            reconnect=True,
+            timeout_message=lambda exc: (
                 f'RAM UEFI trial did not return ({exc}); '
                 'boot_a was NOT written. The tablet is stopped either in the '
                 'UniXNU menu, inside macOS (if the timed reset did not fire), or in the RAM installer if its USB '
                 'serial did not enumerate. Force a reboot to bootloader fastboot and run:\n  '
                 f'{resume_cmd}'
-            ) from None
-        report = self.channel.run('installer-device check-default-boot')
+            ),
+        )
         (self.work / 'trial-boot-report.log').write_text(report, encoding='utf-8')
-        healthy = trial_healthy(report, expected_nonce=nonce)
         try:
             self.install_files([(self.kept_menu() or self.file('unixnu_toml'), MENU)], esp)
             if not healthy:
@@ -1337,29 +1347,17 @@ class Installer:
 
         if boot_target is not None:
             want_boot_sha = digest(boot_target)
-            trial_systems = LAYOUT_SYSTEMS[self.manifest['layout']]
-            trial_toml = self.work / 'unixnu-update-trial.toml'
-            trial_toml.write_text(
-                '# piano-update-trial\n' + menu_config.generate_unixnu_toml(
-                    trial_systems,
-                    board_config=self.board_toml,
-                    macos=menu_config.MacosEntry(args=TRIAL_BOOT_ARGS + " piano-reset-to=bootloader"),
+            recovery = (f'Restore {backup / "unixnu.toml"} to {MENU}' if has_toml else f'Remove {MENU}')
+            healthy, _ = self._run_uefi_trial(
+                esp_device,
+                systems=LAYOUT_SYSTEMS[self.manifest['layout']],
+                trial_toml_name='unixnu-update-trial.toml',
+                prefix='# piano-update-trial\n',
+                timeout_message=lambda exc: (
+                    f'UEFI trial did not return ({exc}). boot_a is unchanged. '
+                    f'{recovery} on macos_esp before retrying. ESP backups are in {backup}.'
                 ),
-                encoding='utf-8',
             )
-            self.install_files([(trial_toml, 'EFI/UniXNU/unixnu.toml')], esp_device)
-            nonce = trial_nonce()
-            self.channel.run(f'installer-device clear-boot-state {nonce}')
-            self.channel.reboot_bootloader()
-            need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
-            try:
-                self.trial_uefi()
-            except TimeoutError as exc:
-                recovery = (f'Restore {backup / "unixnu.toml"} to {MENU}' if has_toml else f'Remove {MENU}')
-                raise TimeoutError(f'UEFI trial did not return ({exc}). boot_a is unchanged. '
-                                   f'{recovery} on macos_esp before retrying. ESP backups are in {backup}.') from None
-            report = self.channel.run('installer-device check-default-boot')
-            healthy = trial_healthy(report, expected_nonce=nonce)
             esp = self._esp(esp_device)
             restore_or_remove_trial_menu(
                 esp, MENU, has_toml=has_toml, backup_menu_path=backup / 'unixnu.toml',

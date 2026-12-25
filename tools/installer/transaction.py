@@ -23,6 +23,12 @@ _HEX_CHARS = frozenset('0123456789abcdefABCDEF')
 
 
 def is_sha256_hex(value):
+    """Accept 64-char ASCII hex digests (including uppercase) so callers can normalize with .lower().
+
+    Internal cache/manifest producers (product_cache.py, release_manifest.py, installer-pack) emit and
+    require lowercase; update transactions accept uppercase external BOOT.PREV.ID/manifest inputs and
+    normalize every stored/compared digest to lowercase.
+    """
     return isinstance(value, str) and len(value) == 64 and all(c in _HEX_CHARS for c in value)
 
 
