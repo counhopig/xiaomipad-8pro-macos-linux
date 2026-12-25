@@ -44,11 +44,10 @@
 #include "../../../boot/stage0/handoff.h"
 #include "BootInventory.h"
 #include <Sm8750PowerContract.h>
+#include <Sm8750SdamAbi.h>
 #include "../privilege/CallerPrivilege.h"
 
 extern "C" {
-int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
-int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
 int kernel_sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size_t newlen);
 }
 
@@ -265,11 +264,8 @@ void PianoBootMailbox::systemWillShutdown(IOOptionBits specifier)
 
 int PianoBootMailbox::writeRestartReasonLocked(uint8_t reason)
 {
-    uint8_t oldVal = 0;
-    int err = sm8750_sdam_read8(kRestartReasonPpid, kRestartReasonReg, &oldVal);
-    if (err != 0) return err;
-    const uint8_t newVal = piano_boot_encode_restart_reason(oldVal, reason);
-    return sm8750_sdam_write8(kRestartReasonPpid, kRestartReasonReg, newVal);
+    return sm8750_sdam_update8(kRestartReasonPpid, kRestartReasonReg, 0xfeu,
+                               piano_boot_encode_restart_reason(0u, reason));
 }
 
 void PianoBootMailbox::publishPendingLocked()
