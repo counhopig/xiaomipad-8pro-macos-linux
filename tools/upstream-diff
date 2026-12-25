@@ -6,8 +6,8 @@
 
 MODULE is a directory holding an ORIGIN.toml (drivers/soc/usb/host), or the end of its path when only one tree
 ends so (gpu, usb/host). COMMIT is the upstream revision to compare with, by default the upstream default branch.
-The tree holds each upstream path of ORIGIN.toml without its leading package/, so the diff is printed with the
-paths of this repository. --apply merges it three-way into the working tree and the index (git apply --3way: the
+Upstream paths are relative to source_root, or stripped of package/ for legacy imports. An optional exclude
+list keeps board-owned inputs out of an imported directory. --apply merges it three-way into the working tree and the index (git apply --3way: the
 import commit holds the upstream files it starts from) and records COMMIT in ORIGIN.toml; conflicts are left
 marked for review. The upstream revisions are fetched from the URL of ORIGIN.toml, or read from --repo.
 """
@@ -27,7 +27,7 @@ def git(cwd, *args, **kwargs):
 
 def find_tree(name):
     name = name.strip('/')
-    trees = [p.parent.relative_to(ROOT).as_posix() for top in ('drivers', 'userland')
+    trees = [p.parent.relative_to(ROOT).as_posix() for top in ('drivers', 'userland', 'tests')
              for p in ROOT.glob(top + '/**/ORIGIN.toml')]
     found = [t for t in trees if t == name or t.endswith('/' + name)]
     if len(found) != 1:
@@ -58,9 +58,11 @@ def main():
     new = git(repo, 'rev-parse', '--verify', args.commit + '^{commit}', text=True).strip()
     patch = b''
     for path in origin['paths']:
-        relative = ['--relative=package'] if path.startswith('package/') else []
+        prefix = origin.get('source_root', 'package' if path.startswith('package/') else '')
+        relative = [f'--relative={prefix}'] if prefix else []
+        excluded = [f':(exclude,literal){name}' for name in origin.get('exclude', [])]
         patch += git(repo, 'diff', '--binary', '--full-index', *relative, f'--src-prefix=a/{tree}/',
-                     f'--dst-prefix=b/{tree}/', origin['commit'], new, '--', path)
+                     f'--dst-prefix=b/{tree}/', origin['commit'], new, '--', path, *excluded)
     if not args.apply:
         print(f'# {tree}: upstream {origin["commit"][:12]}..{new[:12]}', flush=True)
         if patch:
