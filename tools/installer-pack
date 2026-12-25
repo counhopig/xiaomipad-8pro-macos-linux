@@ -312,8 +312,16 @@ def main():
         build_params['android_gib'] = args.android_gib
     if args.linux_gib is not None:
         build_params['linux_gib'] = args.linux_gib
-    precomputed = {entry['name']: {'size': entry['bytes'], 'sha256': entry['sha256']}
-                   for entry in files.values()}
+    precomputed = {}
+    for entry in files.values():
+        st = (out / entry['name']).stat()
+        precomputed[entry['name']] = {
+            'size': entry['bytes'],
+            'sha256': entry['sha256'],
+            'mtime_ns': st.st_mtime_ns,
+            'dev': st.st_dev,
+            'ino': st.st_ino,
+        }
     release_manifest = runpy.run_path(str(REPO / 'tools/build-support/release_manifest.py'))
     release_manifest['write_release_manifest'](
         out,

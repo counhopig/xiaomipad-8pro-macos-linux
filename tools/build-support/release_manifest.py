@@ -152,12 +152,19 @@ def build_release_manifest(directory, files, *, version=None, revision=None, boa
         rel, full = _resolve_rel_path(base, base_resolved, item)
         if rel in skipped:
             continue
-        size = full.stat().st_size
+        st = full.stat()
+        size = st.st_size
         cached = precomputed.get(rel) if precomputed else None
         if (isinstance(cached, dict)
                 and type(cached.get('size')) is int
                 and cached['size'] >= 0
                 and cached['size'] == size
+                and type(cached.get('mtime_ns')) is int
+                and cached['mtime_ns'] == st.st_mtime_ns
+                and type(cached.get('dev')) is int
+                and cached['dev'] == st.st_dev
+                and type(cached.get('ino')) is int
+                and cached['ino'] == st.st_ino
                 and _is_sha256_hex(cached.get('sha256'))):
             sha = cached['sha256']
         else:

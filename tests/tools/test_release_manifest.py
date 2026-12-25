@@ -227,6 +227,37 @@ class ReleaseManifestTest(unittest.TestCase):
             )
             self.assertEqual(rebuilt['files']['BOOT.BIN'], {'size': boot_size, 'sha256': boot_sha})
 
+        # Reject precomputed entries missing stat identity or invalidated by same-length mutation.
+        boot_path = rel / 'BOOT.BIN'
+        st = boot_path.stat()
+        bogus = '0' * 64
+        for stale_pre in (
+            {'BOOT.BIN': {'size': boot_size, 'sha256': bogus}},
+            {'BOOT.BIN': {'size': boot_size, 'mtime_ns': st.st_mtime_ns - 1, 'dev': st.st_dev, 'ino': st.st_ino, 'sha256': bogus}},
+        ):
+            rebuilt = RM['build_release_manifest'](
+                rel, ['BOOT.BIN'],
+                version='1.1.0', revision='abc123def456', board='piano',
+                built_utc='2026-01-01T00:00:00Z', precomputed=stale_pre,
+            )
+            self.assertEqual(rebuilt['files']['BOOT.BIN'], {'size': boot_size, 'sha256': boot_sha})
+
+        # Same-length in-place mutation invalidates precomputed digest.
+        old_bytes = boot_path.read_bytes()
+        mutated = bytes([old_bytes[0] ^ 0xFF]) + old_bytes[1:]
+        assert len(mutated) == len(old_bytes)
+        boot_path.write_bytes(mutated)
+        os.utime(boot_path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+        rebuilt = RM['build_release_manifest'](
+            rel, ['BOOT.BIN'],
+            version='1.1.0', revision='abc123def456', board='piano',
+            built_utc='2026-01-01T00:00:00Z',
+            precomputed={'BOOT.BIN': {'size': boot_size, 'mtime_ns': st.st_mtime_ns, 'dev': st.st_dev, 'ino': st.st_ino, 'sha256': boot_sha}},
+        )
+        self.assertEqual(rebuilt['files']['BOOT.BIN'], {'size': len(mutated), 'sha256': hashlib.sha256(mutated).hexdigest()})
+        boot_path.write_bytes(old_bytes)
+        os.utime(boot_path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
         sub_real = self.root / 'real-sub'
         sub_real.mkdir()
         (sub_real / 'item.bin').write_bytes(b'x')
