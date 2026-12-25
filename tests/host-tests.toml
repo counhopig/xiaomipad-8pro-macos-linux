@@ -1856,23 +1856,23 @@ paths = [
   "tools/build-support/turnip.py",
   "tools/build",
   "userland/turnip/patches/0007-turnip-builtin-shader-pack.patch",
-  "tests/turnip/test_builtin_shader_pack.py",
+  "tests/metal/backend/test_builtin_shader_pack.py",
   "tools/piano-turnip-export",
-  "tests/turnip/test_export_tool.py",
-  "tests/turnip/mock_export_icd.c",
+  "tests/metal/backend/test_export_tool.py",
+  "tests/metal/backend/mock_export_icd.c",
 ]
-run = "python3 -m unittest tests/turnip/test_builtin_shader_pack.py tests/turnip/test_export_tool.py"
+run = "python3 -m unittest tests/metal/backend/test_builtin_shader_pack.py tests/metal/backend/test_export_tool.py"
 
 [[test]]
 name = "turnip-builtin-variant-round-trip"
 paths = [
   "userland/turnip/patches/",
   "tools/build-support/turnip.py",
-  "tests/turnip/",
+  "tests/metal/backend/",
   "pins/kernel-build.lock.toml",
 ]
 needs = ["MESA_SOURCE"]
-run = "python3 tests/turnip/run_builtin_variant_test.py"
+run = "python3 tests/metal/backend/run_builtin_variant_test.py"
 
 [[test]]
 name = "turnip-bo-cache-slot-budget"
@@ -1880,7 +1880,7 @@ paths = [
   "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h",
   "drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoPublish.h",
   "userland/turnip/patches/0039-turnip-darwin-bo-cache-panel-budget.patch",
-  "tests/turnip/test_bo_cache_slot_budget.cpp",
+  "tests/metal/backend/test_bo_cache_slot_budget.cpp",
 ]
 run = '''
 python3 - <<'PY' > "$OUT/bo_cache_default.inc"
@@ -1909,7 +1909,7 @@ for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit
 done
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT" -isystem "$OUT/host" -isystem "$a/tests" -I"$a" -Idrivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K -Idrivers/common/include \
-  tests/turnip/test_bo_cache_slot_budget.cpp -o "$OUT/t"
+  tests/metal/backend/test_bo_cache_slot_budget.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1920,7 +1920,7 @@ paths = [
   "userland/turnip/patches/0049-turnip-darwin-fence-and-transport-errors.patch",
   "userland/turnip/patches/0050-turnip-darwin-retired-fence-memstore.patch",
   "userland/turnip/patches/0051-turnip-darwin-bo-cache-async-reclaim.patch",
-  "tests/turnip/test_error_contract.cpp",
+  "tests/metal/backend/test_error_contract.cpp",
 ]
 run = '''
 git init -q "$OUT/mesa"
@@ -2052,7 +2052,7 @@ dev_chunks = [
 ]
 open(sys.argv[4], "w").write("\n".join(dev_chunks))
 PY
-c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" tests/turnip/test_error_contract.cpp -lpthread -o "$OUT/t"
+c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" tests/metal/backend/test_error_contract.cpp -lpthread -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -2398,7 +2398,7 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 
 [[test]]
 name = "turnip-dynamic-rendering-cmds"
-paths = ["userland/turnip/patches/", "tests/turnip/test_dynamic_rendering_cmds.cpp", "pins/kernel-build.lock.toml"]
+paths = ["userland/turnip/patches/", "tests/metal/backend/test_dynamic_rendering_cmds.cpp", "pins/kernel-build.lock.toml"]
 needs = ["MESA_SOURCE"]
 run = '''
 export LC_ALL=C
@@ -2423,13 +2423,13 @@ print('#line 116 "tu_dynamic_rendering.cc"')
 print(text[start:].rstrip())
 PY
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -isystem "$OUT" tests/turnip/test_dynamic_rendering_cmds.cpp -o "$OUT/t"
+  -isystem "$OUT" tests/metal/backend/test_dynamic_rendering_cmds.cpp -o "$OUT/t"
 python3 -c 'import subprocess, sys; subprocess.run([sys.argv[1]], check=True, timeout=10)' "$OUT/t"
 '''
 
 [[test]]
 name = "turnip-queue-submit"
-paths = ["userland/turnip/patches/", "tests/turnip/test_queue_submit.cpp", "pins/kernel-build.lock.toml"]
+paths = ["userland/turnip/patches/", "tests/metal/backend/test_queue_submit.cpp", "pins/kernel-build.lock.toml"]
 needs = ["MESA_SOURCE"]
 run = '''
 src=src/freedreno/vulkan
@@ -2454,13 +2454,13 @@ start = queue.index("static VkResult\nqueue_submit_sparse(")
 print(queue[start:queue.index("\nVkResult\ntu_queue_init(", start)])
 PY
 c++ -std=c++17 -O1 -pthread -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -isystem "$OUT" tests/turnip/test_queue_submit.cpp -o "$OUT/t"
+  -isystem "$OUT" tests/metal/backend/test_queue_submit.cpp -o "$OUT/t"
 python3 -c 'import subprocess, sys; subprocess.run([sys.argv[1]], check=True, timeout=10)' "$OUT/t"
 '''
 
 [[test]]
 name = "turnip-cs-reset"
-paths = ["userland/turnip/patches/", "tests/turnip/test_cs_reset.cpp", "pins/kernel-build.lock.toml"]
+paths = ["userland/turnip/patches/", "tests/metal/backend/test_cs_reset.cpp", "pins/kernel-build.lock.toml"]
 needs = ["MESA_SOURCE"]
 run = '''
 mesa_commit="$(python3 -c 'import tomllib; print(tomllib.load(open("pins/kernel-build.lock.toml","rb"))["mesa"]["commit"])')"
@@ -2476,13 +2476,13 @@ done
 sed -n '/^#define TU_BREADCRUMBS_ENABLED/,/^tu_cs_emit_wfi(/{ /^tu_cs_emit_wfi(/!p; }' "$OUT/$cs.h" | sed '$d' > "$OUT/cs.inc"
 sed -n '/^uint32_t tu_cs_fail_sink/,/^tu_cs_emit_data_nop(/{ /^tu_cs_emit_data_nop(/!p; }' "$OUT/$cs.cc" | sed '$d' >> "$OUT/cs.inc"
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -isystem "$OUT" tests/turnip/test_cs_reset.cpp -o "$OUT/t"
+  -isystem "$OUT" tests/metal/backend/test_cs_reset.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
 [[test]]
 name = "turnip-autotune-mode"
-paths = ["userland/turnip/patches/", "tests/turnip/test_autotune_mode.py", "pins/kernel-build.lock.toml"]
+paths = ["userland/turnip/patches/", "tests/metal/backend/test_autotune_mode.py", "pins/kernel-build.lock.toml"]
 needs = ["MESA_SOURCE"]
 run = '''
 mesa_commit="$(python3 -c 'import tomllib; print(tomllib.load(open("pins/kernel-build.lock.toml","rb"))["mesa"]["commit"])')"
@@ -2491,12 +2491,12 @@ git -C "$MESA_SOURCE" archive "$mesa_commit" | tar -x -C "$OUT/mesa"
 for p in userland/turnip/patches/00*.patch; do
   patch --batch --forward -s -p1 -d "$OUT/mesa" -i "$PWD/$p" || exit 1
 done
-PYTHONDONTWRITEBYTECODE=1 python3 tests/turnip/test_autotune_mode.py "$OUT/mesa/src/freedreno/vulkan"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/backend/test_autotune_mode.py "$OUT/mesa/src/freedreno/vulkan"
 '''
 
 [[test]]
 name = "turnip-tile-cull-render-area"
-paths = ["userland/turnip/patches/", "tests/turnip/test_tile_cull_render_area.cpp", "pins/kernel-build.lock.toml"]
+paths = ["userland/turnip/patches/", "tests/metal/backend/test_tile_cull_render_area.cpp", "pins/kernel-build.lock.toml"]
 needs = ["MESA_SOURCE"]
 run = '''
 export LC_ALL=C
@@ -2571,7 +2571,7 @@ wrap("merge_pass", "tu_render_pass_state *dst, const tu_render_pass_state *src",
      "   dst->has_queries |=", "   dst->has_prim_generated_query_in_rp")
 PY
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -isystem "$OUT" -isystem "$OUT/mesa/include" tests/turnip/test_tile_cull_render_area.cpp -o "$OUT/t"
+  -isystem "$OUT" -isystem "$OUT/mesa/include" tests/metal/backend/test_tile_cull_render_area.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -2910,7 +2910,7 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 
 [[test]]
 name = "turnip-disk-cache-process-dir"
-paths = ["userland/turnip/patches/", "tests/turnip/disk_cache_process_dir.py", "tests/turnip/test_disk_cache_process_dir.c", "pins/kernel-build.lock.toml"]
+paths = ["userland/turnip/patches/", "tests/metal/backend/disk_cache_process_dir.py", "tests/metal/backend/test_disk_cache_process_dir.c", "pins/kernel-build.lock.toml"]
 needs = ["MESA_SOURCE"]
 run = '''
 mesa_commit="$(python3 -c 'import tomllib; print(tomllib.load(open("pins/kernel-build.lock.toml","rb"))["mesa"]["commit"])')"
@@ -2919,9 +2919,9 @@ git -C "$MESA_SOURCE" archive "$mesa_commit" | tar -x -C "$OUT/mesa"
 for p in userland/turnip/patches/00*.patch; do
   LC_ALL=C patch --batch --forward --fuzz=0 -s -p1 -d "$OUT/mesa" -i "$PWD/$p" || exit 1
 done
-PYTHONDONTWRITEBYTECODE=1 python3 tests/turnip/disk_cache_process_dir.py "$OUT/mesa" > "$OUT/disk_cache_process_dir.inc"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/backend/disk_cache_process_dir.py "$OUT/mesa" > "$OUT/disk_cache_process_dir.inc"
 cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem "$OUT" \
-  tests/turnip/test_disk_cache_process_dir.c -o "$OUT/t"
+  tests/metal/backend/test_disk_cache_process_dir.c -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -2930,7 +2930,7 @@ name = "turnip-va-segregation"
 paths = [
   "userland/turnip/patches/0058-turnip-darwin-va-segregate-small-bos.patch",
   "userland/turnip/patches/0059-turnip-darwin-va-no-32b-rollover.patch",
-  "tests/turnip/test_va_segregation.cpp",
+  "tests/metal/backend/test_va_segregation.cpp",
 ]
 run = '''
 git init -q "$OUT/mesa"
@@ -2947,7 +2947,7 @@ end = src.index("\nstatic void\ndarwin_free_iova(", start)
 print(src[start:end])
 PY
 c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-sanitize-recover=all \
-  -I"$OUT" tests/turnip/test_va_segregation.cpp -o "$OUT/t"
+  -I"$OUT" tests/metal/backend/test_va_segregation.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -3180,8 +3180,8 @@ run = "python3 drivers/soc/sensors/Sm8750Sensors/tests/run-host-tests.py"
 
 [[test]]
 name = "macho-weak-self-binds"
-paths = ["tools/build-support/macho-weak-self-binds.py", "tests/tools/test_macho_weak_self_binds.py"]
-run = "python3 -m unittest tests/tools/test_macho_weak_self_binds.py"
+paths = ["tools/build-support/macho-weak-self-binds.py", "tests/tools/test_metal_linkage.py"]
+run = "python3 -m unittest tests/tools/test_metal_linkage.py"
 
 [[test]]
 name = "gpu-accelerator-start"
@@ -3215,8 +3215,8 @@ run = "c++ -std=c++17 -O1 -Wall -Wextra -Werror -pthread -fsanitize=address,unde
 
 [[test]]
 name = "metal-v2-wiring"
-paths = ["pins/metal-v2.lock.toml", "tools/build", "tools/build-support/metal_v2.py", "tools/build-support/desktop.py", "userland/metal-v2/f1-tools/f1_pac_rewrite.py", "tests/build/test_metal_v2_wiring.py"]
-run = "python3 -m unittest tests/build/test_metal_v2_wiring.py"
+paths = ["pins/metal-v2.lock.toml", "tools/build", "tools/build-support/metal_v2.py", "tools/build-support/desktop.py", "userland/metal-v2/f1-tools/f1_pac_rewrite.py", "tests/build/test_metal_wiring.py"]
+run = "python3 -m unittest tests/build/test_metal_wiring.py"
 
 [[test]]
 name = "metal-v2-backend-xnu-adreno"

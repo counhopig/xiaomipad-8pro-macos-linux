@@ -9,7 +9,7 @@ import shlex
 import subprocess
 import tomllib
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 
 
 def span(text, start, end):
@@ -78,7 +78,7 @@ def main():
     pack = out / 'exported-pack'
     subprocess.run([*test_flags, '-UNDEBUG', '-Wall', '-Wextra', '-Werror', '-I', out, '-Wl,--gc-sections',
                     '-Wl,--wrap=realloc,--wrap=rzalloc_size,--wrap=ralloc_memdup',
-                    REPO / 'tests/turnip/test_builtin_variant.cpp', *objects, '-o', test], cwd=build, check=True)
+                    REPO / 'tests/metal/backend/test_builtin_variant.cpp', *objects, '-o', test], cwd=build, check=True)
     subprocess.run([test, pack], check=True)
     print('Turnip builtin pack writer, loader, fallback and allocation tests passed')
 

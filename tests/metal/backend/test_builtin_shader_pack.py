@@ -16,7 +16,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 SOURCE_ID = '10' * 32
 IMAGE_ID = 'sha256:' + '11' * 32
 
