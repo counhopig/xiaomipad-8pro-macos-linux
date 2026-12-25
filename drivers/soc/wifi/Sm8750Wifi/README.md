@@ -88,7 +88,7 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `WifiRddm.h` | portable: the firmware's crash dump (RDDM) over BHIe — the segments and vector table given before the boot, the receive status, and the bounded decode (the header's files, the failure reason, error-like strings only when there is no reason; the serial masked) |
 | `WifiQmi.h` | portable: the QMI message writer and the typed readers over the copied codec's parse |
 | `WifiWlfw.h` | portable: the WLAN firmware's message set and the step machine, the memory answer, the downloads, the copy-engine configuration and the shadow list, every answer and indication to the owner with its result and error codes, the board file for a board identifier |
-| `WifiSmmuWindow.h` | portable: the 32-bit window for stream 0x1401 (a translating context bank and its two-page table), copies of Sm8750Dpu's and Sm8750UsbHost's SMMU pieces (`UPSTREAM`) |
+| `WifiSmmuWindow.h` | compatibility forwarding shim to `drivers/common/smmu/Sm8750SmmuWindow.h` (the 32-bit window for stream 0x1401: a translating context bank and its two-page table; `UPSTREAM`) |
 | `WifiQrtr.c/.h` | the IPC router and QMI codec, a copy of Sm8750Power's with its additions and one change, the flow-control answer naming our port (P21; `UPSTREAM`; Sm8750Power is not modified) |
 | `WifiFirmware.c/.h` | the firmware ranges read in place from `modem_a` through NativeUfs (no file is held whole) |
 | `WifiCe.h` | portable: level 6's copy engine — the three rings of a pipe, their registers, a send, the receive buffers, the event walk, the teardown |
@@ -104,7 +104,7 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `Sm8750WifiEthernet.cpp` | the macOS side: the built-in primary `en0`, and with level 8 the station's 802.3 frames and link through Sm8750Wifi's boundary; its own kext, matched on Sm8750Wifi from the boot on, linked against Sm8750Wifi |
 | `WifiHw.h` | the register facts, each with its source |
 | `SmmuStream.h` | namespace-aliasing shim to `drivers/common/smmu/Sm8750SmmuStream.h` |
-| `SpmiObserver.h`, `FatVolume.c/.h` | compatibility bridge to `drivers/common/include/Sm8750SpmiObserverCore.h`; FAT reader lives in `drivers/common/fat/` (`UPSTREAM`) |
+| `SpmiObserver.h` | compatibility bridge to `drivers/common/include/Sm8750SpmiObserverCore.h`; the shared FAT reader is `drivers/common/fat/FatVolume.{c,h}` (`UPSTREAM`) |
 | `tests/wifi_host.cpp` | host tests of level 1 against register models (gates, decoders, SMMU, cmd-db, PMIC) |
 | `tests/bringup_host.cpp` | host tests of levels 2–4: the rail votes and their rules, the pin and PHY order, the link polls and timeouts, configuration space and BAR sizing, the MHI boot, each with injected faults |
 | `tests/irq_host.cpp` | host tests of the interrupt: the receiver against a model of its registers and line, the sleep call by call and against a chip on another thread |
