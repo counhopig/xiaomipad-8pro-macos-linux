@@ -271,6 +271,18 @@ class ProductCacheTest(unittest.TestCase):
                 self.assertFalse(entry.exists())
                 self.assertFalse(dst.exists())
 
+    def test_restore_tree_does_not_delete_entry_on_concurrent_file_not_found(self):
+        cache = self.root / 'cache'
+        src = self.root / 'file.bin'
+        src.write_bytes(b'payload')
+        key = 'c' * 64
+        self.assertTrue(product_cache.store_tree(cache, 'sample', key, [('file.bin', src)]))
+        entry = cache / 'sample' / key
+        with patch.object(product_cache, '_place_file', side_effect=FileNotFoundError('replaced mid-restore')):
+            self.assertIsNone(product_cache.restore_tree(cache, 'sample', key, [('file.bin', self.root / 'out.bin')]))
+        self.assertTrue((entry / '.complete').is_file())
+        self.assertTrue((entry / 'file.bin').is_file())
+
     def test_store_tree_is_best_effort_on_oserror(self):
         cache = self.root / 'ro-cache'
         cache.mkdir()
@@ -890,6 +902,43 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(after_lock['metal'], after_pin['metal'])
         self.assertNotEqual(after_lock['graphics'], after_pin['graphics'])
         self.assertEqual(after_lock['turnip'], base['turnip'])
+
+    def test_graphics_and_utilities_versions_ignore_tests_and_docs(self):
+        repo = cloned_repo(self.root, ['pins', 'tools', 'userland', 'boards'])
+        build_mod = runpy.run_path(str(repo / 'tools/build'))
+        util_mod = runpy.run_path(str(repo / 'tools/build-support/utilities.py'))
+        base_gfx = build_mod['graphics_versions']()
+        base_util = util_mod['version']()
+        test_file = repo / 'userland/metal-v2/unixnu-nativemetal/schema/tests/schema_layout_test.cpp'
+        if not test_file.is_file():
+            test_file.parent.mkdir(parents=True, exist_ok=True)
+            test_file.write_text('// test\n')
+        else:
+            test_file.write_text(test_file.read_text() + '\n// noise\n')
+        doc_file = repo / 'userland/metal/README.md'
+        doc_file.write_text((doc_file.read_text() if doc_file.is_file() else '') + '\n# note\n')
+        util_test = repo / 'userland/menubar/tests/extra_test.py'
+        util_test.parent.mkdir(parents=True, exist_ok=True)
+        util_test.write_text('# ignored\n')
+        util_doc = repo / 'userland/menubar/NOTE.md'
+        util_doc.write_text('# ignored\n')
+        self.assertEqual(build_mod['graphics_versions'](), base_gfx)
+        self.assertEqual(util_mod['version'](), base_util)
+
+    def test_preflight_allows_under_eight_cpus_and_checks_build_jobs(self):
+        preflight = runpy.run_path(str(REPO / 'tools/build-support/preflight.py'))
+        pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
+        out = self.root / 'out'
+        inp = self.root / 'inputs'
+        out.mkdir()
+        inp.mkdir()
+        with patch('os.cpu_count', return_value=4), patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('PIANO_BUILD_JOBS', None)
+            probs = preflight['check'](out, inp, pin, '0' * 16)
+            self.assertFalse(any('CPUs' in p or 'PIANO_BUILD_JOBS' in p for p in probs), probs)
+        with patch('os.cpu_count', return_value=4), patch.dict(os.environ, {'PIANO_BUILD_JOBS': '8'}):
+            probs = preflight['check'](out, inp, pin, '0' * 16)
+            self.assertTrue(any('PIANO_BUILD_JOBS=8' in p for p in probs), probs)
 
     def test_disk_cache_key_hashes_whole_build_volumes_without_changing_root_identity(self):
         repo = cloned_repo(self.root, ['image', 'tools', 'pins', 'boards'])

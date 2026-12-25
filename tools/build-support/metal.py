@@ -5,9 +5,12 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import runpy
 import shutil
 import subprocess
 import tomllib
+
+_PREPARE_CARGO_HOME = runpy.run_path(str(Path(__file__).with_name('cargo_home.py')))['prepare_cargo_home']
 
 PROJECT = Path('/project')
 GFX = Path('/build/metal')
@@ -40,22 +43,7 @@ def _write_arm64e_target_spec(rust, dest):
 
 
 def _prepare_cargo_home(cargo_home):
-    cargo_ro = Path('/cargo-ro')
-    if not cargo_ro.is_dir():
-        return
-    cargo_home.mkdir(parents=True, exist_ok=True)
-    for name in ('bin', 'registry'):
-        src = cargo_ro / name
-        dst = cargo_home / name
-        if not src.exists():
-            continue
-        if dst.is_symlink():
-            if os.readlink(dst) == str(src):
-                continue
-            dst.unlink()
-        elif dst.is_dir():
-            shutil.rmtree(dst)
-        dst.symlink_to(src)
+    _PREPARE_CARGO_HOME(cargo_home)
 
 
 def _compile_objc(item):

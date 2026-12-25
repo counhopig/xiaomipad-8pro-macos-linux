@@ -308,7 +308,7 @@ def restore_tree(cache_root, category, key, mapping, *, hardlink_items=(), spars
                 mode = (0o600 | exec_bit) if private else (0o644 | (0o111 if exec_bit else 0))
                 _place_file(src, dst, hardlink=use_link, sparse=use_sparse, mode=mode)
     except FileNotFoundError:
-        _remove_path(entry)
+        # Leave entry untouched so a concurrent store_tree() publish is not deleted.
         return None
     return manifest.get('metadata', {})
 

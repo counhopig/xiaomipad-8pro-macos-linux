@@ -211,7 +211,8 @@ def main():
             batch_manifest, batch_data,
             verified_payload=args.payload, verified_uefi_esp=args.uefi_esp,
         )
-    need(seed_bytes(payload_disks(payload_path)[0]) == disk_bytes,
+    disks = payload_disks(payload_path)
+    need(seed_bytes(disks[0]) == disk_bytes,
          'BOOT.BIN does not carry the empty seed of this system disk; build BOOT.BIN with this disk')
     identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
     current_revision = identity['revision']()
@@ -286,7 +287,6 @@ def main():
     # Memory maps are built at boot; update compares the installed System volume and root_code_sha256.
     version = dict(version=args.version, disk_bytes=disk_bytes, root_code_sha256=args.root_code_sha256 or root_code(args.disk))
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
-    disks = payload_disks(payload_path)
     if len(disks) == 2:
         version['project_sha256'] = hashlib.sha256(disks[1]).hexdigest()
     (out / 'VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')

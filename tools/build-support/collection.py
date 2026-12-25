@@ -432,7 +432,7 @@ def main():
         if 'Sm8750Bluetooth' in MODULES:
             index = MODULES.index('Sm8750Bluetooth')
             bluetooth = json.loads(specs[index].read_text())
-            del bluetooth['patch_personalities']['com.apple.iokit.IOUSBHostFamily']
+            bluetooth['patch_personalities'].pop('com.apple.iokit.IOUSBHostFamily', None)
             specs[index] = staging / 'Sm8750Bluetooth.json'
             specs[index].write_text(json.dumps(bluetooth))
         # Stamp every locally linked descriptor, including codeless bundles.
@@ -470,7 +470,7 @@ def main():
         subprocess.run(['python3', support / 'compact-kc-linkedit.py', candidate, compacted], check=True)
         compacted.replace(candidate)
         if bluetooth is not None:
-            verify_bluetooth_stack(candidate, bluetooth, json.loads((OBJECT_STANDIN := specs[MODULES.index('ARMPlatformStandIn')]).read_text()))
+            verify_bluetooth_stack(candidate, bluetooth, json.loads(specs[MODULES.index('ARMPlatformStandIn')].read_text()))
         descriptors = [json.loads(path.read_text()) for path in specs]
         readback(candidate, {s['bundle'] for s in descriptors if 'objects' in s},
                  {s['bundle'] for s in descriptors if 'objects' not in s})

@@ -104,9 +104,16 @@ def check(output, inputs, pin, digest):
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
         problems.append('host: /dev/kvm is missing or not readable and writable by this user (APFS helper VM; '
                         'enable virtualization and add the user to the kvm group)')
-    if (os.cpu_count() or 0) < 8:
-        problems.append(f'host: the RAM installer and bundle containers request 8 CPUs '
-                        f'(docker run --cpus 8) and Docker refuses more than this host has ({os.cpu_count()})')
+    jobs = os.environ.get('PIANO_BUILD_JOBS')
+    if jobs is not None:
+        try:
+            jobs_n = int(jobs)
+        except ValueError:
+            problems.append(f'host: PIANO_BUILD_JOBS must be a positive integer, got {jobs!r}')
+        else:
+            cpus = os.cpu_count() or 1
+            if jobs_n < 1 or jobs_n > cpus:
+                problems.append(f'host: PIANO_BUILD_JOBS={jobs_n} must be between 1 and this host CPU count ({cpus})')
 
     downloads = apple_members(output, inputs, pin)
     if downloads:

@@ -91,7 +91,8 @@ def hash_kernel_abi_patches(digest, project=None):
     """Hash XNU patches that can affect exported headers or kext ABI, skipping .c-only bsd/ patches."""
     project = project or PROJECT
     pc = runpy.run_path(str(project / 'tools/build-support/product_cache.py'))
-    root = project / 'kernel/patches/xnu-12377.121.6'
+    xnu_version = tomllib.loads((project / 'pins/kernel.lock.toml').read_text())['xnu']['version']
+    root = project / 'kernel/patches' / xnu_version
     abi_patches = {p.relative_to(root).as_posix(): p
                    for p in pc['sources'](root, '*.patch') if is_kernel_abi_patch(p)}
     series_abi = [e for line in (root / 'series').read_text(encoding='utf-8').splitlines()

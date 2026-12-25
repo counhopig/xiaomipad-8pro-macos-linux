@@ -6,12 +6,15 @@ import hashlib
 import os
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import tomllib
+
+_PREPARE_CARGO_HOME = runpy.run_path(str(Path(__file__).with_name('cargo_home.py')))['prepare_cargo_home']
 
 PROJECT = Path('/project')
 V2_SRC = PROJECT / 'userland/metal-v2'
@@ -113,22 +116,7 @@ def _make_wrappers():
 
 
 def _prepare_cargo_home(cargo_home):
-    cargo_ro = Path('/cargo-ro')
-    if not cargo_ro.is_dir():
-        return
-    cargo_home.mkdir(parents=True, exist_ok=True)
-    for name in ('bin', 'registry'):
-        src = cargo_ro / name
-        dst = cargo_home / name
-        if not src.exists():
-            continue
-        if dst.is_symlink():
-            if os.readlink(dst) == str(src):
-                continue
-            dst.unlink()
-        elif dst.is_dir():
-            shutil.rmtree(dst)
-        dst.symlink_to(src)
+    _PREPARE_CARGO_HOME(cargo_home)
 
 
 def _build_mesa(cc, cxx, jobs):
@@ -147,10 +135,15 @@ def _build_mesa(cc, cxx, jobs):
     cross.write_text(tmpl, encoding='utf-8')
 
     pin = tomllib.loads((PROJECT / 'pins/metal-v2.lock.toml').read_text())['mesa']['commit']
-    patch_file = V2_SRC / 'patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch'
-    input_id = hashlib.sha256(
-        (pin + '\0' + str(SDK) + '\0' + cross.read_text() + '\0').encode() + patch_file.read_bytes()
-    ).hexdigest()
+    patches = sorted((V2_SRC / 'patches/mesa').glob('*.patch'))
+    clang_version = subprocess.check_output([LLVM / 'clang', '--version'])
+    image_id = os.environ.get('METAL_V2_IMAGE_ID', '')
+    hasher = hashlib.sha256()
+    hasher.update((pin + '\0' + image_id + '\0' + str(SDK) + '\0' + cross.read_text() + '\0').encode())
+    hasher.update(hashlib.sha256(clang_version).digest() + b'\0')
+    for patch_file in patches:
+        hasher.update(patch_file.name.encode() + b'\0' + patch_file.read_bytes() + b'\0')
+    input_id = hasher.hexdigest()
     stamp = MESA_BLD / '.v2-mesa-inputs'
     if MESA_BLD.is_dir() and (not stamp.is_file() or stamp.read_text().strip() != input_id):
         shutil.rmtree(MESA_BLD)

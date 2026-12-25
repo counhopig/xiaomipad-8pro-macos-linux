@@ -85,7 +85,9 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(PROJECT / 'userland' / name for name in ('gop-shot', 'bench', 'torch', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag', 'video-service')),
+        *(p for name in ('gop-shot', 'bench', 'torch', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag', 'video-service')
+          for p in pc['sources'](PROJECT / 'userland' / name)
+          if 'tests' not in p.relative_to(PROJECT).parts and p.suffix.lower() not in ('.md', '.license')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/PianoCameraABI.h',
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/CameraIsp.h',
@@ -102,7 +104,11 @@ def _container_compile():
     root = work / 'install'
     (root / 'usr/local/bin').mkdir(parents=True, exist_ok=True)
     sdk = os.environ['MACOS_SDK']
-    cc = '/usr/lib/ccache/clang'
+    cc_cmd = ['/usr/bin/ccache', '/usr/lib/llvm-21/bin/clang']
+    cc_wrap = work / 'ccache-clang-21'
+    cc_wrap.write_text('#!/bin/sh\nexec /usr/bin/ccache /usr/lib/llvm-21/bin/clang "$@"\n')
+    cc_wrap.chmod(0o755)
+    cc = str(cc_wrap)
     ld = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
     signer = '/usr/local/bin/rcodesign'
     for name, identifier, folder, src_file, frameworks in [
@@ -112,7 +118,7 @@ def _container_compile():
     ]:
         source = PROJECT / 'userland' / folder
         obj = work / (name + '.o')
-        subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+        subprocess.run([*cc_cmd, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
                         '-D_DARWIN_C_SOURCE', '-O2', '-I', source, '-c', source / src_file, '-o', obj], check=True)
         binary = root / 'usr/local/bin' / name
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',
@@ -139,7 +145,7 @@ def _container_compile():
     abi_src = PROJECT / 'userland/abi-probe/piano-abi-probe.c'
     abi_obj = work / 'piano-abi-probe.o'
     abi_bin = root / 'usr/local/bin/piano-abi-probe'
-    subprocess.run([cc, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
+    subprocess.run([*cc_cmd, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
                     '-D_DARWIN_C_SOURCE', '-Wall', '-Wextra', '-Werror', '-O2',
                     '-c', abi_src, '-o', abi_obj], check=True)
     subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',

@@ -770,8 +770,13 @@ def collection(output, inputs, persistent):
     link_stamp.write_text(link_ver)
 
 
+def _xnu_patch_root():
+    version = tomllib.loads((REPO / 'pins/kernel.lock.toml').read_text())['xnu']['version']
+    return REPO / 'kernel/patches' / version
+
+
 def kernel_version():
-    root = REPO / 'kernel/patches/xnu-12377.121.6'
+    root = _xnu_patch_root()
     meta = {k: PIN[k] for k in ('builder', 'container', 'kdk', 'sdk', 'mac17j_segments')}
     meta['sdam_poll_offset'] = load_board()['sleep']['sdam_poll_offset']
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
@@ -798,7 +803,7 @@ def kernel_toolchain_version():
     for path in (
         REPO / 'tools/build-support/kernel.py',
         REPO / 'tools/build-support/kdk-headers.py',
-        REPO / 'kernel/patches/xnu-12377.121.6/platform/armdt-options.patch',
+        _xnu_patch_root() / 'platform/armdt-options.patch',
     ):
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     return state.hexdigest()
@@ -1616,8 +1621,9 @@ def compile_metal_v2(output, inputs, image):
     v2_pin = tomllib.loads((REPO / 'pins/metal-v2.lock.toml').read_text())
     mesa = directory / 'mesa'
     reset_checkout('mesa-v2', v2_pin['mesa'], inputs, mesa)
-    patch = REPO / 'userland/metal-v2/patches/mesa/0001-mesa-85fda3b-darwin-a830-gen8.patch'
-    run('patch', '--batch', '--forward', '-s', '-p1', '-d', mesa, '-i', patch)
+    patches = sorted((REPO / 'userland/metal-v2/patches/mesa').glob('*.patch'))
+    for patch in patches:
+        run('patch', '--batch', '--forward', '-s', '-p1', '-d', mesa, '-i', patch)
     sdk = (inputs / PIN['mac_sdk']['directory']).resolve()
     if not (sdk / 'SDKSettings.json').is_file() or digest(sdk / 'SDKSettings.json') != PIN['mac_sdk']['settings_sha256']:
         sys.exit(f'Copy the macOS 26.1 SDK from Xcode to {sdk}')
@@ -1632,6 +1638,7 @@ def compile_metal_v2(output, inputs, image):
         '--memory', '14g', '--memory-swap', '20g', '--cpus', jobs, '-v', f'{output}:/build',
         '-v', f'{REPO}:/project:ro', *mounts, *compile_cache_args(inputs), '-w', '/build/metal-v2',
         '-e', 'HOME=/build/metal-v2', '-e', 'PYTHONDONTWRITEBYTECODE=1', '-e', 'ZERO_AR_DATE=1', '-e', f'JOBS={jobs}',
+        '-e', f'METAL_V2_IMAGE_ID={image}',
         image, 'python3', '/project/tools/build-support/metal_v2.py')
 
 
@@ -1708,37 +1715,62 @@ def read_builtin_pack():
     return runpy.run_path(str(REPO / 'tools/build-support/turnip.py'))['read_builtin_pack']()
 
 
-def graphics_versions(builtin_pack=None, *, image=''):
-    """What the Metal bridge, Turnip and the signed graphics products are built from. A product
-    whose stamp differs is rebuilt; an existing file alone does not make it current."""
+def _is_graphics_source(path, rel):
+    return 'tests' not in rel.parts and path.suffix.lower() not in ('.md', '.license')
+
+
+def _graphics_base_hashes():
+    """Pre-hash graphics source trees once so graphics_product() avoids re-hashing per cached image."""
     def update(state, paths):
         for path in paths:
             for file in [path] if path.is_file() else sources(path):
-                state.update(file.relative_to(REPO).as_posix().encode() + b'\0' + file.read_bytes() + b'\0')
+                rel = file.relative_to(REPO)
+                if not path.is_file() and not _is_graphics_source(file, rel):
+                    continue
+                state.update(rel.as_posix().encode() + b'\0' + file.read_bytes() + b'\0')
+        return state
+
     common = json.dumps([PIN['mac_sdk'], PIN['container']['image']], sort_keys=True).encode()
-    metal = hashlib.sha256(common)
-    if image:
-        metal.update(image.encode())
-    update(metal, [REPO / 'pins/metal2vulkan.lock.toml', REPO / 'tools/build-support/metal.py',
-                   REPO / 'userland/metal/Cargo.lock', REPO / 'userland/metal/NativeMetal',
-                   REPO / 'userland/metal/macOS-DroidVM', REPO / 'userland/metal/patches'])
+    metal = update(hashlib.sha256(common), [
+        REPO / 'pins/metal2vulkan.lock.toml', REPO / 'tools/build-support/metal.py',
+        REPO / 'tools/build-support/cargo_home.py',
+        REPO / 'userland/metal/Cargo.lock', REPO / 'userland/metal/NativeMetal',
+        REPO / 'userland/metal/macOS-DroidVM', REPO / 'userland/metal/patches',
+    ])
     panel_active = load_board()['display']['panel']['active']
-    turnip = hashlib.sha256(common + json.dumps(panel_active, sort_keys=True).encode())
-    update(turnip, [REPO / 'userland/turnip/patches', REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h',
-                    REPO / 'tools/build-support/turnip.py', REPO / 'tools/build-support/macho-weak-self-binds.py'])
+    turnip = update(hashlib.sha256(common + json.dumps(panel_active, sort_keys=True).encode()), [
+        REPO / 'userland/turnip/patches', REPO / 'drivers/soc/gpu/Sm8750Gpu/adreno830/NativeAdrenoABI.h',
+        REPO / 'tools/build-support/turnip.py', REPO / 'tools/build-support/macho-weak-self-binds.py',
+    ])
     turnip.update((REPO / 'tools/build-support/Dockerfile').read_bytes())
-    turnip.update(PIN['mesa']['commit'].encode() + b'\0' + image.encode())
+    turnip.update(PIN['mesa']['commit'].encode() + b'\0')
+    metal_v2_hash = update(hashlib.sha256(common), [
+        REPO / 'pins/metal-v2.lock.toml', REPO / 'tools/build-support/metal_v2.py',
+        REPO / 'tools/build-support/cargo_home.py', REPO / 'userland/metal-v2',
+    ])
+    signed_files = update(hashlib.sha256(), [
+        REPO / 'tools/build-support/graphics.py', REPO / 'userland/metal',
+        REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe',
+    ]).digest()
+    return metal, turnip, metal_v2_hash, signed_files
+
+
+def graphics_versions(builtin_pack=None, *, image='', _base=None):
+    """What the Metal bridge, Turnip and the signed graphics products are built from. A product
+    whose stamp differs is rebuilt; an existing file alone does not make it current."""
+    metal_base, turnip_base, metal_v2_base, signed_files = _base if _base is not None else _graphics_base_hashes()
+    metal = metal_base.copy()
+    if image:
+        metal.update(b'\0image\0' + image.encode())
+    turnip = turnip_base.copy()
+    turnip.update(image.encode())
     if builtin_pack is not None:
         turnip.update(b'\0builtin-pack\0')
         turnip.update(builtin_pack)
-    metal_v2_hash = hashlib.sha256(common)
+    metal_v2_hash = metal_v2_base.copy()
     if image:
-        metal_v2_hash.update(image.encode())
-    update(metal_v2_hash, [REPO / 'pins/metal-v2.lock.toml', REPO / 'tools/build-support/metal_v2.py',
-                           REPO / 'userland/metal-v2'])
-    signed = hashlib.sha256((metal.hexdigest() + turnip.hexdigest()).encode())
-    update(signed, [REPO / 'tools/build-support/graphics.py', REPO / 'userland/metal',
-                    REPO / 'userland/firmware-loader', REPO / 'userland/metal-probe'])
+        metal_v2_hash.update(b'\0image\0' + image.encode())
+    signed = hashlib.sha256((metal.hexdigest() + turnip.hexdigest()).encode() + signed_files)
     return {'metal': metal.hexdigest(), 'metal-v2': metal_v2_hash.hexdigest(),
             'turnip': turnip.hexdigest(), 'graphics': signed.hexdigest()}
 
@@ -1750,12 +1782,13 @@ def graphics_product(output, inputs, name, items, builtin_pack, image, build, *,
         image = graphics_image(PIN['container']['image'])
     pc = product_cache_tools()
     cache_root = pc['resolve'](inputs)
+    base_hashes = _graphics_base_hashes()
+    base_key = graphics_versions(builtin_pack, _base=base_hashes)[name]
 
     def cached_images():
         local_image = saved.partition('\n')[2]
         if local_image:
             yield local_image
-        base_key = graphics_versions(builtin_pack)[name]
         candidates = []
         for marker in (cache_root / name).glob('[0-9a-f]*/.complete'):
             try:
@@ -1771,7 +1804,7 @@ def graphics_product(output, inputs, name, items, builtin_pack, image, build, *,
             yield cached_image
 
     def check(candidate):
-        key = graphics_versions(builtin_pack, image=candidate)[name]
+        key = graphics_versions(builtin_pack, image=candidate, _base=base_hashes)[name]
         version = f'{key}\n{candidate}'
         if saved == version and all(p.is_dir() if rel == 'frameworks' or rel.endswith('.bundle') else p.is_file()
                                     for rel, p in items):
@@ -1795,7 +1828,7 @@ def graphics_product(output, inputs, name, items, builtin_pack, image, build, *,
 
     build(image)
     pc['store_tree'](cache_root, name, key, items, hardlink_items=hardlink_items,
-                     metadata={'base_key': graphics_versions(builtin_pack)[name], 'image_id': image})
+                     metadata={'base_key': base_key, 'image_id': image})
     stamp.write_text(version)
 
 
