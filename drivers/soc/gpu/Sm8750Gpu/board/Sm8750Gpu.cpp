@@ -43,10 +43,10 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 SYSCTL_DECL(_machdep);
-extern "C" uint32_t erhai_gpu_max_mhz(void);
-extern "C" uint32_t erhai_gpu_irq_control(int);
-extern "C" uint32_t erhai_gpu_irq_active(void);
-extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned);
+extern "C" uint32_t piano_gpu_max_mhz(void);
+extern "C" uint32_t piano_gpu_irq_control(int);
+extern "C" uint32_t piano_gpu_irq_active(void);
+extern "C" uint64_t piano_gpu_irq_diagnostic(unsigned);
 #include "Sm8750Gpu.h"
 #include "VendorFirmware.h"
 #include "Sm8750GpuRows.h"
@@ -59,9 +59,9 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned);
 #include "GpuUserClient.h"
 #include "Sm8750BandwidthVotes.h"
 #include <IOKit/IODeviceTreeSupport.h>
-#include "FrameTrace.h"               // erhai: machdep.erhai_trace_gpu_on, the frame timeline ring (off by default)
-extern "C" ErhaiTraceRing erhai_trace_gpu;
-ErhaiTraceRing erhai_trace_gpu={0,32768,0,nullptr};
+#include "FrameTrace.h"               // piano: machdep.piano_trace_gpu_on, the frame timeline ring (off by default)
+extern "C" PianoTraceRing piano_trace_gpu;
+PianoTraceRing piano_trace_gpu={0,32768,0,nullptr};
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>
@@ -117,7 +117,7 @@ const char *stageName(unsigned stage)
 
 extern "C" void sm8750_a830_note(const char *format, ...)
 {
-  char line[erhai_log::kFormatBufSize];
+  char line[piano_log::kFormatBufSize];
   va_list ap;
   va_start(ap, format);
   const int n = vsnprintf(line, sizeof line, format, ap);
@@ -125,7 +125,7 @@ extern "C" void sm8750_a830_note(const char *format, ...)
   if (n < 0) line[0] = '\0';
   const bool starter = gTraceSync && gRunThread && current_thread() == gRunThread;
   if (starter) __atomic_store_n(&gRunNoteSince, mach_absolute_time(), __ATOMIC_RELAXED);
-  erhai_log::logLine("Sm8750Gpu: ", line);
+  piano_log::logLine("Sm8750Gpu: ", line);
   if (starter) __atomic_store_n(&gRunNoteSince, 0ull, __ATOMIC_RELAXED);
 }
 
@@ -305,9 +305,9 @@ void printLine(const char *line, uint64_t stamp)
     char prefix[40];
     const uint64_t ms = msOf(stamp);
     snprintf(prefix, sizeof prefix, "Sm8750Gpu: [%llu.%03llu] ", ms / 1000, ms % 1000);
-    erhai_log::logLine(prefix, line);
+    piano_log::logLine(prefix, line);
   } else {
-    erhai_log::logLine("Sm8750Gpu: ", line);
+    piano_log::logLine("Sm8750Gpu: ", line);
   }
 }
 
@@ -404,7 +404,7 @@ void logger(void *, wait_result_t)
       uint32_t drops = 0;
       while (ringPop(line, &drops)) {
         if (drops) IOLog("Sm8750Gpu: (%u lines dropped: the ring was full)\n", drops);
-        erhai_log::logLine("Sm8750Gpu: ", line);
+        piano_log::logLine("Sm8750Gpu: ", line);
       }
       if (drops) IOLog("Sm8750Gpu: (%u lines dropped: the ring was full)\n", drops);
     }
@@ -536,7 +536,7 @@ extern "C" void adreno830_board_hang_snapshot(const A830HangSnapshot *s)
 }
 
 // The kernel-wide secure-call lock (package/include/Sm8750ScmLock.h, docs/scm-lock.md). Sm8750Gpu owns the word, as it owns the DRV-2
-// word: it links before every other user, which import this single copy (their descriptors name org.erhai.driver.Sm8750Gpu as a
+// word: it links before every other user, which import this single copy (their descriptors name org.piano.driver.Sm8750Gpu as a
 // library). Its own calls take it through adreno830_board_scm_hold: around every yielding request of the driver's Sm8750Scm (its
 // ops->lock/unlock, after/before its SCM mutex) and once around the ZAP's PAS 13 sequence (init_image .. auth_and_reset).
 extern "C" volatile uint32_t sm8750_scm_owner;
@@ -567,7 +567,7 @@ extern "C" volatile uint32_t sm8750_mm_votes[32];
 volatile uint32_t sm8750_mm_votes[32] = {};
 
 // The SPMI transaction lock (package/include/Sm8750Spmi.h, docs/spmi-lock.md): one transaction at a time on the PMIC arbiter across
-// every kext that drives it (Sm8750Power, Sm8750Thermal, Sm8750Wifi, Sm8750Bluetooth, Sm8750Camera, Sm8750Dwc3, Sm8750Torch, ErhaiButtons,
+// every kext that drives it (Sm8750Power, Sm8750Thermal, Sm8750Wifi, Sm8750Bluetooth, Sm8750Camera, Sm8750Dwc3, Sm8750Torch, PianoButtons,
 // Sm8750UsbHost): the owner word, the holder, the nesting and every kext's counts, kept here for the same reason as the words above.
 // Sm8750Gpu itself never touches the arbiter.
 extern "C" Sm8750SpmiWords sm8750_spmi_words;
@@ -847,7 +847,7 @@ void llccIslandSummary(const char *mode, const char *result, const LlccIslandRea
 {
   const auto &b = readback.before;
   const auto &a = readback.after;
-  erhai_log::logf("Sm8750Gpu: ",
+  piano_log::logf("Sm8750Gpu: ",
                   "%s SUMMARY result=%s ATTR before=%08x/%08x/%08x/%08x after=%08x/%08x/%08x/%08x "
                   "ALLOC3 before=%08x after=%08x valid=%02x/%02x",
                   mode, result, b[0], b[1], b[2], b[3], a[0], a[1], a[2], a[3], b[4], a[4],
@@ -1006,18 +1006,20 @@ int sysctlGpuMemory(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 int sysctlBandwidth(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
-  static const char *const names[SM8750_BANDWIDTH_USERS]={"display","cpu0","cpu1"};
+  static const char *const names[SM8750_BANDWIDTH_USERS]={"display","cpu0","cpu1","underrun"};
   Sm8750BandwidthVotes &votes=Sm8750Bandwidth();
   const Sm8750BandwidthVotes::Report r=votes.report();
   uint32_t cx=0,mx=0;
   adreno830_host_votes(&cx,&mx);
-  char text[320];
+  char text[384];
   int used=snprintf(text,sizeof text,"voted %u MB/s, %u in each channel%s; raised %u, lowered %u, failed %u; CX %#x MX %#x\n",r.sent.average/1000,
                     r.sent.peak/1000,r.parked?" (asleep)":"",r.raised,r.lowered,r.failed,cx,mx);
   for(unsigned user=0;user<SM8750_BANDWIDTH_USERS;++user) {
+    if(used<0 || size_t(used)>=sizeof text)return EOVERFLOW;
     const Sm8750BandwidthRate need=votes.needOf(user);
     used+=snprintf(text+used,sizeof text-size_t(used),"%s %u MB/s, %u in each channel\n",names[user],need.average/1000,need.peak/1000);
   }
+  if(used<0 || size_t(used)>=sizeof text)return EOVERFLOW;
   return SYSCTL_OUT(req,text,size_t(used)+1);
 }
 void registerBandwidth()
@@ -1030,18 +1032,20 @@ void registerBandwidth()
   oid.oid_version=SYSCTL_OID_VERSION;sysctl_register_oid(&oid);
 }
 // ---- the boost floor (sm8750-gpu-boost, machdep.sm8750_gpu_boost) ----------------------------------------------------------------
-volatile uint32_t gBoostEnabled;   // sm8750-gpu-boost=1 at start; machdep.sm8750_gpu_boost 0/1 at run time
-uint32_t gBoostArg;                // sm8750-gpu-boost=1 on the command line (never changes)
+volatile uint32_t gBoostEnabled;   // sm8750-gpu-boost=1 by default; machdep.sm8750_gpu_boost 0/1 at run time
+uint32_t gBoostArg;                // sm8750-gpu-boost=0 disables input senders for this boot
 IOReturn gpuBoost(uintptr_t arg, uintptr_t hold, uintptr_t cap)
 {
-  // Unsupported only without the boot argument (senders stop asking for the boot); switched off at run time: Offline, so the senders
+  // Unsupported only with sm8750-gpu-boost=0 (senders stop asking for the boot); switched off at run time: Offline, so the senders
   // keep asking and the next switch-on works at once (gpu-boost342a: the A/B's first "off" ended the senders for the rest of the boot).
   if (!gBoostArg) return kIOReturnUnsupported;
   if (!__atomic_load_n(&gBoostEnabled, __ATOMIC_ACQUIRE)) return kIOReturnOffline;
   if (!sm8750gpu::boostArgumentsFit(arg, hold, cap)) return kIOReturnBadArgument;
   const uint32_t mhzOrLevel = uint32_t(arg), holdMs = uint32_t(hold), capMhz = uint32_t(cap);
-  // param4 a cap for the hold (Sm8750Thermal's launch); 0 none
-  if (capMhz ? adreno830_dcvs_boost_capped(mhzOrLevel, holdMs, capMhz) : adreno830_dcvs_boost(mhzOrLevel, holdMs)) return kIOReturnNotReady;
+  // Input must reach A830PowerState::noteTouch while the GPU sleeps. A frequency request alone never wakes it.
+  if (!mhzOrLevel && !holdMs && !capMhz) {
+    if (!sm8750_gpu_input_boost()) return kIOReturnNotReady;
+  } else if (capMhz ? adreno830_dcvs_boost_capped(mhzOrLevel, holdMs, capMhz) : adreno830_dcvs_boost(mhzOrLevel, holdMs)) return kIOReturnNotReady;
   const uint32_t n = adreno830_dcvs_boost_requests();
   if (n <= 3 || n % 1000 == 0)
     gpuLine("boost #%u: %u%s for %u ms (sm8750-gpu-boost; every ceiling still wins)", n, mhzOrLevel, mhzOrLevel == 0 ? " (input)" :
@@ -1188,7 +1192,7 @@ struct sysctl_oid gGpuControls[12];
 int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
 {
   if(which>=4) {
-    uint64_t value=erhai_gpu_irq_diagnostic(unsigned(which-4));
+    uint64_t value=piano_gpu_irq_diagnostic(unsigned(which-4));
     return sysctl_handle_quad(oid,&value,0,req);
   }
   int value=0;
@@ -1196,18 +1200,18 @@ int gpuControl(struct sysctl_oid *oid,void *,int which,struct sysctl_req *req)
     IOLockLock(gCeilingLock);
     value=int(gCeiling.khz[2]/1000);
     IOLockUnlock(gCeilingLock);
-  } else if(which==1)value=int(erhai_gpu_max_mhz());
-  else if(which==2)value=int(erhai_gpu_irq_control(-1));
-  else value=int(erhai_gpu_irq_active());
+  } else if(which==1)value=int(piano_gpu_max_mhz());
+  else if(which==2)value=int(piano_gpu_irq_control(-1));
+  else value=int(piano_gpu_irq_active());
   const int error=sysctl_handle_int(oid,&value,0,req);
   if(error || !req->newptr)return error;
   if(which==0) {
-    if(value<0 || uint32_t(value)>erhai_gpu_max_mhz())return EINVAL;
+    if(value<0 || uint32_t(value)>piano_gpu_max_mhz())return EINVAL;
     return ceilingSet(2,uint32_t(value)*1000)==kIOReturnSuccess?0:EIO;
   }
   if(which!=2)return EPERM;
   if(value!=0 && value!=1)return EINVAL;
-  erhai_gpu_irq_control(value);   // Applied by the power-serialized service at its next status tick.
+  piano_gpu_irq_control(value);   // Applied by the power-serialized service at its next status tick.
   return 0;
 }
 void registerGpuControls()
@@ -1231,13 +1235,13 @@ void registerGpuControls()
     o.oid_descr=descriptions[i];o.oid_version=SYSCTL_OID_VERSION;
     sysctl_register_oid(&o);
   }
-  // erhai: the GPU half of the frame timeline (FrameTrace.h): submissions with their pid, fence retirements, DCVS frequency.
+  // piano: the GPU half of the frame timeline (FrameTrace.h): submissions with their pid, fence retirements, DCVS frequency.
   static struct sysctl_oid traceOids[2];
   static bool traceRegistered;
   if(!traceRegistered) {
-    erhaiTraceRegister(traceOids,"erhai_trace_gpu_on","erhai_trace_gpu",
-        [](struct sysctl_oid *oid,void *,int,struct sysctl_req *req) {return erhaiTraceControl(&erhai_trace_gpu,oid,req);},
-        [](struct sysctl_oid *,void *,int,struct sysctl_req *req) {return erhaiTraceRead(&erhai_trace_gpu,req);});
+    pianoTraceRegister(traceOids,"piano_trace_gpu_on","piano_trace_gpu",
+        [](struct sysctl_oid *oid,void *,int,struct sysctl_req *req) {return pianoTraceControl(&piano_trace_gpu,oid,req);},
+        [](struct sysctl_oid *,void *,int,struct sysctl_req *req) {return pianoTraceRead(&piano_trace_gpu,req);});
     traceRegistered=true;
   }
 }
@@ -1618,7 +1622,7 @@ IOReturn Sm8750Gpu::setProperties(OSObject *properties)
     return kIOReturnNoResources;
   }
   thread_deallocate(worker);
-  sm8750_a830_note("stock GPU firmware accepted");
+  sm8750_a830_note("stock GPU firmware accepted (%s)", vendorFirmwareBoardName());
   return kIOReturnSuccess;
 }
 
@@ -1644,10 +1648,10 @@ bool Sm8750Gpu::start(IOService *provider)
   registerGpuBoost();
   registerBandwidth();
   registerGpuBusy();
-  gBoostArg = bootArg("sm8750-gpu-boost", 0) == 1 ? 1u : 0u;
+  gBoostArg = bootArg("sm8750-gpu-boost", 1) == 1 ? 1u : 0u;
   __atomic_store_n(&gBoostEnabled, gBoostArg, __ATOMIC_RELEASE);
   // sm8750_a830_note: start() runs before the line ring exists (gpu-boost342a lost these two through gpuLine).
-  if (gBoostArg) sm8750_a830_note("boost: sm8750-gpu-boost=1: the input kexts and callPlatformFunction(\"sm8750-gpu-boost\") raise a floor "
+  if (gBoostArg) sm8750_a830_note("boost: sm8750-gpu-boost=1 (default, =0 disables): the input kexts and callPlatformFunction(\"sm8750-gpu-boost\") raise a floor "
                                  "under every ceiling (machdep.sm8750_gpu_boost)");
   registerGpuRecovery();
   if (bootArg("sm8750-gpu-fault-test", 0) == 1) {

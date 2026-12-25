@@ -42,6 +42,9 @@ struct A830DcvsConfig {
     uint32_t idleWindowMs=0;            /* the window while idle, a submission wakes the thread anyway (0: windowMs) */
     /* A submission this long after the previous one begins a burst (machdep.sm8750_gpu_busy; Android's 80 ms KGSL idle timer). */
     uint32_t burstGapMs=80;
+    uint8_t activeBusFloor=0;           /* independent of the host's scanout vote */
+    uint8_t underrunFloorLevel=6;       /* bus-table-ddr: raise the host peak after an INTF1 underrun */
+    uint32_t underrunHoldMs=10000;      /* piano DCVS policy at commit 83a373fd: ten quiet seconds */
     uint32_t touchBoostKhz=734000,touchHoldMs=300;
     uint32_t statusMs=1000;             /* status rows, fault poll, memory row */
     uint32_t residencyMs=10000;         /* residency window of the DCVS row */
@@ -52,6 +55,7 @@ struct A830DcvsOps {
     IOReturn (*perfVote)(void *context,uint8_t level,uint32_t bw);   /* A830Hfi::perfVote: GX_BW_PERF_VOTE {1, level, bw} */
     void (*pollFaults)(void *context);                               /* A830Gmu/A830Smmu poll of unwired lines (may be null) */
     void (*everySecond)(void *context);                              /* awake or asleep (may be null) */
+    void (*underrunPeak)(uint32_t kbps)=nullptr;
 };
 
 struct A830DcvsStats {
@@ -84,6 +88,7 @@ public:
 
     /* Hooks (lock-free, interrupt-safe). */
     void noteSubmit();                  /* the GPU got jobs, from a submission or from what let earlier ones go */
+    void noteUnderruns(uint32_t total);
     void noteInput();                   /* touch, pen, key, trackpad: the boost and the slumber pre-wake */
     /* A frame the display wanted by due, or else a refresh period later; since and done as in GpuRun. From the display's thread. */
     void noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period);
@@ -161,6 +166,9 @@ private:
     uint32_t boostKhz_=0;uint64_t boostUntilNs_=0;   /* requestBoost: the floor and its end */
     uint32_t boostCapKhz_=0;uint64_t boostCapUntilNs_=0;   /* a boost's cap and its end */
     uint64_t touchUntil_=0;
+    uint32_t underruns_=0,seenUnderruns_=0;
+    uint64_t underrunUntil_=0;
+    bool busMax_=false,growing_=false,parkApplied_=false;
     /* hooks */
     uint32_t submits_=0,seenSubmits_=0,inputEvents_=0,inputSeen_=0,parked_=0;
     uint64_t lastSubmitNs_=0;
@@ -189,8 +197,9 @@ struct A830DcvsBusy {
     struct {uint32_t mhz;uint64_t ns;} level[Adreno830LevelMax + 1];
 };
 bool adreno830_dcvs_busy(struct A830DcvsBusy *out);
-/* Input kexts (ErhaiTouch/ErhaiKeyboard): event-driven boost and slumber pre-wake, lock-free. */
-void sm8750_gpu_input_boost(void);
+/* Input kexts (PianoTouch/PianoKeyboard): event-driven boost and slumber pre-wake, lock-free. */
+bool sm8750_gpu_input_boost(void);
+void pagani_display_underrun(uint32_t total);
 /* BootProgress RamoopsLog, some seconds before a timed reset (pagani-reset-after): the GPU drops to its lowest level and bus
  * so the SoC and the DRAM stacked on it cool down before the reset (a hot DRAM loses more of the log across it). Interrupt
  * safe; BootProgress carries a weak empty default. */

@@ -95,6 +95,7 @@ void fillBoard(Adreno830Board *b)
   b->cb_gpu = 0;
   b->cb_gmu = 2;
   b->smmu_actlr = SM8750_GPU_SMMU_ACTLR_DT;
+  b->hang_ms = argument("sm8750-gpu-hang-ms", 0);
   b->memory_mib = argument("sm8750-gpu-mem-cap-mib", 0);
   if (!b->memory_mib) b->memory_mib = sm8750_a830_memory_default(max_mem);
   b->render_reserve_mib = argument("sm8750-gpu-mem-ws-reserve-mib", 0);

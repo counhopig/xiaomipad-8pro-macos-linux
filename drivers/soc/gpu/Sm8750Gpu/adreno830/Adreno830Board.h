@@ -70,6 +70,7 @@ struct Adreno830Board {
     uint8_t slot_gpu,slot_lpac,slot_gmu;             /* preferred 0, 3, 1 */
     uint8_t cb_gpu,cb_gmu;                           /* 0, 2 */
     uint32_t smmu_actlr;                             /* 0x303 */
+    uint32_t hang_ms;                                /* sm8750-gpu-hang-ms: 0 selects the watchdog defaults */
     uint32_t memory_mib,render_reserve_mib;          /* what the GPU may hold wired, and the part only the render server gets */
     uint32_t qfprom_speedbin_offset,speedbin_bits;   /* 0x138, 9 */
     const Adreno830Level *levels[Adreno830BinCount];uint8_t level_count[Adreno830BinCount];uint8_t initial_level[Adreno830BinCount];
@@ -121,7 +122,7 @@ inline constexpr struct {const char *name;Adreno830KnobField field;} Adreno830Kn
 
 /* Defaults of ARCHITECTURE 3.6: the host rail and DDR votes the author's build was measured with (rails 1, DDR level 11,
  * floor = the boot level), the fixed GMU level 2 (222 MHz) of pagani-gpu-dcvs=0. The register trace is on while the bring-up
- * runs on hardware (it writes nothing unless BootProgress's ramoops log runs). pagani-gpu-irq 0: polled fences (the erhai board
+ * runs on hardware (it writes nothing unless BootProgress's ramoops log runs). pagani-gpu-irq 0: polled fences (the piano board
  * passes 1). */
 static inline void Adreno830KnobDefaults(Adreno830Board::Adreno830Knobs *knobs)
 {

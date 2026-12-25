@@ -4,7 +4,7 @@
 #include "AdrenoPM4.h"
 #ifndef ADRENO830_HOST_TEST
 #include "FrameTrace.h"
-extern "C" ErhaiTraceRing erhai_trace_gpu;
+extern "C" PianoTraceRing piano_trace_gpu;
 #endif
 
 static bool passed(uint32_t fence,uint32_t seq) {return int32_t(fence-seq)>=0;}
@@ -45,7 +45,7 @@ IOReturn GpuScheduler::emit(GpuJob *job)
     }
     __atomic_fetch_add(&job->queue->on_ring,1,__ATOMIC_RELAXED);
 #ifndef ADRENO830_HOST_TEST
-    ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuSubmit,job->seq,uint32_t(job->pid),job->context);
+    PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuSubmit,job->seq,uint32_t(job->pid),job->context);
 #endif
     {
         GpuHeld held(completion_);
@@ -93,7 +93,7 @@ bool GpuScheduler::complete()
     GpuHeld held(completion_);
     const uint32_t fence=__atomic_load_n(const_cast<const uint32_t *>(&ring_->memptrs()[A830_MEMPTRS_FENCE/4]),__ATOMIC_ACQUIRE);
 #ifndef ADRENO830_HOST_TEST
-    if(fence!=seen_)ERHAI_TRACE(&erhai_trace_gpu,kErhaiTraceGpuRetire,fence,seen_,0);
+    if(fence!=seen_)PIANO_TRACE(&piano_trace_gpu,kPianoTraceGpuRetire,fence,seen_,0);
 #endif
     seen_=fence;
     bool any=false;

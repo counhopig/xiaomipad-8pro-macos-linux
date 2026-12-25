@@ -13,7 +13,8 @@ static const unsigned counts[] = {SM8750_GPU_BIN0_COUNT, SM8750_GPU_BIN1_COUNT, 
 static uint32_t temperature = 450;
 static uint32_t tsens(void *, uint32_t) { return temperature | (1u << 21); }
 
-static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c)
+static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dcvs, A830DcvsConfig c,
+                     A830DcvsOps ops=gDcvsOps)
 {
     resetAll();
     CHECK(power.init(A830PowerConfig{},gIo,gPowerEnv,gPowerOps)==kIOReturnSuccess);
@@ -22,11 +23,11 @@ static void initBin2(A830PowerState &power, A830Recovery &recovery, A830Dcvs &dc
     static const A830DcvsTable table={bins[2],uint8_t(counts[2]),kDdr,12};
     static const Sm8750TsensIo sensors={nullptr,tsens};
     temperature=450;
-    CHECK(dcvs.init(c,table,gIo,gPowerEnv,gDcvsOps,&power,&recovery,&sensors)==kIOReturnSuccess);
+    CHECK(dcvs.init(c,table,gIo,gPowerEnv,ops,&power,&recovery,&sensors)==kIOReturnSuccess);
     CHECK(dcvs.start()==kIOReturnSuccess);
 }
 
-/* The desk under the governor, on erhai's levels. */
+/* The desk under the governor, on piano's levels. */
 struct GovernedDesk {
     A830PowerState power;A830Recovery recovery;A830Dcvs dcvs;
     Desk desk{dcvs};
@@ -201,7 +202,7 @@ static void testOppMaxPublication()
     }
 }
 
-/* The DCVS on erhai's fused bin 2 under a saturating load: the whole table (1100 MHz) with ACD, the fastest level without an ACD value
+/* The DCVS on piano's fused bin 2 under a saturating load: the whole table (1100 MHz) with ACD, the fastest level without an ACD value
  * (342 MHz) without it, said so in ceilingWhy; the sensors decide nothing here (105 C reported, the ceiling unchanged): only the external
  * ceiling, the thermal control's, lowers it. */
 static void testFullTableAndAcd()
@@ -337,8 +338,8 @@ static void testInputPrewakeAndBoost()
 
     // 1. Active GPU: sm8750_gpu_input_boost wakes thread and jumps to 734 MHz immediately, then drops on time at 300 ms.
     const uint32_t wakesBefore=gEnv.wakes;
-    sm8750_gpu_input_boost();
-    CHECK(gEnv.wakes==wakesBefore+1);
+    CHECK(sm8750_gpu_input_boost());
+    CHECK(gEnv.wakes==wakesBefore+1 && adreno830_dcvs_boost_requests()==1);
     const uint64_t boostStart=gEnv.now;
     uint64_t next=dcvs.serviceTick(gEnv.now);
     CHECK(dcvs.khz(dcvs.level())==734000);
@@ -359,8 +360,8 @@ static void testInputPrewakeAndBoost()
 
     // 3. Input while asleep: sm8750_gpu_input_boost wakes DCVS and pre-wakes GPU at 734 MHz before any Metal submit.
     const uint32_t wakesSlumber=gEnv.wakes;
-    sm8750_gpu_input_boost();
-    CHECK(gEnv.wakes==wakesSlumber+1);
+    CHECK(sm8750_gpu_input_boost());
+    CHECK(gEnv.wakes==wakesSlumber+1 && adreno830_dcvs_boost_requests()==2);
     gEnv.now+=1*Ms;
     dcvs.serviceTick(gEnv.now);
     CHECK(power.phase()==A830PowerActive && dcvs.khz(dcvs.level())==734000);
@@ -373,8 +374,48 @@ static void testInputPrewakeAndBoost()
     adreno830_dcvs_set_ceiling(0);
 }
 
+static void testScanoutPressure()
+{
+    constexpr uint64_t Ms=1000000;
+    A830PowerState power; A830Recovery recovery; A830Dcvs dcvs;
+    A830DcvsConfig c;
+    c.acd=true;c.initialLevel=1;c.activeBusFloor=7;
+    static uint32_t peak,calls;
+    A830DcvsOps ops=gDcvsOps;
+    ops.underrunPeak=[](uint32_t kbps) {peak=kbps;++calls;};
+    initBin2(power,recovery,dcvs,c,ops);
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.bus()==7 && dcvs.busOf(9)==8);         // active floor, then the OPP's own vote
+    const auto status=[&](uint32_t total) {
+        pagani_display_underrun(total);
+        gEnv.now+=c.statusMs*Ms;
+        dcvs.noteSubmit();
+        dcvs.serviceTick(gEnv.now);
+    };
+    status(1);
+    CHECK(peak==kDdr[6] && calls==1 && dcvs.busOf(9)==8);
+    status(2);
+    CHECK(peak==kDdr[6] && calls==1 && dcvs.busOf(9)==10);
+    for(unsigned second=1;second<10;++second)status(1);     // late reports never rewind the counter or lengthen the hold
+    CHECK(peak==kDdr[6] && calls==1 && dcvs.busOf(9)==10);
+    status(2);
+    CHECK(!peak && calls==2 && dcvs.busOf(9)==8);
+    status(3);
+    CHECK(peak==kDdr[6] && calls==3 && dcvs.busOf(9)==8);
+    gEnv.now+=500*Ms;
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.busOf(1)==2);                           // no active floor while idle
+    dcvs.noteSubmit();
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.busOf(1)==7);
+    dcvs.park();
+    dcvs.serviceTick(gEnv.now);
+    CHECK(dcvs.level()==1 && dcvs.bus()==2);           // a reset parks the bus even if another client was still submitting
+}
+
 int main()
 {
+    CHECK(!sm8750_gpu_input_boost());
     testOppMaxPublication();
     testFullTableAndAcd();
     testVoteFailures();
@@ -385,6 +426,7 @@ int main()
     testIdleAndResume();
     testIdleRace();
     testInputPrewakeAndBoost();
+    testScanoutPressure();
     std::printf("PASS: six fused tables to their tops (1100 MHz on bin 2), 342 MHz without ACD, no thermal decision of the DCVS's own, "
                 "refused and unanswered votes, suspend failures, slumber after a failure, displayed frames, idle and resume, "
                 "input pre-wake and boost\n");

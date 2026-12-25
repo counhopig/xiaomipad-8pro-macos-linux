@@ -2223,7 +2223,9 @@ void bindPower(Adreno830Device *d)
     }
     d->power_state.init(power,d->power_win,d->power_env,d->power_ops);
     d->power_state.setFaultSink(powerFaultSink,nullptr);
-    d->recovery.init(A830RecoveryConfig{},d->power_win,d->power_env,d->power_ops,d->recovery_ops,&d->power_state);
+    A830RecoveryConfig recovery;
+    recovery.setHangMs(d->board->hang_ms);
+    d->recovery.init(recovery,d->power_win,d->power_env,d->power_ops,d->recovery_ops,&d->power_state);
     d->power_state.start(d->level,d->bus);
 }
 /* The DCVS's GX_BW_PERF_VOTE. An error answer of the GMU (HFI status) comes back as it is, with a line (the first 8, then every
@@ -2268,7 +2270,7 @@ void idleEvent(A830IdleEvent event)
 void hostVotesToNeeds()
 {
     Sm8750RpmhHost &h=g830.host;
-    const IOReturn started=Sm8750Bandwidth().start(h.drv2,h.res);
+    const IOReturn started=Sm8750BandwidthStart(h.drv2,h.res);
     int rc=Sm8750RpmhHostRailsIdle(&h,A830HostMxVlvl,A830PanelCxVlvl);
     if(!rc)rc=started;
     A830IdleEvent e{};e.kind=A830IdleEventFloor;e.result=rc;
@@ -2334,9 +2336,12 @@ IOReturn stageDcvs(Adreno830Device *d,Adreno830Failure *f)
     config.initialLevel=d->level;config.initialBus=d->bus;
     const A830DcvsTable table={d->votes.level,d->votes.levels,b->ddr_kbps,b->ddr_levels};
     config.idleWindowMs=gIdle.windowMs;
+    /* Piano's active DDR vote: bus-table-ddr level 7 (ACV GPU perfmode). The idle vote follows scanout. */
+    config.activeBusFloor=7;
     gSlumbers={};
     hostVotesToNeeds();
-    A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsPollFaults,dcvsEverySecond};
+    A830DcvsOps ops={nullptr,dcvsPerfVote,dcvsPollFaults,dcvsEverySecond,
+                     [](uint32_t peak) {sm8750_bandwidth(SM8750_BANDWIDTH_UNDERRUN,0,peak);}};
     d->tsens_io={nullptr,tsensRead};
     IOReturn r=d->dcvs.init(config,table,d->power_win,d->power_env,ops,&d->power_state,&d->recovery,
                             mapped(A830WinTsensTm)?&d->tsens_io:nullptr);
@@ -2595,15 +2600,15 @@ void adreno830_set_os(const Adreno830Os *table) {osTable=table;}
 Adreno830Device *adreno830_device_for_test(void) {return &g830;}
 #endif
 
-extern "C" uint32_t erhai_gpu_max_mhz(void)
+extern "C" uint32_t piano_gpu_max_mhz(void)
 {
     return g830.oppMax.mhz();
 }
-/* The fused bin's GPU levels in kHz, lowest first, up to erhai_gpu_max_mhz (the thermal cooling states). Returns how many (at most
+/* The fused bin's GPU levels in kHz, lowest first, up to piano_gpu_max_mhz (the thermal cooling states). Returns how many (at most
  * capacity written); 0 before S0 selected the table. Lock-free. */
-extern "C" uint32_t erhai_gpu_levels_khz(uint32_t *khz,uint32_t capacity)
+extern "C" uint32_t piano_gpu_levels_khz(uint32_t *khz,uint32_t capacity)
 {
-    const uint32_t top=erhai_gpu_max_mhz()*1000u;
+    const uint32_t top=piano_gpu_max_mhz()*1000u;
     uint32_t n=0;
     for(uint32_t i=0;top && i<g830.votes.levels;++i)
         if(g830.votes.level[i].khz<=top) {
@@ -2612,17 +2617,17 @@ extern "C" uint32_t erhai_gpu_levels_khz(uint32_t *khz,uint32_t capacity)
         }
     return n;
 }
-extern "C" uint32_t erhai_gpu_irq_control(int value)
+extern "C" uint32_t piano_gpu_irq_control(int value)
 {
     if(value>=0)__atomic_store_n(&runtimeIrqWanted,uint32_t(value),__ATOMIC_RELEASE);
     return __atomic_load_n(&runtimeIrqWanted,__ATOMIC_ACQUIRE);
 }
-extern "C" uint32_t erhai_gpu_irq_active(void)
+extern "C" uint32_t piano_gpu_irq_active(void)
 {
     return g830.irq.attached() && !g830.irq.off() && !g830.irq.polled();
 }
 
-extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned which)
+extern "C" uint64_t piano_gpu_irq_diagnostic(unsigned which)
 {
     switch(which) {
     case 0:return g830.irq.attached();
@@ -2636,7 +2641,7 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned which)
     }
 }
 
-extern "C" void erhai_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk)
+extern "C" void piano_gpu_gmu_power_state(uint32_t *rpmh_state,uint32_t *gx_pwr_clk)
 {
     uint32_t rpmh=0xFFu,gx=0x3u;
     if(g830.power_state.accessBegin(false)) {

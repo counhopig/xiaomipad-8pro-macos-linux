@@ -6,5 +6,4 @@
 IOReturn retainVendorFirmware(OSDictionary *files);
 void releaseVendorFirmware();
 const char *vendorFirmwareBoardName();
-bool vendorFirmwareIsPiano();
 extern Adreno830Firmware gpuFirmware[4];

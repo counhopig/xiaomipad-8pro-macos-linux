@@ -31,6 +31,16 @@ static void testInit()
     CHECK(r.init(A830RecoveryConfig{},gIo,gPowerEnv,ops,gRecoveryOps,&power)==kIOReturnBadArgument);
     A830RecoveryOps rops=gRecoveryOps;rops.gate=nullptr;
     CHECK(r.init(A830RecoveryConfig{},gIo,gPowerEnv,gPowerOps,rops,&power)==kIOReturnBadArgument);
+    A830RecoveryConfig knob;
+    knob.setHangMs(0);
+    CHECK(knob.stuckMs==500 && knob.busyMs==10000);
+    knob.setHangMs(1);
+    CHECK(knob.stuckMs==knob.watchdogPeriodMs && knob.busyMs==10000);
+    knob.setHangMs(5000);
+    CHECK(knob.stuckMs==5000 && knob.busyMs==10000);
+    knob.setHangMs(UINT32_MAX);
+    CHECK(knob.stuckMs==60000 && knob.busyMs==60000);
+    CHECK(r.init(knob,gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnSuccess);
     A830RecoveryConfig c;c.stuckMs=100;
     CHECK(r.init(c,gIo,gPowerEnv,gPowerOps,gRecoveryOps,&power)==kIOReturnBadArgument);
     rops.gate=gRecoveryOps.gate;rops.readPipe=nullptr;rops.snapshot=nullptr;rops.irqRestore=nullptr;

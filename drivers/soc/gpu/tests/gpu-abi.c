@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* A C consumer of the same header the kernel and the Mesa C++ backend use. */
+#include "gpu_abi.h"
+#include <assert.h>
+#include <stddef.h>
+
+_Static_assert(GpuOpenType == 0x4133 && GpuMethodInfo == 0 && GpuMethodSubmit == 7 && GpuMethodWait == 8 && GpuMethodCount == 10,
+               "connection and selectors");
+_Static_assert(sizeof(struct GpuPage) == 16384 && offsetof(struct GpuPage, slots) == 64 && GpuPageSlots == 2040, "poll page");
+_Static_assert(sizeof(struct GpuInfo) == 72 && offsetof(struct GpuInfo, budget_bytes) == 64, "device limits");
+_Static_assert(sizeof(struct GpuBoCreate) == 24 && sizeof(struct GpuBoCreated) == 32 && sizeof(struct GpuBoState) == 16, "buffers");
+_Static_assert(sizeof(struct GpuEventCreate) == 16 && sizeof(struct GpuEventCreated) == 16, "event ports");
+_Static_assert(sizeof(struct GpuQueueCreated) == 16 && offsetof(struct GpuQueueCreated, fault_slot) == 12, "queue faults");
+_Static_assert(sizeof(struct GpuPoint) == 16 && sizeof(struct GpuWait) == 16 && sizeof(struct GpuHandle) == 8, "waits");
+_Static_assert(sizeof(struct GpuSubmit) == 16 && offsetof(struct GpuSubmit, signals) == 14, "submission counts");
+_Static_assert(sizeof(struct GpuIb) == 16 && sizeof(struct GpuSurfaceUse) == 16 && GpuMaxInput == 4096, "inline input");
+
+int main(void)
+{
+    assert(GpuTicksToNs(0) == 0);
+    assert(GpuTicksToNs(1) == 52);
+    assert(GpuTicksToNs(12) == 625);
+    assert(GpuTicksToNs(19200000) == 1000000000);
+    return 0;
+}

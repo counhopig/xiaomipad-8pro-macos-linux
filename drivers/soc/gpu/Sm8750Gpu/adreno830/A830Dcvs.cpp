@@ -3,8 +3,8 @@
 #include "A830Regs.h"
 #include "Adreno830Status.h"
 #if !defined(ADRENO830_HOST_TEST)
-#include "FrameTrace.h"   /* erhai: the frame timeline ring (Sm8750Gpu.cpp), off by default */
-extern "C" ErhaiTraceRing erhai_trace_gpu;
+#include "FrameTrace.h"   /* piano: the frame timeline ring (Sm8750Gpu.cpp), off by default */
+extern "C" PianoTraceRing piano_trace_gpu;
 #endif
 
 extern "C" {__attribute__((weak)) volatile uint32_t pagani_screen_state;}
@@ -41,7 +41,8 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
             return kIOReturnBadArgument;
     }
     if(!config.windowMs || config.initialLevel<1 || config.initialLevel>table.count ||
-       config.initialBus>=table.ddrLevels)
+       config.initialBus>=table.ddrLevels || config.activeBusFloor>=table.ddrLevels ||
+       (ops.underrunPeak && config.underrunFloorLevel>=table.ddrLevels))
         return kIOReturnBadArgument;
     config_=config;table_=table;io_=io;env_=env;ops_=ops;power_=power;recovery_=recovery;tsens_=tsens;
     stats_={};
@@ -53,7 +54,9 @@ IOReturn A830Dcvs::init(const A830DcvsConfig &config,const A830DcvsTable &table,
     __atomic_store_n(&published_,0u,__ATOMIC_RELEASE);
     governor_=A830Governor{};
     levelSince_=0;haveSample_=false;lastBusyPermille_=0;khzNs_=0;idle_=false;
-    submits_=seenSubmits_=inputEvents_=inputSeen_=0;
+    submits_=seenSubmits_=inputEvents_=inputSeen_=parked_=0;
+    underruns_=seenUnderruns_=0;underrunUntil_=0;
+    busMax_=growing_=parkApplied_=false;
     lastSubmitNs_=touchUntil_=0;
     boostKhz_=boostCapKhz_=0;boostUntilNs_=boostCapUntilNs_=0;
     nextStatus_=nextWatchdog_=0;residencyStart_=lastAccount_=0;statusBusyNs_=statusNs_=0;
@@ -134,7 +137,10 @@ uint8_t A830Dcvs::levelAtMost(uint32_t khz) const
 uint8_t A830Dcvs::busOf(uint8_t level) const
 {
     if(level<1 || level>table_.count)return 0;
-    return table_.levels[level-1].bus;
+    const auto &entry=table_.levels[level-1];
+    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE))return entry.bus;
+    const uint8_t bus=busMax_?entry.bus_max:entry.bus;
+    return __atomic_load_n(&idle_,__ATOMIC_ACQUIRE)?bus:max8(bus,config_.activeBusFloor);
 }
 
 uint8_t A830Dcvs::ceiling() const
@@ -170,7 +176,8 @@ void A830Dcvs::updateWakeTargets()
     const uint8_t top=ceiling();
     const uint8_t submit=min8(max8(levelAtLeast(governor_.khz()),floor_),top);
     const uint8_t touch=min8(max8(levelAtLeast(config_.touchBoostKhz),floor_),top);
-    power_->setWakeTargets(submit,busOf(submit),touch,busOf(touch));
+    const uint8_t floor=__atomic_load_n(&parked_,__ATOMIC_ACQUIRE)?0:config_.activeBusFloor;
+    power_->setWakeTargets(submit,max8(busOf(submit),floor),touch,max8(busOf(touch),floor));
 }
 
 /* ---- hooks -------------------------------------------------------------------------------------------------------- */
@@ -189,8 +196,15 @@ void A830Dcvs::noteSubmit()
 
 void A830Dcvs::noteInput()
 {
+    __atomic_fetch_add(&stats_.boostRequests,1u,__ATOMIC_RELAXED);
     __atomic_fetch_add(&inputEvents_,1u,__ATOMIC_RELEASE);
     env_.wake(env_.context);
+}
+
+void A830Dcvs::noteUnderruns(uint32_t total)
+{
+    uint32_t seen=__atomic_load_n(&underruns_,__ATOMIC_RELAXED);
+    while(total>seen && !__atomic_compare_exchange_n(&underruns_,&seen,total,true,__ATOMIC_RELEASE,__ATOMIC_RELAXED)) {}
 }
 
 void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t period)
@@ -203,7 +217,7 @@ void A830Dcvs::noteFrame(uint64_t since,uint64_t done,uint64_t due,uint64_t peri
     governor_.frame(ran,khz(ceiling()),since,done,due,period);
 #if !defined(ADRENO830_HOST_TEST)
     if(done>since && due>since)
-        erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
+        pianoTrace(&piano_trace_gpu,kPianoTraceGpuFrame,ran/1000,uint32_t((done-since)/1000),uint32_t((due-since)/1000));
 #endif
 }
 
@@ -260,8 +274,8 @@ uint64_t A830Dcvs::serviceTick(uint64_t now)
         return nextStatus_;
     }
     /* A reset is coming (park()): the knob ceiling and the floor go to the lowest level for the rest of the boot. */
-    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && (knobCeiling_!=1 || floor_!=1)) {
-        knobCeiling_=1;floor_=1;
+    if(__atomic_load_n(&parked_,__ATOMIC_ACQUIRE) && !parkApplied_) {
+        knobCeiling_=1;floor_=1;parkApplied_=true;
         updateWakeTargets();
     }
     /* UniXNU-piano: the external ceiling as last set (adreno830_dcvs_set_ceiling); the vote below goes under it at once. */
@@ -452,7 +466,7 @@ void A830Dcvs::vote(uint64_t now,uint8_t level,uint8_t bus,uint32_t busyPermille
     __atomic_store_n(&level_,level,__ATOMIC_RELEASE);
     __atomic_store_n(&levelSince_,now,__ATOMIC_RELEASE);
 #if !defined(ADRENO830_HOST_TEST)
-    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
+    pianoTrace(&piano_trace_gpu,kPianoTraceGpuFreq,khz(level)/1000,0,uint32_t(level)|uint32_t(bus)<<8|1u<<16);
 #endif
     ++stats_.votes;
     adreno830_status_add32(&adreno830_status.votes,1);
@@ -504,6 +518,25 @@ void A830Dcvs::periodic(uint64_t now)
     }
     stats_.busyPermille=uint16_t(statusNs_?statusBusyNs_*1000/statusNs_:0);
     statusBusyNs_=statusNs_=0;
+    /* An underrun buys the host DDR floor. Growth in consecutive samples also requests the GPU OPP's maximum bus. */
+    if(ops_.underrunPeak) {
+        const uint32_t total=__atomic_load_n(&underruns_,__ATOMIC_ACQUIRE);
+        if(total>seenUnderruns_) {
+            seenUnderruns_=total;
+            if(!underrunUntil_)ops_.underrunPeak(table_.ddrKbps[config_.underrunFloorLevel]);
+            underrunUntil_=now+ms(config_.underrunHoldMs);
+            if(growing_ && !busMax_) {busMax_=true;updateWakeTargets();}
+            growing_=true;
+        } else {
+            growing_=false;
+            if(underrunUntil_ && now>=underrunUntil_) {
+                underrunUntil_=0;
+                ops_.underrunPeak(0);
+                busMax_=false;
+                updateWakeTargets();
+            }
+        }
+    }
     if(ops_.everySecond)ops_.everySecond(ops_.context);
     if(!active)return;   /* asleep: the SLP row is A830PowerState's; no CX register may be read */
     if(ops_.pollFaults && power_->accessBegin(false)) {
@@ -516,7 +549,7 @@ void A830Dcvs::periodic(uint64_t now)
     adreno830_status_dcvs(khz(level_)/1000,stats_.busyPermille,level_,bus_,khz(floor_)/1000,khz(ceiling())/1000,1,table_.count,
                           residency);
 #if !defined(ADRENO830_HOST_TEST)
-    erhaiTrace(&erhai_trace_gpu,kErhaiTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
+    pianoTrace(&piano_trace_gpu,kPianoTraceGpuFreq,khz(level_)/1000,stats_.busyPermille,uint32_t(level_)|uint32_t(bus_)<<8);
 #endif
 }
 
@@ -575,9 +608,17 @@ extern "C" void adreno830_dcvs_submit(void)
     if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteSubmit();
 }
 
-extern "C" void sm8750_gpu_input_boost(void)
+extern "C" bool sm8750_gpu_input_boost(void)
 {
-    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteInput();
+    A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE);
+    if(!dcvs)return false;
+    dcvs->noteInput();
+    return true;
+}
+
+extern "C" void pagani_display_underrun(uint32_t total)
+{
+    if(A830Dcvs *dcvs=__atomic_load_n(&gDcvs,__ATOMIC_ACQUIRE))dcvs->noteUnderruns(total);
 }
 
 extern "C" void adreno830_dcvs_park(void)

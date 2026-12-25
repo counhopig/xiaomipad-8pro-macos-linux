@@ -68,6 +68,13 @@ struct A830RecoveryConfig {
     /* The CP does not move because shaders run (RBBM_STATUS GPU_BUSY_IGN_AHB_CP): one dispatch may take seconds. A GPU that does not move
      * at all raises HANG_DETECT itself long before; this ends an endless shader. Linux amdgpu lockup_timeout: 10000. */
     uint32_t busyMs=10000;
+    void setHangMs(uint32_t ms)
+    {
+        if(!ms)return;
+        /* sm8750-gpu-hang-ms: one watchdog period to one minute. Busy work gets at least the same allowance. */
+        stuckMs=ms<watchdogPeriodMs?watchdogPeriodMs:ms>60000?60000:ms;
+        if(busyMs<stuckMs)busyMs=stuckMs;
+    }
     uint32_t gbifTimeoutUs=100000;  /* each GBIF halt acknowledgement */
 };
 

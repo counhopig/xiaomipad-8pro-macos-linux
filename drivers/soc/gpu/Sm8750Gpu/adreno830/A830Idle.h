@@ -10,8 +10,8 @@
  *   DDR: what they say they need (Sm8750Bandwidth.h);
  *   CX at NOM_L1: the lit panel holds MMCX there (the MDP at 575 MHz) and CX is its parent on SM8750; UFS at HS-G5, USB and PCIe Gen3 need
  *     NOM, a GPU waking from its slumber less (the GMU's 650 MHz: SVS);
- *   MX at LOW_SVS, where Linux holds it on this tablet with the panel, UFS, USB and PCIe at work. */
-enum : uint32_t {A830PanelCxVlvl=0x140,A830HostMxVlvl=0x40};
+ *   MX at NOM_L1 too: keep the validated piano vote while the panel and shared peripherals run. */
+enum : uint32_t {A830PanelCxVlvl=0x140,A830HostMxVlvl=A830PanelCxVlvl};
 
 struct A830IdleConfig {
     uint32_t idleMs=1000;      /* sm8750-gpu-idle-ms */
