@@ -364,7 +364,7 @@ inline unsigned extractFixed5vMa(const Sm8750ChargeContract &c, const uint32_t (
     return 0;
 }
 
-// Sleep handover accepts only snapshots within McaProtection::cool's 3 s active protection window.
+// Match McaProtection::cool() (McaPolicy.h:78) 3 s active thermistor freshness window.
 inline constexpr uint64_t kSleepSnapshotFreshMs = 3000u;
 inline bool sleepSnapshotFresh(bool hasSample, uint64_t sampleAt, uint64_t now) {
     return hasSample && sampleAt && now >= sampleAt && now - sampleAt <= kSleepSnapshotFreshMs;
