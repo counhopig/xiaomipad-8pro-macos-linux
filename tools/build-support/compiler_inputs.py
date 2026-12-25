@@ -35,7 +35,7 @@ DRIVER_GROUP_FUNCTIONS = {
     'power': (),
     'keyboard': (),
 }
-ALL_SCOPED_FUNCTIONS = {fn for fns in DRIVER_GROUP_FUNCTIONS.values() for fn in fns} | {'run_group'}
+ALL_SCOPED_FUNCTIONS = {fn for fns in DRIVER_GROUP_FUNCTIONS.values() for fn in fns}
 
 
 def drivers_py_digest(group=None, drivers_path=None):

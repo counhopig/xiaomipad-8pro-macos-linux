@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import tomllib
 import unittest
 import zipfile
@@ -313,20 +314,27 @@ class ProductCacheTest(unittest.TestCase):
         incomplete.mkdir(parents=True)
         dead_tmp = cache / 'root' / '.tmp-dead-1234'
         dead_tmp.mkdir(parents=True)
+        old_ts = time.time() - (product_cache.STALE_TMP_GRACE_SEC + 60)
+        os.utime(dead_tmp, (old_ts, old_ts))
+        fresh_tmp = cache / 'root' / '.tmp-fresh-9999'
+        fresh_tmp.mkdir(parents=True)
         live_tmp = cache / 'root' / '.tmp-live-5678'
         live_tmp.mkdir(parents=True)
+        os.utime(live_tmp, (old_ts, old_ts))
         fd = os.open(live_tmp, os.O_RDONLY)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
         product_cache.prune(cache, keep=2)
 
-        # In root: k1 (touched by hit) and k3 (newest) survive; k2, incomplete, and dead_tmp are gone; live_tmp stays.
+        # In root: k1 (touched by hit) and k3 (newest) survive; k2, incomplete, and aged dead_tmp are gone;
+        # live_tmp (locked) and fresh_tmp (within grace window) stay.
         self.assertTrue((cache / 'root' / k1).is_dir())
         self.assertTrue((cache / 'root' / k3).is_dir())
         self.assertFalse((cache / 'root' / k2).exists())
         self.assertFalse(incomplete.exists())
         self.assertFalse(dead_tmp.exists())
+        self.assertTrue(fresh_tmp.is_dir())
         self.assertTrue(live_tmp.is_dir())
         # Both nested driver categories kept their own 2 newest entries.
         self.assertEqual(sorted(p.name for p in (cache / 'drivers/gpu').iterdir()), [k2, k3])
@@ -337,6 +345,8 @@ class ProductCacheTest(unittest.TestCase):
         cache = self.root / 'cache'
         locked_tmp = cache / 'root' / '.tmp-locked-1234'
         locked_tmp.mkdir(parents=True)
+        old_ts = time.time() - (product_cache.STALE_TMP_GRACE_SEC + 60)
+        os.utime(locked_tmp, (old_ts, old_ts))
         fd = os.open(locked_tmp, os.O_RDONLY)
         self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -2779,6 +2789,89 @@ class BootPublicationTest(unittest.TestCase):
         for target, ctx in seen.items():
             self.assertEqual(set(ctx.keys()), expected_keys, f'{target} received unexpected helper keys')
             self.assertNotIn('__name__', ctx)
+
+    def test_drivers_py_digest_includes_run_group_for_every_group(self):
+        ci_mod = runpy.run_path(str(REPO / 'tools/build-support/compiler_inputs.py'))
+        self.assertNotIn('run_group', ci_mod['ALL_SCOPED_FUNCTIONS'])
+        orig_drivers = (REPO / 'tools/build-support/drivers.py').read_text(encoding='utf-8')
+        self.assertIn('def run_group(name):', orig_drivers)
+        mod_drivers = orig_drivers.replace(
+            'def run_group(name):\n',
+            'def run_group(name):\n    _probe = 1\n',
+            1,
+        )
+        copy_path = self.root / 'drivers.py'
+        orig_path = self.root / 'drivers_orig.py'
+        orig_path.write_text(orig_drivers, encoding='utf-8')
+        copy_path.write_text(mod_drivers, encoding='utf-8')
+        for grp in ci_mod['DRIVER_GROUP_FUNCTIONS']:
+            with self.subTest(group=grp):
+                self.assertNotEqual(
+                    ci_mod['drivers_py_digest'](grp, orig_path),
+                    ci_mod['drivers_py_digest'](grp, copy_path),
+                )
+
+    def test_final_trustcache_local_fast_path_checks_tools_key(self):
+        import types
+        desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
+        work = self.root / 'trust-work'
+        inputs = self.root / 'trust-inputs'
+        work.mkdir()
+        inputs.mkdir()
+        (work / 'disk.img').write_bytes(b'root')
+        (work / 'scratch-disk.img').write_bytes(b'seed')
+        (work / 'scratch-project.img').write_bytes(b'proj')
+        (work / 'apple.trustcache').write_bytes(b'base')
+        (work / 'disk.json').write_text('{}', encoding='utf-8')
+
+        fake_tg = types.ModuleType('trust_gate')
+        fake_tg.root_binding = lambda p: {'root_stat': [1, 2, 3, 4], 'root_platform': 'linux', 'root_sha256': None}
+        fake_tg.file_sha256 = lambda p: hashlib.sha256(Path(p).read_bytes()).hexdigest()
+        fake_tg.root_matches = lambda inv, p, binding=None: inv.get('root_stat') == binding['root_stat']
+        fake_tg.write_inventory = lambda p, rec: Path(p).write_text(json.dumps(rec), encoding='utf-8')
+        fake_tg.prepare_scanner = lambda w: w / 'scanner'
+        fake_tg.make_trust = lambda records, base: b'trust'
+        scan_calls = []
+
+        def fake_scan(root, data, w, scanner, root_inventory=None, project_image=None):
+            scan_calls.append(root_inventory)
+            rec = {
+                **fake_tg.root_binding(root),
+                'seed_sha256': fake_tg.file_sha256(data),
+                'project_sha256': fake_tg.file_sha256(project_image),
+                'records': [],
+            }
+            fake_tg.write_inventory(w / 'inventory.json', rec)
+            fake_tg.write_inventory(w / 'non-user-executable.json', [])
+            fake_tg.write_inventory(w / 'root-inventory.json', {**fake_tg.root_binding(root), 'records': []})
+            return rec
+
+        fake_tg.scan = fake_scan
+        stale_inv = {
+            'root_stat': [1, 2, 3, 4],
+            'root_platform': 'linux',
+            'root_sha256': None,
+            'seed_sha256': fake_tg.file_sha256(work / 'scratch-disk.img'),
+            'project_sha256': fake_tg.file_sha256(work / 'scratch-project.img'),
+            'tools_key': 'stale',
+            'records': [],
+        }
+        (work / 'inventory.json').write_text(json.dumps(stale_inv), encoding='utf-8')
+        (work / 'root-inventory.json').write_text(json.dumps(stale_inv), encoding='utf-8')
+
+        fn = desktop['_final_trustcache']
+        with patch.dict(sys.modules, {'trust_gate': fake_tg}), \
+             patch.dict(fn.__globals__, {'sys': types.SimpleNamespace(platform='darwin')}):
+            fn(work, inputs, work)
+            self.assertEqual(len(scan_calls), 1)
+            self.assertIsNone(scan_calls[0])
+            saved = json.loads((work / 'inventory.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved['tools_key'], desktop['_inventory_tools_key']())
+            saved_root = json.loads((work / 'root-inventory.json').read_text(encoding='utf-8'))
+            self.assertEqual(saved_root['tools_key'], desktop['_inventory_tools_key']())
+            # Second call with matching tools_key hits the local fast path without re-scanning.
+            fn(work, inputs, work)
+            self.assertEqual(len(scan_calls), 1)
 
 
 if __name__ == '__main__':

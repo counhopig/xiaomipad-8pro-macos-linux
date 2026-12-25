@@ -13,10 +13,12 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 CACHE_FORMAT = 2
 DEFAULT_KEEP = 2
+STALE_TMP_GRACE_SEC = 60
 FICLONE = 0x40049409
 _SPARSE_BLOCK = 4 * 1024 * 1024
 _HEX = frozenset('0123456789abcdef')
@@ -394,14 +396,24 @@ def store_tree(cache_root, category, key, mapping, *, metadata=None, hardlink_it
                 pass
 
 
-def _remove_stale_tmp(path):
+def _remove_stale_tmp(path, grace_sec=STALE_TMP_GRACE_SEC):
     if path.is_symlink() or not path.is_dir():
         _remove_path(path)
         return
     fd = None
     try:
-        fd = os.open(path, os.O_RDONLY)
+        st_before = os.lstat(path)
+        if grace_sec > 0 and (time.time() - st_before.st_mtime) < grace_sec:
+            return
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        st_after = os.lstat(path)
+        st_fd = os.fstat(fd)
+        if ((st_after.st_dev, st_after.st_ino) != (st_before.st_dev, st_before.st_ino)
+                or (st_after.st_dev, st_after.st_ino) != (st_fd.st_dev, st_fd.st_ino)):
+            return
+        if grace_sec > 0 and (time.time() - st_after.st_mtime) < grace_sec:
+            return
         _remove_path(path)
     except OSError:
         return

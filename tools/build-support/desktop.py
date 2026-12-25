@@ -245,11 +245,14 @@ def _inventory_tools_key():
     return state.hexdigest()
 
 
-def _write_root_inventory_from(inventory, dest):
+def _write_root_inventory_from(inventory, dest, tools_key=None):
     import trust_gate
     root_records = [r for r in inventory['records'] if not r['path'].startswith('/image/Project/')]
-    trust_gate.write_inventory(dest, dict(root_stat=inventory['root_stat'], root_platform=inventory.get('root_platform', 'linux'),
-                                         root_sha256=inventory.get('root_sha256'), records=root_records))
+    record = dict(root_stat=inventory['root_stat'], root_platform=inventory.get('root_platform', 'linux'),
+                  root_sha256=inventory.get('root_sha256'), records=root_records)
+    if tools_key is not None:
+        record['tools_key'] = tools_key
+    trust_gate.write_inventory(dest, record)
 
 
 def final_trustcache(work, inputs):
@@ -260,19 +263,22 @@ def _final_trustcache(work, inputs, cache_stage):
     # Sign/stamp before volume assembly. Inventory the final APFS contents,
     # including recipe overlays, instead of guessing a list of staging binaries.
     # The system disk is most of the scan: an inventory of the same disk file (device, inode, size, mtime) is reused,
-    # whole when the seed and the project image are the same too.
+    # whole when the seed, the project image, and the inventory tooling are the same too.
     import trust_gate
     root, data, project = work / 'disk.img', work / 'scratch-disk.img', work / 'scratch-project.img'
     binding = trust_gate.root_binding(root)
     seed_sha = trust_gate.file_sha256(data)
     proj_sha = trust_gate.file_sha256(project)
+    tools_key = _inventory_tools_key()
     previous = json.loads((work / 'inventory.json').read_text()) if (work / 'inventory.json').is_file() else {}
     if (previous and trust_gate.root_matches(previous, root, binding=binding) and previous.get('seed_sha256') == seed_sha
-            and previous.get('project_sha256') == proj_sha):
+            and previous.get('project_sha256') == proj_sha and previous.get('tools_key') == tools_key):
         inventory = previous
         system_path = work / 'root-inventory.json'
-        if not system_path.is_file() or not trust_gate.root_matches(json.loads(system_path.read_text()), root, binding=binding):
-            _write_root_inventory_from(inventory, system_path)
+        prev_root = json.loads(system_path.read_text()) if system_path.is_file() else {}
+        if (not prev_root or not trust_gate.root_matches(prev_root, root, binding=binding)
+                or prev_root.get('tools_key') != tools_key):
+            _write_root_inventory_from(inventory, system_path, tools_key=tools_key)
     else:
         pc = runpy.run_path(str(SUPPORT / 'product_cache.py'))
         cache_root = pc['resolve'](inputs)
@@ -282,10 +288,10 @@ def _final_trustcache(work, inputs, cache_stage):
 
         def bind_cached(cached, path):
             cached.update(binding)
+            cached['tools_key'] = tools_key
             trust_gate.write_inventory(path, cached)
             return True
 
-        tools_key = _inventory_tools_key() if root_sha else None
         desk_key = (hashlib.sha256(f'{root_sha}\0{seed_sha}\0{proj_sha}\0{tools_key}'.encode()).hexdigest()
                     if root_sha else None)
         root_inv_key = (hashlib.sha256(f'{root_sha}\0{tools_key}'.encode()).hexdigest()
@@ -300,7 +306,7 @@ def _final_trustcache(work, inputs, cache_stage):
             cached = json.loads((cache_stage / 'inventory.json').read_text())
             if (cached.get('seed_sha256') == seed_sha and cached.get('project_sha256') == proj_sha
                     and bind_cached(cached, work / 'inventory.json')):
-                _write_root_inventory_from(cached, work / 'root-inventory.json')
+                _write_root_inventory_from(cached, work / 'root-inventory.json', tools_key=tools_key)
                 if cache_stage != work:
                     (cache_stage / 'non-user-executable.json').replace(work / 'non-user-executable.json')
                 inventory = cached
@@ -308,8 +314,9 @@ def _final_trustcache(work, inputs, cache_stage):
                 pc['evict'](cache_root, 'desktop-inventory', desk_key)
         if inventory is None:
             system_path = work / 'root-inventory.json'
-            system = (system_path if system_path.is_file() and
-                      trust_gate.root_matches(json.loads(system_path.read_text()), root, binding=binding) else None)
+            prev_root = json.loads(system_path.read_text()) if system_path.is_file() else {}
+            system = (system_path if prev_root and trust_gate.root_matches(prev_root, root, binding=binding)
+                      and prev_root.get('tools_key') == tools_key else None)
             if system is None and root_inv_key and pc['restore_tree'](
                 cache_root, 'root-inventory', root_inv_key,
                 [('root-inventory.json', cache_stage / 'root-inventory.json')], private=True,
@@ -335,6 +342,12 @@ def _final_trustcache(work, inputs, cache_stage):
             finally:
                 os.environ.clear()
                 os.environ.update(prev_env)
+            inventory['tools_key'] = tools_key
+            trust_gate.write_inventory(work / 'inventory.json', inventory)
+            if system is None and system_path.is_file():
+                root_data = json.loads(system_path.read_text())
+                root_data['tools_key'] = tools_key
+                trust_gate.write_inventory(system_path, root_data)
             if root_inv_key and system_path.is_file():
                 pc['store_tree'](cache_root, 'root-inventory', root_inv_key,
                                  [('root-inventory.json', system_path)], private=True)
