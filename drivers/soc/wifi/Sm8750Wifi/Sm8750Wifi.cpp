@@ -8043,7 +8043,10 @@ bool Sm8750Wifi::start(IOService *provider)
     return false;
   }
   firmwareLock = IOLockAlloc();
-  if (!firmwareLock) return false;
+  if (!firmwareLock) {
+    __atomic_store_n(&gStarted, 0u, __ATOMIC_RELEASE);
+    return false;
+  }
   if (gArgs.level >= 6) allocateLists();
   note("start: sm8750-wifi=%u spmi=%u smmu=%u cmddb=%u hwcg=%u delay=%u repeat=%u samples=%u (WCN7860 %04x:%04x on PCIe0 %#llx)",
        gArgs.level, gArgs.spmi, gArgs.smmu, gArgs.cmddb, gArgs.hwcg, gArgs.delay, gArgs.repeat, gArgs.samples, kEndpointVendor,
