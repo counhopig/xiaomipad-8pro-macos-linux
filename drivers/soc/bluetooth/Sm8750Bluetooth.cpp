@@ -472,27 +472,6 @@ constexpr unsigned kLockStepUs = 10;
 
 void lockDelayUs(void *, uint32_t us) { IODelay(us); }
 
-bool lockAcquire(volatile uint32_t *word, uint32_t *waits, unsigned steps)
-{
-  for (uint32_t n = 0;; ++n) {
-    uint32_t expected = 0;
-    if (__atomic_compare_exchange_n(word, &expected, kTag, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-      *waits = n;
-      return true;
-    }
-    if (n >= steps) {
-      *waits = n;
-      return false;
-    }
-    IODelay(kLockStepUs);
-  }
-}
-void lockRelease(volatile uint32_t *word)
-{
-  uint32_t expected = kTag;
-  __atomic_compare_exchange_n(word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED);
-}
-
 // The QUP2 vote word is read-modify-written under A830's lock word (PianoTouch's protocol: 10 us steps, at most 50 ms; a holder that
 // keeps it longer is reported and the update goes ahead, as bits are only ever set by it, and withdrawn only when they were ours).
 // sm8750_gcc_vote_unlock uses CAS against kTag, so unlocking without a global boolean never clears another owner's lock.
