@@ -587,7 +587,7 @@ static int read_all_at(int fd, uint8_t *buf, size_t len, off_t off) {
 
 static int cmd_storage(const char *dir, unsigned mb, unsigned rand_ops) {
     char path[512];
-    int plen = snprintf(path, sizeof(path), "%s/piano-bench-io.%ld.bin", dir, (long)getpid());
+    int plen = snprintf(path, sizeof(path), "%s/piano-bench-io.XXXXXX", dir);
     if (plen <= 0 || (size_t)plen >= sizeof(path)) {
         fprintf(stderr, "storage: path too long\n");
         return 2;
@@ -607,18 +607,15 @@ static int cmd_storage(const char *dir, unsigned mb, unsigned rand_ops) {
     }
 
     int direct = 0;
-    int fd = -1;
-#ifdef __APPLE__
-    fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    if (fd >= 0 && fcntl(fd, F_NOCACHE, 1) == 0) direct = 1;
-#else
-    fd = open(path, O_RDWR | O_CREAT | O_TRUNC | O_DIRECT, 0600);
+    int fd = mkstemp(path);
     if (fd >= 0) {
-        direct = 1;
-    } else {
-        fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
-    }
+#ifdef __APPLE__
+        if (fcntl(fd, F_NOCACHE, 1) == 0) direct = 1;
+#else
+        int flags = fcntl(fd, F_GETFL);
+        if (flags >= 0 && fcntl(fd, F_SETFL, flags | O_DIRECT) == 0) direct = 1;
 #endif
+    }
     if (fd < 0) {
         fprintf(stderr, "storage: open %s failed: %s\n", path, strerror(errno));
         free(buf);
@@ -858,17 +855,21 @@ static int cmd_trace(int argc, char **argv) {
             fprintf(stderr, "trace capture: reading rings failed (%s)\n", strerror(errno));
             return 1;
         }
+        int wrc = 0;
         if (prefix) {
             char gp[512], dp[512];
-            snprintf(gp, sizeof(gp), "%s.gpu.bin", prefix);
-            snprintf(dp, sizeof(dp), "%s.disp.bin", prefix);
-            (void)write_entire_file(gp, gb, gl);
-            (void)write_entire_file(dp, db, dl);
+            int gn = snprintf(gp, sizeof(gp), "%s.gpu.bin", prefix);
+            int dn = snprintf(dp, sizeof(dp), "%s.disp.bin", prefix);
+            if (gn <= 0 || (size_t)gn >= sizeof(gp) || dn <= 0 || (size_t)dn >= sizeof(dp) ||
+                write_entire_file(gp, gb, gl) != 0 || write_entire_file(dp, db, dl) != 0) {
+                fprintf(stderr, "trace capture: failed writing output files for prefix %s\n", prefix);
+                wrc = 1;
+            }
         }
         int rc = analyze_raw_buffers(gb, gl, db, dl, 120.0);
         free(gb);
         free(db);
-        return rc;
+        return wrc ? wrc : rc;
     }
     fprintf(stderr, "trace: unknown action %s\n", sub);
     return 2;
