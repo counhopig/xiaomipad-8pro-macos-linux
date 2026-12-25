@@ -4,65 +4,6 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
-// Immortal per-SPI slot backing armcpu_spi_attach() (which has no detach API): lock and slot
-// stay valid for the lifetime of the kernel so a late SPI after destroy() never dereferences
-// a freed lock or torn-down owner object.
-template <class LockT>
-struct PianoBtIrqSlot {
-  LockT *lock = nullptr;
-  uintptr_t seVa = 0;
-  uint32_t savedSIrqEn = 0;
-  bool hasSavedSIrqEn = false;
-  bool attached = false;
-  volatile uint32_t destroyed = 0;
-  volatile uint32_t irqCount = 0;
-  void *owner = nullptr;
-
-  template <class AllocFn>
-  bool ensureLock(AllocFn alloc)
-  {
-    if (__atomic_load_n(&lock, __ATOMIC_ACQUIRE)) return true;
-    LockT *lk = alloc();
-    if (!lk) return false;
-    __atomic_store_n(&lock, lk, __ATOMIC_RELEASE);
-    return true;
-  }
-
-  template <class LockFn, class UnlockFn, class MaskFn, class KickFn>
-  bool handleIrq(LockFn lockFn, UnlockFn unlockFn, MaskFn maskFn, KickFn kickFn)
-  {
-    LockT *lk = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
-    if (!lk) return false;
-    bool handled = false;
-    lockFn(lk);
-    if (!__atomic_load_n(&destroyed, __ATOMIC_ACQUIRE) && seVa != 0) {
-      maskFn(seVa);
-      __atomic_add_fetch(&irqCount, 1u, __ATOMIC_RELAXED);
-      if (owner) kickFn(owner);
-      handled = true;
-    }
-    unlockFn(lk);
-    return handled;
-  }
-
-  template <class DisableSpiFn, class LockIrqFn, class UnlockIrqFn, class DisarmFn>
-  void destroy(DisableSpiFn disableSpi, LockIrqFn lockIrq, UnlockIrqFn unlockIrq, DisarmFn disarmFn)
-  {
-    __atomic_store_n(&destroyed, 1u, __ATOMIC_SEQ_CST);
-    disableSpi();
-    LockT *lk = __atomic_load_n(&lock, __ATOMIC_ACQUIRE);
-    if (!lk) return;
-    const auto saved = lockIrq(lk);
-    if (seVa != 0) {
-      disarmFn(seVa, savedSIrqEn, hasSavedSIrqEn);
-      seVa = 0;
-      hasSavedSIrqEn = false;
-    }
-    owner = nullptr;
-    unlockIrq(lk, saved);
-  }
-};
-
 #ifdef KERNEL
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
