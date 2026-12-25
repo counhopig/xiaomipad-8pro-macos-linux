@@ -130,6 +130,7 @@
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSBoolean.h>
 #include <PianoPowerContract.h>
+#include <Sm8750SharedLocks.h>
 #include <PianoDisplayFollow.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
 namespace { pianoperf::InputNotifier gPerfInput; }   // PianoThermal's input boost (PianoPerfInput.h)
@@ -408,7 +409,6 @@ void rscWr(uint32_t at, uint32_t v) { wr32(gRsc.va + kRscTcs + at, v); }
 // IRQ_ENABLE) at once. PianoA830 is in configs/k27-native-kexts.txt and PianoKeyboard comes after the list (PIANO_EXTRA_KEXTS), so
 // the KC linker (no weak imports) resolves this to A830's single copy; PianoKeyboard.json names PianoA830 as a library. The protocol
 // is A830's: compare-exchange 0 for our tag, 10 us between tries, at most 2 s, store 0 to release.
-extern "C" volatile uint32_t sm8750_rpmh_drv2_owner;
 constexpr uint32_t kDrv2Tag = 0x4b425244;   // "KBRD"
 constexpr unsigned kDrv2Steps = 200000, kDrv2StepUs = 10;
 

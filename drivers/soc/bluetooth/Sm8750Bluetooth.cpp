@@ -28,6 +28,8 @@
 void *operator new(size_t, void *) noexcept;
 #endif
 #include <Sm8750PowerContract.h>
+#include <Sm8750RpmhAbi.h>
+#include <Sm8750SharedLocks.h>
 #define SM8750_WCN_RAILS_KERNEL
 #include <Sm8750WcnRails.h>
 #include "BtBringup.h"
@@ -463,16 +465,12 @@ void hwStep(void *, int step, const char *what)
   note("step %d: %s", step, what);
 }
 
-// ---- Sm8750Gpu's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c; Sm8750Gpu is listed before this kext and named as a library in
+// ---- Sm8750Gpu's lock words (Sm8750SharedLocks.h, Sm8750RpmhAbi.h; Sm8750Gpu is listed before this kext and named as a library in
 // Sm8750Bluetooth.json, so the KC linker resolves both to A830's single copy, as for Sm8750Wifi, PianoTouch, PianoKeyboard).
-extern "C" {
-extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-}
 constexpr uint32_t kTag = Sm8750WcnTagBt;   // "BTH1" in every lock word
 constexpr unsigned kLockStepUs = 10;
+
+void lockDelayUs(void *, uint32_t us) { IODelay(us); }
 
 bool lockAcquire(volatile uint32_t *word, uint32_t *waits, unsigned steps)
 {
@@ -497,17 +495,16 @@ void lockRelease(volatile uint32_t *word)
 
 // The QUP2 vote word is read-modify-written under A830's lock word (PianoTouch's protocol: 10 us steps, at most 50 ms; a holder that
 // keeps it longer is reported and the update goes ahead, as bits are only ever set by it, and withdrawn only when they were ours).
-bool gVoteLocked;
+// sm8750_gcc_vote_unlock uses CAS against kTag, so unlocking without a global boolean never clears another owner's lock.
 int hwVoteLock(void *, int take)
 {
   if (!take) {
-    if (gVoteLocked) lockRelease(&sm8750_gcc_vote_owner);
-    gVoteLocked = false;
+    sm8750_gcc_vote_unlock(kTag);
     return 0;
   }
   uint32_t waits = 0;
-  gVoteLocked = lockAcquire(&sm8750_gcc_vote_owner, &waits, 5000);
-  if (!gVoteLocked)
+  const int acquired = sm8750_gcc_vote_lock(kTag, 5000, kLockStepUs, lockDelayUs, nullptr, &waits);
+  if (!acquired)
     note("GCC vote lock held by %#x for 50 ms: the vote word is updated anyway", __atomic_load_n(&sm8750_gcc_vote_owner, __ATOMIC_ACQUIRE));
   else if (waits)
     note("GCC vote lock taken after %u waits of %u us", waits, kLockStepUs);

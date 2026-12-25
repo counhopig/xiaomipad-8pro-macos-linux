@@ -11,8 +11,7 @@
 #include <kern/thread.h>
 #include "BtHw.h"
 #include "GeniUart.h"
-extern "C" IOReturn armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *);
-extern "C" IOReturn armcpu_spi_set_enabled(uint32_t, bool);
+#include <ArmCpuSpiAbi.h>
 #endif
 
 namespace sm8750bt {

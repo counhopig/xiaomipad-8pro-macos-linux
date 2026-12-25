@@ -6,6 +6,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include "Sm8750VideoVTContract.h"
+#include "../../../common/include/Sm8750IosurfaceAbi.h"
 
 namespace sm8750video {
 namespace vtsurface {
@@ -13,16 +14,28 @@ namespace vtsurface {
 // IOSurface.kext's exported members, called with the object first. A writing device unlock bumps the seed.
 OSObject *rootLookupSurface(OSObject *root, uint32_t id, task_t task)
   __asm("__ZN13IOSurfaceRoot13lookupSurfaceEjP4task");
-IOMemoryDescriptor *surfaceMemory(const OSObject *surface) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
 uint64_t surfaceAllocOffset(const OSObject *surface) __asm("__ZNK9IOSurface14getAllocOffsetEv");
 uint64_t surfaceAllocSize(const OSObject *surface) __asm("__ZNK9IOSurface12getAllocSizeEv");
-uint32_t surfacePixelFormat(const OSObject *surface) __asm("__ZNK9IOSurface14getPixelFormatEv");
-uint32_t surfacePlaneCount(const OSObject *surface) __asm("__ZNK9IOSurface13getPlaneCountEv");
-uint64_t surfacePlaneWidth(const OSObject *surface, uint32_t plane) __asm("__ZNK9IOSurface13getPlaneWidthEj");
-uint64_t surfacePlaneHeight(const OSObject *surface, uint32_t plane) __asm("__ZNK9IOSurface14getPlaneHeightEj");
-uint64_t surfacePlaneOffset(const OSObject *surface, uint32_t plane) __asm("__ZNK9IOSurface14getPlaneOffsetEj");
-uint64_t surfacePlaneBytesPerRow(const OSObject *surface, uint32_t plane)
-  __asm("__ZNK9IOSurface19getPlaneBytesPerRowEj");
+#ifdef KERNEL
+inline IOMemoryDescriptor *surfaceMemory(const OSObject *surface) { return sm8750iosurface::getMemoryDescriptor(surface); }
+inline uint32_t surfacePixelFormat(const OSObject *surface) { return sm8750iosurface::getPixelFormat(surface); }
+inline uint32_t surfacePlaneCount(const OSObject *surface) { return sm8750iosurface::getPlaneCount(surface); }
+inline uint64_t surfacePlaneWidth(const OSObject *surface, uint32_t plane) { return sm8750iosurface::getPlaneWidth(surface, plane); }
+inline uint64_t surfacePlaneHeight(const OSObject *surface, uint32_t plane) { return sm8750iosurface::getPlaneHeight(surface, plane); }
+inline uint64_t surfacePlaneOffset(const OSObject *surface, uint32_t plane) { return sm8750iosurface::getPlaneOffset(surface, plane); }
+inline uint64_t surfacePlaneBytesPerRow(const OSObject *surface, uint32_t plane)
+{
+  return sm8750iosurface::getPlaneBytesPerRow(surface, plane);
+}
+#else
+IOMemoryDescriptor *surfaceMemory(const OSObject *surface);
+uint32_t surfacePixelFormat(const OSObject *surface);
+uint32_t surfacePlaneCount(const OSObject *surface);
+uint64_t surfacePlaneWidth(const OSObject *surface, uint32_t plane);
+uint64_t surfacePlaneHeight(const OSObject *surface, uint32_t plane);
+uint64_t surfacePlaneOffset(const OSObject *surface, uint32_t plane);
+uint64_t surfacePlaneBytesPerRow(const OSObject *surface, uint32_t plane);
+#endif
 uint8_t surfacePlaneCompression(const OSObject *surface, uint32_t plane)
   __asm("__ZNK9IOSurface25getCompressionTypeOfPlaneEj");
 IOReturn deviceLockSurface(OSObject *surface, uint32_t options) __asm("__ZN9IOSurface17deviceLockSurfaceEj");

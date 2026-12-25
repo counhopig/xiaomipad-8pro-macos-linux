@@ -1,19 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #include "Sm8750Rpmh.h"
+#include "../../../../../../common/include/Sm8750RpmhAbi.h"
 #include <stddef.h>
 
 /* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
  * name and type; the static kernel link coalesces the definitions into one word. */
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 #ifndef ADRENO830_MACOS
 __attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
-#else
-struct sm8750_rpmh_cmd {
-    uint32_t addr;
-    uint32_t data;
-    uint32_t wait;
-};
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, unsigned count);
 #endif
 
 /* DRV-2 registers outside the TCSes */

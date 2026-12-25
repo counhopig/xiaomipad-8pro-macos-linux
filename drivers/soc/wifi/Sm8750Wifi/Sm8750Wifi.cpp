@@ -84,6 +84,8 @@
 #include <stdarg.h>
 #include <Sm8750Irq.h>
 #include <Sm8750PowerContract.h>
+#include <Sm8750RpmhAbi.h>
+#include <Sm8750SharedLocks.h>
 #include <sys/sysctl.h>
 #include <sys/errno.h>
 #include <sys/kern_control.h>
@@ -1087,15 +1089,8 @@ void hwStep(void *, int step, const char *what)
 }
 
 // ---- Sm8750Gpu's lock words (package/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.h and Sm8750GpuPower.c): one 32-bit word
-// each, 0 = free, else the holder's tag. Sm8750Gpu is listed before Sm8750Wifi in configs/k27-native-kexts.txt and is named as a
-// library in Sm8750Wifi.json, so the KC linker (no weak imports) resolves both to A830's single copy, the way Sm8750Power,
-// PianoKeyboard (DRV-2) and PianoTouch (the GCC vote words) do.
-extern "C" {
-extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-}
+// Sm8750Gpu is listed before Sm8750Wifi in configs/k27-native-kexts.txt and is named as a library in Sm8750Wifi.json,
+// so the KC linker resolves the lock words in Sm8750SharedLocks.h to A830's single copy.
 constexpr uint32_t kTag = 0x57494649;   // "WIFI"
 // Sm8750GpuPower.c sm8750_gcc_vote_owner spin step (upstream Sm8750Wifi.cpp)
 constexpr unsigned kLockStepUs = 10;

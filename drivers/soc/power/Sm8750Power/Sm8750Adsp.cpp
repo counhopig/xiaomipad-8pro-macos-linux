@@ -48,17 +48,13 @@
 #include "AdspObserve.h"
 #include "AdspTrace.h"
 #define SM8750_SCM_LOCK_KERNEL 1
+#include <ArmCpuSpiAbi.h>
+#include <Sm8750RpmhAbi.h>
 #include <Sm8750ScmLock.h>
 extern "C" {
 boolean_t pmap_valid_address(uint64_t addr);
 void piano_adsp_charger_transport_lost(void);
 void piano_adsp_publish_irq(bool attached, uint32_t spi);
-// Resolve ArmCpu SPI exports as direct kernel imports (same pattern as Sm8750Video and Sm8750Gpu).
-IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
-                           uint32_t *readback, uint64_t *router);
-IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
 void sm8750_rpmh_adsp_handover(void);
 uint32_t sm8750_soccp_dstate(void);
 kern_return_t sm8750_rpmh_proxy_arc(uint32_t addr, uint32_t level);

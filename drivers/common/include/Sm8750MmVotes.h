@@ -47,6 +47,9 @@
 extern "C" {
 #endif
 
+extern volatile uint32_t sm8750_mm_votes_owner;
+extern volatile uint32_t sm8750_mm_votes[32];
+
 enum {
     SM8750_MM_MXC = 0,                         // "mxc.lvl" (an ARC: vlvl corners)
     SM8750_MM_MMCX = 1,                        // "mmcx.lvl" (an ARC)

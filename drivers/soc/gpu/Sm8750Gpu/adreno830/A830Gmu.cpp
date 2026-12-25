@@ -1064,11 +1064,9 @@ IOReturn A830Gmu::pollFatal()
 #include "NativeAdrenoKernelTime.h"
 #include <kern/thread_call.h>
 
+#include "A830Irq.h"
 extern "C" {
-/* PaganiArmCpu (PD drivers/PaganiArmCpu/ArmCpu.cpp) exports armcpu_spi_attach/disable/enable (ARCHITECTURE 4.12.1). The
- * weak defaults the statically linked kernel needs (it refuses undefined weak references) are A830Irq.cpp's, one set for the
- * whole archive; with them the GMU interrupts stay off and their fatal bits are polled. */
-IOReturn armcpu_spi_attach(uint32_t,bool,void (*)(void *),void *,uint32_t *,uint64_t *);
+/* PaganiArmCpu exports armcpu_spi_attach (ArmCpuSpiAbi.h via A830Irq.h); A830Irq.cpp owns the weak host-test defaults. */
 IOReturn armcpu_spi_disable(uint32_t);
 IOReturn armcpu_spi_enable(uint32_t);
 }

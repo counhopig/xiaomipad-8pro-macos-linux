@@ -57,12 +57,11 @@ void dpuSlicesStart(IOService *dpu);
 bool dpuSlicesPlatformFunction(const OSSymbol *name, void *p1, void *p2, void *p3, IOReturn *result);
 void dpuSlicesSleepStatus(bool *started, bool *displayOff, bool *panelManaged, const char **panelState, bool *scanout);
 
+#include <Sm8750SharedLocks.h>
+
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_dpu_stage = 0;
-// Sm8750Gpu's lock word of the GCC clock registers (0 free, else the holder's tag); Sm8750Gpu links first and is a library of
-// Sm8750Dpu.json. Taken only by sm8750-dpu-ahb-vote.
-extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
 namespace {

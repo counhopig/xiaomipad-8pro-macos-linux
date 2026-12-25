@@ -11,7 +11,6 @@ extern "C" PianoTraceRing piano_trace_gpu;
 /* Resolve kernel SPI exports as imports. The native collection linker keeps local
  * weak definitions, so an unsupported fallback here would shadow the real GIC. */
 #if defined(ADRENO830_MACOS)
-extern "C" IOReturn armcpu_spi_set_enabled(uint32_t, bool);
 extern "C" IOReturn armcpu_spi_disable(uint32_t id) {return armcpu_spi_set_enabled(id,false);}
 extern "C" IOReturn armcpu_spi_enable(uint32_t id) {return armcpu_spi_set_enabled(id,true);}
 #else

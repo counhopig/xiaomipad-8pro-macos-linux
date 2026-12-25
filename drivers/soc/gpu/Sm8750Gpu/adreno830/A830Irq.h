@@ -2,6 +2,7 @@
 #ifndef A830_IRQ_H
 #define A830_IRQ_H
 #include "A830Sched.h"
+#include "../../../../common/include/ArmCpuSpiAbi.h"
 #include <IOKit/IOTypes.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -19,11 +20,9 @@
 class A830Fence;
 
 /* ---- Platform SPI layer (ARCHITECTURE 4.12.1) ----
- * PaganiArmCpu exports these. The static kernel link refuses undefined weak references, so A830Irq.cpp carries weak
- * defaults that answer kIOReturnUnsupported (count: 0): a board without an export behaves as "missing". */
+ * PaganiArmCpu exports armcpu_spi_attach/count/set_enabled (ArmCpuSpiAbi.h). The static kernel link refuses undefined weak
+ * references, so A830Irq.cpp carries weak defaults that answer kIOReturnUnsupported (count: 0): a board without an export behaves as "missing". */
 extern "C" {
-IOReturn armcpu_spi_attach(uint32_t intid,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router);
-uint64_t armcpu_spi_count(uint32_t intid);
 IOReturn armcpu_spi_disable(uint32_t intid);   /* GICD_ICENABLER + RWP; only an attached INTID; the slot stays */
 IOReturn armcpu_spi_enable(uint32_t intid);    /* GICD_ISENABLER; only an attached INTID */
 }

@@ -52,18 +52,12 @@
 #include <stdarg.h>
 #define SM8750_SCM_LOCK_KERNEL 1
 #include <Sm8750PowerContract.h>
+#include <ArmCpuSpiAbi.h>
 #include <Sm8750ScmLock.h>
+#include <Sm8750SharedLocks.h>
 #include <Sm8750SmmuLock.h>
 extern "C" {
 #include "Sm8750Scm.h"
-// Sm8750Gpu's DRV-2 owner word (package/Sm8750Gpu/adreno830/platform/sm8750/Sm8750Rpmh.h, "DRV-2 lock"): one 32-bit word, 0 =
-// free, else the holder's tag. Sm8750Gpu is listed before Sm8750Video in configs/k27-native-kexts.txt and named as a library in
-// Sm8750Video.json, so the KC linker resolves it (and sm8750_scm_owner, Sm8750ScmLock.h) to A830's single copy.
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
-// The shared multimedia votes (package/include/Sm8750MmVotes.h): MXC, MMCX and MM1 reference-counted with Sm8750Camera; the words are
-// Sm8750Gpu's too (board/Sm8750Gpu.cpp).
-extern volatile uint32_t sm8750_mm_votes_owner;
-extern volatile uint32_t sm8750_mm_votes[32];
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_video_stage = 0;
 }
@@ -76,10 +70,6 @@ volatile int32_t sm8750_video_stage = 0;
 extern "C" boolean_t pmap_valid_address(uint64_t);
 extern "C" unsigned long gPhysBase, gPhysSize;
 extern "C" proc_t kernproc;
-// Resolve ArmCpu SPI exports as direct kernel imports (same pattern as Sm8750Gpu irq-platform.patch).
-extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
-                                      uint32_t *readback, uint64_t *router);
-extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
 
 namespace sm8750video {
 bool managedPage(uint64_t pa) { return pmap_valid_address(pa); }

@@ -62,6 +62,7 @@
 #include "CopyRows.h"
 #include "DisplayHold.h"
 #include "FrameTrace.h"                       // the frame timeline ring (machdep.piano_trace_display_on, off by default)
+#include <Sm8750IosurfaceAbi.h>
 
 using gopcompose::Job;
 using gopcompose::Rect;
@@ -277,14 +278,35 @@ uint64_t ioSurfaceWidth(const IOSurface *) __asm("__ZNK9IOSurface8getWidthEv");
 uint64_t ioSurfaceHeight(const IOSurface *) __asm("__ZNK9IOSurface9getHeightEv");
 uint64_t ioSurfaceBytesPerRow(const IOSurface *) __asm("__ZNK9IOSurface14getBytesPerRowEv");
 uint64_t ioSurfaceBaseOffset(const IOSurface *) __asm("__ZNK9IOSurface13getBaseOffsetEv");
-uint32_t ioSurfacePixelFormat(const IOSurface *) __asm("__ZNK9IOSurface14getPixelFormatEv");
-IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *) __asm("__ZNK9IOSurface19getMemoryDescriptorEv");
-uint32_t ioSurfacePlaneCount(const IOSurface *) __asm("__ZNK9IOSurface13getPlaneCountEv");
-uint64_t ioSurfacePlaneOffset(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneOffsetEj");
-uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface19getPlaneBytesPerRowEj");
+uint32_t ioSurfacePixelFormat(const IOSurface *s)
+{
+    return sm8750iosurface::getPixelFormat(reinterpret_cast<const OSObject *>(s));
+}
+IOMemoryDescriptor *ioSurfaceMemory(const IOSurface *s)
+{
+    return sm8750iosurface::getMemoryDescriptor(reinterpret_cast<const OSObject *>(s));
+}
+uint32_t ioSurfacePlaneCount(const IOSurface *s)
+{
+    return sm8750iosurface::getPlaneCount(reinterpret_cast<const OSObject *>(s));
+}
+uint64_t ioSurfacePlaneOffset(const IOSurface *s, uint32_t p)
+{
+    return sm8750iosurface::getPlaneOffset(reinterpret_cast<const OSObject *>(s), p);
+}
+uint64_t ioSurfacePlaneBytesPerRow(const IOSurface *s, uint32_t p)
+{
+    return sm8750iosurface::getPlaneBytesPerRow(reinterpret_cast<const OSObject *>(s), p);
+}
 uint64_t ioSurfacePlaneBytesPerElement(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface23getPlaneBytesPerElementEj");
-uint64_t ioSurfacePlaneWidth(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface13getPlaneWidthEj");
-uint64_t ioSurfacePlaneHeight(const IOSurface *, uint32_t) __asm("__ZNK9IOSurface14getPlaneHeightEj");
+uint64_t ioSurfacePlaneWidth(const IOSurface *s, uint32_t p)
+{
+    return sm8750iosurface::getPlaneWidth(reinterpret_cast<const OSObject *>(s), p);
+}
+uint64_t ioSurfacePlaneHeight(const IOSurface *s, uint32_t p)
+{
+    return sm8750iosurface::getPlaneHeight(reinterpret_cast<const OSObject *>(s), p);
+}
 bool ioSurfaceProhibitsUseCount(const IOSurface *) __asm("__ZNK9IOSurface17prohibitsUseCountEv");
 void ioSurfaceIncrementUseCount(IOSurface *) __asm("__ZN9IOSurface19increment_use_countEv");
 void ioSurfaceDecrementUseCount(IOSurface *) __asm("__ZN9IOSurface19decrement_use_countEv");

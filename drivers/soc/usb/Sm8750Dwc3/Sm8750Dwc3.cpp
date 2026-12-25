@@ -81,6 +81,8 @@
 #include <Sm8750UsbSpiMux.h>
 #include "../../power/UsbcWake.h"   // PianoPower's USB-C presence word
 #include <Sm8750PowerContract.h>
+#include <Sm8750RpmhAbi.h>
+#include <Sm8750SharedLocks.h>
 #include <Sm8750Spmi.h>   // the SPMI lock and the transactions every kext shares
 
 using namespace sm8750usb;
@@ -90,11 +92,6 @@ extern "C" {
 // start step (1..5 = c1..c5, 6 done), negative where its hard part failed.
 volatile int32_t sm8750_dwc3_stage = 0;
 volatile int32_t sm8750_dwc3_cold = 0;
-// Sm8750Gpu's lock words (Sm8750GpuPower.c: the GCC branch/PLL vote words; Sm8750Rpmh.h: apps DRV-2's TCSs): Sm8750Gpu links before
-// Sm8750Dwc3 (configs/k27-native-kexts.txt) and is a library of Sm8750Dwc3.json, so the KC resolves both to A830's single copy, as for
-// PianoTouch, PianoKeyboard, Sm8750Wifi and Sm8750Bluetooth. The protocol is A830's: 0 free, else the holder's tag, compare-exchange.
-extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
 // sys/conf.h's KERNEL_PRIVATE declaration (bsd_stubs.c, exported by the kernel): /dev/sm8750usb's cdevsw marked kqueue-capable.
 int cdevsw_setkqueueok(int, const struct cdevsw *, int);
 // Every line written to the console ring moves this word and wakes who waits on it (osfmk/console/serial_console.c); null: nobody.
@@ -1515,9 +1512,6 @@ bool coldCmdDb()
 }
 
 // One rail: enable = mode 7 (high power), the set point, enable 1 (PianoKeyboard's order); else enable 0 only (the test hook).
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-
 int coldRailVote(unsigned i, uint16_t mv, bool enable)
 {
   if (i >= cold::kRails) return -22;

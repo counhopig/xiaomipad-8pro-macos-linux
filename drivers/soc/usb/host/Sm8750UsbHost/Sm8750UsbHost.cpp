@@ -86,14 +86,11 @@ SYSCTL_DECL(_kern);
 using namespace sm8750usbhost;
 using sm8750power::Window;
 
+#include <Sm8750SdamAbi.h>
+
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage reached, negative when it failed there.
 volatile int32_t sm8750_usbhost_stage = 0;
-// The kernel's serialized PMIC SDAM access (the boot stages and the sleep forensics use it too).
-int sm8750_sdam_read8(uint16_t ppid, uint8_t reg, uint8_t *val);
-int sm8750_sdam_write8(uint16_t ppid, uint8_t reg, uint8_t val);
-// The same write for the panic flow: it gives up when the SPMI lock stays taken for 2 ms (a CPU the panic stopped holds it).
-int sm8750_sdam_write8_now(uint16_t ppid, uint8_t reg, uint8_t val);
 }
 
 namespace {

@@ -58,19 +58,12 @@
 #include "DpuCold.h"
 #include <Sm8750Bandwidth.h>
 #include <Sm8750MmVotes.h>
+#include <Sm8750RpmhAbi.h>
 
 using namespace sm8750dpu;
 using namespace sm8750dpu::slices;
 
 extern "C" {
-// The kernel's RPMh transport (apps DRV-2: an ACTIVE write waits for its completion; a SLEEP write only updates the cache the
-// suspend flushes) and Sm8750Gpu's shared multimedia vote words (Sm8750MmVotes.h).
-struct sm8750_rpmh_cmd {
-  uint32_t addr, data, wait;
-};
-int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-extern volatile uint32_t sm8750_mm_votes_owner;
-extern volatile uint32_t sm8750_mm_votes[32];
 extern volatile int32_t sm8750_dpu_stage;          // Sm8750Dpu.cpp's survey: 5 when done (B1b's steps 6..8 follow), negative when failed
 volatile int32_t sm8750_dpu_slices_stage = 0;      // this file's breadcrumb: the step reached, negative when it failed there
 }

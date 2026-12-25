@@ -261,11 +261,7 @@ constexpr WakeStats wakeStats(uint32_t windowMs) { return WakeStats{windowMs, 0,
 #include <kern/sched_prim.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
-
-extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context, uint32_t *readback,
-                                      uint64_t *router);
-extern "C" IOReturn armcpu_spi_set_enabled(uint32_t intid, bool enabled);
-extern "C" uint64_t armcpu_spi_count(uint32_t intid);
+#include <ArmCpuSpiAbi.h>
 
 namespace sm8750irq {
 namespace {

@@ -152,6 +152,8 @@ extern "C" {
 
 using namespace pianotouch;
 
+#include <Sm8750SharedLocks.h>
+
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last step reached, negative when it failed there.
 volatile int32_t piano_touch_stage = 0;
@@ -159,8 +161,6 @@ volatile int32_t piano_touch_stage = 0;
 extern const uint8_t piano_touch_firmware_boe[], piano_touch_firmware_csot[];
 extern const uint64_t piano_touch_firmware_boe_size, piano_touch_firmware_csot_size;
 extern const char piano_touch_firmware_boe_sha[], piano_touch_firmware_csot_sha[];
-// PianoA830's lock word of the GCC branch vote registers (Se2Bus.h); PianoA830 links first and is a library of PianoTouch.json.
-extern volatile uint32_t sm8750_gcc_vote_owner;
 }
 
 namespace {

@@ -46,12 +46,8 @@
 #include "UfsCpuQos.h"
 #include "UfsReset.h"
 #include "SmmuTakeover.h"
+#include <ArmCpuSpiAbi.h>
 #include <Sm8750SmmuLock.h>
-
-extern "C" {
-int sm8750_cpuidle_latency_hold (uint32_t max_exit_us);
-void sm8750_cpuidle_latency_release (int handle);
-}
 
 static UfsRootDiagnostics gRootDiagnostic;
 // UniXNU-piano: every bring-up stage also goes to the console (the native-run log mailbox), so a stall shows where it is.
@@ -454,8 +450,6 @@ static void hostPowerUnmaskIrq (void);
 // The controller's interrupt (GIC SPI 265, level high) with UTRCS and fatal error bits enabled (Linux ufshcd_intr /
 // ufshcd_transfer_req_compl). Completions are reaped in primary IRQ context and callbacks delivered on a deferred
 // thread_call; a fatal status or a missed deadline runs the error handler (hostRecoverRun) on its own thread_call.
-extern "C" IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *, uint32_t *, uint64_t *);
-extern "C" IOReturn armcpu_spi_set_enabled (uint32_t, bool);
 constexpr uint32_t kUfsIrq = kUfsSpi + 32;
 static volatile uint32_t gIrqCount = 0;
 static volatile uint32_t gUfsInIsr = 0;

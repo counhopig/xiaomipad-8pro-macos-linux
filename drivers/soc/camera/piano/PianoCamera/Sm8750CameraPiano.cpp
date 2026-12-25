@@ -77,20 +77,15 @@ static_assert(pixPlanHolds(), "CameraPix.h: the 1080p plan changed");
 using namespace pianocamera;
 using sm8750power::Window;
 
+#include <Sm8750MmVotes.h>
+#include <Sm8750SharedLocks.h>
+
 extern "C" {
 // Post-mortem breadcrumb (also in the console log): the last stage or step reached, negative when it failed there.
 volatile int32_t sm8750_camera_stage = 0;
-// PianoA830's lock words (Sm8750Rpmh.h, Sm8750GpuPower.c): PianoA830 is listed before this kext and named as a library in
-// PianoCamera.json, so the KC link resolves both to its one copy (as for PianoWifi, PianoTouch, PianoBluetooth).
-extern volatile uint32_t sm8750_gcc_vote_owner;
-extern volatile uint32_t sm8750_rpmh_drv2_owner;
-// The shared multimedia votes (package/include/Sm8750MmVotes.h: MXC, MMCX, MM1 with PianoVideo), PianoA830's words too.
-extern volatile uint32_t sm8750_mm_votes_owner;
-extern volatile uint32_t sm8750_mm_votes[32];
 // XNU's (osfmk/arm64): the bytes left on the current thread's kernel stack (or the interrupt stack it is on).
 vm_offset_t ml_stack_remaining(void);
 }
-#include <Sm8750MmVotes.h>
 
 namespace {
 

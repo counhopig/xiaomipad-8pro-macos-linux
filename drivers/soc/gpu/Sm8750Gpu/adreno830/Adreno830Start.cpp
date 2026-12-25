@@ -26,6 +26,7 @@
 #ifdef ADRENO830_MACOS
 #include "A830HostDdr.h"
 #include "Sm8750BandwidthVotes.h"
+#include <Sm8750Bandwidth.h>
 #include "A830Idle.h"
 #include "A830Suspend.h"
 #endif

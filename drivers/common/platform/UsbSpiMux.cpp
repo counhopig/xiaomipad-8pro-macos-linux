@@ -3,11 +3,8 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IODeviceMemory.h>
 #include <stdint.h>
+#include <ArmCpuSpiAbi.h>
 #include <Sm8750UsbSpiMux.h>
-
-extern "C" IOReturn armcpu_spi_attach(uint32_t intid, bool edge, void (*handler)(void *), void *context,
-                                      uint32_t *readback, uint64_t *router);
-extern "C" uint64_t armcpu_spi_count(uint32_t intid);
 
 namespace {
 

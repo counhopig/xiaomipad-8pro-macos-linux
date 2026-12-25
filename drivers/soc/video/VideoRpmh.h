@@ -25,11 +25,7 @@
 #include <stdint.h>
 #include "Sm8750MmVotes.h"
 #include "VideoOps.h"
-
-#ifdef KERNEL
-struct sm8750_rpmh_cmd { uint32_t addr; uint32_t data; uint32_t wait; };
-extern "C" int sm8750_rpmh_write_batch(uint32_t state, const struct sm8750_rpmh_cmd *cmds, uint32_t count);
-#endif
+#include "../../common/include/Sm8750RpmhAbi.h"
 
 namespace sm8750video {
 namespace rpmh {
