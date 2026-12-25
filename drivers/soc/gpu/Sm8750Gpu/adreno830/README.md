@@ -1,9 +1,8 @@
 # Adreno830
 
-A830 (Gen8, chip id `0x44050001`) kernel GPU driver for UniXNU (XNU, iPadOS 17.7.11 / 21H461) on SM8750, first board the
-OnePlus 13T (PKX110). Source-level: every power, SMMU, GMU, command-processor and ZAP step is in this repository; no
-closed binary is patched. User space (AdrenoMetal: metal2vulkan + Turnip) talks to it through the unchanged v2 ABI of
-`NativeAdrenoABI.h`.
+> **Note (`piano` integration):** This README originated from the upstream Adreno830 kernel driver (OnePlus 13T / iPadOS 17.7.11 bring-up, `pagani-gpu-*` boot args). On Xiaomi Pad 8 Pro (`piano`, macOS 27.3 / `26C62`, chip id `0x44050001`), the board glue lives in `drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp` using `sm8750-gpu-*` boot args (with default `sm8750-gpu-boost=1`, `sm8750-metal-v2=1`, `piano-metal-v2-ws=1`, and 512 GiB VA); builds run through `tools/build` and host tests are registered in `tests/host-tests.toml` (`gpu-*`). See [docs/ARCHITECTURE.en.md](../../../../../docs/ARCHITECTURE.en.md) for current `piano` behavior.
+
+A830 (Gen8, chip id `0x44050001`) kernel GPU driver for SM8750. Source-level: every power, SMMU, GMU, command-processor and ZAP step is in this repository; no closed binary is patched. User space (`NativeAdrenoMetalV2` by default, `NativeAdrenoMetal` Turnip V1 fallback) talks to it through the v2 ABI of `NativeAdrenoABI.h` (verified cross-TU against `nmv2_transport.h` by `gpu-abi-contract` in `tests/host-tests.toml`).
 
 Design notes live in upstream Adreno830 (`ARCHITECTURE.md`, `IMPLEMENTATION_PLAN.md`, `PROGRESS.md`). Measured hardware facts win over every other source.
 
@@ -81,10 +80,9 @@ CP_INIT on the 13T: only 0 exists in this build, and any other value stops S0 (s
 
 ## Build and tests
 
-- Kernel archive: `scripts/build-adreno830.py` (the UniXNU component recipe, `build/adreno830/libAdreno830.a`); per file
-  while developing: `python3 scripts/build-adreno830.py --tree <UniXNU tree> --out <dir> --only <source>`.
-- Host tests: the repository's `tests/host-tests.toml` (the `gpu-*` entries, ASan/UBSan over the host doubles in `tests/`).
-- Board inputs and the board glue are checked in the device repository (`scripts/test-gpu-inputs.py`).
+- Kernel build: `tools/build` (via `tools/build-support/drivers.py` and `boards/piano/kc-modules.txt`).
+- Host tests: `tests/host-tests.toml` (the `gpu-*` entries, ASan/UBSan over the host doubles in `tests/`).
+- Board glue and input checks: `drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp`, `drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp`, and `sm8750-gpu-inputs.json`.
 
 Firmware (`gen80000_gmu.bin`, `_sqe.fw`, `_aqe.fw`, `_zap.mbn`) is never committed: the device build embeds the local copies
 after checking their pinned lengths and SHA-256.

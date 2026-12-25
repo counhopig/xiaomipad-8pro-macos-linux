@@ -33,10 +33,13 @@ flips, a ladder of four steps (`sm8750-dpu-flip=1..4`), the last of which serves
   `sysctl machdep.sm8750_dpu_cold=N` sets the depth of the next sleeps, from 0 up to the boot's value, so one boot can compare
   depths. Lines: `cold #N: off to depth ...`, `cold #N: on from depth ...`.
 
-Design, hardware facts, the staged plan, the boot arguments and the test plan with the expected lines: `docs/drivers/dpu.md` in
-UniXNU-xiaomipad8pro, where this driver comes from (revision 2438556, see `NOTICE`):
-<https://github.com/lenzhang/UniXNU-xiaomipad8pro/blob/2438556c77c90c22c7b76e57eb8b40c44b35f1af/docs/drivers/dpu.md>. It was
-written for the Xiaomi Pad 8 Pro; the comments that cite `docs/drivers/dpu.md` mean that document. The cold path (`sm8750-dpu-cold`)
+### Fault resilience, frame hold, and scaling
+
+- **SMMU `SCTLR.HUPCF` fault resilience (`DpuSmmu.h`, `Sm8750DpuFlipClient.h`):** `kSm8750DpuFlipVersion = 6u` sets `HUPCF` so transient context faults are logged and cleared without stalling the entire display pipeline.
+- **`gop-shot` frame hold:** `NativeGopDisplay` and `userland/gop-shot/` capture clean frames using shared `GopShot.h` layout and display-hold synchronization (`gpu-display-hold` in `tests/host-tests.toml`).
+- **QSEED4 / QSEED3LITE scaling (`DpuScale.h`, `DpuScaleLut.h`):** continuous-phase QSEED4 split-pipe scaling across the 4×800 pipeline eliminates non-native HiDPI seam artifacts, using ten 33-word QSEED3LITE LUT filters.
+
+Architecture and integration details: [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md). The cold path (`sm8750-dpu-cold`)
 is described above and in `DpuCold.h`.
 
 | File | What |
@@ -49,13 +52,11 @@ is described above and in `DpuCold.h`.
 | `DpuFlip.h` | portable (B1b): the flip path from the survey, program and latch, the ladder steps, the `Sm8750DpuFlip` service, the reverts, the rate-limited log |
 | `DpuFlip.cpp`, `DpuFlipKernel.h` | B1b's kernel side: MMIO and SMMU pages, SPI 83, table and surface memory, cache cleans, the test pattern, the watch, the boot arguments |
 | `Sm8750DpuFlipClient.h` | the `Sm8750DpuFlip` request NativeGopDisplay sends (header only, no link dependency) |
-| `tests/dpu_host.cpp` | host tests of level 1 against register models (the gate, what is and is never loaded, decoders, verdicts, SMMU, walk) |
-| `tests/dpu_flip_host.cpp` | host tests of B1b against DPU/MDSS/SMMU/RAM models (`dpu_flip_host N` prints step N's lines) |
+| `tests/` | host tests registered in `tests/host-tests.toml` (`display`, `display-swap-timeline`, `gpu-display-hold`) |
 | `DpuSlices.h` | portable: what B1d/B1e share: the Io, the store guard, the live path, frame edges, line windows, latches, the rate |
 | `DpuPcc.h`, `DpuPanel.h` | portable: B1d's conversion and stores, B1e's DCS FIFO packets and sleep/wake |
+| `DpuScale.h`, `DpuScaleLut.h` | portable: QSEED4 split-pipe scaling math and 10×33 QSEED3LITE LUT filters |
 | `DpuSlices.cpp` | the slices in the kernel: arguments, the worker thread, page maps, the platform functions NativeGopDisplay calls; the sleep actions and the cold path's maps, RPMh votes and log lines |
-| `DpuCold.h` | portable: the cold path's capture, power-off and rebuild by depth, its store list (host tests: `../tests/cold-path.cpp`) |
-| `tests/dpu_model.h`, `tests/dpu_{pcc,panel}_host.cpp` | a timed register model and the slices' host tests |
+| `DpuCold.h` | portable: the cold path's capture, power-off and rebuild by depth, its store list |
 
-Build: `tooling/k27/build-native-sm8750-dpu.sh` (all host tests, the objects, the import check). Sm8750Dpu is in
-`configs/k27-native-kexts.txt` and inert without `sm8750-dpu`. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+Build: `tools/build` (`boards/piano/kc-modules.txt`). `Sm8750Dpu` is inert without `sm8750-dpu`. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).

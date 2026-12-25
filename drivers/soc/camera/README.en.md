@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 [中文](README.md)
 
-# SmartSens camera components
+# SmartSens camera components (legacy/reference only)
+
+> Xiaomi Pad 8 Pro (`piano`) uses **S5KJN1 + OV32D40**; see [INTEGRATION.en.md](INTEGRATION.en.md) for the active driver. This page documents only the retained SmartSens reference components.
 
 `SmartSens.h` provides power sequencing, chip identification, full-size and binned register sequences, exposure/gain and shutdown for SC1300CS and SC820CS. The hardware adapter supplies device-tree parameters through `BoardSensor` and implements bus, reset, MCLK and rail votes through `Ops`. The caller must serialize the entire session across both sensors, not just individual register accesses.
 

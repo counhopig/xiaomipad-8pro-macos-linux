@@ -1,7 +1,5 @@
 # ArmSmmu4K
 
-ARM SMMU translation with 4 KiB pages.
+ARM SMMU translation with 4 KiB pages, used by the GPU and storage SMMU paths on `piano` (SM8750 / Adreno 830).
 
-used by the GPU and storage SMMU paths on sheng.
-
-Build and interface details: [documentation](https://unixnu.com/reference/components). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
+Architecture and integration details: [docs/ARCHITECTURE.en.md](../../../../../../docs/ARCHITECTURE.en.md).

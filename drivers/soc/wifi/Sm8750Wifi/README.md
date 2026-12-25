@@ -1,10 +1,11 @@
 # Sm8750Wifi
 
-The Qualcomm WCN7860 Wi-Fi (PCI 17cb:110e on PCIe0, `pcie@1c00000`) for native macOS 27 on piano. **Levels 1 to 6**: the survey,
+The Qualcomm WCN7860 Wi-Fi (PCI 17cb:110e on PCIe0, `pcie@1c00000`) for native macOS 27 on piano. **Levels 1 to 8**: the survey,
 the power sequence, the PCIe0 link, the firmware over MHI, the WLAN firmware's QMI service over the chip's IPC router channels,
-and then the copy engine, the host transport, the firmware's message interface and a passive scan. Each level includes the ones
-below it, each stops the ladder where it fails (leaving WLAN_EN low and PERST# asserted), and nothing runs without `sm8750-wifi`.
-Nothing above level 1 has run on hardware yet: read one boot's log before raising the level.
+the copy engine / host transport / passive scan, association (STA), and the full data path (`Sm8750Wifi` + `Sm8750WifiEthernet` +
+`Sm8750AirLink`). **Desktop builds on `piano` enable `sm8750-wifi=8` by default** (`tools/build`), verified on hardware with
+root-port MSI (GIC SPI 141), 5 GHz/DFS RSSI preference, AWDL A-MSDU, default STA power save (`sm8750_wifi_ps=1`), and native
+802.1X Enterprise (`org.piano.driver.Sm8750Wifi.8021x`). Each level includes the ones below it and nothing runs without `sm8750-wifi`.
 
 - `sm8750-wifi=1`: GCC (the PCIe0 and PHY power domains, resets, branch clocks and votes), TCSR, TLMM (WLAN_EN, SW_CTRL, PERST#,
   CLKREQ#, WAKE#), the controller (PARF, DBI, iATU) and the PHY (PCS) only when powered and clocked, the SMMU entries of streams
@@ -21,7 +22,7 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   TCSR reference gate, the two block resets, the PARF set-up, the 128-write QMP v7 PHY sequence, the endpoint's BDF-to-SID entry,
   the root port, PERST# released at least 100 ms after it went low, the LTSSM, L0, the configuration window and `17cb:110e`, the
   memory window, BAR0's size and address, and stream 0x1401 through an SMMU bypass context bank.
-- `sm8750-wifi=4`: a 24 MiB DMA window, BAR0's MHI block, `image/peach/amss20.bin` read at run time from the tablet's own `modem_a`
+- `sm8750-wifi=4`: a 24 MiB DMA window, BAR0's MHI block, `amss20.bin` read at run time from the tablet's own `modem_a`
   (never from this repository) and checked in the window against the stock file's SHA-256, then what the chip's own host does
   before the doorbell (`WifiPbl.h`): ath12k's whole power-on reset of the chip (`sm8750-wifi-socreset=0` skips it), the BHIe
   receive vector block cleared, MSI on and taken by the root port's own receiver (`WifiIrq.h`); BHI for the boot
@@ -29,7 +30,7 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   before the doorbell, as the boots before 2026-11-12's fourth round did), BHIe for the second ELF, mission mode. Polled. The
   MHI/BHI/BHIe block is logged before the doorbell, every change of its status words while waiting, the TLP counters of both
   ends of the link (`sm8750-wifi-ras=0`), and after a failure where the chip's DMA went (PCI status, AER, the SMMU's faults, the
-  interrupts taken, whether the image is still the stock one) (docs/drivers/wifi.md sections 10.21 and 10.23). Since the fifth round (§10.24):
+  interrupts taken, whether the image is still the stock one). Since the fifth round:
   the crash dump's segments and vector table are given to the chip right after the receive block's clear (`sm8750-wifi-rddm=0`
   skips it), and read back and decoded whenever the firmware later reports its crash dump environment or a system error; the
   ladder's lines from the doorbell on are held (`sm8750-wifi-defer=0`), since a console line held this thread for 2 s right
@@ -55,23 +56,23 @@ Nothing above level 1 has run on hardware yet: read one boot's log before raisin
   deleted, the rings disabled. `sm8750-wifi-band=0` scans only the 2.4 GHz band; `sm8750-wifi-wmitimeout` and
   `sm8750-wifi-scanwait` are the deadlines. `sm8750-wifi=6` implies `sm8750-wifi-mode=1`. No association, no keys, no data path.
 - `sm8750-wifi=7`: level 6 keeps its virtual device and the transport after the scan, and **the join** runs on them
-  (`WifiSta.h`, docs/drivers/wifi.md §13.3): the network of the join profile (`machdep.sm8750_wifi_join`, written by root;
+  (`WifiSta.h`): the network of the join profile (`machdep.sm8750_wifi_join`, written by root;
   waited for up to `sm8750-wifi-l7wait` ms) chosen from the scan list — the strongest access point of the name, a 5 GHz one first
-  — then the station's parameters (802.3 both ways, power save off), the peer and its HTT peer map, its default routing and 17
+  — then the station's parameters (802.3 both ways; STA power save defaults on via `sm8750_wifi_ps=1`, override with `sm8750-wifi-ps=0` or `machdep.sm8750_wifi_ps=0`), the peer and its HTT peer map, its default routing and 17
   reorder queues, the start on the network's channel, Open System authentication and the association request as management
-  frames, the peer's association (WPA2: the four-way handshake still to come), the station up; watched for
+  frames, the peer's association, the station up; watched for
   `sm8750-wifi-l7hold` ms or until the access point ends it, then taken down. The log has states, status codes, the AID and
   lengths, never a name, an address or a key. `sm8750-wifi-l7=N` switches its pieces (WifiSta.h `kStaFlag*`).
+- `sm8750-wifi=8` (**desktop default**): keeps level 7's station and enables the full data path (`WifiDp.h`, `WifiNet.h`, `Sm8750WifiEthernet`), AWDL A-MSDU via `Sm8750AirLink` (`drivers/soc/wifi/Sm8750AirLink/`, pinned ABI in `drivers/soc/wifi/abi/26C62-mac17j.json`, opening `reo_rx` only after hearing a peer), root-port MSI on GIC SPI 141 (`WifiIrq.h`), default STA power save (`sm8750_wifi_ps=1`), and native 802.1X Enterprise (WPA2-Enterprise / WPA2-Enterprise-SHA256) via the root-only single-client `org.piano.driver.Sm8750Wifi.8021x` kernel control socket (see [SECURITY.en.md](../../../../SECURITY.en.md)).
 - The macOS side (`Sm8750WifiEthernet.cpp`, its own kext): an `IOEthernetController` on Sm8750Wifi publishing the built-in
   primary `en0`, **link down** until the station's port opens. Sm8750Wifi carries what a Mac's device tree carries on its Wi-Fi
   function (`built-in`, `network-interface-unit-en` = 0, `local-mac-address`) and registers at its start, at every level, so
-  `en0` is there from the boot on whatever the firmware and the radio do. The scan list stays Sm8750Wifi's property; on the
-  tablet `tooling/native/sm8750-wifi` prints it (addresses masked, `--full` for all of it, `status` for the ladder's result).
+  `en0` is there from the boot on whatever the firmware and the radio do. Userland services (`sm8750-wifi-join`, `sm8750-wifi-supplicant`,
+  `sm8750-wifi-controls`, `sm8750-airportd-kick`, and `wcn7860-firmware`) live under `userland/wifi-services/`.
 - Power: the radio is off below `sm8750-wifi=2`; from there the driver joins the power tree and a suspend stops the radio (the
-  scan, the device, the rings, then WLAN_EN low and PERST# asserted), with nothing brought back on the wake.
+  scan, the device, the rings, then WLAN_EN low and PERST# asserted), rejoining on wake.
 
-Design, hardware facts, the bring-up ladder, the macOS side, the per-level test procedure with its expected lines and failure
-meanings: `docs/drivers/wifi.md`.
+Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md) and [SECURITY.en.md](../../../../SECURITY.en.md).
 
 | File | What |
 |---|---|
@@ -99,7 +100,7 @@ meanings: `docs/drivers/wifi.md`.
 | `WifiDp.h` | portable: level 8, the data path — the transmit, completion, reorder, exception, release and idle link rings the host programs itself, the reorder unit's set-up, the receive ring selection, the receive turn (frames out of their buffers, EAPOL told apart, every buffer posted again) and a frame sent |
 | `WifiNet.h`, `Sm8750WifiNet.h` | the network boundary (docs §13.7): `Sm8750WifiNet.h` is the C contract en0 and user space include (the in-kernel frame interface, the 802.1X port's messages); `WifiNet.h` its portable side (the messages read and built, EAPOL frames wrapped, the handshake's messages named, the frame queue, the keys' order) |
 | `WifiDot11.h` | portable: the 802.11 frames of the join (authentication, association request with the RSN element, the answers, deauthentication), from IEEE 802.11 |
-| `WifiProfile.h` | the join profile's structure and rules, shared with `tooling/native/sm8750-wifi-join` |
+| `WifiProfile.h` | the join profile's structure and rules, shared with `userland/wifi-services/sm8750-wifi-join` |
 | `Sm8750WifiEthernet.cpp` | the macOS side: the built-in primary `en0`, and with level 8 the station's 802.3 frames and link through Sm8750Wifi's boundary; its own kext, matched on Sm8750Wifi from the boot on, linked against Sm8750Wifi |
 | `WifiHw.h` | the register facts, each with its source |
 | `SpmiObserver.h`, `SmmuStream.h`, `FatVolume.c/.h` | copies of Sm8750Power's and Sm8750Dwc3's (`UPSTREAM`; those packages are not modified) |
@@ -111,8 +112,4 @@ meanings: `docs/drivers/wifi.md`.
 | `tests/assoc_host.cpp`, `tests/sta_host.cpp` | host tests of level 7: its messages read back as the firmware reads them; the frames, the choice, the reorder queues, the peer map and the whole join against a firmware and access-point model (refusals, silence, a late profile, a disconnect, a stop), and the menu's scans for hidden networks' names before their join |
 | `tests/dp_host.cpp`, `tests/net_host.cpp` | host tests of level 8: the rings' registers, the received frames and their buffers, a frame sent and its completion against a ring model; the 802.1X port's messages, the EAPOL frames, the frame queue and the keys' order |
 
-Build: `tooling/k27/build-native-sm8750-wifi.sh` (the four host test programs, the `FatVolume.c` drift check, the objects, the
-import check) and `tooling/k27/build-native-sm8750-wifi-ethernet.sh` for the macOS side. Both are in
-`configs/k27-native-kexts.txt`, Sm8750Wifi after Sm8750Gpu and NativeUfs (whose symbols it links against) and Sm8750WifiEthernet
-after Sm8750Wifi; both are inert without `sm8750-wifi` (the Ethernet one without `sm8750-wifi=6`). No firmware is in the build.
-Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-datapath`, `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, plus `irq_host`). No firmware is in the build. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).

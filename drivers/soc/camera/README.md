@@ -1,7 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 [English](README.en.md)
 
-# SmartSens 相机组件
+# SmartSens 相机组件（仅参考/遗留）
+
+> 小米平板 8 Pro（`piano`）实机使用 **S5KJN1 + OV32D40**，请直接阅读 [INTEGRATION.md](INTEGRATION.md)。本页仅说明顶层保留的 SmartSens 参考组件。
 
 `SmartSens.h` 提供 SC1300CS 与 SC820CS 的上电、芯片 ID、全尺寸与 binning 寄存器序列、曝光/增益和下电。硬件适配层通过 `BoardSensor` 提供设备树参数，通过 `Ops` 实现总线、复位、MCLK 和电源投票。调用者须串行化两颗传感器的整个会话，不能只锁单次寄存器操作。
 

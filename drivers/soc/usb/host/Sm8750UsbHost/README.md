@@ -22,12 +22,9 @@ controller unless a host level is asked for, or both sides' hand-off switches ar
   bank, the DWC3 switched to host (glue stores only with the clocks re-read on), halt + HCRST, rings in a non-cacheable DMA region,
   a No-Op command, the root ports' connection (and with `-reset=1` a USB 2 port reset), a port watch; `-back=S` returns to device
   mode. Polled. Refused while Sm8750Dwc3 owns the controller (`sm8750-usb>=2`), except a timed hand-off.
-- `sm8750-usbhost=6` (H6 preparation, path A1, writes): the same switch and probe, stream 0x40 identity-mapped write-back, then
-  Apple's `AppleUSBXHCI` on `Sm8750UsbHostNub` through the codeless personality of `tooling/k27/kext/Sm8750UsbHostStack.json`. Needs
-  a collection built with `SM8750_USBHOST_STACK=1`; refused with `sm8750-usb>=2`.
+- `sm8750-usbhost=4 sm8750-usbhost-handoff=6 sm8750-usbhost-a2=1` (**desktop default, path A2**): links `Sm8750UsbHostStackA2` + `Sm8750XhciHost` (`boards/piano/kc-modules.txt`) instead of path A1's codeless personality. Defaults to `sm8750-usbhost-utmi=0` (`Sm8750UsbHost.cpp:135`), enabling USB 3.2 5 Gbps QMP PIPE with live UEFI calibration snapshot-and-restore (glitch-free UTMI fallback on `CSFTRST` timeout). Shares GICv3 SPI 133 with `Sm8750Dwc3` via `Sm8750UsbSpiMux` (`sm8750-usb-irq=1`), registers the parent-child PM hierarchy with `IOPlatformExpert::PMRegisterDevice`, and applies `NubPowerPolicy` power budgets.
 
-Design, hardware facts, the macOS-side verdict, the bring-up ladder, the test images and their expected lines:
-`docs/drivers/usb-host.md`.
+Architecture and integration details: [docs/ARCHITECTURE.en.md](../../../../../docs/ARCHITECTURE.en.md).
 
 | File | What |
 |---|---|
@@ -44,14 +41,7 @@ Design, hardware facts, the macOS-side verdict, the bring-up ladder, the test im
 | `tests/smmu_identity_host.cpp` | host tests of the identity map against a model of piano's apps SMMU |
 | `tests/ucsi_host.cpp` | host tests of the UCSI client, the witnesses and the switch against a simulated PPM (1.10 and 2.0; plugs, the Mac, a dock's swap, unplugs, no notifications, BUSY, stuck and refused writes, a generation's end, SET_UOR accepted/unsupported/rejected, a change storm, a bogus connector) |
 
-Build: `tooling/k27/build-native-sm8750-usbhost.sh` (the four host tests, a store check of the survey headers, the objects, the import
-check). Sm8750UsbHost is in `configs/k27-native-kexts.txt` after Sm8750Power (it links PianoPower's `sm8750_usbc_*` and the port events'
-`sm8750_port_*` functions by name;
-its descriptor names `org.piano.driver.Sm8750Power`) and inert without `sm8750-usbhost`. It includes
-`package/Sm8750Dwc3/{Sm8750UsbHw.h,SmmuStream.h,UsbHandoff.h}`, `package/Sm8750Power/{SpmiObserver.h,ChargerPmic.h}`,
-`package/include/Sm8750UsbcContract.h` and `package/common/Sm8750Irq.h` (not copied). Apple's host stack for level 6: `SM8750_USBHOST_STACK=1 tooling/k27/build-native-image.sh`
-(`package/Sm8750UsbHostStandIn`, `tooling/k27/kext/Sm8750UsbHostStack.json`, `tooling/k27/check-usbhost-stack.py`). Sources and
-licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750UsbHost`, `Sm8750UsbHostStackA2`, and `Sm8750XhciHost` after `Sm8750Power`; it links `PianoPower`'s `sm8750_usbc_*` and `sm8750_port_*` functions and inertly skips probe without `sm8750-usbhost`). Shared headers live in `drivers/soc/usb/Sm8750Dwc3/{Sm8750UsbHw.h,SmmuStream.h,UsbHandoff.h}`, `drivers/soc/power/{SpmiObserver.h,ChargerPmic.h}`, `drivers/common/include/Sm8750UsbcContract.h`, and `drivers/common/irq/Sm8750Irq.h`. Host tests are registered in `tests/host-tests.toml` (`usb-host-*`, including `usb-host-xhci-abi`, `usb-host-isochronous-completion`, `usb-host-common-irq`, `usb-host-nub-power`, `usb-host-ucsi`, `usb-host-smmu-identity`, `usb-host-survey`, `usb-host-xhci`, and `usb-host-xhci-reg64`). Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
 
 A2b uses `sm8750-usbhost=4 sm8750-usbhost-handoff=6 sm8750-usb-handoff=1
 sm8750-usbhost-smmu=2 sm8750-usb-smmu=2 sm8750-usbhost-back=60` with the A2 stack

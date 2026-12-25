@@ -3,9 +3,9 @@
 
 # Xiaomi Pad 8 Pro rear light
 
-The kernel collection includes `Sm8750Torch`. The service stays disabled unless explicitly requested at boot.
+Desktop builds on `piano` enable `sm8750-torch=2` by default in [`tools/build`](../../../tools/build) (the driver still skips probe if `sm8750-torch` is omitted). The boot argument selects the active level.
 
 * `sm8750-torch=1` reads the PM8550 identity, APID owner, configuration and faults via the SPMI observer. The driver never maps the write channel in this mode. A survey can identify the controller even when the lamp is off. Only a visual check can confirm light output.
-* `sm8750-torch=2` enables the administrator control interface in [Sm8750TorchClient.h](Sm8750TorchClient.h) after board, owner, survey and power checks. Illumination requires a separate request. The software limits each uninterrupted interval to 300 seconds. Requests may shorten that time. Sleep and shutdown request immediate switch-off.
+* `sm8750-torch=2` enables the [control interface](Sm8750TorchClient.h) after board, owner, survey and power checks (`setProperties` accepts root or the active GUI console user; no `sudo` required). Illumination requires a separate request. The software limits each uninterrupted interval to 300 seconds. Requests may shorten that time. Sleep and shutdown request immediate switch-off.
 
-The [piano device tree](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts#L1211-L1224) wires channels 1 and 2 and limits continuous torch current to 100 mA total (5 mA/ch steps). The separate photo flash pulse supports 25–400 mA (12.5 mA/ch steps, 10–300 ms), always arms the PM8550 hardware safety timer with a mandatory 1 s cooldown, and cannot be used for continuous illumination; trigger via `sudo piano-torch flash <MA> <MS>` or `Sm8750TorchFlash`.
+The [piano device tree](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano.dts#L1211-L1224) wires channels 1 and 2 and limits continuous torch current to 100 mA total (5 mA/ch steps). The separate photo flash pulse supports 25–400 mA (12.5 mA/ch steps, 10–300 ms), always arms the PM8550 hardware safety timer with a mandatory 1 s cooldown, and cannot be used for continuous illumination; trigger via `piano-torch flash <MA> <MS>` or `Sm8750TorchFlash`. `on`, `off`, and `flash` are verified on hardware.

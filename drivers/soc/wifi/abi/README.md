@@ -14,8 +14,8 @@ It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tool
 | `IO80211VirtualInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **521** slots (base 475), **1** pure virtual (slot 504 `setMacAddress`); `enable` = slot 272 (`0xa4ed`), `disable` = slot 273 (`0xf2f6`, inherited from `IO80211SkywalkInterface`), `configureIfnet` = slot 492 (`0x11b5`) |
 | `IO80211AWDLProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **585** slots (base 521), **65** pure virtuals (slot 504 + slots 521–584) |
 | `IO80211InfraInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **484** slots (base 475), **1** pure virtual (slot 483 `setMacAddress(mloAddrArray &)`) |
-| `IO80211InfraProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **690** slots (base 484), **207** pure virtuals (slot 483 + slots 484–689) |
-| Linked symbols | 68 uniquely exported symbols across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
+| `IO80211InfraProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **690** slots (base 484), **206** new `pure_slots` (slots 484–689) + inherited slot 483 = **207** `pure_slot_indices` |
+| Linked symbols | 69 uniquely exported symbols across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
 
 ## Build-Time Gates (`drivers/soc/wifi/tooling/awdl-abi.py`)
 

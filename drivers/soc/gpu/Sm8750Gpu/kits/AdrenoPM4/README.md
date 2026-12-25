@@ -1,7 +1,5 @@
 # AdrenoPM4
 
-Adreno PM4 packet encoding and A740 command helpers.
+Adreno PM4 packet encoding helpers used by the native GPU submission path (`Sm8750Gpu` / Adreno 830 on `piano`).
 
-used by the native GPU submission path.
-
-Build and interface details: [documentation](https://unixnu.com/drivers/adreno-pm4). Component sources and dependencies: [catalog](https://unixnu.com/reference/components).
+Architecture and integration details: [docs/ARCHITECTURE.en.md](../../../../../../docs/ARCHITECTURE.en.md).
