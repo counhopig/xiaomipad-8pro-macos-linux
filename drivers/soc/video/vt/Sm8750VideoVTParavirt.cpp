@@ -201,9 +201,9 @@ void AppleVideoToolboxParavirtualizationUserClient::free() {
 // Selector 0: the send buffer at least `size` bytes (a new one, mapped anew, when it must grow; the framework stops using the
 // old one as it takes the answer) and the queue, made and mapped once.
 IOReturn AppleVideoToolboxParavirtualizationUserClient::buffers(uint64_t size, uint64_t *out) {
-    if (size > MaxSendBytes) { droidvm_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
+    if (size > MaxSendBytes) { __atomic_store_n(&droidvm_vtpv_buffer_fail, 5u, __ATOMIC_RELAXED); return kIOReturnNoMemory; }
     size = size < FirstSendBytes ? FirstSendBytes : (size + page_size - 1) & ~uint64_t(page_size - 1);
-    if (size > MaxSendBytes + page_size) { droidvm_vtpv_buffer_fail = 5; return kIOReturnNoMemory; }
+    if (size > MaxSendBytes + page_size) { __atomic_store_n(&droidvm_vtpv_buffer_fail, 5u, __ATOMIC_RELAXED); return kIOReturnNoMemory; }
     if (!sm8750video::vtparavirt::ensureQueuePair(
             queue, queueMap,
             [] { return IOSharedDataQueue::withCapacity(QueueBytes); },
@@ -385,7 +385,8 @@ IOReturn AppleVideoToolboxParavirtualizationUserClient::registerNotificationPort
 
 // Publishes the service on IOResources, once.
 static int publish(void) {
-    if (droidvm_vtpv_stage != 1) return droidvm_vtpv_stage == 2 ? 0 : -1;
+    const uint32_t stage = __atomic_load_n(&droidvm_vtpv_stage, __ATOMIC_ACQUIRE);
+    if (stage != 1) return stage == 2 ? 0 : -1;
     if (!droidvm_vthost_available()) return -1;   // no codec to stand for: VideoToolbox keeps its own
     capture = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, IOOptionBits(kIODirectionInOut) |
                                                                IOOptionBits(kIOMemoryPhysicallyContiguous),
@@ -398,16 +399,17 @@ static int publish(void) {
             void *buf = capture->getBytesNoCopy();
             if (buf) {
                 bzero(buf, CaptureEntries * CaptureBytes);
-                droidvm_vtpv_capture_pa = capture->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone);
+                __atomic_store_n(&droidvm_vtpv_capture_pa,
+                                 capture->getPhysicalSegment(0, nullptr, kIOMemoryMapperNone), __ATOMIC_RELEASE);
             } else {
                 capture->complete();
                 capturePrepared = false;
                 OSSafeReleaseNULL(capture);
-                droidvm_vtpv_capture_pa = 0;
+                __atomic_store_n(&droidvm_vtpv_capture_pa, 0ULL, __ATOMIC_RELEASE);
             }
         } else {
             OSSafeReleaseNULL(capture);
-            droidvm_vtpv_capture_pa = 0;
+            __atomic_store_n(&droidvm_vtpv_capture_pa, 0ULL, __ATOMIC_RELEASE);
         }
     }
     IOService *resources = IOService::getResourceService();
@@ -416,7 +418,7 @@ static int publish(void) {
         OSSafeReleaseNULL(driver);
         if (capturePrepared && capture) capture->complete();
         OSSafeReleaseNULL(capture);
-        droidvm_vtpv_capture_pa = 0;
+        __atomic_store_n(&droidvm_vtpv_capture_pa, 0ULL, __ATOMIC_RELEASE);
         if (captureLock) {
             IOLockFree(captureLock);
             captureLock = nullptr;
@@ -428,7 +430,7 @@ static int publish(void) {
         driver->release();
         if (capturePrepared && capture) capture->complete();
         OSSafeReleaseNULL(capture);
-        droidvm_vtpv_capture_pa = 0;
+        __atomic_store_n(&droidvm_vtpv_capture_pa, 0ULL, __ATOMIC_RELEASE);
         if (captureLock) {
             IOLockFree(captureLock);
             captureLock = nullptr;
@@ -436,14 +438,14 @@ static int publish(void) {
         return -1;
     }
     driver->release();
-    droidvm_vtpv_stage = 2;
+    __atomic_store_n(&droidvm_vtpv_stage, 2u, __ATOMIC_RELEASE);
     return 0;
 }
 
 static IOLock *publishLock;
 
 static int droidvm_vtpv_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
-    int value = int(droidvm_vtpv_stage);
+    int value = int(__atomic_load_n(&droidvm_vtpv_stage, __ATOMIC_ACQUIRE));
     const int error = sysctl_handle_int(oidp, &value, 0, req);
     if (error || !req->newptr) return error;
     if (value != 1) return EINVAL;
@@ -459,8 +461,8 @@ static struct sysctl_oid droidvm_vtpv_oid;
 // other C++ initialisers: registering them here (preModLoad, then postModLoad's kext lookup) took OSMetaClass's stalled-classes
 // lock before the kext lock, the kext loader's reverse order, and deadlocked against a kext loading at the same time.
 int sm8750_video_vt_attach(void) {
-    if (droidvm_vtpv_stage) return -1;
-    droidvm_vtpv_stage = 1;
+    if (__atomic_load_n(&droidvm_vtpv_stage, __ATOMIC_ACQUIRE)) return -1;
+    __atomic_store_n(&droidvm_vtpv_stage, 1u, __ATOMIC_RELEASE);
     if (!(publishLock = IOLockAlloc())) return -1;
     droidvm_vtpv_oid.oid_parent = &sysctl__kern_children;
     droidvm_vtpv_oid.oid_number = OID_AUTO;
@@ -474,5 +476,9 @@ int sm8750_video_vt_attach(void) {
     sysctl_register_oid(&droidvm_vtpv_oid);
     uint32_t enabled = 0;
     PE_parse_boot_argn("sm8750-video-vt", &enabled, sizeof enabled);
-    return enabled ? publish() : 0;
+    if (!enabled) return 0;
+    IOLockLock(publishLock);
+    const int published = publish();
+    IOLockUnlock(publishLock);
+    return published;
 }

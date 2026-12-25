@@ -25,13 +25,13 @@ bool ensureQueuePair(Queue *&queue, Map *&queueMap,
     if (queue && queueMap) return true;
     Queue *newQueue = allocQueue();
     if (!newQueue) {
-        failStep = 1;
+        __atomic_store_n(&failStep, 1u, __ATOMIC_RELAXED);
         return false;
     }
     Map *newQueueMap = mapQueue(newQueue);
     if (!newQueueMap) {
         releaseQueue(newQueue);
-        failStep = 2;
+        __atomic_store_n(&failStep, 2u, __ATOMIC_RELAXED);
         return false;
     }
     Queue *oldQueue = nullptr;
@@ -60,7 +60,7 @@ bool ensureSendPair(Desc *&send, Map *&sendMap, uint64_t &capacity, uint64_t siz
     Desc *newSend = allocDesc(size);
     Map *newSendMap = newSend ? mapDesc(newSend) : nullptr;
     if (!newSendMap) {
-        failStep = newSend ? 4 : 3;
+        __atomic_store_n(&failStep, newSend ? 4u : 3u, __ATOMIC_RELAXED);
         if (newSend) releaseDesc(newSend);
         return false;
     }
