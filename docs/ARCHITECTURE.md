@@ -57,7 +57,7 @@ Linux 主机
 
 ### 去补丁栈化规则
 
-`drivers/` 下全部驱动均为仓内直管 C/C++ 源码，不再以 `.patch` 补丁栈挂载外部驱动仓库；内核集合链接器脚本也已内置于 `tools/build-support/kc/`。保留的少量上游整树导入目录（如 `drivers/common/crypto/`、`image/apfs-tools/`、`userland/metal-v2/`、`userland/metal/NativeMetal/` 与 `userland/metal/macOS-DroidVM/`）在树根通过 `ORIGIN.toml` 写明来源提交，后续直接在源码树内迭代并用 `tools/upstream-diff` 核对上游变动。大型第三方项目 `metal2vulkan` 与 `Mesa` 不收进仓内，本项目对它们的改动分别以 `userland/metal/patches/`（按 `series` 顺序）与 `userland/turnip/patches/`（按文件名序）下的补丁序列维护。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
+`drivers/` 下全部驱动均为仓内直管 C/C++ 源码，不再以 `.patch` 补丁栈挂载外部驱动仓库；内核集合链接器脚本也已内置于 `tools/build-support/kc/`。保留的少量上游整树导入目录（共 9 处：`drivers/board/piano/ir/upstream/`、`drivers/common/crypto/`、`drivers/soc/camera/piano/`、`drivers/soc/dp/piano/`、`drivers/soc/power/PianoCharging/`、`image/apfs-tools/`、`userland/metal-v2/`、`userland/metal/NativeMetal/` 与 `userland/metal/macOS-DroidVM/`）在树根通过 `ORIGIN.toml` 写明来源提交，后续直接在源码树内迭代并用 `tools/upstream-diff` 核对上游变动。大型第三方项目 `metal2vulkan` 与 `Mesa` 不收进仓内，本项目对它们的改动分别以 `userland/metal/patches/`（按 `series` 顺序）与 `userland/turnip/patches/`（按文件名序）下的补丁序列维护。所有新增状态机、协议解析、硬件控制与策略逻辑，必须写成 `drivers/` 下独立的 C/C++ 头文件或编译单元，并配备 `tests/host-tests.toml` 中开启 `-Wall -Wextra -Werror` 与 `ASan+UBSan` 的宿主机单元测试。
 
 ## 启动方式
 
@@ -130,4 +130,4 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 ## 名字的来历
 
-`piano` 是小米平板 8 Pro 的板型名。新增板级模块使用 `Piano`，共享芯片驱动使用 `Sm8750`。部分现有内核类名、服务、启动参数和挂载路径使用上游 `Piano` 标识，改动时需同步核对内核补丁、用户态和已安装卷。
+`piano` 是小米平板 8 Pro 的板型名。新增板级模块使用 `Piano`，共享芯片驱动使用 `Sm8750`。部分现有内核类名、服务、启动参数和挂载路径保留上游 `sheng` / `erhai` 标识（例如 `sheng-smp=1`、`sm8750-wifi-sheng=0x7b`），改动时需同步核对内核补丁、用户态和已安装卷。

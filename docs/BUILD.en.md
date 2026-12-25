@@ -152,7 +152,7 @@ python3 tools/xnu-tree sync /path/to/xnu
 
 The kernel lock defines the Apple revision; local patches are named by topic, and order comes solely from `series`. Use `--reference /path/to/xnu-git` to reuse an existing XNU checkout. `sync` records each patch name in checkout-local `refs/notes/xnu-tree` (configuring `notes.rewriteRef` across amend/rebase) so `python3 tools/xnu-tree export /path/to/xnu` preserves local patch names and byte-for-byte contents while updating `series`.
 
-After appending implementation-only XNU patches, `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` fast-forwards the clean generated tree and rebuilds changed kernel objects. Re-run `boot` or `desktop` to relink its collection. Storage drivers are split into `storage-common` and `ufs` groups (separate `drivers/ufs-ro` / `drivers/ufs-rw` caches and stamps), shared compiler-input hashing lives in `tools/build-support/compiler_inputs.py`, audio cache inputs hash relative paths across `drivers/soc/audio-input` including `.hpp`/`.inc` files, and `product_cache.py` uses format 2 (streaming SHA-256 verification and Linux `FICLONE` CoW reflinks instead of shared mutable hardlinks). Changes to the storage driver sources and shared storage headers trigger a rebuild of their objects. Use a fresh output when changing toolchain pins, kernel headers, graphics sources or the account/volume recipe.
+After appending implementation-only XNU patches, `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` fast-forwards the clean generated tree and rebuilds changed kernel objects. Re-run `boot` or `desktop` to relink its collection. Storage drivers are split into `storage-common` and `ufs` groups (separate `$OUTPUT/drivers/ufs-ro` / `$OUTPUT/drivers/ufs-rw` caches and stamps), shared compiler-input hashing lives in `tools/build-support/compiler_inputs.py`, audio cache inputs hash relative paths across `drivers/soc/audio-input` including `.hpp`/`.inc` files, and `product_cache.py` uses format 2 (streaming SHA-256 verification and Linux `FICLONE` CoW reflinks instead of shared mutable hardlinks). Changes to the storage driver sources and shared storage headers trigger a rebuild of their objects. Use a fresh output when changing toolchain pins, kernel headers, graphics sources or the account/volume recipe.
 
 ## Wi-Fi on an existing Data volume (development debugging)
 
@@ -168,9 +168,9 @@ This produces `kernelcollection-persistent.bin`, `wifi/install.tar` and `wifi/wi
 Install the tar on macOS as root with `/usr/bin/tar -xpf /path/to/install.tar -C /`. It adds 16 Wi-Fi files to Data. Launchd loads the jobs on the next boot with the matching kernel collection and trust cache. For a running system already using that pair, register the new jobs with:
 
 ```sh
-for job in com.unixnu.sm8750-wifi-join com.unixnu.sm8750-wifi-supplicant \
-           com.unixnu.sm8750-wifi-controls org.piano.wcn7860-firmware \
-           com.unixnu.sm8750-airportd-kick; do
+for job in org.piano.sm8750-wifi-join org.piano.sm8750-wifi-supplicant \
+           org.piano.sm8750-wifi-controls org.piano.wcn7860-firmware \
+           org.piano.sm8750-airportd-kick; do
   /bin/launchctl bootstrap system "/Library/LaunchDaemons/$job.plist"
 done
 ```
@@ -286,7 +286,7 @@ python3 tools/boot-hook.py --no-android --stage0 /path/to/build/stage0.bin --uef
   --bundle /path/to/build/BOOT.BIN --boot-manager /path/to/build/UniXNU.efi -o /path/to/ram.img
 ```
 
-The system disk's size must match the target layout. `tools/build desktop --layout linux-macos` (or `macos`, `android-macos`, `android-linux-macos`) derives it from the size of the `macos` partition the layout gives, and rebuilds an existing disk of another size. To query it:
+The system disk's size must match the target layout. `tools/build desktop --persistent-data --layout linux-macos` (or `macos`, `android-macos`, `android-linux-macos`) derives it from the size of the `macos` partition the layout gives, and rebuilds an existing disk of another size. To query it:
 
 ```sh
 python3 tools/installer-pack --print-disk-size-mib --layout android-macos

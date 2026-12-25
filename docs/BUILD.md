@@ -152,7 +152,7 @@ python3 tools/xnu-tree sync /path/to/xnu
 
 内核锁文件确定 Apple 提交，补丁按主题命名，顺序只看 `series`。已有 XNU 检出时，加 `--reference /path/to/xnu-git` 复用。`sync` 会在检出本地 `refs/notes/xnu-tree` 记录每个补丁的名称（并配置 `notes.rewriteRef` 以跨 amend/rebase 保留）；修改提交后运行 `python3 tools/xnu-tree export /path/to/xnu` 即可保留本地补丁名与逐字节一致的内容并更新 `series`。
 
-追加仅修改实现的 XNU 补丁后，可运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，将干净的派生树快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。驱动分组已将存储拆分为 `storage-common` 与 `ufs`（独立 `drivers/ufs-ro` / `drivers/ufs-rw` 缓存与戳记），共享编译输入校验集中在 `tools/build-support/compiler_inputs.py`，音频缓存输入按相对路径哈希并扫描 `drivers/soc/audio-input` 及 `.hpp`/`.inc` 文件，产物缓存使用格式 2（`product_cache.py` 流式 SHA-256 校验与 Linux `FICLONE` CoW reflink，不再共享可变硬链接）。存储驱动源码及共用存储头文件的改动会触发对应对象重编。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
+追加仅修改实现的 XNU 补丁后，可运行 `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build`，将干净的派生树快进并增量编译改动的内核对象。再运行 `boot` 或 `desktop` 重链集合。驱动分组已将存储拆分为 `storage-common` 与 `ufs`（独立 `$OUTPUT/drivers/ufs-ro` / `$OUTPUT/drivers/ufs-rw` 缓存与戳记），共享编译输入校验集中在 `tools/build-support/compiler_inputs.py`，音频缓存输入按相对路径哈希并扫描 `drivers/soc/audio-input` 及 `.hpp`/`.inc` 文件，产物缓存使用格式 2（`product_cache.py` 流式 SHA-256 校验与 Linux `FICLONE` CoW reflink，不再共享可变硬链接）。存储驱动源码及共用存储头文件的改动会触发对应对象重编。更换工具链、内核头文件、图形源码或账户及卷配方时，使用新的输出目录。
 
 ## 在现有 Data 卷上增加 Wi-Fi（开发调试）
 
@@ -168,9 +168,9 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
 在 macOS 上以 root 执行 `/usr/bin/tar -xpf /path/to/install.tar -C /`，将 16 个 Wi-Fi 文件装入 Data。下次用匹配内核集合及信任缓存启动时，launchd 自动加载服务。若当前系统已经使用这套内核集合及信任缓存，解包后可直接注册：
 
 ```sh
-for job in com.unixnu.sm8750-wifi-join com.unixnu.sm8750-wifi-supplicant \
-           com.unixnu.sm8750-wifi-controls org.piano.wcn7860-firmware \
-           com.unixnu.sm8750-airportd-kick; do
+for job in org.piano.sm8750-wifi-join org.piano.sm8750-wifi-supplicant \
+           org.piano.sm8750-wifi-controls org.piano.wcn7860-firmware \
+           org.piano.sm8750-airportd-kick; do
   /bin/launchctl bootstrap system "/Library/LaunchDaemons/$job.plist"
 done
 ```
@@ -286,7 +286,7 @@ python3 tools/boot-hook.py --no-android --stage0 /path/to/build/stage0.bin --uef
   --bundle /path/to/build/BOOT.BIN --boot-manager /path/to/build/UniXNU.efi -o /path/to/ram.img
 ```
 
-系统盘大小须与目标布局一致。`tools/build desktop --layout linux-macos`（或 `macos`、`android-macos`、`android-linux-macos`）按布局给 `macos` 分区的大小算出系统盘大小，大小不符的已有系统盘会重建。可先查询：
+系统盘大小须与目标布局一致。`tools/build desktop --persistent-data --layout linux-macos`（或 `macos`、`android-macos`、`android-linux-macos`）按布局给 `macos` 分区的大小算出系统盘大小，大小不符的已有系统盘会重建。可先查询：
 
 ```sh
 python3 tools/installer-pack --print-disk-size-mib --layout android-macos

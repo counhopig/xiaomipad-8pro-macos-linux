@@ -7,7 +7,17 @@
 
 ## 布局
 
-`patches/<XNU 版本>/series` 定义完整应用顺序，`local/` 存放本项目追加改动，其余子目录存放从其他仓导入的补丁，`config/` 存放配置片段。导入补丁保留作者、日期、说明及标明仓库和提交的 `Origin:`。XNU 版本见 [kernel.lock.toml](../pins/kernel.lock.toml)，导入来源见 [NOTICE](../NOTICE)。
+```
+patches/<XNU 版本>/
+  series        补丁完整应用顺序
+  local/        本项目追加改动
+  platform/     平台中断与设备树选项补丁（armcpu-spi-counts、armdt-options）
+  droidvm/ veil/ sm8750/
+                从其他仓库导入的补丁
+config/         内核配置片段
+```
+
+`patches/<XNU 版本>/series` 定义完整应用顺序，`local/` 存放本项目追加改动，`platform/` 存放平台中断与设备树选项补丁，其余子目录存放从其他仓导入的补丁，`config/` 存放配置片段。导入补丁保留作者、日期、说明及标明仓库和提交的 `Origin:`。XNU 版本见 [kernel.lock.toml](../pins/kernel.lock.toml)，导入来源见 [NOTICE](../NOTICE)。
 
 ## 修改内核
 

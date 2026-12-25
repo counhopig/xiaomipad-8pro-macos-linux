@@ -14,6 +14,7 @@ live in [`../drivers`](../drivers).
 patches/<xnu version>/
   series        the order in which patches apply
   local/        changes that first appeared in this project
+  platform/     platform interrupt and device-tree option patches (armcpu-spi-counts, armdt-options)
   droidvm/ veil/ sm8750/
                 patches imported from other repositories
 config/         kernel configuration fragments
