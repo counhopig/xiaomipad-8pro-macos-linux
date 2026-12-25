@@ -35,6 +35,7 @@
 #include <sys/sys_domain.h>
 #include <sys/time.h>
 #include <syslog.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "../../../drivers/soc/wifi/Sm8750Wifi/Sm8750WifiNet.h"
@@ -815,8 +816,21 @@ static int sock_send(void *ctx, uint16_t type, const void *body, size_t body_len
   memcpy(msg + sizeof hd, body, body_len);
   if (tail_len) memcpy(msg + sizeof hd + body_len, tail, tail_len);
   ssize_t n = send(gSock, msg, len, 0);
+  int err = n < 0 ? errno : EMSGSIZE;
   wipe(msg, sizeof msg);
-  return n == (ssize_t)len ? 0 : -errno;
+  return n == (ssize_t)len ? 0 : -err;
+}
+
+static uint64_t monotonic_sec(void)
+{
+  struct timespec ts = {0};
+  if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+  return (uint64_t)ts.tv_sec;
+}
+
+static bool handshake_wait_expired(bool armed, uint64_t associated_at, uint64_t now)
+{
+  return armed && now > associated_at && (now - associated_at) > 10;
 }
 
 static int open_port(void)
@@ -859,17 +873,19 @@ static int run(const char *profile_path, bool once)
   uint32_t menu_profile_generation = 0;
   struct timeval tv = { .tv_sec = 1 };
   setsockopt(gSock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-  time_t associated_at = 0;
+  uint64_t associated_at = 0;
+  bool associated_timer = false;
   uint32_t nopmk_generation = 0;   // the association whose EAPOL frames found no profile (said once)
   for (;;) {
     uint8_t msg[SM8750_WIFI_8021X_MSG_MAX];
     ssize_t n = recv(gSock, msg, sizeof msg, 0);
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      if (h.state == 0 && associated_at && time(NULL) - associated_at > 10) {
+      if (h.state == 0 && handshake_wait_expired(associated_timer, associated_at, monotonic_sec())) {
         say("no four-way message 1 within 10 s of the association: leaving (reason 15)");
         sock_send(NULL, SM8750_WIFI_8021X_LEAVE, &(struct sm8750_wifi_8021x_request){ .generation = h.generation, .reason = 15 },
                   sizeof(struct sm8750_wifi_8021x_request), NULL, 0);
         associated_at = 0;
+        associated_timer = false;
       }
       continue;
     }
@@ -918,10 +934,17 @@ static int run(const char *profile_path, bool once)
         if (link_arms_handshake(l.state, l.security)) {
           if (ent_akm_is_enterprise(l.akm)) {
             associated_at = 0;
+            associated_timer = false;
             say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): enterprise 802.1X (waiting for PMK)",
                 l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm);
           } else {
-            associated_at = (l.akm == 8 && l.aid == 0) ? 0 : time(NULL);
+            if (l.akm == 8 && l.aid == 0) {
+              associated_at = 0;
+              associated_timer = false;
+            } else {
+              associated_at = monotonic_sec();
+              associated_timer = true;
+            }
             say("associated (generation %u, AID %u, %u MHz, pairwise %u, group %u, AKM %u): %s",
                 l.generation, l.aid, l.freq, l.pairwise, l.group, l.akm,
                 (l.akm == 8 && l.aid == 0) ? "WPA3-SAE pre-association" : "the four-way handshake's turn");
@@ -949,6 +972,7 @@ static int run(const char *profile_path, bool once)
           }
         } else {
           associated_at = 0;
+          associated_timer = false;
           say("associated (generation %u, AID %u, %u MHz, open): no four-way handshake", l.generation, l.aid, l.freq);
         }
       } else if (l.state == SM8750_WIFI_8021X_STATE_ASSOCIATED && l.generation == h.generation) {
@@ -960,8 +984,10 @@ static int run(const char *profile_path, bool once)
         memcpy(h.own_rsn, l.own_rsn, h.own_rsn_len);
         h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
         if (l.aid != 0 && h.state == 0 &&
-            (!ent_akm_is_enterprise(l.akm) || (ent.pmk_ready && ent.pmk_generation == l.generation)))
-          associated_at = time(NULL);
+            (!ent_akm_is_enterprise(l.akm) || (ent.pmk_ready && ent.pmk_generation == l.generation))) {
+          associated_at = monotonic_sec();
+          associated_timer = true;
+        }
         say("link refreshed (generation %u, AID %u, own_rsn %zu bytes, AKM %u)",
             l.generation, l.aid, h.own_rsn_len, l.akm);
       } else if (l.state == SM8750_WIFI_8021X_STATE_AUTHORIZED) {
@@ -985,6 +1011,7 @@ static int run(const char *profile_path, bool once)
           h.pairwise = l.pairwise; h.group = l.group; h.akm = l.akm;
         }
         associated_at = 0;
+        associated_timer = false;
         say("the port is open (generation %u)", l.generation);
       } else if (l.state == SM8750_WIFI_8021X_STATE_IDLE) {
         say("not associated (generation %u, reason %u)", l.generation, l.reason);
@@ -996,7 +1023,7 @@ static int run(const char *profile_path, bool once)
         sae_pmk_ready = false;
         sae_pmk_generation = 0;
         ent_state_wipe(&ent);
-        h.state = 0; associated_at = 0;
+        h.state = 0; associated_at = 0; associated_timer = false;
         if (once && h.generation) break;
       }
     } else if (hd.type == SM8750_WIFI_8021X_PMK && body_len == sizeof(struct sm8750_wifi_8021x_pmk)) {
@@ -1006,7 +1033,10 @@ static int run(const char *profile_path, bool once)
         h.bad_mic = 0;
         wipe(h.next_ptk, sizeof h.next_ptk);
         h.have_next_ptk = false;
-        if (h.state == 0) associated_at = time(NULL);
+        if (h.state == 0) {
+          associated_at = monotonic_sec();
+          associated_timer = true;
+        }
         say("enterprise PMK received (generation %u, AKM %u)", h.generation, h.akm);
         uint8_t early[SM8750_WIFI_8021X_EAPOL_MAX];
         size_t early_len = 0;
@@ -1018,10 +1048,12 @@ static int run(const char *profile_path, bool once)
             int ra = send_request(sock_send, NULL, SM8750_WIFI_8021X_AUTHORIZE, h.generation, 0);
             say("authorize sent: %d", ra);
             associated_at = 0;
+            associated_timer = false;
           } else if (rc < 0) {
             send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
             say("left the association (generation %u)", h.generation);
             associated_at = 0;
+            associated_timer = false;
           }
         }
       } else {
@@ -1104,10 +1136,12 @@ static int run(const char *profile_path, bool once)
         int ra = send_request(sock_send, NULL, SM8750_WIFI_8021X_AUTHORIZE, h.generation, 0);
         say("authorize sent: %d", ra);
         associated_at = 0;
+        associated_timer = false;
       } else if (rc < 0) {
         send_request(sock_send, NULL, SM8750_WIFI_8021X_LEAVE, h.generation, 15);
         say("left the association (generation %u)", h.generation);
         associated_at = 0;
+        associated_timer = false;
       }
     } else if (hd.type == SM8750_WIFI_8021X_RESULT && body_len >= sizeof(struct sm8750_wifi_8021x_result)) {
       struct sm8750_wifi_8021x_result r;
