@@ -38,7 +38,7 @@ SOC0_NAMES = ('soc_id', 'revision', 'machine', 'family', 'platform_subtype', 'pl
 ARCHIVES = ('vendor-etc-sensors.tar', 'odm-etc-sensors.tar', 'persist-sensors.tar')
 REGISTRY = '/mnt/vendor/persist/sensors/registry/'
 ROM_PREFIXES = ('vendor/etc/sensors/', 'odm/etc/sensor/', 'odm/etc/sensors/')
-REPO = Path(__file__).resolve().parents[3]     # package/Sm8750Sensors/tools/ -> the checkout
+REPO = Path(__file__).resolve().parents[5]     # drivers/soc/sensors/Sm8750Sensors/tools/ -> the checkout
 
 MAX_ENTRIES = 8192
 MAX_NAMES = 0x100000

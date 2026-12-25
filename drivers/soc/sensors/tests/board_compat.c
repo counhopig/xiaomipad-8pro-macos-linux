@@ -118,13 +118,13 @@ static void test_arena_reserved(void)
 
 static void test_pack_contents_both_boards(void)
 {
-    static const char *const piano_paths[] = {
+    static const char *const json_list_paths[] = {
         "/mnt/vendor/persist/sensors/registry/registry/a",
         "/odm/etc/sensor/config/json_list",
         "/sys/devices/soc0/soc_id",
         "/vendor/etc/sensors/sns_reg_config",
     };
-    static const char *const piano_paths[] = {
+    static const char *const json_lst_paths[] = {
         "/mnt/vendor/persist/sensors/registry/registry/a",
         "/odm/etc/sensors/config/json.lst",
         "/sys/devices/soc0/soc_id",
@@ -134,11 +134,11 @@ static void test_pack_contents_both_boards(void)
     SspPack pack;
     const uint32_t expected = SL_HAS_REG_CONFIG | SL_HAS_JSON_LIST | SL_HAS_REGISTRY | SL_HAS_SOC0;
 
-    uint32_t n = build_pack(buf, sizeof buf, piano_paths, 4);
+    uint32_t n = build_pack(buf, sizeof buf, json_list_paths, 4);
     assert(sl_check(buf, n, &pack) == SL_OK);
     assert(sl_contents(&pack) == expected);
 
-    n = build_pack(buf, sizeof buf, piano_paths, 4);
+    n = build_pack(buf, sizeof buf, json_lst_paths, 4);
     assert(sl_check(buf, n, &pack) == SL_OK);
     assert(sl_contents(&pack) == expected);
 }

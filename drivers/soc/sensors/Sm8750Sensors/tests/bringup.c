@@ -578,10 +578,12 @@ static void guard_strike(void)
     CHECK(g.state == SG_OFF && g.reason == SG_REASON_FILES && !sg_serve_files(&g) && !sg_may_request(&g, 1));
     CHECK(!strcmp(sg_reason_name(SG_REASON_FILES), "the file service failed after the attach"));
     sg_init(&g, 0);
-    const SgDsp fatal = {1, 1, 0, SG_CHARGER_UP, 1, 0, 0};
-    CHECK(sg_observe(&g, &fatal, 1) == SG_OFF && g.reason == SG_REASON_FATAL);
+    const SgDsp fatal = {.dsp_up = 1, .fatal = 1, .charger_state = SG_CHARGER_UP, .charger_ups = 1, .link_generation = 0, .crash = NULL};
+    CHECK(sg_observe(&g, &fatal, 1) == SG_WAIT && g.reason == SG_REASON_FATAL && !sg_serve_files(&g));
+    sg_disable(&g);
+    CHECK(g.state == SG_OFF && g.reason == SG_REASON_DISABLED);
     sg_strike(&g, SG_REASON_FILES);
-    CHECK(g.reason == SG_REASON_FATAL);                                                  /* the first reason stays */
+    CHECK(g.reason == SG_REASON_DISABLED);                                               /* the first off reason stays */
     printf("PASS guard: the file service's strike, off for the boot; an earlier reason kept\n");
 }
 

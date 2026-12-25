@@ -42,9 +42,10 @@ PKG = HERE.parent
 REPO = PKG.parents[3]
 REPO_OUT = REPO / 'out' / 'host-tests'   # ignored; the pack tool writes only under out/ or private/
 POWER = REPO / 'drivers/soc/power/Sm8750Power'
+FAT = REPO / 'drivers/common/fat'
 AUTO = PKG.parent / 'Sm8750Rotate'   # AutoStream.c: the streams' off/on lifecycle (level 4)
 PORTABLE = ('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsPb.c', 'SensorsSsc.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsFixed.c',
-            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'FatVolume.c', 'SensorsStream.c', 'SensorsAddon.c')
+            'SensorsOrient.c', 'SensorsClient.c', 'SensorsLoad.c', 'SensorsStream.c', 'SensorsAddon.c')
 INCLUDE = REPO / 'drivers/common/include'   # Sm8750AdspContract.h
 CFLAGS = ['-std=c11', '-Wall', '-Wextra', '-Werror', '-O1', '-g', '-fsanitize=address,undefined', '-fno-sanitize-recover=all']
 
@@ -197,7 +198,7 @@ def esp_image(out, pack):
     image = out / 'esp.img'
     mtools = lambda *a: subprocess.run(list(a), check=True, capture_output=True)
     mtools('mformat', '-C', '-F', '-S', '5', '-M', '4096', '-T', '70000', '-h', '1', '-s', '1', '-c', '1', '-i', str(image), '::')
-    mtools('mmd', '-i', str(image), '::/EFI', '::/EFI/DARWIN')
+    mtools('mmd', '-i', str(image), '::/EFI', '::/EFI/UniXNU')
     data = pack.read_bytes()
     bad = bytearray(data)
     bad[40] ^= 0xff                                   # inside the table: the sum no longer holds
@@ -205,7 +206,7 @@ def esp_image(out, pack):
              'big-sensors.pack': data[:32] + bytes(5 << 20)}
     for name, body in files.items():
         (out / name).write_bytes(body)
-        mtools('mcopy', '-i', str(image), str(out / name), f'::/EFI/DARWIN/{name}')
+        mtools('mcopy', '-i', str(image), str(out / name), f'::/EFI/UniXNU/{name}')
     return image
 
 
@@ -257,32 +258,43 @@ def main():
             # SAR_CHECK: every arena access reported and checked; the arena unreadable outside SensorsArena.c's functions
             run(build(out, 'bringup', [HERE / 'bringup.c', *src('SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c', 'SensorsGuard.c')],
                       ['-DSAR_CHECK', '-D_DARWIN_C_SOURCE']))
+        if 'piano' in want or 'streams' in want or 'load' in want or 'addon' in want or 'kernel' in want:
+            subprocess.run([sys.executable, str(PKG.parent / 'board-header.py'), str(REPO / 'boards/piano/board.toml'),
+                            str(out / 'PianoSensorsBoard.h')], check=True)
         if 'piano' in want:
             run(build(out, 'piano', [HERE / 'piano_board.c', *src('SensorsGuard.c', 'SensorsPolicy.c', 'SensorsFixed.c', 'SensorsOrient.c',
                                                            'SensorsSsc.c', 'SensorsPb.c', 'SensorsRpc.c', 'SensorsArena.c', 'SensorsPack.c',
                                                            'SensorsClient.c'),
-                                     POWER / 'QcomQrtr.c'], ['-lm', '-I', str(INCLUDE)]))
+                                     POWER / 'QcomQrtr.c'], ['-lm', '-I', str(out), '-I', str(INCLUDE), '-I', str(POWER)]))
         if 'streams' in want:
             run(build(out, 'streams', [HERE / 'streams.c', *src('SensorsStream.c', 'SensorsSsc.c', 'SensorsPb.c', 'SensorsPolicy.c',
                                                                'SensorsFixed.c', 'SensorsOrient.c', 'SensorsGuard.c', 'SensorsClient.c'),
                                        AUTO / 'AutoStream.c'],
-                      ['-lm', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO)]))
+                      ['-lm', '-I', str(out), '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO)]))
         if 'load' in want:
             image = esp_image(out, pack)
             if image:
-                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c', 'FatVolume.c')]), image)
+                run(build(out, 'load', [HERE / 'load.c', *src('SensorsLoad.c', 'SensorsPack.c'), FAT / 'FatVolume.c'],
+                          ['-I', str(out), '-I', str(FAT)]), image)
         if 'addon' in want:
             addon = addon_checks(pack, scratch)
-            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c', 'FatVolume.c')], ['-lz']),
-                addon, pack)
+            run(build(out, 'addon', [HERE / 'addon.c', *src('SensorsAddon.c', 'SensorsLoad.c', 'SensorsPack.c'), FAT / 'FatVolume.c'],
+                      ['-I', str(out), '-I', str(FAT), '-lz']), addon, pack)
         if 'kernel' in want:
             # the kernel's constraints: no C library, no floating point registers (AArch64 -mgeneral-regs-only)
-            for name in PORTABLE:
-                subprocess.run([os.environ.get('CC', 'cc'), '-std=c11', '-target', 'arm64-apple-macos13', '-ffreestanding', '-fno-builtin',
-                                '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-I', str(PKG), '-I', str(INCLUDE), '-I', str(AUTO),
-                                '-c', str(PKG / name),
-                                '-o', str(out / 'k.o')], check=True)
-            print(f'PASS kernel constraints: {len(PORTABLE)} portable files freestanding, general registers only')
+            cc = os.environ.get('CC', 'cc')
+            probe = subprocess.run([cc, '-std=c11', '-target', 'arm64-apple-macos13', '-x', 'c', '-fsyntax-only', '-'],
+                                   input='', capture_output=True, text=True)
+            if probe.returncode:
+                print(f'SKIP kernel constraints: {cc} does not support -target arm64-apple-macos13')
+            else:
+                kernel_sources = [PKG / name for name in PORTABLE] + [FAT / 'FatVolume.c']
+                for src_path in kernel_sources:
+                    subprocess.run([cc, '-std=c11', '-target', 'arm64-apple-macos13', '-ffreestanding', '-fno-builtin',
+                                    '-mgeneral-regs-only', '-Wall', '-Wextra', '-Werror', '-I', str(out), '-I', str(PKG),
+                                    '-I', str(FAT), '-I', str(INCLUDE), '-I', str(AUTO), '-c', str(src_path),
+                                    '-o', str(out / 'k.o')], check=True)
+                print(f'PASS kernel constraints: {len(kernel_sources)} portable files freestanding, general registers only')
     print('PASS Sm8750Sensors host tests')
 
 

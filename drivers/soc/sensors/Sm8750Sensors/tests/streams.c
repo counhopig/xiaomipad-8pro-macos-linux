@@ -827,7 +827,7 @@ static void test_guard(void)
     // ... and through the real guard: its tokens pace the requests (8 at once, then 4 per second)
     SgGuard g;
     sg_init(&g, NULL);
-    SgDsp d = {1, 0, 0, SG_CHARGER_UP, 1, 1, NULL};
+    SgDsp d = {.dsp_up = 1, .fatal = 0, .charger_state = SG_CHARGER_UP, .charger_ups = 1, .link_generation = 1, .crash = NULL};
     sg_observe(&g, &d, 0);
     CHECK(sg_observe(&g, &d, g.cfg.settle_ms) == SG_RUN);
     unsigned granted = 0;

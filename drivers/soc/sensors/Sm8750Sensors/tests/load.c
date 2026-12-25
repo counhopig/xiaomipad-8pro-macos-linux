@@ -34,14 +34,14 @@ int main(int argc, char **argv)
     CHECK(sl_load(&v, SL_PATH, buf, sizeof buf, &size, &pack) == SL_OK && size > SSP_HEADER && pack.count > 0);
     CHECK(sl_contents(&pack) == (SL_HAS_REG_CONFIG | SL_HAS_JSON_LIST | SL_HAS_REGISTRY | SL_HAS_SOC0));
     CHECK(ssp_find(&pack, "/vendor/etc/sensors/sns_reg_config") >= 0);
-    CHECK(sl_load(&v, "efi/darwin/PIANO-SENSORS.PACK", buf, sizeof buf, &size, &pack) == SL_OK);   // any case, as FAT does
+    CHECK(sl_load(&v, "efi/unixnu/PIANO-SENSORS.PACK", buf, sizeof buf, &size, &pack) == SL_OK);   // any case, as FAT does
     CHECK(sl_load(&v, SL_PATH, buf, 64, &size, &pack) == SL_TOO_BIG && size == 0);
-    CHECK(sl_load(&v, "EFI/DARWIN/missing-sensors.pack", buf, sizeof buf, &size, &pack) == SL_NOT_FOUND);
-    CHECK(sl_load(&v, "EFI/DARWIN", buf, sizeof buf, &size, &pack) == SL_NOT_FOUND);
-    CHECK(sl_load(&v, "EFI/DARWIN/piano-sensors.pack/x", buf, sizeof buf, &size, &pack) == SL_NOT_FOUND);
-    CHECK(sl_load(&v, "EFI/DARWIN/bad-sensors.pack", buf, sizeof buf, &size, &pack) == SL_INVALID);
-    CHECK(sl_load(&v, "EFI/DARWIN/short-sensors.pack", buf, sizeof buf, &size, &pack) == SL_INVALID);
-    CHECK(sl_load(&v, "EFI/DARWIN/big-sensors.pack", buf, sizeof buf, &size, &pack) == SL_TOO_BIG);
+    CHECK(sl_load(&v, "EFI/UniXNU/missing-sensors.pack", buf, sizeof buf, &size, &pack) == SL_NOT_FOUND);
+    CHECK(sl_load(&v, "EFI/UniXNU", buf, sizeof buf, &size, &pack) == SL_NOT_FOUND);
+    CHECK(sl_load(&v, "EFI/UniXNU/piano-sensors.pack/x", buf, sizeof buf, &size, &pack) == SL_NOT_FOUND);
+    CHECK(sl_load(&v, "EFI/UniXNU/bad-sensors.pack", buf, sizeof buf, &size, &pack) == SL_INVALID);
+    CHECK(sl_load(&v, "EFI/UniXNU/short-sensors.pack", buf, sizeof buf, &size, &pack) == SL_INVALID);
+    CHECK(sl_load(&v, "EFI/UniXNU/big-sensors.pack", buf, sizeof buf, &size, &pack) == SL_TOO_BIG);
     SspPack empty = {0, 0, 0, 0};
     CHECK(sl_contents(&empty) == 0);
     for (int e = 0; e <= SL_INVALID; ++e) CHECK(strcmp(sl_error_name(e), "?"));

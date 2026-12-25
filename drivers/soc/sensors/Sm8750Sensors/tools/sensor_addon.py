@@ -17,7 +17,7 @@ import sys
 import zlib
 from pathlib import Path
 
-REPO = Path(__file__).resolve().parents[3]     # package/Sm8750Sensors/tools/ -> the checkout
+REPO = Path(__file__).resolve().parents[5]     # drivers/soc/sensors/Sm8750Sensors/tools/ -> the checkout
 MAGIC = b'NGPUADD2'
 PACK_PATH = 'sensors/sm8750-sensors.pack'       # SensorsAddon.h SA_PACK_PATH
 MAX_PACK = 4 << 20                             # SensorsLoad.h SL_MAX_BYTES
