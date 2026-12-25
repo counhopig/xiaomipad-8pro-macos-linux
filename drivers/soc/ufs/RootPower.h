@@ -46,6 +46,7 @@ struct UfsPowerStatus {
   uint32_t ahitSaved = 0;            // AHIT as the last suspend found it (restored by the wake)
   uint32_t txBefore = 0xffffffff, txAfter = 0xffffffff;
   bool entered = false;              // the last suspend sent DME_HIBERNATE_ENTER (false: auto-hibernate had the link there)
+  bool faultTestActive = false;      // machdep.native_ufs_fault_test holds recovery ownership across suspend checks
   const char *lastStep = "", *lastWhy = "";
   uint64_t drainUs = 0, syncUs = 0, enterUs = 0, exitUs = 0, held = 0;
   uint32_t clocksGated = 0;
@@ -280,8 +281,9 @@ static bool hostSuspend (void)
   hostAsyncDisarmTimeout ();
   // gHost.lock from here to the clock gate: one UIC command at a time, and the error handler never resets a controller going to sleep.
   IOLockLock (gHost.lock);
-  if (hostAsyncRecovering ()) {
-    why = "the error handler is resetting the controller";
+  if (hostAsyncRecovering () || gPower.faultTestActive) {
+    kind = UfsAbort::InFlight;
+    why = gPower.faultTestActive ? "the fault test is resetting the controller" : "the error handler is resetting the controller";
     IOLockUnlock (gHost.lock);
     goto release;
   }
@@ -313,10 +315,18 @@ static bool hostSuspend (void)
   gPower.txAfter = tx;
   gPower.hceSaved = read32 (gHost.hc, 0x34); gPower.utrlbaSaved = read32 (gHost.hc, 0x50);
   gPower.utrlbauSaved = read32 (gHost.hc, 0x54); gPower.utrlrsrSaved = read32 (gHost.hc, 0x60);
+  step = "irq mask";
+  if (!hostPowerMaskIrq (&why)) {
+    IOLockUnlock (gHost.lock);
+    hostPowerUnmaskIrq ();
+    linkTouched = true;
+    goto relink;
+  }
   step = "clock gate";
   if (!hostPowerGateClocks (&why, &gPower.clocksGated)) {
     IOLockUnlock (gHost.lock);
     if (!hostPowerClocksUp ()) { gPower.lastStep = step; gPower.lastWhy = why; hostLinkLost (number, "suspend clock rollback"); return false; }
+    hostPowerUnmaskIrq ();
     linkTouched = true;
     goto relink;
   }
@@ -389,13 +399,16 @@ static bool hostResume (void)
   hostPowerLog ("resume %u: HC sentinel %s (HCE %08x->%08x UTRLBA %08x/%08x->%08x/%08x UTRLRSR %08x->%08x)", number,
                 retained ? "retained" : "CHANGED", gPower.hceSaved, hce, gPower.utrlbauSaved, gPower.utrlbaSaved,
                 utrlbau, utrlba, gPower.utrlrsrSaved, utrlrsr);
+  hostPowerUnmaskIrq ();
   // A recovery that started as the controller went to sleep waited for its clocks (hostRecoverRun): its reset brings the link back.
   if (hostAsyncRecovering () ? !hostRecoverRun ("deferred to the wake") : !hostLinkRestore (number, "resume")) {
     hostLinkLost (number, "resume");
     return false;
   }
   ++gPower.resumes;
+  IOLockLock (gHost.lock);
   gPower.state = UfsPower::On;
+  IOLockUnlock (gHost.lock);
   hostCpuQosResume ();
   hostHoldSet (false);
   hostPowerLog ("resume %u: link out of Hibern8 (TX lane 0 %x -> %x), NOP OUT answered, auto-hibernate %s, queue released (%llu "

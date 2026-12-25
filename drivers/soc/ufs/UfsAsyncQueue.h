@@ -416,6 +416,20 @@ public:
     __atomic_store_n (&manualHibern8, on, __ATOMIC_RELEASE);
   }
 
+  void maskInterrupts ()
+  {
+    port.lockIrq ();
+    queue.maskInterrupts ();
+    port.unlockIrq ();
+  }
+
+  void restoreInterrupts ()
+  {
+    port.lockIrq ();
+    if (!down && !recovering) queue.enableInterrupts (activeIrqMaskLocked ());
+    port.unlockIrq ();
+  }
+
   // Cancel any armed timeout (suspend / stop only; never needed on hot completion path).
   void disarmTimeout ()
   {

@@ -446,6 +446,8 @@ static void hostPowerPanic (const char *text)
 static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
 static bool hostPowerRestoreClocks (const char **why);
 static bool hostPowerClocksUp (void);
+static bool hostPowerMaskIrq (const char **why);
+static void hostPowerUnmaskIrq (void);
 #include "RootPower.h"
 
 // ---- Completion interrupt and async queue --------------------------------------------------------------------------
@@ -456,6 +458,8 @@ extern "C" IOReturn armcpu_spi_attach (uint32_t, bool, void (*) (void *), void *
 extern "C" IOReturn armcpu_spi_set_enabled (uint32_t, bool);
 constexpr uint32_t kUfsIrq = kUfsSpi + 32;
 static volatile uint32_t gIrqCount = 0;
+static volatile uint32_t gUfsInIsr = 0;
+static volatile uint32_t gUfsIrqMasked = 0;
 static bool gIrqMode = false;
 extern "C" volatile uint64_t native_ufs_irq_sleeps = 0, native_ufs_irqs = 0;
 extern "C" volatile uint32_t native_ufs_irq_mode = 0;
@@ -788,9 +792,13 @@ static bool gPerf = false;
 
 static void hostInterrupt (void *)
 {
-  __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
-  __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
-  gAsyncEngine.handleInterrupt ();
+  __atomic_fetch_add (&gUfsInIsr, 1U, __ATOMIC_SEQ_CST);
+  if (__atomic_load_n (&gUfsIrqMasked, __ATOMIC_SEQ_CST) == 0U && hostPowerClocksUp ()) {
+    __atomic_add_fetch (&gIrqCount, 1, __ATOMIC_RELEASE);
+    __atomic_fetch_add (&native_ufs_irqs, 1, __ATOMIC_RELAXED);
+    gAsyncEngine.handleInterrupt ();
+  }
+  __atomic_fetch_sub (&gUfsInIsr, 1U, __ATOMIC_SEQ_CST);
 }
 
 // Zero copy (RootCommands.h): a kernel page's physical address, if the storage stream can reach it (gDmaLimit, from the SMMU's
@@ -1491,31 +1499,46 @@ extern "C" int native_ufs_part_find (const char *name, uint32_t *lun, uint64_t *
   int found = 0;
   const size_t length = strlen (name);
   for (uint32_t l = 0; l < 6 && !found; ++l) {
-    if (hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer) != kIOReturnSuccess || memcmp (buffer, "EFI PART", 8)) continue;
-    uint64_t entriesLba;
-    uint32_t count, size;
-    memcpy (&entriesLba, buffer + 72, 8);
-    memcpy (&count, buffer + 80, 4);
-    memcpy (&size, buffer + 84, 4);
-    if (!ufsGptEntryGeometryValid (size, count)) continue;
-    for (uint32_t i = 0; i < count && !found; ++i) {
-      const uint64_t at = static_cast<uint64_t> (i) * size;
-      if (i == 0 || at % 4096 < size) {
-        if (hostRead4k (static_cast<uint8_t> (l), entriesLba + at / 4096, 1, buffer) != kIOReturnSuccess) break;
+    if (hostRead4k (static_cast<uint8_t> (l), 1, 1, buffer) != kIOReturnSuccess) continue;
+    uint64_t entriesLba = 0;
+    uint32_t count = 0, size = 0, entriesCrc = 0;
+    if (!ufsGptPartHeaderValid (buffer, &entriesLba, &count, &size, &entriesCrc)) continue;
+    int lunFound = 0;
+    uint64_t candFirst = 0, candBlocks = 0;
+    uint32_t crc = 0xffffffffU;
+    uint64_t remaining = static_cast<uint64_t> (count) * size;
+    const uint32_t entryBlocks = static_cast<uint32_t> ((remaining + 4095) / 4096);
+    bool readOk = true;
+    uint32_t i = 0;
+    for (uint32_t b = 0; b < entryBlocks; ++b) {
+      if (hostRead4k (static_cast<uint8_t> (l), entriesLba + b, 1, buffer) != kIOReturnSuccess) {
+        readOk = false;
+        break;
       }
-      const uint8_t *entry = buffer + at % 4096;
-      uint64_t firstLba, lastLba;
-      memcpy (&firstLba, entry + 32, 8);
-      memcpy (&lastLba, entry + 40, 8);
-      if (!firstLba || lastLba < firstLba) continue;
-      size_t n = 0;
-      while (n < length && n < 36 && entry[56 + 2 * n] == static_cast<uint8_t> (name[n]) && entry[57 + 2 * n] == 0) ++n;
-      if (n == length && (n == 36 || (entry[56 + 2 * n] == 0 && entry[57 + 2 * n] == 0))) {
-        *lun = l;
-        *first = firstLba;
-        *blocks = lastLba - firstLba + 1;
-        found = 1;
+      const size_t chunkBytes = remaining > 4096 ? 4096 : static_cast<size_t> (remaining);
+      crc = rootCrc32Step (crc, buffer, chunkBytes);
+      remaining -= chunkBytes;
+      for (uint32_t off = 0; off + size <= 4096 && i < count; off += size, ++i) {
+        if (lunFound) continue;
+        const uint8_t *entry = buffer + off;
+        uint64_t firstLba, lastLba;
+        memcpy (&firstLba, entry + 32, 8);
+        memcpy (&lastLba, entry + 40, 8);
+        if (!firstLba || lastLba < firstLba) continue;
+        size_t n = 0;
+        while (n < length && n < 36 && entry[56 + 2 * n] == static_cast<uint8_t> (name[n]) && entry[57 + 2 * n] == 0) ++n;
+        if (n == length && (n == 36 || (entry[56 + 2 * n] == 0 && entry[57 + 2 * n] == 0))) {
+          candFirst = firstLba;
+          candBlocks = lastLba - firstLba + 1;
+          lunFound = 1;
+        }
       }
+    }
+    if (readOk && ~crc == entriesCrc && lunFound) {
+      *lun = l;
+      *first = candFirst;
+      *blocks = candBlocks;
+      found = 1;
     }
   }
   IOFree (buffer, 4096);
@@ -1674,6 +1697,35 @@ static bool hostPowerClocksUp (void)
 {
   return !gPowerClockState.active && !gPowerClockState.gatedMask && !gPowerClockState.memPhyCollapsed && !gPowerClockState.phyGdscCollapsed;
 }
+static bool hostPowerMaskIrq (const char **why)
+{
+  __atomic_store_n (&gUfsIrqMasked, 1U, __ATOMIC_SEQ_CST);
+  if (gIrqMode) {
+    if (gIrqLock) gAsyncEngine.maskInterrupts ();
+    else gUfsQueue.maskInterrupts ();
+    if (armcpu_spi_set_enabled (kUfsIrq, false) != kIOReturnSuccess) {
+      if (why) *why = "SPI 265 disable failed";
+      return false;
+    }
+  }
+  // Bounded wait for an in-flight primary ISR (1000 x 10 us = 10 ms) before gating clocks.
+  for (unsigned i = 0; i < 1000 && __atomic_load_n (&gUfsInIsr, __ATOMIC_SEQ_CST) != 0U; ++i)
+    IODelay (10);
+  if (__atomic_load_n (&gUfsInIsr, __ATOMIC_SEQ_CST) != 0U) {
+    if (why) *why = "UFS ISR still in flight";
+    return false;
+  }
+  return true;
+}
+static void hostPowerUnmaskIrq (void)
+{
+  if (!hostPowerClocksUp ()) return;
+  __atomic_store_n (&gUfsIrqMasked, 0U, __ATOMIC_SEQ_CST);
+  if (!gIrqMode) return;
+  if (gIrqLock) gAsyncEngine.restoreInterrupts ();
+  else if (!gAsyncEngine.isDown () && !gAsyncEngine.isRecovering ()) gUfsQueue.enableInterrupts ();
+  (void) armcpu_spi_set_enabled (kUfsIrq, true);
+}
 }
 
 static void powerClockLine (const char *when)
@@ -1781,16 +1833,36 @@ static int sysctlFaultTest (struct sysctl_oid *oidp, void *, int, struct sysctl_
   const int err = sysctl_handle_int (oidp, &value, 0, req);
   if (err || !req->newptr) return err;
   if (value != 1) return EINVAL;
-  if (!gHost.ready || gHost.down || !gIrqMode || gPower.state != UfsPower::On) return EIO;
+  if (!gHost.lock) return EIO;
+  IOLockLock (gHost.lock);
+  const bool usable = gHost.ready && !gHost.down && gIrqMode && gPower.state == UfsPower::On && !gPower.faultTestActive;
+  if (usable) gPower.faultTestActive = true;
+  IOLockUnlock (gHost.lock);
+  if (!usable) return EIO;
+  auto clearActive = [&] {
+    IOLockLock (gHost.lock);
+    gPower.faultTestActive = false;
+    IOLockUnlock (gHost.lock);
+  };
   hostHoldSet (true);
   uint32_t waited = 0;
   if (!hostDrain (kDrainMs, &waited)) {
     hostHoldSet (false);
+    clearActive ();
     return EBUSY;
+  }
+  IOLockLock (gHost.lock);
+  const bool stillOn = gHost.ready && !gHost.down && gIrqMode && gPower.state == UfsPower::On;
+  IOLockUnlock (gHost.lock);
+  if (!stillOn) {
+    hostHoldSet (false);
+    clearActive ();
+    return EIO;
   }
   hostPowerLog ("fault test: queue drained in %u ms; host reset (machdep.native_ufs_fault_test, native-ufs-fault-test=1)", waited);
   const bool ok = hostRecoverFault ("test");
   hostHoldSet (false);
+  clearActive ();
   return ok ? 0 : EIO;
 }
 static void registerFaultTest (void)
@@ -1887,8 +1959,25 @@ bool NativeUfs::startRoot (IOService *provider)
 
 void NativeUfs::stop (IOService *provider)
 {
+  const char *why = nullptr;
   hostCpuQosQuiesce ();
   hostAsyncDisarmTimeout ();
+  (void) hostPowerMaskIrq (&why);
+  if (gTimeoutCall) thread_call_cancel_wait (gTimeoutCall);
+  if (gCpuQosCall) thread_call_cancel_wait (gCpuQosCall);
+  if (gRecoverCall) thread_call_cancel_wait (gRecoverCall);
+  for (unsigned i = 0; i < kDeliveryWorkers; ++i)
+    if (gDeliveryCalls[i]) thread_call_cancel_wait (gDeliveryCalls[i]);
+  for (unsigned i = 0; i < kSlots; ++i)
+    if (gRequeueCalls[i]) thread_call_cancel_wait (gRequeueCalls[i]);
+  if (gHost.lock) {
+    IOLockLock (gHost.lock);
+    gHost.down = true;
+    gHost.ready = false;
+    IOLockUnlock (gHost.lock);
+  }
+  gIrqMode = false;
+  native_ufs_irq_mode = 0;
   if (fPowerJoined) {
     PMstop ();
     fPowerJoined = false;

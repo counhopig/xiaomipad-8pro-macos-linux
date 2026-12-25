@@ -13,6 +13,9 @@
 #include <cstring>
 #include <initializer_list>
 
+#include <string>
+#include <vector>
+
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
 #include "UfsAsyncQueue.h"
@@ -144,9 +147,59 @@ IOReturn hostNop () { return kIOReturnSuccess; }
 void hostCpuQosQuiesce () {}
 void hostCpuQosResume () {}
 void hostAsyncDisarmTimeout () {}
-bool hostPowerGateClocks (const char **, uint32_t *gated) { *gated = 9; return true; }
-bool hostPowerRestoreClocks (const char **) { return true; }
-bool hostPowerClocksUp () { return true; }
+bool gClocksGated = false;
+bool gIrqMasked = false;
+bool gFailMaskIrq = false;
+bool gFailGateClocks = false;
+bool gSpiEnabled = true;
+std::vector<std::string> gPowerEvents;
+unsigned gSpuriousIsrMmioReads = 0;
+
+bool hostPowerMaskIrq (const char **why)
+{
+  gPowerEvents.push_back ("maskIrq");
+  if (gFailMaskIrq) {
+    if (why) *why = "UFS ISR still in flight";
+    return false;
+  }
+  gQueue.maskInterrupts ();
+  gIrqMasked = true;
+  gSpiEnabled = false;
+  return true;
+}
+void hostPowerUnmaskIrq ()
+{
+  gPowerEvents.push_back ("unmaskIrq");
+  if (gClocksGated) return;
+  gIrqMasked = false;
+  gEngine.restoreInterrupts ();
+  gSpiEnabled = true;
+}
+bool hostPowerGateClocks (const char **why, uint32_t *gated)
+{
+  assert (gIrqMasked && !gSpiEnabled && gHc.ie == 0);
+  gPowerEvents.push_back ("gateClocks");
+  if (gFailGateClocks) {
+    if (why) *why = "clock gate failed";
+    return false;
+  }
+  gClocksGated = true;
+  *gated = 9;
+  return true;
+}
+bool hostPowerRestoreClocks (const char **)
+{
+  gPowerEvents.push_back ("restoreClocks");
+  gClocksGated = false;
+  return true;
+}
+bool hostPowerClocksUp () { return !gClocksGated; }
+void simSpuriousSpi265 ()
+{
+  if (!gSpiEnabled || gIrqMasked || !hostPowerClocksUp ()) return;
+  ++gSpuriousIsrMmioReads;
+  (void) gEngine.handleInterrupt ();
+}
 
 uint32_t hostFatalStatusMask ()
 {
@@ -195,6 +248,13 @@ void resetFixture ()
   gHoldWaits = 0;
   gPower = {};
   gPowerVeto = nullptr;
+  gClocksGated = false;
+  gIrqMasked = false;
+  gFailMaskIrq = false;
+  gFailGateClocks = false;
+  gSpiEnabled = true;
+  gPowerEvents.clear ();
+  gSpuriousIsrMmioReads = 0;
   gTxLaneState = 0;
   gFailTxRead = false;
   gManualCmdSawAh8Disabled = false;
@@ -358,17 +418,54 @@ void testSuspendResumeAndAbortTransitions ()
     assert (hostSuspend ());
     assert (gPower.state == UfsPower::Suspended && gHc.ahit == 0 && !gEngine.isAutoHibern8 ());
     assert (gManualCmdSawAh8Disabled && gManualCmdSawIeUnmonitored);
-    assert (gHc.ie == kUfsIrqEnableMask);
+    assert (gIrqMasked && !gSpiEnabled && gHc.ie == 0);
+    assert (gPowerEvents.size () == 2 && gPowerEvents[0] == "maskIrq" && gPowerEvents[1] == "gateClocks");
+    simSpuriousSpi265 ();
+    assert (gSpuriousIsrMmioReads == 0);
 
+    gPowerEvents.clear ();
     gManualCmdSawAh8Disabled = false;
     gManualCmdSawIeUnmonitored = false;
     gHc.is = 0x60U;  // stale UHES/UHXS must be cleared before restoring AHIT
     assert (hostResume ());
     assert (gPower.state == UfsPower::On && gHc.ahit == 0xc96U && gEngine.isAutoHibern8 ());
+    assert (gPowerEvents.size () == 2 && gPowerEvents[0] == "restoreClocks" && gPowerEvents[1] == "unmaskIrq");
+    assert (!gIrqMasked && gSpiEnabled);
     assert (gManualCmdSawAh8Disabled && gManualCmdSawIeUnmonitored);
     assert ((gHc.is & kUfsHibern8Status) == 0);
     assert (gHc.ie == (kUfsIrqEnableMask | kUfsIrqHibern8));
     assert (gPowerPanics == 0);
+  }
+
+  // Failed IRQ mask/drain refuses to gate clocks and restores IRQ state for relink.
+  {
+    resetFixture ();
+    hostAutoHibernateStart ();
+    gFailMaskIrq = true;
+    assert (!hostSuspend ());
+    assert (gPower.state == UfsPower::On && !gClocksGated && !gIrqMasked && gSpiEnabled);
+    assert (gPowerEvents.size () == 2 && gPowerEvents[0] == "maskIrq" && gPowerEvents[1] == "unmaskIrq");
+  }
+
+  // Failed clock gate with clocks still up unmasks IRQ again before relink.
+  {
+    resetFixture ();
+    hostAutoHibernateStart ();
+    gFailGateClocks = true;
+    assert (!hostSuspend ());
+    assert (gPower.state == UfsPower::On && !gClocksGated && !gIrqMasked && gSpiEnabled);
+    assert (gPowerEvents.size () == 3 && gPowerEvents[0] == "maskIrq" && gPowerEvents[1] == "gateClocks" &&
+            gPowerEvents[2] == "unmaskIrq");
+  }
+
+  // Active fault test prevents suspend from proceeding.
+  {
+    resetFixture ();
+    hostAutoHibernateStart ();
+    gPower.faultTestActive = true;
+    assert (!hostSuspend ());
+    assert (gPower.state == UfsPower::On && gPower.abortKind == UfsAbort::InFlight && !gClocksGated);
+    assert (!gIrqMasked && gSpiEnabled);
   }
 
   // Aborted suspend after AHIT=0 restores AHIT and re-enables UHES/UHXS monitoring.

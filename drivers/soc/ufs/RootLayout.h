@@ -26,15 +26,20 @@ static uint64_t le64 (const uint8_t *at)
 
 // GPT uses the reflected IEEE CRC32 polynomial. The header CRC field is zero
 // during its own checksum; array CRC covers exactly count * entrySize bytes.
-static uint32_t rootCrc32 (const uint8_t *data, size_t bytes, bool header = false)
+static inline uint32_t rootCrc32Step (uint32_t crc, const uint8_t *data, size_t bytes, size_t baseOffset = 0, bool header = false)
 {
-  uint32_t crc = 0xffffffffU;
   for (size_t i = 0; i < bytes; ++i) {
-    crc ^= header && i >= 16 && i < 20 ? 0 : data[i];
+    const size_t off = baseOffset + i;
+    crc ^= header && off >= 16 && off < 20 ? 0 : data[i];
     for (unsigned bit = 0; bit < 8; ++bit)
       crc = (crc >> 1) ^ (0xedb88320U & (0U - (crc & 1)));
   }
-  return ~crc;
+  return crc;
+}
+
+static uint32_t rootCrc32 (const uint8_t *data, size_t bytes, bool header = false)
+{
+  return ~rootCrc32Step (0xffffffffU, data, bytes, 0, header);
 }
 
 // Validate GPT partition entry geometry for a 4096-byte sector buffer: entries must be a
@@ -42,6 +47,30 @@ static uint32_t rootCrc32 (const uint8_t *data, size_t bytes, bool header = fals
 static inline bool ufsGptEntryGeometryValid (uint32_t size, uint32_t count)
 {
   return size >= 128 && size <= 4096 && (size & (size - 1)) == 0 && (4096 % size) == 0 && count <= 512;
+}
+
+// Validate a primary GPT header before scanning partition entries (header CRC, revision,
+// currentLba == 1, entriesLba >= 2, entry geometry, and READ(10) LBA bounds).
+static inline bool ufsGptPartHeaderValid (const uint8_t *buffer, uint64_t *entriesLba, uint32_t *count,
+                                          uint32_t *size, uint32_t *entriesCrc)
+{
+  if (memcmp (buffer, "EFI PART", 8)) return false;
+  const uint32_t headerBytes = le32 (buffer + 12);
+  if (le32 (buffer + 8) != 0x00010000U || headerBytes < 92 || headerBytes > 4096 ||
+      le32 (buffer + 20) != 0 || le64 (buffer + 24) != 1 ||
+      rootCrc32 (buffer, headerBytes, true) != le32 (buffer + 16))
+    return false;
+  const uint64_t lba = le64 (buffer + 72);
+  const uint32_t n = le32 (buffer + 80);
+  const uint32_t sz = le32 (buffer + 84);
+  if (lba < 2 || !n || !ufsGptEntryGeometryValid (sz, n)) return false;
+  const uint64_t blocks = (static_cast<uint64_t> (n) * sz + 4095) / 4096;
+  if (lba > UINT32_MAX || blocks > UINT32_MAX - lba) return false;
+  *entriesLba = lba;
+  *count = n;
+  *size = sz;
+  *entriesCrc = le32 (buffer + 88);
+  return true;
 }
 
 static bool rootEntryUsed (const uint8_t *entry)

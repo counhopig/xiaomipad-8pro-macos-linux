@@ -320,6 +320,34 @@ void testGptEntryGeometry ()
   assert (!ufsGptEntryGeometryValid (4095, 2));
   assert (!ufsGptEntryGeometryValid (8192, 1));
   assert (!ufsGptEntryGeometryValid (128, 513));
+
+  auto buildHeader = [] (uint64_t entriesLba, uint32_t count, uint32_t size, bool corruptCrc) {
+    std::vector<uint8_t> h (4096, 0);
+    memcpy (h.data (), "EFI PART", 8);
+    put32 (h.data () + 8, 0x00010000U);
+    put32 (h.data () + 12, 92);
+    put64 (h.data () + 24, 1);
+    put64 (h.data () + 72, entriesLba);
+    put32 (h.data () + 80, count);
+    put32 (h.data () + 84, size);
+    put32 (h.data () + 88, 0x12345678U);
+    uint32_t hdrCrc = rootCrc32 (h.data (), 92, true);
+    if (corruptCrc) hdrCrc ^= 1U;
+    put32 (h.data () + 16, hdrCrc);
+    return h;
+  };
+  uint64_t lba = 0;
+  uint32_t count = 0, size = 0, entriesCrc = 0;
+  auto ok = buildHeader (2, 128, 128, false);
+  assert (ufsGptPartHeaderValid (ok.data (), &lba, &count, &size, &entriesCrc));
+  assert (lba == 2 && count == 128 && size == 128 && entriesCrc == 0x12345678U);
+  assert (!ufsGptPartHeaderValid (buildHeader (0, 128, 128, false).data (), &lba, &count, &size, &entriesCrc));
+  assert (!ufsGptPartHeaderValid (buildHeader (1, 128, 128, false).data (), &lba, &count, &size, &entriesCrc));
+  assert (!ufsGptPartHeaderValid (buildHeader (2, 128, 128, true).data (), &lba, &count, &size, &entriesCrc));
+  assert (!ufsGptPartHeaderValid (buildHeader (2, 0, 128, false).data (), &lba, &count, &size, &entriesCrc));
+  assert (!ufsGptPartHeaderValid (buildHeader (UINT32_MAX, 128, 128, false).data (), &lba, &count, &size, &entriesCrc));
+  assert (rootCrc32Step (rootCrc32Step (0xffffffffU, reinterpret_cast<const uint8_t *> ("1234"), 4),
+                         reinterpret_cast<const uint8_t *> ("56789"), 5) == ~0xcbf43926U);
 }
 }
 
