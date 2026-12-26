@@ -1513,6 +1513,53 @@ class Acceptance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'system disk store needs'):
             plan(table, 'linux-macos', 400 * GIB)
 
+    def test_protected_ab_swapped_type_guids(self):
+        base = stock_table()
+        self.assertEqual(validate(base), 'stock')
+        pairs = [('countrycode_a', 'countrycode_b'),
+                 ('vm-bootsys_a', 'vm-bootsys_b'),
+                 ('vbmeta_system_a', 'vbmeta_system_b')]
+        by_name = {p.name: p for p in base.parts}
+
+        def with_kinds(overrides):
+            return replace(base, parts=[replace(p, kind=overrides[p.name]) if p.name in overrides else p
+                                        for p in base.parts])
+
+        # Swapping any individual pair or all three pairs passes validate() and stays untouched.
+        all_swapped = {}
+        for name_a, name_b in pairs:
+            swap = {name_a: by_name[name_b].kind, name_b: by_name[name_a].kind}
+            all_swapped.update(swap)
+            self.assertEqual(validate(with_kinds(swap)), 'stock')
+        swapped = with_kinds(all_swapped)
+        self.assertEqual(validate(swapped), 'stock')
+
+        planned = plan(swapped, 'macos', 50 * GIB)
+        self.assertEqual(validate(planned), 'macos')
+        self.assertEqual(planned.parts[:len(CFG['protected'])], swapped.parts[:len(CFG['protected'])])
+        restored = main.stock(planned)
+        self.assertEqual(validate(restored), 'stock')
+        self.assertEqual(restored.parts[:len(CFG['protected'])], swapped.parts[:len(CFG['protected'])])
+        cmd = commands(swapped, planned)
+        self.assertIsNotNone(cmd)
+        self.assertFalse(any(arg == f'--delete={by_name[n].number}'
+                             or arg.startswith(f'--new={by_name[n].number}:')
+                             or arg.startswith(f'--typecode={by_name[n].number}:')
+                             for arg in cmd for pair in pairs for n in pair))
+        self.assertIsNone(commands(swapped, restored))
+
+        # Duplicate Type GUIDs on both slots, foreign GUIDs on either slot, and non-paired mismatches fail.
+        for name_a, name_b in pairs:
+            for bad in ({name_b: by_name[name_a].kind},
+                        {name_a: by_name[name_b].kind},
+                        {name_a: GUID},
+                        {name_b: GUID}):
+                with self.subTest(pair=(name_a, name_b), bad=bad):
+                    with self.assertRaisesRegex(ValueError, f'{name_a}/{name_b}'):
+                        validate(with_kinds(bad))
+        with self.assertRaisesRegex(ValueError, 'Protected partition'):
+            validate(with_kinds({'misc': GUID}))
+
     def test_interruption_preserves_stock_boot_and_rejects_stage0_as_android(self):
         first = self.app(apply=True, table=stock_table())
         run = first.channel.run

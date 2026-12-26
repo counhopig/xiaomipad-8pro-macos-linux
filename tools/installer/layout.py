@@ -119,15 +119,44 @@ def parse(text):
     return Table(sectors, last, guid, parts)
 
 
+def _protected_ab_pairs():
+    """Return {base: (fixed_a, fixed_b)} for protected _a/_b pairs whose GPT type GUIDs differ."""
+    by_name = {fixed['name']: fixed for fixed in CFG['protected']}
+    pairs = {}
+    for name, fixed_a in by_name.items():
+        if name.endswith('_a'):
+            fixed_b = by_name.get(name[:-2] + '_b')
+            if fixed_b is not None and fixed_a['type'] != fixed_b['type']:
+                pairs[name[:-2]] = (fixed_a, fixed_b)
+    return pairs
+
+
 def validate(table):
     need(table.sectors >= MIN_DISK_SECTORS and table.last == table.sectors - 6,
          'Only supported UFS disk geometries (>= 256 GB) are accepted')
     need([p.number for p in table.parts] == list(range(1, len(table.parts) + 1)), 'Unexpected partition numbering')
     need(len({p.name for p in table.parts}) == len(table.parts), 'Duplicate partition names')
+    protected_by_name = {}
     for part, fixed in zip(table.parts, CFG['protected']):
-        need((part.number, part.first, part.last, part.name, part.kind) ==
-             (fixed['number'], fixed['first'], fixed['last'], fixed['name'], fixed['type']),
+        need((part.number, part.first, part.last, part.name) ==
+             (fixed['number'], fixed['first'], fixed['last'], fixed['name']),
              f'Protected partition {part.number} differs from the supported layout')
+        protected_by_name[part.name] = part
+    # Qualcomm bootctrl swaps active/inactive Type GUIDs across protected _a/_b pairs on OTA slot switches.
+    paired = set()
+    for _, (fixed_a, fixed_b) in _protected_ab_pairs().items():
+        name_a, name_b = fixed_a['name'], fixed_b['name']
+        if name_a in protected_by_name and name_b in protected_by_name:
+            pair = (protected_by_name[name_a].kind, protected_by_name[name_b].kind)
+            expected = (fixed_a['type'], fixed_b['type'])
+            swapped = (fixed_b['type'], fixed_a['type'])
+            need(pair in (expected, swapped),
+                 f'Protected partition pair {name_a}/{name_b} differs from the supported layout')
+            paired.update((name_a, name_b))
+    for part, fixed in zip(table.parts, CFG['protected']):
+        if part.name not in paired:
+            need(part.kind == fixed['type'],
+                 f'Protected partition {part.number} differs from the supported layout')
     need(len(table.parts) >= USERDATA_NUMBER, 'Missing userdata')
     data = table.part('userdata')
     need(data.number == USERDATA_NUMBER and data.first == CFG['userdata_first_lba'] and data.kind == ANDROID,
