@@ -3300,6 +3300,11 @@ paths = ["tools/check-docs.py", "tests/tools/test_check_docs.py"]
 run = "python3 -m unittest tests/tools/test_check_docs.py"
 
 [[test]]
+name = "tools-piano-doctor"
+paths = ["tools/piano-doctor.py", "tests/tools/test_piano_doctor.py", "tools/build-support/preflight.py"]
+run = "python3 -m unittest tests/tools/test_piano_doctor.py"
+
+[[test]]
 name = "boot-installer-sdam"
 paths = ["boot/installer/device", "boot/stage0/handoff.h", "tests/boot/test_installer_sdam.py"]
 run = "python3 -m unittest tests/boot/test_installer_sdam.py"
