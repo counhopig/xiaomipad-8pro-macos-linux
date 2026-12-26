@@ -68,8 +68,10 @@ index f87eb1e..3cd6fca 100644
 +	simple_unlock(&sm8750_spmi_lock);
 +	ml_set_interrupts_enabled(istate);
 +
- 	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
- 	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
+-	volatile uint32_t *core = (volatile uint32_t *)ml_io_map(SPMI_CORE, 0x3000);
+-	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map(SPMI_CNFG, 0x1000);
++	volatile uint32_t *core = (volatile uint32_t *)ml_io_map_unmappable(SPMI_CORE, 0x3000, VM_WIMG_IO);
++	volatile uint32_t *cnfg = (volatile uint32_t *)ml_io_map_unmappable(SPMI_CNFG, 0x1000, VM_WIMG_IO);
  	if (core == NULL || cnfg == NULL) {
 +		if (core != NULL) {
 +			ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
@@ -99,9 +101,11 @@ index f87eb1e..3cd6fca 100644
 +		ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
  		return -3;
  	}
- 	vm_offset_t obsv_page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
+-	vm_offset_t obsv_page = ml_io_map((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000);
++	vm_offset_t obsv_page = ml_io_map_unmappable((SPMI_OBSV + 0x20ULL * apid) & ~0xfffULL, 0x1000, VM_WIMG_IO);
  	volatile uint32_t *obsv = (volatile uint32_t *)(obsv_page + ((0x20ULL * apid) & 0xfff));
- 	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * apid, 0x1000);
+-	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map(SPMI_CHNL + 0x1000ULL * apid, 0x1000);
++	volatile uint32_t *chnl = (volatile uint32_t *)ml_io_map_unmappable(SPMI_CHNL + 0x1000ULL * apid, 0x1000, VM_WIMG_IO);
 +	ml_io_unmap((vm_offset_t)(uintptr_t)core, 0x3000);
 +	ml_io_unmap((vm_offset_t)(uintptr_t)cnfg, 0x1000);
  	if (obsv_page == 0 || chnl == NULL) {
