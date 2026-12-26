@@ -605,7 +605,7 @@ class MailboxReport(unittest.TestCase):
             blob = bytearray(128)
             blob[0x44] = 0x04
             blob[0x50:0x58] = b'\x00\x00\x01\xfe\x00\x00\x01\xfe'
-            blob[0x7d:0x7f] = b'\x2a\xd5'
+            blob[0x45:0x47] = b'\x2a\xd5'
             nvmem_file.write_bytes(blob)
 
             (root / 'board').write_text(
@@ -613,7 +613,7 @@ class MailboxReport(unittest.TestCase):
                 'SDAM_HEADER_OFFSET=68\n'
                 'SDAM_HEADER_B64=BA==\n'
                 'SDAM_OFFSET=80\n'
-                'SDAM_TRIAL_OFFSET=125\n'
+                'SDAM_TRIAL_OFFSET=69\n'
             )
             (root / 'pstore').mkdir()
             console = root / 'pstore/console-ramoops-0'
@@ -633,7 +633,7 @@ class MailboxReport(unittest.TestCase):
             self.assertEqual(report.returncode, 0, report.stderr)
             text = report.stdout.decode()
             self.assertIn('SDAM_B64=' + base64.b64encode(bytes(blob[0x50:0x58])).decode('ascii') + '\n', text)
-            self.assertIn('TRIAL_B64=' + base64.b64encode(bytes(blob[0x7d:0x7f])).decode('ascii') + '\n', text)
+            self.assertIn('TRIAL_B64=' + base64.b64encode(bytes(blob[0x45:0x47])).decode('ascii') + '\n', text)
             self.assertEqual(text.partition('\nCONSOLE\n')[2], 'trial boot\n')
             self.assertEqual(bytes(wrong_blob), (wrong_hdr / 'nvmem').read_bytes())
 
@@ -647,13 +647,13 @@ class MailboxReport(unittest.TestCase):
             (root / 'spmi_sdam1.hidden').rename(good)
             self.assertEqual(run('clear-boot-state', '66').returncode, 0)
             self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x00\x00\x00\x00\x00\x00\x01\xfe')
-            self.assertEqual(nvmem_file.read_bytes()[0x7d:0x7f], bytes([66, (~66) & 0xFF]))
+            self.assertEqual(nvmem_file.read_bytes()[0x45:0x47], bytes([66, (~66) & 0xFF]))
             self.assertFalse(console.exists())
             self.assertNotEqual(run('clear-boot-state', '0').returncode, 0)
             self.assertNotEqual(run('clear-boot-state', '128').returncode, 0)
             self.assertEqual(run('clear-sdam-guard').returncode, 0)
             self.assertEqual(nvmem_file.read_bytes()[0x50:0x58], b'\x00' * 8)
-            self.assertEqual(nvmem_file.read_bytes()[0x7d:0x7f], b'\x00' * 2)
+            self.assertEqual(nvmem_file.read_bytes()[0x45:0x47], b'\x00' * 2)
 
             # Seed non-zero guard counters (0x52..0x57) and boot-stage bytes (0x70..0x71).
             seeded = bytearray(nvmem_file.read_bytes())

@@ -122,7 +122,7 @@ int main(void)
     assert(!stage0_sdam_ranges_overlap(0xf0u, 8u, 0xf8u, 8u));
 
     /* Trial offset validation rejects out-of-range, >0xFF, and mailbox overlaps. */
-    assert(piano_boot_sdam_trial_offset_valid(0x7du, 0x50u));
+    assert(piano_boot_sdam_trial_offset_valid(0x45u, 0x50u));
     assert(piano_boot_sdam_trial_offset_valid(0x4eu, 0x50u));
     assert(piano_boot_sdam_trial_offset_valid(0x58u, 0x50u));
     assert(!piano_boot_sdam_trial_offset_valid(0x4fu, 0x50u));
@@ -133,20 +133,20 @@ int main(void)
     assert(!piano_boot_sdam_trial_offset_valid(0x100ULL, 0x50u));
 
     /* Stage offset validation rejects mailbox and trial collisions and accepts non-overlapping pairs. */
-    assert(piano_boot_sdam_stage_offset_valid(0x4bu, 0x50u, 0x7du));   /* piano layout */
+    assert(piano_boot_sdam_stage_offset_valid(0x4bu, 0x50u, 0x45u));   /* piano layout */
     assert(piano_boot_sdam_stage_offset_valid(0x4eu, 0x50u, 0x58u));   /* adjacent below mailbox, trial adjacent above */
     assert(piano_boot_sdam_stage_offset_valid(0x58u, 0x50u, 0x5au));   /* adjacent above mailbox and below trial */
     assert(piano_boot_sdam_stage_offset_valid(0x5cu, 0x50u, 0x5au));   /* adjacent above trial */
-    assert(!piano_boot_sdam_stage_offset_valid(0x4fu, 0x50u, 0x7du));  /* overlaps mailbox start */
-    assert(!piano_boot_sdam_stage_offset_valid(0x50u, 0x50u, 0x7du));  /* inside mailbox */
-    assert(!piano_boot_sdam_stage_offset_valid(0x57u, 0x50u, 0x7du));  /* overlaps mailbox end */
-    assert(!piano_boot_sdam_stage_offset_valid(0x7cu, 0x50u, 0x7du));  /* overlaps trial start */
-    assert(!piano_boot_sdam_stage_offset_valid(0x7du, 0x50u, 0x7du));  /* identical to trial */
-    assert(!piano_boot_sdam_stage_offset_valid(0x7eu, 0x50u, 0x7du));  /* overlaps trial end */
-    assert(!piano_boot_sdam_stage_offset_valid(0x44u, 0x50u, 0x7du));  /* below valid SDAM stage range */
-    assert(!piano_boot_sdam_stage_offset_valid(0x7fu, 0x50u, 0x7du));  /* past SDAM end */
-    assert(!piano_boot_sdam_stage_offset_valid(0x14bULL, 0x50u, 0x7du));
-    assert(piano_boot_sdam_stage_offset_valid(0x7du, 0x50u, 0x00u));   /* trial disabled (0) */
+    assert(!piano_boot_sdam_stage_offset_valid(0x4fu, 0x50u, 0x45u));  /* overlaps mailbox start */
+    assert(!piano_boot_sdam_stage_offset_valid(0x50u, 0x50u, 0x45u));  /* inside mailbox */
+    assert(!piano_boot_sdam_stage_offset_valid(0x57u, 0x50u, 0x45u));  /* overlaps mailbox end */
+    assert(!piano_boot_sdam_stage_offset_valid(0x46u, 0x50u, 0x47u));  /* overlaps trial start */
+    assert(!piano_boot_sdam_stage_offset_valid(0x45u, 0x50u, 0x45u));  /* identical to trial */
+    assert(!piano_boot_sdam_stage_offset_valid(0x46u, 0x50u, 0x45u));  /* overlaps trial end */
+    assert(!piano_boot_sdam_stage_offset_valid(0x44u, 0x50u, 0x45u));  /* below valid SDAM stage range */
+    assert(!piano_boot_sdam_stage_offset_valid(0x7fu, 0x50u, 0x45u));  /* past SDAM end */
+    assert(!piano_boot_sdam_stage_offset_valid(0x14bULL, 0x50u, 0x45u));
+    assert(piano_boot_sdam_stage_offset_valid(0x45u, 0x50u, 0x00u));   /* trial disabled (0) */
 
     return 0;
 }

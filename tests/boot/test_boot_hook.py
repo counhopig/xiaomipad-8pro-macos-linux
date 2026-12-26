@@ -468,7 +468,7 @@ class Stage0AndBootHookTests(unittest.TestCase):
         # Stock DT cells on sdam@7100: restart@48, wr_thermal-flag@58, alarm-log@76 (6B),
         # fmd-set@9a, fmd-cont-after-pon@9c, fmd-chg-pon@9f, fmd-cnt2-stop@a2; plus Linux rtc-offset@bc (4B).
         stock_dt_cells = {0x48, 0x58, *range(0x76, 0x7C), 0x9A, 0x9C, 0x9F, 0xA2, *range(0xBC, 0xC0)}
-        observed_firmware_bytes = {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C}
+        observed_firmware_bytes = {0x49, 0x4E, *range(0x5A, 0x62), 0x67, 0x7C, 0x7D, 0x7E, 0x7F}
         self.assertTrue(mailbox_range.issubset(set(range(0x45, 0x80))))
         self.assertEqual(mailbox_range & stock_dt_cells, set())
         self.assertEqual(mailbox_range & observed_firmware_bytes, set())

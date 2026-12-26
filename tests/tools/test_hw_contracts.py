@@ -25,6 +25,8 @@ class HardwareContractsTest(unittest.TestCase):
     def test_sdam_rejects_reserved_firmware_bytes(self):
         self.assertIn(0x4A, SDAM['SDAM_RESERVED'])
         self.assertIn(0x70, SDAM['SDAM_RESERVED'])
+        for byte in (0x7D, 0x7E, 0x7F):
+            self.assertIn(byte, SDAM['SDAM_RESERVED'])
         bad_guard = copy.deepcopy(self.board)
         bad_guard['boot']['stage0']['sdam_stage_offset'] = 0x49  # covers 0x49, 0x4a
         with self.assertRaisesRegex(ValueError, 'reserved SDAM'):
@@ -33,6 +35,20 @@ class HardwareContractsTest(unittest.TestCase):
         bad_site['sleep']['sdam_poll_offset'] = 0x69  # covers 0x69..0x70
         with self.assertRaisesRegex(ValueError, '0x70'):
             SDAM['validate_sdam_allocations'](bad_site)
+        # Stock piano firmware wipes 0x7d..0x7f across Fastboot; 0x45..0x46 persists cleanly.
+        self.assertEqual(self.board['boot']['stage0']['sdam_trial_offset'], 0x45)
+        for bad_off, hit in ((0x7C, '0x7d'), (0x7D, '0x7d'), (0x7E, '0x7e')):
+            bad_trial = copy.deepcopy(self.board)
+            bad_trial['boot']['stage0']['sdam_trial_offset'] = bad_off
+            with self.assertRaisesRegex(ValueError, hit):
+                SDAM['validate_sdam_allocations'](bad_trial)
+        bad_trial_end = copy.deepcopy(self.board)
+        bad_trial_end['boot']['stage0']['sdam_trial_offset'] = 0x7F
+        with self.assertRaisesRegex(ValueError, '0x7f'):
+            SDAM['validate_sdam_allocations'](bad_trial_end)
+        ok_trial = copy.deepcopy(self.board)
+        ok_trial['boot']['stage0']['sdam_trial_offset'] = 0x45
+        SDAM['validate_sdam_allocations'](ok_trial)
 
     def test_sdam_rejects_pairwise_overlap_and_header_bytes(self):
         bad_overlap = copy.deepcopy(self.board)
