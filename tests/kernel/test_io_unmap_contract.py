@@ -117,7 +117,7 @@ class IoUnmapContractTests(unittest.TestCase):
                             )
                         if UNMAPPABLE_MAP_RE.search(expr):
                             checked += 1
-                            if expr.startswith('io_map(') or ' io_map(' in expr:
+                            if re.search(r'\bio_map\s*\(', expr):
                                 self.assertRegex(
                                     expr,
                                     r'\btrue\s*\)',
