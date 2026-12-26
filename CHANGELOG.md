@@ -5,6 +5,24 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 1.3.3
+
+2026-12-26
+
+本版为实机启动与安装修复补丁版，汇总 `v1.3.2` 之后的 6 个提交（`v1.3.2..d89758e0`），修复实机内核 panic、启动菜单参数被覆盖、Fastboot 重启清除试启动确认字节与高通 A/B 槽位 Type GUID 互换校验失败问题。感谢社区在 **12GB/512GB CSOT** 与 **12GB/256GB BOE** `piano` 实机平板上的测试反馈！
+
+- **XNU SDAM SPMI 映射 panic（P0）修复与 unmap 契约测试**（`9b696129`、`0683b105`）：
+  - **全部 4 个 SPMI 窗口改用可解除映射接口**（`9b696129`）：`sm8750_sdam_map()` 原先通过 `ml_io_map()` 映射 `core`、`cnfg`、`obsv_page` 与 `chnl`，在 `startup_phase >= STARTUP_SUB_KMEM` 后会创建 `KMA_PERMANENT` VM 条目，导致 `piano_reset_init()` 调用 `ml_io_unmap()` 时触发 XNU 内核 panic；在 `kernel/patches/xnu-12377.121.6/local/arm64-export-serialized-PMIC-SDAM-read-write-helpers.patch` 中将全部 4 个窗口切换为 `ml_io_map_unmappable(..., VM_WIMG_IO)`。
+  - **unmap 契约回归测试**（`9b696129`、`0683b105`）：新增 `tests/kernel/test_io_unmap_contract.py` 扫描补丁系列，禁止将永久 `ml_io_map*()` 分配的映射传入 `ml_io_unmap()`，并将 `io_map(` 检测改为词边界正则 `\bio_map\s*\(`，确保 `(const void *)io_map(...)` 等强转紧邻调用形式同样校验 `unmappable=true`。
+
+- **DarwinLoader 菜单 `boot-args` 尾部合并与选择器回退**（`be1f28cd`、`d09ddff1`）：
+  - **追加至 ADT `/chosen/piano-boot-args` 尾部**（`be1f28cd`）：当 `BOOT.BIN` 的 `boot-args` 超过 1023 字节时，原先将 `Request->BootArgs` 追加至 `args->CommandLine` 会早于 XNU 补丁 0066 追加的 `/chosen/piano-boot-args`；由于 `PE_parse_boot_argn_internal()` 后写生效，ADT 尾部默认值（如 `piano-reset-to=normal`）会静默覆盖试启动 `piano-reset-to=bootloader` 等菜单参数。现于 `boot/darwin/DarwinBundle.{h,c}` 新增 `darwin_adt_append_chosen_boot_args()`（同时校验 `cap` 与 XNU 0066 的 `DARWIN_PIANO_BOOT_ARGS_SIZE = 4096` 字节合并预算），将 `DARWIN_ADT_EXTRA_BYTES` 增至 `12288`，并在 `AdtNode()` 重新解析偏移前将菜单参数追加至 `/chosen/piano-boot-args` 尾部；补充 `boot/darwin/tests/identity.c` 的 ASan+UBSan 宿主测试。
+  - **任意 `piano-boot-args=` 选择器回退至 `CommandLine`**（`d09ddff1`）：新增 `darwin_boot_args_has_selector()`，同时检查 `input->command_line` 与 `Request->BootArgs` 是否携带任意独立 `piano-boot-args=` 令牌（`=0`、`=NAME` 或空值）；一旦检测到选择器，或 `/chosen/piano-boot-args` 缺失、无法容纳时，跳过 ADT 追加并回退至 `args->CommandLine`，确保 XNU 0066 能看到选择器且不丢失菜单覆盖参数，并补充对应 ASan+UBSan 宿主测试。
+
+- **PMIC SDAM2 试启动确认字节迁移至 `0x45` 并保留 `0x7d..0x7f`**（`dd3f938b`）：HyperOS `4.0.6.0.XPYCNXM` 原厂小米/高通 `piano` 固件会在 Fastboot 重启期间将 PMIC SDAM2 `0x7d..0x7f` 清零为 `0x00`，清除待确认的试启动 ack 令牌并导致官方 UEFI 试启动校验失败；经两台 `piano` 实机重启验证 `0x45..0x46` 可在 Fastboot 重启后稳定保留。将 `boards/piano/board.toml` 中的 `sdam_trial_offset` 从 `0x7d` 迁至 `0x45`，在 `tools/build-support/sdam.py` 的 `SDAM_RESERVED` 中保留 `0x7d..0x7f`，并同步更新相关测试与夹具（`drivers/common/boot-mailbox/tests/inventory.cpp`、`tests/boot/test_boot_hook.py`、`tests/build/test_build_cache.py`、`tests/installer/test_install.py`、`tests/tools/test_hw_contracts.py`）。
+
+- **安装器兼容高通 A/B 互换的受保护分区 Type GUID 对**（`d89758e0`）：高通 `bootctrl` 会在 OTA 槽位切换时互换 `countrycode_{a,b}`、`vm-bootsys_{a,b}` 与 `vbmeta_system_{a,b}` 的 active/inactive GPT Type GUID，导致 `tools/installer/layout.py` 的 `validate()` 拒绝槽位奇偶性相反的实机平板。新增 `_protected_ab_pairs()`，对配置中 Type GUID 不同的受保护 `_a`/`_b` 分区对同时接受原始与互换组合，继续拒绝重复、外来 GUID 及非成对不匹配；在 `plan()`、`stock()` 与 `commands()` 中保持受保护分区的实际 GUID 不变，并在 `tests/installer/test_install.py` 补充单元测试。
+
 ## 1.3.2
 
 2026-12-25

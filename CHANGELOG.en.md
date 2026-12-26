@@ -5,6 +5,24 @@
 
 > This repository uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 1.3.3
+
+2026-12-26
+
+This patch release consolidates 6 commits since `v1.3.2` (`v1.3.2..d89758e0`), fixing a P0 kernel panic, menu boot-arg override ordering, Fastboot clearing of the trial ack byte, and Qualcomm A/B-swapped protected partition Type GUID rejection on real tablets. Thanks to the community for real-hardware testing on **12GB/512GB CSOT** and **12GB/256GB BOE** `piano` tablets!
+
+- **XNU SDAM SPMI P0 kernel panic fix and unmap contract test** (`9b696129`, `0683b105`):
+  - **Switch all 4 SPMI windows to unmappable mappings** (`9b696129`): `sm8750_sdam_map()` previously mapped `core`, `cnfg`, `obsv_page`, and `chnl` via `ml_io_map()`, which creates `KMA_PERMANENT` VM entries once `startup_phase >= STARTUP_SUB_KMEM` and panicked XNU when `piano_reset_init()` called `ml_io_unmap()`. Switches all four windows in `kernel/patches/xnu-12377.121.6/local/arm64-export-serialized-PMIC-SDAM-read-write-helpers.patch` to `ml_io_map_unmappable(..., VM_WIMG_IO)`.
+  - **Unmap contract regression test** (`9b696129`, `0683b105`): adds `tests/kernel/test_io_unmap_contract.py` enforcing across the patch series that `ml_io_unmap()` targets are not allocated with permanent `ml_io_map*()` helpers, and switches the `io_map(` check to the word-boundary regex `\bio_map\s*\(` so cast-adjacent forms such as `(const void *)io_map(...)` are verified for `unmappable=true`.
+
+- **DarwinLoader menu `boot-args` tail append and selector fallback** (`be1f28cd`, `d09ddff1`):
+  - **Append to ADT `/chosen/piano-boot-args` tail** (`be1f28cd`): when `BOOT.BIN` boot-args exceed 1023 bytes, appending `Request->BootArgs` to `args->CommandLine` placed them before XNU patch 0066 appended `/chosen/piano-boot-args`; because the last occurrence wins in `PE_parse_boot_argn_internal()`, ADT tail defaults such as `piano-reset-to=normal` silently overrode trial `piano-reset-to=bootloader` and other menu overrides. Adds `darwin_adt_append_chosen_boot_args()` in `boot/darwin/DarwinBundle.{h,c}` enforcing both `cap` and XNU 0066's `DARWIN_PIANO_BOOT_ARGS_SIZE = 4096`-byte merged budget, bumps `DARWIN_ADT_EXTRA_BYTES` to `12288`, invokes it before `AdtNode()` re-parses offsets, and adds ASan+UBSan host tests in `boot/darwin/tests/identity.c`.
+  - **Fall back to `CommandLine` on any `piano-boot-args=` selector** (`d09ddff1`): adds `darwin_boot_args_has_selector()` checking both `input->command_line` and `Request->BootArgs` for any standalone `piano-boot-args=` token (`=0`, `=NAME`, or empty). When either carries a selector, or when `/chosen/piano-boot-args` is absent or cannot fit, `DarwinLoader` skips the ADT append and falls back to `args->CommandLine` so XNU 0066 sees the selector and never drops menu overrides, with ASan+UBSan host tests covering both sources.
+
+- **Move `sdam_trial_offset` from `0x7d` to `0x45` and reserve `0x7d..0x7f`** (`dd3f938b`): stock Xiaomi/Qualcomm `piano` firmware on HyperOS `4.0.6.0.XPYCNXM` clears PMIC SDAM2 `0x7d..0x7f` to `0x00` across a Fastboot reboot, wiping the pending trial ack token and failing official UEFI trial verification. Hardware reboot tests on two `piano` tablets confirmed `0x45..0x46` persists cleanly across Fastboot; moves `sdam_trial_offset` to `0x45` in `boards/piano/board.toml`, reserves `0x7d..0x7f` in `SDAM_RESERVED` in `tools/build-support/sdam.py`, and updates SDAM tests and fixtures (`drivers/common/boot-mailbox/tests/inventory.cpp`, `tests/boot/test_boot_hook.py`, `tests/build/test_build_cache.py`, `tests/installer/test_install.py`, `tests/tools/test_hw_contracts.py`).
+
+- **Accept Qualcomm A/B-swapped protected Type GUID pairs in installer** (`d89758e0`): Qualcomm `bootctrl` swaps active/inactive GPT Type GUIDs between the `_a` and `_b` slots of `countrycode_{a,b}`, `vm-bootsys_{a,b}`, and `vbmeta_system_{a,b}` on OTA slot switches, causing `tools/installer/layout.py`'s `validate()` to reject real tablets with opposite slot parity. Adds `_protected_ab_pairs()` to accept either original or swapped Type GUID pairs for protected `_a`/`_b` partitions with distinct configured GUIDs while still rejecting duplicates, foreign GUIDs, and non-paired mismatches; preserves actual protected partition GUIDs unchanged across `plan()`, `stock()`, and `commands()`, with regression tests in `tests/installer/test_install.py`.
+
 ## 1.3.2
 
 2026-12-25
