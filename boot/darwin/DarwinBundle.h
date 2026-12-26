@@ -47,6 +47,10 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *tree, UINTN *tlen, UINTN cap,
 BOOLEAN darwin_adt_set_chosen_property(UINT8 *tree, UINTN *tlen, UINTN cap,
                                        const CHAR8 *key, const UINT8 *val, UINTN vlen);
 
+// Returns TRUE if cmdline (ASCII, bounded by cmdline_size) or extra (UTF-16LE, NUL-terminated) contains any
+// standalone "piano-boot-args=" token (=0, =NAME, or empty).
+BOOLEAN darwin_boot_args_has_selector(const CHAR8 *cmdline, UINTN cmdline_size, const UINT16 *extra);
+
 // Appends printable-ASCII boot arguments (UTF-16LE code units) to ADT /chosen/piano-boot-args (space-separated,
 // NUL-terminated), enforcing both cap and XNU 0066's DARWIN_PIANO_BOOT_ARGS_SIZE merged budget with cmdline_len.
 // Empty/NULL/whitespace-only extra is a no-op returning TRUE. Returns FALSE without modifying tree when

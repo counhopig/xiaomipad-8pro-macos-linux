@@ -439,6 +439,49 @@ BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
     return darwin_adt_set_node_property(t, tlen, cap, chosen_off, key, val, vlen);
 }
 
+// Returns TRUE if cmdline (ASCII, bounded by cmdline_size) or extra (UTF-16LE, NUL-terminated) contains any
+// standalone "piano-boot-args=" token (=0, =NAME, or empty).
+BOOLEAN darwin_boot_args_has_selector(const CHAR8 *cmdline, UINTN cmdline_size, const UINT16 *extra)
+{
+    static const CHAR8 kKey[] = "piano-boot-args=";
+    const UINTN kKeyLen = sizeof(kKey) - 1U;
+
+    if (cmdline) {
+        UINTN i = 0;
+        while (i < cmdline_size && cmdline[i] != '\0') {
+            while (i < cmdline_size && (cmdline[i] == ' ' || cmdline[i] == '\t')) ++i;
+            if (i >= cmdline_size || cmdline[i] == '\0') break;
+            UINTN start = i;
+            while (i < cmdline_size && cmdline[i] != '\0' && cmdline[i] != ' ' && cmdline[i] != '\t') ++i;
+            if (i - start >= kKeyLen && !CompareMem(cmdline + start, kKey, kKeyLen)) {
+                return TRUE;
+            }
+        }
+    }
+
+    if (extra) {
+        UINTN i = 0;
+        while (extra[i] != 0U) {
+            while (extra[i] != 0U && !(extra[i] > 0x20U && extra[i] <= 0x7EU)) ++i;
+            if (extra[i] == 0U) break;
+            UINTN start = i;
+            while (extra[i] != 0U && extra[i] > 0x20U && extra[i] <= 0x7EU) ++i;
+            if (i - start >= kKeyLen) {
+                BOOLEAN match = TRUE;
+                for (UINTN j = 0; j < kKeyLen; ++j) {
+                    if (extra[start + j] != (UINT16)(UINT8)kKey[j]) {
+                        match = FALSE;
+                        break;
+                    }
+                }
+                if (match) return TRUE;
+            }
+        }
+    }
+
+    return FALSE;
+}
+
 // Appends printable-ASCII boot arguments (UTF-16LE code units) to ADT /chosen/piano-boot-args so menu overrides
 // sit after the ADT tail (last occurrence wins in XNU PE_parse_boot_argn_internal). Enforces both cap and XNU 0066's
 // 4096-byte merged boot-args budget against cmdline_len. Leaves the tree untouched on no-op or failure.

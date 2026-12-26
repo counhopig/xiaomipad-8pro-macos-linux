@@ -557,6 +557,36 @@ static const UINT8 *find_adt_chosen_prop(const UINT8 *t, UINTN n, const char *ke
     return NULL;
 }
 
+static void test_boot_args_selector(void)
+{
+    assert(!darwin_boot_args_has_selector(NULL, 0U, NULL));
+    assert(!darwin_boot_args_has_selector("", 1U, u""));
+    assert(!darwin_boot_args_has_selector("debug=0x144 piano-reset-to=bootloader", 36U,
+                                          u"piano-reset-after=180 piano-reset-to=bootloader"));
+
+    // Standalone piano-boot-args= in cmdline (=0, =NAME, or empty).
+    const char *s_alt = "debug=0x144 piano-boot-args=alt keepsyms=1";
+    assert(darwin_boot_args_has_selector(s_alt, strlen(s_alt), NULL));
+    const char *s_zero = "piano-boot-args=0";
+    assert(darwin_boot_args_has_selector(s_zero, strlen(s_zero), NULL));
+    const char *s_empty = "debug=0x144\tpiano-boot-args=";
+    assert(darwin_boot_args_has_selector(s_empty, strlen(s_empty), NULL));
+
+    // Unterminated buffer bounded by cmdline_size.
+    char s_unterm[16];
+    memcpy(s_unterm, "piano-boot-args=", sizeof(s_unterm));
+    assert(darwin_boot_args_has_selector(s_unterm, sizeof(s_unterm), NULL));
+
+    // Standalone piano-boot-args= in Request->BootArgs (=0, =NAME, or empty).
+    assert(darwin_boot_args_has_selector("debug=0x144", 12U, u"piano-boot-args=0 piano-reset-to=bootloader"));
+    assert(darwin_boot_args_has_selector("debug=0x144", 12U, u"piano-boot-args=alt"));
+    assert(darwin_boot_args_has_selector("debug=0x144", 12U, u"foo=1 piano-boot-args="));
+
+    // Non-matching prefixes and keys without '='.
+    assert(!darwin_boot_args_has_selector("x-piano-boot-args=0", 20U, u"my-piano-boot-args=alt"));
+    assert(!darwin_boot_args_has_selector("piano-boot-args", 16U, u"piano-boot-args"));
+}
+
 static void test_adt_append_chosen_boot_args(void)
 {
     const char *tail_base = "debug=0x144 piano-boot-guard=180 piano-boot-guard-exec=WindowServer "
@@ -1029,6 +1059,7 @@ int main(int argc, char **argv)
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();
+    test_boot_args_selector();
     test_adt_append_chosen_boot_args();
     test_prev_bundle_compatibility();
     test_prev_bundle_compatible_volume();
