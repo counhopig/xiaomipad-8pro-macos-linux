@@ -404,30 +404,122 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *t, UINTN *tlen, UINTN cap,
     return darwin_adt_set_node_property(t, tlen, cap, 0U, key, val, vlen);
 }
 
-// Inserts or replaces a property on ADT /chosen (direct child of root whose name is "chosen").
-BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
-                                       const CHAR8 *key, const UINT8 *val, UINTN vlen)
+static BOOLEAN darwin_adt_find_chosen(const UINT8 *t, UINTN n, UINTN *node_off)
 {
-    if (!t || !tlen || *tlen < 8U || *tlen > cap) return FALSE;
+    if (!t || !node_off || n < 8U) return FALSE;
     UINTN props = darwin_le32(t), children = darwin_le32(t + 4U), pos = 8U, pl, pad;
     for (UINTN i = 0; i < props; ++i) {
-        if (!darwin_adt_prop(t, *tlen, pos, &pl, &pad)) return FALSE;
+        if (!darwin_adt_prop(t, n, pos, &pl, &pad)) return FALSE;
         pos += 36U + pad;
     }
     for (UINTN c = 0; c < children; ++c) {
         UINTN child_off = pos;
-        if (*tlen - pos < 8U) return FALSE;
+        if (n - pos < 8U) return FALSE;
         UINTN cprops = darwin_le32(t + pos);
         UINTN scan = pos + 8U;
         for (UINTN i = 0; i < cprops; ++i) {
-            if (!darwin_adt_prop(t, *tlen, scan, &pl, &pad)) return FALSE;
-            if (!CompareMem(t + scan, "name", 5U) && pl == 7U && !CompareMem(t + scan + 36U, "chosen", 7U))
-                return darwin_adt_set_node_property(t, tlen, cap, child_off, key, val, vlen);
+            if (!darwin_adt_prop(t, n, scan, &pl, &pad)) return FALSE;
+            if (!CompareMem(t + scan, "name", 5U) && pl == 7U && !CompareMem(t + scan + 36U, "chosen", 7U)) {
+                *node_off = child_off;
+                return TRUE;
+            }
             scan += 36U + pad;
         }
-        if (!darwin_adt_skip_node(t, *tlen, &pos, 1U)) return FALSE;
+        if (!darwin_adt_skip_node(t, n, &pos, 1U)) return FALSE;
     }
     return FALSE;
+}
+
+// Inserts or replaces a property on ADT /chosen (direct child of root whose name is "chosen").
+BOOLEAN darwin_adt_set_chosen_property(UINT8 *t, UINTN *tlen, UINTN cap,
+                                       const CHAR8 *key, const UINT8 *val, UINTN vlen)
+{
+    UINTN chosen_off = 0;
+    if (!t || !tlen || *tlen > cap || !darwin_adt_find_chosen(t, *tlen, &chosen_off)) return FALSE;
+    return darwin_adt_set_node_property(t, tlen, cap, chosen_off, key, val, vlen);
+}
+
+// Appends printable-ASCII boot arguments (UTF-16LE code units) to ADT /chosen/piano-boot-args so menu overrides
+// sit after the ADT tail (last occurrence wins in XNU PE_parse_boot_argn_internal). Enforces both cap and XNU 0066's
+// 4096-byte merged boot-args budget against cmdline_len. Leaves the tree untouched on no-op or failure.
+BOOLEAN darwin_adt_append_chosen_boot_args(UINT8 *t, UINTN *tlen, UINTN cap,
+                                           UINTN cmdline_len, const UINT16 *extra)
+{
+    if (!t || !tlen || *tlen < 8U || *tlen > cap) return FALSE;
+    if (!extra || !extra[0]) return TRUE;
+
+    UINTN add_len = 0;
+    UINTN total_extra = 0;
+    while (extra[total_extra]) {
+        if (total_extra >= DARWIN_PIANO_BOOT_ARGS_SIZE) return FALSE;
+        ++total_extra;
+    }
+    UINTN add_start = 0, add_end = total_extra;
+    while (add_start < add_end) {
+        UINT16 c = extra[add_start];
+        CHAR8 a = (c >= 0x20U && c <= 0x7EU) ? (CHAR8)c : ' ';
+        if (a != ' ') break;
+        ++add_start;
+    }
+    while (add_end > add_start) {
+        UINT16 c = extra[add_end - 1U];
+        CHAR8 a = (c >= 0x20U && c <= 0x7EU) ? (CHAR8)c : ' ';
+        if (a != ' ') break;
+        --add_end;
+    }
+    add_len = add_end - add_start;
+    if (!add_len) return TRUE;
+
+    UINTN chosen_off = 0;
+    if (!darwin_adt_find_chosen(t, *tlen, &chosen_off)) return FALSE;
+    UINTN props = darwin_le32(t + chosen_off), pos = chosen_off + 8U, pl = 0, pad = 0;
+    BOOLEAN found = FALSE;
+    const UINT8 *existing = NULL;
+    for (UINTN i = 0; i < props; ++i) {
+        if (!darwin_adt_prop(t, *tlen, pos, &pl, &pad)) return FALSE;
+        if (!CompareMem(t + pos, "piano-boot-args", 16U)) {
+            existing = t + pos + 36U;
+            found = TRUE;
+            break;
+        }
+        pos += 36U + pad;
+    }
+    if (!found) return FALSE;
+
+    // Match XNU 0066 piano_bootargs_merge(): read up to first NUL and require printable ASCII (0x20..0x7E).
+    UINTN ex_len = 0;
+    while (ex_len < pl && existing[ex_len] != 0U) {
+        if (existing[ex_len] < 0x20U || existing[ex_len] > 0x7EU) return FALSE;
+        ++ex_len;
+    }
+    while (ex_len > 0U && existing[ex_len - 1U] == ' ') --ex_len;
+
+    UINTN sep = (ex_len > 0U) ? 1U : 0U;
+    if (ex_len > DARWIN_PIANO_BOOT_ARGS_SIZE - 1U ||
+        sep > DARWIN_PIANO_BOOT_ARGS_SIZE - 1U - ex_len ||
+        add_len > DARWIN_PIANO_BOOT_ARGS_SIZE - 1U - ex_len - sep)
+        return FALSE;
+    UINTN merged_len = ex_len + sep + add_len;
+    UINTN line_sep = (cmdline_len > 0U) ? 1U : 0U;
+    if (cmdline_len > DARWIN_PIANO_BOOT_ARGS_SIZE - 1U ||
+        line_sep > DARWIN_PIANO_BOOT_ARGS_SIZE - 1U - cmdline_len ||
+        merged_len > DARWIN_PIANO_BOOT_ARGS_SIZE - 1U - cmdline_len - line_sep)
+        return FALSE;
+
+    CHAR8 merged[DARWIN_PIANO_BOOT_ARGS_SIZE];
+    UINTN at = 0;
+    if (ex_len) {
+        CopyMem(merged, existing, ex_len);
+        at += ex_len;
+    }
+    if (sep) merged[at++] = ' ';
+    for (UINTN i = add_start; i < add_end; ++i) {
+        UINT16 c = extra[i];
+        merged[at++] = (c >= 0x20U && c <= 0x7EU) ? (CHAR8)c : ' ';
+    }
+    merged[at] = '\0';
+    return darwin_adt_set_node_property(t, tlen, cap, chosen_off, "piano-boot-args",
+                                        (const UINT8 *)merged, merged_len + 1U);
 }
 
 #ifndef DARWIN_IDENTITY_HOST_TEST

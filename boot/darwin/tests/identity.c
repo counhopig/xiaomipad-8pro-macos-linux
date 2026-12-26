@@ -535,6 +535,170 @@ static void test_adt_upsert(void)
     assert(!darwin_adt_set_root_property(tree, &trunc, cap, "k", (const UINT8 *)"v", 2U));
 }
 
+static const UINT8 *find_adt_chosen_prop(const UINT8 *t, UINTN n, const char *key, UINTN *vlen)
+{
+    UINTN rprops = get_le32(t), pos = 8U;
+    for (UINTN i = 0; i < rprops; ++i) {
+        UINTN l = get_le32(t + pos + 32U), pad = (l + 3U) & ~(UINTN)3U;
+        assert(pos + 36U + pad <= n);
+        pos += 36U + pad;
+    }
+    UINTN cprops = get_le32(t + pos);
+    pos += 8U;
+    for (UINTN i = 0; i < cprops; ++i) {
+        UINTN l = get_le32(t + pos + 32U), pad = (l + 3U) & ~(UINTN)3U;
+        assert(pos + 36U + pad <= n);
+        if (strcmp((const char *)(t + pos), key) == 0) {
+            *vlen = l;
+            return t + pos + 36U;
+        }
+        pos += 36U + pad;
+    }
+    return NULL;
+}
+
+static void test_adt_append_chosen_boot_args(void)
+{
+    const char *tail_base = "debug=0x144 piano-boot-guard=180 piano-boot-guard-exec=WindowServer "
+                            "piano-reset-to=normal project-image=1";
+    const UINT16 extra[] = u"piano-reset-after=180 piano-reset-to=bootloader";
+    const char *expected = "debug=0x144 piano-boot-guard=180 piano-boot-guard-exec=WindowServer "
+                           "piano-reset-to=normal project-image=1 "
+                           "piano-reset-after=180 piano-reset-to=bootloader";
+
+    UINT8 tree[1024 + DARWIN_ADT_EXTRA_BYTES];
+    UINT8 snap[1024 + DARWIN_ADT_EXTRA_BYTES];
+    memset(tree, 0, sizeof(tree));
+    UINTN off = 0;
+    put_le32(tree + off, 1); put_le32(tree + off + 4, 2); off += 8;
+    off = append_prop(tree, off, "name", "device-tree", 12);
+    // Child 0: chosen (3 props, 1 child)
+    put_le32(tree + off, 3); put_le32(tree + off + 4, 1); off += 8;
+    off = append_prop(tree, off, "name", "chosen", 7);
+    off = append_prop(tree, off, "piano-boot-args", tail_base, strlen(tail_base) + 1U);
+    const UINT8 ecid[8] = {1, 2, 3, 4, 5, 6, 7, 8};
+    off = append_prop(tree, off, "unique-chip-id", ecid, 8);
+    put_le32(tree + off, 1); put_le32(tree + off + 4, 0); off += 8;
+    off = append_prop(tree, off, "name", "memory-map", 11);
+    // Child 1: tail
+    put_le32(tree + off, 1); put_le32(tree + off + 4, 0); off += 8;
+    off = append_prop(tree, off, "name", "tail", 5);
+
+    UINTN tlen = off, cap = off + DARWIN_ADT_EXTRA_BYTES;
+    assert(cap <= sizeof(tree));
+
+    // Empty / NULL / whitespace-only extra is a no-op.
+    memcpy(snap, tree, sizeof(tree));
+    assert(darwin_adt_append_chosen_boot_args(tree, &tlen, cap, 872U, NULL));
+    assert(tlen == off && memcmp(snap, tree, sizeof(tree)) == 0);
+    assert(darwin_adt_append_chosen_boot_args(tree, &tlen, cap, 872U, u""));
+    assert(tlen == off && memcmp(snap, tree, sizeof(tree)) == 0);
+    assert(darwin_adt_append_chosen_boot_args(tree, &tlen, cap, 872U, u"   "));
+    assert(tlen == off && memcmp(snap, tree, sizeof(tree)) == 0);
+
+    // Append menu override after ADT tail and verify ADT alignment and sibling integrity.
+    assert(darwin_adt_append_chosen_boot_args(tree, &tlen, cap, 872U, extra));
+    UINTN len = 0, walk = 0;
+    const UINT8 *v = find_adt_chosen_prop(tree, tlen, "piano-boot-args", &len);
+    assert(v && len == strlen(expected) + 1U && v[len - 1U] == '\0');
+    assert(strcmp((const char *)v, expected) == 0);
+    v = find_adt_chosen_prop(tree, tlen, "unique-chip-id", &len);
+    assert(v && len == 8U && memcmp(v, ecid, 8U) == 0);
+    assert(walk_adt(tree, tlen, &walk, 0) && walk == tlen);
+
+    // Tight tree_cap overflow leaves ADT untouched.
+    memcpy(snap, tree, sizeof(tree));
+    UINTN saved_len = tlen;
+    assert(!darwin_adt_append_chosen_boot_args(tree, &tlen, tlen + 4U, 872U, u"extra-arg=1"));
+    assert(tlen == saved_len && memcmp(snap, tree, sizeof(tree)) == 0);
+
+    // Non-ASCII code unit becomes space; trailing NUL padding is trimmed before appending.
+    UINT8 padded[1024 + DARWIN_ADT_EXTRA_BYTES];
+    memset(padded, 0, sizeof(padded));
+    off = 0;
+    put_le32(padded + off, 1); put_le32(padded + off + 4, 1); off += 8;
+    off = append_prop(padded, off, "name", "device-tree", 12);
+    put_le32(padded + off, 2); put_le32(padded + off + 4, 0); off += 8;
+    off = append_prop(padded, off, "name", "chosen", 7);
+    const char raw_padded[] = "a=1\0\0\0";
+    off = append_prop(padded, off, "piano-boot-args", raw_padded, sizeof(raw_padded));
+    UINTN plen = off, pcap = off + DARWIN_ADT_EXTRA_BYTES;
+    const UINT16 non_ascii[] = { 'b', '=', '2', 0x00E9U, 'c', '=', '3', 0 };
+    assert(darwin_adt_append_chosen_boot_args(padded, &plen, pcap, 100U, non_ascii));
+    v = find_adt_chosen_prop(padded, plen, "piano-boot-args", &len);
+    assert(v && strcmp((const char *)v, "a=1 b=2 c=3") == 0 && len == 12U);
+    walk = 0;
+    assert(walk_adt(padded, plen, &walk, 0) && walk == plen);
+
+    // Empty /chosen/piano-boot-args appends without a leading space.
+    memset(padded, 0, sizeof(padded));
+    off = 0;
+    put_le32(padded + off, 1); put_le32(padded + off + 4, 1); off += 8;
+    off = append_prop(padded, off, "name", "device-tree", 12);
+    put_le32(padded + off, 2); put_le32(padded + off + 4, 0); off += 8;
+    off = append_prop(padded, off, "name", "chosen", 7);
+    off = append_prop(padded, off, "piano-boot-args", "", 1U);
+    plen = off;
+    pcap = off + DARWIN_ADT_EXTRA_BYTES;
+    assert(darwin_adt_append_chosen_boot_args(padded, &plen, pcap, 0U, u"k=v"));
+    v = find_adt_chosen_prop(padded, plen, "piano-boot-args", &len);
+    assert(v && strcmp((const char *)v, "k=v") == 0 && len == 4U);
+
+    // XNU 0066 4096-byte merged boot-args budget: exact fit succeeds, +1 byte fails untouched.
+    char long_tail[3201];
+    memset(long_tail, 'x', 3200U);
+    long_tail[3200] = '\0';
+    UINT8 *big = calloc(1, 1024 + DARWIN_ADT_EXTRA_BYTES);
+    UINT8 *big_snap = calloc(1, 1024 + DARWIN_ADT_EXTRA_BYTES);
+    assert(big && big_snap);
+    off = 0;
+    put_le32(big + off, 1); put_le32(big + off + 4, 1); off += 8;
+    off = append_prop(big, off, "name", "device-tree", 12);
+    put_le32(big + off, 2); put_le32(big + off + 4, 0); off += 8;
+    off = append_prop(big, off, "name", "chosen", 7);
+    off = append_prop(big, off, "piano-boot-args", long_tail, 3201U);
+    UINTN blen = off, bcap = off + DARWIN_ADT_EXTRA_BYTES;
+    // cmdline(872) + ' '(1) + tail(3200) + ' '(1) + add(21) = 4095 (fits); add(22) = 4096 (overflow).
+    const UINT16 add22[] = u"0123456789012345678901";
+    const UINT16 add21[] = u"012345678901234567890";
+    memcpy(big_snap, big, 1024 + DARWIN_ADT_EXTRA_BYTES);
+    assert(!darwin_adt_append_chosen_boot_args(big, &blen, bcap, 872U, add22));
+    assert(blen == off && memcmp(big_snap, big, 1024 + DARWIN_ADT_EXTRA_BYTES) == 0);
+    assert(darwin_adt_append_chosen_boot_args(big, &blen, bcap, 872U, add21));
+    v = find_adt_chosen_prop(big, blen, "piano-boot-args", &len);
+    assert(v && len == 3200U + 1U + 21U + 1U);
+    free(big);
+    free(big_snap);
+
+    // Malformed existing /chosen/piano-boot-args (non-printable byte before NUL) fails untouched.
+    memset(padded, 0, sizeof(padded));
+    off = 0;
+    put_le32(padded + off, 1); put_le32(padded + off + 4, 1); off += 8;
+    off = append_prop(padded, off, "name", "device-tree", 12);
+    put_le32(padded + off, 2); put_le32(padded + off + 4, 0); off += 8;
+    off = append_prop(padded, off, "name", "chosen", 7);
+    off = append_prop(padded, off, "piano-boot-args", "ok\x01" "bad", 7U);
+    plen = off;
+    pcap = off + DARWIN_ADT_EXTRA_BYTES;
+    memcpy(snap, padded, sizeof(padded));
+    assert(!darwin_adt_append_chosen_boot_args(padded, &plen, pcap, 0U, u"k=v"));
+    assert(plen == off && memcmp(snap, padded, sizeof(padded)) == 0);
+
+    // ADT WITHOUT /chosen/piano-boot-args returns FALSE without modifying ADT.
+    memset(padded, 0, sizeof(padded));
+    off = 0;
+    put_le32(padded + off, 1); put_le32(padded + off + 4, 1); off += 8;
+    off = append_prop(padded, off, "name", "device-tree", 12);
+    put_le32(padded + off, 2); put_le32(padded + off + 4, 0); off += 8;
+    off = append_prop(padded, off, "name", "chosen", 7);
+    off = append_prop(padded, off, "unique-chip-id", ecid, 8);
+    plen = off;
+    pcap = off + DARWIN_ADT_EXTRA_BYTES;
+    memcpy(snap, padded, sizeof(padded));
+    assert(!darwin_adt_append_chosen_boot_args(padded, &plen, pcap, 872U, extra));
+    assert(plen == off && memcmp(snap, padded, sizeof(padded)) == 0);
+}
+
 static void test_prev_bundle_compatibility(void)
 {
     static const char kShaLower[] =
@@ -865,6 +1029,7 @@ int main(int argc, char **argv)
     test_identity_v2();
     test_v3_nvram(argc > 1 ? argv[1] : NULL);
     test_adt_upsert();
+    test_adt_append_chosen_boot_args();
     test_prev_bundle_compatibility();
     test_prev_bundle_compatible_volume();
     return 0;

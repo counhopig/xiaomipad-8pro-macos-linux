@@ -13,7 +13,8 @@ enum {
     DARWIN_SERIAL_LEN = 10,
     DARWIN_MLB_LEN = 17,
     DARWIN_ROM_LEN = 6,
-    DARWIN_ADT_EXTRA_BYTES = 8192,
+    DARWIN_ADT_EXTRA_BYTES = 12288,
+    DARWIN_PIANO_BOOT_ARGS_SIZE = 4096, // Matches XNU 0066 PIANO_BOOT_ARGS_SIZE
 };
 
 // This tablet's identity from EFI/DARWIN/IDENTITY.BIN (v2 layout in DarwinBundle.c). Present is FALSE when the file is
@@ -45,6 +46,13 @@ BOOLEAN darwin_adt_set_root_property(UINT8 *tree, UINTN *tlen, UINTN cap,
 // Inserts or replaces a property on ADT /chosen. Leaves the tree untouched on failure.
 BOOLEAN darwin_adt_set_chosen_property(UINT8 *tree, UINTN *tlen, UINTN cap,
                                        const CHAR8 *key, const UINT8 *val, UINTN vlen);
+
+// Appends printable-ASCII boot arguments (UTF-16LE code units) to ADT /chosen/piano-boot-args (space-separated,
+// NUL-terminated), enforcing both cap and XNU 0066's DARWIN_PIANO_BOOT_ARGS_SIZE merged budget with cmdline_len.
+// Empty/NULL/whitespace-only extra is a no-op returning TRUE. Returns FALSE without modifying tree when
+// /chosen/piano-boot-args is absent, malformed, or lacks space.
+BOOLEAN darwin_adt_append_chosen_boot_args(UINT8 *tree, UINTN *tlen, UINTN cap,
+                                           UINTN cmdline_len, const UINT16 *extra);
 
 #ifndef DARWIN_IDENTITY_HOST_TEST
 // Feeds the Gunyah watchdog: EFI_SUCCESS when the hypervisor accepted it.

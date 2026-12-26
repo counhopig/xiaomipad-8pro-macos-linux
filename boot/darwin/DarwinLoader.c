@@ -119,6 +119,25 @@ static void refresh_seed(struct mailbox *box, UINT8 *tree)
                     fresh ? "DarwinBoot random-seed partly from RNDR\n" : "DarwinBoot random-seed without RNDR\n");
 }
 
+static BOOLEAN boot_args_disabled_in_cmdline(CONST CHAR8 *line, UINTN line_size)
+{
+    static const CHAR8 kKey[] = "piano-boot-args=";
+    CONST UINTN kKeyLen = sizeof(kKey) - 1U;
+    BOOLEAN disabled = FALSE;
+    UINTN i = 0;
+    while (i < line_size && line[i] != '\0') {
+        while (i < line_size && (line[i] == ' ' || line[i] == '\t')) ++i;
+        if (i >= line_size || line[i] == '\0') break;
+        UINTN start = i;
+        while (i < line_size && line[i] != '\0' && line[i] != ' ' && line[i] != '\t') ++i;
+        UINTN tok_len = i - start;
+        if (tok_len > kKeyLen && CompareMem(line + start, kKey, kKeyLen) == 0) {
+            disabled = (tok_len == kKeyLen + 1U && line[start + kKeyLen] == '0');
+        }
+    }
+    return disabled;
+}
+
 static void append_boot_args(CHAR8 *dst, UINTN cap, CONST CHAR16 *extra)
 {
     if (!extra || !extra[0]) return;
@@ -329,6 +348,23 @@ TryBundle:
         goto FailBeforeExit;
     }
 
+    // Append menu/runtime boot-args to /chosen/piano-boot-args before AdtNode() re-parses offsets, so they sit
+    // after the ADT tail (last occurrence wins in XNU PE_parse_boot_argn_internal). Fall back to CommandLine only
+    // when /chosen/piano-boot-args is absent, disabled (piano-boot-args=0), or cannot accept the tail.
+    BOOLEAN boot_args_in_adt = FALSE;
+    if (Request->BootArgs && Request->BootArgs[0] &&
+        !boot_args_disabled_in_cmdline(input->command_line, sizeof(input->command_line))) {
+        UINTN cmdline_len = 0;
+        while (cmdline_len + 1U < sizeof(input->command_line) && input->command_line[cmdline_len] != '\0') {
+            ++cmdline_len;
+        }
+        boot_args_in_adt = darwin_adt_append_chosen_boot_args(
+            tree, &tree_bytes, tree_cap, cmdline_len, Request->BootArgs);
+        if (boot_args_in_adt) {
+            checkpoint(box, "DarwinBoot boot-args appended to ADT\n");
+        }
+    }
+
     mExpectedWindowSize = memLayout.main_span;
     UINTN pos = 0, seed = MAX_UINTN, trust = MAX_UINTN, addon = MAX_UINTN, policy = MAX_UINTN;
     UINT64 owned = 0;
@@ -422,7 +458,9 @@ TryBundle:
     args->DeviceTree = args->VirtualBase + (UINTN)tree - ram_base;
     args->DeviceTreeLength = (UINT32)tree_bytes;
     CopyMem(args->CommandLine, input->command_line, sizeof(args->CommandLine));
-    append_boot_args(args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+    if (!boot_args_in_adt) {
+        append_boot_args(args->CommandLine, sizeof(args->CommandLine), Request->BootArgs);
+    }
     args->Video[0] = display.Address;
     args->Video[1] = 1;
     args->Video[3] = FixedPcdGet32(PcdFrameBufferWidth);
