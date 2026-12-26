@@ -12,7 +12,7 @@
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#community)
 [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[Paste to AI Agent](#paste-this-to-your-ai-agent) · [How to Start](docs/HOW-TO-START.en.md) · [Hardware Status](#hardware-support-status) · [Default Account & Tools](#default-account--built-in-tools) · [Upstream Credits](#upstream-projects--credits) · [Community](#community) · [License](#license--disclaimer) · [中文](README.md)
+[Beginner Quickstart](docs/QUICKSTART.en.md) · [AI-Assisted Install](#ai-assisted-installation-agent-runbook) · [How to Start](docs/HOW-TO-START.en.md) · [Hardware Status](#hardware-support-status) · [Default Account & Tools](#default-account--built-in-tools) · [Upstream Credits](#upstream-projects--credits) · [Community](#community) · [License](#license--disclaimer) · [中文](README.md)
 
 </div>
 
@@ -32,24 +32,19 @@ The tested BOE tablet with 16 GB of RAM and 512 GB of UFS storage cold-booted in
 
 > **Dual boot** requires a working Android installation on slot A. UniXNU requests Android on the active slot. After an OTA, a working slot B does not establish that slot A still matches the shared system data. See [Tablet prerequisites](docs/HOW-TO-START.en.md#23-tablet-prerequisites).
 
-## Paste This to Your AI Agent
+## AI-Assisted Installation (Agent Runbook)
 
-If you use an AI coding agent (Claude Code, Codex, Cursor, Antigravity, etc.), paste the prompt below directly into your session. It follows [AGENTS.md](AGENTS.md), [How to Start](docs/HOW-TO-START.en.md), [BUILD](docs/BUILD.en.md), and [INSTALL](docs/INSTALL.en.md) to audit your host, prepare local inputs, build, and guide safe device operations:
+If you use DeepSeek, Codex, Claude Code, Cursor, Antigravity, or another AI coding agent to guide a beginner installation or upgrade, paste the formal Fail-Closed prompt below. It locks the agent to the stable `main` path (Native Metal V2, `--persistent-data --esp --reset-after 0`) following the [Agent Install Runbook](docs/INSTALL-RUNBOOK.en.md) (alongside [AGENTS.md](AGENTS.md), [How to Start](docs/HOW-TO-START.en.md), [BUILD](docs/BUILD.en.md), and [INSTALL](docs/INSTALL.en.md)):
 
 ```text
-Read AGENTS.md, README.en.md, docs/HOW-TO-START.en.md, docs/BUILD.en.md, and docs/INSTALL.en.md in this repository first, then help me build, test, or update native macOS 27.3 on Xiaomi Pad 8 Pro (piano):
+Read docs/INSTALL-RUNBOOK.en.md, docs/QUICKSTART.en.md, and AGENTS.md first, then act as a Fail-Closed install engineer guiding me through the stable main release path for Xiaomi Pad 8 Pro (piano) native macOS 27.3 (Native Metal V2, --persistent-data --esp --reset-after 0):
 
-1. Host & input preflight: Check my x86_64 Linux host prerequisites (Docker, python3, fastboot/adb, liblzfse, free disk space) and inspect my local --inputs directory to list any missing Apple files or proprietary Xiaomi firmware with exact instructions to supply them.
-2. Hardware safety rules (strict):
-   - Never flash internal UFS storage, modify the GPT partition table, or overwrite stock backups without my explicit confirmation.
-   - Before any persistent device action, verify Android boots cleanly from slot A and confirm verified backups exist for the stock GPT, boot_a, init_boot_a, and vendor_boot_a.
-   - Prefer RAM-only fastboot boot or tools/install preview mode for verification.
-3. Engineering & verification rules:
-   - Keep all build outputs outside the repository and never commit Apple files or proprietary Xiaomi firmware.
-   - For any code change, run the relevant host unit tests (ASan/UBSan) and python3 tools/pr-check with 0 FAIL before reporting completion.
-   - Native Zero-Translation Metal V2 (AIR -> NIR -> IR3 -> PM4) is enabled by default on main; if I hit a graphics issue, help me test toggling back to Turnip V1 via PianoStatus or sysctl machdep.sm8750_gpu_metal_v2=0.
+1. Start by running `python3 tools/piano-doctor.py --inputs <INPUTS> --output <OUT> --work-dir <WORK> --json` to verify the host, WSL2 usbipd state, free disk space, input metadata, backup SHA-256 digests, and read-only device state (product=piano, unlocked=yes, slot=a, 256/512 GB SKU).
+2. Hard stops: never modify repository source or patch scripts; never bypass backup, SHA-256, GPT, live FDT, or RAM trial-boot health checks; never read or print mipps_keys_local.h or any secret/key file; never pass --disk-gib 512 on a 256 GB tablet or omit --reset-after 0 on daily builds.
+3. Respect the v1.3.3 installer boundary: tools/install install and reinstalls are preview-only — stop after preview and never replay individual erase/flash commands; run tools/install update --execute only on an existing macOS installation after my explicit confirmation (gated by blkstream and RAM UEFI trial boot).
+4. On any non-zero exit or invariant mismatch, halt immediately, run `python3 tools/piano-doctor.py --collect-logs piano-doctor-logs.zip --work-dir <WORK>`, report every error code verbatim, and attempt no speculative workarounds.
 
-Start by checking my git status, host environment, and connected USB devices, then propose the next step.
+Begin with Phase 0 (piano-doctor preflight), report the findings, and wait for confirmation before proceeding.
 ```
 
 ## Upstream Projects & Credits

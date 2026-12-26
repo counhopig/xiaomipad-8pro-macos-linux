@@ -12,7 +12,7 @@
 [![QQ Group](https://img.shields.io/badge/QQ%20Group-1138820925-12B7F5)](#交流群)
 [![license](https://img.shields.io/badge/license-BSD--2--Clause--Patent-blue)](LICENSES/)
 
-[交给 AI Agent 上手](#交给-ai-agent-上手) · [快速上手（How to Start）](docs/HOW-TO-START.md) · [硬件支持状态](#硬件支持状态) · [默认账户与内置工具](#默认账户与内置工具) · [上游致谢](#上游项目与致谢) · [交流群](#交流群) · [许可与免责声明](#许可与免责声明) · [English](README.en.md)
+[新手快速入门](docs/QUICKSTART.md) · [AI Agent 辅助安装](#使用-ai-agentdeepseek--codex--claude-code-等辅助安装) · [快速上手（How to Start）](docs/HOW-TO-START.md) · [硬件支持状态](#硬件支持状态) · [默认账户与内置工具](#默认账户与内置工具) · [上游致谢](#上游项目与致谢) · [交流群](#交流群) · [许可与免责声明](#许可与免责声明) · [English](README.en.md)
 
 </div>
 
@@ -32,24 +32,19 @@
 
 > **双启动前提**　UniXNU 的 Android 菜单项请求启动当前槽位的 Android。安装前请先确认 Android 能从 A 槽正常开机。OTA 后即使 B 槽可用，A 槽校验信息也可能与共享系统分区不匹配。详见[槽位检查](docs/HOW-TO-START.md#23-平板状态检查)。
 
-## 交给 AI Agent 上手
+## 使用 AI Agent（DeepSeek / Codex / Claude Code 等）辅助安装
 
-如果你使用 Claude Code、Codex、Cursor、Antigravity 等 AI 编程代理，直接把下面这段提示词粘贴给它，它会按[开发规范](AGENTS.md)、[快速上手指南](docs/HOW-TO-START.md)、[构建文档](docs/BUILD.md)与[安装与恢复](docs/INSTALL.md)自动检查本机环境、准备输入、编译或引导安全操作：
+如果你使用 DeepSeek、Codex、Claude Code、Cursor、Antigravity 等 AI Agent 辅助新手安装或升级，请直接粘贴下面的 Fail-Closed 工程提示词。Agent 会严格锁定 `main` 稳定版路径（Native Metal V2、`--persistent-data --esp --reset-after 0`），按 [Agent 安装运行手册](docs/INSTALL-RUNBOOK.md)（并参考[开发规范](AGENTS.md)、[快速上手指南](docs/HOW-TO-START.md)、[构建文档](docs/BUILD.md)与[安装与恢复](docs/INSTALL.md)）执行预检与安全门控：
 
 ```text
-请先阅读本仓库根目录的 AGENTS.md、README.md、docs/HOW-TO-START.md、docs/BUILD.md 和 docs/INSTALL.md，然后帮我完成小米平板 8 Pro（piano）原生 macOS 27.3 的构建 / 调试 / 升级工作：
+请先阅读本仓库的 docs/INSTALL-RUNBOOK.md、docs/QUICKSTART.md 和 AGENTS.md，然后作为 Fail-Closed 安装工程师协助我在小米平板 8 Pro（piano）上完成 main 稳定版原生 macOS 27.3（Native Metal V2，--persistent-data --esp --reset-after 0）的预检、构建/校验、布局预览或升级：
 
-1. 环境与输入体检：检查当前 x86_64 Linux 宿主机依赖（Docker、python3、fastboot/adb、liblzfse、磁盘空间）以及我的本地 --inputs 目录缺少哪些 Apple 文件或小米原厂固件，列出清晰清单并指导补齐。
-2. 硬件安全铁律（严禁违反）：
-   - 未经我明确确认，绝不刷写平板内置存储（UFS）、不修改 GPT 分区表、不覆盖原厂备份。
-   - 涉及真机操作前，先确认 A 槽 Android 可正常启动，并核验原厂 GPT、boot_a、init_boot_a、vendor_boot_a 备份完整。
-   - 调试验证优先使用纯 RAM 的 fastboot boot 或 tools/install 的只读预览模式。
-3. 工程与验证规范：
-   - 构建产物必须输出到仓库目录之外；严禁将任何 Apple 文件或小米专有固件加入 git。
-   - 如有代码改动，必须补齐并运行对应宿主单测（ASan/UBSan）和 python3 tools/pr-check，确保 0 FAIL 后再汇报。
-   - 仓库默认已启用原生零转译 Metal V2（AIR -> NIR -> IR3 -> PM4），如遇图形兼容问题可提示我通过 PianoStatus / sysctl machdep.sm8750_gpu_metal_v2=0 切回 Turnip V1 排查。
+1. 先运行 `python3 tools/piano-doctor.py --inputs <INPUTS> --output <OUT> --work-dir <WORK> --json`，核验宿主环境、WSL2 usbipd、磁盘空间、本地输入元数据、备份 SHA-256 与设备状态（product=piano、unlocked=yes、slot=a、256/512 GB）。
+2. 严禁修改仓库源码或补丁脚本；严禁绕过备份、SHA-256、GPT、实时 FDT 或 RAM 试启动健康检查；严禁读取或打印 mipps_keys_local.h 及任何密钥文件；严禁在 256 GB 机型传入 --disk-gib 512 或在日常构建中省略 --reset-after 0。
+3. 严格遵守 v1.3.3 安装器边界：tools/install install 与重装仅为只读预览，预览后停止且不得逐条执行 erase/flash；仅在已装系统并获我明确确认后执行 tools/install update --execute（内置 blkstream 与 RAM UEFI 试启动门控）。
+4. 任意步骤出现非零退出或不变量不匹配时立即停止，运行 `python3 tools/piano-doctor.py --collect-logs piano-doctor-logs.zip --work-dir <WORK>` 并汇报全部错误码，不做猜测性变通。
 
-先检查我的仓库状态、宿主机环境与 USB 设备连接情况，再告诉我下一步该做什么。
+现在先从 Phase 0（piano-doctor 预检）开始，汇报结果并等待我确认下一步。
 ```
 
 ## 上游项目与致谢
