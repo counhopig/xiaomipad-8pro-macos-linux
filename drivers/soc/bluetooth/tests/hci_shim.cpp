@@ -438,6 +438,162 @@ static void testHfpScoVscRoutingAndFraming()
   assert(shim.scoMtu == 0u);
 }
 
+// The 0x0428 and 0x0429 macOS sends for a headset's voice link, as the controller gets them, and the answers.
+static void testVoiceLinkCommands()
+{
+  PianoBtHciShim shim;
+  shim.resetController();
+  Fifo txIn;
+  std::vector<std::vector<uint8_t>> toCtrl;
+  std::vector<uint8_t> toHost;
+  const auto setup = [](uint8_t handle, uint8_t voice) {
+    return std::vector<uint8_t>{0x01, 0x28, 0x04, 0x11, handle, 0x00, 0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0,
+                                0x0d, 0x00, voice, 0x00, 0x02, 0x88, 0x03};
+  };
+  // hci_cp_enhanced_setup_sync_conn: AIR and HOST coding, the host's bandwidth.
+  const auto enhanced = [](uint8_t handle, uint8_t air, uint8_t host, uint16_t bandwidth) {
+    const uint8_t lo = uint8_t(bandwidth & 0xff), hi = uint8_t(bandwidth >> 8);
+    return std::vector<uint8_t>{0x01, 0x3d, 0x04, 0x3b, handle, 0x00,
+                                0x40, 0x1f, 0, 0, 0x40, 0x1f, 0, 0,          // 8000 B/s on the air, both ways
+                                air, 0, 0, 0, 0, air, 0, 0, 0, 0,
+                                60, 0, 60, 0,
+                                lo, hi, 0, 0, lo, hi, 0, 0,
+                                host, 0, 0, 0, 0, host, 0, 0, 0, 0,
+                                16, 0, 16, 0,
+                                2, 2, 0, 0,
+                                0, 0, 0, 0,                                  // HCI data path, no transport unit
+                                0x0d, 0x00, 0x88, 0x03, 0x02};
+  };
+  const auto send = [&](const std::vector<uint8_t> &cmd) {
+    toCtrl.clear();
+    toHost.clear();
+    txIn.push(cmd.data(), cmd.size());
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    return toCtrl.size() == 1u ? toCtrl[0] : std::vector<uint8_t>{};
+  };
+  const auto wbs = [&](uint8_t enable, uint8_t handle) {
+    assert(send({0x01, 0xd0, 0xfd, 0x05, 0x07, 0x04, enable, handle, 0x00}).empty() && toCtrl.empty());
+    assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x07, 0x04}));
+  };
+
+  // The peers differ only in the last byte of the BD_ADDR on the wire.
+  const uint8_t peerA = 0x11, peerB = 0x12, other = 0x13;
+  const auto connect = [&](uint8_t handle, uint8_t peer, uint8_t status = 0, uint8_t type = 1) {
+    const uint8_t event[] = {0x04, 0x03, 0x0b, status, handle, 0, 0x16, 0x15, 0x14, 0x13, 0x12, peer, type, 0};
+    // Split Connection Complete inside the address.
+    const auto take = [](const uint8_t *, size_t n) { return n; };
+    assert(shim.forwardRealRx(event, 9, take) == 9);
+    assert(shim.forwardRealRx(event + 9, sizeof(event) - 9, take) == sizeof(event) - 9);
+  };
+  connect(3, peerA);
+  connect(4, peerB);
+
+  // CVSD, or transparent for 0x0063, until macOS enables wide-band speech on the link; then mSBC there and only there.
+  assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x02, 0x04, 16000));
+  assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x03, 0x03, 8000));
+  wbs(1, 0x03);
+  assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x05, 0x04, 32000));
+  assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x05, 0x04, 32000));
+  assert(send(setup(0x04, 0x60)) == enhanced(0x04, 0x02, 0x04, 16000));
+  assert(send(setup(0x04, 0x63)) == enhanced(0x04, 0x03, 0x03, 8000));
+  wbs(0, 0x04);
+  assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x05, 0x04, 32000));
+  // The same through the Broadcom command, which bluetoothd uses once it has read the chip's version.
+  assert(send({0x01, 0x02, 0xfd, 0x05, 0x00, 0x02, 0x00, 0x03, 0x00}).empty() && toCtrl.empty());
+  assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x02, 0xfd, 0x00}));
+  assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x02, 0x04, 16000));
+  assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x03, 0x03, 8000));
+  assert(send({0x01, 0x02, 0xfd, 0x05, 0x01, 0x02, 0x00, 0x03, 0x00}).empty() && toCtrl.empty());
+  assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x05, 0x04, 32000));
+  assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x05, 0x04, 32000));
+  // A-law on the air has no enhanced equivalent here; a malformed command is the controller's to refuse.
+  assert(send(setup(0x03, 0x62)) == setup(0x03, 0x62));
+  assert((send({0x01, 0x28, 0x04, 0x02, 0x03, 0x00}) == std::vector<uint8_t>{0x01, 0x28, 0x04, 0x02, 0x03, 0x00}));
+
+  // The headset opens the link: the same fields after its address instead of the handle.
+  // It names no handle, and macOS accepts mSBC with air coding 0: 0x0063 is a codec of the host.
+  const auto makeAccept = [](uint8_t peer, std::vector<uint8_t> cmd) {
+    const std::vector<uint8_t> address = {0x16, 0x15, 0x14, 0x13, 0x12, peer};
+    ++cmd[1];
+    cmd[3] = uint8_t(cmd[3] + 4u);
+    cmd.erase(cmd.begin() + 4, cmd.begin() + 6);
+    cmd.insert(cmd.begin() + 4, address.begin(), address.end());
+    return cmd;
+  };
+  const auto acceptVoice = [&](uint8_t peer, bool wideBand) {
+    const auto expected = wideBand ? enhanced(0, 0x05, 0x04, 32000) : enhanced(0, 0x02, 0x04, 16000);
+    assert(send(makeAccept(peer, setup(0, 0x60))) == makeAccept(peer, expected));
+  };
+  acceptVoice(peerA, true);
+  acceptVoice(peerB, false);
+  acceptVoice(other, false);
+  wbs(1, 4);
+  acceptVoice(peerA, true);
+  acceptVoice(peerB, true);
+  wbs(0, 4);
+  acceptVoice(peerB, false);
+  acceptVoice(peerA, true);
+  assert(send(makeAccept(peerA, setup(0x03, 0x63))) == makeAccept(peerA, enhanced(0x03, 0x03, 0x03, 8000)));
+
+  // The Command Status comes back under the host's opcode, whole or byte by byte; another opcode's stays.
+  const std::vector<std::vector<uint8_t>> controller = {{0x04, 0x0f, 0x04, 0x00, 0x01, 0x3d, 0x04},
+                                                        {0x04, 0x0f, 0x04, 0x12, 0x01, 0x3e, 0x04},
+                                                        {0x04, 0x0f, 0x04, 0x01, 0x01, 0x3d, 0x20},
+                                                        {0x04, 0x0e, 0x04, 0x01, 0x3d, 0x04, 0x00}};
+  std::vector<uint8_t> stream, expected;
+  for (const auto &ev : controller) stream.insert(stream.end(), ev.begin(), ev.end());
+  expected = stream;
+  expected[5] = 0x28;
+  expected[12] = 0x29;
+  for (size_t step : {stream.size(), size_t(1)}) {
+    if (step == 1u) {
+      send(setup(0x03, 0x63));
+      send(makeAccept(peerA, setup(0x03, 0x60)));
+    }
+    std::vector<uint8_t> out, held;   // held: what the shim left in the receive buffer
+    for (size_t at = 0; at < stream.size(); at += step) {
+      held.insert(held.end(), stream.begin() + long(at), stream.begin() + long(at + step));
+      const size_t took = shim.forwardRealRx(held.data(), held.size(), [&](const uint8_t *p, size_t n) {
+        out.insert(out.end(), p, p + n);
+        return n;
+      });
+      held.erase(held.begin(), held.begin() + long(took));
+      assert(held.size() <= 1u);
+    }
+    assert(out == expected && held.empty());
+  }
+
+  // An already enhanced command keeps its own status opcode.
+  send(enhanced(0x03, 0x05, 0x04, 32000));
+  std::vector<uint8_t> direct;
+  shim.forwardRealRx(controller[0].data(), controller[0].size(), [&](const uint8_t *p, size_t n) {
+    direct.insert(direct.end(), p, p + n);
+    return n;
+  });
+  assert(direct == controller[0]);
+
+  // A failed connection and a SCO completion cannot replace the active ACL.
+  connect(3, other, 0x04);
+  connect(5, peerA, 0, 0);
+  acceptVoice(peerA, true);
+  wbs(1, 4);
+  // Disconnecting A clears only its slot. Reusing handle 3 starts with WBS off.
+  const uint8_t gone[7] = {0x04, 0x05, 0x04, 0x00, 0x03, 0x00, 0x13};
+  shim.forwardRealRx(gone, sizeof(gone), [](const uint8_t *, size_t n) { return n; });
+  acceptVoice(peerA, false);
+  acceptVoice(peerB, true);
+  connect(3, other);
+  acceptVoice(other, false);
+  assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x02, 0x04, 16000));
+  assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x03, 0x03, 8000));
+  wbs(1, 3);
+  acceptVoice(other, true);
+  acceptVoice(peerA, false);
+  send({0x01, 0x03, 0x0c, 0x00});   // HCI_Reset
+  acceptVoice(peerB, false);
+  acceptVoice(other, false);
+}
+
 static void testLeAclPacketBoundarySanitization()
 {
   PianoBtHciShim shim;
@@ -879,6 +1035,41 @@ static void testSrsAtomicScanTranslation()
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x12, 0x04, 0x01}));
   assert(!shim.leScanActive && !shim.txPending());
 
+  // 3b. Reconfigure while active when intermediate 0x2042(0) fails (0x0c) -> abort, keep leScanActive, do not stage 0x2041.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  const uint8_t cc2041OkReconf[7] = {0x04, 0x0e, 0x04, 0x01, 0x41, 0x20, 0x00};
+  assert(shim.forwardRealRx(cc2041OkReconf, sizeof(cc2041OkReconf), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  assert(shim.leScanActive);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; });
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x01, 0x00, 0x01, 0x01, 0x00, 0x60, 0x00, 0x30, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.size() == 1u && toCtrl[0][1] == 0x42u);
+  toCtrl.clear();
+  const uint8_t cc2042Err[7] = {0x04, 0x0e, 0x04, 0x01, 0x42, 0x20, 0x0c};
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  assert(toCtrl.empty());
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x0c, 0x04, 0x01}));
+  assert(shim.leScanActive && !shim.txPending());
+
+  // 3c. Rejected standalone disable (enable=0) keeps leScanActive true.
+  txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
+  drainAllTx(shim, txIn, toCtrl, toHost);
+  toCtrl.clear();
+  assert(shim.forwardRealRx(cc2042Err, sizeof(cc2042Err), [](const uint8_t *, size_t n) { return n; }) == 7u);
+  rxOut.clear();
+  shim.drainRx([&](const uint8_t *p, size_t n) { rxOut.insert(rxOut.end(), p, p + n); return n; });
+  assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x0c, 0x04, 0x01}));
+  assert(shim.leScanActive && !shim.txPending());
+
   // 4. Stop scan (enable=0) -> single 0x2042(0) -> SRS reply status 0x00.
   txIn.push({0x01, 0xd0, 0xfd, 0x0b, 0x04, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00});
   drainAllTx(shim, txIn, toCtrl, toHost);
@@ -898,8 +1089,9 @@ static void testSrsAtomicScanTranslation()
   std::vector<uint8_t> mcStart(4 + 38, 0x00);
   mcStart[0] = 0x01u; mcStart[1] = 0xd0u; mcStart[2] = 0xfdu; mcStart[3] = 38u;
   mcStart[4 + 0] = 0x04u; mcStart[4 + 1] = 0x39u; mcStart[4 + 2] = 0x02u;
+  mcStart[4 + 3] = 0x01u;   // filter_dup = 1
   mcStart[4 + 9] = 0x01u;   // core 0 enabled
-  mcStart[4 + 13] = 0x02u;  // filter_dup = 2 (reset per period)
+  mcStart[4 + 13] = 0x02u;  // priority = 2
   mcStart[4 + 16] = 0x01u;  // own_addr_type = 1 (random addr set above)
   mcStart[4 + 17] = 0x00u;  // filter_policy = 0
   mcStart[4 + 18] = 0x01u;  // scanning_phys = 1M
@@ -916,7 +1108,7 @@ static void testSrsAtomicScanTranslation()
   assert(shim.forwardRealRx(cc2041Ok, sizeof(cc2041Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
-  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x02, 0x00, 0x00, 0x00, 0x00}));
+  assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
   toCtrl.clear();
   assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
   rxOut.clear();
@@ -1265,6 +1457,7 @@ int main()
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
   testHfpScoVscRoutingAndFraming();
+  testVoiceLinkCommands();
   testLeAclPacketBoundarySanitization();
   testLeEventMaskAndLinkReadySynthesis();
   testPlacementNewAndPassiveBle50();

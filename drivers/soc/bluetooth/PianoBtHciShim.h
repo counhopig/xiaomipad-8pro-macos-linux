@@ -11,7 +11,7 @@
 //   - Local Command Complete replies for Broadcom/Apple/SRS vendor commands (OGF 0x3f:
 //     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (matching BCM4388C2 0xb8 / SRS_7932)
 //     while echoing 2-byte sub-opcodes for other 0xfdd0 VSCs so bluetoothd's _SRS_SubOpcodeChecker
-//     completes immediately instead of timing out, 0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e
+//     completes immediately instead of timing out, 0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e/0xfd02
 //     acknowledge Broadcom SCO/PCM/WBS setup so HFP proceeds to standard HCI SCO, remaining
 //     0xfc00..0xffff return Unknown HCI Command 0x01) and Default Erroneous Data Reporting
 //     (0x0c5a -> 0x00 disabled, 0x0c5b -> 0x00 success).
@@ -19,7 +19,8 @@
 //     has been programmed yet (Bluetooth Core Spec Vol 4 Part E 7.8.10/7.8.53/7.8.64; Linux
 //     include/net/bluetooth/hci.h), clamps LE_Set_Scan_Enable booleans, and normalizes
 //     Enhanced_Setup/Accept_Synchronous_Connection (0x043d/0x043e) Input/Output_Data_Path to
-//     0x00 (HCI-over-UART) while preserving CVSD/mSBC coding formats.
+//     0x00 (HCI-over-UART) while preserving CVSD/mSBC coding formats. Legacy Setup/Accept
+//     commands are translated to enhanced commands for WCN7860.
 //   - Continuous H4 RX stream framer across client sessions: sets Read_Local_Supported_Commands
 //     (0x1002) byte 18 bits 2..3 (Linux net/bluetooth/hci_sync.c commands[18] & 0x0c) for
 //     0x0c5a/0x0c5b, learns Read_Buffer_Size (0x1005) SCO MTU and LE_Read_Local_Supported_Features
@@ -52,10 +53,11 @@ struct PianoBtHciShim {
   size_t rxLen = 0;
 
   struct RxFramer {
-    uint8_t hdr[7] = {};
+    uint8_t hdr[13] = {};   // through Link_Type in H4 Connection Complete
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
+    uint8_t legacySco = 0;   // outstanding translated Setup (bit 0) and Accept (bit 1)
     bool patchCmdMask = false;
     bool watchBufSize = false;
     bool watchLeFeat = false;
@@ -68,6 +70,23 @@ struct PianoBtHciShim {
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
+  static constexpr uint16_t kNoHandle = 0xffffu;
+  // Bound classic ACL tracking like the LE table. An untracked peer defaults to narrowband.
+  struct ClassicAcl {
+    uint16_t handle = kNoHandle;
+    uint8_t address[6] = {};   // BD_ADDR in HCI wire order
+    bool wideBand = false;
+
+    bool matches(const uint8_t *peer) const
+    {
+      if (handle == kNoHandle) return false;
+      for (size_t i = 0; i < sizeof(address); ++i)
+        if (address[i] != peer[i]) return false;
+      return true;
+    }
+  };
+  ClassicAcl classicAcls[kMaxLeHandles] = {};
+
   // WCN7860 BTFW.GANGES.2.0.0-00343 HCI_LE_Read_Number_of_Supported_Advertising_Sets (0x203b) reports <= 16 sets.
   static constexpr size_t kMaxAdvSets = 16;
   uint64_t advSetRandomMask = 0;
@@ -139,6 +158,7 @@ struct PianoBtHciShim {
     for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
     for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i]);
     for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    rxFramer.legacySco = 0;
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
@@ -166,6 +186,8 @@ struct PianoBtHciShim {
     hasRandomAddress = false;
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
+    for (auto &acl : classicAcls) acl = ClassicAcl{};
+    rxFramer.legacySco = 0;
     scoMtu = 0;
     advSetRandomMask = 0;
     advSetCreatedMask = 0;
@@ -257,6 +279,94 @@ struct PianoBtHciShim {
     if (!haveRand && (oat == 0x01u || oat == 0x03u)) oat = uint8_t(oat & ~0x01u);
   }
 
+  ClassicAcl *findClassicAcl(uint16_t handle)
+  {
+    for (auto &acl : classicAcls)
+      if (acl.handle == handle) return &acl;
+    return nullptr;
+  }
+
+  ClassicAcl *findClassicAcl(const uint8_t *peer)
+  {
+    for (auto &acl : classicAcls)
+      if (acl.matches(peer)) return &acl;
+    return nullptr;
+  }
+
+  void connectClassicAcl(uint16_t handle, const uint8_t *peer)
+  {
+    // A new connection starts with WBS off, even when its address or handle is reused.
+    if (auto *old = findClassicAcl(peer)) *old = ClassicAcl{};
+    auto *acl = findClassicAcl(handle);
+    if (!acl) acl = findClassicAcl(kNoHandle);
+    if (!acl) return;
+    acl->handle = handle;
+    for (size_t i = 0; i < sizeof(acl->address); ++i) acl->address[i] = peer[i];
+    acl->wideBand = false;
+  }
+
+  // bluetoothd of macOS 27.3 has no enhanced synchronous command. It expects a controller that codes the air side
+  // itself - CVSD, or mSBC once 0xfdd0 07 04 or 0xfd02 enabled it for the link - and exchanges 16-bit linear PCM over
+  // HCI. It sets an mSBC link up with Voice_Setting 0x0063, transparent on the air, which on other links means a codec of
+  // the host (AAC-ELD, LC3), and accepts one with air coding 0. A legacy command cannot ask WCN7860 for that: it names
+  // neither mSBC nor the data path. Rewrites the one in txBuf, with the values of Linux net/bluetooth/hci_conn.c
+  // hci_enhanced_setup_sync; Data_Path 0 is HCI, whose Transport_Unit_Size is 0 (Core Spec Vol 4 Part E 7.1.45, 7.1.46).
+  void enhanceScoCmd(uint16_t opcode)
+  {
+    const bool accept = opcode == 0x0429u;
+    const size_t link = accept ? 6u : 2u;   // BD_ADDR or Connection_Handle, before the fields both commands share
+    if ((opcode != 0x0428u && !accept) || txBuf[3] != link + 15u) return;
+    uint8_t legacy[21];
+    for (size_t i = 0; i < link + 15u; ++i) legacy[i] = txBuf[4u + i];
+    const uint8_t *f = legacy + link;       // bandwidths (8), Max_Latency (2), Voice_Setting (2), effort, Packet_Type (2)
+    const auto *acl = accept ? findClassicAcl(legacy) : findClassicAcl(uint16_t(legacy[0] | (legacy[1] & 0x0fu) << 8));
+    const bool wideBand = acl && acl->wideBand;
+
+    struct Coding { uint8_t air, host; uint16_t hostBytesPerSecond; };
+    Coding coding;
+    switch (f[10] & 0x03u) {                // Air_Coding_Format
+    case 0x00u:
+      if (wideBand) coding = {0x05u, 0x04u, 32000u};
+      else coding = {0x02u, 0x04u, 16000u};
+      break;
+    case 0x03u:
+      if (!accept && wideBand) coding = {0x05u, 0x04u, 32000u};
+      else coding = {0x03u, 0x03u, 8000u};
+      break;
+    default:    return;                     // u-law and A-law air coding: no enhanced equivalent in hci_conn.c
+    }
+
+    const size_t plen = link + 57u;
+    for (size_t i = 0; i < plen; ++i) txBuf[4u + i] = 0u;
+    txBuf[1] = accept ? 0x3eu : 0x3du;
+    txBuf[3] = uint8_t(plen);
+    for (size_t i = 0; i < link; ++i) txBuf[4u + i] = legacy[i];
+    uint8_t *e = txBuf + 4u + link;
+    for (size_t i = 0; i < 8u; ++i) e[i] = f[i];
+    e[8] = e[13] = coding.air;              // Transmit/Receive_Coding_Format
+    e[18] = e[20] = 60u;                    // Transmit/Receive_Codec_Frame_Size
+    e[22] = e[26] = uint8_t(coding.hostBytesPerSecond & 0xffu);
+    e[23] = e[27] = uint8_t(coding.hostBytesPerSecond >> 8);   // Input/Output_Bandwidth
+    e[30] = e[35] = coding.host;            // Input/Output_Coding_Format
+    e[40] = e[42] = 16u;                    // Input/Output_Coded_Data_Size
+    e[44] = e[45] = 2u;                     // Input/Output_PCM_Data_Format: two's complement
+    e[52] = f[8];
+    e[53] = f[9];                           // Max_Latency
+    e[54] = f[13];
+    e[55] = f[14];                          // Packet_Type
+    e[56] = f[12];                          // Retransmission_Effort
+    rxFramer.legacySco |= accept ? 2u : 1u;
+    txHave = txNeed = 4u + plen;
+  }
+
+  // The host knows the commands enhanceScoCmd replaced by their own opcodes: their Command Status gets it back. The low
+  // byte of the opcode comes first, so it can be changed only once the high one has arrived.
+  static bool enhancedScoLow(const RxFramer &f, uint8_t b)
+  {
+    return f.hdr[0] == 0x04u && f.hdr[1] == 0x0fu && f.total == 7u && f.pos == 5u &&
+           ((b == 0x3du && (f.legacySco & 1u)) || (b == 0x3eu && (f.legacySco & 2u)));
+  }
+
   // Linux include/net/bluetooth/hci.h struct hci_cp_enhanced_setup_sync_conn (0x043d, 59 B, base=0)
   // and hci_cp_enhanced_accept_sync_conn (0x043e, 63 B, base=4): force non-HCI/non-test data paths
   // to 0x00 (HCI Transport) and clear PCM/transport-unit fields per BT Core Spec Vol 4 Part E 7.1.45-7.1.46.
@@ -335,6 +445,10 @@ struct PianoBtHciShim {
         params[5] = uint8_t(params[5] & ~0x01u);
       }
       if ((params[0] & 0x01u) != 0u) {
+        // Keep LE Connection Update Complete (bit 2, 0x04) enabled: bluetoothd's sleep mask (0x61a7b)
+        // clears bit 2 and is not restored on wake after BD_VSC_SET_VS_EVENT_MASK fails, leaving
+        // post-sleep LE HID reconnects stuck in "Controller connection update pending" at 30 ms.
+        params[0] = uint8_t(params[0] | 0x04u);
         if (!hasLeFeatures || (leFeatures[0] & 0x20u) != 0u) params[0] = uint8_t(params[0] | 0x40u);
         if (!hasLeFeatures || (leFeatures[1] & 0x09u) != 0u) params[1] = uint8_t(params[1] | 0x08u);
       }
@@ -427,7 +541,7 @@ struct PianoBtHciShim {
   // across trial/commit passes (state mutates only when self != nullptr; trial sets stopAfterFrame at 0x3e/0x04).
   // When a corrupt ACL/ISO RX header exceeds kMaxRxFrameBytes, immediately reset RxFramer rather than
   // swallowing up to 65 KiB so subsequent connection/disconnection events stay framed.
-  static uint8_t filterRxByte(RxFramer &f, uint8_t b, PianoBtHciShim *self = nullptr)
+  static uint8_t filterRxByte(RxFramer &f, uint8_t b, PianoBtHciShim *self = nullptr, int next = -1)
   {
     if (f.pos == 0) {
       f.hdr[0] = b;
@@ -464,12 +578,19 @@ struct PianoBtHciShim {
         f.total = 0;
         return b;
       }
+    } else if (enhancedScoLow(f, b) && next == 0x04) {
+      b = b == 0x3du ? 0x28u : 0x29u;
     } else if (f.hdr[0] == 0x04u && f.pos == 5 && self && f.total >= 6u && f.hdr[3] == 0x00u) {
       if (f.hdr[1] == 0x05u || f.hdr[1] == 0x03u || f.hdr[1] == 0x2cu) {
         const uint16_t handle = uint16_t(f.hdr[4]) | (uint16_t(b & 0x0fu) << 8);
         self->removeLeHandle(handle);
       }
     } else if (f.hdr[0] == 0x04u && f.pos == 6) {
+      // Commit the translation only once the whole Command Status has been accepted.
+      if (f.hdr[1] == 0x0fu && f.total == 7u && b == 0x04u) {
+        if (f.hdr[5] == 0x3du) f.legacySco &= ~1u;
+        if (f.hdr[5] == 0x3eu) f.legacySco &= ~2u;
+      }
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
         const uint16_t ccOp = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5]) << 8);
         if (ccOp == 0x2035u) {
@@ -545,6 +666,15 @@ struct PianoBtHciShim {
 
     ++f.pos;
     if (f.pos >= f.total) {
+      // Core Spec Vol 4 Part E 7.7.3 and 7.7.5. Commit only complete, successful events.
+      if (self && f.hdr[0] == 0x04u && f.total >= 7u && f.hdr[3] == 0x00u) {
+        const uint16_t handle = uint16_t(f.hdr[4] | (f.hdr[5] & 0x0fu) << 8);
+        if (f.hdr[1] == 0x03u && f.total == 14u && f.hdr[12] == 0x01u)   // ACL, never SCO
+          self->connectClassicAcl(handle, f.hdr + 6);
+        else if (f.hdr[1] == 0x05u && f.total == 7u) {
+          if (auto *acl = self->findClassicAcl(handle)) *acl = ClassicAcl{};
+        }
+      }
       if (f.watchLeFeat && self && f.total == 15u) {
         for (size_t i = 0; i < 8u; ++i) self->leFeatures[i] = f.leMeta[i];
         self->hasLeFeatures = true;
@@ -609,6 +739,10 @@ struct PianoBtHciShim {
   void onScanTransComplete(uint8_t ncmd, uint8_t status)
   {
     if (scanTrans == ScanTrans::WaitDisable) {
+      if (status != 0x00u) {
+        completeSrsScanReply(ncmd, status);
+        return;
+      }
       leScanActive = false;
       scanTrans = ScanTrans::WaitParams;
       stageSynthTx(scanParamsCmd, sizeof(scanParamsCmd));
@@ -623,7 +757,7 @@ struct PianoBtHciShim {
         stageSynthTx(enCmd, sizeof(enCmd));
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
-      leScanActive = (scanTargetEnable != 0u) && (status == 0x00u);
+      if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
       completeSrsScanReply(ncmd, status);
     }
   }
@@ -697,7 +831,7 @@ struct PianoBtHciShim {
       return true;
     }
     if (plen >= 20u && params[0] == 0x04u && params[1] == 0x39u) {
-      // MultiCore wire layout: [0..1]=04 39, [9]=core0_en, [13]=dup_filter,
+      // MultiCore wire layout: [0..1]=04 39, [3]=dup_filter, [9]=core0_en, [13]=priority,
       // [16]=own_addr_type, [17]=filter_policy, [18]=scanning_phys, [19]=0,
       // [20]=scan_type, [21..22]=interval, [23..24]=window, [25]=flags (when scanning_phys != 0).
       const bool core0On = (params[9] != 0u) && (params[18] != 0u) && (plen >= 26u);
@@ -706,7 +840,7 @@ struct PianoBtHciShim {
       } else {
         const uint16_t interval = uint16_t(params[21]) | (uint16_t(params[22]) << 8);
         const uint16_t window = uint16_t(params[23]) | (uint16_t(params[24]) << 8);
-        startSrsScanTranslation(0x39u, 1u, params[13], params[20], params[16], params[17], interval, window);
+        startSrsScanTranslation(0x39u, 1u, params[3], params[20], params[16], params[17], interval, window);
       }
       return true;
     }
@@ -721,7 +855,10 @@ struct PianoBtHciShim {
       const size_t rem = scanFlushLen - scanFlushPos;
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, scanFlush[scanFlushPos + i]);
+      for (size_t i = 0; i < rem; ++i) {
+        const uint8_t *q = scanFlush + scanFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
       const size_t took = deliver(tmp, rem);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, scanFlush[scanFlushPos + i], this);
@@ -741,7 +878,10 @@ struct PianoBtHciShim {
       const size_t rem = advRandFlushLen - advRandFlushPos;
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) tmp[i] = filterRxByte(trial, advRandFlush[advRandFlushPos + i]);
+      for (size_t i = 0; i < rem; ++i) {
+        const uint8_t *q = advRandFlush + advRandFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
       const size_t took = deliver(tmp, rem);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, advRandFlush[advRandFlushPos + i], this);
@@ -906,7 +1046,13 @@ struct PianoBtHciShim {
       RxFramer trial = rxFramer;
       trial.stopAfterFrame = false;
       for (size_t i = 0; i < limit; ++i) {
-        tmp[i] = filterRxByte(trial, p[totalAccepted + i]);
+        const uint8_t *q = p + totalAccepted + i;
+        const int next = i + 1u < rem ? q[1] : -1;
+        if (next < 0 && enhancedScoLow(trial, q[0])) {
+          chunk = i;
+          break;
+        }
+        tmp[i] = filterRxByte(trial, q[0], nullptr, next);
         if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
             (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
             (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
@@ -914,6 +1060,7 @@ struct PianoBtHciShim {
           break;
         }
       }
+      if (chunk == 0) break;
       const size_t took = deliver(tmp, chunk);
       for (size_t i = 0; i < took; ++i)
         (void)filterRxByte(rxFramer, p[totalAccepted + i], this);
@@ -946,6 +1093,13 @@ struct PianoBtHciShim {
       drained += took;
     }
     return drained;
+  }
+
+  // mSBC on this link's next voice link; enhanceScoCmd asks for it.
+  void setWideBand(bool on, const uint8_t *le16)
+  {
+    const uint16_t handle = uint16_t(le16[0] | (le16[1] & 0x0fu) << 8);
+    if (auto *acl = findClassicAcl(handle)) acl->wideBand = on;
   }
 
   bool handleVsc(uint16_t opcode, const uint8_t *params, uint8_t plen)
@@ -998,6 +1152,12 @@ struct PianoBtHciShim {
       ev[8] = 0x01u;
       evLen = 15u;
       break;
+    case 0xfd02u:  // _BCM_WriteWBSEnable: enable, codec (2 B), connection handle
+      ev[2] = 4u;
+      if (plen == 5u) setWideBand(params[0] != 0u, params + 3);
+      else ev[6] = 0x12u;
+      evLen = 7u;
+      break;
     case 0xfdd0u:  // SRS multiplexed VSC: _SRS_SubOpcodeChecker requires echoing [sub1, sub2] after status.
       if (plen >= 2u && params[0] == 0x01u && params[1] == 0x17u) {
         // _SRS_ReadVerboseConfigVersionInfo: ev[9] = kBcm4388C2ChipId (0xb8) satisfies the
@@ -1011,7 +1171,9 @@ struct PianoBtHciShim {
         ev[11] = 0x01u;
         evLen = 12u;
       } else if (plen >= 2u) {
-        ev[6] = 0x01u;  // Unknown HCI Command with echoed sub-opcodes so _SRS_SubOpcodeChecker matches
+        if (plen == 5u && params[0] == 0x07u && params[1] == 0x04u)
+          setWideBand(params[2] != 0u, params + 3);   // _SRS_WriteWBSEnable
+        else ev[6] = 0x01u;  // Unknown HCI Command with echoed sub-opcodes
         ev[2] = 6u;
         ev[7] = params[0];
         ev[8] = params[1];
@@ -1139,6 +1301,7 @@ struct PianoBtHciShim {
           return 2;
         }
         sanitizeStandardCmd(opcode, txBuf + 4, txBuf[3]);
+        enhanceScoCmd(opcode);
       } else if (txBuf[0] == 0x02u && txNeed >= 5u) {
         // Bluetooth Core Spec Vol 4 Part E 5.4.2: Host-to-Controller ACL on an LE-U logical link
         // allows only PB = 0b00 (start non-auto-flushable) and 0b01 (continuation), never PB = 0b10.
