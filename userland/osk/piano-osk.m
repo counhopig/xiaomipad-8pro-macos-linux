@@ -235,6 +235,12 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
                                                  info->transport,
                                                  info->primaryUsagePage,
                                                  info->primaryUsage);
+    if (!*isExternal) return;
+    // Some transports omit the report descriptor. Keep the primary-usage decision in that case.
+    CFTypeRef descriptor = IORegistryEntryCreateCFProperty(service, CFSTR(kIOHIDReportDescriptorKey), kCFAllocatorDefault, 0);
+    if (descriptor && CFGetTypeID(descriptor) == CFDataGetTypeID() && CFDataGetLength(descriptor) > 0)
+        *isExternal = piano_osk_types_letters(CFDataGetBytePtr(descriptor), (size_t)CFDataGetLength(descriptor));
+    if (descriptor) CFRelease(descriptor);
 }
 
 static bool addExternalKeyboard(const ExternalKeyboard *info) {
