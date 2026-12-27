@@ -153,6 +153,8 @@ int main()
     const int16_t scaled6 = piano_output_scale_sample(32767, piano_output_volume_q15(6));
     CHECK(scaled6 == 50);
     CHECK(std::fabs(20.0 * std::log10(double(scaled6) / 32767.0) - (-56.4)) < 0.1);
+    CHECK(piano_output_scale_sample(31, piano_output_volume_q15(50)) == 1);
+    CHECK(piano_output_scale_sample(-31, piano_output_volume_q15(50)) == -1);
 
     delete range;
     delete map;
