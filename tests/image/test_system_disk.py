@@ -1,6 +1,9 @@
 # SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 """Unit tests for APFS checkpoint identity and commit readback helpers in image/system_disk.py."""
 import hashlib
+import os
+import subprocess
+from types import SimpleNamespace
 from pathlib import Path
 import struct
 import sys
@@ -11,6 +14,7 @@ from unittest.mock import patch
 REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'image'))
 
+import apfs_vm  # noqa: E402
 import system_disk  # noqa: E402
 
 
@@ -246,9 +250,86 @@ class SystemDiskCheckpointTests(unittest.TestCase):
             dst = Path(tmp) / 'dst.bin'
             src.write_bytes(b'x' * 4096)
             dst.write_bytes(b'\0' * 4096)
-            with patch.object(system_disk.os, 'copy_file_range', return_value=0):
+            with patch.object(system_disk.os, 'copy_file_range', return_value=0, create=True):
                 with self.assertRaisesRegex(EOFError, 'unexpected short copy'):
                     system_disk.copy_into(src, dst, 0)
+
+    def test_sparse_copy_without_copy_file_range(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source, disk = Path(folder) / 'source', Path(folder) / 'disk'
+            with source.open('wb') as stream:
+                stream.write(b'x' * (4 * system_disk.MIB + system_disk.PAGE))
+                stream.seek(6 * system_disk.MIB)
+                stream.write(b'end')
+            data = source.read_bytes()
+            expected = bytearray(b'.' * (len(data) + 2 * system_disk.PAGE))
+            disk.write_bytes(expected)
+            with source.open('rb') as stream:
+                for start, end in system_disk.data_ranges(stream, len(data)):
+                    expected[system_disk.PAGE + start:system_disk.PAGE + end] = data[start:end]
+            with patch.object(system_disk, 'os', wraps=os) as host:
+                del host.copy_file_range
+                system_disk.copy_into(source, disk, system_disk.PAGE)
+            self.assertEqual(disk.read_bytes(), expected)
+
+    def test_store_image_rejects_short_raw_chunks(self):
+        base = 1 + system_disk.bitmap_blocks(1)
+        payload = bytes(range(256)) * (system_disk.PAGE // 256)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / 'store.img'
+            writer = system_disk.SparseWriter(path, base + 1)
+            writer.put(base, payload)
+            writer.close()
+            with system_disk.StoreImage(path, 1) as store:
+                self.assertEqual(store.pages(0, 1), payload)
+            size = path.stat().st_size
+            for cut in (1, system_disk.PAGE):
+                with self.subTest(cut=cut), path.open('r+b') as handle:
+                    handle.truncate(size - cut)
+                    with system_disk.StoreImage(path, 1) as store:
+                        with self.assertRaisesRegex(OSError, 'short read'):
+                            store.pages(0, 1)
+
+
+class GuestJobCleanup(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.disk = self.root / 'disk.img'
+        self.archive = self.root / 'test.initramfs'
+
+    def run_job(self, timeout=False):
+        tools = SimpleNamespace(work=self.root / 'sub', kernel=lambda: 'vmlinuz')
+
+        def initramfs(_tools, _script, path, _binaries):
+            path.write_bytes(b'initramfs')
+            return path
+
+        def run(command, stdout, **kwargs):
+            if timeout:
+                raise subprocess.TimeoutExpired(command, kwargs['timeout'])
+            stdout.write(apfs_vm.OK + '\n')
+            return subprocess.CompletedProcess(command, 0)
+
+        with patch.object(apfs_vm, 'initramfs', initramfs), patch.object(apfs_vm.subprocess, 'run', run):
+            return apfs_vm.job(tools, 'test', 'true', [(self.disk, False)], self.root / 'guest.log', timeout=5)
+
+    def test_timeout_removes_initramfs(self):
+        self.disk.touch()
+        with self.assertRaisesRegex(apfs_vm.Failed, 'no result in 5 s'):
+            self.run_job(timeout=True)
+        self.assertFalse(self.archive.exists())
+
+    def test_non_regular_disk_removes_initramfs(self):
+        with self.assertRaisesRegex(apfs_vm.Failed, 'regular image files'):
+            self.run_job()
+        self.assertFalse(self.archive.exists())
+
+    def test_success_removes_initramfs(self):
+        self.disk.touch()
+        self.assertIn(apfs_vm.OK, self.run_job())
+        self.assertFalse(self.archive.exists())
 
 
 if __name__ == '__main__':

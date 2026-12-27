@@ -19,6 +19,7 @@ import hashlib
 import importlib.util
 import os
 from pathlib import Path
+import stat
 import struct
 import sys
 import tempfile
@@ -91,10 +92,15 @@ def copy_into(source, disk, offset):
     """Copy the data regions of SOURCE into DISK at OFFSET; its holes stay holes."""
     size = Path(source).stat().st_size
     with open(source, 'rb') as src, open(disk, 'r+b') as dst:
+        copy_range = getattr(os, 'copy_file_range', None) if stat.S_ISREG(os.fstat(dst.fileno()).st_mode) else None
         for start, end in data_ranges(src, size):
             done = start
             while done < end:
-                copied = os.copy_file_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                if copy_range:
+                    copied = copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                else:
+                    data = os.pread(src.fileno(), min(end - done, 4 * MIB), done)
+                    copied = os.pwrite(dst.fileno(), data, offset + done)
                 if copied == 0:
                     raise EOFError(f'unexpected short copy from {source} at offset {done}')
                 done += copied
@@ -370,7 +376,10 @@ class StoreImage:
                 blocks, offset = self.chunks[i]
                 n = min(end, self.starts[i] + blocks) - block
                 self.handle.seek(offset + (block - self.starts[i]) * PAGE)
-                out += self.handle.read(n * PAGE)
+                data = self.handle.read(n * PAGE)
+                if len(data) != n * PAGE:
+                    raise OSError(f'{self.handle.name}: short read at block {block} of the store image')
+                out += data
             else:
                 n = min(end, self.starts[i + 1] if i + 1 < len(self.starts) else end) - block
                 out += bytes(n * PAGE)

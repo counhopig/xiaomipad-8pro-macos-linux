@@ -149,6 +149,18 @@ ss=/Library/Preferences/com.apple.ScreenSharingServer
 /usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' ||
     { /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
         printf 'project-links: %s preventHighPerformanceConnections\n' "$ss"; }
+# AVConference mirroring selects 4:4:4, which the encoder cannot supply. Select the
+# 4:2:0 path and request a standard H.264 session to avoid the Apple-only HEVC encoder.
+airplay=/Library/Preferences/com.apple.airplay
+[ "$(/usr/bin/defaults read "$airplay" senderSupports4k60444 2>/dev/null)" = 0 ] ||
+    { /usr/bin/defaults write "$airplay" senderSupports4k60444 -int 0 && printf 'project-links: %s senderSupports4k60444\n' "$airplay"; }
+[ "$(/usr/bin/defaults read "$airplay" AVConferenceBasedScreenMirroring 2>/dev/null)" = 0 ] ||
+    { /usr/bin/defaults write "$airplay" AVConferenceBasedScreenMirroring -int 0 &&
+        printf 'project-links: %s AVConferenceBasedScreenMirroring\n' "$airplay"; }
+coremedia=/Library/Preferences/com.apple.coremedia
+[ "$(/usr/bin/defaults read "$coremedia" wirelessdisplay_encoder_codec_type 2>/dev/null)" = avc1 ] ||
+    { /usr/bin/defaults write "$coremedia" wirelessdisplay_encoder_codec_type -string avc1 &&
+        printf 'project-links: %s wirelessdisplay_encoder_codec_type\n' "$coremedia"; }
 # Apple's template of the Data volume, which the System volume carries: an installation fills a new Data volume from it
 # (image/data-template.sh), and an update that replaced the System volume brings its own. Once for each system build, the
 # Data volume follows it. What System Integrity Protection keeps for Apple's installers alone (a template path that
