@@ -1447,6 +1447,7 @@ paths = [
   "kernel/patches/xnu-12377.121.6/local/arm64-hold-the-SoCCP-s-bus-path-asleep-until-it-parks-in-D3.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch",
   "kernel/patches/xnu-12377.121.6/local/arm64-vote-xo.lvl-on-at-every-wake-as-Linux-s-clk-rpmh-does.patch",
+  "kernel/patches/xnu-12377.121.6/local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch",
   "tests/kernel/test_rpmh_cache.c",
 ]
 run = '''
@@ -1469,6 +1470,8 @@ git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-the-SoCCP-gate-open-once-its-image-has-parked.patch"
 git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-vote-xo.lvl-on-at-every-wake-as-Linux-s-clk-rpmh-does.patch"
+git -C "$OUT/xnu" apply --include=osfmk/arm64/sm8750_rpmh.h \
+  "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch"
 ! grep -qE '^\+.*(SM8750_RSC_TCS_CMD_WAIT|0x20u.*wr32|"mxa\.lvl")' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-add-unified-SM8750-RPMh-transport-sleep-cache-and-TCS-.patch" || exit 1
 ! grep -qE '^\+.*(SM8750_RSC_TCS_CMD_WAIT|0x20u.*wr32|SM8750_RSC_CMD_STATUS_COMPL)' "$PWD/kernel/patches/xnu-12377.121.6/local/arm64-wait-for-fresh-IRQ-and-order-cleanup-in-RPMh-active-TC.patch" || exit 1
 ! grep -q '__builtin_memcpy' "$OUT/xnu/osfmk/arm64/sm8750_rpmh.h" || exit 1
@@ -1477,6 +1480,21 @@ grep -q '"xo\.lvl"' "$OUT/xnu/osfmk/arm64/sm8750_rpmh.h"
 grep -q '"nsp2\.lvl"' "$OUT/xnu/osfmk/arm64/sm8750_rpmh.h"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/arm64" tests/kernel/test_rpmh_cache.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "adsp-soccp-proxy"
+paths = [
+  "drivers/soc/power/Sm8750Power/Sm8750Adsp.cpp",
+  "drivers/soc/power/Sm8750Power/QcomRpmh.h",
+  "tests/kernel/test_soccp_proxy.cpp",
+]
+run = '''
+power=drivers/soc/power/Sm8750Power
+sed -n '/^bool soccpProxy(bool on) {$/,/^}$/p' "$power/Sm8750Adsp.cpp" > "$OUT/proxy.inc"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -I"$power" tests/kernel/test_soccp_proxy.cpp -o "$OUT/t"
 "$OUT/t"
 '''
 
@@ -1995,6 +2013,42 @@ git -C "$OUT/xnu" apply --include=osfmk/vm/vm_compressor_kva_policy.h \
   "$PWD/kernel/patches/xnu-12377.121.6/local/vm-restore-macos-swap-budget-and-kva-bounded-compressor.patch"
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$OUT/xnu/osfmk/vm" tests/kernel/test_vm_compressor_kva.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-fault-range"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/vm-lock-one-kernel-page-for-a-fault-in-a-map-of-larger-pages.patch",
+  "tests/kernel/test_fault_range.c",
+]
+run = '''
+printf 'static inline uint64_t lock_end(uint64_t vaddr, uint64_t fault_page_mask) { return %s; }\n' \
+  "$(sed -n 's/^+\t\t *\(vaddr + .*\), flags);$/\1/p' \
+     kernel/patches/xnu-12377.121.6/local/vm-lock-one-kernel-page-for-a-fault-in-a-map-of-larger-pages.patch)" > "$OUT/range.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/kernel/test_fault_range.c -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "kernel-page-ends"
+paths = [
+  "kernel/patches/xnu-12377.121.6/local/vm-end-what-programs-map-on-a-page-of-theirs.patch",
+  "kernel/patches/xnu-12377.121.6/local/ubc-read-zeros-after-a-file-s-end-in-the-process-s-last-page.patch",
+  "kernel/patches/xnu-12377.121.6/local/vm-keep-copies-between-maps-to-the-pages-of-each.patch",
+  "tests/kernel/test_page_ends.c",
+]
+run = '''
+for f in vm_map_enter_fill_last_page vnode_pagein_after_end vm_map_copy_trim_to_target; do
+  sed -n "/^+$f($/,/^+}$/p" \
+    kernel/patches/xnu-12377.121.6/local/vm-end-what-programs-map-on-a-page-of-theirs.patch \
+    kernel/patches/xnu-12377.121.6/local/ubc-read-zeros-after-a-file-s-end-in-the-process-s-last-page.patch \
+    kernel/patches/xnu-12377.121.6/local/vm-keep-copies-between-maps-to-the-pages-of-each.patch \
+    | sed 's/^+//; 1s/^/static '"$([ $f = vnode_pagein_after_end ] && echo bool || echo void)"' /'
+done > "$OUT/ends.h"
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" tests/kernel/test_page_ends.c -o "$OUT/t"
 "$OUT/t"
 '''
 

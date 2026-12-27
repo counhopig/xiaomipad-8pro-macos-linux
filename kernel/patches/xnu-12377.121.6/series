@@ -166,3 +166,11 @@ local/iokit-walk-provider-chain-in-PMRegisterDevice.patch
 local/vm-preserve-transient-shared-cache-page-faults.patch
 local/arm64-wake-the-reader-of-the-ramoops-console-ring.patch
 local/arm64-let-a-driver-hold-a-wake-interrupt-line-while-awake.patch
+local/arm64-keep-a-rail-s-proxy-votes-when-the-HLOS-votes-again.patch
+local/vm-lock-one-kernel-page-for-a-fault-in-a-map-of-larger-pages.patch
+local/vm-give-64-bit-processes-16-KiB-pages-again.patch
+local/vm-keep-madvise-and-mincore-to-the-pages-their-callers-mean.patch
+local/vm-show-user-space-one-page-size.patch
+local/vm-end-what-programs-map-on-a-page-of-theirs.patch
+local/ubc-read-zeros-after-a-file-s-end-in-the-process-s-last-page.patch
+local/vm-keep-copies-between-maps-to-the-pages-of-each.patch

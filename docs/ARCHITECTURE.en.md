@@ -28,7 +28,7 @@ Partitions: Android (16 GiB) │ Linux (optional) │ macOS: ESP · NVRAM · sys
 
 ## Repository layout and where changes go
 
-The stock boot chain (XBL / TZ / Gunyah → unlocked ABL) stays unmodified; Gunyah stays at EL2, so this system runs a 4 KiB-page XNU kernel built from published source at EL1. Each layer and type of change belongs in one place:
+The stock boot chain (XBL / TZ / Gunyah → unlocked ABL) stays unmodified; Gunyah stays at EL2, so this system runs a 4 KiB-page XNU kernel built from published source at EL1. The kernel uses 4 KiB pages for faults and exposes 16 KiB pages to 64-bit processes through their maps, the commpage and VM statistics. Each layer and type of change belongs in one place:
 
 | Layer / change | Location | Boundary and notes |
 | --- | --- | --- |
