@@ -43,6 +43,8 @@ static struct {
     int refuse_attach, ignore_attach, refuse_open, refuse_send;
     int next2_error[4], next2_errors;
     uint32_t attached;                 /* the process id */
+    int channel_waiting;
+    int reconnecting;                  /* keep the service parked until both channel updates are visible */
     int waiting;                       /* a next2 is in: its fields below */
     uint64_t ctx;
     uint32_t prev_ctx, prev_length, in_capacity;
@@ -67,6 +69,7 @@ static void op_trace(void *x, const char *line)
     CHECK(!strncmp(line, "[sensors] ", 10) && n < 240);
     pthread_mutex_lock(&lock);
     if (logused + n + 2 < sizeof logbuf) {memcpy(logbuf + logused, line, n); logused += n; logbuf[logused++] = '\n'; logbuf[logused] = 0;}
+    pthread_cond_broadcast(&turn);
     pthread_mutex_unlock(&lock);
 }
 static void dump_log(void) {fprintf(stderr, "---- log (end) ----\n%s", logused > 4000 ? logbuf + logused - 4000 : logbuf);}
@@ -118,13 +121,22 @@ static void op_free(void *x, void *p, uint32_t bytes) {
 }
 
 /* The clock runs on while the service waits for something that is no next2; a next2 waits for the DSP's turn. */
+static int parked;                     /* the service sleeps in a next2: it has read the clock */
 static void op_wait(void *x, uint32_t ms)
 {
     (void)x;
     pthread_mutex_lock(&lock);
     if (dsp.waiting) {
+        parked = 1;
+        pthread_cond_broadcast(&turn);
         pthread_cond_wait(&turn, &lock);
+        parked = 0;
     } else {
+        if (core.status.stage == SsrStChannel) {
+            dsp.channel_waiting = 1;
+            pthread_cond_broadcast(&turn);
+            while (dsp.reconnecting && !link_stop) pthread_cond_wait(&turn, &lock);
+        }
         __atomic_fetch_add(&now_ms, (uint64_t)ms, __ATOMIC_RELEASE);
     }
     pthread_mutex_unlock(&lock);
@@ -566,6 +578,7 @@ static void start(int pack)
     logbuf[0] = 0;
     link_stop = 0;
     service_stopped = 0;
+    parked = 0;
     ssr_core_init(&core, &ops, &cfg);
 }
 
@@ -574,9 +587,9 @@ static void finish(pthread_t thread)
     pthread_mutex_lock(&lock);
     link_stop = 1;
     dsp.waiting = 0;
-    pthread_mutex_unlock(&lock);
     ssr_core_channel(&core, 0);
     pthread_cond_broadcast(&turn);
+    pthread_mutex_unlock(&lock);
     pthread_join(thread, 0);
 }
 
@@ -588,8 +601,8 @@ static void bring_up(void)
     dsp.refuse_attach = 2;
     dsp.ignore_attach = 1;
     pack_not_yet = 3;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2());
     /* the order, the process, and the first next2 answering nothing: ctx 0, result -1 */
     CHECK(dsp.attaches == 4 && dsp.attached == PROCESS && dsp.opens == 1 && dsp.registers == 1 && dsp.closes == 1 && dsp.inits == 1);
@@ -812,18 +825,20 @@ static void bring_up(void)
     CHECK(std_fopen("/sys/devices/soc0/soc_id", "r", &fd) == 0);
     pthread_mutex_lock(&lock);
     const uint32_t attaches = dsp.attaches;
+    dsp.channel_waiting = 0;
+    dsp.reconnecting = 1;
     dsp.waiting = 0;
     ssr_core_channel(&core, 0);
     pthread_cond_broadcast(&turn);
+    while (!dsp.channel_waiting && !service_stopped) pthread_cond_wait(&turn, &lock);
     pthread_mutex_unlock(&lock);
-    for (;;) {
-        pthread_mutex_lock(&lock);
-        const int done = core.status.stage == SsrStChannel;
-        pthread_mutex_unlock(&lock);
-        if (done) break;
-    }
+    CHECK(core.status.stage == SsrStChannel);
     CHECK(logged("channel went away"));
     ssr_core_channel(&core, 1);
+    pthread_mutex_lock(&lock);
+    dsp.reconnecting = 0;
+    pthread_cond_broadcast(&turn);
+    pthread_mutex_unlock(&lock);
     CHECK(await_next2());
     CHECK(dsp.attaches == attaches + 1 && dsp.prev_ctx == 0 && dsp.prev_result == -1);
     CHECK(std_fread(fd, 4, &got, &eof) == SSR_EBADPARM);
@@ -846,8 +861,8 @@ static void failures(void)
     pthread_t thread;
     /* no pack: the service still serves, every open fails and the paths are logged */
     start(0);
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2() && logged("no file pack (no such file)"));
     uint32_t fd = 0;
     CHECK(std_fopen_env("ADSP_LIBRARY_PATH", "/vendor/etc/sensors/sns_reg_config", "r", &fd) == SSR_EFAILED);
@@ -858,8 +873,8 @@ static void failures(void)
     start(0);
     pack_answer = SsrPackOk;
     pack_not_yet = 1 << 30;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2() && logged("no file pack (the Data volume never came)"));
     pack_not_yet = 0;
     finish(thread);
@@ -867,16 +882,16 @@ static void failures(void)
     /* a truncated pack: refused, the same */
     start(1);
     pack_length -= 1;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2() && logged("no file pack (not a pack, or truncated)"));
     finish(thread);
 
     /* the attach never taken: stopped after two minutes of tries */
     start(1);
     dsp.refuse_attach = 1 << 30;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     pthread_join(thread, 0);
     CHECK(core.status.stage == -SsrStAttach && dsp.attaches == 120 && logged("FAIL st=-4 err=32768 the sensors PD never took the attach"));
     CHECK(dsp.releases == 0 && core.status.release == SSR_RELEASE_NONE);   /* never attached: nothing to release */
@@ -885,8 +900,8 @@ static void failures(void)
     start_deadline = 60000;
     start(1);
     dsp.refuse_open = 1 << 30;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     pthread_join(thread, 0);
     CHECK(core.status.stage == -SsrStRegister && dsp.opens == 16 && logged("dlerr=7 dlopen failed"));
     CHECK(dsp.releases == 1 && core.status.release == SSR_RELEASE_DONE);
@@ -895,24 +910,24 @@ static void failures(void)
     start_deadline = 0;
     start(1);
     dsp.refuse_open = 1 << 30;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     pthread_join(thread, 0);
     CHECK(core.status.stage == -SsrStRegister && dsp.opens < 16 && dsp.releases == 1 && logged("the listener was not up within the deadline"));
 
     /* sends refused: an attach is counted as a try */
     start(1);
     dsp.refuse_send = 3;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2() && logged("attach not sent value=0 tries=3") && dsp.attached == PROCESS);
     finish(thread);
 
     /* another context bank: in every address */
     expected_bank = 3;
     start(1);
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2() && logged("bank=3"));
     finish(thread);
     expected_bank = SSR_CONTEXT_BANK;
@@ -920,8 +935,8 @@ static void failures(void)
     /* the required stream refused: stopped before the first message */
     start(1);
     prepare_error = -16;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     pthread_join(thread, 0);
     prepare_error = 0;
     CHECK(core.status.stage == -SsrStSmmu && core.status.error == -16 && dsp.messages == 0 && logged("FAIL st=-3 err=-16"));
@@ -931,8 +946,8 @@ static void failures(void)
         uint32_t saved_live = alloc_live, saved_frees = alloc_frees;
         fail_pack_read_after = 1;  /* header succeeds, table read fails */
         start(1);
-        pthread_create(&thread, 0, service, 0);
         ssr_core_channel(&core, 1);
+        pthread_create(&thread, 0, service, 0);
         CHECK(await_next2() && logged("table unreadable"));
         CHECK(alloc_live == saved_live && alloc_frees == saved_frees + 1);
         finish(thread);
@@ -950,8 +965,8 @@ static void failures(void)
             start(1);
             pack_bytes = copy;
             pack_length = orig_len;
-            pthread_create(&thread, 0, service, 0);
             ssr_core_channel(&core, 1);
+            pthread_create(&thread, 0, service, 0);
             CHECK(await_next2() && logged("bad table"));
             CHECK(alloc_live == saved_live && alloc_frees == saved_frees + 1);
             finish(thread);
@@ -978,8 +993,8 @@ static void rationing(void)
     start_log = 1;
     start(1);
     start_log = 2;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2());
     uint32_t fd = 0;
     for (unsigned i = 0; i < 200; ++i) {
@@ -988,15 +1003,12 @@ static void rationing(void)
     }
     CHECK(count_lines("rpc open /sys") == 32 && count_lines("rpc missing /no") == 64 && core.status.opens == 200 && core.status.missing == 200);
     CHECK(!logged("rpc quiet"));
-    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
     pthread_mutex_lock(&lock);
+    while (!parked && !service_stopped) pthread_cond_wait(&turn, &lock);
+    __atomic_fetch_add(&now_ms, 11000, __ATOMIC_RELEASE);
     pthread_cond_broadcast(&turn);
+    while (!strstr(logbuf, "rpc quiet") && !service_stopped) pthread_cond_wait(&turn, &lock);
     pthread_mutex_unlock(&lock);
-    while (!logged("rpc quiet")) {
-        pthread_mutex_lock(&lock);
-        pthread_cond_broadcast(&turn);
-        pthread_mutex_unlock(&lock);
-    }
     CHECK(logged("rpc quiet calls=") && logged("opens=200 missing=200"));
     finish(thread);
 }
@@ -1007,8 +1019,8 @@ static void fuzz(void)
     pthread_t thread;
     uint32_t seed = 0x1234567;
     start(1);
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2());
     const uint32_t rounds = getenv("SENSORS_FUZZ") ? (uint32_t)atoi(getenv("SENSORS_FUZZ")) : 60000;
     for (uint32_t round = 0; round < rounds; ++round) {
@@ -1168,8 +1180,8 @@ static void tool_pack(const char *path)
     pack_bytes = bytes;
     pack_length = (uint32_t)n;
     pack_answer = SsrPackOk;
-    pthread_create(&thread, 0, service, 0);
     ssr_core_channel(&core, 1);
+    pthread_create(&thread, 0, service, 0);
     CHECK(await_next2() && logged("pack entries=") && logged("libraries=/vendor/dsp/sensors;/x"));
     uint32_t fd = 0, got = 0, eof = 0;
     CHECK(std_fopen("/vendor/etc/sensors/sns_reg_config", "r", &fd) == 0 && std_fread(fd, 64, &got, &eof) == 0 && got == 10);
