@@ -44,6 +44,7 @@ void *pcmAt(unsigned offset);
 void dmaClean(void *address, unsigned bytes);
 void dmaInvalidate(void *address, unsigned bytes);
 bool ampsProbe();
+void releaseAmpPreset();
 int ampsOn(void *);
 int ampsOff(void *);
 bool tdmPins(bool enable);

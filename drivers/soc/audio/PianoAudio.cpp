@@ -520,6 +520,7 @@ void worker(void *,wait_result_t) {
                 releasePlaybackHardware();
                 started=false;
             }
+            releaseAmpPreset();
             IOLockLock(l);
             available=false;
             inputAvailable=false;

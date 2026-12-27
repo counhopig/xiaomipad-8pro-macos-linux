@@ -68,15 +68,18 @@ void audio_sha256(const void *data, uint32_t length, uint8_t digest[32])
 }
 
 /* ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e */
-const uint8_t audio_preset_sha256[32] = {0xab, 0x06, 0x0b, 0x84, 0x76, 0x06, 0x5b, 0xd7, 0x89, 0xf3, 0x27, 0xf7, 0xf8, 0xe7, 0x24, 0xa2,
-                                         0xe1, 0x7d, 0x94, 0xe9, 0x3a, 0x85, 0xe2, 0xe8, 0xaa, 0x4b, 0x49, 0x54, 0xce, 0x88, 0xb9, 0x0e};
-
 int audio_preset_is_stock(const uint8_t *data, uint32_t size)
 {
-    uint8_t d[32];
+    static const uint32_t words[8] = {
+        0xab060b84, 0x76065bd7, 0x89f327f7, 0xf8e724a2,
+        0xe17d94e9, 0x3a85e2e8, 0xaa4b4954, 0xce88b90e
+    };
+    AudioSha256 state;
+    uint8_t digest[32];
     if (!data || size != AUDIO_PRESET_BYTES) return 0;
-    audio_sha256(data, size, d);
-    unsigned diff = 0;
-    for (unsigned i = 0; i < 32; ++i) diff |= d[i] ^ audio_preset_sha256[i];
-    return diff == 0;
+    audio_sha256_init(&state);
+    audio_sha256_update(&state, data, size);
+    audio_sha256_final(&state, digest);
+    for (unsigned i = 0; i < 8; ++i) if (state.h[i] != words[i]) return 0;
+    return 1;
 }

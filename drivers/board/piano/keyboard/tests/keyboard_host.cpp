@@ -16,6 +16,7 @@
 #include "CmdDb.h"
 #include "HidDescriptors.h"
 #include "CoverPower.h"
+#include "CoverResources.h"
 #include "HallSim.h"
 #include "PianoIrq.h"
 #include "PianoBacklightClient.h"
@@ -2177,6 +2178,45 @@ static void testCoverDeadlines()
   CHECK(cp.nextDeadlineMs() == 94000);
 }
 
+static void testWorkerTeardown()
+{
+  struct Shared {
+    volatile uint32_t claimed;
+    volatile uint32_t gpio1[4];
+  };
+  struct Policy {
+    unsigned refs = 1;
+    void release() { CHECK(refs == 1); --refs; }
+  };
+  struct Pin {
+    Shared *s;
+    unsigned slot;
+    bool ok;
+    uint32_t expectedMask;
+    void mask() {
+      CHECK(s->claimed == expectedMask);
+      CHECK(s->gpio1[slot] != 0);
+    }
+  };
+  // The optional pins can fail independently. Slot 3 may belong to another driver.
+  for (unsigned claims : {0u, 1u, 3u, 5u, 7u, 15u}) {
+    Shared shared{claims, {claims & 1 ? 98u : 0u, claims & 2 ? 96u : 0u,
+                           claims & 4 ? 81u : 0u, claims & 8 ? 163u : 0u}};
+    Pin data{&shared, 0, bool(claims & 1), claims & ~6u};
+    Pin status{&shared, 1, bool(claims & 2), claims & ~4u};
+    Pin hall{&shared, 2, bool(claims & 4), claims};
+    Policy policy;
+    Policy *held = &policy;
+    cover::releaseResources(data, status, hall, held);
+    cover::releaseResources(data, status, hall, held);
+    CHECK(!held && policy.refs == 0);
+    CHECK(!data.ok && !status.ok && !hall.ok);
+    CHECK(shared.claimed == (claims & 8u));
+    CHECK(!shared.gpio1[0] && !shared.gpio1[1] && !shared.gpio1[2]);
+    CHECK(shared.gpio1[3] == (claims & 8 ? 163u : 0u));
+  }
+}
+
 int main(int argc, char **argv)
 {
   if (argc == 2 && !std::strcmp(argv[1], "--osk-trace")) {
@@ -2189,6 +2229,7 @@ int main(int argc, char **argv)
     if (!std::strcmp(argv[i], "--no-firmware")) noFirmware = true;
     else firmware = argv[i];
   }
+  testWorkerTeardown();
   testCommands();
   testImage(firmware ? firmware : "", noFirmware || !firmware);
   testFrames();

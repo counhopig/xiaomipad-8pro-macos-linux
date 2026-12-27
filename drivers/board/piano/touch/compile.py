@@ -62,7 +62,7 @@ def generate_firmware_source() -> Path:
         else:
             if not no_fw:
                 print(
-                    f'Warning: {src} not present: building PianoTouch without {name} firmware (size 0)',
+                    f'Warning: {src} not present: building PianoTouch for ESP {name} firmware',
                     file=sys.stderr,
                 )
             dst.unlink(missing_ok=True)
@@ -115,6 +115,9 @@ def detect_latency_hold() -> int:
 
 def main() -> None:
     fw_c = generate_firmware_source()
+    runpy.run_path(str(REPO / 'drivers/common/fat/esp_pin.py'))['emit'](
+        GEN_DIR, [(panel + 'Pin', f'novatek_nt36532_piano_fw_{panel}.bin', size, sha)
+                  for panel, size, sha in PINNED_FIRMWARE])
     generate_calibration_header()
     hold = detect_latency_hold()
     print(f'PianoTouch: PIANO_TOUCH_LATENCY_HOLD={hold}', file=sys.stderr)
@@ -122,7 +125,7 @@ def main() -> None:
     drivers = runpy.run_path(str(REPO / 'tools/build-support/drivers.py'))
     drivers['compile_driver'](
         'PianoTouch',
-        [LOCAL / 'PianoTouch.cpp', LOCAL / 'GeniSpi.c', fw_c],
+        [LOCAL / 'PianoTouch.cpp', LOCAL / 'GeniSpi.c', fw_c, REPO / 'drivers/common/fat/FatVolume.c'],
         [LOCAL, GEN_DIR, drivers['INCLUDE']],
         ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1', f'PIANO_TOUCH_LATENCY_HOLD={hold}'],
         descriptor=LOCAL / 'PianoTouch.json',

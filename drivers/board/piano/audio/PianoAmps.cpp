@@ -12,13 +12,7 @@
 #include "AudioSafety.h"
 #include "AudioSha256.h"
 #if !PIANO_FS19XX_EMBEDDED_PRESET
-#include "AudioPreset.h"
-#include "FatVolume.h"
-
-extern "C" {
-int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks);
-int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst);
-}
+#include "EspPins.h"
 #endif
 
 namespace piano {
@@ -29,15 +23,6 @@ struct Pin {
     uint32_t ctl;
     uint32_t io;
 };
-
-#if !PIANO_FS19XX_EMBEDDED_PRESET
-struct Partition {
-    uint32_t lun;
-    uint64_t first;
-    uint64_t cached;
-    uint8_t block[4096];
-};
-#endif
 
 constexpr unsigned kI2cHalfUs = 3;
 constexpr unsigned kI2cStretchUs = 2000;
@@ -55,8 +40,7 @@ AudioChain gSafetyChain;
 bool gSafetyReady;
 
 #if !PIANO_FS19XX_EMBEDDED_PRESET
-uint8_t *gEspPreset;
-uint32_t gEspPresetBytes;
+espfw::Image gEspPreset;
 #endif
 
 void delayUs(void *, unsigned us) {
@@ -145,106 +129,19 @@ int ampReset(void *, unsigned slot, int release) {
 const Fs19xxBus kFsBus = {nullptr, busTransfer, sleepUs};
 const AudioAmpsIo kAmpsIo = {nullptr, &kFsBus, ampReset, busDone};
 
-#if !PIANO_FS19XX_EMBEDDED_PRESET
-int partitionRead(void *context, uint64_t offset, void *to, size_t length) {
-    auto *p = static_cast<Partition *>(context);
-    auto *out = static_cast<uint8_t *>(to);
-    while (length) {
-        const uint64_t lba = offset / 4096u;
-        const size_t within = size_t(offset % 4096u);
-        if (p->cached != lba) {
-            p->cached = ~0ull;
-            if (!native_ufs_part_read(p->lun, p->first + lba, 1, p->block)) return -1;
-            p->cached = lba;
-        }
-        const size_t take = (4096u - within) < length ? (4096u - within) : length;
-        memcpy(out, p->block + within, take);
-        out += take;
-        offset += take;
-        length -= take;
-    }
-    return 0;
-}
-
-bool loadPresetFromEsp(const uint8_t **data, uint32_t *size) {
-    if (gEspPreset && gEspPresetBytes) {
-        *data = gEspPreset;
-        *size = gEspPresetBytes;
-        return true;
-    }
-    static const char *const kPartitions[] = {"macos_esp", "esp"};
-    static const char *const kPaths[] = {
-        "EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm",
-        "EFI/UniXNU/piano-fs19xx.fsm",
-        "EFI/DARWIN/piano-fs19xx.fsm",
-    };
-
-    uint32_t lun = 0;
-    uint64_t first = 0, blocks = 0;
-    const char *foundPart = nullptr;
-    for (const char *partName : kPartitions) {
-        if (native_ufs_part_find(partName, &lun, &first, &blocks)) {
-            foundPart = partName;
-            break;
-        }
-    }
-    if (!foundPart) {
-        IOLog("PianoAudio: FS19xx preset ESP partition not available yet\n");
-        return false;
-    }
-
-    auto *part = IOMallocType(Partition);
-    auto *vol = IOMallocType(FatVolume);
-    auto *buf = static_cast<uint8_t *>(IOMallocData(AUDIO_PRESET_MAX_BYTES));
-    bool loaded = false;
-    uint32_t loadedBytes = 0;
-
-    if (part && vol && buf) {
-        part->lun = lun;
-        part->first = first;
-        part->cached = ~0ull;
-        if (fat_mount(vol, blocks * 4096ull, partitionRead, part) == FatOk) {
-            for (const char *path : kPaths) {
-                uint32_t n = 0;
-                const int rc = audio_preset_load(vol, path, buf, AUDIO_PRESET_MAX_BYTES, &n);
-                if (rc == AP_OK) {
-                    loaded = true;
-                    loadedBytes = n;
-                    IOLog("PianoAudio: loaded FS19xx preset from %s:%s (%u bytes)\n", foundPart, path, n);
-                    break;
-                }
-            }
-            if (!loaded) {
-                IOLog("PianoAudio: FS19xx preset not found on %s (expected EFI/UniXNU/firmware/PianoAudio/fs19xx.fsm)\n",
-                      foundPart);
-            }
-        } else {
-            IOLog("PianoAudio: failed to mount FAT volume on %s\n", foundPart);
-        }
-    }
-
-    if (part) IOFreeType(part, Partition);
-    if (vol) IOFreeType(vol, FatVolume);
-    if (!loaded) {
-        if (buf) IOFreeData(buf, AUDIO_PRESET_MAX_BYTES);
-        return false;
-    }
-
-    gEspPreset = buf;
-    gEspPresetBytes = loadedBytes;
-    *data = gEspPreset;
-    *size = gEspPresetBytes;
-    return true;
-}
-#endif
-
 bool acquirePreset(const uint8_t **data, uint32_t *size) {
 #if PIANO_FS19XX_EMBEDDED_PRESET
     *data = piano_fs19xx_preset_bytes;
     *size = piano_fs19xx_preset_size;
     return true;
 #else
-    return loadPresetFromEsp(data, size);
+    if (!gEspPreset.load(presetPin, nullptr, true)) {
+        IOLog("PianoAudio: missing or invalid ESP amplifier preset\n");
+        return false;
+    }
+    *data = gEspPreset.data;
+    *size = gEspPreset.bytes;
+    return true;
 #endif
 }
 
@@ -267,6 +164,12 @@ bool initBus() {
 }
 
 }  // namespace
+
+void releaseAmpPreset() {
+#if !PIANO_FS19XX_EMBEDDED_PRESET
+    gEspPreset.reset();
+#endif
+}
 
 bool tdmPins(bool enable) {
     if (!enable) {

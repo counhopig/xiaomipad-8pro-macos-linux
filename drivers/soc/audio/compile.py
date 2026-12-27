@@ -33,7 +33,7 @@ if 'PianoAudio' in targets:
     subprocess.run([sys.executable, board_audio/'fs19xx-preset.py', work/'Fs19xxPresetData.h'], check=True)
     soc_sources = [local/'audio'/n for n in ('PianoAudio.cpp', 'PcmDma.cpp', 'HardwareJobs.cpp', 'CapturePipeline.cpp')]
     board_sources = [board_audio/n for n in ('PianoAmps.cpp', 'PianoCapture.cpp', 'Fs19xx.c', 'AudioAmps.c',
-                     'AudioSha256.c', 'AudioSafety.c', 'AudioVa.c', 'AudioPreset.c')]
+                     'AudioSha256.c', 'AudioSafety.c', 'AudioVa.c')]
     drivers['compile_driver']('PianoAudio', [*soc_sources, *board_sources, common/'fat/FatVolume.c',
                               *(audio/n for n in ('Sm8750Gpr.c', 'Sm8750AudioReach.c', 'AudioSequence.c'))],
                               [board_audio, local/'audio', local/'audio-input', audio, *deps, adsp],

@@ -59,8 +59,8 @@ const char *audio_preset_error(int error)
     case AudioPresetOk: return "ok";
     case AudioPresetMissing: return "no preset";
     case AudioPresetTooBig: return "larger than 64 KiB";
-    case AudioPresetNotStock: return "not the stock fs19xx.fsm (size or SHA-256 differ; piano-audio-preset-any=1 takes it)";
-    case AudioPresetBadContainer: return "not a valid fs19xx.fsm container";
+    case AudioPresetNotStock: return "stock preset size or SHA-256 mismatch";
+    case AudioPresetBadContainer: return "invalid FS19xx preset container";
     default: return "?";
     }
 }

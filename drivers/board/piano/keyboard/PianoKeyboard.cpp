@@ -129,6 +129,8 @@
 #include <IOKit/IOMessage.h>
 #include <libkern/c++/OSBoolean.h>
 #include <PianoPowerContract.h>
+#include "EspPins.h"
+#include "CoverResources.h"
 #include <Sm8750SharedLocks.h>
 #include <PianoDisplayFollow.h>
 #include <PianoPerfInput.h>   // the input boost's event to PianoThermal (2026-11-22)
@@ -725,12 +727,14 @@ class PianoKeyboard : public IOService {
   // power (CoverPower.h): the closed-cover gate, the MCU following the display, PianoPolicy's and NativeGopDisplay's services
   InputGate fGate;
   CoverPower fCover;
-  IOService *fPolicy = nullptr, *fDisplay = nullptr;   // found by class, kept (kexts of the collection never unload)
+  IOService *fPolicy = nullptr, *fDisplay = nullptr;   // retained until worker exit
   IONotifier *fDisplayInterest = nullptr;
   pianopower::DarkPoller fDetachedDark;
   volatile uint32_t fDisplayChanged = 0;
   uint64_t fPolicyLookupMs = 0, fDisplayLookupMs = 0, fDisplayReadMs = 0;
   // system sleep: the serving thread parks between kOff and kOn
+  espfw::Image fFirmware;
+  bool fStopping = false;
   IOLock *fSleepLock = nullptr;
   volatile bool fServing = false;
   bool fSleepWanted = false, fParked = false;
@@ -787,6 +791,8 @@ class PianoKeyboard : public IOService {
 public:
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
+  void free() override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
 };
 
@@ -863,7 +869,9 @@ bool PianoKeyboard::start(IOService *provider)
   if (gArgs.hallSim) registerHallSim();
   fSleepLock = IOLockAlloc();
   thread_t thread = nullptr;
+  retain();
   if (!fSleepLock || kernel_thread_start(threadMain, this, &thread) != KERN_SUCCESS) {
+    release();
     stage(-1, "kernel_thread_start");
     return true;   // stays attached and does nothing more
   }
@@ -874,9 +882,37 @@ bool PianoKeyboard::start(IOService *provider)
   return true;
 }
 
+void PianoKeyboard::stop(IOService *provider)
+{
+  __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  if (fSleepLock) {
+    IOLockLock(fSleepLock);
+    IOLockWakeup(fSleepLock, &fSleepWanted, false);
+    IOLockUnlock(fSleepLock);
+    kickServe();
+  }
+  IOService::stop(provider);
+}
+
+void PianoKeyboard::free()
+{
+  if (fSleepLock) IOLockFree(fSleepLock);
+  IOService::free();
+}
+
 void PianoKeyboard::threadMain(void *self, wait_result_t)
 {
-  static_cast<PianoKeyboard *>(self)->run();
+  auto *keyboard = static_cast<PianoKeyboard *>(self);
+  keyboard->run();
+  __atomic_store_n(&keyboard->fServing, false, __ATOMIC_RELEASE);
+  __atomic_store_n(&keyboard->fIrqLive, false, __ATOMIC_RELEASE);
+  keyboard->fHallIrqLive = keyboard->fStatusIrqLive = false;
+  keyboard->fDetachedDark.stop();
+  if (keyboard->fDisplayInterest) keyboard->fDisplayInterest->remove();
+  OSSafeReleaseNULL(keyboard->fDisplay);
+  cover::releaseResources(keyboard->fPin, keyboard->fStatusPin, keyboard->fHallPin, keyboard->fPolicy);
+  keyboard->fFirmware.reset();
+  keyboard->release();
 }
 
 bool PianoKeyboard::step(int32_t n, const char *what)
@@ -892,8 +928,15 @@ bool PianoKeyboard::step(int32_t n, const char *what)
 void PianoKeyboard::run()
 {
   if (!step(1, "survey (read only): pins, hall sensor, rails, RSC")) return;
+  if (piano_keyboard_firmware_size) {
+    fFirmware.data = piano_keyboard_firmware;
+    fFirmware.bytes = uint32_t(piano_keyboard_firmware_size);
+  } else if (!fFirmware.load(mcuPin, &fStopping)) {
+    stage(-5, "firmware: missing or invalid ESP cover image");
+  }
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
   survey();
-  const bool served = step(2, "pins: reset/sleep low (asserted), gpio56/57/97/95 GPIO inputs") && setupPins() &&
+  const bool served = fFirmware.data && step(2, "pins: reset/sleep low (asserted), gpio56/57/97/95 GPIO inputs") && setupPins() &&
                       step(3, "rails: RPMh votes L11B 1.8 V then L14B 3.3 V") && setupRails() &&
                       step(4, "power-on: reset released, boot ROM 500 ms, sleep released 50 ms; boot ROM id and state") && powerOn() &&
                       step(5, "firmware: header, data blocks, verify, boot") && loadFirmware() &&
@@ -905,6 +948,7 @@ void PianoKeyboard::run()
   const bool ready = served && (gArgs.level < 2 || publish());
   setProperty("piano-keyboard-stage", uint64_t(uint32_t(piano_keyboard_stage)), 32);
   if (!ready) {
+    fFirmware.reset();
     hallOnly();
     return;
   }
@@ -946,8 +990,8 @@ void PianoKeyboard::survey()
     }
   }
   uint32_t code = 0;
-  const int image = imageCheck(piano_keyboard_firmware, uint32_t(piano_keyboard_firmware_size), &code);
-  note("firmware: %llu bytes, %s (code %u bytes, %u blocks)", (unsigned long long)piano_keyboard_firmware_size,
+  const int image = imageCheck(fFirmware.data, fFirmware.bytes, &code);
+  note("firmware: %llu bytes, %s (code %u bytes, %u blocks)", (unsigned long long)fFirmware.bytes,
        image ? "NOT usable" : "image checks pass", code, (code + kDataChunk - 1) / kDataChunk);
 }
 
@@ -1176,7 +1220,7 @@ void PianoKeyboard::hallOnly()
   note("hall: polled every %u ms without the keyboard (the bring-up stopped at step %d)", fPoll.config().hallMs, piano_keyboard_stage);
   fStartMs = nowMs();
   lidNotify(!fHall);
-  for (;;) {
+  while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
     const uint64_t now = nowMs();
     pollHall(now);
     pollHall2(now);
@@ -1284,13 +1328,14 @@ bool PianoKeyboard::loadFirmware()
 {
   const uint64_t t0 = nowMs();
   uint32_t code = 0;
-  const int checked = imageCheck(piano_keyboard_firmware, uint32_t(piano_keyboard_firmware_size), &code);
+  const int checked = imageCheck(fFirmware.data, fFirmware.bytes, &code);
   if (checked) {
-    note("firmware: image check %d (-1 size, -2 magic, -3 code size, -4 code sum); built without MCU_Upgrade.bin?", checked);
+    note("firmware: image check %d (-1 size, -2 magic, -3 code size, -4 code sum)", checked);
     stage(-5, "firmware: no usable image");
     return false;
   }
-  headerCommand(fWire, piano_keyboard_firmware, code);
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return false;
+  headerCommand(fWire, fFirmware.data, code);
   I2c r = fBus.write(kAddress, fWire, kHeaderWire);
   IOSleep(3);
   const int header = r == I2c::ok && romWrite(kRomState) ? romRead() : -1;
@@ -1301,7 +1346,8 @@ bool PianoKeyboard::loadFirmware()
   }
   unsigned blocks = 0;
   for (uint32_t offset = 0; offset < code; ++blocks) {
-    const unsigned n = dataCommand(fWire, piano_keyboard_firmware, code, offset);
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return false;
+    const unsigned n = dataCommand(fWire, fFirmware.data, code, offset);
     r = fBus.write(kAddress, fWire, kDataWire);
     IOSleep(3);
     if (r != I2c::ok) {
@@ -1844,7 +1890,7 @@ bool PianoKeyboard::waitForEdge(uint32_t ms, bool detached)
   const bool statusArm = fIrqLive && fStatusIrqLive && fStatusPin.live();
   if (fIrqLive && fPin.live() && ms) {
     const uint32_t seen = fPin.gen();
-    if (__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return false;
     fPin.arm();
     if (hallArm) fHallPin.arm();
     if (statusArm) fStatusPin.arm();
@@ -1854,7 +1900,7 @@ bool PianoKeyboard::waitForEdge(uint32_t ms, bool detached)
     fPin.mask();   // the handler masked it already when it fired; after a timeout or a kick it is still armed
     if (!woke && fPin.gen() != seen) woke = true;   // the edge came between the timeout and the mask
   } else if (ms) {
-    if (__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return false;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || __atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) return false;
     fPollWake.wait(polledSeen, ms);
   }
   const bool hallEdge = hallArm && fHallPin.latched();
@@ -1914,9 +1960,10 @@ void PianoKeyboard::serve()
     static_cast<PianoKeyboard *>(context)->kickServe();
   }, this);
   bool edge = waitForEdge(0);
-  for (;;) {
+  while (!__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) {
     if (__atomic_load_n(&fSleepWanted, __ATOMIC_ACQUIRE)) {   // a system sleep: parked until the wake
       sleepPark();
+      if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
       edge = false;
     }
     uint64_t now = nowMs();
@@ -2197,7 +2244,7 @@ void PianoKeyboard::sleepPark()
   IOLockLock(fSleepLock);
   fParked = true;
   IOLockWakeup(fSleepLock, &fParked, false);
-  while (fSleepWanted) IOLockSleep(fSleepLock, &fSleepWanted, THREAD_UNINT);
+  while (fSleepWanted && !__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) IOLockSleep(fSleepLock, &fSleepWanted, THREAD_UNINT);
   fParked = false;
   IOLockUnlock(fSleepLock);
   // the wake: gpio95's latch read and cleared, its configuration as found, the hall and the display read again

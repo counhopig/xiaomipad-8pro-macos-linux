@@ -7,6 +7,7 @@ PianoAudio loads the verified stock preset from the tablet ESP at runtime via Na
 """
 import hashlib
 import os
+import runpy
 from pathlib import Path
 import struct
 import sys
@@ -72,7 +73,11 @@ def main() -> None:
     if len(sys.argv) != 2:
         raise SystemExit('Usage: fs19xx-preset.py OUTPUT_HEADER')
     repo = Path(__file__).resolve().parents[4]
-    emit_header(find_staged_preset(repo), Path(sys.argv[1]))
+    output = Path(sys.argv[1])
+    preset = None if os.environ.get('PIANO_FS19XX_EMBEDDED_PRESET') == '0' else find_staged_preset(repo)
+    emit_header(preset, output)
+    runpy.run_path(str(repo / 'drivers/common/fat/esp_pin.py'))['emit'](
+        output.parent, [('presetPin', 'fs19xx.fsm', STOCK_SIZE, STOCK_SHA256)])
 
 
 if __name__ == '__main__':

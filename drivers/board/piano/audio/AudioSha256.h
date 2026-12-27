@@ -22,7 +22,6 @@ void audio_sha256(const void *data, uint32_t length, uint8_t digest[32]);
 
 /* The stock preset foursemi/piano/fs19xx.fsm: 4348 bytes, sha256 ab060b84...b90e. */
 #define AUDIO_PRESET_BYTES 4348u
-extern const uint8_t audio_preset_sha256[32];
 /* 1 when data is that file. */
 int audio_preset_is_stock(const uint8_t *data, uint32_t size);
 

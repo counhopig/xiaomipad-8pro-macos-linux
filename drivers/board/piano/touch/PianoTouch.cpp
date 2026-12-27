@@ -124,6 +124,7 @@
 #include <pexpert/pexpert.h>
 #include <stdarg.h>
 #include "Nt36532.h"
+#include "EspPins.h"
 #include "TouchMatrix.h"
 #include "TouchTrack.h"
 #include "TouchGesture.h"
@@ -662,8 +663,8 @@ class PianoTouch : public IOService {
   bool fPinsQup = false, fPinsGpio = false, fIrqArmed = false;
   Chip fChip;
   Image fImage;
-  const uint8_t *fFw = nullptr;
-  uint32_t fFwBytes = 0;
+  espfw::Image fFirmware;
+  bool fStopping = false;
   const char *fFwName = "none";
   uint8_t *fFrame = nullptr;
   Matrix *fMatrix = nullptr;
@@ -798,6 +799,7 @@ public:
   using IOService::callPlatformFunction;
   IOService *probe(IOService *provider, SInt32 *score) override;
   bool start(IOService *provider) override;
+  void stop(IOService *provider) override;
   IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
   IOReturn setProperties(OSObject *properties) override;
   IOReturn setPowerState(unsigned long state, IOService *device) override;
@@ -947,7 +949,9 @@ bool PianoTouch::start(IOService *provider)
     return true;
   }
   thread_t thread = nullptr;
+  retain();   // only the worker releases the firmware, including a concurrent stop
   if (kernel_thread_start(threadMain, this, &thread) != KERN_SUCCESS) {
+    release();
     freeFrameBuffers();
     stage(-3, "kernel_thread_start");
     return true;   // stays attached and does nothing more
@@ -964,11 +968,20 @@ bool PianoTouch::start(IOService *provider)
   return true;
 }
 
+void PianoTouch::stop(IOService *provider)
+{
+  __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  fWake.kick();
+  IOService::stop(provider);
+}
+
 void PianoTouch::threadMain(void *self, wait_result_t)
 {
   PianoTouch *touch = static_cast<PianoTouch *>(self);
   touch->run();
+  touch->fFirmware.reset();
   touch->freeFrameBuffers();
+  touch->release();
 }
 
 void PianoTouch::freeFrameBuffers()
@@ -1037,7 +1050,7 @@ void PianoTouch::survey()
                   {"BOE", piano_touch_firmware_boe, &piano_touch_firmware_boe_size, piano_touch_firmware_boe_sha}};
   for (const auto &i : kImages) {
     if (!*i.size) {
-      note("firmware %s: not built in", i.name);
+      note("firmware %s: ESP verification deferred until panel identification", i.name);
       continue;
     }
     Image im;
@@ -1098,6 +1111,9 @@ void PianoTouch::run()
     return;
   }
   serve();
+  releaseIrq();
+  fMutedDark.stop();
+  fDisplayFollow.stop();
   __atomic_store_n(&fServing, false, __ATOMIC_RELEASE);   // setPowerState(off) no longer waits for a frame thread
 }
 
@@ -1425,7 +1441,7 @@ bool PianoTouch::identify()
 
 bool PianoTouch::firmware()
 {
-  if (!fFw) {
+  if (!fFirmware.data) {
     // lcd-id: GPIO input for one read (function 0, output off, pull and drive kept), then as it was.
     Pin &id = gPin[kLcdId];
     int panel = -1;
@@ -1437,17 +1453,25 @@ bool PianoTouch::firmware()
     }
     fPanel = panel == 1 ? kPanelBoe : panel == 0 ? kPanelCsot : kPanelUnknown;
     const bool boe = panel == 1;
-    fFw = boe ? piano_touch_firmware_boe : piano_touch_firmware_csot;
-    fFwBytes = uint32_t(boe ? piano_touch_firmware_boe_size : piano_touch_firmware_csot_size);
+    fFirmware.data = boe ? piano_touch_firmware_boe : piano_touch_firmware_csot;
+    fFirmware.bytes = uint32_t(boe ? piano_touch_firmware_boe_size : piano_touch_firmware_csot_size);
+    if (!fFirmware.bytes) {
+      fFirmware.data = nullptr;
+      if (!fFirmware.load(boe ? boePin : csotPin, &fStopping)) {
+        stage(-5, "firmware: missing or invalid ESP panel image");
+        return false;
+      }
+    }
     fFwName = boe ? "BOE" : "CSOT";
-    note("firmware: lcd-id gpio100 = %d: %s panel, image %u bytes%s", panel, fFwName, fFwBytes, panel < 0 ? " (pin did not map: CSOT)" : "");
-    if (!fFwBytes || parseImage(fFw, fFwBytes, fImage)) {
-      stage(-5, "firmware: no usable image for this panel (built without it? tooling/k27/build-native-piano-touch.sh)");
+    note("firmware: lcd-id gpio100 = %d: %s panel, image %u bytes%s", panel, fFwName, fFirmware.bytes, panel < 0 ? " (pin did not map: CSOT)" : "");
+    if (parseImage(fFirmware.data, fFirmware.bytes, fImage)) {
+      stage(-5, "firmware: invalid controller image for this panel");
       return false;
     }
   }
   const uint64_t t0 = nowMs();
-  const int rc = download(fChip, fImage, fFw, fFwBytes);
+  if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return false;
+  const int rc = download(fChip, fImage, fFirmware.data, fFirmware.bytes);
   ++fDownloads;
   note("firmware: download %u %s: attempt %u, stage %u (rc %d), %u bytes written, %llu ms; reset state %#04x after %u polls%s",
        fDownloads, rc ? "FAILED" : "done", fChip.attempt, fChip.stage, fChip.stageRc, fChip.written, (unsigned long long)(nowMs() - t0),
@@ -2324,7 +2348,7 @@ void PianoTouch::park()
   __atomic_store_n(&fParked, true, __ATOMIC_RELEASE);
   for (;;) {
     const uint32_t seen = fWake.now();
-    if (!__atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE)) break;
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE) || !__atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE)) break;
     waitParked(seen);
   }
   __atomic_store_n(&fParked, false, __ATOMIC_RELEASE);
@@ -2603,6 +2627,7 @@ void PianoTouch::serve()
   for (;;) {
     uint64_t now = nowMs();
     const uint32_t panelWakeSeen = fWake.now();
+    if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
     const PanelPark::State hold = fPanelPark.state();
     if (hold != PanelPark::released) {
       resetStorm(now);
