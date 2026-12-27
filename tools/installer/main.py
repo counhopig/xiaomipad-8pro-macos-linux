@@ -494,7 +494,7 @@ class Installer:
         self.work.mkdir(parents=True, exist_ok=True)
         encode(self.file('esp'), self.work / 'esp.sparse', first_lba=new.part('macos_esp').first)
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
-        self.sensor_pack()
+        sensor_sha256 = self.sensor_pack()
         self.identity_file()
         backup_dir = self.backup(live_sizes)
         if 'android' in systems:
@@ -515,6 +515,7 @@ class Installer:
             layout=self.args.layout,
             manifest_sha256=digest(self.bundle / 'install.json'),
             boot_bytes=live_sizes['boot_a']['bytes'],
+            sensor_pack_sha256=sensor_sha256,
             verified_boot_sha256=None,
             table=asdict(new),
             completed=[],
@@ -604,38 +605,80 @@ class Installer:
         zero_image(self.work / 'nvram-init.sparse', new.part('macos_nvram').size)
         if pending_boot:
             self.compose_boot_target(self.state['boot_bytes'])
-        if 'device-files:macos_esp' not in self.state['completed'] and not (self.work / 'sensors/piano-sensors.pack').is_file():
-            self.sensor_pack()
+        if 'device-files:macos_esp' not in completed:
+            expected = self.state.get('sensor_pack_sha256')
+            if expected is None:
+                # Older install states did not bind a capture to this transaction.
+                self.state['sensor_pack_sha256'] = self.sensor_pack()
+                self.save_state()
+            else:
+                sensors.staged_pack(self.work / 'sensors', expected)
         self.finish_install(new)
 
     def preview_sensor_read(self):
         self.preview('installer-device sensors')
-        self.preview('download /run/sensors/persist.tar -> ' + str(self.work / 'sensors/persist.tar'))
-        self.preview('sha256sum /run/sensors/persist.tar')
+        self.preview('download and verify /run/sensors/persist.tar and rom.tar when available')
         self.preview('make-piano-sensor-pack.py -> ' + str(self.work / 'sensors/piano-sensors.pack'))
 
     def sensor_pack(self):
-        """This tablet's sensor pack, built on the host from its persist registry and SoC identity; the RAM
-        environment mounts persist read-only and ends the read within its own deadline. None, with a warning,
-        when the pack cannot be built: macOS still installs and runs, without automatic brightness and rotation."""
+        """Return the digest of this run's private capture, or None if it could not be built."""
         stage = self.work / 'sensors'
         try:
-            text = self.channel.run('installer-device sensors', timeout=120)
-            shutil.rmtree(stage, ignore_errors=True)
-            stage.mkdir(parents=True)
-            self.channel.download('/run/sensors/persist.tar', stage / 'persist.tar')
-            need(digest(stage / 'persist.tar') == self.channel.run('sha256sum /run/sensors/persist.tar').split()[0],
-                 'Sensor registry transfer mismatch')
-            return sensors.build(text, stage)
-        except (RuntimeError, ValueError, tarfile.TarError) as error:
-            shutil.rmtree(stage, ignore_errors=True)
+            sensors.check_stage(stage)
+            stage.mkdir(mode=0o700, parents=True, exist_ok=True)
+            target = stage / PurePosixPath(sensors.PACK).name
+            target.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory(dir=stage) as private:
+                capture = Path(private)
+                # Keep the host's 120 s allowance around the Linux worker's 60 s deadline (717ac7a6).
+                text = self.channel.run('installer-device sensors', timeout=120)
+                for name in ('persist.tar', 'rom.tar'):
+                    remote = '/run/sensors/' + name
+                    if name == 'rom.tar' and self.channel.run(f'if [ -f {remote} ]; then echo present; fi') != 'present':
+                        need('ROM_ARCHIVE' not in text, 'Missing reported ROM archive')
+                        continue
+                    size = int(self.channel.run('stat -c %s ' + remote))
+                    need(0 < size <= sensors.stock.MAX_ARCHIVE, 'Sensor archive exceeds transfer limit')
+                    self.channel.download(remote, capture / name)
+                    tokens = self.channel.run('sha256sum ' + remote).split()
+                    need(tokens and re.fullmatch('[0-9a-f]{64}', tokens[0]), 'Invalid sensor archive checksum')
+                    need((capture / name).stat().st_size == size and digest(capture / name) == tokens[0],
+                         'Sensor archive transfer mismatch')
+                pack = sensors.build(text, capture, allow_unpinned_rom_sensors=getattr(
+                    self.args, 'allow_unpinned_rom_sensors', False))
+                checksum = digest(pack)
+                pack.replace(target)
+                return checksum
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired, tarfile.TarError) as error:
             print('WARNING No sensor pack was built: ' + ' '.join(str(error).split()), flush=True)
             print('WARNING macOS works without it, but automatic brightness and automatic rotation stay off. '
-                  'To add it later, run update with this bundle; it builds the pack when the ESP has none:', flush=True)
+                  'To repair it later, run update with this bundle:', flush=True)
             print('WARNING   ' + shlex.join(['python3', 'tools/install', 'update', '--serial', self.args.serial,
                                            '--bundle', str(self.bundle), '--work', '/path/to/new-private-work',
                                            '--execute']), flush=True)
             return None
+
+    def installed_sensor_pack(self, esp, backup):
+        """Check old packs structurally and newer ones against their whole-file digest too."""
+        if not esp.exists(sensors.PACK):
+            return False
+        path = '/run/esp/' + sensors.PACK
+        size = int(self.channel.run('stat -c %s ' + path))
+        if not 32 <= size <= sensors.stock.MAX_PACK:
+            return False
+        sensors.check_stage(backup)
+        local = esp.fetch(sensors.PACK, backup / 'piano-sensors.pack')
+        try:
+            actual = sensors.validate(local.read_bytes())
+        except ValueError:
+            return False
+        if not esp.exists(sensors.DIGEST):
+            # Never classify a visibly unfinished transaction as a sidecar-free legacy installation.
+            return not esp.exists(sensors.DIGEST + '.NEW') and not esp.exists(sensors.PACK + '.PREV')
+        if self.channel.run('stat -c %s ' + path + '.sha256') != '65':
+            return False
+        saved = esp.fetch(sensors.DIGEST, backup / 'piano-sensors.pack.sha256')
+        return saved.read_bytes() == (actual + '\n').encode()
 
     def identity_file(self):
         """The identity this installation writes to the ESP (tools/installer/identity.py), kept in --work/identity."""
@@ -720,16 +763,14 @@ class Installer:
         return menu if self.state.get('keep_android_linux') and menu.is_file() else None
 
     def device_files(self):
-        """This tablet's own ESP files, as (host file, ESP path): its identity, its sensor pack when one was built, and
-        the user's menu configuration when the installation keeps it."""
-        pack = self.work / 'sensors/piano-sensors.pack'
+        """The identity and any kept menu. The sensor generation is bound separately in install-state."""
         menu = self.kept_menu()
-        return ([(self.identity_file(), identity.FILE)] + ([(pack, sensors.PACK)] if pack.is_file() else []) +
-                ([(menu, MENU)] if menu else []))
+        return [(self.identity_file(), identity.FILE)] + ([(menu, MENU)] if menu else [])
 
     def preview_device_files(self, table):
         esp = CFG['disk'] + str(table.part('macos_esp').number)
         files = [(self.work / 'identity/IDENTITY.BIN', identity.FILE),
+                 ('recorded sensor SHA-256 (when built)', sensors.DIGEST),
                  (str(self.work / 'sensors/piano-sensors.pack') + ' (when built)', sensors.PACK)]
         self.preview('fastboot boot installer.img')
         for local, target in files:
@@ -738,15 +779,18 @@ class Installer:
         self.preview(f'blockdev --setrw {CFG["disk"]}; mount -t vfat -o rw {esp} /run/esp')
         for _, target in files:
             path = '/run/esp/' + target
-            self.preview(f'cp /run/{PurePosixPath(target).name} {path}.NEW && sync && mv {path}.NEW {path} && sync; '
-                         f'sha256sum {path}')
+            self.preview(f'cp /run/{PurePosixPath(target).name} {path}.NEW && sync; sha256sum {path}.NEW')
+        for _, target in files:
+            path = '/run/esp/' + target
+            self.preview(f'mv {path}.NEW {path} && sync; sha256sum {path}')
         self.preview('umount /run/esp; sync; reboot-bootloader')
 
     def write_device_files(self, table, next_boot=None):
         """Add this tablet's files to the freshly written ESP from the RAM installer, and mark boot_a and request NEXT_BOOT
         when no boot_a write follows to do it."""
         self.reconnect()
-        self.install_files(self.device_files(), CFG['disk'] + str(table.part('macos_esp').number))
+        self.install_files(self.device_files(), CFG['disk'] + str(table.part('macos_esp').number),
+                           sensor_sha256=self.state.get('sensor_pack_sha256'))
         if not self.state.get('rehook_boot', True):
             self.mark_boot()
         if next_boot:
@@ -754,10 +798,26 @@ class Installer:
         self.channel.reboot_bootloader()
         need(self.fb.variable('current-slot') == 'a', 'Active slot changed')
 
-    def install_files(self, files, esp):
-        """Write (host file, ESP path) pairs from the RAM installer: each file is staged in RAM and checked before the
-        ESP becomes writable, then copied beside its target as .NEW, synced, renamed over it and read back."""
-        self._esp(esp).install_files(files)
+    def install_files(self, files, esp, *, sensor_sha256=None, previous_sha256=None):
+        """Publish a private snapshot of the checked sensor bytes, never an arbitrary work file."""
+        target = self._esp(esp)
+        need(all(rel not in (sensors.PACK, sensors.DIGEST) for _, rel in files), 'Unbound sensor pack')
+        if sensor_sha256 is None:
+            return target.install_files(files)
+        stage = self.work / 'sensors'
+        data = sensors.staged_pack(stage, sensor_sha256)
+        with tempfile.TemporaryDirectory(dir=stage) as private:
+            pack = Path(private) / PurePosixPath(sensors.PACK).name
+            checksum = Path(private) / PurePosixPath(sensors.DIGEST).name
+            sidecar = (sensor_sha256 + '\n').encode('ascii')
+            pack.write_bytes(data)
+            checksum.write_bytes(sidecar)
+            digests = {sensors.PACK: sensor_sha256, sensors.DIGEST: hashlib.sha256(sidecar).hexdigest()}
+            preserve = (sensors.PACK, previous_sha256) if previous_sha256 else None
+            # Commit the verified sidecar first. Even the first pack rename must leave
+            # a digest to check after a reset, since the pack checksum excludes payload bytes.
+            target.install_files([*files, (checksum, sensors.DIGEST), (pack, sensors.PACK)],
+                                 preserve=preserve, digests=digests)
 
     def wait_fastboot_slot_a(self, timeout=FASTBOOT_TIMEOUT):
         deadline = time.monotonic() + timeout
@@ -1097,7 +1157,7 @@ class Installer:
                 print(f'System: {system.system(system.installed)[0]}, this bundle\'s; the macos partition is not written', flush=True)
             self.preview('download /dev/disk/by-partlabel/boot_a (verify Stage 0 and board UEFI match bundle; '
                          're-hook and trial-boot if changed)')
-            self.preview('when the ESP has no sensor pack:')
+            self.preview('when the ESP sensor pack is missing or corrupt:')
             self.preview_sensor_read()
             for role, rel, prev_rel, _ in changed:
                 name = PurePosixPath(rel).name
@@ -1201,7 +1261,12 @@ class Installer:
         # Read ESP state and UPDATE.TXN BEFORE deciding whether to replace the APFS system volumes.
         with esp.mount_ro():
             decision, changed, rotate_prev_id, to_remove, has_txn, txn, live_esp_hashes = read_decision(backup)
-            has_pack, has_toml = esp.exists(sensors.PACK), esp.exists(MENU)
+            try:
+                has_pack = self.installed_sensor_pack(esp, backup)
+            except (OSError, RuntimeError, ValueError) as error:
+                print(f'WARNING Sensor pack could not be verified, leaving it in place: {error}', flush=True)
+                has_pack = True
+            has_toml = esp.exists(MENU)
             replace = decision.replace_system
             drop_prev = decision.drop_prev
             original_esp = txn.get('original_esp') if decision.is_resuming else live_esp_hashes
@@ -1254,6 +1319,8 @@ class Installer:
         else:
             print(f'System: {system.system(system.installed)[0]}, this bundle\'s; the macos partition is not written', flush=True)
 
+        # Finish the read-only stock transaction before any System or ESP writes.
+        sensor_sha256 = None if has_pack else self.sensor_pack()
         will_mutate = bool(new_system or changed or to_remove or decision.is_resuming)
         if will_mutate and not decision.skip_prepare_write:
             if not new_system:
@@ -1286,7 +1353,6 @@ class Installer:
                 original_esp=original_esp,
             )
 
-        pack = None if has_pack else self.sensor_pack()
         if changed or to_remove:
             staged_files = []
             try:
@@ -1342,8 +1408,10 @@ class Installer:
                 original_esp=original_esp,
             )
 
-        if pack:
-            self.install_files([(pack, sensors.PACK)], esp_device)
+        if sensor_sha256:
+            previous = backup / PurePosixPath(sensors.PACK).name
+            self.install_files([], esp_device, sensor_sha256=sensor_sha256,
+                               previous_sha256=digest(previous) if previous.is_file() else None)
 
         if boot_target is not None:
             want_boot_sha = digest(boot_target)
@@ -1422,7 +1490,7 @@ class Installer:
         boot_note = ('boot_a (Stage 0/UEFI) and ESP' if boot_target is not None
                      else ('ESP boot components' if changed else 'ESP'))
         print(boot_note + (' updated' if (changed or boot_target is not None) else ' unchanged') +
-              ('; sensor pack added' if pack else '') +
+              ('; sensor pack added' if sensor_sha256 else '') +
               ('; the System and Preboot volumes replaced' if replace else '') +
               ('. The Data volume was not written.' if boot_target is not None
                else '. boot_a and the Data volume were not written.'))
@@ -1522,6 +1590,8 @@ def cli(argv=None):
     p.add_argument('--next-boot', choices=menu_config.SYSTEM_ORDER,
                    help='One-shot OS to boot once after install/resume (menu default unchanged)')
     p.add_argument('--work', type=Path, default=Path('piano-install'), help='Private host backup and scratch directory')
+    p.add_argument('--allow-unpinned-rom-sensors', action='store_true',
+                   help='accept an unpinned sensor tree from this tablet, retaining path and size checks')
     p.add_argument('--backup', type=Path, help='Saved backup directory for restore-android')
     p.add_argument('--android-backup', type=Path, help='Original full boot_a.img/init_boot_a.img/vendor_boot_a.img')
     p.add_argument('--installer-image', type=Path, help='RAM image, required for restore without a bundle')

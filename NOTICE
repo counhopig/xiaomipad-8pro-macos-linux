@@ -41,7 +41,7 @@ photographs themselves.
 
 Build outputs must not be distributed
   The source tree includes the shared SecParti.cfg configuration described
-  below and the Linux socinfo.ko installer module. Users provide the board
+  below and the Linux installer modules. Users provide the board
   firmware locally. The Xiaomi kernel collection combines the APSL-2.0
   XNU kernel and Apple kernel extensions with GPL-covered driver code.
   GPL-2.0-only sources include drivers/soc/thermal/Thermistor.h,
@@ -718,15 +718,15 @@ Standalone host installer and RAM environment
   adapts initramfs/init and initramfs/usb-acm. These adaptations are GPL-2.0-only;
   the standalone transport, sparse encoder and packaging helpers are original
   BSD-2-Clause-Patent code.
-  The generated RAM image includes unmodified Ubuntu arm64 BusyBox, GPT fdisk
-  and their runtime libraries, downloaded from the URLs and hashes in
+  The generated RAM image includes unmodified Ubuntu arm64 BusyBox, GPT fdisk,
+  util-linux blkid, Python 3.12 and their runtime libraries, downloaded from the URLs and hashes in
   pins/installer.lock.toml.
   It preserves each distribution package's copyright/license notices under
   usr/share/doc. Binaries are generated build outputs, not source-tree files.
-  It also carries boot/installer/socinfo.ko (GPL-2.0-only), the unmodified
-  socinfo module of the 7.4.0-rc2-piano113 package built from
+  It also carries unmodified socinfo.ko, dm-mod.ko and erofs.ko modules
+  (GPL-2.0-only) from the 7.4.0-rc2-piano113 package built from
   yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a and pinned
-  in pins/installer.lock.toml, to read the SoC identity for the sensor pack.
+  in pins/installer.lock.toml for SoC identity and read-only logical partitions.
   tools/installer/sensors.py (GPL-2.0-only) takes the hw_platform and
   platform_subtype names and the soc0 attribute formats from Qualcomm's Android
   socinfo driver (The Linux Foundation, Linaro Ltd., Qualcomm Innovation

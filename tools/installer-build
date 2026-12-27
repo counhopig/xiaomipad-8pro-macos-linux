@@ -13,10 +13,15 @@ import runpy
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import tomllib
 
 REPO = Path(__file__).resolve().parents[1]
+
+
+STOCK_SOURCES = ('tools/stock_schema.py', 'tools/installer/lp_metadata.py', 'tools/installer/stock_device.py',
+                 'pins/stock-piano.toml')
 
 
 def newc(root, target):
@@ -39,7 +44,7 @@ def runnable(root):
     """Refuse an image whose programs the kernel could not start: every file in
     bin/ executable, its loader present and executable, its libraries present."""
     libs = root / 'lib/aarch64-linux-gnu'
-    for path in sorted((root / 'bin').iterdir()):
+    for path in [*sorted((root / 'bin').iterdir()), root / 'usr/bin/python3.12']:
         target = path.resolve()
         if not target.stat().st_mode & 0o111:
             raise ValueError(f'{path.name} is not executable')
@@ -63,18 +68,71 @@ def extract_sysroot(work):
         extract(work / 'inputs' / deb['filename'], work / 'sysroot')
 
 
+def install_modules(package, lock, target):
+    """Select only the three unmodified, pinned kernel objects from the verified package."""
+    with package.open('rb') as source:
+        if hashlib.file_digest(source, 'sha256').hexdigest() != lock['socinfo']['package_sha256']:
+            raise ValueError('Wrong installer module package')
+        offset, _, _ = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['_ar_data_member'](package)
+        source.seek(offset)
+        pins = {lock[key]['member']: lock[key]['sha256'] for key in ('socinfo', 'dm-mod', 'erofs')}
+        seen = set()
+        with tarfile.open(fileobj=source, mode='r|xz') as archive:
+            for member in archive:
+                key = member.name.removeprefix('./')
+                if key not in pins:
+                    continue
+                if key in seen or not member.isreg():
+                    raise ValueError('Ambiguous kernel module')
+                data = archive.extractfile(member).read()
+                if hashlib.sha256(data).hexdigest() != pins[key]:
+                    raise ValueError(f'Wrong module digest for {key}')
+                (target / Path(key).name).write_bytes(data)
+                seen.add(key)
+        if seen != pins.keys():
+            raise ValueError('Missing installer kernel module')
+
+
+def install_collector(sysroot, root, config):
+    # Keep the interpreter and pure Python stdlib. The arm64 binary includes
+    # fcntl, _sha2 and zlib. Do not ship optional native extensions or site packages.
+    (root / 'usr/bin').mkdir(parents=True)
+    shutil.copy2(sysroot / 'usr/bin/python3.12', root / 'usr/bin/python3.12')
+    library = sysroot / 'usr/lib/python3.12'
+    (root / 'usr/lib/python3.12/lib-dynload').mkdir(parents=True)
+    for path in library.rglob('*.py'):
+        if path.is_symlink():
+            continue
+        rel = path.relative_to(library)
+        if len(rel.parts) == 1 or rel.parts[0] in ('collections', 'encodings', 'importlib', 'json', 'logging',
+                                                  're', 'tomllib', 'urllib'):
+            destination = root / 'usr/lib/python3.12' / rel
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(path, destination)
+    for rel in STOCK_SOURCES:
+        destination = root / 'opt' / rel
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / rel, destination)
+    (root / 'etc/stock-board.json').write_text(json.dumps(config, sort_keys=True))
+    shutil.copyfile(REPO / 'boot/installer/socinfo.ko.license', root / 'usr/share/doc/socinfo.ko.license')
+    (root / 'usr/share/doc/stock-modules').write_text(
+        'socinfo.ko, dm-mod.ko and erofs.ko, GPL-2.0-only, Linux 7.4.0-rc2-piano113\n'
+        'yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a\n')
+
+
 def native(work):
     sysroot = work / 'sysroot'
     root = work / 'root'
     for directory in ('bin', 'lib/aarch64-linux-gnu', 'proc', 'sys', 'dev', 'run', 'etc', 'usr/share/doc'):
         (root / directory).mkdir(parents=True, exist_ok=True)
     shutil.copy2(sysroot / 'usr/bin/busybox', root / 'bin/busybox')
+    shutil.copy2(sysroot / 'usr/sbin/blkid', root / 'bin/blkid')
     shutil.copy2(sysroot / 'sbin/sgdisk', root / 'bin/sgdisk')
-    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar readlink'.split()
+    applets = 'sh mount umount mkdir ln cat sed head tr awk sleep sync stty watchdog blockdev dd base64 gzip gunzip sha256sum stat cp mv rm printf reboot insmod tar readlink unshare'.split()
     for name in applets:
         (root / 'bin' / name).symlink_to('busybox')
     libraries = ('ld-linux-aarch64.so.1', 'libc.so.6', 'libm.so.6', 'libgcc_s.so.1',
-                 'libstdc++.so.6', 'libuuid.so.1', 'libpopt.so.0')
+                 'libstdc++.so.6', 'libuuid.so.1', 'libpopt.so.0', 'libz.so.1', 'libexpat.so.1', 'libblkid.so.1')
     for name in libraries:
         source = next(sysroot.rglob(name)).resolve()
         target = root / 'lib/aarch64-linux-gnu' / name
@@ -89,10 +147,9 @@ def native(work):
         shutil.copyfile(notice, destination / 'copyright')
     for source, target in [('init', 'init'), ('server', 'bin/installer-server'), ('device', 'bin/installer-device')]:
         shutil.copy2(REPO / 'boot/installer' / source, root / target)
-    # The SoC identity for the sensor pack (/sys/devices/soc0 and debugfs qcom_socinfo) comes from the
-    # released kernel's socinfo module, which its RAM image does not load.
+    lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
     (root / 'lib/modules').mkdir()
-    shutil.copyfile(REPO / 'boot/installer/socinfo.ko', root / 'lib/modules/socinfo.ko')
+    install_modules(work / 'inputs' / lock['socinfo']['package'], lock, root / 'lib/modules')
     autoload_src = work / 'autoload-modules'
     if autoload_src.is_dir():
         autoload_dst = root / 'lib/modules/autoload'
@@ -101,6 +158,7 @@ def native(work):
             shutil.copyfile(mod, autoload_dst / mod.name)
     board = REPO / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'
     config = tomllib.loads(board.read_text())['installer']
+    install_collector(sysroot, root, config)
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     stage0 = hook['load_board_config'](board)
     subprocess.run(['clang', '--target=aarch64-linux-gnu', '-nostdlib', '-static', '-fuse-ld=lld', '-Wl,-s',
@@ -154,7 +212,7 @@ def installer_version(session_seconds):
         'board': board_name,
         'container': pin['container']['image'],
         'linux_boot_piano': pin['linux_boot_piano'],
-        'debs': inst['deb'],
+        'installer_lock': inst,
         'installer': board['installer'],
         'stage0': board['boot']['stage0'],
         'boot_bytes': board['boot']['stage0']['boot_bytes'],
@@ -168,6 +226,7 @@ def installer_version(session_seconds):
         REPO / 'tools/build-support/avbtool.py',
         REPO / 'tools/build-support/deb_extract.py',
         REPO / 'boot/installer',
+        *(REPO / rel for rel in STOCK_SOURCES),
     ])
     return state.hexdigest()
 
@@ -205,6 +264,9 @@ def main():
         (stage / 'inputs').mkdir()
         for pin in lock['deb']:
             host_env['stage_file'](pin, inputs_dir, stage / 'inputs' / pin['filename'])
+        kernel = lock['socinfo']
+        host_env['stage_file'](dict(filename=kernel['package'], sha256=kernel['package_sha256'], url=kernel['url']),
+                               inputs_dir, stage / 'inputs' / kernel['package'])
         linux = host_env['linux_release'](REPO, build_pin, inputs_dir, stage / 'inputs')
         (stage / 'Image').write_bytes(linux['kernel'])
         (stage / 'linux.dtb').write_bytes(linux['dtb'])

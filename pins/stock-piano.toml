@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Metadata only. Original files remain on the owner's tablet. Sources and lengths from
+# https://github.com/yzddmr6/xiaomipad-8pro-mainline/tree/v1.6.7/firmware
+# piano-{gpu,iris,input,audio,bluetooth-rom20,wlan}.json, sensors/source.json and Git tree sizes.
+schema = 1
+board = "piano"
+revision = "8eb77f92db53d23fa167d561a4bda751da9ff304"
+
+[[firmware]]
+partition = "vendor_a"
+source = "firmware/gen80000_aqe.fw"
+output = "Adreno830/gen80000_aqe.fw"
+bytes = 25044
+sha256 = "67562ad5baae3a133c92a6e48a9d1b1a9a867fe2f85b49324e244e963f3b89c5"
+consumer = "Sm8750Gpu"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "vendor_a"
+source = "firmware/gen80000_gmu.bin"
+output = "Adreno830/gen80000_gmu.bin"
+bytes = 88896
+sha256 = "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
+consumer = "Sm8750Gpu"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "vendor_a"
+source = "firmware/gen80000_sqe.fw"
+output = "Adreno830/gen80000_sqe.fw"
+bytes = 111476
+sha256 = "30ee3301534f95799d4afaf73864f3c369baa5a5dea8481e7f0cb8cc941f396c"
+consumer = "Sm8750Gpu"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "odm_a"
+source = "firmware/gen80000_zap.mbn"
+output = "Adreno830/gen80000_zap.mbn"
+bytes = 12088
+sha256 = "bb9424138209bdee7e8e11e9a00eca7f103a4e715550be2b0f70c1a0245e0f19"
+consumer = "Sm8750Gpu"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "bluetooth_a"
+source = "image/gngbtfw20.mbn"
+output = "Bluetooth/gngbtfw20.mbn"
+bytes = 232436
+sha256 = "5f01e1337ba561eb1412e6eace707dd49d4bde8eafb1bf58008297b1d3219e26"
+consumer = "Sm8750Bluetooth"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "bluetooth_a"
+source = "image/gngbtnv20.b2e"
+output = "Bluetooth/gngbtnv20.b2e"
+bytes = 13291
+sha256 = "383162a9f2afeba8dcdec02150b6838bb7f5cd02b69e260d4e78e3b9f1341642"
+consumer = "Sm8750Bluetooth"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "odm_a"
+source = "firmware/MCU_Upgrade.bin"
+output = "MCU_Upgrade.bin"
+bytes = 83436
+sha256 = "c03d6b650cb85a983359c6686d831875df10ee1206fd31afc1403baefeb7e407"
+consumer = "WN8030"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "odm_a"
+source = "firmware/vpu35_4v.mbn"
+output = "Sm8750Video/vpu35_4v.mbn"
+bytes = 2409160
+sha256 = "95c5882f9b66b93ad2635604b7db563cc310481e017fa6b82e0ce6cbb9eae01b"
+consumer = "Sm8750Video"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "modem_a"
+source = "image/peach/amss20.bin"
+output = "WCN7860/amss20.bin"
+bytes = 6930496
+sha256 = "90e365a5371c7fb698943e45a0b26e60edbba17d4e9f1e5bf9fdc673538a97fc"
+consumer = "Sm8750Wifi"
+required = true
+profile = "OS4.0.6.0.XPYCNXM"
+panel = "any"
+region = "any"
+ath12k = "amss.bin"
+
+[[firmware]]
+partition = "modem_a"
+source = "image/peach/aux_ucode20.elf"
+output = "WCN7860/aux_ucode20.elf"
+bytes = 61440
+sha256 = "28c4bd3137e223e9d9af67c84fc83e67f4c664fc9936bebe1eb9b3083b6eff5e"
+consumer = "Sm8750Wifi"
+required = true
+profile = "OS4.0.6.0.XPYCNXM"
+panel = "any"
+region = "any"
+ath12k = "aux_ucode.bin"
+
+[[firmware]]
+partition = "modem_a"
+source = "image/peach/bd_p81.elf"
+output = "WCN7860/bdwlan.elf"
+bytes = 125272
+sha256 = "450fc0013f47e940f8231985f02958b0ab4b899b09c05d5944b804619ba47e14"
+consumer = "Sm8750Wifi"
+required = true
+profile = "OS4.0.6.0.XPYCNXM"
+panel = "any"
+region = "CN"
+ath12k = "board.bin"
+# Identification only. The global board profile still needs radio qualification.
+global_variant = { region = "GL", source = "image/peach/bd_p81gl.elf", bytes = 125292, sha256 = "7616e02e3116633fec7c3ad85a0b92bfa8f8f1d5ce19c07c0f6c8be30817b329", qualified = false }
+
+[[firmware]]
+partition = "modem_a"
+source = "image/peach/phy_ucode20.elf"
+output = "WCN7860/phy_ucode20.elf"
+bytes = 290816
+sha256 = "4bf06f45dd95b86b0ae9c9f281d6315b9d6bc846995dbee888ea9a2a00ad9327"
+consumer = "Sm8750Wifi"
+required = true
+profile = "OS4.0.6.0.XPYCNXM"
+panel = "any"
+region = "any"
+ath12k = "m3.bin"
+
+[[firmware]]
+partition = "modem_a"
+source = "image/peach/qdss_trace_config_v2.cfg"
+output = "WCN7860/qdss_trace_config_v2.cfg"
+bytes = 6241
+sha256 = "17a855ff76656f3f8ea2571e2523a52a20d0ce036f42bd5728dcae49425ad889"
+consumer = "Sm8750Wifi"
+required = true
+profile = "OS4.0.6.0.XPYCNXM"
+panel = "any"
+region = "any"
+ath12k = "qdss.cfg"
+
+[[firmware]]
+partition = "modem_a"
+source = "image/peach/regdb_xiaomi.bin"
+output = "WCN7860/regdb.bin"
+bytes = 24278
+sha256 = "6d6e4dbfa1e657ec26062a9ad594a1e549606451463c120d8c2404b257777bec"
+consumer = "Sm8750Wifi"
+required = true
+profile = "OS4.0.6.0.XPYCNXM"
+panel = "any"
+region = "any"
+ath12k = "regdb.bin"
+
+[[firmware]]
+partition = "odm_a"
+source = "firmware/fs19xx.fsm"
+output = "fs19xx.fsm"
+bytes = 4348
+sha256 = "ab060b8476065bd789f327f7f8e724a2e17d94e93a85e2e8aa4b4954ce88b90e"
+consumer = "FS19xx"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "any"
+region = "any"
+
+[[firmware]]
+partition = "odm_a"
+source = "firmware/novatek_nt36532_piano_fw_boe.bin"
+output = "novatek_nt36532_piano_fw_boe.bin"
+bytes = 245760
+sha256 = "b7999389d49decb14019e24ce68c6fbb0a388e26391b9b0ab913e285c5e44c6b"
+consumer = "NT36532"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "BOE"
+region = "any"
+
+[[firmware]]
+partition = "odm_a"
+source = "firmware/novatek_nt36532_piano_fw_csot.bin"
+output = "novatek_nt36532_piano_fw_csot.bin"
+bytes = 245760
+sha256 = "14b30bb7799d273f6c5d967376694c2cbd3056f3939135ceda70ebec64abfa7a"
+consumer = "NT36532"
+required = true
+profile = "OS3.0.303.0.WPYCNXM"
+panel = "CSOT"
+region = "any"
+
+[sensors]
+profile = "OS3.0.303.0.WPYCNXM"
+metadata_sha256 = "ad6ab6d6c0a75410eb5655c828af6f86e0d759377c42e53846e332de71eed2d0"
+files = [
+  { path = "odm/etc/sensors/config/chre_dynamic_sensors.json", bytes = 576, sha256 = "b431e558c5566b4cc8fd76d3deb1b360b69b5dce26a89f73897d1deb26103d31" },
+  { path = "odm/etc/sensors/config/json.lst", bytes = 1463, sha256 = "45768dabb61ec5bbfff0f98ec48a67e12b3cf2c51e96bd5eef7faf895b1eb99a" },
+  { path = "odm/etc/sensors/config/lsm6dso_0.json", bytes = 1840, sha256 = "fe45f9da8f3fc0a6aed3e4e02782d4db6841f5b786915a0467a519aceda6d474" },
+  { path = "odm/etc/sensors/config/pakala_ccd_base.json", bytes = 360, sha256 = "985841463b45f63be23592208f1e65e6229b230bf10e7c9c8d2f98b2fb1123ae" },
+  { path = "odm/etc/sensors/config/qmc6308_0.json", bytes = 856, sha256 = "150a4059266c6c27781b225a6a52e91259a9653cf4ea2cee62796a88a94bc621" },
+  { path = "odm/etc/sensors/config/qsh_camera_aon_front_i_1.json", bytes = 7448, sha256 = "da913de67fd79b0609a395822cd02231ad9c460d8d64bacb5929fb4e56939b23" },
+  { path = "odm/etc/sensors/config/qsh_camera_common.json", bytes = 2974, sha256 = "0e00323baa3d6e1361bb8b6d2c9f4b9f86fbeddb5f64e7ac4bf8be361a0bd446" },
+  { path = "odm/etc/sensors/config/qsh_camera_imx688_6.json", bytes = 20147, sha256 = "91f5a973311752440ee20ea52b4f8cc62a3c32201734c02d4c600e6d41b7d2a1" },
+  { path = "odm/etc/sensors/config/qsh_camera_imx688_6_actuator.json", bytes = 1876, sha256 = "8f9a0454380ad19f5b37d43ba7f80ae0d43a17f64c3833c78fa79880303617d8" },
+  { path = "odm/etc/sensors/config/qsh_camera_ov32c4c_4.json", bytes = 22774, sha256 = "c646cd8b741ed2ccade7276e02e4284d0e1a3c2e45f43d2ea4a1e231cb1f2cc5" },
+  { path = "odm/etc/sensors/config/sip1328.json", bytes = 601, sha256 = "2cd35c5ffa56f4f4f279c7a167081c6e644a3ffffaf5207af502e594552e5d49" },
+  { path = "odm/etc/sensors/config/sm8750_default_sensors.json", bytes = 5483, sha256 = "cda9817e3a28b9e336020ceb950b3d3fecd560f09d636e26526c7e35ffb92fef" },
+  { path = "odm/etc/sensors/config/sm8750_dynamic_sensors.json", bytes = 514, sha256 = "796e13e1cd0513ed348b41fb73d323ea62ef11c91193db2af3e2ac1badc59652" },
+  { path = "odm/etc/sensors/config/sm8750_irq.json", bytes = 144, sha256 = "5d516dfc406dcfd48af00a0441ecc6c566e96d243f325522f5f601c0078a85d8" },
+  { path = "odm/etc/sensors/config/sm8750_lsm6dso_0.json", bytes = 6625, sha256 = "5013f3970893df456569a6aeaf469dec8c75264acd46bbd13af91d3a16597957" },
+  { path = "odm/etc/sensors/config/sm8750_power_0.json", bytes = 280, sha256 = "2a8f40391864143d529aecc42f989e4d9dd74cd56257d7b17e182dd16ff95242" },
+  { path = "odm/etc/sensors/config/sm8750_qmc6308_0.json", bytes = 5045, sha256 = "9ce668b1e41e0acd08622cdbde498327bef277dd8712226e8d1532d13bec149a" },
+  { path = "odm/etc/sensors/config/sm8750_sip1328.json", bytes = 3760, sha256 = "c7ed1e208ee972116787edb424cc2ab27fd337249bb3e01428bc1b38213c98bd" },
+  { path = "odm/etc/sensors/config/sm8750_stk3bcx_0.json", bytes = 8340, sha256 = "dc04b7e40e68256766ddc58bb6bb75a922556f23b1b9342c74f5696a7b6718de" },
+  { path = "odm/etc/sensors/config/sm8750_sx937x_0.json", bytes = 5055, sha256 = "d0573b74d047bd89c09a655d5a1ab69780997a8cd272d8d1ff5f875b71dc203f" },
+  { path = "odm/etc/sensors/config/sns_amd.json", bytes = 484, sha256 = "74a2615e2ed3f51b4d9f9b81f3ae9be3e85f9142b13e40277cbf2b076ecf56e9" },
+  { path = "odm/etc/sensors/config/sns_aont.json", bytes = 141, sha256 = "e5351978635f9346f2ba934dc18f7fc5f216916a072164414dfe26cf24e07399" },
+  { path = "odm/etc/sensors/config/sns_ccd_v1_0_amd.json", bytes = 356, sha256 = "b778afc07f0bc5c62c253ce0b9bfa56c26896587061fa6d27dae93a1cb7e63ed" },
+  { path = "odm/etc/sensors/config/sns_ccd_v3_1_walk.json", bytes = 1295, sha256 = "ac3ccc21be8e8e09d578bb9e5464e9d95423061786643500119e509cdebb4f81" },
+  { path = "odm/etc/sensors/config/sns_ccd_v4_0_sensors.json", bytes = 1134, sha256 = "14ace9650f4a76dd2a58f29c4a6284dc5b0fa8ac37ef753dc1d28255ddbf993e" },
+  { path = "odm/etc/sensors/config/sns_ccd_v5_0.json", bytes = 1656, sha256 = "f128a78cb37df5e411d216a801d2e1643f833416f5233a4491b6fac012a8fa99" },
+  { path = "odm/etc/sensors/config/sns_ccd_v5_1_te_cd_regs.json", bytes = 3114, sha256 = "66e1d3b4f0c5b42f61bd2befa23d6d0eb1546388bc7511171c76f929e2af9049" },
+  { path = "odm/etc/sensors/config/sns_ccd_v6_0.json", bytes = 3228, sha256 = "9a10869afe4af6defccc00140279eb2c4763d24006b3686f971281876a77fde9" },
+  { path = "odm/etc/sensors/config/sns_ccd_v6_0_sensors.json", bytes = 5941, sha256 = "567bbae0634c2051fbf40deac117f81712257638d22e1b2fcb8217d2e01a77c3" },
+  { path = "odm/etc/sensors/config/sns_ccd_v6_0_te_cd_regs.json", bytes = 18523, sha256 = "c63c6edb1fadf6e13d93906d40efd16ea5881a29e4f89b6001cf1d14516635db" },
+  { path = "odm/etc/sensors/config/sns_cm.json", bytes = 474, sha256 = "087a8bbe637025b36064b85c69503ab2e740fa57de7be9e56b9c0297a6b07524" },
+  { path = "odm/etc/sensors/config/sns_collision_detection.json", bytes = 1853, sha256 = "f269f7e140d1d44445fca3ba07bec5c8f28145fcb947afa50990e1de3c0422c9" },
+  { path = "odm/etc/sensors/config/sns_dae.json", bytes = 893, sha256 = "4fa439f76cc4b1e80ad38b321d31567d515f9a2a3a4ede1fa7b651a1d1090f62" },
+  { path = "odm/etc/sensors/config/sns_device_orient.json", bytes = 874, sha256 = "132fe0c7d55517f6d323341e7e04486497b389346496f358b35877aa9995ca95" },
+  { path = "odm/etc/sensors/config/sns_diag_filter.json", bytes = 6816, sha256 = "77d7dd2ba1fb9d3035f0bb809a88ad24baeb27da93237c5cedca43a2bf901a68" },
+  { path = "odm/etc/sensors/config/sns_direct_channel.json", bytes = 164, sha256 = "4a6c1821edfb7b449edef4bf077f35920579f22af903d6512a4f858b364b33f6" },
+  { path = "odm/etc/sensors/config/sns_distance_bound.json", bytes = 861, sha256 = "275153bbd7f12136993b245b3cbbf6bfff5e03fe829ca96347bfdb60f43ea781" },
+  { path = "odm/etc/sensors/config/sns_dpc.json", bytes = 649, sha256 = "33f61f945586ff326d4d9d829c0811aa1e9e2034a15293a5329cba1f88e262a5" },
+  { path = "odm/etc/sensors/config/sns_facing.json", bytes = 565, sha256 = "86785b6effbb19c52172bb7229a30e53240978179f24c070795f4515c9b9b657" },
+  { path = "odm/etc/sensors/config/sns_flight_md.json", bytes = 566, sha256 = "02d7d941807667da63a60dded1fa3d51e7028d6a0234cc8080f30c5898803375" },
+  { path = "odm/etc/sensors/config/sns_fmv.json", bytes = 1419, sha256 = "279e692880f131aa63f6a90d0c2cc1fbf4f514a116746d6ec938aff22271a2b7" },
+  { path = "odm/etc/sensors/config/sns_geomag_rv.json", bytes = 849, sha256 = "f072e44b1a0f7a90c749cd710445faa72ce9c79d63fc83cf54f6ee7cf8343ecc" },
+  { path = "odm/etc/sensors/config/sns_gyro_cal.json", bytes = 628, sha256 = "baac3ffcdcabf8f1a0576ae378b5ceb8e18c872487f9a1e1dde90d1585c8a864" },
+  { path = "odm/etc/sensors/config/sns_gyro_cal_dynamic.json", bytes = 1246, sha256 = "8604405952a95d5a8593a329d123133bc1d2868458eb18fa285ea679d4053adf" },
+  { path = "odm/etc/sensors/config/sns_healthy_use_of_mobile.json", bytes = 882, sha256 = "5ba3e47703f611308ec23e739fd59b8f1892fd2223df46b5518b37666da076c7" },
+  { path = "odm/etc/sensors/config/sns_mag_cal.json", bytes = 398, sha256 = "a0ef57d2d5529b499c3a4d5029c2e1941fec1156915f07a604c609af2e52ebbe" },
+  { path = "odm/etc/sensors/config/sns_oem_hall.json", bytes = 1122, sha256 = "c876a5ca67207844894c41bc4e969ce3cd1356ecf1ba5f09a0696a772315d30d" },
+  { path = "odm/etc/sensors/config/sns_offbody_detect_phone.json", bytes = 173, sha256 = "22c2fe309e4cf8e30931a70d96f9db3ea6b1c133fc73e58d156dd7688b3ce11f" },
+  { path = "odm/etc/sensors/config/sns_pedometer.json", bytes = 797, sha256 = "81abbec2a2fc877a55100cb7d56dcc19b63281f691d833aeda3ba008fe17eb29" },
+  { path = "odm/etc/sensors/config/sns_rmd.json", bytes = 575, sha256 = "2704f0eb5fe7c2d0ed29ee18fe998021ff0ccacac97946ea3721c0c6f1b13740" },
+  { path = "odm/etc/sensors/config/sns_rotv.json", bytes = 531, sha256 = "7a4ec41ff8b6f0e04665ccf575b5691c6f79258a4b87d879f1c0c54e889e8345" },
+  { path = "odm/etc/sensors/config/sns_sar_algo.json", bytes = 1410, sha256 = "dec14fef905ca1664586f57bba14767dac97bd723fbcf96d4acaca56d8b2dfbf" },
+  { path = "odm/etc/sensors/config/sns_screen_down.json", bytes = 900, sha256 = "7ffbf217018de20d3ed57c405a6e9c1c74a95a5474d894cc78744239c29b4773" },
+  { path = "odm/etc/sensors/config/sns_smd.json", bytes = 1033, sha256 = "7b1c6157e5189bf01d8244faac8b9103a67024180714641ce3c5748465dea091" },
+  { path = "odm/etc/sensors/config/sns_tilt.json", bytes = 522, sha256 = "b9530b5b384f85508605d2a12ef590d2c5b47b056672089deaca2980195dfcc6" },
+  { path = "odm/etc/sensors/config/sns_tilt_to_wake.json", bytes = 1272, sha256 = "833dff0d512778f0e4078c95f3ea3de406de8933414fbfc355db6b78d31c920b" },
+  { path = "odm/etc/sensors/config/sns_transport_ppe.json", bytes = 432, sha256 = "66f86daab35c70d5675adae5070bf4ca64cfc0d067b55807faf02b5068fbf914" },
+  { path = "odm/etc/sensors/config/stk3bcx_0.json", bytes = 1443, sha256 = "462a68c3e919298bc8e7b22d1689dffd238f3c7e1d0ae3f878915bfd1bde869f" },
+  { path = "odm/etc/sensors/config/sx937x_0.json", bytes = 579, sha256 = "ce71a47980847874ee37b7ded042592dc893c0b3828afd7173159681cbf72f8e" },
+  { path = "odm/etc/sensors/config/sx937x_reg_0.json", bytes = 8213, sha256 = "323172c93529c1d45d387c1fdd28bc0361ef0174443e20b504a654dd7c2ba411" },
+  { path = "vendor/etc/sensors/config/chre_dynamic_sensors.json", bytes = 922, sha256 = "0fe3a4469476aa585b6b49aad0850420c1ebb4180c5293de0ff2101b61e5cca9" },
+  { path = "vendor/etc/sensors/config/qsh_camera_common_sm8735.json", bytes = 11469, sha256 = "a4774e805834fbf0c9b4ebf086be6a467e73ab20c76e79b1bb48fca26889c3c0" },
+  { path = "vendor/etc/sensors/config/qsh_camera_ov32c4c_4_sm8735.json", bytes = 23891, sha256 = "29e87c67a0ea04eab990e7aa6eb0f5a41e809720f70e34b1421eb9733c033dc1" },
+  { path = "vendor/etc/sensors/hals.conf", bytes = 117, sha256 = "fa31c99a823d1a384df6c3177a2d28de22b4052948c4919f33dd33061a700c8f" },
+  { path = "vendor/etc/sensors/sns_odp_config", bytes = 55, sha256 = "3c82904dfd57519d6f44c409f1ec0ee80ba35bd9e4ba6bcc023ae73ec7b58cdf" },
+  { path = "vendor/etc/sensors/sns_reg_config", bytes = 271, sha256 = "577bae86c5cc0521c41514459c0a6b81655c911f1225fdf32165ad145d96f2ee" },
+]

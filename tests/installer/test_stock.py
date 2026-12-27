@@ -1,0 +1,430 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Offline LP, read-only stock acquisition and end-to-end pack fixtures."""
+import errno
+import hashlib
+import io
+import json
+from pathlib import Path
+import runpy
+import signal
+import struct
+import subprocess
+import sys
+import tarfile
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import call, Mock, patch
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(REPO / 'tools/installer'), str(REPO / 'drivers/soc/sensors/tests')]
+import lp_metadata as lp
+from pack_host import compile_checker
+import sensors
+import stock_device as device
+import stock_schema as stock
+
+REPORT = ('SOC0 soc_id 639\nSOC0 revision 2.0\nSOCINFO hardware_platform 8\n'
+          'SOCINFO hardware_platform_subtype 0\nSOCINFO platform_version 65536\n')
+SIZE = 2 << 20
+PAGE = 4096
+
+
+def sha(data):
+    return hashlib.sha256(data).digest()
+
+
+def image(slot='a', minor=2, physical=256, fragment=False, attrs=1, group='default', target=0, wrong=False):
+    """Independent wire fixture, two slots with only the selected slot populated."""
+    data = bytearray(SIZE)
+    geom = bytearray(struct.pack('<II32sIII', 0x616c4467, 52, b'', PAGE, 2, PAGE))
+    geom[8:40] = sha(geom)
+    for offset in (PAGE, 2 * PAGE):
+        data[offset:offset + len(geom)] = geom
+    prefix = 'vendor_' + ('b' if wrong else slot)
+    parts = struct.pack('<36s4I', prefix.encode(), attrs, 0, 1 + fragment, 0)
+    parts += struct.pack('<36s4I', ('odm_' + slot).encode(), 1, 1 + fragment, 1, 0)
+    extents = struct.pack('<QIQI', 16, target, 128, 0)
+    if fragment:
+        extents += struct.pack('<QIQI', 24, 0, 384, 0)
+    extents += struct.pack('<QIQI', 8, 0, physical, 0)
+    groups = struct.pack('<36sIQ', group.encode(), 0, SIZE)
+    devices = struct.pack('<QIIQ36sI', 128, PAGE, 0, SIZE, b'super', 0)
+    area = parts + extents + groups + devices
+    size = 256 if minor == 2 else 128
+    header = bytearray(struct.pack('<IHHI32sI32s', 0x414c5030, 10, minor, size, b'', len(area), sha(area)))
+    cursor = 0
+    for rows, stride in ((parts, 52), (extents, 24), (groups, 48), (devices, 64)):
+        header.extend(struct.pack('<3I', cursor, len(rows) // stride, stride))
+        cursor += len(rows)
+    if size == 256:
+        header.extend(struct.pack('<I124x', 1))
+    header[12:44] = sha(header)
+    for copy in (0, 2):
+        start = (3 + 'ab'.index(slot) + copy) * PAGE
+        data[start:start + size + len(area)] = header + area
+    return data
+
+
+class LogicalPartition(unittest.TestCase):
+    def test_versions_slots_and_offset(self):
+        for minor in range(3):
+            for slot in 'ab':
+                data = image(slot, minor)
+                parts = lp.read_super(io.BytesIO(data), slot)
+                self.assertEqual(parts['odm'].name, 'odm_' + slot)
+                self.assertEqual(parts['odm'].offset, 256 * 512)
+                self.assertEqual(parts['vendor'].dm_table('8:33'), ['0 16 linear 8:33 128'])
+                with self.assertRaises(ValueError):
+                    lp.read_super(io.BytesIO(data), 'a' if slot == 'b' else 'b')
+
+    def test_fragmented_dm_and_no_loop(self):
+        part = lp.read_super(io.BytesIO(image(fragment=True)), 'a')['vendor']
+        self.assertEqual(part.size, 40 * 512)
+        self.assertEqual(part.dm_table('8:33'), ['0 16 linear 8:33 128', '16 24 linear 8:33 384'])
+        specs = device.dm_targets(part, '8:33')
+        self.assertEqual(struct.unpack_from('<QQiI16s', specs)[:4], (0, 16, 0, 56))
+        self.assertEqual(struct.unpack_from('<QQ', specs, 56), (16, 24))
+        self.assertIn(b'8:33 384\0', specs)
+        with self.assertRaises(ValueError):
+            _ = part.offset
+
+    def test_damaged_copies(self):
+        for offset in (PAGE + 8, 2 * PAGE + 40, 3 * PAGE + 12, 3 * PAGE + 256, 5 * PAGE + 256):
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                data = image()
+                data[offset] ^= 1
+                lp.read_super(io.BytesIO(data), 'a')
+        data = image()
+        data[5 * PAGE:6 * PAGE] = image(physical=320)[5 * PAGE:6 * PAGE]
+        with self.assertRaisesRegex(ValueError, 'disagree'):
+            lp.read_super(io.BytesIO(data), 'a')
+
+    def test_reject_unsupported_or_ambiguous_maps(self):
+        for kw in (dict(physical=128), dict(physical=4096), dict(physical=127), dict(physical=257),
+                   dict(target=1), dict(attrs=5), dict(attrs=2), dict(attrs=9), dict(group='cow'),
+                   dict(group='dynamic_b'), dict(wrong=True), dict(minor=3)):
+            with self.subTest(kw=kw), self.assertRaises(ValueError):
+                lp.read_super(io.BytesIO(image(**kw)), 'a')
+
+    def test_magic_slot_and_merge(self):
+        page = bytearray(PAGE)
+        with self.assertRaises(ValueError):
+            lp.filesystem(page)
+        page[1080:1082] = b'\x53\xef'
+        self.assertEqual(lp.filesystem(page), 'ext4')
+        page[1024:1028] = b'\xe2\xe1\xf5\xe0'
+        with self.assertRaises(ValueError):
+            lp.filesystem(page)
+        page[1080:1082] = bytes(2)
+        self.assertEqual(lp.filesystem(page), 'erofs')
+        self.assertEqual(device.slot_for('androidboot.slot_suffix = "_b"', ['b']), 'b')
+        for args, slots in (('', []), ('', ['a', 'b']), ('androidboot.slot_suffix=_b', ['a'])):
+            with self.assertRaises(ValueError):
+                device.slot_for(args, slots)
+        device.check_merge(bytes(64))
+        device.check_merge(struct.pack('<BIB58x', 2, 0x56740ab0, 0))
+        for status in (1, 2, 3, 4):
+            with self.assertRaises(ValueError):
+                device.check_merge(struct.pack('<BIB58x', 2, 0x56740ab0, status))
+
+
+class Stock(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+
+    def test_schema_and_consumer_pins(self):
+        doc = stock.load()
+        pins = {r['output']: (r['bytes'], r['sha256']) for r in doc['firmware']}
+        self.assertEqual(len(pins), 17)
+        self.assertEqual(sum(v[0] for v in pins.values()), 10910238)
+        self.assertEqual(len(doc['sensors']['files']), 66)
+        self.assertEqual(sum(r['bytes'] for r in doc['sensors']['files']), 206897)
+        board = tomllib.loads((REPO / 'boards/piano/board.toml').read_text())
+        for row in board['wifi']['firmware']:
+            self.assertEqual(pins['WCN7860/' + row['name']], (row['size'], row['sha256']))
+        for name, spec in runpy.run_path(str(REPO / 'tools/stock-inputs.py'))['firmware_specs']().items():
+            self.assertEqual(pins['Adreno830/' + name], spec)
+        video = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file'][1]
+        self.assertEqual(pins[video['path']], (video['size'], video['sha256']))
+
+    def test_verified_file_and_link_parents(self):
+        path = self.root / 'firmware'
+        path.mkdir()
+        (path / 'sample').write_bytes(b'abc')
+        row = dict(source='firmware/sample', bytes=3, sha256=sha(b'abc').hex())
+        self.assertEqual(stock.firmware(self.root, row), b'abc')
+        with self.assertRaises(ValueError):
+            stock.firmware(self.root, dict(row, sha256='0' * 64))
+        path.rename(self.root / 'elsewhere')
+        path.symlink_to('elsewhere')
+        with self.assertRaises(OSError):
+            stock.firmware(self.root, row)
+
+    def test_read_only_mount_cleanup(self):
+        with patch.object(device, 'command') as command:
+            with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                with device.mount('/dev/test', self.root / 'mnt', 'ext4'):
+                    raise RuntimeError('interrupted')
+            self.assertIn('ro,noload,nodev,nosuid,noexec', command.call_args_list[0].args)
+            command.assert_called_with('umount', self.root / 'mnt')
+        with patch.object(device, 'command') as command:
+            with device.mount('/dev/test', self.root / 'mnt', 'erofs'):
+                pass
+            self.assertIn('ro,nodev,nosuid,noexec', command.call_args_list[0].args)
+
+    def test_mapping_cleanup_after_load_failure(self):
+        control = self.root / 'control'
+        control.touch()
+        with patch.object(device, 'CONTROL', control), patch.object(device, 'dm') as op, control.open('rb') as stream:
+            op.side_effect = [1, OSError('load failed'), 0]
+            with self.assertRaisesRegex(OSError, 'load failed'):
+                with device.mapped(stream, lp.Partition('odm_a', ((128, 8),)), 'fixture'):
+                    self.fail('mapping failed')
+            op.assert_called_with('fixture', device.DM_REMOVE)
+
+    def test_timeout_kills_group_and_reclaims_mappings(self):
+        control = self.root / 'control'
+        control.touch()
+        with patch.object(device, 'RUN', self.root / 'sensors'), patch.object(device, 'CONTROL', control), \
+                patch.object(device.subprocess, 'Popen') as spawn, patch.object(device.os, 'killpg') as kill, \
+                patch.object(device, 'dm') as remove:
+            child = spawn.return_value
+            child.wait.side_effect = [subprocess.TimeoutExpired('capture', 60), -signal.SIGKILL]
+            child.poll.return_value = None
+            child.returncode = None
+            with self.assertRaises(subprocess.TimeoutExpired):
+                device.supervise('sensors')
+            self.assertEqual(child.wait.call_args_list[0], call(timeout=60))
+            self.assertEqual(child.wait.call_count, 2)
+            self.assertLessEqual(child.wait.call_args_list[1].kwargs['timeout'], 5)
+            kill.assert_called_once_with(child.pid, device.signal.SIGKILL)
+            self.assertEqual([call.args[1] for call in remove.call_args_list], [device.DM_REMOVE] * 2)
+            self.assertEqual(list(device.RUN.iterdir()), [])
+
+    def test_sigterm_during_spawn_reaps_child_and_attempts_both_removals(self):
+        control = self.root / 'control'
+        control.touch()
+        child = Mock(pid=1234, returncode=None)
+        child.poll.return_value = None
+        child.wait.return_value = -signal.SIGKILL
+
+        def cancel(sig, frame):
+            raise SystemExit(128 + sig)
+
+        def spawn(*args, **kwargs):
+            self.assertTrue(kwargs['start_new_session'])
+            signal.raise_signal(signal.SIGTERM)
+            return child
+
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.signal(signal.SIGTERM, cancel))
+        with patch.object(device, 'RUN', self.root / 'sensors'), patch.object(device, 'CONTROL', control), \
+                patch.object(device.subprocess, 'Popen', side_effect=spawn), patch.object(device.os, 'killpg') as kill, \
+                patch.object(device, 'dm', side_effect=[OSError(errno.EIO, 'first removal'), 0]) as remove:
+            with self.assertRaises(SystemExit) as stopped:
+                device.supervise('sensors')
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            self.assertIs(signal.getsignal(signal.SIGTERM), cancel)
+            kill.assert_called_once_with(child.pid, signal.SIGKILL)
+            child.wait.assert_called_once()
+            self.assertLessEqual(child.wait.call_args.kwargs['timeout'], 5)
+            self.assertEqual([(c.args[0].rsplit('-', 1)[1], c.args[1]) for c in remove.call_args_list],
+                             [('odm', device.DM_REMOVE), ('vendor', device.DM_REMOVE)])
+            self.assertEqual(list(device.RUN.iterdir()), [])
+
+    def test_first_unmount_error_still_releases_both_autoclear_loops(self):
+        # Exercise collect's actual stack. No host devices, mounts or privileged calls.
+        (self.root / 'super').write_bytes(image())
+        (self.root / 'misc').write_bytes(bytes((32 << 10) + 64))
+        loops = []
+        unmounted = []
+        regular_open = Path.open
+
+        def open_node(path, *args, **kwargs):
+            if path.parent == Path('/dev'):
+                loops.append(io.BytesIO())
+                return loops[-1]
+            return regular_open(path, *args, **kwargs)
+
+        def command(name, *args):
+            if name == 'blockdev':
+                return '1' if args[0] == '--getro' else str((16, 8)[len(loops) - 1] * 512)
+            if name == 'umount':
+                unmounted.append(args[0].name)
+                if len(unmounted) == 1:
+                    raise OSError(errno.EIO, 'unmount failed')
+
+        self.enterContext(patch.object(device, 'CONTROL', self.root / 'no-mapper'))
+        self.enterContext(patch.object(device, 'protected', side_effect=lambda cfg, label, **kw: self.root / label))
+        self.enterContext(patch.object(device, 'active_slot', return_value='a'))
+        self.enterContext(patch.object(device, 'probe_fs', return_value='erofs'))
+        self.enterContext(patch.object(device, 'command', side_effect=command))
+        for function in ('mapper', 'module', 'source', 'probe_panels'):
+            self.enterContext(patch.object(device, function))
+        cfg = dict(model_names=['fixture'], cmdline_match=[], boot_disk='test')
+        with patch.object(Path, 'read_bytes', side_effect=[json.dumps(cfg).encode(), b'fixture']), \
+                patch.object(Path, 'read_text', return_value=''), patch.object(Path, 'open', open_node), \
+                patch('builtins.open'), patch.object(device.fcntl, 'ioctl', side_effect=[8, 0, 9, 0]) as ioctl:
+            with self.assertRaisesRegex(OSError, 'unmount failed'):
+                device.collect('stock-probe', self.root, 'fixture-')
+        self.assertEqual(unmounted, ['odm', 'vendor'])
+        self.assertEqual([loop.closed for loop in loops], [True, True])
+        flags = [struct.unpack_from('<I', c.args[2], 60)[0] for c in ioctl.call_args_list if c.args[1] == 0x4c0a]
+        self.assertEqual(flags, [5, 5])  # LO_FLAGS_READ_ONLY | LO_FLAGS_AUTOCLEAR
+
+    def test_fs_crosscheck_and_journal_recovery_refusal(self):
+        page = bytearray(PAGE)
+        page[1080:1082] = b'\x53\xef'
+        node = self.root / 'device'
+        node.write_bytes(page)
+        with patch.object(device, 'command', return_value='erofs'), self.assertRaisesRegex(ValueError, 'disagree'):
+            device.probe_fs(node)
+        with patch.object(device, 'command', return_value='ext4'):
+            self.assertEqual(device.probe_fs(node), 'ext4')
+            page[1024 + 96] = 4
+            node.write_bytes(page)
+            with self.assertRaisesRegex(ValueError, 'needs recovery'):
+                device.probe_fs(node)
+
+    def test_module_members_and_cache(self):
+        build = runpy.run_path(str(REPO / 'tools/installer-build'))
+        lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+        data = io.BytesIO()
+        with tarfile.open(fileobj=data, mode='w:xz') as tar:
+            for key in ('socinfo', 'dm-mod', 'erofs'):
+                self.assertIn('/7.4.0-rc2-piano113/kernel/', lock[key]['member'])
+                self.assertEqual(len(lock[key]['sha256']), 64)
+                body = key.encode()
+                lock[key]['sha256'] = sha(body).hex()
+                info = tarfile.TarInfo('./' + lock[key]['member'])
+                info.size = len(body)
+                tar.addfile(info, io.BytesIO(body))
+        payload = data.getvalue()
+        deb = self.root / 'test.deb'
+        deb.write_bytes(b'!<arch>\n' + b'data.tar.xz/'.ljust(48) + str(len(payload)).encode().ljust(10) + b'`\n' + payload)
+        lock['socinfo']['package_sha256'] = sha(deb.read_bytes()).hex()
+        build['install_modules'](deb, lock, self.root)
+        self.assertEqual((self.root / 'dm-mod.ko').read_bytes(), b'dm-mod')
+        lock['dm-mod']['sha256'] = '0' * 64
+        with self.assertRaisesRegex(ValueError, 'digest'):
+            build['install_modules'](deb, lock, self.root)
+        key = build['installer_version'](900)
+        with patch.dict(build['installer_version'].__globals__, STOCK_SOURCES=()):
+            self.assertNotEqual(key, build['installer_version'](900))
+
+
+class Capture(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.checker = compile_checker(Path(cls.enterClassContext(tempfile.TemporaryDirectory())))
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.stage = self.root / 'stage'
+        self.stage.mkdir()
+        self.rom = self.stage / 'rom.tar'
+        self.persist = self.stage / 'persist.tar'
+        self.files = {row['path']: (str(i) + '\n').encode() for i, row in enumerate(stock.load()['sensors']['files'])}
+        self.registry = {stock.REGISTRY + 'registry/accel': b'fixture', stock.REGISTRY + 'file1': b'state'}
+        for name, body in (self.files | self.registry | {'sensors/registry/not-selected': b'excluded',
+                                                        'vendor/etc/sensors/debug': b'excluded'}).items():
+            path = self.root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(body)
+        for rom, target, expected in ((True, self.rom, self.files), (False, self.persist, self.registry)):
+            tree = device.collect_tree(self.root, rom)
+            self.assertEqual(tree, expected)
+            device.archive(target, tree)
+        self.manifest = self.root / 'synthetic.json'
+        self.manifest.write_text(json.dumps(dict(files=[dict(path=p, bytes=len(v), sha256=sha(v).hex())
+                                                        for p, v in self.files.items()])))
+
+    def test_golden_pack(self):
+        with self.assertRaisesRegex(ValueError, 'mismatch'):
+            sensors.build(REPORT, self.stage)
+        with patch.object(sensors, 'MANIFEST', self.manifest):
+            path = sensors.build(REPORT, self.stage)
+        blob = path.read_bytes()
+        subprocess.run([self.checker], input=blob, check=True)
+        self.assertEqual(sensors.validate(blob), '1ffff5669ee39d7f6d02c2c9435500870354e5314e790a9a7fceeed23cd98c41')
+        self.assertNotIn(b'excluded', blob)
+        self.assertEqual(sensors.build(REPORT, self.stage, allow_unpinned_rom_sensors=True).read_bytes(), blob)
+        self.assertEqual(set(self.stage.iterdir()), {path, self.rom, self.persist})
+        for offset in (0, 8, 12, 16, 24, 28, 36):
+            with self.assertRaises(ValueError):
+                sensors.validate(blob[:offset] + bytes([blob[offset] ^ 1]) + blob[offset + 1:])
+
+    def test_unsafe_tar_and_missing_list(self):
+        pack = self.stage / 'piano-sensors.pack'
+        pack.write_bytes(b'old')
+        for path, name in ((self.rom, stock.ODM + 'bad.json'), (self.persist, stock.REGISTRY + 'registry/bad')):
+            original = path.read_bytes()
+            for kind, bad in ((tarfile.SYMTYPE, name), (tarfile.LNKTYPE, name), (tarfile.FIFOTYPE, name),
+                              (tarfile.REGTYPE, name + '/../escape'), (tarfile.REGTYPE, '/' + name)):
+                with tarfile.open(path, 'a') as tar:
+                    info = tarfile.TarInfo(bad)
+                    info.type = kind
+                    tar.addfile(info)
+                with self.assertRaises(ValueError):
+                    sensors.build(REPORT, self.stage, allow_unpinned_rom_sensors=True)
+                path.write_bytes(original)
+        self.rom.unlink()
+        del self.files[stock.ODM + 'json.lst']
+        device.archive(self.rom, self.files)
+        with self.assertRaises(ValueError):
+            sensors.build(REPORT, self.stage, allow_unpinned_rom_sensors=True)
+        self.assertEqual(pack.read_bytes(), b'old')
+
+    def test_bounds_and_local_fallback(self):
+        self.persist.unlink()
+        device.archive(self.persist, {stock.REGISTRY + 'registry/x': bytes(stock.MAX_PACK)})
+        with self.assertRaises(ValueError):
+            sensors.build(REPORT, self.stage, allow_unpinned_rom_sensors=True)
+        self.persist.unlink()
+        device.archive(self.persist, self.registry)
+        self.rom.unlink()
+        with patch.object(sensors, 'ROM', self.root / 'absent'), self.assertRaisesRegex(ValueError, 'Missing tablet'):
+            sensors.build(REPORT, self.stage)
+        local = self.root / 'legacy'
+        for name in ('sns_reg.conf', 'config/json.lst', 'odm-config/json_list'):
+            (local / name).parent.mkdir(parents=True, exist_ok=True)
+            (local / name).write_bytes(b'local')
+        with patch.object(sensors, 'ROM', local):
+            self.assertIn(b'/odm/etc/sensor/config/json_list', sensors.build(REPORT, self.stage).read_bytes())
+
+    def test_local_plural_rom_requires_pins_or_explicit_opt_in(self):
+        self.rom.unlink()
+        for layout in ('odm-sensors-config', 'odm-config'):
+            local = self.root / ('local-' + layout)
+            for name in ('sns_reg_config', 'config/sample.json', layout + '/json.lst', layout + '/sample.json'):
+                item = local / name
+                item.parent.mkdir(parents=True, exist_ok=True)
+                item.write_bytes(b'fixture')
+            with self.subTest(layout=layout), patch.object(sensors, 'ROM', local):
+                with self.assertRaisesRegex(ValueError, 'manifest|mismatch'):
+                    sensors.build(REPORT, self.stage)
+                pack = sensors.build(REPORT, self.stage, allow_unpinned_rom_sensors=True)
+                self.assertIn(b'/odm/etc/sensors/config/json.lst', pack.read_bytes())
+        local = self.root / 'pinned'
+        for name, data in self.files.items():
+            item = local / name.replace(stock.ODM, 'odm-sensors-config/').removeprefix(stock.VENDOR)
+            item.parent.mkdir(parents=True, exist_ok=True)
+            item.write_bytes(data)
+        with patch.object(sensors, 'ROM', local), patch.object(sensors, 'MANIFEST', self.manifest):
+            subprocess.run([self.checker], input=sensors.build(REPORT, self.stage).read_bytes(), check=True)
+
+    def test_capture_rejects_aliases_and_bad_identity(self):
+        path = self.root / stock.ODM / 'json.lst'
+        path.unlink()
+        path.symlink_to('another.json')
+        with self.assertRaises(ValueError):
+            device.collect_tree(self.root, True)
+        with self.assertRaises(ValueError):
+            sensors.soc0(REPORT + 'SOC0 soc_id 639\n')
+        with self.assertRaises(ValueError):
+            sensors.soc0(REPORT.replace('subtype 0', 'subtype 42'))
+        self.assertEqual(len(sensors.soc0(REPORT)), 6)
+
+
+if __name__ == '__main__':
+    unittest.main()

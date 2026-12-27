@@ -45,6 +45,12 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
   --work "$UPDATE_WORK"
 ```
 
+执行升级时，即使引导载荷未变，安装器也会检查 `EFI/UniXNU/piano-sensors.pack`。包缺失或损坏时，只读采集本机传感器注册表、SoC 属性和活动槽配置。采集失败时保留 ESP 原文件。`rom.tar` 和本地复数目录 `sensors` 的 ODM 配置都须匹配 `pins/stock-piano.toml` 中的 OS3.0.303.0.WPYCNXM 清单。对 OS4 等未验证的 ROM，显式指定 `--allow-unpinned-rom-sensors` 可跳过参考文件摘要和长度匹配，仍检查路径、大小上限和文件类型。
+
+工作目录应放在仓库之外并限制访问。`resume` 在写入暂存包前会核对 `install-state.json` 中的 SHA-256，拒绝内容已变的文件和符号链接。安装器校验 ESP 上的两份临时文件后，先写入 SHA-256 校验文件，再替换包。修复时会把旧包保留为 `piano-sensors.pack.PREV`，直到回读校验通过。若写入中断，请保留现场文件供下次升级使用。没有校验文件且没有写入中断痕迹的旧包只能核对结构和必需路径。
+
+RAM 环境的 `installer-device stock-probe` 报告槽位、逻辑分区映射、文件系统、无线分区和面板文件是否存在。`collect-sensors` 只在内存中暂存允许的校准输入。独立的 `collect-stock` 按 A 槽参考清单校验 17 项固件后暂存于内存，不选择尚未验证的国际版无线配置。这些辅助命令不写入闪存，也不构成操作设备的授权。
+
 新事务分别判断两项。System UUID 或 `root_code_sha256` 不同，或选择 `--reinstall-system`，才通过 RAM Linux blkstream 替换 System/Preboot。提交前检查元数据和位图，提交后核对超级块和块 0，不能据此宣称完整回读所有数据页。保留 Data、VM 和 LUN0 布局。不得降级。
 
 **批准 `tools/install update --execute` 前检查空间。** 若预览要求替换 System，在主机执行 `df -B1 "$UPDATE_WORK"`，再对所选安装包执行 `stat -c %s "$OUT/bundle-android-macos/disk.sparse"`（按实际布局调整路径）。`$UPDATE_WORK` 所在文件系统的可用字节数必须**严格大于 `disk.sparse` 的逻辑大小加上暂存、备份及文件系统元数据开销**。无法确认余量就停止。安装器先写入 `PREPARED` 才检查空间。

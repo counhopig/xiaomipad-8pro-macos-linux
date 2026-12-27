@@ -55,6 +55,55 @@ url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/gcc-14/gcc-14-base_14-2
 filename = "gcc-14-base_14-20240412-0ubuntu1_arm64.deb"
 sha256 = "a473987e9704cbfa2c795b7c94b57f38ed2b27f7068c8338e1deed9bbf279877"
 
+[[deb]]
+name = "libexpat1"
+version = "2.6.1-2build1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/e/expat/libexpat1_2.6.1-2build1_arm64.deb"
+filename = "libexpat1_2.6.1-2build1_arm64.deb"
+sha256 = "f6cea0cbe617519480ab3501166eab7092a9a75332cb186c30eee8107da381b9"
+
+[[deb]]
+name = "libpython3.12-minimal"
+version = "3.12.3-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1_arm64.deb"
+filename = "libpython3.12-minimal_3.12.3-1_arm64.deb"
+sha256 = "905e0dfd142df77fe170c6a4b19512cc627d95ee1df98a7d919936a3aad265f6"
+
+[[deb]]
+name = "libpython3.12-stdlib"
+version = "3.12.3-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1_arm64.deb"
+filename = "libpython3.12-stdlib_3.12.3-1_arm64.deb"
+sha256 = "f5669a5361bcb028bbbcf88d5811f83298278ae8247eff249164a5e0333c9a7e"
+
+[[deb]]
+name = "python3.12-minimal"
+version = "3.12.3-1"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/p/python3.12/python3.12-minimal_3.12.3-1_arm64.deb"
+filename = "python3.12-minimal_3.12.3-1_arm64.deb"
+sha256 = "c5ce70a0cc04dbe9e7e6a1bdf21c0989f7d7c69ef2fd53ff98a6d3ac00d02d5f"
+
+[[deb]]
+name = "zlib1g"
+version = "1:1.3.dfsg-3.1ubuntu2"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2_arm64.deb"
+filename = "zlib1g_1.3.dfsg-3.1ubuntu2_arm64.deb"
+sha256 = "66aaebb68401a88b4f70a5f48e1a516b611fdcaae15208d8aee677c556d2cf01"
+
+[[deb]]
+name = "libblkid1"
+version = "2.39.3-9ubuntu6"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/u/util-linux/libblkid1_2.39.3-9ubuntu6_arm64.deb"
+filename = "libblkid1_2.39.3-9ubuntu6_arm64.deb"
+sha256 = "274fa3f3fce678479ad85e834ef99247c0874fe56c6c4a76f086a1110614ffef"
+
+[[deb]]
+name = "util-linux"
+version = "2.39.3-9ubuntu6"
+url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/u/util-linux/util-linux_2.39.3-9ubuntu6_arm64.deb"
+filename = "util-linux_2.39.3-9ubuntu6_arm64.deb"
+sha256 = "b85e47ddba4b3352a0b5715a74684bb4d70bab5dd6bd1506b3058f4f7dcc0748"
+
 # boot/installer/socinfo.ko, unmodified, from the Linux kernel package whose Image the RAM installer runs
 # (kernel-build.lock.toml linux_boot_piano): its module version must match that kernel.
 [socinfo]
@@ -63,3 +112,12 @@ url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/apt/
 package_sha256 = "7d3a46d8161a807def5558f66122bb5aeffa4b551ba08138a4682da8580e160c"
 member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/soc/qcom/socinfo.ko"
 sha256 = "c14d29d02ea9cfdbfeeadc03f335d0893a2382eacef7440a2f806552f27b74f2"
+
+# Same GPL-2.0-only piano113 package as [socinfo], both without module dependencies.
+[dm-mod]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/md/dm-mod.ko"
+sha256 = "f3f7c632a45905e052b77303428df423f9f444c27c5d5f6aecdc8a5d1cd532c6"
+
+[erofs]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/fs/erofs/erofs.ko"
+sha256 = "e93cfa45beca511108ece4b95ea04dbd25ef526a18a7031de62d8a578649ddcc"

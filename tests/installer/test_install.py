@@ -169,6 +169,15 @@ ANDROID_SOC0 = dict(hw_platform=b'MTP\n', platform_subtype=b'Unknown\n', platfor
                     platform_version=b'65536\n', revision=b'2.0\n', soc_id=b'639\n')
 
 
+VALID_PACK = runpy.run_path(str(sensors.GENERATOR))['pack']({
+    **{sensors.SOC + k: v for k, v in ANDROID_SOC0.items()},
+    '/mnt/vendor/persist/sensors/registry/registry/fixture': b'calibration',
+    '/vendor/etc/sensors/sns_reg_config': b'config',
+    '/vendor/etc/sensors/config/json.lst': b'list',
+    '/odm/etc/sensor/config/json_list': b'legacy',
+})
+
+
 def fdt(banks, granted):
     """A flattened device tree holding what tools/piano-memory.py reads: two-cell address and size, the DDR regions
     and the memory ABL grants."""
@@ -249,7 +258,7 @@ class FakeSerial:
         self.files['/run/esp/EFI/DARWIN/VERSION'] = json.dumps(version).encode()
         self.files['/run/esp/EFI/UniXNU/UniXNU.efi'] = b'old unixnu efi'
         self.files['/run/esp/EFI/UniXNU/unixnu.toml'] = b'# customized unixnu.toml\n'
-        self.files['/run/esp/' + sensors.PACK] = b'installed pack'
+        self.files['/run/esp/' + sensors.PACK] = VALID_PACK
         self.files['/run/esp/' + identity.FILE] = INSTALLED_IDENTITY
         self.files['/sys/firmware/fdt'] = FDT_12
         self.sensors_fail = False
@@ -290,6 +299,8 @@ class FakeSerial:
             return '\n'.join(f'{n} {len(v)}\n{sha(v)}  /dev/disk/by-partlabel/{n}' for n, v in self.live.items())
         if command == 'installer-device version':
             return json.dumps(self.version)
+        if command.startswith('stat -c %s /run/'):
+            return str(len(self.files[command.split()[-1]]))
         if command == 'installer-device sensors':
             if self.sensors_fail:
                 raise RuntimeError('SOC0 soc_id 639\nSensor read did not finish within 60 seconds\n')
@@ -319,6 +330,12 @@ class FakeSerial:
         test = re.fullmatch(r'if \[ -f (\S+) \]; then echo present; fi', command)
         if test:
             return 'present' if test[1] in self.files else ''
+        copy = re.fullmatch(r'cp (\S+) (\S+\.NEW) && sync', command)
+        move = re.fullmatch(r'mv (\S+\.NEW) (\S+) && sync', command)
+        if copy:
+            self.files[copy[2]] = self.files[copy[1]]
+        if move:
+            self.files[move[2]] = self.files.pop(move[1])
         for src, dst in re.findall(r'cp (\S+) (\S+)\.NEW && sync && mv \2\.NEW \2', command):
             self.files[dst] = self.files[src]
         if command.startswith('sgdisk --backup='):
@@ -1379,9 +1396,9 @@ class Acceptance(unittest.TestCase):
 
     def test_reset_and_resume_at_each_post_gpt_operation(self):
         # Crash at each post-GPT action boundary plus mid-verify-boot.
-        def fast_sensor_pack(text, stage):
+        def fast_sensor_pack(text, stage, **kwargs):
             pack = Path(stage) / 'piano-sensors.pack'
-            pack.write_bytes(b'sensor-pack:' + text.encode('utf-8'))
+            pack.write_bytes(VALID_PACK)
             return pack
 
         with contextlib.ExitStack() as stack:
@@ -2065,7 +2082,9 @@ class Acceptance(unittest.TestCase):
             app = self.app(apply=True, layout=layout, table=stock_table() if layout == 'macos' else None)
             self.run_app(app)
             self.assertEqual(app.channel.files['/run/esp/' + sensors.PACK], expected)
-            self.assertIn('blockdev --setro /dev/disk/by-partlabel/persist', (REPO / 'boot/installer/device').read_text())
+            self.assertIn('/opt/tools/installer/stock_device.py', (REPO / 'boot/installer/device').read_text())
+            checksum = app.channel.files['/run/esp/' + sensors.DIGEST]
+            self.assertEqual(checksum, (sha(expected) + '\n').encode())
             commands = app.channel.commands
             self.assertLess(commands.index('installer-device sensors'), commands.index('sgdisk --backup=/run/gpt.bin /dev/sda'))
             flashes = [c[-2] for c in app.fb.commands if 'flash' in c]
@@ -2077,6 +2096,14 @@ class Acceptance(unittest.TestCase):
                 self.log = io.StringIO()
                 app = self.app(apply=True, layout=layout, table=stock_table() if layout == 'macos' else None)
                 app.args.work = app.work = self.root / f'no-sensors-{layout}'
+                stale = app.work / 'sensors/piano-sensors.pack'
+                stale.parent.mkdir(parents=True)
+                other = app.work / 'other-tablet'
+                other.write_bytes(VALID_PACK)
+                if layout == 'macos':
+                    stale.write_bytes(VALID_PACK)
+                else:
+                    stale.symlink_to(other)
                 app.channel.sensors_fail = True
                 del app.channel.files['/run/esp/' + sensors.PACK]
                 self.run_app(app)
@@ -2084,6 +2111,10 @@ class Acceptance(unittest.TestCase):
                 self.assertEqual(targets, ['macos_esp', 'macos_nvram', MACOS_NAME, MACOS_NAME, 'boot_a'])
                 self.assertIn('device-files:macos_esp', app.state['completed'])
                 self.assertNotIn('/run/esp/' + sensors.PACK, app.channel.files)
+                self.assertNotIn('/run/esp/' + sensors.DIGEST, app.channel.files)
+                self.assertIsNone(app.state['sensor_pack_sha256'])
+                self.assertFalse(stale.exists() or stale.is_symlink())
+                self.assertEqual(other.read_bytes(), VALID_PACK)
                 self.assertFalse(any('piano-sensors.pack' in c for c in app.channel.commands))
                 self.assertEqual(app.channel.files['/run/esp/' + identity.FILE],
                                  (app.work / 'identity/IDENTITY.BIN').read_bytes())
@@ -2091,6 +2122,91 @@ class Acceptance(unittest.TestCase):
                 self.assertIn('No sensor pack was built: SOC0 soc_id 639 Sensor read did not finish', log)
                 self.assertIn('automatic brightness and automatic rotation stay off', log)
                 self.assertIn('WARNING   python3 tools/install update --serial FIXTURE --bundle', log)
+
+    def test_resume_binds_pack_to_original_collection(self):
+        app = self.app(apply=True, layout='android-linux-macos')
+        with patch.object(app, 'write_device_files', side_effect=RuntimeError('interrupted')), \
+                self.assertRaisesRegex(RuntimeError, 'interrupted'):
+            self.run_app(app)
+        path = app.work / 'sensors/piano-sensors.pack'
+        original = path.read_bytes()
+        record = app.work / 'install-state.json'
+        state = json.loads(record.read_text())
+        self.assertEqual(state['sensor_pack_sha256'], sha(original))
+        other = app.work / 'copy'
+        other.write_bytes(original)
+        for case in ('modified', 'symlink', 'unbound'):
+            with self.subTest(case=case):
+                path.unlink(missing_ok=True)
+                resumed = self.app(action='resume', apply=True, layout=app.args.layout, table=app.channel.table)
+                resumed.work = resumed.args.work = app.work
+                if case == 'unbound':
+                    del state['sensor_pack_sha256']
+                    record.write_text(json.dumps(state))
+                    path.write_bytes(original)
+                    resumed.channel.sensors_fail = True
+                    self.run_app(resumed)
+                    self.assertIn('installer-device sensors', resumed.channel.commands)
+                    self.assertFalse(any('piano-sensors.pack' in c for c in resumed.channel.commands))
+                    continue
+                if case == 'modified':
+                    path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                    sensors.validate(path.read_bytes())  # Payload changes evade the table checksum.
+                else:
+                    path.symlink_to(other)
+                with self.assertRaisesRegex(ValueError, 'sensor pack'):
+                    self.run_app(resumed)
+                self.assertFalse(self.writes(resumed))
+
+    def test_sensor_publish_rechecks_bytes_after_capture(self):
+        app = self.app(apply=True)
+        with contextlib.redirect_stdout(self.log):
+            expected = app.sensor_pack()
+        path = app.work / 'sensors/piano-sensors.pack'
+        original = path.read_bytes()
+        self.assertEqual(expected, sha(original))
+        app.channel.commands.clear()
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        with self.assertRaisesRegex(ValueError, 'recorded SHA-256'):
+            app.install_files([], '/dev/esp', sensor_sha256=expected)
+        path.unlink()
+        path.symlink_to(self.root / 'missing')
+        with self.assertRaisesRegex(ValueError, 'unsafe staged sensor pack'):
+            app.install_files([], '/dev/esp', sensor_sha256=expected)
+        self.assertEqual(app.channel.commands, [])
+        # A bit flip in either private upload copy must not redefine the expected hash.
+        path.unlink()
+        path.write_bytes(original)
+        write = Path.write_bytes
+        for suffix in ('.pack', '.sha256'):
+            def flip(local, data):
+                if local.suffix == suffix:
+                    data = data[:-1] + bytes([data[-1] ^ 1])
+                return write(local, data)
+
+            with self.subTest(suffix=suffix), patch.object(Path, 'write_bytes', flip), \
+                    contextlib.redirect_stdout(self.log), self.assertRaisesRegex(ValueError, 'transfer mismatch'):
+                app.install_files([], '/dev/esp', sensor_sha256=expected)
+            self.assertFalse(any('mount -t' in command for command in app.channel.commands))
+            self.assertFalse(any(name.startswith('/run/stage-') for name in app.channel.files))
+
+    def test_missing_or_malformed_archive_checksum_stops_collection(self):
+        app = self.app(apply=True)
+        app.channel.files['/run/sensors/rom.tar'] = b'fixture'
+        run = app.channel.run
+        for archive in ('persist.tar', 'rom.tar'):
+            for output in ('', '   ', 'e' * 63, 'A' * 64, 'z' * 64, '0' * 65):
+                def response(command, **kwargs):
+                    if command == 'sha256sum /run/sensors/' + archive:
+                        return output
+                    return run(command, **kwargs)
+
+                with self.subTest(archive=archive, output=output), patch.object(app.channel, 'run', side_effect=response), \
+                        contextlib.redirect_stdout(self.log), patch.object(sensors, 'build') as build:
+                    self.assertIsNone(app.sensor_pack())
+                    build.assert_not_called()
+                    self.assertEqual(list((app.work / 'sensors').iterdir()), [])
+        self.assertIn('WARNING No sensor pack was built', self.log.getvalue())
 
     def test_update_adds_a_missing_sensor_pack(self):
         for fail in (False, True):
@@ -2109,6 +2225,120 @@ class Acceptance(unittest.TestCase):
                     self.assertEqual(app.channel.files['/run/esp/' + sensors.PACK],
                                      (app.work / 'sensors/piano-sensors.pack').read_bytes())
                 self.assertEqual(app.fb.commands[-1], ('reboot',))
+
+    def test_update_repairs_only_the_sensor_pack_when_boot_is_current(self):
+        archive = io.BytesIO()
+        with tarfile.open(fileobj=archive, mode='w') as tar:
+            for path in ('odm/etc/sensors/config/json.lst', 'odm/etc/sensors/config/test.json',
+                         'vendor/etc/sensors/sns_reg_config', 'vendor/etc/sensors/config/test.json'):
+                info = tarfile.TarInfo(path)
+                info.size = 1
+                tar.addfile(info, io.BytesIO(b'x'))
+        for case in ('missing', 'corrupt', 'payload', 'good', 'no-capture'):
+            with self.subTest(case=case):
+                app = self.app(action='update', apply=True)
+                app.work = app.args.work = self.root / case
+                app.args.allow_unpinned_rom_sensors = True
+                remote = app.channel.files
+                pack = '/run/esp/' + sensors.PACK
+                for name, role in (('DARWIN/BOOT.BIN', 'payload'), ('DARWIN/VERSION', 'version'),
+                                   ('UniXNU/UniXNU.efi', 'uni_xnu_efi')):
+                    remote['/run/esp/EFI/' + name] = app.file(role).read_bytes()
+                remote['/run/sensors/rom.tar'] = archive.getvalue()
+                if case == 'missing':
+                    del remote[pack]
+                elif case == 'payload':
+                    remote[pack + '.sha256'] = (sha(VALID_PACK) + '\n').encode()
+                    remote[pack] = VALID_PACK.replace(b'calibration', b'calibrati0n')
+                elif case != 'good':
+                    remote[pack] = b'bad header' + VALID_PACK[10:]
+                app.channel.sensors_fail = case == 'no-capture'
+                self.run_app(app)
+                calls = app.channel.commands
+                self.assertFalse(any(c.startswith(('STREAM ', 'UPLOAD ')) and 'piano-sensors.pack' not in c
+                                     for c in calls))
+                self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', remote)
+                if case == 'good':
+                    self.assertNotIn('installer-device sensors', calls)
+                    self.assertEqual(remote[pack], VALID_PACK)
+                elif case == 'no-capture':
+                    self.assertTrue(remote[pack].startswith(b'bad header'))
+                else:
+                    self.assertIn('DOWNLOAD /run/sensors/rom.tar', calls)
+                    self.assertIn('DOWNLOAD /run/sensors/persist.tar', calls)
+                    self.assertIn(b'/odm/etc/sensors/config/json.lst', remote[pack])
+                    self.assertEqual(sensors.validate(remote[pack]), remote[pack + '.sha256'].decode().strip())
+                    self.assertFalse(list((app.work / 'sensors').glob('*.tar')))
+
+    def test_interrupted_sensor_pair_preserves_previous_and_rejects_torn_first_write(self):
+        pack = '/run/esp/' + sensors.PACK
+        sidecar = pack + '.sha256'
+        for case in ('bad-sidecar-copy', 'bad-pack-copy', 'replace', 'first', 'retry'):
+            with self.subTest(case=case):
+                app = self.app(action='update', apply=True)
+                app.work = app.args.work = self.root / case
+                channel = app.channel
+                remote = channel.files
+                if case == 'first':
+                    del remote[pack]
+                else:
+                    remote[sidecar] = b'0' * 64 + b'\n'
+                if case == 'retry':
+                    remote[pack + '.PREV'] = VALID_PACK
+                    remote[pack] = VALID_PACK.replace(b'calibration', b'calibrati0n')
+                run = channel.run
+
+                def interrupt(command, **kwargs):
+                    if ((case == 'bad-sidecar-copy' and command == 'sha256sum ' + sidecar + '.NEW')
+                            or (case == 'bad-pack-copy' and command == 'sha256sum ' + pack + '.NEW')):
+                        return '0' * 64 + '  temporary'
+                    result = run(command, **kwargs)
+                    if case == 'replace' and command == f'mv {sidecar}.NEW {sidecar} && sync':
+                        self.assertEqual(remote[sidecar], (sha(remote[pack + '.NEW']) + '\n').encode())
+                        self.assertEqual(remote[pack], VALID_PACK)
+                        raise RuntimeError('interrupted between renames')
+                    if command == f'mv {pack}.NEW {pack} && sync':
+                        self.assertIn('sha256sum ' + sidecar, channel.commands)
+                        self.assertEqual(remote[sidecar], (sha(remote[pack]) + '\n').encode())
+                        remote[pack] = remote[pack][:-1] + bytes([remote[pack][-1] ^ 1])
+                        sensors.validate(remote[pack])
+                        raise RuntimeError('interrupted with a flipped payload byte')
+                    return result
+
+                with patch.object(channel, 'run', side_effect=interrupt):
+                    if case.startswith('bad-'):
+                        with self.assertRaisesRegex(ValueError, 'temporary file'):
+                            self.run_app(app)
+                        self.assertEqual(remote[pack], VALID_PACK)
+                        self.assertEqual(remote[sidecar], b'0' * 64 + b'\n')
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, 'interrupted'):
+                            self.run_app(app)
+                        if case != 'first':
+                            self.assertEqual(remote[pack + '.PREV'], VALID_PACK)
+                self.assertTrue(channel.read_only)
+                self.assertFalse(any(path.startswith('/run/stage-') for path in remote))
+                retry = self.app(action='update', apply=True)
+                retry.work = retry.args.work = self.root / (case + '-retry')
+                retry.channel.files = remote
+                self.run_app(retry)
+                self.assertIn('installer-device sensors', retry.channel.commands)
+                self.assertEqual(remote[sidecar], (sensors.validate(remote[pack]) + '\n').encode())
+                self.assertNotIn(pack + '.PREV', remote)
+                self.assertNotIn(sidecar + '.NEW', remote)
+
+    def test_missing_sidecar_with_pending_generation_is_not_legacy(self):
+        app = self.app(action='update', apply=True)
+        esp = app._esp('/dev/esp')
+        pack = '/run/esp/' + sensors.PACK
+        remote = app.channel.files
+        remote[pack] = VALID_PACK[:-1] + bytes([VALID_PACK[-1] ^ 1])
+        sensors.validate(remote[pack])
+        with contextlib.redirect_stdout(self.log), esp.mount_ro():
+            for marker in ('.sha256.NEW', '.PREV'):
+                remote[pack + marker] = b'pending'
+                self.assertFalse(app.installed_sensor_pack(esp, self.root))
+                del remote[pack + marker]
 
     def test_each_installation_generates_its_identity(self):
         kept = []
@@ -3562,6 +3792,23 @@ class Acceptance(unittest.TestCase):
             esp.install_files([(file_a, 'EFI/A/test.bin'), (file_b, 'EFI/B/test.bin')])
         self.assertFalse(any(p.startswith('/run/stage-') for p in channel.files))
 
+    def test_failed_temporary_readback_preserves_installed_sensor_pack(self):
+        channel = self.app().channel
+        esp = main.Esp(channel, '/dev/esp', CFG['disk'])
+        pack = self.root / 'pack'
+        pack.write_bytes(b'new')
+        run = channel.run
+
+        def corrupt(command):
+            if command == 'sha256sum /run/esp/' + sensors.PACK + '.NEW':
+                return '0' * 64 + '  temporary'
+            return run(command)
+
+        with patch.object(channel, 'run', side_effect=corrupt), self.assertRaisesRegex(ValueError, 'temporary file'):
+            esp.install_files([(pack, sensors.PACK)])
+        self.assertEqual(channel.files['/run/esp/' + sensors.PACK], VALID_PACK)
+        self.assertTrue(channel.read_only)
+
     def test_esp_quotes_shell_metacharacters(self):
         mp = "/run/esp dir;id"
         dev = "/dev/esp;echo x"
@@ -3630,7 +3877,9 @@ class Acceptance(unittest.TestCase):
         self.assertIn(f'rm -f {q_rel} && sync', commands_seen)
         self.assertIn(f'sha256sum {q_cmd_staged}', commands_seen)
         self.assertIn(f'mkdir -p {q_cmd_parent}', commands_seen)
-        self.assertIn(f'cp {q_cmd_staged} {q_cmd_new} && sync && mv {q_cmd_new} {q_cmd} && sync', commands_seen)
+        self.assertIn(f'cp {q_cmd_staged} {q_cmd_new} && sync', commands_seen)
+        self.assertLess(commands_seen.index(f'sha256sum {q_cmd_new}'),
+                        commands_seen.index(f'mv {q_cmd_new} {q_cmd} && sync'))
         self.assertIn(f'sha256sum {q_cmd}', commands_seen)
         self.assertIn(f'rm -f {q_cmd_staged}', commands_seen)
         self.assertEqual(downloads, [f'{mp}/{rel}'])

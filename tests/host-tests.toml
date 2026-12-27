@@ -2381,3 +2381,8 @@ for h in IOKit/IOLib.h IOKit/IOService.h IOKit/IOTypes.h IOKit/hidevent/IOHIDEve
 done
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" -Idrivers/common/hid -Idrivers/common/hid/tests -Idrivers/soc/thermal -Idrivers/soc/power drivers/common/hid/tests/hid_sensor_host.cpp -o "$OUT/t" && "$OUT/t"
 '''
+
+[[test]]
+name = "installer-stock"
+paths = ["tests/installer/test_stock.py", "tools/installer/", "tools/installer-build", "tools/stock_schema.py", "pins/stock-piano.toml", "pins/installer.lock.toml", "boot/installer/device", "drivers/soc/sensors/make-piano-sensor-pack.py"]
+run = "python3 tests/installer/test_stock.py"

@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import os
 from pathlib import Path, PurePosixPath
+import re
 import shlex
 import sys
 import tempfile
@@ -89,9 +90,14 @@ class Esp:
         remote, _, _ = _remote_rel_path(self.mountpoint, rel)
         return self.channel.run(f'if [ -f {shlex.quote(remote)} ]; then echo present; fi') == 'present'
 
+    def _checksum(self, path):
+        tokens = self.channel.run(f'sha256sum {shlex.quote(path)}').split()
+        _need(tokens and re.fullmatch('[0-9a-f]{64}', tokens[0]), 'Invalid ESP checksum response')
+        return tokens[0]
+
     def fetch(self, rel, local):
         remote, _, _ = _remote_rel_path(self.mountpoint, rel)
-        sha = self.channel.run(f'sha256sum {shlex.quote(remote)}').split()[0]
+        sha = self._checksum(remote)
         self.channel.download(remote, local)
         _need(_sha256_file(local) == sha, f'{rel} backup transfer mismatch')
         return Path(local)
@@ -116,7 +122,7 @@ class Esp:
                 want_sha = _sha256_file(tmp_path)
                 self.channel.upload(tmp_path, staged)
                 uploaded = True
-                _need(self.channel.run(f'sha256sum {q_staged}').split()[0] == want_sha, f'{rel} transfer mismatch')
+                _need(self._checksum(staged) == want_sha, f'{rel} transfer mismatch')
             finally:
                 tmp_path.unlink(missing_ok=True)
 
@@ -126,8 +132,7 @@ class Esp:
                     f'cp {q_staged} {q_remote_new} && sync && '
                     f'mv {q_remote_new} {q_remote} && sync'
                 )
-                _need(self.channel.run(f'sha256sum {q_remote}').split()[0] == want_sha,
-                      f'{rel} update readback mismatch')
+                _need(self._checksum(remote) == want_sha, f'{rel} update readback mismatch')
 
             if mount:
                 with self.mount_rw():
@@ -145,30 +150,40 @@ class Esp:
                     except Exception as exc:
                         print(f'warning: failed to clean up staged ESP file {staged}: {exc}', file=sys.stderr)
 
-    def install_files(self, files):
-        staged_entries = []
-        for index, (local, target) in enumerate(files):
-            remote, remote_parent, name = _remote_rel_path(self.mountpoint, target)
-            staged_entries.append((local, target, remote, remote_parent, f'/run/stage-{index}-{name}'))
+    def install_files(self, files, *, preserve=None, digests=None):
+        """Check the entire batch before the first rename. Keep a requested previous file
+        across interrupted attempts until the last member has been committed and verified."""
+        entries = []
         uploaded = []
         try:
-            for local, target, _, _, staged in staged_entries:
+            for index, (local, target) in enumerate(files):
+                _, _, name = _remote_rel_path(self.mountpoint, target)
+                staged = f'/run/stage-{index}-{name}'
+                expected = digests[target] if digests and target in digests else _sha256_file(local)
                 self.channel.upload(local, staged)
                 uploaded.append(staged)
-                _need(self.channel.run(f'sha256sum {shlex.quote(staged)}').split()[0] == _sha256_file(local),
-                      f'{target} transfer mismatch')
+                _need(self._checksum(staged) == expected, f'{target} transfer mismatch')
+                entries.append((staged, target, expected))
             with self.mount_rw():
-                for local, target, remote, remote_parent, staged in staged_entries:
-                    q_staged = shlex.quote(staged)
-                    q_remote = shlex.quote(remote)
-                    q_remote_new = shlex.quote(f'{remote}.NEW')
-                    self.channel.run(f'mkdir -p {shlex.quote(remote_parent)}')
-                    self.channel.run(
-                        f'cp {q_staged} {q_remote_new} && sync && '
-                        f'mv {q_remote_new} {q_remote} && sync'
-                    )
-                    _need(self.channel.run(f'sha256sum {q_remote}').split()[0] == _sha256_file(local),
-                          f'{target} readback mismatch')
+                if preserve:
+                    rel, original = preserve
+                    previous = rel + '.PREV'
+                    if not self.exists(previous):
+                        old, _, _ = _remote_rel_path(self.mountpoint, rel)
+                        entries.insert(0, (old, previous, original))
+                pending = []
+                for source, target, expected in entries:
+                    remote, parent, _ = _remote_rel_path(self.mountpoint, target)
+                    self.channel.run(f'mkdir -p {shlex.quote(parent)}')
+                    self.channel.run(f'cp {shlex.quote(source)} {shlex.quote(remote + ".NEW")} && sync')
+                    _need(self._checksum(remote + '.NEW') == expected,
+                          f'{target} temporary file readback mismatch')
+                    pending.append((remote, target, expected))
+                for remote, target, expected in pending:
+                    self.channel.run(f'mv {shlex.quote(remote + ".NEW")} {shlex.quote(remote)} && sync')
+                    _need(self._checksum(remote) == expected, f'{target} readback mismatch')
+                if preserve:
+                    self.remove([previous], mount=False)
         finally:
             if uploaded:
                 try:
