@@ -84,22 +84,6 @@ static inline bool piano_bar_commit_needs_resize(PianoBarLayerState *state,
     return resize;
 }
 
-typedef struct {
-    bool screen_asleep;
-    bool session_active;
-} PianoSuspensionState;
-
-static inline bool piano_is_suspended(PianoSuspensionState state) {
-    return state.screen_asleep || !state.session_active;
-}
-
-/* Explicit menu bar interaction proves the console session and display are awake. */
-static inline PianoSuspensionState piano_wake_for_user_interaction(PianoSuspensionState state) {
-    (void)state;
-    PianoSuspensionState awake = { false, true };
-    return awake;
-}
-
 /* Suppress immediate re-open when transient popover dismissal races with the
  * same status-bar click; tolerates unset timestamps and non-monotonic reads. */
 static inline bool piano_popover_click_debounced(uint64_t last_close_ns,
@@ -185,7 +169,7 @@ static inline const char *piano_format_net_rate(uint64_t bytes_per_sec, char *bu
         return "";
     }
     if (bytes_per_sec < 512ULL) {
-        snprintf(buf, cap, "0 KB/s");
+        snprintf(buf, cap, "0 KiB/s");
         return buf;
     }
     const uint64_t one_kib = 1024ULL;
@@ -198,7 +182,7 @@ static inline const char *piano_format_net_rate(uint64_t bytes_per_sec, char *bu
             kb = 1ULL;
         }
         if (kb < 1000ULL) {
-            snprintf(buf, cap, "%u KB/s", (unsigned)kb);
+            snprintf(buf, cap, "%u KiB/s", (unsigned)kb);
             return buf;
         }
     }
@@ -210,7 +194,7 @@ static inline const char *piano_format_net_rate(uint64_t bytes_per_sec, char *bu
             tenths = 10u;
         }
         if (tenths < 1000u) {
-            snprintf(buf, cap, "%u.%u MB/s", tenths / 10u, tenths % 10u);
+            snprintf(buf, cap, "%u.%u MiB/s", tenths / 10u, tenths % 10u);
             return buf;
         }
     }
@@ -221,7 +205,7 @@ static inline const char *piano_format_net_rate(uint64_t bytes_per_sec, char *bu
             mb = 100u;
         }
         if (mb < 1024u) {
-            snprintf(buf, cap, "%u MB/s", mb);
+            snprintf(buf, cap, "%u MiB/s", mb);
             return buf;
         }
     }
@@ -231,7 +215,7 @@ static inline const char *piano_format_net_rate(uint64_t bytes_per_sec, char *bu
     if (hundredths < 100ULL) {
         hundredths = 100ULL;
     }
-    snprintf(buf, cap, "%llu.%02llu GB/s",
+    snprintf(buf, cap, "%llu.%02llu GiB/s",
              (unsigned long long)(hundredths / 100ULL),
              (unsigned long long)(hundredths % 100ULL));
     return buf;
@@ -326,7 +310,8 @@ static inline const char *piano_format_uptime_en(uint64_t seconds, char *buf, si
     } else if (hours > 0) {
         snprintf(buf, cap, "%lluh %llum", (unsigned long long)hours, (unsigned long long)(mins % 60ULL));
     } else {
-        snprintf(buf, cap, "%llum", (unsigned long long)(mins > 0 ? mins : 1ULL));
+        if (mins) snprintf(buf, cap, "%llum", (unsigned long long)mins);
+        else snprintf(buf, cap, "<1 min");
     }
     return buf;
 }
@@ -341,7 +326,8 @@ static inline const char *piano_format_uptime_zh(uint64_t seconds, char *buf, si
     } else if (hours > 0) {
         snprintf(buf, cap, "%llu 小时 %llu 分", (unsigned long long)hours, (unsigned long long)(mins % 60ULL));
     } else {
-        snprintf(buf, cap, "%llu 分钟", (unsigned long long)(mins > 0 ? mins : 1ULL));
+        if (mins) snprintf(buf, cap, "%llu 分钟", (unsigned long long)mins);
+        else snprintf(buf, cap, "<1 分钟");
     }
     return buf;
 }

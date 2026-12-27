@@ -1131,22 +1131,47 @@ paths = ["userland/menubar/"]
 run = '''
 if [[ $(uname -s) == Darwin ]]; then
     cd userland/menubar
-    clang -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.0 -I. \
-        tests/popover_test.m StatusPopoverView.m -framework AppKit -framework Foundation \
-        -framework CoreGraphics -framework QuartzCore -o "$OUT/t"
-    "$OUT/t"
+    app="$OUT/StatusFixture.app"
+    python3 tests/fixture_bundle.py "$app"
+    binary="$app/Contents/MacOS/popover-test"
+    clang -Wall -Wextra -Werror -fobjc-arc -fblocks -mmacosx-version-min=14.0 -I. \
+        tests/popover_test.m StatusPopoverView.m MenuBarRenderer.m -framework AppKit -framework Foundation \
+        -framework CoreFoundation -framework CoreGraphics -framework QuartzCore -o "$binary"
+    for lang in en zh-Hans; do
+        EXPECTED_LANGUAGE="$lang" "$binary" -AppleLanguages "(\"$lang\")"
+    done
 fi
 '''
 
 [[test]]
+name = "menubar-darwin-contracts"
+paths = ["userland/menubar/"]
+run = '''
+if [[ $(uname -s) == Darwin ]]; then
+    cd userland/menubar
+    for suite in boot_state metrics update; do
+        clang -Wall -Wextra -Werror -fobjc-arc -mmacosx-version-min=14.0 -I. \
+            "tests/${suite}_test.m" -framework AppKit -framework Foundation -framework ApplicationServices \
+            -framework CoreServices -framework CoreGraphics -framework CoreFoundation -framework IOKit -o "$OUT/t"
+        "$OUT/t"
+    done
+fi
+'''
+
+[[test]]
+name = "menubar-changelog"
+paths = ["userland/menubar/ChangelogParser.h", "userland/menubar/PianoVersion.h", "userland/menubar/tests/changelog_test.c", "CHANGELOG.md", "CHANGELOG.en.md"]
+run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/changelog_test.c -o $OUT/t && $OUT/t"
+
+[[test]]
 name = "menubar-version"
 paths = ["userland/menubar/PianoVersion.h", "userland/menubar/tests/"]
-run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/version_test.c -o $OUT/t && $OUT/t"
+run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/version_test.c -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "menubar-format"
-paths = ["userland/menubar/StatusFormat.h", "userland/menubar/tests/"]
-run = "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/format_test.c -lm -o $OUT/t && $OUT/t"
+paths = ["userland/menubar/StatusFormat.h", "userland/menubar/PowerDisplayModel.h", "userland/menubar/StatusActions.h", "userland/menubar/tests/"]
+run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/format_test.c -lm -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "menubar-thermal-keys"
@@ -1155,7 +1180,7 @@ run = "python3 userland/menubar/tests/thermal_keys_test.py"
 
 [[test]]
 name = "menubar-boot-switch-rollback"
-paths = ["userland/menubar/BootSwitch.m", "userland/menubar/main.m", "userland/menubar/tests/boot_switch_rollback_test.py"]
+paths = ["userland/menubar/"]
 run = "python3 userland/menubar/tests/boot_switch_rollback_test.py"
 
 [[test]]

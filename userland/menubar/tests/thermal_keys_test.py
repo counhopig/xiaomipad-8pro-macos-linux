@@ -46,6 +46,25 @@ class ThermalKeysContractTest(unittest.TestCase):
         missing = sorted(queried - published)
         self.assertEqual(missing, [], f'SystemMetrics.m queries unpublished Sm8750Thermal keys: {missing}')
 
+    def test_identity_and_missing_caps_survive_collection_and_rendering(self):
+        src = SYSTEM_METRICS.read_text()
+        view = (SYSTEM_METRICS.parent / 'StatusPopoverView.m').read_text()
+        for key in ('cpu%u-current-khz', 'cpu%u-max-khz', 'cpu%u-ceiling-khz', 'cpu%u-temp-deci-c'):
+            self.assertIn(key, queried_thermal_keys(src))
+        self.assertIn('&out.clusters[d]', src)
+        self.assertNotIn('clusterSortKey', src)
+        self.assertIn('prime = details.clusters[1], perf = details.clusters[0]', view)
+        self.assertIn('frequency(c.ceilingKhz)', view)
+        self.assertNotIn('ceilingKhz ?:', view)
+        self.assertRegex(src, r'ceilingKhz = [^;]+ : 0;')
+        self.assertRegex(view, r'speedLimitValid \? [^;]+ : @"--";')
+        self.assertNotIn('sm8750-dpu-refresh-hz"', src)
+        self.assertIn('sm8750-dpu-refresh-mhz', src)
+        self.assertIn('status_refresh_hz(milliHz)', src)
+        self.assertIn('CGDisplayIsBuiltin(display)', src)
+        self.assertIn('status_usb_step(step)', src)
+        self.assertNotIn('_pageSize = 4096', src)
+
     def test_parser_does_not_bleed_into_neighbor_snprintf(self):
         src = THERMAL_SRC.read_text(encoding='utf-8')
         removed, count = re.subn(
