@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-/* Minimal MAJOR.MINOR.PATCH version parser and comparator for GitHub release tags. */
+/* Strict project MAJOR.MINOR.PATCH tokens and numeric ordering. */
 #ifndef PIANO_MENUBAR_VERSION_H
 #define PIANO_MENUBAR_VERSION_H
 
@@ -22,6 +22,13 @@ static inline bool piano_version_parse(const char *s, uint32_t out[3]) {
     return *s == '\0';
 }
 
+static inline int version_compare(const uint32_t a[3], const uint32_t b[3]) {
+    for (int i = 0; i < 3; ++i) {
+        if (a[i] != b[i]) return a[i] < b[i] ? -1 : 1;
+    }
+    return 0;
+}
+
 static inline int piano_version_compare_strings(const char *a, const char *b, bool *ok) {
     uint32_t va[3], vb[3];
     if (!piano_version_parse(a, va) || !piano_version_parse(b, vb)) {
@@ -29,10 +36,7 @@ static inline int piano_version_compare_strings(const char *a, const char *b, bo
         return 0;
     }
     if (ok) *ok = true;
-    for (int i = 0; i < 3; ++i) {
-        if (va[i] != vb[i]) return va[i] < vb[i] ? -1 : 1;
-    }
-    return 0;
+    return version_compare(va, vb);
 }
 
 #endif /* PIANO_MENUBAR_VERSION_H */
