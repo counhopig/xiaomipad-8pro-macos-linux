@@ -1589,6 +1589,9 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         # its built-in software command dispatcher instead of waiting for AppleSEPManager, so LocalAuthentication can
         # create the credential contexts that every password sheet and authorization prompt goes through.
         args += ' acm_fastsim=1'
+        # k27/0067 verifies 16 KiB signature blocks before first use on this 4 KiB kernel.
+        # Use the upstream six-worker limit for the dyld cache, with up to 1 MiB per worker.
+        args += ' cs-native4k-threads=6'
         args += ' sm8750-wifi=8 sm8750-wifi-l8status=0 sm8750-wifi-iova=1 sm8750-wifi-apple80211=1 sm8750-wifi-native-boot=1 sm8750-wifi-phy=3 sm8750-wifi-sheng=0x7b'
         args += f' sm8750-wifi-country={wifi_country(output)}'
         # The system disk lives in its store on the macos partition, read and written there.

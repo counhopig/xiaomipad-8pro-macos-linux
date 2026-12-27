@@ -198,6 +198,11 @@ static void test_dma_layout(void)
     assert(UfsBuildReadWriteProtectFlag(trd, sizeof(trd), ucd, sizeof(ucd), ucd_iova, 3U, 1U) == EFI_INVALID_PARAMETER);
     assert(UfsBuildResumeActive(trd, sizeof(trd), ucd, sizeof(ucd), ucd_iova, 4U) == EFI_SUCCESS);
 
+    /* A full loader read uses all four PRDT entries. */
+    assert(UfsBuildReadCommand(trd, sizeof(trd), ucd, sizeof(ucd), ucd_iova, data_iova,
+                               1024U * 1024U, 5U, 0U, UfsReadLba10, 100U, 256U) == EFI_SUCCESS);
+    assert(UfsDataLayoutMatches(trd, ucd, data_iova, 1024U * 1024U));
+
     /* Multi-PRDT READ10 (> 256 KiB splits into 2 PRDT entries). */
     const uint32_t xfer = 300U * 1024U;
     assert(UfsBuildReadCommand(trd, sizeof(trd), ucd, sizeof(ucd), ucd_iova, data_iova,
