@@ -52,10 +52,15 @@ def build(recipe, package, glue, generated, output):
                         source/'piano', source.parents[1]/'common/rpmh', source/'piano/include',
                         package/'Sm8750Power', source.parents[1]/'common/smmu', source.parents[1]/'common/log'):
             command += ['-I',str(include)]
-        command += ['-DSM8750_KEXT_NAME="Camera"','-UTARGET_OS_OSX','-DTARGET_OS_OSX=1',
+        command += ['-DSM8750_KEXT_NAME="Camera"','-UTARGET_OS_OSX','-DTARGET_OS_OSX=1']
+        # Clang's -Wall re-enables reorder-init-list in XNU's kalloc macros.
+        # Apply warning groups before their individual exceptions.
+        warnings = [
                     '-Wno-c99-designator','-Wno-reorder-init-list','-Wall','-Wextra','-Werror','-Wno-unused-parameter','-Wno-missing-designated-field-initializers',
                     '-Wno-deprecated-enum-enum-conversion','-Wno-unnecessary-virtual-specifier',
-                    '-Wframe-larger-than=6144','-fstack-usage','-Wno-reorder-init-list']
+                    '-Wframe-larger-than=2048']
+        command += sorted(warnings, key=lambda flag: flag not in ('-Wall', '-Wextra'))
+        command.append('-fstack-usage')
         result=subprocess.run(command,cwd=record['directory'],capture_output=True,text=True)
         if result.returncode: sys.exit(result.stdout+result.stderr)
         objects.append(str(obj))

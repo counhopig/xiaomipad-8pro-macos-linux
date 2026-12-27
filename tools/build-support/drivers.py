@@ -102,6 +102,7 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
             command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
         command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',
                     '-Wno-reorder-init-list', '-Wno-deprecated-enum-enum-conversion',
+                    '-Wframe-larger-than=2048',  # 16 KiB kernel stacks, matching arm64 CONFIG_FRAME_WARN
                     '-Wno-unnecessary-virtual-specifier', '-Wno-missing-designated-field-initializers']
         command.extend(extra_flags)
         result = subprocess.run(command, cwd=record['directory'], capture_output=True, text=True, env=env)
