@@ -69,10 +69,9 @@ struct FrameSlot {
   uint64_t efrmReq = 0;
   uint64_t efrmDeadline = 0;
   uint64_t serial = 0;
-  bool forceKeyFrame = false;
   bool fullRange = false;
-  uint32_t dynBitrate = 0;
-  int32_t dynGop = -1;
+  sm8750video::session::EncFrame frame;
+  enc::PictureReport pictures;
 };
 
 struct EncHostSession {
@@ -89,6 +88,10 @@ struct EncHostSession {
   uint32_t native = 0;
   bool startedSession = false;  // esta completed
   bool nativePrepared = false;  // HFI encoder started
+  // Selector calls are serialized by the client. Once efrm starts a worker,
+  // it owns lazy preparation and its queued frames already depend on the
+  // reference layout. Read this under the session lock.
+  bool settingsLocked() const { return workerRunning || nativePrepared; }
   bool efdsDone = false;        // Guest CMFormatDescription created
   bool stopping = false;
   bool invalidating = false;
@@ -114,6 +117,7 @@ struct EncHostSession {
   // Frame queue & CompleteFrames barrier.
   FrameSlot slots[kPendingCap] = {};
   uint64_t nextSerial = 0;
+  enc::ReferencePictures references;
   unsigned pendingCount = 0;
   unsigned framesIn = 0, framesOut = 0;
   bool completeWanted = false;
@@ -176,7 +180,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
     // The client submits a frame when its GPU work is scheduled, not when it is done.
     GpuFrame frame{{c.surface, nullptr}, UINT64_MAX, 0, 0, 0, 0};
     sm8750_gpu_frame_wait(&frame);
-    sm8750video::vtsurface::lock(c, sm8750video::vtsurface::kLockReadOnly);
+    if (sm8750video::vtsurface::lock(c, sm8750video::vtsurface::kLockReadOnly)) {
 #ifdef KERNEL
     struct PhysicalReadWindow {
       IOMemoryDescriptor *md;
@@ -231,6 +235,7 @@ bool readSurfaceIntoRaw(EncHostSession *s, uint32_t id, uint8_t *rawDst, uint32_
 #endif
     if (ok) surfFullRange = (v.format == cc("420f") || v.format == cc("xf20"));
     sm8750video::vtsurface::unlock(c);
+    }
     c.memory->complete();
   }
   if (!ok && s->surfaceDiagLogs < 4) {
@@ -356,7 +361,7 @@ __attribute__((noinline)) int ensureNativePrepared(EncHostSession *s)
   const auto params = s->settings.toHfiParams();
   IOLockUnlock(s->lock);
   if (!s->geom.configure(params.width, params.height, params.stage1,
-                         params.rateControl == 2 || params.rateControl == 3, params.hevc, params.bitDepth)) {
+                         params.rateControl == 2 || params.rateControl == 3, params.hevc, params.bitDepth, params.ltrCount)) {
     sm8750_video_native_enc_close(s->native);
     s->native = 0;
     return kParamErr;
@@ -368,7 +373,7 @@ __attribute__((noinline)) int ensureNativePrepared(EncHostSession *s)
     return prepRc == -16 ? kEncoderBusy : kEncodeMalfunction;
   }
   s->avccScratchCap = s->geom.bitstream;
-  s->sbufScratchCap = s->geom.bitstream + 4096u;
+  s->sbufScratchCap = s->geom.bitstream + 16384u; // the longest list of coded pictures takes 14.5 KiB
   s->avccScratch = static_cast<uint8_t *>(IOMalloc(s->avccScratchCap));
   s->sbufScratch = static_cast<uint8_t *>(IOMalloc(s->sbufScratchCap));
   if (!s->avccScratch || !s->sbufScratch) {
@@ -378,7 +383,9 @@ __attribute__((noinline)) int ensureNativePrepared(EncHostSession *s)
     s->native = 0;
     return kNoMemory;
   }
+  IOLockLock(s->lock);
   s->nativePrepared = true;
+  IOLockUnlock(s->lock);
   IOLog("Sm8750VideoVTEnc: HFI %s %u-bit encoder started session %08x %ux%u fps %u br %u rc %u gop %u stage %u\n",
         params.hevc ? "HEVC" : "H.264", params.bitDepth, s->native, params.width, params.height, params.fps, params.bitrate,
         params.rateControl, params.gopFrames, params.stage1 ? 1u : 2u);
@@ -480,7 +487,7 @@ void encWorker(void *arg, wait_result_t)
         const uint32_t sbufLen = enc::serializeSampleBuffer(
           s->avccScratch, avccLen, s->avcC, s->avcCLen,
           s->geom.width, s->geom.height, copy.pts, copy.dur,
-          isSync, sendFdsc, &settingsSnap, s->sbufScratch, s->sbufScratchCap, isHevc);
+          isSync, sendFdsc, &settingsSnap, s->sbufScratch, s->sbufScratchCap, isHevc, &copy.pictures);
         if (!sbufLen) { noteFailure(s, 49, kEncodeMalfunction); break; }
 
         const uint64_t eemtReq = nextHostRequest(s);
@@ -534,16 +541,14 @@ void encWorker(void *arg, wait_result_t)
           noteFailure(s, 55, kBadData);
           break;
         }
-        uint32_t dynColorInfo = 0;
         IOLockLock(s->lock);
         if (surfFullRange != s->hfiFullRange) {
           s->hfiFullRange = surfFullRange;
-          dynColorInfo = s->settings.packedColorInfo(surfFullRange);
+          nextIn.frame.colorInfo = s->settings.packedColorInfo(surfFullRange);
         }
         IOLockUnlock(s->lock);
         const int subRc = sm8750_video_native_enc_submit_input(
-          s->native, rawIdx, uint64_t(nextIn.token), nextIn.forceKeyFrame,
-          nextIn.dynBitrate, nextIn.dynGop, dynColorInfo);
+          s->native, rawIdx, uint64_t(nextIn.token), &nextIn.frame);
         if (subRc) { noteFailure(s, 56, subRc); break; }
         IOLockLock(s->lock);
         if (FrameSlot *sf = findSlotByToken(s, nextIn.token)) {
@@ -644,12 +649,12 @@ void encWorker(void *arg, wait_result_t)
     IOLog("Sm8750VideoVTEnc: worker close session %08x status %d frames-in %u frames-out %u\n",
           s->native, s->closeError, s->framesIn, s->framesOut);
     s->native = 0;
-    s->nativePrepared = false;
   }
   if (s->avccScratch) { IOFree(s->avccScratch, s->avccScratchCap); s->avccScratch = nullptr; }
   if (s->sbufScratch) { IOFree(s->sbufScratch, s->sbufScratchCap); s->sbufScratch = nullptr; }
 
   IOLockLock(s->lock);
+  s->nativePrepared = false;
   s->workerRunning = false;
   IOLockWakeup(s->lock, &s->workerRunning, false);
   IOLockUnlock(s->lock);
@@ -695,15 +700,14 @@ bool startEncWorker(EncHostSession *s)
 
 __attribute__((noinline)) void sendSupportedProperties(const enc::HostCallbacks &cb, const Header &h, bool hevc)
 {
-  Plist *p = new Plist();
+  auto *p = new vtwire::PlistMessage<2048>();
   if (!p) { sendStatus(cb, h, kNoMemory); return; }
-  uint8_t b[2048];
   const int root = enc::supportedProperties(*p, hevc);
-  Writer w(b, sizeof b);
+  Writer w(p->bytes, sizeof p->bytes);
   w.header(h.type, FlagReply, h.uuid, h.request);
   w.s32(cc(",err"), 0);
   w.plist(cc(",sup"), *p, root);
-  sendWriter(cb, w, b);
+  sendWriter(cb, w, p->bytes);
   delete p;
 }
 
@@ -889,9 +893,9 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
       break;
     }
     IOLockLock(s->lock);
-    const bool profileLocked = s->nativePrepared;
+    const bool profileLocked = s->settingsLocked();
     const int rc = s->settings.applyProperty(key, pv, pv.topObject, profileLocked);
-    if (!rc && s->nativePrepared) {
+    if (!rc && profileLocked) {
       if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
         s->pendingDynBitrate = s->settings.effectiveBitrate();
       else if (!strcmp(key, "MaxKeyFrameInterval") || !strcmp(key, "MaxKeyFrameIntervalDuration") ||
@@ -911,12 +915,12 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     }
     int firstRc = 0;
     IOLockLock(s->lock);
-    const bool profileLocked = s->nativePrepared;
+    const bool profileLocked = s->settingsLocked();
     const bool walked = pv.forEachDict(pv.topObject, [&](const char *key, uint64_t valRef) {
       const int rc = s->settings.applyProperty(key, pv, valRef, profileLocked);
       // Ignore unsupported optional keys in bulk set unless a known key is malformed or locked.
       if ((rc == kParamErr || rc == kPropReadOnly) && !firstRc) firstRc = rc;
-      if (!rc && s->nativePrepared) {
+      if (!rc && profileLocked) {
         if (!strcmp(key, "AverageBitRate") || !strcmp(key, "ConstantBitRate"))
           s->pendingDynBitrate = s->settings.effectiveBitrate();
         else if (!strcmp(key, "MaxKeyFrameInterval") || !strcmp(key, "MaxKeyFrameIntervalDuration") ||
@@ -931,10 +935,8 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
   }
   case cc("esta"): {
     int32_t w = 0, ht = 0;
-    if (!paramWxh(m, n, cc(",vdi"), w, ht) || w < int32_t(sm8750video::session::EncGeometry::kMinWidth) ||
-        ht < int32_t(sm8750video::session::EncGeometry::kMinHeight) ||
-        w > int32_t(sm8750video::session::EncGeometry::kMaxWidth) ||
-        ht > int32_t(sm8750video::session::EncGeometry::kMaxHeight) || ((w | ht) & 1)) {
+    if (!paramWxh(m, n, cc(",vdi"), w, ht) ||
+        !sm8750video::session::EncGeometry::supports(uint32_t(w), uint32_t(ht), s->settings.bitDepth)) {
       sendStatus(*cb, h, kUnsupported);
       break;
     }
@@ -1003,8 +1005,11 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
   case cc("epfr"): {
     IOLockLock(s->lock);
     const bool ready = s->startedSession && !s->stopping && !s->firstError;
+    const bool running = s->workerRunning, prepared = s->nativePrepared;
     IOLockUnlock(s->lock);
     if (!ready) { sendStatus(*cb, h, kBadState); break; }
+    // Never prepare alongside the worker or wait for it inside selector3.
+    if (running) { sendStatus(*cb, h, prepared ? 0 : kEncoderBusy); break; }
     const int prepErr = ensureNativePrepared(s);
     if (prepErr) { sendStatus(*cb, h, prepErr); break; }
     if (!startEncWorker(s)) { sendStatus(*cb, h, kNoMemory); break; }
@@ -1021,16 +1026,10 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
         surfaceCount < 1 || !surfaces || !surfaces[0]) {
       return kBadData;
     }
-    bool forceKey = false;
-    if (param(m, n, cc(",fpr"), fprParam) && fprParam.type == cc("=pls")) {
-      enc::PlistView pv;
-      if (pv.parse(fprParam.value, fprParam.size)) {
-        pv.forEachDict(pv.topObject, [&](const char *k, uint64_t vr) {
-          if (!strcmp(k, "ForceKeyFrame")) { bool b = false; if (pv.asBool(vr, b)) forceKey = b; }
-          return true;
-        });
-      }
-    }
+    enc::FrameOptions options;
+    enc::PlistView pv;
+    if (param(m, n, cc(",fpr"), fprParam) && fprParam.type == cc("=pls") && pv.parse(fprParam.value, fprParam.size))
+      options.parse(pv);
     IOLockLock(s->lock);
     if (!s->startedSession || s->stopping || s->firstError || s->completeWanted ||
         s->pendingCount >= kPendingCap || findSlotByToken(s, token)) {
@@ -1057,10 +1056,18 @@ int sm8750_video_vtenc_message(void **sessionSlot, const enc::HostCallbacks *cb,
     slot->dur = dur;
     memcpy(slot->inputUuid, uuiParam.value, 16);
     slot->surfaceId = surfaces[0];
+    if (s->settings.clientControl && !s->references.code(options, s->settings.longTermSlots(), slot->frame, slot->pictures)) {
+      slot->state = FrameSlot::Free;
+      IOLockUnlock(s->lock);
+      return kParamErr;
+    }
+    if (!options.reportPictures) slot->pictures.count = 0;
     slot->serial = ++s->nextSerial;
-    slot->forceKeyFrame = forceKey;
-    slot->dynBitrate = s->pendingDynBitrate;
-    slot->dynGop = s->pendingDynGop;
+    slot->frame.key = options.key;
+    slot->frame.qp = options.qp;
+    slot->frame.layers = options.temporalId ? options.temporalId + 1 : 0;
+    slot->frame.bitrate = s->pendingDynBitrate;
+    slot->frame.gop = s->pendingDynGop;
     s->pendingDynBitrate = 0;
     s->pendingDynGop = -1;
     ++s->pendingCount;

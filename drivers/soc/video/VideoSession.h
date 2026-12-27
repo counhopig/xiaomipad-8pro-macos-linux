@@ -1175,6 +1175,7 @@ public:
     };
     if (recoverCleanup) {
       if (!sessionRecoverable()) return abortCleanup(r.error ? r.error : kErrHfi);
+      routedError = 0;
     } else if (failClosed && r.error) {
       return abortCleanup(r.error);
     }

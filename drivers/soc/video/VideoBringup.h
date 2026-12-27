@@ -1236,9 +1236,14 @@ class Bringup {
   __attribute__((noinline)) int runV4SelfTest()
   {
     session::SelfTest<Bringup<Hw>> test(*this, ladder.layout);
-    int rc = test.run();
-    int outerStep = 0;
+    const int rc = test.run();
     v4 = test.r;
+    return rc;
+  }
+
+  int finishV4SelfTest(int rc)
+  {
+    int outerStep = 0;
     if (rc) {
       failureRaw(60 + int(v4.failedStage), rc);
       queueTrace("V4-error"); bankTrace("V4-error"); coreTrace("V4-error"); sfrTrace("V4-error");
@@ -1315,7 +1320,7 @@ class Bringup {
     }
     hw.note("V3 first-HFI PASS: INIT success version received cmd-consumed %u doorbells %u fsr %08x watchdog %u",
             mem.ld(hfi::qhdr(hfi::kCmdq) + hfi::kQRead), doorbells, rep.fsr, unsigned(watchdogSeen != 0));
-    if (opt.level == 5) return runV4SelfTest();
+    if (opt.level == 5) return finishV4SelfTest(runV4SelfTest());
     waitIdle();
     if ((rc = collapse())) return v3fail(kStepPcPrep, rc);
     for (unsigned i = 1; i <= opt.resumes; ++i) {
