@@ -227,7 +227,8 @@ void fill(unsigned slot,bool pullNow,uint64_t hostTime) {
         dmaClean(dst,periodBytes);
         return;
     }
-    int16_t stereo[periodFrames*2];
+    // Expand stereo from the second half of this free slot. Both samples are read before each four-channel write.
+    auto *stereo=dst+2*periodFrames;
     const Sm8750OutputSink sink=snapshotSink();
     unsigned n=sink.pull?sink.pull(sink.context,stereo,periodFrames,hostTime):0;
     if(n>periodFrames) n=periodFrames;

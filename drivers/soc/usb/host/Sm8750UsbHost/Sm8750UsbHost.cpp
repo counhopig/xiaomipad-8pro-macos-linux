@@ -1249,7 +1249,8 @@ void ponRead(trace::Previous &p, uint8_t *pushed, unsigned capacity)
 }
 
 // At the start of the boot: the previous boot's trace reported (and published while it names a reset during a loan), then cleared.
-void traceBoot(IOService *self)
+// Let the trace buffers leave the stack before the survey and the long-lived port manager.
+__attribute__((noinline)) void traceBoot(IOService *self)
 {
   using namespace trace;
   Previous p;
@@ -1584,7 +1585,7 @@ void appleStack(const Xhci &x, uint32_t seconds)
 }
 
 // Levels 5 and 6 after the survey: one host session; *line gets its one-line summary (the sm8750-usbhost-host property).
-void hostSession(char *line, size_t size)
+__attribute__((noinline)) void hostSession(char *line, size_t size)
 {
   const uint32_t session = gArgs.back;
   gHostDeadline = session ? nowMs() + uint64_t(session) * 1000 : 0;
@@ -2006,8 +2007,12 @@ void publishPort(IOService *self, bool ucsiOn, const PortWitnesses &w, const Por
   self->setProperty("sm8750-usbhost-summary", line);
 }
 
+struct PortLines {
+  char current[400], previous[400];
+};
+
 // Levels 3 and 4: runs for the rest of the boot.
-void portManager(IOService *self)
+void portManager(IOService *self, PortLines &lines)
 {
   using namespace sm8750ucsi;
   const bool ucsiOn = gArgs.level == 4;
@@ -2028,7 +2033,9 @@ void portManager(IOService *self)
   bool ready = false;
   uint32_t panLogged = 0;
   uint8_t lastPan[3] = {0xff, 0xff, 0xff};
-  char line[400], lastLine[400] = "";
+  auto &line = lines.current;
+  auto &lastLine = lines.previous;
+  lastLine[0] = 0;
   if (gArgs.handoff == 6) {
     // Resolve the real library closure while CDC still runs. A missing class
     // must never consume a controller loan or erase its own failure evidence.
@@ -2195,6 +2202,7 @@ void portManager(IOService *self)
 // ------------------------------------------------------------------------------------------------------------ the service
 class Sm8750UsbHost : public IOService {
   OSDeclareDefaultStructors(Sm8750UsbHost)
+  PortLines fPortLines;   // only the service thread runs the port manager
   void run();
   static void thread(void *self, wait_result_t);
 
@@ -2402,7 +2410,7 @@ void Sm8750UsbHost::run()
     unmapRegion(gCore);   // the SPMI windows: the port manager reads no PMIC register
     unmapRegion(gCnfg);
     unmapRegion(gObsv);
-    portManager(this);    // the rest of the boot (returns only when the relay refused us)
+    portManager(this, fPortLines);    // the rest of the boot (returns only when the relay refused us)
   }
 
   if (gArgs.level == 2 && gArgs.watch) {

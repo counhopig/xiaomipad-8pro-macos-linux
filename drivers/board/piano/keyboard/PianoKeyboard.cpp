@@ -674,6 +674,9 @@ class PianoKeyboard : public IOService {
   IONotifier *fPublished = nullptr;
   BitI2c fBus;
   Pointer fPointer;
+  // The polling thread finishes logging and sending all frames before it dispatches the next report.
+  CoverMtOut fMtOut;
+  char fReportLine[220], fDecodedKeys[80];
   Keys fKeyFilter;
   Backlight fBacklight;
   PollPlan fPoll;
@@ -1676,7 +1679,8 @@ static const char *keyList(const uint8_t *k, char *out, size_t size)
 
 void PianoKeyboard::dispatch(const Report &r)
 {
-  char line[220], decoded[80];
+  auto &line = fReportLine;
+  auto &decoded = fDecodedKeys;
   const bool show = gArgs.level < 2 || gArgs.trace;
   switch (r.id) {
   case kIdKeyboard: {
@@ -1720,7 +1724,8 @@ void PianoKeyboard::dispatch(const Report &r)
     fTouchSeen = true;
     if (show && (fTouch <= 120 || fTouch % 25 == 0)) note("touch %u: %s", fTouch, hex(r.bytes, r.length, line, sizeof line));
     uint8_t out[2][kPointerBytes];
-    CoverMtOut mo;
+    CoverMtOut &mo = fMtOut;
+    mo.frameCount = 0;   // touch leaves the output untouched without a multitouch device
     const uint64_t now = nowMs();
     backlight(fBacklight.input(now), "backlight (a touch after idle)");
     const uint32_t session = fMtHid ? fMtHid->fFeatures.session() : 0;
