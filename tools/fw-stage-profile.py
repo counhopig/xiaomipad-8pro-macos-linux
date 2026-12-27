@@ -7,7 +7,8 @@ import shutil
 import sys
 
 REPO = Path(__file__).resolve().parents[1]
-root, diag, secpart = map(Path, sys.argv[1:])
+# Older preparation scripts append an unused third argument.
+root, diag = map(Path, sys.argv[1:3])
 BOARD = os.environ.get("BOARD") or "piano"
 if BOARD == "piano":
     board = root / "Platforms/Xiaomi/pianoPkg"
@@ -15,7 +16,6 @@ if BOARD == "piano":
 else:
     raise SystemExit(f"Unsupported board {BOARD!r} for the UEFI profile")
 PKG = f"{BOARD}Pkg"
-BIN = BOARD
 sil = root / "Silicon/Silicium/SiliciumPkg"
 qcom = root / "Silicon/Qualcomm"
 def edit(path, old, new):
@@ -51,7 +51,6 @@ fdf.write_text(text.split("  !include Include/APRIORI.inc")[0] + f"""  APRIORI D
   }}
   INF MdeModulePkg/Core/Dxe/DxeMain.inf
   INF {PKG}/Diagnostic/Banner.inf
-  !include Include/RAW.inc
 
 [FV.FVMAIN_COMPACT]""" + text.split("[FV.FVMAIN_COMPACT]")[1])
 memory = board / "Library/MemoryMapLib/MemoryMapLib.c"
@@ -104,7 +103,4 @@ PlatformInitialize (VOID)
 """)
 shutil.copyfile(diag / "Checkpoint.h", sec.with_name("Checkpoint.h"))
 shutil.copyfile(REPO / "boot/darwin/Handoff.h", sec.with_name("Handoff.h"))
-target = root / f"Binaries/{BIN}/RawFiles/SecParti.cfg"
-target.parent.mkdir(parents=True, exist_ok=True)
-shutil.copyfile(secpart, target)
 shutil.copytree(diag, board / "Diagnostic")

@@ -14,7 +14,7 @@ expands LZMA-compressed sections and nested volumes, and writes:
   <out>/uefiplat.cfg                           copied out when present
 
 Board packages select modules by UI name. Keep the full extracted tree local.
-The Piano build uses the pinned SecParti.cfg member in firmware/vendor/piano/.
+The piano FD is built from source without any extracted stock modules.
 
 Standard library only; the input is treated as untrusted data.
 """
@@ -84,9 +84,20 @@ def parse_sections(data, path, context):
             data_offset, = struct.unpack_from("<H", body, 16)
             inner = data[offset + data_offset:offset + size]
             if guid == LZMA_GUID:
-                inner = lzma.decompress(inner, format=lzma.FORMAT_ALONE)
+                if "audit" in context:
+                    if context.get("expanded"):
+                        raise FormatError("Unexpected nested compressed firmware volume")
+                    context["expanded"] = True
+                    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_ALONE, memlimit=64 << 20)
+                    inner = decoder.decompress(inner, max_length=4 << 20)
+                    if not decoder.eof or decoder.unused_data:
+                        raise FormatError("Unbounded or trailing LZMA data")
+                    context["audit"](inner)
+                else:
+                    inner = lzma.decompress(inner, format=lzma.FORMAT_ALONE)
             elif guid == CRC32_GUID:
-                pass
+                if "audit" in context:
+                    raise FormatError("Unexpected CRC container in piano profile")
             else:
                 yield path, ("GUIDED", str(guid)), inner
                 inner = None
@@ -114,9 +125,13 @@ def parse_volume(data, path, context):
         ext_size, = struct.unpack_from("<I", data, ext_offset + 16)
         start = ext_offset + ext_size
     offset = start + (-start % 8)
+    if "audit" in context and (length != len(data) or path.count("/fv") > 1):
+        raise FormatError("Unexpected firmware volume bounds")
     end = min(length, len(data))
     while offset + 24 <= end:
         if data[offset:offset + 24] == bytes([erase]) * 24:
+            if "audit" in context and data[offset:] != bytes([erase]) * (end - offset):
+                raise FormatError("Nonempty firmware volume tail")
             break
         name = guid_at(data, offset)
         kind = data[offset + 18]

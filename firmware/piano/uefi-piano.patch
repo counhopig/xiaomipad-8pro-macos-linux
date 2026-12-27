@@ -225,15 +225,6 @@ new file mode 100644
 @@ -0,0 +1,2 @@
 +  INF MdeModulePkg/Core/Dxe/DxeMain.inf
 +  INF pianoPkg/Diagnostic/Banner.inf
-diff --git a/Platforms/Xiaomi/pianoPkg/Include/RAW.inc b/Platforms/Xiaomi/pianoPkg/Include/RAW.inc
-new file mode 100644
---- /dev/null
-+++ b/Platforms/Xiaomi/pianoPkg/Include/RAW.inc
-@@ -0,0 +1,4 @@
-+  FILE FREEFORM = A1E235DE-E825-4591-9623-C43175811826 {
-+    SECTION UI = "SecParti.cfg"
-+    SECTION RAW = Binaries/piano/RawFiles/SecParti.cfg
-+  }
 diff --git a/Platforms/Xiaomi/pianoPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c b/Platforms/Xiaomi/pianoPkg/Library/ConfigurationMapLib/ConfigurationMapLib.c
 new file mode 100644
 --- /dev/null
@@ -539,7 +530,7 @@ diff --git a/Platforms/Xiaomi/pianoPkg/piano.fdf b/Platforms/Xiaomi/pianoPkg/pia
 new file mode 100644
 --- /dev/null
 +++ b/Platforms/Xiaomi/pianoPkg/piano.fdf
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,142 @@
 +##
 +#  Copyright (c) 2018, Linaro Limited. All rights reserved.
 +#
@@ -630,7 +621,6 @@ new file mode 100644
 +  INF UniXNUPkg/Driver/UniXNUDxe/UniXNUDxe.inf
 +  INF UniXNUPkg/Driver/UniXNURamDiskDxe/UniXNURamDiskDxe.inf
 +  INF DarwinBootPkg/Driver/DarwinBoot.inf
-+  !include Include/RAW.inc
 +
 +  # RAM Manager
 +  INF SiliciumPkg/Drivers/RamManagerDxe/RamManagerDxe.inf
