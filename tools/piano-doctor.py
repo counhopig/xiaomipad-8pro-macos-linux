@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host, input, backup, and read-only device preflight for Xiaomi Pad 8 Pro (piano).
 
-Validates the single stable main workflow (Native Metal V2 defaults,
+Validates the feat/turnipmetal workflow (TurnipMetal,
 --persistent-data --esp --reset-after 0). Never modifies repository files,
 device storage, or backups, and never reads or collects secret files.
 """
@@ -62,6 +62,7 @@ except (OSError, KeyError, ValueError):
 
 DISK_PRESETS = {256: 60817408, 512: 124552192}
 MIN_ANDROID_GIB = 16
+STOCK_USERDATA_SKUS = {}
 try:
     _BOARD = tomllib.loads((REPO / 'boards/piano/board.toml').read_text(encoding='utf-8'))
     _INST = _BOARD.get('installer', {})
@@ -69,7 +70,13 @@ try:
         DISK_PRESETS[512] = int(_INST['disk_sectors'])
     if 'android_gib' in _INST:
         MIN_ANDROID_GIB = int(_INST['android_gib'])
-except (OSError, ValueError):
+    # tools/installer/layout.py validates stock userdata through the last usable LBA
+    # (sectors - 6), inclusive. A resized partition only describes Android's allocation.
+    STOCK_USERDATA_SKUS = {
+        (sectors - 6 - _INST['userdata_first_lba'] + 1) * _INST['sector_bytes']: sku
+        for sku, sectors in DISK_PRESETS.items()
+    }
+except (OSError, KeyError, ValueError):
     pass
 
 SECRET_NAME_RE = re.compile(
@@ -125,12 +132,6 @@ RECOMMENDED_APPLE_INPUTS = [
 ]
 REQUIRED_FIRMWARE = [
     ('piano-firmware/Sm8750Video/vpu35_4v.mbn', 'Iris VPU 3.5 video firmware (pins/vendor-firmware.lock.toml)'),
-]
-OPTIONAL_FIRMWARE = [
-    ('piano-firmware/novatek_nt36532_piano_fw_boe.bin', 'NT36532E BOE touch firmware'),
-    ('piano-firmware/novatek_nt36532_piano_fw_csot.bin', 'NT36532E CSOT touch firmware'),
-    ('piano-firmware/MCU_Upgrade.bin', 'WN8030 keyboard cover firmware'),
-    ('piano-firmware/fs19xx.fsm', 'FS19xx speaker amplifier preset'),
     ('piano-firmware/Adreno830/gen80000_gmu.bin', 'Adreno 830 GMU firmware'),
     ('piano-firmware/Adreno830/gen80000_sqe.fw', 'Adreno 830 SQE firmware'),
     ('piano-firmware/Adreno830/gen80000_aqe.fw', 'Adreno 830 AQE firmware'),
@@ -141,6 +142,12 @@ OPTIONAL_FIRMWARE = [
     ('piano-firmware/WCN7860/bdwlan.elf', 'WCN7860 board data'),
     ('piano-firmware/WCN7860/regdb.bin', 'WCN7860 regulatory database'),
     ('piano-firmware/WCN7860/qdss_trace_config_v2.cfg', 'WCN7860 trace config'),
+]
+OPTIONAL_FIRMWARE = [
+    ('piano-firmware/novatek_nt36532_piano_fw_boe.bin', 'NT36532E BOE touch firmware'),
+    ('piano-firmware/novatek_nt36532_piano_fw_csot.bin', 'NT36532E CSOT touch firmware'),
+    ('piano-firmware/MCU_Upgrade.bin', 'WN8030 keyboard cover firmware'),
+    ('piano-firmware/fs19xx.fsm', 'FS19xx speaker amplifier preset'),
 ]
 
 
@@ -252,7 +259,7 @@ def _is_tmpfs_path(path: Path, mounts_text: str) -> tuple[bool, str]:
 
 
 def map_storage_sku(size_bytes: int) -> int | None:
-    """Map observed UFS total or stock userdata size (bytes) to 256 or 512 GiB SKU."""
+    """Map the whole UFS disk size reported by ADB to the 256 or 512 GB SKU."""
     gib = size_bytes / GIB
     if 150 <= gib <= 300:
         return 256
@@ -707,7 +714,9 @@ def _check_inputs(checks: list[dict], inputs_dir: Path) -> None:
     for rel, desc in REQUIRED_FIRMWARE:
         if is_secret_name(rel):
             continue
-        candidate = resolved / rel
+        # Match the desktop and Wi-Fi builders' search order without opening firmware.
+        vendor = REPO / 'firmware/vendor/piano' / Path(rel).relative_to('piano-firmware')
+        candidate = vendor if vendor.is_file() else resolved / rel
         if not candidate.is_file() or candidate.stat().st_size <= 0:
             missing_req_fw.append(f'{rel} ({desc})')
     if missing_req_fw:
@@ -728,7 +737,7 @@ def _check_inputs(checks: list[dict], inputs_dir: Path) -> None:
                 'inputs.firmware_required',
                 'ok',
                 'OK-INPUT-FIRMWARE',
-                'Required local video firmware exists and is non-empty.',
+                'Required video, GPU and Wi-Fi firmware files exist and are non-empty.',
             )
         )
 
@@ -746,7 +755,7 @@ def _check_inputs(checks: list[dict], inputs_dir: Path) -> None:
                 'warn',
                 'WARN-INPUT-FIRMWARE',
                 f'{len(missing_opt_fw)} optional/board firmware file(s) missing under piano-firmware/.',
-                action='Verify touch/keyboard/audio/GPU/Wi-Fi firmware files are staged before full bundle build.',
+                action='Check optional touch, keyboard and audio files for this board.',
                 do_not='Do not read or print local key header files.',
                 detected={'missing': missing_opt_fw},
             )
@@ -1127,7 +1136,7 @@ def _check_device(
         if userdata_raw:
             try:
                 ud_bytes = int(userdata_raw, 16)
-                disk_gib = map_storage_sku(ud_bytes)
+                disk_gib = STOCK_USERDATA_SKUS.get(ud_bytes)
                 detected['userdata_gib'] = round(ud_bytes / GIB, 2)
             except ValueError:
                 pass
@@ -1152,8 +1161,9 @@ def _check_device(
                     'device.storage',
                     'warn',
                     'WARN-DEV-STORAGE',
-                    'Could not infer 256/512 GB SKU from fastboot userdata size (tablet may already be partitioned).',
-                    action='Confirm exact 4096-byte sectors using `tools/install inspect` before building a new bundle.',
+                    'Fastboot did not report a known stock userdata length. Verify the disk geometry before building.',
+                    action='Build the RAM installer with tools/installer-build, then use tools/install inspect '
+                           '--installer-image to read the 4096-byte sector count before building a bundle.',
                     do_not='Do not pass --disk-gib 512 on a 256 GB tablet.',
                 )
             )
@@ -1268,18 +1278,21 @@ def compute_next_command(
             cmd += f' --work-dir {shlex.quote(str(work_dir))}'
         return cmd
     disk_gib = detected.get('disk_gib')
-    inputs_str = shlex.quote(str(inputs_dir)) if inputs_dir is not None else '/path/to/inputs'
-    output_str = shlex.quote(str(output_dir)) if output_dir is not None else '/path/to/out-piano'
+    inputs = str(inputs_dir or '/path/to/inputs')
+    output = output_dir or Path('/path/to/out-piano')
     if disk_gib in (256, 512):
-        return (
-            f'python3 tools/build bundle --inputs {inputs_str} --output {output_str} '
-            f'--layout android-macos --disk-gib {disk_gib} --android-gib {MIN_ANDROID_GIB}'
-        )
-    work_str = shlex.quote(str(work_dir)) if work_dir is not None else '/path/to/install-piano'
-    return (
-        'python3 tools/install inspect --serial YOUR_FASTBOOT_SERIAL '
-        f'--bundle /path/to/bundle-android-macos --work {work_str}'
-    )
+        return shlex.join([
+            'python3', 'tools/build', 'bundle', '--inputs', inputs, '--output', str(output),
+            '--layout', 'android-macos', '--disk-gib', str(disk_gib), '--android-gib', str(MIN_ANDROID_GIB),
+        ])
+    # A resized userdata partition tells us nothing about total capacity. No bundle exists yet.
+    ram = output / 'ram-installer'
+    build = shlex.join(['python3', 'tools/installer-build', '--inputs', inputs, '--output', str(ram)])
+    inspect = shlex.join([
+        'python3', 'tools/install', 'inspect', '--serial', 'YOUR_FASTBOOT_SERIAL',
+        '--installer-image', str(ram / 'installer.img'), '--work', str(work_dir or '/path/to/install-piano'),
+    ])
+    return build + ' && ' + inspect
 
 
 def run_doctor(
@@ -1357,7 +1370,7 @@ def run_doctor(
     overall = 'fail' if 'fail' in statuses else ('warn' if 'warn' in statuses else 'ok')
     report = {
         'schema_version': SCHEMA_VERSION,
-        'profile': 'main-stable',
+        'profile': 'feat/turnipmetal',
         'overall_status': overall,
         'detected': detected,
         'checks': checks,

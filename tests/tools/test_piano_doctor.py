@@ -4,8 +4,11 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import runpy
+import shlex
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 import zipfile
@@ -63,9 +66,10 @@ class PianoDoctorTest(unittest.TestCase):
         )
         self.assertEqual(serials, [])
         self.assertEqual(report['schema_version'], 1)
+        self.assertEqual(report['profile'], 'feat/turnipmetal')
         self.assertEqual(report['overall_status'], 'ok')
         self.assertFalse(report['detected']['is_wsl2'])
-        self.assertNotIn('turnipmetal', json.dumps(report).lower())
+        self.assertNotIn('main-stable', json.dumps(report).lower())
 
     def test_wsl2_no_device_emits_usbipd_guidance(self):
         report, _ = DOCTOR.run_doctor(
@@ -161,8 +165,43 @@ class PianoDoctorTest(unittest.TestCase):
         self.assertIn('WARN-INPUT-FIRMWARE', codes)
         self.assertNotIn('DO_NOT_READ', json.dumps(report))
 
+    def test_every_gpu_and_wifi_file_is_required_for_a_fresh_build(self):
+        gpu = runpy.run_path(str(REPO / 'tools/stock-inputs.py'))['firmware_specs']()
+        wifi = tomllib.loads((REPO / 'boards/piano/board.toml').read_text())['wifi']['firmware']
+        files = [Path('Adreno830') / name for name in gpu]
+        files.extend(Path('WCN7860') / entry['name'] for entry in wifi)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DOCTOR, 'REPO', Path(tmp) / 'repo'):
+            inputs = Path(tmp) / 'inputs'
+            for name in [*files, Path('Sm8750Video/vpu35_4v.mbn')]:
+                path = inputs / 'piano-firmware' / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'firmware')
+            for name in files:
+                with self.subTest(name=name):
+                    path = inputs / 'piano-firmware' / name
+                    path.unlink()
+                    checks = []
+                    DOCTOR._check_inputs(checks, inputs)
+                    path.write_bytes(b'firmware')
+                    required = next(c for c in checks if c['id'] == 'inputs.firmware_required')
+                    self.assertEqual(required['status'], 'fail')
+                    self.assertEqual(required['code'], 'ERR-INPUT-FIRMWARE')
+                    self.assertIn(str(name), required['summary'])
+
+            vendor = DOCTOR.REPO / 'firmware/vendor/piano' / files[0]
+            vendor.parent.mkdir(parents=True)
+            vendor.touch()
+            checks = []
+            DOCTOR._check_inputs(checks, inputs)
+            self.assertIn('ERR-INPUT-FIRMWARE', {c['code'] for c in checks})
+            vendor.write_bytes(b'firmware')
+            (inputs / 'piano-firmware' / files[0]).unlink()
+            checks = []
+            DOCTOR._check_inputs(checks, inputs)
+            self.assertIn('OK-INPUT-FIRMWARE', {c['code'] for c in checks})
+
     def test_inputs_missing_required_fails_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, patch.object(DOCTOR, 'REPO', Path(tmp) / 'repo'):
             inputs = Path(tmp) / 'empty-inputs'
             inputs.mkdir()
             report, _ = DOCTOR.run_doctor(
@@ -224,7 +263,7 @@ class PianoDoctorTest(unittest.TestCase):
             'slot-successful:a': 'yes',
             'slot-unbootable:a': 'no',
             'slot-retry-count:a': '7',
-            'partition-size:userdata': hex(460 * (1 << 30)),
+            'partition-size:userdata': '0x73517fb000',
         })
         report, _ = DOCTOR.run_doctor(
             run_cmd=runner,
@@ -243,38 +282,66 @@ class PianoDoctorTest(unittest.TestCase):
         self.assertEqual(report['overall_status'], 'fail')
         self.assertIn('ERR-DEV-LOCKED', {c['code'] for c in report['checks']})
 
-    def test_device_256gb_and_512gb_mapping(self):
-        for ud_gib, expect_sku in ((218, 256), (460, 512)):
-            with self.subTest(expect_sku=expect_sku):
-                runner = self._fb_runner({
-                    'product': 'piano',
-                    'unlocked': 'yes',
-                    'is-userspace': 'no',
-                    'current-slot': 'a',
-                    'slot-successful:a': 'yes',
-                    'slot-unbootable:a': 'no',
-                    'slot-retry-count:a': '7',
-                    'partition-size:userdata': hex(ud_gib * (1 << 30)),
-                })
-                report, _ = DOCTOR.run_doctor(
-                    run_cmd=runner,
-                    which=_fake_which_all,
-                    library_exists=lambda _n: True,
-                    free_gib=lambda _p: (120.0, Path('/data')),
-                    kvm_accessible=lambda: True,
-                    proc_version='Linux version 6.12.0',
-                    meminfo='MemTotal:       32768000 kB\n',
-                    mounts_text='/dev/sda1 / ext4 rw 0 0\n',
-                    sys_platform='linux',
-                    machine='x86_64',
-                    py_version=(3, 12, 5),
-                    cpu_count=8,
-                )
+    def _fastboot_storage_report(self, userdata):
+        runner = self._fb_runner({
+            'product': 'piano',
+            'unlocked': 'yes',
+            'is-userspace': 'no',
+            'current-slot': 'a',
+            'slot-successful:a': 'yes',
+            'slot-unbootable:a': 'no',
+            'slot-retry-count:a': '7',
+            'partition-size:userdata': userdata,
+        })
+        report, _ = DOCTOR.run_doctor(
+            run_cmd=runner,
+            which=_fake_which_all,
+            library_exists=lambda _n: True,
+            free_gib=lambda _p: (120.0, Path('/data')),
+            kvm_accessible=lambda: True,
+            proc_version='Linux version 6.12.0',
+            meminfo='MemTotal:       32768000 kB\n',
+            mounts_text='/dev/sda1 / ext4 rw 0 0\n',
+            sys_platform='linux',
+            machine='x86_64',
+            py_version=(3, 12, 5),
+            cpu_count=8,
+        )
+        self.assertEqual(report['detected']['slot'], 'a')
+        return report
+
+    def test_fastboot_stock_userdata(self):
+        # Exact byte lengths from the first userdata LBA through the last usable LBA.
+        for length, sku, sectors in (('0x36893fb000', 256, 60817408), ('0x73517fb000', 512, 124552192)):
+            with self.subTest(length=length):
+                report = self._fastboot_storage_report(length)
                 self.assertEqual(report['overall_status'], 'ok')
-                self.assertEqual(report['detected']['disk_gib'], expect_sku)
-                self.assertEqual(report['detected']['slot'], 'a')
-                self.assertIn(f'--disk-gib {expect_sku}', report['next_command'])
-                self.assertNotIn('turnipmetal', report['next_command'].lower())
+                self.assertEqual(report['detected']['disk_gib'], sku)
+                self.assertEqual(report['detected']['disk_sectors'], sectors)
+                self.assertIn(f'--disk-gib {sku}', report['next_command'])
+                self.assertTrue(report['next_command'].startswith('python3 tools/build bundle '))
+                self.assertNotIn('metal-v2', report['next_command'].lower())
+
+    def test_fastboot_nonstock_userdata_requires_ram_inspection(self):
+        # A 512 GB tablet with 192 GiB of Android userdata reports 0x3000000000.
+        for length in ('0x3000000000', hex(16 << 30), hex(218 << 30), hex(460 << 30),
+                       hex(0x36893fb000 - 4096), hex(0x36893fb000 + 4096), hex(0x73517fb000 - 4096)):
+            with self.subTest(length=length):
+                report = self._fastboot_storage_report(length)
+                self.assertEqual(report['overall_status'], 'warn')
+                self.assertIsNone(report['detected']['disk_gib'])
+                self.assertIsNone(report['detected']['disk_sectors'])
+                codes = {c['code'] for c in report['checks']}
+                self.assertIn('WARN-DEV-STORAGE', codes)
+                self.assertNotIn('OK-DEV-STORAGE', codes)
+                command = report['next_command']
+                self.assertIn('tools/installer-build', command)
+                self.assertIn('tools/install inspect', command)
+                self.assertIn('--installer-image', command)
+                self.assertNotIn('--disk-gib', command)
+                self.assertNotIn('--bundle', command)
+                self.assertNotIn('--execute', command)
+                self.assertNotIn('TESTSER99', command)
 
     def test_work_dir_backup_verification(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -334,7 +401,7 @@ class PianoDoctorTest(unittest.TestCase):
             )
             (work / 'keyboard.log').write_text('keyboard ok\n', encoding='utf-8')
             out_zip = Path(tmp) / 'bundle.zip'
-            report = {'schema_version': 1, 'profile': 'main-stable', 'overall_status': 'ok', 'detected': {}, 'checks': [], 'next_command': 'none'}
+            report = {'schema_version': 1, 'profile': 'feat/turnipmetal', 'overall_status': 'ok', 'detected': {}, 'checks': [], 'next_command': 'none'}
             DOCTOR.collect_logs(
                 out_zip,
                 report,
@@ -417,30 +484,35 @@ class PianoDoctorTest(unittest.TestCase):
                     'ro.build.version.incremental': 'OS4.0.6.0.XPYCNXM\n',
                 }.get(prop, '\n'))
             if cmd[0].endswith('adb') and 'blockdev' in cmd:
-                return _proc(f'{232 * (1 << 30)}\n')
+                return _proc(f'{sectors * 4096}\n')
             return _healthy_run_cmd(cmd, timeout=timeout)
 
-        adb_report, _ = DOCTOR.run_doctor(
-            run_cmd=adb_runner,
-            which=_fake_which_all,
-            library_exists=lambda _n: True,
-            free_gib=lambda _p: (120.0, Path('/data')),
-            kvm_accessible=lambda: True,
-            proc_version='Linux version 6.12.0',
-            meminfo='MemTotal:       32768000 kB\n',
-            mounts_text='/dev/sda1 / ext4 rw 0 0\n',
-            sys_platform='linux',
-            machine='x86_64',
-            py_version=(3, 12, 5),
-            cpu_count=8,
-        )
-        self.assertEqual(adb_report['overall_status'], 'ok')
-        self.assertEqual(adb_report['detected']['disk_gib'], 256)
-        self.assertEqual(adb_report['detected']['android_build'], 'OS4.0.6.0.XPYCNXM')
+        for sku, sectors in ((256, 60817408), (512, 124552192)):
+            with self.subTest(adb_sku=sku):
+                adb_report, _ = DOCTOR.run_doctor(
+                    run_cmd=adb_runner,
+                    which=_fake_which_all,
+                    library_exists=lambda _n: True,
+                    free_gib=lambda _p: (120.0, Path('/data')),
+                    kvm_accessible=lambda: True,
+                    proc_version='Linux version 6.12.0',
+                    meminfo='MemTotal:       32768000 kB\n',
+                    mounts_text='/dev/sda1 / ext4 rw 0 0\n',
+                    sys_platform='linux',
+                    machine='x86_64',
+                    py_version=(3, 12, 5),
+                    cpu_count=8,
+                )
+                self.assertEqual(adb_report['overall_status'], 'ok')
+                self.assertEqual(adb_report['detected']['disk_gib'], sku)
+                self.assertEqual(adb_report['detected']['disk_sectors'], sectors)
+                self.assertEqual(adb_report['detected']['android_build'], 'OS4.0.6.0.XPYCNXM')
 
-    def test_no_experimental_graphics_references(self):
+    def test_doctor_targets_turnipmetal_only(self):
         source = DOCTOR_PATH.read_text(encoding='utf-8').lower()
-        self.assertNotIn('turnipmetal', source)
+        self.assertIn('feat/turnipmetal', source)
+        self.assertNotIn('native metal v2', source)
+        self.assertNotIn('metal-v2', source)
 
     def test_backup_json_empty_and_non_dict_fail_closed(self):
         for name, content in (
@@ -571,7 +643,7 @@ class PianoDoctorTest(unittest.TestCase):
             'slot-successful:a': 'no',
             'slot-unbootable:a': 'no',
             'slot-retry-count:a': '3',
-            'partition-size:userdata': hex(460 * (1 << 30)),
+            'partition-size:userdata': '0x73517fb000',
         })
         r4, _ = DOCTOR.run_doctor(
             run_cmd=some_retries,
@@ -599,7 +671,7 @@ class PianoDoctorTest(unittest.TestCase):
                 encoding='utf-8',
             )
             out_zip = Path(tmp) / 'offline.zip'
-            report = {'schema_version': 1, 'profile': 'main-stable', 'overall_status': 'ok', 'detected': {}, 'checks': [], 'next_command': 'none'}
+            report = {'schema_version': 1, 'profile': 'feat/turnipmetal', 'overall_status': 'ok', 'detected': {}, 'checks': [], 'next_command': 'none'}
             DOCTOR.collect_logs(out_zip, report, work_dir=work, extra_secrets=(), run_cmd=_healthy_run_cmd)
             with zipfile.ZipFile(out_zip) as zf:
                 text = zf.read('work-logs/install-state.json').decode('utf-8')
@@ -652,6 +724,16 @@ class PianoDoctorTest(unittest.TestCase):
         )
         self.assertIn("'/tmp/my inputs'", cmd)
         self.assertIn("'/tmp/my out'", cmd)
+        inspect_cmd = DOCTOR.compute_next_command(
+            'warn', {'disk_gib': None}, inputs_dir=Path('/tmp/my inputs'),
+            output_dir=Path('/tmp/my out'), work_dir=Path('/tmp/my work'),
+        )
+        self.assertEqual(shlex.split(inspect_cmd), [
+            'python3', 'tools/installer-build', '--inputs', '/tmp/my inputs',
+            '--output', '/tmp/my out/ram-installer', '&&',
+            'python3', 'tools/install', 'inspect', '--serial', 'YOUR_FASTBOOT_SERIAL',
+            '--installer-image', '/tmp/my out/ram-installer/installer.img', '--work', '/tmp/my work',
+        ])
         fail_cmd = DOCTOR.compute_next_command(
             'fail',
             {},
