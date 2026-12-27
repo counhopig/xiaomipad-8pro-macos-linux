@@ -56,10 +56,124 @@ IOReturn GpuScheduler::emit(GpuJob *job,unsigned on)
     return kIOReturnSuccess;
 }
 
+bool GpuCpuWait::reached(uint32_t i) const
+{
+    const Point &p=points[i];
+    return (client?client->slots.load(p.slot):p.moment.timeline->reached())>=p.moment.value;
+}
+
+bool GpuCpuWait::ready() const
+{
+    uint32_t done=0;
+    for(uint32_t i=0;i<count;++i)done+=reached(i);
+    return any?done!=0:done==count;
+}
+
+bool GpuCpuWait::closed() const
+{
+    return client && __atomic_load_n(&client->closed,__ATOMIC_ACQUIRE);
+}
+
+void GpuScheduler::addWait(GpuCpuWait &wait)
+{
+    wait.at=&waiters_;wait.next=waiters_;
+    if(wait.next)wait.next->at=&wait.next;
+    waiters_=&wait;
+}
+
+void GpuScheduler::removeWait(GpuCpuWait &wait)
+{
+    *wait.at=wait.next;
+    if(wait.next)wait.next->at=wait.at;
+}
+
+/* Under completion_: application rings still running the abandoned job seen at the last tick. */
+unsigned GpuScheduler::stalledRings() const
+{
+    unsigned mask=0;
+    for(unsigned ring=1;ring<GpuRings::Count;++ring) {
+        const Lane &lane=lanes_[ring];
+        const GpuJob *job=lane.running.first;
+        if(job && job->skipped && job->seq==lane.ticked)mask|=1u<<ring;
+    }
+    return mask;
+}
+
+/* Under the device lock, outside the interrupt lock. Skipped jobs still advance their queue and
+ * signals. The line is split between two lists, so a dependency can cross between them repeatedly.
+ * Keep these temporary marks separate from the ring promises used by ringFor(). */
+unsigned GpuScheduler::blockingRings(unsigned stalled) const
+{
+    constexpr unsigned apps=(1u<<GpuRings::Count)-2;
+    const auto blocks=[&](const GpuMoment &wait) -> unsigned {
+        const GpuTimeline *t=wait.timeline;
+        if(!t || t->reached()>=wait.value)return 0;
+        for(unsigned ring=1;ring<GpuRings::Count;++ring)
+            if((stalled&(1u<<ring)) && t->promised[ring]>=wait.value)return 1u<<ring;
+        return t->blocked>=wait.value?t->blocker:0;
+    };
+    const GpuJobList *const lists[]={&pending_,&binds_};
+    const auto scan=[&](bool &changed) -> unsigned {
+        for(const auto *list:lists)for(GpuJob *job=list->first;job;job=job->next) {
+            unsigned mask=blocks({job->queue,job->value-1});
+            for(unsigned i=0;!mask && i<job->waitCount();++i)mask=blocks(job->wait()[i]);
+            /* A bind waits for real completions but does not need a ring of its own. */
+            if(!mask && list==&pending_) {
+                for(unsigned ring=1;!mask && ring<GpuRings::Count;++ring)
+                    if((stalled&(1u<<ring)) && lanes_[ring].owner==job->owner)mask=1u<<ring;
+                if(!mask && stalled==apps && ringFor(job)==FreeRing)mask=apps;
+            }
+            if(!mask)continue;
+            if(!job->skipped)return mask;
+            const auto mark=[&](GpuTimeline *t,uint64_t value) {
+                if(value<=t->blocked)return;
+                t->blocked=value;t->blocker=mask;
+                changed=true;
+            };
+            mark(job->queue,job->value);
+            for(unsigned i=0;i<job->signals;++i)mark(job->signal()[i].timeline,job->signal()[i].value);
+        }
+        /* A wait-any may already have succeeded while the thread is still waking up. */
+        for(const GpuCpuWait *w=waiters_;w;w=w->next) {
+            if(w->closed() || w->ready() || GpuNow()>=w->deadline)continue;
+            for(uint32_t i=0;i<w->count;++i) {
+                if(w->reached(i))continue;
+                if(unsigned mask=blocks(w->points[i].moment))return mask;
+            }
+        }
+        return 0;
+    };
+    /* Each retry raises at least one mark to a value from this finite set of jobs. */
+    unsigned result;
+    bool changed;
+    do {
+        changed=false;
+        result=scan(changed);
+    } while(!result && changed);
+    const auto clear=[](GpuTimeline *t) {t->blocked=0;t->blocker=0;};
+    for(const auto *list:lists)for(GpuJob *job=list->first;job;job=job->next)if(job->skipped) {
+        clear(job->queue);
+        for(unsigned i=0;i<job->signals;++i)clear(job->signal()[i].timeline);
+    }
+    return result;
+}
+
 IOReturn GpuScheduler::place(bool *placed)
 {
     *placed=false;
     if(halted_)return kIOReturnSuccess;
+    /* A timeout, cancellation or another signal can remove the last waiter during a drain. */
+    if(draining_ && !blockingRings(draining_))drain(0);
+    if(draining_) {
+        GpuHeld held(completion_);
+        if((stalledRings()&draining_)!=draining_)drain(0);   /* a blocking ring made progress */
+        else {
+            for(const Lane &lane:lanes_)
+                if(lane.running.first && !lane.running.first->skipped)return kIOReturnSuccess;
+            halted_=true;
+            return kIOReturnIOError;
+        }
+    }
     IOReturn status=kIOReturnSuccess;
     for(;;) {                                          /* a job placed can be what an earlier one waits for */
         GpuJob **best=nullptr;
@@ -164,19 +278,31 @@ bool GpuScheduler::tick()
 {
     if(halted_)return true;
     const unsigned current=rings_->current();
+    unsigned stalled;
     {
         GpuHeld held(completion_);
-        bool alone=true;
+        stalled=stalledRings();
+        unsigned occupied=0;
+        bool abandoned=true,unchanged=true;
         for(unsigned ring=0;ring<GpuRings::Count;++ring) {
             Lane &lane=lanes_[ring];
             const GpuJob *const job=lane.running.first;
-            alone&=ring==current?job && job->seq==lane.ticked:!job;
+            if(job) {
+                ++occupied;
+                abandoned&=job->skipped;
+                unchanged&=job->seq==lane.ticked;
+            }
             lane.ticked=job?job->seq:0;
         }
-        if(!alone)return true;
-        halted_=lanes_[current].running.first->skipped;
+        /* Switching between abandoned jobs can go on forever without freeing a ring. A reset would replay any live job. */
+        if(occupied && unchanged && abandoned) {halted_=true;return false;}
+        if(!stalled && (!unchanged || occupied!=1 || !lanes_[current].running.first))return true;
     }
-    if(halted_)return false;
+    if(stalled) {
+        /* Keep accepting work, but let live jobs finish before reclaiming an abandoned ring. */
+        drain(blockingRings(stalled));
+        return true;
+    }
     uint32_t seq;
     return !rings_->submit(current==GpuRings::Desktop,0,nullptr,0,&seq);
 }
@@ -187,13 +313,18 @@ GpuJob *GpuScheduler::rewind(bool blame,Replay &replay)
     GpuJob *skipped=nullptr,*rest;
     {
         GpuHeld held(completion_);
-        const unsigned current=rings_->current();
         GpuJobList back;
-        if(GpuJob *first=lanes_[current].running.first;first && (blame || first->stood)) {
-            skipped=lanes_[current].running.pop();
-            skipped->skipped=true;
-            finish(skipped,current);
-        } else if(first)first->stood=true;
+        /* The CP has stopped. The stalled job can now be on a preempted ring, or already retired. */
+        for(unsigned ring=0;ring<GpuRings::Count;++ring) {
+            GpuJob *first=lanes_[ring].running.first;
+            if(!first || !rings_->faultedJob(ring,first->seq))continue;
+            if(blame || first->stood) {
+                skipped=lanes_[ring].running.pop();
+                skipped->skipped=true;
+                finish(skipped,ring);
+            } else first->stood=true;
+            break;
+        }
         for(Lane &lane:lanes_) {back.add(lane.running);lane.jobs=0;}
         rest=back.first;
     }

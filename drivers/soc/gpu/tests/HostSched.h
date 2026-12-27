@@ -9,11 +9,15 @@
 /* thread_abort_safely() on a thread: a wait it is blocked in (or its next assert_wait) ends with THREAD_INTERRUPTED. */
 void HostAbort(std::thread::id thread);
 /* Threads currently waiting (asserted, not yet woken) on event. */
-unsigned HostWaiting(void *event);
+/* With blocked, count only those already in GpuBlock(). */
+unsigned HostWaiting(void *event,bool blocked=false);
 /* Thread calls: manual mode runs nothing by itself; HostRunCalls runs every pending call whose deadline passed (or all
  * pending ones with ignore_deadline) once, in the caller's thread, and returns how many ran. */
 void HostManualCalls(bool manual);
 unsigned HostRunCalls(bool ignore_deadline);
+/* Manual call tests can drive the calling thread clock from CP steps. Zero restores normal time. */
+void HostSetTime(uint64_t ns);
+void HostAdvance(uint64_t ns);
 /* Pending/started state and run count of one call. */
 bool HostCallPending(GpuCall *call);
 uint64_t HostCallRuns(GpuCall *call);

@@ -40,6 +40,22 @@ struct GpuJob {
 inline void GpuJobList::add(GpuJob *job) {job->next=nullptr;*last=job;last=&job->next;}
 inline GpuJob *GpuJobList::pop() {GpuJob *job=first;if(job && !(first=job->next))last=&first;return job;}
 
+/* Owned by the sleeping thread. A surface waits on the retained last write seen at entry,
+ * even if another writer replaces it. A program also observes handle closure through its slots. */
+struct GpuCpuWait {
+    struct Point {GpuMoment moment;uint32_t slot;};
+    const Point *points;
+    uint32_t count;
+    uint64_t deadline;
+    GpuConnection *client=nullptr;
+    bool any=false;
+    GpuCpuWait *next=nullptr,**at=nullptr;
+
+    bool reached(uint32_t i) const;
+    bool ready() const;
+    bool closed() const;
+};
+
 /* Which job of the line goes on which ring next, and what is done. The desktop's go on its ring, which interrupts the others; nobody can ask
  * for it. Any other ring has one program's jobs, and a program one ring at a time: the rings take turns, and nothing of a program interrupts
  * another of its jobs, for Turnip has one place per device for what the GPU keeps from binning until a tile is drawn. A ring runs jobs one
@@ -50,14 +66,21 @@ public:
     /* The caller's lock serializes everything but complete() and takeDone(). */
     bool init(GpuRings *);
     void add(GpuJob *job) {(job->ranges?binds_:pending_).add(job);}
-    bool pending() const {return __atomic_load_n(&pending_.first,__ATOMIC_RELAXED) || __atomic_load_n(&binds_.first,__ATOMIC_RELAXED);}
+    void addWait(GpuCpuWait &wait);
+    void removeWait(GpuCpuWait &wait);
+    /* The last desktop fence must finish a CPU waiter's drain even with nothing queued. */
+    bool needsDrive() const
+    {
+        return __atomic_load_n(&pending_.first,__ATOMIC_RELAXED) ||
+               __atomic_load_n(&binds_.first,__ATOMIC_RELAXED) || __atomic_load_n(&draining_,__ATOMIC_RELAXED);
+    }
     /* Puts every job that can run on its ring; placed: whether there was one. The GPU is held awake. */
     IOReturn place(bool *placed);
     /* Jobs with ranges are done by the caller, once everything before them is: whether there is one, its taking, and its end. */
     bool bindable() const {return const_cast<GpuScheduler *>(this)->nextBind()!=nullptr;}
     GpuJob *takeBind();
     void bound(GpuJob *);
-    void halt(bool halted) {halted_=halted;}
+    void halt(bool halted) {halted_=halted;drain(0);}
     /* Any context, the fence interrupt's included: publishes what the rings finished; whether that was anything. */
     bool complete();
     bool running() const
@@ -66,8 +89,8 @@ public:
         return false;
     }
     /* About once a second, the GPU held awake. A job that has had it to itself since the last time is asked to make room for an empty one,
-     * for what cannot do that is hung. False: only a recovery helps. A ring takes nothing more, or all that is left is a job of a program that
-     * is gone, which may never end; nothing is placed until then, for a recovery runs whatever else is on the rings from its beginning. */
+     * for what cannot do that is hung. False: only a recovery helps. A ring takes nothing more, or every occupied ring is stuck on
+     * an abandoned job; nothing is placed until then, for a recovery runs whatever else is on the rings from its beginning. */
     bool tick();
     GpuJob *takeDone();
     /* False when the timeline has moved on since. */
@@ -96,6 +119,11 @@ private:
     GpuJobList done_;
     uint64_t placed_=0;                                /* jobs put on the rings */
     bool halted_=false;
+    unsigned draining_=0;                              /* abandoned rings blocking live work */
+    void drain(unsigned mask) {__atomic_store_n(&draining_,mask,__ATOMIC_RELAXED);}
+    GpuCpuWait *waiters_=nullptr;                      /* under the device lock */
+    unsigned stalledRings() const;
+    unsigned blockingRings(unsigned stalled) const;
     unsigned ringFor(GpuJob *) const;
     unsigned freeRing() const;
     IOReturn emit(GpuJob *,unsigned ring);

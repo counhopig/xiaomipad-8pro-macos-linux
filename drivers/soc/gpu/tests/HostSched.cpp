@@ -24,7 +24,7 @@ struct Waiter {
     void *event=nullptr;
     uint64_t deadline=0;
     int result=GpuWaitAwakened;
-    bool waiting=false,abort=false;
+    bool waiting=false,blocked=false,abort=false;
 };
 
 std::mutex &lock() {static std::mutex m;return m;}
@@ -63,8 +63,12 @@ void waitFor(std::unique_lock<std::mutex> &held,uint64_t deadline)
 }
 }
 
+static thread_local uint64_t manualTime;
+void HostSetTime(uint64_t ns) {manualTime=ns;}
+void HostAdvance(uint64_t ns) {if(manualTime)manualTime+=ns;}
 uint64_t GpuNow(void)
 {
+    if(manualTime)return manualTime;
     static std::mutex reading;
     static uint64_t last,now=Step;
     std::lock_guard<std::mutex> g(reading);
@@ -90,11 +94,15 @@ int GpuBlock(void)
 {
     Waiter &w=self();
     std::unique_lock<std::mutex> g(lock());
+    w.blocked=true;
     while(w.waiting) {
         if(w.abort) {w.abort=false;w.waiting=false;w.result=GpuWaitInterrupted;break;}
         if(GpuNow()>=w.deadline) {w.waiting=false;w.result=GpuWaitTimedOut;break;}
-        waitFor(g,w.deadline);
+        /* A manual clock has no relation to a steady-clock deadline. Only a wake can advance this thread. */
+        if(manualTime)changed().wait(g);
+        else waitFor(g,w.deadline);
     }
+    w.blocked=false;
     return w.result==GpuWaitWaiting?GpuWaitAwakened:w.result;
 }
 
@@ -127,11 +135,11 @@ void HostAbort(std::thread::id thread)
     changed().notify_all();
 }
 
-unsigned HostWaiting(void *event)
+unsigned HostWaiting(void *event,bool blocked)
 {
     std::lock_guard<std::mutex> g(lock());
     unsigned n=0;
-    for(Waiter *w:waiters())if(w->waiting && w->event==event)++n;
+    for(Waiter *w:waiters())if(w->waiting && w->event==event && (!blocked || w->blocked))++n;
     return n;
 }
 

@@ -268,6 +268,7 @@ public:
     /* The CP runs the next submission up to its fence; false when there is none, or it stopped before that. */
     bool step()
     {
+        HostAdvance(100000);                        /* 100 us per CP step when simulating GPU time */
         for(;;) {
             Ring &r=rings_[loaded_];
             uint32_t *const shadow=memptrs(loaded_);
@@ -350,6 +351,7 @@ public:
     uint32_t recover(bool blame)
     {
         uint32_t replayed=0;
+        rings.noteFault();
         device.halt(true);
         rings.wipe();
         device.rewind(blame,&replayed);

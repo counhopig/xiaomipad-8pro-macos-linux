@@ -24,6 +24,8 @@ public:
     /* Any context, after every submission and every interrupt, and by whoever waits, should an interrupt get lost: has the GPU go to another
      * ring when that one's turn has come. */
     virtual void look()=0;
+    /* After stop(), identify the job sampled at the fault, even if its ring has since changed. */
+    virtual bool faultedJob(unsigned ring,uint32_t seq) const=0;
     virtual unsigned current() const=0;
     /* An idle ring other than Desktop gets a program that has had so much of the GPU's time; how much that is by now. */
     virtual void enter(unsigned ring,uint64_t used)=0;

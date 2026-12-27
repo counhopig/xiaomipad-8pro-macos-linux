@@ -1,5 +1,5 @@
 Sm8750Gpu for Xiaomi Pad 8 Pro (piano) adapts the TurnipMetal kernel driver of
-yzddmr6/onepluspad-2pro-macos v0.17.0 (8ba1bacd308cd8c9f370867ffa0f331450a854c4).
+yzddmr6/onepluspad-2pro-macos 1.0.0 (b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9)
 The GPU core, gpu_abi.h and A830Governor originate there. The board uses piano's
 firmware profile, SMEM IDs, IRQs, input boost, DDR arbiter and display floor.
 The following identifies the original components and their licences.

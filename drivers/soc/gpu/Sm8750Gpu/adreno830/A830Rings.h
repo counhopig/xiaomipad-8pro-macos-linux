@@ -59,7 +59,7 @@ public:
     }
     void sampleJob(A830WatchdogSample *sample);
     void noteFault(const A830WatchdogSample *sample=nullptr);
-    bool faultedJob(unsigned ring,uint32_t seq) const;
+    bool faultedJob(unsigned ring,uint32_t seq) const override;
     /* Only a recovery helps: a register did not take a write, or the CP does not finish a switch. */
     bool failed() const {return __atomic_load_n(&failed_,__ATOMIC_ACQUIRE);}
     bool overdue(uint64_t now,A830WatchdogSample *sample=nullptr);

@@ -535,7 +535,7 @@ done
 c++ -std=c++23 $flags -c "drivers/soc/gpu/tests/HostSched.cpp" -o "$OUT/obj/HostSched.o"
 c++ -std=c++23 -Wall -Wextra -Werror $flags drivers/soc/gpu/tests/sparse-memory.cpp "$OUT/obj/"*.o -pthread -o "$OUT/sparse"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/sparse"
-c++ -std=c++23 -Wall -Wextra -Werror $flags drivers/soc/gpu/tests/gpu-device.cpp "$OUT/obj/"*.o -pthread -o "$OUT/t"
+c++ -std=c++23 -Wall -Wextra -Werror $flags drivers/soc/gpu/tests/gpu-device.cpp "$g"/adreno830/{A830Recovery,A830PowerState}.cpp "$OUT/obj/"*.o -pthread -o "$OUT/t"
 ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
 '''
 

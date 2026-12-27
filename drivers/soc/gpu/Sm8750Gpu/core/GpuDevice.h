@@ -5,6 +5,7 @@
 #include "GpuScheduler.h"
 #include "GpuSpace.h"
 class IOMemoryMap;
+struct GpuFrameWake;
 
 /* What IOKit does for the core: GpuUserClient.cpp and GpuSurfaceCache.cpp, or a test. */
 struct GpuServices {
@@ -116,7 +117,14 @@ public:
     void forget(GpuConnection *);
 
     /* A program hears of what the render server's reserve, and as much again for the windows and the other programs, leave. */
-    void info(const GpuConnection *c,GpuInfo *out) const {*out=config_.info;if(!c->render_server)out->budget_bytes-=2*config_.render_reserve;}
+    void info(const GpuConnection *c,GpuInfo *out) const
+    {
+        *out=config_.info;
+        if(!c->render_server) {
+            const uint64_t reserve=config_.render_reserve;
+            out->budget_bytes=reserve>out->budget_bytes/2?0:out->budget_bytes-2*reserve;
+        }
+    }
     IOReturn createBo(GpuConnection *,void *task,const GpuBoCreate &,GpuBoCreated *);
     IOReturn setBoState(GpuConnection *,const GpuBoState &,uint32_t *before);
     IOReturn createQueue(GpuConnection *,GpuQueueCreated *);
@@ -130,7 +138,7 @@ public:
 
     /* For the other drivers: returns once the GPU's last write of the surface, of those submitted by now, is done. surface: or
      * its watch. run becomes that write's when it ended later than the run there. */
-    IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run);
+    IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run,GpuFrameWake *wake=nullptr);
 
     /* The fence interrupt. */
     void completed() {if(started_)scheduler_.complete();}
@@ -221,43 +229,10 @@ private:
     bool giveBack();
     void sweep();
     void probe();
-    IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run);
+    IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run,GpuFrameWake *wake);
     static void sweepCall(void *self,void *);
     static void workCall(void *self,void *) {static_cast<GpuDevice *>(self)->work();}
     static void bindCall(void *self,void *) {static_cast<GpuDevice *>(self)->rebind();}
-    /* deadline: mach_absolute_time, UINT64_MAX for none. ready() is looked at once the thread is counted and about to sleep, so a wake in
-     * between is not lost. Aborted when *closed or the GPU is gone. Signals end only a program's own waits, those with closed: nobody
-     * calls the others again. */
-    template<class Ready> IOReturn sleep(uint32_t *waiting,const bool *closed,uint64_t deadline,Ready ready);
+    IOReturn sleep(GpuCpuWait &wait,GpuFrameWake *wake=nullptr);
 };
-
-/* A wait also publishes what the ring finished itself, in case the fence interrupt is off or got lost. With an idle GPU it looks at nothing
- * but its deadline: tick() finds a completion no interrupt told of. */
-template<class Ready> IOReturn GpuDevice::sleep(uint32_t *waiting,const bool *closed,uint64_t deadline,Ready ready)
-{
-    if(ready())return kIOReturnSuccess;
-    enum : uint64_t {PollNs=1000000,LostNs=16000000};  /* how long an interrupt that does not come can go unnoticed */
-    const GpuPower &power=config_.power;
-    __atomic_fetch_add(waiting,1,__ATOMIC_SEQ_CST);
-    IOReturn status=kIOReturnTimeout;
-    for(bool interrupted=false;!interrupted;) {
-        const bool polled=power.polled(power.context);
-        if(polled)retired();
-        const uint64_t now=GpuNow();
-        const uint64_t slice=!polled && !scheduler_.running()?UINT64_MAX:
-            now+GpuNsToAbs(polled?PollNs:LostNs);
-        int result=GpuAssertWait(waiting,slice<deadline?slice:deadline,closed!=nullptr,deadline<slice && !closed);
-        scheduler_.complete();
-        const bool left=closed && __atomic_load_n(closed,__ATOMIC_ACQUIRE),done=ready();
-        if(left || done || lost() || now>=deadline) {
-            if(result==GpuWaitWaiting)GpuClearWait();
-            status=left?kIOReturnAborted:done?kIOReturnSuccess:lost()?kIOReturnAborted:kIOReturnTimeout;
-            break;
-        }
-        if(result==GpuWaitWaiting)result=GpuBlock();
-        interrupted=result==GpuWaitInterrupted;
-    }
-    __atomic_fetch_sub(waiting,1,__ATOMIC_SEQ_CST);
-    return status;
-}
 #endif
