@@ -124,6 +124,7 @@ def main() -> None:
             sources,
             includes,
             defines=defines,
+            hid_event_service=True,
             descriptor=here / 'PianoPower.json',
             extra_flags=('-fno-caret-diagnostics',) if keyed else (),
             private=keyed,

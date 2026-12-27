@@ -3,6 +3,7 @@
 // The ADSP service owns the DSP, transport, and charger-domain discovery.
 #include "PianoPowerBoard.h"
 #include "PowerSource.h"
+#include "PowerHidSensor.h"
 #include "Sm8750AdspContract.h"
 #include <Sm8750BoardTemps.h>
 #include <Sm8750UsbcContract.h>
@@ -396,7 +397,7 @@ struct Session {
     PbmState battery;
     Sm8750ChargeContract contract;
     UsbcPanState port;
-    ChargeModel model;
+    ChargeModel model;  // Keep last. A charger reset clears only the preceding fields.
 };
 static Session session;
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR
@@ -555,16 +556,14 @@ static void reportPolicy(McaDecision result, const McaReadings *m = nullptr,
 }
 #endif
 static void reset(uint32_t epoch, uint32_t pd, bool ready) {
-    ChargeModel model = session.model;
     // A new charger service generation cleared the firmware's own state; a
     // rebuilt channel only lost the replies in flight.
-    if (pd != session.pd) model.firmwareReset();
-    else model.transportReset();
+    if (pd != session.pd) session.model.firmwareReset();
+    else session.model.transportReset();
 #if PIANO_POWER_USE_BQ27Z561
     if (pd && pd != session.pd) mcaPump.setBoardGeneration(pd);
 #endif
-    bzero(&session, sizeof(session));
-    session.model = model;
+    bzero(&session, offsetof(Session, model));
     relinkAt = 0;
     session.epoch = epoch; session.pd = pd; session.ready = ready;
     piano_battery_init(&session.battery);
@@ -582,6 +581,8 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     number("BatteryFieldsValid", 0, 64);
 #if PIANO_POWER_ALLOW_OPLUS_BATTMGR
     clearMeasurements();
+#else
+    sm8750power::updateBatteryHid(runtime.service, nullptr);
 #endif
     connector(uptimeMs());
     flag("FirstQueryQueued", false); flag("FirstScalarReply", false);
@@ -1258,6 +1259,7 @@ static bool pollDirectGauges(uint64_t now) {
             session.readAt[g] = now;
         valid = publish(runtime.service, b, c, view, now);
     }
+    sm8750power::updateBatteryHid(runtime.service, valid ? &b : nullptr);
     if (needHealth) {
         if (!health.thermistor[0] || !health.thermistor[1]) {
             constexpr const char *names[2] = {PIANO_MCA_CONNECTORS};
@@ -2109,7 +2111,9 @@ public:
         return kIOReturnSuccess;
     }
     bool start(IOService *provider) override {
-        return IOService::start(provider) && pianopower::start(this);
+        if (!IOService::start(provider) || !pianopower::start(this)) return false;
+        sm8750_hid::publish<PowerHidService>(this, sm8750power::kBatteryHidSensors);
+        return true;
     }
 };
 OSDefineMetaClassAndStructors(PianoPower, IOService)

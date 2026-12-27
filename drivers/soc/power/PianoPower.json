@@ -14,7 +14,8 @@
     "com.apple.kpi.private": "18.0.0",
     "com.apple.kpi.unsupported": "18.0.0",
     "org.piano.driver.Sm8750Thermal": "1.0.0",
-    "org.piano.driver.PianoAdsp": "1.0.0"
+    "org.piano.driver.PianoAdsp": "1.0.0",
+    "com.apple.iokit.IOHIDFamily": "2.0.0"
   },
   "personalities": {
     "PianoPower": {
@@ -24,5 +25,14 @@
       "IOProbeScore": 100,
       "IOMatchCategory": "PianoPower"
     }
+  },
+  "vtable": {
+    "class": "PowerHidService",
+    "base": "IOHIDEventService",
+    "base_kext": "com.apple.iokit.IOHIDFamily",
+    "slots": 326,
+    "ignore_slots": [
+      16
+    ]
   }
 }

@@ -28,6 +28,7 @@
 #include "PianoThermalConnectors.h"   // generated from boards/piano/board.toml [thermal] (board-header.py)
 #include "Governor.h"
 #include "ThermalEnvelope.h"
+#include "Sm8750ThermalHid.h"
 using namespace sm8750thermal;
 
 extern "C" {
@@ -522,10 +523,6 @@ void Sm8750Thermal::scaleCpu(unsigned d, unsigned thermalCeilingLevel, unsigned 
     snprintf(name, sizeof(name), "cpu%u-cap-khz", d);
     setProperty(name, cap ? dom.levels[scmi::fastestAtMost(dom, cap)].khz : 0u, 32);
     snprintf(name, sizeof(name), "cpu%u-cooling-state", d); setProperty(name, coolingState, 32);
-    if (hottestDeciC[d] > -2049) {
-        snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
-        setProperty(name, uint64_t(uint32_t(hottestDeciC[d])), 32);
-    }
     snprintf(name, sizeof(name), "cpu%u-boost-samples", d); setProperty(name, boostSamples[d], 64);
     snprintf(name, sizeof(name), "cpu%u-level-changes", d);
     setProperty(name, __atomic_load_n(&schedState.levelChanges[d], __ATOMIC_RELAXED), 64);
@@ -553,10 +550,9 @@ void Sm8750Thermal::poll() {
     zones.setMaxState(envelope::kGpu, gpuLevelCount ? gpuLevelCount - 1 : 0);
     bool critical = false;
     for (unsigned c = 0; c < 4; ++c) {
-        if (!tm[c].base) continue;
-        int peak = -2049, passivePeak = -2049;
+        int peak = kNoTsensSample, passivePeak = kNoTsensSample;
         unsigned hottest = 0, valid = 0;
-        for (unsigned s = 0; s < piano::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
+        for (unsigned s = 0; tm[c].base && s < piano::tsens[c].count && s < envelope::Zones::kTsensSensors; ++s) {
             // Linux tsens_read_temp (drivers/thermal/qcom/tsens.c, MAX_READ_RETRY): up to three reads for a sample with the
             // VALID bit; without one, the second read when it equals the first, else the third when it equals the second.
             uint32_t reads[3] = {}, raw = 0;
@@ -578,8 +574,17 @@ void Sm8750Thermal::poll() {
             zones.sample(zones.tsens[c][s], temp * 100, nowMs);
             if (c < 3 && s >= 1 && s <= piano::tsens[c].passiveLast && temp > passivePeak) passivePeak = temp;
         }
-        if (c < 3 && passivePeak > -2049) hottestDeciC[c] = passivePeak;
-        if (doLog || critical) {
+        if (c < 3 && updateThermalPeak(this, c, passivePeak, hottestDeciC[c])) {
+            if (c < 2) {
+                const unsigned d = c;
+                char name[48];
+                snprintf(name, sizeof(name), "cpu%u-temp-deci-c", d);
+                setProperty(name, uint64_t(uint32_t(passivePeak)), 32);
+            } else {
+                setProperty("gpu-temp-deci-c", uint64_t(uint32_t(passivePeak)), 32);
+            }
+        }
+        if (tm[c].base && (doLog || critical)) {
             if (valid) IOLog("Sm8750Thermal: TSENS%u peak s%u = %d deci-C (%u valid)\n", c, hottest, peak, valid);
             else IOLog("Sm8750Thermal: TSENS%u no valid sensors\n", c);
         }
@@ -644,7 +649,6 @@ void Sm8750Thermal::poll() {
     gpuVote.update(gpuCap, gpuCap, gpuCeiling, adreno830_dcvs_park_if_above);
     setProperty("gpu-cooling-state", gpuState, 32);
     setProperty("gpu-ceiling-khz", gpuCap, 32);
-    if (hottestDeciC[2] > -2049) setProperty("gpu-temp-deci-c", uint64_t(uint32_t(hottestDeciC[2])), 32);
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
     const envelope::Stage stage = zones.stage();
@@ -762,6 +766,7 @@ void Sm8750Thermal::startPolling() {
     IOLog("Sm8750Thermal: XO conversion %s\n", adcReady ? "available" : "unavailable");
     timer->setTimeoutMS(1);
     registerService();
+    sm8750_hid::publish<Sm8750ThermalHidService>(this, kThermalHidSensors);
 }
 #include "ThermalServiceStart.inc"
 

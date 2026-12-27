@@ -127,10 +127,14 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
 
 
 def compile_driver(name, sources, includes=(), defines=(), descriptor=None, destination=OUTPUT,
-                   extra_flags=(), private=False, redact_diagnostics=False):
+                   extra_flags=(), private=False, redact_diagnostics=False, hid_event_service=False):
     stage_common_headers()
     if MACOS_SDK.is_dir():
         sdk_headers()
+    if hid_event_service:
+        # IOHIDEventService uses the macOS vtable from the staged SDK headers.
+        includes = (*includes, INCLUDE)
+        defines = (*defines, 'U:TARGET_OS_OSX', 'TARGET_OS_OSX=1')
     target = destination / name
     shutil.rmtree(target, ignore_errors=True)
     _compile_objects(name, [*sources, GLUE], target, includes=includes, defines=defines,
@@ -397,7 +401,8 @@ def thermal_driver():
     thermal = DRIVERS / 'soc/thermal'
     stage_common_headers()
     run(sys.executable, thermal / 'board-header.py', (PROJECT / 'boards' / os.environ.get('BOARD', 'piano') / 'board.toml'), INCLUDE / 'PianoThermalConnectors.h')
-    compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], [INCLUDE], descriptor=thermal / 'Sm8750Thermal.json')
+    compile_driver('Sm8750Thermal', [thermal / 'Sm8750Thermal.cpp'], hid_event_service=True,
+                   descriptor=thermal / 'Sm8750Thermal.json')
 
 
 def software_aes():
