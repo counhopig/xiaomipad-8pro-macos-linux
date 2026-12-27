@@ -95,7 +95,7 @@ enum Sm8750DpuCursorOp : uint32_t {
 
 struct Sm8750DpuCursorRequest {
   uint32_t op;                // Sm8750DpuCursorOp
-  void *surface;              // cursor IOSurface (OSObject); retained while mapped in cursor slot
+  void *surface;              // IOSurface or scaled cursor buffer (OSObject), retained while mapped
   void *memory;               // cursor IOMemoryDescriptor
   uint64_t offset;            // pixel byte offset inside memory
   uint64_t rowBytes, width, height;

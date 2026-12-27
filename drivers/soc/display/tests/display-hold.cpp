@@ -135,7 +135,7 @@ void screenshotHold()
     assert(!q.mustWait(0, 0));
     assert(!q.mustWait(7, 7));
     assert(q.mustWait(8, 7));
-    assert(!q.popDone(UINT64_MAX, &e));
+    assert(!q.popDone(UINT64_MAX, 0, &e));
     ++q.readers;
     ++q.readers;
     assert(q.mustWait(0, 0));
@@ -146,13 +146,13 @@ void screenshotHold()
     assert(q.full());
     assert(q.front().swap == &a);
     assert(q.lastSerial() == 9);
-    assert(!q.popDone(10, &e));
+    assert(!q.popDone(10, 0, &e));
     --q.readers;
-    assert(!q.popDone(UINT64_MAX, &e));
+    assert(!q.popDone(UINT64_MAX, 0, &e));
     assert(q.count == 3);
     --q.readers;
-    assert(!q.popDone(6, &e));
-    assert(q.popDone(7, &e));
+    assert(!q.popDone(6, 0, &e));
+    assert(q.popDone(7, 0, &e));
     assert(e.swap == &a);
     assert(e.id == 11);
     assert(e.start == 100);
@@ -161,19 +161,19 @@ void screenshotHold()
     assert(q.full());
     assert(q.mustWait(0, 10));
     assert(q.lastSerial() == 10);
-    assert(q.popDone(7, &e));
+    assert(q.popDone(7, 0, &e));
     assert(e.swap == &b);
-    assert(!q.popDone(8, &e));
+    assert(!q.popDone(8, 0, &e));
     assert(q.front().swap == &c);
-    assert(q.popDone(9, &e));
+    assert(q.popDone(9, 0, &e));
     assert(e.id == 13);
-    assert(!q.popDone(9, &e));
-    assert(q.popDone(10, &e));
+    assert(!q.popDone(9, 0, &e));
+    assert(q.popDone(10, 0, &e));
     assert(e.swap == &d);
     assert(e.serial == 10);
     assert(q.empty());
     assert(!q.mustWait(0, 10));
-    assert(!q.popDone(10, &e));
+    assert(!q.popDone(10, 0, &e));
 }
 }
 

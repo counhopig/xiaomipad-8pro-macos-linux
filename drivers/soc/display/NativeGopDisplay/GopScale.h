@@ -91,9 +91,32 @@ inline uint32_t lerp(uint32_t a, uint32_t b, uint32_t w)
   return 0xff000000u | rb | gg;
 }
 
+// The two source rows an output row lies between, kept for the next one: a source row is read once.
 struct Rows {
   uint32_t *a = nullptr, *b = nullptr;
   int32_t ya = -1, yb = -1;
+  // a holds row y.lo; returns row y.hi. load(uint32_t *out, uint32_t y) reads one.
+  template <typename Load> const uint32_t *fetch(const Axis &y, Load load)
+  {
+    if (ya != int32_t(y.lo)) {
+      if (yb == int32_t(y.lo)) {
+        uint32_t *const row = a;
+        a = b;
+        b = row;
+        yb = ya;
+      } else {
+        load(a, y.lo);
+      }
+      ya = int32_t(y.lo);
+    }
+    if (y.hi == y.lo)
+      return a;
+    if (yb != int32_t(y.hi)) {
+      load(b, y.hi);
+      yb = int32_t(y.hi);
+    }
+    return b;
+  }
 };
 
 inline void loadRow(uint32_t *out, void *raw, const RowSource &s, uint32_t y, const Tables &t)
@@ -104,7 +127,6 @@ inline void loadRow(uint32_t *out, void *raw, const RowSource &s, uint32_t y, co
 }
 
 // xmap is indexed by panel x and prepared once per worker; raw holds s.width * 8 bytes.
-// Rows are retained across output rows so an upscaled source row is not re-read for each output row.
 inline void row(uint32_t *out, void *raw, int32_t y, int32_t x0, int32_t x1, const RowSource &s,
                 const BaseGeometry &g, const Axis *xmap, Rows &cache, const Tables &t)
 {
@@ -117,31 +139,81 @@ inline void row(uint32_t *out, void *raw, int32_t y, int32_t x0, int32_t x1, con
   if (right <= left)
     return;
   const Axis yy = axis(y, g.destination.y, g.destination.h, g.source.y, g.source.h);
-  if (cache.ya != int32_t(yy.lo)) {
-    if (cache.yb == int32_t(yy.lo)) {
-      auto *p = cache.a;
-      cache.a = cache.b;
-      cache.b = p;
-      const int32_t q = cache.ya;
-      cache.ya = cache.yb;
-      cache.yb = q;
-    } else {
-      loadRow(cache.a, raw, s, yy.lo, t);
-      cache.ya = int32_t(yy.lo);
-    }
-  }
-  const uint32_t *second = cache.a;
-  if (yy.hi != yy.lo) {
-    if (cache.yb != int32_t(yy.hi)) {
-      loadRow(cache.b, raw, s, yy.hi, t);
-      cache.yb = int32_t(yy.hi);
-    }
-    second = cache.b;
-  }
+  const uint32_t *second = cache.fetch(yy, [&](uint32_t *line, uint32_t at) { loadRow(line, raw, s, at, t); });
   for (int32_t x = left; x < right; ++x) {
     const Axis xx = xmap[x];
     out[x] = lerp(lerp(cache.a[xx.lo], cache.a[xx.hi], xx.weight),
                   lerp(second[xx.lo], second[xx.hi], xx.weight), yy.weight);
+  }
+}
+
+// Layer 1's rectangles, checked: the surface as it is, at the origin given, when they make no sense.
+inline BaseGeometry cursorGeometry(BaseGeometry g, uint32_t w, uint32_t h)
+{
+  if (g.source.empty() || g.source.x < 0 || g.source.y < 0 || g.source.right() > w || g.source.bottom() > h)
+    g.source = gopcompose::panelRect(w, h);
+  if (g.destination.empty() || g.destination.w > 65536 || g.destination.h > 65536) {
+    g.destination.w = g.source.w;
+    g.destination.h = g.source.h;
+  }
+  return g;
+}
+
+inline bool sameSize(const BaseGeometry &g) { return g.source.w == g.destination.w && g.source.h == g.destination.h; }
+
+// Where a glyph (surface coordinates) is in the scaled picture, whose (0, 0) is the destination's corner: with the pixel around it that
+// blends its edge.
+inline Rect scaledGlyph(const Rect &glyph, const BaseGeometry &g)
+{
+  const Rect in = gopcompose::intersect(glyph, g.source);
+  if (in.empty())
+    return {};
+  const auto low = [](int64_t v, int32_t to, int32_t from) { return v * to / from - 1; };
+  const auto high = [](int64_t v, int32_t to, int32_t from) { return (v * to + from - 1) / from + 1; };
+  return gopcompose::intersect(gopcompose::makeRect(low(in.x - g.source.x, g.destination.w, g.source.w),
+                                                    low(in.y - g.source.y, g.destination.h, g.source.h),
+                                                    high(in.right() - g.source.x, g.destination.w, g.source.w),
+                                                    high(in.bottom() - g.source.y, g.destination.h, g.source.h)),
+                               gopcompose::panelRect(uint32_t(g.destination.w), uint32_t(g.destination.h)));
+}
+
+// DpuCursor and blendOver use straight alpha. Weight colours by coverage while filtering so transparent
+// texels cannot darken the outline, then return straight BGRA for both paths. The weights sum to 65536.
+inline uint32_t glyphPixel(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t x, uint32_t y)
+{
+  const uint32_t wa = (a >> 24) * (256 - x) * (256 - y), wb = (b >> 24) * x * (256 - y);
+  const uint32_t wc = (c >> 24) * (256 - x) * y, wd = (d >> 24) * x * y;
+  const uint32_t sum = wa + wb + wc + wd, alpha = (sum + 32768) >> 16;
+  if (!alpha) return 0;
+  uint32_t pixel = alpha << 24;
+  for (unsigned shift = 0; shift < 24; shift += 8) {
+    const uint32_t channel = (a >> shift & 255) * wa + (b >> shift & 255) * wb +
+                             (c >> shift & 255) * wc + (d >> shift & 255) * wd;
+    pixel |= ((channel + sum / 2) / sum) << shift;
+  }
+  return pixel;
+}
+
+// The output starts at the part's corner. The two cached input rows hold s.width words each.
+inline void scaleGlyph(uint32_t *out, uint32_t outWidth, const Rect &part, const Rect &glyph,
+                       const RowSource &s, const BaseGeometry &g, uint32_t *rows)
+{
+  const Rect in = gopcompose::intersect(glyph, g.source);
+  Rows cache;
+  cache.a = rows;
+  cache.b = rows + s.width;
+  for (int32_t y = part.y; y < part.bottom(); ++y, out += outWidth) {
+    const Axis yy = axis(y, 0, g.destination.h, g.source.y, g.source.h);
+    const uint32_t *second = cache.fetch(yy, [&](uint32_t *line, uint32_t at) {
+      // The filter footprint extends past the glyph. The rest of the surface is not cursor content.
+      memset(line, 0, size_t(s.width) * 4);
+      if (!in.empty() && int64_t(at) >= in.y && int64_t(at) < in.bottom())
+        memcpy(line + in.x, s.bytes + uint64_t(at) * s.rowBytes + size_t(in.x) * 4, size_t(in.w) * 4);
+    });
+    for (int32_t x = part.x; x < part.right(); ++x) {
+      const Axis xx = axis(x, 0, g.destination.w, g.source.x, g.source.w);
+      out[x - part.x] = glyphPixel(cache.a[xx.lo], cache.a[xx.hi], second[xx.lo], second[xx.hi], xx.weight, yy.weight);
+    }
   }
 }
 
