@@ -29,6 +29,9 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) NSPopover *owningPopover;
 @property (nonatomic, assign, getter=isCustomizeMode) BOOL customizeMode;
 @property (nonatomic, assign) BOOL expandAllDetails;
+@property (nonatomic, assign) CGFloat maximumHeight;
+@property (nonatomic, assign) ChargeIntent chargeIntent;
+@property (nonatomic, assign) ChargeSetting savedCharge;
 
 - (instancetype)initWithAppVersion:(NSString *)appVersion
                         macOSLabel:(NSString *)macOSLabel
@@ -49,9 +52,7 @@ NS_ASSUME_NONNULL_BEGIN
                 power:(PianoPowerSample)power
          thermalState:(NSProcessInfoThermalState)thermalState;
 
-- (void)updateBootSwitchHaveAndroid:(BOOL)haveAndroid
-                       haveFastboot:(BOOL)haveFastboot
-                        pendingNext:(nullable NSString *)pendingNext;
+- (void)updateBootMailbox:(nullable NSDictionary *)snapshot;
 
 - (void)updateReleaseState:(PianoUpdateState)state
              latestVersion:(nullable NSString *)latestVersion;

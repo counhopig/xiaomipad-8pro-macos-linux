@@ -5,13 +5,13 @@
 #import <IOKit/pwr_mgt/IOPM.h>
 
 static inline BOOL cfReadInt64(CFDictionaryRef dict, CFStringRef key, int64_t *out) {
-    if (!dict) return NO;
+    if (!dict || CFGetTypeID(dict) != CFDictionaryGetTypeID()) return NO;
     CFTypeRef v = CFDictionaryGetValue(dict, key);
     if (!v || CFGetTypeID(v) != CFNumberGetTypeID()) return NO;
     return CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, out) ? YES : NO;
 }
 
-static inline BOOL cfReadBool(CFTypeRef v, BOOL *out) {
+static inline BOOL cfReadBool(CFTypeRef v, bool *out) {
     if (!v) return NO;
     if (CFGetTypeID(v) == CFBooleanGetTypeID()) {
         *out = CFBooleanGetValue((CFBooleanRef)v) ? YES : NO;
@@ -19,7 +19,7 @@ static inline BOOL cfReadBool(CFTypeRef v, BOOL *out) {
     }
     if (CFGetTypeID(v) == CFNumberGetTypeID()) {
         int64_t n = 0;
-        if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n)) {
+        if (CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &n) && (n == 0 || n == 1)) {
             *out = n != 0;
             return YES;
         }
@@ -36,13 +36,22 @@ static inline PianoPowerSample status_read_power(CFTypeRef telRef) {
         CFDictionaryRef tel = (CFDictionaryRef)telRef;
         int64_t value = 0;
         out.telemetry.batteryKnown = cfReadInt64(tel, CFSTR("BatteryPower"), &out.telemetry.batteryMw);
+        if (out.telemetry.batteryKnown) {
+            out.telemetry.batteryMw = status_signed32(out.telemetry.batteryMw);
+            // Two gauges at up to 16 A, 5 V each (Bq27z561Gauge.h).
+            out.telemetry.batteryKnown = out.telemetry.batteryMw >= -160000 && out.telemetry.batteryMw <= 160000;
+        }
         out.sourceKnown = cfReadBool(CFDictionaryGetValue(tel, CFSTR("AppleRawExternalConnected")), &out.online);
-        if (out.sourceKnown && cfReadInt64(tel, CFSTR("SystemLoad"), &value) && value > 0)
+        if (out.sourceKnown && cfReadInt64(tel, CFSTR("SystemLoad"), &value) && value > 0 && value <= 500000)
             out.telemetry.loadMw = (uint64_t)value;
         if (out.online) {
-            cfReadBool(CFDictionaryGetValue(tel, CFSTR(kIOPMPSIsChargingKey)), &out.charging);
-            cfReadBool(CFDictionaryGetValue(tel, CFSTR("FullyCharged")), &out.fullyCharged);
-            if (cfReadInt64(tel, CFSTR("SystemPowerIn"), &value) && value > 0)
+            if (cfReadInt64(tel, CFSTR("InputLimitRequestMa"), &value) && value >= 0 && value <= INT32_MAX) {
+                out.requestKnown = true;
+                out.inputLimitRequestMa = (uint32_t)value;
+            }
+            out.chargingKnown = cfReadBool(CFDictionaryGetValue(tel, CFSTR(kIOPMPSIsChargingKey)), &out.charging);
+            out.fullKnown = cfReadBool(CFDictionaryGetValue(tel, CFSTR("FullyCharged")), &out.fullyCharged);
+            if (cfReadInt64(tel, CFSTR("SystemPowerIn"), &value) && value > 0 && value <= 500000)
                 out.telemetry.inputMw = (uint64_t)value;
             if (cfReadInt64(tel, CFSTR("SystemVoltageIn"), &value) && value > 0 && value <= UINT32_MAX)
                 out.systemVoltageInMv = (uint32_t)value;

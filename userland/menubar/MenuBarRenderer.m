@@ -2,19 +2,18 @@
 // Retina offscreen CGImage renderer for the PianoStatus menu bar item
 // (single-line SF Symbol metrics plus optional dual-row network throughput mode).
 #import "MenuBarRenderer.h"
-#import "StatusFormat.h"
+#import "PowerDisplayModel.h"
 #include <math.h>
-#include <string.h>
 
 static const CGFloat kBarHeight       = 22.0;
 static const CGFloat kOuterMarginX    = 4.0;
 static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
-static const CGFloat kNetDualColWidth = 64.0;
+static const CGFloat kNetDualColWidth = 72.0;
 
 static NSString *formatBarPowerString(PianoPowerSample power) {
     if (!power.valid) return @"--";
-    StatusPowerDisplay d = status_power_display(power.online, power.telemetry);
+    StatusPowerDisplay d = status_resolve(&power).measured;
     if (d.source == StatusPowerUnknown) return @"--";
     if (d.source == StatusPowerNet) {
         return [NSString stringWithFormat:NSLocalizedString(@"bar.power.net", nil), d.watts];
@@ -38,6 +37,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     NSImage *_memIcon;
     NSImage *_netDownIcon;
     NSImage *_netUpIcon;
+    NSImage *_batteryIcon;
     NSImage *_boltIcon;
     NSImage *_boltFillIcon;
     NSImage *_fallbackGaugeIcon;
@@ -56,6 +56,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     _memIcon = makeBarSymbol(@"square.stack.3d.up", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     _netDownIcon = makeBarSymbol(@"arrow.down", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
     _netUpIcon = makeBarSymbol(@"arrow.up", barSize - 1.5, NSFontWeightSemibold, NSImageSymbolScaleSmall);
+    _batteryIcon = makeBarSymbol(@"minus.circle", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     _boltIcon = makeBarSymbol(@"bolt", barSize, NSFontWeightRegular, NSImageSymbolScaleMedium);
     _boltFillIcon = makeBarSymbol(@"bolt.fill", barSize, NSFontWeightMedium, NSImageSymbolScaleMedium);
     _fallbackGaugeIcon = makeBarSymbol(@"gauge.with.dots.needle.33percent",
@@ -64,7 +65,34 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
 }
 
 - (BOOL)shouldShowPowerForPrefs:(PianoStatusPrefs)prefs power:(PianoPowerSample)power {
-    return prefs.showPower && (power.online || prefs.showPowerOnBattery);
+    return prefs.showPower && (prefs.showPowerOnBattery ||
+        (power.valid && (power.warn || power.critical || (power.sourceKnown && power.online))));
+}
+
+- (NSString *)accessibilityValueForPrefs:(PianoStatusPrefs)prefs cpu:(PianoCpuSample)cpu
+                                  memory:(PianoMemSample)mem network:(PianoNetSample)net power:(PianoPowerSample)power {
+    NSMutableArray *values = [NSMutableArray array];
+    if (prefs.showCpu && cpu.valid) [values addObject:[NSString stringWithFormat:@"CPU %.0f%%", cpu.totalPercent]];
+    if (prefs.showMemory && mem.valid)
+        [values addObject:[NSString stringWithFormat:@"%@ %.0f%%", NSLocalizedString(@"panel.mem.title", nil), mem.usedPercent]];
+    if (prefs.showBarNetwork && net.valid) {
+        char rx[32], tx[32];
+        [values addObject:[NSString stringWithFormat:@"%@ ↓ %s ↑ %s", NSLocalizedString(@"panel.net.title", nil),
+                           piano_format_net_rate(net.rxBytesPerSec, rx, sizeof(rx)),
+                           piano_format_net_rate(net.txBytesPerSec, tx, sizeof(tx))]];
+    }
+    if ([self shouldShowPowerForPrefs:prefs power:power]) {
+        PowerDisplayModel d = status_resolve(&power);
+        if (power.valid && (power.warn || power.critical))
+            [values addObject:NSLocalizedString(power.critical ? @"power.critical" : @"power.low", nil)];
+        NSString *kind = !power.valid || !power.sourceKnown ? NSLocalizedString(@"panel.power.unknown", nil)
+            : d.reserve ? NSLocalizedString(@"power.reserve", nil)
+            : d.battery == BatteryDraining ? NSLocalizedString(@"power.draining", nil)
+            : d.battery == BatteryBypass ? NSLocalizedString(@"panel.power.bypass", nil)
+            : power.online ? NSLocalizedString(@"panel.power.external", nil) : NSLocalizedString(@"panel.power.battery", nil);
+        [values addObject:[NSString stringWithFormat:@"%@ %@", kind, formatBarPowerString(power)]];
+    }
+    return [values componentsJoinedByString:@", "];
 }
 
 - (NSString *)signatureForPrefs:(PianoStatusPrefs)prefs
@@ -72,8 +100,8 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
                          memory:(PianoMemSample)mem
                         network:(PianoNetSample)net
                           power:(PianoPowerSample)power {
-    char rxBuf[24] = "0 KB/s";
-    char txBuf[24] = "0 KB/s";
+    char rxBuf[24] = "--";
+    char txBuf[24] = "--";
     BOOL txDominant = NO;
     if (prefs.showBarNetwork && net.valid) {
         piano_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
@@ -84,14 +112,14 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     int memPct = (prefs.showMemory && mem.valid) ? (int)llround(piano_clamp_percent(mem.usedPercent)) : -1;
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
     NSString *pwrVal = showPwr ? formatBarPowerString(power) : @"";
-    int fastTier = (power.online && power.pumpSwitching) ? 2 : (power.online && power.hvMv >= 9000u) ? 1 : 0;
+    PowerDisplayModel d = status_resolve(&power);
 
-    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%@",
+    return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%d:%d:%d:%d:%@",
             prefs.barNetDualStacked ? 1 : 0,
             prefs.showCpu ? 1 : 0, cpuPct,
             prefs.showMemory ? 1 : 0, memPct,
             prefs.showBarNetwork ? 1 : 0, txDominant ? 1 : 0, rxBuf, txBuf,
-            showPwr ? 1 : 0, fastTier, pwrVal];
+            showPwr ? 1 : 0, d.glyph, d.battery, d.reserve, power.warn, power.critical, pwrVal];
 }
 
 static void drawTintedIcon(CGContextRef cgCtx, NSImage *icon, CGRect rect, CGColorRef fgColor) {
@@ -179,8 +207,8 @@ static CGImageRef _Nullable createOffscreenBarImage(
         });
     }
 
-    char rxBuf[24] = "0 KB/s";
-    char txBuf[24] = "0 KB/s";
+    char rxBuf[24] = "--";
+    char txBuf[24] = "--";
     BOOL txDominant = NO;
     if (net.valid) {
         piano_format_net_rate(net.rxBytesPerSec, rxBuf, sizeof(rxBuf));
@@ -199,15 +227,16 @@ static CGImageRef _Nullable createOffscreenBarImage(
         ? [NSString stringWithFormat:@"%d%%", (int)llround(piano_clamp_percent(mem.usedPercent))]
         : @"--";
     NSString *pwrStr = formatBarPowerString(power);
-    BOOL fastCharge = power.online && (power.pumpSwitching || power.hvMv >= 9000u);
-    NSImage *pwrIcon = status_power_display(power.online, power.telemetry).source == StatusPowerNet
-        ? nil : (fastCharge ? _boltFillIcon : _boltIcon);
+    PowerGlyph glyph = status_resolve(&power).glyph;
+    NSImage *pwrIcon = glyph == GlyphFast ? _boltFillIcon : glyph == GlyphExternal ? _boltIcon :
+        glyph == GlyphBattery ? _batteryIcon : _fallbackGaugeIcon;
 
     NSDictionary<NSAttributedStringKey, id> *valAttrs = @{
         NSFontAttributeName: _barFont,
     };
-    BOOL rxIdle = (strcmp(rxBuf, "0 KB/s") == 0);
-    BOOL txIdle = (strcmp(txBuf, "0 KB/s") == 0);
+    // Half a KiB/s rounds down to the idle bucket below 512 B/s.
+    BOOL rxIdle = net.valid && net.rxBytesPerSec < 512;
+    BOOL txIdle = net.valid && net.txBytesPerSec < 512;
 
     // Measure item slots cleanly so widths stay balanced without jumpy jitter.
     CGFloat cpuIconW = _cpuIcon ? ceil(_cpuIcon.size.width) : 0.0;
@@ -223,12 +252,14 @@ static CGImageRef _Nullable createOffscreenBarImage(
     CGFloat netIconW = netIcon ? ceil(netIcon.size.width) : 0.0;
     CGFloat netSingleW = netIconW + (netIconW > 0.0 ? 3.0 : 0.0) +
                          MAX(ceil([singleNetText sizeWithAttributes:valAttrs].width),
-                             ceil([@"0.0 MB/s" sizeWithAttributes:valAttrs].width));
+                             ceil([@"0.0 MiB/s" sizeWithAttributes:valAttrs].width));
     CGFloat netSlotW = prefs.barNetDualStacked ? kNetDualColWidth : netSingleW;
 
-    CGFloat pwrIconW = pwrIcon ? ceil(pwrIcon.size.width) : 0.0;
+    CGFloat pwrIconW = ceil(MAX(MAX(_boltIcon.size.width, _boltFillIcon.size.width),
+                                MAX(_batteryIcon.size.width, _fallbackGaugeIcon.size.width)));
+    NSString *netSample = [NSString stringWithFormat:NSLocalizedString(@"bar.power.net", nil), -160.0];
     CGFloat pwrValW = MAX(ceil([pwrStr sizeWithAttributes:valAttrs].width),
-                          ceil([@"99.9 W" sizeWithAttributes:valAttrs].width));
+                          ceil([netSample sizeWithAttributes:valAttrs].width));
     CGFloat pwrSlotW = pwrIconW + (pwrIconW > 0.0 ? kIconTextGapX : 0.0) + pwrValW;
 
     CGFloat totalX = kOuterMarginX;

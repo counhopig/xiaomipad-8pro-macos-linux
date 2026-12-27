@@ -2,12 +2,13 @@
 // PianoStatus: lightweight macOS menu bar utility for Xiaomi Pad 8 Pro.
 // Displays live CPU/memory/network/charging telemetry in a Retina menu bar
 // item and Apple Control Center–style Bento popover, switches OS via
-// PianoBootMailbox, checks GitHub Releases for updates, and shows notices.
+// PianoBootMailbox, checks project changelogs for updates, and shows notices.
 #import <AppKit/AppKit.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/QuartzCore.h>
 #import "BootSwitch.h"
 #import "MenuBarRenderer.h"
+#import "RotationPreference.h"
 #import "StatusFormat.h"
 #import "StatusPopoverView.h"
 #import "StatusPrefs.h"
@@ -32,10 +33,6 @@ static NSString *const kIdentityNoticePath  = @"/Library/Application Support/xia
 static NSString *const kProjectName         = @PIANO_PROJECT_NAME;
 static NSString *const kProjectRepo         = @PIANO_PROJECT_REPO;
 static NSString *const kProjectURLString    = @"https://github.com/" @PIANO_PROJECT_REPO;
-// sm8750-rotated's rotation lock: the preference Locked of its domain, which it reads again on this notification
-// (drivers/soc/sensors/Sm8750Rotate/daemon/sm8750-rotated.m reloadPrefs).
-#define ROTATION_DOMAIN CFSTR("org.piano.sm8750-rotated")
-#define ROTATION_PREFS_CHANGED "org.piano.sm8750-rotated.prefs"
 
 static NSString *L(NSString *key) {
     return NSLocalizedString(key, nil);
@@ -74,10 +71,15 @@ static NSString *localizedTargetName(NSString *target) {
     return target;
 }
 
-static BOOL rotationLocked(void) {
-    CFPreferencesAppSynchronize(ROTATION_DOMAIN);
-    Boolean valid = false;
-    return CFPreferencesGetAppBooleanValue(CFSTR("Locked"), ROTATION_DOMAIN, &valid) && valid;
+static ChargeSetting savedChargeSetting(NSUserDefaults *defaults) {
+    // Do not register fallback values for these two keys. An unset preference
+    // must not offer to overwrite someone else's live CHLS setting with 100%.
+    id limit = [defaults objectForKey:kPrefChargeLimitPct];
+    id manual = [defaults objectForKey:kPrefManualBypass];
+    if (![limit isKindOfClass:NSNumber.class] || ![manual isKindOfClass:NSNumber.class] ||
+        ![limit isEqual:@([limit unsignedIntValue])] || !status_valid_limit([limit unsignedIntValue]) ||
+        (![manual isEqual:@YES] && ![manual isEqual:@NO])) return (ChargeSetting){0};
+    return (ChargeSetting){[limit unsignedIntValue], [manual boolValue], true};
 }
 
 static PianoStatusPrefs defaultStatusPrefs(void) {
@@ -94,8 +96,6 @@ static PianoStatusPrefs defaultStatusPrefs(void) {
     p.showPanelBootSwitch = YES;
     p.expandAllDetails = NO;
     p.refreshIntervalSec = 2.0;
-    p.chargeLimitPct = 0;
-    p.manualBypass = NO;
     return p;
 }
 
@@ -113,8 +113,6 @@ static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
         kPrefShowPanelBootSwitch: @YES,
         kPrefExpandAllDetails:    @NO,
         kPrefRefreshIntervalSec:  @(2.0),
-        kPrefChargeLimitPct:      @0,
-        kPrefManualBypass:        @NO,
     };
 }
 
@@ -132,9 +130,6 @@ static PianoStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
     p.showPanelBootSwitch = [d boolForKey:kPrefShowPanelBootSwitch];
     p.expandAllDetails = [d boolForKey:kPrefExpandAllDetails];
     p.refreshIntervalSec = piano_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
-    NSInteger lim = [d integerForKey:kPrefChargeLimitPct];
-    p.chargeLimitPct = (lim >= 55 && lim <= 100) ? (unsigned)lim : 0;
-    p.manualBypass = [d boolForKey:kPrefManualBypass];
     return p;
 }
 
@@ -151,8 +146,6 @@ static void saveStatusPrefs(NSUserDefaults *d, PianoStatusPrefs p) {
     [d setBool:p.showPanelBootSwitch forKey:kPrefShowPanelBootSwitch];
     [d setBool:p.expandAllDetails forKey:kPrefExpandAllDetails];
     [d setDouble:piano_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
-    [d setInteger:(NSInteger)p.chargeLimitPct forKey:kPrefChargeLimitPct];
-    [d setBool:p.manualBypass forKey:kPrefManualBypass];
 }
 
 static void limitedPowerCallback(void *context);
@@ -165,7 +158,14 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 @end
 
 @implementation PianoStatusApp {
+    dispatch_queue_t _collector;
     PianoMetricsCollector *_metrics;
+    uint64_t _epoch, _mailboxGeneration;
+    ActionGate _chargeGate, _bootGate;
+    BOOL _collecting, _collectAgain, _forcePower, _systemAsleep, _suspended, _terminating;
+    double _lastPowerRead;
+    ChargeIntent _intent;
+    NSDictionary *_mailbox;
     PianoMenuBarRenderer *_barRenderer;
     PianoStatusPopoverController *_popoverController;
     PianoUpdateController *_updater;
@@ -223,10 +223,13 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
     [defaults registerDefaults:defaultPrefsDictionary()];
     _prefs = loadStatusPrefs(defaults);
+    atomic_init(&_chargeGate, 0);
+    atomic_init(&_bootGate, 0);
 
-    _metrics = [[PianoMetricsCollector alloc] init];
+    _collector = dispatch_queue_create("org.piano.status.metrics", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(_collector, ^{ self->_metrics = [[PianoMetricsCollector alloc] init]; });
     _barRenderer = [[PianoMenuBarRenderer alloc] init];
-    _appVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"0.0.0";
+    _appVersion = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleShortVersionString"] ?: @"--";
     _commitShort = readInstalledCommit();
     _thermalState = [NSProcessInfo processInfo].thermalState;
 
@@ -237,6 +240,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     };
 
     [self buildStatusBarAndPopover];
+    _popoverController.savedCharge = savedChargeSetting(defaults);
     [self buildAdminMenu];
 
     // Register sleep/wake and console-session observers before reading the initial state so a
@@ -260,19 +264,12 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
     [self refreshSuspensionState];
 
-    // Re-apply saved smart charge limit / bypass preference to PianoPower on launch.
-    if (_prefs.chargeLimitPct >= 55 || _prefs.manualBypass) {
-        [_metrics applyChargeLimit:_prefs.chargeLimitPct manualBypass:_prefs.manualBypass];
-    }
-
-    // Baseline sample so the menu bar renders live metrics immediately.
-    _cpu = [_metrics sampleCpu];
-    _mem = [_metrics sampleMemory];
-    _net = [_metrics sampleNetwork];
-    _power = [_metrics readPowerFull:NO];
-    [self pushNetSparklineSample];
+    // The live driver (including CHLS changes) wins on launch and rematch.
+    // Saved intent is only updated after an explicit, acknowledged selection.
     [self updateStatusBarImage];
     [self updateActiveSubscriptions];
+    [self requestSample:YES];
+    if ([self isSuspended]) return;
 
     BOOL openMenu = [defaults boolForKey:@"OpenMenuAtLaunch"];
     BOOL openCust = [defaults boolForKey:@"OpenCustomizeAtLaunch"];
@@ -296,6 +293,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
+    _terminating = YES;
+    [self cancelQueuedActions];
+    _updater.onStateChange = nil;
+    _updater = nil;
     [self stopAllTimersAndPowerSources];
     if (_observedButton) {
         [_observedButton removeObserver:self forKeyPath:@"effectiveAppearance" context:kAppearanceKVOContext];
@@ -309,6 +310,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength];
     NSStatusBarButton *btn = self.statusItem.button;
     btn.title = @"";
+    btn.accessibilityLabel = L(@"bar.status");
     btn.imagePosition = NSImageOnly;
     if (btn) {
         btn.wantsLayer = YES;
@@ -419,6 +421,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)onScreenParametersChange:(NSNotification *)notification {
     (void)notification;
     if ([self isSuspended]) return;
+    [self sizeForScreen:self.statusItem.button.window.screen];
     [self updateStatusBarImage];
 }
 
@@ -455,6 +458,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                                      outWidth:&newWidth];
     if (!cgImg) return;
 
+    btn.accessibilityValue = [_barRenderer accessibilityValueForPrefs:_prefs cpu:_cpu memory:_mem network:_net power:_power];
     _lastBarSignature = sig;
     _lastAppearanceName = [appearanceName copy];
 
@@ -471,6 +475,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)refreshPopoverTelemetry {
+    _popoverController.chargeIntent = _intent;
     [_popoverController updateWithCpu:_cpu
                          cpuSparkline:_cpuHistory
                              cpuCount:_cpuHistoryCount
@@ -484,10 +489,27 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                          thermalState:_thermalState];
 }
 
+- (void)applyMailbox:(NSDictionary *)snapshot epoch:(uint64_t)epoch request:(uint64_t)request {
+    if ([self isSuspended] || !mailbox_current(epoch, request, _epoch, _mailboxGeneration)) return;
+    _mailbox = snapshot;
+    [_popoverController updateBootMailbox:snapshot];
+}
+
 - (void)refreshPopoverBootSwitch {
-    [_popoverController updateBootSwitchHaveAndroid:pianoHaveAndroid()
-                                       haveFastboot:pianoHaveFastboot()
-                                        pendingNext:pianoPendingNext()];
+    // All requests are numbered on main, including refreshes after a write.
+    if ([self isSuspended]) return;
+    uint64_t epoch = _epoch, request = ++_mailboxGeneration;
+    dispatch_async(_collector, ^{
+        NSDictionary *snapshot = bootMailboxSnapshot();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self applyMailbox:snapshot epoch:epoch request:request];
+        });
+    });
+}
+
+- (void)applicationDidBecomeActive:(NSNotification *)notification {
+    (void)notification;
+    if (_collector && ![self isSuspended]) [self refreshPopoverBootSwitch];
 }
 
 - (void)refreshUpdateState {
@@ -521,13 +543,12 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 #pragma mark - Timers, Power Sources, and Zero-Wakeup Sleep Lifecycle
 
 - (BOOL)isSuspended {
-    PianoSuspensionState state = { _screenAsleep ? true : false, _sessionActive ? true : false };
-    return piano_is_suspended(state) ? YES : NO;
+    return _terminating || status_suspended(_systemAsleep, _screenAsleep, _sessionActive);
 }
 
 - (void)attachLimitedPowerSource {
     if (_limitedPowerSource) return;
-    _limitedPowerSource = IOPSCreateLimitedPowerNotification(limitedPowerCallback, (__bridge void *)self);
+    _limitedPowerSource = IOPSNotificationCreateRunLoopSource(limitedPowerCallback, (__bridge void *)self);
     if (_limitedPowerSource) {
         CFRunLoopAddSource(CFRunLoopGetMain(), _limitedPowerSource, kCFRunLoopCommonModes);
     }
@@ -551,8 +572,29 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [self detachLimitedPowerSource];
 }
 
+- (void)cancelQueuedActions {
+    ++_epoch;
+    action_cancel(&_chargeGate);
+    action_cancel(&_bootGate);
+    if (_intent.pending) {
+        _intent.pending = false;
+        _intent.timedOut = true;
+    }
+}
+
 - (void)updateActiveSubscriptions {
     if ([self isSuspended]) {
+        if (!_suspended) {
+            _suspended = YES;
+            [self cancelQueuedActions];
+            _power = (PianoPowerSample){0};
+            _cpu = (PianoCpuSample){0};
+            _net = (PianoNetSample){0};
+            _mem = (PianoMemSample){0};
+            _details = (PianoMenuDetails){0};
+            _cpuHistoryCount = _netHistoryCount = 0;
+            _lastPowerRead = 0;
+        }
         if (self.popover.shown) {
             [self.popover performClose:nil];
         }
@@ -560,6 +602,12 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
         return;
     }
 
+    if (_suspended) {
+        _suspended = NO;
+        dispatch_async(_collector, ^{ [self->_metrics resetBaselines]; });
+        [self updateStatusBarImage];
+        [self requestSample:YES];
+    }
     [self attachLimitedPowerSource];
 
     if (_popoverOpen) {
@@ -584,9 +632,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [_popoverTimer invalidate];
     _popoverTimer = nil;
 
-    BOOL showPowerInBar = _prefs.showPower && (!_power.sourceKnown || _power.online || _prefs.showPowerOnBattery);
-    BOOL needIdleTimer = _prefs.showCpu || _prefs.showMemory || _prefs.showBarNetwork || showPowerInBar;
-    double desiredIv = piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
+    BOOL otherMetrics = _prefs.showCpu || _prefs.showMemory || _prefs.showBarNetwork;
+    BOOL needIdleTimer = otherMetrics || _prefs.showPower || _intent.pending;
+    BOOL hidden = _power.sourceKnown && !_power.online && !_prefs.showPowerOnBattery;
+    double desiredIv = _intent.pending ? 1.0 : (hidden && !otherMetrics) ? 10.0 :
+        piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
 
     if (needIdleTimer) {
         if (_idleTimer && fabs(_idleTimerInterval - desiredIv) > 0.05) {
@@ -611,27 +661,16 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)onScreenSleep:(NSNotification *)n   { (void)n; _screenAsleep = YES; [self updateActiveSubscriptions]; }
-- (void)onWillSleep:(NSNotification *)n     { (void)n; _screenAsleep = YES; [self updateActiveSubscriptions]; }
-- (void)onScreenWake:(NSNotification *)n    { (void)n; _screenAsleep = NO; [self resumeAfterWake]; }
-- (void)onDidWake:(NSNotification *)n       { (void)n; _screenAsleep = NO; [self resumeAfterWake]; }
+- (void)onWillSleep:(NSNotification *)n     { (void)n; _systemAsleep = YES; [self updateActiveSubscriptions]; }
+- (void)onScreenWake:(NSNotification *)n    { (void)n; _screenAsleep = NO; [self updateActiveSubscriptions]; }
 - (void)onSessionResign:(NSNotification *)n { (void)n; _sessionActive = NO; [self updateActiveSubscriptions]; }
-- (void)onSessionBecome:(NSNotification *)n { (void)n; _sessionActive = YES; [self resumeAfterWake]; }
+- (void)onSessionBecome:(NSNotification *)n { (void)n; _sessionActive = YES; [self updateActiveSubscriptions]; }
 
-- (void)resumeAfterWake {
-    if ([self isSuspended]) return;
-    _power = [_metrics readPowerFull:_popoverOpen];
-    _cpu = [_metrics sampleCpu];
-    _mem = [_metrics sampleMemory];
-    _net = [_metrics sampleNetwork];
-    [self pushCpuSparklineSample];
-    [self pushNetSparklineSample];
-    [self updateStatusBarImage];
+- (void)onDidWake:(NSNotification *)n {
+    (void)n;
+    _systemAsleep = NO;
+    [self refreshSuspensionState];
     [self updateActiveSubscriptions];
-    if (_popoverOpen) {
-        _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
-        [self refreshPopoverTelemetry];
-        [self refreshPopoverBootSwitch];
-    }
 }
 
 - (void)applyThermalStateChange {
@@ -652,50 +691,96 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)handleLimitedPowerEvent {
-    if ([self isSuspended]) return;
-    _power = [_metrics readPowerFull:_popoverOpen];
-    [self updateActiveSubscriptions];
-    [self updateStatusBarImage];
-    if (_popoverOpen) {
-        [self refreshPopoverTelemetry];
-    }
+    if (_prefs.showPower || _popoverOpen) [self requestSample:YES];
 }
 
 - (void)tickIdle:(NSTimer *)timer {
     (void)timer;
-    if ([self isSuspended] || _popoverOpen) return;
-    if (_prefs.showCpu) {
-        _cpu = [_metrics sampleCpu];
-        [self pushCpuSparklineSample];
-    }
-    if (_prefs.showMemory) {
-        _mem = [_metrics sampleMemory];
-    }
-    if (_prefs.showBarNetwork) {
-        _net = [_metrics sampleNetwork];
-        [self pushNetSparklineSample];
-    }
-    if (_prefs.showPower && (!_power.sourceKnown || _power.online || _prefs.showPowerOnBattery)) {
-        BOOL known = _power.sourceKnown;
-        _power = [_metrics readPowerFull:NO];
-        if (!known && _power.sourceKnown) [self updateActiveSubscriptions];
-    }
-    [self updateStatusBarImage];
+    if (!_popoverOpen) [self requestSample:NO];
 }
 
 - (void)tickPopoverOpen:(NSTimer *)timer {
     (void)timer;
-    if (!_popoverOpen || [self isSuspended]) return;
-    _cpu = [_metrics sampleCpu];
-    _mem = [_metrics sampleMemory];
-    _net = [_metrics sampleNetwork];
-    _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
-    _power = [_metrics readPowerFull:YES];
-    _thermalState = [NSProcessInfo processInfo].thermalState;
-    [self pushCpuSparklineSample];
-    [self pushNetSparklineSample];
-    [self updateStatusBarImage];
-    [self refreshPopoverTelemetry];
+    if (_popoverOpen) [self requestSample:YES];
+}
+
+// Only one read in flight. A tick or power notification during a slow read
+// schedules one more pass. All counters and IOService rights stay on _collector.
+- (void)requestSample:(BOOL)force {
+    if ([self isSuspended]) return;
+    // Check the click deadline on main even if a collector read or write
+    // has not returned. A subsequent live sample can never confirm it late.
+    if (status_expire(&_intent, NSProcessInfo.processInfo.systemUptime)) {
+        force = YES;
+        if (_popoverOpen) [self refreshPopoverTelemetry];
+        [self updateActiveSubscriptions];
+    }
+    _forcePower |= force;
+    if (_collecting) {
+        _collectAgain = YES;
+        return;
+    }
+    _collecting = YES;
+    BOOL open = _popoverOpen;
+    uint64_t epoch = _epoch, generation = _intent.generation;
+    uint64_t mailboxRequest = open ? ++_mailboxGeneration : 0;
+    PianoStatusPrefs prefs = _prefs;
+    prefs.expandAllDetails = _popoverController.expandAllDetails;
+    double now = NSProcessInfo.processInfo.systemUptime;
+    // Limited-power notifications can miss a raw reconnect under reserve.
+    // The slowest selectable awake interval is also the hidden-power fallback.
+    BOOL power = _forcePower || _intent.pending || (prefs.showPower &&
+        (!_power.sourceKnown || _power.online || prefs.showPowerOnBattery || now - _lastPowerRead >= 10.0));
+    _forcePower = NO;
+    dispatch_async(_collector, ^{
+        PianoMetricsCollector *metrics = self->_metrics;
+        BOOL compute = open && prefs.showPanelCompute;
+        PianoCpuSample cpu = compute || prefs.showCpu ? [metrics sampleCpu] : (PianoCpuSample){0};
+        PianoMemSample mem = compute || prefs.showMemory ? [metrics sampleMemory] : (PianoMemSample){0};
+        PianoNetSample net = (open && prefs.showPanelNetwork) || prefs.showBarNetwork
+            ? [metrics sampleNetwork] : (PianoNetSample){0};
+        PianoMenuDetails details = open ? [metrics sampleMenuDetailsForPrimaryInterface:net.primaryInterface
+                                                                                 prefs:prefs] : (PianoMenuDetails){0};
+        NSDictionary *mailbox = open ? bootMailboxSnapshot() : nil;
+        PianoPowerSample sample = power ? [metrics readPowerFull:open] : (PianoPowerSample){0};
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self->_collecting = NO;
+            if (epoch == self->_epoch && ![self isSuspended] && open == self->_popoverOpen) {
+                self->_cpu = cpu;
+                self->_mem = mem;
+                self->_net = net;
+                self->_details = details;
+                if (power && generation == self->_intent.generation) {
+                    self->_lastPowerRead = now;
+                    self->_power = sample;
+                    if (status_reconcile(&self->_intent, generation, &sample, NSProcessInfo.processInfo.systemUptime)) {
+                        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+                        [defaults setInteger:sample.chargeLimitPct forKey:kPrefChargeLimitPct];
+                        [defaults setBool:sample.manualBypass forKey:kPrefManualBypass];
+                        self->_popoverController.savedCharge = savedChargeSetting(defaults);
+                    }
+                }
+                [self pushCpuSparklineSample];
+                [self pushNetSparklineSample];
+                [self updateStatusBarImage];
+                if (open) {
+                    self->_thermalState = NSProcessInfo.processInfo.thermalState;
+                    [self applyMailbox:mailbox epoch:epoch request:mailboxRequest];
+                    [self refreshPopoverTelemetry];
+                }
+                [self updateActiveSubscriptions];
+            }
+            if (self->_collectAgain) {
+                self->_collectAgain = NO;
+                [self requestSample:NO];
+            }
+        });
+    });
+}
+
+- (void)sizeForScreen:(NSScreen *)screen {
+    // Reserve the arrow and margins outside NSPopover.contentSize.
+    if (screen) _popoverController.maximumHeight = MAX(1, screen.visibleFrame.size.height - 48);
 }
 
 #pragma mark - Popover Opening & NSPopoverDelegate
@@ -707,14 +792,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
               (double)btn.bounds.size.width, (double)btn.bounds.size.height);
         return;
     }
-    if ([self isSuspended]) {
-        NSLog(@"PianoStatus: clearing stale suspension state on popover show (asleep=%d session=%d)",
-              (int)_screenAsleep, (int)_sessionActive);
-        PianoSuspensionState awake = piano_wake_for_user_interaction(
-            (PianoSuspensionState){ _screenAsleep ? true : false, _sessionActive ? true : false });
-        _screenAsleep = awake.screen_asleep ? YES : NO;
-        _sessionActive = awake.session_active ? YES : NO;
-    }
+    if ([self isSuspended]) return;
+    [self sizeForScreen:btn.window.screen];
     // Load the content view and boot-switch state before showRelativeToRect: so loadView and
     // relayoutPopover set preferredContentSize and owningPopover.contentSize outside presentation.
     (void)_popoverController.view;
@@ -797,22 +876,14 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)popoverWillShow:(NSNotification *)notification {
     (void)notification;
     _popoverOpen = YES;
-    _cpu = [_metrics sampleCpu];
-    _mem = [_metrics sampleMemory];
-    _net = [_metrics sampleNetwork];
-    _details = [_metrics sampleMenuDetailsForPrimaryInterface:_net.primaryInterface];
-    _power = [_metrics readPowerFull:YES];
-    _thermalState = [NSProcessInfo processInfo].thermalState;
-    [self pushCpuSparklineSample];
-    [self pushNetSparklineSample];
-
-    [self updateStatusBarImage];
+    // Avoid presenting a previous attachment or enabled controls while loading.
+    _power = (PianoPowerSample){0};
     [self refreshPopoverTelemetry];
-    [self refreshPopoverBootSwitch];
+    [self requestSample:YES];
     [self refreshUpdateState];
     [self updateActiveSubscriptions];
 
-    [_updater checkIfDue];
+    if (!_launchOpenTimer && self.popover.behavior == NSPopoverBehaviorTransient) [_updater checkIfDue];
 }
 
 - (void)popoverDidClose:(NSNotification *)notification {
@@ -832,21 +903,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _prefs.refreshIntervalSec = piano_clamp_refresh_interval(_prefs.refreshIntervalSec);
     saveStatusPrefs([NSUserDefaults standardUserDefaults], _prefs);
 
-    if (_prefs.showCpu && !_cpu.valid) {
-        _cpu = [_metrics sampleCpu];
-        [self pushCpuSparklineSample];
-    }
-    if (_prefs.showMemory && !_mem.valid) {
-        _mem = [_metrics sampleMemory];
-    }
-    if (_prefs.showBarNetwork && !_net.valid) {
-        _net = [_metrics sampleNetwork];
-        [self pushNetSparklineSample];
-    }
-    if (_prefs.showPower && (!_power.sourceKnown || _power.online || _prefs.showPowerOnBattery)) {
-        _power = [_metrics readPowerFull:_popoverOpen];
-    }
-
+    ++_epoch;
+    [self requestSample:YES];
     _lastBarSignature = nil;
     [self updateStatusBarImage];
     [self updateActiveSubscriptions];
@@ -876,7 +934,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)popoverRequestShowAdminMenuFromView:(NSView *)anchorView {
     [self refreshUpdateState];
-    _rotationLockMenuItem.state = rotationLocked() ? NSControlStateValueOn : NSControlStateValueOff;
+    BOOL locked = NO;
+    BOOL known = rotationLocked(&locked, YES);
+    [self displayRotationLock:locked known:known];
     NSPoint pt = NSMakePoint(0.0, anchorView.bounds.size.height + 4.0);
     [self.adminMenu popUpMenuPositioningItem:nil atLocation:pt inView:anchorView];
 }
@@ -889,33 +949,64 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 }
 
 - (void)popoverRequestSetChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass {
-    _prefs.chargeLimitPct = (limitPct >= 55 && limitPct <= 100) ? limitPct : 0;
-    _prefs.manualBypass = bypass;
-    saveStatusPrefs([NSUserDefaults standardUserDefaults], _prefs);
-    [_metrics applyChargeLimit:_prefs.chargeLimitPct manualBypass:_prefs.manualBypass];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        self->_power = [self->_metrics readPowerFull:self->_popoverOpen];
-        [self updateStatusBarImage];
-        if (self->_popoverOpen) [self refreshPopoverTelemetry];
+    if ([self isSuspended] || !status_resolve(&_power).writable || !status_valid_limit(limitPct)) {
+        [self refreshPopoverTelemetry];
+        return;
+    }
+    ActionTicket ticket = action_begin(&_chargeGate, NSProcessInfo.processInfo.systemUptime);
+    _intent = status_begin_charge(ticket, limitPct, bypass);
+    [self refreshPopoverTelemetry];
+    [self updateActiveSubscriptions];
+    dispatch_async(_collector, ^{
+        kern_return_t kr = KERN_ABORTED;
+        if (action_allowed(ticket, NSProcessInfo.processInfo.systemUptime))
+            kr = [self->_metrics applyChargeLimit:limitPct manualBypass:bypass ticket:ticket];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([self isSuspended] || !action_current(ticket)) return;
+            status_write_result(&self->_intent, ticket.generation, kr == KERN_SUCCESS ? 0 : kr,
+                                NSProcessInfo.processInfo.systemUptime);
+            [self refreshPopoverTelemetry];
+            [self updateActiveSubscriptions];
+            [self requestSample:YES];
+        });
+    });
+}
+
+- (void)showSwitchError:(NSString *)error {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.alertStyle = NSAlertStyleWarning;
+    alert.messageText = L(@"switch.errorTitle");
+    alert.informativeText = error ?: @"";
+    [alert runModal];
+}
+
+- (void)finishBootAction:(ActionTicket)ticket error:(NSString *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([self isSuspended] || !action_current(ticket)) return;
+        // kAENoReply only acknowledges queuing. A save prompt may still
+        // cancel restart, and even a failed clear may change the mailbox.
+        [self refreshPopoverBootSwitch];
+        if (error) [self showSwitchError:error];
     });
 }
 
 - (void)popoverRequestCancelPendingSwitch {
-    NSString *err = nil;
-    if (!pianoPerformSwitch(@"none", NO, &err)) {
-        if (self.popover.shown) [self.popover performClose:nil];
-        NSAlert *errAlert = [[NSAlert alloc] init];
-        errAlert.alertStyle = NSAlertStyleWarning;
-        errAlert.messageText = L(@"switch.errorTitle");
-        errAlert.informativeText = err ?: @"";
-        [NSApp activateIgnoringOtherApps:YES];
-        [errAlert runModal];
-        return;
-    }
-    [self refreshPopoverBootSwitch];
+    NSString *expected = _mailbox[@"pending-next"];
+    if (!expected.length || [self isSuspended]) return;
+    ++_mailboxGeneration;
+    ActionTicket ticket = action_begin(&_bootGate, NSProcessInfo.processInfo.systemUptime);
+    dispatch_async(_collector, ^{
+        NSString *err = nil;
+        if (action_allowed(ticket, NSProcessInfo.processInfo.systemUptime))
+            cancelPendingBoot(expected, ticket, &err);
+        else err = L(@"switch.expired");
+        [self finishBootAction:ticket error:err];
+    });
 }
 
 - (void)confirmAndSwitchTo:(NSString *)target {
+    if ([self isSuspended]) return;
+    uint64_t epoch = _epoch;
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
     alert.messageText = [NSString stringWithFormat:L(@"switch.confirmTitle"), localizedTargetName(target)];
@@ -924,17 +1015,16 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
 
     [NSApp activateIgnoringOtherApps:YES];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return;
-
-    NSString *err = nil;
-    if (!pianoPerformSwitch(target, YES, &err)) {
-        [self refreshPopoverBootSwitch];
-        NSAlert *errAlert = [[NSAlert alloc] init];
-        errAlert.alertStyle = NSAlertStyleWarning;
-        errAlert.messageText = L(@"switch.errorTitle");
-        errAlert.informativeText = err ?: @"";
-        [errAlert runModal];
-    }
+    if ([alert runModal] != NSAlertFirstButtonReturn || epoch != _epoch || [self isSuspended]) return;
+    ++_mailboxGeneration;
+    ActionTicket ticket = action_begin(&_bootGate, NSProcessInfo.processInfo.systemUptime);
+    dispatch_async(_collector, ^{
+        NSString *err = nil;
+        if (action_allowed(ticket, NSProcessInfo.processInfo.systemUptime))
+            pianoPerformSwitch(target, YES, &ticket, &err);
+        else err = L(@"switch.expired");
+        [self finishBootAction:ticket error:err];
+    });
 }
 
 - (void)openCustomizeFromMenu:(id)sender {
@@ -950,12 +1040,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
 - (void)handleUpdateAction:(id)sender {
     (void)sender;
-    if (_updater.state == PianoUpdateStateAvailable) {
-        if (self.popover.shown) [self.popover performClose:nil];
-        [_updater showChangelogPanel];
-    } else {
-        [_updater checkNow];
-    }
+    [_updater checkNow];
+    [self popoverRequestShowChangelog];
 }
 
 - (void)showChangelog:(id)sender {
@@ -1003,11 +1089,30 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [NSApp orderFrontStandardAboutPanelWithOptions:opts];
 }
 
+- (void)displayRotationLock:(BOOL)locked known:(BOOL)known {
+    _rotationLockMenuItem.title = known ? L(@"admin.lockRotation") : L(@"admin.rotationUnknown");
+    _rotationLockMenuItem.state = !known ? NSControlStateValueMixed :
+        locked ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
 - (void)toggleRotationLock:(id)sender {
     (void)sender;
-    CFPreferencesSetAppValue(CFSTR("Locked"), rotationLocked() ? kCFBooleanFalse : kCFBooleanTrue, ROTATION_DOMAIN);
-    CFPreferencesAppSynchronize(ROTATION_DOMAIN);
-    notify_post(ROTATION_PREFS_CHANGED);
+    BOOL locked = NO;
+    BOOL known = rotationLocked(&locked, YES);
+    BOOL saved = NO, posted = NO, readBack = NO;
+    BOOL wanted = !locked;
+    if (known) {
+        CFPreferencesSetAppValue(CFSTR("Locked"), wanted ? kCFBooleanTrue : kCFBooleanFalse, ROTATION_DOMAIN);
+        saved = CFPreferencesAppSynchronize(ROTATION_DOMAIN);
+        posted = saved && notify_post(ROTATION_PREFS_CHANGED) == NOTIFY_STATUS_OK;
+        known = rotationLocked(&readBack, NO);
+    }
+    [self displayRotationLock:readBack known:known];
+    if (!known || !posted || readBack != wanted) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = known ? L(@"admin.rotationFailed") : L(@"admin.rotationUnconfirmed");
+        [alert runModal];
+    }
 }
 
 - (void)quitApp:(id)sender {
@@ -1046,7 +1151,7 @@ static int runCliSwitch(int argc, const char *argv[]) {
     NSString *err = nil;
     NSString *nsTarget = [NSString stringWithUTF8String:target];
     BOOL wantRestart = !noRestart && strcasecmp(target, "none") != 0;
-    if (!pianoPerformSwitch(nsTarget, wantRestart, &err)) {
+    if (!pianoPerformSwitch(nsTarget, wantRestart, NULL, &err)) {
         fprintf(stderr, "PianoStatus: %s\n", err ? err.UTF8String : "switch failed");
         return 1;
     }

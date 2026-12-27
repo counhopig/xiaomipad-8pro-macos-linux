@@ -14,6 +14,9 @@ NS_ASSUME_NONNULL_BEGIN
 // Computes a deduplication key for the current bar state; if unchanged from
 // lastSignature (along with appearance and backing scale), callers can skip
 // regenerating the menu bar image.
+- (NSString *)accessibilityValueForPrefs:(PianoStatusPrefs)prefs cpu:(PianoCpuSample)cpu
+                                  memory:(PianoMemSample)mem network:(PianoNetSample)net power:(PianoPowerSample)power;
+
 - (NSString *)signatureForPrefs:(PianoStatusPrefs)prefs
                             cpu:(PianoCpuSample)cpu
                          memory:(PianoMemSample)mem

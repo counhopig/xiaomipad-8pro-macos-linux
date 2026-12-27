@@ -34,8 +34,6 @@ typedef struct {
     BOOL showPanelBootSwitch;
     BOOL expandAllDetails;
     double refreshIntervalSec;
-    unsigned chargeLimitPct;
-    BOOL manualBypass;
 } PianoStatusPrefs;
 
 NS_ASSUME_NONNULL_END
