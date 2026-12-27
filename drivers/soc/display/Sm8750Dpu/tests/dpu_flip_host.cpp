@@ -422,7 +422,7 @@ struct HostHw {
   DpuModel &dpu;
   SmmuModel &smmu;
   Ram &ram;
-  uint64_t now = 0, nextFrame = 8333;
+  uint64_t now = 0, nextFrame = 8333, frameUs = 8333;
   bool irq = true, deliver = true, irqDead = false;
   unsigned misses = 0, handled = 0, strays = 0;
   uint32_t gen = 0, armed = 0, sticky = 0;
@@ -455,7 +455,7 @@ struct HostHw {
   void tick()   // one frame start: the DPU, then the interrupt when live
   {
     now = nextFrame;
-    nextFrame += 8333;
+    nextFrame += frameUs;
     dpu.frame();
     if (irqLive() && deliver && (dpu.rd(kMdss + kMdssIntrStatus) & kMdssIntrMdp)) {
       const uint32_t bits = serviceIrq([&](uint64_t pa) { return dpu.rd(pa); }, [&](uint64_t pa, uint32_t v) { dpu.wr(pa, v); });
@@ -1463,6 +1463,22 @@ static void testIrq()
   t.hw.nextFrame = t.hw.now + 60000;
   q = req(&a);
   CHECK(t.f.request(q) == kSm8750DpuFlipShown && q.latchUs > 50000 && t.hw.misses == 0 && t.hw.irqLive());
+  // Start a full frame away from vsync in each of the bonded panel's boot timings.
+  for (const Mode &m : kModes) {
+    Rig w;
+    DsiRegs &dsi = w.s.dsi[0];
+    const unsigned hs = (m.hsync + m.hbp) / 2, vs = m.vsync + m.vbp;
+    dsi.activeH = (hs + kPanelWidth / 2) << 16 | hs;
+    dsi.activeV = (vs + kPanelHeight) << 16 | vs;
+    dsi.activeHsync = m.hsync / 2 << 16;
+    dsi.vsyncVpos = m.vsync << 16;
+    dsi.total = (modeVtotal(m) - 1) << 16 | (modeHtotal(m) / 2 - 1);
+    CHECK(w.ready());
+    w.hw.frameUs = 1000000 / m.hz + 1;
+    w.hw.nextFrame = w.hw.now + w.hw.frameUs;
+    const Latch l = w.f.flushTo(Target{});
+    CHECK(l.ok && l.slices == 1 && l.irqs == 1 && w.hw.misses == 0);
+  }
 }
 
 // 2026-11-15 (zcflip1, zcflip-nc1): WindowServer's three frames got windows 0/1/2 at the first flips and kept them (a window is kept
@@ -2050,8 +2066,49 @@ static void testCursorOnlyMoves()
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.dpu.frameCount == frames + 1);
   CHECK(r.f.cursorCurrent.sameGeometry(r.f.cursorProgrammed) && r.f.st.cursorOnlyFlips == 3);
 
+  // A second hide matches the programmed cursor, but the old slot is still on screen.
+  const int shown = r.f.cursorSlots.shown;
+  r.dpu.latchNever = true;
+  q = curOnly(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched);
+  const unsigned writes = r.dpu.flushWrites;
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched);
+  q = req(&d1);
+  q.cursor = curReq(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched);
+  CHECK(r.dpu.flushWrites == writes && r.f.cursorSlots.shown == shown && r.f.cursorCurrent.visible());
+  r.dpu.latchNever = false;
+  r.hw.tick();
+  q = curOnly(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && !q.latched && r.f.st.lateLatches == 1);
+  CHECK(!r.f.cursorCurrent.visible() && r.f.cursorSlots.shown < 0);
+
+  // A cursor-only move cannot take over a pending base flip.
+  r.dpu.latchNever = true;
+  q = req(&d0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch);
+  const int pending = r.f.slots.pending;
+  CHECK(pending >= 0);
+  r.dpu.latchNever = false;
+  q = curOnly(&c0, 200, 300);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched && r.f.slots.pending == pending);
+  r.hw.tick();
+  CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched && r.f.slots.shown == pending);
+
+  // A copied frame goes back to boot. Simulate only its base bits clearing before the hide.
+  r.dpu.latchNever = true;
+  q = curOnly(nullptr, 0, 0);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch);
+  const uint32_t hide = r.dpu.pendingFlush;
+  r.hw.onVsyncIrq = [&] { r.dpu.pendingFlush &= hide; return false; };
+  q = req(nullptr);
+  CHECK(r.f.request(q) == kSm8750DpuFlipLatch && !q.latched && r.dpu.pendingFlush == hide);
+  CHECK(r.f.cursorSlots.shown >= 0 && r.f.cursorCurrent.visible());
+  r.hw.onVsyncIrq = {};
+  r.dpu.latchNever = false;
   q = req(nullptr);
   CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched == 1 && r.f.slots.shown == -1 && r.f.cursorSlots.shown == -1);
+  CHECK(!r.f.cursorCurrent.visible() && !r.f.unlatched && !r.dpu.pendingFlush);
   r.letGo();
   CHECK(r.dpu.refusedStores == 0);
   CHECK(r.hw.liveCookies == 0 && d0.refs == 0 && d1.refs == 0 && c0.refs == 0);

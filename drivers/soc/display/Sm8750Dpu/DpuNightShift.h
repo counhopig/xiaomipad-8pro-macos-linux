@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The composed location-9 white-point matrix and independent brightness correction on 27.3.
-// This opt-in path retains only changes relative to the boot reference.
+// This opt-in path encodes changes relative to the boot reference for the PCC.
 #pragma once
 #include "DpuPcc.h"
 
@@ -51,8 +51,8 @@ class NightShift {
 
   Matrix corrected(const Matrix &base = identity()) const
   {
-    // Each dot product has three terms with two inputs bounded by 4. Clamp to the PCC range after applying the gain.
-    Matrix m = multiply(base, matrix_, 48 * kOne);
+    // The base holds encoded values already. The limit is above the PCC's range: the clamp to that comes after the gain.
+    Matrix m = multiply(base, encode(matrix_), 48 * kOne);
     for (auto &row : m.m)
       for (int32_t &q : row) {
         const int64_t scaled = int64_t(q) * correction_;
