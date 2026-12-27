@@ -73,6 +73,8 @@ struct Model {
   std::vector<std::string> violations;
   std::vector<std::pair<uint64_t, uint32_t>> stores;
   unsigned glueStores = 0, xhciStores = 0, doorbells = 0;
+  unsigned offClockCoreLoads = 0, offClockStoreAttempts = 0, qsReads = 0;
+  int dropClockOnQsRead = -1;
   uint64_t timeUs = 0;
 
   Model() : mem(0x4000 + 0x1000 * 4, 0) {}
@@ -219,7 +221,7 @@ struct Model {
       auto it = qmpRegs.find(off);
       return it != qmpRegs.end() ? it->second : 0u;
     }
-    if (!coreOn()) violation("a core load with the core unclocked");
+    if (!coreOn()) { ++offClockCoreLoads; violation("a core load with the core unclocked"); }
     if (pa == kDwc3 + kGsnpsid) return gsnpsid;
     if (pa == kDwc3 + kGversion) return gversion;
     if (pa == kDwc3 + kGctl) return gctl;
@@ -236,6 +238,9 @@ struct Model {
     if (pa == kDwc3 + kDsts) {
       if (deviceCanHalt && !(dctl & kDctlRunStop) && --haltReads <= 0) dsts |= kDstsDevCtrlHlt;
       return dsts;
+    }
+    if (pa == kQscratch + kQsGeneralCfg || pa == kQscratch + kQsHsPhyCtrl || pa == kQscratch + kQsSsPhyCtrl) {
+      if (int(++qsReads) == dropClockOnQsRead) aggre = false;
     }
     if (pa == kQscratch + kQsGeneralCfg) return qsGeneral;
     if (pa == kQscratch + kQsHsPhyCtrl) return qsHs;
@@ -279,6 +284,7 @@ struct Model {
     stores.push_back({pa, v});
     if (dropClockAfterStores >= 0 && int(stores.size()) > dropClockAfterStores) aggre = false;
     if (!coreOn()) {
+      ++offClockStoreAttempts;
       violation("a store with the core unclocked");
       return;
     }
@@ -592,6 +598,11 @@ void testSwitch()
   u.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw;
   TestHal hu{u};
   CHECK(hostSwitch(hu, HostPolicy{}).ok && u.glueStores == 2);
+  // The selector alone is insufficient when firmware left PIPE disabled.
+  Model ud;
+  ud.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | kQsPipeUtmiClkDis;
+  TestHal hud{ud};
+  CHECK(hostSwitch(hud, HostPolicy{}).ok && !(ud.qsGeneral & kQsPipeUtmiClkDis) && ud.glueStores == 5);
   Model v;
   TestHal hv{v};
   HostPolicy noUtmi;
@@ -630,7 +641,35 @@ void testGates()
   CHECK(d.glueStores == 0);
   bool offClockStore = false;
   for (const auto &v : d.violations) offClockStore |= v.find("QSCRATCH") != std::string::npos;
-  CHECK(!offClockStore);
+  CHECK(!offClockStore && d.offClockCoreLoads == 0);
+  // Glue clock lost before selectUtmiAsPipe()'s initial QSCRATCH read: no load, no store, no violation.
+  Model pipeOff;
+  pipeOff.aggre = false;
+  TestHal hpipeOff{pipeOff};
+  unsigned pst = 0, pgst = 0;
+  CHECK(!selectUtmiAsPipe(hpipeOff, pst, pgst) && pipeOff.qsReads == 0 && pst == 0 && pgst == 0 &&
+        pipeOff.offClockCoreLoads == 0 && pipeOff.offClockStoreAttempts == 0 && pipeOff.violations.empty());
+  // Clock drops between QSCRATCH RMW load and store inside glueRmw(): pre-store gate stops the write with zero violations.
+  Model mid;
+  mid.qsSs = kOverrideSs;
+  mid.dropClockOnQsRead = 4;   // 3 in readCoreWords(), 4th is glueRmw()'s read of kQsSsPhyCtrl
+  TestHal hmid{mid};
+  const SwitchResult smid = hostSwitch(hmid, HostPolicy{});
+  CHECK(!smid.ok && std::strstr(smid.why, "K:7dffd78b342d") != nullptr);
+  CHECK(mid.qsReads == 4 && mid.glueStores == 0 && mid.offClockCoreLoads == 0 && mid.offClockStoreAttempts == 0 && mid.violations.empty());
+  // Reverse override restoration with glue clock dropped during RMW: pre-store gate refuses with zero violations.
+  Model rev;
+  rev.qsSs = kOverrideSs;
+  TestHal hrev{rev};
+  const SwitchResult srev = hostSwitch(hrev, HostPolicy{});
+  CHECK(srev.ok && srev.overrideCleared);
+  rev.qsReads = 0;
+  rev.glueStores = 0;
+  rev.dropClockOnQsRead = 1;   // glueRmw(kQsSsPhyCtrl)
+  rev.violations.clear();
+  const BackResult brev = backToDevice(hrev, srev, HostPolicy{});
+  CHECK(!brev.ok && !brev.overrideRestored && std::strstr(brev.why, "K:7dffd78b342d") != nullptr);
+  CHECK(rev.qsReads == 1 && rev.glueStores == 0 && rev.offClockCoreLoads == 0 && rev.offClockStoreAttempts == 0 && rev.violations.empty());
   // An unknown IP: nothing stored.
   Model i;
   i.gsnpsid = 0x12345678;
@@ -885,6 +924,15 @@ void testQmpOrientation()
     CHECK(m.qmpTypec == 3u && m.qmpPhyMode == 1u && (m.qmpSwReset & 1u) == 0u && (m.qmpResetOvrd & 0x0cu) == 0u);
     CHECK((m.qmpPcsSwReset & 1u) == 0u && (m.qmpPcsStart & 3u) == 3u && (m.qmpPcsPowerDown & 1u) == 1u);
     CHECK(r.serdesBefore == 0xc0u && r.serdesAfter == 0xc0u && clean(m));
+  }
+  // Reversing orientation must also unpark a disabled PIPE when the UTMI selects already match.
+  {
+    Model m;
+    m.qmpTypec = 2;
+    m.qsGeneral = kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | kQsPipeUtmiClkDis;
+    TestHal h{m};
+    const QmpOrientResult r = qmpSwitchOrientation(h, true);
+    CHECK(r.ok && r.switched && !(m.qsGeneral & kQsPipeUtmiClkDis) && clean(m));
   }
   // 3. Reverse -> normal switches back cleanly.
   {

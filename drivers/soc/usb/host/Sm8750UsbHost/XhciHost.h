@@ -131,10 +131,7 @@ template <class Hal> bool glueRmw(Hal &h, uint32_t off, uint32_t clearMask, uint
 {
   if (!h.glueClocked()) return false;
   const uint32_t v = (h.rd(sm8750hw::kQscratch + off) & ~clearMask) | setMask;
-  h.wr(sm8750hw::kQscratch + off, v);
-  ++stores;
-  ++glueStores;
-  return true;
+  return glueStore(h, off, v, stores, glueStores);
 }
 // The UTMI clock as the PIPE clock (dwc3-qcom's sequence: the PIPE clock off, both selects, the PIPE clock on, 100 us each).
 template <class Hal> bool selectUtmiAsPipe(Hal &h, unsigned &stores, unsigned &glueStores)
@@ -291,7 +288,8 @@ QmpOrientResult qmpSwitchOrientation(Hal &h, bool reverse, const QmpUsb3Snapshot
     r.why = "glue not clocked for UTMI park";
     return r;
   }
-  if (!utmiAsPipeBits(h.rd(kQscratch + kQsGeneralCfg))) {
+  const uint32_t general = h.rd(kQscratch + kQsGeneralCfg);
+  if (!utmiAsPipeBits(general) || (general & kQsPipeUtmiClkDis)) {
     unsigned gStores = 0;
     if (!selectUtmiAsPipe(h, r.stores, gStores)) {
       r.afterMode = r.beforeMode;
@@ -407,10 +405,9 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     return r;
   }
   if ((r.found.qsHs & kOverrideHs) || (r.found.qsSs & kOverrideSs)) {
-    if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) & ~kOverrideSs, r.stores, r.glueStores) ||
-        !glueStore(h, kQsHsPhyCtrl, h.rd(kQscratch + kQsHsPhyCtrl) & ~kOverrideHs, r.stores, r.glueStores)) {
+    if (!glueRmw(h, kQsSsPhyCtrl, kOverrideSs, 0, r.stores, r.glueStores) ||
+        !glueRmw(h, kQsHsPhyCtrl, kOverrideHs, 0, r.stores, r.glueStores)) {
       r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-      r.now = readCoreWords(h);
       return r;
     }
     r.overrideCleared = true;
@@ -419,7 +416,6 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     if (!utmiAsPipeBits(r.found.qsGeneral) || (r.found.qsGeneral & kQsPipeUtmiClkDis)) {
       if (!selectUtmiAsPipe(h, r.stores, r.glueStores)) {
         r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-        r.now = readCoreWords(h);
         return r;
       }
       r.utmiSelected = true;
@@ -427,7 +423,6 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
   } else if ((r.found.qsGeneral & (kQsPipeUtmiClkSel | kQsPipe3PhystatusSw | kQsPipeUtmiClkDis)) != 0) {
     if (!selectQmpPipe(h, r.stores, r.glueStores)) {
       r.why = "the glue clocks read off before a QSCRATCH store: not written (K:7dffd78b342d)";
-      r.now = readCoreWords(h);
       return r;
     }
     r.pipeSelected = true;
@@ -437,12 +432,14 @@ template <class Hal> SwitchResult hostSwitch(Hal &h, const HostPolicy &policy)
     r.csftrst = waitBits(h, kDwc3 + kDctl, kDctlCsftrst, 0, 250000, 1000, &r.csftrstUs);
     if (!r.csftrst && !policy.utmiAsPipe && (r.pipeSelected || !utmiAsPipeBits(r.found.qsGeneral))) {
       // QMP PIPE clock did not tick for CSFTRST: fall back glitch-free to UTMI-as-PIPE so USB 2.0 stays alive.
-      if (selectUtmiAsPipe(h, r.stores, r.glueStores)) {
-        r.pipeSelected = false;
-        r.pipeFallback = true;
-        r.utmiSelected = true;
-        r.csftrst = waitBits(h, kDwc3 + kDctl, kDctlCsftrst, 0, 250000, 1000, &r.csftrstUs);
+      if (!selectUtmiAsPipe(h, r.stores, r.glueStores)) {
+        r.why = "glue clock lost during UTMI fallback";
+        return r;
       }
+      r.pipeSelected = false;
+      r.pipeFallback = true;
+      r.utmiSelected = true;
+      r.csftrst = waitBits(h, kDwc3 + kDctl, kDctlCsftrst, 0, 250000, 1000, &r.csftrstUs);
     }
     if (!r.csftrst) {
       r.why = "DCTL.CSFTRST did not clear within 250 ms (no PIPE clock?)";
@@ -515,9 +512,13 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
     return b;
   }
   if (sw.pipeSelected && utmiAsPipeBits(sw.found.qsGeneral)) {
-    if (!selectUtmiAsPipe(h, b.stores, b.glueStores) || !utmiAsPipeBits(h.rd(kQscratch + kQsGeneralCfg))) {
+    if (!selectUtmiAsPipe(h, b.stores, b.glueStores) || !h.glueClocked()) {
+      b.why = "glue clock lost restoring UTMI-as-PIPE";
+      return b;
+    }
+    const uint32_t general = h.rd(kQscratch + kQsGeneralCfg);
+    if (!utmiAsPipeBits(general) || (general & kQsPipeUtmiClkDis)) {
       b.why = "the UTMI-as-PIPE clock configuration was not restored";
-      b.now = readCoreWords(h);
       return b;
     }
   }
@@ -535,10 +536,9 @@ template <class Hal> BackResult backToDevice(Hal &h, const SwitchResult &sw, con
   wr(kGuctl1, sw.found.guctl1);
   if (sw.clockGatingOff) wr(kGctl, rd(kGctl) & ~kGctlDsblClkGtng);   // as found, once the core no longer reads host
   if (sw.overrideCleared) {
-    if (!glueStore(h, kQsSsPhyCtrl, h.rd(kQscratch + kQsSsPhyCtrl) | (sw.found.qsSs & kOverrideSs), b.stores, b.glueStores) ||
-        !glueStore(h, kQsHsPhyCtrl, h.rd(kQscratch + kQsHsPhyCtrl) | (sw.found.qsHs & kOverrideHs), b.stores, b.glueStores)) {
+    if (!glueRmw(h, kQsSsPhyCtrl, 0, sw.found.qsSs & kOverrideSs, b.stores, b.glueStores) ||
+        !glueRmw(h, kQsHsPhyCtrl, 0, sw.found.qsHs & kOverrideHs, b.stores, b.glueStores)) {
       b.why = "the glue clocks read off before a QSCRATCH store: the override is not restored (K:7dffd78b342d)";
-      b.now = readCoreWords(h);
       return b;
     }
     b.overrideRestored = true;
