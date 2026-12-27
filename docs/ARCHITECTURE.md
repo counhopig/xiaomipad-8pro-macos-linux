@@ -119,7 +119,7 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 声音 | CoreAudio、ADSP | 四路 FS19xx 功放（`SpeakerRoute.h` 随屏幕旋转映射声道）与 VA DMIC 输入路径（启动稳定 300 ms 后恢复 150 Hz HPF） | `drivers/board/piano/audio/`、`drivers/soc/audio/` |
 | PianoPower | BQ27Z561 × 2 + SC8541 | 9 V PPS, 12/9 V PD, QC · `piano-power-cp=1` opt-in · CV, thermal bypass, floorSync, grouped-list · [FAQ](FAQ.md) | `drivers/soc/power/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8866 双背光同步与显示熄屏/唤醒 | `drivers/board/piano/backlight/` |
-| 环境光与屏幕旋转 | `IOHIDEventService`、`sm8750-rotated` | 传感器以 lux 上报照度，供 CoreBrightness 使用。自动亮度调节仍待实测。`Sm8750Sensors` 亮屏下按流截止时间等待（消除 4 Hz 轮询）。加速度计支持四向旋屏，触控坐标跟随旋转需启用 `piano-touch-rotate=1`（默认关闭）。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
+| 环境光与屏幕旋转 | `IOHIDEventService`、`sm8750-rotated` | 传感器以 lux 上报照度，供 CoreBrightness 使用。自动亮度调节仍待实测。`Sm8750Sensors` 亮屏下按流截止时间等待（消除 4 Hz 轮询）。加速度计支持四向旋屏，桌面构建默认启用 `piano-touch-rotate=1` 使触控坐标跟随旋转，并保留面板校正参数 `piano-touch-flip=2`。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
 | 硬件监控 | macOS HID 传感器服务 | 应用可查询两个 CPU 簇、GPU 和电池的温度，以及电池净电流和电压。电量计采样失败或充电服务重启时，三项电池读数同时撤下，直至下次有效采样。 | `drivers/common/hid/`、`drivers/soc/thermal/`、`drivers/soc/power/` |
 | 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键（`PianoButtons` 等待 PMIC SPMI 中断）唤醒、合盖霍尔传感器（`piano` GPIO 80 / PDC 122 / INTID 665，经 `Sm8750TlmmIrq` v2 共享 `wakeSlot`）熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/piano/input/`、`drivers/soc/power/` |
 | USB-C | PianoPower UCSI + DWC3 | SPI 133 不可用时，或启用 wall-idle 且处于空闲、未配置或链路休眠状态时，角色轮询间隔上限为 250 ms。空端口或符合条件的充电器通常防抖 500 ms，未配置的 PD 可直接进入 wall-idle。非 PD 退出需 1000 ms。参见 [DWC3](../drivers/soc/usb/Sm8750Dwc3/README.md)。 | `drivers/soc/usb/` |

@@ -2000,6 +2000,18 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('bt-transport-override=3', tokens)
         self.assertLess(tokens.index('bt_pcie_srs=2'), tokens.index('bt-transport-override=3'))
 
+    def test_desktop_touch_rotation_in_command_line_head(self):
+        kc = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
+        build = (REPO / 'tools/build').read_text()
+        defaults = ['sm8750-sensors=4', 'piano-backlight=2', 'piano-touch-flip=2',
+                    'sm8750-rotate=3', 'piano-touch-rotate=1']
+        for arg in defaults:
+            self.assertIn(' ' + arg, build)
+        head, tail = kc['split_boot_args']('kernel=1 ' * 150 + ' '.join(defaults))
+        self.assertLess(len(head), 896)
+        self.assertEqual(head.decode().split()[:2], defaults[-2:])
+        self.assertIsNotNone(tail)
+
     def test_gpu_kernel_args_can_follow_userland_args_in_the_adt(self):
         kc_mod = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
         filler = ' '.join(f'k{i}=1' for i in range(180))

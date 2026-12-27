@@ -71,6 +71,7 @@ USERLAND_BOOT_PREFIXES = (
     "data-",
     "sm8750-wifi-",
     "sm8750-rotate",
+    "piano-touch-rotate",
     "sm8750-bt",
     "bt_pcie_srs",
     "bt-transport-override",

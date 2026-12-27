@@ -1798,6 +1798,23 @@ static void testGestureRotation()
             near(le16(r + 3), double(want.y) * kHidMax / (want.height - 1), 60));
     }
   }
+  // Desktop defaults: apply the panel Y correction before the latched display rotation.
+  for (auto panel : {kPanelBoe, kPanelCsot}) {
+    const Orientation o = chooseOrientation(panel, nullptr, 2, 0);
+    MatrixConfig mc;
+    mc.flipX = o.flipX;
+    mc.flipY = o.flipY;
+    const int x = 700, y = 500, right = kPanelW - 1 - x, bottom = kPanelH - 1 - y;
+    const int expected[][2] = {{x, bottom}, {y, x}, {right, y}, {bottom, right}};
+    for (uint32_t turn = 0; turn < 4; ++turn) {
+      Pipeline p({}, {}, mc);
+      p.rotation = 90 * turn;
+      p.hold({finger(x, y)}, 8);
+      p.none();
+      const auto taps = p.clicks();
+      CHECK(taps.size() == 1 && near(taps[0].x, expected[turn][0], kPx) && near(taps[0].y, expected[turn][1], kPx));
+    }
+  }
   // At 90 the desktop's up is the panel's left edge: fingers moving toward it (panel x falling) scroll up; toward the panel's top
   // edge (panel y falling) is the desktop's right: AC Pan right.
   auto swipe = [](uint32_t deg, double dx, double dy) {

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import re
 import unittest
+from pack_host import SensorPack  # Also exercise the C file service on generated inputs.
 
 
 SENSORS = Path(__file__).resolve().parents[1]
