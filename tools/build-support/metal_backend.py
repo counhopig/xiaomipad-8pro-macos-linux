@@ -82,7 +82,8 @@ def prepare(store, tree):
                 run('patch', '--batch', '--forward', '--fuzz=0', '-s', '-p1', '-d', fresh, '-i', patch)
             mirror({p.relative_to(fresh): p for p in fresh.rglob('*') if p.is_file()}, tree)
         stamp.write_text(wanted)
-    mirror({Path('shader_abi.h'): METAL / 'shader_abi.h', Path('backend/gpu_abi.h'): REPO / 'drivers/soc/gpu/Sm8750Gpu/gpu_abi.h',
+    mirror({Path('shader_abi.h'): METAL / 'shader_abi.h', Path('mesa/nir_commands.h'): METAL / 'mesa/nir_commands.h',
+            Path('backend/gpu_abi.h'): REPO / 'drivers/soc/gpu/Sm8750Gpu/gpu_abi.h',
             **{Path('backend', file.name): file for file in (METAL / 'backend').iterdir()}}, tree / 'src/freedreno/vulkan/darwin')
 
 

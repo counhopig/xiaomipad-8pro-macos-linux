@@ -935,6 +935,31 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                 after = versions()
                 self.assertEqual({stage for stage in after if after[stage] != before[stage]}, rebuilt)
 
+    def test_metal_and_benchmark_sources_are_in_their_product_keys(self):
+        repo = cloned_repo(self.root, ['tools', 'userland'])
+        graphics = runpy.run_path(str(repo / 'tools/build'))['graphics_versions']
+        utilities = runpy.run_path(str(repo / 'tools/build-support/utilities.py'))['version']
+        before = graphics()
+        utility_key = utilities()
+        for area, stages in (('driver', {'graphics'}), ('backend', {'graphics', 'metal-backend'}),
+                             ('compiler', {'graphics', 'metal-compiler'}), ('mesa', set(before))):
+            for source in product_cache.sources(REPO / 'userland/metal' / area):
+                target = repo / source.relative_to(REPO)
+                with self.subTest(source=source.name):
+                    target.write_bytes(target.read_bytes() + b'\n')
+                    after = graphics()
+                    self.assertEqual({key for key in before if before[key] != after[key]}, stages)
+                    before = after
+        for source in product_cache.sources(REPO / 'userland/bench'):
+            if 'tests' in source.relative_to(REPO).parts or source.suffix in ('.md', '.license'):
+                continue
+            with self.subTest(source=source.name):
+                target = repo / source.relative_to(REPO)
+                target.write_bytes(target.read_bytes() + b'\n')
+                after = utilities()
+                self.assertNotEqual(utility_key, after)
+                utility_key = after
+
     def test_ninja_trees_of_the_metal_driver_start_over_with_another_toolchain_or_llvm(self):
         def ninja_tree(script, tree, make):
             """Whether MAKE, a build in TREE, kept what an earlier one left there."""

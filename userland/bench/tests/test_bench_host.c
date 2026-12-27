@@ -41,6 +41,24 @@ static uint8_t *build_ring_blob(uint32_t cap, uint64_t next, const PianoTraceEnt
     return buf;
 }
 
+static void test_empty_ring_lengths(void) {
+    PianoTraceEntry *entries;
+    size_t count, len;
+    uint8_t *buf = build_ring_blob(0, 0, NULL, &len);
+    assert(pianoTraceDecode(buf, 0, NULL, &entries, &count, NULL) != 0);
+    assert(pianoTraceDecode(buf, len - 1, NULL, &entries, &count, NULL) != 0);
+    assert(pianoTraceDecode(buf, len, NULL, &entries, &count, NULL) == 0);
+    assert(entries == NULL && count == 0);
+    free(buf);
+
+    buf = build_ring_blob(2, 0, NULL, &len);
+    assert(pianoTraceDecode(buf, len, NULL, &entries, &count, NULL) == 0);
+    assert(entries == NULL && count == 0);
+    assert(pianoTraceDecode(buf, len - 1, NULL, &entries, &count, NULL) != 0);
+    assert(entries == NULL && count == 0);
+    free(buf);
+}
+
 static void test_pipeline_decomposition(void) {
     /* Construct 4 frames on a 120 Hz display:
      * Frame 1 (content 10, fence 100): shown at t=10.0 ms (submit 2.0, gpu 2.5->5.0, prog 3.0, fdone 5.5, flip 6.0->9.8, latch 3800us)
@@ -272,6 +290,7 @@ static void test_pointer_moves_are_no_frames(void) {
 }
 
 int main(void) {
+    test_empty_ring_lengths();
     test_pointer_moves_are_no_frames();
     test_display_fence_intervals();
     test_pipeline_decomposition();

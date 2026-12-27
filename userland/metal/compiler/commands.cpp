@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Functions that write the commands of an indirect command buffer: shader::Commands says what they are.
-#include "../nir_commands.h"
+#include "../mesa/nir_commands.h"
 #include "builtins.h"
 
 namespace compiler {

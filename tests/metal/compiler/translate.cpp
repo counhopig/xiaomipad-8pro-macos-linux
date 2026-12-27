@@ -3,7 +3,7 @@
 // function that a mesh function comes with, each serialized behind its size. The GPU's own code, which nothing here can run, has to come out as well.
 #include "../../../userland/metal/compiler/compiler.h"
 #include "../../../userland/metal/compiler/machine_code.h"
-#include "../../../userland/metal/nir_commands.h"
+#include "../../../userland/metal/mesa/nir_commands.h"
 
 #include <cstring>
 #include <llvm/IR/LLVMContext.h>

@@ -2,7 +2,7 @@
 // How shaders write commands into memory, see shader::Commands: the ones the compiler makes of a client's functions, and the backend's own.
 #pragma once
 #include "compiler/nir/nir_builder.h"
-#include "shader_abi.h"
+#include "../shader_abi.h"
 
 #include <algorithm>
 #include <array>

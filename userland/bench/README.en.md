@@ -27,3 +27,11 @@ Choose commands by platform.
 - `piano-bench modes [WxH]` (macOS): lists the main display's modes, HiDPI modes included; with `WxH` it switches the session to the HiDPI mode of that size. Run it in the console user's session.
 
 Build the same source separately per OS with matched compiler settings, workload, thread count, resolution, refresh, power and initial temperature.
+
+## Metal programs
+
+Run `python3 tools/build-support/metal_programs.py OUTPUT` in the build container. Each program uses the system device by default. Add `--driver PATH.bundle` to load another driver for that process only.
+
+- `metal-conformance --list` lists cases. Pass a case or group to run it. The optional `fault` group deliberately triggers GPU faults and hangs.
+- `metal-bench [submits|encoding|passes|meshes|memory|pipelines]` measures CPU and GPU costs, including meshlet draws and pipeline compilation. Match clock and thermal conditions between runs.
+- `metal-rays [--frames N] [--picture FILE.png]` times acceleration structure builds, refits and ray traversal and can save the rendered scene.

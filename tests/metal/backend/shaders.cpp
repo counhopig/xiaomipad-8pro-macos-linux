@@ -225,13 +225,16 @@ int main(int, char **arguments) {
         {{"quads vertex", patchVertex(options)}, {"quads control", patchControl(options)}, {"quads", patchEvaluation(options, TESS_PRIMITIVE_QUADS)}},
         {{"tile", tile(options)}},
     };
+    bool ok = true;
     for (const auto &together : shaders) {
+        const char *names[MESA_SHADER_STAGES] = {};
         nir_shader *stages[MESA_SHADER_STAGES] = {};
         tu_shader_key keys[MESA_SHADER_STAGES] = {};
         tu_shader *compiled[MESA_SHADER_STAGES] = {};
         VkPipelineCreationFeedback feedback[MESA_SHADER_STAGES] = {};
         for (const auto &[name, nir] : together) {
             const mesa_shader_stage stage = nir->info.stage;
+            names[stage] = name;
             stages[stage] = nir;
             if (stage == MESA_SHADER_FRAGMENT) {
                 keys[stage].dynamic_renderpass = true;
@@ -240,22 +243,37 @@ int main(int, char **arguments) {
             tu_shader_key_subgroup_size(&keys[stage], false, false, nullptr, &compiler);
             tu_preprocess_nir(&compiler, nir, &keys[stage]);
         }
-        if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS)
-            return 1;
-        for (const auto &[name, nir] : together) {
-            tu_shader *shader = compiled[nir->info.stage];
+        if (tu_compile_nir(&compiler, stages, keys, &layout, nullptr, false, compiled, nullptr, feedback) != VK_SUCCESS) {
+            for (tu_shader *shader : compiled)
+                if (shader) tu_shader_free(shader, compiler.alloc);
+            ok = false;
+            continue;
+        }
+        // tu_compile_nir consumes the NIR. Use the stage recorded before compilation.
+        for (unsigned stage = 0; stage < MESA_SHADER_STAGES; ++stage) {
+            const char *name = names[stage];
+            if (!name) continue;
+            tu_shader *shader = compiled[stage];
             blob code;
             blob_init(&code);
             tu_shader_write(shader, &code);
             FILE *file = fopen((std::string(arguments[1]) + "/" + name).c_str(), "wb");
-            fwrite(code.data, 1, code.size, file);
-            fclose(file);
+            if (file) {
+                if (fwrite(code.data, 1, code.size, file) != code.size) ok = false;
+                if (fclose(file)) ok = false;
+            } else {
+                ok = false;
+            }
             const ir3_info &result = shader->variant->info;
             printf("%s: %zu bytes, %u instructions\n", name, code.size, result.instrs_count);
             if (result.stp_count || result.ldp_count) {
                 printf("%s: keeps registers in memory, %u stores and %u loads\n", name, result.stp_count, result.ldp_count);
-                return 1;
+                ok = false;
             }
+            blob_finish(&code);
+            tu_shader_free(shader, compiler.alloc);
         }
     }
+    tu_compiler_finish(&compiler);
+    return ok ? 0 : 1;
 }

@@ -75,7 +75,7 @@ static void end(size_t count, bool faulted) {
         count--;
         if (faulted)
             reach(slot + 1, job.value);
-        bind(job);
+        if (!job.ranges.empty()) bind(job);
         job.done = true;
         reach(slot, job.value);
         for (const GpuPoint &point : job.signals)

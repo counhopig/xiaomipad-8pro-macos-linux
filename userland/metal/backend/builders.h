@@ -3,6 +3,7 @@
 // them, so there is a device here that has no more than what that takes.
 #pragma once
 #include <functional>
+#include <memory>
 #include <span>
 #include "bvh/tu_bvh_defines.h"
 #include "tu_device.h"
@@ -72,6 +73,7 @@ inline VKAPI_ATTR VkResult VKAPI_CALL makePipeline(VkDevice handle, VkPipelineCa
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     (*device->emit)(device->key, shader);
+    tu_shader_free(shader, compiler->alloc);
     auto *pipeline = new vk_object_base{};
     vk_object_base_init(&device->vk, pipeline, VK_OBJECT_TYPE_PIPELINE);
     *out = VkPipeline(uintptr_t(pipeline));
@@ -103,23 +105,33 @@ inline void compile(PrintedDevice &device, const char *name, std::span<const uin
     };
     VkPipeline pipeline;
     makeLayout(tu_device_to_handle(&device), &layoutInfo, nullptr, &info.layout);
-    makePipeline(tu_device_to_handle(&device), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    if (makePipeline(tu_device_to_handle(&device), VK_NULL_HANDLE, 1, &info, nullptr, &pipeline) == VK_SUCCESS)
+        delete reinterpret_cast<vk_object_base *>(pipeline);
+    delete tu_pipeline_layout_from_handle(info.layout);
 }
 
 inline bool compile(const tu_compiler &compiler, uint32_t threads, const Emit &emit) {
-    auto &device = *new PrintedDevice{};
-    auto *physical = new vk_physical_device{};
-    auto *instance = physical->instance = new vk_instance{};
+    auto storage = std::make_unique<PrintedDevice>();
+    auto &device = *storage;
+    auto physical = std::make_unique<vk_physical_device>();
+    auto instance = std::make_unique<vk_instance>();
+    physical->instance = instance.get();
     instance->app_info.api_version = VK_API_VERSION_1_4;
     list_inithead(&instance->debug_utils.callbacks);
     list_inithead(&instance->debug_report.callbacks);
     vk_object_base_init(nullptr, &physical->base, VK_OBJECT_TYPE_PHYSICAL_DEVICE);
     vk_object_base_init(&device.vk, &device.vk.base, VK_OBJECT_TYPE_DEVICE);
     instance->base.client_visible = device.vk.base.client_visible = true;
-    device.vk.physical = physical;
+    device.vk.physical = physical.get();
     device.vk.alloc = *vk_default_allocator();
     device.vk.dispatch_table.CreatePipelineLayout = makeLayout;
     device.vk.dispatch_table.CreateComputePipelines = makePipeline;
+    device.vk.dispatch_table.DestroyPipelineLayout = [](VkDevice, VkPipelineLayout layout, const VkAllocationCallbacks *) {
+        delete tu_pipeline_layout_from_handle(layout);
+    };
+    device.vk.dispatch_table.DestroyPipeline = [](VkDevice, VkPipeline pipeline, const VkAllocationCallbacks *) {
+        delete reinterpret_cast<vk_object_base *>(pipeline);
+    };
     device.shader_compiler = compiler;
     device.compiler = compiler.ir3;
     device.emit = &emit;
@@ -141,6 +153,7 @@ inline bool compile(const tu_compiler &compiler, uint32_t threads, const Emit &e
     compile(device, "update", updateNodes, sizeof(update_args));
     compile(device, "header", writeHeader, sizeof(header_args));
     compile(device, "copy", copyStructure, sizeof(copy_args));
+    vk_meta_device_finish(&device.vk, &device.meta);
     return !device.failed;
 }
 

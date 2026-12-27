@@ -749,18 +749,14 @@ static int analyze_raw_buffers(const uint8_t *gbuf, size_t glen,
     PianoTraceEntry *ge = NULL, *de = NULL;
     size_t gn = 0, dn = 0;
     int gw = 0, dw = 0;
-    if (gbuf && glen) {
-        if (pianoTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw) != 0) {
-            fprintf(stderr, "trace: invalid GPU trace buffer\n");
-            return 1;
-        }
+    if (gbuf && pianoTraceDecode(gbuf, glen, &gh, &ge, &gn, &gw) != 0) {
+        fprintf(stderr, "trace: invalid GPU trace buffer\n");
+        return 1;
     }
-    if (dbuf && dlen) {
-        if (pianoTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw) != 0) {
-            free(ge);
-            fprintf(stderr, "trace: invalid display trace buffer\n");
-            return 1;
-        }
+    if (pianoTraceDecode(dbuf, dlen, &dh, &de, &dn, &dw) != 0) {
+        free(ge);
+        fprintf(stderr, "trace: invalid display trace buffer\n");
+        return 1;
     }
     uint32_t numer = dh.denom ? dh.numer : (gh.denom ? gh.numer : 1);
     uint32_t denom = dh.denom ? dh.denom : (gh.denom ? gh.denom : 1);

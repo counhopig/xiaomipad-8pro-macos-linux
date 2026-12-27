@@ -2,7 +2,7 @@
 // Object and mesh functions, which run as compute functions, and the vertex function that draws what a mesh function made. How they fit
 // together is said at shader::MeshDraw. A mesh threadgroup keeps its vertices and primitives in threadgroup memory until it is known how many
 // there are, and then takes as much of the heap as they need.
-#include "../nir_commands.h"
+#include "../mesa/nir_commands.h"
 #include "builtins.h"
 
 namespace compiler {

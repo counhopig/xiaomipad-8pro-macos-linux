@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Build the identical workload for macOS arm64e and Linux aarch64 in the pinned build container."""
+"""Build the identical workload for macOS arm64e and Linux aarch64 in the pinned build container.
+Build Metal-only programs separately with tools/build-support/metal_programs.py.
+"""
 import os
 from pathlib import Path
 import subprocess

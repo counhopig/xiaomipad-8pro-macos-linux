@@ -1638,7 +1638,7 @@ cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-rec
 
 [[test]]
 name = "metal-conformance"
-paths = ["tests/metal/conformance/"]
+paths = ["tests/metal/conformance/", "userland/bench/metal/"]
 run = '''
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/metal/conformance/host/test_expect.cpp -o "$OUT/expect"
 "$OUT/expect"
@@ -2311,7 +2311,7 @@ run = "python3 tests/tools/test_metal_linkage.py"
 
 [[test]]
 name = "metal-wiring"
-paths = ["tests/build/test_metal_wiring.py", "tools/build", "tools/build-support/", "drivers/soc/gpu/", "drivers/board/piano/touch/", "userland/metal/", "userland/menubar/", "userland/diag/", "pins/mesa.lock.toml", "pins/metal-compiler.lock.toml"]
+paths = ["tests/build/test_metal_wiring.py", "tools/build", "tools/build-support/", "drivers/soc/gpu/", "drivers/board/piano/touch/", "userland/metal/", "userland/bench/metal/", "userland/menubar/", "userland/diag/", "pins/mesa.lock.toml", "pins/metal-compiler.lock.toml"]
 run = "python3 tests/build/test_metal_wiring.py"
 
 [[test]]

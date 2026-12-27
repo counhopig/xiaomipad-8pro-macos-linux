@@ -27,3 +27,11 @@
 - `piano-bench modes [WxH]`（macOS）：列出主屏的全部显示模式（含 HiDPI 档位），带 `WxH` 时把当前会话切到该尺寸的 HiDPI 模式；要在控制台用户的会话里运行。
 
 各系统分别编译同一源码，保持编译选项、负载、线程数、分辨率、刷新率、供电和初始温度一致。
+
+## Metal 测试工具
+
+在构建容器中运行 `python3 tools/build-support/metal_programs.py OUTPUT`。三个程序默认使用系统设备，加 `--driver PATH.bundle` 可仅在当前进程加载指定驱动。
+
+- `metal-conformance --list` 列出用例。可按名称或分组执行。仅显式选择 `fault` 组时才会故意触发 GPU 故障和挂起。
+- `metal-bench [submits|encoding|passes|meshes|memory|pipelines]` 测量 CPU 和 GPU 开销，包括网格绘制与管线编译。比较时保持频率和热状态一致。
+- `metal-rays [--frames N] [--picture FILE.png]` 计时加速结构构建、更新与光线遍历，可保存渲染图像。

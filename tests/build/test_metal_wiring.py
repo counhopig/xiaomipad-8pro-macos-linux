@@ -75,6 +75,28 @@ class MetalWiringTests(unittest.TestCase):
             self.assertRegex(name, r"^[0-9]{4}-")
             self.assertIn('diff --git ', (series.parent / name).read_text())
 
+    def test_metal_programs_share_the_device_and_link_their_own_sources(self):
+        script = SUPPORT / 'metal_programs.py'
+        module = runpy.run_path(str(script))
+        programs = module['PROGRAMS']
+        self.assertEqual(set(programs), {'metal-bench', 'metal-rays', 'metal-conformance'})
+        self.assertEqual(programs['metal-rays'], [module['BENCH'] / 'Rays.mm'])
+        self.assertEqual(programs['metal-bench'], [module['BENCH'] / 'Benchmark.mm'])
+        self.assertIn(module['CONFORMANCE'] / 'main.mm', programs['metal-conformance'])
+        sources = [module['BENCH'] / 'MetalDevice.mm', *(f for units in programs.values() for f in units)]
+        self.assertTrue(all(f.is_file() for f in sources))
+        self.assertEqual(len({f.stem for f in sources}), len(sources))
+        with patch.object(sys, 'argv', [str(script), str(self.out)]), patch.object(subprocess, 'run') as run:
+            module['main']()
+        calls = [call.args[0] for call in run.call_args_list]
+        self.assertEqual(sum(str(sources[0]) in args for args in calls), 1)
+        for name, units in programs.items():
+            output = str(self.out / name)
+            link, = [args for args in calls if args[0] == module['LD'] and output in args]
+            self.assertEqual([f for f in link if f.endswith('.o')],
+                             [str(self.out / (f.stem + '.o')) for f in [sources[0], *units]])
+            self.assertTrue(any(args[:2] == ['rcodesign', 'sign'] and output in args for args in calls))
+
     def test_accelerator_and_bundle_have_the_same_discovery_contract(self):
         descriptor = json.loads((REPO / 'drivers/soc/gpu/Sm8750Gpu.json').read_text())
         info = plistlib.loads((METAL / 'driver/Info.plist').read_bytes())
