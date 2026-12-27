@@ -5,11 +5,11 @@
 
 `piano` 桌面构建在 [`tools/build`](../../../tools/build) 中默认启用 `sm8750-camera=5`（不传 `sm8750-camera` 时驱动跳过探测）。`Sm8750Camera` 由 [Sm8750CameraPiano.cpp](piano/PianoCamera/Sm8750CameraPiano.cpp) 编译，同时兼容 `sm8750-camera*` 与 `piano-camera*` 前缀：
 
-- `sm8750-camera=1`：只读检查（GCC、CAMCC、MCLKCC、CCI0、QUP2 SE1、10 根 TLMM 引脚、8 路 PMIC LDO 经 SPMI 观察通道、SMMU 流 `0x1c00`），不写入硬件。
+- `sm8750-camera=1` 启用硬件探测。六个可选开关默认开启，访问受时钟和映射约束。SPMI 观察器会写读取命令，不改 PMIC 寄存器。SMMU 范围为 0x1c00–0x1c1f。
 - `sm8750-camera=2`：在只读检查后按序为前后摄上电、读取芯片 ID（后摄 S5KJN1 `0x0000→0x38e1` / 前摄 OV32D40 `0x300a→0x5632`），随后按逆序完全断电复原（可用 `sm8750-camera-sensor=1|2|3` 选单摄或双摄）。
 - `sm8750-camera=3`：有界实机抓帧测试（RAW10 或默认的 `piano-camera-pix=1` 走 Spectra TFE 980 硬件 ISP 1080p NV12，传 `piano-camera-pix=0` 关闭；支持 GT9764 自动对焦与 AE/AWB），完成后自动断电复原。
 - 级别 `4` 已跳过（原为用户态 ISP 阶段；传入 `4` 时驱动按级别 `5` 运行）。
-- `sm8750-camera=5`：常驻 `Sm8750CameraUserClient`（ABI v2 三槽 16 MiB 共享环，默认启用硬件 1080p30 NV12 与后摄连续自动对焦），配合 `userland/camera-extension`（`org.piano.camera.extension` LaunchDaemon）向 AVFoundation / CoreMediaIO 暴露前置与后置摄像头（Photo Booth / FaceTime / 浏览器）。
+- 高于 3 的级别映射到 5。`Sm8750CameraUserClient` 检查权限，ABI v2 环形缓冲区有三个 16 MiB 槽，共 48 MiB。`org.piano.camera.extension` 提供实时取景。
 
 > 注：BOE 样机已完成 `1 → 2 → 3 → 5` 实机验收并升级为按需 4 KiB L3 SMMU 页表，详见[硬件支持状态](../../../README.md#硬件支持状态)。
 
@@ -24,19 +24,19 @@
 
 [设备树](https://github.com/yzddmr6/linux-sm8750/blob/e87020348141086978e542fcd9661fbf4359e82a/arch/arm64/boot/dts/qcom/sm8750-xiaomi-piano-camera.dtsi)为后摄分配三路 LDO，为前摄分配两路。另有三路共享 PHY 电源。两路 AVDD 都是 GPIO 控制的固定电源。表中时钟和 ID 只是参考值，检查时不设置时钟，也不读取 ID。
 
-内核使用 [PianoCamera 采样代码](piano/PianoCamera/CameraSurvey.h)，关闭全部可选寄存器窗口。完整读取后，可选的 `GpioOutputHigh` 字典分别列出 `rear-reset`、`rear-avdd-en`、`front-reset` 和 `front-avdd-en`。为真表示引脚处于 GPIO 模式，已启用输出且锁存为高电平。两路复位均为低电平有效。仅凭配置无法确认引脚归属、实际电压或相机是否工作。任一读取失败时不发布该字典。
+仅受限宿主模型断言 36 次读取。实机通过 [CameraSurvey.h](piano/PianoCamera/CameraSurvey.h) 检查，`GpioOutputHigh` 仅在映射和字典构造成功时发布。它无法证明引脚所有权或电压。
 
-在只读检查模式（`sm8750-camera=1`）下，服务读取 GCC 的 16 个时钟寄存器和上述 10 个 TLMM 引脚各自的配置、输入输出寄存器；不改变供电、时钟或复位，不发起传感器总线传输，也不创建 DMA 缓冲区或取景接口。桌面默认的 `sm8750-camera=5` 则启用实时取景路径。
+级别 1 不启动传感器采集、DMA 或捕获客户端。桌面默认级别 5。
 
 ## 主机相机测试
 
 单独运行 `make -C drivers/soc/camera test-pipeline` 可检查[固定版本的小米上游模型](piano/ORIGIN.toml)。完整的 `test` 也包含这组测试。构建时先按清单核验[寄存器表](piano/data/camera/README.md)，再为前后传感器和四通道 D-PHY 生成独立头文件。SmartSens 模拟器使用另一套头文件路径。
 
-测试给虚拟的 S5KJN1 和 OV32D40 上电、读取芯片 ID，再用模拟输入输出检查传帧、对焦、曝光、取消和资源释放。后摄同时覆盖模型默认的 19.2 MHz 和本机设备树指定的 24 MHz。前摄模型在 4、5 号引脚模拟软件 I²C。真机行为（QUP2 SE1、共享电源投票、时钟复原与 DMA 隔离）由内核集合中的 `sm8750-camera=5` 实时路径承担，主机单测本身不替代实机回归。
+宿主模型模拟芯片 ID、取景、对焦、曝光、取消与释放。前摄实机使用 GPIO4/5 软件 I²C，后摄默认 CCI0 主控 1。QUP2 SE1 仅用于观察。
 
 `make -C drivers/soc/camera test-identify` 的每个实例只模拟一次芯片 ID 读取流程。调用方独占两条总线和相机的电源投票位置，测试在模拟资源上运行本仓的多媒体共享投票代码。只有芯片 ID 匹配且清理得到确认才算成功。退出后检查传感器供电、引脚设置和 GCC 使能位。后摄的 PLL 可能保留待机配置。
 
-S5KJN1 使用 24 MHz 的 MCLK1，读取一次 ID。OV32D40 使用 19.2 MHz 的 MCLK4，最多读取五次。后摄的 CCI 模型采用 19.2 MHz 时钟源和 400 kHz 总线，Linux 设备树分别指定 37.5 MHz 和 1 MHz。前摄模型使用软件 I²C，设备树则指定 1 MHz 的 QUP2 SE1。真机总线归属、隐私指示灯、休眠与采集权限仍待验证。没有新增服务或启动参数。
+区分设备树描述和模型参数。后摄级别 ≥3 默认 24 MHz，模型也测 19.2 MHz。后摄 CCI 模型为 19.2 MHz / 400 kHz，Linux DT 描述 37.5 MHz / 1 MHz。
 
 `make -C drivers/soc/camera test-preview` 在主机上把模拟前后摄的 RAW10 与 NV12 帧回调接到独立预览会话（`Sm8750CameraLive.h`），复用上游三槽环形缓冲、交接仲裁与 ABI v2 元数据布局。测试仅使用内存中的合成帧，检查元数据与逐字节拷贝隔离、槽位耗尽、拷贝前中后取消、多方停止与交接拒绝，以及真实模拟流上的 DMA 越界和 SMMU 故障锁存。真实设备上的 IPC、权限校验与取图服务仅在 `sm8750-camera=5` 实时模式下由 `Sm8750CameraUserClient` 与 `org.piano.camera.extension` 提供。
 
@@ -49,6 +49,6 @@ tools/build camera --inputs /path/to/inputs --output /path/to/build
 make -C drivers/soc/camera test
 ```
 
-启动后查看内核日志中的 `Sm8750Camera:`，或运行 `ioreg -r -c Sm8750Camera -l`。在只读检查模式（`sm8750-camera=1`）下，`sm8750-camera-survey=complete` 和 `sm8750-camera-loads=36` 表示寄存器读取完成（若映射失败则为 `failed`）；该检查模式不提供视频源。在桌面默认的 `sm8750-camera=5` 模式下，`Sm8750CameraUserClient` 配合 `org.piano.camera.extension` 向 AVFoundation / CoreMediaIO 提供前后摄视频源。
+通过 `ioreg -r -c Sm8750Camera -l` 查看 `sm8750-camera-survey=complete`，它仅表示映射未失败。`sm8750-camera-loads` 是实测计数，另查 PMIC 失败日志。
 
 代码来源和许可见 [NOTICE](../../../NOTICE) 及[组件说明](NOTICE.md)。

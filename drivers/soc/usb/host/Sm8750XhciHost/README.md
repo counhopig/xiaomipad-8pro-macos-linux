@@ -13,7 +13,23 @@ Everything else stays outside the class, in `drivers/soc/usb/host/Sm8750UsbHost`
 
 - The base-class declarations are generated at build time by `drivers/soc/usb/host/tooling/k27/xhci-abi.py` from `drivers/soc/usb/host/data/usb-xhci/abi-26C62-mac17j.json` (slot numbers, PAC diversities and names; opaque private storage). Generated headers and thunks are build outputs, never committed.
 - `Reg64.h` holds the two 64-bit accesses, templated on a register file, so the same code runs in the kext and in `tests/reg64_host.cpp` (`usb-host-xhci-reg64` in `tests/host-tests.toml`).
-- The build (`tools/build-support/drivers.py` + `xhci-abi.py`) **fails closed on ABI drift**: the gate self-test (`usb-host-xhci-abi`), the host test, the collection check (SHA-256, all 427 slot targets and diversities, IA + address diversification, instance size `0xf88`), then the compiled object's own vtable slot by slot, allowing only slots `292`, `395`, `419`, and `421`.
-- Linked by default on `piano` via `boards/piano/kc-modules.txt` (`Sm8750UsbHostStackA2` + `Sm8750XhciHost`). It matches nothing until `sm8750-usbhost=4 sm8750-usbhost-handoff=6 sm8750-usbhost-a2=1` (or `=6`) creates `Sm8750UsbHostNub`.
+
+Host tests run separately. The build checks `<inputs>/desktop_collection.bin`
+with `check-kc`, generates the ABI header, compiles the subclass, then
+generates and assembles its thunks. From the checkout root, set `INPUTS`
+and `OUT` to the input and build output directories, then run
+
+```sh
+abi=drivers/soc/usb/host/tooling/k27/xhci-abi.py
+obj="$OUT/native-kexts/Sm8750XhciHost"
+python3 "$abi" check-kc "$INPUTS/desktop_collection.bin"
+python3 "$abi" check-object "$obj/Sm8750XhciHost.o" --thunks "$obj/xhci-thunks.o"
+python3 "$abi" check-imports "$INPUTS/desktop_collection.bin" \
+  --objects "$obj/Sm8750XhciHost.o" "$obj/xhci-thunks.o" \
+  --descriptor drivers/soc/usb/host/Sm8750XhciHost.json
+```
+
+The default controller class is AppleUSBXHCI. The subclass needs
+`sm8750-usbhost-a2=1` for standalone 6 or for levels 3/4 with handoff 6.
 
 Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).

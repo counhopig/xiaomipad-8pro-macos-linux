@@ -16,13 +16,14 @@ flips, a ladder of four steps (`sm8750-dpu-flip=1..4`), the last of which serves
 - `sm8750-dpu=2`: level 1, then B1b on the same thread: the pipes the survey found on the boot framebuffer re-pointed by their
   source address and stride with one CTL flush, latched at the next frame (the vsync interrupt, SPI 83, enabled only around a flush);
   step 1 re-flushes their own addresses, step 2 shifts the boot framebuffer by 64 rows for 2 s, step 3 reprograms the DPU stream's own
-  SMMU bank in place (identity blocks for 2-4 GiB plus four 32 MiB windows below 2 GiB, never moving the stream) and shows a test
+  SMMU bank in place (identity blocks for 2-4 GiB plus four 64 MiB windows below 2 GiB, never moving the stream) and shows a test
   pattern through a window, step 4 maps each IOSurface NativeGopDisplay hands over into a window and flips to it. A missed latch
   refuses that frame (NativeGopDisplay copies it); an underrun or an SMMU fault is told and counted (`sm8750-dpu-underruns`,
   `sm8750-dpu-smmu-faults`) and the frame stays. Only a failed step of the ladder leaves flips off for the boot.
 - Writing slices, each inert without its own argument (and all on top of `sm8750-dpu` >= 1): `sm8750-dpu-pcc=1|2` (B1d: Night
   Light in the DSPPs' PCC from macOS's colour matrices), `sm8750-dpu-panel=1` (B1e: the panel's light sleep with display sleep over the
   DSI command FIFO, the timing engines stopped slave first). One thread, its own page maps and a store guard that cannot reach TLMM.
+- Both `sm8750-dpu-pcc=1` and `native-gop-display-night-shift=1` ship on desktop. Night Shift clears the experimental PCC selector because both need the same PCC.
 - `sm8750-dpu-cold=0|1|2|3` (`DpuCold.h`, default 3): a system sleep with the internal display off powers the display off after the
   timing engines stop, the way Linux does: 1 the panel (display-off, sleep-in, reset, LCD bias, vddio), 2 also both DSI hosts' link
   clocks, the DSI PLL and both PHYs, 3 also MDSS (VBIF halted, its clocks, the GDSC, the DISPCC PLLs) with MMCX's sleep vote at 0. At
@@ -35,8 +36,8 @@ flips, a ladder of four steps (`sm8750-dpu-flip=1..4`), the last of which serves
 
 ### Fault resilience, frame hold, and scaling
 
-- **SMMU `SCTLR.HUPCF` fault resilience (`DpuSmmu.h`, `Sm8750DpuFlipClient.h`):** `kSm8750DpuFlipVersion = 6u` sets `HUPCF` so transient context faults are logged and cleared without stalling the entire display pipeline.
-- **`gop-shot` frame hold:** `NativeGopDisplay` and `userland/gop-shot/` capture clean frames using shared `GopShot.h` layout and display-hold synchronization (`gpu-display-hold` in `tests/host-tests.toml`).
+- **SMMU `SCTLR.HUPCF` fault resilience (`DpuSmmu.h`, `Sm8750DpuFlipClient.h`):** the flip ABI is `kSm8750DpuFlipVersion = 7u`. Separately, the SMMU SCTLR sets `HUPCF` so transient context faults are logged and cleared without stalling the entire display pipeline.
+- **`gop-shot` frame hold:** `NativeGopDisplay` and `userland/gop-shot/` capture clean frames using shared `GopShot.h` layout and display-hold synchronization (`gop-shot` tests capture format only, not synchronization).
 - **QSEED4 / QSEED3LITE scaling (`DpuScale.h`, `DpuScaleLut.h`):** continuous-phase QSEED4 split-pipe scaling across the 4×800 pipeline eliminates non-native HiDPI seam artifacts, using ten 33-word QSEED3LITE LUT filters.
 
 Architecture and integration details: [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md). The cold path (`sm8750-dpu-cold`)
@@ -52,7 +53,7 @@ is described above and in `DpuCold.h`.
 | `DpuFlip.h` | portable (B1b): the flip path from the survey, program and latch, the ladder steps and their revert, the `Sm8750DpuFlip` service, the rate-limited log |
 | `DpuFlip.cpp`, `DpuFlipKernel.h` | B1b's kernel side: MMIO and SMMU pages, SPI 83, table and surface memory, cache cleans, the test pattern, the watch, the boot arguments |
 | `Sm8750DpuFlipClient.h` | the `Sm8750DpuFlip` request NativeGopDisplay sends (header only, no link dependency) |
-| `tests/` | host tests registered in `tests/host-tests.toml` (`display`, `display-swap-timeline`, `gpu-display-hold`) |
+| `tests/` | host tests registered in `tests/host-tests.toml` (`display`, `display-swap-timeline`) |
 | `DpuSlices.h` | portable: what B1d/B1e share: the Io, the store guard, the live path, frame edges, line windows, latches, the rate |
 | `DpuPcc.h`, `DpuPanel.h` | portable: B1d's conversion and stores, B1e's DCS FIFO packets and sleep/wake |
 | `DpuScale.h`, `DpuScaleLut.h` | portable: QSEED4 split-pipe scaling math and 10×33 QSEED3LITE LUT filters |

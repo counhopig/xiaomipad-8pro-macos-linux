@@ -1,25 +1,33 @@
-<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1 -->
 # Xiaomi Pad 8 Pro (`piano`) Native macOS 27.3 — How to Start
 
 [中文](HOW-TO-START.md)
 
 Build macOS 27.3 for Xiaomi Pad 8 Pro (`piano`) on **x86_64 Linux + Docker**, preview a disk layout, and use diagnostics and the boot menu on an installed tablet.
 
-> **New installs and reinstalls are preview-only.** The preview boots a temporary RAM environment over USB. It does not write partitions or create a full recovery backup. Restoring the stock layout erases data. Keep personal files and matching stock Android backups elsewhere.
+[License](../LICENSE) `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1` covers marked and otherwise unlicensed standalone originals by counhopig. Combined distributions must meet all applicable conditions, including noncommercial use and No Capture. Project policy excludes Anthropic and Claude tools. Upstream file SPDX and sidecars take precedence.
+
+```text
+Fastboot → Android A (ADB) → Fastboot → backup check → GPT → build → verify
+  fresh / reinstall → preview → STOP
+  existing → update preview → approval → update → trial if re-hook → cold boot
+```
+
+Check unlock, slot A, personal backups and the full stock backup before [runbook](INSTALL-RUNBOOK.en.md) Phases 0–3. Fresh installs and reinstalls stop at preview.
 
 ---
 
 ## 1. Default Account & Built-in Utilities
 
-Default desktop builds ship with:
+New Data without a private recipe uses automatic login. Change the password at first login and review automatic login separately.
 
 | Item | Default | Notes |
 |---|---|---|
 | Default admin user | **`admin`** | Member of `admin` group; auto-login enabled |
 | Default password | **`admin`** | Change immediately in System Settings → Users & Groups |
-| Default hostname | `Xiaomi Pad 8 Pro (XXXX)` | Auto-generated from the last 4 hex digits of Wi-Fi MAC on first boot |
+| ComputerName | `Xiaomi Pad 8 Pro (XXXX)` | LocalHostName is `Xiaomi-Pad-8-Pro-XXXX`. The suffix uses the last four Wi-Fi MAC digits or falls back to UUID-derived digits. |
 | Touch orientation | `piano-touch-flip=2` | Built into `piano` `BOOT.BIN` for BOE panels (`gpio100=1`) |
-| Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/fast-charge/dual-battery/thermal HUD, charge-limit & bypass controls, one-click Metal V1/V2 toggle, rotation lock, and restart to Android/Fastboot |
+| Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/fast-charge/dual-battery/thermal HUD, charge-limit & bypass controls, read-only [TurnipMetal status](METAL.en.md), rotation lock, and restart to Android/Fastboot |
 | Hardware diagnostics | **`HardwareDiag.app`** / `hardware-diag` | The app shows light, accelerometer orientation and Hall readings, with interactive touch, keys, display, audio, Wi-Fi and BLE tests. The CLI provides snapshots, a Metal test and a storage benchmark. |
 
 > To customize the account name, password, or overlay files at build time, pass `--recipe /path/to/recipe.toml`.
@@ -29,9 +37,7 @@ Default desktop builds ship with:
 ## 2. Host & Device Preparation
 
 ### 2.1 Linux Host (x86_64)
-- **Hardware**: 8+ CPU cores, 16+ GB RAM, 80+ GB free disk space, `/dev/kvm` enabled.
-- **Packages**: `git`, `docker` (user in `docker` group), `python3`, `fastboot`, `adb`, `liblzfse`, `qemu-system-x86`, `mtools`.
-- Install `tools/installer/70-piano-macos-installer.rules` in `/etc/udev/rules.d/`, reload udev and reconnect USB. Use a local group you belong to if `plugdev` is missing.
+Use x86_64 Linux with read/write KVM, Docker, Python 3.12+, file, adb and fastboot. Eight CPUs are recommended. Reserve 75 GiB fresh or 25 GiB with the disk image plus 8 GiB for uncached Docker.
 
 ### 2.2 External Inputs (No Proprietary Binaries in This Repo)
 Stage external inputs outside the repository (for example `~/piano-macos/inputs/`):
@@ -61,60 +67,24 @@ Sensor configuration is optional. Supply Xiaomi files under `firmware/vendor/pia
 
 ## 3. Pure Linux Build
 
-The tested 512 GB model has 124552192 sectors of 4096 bytes each. The example allocates 16 GiB to Android. Use your own GPT sector count and the same layout for build and install. Run the optional development image only in a controlled environment because it enables debug access.
+Use the variables and device checks in the [runbook](INSTALL-RUNBOOK.en.md). Inspect uncertain capacity with the RAM installer before packaging. Use verified sector counts and Android GiB below. Bundle supplies persistence, ESP and continuous operation to desktop internally.
 
-```bash
-export SERIAL=YOUR_FASTBOOT_SERIAL  # Replace with the serial from fastboot devices
-export LD_LIBRARY_PATH=$HOME/.local/lib   # if liblzfse is installed under ~/.local/lib
-
-# 1) Optional: zero-write RAM diagnostic boot image only (no partition writes)
-python3 tools/build collection --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano
-python3 tools/build boot --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano \
-  --development --reset-after 60 --boot-arg piano-reset-to=bootloader
-
-# 2) Full android-macos persistent install bundle (~22 GiB)
-python3 tools/build bundle \
-  --inputs ~/piano-macos/inputs \
-  --output ~/piano-macos/out-piano \
-  --layout android-macos \
-  --disk-sectors 124552192 \
-  --android-gib 16
+```sh
+python3 tools/build bundle --inputs "$INPUTS" --output "$OUT" --layout android-macos --disk-sectors "${DISK_SECTORS:?}" --android-gib "${ANDROID_GIB:?}" &&
+python3 tools/build-support/release_manifest.py verify "$OUT/bundle-android-macos"
 ```
 
-Outputs are written to `~/piano-macos/out-piano/bundle-android-macos/`.
+## 4. Select the operation
 
----
+Preview fresh or reinstall layouts only. Never execute plan fragments. Existing users confirm [Upgrade](INSTALL.en.md#upgrade) separately. Verify the serial after USB re-enumeration and check usbipd on Windows for WSL.
 
-## 4. Preview an Android and macOS dual-boot layout
-
-### 4.1 Connect the tablet and preview the plan
-Boot the tablet into Fastboot (`fastboot devices`, verify `current-slot: a`), then preview the plan:
-
-```bash
-python3 tools/install \
-  --serial "${SERIAL:?Set SERIAL first}" \
-  --bundle ~/piano-macos/out-piano/bundle-android-macos \
-  --layout android-macos \
-  --android-gib 16 \
-  --work ~/piano-macos/install-piano
-```
-
-On the tested 512 GB unit the plan leaves LUN0 partitions 1–33 intact. It reserves 16 GiB for `userdata` at 34, followed by `macos_esp` (1 GiB), `macos_nvram` (8 MiB) and `macos` (about 444 GiB). Check your tablet’s actual layout.
-
-### 4.2 Stop after the preview
-
-Xiaomi ABL disconnected during a Fastboot transfer of a roughly 21 GiB `disk.sparse` after the original installer had erased data. RAM-Linux `blkstream` streaming is integrated for `tools/install update` (in-place System + Preboot upgrades preserving Data), while fresh installs and `--keep-android-linux` reinstalls remain preview-only. Never replay individual erase or flash commands from a plan.
-
-The installer always boots the v2 maintenance image in RAM via Fastboot. The test tablet boots from a v4 `boot_a` that preserves the stock kernel and rollback index. The RAM trial checks the path from UEFI to macOS. Final image readback and cold boot require separate verification.
-
----
-
-## 5. Daily Use & Fast ESP Hot-Updates
+## 5. Daily use
 
 - **Switch systems** by choosing `Android` during UniXNU’s five-second countdown. The choice lasts for one boot. macOS remains the default. PianoStatus can also request the next system. Switching to Android (slot A) and `Fastboot` via `PianoStatus.app` and `PianoBootMailbox` (PMIC `PPID 0x071:0x48`) is verified on hardware.
 - **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
-- **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing.
-- **Updates** require a bundle for the same layout. Preview and run `tools/install update` as described in [Upgrade](INSTALL.en.md#upgrade): matching system volumes update only the ESP, while newer macOS builds stream updated System and Preboot volumes over `blkstream` and preserve Data (never downgrade).
+- **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing. Inspect `metal_test` and `storage_bench` in `hardware-diag --json --bench` even on exit 0.
+- **Wi-Fi power saving** defaults to `sm8750-wifi-ps=1`. Check the runtime setting with `sysctl machdep.sm8750_wifi_ps`.
+- Review system replacement and boot changes independently. Preserve LUN0 layout and Data and check the LUN4 slot-A success flag separately.
 
 ---
 
@@ -135,21 +105,24 @@ If input stays low, keep the same charger and cable connected, wait about 30 sec
 
 #### Full-protocol fast charging and charge pump policy
 
-**`piano` daily builds enable active charging control by default** (`piano-power-policy=1`, 9 V PPS / Fixed PD Buck and OS4 `0x2003` smart power-path bypass) and keep the SC8541 2:1 charge pump (`piano-power-cp=1`) opt-in to avoid VBUS brownout loops on third-party PPS adapters. `McaBoardConfig` decouples the stock OS4 board-config writes (`0x201c=1`, `0x201a=OTG_CFG`, `0x201b=0x708`) from `cpBootOn`, so `piano-power-policy=1` completes initialization on its own (`PianoChargePolicy.BoardCfgDone=7`). The driver automatically withdraws requests and restores safe limits on unplug, sleep, shutdown, thermal limits, liquid alarms, or battery protection alerts. For troubleshooting, boot with `piano-power-policy=observe` (read-only) or `piano-power-policy=0` (disabled).
+Desktop enables `piano-power-policy=1`. `observe` proposes only and 0 disables policy. Eligible sources include 9 V PPS, 12 V fixed PD up to 1.5 A without pump contention, 9 V fixed PD and QC. Enable the pump explicitly with `piano-power-cp=1`. Authentication also needs private external inputs and admission. Keep public builds keyless. See [build](BUILD.en.md) and [charging guards](FAQ.en.md).
 
-- **Hardware-verified tiers**:
-  - Computer USB-C (5 V Buck): `4.61 V × 1.49 A ≈ 6.85 W`;
-  - Non-PD 5 V DCP adapter: `4.60 V × 1.99 A ≈ 9.14 W`;
-  - 9 V Fixed PD (`0x21019`): `9.01 V × 1.59 A ≈ 14.30 W`;
-  - 9 V PPS Buck (`0x21018`, 3.5 s keepalive): `8.47 V × 2.49 A ≈ 21.07 W`;
-  - SC8541 2:1 charge pump + parallel Buck (opt-in `piano-power-cp=1`, 45 W 3 A PPS charger): `9.28 V × 3.0 A`, ~`27–30 W` combined input, flipping dual-pack net current from `-3,634 mA` to `+3,598 mA`;
-  - HyperOS 4 MiPPS 67 W authentication (`0x2100f`/`0x21011`/`0x21013`) is integrated; private keys (`mipps_keys_local.h`) stay strictly outside git in the local build directory and enable up to 67 W when paired with a genuine 5-pin Xiaomi A-to-C cable.
-- **Telemetry & UI**: While the SC8541 pump is switching, `PowerTelemetryData` and `PianoStatus.app` report the combined Buck + SC8541 input wattage alongside the active protocol badge (`MiPPS 2:1` / `PPS 2:1` / `PPS 9V` / `PD 9V` / `QC 9V`), SC8541 die temperature, and dual-pack voltages.
-- In `hardware-diag --json`, `power.metrics.chargePolicy` reports `mode`, `reason`, `ceilingMa`, `state`, `expectedMa`, `targetMa`, and `inhibitedBy`, while `metrics.mcaHandoverUnconfirmed` records any unconfirmed handover during the current boot.
+Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17.0 desktop and boot images at `500a4b3a`.
 
+Both adapters entered MiPPS 2:1 on a private ten-key build with explicit `piano-power-cp=1`. The default is keyless with the pump off.
+
+`Sessions = 2` · `Faults = 0` · `StartDetachFails = 0`
+
+- The 4.1 A adapter negotiated 9.84 V / 4.10 A. Cells reached 3096 + 3050 mA and up to 4398 mV without false CV rejection.
+- The 6 A adapter finished the single-pass digest in 65 ms (`mipps-done v=1 id=0000a819 ki=2`) and negotiated 9.90 V / 6.00 A (`BusOcpMa = 6500`). Input reached 34.2 W (9.303 V × 3.680 A) at 80% charge with 5.952 A peak battery current. Hot unplug returned cleanly to 500 mA SDP.
 ### Camera and light checks
 
-`piano` daily builds now enable `sm8750-torch=2` and `sm8750-camera=5` by default. The flash supports `piano-torch on|off|flash <mA> <ms>` (steady torch capped at 100 mA, hardware-timed pulse up to 400 mA). The cameras passed progressive `L1 → L2 → L3 → L5` hardware verification (front/rear chip IDs, bounded RAW10 capture, 1080p @ 30 fps Spectra TFE 980 hardware ISP with 0 dropped frames, GT9764 autofocus, and all 4 camera GPIOs low when idle) and are exposed to AVFoundation through `org.piano.camera.extension`. Open both cards in `HardwareDiag.app` or run `hardware-diag --json` to inspect enumeration and survey status.
+`sm8750-camera=5` · `sm8750-torch=2` · `hardware-diag --json`
+
+- `piano-torch status`
+- `piano-torch on MA SECONDS` (10–100 mA / 10 mA, 1–300 s)
+- `piano-torch flash MA MS` (25–400 mA / 25 mA, 10–300 ms / 10 ms, 1 s cooldown)
+- `piano-torch off`
 
 ### Short performance tests
 
@@ -164,6 +137,8 @@ On a recent build with these tools, run each command separately in Terminal. Kee
 The CPU command runs one thread and then eight threads for five seconds each. STREAM reports effective memory bandwidth. After checking its output, the FP32 probe reports GPU execution time in `gpu_ms` and host submission plus wait time in `commit_wait_ms`. These short tests do not establish sustained performance or use the NPU.
 
 ### Official keyboard cover gestures
+
+`piano-keyboard-backlight=50` (0–100) · `piano-keyboard-backlight-idle=30` (0–3600 s). Zero disables the timeout. Key or pad input restores the selected level. The pad supports three slots.
 
 1. Disconnect other mice and trackpads for the test. Attach the cover and move the pointer in **键盘盖、触控板与按键** in `HardwareDiag.app`. Check `Trackpad driver` for the system driver and `Last touch` for host access at the last touch report. The host can read the surface geometry or explicitly enable the stream.
 2. Open **触控与手势**, select **清空画布** to clear the canvas and move the pointer inside it. Lift all fingers. Slide two fingers together vertically from the middle toward the bottom edge and back. Lift them before trying pinch and spread. Repeat the vertical stroke on a long web page. Watch for scrolling to stop and the pointer to start moving near the edge.
@@ -202,13 +177,4 @@ After a verified dual-boot installation, check for `slot-successful:a: yes` befo
 
 ## 6. Restoring Stock Android
 
-Keep `backup/gpt.bin` and `backup/android/{boot_a,init_boot_a,vendor_boot_a}.img` in the install work directory. Check that these backups match the current Android build before entering Fastboot to preview the restore.
-
-```bash
-python3 tools/install restore-android \
-  --serial "${SERIAL:?Set SERIAL first}" \
-  --bundle ~/piano-macos/out-piano/bundle-android-macos \
-  --backup ~/piano-macos/install-piano/backup
-```
-
-The command above previews the restore. Adding `--erase-android` destroys existing data and the macOS layout. Restoring GPT and boot images cannot undo OTA changes to `super`. Verify that the backup matches the stock system first.
+Keep the complete `$WORK/backup`, build version and personal files. Return to unlocked bootloader Fastboot on A and confirm the serial. Preview [recovery](INSTALL.en.md#recovery) before separate erase authorization.

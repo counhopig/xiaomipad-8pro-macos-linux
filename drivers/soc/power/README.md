@@ -17,14 +17,46 @@ Battery, HyperOS 4 fast charging, hardware smart power-path bypass, UCSI Type-C 
 
 | Boot arg | Default | Purpose |
 | --- | --- | --- |
-| `piano-power-policy` | `0` (`1` on desktop via `tools/build`) | `1` active 9 V PPS/Fixed PD + OS4 `0x2003` bypass, `observe` read-only proposals, `0` off (`McaPolicy.h`) |
+| `piano-power-policy` | `0` (seeded desktop `1`) | Active considers 9 V PPS, 12 V fixed PD Buck up to 1.5 A without pump contention, 9 V fixed PD or QC where eligible. `observe` proposes only. |
 | `piano-power-cp` | `0` (opt-in) | `1` enables SC8541 2:1 charge pump + parallel Buck (`McaPump.h`) |
-| `piano-power-mipps` | enabled with policy | `0` disables MiPPS auth (`McaPump.h`; optional local untracked `mipps_keys_local.h`) |
+| `piano-power-mipps` | permitted unless disabled | `0` disables authentication. Active policy, pump opt-in, keys and adapter admission are all required. |
 | `piano-charge-limit` | `0` (unset) | Initial charge limit override (`start` in `PianoPower.cpp`) |
 | `piano-port-events` | `1` | Enable port-event trace forwarding; `0` disables (`start` in `PianoPower.cpp`) |
 | `piano-battery-percent` | unset (dev-only) | Override reported battery percentage `0..100` (`AppleSmartBattery::apply` in `PowerSource.cpp`) |
 | `sm8750-power-fw` | modem partition | Override joined DSP `.mbn` directory via VFS (`start` in `Sm8750Adsp.cpp`) |
 | `sm8750-glink-intent-grant` | `1` | Dynamic GLINK intent grant toggle (`gIntentGrant` / `sm8750_adsp_start` in `Sm8750Adsp.cpp`) |
+
+## Charging and diagnostics
+
+Public builds are keyless. An owner-managed build can use a regular,
+non-symlink `mipps_keys_local.h` in the external `--inputs` directory.
+Keep it outside the checkout, SDKs, output and shared compiler cache.
+An existing source-local override wins. The builder mounts the external
+header read-only for power compilation. Keep all keyed objects, caches,
+collections and images private, even when authentication is disabled.
+
+`piano-power-policy=1 piano-power-cp=1` enables pump consideration.
+`McaWorker.inc` processes immediately due digest chunks in one bounded
+pass until I/O, a wait or completion. The 500 ms command 4/5 settle remains.
+The negotiated input budget does not measure battery current.
+
+- `McaPolicy.h` rejects raw `0x2007` values of zero or above 5360. Pack
+  FV is (raw + 3600) / 2 mV. Reject either cell above FV + 20 mV or
+  at least 4520 mV. At reduced float (raw ≤4520), above FV − 30 mV
+  can request thermal bypass. A failed switch or unsettled high voltage
+  may inhibit instead. See [thermal thresholds](../../../docs/FAQ.en.md).
+- `McaControl.h` can schedule `syncFloor` after a current review finds
+  an unexpected idle ICL on `0x2008`. With no owner or pump, `floorSync`
+  rereads, only lowers toward 100 mA, confirms and guards retries for 2 s.
+  A retained value is never adopted as a verified vote.
+- A 5 V sleep handover can fail even at the final ACK if the source
+  changes. Preserve pending write identity, wait for dirty and busy
+  state to clear, complete rollback and retire without restarting.
+  Floor inspection alone does not hold sleep supervision.
+- OS4 `grouped-list` indicates grouped PPS then fixed rows. Distinguish
+  `invalid-list` and `rdo-mismatch`. Failed positional decoding revokes
+  the mapped selection. Policy can still validate eligible unmapped
+  tuples independently. The diagnostic label never authorizes a vote.
 
 ## Key Files
 

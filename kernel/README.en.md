@@ -25,10 +25,12 @@ Imported patches keep their original author, date and message, and carry an
 XNU revision is recorded in [`../pins/kernel.lock.toml`](../pins/kernel.lock.toml)
 and the import origins in [`NOTICE`](../NOTICE).
 
+The XNU series contains 167 listed patches. `tools/xnu-tree` sync and export operate only on that sequence. `tools/build-support/kernel.py` applies platform patches separately to ArmCpu and ArmDTPlatform, outside the XNU checkout.
+
 ## Working on the kernel
 
 `tools/xnu-tree sync <dir>` creates a Git checkout of the pinned XNU revision
-with one commit per patch. Make changes there, commit them, then
+with one commit per listed XNU patch. Make changes there, commit them, then
 `tools/xnu-tree export <dir>` writes the commits back as the patch series.
 The series in this directory is the authority; the checkout is disposable.
 

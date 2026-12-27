@@ -5,11 +5,13 @@
 
 Installation, upgrades and recovery are in [installation](INSTALL.en.md). SDK `settings_sha256` checks only `SDKSettings.json`, not the entire SDK; acquisition sources are the Apple Developer Downloads pages in the lockfile.
 
-Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach (a single unprivileged native `ld64-957.1` container; Darling, SYS_ADMIN/SYS_PTRACE, and Apple CLTools are no longer needed). Docker refuses more CPUs than the host has, and several build containers request 8, so the host needs at least 8 CPUs. On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks all of this, the disk space and the Apple inputs before its first step and lists every problem at once. The host tests `tools/pr-check` runs also need `rustc` (`sudo apt install rustc`). Keep the input and output directories outside the repository. The kernel, drivers, graphics libraries, userland and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot (if the lockfile configures a `registry`, set `PIANO_PULL_IMAGE=1` to pull the prebuilt image; the current lockfile has no `registry`, so it builds locally). Allow about 8 GiB of working space for a boot image with cached sources. The system disk requires additional space for the Apple inputs and its image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system disk, empty seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
+Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach (a single unprivileged native `ld64-957.1` container; Darling, SYS_ADMIN/SYS_PTRACE, and Apple CLTools are no longer needed). On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks selected host tools, disk space, Apple inputs and SDK settings. With a built kernel present it skips the iOS SDK and KDK checks. Verify firmware and device tools separately. See the [Metal host checks](METAL.en.md#host-checks) for extra graphics test dependencies. Keep the input and output directories outside the repository. The kernel, drivers, graphics libraries, userland and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot (if the lockfile configures a `registry`, set `PIANO_PULL_IMAGE=1` to pull the prebuilt image; the current lockfile has no `registry`, so it builds locally). Allow about 8 GiB of working space for a boot image with cached sources. The system disk requires additional space for the Apple inputs and its image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system disk, empty seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
+Also install file, adb and fastboot. Eight CPUs are recommended. Keep `PIANO_BUILD_JOBS` within host capacity. Allow 75 GiB fresh or 25 GiB with a disk image, plus 8 GiB for uncached Docker.
+For a read-only input set, point `PIANO_BUILD_CACHE` at a separate writable directory. The build stores `products/` and `compile-cache/` there and keeps downloaded archives in the output directory. The default remains to cache under the input directory.
 
 ## Apple Silicon build host
 
-`tools/build` requires an x86_64 Linux host; on Apple Silicon Macs, build inside a Linux VM or use `tools/install` to preview/flash a prebuilt bundle.
+Use a remote x86_64 Linux builder with read/write KVM from Apple Silicon. Supported macOS hosts can preview or update compatible existing installations.
 
 ## Target memory map
 
@@ -24,10 +26,10 @@ ssh user@tablet 'sudo -n cat /sys/firmware/fdt' | \
 
 ## Complete desktop build
 
-To produce an install bundle, run [`tools/build bundle`](#standalone-installer-and-bundle) instead; it includes this step. After placing the inputs below, run one command from this clone. Use a fresh output directory and a local filesystem that supports sparse files. The build stages sources, compilers, firmware, graphics libraries, APFS volumes and the boot image locally. Allow about 70 GiB of free working space in addition to input archives and Docker images.
+To produce an install bundle, run [`tools/build bundle`](#standalone-installer-and-bundle) instead; it includes this step. After placing the inputs below, run one command from this clone. Use a fresh output directory and a local filesystem that supports sparse files. The build stages sources, compilers, firmware, graphics libraries, APFS volumes and the boot image locally. Allow about 75 GiB of free working space in addition to input archives and Docker images.
 
 ```sh
-tools/build desktop --inputs /path/to/inputs --output /path/to/build --persistent-data
+tools/build desktop --inputs /path/to/inputs --output /path/to/build --persistent-data --reset-after 0
 ```
 
 The results are `boot-persistent.img`, the system disk `desktop/volumes/disk.img` (installed as a store on the `macos` partition), its empty seed `desktop/volumes/scratch-disk.img` and the project image `desktop/volumes/scratch-project.img`. The boot image carries the empty seed (it gives only the system disk's size; the contents are all in the store), the project image (the project's own components, shown read-only over the project's own directories at boot) and their matching `graphics.trustcache`. The driver accepts only the Apple APFS type and the partition named `macos`; the empty seed goes only with a system disk store of its own size and never creates or resets a store. The desktop has only this persistent configuration.
@@ -36,10 +38,12 @@ The default profile logs in automatically to the default account (see the [FAQ](
 
 ## Load the desktop from the ESP
 
-Pass `--reset-after 0` to `boot` or `desktop` for continuous operation with the boot guard (for the default 300-second reset and automatic fallback, see [Boot guard and fallback](ARCHITECTURE.en.md#boot-guard-and-fallback)).
+Boot and desktop reset after 300 seconds by default. Use `--reset-after 0` for continuous operation. Bundle passes `--esp --persistent-data --reset-after 0` internally to desktop. Never pass those flags or `--boot-arg` directly to bundle.
+
+The example below is for the 512 GB dual-boot layout with 16 GiB allocated to Android. Match the installed layout and allocation before updating.
 
 ```sh
-tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --persistent-data --reset-after 0
+tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --persistent-data --reset-after 0 --layout android-macos --disk-gib 512 --android-gib 16
 ```
 
 This produces `boot-esp-persistent.img` and a separate `BOOT.BIN`. The boot image contains the shim, board UEFI and ABL device tree. The bundle contains the KC, Apple device tree, the system disk's empty seed, project image and trust cache. The `boot` target also accepts `--esp` with an existing empty seed, project image and trust cache.
@@ -71,7 +75,7 @@ Put the local files in the directory passed to `--inputs`. The build downloads t
 | `apple/<build>/<filename>` | Optional IPSW members extracted from the exact build in the Apple lock. The collection and display ABI use `26C62/kernelcache.release.mac17j` directly (`26A434` is no longer needed). For volumes, supply the three OS images (plain names from the lock) and the static, System and App trust caches from `26C62` if Apple's URLs expire. |
 | `piano-ubuntu-v1.6.7-boot.zip` | The build downloads and checks the archive, extracts `boot/boot-ram-maintenance.img` and verifies the image, kernel and DTB. Offline, supply the ZIP or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img`. See [kernel build pins](../pins/kernel-build.lock.toml). |
 
-For offline builds, place the remaining locked files directly under the input directory using their `filename` entries. Optional Git mirrors live under `git/` using the names `builder`, `xnu`, `bootstrap_cmds-linux`, `cctools-port-linux`, `refer-libdispatch`, `refer-libplatform`, `refer-AvailabilityVersions`, `ArmCpu`, `ArmDTPlatform`, `native` and `lzfse`. The optional `git/uefi/` cache is the UEFI source with the submodule checkouts in the paths in the firmware lock. The builder revision pins its Linux compiler adapters, cctools, MIG, platform libraries and generated IIG headers transitively in its own locks.
+Stage pinned files offline. Where supported use verified extracted members instead of the full IPSW. Include complete `git/uefi` subtrees, `git/UniXNU`, `git/ext4` even for Android ESP, pinned `git/mesa`, `llvm-21.1.8.src.tar.xz`, `cmake-21.1.8.src.tar.xz` and `third-party-21.1.8.src.tar.xz`. Preflight checks selected Apple inputs and SDK settings and skips iOS SDK and KDK with a built kernel. Check firmware and device tools separately.
 
 ### Apple SDKs on Linux
 
@@ -96,8 +100,8 @@ tools/build boot --inputs /path/to/inputs --output /path/to/build
 This builds the patched arm64e XNU, links ArmCpu and ArmDTPlatform, compiles the native drivers, links the mac17j kernel collection via the in-tree `tools/build-support/kc/` scripts, and compiles the board UEFI with DarwinBoot. The output is a temporary-boot Android v2 image at `boot.img`. With no Data seed, it is a diagnostic kernel boot. For individual components use the same command with the target `kernel`, `collection` or `firmware`. Their outputs are `builder/out/k27/kernel.macho`, `kernelcollection.bin` and `piano.fd`.
 
 To package an existing configured desktop, add `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`. The empty seed, project image and trust cache must match the prepared system disk. The `desktop` target builds these matching inputs automatically.
-
-The desktop build finishes bundle metadata, signing and all file overlays before assembling the system disk. It then scans Mach-O files in the disk's System, Preboot and Data volumes and in the project image read-only and generates the trust cache using XNU's CodeDirectory selection order. The packager reads its actual output payload, checks that its empty seed is the scanned one, and checks each hash against the embedded trust cache. Missing entries list their paths and fail the build before replacing an existing artifact. `inventory.json` records the inventory; `non-user-executable.json` separately records GPU shaders and boot kernels without a userspace CodeDirectory, plus unselected unsigned x86 FAT slices whose signed ARM64 counterparts are checked. An unsigned ARM64 userspace program always fails. Direct invocations of `tools/boot-build-kc.py` with an empty seed also require `--root-image` and `--trust-inventory` from the final scan. If programs on an installed system disk are replaced, regenerate the trust cache from those replacement bytes.
+Keep `disk.json` beside disk.img with the matching root UUID and artifacts.
+The desktop build finishes bundle metadata, signing and all file overlays before assembling the system disk. It then scans Mach-O files in the disk's System, Preboot and Data volumes and in the project image read-only and generates the trust cache using XNU's CodeDirectory selection order. The packager reads its actual output payload, checks that its empty seed is the scanned one, and checks each hash against the embedded trust cache. Missing entries list their paths and fail the build before replacing an existing artifact. `inventory.json` records the inventory; `non-user-executable.json` separately records GPU shaders and boot kernels without a userspace CodeDirectory, plus unselected unsigned x86 FAT slices whose signed ARM64 counterparts are checked. An unsigned ARM64 userspace program always fails. Direct invocations of `tools/boot-build-kc.py` with an empty seed also require `--root-image /path/to/disk.img --root-volume-uuid "$ROOT_UUID" --trust-inventory /path/to/inventory.json`. Set `ROOT_UUID` to the `uuid` of the System entry (`role == 1`) in `main.volumes` in the adjacent `disk.json`. Use the inventory from the final scan. If programs on an installed system disk are replaced, regenerate the trust cache from those replacement bytes.
 
 ## APFS volumes
 
@@ -117,32 +121,13 @@ This writes `volumes/disk.img` (the system disk: an ISC container holding xART a
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal-v2` (the default zero-translation backend on `main`) builds the in-tree `userland/metal-v2/` stack (`AIR -> NIR -> IR3 -> PM4`, pinning Mesa `85fda3b` and Rust nightly in `pins/metal-v2.lock.toml`), links it with native `ld64-957.1` inside the single unprivileged build container, applies PAC trampoline rewriting, and signs `NativeAdrenoMetalV2.bundle` for staging into the read-only Project image and `graphics.trustcache`. Offline builds can supply `git/mesa-v2` alongside the shared `rustup/` and `cargo/` caches.
+`graphics` builds [TurnipMetal](METAL.en.md), its out-of-process `MTLCompiler` plug-in, the probe and the firmware loader. The signed bundle is written to `graphics/TurnipMetal.bundle`. A full `desktop` build installs it under `/System/Library/Extensions` and includes the executable and plug-in in the trust inventory.
 
-`metal` (the Turnip V1 fallback path) compiles the in-tree Metal frontend and bridge sources (`userland/metal/NativeMetal`) and plugin entry point (`userland/metal/macOS-DroidVM`), and patches the pinned metal2vulkan with the series in `userland/metal/patches/series`. It produces the single-plane IOSurface frontend, plugin entry point, error reporter and arm64e Rust bridge archive. The three objects are under `metal/`, and the archive is under `metal/bridge/target/arm64e-apple-darwin/release/` (copied to `metal/bridge/libnative_metal_bridge.a`). Online builds use the dated official Rust nightly and Cargo.lock. Offline inputs can include `git/metal2vulkan` and the standard `rustup/` and `cargo/` caches, including rust-src and the crate registry.
+A fresh build requires all Adreno830 and WCN7860 files under `piano-firmware/`. Check them with `tools/piano-doctor.py`. Its JSON profile `feat/turnipmetal` identifies the graphics workflow.
 
-`turnip-source` takes the pinned upstream Mesa, applies the series in `userland/turnip/patches` in order (each file names its origin) and prepares the native driver ABI headers under `turnip/mesa` and `turnip/abi`. Supply an optional mirror as `git/mesa`. The `turnip` target links the arm64e dylib with native `ld64-957.1` inside the single unprivileged build container and fixes weak self-binds via `macho-weak-self-binds.py`. `graphics` also links the native Metal bundle and signs the bundle, `adreno-firmware`, and `piano-metal-probe` with the container's pinned `rcodesign`, writing outputs under `graphics/`.
-
-### Export an A830 builtin shader pack
-
-Run these commands on the build host. The tablet must be running macOS with a Python 3 interpreter that can load the arm64e driver. Build `turnip` first to obtain its source ID, then take the signed dylib from `graphics`. Use the same checkout, inputs and build image for both stages and the final rebuild.
-
-```sh
-unset TU_BUILTIN_PACK
-out=/path/to/build
-inputs=/path/to/inputs
-tools/build turnip --inputs "$inputs" --output "$out"
-tools/build graphics --inputs "$inputs" --output "$out"
-ssh user@tablet 'mkdir -p turnip-export'
-scp tools/piano-turnip-export "$out/turnip/tu-builtin-source-id" \
-    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
-    user@tablet:turnip-export/
-ssh user@tablet 'cd turnip-export && python3 piano-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
-scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
-TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
-```
-
-The exporter opens the specified driver, creates a Vulkan device and asks the driver to export and validate the pack. It compares the exported source ID with the adjacent `tu-builtin-source-id` before publishing the file. Exit status is 0 on success, 2 for incorrect arguments and 1 on failure.
+For a private MiPPS build, the external header is `$INPUTS/mipps_keys_local.h` when using `--inputs "$INPUTS"`. The builder selects it automatically. There is no `--mipps-keys-header` option. Keep the header (0600) outside the checkout, output, SDKs and compiler cache. Only the power compile receives the read-only mount. Keep keyed objects, collections and caches private (0600) and the published boot payload read-only (0400). Leave the header out of shared builds and diagnostics.
+An existing source-local override wins. For keyless reproduction ensure both override and external header are absent. Never ask an assistant to inspect or collect them.
+The first build fetches the Git object in [mesa.lock.toml](../pins/mesa.lock.toml) and the three LLVM 21.1.8 source archives in [metal-compiler.lock.toml](../pins/metal-compiler.lock.toml). It applies [the Mesa series](../userland/metal/mesa/series) to a work copy. Keep `metal-backend/store` for the host tests and set `PIANO_BUILD_CACHE` to a writable directory outside shared inputs. The compiler and driver share the same Mesa pin and shader ABI. An earlier Mesa checkout alone cannot supply the new revision.
 
 ## Kernel source
 
@@ -163,19 +148,7 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
   --trust-cache /path/to/current.trustcache
 ```
 
-This produces `kernelcollection-persistent.bin`, `wifi/install.tar` and `wifi/wifi.trustcache`. The merged trust cache retains the original modules and trusts all four new Mach-O executables. Use it with the matching kernel collection and existing Data seed. Default Wi‑Fi boot arguments live in [`tools/build`](../tools/build), with `sm8750-wifi-country=<country code>` derived from the desktop's system region (`CN` for Simplified Chinese). The controls and join helper look up the BSD interface published by Sm8750Wifi80211.
-
-Install the tar on macOS as root with `/usr/bin/tar -xpf /path/to/install.tar -C /`. It adds 16 Wi-Fi files to Data. Launchd loads the jobs on the next boot with the matching kernel collection and trust cache. For a running system already using that pair, register the new jobs with:
-
-```sh
-for job in org.piano.sm8750-wifi-join org.piano.sm8750-wifi-supplicant \
-           org.piano.sm8750-wifi-controls org.piano.wcn7860-firmware \
-           org.piano.sm8750-airportd-kick; do
-  /bin/launchctl bootstrap system "/Library/LaunchDaemons/$job.plist"
-done
-```
-
-For rollback, restore the previous boot payload and remove the Wi-Fi files listed by `tar -tf install.tar`. Back up any existing files at those paths before replacing them. Network credentials remain local to macOS. Wi-Fi userland services are maintained in-tree under `userland/wifi-services/`.
+The development Data archive has 16 items (4 Mach-Os, 1 script, 6 firmware files and 5 plists). Normal desktop maps read-only `/Library/Firmware/WCN7860` and LaunchDaemons via Project. Avoid overwriting or duplicating jobs. Rebuild matched desktop/KC/Project by default. Only deploy the archive to isolated development Data without that overlay or matching jobs. Restore pre-existing files on rollback and remove only new ones.
 
 ## Transfer the install tar over USB NCM
 
@@ -211,20 +184,32 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## Bluetooth and suspend-to-idle (WCN7860 / `s2idle`)
 
-Desktop builds include `Sm8750Bluetooth` (loading WCN7860 firmware directly from the stock `bluetooth_a` partition and presenting an in-kernel POSIX H4 UART compatibility shim to stock unmodified `BlueTool` and `bluetoothd`, with no userspace overlay), `Sm8750Policy` and `s2idle` system suspend (default boot arguments are in [`tools/build`](../tools/build)). Updating Bluetooth requires only relinking the kernel collection (`tools/build collection`) and refreshing the boot bundle; for the extra debug features enabled by `--development` (including `/usr/local/bin/piano-bt-probe`), see [Security](../SECURITY.en.md). Build parallelism defaults to `PIANO_BUILD_JOBS` or all host CPU cores.
+Desktop builds include `Sm8750Bluetooth`, `Sm8750Policy` and `s2idle`. The driver loads WCN7860 firmware from stock `bluetooth_a` and provides an in-kernel H4 UART interface to stock `BlueTool` and `bluetoothd`. For Bluetooth updates on a persistent installation, rebuild the matching `bundle` or run `tools/build collection --persistent-data --inputs "$INPUTS" --output "$OUT"` and repackage the matching persistent boot files. Read [Security](../SECURITY.en.md) before enabling `--development` for `/usr/local/bin/piano-bt-probe`.
 
 ## Display and peripherals
 
 The [board configuration](../boards/piano/board.toml) defines the NT36532 panel, dual KTZ8866 backlight and keyboard pins. The [driver list](../boards/piano/kc-modules.txt) selects the modules in the kernel collection.
 
-- See [HiDPI](hidpi.en.md) for display scaling. The keyboard cover uses `piano-firmware/MCU_Upgrade.bin`.
+The keyboard firmware is `piano-firmware/MCU_Upgrade.bin`.
+
+The built-in panel has 3200 × 2136 pixels. These are the modes requested by the display override. macOS may show a subset in System Settings → Displays.
+
+| Scale | Logical desktop | 2× backing buffer |
+|---:|---:|---:|
+| 150% | 2133 × 1424 | 4266 × 2848 |
+| 175% | 1829 × 1221 | 3658 × 2442 |
+| 200% | 1600 × 1068 | 3200 × 2136 |
+| 225% | 1422 × 949 | 2844 × 1898 |
+| 250% | 1280 × 854 | 2560 × 1708 |
+
+At 200% the backing buffer matches the physical panel. [desktop.py](../tools/build-support/desktop.py) generates the override from the panel dimensions and scale list in [board.toml](../boards/piano/board.toml). When reporting clipping or seams, include the active mode, panel type and a photo alongside a screenshot.
 - Auto-brightness and rotation rely on board sensor configuration. Check the readings in HardwareDiag.
 
 ## Version identity
 
 The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version).
 
-`esp=True` boot artifacts are published atomically into immutable `boot-products/<build-id>/` batches switched via the relative `boot-products/current` symlink (rolling back both `current` and top-level compatibility files on publish failure), and pinned by `tools/installer-pack` and `tools/build bundle`. `tools/build-support/release_manifest.py` writes and strictly verifies `REVISION`, `VERSION`, `BUILD-MANIFEST.json`, and `SHA256SUMS`.
+`boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS is optional. Verification covers listed files, excluding install.json itself, extras and source provenance.
 
 Project bundle attribution comes from the required `copyright` field in each driver JSON descriptor. When link descriptors remain in pinned upstream sources, the local same-name JSON owns only bundle metadata. An explicit empty string denotes original project code; the build appends the project copyright. Missing or non-string fields fail the build.
 
@@ -234,18 +219,19 @@ Use Python and Fastboot to preview the tablet layout. Fresh installs and reinsta
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build \
-  --layout android-macos
+  --layout android-macos --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB" &&
+python3 tools/build-support/release_manifest.py verify /path/to/build/bundle-android-macos
 ```
 
-`--layout` accepts four layouts: `macos` (single boot), `android-macos`, `linux-macos` and `android-linux-macos`, with optional `--disk-gib 256|512` (default `512`), `--disk-sectors`, `--android-gib`, and `--linux-gib` to tailor storage sizing. Before the first step the command checks the host programs and libraries, Docker, `/dev/kvm`, the free space of the output and Docker filesystems, and the Apple inputs with their SHA-256 values; it lists every problem at once and exits without building. It then builds the XNU kernel first, the step that uses the iPhoneOS SDK and the KDK, so that a wrong Apple input stops the build within minutes. The command then builds `stage0.bin` and the RAM installer with the released Linux kernel; then the desktop, always in the configuration an installation uses (`--esp --persistent-data --reset-after 0`); and finally packs `UniXNU.efi` (plus `Ext4Dxe.efi` for Linux layouts), `unixnu.toml`, `stage0.bin`, `boot-esp-persistent.img` and the system images into `bundle-<layout>/` in the output directory and prints the installation preview command. The system disk's size follows from the layout and the disk and partition options, the largest whose store the `macos` partition holds: the same build assembles a system disk of that size and then its empty seed. A bundle carries neither a tablet's identity nor a static memory map: the ECID in the device tree (XNU derives the hardware UUID from it, and the Bluetooth address follows from it) and the Wi‑Fi address are placeholders generated per tablet at installation, see [Installation](INSTALL.en.md#installation); memory maps are computed dynamically from the live ABL FDT on every boot, see [Target memory map](#target-memory-map). The build never touches the tablet.
+Build and planning layouts · macos, linux-macos, android-macos, android-linux-macos. No standalone v2 persistent write. Existing non-Android installations require matching boot components. Use verified sizes from the [runbook](INSTALL-RUNBOOK.en.md).
 
-In an output directory where `desktop` has already run, the kernel, drivers, firmware, graphics libraries and the system disk are reused once their own inputs check out; the system disk is rebuilt when its size does not match the layout, followed by a new BOOT.BIN. The RAM installer, boot images and bundle are regenerated each time. Building both layouts in turn in one output directory rebuilds the system disk and BOOT.BIN for the later one; the bundle built first carries its own BOOT.BIN and system disk store and stays valid. `--dry-run` runs the checks, then only lists the commands it would run and whether the system disk would be reused or rebuilt.
+In an output directory where `desktop` has already run, the kernel, drivers, firmware, graphics libraries and the system disk are reused once their own inputs check out; the system disk is rebuilt when its size does not match the layout, followed by a new BOOT.BIN. The RAM installer can be reused locally or restored from cache when its build identity and inputs match. Building both layouts in turn in one output directory rebuilds the system disk and BOOT.BIN for the later one; the bundle built first carries its own BOOT.BIN and system disk store and stays valid. `--dry-run` previews commands and estimates system disk reuse from size alone. Matching sizes do not establish cache validity.
 
 `--esp-files /path/to/esp-files` adds any extra shared ESP files at their relative ESP paths. Files in a bundle are the same on every tablet: the installer generates the sensor pack and the identity file for each tablet, so leave them out of here, or every tablet installed from the bundle would use one tablet's calibration. `--recipe` works as for `desktop`.
 
 While macOS runs, the USB debug device reports `piano macOS debug` with the fixed serial `PIANODBG`. Serial-based port names may change after an upgrade. The RAM installer uses the tablet’s own serial number. Do not pass `PIANODBG` as the installation target.
 
-Default builds already include USB NCM networking and kernel logs. For developers debugging a test device, `--development` also enables the unauthenticated USB root shell and remote USB HID input and installs `piano-bt-probe`. Leave it off on devices in daily use. See [Security](../SECURITY.en.md) for the exact boundaries.
+Desktop, bundle and seeded boot enable NCM and console. Bare boot differs. Development enables unauthenticated USB shell and remote HID and adds piano-bt-probe and piano-abi-probe to desktop and bundle only. Restrict access to trusted isolated hosts. See [security](../SECURITY.en.md).
 
 A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name.
 
@@ -260,13 +246,13 @@ The first command also accepts `--recorded-gpt /path/to/private-gpt-capture.txt`
 
 ### Step by step (developers)
 
-`bundle` runs the following steps in order; run one by hand when changing or debugging it. These steps run on the build host and in pinned Linux containers. The RAM installer uses the pinned released Linux Image and device tree without depending on installed Ubuntu; `boot/installer/socinfo.ko` is a module of the same release and changes with the kernel (see `pins/installer.lock.toml`). BusyBox, distribution `sgdisk` and runtime libraries are locked in `pins/installer.lock.toml`; downloads are checked without modifying host packages.
+`bundle` · kernel → RAM installer → desktop → Stage 0 → installer-pack. `boot-esp-persistent.img` → `uefi-esp.img`.
 
 ```sh
 python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer
 ```
 
-Outputs include `installer.img`, `initramfs.cpio.gz`, `initramfs.list`, `root/init` and `build.json`. RAM userspace communicates over ACM serial, mounts no internal filesystem automatically and initially sets the disk read-only. It returns to fastboot with a normal reset once the host has sent no command for 900 seconds, or one command has run that long (adjust with `--session-seconds`); it also has Gunyah watchdog feeding and an explicit `RESTART2("bootloader")` return helper. Deep idle is disabled for this short maintenance boot so the hypervisor does not freeze the watchdog when all CPUs idle. Start with read-only inspection to validate the partition table and live FDT memory rules:
+Published outputs are installer.img and build.json with a local .installer-version stamp. The initramfs and staging tree are temporary. Verify GPT and live FDT with inspect.
 
 ```sh
 python3 tools/install inspect --serial DEVICE_SERIAL \
@@ -303,7 +289,7 @@ python3 tools/installer-pack --inputs /path/to/inputs \
 
 Use the same `--layout` and size arguments for the query and the packer. The packer checks both `disk.img` and the empty disk seed in BOOT.BIN against the queried size. Supply `EFI/UniXNU/` and other shared files with `--esp-files /path/to/esp-files`, keeping their ESP paths. Sensor data and device identity are specific to each tablet and stay out of the bundle.
 
-The system disk uses two Android sparse images spanning the `macos` partition. `disk.sparse` starts with a zeroed header block, followed by the complete bitmap and the pages that hold data. `disk-header.sparse` contains only the valid header in block zero. The separate header lets the installer mark the store as valid only after the data transfer completes.
+Format only. Fresh and reinstall execution stops at preview. `disk.sparse` (block 0 = 0) + `disk-header.sparse` (block 0).
 
 The bundle also contains `installer.img`, a 1 GiB `esp.fat`, `BOOT.BIN`, `VERSION`, `stage0.bin`, `uefi-esp.img`, `UniXNU.efi`, `unixnu.toml` and a format-2 `install.json`. Linux layouts also include `Ext4Dxe.efi`. The installer patches the FAT hidden-sector fields with the calculated ESP LBA before converting the ESP to sparse format. `VERSION` records the version, disk size and `root_code_sha256`; `tools/install update` inspects the live APFS store, compares the installed System volume UUID and `root_code_sha256`, and replaces System and Preboot in place while preserving Data when needed.
 

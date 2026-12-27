@@ -8,8 +8,8 @@
 感谢以下朋友对上游项目的捐赠。
 Thank you to everyone below for donating to the upstream project.
 
-如希望匿名或修改称呼，请在 Issues 中留言。
-To be listed anonymously or under a different name, leave a message in Issues.
+匿名或更名请求请联系上游 yzddmr6/onepluspad-2pro-macos 的维护者。
+Please direct requests for anonymity or a name change to the maintainers of yzddmr6/onepluspad-2pro-macos.
 
 - Patric
 - 月半弯

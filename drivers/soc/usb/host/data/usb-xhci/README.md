@@ -28,16 +28,23 @@ every build. The `slots` column with the symbol names is ours, from that read.
 
 ## How it is used, and what refuses a change
 
-- `drivers/soc/usb/host/tooling/k27/xhci-abi.py header --out DIR` generates `OriginalUsbXhciABI.h` at build time.
-- `xhci-abi.py check-kc KC` refuses a collection whose SHA-256, vtable or instance size is not the recorded one. The build runs it
-  against `KC_BASE` **before** compiling, so a new macOS seed stops the A2 build instead of producing a collection that links and
-  then traps (the collection builder's own vtable check compares inherited targets only: not diversities, not the slot count, not
-  the instance size).
-- `xhci-abi.py check-object OBJECT.o` refuses a compiled subclass whose vtable is not exactly the original's 427 slots, whose
-  entries are not IA + address-diversified with the original diversities, or which implements any slot other than 292, 395, 419 and 421.
-- `xhci-abi.py self-test` (also run by the build) proves on synthetic objects that those gates refuse a changed diversity, an added
-  virtual method, a stolen slot, a missing slot, another signing key, an unsigned pointer, a foreign binding, and a changed
-  collection.
+Host tests run separately. The build checks `<inputs>/desktop_collection.bin`
+with `check-kc`, generates the ABI header, compiles the subclass, then
+generates and assembles its thunks. From the checkout root, set `INPUTS`
+and `OUT` to the input and build output directories, then run
+
+```sh
+abi=drivers/soc/usb/host/tooling/k27/xhci-abi.py
+obj="$OUT/native-kexts/Sm8750XhciHost"
+python3 "$abi" check-kc "$INPUTS/desktop_collection.bin"
+python3 "$abi" check-object "$obj/Sm8750XhciHost.o" --thunks "$obj/xhci-thunks.o"
+python3 "$abi" check-imports "$INPUTS/desktop_collection.bin" \
+  --objects "$obj/Sm8750XhciHost.o" "$obj/xhci-thunks.o" \
+  --descriptor drivers/soc/usb/host/Sm8750XhciHost.json
+```
+
+The default controller class is AppleUSBXHCI. The subclass needs
+`sm8750-usbhost-a2=1` for standalone 6 or for levels 3/4 with handoff 6.
 
 ## Every transfer event on interrupter 0
 

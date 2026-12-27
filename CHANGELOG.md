@@ -5,6 +5,53 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 1.4.0
+
+2026-12-27
+
+### 图形与显示
+
+[TurnipMetal v0.17.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4) · macOS `26C62`
+
+以下为 2026-12-27 在 16 GB / 512 GB `piano` 上以 `500a4b3a` 配套 TurnipMetal v0.17.0 桌面与启动镜像实测。
+
+- **单一签名驱动包**。`TurnipMetal.bundle` 在独立进程中加载 `libAdrenoCompiler.dylib`。Metal 4 编码器、间接命令缓冲区（ICB）、8×8 SIMD 组矩阵和资源冲突跟踪共用锁定版本的 Mesa 后端。LLVM 21.1.8 执行优化。共享纹理和事件协调 CPU、合成器和编码器访问，上传前拒绝截断的着色器数据。
+- **Adreno 830**。WindowServer 独占环 0，可抢占三个应用环。应用公平共享 GPU 时间。调频器使用面板帧截止时间，触摸预唤醒时遵守温控上限。样机报告 6 个 GPU 核心、11520 MiB 内存（WindowServer 预留 1536 MiB），DCVS 达到 1100 MHz，ACD 开启。Slumber 唤醒耗时 5.57 ms。
+
+`AGXAccelerator` · `MetalPluginName = TurnipMetal` · `MetalPluginClassName = TurnipMetalDevice` · `gpu-core-count = 6` · 11520 MiB GPU / 1536 MiB WindowServer · DCVS 1100 MHz · ACD on · Slumber 5.57 ms.
+
+`/opt/piano/libexec/piano-metal-probe` · `system` PASS · `surface-sync` PASS (0/8) · `tg-barrier` PASS (0/22, ≤32 KiB) · `pass-hazard` PASS (0/4) · `fp32` 2654–2690 GFLOPS.
+
+`Sm8750Dpu` 在 3200×2136 @ 120.0 Hz 完成 2515/2515 次 UBWC 翻转，欠载、延迟锁存和 SMMU 故障均为 0。早期启动曾观察到一次 GPU 页故障，无挂起或重置，探针期间未复现。主机编译并运行一致性测试框架的单元测试，有 `clang++` 时还检查着色器语法。主机未执行 `Metal4.mm` 或 `IndirectCommands.mm`，Metal 4 与 ICB 的实机覆盖和压力测试仍在扩展。
+
+- **致谢**。感谢 [@Row-hj](https://github.com/Row-hj) 的 [PR #1](https://github.com/counhopig/xiaomipad-8pro-macos-linux/pull/1)（`edc3a84a`）修复索引绘制、Stencil8、Depth16Unorm 和拷贝边界。后续 `8d202b82` 加强 D16 拷贝、模板绑定与压缩纹理 mip 检查。两次修复均先进入原 Metal V2 路径，本版由 TurnipMetal 接替。
+
+### 六项 GPU 恢复与预算修复
+
+1. 多个环被已关闭客户端遗留的作业占满时触发恢复，让存活队列继续运行。
+2. 挂起排空期间即使驻留策略阻止常规忙碌探测，也能在有限时间内处理挂死。
+3. 小容量配置先限制工作集预算，再扣除桌面预留，避免无符号下溢。
+4. 暂停向环 0 补交新作业，待桌面在途任务完成再重置被遗留作业占用的应用环。
+5. 为 CPU 和 GPU 等待者追踪事件及 IOSurface 依赖，覆盖已下发、软件排队和链式生产者。重置前再次确认是否仍有需求。
+6. 区分作业退休和切环。GPU 停止后复核原环和栅栏，防止迟到的完成事件或切入 WindowServer 导致新队列被误判，并重放未受影响的作业。
+
+### 充电与外设
+采用含 10 个密钥的私有构建并显式开启 `piano-power-cp=1`，两款适配器均进入 MiPPS 2:1。默认无密钥，电荷泵默认关闭。
+
+`Sessions = 2` · `Faults = 0` · `StartDetachFails = 0`
+
+- 4.1 A 适配器协商 9.84 V / 4.10 A，双电芯 3096 + 3050 mA，最高 4398 mV，无 CV 误拒。
+- 6 A 适配器单轮摘要耗时 65 ms（`mipps-done v=1 id=0000a819 ki=2`），协商 9.90 V / 6.00 A（`BusOcpMa = 6500`）。80% 电量时输入 34.2 W（9.303 V × 3.680 A），电池峰值 5.952 A，热拔后正常回到 500 mA SDP。
+- `tools/build` 自动选择外部 `$INPUTS/mipps_keys_local.h`，只读挂载给电源编译。私有对象、集合与缓存 0600，启动载荷 0400。
+- **PianoPower** 在恒压收尾阶段按电芯实际浮充电压判断，保留 20 mV 容差。温控降低浮充电压时，旁路保护延续至睡眠。`floorSync` 回读空闲输入限流（ICL）是否回到 100 mA。迟到的应答仍纳入回滚。OS4 `grouped-list` 仅供诊断。
+- **PianoKeyboard** 在处理输入和唤醒重放后计算空闲时间，官方键盘盖实测保持照明至空闲 30 秒。**Sm8750Dwc3** 保护充电器切换和重复挂起期间的新枚举与恢复事件。SPI 133 不可用时，或启用 wall-idle 且处于空闲、未配置或链路休眠状态时，角色轮询间隔上限为 250 ms。空端口或符合条件的充电器通常防抖 500 ms，未配置的 PD 可直接进入 wall-idle。
+
+### 安装与升级
+
+- [快速入门](docs/HOW-TO-START.md)和 [Agent 安装手册](docs/INSTALL-RUNBOOK.md)涵盖备份、预览和脱敏诊断。`tools/piano-doctor.py` 要求 GPU 与 Wi-Fi 固件齐全。Fastboot 仅根据精确匹配的原厂 userdata 长度推断容量。已改分区的设备（如 512 GB 平板分给 Android 192 GiB）须在打包前通过 `--installer-image` 在 RAM 中检查。
+- [已有安装](docs/INSTALL.md#升级)请使用相同布局预览 `tools/install update`。磁盘大小、System UUID、根卷代码与启动组件均匹配时，使用同一构建的 `BOOT.BIN` 与 `VERSION` 更新 ESP，无须抹除 macOS 或 Data。只读 Project 覆盖层替换 Metal V2 扩展，`piano-project-links` 迁移可识别的旧启动脚本并保留本地修改。不要单独替换插件。
+[许可](LICENSE) `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1` 适用于 counhopig 指定原创与无其他许可的独立原创。组合分发须同时满足所有条件，限非商业使用，禁止捕获。项目排除 Anthropic 和 Claude 工具。上游逐文件 SPDX 与配套声明优先。
+
 ## 1.3.3
 
 2026-12-26
@@ -334,7 +381,7 @@
 - **蓝牙鼠标、键盘触发内核崩溃（#140、#159）**：`0.7.0` 修好 WCN7860 控制器 BLE 长包协商后，蓝牙鼠标已经能跑完配对流程，但系统紧接着会在启动用户态驱动 `AppleUserHIDDrivers` 时当场崩溃重启——这其实和之前老款蓝牙 3.0 鼠标一配对就秒重启（#140）是同一个锅。原因是交叉编译出来的 XNU 没有开启编译器自带的签名 Block 描述符支持，当苹果原厂驱动 `IOHIDFamily.kext` 把一个带 `ptrauth_key_asda` PAC 签名的 Block 传进内核 `_Block_copy` / `_Block_get_descriptor` 时，内核按普通指针直接解引用导致数据中止异常。现已合入带签名的 macOS Block 描述符兼容补丁（作者 `lateautumn233`），蓝牙鼠标与键盘（经典蓝牙与低功耗 BLE HOGP）配对使用均恢复正常。
 - **Metal 渲染与 640×480 视频硬件编码**：修正 `Sm8750Video` 中 H.264 8 位四管线行缓冲逐路对齐、`kCmdStart` 端口就绪等待与 VBR 档位处理，`640×480` 等中小分辨率 `H.264` 硬件编码不再出错（PR #160，作者 `bigshezhang`）；完善 Metal 设备能力查询与签名选择器检查（PR #154）、函数属性类返回（PR #155）、纹理危险追踪模式（PR #156）、块状纹理布局协议（PR #157）与资源组归属记录（PR #158，作者 `EnglandLobster`）。
 - **开机选单看门狗与无损升级链路**：修复停留在图形化开机菜单的工具子页时不再喂狗导致的 32 秒强制重启；`tools/install update` 现支持在保留全部个人数据、系统卷、Android 与 Ubuntu 的前提下自动检测 `stage0` 或板级 UEFI 变化并安全重挂 `boot_a`（先将 RAM 安装环境停泊进 `boot_a` 并用 `fastboot boot` 临时试跑校验 PMIC SDAM2 启动守卫计数清零，再写入 `boot_a` 并做全分区 SHA-256 读回校验，升级 UEFI 类修复从此告别重装）。
-- **256 GB 机型与自定义分区、`AGENT-INSTALL` 文档**：安装器放开 256 GB UFS（12 GB / 16 GB 内存，可用 `--disk-gib 256` 或 `--disk-sectors`）及自定义 Android / Linux 分区大小（`--android-gib` / `--linux-gib`）；新增中文 [AI Agent 安装契约](docs/AGENT-INSTALL.md)，用户把一行指令交给 AI 编程助手就能在逐项确认配置后引导完成构建、安装、升级与恢复。
+- **256 GB 机型与自定义分区、`AGENT-INSTALL` 文档**：安装器放开 256 GB UFS（12 GB / 16 GB 内存，可用 `--disk-gib 256` 或 `--disk-sectors`）及自定义 Android / Linux 分区大小（`--android-gib` / `--linux-gib`）；新增中文 `docs/AGENT-INSTALL.md` (现见 [INSTALL-RUNBOOK.md](docs/INSTALL-RUNBOOK.md))，用户把一行指令交给 AI 编程助手就能在逐项确认配置后引导完成构建、安装、升级与恢复。
 
 ## 0.7.0
 

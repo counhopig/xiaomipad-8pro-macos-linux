@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # IO80211Family / IOSkywalkFamily ABI of One Kernel Collection
 
-`26C62-mac17j.json` pins the exact arm64e C++ ABI that `Sm8750AirLink` (`drivers/soc/wifi/Sm8750AirLink/`) compiles against for one macOS kernel collection: the vtable slot counts, arm64e `IA + addr` PAC diversities, resolved target symbols, `OSMetaClass` instance sizes, pure-virtual signatures, linked symbols, and `APPLE80211_M_*` event codes for `IO80211Family`, `IOSkywalkFamily`, `IONetworkingFamily`, and `corecapture`.
+`26C62-mac17j.json` records provenance, class ABI and linked symbols for Sm8750AirLink. Apple80211 events live in source headers.
 
-It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tooling/awdl-abi.py` reads: for the six IO80211 classes Sm8750AirLink subclasses and the four bases the generated headers declare (`IOEthernetController`, `IOSkywalkInterface`, `IOSkywalkNetworkInterface`, `IOSkywalkEthernetInterface`), the bundle, vtable address point, instance size, slot list (`[address, PAC diversity, target symbol]`), base slot count and pure-virtual slots; and the pinned addresses of the linked symbols. `awdl-abi.py check-kc` re-derives every slot, diversity, target symbol and instance size of all ten classes from the pinned collection's chained fixups and metaclass constructors, so the manifest is that collection's data. The C++ declarations under `pure_slots` are the one part the collection does not carry (those slots point at `___cxa_pure_virtual`); `check-object` holds the compiled subclasses to their slot counts and diversities. Generated C++ ABI headers (`AppleController26C62.h`, `AppleAwdlProtocol26C62.h`, and `AppleInfraProtocol26C62.h`) are build outputs produced by `drivers/soc/wifi/tooling/awdl-abi.py header` and are never hand-edited out of sync with the manifest.
+The hierarchy contains six IO80211 classes. The build checks three direct subclasses (Controller, Interface and Infra) and resolves their imports together with Skywalk queues.
 
 | Field | Value |
 | --- | --- |
@@ -22,7 +22,11 @@ It holds **numbers and symbol names only**, and only what `drivers/soc/wifi/tool
 - `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C62.h`, `AppleAwdlProtocol26C62.h`, and `AppleInfraProtocol26C62.h` from the pinned manifest.
 - `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the ten classes differ from `26C62-mac17j.json`.
 - `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, or 690), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
-- `awdl-abi.py check-imports [--abi DATA.json] [--descriptor KEXT.json] KC.bin OBJ1.o [OBJ2.o ...]`: verifies every undefined external symbol resolves uniquely in `KC.bin` (or `Sm8750WifiRadio.h` sibling exports from `Sm8750Wifi`).
+- The import check uses the replacement kernel, base collection and four compiled objects.
+
+```sh
+awdl-abi.py check-imports --descriptor drivers/soc/wifi/Sm8750AirLink.json --kernel kernel.macho KC.bin Sm8750AirLinkController.o Sm8750AirLinkInterface.o Sm8750AirLinkInfra.o Sm8750SkywalkQueues.o
+```
 - `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
 
 **Never carry slot numbers across macOS seeds.** Rebuild `26C62-mac17j.json` for a new donor collection; the gates are designed to fail loudly if the collection changes.

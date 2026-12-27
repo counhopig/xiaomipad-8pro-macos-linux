@@ -1,25 +1,33 @@
-<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.1 -->
+<!-- SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1 -->
 # 小米平板 8 Pro（`piano`）原生 macOS 27.3 快速上手指南（How to Start）
 
 [English](HOW-TO-START.en.md)
 
 本指南介绍如何在 **x86_64 Linux + Docker** 上构建小米平板 8 Pro（`piano`）的 macOS 27.3 镜像、预览分区布局，以及在已安装的平板上切换系统和测试外设。
 
-> **全新安装和重装目前仅支持预览。** 预览会临时启动 RAM 维护环境，不写入分区，也不会生成可用于恢复的完整备份。恢复原厂布局会清空数据，请另存个人文件和同一 Android 版本的原厂分区备份。
+[许可](../LICENSE) `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1` 适用于 counhopig 指定原创与无其他许可的独立原创。组合分发须同时满足所有条件，限非商业使用，禁止捕获。项目排除 Anthropic 和 Claude 工具。上游逐文件 SPDX 与配套声明优先。
+
+```text
+Fastboot → Android A (ADB) → Fastboot → backup check → GPT → build → verify
+  fresh / reinstall → preview → STOP
+  existing → update preview → approval → update → trial if re-hook → cold boot
+```
+
+先核实解锁、A 槽、个人备份和完整原厂备份，再按[操作手册](INSTALL-RUNBOOK.md) Phase 0–3 操作。新装与重装仅预览。
 
 ---
 
 ## 1. 默认账户与内置工具
 
-本仓库默认构建的 macOS 27.3 桌面镜像包含以下默认配置：
+无自定义配方的新 Data 默认自动登录。首次登录立即改密并核对自动登录设置。
 
 | 项目 | 默认值 | 说明 |
 |---|---|---|
 | 默认管理员账户 | **`admin`** | 属于 `admin` 管理员组，默认开启自动登录 |
 | 默认密码 | **`admin`** | 首次进入系统后请在「系统设置 → 用户与群组」及时修改 |
-| 默认本机名 | `Xiaomi Pad 8 Pro (XXXX)` | 首次启动自动按 Wi-Fi MAC 后四位生成，可在「关于本机」修改 |
+| 设备名称 | `Xiaomi Pad 8 Pro (XXXX)` | LocalHostName 为 `Xiaomi-Pad-8-Pro-XXXX`。后缀取 Wi-Fi MAC 末四位，缺失时由 UUID 派生。 |
 | 触屏方向参数 | `piano-touch-flip=2` | 已内置于 `piano` 的 `BOOT.BIN`，适配 BOE 面板（`gpio100=1`） |
-| 菜单栏状态工具 | **`PianoStatus.app`** | 显示 CPU/内存/网速/快充功率与协议/双电池功耗/温控，内置充电上限与旁路切换、一键 Metal V1/V2 切换、旋转锁定及重启到 Android/Fastboot |
+| 菜单栏状态工具 | **`PianoStatus.app`** | 显示 CPU/内存/网速/快充功率与协议/双电池功耗/温控，内置充电上限与旁路切换、[TurnipMetal 状态显示](METAL.md)（只读）、旋转锁定及重启到 Android/Fastboot |
 | 外设与传感器检测 | **`HardwareDiag.app`** / `hardware-diag` | 图形界面提供光照、加速度计方向与霍尔读数，支持触控、按键、显示、音频回放、Wi-Fi 和 BLE 交互测试。命令行提供快照、Metal 自检和存储测速。 |
 
 > 如需在构建阶段自定义账号、密码或预装文件，可通过 `--recipe /path/to/recipe.toml` 覆盖默认值。
@@ -29,9 +37,7 @@
 ## 2. 宿主机与平板准备
 
 ### 2.1 宿主机（x86_64 Linux）
-- **CPU / 内存 / 磁盘**：建议 ≥ 8 核、≥ 16 GB RAM、至少 80 GB 可用空间，已开启 `/dev/kvm`。
-- **必备软件**：`git`、`docker`（当前用户在 `docker` 组）、`python3`、`fastboot`、`adb`、`liblzfse`、`qemu-system-x86`、`mtools`。
-- 将 `tools/installer/70-piano-macos-installer.rules` 安装到 `/etc/udev/rules.d/`，重载 udev 并重新连接 USB。没有 `plugdev` 时改为当前用户所属的专用设备组。
+需要 x86_64 Linux、可读写 KVM、Docker、Python 3.12+、file、adb 和 fastboot。建议 8 个 CPU，首次预留 75 GiB，已有磁盘镜像时 25 GiB，Docker 未缓存再加 8 GiB。
 
 ### 2.2 外部输入文件（本地提供 Apple 和小米固件）
 在宿主机仓库外部准备输入目录（例如 `~/piano-macos/inputs/`）：
@@ -61,60 +67,24 @@
 
 ## 3. 纯 Linux 构建
 
-下例使用实测 512 GB 机型的 124552192 个 4096 字节扇区，为 Android 留出 16 GiB。请按本机 GPT 设置扇区数，构建和安装使用相同布局。诊断镜像启用开发调试接口，仅用于受控环境。
+使用[操作手册](INSTALL-RUNBOOK.md)的变量和设备核对步骤。容量不明时在打包前运行 RAM 安装器检查。下列命令需要核实过的扇区数和 Android GiB。bundle 自动注入 desktop 的持久化、ESP 和持续运行参数。
 
-```bash
-export SERIAL=YOUR_FASTBOOT_SERIAL  # 替换为 fastboot devices 显示的序列号
-export LD_LIBRARY_PATH=$HOME/.local/lib   # 若 liblzfse 装在 ~/.local/lib
-
-# 1) 仅构建零写入诊断镜像（RAM boot.img，不改分区）
-python3 tools/build collection --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano
-python3 tools/build boot --inputs ~/piano-macos/inputs --output ~/piano-macos/out-piano \
-  --development --reset-after 60 --boot-arg piano-reset-to=bootloader
-
-# 2) 构建完整 android-macos 持久化安装包（约 22 GiB）
-python3 tools/build bundle \
-  --inputs ~/piano-macos/inputs \
-  --output ~/piano-macos/out-piano \
-  --layout android-macos \
-  --disk-sectors 124552192 \
-  --android-gib 16
+```sh
+python3 tools/build bundle --inputs "$INPUTS" --output "$OUT" --layout android-macos --disk-sectors "${DISK_SECTORS:?}" --android-gib "${ANDROID_GIB:?}" &&
+python3 tools/build-support/release_manifest.py verify "$OUT/bundle-android-macos"
 ```
 
-产物位于 `~/piano-macos/out-piano/bundle-android-macos/`。
+## 4. 选择操作
 
----
+仅预览新装或重装，不得逐条执行计划。已有系统按[升级](INSTALL.md#升级)单独确认。USB 重新枚举后核对序列号，WSL 需从 Windows 另查 usbipd。
 
-## 4. 预览 Android 与 macOS 双启动布局
-
-### 4.1 连接平板并预览
-将平板重启至 Fastboot（`fastboot devices` 确认序列号 `"${SERIAL:?Set SERIAL first}"` 与 `current-slot: a`），先运行只读预览：
-
-```bash
-python3 tools/install \
-  --serial "${SERIAL:?Set SERIAL first}" \
-  --bundle ~/piano-macos/out-piano/bundle-android-macos \
-  --layout android-macos \
-  --android-gib 16 \
-  --work ~/piano-macos/install-piano
-```
-
-在这台 512 GB 样机的预览中，LUN0 前 33 个分区保持不变。第 34 个分区 `userdata` 预留 16 GiB，后续为 `macos_esp`（1 GiB）、`macos_nvram`（8 MiB）和 `macos`（约 444 GiB）。请以本机实际布局为准。
-
-### 4.2 预览后停止
-
-小米引导程序曾在通过 Fastboot 传输约 21 GiB 的 `disk.sparse` 时断连，旧流程此前已清空数据。目前 `blkstream` 流式传输已集成至 `tools/install update`（用于已装系统在线替换 System 与 Preboot 卷并保留 Data），而全新安装和 `--keep-android-linux` 重装仍止于预览。不要逐条执行预览中的擦除或写入命令。
-
-安装器始终通过 Fastboot 在 RAM 中启动 v2 维护镜像。样机持久启动使用保留原厂内核和回滚索引的 v4 `boot_a`。RAM 中的 UEFI 试启动只能验证 UEFI 到 macOS 的路径。最终镜像的回读校验与断电冷启动需分别验证。
-
----
-
-## 5. 日常使用与快速热更新
+## 5. 日常使用
 
 - **切换系统**　在 UniXNU 的 5 秒倒计时内选 `Android`，只影响下一次启动，默认系统仍为 macOS。也可以从 PianoStatus 请求下一次启动的系统。通过 `PianoStatus.app` 与 `PianoBootMailbox`（PMIC `PPID 0x071:0x48`）切换至 Android（A 槽）与 `Fastboot` 均已实机验证通过。
 - **交互测试**　从「应用程序」打开 `HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
-- **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。
-- **更新**　使用相同布局重建安装包，按[升级说明](INSTALL.md#升级)预览并执行 `tools/install update`。系统卷一致时仅更新 ESP；跨版本升级时自动经 `blkstream` 替换 System 与 Preboot 并保留 Data 卷（禁止降级）。
+- **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。 即使退出码为 0，也要检查 `hardware-diag --json --bench` 输出中的 `metal_test` 和 `storage_bench`。
+- **Wi-Fi 省电**　默认 `sm8750-wifi-ps=1`。用 `sysctl machdep.sm8750_wifi_ps` 查看运行时设置。
+- 按预览分别判定系统替换和引导重建。保留 LUN0 布局和 Data，单独检查 LUN4 A 槽成功标志。
 
 ---
 
@@ -135,21 +105,24 @@ python3 tools/install \
 
 #### 全协议快充与电荷泵策略
 
-**`piano` 日用构建默认启用主动充电控制**（`piano-power-policy=1`，9 V PPS / Fixed PD Buck 与 OS4 `0x2003` 智能旁路供电），并将 SC8541 2:1 电荷泵（`piano-power-cp=1`）保留为 opt-in 以避免第三方 PPS 充电器掉压循环。原厂 OS4 板级初始化写入（`0x201c=1`、`0x201a=OTG_CFG`、`0x201b=0x708`）已通过 `McaBoardConfig` 从 `cpBootOn` 解耦，`piano-power-policy=1` 下即可完成初始化（`PianoChargePolicy.BoardCfgDone=7`）。在断连、休眠、关机及温控/液检/双电芯告警触发时驱动自动回退并撤回提流请求。若需排查问题，可临时改用 `piano-power-policy=observe`（只读观察）或 `piano-power-policy=0`（关闭主动控制）。
+桌面启用 `piano-power-policy=1`。`observe` 只提议，0 关闭。按源能力选 9 V PPS、泵不争用时最高 1.5 A 的 12 V 固定 PD、9 V 固定 PD 或 QC。电荷泵需显式 `piano-power-cp=1`，认证还需私有外部输入及准入。公开构建保持无密钥。见[构建](BUILD.md)与[充电保护](FAQ.md)。
 
-- **实机验证档位**：
-  - 电脑 USB-C（5 V Buck）：`4.61 V × 1.49 A ≈ 6.85 W`；
-  - 非 PD 5 V DCP 充电器：`4.60 V × 1.99 A ≈ 9.14 W`；
-  - 9 V Fixed PD（`0x21019`）：`9.01 V × 1.59 A ≈ 14.30 W`；
-  - 9 V PPS Buck（`0x21018`，3.5 s 续期）：`8.47 V × 2.49 A ≈ 21.07 W`；
-  - SC8541 2:1 电荷泵 + 并联 Buck（opt-in `piano-power-cp=1`，45 W 3 A PPS 充电器）：`9.28 V × 3.0 A`，合计输入约 `27–30 W`，双电芯净电流由 `-3,634 mA` 翻正至 `+3,598 mA`；
-  - HyperOS 4 MiPPS 67 W 认证引擎已集成（`0x2100f`/`0x21011`/`0x21013`，私钥文件 `mipps_keys_local.h` 严格保存在仓库外的构建目录，不会随代码分发；搭配原厂 5 针小米 A-to-C 线可协商至 67 W 档位）。
-- **状态与诊断**：SC8541 开启期间，`PowerTelemetryData` 与 `PianoStatus.app` 会合并上报 Buck 与电荷泵的合计输入功率，并在菜单栏弹窗中展示当前快充协议徽章（`MiPPS 2:1` / `PPS 2:1` / `PPS 9V` / `PD 9V` / `QC 9V`）、SC8541 芯片温度和双电芯电压。
-- `hardware-diag --json` 的 `power` 项在 `metrics.chargePolicy` 中提供 `mode`、`reason`、`ceilingMa`、`state`、`expectedMa`、`targetMa`、`inhibitedBy` 等字段，`metrics.mcaHandoverUnconfirmed` 记录本次启动是否出现过未确认交接。
+以下为 2026-12-27 在 16 GB / 512 GB `piano` 上以 `500a4b3a` 配套 TurnipMetal v0.17.0 桌面与启动镜像实测。
 
+采用含 10 个密钥的私有构建并显式开启 `piano-power-cp=1`，两款适配器均进入 MiPPS 2:1。默认无密钥，电荷泵默认关闭。
+
+`Sessions = 2` · `Faults = 0` · `StartDetachFails = 0`
+
+- 4.1 A 适配器协商 9.84 V / 4.10 A，双电芯 3096 + 3050 mA，最高 4398 mV，无 CV 误拒。
+- 6 A 适配器单轮摘要耗时 65 ms（`mipps-done v=1 id=0000a819 ki=2`），协商 9.90 V / 6.00 A（`BusOcpMa = 6500`）。80% 电量时输入 34.2 W（9.303 V × 3.680 A），电池峰值 5.952 A，热拔后正常回到 500 mA SDP。
 ### 相机与闪光灯检查
 
-`piano` 日用构建现已默认启用 `sm8750-torch=2` 与 `sm8750-camera=5`。闪光灯支持 `piano-torch on|off|flash <mA> <ms>`（常亮限 100 mA，硬件定时脉冲最高 400 mA）；相机已通过 `L1 → L2 → L3 → L5` 逐级实机验证（前后摄芯片 ID、RAW10 有界抓帧、1080p @ 30 fps Spectra TFE 980 硬件 ISP 0 丢帧、GT9764 自动对焦及退出后 4 GPIO 全 `No`），并由 `org.piano.camera.extension` 向 AVFoundation 暴露前后摄像头。在 `HardwareDiag.app` 或 `hardware-diag --json` 中可查看设备枚举与只读检查结果。
+`sm8750-camera=5` · `sm8750-torch=2` · `hardware-diag --json`
+
+- `piano-torch status`
+- `piano-torch on MA SECONDS` (10–100 mA / 10 mA, 1–300 s)
+- `piano-torch flash MA MS` (25–400 mA / 25 mA, 10–300 ms / 10 ms, 1 s cooldown)
+- `piano-torch off`
 
 ### 芯片短时测试
 
@@ -164,6 +137,8 @@ python3 tools/install \
 CPU 命令先后测单线程和八线程，每段 5 秒。STREAM 报告有效内存带宽。FP32 命令校验输出后给出 GPU 执行时间 `gpu_ms` 和包含主机提交与等待的 `commit_wait_ms`。这些短测无法代表持续性能，也没有调用 NPU。
 
 ### 官方键盘盖的触控板手势
+
+`piano-keyboard-backlight=50` (0–100) · `piano-keyboard-backlight-idle=30` (0–3600 s)。0 秒禁用超时，按键或触控恢复所选亮度。触控板最多三槽。
 
 1. 暂时断开其他鼠标和触控板。接好键盘盖，在 `HardwareDiag.app` 的「键盘盖、触控板与按键」页移动一下指针。检查 `Trackpad driver` 和 `Last touch`。前者显示是否观察到系统驱动，后者记录最近触摸时主机是否已读取多点设备的几何信息或启用数据流。
 2. 进入「触控与手势」，点「清空画布」。把指针移入画布，抬起全部手指。两指从触控板中部一起竖向滑向底边，再反向滑回。抬手后再试张开和捏合。另开一个长网页重复竖向滚动，观察底边附近页面是否停住、指针是否开始移动。
@@ -202,13 +177,4 @@ CPU 命令先后测单线程和八线程，每段 5 秒。STREAM 报告有效内
 
 ## 6. 恢复原厂 Android
 
-保留安装工作目录内的 `backup/gpt.bin` 和 `backup/android/{boot_a,init_boot_a,vendor_boot_a}.img`。先核对这些备份与当前 Android 版本，再进入 Fastboot 预览恢复计划。
-
-```bash
-python3 tools/install restore-android \
-  --serial "${SERIAL:?Set SERIAL first}" \
-  --bundle ~/piano-macos/out-piano/bundle-android-macos \
-  --backup ~/piano-macos/install-piano/backup
-```
-
-上面的命令仅预览。执行恢复需追加 `--erase-android`，将销毁现有数据与 macOS 布局。恢复 GPT 和启动分区无法撤销 OTA 对 `super` 的更改。请先核对原厂系统版本与备份是否匹配。
+完整保留 `$WORK/backup`、版本和用户文件副本。回到已解锁 Fastboot A 槽，确认序列号，按[恢复](INSTALL.md#恢复)先预览。擦除需要另行授权。

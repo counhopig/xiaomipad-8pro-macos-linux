@@ -5,6 +5,53 @@
 
 > This repository uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 1.4.0
+
+2026-12-27
+
+### Graphics and display
+
+[TurnipMetal v0.17.0](https://github.com/yzddmr6/onepluspad-2pro-macos/tree/8ba1bacd308cd8c9f370867ffa0f331450a854c4) · macOS `26C62`
+
+Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17.0 desktop and boot images at `500a4b3a`.
+
+- **One signed bundle**. `TurnipMetal.bundle` loads `libAdrenoCompiler.dylib` out of process. Metal 4 encoders, indirect command buffers (ICB), 8×8 SIMD-group matrices and hazard tracking share a pinned Mesa backend. LLVM 21.1.8 runs optimization passes. Shared textures and events synchronize CPU, compositor and encoder access. Truncated shader data is rejected before upload.
+- **Adreno 830**. WindowServer owns ring 0 and preempts the three application rings. Applications share GPU time. The governor uses the panel deadline and honors thermal limits on touch pre-wake. The tablet reported six GPU cores, 11520 MiB of memory with a 1536 MiB WindowServer reserve, 1100 MHz DCVS and ACD enabled. Slumber wake took 5.57 ms.
+
+`AGXAccelerator` · `MetalPluginName = TurnipMetal` · `MetalPluginClassName = TurnipMetalDevice` · `gpu-core-count = 6` · 11520 MiB GPU / 1536 MiB WindowServer · DCVS 1100 MHz · ACD on · Slumber 5.57 ms.
+
+`/opt/piano/libexec/piano-metal-probe` · `system` PASS · `surface-sync` PASS (0/8) · `tg-barrier` PASS (0/22, ≤32 KiB) · `pass-hazard` PASS (0/4) · `fp32` 2654–2690 GFLOPS.
+
+`Sm8750Dpu` completed 2515/2515 UBWC flips at 3200×2136 @ 120.0 Hz with zero underruns, late latches or SMMU faults. One early-boot GPU page fault caused no hang or reset and did not recur during probes. Host tests build and run unit tests for the conformance harness and check shader syntax when `clang++` is available. They do not execute `Metal4.mm` or `IndirectCommands.mm`. On-device Metal 4 and ICB coverage and pressure testing are ongoing.
+
+- **Credit**. Thanks to [@Row-hj](https://github.com/Row-hj) for [PR #1](https://github.com/counhopig/xiaomipad-8pro-macos-linux/pull/1) (`edc3a84a`) on indexed draws, Stencil8, Depth16Unorm and copy bounds. Follow-up `8d202b82` tightened D16 blits, stencil binding and compressed mip checks. Both fixes landed on the legacy Metal V2 path before TurnipMetal superseded it.
+
+### Six GPU recovery and accounting fixes
+
+1. Recover when abandoned jobs occupy multiple rings and prevent a live queue from running.
+2. Bound suspend drain even when residency rules block the usual busy probe.
+3. Clamp small working-set budgets before subtracting the desktop reserve to avoid unsigned wraparound.
+4. Briefly stop refilling ring 0 and let live desktop work finish before resetting abandoned application rings.
+5. Follow event and IOSurface dependencies through emitted, queued and chained producers for both CPU and GPU waiters. Recheck demand before resetting.
+6. Separate retirement from switches. Check the original ring and fence again after stopping the GPU, so a late completion or switch to WindowServer cannot fault the new owner. Replay unaffected work.
+
+### Charging and peripherals
+Both adapters entered MiPPS 2:1 on a private ten-key build with explicit `piano-power-cp=1`. The default is keyless with the pump off.
+
+`Sessions = 2` · `Faults = 0` · `StartDetachFails = 0`
+
+- The 4.1 A adapter negotiated 9.84 V / 4.10 A. Cells reached 3096 + 3050 mA and up to 4398 mV without false CV rejection.
+- The 6 A adapter finished the single-pass digest in 65 ms (`mipps-done v=1 id=0000a819 ki=2`) and negotiated 9.90 V / 6.00 A (`BusOcpMa = 6500`). Input reached 34.2 W (9.303 V × 3.680 A) at 80% charge with 5.952 A peak battery current. Hot unplug returned cleanly to 500 mA SDP.
+- `tools/build` selects external `$INPUTS/mipps_keys_local.h` and mounts it read-only for power compilation. Private objects, collections and caches use 0600 and boot payloads 0400.
+- **PianoPower** uses the actual pack float voltage with 20 mV tolerance during constant-voltage taper. Thermal float reductions preserve bypass through sleep. `floorSync` reads back the idle 100 mA input current limit (ICL). Late acknowledgements remain subject to rollback. OS4 `grouped-list` is diagnostic only.
+- **PianoKeyboard** measures elapsed time after input and wake replay. The official cover stayed lit until the 30-second idle timeout on hardware. **Sm8750Dwc3** protects enumeration and resume during charger transitions and repeated suspend. Role polling is capped at 250 ms when SPI 133 is unavailable or when wall-idle is enabled and the port is idle, unconfigured or link-asleep. Empty ports and eligible chargers normally debounce for 500 ms. Unconfigured PD can enter wall-idle directly.
+
+### Installation and upgrades
+
+- [Quickstart](docs/HOW-TO-START.en.md) and the [agent runbook](docs/INSTALL-RUNBOOK.en.md) cover backups, previews and redacted diagnostics. `tools/piano-doctor.py` requires GPU and Wi-Fi firmware. Fastboot can identify the SKU only from exact stock userdata lengths. For resized partitions, including 192 GiB on a 512 GB tablet, use RAM inspection with `--installer-image` before building.
+- For an [existing installation](docs/INSTALL.en.md#upgrade), preview `tools/install update` with a matching layout. If disk size, System UUID, root code and boot components agree, update the ESP with the same build’s `BOOT.BIN` and `VERSION` without wiping macOS or Data. The read-only Project overlay replaces the Metal V2 extensions. `piano-project-links` migrates recognized legacy startup scripts and keeps local edits intact. Do not swap individual plug-ins.
+[License](LICENSE) `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1` covers marked and otherwise unlicensed standalone originals by counhopig. Combined distributions must meet all applicable conditions, including noncommercial use and No Capture. Project policy excludes Anthropic and Claude tools. Upstream file SPDX and sidecars take precedence.
+
 ## 1.3.3
 
 2026-12-26
@@ -334,7 +381,7 @@ A fix release: resolves the kernel panic triggered when pairing BLE mice and Cla
 - **Kernel crash on Bluetooth mice and keyboards (#140, #159)**: once `0.7.0` fixed WCN7860 ATT MTU negotiation, BLE mice finally completed GATT HID setup—only to hit the same instant reboot when spawning `AppleUserHIDDrivers` as Classic BT 3.0 mice (#140). The cross-compiled XNU kernel lacked compiler-emitted signed Block descriptor handling, so when Apple's `IOHIDFamily.kext` passed a `ptrauth_key_asda`-signed descriptor into `_Block_copy` / `_Block_get_descriptor`, the kernel dereferenced the raw pointer and took an immediate data abort. Importing `lateautumn233`'s signed macOS Block descriptor fix resolves crashes on both Classic HID and BLE HOGP mice and keyboards.
 - **Metal bridge and 640×480 video encoding**: aligned per-pipe 4-pipe AVC 8-bit line scratch buffer sizes, gated bitstream queueing on `kCmdStart` port acknowledgements, and kept VBR on stage 2 in `Sm8750Video` so `640×480` H.264 hardware encoding works cleanly (PR #160, by `bigshezhang`), and completed Metal unsupported capability/selector checks (PR #154), function attribute classes (PR #155), texture hazard tracking reporting (PR #156), block texture layout registration (PR #157), and resource group membership (PR #158, by `EnglandLobster`).
 - **Boot picker watchdog and lossless `boot_a` upgrades**: kept feeding the Gunyah watchdog inside the graphical boot picker's Tools submenu instead of timing out after 32 seconds; `tools/install update` now checks `stage0` and board UEFI alongside the ESP and automatically re-hooks `boot_a` (backing up old `boot_a`, parking the RAM installer during a PMIC SDAM2 `fastboot boot` trial check, flashing with full SHA-256 readback verification, and rolling back both ESP and `boot_a` on failure) so UEFI updates no longer require wiping and reinstalling.
-- **256 GB support, custom partition sizing, and AI agent guide**: added 256 GB UFS disk sizing (`--disk-gib 256` / `--disk-sectors`, verified with 12 GB / 16 GB RAM) and custom `--android-gib` / `--linux-gib` partition allocations; added the Chinese [AI agent install and upgrade guide](docs/AGENT-INSTALL.md) so users can point an AI coding assistant at a single URL to walk through building, installing, upgrading, and recovery safely.
+- **256 GB support, custom partition sizing, and AI agent guide**: added 256 GB UFS disk sizing (`--disk-gib 256` / `--disk-sectors`, verified with 12 GB / 16 GB RAM) and custom `--android-gib` / `--linux-gib` partition allocations; added the Chinese `docs/AGENT-INSTALL.md` (now [INSTALL-RUNBOOK.en.md](docs/INSTALL-RUNBOOK.en.md)) so users can point an AI coding assistant at a single URL to walk through building, installing, upgrading, and recovery safely.
 
 ## 0.7.0
 

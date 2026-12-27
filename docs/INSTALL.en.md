@@ -36,16 +36,26 @@ The test tablet disconnected during a roughly 21 GiB sparse disk transfer after 
 
 ## Upgrade
 
-Keep the original installation directory and set `WORK` to a fresh directory. Build the same layout and preview the update.
+Preserve the original `WORK` and set `UPDATE_WORK` to a fresh empty directory and `OUT` to the matching build output. Add `--execute` only after separate approval of the preview. Verify stock backups independently because update does not read the original backup.json.
+
+For a compatible `26C62` installation, keep `EFI/DARWIN/BOOT.BIN` and `EFI/DARWIN/VERSION` from one build together. The installer records the embedded Project digest as `project_sha256`. The new read-only `/System/Library/Extensions` overlay supplies TurnipMetal on the next boot. `piano-project-links` migrates known unmodified startup scripts and preserves customized files. This path keeps Data intact. Check the preview for changes to System, Preboot or `boot_a` before authorizing any writes.
 
 ```sh
 python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
-  --work "$WORK"
+  --work "$UPDATE_WORK"
 ```
 
-The preview inspects the live APFS store on the tablet, compares the System volume UUID and `root_code_sha256`, and reports whether the system volumes or `boot_a` need updating. When the installed system matches, `--execute` updates only the ESP boot files. When moving to a newer macOS build (for example `26C5035r -> 26C62`, or repairing with `--reinstall-system`), the installer streams the new System and Preboot volumes into free blocks over the RAM installer's `blkstream` channel, drops page caches and verifies SHA-256 readback before committing the new APFS checkpoint, and leaves the Data and VM volumes, accounts, GPT, and boot menu untouched (`BOOT.PREV.BIN` is removed because it targeted the replaced system). Upgrades are tracked by the `UPDATE.TXN` crash-recovery state machine, which binds `original_esp` digests and APFS checkpoint `xid`, descriptor block, and superblock SHA-256 proofs (verifying post-commit readback before recording `SYSTEM_COMMITTED`); on interruption or trial-boot failure it performs transactional ESP rollback (plus closed-loop `boot_a` readback when `boot_a` was rewritten) before clearing `UPDATE.TXN`. Do not downgrade to an older macOS build with `update`, as a Data volume used by a newer macOS may not be compatible with an older one.
+Make two independent decisions for a new transaction. A System UUID or `root_code_sha256` mismatch or `--reinstall-system` requests System/Preboot replacement via RAM Linux blkstream. Metadata and bitmap checks before commit and superblock and block-0 checks after commit do not verify every data page. Preserve Data, VM and LUN0 layout. Never downgrade.
 
-A change to Stage 0 or board UEFI requires backing up and rebuilding v4 `boot_a` with the Android kernel. A torn `boot_a` from a power cut is reported cleanly in preview and can be recovered with `--execute` only from an intact `--android-backup`. A layout without Android can receive an ESP-only update when `boot_a` already matches. The trial boots `uefi-esp.img` from RAM and checks for six zero guard bytes in PMIC SDAM2. The installer verifies the entire `boot_a` by readback and marks slot A successful in `/dev/sde` GPT via `boot_slot.py` (staging base64 sectors in `/run` under `umask 077` with byte-length and SHA-256 verification, and writing `/run/installer-hold` to halt reboot if rollback cannot be verified). These checks leave final cold boot unverified. Test macOS, Android and slot A separately.
+**Storage gate before approving `tools/install update --execute`.** If the preview calls for System replacement, check `df -B1 "$UPDATE_WORK"` on the host and `stat -c %s "$OUT/bundle-android-macos/disk.sparse"` for the selected bundle (adjust the layout path). Require free bytes on the `$UPDATE_WORK` filesystem **strictly greater than the logical size of `disk.sparse` plus overhead** for staging, backups and filesystem metadata. Stop if you cannot confirm this margin. The installer writes `PREPARED` before its own space check.
+
+Matching boot components (`boot_a: unchanged`) skip trial and flash even after System replacement. Stage 0 or UEFI changes may report `re-hook required` and need matching Android v4 input. Existing layouts without Android require matching boot components. If both decisions are unchanged, only ESP payloads change apart from slot marking.
+
+Only a re-hook trials `uefi-esp.img` in RAM with a 180-second reset to bootloader. Require the installer verdict covering six cleared SDAM2 guards and a complementary two-byte ACK with bit 7 set and the fresh 1–127 nonce. Only then may boot_a be written and fully read back. Inspect, USB enumeration or zero guards alone cannot establish success.
+
+Every completed update requests a slot-A success mark. This may modify GPT attributes and CRCs on LUN4 `/dev/sde`. Check warnings and slot flags on the next Fastboot return. Never force a reboot through `/run/installer-hold`. Verify cold boot separately.
+
+After an interrupted update keep the same bundle, original menu, `$UPDATE_WORK/update-backup/<timestamp>/`, logs and `EFI/DARWIN/UPDATE.TXN`. Preview update again with the same bundle and follow transaction proofs. Never use legacy resume or edit state. New ESP components may remain after System replacement. Timeout can leave a trial menu. A boot_a mismatch triggers a verified restoration attempt. A torn image may require intact `--android-backup`. Neither rollback nor return to Fastboot is guaranteed.
 
 ### Reinstalling macOS only
 
@@ -53,7 +63,7 @@ Use `install --keep-android-linux` with the existing layout and matching stock b
 
 ```sh
 python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
-  --work "$WORK" --layout android-macos --keep-android-linux \
+  --work "$WORK" --layout android-macos --android-gib "$ANDROID_GIB" --keep-android-linux \
   --android-backup /path/to/matching-stock-triplet
 ```
 
@@ -61,7 +71,7 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 ### Where the backups are
 
-These entries describe existing installation directories and update backups. A preview does not generate them. Keep the full work directory on the host and keep device identities and images private.
+Keep the original `$WORK/backup` intact including `backup.json`, `table.txt`, `gpt.bin` and `android/{boot_a,init_boot_a,vendor_boot_a}.img`. Doctor takes its parent. Back up personal files separately. Digests do not establish serial, disk GUID, protected prefix, partition table identity or Android origin.
 
 | Location | Contents | When it is used |
 | --- | --- | --- |
@@ -83,7 +93,7 @@ Record slot state and partition layout. The boot menu, macOS health check and An
 
 ### Installation stopped midway
 
-Keep the original bundle, `WORK` and logs. Preview `resume` and check the tablet, GPT and bundle against the saved plan. The installer refuses a pending large disk transfer or a standalone v2 `boot_a` rewrite. Review remaining actions only after the saved state shows the system disk transfer completed. The original fresh installation uses `--erase-android` and the keep-data reinstall uses `--execute`. Never edit saved progress to bypass checks.
+Legacy resume below requires a matching device, state, bundle and GPT with the ESP, NVRAM and system transfer prefix verified complete. It cannot finish missing large transfers. Keep mode uses `--execute` and destructive mode requires `--erase-android`. Never resume an interrupted update this way.
 
 ```sh
 python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
@@ -92,12 +102,13 @@ python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android
 
 ### Restore Android
 
-Preview the restore below. Recovery erases `userdata` and `metadata`, restores GPT and writes the stock boot triplet (rebuilding the stock table via `layout.stock()` if the saved backup already contains macOS partitions, returning full `userdata` capacity and preserving hex partition flags). Verify the serial, disk GUID, stock GPT, boot triplet and current system version before adding `--erase-android`. Size and digest checks cannot establish OTA compatibility. Recovery leaves `super`, `vbmeta`, `vbmeta_system` and `dtbo` untouched.
+After checking Android A, return separately to unlocked bootloader Fastboot and recheck the serial. This read-only preview erases nothing. Direct `--installer-image` bypasses bundle digest checks and needs independent verification.
 
 ```sh
-python3 tools/install restore-android --serial "$SERIAL" \
-  --installer-image /path/to/installer.img --backup /path/to/original-work/backup
+python3 tools/install restore-android --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --backup "$WORK/backup"
 ```
+
+Only after checking the stock build and full backup and receiving separate authorization does adding `--erase-android` erase userdata and metadata and restore stock GPT and the A-slot triplet. Never rewrite slot B, super, vbmeta, dtbo or calibration data or relock the bootloader.
 
 ### Switching across systems
 

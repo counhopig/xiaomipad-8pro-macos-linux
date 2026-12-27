@@ -16,7 +16,7 @@ Iris VPU 3.5 hardware video decode and encode driver for SM8750 (`piano`), servi
 | `sm8750-video` | `6` (desktop via `tools/build`; `0` skips probe) | Progressive bring-up level (`1..6`) |
 | `sm8750-video-vt` | `1` (desktop via `tools/build`; `0` off) | Enable VideoToolbox service integration |
 | `sm8750-video-cc` | `1` | Enable video clock-controller handling |
-| `sm8750-video-carveout` | `0` | Use carveout arena mode |
+| `sm8750-video-carveout` | `0` | Request a read-only survey of the first 32 bytes at firmware carveout 0x9c300000 |
 | `sm8750-video-unload` | `1` at level `4`, else `0` | Unload firmware after level-4 check |
 
 ## Key Files

@@ -12,14 +12,14 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [kernel-build.lock.toml](kernel-build.lock.toml)
 - [kernel.lock.toml](kernel.lock.toml)
 - [keyboard.lock.toml](keyboard.lock.toml)
-- [metal-v2.lock.toml](metal-v2.lock.toml)
-- [metal2vulkan.lock.toml](metal2vulkan.lock.toml)
+- [mesa.lock.toml](mesa.lock.toml)
+- [metal-compiler.lock.toml](metal-compiler.lock.toml)
 - [perf-benchmarks.lock.toml](perf-benchmarks.lock.toml)
 - [piano-peripherals.lock.toml](piano-peripherals.lock.toml)
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml)
 
-The builder pinned in kernel-build.lock.toml supplies its own locks for the XNU host toolchain and related build dependencies; Native Zero-Translation Metal V2 (Mesa `85fda3b` + Rust nightly) is pinned in metal-v2.lock.toml, and Turnip V1's metal2vulkan and Rust nightly toolchain are pinned independently in metal2vulkan.lock.toml.
+The builder in kernel-build.lock.toml pins the XNU host toolchain. TurnipMetal and its compiler plug-in share the revision in mesa.lock.toml and the patches in userland/metal/mesa. The three LLVM 21.1.8 source archives and their SHA-256 digests are pinned in metal-compiler.lock.toml.
 
 stock-license-status.lock.toml lists every bundled stock member, with its redistribution status. Unknown permission is not a license grant.
 

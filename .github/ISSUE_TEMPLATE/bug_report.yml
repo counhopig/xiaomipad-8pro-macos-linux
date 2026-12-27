@@ -30,7 +30,7 @@ body:
     id: version
     attributes:
       label: 系统版本与构建提交 / Release & Commit SHA
-      description: 终端执行 `ioreg -p IODeviceTree -n chosen -r -l | grep system-firmware-version` 并粘贴输出 / Output of `system-firmware-version` from `ioreg`
+      description: 提供系统版本和提交，未启动可填包版本、阶段与原因 / Give release and commit or bundle revision, failed stage and reason if unavailable.
       placeholder: xiaomipad-8pro-macos-linux 1.0.0 (<12-char-sha>)
     validations:
       required: true
@@ -94,12 +94,11 @@ body:
     attributes:
       label: 诊断日志与遥测输出 / Diagnostic Logs & Telemetry
       description: |
-        请粘贴故障时间窗口内的关键日志或子系统遥测（勿粘贴整份未裁剪的数万行日志）：
-        • 通用内核/系统日志：`sudo dmesg | tail -n 120` 或 `log show --last 5m --style compact`
-        • 安装/升级失败：`tools/install` 终端完整输出
-        • 显示/GPU：`ioreg -rn Sm8750Dpu -w0`、`sysctl machdep.sm8750_gpu_paged`
-        • 充电/待机：`ioreg -rc PianoPower -w0`、`ioreg -rc PianoPump -w0`、`sysctl machdep.sm8750_sleep`
-        • 触控/输入：`sysctl machdep.piano_touch_native`
+        仅提供脱敏片段、错误码。无法启动时说明阶段和原因。禁止提交私钥、MiPPS 头文件、带密钥产物、备份与设备身份。
+        Include selected redacted lines and codes only, or the failed stage and reason if unavailable. Exclude secrets, keyed products, backups and identities.
+        GPU · `ioreg -r -c AGXAccelerator -l | grep -E 'MetalPlugin(Name|ClassName)|gpu-core-count'`
+        充电 / Charging · `ioreg -rc PianoPower -w0` (select relevant fields only)
+        安装 / Installer · failed operation and code, omit identifiers and private paths.
       render: text
     validations:
       required: true

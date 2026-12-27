@@ -6,7 +6,7 @@ CPU/GPU/DDR thermal governor, SCMI cpufreq controller, and PMIC/TSENS monitoring
 ## Role
 
 - Implements symmetric CPU cpufreq rate limiting (`Governor.h`, `Scmi.h`) while preserving `UTIL_EST` across preemptions.
-- Aggregates split-BCM DDR bandwidth votes via `drivers/common/include/Sm8750Bandwidth.h` (`Sm8750BandwidthVotes` lives in `drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h`, with `idle_ddr_level = 5` in `boards/piano/board.toml`).
+- Reports per-domain frequency-derived bandwidth through the `drivers/common/include/Sm8750Bandwidth.h` API. The shared [Sm8750BandwidthVotes.h](../gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h#L50-L58) aggregator sums average rates with saturation and takes the highest peak subject to a floor. GPU memory settings in board.toml do not specify an idle DDR level.
 - Defaults to `allClusters = 0` (anonymous-namespace `allClusters` in `Sm8750Thermal.cpp`), locking utility/background thread groups onto the 6-core cluster to avoid 105 °C spikes while supporting macOS Low Power Mode caps.
 - Bridges junction/skin temperatures (`PmicAdc.h`, `Thermistor.h`) to macOS thermal notifications and exposes sysctls under `kern.piano_cpu.*` (`mode`, `all_clusters`, `fixed0_khz`, `fixed1_khz`, `cap0_khz`, `cap1_khz`; registered via `CPU_CTL` and `controls[]` in `Sm8750Thermal.cpp`).
 
@@ -14,7 +14,7 @@ CPU/GPU/DDR thermal governor, SCMI cpufreq controller, and PMIC/TSENS monitoring
 
 - `kern.piano_cpu.mode` (`cpuMode`) defaults to `2` (`0..2`).
 - `kern.piano_cpu.all_clusters` (`allClusters`) defaults to `0` (`0` restricts utility/background groups to the 6-core cluster; `1` allows all clusters).
-- `kern.piano_cpu.fixed0_khz`, `fixed1_khz`, `cap0_khz`, and `cap1_khz` default to `0` (uncapped/unpinned).
+- Zero `fixed0_khz` or `fixed1_khz` in fixed mode requests maximum subject to ceilings. Zero `cap0_khz` or `cap1_khz` adds no user ceiling.
 
 ## Key Files
 

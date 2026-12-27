@@ -1,8 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# The hard checks of CONTRIBUTING.en.md on every pull request: tools/pr-check on the pull request's own commits
-# (not GitHub's merge commit), with its description. The checker is the base branch's copy, so a pull request cannot
-# change the checks it is held to; each commit's tests/host-tests.toml still lists its tests. Host tests that need
-# local build inputs are skipped with a NOTE.
+# Pull requests check the head and body using the base script with a head fallback.
+# Pushes check the previous SHA (or HEAD~1) without a body. Each commit selects
+# affected tests from its own manifest. Missing inputs produce NOTE. Run release docs separately.
 name: pr-check
 on:
   push:

@@ -22,7 +22,7 @@ Architecture and current behavior: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `Ncm.h` | NTB16 writer and parser, NTB parameters, NCM request codes, the frame queue, portable |
 | `TxFifoPlan.h` | the TX FIFO layout of the IN endpoints in use (with the network function), portable |
 | `HidInput.h` | the input port's line protocol (K/C/P/R/?) and line framing, portable |
-| `SmmuStream.h` | SID 0x40 through a VA64 bypass context bank of the apps SMMU |
+| `SmmuStream.h` | SID 0x40. `sm8750-usb-smmu` 0 leaves routing intact, 1 bypasses and 2 uses the shared identity domain (desktop and managed handoff 6 default). Reclaim verifies the route. Bypass fallback is conditional. |
 | `UsbIdle.h` | the USB thread's wait tiers (busy / open / configured / no host), `console_pstore_follow` wakeup, and the core interrupt handler's decision, portable |
 | `UsbHandoff.h` | the controller hand-off to `Sm8750UsbHost`'s host mode (`sm8750-usb-handoff=1`): the platform function's asks and states, the USB thread's decision, portable |
 | `UsbCold.h` | the cold start (`sm8750-usb-cold`, default auto): the inherited state read and judged, then GDSC/clocks, stop, the rails (RPMh under Sm8750Gpu's DRV-2 lock), the eUSB2 repeater and the M31 PHY from this driver's own tables; the test hook (`sm8750-usb-cold-sim`) and the link watch, portable |
@@ -30,7 +30,25 @@ Architecture and current behavior: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `tests/` | host tests registered in `tests/host-tests.toml` (`usb-acm-rx`, `usb-ncm`, `usb-smmu-stream`, `usb-handoff`, `usb-log-cursor`, `usb-idle`, `usb-sleep`, `usb-hid-input`) |
 
 Build: `tools/build` (`boards/piano/kc-modules.txt`). `Sm8750Dwc3` is inert without `sm8750-usb`. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
-Battery and wall-charger handling: the USB thread's wait adapts to the link (`sm8750-usb-idle=0`: the old 1 ms loop) and uses `console_pstore_follow` deadline waits. `sm8750-usb-irq=1` is the **default** (`readArgs` in `Sm8750Dwc3.cpp`), routing SPI 133 through `drivers/common/irq/Sm8750Irq.h` and shared with host mode via `Sm8750UsbSpiMux` (`drivers/common/platform/UsbSpiMux.cpp`). `sm8750-dwc3-wall-idle=1` is also the **default** (set `=0` to roll back): consuming `0x2000c` `McaReadings.type`, it keeps `DCTL.RUN_STOP=0` on wall chargers, attaches `SDP/CDP` immediately, debounces `kRoleNonPdSink` for 1000 ms, holds `wall-idle` across wall-charger wakes with SPI 133 unmasked, and publishes read-only `sm8750-dwc3-wall-idle*` properties.
+## Charger changes and enumeration
+
+PianoPower validates same-generation MCA type (`0x2000c`) and UCSI
+presence before publishing the role. DWC3 feeds `UsbcRole` to `tick`.
+With `sm8750-dwc3-wall-idle=1` the gadget can release `DCTL.RUN_STOP`
+on chargers or empty ports. `UsbIdle.h` caps waits at 250 ms without
+leeway when enabled and idle, unconfigured or link-asleep, or whenever
+SPI 133 is unavailable. Earlier deadlines win. An active interrupt-driven
+link has a 1 s backstop.
+
+`Dwc3Gadget.h` debounces empty and eligible charger entry for 500 ms,
+resetting on role change or detach. Unconfigured PD can enter directly.
+A confirmed data host exits immediately. Non-PD exit requires 1000 ms.
+Host evidence (none, seen, traffic, fresh) belongs to an attachment
+generation. Fresh enumeration and resume override a conflicting snapshot.
+Old traffic cannot protect a previous attachment indefinitely.
+`sm8750-dwc3-wall-idle=0` disables this policy. `sm8750-usb-idle=0`
+separately restores 1 ms polling.
+
 Host mode: with `sm8750-usb-handoff=1` Sm8750UsbHost (levels 3/4 with `sm8750-usbhost-handoff=5|6`) may ask this driver to release
 the controller (the device controller stopped, its event interrupt masked, the USB thread parked) and to reclaim it (the clocks
 re-read, the whole takeover again); without it the controller is this driver's for the whole boot. The VBUS/session override store

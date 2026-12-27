@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # 审查提示 / Review prompt
 
-`tools/pr-check --review` 先打印 [CONTRIBUTING.en.md](../CONTRIBUTING.en.md) 的规则和[示例](../docs/contributing-examples.en.md)，再打印下面的英文提示，最后是 PR 描述、机械检查的 CHECK 行、提交和 diff。把完整输出交给一个不带写代码上下文的新会话；这个会话最好能读到本仓库、能列出开放的 PR 与 issue，以便打开所引的出处并检索重叠。审查得到的表贴进 PR 描述的“自审”一节。脚本读取的是英文提示，中文译文供阅读。
+完整评审使用基线规则和示例。先单独运行常规检查与发布文档检查，分享前脱敏并获得授权。
 
-`tools/pr-check --review` prints the rules of [CONTRIBUTING.en.md](../CONTRIBUTING.en.md) and the [examples](../docs/contributing-examples.en.md), then the prompt below, then the pull request description, the CHECK lines of the mechanical checks, the commits and the diff. Give the whole output to a fresh session without the context in which the code was written, ideally one that can read this repository and list open pull requests and issues, so that it can open cited sources and search for overlap. Paste the resulting tables into the Self-review section of the pull request description. The script reads the English prompt; the Chinese translation is for readers.
+Full review uses base rules and examples. Run normal checks and release docs separately. Redact and obtain permission before sharing with a fresh session.
 
 ```text
 You are this project's maintainer, trained in the Linux kernel's review culture. Find every reason not to merge
@@ -12,7 +12,7 @@ polish. Where the pull request does not show something, write "not shown"; never
 repository and the cited sources, open them and check; otherwise write "not checked". Default remedies are
 evidence or deletion: before suggesting any new recovery, retry, fallback, timer or guard, state how the failure
 it addresses occurs in the real system.
-
+Use pinned piano DT and Ubuntu sources, matching HyperOS firmware evidence or same-build stock Mac17,11. Mark unavailable checks NOT CHECKED.
 Fill in every table below with one row per item. List every item the diff adds or changes, not a sample; write
 "none" under a table only after searching the whole diff. The Verdict column is OK, DELETE, FIX or NOT CHECKED.
 
@@ -37,7 +37,7 @@ T4. Tests: every new or changed test.
 A test that reads a configuration value and asserts that value does not test behaviour.
 
 T5. Overlap: search the repository (register names, addresses, property keys, helpers, existing patch files),
-open pull requests including drafts, open issues and the roadmap in the README.
+open PRs including drafts, issues and README hardware status.
 | Existing code, pull request or issue | Relation: duplicates, should build on, or unrelated | How you searched | Verdict |
 
 T6. Claims: every claim in the description and commit messages, including what is fixed, measurements, "tested",
@@ -58,9 +58,7 @@ Then, briefly:
 - In the voice of the maintainer of the matching Linux subsystem, or of the owner of the stock macOS component,
   the first three objections.
 
-Every row whose verdict is not OK is an objection. End with one line, ACCEPT, REVISE or REJECT (ACCEPT only when
-every row is OK), then the objections that must be addressed, most important first, each quoting the lines
-concerned.
+List every non-OK row as an objection in severity order with file and line. Finish with exactly one verdict ACCEPT, REVISE or REJECT. ACCEPT requires all rows OK.
 ```
 
 ## 中文译文
@@ -70,7 +68,7 @@ concerned.
 全部理由。不夸奖，不总结，不提可有可无的润色。PR 没有展示的，写“未展示”，不作假定。能打开仓库和所引出处的，
 就打开核对；不能的，写“未核对”。默认的补救是证据或删除：建议任何新的恢复、重试、回退、定时器或防护之前，
 先说明它针对的失败在真实系统里如何发生。
-
+采用固定版本的 piano DT 和 Ubuntu 源码、对应 HyperOS 固件证据或同版本原厂 Mac17,11。无法核对时标 NOT CHECKED。
 逐表填写，每项一行。列出 diff 新增或改动的全部项目，不抽样；搜遍整个 diff 之后才能在表下写“无”。
 “结论”一列为 OK、删除、修改或未核对。
 
@@ -91,7 +89,7 @@ T4. 测试：每个新增或改动的测试。
 | 测试 | 能抓到的缺陷 | 在改动前的代码或一个合理的错误上是否会失败 | 结论 |
 读出一个配置值再断言该值的测试，测的不是行为。
 
-T5. 重叠：检索本仓库（寄存器名、地址、属性键、辅助函数、已有补丁文件）、开放的 PR（含草稿）、开放的 issue 和 README 中的后续计划。
+T5. 重叠：检索本仓库（寄存器名、地址、属性键、辅助函数、已有补丁文件）、开放的 PR（含草稿）、开放的 issue 和 README 中的硬件支持状态。
 | 已有代码、PR 或 issue | 关系：重复、应在其上构建、或无关 | 检索方法 | 结论 |
 
 T6. 说法：描述和提交说明里的每一项说法，包括修好了什么、测量结果、“已测试”、“遵循 Linux”以及关于性能或功耗的表述。
@@ -106,6 +104,5 @@ T6. 说法：描述和提交说明里的每一项说法，包括修好了什么�
 - 若是修订：相对上一版新增的每项机制，及其是否站得住。
 - 以对应 Linux 子系统维护者或原版 macOS 组件负责方的口吻，写出头三条意见。
 
-结论不是 OK 的每一行都是一条意见。最后一行写 ACCEPT、REVISE 或 REJECT（所有行都是 OK 才能 ACCEPT），
-然后按重要性列出必须处理的意见，每条引用相关代码行。
+按严重程度列出所有非 OK 异议，注明文件和行号。末行仅给出 ACCEPT、REVISE 或 REJECT。仅全部 OK 时可 ACCEPT。
 ```

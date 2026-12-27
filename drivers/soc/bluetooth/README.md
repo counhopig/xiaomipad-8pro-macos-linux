@@ -1,12 +1,12 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 # Sm8750Bluetooth (`drivers/soc/bluetooth`)
 
-WCN7860 Bluetooth driver for SM8750 (`piano`), loading firmware directly from the stock `bluetooth_a` partition and exposing an in-kernel POSIX H4 UART compatibility shim to stock unmodified `BlueTool` and `bluetoothd`.
+WCN7860 Bluetooth reads the stock `bluetooth_a` partition with `bluetooth_b` fallback.
 
 ## Role
 
 - Brings up UART14 (`GeniUart.h`) and `PM8550VE_F` GPIO3 (`BT_EN`), sharing WCN rails with `Sm8750Wifi` (`BtRpmh.h`).
-- Downloads `gngbtfw20` / `gngbtnv20.b2e` firmware (`BtFirmware.c/.h`) and presents H4 transport via `PianoBtHciShim.h` / `QbtTty.c`.
+- Download `gngbtfw20` and board-specific NVM (piano 0x2e, `gngbtnv20.b2e`) and present H4 transport via `PianoBtHciShim.h` and `QbtTty.c`.
 - Uses GENI UART RX watermark `rx.depth / 2` (`uartUp` and `uartResume` in `BtBringup.h`) and backpressure-gated TX kicks to reduce UART IRQs and idle wakeups.
 
 ## Boot Arguments & Defaults
@@ -14,7 +14,7 @@ WCN7860 Bluetooth driver for SM8750 (`piano`), loading firmware directly from th
 | Boot arg | Default | Purpose |
 | --- | --- | --- |
 | `sm8750-bt` | `1` (desktop via `tools/build`; `0` off) | Enable Bluetooth driver |
-| `sm8750-bt-nvm-bid` | `kBtNvmBoardOverride` | Override NVM board ID (`16`-bit) |
+| `sm8750-bt-nvm-bid` | piano 0x2e | Override 16-bit NVM board ID |
 | `sm8750-wifi` | checked | Delays bring-up (`2` seconds, `readArgs` and `Sm8750Bluetooth::run` in `Sm8750Bluetooth.cpp`) and coordinates shared WCN rails when Wi-Fi is active |
 
 ## Key Files

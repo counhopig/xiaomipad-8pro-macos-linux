@@ -5,11 +5,13 @@
 
 安装、升级和恢复见[安装说明](INSTALL.md)。SDK 的 `settings_sha256` 仅校验 `SDKSettings.json`，不校验整个 SDK；获取来源为锁文件所列 Apple Developer Downloads。
 
-在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程（单一无特权原生 `ld64-957.1` 容器，不再需要 Darling、SYS_ADMIN/SYS_PTRACE 或 Apple CLTools）。Docker 拒绝超过主机核数的 CPU 配额，而有几个构建容器要 8 个，所以主机至少需要 8 个 CPU。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 在第一步之前查完这些、磁盘空间和 Apple 输入，一次列出全部问题。`tools/pr-check` 运行的主机测试另需 `rustc`（`sudo apt install rustc`）。输入和输出目录均放在仓外。内核、驱动、图形库、用户态与板级固件全部在固定 Ubuntu 快照的本地 x86_64 容器里编译（若锁文件配置了 `registry`，设置 `PIANO_PULL_IMAGE=1` 可拉取预构建镜像；当前锁文件未配置 `registry`，默认本地构建）。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统盘另外需要 Apple 输入和系统盘映像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统盘、空种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
+在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程（单一无特权原生 `ld64-957.1` 容器，不再需要 Darling、SYS_ADMIN/SYS_PTRACE 或 Apple CLTools）。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`。`tools/build bundle` 检查指定的主机工具、磁盘空间、部分 Apple 输入及 SDK 设置。已有编译好的内核时跳过 iOS SDK 和 KDK 检查。固件和设备工具需另行核实。图形主机测试另需的依赖见 [Metal 主机检查](METAL.md#主机检查)。输入和输出目录均放在仓外。内核、驱动、图形库、用户态与板级固件全部在固定 Ubuntu 快照的本地 x86_64 容器里编译（若锁文件配置了 `registry`，设置 `PIANO_PULL_IMAGE=1` 可拉取预构建镜像；当前锁文件未配置 `registry`，默认本地构建）。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统盘另外需要 Apple 输入和系统盘映像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统盘、空种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
+另需 file、adb、fastboot。建议 8 CPU，`PIANO_BUILD_JOBS` 不超过主机容量。首次 75 GiB，已有镜像 25 GiB，Docker 未缓存加 8 GiB。
+使用只读输入集时，设置 `PIANO_BUILD_CACHE` 指向单独的可写目录。构建会把 `products/` 和 `compile-cache/` 放在那里，下载的归档只留在输出目录。默认仍在输入目录中缓存。
 
 ## Apple Silicon 构建主机
 
-`tools/build` 仅支持 x86_64 Linux 主机；在 Apple Silicon Mac 上请使用 Linux 虚拟机构建，或仅使用 `tools/install` 预览/刷写已构建好的安装包。
+Apple Silicon 建议使用远程 x86_64 Linux 与可读写 KVM。在支持的 macOS 主机上可预览或更新匹配的已有安装。
 
 ## 目标平板的内存表
 
@@ -24,10 +26,10 @@ ssh user@tablet 'sudo -n cat /sys/firmware/fdt' | \
 
 ## 完整桌面构建
 
-要生成安装包，直接运行[`tools/build bundle`](#独立安装器与安装包)，它包含这一步。按下表准备输入后，在本仓运行一条命令。使用新的输出目录和支持稀疏文件的本地文件系统。源码、工具链、固件、图形库、APFS 系统卷和启动镜像全部在本地构建。除输入归档和 Docker 镜像外，建议预留约 70 GiB 工作空间。
+要生成安装包，直接运行[`tools/build bundle`](#独立安装器与安装包)，它包含这一步。按下表准备输入后，在本仓运行一条命令。使用新的输出目录和支持稀疏文件的本地文件系统。源码、工具链、固件、图形库、APFS 系统卷和启动镜像全部在本地构建。除输入归档和 Docker 镜像外，建议预留约 75 GiB 工作空间。
 
 ```sh
-tools/build desktop --inputs /path/to/inputs --output /path/to/build --persistent-data
+tools/build desktop --inputs /path/to/inputs --output /path/to/build --persistent-data --reset-after 0
 ```
 
 产物为 `boot-persistent.img`、系统盘 `desktop/volumes/disk.img`（以存储的形式装在 `macos` 分区）、它的空种子 `desktop/volumes/scratch-disk.img` 和项目映像 `desktop/volumes/scratch-project.img`。启动镜像带着空种子（只说明系统盘的大小，内容全在存储里）、项目映像（项目自己的组件，启动时只读叠在项目专属的目录上）及其对应的 `graphics.trustcache`。驱动只接受 Apple APFS 类型、名为 `macos` 的分区，空种子只配它自己大小的系统盘存储，从不新建或重置存储。桌面只有这一种持久配置。
@@ -36,10 +38,12 @@ tools/build desktop --inputs /path/to/inputs --output /path/to/build --persisten
 
 ## 从 ESP 加载桌面
 
-`boot` 与 `desktop` 传入 `--reset-after 0` 启用常驻模式与启动守卫（默认 300 秒定时复位与自动回退机制见[启动守卫与回退](ARCHITECTURE.md#启动守卫与回退)）。
+boot 或 desktop 默认 300 秒复位，持续运行传 `--reset-after 0`。bundle 内部为 desktop 注入 `--esp --persistent-data --reset-after 0`，禁止把这些选项或 `--boot-arg` 直接传给 bundle。
+
+下例适用于 512 GB 双启动机型，Android 分配 16 GiB。升级前请核对原有布局和分配大小。
 
 ```sh
-tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --persistent-data --reset-after 0
+tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --persistent-data --reset-after 0 --layout android-macos --disk-gib 512 --android-gib 16
 ```
 
 此次构建生成 `boot-esp-persistent.img` 和独立的 `BOOT.BIN`。前者包含 shim、板级 UEFI 和 ABL 设备树，后者包含 KC、Apple 设备树、系统盘的空种子、项目映像和信任缓存。`tools/build boot` 同样接受 `--esp`，可传入已有的空种子、项目映像与信任缓存。
@@ -71,7 +75,7 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 | `apple/<构建号>/<文件名>` | 可选，从 Apple 锁文件指定的同版 IPSW 提取的成员。内核集合与显示 ABI 直接使用 `26C62/kernelcache.release.mac17j`（不再需要 `26A434`）。系统卷的 Apple URL 失效时，提供 `26C62` 的三个系统镜像（明文名见锁文件）、静态信任缓存以及 System 和 App 信任缓存。 |
 | `piano-ubuntu-v1.6.7-boot.zip` | 构建脚本自动下载，核对 ZIP 的 SHA-256，提取 `boot/boot-ram-maintenance.img` 后核验镜像、内核和 DTB。离线时可预放 ZIP 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img`。见[内核构建锁](../pins/kernel-build.lock.toml)。 |
 
-离线构建可以把其余锁定文件按 `filename` 放入输入目录。可选的 Git 缓存放在 `git/` 下，名称为 `builder`、`xnu`、`bootstrap_cmds-linux`、`cctools-port-linux`、`refer-libdispatch`、`refer-libplatform`、`refer-AvailabilityVersions`、`ArmCpu`、`ArmDTPlatform`、`native` 和 `lzfse`。`git/uefi/` 是 UEFI 源码及按固件锁文件路径检出的子模块。构建器的固定提交和它自己的锁文件确定 Linux 工具适配层、cctools、MIG、平台库和生成的 IIG 头文件。
+离线准备固定输入，允许时以已验证的提取成员代替完整 IPSW。需完整的 `git/uefi` 子树、`git/UniXNU`、`git/ext4`（Android 的 ESP 也用）、固定提交的 `git/mesa`、`llvm-21.1.8.src.tar.xz`、`cmake-21.1.8.src.tar.xz`、`third-party-21.1.8.src.tar.xz`。预检只查所选 Apple 输入和 SDK 设置，已有内核时跳过 iOS SDK 与 KDK。仍须另核固件与设备工具。
 
 ### 在 Linux 上取得 Apple SDK
 
@@ -96,8 +100,8 @@ tools/build boot --inputs /path/to/inputs --output /path/to/build
 入口构建打过补丁的 arm64e XNU，链接 ArmCpu、ArmDTPlatform，编译原生驱动，经仓内 `tools/build-support/kc/` 链接器脚本生成 mac17j 内核集合，再编入带 DarwinBoot 的板级 UEFI。产物 `boot.img` 为临时启动用的 Android v2 镜像。不提供 Data 种子时执行诊断内核启动。仅构建一个组件可将目标改为 `kernel`、`collection` 或 `firmware`，对应产物为 `builder/out/k27/kernel.macho`、`kernelcollection.bin` 和 `piano.fd`。
 
 打包已配好的桌面时，加 `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`。空种子、项目映像和信任缓存须与准备好的系统盘匹配。`desktop` 会自动生成相互匹配的输入。
-
-桌面构建先完成 bundle 元数据、签名和所有文件覆盖，再组装系统盘，最后只读扫描系统盘的 System、Preboot、Data 卷和项目映像中的 Mach-O，按 XNU 的 CodeDirectory 算法选择生成信任缓存。打包器读取实际生成的启动载荷，检查其中的空种子与扫描时一致，并逐项核对嵌入的信任缓存；缺项会列出路径并使构建失败，已有产物不会被覆盖。`inventory.json` 保存清单；`non-user-executable.json` 单列没有用户态 CodeDirectory 的 GPU 着色器、启动内核及未被选择的无签名 x86 FAT 切片（对应 ARM64 切片仍检查）。任何无签名 ARM64 用户程序都会失败。直接调用 `tools/boot-build-kc.py` 打包空种子时也必须提供 `--root-image` 和最终扫描生成的 `--trust-inventory`。系统盘装好后如另行替换程序，必须按替换后的内容重新生成信任缓存。
+保留 disk.img 相邻的 `disk.json`、对应根卷 UUID 与配套产物。
+桌面构建先完成 bundle 元数据、签名和所有文件覆盖，再组装系统盘，最后只读扫描系统盘的 System、Preboot、Data 卷和项目映像中的 Mach-O，按 XNU 的 CodeDirectory 算法选择生成信任缓存。打包器读取实际生成的启动载荷，检查其中的空种子与扫描时一致，并逐项核对嵌入的信任缓存；缺项会列出路径并使构建失败，已有产物不会被覆盖。`inventory.json` 保存清单；`non-user-executable.json` 单列没有用户态 CodeDirectory 的 GPU 着色器、启动内核及未被选择的无签名 x86 FAT 切片（对应 ARM64 切片仍检查）。任何无签名 ARM64 用户程序都会失败。直接调用 `tools/boot-build-kc.py` 打包空种子时也必须提供 `--root-image /path/to/disk.img --root-volume-uuid "$ROOT_UUID" --trust-inventory /path/to/inventory.json`。将 `ROOT_UUID` 设为同目录 `disk.json` 的 `main.volumes` 中 System 条目（`role == 1`）的 `uuid`，清单使用最终扫描结果。系统盘装好后如另行替换程序，必须按替换后的内容重新生成信任缓存。
 
 ## APFS 系统卷
 
@@ -117,32 +121,13 @@ tools/build volumes --inputs /path/to/inputs --output /path/to/build
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`metal-v2`（`main` 默认启用的原生零转译后端）编译仓内的 `userland/metal-v2/`（`AIR -> NIR -> IR3 -> PM4`，锁定 Mesa `85fda3b` 与 Rust nightly 于 `pins/metal-v2.lock.toml`），在单一无特权构建容器内经原生 `ld64-957.1` 链接、PAC 跳板重写并签名生成 `NativeAdrenoMetalV2.bundle`，随桌面阶段打入只读项目映像与 `graphics.trustcache`。离线可提供 `git/mesa-v2` 与共享的 `rustup/`、`cargo/` 缓存。
+`graphics` 构建 [TurnipMetal](METAL.md)、进程外 `MTLCompiler` 插件、诊断探针和固件加载器。已签名的驱动包放在 `graphics/TurnipMetal.bundle`。完整 `desktop` 构建会把它安装到 `/System/Library/Extensions`，并将可执行文件和插件纳入信任清单。
 
-`metal`（V1 Turnip 回退路径）编译仓内的 Metal 前端与桥接源码（`userland/metal/NativeMetal`）和插件入口（`userland/metal/macOS-DroidVM`），按 `userland/metal/patches/series` 给固定的 metal2vulkan 打补丁，生成支持单平面 IOSurface 的前端、插件入口、错误报告模块和 arm64e Rust 静态桥接库。前三个对象位于 `metal/`，桥接库位于 `metal/bridge/target/arm64e-apple-darwin/release/`（并复制到 `metal/bridge/libnative_metal_bridge.a`）。在线构建从 Rust 官方源取得固定日期的 nightly，通过 Cargo.lock 获取 crates。离线可提供 `git/metal2vulkan`、标准 `rustup/` 和 `cargo/` 缓存（含 rust-src 和 crates 注册表）。
+首次构建必须备齐 `piano-firmware/` 下的 Adreno830 和 WCN7860 固件。请用 `tools/piano-doctor.py` 检查，JSON 中的 `feat/turnipmetal` 是图形构建流程标识。
 
-`turnip-source` 取锁定的上游 Mesa，按顺序打上 `userland/turnip/patches` 里的补丁（每个文件写明来源），再准备原生驱动 ABI 头文件，输出位于 `turnip/mesa` 和 `turnip/abi`。可提供 `git/mesa` 作为本地镜像。`turnip` 在单一无特权构建容器内使用原生 `ld64-957.1` 编译链接 arm64e 动态库，并由 `macho-weak-self-binds.py` 修复弱自绑定。`graphics` 另外链接原生 Metal bundle，并用内置的固定版本 `rcodesign` 为 Metal bundle、`adreno-firmware` 和 `piano-metal-probe` 完成签名，输出位于 `graphics/`。
-
-### 导出 A830 内置着色器包
-
-在构建主机运行以下命令。平板需运行 macOS，并有可加载 arm64e 驱动的 Python 3。先构建 `turnip` 取得源标识，再从 `graphics` 取已签名的动态库。这两步和最后的重建使用同一份源码、输入和构建镜像。
-
-```sh
-unset TU_BUILTIN_PACK
-out=/path/to/build
-inputs=/path/to/inputs
-tools/build turnip --inputs "$inputs" --output "$out"
-tools/build graphics --inputs "$inputs" --output "$out"
-ssh user@tablet 'mkdir -p turnip-export'
-scp tools/piano-turnip-export "$out/turnip/tu-builtin-source-id" \
-    "$out/graphics/NativeAdrenoMetal.bundle/Contents/MacOS/libvulkan_freedreno.dylib" \
-    user@tablet:turnip-export/
-ssh user@tablet 'cd turnip-export && python3 piano-turnip-export ./libvulkan_freedreno.dylib builtins.pack'
-scp user@tablet:turnip-export/builtins.pack "$out/builtins.pack"
-TU_BUILTIN_PACK="$out/builtins.pack" tools/build graphics --inputs "$inputs" --output "$out"
-```
-
-导出工具用指定的驱动创建 Vulkan 设备，调用驱动导出并校验着色器包，再把包内源标识与动态库旁的 `tu-builtin-source-id` 对照。匹配后才写入目标文件。成功退出码为 0，参数错误为 2，其余失败为 1。
+私有 MiPPS 构建使用 `--inputs "$INPUTS"`，外部头文件为 `$INPUTS/mipps_keys_local.h`。构建器自动选取该文件，没有 `--mipps-keys-header` 选项。文件权限设为 0600，并置于源码、输出、SDK 和编译缓存目录之外。只为电源驱动编译只读挂载。含密钥的对象、内核集合与缓存文件须保密（0600），发布的启动载荷仅限所有者读取（0400）。共享构建和诊断包须排除密钥。
+已有源码本地覆盖优先。无密钥复现时确保本地覆盖与外部头文件均不存在，严禁要求助手查看或收集。
+首次构建会获取 [mesa.lock.toml](../pins/mesa.lock.toml) 固定的 Git 对象和 [metal-compiler.lock.toml](../pins/metal-compiler.lock.toml) 固定的三个 LLVM 21.1.8 源码包，在工作副本上依次应用 [Mesa 补丁](../userland/metal/mesa/series)。保留 `metal-backend/store` 供主机测试使用，将 `PIANO_BUILD_CACHE` 指向共享输入目录之外的可写路径。编译器与驱动共用同一个 Mesa 版本和着色器 ABI。仅有旧版 Mesa 检出目录时仍需获取新提交。
 
 ## 内核源码
 
@@ -163,19 +148,7 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
   --trust-cache /path/to/current.trustcache
 ```
 
-产物为 `kernelcollection-persistent.bin`、`wifi/install.tar` 和 `wifi/wifi.trustcache`。合并后的信任缓存保留原有模块，加入四个 Mach-O 程序的 CDHash。打包时使用这一套内核集合与信任缓存，并沿用原 Data 种子。默认 Wi‑Fi 启动参数以 [`tools/build`](../tools/build) 为准，其中 `sm8750-wifi-country=<国家码>` 随桌面系统地区设置（简体中文为 `CN`）。桌面开关及入网程序从 Sm8750Wifi80211 查询实际 BSD 接口名。
-
-在 macOS 上以 root 执行 `/usr/bin/tar -xpf /path/to/install.tar -C /`，将 16 个 Wi-Fi 文件装入 Data。下次用匹配内核集合及信任缓存启动时，launchd 自动加载服务。若当前系统已经使用这套内核集合及信任缓存，解包后可直接注册：
-
-```sh
-for job in org.piano.sm8750-wifi-join org.piano.sm8750-wifi-supplicant \
-           org.piano.sm8750-wifi-controls org.piano.wcn7860-firmware \
-           org.piano.sm8750-airportd-kick; do
-  /bin/launchctl bootstrap system "/Library/LaunchDaemons/$job.plist"
-done
-```
-
-回退时恢复此前的启动载荷，并删除 `tar -tf install.tar` 所列的 Wi-Fi 文件。如果安装前已有同名文件，请先备份。网络凭据保存在 macOS 本机。Wi-Fi 用户态服务直接在仓内 `userland/wifi-services/` 维护。
+仅开发 Data 环境可用 16 项归档（4 个 Mach-O、1 个脚本、6 个固件、5 个 plist）。正常桌面已通过 Project 映射只读 `/Library/Firmware/WCN7860` 和 LaunchDaemons。不得覆盖或重复注册。优先重建配套 desktop/KC/Project。仅无覆盖及重复任务的独立开发环境才可部署归档，回退时恢复原文件且只删除新文件。
 
 ## 通过 USB NCM 传输安装包
 
@@ -211,20 +184,32 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
-桌面构建默认包含 `Sm8750Bluetooth`（直接从原厂 `bluetooth_a` 分区加载 WCN7860 固件，在内核侧向原版未修改的 `BlueTool` 和 `bluetoothd` 提供 POSIX H4 串口兼容垫片，无须用户态补丁包）、`Sm8750Policy` 及 `s2idle` 系统待机支持（默认启动参数见 [`tools/build`](../tools/build)）。更新蓝牙驱动只需重新链接内核集合（`tools/build collection`）并刷新启动包；开发构建（`--development`）额外启用的调试项（含 `/usr/local/bin/piano-bt-probe`）见[安全说明](../SECURITY.md)。并行度默认按 `PIANO_BUILD_JOBS` 或宿主全部 CPU 核数设置。
+桌面包含 `Sm8750Bluetooth`、`Sm8750Policy` 和 `s2idle`。驱动从原厂 `bluetooth_a` 加载 WCN7860 固件，在内核中为系统 `BlueTool` 和 `bluetoothd` 提供 H4 UART 接口。日用持久安装更新蓝牙时，重建同配置的 `bundle`，或运行 `tools/build collection --persistent-data --inputs "$INPUTS" --output "$OUT"` 后重新打包匹配的持久启动文件。`--development` 会加入 `/usr/local/bin/piano-bt-probe`，请先阅读[安全说明](../SECURITY.md)。
 
 ## 显示与外设
 
 [板级配置](../boards/piano/board.toml) 定义 NT36532 面板、双 KTZ8866 背光与键盘引脚。[驱动清单](../boards/piano/kc-modules.txt) 决定当前内核集合包含哪些模块。
 
-- 屏幕缩放见 [HiDPI](hidpi.md)。键盘盖需要 `piano-firmware/MCU_Upgrade.bin`。
+键盘固件使用 `piano-firmware/MCU_Upgrade.bin`。
+
+内置面板分辨率为 3200 × 2136。下表列出构建时写入显示配置的档位。系统设置 → 显示器中实际列出的档位可能较少。
+
+| 缩放 | 逻辑桌面 | 2× 渲染缓冲区 |
+|---:|---:|---:|
+| 150% | 2133 × 1424 | 4266 × 2848 |
+| 175% | 1829 × 1221 | 3658 × 2442 |
+| 200% | 1600 × 1068 | 3200 × 2136 |
+| 225% | 1422 × 949 | 2844 × 1898 |
+| 250% | 1280 × 854 | 2560 × 1708 |
+
+200% 档位的渲染缓冲区与面板分辨率一致。[desktop.py](../tools/build-support/desktop.py) 根据 [board.toml](../boards/piano/board.toml) 中的面板尺寸和档位生成配置。反馈裁切或拼接缝时，请附上当前档位、面板类型、截图和屏幕实拍照片。
 - 自动亮度和旋转需要本机传感器配置。使用 HardwareDiag 检查实时读数。
 
 ## 版本标识
 
 版本来自根目录 `VERSION` 和构建时 Git 提交。见[查看版本](FAQ.md#怎么看版本)。
 
-`esp=True` 的启动产物会原子发布到不可变批次目录 `boot-products/<build-id>/`，经相对软链 `boot-products/current` 切换（发布失败时回滚 `current` 与顶层兼容文件），供 `tools/installer-pack` 与 `tools/build bundle` 锁定读取。`tools/build-support/release_manifest.py` 为发布目录生成并严格校验 `REVISION`、`VERSION`、`BUILD-MANIFEST.json` 与 `SHA256SUMS`。
+`boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS 可选。验证只覆盖列出的文件，不证明 install.json 自身、额外文件或来源。
 
 项目 bundle 的版权来自各驱动 JSON 描述文件的必填 `copyright` 字段；外部描述文件仍从钉住源码取得时，本地同名 JSON 只声明 bundle 元数据。纯原创组件显式写空字符串，构建追加项目版权；缺字段或字段非字符串会失败。
 
@@ -234,18 +219,19 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build \
-  --layout android-macos
+  --layout android-macos --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB" &&
+python3 tools/build-support/release_manifest.py verify /path/to/build/bundle-android-macos
 ```
 
-`--layout` 支持四种形态：`macos`（单系统）、`android-macos`、`linux-macos` 和 `android-linux-macos`；另支持 `--disk-gib 256|512`（默认 `512`）、`--disk-sectors`、`--android-gib` 与 `--linux-gib` 自定义各系统容量。命令在第一步之前检查主机程序和库、Docker、`/dev/kvm`、输出目录和 Docker 所在文件系统的剩余空间以及 Apple 输入及其 SHA-256，一次列出全部问题后退出，不开始构建。随后先构建 XNU 内核：这一步用到 iPhoneOS SDK 和 KDK，Apple 输入有问题时几分钟内就停下。然后构建 `stage0.bin` 和带发布的 Linux 内核的 RAM 安装器；然后构建桌面，固定为安装所用的配置（`--esp --persistent-data --reset-after 0`）；最后将 `UniXNU.efi`（含 Linux 布局另加 `Ext4Dxe.efi`）、`unixnu.toml`、`stage0.bin`、`boot-esp-persistent.img` 和系统映像打包到输出目录的 `bundle-<layout>/`，并打印安装预览命令。系统盘大小按布局和磁盘与分区参数自动计算，取 `macos` 分区容得下的最大值：同一次构建组装这个大小的系统盘，再生成它的空种子。安装包不带任何一台平板的身份或固定内存表：设备树里的 ECID（XNU 由它算出硬件 UUID，蓝牙地址也由它派生）和 Wi‑Fi 地址是占位值，安装时由安装器为每台平板生成，见[安装](INSTALL.md#安装)；内存表在每次开机时从实时 ABL FDT 动态计算，见[目标平板的内存表](#目标平板的内存表)。构建全程不连接平板。
+构建和规划布局 · macos, linux-macos, android-macos, android-linux-macos. 不支持持久写入独立 v2。无 Android 的现有安装要求引导组件匹配。先按[操作手册](INSTALL-RUNBOOK.md)核实容量。
 
-在已经跑过 `desktop` 的输出目录上，内核、驱动、固件、图形库和系统盘按各自的输入核对后复用，系统盘大小与布局不符时重建，随后重打 BOOT.BIN。RAM 安装器、启动镜像和安装包每次重新生成。同一输出目录先后打两种布局时，系统盘和 BOOT.BIN 按后一种重建；先打好的安装包自带 BOOT.BIN 和系统盘存储，不受影响。加 `--dry-run` 先做上述检查，再只列出将执行的命令，以及系统盘会复用还是重建。
+在已经跑过 `desktop` 的输出目录上，内核、驱动、固件、图形库和系统盘按各自的输入核对后复用，系统盘大小与布局不符时重建，随后重打 BOOT.BIN。RAM 安装器的构建标识和输入匹配时可本地复用或从缓存恢复。同一输出目录先后打两种布局时，系统盘和 BOOT.BIN 按后一种重建；先打好的安装包自带 BOOT.BIN 和系统盘存储，不受影响。`--dry-run` 预览命令，仅按大小估算系统盘能否复用，大小相同不代表缓存有效。
 
 `--esp-files /path/to/esp-files` 把其他各机共用的 ESP 文件按相对路径放入安装包。安装包里的文件每台平板都一样：传感器包和身份文件由安装器按每台平板生成，不要放进这里，否则装的每台平板都会用同一台的校准。`--recipe` 的用法与 `desktop` 相同。
 
 运行 macOS 时，USB 调试设备的产品名是 `piano macOS debug`，固定调试序列号为 `PIANODBG`。升级后，以序列号命名的串口路径可能变化。RAM 安装器使用平板本身的序列号，选择安装目标时不要填 `PIANODBG`。
 
-默认构建已包含 USB NCM 网络与内核日志。`--development` 额外开启无认证 USB root shell、远程 USB HID 输入并打入 `piano-bt-probe`，仅用于开发者调试测试机，日常使用不要打开，完整边界见[安全说明](../SECURITY.md)。
+桌面、安装包和带种子启动默认启用 NCM 和控制台，裸启动不同。开发模式开放无认证 USB shell 与远程 HID，仅桌面和安装包加入 piano-bt-probe 和 piano-abi-probe。只连接隔离可信主机。见[安全说明](../SECURITY.md)。
 
 开发构建的 `boot` 与 `desktop` 还接受 `--boot-arg NAME[=VALUE]`（可重复）：追加一个内核启动参数，与默认参数同名时替换默认值。
 
@@ -260,13 +246,13 @@ python3 tests/installer/test_transport.py -v
 
 ### 分步构建（开发者）
 
-`bundle` 依次执行下面各步；单独修改或排查其中一步时可以手动运行。这些步骤在构建主机和锁定的 Linux 容器中完成。内存安装镜像用钉住的发布 Linux Image 和设备树，无已装 Ubuntu 的依赖；`boot/installer/socinfo.ko` 是同一发布的模块，换内核时一起换（见 `pins/installer.lock.toml`）。BusyBox、发行版 `sgdisk` 及其运行库见 `pins/installer.lock.toml`，所有文件按锁下载和核对，不修改主机软件包。
+`bundle` · kernel → RAM installer → desktop → Stage 0 → installer-pack. `boot-esp-persistent.img` → `uefi-esp.img`.
 
 ```sh
 python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer
 ```
 
-输出 `installer.img`、`initramfs.cpio.gz`、`initramfs.list`、`root/init` 和 `build.json`。RAM 环境通过 ACM 串口通信，不自动挂载内部文件系统；磁盘先设为只读。主机 900 秒没有发来命令，或一条命令运行满 900 秒时，它普通复位回到 fastboot（可用 `--session-seconds` 调整）；它还带 Gunyah 看门狗喂狗和明确的 `RESTART2("bootloader")` 回程工具。短时维护启动禁用深 idle，避免 hypervisor 在全机 idle 时冻结看门狗。首次用只读检查入口校验分区表与实时 FDT 内存规则：
+仅发布 installer.img、build.json，另有本地 .installer-version 标记。initramfs 及暂存目录是临时文件。用 inspect 核实 GPT 与实时 FDT。
 
 ```sh
 python3 tools/install inspect --serial DEVICE_SERIAL \
@@ -303,7 +289,7 @@ python3 tools/installer-pack --inputs /path/to/inputs \
 
 查询和打包时使用相同的 `--layout` 和容量参数。打包器会核对 `disk.img` 和 BOOT.BIN 里的空白磁盘种子，两者都要与查询结果等大。用 `--esp-files /path/to/esp-files` 传入 `EFI/UniXNU/` 及其他共用文件，保留它们在 ESP 中的相对路径。每台设备的传感器数据和身份文件单独生成，不放入安装包。
 
-系统盘由两份覆盖整个 `macos` 分区的 Android 稀疏镜像组成。`disk.sparse` 的头块全为零，后面是完整位图和有数据的页。`disk-header.sparse` 只在第零块存放有效的存储头。将存储头单独打包，可以等数据传输完成后再将系统盘标记为有效。
+仅说明格式，新装与重装止于预览。 `disk.sparse` (block 0 = 0) + `disk-header.sparse` (block 0).
 
 安装包还包含 `installer.img`、1 GiB 的 `esp.fat`、`BOOT.BIN`、`VERSION`、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml` 和格式版本 2 的 `install.json`。Linux 布局另含 `Ext4Dxe.efi`。安装器按计算的 ESP LBA 修正 FAT 的隐藏扇区字段，再将 ESP 转换为稀疏镜像。`VERSION` 记录版本、系统盘大小和程序标识（`root_code_sha256`）；升级时会读取平板上的实际 APFS 容器并比对 System 卷 UUID 与 `root_code_sha256`，需要时原地替换 System 与 Preboot 卷并保留 Data 卷。
 

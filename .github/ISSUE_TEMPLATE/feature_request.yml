@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        提交前请先查看 [README 支持状态与后续计划](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/README.md#硬件支持状态) 以及开放的 [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues)，确认该项尚未在路线图或既有讨论中跟踪。若你准备亲自编写代码实现该功能，请改用 **架构与设计提案 (RFC)** 模板。
-        Check the [README Support Status & Roadmap](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/README.en.md#hardware-support-status) and open [Issues](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues) first. If you plan to implement it yourself, open an **Architecture & Design Proposal (RFC)** instead.
+        查阅 README 硬件状态、开放议题和所有 PR（含草稿）。按贡献指南判断是否需先提设计。
+        Search README hardware status, issues and PRs including drafts. Apply the design thresholds in CONTRIBUTING before implementation.
   - type: dropdown
     id: category
     attributes:
@@ -32,11 +32,11 @@ body:
     id: reference
     attributes:
       label: 已知技术线索或参照（可选）/ Technical Context or Prior Art (Optional)
-      description: 若掌握同机型 `linux-sm8750` 驱动、设备树节点、寄存器/日志线索或同芯片开源实现，请在此附链接与许可信息 / Relevant `linux-sm8750` drivers, DT nodes, logs, or open-source references with license details
+      description: 请注明同机实证与来源许可 / Cite same-device evidence, pinned piano DT, corresponding HyperOS or same-build Mac17,11 and source licence.
   - type: checkboxes
     id: check
     attributes:
       label: 重复性与合规确认 / Deduplication & Compliance
       options:
-        - label: 我已检索现有 Issues 与 README 路线图，且内容不含 Apple 专有二进制或设备私有标识 / I searched existing Issues and the README roadmap, and included no Apple binaries or private device identifiers
+        - label: 已查重并移除私密数据 / I searched hardware status, issues and draft PRs and excluded secrets, firmware and private device data
           required: true

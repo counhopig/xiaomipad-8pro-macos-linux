@@ -36,16 +36,26 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 ## 升级
 
-保留原安装目录，另设新的 `WORK`。用相同布局构建新包，先预览。
+保留原始 `WORK`，将 `UPDATE_WORK` 指向新空目录，`OUT` 为对应构建输出。预览后单独授权才可追加 `--execute`。更新不读取原始 backup.json，手动核实备份。
+
+升级兼容的 `26C62` 系统时，`EFI/DARWIN/BOOT.BIN` 和 `EFI/DARWIN/VERSION` 必须来自同一次构建。安装器将内嵌 Project 的摘要记入 `project_sha256`。下次启动时，只读 `/System/Library/Extensions` 覆盖层提供 TurnipMetal。`piano-project-links` 迁移已知且未修改的旧启动脚本，保留用户定制文件。此路径保留 Data。授权写入前先确认预览是否涉及 System、Preboot 或 `boot_a`。
 
 ```sh
 python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
-  --work "$WORK"
+  --work "$UPDATE_WORK"
 ```
 
-预览会读取平板上当前的 APFS 容器，比对 System 卷 UUID 和程序标识（`root_code_sha256`），并确认是否需要替换系统卷或重写 `boot_a`。若系统卷一致，追加 `--execute` 仅更新 ESP 启动文件；若升级到新版本 macOS（例如 `26C5035r -> 26C62`，或主动指定 `--reinstall-system` 修复系统），安装器会在 RAM 维护环境内通过 `blkstream` 将新 System 和 Preboot 卷写入空闲块、清页缓存回读校验后再提交新 APFS checkpoint，并完整保留 Data、VM、原有账号、分区表和启动菜单配置（`BOOT.PREV.BIN` 因对应旧系统会被移除）。升级全程由 `UPDATE.TXN` 事务状态机跟踪，记录并校验 `original_esp` 摘要与 APFS 检查点 `xid`/描述符块/超级块 SHA-256（提交后回读通过才记为 `SYSTEM_COMMITTED`）；遇到中断或试启动失败时按事务回滚 ESP（并在涉及重写 `boot_a` 时完成闭环回读校验）后才清除 `UPDATE.TXN`。注意不要跨版本降级到更早的 macOS，因为新版 macOS 使用过的 Data 卷未必兼容旧系统。
+新事务分别判断两项。System UUID 或 `root_code_sha256` 不同，或选择 `--reinstall-system`，才通过 RAM Linux blkstream 替换 System/Preboot。提交前检查元数据和位图，提交后核对超级块和块 0，不能据此宣称完整回读所有数据页。保留 Data、VM 和 LUN0 布局。不得降级。
 
-如果 Stage 0 或板级 UEFI 变化，更新还会备份并重新合成含 Android 内核的 v4 `boot_a`。若检测到断电导致的撕裂 `boot_a`，预览会明确报告并仅在提供完整 `--android-backup` 时允许 `--execute` 恢复。没有 Android 的布局只能在无需重写 `boot_a` 时更新 ESP。试启动临时运行包中的 `uefi-esp.img`，检查 PMIC SDAM2 的六个计数字节是否全部清零。写入后会对整个 `boot_a` 回读校验，并经 `boot_slot.py` 在 `/dev/sde` GPT 中安全标记 A 槽成功（远端扇区经 `umask 077` 暂存在 `/run` 并校验长度与 SHA-256，若回滚无法确认则写入 `/run/installer-hold` 阻止 RAM 安装器重启）。RAM 试启动和哈希相符都不能单独证明最终镜像能冷启动。请分别验证 macOS、Android 和 A 槽状态。
+**批准 `tools/install update --execute` 前检查空间。** 若预览要求替换 System，在主机执行 `df -B1 "$UPDATE_WORK"`，再对所选安装包执行 `stat -c %s "$OUT/bundle-android-macos/disk.sparse"`（按实际布局调整路径）。`$UPDATE_WORK` 所在文件系统的可用字节数必须**严格大于 `disk.sparse` 的逻辑大小加上暂存、备份及文件系统元数据开销**。无法确认余量就停止。安装器先写入 `PREPARED` 才检查空间。
+
+引导匹配（`boot_a: unchanged`）即跳过试启动和刷写，即使替换了 System。Stage 0 或 UEFI 改变时可能要求 `re-hook required`，须有匹配 Android v4 内核。无 Android 的现有布局仅支持引导匹配的更新。两项均不变时仅换 ESP 载荷，仍须检查槽位标记。
+
+仅重建引导时，安装器在 RAM 试启 `uefi-esp.img`，180 秒定时返回引导程序。须由安装器确认六个 SDAM2 守卫字节清零，且互补双字节 ACK 置位 bit 7 并匹配本轮 1–127 随机数。之后才允许写 boot_a 并完整回读。`inspect`、USB 枚举或守卫清零本身均不能证明成功。
+
+每次更新完成均请求 A 槽成功标记，可能修改 LUN4 `/dev/sde` GPT 属性和 CRC。检查警告和下次 Fastboot 槽位状态。出现 `/run/installer-hold` 严禁强制重启。另验最终冷启动。
+
+更新中断时保留同一安装包、原菜单、`$UPDATE_WORK/update-backup/<timestamp>/`、日志与 `EFI/DARWIN/UPDATE.TXN`。用相同包重新预览 update，遵循事务证据检查，禁止旧 resume 或手改状态。替换 System 后可能保留新 ESP，超时可留下试启动菜单。boot_a 回读不符会尝试验证恢复，撕裂镜像可能需完整 `--android-backup`。不保证自动回滚或返回 Fastboot。
 
 ### 只重装 macOS
 
@@ -53,7 +63,7 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
 
 ```sh
 python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
-  --work "$WORK" --layout android-macos --keep-android-linux \
+  --work "$WORK" --layout android-macos --android-gib "$ANDROID_GIB" --keep-android-linux \
   --android-backup /path/to/matching-stock-triplet
 ```
 
@@ -61,7 +71,7 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 ### 备份放在哪
 
-下表说明旧安装工作目录及升级备份的用途。预览不会生成这些备份。请将整个工作目录保存在电脑上，避免将设备身份文件或镜像公开。
+完整保存原始 `$WORK/backup`，含 `backup.json`、`table.txt`、`gpt.bin` 和 `android/{boot_a,init_boot_a,vendor_boot_a}.img`。doctor 使用其父目录。备份不含个人文件，须另存。摘要无法证明序列号、磁盘 GUID、受保护前缀、分区表或 Android 来源一致。
 
 | 位置 | 内容 | 什么时候用 |
 | --- | --- | --- |
@@ -83,7 +93,7 @@ python3 tools/install inspect --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 ### 安装中途停下
 
-保留原安装包、`WORK` 和日志。先预览 `resume`，确认分区表、设备和安装包与保存的计划一致。安装器拒绝重放未完成的大镜像传输，也会拒绝写入独立 v2 `boot_a`。只有保存的进度表明系统盘传输已完成时，才可核对后续步骤。原来的全新安装沿用 `--erase-android`，保留 Android 的重装沿用 `--execute`。不要手动修改进度文件。
+以下 resume 仅用于旧安装中断，须匹配设备、状态、包与 GPT，且 ESP、NVRAM 和系统传输前缀已验证完成。无法补做缺失的大文件传输。保留模式用 `--execute`，破坏性模式另需 `--erase-android`。严禁用于中断的更新。
 
 ```sh
 python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
@@ -92,12 +102,13 @@ python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android
 
 ### 恢复 Android
 
-下面预览恢复操作。恢复会清空 `userdata` 和 `metadata`、恢复 GPT 并写回原厂启动三件套（若备份的 GPT 已含 macOS 分区，则由 `layout.stock()` 重建原厂分区表以归还完整 `userdata` 容量并保留十六进制分区属性标志）。只有确认序列号、磁盘 GUID、原厂 GPT、启动三件套及当前系统版本均匹配后，才可追加 `--erase-android`。校验长度和摘要无法确认备份与当前 OTA 版本兼容。恢复不会还原 `super`、`vbmeta`、`vbmeta_system` 或 `dtbo`。
+确认 Android A 后单独返回已解锁的引导程序 Fastboot 并再核序列号。以下只读预览不会擦除数据。直接用 `--installer-image` 会跳过安装包摘要校验，须独立验证该镜像。
 
 ```sh
-python3 tools/install restore-android --serial "$SERIAL" \
-  --installer-image /path/to/installer.img --backup /path/to/original-work/backup
+python3 tools/install restore-android --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --backup "$WORK/backup"
 ```
+
+核对原厂版本与完整备份后，另行授权并追加 `--erase-android` 才会清空 userdata 与 metadata，恢复原厂 GPT 和 A 槽三个镜像。不得改写 B 槽、super、vbmeta、dtbo、校准数据或重新锁定引导程序。
 
 ### 多系统切换
 

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 name: 架构与设计提案 / Architecture & Design Proposal (RFC)
-description: 跨模块（>2 个模块）、大规模（>300 行非测试代码）、涉及安全隔离边界或根因待对齐的工程设计提案 / Pre-implementation RFC for cross-module, >300 LOC, security-boundary, or architectural changes
+description: 缺证据、扩大权限或隔离、非测试增删超过 300 行或超过两个模块须先协商 / Agree first for missing evidence, wider privilege or containment, over 300 non-test changed lines or more than two modules.
 labels: [design]
 body:
   - type: markdown
@@ -20,9 +20,8 @@ body:
     attributes:
       label: 2. 行为参照与根因边界 / 2. Reference Specification & Root-Cause Origin
       description: |
-        明确对齐的权威参照，并定位系统首次偏离参照的模块边界：
-        • 硬件参照：`linux-sm8750` 驱动/设备树的具体文件、函数、寄存器与提交号，或芯片规范章节；
-        • macOS 参照：真 Mac（`Mac17,11`）原版组件的服务类名、属性键、调用链或 ABI 行为；
+        记录同机实证、piano 设备树节点与提交、对应 HyperOS 4 或同版本 Mac17,11 行为及首次偏离点。
+        Cite same-device observations, pinned piano DT, matching HyperOS 4 or same-build Mac17,11 and the first divergence.
         • 归属层与同类核查：拟修改的拥有者模块，以及仓库内是否存在同一根因的其他路径。
     validations:
       required: true
@@ -34,7 +33,7 @@ body:
         阐述核心数据结构、模块接口与状态不变量：
         • 复用与单路径原则：复用哪些既有设施；确认不引入无硬件依据的开关（boot-arg）、轮询、盲延时或兼容分支（若有新增常数/超时，列出精确出处）；
         • 并发与生命周期：跨线程/中断共享状态的串行化锁序、DMA/SMMU 映射生命周期及真实错误路径的干净回退行为；
-        • 拆分计划：若预计超过 300 行非测试代码，说明如何拆分为可独立编译、独立验证的小型线性 PR。
+        Give interface invariants, lock and DMA lifetime, timing sources and independently testable commits.
     validations:
       required: true
   - type: textarea
@@ -46,14 +45,14 @@ body:
         • 确定性逻辑：ASan/UBSan 宿主机单元测试（须说明如何在修改前代码或注入错误时必败）；
         • 偶发/竞态问题：确定性复现器与多轮压力计数；
         • 性能/功耗优化：同一量具与条件下的三组对比数据（修改前 / 修改后 / 同机 Ubuntu 原生参照）；
-        • 明确列出本提案暂不覆盖的边界。
+        Give failing and passing tests, race counts, matched performance comparisons and untested scope.
     validations:
       required: true
   - type: textarea
     id: scope
     attributes:
       label: 5. 影响范围与安全隔离边界 / 5. Affected Scope & Security/Containment Boundary
-      description: 涉及的仓库目录、预计非测试代码净变更行数，以及是否改变用户态权限校验、沙盒规则、SMMU 映射范围或分区写保护策略 / Modules touched, estimated non-test LOC, and any impact on privilege, sandbox, SMMU aperture, or storage write protection
+      description: 涉及的仓库目录、预计非测试增删行数，以及是否改变用户态权限校验、沙盒规则、SMMU 映射范围或分区写保护策略 / Modules touched, estimated non-test additions and deletions, and any impact on privilege, sandbox, SMMU aperture, or storage write protection
       placeholder: |
         - 涉及模块 / Modules:
         - 预计非测试代码规模 / Estimated non-test LOC:

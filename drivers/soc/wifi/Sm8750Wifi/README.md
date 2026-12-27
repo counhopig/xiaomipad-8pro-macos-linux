@@ -4,7 +4,7 @@ The Qualcomm WCN7860 Wi-Fi (PCI 17cb:110e on PCIe0, `pcie@1c00000`) for native m
 the power sequence, the PCIe0 link, the firmware over MHI, the WLAN firmware's QMI service over the chip's IPC router channels,
 the copy engine / host transport / passive scan, association (STA), and the full data path (`Sm8750Wifi` + `Sm8750WifiEthernet` +
 `Sm8750AirLink`). **Desktop builds on `piano` enable `sm8750-wifi=8` by default** (`tools/build`), verified on hardware with
-root-port MSI (GIC SPI 141), 5 GHz/DFS RSSI preference, AWDL A-MSDU, default STA power save (`sm8750_wifi_ps=1`), and native
+root-port MSI (GIC SPI 141), band and DFS selection, AWDL A-MSDU and native
 802.1X Enterprise (`org.piano.driver.Sm8750Wifi.8021x`). Each level includes the ones below it and nothing runs without `sm8750-wifi`.
 
 - `sm8750-wifi=1`: GCC (the PCIe0 and PHY power domains, resets, branch clocks and votes), TCSR, TLMM (WLAN_EN, SW_CTRL, PERST#,
@@ -22,28 +22,28 @@ root-port MSI (GIC SPI 141), 5 GHz/DFS RSSI preference, AWDL A-MSDU, default STA
   TCSR reference gate, the two block resets, the PARF set-up, the 128-write QMP v7 PHY sequence, the endpoint's BDF-to-SID entry,
   the root port, PERST# released at least 100 ms after it went low, the LTSSM, L0, the configuration window and `17cb:110e`, the
   memory window, BAR0's size and address, and stream 0x1401 through an SMMU bypass context bank.
-- `sm8750-wifi=4`: a 24 MiB DMA window, BAR0's MHI block, `amss20.bin` read at run time from the tablet's own `modem_a`
+- `sm8750-wifi=4`: a 24 MiB DMA window, BAR0's MHI block, `amss20.bin` read at run time from the tablet's own `modem_a` or `modem_b`
   (never from this repository) and checked in the window against the stock file's SHA-256, then what the chip's own host does
   before the doorbell (`WifiPbl.h`): ath12k's whole power-on reset of the chip (`sm8750-wifi-socreset=0` skips it), the BHIe
   receive vector block cleared, MSI on and taken by the root port's own receiver (`WifiIrq.h`); BHI for the boot
   loader (its status cleared first), the MHI contexts once the device reports READY (`sm8750-wifi-ctxearly=1` also writes them
   before the doorbell, as the boots before 2026-11-12's fourth round did), BHIe for the second ELF, mission mode. Polled. The
   MHI/BHI/BHIe block is logged before the doorbell, every change of its status words while waiting, the TLP counters of both
-  ends of the link (`sm8750-wifi-ras=0`), and after a failure where the chip's DMA went (PCI status, AER, the SMMU's faults, the
+  ends of the link (`sm8750-wifi-ras=0` disables this), and after a failure where the chip's DMA went (PCI status, AER, the SMMU's faults, the
   interrupts taken, whether the image is still the stock one). Since the fifth round:
   the crash dump's segments and vector table are given to the chip right after the receive block's clear (`sm8750-wifi-rddm=0`
   skips it), and read back and decoded whenever the firmware later reports its crash dump environment or a system error; the
-  ladder's lines from the doorbell on are held (`sm8750-wifi-defer=0`), since a console line held this thread for 2 s right
+  ladder's lines from the doorbell on are held (`sm8750-wifi-defer=0` disables this), since a console line held this thread for 2 s right
   after mission mode in wifi-4a, and since the sixth round printed by a helper thread at every phase change and within a second,
   which also watches each level's hard deadline (`sm8750-wifi-deadline`); mission mode asserts the device wake doorbell
-  (`sm8750-wifi-wake=0`); the MHI rings sit at multiples of their own length and the context arrays on pages of their own, as the
+  (`sm8750-wifi-wake=0` disables this); the MHI rings sit at multiples of their own length and the context arrays on pages of their own, as the
   MHI host allocates them.
 - `sm8750-wifi=5`: the chip's two IPC router channels (20 out, 21 in) over MHI with their rings and 8 KiB buffers in the same
   window (64 MiB by default at this level), the IPC router itself (hello, the firmware's service announcement), and the WLAN
   firmware's QMI service: the radio's capability, the indication registration, the host capability, the firmware's memory regions
   answered out of the window, the chip's capability, the regulatory database and the China-region board file in 6 KiB segments,
   the PHY and auxiliary microcodes by address, the trace configuration, and the firmware's ready indication — the level's gate.
-  Every file is read at run time from the tablet's own `modem_a`. `sm8750-wifi-mode=1` also sends the firmware's options, the host's
+  Every file is read at run time from the tablet's own `modem_a` or `modem_b`. `sm8750-wifi-mode=1` also sends the firmware's options, the host's
   copy-engine configuration (with the shadow register list under `sm8750-wifi-shadow=1`) and the mode, which is level 6's doorway;
   `sm8750-wifi-iova=1` gives the endpoint's stream a translating context bank whose 32-bit window maps the DMA window, the only way
   to hand this chip a 32-bit address (piano's XNU memory is all above 4 GiB).
@@ -55,22 +55,23 @@ root-port MSI (GIC SPI 141), 5 GHz/DFS RSSI preference, AWDL A-MSDU, default STA
   `sm8750-wifi-bssid=1`) and published as the property `sm8750-wifi-scan`. Then the teardown: the scan stopped, the device
   deleted, the rings disabled. `sm8750-wifi-band=0` scans only the 2.4 GHz band; `sm8750-wifi-wmitimeout` and
   `sm8750-wifi-scanwait` are the deadlines. `sm8750-wifi=6` implies `sm8750-wifi-mode=1`. No association, no keys, no data path.
-- `sm8750-wifi=7`: level 6 keeps its virtual device and the transport after the scan, and **the join** runs on them
-  (`WifiSta.h`): the network of the join profile (`machdep.sm8750_wifi_join`, written by root;
-  waited for up to `sm8750-wifi-l7wait` ms) chosen from the scan list — the strongest access point of the name, a 5 GHz one first
-  — then the station's parameters (802.3 both ways; STA power save defaults on via `sm8750_wifi_ps=1`, override with `sm8750-wifi-ps=0` or `machdep.sm8750_wifi_ps=0`), the peer and its HTT peer map, its default routing and 17
-  reorder queues, the start on the network's channel, Open System authentication and the association request as management
-  frames, the peer's association, the station up; watched for
-  `sm8750-wifi-l7hold` ms or until the access point ends it, then taken down. The log has states, status codes, the AID and
-  lengths, never a name, an address or a key. `sm8750-wifi-l7=N` switches its pieces (WifiSta.h `kStaFlag*`).
-- `sm8750-wifi=8` (**desktop default**): keeps level 7's station and enables the full data path (`WifiDp.h`, `WifiNet.h`, `Sm8750WifiEthernet`), AWDL A-MSDU via `Sm8750AirLink` (`drivers/soc/wifi/Sm8750AirLink/`, pinned ABI in `drivers/soc/wifi/abi/26C62-mac17j.json`, opening `reo_rx` only after hearing a peer), root-port MSI on GIC SPI 141 (`WifiIrq.h`), default STA power save (`sm8750_wifi_ps=1`), and native 802.1X Enterprise (WPA2-Enterprise / WPA2-Enterprise-SHA256) via the root-only single-client `org.piano.driver.Sm8750Wifi.8021x` kernel control socket (see [SECURITY.en.md](../../../../SECURITY.en.md)).
+- `sm8750-wifi=7` joins using `WifiSta.h`. Match profile security and
+  BSSID preference, then consider band, RSSI and DFS. With band preference
+  enabled, 5 GHz below −82 dBm by default falls behind 2.4 GHz.
+  Power save starts off at each association.
+- Desktop `sm8750-wifi=8` enables the data path with `sm8750-wifi-iova=1`,
+  `sm8750-wifi-apple80211=1`, `sm8750-wifi-native-boot=1` and
+  `sm8750-wifi-sleepoff=2`. Apply requested STA power save after port
+  open and suppress it during AWDL. Boot uses `sm8750-wifi-ps=1` and
+  runtime uses `machdep.sm8750_wifi_ps`.
 - The macOS side (`Sm8750WifiEthernet.cpp`, its own kext): an `IOEthernetController` on Sm8750Wifi publishing the built-in
   primary `en0`, **link down** until the station's port opens. Sm8750Wifi carries what a Mac's device tree carries on its Wi-Fi
   function (`built-in`, `network-interface-unit-en` = 0, `local-mac-address`) and registers at its start, at every level, so
   `en0` is there from the boot on whatever the firmware and the radio do. Userland services (`sm8750-wifi-join`, `sm8750-wifi-supplicant`,
   `sm8750-wifi-controls`, `sm8750-airportd-kick`, and `wcn7860-firmware`) live under `userland/wifi-services/`.
-- Power: the radio is off below `sm8750-wifi=2`; from there the driver joins the power tree and a suspend stops the radio (the
-  scan, the device, the rings, then WLAN_EN low and PERST# asserted), rejoining on wake.
+- Level 8 sleep mode 0 leaves the radio on. Mode 1 stops until next
+  boot and defaults below level 8. Mode 2 defaults at level 8, restarts
+  from level 2 and rejoins. Without restart support mode 2 becomes 1.
 
 Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md) and [SECURITY.en.md](../../../../SECURITY.en.md).
 
@@ -90,7 +91,7 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `WifiWlfw.h` | portable: the WLAN firmware's message set and the step machine, the memory answer, the downloads, the copy-engine configuration and the shadow list, every answer and indication to the owner with its result and error codes, the board file for a board identifier |
 | `WifiSmmuWindow.h` | compatibility forwarding shim to `drivers/common/smmu/Sm8750SmmuWindow.h` (the 32-bit window for stream 0x1401: a translating context bank and its two-page table; `UPSTREAM`) |
 | `WifiQrtr.c/.h` | the IPC router and QMI codec, a copy of Sm8750Power's with its additions and one change, the flow-control answer naming our port (P21; `UPSTREAM`; Sm8750Power is not modified) |
-| `WifiFirmware.c/.h` | the firmware ranges read in place from `modem_a` through NativeUfs (no file is held whole) |
+| `WifiFirmware.c/.h` | Read from `modem_a` with `modem_b` fallback via NativeUfs, supporting `image/peach/` and `image/` |
 | `WifiCe.h` | portable: level 6's copy engine — the three rings of a pipe, their registers, a send, the receive buffers, the event walk, the teardown |
 | `WifiHtc.h` | portable: the host transport — the header, the ready message, a service connected, set-up complete, the credit records |
 | `WifiWmi.h` | portable: the firmware's message interface — the codec, the initialisation, the capability and ready events, a virtual device, the scan, the management-frame parse and the scan list |

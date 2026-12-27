@@ -18,7 +18,7 @@ Check that your backup matches the installed Android build. An old GPT and boot 
 
 The build outputs (`BOOT.BIN`, the kernel collection, the system disk and the bundles) must not be distributed:
 
-- They contain Apple files. You obtain the macOS system files, the SDKs and the Kernel Debug Kit from Apple yourself, under Apple's software license agreements; this repository neither contains nor distributes Apple files, and whether your use complies with Apple's licenses is for you to confirm.
+- Obtain proprietary Apple restore images, SDKs, KDK images and system binaries from Apple under its license terms. The repository excludes these assets. It includes open-source XNU patches and twelve IONetworkingFamily headers (APSL-1.1). See [NOTICE](../NOTICE) for sources and licenses.
 - They link together code under incompatible licenses. Several drivers taken from Linux are GPL-2.0-only; compiled into the kernel collection, they are linked with the APSL-2.0 XNU kernel and Apple's own kernel extensions, and such a combination cannot be redistributed. The files are listed in [NOTICE](../NOTICE).
 - A bundle carries no per-tablet identity (generated at installation), and UEFI/DarwinLoader compute the memory map dynamically from ABL's live device tree on every boot (see [Target memory map](BUILD.en.md#target-memory-map)).
 
@@ -34,7 +34,7 @@ You can install apps by downloading their arm64 versions from the developers' we
 
 ## What are the default account and password
 
-New builds use `admin` as both the administrator name and initial password. Change it at first login. Updating the ESP preserves existing accounts.
+Fresh Data without a custom recipe uses admin/admin with automatic login. Change the password immediately and review automatic login separately. Boot upgrades preserve existing accounts.
 
 Please change this password after installation by running `passwd` in Terminal. You can also supply your own account settings at build time with `--recipe /path/to/private.toml`; see [building](BUILD.en.md#complete-desktop-build). The build output contains account data; keep it on your own computer.
 
@@ -61,23 +61,19 @@ Not available:
 - legacy OpenGL apps (the graphics stack targets Metal/Turnip without `NSOpenGLPixelFormat`; for terminals such as WezTerm, set `front_end = 'WebGpu'` in `~/.wezterm.lua` to use Metal).
 
 Known limitations:
-See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag finds no peripheral, check the connection and driver availability. Internal cameras and flash are verified on hardware and enabled by default (`sm8750-camera=5`, `sm8750-torch=2`); only the Hexagon NPU remains pending.
+See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag finds no peripheral, check the connection and driver. Internal cameras and flash are verified on hardware and enabled by default (`sm8750-camera=5`, `sm8750-torch=2`). Stylus input, external display output, IR transmission and the Hexagon NPU remain unsupported. Stylus telemetry does not publish a pen device. On-device validation of Metal 4 and ICB continues.
 
 ## How do smart power-path bypass and charge limits work
 
-`PianoPower` uses the stock HyperOS 4 ADSP charge-enable register (`0x2003`) to enable hardware power-path bypass (halting battery charging while keeping 5 V / 9 V external power feeding `VSYS`):
+At ≤0 °C or ≥52 °C withdraw in emergency. Above 0 and below 15 °C or at 45 to below 52 °C use recoverable thermal bypass. At 42–44.9 °C cap FCC at 1500 mA. Recovery requires 17–43 °C and clearance of reduced float. Manual, CHLS and full holds are separate.
 
-- **Default**: charge limit is off (`100%`), automatically switching to bypass once full (`100%`) to avoid trickle wear.
-- **Manual controls**: the **`PianoStatus.app`** battery card provides a persistent **`100% | 80% | 85% | Bypass`** selector. Selecting `80%` or `85%` enters bypass at the cap and resumes charging after a 5% drop; manual `Bypass` engages immediately while auto-topping up from `< 20%` to `25%`.
-- **Thermal & handover safety**: between 42–44.9 °C, `PianoPower` keeps external input active while tapering battery `FCC ≤ 1500 mA`; at 45–51.9 °C or `< 15 °C`, it enters recoverable thermal bypass (resuming within 17–43 °C). System sleep runs `McaSleepHandover` for autonomous safe 5 V Buck charging (retaining `0x2003 = 0` when limit, full, manual, or JEITA bypass applies); shutdown, detach, or fault recovery always restores `0x2003 = 1`.
+Pack FV = (raw 0x2007 + 3600)/2 mV. Reject above FV +20 mV or at least 4520 mV. At raw ≤4520, exceeding FV −30 mV can trigger thermal bypass. Capability determines 9 V PPS, 12 V fixed PD up to 1.5 A without pump contention, 9 V fixed PD or QC. UI labels cannot prove rail voltage.
+
+Sleep handover attempts to confirm bypass before raising ICL. PD allows up to 3 A or a 1500 mA fallback, SDP 500 mA and bypass at most 1500 mA. Keep sticky `mcaHandoverUnconfirmed` logs. HardwareDiag includes `chargePolicy` conditionally and `inhibitedBy` only for named inhibition. Idle `floorSync` checks the 100 mA baseline. `grouped-list` is diagnostic.
 
 ## Why do browser tests report 60 Hz
 
-The hardware display pipeline (`Sm8750Dpu`, `119.95 Hz` measured) and macOS `CoreGraphics` run natively at **120 Hz**. If web tests such as TestUFO show 60 Hz in Safari, Safari's default 60 fps power-saving cap is active:
-
-- Open **Safari → Settings → Advanced** and enable **Show features for web developers**;
-- Open **Feature Flags**, search for `60fps`, uncheck **`Prefer Page Rendering Updates near 60fps`**, and restart Safari (or test in Chrome/Edge).
-- macOS Low Power Mode also caps refresh rate at 60 Hz.
+Boot defaults to 120 Hz. Check active mode (144/120/90/60 Hz) and separate app submissions from panel scans. Safari throttling is one possible explanation.
 
 ## Which settings differ from native macOS
 
@@ -116,4 +112,4 @@ Remove personal information such as serial numbers, Wi‑Fi network names and ac
 
 ## Stock firmware sources
 
-Supply touch, keyboard, amplifier, GPU and Wi-Fi firmware locally. See [inputs](BUILD.en.md#inputs) and the [provenance of the shared UEFI configuration](../NOTICE).
+Follow the [input list](HOW-TO-START.en.md) under `$INPUTS/piano-firmware` for touch, keyboard, amplifiers, `Sm8750Video/vpu35_4v.mbn`, Adreno830 and WCN7860. Keep optional sensor configuration separate.
