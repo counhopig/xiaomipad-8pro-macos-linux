@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 """Unit tests for APFS checkpoint identity and commit readback helpers in image/system_disk.py."""
 import hashlib
 from pathlib import Path

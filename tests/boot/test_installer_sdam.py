@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 """Verify boot/installer/device SDAM2 base64 sentinels match boot/stage0/handoff.h."""
 import base64
 from pathlib import Path

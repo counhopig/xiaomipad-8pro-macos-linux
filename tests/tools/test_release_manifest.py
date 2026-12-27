@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 """Unit tests for tools/build-support/release_manifest.py and installer-pack metadata."""
 import hashlib
 import json

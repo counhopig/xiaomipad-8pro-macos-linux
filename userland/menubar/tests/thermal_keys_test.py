@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 """Contract test: thermal IORegistry keys read by PianoStatus match Sm8750Thermal."""
 from pathlib import Path
 import re

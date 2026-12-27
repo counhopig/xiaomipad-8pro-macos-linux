@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 // Synthetic events only. No real key input, real hardware or diagnostic probes.
 #import "KeyboardTest.h"
 #include <assert.h>

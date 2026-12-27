@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: LicenseRef-MITNC-1.1
+# SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 """Contract test: pianoPerformSwitch rolls back PianoBootMailbox if kAERestart fails."""
 from pathlib import Path
 import re

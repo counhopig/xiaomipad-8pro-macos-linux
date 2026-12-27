@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 #define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <fcntl.h>

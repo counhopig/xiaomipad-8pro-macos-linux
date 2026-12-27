@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: LicenseRef-MITNC-1.1
+// SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1
 // Exercise HardwareDiag and hardware-diag reports without querying a service.
 #import "DiagCore.h"
 #include <assert.h>
