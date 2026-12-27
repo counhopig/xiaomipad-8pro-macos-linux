@@ -20,7 +20,7 @@ unsigned calls[GpuMethodCount];
 uint64_t budget = UINT64_MAX;
 bool refuseSubmit;
 
-alignas(GpuPageBytes) static GpuPage page;
+alignas(GpuPageBytes) GpuPage page;
 static std::mutex mutex;
 static std::condition_variable changed;
 static std::map<uint64_t, Bo> bos;                     // by address
@@ -57,6 +57,15 @@ static void reach(uint32_t slot, uint64_t value) {
 
 static bool reached(const GpuPoint &point) { return page.slots[timelines.at(point.handle)] >= point.value; }
 
+static void bind(const Job &job) {
+    std::map<uint32_t, const char *> &bound = const_cast<Bo *>(byHandle(job.bind.bo))->bound;
+    const Bo *memory = byHandle(job.bind.memory);
+    for (const GpuBindRange &range : job.ranges)
+        for (uint32_t i = 0; i < range.pages; i++)
+            if (memory) bound[range.page + i] = memory->memory + 4096ull * (range.memory_page + i);
+            else bound.erase(range.page + i);
+}
+
 static void end(size_t count, bool faulted) {
     for (size_t i = unfinished(); count && i < jobs.size(); i++) {
         Job &job = jobs[i];
@@ -66,6 +75,7 @@ static void end(size_t count, bool faulted) {
         count--;
         if (faulted)
             reach(slot + 1, job.value);
+        bind(job);
         job.done = true;
         reach(slot, job.value);
         for (const GpuPoint &point : job.signals)
@@ -111,22 +121,58 @@ uint64_t liveBytes() {
 
 static kern_return_t create(const GpuBoCreate &in, GpuBoCreated &out) {
     const bool made = in.source == GpuBoNew;
-    if (made ? in.object || !in.bytes : in.flags & (GpuBoCached | GpuBoNoCpu | GpuBoUnbacked))
+    const bool sparse = in.flags & GpuBoSparse;
+    if (made ? in.object || !in.bytes : in.flags & (GpuBoCached | GpuBoNoCpu | GpuBoUnbacked | GpuBoSparse))
+        return kIOReturnBadArgument;
+    if (sparse && in.flags != GpuBoSparse)
         return kIOReturnBadArgument;
     if ((in.source == GpuBoSurface && in.bytes) || (in.source == GpuBoPages && (in.object | in.bytes) & 4095))
         return kIOReturnBadArgument;
     const uint64_t bytes = in.source == GpuBoSurface ? 1 << 20 : pages(in.bytes);
-    if (made && !(in.flags & GpuBoUnbacked) && liveBytes() + bytes > budget)
+    if (made && !(in.flags & (GpuBoUnbacked | GpuBoSparse)) && liveBytes() + bytes > budget)
         return kIOReturnNoMemory;
-    char *memory = in.source == GpuBoPages ? reinterpret_cast<char *>(in.object) : static_cast<char *>(aligned_alloc(16384, bytes));
-    if (in.source != GpuBoPages)
+    char *memory = sparse                    ? nullptr
+                   : in.source == GpuBoPages ? reinterpret_cast<char *>(in.object)
+                                             : static_cast<char *>(aligned_alloc(16384, bytes));
+    if (memory && in.source != GpuBoPages)
         memset(memory, 0, bytes);
     const Bo bo = {nextHandle++, nextAddress, bytes, in.object, memory, in.source, in.flags, uint32_t(in.flags & GpuBoUnbacked ? GpuBoEmpty : GpuBoKeep),
-                   false, 0};
+                   false, 0, {}};
     nextAddress += bytes + 16384;                      // addresses are never used twice, and neighbours never touch
     bos[bo.iova] = bo;
     out = {bo.handle, bo.iova, made && !(in.flags & GpuBoNoCpu) ? reinterpret_cast<uint64_t>(memory) : 0, bytes};
     return KERN_SUCCESS;
+}
+
+static kern_return_t add(Job &job, GpuSubmitted &out) {
+    job.value = 1;
+    for (const Job &other : jobs)
+        job.value += other.queue == job.queue;
+    jobs.push_back(job);
+    out.value = job.value;
+    if (atOnce)
+        end(SIZE_MAX, false);
+    return KERN_SUCCESS;
+}
+
+static kern_return_t submitBind(const char *in, size_t bytes, GpuSubmitted &out) {
+    const GpuBind &head = *reinterpret_cast<const GpuBind *>(in);
+    const Bo *bo = byHandle(head.bo), *memory = byHandle(head.memory);
+    if (refuseSubmit || bytes > GpuMaxInput || bytes != sizeof(head) + sizeof(GpuBindRange) * head.ranges || !head.ranges || head.zero)
+        return kIOReturnBadArgument;
+    if (head.waits || head.signals || !timelines.count(head.queue))                         // the backend has no use for those points
+        return kIOReturnBadArgument;
+    if (!bo || bo->closed || !(bo->flags & GpuBoSparse) || (head.memory && (!memory || !memory->memory)))
+        return kIOReturnBadArgument;
+    const auto *ranges = reinterpret_cast<const GpuBindRange *>(in + sizeof(head));
+    uint64_t end = 0;
+    for (const GpuBindRange &range : std::vector(ranges, ranges + head.ranges)) {
+        if (!range.pages || range.page < end || (memory ? (range.memory_page + uint64_t(range.pages)) * 4096 > memory->bytes : range.memory_page))
+            return kIOReturnBadArgument;
+        end = uint64_t(range.page) + range.pages;
+    }
+    Job job = {.queue = head.queue, .bind = head, .ranges = {ranges, ranges + head.ranges}};
+    return end * 4096 > bo->bytes ? kIOReturnBadArgument : add(job, out);
 }
 
 static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
@@ -144,14 +190,7 @@ static kern_return_t submit(const char *in, size_t bytes, GpuSubmitted &out) {
     take(job.surfaces, head.surfaces);
     take(job.waits, head.waits);
     take(job.signals, head.signals);
-    job.value = 1;
-    for (const Job &other : jobs)
-        job.value += other.queue == job.queue;
-    jobs.push_back(job);
-    out.value = job.value;
-    if (atOnce)
-        end(SIZE_MAX, false);
-    return KERN_SUCCESS;
+    return add(job, out);
 }
 
 // Never waits for long, as if signals kept interrupting the thread.
@@ -171,9 +210,9 @@ static kern_return_t call(uint32_t method, const char *in, size_t inBytes, void 
     const uint64_t handle = inBytes >= 8 ? *reinterpret_cast<const uint64_t *>(in) : 0;
     switch (method) {
     case GpuMethodInfo:
-        *static_cast<GpuInfo *>(out) = {.chip_id = 0x44050001, .flags = GpuInfoCached, .page = reinterpret_cast<uint64_t>(&page),
+        *static_cast<GpuInfo *>(out) = {.chip_id = 0x44050001, .flags = GpuInfoCached | GpuInfoRayTracing, .page = reinterpret_cast<uint64_t>(&page),
                                         .gmem_base = 0x4000000, .uche_trap_base = 0x1fffffffff000, .gmem_bytes = 0xc00000,
-                                        .highest_bank_bit = 16, .ubwc_swizzle = 6, .ubwc_version = 5, .macrotile_mode = 1,
+                                        .highest_bank_bit = 16, .ubwc_swizzle = 6, .ubwc_version = 5, .macrotile_mode = 1, .cores = 6,
                                         .max_bo_bytes = 6ull << 30, .budget_bytes = 8ull << 30};
         return KERN_SUCCESS;
     case GpuMethodBoCreate:
@@ -221,6 +260,8 @@ static kern_return_t call(uint32_t method, const char *in, size_t inBytes, void 
         return KERN_SUCCESS;
     case GpuMethodSubmit:
         return submit(in, inBytes, *static_cast<GpuSubmitted *>(out));
+    case GpuMethodBind:
+        return submitBind(in, inBytes, *static_cast<GpuSubmitted *>(out));
     case GpuMethodWait:
         return wait(lock, *reinterpret_cast<const GpuWait *>(in), reinterpret_cast<const GpuPoint *>(in + sizeof(GpuWait)));
     case GpuMethodClose:

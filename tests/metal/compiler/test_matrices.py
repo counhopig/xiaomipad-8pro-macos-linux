@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""The 8x8 matrices that a simdgroup of 32 threads holds together, against plain ones worked out here."""
+"""The matrices that a simdgroup of 32 threads holds together, against plain ones worked out here."""
+import itertools
 import random
 import struct
 import unittest
@@ -60,8 +61,52 @@ def whole(seed, count=64):
     return random.Random(seed).choices([float(n) for n in range(-4, 5)], k=count)
 
 
-def sums(a, b, c):
-    return [c[8 * i + j] + sum(a[8 * i + k] * b[8 * k + j] for k in range(8)) for i in range(8) for j in range(8)]
+def sums(a, b, c, size=8):
+    return [c[size * i + j] + sum(a[size * i + k] * b[size * k + j] for k in range(size)) for i in range(size) for j in range(size)]
+
+
+def places(size, lane):
+    """Which elements a lane holds, as Apple's kernels fill them: of 4x4 there is a matrix for every eight lanes, of 16x16 a lane has two rows."""
+    row, pair = lane >> 1 & 3 | lane >> 2 & 4, lane & 1 | lane >> 2 & 2
+    if size == 4:
+        return [lane // 8 * 16 + (row & 3) * 4 + (pair & 1) * 2 + n for n in range(2)]
+    width = size // 4
+    return [(row + below) * size + pair * width + n for below in range(0, size, 8) for n in range(width)]
+
+
+class Tiles(unittest.TestCase):
+    def test_a_simdgroup_copies_a_tile_together(self):
+        """Seven by five elements out of four by six, from an offset: those that the source lacks are zero, or the nearest."""
+        given = list(range(1, 61))
+        copy = '@air.simdgroup_async_copy_2d.p3i8.p1i8'
+        for clamped, (left, top) in itertools.product((0, 1), ((0, 0), (2, 3), (-2, -1))):
+            with self.subTest(clamped=clamped, left=left, top=top):
+                text = air.kernel(f'''%event = alloca ptr
+%at = getelementptr i32, ptr addrspace(1) %b0, i64 60
+%narrow = load <2 x i32>, ptr addrspace(1) %at
+%offset = sext <2 x i32> %narrow to <2 x i64>
+%e = call ptr {copy}(i64 4, i64 4, ptr addrspace(3) @tile, i64 8, i64 1, <2 x i64> <i64 7, i64 5>, ptr addrspace(1) %b0, i64 9, i64 1, <2 x i64> <i64 4, i64 6>, <2 x i64> %offset, i32 {clamped})
+store ptr %e, ptr %event
+call void @air.wait_simdgroup_events(i32 1, ptr %event)
+%m0 = getelementptr i32, ptr addrspace(3) @tile, i32 %lane
+%m1 = getelementptr i32, ptr addrspace(3) %m0, i32 32
+%v0 = load i32, ptr addrspace(3) %m0
+%v1 = load i32, ptr addrspace(3) %m1
+%o0 = getelementptr i32, ptr addrspace(1) %b1, i32 %lane
+%o1 = getelementptr i32, ptr addrspace(1) %o0, i32 32
+store i32 %v0, ptr addrspace(1) %o0
+store i32 %v1, ptr addrspace(1) %o1''', ['i32', 'i32'], [], f'''@tile = internal addrspace(3) global [64 x i32] undef, align 4
+declare ptr {copy}(i64, i64, ptr addrspace(3), i64, i64, <2 x i64>, ptr addrspace(1), i64, i64, <2 x i64>, <2 x i64>, i32)
+declare void @air.wait_simdgroup_events(i32, ptr)
+''', extra=[('i32 %lane', '!"air.thread_index_in_simdgroup"')])
+                nir, header = lab.compile(air.assemble(text), lab.COMPUTE)
+                self.assertEqual(32, header.threadExecutionWidth)
+                source, out = lab.Buffer(struct.pack('<62i', *given, left, top)), lab.Buffer(bytes(256))
+                lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: source.address, 1: out.address}), (1, 1, 1), (32, 1, 1), simdgroup=32)
+                got = struct.unpack('<64i', out.bytes())
+                there = lambda x, y: given[9 * max(0, min(y, 5)) + max(0, min(x, 3))] if clamped or (0 <= x < 4 and 0 <= y < 6) else 0
+                self.assertEqual([[there(x + left, y + top) for x in range(7)] for y in range(5)],
+                                 [list(got[8 * y:8 * y + 7]) for y in range(5)])
 
 
 class Matrices(unittest.TestCase):
@@ -204,6 +249,46 @@ store <4 x i32> %r3, ptr addrspace(1) %p0
 store <4 x i32> %o3, ptr addrspace(1) %p1''', [('<4 x i32>', [(0,) * 4] * 32)] * 2, f'declare i16 {name}num_elements_per_thread()\ndeclare <2 x i16> {name}element_coordinates(i16)')
         self.assertEqual(own, coordinates)
         self.assertEqual(64, len({x[k:k + 2] for x in own for k in (0, 2)}))
+
+    def multiply(self, size, types, matrices, call, declaration):
+        """CALL makes %r of the lane's elements %x0, %x1 and %x2 of the matrices. TYPES: theirs and the result's."""
+        width = len(places(size, 0))
+        buffers = [(f'<{width} x {t}>', [tuple(m[p] for p in places(size, lane)) for lane in range(32)]) for t, m in zip(types, matrices)]
+        *_, got = self.execute(f'{call}\nstore <{width} x {types[3]}> %r, ptr addrspace(1) %p3', [*buffers, (f'<{width} x {types[3]}>', [(0,) * width] * 32)], declaration)
+        elements = {p: x for lane, row in enumerate(got) for p, x in zip(places(size, lane), row)}
+        return [elements[p] for p in range(32 * width)]
+
+    def test_products_of_pairs(self):
+        """llvm.agx2.f32matmad8x8 and 4x4, as in MPSNeuralNetwork's convolutions."""
+        a, b, c = whole(1), whole(2), whole(3)
+        for size in (8, 4):
+            with self.subTest(size=size):
+                name, step = f'@llvm.agx2.f32matmad{size}x{size}.v2f32', size * size
+                got = self.multiply(size, ['float'] * 4, (a, b, c), f'%r = call fast <2 x float> {name}(<2 x float> %x0, <2 x float> %x1, <2 x float> %x2)',
+                                    f'declare <2 x float> {name}(<2 x float>, <2 x float>, <2 x float>)')
+                self.assertEqual([x for n in range(0, 64, step) for x in sums(a[n:n + step], b[n:n + step], c[n:n + step], size)], got)
+
+    def test_products_of_16_halves(self):
+        a, b, c = (whole(n, 256) for n in range(3))
+        name = '@llvm.agx3.fgemm16x16x16.v8f16.v8f16'
+        types, declaration = ['half', 'half', 'float', 'float'], f'declare <8 x float> {name}(<8 x half>, i32, <8 x half>, i32, <8 x float>)'
+        call = f'%r = call fast <8 x float> {name}(<8 x half> %x0, i32 0, <8 x half> %x1, i32 {{}}, <8 x float> %x2)'
+        self.assertEqual(sums(a, b, c, 16), self.multiply(16, types, (a, b, c), call.format(0), declaration))
+        with self.assertRaisesRegex(lab.Refused, 'transposed'):
+            self.multiply(16, types, (a, b, c), call.format(1), declaration)
+
+    def test_products_of_16_bytes(self):
+        """Either factor is signed or not, and the sums wrap around."""
+        bits, (*c,) = random.Random(5).choices(range(256), k=512), random.Random(6).choices(range(-2**31, 2**31), k=256)
+        name = '@llvm.agx3.igemm.v8i32.i64.i64.v8i32'
+        for signed in ((1, 1), (0, 1), (0, 0)):
+            with self.subTest(signed=signed):
+                a, b = ([x - 256 * (one and x > 127) for x in half] for one, half in zip(signed, (bits[:256], bits[256:])))
+                got = self.multiply(16, ['i8', 'i8', 'i32', 'i32'], (a, b, c), f'''%left = bitcast <8 x i8> %x0 to i64
+%right = bitcast <8 x i8> %x1 to i64
+%r = call <8 x i32> {name}(i8 16, i8 16, i8 16, i16 9, i64 %left, i16 {11 + 64 * signed[0]}, i64 %right, i16 {11 + 64 * signed[1]}, <8 x i32> %x2, i16 9)''',
+                                    f'declare <8 x i32> {name}(i8, i8, i8, i16, i64, i16, i64, i16, <8 x i32>, i16)')
+                self.assertEqual([(x + 2**31) % 2**32 - 2**31 for x in sums(a, b, c, 16)], got)
 
     def test_larger_matrices(self):
         name = '@air.simdgroup_matrix_16x16x16_multiply_accumulate.f.f.v8f32.v8f32.v8f32.v8f32'

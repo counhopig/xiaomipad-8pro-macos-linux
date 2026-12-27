@@ -31,6 +31,7 @@ static VkMemoryPropertyFlags properties(Storage storage) {
     case Storage::Shared: return shared;
     case Storage::Cached: return shared | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
     case Storage::Memoryless: return device | VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT;
+    case Storage::Sparse: break;
     }
     UNREACHABLE("a storage");
 }
@@ -80,16 +81,10 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
     return true;
 }
 
-bool allocate(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
-    if (bytes > largestShared || storage == Storage::Memoryless)
-        return allocateWhole(d, bytes, properties(storage), out);
-    return allocateRange(d, bytes, alignment, storage, out);
-}
-
-static kern_return_t import(Device *d, GpuBoSource source, uint64_t object, VkDeviceSize bytes, void *contents, Allocation *out) {
+static kern_return_t create(Device *d, const GpuBoCreate &request, void *contents, Allocation *out) {
     tu_device *tu = state(d).tu;
     struct tu_bo *bo;
-    if (kern_return_t failed = tu_darwin_import(tu, source, object, bytes, &bo))
+    if (kern_return_t failed = tu_darwin_create(tu, request, &bo))
         return failed;
     const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bo->size};
     auto *memory = static_cast<tu_device_memory *>(vk_device_memory_create(&tu->vk, &info, nullptr, sizeof(tu_device_memory)));
@@ -106,10 +101,20 @@ static kern_return_t import(Device *d, GpuBoSource source, uint64_t object, VkDe
     return KERN_SUCCESS;
 }
 
-kern_return_t importSurface(Device *d, uint32_t surfaceID, Allocation *out) { return import(d, GpuBoSurface, surfaceID, 0, nullptr, out); }
+kern_return_t importSurface(Device *d, uint32_t surfaceID, Allocation *out) {
+    return create(d, {.object = surfaceID, .source = GpuBoSurface}, nullptr, out);
+}
 
 kern_return_t importPages(Device *d, void *pages, VkDeviceSize bytes, Allocation *out) {
-    return import(d, GpuBoPages, reinterpret_cast<uintptr_t>(pages), bytes, pages, out);
+    return create(d, {.object = reinterpret_cast<uintptr_t>(pages), .bytes = bytes, .source = GpuBoPages}, pages, out);
+}
+
+bool allocate(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
+    if (storage == Storage::Sparse)
+        return create(d, {.bytes = bytes, .source = GpuBoNew, .flags = GpuBoSparse}, nullptr, out) == KERN_SUCCESS;
+    if (bytes > largestShared || storage == Storage::Memoryless)
+        return allocateWhole(d, bytes, properties(storage), out);
+    return allocateRange(d, bytes, alignment, storage, out);
 }
 
 void free(Device *d, const Allocation &allocation) {
@@ -120,6 +125,10 @@ void free(Device *d, const Allocation &allocation) {
     Pool &pool = allocation.block->cached ? state(d).cached : state(d).writeCombined;
     std::lock_guard lock(pool.mutex);
     pool.freed.push_back({state(d).jobs.newest(), allocation.block, allocation.address, align64(allocation.bytes, cacheLine)});
+}
+
+bool givePages(Device *d, const Allocation &allocation) {
+    return tu_allocate_lazy_memory(state(d).tu, tu_device_memory_from_handle(allocation.memory)) == VK_SUCCESS;
 }
 
 Purgeable setPurgeable(Device *, const Allocation &allocation, Purgeable wanted) {

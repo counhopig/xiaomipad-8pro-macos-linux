@@ -108,6 +108,25 @@ void withinAScope() {
            both(waiting(UnitVertex, transfer), waiting(UnitFragment, transfer)));
 }
 
+void argumentsOfTheCommandProcessor() {
+    constexpr Units command = bit(UnitCommand);
+    Tracker tracker;
+    Memory arguments;
+    tracker.beginScope();
+    tracker.wait(compute, command | compute);
+    expect("work without arguments does not make the command processor wait", tracker.take(), waiting(UnitCompute, compute));
+    tracker.beginScope();
+    tracker.wait(fragment, command);
+    tracker.readArguments();
+    expect("all it was told to wait for, once it reads some", tracker.take(), both(waiting(UnitCompute, command), waiting(UnitFragment, command)));
+    tracker.beginScope();
+    tracker.readArguments();
+    expect("and only then", tracker.take(), {});
+    step(tracker, arguments, 0, compute);
+    tracker.readArguments();
+    expect("arguments that a dispatch wrote", step(tracker, arguments, command, 0), waiting(UnitCompute, command));
+}
+
 void untrackedMemory() {
     Tracker tracker;
     Memory buffer;
@@ -187,6 +206,7 @@ int main() {
     dispatchesOnOneBuffer();
     oneBarrierForMany();
     withinAScope();
+    argumentsOfTheCommandProcessor();
     untrackedMemory();
     whatWasAccessed();
     manyResourcesAndTwoThreads();

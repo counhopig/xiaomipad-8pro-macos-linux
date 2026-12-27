@@ -68,7 +68,7 @@ def main():
     names = runpy.run_path(str(REPO / 'tools/build-support/metal_compiler.py'))['LLVM_LIBRARIES']
     lab.library(output / 'compiler.so', [*sorted((REPO / 'userland/metal/compiler').glob('*.cpp')), HERE / 'translate.cpp'], 'tu_shader.cc', TURNIP,
                 [llvm / 'include'], [llvm / f'lib/libLLVM{name}.a' for name in names])
-    lab.library(output / 'gpu.so', [HERE / 'gpu.cpp', REPO / 'userland/metal/compiler/simdgroups.cpp'], 'lvp_device.c', SOFTWARE)
+    lab.library(output / 'gpu.so', [HERE / 'gpu.cpp', HERE / 'rays.cpp', REPO / 'userland/metal/compiler/simdgroups.cpp'], 'lvp_device.c', SOFTWARE)
 
 
 if __name__ == '__main__':

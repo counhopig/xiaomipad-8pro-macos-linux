@@ -1,8 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #ifndef GPU_TIMELINE_H
 #define GPU_TIMELINE_H
-#include "A830Rings.h"
-#include "gpu_abi.h"
+#include "GpuHardware.h"
 
 /* A connection's shared page as the driver sees it. The slots are written under the completion lock. */
 struct GpuSlots {
@@ -23,7 +22,7 @@ struct GpuSlots {
     void wake()
     {
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if(__atomic_load_n(&waiting,__ATOMIC_RELAXED))a830Wakeup(&waiting);
+        if(__atomic_load_n(&waiting,__ATOMIC_RELAXED))GpuWakeup(&waiting);
     }
 };
 
@@ -54,10 +53,8 @@ struct GpuRun {uint32_t seq;uint64_t since,done;};
  * and the surfaces it wrote last. */
 struct GpuTimeline {
     uint32_t references=1;
-    unsigned blocker=0;                                /* ring mask for blocked, only during the scheduler's scan */
     uint64_t value=0;                                  /* written under the completion lock */
-    uint64_t promised[A830Rings::Count]={};            /* what the work already on each ring will bring it to */
-    uint64_t blocked=0;                                /* highest queued value stalled behind an abandoned job */
+    uint64_t promised[GpuRings::Count]={};            /* what the work already on each ring will bring it to */
     uint64_t coming=0;                                 /* what the jobs in the line will bring it to */
     GpuJobList held;                                   /* jobs not in the line, for want of a value of this one */
     GpuView *views=nullptr;                            /* written under the device's and the completion lock */
@@ -80,7 +77,7 @@ struct GpuTimeline {
         __atomic_store_n(&value,to,__ATOMIC_RELEASE);
         for(GpuView *v=views;v;v=v->next) {v->slots->store(v->slot,to);v->slots->wake();}
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        if(__atomic_load_n(&waiting,__ATOMIC_RELAXED))a830Wakeup(&waiting);
+        if(__atomic_load_n(&waiting,__ATOMIC_RELAXED))GpuWakeup(&waiting);
     }
 };
 struct GpuMoment {GpuTimeline *timeline=nullptr;uint64_t value=0;};

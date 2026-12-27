@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "ComputeEncoder4.h"
+#import "../Builds.h"
 #import "../Dispatches.h"
 #import "../Events.h"
+#import "../Tensor.h"
 #import "../Transfers.h"
 #import "ArgumentTable.h"
 #import "CounterHeap.h"
@@ -11,6 +13,7 @@
     Copies _copies;                                    // up to date
     std::unique_ptr<Dispatches> _dispatches;
     std::unique_ptr<Transfers> _transfers;
+    std::unique_ptr<Builds> _builds;
     Barrier _after;                                    // between this encoder and all that comes after it
 }
 
@@ -20,6 +23,7 @@
     _recording = commandBuffer->_recorded->recording.get();
     _dispatches = std::make_unique<Dispatches>(*_recording, _copies, false);
     _transfers = std::make_unique<Transfers>(*_recording, _copies, false);
+    _builds = std::make_unique<Builds>(*_recording, false);
     _recording->hazards.beginEncoder();
     return self;
 }
@@ -31,7 +35,7 @@
 }
 
 - (void)refuse:(SEL)method { _recording->refuse(method); }
-- (MTLStages)stages { return MTLStageDispatch | MTLStageBlit; }
+- (MTLStages)stages { return MTLStageDispatch | MTLStageBlit | MTLStageAccelerationStructure; }
 
 #include "../TransferCommon.inc"
 
@@ -49,14 +53,19 @@
 }
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline { _dispatches->setPipeline((AdrenoComputePipeline *)pipeline); }
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index { _dispatches->setThreadgroupMemory(length, index); }
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { _dispatches->setImageblock(width, height); }
 
 - (void)dispatchThreadgroups:(MTLSize)threadgroups threadsPerThreadgroup:(MTLSize)threads { _dispatches->dispatchThreadgroups(threadgroups, threads); }
 - (void)dispatchThreads:(MTLSize)grid threadsPerThreadgroup:(MTLSize)threads { _dispatches->dispatchThreads(grid, threads); }
 - (void)dispatchThreadgroupsWithIndirectBuffer:(MTLGPUAddress)arguments threadsPerThreadgroup:(MTLSize)threads {
     _dispatches->dispatchIndirect(arguments, nil, threads);
 }
+- (void)dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)arguments { _dispatches->dispatchThreadsIndirect(arguments); }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands withRange:(NSRange)range {
     if (!_dispatches->execute((AdrenoIndirectCommands *)commands, range)) [self refuse:_cmd];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(MTLGPUAddress)range {
+    if (!_dispatches->execute((AdrenoIndirectCommands *)commands, range, nil)) [self refuse:_cmd];
 }
 
 - (void)writeTimestampWithGranularity:(MTL4TimestampGranularity)granularity
@@ -70,13 +79,13 @@
 // ---- order
 
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before options:(NSUInteger)options {
-    _dispatches->wait(everyUnitOf(after), everyUnitOf(before));
+    _dispatches->wait(everyUnitOf(after) | aliasUnitOf(options), everyUnitOf(before) | aliasUnitOf(options));
 }
 - (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before options:(NSUInteger)options {
-    _dispatches->wait(everyUnitOf(after), everyUnitOf(before));
+    _dispatches->wait(everyUnitOf(after) | aliasUnitOf(options), everyUnitOf(before) | aliasUnitOf(options));
 }
 - (void)barrierAfterStages:(MTLStages)after beforeQueueStages:(MTLStages)before options:(NSUInteger)options {
-    _after.add(everyUnitOf(after), everyUnitOf(before));
+    _after.add(everyUnitOf(after) | aliasUnitOf(options), everyUnitOf(before) | aliasUnitOf(options));
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
     _recording->waitForFence((AdrenoFence *)fence, everyUnitOf(stages));
@@ -85,14 +94,11 @@
     _recording->updateFence((AdrenoFence *)fence, everyUnitOf(stages));
 }
 
-REFUSED(dispatchThreadsWithIndirectBuffer:(MTLGPUAddress)arguments)
-REFUSED(executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(MTLGPUAddress)range)
 REFUSED(setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index)
-REFUSED(setImageblockWidth:(NSUInteger)width height:(NSUInteger)height)
 REFUSED(fillTexture:(id<MTLTexture>)texture level:(NSUInteger)level slice:(NSUInteger)slice region:(MTLRegion)region
               bytes:(const void *)bytes length:(NSUInteger)length)
 
 #include "EncoderCommon4.inc"
-#include "RayTracingRefused4.inc"
+#include "AccelerationCommands4.inc"
 
 @end

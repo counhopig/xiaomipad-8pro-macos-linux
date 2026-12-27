@@ -5,7 +5,7 @@
 
 namespace adreno {
 
-static VkPipeline makeConversion(Device *d, std::span<const uint8_t> code) {
+VkPipeline makeBuiltin(Device *d, std::span<const uint8_t> code) {
     ShaderCode *shader = loadShader(d, code);
     if (!shader)
         return VK_NULL_HANDLE;
@@ -23,20 +23,26 @@ static VkPipeline makeConversion(Device *d, std::span<const uint8_t> code) {
     return pipeline;
 }
 
-bool canConvert(Device *d) {
+static VkPipeline pipeline(Device *d, Step step) {
     State &s = state(d);
-    std::lock_guard lock(s.conversionsMutex);
-    for (size_t i = 0; i < std::size(s.conversions); i++)
-        if (!s.conversions[i] && !(s.conversions[i] = makeConversion(d, {adreno_conversions[i].data, adreno_conversions[i].size})))
-            return false;
-    return true;
+    std::lock_guard lock(s.stepsMutex);
+    const auto &code = adreno_steps[size_t(step)];
+    VkPipeline &made = s.steps[size_t(step)];
+    if (!made)
+        made = makeBuiltin(d, {code.data, code.size});
+    return made;
 }
 
-void convert(Device *d, VkCommandBuffer commands, Conversion conversion, uint64_t rows, uint32_t width, uint32_t height) {
-    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, state(d).conversions[size_t(conversion)]);
-    vkCmdPushConstants(commands, d->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute), sizeof rows, &rows);
-    constexpr uint32_t side = conversionThreads;
-    dispatch(commands, {.threadsPerThreadgroup = {side, side, 1}, .threadsPerGrid = {width, height, 1}});
+bool step(Device *d, VkCommandBuffer commands, Step step, uint64_t record, Dispatch grid) {
+    const VkPipeline function = pipeline(d, step);
+    if (!function)
+        return false;
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, function);
+    vkCmdPushConstants(commands, d->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute), sizeof record, &record);
+    grid.threadsPerThreadgroup[0] = grid.threadsPerThreadgroup[1] = stepThreads;
+    grid.threadsPerThreadgroup[2] = 1;
+    dispatch(commands, grid);
+    return true;
 }
 
 }  // namespace adreno

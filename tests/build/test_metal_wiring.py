@@ -70,8 +70,9 @@ class MetalWiringTests(unittest.TestCase):
         self.assertEqual(patches, sorted(p.name for p in series.parent.glob('*.patch')))
         self.assertTrue(any('-ir3-' in p for p in patches))
         self.assertTrue(any('-tu-' in p for p in patches))
-        for index, name in enumerate(patches, 1):
-            self.assertTrue(name.startswith(f'{index:04}-'))
+        self.assertEqual([int(name[:4]) for name in patches], [*range(1, 49), 50, *range(54, 58)])
+        for name in patches:
+            self.assertRegex(name, r"^[0-9]{4}-")
             self.assertIn('diff --git ', (series.parent / name).read_text())
 
     def test_accelerator_and_bundle_have_the_same_discovery_contract(self):

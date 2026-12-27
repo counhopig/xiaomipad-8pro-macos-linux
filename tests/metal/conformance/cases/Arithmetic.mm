@@ -169,6 +169,41 @@ CASE("arithmetic.periodic") {
     }, [](float got, float want) { return std::fabs(got - want) <= 0x1p-13f; });
 }
 
+CASE("arithmetic.limits") {
+    // The precise functions of operands that are zero, infinite or NaN, or whose reciprocal is no normal number.
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeSafe;
+    options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    const float values[] = {0, -0.f, 1, -1, 2, -3, 1e-15f, -7e-37f, 0x1p-126f, 1e38f, -2e38f, FLT_MAX, INFINITY, -INFINITY, NAN};
+    std::vector<Float2> given;
+    for (float x : values)
+        for (float y : values) given.push_back({x, y});
+    id<MTLBuffer> in = buffer(given), out = buffer(given.size() * sizeof(std::array<float, 4>));
+    dispatch(kernel(library(@R"metal(
+kernel void run(device const float2 *given [[buffer(0)]], device float4 *out [[buffer(1)]], uint at [[thread_position_in_grid]]) {
+    float x = given[at].x, y = given[at].y;
+    out[at] = float4(x / y, atan2(x, y), pow(x, y), 0);
+}
+)metal", options)), MTLSizeMake(given.size(), 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:in offset:0 atIndex:0];
+        [encoder setBuffer:out offset:0 atIndex:1];
+    });
+    // Within so many units of the last place. A result below the normal numbers may be zero.
+    auto check = [](const char *function, float x, float y, float got, float want, float units) {
+        if (bitsOf(got) == bitsOf(want) || (std::isnan(got) && std::isnan(want))) return;
+        const bool close = std::fabs(got - want) <= units * 0x1p-23f * std::fabs(want) || (!got && std::fabs(want) < 0x1p-126f);
+        expect(std::isfinite(want) && close && std::signbit(got) == std::signbit(want), @"%s is %.9g, not %.9g, for x=%.9g y=%.9g", function, got, want, x, y);
+    };
+    for (size_t i = 0; i < given.size(); i++) {
+        const auto [x, y] = given[i];
+        const auto [quotient, angle, power, none] = contents<std::array<float, 4>>(out)[i];
+        check("x / y", x, y, quotient, x / y, std::fabs(x / y) < 0x1p-102f ? 4 : 0);            // the smaller ones are not corrected
+        check("atan2(x, y)", x, y, angle, std::atan2(x, y), 6);
+        // -INFINITY to a power that is not whole is NaN here, as for other negative numbers, and not what C has.
+        if (x != -INFINITY || y == std::trunc(y)) check("pow(x, y)", x, y, power, std::pow(x, y), 16);
+    }
+}
+
 CASE("arithmetic.conversions") {
     // Of values that need no rounding, whose direction is the device's choice.
     auto halved = [](const Operands &o) { return std::floor(o.x * 16) * 0.0625f; };

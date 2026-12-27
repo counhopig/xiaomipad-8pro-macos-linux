@@ -113,7 +113,28 @@
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture {}
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)texture slice:(NSUInteger)slice level:(NSUInteger)level {}
 
-REFUSED(copyFromTensor:(id)source sourceOrigin:(id)sourceOrigin sourceDimensions:(id)sourceDimensions toTensor:(id)destination
-     destinationOrigin:(id)origin destinationDimensions:(id)dimensions)
-REFUSED(copyFromTensor:(id)source sourceOrigin:(id)sourceOrigin sourceDimensions:(id)sourceDimensions sourcePlane:(NSInteger)sourcePlane
-              toTensor:(id)destination destinationOrigin:(id)origin destinationDimensions:(id)dimensions destinationPlane:(NSInteger)plane)
+- (void)copyFromTensor:(id<MTLTensor>)source
+           sourceSlice:(MTLTensorSlice)sourceSlice
+              toTensor:(id<MTLTensor>)destination
+      destinationSlice:(MTLTensorSlice)destinationSlice {
+    if (!copyTensor(*_transfers, source, sourceSlice, destination, destinationSlice)) [self refuse:_cmd];
+}
+- (void)copyFromTensor:(id<MTLTensor>)source
+             sourceOrigin:(MTLTensorExtents *)sourceOrigin
+         sourceDimensions:(MTLTensorExtents *)sourceDimensions
+                 toTensor:(id<MTLTensor>)destination
+        destinationOrigin:(MTLTensorExtents *)origin
+    destinationDimensions:(MTLTensorExtents *)dimensions {
+    [self copyFromTensor:source sourceSlice:{sourceOrigin, sourceDimensions} toTensor:destination destinationSlice:{origin, dimensions}];
+}
+- (void)copyFromTensor:(id<MTLTensor>)source
+             sourceOrigin:(MTLTensorExtents *)sourceOrigin
+         sourceDimensions:(MTLTensorExtents *)sourceDimensions
+              sourcePlane:(NSInteger)sourcePlane
+                 toTensor:(id<MTLTensor>)destination
+        destinationOrigin:(MTLTensorExtents *)origin
+    destinationDimensions:(MTLTensorExtents *)dimensions
+         destinationPlane:(NSInteger)plane {
+    if (sourcePlane || plane) return [self refuse:_cmd];           // only the first, the data, exists
+    [self copyFromTensor:source sourceSlice:{sourceOrigin, sourceDimensions} toTensor:destination destinationSlice:{origin, dimensions}];
+}

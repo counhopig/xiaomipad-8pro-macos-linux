@@ -16,9 +16,10 @@ public:
     static std::unique_ptr<Compiler> create(std::string &error);
     ~Compiler();
 
-    // One vertex, fragment or kernel function, specialized and linked. Returns a shader::CompiledStage with the code after it, or one
-    // sentence on what is not supported.
-    std::variant<std::vector<uint8_t>, std::string> compile(std::span<const uint8_t> bitcode, const shader::CompileKey &);
+    // One vertex, fragment or kernel function, specialized and linked but for the dynamic libraries, which are as they follow the key.
+    // Returns a shader::CompiledStage with the code after it, or one sentence on what is not supported.
+    std::variant<std::vector<uint8_t>, std::string> compile(std::span<const uint8_t> bitcode, const shader::CompileKey &,
+                                                            std::span<const uint8_t> libraries);
 
 private:
     struct State;

@@ -99,17 +99,30 @@ bool wait(Device *, const Queue *queue, uint64_t value, uint64_t deadline) {
 
 bool wait(Device *, const Event *event, uint64_t value, uint64_t deadline) { return wait({event->handle, value}, event->slot, deadline); }
 
-bool waitAny(Device *, std::span<const EventPoint> events) {
-    struct { GpuWait wait; GpuPoint points[mostWaitPoints]; } request;
-    static_assert(sizeof request <= GpuMaxInput && sizeof request + sizeof(GpuPoint) > GpuMaxInput);
-    assert(events.size() <= mostWaitPoints);
-    request.wait = {.deadline = UINT64_MAX, .count = uint32_t(events.size()), .flags = GpuWaitAny};
-    std::ranges::transform(events, request.points, [](const EventPoint &one) { return GpuPoint{one.event->handle, one.value}; });
+struct AnyOf { GpuWait wait; GpuPoint points[mostWaitPoints]; };
+static_assert(sizeof(AnyOf) <= GpuMaxInput && sizeof(AnyOf) + sizeof(GpuPoint) > GpuMaxInput);
+
+static bool sleepUntil(AnyOf &any, size_t count) {
+    any.wait = {.deadline = UINT64_MAX, .count = uint32_t(count), .flags = GpuWaitAny};
     kern_return_t result;
     do {                                               // a signal to the thread ends the call early
-        result = kernel::call(GpuMethodWait, &request, sizeof request.wait + events.size_bytes(), nullptr, 0);
+        result = kernel::call(GpuMethodWait, &any, sizeof any.wait + count * sizeof(GpuPoint), nullptr, 0);
     } while (result == kIOReturnTimeout);
     return result == KERN_SUCCESS;
+}
+
+bool waitAny(Device *, std::span<const EventPoint> events) {
+    AnyOf any;
+    assert(events.size() <= mostWaitPoints);
+    std::ranges::transform(events, any.points, [](const EventPoint &one) { return GpuPoint{one.event->handle, one.value}; });
+    return sleepUntil(any, events.size());
+}
+
+bool waitAny(Device *, const Queue *queue, uint64_t value, const EventPoint &event) {
+    AnyOf any;
+    any.points[0] = {queue->kernel.handle, value};
+    any.points[1] = {event.event->handle, event.value};
+    return sleepUntil(any, 2);
 }
 
 }  // namespace adreno

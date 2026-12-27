@@ -5,15 +5,18 @@
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
 #include <span>
+#include <vector>
 #include "../shader_abi.h"
-#include "coded_rows.h"
+#include "steps.h"
 
 namespace adreno {
 
 struct Limits {
     uint64_t workingSetBytes, maxBufferBytes;
+    uint32_t cores;
     uint32_t linearTextureAlignment;                   // bytes, of address and row
     bool cachedMemory;                                 // Storage::Cached exists
+    bool rayTracing;                                   // the intersection unit is there: structures may be built, shaders may ask for rays
 };
 
 struct Device {
@@ -28,7 +31,8 @@ Device *open(io_service_t accelerator);
 
 // ---- memory
 
-enum class Storage : uint8_t { Private, Shared, Cached, Memoryless };   // Shared is write-combined for the CPU, Cached is not
+// Shared is write-combined for the CPU, Cached is not. Sparse is addresses, whose pages get memory from bindPages().
+enum class Storage : uint8_t { Private, Shared, Cached, Memoryless, Sparse };
 
 struct Block;                                          // memory that small allocations share
 
@@ -36,7 +40,7 @@ struct Allocation {
     VkDeviceMemory memory;
     VkDeviceSize offset, bytes;
     uint64_t address;
-    void *contents;                                    // null for Private, Memoryless and surfaces
+    void *contents;                                    // only of Shared, Cached and importPages
     Block *block;                                      // null for an allocation with its own memory
 };
 
@@ -50,6 +54,7 @@ enum class Purgeable : uint8_t { Keep, Volatile, Empty };
 // The state it was in: always Keep for an allocation that shares its memory. Empty, and still so, when there is no memory for it to Keep.
 // Not for imports.
 Purgeable setPurgeable(Device *, const Allocation &, Purgeable);
+bool givePages(Device *, const Allocation &);          // to Memoryless, for what is no attachment; false without memory for them
 
 // ---- the heap of shader_abi.h
 
@@ -58,10 +63,15 @@ Purgeable setPurgeable(Device *, const Allocation &, Purgeable);
 // in, since a shader may try. The heap keeps no view.
 constexpr uint32_t maxLevels = 15;
 uint32_t reserveTexture(Device *, uint32_t writableLevels);
+// As many textures of maxLevels as COUNT, whose slots lie COUNT apart: the first of them at the slot returned, the second right behind it.
+constexpr uint32_t mostPooled = 1 << 22;
+uint32_t reservePool(Device *, uint32_t count);
 uint32_t reserveSampler(Device *, const shader::SamplerState &);        // equal samplers share a slot
 void writeTexture(Device *, uint32_t slot, VkImageView sampled, std::span<const VkImageView> writable);
 void writeTexelBuffer(Device *, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat);      // with one level to write
-void releaseSlot(Device *, uint32_t slot);
+struct TextureSlots { uint32_t first, apart; };        // of one texture, see shader::writableSlot
+void copyTexture(Device *, TextureSlots from, TextureSlots to, uint32_t writableLevels);
+void releaseSlot(Device *, uint32_t slot);             // or a pool
 
 // ---- shaders
 
@@ -88,49 +98,120 @@ struct Dispatch {
 };
 void dispatch(VkCommandBuffer, const Dispatch &);
 
+// The pass that begins next has tile functions, which find a shader::Tiles of it at one of these addresses. A tile measures 16 or 32 pixels
+// either way. The list has to stay until the pass ends.
+void expectTileFunctions(VkCommandBuffer, std::span<const uint64_t> tiles, VkExtent2D tile);
+// Runs the bound one for every tile, behind the draws before it and in front of those after it. Push constants from 0 on are like dispatch's.
+void dispatchTiles(VkCommandBuffer, uint64_t tiles, const uint32_t (&threadsPerTile)[2], uint32_t threadgroupBytes);
+
 // Commands on memory by its address, for which Vulkan wants a VkBuffer. VK_KHR_device_address_commands has them; Turnip has not got it yet.
 struct Memory { uint64_t address, bytes; };            // at address zero: none
 void bindVertexBuffers(VkCommandBuffer, uint32_t first, std::span<const Memory>, const VkDeviceSize *strides);
+constexpr VkPrimitiveTopology lineLoop = VkPrimitiveTopology(11);        // which Vulkan has no name for
 void bindIndices(VkCommandBuffer, const Memory &, VkIndexType);
 void drawIndirect(VkCommandBuffer, uint64_t arguments);
 void drawIndexedIndirect(VkCommandBuffer, uint64_t arguments);
+// Has the command processor copy COUNT words, before what follows reads them as arguments. In tile memory it does so for every tile.
+void copyArguments(VkCommandBuffer, uint64_t from, uint64_t to, uint32_t count);
 void copy(VkCommandBuffer, uint64_t from, uint64_t to, uint64_t bytes);
 void copy(VkCommandBuffer, uint64_t from, VkImage to, const VkBufferImageCopy &);
 void copy(VkCommandBuffer, VkImage from, uint64_t to, const VkBufferImageCopy &);
 void fill(VkCommandBuffer, const Memory &, uint32_t word);
 void copyResult(VkCommandBuffer, VkQueryPool, uint32_t query, uint64_t to);         // 64 bits, once there is one
+// Adds it to the 64 bits that the command processor finds at TO, by way of as many at SCRATCH.
+void addResult(VkCommandBuffer, VkQueryPool, uint32_t query, uint64_t scratch, uint64_t to);
 // The time when the GPU gets here, or when everything before is done; see hostTime. A pass in tile memory has the time of its last tile.
 void writeTimestamp(VkCommandBuffer, uint64_t to, bool afterWork);
 void waitForTimestamps(VkCommandBuffer);               // before commands that read them
 
-// ---- commands in memory, see shader::DrawCommands
+// ---- commands in memory, see shader::Commands
 
 struct CommandDraw {
-    uint32_t type;                                     // MTLPrimitiveType
+    uint32_t type;                                     // MTLPrimitiveType, but for patches
     uint32_t count, instances, baseVertex, baseInstance;           // without indices the base is the first vertex
     uint32_t indexBytes;                               // two, four, or none for no indices
     uint64_t indices;
 };
 // Writes what COMMANDS says of itself to CONTENTS, which the GPU has at ADDRESS, and then that many commands that do nothing.
-void clear(const shader::DrawCommands &commands, void *contents, uint64_t address);
-// Each writes a part of one command. An address of zero is no buffer.
-void setVertexBuffer(void *command, uint32_t index, uint64_t address);
-void setFragmentBuffer(const shader::DrawCommands &, void *command, uint32_t index, uint64_t address);
-void setDraw(const shader::DrawCommands &, void *command, const CommandDraw *);      // null for none
+void clear(const shader::Commands &commands, void *contents, uint64_t address);
+void reset(const shader::Commands &, void *command);
+void clearWork(const shader::Commands &, uint32_t *words);              // the words from Commands::work on that a reset leaves
+// Each writes a part of one command. An address of zero is no buffer. THIRD is the word behind it: a kernel's buffer has its stride there.
+void setBuffer(void *command, uint32_t table, uint32_t index, uint64_t address, uint32_t third = 0);
+void setVertexBuffer(const shader::Commands &, void *command, uint32_t index, uint64_t address, uint64_t stride);
+void setDraw(const shader::Commands &, void *command, const CommandDraw &);
+void setPatches(const shader::Commands &, void *command, const CommandDraw &, const shader::PatchConstants &);
+void setPipeline(const shader::Commands &, void *command, const shader::RenderPipeline &);
+void offerPipeline(const shader::Commands &, void *command, uint64_t address);                // for shaders to set, in a copy
+bool hasPipeline(const shader::Commands &, const void *command);
+void setPipeline(shader::DispatchCommand &, const shader::KernelPipeline &);
+void setThreadgroupMemory(shader::DispatchCommand &, uint32_t index, uint32_t bytes);
+void setBarrier(shader::DispatchCommand &, bool waits);
+void setDispatch(shader::DispatchCommand &, const uint32_t (&threads)[3], const uint32_t (&threadsPerThreadgroup)[3]);
 
-// Draws by the commands of the shader::DrawCommands at COMMANDS, with what is bound. The GPU reads them when it gets there, as it does the
-// arguments of an indirect draw.
-void draw(VkCommandBuffer, uint64_t commands, uint32_t stride, uint32_t first, uint32_t count);
-// The first and the count are the two words at RANGE. SCRATCH has zeroes and is this draw's alone. For at most mostCommandBytes of commands.
-constexpr uint32_t rangeScratchBytes = 512, mostCommandBytes = 4 * ((1 << 20) - 2);     // a jump's length has 20 bits, of words
-struct Scratch { void *contents; uint64_t address; };
-void draw(VkCommandBuffer, uint64_t commands, uint32_t stride, uint64_t range, const Scratch &);
+// Makes what commands choose PIPELINE by: a shader::KernelPipeline, whose address is that of MEMORY. The function declares DECLAREDBYTES of
+// threadgroup memory and may have more BOUND, and finds RECORD by its first push constant.
+bool makeKernelPipeline(Device *, VkPipeline pipeline, uint32_t declaredBytes, bool bound, std::span<const uint32_t> record, Allocation *memory);
 
-// Fills the texture of the CodedRows at the address ROWS from their codes, or stores its colours there as codes; or copies CopiedRows of
-// WIDTH words. The command buffer has another compute pipeline and other push constants afterwards.
-enum class Conversion : uint8_t { Decode, Encode, Copy };
-bool canConvert(Device *);                             // before convert; false when there is no memory for its pipelines
-void convert(Device *, VkCommandBuffer, Conversion, uint64_t rows, uint32_t width, uint32_t height);
+// The same for a render pipeline, and a shader::RenderPipeline.
+struct ChosenPipeline {
+    VkPipeline pipeline;
+    std::span<const uint32_t> vertexRecord, fragmentRecord;
+    const uint32_t *strides;                           // of the vertex buffers, and which of them it says: others are the encoder's or commands'
+    uint32_t ownStrides;
+    bool onlyStencil;                                  // the pass has a stencil attachment without depth
+};
+bool makeRenderPipeline(Device *, const ChosenPipeline &, Allocation *memory);
+// The next draws of commands bring their pipelines. The one that is bound counts for no more than its samples, and is bound no longer.
+void expectPipelines(VkCommandBuffer);
+// The next commands may draw patches, with the pipeline that is bound.
+void expectPatches(VkCommandBuffer);
+
+// Runs the commands of the shader::Commands at COMMANDS, with what is bound. The GPU reads them when it gets there, as it does the arguments
+// of an indirect draw. PIPELINE is what dispatches inherit, or null. The command buffer has another compute pipeline afterwards.
+struct CommandRange {
+    uint64_t commands;
+    uint32_t stride, first, count;
+};
+void draw(VkCommandBuffer, const CommandRange &);
+void dispatch(VkCommandBuffer, const CommandRange &, const shader::KernelPipeline *pipeline);
+// The first and the count are the two words at RANGE, of COUNT commands. SCRATCH has as many zeroes as for these, and is this call's alone.
+size_t rangeScratchBytes(uint32_t stride, uint32_t count);
+struct CommandRangeInMemory {
+    uint64_t commands;
+    uint32_t stride;
+    uint64_t range;
+    struct { void *contents; uint64_t address; } scratch;
+    uint32_t count;
+};
+void draw(VkCommandBuffer, const CommandRangeInMemory &);
+// Runs the works of DrawCommands that the shader::Jump at that address leads to, once the GPU gets there. They bring their own topology.
+void drawAt(VkCommandBuffer, uint64_t jump);
+void dispatch(VkCommandBuffer, const CommandRangeInMemory &, const shader::KernelPipeline *pipeline);
+
+// The command buffer has another compute pipeline and other push constants afterwards. False without memory for the step's pipeline.
+bool step(Device *, VkCommandBuffer, Step, uint64_t record, Dispatch grid);
+
+// ---- acceleration structures
+
+// One is memory that a build or a copy writes, at a multiple of structureAlignment. Its address is what shaders and instances know it by.
+constexpr uint32_t structureAlignment = 256;
+struct Build {
+    std::span<const VkAccelerationStructureGeometryKHR> geometries;     // all triangles, all boxes, or one of instances
+    const uint32_t *primitives;                        // of each geometry
+    VkBuildAccelerationStructureFlagsKHR flags;
+    uint64_t userBytes;                                // of the structure for the caller to fill, from userBytesOffset on; not with instances
+    bool refits = false;                               // a structure that such a build made: its primitives have moved; not with instances
+};
+constexpr uint32_t userBytesOffset = 128;
+struct BuildSizes { uint64_t structure, scratch, refitScratch; };
+BuildSizes sizes(Device *, const Build &);
+uint32_t positionBytes(VkFormat);                      // of a vertex; zero for a format that no triangle can have
+// Both compute, and leave what is bound as it was. For barriers a copy also reads the arguments of an indirect dispatch, in FROM.
+// False without memory for the pipelines.
+bool build(Device *, VkCommandBuffer, const Build &, uint64_t structure, uint64_t scratch);
+bool copyStructure(Device *, VkCommandBuffer, uint64_t from, uint64_t to);         // as small as it can be
+constexpr uint32_t compactedSizeOffset = 48;           // in a structure, of the 64 bits that say how many bytes copyStructure writes
 
 // ---- running
 
@@ -160,10 +241,30 @@ bool wait(Device *, const Queue *, uint64_t value, uint64_t deadline);  // mach_
 bool wait(Device *, const Event *, uint64_t value, uint64_t deadline);  // the same
 constexpr size_t mostWaitPoints = 255;                 // that one call to the kernel can name
 bool waitAny(Device *, std::span<const EventPoint>);   // sleeps at once, until one is reached; false when the GPU is lost
+bool waitAny(Device *, const Queue *, uint64_t value, const EventPoint &);                          // the same, for either
 uint64_t hostTime(const Device *, uint64_t timestamp);                  // as mach_absolute_time
-uint64_t gpuTime(const Device *, uint64_t hostTime);                    // the timestamp of then
-constexpr uint64_t timestampsPerSecond = 19200000;
+uint64_t nanoseconds(uint64_t timestamp);              // since the GPU's counter was 0; all ones stay so, for a timestamp there is none of
+uint64_t gpuTime(const Device *, uint64_t hostTime);                    // the nanoseconds of then
 bool lost(const Device *);
+
+// ---- memory for Sparse addresses. What has none reads as zeros, and loses what is written to it
+
+constexpr uint32_t pageBytes = 4096;
+struct PageBinding { uint32_t page, memory; };         // a page of the addresses, and the one of the memory that it gets
+
+// Submits a job as submit does: it gives those pages of ADDRESSES memory, or takes away what they have when MEMORY is null. No page twice.
+uint64_t bindPages(Device *, Queue *, const Allocation &addresses, const Allocation *memory, std::vector<PageBinding>);
+
+// An image that gets its memory tile by tile is made with VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT and bound to the start of Sparse addresses.
+// Memory has the same texels in tiles of the same shape, whichever image and level they are of.
+struct TileShape { uint32_t width, height; };          // in blocks of the format
+TileShape tileShape(uint32_t blockBytes, uint32_t tileBytes);            // BLOCKBYTES has all the samples
+// The levels from the first that is smaller than a tile lie together in each slice, in tiles of their own.
+struct Tail { uint32_t firstLevel, tiles; };
+Tail tailOf(VkImage, uint32_t tileBytes);
+struct Tile { uint32_t level, slice, x, y; };          // a plane of a 3D image is a slice; x counts a tail's tiles, all at its first level
+// Adds the pages that the image has of the tile, with those of memory from the page MEMORY on.
+void addPages(Device *, VkImage, uint32_t tileBytes, const Tile &, uint32_t memory, std::vector<PageBinding> *);
 
 // ---- windows of OpenGL, which the window server's library opens in this process: GpuWindow in gpu_abi.h
 

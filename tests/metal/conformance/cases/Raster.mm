@@ -249,6 +249,113 @@ fragment float4 f(Out in [[stage_in]]) { return float4(in.view, in.layer, in.sha
     }
 }
 
+CASE("raster.amplified-views") {
+    // Where two views go, with a position of their own each: past the first 100 columns the second. An instance fills half the height.
+    if (![device supportsVertexAmplificationCount:2]) refused(@"supportsVertexAmplificationCount:2 is NO");
+    id<MTLLibrary> functions = library(@R"metal(
+struct Out {
+    float4 position [[position]];
+    float3 told [[flat]];
+};
+struct Placed {
+    float4 position [[position]];
+    float3 told [[flat]];
+    uint layer [[render_target_array_index]];
+};
+float4 corner(uint id, uint instance, uint view) {
+    return place(float2(id & 1 ? 600 : view * 100, (instance + (id >> 1)) * 400), float2(600, 800));
+}
+vertex Out v(uint id [[vertex_id]], uint instance [[instance_id]], ushort view [[amplification_id]], ushort views [[amplification_count]]) {
+    return {corner(id, instance, view), float3(view, views, instance)};
+}
+vertex Placed placed(uint id [[vertex_id]], uint instance [[instance_id]], ushort view [[amplification_id]],
+                     ushort views [[amplification_count]], constant uint &layer [[buffer(0)]]) {
+    return {corner(id, instance, view), float3(view, views, instance), layer};
+}
+fragment float4 f(Out in [[stage_in]], ushort view [[amplification_id]]) { return float4(in.told, view); }
+)metal");
+    static constexpr MTLVertexAmplificationViewMapping apart[] = {{0, 0}, {1, 1}}, beside[] = {{0, 1}, {1, 1}}, crossed[] = {{1, 1}, {0, 0}};
+    const struct {
+        NSString *name;
+        NSUInteger count;
+        const MTLVertexAmplificationViewMapping *mappings;
+        uint32_t base;                                     // the layer that the vertex function says
+        int layer[2], viewport[2];                         // where each view ends up
+    } ways[] = {
+        {@"a layer and a viewport for each", 2, apart, 0, {0, 1}, {0, 1}},
+        {@"in the second layer", 2, beside, 0, {1, 1}, {0, 1}},
+        {@"crossed", 2, crossed, 0, {1, 0}, {1, 0}},
+        {@"one layer further", 2, apart, 1, {1, 2}, {0, 1}},
+        {@"one of the two", 1, crossed, 0, {1}, {1}},
+        {@"one, by default", 0, nullptr, 0, {0}, {0}},
+    };
+    auto drawing = [&](NSString *vertex) {
+        MTLRenderPipelineDescriptor *descriptor = renderDescriptor(functions);
+        descriptor.vertexFunction = function(functions, vertex);
+        descriptor.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
+        descriptor.maxVertexAmplificationCount = 2;
+        return pipeline(descriptor);
+    };
+    id<MTLRenderPipelineState> plain = drawing(@"v"), placed = drawing(@"placed");
+    id<MTLBuffer> arguments = buffer(std::vector<uint32_t>{4, 2, 0, 0});
+    MTLTextureDescriptor *layered = textureDescriptor(MTLPixelFormatRGBA32Float, 1200, 800);     // more than one part of it for a tiling GPU
+    layered.textureType = MTLTextureType2DArray;
+    layered.arrayLength = 3;
+    id<MTLTexture> image = texture(layered);
+    for (const auto &way : ways) {
+        MTLRenderPassDescriptor *pass = passTo(image, MTLClearColorMake(-1, -1, -1, -1));
+        pass.renderTargetArrayLength = 3;
+        render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+            const MTLViewport viewports[] = {{0, 0, 600, 800, 0, 1}, {600, 0, 600, 800, 0, 1}};
+            [encoder setViewports:viewports count:2];
+            [encoder setRenderPipelineState:way.base ? placed : plain];
+            [encoder setVertexBytes:&way.base length:4 atIndex:0];
+            if (way.count) [encoder setVertexAmplificationCount:way.count viewMappings:way.mappings];
+            if (way.base) [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip indirectBuffer:arguments indirectBufferOffset:0];
+            else [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4 instanceCount:2];
+        });
+        const int count = std::max<int>(int(way.count), 1);
+        for (int layer = 0; layer < 3; layer++)
+            expectPixels(colors(image, 0, NSUInteger(layer)), 1200, [NSString stringWithFormat:@"%@, %d", way.name, layer], ^Color(int x, int y) {
+                for (int view = 0; view < count; view++)
+                    if (way.layer[view] == layer && x / 600 == way.viewport[view] && x % 600 >= 100 * view)
+                        return {float(view), float(count), float(y / 400), float(view)};
+                return {-1, -1, -1, -1};
+            });
+    }
+}
+
+CASE("raster.amplified-patches-and-meshes") {
+    // It works or is refused, and that when the pipeline is made.
+    if (![device supportsVertexAmplificationCount:2]) refused(@"supportsVertexAmplificationCount:2 is NO");
+    id<MTLLibrary> functions = library(@R"metal(
+struct Vertex { float4 position [[position]]; };
+[[patch(quad, 4)]] vertex Vertex patch(float2 at [[position_in_patch]], ushort view [[amplification_id]]) { return {float4(at, view, 1)}; }
+[[mesh]] void meshes(mesh<Vertex, void, 3, 1, topology::triangle> out, ushort view [[amplification_id]]) {
+    out.set_primitive_count(1);
+    for (uint i = 0; i < 3; i++) {
+        out.set_vertex(i, {cover(i, view)});
+        out.set_index(i, i);
+    }
+}
+fragment float4 f() { return 1; }
+)metal");
+    NSError *error;
+    MTLRenderPipelineDescriptor *patches = renderDescriptor(functions);
+    patches.vertexFunction = function(functions, @"patch");
+    patches.maxVertexAmplificationCount = 2;
+    if (![device newRenderPipelineStateWithDescriptor:patches error:&error])
+        expect(error.localizedDescription.length, @"patches are refused without a reason");
+    error = nil;
+    MTLMeshRenderPipelineDescriptor *meshes = [MTLMeshRenderPipelineDescriptor new];
+    meshes.meshFunction = function(functions, @"meshes");
+    meshes.fragmentFunction = function(functions, @"f");
+    meshes.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;
+    meshes.maxVertexAmplificationCount = 2;
+    if (![device newRenderPipelineStateWithMeshDescriptor:meshes options:MTLPipelineOptionNone reflection:nil error:&error])
+        expect(error.localizedDescription.length, @"meshes are refused without a reason");
+}
+
 CASE("raster.clip-distances") {
     id<MTLRenderPipelineState> state = pipeline(@R"metal(
 struct Out {
@@ -361,4 +468,103 @@ CASE("raster.guard-band") {
             break;
         }
     }
+}
+
+// All of the quality on the left, a quarter of it on the right, and half from the top to the bottom.
+static void rate() {
+    constexpr int side = 256;
+    const float across[] = {1, 1, 0.25, 0.25}, down[] = {0.5, 0.5};
+    const MTLSize samples = MTLSizeMake(4, 2, 0);
+    MTLRasterizationRateLayerDescriptor *layer = [[MTLRasterizationRateLayerDescriptor alloc] initWithSampleCount:samples horizontal:across vertical:down];
+    id<MTLRasterizationRateMap> map = [device newRasterizationRateMapWithDescriptor:
+        [MTLRasterizationRateMapDescriptor rasterizationRateMapDescriptorWithScreenSize:MTLSizeMake(side, side, 0) layer:layer]];
+    require(map, @"no rate map");
+    const MTLSize physical = [map physicalSizeForLayer:0];
+    require(physical.width >= 160 && physical.width <= side && physical.height >= side / 2 && physical.height <= side,
+            @"%d pixels of these qualities are %lu by %lu", side, physical.width, physical.height);
+
+    std::vector<Float2> places;                            // on the screen
+    for (int y = 6; y < side; y += 20)
+        for (int x = 6; x < side; x += 20) places.push_back({float(x), float(y)});
+    id<MTLBuffer> screen = buffer(places), there = buffer(places.size() * sizeof(Float2)), back = buffer(places.size() * sizeof(Float2));
+    const MTLSizeAndAlign size = map.parameterBufferSizeAndAlign;
+    id<MTLBuffer> data = buffer(size.align + size.size);
+    [map copyParameterDataToBuffer:data offset:size.align];
+    id<MTLComputePipelineState> maps = kernel(@R"metal(
+kernel void run(constant rasterization_rate_map_data &data [[buffer(0)]], device const float2 *screen [[buffer(1)]],
+                device float2 *there [[buffer(2)]], device float2 *back [[buffer(3)]], uint i [[thread_position_in_grid]]) {
+    rasterization_rate_map_decoder map(data);
+    there[i] = map.map_screen_to_physical_coordinates(screen[i]);
+    back[i] = map.map_physical_to_screen_coordinates(there[i]);
+}
+)metal");
+    dispatch(maps, MTLSizeMake(places.size(), 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:data offset:size.align atIndex:0];
+        [encoder setBuffer:screen offset:0 atIndex:1];
+        [encoder setBuffer:there offset:0 atIndex:2];
+        [encoder setBuffer:back offset:0 atIndex:3];
+    });
+
+    // The first draw leaves where on the screen each fragment is and counts them, the second adds one to each pixel, which it reads.
+    id<MTLLibrary> functions = library(@R"metal(
+struct Out {
+    float4 position [[position]];
+    float2 screen;
+};
+vertex Out v(uint id [[vertex_id]]) {
+    float4 position = cover(id);
+    return {position, (position.xy * float2(1, -1) + 1) * 128};
+}
+fragment float4 f(Out in [[stage_in]], device atomic_uint *counts [[buffer(0)]]) {
+    if (in.screen.x < 80 || in.screen.x > 176) atomic_fetch_add_explicit(&counts[in.screen.x > 176], 1, memory_order_relaxed);
+    return float4(in.screen, 0, 1);
+}
+fragment float4 add(float4 color [[color(0)]]) { return color + float4(0, 0, 1, 0); }
+)metal");
+    MTLRenderPipelineDescriptor *descriptor = renderDescriptor(functions);
+    id<MTLRenderPipelineState> state = pipeline(descriptor);
+    descriptor.fragmentFunction = function(functions, @"add");
+    id<MTLRenderPipelineState> adds = pipeline(descriptor);
+    id<MTLTexture> image = target(physical.width, physical.height);
+    id<MTLBuffer> counts = buffer(8);
+    MTLRenderPassDescriptor *pass = passTo(image);
+    pass.rasterizationRateMap = map;
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setViewport:{0, 0, side, side, 0, 1}];
+        [encoder setFragmentBuffer:counts offset:0 atIndex:0];
+        for (id<MTLRenderPipelineState> one : {state, adds}) {
+            [encoder setRenderPipelineState:one];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+    });
+
+    const std::vector<Color> drawn = colors(image);
+    for (size_t i = 0; i < places.size(); i++) {
+        const auto [x, y] = places[i];
+        const MTLCoordinate2D at = [map mapScreenToPhysicalCoordinates:MTLCoordinate2DMake(x, y) forLayer:0];
+        const MTLCoordinate2D again = [map mapPhysicalToScreenCoordinates:at forLayer:0];
+        const Float2 mapped = contents<Float2>(there)[i], unmapped = contents<Float2>(back)[i];
+        expect(at.x <= x && at.y <= y && fabsf(again.x - x) < 0.1f && fabsf(again.y - y) < 0.1f,
+               @"(%g, %g) is mapped to (%g, %g) and back to (%g, %g)", x, y, at.x, at.y, again.x, again.y);
+        expect(fabsf(mapped[0] - at.x) < 0.1f && fabsf(mapped[1] - at.y) < 0.1f && fabsf(unmapped[0] - x) < 0.1f && fabsf(unmapped[1] - y) < 0.1f,
+               @"in a kernel (%g, %g) is mapped to (%g, %g), not (%g, %g), and back to (%g, %g)", x, y, mapped[0], mapped[1], at.x, at.y, unmapped[0],
+               unmapped[1]);
+        const Color pixel = drawn[size_t(at.y) * physical.width + size_t(at.x)];
+        expect(fabsf(pixel[0] - x) <= 4 && fabsf(pixel[1] - y) <= 2 && pixel[2] == 1 && pixel[3] == 1, @"the pixel for (%g, %g) is %@", x, y,
+               text(pixel));
+    }
+    const uint32_t *fragments = contents<uint32_t>(counts), all = 80 * side;
+    expect(fragments[0] >= all / 2 && fragments[0] <= all, @"%u fragments for %u pixels of half the quality", fragments[0], all);
+    expect(fragments[1] >= all / 8 && fragments[1] <= all / 2, @"%u fragments for %u pixels of an eighth of the quality", fragments[1], all);
+}
+PARTNER(rateAgain) {
+    rate();
+    channel.send(1);
+}
+
+CASE("raster.rate-map", 60) {
+    expect([device supportsRasterizationRateMapWithLayerCount:1], @"supportsRasterizationRateMapWithLayerCount: is NO for one layer");
+    expect(![device supportsRasterizationRateMapWithLayerCount:0], @"supportsRasterizationRateMapWithLayerCount: is YES for none");
+    rate();
+    again("rateAgain");
 }

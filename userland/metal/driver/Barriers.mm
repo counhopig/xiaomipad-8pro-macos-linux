@@ -19,19 +19,22 @@ constexpr Synchronization synchronization[UnitCount] = {
      VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT},
     {VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, shaderReads, shaderWrites},
     {VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT},
+    {VK_PIPELINE_STAGE_2_HOST_BIT, VK_ACCESS_2_HOST_READ_BIT, VK_ACCESS_2_HOST_WRITE_BIT},
 };
 
 }  // namespace
 
 Units unitsOf(MTLRenderStages stages) {
-    return (stages & MTLRenderStageVertex ? bit(UnitVertex) : 0) | (stages & MTLRenderStageFragment ? bit(UnitFragment) : 0);
+    return (stages & MTLRenderStageVertex ? bit(UnitVertex) : 0) | (stages & MTLRenderStageFragment ? bit(UnitFragment) : 0) |
+           (stages & (stagesOfMeshes | MTLRenderStageTile) ? bit(UnitCompute) : 0);
 }
 
 Units everyUnitOf(MTLStages stages) {
-    if (stages & ~(MTLStageVertex | MTLStageFragment | MTLStageDispatch | MTLStageBlit)) return everyUnit;
+    constexpr MTLStages computes = MTLStageObject | MTLStageMesh | MTLStageDispatch | MTLStageAccelerationStructure;
+    if (stages & ~(MTLStageVertex | MTLStageFragment | MTLStageBlit | computes)) return everyUnit;
     return Units((stages & MTLStageVertex ? bit(UnitCommand) | bit(UnitVertex) : 0) |
                  (stages & MTLStageFragment ? bit(UnitFragment) | bit(UnitAttachment) : 0) |
-                 (stages & MTLStageDispatch ? bit(UnitCommand) | bit(UnitCompute) : 0) |
+                 (stages & computes ? bit(UnitCommand) | bit(UnitCompute) : 0) |
                  (stages & MTLStageBlit ? bit(UnitTransfer) | bit(UnitCompute) : 0));     // which some textures are copied by
 }
 

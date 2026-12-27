@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
     std::atomic<uint64_t> _place;                      // in the last HazardTable to have seen it
     bool _tracked;
     bool _memoryless;                                  // see takeMemoryless:
+    bool _sparse;                                      // addresses, whose memory others own: see SparseTiles
     bool _givenUp;                                     // made purgeable, and there was no memory to undo that with
     IOSurfaceRef _Nullable _surface;                   // whose memory this is, and other processes' too
 }
@@ -20,6 +21,7 @@ NS_ASSUME_NONNULL_BEGIN
                           options:(MTLResourceOptions)options
                           tracked:(bool)tracked
                            device:(AdrenoDevice *)device;
++ (nullable instancetype)allocateAddresses:(NSUInteger)bytes tracked:(bool)tracked device:(AdrenoDevice *)device;
 + (instancetype)noneYetOn:(AdrenoDevice *)device;      // of a memoryless texture, until a pass uses it
 + (nullable instancetype)importSurface:(IOSurfaceRef)surface device:(AdrenoDevice *)device;
 // The client's own memory. Metal's documentation asks for whole pages, yet MPSGraph passes its constants wherever they are.

@@ -4,9 +4,11 @@
 #import "Buffer.h"
 #import "Texture.h"
 
+#include <span>
+
 NS_ASSUME_NONNULL_BEGIN
 
-@class AdrenoIndirectCommands;
+@class AdrenoCounterSampleBuffer, AdrenoIndirectCommands;
 
 class Transfers {
 public:
@@ -25,6 +27,7 @@ public:
     };
 
     void copy(AdrenoBuffer *source, NSUInteger sourceOffset, AdrenoBuffer *destination, NSUInteger destinationOffset, NSUInteger bytes);
+    void copy(AdrenoBuffer *source, AdrenoBuffer *destination, std::span<const VkBufferCopy> regions);
     void fill(AdrenoBuffer *buffer, NSRange range, uint32_t pattern);
     void generateMipmaps(AdrenoTexture *texture);
     // False for what cannot be copied.
@@ -35,6 +38,7 @@ public:
     bool copy(AdrenoTexture *source, AdrenoTexture *destination);           // as many levels as they have in common
     bool reset(AdrenoIndirectCommands *commands, NSRange range);
     bool copy(AdrenoIndirectCommands *source, NSRange range, AdrenoIndirectCommands *destination, NSUInteger index);
+    bool resolve(AdrenoCounterSampleBuffer *samples, NSRange range, AdrenoBuffer *destination, NSUInteger offset);
 
 private:
     void refresh(AdrenoResource *_Nullable resource, bool written);

@@ -5,6 +5,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOSurface/IOSurfaceRef.h>
 #import <Metal/Metal.h>
+#include <memory>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -28,9 +29,18 @@ extern "C" uint8_t _MTLCompilePerformanceStatisticsEnabled(void);
 @end
 @protocol MTLHeapSPI <MTLHeap>
 @end
+@protocol MTLFunctionHandleSPI <MTLFunctionHandle>
+@end
+@protocol MTLVisibleFunctionTableSPI <MTLVisibleFunctionTable>
+@end
+@protocol MTLIntersectionFunctionTableSPI <MTLIntersectionFunctionTable>
+@end
+@protocol MTLTensorSPI <MTLTensor>
+@end
 @protocol MTL4CommandQueueSPI <MTL4CommandQueue>
 @end
 @protocol MTL4CommandBufferSPI <MTL4CommandBuffer>
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
 @end
 @protocol MTL4CommandAllocatorSPI <MTL4CommandAllocator>
 @end
@@ -91,9 +101,20 @@ typedef struct {
 @property (nonatomic) unsigned long long driverVersion;
 @end
 
+@class MTLCompiler;
+
 @interface _MTLDevice : NSObject <MTLDevice>
 - (const MTLDeviceLimits *)limits;
 - (void)initLimits;
+// What FUNCTION imports, and what that imports, in the order in which a name is looked for.
+- (nullable NSArray<id<MTLDynamicLibrary>> *)loadDynamicLibrariesForFunction:(id<MTLFunction>)function
+                                                             insertLibraries:(nullable NSArray<id<MTLDynamicLibrary>> *)libraries
+                                                                     options:(NSUInteger)options
+                                                                       error:(NSError **)error;
+- (void)newRenderPipelineStateWithMeshDescriptor:(MTLMeshRenderPipelineDescriptor *)descriptor
+                               completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler;
+- (BOOL)validateDynamicLibraryURL:(NSURL *)url error:(NSError **)error;
+- (MTLCompiler *)compiler;
 @end
 
 // The class the system instantiates for a graphics accelerator, in IOGPU.framework.
@@ -103,7 +124,7 @@ typedef struct {
 // ---- commands
 
 typedef struct {
-    __unsafe_unretained id origin, dimensions;
+    MTLTensorExtents *__unsafe_unretained origin, *__unsafe_unretained dimensions;
 } MTLTensorSlice;
 
 @interface _MTLCommandQueue : _MTLObjectWithLabel <MTLCommandQueue>
@@ -133,9 +154,41 @@ typedef struct {
 - (nullable instancetype)initWithCommandBuffer:(id<MTLCommandBuffer>)commandBuffer renderPassDescriptor:(MTLRenderPassDescriptor *)descriptor;
 @end
 
+// ---- counters
+
+@interface MTLCounterInternal : NSObject <MTLCounter>
+- (nullable instancetype)initWithName:(NSString *)name description:(NSString *)description;
+@end
+@interface MTLCounterSetInternal : NSObject <MTLCounterSet>
+- (nullable instancetype)initWithName:(NSString *)name description:(NSString *)description counters:(NSArray<id<MTLCounter>> *)counters;
+@end
+
+// Null where nothing was set; the subscript would make an attachment there, for every pass.
+@interface MTLBlitPassSampleBufferAttachmentDescriptorArray (SPI)
+- (nullable MTLBlitPassSampleBufferAttachmentDescriptor *)_descriptorAtIndex:(NSUInteger)index;
+@end
+@interface MTLComputePassSampleBufferAttachmentDescriptorArray (SPI)
+- (nullable MTLComputePassSampleBufferAttachmentDescriptor *)_descriptorAtIndex:(NSUInteger)index;
+@end
+@interface MTLResourceStatePassSampleBufferAttachmentDescriptorArray (SPI)
+- (nullable MTLResourceStatePassSampleBufferAttachmentDescriptor *)_descriptorAtIndex:(NSUInteger)index;
+@end
+@interface MTLRenderPassSampleBufferAttachmentDescriptorArray (SPI)
+- (nullable MTLRenderPassSampleBufferAttachmentDescriptor *)_descriptorAtIndex:(NSUInteger)index;
+@end
+
 // ---- resources
 
 @interface _MTLResource : _MTLObjectWithLabel <MTLResource>
+@end
+
+@interface MTLTensorAuxiliaryPlaneDescriptorMap : NSObject
+@property (nonatomic, readonly) BOOL isEmpty;
+@end
+@interface MTLTensorDescriptor (SPI)
+@property (nonatomic, readonly, nullable) MTLTensorAuxiliaryPlaneDescriptorMap *auxiliaryPlanes;
+- (BOOL)validateWithDevice:(id<MTLDevice>)device error:(NSError **)error;
+- (BOOL)validateWithBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset error:(NSError **)error;
 @end
 
 @interface _MTLHeap : _MTLObjectWithLabel <MTLHeap>
@@ -150,6 +203,11 @@ typedef struct {
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device depthStencilDescriptor:(MTLDepthStencilDescriptor *)descriptor;
 @end
 
+// A map that squeezes nothing.
+@interface _MTLRasterizationRateMap : NSObject <MTLRasterizationRateMap>
+- (nullable instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTLRasterizationRateMapDescriptor *)descriptor;
+@end
+
 @interface _MTLFence : _MTLObjectWithLabel <MTLFence>
 @end
 
@@ -157,6 +215,11 @@ typedef struct {
 - (nullable instancetype)initWithSharedEvent:(id<MTLSharedEvent>)event;
 - (mach_port_t)eventPort;
 - (uint64_t)labelTraceID;
+@end
+
+// Metal's own in macOS 27, which the public headers of 26 do not have yet.
+@interface MTLTextureViewDescriptor (MinLOD)
+@property (nonatomic) float minLOD;                    // among the levels of the texture that is viewed
 @end
 
 @interface MTLSharedTextureHandle (SPI)
@@ -186,13 +249,51 @@ typedef NS_ENUM(NSUInteger, MTLLogicOperation) {
 @property (nonatomic, readonly) BOOL openGLModeEnabled;
 @end
 
+// What Metal makes of an MTLMeshRenderPipelineDescriptor for the driver. It tells neither payloadMemoryLength nor
+// maxTotalThreadgroupsPerMeshGrid.
+@interface MTLRenderPipelineDescriptor (Mesh)
+@property (nullable, nonatomic, readonly) id<MTLFunction> objectFunction, meshFunction;
+@property (nullable, nonatomic, readonly) MTLLinkedFunctions *objectLinkedFunctions, *meshLinkedFunctions;
+@property (nullable, nonatomic, readonly) NSArray<id<MTLDynamicLibrary>> *objectPreloadedLibraries, *meshPreloadedLibraries;
+@property (nonatomic, readonly) NSUInteger maxObjectCallStackDepth, maxMeshCallStackDepth;
+@property (nonatomic, readonly) NSUInteger maxTotalThreadsPerObjectThreadgroup, maxTotalThreadsPerMeshThreadgroup;
+@property (nonatomic, readonly) MTLSize requiredThreadsPerObjectThreadgroup, requiredThreadsPerMeshThreadgroup;
+@end
+
+@interface MTLMeshRenderPipelineDescriptor (Linking)
+@property (nullable, nonatomic, copy) NSArray<id<MTLDynamicLibrary>> *objectPreloadedLibraries, *meshPreloadedLibraries, *fragmentPreloadedLibraries;
+@property (nonatomic) NSUInteger maxObjectCallStackDepth, maxMeshCallStackDepth, maxFragmentCallStackDepth;
+@end
+
 @interface _MTLRenderPipelineState : NSObject <MTLRenderPipelineState>
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device pipelineStateDescriptor:(MTLRenderPipelineDescriptor *)descriptor;
+- (nullable instancetype)initWithDeviceAndTileDesc:(id<MTLDevice>)device tilePipelineStateDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor;
 @end
 
 @interface _MTLComputePipelineState : NSObject <MTLComputePipelineState>
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device pipelineStateDescriptor:(MTLComputePipelineDescriptor *)descriptor;
 @end
+
+@interface _MTLFunctionHandle : NSObject <MTLFunctionHandle>
+- (nullable instancetype)initWithFunctionType:(MTLFunctionType)type name:(NSString *)name device:(id<MTLDevice>)device;
+@end
+
+@interface _MTLDynamicLibrary : NSObject <MTLDynamicLibrary>
+// With the driver's compiled form of the library, BINARY.
+- (nullable instancetype)initWithLibrary:(id<MTLLibrary>)library
+                              binaryData:(dispatch_data_t)binary
+                                  device:(id<MTLDevice>)device
+                                   error:(NSError **)error;
+- (nullable instancetype)initWithURL:(NSURL *)url device:(id<MTLDevice>)device options:(NSUInteger)options error:(NSError **)error;
+- (nullable dispatch_data_t)airData NS_RETURNS_RETAINED;                                      // its AIR, a file of its own
+- (BOOL)serializeToURL:(NSURL *)url options:(NSUInteger)options error:(NSError **)error;
+@end
+
+@interface MTLDynamicLibraryDescriptorSPI : NSObject
+@property (nonatomic, readonly) id<MTLLibrary> library;
+@end
+
+struct MultiLevelBinaryCache;
 
 @interface MTLCompiler : NSObject
 - (nullable instancetype)initWithTargetData:(dispatch_data_t)targetData
@@ -205,6 +306,18 @@ typedef NS_ENUM(NSUInteger, MTLLogicOperation) {
                                                                  reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable *_Nullable)reflection
                                                                       error:(NSError **)error
                                                           completionHandler:(nullable MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler;
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
+                                                                        options:(MTLPipelineOption)options
+                                                                     reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable *_Nullable)reflection
+                                                                          error:(NSError *_Nullable *_Nullable)error
+                                                              completionHandler:(nullable MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler;
+- (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithTileDescriptorInternal:(MTLTileRenderPipelineDescriptor *)descriptor
+                                                                                 options:(NSUInteger)options
+                                                                              reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable *_Nullable)reflection
+                                                                destinationBinaryArchive:(nullable id<MTLBinaryArchive>)archive
+                                                                                   error:(NSError **)error
+                                                                            compilerTask:(nullable id)compilerTask
+                                                                       completionHandler:(nullable MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler;
 - (nullable id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptorInternal:(MTLRenderPipelineDescriptor *)descriptor
                                                                              options:(NSUInteger)options
                                                                           reflection:(MTLAutoreleasedRenderPipelineReflection _Nullable *_Nullable)reflection
@@ -212,6 +325,20 @@ typedef NS_ENUM(NSUInteger, MTLLogicOperation) {
                                                                                error:(NSError **)error
                                                                         compilerTask:(nullable id)compilerTask
                                                                    completionHandler:(nullable MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler;
+- (nullable id<MTLComputePipelineState>)newComputePipelineStateWithDescriptorInternal:(MTLComputePipelineDescriptor *)descriptor
+                                                                               options:(NSUInteger)options
+                                                                         pipelineCache:(nullable id)cache
+                                                              destinationBinaryArchive:(nullable id<MTLBinaryArchive>)archive
+                                                                            reflection:(MTLAutoreleasedComputePipelineReflection _Nullable *_Nullable)reflection
+                                                                                 error:(NSError **)error
+                                                                          compilerTask:(nullable id)compilerTask
+                                                                     completionHandler:(nullable MTLNewComputePipelineStateWithReflectionCompletionHandler)handler;
+// The parts of a compiled function by their type, those of them that a cache had, and the key of each.
+- (void)cacheLegacyCompilerData:(const void *)parts
+                     cachedData:(nullable const void *)cached
+                        hashMap:(const void *)keys
+                    libraryData:(const void *)library
+                  functionCache:(std::shared_ptr<MultiLevelBinaryCache>)cache;
 @end
 
 // ---- argument buffers
@@ -256,6 +383,7 @@ typedef union {
 @interface _MTL4CommandBuffer : _MTLObjectWithLabel <MTL4CommandBuffer>
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device;
 - (id<MTL4CommandAllocator>)commandAllocator;
+- (void)clearMLCommandEncoderList;
 @end
 
 @interface _MTL4CommandEncoder : _MTLObjectWithLabel <MTL4CommandEncoder>
@@ -267,12 +395,34 @@ typedef union {
 @interface _MTL4ComputeCommandEncoder : _MTL4CommandEncoder
 @end
 
+// The first network waits for the event's start value, and each signals the next one. The last signals the end value, which grows with them.
+@interface _MTL4MachineLearningCommandEncoder : _MTL4CommandEncoder <MTL4MachineLearningCommandEncoder>
+- (nullable instancetype)initWithCommandBuffer:(id<MTL4CommandBuffer>)commandBuffer allocator:(id<MTL4CommandAllocator>)allocator;
+- (id<MTLSharedEvent>)event;
+- (uint64_t)startEventValue;
+- (uint64_t)endEventValue;
+@end
+
 @interface _MTL4ArgumentTable : _MTLObjectWithLabel <MTL4ArgumentTable>
 - (nullable instancetype)initWithDescriptor:(MTL4ArgumentTableDescriptor *)descriptor device:(id<MTLDevice>)device;
 @end
 
+@interface _MTLTextureViewPool : _MTLObjectWithLabel <MTLTextureViewPool>
+- (nullable instancetype)initWithDescriptor:(MTLResourceViewPoolDescriptor *)descriptor device:(id<MTLDevice>)device;
+@end
+
+// Of the system's own object, which notes the descriptors and, if binaries are wanted, has an archive for them.
+@protocol MTL4PipelineDataSetSerializerSPI <MTL4PipelineDataSetSerializer>
+- (void)addPipelineWithDescriptor:(MTL4PipelineDescriptor *)descriptor;
+- (nullable id<MTLBinaryArchive>)destinationBinaryArchive;
+@end
+
 @interface _MTL4Compiler : _MTLObjectWithLabel <MTL4Compiler>
 - (nullable instancetype)initWithDevice:(id<MTLDevice>)device descriptor:(MTL4CompilerDescriptor *)descriptor;
+@end
+
+@interface _MTL4BinaryFunction : NSObject <MTL4BinaryFunction>
+- (nullable instancetype)initWithFunctionDescriptor:(MTL4BinaryFunctionDescriptor *)descriptor;
 @end
 
 // A client waits for the block, which it neither copies nor retains, and for the word that no handler is left to run.

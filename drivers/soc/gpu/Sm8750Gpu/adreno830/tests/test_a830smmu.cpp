@@ -291,6 +291,7 @@ static void readbackCases()
     CHECK(smmu.bankState(0)->actlr_read==actlr);
     CHECK(smmu.bankState(0)->enabled);
     CHECK(smmu.bankState(0)->actlr==0x303);
+    CHECK((actlr&0x20) || smmu.discardPage(0,0x9A400000)==kIOReturnUnsupported);
     /* Route before the bank is programmed is refused; the S2CR keeps FAULT. */
     A830Smmu early;
     model.boot(62);
@@ -341,6 +342,10 @@ static void restoreCases()
     CHECK(smmu.routeStream(smmu.gpuStream())==0);
     CHECK(smmu.attachLpac(3,1,0)==0);
     CHECK(smmu.grantAperture(0)==0);
+    /* The page whose writes are lost: its address, then the bit beside what the bank's ACTLR has. */
+    CHECK(smmu.discardPage(0,0x9A400800)==kIOReturnBadArgument && smmu.discardPage(1,0x9A400000)==kIOReturnBadArgument);
+    CHECK(smmu.discardPage(0,0x89A400000)==kIOReturnSuccess);
+    CHECK(model.at64(0x6008)==0x89A400000 && model.at(A830SmmuModel::cb(0)+4)==0x323 && model.at(A830SmmuModel::cb(2)+4)==0x303);
     CHECK(smmu.routesIntact() && smmu.save()==kIOReturnSuccess);
     const uint32_t cb0=A830SmmuModel::cb(0),cb2=A830SmmuModel::cb(2);
     const uint64_t ttbr1=uint64_t(1)<<48|0x9A300000;
@@ -360,7 +365,8 @@ static void restoreCases()
     CHECK(model.at(cb2+0x30)==tcrOf(2));
     CHECK(model.at(cb2)==sctlrRead());
     CHECK(model.at(cb2+0x38)==mair0());
-    CHECK(model.at(cb2+4)==0x303u && model.at(cb0+4)==0x303);
+    CHECK(model.at(cb2+4)==0x303u && model.at(cb0+4)==0x323);
+    CHECK(model.at64(0x6008)==0x89A400000);
     CHECK(model.at64(cb2+0x20)==gmuImage.ttbr0 && model.aborts==0 && model.violations==0);
     /* Releasing one stream: FAULT and its bank off, its TLB invalidated. */
     CHECK(smmu.release(smmu.gmuStream())==kIOReturnSuccess);
@@ -644,7 +650,7 @@ static void takeOverCases()
     checkBuffer(GpuBufferSmmuInfo,0x304000,4096,roAttr);
     checkBuffer(GpuBufferPostamble,0x305000,4096,roAttr);
     CHECK(!leafOf(0,0x306000));
-    for(unsigned i=0;i<GpuRings;++i) {
+    for(unsigned i=0;i<GpuRings::Count;++i) {
         checkBuffer(GpuBufferRing+i,0x200000+i*0x8000,0x8000,roAttr);
         checkBuffer(GpuBufferMemptrs+i,0x310000+i*4096,4096,rwAttr);
         // Preemption records span discontiguous physical pages and end before the next record.
@@ -723,7 +729,7 @@ static void takeOverCases()
 
     /* A release while CX is off must leave the TLB alone until the first wake, then invalidate exactly once. */
     bool awake=false;
-    space.setPower({&awake,[](void *p) {return *static_cast<bool *>(p);},nullptr,
+    gpu.setPower({&awake,[](void *p) {return *static_cast<bool *>(p);},[](void *) {},
                     [](void *p) {return !*static_cast<bool *>(p);}});
     GpuRange sleeper;
     CHECK(space.reserve(&sleeper,4096)==0);
@@ -738,7 +744,7 @@ static void takeOverCases()
     CHECK(model.last_tlbiasid==1);
     space.settle();
     CHECK(model.tlbsync==syncs+1);
-    space.setPower({});
+    gpu.setPower({});
     CHECK(space.rangeCount()==GpuBufferCount+2);
     CHECK(!space.dead());
     CHECK(descriptors_alive==alive);

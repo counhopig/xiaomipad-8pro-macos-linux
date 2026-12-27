@@ -2,6 +2,7 @@
 #ifndef GPU_SCHEDULER_H
 #define GPU_SCHEDULER_H
 #include "GpuTimeline.h"
+struct GpuBuffer;
 struct GpuConnection;
 struct GpuSurface;
 
@@ -14,7 +15,6 @@ struct GpuJob {
     GpuTimeline *queue=nullptr;
     uint64_t value=0;                                  /* the queue's value once it is done */
     uint32_t context=0,seq=0;                          /* the GPU state it runs in; the ring's number for it */
-    int pid=0;
     bool desktop=false;                                /* the render server's */
     GpuTimeline *held_by=nullptr;                      /* not in the line yet: on this timeline's list */
     GpuJob *next_marked=nullptr;                       /* jobs whose surfaces one thread marks */
@@ -24,6 +24,8 @@ struct GpuJob {
     bool stood=false;                                  /* the GPU was in it when a recovery that blamed nobody began */
     uint16_t ibs=0,surfaces=0,writes=0,signals=0;      /* writes: how many of its surfaces, the first ones, it writes */
     uint16_t waits=0;                                  /* one per surface, for the write it follows, and the caller's */
+    uint16_t ranges=0;                                 /* not zero: it is GpuDevice::rebind()'s, and no ring's */
+    GpuBuffer *sparse=nullptr,*memory=nullptr;         /* the ranges' and, or null, their pages' */
 
     /* Each surface remembers only its latest writer. Even a skipped writer must retire after its predecessor. */
     unsigned waitCount() const {return skipped?writes:waits;}
@@ -31,27 +33,12 @@ struct GpuJob {
     GpuMoment *signal() {return wait()+waits;}
     GpuSurface **surface() {return reinterpret_cast<GpuSurface **>(signal()+signals);}
     GpuIb *ib() {return reinterpret_cast<GpuIb *>(surface()+surfaces);}
-    static size_t bytes(size_t ibs,size_t surfaces,size_t waits,size_t signals)
-    {return sizeof(GpuJob)+(waits+signals)*sizeof(GpuMoment)+surfaces*sizeof(GpuSurface *)+ibs*sizeof(GpuIb);}
+    GpuBindRange *range() {return reinterpret_cast<GpuBindRange *>(ib()+ibs);}
+    static size_t bytes(size_t ibs,size_t surfaces,size_t waits,size_t signals,size_t ranges)
+    {return sizeof(GpuJob)+(waits+signals)*sizeof(GpuMoment)+surfaces*sizeof(GpuSurface *)+ibs*sizeof(GpuIb)+ranges*sizeof(GpuBindRange);}
 };
 inline void GpuJobList::add(GpuJob *job) {job->next=nullptr;*last=job;last=&job->next;}
 inline GpuJob *GpuJobList::pop() {GpuJob *job=first;if(job && !(first=job->next))last=&first;return job;}
-
-/* Owned by the sleeping thread. A surface waits on the retained last write seen at entry,
- * even if another writer replaces it. A program also observes handle closure through its slots. */
-struct GpuCpuWait {
-    struct Point {GpuMoment moment;uint32_t slot;};
-    const Point *points;
-    uint32_t count;
-    uint64_t deadline;
-    GpuConnection *client=nullptr;
-    bool any=false;
-    GpuCpuWait *next=nullptr,**at=nullptr;
-
-    bool reached(uint32_t i) const;
-    bool ready() const;
-    bool closed() const;
-};
 
 /* Which job of the line goes on which ring next, and what is done. The desktop's go on its ring, which interrupts the others; nobody can ask
  * for it. Any other ring has one program's jobs, and a program one ring at a time: the rings take turns, and nothing of a program interrupts
@@ -59,21 +46,18 @@ struct GpuCpuWait {
  * after another with the caches flushed between them. */
 class GpuScheduler final {
 public:
-    enum : size_t {MaxIbs=(GpuMaxInput-sizeof(GpuSubmit))/sizeof(GpuIb)};
     enum : unsigned {RingDepth=2};                     /* one runs, one is ready behind it; the rest wait in software */
     /* The caller's lock serializes everything but complete() and takeDone(). */
-    bool init(A830Rings *);
-    void add(GpuJob *job) {pending_.add(job);}
-    void addWait(GpuCpuWait &wait);
-    void removeWait(GpuCpuWait &wait);
-    /* The last desktop fence must finish a CPU waiter's drain even with nothing queued. */
-    bool needsDrive() const
-    {
-        return __atomic_load_n(&pending_.first,__ATOMIC_RELAXED) || __atomic_load_n(&draining_,__ATOMIC_RELAXED);
-    }
+    bool init(GpuRings *);
+    void add(GpuJob *job) {(job->ranges?binds_:pending_).add(job);}
+    bool pending() const {return __atomic_load_n(&pending_.first,__ATOMIC_RELAXED) || __atomic_load_n(&binds_.first,__ATOMIC_RELAXED);}
     /* Puts every job that can run on its ring; placed: whether there was one. The GPU is held awake. */
     IOReturn place(bool *placed);
-    void halt(bool halted) {halted_=halted;drain(0);}
+    /* Jobs with ranges are done by the caller, once everything before them is: whether there is one, its taking, and its end. */
+    bool bindable() const {return const_cast<GpuScheduler *>(this)->nextBind()!=nullptr;}
+    GpuJob *takeBind();
+    void bound(GpuJob *);
+    void halt(bool halted) {halted_=halted;}
     /* Any context, the fence interrupt's included: publishes what the rings finished; whether that was anything. */
     bool complete();
     bool running() const
@@ -82,8 +66,8 @@ public:
         return false;
     }
     /* About once a second, the GPU held awake. A job that has had it to itself since the last time is asked to make room for an empty one,
-     * for what cannot do that is hung. False: only a recovery helps. A ring takes nothing more, or every occupied ring is stuck on
-     * an abandoned job; nothing is placed until then, for a recovery runs whatever else is on the rings from its beginning. */
+     * for what cannot do that is hung. False: only a recovery helps. A ring takes nothing more, or all that is left is a job of a program that
+     * is gone, which may never end; nothing is placed until then, for a recovery runs whatever else is on the rings from its beginning. */
     bool tick();
     GpuJob *takeDone();
     /* False when the timeline has moved on since. */
@@ -96,31 +80,27 @@ public:
     GpuSpin &completion() {return completion_;}
 
 private:
-    A830Rings *rings_=nullptr;
-    enum : unsigned {NotYet=~0u,FreeRing=A830Rings::Count};
-    /* A ring's jobs, in its order; since when it has had any; its fence at the last look, for the trace; the first job at the last tick. */
+    GpuRings *rings_=nullptr;
+    enum : unsigned {NotYet=~0u,FreeRing=GpuRings::Count};
+    /* A ring's jobs, in its order; since when it has had any; the first job at the last tick. */
     struct Lane {
         GpuJobList running;
         const GpuConnection *owner=nullptr;            /* of its last job */
         uint64_t busy_since=0;
-        uint32_t seen=0,ticked=0,jobs=0;
+        uint32_t ticked=0,jobs=0;
         unsigned depth() const {return __atomic_load_n(&jobs,__ATOMIC_RELAXED);}
     };
     GpuSpin completion_;
-    GpuJobList pending_;                               /* the line */
-    Lane lanes_[A830Rings::Count];                     /* under completion_, as the next one */
+    GpuJobList pending_,binds_;                        /* the line; binds_: of it, the jobs with ranges */
+    Lane lanes_[GpuRings::Count];                     /* under completion_, as the next one */
     GpuJobList done_;
     uint64_t placed_=0;                                /* jobs put on the rings */
     bool halted_=false;
-    unsigned draining_=0;                              /* abandoned rings blocking live work */
-    void drain(unsigned mask) {__atomic_store_n(&draining_,mask,__ATOMIC_RELAXED);}
-    GpuCpuWait *waiters_=nullptr;                      /* under the device lock */
-    unsigned stalledRings() const;
-    unsigned blockingRings(unsigned stalled) const;
-    uint32_t words_[MaxIbs*(4+NativeAdrenoRingBetweenWords)]{};
     unsigned ringFor(GpuJob *) const;
     unsigned freeRing() const;
     IOReturn emit(GpuJob *,unsigned ring);
     void finish(GpuJob *,unsigned ring);
+    void end(GpuJob *);
+    GpuJob **nextBind();
 };
 #endif

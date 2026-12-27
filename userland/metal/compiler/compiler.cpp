@@ -11,13 +11,11 @@
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/Analysis/TargetTransformInfo.h>
 #include <llvm/Analysis/ValueTracking.h>
-#include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/PassInstrumentation.h>
 #include <llvm/IR/PassManager.h>
-#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Transforms/Scalar/LoopUnrollPass.h>
 #include <llvm/Transforms/Scalar/SROA.h>
 #include <llvm/Transforms/Utils/LoopUtils.h>
@@ -88,33 +86,54 @@ std::unique_ptr<Compiler> Compiler::create(std::string &error) try {
     return nullptr;
 }
 
-std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<const uint8_t> bitcode, const shader::CompileKey &key) try {
+std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<const uint8_t> bitcode, const shader::CompileKey &key,
+                                                                  std::span<const uint8_t> libraries) try {
     llvm::LLVMContext context;
-    llvm::StringRef bytes(reinterpret_cast<const char *>(bitcode.data()), bitcode.size());
-    auto module = llvm::parseBitcodeFile(llvm::MemoryBufferRef(bytes, "function"), context);
-    if (!module) return "The function's bitcode cannot be read: " + llvm::toString(module.takeError());
-    const EntryPoint entry = readEntryPoint(**module);
+    const auto module = readModule(bitcode, libraries, context);
+    const EntryPoint entry = readEntryPoint(*module);
     if (entry.stage != key.stage) return "The function is not of the stage its key names";
-    if (key.codedTextures && key.stage == shader::Stage::Vertex) return "Textures of video or BGR10_XR are not supported in vertex functions";
+    if (key.codedTextures && key.stage != shader::Stage::Fragment && key.stage != shader::Stage::Compute)
+        return "Textures of video or BGR10_XR are supported only in fragment functions and kernels";
     if (entry.patchVertices != key.tessellation.vertices) return "The function is not made for the pipeline's patches";
 
     struct Reply {
         std::vector<uint8_t> bytes;
         unsigned privateAccesses;
     };
+    shader::CompileKey dispatched = key;               // by an encoder
+    if (key.stage == shader::Stage::Compute) dispatched.takesCommands = 0;
     auto translate = [&] {
-        auto [stages, stage] = Translator(entry, **module, key, state->generator.options()).run();
+        auto [stages, vertices, stage] = Translator(entry, *module, dispatched, state->generator.options()).run();
         Reply reply{std::vector<uint8_t>(sizeof stage)};
-        reply.privateAccesses = state->generator.generate(std::move(stages), key, entry.maxTotalThreads, stage, reply.bytes);
+        reply.privateAccesses = state->generator.generate(std::move(stages), dispatched, entry.maxTotalThreads, stage, reply.bytes);
+        if (vertices) {
+            shader::CompileKey drawn = dispatched;
+            drawn.takesCommands = 1;                   // each of its draws is a command
+            shader::CompiledStage taken{};
+            state->generator.generate({vertices}, drawn, 0, taken, reply.bytes);
+            stage.codeBytes[1] = taken.codeBytes[0];
+        }
         memcpy(reply.bytes.data(), &stage, sizeof stage);
         return reply;
     };
     Reply reply = translate();
-    if (reply.privateAccesses && indexesVariables(**module)) {
-        for (auto &function : **module)
+    if (reply.privateAccesses && indexesVariables(*module)) {
+        for (auto &function : *module)
             if (!function.isDeclaration()) unrollLoops(function);
-        if (!indexesVariables(**module))
+        if (!indexesVariables(*module))
             if (Reply unrolled = translate(); unrolled.privateAccesses < reply.privateAccesses) reply = std::move(unrolled);
+    }
+    if (dispatched != key) {                           // the kernel once more, for commands
+        shader::CompiledStage stage;
+        memcpy(&stage, reply.bytes.data(), sizeof stage);
+        Translator translator(entry, *module, key, state->generator.options());
+        translator.stage.threadgroupBytes = stage.threadgroupBytes;
+        auto [stages, vertices, taken] = translator.run();
+        state->generator.generate(std::move(stages), key, stage.maxTotalThreads, taken, reply.bytes);
+        stage.key = key;
+        stage.maxTotalThreads = taken.maxTotalThreads;
+        stage.codeBytes[1] = taken.codeBytes[0];
+        memcpy(reply.bytes.data(), &stage, sizeof stage);
     }
     return std::move(reply.bytes);
 } catch (const std::exception &e) {

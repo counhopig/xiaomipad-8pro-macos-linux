@@ -13,8 +13,7 @@ namespace compiler {
 using llvm::dyn_cast, llvm::isa, llvm::StringRef;
 
 std::optional<uint64_t> Call::constant(unsigned i) const {
-    auto *c = i < count() ? dyn_cast<llvm::ConstantInt>(operand(i)) : nullptr;
-    return c ? std::optional(c->getZExtValue()) : std::nullopt;
+    return i < count() && operand(i)->getType()->isIntegerTy() ? constantOf(operand(i)) : std::nullopt;
 }
 
 uint64_t Call::immediate(unsigned i) const {
@@ -66,6 +65,10 @@ nir_def *convertFloat(nir_builder *b, nir_def *x, const llvm::Type *from, const 
     if (isBfloat(from)) x = bfloatToFloat(b, x);
     if (isBfloat(to)) return floatToBfloat(b, nir_f2f32(b, x));
     return to->getScalarType()->isHalfTy() && x->bit_size == 32 ? nir_f2f16_rtne(b, x) : nir_f2fN(b, x, to->getScalarSizeInBits());
+}
+
+nir_def *srgbColour(nir_builder *b, nir_def *x, nir_def *(*curve)(nir_builder *, nir_def *)) {
+    return nir_vector_insert_imm(b, nir_pad_vec4(b, curve(b, nir_trim_vector(b, x, 3))), nir_channel(b, x, 3), 3);
 }
 
 namespace {
@@ -134,14 +137,23 @@ nir_def *arcsine(nir_builder *b, nir_def *x) {
     y = nir_fadd(b, y, nir_fmul(b, nir_fmul(b, y, z), polynomial(b, z, {4.2163199048e-2, 2.4181311049e-2, 4.5470025998e-2, 7.4953002686e-2, 1.6666752422e-1})));
     return nir_copysign(b, nir_bcsel(b, great, nir_fsub_imm(b, M_PI_2, nir_fmul_imm(b, y, 2)), y), x);
 }
-// The angle of (x, y), from the series of Abramowitz and Stegun 4.4.49 for the smaller coordinate over the larger.
-nir_def *angle(nir_builder *b, nir_def *y, nir_def *x) {
-    nir_def *rise = nir_fabs(b, y), *run = nir_fabs(b, x), *greater = nir_fmax(b, rise, run);
-    nir_def *slope = nir_bcsel(b, nir_feq_imm(b, greater, 0), like(b, x, 0), nir_fdiv(b, nir_fmin(b, rise, run), greater));
+// The angle of (x, y), from the series of Abramowitz and Stegun 4.4.49 for the smaller coordinate over the larger, which are not told apart
+// with fmin and fmax, for they lose a NaN. LIMITS: also where the larger has no reciprocal, and for two infinities.
+nir_def *angle(nir_builder *b, nir_def *y, nir_def *x, bool limits = false) {
+    Math math(b, limits ? nir_fp_preserve_sz_inf_nan : 0);
+    nir_def *steep = nir_flt(b, nir_fabs(b, x), nir_fabs(b, y)), *less = nir_bcsel(b, steep, x, y), *greater = nir_bcsel(b, steep, y, x);
+    if (limits) {
+        nir_def *scale = precise::quotientScale(b, nir_fabs(b, greater));
+        less = nir_fmul(b, less, scale);
+        greater = nir_fmul(b, greater, scale);
+    }
+    nir_def *slope = nir_fabs(b, nir_fdiv(b, less, greater));
     nir_def *p = polynomial(b, nir_fmul(b, slope, slope), {0.0028662257, -0.0161657367, 0.0429096138, -0.0752896400, 0.1065626393, -0.1420889944, 0.1999355085, -0.3333314528, 1});
     p = nir_fmul(b, p, slope);
-    p = nir_bcsel(b, nir_flt(b, run, rise), nir_fsub_imm(b, M_PI_2, p), p);
-    p = nir_bcsel(b, nir_flt_imm(b, x, 0), nir_fsub_imm(b, M_PI, p), p);
+    if (limits) p = nir_bcsel(b, nir_feq(b, nir_fabs(b, less), nir_fabs(b, greater)), like(b, x, M_PI_4), p);
+    p = nir_bcsel(b, nir_feq_imm(b, greater, 0), less, p);
+    p = nir_bcsel(b, steep, nir_fsub_imm(b, M_PI_2, p), p);
+    p = nir_bcsel(b, nir_ilt_imm(b, x, 0), nir_fsub_imm(b, M_PI, p), p);         // by its sign bit, which -0 has too
     return nir_copysign(b, p, y);
 }
 nir_def *roundAway(nir_builder *b, nir_def *x) {
@@ -156,25 +168,36 @@ nir_def *sineOfHalfTurns(nir_builder *b, nir_def *x) {
 }
 nir_def *slope(nir_builder *b, const precise::Wave &wave) { return nir_fdiv(b, wave.sine, wave.cosine); }
 nir_def *cosineOfHalfTurns(nir_builder *b, nir_def *x) { return nir_fsin(b, nir_fmul_imm(b, nir_fsub_imm(b, 0.5, nir_fabs(b, withinTurn(b, x))), M_PI)); }
-// The magnitude's power, with the sign of an odd integral power of a negative base.
+// The magnitude's power, preserving the sign bit (including -0.0) for odd integral powers.
 nir_def *power(nir_builder *b, nir_def *x, nir_def *y, nir_def *magnitude) {
     nir_def *whole = nir_feq(b, y, nir_ftrunc(b, y)), *half = nir_fmul_imm(b, y, 0.5), *odd = nir_iand(b, whole, nir_fneu(b, half, nir_ftrunc(b, half)));
-    nir_def *negative = nir_bcsel(b, odd, nir_fneg(b, magnitude), nir_bcsel(b, whole, magnitude, like(b, x, NAN)));
-    nir_def *result = nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
+    nir_def *signedMag = nir_bcsel(b, odd, nir_copysign(b, magnitude, x), magnitude);
+    nir_def *result = nir_bcsel(b, nir_iand(b, nir_flt_imm(b, x, 0), nir_inot(b, whole)), like(b, x, NAN), signedMag);
     return nir_bcsel(b, nir_feq_imm(b, y, 0), like(b, x, 1), result);
 }
 nir_def *integralPower(nir_builder *b, nir_def *x, nir_def *n) {
-    nir_def *y = nir_i2fN(b, n, x->bit_size);
-    return power(b, x, y, nir_fpow(b, nir_fabs(b, x), y));
+    nir_def *y = nir_i2fN(b, n, x->bit_size), *magnitude = nir_fpow(b, nir_fabs(b, x), y);
+    nir_def *odd = nir_i2b(b, nir_iand_imm(b, n, 1));
+    return nir_bcsel(b, nir_ieq_imm(b, n, 0), like(b, x, 1), nir_bcsel(b, odd, nir_copysign(b, magnitude, x), magnitude));
 }
 nir_def *root(nir_builder *b, nir_def *x, nir_def *n) {
     nir_def *magnitude = nir_fpow(b, nir_fabs(b, x), nir_frcp(b, nir_i2fN(b, n, x->bit_size)));
-    nir_def *negative = nir_bcsel(b, nir_i2b(b, nir_iand_imm(b, n, 1)), nir_fneg(b, magnitude), like(b, x, NAN));
-    return nir_bcsel(b, nir_flt_imm(b, x, 0), negative, magnitude);
+    nir_def *odd = nir_i2b(b, nir_iand_imm(b, n, 1));
+    nir_def *signedMag = nir_bcsel(b, odd, nir_copysign(b, magnitude, x), magnitude);
+    nir_def *invalid = nir_ior(b, nir_ieq_imm(b, n, 0), nir_iand(b, nir_flt_imm(b, x, 0), nir_inot(b, odd)));
+    return nir_bcsel(b, invalid, like(b, x, NAN), signedMag);
 }
-nir_def *hypotenuse(nir_builder *b, nir_def *x, nir_def *y) {              // scaled, so that no square overflows
-    nir_def *greater = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y)), *slope = nir_fdiv(b, nir_fmin(b, nir_fabs(b, x), nir_fabs(b, y)), greater);
-    return nir_bcsel(b, nir_feq_imm(b, greater, 0), greater, nir_fmul(b, greater, nir_fsqrt(b, nir_fadd_imm(b, nir_fmul(b, slope, slope), 1))));
+nir_def *hypotenuse(nir_builder *b, nir_def *x, nir_def *y) {
+    x = nir_f2f32(b, x);
+    y = nir_f2f32(b, y);
+    nir_def *greater = nir_fmax(b, nir_fabs(b, x), nir_fabs(b, y));
+    // The greater is brought between 2^-51 and 2^63: the squares do not overflow, and one lost to zero is less than 2^-24 of the other.
+    nir_def *scale = nir_bcsel(b, nir_flt_imm(b, greater, 0x1p-51), nir_imm_float(b, 0x1p75),
+                               nir_bcsel(b, nir_fgt_imm(b, greater, 0x1p63), nir_imm_float(b, 0x1p-65), nir_imm_float(b, 1)));
+    x = nir_fmul(b, x, scale);
+    y = nir_fmul(b, y, scale);
+    nir_def *length = nir_fsqrt(b, nir_fadd(b, nir_fmul(b, x, x), nir_fmul(b, y, y)));
+    return nir_bcsel(b, nir_feq_imm(b, greater, INFINITY), greater, nir_fdiv(b, length, scale));      // also beside NaN
 }
 nir_def *logarithmOfOneAnd(nir_builder *b, nir_def *x) {
     nir_def *near = nir_fmul_imm(b, inverseHyperbolicTangent(b, nir_fdiv(b, x, nir_fadd_imm(b, x, 2))), 2);
@@ -292,9 +315,6 @@ nir_def *packFields(nir_builder *b, nir_def *x, std::initializer_list<Field> fie
     }
     return word;
 }
-nir_def *srgbColour(nir_builder *b, nir_def *x, nir_def *(*curve)(nir_builder *, nir_def *)) {       // alpha is linear
-    return nir_vector_insert_imm(b, nir_pad_vec4(b, curve(b, nir_trim_vector(b, x, 3))), nir_channel(b, x, 3), 3);
-}
 
 constexpr std::initializer_list<Field> bytes4 = {{0, 8}, {8, 8}, {16, 8}, {24, 8}}, words2 = {{0, 16}, {16, 16}}, tens = {{0, 10}, {10, 10}, {20, 10}, {30, 2}},
                                        r5g6b5 = {{0, 5}, {5, 6}, {11, 5}};
@@ -310,9 +330,12 @@ template <Arithmetic function> Value arithmetic(const Call &c) {
 
 nir_def *lane(nir_builder *b) { return nir_load_subgroup_invocation(b); }
 nir_def *isHelper(nir_builder *b) { return b->shader->info.stage == MESA_SHADER_FRAGMENT ? nir_is_helper_invocation(b, 1) : nir_imm_false(b); }
-nir_def *quadStart(nir_builder *b) { return nir_iand_imm(b, lane(b), ~3); }
 nir_def *ballot(nir_builder *b, nir_def *x) { return nir_u2u64(b, nir_channel(b, nir_ballot(b, 4, 32, x), 0)); }
-nir_def *quadBallot(nir_builder *b, nir_def *x) { return nir_iand_imm(b, nir_u2u32(b, nir_ushr(b, ballot(b, x), quadStart(b))), 15); }
+// Without a simdgroup to be told of, the wave has more lanes than a word of the ballot.
+nir_def *quadBallot(nir_builder *b, nir_def *x) {
+    nir_def *word = nir_vector_extract(b, nir_ballot(b, 4, 32, x), nir_ushr_imm(b, lane(b), 5));
+    return nir_iand_imm(b, nir_ushr(b, word, nir_iand_imm(b, lane(b), 28)), 15);
+}
 
 template <nir_op op, unsigned cluster> nir_def *reduce(nir_builder *b, nir_def **x) { return nir_reduce(b, x[0], .reduction_op = op, .cluster_size = cluster); }
 template <nir_op op> nir_def *exclusive(nir_builder *b, nir_def **x) { return nir_exclusive_scan(b, x[0], .reduction_op = op); }
@@ -340,6 +363,23 @@ nir_def *quadNeighbour(nir_builder *b, nir_def *x, nir_def *count, bool above) {
     return fromQuadThread(b, x, nir_iand_imm(b, above ? nir_iadd(b, at, n) : nir_isub(b, at, n), 3));
 }
 
+// Of the quad's running threads in their order; the GPU itself scans whole waves.
+template <nir_op op, bool inclusive> nir_def *quadScan(nir_builder *b, nir_def **x) {
+    const nir_const_value none = nir_alu_binop_identity(op, x[0]->bit_size);
+    nir_def *running = quadBallot(b, nir_imm_true(b)), *at = nir_iand_imm(b, lane(b), 3), *all = nir_build_imm(b, 1, x[0]->bit_size, &none);
+    for (int i = 0; i < 3 + inclusive; ++i) {
+        nir_def *counts = nir_iand(b, nir_ige_imm(b, at, i + !inclusive), nir_test_mask(b, running, 1u << i));
+        all = nir_build_alu2(b, op, all, nir_bcsel(b, counts, nir_quad_broadcast(b, x[0], nir_imm_int(b, i)), nir_build_imm(b, 1, x[0]->bit_size, &none)));
+    }
+    return all;
+}
+
+// Of a ballot any program may have made, the bits of the group's threads, running or not. Those above say nothing.
+nir_def *vote(nir_builder *b, nir_def *ballot, nir_def *threads, bool all) {
+    nir_def *group = lowBits(b, threads, ballot->bit_size), *voted = nir_iand(b, ballot, group);
+    return all ? nir_ieq(b, voted, group) : nir_ine_imm(b, voted, 0);
+}
+
 // The value of the thread so many lanes above or below, going around in segments of x[3] lanes; what comes around is taken from x[1].
 nir_def *shuffleAndFill(nir_builder *b, nir_def **x, bool above) {
     nir_def *count = nir_u2u32(b, x[2]), *size = nir_u2u32(b, x[3]), *at = nir_umod(b, lane(b), size), *rest = nir_isub(b, size, count);
@@ -355,12 +395,22 @@ nir_def *quadShuffleAndFill(nir_builder *b, nir_def **x, bool above) {
 
 // ---- memory
 
-nir_variable_mode memories(uint64_t flags) {
+nir_variable_mode memories(const Call &c, uint64_t flags) {
     unsigned modes = 0;
-    if (flags & 1) modes |= nir_var_mem_global | nir_var_mem_ssbo;
+    if (flags & (1 | 16) || (flags & (2 | 8) && c.t.inPass())) modes |= nir_var_mem_global | nir_var_mem_ssbo;     // 16 is a payload's
     if (flags & (2 | 8)) modes |= nir_var_mem_shared;
-    if (flags & 4) modes |= nir_var_image;
+    if (flags & (4 | 8)) modes |= nir_var_image;       // 8 is an imageblock's
     return nir_variable_mode(modes);
+}
+
+// Numbered as OpenCL's __OPENCL_MEMORY_SCOPE_*: 2 is the device, 3 all devices, and the device is the widest scope that Mesa has.
+mesa_scope memoryScope(uint64_t scope) {
+    switch (scope) {
+    case 0: return SCOPE_INVOCATION;
+    case 1: return SCOPE_WORKGROUP;
+    case 4: return SCOPE_SUBGROUP;
+    default: return SCOPE_DEVICE;
+    }
 }
 
 // The operands are flags and scope, with the memory order between them since AIR 2.9; scope 4 is the simdgroup.
@@ -369,15 +419,15 @@ Value barrier(const Call &c) {
     const bool ordered = c.count() == 3;
     const uint64_t scope = c.immediate(ordered ? 2 : 1);
     const bool simdgroup = ordered ? c.name.starts_with("simdgroup") : scope == 4;
-    auto modes = memories(ordered ? c.immediate(0) : 1 | 2 | 4);
-    nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = !modes ? SCOPE_NONE : scope == 4 ? SCOPE_SUBGROUP : SCOPE_WORKGROUP,
+    auto modes = memories(c, ordered ? c.immediate(0) : 1 | 2 | 4);
+    nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = modes ? memoryScope(scope) : SCOPE_NONE,
                 .memory_semantics = modes ? NIR_MEMORY_ACQ_REL : nir_memory_semantics(0), .memory_modes = modes);
     return {};
 }
 Value fence(const Call &c) {
     auto *flags = dyn_cast<llvm::ConstantInt>(c.operand(0));                // OpenCL's may be a variable here too
-    if (auto modes = memories(flags ? flags->getZExtValue() : 1 | 2 | 4); modes && c.immediate(1))
-        nir_barrier(c.b(), .execution_scope = SCOPE_NONE, .memory_scope = c.immediate(2) == 2 ? SCOPE_DEVICE : SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+    if (auto modes = memories(c, flags ? flags->getZExtValue() : 1 | 2 | 4); modes && c.immediate(1))
+        nir_barrier(c.b(), .execution_scope = SCOPE_NONE, .memory_scope = memoryScope(c.immediate(2)), .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
     return {};
 }
 Value fenceTexture(const Call &c) {
@@ -397,14 +447,15 @@ Value atomic(const Call &c) {
     if (memory != "global" && memory != "local") c.refuse();
     auto *b = c.b();
     auto *t = operation == "store" ? c.operand(1)->getType() : c.call.getType()->isVoidTy() ? c.operand(1)->getType() : c.call.getType();
-    if (t->getScalarSizeInBits() != 32) c.refuse("needs 64-bit atomics, which the GPU does not have");
+    const unsigned bits = t->getScalarSizeInBits();
+    if (bits != 32 && (bits != 64 || memory == "local")) c.refuse("needs an atomic operation that the GPU does not have");
     auto *cell = c.t.deref(c.operand(0), t);
     constexpr auto coherent = gl_access_qualifier(ACCESS_COHERENT | ACCESS_ATOMIC);
     if (operation == "load") return c.t.load(cell, t, coherent);
     if (operation == "store") return c.t.store(cell, t, c.t.get(c.operand(1)), coherent), Value{};
     if (operation == "cmpxchg.weak") {                 // returns the old value and also leaves it in the expected one
         auto *expected = c.t.deref(c.operand(1), t);
-        nir_def *old = nir_deref_atomic_swap(b, 32, &cell->def, nir_load_deref(b, expected), c.def(2), .access = coherent, .atomic_op = nir_atomic_op_cmpxchg);
+        nir_def *old = nir_deref_atomic_swap(b, bits, &cell->def, nir_load_deref(b, expected), c.def(2), .access = coherent, .atomic_op = nir_atomic_op_cmpxchg);
         nir_store_deref(b, expected, old, 1);
         return {old};
     }
@@ -412,7 +463,8 @@ Value atomic(const Call &c) {
     if (it == operations.end()) c.refuse();
     nir_def *x = c.def(1);
     if (operation.starts_with("sub")) x = t->isFloatTy() ? nir_fneg(b, x) : nir_ineg(b, x);
-    return {nir_deref_atomic(b, 32, &cell->def, x, .access = coherent, .atomic_op = it->second)};
+    auto change = [&] { return nir_deref_atomic(b, bits, &cell->def, x, .access = coherent, .atomic_op = it->second); };
+    return {bits == 64 ? c.atomic64(change) : change()};
 }
 
 // load.device_coherent.<type>.<pointer>, load.system_coherent.volatile...
@@ -426,9 +478,41 @@ Value coherentStore(const Call &c) {
     return {};
 }
 
+// device.load.cachectl.<type>(pointer, what the caches are to do, a flag that no kernel sets)
+Value hintedLoad(const Call &c) {
+    if (c.immediate(2)) c.refuse();
+    auto *t = c.call.getType();
+    return c.t.load(c.t.deref(c.operand(0), t, c.t.layout.getABITypeAlign(t->getScalarType()).value()), t, 0);
+}
+
+// load.with.emask.<type>(pointer, elements, 15, their size): the elements whose bit is set. The kernels rely on zeros for the others, which
+// can lie outside the buffer: they are the edge that a convolution reads beyond its image.
+nir_deref_instr *elementOf(const Call &c, llvm::VectorType *t, unsigned n) {
+    auto *element = t->getElementType();
+    auto *first = c.t.deref(c.operand(0), element, c.t.layout.getABITypeAlign(element).value());
+    return nir_build_deref_ptr_as_array(c.b(), first, nir_imm_intN_t(c.b(), n, first->def.bit_size));
+}
+Value maskedLoad(const Call &c) {
+    auto *b = c.b();
+    auto *t = llvm::cast<llvm::FixedVectorType>(c.call.getType());
+    auto *element = t->getElementType();
+    nir_def *lanes[16], *mask = c.def(1);
+    for (unsigned n = 0; n < t->getNumElements(); ++n)
+        lanes[n] = c.t.choose(nir_test_mask(b, mask, 1u << n), element, [&] { return c.t.load(elementOf(c, t, n), element, 0); }, c.t.zero(element)).def;
+    return {nir_vec(b, lanes, t->getNumElements())};
+}
+Value maskedStore(const Call &c) {
+    auto *b = c.b();
+    auto *t = llvm::cast<llvm::FixedVectorType>(c.operand(1)->getType());
+    nir_def *x = c.def(1), *mask = c.def(2);
+    for (unsigned n = 0; n < t->getNumElements(); ++n)
+        c.t.when(nir_test_mask(b, mask, 1u << n), [&] { c.t.store(elementOf(c, t, n), t->getElementType(), {nir_channel(b, x, n)}, 0); });
+    return {};
+}
+
 template <bool overlapping> Value copyMemory(const Call &c) {
     auto &m = llvm::cast<llvm::CallBase>(c.call);
-    c.t.copy(c.operand(0), c.operand(1), c.immediate(2), m.getParamAlign(0).valueOrOne().value(), m.getParamAlign(1).valueOrOne().value(), overlapping);
+    c.t.copy(c.operand(0), c.operand(1), c.operand(2), m.getParamAlign(0).valueOrOne().value(), m.getParamAlign(1).valueOrOne().value(), overlapping);
     return {};
 }
 Value fillMemory(const Call &c) {
@@ -441,13 +525,59 @@ Value fillMemory(const Call &c) {
 Value nothing(const Call &) { return {}; }
 Value first(const Call &c) { return c.t.get(c.operand(0)); }
 Value zeroOf(const Call &c) { return c.t.zero(c.call.getType()); }
-// A visible function table is a buffer of uint64_t, each a function's place in the linked functions, or zero.
-Value functionPointer(const Call &c) {
-    nir_def *slot = nir_iadd(c.b(), c.def(0), nir_ishl_imm(c.b(), nir_u2u64(c.b(), c.def(1)), 3));
-    return {nir_u2u32(c.b(), nir_load_global(c.b(), 1, 64, slot, .access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER), .align_mul = 8))};
-}
 Value isZero(const Call &c) { return {nir_ieq_imm(c.b(), c.def(0), 0)}; }
+Value isNullTexture(const Call &c) { return {nir_ieq_imm(c.b(), c.t.heapSlot(c.operand(0)), 0)}; }
 Value discard(const Call &c) { return nir_demote(c.b()), Value{}; }
+
+// interpolate_<center, centroid, offset or sample>_<perspective or no_perspective>. Metal's offsets start at the pixel's corner, NIR's at
+// its centre.
+Value interpolate(const Call &c) {
+    auto *b = c.b();
+    auto *t = c.call.getType();
+    const auto [where, how] = c.name.drop_front(strlen("interpolate_")).split('_');
+    const unsigned n = t->isVectorTy() ? llvm::cast<llvm::FixedVectorType>(t)->getNumElements() : 1;
+    nir_def *point = c.count() > 1 ? c.def(1) : nullptr;
+    if (where == "sample") point = c.t.samplePosition(point);
+    if (point) point = nir_fadd_imm(b, point, -0.5);
+    return {c.t.fit(c.t.interpolate(c.def(0), n, how.starts_with("perspective"), [&](nir_deref_instr *input) {
+        if (where == "centroid") return nir_interp_deref_at_centroid(b, n, 32, &input->def);
+        if (point) return nir_interp_deref_at_offset(b, n, 32, &input->def, point);
+        return nir_load_deref(b, input);
+    }), t)};
+}
+
+// A tile that the threads of a simdgroup copy together, each its share at once, so that an event says no more than that there is a copy to
+// wait for. It comes from an offset in the source's tile, and what that does not have is zero or, clamped, the nearest it has.
+Value copyTile(const Call &c) {
+    auto *b = c.b();
+    enum { Size, Alignment, Target, TargetRow, TargetStep, TargetTile, Source, SourceRow, SourceStep, SourceTile, Offset, Clamped };
+    if (c.immediate(TargetStep) != 1 || c.immediate(SourceStep) != 1) c.refuse("copies elements beside each other only");
+    const unsigned size = c.immediate(Size), piece = std::min<unsigned>(size & -size, std::min<unsigned>(c.immediate(Alignment), 4));
+    auto *element = llvm::ArrayType::get(llvm::IntegerType::get(c.call.getContext(), 8 * piece), size / piece);
+    auto word = [&](unsigned i) { return nir_u2u32(b, c.def(i)); };
+    auto at = [&](unsigned pointer, nir_def *place) {
+        auto *first = c.t.deref(c.operand(pointer), element, piece);
+        nir_def *n = nir_iadd(b, nir_imul(b, nir_channel(b, place, 1), word(pointer + 1)), nir_channel(b, place, 0));
+        return nir_build_deref_ptr_as_array(b, first, nir_u2uN(b, n, first->def.bit_size));
+    };
+    nir_def *tile = word(TargetTile), *held = word(SourceTile), *width = nir_channel(b, tile, 0);
+    nir_def *running = nir_channel(b, nir_ballot(b, 4, 32, nir_imm_true(b)), 0), *threads = nir_bit_count(b, running);
+    nir_def *rank = nir_bit_count(b, nir_iand(b, running, lowBits(b, lane(b), 32)));
+    nir_def *left = nir_usub_sat(b, nir_imul(b, width, nir_channel(b, tile, 1)), rank);
+    c.t.repeat(nir_udiv(b, nir_iadd(b, left, nir_iadd_imm(b, threads, -1)), threads), [&](nir_def *n) {
+        n = nir_iadd(b, nir_imul(b, n, threads), rank);
+        nir_def *place = nir_vec2(b, nir_umod(b, n, width), nir_udiv(b, n, width));
+        nir_def *from = nir_iadd(b, place, word(Offset));
+        if (c.immediate(Clamped)) from = nir_umin(b, nir_imax_imm(b, from, 0), nir_iadd_imm(b, held, -1));
+        Value x = c.t.choose(nir_ball(b, nir_ult(b, from, held)), element, [&] { return c.t.load(at(Source, from), element, 0); }, c.t.zero(element));
+        c.t.store(at(Target, place), element, x, 0);
+    });
+    return {nir_iadd_imm(b, c.t.zero(c.call.getType()).def, 1)};
+}
+Value waitForCopies(const Call &c) {
+    nir_barrier(c.b(), .execution_scope = SCOPE_SUBGROUP, .memory_scope = SCOPE_SUBGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = memories(c, 1 | 2));
+    return {};
+}
 
 Value reverseBits(const Call &c) {
     nir_def *x = c.def(0);
@@ -501,11 +631,19 @@ const std::unordered_map<std::string_view, Emit> &preciseTable() {
         {"sinh", A(hyperbolicSine(b, x[0], precise::exponential(b, nir_fabs(b, x[0]))))}, {"cosh", A(hyperbolicCosine(b, precise::exponential(b, nir_fabs(b, x[0]))))},
         {"pow", A(power(b, x[0], x[1], precise::powerOfMagnitude(b, x[0], x[1])))}, {"powr", A(precise::powerOfMagnitude(b, x[0], x[1]))},
         {"sin", A(precise::wave(b, x[0]).sine)}, {"cos", A(precise::wave(b, x[0]).cosine)}, {"tan", A(slope(b, precise::wave(b, x[0])))}, {"sincos", preciseSineAndCosine},
-        {"sinpi", A(precise::waveOfHalfTurns(b, x[0]).sine)}, {"cospi", A(precise::waveOfHalfTurns(b, x[0]).cosine)}, {"tanpi", A(slope(b, precise::waveOfHalfTurns(b, x[0])))}};
+        {"sinpi", A(precise::waveOfHalfTurns(b, x[0]).sine)}, {"cospi", A(precise::waveOfHalfTurns(b, x[0]).cosine)}, {"tanpi", A(slope(b, precise::waveOfHalfTurns(b, x[0])))},
+        {"atan", A(angle(b, x[0], like(b, x[0], 1), true))}, {"atanpi", A(nir_fmul_imm(b, angle(b, x[0], like(b, x[0], 1), true), M_1_PI))},
+        {"atan2", A(angle(b, x[0], x[1], true))}, {"atan2pi", A(nir_fmul_imm(b, angle(b, x[0], x[1], true), M_1_PI))}};
     return entries;
 }
 
 // By name without prefix, sign (where it does not matter) and type.
+Value controlPoints(const Call &c) {
+    const unsigned count = c.t.key.tessellation.controlPoints;
+    if (!count) c.refuse("asks for a number that the function does not say");
+    return {c.t.fit(nir_imm_int(c.b(), count), c.call.getType())};
+}
+
 const std::unordered_map<std::string_view, Emit> &table() {
     static const std::unordered_map<std::string_view, Emit> entries = {
         // float
@@ -604,28 +742,77 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"quad_min", A((reduce<nir_op_fmin, 4>(b, x)))}, {"quad_min.s", A((reduce<nir_op_imin, 4>(b, x)))}, {"quad_min.u", A((reduce<nir_op_umin, 4>(b, x)))},
         {"quad_max", A((reduce<nir_op_fmax, 4>(b, x)))}, {"quad_max.s", A((reduce<nir_op_imax, 4>(b, x)))}, {"quad_max.u", A((reduce<nir_op_umax, 4>(b, x)))},
         {"quad_and", A((reduce<nir_op_iand, 4>(b, x)))}, {"quad_or", A((reduce<nir_op_ior, 4>(b, x)))}, {"quad_xor", A((reduce<nir_op_ixor, 4>(b, x)))},
+        {"quad_prefix_exclusive_sum", A((quadScan<nir_op_fadd, false>(b, x)))}, {"quad_prefix_exclusive_sum.s", A((quadScan<nir_op_iadd, false>(b, x)))},
+        {"quad_prefix_exclusive_sum.u", A((quadScan<nir_op_iadd, false>(b, x)))}, {"quad_prefix_inclusive_sum", A((quadScan<nir_op_fadd, true>(b, x)))},
+        {"quad_prefix_inclusive_sum.s", A((quadScan<nir_op_iadd, true>(b, x)))}, {"quad_prefix_inclusive_sum.u", A((quadScan<nir_op_iadd, true>(b, x)))},
+        {"quad_prefix_exclusive_product", A((quadScan<nir_op_fmul, false>(b, x)))}, {"quad_prefix_exclusive_product.s", A((quadScan<nir_op_imul, false>(b, x)))},
+        {"quad_prefix_exclusive_product.u", A((quadScan<nir_op_imul, false>(b, x)))}, {"quad_prefix_inclusive_product", A((quadScan<nir_op_fmul, true>(b, x)))},
+        {"quad_prefix_inclusive_product.s", A((quadScan<nir_op_imul, true>(b, x)))}, {"quad_prefix_inclusive_product.u", A((quadScan<nir_op_imul, true>(b, x)))},
+        {"simd_vote_all", A(vote(b, x[0], nir_load_subgroup_size(b), true))}, {"simd_vote_any", A(vote(b, x[0], nir_load_subgroup_size(b), false))},
+        {"quad_vote_all", A(vote(b, x[0], nir_imm_int(b, 4), true))}, {"quad_vote_any", A(vote(b, x[0], nir_imm_int(b, 4), false))},
         {"simd_is_helper_thread", A(isHelper(b))}, {"quad_is_helper_thread", A(isHelper(b))},
 
         // matrices of a simdgroup
         {"simdgroup_matrix_8x8_load", loadMatrix}, {"simdgroup_matrix_8x8_load_bf16", loadMatrix}, {"simdgroup_matrix_8x8_store", storeMatrix},
         {"simdgroup_matrix_8x8_store_bf16", storeMatrix}, {"simdgroup_matrix_8x8_init_filled", filledMatrix}, {"simdgroup_matrix_8x8_init_diag", diagonalMatrix},
         {"simdgroup_matrix_8x8_get_num_elements_per_thread", elementsPerThread}, {"simdgroup_matrix_8x8_get_element_coordinates", elementCoordinates},
-        {"simdgroup_matrix_8x8_multiply_accumulate", multiplyAccumulate},
+        {"simdgroup_matrix_8x8_multiply_accumulate", multiplyAccumulate}, {"agx2.f32matmad8x8", multiplyAccumulate}, {"agx2.f16matmad8x8", multiplyAccumulate},
+        {"agx2.f32matmad4x4", multiplyAccumulate4}, {"agx2.f16matmad4x4", multiplyAccumulate4},
+        {"agx3.fgemm16x16x16", multiplyAccumulate16}, {"agx3.igemm", multiplyIntegers},
+
+        // rate maps, which squeeze nothing: AdrenoRateMap
+        {"map_screen_to_physical_coordinates", A(x[0])}, {"map_physical_to_screen_coordinates", A(x[0])},
+
+        // tile functions, whose passes have one sample a pixel
+        {"load.implicit_imageblock", loadImageblock}, {"store.implicit_imageblock", storeImageblock}, {"store.implicit_imageblock.mask", storeImageblock},
+        {"imageblock_data", imageblockData}, {"get_imageblock_width", imageblockSize}, {"get_imageblock_height", imageblockSize},
+        {"get_imageblock_num_samples", A(nir_imm_int(b, 1))}, {"get_imageblock_num_colors", A(nir_imm_int(b, 1))},
+        {"get_color_coverage_mask", A(nir_b2i32(b, nir_ieq_imm(b, x[1], 0)))},
 
         // memory
         {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
+        {"simdgroup_async_copy_2d", copyTile}, {"wait_simdgroup_events", waitForCopies}, {"get_null_simdgroup_event", zeroOf}, {"is_null_simdgroup_event", isZero},
         {"memcpy", copyMemory<false>}, {"memmove", copyMemory<true>}, {"memset", fillMemory},
+        {"agx3.load.with.emask.global", maskedLoad}, {"agx3.store.with.emask.global", maskedStore}, {"agx2.device.load.cachectl", hintedLoad},
 
-        // commands of an indirect command buffer; a barrier in one is for mesh draws alone
-        {"reset_render_command", resetCommand}, {"set_vertex_buffer_render_command", setCommandVertexBuffer}, {"set_fragment_buffer_render_command", setCommandFragmentBuffer},
+        // commands of an indirect command buffer; a barrier in one that draws is for mesh draws alone
+        {"get_size_command_buffer", commandCount}, {"copy_render_command", copyDraw}, {"copy_compute_command", copyDispatch},
+        {"reset_render_command", resetDraw}, {"set_pipeline_state_render_command", setDrawPipeline},
+        {"set_vertex_buffer_render_command", setCommandVertexBuffer}, {"set_fragment_buffer_render_command", setCommandFragmentBuffer},
         {"draw_primitives_render_command", drawFromCommand}, {"draw_indexed_primitives_render_command", drawIndexedFromCommand},
+        {"draw_patches_render_command", drawPatchesFromCommand}, {"draw_indexed_patches_render_command", drawIndexedPatchesFromCommand},
         {"set_barrier_render_command", nothing}, {"clear_barrier_render_command", nothing},
+        {"reset_compute_command", resetDispatch}, {"set_pipeline_state_compute_command", setCommandPipeline},
+        {"set_kernel_buffer_compute_command", setCommandKernelBuffer},
+        {"set_threadgroup_memory_length_compute_command", setCommandThreadgroupMemory}, {"set_barrier_compute_command", setCommandBarrier},
+        {"clear_barrier_compute_command", clearCommandBarrier}, {"concurrent_dispatch_threadgroups_compute_command", dispatchThreadgroupsFromCommand},
+        {"concurrent_dispatch_threads_compute_command", dispatchThreadsFromCommand}, {"set_stage_in_region_compute_command", setCommandRegion},
 
-        // function pointers
-        {"get_function_pointer_visible_function_table", functionPointer}, {"is_null_visible_function_table", isZero}, {"get_null_visible_function_table", zeroOf},
+        // what an object or a mesh function makes
+        {"set_threadgroups_per_grid_mesh_properties", setMeshThreadgroups}, {"set_primitive_count_mesh", setPrimitiveCount},
+        {"set_index_mesh", setIndices}, {"set_indices_mesh", setIndices}, {"set_position_mesh", setMeshOutput}, {"set_point_size_mesh", setMeshOutput},
+        {"set_clip_distance_mesh", setMeshOutput}, {"set_vertex_data_mesh", setMeshOutput}, {"set_primitive_data_mesh", setMeshOutput},
+        {"set_primitive_culled_mesh", setMeshOutput}, {"set_primitive_id_mesh", setMeshOutput}, {"set_render_target_array_index_mesh", setMeshOutput},
+        {"set_viewport_array_index_mesh", setMeshOutput},
+
+        // tables of functions
+        {"get_function_pointer_visible_function_table", tableFunction}, {"is_null_visible_function_table", isZero}, {"is_null_intersection_function_table", isZero},
+        {"get_null_visible_function_table", zeroOf}, {"get_null_intersection_function_table", zeroOf},
+        {"get_size_visible_function_table", tableSize}, {"get_size_intersection_function_table", tableSize},
+        {"get_buffer_visible_function_table", tableBuffer}, {"get_buffer_intersection_function_table", tableBuffer},
+        {"get_visible_function_table_intersection_function_table", tableBuffer},
+        {"set_buffer_visible_function_table", setTableBuffer}, {"set_buffer_intersection_function_table", setTableBuffer},
+        {"set_visible_function_table_intersection_function_table", setTableBuffer},
+        {"get_unique_identifier_visible_function_table", first}, {"get_unique_identifier_intersection_function_table", first},
+
+        // tensors
+        {"is_null_global_tensor", isZero}, {"get_null_global_tensor", zeroOf},
 
         // fragments
+        {"get_num_patch_control_points", controlPoints},
         {"discard_fragment", discard}, {"get_num_samples", [](const Call &c) -> Value { return {c.t.fit(nir_imm_int(c.b(), std::max<unsigned>(c.t.key.samples, 1)), c.call.getType())}; }},
+
+        {"get_sample_position", [](const Call &c) -> Value { return {c.t.samplePosition(c.def(0))}; }},
 
         // attributes read through program-scope variables
         {"get_global_id", S("thread_position_in_grid")}, {"get_local_id", S("thread_position_in_threadgroup")}, {"get_group_id", S("threadgroup_position_in_grid")},
@@ -637,9 +824,9 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"get_quadgroups_per_threadgroup", S("quadgroups_per_threadgroup")}, {"get_simdgroup_size", S("threads_per_simdgroup")},
 
         // what carries no work
-        {"normalize_function_constant_predicate", first}, {"get_read_sampler", zeroOf},
+        {"normalize_function_constant_predicate", first}, {"get_read_sampler", zeroOf}, {"get_private_data", zeroOf},
         {"lifetime.start", nothing}, {"lifetime.end", nothing}, {"assume", nothing}, {"dbg.value", nothing}, {"dbg.declare", nothing}, {"dbg.label", nothing},
-        {"experimental.noalias.scope.decl", nothing}, {"donothing", nothing},
+        {"experimental.noalias.scope.decl", nothing}, {"donothing", nothing}, {"va_end", nothing},
     };
     return entries;
 }
@@ -650,10 +837,16 @@ const std::unordered_map<std::string_view, Emit> &table() {
 // Families whose names go on with a shape, tried in order when the table has no entry.
 constexpr std::pair<const char *, Emit> prefixes[] = {
     {"convert.", convert}, {"atomic.", atomic}, {"load.device_coherent", coherentLoad}, {"load.system_coherent", coherentLoad}, {"store.device_coherent", coherentStore},
-    {"store.system_coherent", coherentStore}, {"get_null_texture", zeroOf}, {"get_null_depth", zeroOf}, {"is_null_texture", isZero}, {"is_null_depth", isZero},
-    {"fence_texture", fenceTexture}, {"sample_", emitTexture}, {"read_", emitTexture}, {"write_texture", emitTexture}, {"gather_", emitTexture},
+    {"store.system_coherent", coherentStore}, {"get_null_texture", zeroOf}, {"get_null_depth", zeroOf}, {"is_null_texture", isNullTexture}, {"is_null_depth", isNullTexture},
+    {"interpolate_", interpolate}, {"fence_texture", fenceTexture}, {"sample_", emitTexture}, {"read_", emitTexture}, {"write_texture", emitTexture}, {"write_imageblock_slice_to_", emitTexture}, {"gather_", emitTexture},
     {"atomic_", emitTexture}, {"calculate_", emitTexture}, {"get_width_", emitTexture}, {"get_height_", emitTexture}, {"get_depth_", emitTexture},
-    {"get_array_size_", emitTexture}, {"get_num_mip_levels_", emitTexture}, {"get_num_samples_", emitTexture}};
+    {"get_array_size_", emitTexture}, {"get_num_mip_levels_", emitTexture}, {"get_num_samples_", emitTexture}, {"get_descriptor_size_tensor", emitTensor},
+    {"get_unique_identifier_global_tensor", emitTensor}, {"get_extent_", emitTensor}, {"get_stride_", emitTensor}, {"get_data_pointer_", emitTensor},
+    {"init_strided_private_tensor", emitTensor}, {"slice_private_tensor_", emitTensor},
+    {"get_null_primitive_acceleration_structure", zeroOf}, {"get_null_instance_acceleration_structure", zeroOf},
+    {"is_null_primitive_acceleration_structure", isZero}, {"is_null_instance_acceleration_structure", isZero},
+    {"intersect", emitRayTracing}, {"release_intersect_payload", nothing}, {"get_resource_id_", emitRayTracing}, {"get_instance_count_instance_", emitRayTracing},
+    {"get_primitive_acceleration_structure_", emitRayTracing}, {"get_instance_acceleration_structure_", emitRayTracing}};
 
 // clamp.v3f32 -> clamp; a type is a letter p, v, i, f or bf and digits, with the pointee after a pointer's.
 std::string withoutTypes(StringRef name) {
@@ -684,6 +877,7 @@ Emit find(StringRef name) {
     if (auto it = entries.find(family); it != entries.end()) return it->second;
     if (auto base = StringRef(family); base.consume_back(".s") || base.consume_back(".u"))
         if (auto it = entries.find(std::string_view(base)); it != entries.end()) return it->second;
+    if (name.contains("_intersection_query") || name.contains("_intersection_result")) return emitRayTracing;
     for (auto [prefix, emit] : prefixes)
         if (name.starts_with(prefix)) return emit;
     return nullptr;
@@ -691,12 +885,16 @@ Emit find(StringRef name) {
 
 }  // namespace
 
+nir_def *Call::atomic64(llvm::function_ref<nir_def *()> then) const {
+    return t.choose(nir_inot(b(), isHelper(b())), then, nir_imm_int64(b(), 0));
+}
+
 Value emitBuiltin(Translator &t, const llvm::CallInst &call, StringRef name) {
     StringRef bare = name;
     if (!bare.consume_front("air.") && !bare.consume_front("llvm.")) throw Refusal("The function " + name.str() + " is not linked in");
     auto emit = find(bare);
     if (!emit) throw Refusal("The function " + name.str() + " is not supported");
-    if (bare.starts_with("simd_") || bare.starts_with("simdgroup_matrix_")) t.stage.threadExecutionWidth = simdgroupThreads;
+    if (bare.starts_with("simd_") || bare.starts_with("simdgroup_")) t.stage.threadExecutionWidth = simdgroupThreads;
     return emit({t, call, bare});
 }
 

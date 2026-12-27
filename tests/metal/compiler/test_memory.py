@@ -110,6 +110,54 @@ class Moves(unittest.TestCase):
         words = list(range(600))
         self.assertEqual(words[300:557] + words[257:], run(source.format(4 * 257), words))
 
+    def test_as_much_as_the_program_says(self):
+        """The buffer's first word is the size in bytes, which need not end with a word."""
+        size = '%w = load i32, ptr addrspace(1) %b\n%size = zext i32 %w to i64\n'
+        for name, to, of in (('memcpy', 4, 40), ('memmove', 4, 5), ('memmove', 5, 4)):
+            pointers = f'%to = getelementptr i8, ptr addrspace(1) %b, i64 {to}\n%of = getelementptr i8, ptr addrspace(1) %b, i64 {of}\n'
+            for count in (0, 1, 7, 32):
+                with self.subTest(f'{name} of {count} bytes from {of} to {to}'):
+                    held = struct.pack('<i', count) + bytes(range(4, 80))
+                    want = bytearray(held)
+                    want[to:to + count] = held[of:of + count]
+                    words = run(size + pointers + MOVE.format(name, 1, 1, '%to', '%of', '%size'), list(struct.unpack('<20i', held)))
+                    self.assertEqual(bytes(want), struct.pack('<20i', *words))
+
+
+class Accesses(unittest.TestCase):
+    """The loads and stores that Apple's own libraries ask of the GPU."""
+
+    def test_elements_that_are_left_out(self):
+        """llvm.agx3.load.with.emask and store.with.emask: a thread for every mask, of which the empty one has no memory."""
+        for element, lanes in (('i8', 4), ('i16', 4), ('i32', 4), ('i32', 1)):
+            with self.subTest(element=element, lanes=lanes):
+                vector, name, full = f'<{lanes} x {element}>', f'emask.global.v{lanes}{element}', (1 << lanes) - 1
+                text = air.kernel(f'''%mask = trunc i32 %i to i16
+%none = icmp eq i32 %i, 0
+%from = select i1 %none, ptr addrspace(1) null, ptr addrspace(1) %p0
+%to = select i1 %none, ptr addrspace(1) null, ptr addrspace(1) %p1
+%x = call {vector} @llvm.agx3.load.with.{name}(ptr addrspace(1) %from, i16 %mask, i16 {full}, i16 {air.stride(element)})
+call void @llvm.agx3.store.with.{name}(ptr addrspace(1) %to, {vector} %x0, i16 %mask, i16 {full}, i16 {air.stride(element)})
+store {vector} %x, ptr addrspace(1) %p2''', [vector] * 3, [], f'''declare {vector} @llvm.agx3.load.with.{name}(ptr addrspace(1), i16, i16, i16)
+declare void @llvm.agx3.store.with.{name}(ptr addrspace(1), {vector}, i16, i16, i16)
+''')
+                given = list(range(1, (full + 1) * lanes + 1))
+                nir, header = lab.compile(air.assemble(text), lab.COMPUTE)
+                source, kept, read = (lab.Buffer(air.pack(element, x)) for x in (given, [77] * len(given), [77] * len(given)))
+                lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: source.address, 1: kept.address, 2: read.address}), (1, 1, 1), (full + 1, 1, 1))
+                there = [mask >> n & 1 for mask in range(full + 1) for n in range(lanes)]
+                self.assertEqual([x * t for x, t in zip(given, there)], air.unpack(element, read.bytes()))
+                self.assertEqual([x if t else 77 for x, t in zip(given, there)], air.unpack(element, kept.bytes()))
+
+
+    def test_a_hint_to_the_caches(self):
+        name = '@llvm.agx2.device.load.cachectl.v4i16'
+        body = f'''%at = getelementptr i16, ptr addrspace(1) %b, i64 3
+%x = call <4 x i16> {name}(ptr addrspace(1) %at, i16 19, i1 false)
+store <4 x i16> %x, ptr addrspace(1) %b, align 2
+'''
+        self.assertEqual([4 | 5 << 16, 6 | 7 << 16, 5 | 6 << 16, 7 | 8 << 16], run(body, [n | n + 1 << 16 for n in (1, 3, 5, 7)], f'declare <4 x i16> {name}(ptr addrspace(1), i16, i1)\n'))
+
 
 class Pointers(unittest.TestCase):
     def test_past_the_end_of_a_vector(self):
@@ -179,17 +227,122 @@ store i32 %v, ptr addrspace(1) %b
 '''
         self.assertEqual([11, 12, 13, 14, 15, 16, 12], run(body, [11, 12, 13, 14, 15, 16, -2], '%three = type { i32, i32, i32 }\n', at=6))
 
-    def test_to_a_constant_table_is_not_kept_in_memory(self):
-        source = '''%x = alloca [2 x ptr addrspace(2)]
-%i = load i32, ptr addrspace(1) %b
-%p = getelementptr [2 x ptr addrspace(2)], ptr %x, i32 0, i32 %i
-store ptr addrspace(2) @table, ptr %p
-%q = load ptr addrspace(2), ptr %p
-%v = load i32, ptr addrspace(2) %q
-store i32 %v, ptr addrspace(1) %b
+    def test_to_a_constant_table_or_to_a_buffer(self):
+        """%p leads to a table for the first three threads and to a buffer for the others, and each reads another word there."""
+        declarations = '''@table = internal addrspace(2) constant [3 x i32] [i32 5, i32 6, i32 7]
+@tables = internal addrspace(2) constant [2 x ptr addrspace(2)] [ptr addrspace(2) @table, ptr addrspace(2) null]
+declare void @llvm.memcpy.p0.p2.i64(ptr, ptr addrspace(2), i64, i1)
+define internal { ptr addrspace(2), i32 } @choose(i1 %one, ptr addrspace(2) %a) {
+br i1 %one, label %fixed, label %bound
+fixed:
+ret { ptr addrspace(2), i32 } { ptr addrspace(2) @table, i32 0 }
+bound:
+%x = insertvalue { ptr addrspace(2), i32 } undef, ptr addrspace(2) %a, 0
+%y = insertvalue { ptr addrspace(2), i32 } %x, i32 0, 1
+ret { ptr addrspace(2), i32 } %y
+}
 '''
-        with self.assertRaisesRegex(lab.Refused, 'constant table'):
-            compile(source, '@table = internal addrspace(2) constant [2 x i32] [i32 5, i32 6]\n')
+        start = '''%x = alloca [2 x ptr addrspace(2)]
+%which = udiv i32 %i, 3
+%n = urem i32 %i, 3
+%fixed = icmp eq i32 %which, 0
+%xi = getelementptr [2 x ptr addrspace(2)], ptr %x, i32 0, i32 %which
+'''
+        read = '''%e = getelementptr i32, ptr addrspace(2) %p, i32 %n
+%r0 = load i32, ptr addrspace(2) %e'''
+        walk = '''%turn = add i32 %n, 1
+br label %each
+each:
+%p = phi ptr addrspace(2) [ @table, %0 ], [ %next, %each ]
+%sum = phi i32 [ 0, %0 ], [ %r0, %each ]
+%k = phi i32 [ 0, %0 ], [ %after, %each ]
+%v = load i32, ptr addrspace(2) %p
+%r0 = add i32 %sum, %v
+%after = add i32 %k, 1
+%turns = icmp eq i32 %after, %turn
+%step = getelementptr i32, ptr addrspace(2) %p, i64 1
+%next = select i1 %turns, ptr addrspace(2) %c, ptr addrspace(2) %step
+%end = icmp eq i32 %after, 4
+br i1 %end, label %done, label %each
+done:'''
+        each = [5, 6, 7, 21, 22, 23]
+        for name, body, want in (
+                ('selected', '%p = select i1 %fixed, ptr addrspace(2) @table, ptr addrspace(2) %c\n' + read, each),
+                ('returned', '''%s = call { ptr addrspace(2), i32 } @choose(i1 %fixed, ptr addrspace(2) %c)
+%p = extractvalue { ptr addrspace(2), i32 } %s, 0
+''' + read, each),
+                ('kept in memory', '''store ptr addrspace(2) @table, ptr %x
+%x1 = getelementptr [2 x ptr addrspace(2)], ptr %x, i32 0, i32 1
+store ptr addrspace(2) %c, ptr %x1
+%p = load ptr addrspace(2), ptr %xi
+''' + read, each),
+                ('from the copy of a table', '''call void @llvm.memcpy.p0.p2.i64(ptr align 8 %x, ptr addrspace(2) align 8 @tables, i64 16, i1 false)
+%q = load ptr addrspace(2), ptr %xi
+%none = icmp eq ptr addrspace(2) %q, null
+%p = select i1 %none, ptr addrspace(2) %c, ptr addrspace(2) %q
+''' + read, each),
+                ('one after the other', walk, [sum(each[:n + 1] + each[3:6 - n]) for n in (0, 1, 2)] * 2)):
+            with self.subTest(name):
+                text = air.kernel(start + body, [], ['i32'], declarations, extra=[('ptr addrspace(2) %c', '!"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read"')])
+                nir, header = lab.compile(air.assemble(text), lab.COMPUTE)
+                buffer, results = lab.Buffer(air.pack('i32', [21, 22, 23])), lab.Buffer(bytes(24))
+                lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: results.address, 1: buffer.address}), (1, 1, 1), (6, 1, 1))
+                self.assertEqual(want, air.unpack('i32', results.bytes()))
+
+    def test_to_variable_arguments(self):
+        """They lie in memory as in a structure. @sum adds the 32-bit words at offsets that depend on how many there are."""
+        declarations = """declare void @llvm.va_start.p0(ptr)
+declare void @llvm.va_end.p0(ptr)
+define internal i32 @sum(i32 %count, ...) {
+%list = alloca ptr
+call void @llvm.va_start.p0(ptr %list)
+%first = load ptr, ptr %list
+%none = icmp eq i32 %count, 0
+br i1 %none, label %done, label %each
+each:
+%p = phi ptr [ %first, %0 ], [ %next, %each ]
+%n = phi i32 [ 0, %0 ], [ %m, %each ]
+%s = phi i32 [ 0, %0 ], [ %t, %each ]
+%w = load i32, ptr %p
+%next = getelementptr i8, ptr %p, i64 8
+%a = mul i32 %s, 10
+%t = add i32 %a, %w
+%m = add i32 %n, 1
+%end = icmp eq i32 %m, %count
+br i1 %end, label %done, label %each
+done:
+%r = phi i32 [ 9, %0 ], [ %t, %each ]
+call void @llvm.va_end.p0(ptr %list)
+ret i32 %r
+}
+"""
+        body = """%i = load i32, ptr addrspace(1) %b
+%wide = sext i32 %i to i64
+%v0 = insertelement <2 x i32> undef, i32 %i, i32 0
+%v = insertelement <2 x i32> %v0, i32 8, i32 1
+%x = call i32 (i32, ...) @sum(i32 4, i32 3, i64 %wide, i32 5, <2 x i32> %v)
+%y = call i32 (i32, ...) @sum(i32 0)
+%z = add i32 %x, %y
+store i32 %z, ptr addrspace(1) %b
+"""
+        self.assertEqual([3454 + 9], run(body, [4], declarations))
+
+    def test_to_what_only_a_condition_makes_readable(self):
+        """A reference promises its memory where the function is called, and not in front of the condition, where the GPU reads constants."""
+        compile("""%i = load i32, ptr addrspace(1) %b
+%some = icmp eq i32 %i, 7
+br i1 %some, label %call, label %done
+call:
+%v = call <4 x i32> @gain(ptr addrspace(2) null)
+store <4 x i32> %v, ptr addrspace(1) %b
+br label %done
+done:
+""", """define internal <4 x i32> @gain(ptr addrspace(2) align 16 dereferenceable(1024) %options) {
+%at = getelementptr <4 x i32>, ptr addrspace(2) %options, i64 32
+%v = load <4 x i32>, ptr addrspace(2) %at, align 16
+ret <4 x i32> %v
+}
+""")
 
     def test_in_a_constant_table(self):
         """Shapes that name their points, one of which names the next: reached with an index that only the GPU knows."""

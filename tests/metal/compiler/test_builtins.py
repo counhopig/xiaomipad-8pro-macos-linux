@@ -223,13 +223,13 @@ PRECISE = {
 
 
 class Builtins(unittest.TestCase):
-    def evaluate(self, body, inputs, outputs, columns, declarations='', threads=1, extra=()):
+    def evaluate(self, body, inputs, outputs, columns, declarations='', threads=1, extra=(), simdgroup=4):
         bitcode = air.assemble(air.kernel(body, inputs, outputs, declarations, extra=extra))
         nir, header = lab.compile(bitcode, lab.COMPUTE)
         count = len(columns[0])
         buffers = [lab.Buffer(air.pack(t, c)) for t, c in zip(inputs, columns)] + [lab.Buffer(bytes(air.stride(t) * count)) for t in outputs]
         self.assertEqual(count % threads, 0)
-        lab.dispatch(nir, header, lab.record(header, lab.Heap(), {n: b.address for n, b in enumerate(buffers)}), (count // threads, 1, 1), (threads, 1, 1))
+        lab.dispatch(nir, header, lab.record(header, lab.Heap(), {n: b.address for n, b in enumerate(buffers)}), (count // threads, 1, 1), (threads, 1, 1), simdgroup)
         return [air.unpack(t, b.bytes()) for t, b in zip(outputs, buffers[len(inputs):])]
 
     def assertClose(self, got, want, tolerance, name):
@@ -263,10 +263,77 @@ class Builtins(unittest.TestCase):
                 worst = max((abs(g - expected(*row)) / 2.0 ** (max(math.frexp(expected(*row))[1], -125) - 24), row, g) for row, g in zip(zip(*(air.unpack(F, air.pack(F, c)) for c in columns)), got))
                 self.assertLessEqual(worst[0], limit, worst)
 
+    def test_division_across_exponents(self):
+        """By numbers so large that the hardware takes their reciprocal for zero, and so small that a product loses its last places."""
+        small, large = 2.0 ** -126, float.fromhex('0x1.fffffep127')
+        rows = [(1e38, 2e38), (3e38, -3e38), (2, 2.0 ** 127), (-5, large), (3e38, 1.5), (large, 1), (large, 3), (1, 2.0 ** 126),
+                (small, small), (3 * small, 5 * small), (small, 1), (1, small), (1e-15, 7e-37), (-1, 3e-37)]
+        rows = [(single(x), single(y)) for x, y in rows]
+        got, = self.evaluate('%r0 = fdiv float %x0, %x1', [F, F], [F], list(zip(*rows)))
+        for (x, y), g in zip(rows, got):
+            with self.subTest(x=x, y=y):
+                self.assertEqual(g, single(x / y))
+
+    def test_division_mixed_lanes(self):
+        large = 2.0 ** 127
+        x = [(large, -0.0, 1.0, -large), (inf, -1.0, 3.0, nan)]
+        y = [(-large, large, -0.0, 0.25), (inf, inf, 2.0, 1.0)]
+        got, = self.evaluate('%r0 = fdiv <4 x float> %x0, %x1', [V4, V4], [V4], [x, y])
+        self.assertEqual(air.pack(V4, got[:1]), air.pack(V4, [(-1.0, -0.0, -inf, -inf)]))
+        self.assertEqual(air.pack(F, got[1][1:3]), air.pack(F, [-0.0, 1.5]))
+        self.assertTrue(math.isnan(got[1][0]) and math.isnan(got[1][3]))
+
     def test_powers_of_whole_numbers_are_whole(self):
         rows = [(float(x), float(y)) for y in range(1, 4) for x in range(1, 101)]
         got, = self.evaluate('%r0 = call float @air.pow.f32(float %x0, float %x1)', [F, F], [F], [list(c) for c in zip(*rows)], 'declare float @air.pow.f32(float, float)')
         self.assertEqual(got, [x ** y for x, y in rows])
+
+    def assertBits(self, name, inputs, output, rows, expected, width):
+        args = ', '.join(f'{t} %x{i}' for i, t in enumerate(inputs))
+        decls = f'declare {output} @air.{name}({", ".join(inputs)})'
+        got, = self.evaluate(f'%r0 = call {output} @air.{name}({args})', inputs, [output], [list(c) for c in zip(*rows)], decls)
+        fmt_f, fmt_u = ('<f', '<I') if width == 32 else ('<e', '<H')
+        for row, actual, want in zip(rows, got, expected):
+            if math.isnan(want):
+                self.assertTrue(math.isnan(actual), f'{name}{row}: want NaN, got {actual}')
+            else:
+                got_bits = struct.unpack(fmt_u, struct.pack(fmt_f, actual))[0]
+                want_bits = struct.unpack(fmt_u, struct.pack(fmt_f, want))[0]
+                self.assertEqual(got_bits, want_bits, f'{name}{row}: got {actual!r} ({got_bits:#x}), want {want!r} ({want_bits:#x})')
+
+    def test_power_signed_zero_bits(self):
+        """Odd powers and odd roots of -0.0 preserve the sign bit without breaking even/fractional cases."""
+        pow_rows = [
+            (-0.0, 3.0), (-0.0, -3.0), (0.0, 3.0), (0.0, -3.0),
+            (-0.0, 2.0), (-0.0, -2.0), (-0.0, 0.5), (-0.0, -0.5),
+            (-0.0, 0.0), (-0.0, -0.0), (-2.0, 0.5), (-2.0, 0.0),
+            (-1.0, 3.0), (-1.0, 2.0),
+        ]
+        pow_want = [
+            -0.0, -inf, 0.0, inf,
+            0.0, inf, 0.0, inf,
+            1.0, 1.0, nan, 1.0,
+            -1.0, 1.0,
+        ]
+        with self.subTest('pow.f32'):
+            self.assertBits('pow.f32', [F, F], F,
+                            pow_rows + [(-2.0, 3.0), (-2.0, 2.0), (-0.0, nan), (nan, 3.0), (nan, 0.0)],
+                            pow_want + [-8.0, 4.0, nan, nan, 1.0], 32)
+        for name, kind, width in (('fast_pow.f32', F, 32), ('pow.f16', H, 16)):
+            with self.subTest(name):
+                self.assertBits(name, [kind, kind], kind, pow_rows, pow_want, width)
+
+        pown_rows = [(-0.0, 3), (-0.0, -3), (0.0, 3), (0.0, -3), (-0.0, 2), (-0.0, -2), (-0.0, 0), (-1.0, 3), (-1.0, 2)]
+        pown_want = [-0.0, -inf, 0.0, inf, 0.0, inf, 1.0, -1.0, 1.0]
+        for name, kind, width, big_odd in (('pown.f32', F, 32, 16777217), ('pown.f16', H, 16, 2049)):
+            with self.subTest(name):
+                self.assertBits(name, [kind, I], kind, pown_rows + [(-1.0, big_odd)], pown_want + [-1.0], width)
+
+        rootn_rows = [(-0.0, 3), (-0.0, -3), (0.0, 3), (0.0, -3), (-0.0, 2), (-0.0, -2), (-4.0, 2), (0.0, 0), (1.0, 0), (-1.0, 0)]
+        rootn_want = [-0.0, -inf, 0.0, inf, 0.0, inf, nan, nan, nan, nan]
+        for name, kind, width in (('rootn.f32', F, 32), ('rootn.f16', H, 16)):
+            with self.subTest(name):
+                self.assertBits(name, [kind, I], kind, rootn_rows, rootn_want, width)
 
     def test_of_infinity(self):
         for name, pairs in {'sin': {inf: nan}, 'cos': {-inf: nan}, 'exp': {inf: inf, -inf: 0.0, nan: nan, 100.0: inf, -200.0: 0.0}, 'exp10': {39.0: inf, inf: inf}, 'sinpi': {inf: nan, 3.0: 0.0}, 'sqrt': {inf: inf, -1.0: nan, 0.0: 0.0}}.items():
@@ -281,6 +348,43 @@ class Builtins(unittest.TestCase):
         got, = self.evaluate('%r0 = fdiv float %x0, %x1', [F, F], [F], [list(c) for c in zip(*rows)])
         for g, (row, w) in zip(got, rows.items()):
             self.assertClose(g, w, 1e-6, f'{row}')
+
+    def test_coordinate_limits(self):
+        """A precise function has them in a module of fast math too. Halves have the fast functions only, which leave infinities out."""
+        angles = {'atan': math.atan, 'atanpi': lambda y: math.atan(y) / math.pi, 'atan2': math.atan2, 'atan2pi': lambda y, x: math.atan2(y, x) / math.pi}
+        functions, values = angles | {'hypot': math.hypot}, [0.0, -0.0, 1.0, -1.0, nan]
+        for t, suffix, flags, functions, values in ((F, 'f32', '', functions, values + [inf, -inf]), (F, 'f32', 'fast', angles, values + [inf, -inf]), (H, 'f16', '', functions, values)):
+            for name, reference in functions.items():
+                unary = name in ('atan', 'atanpi')
+                rows = [(v,) for v in values if abs(v) != 1] if unary else [(y, x) for y, x in pairs(values, values) if abs(y) != 1 or abs(x) != 1]
+                args = f'{t} %x0' if unary else f'{t} %x0, {t} %x1'
+                inputs = [t] * len(rows[0])
+                got, = self.evaluate(f'%r0 = call {flags} {t} @air.{name}.{suffix}({args})', inputs, [t], list(zip(*rows)),
+                                     f'declare {t} @air.{name}.{suffix}({", ".join(inputs)})')
+                for row, g in zip(rows, got):
+                    with self.subTest(name, t=t, flags=flags, row=row):
+                        want = reference(*row)
+                        if math.isnan(want):
+                            self.assertTrue(math.isnan(g))
+                        else:
+                            self.assertEqual(air.pack(t, [g]), air.pack(t, [want]))
+
+    def test_coordinate_scales(self):
+        large = (float.fromhex('0x1.ffed84p127'), float.fromhex('0x1.13171cp122'))
+        floats = [(1e38, 2e38), (-2e38, 1e38), large, (2.0 ** -126, 2.0 ** -126), (2.0 ** -63, 2.0 ** -64)]
+        for name, t, suffix, rows, reference, limit in (('atan2', F, 'f32', floats, math.atan2, 6), ('hypot', F, 'f32', floats, math.hypot, 4),
+                                                        ('hypot', H, 'f16', [(32768, 30208), (64640, 10600)], math.hypot, 1)):
+            columns = [air.unpack(t, air.pack(t, c)) for c in zip(*rows)]
+            got, = self.evaluate(f'%r0 = call {t} @air.{name}.{suffix}({t} %x0, {t} %x1)', [t, t], [t], columns, f'declare {t} @air.{name}.{suffix}({t}, {t})')
+            for row, g in zip(zip(*columns), got):
+                with self.subTest(name, t=t, row=row):
+                    want = reference(*row)
+                    self.assertLessEqual(abs(g - want), limit * 2.0 ** (math.frexp(want)[1] - (24 if t == F else 11)))
+
+    def test_coordinate_lanes(self):
+        t = '<4 x float>'
+        row = ((inf, -0.0, 1e38, 1.0), (-inf, -0.0, 2e38, nan))
+        self.check({'atan2pi.v4f32': ([t, t], t, [row], lambda y, x: tuple(math.atan2(a, b) / math.pi for a, b in zip(y, x)), 1e-6)})
 
     def test_fast_math_chooses_the_number_beside_nan(self):
         self.check({name: CASES[name] for name in ('fmin.f32', 'fmax.f32', 'saturate.f32')}, flags='fast')
@@ -330,11 +434,47 @@ after:
                 self.assertEqual([want, [signed(w) for w in want], [int(signed(w) < signed(b)) for w, (_, b) in zip(want, pairs)]], got)
 
     def test_types_without_a_register(self):
-        """Those that LLVM's own passes make of others, each cast from one that there is and back."""
+        """Those that LLVM's own passes make of others: vectors are held in larger ones, wider integers are refused."""
+        numbers = [[3, -7, 0x7654321], [2, 5, -6], [1, 1000000, 9]]
         for whole, given in (('<3 x i64>', '<6 x i32>'), ('<3 x i32>', '<12 x i8>'), ('<4 x i32>', 'i128')):
-            with self.subTest(given), self.assertRaisesRegex(lab.Refused, f'The type {given} is not supported'):
-                body = f'%w = insertelement {whole} zeroinitializer, {whole[5:-1]} 7, i32 0\n%c = bitcast {whole} %w to {given}\n%d = bitcast {given} %c to {whole}\n%e = extractelement {whole} %d, i32 0\n'
-                self.evaluate(body + ('%r0 = trunc i64 %e to i32' if 'i64' in whole else '%r0 = add i32 %e, 0'), [], ['i32'], [[0]])
+            element = whole[5:-1]
+            body = '\n'.join(f'%n{n} = sext i32 %x{n} to i64\n%c{n} = trunc i64 %n{n} to {element}' if element == 'i32' else f'%c{n} = sext i32 %x{n} to i64' for n in range(3)) + f"""
+%w0 = insertelement {whole} undef, {element} %c0, i32 0
+%w1 = insertelement {whole} %w0, {element} %c1, i32 1
+%w2 = insertelement {whole} %w1, {element} %c2, i32 2
+%g = bitcast {whole} %w2 to {given}
+%f = freeze {given} %g
+%d = bitcast {given} %f to {whole}
+""" + '\n'.join(f'%e{n} = extractelement {whole} %d, i32 {n}\n%h{n} = lshr {element} %e{n}, {8 * n}\n' + (f'%r{n} = trunc i64 %h{n} to i32' if element == 'i64' else f'%r{n} = add i32 %h{n}, 0') for n in range(3))
+            with self.subTest(given):
+                if given == 'i128':
+                    with self.assertRaisesRegex(lab.Refused, f'The type {given} is not supported'):
+                        self.evaluate(body, ['i32'] * 3, ['i32'] * 3, numbers)
+                    continue
+                want = [[(v & (1 << int(element[1:])) - 1) >> 8 * n & 0xffffffff for v in row] for n, row in enumerate(numbers)]
+                self.assertEqual(want, [[v & 0xffffffff for v in row] for row in self.evaluate(body, ['i32'] * 3, ['i32'] * 3, numbers)])
+
+    def test_vectors_of_ten(self):
+        """Multiplies the lanes in turn, takes %x1 of them, and shuffles them with others."""
+        got = self.evaluate("""br label %each
+each:
+%v = phi <10 x i32> [ <i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7, i32 8, i32 9, i32 10>, %0 ], [ %w, %each ]
+%k = phi i32 [ 0, %0 ], [ %next, %each ]
+%old = extractelement <10 x i32> %v, i32 %k
+%new = mul i32 %old, %x0
+%w = insertelement <10 x i32> %v, i32 %new, i32 %k
+%next = add i32 %k, 1
+%end = icmp eq i32 %next, 10
+br i1 %end, label %done, label %each
+done:
+%r0 = extractelement <10 x i32> %w, i32 %x1
+%large = add <10 x i32> %w, splat (i32 100)
+%some = shufflevector <10 x i32> %w, <10 x i32> %large, <10 x i32> <i32 9, i32 0, i32 10, i32 19, i32 1, i32 2, i32 3, i32 4, i32 15, i32 5>
+%r1 = extractelement <10 x i32> %some, i32 %x1
+%r2 = extractelement <10 x i32> %some, i32 3""", ['i32', 'i32'], ['i32'] * 3, [[2] * 10, list(range(10))])
+        self.assertEqual([[2 * n for n in range(1, 11)], [20, 2, 102, 120, 4, 6, 8, 10, 112, 12], [120] * 10], got)
+        with self.assertRaisesRegex(lab.Refused, 'A vector of 10 lanes in memory'):
+            self.evaluate('%w = load <10 x i32>, ptr addrspace(1) %p0\n%r0 = extractelement <10 x i32> %w, i32 7', ['i32'], ['i32'], [[1]])
 
     def test_two_results(self):
         sine, cosine = self.evaluate('%c = alloca float\n%r0 = call float @air.sincos.f32(float %x0, ptr %c)\n%r1 = load float, ptr %c', [F], [F, F], [GENERAL],
@@ -348,6 +488,16 @@ after:
                                     'declare float @air.fract.f32(float, ptr)')
         self.assertEqual([[0.75, 0.25], [2.0, -3.0]], [part, whole])
 
+    def test_coordinates_of_a_rate_map(self):
+        """AdrenoRateMap squeezes nothing, so the functions look at nothing of it."""
+        body = '\n'.join(f'%r{n} = call <2 x float> @air.map_{way}_coordinates.v2f32.p2i8.i32(<2 x float> %x0, ptr addrspace(2) null, i32 0)'
+                         for n, way in enumerate(('screen_to_physical', 'physical_to_screen')))
+        places = [(0.0, 0.0), (17.25, 3.5)]
+        got = self.evaluate(body, ['<2 x float>'], ['<2 x float>'] * 2, [places],
+                            '\n'.join(f'declare <2 x float> @air.map_{way}_coordinates.v2f32.p2i8.i32(<2 x float>, ptr addrspace(2), i32)'
+                                      for way in ('screen_to_physical', 'physical_to_screen')))
+        self.assertEqual([places, places], [[tuple(p) for p in column] for column in got])
+
     def test_barrier_of_opencl(self):
         """Its flags may be a variable, and a fence swaps the two of them."""
         got, = self.evaluate("""call void @air.wg.barrier(i32 %x0, i32 1)
@@ -357,6 +507,16 @@ after:
 call void @air.atomic.fence(i32 %r0, i32 4, i32 1)""", [I], [I], [[1, 2, 3, 4]],
                              'declare void @air.wg.barrier(i32, i32)\ndeclare i2 @llvm.bitreverse.i2(i2)\ndeclare void @air.atomic.fence(i32, i32, i32)')
         self.assertEqual([2, 1, 3, 0], got)
+
+    def test_barrier_scopes(self):
+        """A barrier wider than a threadgroup also empties the cache of the thread's core, which is one more instruction."""
+        def size(function, operands, scope):
+            barrier = f'call void @air.{function}({"i32 1, " * operands}i32 {scope})\n'
+            body = ''.join(f'store volatile i32 {n}, ptr addrspace(1) %p1\n{barrier}' for n in range(64)) + '%r0 = add i32 %x0, 0'
+            return lab.compile(air.assemble(air.kernel(body, [I], [I], f'declare void @air.{function}({"i32, " * operands}i32)')), lab.COMPUTE)[1].codeBytes[0]
+        for function, operands in (('wg.barrier', 1), ('wg.barrier', 2), ('simdgroup.barrier', 2), ('atomic.fence', 2)):
+            with self.subTest(function, operands=operands):
+                self.assertGreater(min(size(function, operands, scope) for scope in (2, 3, 5)), max(size(function, operands, scope) for scope in (0, 1, 4)))
 
     def test_inline_assembly(self):
         """Chromium has an empty statement in each of its loops."""
@@ -375,6 +535,31 @@ after:
         self.assertEqual([1, 2, 5], got)
         with self.assertRaisesRegex(lab.Refused, 'Inline assembly'):
             self.evaluate(loop.replace('TEXT', 'nop'), [I], [I], [[1]])
+
+    def test_atomics_of_64_bits(self):
+        bitcode = air.assemble("""define void @test(ptr addrspace(1) %most, i32 %i) {
+%turned = mul i32 %i, 37
+%high = and i32 %turned, 63
+%pair0 = insertelement <2 x i32> undef, i32 %i, i32 0
+%pair = insertelement <2 x i32> %pair0, i32 %high, i32 1
+%whole = bitcast <2 x i32> %pair to i64
+%least = getelementptr i64, ptr addrspace(1) %most, i64 1
+call void @air.atomic.global.max.u.i64(ptr addrspace(1) %most, i64 %whole, i32 0, i32 2, i1 true)
+call void @air.atomic.global.min.u.i64(ptr addrspace(1) %least, i64 %whole, i32 0, i32 2, i1 true)
+ret void
+}
+declare void @air.atomic.global.max.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+declare void @air.atomic.global.min.u.i64(ptr addrspace(1), i64, i32, i32, i1)
+!air.kernel = !{!0}
+!0 = !{ptr @test, !{}, !{!1, !2}}
+!1 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}
+!2 = !{i32 1, !"air.thread_position_in_grid"}
+""")
+        nir, header = lab.compile(bitcode, lab.COMPUTE)
+        memory = lab.Buffer(struct.pack('<2Q', 0, 2**64 - 1))
+        lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: memory.address}), (1, 1, 1), (64, 1, 1))
+        brought = [(n * 37 % 64 << 32) | n for n in range(64)]
+        self.assertEqual((max(brought), min(brought)), struct.unpack('<2Q', memory.bytes()))
 
     def test_any_and_all(self):
         rows = [(0, 0, 0), (1, 0, 1), (1, 1, 1)]
@@ -428,6 +613,49 @@ after:
                     if want is not None:
                         self.assertEqual(got[i], want, f'{name} in lane {lane}')
 
+    def test_scans_of_a_quad(self):
+        ints, floats = [(7 * n) % 23 - 5 for n in range(64)], [(5 * n) % 7 / 2 + 0.5 for n in range(64)]
+        body, outputs, wanted, declarations = '', [], [], ''
+        for exclusive in (True, False):
+            for name, whole in (('sum', sum), ('product', math.prod)):
+                for t, operand, values, suffix in ((I, '%x0', ints, 's.i32'), (F, '%x1', floats, 'f32')):
+                    function = f'air.quad_prefix_{"exclusive" if exclusive else "inclusive"}_{name}.{suffix}'
+                    body += f'%r{len(outputs)} = call {t} @{function}({t} {operand})\n'
+                    declarations += f'declare {t} @{function}({t})\n'
+                    outputs.append(t)
+                    wanted.append([whole(values[n & ~3:n + (not exclusive)]) for n in range(64)])
+        # Where two threads of the four go, the scan is of those two.
+        body += f"""%two = icmp ne i32 %x2, 0
+br i1 %two, label %some, label %after
+some:
+%part = call i32 @air.quad_prefix_inclusive_sum.s.i32(i32 %x0)
+br label %after
+after:
+%r{len(outputs)} = phi i32 [ 0, %0 ], [ %part, %some ]"""
+        outputs.append(I)
+        goes = [n % 4 in (1, 2) for n in range(64)]
+        wanted.append([sum(v for v, g in zip(ints[n & ~3:n + 1], goes[n & ~3:]) if g) if goes[n] else 0 for n in range(64)])
+        self.assertEqual(wanted, self.evaluate(body, [I, F, I], outputs, [ints, floats, goes], declarations, threads=64))
+
+    def test_votes(self):
+        """Of masks that a program made itself, whose bits above the group's threads say nothing."""
+        body = """%mask = zext i32 %x0 to i64
+%quad = trunc i32 %x0 to i16
+%all = call i1 @air.simd_vote_all.i64(i64 %mask)
+%any = call i1 @air.simd_vote_any.i64(i64 %mask)
+%qall = call i1 @air.quad_vote_all.i16(i16 %quad)
+%qany = call i1 @air.quad_vote_any.i16(i16 %quad)
+%r0 = zext i1 %all to i32
+%r1 = zext i1 %any to i32
+%r2 = zext i1 %qall to i32
+%r3 = zext i1 %qany to i32
+%r4 = add i32 %lanes, 0"""
+        values = [0, 1, 15, 14, 0xff, 0xf0, -1, -16]
+        *votes, size = self.evaluate(body, [I], [I] * 5, [values], ''.join(f'declare i1 @air.{kind}_vote_{name}.{t}({t})\n' for kind, t in (('simd', 'i64'), ('quad', 'i16')) for name in ('all', 'any')),
+                                     extra=[('i32 %lanes', '!"air.threads_per_simdgroup"')])
+        group = 2**size[0] - 1
+        self.assertEqual([[v & group == group for v in values], [v & group != 0 for v in values], [v & 15 == 15 for v in values], [v & 15 != 0 for v in values]], votes)
+
     def test_ballots(self):
         body = '''%b = icmp sgt i32 %x0, 0
 %m = call i64 @air.simd_ballot.i64(i1 %b)
@@ -451,6 +679,32 @@ after:
             group, quad = values[i - lane:i - lane + size], values[i & ~3:(i & ~3) + 4]
             self.assertEqual(unsigned(mask[i]), joined(group, [1] * size) & 0xffffffff)
             self.assertEqual((any_[i], all_[i], quad_any[i], quad_all[i], first[i]), (any(group), all(group), any(quad), all(quad), lane == 0))
+
+    def test_quads_of_a_wide_wave(self):
+        """A function that asks nothing of simdgroups runs in waves of 64 or 128 threads, each with sixteen quads or more."""
+        body = '''%b = icmp sgt i32 %x0, 0
+%any = call i1 @air.quad_any(i1 %b)
+%all = call i1 @air.quad_all(i1 %b)
+%r0 = zext i1 %any to i32
+%r1 = zext i1 %all to i32
+%set = call i16 @air.quad_ballot.i16(i1 %b)
+%r2 = zext i16 %set to i32
+%running = call i16 @air.quad_active_threads_mask()
+%r3 = zext i16 %running to i32
+%first = call i1 @air.quad_is_first()
+%r4 = zext i1 %first to i32
+%r5 = call i32 @air.quad_broadcast_first.s.i32(i32 %x0)'''
+        declarations = '''declare i1 @air.quad_any(i1)
+declare i1 @air.quad_all(i1)
+declare i16 @air.quad_ballot.i16(i1)
+declare i16 @air.quad_active_threads_mask()
+declare i1 @air.quad_is_first()
+declare i32 @air.quad_broadcast_first.s.i32(i32)'''
+        values = [n + 1 if (n >> 2) >> (n & 3) & 1 else 0 for n in range(128)]              # every set of a quad's threads twice in 128
+        any_, all_, ballot, running, first, broadcast = self.evaluate(body, [I], [I] * 6, [values], declarations, threads=128, simdgroup=128)
+        sets = [n >> 2 & 15 for n in range(128)]
+        self.assertEqual(([s != 0 for s in sets], [s == 15 for s in sets], sets), (any_, all_, ballot))
+        self.assertEqual(([15] * 128, [n % 4 == 0 for n in range(128)], [values[n & ~3] for n in range(128)]), (running, first, broadcast))
 
 
 if __name__ == '__main__':

@@ -168,6 +168,73 @@ CASE("draw.lines") {
         }
 }
 
+// The two types that OpenGL has beside Metal's, by the numbers the system's OpenGL ES passes.
+constexpr MTLPrimitiveType lineLoop = MTLPrimitiveType(5), triangleFan = MTLPrimitiveType(6);
+
+CASE("draw.fans-and-loops") {
+    std::vector<Position> points = randomPoints(24);
+    const auto fan = [&](const std::vector<uint32_t> &indices) {
+        std::vector<expect::Triangle> triangles;
+        for (size_t first = 0, i = 0; i <= indices.size(); i++) {
+            if (i < indices.size() && indices[i] != ~0u) continue;
+            for (size_t j = first + 2; j < i; j++) triangles.push_back({points[indices[first]], points[indices[j - 1]], points[indices[j]]});
+            first = i + 1;
+        }
+        return triangles;
+    };
+    // Closed rectangles, whose corners are the device's choice as the ends of lines are.
+    const std::vector<Position> corners = {{4.5, 4.5}, {20.5, 4.5}, {20.5, 30.5}, {4.5, 30.5}, {30.5, 10.5}, {60.5, 10.5}, {60.5, 50.5}, {30.5, 50.5}};
+    const auto expectLoops = [&](id<MTLTexture> image, NSString *what, size_t loops) {
+        const std::vector<Color> drawn = colors(image);
+        for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++) {
+                float want = 0;
+                bool isCorner = false;
+                for (size_t i = 0; i < loops; i++) {
+                    const int left = int(corners[4 * i].x), top = int(corners[4 * i].y), right = int(corners[4 * i + 2].x), low = int(corners[4 * i + 2].y);
+                    const bool side = x == left || x == right, end = y == top || y == low;
+                    isCorner |= side && end;
+                    want += (side && y > top && y < low) || (end && x > left && x < right);
+                }
+                const float got = drawn[size_t(y * 64 + x)][0];
+                require(isCorner || got == want, @"%@: (%d, %d) is drawn %g times, not %g", what, x, y, got, want);
+            }
+    };
+
+    const std::vector<uint32_t> fans = {0, 1, 2, 3, 4, ~0u, 9, 8, 7, ~0u, ~0u, 20, 21, ~0u, 5, 6, 11, 12}, loops = {0, 1, 2, 3, ~0u, 4, 5, 6, 7};
+    std::vector<uint32_t> some(9);
+    for (uint32_t i = 0; i < 9; i++) some[i] = i + 3;
+    expectTriangles(count(points, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder drawPrimitives:triangleFan vertexStart:3 vertexCount:9];
+    }), @"fan", fan(some));
+    expectLoops(count(corners, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder drawPrimitives:lineLoop vertexStart:0 vertexCount:4];
+    }), @"loop", 1);
+
+    for (const bool is32 : {false, true}) {
+        const auto indices = [&](const std::vector<uint32_t> &wide) { return is32 ? buffer(wide) : buffer(std::vector<uint16_t>(wide.begin(), wide.end())); };
+        const MTLIndexType type = is32 ? MTLIndexTypeUInt32 : MTLIndexTypeUInt16;
+        id<MTLBuffer> fanned = indices(fans), looped = indices(loops);
+        expectTriangles(count(points, ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder drawIndexedPrimitives:triangleFan indexCount:fans.size() indexType:type indexBuffer:fanned indexBufferOffset:0];
+        }), is32 ? @"fans of 32-bit indices" : @"fans of 16-bit indices", fan(fans));
+        expectLoops(count(corners, ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder drawIndexedPrimitives:lineLoop indexCount:loops.size() indexType:type indexBuffer:looped indexBufferOffset:0];
+        }), is32 ? @"loops of 32-bit indices" : @"loops of 16-bit indices", 2);
+    }
+
+    const MTLDrawPrimitivesIndirectArguments plain = {9, 1, 3, 0};
+    const MTLDrawIndexedPrimitivesIndirectArguments indexed = {uint32_t(loops.size()), 1, 0, 0, 0};
+    id<MTLBuffer> plainArguments = buffer(std::vector{plain}), indexedArguments = buffer(std::vector{indexed}), looped = buffer(loops);
+    expectTriangles(count(points, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder drawPrimitives:triangleFan indirectBuffer:plainArguments indirectBufferOffset:0];
+    }), @"indirect fan", fan(some));
+    expectLoops(count(corners, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder drawIndexedPrimitives:lineLoop indexType:MTLIndexTypeUInt32 indexBuffer:looped indexBufferOffset:0 indirectBuffer:indexedArguments
+                  indirectBufferOffset:0];
+    }), @"indirect loops", 2);
+}
+
 CASE("draw.points") {
     id<MTLRenderPipelineState> sprites = pipeline(@R"metal(
 struct Out {

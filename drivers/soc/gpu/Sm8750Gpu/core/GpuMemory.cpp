@@ -6,7 +6,7 @@
 
 /* The span lists come from the shared data range, where the buffers themselves are: the private one also holds RAM disk chunks and
  * can run out. */
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 #define NEW_SPANS(count) IONewDataShareable(GpuSpan,count)
 #define DELETE_SPANS(spans,count) IODeleteDataShareable(spans,GpuSpan,count)
 #else

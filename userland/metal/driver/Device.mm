@@ -2,25 +2,28 @@
 #import "Device.h"
 #import "ArgumentBuffer.h"
 #import "Buffer.h"
+#import "CounterSamples.h"
 #import "Events.h"
 #import "GLDrawable.h"
 #import "Heap.h"
 #import "IndirectCommands.h"
 #import "Queue.h"
 #import "ResidencySet.h"
+#import "Sparse.h"
 #import "States.h"
 #import "Submissions.h"
 #import "Texture.h"
 #import "metal4/ArgumentTable.h"
 #import "metal4/CommandBuffer4.h"
+#import "metal4/Archive4.h"
 #import "metal4/Compiler4.h"
 #import "metal4/CounterHeap.h"
 #import "metal4/Queue4.h"
+#import "metal4/TextureViewPool.h"
 
 #include <algorithm>
 #include <chrono>
 #include <mach/mach_time.h>
-#include <mutex>
 #include <os/log.h>
 #include <pthread.h>
 
@@ -31,7 +34,7 @@ using Clock = std::chrono::steady_clock;
 constexpr size_t memorylessKept = 4;
 constexpr std::chrono::seconds memorylessIdle(2);
 
-constexpr uint64_t isSpecial = uint64_t(1) << 32;      // in a MTLResourceID, of which shaders read the lower half
+constexpr uint64_t isSpecial = uint64_t(1) << 63;      // in an MTLResourceID, where shaders do not look
 
 }  // namespace
 
@@ -140,7 +143,7 @@ void startThread(const char *name, std::function<void()> run) {
 
 - (MTLResourceID)resourceIDOfSpecial:(AdrenoTexture *)texture {
     @synchronized(_specialTextures) { [_specialTextures setObject:texture forKey:@(texture->_slot)]; }
-    return {texture->_slot | isSpecial};
+    return {shader::textureID(texture->_slot) | isSpecial};
 }
 - (AdrenoTexture *)specialTextureAt:(MTLResourceID)resource {
     if (!(resource._impl & isSpecial)) return nil;
@@ -208,6 +211,9 @@ void startThread(const char *name, std::function<void()> run) {
 - (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options {
     return [[AdrenoBuffer alloc] initWithDevice:self length:length options:options];
 }
+- (id<MTLBuffer>)newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options placementSparsePageSize:(MTLSparsePageSize)page {
+    return [[AdrenoBuffer alloc] initWithDevice:self length:length options:options sparseTiles:bytesOf(page)];
+}
 - (id<MTLBuffer>)newBufferWithBytes:(const void *)bytes length:(NSUInteger)length options:(MTLResourceOptions)options {
     AdrenoBuffer *buffer = [[AdrenoBuffer alloc] initWithDevice:self length:length options:options];
     if (!buffer.contents) return nil;
@@ -258,12 +264,14 @@ void startThread(const char *name, std::function<void()> run) {
     } mutableCopy];
 }
 
-- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)samples { return {}; }
+- (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type pixelFormat:(MTLPixelFormat)format sampleCount:(NSUInteger)samples {
+    return sparseTileSize(type, format, samples, self.sparseTileSizeInBytes);
+}
 - (MTLSize)sparseTileSizeWithTextureType:(MTLTextureType)type
                              pixelFormat:(MTLPixelFormat)format
                              sampleCount:(NSUInteger)samples
                           sparsePageSize:(MTLSparsePageSize)page {
-    return {};
+    return sparseTileSize(type, format, samples, bytesOf(page));
 }
 
 // ---- heaps
@@ -286,6 +294,10 @@ void startThread(const char *name, std::function<void()> run) {
     return [[AdrenoDepthStencil alloc] initWithDevice:self descriptor:descriptor];
 }
 
+- (id<MTLRasterizationRateMap>)newRasterizationRateMapWithDescriptor:(MTLRasterizationRateMapDescriptor *)descriptor {
+    return [[AdrenoRateMap alloc] initWithDevice:self descriptor:descriptor];
+}
+
 - (id<MTLCommandQueue>)newCommandQueueWithDescriptor:(MTLCommandQueueDescriptor *)descriptor {
     return [[AdrenoQueue alloc] initWithDevice:self descriptor:descriptor];
 }
@@ -305,6 +317,18 @@ void startThread(const char *name, std::function<void()> run) {
     const uint64_t now = mach_absolute_time();
     *cpu = now * base.numer / base.denom;              // in nanoseconds
     *gpu = adreno::gpuTime(_gpu, now);
+}
+
+- (id<MTLCounterSampleBuffer>)newCounterSampleBufferWithDescriptor:(MTLCounterSampleBufferDescriptor *)descriptor error:(NSError **)error {
+    const bool valid = descriptor.sampleCount && [descriptor.counterSet.name isEqualToString:MTLCommonCounterSetTimestamp] &&
+                       (descriptor.storageMode == MTLStorageModeShared || descriptor.storageMode == MTLStorageModePrivate);
+    AdrenoCounterSampleBuffer *samples = valid ? [[AdrenoCounterSampleBuffer alloc] initWithDevice:self descriptor:descriptor] : nil;
+    if (!samples && error)
+        *error = [NSError errorWithDomain:MTLCounterErrorDomain
+                                     code:valid ? MTLCounterSampleBufferErrorOutOfMemory : MTLCounterSampleBufferErrorInvalid
+                                 userInfo:@{NSLocalizedDescriptionKey: valid ? @"out of memory for the samples"
+                                                                             : @"not a shared or private buffer of timestamps"}];
+    return samples;
 }
 
 - (id<MTLIndirectCommandBuffer>)newIndirectCommandBufferWithDescriptor:(MTLIndirectCommandBufferDescriptor *)descriptor
@@ -349,27 +373,21 @@ void startThread(const char *name, std::function<void()> run) {
 - (id<MTL4Compiler>)newCompilerWithDescriptor:(MTL4CompilerDescriptor *)descriptor error:(NSError **)error {
     return [[AdrenoCompiler4 alloc] initWithDevice:self descriptor:descriptor];
 }
+- (id<MTL4Archive>)newArchiveWithURL:(NSURL *)url error:(NSError **)error {
+    return [[AdrenoArchive4 alloc] initWithDevice:self url:url error:error];
+}
 - (id<MTL4CounterHeap>)newCounterHeapWithDescriptor:(MTL4CounterHeapDescriptor *)descriptor error:(NSError **)error {
     AdrenoCounterHeap *heap = [[AdrenoCounterHeap alloc] initWithDevice:self descriptor:descriptor];
     if (!heap && error) *error = driverError(@"out of memory for the counters");
     return heap;
 }
+- (id<MTLTextureViewPool>)newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)descriptor error:(NSError **)error {
+    AdrenoTextureViewPool *pool = [[AdrenoTextureViewPool alloc] initWithDevice:self descriptor:descriptor];
+    if (!pool && error) *error = driverError([NSString stringWithFormat:@"no room for %lu views of textures", descriptor.resourceViewCount]);
+    return pool;
+}
 - (NSUInteger)sizeOfCounterHeapEntry:(MTL4CounterHeapType)type { return sizeof(MTL4TimestampHeapEntry); }
-- (uint64_t)queryTimestampFrequency { return adreno::timestampsPerSecond; }
-
-#define NOT_SUPPORTED(WHAT, ...)                                                                                                      \
-    - (id)__VA_ARGS__ error:(NSError **)error REFUSAL {                                                                               \
-        logRefusal(NSStringFromSelector(_cmd));                                                                                       \
-        if (error) *error = driverError(WHAT @" are not supported");                                                                  \
-        return nil;                                                                                                                   \
-    }
-NOT_SUPPORTED(@"archives of pipelines", newArchiveWithURL:(NSURL *)url)
-NOT_SUPPORTED(@"pools of texture views", newTextureViewPoolWithDescriptor:(MTLResourceViewPoolDescriptor *)descriptor)
-NOT_SUPPORTED(@"tensors", newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor)
-NOT_SUPPORTED(@"tensors", newTensorWithDescriptor:(MTLTensorDescriptor *)descriptor attachments:(id)attachments)
-- (MTLSizeAndAlign)tensorSizeAndAlignWithDescriptor:(MTLTensorDescriptor *)descriptor { return {}; }
-REFUSED_OBJECT(newBufferWithLength:(NSUInteger)length options:(MTLResourceOptions)options placementSparsePageSize:(MTLSparsePageSize)page)
-REFUSED_OBJECT(functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function)
+- (uint64_t)queryTimestampFrequency { return NSEC_PER_SEC; }
 
 // ---- OpenGL
 
@@ -391,10 +409,6 @@ REFUSED_OBJECT(functionHandleWithBinaryFunction:(id<MTL4BinaryFunction>)function
     return 0;
 }
 
-- (MTLAccelerationStructureSizes)accelerationStructureSizesWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor { return {}; }
-- (MTLSizeAndAlign)heapAccelerationStructureSizeAndAlignWithSize:(NSUInteger)size { return {}; }
-- (BOOL)isCompatibleWithAccelerationStructure:(MTLAccelerationStructureVersion)version { return NO; }
-
 - (void)refuse:(SEL)method { logRefusal(NSStringFromSelector(method)); }
 
 // Apple's tiled layout, in which Core Animation and RenderBox have compressed images ready; they do without when it is refused.
@@ -408,17 +422,7 @@ REFUSED_OBJECT(newTiledTextureWithBytesNoCopy:(void *)bytes length:(NSUInteger)l
 REFUSED_OBJECT(newIndirectRenderCommandEncoderWithBuffer:(id<MTLBuffer>)buffer)
 REFUSED_OBJECT(newIndirectComputeCommandEncoderWithBuffer:(id<MTLBuffer>)buffer)
 
-// Function pointers and ray tracing.
-REFUSED_OBJECT(newVisibleFunctionTableWithDescriptor:(MTLVisibleFunctionTableDescriptor *)descriptor)
-REFUSED_OBJECT(newIntersectionFunctionTableWithDescriptor:(MTLIntersectionFunctionTableDescriptor *)descriptor)
-REFUSED_OBJECT(functionHandleWithFunction:(id<MTLFunction>)function)
-REFUSED_OBJECT(functionHandleWithFunction:(id<MTLFunction>)function resourceIndex:(NSUInteger)index)
-REFUSED_OBJECT(newAccelerationStructureWithSize:(NSUInteger)size)
-REFUSED_OBJECT(newAccelerationStructureWithSize:(NSUInteger)size resourceIndex:(NSUInteger)index)
-REFUSED_OBJECT(newAccelerationStructureWithSize:(NSUInteger)size withDescriptor:(MTLAccelerationStructureDescriptor *)descriptor)
-REFUSED_OBJECT(newAccelerationStructureWithDescriptor:(MTLAccelerationStructureDescriptor *)descriptor)
-REFUSED_OBJECT(newAccelerationStructureWithBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset)
-REFUSED_OBJECT(newAccelerationStructureWithBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset resourceIndex:(NSUInteger)index)
+// Acceleration structures from the outside.
 REFUSED_OBJECT(deserializePrimitiveAccelerationStructureFromBytes:(void *)bytes withDescriptor:(id)descriptor)
 REFUSED_OBJECT(deserializeInstanceAccelerationStructureFromBytes:(void *)bytes primitiveAccelerationStructures:(NSArray *)structures
                                                   withDescriptor:(id)descriptor)

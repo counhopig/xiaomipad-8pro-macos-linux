@@ -46,11 +46,17 @@ bool near(Color a, Color b, float tolerance) {
     return true;
 }
 
-id<MTLLibrary> library(NSString *source) {
+id<MTLLibrary> library(NSString *source, MTLCompileOptions *options) {
     NSError *error;
-    id<MTLLibrary> made = [device newLibraryWithSource:[prelude stringByAppendingString:source] options:nil error:&error];
+    id<MTLLibrary> made = [device newLibraryWithSource:[prelude stringByAppendingString:source] options:options error:&error];
     require(made, @"the source does not compile: %@", error.localizedDescription);
     return made;
+}
+
+id<MTLLibrary> joined(std::initializer_list<NSString *> sources) {
+    NSString *all = @"";
+    for (NSString *one : sources) all = [all stringByAppendingString:one];
+    return library(all);
 }
 
 id<MTLFunction> function(id<MTLLibrary> library, NSString *name, MTLFunctionConstantValues *constants) {
@@ -160,6 +166,16 @@ void render(MTLRenderPassDescriptor *pass, void (^record)(id<MTLRenderCommandEnc
         record(encoder);
         [encoder endEncoding];
     });
+}
+
+// Turnip looks at this variable; another driver does twice what it did before.
+void again(const char *part) {
+    for (const char *where : {"gmem", "sysmem"}) {
+        setenv("TU_DEBUG", where, 1);
+        Partner partner(part);
+        expect(partner.channel.receive() == 1, @"with TU_DEBUG=%s", where);
+        partner.finish();
+    }
 }
 
 void compute(void (^record)(id<MTLComputeCommandEncoder>)) {

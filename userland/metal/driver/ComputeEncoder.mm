@@ -2,6 +2,7 @@
 #import "ComputeEncoder.h"
 #import "Dispatches.h"
 #import "Events.h"
+#import "FunctionTables.h"
 #import "Heap.h"
 #import "IndirectCommands.h"
 #import "States.h"
@@ -11,13 +12,16 @@
 @implementation AdrenoComputeEncoder {
     Recording *_recording;
     MTLDispatchType _type;
+    PassSamples _samples;
     Copies _copies;                                    // up to date
     std::unique_ptr<Dispatches> _dispatches;
 }
 
-- (instancetype)initWithCommandBuffer:(AdrenoCommandBuffer *)commandBuffer dispatchType:(MTLDispatchType)type {
+- (instancetype)initWithCommandBuffer:(AdrenoCommandBuffer *)commandBuffer dispatchType:(MTLDispatchType)type samples:(PassSamples)samples {
     if (!(self = [super initWithCommandBuffer:commandBuffer])) return nil;
     _recording = commandBuffer->_recording.get();
+    _samples = std::move(samples);
+    _samples.start(*_recording);
     _type = type;
     _dispatches = std::make_unique<Dispatches>(*_recording, _copies, type == MTLDispatchTypeSerial);
     _recording->hazards.beginEncoder();
@@ -26,6 +30,7 @@
 
 - (void)endEncoding {
     _copies.writeBack(*_recording);
+    _samples.end(*_recording);
     [super endEncoding];
 }
 
@@ -38,6 +43,23 @@
 - (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline { _dispatches->setPipeline((AdrenoComputePipeline *)pipeline); }
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     _dispatches->setBuffer((AdrenoBuffer *)buffer, offset, index);
+}
+- (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    _dispatches->setBuffer((AdrenoBuffer *)buffer, offset, index);
+    _dispatches->arguments.setStride(stride, index);
+}
+- (void)setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    _dispatches->arguments.setBufferOffset(offset, index);
+    _dispatches->arguments.setStride(stride, index);
+}
+- (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger[])offsets
+    attributeStrides:(const NSUInteger[])strides withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++)
+        [self setBuffer:buffers[i] offset:offsets[i] attributeStride:strides[i] atIndex:range.location + i];
+}
+- (void)setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index {
+    [self setBytes:bytes length:length atIndex:index];
+    _dispatches->arguments.setStride(stride, index);
 }
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index { _dispatches->arguments.setBufferOffset(offset, index); }
 - (void)setBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger[])offsets withRange:(NSRange)range {
@@ -74,9 +96,38 @@
     for (NSUInteger i = 0; i < range.length; i++)
         [self setSamplerState:samplers[i] lodMinClamp:min[i] lodMaxClamp:max[i] atIndex:range.location + i];
 }
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index {
+    AdrenoAccelerationStructure *bound = (AdrenoAccelerationStructure *)structure;
+    _recording->upkeep.retain(bound);
+    _dispatches->arguments.setStructure(bound, index);
+}
 - (void)setThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index { _dispatches->setThreadgroupMemory(length, index); }
+- (void)setImageblockWidth:(NSUInteger)width height:(NSUInteger)height { _dispatches->setImageblock(width, height); }
+
+- (void)setTable:(AdrenoFunctionTable *)table atIndex:(NSUInteger)index __attribute__((objc_direct)) {
+    [self setBuffer:table offset:0 atIndex:index];
+    if (table)
+        for (AdrenoBuffer *one : table->_reached) [self useResource:one usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {
+    [self setTable:(AdrenoFunctionTable *)table atIndex:index];
+}
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setVisibleFunctionTable:tables[i] atBufferIndex:range.location + i];
+}
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atBufferIndex:(NSUInteger)index {
+    [self setTable:(AdrenoFunctionTable *)table atIndex:index];
+}
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])tables withBufferRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setIntersectionFunctionTable:tables[i] atBufferIndex:range.location + i];
+}
 
 - (void)setStageInRegion:(MTLRegion)region { _dispatches->setStageInRegion(region); }
+- (void)setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    AdrenoBuffer *indirect = (AdrenoBuffer *)buffer;
+    _recording->upkeep.retain(indirect);
+    _dispatches->setStageInRegion(indirect->_address + offset, indirect->_memory);
+}
 
 // ---- dispatching
 
@@ -91,6 +142,11 @@
 }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands withRange:(NSRange)range {
     if (!_dispatches->execute((AdrenoIndirectCommands *)commands, range)) [self refuse:_cmd];
+}
+- (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset {
+    AdrenoBuffer *range = (AdrenoBuffer *)buffer;
+    _recording->upkeep.retain(range);
+    if (!_dispatches->execute((AdrenoIndirectCommands *)commands, range->_address + offset, range->_memory)) [self refuse:_cmd];
 }
 
 // ---- what dispatches reach without being given it
@@ -131,23 +187,7 @@
 - (void)insertSplit {}
 - (void)setThreadgroupPackingDisabled:(BOOL)disabled {}
 
-REFUSED(executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(id<MTLBuffer>)range indirectBufferOffset:(NSUInteger)offset)
-REFUSED(setStageInRegionWithIndirectBuffer:(id<MTLBuffer>)buffer indirectBufferOffset:(NSUInteger)offset)
-REFUSED(setImageblockWidth:(NSUInteger)width height:(NSUInteger)height)
 REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
-
-// The stride of a stage-in buffer is compiled into the function.
-REFUSED(setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index)
-REFUSED(setBufferOffset:(NSUInteger)offset attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index)
-REFUSED(setBuffers:(const id<MTLBuffer> __unsafe_unretained [])buffers offsets:(const NSUInteger[])offsets
-  attributeStrides:(const NSUInteger[])strides withRange:(NSRange)range)
-REFUSED(setBytes:(const void *)bytes length:(NSUInteger)length attributeStride:(NSUInteger)stride atIndex:(NSUInteger)index)
-
-REFUSED(setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index)
-REFUSED(setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withBufferRange:(NSRange)range)
-REFUSED(setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atBufferIndex:(NSUInteger)index)
-REFUSED(setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])tables withBufferRange:(NSRange)range)
-REFUSED(setAccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index)
 
 // Dispatches that run while, or if, a value in memory says so.
 REFUSED(encodeStartWhile:(id<MTLBuffer>)buffer offset:(NSUInteger)offset comparison:(NSUInteger)comparison referenceValue:(uint32_t)value)

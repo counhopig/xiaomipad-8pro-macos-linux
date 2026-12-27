@@ -6,6 +6,7 @@
 #include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/IntrinsicInst.h>
 
 namespace compiler {
 
@@ -50,9 +51,27 @@ uint32_t mathControl(const llvm::Instruction &instruction) {
 
 }  // namespace
 
+std::optional<uint64_t> constantOf(const llvm::Value *v) {
+    if (auto *c = dyn_cast<llvm::ConstantInt>(v)) return c->getZExtValue();
+    if (auto *cast = dyn_cast<llvm::CastInst>(v); cast && cast->isIntegerCast() && !isa<llvm::SExtInst>(cast)) {
+        auto x = constantOf(cast->getOperand(0));
+        if (x) *x &= llvm::maskTrailingOnes<uint64_t>(v->getType()->getIntegerBitWidth());
+        return x;
+    }
+    auto *call = dyn_cast<llvm::CallInst>(v);
+    auto *f = call ? call->getCalledFunction() : nullptr;
+    if (!f) return std::nullopt;
+    if (f->getName() == "air.get_descriptor_size_tensor") {
+        const auto rank = constantOf(call->getArgOperand(0));
+        return rank ? std::optional(tensorBytes(*rank)) : std::nullopt;
+    }
+    auto *returned = f->size() == 1 ? dyn_cast<llvm::ReturnInst>(f->front().getTerminator()) : nullptr;
+    return returned && returned->getReturnValue() ? constantOf(returned->getReturnValue()) : std::nullopt;
+}
+
 Translator::Translator(const EntryPoint &entry, const llvm::Module &module, const shader::CompileKey &key, const nir_shader_compiler_options *options)
     : entry(entry), key(key), layout(module.getDataLayout()), module(module) {
-    static constexpr mesa_shader_stage stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE};
+    static constexpr mesa_shader_stage stages[] = {MESA_SHADER_VERTEX, MESA_SHADER_FRAGMENT, MESA_SHADER_COMPUTE, MESA_SHADER_COMPUTE, MESA_SHADER_COMPUTE};
     const bool evaluation = key.tessellation.vertices != 0;
     shader = nir_shader_create(nullptr, evaluation ? MESA_SHADER_TESS_EVAL : stages[int(entry.stage)], options);
     shader->info.name = ralloc_strdup(shader, entry.function->getName().str().c_str());
@@ -62,8 +81,8 @@ Translator::Translator(const EntryPoint &entry, const llvm::Module &module, cons
     impl->structured = false;
     b = nir_builder_at(nir_after_impl(impl));
     stage.key = key;
+    if (key.amplification > 1 && (evaluation || entry.stage == shader::Stage::Mesh)) throw Refusal("Vertex amplification of patches and meshes is not supported");
     if (evaluation) {
-        if (key.amplification > 1) throw Refusal("Vertex amplification of patches is not supported");
         static constexpr gl_tess_spacing spacings[] = {TESS_SPACING_EQUAL, TESS_SPACING_EQUAL, TESS_SPACING_FRACTIONAL_ODD, TESS_SPACING_FRACTIONAL_EVEN};
         shader->info.tess._primitive_mode = key.tessellation.vertices == 3 ? TESS_PRIMITIVE_TRIANGLES : TESS_PRIMITIVE_QUADS;
         shader->info.tess.spacing = spacings[key.tessellation.partition & 3];
@@ -76,22 +95,31 @@ Translator::~Translator() { ralloc_free(shader); }
 
 Translation Translator::run() {
     assignArguments();
+    const bool isMesh = entry.stage == shader::Stage::Mesh;
+    if (isMesh || entry.stage == shader::Stage::Object) beginThreadgroup();
     std::vector<Value> arguments(entry.function->arg_size());
     for (auto &a : entry.function->args()) arguments[a.getArgNo()] = zero(a.getType());
     for (auto &input : entry.inputs)
-        if (!input.argument->use_empty()) arguments[input.argument->getArgNo()] = argument(input);
+        if (!input.argument->use_empty()) {
+            auto &value = arguments[input.argument->getArgNo()] = argument(input);
+            if (const uint64_t bytes = input.argument->getDereferenceableBytes()) readable[value.def] = bytes;
+        }
 
     for (auto *constructor : entry.constructors) call(*constructor, {});
     Value result = call(*entry.function, std::move(arguments));
     const bool aggregate = !result.members.empty();
     for (unsigned i = 0; i < entry.outputs.size(); ++i)
         if (auto &item = entry.outputs[i]) output(*item, aggregate ? result.members.at(i) : result, aggregate ? memberType(entry.function->getReturnType(), i) : entry.function->getReturnType());
-    if (entry.stage == shader::Stage::Vertex && key.varyings[shader::vertexNumberVarying] == shader::vertexNumbers) numberVertex();
+    if (entry.stage == shader::Stage::Vertex && asksVertices()) numberVertex();
+    if (entry.stage == shader::Stage::Vertex && key.amplification > 1) placeView();
+    if (isMesh) endMesh();
     nir_goto(&b, impl->end_block);
     finish();
     Translation translation;
-    if (key.tessellation.vertices) translation.stages = patchStages(key.tessellation, stage.arguments, shader->options);
+    if (key.tessellation.vertices) translation.stages = patchStages(key, stage.arguments, shader->options);
+    const auto *options = shader->options;
     translation.stages.push_back(std::exchange(shader, nullptr));
+    if (isMesh) translation.vertices = meshVertices(options);
     translation.stage = stage;
     return translation;
 }
@@ -134,9 +162,8 @@ Value Translator::constant(const llvm::Constant *c) {
     auto *t = c->getType();
     if (auto *variable = dyn_cast<llvm::GlobalVariable>(c)) return {global(variable)};
     if (auto *f = dyn_cast<llvm::Function>(c)) {
-        auto it = llvm::find(entry.linked, f);
-        if (it == entry.linked.end()) throw Refusal("The address of the function " + f->getName().str() + " is not supported");
-        return {nir_imm_int(&b, 1 + (it - entry.linked.begin()))};
+        if (!llvm::is_contained(entry.linked, f)) throw Refusal("The address of the function " + f->getName().str() + " is not supported");
+        return {nir_imm_int(&b, handleOf(*f))};
     }
     if (auto *expression = dyn_cast<llvm::ConstantExpr>(c)) {
         if (auto *gep = dyn_cast<llvm::GEPOperator>(expression)) return {address(*gep)};
@@ -155,7 +182,7 @@ Value Translator::constant(const llvm::Constant *c) {
     auto *g = type(t);
     const unsigned count = glsl_get_vector_elements(g);
     nir_const_value lanes[NIR_MAX_VEC_COMPONENTS]{};
-    if (t->isVectorTy()) for (unsigned i = 0; i < count; ++i) lanes[i] = scalar(c->getAggregateElement(i));
+    if (auto *v = dyn_cast<llvm::FixedVectorType>(t)) for (unsigned i = 0; i < std::min(count, v->getNumElements()); ++i) lanes[i] = scalar(c->getAggregateElement(i));
     else lanes[0] = scalar(c);
     return {nir_build_imm(&b, count, glsl_get_bit_size(g), lanes)};
 }
@@ -188,10 +215,30 @@ void Translator::when(nir_def *condition, llvm::function_ref<void()> then) {
 
 nir_def *Translator::choose(nir_def *condition, llvm::function_ref<nir_def *()> then, nir_def *otherwise) {
     const unsigned mask = nir_component_mask(otherwise->num_components);
-    auto *result = nir_local_variable_create(impl, glsl_vec_type(otherwise->num_components), "choice");
+    auto *result = nir_local_variable_create(impl, glsl_vector_type(otherwise->bit_size == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_FLOAT, otherwise->num_components), "choice");
     nir_store_var(&b, result, otherwise, mask);
     when(condition, [&] { nir_store_var(&b, result, then(), mask); });
     return nir_load_var(&b, result);
+}
+
+Value Translator::choose(nir_def *condition, llvm::Type *t, llvm::function_ref<Value()> then, const Value &otherwise) {
+    Leaves leaves;
+    unsigned start = 0, end = 0, read = 0;
+    addLeaves(t, false, leaves);
+    put(otherwise, leaves, start);
+    when(condition, [&] { put(then(), leaves, end); });
+    return take(t, leaves, read);
+}
+
+void Translator::repeatWhile(llvm::function_ref<nir_def *()> condition, llvm::function_ref<void()> body) {
+    nir_block *again = block(), *chosen = block(), *after = block();
+    nir_goto(&b, again);
+    b.cursor = nir_after_block(again);
+    nir_goto_if(&b, chosen, condition(), after);
+    b.cursor = nir_after_block(chosen);
+    body();
+    nir_goto(&b, again);
+    b.cursor = nir_after_block(after);
 }
 
 void Translator::addLeaves(llvm::Type *t, bool inShader, Leaves &leaves) {
@@ -208,10 +255,7 @@ void Translator::put(const Value &v, const Leaves &leaves, unsigned &at) {
         nir_variable *to = leaves.at(at++);
         nir_def *x = v.def;
         if (glsl_get_bit_size(to->type) == 64 && tableOf(x)) x = tableAddress(x);
-        if (glsl_get_bit_size(to->type) != x->bit_size) {
-            if (!nir_def_is_const(x)) throw Refusal("A pointer that may lead to a constant table or to a buffer is not supported");
-            x = nir_u2uN(&b, x, glsl_get_bit_size(to->type));
-        }
+        if (glsl_get_bit_size(to->type) != x->bit_size) x = glsl_get_bit_size(to->type) == 64 ? amongBuffers(x) : nir_u2uN(&b, x, 32);
         nir_store_var(&b, to, x, nir_component_mask(x->num_components));
     }
     for (auto &member : v.members) put(member, leaves, at);
@@ -248,6 +292,7 @@ Value Translator::call(const llvm::Function &f, std::vector<Value> arguments) {
     Frame local;
     Frame *outer = std::exchange(frame, &local);
     for (auto &a : f.args()) local[&a] = std::move(arguments.at(a.getArgNo()));
+    if (f.isVarArg()) local[&f] = std::move(arguments.at(f.arg_size()));
 
     std::unordered_map<const llvm::BasicBlock *, nir_block *> blocks;
     std::unordered_map<const llvm::PHINode *, Leaves> phis;
@@ -301,31 +346,13 @@ Value Translator::call(const llvm::Function &f, std::vector<Value> arguments) {
     return value;
 }
 
-// The GPU has no indirect call: a function pointer is a place, from 1, in the list of functions that were linked in.
-Value Translator::callLinked(const llvm::CallInst &c) {
-    if (entry.linked.empty()) throw Refusal("The function calls another through a table, and no visible function is linked in");
-    std::vector<Value> arguments;
-    for (auto &a : c.args()) arguments.push_back(get(a));
-    nir_def *pointer = def(c.getCalledOperand());
-    Leaves result;
-    const bool returns = !c.getType()->isVoidTy();
-    if (returns) addLeaves(c.getType(), false, result);
-    nir_block *after = block();
-    for (unsigned i = 0; i < entry.linked.size(); ++i) {
-        if (entry.linked[i]->getFunctionType() != c.getFunctionType()) continue;
-        nir_block *here = block(), *next = block();
-        nir_goto_if(&b, here, nir_ieq_imm(&b, pointer, i + 1), next);
-        b.cursor = nir_after_block(here);
-        Value value = call(*entry.linked[i], arguments);
-        unsigned at = 0;
-        if (returns) put(value, result, at);
-        nir_goto(&b, after);
-        b.cursor = nir_after_block(next);
-    }
-    nir_goto(&b, after);
-    b.cursor = nir_after_block(after);
-    unsigned at = 0;
-    return returns ? take(c.getType(), result, at) : Value{};
+// The address of those from FIRST on, which lie in memory as the members of a structure do.
+Value Translator::variableArguments(const llvm::CallInst &c, unsigned first) {
+    std::vector<llvm::Type *> types;
+    for (unsigned i = first; i < c.arg_size(); ++i) types.push_back(c.getArgOperand(i)->getType());
+    auto *held = nir_build_deref_var(&b, nir_local_variable_create(impl, stored(llvm::StructType::get(module.getContext(), types)), "arguments"));
+    for (unsigned i = 0; i < types.size(); ++i) store(nir_build_deref_struct(&b, held, i), types[i], get(c.getArgOperand(first + i)), 0);
+    return {&held->def};
 }
 
 Value Translator::invoke(const llvm::CallInst &c) {
@@ -335,11 +362,17 @@ Value Translator::invoke(const llvm::CallInst &c) {
         return {};
     }
     const auto *f = dyn_cast<llvm::Function>(c.getCalledOperand()->stripPointerCasts());
-    if (!f) return callLinked(c);
+    if (!f) return callThroughTable(c);
+    if (auto *start = dyn_cast<llvm::VAStartInst>(&c)) {
+        auto *place = start->getArgList();
+        store(deref(place, place->getType()), place->getType(), frame->at(c.getFunction()), 0);
+        return {};
+    }
     if (f->isDeclaration()) return emitBuiltin(*this, c, f->getName());
     if (f->getFunctionType() != c.getFunctionType()) throw Refusal("A call does not match the definition of " + f->getName().str());
     std::vector<Value> arguments;
-    for (auto &a : c.args()) arguments.push_back(get(a));
+    for (unsigned i = 0; i < f->arg_size(); ++i) arguments.push_back(get(c.getArgOperand(i)));
+    if (f->isVarArg()) arguments.push_back(variableArguments(c, f->arg_size()));
     return call(*f, std::move(arguments));
 }
 
@@ -352,7 +385,7 @@ Value Translator::select(nir_def *condition, const Value &x, const Value &y, llv
         if (l->bit_size != r->bit_size) {
             if (nir_def_is_const(l)) l = nir_u2uN(&b, l, r->bit_size);
             else if (nir_def_is_const(r)) r = nir_u2uN(&b, r, l->bit_size);
-            else throw Refusal("A pointer that may lead to a constant table or to a buffer is not supported");
+            else l = amongBuffers(l), r = amongBuffers(r);
         }
         v.def = nir_bcsel(&b, condition, l, r);
     }
@@ -362,10 +395,7 @@ Value Translator::select(nir_def *condition, const Value &x, const Value &y, llv
 
 nir_def *Translator::compare(const llvm::CmpInst &i, nir_def *x, nir_def *y) {
     using C = llvm::CmpInst;
-    if (x->bit_size != y->bit_size) {                  // pointers to different memory: only null compares
-        x = nir_u2u64(&b, x);
-        y = nir_u2u64(&b, y);
-    }
+    if (x->bit_size != y->bit_size) x = amongBuffers(x), y = amongBuffers(y);
     // The unordered predicates are the negated opposites of the ordered ones, which NIR's are.
     switch (i.getPredicate()) {
     case C::ICMP_EQ: return nir_ieq(&b, x, y);
@@ -453,9 +483,13 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::FPToSI: return {convertNumber(&b, x(0), 'f', 's', bits)};
     case I::PtrToInt: case I::IntToPtr: return {nir_u2uN(&b, x(0), t->isPointerTy() ? pointerBits(t) : bits)};
     case I::Freeze: case I::AddrSpaceCast: return get(i.getOperand(0));
-    case I::BitCast:
-        if (t->isPointerTy() || x(0)->bit_size == bits) return get(i.getOperand(0));
-        return {nir_bitcast_vector(&b, x(0), bits)};
+    case I::BitCast: {
+        nir_def *all = x(0);
+        if (t->isPointerTy() || all->bit_size == bits) return {all};
+        const unsigned count = glsl_get_vector_elements(type(t)), read = std::max(1u, count * bits / all->bit_size);
+        if (all->num_components < read) all = nir_pad_vector(&b, all, read);
+        return {nir_extract_bits(&b, &all, 1, 0, count, bits)};
+    }
     case I::ExtractElement: {
         auto *k = dyn_cast<llvm::ConstantInt>(i.getOperand(1));
         return {k ? lane(&b, x(0), k->getZExtValue()) : nir_vector_extract(&b, x(0), convertNumber(&b, x(1), 'u', 'u', 32))};
@@ -468,9 +502,10 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::ShuffleVector: {
         nir_def *l = x(0), *r = x(1), *lanes[NIR_MAX_VEC_COMPONENTS];
         const int given = cast<llvm::FixedVectorType>(i.getOperand(0)->getType())->getNumElements();
+        const auto mask = cast<llvm::ShuffleVectorInst>(i).getShuffleMask();
         const unsigned count = glsl_get_vector_elements(type(t));
         for (unsigned n = 0; n < count; ++n) {
-            const int m = cast<llvm::ShuffleVectorInst>(i).getMaskValue(n);           // -1 where it does not matter
+            const int m = n < mask.size() ? mask[n] : -1;                            // -1 where it does not matter
             lanes[n] = m < given ? lane(&b, l, m) : lane(&b, r, m - given);
         }
         return {nir_vec(&b, lanes, count)};
@@ -491,10 +526,9 @@ Value Translator::emit(const llvm::Instruction &i) {
     }
     case I::Alloca: {
         auto &a = cast<llvm::AllocaInst>(i);
-        if (!isa<llvm::ConstantInt>(a.getArraySize())) throw Refusal("Private arrays of a variable size are not supported");
-        uint64_t count = cast<llvm::ConstantInt>(a.getArraySize())->getZExtValue();
-        auto *g = stored(a.getAllocatedType());
-        if (count != 1) g = glsl_array_type(g, count, layout.getTypeAllocSize(a.getAllocatedType()));
+        auto *count = dyn_cast<llvm::ConstantInt>(a.getArraySize());
+        auto *g = count ? stored(a.getAllocatedType()) : sizedByFunction(a.getArraySize());
+        if (count && !count->isOne()) g = glsl_array_type(g, count->getZExtValue(), layout.getTypeAllocSize(a.getAllocatedType()));
         return {&nir_build_deref_var(&b, nir_local_variable_create(impl, g, "private"))->def};
     }
     case I::GetElementPtr: return {address(cast<llvm::GEPOperator>(i))};
@@ -517,7 +551,7 @@ Value Translator::emit(const llvm::Instruction &i) {
 
 void Translator::finish() {
     auto &info = shader->info;
-    if (entry.stage == shader::Stage::Compute) {
+    if (computes(entry.stage)) {
         for (int i = 0; i < 3; ++i) info.workgroup_size[i] = stage.threads[i] = key.threads[0] ? key.threads[i] : entry.threads[i];
         info.workgroup_size_variable = !stage.threads[0];
     } else if (entry.stage == shader::Stage::Fragment) {
@@ -528,12 +562,20 @@ void Translator::finish() {
     NIR_PASS(_, shader, nir_lower_goto_ifs);
     NIR_PASS(_, shader, nir_lower_variable_initializers, nir_var_function_temp);
     if (entry.stage == shader::Stage::Vertex) NIR_PASS(_, shader, nir_propagate_invariant, false);
+    if (isTile()) placeTiles();
+    else if (entry.stage == shader::Stage::Compute && key.takesCommands) readCommandGrids();
     lowerMemory();
+    if (rayQueries) placeRayQueries(shader, impl, rayQueries, rayLevels);
     NIR_PASS(_, shader, nir_opt_dce);
     nir_foreach_block(block, impl) nir_foreach_instr(i, block)
         if (i->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(i)->intrinsic == nir_intrinsic_image_deref_input_attachment_load)
             stage.readsAttachments |= 1u << nir_intrinsic_base(nir_instr_as_intrinsic(i));
     nir_shader_gather_info(shader, nir_shader_get_entrypoint(shader));
+    if (stage.testsFirst && info.outputs_written & (BITFIELD64_BIT(FRAG_RESULT_DEPTH) | BITFIELD64_BIT(FRAG_RESULT_STENCIL)))
+        throw Refusal("A fragment function that returns both an imageblock with an explicit layout and its depth or stencil is not supported");
+    // Turnip takes the view for the layer of what a fragment reads, which here is any other.
+    if (entry.stage == shader::Stage::Fragment && stage.readsAttachments && BITSET_TEST(info.system_values_read, SYSTEM_VALUE_VIEW_INDEX))
+        throw Refusal("A fragment function that reads both [[amplification_id]] and colour attachments is not supported");
 }
 
 }  // namespace compiler

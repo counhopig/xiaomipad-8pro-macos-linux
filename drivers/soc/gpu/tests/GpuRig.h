@@ -4,8 +4,9 @@
 #ifndef GPU_RIG_H
 #define GPU_RIG_H
 #include "GpuHost.h"
-#include "A830HostSched.h"
+#include "HostSched.h"
 #include "A830Regs.h"
+#include "A830Rings.h"
 #include "GpuDevice.h"
 #include "GpuSurfaceCache.h"
 #include "IOSurfaceModel.h"
@@ -26,12 +27,13 @@ class Rig {
     GpuRange ranges_[GpuBufferCount];
     NativeAdrenoGpuBuffer buffers_[GpuBufferCount]{};
     struct Free {void operator()(uint8_t *memory) const {std::free(memory);}};
-    std::unique_ptr<uint8_t,Free> records_[GpuRings];
-    std::map<uint64_t,uint64_t> tlb_;                  /* page -> physical */
-    uint64_t root_=0;
+    std::unique_ptr<uint8_t,Free> records_[GpuRings::Count];
+    struct Leaf {uint64_t physical=0;bool writable=false;};
+    std::map<uint64_t,Leaf> tlb_;                      /* by page */
+    uint64_t root_=0,discarded_=0;                     /* discarded_: the page the SMMU keeps writes from */
     /* The CP: its registers, and what it knows of the ring it runs, or left. */
     struct Ring {uint32_t at=0,wptr=0;uint64_t save=0;bool inside=false;uint32_t opcode=0;uint64_t since=0,spent=0;};
-    Ring rings_[GpuRings];
+    Ring rings_[GpuRings::Count];
     unsigned loaded_=0;
     uint32_t cntl_=0,keepalive_=0,dropped_=0;
     uint64_t smmu_info_=0,restore_=0;
@@ -40,7 +42,12 @@ class Rig {
 
     static Rig *self(void *context) {return static_cast<Rig *>(context);}
     static int tlbiAsid(void *c,size_t at,uint32_t value) {if(at==Cb+0x610 && value==Asid)self(c)->tlb_.clear();return self(c)->asleep;}
-    static int tlbiPage(void *c,size_t at,uint64_t value) {if(at==Cb+0x620)self(c)->tlb_.erase((value<<12)&((UINT64_C(1)<<49)-1));return self(c)->asleep;}
+    static int tlbiPage(void *c,size_t at,uint64_t value)
+    {
+        const uint64_t page=(value<<12)&((UINT64_C(1)<<49)-1);
+        if(at==Cb+0x620) {self(c)->tlb_.erase(page);if(self(c)->walk(page).physical)self(c)->flushed_mapped.push_back(page);}
+        return self(c)->asleep;
+    }
     static int tlbStatus(void *c,size_t,uint32_t *value) {*value=0;return self(c)->asleep;}
     static int barrier(void *) {return 0;}
     static int ringWrite(void *c,uint32_t reg,uint32_t value)
@@ -66,6 +73,18 @@ class Rig {
     static int fenceStatus(void *c,int,uint32_t *status) {*status=self(c)->dropped_;return 0;}
     /* The head of a record as the CP has it: a6xx_gpu.h, struct a6xx_preempt_record. */
     struct Record {uint32_t magic,info,error,data,cntl,rptr,wptr,pad;uint64_t rptr_addr,rbase,counter,bv_rptr_addr;};
+    Leaf walk(uint64_t iova) const
+    {
+        uint64_t table=root_,entry=0;
+        for(unsigned level=1;level<=3;++level) {
+            const uint8_t *cpu=ram.at(table);
+            if(!cpu)return {};
+            std::memcpy(&entry,cpu+(iova>>(39-9*level)&511)*8,8);
+            if((entry&3)!=3)return {};
+            table=entry&UINT64_C(0xfffffff000);
+        }
+        return {table,!(entry&0x80)};
+    }
     uint32_t *memptrs(unsigned ring) {return static_cast<uint32_t *>(memory_[GpuBufferMemptrs+ring].mapping());}
     uint8_t &lastByte(unsigned ring) {return records_[ring].get()[A830_PREEMPT_RECORD_BYTES-1];}
     /* Within the IBs BR leaves only while BV waits for it on the ring; BV may be ahead, and wait in the IB that begins the next command buffer. */
@@ -87,7 +106,7 @@ class Rig {
     void change()
     {
         unsigned next=0;
-        while(next<GpuRings-1 && buffers_[GpuBufferRecord+next].iova!=restore_)++next;
+        while(next<GpuRings::Count-1 && buffers_[GpuBufferRecord+next].iova!=restore_)++next;
         Ring &from=rings_[loaded_],&to=rings_[next];
         auto *left=reinterpret_cast<Record *>(records_[loaded_].get()),*taken=reinterpret_cast<Record *>(records_[next].get());
         CHECK(next!=loaded_ && from.save==buffers_[GpuBufferRecord+loaded_].iova && restore_==buffers_[GpuBufferRecord+next].iova);
@@ -124,7 +143,7 @@ class Rig {
     {
         mark_(watch);
         GpuRun run{};
-        CHECK(current()->device.waitSurface(watch,a830Now(),&run)==kIOReturnTimeout);
+        CHECK(current()->device.waitSurface(watch,GpuNow(),&run)==kIOReturnTimeout);
     }
     static IOMemoryMap *map(IOMemoryDescriptor *memory,void *,bool,uint64_t *address)
     {
@@ -148,7 +167,8 @@ public:
     bool slow_switch=false;                            /* no switch is done yet */
     unsigned drops=0,changes=0;                        /* writes that do not reach the GPU; switches done */
     std::vector<uint32_t> ran;                         /* the first dword of every IB, in the order the CP ran them */
-    std::vector<uint64_t> faults;
+    std::vector<uint64_t> faults,flushed_mapped;       /* flushed_mapped: pages the tables still had when they left the TLB */
+    bool discards=true;                                /* the SMMU can keep writes from a page */
     std::vector<std::string> lines;
     static std::map<uint32_t,std::unique_ptr<IOSurface>> &surfaces() {static std::map<uint32_t,std::unique_ptr<IOSurface>> all;return all;}
     static Rig *&current() {static Rig *rig;return rig;}
@@ -156,7 +176,7 @@ public:
     explicit Rig(uint64_t budget=UINT64_C(1)<<30,uint64_t reserve=0)
     {
         current()=this;
-        a830HostManualCalls(true);
+        HostManualCalls(true);
         surfaces().clear();
         io_={this,0x40000,tlbStatus,nullptr,tlbiAsid,tlbiPage,barrier};
         programmer_={this,&io_,A830_SMMU_IDR0_S1TS|A830_SMMU_IDR0_SMS,0,A830_SMMU_IDR2_SM8750,
@@ -167,15 +187,19 @@ public:
             [](void *,unsigned,const ArmSmmu4KStream *) {return kIOReturnSuccess;},
             [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
             [](void *,unsigned,const ArmSmmu4KStream *,size_t) {return kIOReturnSuccess;},
-            [](void *,unsigned) {return kIOReturnSuccess;}};
+            [](void *,unsigned) {return kIOReturnSuccess;},
+            [](void *c,unsigned,uint64_t physical) {
+                CHECK(!self(c)->asleep && !self(c)->discarded_);
+                if(self(c)->discards)self(c)->discarded_=physical;
+                return self(c)->discards?kIOReturnSuccess:kIOReturnUnsupported;}};
         uint64_t root=0;
         const ArmSmmu4KStream stream={0,0};
         CHECK(!space.prepare({39,36,UINT64_C(1)<<39,GpuPoolStart,UINT64_C(1)<<39},&root));
         CHECK(!smmu_.prepare(root,0,Asid,36,39) && !smmu_.program(&programmer_,&stream,1) && !smmu_.attach());
-        CHECK(!space.attach(smmu_.binding()));
+        CHECK(!smmu_.walk(space));
         struct Made {unsigned buffer;uint64_t iova,bytes;};
         std::vector<Made> made={{GpuBufferSmmuInfo,GpuSmmuInfoIova,Page},{GpuBufferPostamble,GpuPostambleIova,Page}};
-        for(unsigned ring=0;ring<GpuRings;++ring) {
+        for(unsigned ring=0;ring<GpuRings::Count;++ring) {
             made.push_back({GpuBufferRing+ring,GpuRingIova+ring*GpuRingBytes,GpuRingBytes});
             made.push_back({GpuBufferMemptrs+ring,GpuMemptrsIova+ring*Page,Page});
             records_[ring].reset(static_cast<uint8_t *>(std::calloc(1,A830_PREEMPT_RECORD_BYTES)));
@@ -191,7 +215,7 @@ public:
         const auto *info=static_cast<const uint32_t *>(memory_[GpuBufferSmmuInfo].mapping());
         CHECK(info[0]==0x241350D5 && (info[2]|uint64_t(info[3])<<32)==(root_|uint64_t(Asid)<<48));
         restart();
-        space.setPower({this,
+        smmu_.setPower({this,
             [](void *c) {if(self(c)->asleep || self(c)->recovering)return false;++self(c)->holders;return true;},
             releasePower,[](void *c) {
                 if(self(c)->recovering)std::exchange(self(c)->recovering,nullptr)();
@@ -200,16 +224,17 @@ public:
         GpuDeviceConfig config{};
         config.rings=&rings;config.space=&space;config.output_bits=36;config.render_reserve=reserve;
         config.info.budget_bytes=budget;config.info.max_bo_bytes=GpuMemoryMaxBytes;config.info.chip_id=0x44050001;
-        config.services={this,acquire,releasePower,[](void *c) {return !self(c)->asleep;},[](void *c) {++self(c)->placed;},
+        config.power={this,acquire,releasePower,[](void *c) {return !self(c)->asleep;},[](void *c) {++self(c)->placed;},
             [](void *c) {return self(c)->polled;},[](void *c) {++self(c)->ring_failures;},
-            [](const char *line) {current()->lines.push_back(line);},
-            look,nullptr,nullptr,nullptr,map,[](IOMemoryMap *m) {delete m;},[](void *page) {std::free(page);++current()->pages_done;}};
+            [](const char *line) {current()->lines.push_back(line);}};
+        config.services={look,nullptr,nullptr,nullptr,map,[](IOMemoryMap *m) {delete m;},
+            [](void *page) {std::free(page);++current()->pages_done;}};
         GpuSurfaceCachesStart(&device,this,&config.services);
         mark_=config.services.surface_written;config.services.surface_written=written;
         CHECK(!device.start(config));
     }
 
-    ~Rig() {rings.stop();while(a830HostRunCalls(true)) {}}   /* no call comes later */
+    ~Rig() {rings.stop();while(HostRunCalls(true)) {}}   /* no call comes later */
 
     /* ---- the machine */
 
@@ -217,24 +242,32 @@ public:
     uint64_t reach(uint64_t iova,bool write=false)
     {
         const uint64_t page=iova&~uint64_t(Page-1);
-        if(const auto hit=tlb_.find(page);hit!=tlb_.end())return hit->second+iova%Page;
-        uint64_t table=root_;
-        for(unsigned level=1;level<=3;++level) {
-            const uint8_t *cpu=ram.at(table);
-            if(!cpu)return 0;
-            uint64_t entry;
-            std::memcpy(&entry,cpu+(iova>>(39-9*level)&511)*8,8);
-            if((entry&3)!=3 || (level==3 && write && entry&0x80))return 0;
-            table=entry&UINT64_C(0xfffffff000);
+        auto hit=tlb_.find(page);
+        if(hit==tlb_.end()) {
+            const Leaf leaf=walk(page);
+            if(!leaf.physical)return 0;
+            hit=tlb_.emplace(page,leaf).first;
         }
-        tlb_[page]=table;
-        return table+iova%Page;
+        return write && !hit->second.writable?0:hit->second.physical+iova%Page;
+    }
+    /* As a shader does: a fault reads zeros and writes nothing. */
+    uint32_t load(uint64_t iova)
+    {
+        const uint8_t *at=cpu(iova);
+        uint32_t value=0;
+        if(at)std::memcpy(&value,at,4);else faults.push_back(iova);
+        return value;
+    }
+    void store(uint64_t iova,uint32_t value)
+    {
+        const uint64_t physical=reach(iova,true);
+        if(!physical)faults.push_back(iova);
+        else if((physical&~uint64_t(Page-1))!=discarded_)std::memcpy(ram.at(physical),&value,4);
     }
     uint8_t *cpu(uint64_t iova,bool write=false) {const uint64_t p=reach(iova,write);return p?ram.at(p):nullptr;}
     /* The CP runs the next submission up to its fence; false when there is none, or it stopped before that. */
     bool step()
     {
-        a830HostAdvance(100000);                        /* 100 us per CP step when simulating GPU time */
         for(;;) {
             Ring &r=rings_[loaded_];
             uint32_t *const shadow=memptrs(loaded_);
@@ -262,7 +295,7 @@ public:
                 if(hang_at && first==hang_at) {r.inside=false;return false;}   /* a shader without an end */
                 if(pause_at && first==pause_at) {pause_at=0;return false;}
                 if(const auto it=lasts.find(first);it!=lasts.end()) {
-                    const uint64_t t=a830Now();
+                    const uint64_t t=GpuNow();
                     r.spent+=r.since?t-r.since:0;r.since=t;
                     if(r.spent<it->second)return false;
                     r.since=r.spent=0;
@@ -285,7 +318,7 @@ public:
             if(opcode==A8XX_PM4_CP_CONTEXT_SWITCH_YIELD && leaving() && !slow_switch)change();
             if(opcode==A8XX_PM4_CP_REG_TO_MEM) {
                 CHECK(payload[0]==(A8XX_CP_ALWAYS_ON_COUNTER|2u<<18|1u<<30));
-                const uint64_t count=counter(a830Now());
+                const uint64_t count=counter(GpuNow());
                 std::memcpy(cpu(address(1),true),&count,8);
             }
             if(opcode==A8XX_PM4_CP_EVENT_WRITE7 && payload[0]&A8XX_CP_EVENT_WRITE7_IRQ) {
@@ -298,12 +331,12 @@ public:
     }
     /* The fence interrupt, its thread and the calls it kicks. */
     void interrupt() {device.completed();device.retired();settle();}
-    void settle() {while(a830HostRunCalls(false)) {}}
+    void settle() {while(HostRunCalls(false)) {}}
     void run() {for(settle();step();)interrupt();}
     /* Until the rings are empty, whatever the jobs take, or so many ns went by. */
     void work(uint64_t ns=UINT64_C(20000000000))
     {
-        for(const uint64_t end=a830Now()+ns;onRing() && a830Now()<end;)if(step())interrupt();else settle();
+        for(const uint64_t end=GpuNow()+ns;onRing() && GpuNow()<end;)if(step())interrupt();else settle();
     }
     /* The CP starts, and gets ready to be asked to switch. */
     void restart()
@@ -317,20 +350,19 @@ public:
     uint32_t recover(bool blame)
     {
         uint32_t replayed=0;
-        rings.noteFault();
         device.halt(true);
         rings.wipe();
         device.rewind(blame,&replayed);
         restart();
         CHECK(!keepalive_);
-        for(unsigned ring=0;ring<GpuRings;++ring)CHECK(!lastByte(ring));
+        for(unsigned ring=0;ring<GpuRings::Count;++ring)CHECK(!lastByte(ring));
         device.halt(false);
         device.retired();
         settle();
         return replayed;
     }
     uint32_t onRing(unsigned ring) {return rings[ring].lastSubmitted()-rings[ring].completed();}
-    uint32_t onRing() {uint32_t all=0;for(unsigned ring=0;ring<GpuRings;++ring)all+=onRing(ring);return all;}
+    uint32_t onRing() {uint32_t all=0;for(unsigned ring=0;ring<GpuRings::Count;++ring)all+=onRing(ring);return all;}
 
     /* ---- the system */
 
@@ -410,6 +442,24 @@ struct Client {
         return rig.device.submit(c,bytes.data(),bytes.size(),value);
     }
     uint64_t submit(uint64_t queue,const Job &job) {uint64_t value=0;CHECK(!submit(queue,job,&value));return value;}
+    struct Binding {
+        uint64_t sparse,memory;                        /* handles */
+        std::vector<GpuBindRange> ranges;
+        std::vector<GpuPoint> waits={},signals={};
+    };
+    IOReturn bind(uint64_t queue,const Binding &b,uint64_t *value)
+    {
+        const GpuBind head={queue,b.sparse,b.memory,uint16_t(b.waits.size()),uint16_t(b.signals.size()),uint16_t(b.ranges.size()),0};
+        std::vector<uint8_t> bytes(sizeof head);
+        std::memcpy(bytes.data(),&head,sizeof head);
+        const auto add=[&](const auto &array) {
+            const auto *from=reinterpret_cast<const uint8_t *>(array.data());
+            bytes.insert(bytes.end(),from,from+array.size()*sizeof array[0]);
+        };
+        add(b.waits);add(b.signals);add(b.ranges);
+        return rig.device.bind(c,bytes.data(),bytes.size(),value);
+    }
+    uint64_t bind(uint64_t queue,const Binding &b) {uint64_t value=0;CHECK(!bind(queue,b,&value));return value;}
     IOReturn wait(std::vector<GpuPoint> points,uint64_t deadline,uint32_t flags=0)
     {
         const GpuWait head={deadline,uint32_t(points.size()),flags};

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
-commit = "8ba1bacd308cd8c9f370867ffa0f331450a854c4"
+commit = "b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9"
 license = "BSD-2-Clause-Patent"
 source_root = "tests/metal"
 paths = ["tests/metal"]
+exclude = ["tests/metal/test_fp32_probe.c"]

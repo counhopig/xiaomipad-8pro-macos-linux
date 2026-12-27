@@ -15,11 +15,13 @@ import sys
 HERE = Path(__file__).resolve().parent
 CONFORMANCE = HERE.parent
 SOURCES = sorted([*(CONFORMANCE / 'cases').glob('*.mm'), *(CONFORMANCE.parents[2] / 'userland/bench/metal').glob('*.mm')])
-LITERAL = re.compile(r'R"metal\((.*?)\)metal"', re.S)
+LITERAL = re.compile(r'(?:joined\(\{((?:\w+, )+)@)?R"metal\((.*?)\)metal"', re.S)            # the last of some that are joined, or alone
+NAMED = re.compile(r'NSString \*const (\w+) = @R"metal\((.*?)\)metal"', re.S)
 # Words a case replaces before it compiles its source, each with what it puts there.
 WORDS = {
     'TYPE': ['float', 'int', 'uint'],
     'KIND': ['values[1]'],
+    'ELEMENT': ['int', 'ushort', 'char', 'half'],
 }
 
 
@@ -59,13 +61,15 @@ def problems(clang, prelude, source):
 
 def main():
     clang, *files = sys.argv[1:]
-    prelude = LITERAL.search((CONFORMANCE / 'Gpu.mm').read_text()).group(1)
+    prelude = LITERAL.search((CONFORMANCE / 'Gpu.mm').read_text()).group(2)
     work = []
     for path in [Path(file) for file in files] or SOURCES:
         text = path.read_text()
+        named = dict(NAMED.findall(text))
         for match in LITERAL.finditer(text):
             line = text.count('\n', 0, match.start()) + 1
-            work += [(f'{path.name}:{line}', source) for source in variants(match.group(1), text)]
+            source = ''.join(named[name] for name in re.findall(r'\w+', match.group(1) or '')) + match.group(2)
+            work += [(f'{path.name}:{line}', made) for made in variants(source, text)]
     with ThreadPoolExecutor() as pool:
         found = list(pool.map(lambda item: problems(clang, prelude, item[1]), work))
     for (where, _), text in zip(work, found):

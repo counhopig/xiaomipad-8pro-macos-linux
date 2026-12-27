@@ -4,8 +4,8 @@
 tu_link_with += static_library(
   'adreno',
   files(
+    'acceleration.cc',
     'commands.cc',
-    'conversions.cc',
     'device.cc',
     'heap.cc',
     'jobs.cc',
@@ -14,6 +14,8 @@ tu_link_with += static_library(
     'queue.cc',
     'record.cc',
     'shader.cc',
+    'sparse.cc',
+    'steps.cc',
     'tu_knl_darwin.cc',
     'windows.cc',
   ),

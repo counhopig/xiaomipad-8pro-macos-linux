@@ -15,6 +15,7 @@
 #include <set>
 #include <utility>
 #include <vector>
+#include <sys/mman.h>
 
 using IOReturn=int;
 using IOOptionBits=unsigned;
@@ -79,7 +80,7 @@ struct Pages {
     IOOptionBits purge=kIOMemoryPurgeableNonVolatile;
     explicit Pages(size_t size):bytes(static_cast<uint8_t *>(std::aligned_alloc(Page,size))),physical(size/Page)
     {
-        std::memset(bytes,0,size);
+        madvise(bytes,size,MADV_DONTNEED);             /* zeros, and resident only where it is used */
         newest=this;
     }
     ~Pages() {evict();std::free(bytes);}

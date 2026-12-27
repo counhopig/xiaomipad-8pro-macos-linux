@@ -2,6 +2,7 @@
 #import "Texture.h"
 #import "Buffer.h"
 #import "Heap.h"
+#import "Sparse.h"
 #include "../../../drivers/common/include/SurfacePixels.h"
 
 #include <algorithm>
@@ -11,7 +12,7 @@
 namespace {
 
 constexpr uint64_t linearModifier = 0, compressedModifier = 5ull << 56 | 1;     // DRM_FORMAT_MOD_LINEAR and _QCOM_COMPRESSED
-constexpr MTLTextureUsage written = MTLTextureUsageRenderTarget | MTLTextureUsageShaderWrite;
+constexpr MTLTextureUsage writtenByShaders = MTLTextureUsageShaderWrite | MTLTextureUsageShaderAtomic, written = MTLTextureUsageRenderTarget | writtenByShaders;
 
 VkImageViewType viewType(MTLTextureType type, bool storage) {
     switch (type) {
@@ -48,7 +49,17 @@ MTLTextureSwizzleChannels compose(MTLTextureSwizzleChannels swizzle, MTLTextureS
     return {through(swizzle.red), through(swizzle.green), through(swizzle.blue), through(swizzle.alpha)};
 }
 
-bool may(MTLTextureUsage usage, MTLTextureUsage what) { return usage == MTLTextureUsageUnknown || (usage & what); }
+bool isPlain(MTLTextureSwizzleChannels swizzle) {
+    const MTLTextureSwizzleChannels plain = MTLTextureSwizzleChannelsDefault;
+    return !memcmp(&swizzle, &plain, sizeof plain);
+}
+
+// As Metal's own check of a descriptor takes a usage that is left open. A swizzled texture is only read.
+MTLTextureUsage usageOf(MTLTextureDescriptor *descriptor) {
+    if (descriptor.usage != MTLTextureUsageUnknown) return descriptor.usage;
+    const MTLTextureUsage read = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+    return isPlain(descriptor.swizzle) ? read | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget : read;
+}
 
 format::YCbCrMatrix matrixOf(IOSurfaceRef surface) {
     CFTypeRef value = IOSurfaceCopyValue(surface, CFSTR("IOSurfaceYCbCrMatrix"));
@@ -77,6 +88,12 @@ SurfacePixels pixelsOf(IOSurfaceRef surface, NSUInteger plane) {
         .planes = uint32_t(IOSurfaceGetPlaneCount(surface)),
         .surfaceBytes = IOSurfaceGetAllocSize(surface),
     });
+}
+
+adreno::CodedRows::Layout layoutOf(const format::Coded &coded) {
+    using Layout = adreno::CodedRows::Layout;
+    if (coded.codes == format::Codes::Extended) return Layout::Packed;
+    return coded.codes == format::Codes::ExtendedWords ? Layout::Words : Layout::Planes;
 }
 
 // Compressed, the pixels lie in the GPU's order of channels and not the surface's, so only the surface's own format shows them right.
@@ -118,7 +135,8 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         .levels = descriptor.mipmapLevelCount,
         .samples = descriptor.sampleCount,
         .layers = descriptor.arrayLength,
-        .usage = descriptor.usage,
+        .tileBytes = bytesOf(descriptor.placementSparsePageSize),
+        .usage = usageOf(descriptor),
         .swizzle = descriptor.swizzle,
         .optimizedContents = descriptor.allowGPUOptimizedContents,
     };
@@ -159,14 +177,15 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     const MTLTextureUsage usage = _shape.usage;
     const bool depth = _aspects & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
     VkImageUsageFlags flags = 0;
-    if (may(usage, MTLTextureUsageRenderTarget)) {
+    if (usage & MTLTextureUsageRenderTarget) {
         if (depth) flags |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
         else if (_features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT)
             flags |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT;
     }
-    if (self.storageMode == MTLStorageModeMemoryless) return flags | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT;
+    if (self.storageMode == MTLStorageModeMemoryless)  // read by nobody, but by the step that resolves a depth of several samples
+        return flags | VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT | (depth && _shape.samples > 1 ? VK_IMAGE_USAGE_SAMPLED_BIT : 0);
     flags |= VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-    if (may(usage, MTLTextureUsageShaderWrite) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
+    if ((usage & writtenByShaders) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
     if (_codedRows) flags |= VK_IMAGE_USAGE_STORAGE_BIT;
     return flags;
 }
@@ -178,6 +197,14 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         logRefusal([NSString stringWithFormat:@"texture of pixel format %lu", _shape.pixelFormat]);
         return false;
     }
+    if (!format::takesSamples(format::info(_shape.pixelFormat), _shape.samples)) {
+        logRefusal([NSString stringWithFormat:@"texture of pixel format %lu with %lu samples", _shape.pixelFormat, _shape.samples]);
+        return false;
+    }
+    if (_shape.tileBytes && !sparseTileSize(_shape.type, _shape.pixelFormat, _shape.samples, _shape.tileBytes).width) {
+        logRefusal([NSString stringWithFormat:@"a sparse texture of type %lu and pixel format %lu", _shape.type, _shape.pixelFormat]);
+        return false;
+    }
     const VkImageDrmFormatModifierExplicitCreateInfoEXT placed = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT,
         .drmFormatModifier = _compressed ? compressedModifier : linearModifier,
@@ -185,7 +212,9 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         .pPlaneLayouts = layout,
     };
     const MTLPixelFormat twin = format::twin(_shape.pixelFormat);
-    const VkFormat twins[] = {_format, twin == _shape.pixelFormat ? _format : format::info(twin).format};
+    VkFormat twins[] = {_format, twin == _shape.pixelFormat ? _format : format::info(twin).format};
+    // Atomic operations of 64 bits take such texels, but not compressed; Turnip knows them by this format.
+    if (_shape.pixelFormat == MTLPixelFormatRG32Uint && (_shape.usage & MTLTextureUsageShaderAtomic)) twins[1] = VK_FORMAT_R64_UINT;
     const VkImageFormatListCreateInfo list = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
         .pNext = layout ? &placed : nullptr,
@@ -199,7 +228,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     VkImageUsageFlags usage = self.imageUsage;
     // The memory of a copy is out of the CPU's reach, which has the rows themselves.
     _hostTransfer = !layout && !_copied && self.storageMode != MTLStorageModePrivate && self.storageMode != MTLStorageModeMemoryless &&
-                    !may(_shape.usage, MTLTextureUsageRenderTarget) && _shape.samples == 1 &&
+                    !_shape.tileBytes && !(_shape.usage & MTLTextureUsageRenderTarget) && _shape.samples == 1 &&
                     (_features & VK_FORMAT_FEATURE_2_HOST_IMAGE_TRANSFER_BIT);
     if (_hostTransfer) usage |= VK_IMAGE_USAGE_HOST_TRANSFER_BIT;
     const VkImageCreateInfo info = {
@@ -207,6 +236,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
         .pNext = !anyView && twinView ? static_cast<const void *>(&list) : list.pNext,
         .flags = (anyView || twinView ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT : 0u) |
                  (_shape.isCube() ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) |
+                 (_shape.tileBytes ? VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT : 0u) |
                  (is3D && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u),
         .imageType = is3D ? VK_IMAGE_TYPE_3D : is1D ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D,
         .format = _format,
@@ -238,6 +268,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 
 - (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLTextureDescriptor *)descriptor {
     if (!(self = [self initInHeapOf:device memory:device.noMemory descriptor:descriptor])) return nil;
+    if (_shape.tileBytes) return [self findAddresses] ? self : nil;
     if (self.storageMode == MTLStorageModeMemoryless) return self;
     _memory = [AdrenoMemory allocate:_imageSize.size
                            alignment:_imageSize.align
@@ -245,6 +276,17 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
                              tracked:isTracked(_options)
                               device:device];
     return _memory && [self bindAtOffset:0] ? self : nil;
+}
+
+- (bool)findAddresses __attribute__((objc_direct)) {
+    _memory = [AdrenoMemory allocateAddresses:_imageSize.size tracked:isTracked(_options) device:_device];
+    if (!_memory || ![self bindAtOffset:0]) return false;
+    _sparse = std::make_shared<SparseTiles>(_memory, _image, _shape);
+    return true;
+}
+
+- (std::vector<adreno::Tile>)tilesOf:(const MTLRegion &)region level:(NSUInteger)level slice:(NSUInteger)slice {
+    return _sparse->within(region, _firstLevel + level, _firstSlice + slice);
 }
 
 - (bool)findMemory {
@@ -341,11 +383,8 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     _texelBytes = info.blockBytes;
     _bytesPerRow = bytesPerRow;
     if (char *contents = static_cast<char *>(buffer.contents)) _rows = contents + offset;
-    if (!texelBuffer) return [self showRowsOf:buffer bytes:bytes] ? self : nil;
-    if (![self reserveSlotForLevels:1]) return nil;
-    _shadersWrite = true;
-    adreno::writeTexelBuffer(_device->_gpu, _slot, buffer->_address + offset, bytes, _format);
-    return self;
+    const bool shown = texelBuffer ? [self describe] : [self showRowsOf:buffer bytes:bytes];
+    return shown ? self : nil;
 }
 
 - (instancetype)initWithSurface:(AdrenoMemory *)surface plane:(NSUInteger)plane descriptor:(MTLTextureDescriptor *)descriptor {
@@ -357,7 +396,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     const format::Coded *coded = format::coded(shape.pixelFormat);
     const format::Info &info = format::info(shape.pixelFormat);
     const VkFormat format = coded ? coded->format : info.format;
-    const bool drawn = format != info.format && (shape.usage & written);              // as colours, see showColorsOf:alpha:
+    const bool drawn = format != info.format && (shape.usage & written);              // as colours, see showColorsOf:second:
     const NSUInteger texelBytes = coded ? coded->texelBytes : info.blockBytes, texelsPerBlock = coded ? 1 : info.blockWidth;
     const bool flat = shape.type == MTLTextureType2D || (shape.type == MTLTextureType2DArray && shape.layers == 1);
     const NSUInteger rowBytes = (shape.width + texelsPerBlock - 1) / texelsPerBlock * texelBytes;
@@ -365,11 +404,13 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     const bool fits = compressed ? shape.width == IOSurfaceGetWidthOfPlane(ref, plane) && shape.height == IOSurfaceGetHeightOfPlane(ref, plane) &&
                                        isOwnFormat(format, ref)
                                  : pixels.bytesPerRow >= rowBytes && room >= pixels.bytesPerRow * (shape.height - 1) + rowBytes;
-    const bool hasAlpha = drawn && coded->second != MTLPixelFormatInvalid && plane + 1 < planes;
-    const SurfacePixels alpha = hasAlpha ? pixelsOf(ref, plane + 1) : SurfacePixels{};
-    const bool alphaFits = !hasAlpha || (alpha.bytesPerRow >= shape.width &&
-                                         bytesBehind(alpha.offset, ref) >= alpha.bytesPerRow * (shape.height - 1) + shape.width);
-    if (format == VK_FORMAT_UNDEFINED || !texelBytes || !flat || shape.levels != 1 || shape.samples != 1 || !fits || !alphaFits ||
+    const bool drawnApart = drawn && coded->second != MTLPixelFormatInvalid && plane + 1 < planes;
+    const SurfacePixels second = drawnApart ? pixelsOf(ref, plane + 1) : SurfacePixels{};
+    const NSUInteger secondRowBytes = drawnApart ? shape.width * format::info(coded->second).blockBytes : 0;
+    const bool secondFits = drawnApart ? second.bytesPerRow >= secondRowBytes &&
+                                             bytesBehind(second.offset, ref) >= second.bytesPerRow * (shape.height - 1) + secondRowBytes
+                                       : !drawn || layoutOf(*coded) != adreno::CodedRows::Layout::Planes;
+    if (format == VK_FORMAT_UNDEFINED || !texelBytes || !flat || shape.levels != 1 || shape.samples != 1 || !fits || !secondFits ||
         (drawn && (info.format == VK_FORMAT_UNDEFINED || compressed))) {
         const uint32_t code = CFSwapInt32HostToBig(IOSurfaceGetPixelFormat(ref));
         logRefusal([NSString stringWithFormat:@"texture over a surface: pixel format %lu, type %lu, usage %#lx, %lux%lu on plane %lu of %zu of "
@@ -388,7 +429,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     _bufferOffset = pixels.offset;
     _compressed = compressed;
     if (char *contents = static_cast<char *>(surface->_allocation.contents); contents && !compressed) _rows = contents + pixels.offset;
-    if (drawn) return [self showColorsOf:*coded alpha:alpha] ? self : nil;
+    if (drawn) return [self showColorsOf:*coded second:second] ? self : nil;
     if (coded) {
         _codes = std::make_unique<shader::TextureCodes>(format::decoding(*coded, matrixOf(ref), isFullRange(ref)));
         if (coded->second != MTLPixelFormatInvalid && plane + 1 < planes) {
@@ -407,20 +448,20 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     return shown ? self : nil;
 }
 
-// Codes do not blend, and those of alpha may lie in a plane of their own: what is drawn to is a copy of the colours, converted both ways.
-- (bool)showColorsOf:(const format::Coded &)coded alpha:(const SurfacePixels &)alpha __attribute__((objc_direct)) {
+// Codes do not blend, and some lie in a plane of their own: what is drawn to is a copy of the colours, converted both ways.
+- (bool)showColorsOf:(const format::Coded &)coded second:(const SurfacePixels &)second __attribute__((objc_direct)) {
     adreno::Device *gpu = _device->_gpu;
     const MTLResourceOptions onlyWritten = MTLResourceStorageModeShared | MTLResourceCPUCacheModeWriteCombined;
     _codedRows = [[AdrenoBuffer alloc] initWithDevice:_device length:sizeof(adreno::CodedRows) options:onlyWritten];
     _source = [[AdrenoBuffer alloc] initWithSurface:_memory];
     _conversionSlot = adreno::reserveTexture(gpu, 1);
-    if (!_codedRows || !_source || !_conversionSlot || !adreno::canConvert(gpu)) return false;
+    if (!_codedRows || !_source || !_conversionSlot) return false;
     const adreno::CodedRows rows = {
-        .colors = _source->_address + _bufferOffset,
-        .alpha = alpha.bytesPerRow ? _source->_address + alpha.offset : 0,
-        .bytesPerRow = uint32_t(_bytesPerRow),
-        .alphaBytesPerRow = uint32_t(alpha.bytesPerRow),
-        .words = coded.codes == format::Codes::ExtendedWords,
+        .first = _source->_address + _bufferOffset,
+        .second = second.bytesPerRow ? _source->_address + second.offset : 0,
+        .firstBytesPerRow = uint32_t(_bytesPerRow),
+        .secondBytesPerRow = uint32_t(second.bytesPerRow),
+        .layout = layoutOf(coded),
         .srgb = coded.srgb,
         .texture = _conversionSlot,
     };
@@ -445,20 +486,17 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     };
 }
 
-- (void)convert:(adreno::Conversion)conversion in:(Recording &)recording __attribute__((objc_direct)) {
-    const bool decodes = conversion == adreno::Conversion::Decode;
+- (void)convert:(adreno::Step)step in:(Recording &)recording __attribute__((objc_direct)) {
+    AdrenoMemory *rows = _source->_memory;
+    const bool decodes = step == adreno::Step::Decode;
     recording.hazards.beginScope();
-    recording.hazards.access(decodes ? _source->_memory : _memory, bit(UnitCompute), 0);
-    recording.hazards.access(decodes ? _memory : _source->_memory, 0, bit(UnitCompute));
-    recording.recordBarrier();
-    recording.conversions++;
-    adreno::convert(_device->_gpu, recording.commands(), conversion, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height));
+    recording.step(step, _codedRows->_address, uint32_t(_shape.width), uint32_t(_shape.height), {decodes ? rows : _memory}, decodes ? _memory : rows);
 }
 
 - (void)refreshIn:(Recording &)recording {
     if (_second) [_second refreshIn:recording];
     if (!_source) return;
-    if (_codedRows) return [self convert:adreno::Conversion::Decode in:recording];
+    if (_codedRows) return [self convert:adreno::Step::Decode in:recording];
     recording.hazards.beginScope();
     recording.hazards.access(_source->_memory, bit(UnitTransfer), 0);
     recording.hazards.access(_memory, 0, bit(UnitTransfer));
@@ -468,7 +506,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 
 - (void)writeBackIn:(Recording &)recording {
     if (!_source) return;
-    if (_codedRows) return [self convert:adreno::Conversion::Encode in:recording];
+    if (_codedRows) return [self convert:adreno::Step::Encode in:recording];
     recording.hazards.beginScope();
     recording.hazards.access(_memory, bit(UnitTransfer), 0);
     recording.hazards.access(_source->_memory, 0, bit(UnitTransfer));
@@ -482,7 +520,16 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
                       range:(VkImageSubresourceRange)range
                     swizzle:(MTLTextureSwizzleChannels)swizzle
                       usage:(VkImageUsageFlags)usage {
-    const VkImageViewUsageCreateInfo only = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = usage};
+    const float first = range.baseMipLevel, last = first + range.levelCount - 1, texture = _parent ? _parent->_firstLevel : 0;
+    const VkImageViewMinLodCreateInfoEXT clamp = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_MIN_LOD_CREATE_INFO_EXT,
+        .minLod = std::clamp(texture + _shape.minLOD, first, last),
+    };
+    const VkImageViewUsageCreateInfo only = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO,
+        .pNext = usage == VK_IMAGE_USAGE_SAMPLED_BIT && clamp.minLod > first ? &clamp : nullptr,
+        .usage = usage,
+    };
     const VkImageViewCreateInfo info = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
         .pNext = &only,
@@ -500,9 +547,14 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 // Puts the texture in the heap. Shaders sample textures which were made without MTLTextureUsageShaderRead as well: the usage tells
 // Metal what to optimize for, and Vulkan drivers over it depend on that.
 - (bool)describe {
+    if (_shape.type == MTLTextureTypeTextureBuffer) {
+        _shadersWrite = [self reserveSlotForLevels:1];
+        if (_shadersWrite) adreno::writeTexelBuffer(_device->_gpu, _slot, _buffer->_address + _bufferOffset, _shape.width * _texelBytes, _format);
+        return _shadersWrite;
+    }
     const format::Coded *coded = format::coded(_shape.pixelFormat);
     if (coded && coded->format == _format && !_codes) _codes = std::make_unique<shader::TextureCodes>(format::decoding(*coded, {}, false));
-    if (self.storageMode == MTLStorageModeMemoryless) return true;
+    if (self.storageMode == MTLStorageModeMemoryless && !_parent) return true;
     VkImageSubresourceRange range = {
         _aspects, uint32_t(_firstLevel), uint32_t(_shape.levels), uint32_t(_firstSlice), uint32_t(_shape.slices()),
     };
@@ -511,7 +563,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     std::vector<VkImageView> views = {
         [self viewWithType:viewType(_shape.type, false) range:range swizzle:_shape.swizzle usage:VK_IMAGE_USAGE_SAMPLED_BIT],
     };
-    _shadersWrite = may(_shape.usage, MTLTextureUsageShaderWrite) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT);
+    _shadersWrite = (_shape.usage & writtenByShaders) && (_features & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT);
     if (_shadersWrite) {
         range.levelCount = 1;
         for (NSUInteger level = 0; level < _shape.levels; level++, range.baseMipLevel++)
@@ -567,6 +619,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     if (_ownsImage) vkDestroyImage(device, _image, nullptr);
     if (!_parent && self.isMemoryless && _memory != _device.noMemory) [_device giveMemoryless:_memory];
     if (!_parent) [(AdrenoHeap *)_heap vacate:self];
+    if (!_parent && _sparse) [(AdrenoHeap *)_heap takeBackTilesOf:*_sparse];
 }
 
 // ---- views
@@ -591,6 +644,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     _texelBytes = parent->_texelBytes;
     _compressed = parent->_compressed;
     _hostTransfer = parent->_hostTransfer;
+    _sparse = parent->_sparse;
     const format::Coded *coded = parent->_codes ? format::coded(shape.pixelFormat) : nullptr;
     if (coded && coded->format == parent->_format) {
         _format = parent->_format;
@@ -605,13 +659,17 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     return nil;
 }
 
-- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
-                                    textureType:(MTLTextureType)type
-                                         levels:(NSRange)levels
-                                         slices:(NSRange)slices
-                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
-    if (!_image || !levels.length || !slices.length || NSMaxRange(levels) > _shape.levels || NSMaxRange(slices) > _shape.slices()) {
-        logRefusal(@"a view of a texture buffer, or of levels or slices that the texture does not have");
+- (AdrenoTexture *)viewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                  type:(MTLTextureType)type
+                                levels:(NSRange)levels
+                                slices:(NSRange)slices
+                               swizzle:(MTLTextureSwizzleChannels)swizzle
+                                minLOD:(float)minLOD __attribute__((objc_direct)) {
+    const bool isTexels = _shape.type == MTLTextureTypeTextureBuffer;
+    const bool fits = isTexels ? type == _shape.type && format::info(pixelFormat).blockBytes == _texelBytes && isPlain(swizzle) : _image != VK_NULL_HANDLE;
+    if (!fits || !levels.length || !slices.length || NSMaxRange(levels) > _shape.levels || NSMaxRange(slices) > _shape.slices()) {
+        logRefusal([NSString stringWithFormat:@"a view of type %lu and pixel format %lu of a texture of type %lu and pixel format %lu", type, pixelFormat,
+                                              _shape.type, _shape.pixelFormat]);
         return nil;
     }
     if (_codedRows && pixelFormat != _shape.pixelFormat) {                         // to which the codes are other colours
@@ -633,7 +691,16 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     shape.levels = levels.length;
     shape.layers = slices.length / shape.faces();
     shape.swizzle = compose(swizzle, _shape.swizzle);
+    shape.minLOD = minLOD;
     return [[AdrenoTexture alloc] initAsViewOf:self shape:shape level:levels.location slice:slices.location];
+}
+
+- (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
+                                    textureType:(MTLTextureType)type
+                                         levels:(NSRange)levels
+                                         slices:(NSRange)slices
+                                        swizzle:(MTLTextureSwizzleChannels)swizzle {
+    return [self viewWithPixelFormat:pixelFormat type:type levels:levels slices:slices swizzle:swizzle minLOD:0];
 }
 
 - (id<MTLTexture>)newTextureViewWithPixelFormat:(MTLPixelFormat)pixelFormat
@@ -651,11 +718,12 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 }
 
 - (id<MTLTexture>)newTextureViewWithDescriptor:(MTLTextureViewDescriptor *)descriptor {
-    return [self newTextureViewWithPixelFormat:descriptor.pixelFormat
-                                   textureType:descriptor.textureType
-                                        levels:descriptor.levelRange
-                                        slices:descriptor.sliceRange
-                                       swizzle:descriptor.swizzle];
+    return [self viewWithPixelFormat:descriptor.pixelFormat
+                                type:descriptor.textureType
+                              levels:descriptor.levelRange
+                              slices:descriptor.sliceRange
+                             swizzle:descriptor.swizzle
+                              minLOD:descriptor.minLOD];
 }
 
 // ---- the CPU's access, see Texture+Bytes.mm
@@ -699,16 +767,22 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (NSUInteger)numFaces { return _shape.faces(); }
 - (MTLTextureUsage)usage { return _shape.usage; }
 - (MTLTextureSwizzleChannels)swizzle { return _shape.swizzle; }
+- (float)minLOD { return _shape.minLOD; }
 - (BOOL)allowGPUOptimizedContents { return _shape.optimizedContents; }
 - (MTLTextureCompressionType)compressionType { return MTLTextureCompressionTypeLossless; }
 - (BOOL)isCompressed { return NO; }                    // as another process would have to know to read it
 - (NSInteger)compressionFeedback { return 0; }
 - (NSUInteger)rotation { return 0; }
 - (NSUInteger)sparseSurfaceDefaultValue { return 0; }
-- (MTLTextureSparseTier)sparseTextureTier { return MTLTextureSparseTierNone; }
-- (BOOL)isSparse { return NO; }
-- (NSUInteger)firstMipmapInTail { return 0; }          // as for every texture that is not sparse
-- (NSUInteger)tailSizeInBytes { return 0; }
+- (MTLTextureSparseTier)sparseTextureTier { return _sparse ? MTLTextureSparseTier1 : MTLTextureSparseTierNone; }
+- (BOOL)isSparse { return _sparse != nullptr; }
+- (NSUInteger)firstMipmapInTail { return _sparse ? std::max<NSUInteger>(_sparse->tail.firstLevel, _firstLevel) - _firstLevel : 0; }
+- (NSUInteger)tailSizeInBytes { return _sparse ? _sparse->tail.tiles * _sparse->tileBytes : 0; }
+- (NSUInteger)allocatedSize {
+    if (!_sparse) return super.allocatedSize;
+    std::lock_guard lock(_device->_sparseLock);
+    return _sparse->bytes();
+}
 
 - (id<MTLResource>)rootResource {
     AdrenoTexture *root = self;
@@ -726,7 +800,7 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (BOOL)isDrawable { return self.iosurface != nil; }
 - (BOOL)isFramebufferOnly { return _shape.usage == MTLTextureUsageRenderTarget; }
 
-- (MTLResourceID)gpuResourceID { return _codes || _copied ? [_device resourceIDOfSpecial:self] : MTLResourceID{_slot}; }
+- (MTLResourceID)gpuResourceID { return _codes || _copied ? [_device resourceIDOfSpecial:self] : MTLResourceID{shader::textureID(_slot)}; }
 - (NSUInteger)gpuHandle { return self.gpuResourceID._impl; }
 // MetalSerializer and MetalTools send this without asking; IOGPUMetalTexture and MTLIOAccelTexture return self.
 - (uint64_t)uniqueIdentifier { return uintptr_t((__bridge void *)self); }

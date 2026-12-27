@@ -993,7 +993,7 @@ namespace {
 int sysctlGpuMemory(struct sysctl_oid *,void *,int,struct sysctl_req *req)
 {
   if(req->newptr)return EPERM;
-  GpuDevice *device=GpuPublished();
+  GpuDevice *device=GpuStarted();
   if(!device)return SYSCTL_OUT(req,"none\n",6);
   constexpr size_t kBytes=8192;
   char *text=static_cast<char *>(IOMallocData(kBytes));
@@ -1298,7 +1298,7 @@ void suspendGpu()
   uint8_t outcome = A830SuspendFailed;
   if (result == kIOReturnSuccess) outcome = A830SuspendOk;
   else if (result == kIOReturnNotReady) outcome = A830SuspendOff;
-  else if (result == A830ReturnNotResponding) outcome = A830SuspendLost;
+  else if (result == kIOReturnNotResponding) outcome = A830SuspendLost;
   gSuspend.sleepDone(outcome);
   switch (outcome) {
   case A830SuspendOk:
@@ -1719,29 +1719,19 @@ IOReturn Sm8750Gpu::setPowerState(unsigned long state, IOService *)
   return sm8750power::kAckNow;
 }
 
-static IOReturn waitFrame(GpuFrame *frame, GpuFrameWake *wake)
+extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
 {
-  GpuDevice *device = GpuPublished();
+  GpuDevice *device = GpuStarted();
   if (!device) return kIOReturnNotReady;
   GpuRun run{};
   IOReturn status = kIOReturnSuccess;
-  unsigned layer = 0;
-  for (const void *surface : frame->surfaces) {
-    if (wake) wake->layer = layer;
-    if (surface) status = device->waitSurface(surface, frame->deadline, &run, wake);
-    if (status != kIOReturnSuccess) break;
-    ++layer;
-  }
+  for (const void *surface : frame->surfaces)
+    if (surface && status == kIOReturnSuccess) status = device->waitSurface(surface, frame->deadline, &run);
   frame->fence = run.seq;
   frame->done = run.done;
   if (status == kIOReturnSuccess && frame->wanted && run.done)
-    adreno830_dcvs_frame(a830AbsToNs(run.since), a830AbsToNs(run.done), a830AbsToNs(frame->wanted), a830AbsToNs(frame->period));
+    adreno830_dcvs_frame(GpuAbsToNs(run.since), GpuAbsToNs(run.done), GpuAbsToNs(frame->wanted), GpuAbsToNs(frame->period));
   return status == kIOReturnAborted ? kIOReturnNotResponding : status;
-}
-
-extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
-{
-  return waitFrame(frame, nullptr);
 }
 
 IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
@@ -1749,7 +1739,7 @@ IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool wait
 {
   // The readers of the GPU's frames (GpuFrame.h). The display is linked before this kext, so it finds the service by class and calls here.
   if (functionName && functionName->isEqualTo(kGpuFrameFunction)) {
-    return param1 ? waitFrame(static_cast<GpuFrame *>(param1), static_cast<GpuFrameWake *>(param2)) : kIOReturnBadArgument;
+    return param1 ? sm8750_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;
   }
   // Sm8750Thermal's passive trip (docs/drivers/thermal.md §10.5) and the power profile (Sm8750Policy, docs/policy.md §5.3): a reversible
   // DCVS ceiling, param1 = kHz (0 clears), param2 = the caller's slot (null: 0, thermal; 1 the power profile; 2..3 free). The lowest

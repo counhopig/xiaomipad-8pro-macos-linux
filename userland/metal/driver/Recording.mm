@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Recording.h"
 #import "Events.h"
+#import "MeshDraws.h"
 
 #include <algorithm>
 #include <mach/mach_time.h>
@@ -10,6 +11,7 @@ NSError *commandBufferError(MTLCommandBufferError code, NSString *text) {
 }
 
 Recording::Recording(AdrenoDevice *device) : device(device) { upkeep.begin(device); }
+Recording::~Recording() = default;
 
 VkCommandBuffer Recording::commands() {
     if (_segments.empty() || !_segments.back().signals.empty()) _segments.emplace_back();
@@ -22,6 +24,19 @@ VkCommandBuffer Recording::commands() {
         adreno::writeTimestamp(commands, _times.address, false);
     }
     return commands;
+}
+
+void Recording::step(adreno::Step step, uint64_t record, uint32_t width, uint32_t height, std::initializer_list<AdrenoMemory *> read,
+                     AdrenoMemory *written) {
+    for (AdrenoMemory *memory : read)
+        if (memory) hazards.access(memory, bit(UnitCompute), 0);
+    if (written) hazards.access(written, 0, bit(UnitCompute));
+    recordBarrier();
+    this->step(step, record, {.threadsPerGrid = {width, height, 1}});
+}
+void Recording::step(adreno::Step step, uint64_t record, const adreno::Dispatch &grid) {
+    steps++;
+    if (!adreno::step(device->_gpu, commands(), step, record, grid)) failWithoutMemoryFor(@"a pipeline");
 }
 
 void Recording::failWith(NSError *error) {
@@ -58,6 +73,16 @@ void Recording::signalEvent(AdrenoEvent *event, uint64_t value) {
     if (_segments.empty()) _segments.emplace_back();
     _segments.back().signals.push_back({event->_event, value});
     upkeep.retain(event);
+}
+
+void Recording::call(QueueCall call) {
+    if (!_segments.empty()) {
+        const Segment &last = _segments.back();
+        if (last.call || last.commands || !last.waits.empty() || !last.signals.empty()) _segments.emplace_back();
+    } else {
+        _segments.emplace_back();
+    }
+    _segments.back().call = [call copy];
 }
 
 void Recording::updateFence(AdrenoFence *fence, Units after) {
@@ -98,6 +123,9 @@ Recording::Times Recording::finish(bool ran) {
         memcpy(&ticks, _times.contents, sizeof ticks);
         times = {adreno::hostTime(device->_gpu, ticks.start), adreno::hostTime(device->_gpu, ticks.end)};
     }
+    if (meshMemory && ran && !_failure)
+        if (NSString *shortage = meshMemory->shortage()) failWith(commandBufferError(MTLCommandBufferErrorOutOfMemory, shortage));
+    meshMemory.reset();
     // A client may keep the command buffer long after; what it used is free from here on.
     hazards.forEach([](AdrenoMemory *memory, bool) { if (memory->_surface) IOSurfaceDecrementUseCount(memory->_surface); });
     upkeep.release();

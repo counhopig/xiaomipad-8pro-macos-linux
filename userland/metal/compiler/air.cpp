@@ -4,6 +4,7 @@
 #include <llvm/ADT/APFloat.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <map>
 
 namespace compiler {
 namespace {
@@ -125,6 +126,22 @@ void readAttribute(EntryPoint &entry, const llvm::Metadata *metadata) {
         entry.patchVertices = stringOf(operandOf(node, 1)) == "triangle" ? 3 : 4;
 }
 
+// The kind of node, the items of a vertex, those of a primitive, the most vertices, the most primitives, the topology.
+MeshType readMeshType(const llvm::MDNode *node) {
+    if (!node || keyOf(operandOf(node, 0)) != "mesh_type_info") throw Refusal("The mesh function's mesh is not described");
+    auto items = [&](unsigned at) {
+        std::vector<Item> all;
+        for (auto &operand : nodeOf(operandOf(node, at))->operands())
+            if (auto one = item(nodeOf(operand), 0)) all.push_back(*one);
+        return all;
+    };
+    auto number = [&](unsigned at) { return unsigned(integerOf(operandOf(node, at)).value_or(0)); };
+    const auto topology = keyOf(operandOf(node, 5));
+    const unsigned corners = topology == "point" ? 1 : topology == "line" ? 2 : topology == "triangle" ? 3 : 0;
+    if (!corners || !number(3) || !number(4)) throw Refusal("The mesh function's mesh has a topology or a size that is not supported");
+    return {items(1), items(2), number(3), number(4), corners};
+}
+
 }  // namespace
 
 llvm::StringRef Item::kind() const { return keyOf(operandOf(node, kindAt)); }
@@ -147,36 +164,64 @@ llvm::StringRef Item::text(llvm::StringRef key) const {
     return at ? stringOf(operandOf(node, at + 1)) : llvm::StringRef();
 }
 
-llvm::StringRef Item::semantic() const { return stringOf(operandOf(node, kindAt + 1)); }
+// Offset, size, elements of an array or zero, type and name of each, some behind a description of the type and in front of more keys.
+std::vector<Item::Member> Item::members(llvm::StringRef key) const {
+    std::vector<Member> found;
+    auto *all = nodeOf(operandOf(node, position(key) + 1));
+    for (unsigned i = 0; i < all->getNumOperands();) {
+        if (keyOf(all->getOperand(i)) == "struct_type_info" || keyOf(all->getOperand(i)) == "raster_order_group") i += 2;
+        else if (auto offset = integerOf(all->getOperand(i))) {
+            const auto bytes = integerOf(operandOf(all, i + 1)), elements = integerOf(operandOf(all, i + 2));
+            found.push_back({stringOf(operandOf(all, i + 4)), uint32_t(*offset), uint32_t(bytes.value_or(0) * std::max<int64_t>(elements.value_or(0), 1))});
+            i += 5;
+        } else ++i;
+    }
+    return found;
+}
+
+// Behind the number of an attribute that has one.
+llvm::StringRef Item::semantic() const { return stringOf(operandOf(node, kindAt + (integerOf(operandOf(node, kindAt + 1)) ? 2 : 1))); }
 
 std::string Item::name() const {
     auto given = text("arg_name");
     return (given.empty() ? kind() : given).str();
 }
 
+// A function as the module's metadata lists it: itself, what it returns and what it is given.
+static llvm::Function *definedBy(const llvm::MDNode *node) {
+    auto *value = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(operandOf(node, 0));
+    auto *function = value ? llvm::dyn_cast<llvm::Function>(value->getValue()) : nullptr;
+    return function && !function->isDeclaration() ? function : nullptr;
+}
+static void readInterface(const llvm::MDNode *node, llvm::Function *function, std::vector<std::optional<Item>> &outputs, std::vector<Input> &inputs) {
+    for (auto &operand : nodeOf(operandOf(node, 1))->operands()) outputs.push_back(item(nodeOf(operand), 0));
+    for (auto &operand : nodeOf(operandOf(node, 2))->operands()) {
+        auto *input = nodeOf(operand);
+        unsigned index = integerOf(operandOf(input, 0)).value_or(~0u);
+        if (index >= function->arg_size()) throw Refusal("The metadata of the function " + function->getName().str() + " does not match its parameters");
+        if (auto present = item(input, 1)) inputs.emplace_back(*present, function->getArg(index));
+    }
+}
+
 EntryPoint readEntryPoint(llvm::Module &module) {
     EntryPoint entry;
     const llvm::MDNode *found = nullptr;
     static constexpr std::pair<const char *, shader::Stage> lists[] = {
-        {"air.vertex", shader::Stage::Vertex}, {"air.fragment", shader::Stage::Fragment}, {"air.kernel", shader::Stage::Compute}};
+        {"air.vertex", shader::Stage::Vertex}, {"air.fragment", shader::Stage::Fragment}, {"air.kernel", shader::Stage::Compute},
+        {"air.object", shader::Stage::Object}, {"air.mesh", shader::Stage::Mesh}};
     for (auto [name, stage] : lists)
         if (auto *list = module.getNamedMetadata(name); list && list->getNumOperands()) {
             if (found || list->getNumOperands() > 1) throw Refusal("The module has more than one entry point");
             found = list->getOperand(0);
             entry.stage = stage;
         }
-    if (!found) throw Refusal("The module has no vertex, fragment or kernel function");
-    auto *function = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(operandOf(found, 0));
-    entry.function = function ? llvm::dyn_cast<llvm::Function>(function->getValue()) : nullptr;
-    if (!entry.function || entry.function->isDeclaration()) throw Refusal("The entry point has no body");
-
-    for (auto &operand : nodeOf(operandOf(found, 1))->operands()) entry.outputs.push_back(item(nodeOf(operand), 0));
-    for (auto &operand : nodeOf(operandOf(found, 2))->operands()) {
-        auto *node = nodeOf(operand);
-        unsigned index = integerOf(operandOf(node, 0)).value_or(~0u);
-        if (index >= entry.function->arg_size()) throw Refusal("The entry point's metadata does not match its parameters");
-        if (auto input = item(node, 1)) entry.inputs.emplace_back(*input, entry.function->getArg(index));
-    }
+    if (!found) throw Refusal("The module has no function of a stage");
+    entry.function = definedBy(found);
+    if (!entry.function) throw Refusal("The entry point has no body");
+    readInterface(found, entry.function, entry.outputs, entry.inputs);
+    for (auto &operand : nodeOf(operandOf(found, 2))->operands())
+        if (auto *input = nodeOf(operand); keyOf(operandOf(input, 1)) == "mesh") entry.mesh = readMeshType(nodeOf(operandOf(input, 2)));
+    if ((entry.stage == shader::Stage::Mesh) != (entry.mesh.corners != 0)) throw Refusal("The mesh function does not say what mesh it makes");
     for (unsigned i = 3; i < found->getNumOperands(); ++i) readAttribute(entry, found->getOperand(i));
     if (auto *states = module.getNamedMetadata("air.sampler_states"))
         for (auto *node : states->operands())
@@ -187,11 +232,32 @@ EntryPoint readEntryPoint(llvm::Module &module) {
             if (auto *function = llvm::dyn_cast<llvm::Function>(llvm::cast<llvm::Constant>(item)->getAggregateElement(1)->stripPointerCasts())) entry.constructors.push_back(function);
     if (auto *visible = module.getNamedMetadata("air.visible"))
         for (auto *node : visible->operands())
-            if (auto *value = llvm::dyn_cast_or_null<llvm::ValueAsMetadata>(operandOf(node, 0)))
-                if (auto *function = llvm::dyn_cast<llvm::Function>(value->getValue()); function && !function->isDeclaration()) entry.linked.push_back(function);
-    llvm::sort(entry.linked, [](auto *x, auto *y) { return x->getName() < y->getName(); });
+            if (auto *function = definedBy(node)) entry.linked.push_back(function);
+    // A pointer may lead to any function that the module takes the address of.
+    for (auto &function : module)
+        if (!function.isDeclaration() && function.hasAddressTaken() && !llvm::is_contained(entry.linked, &function) && !llvm::is_contained(entry.constructors, &function))
+            entry.linked.push_back(&function);
+    if (auto *list = module.getNamedMetadata("air.intersection"))
+        for (auto *node : list->operands()) {
+            auto *function = definedBy(node);
+            auto is = [&](llvm::StringRef what) { return llvm::any_of(node->operands(), [&](auto &operand) { return keyOf(operand) == what; }); };
+            if (!function || is("curve")) continue;    // no structure holds curves
+            auto &f = entry.intersections.emplace_back(function, is("bounding_box"), is("intersection_function_buffer"));
+            readInterface(node, function, f.outputs, f.inputs);
+        }
+    std::map<uint32_t, const llvm::Function *> named;
+    auto name = [&](const llvm::Function *function) {
+        if (auto [other, isNew] = named.try_emplace(handleOf(*function), function); !isNew)
+            throw Refusal("The linked functions " + other->second->getName().str() + " and " + function->getName().str() + " have the same handle");
+    };
+    for (auto *f : entry.linked) name(f);
+    for (auto &f : entry.intersections) name(f.function);
+    llvm::sort(entry.linked, [](auto *x, auto *y) { return handleOf(*x) < handleOf(*y); });
+    llvm::sort(entry.intersections, [](auto &x, auto &y) { return handleOf(*x.function) < handleOf(*y.function); });
     return entry;
 }
+
+uint32_t handleOf(const llvm::Function &f) { return uint32_t(shader::functionHandle(f.getName())); }
 
 bool samplesIntegers(llvm::StringRef function) { return function.starts_with("air.sample_") && (function.contains(".u.") || function.contains(".s.")); }
 

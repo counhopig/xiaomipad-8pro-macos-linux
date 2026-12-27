@@ -17,8 +17,10 @@ nir_def *polynomial(nir_builder *b, nir_def *x, std::initializer_list<double> hi
 nir_def *exponentAndMantissa(nir_builder *b, nir_def *x) { return nir_iand_imm(b, x, 0x7fffffff); }
 nir_def *signOf(nir_builder *b, nir_def *x) { return nir_iand_imm(b, x, 0x80000000); }
 
-// Whether |x| is in [2^LOWEST, 2^100). A product from 2^-76 on, of factors from 2^-102, does not lose the last places of its parts.
-nir_def *within(nir_builder *b, nir_def *x, int lowest) { return nir_ult_imm(b, nir_iadd_imm(b, exponentAndMantissa(b, x), -((lowest + 127ll) << 23)), (100u - lowest) << 23); }
+// Whether |x| is in [2^LOWEST, 2^END). A product from 2^-76 on, of factors from 2^-102, does not lose the last places of its parts.
+nir_def *within(nir_builder *b, nir_def *x, int lowest, int end) {
+    return nir_ult_imm(b, nir_iadd_imm(b, exponentAndMantissa(b, x), -((lowest + 127ll) << 23)), uint32_t(end - lowest) << 23);
+}
 
 // A product, and what its rounding left out: T. J. Dekker, A floating-point technique for extending the available precision, 1971.
 struct Pair {
@@ -53,18 +55,25 @@ Wave waveInQuadrant(nir_builder *b, nir_def *r, nir_def *quadrant) {
 
 }  // namespace
 
+nir_def *quotientScale(nir_builder *b, nir_def *greater) { return nir_bcsel(b, nir_fge_imm(b, greater, 0x1p100), nir_imm_float(b, 0x1p-28), nir_imm_float(b, 1)); }
+
 nir_def *divide(nir_builder *b, nir_def *x, nir_def *y) {
     Exact exact(b);
     if (x->bit_size == 16) return nir_f2f16_rtne(b, nir_fdiv(b, nir_f2f32(b, x), nir_f2f32(b, y)));
+    // Both are scaled where the reciprocal would be zero, or product() would overflow or lose parts: 2^52 brings the least number above 2^-76.
+    nir_def *n = nir_fabs(b, x), *d = nir_fabs(b, y);
+    nir_def *scale = nir_bcsel(b, nir_flt_imm(b, nir_fmin(b, n, d), 0x1p-76), nir_imm_float(b, 0x1p52), quotientScale(b, nir_fmax(b, n, d)));
+    x = nir_fmul(b, x, scale);
+    y = nir_fmul(b, y, scale);
     nir_def *inverse = nir_frcp(b, y), *q = nir_fmul(b, x, inverse);
     nir_def *closer = nir_fadd(b, q, nir_fmul(b, less(b, x, product(b, q, y)), inverse));
-    return nir_bcsel(b, nir_iand(b, within(b, x, -76), within(b, q, -102)), closer, q);
+    return nir_bcsel(b, within(b, q, -102, 128), closer, q);
 }
 
 nir_def *squareRoot(nir_builder *b, nir_def *x) {
     Exact exact(b);
     nir_def *root = nir_fsqrt(b, x), *closer = nir_fadd(b, root, nir_fmul(b, less(b, x, product(b, root, root)), nir_fmul_imm(b, nir_frcp(b, root), 0.5)));
-    return nir_bcsel(b, nir_iand(b, within(b, x, -76), nir_fgt_imm(b, x, 0)), closer, root);
+    return nir_bcsel(b, nir_iand(b, within(b, x, -76, 100), nir_fgt_imm(b, x, 0)), closer, root);
 }
 
 // Exact where the quotient is below 2^23.

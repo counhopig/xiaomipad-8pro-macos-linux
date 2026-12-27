@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "../Gpu.h"
+#import "../Metal4.h"
 
 namespace {
 
@@ -98,6 +99,60 @@ kernel void run(device uint *out [[buffer(0)]], uint at [[thread_position_in_gri
     expectWords(@"sums", out, 3, ^uint32_t(uint32_t i) { return i == 0 ? 21 * 27 + 161 : i == 1 ? 161 : 0; });
 }
 
+// Pointers that lead to a table or to a buffer: one of the two, out of a structure, and from the one into the other.
+CASE("compute.constant-tables-or-buffers") {
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+constant uint table[] = {5, 6, 7};
+struct Source { constant uint *words; uint at; };
+__attribute__((noinline)) Source source(constant uint *bound, uint at) { return {at % 2 ? bound : table, at / 2 % 3}; }
+kernel void run(constant uint *bound [[buffer(0)]], device uint *out [[buffer(1)]], uint at [[thread_position_in_grid]]) {
+    constant uint *some = at % 2 ? bound : table, *next = table;
+    Source other = source(bound, at);
+    uint sum = 0;
+    for (uint i = 0; i < 4; i++) {
+        sum = sum * 100 + *next;
+        next = i == at % 3 ? bound : next + 1;
+    }
+    out[at * 3] = some[at / 2 % 3];
+    out[at * 3 + 1] = other.words[other.at];
+    out[at * 3 + 2] = sum;
+}
+)metal");
+    id<MTLBuffer> bound = buffer(std::vector<uint32_t>{21, 22, 23}), out = buffer(48 * 12);
+    dispatch(state, MTLSizeMake(48, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:bound offset:0 atIndex:0];
+        [encoder setBuffer:out offset:0 atIndex:1];
+    });
+    expectWords(@"words", out, 48 * 3, ^uint32_t(uint32_t i) {
+        const uint32_t at = i / 3, sums[] = {5212223, 5062122, 5060721};
+        return i % 3 == 2 ? sums[at % 3] : at / 2 % 3 + (at % 2 ? 21 : 5);
+    });
+}
+
+// The memory of a reference is there where the function is called, which is no promise for threads that do not call it.
+CASE("compute.references-behind-a-condition") {
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+struct Options { uint4 others[32], gain; };
+struct Arguments { constant Options *options; };
+__attribute__((noinline)) uint4 gained(constant Options &options, uint at) { return options.gain * at; }
+kernel void run(constant Arguments &arguments [[buffer(0)]], device uint4 *out [[buffer(1)]], uint at [[thread_position_in_grid]]) {
+    out[at] = arguments.options ? gained(*arguments.options, at) : uint4(at);
+}
+)metal");
+    std::vector<uint32_t> values(33 * 4, 1);
+    for (uint32_t i = 0; i < 4; i++) values[32 * 4 + i] = i + 2;
+    id<MTLBuffer> options = buffer(values), out = buffer(64 * 16);
+    for (bool present : {false, true}) {
+        id<MTLBuffer> arguments = buffer(std::vector<uint64_t>{present ? options.gpuAddress : 0});
+        dispatch(state, MTLSizeMake(64, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:arguments offset:0 atIndex:0];
+            [encoder setBuffer:out offset:0 atIndex:1];
+            [encoder useResource:options usage:MTLResourceUsageRead];
+        });
+        expectWords(present ? @"options" : @"none", out, 64 * 4, ^uint32_t(uint32_t i) { return i / 4 * (present ? i % 4 + 2 : 1); });
+    }
+}
+
 // Metal has no limit to them, while Vulkan's is 65535: a compiler that knows a position to be short multiplies its low half only.
 CASE("compute.many-threadgroups") {
     id<MTLComputePipelineState> state = kernel(@R"metal(
@@ -170,6 +225,93 @@ kernel void run(device uint *out [[buffer(0)]], constant uint &words [[buffer(1)
         [encoder dispatchThreadgroups:MTLSizeMake(40, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     });
     expectWords(@"wrong words in all of the threadgroup memory", wrong, 64 * 40, ^uint32_t(uint32_t) { return 0; });
+}
+
+CASE("compute.imageblocks") {
+    // Outside of render passes: memory that a threadgroup has together, of which a member goes to a texture at once.
+    id<MTLLibrary> functions = library(@R"metal(
+struct Pixel {
+    half4 color;
+    float value;
+    uint number;
+};
+kernel void run(imageblock<Pixel, imageblock_layout_explicit> block, texture2d<half, access::write> colors [[texture(0)]],
+                texture2d<float, access::write> values [[texture(1)]], texture2d_array<uint, access::write> numbers [[texture(2)]],
+                threadgroup uint *beside [[threadgroup(0)]], ushort2 at [[thread_position_in_threadgroup]],
+                ushort2 threads [[threads_per_threadgroup]], ushort2 group [[threadgroup_position_in_grid]],
+                ushort thread_index [[thread_index_in_threadgroup]]) {
+    const ushort2 size = ushort2(block.get_width(), block.get_height()), corner = group * size;
+    beside[thread_index] = 7;
+    for (ushort y = at.y; y < size.y; y += threads.y)
+        for (ushort x = at.x; x < size.x; x += threads.x) {
+            threadgroup_imageblock Pixel *pixel = block.data(ushort2(x, y));
+            pixel->color = half4(x, y, group.x, group.y);
+            pixel->number = (corner.y + y) * 1000 + corner.x + x;
+        }
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock | mem_flags::mem_threadgroup);
+    for (ushort y = at.y; y < size.y; y += threads.y)
+        for (ushort x = at.x; x < size.x; x += threads.x)
+            block.data(ushort2(x, y))->value = block.data(size - 1 - ushort2(x, y))->number + beside[threads.x * threads.y - 1 - thread_index];
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    if (thread_index != 3) return;
+    const threadgroup_imageblock Pixel *first = block.data(ushort2(0));
+    colors.write(block.slice(first->color), corner);
+    values.write(block.slice(first->value, ushort2(5, 3)), corner + 1);
+    numbers.write(block.slice(first->number), corner, 1);
+}
+)metal");
+    id<MTLComputePipelineState> state = kernel(functions);
+    const NSUInteger reserved = [state imageblockMemoryLengthForDimensions:MTLSizeMake(32, 32, 1)];
+    expect(reserved >= 32 * 32 * 16, @"imageblockMemoryLengthForDimensions says %lu bytes for 32 by 32 pixels of 16", reserved);
+    auto check = [&](NSString *name, int side, void (^encode)(id<MTLTexture>, id<MTLTexture>, id<MTLTexture>)) {
+        const int wide = 3 * side, high = 2 * side;
+        MTLTextureDescriptor *layered = textureDescriptor(MTLPixelFormatR32Uint, NSUInteger(wide), NSUInteger(high), anyUse);
+        layered.textureType = MTLTextureType2DArray;
+        layered.arrayLength = 2;
+        id<MTLTexture> image = texture(textureDescriptor(MTLPixelFormatRGBA16Float, NSUInteger(wide), NSUInteger(high), anyUse)), numbers = texture(layered),
+                       values = texture(textureDescriptor(MTLPixelFormatR32Float, NSUInteger(wide), NSUInteger(high), anyUse));
+        fill(values, std::vector<float>(size_t(wide * high), -1).data(), 4);
+        encode(image, values, numbers);
+        expectPixels(image, [name stringByAppendingString:@", colors"], ^Color(int x, int y) {
+            return {float(x % side), float(y % side), float(x / side), float(y / side)};
+        });
+        expectPixels(values, [name stringByAppendingString:@", values"], ^Color(int x, int y) {
+            const int cornerX = x / side * side, cornerY = y / side * side, inX = x - cornerX - 1, inY = y - cornerY - 1;
+            const bool written = inX >= 0 && inX < 5 && inY >= 0 && inY < 3;
+            return {written ? float((cornerY + side - 1 - inY) * 1000 + cornerX + side - 1 - inX + 7) : -1, 0, 0, 1};
+        });
+        expectPixels(colors(numbers, 0, 1), wide, [name stringByAppendingString:@", numbers"], ^Color(int x, int y) {
+            return {float(y * 1000 + x), 0, 0, 1};
+        });
+    };
+    for (NSUInteger side : {8, 32, 16})                    // the first has the size of the threadgroup
+        check([NSString stringWithFormat:@"%lu by %lu pixels", side, side], int(side), ^(id<MTLTexture> image, id<MTLTexture> values, id<MTLTexture> numbers) {
+            compute(^(id<MTLComputeCommandEncoder> encoder) {
+                const id<MTLTexture> all[] = {image, values, numbers};
+                [encoder setComputePipelineState:state];
+                [encoder setTextures:all withRange:NSMakeRange(0, 3)];
+                [encoder setThreadgroupMemoryLength:64 * 4 atIndex:0];
+                if (side > 8) [encoder setImageblockWidth:side height:side];
+                [encoder dispatchThreadgroups:MTLSizeMake(3, 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            });
+        });
+    if (![device supportsFamily:MTLGPUFamilyMetal4]) return;
+    check(@"Metal 4", 32, ^(id<MTLTexture> image, id<MTLTexture> values, id<MTLTexture> numbers) {
+        id<MTLComputePipelineState> state4 = made(named(functions, @"run"));
+        id<MTL4ArgumentTable> arguments = table(0, 3);
+        [arguments setTexture:used(image).gpuResourceID atIndex:0];
+        [arguments setTexture:used(values).gpuResourceID atIndex:1];
+        [arguments setTexture:used(numbers).gpuResourceID atIndex:2];
+        run(^(id<MTL4CommandBuffer> commands) {
+            id<MTL4ComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+            [encoder setComputePipelineState:state4];
+            [encoder setArgumentTable:arguments];
+            [encoder setThreadgroupMemoryLength:64 * 4 atIndex:0];
+            [encoder setImageblockWidth:32 height:32];
+            [encoder dispatchThreadgroups:MTLSizeMake(3, 2, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+            [encoder endEncoding];
+        });
+    });
 }
 
 CASE("compute.barriers-in-a-threadgroup") {
@@ -250,6 +392,36 @@ kernel void run(device atomic_uint *a [[buffer(0)]], device atomic_int *s [[buff
     expect(contents<int32_t>(integers)[0] == -500, @"signed min: %d, not -500", contents<int32_t>(integers)[0]);
     expect(contents<int32_t>(integers)[1] == -7, @"signed max: %d, not -7", contents<int32_t>(integers)[1]);
     expectWords(@"tickets", seen, threads, ^uint32_t(uint32_t) { return 1; });
+}
+
+// Values that mostly differ in one of their halves alone.
+CASE("compute.atomics-of-64-bits") {
+    constexpr uint32_t threads = 8192, cells = 37;
+    id<MTLBuffer> most = buffer(std::vector<uint64_t>(cells, 5)), least = buffer(std::vector<uint64_t>(cells, ~0ull - 5));
+    dispatch(kernel(@R"metal(
+kernel void run(device atomic_ulong *most [[buffer(0)]], device atomic_ulong *least [[buffer(1)]], uint at [[thread_position_in_grid]]) {
+    uint mixed = at * 2654435761u;
+    ulong value = ulong(mixed >> 30) << 32 | mixed * 40503u;
+    atomic_max_explicit(&most[at % 37], value, memory_order_relaxed);
+    atomic_min_explicit(&least[at % 37], value, memory_order_relaxed);
+}
+)metal"), MTLSizeMake(threads, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:most offset:0 atIndex:0];
+        [encoder setBuffer:least offset:0 atIndex:1];
+    });
+    uint64_t wanted[2][cells];
+    std::fill_n(wanted[0], cells, 5);
+    std::fill_n(wanted[1], cells, ~0ull - 5);
+    for (uint32_t at = 0; at < threads; at++) {
+        const uint32_t mixed = at * 2654435761u;
+        const uint64_t value = uint64_t(mixed >> 30) << 32 | mixed * 40503u;
+        wanted[0][at % cells] = std::max(wanted[0][at % cells], value);
+        wanted[1][at % cells] = std::min(wanted[1][at % cells], value);
+    }
+    for (uint32_t i = 0; i < cells; i++) {
+        expect(contents<uint64_t>(most)[i] == wanted[0][i], @"max %u: %#llx, not %#llx", i, contents<uint64_t>(most)[i], wanted[0][i]);
+        expect(contents<uint64_t>(least)[i] == wanted[1][i], @"min %u: %#llx, not %#llx", i, contents<uint64_t>(least)[i], wanted[1][i]);
+    }
 }
 
 CASE("compute.indirect") {
@@ -364,9 +536,12 @@ kernel void run(device Lane *out [[buffer(0)]], uint at [[thread_position_in_gri
     }
 }
 
-CASE("compute.stage-input") {
-    // A kernel that takes its input through a stage-in descriptor, over a part of the grid.
-    id<MTLLibrary> functions = library(@R"metal(
+namespace {
+
+// A kernel that takes two numbers for its column and one for its row from two buffers with these strides, and writes them out.
+id<MTLComputePipelineState> stageInputPipeline(NSUInteger acrossStride, NSUInteger downStride) {
+    MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
+    descriptor.computeFunction = function(library(@R"metal(
 struct In {
     float2 across [[attribute(0)]];
     uint down [[attribute(1)]];
@@ -374,22 +549,29 @@ struct In {
 kernel void run(In in [[stage_in]], device float4 *out [[buffer(2)]], uint2 at [[thread_position_in_grid]]) {
     out[at.y * 8 + at.x] = float4(in.across, in.down, 1);
 }
-)metal");
-    MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
-    descriptor.computeFunction = function(functions, @"run");
+)metal"), @"run");
+    descriptor.supportIndirectCommandBuffers = YES;
     MTLStageInputOutputDescriptor *input = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
     input.attributes[0].format = MTLAttributeFormatUShort2Normalized;
     input.attributes[1].format = MTLAttributeFormatUChar;
     input.attributes[1].bufferIndex = 1;
-    input.layouts[0].stride = 4;
+    input.layouts[0].stride = acrossStride;
     input.layouts[0].stepFunction = MTLStepFunctionThreadPositionInGridX;
-    input.layouts[1].stride = 1;
+    input.layouts[1].stride = downStride;
     input.layouts[1].stepFunction = MTLStepFunctionThreadPositionInGridY;
     descriptor.stageInputDescriptor = input;
     NSError *error;
     id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil
                                                                                 error:&error];
     require(state, @"no pipeline: %@", error.localizedDescription);
+    return state;
+}
+
+}  // namespace
+
+CASE("compute.stage-input") {
+    // A kernel that takes its input through a stage-in descriptor, over a part of the grid.
+    id<MTLComputePipelineState> state = stageInputPipeline(4, 1);
     std::vector<uint16_t> across;
     std::vector<uint8_t> down;
     for (uint16_t i = 0; i < 16; i++) across.push_back(uint16_t(i * 4000));
@@ -414,6 +596,122 @@ kernel void run(In in [[stage_in]], device float4 *out [[buffer(2)]], uint2 at [
                     region.origin.y, text(got), text(want));
         }
     }
+
+    // The same from the GPU, which gives each of two dispatches another region in one place.
+    id<MTLComputePipelineState> says = kernel(@R"metal(
+kernel void run(device uint *region [[buffer(0)]], constant uint *wanted [[buffer(1)]], uint at [[thread_position_in_grid]]) {
+    region[at] = wanted[at];
+}
+)metal");
+    const std::vector<uint32_t> regions = {5, 1, 0, 2, 6, 1, 1, 3, 0, 7, 1, 1};
+    id<MTLBuffer> region = buffer(32, MTLResourceStorageModePrivate), wanted = buffer(regions), out = buffer(2 * 64 * 16);
+    compute(^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setStageInRegionWithIndirectBuffer:region indirectBufferOffset:8];
+        for (NSUInteger i = 0; i < 2; i++) {
+            [encoder setComputePipelineState:says];
+            [encoder setBuffer:region offset:8 atIndex:0];
+            [encoder setBuffer:wanted offset:i * 24 atIndex:1];
+            [encoder dispatchThreads:MTLSizeMake(6, 1, 1) threadsPerThreadgroup:MTLSizeMake(6, 1, 1)];
+            [encoder setComputePipelineState:state];
+            [encoder setBuffer:first offset:0 atIndex:0];
+            [encoder setBuffer:second offset:0 atIndex:1];
+            [encoder setBuffer:out offset:i * 64 * 16 atIndex:2];
+            [encoder dispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+        }
+    });
+    for (size_t i = 0; i < 128; i++) {
+        const uint32_t *in = &regions[i / 64 * 6];
+        const size_t x = in[0] + std::min(i % 8, size_t(in[3]) - 1), y = in[1] + std::min(i % 64 / 8, size_t(in[4]) - 1);
+        const Color got = contents<Color>(out)[i], want = {across[x * 2] / 65535.f, across[x * 2 + 1] / 65535.f, float(down[y]), 1};
+        require(near(got, want, 1e-6f), @"thread (%zu, %zu) of the GPU's region %zu is given %@, not %@", i % 8, i % 64 / 8, i / 64,
+                text(got), text(want));
+    }
+}
+
+CASE("compute.stage-input-strides") {
+    // The same with strides that come with the buffers, from the encoder and from a command.
+    id<MTLComputePipelineState> state = stageInputPipeline(MTLBufferLayoutStrideDynamic, MTLBufferLayoutStrideDynamic);
+    std::vector<uint16_t> across;
+    std::vector<uint8_t> down;
+    for (uint16_t i = 0; i < 64; i++) across.push_back(uint16_t(i * 1000));
+    for (uint8_t i = 0; i < 64; i++) down.push_back(uint8_t(i * 3));
+    id<MTLBuffer> first = buffer(across), second = buffer(down);
+    const auto check = [&](id<MTLBuffer> out, size_t acrossStride, size_t downStride, NSString *what) {
+        for (size_t i = 0; i < 64; i++) {
+            const size_t x = i % 8 * acrossStride / 2;
+            const Color got = contents<Color>(out)[i], want = {across[x] / 65535.f, across[x + 1] / 65535.f, float(down[i / 8 * downStride]), 1};
+            require(near(got, want, 1e-6f), @"%@: thread (%zu, %zu) is given %@, not %@", what, i % 8, i / 8, text(got), text(want));
+        }
+    };
+    NSArray<id<MTLBuffer>> *outs = @[buffer(64 * 16), buffer(64 * 16), buffer(64 * 16)];
+    MTLIndirectCommandBufferDescriptor *descriptor = [MTLIndirectCommandBufferDescriptor new];
+    descriptor.commandTypes = MTLIndirectCommandTypeConcurrentDispatchThreads;
+    descriptor.inheritBuffers = descriptor.inheritPipelineState = NO;
+    descriptor.maxKernelBufferBindCount = 3;
+    descriptor.supportDynamicAttributeStride = YES;
+    id<MTLIndirectCommandBuffer> commands = [device newIndirectCommandBufferWithDescriptor:descriptor maxCommandCount:1 options:0];
+    id<MTLIndirectComputeCommand> command = [commands indirectComputeCommandAtIndex:0];
+    [command setComputePipelineState:state];
+    [command setKernelBuffer:first offset:0 attributeStride:12 atIndex:0];
+    [command setKernelBuffer:second offset:0 attributeStride:5 atIndex:1];
+    [command setKernelBuffer:outs[2] offset:0 atIndex:2];
+    [command setStageInRegion:MTLRegionMake2D(0, 0, 8, 8)];
+    [command concurrentDispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+    compute(^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setComputePipelineState:state];
+        [encoder setStageInRegion:MTLRegionMake2D(0, 0, 8, 8)];
+        [encoder setBuffer:first offset:0 attributeStride:4 atIndex:0];
+        [encoder setBuffer:second offset:0 attributeStride:7 atIndex:1];
+        [encoder setBuffer:outs[0] offset:0 atIndex:2];
+        [encoder dispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+        [encoder setBufferOffset:0 attributeStride:16 atIndex:0];
+        [encoder setBuffer:outs[1] offset:0 atIndex:2];
+        [encoder dispatchThreads:MTLSizeMake(8, 8, 1) threadsPerThreadgroup:MTLSizeMake(4, 4, 1)];
+        [encoder useResource:first usage:MTLResourceUsageRead];
+        [encoder useResource:second usage:MTLResourceUsageRead];
+        [encoder useResource:outs[2] usage:MTLResourceUsageWrite];
+        [encoder executeCommandsInBuffer:commands withRange:NSMakeRange(0, 1)];
+    });
+    check(outs[0], 4, 7, @"strides 4 and 7");
+    check(outs[1], 16, 7, @"strides 16 and 7");
+    check(outs[2], 12, 5, @"a command's strides, 12 and 5");
+}
+
+CASE("compute.stage-input-of-scenekit") {
+    // The kernels that SceneKit deforms meshes with. A stage-in descriptor has to make a pipeline of each, whatever it leaves constant.
+    NSError *error;
+    NSURL *url = [NSURL fileURLWithPath:@"/System/Library/Frameworks/SceneKit.framework/Resources/default.metallib"];
+    id<MTLLibrary> functions = [device newLibraryWithURL:url error:&error];
+    require(functions, @"no library: %@", error.localizedDescription);
+    const float zeros[4] = {};
+    NSUInteger made = 0;
+    for (NSString *name in functions.functionNames) {
+        id<MTLFunction> general = [functions newFunctionWithName:name];
+        if (general.functionType != MTLFunctionTypeKernel || !general.stageInputAttributes.count) continue;
+        MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
+        for (MTLFunctionConstant *constant in general.functionConstantsDictionary.allValues) [values setConstantValue:zeros type:constant.type atIndex:constant.index];
+        MTLComputePipelineDescriptor *descriptor = [MTLComputePipelineDescriptor new];
+        descriptor.computeFunction = [functions newFunctionWithName:name constantValues:values error:&error];
+        require(descriptor.computeFunction, @"%@: %@", name, error.localizedDescription);
+        MTLStageInputOutputDescriptor *input = [MTLStageInputOutputDescriptor stageInputOutputDescriptor];
+        for (MTLAttribute *attribute in general.stageInputAttributes) {
+            const MTLDataType type = attribute.attributeType;
+            const bool half = type >= MTLDataTypeHalf && type <= MTLDataTypeHalf4, whole = type >= MTLDataTypeUInt && type <= MTLDataTypeUInt4;
+            require(half || whole || (type >= MTLDataTypeFloat && type <= MTLDataTypeFloat4), @"%@ takes an attribute of type %lu", name, type);
+            const NSUInteger index = attribute.attributeIndex;
+            input.attributes[index].format = MTLAttributeFormat(whole ? MTLAttributeFormatUInt + (type - MTLDataTypeUInt)
+                                                                      : MTLAttributeFormatFloat + (type - (half ? MTLDataTypeHalf : MTLDataTypeFloat)));
+            input.attributes[index].offset = index * 16;
+            input.attributes[index].bufferIndex = 30;
+        }
+        input.layouts[30].stride = 31 * 16;
+        input.layouts[30].stepFunction = MTLStepFunctionThreadPositionInGridX;
+        descriptor.stageInputDescriptor = input;
+        id<MTLComputePipelineState> state = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:&error];
+        expect(state, @"%@: %@", name, error.localizedDescription);
+        made++;
+    }
+    expect(made > 0, @"the library has no kernel with a stage input");
 }
 
 CASE("compute.required-and-largest-threadgroups") {
@@ -524,4 +822,34 @@ kernel void alone(device uint4 *in [[buffer(0)]], device uint4 *out [[buffer(1)]
     descriptor.maxTotalThreadsPerThreadgroup = 1024;
     id<MTLComputePipelineState> asked = [device newComputePipelineStateWithDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil error:nil];
     expect(asked.maxTotalThreadsPerThreadgroup == 1024, @"asked for 1024 threads, the pipeline allows %lu", asked.maxTotalThreadsPerThreadgroup);
+}
+
+CASE("compute.endless-loops") {
+    id<MTLLibrary> functions = library(@R"metal(
+kernel void run(device const uint *in [[buffer(0)]], device uint *out [[buffer(1)]], device atomic_uint *rounds [[buffer(2)]],
+                uint at [[thread_position_in_grid]]) {
+    uint value = in[at] * 3 + at, other = value ^ in[at + 1];
+    if (in[at] == 0)
+        for (uint i = value;; i += other) atomic_fetch_add_explicit(&rounds[i % 64], value + i, memory_order_relaxed);
+    out[at] = value * 7 + other;
+}
+kernel void forever(device atomic_uint *rounds [[buffer(0)]]) {
+    for (;;) atomic_fetch_add_explicit(rounds, 1, memory_order_relaxed);
+}
+)metal");
+    // Only to be made: nothing could wait for it.
+    kernel(functions, @"forever");
+
+    std::vector<uint32_t> values = numbers(1001, 1);
+    id<MTLBuffer> in = buffer(values), out = buffer(1000 * 4), rounds = buffer(64 * 4);
+    dispatch(kernel(functions, @"run"), MTLSizeMake(1000, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:in offset:0 atIndex:0];
+        [encoder setBuffer:out offset:0 atIndex:1];
+        [encoder setBuffer:rounds offset:0 atIndex:2];
+    });
+    expectWords(@"threads that leave the loop out", out, 1000, ^uint32_t(uint32_t i) {
+        const uint32_t value = (i + 1) * 3 + i;
+        return value * 7 + (value ^ (i + 2));
+    });
+    expectWords(@"rounds", rounds, 64, ^uint32_t(uint32_t) { return 0; });
 }

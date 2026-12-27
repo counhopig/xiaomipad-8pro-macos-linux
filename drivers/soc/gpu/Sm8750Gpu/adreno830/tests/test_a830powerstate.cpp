@@ -263,7 +263,7 @@ static void testFailures()
         CHECK(uint16_t(gSinkDetail>>32)==c.step);
         CHECK(gPower.stats().lastStep==c.step);
         CHECK(gPower.stats().failures==1);
-        CHECK(gPower.acquire()==A830ReturnNotResponding && !gPower.accessBegin(false));
+        CHECK(gPower.acquire()==kIOReturnNotResponding && !gPower.accessBegin(false));
     }
     /* The CX-busy bit of Linux (23) is not the KGSL one (30): only bit 30 holds the sequence. */
     boot(full());
@@ -282,7 +282,7 @@ static void testFailures()
         CHECK(gPower.phase()==A830PowerSlumber);
         gOps.fail[wakeOps[i]]=kIOReturnTimeout;
         gOps.failStep=0x41;
-        CHECK(gPower.acquire()==A830ReturnNotResponding);
+        CHECK(gPower.acquire()==kIOReturnNotResponding);
         CHECK(gPower.phase()==A830PowerRecovering);
         CHECK(gSinkCause==A830FaultWake);
         CHECK(uint16_t(gSinkDetail>>32)==wakeSteps[i]);
@@ -539,7 +539,7 @@ static void testRecoveryInterface()
     CHECK(gPower.beginRecovery()==kIOReturnSuccess && gPower.phase()==A830PowerRecovering);
     CHECK(!gPower.accessBegin(true) && gPower.holders()==0);
     gPower.unlock();
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gPower.holders()==0);
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gPower.holders()==0);
     gPower.lock();
     gPower.endRecovery(true,5,4);
     gPower.unlock();
@@ -547,7 +547,7 @@ static void testRecoveryInterface()
     CHECK(gPower.acquire()==kIOReturnSuccess);
     gPower.release();
     gPower.markLost();
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gPower.phase()==A830PowerLost);
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gPower.phase()==A830PowerLost);
     /* Target and level 0. */
     boot(full());
     gPower.setTarget(0,9);

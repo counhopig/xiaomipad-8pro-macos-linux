@@ -35,6 +35,23 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
     if (tail.pass && !suspends) tail.record(*recording);
 }
 
+// Metal has a queue of its own run the networks, once this queue has done all that is before them; what comes after waits for the last. So
+// nothing is left to wait for in here.
+@interface AdrenoNetworkEncoder4 : _MTL4MachineLearningCommandEncoder
+@end
+
+@implementation AdrenoNetworkEncoder4
+- (void)endEncoding {
+    [(AdrenoCommandBuffer4 *)self.commandBuffer encodeWaitForEvent:self.event value:self.endEventValue];
+    [super endEncoding];
+}
+- (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before options:(NSUInteger)options {}
+- (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before options:(NSUInteger)options {}
+- (void)barrierAfterStages:(MTLStages)after beforeQueueStages:(MTLStages)before options:(NSUInteger)options {}
+- (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {}
+- (void)updateFence:(id<MTLFence>)fence afterEncoderStages:(MTLStages)stages {}
+@end
+
 @implementation AdrenoCommandBuffer4 {
     AdrenoDevice *__unsafe_unretained _device;
 }
@@ -47,10 +64,12 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
 
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator {
     [super beginCommandBufferWithAllocator:allocator];
+    [self clearMLCommandEncoderList];                  // of the last commit
     _recorded = std::make_unique<Recorded>(_device);
 }
 - (void)beginCommandBufferWithAllocator:(id<MTL4CommandAllocator>)allocator options:(MTL4CommandBufferOptions *)options {
     [super beginCommandBufferWithAllocator:allocator options:options];
+    [self clearMLCommandEncoderList];
     _recorded = std::make_unique<Recorded>(_device);
 }
 - (void)endCommandBuffer {}
@@ -65,8 +84,10 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
 }
 - (id<MTL4ComputeCommandEncoder>)computeCommandEncoder { return [[AdrenoComputeEncoder4 alloc] initWithCommandBuffer:self]; }
 - (id<MTL4MachineLearningCommandEncoder>)machineLearningCommandEncoder {
-    [self refuse:_cmd];
-    return nil;
+    AdrenoNetworkEncoder4 *encoder = [[AdrenoNetworkEncoder4 alloc] initWithCommandBuffer:self allocator:self.commandAllocator];
+    [encoder setCommandBuffer:self];
+    [self encodeSignalEvent:encoder.event value:encoder.startEventValue];
+    return encoder;
 }
 
 // ---- events, which system frameworks order command buffers by as in Metal 3
@@ -89,15 +110,13 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
                updateFence:(id<MTLFence>)updated {
     AdrenoCounterHeap *heap = (AdrenoCounterHeap *)counterHeap;
     Recording &recording = *_recorded->recording;
-    constexpr Units transfer = bit(UnitTransfer);
-    recording.upkeep.retain(heap->_entries);
+    if (!heap || ![heap has:range] || buffer.bufferAddress % _device.limits->minConstantBufferAlignmentBytes ||
+        range.length > buffer.length / sizeof(MTL4TimestampHeapEntry))
+        return [self refuse:_cmd];
     recording.hazards.beginEncoder();
-    if (waited) recording.waitForFence((AdrenoFence *)waited, transfer);
-    recording.hazards.wait(transfer, transfer);        // for caches without older entries
-    recording.recordBarrier();
-    adreno::waitForTimestamps(recording.commands());
-    adreno::copy(recording.commands(), [heap addressOf:range.location], buffer.bufferAddress, range.length * sizeof(MTL4TimestampHeapEntry));
-    if (updated) recording.updateFence((AdrenoFence *)updated, transfer);
+    if (waited) recording.waitForFence((AdrenoFence *)waited, bit(UnitCompute));
+    [heap resolve:range to:buffer.bufferAddress in:recording];
+    if (updated) recording.updateFence((AdrenoFence *)updated, bit(UnitCompute));
 }
 - (void)resolveCounterHeap:(id<MTL4CounterHeap>)counterHeap
                  withRange:(NSRange)range
@@ -105,6 +124,7 @@ void Recorded::add(OpenPass &&encoded, MTL4RenderEncoderOptions options) {
                   atOffset:(NSUInteger)offset
                  waitFence:(id<MTLFence>)waited
                updateFence:(id<MTLFence>)updated {
+    if (!buffer || offset > buffer.length) return [self refuse:_cmd];
     const MTL4BufferRange destination = {buffer.gpuAddress + offset, buffer.length - offset};
     [self resolveCounterHeap:counterHeap withRange:range intoBuffer:destination waitFence:waited updateFence:updated];
 }

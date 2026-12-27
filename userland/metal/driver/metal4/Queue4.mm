@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Queue4.h"
 #import "../Events.h"
+#import "../Heap.h"
+#import "../Sparse.h"
 #import "CommandBuffer4.h"
 
 #include <algorithm>
@@ -39,6 +41,21 @@ void recordOpenPasses(std::vector<std::unique_ptr<Recorded>> &all) {
     finish();
 }
 
+// Gives the tiles those of the heap from the one at OFFSET on, or takes away what they have.
+void place(SparseTiles &tiles, const std::vector<adreno::Tile> &all, AdrenoHeap *heap, MTLSparseTextureMappingMode mode, NSUInteger offset) {
+    const bool maps = mode == MTLSparseTextureMappingModeMap;
+    const NSUInteger room = maps && heap ? heap->_memory->_allocation.bytes / tiles.tileBytes : 0;
+    if (maps && (offset > room || all.size() > room - offset)) return logRefusal(@"tiles beyond the end of a heap");
+    for (const adreno::Tile &tile : all) tiles.put(tile, maps ? TilePlace{heap->_memory, uint32_t(offset++)} : TilePlace{});
+}
+void copy(const SparseTiles &source, const std::vector<adreno::Tile> &from, SparseTiles &destination, const std::vector<adreno::Tile> &to) {
+    if (from.size() != to.size() || source.tileBytes != destination.tileBytes) return logRefusal(@"a copy of tiles to others of another size");
+    std::vector<TilePlace> places;                     // first, for the two may be one resource's and overlap
+    for (const adreno::Tile &tile : from) places.push_back(source.placeOf(tile));
+    for (size_t i = 0; i < to.size(); i++) destination.put(to[i], places[i]);
+}
+MTLRegion rowOf(NSRange range) { return MTLRegionMake2D(range.location, 0, range.length, 1); }
+
 }  // namespace
 
 // The command buffers of one commit, or what the queue does between two: signal an event, or call the program.
@@ -62,10 +79,12 @@ void recordOpenPasses(std::vector<std::unique_ptr<Recorded>> &all) {
 }
 - (void)finishWithError:(NSError *)error {
     for (const auto &one : _recordings) error = one->failure() ?: error;
+    const bool ran = !error;
     Recording::Times whole = {UINT64_MAX, 0};
     for (const auto &one : _recordings) {
-        const auto [start, end] = one->finish(!error);
+        const auto [start, end] = one->finish(ran);
         whole = {std::min(whole.start, start), std::max(whole.end, end)};
+        error = error ?: one->failure();
     }
     if (!_feedback) return;
     dispatch_async(_feedbackQueue, ^{
@@ -128,15 +147,15 @@ static AdrenoMemory *memoryOf(id<MTLDrawable> drawable) {
     [self commit:commandBuffers count:count options:none];
 }
 - (void)commit:(const id<MTL4CommandBuffer> __unsafe_unretained [])commandBuffers count:(NSUInteger)count options:(MTL4CommitOptions *)options {
-    if (!count) return;
     AdrenoCommit *commit = [AdrenoCommit new];
+    std::lock_guard lock(_lock);                       // Metal hands networks to its queue here, which has to keep this one's order
     commit->_feedback = [self preCommit:commandBuffers count:count options:options];
     commit->_feedbackQueue = _feedbackQueue;
     std::vector<std::unique_ptr<Recorded>> all;
     for (NSUInteger i = 0; i < count; i++) all.push_back(std::move(((AdrenoCommandBuffer4 *)commandBuffers[i])->_recorded));
     recordOpenPasses(all);
     for (const auto &one : all) commit->_recordings.push_back(std::move(one->recording));
-    std::lock_guard lock(_lock);
+    if (all.empty()) commit->_recordings.push_back(std::make_unique<Recording>(_device));      // whose end the feedback still tells
     [self submit:commit];
 }
 
@@ -192,14 +211,66 @@ static AdrenoMemory *memoryOf(id<MTLDrawable> drawable) {
 - (void)removeResidencySet:(id<MTLResidencySet>)set { _submissions->remove(&set, 1); }
 - (void)removeResidencySets:(const id<MTLResidencySet> __unsafe_unretained [])sets count:(NSUInteger)count { _submissions->remove(sets, count); }
 
-// This GPU has no sparse resources to map.
-REFUSED(updateTextureMappings:(id<MTLTexture>)texture heap:(id<MTLHeap>)heap
-                   operations:(const MTL4UpdateSparseTextureMappingOperation [])operations count:(NSUInteger)count)
-REFUSED(copyTextureMappingsFromTexture:(id<MTLTexture>)source toTexture:(id<MTLTexture>)destination
-                            operations:(const MTL4CopySparseTextureMappingOperation [])operations count:(NSUInteger)count)
-REFUSED(updateBufferMappings:(id<MTLBuffer>)buffer heap:(id<MTLHeap>)heap
-                  operations:(const MTL4UpdateSparseBufferMappingOperation [])operations count:(NSUInteger)count)
-REFUSED(copyBufferMappingsFromBuffer:(id<MTLBuffer>)source toBuffer:(id<MTLBuffer>)destination
-                          operations:(const MTL4CopySparseBufferMappingOperation [])operations count:(NSUInteger)count)
+// ---- memory for placement sparse resources, in the order of the queue's work
+
+// CHANGE says where the tiles are from here on. The queue binds them after what it was told to wait for.
+- (void)change:(SparseTiles *)tiles by:(void (NS_NOESCAPE ^)())change for:(SEL)method __attribute__((objc_direct)) {
+    if (!tiles) return [self refuse:method];
+    std::lock_guard lock(_lock);
+    if (!_waits.empty()) {
+        AdrenoCommit *nothing = [AdrenoCommit new];
+        nothing->_recordings.push_back(std::make_unique<Recording>(_device));
+        [self submit:nothing];
+    }
+    std::lock_guard changing(_device->_sparseLock);
+    change();
+    _submissions->bind(*tiles);
+}
+
+- (void)updateTextureMappings:(id<MTLTexture>)texture
+                         heap:(id<MTLHeap>)heap
+                   operations:(const MTL4UpdateSparseTextureMappingOperation [])operations
+                        count:(NSUInteger)count {
+    AdrenoTexture *one = (AdrenoTexture *)texture;
+    [self change:one->_sparse.get() by:^{
+        for (const auto &operation : std::span(operations, count))
+            place(*one->_sparse, [one tilesOf:operation.textureRegion level:operation.textureLevel slice:operation.textureSlice],
+                  (AdrenoHeap *)heap, operation.mode, operation.heapOffset);
+    } for:_cmd];
+}
+- (void)updateBufferMappings:(id<MTLBuffer>)buffer
+                        heap:(id<MTLHeap>)heap
+                  operations:(const MTL4UpdateSparseBufferMappingOperation [])operations
+                       count:(NSUInteger)count {
+    SparseTiles *const tiles = ((AdrenoBuffer *)buffer)->_sparse.get();
+    [self change:tiles by:^{
+        for (const auto &operation : std::span(operations, count))
+            place(*tiles, tiles->within(rowOf(operation.bufferRange), 0, 0), (AdrenoHeap *)heap, operation.mode, operation.heapOffset);
+    } for:_cmd];
+}
+- (void)copyTextureMappingsFromTexture:(id<MTLTexture>)source
+                             toTexture:(id<MTLTexture>)destination
+                            operations:(const MTL4CopySparseTextureMappingOperation [])operations
+                                 count:(NSUInteger)count {
+    AdrenoTexture *from = (AdrenoTexture *)source, *to = (AdrenoTexture *)destination;
+    if (!from->_sparse) return [self refuse:_cmd];
+    [self change:to->_sparse.get() by:^{
+        for (const auto &operation : std::span(operations, count))
+            copy(*from->_sparse, [from tilesOf:operation.sourceRegion level:operation.sourceLevel slice:operation.sourceSlice], *to->_sparse,
+                 [to tilesOf:{operation.destinationOrigin, operation.sourceRegion.size} level:operation.destinationLevel
+                       slice:operation.destinationSlice]);
+    } for:_cmd];
+}
+- (void)copyBufferMappingsFromBuffer:(id<MTLBuffer>)source
+                            toBuffer:(id<MTLBuffer>)destination
+                          operations:(const MTL4CopySparseBufferMappingOperation [])operations
+                               count:(NSUInteger)count {
+    SparseTiles *const from = ((AdrenoBuffer *)source)->_sparse.get(), *const to = ((AdrenoBuffer *)destination)->_sparse.get();
+    if (!from) return [self refuse:_cmd];
+    [self change:to by:^{
+        for (const auto &[range, at] : std::span(operations, count))
+            copy(*from, from->within(rowOf(range), 0, 0), *to, to->within(rowOf(NSMakeRange(at, range.length)), 0, 0));
+    } for:_cmd];
+}
 
 @end

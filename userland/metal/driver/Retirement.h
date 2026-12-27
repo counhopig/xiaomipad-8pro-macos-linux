@@ -46,7 +46,7 @@ public:
     // The queue's own thread, until stop.
     void run() {
         for (uint64_t next = 1;;) {
-            _timeline.wait(next);
+            _timeline.sleep(next);
             uint64_t reached;                          // before looking for work: what comes after is for the next round
             {
                 std::unique_lock lock(_lock);
@@ -58,12 +58,12 @@ public:
             next = std::max(next, reached) + 1;
         }
     }
-    // The thread frees the timeline's queue as it leaves, so it may do so only after the last submission has returned.
+    // The thread frees the timeline's queue and its alarm as it leaves, so it may do so only after this has rung it.
     void stop() {
-        _timeline.submitNothing();                     // the next submission, which the thread waits for
         {
             std::lock_guard lock(_lock);
             _stopping = true;
+            _timeline.ring();
         }
         _changed.notify_all();
     }

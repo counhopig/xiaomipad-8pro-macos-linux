@@ -7,6 +7,8 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+class SparseTiles;
+
 // What fails or finishes as one: a command buffer of Metal 3, or all the command buffers of one commit of Metal 4.
 @protocol AdrenoWork <NSObject>
 - (void)forEachRecording:(NS_NOESCAPE void (^)(Recording &recording))visit;            // the same ones each time, in order
@@ -22,16 +24,19 @@ public:
     void submit(const id<AdrenoWork> _Nonnull __unsafe_unretained *_Nonnull works, NSUInteger count);           // by one thread at a time
     void wait(uint64_t value);                         // and finishes the work up to it, unless another thread does
     uint64_t newestUsing(AdrenoMemory *memory);        // the value of unfinished work, or zero
+    void bind(SparseTiles &tiles);                     // between what is submitted before and after; by one thread at a time, as submit
 
     void add(const id<MTLResidencySet> _Nonnull __unsafe_unretained *_Nonnull sets, NSUInteger count);
     void remove(const id<MTLResidencySet> _Nonnull __unsafe_unretained *_Nonnull sets, NSUInteger count);
 
 private:
     struct Batch;
+    struct Calls;
     struct State;
     explicit Submissions(std::unique_ptr<State> state);
     NSError *_Nullable submit(Batch &batch, uint64_t start);
     void nameSurfaces(Recording &recording, std::vector<adreno::SurfaceUse> &uses);
+    adreno::EventPoint makeCall(QueueCall call, id<AdrenoWork> work);
 
     std::unique_ptr<State> _state;
 };

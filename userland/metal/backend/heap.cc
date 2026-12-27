@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
+#include <algorithm>
+#include <bit>
 #include "device.h"
 #include "util/hash_table.h"
 
@@ -18,9 +20,9 @@ static void *descriptor(Heap &heap, uint32_t slot) {
     return static_cast<char *>(heap.memory.contents) + size_t(slot) * shader::heapSlotBytes;
 }
 
-static bool grow(Device *d) {
+static bool grow(Device *d, uint32_t needed) {
     Heap &heap = state(d).heap;
-    const uint32_t capacity = heap.capacity ? 2 * heap.capacity : firstCapacity;
+    const uint32_t capacity = std::max(std::bit_ceil(needed), firstCapacity);
     Allocation bigger;
     if (!allocate(d, VkDeviceSize(capacity) * shader::heapSlotBytes, shader::heapSlotBytes, Storage::Shared, &bigger))
         return false;
@@ -41,34 +43,62 @@ static bool grow(Device *d) {
 
 bool makeHeap(Device *d) {
     state(d).heap.touched = emptySlots;
-    return grow(d);
+    return grow(d, emptySlots);
+}
+
+static void reuse(Device *d) {
+    Heap &heap = state(d).heap;
+    while (!heap.freed.empty() && state(d).jobs.done(heap.freed.front().first)) {
+        const uint32_t slot = heap.freed.front().second;
+        if (const uint8_t count = heap.counts[slot]) heap.free[count].push_back(slot);
+        else heap.freePools.emplace(heap.pools[slot], slot);
+        heap.freed.pop_front();
+    }
+}
+
+static uint32_t touch(Device *d, uint32_t count) {
+    Heap &heap = state(d).heap;
+    if (heap.touched + count > heap.capacity && !grow(d, heap.touched + count))
+        return 0;
+    const uint32_t slot = heap.touched;
+    heap.touched += count;
+    heap.counts.resize(heap.touched);
+    return slot;
 }
 
 // COUNT slots in a row. They stay together, for the next one who wants as many.
 static uint32_t reserve(Device *d, uint32_t count) {
     Heap &heap = state(d).heap;
-    while (!heap.freed.empty() && state(d).jobs.done(heap.freed.front().first)) {
-        const uint32_t slot = heap.freed.front().second;
-        heap.free[heap.counts[slot]].push_back(slot);
-        heap.freed.pop_front();
-    }
+    reuse(d);
     if (std::vector<uint32_t> &free = heap.free[count]; !free.empty()) {
         const uint32_t slot = free.back();
         free.pop_back();
         return slot;
     }
-    if (heap.touched + count > heap.capacity && !grow(d))
-        return 0;
-    const uint32_t slot = heap.touched;
-    heap.touched += count;
-    heap.counts.resize(heap.touched);
-    heap.counts[slot] = uint8_t(count);
+    const uint32_t slot = touch(d, count);
+    if (slot) heap.counts[slot] = uint8_t(count);
     return slot;
 }
 
 uint32_t reserveTexture(Device *d, uint32_t writableLevels) {
     std::lock_guard lock(state(d).heap.mutex);
     return reserve(d, 1 + std::max(writableLevels, 1u));
+}
+
+uint32_t reservePool(Device *d, uint32_t count) {
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    reuse(d);
+    const uint32_t slots = count * emptySlots;
+    if (auto fits = heap.freePools.lower_bound(slots); fits != heap.freePools.end() && fits->first / 2 <= slots) {
+        const uint32_t slot = fits->second;
+        heap.freePools.erase(fits);
+        memset(descriptor(heap, slot), 0, size_t(slots) * shader::heapSlotBytes);
+        return slot;
+    }
+    const uint32_t slot = touch(d, slots);             // which nobody wrote
+    if (slot) heap.pools[slot] = slots;
+    return slot;
 }
 
 static VkFilter filter(uint8_t filter) { return filter == shader::filterCubic ? VK_FILTER_CUBIC_EXT : VkFilter(filter); }
@@ -152,6 +182,15 @@ void writeTexture(Device *d, uint32_t slot, VkImageView sampled, std::span<const
         const VkDescriptorImageInfo written = {.imageView = writable[level]};
         write(d, shader::writableSlot(slot, level), VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {.pStorageImage = &written});
     }
+}
+
+void copyTexture(Device *d, TextureSlots from, TextureSlots to, uint32_t writableLevels) {
+    Heap &heap = state(d).heap;
+    std::lock_guard lock(heap.mutex);
+    memcpy(descriptor(heap, to.first), descriptor(heap, from.first), shader::heapSlotBytes);
+    for (uint32_t level = 0; level < writableLevels; level++)
+        memcpy(descriptor(heap, shader::writableSlot(to.first, level, to.apart)),
+               descriptor(heap, shader::writableSlot(from.first, level, from.apart)), shader::heapSlotBytes);
 }
 
 void writeTexelBuffer(Device *d, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat format) {

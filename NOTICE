@@ -211,9 +211,12 @@ Native build inputs
   Copyright (c) 1998-2008, 2021 Apple Inc.; section 7 of that licence also
   permits use under APSL-2.0).
 
-  TurnipMetal, Sm8750Gpu/core, gpu_abi.h, A830Governor and the associated
-  display and build changes are adapted from yzddmr6/onepluspad-2pro-macos
-  v0.17.0 (8ba1bacd308cd8c9f370867ffa0f331450a854c4). The Metal driver,
+  TurnipMetal 1.0.0, the Adreno 830 driver, the Metal tests, benchmarks
+  and related build support are adapted from yzddmr6/onepluspad-2pro-macos
+  b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9. Contributors since v0.17.0
+  include yzddmr6, cyq1017, Kkverse404, wuyi-levard, John962-65 and
+  stmtc233. The earlier display integration is based on v0.17.0
+  (8ba1bacd308cd8c9f370867ffa0f331450a854c4). The Metal driver,
   compiler and backend are BSD-2-Clause-Patent. The GPU core and governor
   are MIT. See drivers/soc/gpu/Sm8750Gpu/UPSTREAM and per-file SPDX tags.
 

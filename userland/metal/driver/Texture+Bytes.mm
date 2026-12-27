@@ -12,7 +12,9 @@
               level:(NSUInteger)level
               slice:(NSUInteger)slice
           toTexture:(bool)toTexture {
-    const format::Info &info = format::info(_shape.pixelFormat);
+    format::Info info = format::info(_shape.pixelFormat);
+    const format::Coded *coded = info.blockBytes ? nullptr : format::coded(_shape.pixelFormat);
+    if (coded && coded->second == MTLPixelFormatInvalid) info.blockBytes = coded->texelBytes;
     const NSUInteger rowBytes = (region.size.width + info.blockWidth - 1) / info.blockWidth * info.blockBytes;
     const NSUInteger rows = (region.size.height + info.blockHeight - 1) / info.blockHeight;
     if (!info.blockBytes || (_aspects & (_aspects - 1))) return logRefusal(@"CPU access to a texture without a defined layout");
@@ -25,6 +27,39 @@
         }
         return;
     }
+    if (!coded) return [self move:bytes as:info bytesPerRow:bytesPerRow bytesPerImage:bytesPerImage region:region level:level slice:slice toTexture:toTexture];
+
+    // The image holds the colours that the codes are for.
+    using Color = __fp16[4];
+    const NSUInteger colorsPerImage = region.size.width * rows;
+    const auto colors = std::make_unique<Color[]>(colorsPerImage * region.size.depth);
+    const auto forEach = [&](auto &&convert) {
+        for (NSUInteger z = 0; z < region.size.depth; z++)
+            for (NSUInteger y = 0; y < rows; y++)
+                for (NSUInteger x = 0; x < region.size.width; x++)
+                    convert(colors[z * colorsPerImage + y * region.size.width + x], bytes + z * bytesPerImage + y * bytesPerRow + x * info.blockBytes);
+    };
+    if (toTexture) forEach([&](Color &color, const char *codes) { format::decode(*coded, codes, color); });
+    [self move:reinterpret_cast<char *>(colors.get())
+                   as:format::info(MTLPixelFormatRGBA16Float)
+          bytesPerRow:region.size.width * sizeof(Color)
+        bytesPerImage:colorsPerImage * sizeof(Color)
+               region:region
+                level:level
+                slice:slice
+            toTexture:toTexture];
+    if (!toTexture) forEach([&](const Color &color, char *codes) { format::encode(*coded, color, codes); });
+}
+
+// Texels as the image holds them.
+- (void)move:(char *)bytes
+                 as:(const format::Info &)info
+        bytesPerRow:(NSUInteger)bytesPerRow
+      bytesPerImage:(NSUInteger)bytesPerImage
+             region:(MTLRegion)region
+              level:(NSUInteger)level
+              slice:(NSUInteger)slice
+          toTexture:(bool)toTexture {
     const VkImageSubresourceLayers layers = [self layersOfLevel:level slice:slice count:1];
     const VkOffset3D offset = {int32_t(region.origin.x), int32_t(region.origin.y), int32_t(region.origin.z)};
     const VkExtent3D extent = {uint32_t(region.size.width), uint32_t(region.size.height), uint32_t(region.size.depth)};
@@ -72,7 +107,8 @@
         return;
     }
     // The GPU's own layout: it moves the texels.
-    const NSUInteger imageBytes = rowBytes * rows;
+    const NSUInteger rowBytes = (region.size.width + info.blockWidth - 1) / info.blockWidth * info.blockBytes;
+    const NSUInteger rows = (region.size.height + info.blockHeight - 1) / info.blockHeight, imageBytes = rowBytes * rows;
     AdrenoBuffer *staging = [[AdrenoBuffer alloc] initWithDevice:_device
                                                           length:imageBytes * region.size.depth
                                                          options:MTLResourceStorageModeShared];

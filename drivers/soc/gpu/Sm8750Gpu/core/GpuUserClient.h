@@ -9,11 +9,10 @@ class OSObject;
 struct GpuWindow;
 struct GpuWindowImage;
 
-/* Starts the device with IOKit's side of the services (surfaces, mappings) and publishes it: programs can open it from here on. */
-IOReturn GpuPublish(GpuDevice *,GpuDeviceConfig);
-/* The device once it is published. */
-GpuDevice *GpuPublished();
-/* IOService::newUserClient of a service that stands for the GPU. */
+/* Starts the device with IOKit's side of the services. service stands for the GPU: its newUserClient is GpuNewUserClient, and once it is
+ * registered programs can open it. */
+IOReturn GpuStart(GpuDevice *,IOService *service,GpuDeviceConfig);
+GpuDevice *GpuStarted();                               /* null before that */
 IOReturn GpuNewUserClient(IOService *provider,task_t,void *security,uint32_t type,OSDictionary *properties,IOUserClient **);
 
 /* A retained IOSurface that the task may look up, and a send right to one for the task. */

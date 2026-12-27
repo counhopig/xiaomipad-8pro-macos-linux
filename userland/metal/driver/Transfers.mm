@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "Transfers.h"
+#import "CounterSamples.h"
 #import "IndirectCommands.h"
 
 #include <algorithm>
@@ -72,9 +73,13 @@ void Transfers::order(AdrenoResource *source, AdrenoResource *destination) {
 // ---- buffers
 
 void Transfers::copy(AdrenoBuffer *source, NSUInteger sourceOffset, AdrenoBuffer *destination, NSUInteger destinationOffset, NSUInteger bytes) {
-    if (!bytes) return;
+    const VkBufferCopy region = {sourceOffset, destinationOffset, bytes};
+    if (bytes) copy(source, destination, {&region, 1});
+}
+void Transfers::copy(AdrenoBuffer *source, AdrenoBuffer *destination, std::span<const VkBufferCopy> regions) {
     order(source, destination);
-    adreno::copy(_recording.commands(), source->_address + sourceOffset, destination->_address + destinationOffset, bytes);
+    for (const auto &[from, to, bytes] : regions)
+        adreno::copy(_recording.commands(), source->_address + from, destination->_address + to, bytes);
 }
 
 // Writes copies of PATTERN: the GPU fills whole words, and has the rest copied.
@@ -163,43 +168,50 @@ void Transfers::generateMipmaps(AdrenoTexture *texture) {
 // Copies ROWS, one to each of COUNT commands of DESTINATION.
 void Transfers::copyRows(const adreno::CopiedRows &rows, uint32_t words, NSUInteger count, AdrenoIndirectCommands *source,
                          AdrenoIndirectCommands *destination) {
-    adreno::Device *gpu = _recording.device->_gpu;
-    if (!adreno::canConvert(gpu)) return _recording.failWithoutMemoryFor(@"a pipeline");
-    Hazards &hazards = _recording.hazards;
-    if (_serial) hazards.beginScope();
+    if (_serial) _recording.hazards.beginScope();
     _recording.upkeep.retain(source);
     _recording.upkeep.retain(destination);
-    if (source) hazards.access(source->_memory, bit(UnitCompute), 0);
-    hazards.access(destination->_memory, 0, bit(UnitCompute));
-    _recording.recordBarrier();
-    _recording.conversions++;
-    adreno::convert(gpu, _recording.commands(), adreno::Conversion::Copy, _recording.upkeep.copy(&rows, sizeof rows).address, words, uint32_t(count));
+    const uint64_t record = _recording.upkeep.copy(&rows, sizeof rows).address;
+    _recording.step(adreno::Step::Copy, record, words, uint32_t(count), {source ? source->_memory : nil}, destination->_memory);
 }
 
 bool Transfers::reset(AdrenoIndirectCommands *commands, NSRange range) {
     [commands forget:range];
     if (NSMaxRange(range) > commands.size) return false;
-    if (!commands->_layout.count || !range.length) return true;
-    uint32_t nothing[shader::DrawCommands::drawWords];
-    std::ranges::fill(nothing, shader::nothing);
+    const shader::Commands &layout = commands->_layout;
+    if (!range.length) return true;
+    const Slice nothing = _recording.upkeep.allocate(layout.workWords * sizeof(uint32_t));
+    adreno::clearWork(layout, static_cast<uint32_t *>(nothing.contents));
     copyRows({
-        .from = _recording.upkeep.copy(nothing, sizeof nothing).address,
-        .to = [commands addressOfCommand:range.location] + commands->_layout.draw,
-        .bytesPerRowTo = commands->_layout.stride,
-    }, shader::DrawCommands::drawWords, range.length, nil, commands);
+        .from = nothing.address,
+        .to = [commands addressOfCommand:range.location] + layout.work,
+        .bytesPerRowTo = layout.stride,
+    }, layout.workWords, range.length, nil, commands);
     return true;
 }
 bool Transfers::copy(AdrenoIndirectCommands *source, NSRange range, AdrenoIndirectCommands *destination, NSUInteger index) {
-    const shader::DrawCommands &layout = source->_layout;
+    const shader::Commands &layout = source->_layout;
     if (NSMaxRange(range) > source.size || index + range.length > destination.size || !layout.isLike(destination->_layout)) return false;
     [destination recall:range of:source at:index];
-    if (!layout.count || !range.length) return true;
-    const uint32_t copied = layout.copied();
+    if (!range.length) return true;
     copyRows({
-        .from = [source addressOfCommand:range.location] + copied,
-        .to = [destination addressOfCommand:index] + copied,
+        .from = [source addressOfCommand:range.location] + layout.copied,
+        .to = [destination addressOfCommand:index] + layout.copied,
         .bytesPerRowFrom = layout.stride,
         .bytesPerRowTo = layout.stride,
-    }, shader::DrawCommands::drawWords + (layout.draw - copied) / 4, range.length, source, destination);
+    }, (layout.stride - layout.copied) / sizeof(uint32_t), range.length, source, destination);
+    return true;
+}
+
+// ---- counters
+
+bool Transfers::resolve(AdrenoCounterSampleBuffer *samples, NSRange range, AdrenoBuffer *destination, NSUInteger offset) {
+    if (!samples || !destination || ![samples->_heap has:range] || offset % _recording.device.limits->minConstantBufferAlignmentBytes) return false;
+    if (offset > destination->_length || range.length > (destination->_length - offset) / sizeof(MTLCounterResultTimestamp)) return false;
+    if (!range.length) return true;
+    if (_serial) _recording.hazards.beginScope();
+    _recording.upkeep.retain(destination);
+    _recording.hazards.access(destination->_memory, 0, bit(UnitCompute));
+    [samples->_heap resolve:range to:destination->_address + offset in:_recording];
     return true;
 }

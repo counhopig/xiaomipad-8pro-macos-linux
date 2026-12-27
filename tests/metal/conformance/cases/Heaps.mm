@@ -119,6 +119,17 @@ CASE("heap.automatic") {
     }
 }
 
+CASE("heap.of-one-resource") {
+    // As large as what goes into it, before anything is rounded up.
+    for (NSUInteger bytes : {1, 100, 257, 20000}) {
+        id<MTLHeap> memory = heap(bytes, MTLHeapTypeAutomatic);
+        expect(memory.size >= bytes, @"a heap of %lu bytes has %lu", bytes, memory.size);
+        expect([memory newBufferWithLength:bytes options:MTLResourceStorageModePrivate], @"a buffer of %lu bytes finds no room in its heap", bytes);
+        id<MTLHeap> placed = heap(bytes, MTLHeapTypePlacement);
+        expect([placed newBufferWithLength:bytes options:MTLResourceStorageModePrivate offset:0], @"a buffer of %lu bytes is not placed in its heap", bytes);
+    }
+}
+
 CASE("heap.use-and-fences") {
     // Untracked resources reached through addresses: useHeap makes them usable and a fence orders the encoders.
     id<MTLComputePipelineState> state = kernel(@R"metal(

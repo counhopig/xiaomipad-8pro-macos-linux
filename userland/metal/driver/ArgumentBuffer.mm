@@ -189,11 +189,36 @@ SizeAndAlign list(MTLStructType *type, NSUInteger offset, NSUInteger index, Argu
 - (void)setSamplerStates:(const id<MTLSamplerState> __unsafe_unretained [])samplers withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setSamplerState:samplers[i] atIndex:range.location + i];
 }
+- (void)setAccelerationStructure:(id<MTLAccelerationStructure>)structure atIndex:(NSUInteger)index {
+    [self write:structure.gpuResourceID._impl atIndex:index];
+}
 - (void)setIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)commands atIndex:(NSUInteger)index {
     [self write:commands.gpuResourceID._impl atIndex:index];
 }
 - (void)setIndirectCommandBuffers:(const id<MTLIndirectCommandBuffer> __unsafe_unretained [])commands withRange:(NSRange)range {
     for (NSUInteger i = 0; i < range.length; i++) [self setIndirectCommandBuffer:commands[i] atIndex:range.location + i];
+}
+- (void)setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atIndex:(NSUInteger)index { [self write:table.gpuResourceID._impl atIndex:index]; }
+- (void)setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setVisibleFunctionTable:tables[i] atIndex:range.location + i];
+}
+- (void)setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atIndex:(NSUInteger)index {
+    [self write:table.gpuResourceID._impl atIndex:index];
+}
+- (void)setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setIntersectionFunctionTable:tables[i] atIndex:range.location + i];
+}
+- (void)setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index {
+    [self write:pipeline.gpuResourceID._impl atIndex:index];
+}
+- (void)setComputePipelineStates:(const id<MTLComputePipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setComputePipelineState:pipelines[i] atIndex:range.location + i];
+}
+- (void)setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index {
+    [self write:pipeline.gpuResourceID._impl atIndex:index];
+}
+- (void)setRenderPipelineStates:(const id<MTLRenderPipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; i++) [self setRenderPipelineState:pipelines[i] atIndex:range.location + i];
 }
 
 - (id<MTLArgumentEncoder>)newArgumentEncoderForBufferAtIndex:(NSUInteger)index {
@@ -202,16 +227,7 @@ SizeAndAlign list(MTLStructType *type, NSUInteger offset, NSUInteger index, Argu
 }
 
 // Things that commands encoded on the GPU would name.
-REFUSED(setRenderPipelineState:(id<MTLRenderPipelineState>)pipeline atIndex:(NSUInteger)index)
-REFUSED(setRenderPipelineStates:(const id<MTLRenderPipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range)
-REFUSED(setComputePipelineState:(id<MTLComputePipelineState>)pipeline atIndex:(NSUInteger)index)
-REFUSED(setComputePipelineStates:(const id<MTLComputePipelineState> __unsafe_unretained [])pipelines withRange:(NSRange)range)
 REFUSED(setDepthStencilState:(id<MTLDepthStencilState>)state atIndex:(NSUInteger)index)
 REFUSED(setDepthStencilStates:(const id<MTLDepthStencilState> __unsafe_unretained [])states withRange:(NSRange)range)
-REFUSED(setVisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atIndex:(NSUInteger)index)
-REFUSED(setVisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range)
-REFUSED(setIntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atIndex:(NSUInteger)index)
-REFUSED(setIntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])tables withRange:(NSRange)range)
-REFUSED(setAccelerationStructure:(id<MTLAccelerationStructure>)structure atIndex:(NSUInteger)index)
 
 @end

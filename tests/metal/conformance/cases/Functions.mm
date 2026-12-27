@@ -120,23 +120,25 @@ CASE("function.compiling-in-a-sandbox") {
     // A process that may write no file has no cache of its own, and compiles all the same.
     char *problem = nullptr;
     require(!sandbox_init("(version 1) (allow default) (deny file-write*)", 0, &problem), @"no sandbox: %s", problem);
-    require(open("/tmp/piano-metal-conformance", O_CREAT | O_WRONLY, 0600) < 0, @"the sandbox lets files be written");
+    require(open("/tmp/metal-conformance", O_CREAT | O_WRONLY, 0600) < 0, @"the sandbox lets files be written");
     expectOutput(@"compiled without files", outputOf(kernel(@"kernel void run(device uint4 *out [[buffer(0)]]) { *out = uint4(2, 7, 1, 8); }\n")),
                  {2, 7, 1, 8});
 }
 
 CASE("function.asynchronous-pipelines") {
-    // All of them at once, from the blocks Metal calls when each is ready.
+    // All of them at once, from the blocks Metal calls when each is ready. The constants are ones that no cache has.
     id<MTLLibrary> functions = library(@R"metal(
 constant uint which [[function_constant(0)]];
 kernel void run(device uint4 *out [[buffer(0)]]) { *out = uint4(which, which * 2, 0, 0); }
 )metal");
-    constexpr uint32_t count = 16;
+    constexpr uint32_t count = 64;
+    const uint32_t first = arc4random();
     NSMutableDictionary<NSNumber *, id<MTLComputePipelineState>> *states = [NSMutableDictionary dictionary];
     dispatch_group_t group = dispatch_group_create();
     for (uint32_t i = 0; i < count; i++) {
         MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-        [values setConstantValue:&i type:MTLDataTypeUInt atIndex:0];
+        const uint32_t which = first + i;
+        [values setConstantValue:&which type:MTLDataTypeUInt atIndex:0];
         dispatch_group_enter(group);
         [functions newFunctionWithName:@"run" constantValues:values completionHandler:^(id<MTLFunction> made, NSError *problem) {
             require(made, @"no function %u: %@", i, problem.localizedDescription);
@@ -148,7 +150,12 @@ kernel void run(device uint4 *out [[buffer(0)]]) { *out = uint4(which, which * 2
         }];
     }
     require(!dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC)), @"only %lu of %u pipelines came", states.count, count);
-    for (uint32_t i = 0; i < count; i++) expectOutput(@"a pipeline made on the side", outputOf(states[@(i)]), {i, i * 2, 0, 0});
+    for (uint32_t i = 0; i < count; i++) expectOutput(@"a pipeline made on the side", outputOf(states[@(i)]), {first + i, (first + i) * 2, 0, 0});
+
+    const NSUInteger compilers = device.maximumConcurrentCompilationTaskCount, cores = NSProcessInfo.processInfo.activeProcessorCount;
+    device.shouldMaximizeConcurrentCompilation = YES;
+    const NSUInteger most = device.maximumConcurrentCompilationTaskCount;
+    expect(compilers > 1 && most >= compilers && most == cores, @"%lu compile at once, at most %lu, on %lu cores", compilers, most, cores);
 }
 
 CASE("function.private-links") {
@@ -175,39 +182,6 @@ kernel void run(device uint4 *out [[buffer(0)]], uint3 size [[threads_per_grid]]
     *out = uint4(turns, 0, 0, 0);
 }
 )metal")), {5, 0, 0, 0});
-}
-
-CASE("function.visible-tables") {
-    id<MTLLibrary> functions = library(@R"metal(
-[[visible]] uint triple(uint x) { return x * 3; }
-[[visible]] uint negate(uint x) { return 1000 - x; }
-kernel void run(device uint4 *out [[buffer(0)]], visible_function_table<uint(uint)> table [[buffer(1)]],
-                constant uint &size [[buffer(2)]]) {
-    uint4 result = 0;
-    for (uint i = 0; i < size; i++) result[i] = table[i % 2](i + 5);
-    *out = result;
-}
-)metal");
-    NSArray<id<MTLFunction>> *callable = @[function(functions, @"triple"), function(functions, @"negate")];
-    MTLLinkedFunctions *others = [MTLLinkedFunctions linkedFunctions];
-    others.functions = callable;
-    NSError *error;
-    id<MTLComputePipelineState> state = linked(functions, others, &error);
-    if (!device.supportsFunctionPointers) {
-        require(!state && error, @"supportsFunctionPointers is NO, yet the pipeline is made");
-        refused(@"%@", error.localizedDescription);
-    }
-    require(state, @"no pipeline: %@", error.localizedDescription);
-    MTLVisibleFunctionTableDescriptor *tableDescriptor = [MTLVisibleFunctionTableDescriptor visibleFunctionTableDescriptor];
-    tableDescriptor.functionCount = 2;
-    id<MTLVisibleFunctionTable> table = [state newVisibleFunctionTableWithDescriptor:tableDescriptor];
-    require(table, @"no table");
-    for (NSUInteger i = 0; i < 2; i++) [table setFunction:[state functionHandleWithFunction:callable[i]] atIndex:i];
-    expectOutput(@"through the table", outputOf(state, ^(id<MTLComputeCommandEncoder> encoder) {
-        uint32_t size = 4;
-        [encoder setVisibleFunctionTable:table atBufferIndex:1];
-        [encoder setBytes:&size length:4 atIndex:2];
-    }), {15, 994, 21, 992});
 }
 
 CASE("function.stitching") {

@@ -2,7 +2,9 @@
 #import "States.h"
 
 #include <algorithm>
+#include <cmath>
 #include <os/lock.h>
+#include <span>
 #include <vector>
 
 namespace {
@@ -165,5 +167,71 @@ static_assert(int(MTLSamplerMinMagFilterNearest) == VK_FILTER_NEAREST && int(MTL
 }
 - (MTLResourceID)gpuResourceID REFUSAL { return {self.resourceIndex}; }
 - (NSUInteger)uniqueIdentifier REFUSAL { return self.resourceIndex; }
+
+@end
+
+// ---- rate maps
+
+namespace {
+
+constexpr NSUInteger rateTexel = 8;                    // Turnip's only shadingRateAttachmentTexelSize
+
+// The best quality between two places along SAMPLES, which are one apart.
+float bestQuality(std::span<const float> samples, float from, float to) {
+    const auto at = [&](float place) {
+        const size_t left = std::min(size_t(place), samples.size() - 1), right = std::min(left + 1, samples.size() - 1);
+        return std::lerp(samples[left], samples[right], place - float(left));
+    };
+    float best = std::max(at(from), at(to));
+    for (size_t i = size_t(std::ceil(from)); float(i) < to; i++) best = std::max(best, samples[i]);
+    return best;
+}
+
+// Of the fragments for each texel along SIZE pixels: the logarithm of their pixels.
+std::vector<uint8_t> fragmentSizes(std::span<const float> samples, NSUInteger size) {
+    std::vector<uint8_t> sizes((size + rateTexel - 1) / rateTexel);
+    const float apart = float(samples.size() - 1) / float(size);
+    for (size_t i = 0; i < sizes.size(); i++) {
+        const float best = bestQuality(samples, float(i * rateTexel) * apart, float(std::min((i + 1) * rateTexel, size)) * apart);
+        sizes[i] = best > 0.5f ? 0 : best > 0.25f ? 1 : 2;
+    }
+    return sizes;
+}
+
+}  // namespace
+
+@implementation AdrenoRateMap
+
+- (instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLRasterizationRateMapDescriptor *)descriptor {
+    if (!(self = [super initWithDevice:device descriptor:descriptor])) return nil;
+    MTLRasterizationRateLayerDescriptor *layer = [descriptor layerAtIndex:0];
+    const MTLSize samples = layer.sampleCount, screen = descriptor.screenSize;
+    if (descriptor.layerCount != 1 || !samples.width || !samples.height || !screen.width || !screen.height) {
+        logRefusal([NSString stringWithFormat:@"a rasterization rate map of %lu layers, for %lu by %lu pixels", descriptor.layerCount, screen.width,
+                                              screen.height]);
+        return nil;
+    }
+    const std::vector<uint8_t> across = fragmentSizes({layer.horizontalSampleStorage, samples.width}, screen.width);
+    const std::vector<uint8_t> down = fragmentSizes({layer.verticalSampleStorage, samples.height}, screen.height);
+    MTLTextureDescriptor *rates = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Uint width:across.size() height:down.size()
+                                                                                 mipmapped:NO];
+    rates.usage = MTLTextureUsageRenderTarget;
+    const NSUInteger alignment = device->_gpu->limits.linearTextureAlignment, row = (across.size() + alignment - 1) / alignment * alignment;
+    id<MTLBuffer> texels = [device newBufferWithLength:row * down.size() options:MTLResourceStorageModeShared];
+    if (!(_rates = (AdrenoTexture *)[texels newTextureWithDescriptor:rates offset:0 bytesPerRow:row])) return nil;
+    for (size_t y = 0; y < down.size(); y++)
+        for (size_t x = 0; x < across.size(); x++) {
+            // The GPU has no fragments of four pixels by one.
+            const uint8_t width = std::min<uint8_t>(across[x], down[y] + 1), height = std::min<uint8_t>(down[y], across[x] + 1);
+            static_cast<uint8_t *>(texels.contents)[y * row + x] = uint8_t(width << 2 | height);
+        }
+    return self;
+}
+
+- (MTLSize)physicalGranularity { return MTLSizeMake(rateTexel, rateTexel, 0); }
+
+// The functions that map coordinates need nothing of a map that squeezes nothing. But a buffer of no bytes cannot be made.
+- (MTLSizeAndAlign)parameterBufferSizeAndAlign { return {16, 16}; }
+- (void)copyParameterDataToBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset {}
 
 @end

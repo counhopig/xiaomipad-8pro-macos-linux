@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // What the device says it can do. The base class answers a query from the limits and the families below, as it does for Apple's own
 // GPUs; the methods here are the answers in which this GPU or this driver differs.
+#import "CounterSamples.h"
 #import "Texture.h"
 
 #include <algorithm>
@@ -14,8 +15,9 @@ constexpr MTLGPUFamily families[] = {
     MTLGPUFamilyCommon1, MTLGPUFamilyCommon2, MTLGPUFamilyCommon3, MTLGPUFamilyMetal4,
 };
 
-// The Mac family's limits, which the base class has under this number, with the GPU's own in place of a discrete GPU's.
-constexpr NSUInteger macFeatureProfile = 10001;
+// The first number after the Macs' that Metal knows. Those three are for GPUs that get no new features: their shaders reach the compiler
+// translated back to AIR 2.7, without what is newer. What else goes by the number, this device answers itself.
+constexpr NSUInteger macFeatureProfile = 10003;
 
 constexpr uint32_t threadgroupMemory = 32768;          // the A830's cs_shared_mem_size, freedreno_devices.py
 
@@ -43,10 +45,10 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
         .maxFunctionConstantIndices = 65536, .maxComputeThreadgroupMemoryAlignmentBytes = 16, .maxInterpolatedComponents = 124,
         .maxTessellationFactor = 64,
         .maxIndirectBuffers = 500000, .maxIndirectTextures = 500000, .maxIndirectSamplers = 500000, .maxIndirectSamplersPerDevice = 2048,
-        .maxFenceInstances = 32768, .maxViewportCount = 16,
-        .maxVertexAmplificationFactor = 1, .maxVertexAmplificationCount = 1,
+        .maxFenceInstances = 32768, .maxViewportCount = 16, .maxCustomSamplePositions = 8,
+        .maxVertexAmplificationFactor = 2, .maxVertexAmplificationCount = 2,
         .maxTextureBufferWidth = 1 << 27, .maxComputeAttributes = 31,
-        .maxConstantBufferArguments = 31,
+        .maxAccelerationStructureLevels = 32, .maxConstantBufferArguments = 31,
         .maxBufferLength = gpu->limits.maxBufferBytes,
     };
 }
@@ -73,30 +75,35 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (NSUInteger)maxBufferLength { return _gpu->limits.maxBufferBytes; }
 - (NSUInteger)maxThreadgroupMemoryLength { return threadgroupMemory; }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(shader::mostThreads, shader::mostThreads, shader::mostThreads); }
-- (NSUInteger)gpuCoreCount { return 6; }               // shader processors, as Sm8750Gpu.json has them. MPS has no device without a count
+- (NSUInteger)gpuCoreCount { return _gpu->limits.cores; }
 
-- (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4; }
+- (BOOL)supportsTextureSampleCount:(NSUInteger)count { return count == 1 || count == 2 || count == 4 || count == 8; }
 - (BOOL)supportsSampleCount:(NSUInteger)count { return [self supportsTextureSampleCount:count]; }
-- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1; }
-- (BOOL)supportsVertexAmplification { return NO; }
-- (BOOL)supportsRasterizationRateMapWithLayerCount:(NSUInteger)count { return NO; }
-- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point { return NO; }
+- (BOOL)supportsVertexAmplificationCount:(NSUInteger)count { return count == 1 || count == 2; }
+- (BOOL)supportsVertexAmplification { return YES; }
+- (NSUInteger)maxRasterizationRateLayerCount { return 1; }
+// Between draws, dispatches or copies the GPU would have to wait for each before the next.
+- (BOOL)supportsCounterSampling:(MTLCounterSamplingPoint)point { return point == MTLCounterSamplingPointAtStageBoundary; }
+- (NSArray<id<MTLCounterSet>> *)counterSets { return counterSets(); }
 - (BOOL)isDepth24Stencil8PixelFormatSupported { return NO; }
-- (BOOL)areProgrammableSamplePositionsSupported { return NO; }
+- (BOOL)areProgrammableSamplePositionsSupported { return YES; }
 
 // Reading the attachment a fragment is drawn over, which the general pipelines of the compositor are written with.
 - (BOOL)isFramebufferReadSupported { return YES; }
 - (BOOL)supportsProgrammableBlending { return YES; }
 - (BOOL)supportsRasterOrderGroupsColorAttachment { return YES; }
-- (BOOL)areRasterOrderGroupsSupported { return NO; }  // on other memory, which would take a fragment interlock
-// A pass resolves depth and stencil by their first sample.
-- (BOOL)supportsMSAADepthResolveFilter { return NO; }
-- (BOOL)supportsMSAAStencilResolveFilter { return NO; }
-- (BOOL)supportsIndirectStageInRegion { return NO; }
+- (BOOL)areRasterOrderGroupsSupported { return YES; }
+- (BOOL)supportsMSAADepthResolveFilter { return YES; }
+- (BOOL)supportsMSAAStencilResolveFilter { return YES; }
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
+- (BOOL)supportsIndirectTessellation { return YES; }
+- (BOOL)supportsIndirectStageInRegion { return YES; }
+- (BOOL)supportsMeshShaders { return YES; }            // as compute functions in front of the pass, see MeshDraws.h
+- (BOOL)supportsMeshShadersInICB { return NO; }
+- (BOOL)supportsMeshRenderDynamicLibraries { return YES; }
+- (BOOL)requiresMeshShaderEmulation { return NO; }     // Metal's own, which the base class takes any driver to need
 
-// The base class asks an Apple GPU's family for each part of Metal 4. Placement sparse resources, tensors, views in pools and attachments
-// that are mapped late are not here.
+// The base class asks an Apple GPU's family for each part of Metal 4. Planes of a tensor besides its data are not here.
 - (BOOL)supportsMTL4CommandQueue { return YES; }
 - (BOOL)supportsMTL4CommandAllocator { return YES; }
 - (BOOL)supportsMTL4RenderCommandEncoder { return YES; }
@@ -104,6 +111,18 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsMTL4Compiler { return YES; }
 - (BOOL)supportsMTL4PSOSpecialization { return YES; }
 - (BOOL)supportsMTL4Counters { return YES; }
+- (BOOL)supportsMTL4LateBoundRenderTargets { return YES; }
+- (BOOL)supportsMTL4PlacementSparse { return YES; }
+- (BOOL)supportsMTLTextureViewPools { return YES; }
+- (BOOL)supportsTensors { return YES; }
+- (BOOL)supportsMultiPlaneTensors { return NO; }
+- (BOOL)supportsMachineLearningCommandEncoders { return YES; }
+
+// The base class knows the sizes of tiles, and has Apple's GPUs from Apple6 on make sparse resources.
+- (BOOL)supportsPlacementSparse { return YES; }
+- (BOOL)supportsSparseHeaps { return YES; }
+- (BOOL)supportsSparseTextures { return YES; }
+- (BOOL)supportsSparseDepthAttachments { return YES; }
 
 // Memory is one for the CPU and the GPU.
 - (BOOL)hasUnifiedMemory { return YES; }
@@ -112,6 +131,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsNonPrivateDepthStencilTextures { return YES; }
 - (BOOL)supportsSeparateDepthStencil { return YES; }
 - (BOOL)supportsNonPrivateMSAATextures { return YES; }
+- (BOOL)supportsTextureViewMinLOD { return YES; }
 - (BOOL)supportsRenderToLinearTextures { return YES; }
 - (BOOL)supportsBufferWithIOSurface { return YES; }
 // Textures over client memory go through a buffer, whose rows are the client's own.
@@ -121,22 +141,42 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 - (BOOL)supportsASTCTextureCompression { return YES; }
 - (BOOL)supportsNativeHardwareFP16 { return YES; }
 - (BOOL)supportsShaderBarycentricCoordinates { return YES; }
+- (BOOL)supportsPullModelInterpolation { return YES; }
+- (BOOL)supportsAtomicUlongVoidMinMax { return YES; }
 - (BOOL)supportsUnalignedVertexFetch { return YES; }
 // Displays flip only the compositor's eight bit frames, so it must not choose these formats; it draws the layers of others that do, and
 // CAMetalLayer raises an exception for them where the answer is no.
 - (BOOL)supportsExtendedXR10Formats { return strcmp(getprogname(), "WindowServer") != 0; }
 
-// Function pointers, libraries of them and tiles have no counterpart; the system has other code for GPUs without them.
-- (BOOL)supportsDynamicLibraries { return NO; }
+// Libraries of functions. The system has other code for GPUs without them.
+- (BOOL)supportsDynamicLibraries { return YES; }
 - (BOOL)supportsStatefulDynamicLibraries { return NO; }
-- (BOOL)supportsRenderDynamicLibraries { return NO; }
-- (BOOL)supportsFunctionPointers { return NO; }
-- (BOOL)supportsFunctionPointersFromRender { return NO; }
-- (BOOL)supportsRaytracing { return NO; }
-- (BOOL)supportsPrimitiveMotionBlur { return NO; }
-- (BOOL)supportsIndirectTessellation { return NO; }
+- (BOOL)supportsRenderDynamicLibraries { return YES; }
+- (BOOL)supportsFunctionPointers { return YES; }
+- (BOOL)supportsFunctionPointersFromRender { return YES; }
 - (BOOL)supportsPerformanceStateAssertion { return NO; }
 - (BOOL)supportsGPUStatistics { return NO; }
+
+// Ray tracing, if the GPU's intersection unit is on. It has no primitives that move and no curves, and no structure leaves the device.
+- (BOOL)supportsRaytracing { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRaytracingFromRender { return _gpu->limits.rayTracing; }
+- (BOOL)requiresRaytracingEmulation { return NO; }
+- (BOOL)supportsHeapAccelerationStructureAllocation { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingExtendedVertexFormats { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingPerPrimitiveData { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingMatrixLayout { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingIndirectInstanceAccelerationStructureBuild { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingMultiLevelInstancing { return _gpu->limits.rayTracing; }
+- (BOOL)supportsIntersectionFunctionBuffers { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingBuffersFromTables { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingGPUTableUpdateBuffers { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingICBs { return _gpu->limits.rayTracing; }
+- (BOOL)supportsRayTracingDirectIntersectionResultAccess { return _gpu->limits.rayTracing; }
+- (BOOL)supportsPrimitiveMotionBlur { return NO; }
+- (BOOL)supportsRayTracingPerComponentMotionInterpolation { return NO; }
+- (BOOL)supportsRayTracingCurves { return NO; }
+- (BOOL)supportsRayTracingTraversalMetrics { return NO; }
+- (BOOL)supportsRayTracingAccelerationStructureCPUDeserialization { return NO; }
 
 // The bits the system's own drivers report: denormals, infinities, rounding and fused multiplication.
 - (NSUInteger)halfFPConfig { return 0xe; }

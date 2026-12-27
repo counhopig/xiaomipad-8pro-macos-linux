@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "../Gpu.h"
 #include "../expect/OutputMerger.h"
+#include "../expect/Raster.h"
 
 static_assert(MTLBlendFactorOneMinusSource1Alpha == expect::blendFactors - 1 && MTLBlendOperationMax == expect::blendOperations - 1);
 
@@ -274,30 +275,163 @@ fragment Pixel f(Pixel old) { return {float4(0), old.sum + old.coverage}; }
     require(std::ranges::any_of(sums[1], [](const Color &color) { return color[0] > paths; }), @"nothing overlaps");
 }
 
-CASE("blend.raster-order") {
-    if (!device.rasterOrderGroupsSupported) refused(@"rasterOrderGroupsSupported is NO");
-    id<MTLRenderPipelineState> state = pipeline(@R"metal(
-vertex float4 v(uint id [[vertex_id]]) { return cover(id % 3); }
-fragment void f(float4 position [[position]], uint primitive [[primitive_id]],
-                texture2d<uint, access::read_write> history [[texture(0), raster_order_group(0)]]) {
+namespace {
+
+// Draws TRIANGLES over WIDTH x HEIGHT pixels, each fragment of which reads a word of its pixel's and writes it back changed by the triangle's
+// number: what is left in a buffer or a texture tells the order of all of them, and each read that misses a write loses one. With COLOR the
+// pass has an attachment, that is drawn in tiles where it does not fit into one.
+std::vector<uint32_t> historyOf(const std::vector<Float2> &corners, NSUInteger width, NSUInteger height, bool inTexture, bool color, bool ordered) {
+    NSString *chosen = [NSString stringWithFormat:@"#define IN_TURN %s\n#define IN_TEXTURE %d\n", ordered ? "raster_order_group(0)" : "", inTexture];
+    MTLRenderPipelineDescriptor *descriptor = renderDescriptor(library([chosen stringByAppendingString:@R"metal(
+vertex float4 v(uint id [[vertex_id]], constant float2 *corners [[buffer(0)]], constant float2 &extent [[buffer(1)]]) { return place(corners[id], extent); }
+#if IN_TEXTURE
+fragment float4 f(float4 position [[position]], uint number [[primitive_id]], texture2d<uint, access::read_write> history [[texture(0), IN_TURN]]) {
     uint2 at = uint2(position.xy);
-    history.write(uint4(history.read(at).x * 3 + primitive), at);
+    history.write(uint4(history.read(at).x * 3 + number + 1), at);
+    return float4(number);
 }
-)metal", ^(MTLRenderPipelineDescriptor *descriptor) { descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid; });
-    id<MTLTexture> history = texture(textureDescriptor(MTLPixelFormatR32Uint, 64, 64, anyUse));
-    std::vector<uint32_t> ones(64 * 64, 1);
-    fill(history, ones.data(), 4);
-    MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-    pass.renderTargetWidth = pass.renderTargetHeight = 64;
+#else
+fragment float4 f(float4 position [[position]], uint number [[primitive_id]], device uint *history [[buffer(0), IN_TURN]],
+                  constant float2 &extent [[buffer(1)]]) {
+    device uint &one = history[uint(position.y) * uint(extent.x) + uint(position.x)];
+    one = one * 3 + number + 1;
+    return float4(number);
+}
+#endif
+)metal"]));
+    if (!color) descriptor.colorAttachments[0].pixelFormat = MTLPixelFormatInvalid;
+    id<MTLRenderPipelineState> state = pipeline(descriptor);
+    id<MTLBuffer> words = buffer(width * height * 4);
+    id<MTLTexture> image = texture(textureDescriptor(MTLPixelFormatR32Uint, width, height, anyUse));
+    fill(image, words.contents, 4);
+    MTLRenderPassDescriptor *pass = color ? passTo(target(width, height)) : [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.renderTargetWidth = width;
+    pass.renderTargetHeight = height;
     pass.defaultRasterSampleCount = 1;
+    const Float2 extent = {float(width), float(height)};
     render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
         [encoder setRenderPipelineState:state];
-        [encoder setFragmentTexture:history atIndex:0];
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:10 * 3];
+        [encoder setVertexBuffer:buffer(corners) offset:0 atIndex:0];
+        [encoder setVertexBytes:&extent length:sizeof extent atIndex:1];
+        [encoder setFragmentBytes:&extent length:sizeof extent atIndex:1];
+        [encoder setFragmentBuffer:words offset:0 atIndex:0];
+        [encoder setFragmentTexture:image atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:corners.size()];
     });
-    uint32_t want = 1;
-    for (uint32_t i = 0; i < 10; i++) want = want * 3 + i;
-    std::vector<uint32_t> left = read<uint32_t>(history);
-    for (size_t i = 0; i < left.size(); i++)
-        require(left[i] == want, @"(%zu, %zu) is %u, not %u: overlapping primitives ran out of order", i % 64, i / 64, left[i], want);
+    if (inTexture) return read<uint32_t>(image);
+    return {contents<uint32_t>(words), contents<uint32_t>(words) + width * height};
+}
+
+}  // namespace
+
+CASE("blend.raster-order", 60) {
+    if (!device.rasterOrderGroupsSupported) refused(@"rasterOrderGroupsSupported is NO");
+    // Triangles of all sizes across a small picture; and large ones across one of several tiles, 32 MB of colour.
+    std::mt19937 random(31);
+    std::vector<Float2> scattered, whole;
+    for (int i = 0; i < 400 * 3; i++) scattered.push_back({float(random() % 640) / 4 - 16, float(random() % 640) / 4 - 16});
+    for (int i = 0; i < 24; i++) whole.insert(whole.end(), {{0, 0}, {4096, 0}, {0, 2048}});
+    const struct Scene {
+        const std::vector<Float2> &corners;
+        NSUInteger width, height;
+    } scenes[] = {{scattered, 128, 128}, {whole, 2048, 1024}};
+    for (const Scene &scene : scenes) {
+        std::vector<uint32_t> want(scene.width * scene.height);
+        for (size_t number = 0; number < scene.corners.size() / 3; number++) {
+            expect::Triangle triangle;
+            for (size_t i = 0; i < 3; i++) triangle[i] = {scene.corners[number * 3 + i][0], scene.corners[number * 3 + i][1]};
+            for (size_t i = 0; i < want.size(); i++)
+                if (covers(triangle, {double(i % scene.width) + 0.5, double(i / scene.width) + 0.5})) want[i] = want[i] * 3 + uint32_t(number) + 1;
+        }
+        for (bool inTexture : {false, true})
+            for (bool color : {false, true})
+                for (bool ordered : {false, true}) {
+                    const std::vector<uint32_t> got = historyOf(scene.corners, scene.width, scene.height, inTexture, color, ordered);
+                    size_t wrong = 0;
+                    for (size_t i = 0; i < want.size(); i++) wrong += got[i] != want[i];
+                    NSString *what = [NSString stringWithFormat:@"%lux%lu, in a %@, with%@ an attachment", scene.width, scene.height,
+                                                                inTexture ? @"texture" : @"buffer", color ? @"" : @"out"];
+                    if (ordered) expect(!wrong, @"%@: %zu of %zu pixels ran out of order", what, wrong, want.size());
+                    else NSLog(@"%@: %zu pixels go wrong without an order", what, wrong);          // none would mean that this shows nothing
+                }
+    }
+}
+
+CASE("blend.copied-while-drawn", 60) {
+    // As Core Animation rounds corners: a fragment function that only reads its attachment writes that to a texture, the next draw covers
+    // the place, and one that reads the attachment as well puts the corners back from the texture, each fragment from where the copy's at
+    // its pixel wrote. The next pass reads the texture too.
+    NSString *source = @R"metal(
+vertex float4 v(uint id [[vertex_id]], constant float2 *corners [[buffer(0)]], constant float2 &extent [[buffer(1)]]) { return place(corners[id], extent); }
+float4 painted(uint2 at) { return float4(at.x % 251, at.y % 241, (at.x + at.y) % 239, 255) / 255; }
+fragment float4 paint(float4 position [[position]]) { return painted(uint2(position.xy)); }
+fragment float4 cover(float4 position [[position]]) { return 1; }
+fragment void copy(float4 position [[position]], float4 below [[color(0)]], texture2d<float, access::write> to [[texture(3), raster_order_group(0)]],
+                   constant int2 &by [[buffer(0)]]) {
+    to.write(below, uint2(int2(position.xy) + by));
+}
+fragment float4 back(float4 position [[position]], float4 below [[color(0)]], texture2d<float> from [[texture(3)]], constant int2 &by [[buffer(0)]]) {
+    return mix(below, from.read(uint2(int2(position.xy) + by)), 0.5);
+}
+fragment float4 show(float4 position [[position]], texture2d<float> from [[texture(0)]]) { return from.read(uint2(position.xy)); }
+)metal";
+    id<MTLLibrary> functions = library(source);
+    const auto drawing = [&](NSString *name, MTLPixelFormat format) {
+        MTLRenderPipelineDescriptor *descriptor = [MTLRenderPipelineDescriptor new];
+        descriptor.vertexFunction = function(functions, @"v");
+        descriptor.fragmentFunction = function(functions, name);
+        descriptor.colorAttachments[0].pixelFormat = format;
+        return pipeline(descriptor);
+    };
+    const struct Scene {
+        NSUInteger width, height;
+        float left, top, right, bottom;                    // of what is copied
+        int x, y;                                          // how far away it is written
+    } scenes[] = {{256, 128, 5, 3, 151, 61, 0, 0}, {256, 128, 37, 18, 202, 111, -30, -11}, {2400, 1500, 33, 21, 2303, 1407, 0, 0},
+                  {2400, 1500, 415, 301, 1933, 702, 7, 5}};
+    for (MTLPixelFormat format : {MTLPixelFormatBGRA8Unorm, MTLPixelFormatRGBA16Float})
+        for (const Scene &scene : scenes)
+            for (bool cleared : {false, true}) {
+                id<MTLRenderPipelineState> paint = drawing(@"paint", format), copy = drawing(@"copy", format), cover = drawing(@"cover", format);
+                id<MTLRenderPipelineState> back = drawing(@"back", format), show = drawing(@"show", MTLPixelFormatRGBA32Float);
+                id<MTLTexture> picture = target(scene.width, scene.height, format), shown = target(scene.width, scene.height);
+                id<MTLTexture> copied = texture(textureDescriptor(format, scene.width, scene.height, anyUse));
+                const Float2 extent = {float(scene.width), float(scene.height)};
+                const auto rectangle = [&](id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineState> state, float x0, float y0, float x1, float y1) {
+                    const Float2 corners[] = {{x0, y0}, {x1, y0}, {x0, y1}, {x1, y1}};
+                    [encoder setRenderPipelineState:state];
+                    [encoder setVertexBytes:corners length:sizeof corners atIndex:0];
+                    [encoder setVertexBytes:&extent length:sizeof extent atIndex:1];
+                    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+                };
+                submit(^(id<MTLCommandBuffer> commands) {
+                    if (cleared) [[commands renderCommandEncoderWithDescriptor:passTo(copied, MTLClearColorMake(0, 1, 0, 1))] endEncoding];
+                    id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:passTo(picture)];
+                    rectangle(encoder, paint, 0, 0, extent[0], extent[1]);
+                    const int by[] = {scene.x, scene.y};
+                    [encoder setFragmentBytes:by length:sizeof by atIndex:0];
+                    [encoder setFragmentTexture:copied atIndex:3];
+                    rectangle(encoder, copy, scene.left, scene.top, scene.right, scene.bottom);
+                    rectangle(encoder, cover, scene.left, scene.top, scene.right, scene.bottom);
+                    rectangle(encoder, back, scene.left, scene.top, scene.right, scene.bottom);
+                    [encoder endEncoding];
+                    encoder = [commands renderCommandEncoderWithDescriptor:passTo(shown)];
+                    [encoder setFragmentTexture:copied atIndex:0];
+                    rectangle(encoder, show, 0, 0, extent[0], extent[1]);
+                    [encoder endEncoding];
+                });
+                const std::vector<Color> kept = colors(shown), drawn = colors(picture);
+                size_t lost = 0, wrong = 0;
+                for (int y = 0; y < int(scene.height); y++)
+                    for (int x = 0; x < int(scene.width); x++) {
+                        const bool inside = x + 0.5 > scene.left && x + 0.5 < scene.right && y + 0.5 > scene.top && y + 0.5 < scene.bottom;
+                        const Color painted = {x % 251 / 255.f, y % 241 / 255.f, (x + y) % 239 / 255.f, 1};
+                        const Color want = inside ? Color{(1 + painted[0]) / 2, (1 + painted[1]) / 2, (1 + painted[2]) / 2, 1} : painted;
+                        const Color &got = drawn[y * scene.width + x];
+                        if (!near(got, want, 0.004) && !wrong++) mismatch(@"(%d, %d) is %@, not %@", x, y, text(got), text(want));
+                        if (inside && !near(kept[(y + scene.y) * scene.width + x + scene.x], painted, 0.002)) lost++;
+                    }
+                expect(!wrong && !lost, @"%s %lux%lu, %@: %zu pixels are wrong, and %zu of the copy", formatOf(format).name, scene.width, scene.height,
+                       cleared ? @"cleared" : @"new", wrong, lost);
+            }
 }

@@ -51,6 +51,16 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
     return memory;
 }
 
++ (instancetype)allocateAddresses:(NSUInteger)bytes tracked:(bool)tracked device:(AdrenoDevice *)device {
+    AdrenoMemory *memory = [[self alloc] initWithDevice:device tracked:tracked];
+    if (!adreno::allocate(device->_gpu, bytes, adreno::pageBytes, adreno::Storage::Sparse, &memory->_allocation)) {
+        logRefusal([NSString stringWithFormat:@"%lu bytes of addresses for a sparse resource", bytes]);
+        return nil;
+    }
+    memory->_sparse = true;
+    return memory;
+}
+
 + (instancetype)noneYetOn:(AdrenoDevice *)device {
     AdrenoMemory *memory = [[self alloc] initWithDevice:device tracked:true];
     memory->_memoryless = true;
@@ -94,15 +104,15 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
     if (!_allocation.memory) return;
     adreno::free(_device->_gpu, _allocation);
     if (_surface) CFRelease(_surface);
-    else if (!_bytes) _device->_allocatedBytes -= _allocation.bytes;
+    else if (!_bytes && !_sparse) _device->_allocatedBytes -= _allocation.bytes;
     if (_deallocator) _deallocator(_bytes, _length);
 }
 
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state {
     static_assert(MTLPurgeableStateVolatile - MTLPurgeableStateNonVolatile == int(adreno::Purgeable::Volatile) &&
                   MTLPurgeableStateEmpty - MTLPurgeableStateNonVolatile == int(adreno::Purgeable::Empty));
-    // Pages that are not the driver's are never taken away, nor those that the next memoryless texture will use.
-    if (_surface || _bytes || _memoryless) return MTLPurgeableStateNonVolatile;
+    // Pages that are not the driver's are never taken away, nor those that the next memoryless texture will use, nor a sparse one's.
+    if (_surface || _bytes || _memoryless || _sparse) return MTLPurgeableStateNonVolatile;
     if (state == MTLPurgeableStateKeepCurrent) {
         if (_purgeable != MTLPurgeableStateVolatile) return _purgeable;     // only what is volatile changes by itself
         state = MTLPurgeableStateVolatile;

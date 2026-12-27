@@ -70,6 +70,9 @@ constexpr Entry entries[] = {
     texel(MTLPixelFormatBGRA10_XR_sRGB, VK_FORMAT_R16G16B16A16_SFLOAT, 0),
     texel(RGB10A8_2P_XR10, VK_FORMAT_R16G16B16A16_SFLOAT, 0),
     texel(RGB10A8_2P_XR10_sRGB, VK_FORMAT_R16G16B16A16_SFLOAT, 0),
+    // RenderBox draws to these for an opaque layer. The second has the curve that the first lacks: QuartzCore reads both as the first.
+    texel(RGB8_444_2P, VK_FORMAT_R8G8B8A8_UNORM, 0),
+    texel(YCBCR8_444_2P_sRGB, VK_FORMAT_R16G16B16A16_SFLOAT, 0),
     texel(MTLPixelFormatRG32Uint, VK_FORMAT_R32G32_UINT, 8, Values::Unsigned),
     texel(MTLPixelFormatRG32Sint, VK_FORMAT_R32G32_SINT, 8, Values::Signed),
     texel(MTLPixelFormatRG32Float, VK_FORMAT_R32G32_SFLOAT, 8),
@@ -257,6 +260,53 @@ shader::TextureCodes decoding(const Coded &coded, YCbCrMatrix matrix, bool fullR
         codes.alpha[1] = 0;
     }
     return codes;
+}
+
+namespace {
+
+// sRGB's curve, which goes on below black as its mirror image.
+float toLinear(float value) {
+    const float size = fabsf(value);
+    return copysignf(size <= 0.04045f ? size / 12.92f : powf((size + 0.055f) / 1.055f, 2.4f), value);
+}
+float fromLinear(float value) {
+    const float size = fabsf(value);
+    return copysignf(size <= 0.0031308f ? size * 12.92f : 1.055f * powf(size, 1 / 2.4f) - 0.055f, value);
+}
+
+}  // namespace
+
+void decode(const Coded &coded, const char *codes, __fp16 (&color)[4]) {
+    uint32_t channels[4] = {0, 0, 0, 894};
+    if (coded.codes == Codes::ExtendedWords) {
+        uint16_t words[4];
+        memcpy(words, codes, sizeof words);
+        for (int channel = 0; channel < 4; channel++) channels[channel] = words[channel < 3 ? 2 - channel : 3] >> 6;
+    } else {
+        uint32_t packed;
+        memcpy(&packed, codes, sizeof packed);
+        for (int channel = 0; channel < 3; channel++) channels[channel] = packed >> 10 * (2 - channel) & 1023;
+    }
+    for (int channel = 0; channel < 4; channel++) {
+        const float value = (float(channels[channel]) - 384) / 510;
+        color[channel] = coded.srgb && channel < 3 ? toLinear(value) : value;
+    }
+}
+
+void encode(const Coded &coded, const __fp16 (&color)[4], char *codes) {
+    uint32_t channels[4];
+    for (int channel = 0; channel < 4; channel++) {
+        const float value = coded.srgb && channel < 3 ? fromLinear(color[channel]) : color[channel];
+        channels[channel] = uint32_t(lrintf(std::clamp(value * 510 + 384, 0.0f, 1023.0f)));
+    }
+    if (coded.codes == Codes::ExtendedWords) {
+        uint16_t words[4];
+        for (int channel = 0; channel < 4; channel++) words[channel < 3 ? 2 - channel : 3] = uint16_t(channels[channel] << 6);
+        memcpy(codes, words, sizeof words);
+    } else {
+        const uint32_t packed = channels[2] | channels[1] << 10 | channels[0] << 20 | 3u << 30;
+        memcpy(codes, &packed, sizeof packed);
+    }
 }
 
 VkFormatFeatureFlags2 features(VkPhysicalDevice physical, VkFormat format) {

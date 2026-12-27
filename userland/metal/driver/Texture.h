@@ -8,15 +8,18 @@
 NS_ASSUME_NONNULL_BEGIN
 
 @class AdrenoBuffer;
+class SparseTiles;
 
 // What a client asked for, or what a view shows.
 struct TextureShape {
     MTLTextureType type;
     MTLPixelFormat pixelFormat;
     NSUInteger width, height, depth, levels, samples, layers;
+    NSUInteger tileBytes;                              // of a sparse texture, or zero
     MTLTextureUsage usage;
     MTLTextureSwizzleChannels swizzle;
     BOOL optimizedContents;
+    float minLOD;                                      // of a view, in levels of its texture
 
     bool isCube() const { return type == MTLTextureTypeCube || type == MTLTextureTypeCubeArray; }
     NSUInteger faces() const { return isCube() ? 6 : 1; }
@@ -41,6 +44,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
     bool _shadersWrite;                                // through slots of their own; else such writes are lost
     bool _copied;                                      // it or its second plane is a copy, see refreshIn: and writeBackIn:
     AdrenoTexture *_Nullable _second;                  // the second plane, of a video frame or of alpha
+    std::shared_ptr<SparseTiles> _sparse;              // of _image, null for one with memory of its own
 }
 - (nullable instancetype)initWithDevice:(AdrenoDevice *)device descriptor:(MTLTextureDescriptor *)descriptor;
 - (nullable instancetype)initWithBuffer:(AdrenoBuffer *)buffer
@@ -55,6 +59,7 @@ TextureShape shapeOf(MTLTextureDescriptor *);
 @property (nonatomic, readonly) MTLSizeAndAlign imageSize;
 + (MTLSizeAndAlign)imageSizeOf:(MTLTextureDescriptor *)descriptor device:(AdrenoDevice *)device;
 
+- (std::vector<adreno::Tile>)tilesOf:(const MTLRegion &)region level:(NSUInteger)level slice:(NSUInteger)slice;    // see SparseTiles::within
 // Before a pass uses the texture: false when there is no memory for it.
 - (bool)findMemory;
 - (bool)isMemoryless;                                  // with memory that goes to the next such texture, see takeMemoryless:

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "CommandBuffer.h"
+#import "AccelerationEncoder.h"
 #import "BlitEncoder.h"
 #import "ComputeEncoder.h"
 #import "Events.h"
 #import "ParallelRenderEncoder.h"
 #import "RenderEncoder.h"
+#import "ResourceStateEncoder.h"
 
 @implementation AdrenoCommandBuffer {
     AdrenoDevice *__unsafe_unretained _device;
@@ -63,15 +65,19 @@
 
 // ---- encoders
 
-- (id<MTLBlitCommandEncoder>)blitCommandEncoder { return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self]; }
-- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor { return self.blitCommandEncoder; }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder { return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self samples:PassSamples()]; }
+- (id<MTLBlitCommandEncoder>)blitCommandEncoderWithDescriptor:(MTLBlitPassDescriptor *)descriptor {
+    return [[AdrenoBlitEncoder alloc] initWithCommandBuffer:self samples:PassSamples(*_recording, descriptor)];
+}
 
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type {
-    return [[AdrenoComputeEncoder alloc] initWithCommandBuffer:self dispatchType:type];
+    return [[AdrenoComputeEncoder alloc] initWithCommandBuffer:self dispatchType:type samples:PassSamples()];
 }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoder { return [self computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial]; }
 - (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDescriptor:(MTLComputePassDescriptor *)descriptor {
-    return [self computeCommandEncoderWithDispatchType:descriptor.dispatchType];
+    return [[AdrenoComputeEncoder alloc] initWithCommandBuffer:self
+                                                  dispatchType:descriptor.dispatchType
+                                                       samples:PassSamples(*_recording, descriptor)];
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)descriptor {
@@ -82,12 +88,13 @@
 }
 
 - (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder {
-    _recording->fail(@"resourceStateCommandEncoder: this GPU has no sparse textures");
-    return nil;
+    return [[AdrenoResourceStateEncoder alloc] initWithCommandBuffer:self samples:PassSamples()];
+}
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoderWithDescriptor:(MTLResourceStatePassDescriptor *)descriptor {
+    return [[AdrenoResourceStateEncoder alloc] initWithCommandBuffer:self samples:PassSamples(*_recording, descriptor)];
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoder {
-    _recording->fail(@"accelerationStructureCommandEncoder: this GPU has no ray tracing");
-    return nil;
+    return [[AdrenoAccelerationEncoder alloc] initWithCommandBuffer:self];
 }
 - (id<MTLAccelerationStructureCommandEncoder>)accelerationStructureCommandEncoderWithDescriptor:
     (MTLAccelerationStructurePassDescriptor *)descriptor {

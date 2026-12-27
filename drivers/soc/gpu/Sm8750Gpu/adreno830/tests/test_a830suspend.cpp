@@ -161,10 +161,10 @@ static void testFromP0()
     gPower.noteTouch();
     runFor(3000);
     CHECK(gOps.calls.empty() && gHw.log.size()==logged && gPower.phase()==A830PowerSlumber);
-    CHECK(gPower.wake(A830WakeTouch)==A830ReturnNotResponding);
-    CHECK(gPower.wake(A830WakeExplicit)==A830ReturnNotResponding);
+    CHECK(gPower.wake(A830WakeTouch)==kIOReturnNotResponding);
+    CHECK(gPower.wake(A830WakeExplicit)==kIOReturnNotResponding);
     const uint64_t before=gEnv.now;
-    CHECK(gPower.acquire()==A830ReturnNotResponding && gPower.holders()==0 && gOps.calls.empty());
+    CHECK(gPower.acquire()==kIOReturnNotResponding && gPower.holders()==0 && gOps.calls.empty());
     CHECK(gEnv.now-before>=5000ull*1000000 && gEnv.now-before<5100ull*1000000 && !gEnv.locked);
     CHECK(!gPower.accessBegin(false));
     /* A second suspend while shut and asleep: nothing more. */
@@ -211,7 +211,7 @@ static void testRefusals()
     boot(A830PowerConfig{});
     gPower.markLost();
     const uint64_t at=gEnv.now;
-    CHECK(gPower.suspend(&info)==A830ReturnNotResponding);
+    CHECK(gPower.suspend(&info)==kIOReturnNotResponding);
     CHECK(gOps.calls.empty());
     CHECK(!gPower.suspended());
     CHECK(gEnv.now==at);
@@ -261,7 +261,7 @@ static void testFromSlumber()
     /* A failed wake at the resume: the recovery, as for any wake. */
     gOps.calls.clear();
     gOps.fail["gmuStart"]=kIOReturnTimeout;
-    CHECK(gPower.resume(true,nullptr)==A830ReturnNotResponding);
+    CHECK(gPower.resume(true,nullptr)==kIOReturnNotResponding);
     CHECK(gSinkCause==A830FaultWake);
     CHECK(gPower.phase()==A830PowerRecovering);
     CHECK(!gPower.suspended());

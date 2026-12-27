@@ -27,6 +27,7 @@ public:
     }
 
     std::map<uint32_t, uint32_t> registers;
+    uint32_t passes = CP_SET_DRAW_STATE__0_GMEM;       // whose draw states to run
 
 private:
     static const uint32_t *words(uint64_t iova, uint32_t dwords) {
@@ -61,6 +62,7 @@ private:
                 const bool calls = packet.opcode == CP_INDIRECT_BUFFER, chains = packet.opcode == CP_INDIRECT_BUFFER_CHAIN;
                 if (!calls && !chains) {
                     execute(packet);
+                    if (packet.opcode == CP_COND_REG_EXEC && isOff(packet.payload[0])) at += packet.payload[1];
                     continue;
                 }
                 visit(packet);
@@ -78,20 +80,33 @@ private:
         }
     }
 
+    bool isOff(uint32_t condition) const {
+        const uint32_t predicate = (condition & CP_COND_REG_EXEC_0_PRED_BIT__MASK) >> CP_COND_REG_EXEC_0_PRED_BIT__SHIFT;
+        return (condition & CP_COND_REG_EXEC_0_MODE__MASK) == CP_COND_REG_EXEC_0_MODE(PRED_TEST) && off >> predicate & 1;
+    }
+
     void execute(const Packet &packet) {
         const auto &p = packet.payload;
         auto address = [&](size_t i) { return p[i] | uint64_t(p[i + 1]) << 32; };
         if (packet.opcode == CP_DRAW_INDX_OFFSET || packet.opcode == CP_DRAW_INDIRECT_MULTI || packet.opcode == CP_DRAW_AUTO)
-            for (const auto &[group, state] : std::exchange(waiting, {}))
-                run(state.first, state.second, 4);
+            for (const auto &[group, state] : std::exchange(waiting, {})) {
+                if (state.passes & passes && (state.dirty || !ran.contains(group) || ran[group] != state.packets)) run(state.packets.first, state.packets.second, 4);
+                ran[group] = state.packets;
+            }
         visit(packet);
         switch (packet.opcode) {
         case CP_SET_DRAW_STATE:                        // which waits for the next draw
             for (size_t i = 0; i + 2 < p.size(); i += 3) {
                 const uint32_t group = (p[i] & CP_SET_DRAW_STATE__0_GROUP_ID__MASK) >> CP_SET_DRAW_STATE__0_GROUP_ID__SHIFT;
-                if (p[i] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) waiting.clear();
-                else if (const uint32_t count = p[i] & 0xffff; count && !(p[i] & CP_SET_DRAW_STATE__0_DISABLE)) waiting[group] = {address(i + 1), count};
-                else waiting.erase(group);
+                if (p[i] & CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS) {
+                    waiting.clear();
+                    ran.clear();
+                } else if (const uint32_t count = p[i] & 0xffff; count && !(p[i] & CP_SET_DRAW_STATE__0_DISABLE)) {
+                    waiting[group] = {{address(i + 1), count}, p[i], bool(p[i] & CP_SET_DRAW_STATE__0_DIRTY)};
+                } else {
+                    waiting.erase(group);
+                    ran.erase(group);
+                }
             }
             break;
         case CP_MEM_TO_MEM: {
@@ -105,6 +120,17 @@ private:
             memcpy(const_cast<uint32_t *>(words(address(1), wide ? 2 : 1)), &sum, wide ? 8 : 4);
             break;
         }
+        case CP_COND_WRITE5:
+            if (p[0] == (CP_COND_WRITE5_0_FUNCTION(WRITE_GE) | CP_COND_WRITE5_0_POLL(POLL_MEMORY) | CP_COND_WRITE5_0_WRITE_MEMORY) &&
+                *words(address(1), 1) >= p[3])
+                *const_cast<uint32_t *>(words(address(5), 1)) = p[7];
+            break;
+        case CP_REG_TEST:
+            if (p[0] & A6XX_CP_REG_TEST_0_PRED_UPDATE) off = (off & ~p[1]) | (p[1] & ~p[2]);
+            break;
+        case CP_MEM_WRITE:
+            memcpy(const_cast<uint32_t *>(words(address(0), p.size() - 2)), &p[2], 4 * (p.size() - 2));
+            break;
         case CP_CONTEXT_REG_BUNCH:
             for (size_t i = 0; i + 1 < p.size(); i += 2)
                 registers[p[i]] = p[i + 1];
@@ -113,5 +139,14 @@ private:
     }
 
     std::function<void(const Packet &)> visit;
-    std::map<uint32_t, std::pair<uint64_t, uint32_t>> waiting;            // draw states by their group
+    // Draw states by their group. The firmware leaves one out that is what the group had at the draw before, unless it is dirty.
+    using Packets = std::pair<uint64_t, uint32_t>;
+    struct DrawState {
+        Packets packets;
+        uint32_t passes;
+        bool dirty;
+    };
+    std::map<uint32_t, DrawState> waiting;
+    std::map<uint32_t, Packets> ran;
+    uint32_t off = 0;                                  // the predicates known not to be set
 };

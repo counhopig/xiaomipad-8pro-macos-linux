@@ -53,9 +53,10 @@ void check(VkResult result, const char *what) {
 
 // ---- the heap: one array per kind of descriptor that shader_abi.h's single heap holds
 
-enum Kind { Sampled, Storage, Sampler, UniformTexels, StorageTexels, Kinds };
+enum Kind { Sampled, Storage, Sampler, UniformTexels, StorageTexels, Attachments, Kinds };
 constexpr VkDescriptorType kinds[Kinds] = {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
-                                           VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER};
+                                           VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER,
+                                           VK_DESCRIPTOR_TYPE_STORAGE_IMAGE};
 
 struct Heap {
     std::map<std::pair<unsigned, const glsl_type *>, nir_variable *> variables;
@@ -64,7 +65,7 @@ struct Heap {
 nir_deref_instr *descriptor(nir_builder *b, Heap &heap, Kind kind, const glsl_type *type, nir_def *slot) {
     auto &variable = heap.variables[{kind, type}];
     if (!variable) {
-        const bool image = kind == Storage || kind == StorageTexels;
+        const bool image = kind == Storage || kind == StorageTexels || kind == Attachments;
         variable = nir_variable_create(b->shader, image ? nir_var_image : nir_var_uniform, glsl_array_type(type, slots, 0), "heap");
         variable->data.binding = kind;
         if (image) variable->data.image.format = PIPE_FORMAT_NONE;
@@ -101,20 +102,28 @@ bool useSets(nir_builder *b, nir_instr *instruction, void *data) {
         return true;
     }
     static const std::map<nir_intrinsic_op, nir_intrinsic_op> images = {{nir_intrinsic_image_heap_load, nir_intrinsic_image_deref_load},
+                                                                       {nir_intrinsic_image_load, nir_intrinsic_image_deref_load},
+                                                                       {nir_intrinsic_image_store, nir_intrinsic_image_deref_store},
                                                                        {nir_intrinsic_image_heap_store, nir_intrinsic_image_deref_store},
-                                                                       {nir_intrinsic_image_heap_atomic, nir_intrinsic_image_deref_atomic}};
+                                                                       {nir_intrinsic_image_heap_atomic, nir_intrinsic_image_deref_atomic},
+                                                                       {nir_intrinsic_image_heap_atomic_swap, nir_intrinsic_image_deref_atomic_swap}};
     auto it = images.find(op->intrinsic);
     if (it == images.end()) return false;
     const auto dim = nir_intrinsic_image_dim(op);
-    auto base = GLSL_TYPE_UINT;
+    auto base = nir_intrinsic_infos[op->intrinsic].has_dest && op->def.bit_size == 64 ? GLSL_TYPE_UINT64 : GLSL_TYPE_UINT;
     if (nir_intrinsic_has_dest_type(op)) base = nir_get_glsl_base_type_for_nir_type(nir_alu_type(nir_alu_type_get_base_type(nir_intrinsic_dest_type(op)) | 32));
     if (nir_intrinsic_has_src_type(op)) base = nir_get_glsl_base_type_for_nir_type(nir_alu_type(nir_alu_type_get_base_type(nir_intrinsic_src_type(op)) | 32));
     auto *type = glsl_image_type(dim, nir_intrinsic_image_array(op), base);
+    const bool attachment = op->intrinsic == nir_intrinsic_image_load || op->intrinsic == nir_intrinsic_image_store;
     op->intrinsic = it->second;
     if (op->intrinsic == nir_intrinsic_image_deref_store && nir_src_bit_size(op->src[3]) == 16) {         // the software driver takes 32 bits
         nir_def *x = op->src[3].ssa;
         nir_src_rewrite(&op->src[3], base == GLSL_TYPE_FLOAT ? nir_f2f32(b, x) : base == GLSL_TYPE_INT ? nir_i2i32(b, x) : nir_u2u32(b, x));
         nir_intrinsic_set_src_type(op, nir_alu_type(nir_alu_type_get_base_type(nir_intrinsic_src_type(op)) | 32));
+    }
+    if (attachment) {                                  // of the pass that a tile function runs in
+        nir_src_rewrite(&op->src[0], &descriptor(b, heap, Attachments, type, op->src[0].ssa)->def);
+        return true;
     }
     // The compiler names a texture's writable view, which here has the texture's own index in another array.
     nir_def *slot = nir_iadd_imm(b, op->src[0].ssa, -int64_t(shader::writableSlot(0)));
@@ -156,23 +165,36 @@ bool widenOutput(nir_builder *b, nir_intrinsic_instr *store, void *) {
     return true;
 }
 
-// The driver's waves are shorter than Metal's simdgroups of 32. For those, what threads exchange goes through threadgroup memory from BASE
-// on, between barriers. That does where every thread runs: in matrices, which exchange within quads and at constant distances, and in reductions.
-bool exchangeInMemory(nir_builder *b, nir_intrinsic_instr *op, void *base) {
+// The driver's waves are shorter than Metal's simdgroups of 32 and the GPU's waves of 64. For those, what threads exchange goes through
+// threadgroup memory from base on, between barriers. That does where every thread runs: in matrices, which exchange within quads and at
+// constant distances, in reductions and in ballots.
+struct Exchange {
+    unsigned base, threads;
+};
+bool exchangeInMemory(nir_builder *b, nir_intrinsic_instr *op, void *data) {
+    const auto [base, threads] = *static_cast<Exchange *>(data);
     b->cursor = nir_before_instr(&op->instr);
-    nir_def *thread = nir_load_local_invocation_index(b), *other;
+    nir_def *thread = nir_load_local_invocation_index(b), *lane = nir_iand_imm(b, thread, threads - 1), *first = nir_isub(b, thread, lane), *other;
+    auto place = [&, base = base](nir_def *n) { return nir_iadd_imm(b, nir_ishl_imm(b, n, 4), base); };
+    auto wait = [&] { nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared); };
     switch (op->intrinsic) {
-    case nir_intrinsic_load_subgroup_invocation: return nir_def_replace(&op->def, nir_iand_imm(b, thread, 31)), true;
-    case nir_intrinsic_load_subgroup_size: return nir_def_replace(&op->def, nir_imm_int(b, 32)), true;
+    case nir_intrinsic_load_subgroup_invocation: return nir_def_replace(&op->def, lane), true;
+    case nir_intrinsic_load_subgroup_size: return nir_def_replace(&op->def, nir_imm_int(b, threads)), true;
+    case nir_intrinsic_ballot: {
+        nir_store_shared(b, nir_b2i32(b, op->src[0].ssa), place(thread), .align_mul = 16);
+        wait();
+        nir_def *words[4] = {nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 0)};
+        for (unsigned n = 0; n < threads; ++n)
+            words[n / 32] = nir_ior(b, words[n / 32], nir_ishl_imm(b, nir_load_shared(b, 1, 32, place(nir_iadd_imm(b, first, n)), .align_mul = 16), n % 32));
+        wait();
+        return nir_def_replace(&op->def, nir_vec(b, words, 4)), true;
+    }
     case nir_intrinsic_quad_swap_horizontal: other = nir_ixor(b, thread, nir_imm_int(b, 1)); break;
     case nir_intrinsic_shuffle_xor: other = nir_ixor(b, thread, op->src[1].ssa); break;
-    case nir_intrinsic_shuffle_down: other = nir_iand_imm(b, nir_iadd(b, thread, op->src[1].ssa), 31); break;
-    case nir_intrinsic_shuffle_up: other = nir_iand_imm(b, nir_isub(b, thread, op->src[1].ssa), 31); break;
+    case nir_intrinsic_shuffle_down: other = nir_iadd(b, first, nir_iand_imm(b, nir_iadd(b, lane, op->src[1].ssa), threads - 1)); break;
+    case nir_intrinsic_shuffle_up: other = nir_iadd(b, first, nir_iand_imm(b, nir_isub(b, lane, op->src[1].ssa), threads - 1)); break;
     default: return false;
     }
-    if (op->intrinsic == nir_intrinsic_shuffle_down || op->intrinsic == nir_intrinsic_shuffle_up) other = nir_ior(b, nir_iand_imm(b, thread, ~31ull), other);
-    auto place = [&](nir_def *n) { return nir_iadd_imm(b, nir_ishl_imm(b, n, 4), *static_cast<unsigned *>(base)); };
-    auto wait = [&] { nir_barrier(b, .execution_scope = SCOPE_WORKGROUP, .memory_scope = SCOPE_WORKGROUP, .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = nir_var_mem_shared); };
     nir_store_shared(b, op->src[0].ssa, place(thread), .align_mul = 16);
     wait();
     nir_def *received = nir_load_shared(b, op->def.num_components, op->def.bit_size, place(other), .align_mul = 16);
@@ -180,6 +202,10 @@ bool exchangeInMemory(nir_builder *b, nir_intrinsic_instr *op, void *base) {
     nir_def_replace(&op->def, received);
     return true;
 }
+
+}  // namespace
+bool intersectInSoftware(nir_builder *, nir_intrinsic_instr *, void *);        // rays.cpp
+namespace {
 
 nir_shader *loadOne(const void *bytes, size_t size, unsigned simdgroup) {
     static const nir_shader_compiler_options options{};
@@ -191,6 +217,7 @@ nir_shader *loadOne(const void *bytes, size_t size, unsigned simdgroup) {
     nir_lower_explicit_io(nir, nir_var_mem_global, nir_address_format_64bit_global_32bit_offset);
     Heap heap;
     nir_shader_instructions_pass(nir, useSets, nir_metadata_control_flow, &heap);
+    nir_shader_intrinsics_pass(nir, intersectInSoftware, nir_metadata_control_flow, nullptr);
     nir_shader_alu_pass(nir, useCommonOperations, nir_metadata_control_flow, nullptr);
     nir_shader_intrinsics_pass(nir, widenOutput, nir_metadata_control_flow, nullptr);
     nir_foreach_variable_with_modes(v, nir, nir_var_image)
@@ -253,7 +280,7 @@ VkPipelineShaderStageCreateInfo stageInfo(nir_shader *nir, VkShaderStageFlagBits
     return {.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = chain, .stage = stage, .pName = "main"};
 }
 
-void begin(VkPipelineBindPoint point, VkPipeline pipeline, const uint64_t constants[6]) {
+void begin(VkPipelineBindPoint point, VkPipeline pipeline, const uint64_t constants[8]) {
     VkCommandBufferBeginInfo info{.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     CHECK(BeginCommandBuffer(commands, &info));
     vk.CmdBindPipeline(commands, point, pipeline);
@@ -337,8 +364,8 @@ EXPORT void gpu_open() {
     CHECK(AllocateCommandBuffers(device, &cai, &commands));
 }
 
-// A texture of VkImageViewType view at this slot, which also serves as an attachment.
-EXPORT void gpu_texture(uint32_t slot, uint32_t view, uint32_t format, uint32_t width, uint32_t height, uint32_t depth, uint32_t layers, uint32_t levels, uint32_t samples, uint32_t texelBytes) {
+// A texture of VkImageViewType view at this slot, which also serves as an attachment. Its other slots lie APART.
+EXPORT void gpu_texture(uint32_t slot, uint32_t apart, uint32_t view, uint32_t format, uint32_t width, uint32_t height, uint32_t depth, uint32_t layers, uint32_t levels, uint32_t samples, uint32_t texelBytes) {
     Texture &t = textures.at(slot);
     t = {.format = VkFormat(format), .extent = {width, height, depth}, .layers = layers, .levels = levels, .samples = samples, .texelBytes = texelBytes};
     const bool depthFormat = format == VK_FORMAT_D32_SFLOAT || format == VK_FORMAT_D16_UNORM;
@@ -370,7 +397,7 @@ EXPORT void gpu_texture(uint32_t slot, uint32_t view, uint32_t format, uint32_t 
     CHECK(CreateImageView(device, &vci, nullptr, &t.attachment));
     for (; vci.subresourceRange.baseMipLevel < levels; ++vci.subresourceRange.baseMipLevel) {
         CHECK(CreateImageView(device, &vci, nullptr, &info.imageView));
-        describe(0, Storage, slot + vci.subresourceRange.baseMipLevel, kinds[Storage], &info);
+        describe(0, Storage, shader::writableSlot(slot, vci.subresourceRange.baseMipLevel, apart) - shader::writableSlot(0), kinds[Storage], &info);
     }
 }
 
@@ -413,22 +440,28 @@ EXPORT void gpu_sampler(uint32_t slot, const shader::SamplerState *s) {
     describe(0, Sampler, slot, kinds[Sampler], &image);
 }
 
-EXPORT void gpu_dispatch(const void *nir, size_t size, uint64_t record, const uint32_t threads[3], const uint32_t groups[3], uint32_t threadgroupBytes, uint32_t simdgroup) {
+// What a tile function finds as colour attachment INDEX.
+EXPORT void gpu_attach(uint32_t index, uint32_t slot) {
+    const VkDescriptorImageInfo info{VK_NULL_HANDLE, textures.at(slot).attachment, VK_IMAGE_LAYOUT_GENERAL};
+    describe(0, Attachments, index, kinds[Attachments], &info);
+}
+
+EXPORT void gpu_dispatch(const void *nir, size_t size, const uint64_t constants[8], const uint32_t threads[3],
+                         const uint32_t groups[3], uint32_t threadgroupBytes, uint32_t simdgroup) {
     nir_shader *s = load(nir, size, simdgroup).at(0);
     if (s->info.workgroup_size_variable)
         for (int i = 0; i < 3; ++i) s->info.workgroup_size[i] = threads[i];
     s->info.workgroup_size_variable = false;
     s->info.shared_size = std::max(s->info.shared_size, threadgroupBytes);
     if (simdgroup > wave) {
-        unsigned base = align(s->info.shared_size, 16);
-        s->info.shared_size = base + 16 * s->info.workgroup_size[0] * s->info.workgroup_size[1] * s->info.workgroup_size[2];
-        nir_shader_intrinsics_pass(s, exchangeInMemory, nir_metadata_control_flow, &base);
+        Exchange exchange{align(s->info.shared_size, 16), simdgroup};
+        s->info.shared_size = exchange.base + 16 * s->info.workgroup_size[0] * s->info.workgroup_size[1] * s->info.workgroup_size[2];
+        nir_shader_intrinsics_pass(s, exchangeInMemory, nir_metadata_control_flow, &exchange);
     }
     VkPipelineShaderStageNirCreateInfoMESA chain;
     VkComputePipelineCreateInfo info{.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, .stage = stageInfo(s, VK_SHADER_STAGE_COMPUTE_BIT, &chain), .layout = layout};
     VkPipeline pipeline;
     CHECK(CreateComputePipelines(device, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline));
-    const uint64_t constants[6] = {record};
     begin(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline, constants);
     vk.CmdDispatch(commands, groups[0], groups[1], groups[2]);
     finish();
@@ -438,7 +471,7 @@ EXPORT void gpu_dispatch(const void *nir, size_t size, uint64_t record, const ui
 
 // What a draw needs beyond its shaders. Attachments keep what they hold; attribute n is read at offsets[n] of each vertex's data.
 struct Draw {
-    uint64_t constants[6];                             // the push constants
+    uint64_t constants[8];                             // the push constants
     uint32_t vertices, instances, topology;            // VkPrimitiveTopology
     uint32_t width, height, layers, samples;
     int32_t colours[attachments], depth;               // texture slots, or -1

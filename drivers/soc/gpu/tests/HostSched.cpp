@@ -1,13 +1,15 @@
 /* SPDX-License-Identifier: MIT */
-/* Host double of A830Sched.h (ADRENO830_HOST_TEST): the XNU wait-event and thread-call contract on std::thread, written for
+/* Host double of GpuPlatform.h (GPU_HOST_TEST): the XNU wait-event and thread-call contract on std::thread, written for
  * the A830Irq/A830Fence/A830SelfTest tests. Semantics kept from XNU:
- *   - a830AssertWait registers the calling thread on the event with a deadline; a830Wakeup wakes every registered waiter
- *     (also before it blocks, so a830Block then returns at once); a830ClearWait withdraws the registration; a830Block
- *     returns AWAKENED, TIMED_OUT or INTERRUPTED (a830HostAbort, THREAD_ABORTSAFE);
+ *   - GpuAssertWait registers the calling thread on the event with a deadline; GpuWakeup wakes every registered waiter
+ *     (also before it blocks, so GpuBlock then returns at once); GpuClearWait withdraws the registration; GpuBlock
+ *     returns AWAKENED, TIMED_OUT or INTERRUPTED (HostAbort, THREAD_ABORTSAFE);
  *   - thread calls run on one worker each (THREAD_CALL_OPTIONS_ONCE: never concurrently with themselves; an entry while the
  *     call runs makes it run once more afterwards); enter of a pending call returns true; cancel only stops a call that has
- *     not started. Absolute time is steady-clock nanoseconds. */
-#include "A830HostSched.h"
+ *     not started.
+ * Absolute time is nanoseconds that stand still while the host does not run the test: at most Step passes from one reading to the next,
+ * and whoever waits for a deadline reads it more often. A busy host slows a test down and does not change what it sees. */
+#include "HostSched.h"
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
@@ -21,8 +23,8 @@ struct Waiter {
     std::thread::id id;
     void *event=nullptr;
     uint64_t deadline=0;
-    int result=A830WaitAwakened;
-    bool waiting=false,blocked=false,abort=false;
+    int result=GpuWaitAwakened;
+    bool waiting=false,abort=false;
 };
 
 std::mutex &lock() {static std::mutex m;return m;}
@@ -52,90 +54,90 @@ struct Registered {
 };
 Waiter &self() {thread_local Registered registered;return registered.waiter;}
 
-Clock::time_point at(uint64_t abs)
+constexpr uint64_t Step=100000;
+/* Until something changes or the deadline may have come. */
+void waitFor(std::unique_lock<std::mutex> &held,uint64_t deadline)
 {
-    if(abs>uint64_t(INT64_MAX)/2)return Clock::time_point::max();
-    return Clock::time_point(std::chrono::nanoseconds(abs));
+    if(deadline==UINT64_MAX)changed().wait(held);
+    else changed().wait_for(held,std::chrono::nanoseconds(std::min(Step/2,deadline-std::min(deadline,GpuNow()))));
 }
 }
 
-static thread_local uint64_t manualTime;
-void a830HostSetTime(uint64_t ns) {manualTime=ns;}
-void a830HostAdvance(uint64_t ns) {if(manualTime)manualTime+=ns;}
-uint64_t a830Now(void)
+uint64_t GpuNow(void)
 {
-    if(manualTime)return manualTime;
-    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+    static std::mutex reading;
+    static uint64_t last,now=Step;
+    std::lock_guard<std::mutex> g(reading);
+    const uint64_t real=uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+    now+=std::min(real-last,Step);
+    last=real;
+    return now;
 }
-uint64_t a830NsToAbs(uint64_t ns) {return ns;}
-uint64_t a830AbsToNs(uint64_t abs) {return abs;}
+uint64_t GpuNsToAbs(uint64_t ns) {return ns;}
+uint64_t GpuAbsToNs(uint64_t abs) {return abs;}
 
-int a830AssertWait(void *event,uint64_t deadline,bool,bool exact)
+int GpuAssertWait(void *event,uint64_t deadline,bool,bool exact)
 {
     Waiter &w=self();
     std::lock_guard<std::mutex> g(lock());
     gLastExact=exact;
-    if(w.abort) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;return A830WaitInterrupted;}
-    w.event=event;w.deadline=deadline;w.waiting=true;w.result=A830WaitWaiting;
-    return A830WaitWaiting;
+    if(w.abort) {w.abort=false;w.waiting=false;w.result=GpuWaitInterrupted;return GpuWaitInterrupted;}
+    w.event=event;w.deadline=deadline;w.waiting=true;w.result=GpuWaitWaiting;
+    return GpuWaitWaiting;
 }
 
-int a830Block(void)
+int GpuBlock(void)
 {
     Waiter &w=self();
     std::unique_lock<std::mutex> g(lock());
-    w.blocked=true;
     while(w.waiting) {
-        if(w.abort) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;break;}
-        if(a830Now()>=w.deadline) {w.waiting=false;w.result=A830WaitTimedOut;break;}
-        /* A manual clock has no relation to a steady-clock deadline. Only a wake can advance this thread. */
-        if(manualTime)changed().wait(g);
-        else changed().wait_until(g,at(w.deadline));
+        if(w.abort) {w.abort=false;w.waiting=false;w.result=GpuWaitInterrupted;break;}
+        if(GpuNow()>=w.deadline) {w.waiting=false;w.result=GpuWaitTimedOut;break;}
+        waitFor(g,w.deadline);
     }
-    w.blocked=false;
-    return w.result==A830WaitWaiting?A830WaitAwakened:w.result;
+    return w.result==GpuWaitWaiting?GpuWaitAwakened:w.result;
 }
 
-void a830ClearWait(void)
+void GpuClearWait(void)
 {
     Waiter &w=self();
     std::lock_guard<std::mutex> g(lock());
-    w.waiting=false;w.result=A830WaitAwakened;
+    w.waiting=false;w.result=GpuWaitAwakened;
 }
 
-void a830Wakeup(void *event)
+void GpuWakeup(void *event)
 {
     std::lock_guard<std::mutex> g(lock());
     for(Waiter *w:waiters())
-        if(w->waiting && w->event==event) {w->waiting=false;w->result=A830WaitAwakened;}
+        if(w->waiting && w->event==event) {w->waiting=false;w->result=GpuWaitAwakened;}
     changed().notify_all();
 }
 
-void a830HostAbort(std::thread::id thread)
+void HostAbort(std::thread::id thread)
 {
     std::lock_guard<std::mutex> g(lock());
     bool found=false;
     for(Waiter *w:waiters())
         if(w->id==thread) {
             found=true;
-            if(w->waiting) {w->waiting=false;w->result=A830WaitInterrupted;}
+            if(w->waiting) {w->waiting=false;w->result=GpuWaitInterrupted;}
             else w->abort=true;
         }
     if(!found)pendingAborts().push_back(thread);
     changed().notify_all();
 }
 
-unsigned a830HostWaiting(void *event,bool blocked)
+unsigned HostWaiting(void *event)
 {
     std::lock_guard<std::mutex> g(lock());
     unsigned n=0;
-    for(Waiter *w:waiters())if(w->waiting && w->event==event && (!blocked || w->blocked))++n;
+    for(Waiter *w:waiters())if(w->waiting && w->event==event)++n;
     return n;
 }
 
 /* ---- thread calls ---- */
-struct A830Call {
-    A830CallFn function=nullptr;
+struct GpuCall {
+    GpuCallFn function=nullptr;
     void *param0=nullptr;
     bool pending=false,running=false,stop=false;
     uint64_t deadline=0,runs=0;
@@ -143,16 +145,16 @@ struct A830Call {
 };
 
 namespace {
-std::vector<A830Call *> &calls() {static std::vector<A830Call *> v;return v;}
+std::vector<GpuCall *> &calls() {static std::vector<GpuCall *> v;return v;}
 bool gManual=false;
 uint64_t gDelayed=0;
 
-void work(A830Call *call)
+void work(GpuCall *call)
 {
     std::unique_lock<std::mutex> g(lock());
     for(;;) {
-        while(!call->stop && (gManual || !call->pending || a830Now()<call->deadline)) {
-            if(!gManual && call->pending)changed().wait_until(g,at(call->deadline));
+        while(!call->stop && (gManual || !call->pending || GpuNow()<call->deadline)) {
+            if(!gManual && call->pending)waitFor(g,call->deadline);
             else changed().wait(g);
         }
         if(call->stop)return;
@@ -166,9 +168,9 @@ void work(A830Call *call)
 }
 }
 
-A830Call *a830CallAllocate(A830CallFn function,void *param0)
+GpuCall *GpuCallAllocate(GpuCallFn function,void *param0)
 {
-    A830Call *call=new A830Call;
+    GpuCall *call=new GpuCall;
     call->function=function;call->param0=param0;
     {
         std::lock_guard<std::mutex> g(lock());
@@ -178,7 +180,7 @@ A830Call *a830CallAllocate(A830CallFn function,void *param0)
     return call;
 }
 
-bool a830CallEnter(A830Call *call)
+bool GpuCallEnter(GpuCall *call)
 {
     std::lock_guard<std::mutex> g(lock());
     const bool was=call->pending;
@@ -187,7 +189,7 @@ bool a830CallEnter(A830Call *call)
     return was;
 }
 
-bool a830CallEnterDelayed(A830Call *call,uint64_t deadline)
+bool GpuCallEnterDelayed(GpuCall *call,uint64_t deadline)
 {
     std::lock_guard<std::mutex> g(lock());
     const bool was=call->pending;
@@ -196,7 +198,7 @@ bool a830CallEnterDelayed(A830Call *call,uint64_t deadline)
     return was;
 }
 
-bool a830CallCancel(A830Call *call)
+bool GpuCallCancel(GpuCall *call)
 {
     std::lock_guard<std::mutex> g(lock());
     const bool was=call->pending;
@@ -205,32 +207,32 @@ bool a830CallCancel(A830Call *call)
     return was;
 }
 
-void a830SleepUs(uint32_t microseconds) {std::this_thread::sleep_for(std::chrono::microseconds(microseconds));}
-void a830DelayUs(uint32_t microseconds)
+void GpuSleepUs(uint32_t microseconds) {std::this_thread::sleep_for(std::chrono::microseconds(microseconds));}
+void GpuDelayUs(uint32_t microseconds)
 {
     {std::lock_guard<std::mutex> g(lock());gDelayed+=microseconds;}
     std::this_thread::sleep_for(std::chrono::microseconds(microseconds));
 }
 
-void a830HostManualCalls(bool manual)
+void HostManualCalls(bool manual)
 {
     std::lock_guard<std::mutex> g(lock());
     gManual=manual;
     changed().notify_all();
 }
 
-unsigned a830HostRunCalls(bool ignore_deadline)
+unsigned HostRunCalls(bool ignore_deadline)
 {
-    std::vector<A830Call *> due;
+    std::vector<GpuCall *> due;
     {
         std::lock_guard<std::mutex> g(lock());
-        const uint64_t now=a830Now();
-        for(A830Call *call:calls())
+        const uint64_t now=GpuNow();
+        for(GpuCall *call:calls())
             if(call->pending && !call->running && (ignore_deadline || now>=call->deadline)) {
                 call->pending=false;call->running=true;due.push_back(call);
             }
     }
-    for(A830Call *call:due) {
+    for(GpuCall *call:due) {
         call->function(call->param0,nullptr);
         std::lock_guard<std::mutex> g(lock());
         call->running=false;++call->runs;
@@ -239,54 +241,54 @@ unsigned a830HostRunCalls(bool ignore_deadline)
     return unsigned(due.size());
 }
 
-bool a830HostCallPending(A830Call *call)
+bool HostCallPending(GpuCall *call)
 {
     std::lock_guard<std::mutex> g(lock());
     return call->pending || call->running;
 }
 
-uint64_t a830HostCallRuns(A830Call *call)
+uint64_t HostCallRuns(GpuCall *call)
 {
     std::lock_guard<std::mutex> g(lock());
     return call->runs;
 }
 
-bool a830HostCallsIdle(unsigned timeout_ms)
+bool HostCallsIdle(unsigned timeout_ms)
 {
     const Clock::time_point until=Clock::now()+std::chrono::milliseconds(timeout_ms);
     std::unique_lock<std::mutex> g(lock());
     for(;;) {
         bool busy=false;
-        const uint64_t now=a830Now();
-        for(A830Call *call:calls())if(call->running || (call->pending && now>=call->deadline))busy=true;
+        const uint64_t now=GpuNow();
+        for(GpuCall *call:calls())if(call->running || (call->pending && now>=call->deadline))busy=true;
         if(!busy)return true;
         if(Clock::now()>=until)return false;
         changed().wait_until(g,std::min(until,Clock::now()+std::chrono::milliseconds(1)));
     }
 }
 
-void a830HostShutdown(void)
+void HostShutdown(void)
 {
-    std::vector<A830Call *> all;
+    std::vector<GpuCall *> all;
     {
         std::lock_guard<std::mutex> g(lock());
         all=calls();
-        for(A830Call *call:all)call->stop=true;
+        for(GpuCall *call:all)call->stop=true;
         changed().notify_all();
     }
-    for(A830Call *call:all)if(call->worker.joinable())call->worker.join();
+    for(GpuCall *call:all)if(call->worker.joinable())call->worker.join();
     std::lock_guard<std::mutex> g(lock());
-    for(A830Call *call:all)delete call;
+    for(GpuCall *call:all)delete call;
     calls().clear();
 }
 
-uint64_t a830HostDelayed(void)
+uint64_t HostDelayed(void)
 {
     std::lock_guard<std::mutex> g(lock());
     return gDelayed;
 }
 
-bool a830HostLastExact(void)
+bool HostLastExact(void)
 {
     std::lock_guard<std::mutex> g(lock());
     return gLastExact;

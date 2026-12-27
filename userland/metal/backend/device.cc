@@ -16,7 +16,10 @@ static bool makeDevice(Device *d) {
         return false;
 
     // Without robustness: Metal has none, and it costs a bounds check for each access.
-    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptorBuffer = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT};
+    const bool rayTracing = tu_physical_device_from_handle(d->physical)->vk.supported_extensions.KHR_acceleration_structure;
+    VkPhysicalDeviceAccelerationStructureFeaturesKHR structures = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+    VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptorBuffer = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+                                                                    .pNext = rayTracing ? &structures : nullptr};
     VkPhysicalDeviceVulkan14Features v14 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_4_FEATURES, .pNext = &descriptorBuffer};
     VkPhysicalDeviceVulkan13Features v13 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, .pNext = &v14};
     VkPhysicalDeviceVulkan12Features v12 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, .pNext = &v13};
@@ -25,10 +28,12 @@ static bool makeDevice(Device *d) {
     vkGetPhysicalDeviceFeatures2(d->physical, &features);
     features.features.robustBufferAccess = v13.robustImageAccess = v14.pipelineRobustness = false;
 
-    const char *extensions[] = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
+    std::vector<const char *> extensions = {VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME};
+    if (rayTracing)
+        extensions.insert(extensions.end(), {VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME});
     // No Vulkan queue: each Queue has its own.
     const VkDeviceCreateInfo deviceInfo = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = &features,
-                                           .enabledExtensionCount = ARRAY_SIZE(extensions), .ppEnabledExtensionNames = extensions};
+                                           .enabledExtensionCount = uint32_t(extensions.size()), .ppEnabledExtensionNames = extensions.data()};
     return vkCreateDevice(d->physical, &deviceInfo, nullptr, &d->handle) == VK_SUCCESS;
 }
 
@@ -64,8 +69,10 @@ static State *make(io_service_t accelerator) {
     d->limits = {
         .workingSetBytes = info.budget_bytes,
         .maxBufferBytes = std::min(info.max_bo_bytes, uint64_t(1) << 32),   // shaders add 32-bit offsets
+        .cores = info.cores,
         .linearTextureAlignment = 64,                  // fdl6_layout_image, explicit_layout
         .cachedMemory = bool(info.flags & GpuInfoCached),
+        .rayTracing = tu_physical_device_from_handle(d->physical)->vk.supported_extensions.KHR_acceleration_structure,
     };
     return d;
 }
@@ -81,10 +88,12 @@ uint64_t hostTime(const Device *, uint64_t timestamp) {
     return kernel::page()->clock_zero + GpuTicksToNs(timestamp) * host.denom / host.numer;
 }
 
+uint64_t nanoseconds(uint64_t timestamp) { return timestamp == UINT64_MAX ? timestamp : GpuTicksToNs(timestamp); }
+
 uint64_t gpuTime(const Device *, uint64_t hostTime) {
     mach_timebase_info_data_t host;
     mach_timebase_info(&host);
-    return GpuNsToTicks((hostTime - kernel::page()->clock_zero) * host.numer / host.denom);
+    return (hostTime - kernel::page()->clock_zero) * host.numer / host.denom;
 }
 
 bool lost(const Device *) { return kernel::lost(); }

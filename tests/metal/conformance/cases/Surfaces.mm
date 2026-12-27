@@ -20,23 +20,25 @@ IOSurfaceRef surface(NSUInteger width, NSUInteger height, uint32_t format, NSUIn
 
 IOSurfaceRef wordSurface(NSUInteger width, NSUInteger height) { return surface(width, height, 'BGRA', 4); }
 
-// Ten bits of red, green and blue, and alpha in a plane of its own.
-IOSurfaceRef extendedSurface(NSUInteger width, NSUInteger height) {
-    NSUInteger colorRow = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width * 4), alphaRow = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width);
-    NSUInteger alphaAt = IOSurfaceAlignProperty(kIOSurfacePlaneOffset, colorRow * height);
+IOSurfaceRef twoPlanes(NSUInteger width, NSUInteger height, uint32_t format, NSUInteger firstBytes, NSUInteger secondBytes) {
+    const NSUInteger firstRow = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width * firstBytes);
+    const NSUInteger secondRow = IOSurfaceAlignProperty(kIOSurfaceBytesPerRow, width * secondBytes);
+    const NSUInteger secondAt = IOSurfaceAlignProperty(kIOSurfacePlaneOffset, firstRow * height);
     IOSurfaceRef made = IOSurfaceCreate((__bridge CFDictionaryRef)@{
-        (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(height), (id)kIOSurfacePixelFormat: @(uint32_t('b3a8')),
-        (id)kIOSurfaceAllocSize: @(alphaAt + alphaRow * height),
+        (id)kIOSurfaceWidth: @(width), (id)kIOSurfaceHeight: @(height), (id)kIOSurfacePixelFormat: @(format),
+        (id)kIOSurfaceAllocSize: @(secondAt + secondRow * height),
         (id)kIOSurfacePlaneInfo: @[
-            @{(id)kIOSurfacePlaneWidth: @(width), (id)kIOSurfacePlaneHeight: @(height), (id)kIOSurfacePlaneBytesPerElement: @4,
-              (id)kIOSurfacePlaneBytesPerRow: @(colorRow), (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(colorRow * height)},
-            @{(id)kIOSurfacePlaneWidth: @(width), (id)kIOSurfacePlaneHeight: @(height), (id)kIOSurfacePlaneBytesPerElement: @1,
-              (id)kIOSurfacePlaneBytesPerRow: @(alphaRow), (id)kIOSurfacePlaneOffset: @(alphaAt), (id)kIOSurfacePlaneSize: @(alphaRow * height)},
+            @{(id)kIOSurfacePlaneWidth: @(width), (id)kIOSurfacePlaneHeight: @(height), (id)kIOSurfacePlaneBytesPerElement: @(firstBytes),
+              (id)kIOSurfacePlaneBytesPerRow: @(firstRow), (id)kIOSurfacePlaneOffset: @0, (id)kIOSurfacePlaneSize: @(firstRow * height)},
+            @{(id)kIOSurfacePlaneWidth: @(width), (id)kIOSurfacePlaneHeight: @(height), (id)kIOSurfacePlaneBytesPerElement: @(secondBytes),
+              (id)kIOSurfacePlaneBytesPerRow: @(secondRow), (id)kIOSurfacePlaneOffset: @(secondAt), (id)kIOSurfacePlaneSize: @(secondRow * height)},
         ],
     });
-    require(made, @"no surface of colours and alpha");
+    require(made, @"no surface of two planes");
     return made;
 }
+// Ten bits of red, green and blue, and alpha in a plane of its own.
+IOSurfaceRef extendedSurface(NSUInteger width, NSUInteger height) { return twoPlanes(width, height, 'b3a8', 4, 1); }
 constexpr NSUInteger RGB10A8_2P_XR10 = 550;                // which Metal's public header does not name
 
 id<MTLTexture> textureOf(IOSurfaceRef surface, MTLPixelFormat format, NSUInteger plane = 0) {
@@ -438,6 +440,54 @@ fragment float4 f(float4 position [[position]], constant float4 &color [[buffer(
             [encoder endEncoding];
         });
         expectPixels(copied, [NSString stringWithFormat:@"format %lu in a kernel", tested.pixels], stored, 0.006f);
+        CFRelease(made);
+    }
+}
+
+CASE("surface.drawing-components-in-planes") {
+    // The surface of an opaque RenderBox layer: green in one plane, blue and red in the other. The second format blends linear colours.
+    constexpr NSUInteger width = 37, height = 6, components = 542, curved = 523;     // which Metal's public header does not name
+    const Color under = {0.25f, 0.5f, 0.75f, 1}, over = {0.1f, 0.05f, 0.2f, 0.4f};   // with alpha multiplied in
+    const auto encoded = [](float value) { return value <= 0.0031308f ? value * 12.92f : 1.055f * powf(value, 1 / 2.4f) - 0.055f; };
+    for (NSUInteger tested : {components, curved}) {
+        const MTLPixelFormat format = MTLPixelFormat(tested);
+        IOSurfaceRef made = twoPlanes(width, height, '_RB4', 1, 2);
+        id<MTLTexture> image = textureOf(made, format);
+        id<MTLRenderPipelineState> blend = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id); }
+fragment float4 f(float4 position [[position]], constant float4 &color [[buffer(0)]]) {
+    return color + float4(0, 0, floor(position.x) * 0.002, 0);
+}
+)metal", ^(MTLRenderPipelineDescriptor *descriptor) {
+            MTLRenderPipelineColorAttachmentDescriptor *attachment = descriptor.colorAttachments[0];
+            attachment.pixelFormat = format;
+            attachment.blendingEnabled = YES;
+            attachment.destinationRGBBlendFactor = attachment.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        });
+        for (int pass = 0; pass < 2; pass++) {
+            MTLRenderPassDescriptor *onto = passTo(image, MTLClearColorMake(under[0], under[1], under[2], under[3]));
+            if (pass) onto.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            render(onto, ^(id<MTLRenderCommandEncoder> encoder) {
+                [encoder setRenderPipelineState:blend];
+                [encoder setFragmentBytes:&over length:sizeof over atIndex:0];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            });
+        }
+        {
+            Locked bytes(made);
+            for (size_t y = 0; y < height; y++)
+                for (size_t x = 0; x < width; x++) {
+                    int wanted[3];
+                    for (size_t c = 0; c < 3; c++) {
+                        float color = under[c];
+                        for (int pass = 0; pass < 2; pass++) color = over[c] + (c == 2 ? float(x) * 0.002f : 0) + (1 - over[3]) * color;
+                        wanted[c] = int(lrintf((tested == curved ? encoded(color) : color) * 255));
+                    }
+                    const int seen[3] = {bytes.at<uint8_t>(x * 2 + 1, y, 1), bytes.at<uint8_t>(x, y), bytes.at<uint8_t>(x * 2, y, 1)};
+                    for (int c = 0; c < 3; c++)
+                        expect(abs(seen[c] - wanted[c]) <= 2, @"format %lu at %zu, %zu: channel %d is %d, not %d", tested, x, y, c, seen[c], wanted[c]);
+                }
+        }
         CFRelease(made);
     }
 }

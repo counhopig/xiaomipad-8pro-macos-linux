@@ -151,3 +151,83 @@ fragment float4 f() { return 1; }
     expect(!masks[0], @"a vertex is not at a multiple of a fifth");
     for (int row = 0; row < 6; row++) expect(masks[row + 1] == 0x3f, @"row %d of the mesh has the vertices %#x, not all six", row, masks[row + 1]);
 }
+
+CASE("tessellation.the-number-of-control-points") {
+    // A function adds up what the control points of its patch hold, as many as it is told there are.
+    id<MTLLibrary> functions = library(@R"metal(
+struct Corner { float value [[attribute(0)]]; };
+struct Patch { patch_control_point<Corner> corners; };
+struct Out {
+    float4 position [[position]];
+    float2 found [[flat]];
+};
+[[patch(quad, 5)]] vertex Out v(Patch in [[stage_in]], float2 at [[position_in_patch]]) {
+    float sum = 0;
+    for (uint i = 0; i < in.corners.size(); i++) sum += in.corners[i].value;
+    return {place(at * 64, 64), float2(in.corners.size(), sum)};
+}
+fragment float4 f(Out in [[stage_in]]) { return float4(in.found, 0, 1); }
+)metal");
+    MTLRenderPipelineDescriptor *descriptor = renderDescriptor(functions);
+    MTLVertexDescriptor *input = [MTLVertexDescriptor vertexDescriptor];
+    input.attributes[0].format = MTLVertexFormatFloat;
+    input.layouts[0].stride = 4;
+    input.layouts[0].stepFunction = MTLVertexStepFunctionPerPatchControlPoint;
+    descriptor.vertexDescriptor = input;
+    id<MTLRenderPipelineState> state = pipeline(descriptor);
+    id<MTLBuffer> values = buffer(std::vector<float>{1, 2, 4, 8, 16}), factors = halves({1, 1, 1, 1, 1, 1});
+    id<MTLTexture> image = target(8, 8);
+    render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:state];
+        [encoder setVertexBuffer:values offset:0 atIndex:0];
+        [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+        [encoder drawPatches:5 patchStart:0 patchCount:1 patchIndexBuffer:nil patchIndexBufferOffset:0 instanceCount:1 baseInstance:0];
+    });
+    expectPixels(image, @"the patch", ^Color(int, int) { return {5, 31, 0, 1}; });
+}
+
+CASE("tessellation.patches-counted-by-the-gpu") {
+    // A kernel writes the arguments of three draws: patches 1 to 3 of the instances 4 and 5, two patches that an index buffer names, and none.
+    id<MTLLibrary> functions = library(@R"metal(
+struct Out {
+    float4 position [[position]];
+    float2 which [[flat]];
+};
+[[patch(quad, 1)]] vertex Out v(float2 at [[position_in_patch]], uint patch_ [[patch_id]], uint instance [[instance_id]]) {
+    const float2 which = float2(patch_, instance);
+    return {place((which + at) * 8, 64), which};
+}
+fragment float4 f(Out in [[stage_in]]) { return float4(in.which, 0, 1); }
+kernel void run(device uint4 *arguments [[buffer(0)]]) {
+    arguments[1] = uint4(3, 2, 1, 4);                  // patches, instances, the first patch, the first instance
+    arguments[2] = uint4(2, 1, 3, 0);
+    arguments[3] = uint4(0, 1, 0, 0);
+}
+)metal");
+    MTLRenderPipelineDescriptor *descriptor = renderDescriptor(functions);
+    descriptor.tessellationPartitionMode = MTLTessellationPartitionModeInteger;
+    id<MTLRenderPipelineState> state = pipeline(descriptor);
+    id<MTLComputePipelineState> writes = kernel(functions);
+    id<MTLBuffer> arguments = buffer(64, MTLResourceStorageModePrivate), factors = halves({2, 1, 3, 1, 2, 2});
+    id<MTLBuffer> named = buffer(std::vector<uint32_t>{9, 9, 7, 6, 0, 2});
+    id<MTLTexture> image = target(64, 64);
+    submit(^(id<MTLCommandBuffer> work) {
+        id<MTLComputeCommandEncoder> writing = [work computeCommandEncoder];
+        [writing setComputePipelineState:writes];
+        [writing setBuffer:arguments offset:0 atIndex:0];
+        [writing dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+        [writing endEncoding];
+        id<MTLRenderCommandEncoder> encoder = [work renderCommandEncoderWithDescriptor:passTo(image)];
+        [encoder setRenderPipelineState:state];
+        [encoder setTessellationFactorBuffer:factors offset:0 instanceStride:0];
+        [encoder drawPatches:1 patchIndexBuffer:nil patchIndexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:16];
+        [encoder drawPatches:1 patchIndexBuffer:named patchIndexBufferOffset:4 indirectBuffer:arguments indirectBufferOffset:32];
+        [encoder drawPatches:1 patchIndexBuffer:nil patchIndexBufferOffset:0 indirectBuffer:arguments indirectBufferOffset:48];
+        [encoder endEncoding];
+    });
+    expectPixels(image, @"patches", ^Color(int x, int y) {
+        x /= 8, y /= 8;
+        const bool drawn = (y == 4 || y == 5) ? x >= 1 && x <= 3 : y == 0 && (x == 0 || x == 2);
+        return drawn ? Color{float(x), float(y), 0, 1} : Color{};
+    });
+}

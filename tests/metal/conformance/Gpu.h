@@ -26,7 +26,8 @@ bool near(Color, Color, float tolerance);
 
 // Source gets a prelude: metal_stdlib, place(pixel, extent, depth, w) from pixel coordinates to clip space, and cover(vertex_id,
 // depth), a triangle over the whole viewport.
-id<MTLLibrary> library(NSString *source);
+id<MTLLibrary> library(NSString *source, MTLCompileOptions *options = nil);
+id<MTLLibrary> joined(std::initializer_list<NSString *> sources);           // one behind the other
 id<MTLFunction> function(id<MTLLibrary>, NSString *name, MTLFunctionConstantValues *constants = nil);
 id<MTLComputePipelineState> kernel(id<MTLLibrary>, NSString *name = @"run", MTLFunctionConstantValues *constants = nil);
 id<MTLComputePipelineState> kernel(NSString *source);      // its function "run"
@@ -58,6 +59,8 @@ id<MTLDepthStencilState> depthTest(MTLCompareFunction, bool writes);
 void finish(id<MTLCommandBuffer>);
 void submit(void (^)(id<MTLCommandBuffer>));
 void render(MTLRenderPassDescriptor *, void (^)(id<MTLRenderCommandEncoder>));
+// The same again, by a PARTNER that sends 1 at its end: with every pass in the memory for tiles, and with every pass in the images.
+void again(const char *part);
 void compute(void (^)(id<MTLComputeCommandEncoder>));
 void blit(void (^)(id<MTLBlitCommandEncoder>));
 // The kernel once for each of width x height x depth threads.

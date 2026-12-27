@@ -16,5 +16,5 @@ struct tu_darwin_queue {
     uint64_t value;
 };
 
-kern_return_t tu_darwin_import(struct tu_device *, GpuBoSource, uint64_t object, uint64_t bytes, struct tu_bo **);
+kern_return_t tu_darwin_create(struct tu_device *, const GpuBoCreate &, struct tu_bo **);
 uint64_t tu_darwin_handle(const struct tu_bo *);

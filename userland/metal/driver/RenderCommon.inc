@@ -20,11 +20,13 @@
 - (void)setStencilReferenceValue:(uint32_t)value { _draws->setStencilReferences(value, value); }
 - (void)setStencilFrontReferenceValue:(uint32_t)front backReferenceValue:(uint32_t)back { _draws->setStencilReferences(front, back); }
 - (void)setVertexAmplificationCount:(NSUInteger)count viewMappings:(const MTLVertexAmplificationViewMapping *)mappings {
-    if (count != 1 || (mappings && (mappings->viewportArrayIndexOffset || mappings->renderTargetArrayIndexOffset))) [self refuse:_cmd];
+    if (count < 1 || count > 2) return [self refuse:_cmd];
+    _draws->setViews(count, mappings);
 }
 - (void)setVertexAmplificationMode:(NSUInteger)mode value:(NSUInteger)value {
     if (value > 1) [self refuse:_cmd];
 }
+- (void)setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)map { _draws->setColorMap(map); }
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset { _draws->setVisibilityResult(mode, offset); }
 
 - (void)setColorStoreAction:(MTLStoreAction)action atIndex:(NSUInteger)index { _pass->setStoreAction(action, unsigned(index)); }
@@ -44,20 +46,27 @@
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
     _draws->draw(type, start, count, 1, 0);
 }
+- (void)drawMeshThreadgroups:(MTLSize)groups threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh {
+    _draws->drawMeshThreadgroups(groups, object, mesh);
+}
+- (void)drawMeshThreads:(MTLSize)threads threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh {
+    _draws->drawMeshThreads(threads, object, mesh);
+}
+- (void)setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index {
+    KernelStage &object = _draws->meshStages().object;
+    object.threadgroupBytes[index] = uint32_t(length);
+    object.bound.rewrite();
+}
+- (void)setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index {
+    _draws->setThreadgroupMemory(length, offset, index);
+}
+- (void)dispatchThreadsPerTile:(MTLSize)threads { _draws->dispatchThreadsPerTile(threads); }
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands withRange:(NSRange)range {
     if (!_draws->execute((AdrenoIndirectCommands *)commands, range)) [self refuse:_cmd];
 }
 
 - (BOOL)isMemorylessRender { return NO; }
-- (NSUInteger)tileWidth { return 0; }
-- (NSUInteger)tileHeight { return 0; }
+- (NSUInteger)tileWidth { return _pass->tile().width; }
+- (NSUInteger)tileHeight { return _pass->tile().height; }
 
 REFUSED(setToolsDispatchBufferSPI:(NSUInteger)buffer atIndex:(NSUInteger)index stages:(MTLRenderStages)stages)
-
-// Tile, object and mesh functions.
-REFUSED(dispatchThreadsPerTile:(MTLSize)threads)
-REFUSED(setThreadgroupMemoryLength:(NSUInteger)length offset:(NSUInteger)offset atIndex:(NSUInteger)index)
-REFUSED(drawMeshThreadgroups:(MTLSize)groups threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh)
-REFUSED(drawMeshThreads:(MTLSize)threads threadsPerObjectThreadgroup:(MTLSize)object threadsPerMeshThreadgroup:(MTLSize)mesh)
-REFUSED(setObjectThreadgroupMemoryLength:(NSUInteger)length atIndex:(NSUInteger)index)
-REFUSED(setColorAttachmentMap:(MTLLogicalToPhysicalColorAttachmentMap *)map)

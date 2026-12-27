@@ -90,6 +90,11 @@
                indirectBuffer:(MTLGPUAddress)arguments {
     _draws->drawIndexedIndirect(type, {indices, length}, indexType, arguments);
 }
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)threadgroups
+                   threadsPerObjectThreadgroup:(MTLSize)object
+                     threadsPerMeshThreadgroup:(MTLSize)mesh {
+    _draws->drawMeshIndirect(threadgroups, object, mesh);
+}
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands indirectBuffer:(MTLGPUAddress)range {
     if (!_draws->execute((AdrenoIndirectCommands *)commands, range)) [self refuse:_cmd];
 }
@@ -107,13 +112,13 @@
 // ---- order
 
 - (void)barrierAfterQueueStages:(MTLStages)after beforeStages:(MTLStages)before options:(NSUInteger)options {
-    _part->before.add(everyUnitOf(after), everyUnitOf(before));
+    _part->before.add(everyUnitOf(after) | aliasUnitOf(options), everyUnitOf(before) | aliasUnitOf(options));
 }
 - (void)barrierAfterStages:(MTLStages)after beforeQueueStages:(MTLStages)before options:(NSUInteger)options {
-    _part->after.add(everyUnitOf(after), everyUnitOf(before));
+    _part->after.add(everyUnitOf(after) | aliasUnitOf(options), everyUnitOf(before) | aliasUnitOf(options));
 }
 - (void)barrierAfterEncoderStages:(MTLStages)after beforeEncoderStages:(MTLStages)before options:(NSUInteger)options {
-    _draws->barrier(after, before, false);
+    _draws->barrier(after, before, false, aliasUnitOf(options));
 }
 - (void)waitForFence:(id<MTLFence>)fence beforeEncoderStages:(MTLStages)stages {
     _part->waits.push_back({(AdrenoFence *)fence, everyUnitOf(stages)});
@@ -123,8 +128,5 @@
 }
 
 #include "EncoderCommon4.inc"
-
-REFUSED(drawMeshThreadgroupsWithIndirectBuffer:(MTLGPUAddress)buffer threadsPerObjectThreadgroup:(MTLSize)object
-                     threadsPerMeshThreadgroup:(MTLSize)mesh)
 
 @end

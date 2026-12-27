@@ -215,6 +215,41 @@ fragment float4 f() { return 1; }
     expect(result[1] == 0xaaaaaaaaaaaaaaaa, @"a result nobody asked for is written");
 }
 
+CASE("fragment.visibility-results-add-up") {
+    // From pass to pass, from one place to another in a pass, and with what the GPU has put there before.
+    id<MTLRenderPipelineState> state = pipeline(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id, 0.5); }
+fragment float4 f() { return 1; }
+)metal");
+    id<MTLBuffer> results = buffer(32), start = buffer(std::vector<uint64_t>{0xffffffff, 5, 0xaaaaaaaaaaaaaaaa, 0});
+    MTLRenderPassDescriptor *pass = passTo(target(64, 64));
+    pass.visibilityResultBuffer = results;
+    pass.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    const auto count = [&](id<MTLCommandBuffer> commands, std::vector<std::pair<NSUInteger, NSUInteger>> heights) {
+        id<MTLRenderCommandEncoder> encoder = [commands renderCommandEncoderWithDescriptor:pass];
+        [encoder setRenderPipelineState:state];
+        for (const auto &[offset, height] : heights) {
+            [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:offset];
+            [encoder setScissorRect:{0, 0, 64, height}];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+        [encoder endEncoding];
+    };
+    submit(^(id<MTLCommandBuffer> commands) {
+        id<MTLBlitCommandEncoder> copying = [commands blitCommandEncoder];
+        [copying copyFromBuffer:start sourceOffset:0 toBuffer:results destinationOffset:0 size:32];
+        [copying endEncoding];
+        count(commands, {{0, 64}, {8, 1}});
+        count(commands, {{8, 3}, {24, 7}});
+        pass.visibilityResultType = MTLVisibilityResultTypeReset;
+        count(commands, {{24, 5}});
+        pass.visibilityResultType = MTLVisibilityResultTypeAccumulate;
+    });
+    submit(^(id<MTLCommandBuffer> commands) { count(commands, {{24, 1}, {0, 2}}); });
+    const uint64_t expected[] = {0xffffffff + 66 * 64ull, 5 + 4 * 64, 0xaaaaaaaaaaaaaaaa, 6 * 64}, *result = contents<uint64_t>(results);
+    for (int i = 0; i < 4; i++) expect(result[i] == expected[i], @"result %d is %#llx, not %#llx", i, result[i], expected[i]);
+}
+
 CASE("fragment.primitive-id-and-barycentrics") {
     if (!device.supportsShaderBarycentricCoordinates) refused(@"supportsShaderBarycentricCoordinates is NO");
     id<MTLRenderPipelineState> state = pipeline(@R"metal(

@@ -101,9 +101,9 @@ IOReturn A830PowerState::acquire()
     lock();
     IOReturn result=kIOReturnSuccess;
     switch(phase()) {
-    case A830PowerActive: if(suspended())result=A830ReturnNotResponding;break;   /* still shut: as a transition in progress */
+    case A830PowerActive: if(suspended())result=kIOReturnNotResponding;break;   /* still shut: as a transition in progress */
     case A830PowerSlumber: result=wakeLocked(A830WakeSubmit);break;
-    default: result=A830ReturnNotResponding;break;   /* down, recovering, lost (transitions hold the mutex) */
+    default: result=kIOReturnNotResponding;break;   /* down, recovering, lost (transitions hold the mutex) */
     }
     if(result==kIOReturnSuccess)__atomic_fetch_add(&refs_,1u,__ATOMIC_SEQ_CST);
     unlock();
@@ -504,8 +504,8 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
 {
     const A830PowerPhase current=phase();
     if(current==A830PowerActive)return kIOReturnSuccess;
-    if(current!=A830PowerSlumber)return A830ReturnNotResponding;
-    if(suspended() && reason!=A830WakeSuspend)return A830ReturnNotResponding;   /* UniXNU-piano: the suspend gate */
+    if(current!=A830PowerSlumber)return kIOReturnNotResponding;
+    if(suspended() && reason!=A830WakeSuspend)return kIOReturnNotResponding;   /* UniXNU-piano: the suspend gate */
     setPhase(A830PowerWaking);
     const uint64_t begin=env_.nowNs(env_.context);
     const uint32_t wakes=__atomic_load_n(&wakeVotes_,__ATOMIC_ACQUIRE);
@@ -520,7 +520,7 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     if(result!=kIOReturnSuccess) {
         stats_.lastSubStep=sub;
         fail(step,result,A830FaultWake);
-        return A830ReturnNotResponding;
+        return kIOReturnNotResponding;
     }
     const uint64_t end=env_.nowNs(env_.context);
     ++stats_.wakes;
@@ -567,7 +567,7 @@ IOReturn A830PowerState::suspend(SuspendInfo *info)
     SuspendInfo local{};
     if(!info)info=&local;
     *info=SuspendInfo{};
-    if(!initialized_)return A830ReturnNotResponding;
+    if(!initialized_)return kIOReturnNotResponding;
     __atomic_store_n(&suspended_,true,__ATOMIC_SEQ_CST);
     const uint64_t begin=env_.nowNs(env_.context);
     IOReturn result=kIOReturnBusy;
@@ -580,7 +580,7 @@ IOReturn A830PowerState::suspend(SuspendInfo *info)
     };
     for(;;) {
         const A830PowerPhase p=phase();
-        if(p==A830PowerLost || p==A830PowerDown) {result=A830ReturnNotResponding;break;}
+        if(p==A830PowerLost || p==A830PowerDown) {result=kIOReturnNotResponding;break;}
         uint64_t deadline=0;
         if(ready(this)) {
             lock();
@@ -665,7 +665,7 @@ void A830PowerState::markLost() {setPhase(A830PowerLost);}
 
 /* ---- kernel services ---------------------------------------------------------------------------------------------- */
 
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <kern/clock.h>

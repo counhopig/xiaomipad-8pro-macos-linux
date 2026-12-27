@@ -35,9 +35,10 @@ EXPORT int MTLCompilerBuildRequestWithSerializedBitcode(void *opaque, const void
     *binarySize = *statisticsSize = *compileTimeSize = 0;
     shader::CompileKey key;
     if (!plugin.compiler) return *error = plugin.error.c_str(), 1;
-    if (keySize != sizeof key) return *error = "The shader key is of another version of the driver", 1;
+    if (keySize < sizeof key) return *error = "The shader key is of another version of the driver", 1;
     memcpy(&key, keyBytes, sizeof key);
-    auto result = plugin.compiler->compile({static_cast<const uint8_t *>(bitcode), bitcodeSize}, key);
+    const std::span libraries = std::span(static_cast<const uint8_t *>(keyBytes), keySize).subspan(sizeof key);
+    auto result = plugin.compiler->compile({static_cast<const uint8_t *>(bitcode), bitcodeSize}, key, libraries);
     if (auto *why = std::get_if<std::string>(&result)) {
         plugin.error = std::move(*why);
         return *error = plugin.error.c_str(), 1;

@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #import "RenderEncoder.h"
+#import "CounterSamples.h"
 #import "Draws.h"
 #import "Events.h"
+#import "FunctionTables.h"
 #import "Heap.h"
 #import "IndirectCommands.h"
 #import "States.h"
@@ -21,6 +23,7 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
 
 @implementation AdrenoRenderEncoder {
     Recording *_recording;
+    PassSamples _samples;                              // of its own pass
     std::unique_ptr<RenderPass> _ownPass;
     std::unique_ptr<PassPart> _ownPart;
     RenderPass *_pass;
@@ -31,6 +34,7 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
 - (instancetype)initWithCommandBuffer:(AdrenoCommandBuffer *)commandBuffer descriptor:(MTLRenderPassDescriptor *)descriptor {
     if (!(self = [super initWithCommandBuffer:commandBuffer])) return nil;
     _recording = commandBuffer->_recording.get();
+    _samples = PassSamples(*_recording, descriptor);
     _ownPass = std::make_unique<RenderPass>();
     _ownPart = std::make_unique<PassPart>();
     NSString *problem = nil;
@@ -55,7 +59,9 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
     _draws.reset();
     if (_ownPass) {
         PassPart *parts[] = {_part};
+        _samples.start(*_recording);
         _pass->record(*_recording, parts);
+        _samples.end(*_recording);
         _ownPart.reset();
         _ownPass.reset();                              // which holds the attachments
     }
@@ -119,10 +125,41 @@ adreno::Memory memoryOf(AdrenoBuffer *buffer, NSUInteger offset) {
                            withRange:(NSRange)range {                                                                                 \
         for (NSUInteger i = 0; i < range.length; i++)                                                                                 \
             [self set##NAME##SamplerState:samplers[i] lodMinClamp:min[i] lodMaxClamp:max[i] atIndex:range.location + i];              \
+    }                                                                                                                                 \
+    - (void)set##NAME##VisibleFunctionTable:(id<MTLVisibleFunctionTable>)table atBufferIndex:(NSUInteger)index {                      \
+        [self set##NAME##Buffer:(AdrenoFunctionTable *)table offset:0 atIndex:index];                                                 \
+        [self reachThrough:(AdrenoFunctionTable *)table in:MTLRenderStage##NAME];                                                     \
+    }                                                                                                                                 \
+    - (void)set##NAME##VisibleFunctionTables:(const id<MTLVisibleFunctionTable> __unsafe_unretained [])tables                         \
+                             withBufferRange:(NSRange)range {                                                                         \
+        for (NSUInteger i = 0; i < range.length; i++)                                                                                 \
+            [self set##NAME##VisibleFunctionTable:tables[i] atBufferIndex:range.location + i];                                        \
+    }                                                                                                                                 \
+    - (void)set##NAME##IntersectionFunctionTable:(id<MTLIntersectionFunctionTable>)table atBufferIndex:(NSUInteger)index {            \
+        [self set##NAME##Buffer:(AdrenoFunctionTable *)table offset:0 atIndex:index];                                                 \
+        [self reachThrough:(AdrenoFunctionTable *)table in:MTLRenderStage##NAME];                                                     \
+    }                                                                                                                                 \
+    - (void)set##NAME##IntersectionFunctionTables:(const id<MTLIntersectionFunctionTable> __unsafe_unretained [])tables               \
+                                  withBufferRange:(NSRange)range {                                                                    \
+        for (NSUInteger i = 0; i < range.length; i++)                                                                                 \
+            [self set##NAME##IntersectionFunctionTable:tables[i] atBufferIndex:range.location + i];                                   \
+    }                                                                                                                                 \
+    - (void)set##NAME##AccelerationStructure:(id<MTLAccelerationStructure>)structure atBufferIndex:(NSUInteger)index {                \
+        AdrenoAccelerationStructure *bound = (AdrenoAccelerationStructure *)structure;                                                \
+        _draws->upkeep.retain(bound);                                                                                                 \
+        _draws->TABLE.setStructure(bound, index);                                                                                     \
     }
 STAGE(Vertex, vertex)
 STAGE(Fragment, fragment)
+STAGE(Object, meshStages().object.arguments)
+STAGE(Mesh, meshStages().mesh.arguments)
+STAGE(Tile, tileStage().arguments)
 #undef STAGE
+
+- (void)reachThrough:(AdrenoFunctionTable *)table in:(MTLRenderStages)stage __attribute__((objc_direct)) {
+    if (table)
+        for (AdrenoBuffer *one : table->_reached) [self useResource:one usage:MTLResourceUsageRead | MTLResourceUsageWrite stages:stage];
+}
 
 - (void)setFragmentTexture:(id<MTLTexture>)texture
             atTextureIndex:(NSUInteger)textureIndex
@@ -235,6 +272,35 @@ STAGE(Fragment, fragment)
     [self drawPatches:controlPoints patchStart:start patchCount:count patchIndexBuffer:buffer patchIndexBufferOffset:offset
         instanceCount:instances baseInstance:baseInstance];
 }
+- (void)drawPatches:(NSUInteger)controlPoints
+          patchIndexBuffer:(id<MTLBuffer>)buffer
+    patchIndexBufferOffset:(NSUInteger)offset
+            indirectBuffer:(id<MTLBuffer>)indirect
+      indirectBufferOffset:(NSUInteger)indirectOffset {
+    if (buffer) [self readBuffer:(AdrenoBuffer *)buffer by:UnitVertex];
+    [self readBuffer:(AdrenoBuffer *)indirect by:UnitCommand];
+    _draws->drawPatchesIndirect(buffer ? memoryOf((AdrenoBuffer *)buffer, offset) : adreno::Memory{}, indirect.gpuAddress + indirectOffset);
+}
+- (void)drawIndexedPatches:(NSUInteger)controlPoints
+                 patchIndexBuffer:(id<MTLBuffer>)buffer
+           patchIndexBufferOffset:(NSUInteger)offset
+          controlPointIndexBuffer:(id<MTLBuffer>)points
+    controlPointIndexBufferOffset:(NSUInteger)pointOffset
+                   indirectBuffer:(id<MTLBuffer>)indirect
+             indirectBufferOffset:(NSUInteger)indirectOffset {
+    _draws->setControlPointIndices(points.gpuAddress + pointOffset);
+    [self readBuffer:(AdrenoBuffer *)points by:UnitVertex];
+    [self drawPatches:controlPoints patchIndexBuffer:buffer patchIndexBufferOffset:offset
+        indirectBuffer:indirect indirectBufferOffset:indirectOffset];
+}
+
+- (void)drawMeshThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)buffer
+                          indirectBufferOffset:(NSUInteger)offset
+                   threadsPerObjectThreadgroup:(MTLSize)object
+                     threadsPerMeshThreadgroup:(MTLSize)mesh {
+    [self readBuffer:(AdrenoBuffer *)buffer by:UnitCommand];
+    _draws->drawMeshIndirect(buffer.gpuAddress + offset, object, mesh);
+}
 
 - (void)executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)commands
                  indirectBuffer:(id<MTLBuffer>)range
@@ -307,6 +373,7 @@ STAGE(Fragment, fragment)
 - (void)insertSplit {}
 - (void)addSplitHandler:(void (^)(void))handler {}
 
-#include "RenderRefused.inc"
+REFUSED(sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)buffer atSampleIndex:(NSUInteger)index withBarrier:(BOOL)barrier)
+REFUSED(dispatchThreadsPerTile:(MTLSize)threads inRegion:(MTLRegion)region)
 
 @end

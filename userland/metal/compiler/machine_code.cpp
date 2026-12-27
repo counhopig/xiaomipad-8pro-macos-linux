@@ -6,6 +6,7 @@
 #include <utility>
 
 #include "tu_descriptor_set.h"
+#include "tu_lrz.h"
 #include "tu_shader.h"
 #include "util/blob.h"
 #include "vk_alloc.h"
@@ -66,8 +67,12 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *) {
     if (instruction->type != nir_instr_type_intrinsic) return false;
     auto *image = nir_instr_as_intrinsic(instruction);
     switch (image->intrinsic) {
-    case nir_intrinsic_image_heap_load: case nir_intrinsic_image_heap_store: case nir_intrinsic_image_heap_atomic: case nir_intrinsic_image_heap_atomic_swap:
+    case nir_intrinsic_image_heap_load: case nir_intrinsic_image_heap_sparse_load: case nir_intrinsic_image_heap_store: case nir_intrinsic_image_heap_atomic:
+    case nir_intrinsic_image_heap_atomic_swap:
         nir_rewrite_image_intrinsic(image, descriptor(b, image->src[0].ssa), nir_image_intrinsic_type_bindless);
+        return true;
+    case nir_intrinsic_image_load: case nir_intrinsic_image_store:         // of an attachment
+        nir_rewrite_image_intrinsic(image, nir_bindless_resource_ir3(b, 32, image->src[0].ssa, .desc_set = shader::attachmentSet), nir_image_intrinsic_type_bindless);
         return true;
     default: return false;
     }
@@ -109,7 +114,8 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
         const auto which = s->info.stage;
         nir[which] = s;
         auto &k = keys[which];
-        if (key.amplification > 1) k.multiview_mask = (1u << key.amplification) - 1;
+        const bool knowsViews = which != MESA_SHADER_FRAGMENT || BITSET_TEST(s->info.system_values_read, SYSTEM_VALUE_VIEW_INDEX);
+        if (key.amplification > 1 && knowsViews) k.multiview_mask = (1u << key.amplification) - 1;
         if (which == MESA_SHADER_FRAGMENT) {           // as Turnip fills it for dynamic rendering with colour input attachments only
             k.dynamic_renderpass = true;
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
@@ -131,7 +137,7 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     const unsigned most = maxTotalThreads ? std::min(maxTotalThreads, shader::mostThreads) : shader::mostThreads;
     nir_shader *&compute = nir[MESA_SHADER_COMPUTE];
     nir_shader *spare = compute && compute->info.workgroup_size_variable && !maxTotalThreads ? nir_shader_clone(nullptr, compute) : nullptr;
-    const uint32_t pushConstantBytes = shader::pushConstantBytes(key.takesCommands);
+    const uint32_t pushConstantBytes = shader::pushConstantBytes(key.takesCommands || key.amplification > 1);
     Compiled best(compiler, nir, keys, pushConstantBytes, most);
     if (spare && (best.failed || best.spills())) {
         compute = std::exchange(spare, nullptr);
@@ -145,6 +151,9 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     for (auto *s : best.stages) {
         if (!s) continue;
         if (!best.failed) {
+            // The GPU tests early, as if the function wrote no memory, but not by the LRZ buffer: that has the depth of draws to come, and
+            // would leave out fragments that a later one covers.
+            if (stage.testsFirst && s->variant->type == MESA_SHADER_FRAGMENT) s->fs.lrz = {uint32_t(TU_LRZ_FORCE_DISABLE_LRZ), false};
             blob bytes;
             blob_init(&bytes);
             tu_shader_write(s, &bytes);
@@ -156,8 +165,11 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
         }
     }
     const unsigned accesses = best.failed ? 0 : best.privateAccesses();
+    const auto *kernel = best.failed ? nullptr : best.stages[MESA_SHADER_COMPUTE];
+    const bool asksTurnip = kernel && kernel->variant->const_state->num_driver_params;
     best.free(compiler);
     if (best.failed) throw Refusal("The GPU's compiler does not take this function");
+    if (asksTurnip && key.takesCommands) throw Refusal("The function asks about its dispatch what a command does not say");
     return accesses;
 }
 

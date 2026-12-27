@@ -19,6 +19,9 @@ NS_ASSUME_NONNULL_BEGIN
 // Everything the machine code of a stage depends on outside its function. These bytes are the driver's part of Metal's cache key.
 shader::CompileKey vertexKey(MTLRenderPipelineDescriptor *descriptor, AdrenoFunctionVariant *_Nullable fragment);
 shader::CompileKey fragmentKey(MTLRenderPipelineDescriptor *descriptor);
+shader::CompileKey objectKey(MTLRenderPipelineDescriptor *descriptor);
+shader::CompileKey meshKey(MTLRenderPipelineDescriptor *descriptor, AdrenoFunctionVariant *_Nullable fragment);
+shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor);
 shader::CompileKey compileKey(MTLComputePipelineDescriptor *descriptor);
 
 // How ATTACHMENT holds what is written to it; nothing when blending leaves no way to.

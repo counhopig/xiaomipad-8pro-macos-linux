@@ -19,6 +19,8 @@ const Draws::Topology Draws::topologies[] = {
     {VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, true},
     {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false},
     {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true},
+    {adreno::lineLoop, true},                          // this and the next have no name in Metal; the system's OpenGL ES draws them
+    {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, true},
 };
 static_assert(MTLPrimitiveTypePoint == 0 && MTLPrimitiveTypeTriangleStrip == 4);
 const Draws::Topology Draws::patches = {VK_PRIMITIVE_TOPOLOGY_PATCH_LIST, false};
@@ -43,6 +45,7 @@ Draws::Draws(Recording &recording, RenderPass &pass, PassPart &part, Upkeep &upk
 
 void Draws::end() {
     endQuery();
+    placeColors(alike);                                // for the next encoder of the same pass
     if (vkEndCommandBuffer(_commands) != VK_SUCCESS) _recording.failWithoutMemoryFor(@"commands");
 }
 
@@ -146,6 +149,9 @@ void Draws::setControlPointIndices(uint64_t address) {
 void Draws::setTable(const StageArguments &table, MTLRenderStages stages) {
     if (stages & MTLRenderStageVertex) _vertex.set(table);
     if (stages & MTLRenderStageFragment) _fragment.set(table);
+    if (stages & MTLRenderStageObject) meshStages().object.bound.set(table);
+    if (stages & MTLRenderStageMesh) meshStages().mesh.bound.set(table);
+    if (stages & MTLRenderStageTile) tileStage().bound.set(table);
 }
 
 // ---- counting visible samples
@@ -175,6 +181,21 @@ void Draws::setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset)
     _counting = true;
 }
 
+void Draws::setColorMap(MTLLogicalToPhysicalColorAttachmentMap *map) {
+    _colorMap = alike;
+    if (map) for (uint32_t i = 0; i < 8; i++) _colorMap[i] = uint32_t([map getPhysicalIndexForLogicalIndex:i]);
+    _colorMapChanged = true;
+}
+
+void Draws::setViews(NSUInteger count, const MTLVertexAmplificationViewMapping *mappings) {
+    _views = 0;
+    for (unsigned i = 0; i < count; i++) {
+        const MTLVertexAmplificationViewMapping place = mappings ? mappings[i] : MTLVertexAmplificationViewMapping{};
+        _views |= shader::viewPlace(i, place.renderTargetArrayIndexOffset, place.viewportArrayIndexOffset);
+    }
+    _viewsChanged = true;
+}
+
 // ---- draws
 
 void Draws::use(AdrenoMemory *__unsafe_unretained memory, Units units, bool written) {
@@ -183,23 +204,34 @@ void Draws::use(AdrenoMemory *__unsafe_unretained memory, Units units, bool writ
     if (written) access.writes |= units;
 }
 
-void Draws::writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const shader::TessellationFactors *factors) {
+void Draws::push(uint32_t offset, const auto &constants) {
+    vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, offset, sizeof constants, &constants);
+}
+
+void Draws::writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const void *draw) {
     const shader::Arguments &arguments = function.arguments;
     const Units unit = bit(stage == shader::Stage::Vertex ? UnitVertex : UnitFragment);
-    bound->forEachMemory(arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool written) { use(memory, unit, written); });
+    bool reads = false, writes = false;                // what an ordered fragment wrote, and at all
+    bound->forEachMemory(arguments, [&](AdrenoMemory *__unsafe_unretained memory, bool written) {
+        reads |= !written && _part.accesses[memory].writes & unit;
+        writes |= written;
+        use(memory, unit, written);
+    });
+    if (stage == shader::Stage::Fragment && _pipeline->_ordered) {
+        // Metal's fragments see what the ones they wait for wrote, whatever draw those are of. The GPU's order leaves the texture cache as
+        // it was, so a read of a texture may still find what it held before.
+        if (reads && _orderedWrites) barrier(MTLRenderStageFragment, MTLRenderStageFragment, false);
+        _orderedWrites |= writes;
+    }
     bound->forEachCopy(arguments, [&](AdrenoTexture *__unsafe_unretained texture, bool written) { _part.copies.add(texture, written); });
-    const auto push = [&](uint32_t offset, const auto &constants) {
-        vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, offset, sizeof constants, &constants);
-    };
-    push(shader::recordAddressOffset(stage), bound->write(upkeep, function, nullptr, factors));
+    push(shader::recordAddressOffset(stage), bound->write(upkeep, function, {.threadgroup = _tileMemory, .draw = draw}));
     bound.written();
     if (!arguments.buffersApart) return;
     push(shader::bufferTableOffset(stage), bound->writeBuffers(upkeep, arguments));
     if (stage == shader::Stage::Vertex) push(shader::baseVertexOffset, uint64_t(0));       // and baseInstanceOffset
 }
 
-void Draws::bindVertexBuffers() {
-    const VertexBuffers &wanted = _pipeline->_vertexBuffers;
+void Draws::bindVertexBuffers(const VertexBuffers &wanted) {
     if (!wanted.used) return;
     adreno::Memory buffers[31] = {};
     VkDeviceSize strides[31] = {};
@@ -214,23 +246,65 @@ void Draws::bindVertexBuffers() {
     adreno::bindVertexBuffers(_commands, first, {buffers + first, count}, strides + first);
 }
 
+bool Draws::prepare(MTLPrimitiveType type) {
+    if (type < std::size(topologies)) return prepare(topologies[type]);
+    _recording.fail([NSString stringWithFormat:@"a draw of primitive type %lu", type]);
+    return false;
+}
+
+// The functions of a pipeline and its blending know colours, the pass has attachments.
+void Draws::placeColors() {
+    EachColor placed = alike;
+    uint8_t used = _pipeline->_usedColors;
+    if (_pipeline->_mapsColors) {
+        placed.fill(VK_ATTACHMENT_UNUSED);
+        used = 0;
+        for (uint32_t color = 0; color < 8; color++) {
+            if (!(_pipeline->_usedColors >> color & 1)) continue;
+            placed[_colorMap[color]] = color;
+            used |= 1 << _colorMap[color];
+        }
+    }
+    _part.usedColors |= used;
+    placeColors(placed);
+}
+void Draws::placeColors(const EachColor &placed) {
+    if (placed == _placed) return;
+    _placed = placed;
+    const VkRenderingAttachmentLocationInfo written = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO,
+        .colorAttachmentCount = _pass.colors(),
+        .pColorAttachmentLocations = placed.data(),
+    };
+    const VkRenderingInputAttachmentIndexInfo read = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INPUT_ATTACHMENT_INDEX_INFO,
+        .colorAttachmentCount = _pass.colors(),
+        .pColorAttachmentInputIndices = placed.data(),
+    };
+    vkCmdSetRenderingAttachmentLocations(_commands, &written);
+    vkCmdSetRenderingInputAttachmentIndices(_commands, &read);
+}
+
 // Everything a draw needs besides itself; false when it cannot be drawn.
-bool Draws::prepare(const Topology &topology) {
-    if (!_pipeline) {
-        _recording.fail(@"a draw without a render pipeline");
+bool Draws::prepare(const Topology &topology, bool meshed) {
+    if (!_pipeline || _pipeline->_tile.pipeline || (_pipeline->_mesh.pipeline && !meshed)) {
+        _recording.fail(!_pipeline ? @"a draw without a render pipeline" : @"a draw of vertices with a mesh or tile pipeline");
         return false;
     }
     if (_pipelineChanged || _fragment.changed()) {
         // The fragment function is compiled for the textures that hold codes.
         AdrenoRenderPipeline *fitting = [_pipeline pipelineForCodedTextures:_fragment->coded(_pipeline->_fragment.arguments) in:_recording];
         if (!fitting) return false;
-        if (fitting->_pipeline != _bound) {
-            vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, fitting->_pipeline);
-            _bound = fitting->_pipeline;
+        if (const VkPipeline wanted = _pass.rates() ? [fitting pipelineForRates] : fitting->_pipeline; wanted != _bound) {
+            vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_GRAPHICS, wanted);
+            _bound = wanted;
         }
-        writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, nullptr);
+        shader::PassArguments pass = {};
+        if (fitting->_fragment.arguments.readsPositions) pass.positions = _pass.samplePositions(_recording.device);
+        if (fitting->_fragment.arguments.readsTiles && !(pass.tiles = tiles())) return false;
+        writeArguments(_fragment, fitting->_fragment, shader::Stage::Fragment, &pass);
     }
-    if (_pipelineChanged || _vertex.changed()) {
+    if (!meshed && (_pipelineChanged || _vertex.changed())) {
         if (_vertex->coded(_pipeline->_vertex.arguments)) {
             _recording.fail(@"a texture of video or an extended range in a vertex function");
             return false;
@@ -246,13 +320,19 @@ bool Draws::prepare(const Topology &topology) {
             if (!perInstance) factors.instanceStride = 0;
             if (!_pipeline->_scalesFactors) factors.scale = 1;
             factors.most = _pipeline->_mostFactor;
+            if (_pipeline->_takesCommands) {
+                push(shader::patchOffset, shader::PatchConstants{factors.address, factors.controlPointIndices, factors.instanceStride, 0});
+                factors.instanceStride = perInstance ? ~0u : 0;
+            }
             if (_factorMemory) use(_factorMemory, bit(UnitVertex), false);
         }
-        bindVertexBuffers();
+        bindVertexBuffers(_pipeline->_vertexBuffers);
         writeArguments(_vertex, _pipeline->_vertex, shader::Stage::Vertex, tessellated ? &factors : nullptr);
     }
-    _part.usedColors |= _pipeline->_usedColors;
-    _pipelineChanged = false;
+    if (_pipeline->_amplifies && std::exchange(_viewsChanged, false))
+        vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::viewsOffset, sizeof _views, &_views);
+    if (_pipelineChanged || _colorMapChanged) placeColors();
+    _pipelineChanged = _colorMapChanged = false;
     if (topology.vulkan != _topology) {
         _topology = topology.vulkan;
         vkCmdSetPrimitiveTopology(_commands, topology.vulkan);
@@ -264,11 +344,11 @@ bool Draws::prepare(const Topology &topology) {
 }
 
 void Draws::draw(MTLPrimitiveType type, NSUInteger start, NSUInteger count, NSUInteger instances, NSUInteger baseInstance) {
-    if (prepare(topologies[type])) vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
+    if (prepare(type)) vkCmdDraw(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), uint32_t(baseInstance));
 }
 void Draws::drawIndexed(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, NSUInteger count, NSUInteger instances,
                         NSInteger baseVertex, NSUInteger baseInstance) {
-    if (!prepare(topologies[type])) return;
+    if (!prepare(type)) return;
     adreno::bindIndices(_commands, indices, vulkanType(indexType));
     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), 0, int32_t(baseVertex), uint32_t(baseInstance));
 }
@@ -276,11 +356,14 @@ void Draws::drawIndexed(MTLPrimitiveType type, const adreno::Memory &indices, MT
 // Metal and Vulkan lay the arguments of indirect draws out alike.
 void Draws::drawIndirect(MTLPrimitiveType type, uint64_t arguments) {
     static_assert(sizeof(MTLDrawPrimitivesIndirectArguments) == sizeof(VkDrawIndirectCommand));
-    if (prepare(topologies[type])) adreno::drawIndirect(_commands, arguments);
+    if (!prepare(type)) return;
+    readArguments();
+    adreno::drawIndirect(_commands, arguments);
 }
 void Draws::drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, uint64_t arguments) {
     static_assert(sizeof(MTLDrawIndexedPrimitivesIndirectArguments) == sizeof(VkDrawIndexedIndirectCommand));
-    if (!prepare(topologies[type])) return;
+    if (!prepare(type)) return;
+    readArguments();
     adreno::bindIndices(_commands, indices, vulkanType(indexType));
     adreno::drawIndexedIndirect(_commands, arguments);
 }
@@ -292,53 +375,165 @@ void Draws::drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory
     adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
     vkCmdDrawIndexed(_commands, uint32_t(count), uint32_t(instances), uint32_t(start), 0, uint32_t(baseInstance));
 }
+void Draws::drawPatchesIndirect(const adreno::Memory &indices, uint64_t arguments) {
+    static_assert(sizeof(MTLDrawPatchIndirectArguments) == sizeof(VkDrawIndirectCommand));
+    if (!prepare(patches)) return;
+    readArguments();
+    if (!indices.address) return adreno::drawIndirect(_commands, arguments);
+    // With indices Vulkan's arguments have a base vertex, which is zero, before the base instance.
+    constexpr uint32_t alike = offsetof(VkDrawIndexedIndirectCommand, vertexOffset);
+    const Slice indexed = upkeep.allocate(sizeof(VkDrawIndexedIndirectCommand));
+    memset(indexed.contents, 0, sizeof(VkDrawIndexedIndirectCommand));
+    adreno::copyArguments(_commands, arguments, indexed.address, alike / sizeof(uint32_t));
+    adreno::copyArguments(_commands, arguments + alike, indexed.address + offsetof(VkDrawIndexedIndirectCommand, firstInstance), 1);
+    adreno::bindIndices(_commands, indices, VK_INDEX_TYPE_UINT32);
+    adreno::drawIndexedIndirect(_commands, indexed.address);
+}
 
-// Everything draws of COMMANDS need besides themselves, with the encoder's pipeline or another. They bring their own topology.
-bool Draws::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipeline *pipeline) {
+// ---- tiles
+
+uint64_t Draws::tiles() {
+    if (_pass.layers() > 1) {
+        _recording.fail(@"functions that reach into the tiles of a pass of several layers");
+        return 0;
+    }
+    if (!_part.tiles.address) _part.tiles = upkeep.allocate(sizeof(shader::Tiles));
+    _part.pixelBytes = std::max(_part.pixelBytes, _pipeline->_imageblockBytes);
+    return _part.tiles.address;
+}
+
+void Draws::setThreadgroupMemory(NSUInteger bytes, NSUInteger offset, NSUInteger index) {
+    _part.tileBytes = std::max(_part.tileBytes, uint32_t(offset + bytes));
+    _tileMemory[index] = uint32_t(offset);
+    _fragment.rewrite();
+    tileStage().bound.rewrite();
+}
+
+KernelStage &Draws::tileStage() {
+    if (!_tileStage) _tileStage = std::make_unique<KernelStage>();
+    return *_tileStage;
+}
+
+void Draws::dispatchThreadsPerTile(MTLSize threads) {
+    if (!_pipeline || !_pipeline->_tile.pipeline) return _recording.fail(@"dispatchThreadsPerTile: without a tile pipeline");
+    const shader::PassArguments arguments = {tiles(), {uint32_t(threads.width), uint32_t(threads.height)}, {}};
+    MeshDraw::Run run = {};
+    if (!arguments.tiles || !prepare(tileStage(), _pipeline->_tile, threads, &arguments, run)) return;
+    vkCmdBindPipeline(_commands, VK_PIPELINE_BIND_POINT_COMPUTE, run.pipeline);
+    vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
+                       sizeof run.record, &run.record);
+    adreno::dispatchTiles(_commands, arguments.tiles, arguments.threads, run.dispatch.threadgroupBytes);
+    _vertex.rewrite();                                 // whose record had its address there
+    _part.usedColors |= _pipeline->_usedColors;
+    _part.drawn = {{0, 0}, {_pass.width(), _pass.height()}};
+    _part.draws = true;
+}
+
+// ---- commands of an indirect command buffer
+
+// Commands bring pipelines that are not known here, and only PIPELINE's samples are theirs too.
+void Draws::expectPipelines(AdrenoIndirectCommands *commands) {
+    _part.usedColors = 0xff;
+    if (!commands->_layout.work) {                     // any of the encoder's buffers may be theirs
+        // A pipeline's own stride stays until another pipeline's or a command's.
+        if (disputedStrides(_recording.device))
+            return _recording.fail(@"commands with the encoder's vertex buffers, whose strides only some of the pipelines a shader may choose have");
+        static constexpr StageInterface any = {{.buffers = 0x7fffffff, .writtenBuffers = 0x7fffffff, .buffersApart = 1}};
+        VertexBuffers bound = {.dynamicStrides = ~0u};
+        for (unsigned i = 0; i < 31; i++) if (_vertex->buffer(i).start) bound.used |= 1u << i;
+        bindVertexBuffers(bound);
+        writeArguments(_vertex, any, shader::Stage::Vertex, nullptr);
+        writeArguments(_fragment, any, shader::Stage::Fragment, nullptr);
+    }
+    adreno::expectPipelines(_commands);
+    // The next draw starts anew.
+    _bound = VK_NULL_HANDLE;
+    _vertex.rewrite();
+    _fragment.rewrite();
+}
+
+// Everything draws of COMMANDS need besides themselves, with the encoder's pipeline or another. They bring their own topology, and with ANY
+// their own pipelines.
+bool Draws::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipeline *pipeline, bool any) {
     if (pipeline) setPipeline(pipeline);
     if (_pipeline && !_pipeline->_takesCommands) {
-        _recording.fail(@"a render pipeline without supportIndirectCommandBuffers, or of patches, for an indirect command buffer");
+        _recording.fail(@"a render pipeline for an indirect command buffer without supportIndirectCommandBuffers, or of patches with open strides");
         return false;
     }
-    if (!prepare(topologies[MTLPrimitiveTypeTriangle])) return false;
+    const bool patched = _pipeline && _pipeline->_tessellation.vertices;
+    if (patched && !commands->_layout.patches) {
+        _recording.fail(@"a render pipeline of patches for an indirect command buffer that draws none");
+        return false;
+    }
+    if (!(patched ? prepare(patches) : prepare(MTLPrimitiveTypeTriangle))) return false;
+    if (any) expectPipelines(commands);
+    if (commands->_layout.patches) adreno::expectPatches(_commands);
+    readArguments();
     upkeep.retain(commands);
     use(commands->_memory, bit(UnitCommand) | bit(UnitVertex) | bit(UnitFragment), false);
     return true;
 }
+// Null unless a shader may have chosen their pipelines.
+AdrenoRenderPipeline *Draws::anyPipelineOf(AdrenoIndirectCommands *commands) {
+    return commands.mayHaveChosenPipelines ? chosenPipeline(_recording.device, _pass.samples()) : nil;
+}
 bool Draws::execute(AdrenoIndirectCommands *commands, NSRange range) {
-    AdrenoRenderPipeline *own = _pipeline;
-    const bool executed = [commands forEachPartOf:range draw:[&](AdrenoRenderPipeline *pipeline, NSRange part) {
-        if (prepareToExecute(commands, pipeline))
-            adreno::draw(_commands, commands->_buffer->_address, commands->_layout.stride, uint32_t(part.location), uint32_t(part.length));
+    AdrenoRenderPipeline *own = _pipeline, *any = anyPipelineOf(commands);
+    const bool executed = [commands forEachPartOf:range any:any draw:[&](AdrenoRenderPipeline *pipeline, NSRange part) {
+        if (prepareToExecute(commands, pipeline, any && pipeline == any))
+            adreno::draw(_commands, {commands->_buffer->_address, commands->_layout.stride, uint32_t(part.location), uint32_t(part.length)});
     }];
     setPipeline(own);
     return executed;
 }
 bool Draws::execute(AdrenoIndirectCommands *commands, uint64_t range) {
     static_assert(sizeof(MTLIndirectCommandBufferExecutionRange) == 2 * sizeof(uint32_t));
-    const shader::DrawCommands &layout = commands->_layout;
-    AdrenoRenderPipeline *own = _pipeline, *used = nil;
-    int parts = 0;
-    const bool executable = [commands forEachPartOf:NSMakeRange(0, layout.count) draw:[&](AdrenoRenderPipeline *pipeline, NSRange part) {
-        used = pipeline;
-        parts++;
-    }];
-    // The GPU knows neither pipelines nor a way to jump further than that.
-    if (!executable || parts > 1 || uint64_t(layout.count) * layout.stride > adreno::mostCommandBytes) return false;
-    if (!parts || !prepareToExecute(commands, used)) return true;
-    const Slice scratch = upkeep.allocate(adreno::rangeScratchBytes);
-    memset(scratch.contents, 0, adreno::rangeScratchBytes);
-    adreno::draw(_commands, commands->_buffer->_address, layout.stride, range, {scratch.contents, scratch.address});
+    AdrenoRenderPipeline *own = _pipeline, *any = anyPipelineOf(commands), *used = nil;
+    int parts;
+    const auto divide = [&] {
+        parts = 0;
+        return [commands forEachPartOf:NSMakeRange(0, commands.size) any:any draw:[&](AdrenoRenderPipeline *pipeline, NSRange part) {
+            used = pipeline;
+            parts++;
+        }];
+    };
+    if (!divide()) return false;
+    // Which parts the GPU means is not known here, so the commands have to bring their pipelines.
+    if (parts > 1 && !any) {
+        any = used;
+        divide();
+    }
+    if (parts > 1 || (any && used == any && used.refusalForCommands)) {
+        _recording.fail(@"a range that the GPU gives, of commands with several render pipelines, one of which they cannot bring");
+        return true;
+    }
+    if (!parts || !prepareToExecute(commands, used, any && used == any)) return true;
+    adreno::draw(_commands, rangeFromGPU(commands, range, upkeep));
     setPipeline(own);
     return true;
 }
 
 // ---- order
 
-void Draws::barrier(MTLRenderStages after, MTLRenderStages before, bool attachments) {
-    // Draws find their arguments and commands before their vertex functions run.
+void Draws::readArguments() {
+    _part.readsArguments = true;
     Barrier barrier;
-    barrier.add(unitsOf(after), unitsOf(before) | (before & MTLRenderStageVertex ? bit(UnitCommand) : 0));
+    barrier.add(std::exchange(_beforeArguments, 0), bit(UnitCommand));
+    record(_commands, barrier, VK_DEPENDENCY_BY_REGION_BIT);
+}
+void Draws::barrier(MTLRenderStages after, MTLRenderStages before, bool attachments, Units more) {
+    if (before & stagesOfMeshes) {
+        _meshesWait = true;
+        _drawsBeforeMeshes |= _part.draws && (attachments || after & ~stagesOfMeshes);
+    }
+    // Those are done before the first draw. Tile functions wait for all that is in front of them, and all behind them does for them.
+    after &= ~(stagesOfMeshes | MTLRenderStageTile);
+    before &= ~(stagesOfMeshes | MTLRenderStageTile);
+    // Draws find their arguments and commands before their vertex functions run.
+    if (before & MTLRenderStageVertex) _beforeArguments |= unitsOf(after);
+    if (after & before & MTLRenderStageFragment) _orderedWrites = false;
+    Barrier barrier;
+    barrier.add(unitsOf(after) | more, unitsOf(before) | more);
     // The client reads its attachments as textures now, at any place: naming the vertex functions as readers takes the pass out of tile
     // memory, where only an attachment's own pixel could be read.
     if (attachments) barrier.add(bit(UnitAttachment), unitsOf(before) | bit(UnitVertex));

@@ -49,11 +49,14 @@ nir_variable *pairVariable(nir_shader *shader, nir_variable_mode mode, const gls
 
 }  // namespace
 
-std::vector<nir_shader *> patchStages(const shader::Tessellation &t, const shader::Arguments &arguments, const nir_shader_compiler_options *options) {
+std::vector<nir_shader *> patchStages(const shader::CompileKey &key, const shader::Arguments &arguments, const nir_shader_compiler_options *options) {
+    const shader::Tessellation &t = key.tessellation;
     const glsl_type *pair = glsl_uvec2_type();
 
     auto vertex = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "patch");
-    nir_store_var(&vertex, pairVariable(vertex.shader, nir_var_shader_out, pair, VARYING_SLOT_VAR0, "patch"), nir_vec2(&vertex, nir_load_vertex_id(&vertex), loadInstance(&vertex, nir_load_base_instance(&vertex))), 3);
+    nir_def *base = addPushed(&vertex, key, nir_load_base_instance(&vertex), shader::baseInstanceOffset);
+    nir_def *drawn = nir_vec2(&vertex, nir_load_vertex_id(&vertex), loadInstance(&vertex, base));
+    nir_store_var(&vertex, pairVariable(vertex.shader, nir_var_shader_out, pair, VARYING_SLOT_VAR0, "patch"), drawn, 3);
 
     auto control = nir_builder_init_simple_shader(MESA_SHADER_TESS_CTRL, options, "patch factors");
     auto *b = &control;
@@ -62,11 +65,16 @@ std::vector<nir_shader *> patchStages(const shader::Tessellation &t, const shade
     nir_def *patch = nir_load_deref(b, nir_build_deref_array_imm(b, nir_build_deref_var(b, from), 0));
     using F = shader::TessellationFactors;
     static_assert(offsetof(F, instanceStride) == 8 && offsetof(F, patchStride) == 12 && offsetof(F, scale) == 16 && offsetof(F, most) == 20);
-    const uint32_t at = arguments.factorsOffset();
+    const uint32_t at = arguments.drawOffset();
     nir_def *where = loadRecord(b, shader::Stage::Vertex, at, 4), *range = loadRecord(b, shader::Stage::Vertex, at + offsetof(F, scale), 2);
 
-    nir_def *steps = nir_u2u64(b, nir_imul(b, patch, nir_vec2(b, nir_channel(b, where, 3), nir_channel(b, where, 2))));
-    nir_def *address = nir_iadd(b, nir_pack_64_2x32(b, nir_channels(b, where, 0b0011)), nir_iadd(b, nir_channel(b, steps, 0), nir_channel(b, steps, 1)));
+    nir_def *start = nir_channels(b, where, 0b0011), *instanceStride = nir_channel(b, where, 2);
+    if (key.takesCommands) {
+        start = pushConstant(b, shader::patchOffset + offsetof(shader::PatchConstants, factors), 2);
+        instanceStride = nir_iand(b, instanceStride, pushConstant(b, shader::patchOffset + offsetof(shader::PatchConstants, instanceStride), 1));
+    }
+    nir_def *steps = nir_u2u64(b, nir_imul(b, patch, nir_vec2(b, nir_channel(b, where, 3), instanceStride)));
+    nir_def *address = nir_iadd(b, nir_pack_64_2x32(b, start), nir_iadd(b, nir_channel(b, steps, 0), nir_channel(b, steps, 1)));
     auto factors = readFactors(b, t, address, nir_channel(b, range, 0), nir_channel(b, range, 1));
     for (unsigned i = 0; i < t.vertices; ++i) factors.levels[i] = nir_bcsel(b, factors.drawn, factors.levels[i], nir_imm_float(b, 0));
     writeLevels(b, VARYING_SLOT_TESS_LEVEL_OUTER, 4, factors.levels, t.vertices);

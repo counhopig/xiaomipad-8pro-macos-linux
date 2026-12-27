@@ -18,7 +18,7 @@ from objc_images import LinkedImage, SharedCache  # noqa: E402
 
 METAL, TOOLS = 'Metal.framework/Versions/A/Metal', 'MetalTools.framework/Versions/A/MetalTools'
 
-# The driver's class, the class of Metal.framework it derives from, and the protocols it stands for.
+# The driver's class, the class of Metal.framework it derives from, and the protocols it stands for, with a space between two.
 OBJECTS = {
     'AdrenoDevice': ('_MTLDevice', 'MTLDeviceSPI'),
     'AdrenoQueue': ('_MTLCommandQueue', 'MTLCommandQueueSPI'),
@@ -27,16 +27,26 @@ OBJECTS = {
     'AdrenoParallelRenderEncoder': ('_MTLParallelRenderCommandEncoder', 'MTLParallelRenderCommandEncoderSPI'),
     'AdrenoComputeEncoder': ('_MTLCommandEncoder', 'MTLComputeCommandEncoderSPI'),
     'AdrenoBlitEncoder': ('_MTLCommandEncoder', 'MTLBlitCommandEncoderSPI'),
+    'AdrenoAccelerationEncoder': ('_MTLCommandEncoder', 'MTLAccelerationStructureCommandEncoderSPI'),
+    'AdrenoAccelerationStructure': ('_MTLResource', 'MTLAccelerationStructureSPI'),
+    'AdrenoResourceStateEncoder': ('_MTLCommandEncoder', 'MTLResourceStateCommandEncoderSPI'),
     'AdrenoBuffer': ('_MTLResource', 'MTLBufferSPI'),
     'AdrenoTexture': ('_MTLResource', 'MTLTextureSPI'),
+    'AdrenoTensor': ('_MTLResource', 'MTLTensorSPI'),
     'AdrenoHeap': ('_MTLHeap', 'MTLHeapSPI'),
     'AdrenoSampler': ('_MTLSamplerState', 'MTLSamplerStateSPI'),
     'AdrenoDepthStencil': ('_MTLDepthStencilState', 'MTLDepthStencilStateSPI'),
+    'AdrenoRateMap': ('_MTLRasterizationRateMap', 'MTLRasterizationRateMapSPI'),
     'AdrenoRenderPipeline': ('_MTLRenderPipelineState', 'MTLRenderPipelineStateSPI'),
     'AdrenoComputePipeline': ('_MTLComputePipelineState', 'MTLComputePipelineStateSPI'),
+    'AdrenoFunctionHandle': ('_MTLFunctionHandle', 'MTLFunctionHandleSPI'),
+    # Metal's own class has not all of the SPI either.
+    'AdrenoDynamicLibrary': ('_MTLDynamicLibrary', 'MTLDynamicLibrary'),
+    'AdrenoFunctionTable': ('_MTLResource', 'MTLVisibleFunctionTableSPI MTLIntersectionFunctionTableSPI'),
     'AdrenoArgumentEncoder': ('_MTLIndirectArgumentEncoder', 'MTLArgumentEncoder'),
     'AdrenoEvent': ('_MTLObjectWithLabel', 'MTLSharedEventSPI'),
     'AdrenoFence': ('_MTLFence', 'MTLFenceSPI'),
+    'AdrenoCounterSampleBuffer': ('_MTLObjectWithLabel', 'MTLCounterSampleBuffer'),
     'AdrenoResidencySet': ('_MTLObjectWithLabel', 'MTLResidencySetSPI'),
     'AdrenoIndirectCommands': ('_MTLResource', 'MTLIndirectCommandBufferSPI'),
     # Their SPI reads a command back, which only debuggers do.
@@ -47,9 +57,13 @@ OBJECTS = {
     'AdrenoCommandBuffer4': ('_MTL4CommandBuffer', 'MTL4CommandBufferSPI'),
     'AdrenoRenderEncoder4': ('_MTL4RenderCommandEncoder', 'MTL4RenderCommandEncoderSPI'),
     'AdrenoComputeEncoder4': ('_MTL4ComputeCommandEncoder', 'MTL4ComputeCommandEncoderSPI'),
+    'AdrenoNetworkEncoder4': ('_MTL4MachineLearningCommandEncoder', 'MTL4MachineLearningCommandEncoder'),
     'AdrenoArgumentTable': ('_MTL4ArgumentTable', 'MTL4ArgumentTableSPI'),
     'AdrenoCounterHeap': ('NSObject', 'MTL4CounterHeap'),
+    'AdrenoTextureViewPool': ('_MTLTextureViewPool', 'MTLTextureViewPoolSPI'),
     'AdrenoCompiler4': ('_MTL4Compiler', 'MTL4CompilerSPI'),
+    'AdrenoArchive4': ('_MTLObjectWithLabel', 'MTL4Archive'),
+    'AdrenoBinaryFunction': ('_MTL4BinaryFunction', 'MTL4BinaryFunctionSPI'),
 }
 # Optional methods that are left out. A client that asks respondsToSelector: takes its other way, which a refusal would keep it from, and
 # neither a framework of the desktop nor its OpenGL sends one of these to a driver's object without asking: only wrappers, which pass on what
@@ -89,9 +103,8 @@ UNANSWERED = {
         encodeEndDoWhile:offset:comparison:referenceValue: encodeStartDoWhile encodeStartElse endVirtualSubstream
         insertCompressedTextureReinterpretationFlush insertUncompressedToCompressedFlush nextVirtualSubstream setSubstream:
         signalProgress: useResourceGroup:usage: waitForProgress: waitForVirtualSubstream:""",
-    'AdrenoBlitEncoder': """
-        getTextureAccessCounters:region:mipLevel:slice:resetCounters:countersBuffer:countersBufferOffset:
-        resetTextureAccessCounters:region:mipLevel:slice:""",
+    'AdrenoAccelerationStructure': 'descriptor setDescriptor:',
+    'AdrenoResourceStateEncoder': 'copyMappingStateFromTexture:mipLevel:slice:toBuffer:offset:numTiles:',
     'AdrenoBuffer': """
         detachBacking parentGPUAddress parentGPUSize replaceBackingWithBytesNoCopy:length:deallocator: replaceBackingWithRanges:readOnly:
         resourceIndex setParentGPUAddress: setParentGPUSize:""",
@@ -101,6 +114,7 @@ UNANSWERED = {
         newTextureViewWithPixelFormat:resourceIndex: newTextureViewWithPixelFormat:textureType:levels:slices:resourceIndex:
         newTextureViewWithPixelFormat:textureType:levels:slices:swizzle:resourceIndex: resourceIndex writeAccessPattern""",
     'AdrenoHeap': 'detachBacking replaceBackingWithRanges:readOnly:',
+    'AdrenoFunctionTable': 'globalBuffer globalBufferOffset resourceIndex setGlobalBuffer: setGlobalBufferOffset: uniqueIdentifier',
     'AdrenoResidencySet': 'currentGeneration expiredGeneration generationForAllocation: setCurrentGeneration: setExpiredGeneration:',
     'AdrenoIndirectCommands': 'gpuAddress resourceIndex',
 }
@@ -109,7 +123,13 @@ UNNAMED = {
     'AdrenoQueue4': 'commitBlock:',
     'AdrenoCommandBuffer4': 'encodeSignalEvent:value: encodeWaitForEvent:value: encodeWaitForEvent:value:timeout:',
 }
-PARENTS = dict.fromkeys(('AdrenoBuffer', 'AdrenoTexture', 'AdrenoIndirectCommands'), 'AdrenoResource')
+# What the driver sends to objects of the system's own classes that no header has.
+SENT = {
+    'MTLCounterInternal': 'initWithName:description:',
+    'MTLCounterSetInternal': 'initWithName:description:counters:',
+    **dict.fromkeys((f'MTL{kind}PassSampleBufferAttachmentDescriptorArrayInternal' for kind in ('Blit', 'Compute', 'Render', 'ResourceState')), '_descriptorAtIndex:'),
+}
+PARENTS = {**dict.fromkeys(('AdrenoAccelerationStructure', 'AdrenoBuffer', 'AdrenoTexture', 'AdrenoTensor', 'AdrenoIndirectCommands'), 'AdrenoResource'), 'AdrenoFunctionTable': 'AdrenoBuffer'}
 SUBCLASSES = {'AdrenoCompiler': 'MTLCompiler'}
 
 
@@ -122,7 +142,7 @@ class Contract:
 
     def ancestry(self, name):
         """A protocol and the ones it inherits, but NSObject's."""
-        pending, found = [name], []
+        pending, found = name.split(), []
         while pending:
             name = pending.pop()
             if name in self.protocols and name != 'NSObject' and name not in found:
@@ -172,6 +192,11 @@ def driver_methods(image):
     return found
 
 
+def with_parents(owner, driver):
+    """The methods of a class of the driver and of those of the driver's that it derives from."""
+    return {**(with_parents(PARENTS[owner], driver) if owner in PARENTS else {}), **driver.get(owner, {})}
+
+
 def normalized(encoding):
     # The names of classes and structures and const do not change how an argument is passed.
     return re.sub(r'"[^"]*"|(?<=[\^{])\w+(?==)|r', '', encoding).replace('{=', '{?=')
@@ -180,7 +205,7 @@ def normalized(encoding):
 def coverage(contract, driver, listing):
     problems = []
     for owner, (base, protocol) in OBJECTS.items():
-        own = {**driver.get(PARENTS.get(owner), {}), **driver.get(owner, {})}
+        own = with_parents(owner, driver)
         inherited = contract.base_methods(base)
         required, optional = contract.methods(protocol)
         if not required:
@@ -220,6 +245,10 @@ def encodings(contract, image):
     return problems
 
 
+def sent(contract):
+    return [f'the system has no -[{owner} {selector}]' for owner, selector in SENT.items() if selector not in contract.base_methods(owner)]
+
+
 def imports(cache, image):
     dump = subprocess.run(['llvm-nm', '-m', '--undefined-only', str(image)], check=True, capture_output=True, text=True).stdout
     libraries = subprocess.run(['llvm-objdump', '--macho', '--dylibs-used', str(image)], check=True, capture_output=True, text=True).stdout
@@ -236,7 +265,7 @@ def main():
         raise SystemExit(__doc__)
     cache, image = SharedCache(arguments[0]), Path(arguments[1])
     contract = Contract(cache)
-    problems = coverage(contract, driver_methods(image), '--list' in sys.argv) + encodings(contract, image) + imports(cache, image)
+    problems = coverage(contract, driver_methods(image), '--list' in sys.argv) + encodings(contract, image) + sent(contract) + imports(cache, image)
     for problem in problems:
         print(problem, file=sys.stderr)
     return bool(problems)

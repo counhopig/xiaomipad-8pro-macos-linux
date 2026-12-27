@@ -18,6 +18,9 @@ struct Exact : Math {
 
 namespace precise {
 
+// What to multiply both sides of a quotient by, of which GREATER is the greater magnitude. A divisor above 2^126 has a reciprocal below
+// 2^-126, which is zero to the hardware.
+nir_def *quotientScale(nir_builder *, nir_def *greater);
 nir_def *divide(nir_builder *, nir_def *x, nir_def *y);              // also of halves
 nir_def *squareRoot(nir_builder *, nir_def *);
 nir_def *remainder(nir_builder *, nir_def *x, nir_def *y);            // with the sign of x

@@ -2,9 +2,11 @@
 // What a client has bound for one stage, and how it becomes the record the stage's function reads. A set costs a store and a count; a
 // draw or dispatch after one writes a new record with exactly what the function uses.
 #pragma once
+#import "AccelerationStructure.h"
 #import "Buffer.h"
 #import "Pipeline.h"
 #import "Texture.h"
+#import "metal4/TextureViewPool.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -17,12 +19,20 @@ struct BoundBuffer {
     uint64_t bytes() const { return offset < length ? length - offset : 0; }
 };
 
-// What only a kernel has: its grid, and the lengths of the threadgroup memory bound for it, which goes after what the function declares.
-struct KernelArguments {
-    const shader::Grid &grid;
-    const uint32_t *threadgroupBytes;
-    uint32_t threadgroupStart;
-};
+// Puts the threadgroup memory that a client gives a function, BYTES of each index, behind the function's OWN. Returns the size of all.
+inline uint32_t placeThreadgroupMemory(const shader::Arguments &used, uint32_t own, const uint32_t *bytes, uint32_t *places) {
+    uint32_t end = (own + 15) & ~15u;
+    forEachBit(used.threadgroupBuffers, [&](unsigned i) {
+        places[i] = end;
+        end += (bytes[i] + 15) & ~15u;
+    });
+    return end;
+}
+
+inline shader::Region packed(const MTLRegion &region) {
+    return {{uint32_t(region.origin.x), uint32_t(region.origin.y), uint32_t(region.origin.z)},
+            {uint32_t(region.size.width), uint32_t(region.size.height), uint32_t(region.size.depth)}};
+}
 
 class StageArguments {
 public:
@@ -35,13 +45,23 @@ public:
         _buffers[index] = {address, bytes, 0, nil, uint32_t(stride)};
         _version++;
     }
+    void setStructure(AdrenoAccelerationStructure *_Nullable structure, NSUInteger index) {
+        _buffers[index] = structure ? BoundBuffer{structure->_address, structure->_size, 0, structure->_memory} : BoundBuffer{};
+        _version++;
+    }
     void setBufferOffset(NSUInteger offset, NSUInteger index) {
         _buffers[index].offset = offset;
         _version++;
     }
-    void setStride(NSUInteger stride, NSUInteger index) { _buffers[index].stride = uint32_t(stride); }
+    void setStride(NSUInteger stride, NSUInteger index) {
+        _buffers[index].stride = uint32_t(stride);
+        _version++;
+    }
     void setTexture(AdrenoTexture *_Nullable texture, NSUInteger index) { setTexture(texture ? texture->_slot : 0, texture, index); }
-    void setTextureSlot(uint32_t slot, NSUInteger index) { setTexture(slot, nil, index); }
+    void setTextureID(MTLResourceID texture, NSUInteger index) {
+        setTexture(uint32_t(texture._impl), nil, index);
+        _textures[index].pooled = texture._impl >> 32 > 1;
+    }
     void setSampler(uint32_t slot, NSUInteger index) {
         _samplers[index] = slot;
         _version++;
@@ -53,9 +73,14 @@ public:
 
     uint64_t version() const { return _version; }      // another after every change, and never zero
 
+    // What a record has besides what is bound, for functions that need it.
+    struct Rest {
+        const shader::Grid *_Nullable grid;
+        const uint32_t *_Nullable threadgroup;         // the word of each index
+        const void *_Nullable draw;                    // the TessellationFactors or PassArguments
+    };
     // Writes a record and returns its address.
-    uint64_t write(Upkeep &upkeep, const StageInterface &stage, const KernelArguments *_Nullable kernel,
-                   const shader::TessellationFactors *_Nullable factors) const {
+    uint64_t write(Upkeep &upkeep, const StageInterface &stage, const Rest &rest) const {
         const shader::Arguments &arguments = stage.arguments;
         const uint32_t bytes = arguments.bytes();
         if (!bytes) return 0;
@@ -66,25 +91,25 @@ public:
         for (int half = 0; half < 2; half++) forEachBit(arguments.textures[half], [&](unsigned i) { *word++ = _textures[64 * half + i].slot; });
         for (int half = 0; half < 2; half++)
             forEachBit(arguments.writtenTextures[half], [&](unsigned i) {
-                const AdrenoTexture *texture = _textures[64 * half + i].texture;
+                const BoundTexture &bound = _textures[64 * half + i];
+                const AdrenoTexture *texture = bound.texture;
+                if (bound.pooled) {
+                    const uint32_t slot = slotToWrite(bound.slot);
+                    memcpy(static_cast<char *>(record.contents) + arguments.textureOffset(64 * half + i), &slot, sizeof slot);
+                }
                 if (texture && !texture->_shadersWrite)
                     logRefusal([NSString stringWithFormat:@"a shader's writes to a texture of pixel format %lu, usage %#lx",
                                                           texture->_shape.pixelFormat, texture->_shape.usage]);
             });
         forEachBit(arguments.samplers, [&](unsigned i) { *word++ = i < 16 ? _samplers[i] : stage.constantSamplers[i - 16]; });
-        if (kernel) {
-            uint32_t start = kernel->threadgroupStart;
-            forEachBit(arguments.threadgroupBuffers, [&](unsigned i) {
-                *word++ = start;
-                start += (kernel->threadgroupBytes[i] + 15) & ~15u;
-            });
-        }
+        forEachBit(arguments.threadgroupBuffers, [&](unsigned i) { *word++ = rest.threadgroup[i]; });
+        if (!arguments.buffersApart) forEachBit(arguments.strides, [&](unsigned i) { *word++ = _buffers[i].stride; });
         forEachBit(arguments.codedTextures, [&](unsigned i) {
             memcpy(word, _textures[i].texture->_codes.get(), sizeof(shader::TextureCodes));
             word += sizeof(shader::TextureCodes) / sizeof *word;
         });
-        if (kernel && arguments.readsGrid) memcpy(word, &kernel->grid, sizeof kernel->grid);
-        if (factors) memcpy(static_cast<char *>(record.contents) + arguments.factorsOffset(), factors, sizeof *factors);
+        if (arguments.readsGrid) memcpy(word, rest.grid, sizeof *rest.grid);
+        if (arguments.drawBytes()) memcpy(static_cast<char *>(record.contents) + arguments.drawOffset(), rest.draw, arguments.drawBytes());
         return record.address;
     }
 
@@ -92,10 +117,10 @@ public:
     uint64_t writeBuffers(Upkeep &upkeep, const shader::Arguments &arguments) const {
         const uint32_t count = std::bit_width(arguments.buffers);
         if (!count) return 0;
-        struct Entry { uint64_t address, unused; };
+        struct Entry { uint64_t address, stride; };
         static_assert(sizeof(Entry) == shader::bufferTableStride);
         const Slice table = upkeep.allocate(count * sizeof(Entry));
-        for (uint32_t i = 0; i < count; i++) static_cast<Entry *>(table.contents)[i] = {_buffers[i].address(), 0};
+        for (uint32_t i = 0; i < count; i++) static_cast<Entry *>(table.contents)[i] = {_buffers[i].address(), _buffers[i].stride};
         return table.address;
     }
 
@@ -119,11 +144,12 @@ public:
 private:
     struct BoundTexture {
         uint32_t slot;
+        bool pooled;                                   // see AdrenoTextureViewPool
         AdrenoTexture *__unsafe_unretained _Nullable texture;           // null when all that is known is its slot
     };
 
     void setTexture(uint32_t slot, AdrenoTexture *_Nullable texture, NSUInteger index) {
-        _textures[index] = {slot, texture};
+        _textures[index] = {slot, false, texture};
         if (index < 64) {
             const uint64_t bit = uint64_t(1) << index;
             _coded = texture && texture->_codes ? _coded | bit : _coded & ~bit;

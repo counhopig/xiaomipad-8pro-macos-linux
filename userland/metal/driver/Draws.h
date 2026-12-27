@@ -4,6 +4,9 @@
 #import "Arguments.h"
 #import "RenderPass.h"
 
+#include <array>
+#include <memory>
+
 NS_ASSUME_NONNULL_BEGIN
 
 @class AdrenoDepthStencil, AdrenoIndirectCommands;
@@ -33,9 +36,14 @@ public:
     void setTessellationFactorScale(float scale);
     void setControlPointIndices(uint64_t address);
     void setVisibilityResult(MTLVisibilityResultMode mode, NSUInteger offset);
+    void setColorMap(MTLLogicalToPhysicalColorAttachmentMap *_Nullable map);
+    void setViews(NSUInteger count, const MTLVertexAmplificationViewMapping *_Nullable mappings);
+    void setThreadgroupMemory(NSUInteger bytes, NSUInteger offset, NSUInteger index);       // in what each tile keeps
 
     // The tables that Metal 3 sets one by one, until others are set.
     StageArguments vertex, fragment;
+    MeshStages &meshStages();
+    KernelStage &tileStage();
     void setTable(const StageArguments &table, MTLRenderStages stages);
 
     // ---- draws
@@ -45,13 +53,19 @@ public:
     void drawIndirect(MTLPrimitiveType type, uint64_t arguments);
     void drawIndexedIndirect(MTLPrimitiveType type, const adreno::Memory &indices, MTLIndexType indexType, uint64_t arguments);
     void drawPatches(NSUInteger start, NSUInteger count, const adreno::Memory &indices, NSUInteger instances, NSUInteger baseInstance);
+    void drawPatchesIndirect(const adreno::Memory &indices, uint64_t arguments);
+    // In MeshDraws.mm. The grid is of object threadgroups if there are any, else of mesh threadgroups.
+    void drawMeshThreadgroups(MTLSize grid, MTLSize object, MTLSize mesh);
+    void drawMeshThreads(MTLSize grid, MTLSize object, MTLSize mesh);
+    void drawMeshIndirect(uint64_t threadgroups, MTLSize object, MTLSize mesh);
+    void dispatchThreadsPerTile(MTLSize threads);
     // False for commands that cannot be executed. The second takes their range from memory.
     bool execute(AdrenoIndirectCommands *commands, NSRange range);
     bool execute(AdrenoIndirectCommands *commands, uint64_t range);
 
     // ---- what draws reach without being given it, and in which order
     void use(AdrenoMemory *__unsafe_unretained memory, Units units, bool written);
-    void barrier(MTLRenderStages after, MTLRenderStages before, bool attachments);
+    void barrier(MTLRenderStages after, MTLRenderStages before, bool attachments, Units more = 0);          // MORE on both sides
 
     Upkeep &upkeep;
 
@@ -64,10 +78,18 @@ private:
 
     void applyScissors();
     void endQuery();
-    void bindVertexBuffers();
-    void writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const shader::TessellationFactors *_Nullable factors);
-    bool prepare(const Topology &topology);
-    bool prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipeline *_Nullable pipeline);
+    void bindVertexBuffers(const VertexBuffers &wanted);
+    void push(uint32_t offset, const auto &constants);
+    void writeArguments(BoundArguments &bound, const StageInterface &function, shader::Stage stage, const void *_Nullable draw);
+    bool prepare(MTLPrimitiveType type);
+    bool prepare(const Topology &topology, bool meshed = false);
+    bool prepare(KernelStage &stage, const KernelFunction &function, MTLSize threads, const void *_Nullable draw, MeshDraw::Run &run);
+    void drawMeshes(const adreno::Dispatch &first, uint64_t threadgroups, MTLSize object, MTLSize mesh);
+    void readArguments();
+    bool prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipeline *_Nullable pipeline, bool any);
+    void expectPipelines(AdrenoIndirectCommands *commands);
+    AdrenoRenderPipeline *_Nullable anyPipelineOf(AdrenoIndirectCommands *commands);
+    uint64_t tiles();                                  // the address of the shader::Tiles for the pipeline's functions, or zero if they cannot run
 
     Recording &_recording;
     RenderPass &_pass;
@@ -75,7 +97,7 @@ private:
     VkCommandBuffer _commands;
 
     AdrenoRenderPipeline *__unsafe_unretained _Nullable _pipeline = nil;
-    bool _pipelineChanged = false;
+    bool _pipelineChanged = false, _colorMapChanged = false;
     VkPipeline _bound = VK_NULL_HANDLE;
     VkPrimitiveTopology _topology = VK_PRIMITIVE_TOPOLOGY_MAX_ENUM;
     BoundArguments _vertex{vertex}, _fragment{fragment};
@@ -84,9 +106,26 @@ private:
     shader::TessellationFactors _factors = {.scale = 1};
     AdrenoMemory *__unsafe_unretained _Nullable _factorMemory = nil;
 
+    using EachColor = std::array<uint32_t, 8>;
+    static constexpr EachColor alike = {0, 1, 2, 3, 4, 5, 6, 7};
+    EachColor _colorMap = alike;                       // the attachment of each colour of a pipeline that maps them
+    EachColor _placed = alike;                         // the colour of the bound pipeline that each attachment is
+    void placeColors();
+    void placeColors(const EachColor &placed);
+
+    uint32_t _views = shader::viewPlace(0, 0, 0);
+    bool _viewsChanged = true;                         // since a pipeline was told
+
     VkQueryPool _queries = VK_NULL_HANDLE;
     uint32_t _queriesUsed = 0;
     bool _counting = false;
+    Units _beforeArguments = 0;                        // as in HazardTracker, within the pass
+    std::unique_ptr<MeshStages> _meshStages;           // for encoders that have mesh draws
+    std::unique_ptr<KernelStage> _tileStage;           // and tile functions
+    uint32_t _tileMemory[31] = {};                     // the offset of each index in the threadgroup memory of a tile
+    bool _orderedWrites = false;                       // by fragments of ordered pipelines, that no barrier has shown to others yet
+    bool _meshesWait = false;                          // the next mesh draw, for the functions of the last
+    bool _drawsBeforeMeshes = false;                   // that functions would have to wait for, which run before the whole pass
 };
 
 NS_ASSUME_NONNULL_END

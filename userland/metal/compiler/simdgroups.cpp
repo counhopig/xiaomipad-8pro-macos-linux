@@ -94,6 +94,7 @@ void splitWaves(nir_shader *shader, unsigned wave, unsigned threads) {
 }
 
 void orderThreads(nir_shader *shader) {
+    if (shader->info.derivative_group != DERIVATIVE_GROUP_NONE) return;
     auto knowsItsSimdgroup = [](nir_intrinsic_instr *i) {
         return nir_intrinsic_has_semantic(i, NIR_INTRINSIC_SUBGROUP) || (i->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(i) == SCOPE_SUBGROUP);
     };

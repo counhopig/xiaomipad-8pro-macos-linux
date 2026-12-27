@@ -7,7 +7,7 @@
 class IOSurfaceDeviceCache;
 class IOSurfaceSharedEvent;
 using DeviceCacheControl=void (*)(void *accelerator,IOSurfaceDeviceCache *,unsigned operation,unsigned long long,unsigned long long);
-#ifndef ADRENO830_HOST_TEST
+#ifndef GPU_HOST_TEST
 static_assert(__builtin_ptrauth_type_discriminator(DeviceCacheControl)==0xf8d7,"IOSurfaceDeviceCache::wait authenticates the pointer with it");
 #endif
 /* wait(), accelRelease(), signalEventOperation(): called without the surface's lock, which the last release of a cache takes. free() and purge(),

@@ -6,6 +6,7 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -17,6 +18,7 @@ class Submissions;
 @public
     adreno::Device *_gpu;
     std::atomic<uint64_t> _allocatedBytes;
+    std::mutex _sparseLock;                            // of where the tiles of all sparse resources are, in the order of their changes
 }
 - (nullable instancetype)initWithAccelerator:(io_service_t)accelerator;
 @property (nonatomic, readonly) uint64_t registryID;

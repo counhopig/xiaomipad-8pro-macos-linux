@@ -14,27 +14,27 @@ enum : uint32_t {Lowest=Sm8750BandwidthVotes::LowestPeak,Window=Sm8750BandwidthV
 /* ---- the kernel */
 
 static std::atomic<uint64_t> clock_ns=1000000000;
-struct A830Call {A830CallFn function;void *self;std::atomic<bool> pending=false;std::atomic<uint64_t> deadline=0;std::atomic<unsigned> entered=0;};
-static A830Call storage[2],*calls[2];                             /* at once, later */
+struct GpuCall {GpuCallFn function;void *self;std::atomic<bool> pending=false;std::atomic<uint64_t> deadline=0;std::atomic<unsigned> entered=0;};
+static GpuCall storage[2],*calls[2];                             /* at once, later */
 static unsigned made;
 static std::atomic<unsigned> woken;                    /* times a thread ran */
-uint64_t a830Now(void) {return clock_ns;}
-uint64_t a830NsToAbs(uint64_t ns) {return ns;}
-A830Call *a830CallAllocate(A830CallFn function,void *self)
+uint64_t GpuNow(void) {return clock_ns;}
+uint64_t GpuNsToAbs(uint64_t ns) {return ns;}
+GpuCall *GpuCallAllocate(GpuCallFn function,void *self)
 {
     if(made>=2)return nullptr;
-    A830Call *call=&storage[made];
+    GpuCall *call=&storage[made];
     call->function=function;
     call->self=self;
     calls[made++]=call;
     return call;
 }
-bool a830CallEnter(A830Call *c) {c->deadline=0;++c->entered;return c->pending.exchange(true);}
-bool a830CallEnterDelayed(A830Call *c,uint64_t deadline) {c->deadline=deadline;++c->entered;return c->pending.exchange(true);}
-bool a830CallCancel(A830Call *c) {return c->pending.exchange(false);}
+bool GpuCallEnter(GpuCall *c) {c->deadline=0;++c->entered;return c->pending.exchange(true);}
+bool GpuCallEnterDelayed(GpuCall *c,uint64_t deadline) {c->deadline=deadline;++c->entered;return c->pending.exchange(true);}
+bool GpuCallCancel(GpuCall *c) {return c->pending.exchange(false);}
 static void run()
 {
-    for(A830Call *c:calls)if(c->pending && c->deadline<=clock_ns) {c->pending=false;++woken;c->function(c->self,nullptr);}
+    for(GpuCall *c:calls)if(c->pending && c->deadline<=clock_ns) {c->pending=false;++woken;c->function(c->self,nullptr);}
 }
 static void pass(unsigned ms) {for(;ms;--ms) {clock_ns+=1000000;run();}}
 
