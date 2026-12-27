@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Build native macOS components in an external output directory on x86_64 Linux."""
 import argparse
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 import fcntl
 import functools
@@ -24,6 +26,15 @@ import zipfile
 REPO = Path(__file__).resolve().parents[1]
 PIN = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
 _HOST_ENV = runpy.run_path(str(REPO / 'tools/build-support/host_env.py'))
+
+
+# Set only by the isolated public build or the private prebuilt assembler.
+# A shell variable alone must never change source builds or select a cache.
+PUBLIC = False
+
+
+def prebuilt_tools():
+    return runpy.run_path(str(REPO / 'tools/build-support/prebuilt.py'))
 
 
 def board_name():
@@ -123,6 +134,8 @@ def build_jobs(requested=None):
 
 def in_container(output, inputs, image, script, *args, extra_env=(), extra_mounts=()):
     jobs = build_jobs()
+    if PUBLIC:
+        extra_env = (*extra_env, *[f'{k}={v}' for k, v in prebuilt_tools()['PUBLIC_ENV'].items()])
     sdk_mounts = []
     mac_sdk = (inputs / PIN['mac_sdk']['directory']).resolve()
     if (mac_sdk / 'SDKSettings.json').is_file():
@@ -199,6 +212,14 @@ def ensure_display_abi(output, inputs, *, need_header=True):
             '--source', member['source'], '--only', member['file'])
     if digest(target) != member['sha256']:
         sys.exit(f'Wrong {member["file"]} digest. Supply the pinned input at {local}')
+    if not need_header:
+        # A hydrated tree has no SDK include directory. Only the pinned KC
+        # is needed to link the public objects to the owner's base collection.
+        in_container(output, inputs, container_image(inputs, directory), 'decompress-kernelcache.py',
+                     str(Path('/build/driver-inputs/apple') / relative),
+                     '/build/driver-inputs/desktop_collection.bin', '--sha256', pin['sha256'])
+        stamp.write_text(key)
+        return
     in_container(output, inputs, container_image(inputs, directory), 'drivers.py', '--prepare-only')
     stamp.write_text(key)
     pc['store_tree'](cache_root, 'display-abi', key, mapping,
@@ -284,8 +305,19 @@ def board_driver(subdir):
     return REPO / 'drivers/board' / board_name() / subdir
 
 
+# One selection for the entire collection build, including cache lookups,
+# compiler staging and the final input consistency check.
+_OWNER_FIRMWARE = ContextVar('owner_firmware', default=None)
+
+
+def driver_firmware_root(inputs):
+    return _OWNER_FIRMWARE.get() or Path(inputs) / 'piano-firmware'
+
+
 def stage_piano_firmware(output, inputs):
-    src = inputs / 'piano-firmware'
+    if PUBLIC:
+        raise ValueError('Vendor firmware staging forbidden in public mode')
+    src = driver_firmware_root(inputs)
     dst = output / 'driver-inputs/piano-firmware'
     dst.mkdir(parents=True, exist_ok=True)
     # Only manage the four board inputs copied by this build. Reused outputs may
@@ -308,7 +340,7 @@ def keyboard_version(inputs=None):
     for path in [REPO / 'pins/keyboard.lock.toml', *files]:
         state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     if board_name() == 'piano' and inputs is not None:
-        fw = Path(inputs) / 'piano-firmware/MCU_Upgrade.bin'
+        fw = driver_firmware_root(inputs) / 'MCU_Upgrade.bin'
         if fw.is_file():
             state.update(b'piano-firmware/MCU_Upgrade.bin\0' + fw.read_bytes() + b'\0')
     return state.hexdigest()
@@ -323,7 +355,8 @@ def backlight_version():
     folder = board_driver('backlight')
     files = [p for p in sources(folder) if p.suffix in ('.cpp', '.h', '.py', '.xml', '.json')]
     display_root = REPO / 'drivers/soc/display'
-    files += [p for p in sources(display_root) if 'tests' not in p.relative_to(display_root).parts]
+    files += [p for p in sources(display_root) if 'tests' not in p.relative_to(display_root).parts
+              and not (PUBLIC and p.name == 'DpuScaleLut.h')]
     files += [REPO / 'userland/gop-shot/GopShot.h', board_file('gop.toml'),
               REPO / 'drivers/soc/frametrace/FrameTrace.h',
               REPO / 'drivers/soc/gpu/GpuFrame.h']
@@ -343,7 +376,7 @@ def touch_version(inputs=None):
     if board_name() == 'piano' and inputs is not None:
         for variant in ('boe', 'csot'):
             name = f'novatek_nt36532_piano_fw_{variant}.bin'
-            fw = Path(inputs) / 'piano-firmware' / name
+            fw = driver_firmware_root(inputs) / name
             if fw.is_file():
                 state.update(f'piano-firmware/{name}\0'.encode() + fw.read_bytes() + b'\0')
     return state.hexdigest()
@@ -406,6 +439,8 @@ class _MippsSnapshot:
 
 
 def _select_mipps_header(inputs):
+    if PUBLIC:
+        return _MippsSnapshot(), b''
     # Match standalone quoted-include precedence. Fingerprint the same bytes used for the power version.
     local = _repo_mipps_keys_path()
     external = None if local else _mipps_keys_path(inputs)
@@ -416,10 +451,12 @@ def _select_mipps_header(inputs):
 
 
 def _power_mipps_identity(inputs):
-    return _select_mipps_header(inputs)[0]
+    return _MippsSnapshot() if PUBLIC else _select_mipps_header(inputs)[0]
 
 
 def _validate_mipps_keys_isolation(output, inputs):
+    if PUBLIC:
+        return
     if header := _mipps_keys_path(inputs):
         resolved = header.resolve()
         if resolved.is_relative_to(output.resolve()) or resolved.is_relative_to(REPO.resolve()):
@@ -453,7 +490,7 @@ def _power_version_and_mipps(inputs):
                   if p != repo_header and 'tests' not in p.relative_to(root).parts
                   and p.suffix in ('.cpp', '.c', '.h', '.inc', '.json', '.py')]
     files += sources(REPO / 'drivers/common/tlmm', '*.h', recursive=False)
-    snapshot, header_data = _select_mipps_header(inputs)
+    snapshot, header_data = (_MippsSnapshot(), b'') if PUBLIC else _select_mipps_header(inputs)
     if snapshot.local:
         files.append(repo_header)
         files.sort()
@@ -589,13 +626,13 @@ def _build_wifi(output, inputs, image):
 def _build_keyboard(output, inputs, image):
     kbd_compile = '/project/' + board_driver('keyboard').relative_to(REPO).as_posix() + '/compile.py'
     keyboard_env = ('PIANO_KEYBOARD_FW=/build/driver-inputs/piano-firmware/MCU_Upgrade.bin'
-                    if (inputs / 'piano-firmware/MCU_Upgrade.bin').is_file() else 'PIANO_KEYBOARD_NO_FIRMWARE=1')
+                    if not PUBLIC and (driver_firmware_root(inputs) / 'MCU_Upgrade.bin').is_file() else 'PIANO_KEYBOARD_NO_FIRMWARE=1')
     in_container(output, inputs, image, kbd_compile, extra_env=(keyboard_env,))
 
 
 def _build_audio(output, inputs, image):
     audio_env = ()
-    if (inputs / 'piano-firmware/fs19xx.fsm').is_file():
+    if not PUBLIC and (driver_firmware_root(inputs) / 'fs19xx.fsm').is_file():
         audio_env = ('FS19XX_PRESET_PATH=/build/driver-inputs/piano-firmware/fs19xx.fsm',)
     in_container(output, inputs, image, '/project/drivers/soc/audio/compile.py', extra_env=audio_env)
     in_container(output, inputs, image, '/project/drivers/soc/audio-output/compile.py')
@@ -603,7 +640,7 @@ def _build_audio(output, inputs, image):
 
 def _build_power(output, inputs, image, *, mipps_snapshot=None):
     _validate_mipps_keys_isolation(output, inputs)
-    selected = _power_mipps_identity(inputs)
+    selected = _MippsSnapshot() if PUBLIC else _power_mipps_identity(inputs)
     if mipps_snapshot is not None and selected != mipps_snapshot:
         raise RuntimeError('MiPPS header selection changed before compilation')
     mipps_keys = selected.external
@@ -641,7 +678,8 @@ DRIVER_GROUPS = (
     DriverGroup('wifi', ('Sm8750Wifi', 'Sm8750WifiEthernet', 'Sm8750AirLink'),
                 lambda _inputs: wifi_tools()['kext_version'](), builder='custom', custom_build=_build_wifi),
     DriverGroup('audio', ('PianoAdsp', 'PianoAudio', 'PianoAudioOutput'),
-                lambda inputs: audio_tools()['version'](inputs), builder='custom', custom_build=_build_audio),
+                lambda inputs: audio_tools()['version'](inputs, firmware_root=_OWNER_FIRMWARE.get()),
+                builder='custom', custom_build=_build_audio),
     DriverGroup('power', ('PianoPower', 'PianoPump', 'PianoPenCharger'),
                 lambda inputs: power_version(inputs), builder='custom', custom_build=_build_power),
     DriverGroup('keyboard', ('PianoKeyboard',), lambda inputs: keyboard_version(inputs),
@@ -656,6 +694,8 @@ DRIVER_MODULES = {g.name: list(g.modules) for g in DRIVER_GROUPS if not g.always
 
 
 def driver_versions(inputs=None, *, power_ver=None):
+    if PUBLIC:
+        inputs = None
     modules = set(runpy.run_path(str(REPO / 'tools/build-support/collection.py'))['MODULES'])
     return {
         spec.name: power_ver if spec.name == 'power' and power_ver is not None else spec.version_fn(inputs)
@@ -717,6 +757,8 @@ def ensure_driver_groups(output, inputs, versions, persistent=False):
     for group, ver in versions.items():
         items = _driver_artifacts(output, group, persistent)
         stamp = _driver_stamp(output, group, persistent)
+        if PUBLIC and (stamp.exists() or any(os.path.lexists(path) for _, path in items)):
+            raise ValueError(f'Unexpected existing driver output in public build: {group}')
         if stamp.is_file() and stamp.read_text() == ver and _artifacts_present(items):
             continue
         is_private = False
@@ -726,7 +768,7 @@ def ensure_driver_groups(output, inputs, versions, persistent=False):
                 raise RuntimeError('Power inputs changed before compilation')
             is_private = mipps_snapshot.keyed
         stamp.unlink(missing_ok=True)
-        if pc['restore_tree'](cache_root, _driver_cache_category(group, persistent), ver, items,
+        if not PUBLIC and pc['restore_tree'](cache_root, _driver_cache_category(group, persistent), ver, items,
                               private=is_private) is not None:
             if group == 'power' and _power_mipps_identity(inputs) != mipps_snapshot:
                 raise RuntimeError('Power inputs changed during cache restore')
@@ -739,7 +781,8 @@ def ensure_driver_groups(output, inputs, versions, persistent=False):
         return
 
     ensure_driver_compile_env(output, inputs)
-    stage_piano_firmware(output, inputs)
+    if not PUBLIC:
+        stage_piano_firmware(output, inputs)
 
     drivers_py_groups = []
     for group in missing:
@@ -768,6 +811,8 @@ def ensure_driver_groups(output, inputs, versions, persistent=False):
         stamp = _driver_stamp(output, group, persistent)
         stamp.parent.mkdir(parents=True, exist_ok=True)
         stamp.write_text(ver)
+        if PUBLIC:
+            continue
         pc['store_tree'](cache_root, _driver_cache_category(group, persistent), ver,
                          _driver_artifacts(output, group, persistent), private=is_private)
 
@@ -1052,7 +1097,7 @@ def kernel_kdk_version():
 
 def build_kernel_fresh(output, inputs, *, replace=False):
     kver = kernel_version()
-    if not replace and restore_kernel_cache(output, inputs, kver):
+    if not PUBLIC and not replace and restore_kernel_cache(output, inputs, kver):
         print(output / 'builder/out/k27/kernel.macho')
         return
     sdk = inputs / PIN['sdk']['directory']
@@ -1200,7 +1245,7 @@ def firmware_version(esp, board_config=None):
     }
     version = hashlib.sha256(json.dumps([esp, PIN['container'], fw_board], sort_keys=True).encode())
     board = board_name()
-    files = ['pins/firmware.lock.toml', f'firmware/vendor/{board}/SecParti.cfg', board_dts().relative_to(REPO).as_posix(),
+    files = ['pins/firmware.lock.toml', board_dts().relative_to(REPO).as_posix(),
              'tools/fw-prepare-diagnostic.py', 'tools/fw-stage-profile.py', 'tools/boot-stage-darwin.py',
              'tools/fw-compile-diagnostic.sh', 'firmware/diagnostic/Checkpoint.h', 'firmware/diagnostic/Banner.c',
              'firmware/diagnostic/Banner.inf', 'boot/stage0/handoff.h', 'tools/piano-memory.py']
@@ -1255,9 +1300,6 @@ def build_firmware(output, inputs, src, esp, board_config):
         print(*(path for path, _ in products), sep='\n')
         return
     lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
-    secpart = REPO / 'firmware/vendor' / board / 'SecParti.cfg'
-    if digest(secpart) != lock[board]['secpart_sha256']:
-        sys.exit(f'Bundled UEFI configuration differs from the firmware lock: {secpart}')
     uefi = inputs / 'git/uefi'
     if not uefi.is_dir() or any(
             subprocess.run(['git', '-C', uefi / tree['path'], 'cat-file', '-e', tree['commit'] + '^{commit}'],
@@ -1291,7 +1333,7 @@ def build_firmware(output, inputs, src, esp, board_config):
         with tempfile.TemporaryDirectory(dir=output) as preparation:
             staged = Path(preparation) / 'source'
             prep_cmd = [sys.executable, REPO / 'tools/fw-prepare-diagnostic.py', '--uefi', uefi,
-                        '--unixnu', unixnu, '--secpart', secpart, '--output', staged]
+                        '--unixnu', unixnu, '--output', staged]
             if ext4:
                 prep_cmd += ['--ext4', ext4]
             run(*prep_cmd)
@@ -1525,11 +1567,40 @@ def merge_boot_args(args, extra):
     return ' '.join(tokens)
 
 
-def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, development=False, root_image=None,
-              project=None, boot_args=(), *, collection_ver, private):
+def boot_parts_version():
+    state = hashlib.sha256(firmware_version(True).encode())
+    return product_cache_tools()['hash_paths'](state, REPO, [REPO / name for name in (
+        'tools/boot-build-kc.py', 'tools/boot-build-diagnostics.py', 'boot/darwin/shim.c',
+        'boot/diagnostic', 'boot/adt/dts', 'firmware/diagnostic')]).hexdigest()
+
+
+def boot_device_tree(output, inputs):
     directory = output / 'boot-inputs'
     directory.mkdir(exist_ok=True)
-    (directory / f'{board_name()}-abl.dtb').write_bytes(linux_release(inputs, directory)['dtb'])
+    tree = directory / f'{board_name()}-abl.dtb'
+    tree.write_bytes(linux_release(inputs, directory)['dtb'])
+    return tree
+
+
+def boot_parts(output, inputs):
+    directory = output / 'boot-inputs'
+    directory.mkdir(exist_ok=True)
+    _HOST_ENV['docker_run'](
+        container_image(inputs, directory),
+        ['python3', '-c', 'import runpy; from pathlib import Path; '
+         'runpy.run_path("/project/tools/boot-build-kc.py")["compile_esp_parts"](Path("/firmware.fd"),Path("/parts"))'],
+        mounts=['-v', f'{output / "piano-esp.fd"}:/firmware.fd:ro', '-v', f'{directory}:/parts',
+                '-v', f'{REPO}:/project:ro'],
+        env=['BOARD=piano', 'PATH=/usr/lib/llvm-21/bin:/usr/bin:/bin', 'PYTHONDONTWRITEBYTECODE=1'])
+    return directory / 'esp-shim.bin', directory / 'board.dtb'
+
+
+def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, development=False, root_image=None,
+              project=None, boot_args=(), *, collection_ver, private, prebuilt=False):
+    directory = output / 'boot-inputs'
+    directory.mkdir(exist_ok=True)
+    if not prebuilt:
+        boot_device_tree(output, inputs)
     firmware_lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
     suffix = '-persistent' if persistent else ''
     variant = '-esp' if esp else ''
@@ -1539,6 +1610,8 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
                '--abl-splash-region', '--output', f'/boot-output/{filename}']
     if esp:
         command += ['--esp-bundle', '/boot-output/BOOT.BIN']
+    if prebuilt:
+        command += ['--shim', '/build/boot-inputs/esp-shim.bin', '--board-dtb', '/build/boot-inputs/board.dtb']
     mounts = []
     if data:
         for name, path in [('data-seed', data), ('trust-cache', trust)]:
@@ -1891,7 +1964,7 @@ def disk_capacity(layout, disk_sectors=None, android_gib=None, linux_gib=None):
 
 
 def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, development=False,
-           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False):
+           disk_gib=512, disk_sectors=None, android_gib=None, linux_gib=None, cryptex_in_system=False, prebuilt=None, firmware_root=None):
     """Build everything tools/install takes for one layout. The desktop step reuses the products the
     output directory already holds; the steps after it take minutes and are always redone."""
     work = output / 'bundle-work'
@@ -1911,20 +1984,28 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
 
     # Everything a later step would fail on is checked before the first one runs.
     problems = runpy.run_path(str(REPO / 'tools/build-support/preflight.py'))['check'](
-        output, inputs, PIN, digest)
+        output, inputs, PIN, digest, prebuilt=prebuilt is not None)
     if problems:
         print(f'Preflight found {len(problems)} problem(s); nothing was built:', file=sys.stderr)
         for problem in problems:
             print('  - ' + problem, file=sys.stderr)
         sys.exit(1)
     print('==> Preflight: host tools, Docker, KVM, disk space and Apple inputs are in place', flush=True)
+    if prebuilt is not None:
+        print(f'==> Prebuilt source {prebuilt}', flush=True)
+        if not dry_run:
+            host_tools = prebuilt_tools()['hydrate'](prebuilt, inputs, output, _prebuilt_helpers())
+            os.environ['APFS_PREBUILT_DIR'] = str(host_tools)
+            os.environ['PIANO_BUILD_CACHE'] = str(output / 'private-cache')
     if not dry_run:
         shutil.rmtree(work, ignore_errors=True)
         work.mkdir(parents=True)
     # The XNU kernel comes first: it is the step that consumes the iPhoneOS SDK and the KDK.
     kernel = output / 'builder/out/k27/kernel.macho'
     stamp = kernel.parent / 'kernel.inputs.sha256'
-    if not kernel.is_file():
+    if prebuilt is not None:
+        print('==> XNU kernel and persistent drivers from prebuilt', flush=True)
+    elif not kernel.is_file():
         step('XNU kernel', python, __file__, 'kernel', '--inputs', inputs, '--output', output)
     elif stamp.is_file() and stamp.read_text() == kernel_version():
         step('XNU kernel (reused)', python, __file__, 'kernel', '--inputs', inputs, '--output', output)
@@ -1935,22 +2016,45 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
     size_args = (['--disk-sectors', str(sectors)] +
                  (['--android-gib', str(android_gib)] if android_gib is not None else []) +
                  (['--linux-gib', str(linux_gib)] if linux_gib is not None else []))
-    step(f'Desktop with the system disk sized for the {layout} layout; up-to-date products are reused',
-         python, __file__, 'desktop', '--inputs', inputs, '--output', output, '--esp', '--persistent-data',
-         '--reset-after', 0, '--layout', layout, *size_args,
-         *(['--recipe', recipe] if recipe else []), *(['--development'] if development else []),
-         *(['--cryptex-in-system'] if cryptex_in_system else []))
+    require_firmware = prebuilt is not None or firmware_root is not None
+    firmware_root = Path(firmware_root or inputs / 'piano-firmware').resolve()
+    if prebuilt is not None:
+        if not dry_run:
+            size = disk_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)
+            desktop = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
+            private = desktop['build'](output, inputs, recipe, size, cryptex_in_system=cryptex_in_system,
+                                       firmware_root=firmware_root)
+            # Link Apple components locally. Never consult driver/KC caches, key inputs
+            # or source compilers in this mode, even if private firmware is present.
+            ensure_collection_env(output, inputs)
+            in_container(output, inputs, PIN['container']['image'], 'collection.py', '--persistent-data')
+            versions = prebuilt_tools()['expected_components'](_prebuilt_helpers())['drivers']
+            version = collection_link_version(True, digest(kernel), versions)
+            (output / 'kernelcollection-persistent.link-version').write_text(_collection_stamp(version, False))
+            pack_boot(output, inputs, private / 'scratch-disk.img', private / 'graphics.trustcache',
+                      True, True, 0, project=private / 'scratch-project.img',
+                      collection_ver=version, private=False, prebuilt=True)
+    else:
+        step(f'Desktop with the system disk sized for the {layout} layout; up-to-date products are reused',
+             python, __file__, 'desktop', '--inputs', inputs, '--output', output, '--esp', '--persistent-data',
+             '--reset-after', 0, '--layout', layout, *size_args,
+             '--firmware-root', firmware_root,
+             *(['--recipe', recipe] if recipe else []), *(['--development'] if development else []),
+             *(['--cryptex-in-system'] if cryptex_in_system else []))
     disk = volumes / 'disk.img'
     size = disk_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)
     if dry_run:
         built = disk.stat().st_size >> 20 if disk.is_file() else None
         print(f'    System disk {size} MiB; the current one is {built} MiB: ' + ('reused' if built == size else 'rebuilt'), flush=True)
-    step('Stage 0 boot selector', python, __file__, 'stage0', '--inputs', inputs, '--output', output)
+    if prebuilt is None:
+        step('Stage 0 boot selector', python, __file__, 'stage0', '--inputs', inputs, '--output', output)
     esp_stage = work / 'esp'
     has_linux = 'linux' in _layout_names()['LAYOUT_SYSTEMS'][layout]
     if not dry_run:
         if esp_files:
             shutil.copytree(esp_files, esp_stage)
+        if require_firmware:
+            runpy.run_path(str(REPO / 'tools/build-support/firmware_cache.py'))['stage_esp'](firmware_root, esp_stage)
         (esp_stage / 'EFI/UniXNU').mkdir(parents=True, exist_ok=True)
         efi_names = ('UniXNU.efi', 'Ext4Dxe.efi') if has_linux else ('UniXNU.efi',)
         for name in efi_names:
@@ -1961,7 +2065,7 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
          '--stage0', output / 'stage0.bin', '--uefi-esp', loader, '--layout', layout,
          *size_args,
          '--version', (REPO / 'VERSION').read_text().strip(), '--esp-files', esp_stage,
-         '--output', work / 'bundle')
+         *(['--require-firmware'] if require_firmware else []), '--output', work / 'bundle')
     if not dry_run:
         shutil.rmtree(final, ignore_errors=True)
         (work / 'bundle').rename(final)
@@ -1977,7 +2081,12 @@ def main():
     layouts = layout_mod['LAYOUTS']
     presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle'])
+    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle', 'prebuilt'])
+    parser.add_argument('--dist', type=Path, help='empty directory for the four public release archives')
+    parser.add_argument('--prebuilt', metavar='DIR|URL', help='bundle using a verified piano release')
+    parser.add_argument('--from-source', action='store_true', help='bundle using a local source build (default)')
+    parser.add_argument('--firmware-root', type=lambda p: Path(p).resolve(),
+                        help='private piano-firmware directory for drivers, desktop and ESP assembly')
     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')
     parser.add_argument('--reset-after', type=int, metavar='SECONDS',
@@ -2063,10 +2172,29 @@ def main():
     sectors = args.disk_sectors or layout_mod['DISK_PRESETS'][args.disk_gib]
     data_size = (disk_capacity(args.layout, disk_sectors=sectors, android_gib=args.android_gib,
                                linux_gib=args.linux_gib) if args.layout else args.disk_size_mib or 102400)
+    if (args.target == 'prebuilt' or args.prebuilt is not None) and args.board != 'piano':
+        parser.error('prebuilt releases require board piano')
+    if (args.target == 'prebuilt') != bool(args.dist):
+        parser.error('prebuilt requires --dist DIR, which is only valid for prebuilt')
+    if (args.prebuilt is not None or args.from_source) and args.target != 'bundle':
+        parser.error('--prebuilt and --from-source require bundle')
+    if args.prebuilt is not None and (not args.prebuilt or args.development or args.from_source):
+        parser.error('--prebuilt requires a release source and excludes --development and --from-source')
+    if args.firmware_root and args.target not in ('bundle', 'desktop', 'wifi', 'boot'):
+        parser.error('--firmware-root requires bundle, desktop, wifi or boot')
     output = args.output.resolve()
     if output.is_relative_to(REPO):
         parser.error('Build outside the source repository to keep Apple and stock files local')
     inputs = args.inputs.resolve()
+    if args.target == 'prebuilt':
+        if args.development or args.persistent_data or args.dry_run:
+            parser.error('prebuilt requires a fresh release build')
+        dist = prebuilt_tools()['pack'](output, inputs, args.dist, _prebuilt_helpers())
+        print(dist / 'prebuilt-manifest.json')
+        return
+    if args.prebuilt is not None:
+        _dispatch(args, output, inputs, mode, data_size)
+        return
     try:
         _validate_mipps_keys_isolation(output, inputs)
     except ValueError as error:
@@ -2077,6 +2205,28 @@ def main():
         if not args.dry_run:
             pc = product_cache_tools()
             pc['prune'](pc['resolve'](inputs))
+
+
+@contextmanager
+def public_mode():
+    global PUBLIC
+    previous = PUBLIC
+    try:
+        PUBLIC = True
+        yield
+    finally:
+        PUBLIC = previous
+
+
+def _prebuilt_helpers():
+    """Only release inputs, source builders and provenance checks."""
+    return dict(_artifact_helpers(), REPO=REPO, public_mode=public_mode, kernel_version=kernel_version,
+                driver_versions=driver_versions, firmware_version=firmware_version, stage0_version=stage0_version,
+                graphics_versions=graphics_versions, boot_parts_version=boot_parts_version,
+                _driver_artifacts=_driver_artifacts, _artifacts_present=_artifacts_present, _driver_stamp=_driver_stamp,
+                build_kernel_fresh=build_kernel_fresh, ensure_driver_groups=ensure_driver_groups,
+                firmware=firmware, stage0=stage0, boot_device_tree=boot_device_tree, boot_parts=boot_parts,
+                graphics=graphics, _artifact_helpers=_artifact_helpers)
 
 
 def _artifact_helpers():
@@ -2096,7 +2246,8 @@ def _dispatch(args, output, inputs, mode, data_size):
         bundle(output, inputs, args.layout, args.recipe and args.recipe.resolve(),
                args.esp_files and args.esp_files.resolve(), args.dry_run, args.development,
                disk_gib=args.disk_gib, disk_sectors=args.disk_sectors,
-               android_gib=args.android_gib, linux_gib=args.linux_gib, cryptex_in_system=args.cryptex_in_system)
+               android_gib=args.android_gib, linux_gib=args.linux_gib, cryptex_in_system=args.cryptex_in_system,
+               prebuilt=args.prebuilt, firmware_root=args.firmware_root)
         return
     if args.target == 'kernel-update':
         update_kernel(output, inputs)
@@ -2116,6 +2267,7 @@ def _dispatch(args, output, inputs, mode, data_size):
         wifi = wifi_tools()
         wifi['artifacts'](output, inputs, _artifact_helpers())
         if args.target == 'wifi':
+            wifi['private_overlay'](output, args.firmware_root or inputs / 'piano-firmware')
             current = args.trust_cache or output / 'desktop/volumes/graphics.trustcache'
             merged = output / 'wifi/wifi.trustcache'
             if args.trust_cache or current.is_file():
@@ -2142,8 +2294,9 @@ def _dispatch(args, output, inputs, mode, data_size):
         graphics(output, inputs)
         module = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
         work = module['build'](output, inputs, args.recipe, data_size, development=args.development,
-                               cryptex_in_system=args.cryptex_in_system)
+                               cryptex_in_system=args.cryptex_in_system, firmware_root=args.firmware_root)
         run(sys.executable, __file__, 'boot', '--inputs', inputs, '--output', output, *mode,
+            *(['--firmware-root', args.firmware_root] if args.firmware_root else []),
             *(['--esp'] if args.esp else []), *(['--development'] if args.development else []), '--reset-after', args.reset_after,
             *[a for token in args.boot_arg for a in ('--boot-arg', token)],
             '--data-seed', work / 'scratch-disk.img', '--trust-cache', work / 'graphics.trustcache',
@@ -2163,7 +2316,11 @@ def _dispatch(args, output, inputs, mode, data_size):
         stage0(output, inputs)
         return
     if args.target == 'boot':
-        version, private = collection(output, inputs, args.persistent_data, reuse=True)
+        token = _OWNER_FIRMWARE.set(args.firmware_root)
+        try:
+            version, private = collection(output, inputs, args.persistent_data, reuse=True)
+        finally:
+            _OWNER_FIRMWARE.reset(token)
         firmware(output, inputs, args.esp)
         pack_boot(output, inputs, args.data_seed, args.trust_cache, args.persistent_data, args.esp, args.reset_after,
                   args.development, args.root_image, args.project_image, args.boot_arg, collection_ver=version,

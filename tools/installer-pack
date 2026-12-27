@@ -15,6 +15,7 @@ import sys
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / 'tools/installer'))
 from main import digest
+import esp_firmware
 from layout import DISK_PRESETS, GIB, LAYOUT_SYSTEMS, LAYOUTS, MIB, SECTOR, need, disk_capacity_mib, macos_bytes
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config
@@ -159,6 +160,7 @@ def main():
     p.add_argument('--installer-image', type=Path)
     p.add_argument('--disk', type=Path, help='The system disk (disk.img) the desktop build made for this layout')
     p.add_argument('--payload', type=Path, help='Matching persistent-data BOOT.BIN')
+    p.add_argument('--require-firmware', action='store_true', help='require the complete private ESP generation')
     p.add_argument('--esp-files', type=Path, help="Additional ESP file tree shared by every tablet (EFI/UniXNU/UniXNU.efi and optional Ext4Dxe.efi)")
     p.add_argument('--stage0', type=Path, help='Stage 0 flat binary (stage0.bin)')
     p.add_argument('--uefi-esp', type=Path, help='ESP-loader v2 image carrying BootShim, piano-esp.fd and splash DTB')
@@ -232,6 +234,8 @@ def main():
         native_args = ['--root-code-sha256', root_code(disk),
                        '--native', '--inputs', '/input', '--output', '/output', '--version', args.version,
                        '--layout', args.layout, '--disk-sectors', str(sizes['disk_sectors'])]
+        if args.require_firmware:
+            native_args += ['--require-firmware']
         if boot_batch_id is not None:
             native_args += ['--boot-batch-id', boot_batch_id]
         if args.android_gib is not None:
@@ -265,6 +269,7 @@ def main():
         if path != target:
             shutil.copyfile(path, target)
         files[role] = dict(name=destination, bytes=target.stat().st_size, sha256=digest(target))
+        return files[role]
     hook = runpy.run_path(str(REPO / 'tools/boot-hook.py'))
     hook['validate_stage0_template'](args.stage0.read_bytes())
     uefi_info = hook['read_uefi_input'](uefi_esp_path.read_bytes())
@@ -294,6 +299,7 @@ def main():
     # The project's components travel in BOOT.BIN; an update replaces them without touching the Data volume.
     if len(disks) == 2:
         version['project_sha256'] = hashlib.sha256(disks[1]).hexdigest()
+    esp_firmware.add_to_bundle(args.esp_files, version, add, required=args.require_firmware)
     (out / 'VERSION').write_text(json.dumps(version, sort_keys=True) + '\n')
     add('version', out / 'VERSION', 'VERSION')
     image = out / 'esp.fat'

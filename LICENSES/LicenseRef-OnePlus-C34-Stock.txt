@@ -15,7 +15,6 @@ Source
                     configuration (/firmware/aw88261_acf.bin)
     vendor.img      Adreno 830 GPU firmware and Iris VPU video firmware
                     (/firmware)
-    uefi.img        SecParti.cfg (FV/A1E235DE-E825-4591-9623-C43175811826)
     my_product.img  panel brightness configuration (/vendor/etc)
   pins/stock-license-status.lock.toml lists every marked file with its image,
   member path and SHA-256.

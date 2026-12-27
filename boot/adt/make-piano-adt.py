@@ -77,6 +77,7 @@ def main():
     p.add_argument('--trust', action='store_true')
     p.add_argument('--addon', action='store_true', help='the GpuAddon slot (a RAM test image carrying the sensor pack)')
     p.add_argument('--dtb-out', type=Path)
+    p.add_argument('--dtb-in', type=Path)
     p.add_argument('--psci-method', choices=('smc', 'hvc'))
     p.add_argument('--no-gop-display', dest='gop_display', action='store_false', help='leave out /arm-io/gop-display')
     p.add_argument('--gop-display', dest='gop_display', action='store_true', help=argparse.SUPPRESS)   # the default; kept for old commands
@@ -96,8 +97,11 @@ def main():
     a = p.parse_args()
     dtb = a.dtb_out or a.output.with_suffix('.hw.dtb')
     dtb.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', str(RESEARCH / 'UniXNU-sm8750-common/dts'),
-                    '-o', str(dtb), str(DEVICE / 'dts/piano.dts')], check=True)
+    if a.dtb_in:
+        dtb.write_bytes(a.dtb_in.read_bytes())
+    else:
+        subprocess.run(['dtc', '-q', '-I', 'dts', '-O', 'dtb', '-i', str(RESEARCH / 'UniXNU-sm8750-common/dts'),
+                        '-o', str(dtb), str(DEVICE / 'dts/piano.dts')], check=True)
     if a.psci_method:
         subprocess.run(['fdtput', '-t', 's', str(dtb), '/psci', 'method', a.psci_method], check=True)
     board = load_toml(DEVICE / 'board.toml')

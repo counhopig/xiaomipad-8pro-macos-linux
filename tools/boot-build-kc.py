@@ -50,6 +50,25 @@ def board_dts(dts_path=None):
     return template.replace('memory@' + node[1], 'memory@80000000').replace(
         marker, 'reg = <0x0 0x80000000 0x0 0x80000000>;')
 
+def loader_shim(work, config, fd_size, appended_bytes):
+    watchdog = SimpleNamespace(ramoops_base=config["ramoops_base"], bark=30000, bite=32000,
+                               sequence="bark,bite,control,ping")
+    tools = runpy.run_path(str(ROOT / "tools/boot-build-diagnostics.py"))
+    return tools["shim"](work, fd_size, config, watchdog, main=ROOT / "boot/darwin/shim.c",
+                         appended_bytes=appended_bytes)
+
+
+def compile_esp_parts(fd, directory):
+    config = tomllib.loads((ROOT / "pins/firmware.lock.toml").read_text())[BOARD.name]
+    with tempfile.TemporaryDirectory(dir=directory) as tmp:
+        work = Path(tmp)
+        (directory / "esp-shim.bin").write_bytes(loader_shim(work, config, fd.stat().st_size, 0))
+        dts = work / "board.dts"
+        dts.write_text(board_dts())
+        subprocess.run(["dtc", "-q", "-I", "dts", "-O", "dtb", "-i", ADT / "dts",
+                        "-o", directory / "board.dtb", dts], check=True)
+
+
 def stage_adt_sources(work):
     """Patch temporary copies of the imported generator modules (boot/adt/unixnu)."""
     target = work / "UniXNU"
@@ -190,7 +209,11 @@ def main():
     parser.add_argument("--trust-inventory", type=Path)
     parser.add_argument("--unique-chip-id", default=PLACEHOLDER_ECID, metavar="HEX",
                         help="ECID in the device tree (default: a placeholder the loader replaces from the ESP)")
+    parser.add_argument("--shim", type=Path)
+    parser.add_argument("--board-dtb", type=Path)
     args = parser.parse_args()
+    if args.shim and not args.esp_bundle:
+        parser.error("--shim requires the ESP layout")
     if args.root_image and not args.root_volume_uuid:
         parser.error("--root-image needs --root-volume-uuid: the kernel mounts that volume as root")
     if args.data_seed and not (args.trust_inventory and args.root_image):
@@ -247,6 +270,7 @@ def main():
         (common / "dts").symlink_to(ADT / "dts")
         tree = work / "piano.adt"
         subprocess.run([sys.executable, generator, tree, "--identity", identity_path,
+                        *(["--dtb-in", args.board_dtb] if args.board_dtb else []),
                         *(["--root-volume-uuid", args.root_volume_uuid] if args.root_volume_uuid else []),
                         "--unique-chip-id", args.unique_chip_id, "--no-bt-address",
                         *(["--data"] if args.data_seed else []), *(["--trust"] if args.trust_cache else [])],
@@ -260,11 +284,8 @@ def main():
         bundle = struct.pack("<4I1024s", *map(len, fields), command) + b"".join(fields)
         fd = args.fd.read_bytes()
         dtb = abl_dtb(args.dtb, work, args.abl_splash_region)
-        watchdog = SimpleNamespace(ramoops_base=config["ramoops_base"], bark=30000, bite=32000,
-                                   sequence="bark,bite,control,ping")
         embedded = b"" if args.esp_bundle else bundle
-        prefix = tools["shim"](work, len(fd), config, watchdog, main=ROOT / "boot/darwin/shim.c",
-                               appended_bytes=len(embedded))
+        prefix = args.shim.read_bytes() if args.shim else loader_shim(work, config, len(fd), len(embedded))
         kernel_size = len(prefix) + len(fd) + len(embedded)
         total = 4096 + (kernel_size + 4095 & ~4095) + (len(dtb) + 4095 & ~4095)
         if total > 240 * 1024 * 1024:

@@ -101,6 +101,9 @@ def main() -> None:
     includes = [here, here / 'protocol']
     mipps_dir = os.environ.get('PIANO_MIPPS_KEYS_DIR')
     mode = os.environ.get('PIANO_MIPPS_KEYS_MODE', 'external' if mipps_dir else 'none')
+    public = os.environ.get('PIANO_PUBLIC_PREBUILT') == '1'
+    if public and (mode != 'none' or mipps_dir or os.environ.get('PIANO_DISABLE_LOCAL_MIPPS_KEYS') != '1'):
+        raise SystemExit('Public power build requires keyless mode')
     if mode == 'none':
         defines = ['PIANO_DISABLE_LOCAL_MIPPS_KEYS=1']
     else:

@@ -98,6 +98,8 @@ def _compile_objects(name, sources, target, includes=(), defines=(),
             command += ['-I', str(include)]
         tag_name = re.sub(r'^(Sm8750|Adreno830|Piano)', '', name) or name
         command += [f'-DSM8750_KEXT_NAME="{tag_name}"']
+        if os.environ.get('PIANO_PUBLIC_PREBUILT') == '1':
+            command += ['-DPIANO_PUBLIC_PREBUILT=1', '-DPIANO_DISABLE_LOCAL_MIPPS_KEYS=1']
         for define in defines:
             command += ['-U', define[2:]] if define.startswith('U:') else ['-D', define]
         command += ['-Wall', '-Wextra', '-Werror', '-Wno-unused-parameter', '-Wno-c99-designator',

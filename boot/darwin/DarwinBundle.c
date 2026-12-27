@@ -588,7 +588,9 @@ static VOID ReadIdentity(struct mailbox *box, EFI_FILE_PROTOCOL *root, DEVICE_ID
     UINT8 data[DARWIN_IDENTITY_V2_BYTES + 1];
     UINTN read = sizeof(data);
     CHAR8 line[64];
-    EFI_STATUS status = root->Open(root, &file, L"\\EFI\\DARWIN\\IDENTITY.BIN", EFI_FILE_MODE_READ, 0);
+    CHAR16 path[32];
+    UnicodeSPrint(path, sizeof(path), L"\\EFI\\DARWIN\\%s.BIN", L"IDENTITY");
+    EFI_STATUS status = root->Open(root, &file, path, EFI_FILE_MODE_READ, 0);
     if (EFI_ERROR(status)) {
         AsciiSPrint(line, sizeof(line), "ESP identity absent status=%Lx\n", (UINT64)status);
         checkpoint(box, line);

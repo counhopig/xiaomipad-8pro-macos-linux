@@ -137,6 +137,15 @@ void piano_mipps_hmac_sha256(const uint8_t *key, size_t key_bytes, const uint8_t
 /* ---------------------------------------------------------------- the private key file */
 static uint32_t le32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 
+#if defined(PIANO_PUBLIC_PREBUILT)
+int piano_mipps_keys_parse(const uint8_t *data, size_t bytes, PianoMippsKeys *out)
+{
+    (void)data;
+    (void)bytes;
+    if (out) memset(out, 0, sizeof *out);
+    return PIANO_MIPPS_E_NOKEY;
+}
+#else
 int piano_mipps_keys_parse(const uint8_t *data, size_t bytes, PianoMippsKeys *out)
 {
     static const uint8_t magic[8] = {'P', 'M', 'I', 'P', 'K', 'E', 'Y', '1'};
@@ -159,6 +168,8 @@ int piano_mipps_keys_parse(const uint8_t *data, size_t bytes, PianoMippsKeys *ou
     out->count = count;
     return PIANO_MIPPS_OK;
 }
+
+#endif
 
 void piano_mipps_keys_wipe(PianoMippsKeys *keys)
 {

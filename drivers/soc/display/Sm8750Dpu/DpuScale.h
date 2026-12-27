@@ -6,10 +6,25 @@
 // Independent implementation.
 #pragma once
 #include <stdint.h>
+#if !defined(PIANO_PUBLIC_PREBUILT)
 #include "DpuScaleLut.h"
+#endif
 
 namespace sm8750dpu {
 namespace scale {
+
+#if defined(PIANO_PUBLIC_PREBUILT)
+// A separable linear kernel needs only the middle two taps. QSEED uses 64
+// phases with 8-bit weights, symmetry at phase 32 and zero for unit weight.
+constexpr unsigned kSepLuts = 10, kSepLutWords = 33;
+struct LinearFilter {
+  constexpr uint32_t operator[](unsigned phase) const {
+    const unsigned right = 4 * phase;
+    return ((256 - right) & 255) << 16 | right << 8;
+  }
+};
+constexpr LinearFilter kSepLut[kSepLuts] = {};
+#endif
 
 constexpr uint32_t kUnitStep = 1u << 21;
 constexpr uint32_t kMaxPhaseStep = (1u << 24) - 1;
@@ -165,7 +180,7 @@ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
   hw.wr(b + 0xa9c, y.phase);
   // Linux _dpu_hw_setup_scaler3lite_lut: 33 words at COEF_LUT, then LUT_CTRL swap to the new table.
   const unsigned row = lutRow(x.step, y.step);
-  const uint32_t *lut = kSepLut[row];
+  const auto &lut = kSepLut[row];
   for (unsigned i = 0; i < kSepLutWords; ++i)
     hw.wr(b + 0xa00 + kLutY + 4 * i, lut[i]);
   hw.wr(b + kLutCtrl, kLutSwap);

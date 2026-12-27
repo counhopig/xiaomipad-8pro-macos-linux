@@ -15,6 +15,7 @@ Host needs: qemu-system-x86_64 with /dev/kvm, busybox-static, git, make and the 
 headers. The build entry point extracts the pinned kernel and headers into its output directory.
 """
 import hashlib
+import json
 import os
 import shlex
 import shutil
@@ -50,10 +51,37 @@ class Tools:
         self.release = release or self.lock['guest']['release']
         self.kernel_image = Path(kernel) if kernel else Path(f'/boot/vmlinuz-{self.release}')
         self.headers = Path(f'/lib/modules/{self.release}/build')
+        self.prebuilt = Path(os.environ['APFS_PREBUILT_DIR']) if os.environ.get('APFS_PREBUILT_DIR') else None
+        self._prebuilt_meta = None
         if not release and not kernel and os.environ.get('APFS_GUEST_ROOT'):
             root = Path(os.environ['APFS_GUEST_ROOT'])
             self.kernel_image = root / 'boot' / ('vmlinuz-' + self.release)
             self.headers = root / 'usr/src' / ('linux-headers-' + self.release)
+
+    def _pin_identity(self, name):
+        pin = self.lock[name]
+        patch_ids = [sha256_file(HERE / p) for p in pin.get('patches', [])]
+        return '\n'.join([pin['commit'], *patch_ids])
+
+    def _prebuilt_tool(self, filename, component, *, check_release=False):
+        if self.prebuilt is None:
+            return None
+        if self._prebuilt_meta is None:
+            meta_path = self.prebuilt / 'host-tools.json'
+            if not meta_path.is_file():
+                raise Failed(f'Prebuilt APFS tools directory missing host-tools.json: {self.prebuilt}')
+            self._prebuilt_meta = json.loads(meta_path.read_text())
+        meta = self._prebuilt_meta
+        if check_release and meta.get('guest_release') != self.release:
+            raise Failed(f'Prebuilt APFS module release {meta.get("guest_release")!r} does not match {self.release!r}')
+        key = component.replace('-', '_') + '_identity'
+        if meta.get(key) != self._pin_identity(component):
+            raise Failed(f'Prebuilt {filename} does not match pinned {component} commit/patches')
+        expected = meta.get('files', {}).get(filename)
+        path = self.prebuilt / filename
+        if not expected or not path.is_file() or sha256_file(path) != expected:
+            raise Failed(f'Prebuilt {filename} missing or digest mismatch in {self.prebuilt}')
+        return path
 
     def source(self, name):
         """A clean checkout of the pinned commit with the pinned patches applied."""
@@ -87,6 +115,9 @@ class Tools:
         return tree
 
     def mkapfs(self):
+        prebuilt = self._prebuilt_tool('mkapfs', 'apfsprogs')
+        if prebuilt is not None:
+            return prebuilt
         tree = self.source('apfsprogs')
         binary = tree / 'mkapfs/mkapfs'
         if not binary.is_file():
@@ -94,6 +125,9 @@ class Tools:
         return binary
 
     def apfsck(self):
+        prebuilt = self._prebuilt_tool('apfsck', 'apfsprogs')
+        if prebuilt is not None:
+            return prebuilt
         tree = self.source('apfsprogs')
         binary = tree / 'apfsck/apfsck'
         if not binary.is_file():
@@ -101,6 +135,9 @@ class Tools:
         return binary
 
     def module(self):
+        prebuilt = self._prebuilt_tool(f'apfs-{self.release}.ko', 'linux-apfs-rw', check_release=True)
+        if prebuilt is not None:
+            return prebuilt
         tree = self.source('linux-apfs-rw')
         built = tree / f'apfs-{self.release}.ko'
         if built.is_file():

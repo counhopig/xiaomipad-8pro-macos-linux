@@ -245,7 +245,7 @@ class MetalWiringTests(unittest.TestCase):
             if Path(path).name == 'project_identity.py':
                 return {'stage': lambda target: target}
             if Path(path).name in ('wifi.py', 'rotate.py', 'utilities.py'):
-                return {'install_entries': lambda *_a, **_kw: []}
+                return {'install_entries': lambda *_a, **_kw: [], 'firmware_entries': lambda _: []}
             return original(path, *args, **kwargs)
 
         with patch.dict(render.__globals__, firmware_entries=lambda _: [], video_firmware=lambda _: None,

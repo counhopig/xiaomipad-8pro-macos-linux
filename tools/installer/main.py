@@ -1056,6 +1056,8 @@ class Installer:
             return self._update_with_system(system, installed, systems)
 
     def _update_with_system(self, system, installed, systems):
+        import esp_firmware
+        firmware = esp_firmware.read_bundle(self)
         code = installed.get('root_code_sha256') if isinstance(installed, dict) else None
         reinstall = getattr(self.args, 'reinstall_system', False)
         esp_device = CFG['disk'] + str(self.table.part('macos_esp').number)
@@ -1128,6 +1130,7 @@ class Installer:
         if not self.apply:
             with tempfile.TemporaryDirectory() as temporary, esp.mount_ro():
                 decision, changed, rotate_prev_id, to_remove, _, _, _ = read_decision(Path(temporary))
+                sync_firmware = not esp_firmware.matches(esp, firmware)
             if decision.replace_system:
                 need(system.image is not None,
                      'The installed system is not this bundle\'s and this bundle carries none: run update with the '
@@ -1159,6 +1162,8 @@ class Installer:
                          're-hook and trial-boot if changed)')
             self.preview('when the ESP sensor pack is missing or corrupt:')
             self.preview_sensor_read()
+            if sync_firmware:
+                self.preview('upload and verify the complete ESP firmware generation before replacing BOOT.BIN')
             for role, rel, prev_rel, _ in changed:
                 name = PurePosixPath(rel).name
                 self.preview(f'upload {self.file(role)} -> /run/{name}.NEW; sha256sum /run/{name}.NEW')
@@ -1261,6 +1266,7 @@ class Installer:
         # Read ESP state and UPDATE.TXN BEFORE deciding whether to replace the APFS system volumes.
         with esp.mount_ro():
             decision, changed, rotate_prev_id, to_remove, has_txn, txn, live_esp_hashes = read_decision(backup)
+            sync_firmware = not esp_firmware.matches(esp, firmware)
             try:
                 has_pack = self.installed_sensor_pack(esp, backup)
             except (OSError, RuntimeError, ValueError) as error:
@@ -1321,7 +1327,7 @@ class Installer:
 
         # Finish the read-only stock transaction before any System or ESP writes.
         sensor_sha256 = None if has_pack else self.sensor_pack()
-        will_mutate = bool(new_system or changed or to_remove or decision.is_resuming)
+        will_mutate = bool(new_system or sync_firmware or changed or to_remove or decision.is_resuming)
         if will_mutate and not decision.skip_prepare_write:
             if not new_system:
                 txn_pre_xid = txn_target_xid = None
@@ -1353,7 +1359,7 @@ class Installer:
                 original_esp=original_esp,
             )
 
-        if changed or to_remove:
+        if sync_firmware or changed or to_remove:
             staged_files = []
             try:
                 for role, rel, _, _ in changed:
@@ -1363,6 +1369,10 @@ class Installer:
                     need(self.channel.run('sha256sum ' + shlex.quote(staged)).split()[0] == self.manifest['files'][role]['sha256'],
                          f'{rel} transfer mismatch')
                 with esp.mount_rw():
+                    if sync_firmware:
+                        esp_firmware.publish(esp, firmware)
+                    elif firmware:
+                        need(esp_firmware.matches(esp, firmware), 'ESP firmware changed before BOOT.BIN update')
                     if changed:
                         self.channel.run('mkdir -p /run/esp/EFI/DARWIN /run/esp/EFI/UniXNU')
                         for role, rel, prev_rel, _ in changed:
@@ -1489,7 +1499,7 @@ class Installer:
         self.channel.reboot_bootloader()
         boot_note = ('boot_a (Stage 0/UEFI) and ESP' if boot_target is not None
                      else ('ESP boot components' if changed else 'ESP'))
-        print(boot_note + (' updated' if (changed or boot_target is not None) else ' unchanged') +
+        print(boot_note + (' updated' if (sync_firmware or changed or boot_target is not None) else ' unchanged') +
               ('; sensor pack added' if sensor_sha256 else '') +
               ('; the System and Preboot volumes replaced' if replace else '') +
               ('. The Data volume was not written.' if boot_target is not None

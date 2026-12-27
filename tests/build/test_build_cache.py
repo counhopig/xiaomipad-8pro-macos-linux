@@ -1521,12 +1521,12 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             (directory / name).write_bytes(data)
         subprocess.run([sys.executable, repo / 'tools/stock-inputs.py', '--inputs', inputs],
                        check=True, capture_output=True)
-        self.assertEqual({src.name for src, _ in desktop['firmware_entries'](inputs)}, set(blobs))
+        self.assertEqual({src.name for src, _ in desktop['firmware_entries'](inputs / 'piano-firmware')}, set(blobs))
         name = next(iter(blobs))
         for data in (blobs[name][:-1], bytes(len(blobs[name]))):
             (directory / name).write_bytes(data)
             with self.assertRaises(ValueError):
-                list(desktop['firmware_entries'](inputs))
+                list(desktop['firmware_entries'](inputs / 'piano-firmware'))
             with self.assertRaises(ValueError):
                 stock['collect'](inputs, None)
 
@@ -1583,36 +1583,37 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                   f'sha256 = "{hashlib.sha256(blob).hexdigest()}"\n')
         pins.write_text(record)
         with self.assertRaisesRegex(ValueError, 'Missing video firmware'):
-            stage(inputs)
+            stage(inputs / 'piano-firmware')
         local.parent.mkdir(parents=True)
         for invalid in (blob[:-1], bytes(len(blob))):
             local.write_bytes(invalid)
             with self.assertRaisesRegex(ValueError, 'video firmware', msg=invalid):
-                stage(inputs)
+                stage(inputs / 'piano-firmware')
         local.write_bytes(blob)
-        self.assertEqual(stage(inputs), (local, 'Library/Firmware/' + member))
+        self.assertEqual(stage(inputs / 'piano-firmware'), (local, 'Library/Firmware/' + member))
         vendor.parent.mkdir(parents=True, exist_ok=True)
+        # A repository copy can neither override the owner's verified file nor replace a missing one.
         vendor.write_bytes(bytes(len(blob)))
-        with self.assertRaisesRegex(ValueError, 'video firmware'):
-            stage(inputs)
+        self.assertEqual(stage(inputs / 'piano-firmware'), (local, 'Library/Firmware/' + member))
+        local.unlink()
         vendor.write_bytes(blob)
-        self.assertEqual(stage(inputs), (vendor, 'Library/Firmware/' + member))
-        # A disabled group consumes neither firmware location, even with
-        # both populated. Reselecting must restore vendor precedence.
+        with self.assertRaisesRegex(ValueError, 'Missing video firmware'):
+            stage(inputs / 'piano-firmware')
+        local.write_bytes(blob)
         manifest = repo / 'boards/piano/kc-modules.txt'
         original = manifest.read_text()
         manifest.write_text(original.replace('\nSm8750Video\n', '\n'))
-        self.assertIsNone(stage(inputs))
+        self.assertIsNone(stage(inputs / 'piano-firmware'))
         self.assertIsNone(stage())
         manifest.write_text(original)
-        self.assertEqual(stage(inputs), (vendor, 'Library/Firmware/' + member))
+        self.assertEqual(stage(inputs / 'piano-firmware'), (local, 'Library/Firmware/' + member))
         version = build['video_version']()
         pins.write_text(record.replace(f'size = {len(blob)}', 'size = 1'))
         self.assertNotEqual(build['video_version'](), version)
         for bad in (record.replace(member, 'other'), record * 2):
             pins.write_text(bad)
             with self.assertRaises(ValueError):
-                stage(inputs)
+                stage(inputs / 'piano-firmware')
             with self.assertRaises(ValueError):
                 build['video_version']()
 
@@ -1837,11 +1838,24 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         plist = repo / 'image/org.piano.boot-healthy.plist'
         orig_plist = plist.read_text()
         # The cache test needs no proprietary firmware.
+        private = self.root / 'private'
+        (private / 'WCN7860').mkdir(parents=True)
+        board = repo / 'boards/piano/board.toml'
+        text = board.read_text()
+        for pin in tomllib.loads(text)['wifi']['firmware']:
+            blob = bytes(pin['size'])
+            (private / 'WCN7860' / pin['name']).write_bytes(blob)
+            text = text.replace(pin['sha256'], hashlib.sha256(blob).hexdigest())
+        board.write_text(text)
         self.enterContext(patch.dict(desk_mod["desktop_recipe"].__globals__, firmware_entries=lambda inputs: (), video_firmware=lambda inputs: None))
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
-            prof0 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w0')
+            prof0 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w0',
+                                               firmware_root=Path(os.path.relpath(private)))
         self.assertIn('System/Library/LaunchAgents/org.piano.boot-healthy.plist', prof0.read_text())
         staged = {f['path']: f for f in tomllib.loads(prof0.read_text())['file']}
+        for pin in tomllib.loads(text)['wifi']['firmware']:
+            entry = staged['Library/Firmware/WCN7860/' + pin['name']]
+            self.assertEqual(Path(entry['source']), private.resolve() / 'WCN7860' / pin['name'])
         self.assertNotIn('System/Library/LaunchDaemons/org.piano.offline-services.plist', staged)
         self.assertNotIn('opt/piano/libexec/piano-offline-services', staged)
         self.assertNotIn('piano-offline-services', prof0.read_text())
@@ -1849,7 +1863,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         pk0 = vol_mod['project_cache_key'](desk_mod['_recipe_volume_digests'](prof0)['Project'], tools_lock)
         plist.write_text(orig_plist + '<!-- changed -->\n')
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
-            prof1 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w1')
+            prof1 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w1', firmware_root=private)
         pk1 = vol_mod['project_cache_key'](desk_mod['_recipe_volume_digests'](prof1)['Project'], tools_lock)
         self.assertNotEqual(pk0, pk1)
         plist.write_text(orig_plist)
@@ -2046,7 +2060,7 @@ class KernelEntryCacheTest(unittest.TestCase):
         return types.SimpleNamespace(
             target=target, persistent_data=persistent, esp=False, reset_after=300,
             development=False, data_seed=None, trust_cache=None, root_image=None,
-            project_image=None, boot_arg=[], recipe=None, esp_files=None,
+            project_image=None, boot_arg=[], recipe=None, esp_files=None, firmware_root=None,
             dry_run=False, layout=None, disk_gib=512, disk_sectors=None,
             android_gib=None, linux_gib=None, cryptex_in_system=False,
         )
@@ -3691,8 +3705,10 @@ class BootPublicationTest(unittest.TestCase):
             args = type('Args', (), {
                 'target': target,
                 'trust_cache': None,
+                'firmware_root': None,
             })()
-            fake_mod = {'artifacts': lambda o, i, ctx, t=target: seen.__setitem__(t, ctx)}
+            fake_mod = {'artifacts': lambda o, i, ctx, t=target: seen.__setitem__(t, ctx),
+                        'private_overlay': lambda o, root: self.assertEqual(root, inputs / 'piano-firmware')}
             with patch.dict(dispatch_globals, {
                 'wifi_tools': lambda: fake_mod,
                 'rotate_tools': lambda: fake_mod,

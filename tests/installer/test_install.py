@@ -28,6 +28,7 @@ sys.path.insert(0, str(REPO / 'tools/installer'))
 sys.path.insert(0, str(REPO / 'boot/menu'))
 import config as menu_config  # noqa: E402
 import esp as esp_mod  # noqa: E402
+import esp_firmware  # noqa: E402
 import identity  # noqa: E402
 import main  # noqa: E402
 import sensors  # noqa: E402
@@ -336,6 +337,23 @@ class FakeSerial:
             self.files[copy[2]] = self.files[copy[1]]
         if move:
             self.files[move[2]] = self.files.pop(move[1])
+        directory = re.fullmatch(r'if \[ -d (\S+) \]; then echo present; fi', command)
+        if directory:
+            return 'present' if any(p.startswith(directory[1] + '/') for p in self.files) else ''
+        if command.startswith('rm -rf /run/esp/EFI/DARWIN/firmware/'):
+            for path in list(self.files):
+                if path.startswith(command.split()[2] + '/'):
+                    del self.files[path]
+            return ''
+        move_directory = re.fullmatch(r'mv (/run/esp/EFI/DARWIN/firmware/\S+) (\S+) && sync', command)
+        if move_directory:
+            src, dst = move_directory.groups()
+            paths = [path for path in self.files if path.startswith(src + '/')]
+            if not paths or any(p.startswith(dst + '/') for p in self.files):
+                raise OSError(command)
+            for path in paths:
+                self.files[dst + path[len(src):]] = self.files.pop(path)
+            return ''
         for src, dst in re.findall(r'cp (\S+) (\S+)\.NEW && sync && mv \2\.NEW \2', command):
             self.files[dst] = self.files[src]
         if command.startswith('sgdisk --backup='):
@@ -1784,6 +1802,184 @@ class Acceptance(unittest.TestCase):
                 self.assertFalse(self.writes(app))
                 self.assertFalse(app.work.exists())
                 FakeSystem.refusal = None
+
+    def firmware_bundle(self):
+        cache = esp_firmware.CACHE
+        owner, tree = self.root / 'owner', self.root / 'stage'
+        blobs = {pin['path']: f'synthetic firmware {i}'.encode() for i, pin in enumerate(cache['pins']())}
+        self.assertEqual(len(blobs), 17)
+        pins = [dict(path=rel, size=len(data), sha256=sha(data)) for rel, data in blobs.items()]
+        self.enterContext(patch.dict(cache, pins=lambda: pins))
+        self.enterContext(patch.dict(cache['stage_esp'].__globals__, pins=lambda: pins))
+        for rel, data in blobs.items():
+            (owner / rel).parent.mkdir(parents=True, exist_ok=True)
+            (owner / rel).write_bytes(data)
+        cache['stage_esp'](owner, tree)
+
+        def add(role, source, name):
+            data = source.read_bytes()
+            (self.bundle / name).write_bytes(data)
+            entry = dict(name=name, bytes=len(data), sha256=sha(data))
+            self.manifest['files'][role] = entry
+            return entry
+
+        version = {}
+        esp_firmware.add_to_bundle(tree, version, add, required=True)
+        self.manifest.update(version)
+        (tree / 'VERSION').write_text(json.dumps(version))
+        add('version', tree / 'VERSION', 'version')
+        (self.bundle / 'install.json').write_text(json.dumps(self.manifest))
+        return {**blobs, 'COMPLETE': (tree / esp_firmware.BASE / 'current/COMPLETE').read_bytes()}
+
+    def test_update_firmware_publishes_and_verifies_before_boot(self):
+        expected = self.firmware_bundle()
+        app = self.app(action='update', apply=True)
+        prefix = '/run/esp/EFI/DARWIN/firmware/current/'
+        self.run_app(app)
+        commands = app.channel.commands
+        swap = next(i for i, cmd in enumerate(commands) if 'mv /run/esp/EFI/DARWIN/BOOT.BIN.NEW ' in cmd)
+        publish = commands.index('mv /run/esp/EFI/DARWIN/firmware/update.new ' + prefix[:-1] + ' && sync')
+        for rel, data in expected.items():
+            self.assertEqual(app.channel.files[prefix + rel], data)
+            self.assertLess(commands.index('sha256sum ' + prefix + rel, publish), swap)
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.PREV.BIN'], b'old payload')
+
+    def test_update_firmware_and_sensor_repair_are_independent(self):
+        expected = self.firmware_bundle()
+        prefix = '/run/esp/EFI/DARWIN/firmware/current/'
+        pack = '/run/esp/' + sensors.PACK
+        sidecar = '/run/esp/' + sensors.DIGEST
+        boot = '/run/esp/EFI/DARWIN/BOOT.BIN'
+        for case in ('both', 'sensor-only', 'capture-failed'):
+            with self.subTest(case=case):
+                app = self.app(action='update', apply=True)
+                app.args.work = app.work = self.root / case
+                remote = app.channel.files
+                # A valid pack with a stale sidecar still needs repair.
+                remote[sidecar] = b'0' * 64 + b'\n'
+                app.channel.sensors_fail = case == 'capture-failed'
+                if case == 'sensor-only':
+                    remote.update({prefix + rel: data for rel, data in expected.items()})
+                    remote[boot] = app.file('payload').read_bytes()
+                    remote['/run/esp/EFI/DARWIN/VERSION'] = app.file('version').read_bytes()
+                    remote['/run/esp/EFI/UniXNU/UniXNU.efi'] = app.file('uni_xnu_efi').read_bytes()
+
+                self.run_app(app)
+                commands = app.channel.commands
+                self.assertEqual(commands.count('installer-device sensors'), 1)
+                first_write = commands.index('blockdev --setrw ' + CFG['disk'])
+                self.assertLess(commands.index('installer-device sensors'), first_write)
+                self.assertEqual(remote[boot], app.file('payload').read_bytes())
+                for rel, data in expected.items():
+                    self.assertEqual(remote[prefix + rel], data)
+                if case == 'sensor-only':
+                    self.assertFalse(any('/firmware/update.' in cmd or 'UPDATE.TXN.NEW' in cmd for cmd in commands))
+                    self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', remote)
+                else:
+                    swap = next(i for i, cmd in enumerate(commands) if f'mv {boot}.NEW ' in cmd)
+                    self.assertLess(commands.index('sha256sum ' + prefix + 'COMPLETE'), swap)
+                if case == 'capture-failed':
+                    self.assertEqual(remote[pack], VALID_PACK)
+                    self.assertEqual(remote[sidecar], b'0' * 64 + b'\n')
+                else:
+                    self.assertLess(commands.index('sha256sum /run/sensors/persist.tar'), first_write)
+                    self.assertEqual(sensors.validate(remote[pack]), remote[sidecar].decode().strip())
+                    self.assertNotIn(pack + '.PREV', remote)
+
+    def test_update_firmware_skips_matching_generation(self):
+        expected = self.firmware_bundle()
+        app = self.app(action='update', apply=True)
+        for rel, data in expected.items():
+            app.channel.files['/run/esp/EFI/DARWIN/firmware/current/' + rel] = data
+        self.run_app(app)
+        for rel in expected:
+            self.assertNotIn('UPLOAD /run/' + Path(rel).name + '.NEW', app.channel.commands)
+        self.assertFalse(any('/firmware/update.' in cmd for cmd in app.channel.commands))
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], app.file('payload').read_bytes())
+
+    def test_update_firmware_missing_or_corrupt_refuses_before_writes(self):
+        self.firmware_bundle()
+        for case in ('missing', 'wrong digest', 'missing index', 'stripped records'):
+            with self.subTest(case=case):
+                app = self.app(action='update', apply=True)
+                path = app.file('esp_firmware_00')
+                data = path.read_bytes()
+                if case == 'missing':
+                    path.unlink()
+                elif case == 'wrong digest':
+                    path.write_bytes(b'!' * len(data))
+                    app.manifest['files']['esp_firmware_00']['sha256'] = main.digest(path)
+                elif case == 'missing index':
+                    del app.manifest['files']['esp_firmware']
+                else:
+                    del app.manifest[esp_firmware.REQUIRED]
+                    for role in list(app.manifest['files']):
+                        if role.startswith('esp_firmware'):
+                            del app.manifest['files'][role]
+                with self.assertRaisesRegex(ValueError, 'firmware'):
+                    self.run_app(app)
+                self.assertFalse(self.writes(app))
+                self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+                path.write_bytes(data)
+
+    def test_update_firmware_image_only_bundle_requires_repack(self):
+        expected = self.firmware_bundle()
+        app = self.app(action='update', apply=True)
+        with app.file('esp').open('r+b') as image:
+            image.seek(4096 * 128)
+            image.write(expected['COMPLETE'])
+        for role in list(app.manifest['files']):
+            if role.startswith('esp_firmware'):
+                del app.manifest['files'][role]
+        del app.manifest[esp_firmware.REQUIRED]
+        version = app.file('version')
+        version.write_bytes(b'{"version":"old-packer"}')
+        app.manifest['files']['version'].update(bytes=version.stat().st_size, sha256=main.digest(version))
+        with self.assertRaisesRegex(ValueError, 'Image-only ESP firmware'):
+            self.run_app(app)
+        self.assertFalse(self.writes(app))
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+
+    def test_update_firmware_transfer_error_leaves_current_and_boot_alone(self):
+        self.firmware_bundle()
+        app = self.app(action='update', apply=True)
+        old = '/run/esp/EFI/DARWIN/firmware/current/COMPLETE'
+        app.channel.files[old] = b'old generation'
+        upload = app.channel.upload
+
+        def corrupt(local, remote):
+            upload(local, remote)
+            if remote == '/run/MCU_Upgrade.bin.NEW':
+                app.channel.files[remote] += b'!'
+
+        app.channel.upload = corrupt
+        with self.assertRaisesRegex(ValueError, 'transfer mismatch'):
+            self.run_app(app)
+        self.assertEqual(app.channel.files[old], b'old generation')
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', app.channel.files)
+
+    def test_update_firmware_readback_error_preserves_old_generation_and_boot(self):
+        self.firmware_bundle()
+        app = self.app(action='update', apply=True)
+        prefix = '/run/esp/EFI/DARWIN/firmware/current/'
+        app.channel.files[prefix + 'COMPLETE'] = b'old generation'
+        run = app.channel.run
+
+        def corrupt(command, **kwargs):
+            if command.startswith('mv /run/esp/EFI/DARWIN/firmware/update.new '):
+                run(command, **kwargs)
+                app.channel.files[prefix + 'MCU_Upgrade.bin'] = b'corrupt'
+                return ''
+            return run(command, **kwargs)
+
+        app.channel.run = corrupt
+        with self.assertRaisesRegex(ValueError, 'firmware readback'):
+            self.run_app(app)
+        self.assertEqual(app.channel.files[prefix + 'COMPLETE'], b'old generation')
+        self.assertEqual(app.channel.files['/run/esp/EFI/DARWIN/BOOT.BIN'], b'old payload')
+        self.assertNotIn('/run/esp/EFI/DARWIN/BOOT.PREV.BIN', app.channel.files)
 
     def test_update_keeps_data_and_root_rotates_prev_and_preserves_toml(self):
         app = self.app(action='update', apply=True, layout='android-linux-macos')

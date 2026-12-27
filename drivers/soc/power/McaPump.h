@@ -16,6 +16,9 @@
 #include <sys/random.h>
 #include <string.h>
 
+#if defined(PIANO_PUBLIC_PREBUILT) && (!defined(PIANO_DISABLE_LOCAL_MIPPS_KEYS) || defined(PIANO_MIPPS_KEYS_HEADER))
+#error "Public builds must disable local MiPPS keys"
+#endif
 #if defined(PIANO_DISABLE_LOCAL_MIPPS_KEYS)
 #define PIANO_HAS_LOCAL_MIPPS_KEYS 0
 #elif defined(PIANO_MIPPS_KEYS_HEADER)
@@ -1744,7 +1747,9 @@ public:
         put("PeakIbusMa", peakIbusMa_);
         put("PeakIbatMa", uint32_t(peakIbatMa_ > 0 ? peakIbatMa_ : 0));
         put("MiPpsVerified", pdVerified_ ? 1u : 0u);
+#if !defined(PIANO_PUBLIC_PREBUILT)
         put("MiPpsKeys", mippsKeys_.count);
+#endif
         put("MiPpsState", mipps_.state);
         put("MiPpsAdapterId", mippsAttempted_ ? mipps_.adapter_id : 0u);
         put("BoardDone", boardCfg_.done);

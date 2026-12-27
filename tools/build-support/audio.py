@@ -20,7 +20,7 @@ hash_kernel_abi_patches = _COMPILER_INPUTS['hash_kernel_abi_patches']
 compiler_inputs = _COMPILER_INPUTS['compiler_inputs']
 
 
-def version(inputs=None):
+def version(inputs=None, *, firmware_root=None):
     board_name = os.environ.get('BOARD', 'piano')
     board = tomllib.loads(((PROJECT / 'boards' / board_name / 'board.toml')).read_text())
     product = board['adt']['product']['string']['product-name']
@@ -39,7 +39,7 @@ def version(inputs=None):
                      if 'tests' not in p.relative_to(board_audio).parts
                      and p.suffix in suffixes)
     if board_name == 'piano' and inputs is not None:
-        preset = Path(inputs) / 'piano-firmware/fs19xx.fsm'
+        preset = (firmware_root or Path(inputs) / 'piano-firmware') / 'fs19xx.fsm'
         if preset.is_file():
             files.append(preset)
     for path in files:

@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for name in ("uefi", "secpart", "output"):
+    for name in ("uefi", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--unixnu", type=Path, help="UniXNU repository checkout for package/UniXNUPkg")
     parser.add_argument("--ext4", type=Path, help="edk2-platforms checkout for Features/Ext4Pkg/Ext4Dxe")
@@ -66,8 +66,7 @@ def main():
                   for p in sorted(staged_dir.iterdir()) if p.is_file()}
         if actual != ext4["sha256"]:
             sys.exit(f'Staged {ext4["directory"]} files do not match pins/firmware.lock.toml')
-    subprocess.run([sys.executable, ROOT / "tools/fw-stage-profile.py", args.output, ROOT / "firmware/diagnostic",
-                    args.secpart], check=True)
+    subprocess.run([sys.executable, ROOT / "tools/fw-stage-profile.py", args.output, ROOT / "firmware/diagnostic"], check=True)
 
 if __name__ == "__main__":
     main()

@@ -360,6 +360,8 @@ def build_kernel(incremental=False):
         adapted = WORK / f'k27/build-native-{script}.sh'
         adapted.write_text(recipe)
         run('bash', adapted)
+    if os.environ.get('PIANO_PUBLIC_PREBUILT') == '1':
+        linker += f' -Wl,-map,{output / "public-kernel.map"}'
     env.update(XNU_LD_ARCHIVES=linker + ''.join(f' -Wl,-force_load,{a}' for a in archives),
                XNU_ARCHIVE_DEPS=' '.join(map(str, archives)))
     log = output / 'kernel.log'

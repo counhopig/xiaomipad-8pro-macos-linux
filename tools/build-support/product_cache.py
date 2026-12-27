@@ -450,6 +450,10 @@ def prune(cache_root, keep=DEFAULT_KEEP):
 
 @functools.cache
 def _sources():
+    if os.environ.get('PIANO_PUBLIC_PREBUILT') == '1' and not (ROOT / '.git').exists():
+        # git archive has no index. Only the tracked export is mounted.
+        return sorted((p.relative_to(ROOT).as_posix() for p in ROOT.rglob('*') if p.is_file()),
+                      key=lambda name: name.split('/'))
     listing = subprocess.run(['git', '-C', ROOT, 'ls-files', '-z', '--cached', '--others', '--exclude-standard'],
                              check=True, stdout=subprocess.PIPE).stdout
     # Ordered by path components, as Path objects sort.

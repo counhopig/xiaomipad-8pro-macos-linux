@@ -11,10 +11,8 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
-import tomllib
 
 PROJECT = Path(__file__).resolve().parents[1]
-PINS = tomllib.loads((PROJECT / 'pins/firmware.lock.toml').read_text())
 
 
 def firmware_specs():
@@ -72,9 +70,6 @@ def read_device(wanted):
 def collect(inputs, host):
     if inputs.resolve().is_relative_to(PROJECT):
         raise ValueError('Choose an inputs directory outside the source repository')
-    secpart = PROJECT / 'firmware/vendor/piano/SecParti.cfg'
-    if hashlib.sha256(secpart.read_bytes()).hexdigest() != PINS['piano']['secpart_sha256']:
-        raise ValueError(f'Bundled UEFI configuration differs from the firmware lock: {secpart}')
     specs = firmware_specs()
     paths = {name: inputs / 'piano-firmware/Adreno830' / name for name in specs}
 

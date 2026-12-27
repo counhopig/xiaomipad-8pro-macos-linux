@@ -145,8 +145,11 @@ class Stock(unittest.TestCase):
             self.assertEqual(pins['WCN7860/' + row['name']], (row['size'], row['sha256']))
         for name, spec in runpy.run_path(str(REPO / 'tools/stock-inputs.py'))['firmware_specs']().items():
             self.assertEqual(pins['Adreno830/' + name], spec)
-        video = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file'][1]
+        files = tomllib.loads((REPO / 'pins/vendor-firmware.lock.toml').read_text())['file']
+        video, = (row for row in files if row['path'] == board['video']['firmware_path'])
         self.assertEqual(pins[video['path']], (video['size'], video['sha256']))
+        cache = runpy.run_path(str(REPO / 'tools/build-support/firmware_cache.py'))
+        self.assertEqual(pins, {row['path']: (row['size'], row['sha256']) for row in cache['pins']()})
 
     def test_verified_file_and_link_parents(self):
         path = self.root / 'firmware'

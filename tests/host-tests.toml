@@ -2386,3 +2386,18 @@ c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 name = "installer-stock"
 paths = ["tests/installer/test_stock.py", "tools/installer/", "tools/installer-build", "tools/stock_schema.py", "pins/stock-piano.toml", "pins/installer.lock.toml", "boot/installer/device", "drivers/soc/sensors/make-piano-sensor-pack.py"]
 run = "python3 tests/installer/test_stock.py"
+
+[[test]]
+name = "esp-firmware"
+paths = ["drivers/common/fat/", "drivers/common/include/FirmwareSha256.h", "drivers/board/piano/touch/", "drivers/board/piano/keyboard/", "drivers/board/piano/audio/"]
+run = 'python3 drivers/common/fat/tests/esp_host.py "$OUT"'
+
+[[test]]
+name = "firmware-profile"
+paths = ["firmware/piano/", "tools/fw-stage-profile.py", "tools/build", "tests/build/test_firmware_profile.py"]
+run = "python3 -m unittest discover -s tests/build -p test_firmware_profile.py"
+
+[[test]]
+name = "prebuilt"
+paths = ["tools/build", "tools/build-support/", "image/apfs_vm.py", "image/trust_gate.py", "pins/prebuilt-exclusions.lock.toml", "tests/build/test_prebuilt.py"]
+run = "python3 -m unittest discover -s tests/build -p test_prebuilt.py"

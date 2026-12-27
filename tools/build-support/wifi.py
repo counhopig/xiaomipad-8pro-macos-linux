@@ -41,7 +41,7 @@ def kext_version():
 
 
 def artifacts_version():
-    """Content key covering every input to the WCN7860 userland services and firmware overlay."""
+    """Content key covering every input to the WCN7860 userland services and public firmware metadata."""
     pin = tomllib.loads((PROJECT / 'pins/kernel-build.lock.toml').read_text())
     fw_spec = board()['firmware']
     meta = {'container': pin['container'], 'mac_sdk': pin['mac_sdk'], 'firmware': fw_spec}
@@ -52,7 +52,6 @@ def artifacts_version():
         KEXT / 'Sm8750Wifi/Sm8750WifiNet.h',
         KEXT / 'Sm8750Wifi/WifiProfile.h',
         *(p for p in pc['sources'](SERVICES) if p.suffix != '.license'),
-        *(PROJECT / 'firmware/vendor' / board_name() / 'WCN7860' / f['name'] for f in fw_spec),
     ]
     pc['hash_paths'](state, PROJECT, paths)
     return state.hexdigest()
@@ -99,10 +98,33 @@ def compile_services():
 
 def install_entries(root):
     entries = [(root / 'usr/local/libexec' / name, 0o755) for name in (*BIN, 'sm8750-airportd-kick')]
-    entries.extend((root / 'Library/Firmware/WCN7860' / f['name'], 0o644) for f in board()['firmware'])
     labels = ['org.piano.wcn7860-firmware', *('org.piano.' + name for name in (*BIN[1:], 'sm8750-airportd-kick'))]
     entries.extend((root / 'Library/LaunchDaemons' / (label + '.plist'), 0o644) for label in labels)
     return sorted(entries)
+
+
+def firmware_entries(firmware_root):
+    verify = runpy.run_path(str(PROJECT / 'tools/build-support/firmware_cache.py'))['verified']
+    for pin in board()['firmware']:
+        member = 'WCN7860/' + pin['name']
+        yield verify(firmware_root, member, pin['size'], pin['sha256']), 'Library/Firmware/' + member
+
+
+def private_overlay(output, firmware_root):
+    # The standalone Wi-Fi target retains its private install archive. Do not
+    # write vendor files back into the shared code-only cache or install tree.
+    work = output / 'wifi'
+    root = work / 'install'
+    entries = [(src, str(src.relative_to(root)), mode) for src, mode in install_entries(root)]
+    entries.extend((src, name, 0o644) for src, name in firmware_entries(firmware_root))
+    with tarfile.open(work / 'private.tar.tmp', 'w') as tar:
+        for src, name, mode in entries:
+            info = tar.gettarinfo(str(src), arcname=name)
+            info.uid = info.gid = info.mtime = 0
+            info.uname, info.gname, info.mode = 'root', 'wheel', mode
+            with src.open('rb') as data:
+                tar.addfile(info, data)
+    (work / 'private.tar.tmp').replace(work / 'install.tar')
 
 
 def trust(output, original):
@@ -147,18 +169,6 @@ def artifacts(output, inputs, build):
                 *build['compile_cache_args'](inputs)],
         env=[f'BOARD={board_name()}', 'PYTHONDONTWRITEBYTECODE=1', f'JOBS={jobs}'],
     )
-    fw = root / 'Library/Firmware/WCN7860'
-    fw.mkdir(parents=True, exist_ok=True)
-    for f in board()['firmware']:
-        src = PROJECT / 'firmware/vendor' / board_name() / 'WCN7860' / f['name']
-        if not src.is_file():
-            src = Path(inputs) / f'{board_name()}-firmware' / 'WCN7860' / f['name']
-        if not src.is_file():
-            raise ValueError(f'Missing Wi-Fi firmware {f["name"]}: expected {src}')
-        data = src.read_bytes()
-        if len(data) != f['size'] or hashlib.sha256(data).hexdigest() != f['sha256']:
-            raise ValueError(f'Bundled Wi-Fi firmware differs from the board manifest: {src}')
-        (fw / f['name']).write_bytes(data)
     with tarfile.open(work / 'install.tar.tmp', 'w') as tar:
         for path, mode in install_entries(root):
             info = tar.gettarinfo(str(path), arcname=str(path.relative_to(root)))

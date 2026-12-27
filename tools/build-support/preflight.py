@@ -80,14 +80,20 @@ def apple_members(output, inputs, pin):
             if not (inputs / 'apple' / build / name).is_file() and not (cache / build / name).is_file()]
 
 
-def check(output, inputs, pin, digest):
+def check(output, inputs, pin, digest, *, prebuilt=False):
     problems = []
     if sys.platform != 'linux' or platform.machine() != 'x86_64':
         problems.append(f'host: x86_64 Linux is required; this is {sys.platform} {platform.machine()}')
     if sys.version_info < (3, 12):
         problems.append(f'host: Python 3.12 or newer is required; this is {platform.python_version()}')
     absent = {}
-    for name, package, use in PROGRAMS:
+    programs = PROGRAMS
+    if prebuilt:
+        programs = [p for p in PROGRAMS if p[0] not in ('cc', 'make', 'gcc-13')]
+        programs.append(('zstd', 'zstd', 'prebuilt archives'))
+        if not library('zstd'):
+            problems.append('host: libzstd1 is required for prebuilt archive framing')
+    for name, package, use in programs:
         if not shutil.which(name):
             absent.setdefault((package, use), []).append(name)
     for (package, use), names in absent.items():
@@ -98,7 +104,7 @@ def check(output, inputs, pin, digest):
     if not static_busybox():
         problems.append('host: a statically linked busybox is needed (APFS helper VM; Debian/Ubuntu package '
                         'busybox-static)')
-    if not library('elf'):
+    if not prebuilt and not library('elf'):
         problems.append('host: libelf.so.1 not found (objtool of the pinned helper kernel headers; '
                         'Debian/Ubuntu package libelf1t64 or libelf1)')
     if not os.access('/dev/kvm', os.R_OK | os.W_OK):
@@ -124,8 +130,8 @@ def check(output, inputs, pin, digest):
                             '; Debian/Ubuntu package liblzfse1)')
 
     sdk_tool = f'tools/apple-sdk --inputs {inputs} XCODE.xip'
-    kernel_built = (output / 'builder/out/k27/kernel.macho').is_file()
-    for key, xcode in (('mac_sdk', '26.1'), *([] if kernel_built else [('sdk', '26.5')])):
+    kernel_built = prebuilt or (output / 'builder/out/k27/kernel.macho').is_file()
+    for key, xcode in ([] if prebuilt else [('mac_sdk', '26.1'), *([] if kernel_built else [('sdk', '26.5')])]):
         entry = pin[key]
         settings = inputs / entry['directory'] / 'SDKSettings.json'
         if not settings.is_file():

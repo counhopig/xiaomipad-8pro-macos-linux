@@ -1,0 +1,471 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Synthetic release, adversarial archive and input-isolation regression tests."""
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import struct
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+SUPPORT = ROOT / 'tools/build-support'
+P = runpy.run_path(str(SUPPORT / 'prebuilt.py'))
+A = P['AUDIT']
+SHA = P['_sha']
+SUM = P['SUMS_NAME']
+MANIFEST = P['MANIFEST_NAME']
+ARCHIVE = P['ARCHIVE_NAMES']['boot']
+
+
+def macho(literal, label=b'__cstring', kind=1):
+    data = bytearray(184)
+    struct.pack_into('<7I', data, 0, 0xfeedfacf, 0x100000c, 2, kind, 1, 152, 0)
+    struct.pack_into('<II', data, 32, 0x19, 152)
+    struct.pack_into('<I', data, 96, 1)
+    struct.pack_into('<16s', data, 104, label)
+    struct.pack_into('<QI', data, 144, len(literal), len(data))
+    return bytes(data) + literal
+
+
+class Temporary(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.output = self.root / 'out'
+        self.repo = self.root / 'src'
+        self.inputs = self.root / 'inputs'
+        for path in (self.output, self.repo, self.inputs):
+            path.mkdir()
+
+
+class Distribution(Temporary):
+    """Use tiny synthetic projects, retaining the real archive, format and content gates."""
+    def setUp(self):
+        super().setUp()
+        self.dist = self.root / 'release'
+        self.dist.mkdir()
+        self.build = {'REPO': self.repo}
+        self.ident = dict(schema=1, board='piano', commit='c' * 40, keyless=True, components={})
+        self.target = self.root / 'private'
+        self.layout = {
+            'boot': {'stage0.bin': 0o644},
+            'host-tools': {'host-tools.json': 0o644},
+            'kernel': {'native-kexts/Sm8750Wifi/Sm8750Wifi.o': 0o644},
+            'userland': {'utilities/install/program': 0o755},
+        }
+        for role, listing in self.layout.items():
+            for name in listing:
+                path = P['_root'](self.output, role) / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                data = {'kernel': macho(b'prefix\0amss20.bin\0'), 'userland': macho(b'code', b'__text', 2)}
+                path.write_bytes(data.get(role, b'{}'))
+        self.enterContext(patch.dict(P['_write_dist'].__globals__,
+                                     _identity=lambda _: self.ident,
+                                     _layout=lambda role, *_: self.layout[role]))
+        self.write(self.dist)
+
+    def write(self, dest):
+        P['_write_dist'](self.output, dest, self.build, self.ident)
+
+    def hydrate(self):
+        return P['hydrate'](self.dist, self.inputs, self.target, self.build)
+
+    def resign(self, edit=lambda _: None, archive=None, originals=None):
+        manifest = json.loads((self.dist / MANIFEST).read_text())
+        edit(manifest)
+        if archive:
+            (self.dist / ARCHIVE).write_bytes(archive)
+            entry = manifest['archives']['boot']
+            entry.update(size=len(archive), sha256=SHA(archive))
+            if originals:
+                entry['originals'] = originals
+        (self.dist / MANIFEST).write_bytes(P['_json'](manifest))
+        files = {p.name: p.read_bytes() for p in self.dist.iterdir() if p.name != SUM}
+        (self.dist / SUM).write_bytes(P['_sums'](files))
+
+    def rejects(self):
+        with self.assertRaises(ValueError):
+            self.hydrate()
+        self.assertFalse(self.target.exists())
+
+    def test_deterministic_artifacts_and_hydrate(self):
+        second = self.root / 'other'
+        second.mkdir()
+        os.utime(self.output / 'stage0.bin', (12345, 12345))
+        self.write(second)
+        self.assertEqual(set(P['LIMITS']), {p.name for p in second.iterdir()})
+        for file in second.iterdir():
+            self.assertEqual(file.read_bytes(), (self.dist / file.name).read_bytes())
+        blob = (self.dist / P['ARCHIVE_NAMES']['kernel']).read_bytes()
+        entries, _ = P['_unpack'](blob, 1 << 20)
+        self.assertNotIn(b'amss20.bin', next(iter(entries.values()))[1])
+        self.assertEqual(self.hydrate(), self.target / 'prebuilt-host-tools')
+        for path in self.output.rglob('*'):
+            if path.is_file():
+                self.assertEqual(path.read_bytes(), (self.target / path.relative_to(self.output)).read_bytes())
+        self.assertEqual((self.target / 'utilities/install/program').stat().st_mode & 0o777, 0o755)
+        with self.assertRaises(ValueError):
+            self.hydrate()
+
+    def test_tampering_and_missing_artifacts(self):
+        for file in list(self.dist.iterdir()):
+            data = file.read_bytes()
+            file.write_bytes(data + b'x')
+            self.rejects()
+            file.unlink()
+            self.rejects()
+            file.write_bytes(data)
+        (self.dist / 'extra').write_bytes(b'evil')
+        self.rejects()
+
+    def test_hidden_skippable_frame(self):
+        blob = (self.dist / ARCHIVE).read_bytes()
+        self.resign(archive=blob + struct.pack('<II', 0x184d2a50, 6) + b'hidden')
+        self.rejects()
+
+    def test_incompatible_even_with_new_checksums(self):
+        for key, value in [('board', 'another'), ('keyless', False), ('schema', 2), ('commit', 'd' * 40),
+                           ('components', {'power': 'keyed'}), ('unexpected', {})]:
+            self.resign(lambda obj: obj.update({key: value}))
+            self.rejects()
+            (self.dist / MANIFEST).write_bytes(P['_json'](dict(self.ident, archives=json.loads(
+                (self.dist / MANIFEST).read_text())['archives'])))
+        self.resign(lambda obj: obj['archives']['kernel'].update(size=1))
+        self.rejects()
+
+    def test_alias_duplicate_traversal_and_link(self):
+        for name, typ, repeat in (('stage0.bin', tarfile.SYMTYPE, 1), ('stage0.bin', tarfile.LNKTYPE, 1),
+                                  ('../../escaped', tarfile.REGTYPE, 1), ('/escaped', tarfile.REGTYPE, 1),
+                                  ('stage0.bin', tarfile.REGTYPE, 2), ('spare', tarfile.REGTYPE, 1),
+                                  ('./stage0.bin', tarfile.REGTYPE, 1), ('stage0.bin', tarfile.FIFOTYPE, 1)):
+            stream = io.BytesIO()
+            with tarfile.open(mode='w:', fileobj=stream) as tar:
+                item = tarfile.TarInfo(name)
+                item.type = typ
+                item.size = 2
+                for _ in range(repeat):
+                    tar.addfile(item, io.BytesIO(b'{}'))
+            self.resign(archive=P['_compress'](stream.getvalue()))
+            self.rejects()
+        self.assertFalse((self.root / 'escaped').exists())
+
+    def test_substitutions_with_updated_member_digests(self):
+        for data in (b'MiPpsKeys', b'{"keyed":true}', b'prefix\0PMIPKEY1\x01\x00\x00\x00', b'Apple/KDK/file',
+                     b'/Users/test/canary', b'libclang_rt.cc_kext.a', b'KC/blob', b'Piano-Sensors.Pack',
+                     b'IDENTITY.BIN', b'KERNELCOLLECTION.bin', b'MacOSX26.1.sdk', b'stock.SecParti.cfg',
+                     b'/tmp/x', b'fake.trustcache', b'MIPPS_KEYS_LOCAL.H', b'PK\x03\x04private',
+                     P['_tar']({'hidden': (0o644, b'fake')}), P['_compress'](b'fake')):
+            with self.subTest(data=data[:32]):
+                blob = P['_compress'](P['_tar']({'stage0.bin': (0o644, data)}))
+                self.resign(archive=blob, originals={'stage0.bin': [SHA(data), []]})
+                self.rejects()
+
+    def test_failed_local_literal_reconstruction(self):
+        self.resign(lambda obj: next(iter(obj['archives']['kernel']['originals'].values()))[1][0].__setitem__(1, 999))
+        self.rejects()
+
+    def test_mirror_pin_and_offline_verification(self):
+        class Response(io.BytesIO):
+            def geturl(self):
+                return 'https://example.invalid/asset'
+        def fetch(url, **kwargs):
+            return Response((self.dist / url.rsplit('/', 1)[1]).read_bytes())
+        url = 'https://example.invalid/release#sha256='
+        (self.repo / 'VERSION').write_text('1')
+        with patch('urllib.request.urlopen', side_effect=fetch):
+            with self.assertRaises(ValueError):
+                P['hydrate'](url + '0' * 64, self.inputs, self.target, self.build)
+            self.assertFalse(self.target.exists())
+            P['hydrate'](url + SHA((self.dist / SUM).read_bytes()), self.inputs, self.target, self.build)
+        self.assertTrue((self.target / 'stage0.bin').is_file())
+
+
+class Isolation(Temporary):
+    def test_public_mode_precedes_versioning_without_selecting_headers(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        scope = build['driver_versions'].__globals__
+        versions = build['driver_versions']
+
+        def guarded(*args, **kwargs):
+            self.assertTrue(scope['PUBLIC'])
+            self.assertTrue(all(os.environ.get(k) == v for k, v in P['PUBLIC_ENV'].items()))
+            self.assertNotIn('CPATH', os.environ)
+            return versions(*args, **kwargs)
+
+        def forbidden(*args):
+            raise AssertionError('unexpected header selection or firmware staging')
+
+        with patch.dict(os.environ, PIANO_MIPPS_KEYS_MODE='external', CPATH='/canary'), \
+                patch.dict(scope, _select_mipps_header=forbidden, stage_piano_firmware=forbidden), \
+                patch.dict(build, driver_versions=unittest.mock.Mock(wraps=guarded)):
+            components = P['expected_components'](build)
+            self.assertIn('power', components['drivers'])
+            self.assertFalse(scope['PUBLIC'])
+            self.assertEqual(os.environ['PIANO_MIPPS_KEYS_MODE'], 'external')
+
+    def test_stat_only_before_any_build_or_cache_lookup(self):
+        build = {'REPO': self.repo}
+        with patch.dict(os.environ, {}, clear=True):
+            for path in (self.repo / 'drivers/soc/power/mipps_keys_local.h', self.inputs / 'mipps_keys_local.h',
+                         self.inputs / 'piano-firmware', self.inputs / 'products', self.inputs / 'compile-cache'):
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.write_bytes(b'{"keyed":true,"synthetic":true}')
+                for dangling in (False, True):
+                    if dangling:
+                        path.unlink()
+                        path.symlink_to('absent')
+                    with patch.object(Path, 'open', side_effect=AssertionError('read canary')), \
+                            self.assertRaisesRegex(ValueError, 'isolated inputs'):
+                        P['pack'](self.output, self.inputs, self.root / 'dist', build)
+                path.unlink()
+            (self.output / 'native-kexts').mkdir()
+            (self.output / 'native-kexts/power-inputs.sha256').write_text('{"keyed":true}')
+            with self.assertRaisesRegex(ValueError, 'empty directory'):
+                P['pack'](self.output, self.inputs, self.root / 'dist', build)
+            with patch.dict(os.environ, PIANO_BUILD_CACHE=str(self.output)), self.assertRaises(ValueError):
+                P['_guard'](self.repo, self.inputs)
+
+    def test_hydrated_collection_needs_no_sdk_headers(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        prepare = build['ensure_collection_env']
+        pin = build['PIN']['desktop_collection']
+        source = self.inputs / 'apple' / pin['build'] / pin['member']
+        source.parent.mkdir(parents=True)
+        source.write_bytes(b'synthetic')
+        calls = []
+        with patch.dict(prepare.__globals__, container_image=lambda *_: 'mock',
+                        digest=lambda _: 'pinned', in_container=lambda *args: calls.append(args),
+                        product_cache_tools=lambda: {'resolve': lambda p: p, 'restore_tree': lambda *a, **k: None}), \
+                patch('tomllib.loads', return_value={'member': [{'file': pin['member'], 'source': pin['build'],
+                                                                'sha256': 'pinned'}]}), \
+                patch.dict(prepare.__globals__, display_abi_version=lambda: 'abi'):
+            prepare(self.output, self.inputs)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][3], 'decompress-kernelcache.py')
+        self.assertEqual(calls[0][-1], pin['sha256'])
+        self.assertFalse((self.output / 'native-kexts/include').exists())
+
+    def test_reject_stale_power_before_restore(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        (self.output / 'native-kexts/PianoPower').mkdir(parents=True)
+        (self.output / 'native-kexts/PianoPower/canary.o').write_bytes(b'{"keyed":true}')
+        with P['_public'](build), self.assertRaisesRegex(ValueError, 'existing driver output'):
+            build['ensure_driver_groups'](self.output, self.inputs, {'power': 'fake'}, persistent=True)
+
+    def test_exact_persistent_descriptor_and_no_foreign_objects(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        name = 'persistent-kexts/NativeUfs'
+        files = {name + '.json': json.dumps({'name': 'NativeUfs', 'objects': '/build/' + name + '/objects.json'})}
+        for suffix in ('NativeUfs.o', '../other.o', 'bad.incbin', '/elsewhere.o'):
+            files[name + '/objects.json'] = json.dumps(['/build/' + name + '/' + suffix])
+            def layout():
+                return P['_kernel_layout'](build, dict(drivers={'ufs': 'fake'}), files.__getitem__)
+            if suffix == 'NativeUfs.o':
+                self.assertIn(name + '/' + suffix, layout())
+            else:
+                with self.assertRaises(ValueError):
+                    layout()
+
+    def test_macho_private_sections_and_unapproved_reference_destination(self):
+        for data in (macho(b'canary', b'__firmware'), macho(b'MiPpsKeys'), macho(b'clean')[:-1],
+                     macho(P['_compress'](b'synthetic')), macho(b'canary', b'__llvm_prf_data')):
+            with self.assertRaises(ValueError):
+                A['validate']('object.o', data, 0o644)
+        name = 'native-kexts/Sm8750Wifi/Sm8750Wifi.o'
+        with self.assertRaises(ValueError):
+            A['assemble'](name, macho(bytes(32), b'__text'), [[0, 0, 0]])
+        for name, data in [('mkapfs', b'fake'), ('piano-esp.fd', b'_FVH'), ('UniXNU.efi', b'MZ')]:
+            with self.assertRaises(ValueError):
+                A['validate'](name, data, 0o644)
+
+    def test_abl_and_runtime_literals_round_trip(self):
+        literal = b'MCU_Upgrade.bin\0'
+        data = bytearray(40) + literal
+        struct.pack_into('>III', data, 0, 0xd00dfeed, len(data), 40)
+        struct.pack_into('>I', data, 36, len(literal))
+        for name, original in ((P['ABL'], bytes(data)), (P['KERNEL'], macho(b'site.TrustCache_t\0', kind=2))):
+            template, fields = A['separate'](name, original)
+            self.assertTrue(fields)
+            A['validate'](name, template, 0o644)
+            self.assertEqual(A['assemble'](name, template, fields), original)
+            with self.assertRaises(ValueError):
+                A['validate'](name, original, 0o644)
+
+    def test_stock_uefi_build_inputs_retired(self):
+        for name in ('tools/fw-prepare-diagnostic.py', 'pins/firmware.lock.toml', 'tools/stock-inputs.py', 'tools/build'):
+            self.assertNotIn('secpart', (ROOT / name).read_text().lower(), name)
+        for suffix in ('', '.license'):
+            self.assertFalse((ROOT / ('firmware/vendor/piano/SecParti.cfg' + suffix)).exists())
+
+    def test_freestanding_kernel_link_map(self):
+        manifest = b'# Object files:\n[ 1] /build/%s\n# Sections:\n# Symbols:\n'
+        A['link_map'](manifest % b'libkext_pgo_stub.a(stub.o)')
+        for member in (b'libclang_rt.cc_kext.a(stub.o)', b'Apple.sdk/lib.o', b'kdk/obj.o'):
+            with self.assertRaises(ValueError):
+                A['link_map'](manifest % member)
+
+    def test_all_pins_and_renamed_windows(self):
+        self.assertEqual(len(A['PINS']), 18)
+        for pin in A['PINS']:
+            for data in (pin['path'].encode(), pin['sha256'].encode(), bytes.fromhex(pin['sha256'])):
+                with self.assertRaises(ValueError):
+                    A['scan']('fake', b'prefix' + data + b'suffix')
+        blob = hashlib.shake_256(b'synthetic').digest(64)
+        fake = dict(size=100, sha256='0' * 64, windows=[[8, int.from_bytes(blob[:2], 'big'), SHA(blob)]])
+        with patch.dict(A['scan'].__globals__, PINS=[fake]), self.assertRaisesRegex(ValueError, 'window'):
+            A['scan']('renamed', b'prefix' + blob + b'suffix')
+
+    def test_generation_rollback_and_corrupt_current(self):
+        cache = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
+        parent = self.output / 'EFI/DARWIN/firmware'
+        current, previous = parent / 'current', parent / 'previous'
+        name = 'MCU_Upgrade.bin'
+
+        def stage(data):
+            (self.inputs / name).write_bytes(data)
+            pin = dict(path=name, size=len(data), sha256=SHA(data))
+            with patch.dict(cache['stage_esp'].__globals__, pins=lambda: [pin]):
+                cache['stage_esp'](self.inputs, self.output)
+
+        stage(b'A')
+        stage(b'B')
+        original = {p: p.read_bytes() for p in parent.rglob('*') if p.is_file()}
+        rename = Path.rename
+
+        def fail_publish(src, dst):
+            if src.name == 'generation' and dst == current:
+                raise OSError('simulated publish failure')
+            return rename(src, dst)
+
+        with patch.object(Path, 'rename', fail_publish), self.assertRaisesRegex(OSError, 'publish'):
+            stage(b'C')
+        self.assertEqual({p: p.read_bytes() for p in parent.rglob('*') if p.is_file()}, original)
+        (current / name).write_bytes(b'!')
+        stage(b'C')
+        self.assertEqual((current / name).read_bytes(), b'C')
+        self.assertEqual((previous / name).read_bytes(), b'A')
+        (current / 'COMPLETE').write_text('{}')
+        stage(b'D')
+        self.assertEqual((current / name).read_bytes(), b'D')
+        self.assertEqual((previous / name).read_bytes(), b'A')
+        stage(b'E')
+        self.assertEqual((previous / name).read_bytes(), b'D')
+
+    def test_source_bundle_uses_one_relative_owner_root_for_drivers_and_esp(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        scope = build['main'].__globals__
+        cache = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
+        owner = self.root / 'owner'
+        pins = []
+        for pin in cache['pins']():
+            target = owner / pin['path']
+            target.parent.mkdir(parents=True, exist_ok=True)
+            data = ('fixture-' + pin['path']).encode()
+            target.write_bytes(data)
+            pins.append(dict(path=pin['path'], size=len(data), sha256=SHA(data)))
+        self.enterContext(patch.dict(cache['stage_esp'].__globals__, pins=lambda: pins))
+        builds = []
+        original = runpy.run_path
+
+        def desktop(output, inputs, *args, **kwargs):
+            self.assertEqual(kwargs['firmware_root'], owner)
+            return output / 'desktop'
+
+        def load(path, *args, **kwargs):
+            modules = {'firmware_cache.py': cache, 'preflight.py': dict(check=lambda *a, **kw: []),
+                       'desktop.py': dict(build=desktop), 'utilities.py': dict(artifacts=lambda *a: None)}
+            if Path(path).name in modules:
+                return modules[Path(path).name]
+            return original(path, *args, **kwargs)
+
+        def versions():
+            return {group: build['DRIVER_GROUP_BY_NAME'][group].version_fn(self.inputs)
+                    for group in ('keyboard', 'touch', 'audio')}
+
+        baseline = versions()
+
+        def collection(output, inputs, persistent, reuse):
+            self.assertTrue(persistent and reuse)
+            self.assertEqual(build['driver_firmware_root'](inputs), owner)
+            for key, value in versions().items():
+                self.assertNotEqual(value, baseline[key], key)
+            build['stage_piano_firmware'](output, inputs)
+            build['_build_keyboard'](output, inputs, 'fixture')
+            build['_build_audio'](output, inputs, 'fixture')
+            return 'fixture', False
+
+        def run(python, script, *args):
+            if Path(script).name == 'installer-pack':
+                self.assertIn('--require-firmware', args)
+                current = args[args.index('--esp-files') + 1] / 'EFI/DARWIN/firmware/current'
+                for pin in pins:
+                    self.assertEqual(SHA((current / pin['path']).read_bytes()), pin['sha256'])
+                self.assertTrue((current / 'COMPLETE').exists())
+                args[args.index('--output') + 1].mkdir()
+                builds.append('pack')
+            elif args[0] in ('desktop', 'boot'):
+                self.assertEqual(args[args.index('--firmware-root') + 1], owner)
+                builds.append(args[0])
+                with patch.object(sys, 'argv', [str(script), *map(str, args)]):
+                    build['main']()
+
+        environments = []
+        noop = lambda *a, **kw: None
+        (self.output / 'UniXNU.efi').write_bytes(b'fixture')
+        with patch.dict(scope, run=run, collection=collection, _pin_boot_batch=lambda *args: args,
+                        in_container=lambda *a, **kw: environments.extend(kw.get('extra_env', ())),
+                        wifi_tools=lambda: dict(artifacts=noop), rotate_tools=lambda: dict(artifacts=noop),
+                        graphics=noop, firmware=noop, pack_boot=noop), \
+                patch.object(runpy, 'run_path', load), redirect_stdout(io.StringIO()), \
+                patch.object(sys, 'argv', ['tools/build', 'bundle', '--layout', 'macos', '--from-source',
+                                            '--inputs', str(self.inputs), '--output', str(self.output),
+                                            '--firmware-root', os.path.relpath(owner)]):
+            build['main']()
+        self.assertEqual(builds, ['desktop', 'boot', 'pack'])
+        self.assertEqual(build['driver_firmware_root'](self.inputs), self.inputs / 'piano-firmware')
+        staged = self.output / 'driver-inputs/piano-firmware'
+        self.assertEqual(len(list(staged.iterdir())), 4)
+        for path in staged.iterdir():
+            self.assertEqual(path.read_bytes(), (owner / path.name).read_bytes())
+        self.assertIn('PIANO_KEYBOARD_FW=/build/driver-inputs/piano-firmware/MCU_Upgrade.bin', environments)
+        self.assertIn('FS19XX_PRESET_PATH=/build/driver-inputs/piano-firmware/fs19xx.fsm', environments)
+
+    def test_private_esp_and_wifi_split(self):
+        wifi = runpy.run_path(str(SUPPORT / 'wifi.py'))
+        paths = [str(p) for p, _ in wifi['install_entries'](self.output)]
+        self.assertFalse(any('Library/Firmware' in name for name in paths))
+        cache = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
+        blob = b'synthetic'
+        path = self.inputs / 'WCN7860/test.bin'
+        path.parent.mkdir()
+        path.write_bytes(blob)
+        pin = dict(name='test.bin', path='WCN7860/test.bin', size=len(blob), sha256=SHA(blob))
+        with patch.dict(wifi['firmware_entries'].__globals__, board=lambda: {'firmware': [pin]}):
+            self.assertEqual(list(wifi['firmware_entries'](self.inputs)), [(path, 'Library/Firmware/' + pin['path'])])
+        (self.repo / 'pins').mkdir()
+        (self.repo / 'pins/prebuilt-exclusions.lock.toml').write_text(
+            f'[[file]]\npath="{pin["path"]}"\nsize={len(blob)}\nsha256="{SHA(blob)}"\n')
+        with patch.dict(cache['stage_esp'].__globals__, ROOT=self.repo):
+            cache['stage_esp'](self.inputs, self.output)
+            current = self.output / 'EFI/DARWIN/firmware/current'
+            self.assertEqual((current / pin['path']).read_bytes(), blob)
+            self.assertTrue((current / 'COMPLETE').is_file())
+            for _ in range(2):
+                cache['stage_esp'](self.inputs, self.output)
+                self.assertEqual((current.parent / 'previous' / pin['path']).read_bytes(), blob)
+            path.write_bytes(b'bad')
+            with self.assertRaises(ValueError):
+                cache['stage_esp'](self.inputs, self.output)
+            self.assertEqual((current / pin['path']).read_bytes(), blob)
+
+
+if __name__ == '__main__':
+    unittest.main()

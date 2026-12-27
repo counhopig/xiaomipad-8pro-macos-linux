@@ -20,6 +20,20 @@ def prepare_scanner(work):
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     project = Path(__file__).resolve().parents[1]
+    prebuilt = os.environ.get('APFS_PREBUILT_DIR')
+    if prebuilt:
+        pdir = Path(prebuilt)
+        meta_path = pdir / 'host-tools.json'
+        if not meta_path.is_file():
+            raise ValueError(f'Prebuilt host tools missing host-tools.json: {pdir}')
+        meta = json.loads(meta_path.read_text())
+        if meta.get('macho_inventory_sha256') != file_sha256(project / 'image/macho_inventory.c'):
+            raise ValueError(f'Prebuilt macho-inventory does not match image/macho_inventory.c')
+        scanner = pdir / 'macho-inventory'
+        expected = meta.get('files', {}).get('macho-inventory')
+        if not expected or not scanner.is_file() or file_sha256(scanner) != expected:
+            raise ValueError(f'Prebuilt macho-inventory missing or digest mismatch in {pdir}')
+        return scanner
     image = tomllib.loads((project / 'pins/kernel-build.lock.toml').read_text())['container']['image']
     subprocess.run(['docker', 'run', '--rm', '--platform', 'linux/amd64', '--network=none', '--user', f'{os.getuid()}:{os.getgid()}',
                     '--memory', '2g', '--cpus', '2', '-e', 'PYTHONDONTWRITEBYTECODE=1',

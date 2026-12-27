@@ -100,30 +100,25 @@ def _board_name():
     return os.environ.get('BOARD', 'piano')
 
 
-def firmware_entries(inputs=None):
-    board = _board_name()
+def firmware_entries(firmware_root):
     specs = runpy.run_path(str(PROJECT / 'tools/stock-inputs.py'))['firmware_specs']()
     for name, (length, digest) in specs.items():
-        src = PROJECT / 'firmware/vendor' / board / 'Adreno830' / name
-        if not src.is_file() and inputs is not None:
-            src = Path(inputs) / f'{board}-firmware' / 'Adreno830' / name
-        if not src.is_file():
+        src = Path(firmware_root) / 'Adreno830' / name
+        if src.is_symlink() or src.parent.is_symlink() or not src.is_file():
             raise ValueError(f'Missing GPU firmware {name}: expected {src}')
         if src.stat().st_size != length or hashlib.sha256(src.read_bytes()).hexdigest() != digest:
             raise ValueError(f'GPU firmware differs from the board pin: {src}')
         yield src, 'Library/Firmware/Adreno830/' + name
 
 
-def video_firmware(inputs=None):
+def video_firmware(firmware_root=None):
     """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
     board = _board_name()
     if 'Sm8750Video' not in runpy.run_path(str(SUPPORT / 'collection.py'))['MODULES']:
         return None
     member = tomllib.loads(((PROJECT / 'boards' / board / 'board.toml')).read_text())['video']['firmware_path']
-    src = PROJECT / 'firmware/vendor' / board / member
-    if not src.is_file() and inputs is not None:
-        src = Path(inputs) / f'{board}-firmware' / member
-    if not src.is_file():
+    src = Path(firmware_root) / member
+    if src.is_symlink() or src.parent.is_symlink() or not src.is_file():
         raise ValueError(f'Missing video firmware {member}: expected {src}')
     pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())['file']
     pin, = [entry for entry in pins if entry['path'] == member]
@@ -147,7 +142,10 @@ def display_override(work):
     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 
-def desktop_recipe(output, recipe, work, development=False, inputs=None):
+def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
+    # build_volumes consumes this recipe under the desktop work directory.
+    if firmware_root is not None:
+        firmware_root = Path(firmware_root).resolve()
     graphics = output / 'graphics'
     bundle = graphics / BUNDLE
     if not runpy.run_path(str(SUPPORT / 'metal_driver.py'))['bundle_complete'](bundle):
@@ -169,7 +167,8 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
             add(file, str(file.relative_to(identity_root)))
 
     wifi = output / 'wifi/install'
-    entries = runpy.run_path(str(SUPPORT / 'wifi.py'))['install_entries'](wifi)
+    services = runpy.run_path(str(SUPPORT / 'wifi.py'))
+    entries = services['install_entries'](wifi)
     for file, mode in entries:
         add(file, str(file.relative_to(wifi)), mode=mode)
     rot = output / 'rotate/install'
@@ -179,9 +178,11 @@ def desktop_recipe(output, recipe, work, development=False, inputs=None):
     utilities = output / 'utilities/install'
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
         add(file, str(file.relative_to(utilities)), mode=mode)
-    for src, target in firmware_entries(inputs):
+    for src, target in services['firmware_entries'](firmware_root):
         add(src, target)
-    vfw = video_firmware(inputs)
+    for src, target in firmware_entries(firmware_root):
+        add(src, target)
+    vfw = video_firmware(firmware_root)
     if vfw is not None:
         add(*vfw)
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
@@ -398,10 +399,11 @@ def drop_stale(directory, digests, root_identity):
             (work / stale).unlink(missing_ok=True)
 
 
-def build(output, inputs, recipe, size, development=False, cryptex_in_system=False):
+def build(output, inputs, recipe, size, development=False, cryptex_in_system=False, firmware_root=None):
     directory = output / 'desktop'
     directory.mkdir(exist_ok=True)
-    profile = desktop_recipe(output, recipe, directory, development=development, inputs=inputs)
+    profile = desktop_recipe(output, recipe, directory, development=development,
+                             firmware_root=firmware_root or inputs / 'piano-firmware')
     digests = _recipe_volume_digests(profile)
     root_identity = root_inputs.identity(cryptex_in_system)
     drop_stale(directory, digests, root_identity)

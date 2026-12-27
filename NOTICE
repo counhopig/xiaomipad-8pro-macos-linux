@@ -16,7 +16,7 @@ Licences
   Selected Linux and driver code   GPL-2.0-only or GPL-2.0-or-later per file
   Mesa patches                     MIT
   Boot picker bitmap font subset   OFL-1.1
-  SecParti.cfg and DpuScaleLut.h   LicenseRef-OnePlus-C34-Stock (provenance only)
+  DpuScaleLut.h                    LicenseRef-OnePlus-C34-Stock (provenance only)
   docs/images (photographs)        CC-BY-4.0
 
 Both terms apply to marked original work by counhopig and standalone
@@ -40,8 +40,7 @@ and screenshots remain copyright Apple Inc. CC-BY-4.0 applies only to the
 photographs themselves.
 
 Build outputs must not be distributed
-  The source tree includes the shared SecParti.cfg configuration described
-  below and the Linux installer modules. Users provide the board
+  The source tree includes the Linux installer modules. Users provide the board
   firmware locally. The Xiaomi kernel collection combines the APSL-2.0
   XNU kernel and Apple kernel extensions with GPL-covered driver code.
   GPL-2.0-only sources include drivers/soc/thermal/Thermistor.h,
@@ -344,10 +343,8 @@ WCN7860 Wi-Fi and macOS network services
   acknowledgements across a same-cycle ON).
   The WCN7860 firmware files are local stock inputs.
 
-Shared SM8750 configuration
-  firmware/vendor/piano/SecParti.cfg is the shared SM8750 configuration
-  from the OnePlus C.34 update. Its hash and provenance are recorded in
-  pins/vendor-firmware.lock.toml and pins/stock-license-status.lock.toml.
+Local SM8750 firmware
+  The piano UEFI profile uses no stock RAW configuration.
   GPU, audio, touch, keyboard and Wi-Fi firmware are supplied locally.
   The piano kernel collection includes Sm8750Video. Seeded builds use
   sm8750-video=6 sm8750-video-vt=1 and require local Iris firmware.
@@ -700,7 +697,7 @@ Native peripheral and display integration:
   local changes add UID1-derived FairPlay selectors 0x89c and 0x89d.
 
 Stock redistribution status
-  SecParti.cfg and DpuScaleLut.h retain LicenseRef-OnePlus-C34-Stock.
+  DpuScaleLut.h retains LicenseRef-OnePlus-C34-Stock.
   This label records provenance only. No separate redistribution licence
   was found. See LICENSES/LicenseRef-OnePlus-C34-Stock.txt.
 
