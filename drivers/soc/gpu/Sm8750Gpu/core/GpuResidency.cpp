@@ -271,16 +271,16 @@ void GpuDevice::destroy(GpuSurface *s)
     config_.services.surface_done(s->surface,s->watch);
     delete s;
 }
-IOReturn GpuDevice::waitMoment(const GpuMoment &moment,uint64_t deadline,GpuRun *run)
+IOReturn GpuDevice::waitMoment(const GpuMoment &moment,uint64_t deadline,GpuRun *run,GpuFrameWake *wake)
 {
     const GpuCpuWait::Point point{moment,0};
     GpuCpuWait wait{&point,1,deadline};
-    const IOReturn status=sleep(wait);
+    const IOReturn status=sleep(wait,wake);
     GpuRun last;
     if(!status && scheduler_.ran(moment,&last) && last.done>run->done)*run=last;
     return status;
 }
-IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *run)
+IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *run,GpuFrameWake *wake)
 {
     GpuMoment written;
     {
@@ -290,7 +290,7 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
         if(!s || !s->written.timeline)return kIOReturnSuccess;
         written=s->written;written.timeline->retain();
     }
-    const IOReturn status=waitMoment(written,deadline,run);
+    const IOReturn status=waitMoment(written,deadline,run,wake);
     written.timeline->release();
     return status;
 }

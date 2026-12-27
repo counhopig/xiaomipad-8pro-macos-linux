@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* What a program may rely on (Sm8750Gpu/gpu_abi.h), against a modelled SMMU and CP. */
 #include "GpuRig.h"
+#include "GpuFrame.h"
 #include "A830PowerFakes.h"
 #include "A830Clock.h"
 #include "AdrenoPM4.h"
@@ -197,11 +198,16 @@ static void surfaces()
     rig.settle();
     CHECK(pages.wired==1 && ram.at(rig.reach(in_a.iova,true))==pages.bytes+Page+0x100);
     CHECK(!rig.reach(in_a.iova+4*Page));
+    rig.device.faulted(in_a.iova);
+    CHECK(rig.lines.size()==1 && rig.lines.back().ends_with("a surface's[0]"));
     for(int i=0;i<4;++i) {rig.device.tick();rig.settle();}
     CHECK(pages.wired==1);
     rig.run();
     for(int i=0;i<3;++i) {rig.device.tick();rig.settle();}
     CHECK(!pages.wired && !rig.reach(in_a.iova) && rig.device.wiredBytes()==Page);
+    /* Diagnostics sample faults 1, 10, 100. A cold surface still owns its reserved range. */
+    for(int i=2;i<=10;++i)rig.device.faulted(in_a.iova);
+    CHECK(rig.lines.size()==2 && rig.lines.back().ends_with("a surface's, which no job named[0]"));
     b.submit(b.queue().handle,{{b.ib(2)},{{in_b.handle,GpuSurfaceRead,0}}});
     rig.settle();
     CHECK(pages.wired==1 && rig.reach(in_b.iova));
@@ -217,6 +223,8 @@ static void surfaces()
     CHECK(s->references==2);
     b.quit();
     CHECK(s->references==0);
+    for(int i=11;i<=100;++i)rig.device.faulted(in_a.iova);
+    CHECK(rig.lines.size()==3 && rig.lines.back().ends_with("nobody's[0]"));
 }
 
 /* No program waits while a surface's pages come and go: its jobs do. */
@@ -320,6 +328,11 @@ static void surfaceOrder()
     /* The display waits for its surface's writes and nobody else's. */
     GpuRun run{};
     CHECK(rig.device.waitSurface(Rig::surfaces()[2].get(),now()+1000000,&run)==kIOReturnTimeout);
+    CHECK(a830HostLastExact());
+    // Stopping the copy thread during a wake must leave no waiter and no completed frame.
+    GpuFrameWake stop{now(),nullptr,[](void *,uint64_t,unsigned) -> uint64_t {return 0;}};
+    CHECK(rig.device.waitSurface(Rig::surfaces()[2].get(),UINT64_MAX,&run,&stop)==kIOReturnTimeout);
+    CHECK(!stop.next && !run.done && !server.c->first->queue->waiting);
     int unknown = 0;
     CHECK(!rig.device.waitSurface(&unknown,now(),&run) && !run.done);
     while(rig.onRing())if(!rig.step())rig.rings.look();   /* the writer comes once its ring has room, the reader after it */
@@ -707,6 +720,7 @@ static void waiting()
     many.back().handle=0;
     CHECK(a.wait(many,UINT64_MAX)==kIOReturnBadArgument);
     CHECK(a.wait({{q.handle,1},{e.handle,1}},now()+2000000)==kIOReturnTimeout);
+    CHECK(!a830HostLastExact());
     IOReturn status=kIOReturnBusy;
     std::thread waiter([&] {status=a.wait({{q.handle,1},{e.handle,2}},UINT64_MAX);});
     while(!rig.device.lost() && !a.c->slots.waiting)std::this_thread::yield();
@@ -1057,7 +1071,7 @@ static void abandonedRings()
 
 /* The desktop keeps two jobs ready. A live program needs either a ring or a signal from an abandoned job. */
 enum class BlockedBy {Rings,Event,Surface,QueuedEvent,QueuedSurface,ChainedWrite};
-enum class Waiter {Gpu,Cpu,TimedOut,LastFrame,WaitAny};
+enum class Waiter {Gpu,Cpu,TimedOut,LastFrame,WaitAny,Cursor};
 static void abandonedUnderDesktop(BlockedBy why,Waiter who=Waiter::Gpu)
 {
     GpuTime clock;
@@ -1127,7 +1141,7 @@ static void abandonedUnderDesktop(BlockedBy why,Waiter who=Waiter::Gpu)
     std::atomic<IOReturn> status=kIOReturnBusy;
     if(who==Waiter::Gpu)live.submit(q.handle,consumer);
     else if(who==Waiter::TimedOut)CHECK(wait(now())==kIOReturnTimeout);
-    else {
+    else if(who!=Waiter::Cursor) {
         cpu=std::thread([&,start=now()] {
             a830HostSetTime(start);
             status=wait(UINT64_MAX);
@@ -1137,9 +1151,10 @@ static void abandonedUnderDesktop(BlockedBy why,Waiter who=Waiter::Gpu)
     }
     const uint64_t begin=now();
     uint64_t tick=begin+1000000000;
+    if(who==Waiter::Cursor)tick+=7700000;  // the probe lands in the final millisecond of a 120 Hz frame
     const bool control=who==Waiter::TimedOut || who==Waiter::WaitAny;
     const uint64_t limit=control?3000000000ull:7000000000ull;
-    while(!rig.ring_failures && now()-begin<limit) {
+    const auto step=[&] {
         if(rig.step())rig.interrupt();else rig.settle();
         /* With no more submissions the last desktop interrupt alone must finish the drain. */
         if(who!=Waiter::LastFrame || tick<=begin+2000000000ull)feed();
@@ -1154,7 +1169,35 @@ static void abandonedUnderDesktop(BlockedBy why,Waiter who=Waiter::Gpu)
             }
             tick+=1000000000;
         }
+    };
+    if(who==Waiter::Cursor) {
+        // Drive the manual clock from wake to wake. Even a probe inside a flip must find the
+        // abandoned writer, and the drain must survive subsequent flips until the last fence.
+        constexpr uint64_t period=1000000000/120,flush=1000000;
+        unsigned flips=0,probes=0;
+        auto flip=[&](uint64_t at) -> uint64_t {
+            ++flips;
+            CHECK(now()>=at && now()<at+flush && *waiting==1);
+            CHECK(wait(now())==kIOReturnTimeout);  // nested nonblocking surface poll
+            if(tick>=at && tick<at+flush)++probes;
+            while(!rig.ring_failures && now()<at+period)step();
+            if(!rig.ring_failures && now()-begin<limit)return at+period;
+            CHECK(rig.ring_failures==1 && now()-begin<2100000000ull && probes==2);
+            CHECK(flips>=240 && !rig.onRing(A830Rings::Desktop) && server.slot(sq.value_slot)>100);
+            if(!rig.ring_failures)return 0;
+            rig.recover(false);
+            rig.work();  // drive replay to completion before the manual clock stops
+            return UINT64_MAX;
+        };
+        GpuFrameWake wake{begin+period-flush,&flip,[](void *context,uint64_t at,unsigned) {
+            return (*static_cast<decltype(flip) *>(context))(at);
+        }};
+        while(now()<wake.next)step();
+        CHECK(!rig.device.waitSurface(Rig::surfaces()[1].get(),UINT64_MAX,&run,&wake) && run.done);
+        CHECK(server.slot(sq.value_slot)==sent && !server.slot(sq.fault_slot) && !rig.onRing());
+        return;
     }
+    while(!rig.ring_failures && now()-begin<limit)step();
     if(control) {
         CHECK(!rig.ring_failures && server.slot(sq.value_slot)>300 && !server.slot(sq.fault_slot));
         return;
@@ -1372,6 +1415,7 @@ static void lostWriters()
     uint32_t &waiting=a.c->first->queue->waiting;
     std::thread cpu([&] {GpuRun run{};status=rig.device.waitSurface(Rig::surfaces()[1].get(),UINT64_MAX,&run);});
     while(!a830HostWaiting(&waiting))std::this_thread::yield();
+    CHECK(!a830HostLastExact());
     b.submit(b.queue().handle,{{b.ib(2)},{{in_b.handle,GpuSurfaceWrite,0}}});
     uint32_t replayed=0;
     rig.device.halt(true);
@@ -1624,6 +1668,7 @@ int main()
             abandonedUnderDesktop(why,Waiter::TimedOut);
         }
     }
+    abandonedUnderDesktop(BlockedBy::Surface,Waiter::Cursor);
     abandonedUnderDesktop(BlockedBy::Event,Waiter::LastFrame);
     abandonedUnderDesktop(BlockedBy::Event,Waiter::WaitAny);
     a830HostShutdown();

@@ -16,4 +16,14 @@ struct GpuFrame {
   uint64_t done;             // out: when that job ended (mach_absolute_time), 0 when unknown
 };
 
+// Optional second platform argument. On the calling thread, outside GPU locks, resume can service
+// other work and return the next absolute wake, or 0 to stop the wait with kIOReturnTimeout.
+// While waiting on layer 0 the caller can replace layer 1 before the GPU looks up its writer.
+struct GpuFrameWake {
+  uint64_t next;
+  void *context;
+  uint64_t (*resume)(void *context, uint64_t scheduled, unsigned layer);
+  unsigned layer = 0;
+};
+
 extern "C" int sm8750_gpu_frame_wait(GpuFrame *);

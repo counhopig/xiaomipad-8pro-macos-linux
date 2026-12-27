@@ -6,6 +6,7 @@
 #include "GpuSpace.h"
 #include "A830Regs.h"
 class IOMemoryMap;
+struct GpuFrameWake;
 
 /* What the core asks of the rest of the kernel. */
 struct GpuServices {
@@ -137,7 +138,7 @@ public:
 
     /* For the other drivers: returns once the GPU's last write of the surface, of those submitted by now, is done. surface: or
      * its watch. run becomes that write's when it ended later than the run there. */
-    IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run);
+    IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run,GpuFrameWake *wake=nullptr);
 
     /* The fence interrupt. */
     void completed() {if(started_)scheduler_.complete();}
@@ -221,9 +222,9 @@ private:
     bool giveBack();
     void sweep();
     void probe();
-    IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run);
+    IOReturn waitMoment(const GpuMoment &,uint64_t deadline,GpuRun *run,GpuFrameWake *wake);
     static void sweepCall(void *self,void *);
     static void workCall(void *self,void *) {static_cast<GpuDevice *>(self)->work();}
-    IOReturn sleep(GpuCpuWait &wait);
+    IOReturn sleep(GpuCpuWait &wait,GpuFrameWake *wake=nullptr);
 };
 #endif

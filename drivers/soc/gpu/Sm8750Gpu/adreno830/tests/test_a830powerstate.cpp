@@ -556,6 +556,30 @@ static void testRecoveryInterface()
     CHECK(gPower.targetLevel()==9 && gPower.targetBus()==8);
 }
 
+/* A reader that comes while drain() waits, and leaves again as the phase is no longer Active, wakes it as accessEnd() does. */
+static void testAccessBeginBackoffWakesDrain()
+{
+    static A830PowerState *target;
+    static unsigned wakes;
+    resetAll();
+    wakes=0;
+    A830PowerEnv env=gPowerEnv;
+    env.waitEvent=[](void *,const void *,bool (*ready)(void *),void *arg,uint64_t) {
+        target->accessEnd(false);
+        CHECK(wakes==1);
+        CHECK(!target->accessBegin(false));
+        CHECK(wakes==2 && ready(arg));
+    };
+    env.wakeEvent=[](void *,const void *) {++wakes;};
+    A830PowerState p;
+    target=&p;
+    CHECK(p.init(full(),gIo,env,gPowerOps)==kIOReturnSuccess);
+    p.setFaultSink(sink,nullptr);
+    p.start(2,2);
+    CHECK(p.accessBegin(false));
+    CHECK(p.enterSlumber(A830SlumberFull)==kIOReturnSuccess);
+}
+
 int main()
 {
     testInit();
@@ -569,6 +593,7 @@ int main()
     testIfpc();
     testRecoveryInterface();
     testScreenRule();
+    testAccessBeginBackoffWakesDrain();
     std::printf("PASS: A830 power states: P0 never sleeps, P1 slumber S1-S10 in order after 250 ms quiet, CX-keeping S1-S9, "
                 "wake with CX/SMMU/timer restore only after a collapse, touch pre-wake, aborts, 13 failure steps to the "
                 "fault sink, IFPC switch by GMU restart; the screen rule (pagani-screenoff): slumber 1 s after the display "

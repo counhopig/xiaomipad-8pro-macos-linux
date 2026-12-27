@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "GpuDevice.h"
+#include "GpuFrame.h"
 #include <IOKit/IOLib.h>
 #include <string.h>
 
@@ -254,7 +255,7 @@ IOReturn GpuDevice::wait(GpuConnection *c,const void *input,size_t bytes)
 
 /* A wait also publishes what the ring finished itself, in case the fence interrupt is off or got lost. With an idle GPU it looks at nothing
  * but its deadline: tick() finds a completion no interrupt told of. */
-IOReturn GpuDevice::sleep(GpuCpuWait &wait)
+IOReturn GpuDevice::sleep(GpuCpuWait &wait,GpuFrameWake *wake)
 {
     if(wait.ready())return kIOReturnSuccess;
     const uint64_t deadline=wait.deadline;
@@ -274,7 +275,10 @@ IOReturn GpuDevice::sleep(GpuCpuWait &wait)
         const uint64_t now=a830Now();
         const uint64_t slice=!polled && !scheduler_.running()?UINT64_MAX:
             now+a830NsToAbs(uint64_t(polled?A830_FENCE_POLL_SLICE_US:A830_FENCE_WAIT_SLICE_US)*1000);
-        int result=a830AssertWait(waiting,slice<deadline?slice:deadline,wait.client!=nullptr);
+        // A cursor wake shortens this sleep only. The scheduler must see the original dependency
+        // and deadline throughout a flip, including while the display polls another surface.
+        const uint64_t until=wake && wake->next<deadline?wake->next:deadline;
+        int result=a830AssertWait(waiting,slice<until?slice:until,wait.client!=nullptr,!wait.client && until<slice);
         scheduler_.complete();
         const bool left=wait.closed(),done=wait.ready();
         if(left || done || lost() || now>=deadline) {
@@ -284,6 +288,13 @@ IOReturn GpuDevice::sleep(GpuCpuWait &wait)
         }
         if(result==A830WaitWaiting)result=a830Block();
         interrupted=result==A830WaitInterrupted;
+        if(wake && !interrupted) {
+            const uint64_t at=a830Now();
+            if(at>=wake->next && at<deadline && !wait.ready() && !lost()) {
+                wake->next=wake->resume(wake->context,wake->next,wake->layer);
+                if(!wake->next)break;
+            }
+        }
     }
     __atomic_fetch_sub(waiting,1,__ATOMIC_SEQ_CST);
     if(registered) {
@@ -562,8 +573,11 @@ void GpuDevice::faulted(uint64_t iova)
     if(mark!=faults_)return;                           /* the 1st, 10th, 100th, ... */
     const GpuConnection *c=connections_;
     while(c && (!owner || c->id!=owner))c=c->next;
+    const GpuSurface *s=surfaces_;
+    while(s && iova-s->range.iova>=s->memory.bytes())s=s->next;
     char line[96];
-    snprintf(line,sizeof line,"page fault %u at %#llx: %s[%d]",faults_,static_cast<unsigned long long>(iova),c?c->name:"nobody's",c?c->pid:0);
+    snprintf(line,sizeof line,"page fault %u at %#llx: %s[%d]",faults_,static_cast<unsigned long long>(iova),
+        c?c->name:!s?"nobody's":s->pages==GpuSurfacePages::Wired?"a surface's":"a surface's, which no job named",c?c->pid:0);
     config_.services.log(line);
 }
 void GpuDevice::setClock(uint64_t gpu,uint64_t cpu)
