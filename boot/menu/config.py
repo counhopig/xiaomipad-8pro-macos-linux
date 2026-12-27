@@ -3,6 +3,7 @@
 """Generate and update EFI/UniXNU/unixnu.toml from installed operating systems."""
 import os
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 import importlib.util
 from pathlib import Path
@@ -45,6 +46,10 @@ LAYOUTS = _LAYOUT_DEFS.LAYOUTS
 LINUX_ROOTFS_NAME = _LAYOUT_DEFS.LINUX_ROOTFS_NAME
 EXT4_DRIVER_PATH = "/EFI/UniXNU/Ext4Dxe.efi"
 LINUX_BOOT_DIR = "/boot/piano"
+INSTALLER_FILES = dict(path="Image", initrd="initramfs.img", dtb="piano.dtb", args_file="cmdline")
+_INSTALLER_DIR = re.compile(r"EFI/installer/[A-Za-z0-9]+(?:[.+_-][A-Za-z0-9]+)*-[0-9a-f]{8,64}")
+# EnhancedFatDxe/DirectoryManage.c counts the drive prefix and NUL in its 260 units.
+_FAT_PATH_LIMIT = 260 - 2 - 1
 
 
 @dataclass(frozen=True)
@@ -121,6 +126,7 @@ def generate_unixnu_toml(
     board_config: Path | None = None,
     macos: MacosEntry | None = None,
     linux: LinuxEntry | None = None,
+    installer: str | None = None,
 ) -> str:
     """Render unixnu.toml for the given set of installed operating systems."""
     installed = _normalize_systems(systems)
@@ -218,13 +224,88 @@ def generate_unixnu_toml(
         ])
 
     rendered = "\n".join(lines) + "\n"
-    tomllib.loads(rendered)
+    if installer is not None:
+        return set_installer(rendered, installer)
+    menu_document(rendered)
     return rendered
+
+
+# Toml.c accepts only single-line strings. Scan whole tokens so quotes or
+# equals signs inside a comment or a string never introduce an assignment.
+_TOKEN = re.compile(r'''#[^\n]*|(?P<assign>=[ \t]*)?(?P<string>"{3}|'{3}|"(?:[^"\\\n]|\\.)*"|'[^'\n]*')''')
+_ESCAPE = re.compile(r'\\(u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|.)')
+
+
+def _firmware_escape(match: re.Match) -> str:
+    code = match[1]
+    if len(code) > 1:
+        # Toml.c ParseString maps non-ASCII escapes to '?' and uses C strings.
+        value = int(code[1:], 16)
+        if not value:
+            raise ValueError("NUL in UniXNU string")
+        return match[0] if value < 128 else "?"
+    if code not in 'ntr\\"':
+        raise ValueError("Unsupported UniXNU string escape")
+    return match[0]
+
+
+def menu_document(text: str, *, positions: bool = False) -> dict:
+    """Read the UniXNU subset. Optionally map assigned strings to their source spans."""
+    def token(match: re.Match) -> str:
+        string = match["string"]
+        if string is None:
+            return match[0]
+        if string in ('"""', "'''"):
+            raise ValueError("UniXNU does not support multiline strings")
+        if positions and match["assign"]:
+            # Let tomllib associate offsets with the exact table, including
+            # quoted or dotted keys, inline tables and arrays of tables.
+            return f'=[{match.start("string") + 1},{match.end("string") - 1}]'
+        if string.startswith('"'):
+            return (match["assign"] or "") + _ESCAPE.sub(_firmware_escape, string)
+        return match[0]
+
+    def check(value):
+        if isinstance(value, (dict, list)):
+            for item in value.values() if isinstance(value, dict) else value:
+                check(item)
+        elif not isinstance(value, (str, int)):
+            raise ValueError("UniXNU does not support floats or dates and times")
+        elif isinstance(value, int) and not -(1 << 63) <= value < (1 << 63):
+            raise ValueError("Integer outside the UniXNU signed range")
+
+    doc = tomllib.loads(_TOKEN.sub(token, text).removeprefix("\ufeff"))
+    check(doc)
+    return doc
+
+
+def _edit_strings(text: str, doc: dict, section: tuple, replacements: dict[str, str]) -> str:
+    """Change only the contents of selected strings, retaining quotes and all other bytes."""
+    spans = menu_document(text, positions=True)
+    table = doc
+    for part in section:
+        table, spans = table[part], spans[part]
+    edits = []
+    for key, value in replacements.items():
+        if not isinstance(table.get(key), str):
+            raise ValueError(f"Expected a string assignment for {key}")
+        start, end = spans[key]
+        if table[key] != value:
+            edits.append((start, end, value))
+    for start, end, value in sorted(edits, reverse=True):
+        text = text[:start] + value + text[end:]
+    table.update(replacements)
+    if menu_document(text) != doc:
+        raise ValueError("Could not isolate menu edits")
+    return text
 
 
 def parse_unixnu_toml(text: str) -> dict:
     """Parse unixnu.toml and return its boot settings and installed OS entries."""
-    doc = tomllib.loads(text)
+    return _boot_settings(menu_document(text))
+
+
+def _boot_settings(doc: dict) -> dict:
     if doc.get("version") != SCHEMA_VERSION:
         raise ValueError(f"Unsupported unixnu.toml schema version: {doc.get('version')!r}")
     boot = doc.get("boot") or {}
@@ -246,32 +327,103 @@ def parse_unixnu_toml(text: str) -> dict:
     }
 
 
-_DEFAULT_LINE_RE = re.compile(r'^(\s*default\s*=\s*)(?:"(?:\\.|[^"\\])*"|\'[^\']*\')(\s*(?:#.*)?)$', re.M)
-
-
 def set_default_system(text: str, system_id: str) -> str:
     """Update [boot].default in place in unixnu.toml."""
-    parsed = parse_unixnu_toml(text)
+    doc = menu_document(text)
+    parsed = _boot_settings(doc)
     target = system_id.strip().lower()
     if target not in parsed["systems"]:
         raise ValueError(f"Operating system {system_id!r} is not installed (available: {', '.join(parsed['systems'])})")
-    updated, count = _DEFAULT_LINE_RE.subn(rf'\g<1>{_toml_quote(target, "default")}\g<2>', text, count=1)
-    if count != 1 or parse_unixnu_toml(updated)["default"] != target:
-        raise ValueError("Expected a [boot] default = \"...\" assignment in unixnu.toml")
-    return updated
+    if "boot" not in doc:
+        raise ValueError("Missing [boot] table in unixnu.toml")
+    return _edit_strings(text, doc, ("boot",), {"default": target})
 
 
-def _write_atomic(path: Path, content: str) -> None:
+def installer_paths(directory: str) -> dict[str, str]:
+    """Validate the four canonical, absolute ASCII paths used by EnhancedFatDxe."""
+    if not _INSTALLER_DIR.fullmatch(directory):
+        raise ValueError("Expected EFI/installer/<version>-<digest>")
+    paths = {key: f"/{directory}/{name}" for key, name in INSTALLER_FILES.items()}
+    if any(len(path) > _FAT_PATH_LIMIT for path in paths.values()):
+        raise ValueError(f"Installer path exceeds {_FAT_PATH_LIMIT} characters")
+    return paths
+
+
+def _normalized(path) -> str:
+    # UniXNUNormalizePath treats slash and backslash alike and collapses repeats.
+    return re.sub(r"[/\\]+", "/", path) if isinstance(path, str) else ""
+
+
+def _installer_entry(doc: dict) -> dict | None:
+    entries = doc.get("entry", [])
+    if (type(doc.get("version")) is not int or doc["version"] != SCHEMA_VERSION
+            or not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries)):
+        raise ValueError("Expected version 1 unixnu.toml with [[entry]] tables")
+    matches = [e for e in entries if isinstance(e.get("id"), str) and e["id"].strip() == "installer"]
+    if not matches:
+        return None
+    entry = matches[0]
+    if (len(matches) != 1 or entry["id"] != "installer" or entry.get("type") != "linux"
+            or entry.get("enabled", True) is not True or entry.get("confirm", False) is not False
+            or {"volume", "args", "confirm_args", "confirm_titles"}.intersection(entry)
+            or entry.get("title") != "Install and update" or not isinstance(entry.get("path"), str)):
+        raise ValueError("Invalid or duplicate installer entry")
+    directory = _normalized(entry["path"]).rsplit("/", 1)[0].removeprefix("/")
+    if any(_normalized(entry.get(key)) != path for key, path in installer_paths(directory).items()):
+        raise ValueError("Installer files must belong to one ESP generation")
+    return entry
+
+
+def installer_directory(text: str) -> str | None:
+    """Return the installer directory relative to the ESP, if configured."""
+    entry = _installer_entry(menu_document(text))
+    return entry and _normalized(entry["path"])[1:].rsplit("/", 1)[0]
+
+
+def set_installer(text: str, directory: str) -> str:
+    """Add the ESP Linux loader or edit only its four paths in a version 1 menu."""
+    paths = installer_paths(directory)
+    doc = menu_document(text)
+    entry = _installer_entry(doc)
+    if entry is None:
+        entry = dict(id="installer", title="Install and update", type="linux", **paths)
+        doc.setdefault("entry", []).append(entry)
+        newline = "\r\n" if "\r\n" in text else "\n"
+        updated = text + newline + "[[entry]]" + newline + "".join(
+            f"{key} = {_toml_quote(value, key)}{newline}" for key, value in entry.items())
+        if menu_document(updated) != doc:
+            raise ValueError("Could not append installer to unixnu.toml")
+        return updated
+    return _edit_strings(text, doc, ("entry", doc["entry"].index(entry)), paths)
+
+
+def lock_menu(directory_fd: int) -> None:
+    """All writers hold the directory across read, edit and rename, until close."""
+    import fcntl
+    fcntl.flock(directory_fd, fcntl.LOCK_EX)
+
+
+def _write_atomic(path: Path, content: str | Callable[[str], str]) -> None:
     path = path.resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, delete=False)
+    parent = os.open(path.parent, os.O_DIRECTORY | os.O_RDONLY)
     try:
-        with tmp:
-            tmp.write(content)
-        Path(tmp.name).replace(path)
-    except BaseException:
-        Path(tmp.name).unlink(missing_ok=True)
-        raise
+        lock_menu(parent)
+        if callable(content):
+            content = content(path.read_bytes().decode("utf-8"))
+        tmp = tempfile.NamedTemporaryFile("w", encoding="utf-8", newline="", dir=path.parent, delete=False)
+        try:
+            with tmp:
+                tmp.write(content)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            Path(tmp.name).replace(path)
+        except BaseException:
+            Path(tmp.name).unlink(missing_ok=True)
+            raise
+        os.fsync(parent)
+    finally:
+        os.close(parent)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -293,6 +445,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     gen.add_argument("--linux-initrd", default=f"{LINUX_BOOT_DIR}/initrd.img")
     gen.add_argument("--linux-dtb", default=f"{LINUX_BOOT_DIR}/dtb")
     gen.add_argument("--linux-args")
+    gen.add_argument("--installer", help="ESP directory EFI/installer/<version>-<digest>")
     gen.add_argument("-o", "--output", type=Path, help="output file (stdout if omitted)")
 
     lst = sub.add_parser("list", help="list installed systems and default from unixnu.toml")
@@ -312,6 +465,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             timeout=args.timeout,
             title=args.title,
             board_config=args.board_config,
+            installer=args.installer,
             macos=MacosEntry(path=args.macos_path, args=args.macos_args),
             linux=LinuxEntry(
                 title=args.linux_title,
@@ -339,8 +493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.cmd == "default":
-        updated = set_default_system(args.config.read_text(encoding="utf-8"), args.system)
-        _write_atomic(args.config, updated)
+        _write_atomic(args.config, lambda text: set_default_system(text, args.system))
         return 0
 
     return 1

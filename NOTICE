@@ -759,6 +759,15 @@ Disk image tools
   switch/switch-common.sh MIT). Apart from avbtool.py,
   none of these tools is included in this repository.
 
+UniXNU installer handoff and ESP self-update (BSD-2-Clause-Patent)
+  yzddmr6/onepluspad-2pro-macos, 4c19514fc7847b5dd0d81e6828c0347e28923fb3,
+  Copyright (c) 2026 yzddmr6 and contributors. Adapted the installer policy
+  and ABL command line transfer in firmware/boot-manager/BootHandoff.h and
+  LinuxFdtTransplant.h, boot/menu/config.py and related tests. The Android
+  v2 extraction in boot/installer/installer-self-image follows upstream
+  boot/installer/erhai-self-image with piano paths, independent manifest
+  verification, atomic menu publication and verified launch cleanup.
+
 Boot picker bitmap font subset (OFL-1.1)
   firmware/boot-manager/generated/PickerAssets.h contains a static bitmap
   glyph subset generated deterministically by tools/gen-picker-assets.py from

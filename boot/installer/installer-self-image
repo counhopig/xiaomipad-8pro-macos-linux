@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Publish or verify an installer generation on a mounted piano ESP.
+
+  installer-self-image ESP --manifest-sha256 PIN --from installer.img --manifest FILE
+  installer-self-image ESP --manifest-sha256 PIN [--confirm]
+
+PIN must come from independently authenticated release metadata. FILE uses the
+format 1 release manifest with board "piano", version and files mapping each of
+installer.img, Image (uncompressed), initramfs.img, piano.dtb and cmdline (with
+one final LF) to {size, sha256}. Its full SHA-256 identifies the generation.
+
+Without --from, verify the selected generation. Only --confirm, run after a
+successful UniXNU boot into this installer, can retire older generations.
+"""
+import argparse
+from contextlib import ExitStack, contextmanager, suppress
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import struct
+import sys
+import zlib
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from boot.menu import (  # noqa: E402
+    INSTALLER_FILES, installer_directory, installer_paths, lock_menu, menu_document, set_installer,
+)
+
+PAGE = 4096  # tools/boot-hook.py write_v2_boot
+MAX_IMAGE = 0x6000000  # boards/piano/board.toml boot.stage0.boot_bytes
+MAX_METADATA = 1 << 20  # bound small control files separately from image data
+NAMES = tuple(INSTALLER_FILES.values())
+MARKER = ".installer-manifest.json"
+MENU = "unixnu.toml"
+SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def unique_keys(pairs):
+    obj = dict(pairs)
+    require(len(obj) == len(pairs), "duplicate manifest key")
+    return obj
+
+
+def manifest(raw, pin):
+    require(sha(raw) == pin, "manifest SHA-256 mismatch")
+    doc = json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(doc, dict) and type(doc.get("format")) is int and doc["format"] == 1
+            and doc.get("board") == "piano", "expected a piano release manifest")
+    version, files = doc.get("version"), doc.get("files")
+    require(isinstance(version, str), "invalid installer version")
+    installer_paths(f"EFI/installer/{version}-{pin}")  # check all four FAT paths before reading the image
+    require(isinstance(files, dict) and set(files) == {"installer.img", *NAMES}, "invalid installer file list")
+    for name, spec in files.items():
+        require(isinstance(spec, dict) and type(spec.get("size")) is int and 0 < spec["size"] <= MAX_IMAGE
+                and isinstance(spec.get("sha256"), str) and SHA256.fullmatch(spec["sha256"]),
+                f"invalid manifest record for {name}")
+    return f"{version}-{pin}", files
+
+
+def verify(name, data, files):
+    spec = files[name]
+    require(len(data) == spec["size"] and sha(data) == spec["sha256"], f"{name} size or SHA-256 mismatch")
+
+
+def segments(image, files):
+    """Decode the exact Android v2 layout written by tools/boot-hook.py."""
+    verify("installer.img", image, files)
+    require(len(image) >= PAGE and image[:8] == b"ANDROID!" and struct.unpack_from("<II", image, 36) == (PAGE, 2)
+            and struct.unpack_from("<I", image, 1644)[0] == 1660, "invalid Android v2 header")
+    require(not any(image[24:28] + image[608:1644]), "unexpected second stage, extended cmdline or recovery DTBO")
+    cmdline, nul, tail = image[64:576].partition(b"\0")
+    # PianoLoadEntryArgs trims both ends before passing LoadOptions to the EFI stub.
+    require(nul and not any(tail) and re.fullmatch(rb"[ -~]+", cmdline)
+            and cmdline == cmdline.strip(), "invalid Android v2 cmdline")
+    offset = PAGE
+    parts = {"cmdline": cmdline + b"\n"}
+    for name, field in (("Image", 8), ("initramfs.img", 16), ("piano.dtb", 1648)):
+        size, = struct.unpack_from("<I", image, field)
+        end = offset + size
+        aligned = (end + PAGE - 1) // PAGE * PAGE
+        require(size and aligned <= len(image) and not any(image[end:aligned]), f"invalid {name} bounds or padding")
+        parts[name] = image[offset:end]
+        offset = aligned
+    if offset != len(image):
+        # The authenticated outer image may include the boot partition's AVB footer.
+        original, vb, size = struct.unpack_from(">QQQ", image, len(image) - 52)
+        require(image[-64:-60] == b"AVBf" and original == offset and offset <= vb and size >= 256
+                and vb + size <= len(image) - 64 and image[vb:vb + 4] == b"AVB0", "invalid AVB image bounds")
+    if parts["Image"].startswith(b"\x1f\x8b"):
+        dec = zlib.decompressobj(wbits=31)
+        parts["Image"] = dec.decompress(parts["Image"], files["Image"]["size"] + 1)
+        require(dec.eof and not dec.unused_data, "truncated, oversized or concatenated gzip kernel")
+    for name in NAMES:
+        verify(name, parts[name], files)
+    kernel = parts["Image"]
+    require(len(kernel) >= 64 and kernel[56:60] == b"ARM\x64" and kernel.startswith(b"MZ")
+            and int.from_bytes(kernel[16:24], "little") >= len(kernel) and not kernel[24] & 1,
+            "invalid arm64 EFI Image")
+    dtb = parts["piano.dtb"]
+    require(len(dtb) >= 40 and dtb[:4] == b"\xd0\x0d\xfe\xed" and 40 <= int.from_bytes(dtb[4:8], "big") <= len(dtb),
+            "invalid piano.dtb header")
+    words = cmdline.decode("ascii").split()
+    for key, value in (("piano.initrd_sha256", files["initramfs.img"]["sha256"]), ("piano.installer", "1")):
+        require([w for w in words if w.startswith(key + "=")] == [f"{key}={value}"], f"invalid {key} in cmdline")
+    return parts
+
+
+@contextmanager
+def directory(path, parent=None, *, create=False):
+    """Walk each component without following symlinks. All ESP I/O stays relative to open directories."""
+    path = Path(path)
+    require(".." not in path.parts and (parent is None or not path.is_absolute()), "invalid directory")
+    fd = os.dup(parent) if parent is not None else os.open(path.anchor or ".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for part in path.parts[1:] if path.anchor else path.parts:
+            if create:
+                try:
+                    os.mkdir(part, dir_fd=fd)
+                except FileExistsError:
+                    pass
+                else:
+                    os.fsync(fd)
+            child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def read_file(parent, name, limit=MAX_METADATA):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(fd)
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size <= limit, f"unsafe or oversized {name}")
+        data = f.read(st.st_size + 1)
+        require(len(data) == st.st_size, f"short or changing {name}")
+        return data
+
+
+def source(path, limit):
+    with directory(path.parent) as parent:
+        return read_file(parent, path.name, limit)
+
+
+def write_new(parent, name, data):
+    fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=parent)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            require(f.write(data) == len(data), f"short write of {name}")
+            f.flush()
+            os.fsync(fd)
+    except BaseException:
+        os.unlink(name, dir_fd=parent)
+        raise
+
+
+def readback(folder, name, pin):
+    generation, files = manifest(read_file(folder, MARKER), pin)
+    require(generation == name, "installer generation does not match its manifest")
+    for part in NAMES:
+        data = read_file(folder, part, files[part]["size"])
+        verify(part, data, files)
+    return files
+
+
+def stage(root, name, raw, pin, parts):
+    # A previous interrupted commit can leave a fully verified generation.
+    # Reuse only an exact match, never overwrite an existing directory.
+    try:
+        os.stat(name, dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        tmp = ".stage-" + os.urandom(12).hex()
+        os.mkdir(tmp, 0o700, dir_fd=root)
+        written = []
+        try:
+            with directory(tmp, root) as folder:
+                for part in (*NAMES, MARKER):
+                    write_new(folder, part, raw if part == MARKER else parts[part])
+                    written.append(part)
+                os.fsync(folder)
+                readback(folder, name, pin)
+            os.rename(tmp, name, src_dir_fd=root, dst_dir_fd=root)
+        except BaseException:
+            # An interrupt may arrive after rename has already succeeded.
+            with suppress(FileNotFoundError):
+                with directory(tmp, root) as folder:
+                    for part in written:
+                        os.unlink(part, dir_fd=folder)
+                os.rmdir(tmp, dir_fd=root)
+            raise
+    os.fsync(root)
+    os.sync()
+    # Reopen the final name after sync. This also verifies a generation
+    # reused after an interrupted menu update.
+    with directory(name, root) as folder:
+        readback(folder, name, pin)
+
+
+def switch(menu, before, after):
+    if before == after:
+        return
+    tmp = ".menu-" + os.urandom(12).hex()
+    write_new(menu, tmp, after)
+    try:
+        require(read_file(menu, tmp) == after, "menu readback mismatch")
+        require(read_file(menu, MENU) == before, "unixnu.toml changed while staging")
+        os.replace(tmp, MENU, src_dir_fd=menu, dst_dir_fd=menu)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=menu)
+        raise
+    os.fsync(menu)
+
+
+def running(files):
+    """Match both the EFI handoff and the running ramdisk's identity before pruning."""
+    chosen = Path("/sys/firmware/devicetree/base/chosen")
+    require(len((chosen / "piano,installed-os").read_bytes()) == 4, "missing UniXNU handoff")
+    meta = json.loads(Path("/etc/piano-installer.json").read_bytes(), object_pairs_hook=unique_keys)
+    require(isinstance(meta, dict) and meta.get("kernel_sha256") == files["Image"]["sha256"]
+            and meta.get("dtb_sha256") == files["piano.dtb"]["sha256"], "running kernel or DTB differs")
+    verify("cmdline", Path("/proc/cmdline").read_bytes(), files)
+
+
+def menu_paths(value, scope=()):
+    """Keep UniXNU file operands intact, including bare names and embedded spaces."""
+    key = scope[-1] if scope else None
+    if scope == ("acpi", "add"):
+        # Config.c passes each string directly to AddAcpi, relative to the menu.
+        require(isinstance(value, list), "invalid acpi.add")
+        yield from (item for item in value if isinstance(item, str))
+    elif scope == ("entry", "kext") and isinstance(value, dict):
+        # AddKext resolves the plist and optional executable inside the bundle.
+        bundle = value.get("bundle")
+        require(isinstance(bundle, str) and bundle, "invalid kext bundle")
+        yield bundle
+        for field, default in (("plist", "Contents/Info.plist"), ("executable", "")):
+            name = value.get(field, default)
+            if field == "executable" and name == "":
+                continue
+            require(isinstance(name, str) and name and not name.startswith(("/", "\\")), "invalid kext path")
+            yield f"{bundle}/{name}"
+    elif key in INSTALLER_FILES or key in ("file", "directory", "bundle", "plist", "executable"):
+        require(isinstance(value, str) and value, "invalid menu path")
+        if not (key == "dtb" and value == "firmware"):
+            yield value
+    elif isinstance(value, dict):
+        for field, item in value.items():
+            yield from menu_paths(item, (*scope, field))
+    elif isinstance(value, list):
+        for item in value:
+            yield from menu_paths(item, scope)
+    elif isinstance(value, str):
+        # Also protect path-like arguments in custom entries and nested tables.
+        for word in value.split():
+            if "/" in word or "\\" in word:
+                yield word.split("=", 1)[-1].strip("\"'")
+
+
+def referenced_directories(esp, paths, pins):
+    """Pin every visited directory by identity, leaving FAT alias lookup to the mount."""
+    device = os.fstat(esp).st_dev
+    handles = {}
+    for path in paths:
+        require(path and path.isascii(), "ambiguous menu path")
+        # UniXNU resolves relative paths from the configuration directory.
+        # EnhancedFatDxe skips '.' and walks '..' only after opening its child.
+        path = path.replace("\\", "/")
+        if not path.startswith("/"):
+            path = "/EFI/UniXNU/" + path
+        parts = [part for part in path.split("/") if part and part != "."]
+        parents = [esp]
+        for index, part in enumerate(parts):
+            if part == "..":
+                require(len(parents) > 1, "menu path escapes ESP")
+                parents.pop()
+                continue
+            name = part.lstrip(" ").rstrip(" .")  # FatFileNameIsValid
+            require(name, "empty FAT name")
+            parent = parents[-1]
+            try:
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                # A case-sensitive mount must have exactly one matching long name.
+                matches = [n for n in os.listdir(parent) if n.casefold() == name.casefold()]
+                require(len(matches) == 1, "unresolved menu path")
+                name = matches[0]
+                info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            require(info.st_dev == device, "menu path crosses a mount")
+            if stat.S_ISREG(info.st_mode):
+                require(index == len(parts) - 1 and not path.endswith("/"), "not a menu directory")
+                break
+            require(stat.S_ISDIR(info.st_mode), "unsafe menu path")
+            identity = info.st_dev, info.st_ino
+            if identity not in handles:
+                fd = pins.enter_context(directory(name, parent))
+                require(os.path.samestat(info, os.fstat(fd)), "menu directory changed")
+                handles[identity] = fd
+            parents.append(handles[identity])
+    return handles.keys()
+
+
+def prune(esp, root, active, text):
+    doc = menu_document(text)
+    with ExitStack() as pins:
+        try:
+            protected = referenced_directories(esp, menu_paths(doc), pins)
+        except (ValueError, OSError):
+            # No deletion until every reference is accounted for.
+            return
+        remove_obsolete(root, active, json.dumps(doc, ensure_ascii=False).casefold(), protected)
+
+
+def remove_obsolete(root, active, menu, protected):
+    for name in os.listdir(root):
+        pin = name.rsplit("-", 1)[-1]
+        if name == active or not SHA256.fullmatch(pin) or name.casefold() in menu:
+            continue
+        with ExitStack() as stack:
+            try:
+                folder = stack.enter_context(directory(name, root))
+                info = os.fstat(folder)
+                if (info.st_dev, info.st_ino) in protected or set(os.listdir(folder)) != {*NAMES, MARKER}:
+                    continue
+                readback(folder, name, pin)
+            except (OSError, ValueError):
+                # Unowned, modified or incomplete generations must survive cleanup.
+                continue
+            for part in (*NAMES, MARKER):
+                os.unlink(part, dir_fd=folder)
+            os.fsync(folder)
+        os.rmdir(name, dir_fd=root)
+    os.fsync(root)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("esp", type=Path)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--from", dest="image", type=Path)
+    action.add_argument("--confirm", action="store_true")
+    parser.add_argument("--manifest", type=Path)
+    parser.add_argument("--manifest-sha256", required=True, dest="pin")
+    args = parser.parse_args(argv)
+    require(SHA256.fullmatch(args.pin), "invalid manifest SHA-256")
+    require(bool(args.image) == bool(args.manifest), "--from and --manifest must be supplied together")
+    if args.image:
+        raw = source(args.manifest, MAX_METADATA)
+        name, files = manifest(raw, args.pin)
+        parts = segments(source(args.image, files["installer.img"]["size"]), files)
+
+    with directory(args.esp) as esp, directory("EFI", esp) as efi, directory("UniXNU", efi) as menu:
+        lock_menu(menu)
+        before = read_file(menu, MENU)
+        text = before.decode("utf-8")
+        if args.image:
+            after = set_installer(text, f"EFI/installer/{name}").encode("utf-8")
+            with directory("installer", efi, create=True) as root:
+                stage(root, name, raw, args.pin, parts)
+                switch(menu, before, after)
+        else:
+            selected = installer_directory(text)
+            require(selected, "no installer in unixnu.toml")
+            name = selected.rsplit("/", 1)[-1]
+            with directory("installer", efi) as root:
+                with directory(name, root) as folder:
+                    files = readback(folder, name, args.pin)
+                if args.confirm:
+                    running(files)
+                    require(read_file(menu, MENU) == before, "unixnu.toml changed before confirmation")
+                    prune(esp, root, name, text)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except (OSError, ValueError, zlib.error) as exc:
+        sys.exit(f"installer-self-image: {exc}")
