@@ -115,6 +115,7 @@ EFI_STATUS PianoTransplantLinuxFdt(VOID *Tree)
     struct handoff *Handoff = GetEntryHandoff();
     if (!HANDOFF_HAS(Handoff, fdt) || Handoff->fdt == NULL || lfdt_check_header(Handoff->fdt) != 0) {
         MenuCheckpoint("Menu linux FDT missing in handoff\n");
+        if (lfdt_copy_bootargs(NULL, Tree) != 0) return EFI_VOLUME_CORRUPTED;
     } else if (linux_fdt_transplant(Handoff->fdt, Tree) != 0) {
         MenuCheckpoint("Menu linux FDT transplant failed\n");
         return EFI_VOLUME_CORRUPTED;
@@ -194,13 +195,7 @@ VOID PianoBeforeStartEntry(CONST CHAR8 *EntryId)
     if (EFI_ERROR(PianoSdamInit(&Sdam, &Apid))) {
         return;
     }
-    if (EntryId != NULL && AsciiStrCmp(EntryId, "linux") == 0) {
-        if (!mCountedCurrentEntry && stage0_sdam_guard_note_linux(&Sdam) != 0U) {
-            mCountedCurrentEntry = TRUE;
-        }
-    } else {
-        (VOID)stage0_sdam_guard_clear_launcher(&Sdam);
-    }
+    mCountedCurrentEntry = boot_before_start_image(&Sdam, EntryId, mCountedCurrentEntry) != 0;
 }
 
 VOID PianoAfterEntryReturned(CONST CHAR8 *EntryId)
@@ -244,17 +239,26 @@ VOID PianoHandleEntryFailed(
     }
 }
 
+STATIC CONST CHAR8 **AutoEntryIds(CONST UNIXNU_CONFIG *Config)
+{
+    CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
+    if (Ids != NULL) {
+        for (UINTN i = 0; i < Config->EntryCount; ++i) {
+            CONST UNIXNU_ENTRY *Entry = &Config->Entries[i];
+            Ids[i] = boot_auto_entry_id(Entry->Id, Entry->Confirm != NULL);
+        }
+    }
+    return Ids;
+}
+
 BOOLEAN PianoSelectAutoTarget(CONST UNIXNU_CONFIG *Config, OUT UINTN *OutIndex)
 {
     if (Config == NULL || Config->EntryCount == 0 || OutIndex == NULL) {
         return FALSE;
     }
-    CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
+    CONST CHAR8 **Ids = AutoEntryIds(Config);
     if (Ids == NULL) {
         return FALSE;
-    }
-    for (UINTN i = 0; i < Config->EntryCount; ++i) {
-        Ids[i] = Config->Entries[i].Id;
     }
     struct boot_auto_target Target = boot_select_auto_target(
         Ids, (unsigned)Config->EntryCount, (unsigned)Config->DefaultIndex,
@@ -351,8 +355,26 @@ STATIC stage0_u32 ProbeInstalledOs(
 
 STATIC VOID FilterUninstalledEntries(UNIXNU_CONFIG *Config, stage0_u32 InstalledOs)
 {
+    // Drop malformed installer entries even for manual selection. In particular a
+    // mistyped XNU entry would otherwise reach DarwinBoot and consume a trial.
+    for (UINTN i = Config->EntryCount; i > 0; --i) {
+        UNIXNU_ENTRY *Entry = &Config->Entries[i - 1];
+        if (!bh_str_eq(Entry->Id, BOOT_INSTALLER_ENTRY)) continue;
+        if (Entry->Type == UniXNUEntryLinux && Entry->Volume != NULL && Entry->Volume == Config->Volume &&
+            boot_installer_paths_match(Entry->Path, Entry->Initrd, Entry->Dtb, Entry->ArgsFile) &&
+            UniXNUFileExists(Entry->Volume, Entry->Path) && UniXNUFileExists(Entry->Volume, Entry->Initrd) &&
+            UniXNUFileExists(Entry->Volume, Entry->Dtb) && UniXNUFileExists(Entry->Volume, Entry->ArgsFile)) {
+            continue;
+        }
+        MenuCheckpoint("Menu discarded invalid installer\n");
+        CopyMem(Entry, Entry + 1, (Config->EntryCount - i) * sizeof(*Entry));
+        if (Config->DefaultIndex == i - 1) Config->DefaultIndex = 0;
+        else if (Config->DefaultIndex >= i) --Config->DefaultIndex;
+        --Config->EntryCount;
+    }
     if (Config->EntryCount == 0) {
-        return;
+        PianoEnterTerminal();
+        CpuDeadLoop(); // Both resets returned. Never index the rejected entry.
     }
     CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
     unsigned *Keep    = AllocateZeroPool(Config->EntryCount * sizeof(unsigned));
@@ -452,12 +474,9 @@ VOID PianoApplyStage0Handoff(UNIXNU_CONFIG *Config)
     mHandoffRecord     = Handoff;
     mHaveHandoffRecord = TRUE;
 
-    CONST CHAR8 **Ids = AllocateZeroPool(Config->EntryCount * sizeof(CHAR8 *));
+    CONST CHAR8 **Ids = AutoEntryIds(Config);
     if (Ids == NULL) {
         return;
-    }
-    for (UINTN i = 0; i < Config->EntryCount; ++i) {
-        Ids[i] = Config->Entries[i].Id;
     }
     struct boot_menu_decision Decision = boot_apply_handoff_policy_ex(
         Ids, (unsigned)Config->EntryCount, (unsigned)Config->DefaultIndex,

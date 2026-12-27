@@ -6,7 +6,9 @@
  *     read by Linux drivers/virt/gunyah/rsc_mgr.c), stripping phandle and
  *     linux,phandle so vendor phandles cannot collide with the Linux DTB;
  *   - /ddr-regions and /memory (read from /sys/firmware/fdt by
- *     tools/piano-memory.py), optional when absent in the source FDT.
+ *     tools/piano-memory.py), optional when absent in the source FDT;
+ *   - /chosen/bootargs as a separate property for the installer. The EFI
+ *     stub supplies Linux's command line, which must stay independent.
  */
 #pragma once
 
@@ -27,6 +29,7 @@ typedef UINT32 lfdt_u32;
 #define lfdt_get_string(fdt, stroff)             FdtGetString((fdt), (stroff), NULL)
 #define lfdt_add_subnode(fdt, parent, name)      FdtAddSubnode((fdt), (parent), (name))
 #define lfdt_del_node(fdt, node)                 FdtDelNode((fdt), (node))
+#define lfdt_delprop(fdt, node, name)            FdtDelProp((fdt), (node), (name))
 #define lfdt_setprop(fdt, node, name, val, len)  FdtSetProp((fdt), (node), (name), (val), (UINT32)(len))
 #define lfdt_streq(a, b)                         (AsciiStrCmp((a), (b)) == 0)
 #else
@@ -45,6 +48,7 @@ extern const void *fdt_get_property_by_offset(const void *fdt, int offset, int *
 extern const char *fdt_get_string(const void *fdt, int stroffset, int *lenp);
 extern int         fdt_add_subnode(void *fdt, int parentoffset, const char *name);
 extern int         fdt_del_node(void *fdt, int nodeoffset);
+extern int         fdt_delprop(void *fdt, int nodeoffset, const char *name);
 extern int         fdt_setprop(void *fdt, int nodeoffset, const char *name, const void *val, int len);
 static inline lfdt_u32 lfdt_32_to_cpu(lfdt_u32 v) { return __builtin_bswap32(v); }
 #define lfdt_check_header(fdt)                   fdt_check_header(fdt)
@@ -58,6 +62,7 @@ static inline lfdt_u32 lfdt_32_to_cpu(lfdt_u32 v) { return __builtin_bswap32(v);
 #define lfdt_get_string(fdt, stroff)             fdt_get_string((fdt), (stroff), NULL)
 #define lfdt_add_subnode(fdt, parent, name)      fdt_add_subnode((fdt), (parent), (name))
 #define lfdt_del_node(fdt, node)                 fdt_del_node((fdt), (node))
+#define lfdt_delprop(fdt, node, name)            fdt_delprop((fdt), (node), (name))
 #define lfdt_setprop(fdt, node, name, val, len)  fdt_setprop((fdt), (node), (name), (val), (len))
 #define lfdt_streq(a, b)                         (strcmp((a), (b)) == 0)
 #endif
@@ -107,6 +112,43 @@ static inline int lfdt_node_matches(const char *name, const char *base)
     return (*name == '\0' || *name == '@') ? 1 : 0;
 }
 
+/* Use the board's 4 KiB boot argument budget (DarwinBundle.h), including
+ * the terminating NUL. Never truncate device identity or combine strings. */
+#define LFDT_ABL_ARGS_MAX 4096
+
+static inline int lfdt_copy_bootargs(const void *abl, void *linux_fdt)
+{
+    const char *key = "piano,abl-bootargs";
+    lfdt_i32 dst = lfdt_subnode_offset(linux_fdt, 0, "chosen");
+    const char *args = NULL;
+    lfdt_i32 size = 0;
+    lfdt_i32 src = abl ? lfdt_subnode_offset(abl, 0, "chosen") : -1;
+    for (lfdt_i32 off = src < 0 ? -1 : lfdt_first_prop_off(abl, src); off >= 0;
+         off = lfdt_next_prop_off(abl, off)) {
+        lfdt_i32 len = 0;
+        const struct lfdt_prop *p = lfdt_get_prop_by_off(abl, off, &len);
+        if (!p || len < 0) return -1;
+        const char *name = lfdt_get_string(abl, (lfdt_i32)lfdt_32_to_cpu(p->nameoff));
+        if (!name) return -1;
+        if (!lfdt_streq(name, "bootargs")) continue;
+        if (args || len < 2 || len > LFDT_ABL_ARGS_MAX || p->data[len - 1] != '\0') return -1;
+        for (lfdt_i32 i = 0; i < len - 1; ++i) {
+            unsigned char c = (unsigned char)p->data[i];
+            if (c != '\t' && (c < 0x20 || c > 0x7e)) return -1;
+        }
+        args = p->data;
+        size = len;
+    }
+    if (!args) {
+        /* No ABL identity on this boot. Discard stale data from the base DTB.
+         * Both FdtLib and libfdt return -FDT_ERR_NOTFOUND (-1) if absent. */
+        int rc = dst < 0 ? dst : lfdt_delprop(linux_fdt, dst, key);
+        return rc == -1 ? 0 : rc;
+    }
+    if (dst < 0) dst = lfdt_add_subnode(linux_fdt, 0, "chosen");
+    return dst < 0 ? dst : lfdt_setprop(linux_fdt, dst, key, args, size);
+}
+
 static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
 {
     static const char *const root_nodes[] = { "hypervisor", "ddr-regions", "memory" };
@@ -138,7 +180,7 @@ static inline int linux_fdt_transplant(const void *abl_fdt, void *linux_fdt)
             if (rc < 0) return rc;
         }
     }
-    return 0;
+    return lfdt_copy_bootargs(abl_fdt, linux_fdt);
 }
 
 /*

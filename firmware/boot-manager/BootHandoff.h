@@ -28,6 +28,9 @@ extern "C" {
 /* An entry or payload that failed this many times in a row is not retried automatically. */
 #define BOOT_GUARD_PAUSE_ATTEMPTS    STAGE0_MAX_ATTEMPTS
 
+/* The ESP installer uses the Linux loader without owning an installed-OS bit or SDAM counter. */
+#define BOOT_INSTALLER_ENTRY         "installer"
+
 /* Launcher (UniXNULaunchDxe) execution plan from prior `launcher_attempts`. */
 enum boot_launcher_timeout {
     BOOT_LAUNCHER_COLD_RESET = 0, /* first failure waits 30 s then cold-resets */
@@ -189,6 +192,52 @@ static inline int boot_entry_should_pause(
     return boot_entry_attempts(entry_id, handoff) >= BOOT_GUARD_PAUSE_ATTEMPTS;
 }
 
+/* Cancelling a confirmation returns to the menu without marking the entry
+ * failed. Hide manual-only choices from both handoff and timeout selection,
+ * retaining the original indices for the picker and failed mask. */
+static inline const char *boot_auto_entry_id(const char *id, int needs_confirmation)
+{
+    return needs_confirmation ? (const char *)0 : id;
+}
+
+static inline unsigned boot_entry_index(const char *const *entry_ids, unsigned count, const char *id)
+{
+    for (unsigned i = 0; i < count; ++i) {
+        if (bh_str_eq(entry_ids[i], id)) return i;
+    }
+    return count;
+}
+
+/* UniXNUNormalizePath has already converted ESP paths to UTF-16 with backslashes.
+ * All parts must come from one generation. Do not accept firmware DTBs or a
+ * missing initrd/cmdline (both optional for regular Linux entries). */
+static inline int boot_installer_paths_match(const stage0_u16 *image, const stage0_u16 *initrd,
+                                             const stage0_u16 *dtb, const stage0_u16 *args)
+{
+    static const char prefix[] = "\\EFI\\installer\\";
+    static const char *const names[] = { "Image", "initramfs.img", "piano.dtb", "cmdline" };
+    const stage0_u16 *paths[] = { image, initrd, dtb, args };
+    if (!image || !initrd || !dtb || !args) return 0;
+    unsigned n = 0;
+    for (; prefix[n]; ++n) {
+        if (image[n] != (stage0_u16)prefix[n]) return 0;
+    }
+    if (!image[n] || image[n] == '.' || image[n] == '\\') return 0;
+    while (image[n] && image[n] != '\\') ++n;
+    if (!image[n]) return 0;
+    for (unsigned i = 0; i < 4; ++i) {
+        for (unsigned j = 0; j <= n; ++j) {
+            if (paths[i][j] != image[j]) return 0;
+        }
+        unsigned k = 0;
+        for (; names[i][k]; ++k) {
+            if (paths[i][n + 1 + k] != (stage0_u16)names[i][k]) return 0;
+        }
+        if (paths[i][n + 1 + k]) return 0;
+    }
+    return 1;
+}
+
 static inline const char *boot_entry_pause_notice(const char *entry_id)
 {
     if (bh_str_eq(entry_id, "macos")) {
@@ -247,13 +296,7 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
     } else {
         const char *wanted = boot_target_id(handoff->target);
         if (wanted) {
-            unsigned found = entry_count;
-            for (unsigned i = 0U; i < entry_count; ++i) {
-                if (bh_str_eq(entry_ids[i], wanted)) {
-                    found = i;
-                    break;
-                }
-            }
+            unsigned found = boot_entry_index(entry_ids, entry_count, wanted);
             if (found < entry_count) {
                 d.default_index      = found;
                 d.menu_countdown_sec = force_menu ? -1 : 0;
@@ -270,7 +313,13 @@ static inline struct boot_menu_decision boot_apply_handoff_policy_ex(
         const char *chosen_id = entry_ids[d.default_index];
         if (boot_entry_should_pause(chosen_id, handoff, has_macos_prev)) {
             d.menu_countdown_sec = -1;
-            d.notice             = boot_entry_pause_notice(chosen_id);
+            unsigned installer = boot_entry_index(entry_ids, entry_count, BOOT_INSTALLER_ENTRY);
+            if (bh_str_eq(chosen_id, "macos") && installer < entry_count && installer < 64U) {
+                d.default_index = installer;
+                if (!d.notice) d.notice = "macOS paused. Install and update selected";
+            } else if (!d.notice) {
+                d.notice = boot_entry_pause_notice(chosen_id);
+            }
         } else if (bh_str_eq(chosen_id, "macos") && has_macos_prev &&
                    handoff->attempts[STAGE0_ATTEMPT_BOOT_BIN] >= BOOT_GUARD_PAUSE_ATTEMPTS &&
                    d.notice == (const char *)0) {
@@ -397,20 +446,16 @@ static inline int boot_entry_is_bootable_os(
     int has_macos_prev,
     stage0_u32 installed_os)
 {
+    /* Automatic retries are safe only for entries tracked by PianoHandleEntryFailed. */
+    if (!entry_id || index >= 64U || (failed_mask & (1ULL << index)) != 0ULL) {
+        return 0;
+    }
+    if (bh_str_eq(entry_id, BOOT_INSTALLER_ENTRY)) {
+        return 1;
+    }
     unsigned os_id = boot_entry_os_id(entry_id);
-    if (os_id == STAGE0_ID_NONE) {
-        return 0;
-    }
-    if (!stage0_os_installed(installed_os, os_id)) {
-        return 0;
-    }
-    if (index < 64U && (failed_mask & (1ULL << index)) != 0ULL) {
-        return 0;
-    }
-    if (boot_entry_should_pause(entry_id, handoff, has_macos_prev)) {
-        return 0;
-    }
-    return 1;
+    return os_id != STAGE0_ID_NONE && stage0_os_installed(installed_os, os_id) &&
+           !boot_entry_should_pause(entry_id, handoff, has_macos_prev);
 }
 
 enum boot_auto_kind {
@@ -427,8 +472,8 @@ struct boot_auto_target {
  * Select the automatic boot target when countdown expires or resumes after an
  * idle menu wait: prefer `default_index` if it is an installed, bootable OS
  * (not failed this boot and not paused by cross-reset guard counters),
- * otherwise the first bootable OS in menu order, or terminal recovery when
- * none remain.
+ * or the unfailed installer. Otherwise take the first such entry in menu
+ * order, or terminal recovery when none remain.
  */
 static inline struct boot_auto_target boot_select_auto_target(
     const char *const *entry_ids,
@@ -482,6 +527,17 @@ static inline enum boot_failure_action boot_decide_after_failure(
         return BOOT_FAIL_COLD_RESET;
     }
     return BOOT_FAIL_MENU_FALLBACK;
+}
+
+/* StartImage is shared by Linux and the installer. Only Ubuntu owns the Linux counter.
+ * Other EFI payloads still acknowledge that the launcher reached the handoff. */
+static inline int boot_before_start_image(const struct stage0_sdam_io *sdam, const char *entry_id, int counted)
+{
+    if (bh_str_eq(entry_id, "linux")) {
+        return counted || stage0_sdam_guard_note_linux(sdam) != 0U;
+    }
+    (void)stage0_sdam_guard_clear_launcher(sdam);
+    return 0;
 }
 
 static inline int boot_record_entry_failure(

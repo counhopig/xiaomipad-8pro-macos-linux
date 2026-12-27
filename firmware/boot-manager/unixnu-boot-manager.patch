@@ -91,7 +91,7 @@ index 4b1e737..65ec1d9 100644
      FreePool (Initrd);
    }
 diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
-index 59db487..6f19d9a 100644
+index 59db487..9da155b 100644
 --- a/package/UniXNUPkg/Library/UniXNULib/Config.c
 +++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
 @@ -20,6 +20,9 @@
@@ -164,17 +164,20 @@ index 59db487..6f19d9a 100644
      } else if (AsciiStrCmp (Action, "tools") == 0) {
        Entry->Action = UniXNUActionTools;
      } else {
-@@ -1163,7 +1176,8 @@ AddEntry (
+@@ -1163,8 +1176,10 @@ AddEntry (
    }
  
    Entry->Path   = MakePath (UNIXNU_CONFIG_DIR, Path);
 -  Entry->Args   = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));
+-  Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
 +  Entry->Args     = UniXNUAsciiToUnicode (TomlGetString (Table, "args", NULL));
 +  Entry->ArgsFile = MakePath (UNIXNU_CONFIG_DIR, TomlGetString (Table, "args_file", NULL));
-   Entry->Confirm = UniXNUAsciiToUnicode (TomlGetString (Table, "confirm", NULL));
++  Entry->Confirm  = UniXNUAsciiToUnicode (TomlGetString (
++                    Table, "confirm", TomlGetBoolean (Table, "confirm", FALSE) ? "Boot this entry?" : NULL));
    {
      TOML_NODE  *Titles = TomlGet (Table, "confirm_titles");
-@@ -1289,7 +1303,7 @@ AddFallbackLoaders (
+     TOML_NODE  *Extra  = TomlGet (Table, "confirm_args");
+@@ -1289,7 +1304,7 @@ AddFallbackLoaders (
    EFI_LOADED_IMAGE_PROTOCOL  *Self;
    CHAR16                     *SelfPath;
    UNIXNU_ENTRY                   *Entry;
@@ -183,7 +186,7 @@ index 59db487..6f19d9a 100644
    UINTN                      Actions;
    UINTN                      Found;
    CHAR16                     Title[48];
-@@ -1316,6 +1330,37 @@ AddFallbackLoaders (
+@@ -1316,6 +1331,37 @@ AddFallbackLoaders (
    Config->EntryCount -= Actions;
  
    Found = 0;
@@ -221,7 +224,7 @@ index 59db487..6f19d9a 100644
    for (Index = 0; Index < Count; Index++) {
      if (!UniXNUFileExists (Handles[Index], UNIXNU_FALLBACK_LOADER)) {
        continue;
-@@ -1419,14 +1464,27 @@ ApplyRoot (
+@@ -1419,14 +1465,27 @@ ApplyRoot (
      Config->Console = UniXNUConsoleAuto;
    }
  

@@ -394,6 +394,148 @@ static void test_incident_replay_and_failure_fallback(void)
     assert(boot_terminal_action_for(BOOT_VBUS_ABSENT) == BOOT_TERMINAL_SHUTDOWN);
 }
 
+static void test_installer_selection_and_fallback(void)
+{
+    const char *ids[] = { "macos", "linux", "android", "reset", "installer", "fastboot" };
+    const char *damaged[] = { "macos", NULL, "installe", "fastboot" };
+    const char *recovery[] = { "macos", "installer", "fastboot" };
+    struct stage0_record h = {0};
+    struct boot_menu_decision d;
+    struct boot_auto_target at;
+    assert(boot_entry_os_id("installer") == STAGE0_ID_NONE);
+    assert(!boot_entry_is_counted_os("installer"));
+    assert(boot_entry_is_installed("installer", 0));
+    assert(!boot_entry_is_bootable_os("installer", 64, 0, NULL, 0, 0));
+
+    /* A Linux one-shot can only boot the installed system, even on an
+     * installer-equipped ESP with no rootfs. */
+    unsigned def = 4, keep[6];
+    assert(boot_filter_installed_indices(ids, 6, STAGE0_OS_MACOS, &def, keep) == 4);
+    assert(def == 2 && keep[def] == 4);
+    h.target = STAGE0_ID_LINUX;
+    d = boot_apply_handoff_policy(recovery, 3, 0, 5, &h);
+    assert(d.default_index == 0 && d.menu_countdown_sec == -1 && strstr(d.notice, "not installed"));
+    d = boot_apply_handoff_policy(ids, 6, 0, 5, &h);
+    assert(d.default_index == 1 && d.menu_countdown_sec == 0);
+    h.attempts[STAGE0_ID_LINUX] = 2;
+    d = boot_apply_handoff_policy(ids, 6, 0, 5, &h);
+    assert(d.default_index == 1 && d.menu_countdown_sec == -1);
+
+    /* A compatible previous bundle gets both attempts before recovery. */
+    h.target = STAGE0_ID_NONE;
+    h.attempts[STAGE0_ID_MACOS] = h.attempts[STAGE0_ATTEMPT_BOOT_BIN] = 2;
+    d = boot_apply_handoff_policy_ex(ids, 6, 0, 5, &h, 1);
+    assert(d.default_index == 0 && d.menu_countdown_sec == 5 && strstr(d.notice, "previous"));
+    d = boot_apply_handoff_policy_ex(ids, 6, 0, 5, &h, 0);
+    assert(d.default_index == 4 && d.menu_countdown_sec == -1 && strstr(d.notice, "Install and update"));
+    h.attempts[STAGE0_ID_MACOS] = 4;
+    d = boot_apply_handoff_policy_ex(ids, 6, 0, 5, &h, 1);
+    assert(d.default_index == 4 && d.menu_countdown_sec == -1);
+    assert(!boot_entry_should_pause("installer", &h, 1) && !boot_entry_attempts("installer", &h));
+    at = boot_select_auto_target(ids, 6, d.default_index, 0, &h, 1, STAGE0_OS_ALL_MASK);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 4);
+
+    /* A returned EFI stub or a failed payload load excludes just this
+     * entry, falling through to Android and then terminal recovery. */
+    assert(boot_decide_after_failure("installer", 4, 4, 0, 0) == BOOT_FAIL_MENU_FALLBACK);
+    at = boot_select_auto_target(ids, 6, 4, 1ULL << 4, &h, 1, STAGE0_OS_ALL_MASK);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 2);
+    at = boot_select_auto_target(ids, 6, 4, (1ULL << 4) | (1ULL << 2), &h, 1, STAGE0_OS_ALL_MASK);
+    assert(at.kind == BOOT_AUTO_TERMINAL && boot_terminal_action_for(BOOT_VBUS_UNKNOWN) == BOOT_TERMINAL_FASTBOOT);
+    at = boot_select_auto_target(ids, 6, 4, 1ULL << 4, NULL, 0, STAGE0_OS_LINUX);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 1);
+    at = boot_select_auto_target(ids, 6, 0, 0, NULL, 0, 0);
+    assert(at.kind == BOOT_AUTO_ENTRY && at.entry_index == 4);
+    d = boot_apply_handoff_policy(damaged, 4, 0, 5, &h);
+    assert(d.default_index == 0 && d.menu_countdown_sec == -1);
+    assert(boot_select_auto_target(damaged, 4, 0, 0, &h, 0, STAGE0_OS_MACOS).kind == BOOT_AUTO_TERMINAL);
+    h.target = STAGE0_ID_ANDROID;
+    d = boot_apply_handoff_policy(ids, 6, 0, 5, &h);
+    assert(d.default_index == 2 && d.menu_countdown_sec == 0);
+    h.flags = STAGE0_HF_REQ_CLEAR_ERR;
+    d = boot_apply_handoff_policy(ids, 6, 0, 5, &h);
+    assert(d.menu_countdown_sec == -1 && strstr(d.notice, "not be cleared"));
+}
+
+static void test_manual_confirmation_never_reenters_countdown(void)
+{
+    const char *menu[] = { "macos", "installer", "linux" };
+    const int confirm[] = { 0, 1, 0 };
+    const char *ids[3];
+    for (unsigned i = 0; i < 3; ++i) ids[i] = boot_auto_entry_id(menu[i], confirm[i]);
+    struct stage0_record h = {0};
+    h.attempts[STAGE0_ID_MACOS] = BOOT_GUARD_PAUSE_ATTEMPTS;
+    struct boot_menu_decision d = boot_apply_handoff_policy(ids, 3, 0, 5, &h);
+    assert(d.default_index != 1 && d.menu_countdown_sec < 0);
+    assert(!strcmp(menu[1], "installer")); /* still available by hand */
+    /* Cancel does not set a failed bit. Even an explicit manual default
+     * must never send the idle menu back into the same confirmation. */
+    for (unsigned i = 0; i < 128; ++i) {
+        unsigned def = i ? 1 : d.default_index;
+        struct boot_auto_target next = boot_select_auto_target(
+            ids, 3, def, 0, &h, 0, STAGE0_OS_MACOS | STAGE0_OS_LINUX);
+        assert(next.kind == BOOT_AUTO_ENTRY && next.entry_index == 2);
+    }
+    assert(boot_select_auto_target(ids, 3, 1, 1ULL << 2, &h, 0, STAGE0_OS_ALL_MASK).kind == BOOT_AUTO_TERMINAL);
+    ids[2] = boot_auto_entry_id(menu[2], 1);
+    assert(boot_select_auto_target(ids, 3, 2, 0, &h, 0, STAGE0_OS_ALL_MASK).kind == BOOT_AUTO_TERMINAL);
+    ids[1] = boot_auto_entry_id(menu[1], 0);
+    assert(boot_apply_handoff_policy(ids, 3, 0, 5, &h).default_index == 1);
+}
+
+static void test_installer_guard_and_trial(void)
+{
+    stage0_u8 regs[128] = {0}, before[128];
+    struct stage0_sdam_io io = { bm_sdam_read8, bm_sdam_write8, regs, 0x50U };
+    struct stage0_guard guard = { 1, 2, 3, 1 };
+    assert(stage0_sdam_guard_write(&io, &guard) == 0);
+    assert(stage0_sdam_trial_write_pending(&io, 0x45U, 42) == 0);
+    assert(stage0_sdam_request_write(&io, STAGE0_ID_ANDROID) == 0);
+    memcpy(before, regs, sizeof(regs));
+    assert(boot_record_entry_failure(&io, "installer", 0) == 0); /* before StartImage */
+    assert(!memcmp(before, regs, sizeof(regs)));
+    assert(boot_before_start_image(&io, "installer", 0) == 0);
+    assert(boot_record_entry_failure(&io, "installer", 0) == 0); /* StartImage returned */
+    before[0x50U + STAGE0_SDAM_LAUNCHER_OFFSET] = before[0x50U + STAGE0_SDAM_LAUNCHER_OFFSET + 1] = 0;
+    assert(!memcmp(before, regs, sizeof(regs)));
+    assert(stage0_sdam_guard_read(&io, &guard) == 1 && !guard.launcher && guard.macos == 3 && guard.linux_os == 1);
+    assert(boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV);
+
+    /* Preserve the Android request and the separate pending macOS trial. */
+    struct stage0_in in = { 1, 1, 1, STAGE0_MODE_NORMAL, STAGE0_ID_NONE, 0U };
+    struct stage0_out out;
+    assert(stage0_sdam_request_read(&io, &in.request_target) == 1);
+    stage0_decide(&in, &out);
+    assert(out.dest == STAGE0_DEST_ANDROID && out.clear_request);
+    assert(stage0_sdam_request_clear(&io) == 1);
+    assert(stage0_sdam_request_read(&io, &in.request_target) == 0);
+    stage0_decide(&in, &out);
+    assert(out.dest == STAGE0_DEST_UEFI);
+    assert(boot_before_start_image(&io, "linux", 0) == 1);
+    assert(boot_record_entry_failure(&io, "linux", 1) == 0);
+    assert(stage0_sdam_guard_read(&io, &guard) == 1 && guard.linux_os == 2);
+    stage0_u8 nonce;
+    int acked;
+    assert(stage0_sdam_trial_read(&io, 0x45U, &nonce, &acked) == 1 && nonce == 42 && !acked);
+}
+
+static void test_installer_paths(void)
+{
+    const stage0_u16 *image = u"\\EFI\\installer\\2.0-0123abcd\\Image";
+    const stage0_u16 *initrd = u"\\EFI\\installer\\2.0-0123abcd\\initramfs.img";
+    const stage0_u16 *dtb = u"\\EFI\\installer\\2.0-0123abcd\\piano.dtb";
+    const stage0_u16 *args = u"\\EFI\\installer\\2.0-0123abcd\\cmdline";
+    assert(boot_installer_paths_match(image, initrd, dtb, args));
+    assert(!boot_installer_paths_match(NULL, initrd, dtb, args));
+    assert(!boot_installer_paths_match(image, NULL, dtb, args));
+    assert(!boot_installer_paths_match(image, initrd, NULL, args));
+    assert(!boot_installer_paths_match(image, initrd, dtb, NULL));
+    assert(!boot_installer_paths_match(image, initrd, u"firmware", args));
+    assert(!boot_installer_paths_match(image, initrd, u"\\EFI\\installer\\2.1-0123abcd\\piano.dtb", args));
+    assert(!boot_installer_paths_match(image, initrd, dtb, u"\\EFI\\installer\\2.0-0123abcd\\cmdline.bak"));
+    assert(!boot_installer_paths_match(u"\\EFI\\installer\\..\\Image", initrd, dtb, args));
+}
+
 static void test_terminal_and_launcher_outcomes(void)
 {
     assert(boot_terminal_action_for(BOOT_VBUS_PRESENT) == BOOT_TERMINAL_FASTBOOT);
@@ -472,6 +614,25 @@ static void test_piano_buttons_logic(void)
 }
 
 #ifdef UNIXNU_TOML_SRC
+static void test_toml_subset(void)
+{
+    const char text[] = "[[\"entry\"]]\r\n'id' = \"inst\\u0061ller\"\r\n"
+                        "\"con\\u0066irm\" = true # manual\r\n";
+    TOML_NODE *root = NULL;
+    char err[160];
+    assert(TomlParse(text, sizeof(text) - 1, &root, err, sizeof(err)) == EFI_SUCCESS);
+    TOML_NODE *entry = TomlGet(root, "entry")->Child;
+    const char *id = TomlGetString(entry, "id", "");
+    assert(!strcmp(id, "installer"));
+    assert(!boot_auto_entry_id(id, TomlGetBoolean(entry, "confirm", FALSE)));
+    TomlFree(root);
+    const char *bad[] = { "x = 1.5", "x = 1970-01-01", "x = \"\"\"abc\"\"\"", "x = \"\\b\"" };
+    for (unsigned i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        assert(TomlParse(bad[i], strlen(bad[i]), &root, err, sizeof(err)) == EFI_INVALID_PARAMETER);
+        assert(!root && err[0]);
+    }
+}
+
 static void verify_toml_file(const char *path, const char *expected_default, int64_t expected_timeout, size_t expected_entries)
 {
     FILE *fp = fopen(path, "rb");
@@ -501,6 +662,22 @@ static void verify_toml_file(const char *path, const char *expected_default, int
 
     TOML_NODE *entries = TomlGet(root, "entry");
     assert(entries != NULL && TomlCount(entries) == expected_entries);
+    if (expected_entries == 7) {
+        TOML_NODE *installer = entries->LastChild;
+        assert(!strcmp(TomlGetString(installer, "id", ""), "installer"));
+        assert(!strcmp(TomlGetString(installer, "type", ""), "linux"));
+        assert(!strcmp(TomlGetString(installer, "title", ""), "Install and update"));
+        assert(!TomlGet(installer, "volume"));
+        assert(TomlGetBoolean(installer, "enabled", TRUE));
+        assert(!TomlGet(installer, "args") && !TomlGetBoolean(installer, "confirm", FALSE));
+        const char *keys[] = { "path", "initrd", "dtb", "args_file" };
+        const char *suffix[] = { "/Image", "/initramfs.img", "/piano.dtb", "/cmdline" };
+        for (unsigned i = 0; i < 4; ++i) {
+            const char *value = TomlGetString(installer, keys[i], "");
+            assert(!strncmp(value, "/EFI/installer/", 15) && strlen(value) <= 257);
+            assert(!strcmp(strrchr(value, '/'), suffix[i]));
+        }
+    }
 
     TomlFree(root);
     free(buf);
@@ -956,6 +1133,10 @@ static void test_sdam_guard_read_io_error(void)
 int main(int argc, char **argv)
 {
     test_handoff_menu_policy();
+    test_installer_selection_and_fallback();
+    test_manual_confirmation_never_reenters_countdown();
+    test_installer_guard_and_trial();
+    test_installer_paths();
     test_incident_replay_and_failure_fallback();
     test_launcher_and_darwin_fallback_guard();
     test_terminal_and_launcher_outcomes();
@@ -967,6 +1148,10 @@ int main(int argc, char **argv)
     test_sdam_guard_read_io_error();
 
 #ifdef UNIXNU_TOML_SRC
+    test_toml_subset();
+    if (argc == 2) {
+        verify_toml_file(argv[1], "macos", 5, 7);
+    }
     if (argc == 5) {
         verify_toml_file(argv[1], "macos", 0, 4);
         verify_toml_file(argv[2], "macos", 3, 5);
