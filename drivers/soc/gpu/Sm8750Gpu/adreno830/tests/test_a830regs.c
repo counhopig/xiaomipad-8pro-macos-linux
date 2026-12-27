@@ -2,15 +2,12 @@
 /* A830Regs.h 的主机测试（C11 与 C++17 同一份源码）。
  *  1. 第一个包含 A830Regs.h：证明它不依赖任何前置头文件；头内的编译期断言随之全部生效。
  *  2. 再包含平台层头文件：证明宏名互不冲突，并核对两边重复出现的事实（SCM 功能号、RPMh 票、档位表）。
- *  3. 运行期把约 150 个寄存器偏移与 docs/inputs/regs/ 里的 Mesa 导出逐项比对（名字、偏移、reg64、数组长度与步长），
- *     并检查同一地址空间里没有两个寄存器重叠、每个寄存器都落在自己的窗口里。
- * run-host-tests.py 以 C11 编译本文件；C++ 编译命令：
- *   xcrun clang++ -x c++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined tests/test_a830regs.c -o <out>
- * 可选参数：docs/inputs/regs 目录（默认按 __FILE__ 推算）。 */
+ *  3. 把寄存器偏移、位宽和数组布局与当前 Turnip 所用的 Mesa XML 导出逐项比对。
+ * 从 METAL_MESA_SOURCE 指向的 Git 仓库读取 pins/mesa.lock.toml 固定的对象，由 run-host-tests.py 生成两张表。 */
 #include "../A830Regs.h"
 #include "../platform/sm8750/Sm8750GpuPower.h"
 #include "../platform/sm8750/Sm8750Rpmh.h"
-#include "../platform/sm8750/Sm8750Scm.h"
+#include "Sm8750Scm.h"
 #include "../platform/sm8750/Sm8750SocInfo.h"
 #include "../platform/sm8750/Sm8750GpuLevels.h"
 #include <stddef.h>
@@ -203,7 +200,11 @@ static int parse_line(const char *line, Entry *e)
 static Entry *load(const char *dir, const char *file, size_t *count)
 {
     char path[1024];
-    snprintf(path, sizeof(path), "%s/%s", dir, file);
+    int length = snprintf(path, sizeof(path), "%s/%s", dir, file);
+    if (length < 0 || (size_t)length >= sizeof(path)) {
+        fail("path", file);
+        return NULL;
+    }
     FILE *f = fopen(path, "r");
     if (!f) {
         fail("open", path);
@@ -221,16 +222,6 @@ static Entry *load(const char *dir, const char *file, size_t *count)
     fclose(f);
     *count = n;
     return entries;
-}
-
-static void default_dir(char *out, size_t bytes)
-{
-    const char *file = __FILE__;
-    const char *slash = strrchr(file, '/');
-    if (!slash)
-        snprintf(out, bytes, "../docs/inputs/regs");
-    else
-        snprintf(out, bytes, "%.*s/../docs/inputs/regs", (int)(slash - file), file);
 }
 
 static unsigned check_against_mesa(const char *dir)
@@ -360,12 +351,11 @@ static void check_values(void)
 
 int main(int argc, char **argv)
 {
-    char dir[1024];
-    if (argc > 1)
-        snprintf(dir, sizeof(dir), "%s", argv[1]);
-    else
-        default_dir(dir, sizeof(dir));
-    unsigned matched = check_against_mesa(dir);
+    if (argc != 2) {
+        fprintf(stderr, "expected the directory containing the Mesa register tables\n");
+        return 2;
+    }
+    unsigned matched = check_against_mesa(argv[1]);
     check_layout();
     check_values();
     if (failures) {
@@ -377,7 +367,7 @@ int main(int argc, char **argv)
 #else
     const char *language = "C";
 #endif
-    printf("PASS: A830Regs.h (%s) standalone with the sm8750 platform headers; %u/%u offsets match docs/inputs/regs "
+    printf("PASS: A830Regs.h (%s) standalone with the sm8750 platform headers; %u/%u offsets match the pinned Mesa XML "
            "(RSCC TCS +%u as KGSL), no overlaps, windows and design values asserted\n",
            language, matched, (unsigned)CHECK_COUNT, (unsigned)A8XX_RSCC_MESA_TCS_DELTA);
     return 0;

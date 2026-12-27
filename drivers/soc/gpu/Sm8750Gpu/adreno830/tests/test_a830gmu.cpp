@@ -1,17 +1,13 @@
 /* SPDX-License-Identifier: MIT */
-/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp NativeAdrenoMemory.cpp platform/sm8750/Sm8750Rpmh.c
+/* host-test: A830Gmu.cpp A830GmuFirmware.cpp NativeAdrenoGmuMemory.cpp ../core/GpuMemory.cpp platform/sm8750/Sm8750Rpmh.c
  * A830Gmu over a GMU register model keyed by the physical addresses ARCHITECTURE 4.7.3-4.7.9, 4.4.2, 4.12.3 and 4.17 write
  * down (an oracle independent of A830Regs.h): B1-B8 with the real gen80000_gmu.bin (A830_GMU_FW, else a synthetic image of the
  * same layout), the fatal conditions ARCHITECTURE 10 keeps and the residues it records, OOB reference counting, the GX
  * confirmation that never touches GX, the counters, force-off in KGSL order, RSCC sleep/wake with GENERAL_9, slumber S2-S9,
  * the IFPC helpers, the CX timer seed, the 336/337 top halves, bottom half and storm guard, attach/re-enable, the poll mode,
- * the MMIO adapter and the temporary DRV-2 GX vote, all in the design profile; then the annibale profile of A830Profile.h
- * (kernel-sequences 4.6 and section 14 rows 6, 16-22): masked-and-polled interrupts in its order, the RSC woken when it is
- * asleep at the cold boot with the request restored, GENERAL_11 recorded, every TCM word read back, AHB_FENCE_RANGE_0
- * 0x80C808C0, the 500 ms HFI limit, no CX timer seed, the strictly read-back AHB timeouts; each against the design. */
-#include "XnuMemoryFixture.h"
+ * the MMIO adapter and temporary GX votes through the shared DRV-2 batch interface. */
+#include "GmuHostMemory.h"
 #include "A830Gmu.h"
-#include "A830Profile.h"
 #include "Adreno830Status.h"
 #include <algorithm>
 #include <cstdio>
@@ -22,18 +18,27 @@
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"line %d: %s\n",__LINE__,#x);std::exit(1);}}while(0)
 
 /* --- host doubles: memory, status ----------------------------------------------------------------------------------- */
-IOReturn NativeAdrenoQueryCpu4K(NativeAdrenoCpuState *state) {CHECK(state);*state={};return kIOReturnSuccess;}
-IOReturn NativeAdrenoMaintainOwnedPages(void *mapping,size_t bytes,NativeAdrenoCacheOperation op)
-{CHECK(mapping && bytes && op<=NativeAdrenoInvalidate);return kIOReturnSuccess;}
-IOReturn NativeAdrenoSetPagesCacheMode(const NativeAdrenoPhysicalSpan *spans,size_t count,bool)
-{return spans && count?kIOReturnSuccess:kIOReturnBadArgument;}
-IOReturn NativeAdrenoReassertWriteCombined(const NativeAdrenoPhysicalSpan *spans,size_t count,uint32_t *reset)
-{return spans && count && reset?kIOReturnSuccess:kIOReturnBadArgument;}
-IOReturn NativeAdrenoMaintainPhysicalPages(uint64_t physical,size_t bytes,NativeAdrenoCacheOperation op)
-{if(!physical || !bytes || ((physical|bytes)&4095) || op>NativeAdrenoInvalidate)std::abort();return kIOReturnSuccess;}
 extern "C" {Adreno830Status adreno830_status;}
 static unsigned publishes;
 void adreno830_status_publish(void) {++publishes;}
+
+/* Writes go through the platform's shared DRV-2 owner. A direct TCS access would race touch. */
+static std::vector<std::pair<uint32_t,uint32_t>> sent;
+static int voteFailure;
+extern "C" {
+volatile uint32_t sm8750_rpmh_drv2_owner;
+struct sm8750_rpmh_cmd {uint32_t addr,data,wait;};
+int sm8750_rpmh_write_batch(uint32_t state,const sm8750_rpmh_cmd *cmds,unsigned count)
+{
+    CHECK(state==0);
+    CHECK(count==1 || count==2);
+    for(unsigned i=0;i<count;i++) {
+        CHECK(cmds[i].wait==1);
+        sent.push_back({cmds[i].addr,cmds[i].data});
+    }
+    return voteFailure;
+}
+}
 
 /* --- the register model ------------------------------------------------------------------------------------------- */
 /* Physical addresses as ARCHITECTURE writes them. */
@@ -281,26 +286,32 @@ static unsigned tcmReads(size_t from=0)
 int main()
 {
     unsigned checks=0;
-    /* Every group up to the annibale part checks the design profile (ARCHITECTURE 4.7 as written). */
-    adreno830_profile_value=A830ProfileDesign;
+
     const char *path=std::getenv("A830_GMU_FW");
     if(!path)path="";   /* A830_GMU_FW names the GMU firmware (gen80000_gmu.bin); without it the synthetic image */
     const bool have_real=readFile(path,&image);
     if(!have_real)image=synthetic(0x50010019);
     CHECK(A830GmuFirmware::parse(image.data(),image.size(),&blocks)==kIOReturnSuccess);
     NativeAdrenoGmuPlan plan{};
-    CHECK(A830GmuFirmware::plan(blocks,0,&plan)==kIOReturnSuccess && memory.allocate(plan,36)==kIOReturnSuccess);
+    CHECK(A830GmuFirmware::plan(blocks,0,&plan)==kIOReturnSuccess);
+    CHECK(memory.allocate(plan,36)==kIOReturnSuccess);
 
     /* bind */
     {
         initial();
         A830Gmu gmu;
         A830GmuConfig config;A830GmuDefaultConfig(&config);
-        CHECK(config.chip_id==0x08000100 && config.ahb_fence_range==0x80C808A0 && config.idle_level==0 && config.hfi_irq==336 &&
-              config.gmu_irq==337 && config.log_bytes==0x4000);
+        CHECK(config.chip_id==0x08000100);
+        CHECK(config.ahb_fence_range==0x80C808A0);
+        CHECK(config.idle_level==0);
+        CHECK(config.hfi_irq==336);
+        CHECK(config.gmu_irq==337);
+        CHECK(config.log_bytes==0x4000);
         uint32_t result=7;
         CHECK(gmu.coldBoot(&result)==kIOReturnNotReady && result==0);
-        CHECK(gmu.oobSet(nullptr)==kIOReturnNotReady && gmu.forceOff()==kIOReturnNotReady && gmu.pollFatal()==kIOReturnNotReady);
+        CHECK(gmu.oobSet(nullptr)==kIOReturnNotReady);
+        CHECK(gmu.forceOff()==kIOReturnNotReady);
+        CHECK(gmu.pollFatal()==kIOReturnNotReady);
         A830GmuIo bad_io{&m,nullptr,write32,barrier};
         CHECK(gmu.bind(bad_io,gos,config,&blocks,&memory,&hooks)==kIOReturnBadArgument);
         A830GmuOs bad_os=gos;bad_os.sleep_us=nullptr;
@@ -349,12 +360,16 @@ int main()
         CHECK(m.log[at].op=='w' && m.log[at].phys==SYSRESET && m.log[at].value==0);   /* B7 follows B6 directly */
         CHECK(!(r.warnings&A830GmuWarnB6Readback) && r.b6_mismatches==0);
         /* B7 waited for 0x100 (3 ms in this model), B8 for the HFI. */
-        CHECK(r.init_result==0x100 && r.init_us>=3000 && r.init_us<3200 && R(HFI_INIT)==1 && r.hfi_status==1);
+        CHECK(r.init_result==0x100);
+        CHECK(r.init_us>=3000);
+        CHECK(r.init_us<3200);
+        CHECK(R(HFI_INIT)==1);
+        CHECK(r.hfi_status==1);
         CHECK(r.boots==1 && r.boot_attempts==1 && m.gx_accesses==0 && !gmu.rsccAsleep());
         CHECK(countOf('w',RSCC_REQ)==0);   /* B3 only after an RSCC sleep */
         /* Design: no RSC status, no GENERAL_11, no TCM read-back beyond the 4 ITCM words, 100 ms for the HFI. */
-        CHECK(indexOf('r',RSC_STATUS0)<0 && indexOf('r',GENERAL11)<0 && tcmReads()==4+3 && r.tcm_verified==0 && r.ddr_verified==0);
-        CHECK(r.general11==0 && r.rsc_status==0 && A830GmuHfiInitUs()==100000);
+        CHECK(indexOf('r',RSC_STATUS0)<0 && indexOf('r',GENERAL11)<0 && tcmReads()==4+3);
+        CHECK(A830GmuHfiInitUs()==100000 && r.hfi_us<=A830GmuHfiInitUs());
         checks+=19;
     }
 
@@ -385,14 +400,21 @@ int main()
         A830Gmu gmu;bindGmu(gmu);
         boot(gmu);
         const uint32_t w=gmu.report().warnings;
-        CHECK((w&A830GmuWarnCm3FaultLinux) && (w&A830GmuWarnFenceErr) && (w&A830GmuWarnAhbBusErr) && !gmu.fatalSeen());
+        CHECK((w&A830GmuWarnCm3FaultLinux));
+        CHECK((w&A830GmuWarnFenceErr));
+        CHECK((w&A830GmuWarnAhbBusErr));
+        CHECK(!gmu.fatalSeen());
         CHECK(adreno830_status.sticky[3]==((1u<<3)|(1u<<5)) && gmu.report().info_last==(1u<<23));
         checks+=2;
     }
     /* The legacy criterion (core <= 0x20010004): 0xBABEFACE; and the criterion itself. */
     {
-        CHECK(A830GmuInitDone(0x50010019,0x100) && A830GmuInitDone(0x50010019,0x300) && !A830GmuInitDone(0x50010019,0x101));
-        CHECK(!A830GmuInitDone(0x20010004,0x100) && A830GmuInitDone(0x20010004,0xBABEFACE) && A830GmuInitDone(0,0xBABEFACE));
+        CHECK(A830GmuInitDone(0x50010019,0x100));
+        CHECK(A830GmuInitDone(0x50010019,0x300));
+        CHECK(!A830GmuInitDone(0x50010019,0x101));
+        CHECK(!A830GmuInitDone(0x20010004,0x100));
+        CHECK(A830GmuInitDone(0x20010004,0xBABEFACE));
+        CHECK(A830GmuInitDone(0,0xBABEFACE));
         static A830GmuBlocks legacy_blocks;
         const std::vector<uint8_t> legacy=synthetic(0x20010004);
         CHECK(A830GmuFirmware::parse(legacy.data(),legacy.size(),&legacy_blocks)==kIOReturnSuccess);
@@ -403,7 +425,7 @@ int main()
         uint32_t result=0;
         CHECK(gmu.coldBoot(&result)==kIOReturnSuccess && result==0xBABEFACE);
         /* A DTCM read-back that differs from the image (here: the version word reads 0) is recorded, and the image's own core
-         * version still picks the criterion: the 0x100 result of the PKX110 image is taken. */
+         * version still picks the criterion: the 0x100 result of the SM8750 image is taken. */
         initial();m.cfg_ignore=CORE_VER;
         A830Gmu reread;bindGmu(reread);
         boot(reread);
@@ -414,26 +436,34 @@ int main()
     {
         initial();m.hfi_ok=false;
         A830Gmu gmu;bindGmu(gmu);
-        CHECK(gmu.coldBoot(nullptr)==kIOReturnTimeout && gmu.failure().step==8 && gmu.failure().reason==A830ReasonTimeout &&
-              gmu.failure().reg==HFI_STATUS);
+        CHECK(gmu.coldBoot(nullptr)==kIOReturnTimeout);
+        CHECK(gmu.failure().step==8);
+        CHECK(gmu.failure().reason==A830ReasonTimeout);
+        CHECK(gmu.failure().reg==HFI_STATUS);
         CHECK(gmu.report().hfi_us>=100000 && gmu.report().hfi_us<100200);   /* A830_T_HFI_INIT_US */
         initial();m.hfi_us=150000;   /* ready after 150 ms: too late for the design */
         A830Gmu slow;bindGmu(slow);
         CHECK(slow.coldBoot(nullptr)==kIOReturnTimeout && slow.failure().step==8);
         initial();m.reset_fail=1;
         A830Gmu hook_fails;bindGmu(hook_fails);
-        CHECK(hook_fails.coldBoot(nullptr)==kIOReturnNotReady && hook_fails.failure().step==6 &&
-              hook_fails.failure().reason==A830ReasonArgument && countOf('w',SYSRESET,0)==0);
+        CHECK(hook_fails.coldBoot(nullptr)==kIOReturnNotReady);
+        CHECK(hook_fails.failure().step==6);
+        CHECK(hook_fails.failure().reason==A830ReasonArgument);
+        CHECK(countOf('w',SYSRESET,0)==0);
         initial();
         A830Gmu io_fails;bindGmu(io_fails);
         m.fail_write=1+4+(0x1ec+0x28+0x18)/4+6;   /* B1, 4 x B2, the TCM words, then the 6th B6 write */
-        CHECK(io_fails.coldBoot(nullptr)==kIOReturnIOError && io_fails.failure().step==6 &&
-              io_fails.failure().reason==A830ReasonReadback && io_fails.failure().reg==QTBL_ADDR);
+        CHECK(io_fails.coldBoot(nullptr)==kIOReturnIOError);
+        CHECK(io_fails.failure().step==6);
+        CHECK(io_fails.failure().reason==A830ReasonReadback);
+        CHECK(io_fails.failure().reg==QTBL_ADDR);
         initial();
         A830Gmu no_fw;
         A830GmuConfig config;A830GmuDefaultConfig(&config);
         CHECK(no_fw.bind(gio,gos,config,nullptr,&memory,&hooks)==kIOReturnSuccess);
-        CHECK(no_fw.coldBoot(nullptr)==kIOReturnNotReady && no_fw.failure().step==4 && no_fw.failure().reason==A830ReasonFirmware);
+        CHECK(no_fw.coldBoot(nullptr)==kIOReturnNotReady);
+        CHECK(no_fw.failure().step==4);
+        CHECK(no_fw.failure().reason==A830ReasonFirmware);
         checks+=4;
     }
     /* Diag mode reads B6 back and only records a mismatch (CM3_CFG keeping its NMI bit here). */
@@ -441,7 +471,9 @@ int main()
         initial();m.cfg_ignore=CM3_CFG;R(CM3_CFG)=0x4252;
         A830Gmu gmu;bindGmu(gmu,1);
         boot(gmu);
-        CHECK(gmu.report().b6_mismatches==1 && gmu.report().b6_first==0x1F82D && (gmu.report().warnings&A830GmuWarnB6Readback));
+        CHECK(gmu.report().b6_mismatches==1);
+        CHECK(gmu.report().b6_first==0x1F82D);
+        CHECK((gmu.report().warnings&A830GmuWarnB6Readback));
         CHECK(indexOf('r',CM3_CFG)>0);
         checks+=2;
     }
@@ -460,21 +492,26 @@ int main()
         CHECK(gmu.oobReferences()==0 && countOf('w',H2G,1u<<31)==1);
         gmu.oobClear();
         CHECK(countOf('w',H2G,1u<<31)==1);   /* unbalanced clear: nothing */
-        CHECK(gmu.oobSet(nullptr,A830_OOB_REQ_PERFCNTR)==kIOReturnSuccess && countOf('w',H2G,1u<<28)==1 &&
-              countOf('w',CLR,1u<<30)==1);
+        CHECK(gmu.oobSet(nullptr,A830_OOB_REQ_PERFCNTR)==kIOReturnSuccess);
+        CHECK(countOf('w',H2G,1u<<28)==1);
+        CHECK(countOf('w',CLR,1u<<30)==1);
         gmu.oobClear(A830_OOB_REQ_PERFCNTR);
         CHECK(countOf('w',H2G,1u<<29)==1);
         CHECK(gmu.oobSet(nullptr,2)==kIOReturnUnsupported && gmu.failure().step==0x20);
         /* A stale acknowledgement is recorded and cleared before the request; the poll waits for the real one. */
         R(INFO)|=1u<<31;
         const uint64_t before=m.now;
-        CHECK(gmu.oobSet(&us)==kIOReturnSuccess && m.now-before>=200 && (gmu.report().warnings&A830GmuWarnOobResidue));
+        CHECK(gmu.oobSet(&us)==kIOReturnSuccess);
+        CHECK(m.now-before>=200);
+        CHECK((gmu.report().warnings&A830GmuWarnOobResidue));
         gmu.oobClear();
         m.oob_ok=false;
         const uint64_t start=m.now;
         CHECK(gmu.oobSet(&us)==kIOReturnTimeout && gmu.oobReferences()==0 && m.now-start>=100000);
-        CHECK(gmu.failure().step==0x20 && gmu.failure().reason==A830ReasonTimeout && gmu.failure().reg==INFO &&
-              gmu.failure().expect==(1u<<31));
+        CHECK(gmu.failure().step==0x20);
+        CHECK(gmu.failure().reason==A830ReasonTimeout);
+        CHECK(gmu.failure().reg==INFO);
+        CHECK(gmu.failure().expect==(1u<<31));
         checks+=10;
     }
     /* GX confirmation: within 1 ms; otherwise step 0x21, reason 6, and no GX register touched. */
@@ -483,14 +520,23 @@ int main()
         A830Gmu gmu;bindGmu(gmu);boot(gmu);
         CHECK(gmu.oobSet(nullptr)==kIOReturnSuccess);
         R(CX_GXSTAT)=0x18;
-        CHECK(gmu.waitGxOn()==kIOReturnSuccess && gmu.report().gx_pwrclk==0 && gmu.report().rpmh_state==0);
-        CHECK(gmu.report().cx_gx_status==0x18 && m.delays>0 && !(gmu.report().warnings&A830GmuWarnRpmhState));
+        CHECK(gmu.waitGxOn()==kIOReturnSuccess);
+        CHECK(gmu.report().gx_pwrclk==0);
+        CHECK(gmu.report().rpmh_state==0);
+        CHECK(gmu.report().cx_gx_status==0x18);
+        CHECK(m.delays>0);
+        CHECK(!(gmu.report().warnings&A830GmuWarnRpmhState));
         initial();m.gx_ok=false;
         A830Gmu off;bindGmu(off);boot(off);
         CHECK(off.oobSet(nullptr)==kIOReturnSuccess);
         const uint64_t start=m.now;
-        CHECK(off.waitGxOn()==kIOReturnTimeout && off.failure().step==0x21 && off.failure().reason==A830ReasonUnexpectedState);
-        CHECK(off.failure().reg==GXSTAT && off.failure().value==3 && m.now-start>=1000 && m.now-start<1100);
+        CHECK(off.waitGxOn()==kIOReturnTimeout);
+        CHECK(off.failure().step==0x21);
+        CHECK(off.failure().reason==A830ReasonUnexpectedState);
+        CHECK(off.failure().reg==GXSTAT);
+        CHECK(off.failure().value==3);
+        CHECK(m.now-start>=1000);
+        CHECK(m.now-start<1100);
         CHECK(m.gx_accesses==0);
         checks+=5;
     }
@@ -516,18 +562,34 @@ int main()
         A830Gmu gmu;bindGmu(gmu);boot(gmu);
         CHECK(gmu.oobSet(nullptr)==kIOReturnSuccess && gmu.waitGxOn()==kIOReturnSuccess);
         const size_t from=m.log.size();
-        CHECK(gmu.forceOff()==kIOReturnSuccess && !gmu.booted() && gmu.oobReferences()==0 && gmu.rsccAsleep());
+        CHECK(gmu.forceOff()==kIOReturnSuccess);
+        CHECK(!gmu.booted());
+        CHECK(gmu.oobReferences()==0);
+        CHECK(gmu.rsccAsleep());
         const long mask=indexOf('w',MASK,from,0xffffffff),ao_mask=indexOf('w',AO_MASK,from,0xffffffff);
         const long falnext=indexOf('w',FALNEXT,from,1),keepalive=indexOf('w',KEEPALIVE,from,0);
         const long tcs=indexOf('r',TCS0,from),fence_clr=indexOf('w',FENCE_CLR,from,7),fence=indexOf('w',FENCE_CTRL,from,0);
         const long reset=indexOf('w',SYSRESET,from,1),halt=indexOf('w',GBIF_HALT,from,2);
         const long vote_on=indexOf('V',0,from,1),gdsc=indexOf('w',GX_GDSCR,from),vote_off=indexOf('V',0,from,0);
         const long general9=indexOf('r',GENERAL9,from),sleep=indexOf('w',RSCC_REQ,from,1),release=indexOf('w',GBIF_HALT,from,0);
-        CHECK(mask>=0 && ao_mask>=0 && falnext>mask && keepalive>falnext && tcs>keepalive && fence_clr>tcs && fence>fence_clr);
-        CHECK(reset>fence && halt>reset && vote_on>halt && gdsc>vote_on && vote_off>gdsc && general9>vote_off);
+        CHECK(mask>=0);
+        CHECK(ao_mask>=0);
+        CHECK(falnext>mask);
+        CHECK(keepalive>falnext);
+        CHECK(tcs>keepalive);
+        CHECK(fence_clr>tcs);
+        CHECK(fence>fence_clr);
+        CHECK(reset>fence);
+        CHECK(halt>reset);
+        CHECK(vote_on>halt);
+        CHECK(gdsc>vote_on);
+        CHECK(vote_off>gdsc);
+        CHECK(general9>vote_off);
         CHECK(sleep>general9 && release>sleep);
         CHECK(indexOf('r',GX_CFG,from)>gdsc && (R(GX_GDSCR)&1) && R(GXSTAT)==3);
-        CHECK(countOf('r',TCS0)>=1 && countOf('r',TCS0+9*TCS_STRIDE)>=1 && countOf('r',TCS0+10*TCS_STRIDE)==0);
+        CHECK(countOf('r',TCS0)>=1);
+        CHECK(countOf('r',TCS0+9*TCS_STRIDE)>=1);
+        CHECK(countOf('r',TCS0+10*TCS_STRIDE)==0);
         CHECK(gmu.report().log_wptr==0x1234 && gmu.report().force_offs==1 && gmu.report().rscc_sleeps==1);
         CHECK(!(gmu.report().warnings&(A830GmuWarnGbifHalt|A830GmuWarnGxStuck|A830GmuWarnGxVote|A830GmuWarnRsccSleep|
                                        A830GmuWarnGxStillOn|A830GmuWarnTcsBusy)));
@@ -538,7 +600,9 @@ int main()
         const long wake=indexOf('w',RSCC_REQ,again,2),ack=indexOf('r',RSCC_ACK,again),busy=indexOf('r',SEQ_BUSY,again);
         const long done=indexOf('w',RSCC_REQ,again,0),itcm=indexOf('w',ITCM,again);
         CHECK(wake>0 && ack>wake && busy>ack && done>busy && itcm>done && !gmu.rsccAsleep());
-        CHECK(indexOf('w',GENERAL9,again,0x1234)>itcm && gmu.report().rscc_wakes==1 && gmu.report().boots==2);
+        CHECK(indexOf('w',GENERAL9,again,0x1234)>itcm);
+        CHECK(gmu.report().rscc_wakes==1);
+        CHECK(gmu.report().boots==2);
         checks+=12;
     }
     /* Force-off records what does not complete, and always completes. */
@@ -549,15 +613,21 @@ int main()
         m.tcs_busy=true;m.gbif_ack=false;m.gx_collapse_ok=false;m.rscc_sleep_ok=false;m.vote_fail=-5;
         CHECK(gmu.forceOff()==kIOReturnSuccess && !gmu.booted() && !gmu.rsccAsleep());
         const uint32_t w=gmu.report().warnings;
-        CHECK((w&A830GmuWarnTcsBusy) && (w&A830GmuWarnGbifHalt) && (w&A830GmuWarnGxStuck) && (w&A830GmuWarnGxVote) &&
-              (w&A830GmuWarnRsccSleep) && (w&A830GmuWarnGxStillOn));
+        CHECK((w&A830GmuWarnTcsBusy));
+        CHECK((w&A830GmuWarnGbifHalt));
+        CHECK((w&A830GmuWarnGxStuck));
+        CHECK((w&A830GmuWarnGxVote));
+        CHECK((w&A830GmuWarnRsccSleep));
+        CHECK((w&A830GmuWarnGxStillOn));
         CHECK(R(GBIF_HALT)==0 && m.votes.size()==1);   /* a failed vote is not taken back */
         /* No voter at all: the collapse is still attempted, the missing vote recorded. */
         initial();
         A830GmuHooks no_vote=hooks;no_vote.gx_vote=nullptr;
         A830Gmu bare;bindGmu(bare,0,&no_vote);boot(bare);
         CHECK(bare.oobSet(nullptr)==kIOReturnSuccess && bare.waitGxOn()==kIOReturnSuccess);
-        CHECK(bare.forceOff()==kIOReturnSuccess && (bare.report().warnings&A830GmuWarnGxVote) && (R(GX_GDSCR)&1));
+        CHECK(bare.forceOff()==kIOReturnSuccess);
+        CHECK((bare.report().warnings&A830GmuWarnGxVote));
+        CHECK((R(GX_GDSCR)&1));
         /* GX already off: no vote, no collapse. */
         initial();
         A830Gmu cold;bindGmu(cold);boot(cold);
@@ -570,7 +640,9 @@ int main()
         m.boot=BootOk;
         const size_t retry=m.log.size();
         boot(never);
-        CHECK(indexOf('w',RSCC_REQ,retry)<0 && never.report().boot_attempts==2 && never.report().boots==1);
+        CHECK(indexOf('w',RSCC_REQ,retry)<0);
+        CHECK(never.report().boot_attempts==2);
+        CHECK(never.report().boots==1);
         checks+=9;
     }
     /* RSCC failures. */
@@ -580,11 +652,15 @@ int main()
         CHECK(gmu.rsccSleep()==kIOReturnSuccess && countOf('w',RSCC_REQ)==0);   /* never booted: nothing */
         boot(gmu);
         m.rscc_sleep_ok=false;
-        CHECK(gmu.rsccSleep()==kIOReturnTimeout && gmu.failure().step==0x30 && gmu.failure().reg==RSC_STATUS0);
+        CHECK(gmu.rsccSleep()==kIOReturnTimeout);
+        CHECK(gmu.failure().step==0x30);
+        CHECK(gmu.failure().reg==RSC_STATUS0);
         m.rscc_sleep_ok=true;
         CHECK(gmu.rsccSleep()==kIOReturnSuccess && gmu.rsccAsleep() && gmu.rsccSleep()==kIOReturnSuccess);
         m.rscc_wake_ok=false;
-        CHECK(gmu.coldBoot(nullptr)==kIOReturnTimeout && gmu.failure().step==3 && gmu.failure().reg==RSCC_ACK);
+        CHECK(gmu.coldBoot(nullptr)==kIOReturnTimeout);
+        CHECK(gmu.failure().step==3);
+        CHECK(gmu.failure().reg==RSCC_ACK);
         m.rscc_wake_ok=true;
         CHECK(gmu.rsccWake()==kIOReturnSuccess && !gmu.rsccAsleep() && gmu.rsccWake()==kIOReturnSuccess);
         checks+=5;
@@ -601,14 +677,31 @@ int main()
         A830Gmu gmu;bindGmu(gmu);boot(gmu);
         CHECK(gmu.writeCounters()==kIOReturnSuccess);
         const size_t from=m.log.size();
-        CHECK(gmu.slumber(sops)==kIOReturnSuccess && !gmu.booted() && gmu.rsccAsleep() && gmu.oobReferences()==0);
+        CHECK(gmu.slumber(sops)==kIOReturnSuccess);
+        CHECK(!gmu.booted());
+        CHECK(gmu.rsccAsleep());
+        CHECK(gmu.oobReferences()==0);
         const long set=indexOf('w',H2G,from,1u<<30),clear=indexOf('w',H2G,from,1u<<31),rpmh=indexOf('r',RPMH,from);
         const long tcs=indexOf('r',TCS0,rpmh),pwr=indexOf('w',PWRCNT_EN,from,0),hfi=indexOf('S',0,from);
         const long fence=indexOf('w',FENCE_CTRL,from,0),falnext=indexOf('w',FALNEXT,from,1),busy=indexOf('r',CX_BUSY,from);
         const long sleep=indexOf('w',RSCC_REQ,from,1),client=indexOf('w',GBIF_HALT,from,1),arb=indexOf('w',GBIF_HALT,from,2);
         const long release=indexOf('w',GBIF_HALT,from,0),mask=indexOf('w',MASK,from,0xffffffff);
-        CHECK(set>=0 && clear>set && rpmh>clear && tcs>rpmh && pwr>tcs && hfi>pwr && fence>hfi && falnext>fence && busy>falnext);
-        CHECK(sleep>busy && client>sleep && arb>client && release>arb && mask>release && ops_state.off==1 && ops_state.calls==1);
+        CHECK(set>=0);
+        CHECK(clear>set);
+        CHECK(rpmh>clear);
+        CHECK(tcs>rpmh);
+        CHECK(pwr>tcs);
+        CHECK(hfi>pwr);
+        CHECK(fence>hfi);
+        CHECK(falnext>fence);
+        CHECK(busy>falnext);
+        CHECK(sleep>busy);
+        CHECK(client>sleep);
+        CHECK(arb>client);
+        CHECK(release>arb);
+        CHECK(mask>release);
+        CHECK(ops_state.off==1);
+        CHECK(ops_state.calls==1);
         CHECK(R(AO_MASK)==0xffffffff && gmu.report().slumbers==1);
         /* Wake: RSCC wake, GENERAL_9 back, boot. */
         const size_t wake=m.log.size();
@@ -617,18 +710,25 @@ int main()
         /* A GPU interrupt still pending: nothing changed, busy. */
         ops_state.pending=true;
         const size_t busy_from=m.log.size();
-        CHECK(gmu.slumber(sops)==kIOReturnBusy && gmu.booted() && gmu.oobReferences()==0 && indexOf('w',RSCC_REQ,busy_from)<0);
+        CHECK(gmu.slumber(sops)==kIOReturnBusy);
+        CHECK(gmu.booted());
+        CHECK(gmu.oobReferences()==0);
+        CHECK(indexOf('w',RSCC_REQ,busy_from)<0);
         CHECK(countOf('w',H2G,1u<<31)==2 && gmu.report().slumber_aborts==1);
         ops_state.pending=false;
         /* PREPARE_SLUMBER refused: the fence and FALNEXT writes still happen, step 0x55. */
         ops_state.prepare=15;
         const size_t prep=m.log.size();
-        CHECK(gmu.slumber(sops)==kIOReturnIOError && gmu.failure().step==0x55 && gmu.failure().reason==A830ReasonHfiStatus);
+        CHECK(gmu.slumber(sops)==kIOReturnIOError);
+        CHECK(gmu.failure().step==0x55);
+        CHECK(gmu.failure().reason==A830ReasonHfiStatus);
         CHECK(indexOf('w',FENCE_CTRL,prep,0)>indexOf('S',0,prep) && indexOf('w',FALNEXT,prep,1)>0);
         ops_state.prepare=0;
         /* GMU still busy: step 0x56 after 100 ms. */
         m.cx_busy=true;
-        CHECK(gmu.slumber(sops)==kIOReturnTimeout && gmu.failure().step==0x56 && gmu.failure().reg==CX_BUSY);
+        CHECK(gmu.slumber(sops)==kIOReturnTimeout);
+        CHECK(gmu.failure().step==0x56);
+        CHECK(gmu.failure().reg==CX_BUSY);
         m.cx_busy=false;
         /* IFPC idle level: RPMH_POWER_STATE must reach 3 with GX off. */
         gmu.setIdleLevel(3);
@@ -661,7 +761,10 @@ int main()
     {
         initial();
         A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.keepalive(true)==kIOReturnSuccess && R(KEEPALIVE)==1 && gmu.keepalive(false)==kIOReturnSuccess && R(KEEPALIVE)==0);
+        CHECK(gmu.keepalive(true)==kIOReturnSuccess);
+        CHECK(R(KEEPALIVE)==1);
+        CHECK(gmu.keepalive(false)==kIOReturnSuccess);
+        CHECK(R(KEEPALIVE)==0);
         R(FENCE_CTRL)=0;
         CHECK(gmu.waitFenceAllow()==kIOReturnSuccess);
         R(FENCE_CTRL)=1;
@@ -680,7 +783,7 @@ int main()
     /* CX timer (4.4.2): interrupts off, skew measured over 16 samples, seeded once per boot. */
     {
         initial();
-        A830CxMisc cx{&gio,&gos,false,0,0,0,0,0,0};
+        A830CxMisc cx{&gio,&gos,false,0,0,0};
         CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && cx.seeded && cx.seeds==1);
         /* counter() +3 per read, +5 per register write: (t3 - t2) - (t2 - t1) = (5+5+3) - 3 = 10 per sample. */
         CHECK(cx.skew==10 && m.cx_writes_irq_on==0 && m.irq_offs==2 && m.irq_enabled);
@@ -690,18 +793,21 @@ int main()
         CHECK(indexOf('w',CX_AO_LO)<indexOf('w',CX_AO_HI));
         CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && countOf('w',CX_AO_LO)==17 && cx.seeds==1);   /* once per boot */
         a830CxTimerLost(cx);
-        CHECK(!cx.seeded && a830CxTimerSeed(cx)==kIOReturnSuccess && countOf('w',CX_AO_LO)==34 && cx.seeds==2);
-        A830CxMisc bad{&gio,nullptr,false,0,0,0,0,0,0};
+        CHECK(!cx.seeded);
+        CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess);
+        CHECK(countOf('w',CX_AO_LO)==34);
+        CHECK(cx.seeds==2);
+        A830CxMisc bad{&gio,nullptr,false,0,0,0};
         CHECK(a830CxTimerSeed(bad)==kIOReturnBadArgument && !bad.seeded);
         A830GmuOs no_counter=gos;no_counter.counter=nullptr;
-        A830CxMisc bad2{&gio,&no_counter,false,0,0,0,0,0,0};
+        A830CxMisc bad2{&gio,&no_counter,false,0,0,0};
         CHECK(a830CxTimerSeed(bad2)==kIOReturnBadArgument);
         initial();m.fail_write=5;
-        A830CxMisc failing{&gio,&gos,false,0,0,0,0,0,0};
+        A830CxMisc failing{&gio,&gos,false,0,0,0};
         CHECK(a830CxTimerSeed(failing)==kIOReturnIOError && !failing.seeded && m.irq_enabled);
         /* M13 c: CX_AHB_{AON,GMU,CP,VBIF_SMMU,HOST}_CNTL = 0x1B12. */
         initial();
-        A830CxMisc ahb{&gio,&gos,false,0,0,0,0,0,0};
+        A830CxMisc ahb{&gio,&gos,false,0,0,0};
         CHECK(a830CxAhbTimeout(ahb)==kIOReturnSuccess);
         for(uint64_t phys=0x3D9E040;phys<=0x3D9E050;phys+=4)CHECK(countOf('w',phys,0x1B12)==1);
         CHECK(m.writes==5 && m.barriers==1 && a830CxAhbTimeout(ahb,0x2000)==kIOReturnBadArgument);
@@ -714,8 +820,13 @@ int main()
     {
         initial();irq=decltype(irq){};adreno830_status=Adreno830Status{};publishes=0;
         A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess && gmu.interruptsWired()==3 && gmu.interruptsOff()==0);
-        CHECK(irq.attached.size()==2 && irq.attached[0]==336 && irq.attached[1]==337 && adreno830_status.irq_off==0);
+        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess);
+        CHECK(gmu.interruptsWired()==3);
+        CHECK(gmu.interruptsOff()==0);
+        CHECK(irq.attached.size()==2);
+        CHECK(irq.attached[0]==336);
+        CHECK(irq.attached[1]==337);
+        CHECK(adreno830_status.irq_off==0);
         CHECK(gmu.attachInterrupts(ops)==kIOReturnBusy);
         /* bit1 SIDEMSGQ, bit2 DBGQ and a pending OOB ack: CLR is 0x00808006 whatever is set; the ack bit stays. */
         R(INFO)=(1u<<1)|(1u<<2)|(1u<<31);
@@ -734,7 +845,10 @@ int main()
         A830Gmu::hfiIrq(&gmu);
         CHECK(gmu.fatalSeen());
         gmu.gmuWork();
-        CHECK(m.faults==1 && m.fault_reason==A830ReasonGmuFault && m.fault_info==(1u<<15) && adreno830_status.gmu_faults==1);
+        CHECK(m.faults==1);
+        CHECK(m.fault_reason==A830ReasonGmuFault);
+        CHECK(m.fault_info==(1u<<15));
+        CHECK(adreno830_status.gmu_faults==1);
         CHECK(publishes==1 && gmu.report().faults==1);
         /* The debug drain found F2H_MSG_ERR: reason 16. */
         m.drain_fail=1;R(INFO)=1u<<2;
@@ -746,8 +860,13 @@ int main()
         for(unsigned i=0;i<63;++i)A830Gmu::hfiIrq(&gmu);
         CHECK(irq.disabled.empty() && R(MASK)==0xFF7F7FF9);
         A830Gmu::hfiIrq(&gmu);
-        CHECK(irq.disabled.size()==1 && irq.disabled[0]==336 && R(MASK)==0xffffffff && (adreno830_status.irq_off&2));
-        CHECK(gmu.interruptsOff()==1 && (gmu.report().warnings&A830GmuWarnStorm) && gmu.report().storms==1);
+        CHECK(irq.disabled.size()==1);
+        CHECK(irq.disabled[0]==336);
+        CHECK(R(MASK)==0xffffffff);
+        CHECK((adreno830_status.irq_off&2));
+        CHECK(gmu.interruptsOff()==1);
+        CHECK((gmu.report().warnings&A830GmuWarnStorm));
+        CHECK(gmu.report().storms==1);
         const unsigned published=publishes;
         gmu.gmuWork();
         CHECK(publishes==published+1);
@@ -763,7 +882,9 @@ int main()
         CHECK(irq.disabled.size()==1);
         /* Re-enable after recovery. */
         boot(other);
-        CHECK(other.reenableInterrupts()==kIOReturnSuccess && irq.enabled.size()==1 && irq.enabled[0]==336);
+        CHECK(other.reenableInterrupts()==kIOReturnSuccess);
+        CHECK(irq.enabled.size()==1);
+        CHECK(irq.enabled[0]==336);
         CHECK(other.interruptsOff()==0 && !(adreno830_status.irq_off&2) && R(MASK)==0xFF7F7FF9);
         checks+=17;
     }
@@ -774,7 +895,10 @@ int main()
         CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess);
         R(AO_STATUS)=1u<<3;R(FENCE_STATUS)=0;m.fence_drops=1;
         A830Gmu::aoIrq(&gmu);
-        CHECK(R(AO_STATUS)==0 && gmu.report().fence_status==1 && adreno830_status.sticky[3]==(1u<<3) && irq.kicks==1);
+        CHECK(R(AO_STATUS)==0);
+        CHECK(gmu.report().fence_status==1);
+        CHECK(adreno830_status.sticky[3]==(1u<<3));
+        CHECK(irq.kicks==1);
         gmu.gmuWork();
         CHECK(m.faults==0 && (gmu.report().warnings&A830GmuWarnFenceErr));
         R(AO_STATUS)=1u<<5;A830Gmu::aoIrq(&gmu);gmu.gmuWork();
@@ -786,22 +910,32 @@ int main()
         CHECK(m.faults==1 && m.fault_reason==A830ReasonGmuFault && m.fault_ao==1u);
         m.sticky_ao=1u<<4;R(AO_STATUS)=1u<<4;
         for(unsigned i=0;i<64;++i)A830Gmu::aoIrq(&gmu);
-        CHECK(irq.disabled.size()==1 && irq.disabled[0]==337 && R(AO_MASK)==0xffffffff && (adreno830_status.irq_off&4));
+        CHECK(irq.disabled.size()==1);
+        CHECK(irq.disabled[0]==337);
+        CHECK(R(AO_MASK)==0xffffffff);
+        CHECK((adreno830_status.irq_off&4));
         checks+=7;
     }
     /* Attach failures are recorded and leave polling; the poll finds the fatal bits. */
     {
         initial();irq=decltype(irq){};irq.readback=0x0003;adreno830_status=Adreno830Status{};
         A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess && gmu.interruptsOff()==3 && (adreno830_status.irq_off&6)==6);
+        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess);
+        CHECK(gmu.interruptsOff()==3);
+        CHECK((adreno830_status.irq_off&6)==6);
         CHECK((gmu.report().warnings&A830GmuWarnIrqReadback) && gmu.report().irq_readback[0]==3);
         R(INFO)=1u<<15;
-        CHECK(gmu.pollFatal()==kIOReturnSuccess && m.faults==1 && m.fault_reason==A830ReasonGmuFault && R(INFO)==0);
+        CHECK(gmu.pollFatal()==kIOReturnSuccess);
+        CHECK(m.faults==1);
+        CHECK(m.fault_reason==A830ReasonGmuFault);
+        CHECK(R(INFO)==0);
         R(AO_STATUS)=1u;
         CHECK(gmu.pollFatal()==kIOReturnSuccess && m.faults==2 && R(AO_STATUS)==0);
         initial();irq=decltype(irq){};irq.status=kIOReturnUnsupported;
         A830Gmu refused;bindGmu(refused);boot(refused);
-        CHECK(refused.attachInterrupts(ops)==kIOReturnSuccess && refused.interruptsOff()==3 && refused.interruptsWired()==0);
+        CHECK(refused.attachInterrupts(ops)==kIOReturnSuccess);
+        CHECK(refused.interruptsOff()==3);
+        CHECK(refused.interruptsWired()==0);
         initial();irq=decltype(irq){};irq.null_work=true;
         A830Gmu no_work;bindGmu(no_work);boot(no_work);
         CHECK(no_work.attachInterrupts(ops)==kIOReturnSuccess && no_work.interruptsOff()==3);
@@ -828,10 +962,15 @@ int main()
         A830GmuIo io{};
         CHECK(A830GmuBindMmio(&mmio,&io)==kIOReturnSuccess && io.cookie==&mmio);
         uint32_t value=0;
-        CHECK(!io.write32(io.cookie,A830GmuWindowGmu,0x47100,0) && !io.write32(io.cookie,A830GmuWindowGmu,0x67ffc,0xabc));
-        CHECK(!io.read32(io.cookie,A830GmuWindowGmu,0x67ffc,&value) && value==0xabc && gmu_window[0x67ffc/4]==0xabc);
-        CHECK(io.write32(io.cookie,A830GmuWindowGmu,0x68000,1) && io.read32(io.cookie,A830GmuWindowGmu,2,&value));
-        CHECK(io.read32(io.cookie,A830GmuWindowRscc,0,&value) && io.write32(io.cookie,A830GmuWindowGmuAo,0,1));
+        CHECK(!io.write32(io.cookie,A830GmuWindowGmu,0x47100,0));
+        CHECK(!io.write32(io.cookie,A830GmuWindowGmu,0x67ffc,0xabc));
+        CHECK(!io.read32(io.cookie,A830GmuWindowGmu,0x67ffc,&value));
+        CHECK(value==0xabc);
+        CHECK(gmu_window[0x67ffc/4]==0xabc);
+        CHECK(io.write32(io.cookie,A830GmuWindowGmu,0x68000,1));
+        CHECK(io.read32(io.cookie,A830GmuWindowGmu,2,&value));
+        CHECK(io.read32(io.cookie,A830GmuWindowRscc,0,&value));
+        CHECK(io.write32(io.cookie,A830GmuWindowGmuAo,0,1));
         CHECK(io.read32(io.cookie,A830GmuWindows,0,&value));
         io.barrier(io.cookie);
         A830GmuMmio missing{};
@@ -842,33 +981,28 @@ int main()
         CHECK(A830GmuBindMmio(&mmio,&io)==kIOReturnSuccess);
         unsigned window=9;uint32_t offset=0;
         CHECK(A830GmuDwordWindow(0x1F840,&window,&offset) && window==A830GmuWindowGmu && offset==0x47100);
-        CHECK(A830GmuDwordWindow(0x27880,&window,&offset) && window==A830GmuWindowCxMisc && offset==0x200);
+        CHECK(A830GmuDwordWindow(0x27880,&window,&offset));
+        CHECK(window==A830GmuWindowCxMisc);
+        CHECK(offset==0x200);
         CHECK(A830GmuDwordWindow(0x3C45,&window,&offset) && window==A830GmuWindowGpu && offset==0xF114);
         CHECK(A830GmuDwordWindow(0x23B13,&window,&offset) && window==A830GmuWindowGmu && offset==0x57C4C);
-        CHECK(!A830GmuDwordWindow(0x28000,&window,&offset) && !A830GmuDwordWindow(0x1F840,nullptr,&offset));
+        CHECK(!A830GmuDwordWindow(0x28000,&window,&offset));
+        CHECK(!A830GmuDwordWindow(0x1F840,nullptr,&offset));
         CHECK(!A830GmuWriteDword(io,0x1F994,0x40000000) && gmu_window[(4*0x1F994-0x37000)/4]==0x40000000);
-        CHECK(!A830GmuReadDword(io,0x1F994,&value) && value==0x40000000 && A830GmuReadDword(io,0x30000,&value) && value==0);
+        CHECK(!A830GmuReadDword(io,0x1F994,&value));
+        CHECK(value==0x40000000);
+        CHECK(A830GmuReadDword(io,0x30000,&value));
+        CHECK(value==0);
         CHECK(!A830GmuWriteDword(io,0x27880,0x55) && cx_window[0x200/4]==0x55);
         checks+=16;
     }
 
     /* The temporary GX vote through a DRV-2 model (force-off step 6). */
     {
-        static std::map<uint32_t,uint32_t> drv2;
-        static std::vector<std::pair<uint32_t,uint32_t>> sent;
-        drv2.clear();sent.clear();
-        drv2[0x00]=3u<<16;drv2[0x0c]=(3u<<12)|(16u<<27);
         Sm8750RpmhIo io{nullptr,
-            [](void *,uint32_t offset)->uint32_t {
-                const uint32_t tcs=offset>=0xd00?(offset-0xd00)%0x2a0:0;
-                if(offset>=0xd00+0x2a0*0 && offset<0xd00+0x2a0*3 && offset>=0xd00+0x28 && tcs==0x28)return 1;   /* STATUS idle */
-                if(offset>=0xd00 && tcs>=0x40 && (tcs-0x40)%24==0 && tcs<0x40+24*16)return 0x00010100;      /* CMD_STATUS */
-                return drv2.count(offset)?drv2[offset]:0;},
-            [](void *,uint32_t offset,uint32_t value) {
-                drv2[offset]=value;
-                const uint32_t tcs=offset>=0xd00?(offset-0xd00)%0x2a0:0;
-                if(offset>=0xd00 && tcs>=0x34 && (tcs-0x34)%24==8 && tcs<0x34+24*16)sent.push_back({drv2[offset-4],value});},
-            [](void *,unsigned) {}};
+            [](void *,uint32_t)->uint32_t {std::abort();},
+            [](void *,uint32_t,uint32_t) {std::abort();},
+            [](void *,unsigned) {std::abort();}};
         static Sm8750RpmhResources res;
         res=Sm8750RpmhResources{};
         res.gfx.addr=0x30000;res.gfx.present=1;res.gfx.count=4;res.gfx.vlvl[0]=0;res.gfx.vlvl[1]=0x30;res.gfx.vlvl[2]=0x40;
@@ -876,221 +1010,36 @@ int main()
         res.gmxc.addr=0x30010;res.gmxc.present=1;res.gmxc.count=3;res.gmxc.vlvl[0]=0;res.gmxc.vlvl[1]=0x40;res.gmxc.vlvl[2]=0x80;
         A830GmuGxVoter voter{&io,&res,{},0,0,0,0};
         CHECK(A830GmuGxVote(&voter,1)==0 && voter.held==1 && voter.gfx_hlvl==1 && voter.gmxc_hlvl==1);
-        CHECK(sent.size()==2 && sent[0].first==0x30010 && sent[0].second==1 && sent[1].first==0x30000 && sent[1].second==1);
+        CHECK(sent.size()==2);
+        CHECK(sent[0].first==0x30010);
+        CHECK(sent[0].second==1);
+        CHECK(sent[1].first==0x30000);
+        CHECK(sent[1].second==1);
+        sent.clear();
+        voteFailure=49;
+        CHECK(A830GmuGxVote(&voter,0)==Sm8750RpmhTimeout);
+        CHECK(voter.held==1);
+        CHECK(voter.gfx_hlvl==1);
+        CHECK(voter.gmxc_hlvl==1);
+        CHECK(voter.result.step==Sm8750RpmhStepProgram);
+        voteFailure=0;
         sent.clear();
         CHECK(A830GmuGxVote(&voter,0)==0 && voter.held==0);
-        CHECK(sent.size()==2 && sent[0].first==0x30000 && sent[0].second==0 && sent[1].first==0x30010 && sent[1].second==0);
+        CHECK(sent.size()==2);
+        CHECK(sent[0].first==0x30000);
+        CHECK(sent[0].second==0);
+        CHECK(sent[1].first==0x30010);
+        CHECK(sent[1].second==0);
         res.gmxc.present=0;sent.clear();
         CHECK(A830GmuGxVote(&voter,1)==0 && sent.size()==1 && sent[0].first==0x30000);
         res.gfx.present=0;
-        CHECK(A830GmuGxVote(&voter,1)==Sm8750RpmhArgument && A830GmuGxVote(nullptr,1)==Sm8750RpmhArgument);
-        checks+=6;
+        CHECK(A830GmuGxVote(&voter,1)==Sm8750RpmhArgument);
+        CHECK(A830GmuGxVote(nullptr,1)==Sm8750RpmhArgument);
+        checks+=11;
     }
-    /* ===== annibale profile ===================================================================================== */
-    adreno830_profile_value=A830ProfileAnnibale;
-    {
-        /* Defaults: only the AHB fence range differs (0x80C808C0, kernel-sequences 4.6 step 15). */
-        A830GmuConfig config;A830GmuDefaultConfig(&config);
-        CHECK(config.ahb_fence_range==0x80C808C0 && config.chip_id==0x08000100 && config.idle_level==0 && config.log_bytes==0x4000);
-        CHECK(A830GmuHfiInitUs()==500000);
-        /* The cold boot with residue, an RSC asleep at the boot and another request bit pending in RSCC_CONTROL_REQ. */
-        initial();adreno830_status=Adreno830Status{};
-        R(INFO)=0x00800004;R(AO_STATUS)=0x8;R(RSC_STATUS0)=1u<<16;R(RSCC_REQ)=0x4;
-        A830Gmu gmu;bindGmu(gmu);
-        boot(gmu);
-        const A830GmuReport &r=gmu.report();
-        CHECK(r.info_before==0x00800004 && r.ao_before==0x8 && R(INFO)==0 && R(AO_STATUS)==0);
-        /* B2: AO mask, GMU2HOST mask, AO clear, GMU2HOST clear, all ones, one after the other. */
-        const long b1=indexOf('w',SYSRESET,0,1),am=indexOf('w',AO_MASK,b1,0xffffffff);
-        CHECK(b1>=0 && am>b1 && m.log[am+1].op=='w' && m.log[am+1].phys==MASK && m.log[am+1].value==0xffffffff);
-        CHECK(m.log[am+2].op=='w' && m.log[am+2].phys==AO_CLR && m.log[am+2].value==0xffffffff);
-        CHECK(m.log[am+3].op=='w' && m.log[am+3].phys==CLR && m.log[am+3].value==0xffffffff);
-        CHECK(countOf('w',MASK,0xFF7F7FF9)==0 && countOf('w',AO_MASK,0xFFFFFFD6)==0 && R(MASK)==0xffffffff && R(AO_MASK)==0xffffffff);
-        /* B3: RSC asleep at the boot: status read, REQ read, REQ|BIT1, ACK, SEQ_BUSY, REQ back to 0x4 (BIT1 was ours),
-         * all before the firmware. */
-        const long status=indexOf('r',RSC_STATUS0,am),req=indexOf('r',RSCC_REQ,status),wake=indexOf('w',RSCC_REQ,req,6);
-        const long ack=indexOf('r',RSCC_ACK,wake),busy=indexOf('r',SEQ_BUSY,ack),restore=indexOf('w',RSCC_REQ,busy,4);
-        const long itcm=indexOf('w',ITCM,am);
-        CHECK(status>am+3 && req>status && wake>req && ack>wake && busy>ack && restore>busy && itcm>restore);
-        CHECK(r.rsc_status==(1u<<16) && r.rscc_wakes==1 && !gmu.rsccAsleep() && R(RSCC_REQ)==4 && countOf('w',RSCC_REQ)==2);
-        /* B4: every TCM word read back (plus the 4-word ITCM check), the DDR code compared. */
-        const unsigned tcm_words=(0x1ec+0x28+0x18)/4;
-        CHECK(r.tcm_verified==tcm_words && r.ddr_verified==0x15824 && tcmReads()==tcm_words+4+3 && !(r.warnings&A830GmuWarnItcm));
-        /* GENERAL_11 read after the queue reset and before B6, 0: no warning. */
-        const long hook=indexOf('H',1),general11=indexOf('r',GENERAL11),b6=indexOf('w',RPMH,hook,0xF);
-        CHECK(hook>itcm && general11>hook && b6>general11 && r.general11==0 && !(r.warnings&A830GmuWarnGeneral11));
-        /* B6 with the RB fence range, B7, then B8: GMU2HOST cleared and masked before HFI_CTRL_INIT. */
-        CHECK(R(FENCE_RANGE)==0x80C808C0 && countOf('w',FENCE_RANGE,0x80C808A0)==0);
-        const long release=indexOf('w',SYSRESET,b6,0),clear=indexOf('w',CLR,release,0xffffffff);
-        const long mask=indexOf('w',MASK,clear,0xffffffff),hfi=indexOf('w',HFI_INIT,mask,1);
-        CHECK(release>b6 && clear>release && mask==clear+1 && hfi==mask+1 && r.boots==1 && r.init_result==0x100);
-        /* Interrupts: nothing attached, both lines polled by choice (no irq_off status bit); the poll finds bit15. */
-        irq=decltype(irq){};
-        CHECK(gmu.attachInterrupts(ops)==kIOReturnSuccess && irq.attached.empty() && gmu.interruptsOff()==3 &&
-              gmu.interruptsWired()==0 && r.polled==3 && adreno830_status.irq_off==0);
-        CHECK(gmu.attachInterrupts(ops)==kIOReturnBusy && gmu.reenableInterrupts()==kIOReturnSuccess && irq.enabled.empty());
-        R(INFO)=(1u<<15)|(1u<<2);
-        CHECK(gmu.pollFatal()==kIOReturnSuccess && m.faults==1 && m.fault_reason==A830ReasonGmuFault && R(INFO)==0 &&
-              m.drains==1 && irq.kicks==0);
-        R(AO_STATUS)=1u;
-        CHECK(gmu.pollFatal()==kIOReturnSuccess && m.faults==2 && R(AO_STATUS)==0);
-        checks+=19;
-    }
-    {
-        /* The RSC awake at the boot: no RSCC request touched. A wake that is not acknowledged fails B3. */
-        initial();R(RSC_STATUS0)=0;
-        A830Gmu awake;bindGmu(awake);boot(awake);
-        CHECK(indexOf('r',RSC_STATUS0)>0 && countOf('w',RSCC_REQ)==0 && countOf('r',RSCC_REQ)==0 && awake.report().rscc_wakes==0);
-        initial();R(RSC_STATUS0)=1u<<16;m.rscc_wake_ok=false;
-        A830Gmu stuck;bindGmu(stuck);
-        CHECK(stuck.coldBoot(nullptr)==kIOReturnTimeout && stuck.failure().step==3 && stuck.failure().reg==RSCC_ACK &&
-              countOf('w',SYSRESET,0)==0);
-        /* After this driver's own RSCC sleep (force-off) the annibale wake writes the same 2-then-0 pair as the design. */
-        initial();
-        A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.oobSet(nullptr)==kIOReturnSuccess && gmu.waitGxOn()==kIOReturnSuccess && gmu.forceOff()==kIOReturnSuccess &&
-              gmu.rsccAsleep());
-        const size_t again=m.log.size();
-        boot(gmu);
-        const long req=indexOf('r',RSCC_REQ,again),wake=indexOf('w',RSCC_REQ,again,2),done=indexOf('w',RSCC_REQ,wake,0);
-        CHECK(req>0 && wake>req && done>wake && countOf('w',RSCC_REQ)==4 && indexOf('w',GENERAL9,again,0x1234)>done);
-        checks+=4;
-    }
-    {
-        /* GENERAL_11 not 0 (a VRB address left from HWSCHED): recorded with a warning, the boot goes on. */
-        initial();R(GENERAL11)=0x6000A000;
-        A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.report().general11==0x6000A000 && (gmu.report().warnings&A830GmuWarnGeneral11) && R(GENERAL11)==0x6000A000);
-        /* The design never reads it. */
-        adreno830_profile_value=A830ProfileDesign;
-        initial();R(GENERAL11)=0x6000A000;
-        A830Gmu design;bindGmu(design);boot(design);
-        CHECK(indexOf('r',GENERAL11)<0 && design.report().general11==0 && !(design.report().warnings&A830GmuWarnGeneral11));
-        adreno830_profile_value=A830ProfileAnnibale;
-        checks+=2;
-    }
-    {
-        /* A TCM word that does not take the image (the first non-zero image word from ITCM 0x100): B4 fails with reason 7,
-         * the TCM's physical address, the word read and the image's word; CM3 stays in reset. */
-        uint32_t at=0x100;
-        while(*reinterpret_cast<const uint32_t *>(&image[blocks.block[11].offset+at])==0)at+=4;
-        CHECK(at<0x1ec);
-        const uint32_t expect=*reinterpret_cast<const uint32_t *>(&image[blocks.block[11].offset+at]);
-        initial();m.cfg_ignore=ITCM+at;
-        A830Gmu gmu;bindGmu(gmu);
-        uint32_t result=7;
-        CHECK(gmu.coldBoot(&result)==kIOReturnIOError && result==0 && !gmu.booted());
-        const A830GmuFailure &f=gmu.failure();
-        CHECK(f.step==4 && f.reason==A830ReasonReadback && f.reg==ITCM+at && f.value==0 && f.expect==expect);
-        CHECK(countOf('w',SYSRESET,0)==0 && indexOf('w',RPMH)<0 && gmu.report().tcm_verified==at/4);
-        /* The design profile writes the same word into the same model and boots (only the first 4 ITCM words are looked at). */
-        adreno830_profile_value=A830ProfileDesign;
-        initial();m.cfg_ignore=ITCM+at;
-        A830Gmu design;bindGmu(design);boot(design);
-        CHECK(!(design.report().warnings&A830GmuWarnItcm) && R(ITCM+at)==0);
-        adreno830_profile_value=A830ProfileAnnibale;
-        checks+=4;
-    }
-    {
-        /* B8: 500 ms. Ready after 450 ms boots; never ready fails after 500 ms; B7 keeps its 100 ms. */
-        initial();m.hfi_us=450000;
-        A830Gmu slow;bindGmu(slow);boot(slow);
-        CHECK(slow.report().hfi_us>=450000 && slow.report().hfi_us<450200);
-        initial();m.hfi_ok=false;
-        A830Gmu never;bindGmu(never);
-        CHECK(never.coldBoot(nullptr)==kIOReturnTimeout && never.failure().step==8 && never.failure().reg==HFI_STATUS);
-        CHECK(never.report().hfi_us>=500000 && never.report().hfi_us<500200);
-        initial();m.boot=BootNever;
-        A830Gmu stuck;bindGmu(stuck);
-        const uint64_t started=m.now;
-        CHECK(stuck.coldBoot(nullptr)==kIOReturnTimeout && stuck.failure().step==7 && m.now-started>=100000 &&
-              m.now-started<=101000);
-        checks+=5;
-    }
-    {
-        /* No CX timer seed: nothing written, not seeded, counted; the arguments are still checked. */
-        initial();
-        A830CxMisc cx{&gio,&gos,false,0,0,0,0,0,0};
-        CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && !cx.seeded && cx.seeds==0 && cx.skips==1 && m.writes==0 && m.irq_offs==0);
-        CHECK(a830CxTimerSeed(cx)==kIOReturnSuccess && cx.skips==2 && countOf('w',CX_AO_LO)==0);
-        A830CxMisc bad{&gio,nullptr,false,0,0,0,0,0,0};
-        CHECK(a830CxTimerSeed(bad)==kIOReturnBadArgument && bad.skips==0);
-        /* AHB timeouts read, written and read back one by one (K/adreno8_cx.c:647-662). */
-        initial();
-        A830CxMisc ahb{&gio,&gos,false,0,0,0,0,0,0};
-        CHECK(a830CxAhbTimeout(ahb)==kIOReturnSuccess && ahb.ahb_reg==0);
-        for(uint64_t phys=0x3D9E040;phys<=0x3D9E050;phys+=4)CHECK(countOf('w',phys,0x1B12)==1 && R(phys)==0x1B12 && countOf('r',phys)==2);
-        CHECK(m.writes==5 && m.reads==10 && m.barriers==5);
-        for(unsigned i=0;i<5;++i)CHECK(m.log[i].op=='r');   /* the five values first */
-        CHECK(m.log[5].op=='w' && m.log[5].phys==0x3D9E040 && m.log[6].op=='r' && m.log[6].phys==0x3D9E040);
-        /* One already at 0x1B12 is left alone. */
-        initial();R(0x3D9E048)=0x1B12;
-        CHECK(a830CxAhbTimeout(ahb)==kIOReturnSuccess && countOf('w',0x3D9E048)==0 && m.writes==4);
-        /* One that does not keep the value, one that reads all ones, a failed read: kIOReturnIOError naming it. */
-        initial();m.cfg_ignore=0x3D9E04C;
-        CHECK(a830CxAhbTimeout(ahb)==kIOReturnIOError && ahb.ahb_reg==0x3D9E04C && ahb.ahb_read==0 && m.writes==4);
-        initial();R(0x3D9E050)=0xffffffff;
-        CHECK(a830CxAhbTimeout(ahb)==kIOReturnIOError && ahb.ahb_reg==0x3D9E050 && ahb.ahb_read==0xffffffff && m.writes==0);
-        initial();m.fail_read=7;   /* the read back of the second register */
-        CHECK(a830CxAhbTimeout(ahb)==kIOReturnIOError && ahb.ahb_reg==0x3D9E044 && ahb.ahb_read==0xffffffff);
-        A830GmuIo write_only{&m,nullptr,write32,barrier};
-        A830CxMisc no_read{&write_only,&gos,false,0,0,0,0,0,0};
-        CHECK(a830CxAhbTimeout(no_read)==kIOReturnBadArgument && a830CxAhbTimeout(ahb,0x2000)==kIOReturnBadArgument);
-        /* The design writes the five without reading. */
-        adreno830_profile_value=A830ProfileDesign;
-        initial();
-        CHECK(a830CxAhbTimeout(ahb)==kIOReturnSuccess && m.reads==0 && m.writes==5 && m.barriers==1);
-        adreno830_profile_value=A830ProfileAnnibale;
-        checks+=13;
-    }
-    // C5 strict stop: each formerly warning-only branch must deny a restart.
-    for(unsigned fault=0;fault<9;++fault) {
-        initial();A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.oobSet(nullptr)==0 && gmu.waitGxOn()==0);
-        if(fault==1)m.tcs_busy=true;
-        if(fault==2)m.gbif_ack=false;
-        if(fault==3)m.gx_collapse_ok=false;
-        if(fault==4)m.rscc_sleep_ok=false;
-        if(fault==5)m.vote_fail=-5;
-        if(fault==6)m.fail_read=m.reads+1;
-        if(fault==7)m.fail_write=m.writes+1;
-        if(fault==8) {m.cfg_ignore=uint32_t(SYSRESET);R(SYSRESET)=0;}
-        const IOReturn r=gmu.forceOff(true);
-        CHECK(fault?r!=0:r==0);++checks;
-    }
-    for(unsigned bit=1;bit<=2;++bit) {
-        initial();A830Gmu gmu;bindGmu(gmu);boot(gmu);R(GXSTAT)=bit;m.gx_collapse_ok=false;
-        CHECK(gmu.forceOff(true)!=0);++checks; // either lone status bit is insufficient
-    }
-    for(unsigned fault=0;fault<10;++fault) {
-        initial();A830Gmu gmu;bindGmu(gmu);boot(gmu);
-        CHECK(gmu.oobSet(nullptr)==0 && gmu.waitGxOn()==0);
-        const auto gxAccess=m.gx_accesses;
-        m.log.clear();
-        if(fault==1)m.tcs_busy=true;
-        if(fault==2)m.gbif_ack=false;
-        if(fault==3)m.gx_collapse_ok=false;
-        if(fault==4)m.rscc_sleep_ok=false;
-        if(fault==5)m.vote_fail=-5;
-        if(fault==6)R(GXSTAT)=UINT32_MAX;
-        if(fault==7) {m.cfg_ignore=uint32_t(FENCE_CTRL);R(FENCE_CTRL)=1;}
-        if(fault==8) {m.cfg_ignore=uint32_t(SYSRESET);R(SYSRESET)=0;}
-        if(fault==9)R(GXSTAT)=3, R(GX_CFG)=1u<<15;
-        const auto result=gmu.forceOffStrict(hooks.gx_vote,hooks.gx_cookie);
-        CHECK((result==kIOReturnSuccess)==(fault==0 || fault==9));
-        CHECK(m.gx_accesses==gxAccess && !countOf('r',GENERAL9));
-        if(fault==1 || fault==2 || fault==7)CHECK(!countOf('w',SYSRESET));
-        if(fault==5 || fault==6 || fault==7 || fault==8 || fault==9)CHECK(!countOf('w',GX_GDSCR));
-        if(fault==3)CHECK(m.votes.size()==1 && m.votes.front());
-        if(fault==0)CHECK(m.votes.size()==2 && m.votes.front() && !m.votes.back() && gmu.rsccAsleep());
-        if(fault==9)CHECK(m.votes.empty() && gmu.rsccAsleep());
-        if(fault&&fault!=9)CHECK(gmu.failure().step!=0 && countOf('w',GBIF_HALT,0)==(fault==2?0:1));
-        ++checks;
-    }
-    CHECK(memory.release()==kIOReturnSuccess && fixture.live.empty());
+    releaseGmuMemory(memory);
+    CHECK(!descriptors_alive);
     std::printf("PASS: A830 GMU over a register model with %s gen80000_gmu.bin: B1-B8 and its fatal/recorded conditions, OOB and "
                 "GX confirmation, force-off in KGSL order, RSCC/GENERAL_9, slumber S2-S9, IFPC helpers, CX timer seed, 336/337 "
-                "top/bottom halves and storm guard, DRV-2 GX vote (design); masked-and-polled GMU interrupts, RSC wake at boot, "
-                "GENERAL_11, TCM read-back, fence 0x80C808C0, 500 ms HFI, no CX seed, read-back AHB timeouts (annibale) (%u "
-                "groups of checks)\n",have_real?"the PKX110":"a synthetic",checks);
+                "top/bottom halves and storm guard, DRV-2 GX vote (%u groups of checks)\n",have_real?"piano":"a synthetic",checks);
 }

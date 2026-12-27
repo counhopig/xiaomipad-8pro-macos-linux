@@ -324,7 +324,7 @@ IOReturn A830Cp::startRing(uint64_t ring_iova,uint64_t ring_bytes,uint64_t mempt
     if(!s)s=write(A830CpStepRing,regs.cntl,cntl);
     if(!s)s=write64(A830CpStepRing,regs.base,ring_iova);
     if(!s)s=barrier(A830CpStepRing);
-    if(!s)s=read(A830CpStepRing,regs.rptr,&record_.rptr_at_start);
+    if(!s)s=read(A830CpStepRing,A8XX_CP_RB_RPTR,&record_.rptr_at_start);
     if(!s)s=read(A830CpStepRing,regs.wptr,&record_.wptr_at_start);
     return s;
 }
@@ -567,8 +567,10 @@ IOReturn A830Cp::finishSecure(void *pwrup_page,uint32_t timeout_us)
     IOReturn s=exitSecure(timeout_us);
     if(!s)s=programGmemProtect();
     if(!s && pwrup_page && !pwrup_patched_)s=patchPwrup(pwrup_page);
+    if(!s)s=enableHwcg();   /* step 11 */
     if(s)return s;
-    return enableHwcg();   /* step 11 */
+    if((s=ring_->begin()))return fail(A830CpStepSwitching,A830ReasonUnexpectedState,A8XX_CP_RB_WPTR,ring_->writeIndex(),0,s);
+    return idle(timeout_us,A830CpStepSwitching);
 }
 IOReturn A830Cp::haltSqe()
 {

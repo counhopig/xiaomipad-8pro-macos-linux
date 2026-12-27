@@ -5,6 +5,8 @@
 
 namespace {
 constexpr uint64_t NsPerMs=1000000;
+/* Match the preemption timeout in A830Rings.h (A830Rings::SwitchNs). */
+constexpr uint64_t SuspendDrainNs=5000*NsPerMs;
 A830Recovery *gRecovery;
 
 constexpr uint32_t gpuReg(uint32_t dword) {return A830_GPU_REG_BYTE(dword);}
@@ -42,13 +44,13 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
     if(!power || !io.read32 || !io.write32 || !io.barrier || !env.nowNs || !env.sleepUs || !env.wake)return kIOReturnBadArgument;
     if(!ops.gmuForceOff || !ops.gmuStart || !ops.cpStart || !ops.secureResume || !ops.lastSubmitted || !ops.retired)
         return kIOReturnBadArgument;
-    if(!recoveryOps.failInflight || !recoveryOps.gate || !recoveryOps.plan || !recoveryOps.replay)return kIOReturnBadArgument;
-    if(!config.watchdogPeriodMs || config.watchdogLimitMs<config.watchdogPeriodMs || config.busyMs<config.watchdogLimitMs || !config.gbifTimeoutUs)
+    if(!recoveryOps.gate || !recoveryOps.plan)return kIOReturnBadArgument;
+    if(!config.watchdogPeriodMs || config.stuckMs<config.watchdogPeriodMs || !config.gbifTimeoutUs)
         return kIOReturnBadArgument;
     config_=config;io_=io;env_=env;ops_=ops;rops_=recoveryOps;power_=power;
     snapshot_={};stats_={};
-    pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=replaying_=false;
-    wdArmed_=false;wdProgressRetries_=0;
+    wdDrainDeadline_=0;
+    pendingCause_=A830FaultNone;pendingDetail_=0;lost_=running_=wdArmed_=false;
     power_->setFaultSink(sinkReport,this);
     initialized_=true;
     __atomic_store_n(&gRecovery,this,__ATOMIC_RELEASE);
@@ -56,7 +58,7 @@ IOReturn A830Recovery::init(const A830RecoveryConfig &config,const A830PowerIo &
 }
 
 /* ---- reports --------------------------------------------------------------------------------------------------- */
-void A830Recovery::report(uint8_t cause,uint64_t detail)
+void A830Recovery::report(uint8_t cause,uint64_t detail,const A830WatchdogSample *sample)
 {
     if(!initialized_ || cause==A830FaultNone || cause>=A830FaultCount)return;
     __atomic_fetch_add(&stats_.reports,1u,__ATOMIC_RELAXED);
@@ -74,6 +76,7 @@ void A830Recovery::report(uint8_t cause,uint64_t detail)
         __atomic_fetch_add(&stats_.coalesced,1u,__ATOMIC_RELAXED);
         return;
     }
+    if(rops_.noteFault)rops_.noteFault(rops_.context,sample);
     __atomic_store_n(&pendingDetail_,detail,__ATOMIC_RELAXED);
     __atomic_store_n(&pendingCause_,cause,__ATOMIC_RELEASE);
     env_.wake(env_.context);
@@ -100,6 +103,7 @@ IOReturn A830Recovery::recover(uint8_t cause,uint64_t detail)
     power_->lock();
     /* Keep the published report visible to admission until the worker closes the shell gate. */
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
+    if(rops_.noteFault)rops_.noteFault(rops_.context,nullptr);
     const IOReturn result=recoverLocked(cause,detail);
     power_->unlock();
     return result;
@@ -110,14 +114,12 @@ void A830Recovery::declareLost(uint8_t cause,uint64_t detail,IOReturn result)
     if(!initialized_)return;
     power_->lock();
     if(!lost()) {
-        __atomic_store_n(&replaying_,false,__ATOMIC_RELEASE);   /* a final loss replays nothing: the shell faults as before */
         __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
-        rops_.gate(rops_.context,A830GateRecovering,cause);
+        rops_.gate(rops_.context,A830GateRecovering);
         power_->beginRecovery();
         capture(cause,detail,&snapshot_);
         if(snapshot_.gxOn) {wr(A830PowerWinGpu,gpuReg(A8XX_RBBM_INT_0_MASK),0);io_.barrier(io_.context);}
         if(rops_.snapshot)rops_.snapshot(rops_.context,&snapshot_);
-        stats_.jobsFailed+=rops_.failInflight(rops_.context);
         loseLocked(cause,A830SRunning,cause,result);
         adreno830_status_add32(&adreno830_status.faults,1);
         if(hangClass(cause))adreno830_status_add32(&adreno830_status.hangs,1);
@@ -187,13 +189,17 @@ void A830Recovery::capture(uint8_t cause,uint64_t detail,A830HangSnapshot *out)
         s.cpIntGlobal=rd(A830PowerWinGpu,gpuReg(A8XX_CP_INTERRUPT_STATUS_GLOBAL));
         s.cpRlError[0]=rd(A830PowerWinGpu,gpuReg(A8XX_CP_RL_ERROR_DETAILS_0));
         s.cpRlError[1]=rd(A830PowerWinGpu,gpuReg(A8XX_CP_RL_ERROR_DETAILS_1));
-#ifdef ADRENO830_MACOS
         s.ucheClientPf=rd(A830PowerWinGpu,gpuReg(A8XX_UCHE_CLIENT_PF))&0x7Fu;
-#endif
         if(rops_.readPipe) {
             A830IbState br{};
             readIbs(A8XX_PIPE_BR,&br);
             s.ib1Base=br.ib1Base;s.ib1Rem=br.ib1Rem;s.ib2Base=br.ib2Base;s.ib2Rem=br.ib2Rem;
+            for(uint8_t pipe=0;pipe<2;++pipe) {
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_HW_FAULT_STATUS_PIPE,&s.pipeHwFault[pipe]);
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_INTERRUPT_STATUS_PIPE,&s.pipeIntStatus[pipe]);
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_PIPE_STATUS_PIPE,&s.pipeStatus[pipe]);
+                rops_.readPipe(rops_.context,uint8_t(pipe+1),A8XX_CP_PROTECT_STATUS_PIPE,&s.pipeProtect[pipe]);
+            }
         }
     }
     *out=s;
@@ -226,7 +232,7 @@ void A830Recovery::loseLocked(uint8_t cause,uint8_t stage,uint16_t step,IOReturn
     __atomic_store_n(&lost_,true,__ATOMIC_RELEASE);
     stats_.lostCause=cause;stats_.lostStep=step;stats_.lostResult=result;
     power_->markLost();
-    rops_.gate(rops_.context,A830GateLost,cause);
+    rops_.gate(rops_.context,A830GateLost);
     adreno830_status_lost(stage,step,reasonOf(cause),result);
     __atomic_store_n(&running_,false,__ATOMIC_RELEASE);
 }
@@ -238,20 +244,18 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
         __atomic_store_n(&running_,false,__ATOMIC_RELEASE);
         return A830ReturnNotResponding;
     }
-    __atomic_store_n(&replaying_,true,__ATOMIC_RELEASE);
     __atomic_store_n(&running_,true,__ATOMIC_RELEASE);
     const uint64_t begin=env_.nowNs(env_.context);
     stats_.lastCause=cause;
     if(cause==A830FaultWatchdog)++stats_.watchdogHangs;
     if(hangClass(cause))adreno830_status_add32(&adreno830_status.hangs,1);
     /* No submission, no new connection; holders drained (a stuck one does not stop the recovery). */
-    rops_.gate(rops_.context,A830GateRecovering,cause);
+    rops_.gate(rops_.context,A830GateRecovering);
     if(faultPending())__atomic_store_n(&pendingCause_,uint8_t(A830FaultNone),__ATOMIC_RELEASE);
     const IOReturn drained=power_->beginRecovery();
-    /* A submit holder can wait on a connection lock, while halted submit excludes the CP; register/table holders must drain first. */
+    /* A stuck submitter touches nothing while the gate is shut; a holder at the registers or the tables must have left. */
     if(drained!=kIOReturnSuccess && power_->registerAccessInProgress()) {
         ++stats_.failures;
-        stats_.jobsFailed+=rops_.failInflight(rops_.context);
         loseLocked(cause,A830SGmu,0,drained);
         return drained;
     }
@@ -273,45 +277,27 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
             off=power_->collapseCxForRecovery();
         if(off!=kIOReturnSuccess) {
             ++stats_.failures;
-            stats_.jobsFailed+=rops_.failInflight(rops_.context);   /* final: lost with the Lost gate */
             loseLocked(cause,A830SGmu,0,off);
             return off;
         }
     }
-    /* The GPU stopped: no fence moves now. The plan: the culprit (a client's cause only) and the fence S6 restarts at. */
-    uint32_t restart=0;
-    const uint32_t failed=rops_.plan(rops_.context,cause,&restart);
-    if(failed==A830RecoveryPlanUnavailable) {
-        ++stats_.failures;
-        stats_.jobsFailed+=rops_.failInflight(rops_.context);
-        loseLocked(cause,A830SCp,A830RecoveryStepReplay,kIOReturnNotReady);
-        return kIOReturnNotReady;
-    }
-    stats_.jobsFailed+=failed;
+    uint32_t replayed=0;
+    const bool blame=A830FaultBlamesClient(cause) &&
+        (cause!=A830FaultWatchdog || snapshot_.rbbmStatus&A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP);
+    stats_.jobsFailed+=rops_.plan(rops_.context,blame,&replayed);
+    stats_.jobsReplayed+=replayed;
     /* S4/S5/S6/S7 again (plus S1/S3/S4 restore when CX was off); the GMU starts at the DCVS target. */
-    const uint8_t level=power_->targetLevel(),bus=power_->targetBus();
+    const uint16_t target=power_->targetVote();
+    const uint8_t level=uint8_t(target>>8),bus=uint8_t(target);
     uint16_t step=0,subStep=0;
-    const IOReturn result=power_->bringUp(level,bus,!power_->cxOn(),&step,&subStep,showProgress,&progress,&restart);
+    const IOReturn result=power_->bringUp(level,bus,!power_->cxOn(),&step,&subStep,showProgress,&progress);
     if(result!=kIOReturnSuccess) {
         /* "GPU LOST S<stage of the failing step>.<its own step>": e.g. S6.41 for a CP_ME_INIT that never finished. */
         ++stats_.failures;
         loseLocked(cause,A830PowerStepStage(step),subStep?subStep:step,result);
         return result;
     }
-    /* Waiters see the restart fence (the culprit's waiters wake to its fault); interrupts the storm guard turned off. */
-    if(rops_.fenceSignal)rops_.fenceSignal(rops_.context);
-    if(rops_.irqRestore)rops_.irqRestore(rops_.context);
-    /* After the interrupt restore (it clears what the reset left pending): the replayed jobs' completions interrupt as usual. */
-    adreno830_status_recovering(A830SCp,uint32_t((env_.nowNs(env_.context)-begin)/NsPerMs));
-    uint32_t replayed=0;
-    const IOReturn replayResult=rops_.replay(rops_.context,&replayed);
-    stats_.jobsReplayed+=replayed;
-    if(replayResult!=kIOReturnSuccess) {
-        ++stats_.failures;
-        loseLocked(cause,A830SCp,A830RecoveryStepReplay,replayResult);
-        return replayResult;
-    }
-    ++stats_.replayRecoveries;
+    if(rops_.irqRestore)rops_.irqRestore(rops_.context);      /* the lines the storm guard turned off too */
     power_->endRecovery(true,level,bus);
     ++stats_.recoveries;
     adreno830_status_add32(&adreno830_status.recoveries,1);
@@ -320,10 +306,10 @@ IOReturn A830Recovery::recoverLocked(uint8_t cause,uint64_t detail)
     if(stats_.lastMs>stats_.maxMs)stats_.maxMs=stats_.lastMs;
     stats_.lastUs=uint32_t((end-begin)/1000);
     if(stats_.lastUs>stats_.maxUs)stats_.maxUs=stats_.lastUs;
-    wdArmed_=false;wdProgressRetries_=0;
-    rops_.gate(rops_.context,A830GateOpen,cause);
+    wdArmed_=false;wdDrainDeadline_=0;
     adreno830_status_running();
     __atomic_store_n(&running_,false,__ATOMIC_RELEASE);
+    rops_.gate(rops_.context,A830GateOpen);
     return kIOReturnSuccess;
 }
 
@@ -333,36 +319,45 @@ bool A830Recovery::watchdogTick(uint64_t now)
 {
     if(!initialized_ || lost() || __atomic_load_n(&running_,__ATOMIC_ACQUIRE) || pending())return false;
     const uint32_t fence=ops_.retired(ops_.context);
-    if(power_->phase()!=A830PowerActive || fence==ops_.lastSubmitted(ops_.context)) {wdArmed_=false;return false;}
+    if(power_->phase()!=A830PowerActive || fence==ops_.lastSubmitted(ops_.context)) {
+        wdArmed_=false;wdDrainDeadline_=0;
+        return false;
+    }
+    A830WatchdogSample sample;
+    sample.retired=fence;
+    if(rops_.sampleJob)rops_.sampleJob(rops_.context,&sample);
+    /* A retirement cancels a timeout. A handoff alone prevents blaming either owner,
+     * but must not extend the drain indefinitely. Pass the original job through publication. */
+    const auto timedOut=[&](uint32_t rptr,const A830WatchdogSample &stalled) {
+        if(ops_.retired(ops_.context)!=fence)return false;
+        report(A830FaultWatchdog,uint64_t(rptr)<<32|fence,&stalled);
+        return true;
+    };
+    /* Suspend bars the scheduler's preemption probe. Only a real completion extends the drain. */
+    if(!power_->suspended())wdDrainDeadline_=0;
+    else if(!wdDrainDeadline_ || int32_t(fence-wdDrain_.retired)>0) {
+        wdDrain_=sample;
+        wdDrainDeadline_=now+SuspendDrainNs;
+    } else {
+        wdDrain_.check(sample);
+        if(now>=wdDrainDeadline_)return timedOut(0,wdDrain_);
+    }
     if(!power_->accessBegin(true))return false;
     const uint32_t rptr=rd(A830PowerWinGpu,gpuReg(A8XX_CP_RB_RPTR));
-    const bool shading=(rd(A830PowerWinGpu,gpuReg(A8XX_RBBM_STATUS))&A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP)!=0;
-    uint32_t lo=0,hi=0,rem=0;
-    if(rops_.readPipe) {
-        rops_.readPipe(rops_.context,A8XX_PIPE_BR,A8XX_CP_IB1_BASE,&lo);
-        rops_.readPipe(rops_.context,A8XX_PIPE_BR,A8XX_CP_IB1_BASE_HI,&hi);
-        rops_.readPipe(rops_.context,A8XX_PIPE_BR,A8XX_CP_IB1_REM_SIZE,&rem);
-    }
+    const bool shading=rd(A830PowerWinGpu,gpuReg(A8XX_RBBM_STATUS))&A8XX_RBBM_STATUS_GPU_BUSY_IGN_AHB_CP;
+    A830IbState ibs;
+    readIbs(A8XX_PIPE_BR,&ibs);
     power_->accessEnd(true);
-    const uint64_t ib1=uint64_t(hi)<<32|lo;
-    constexpr uint32_t kHangProgressRetries=3;  /* Linux piano-v1.0.2 msm_gpu.h:241 DRM_MSM_HANGCHECK_PROGRESS_RETRIES */
-    if(!wdArmed_ || fence!=wdFence_) {
-        wdArmed_=true;wdFence_=fence;wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-        wdLastProgress_=now;wdLastBusy_=now;wdProgressRetries_=0;
+    if(!wdArmed_ || fence!=wdStall_.retired || rptr!=wdRptr_ || ibs.ib1Base!=wdIb1_ || ibs.ib1Rem!=wdIb1Rem_) {
+        wdArmed_=true;wdStall_=sample;wdRptr_=rptr;wdIb1_=ibs.ib1Base;wdIb1Rem_=ibs.ib1Rem;
+        wdBusy_=now;
         return false;
     }
-    if(shading)wdLastBusy_=now;
-    if((rptr!=wdRptr_ || ib1!=wdIb1_ || rem!=wdIb1Rem_) && wdProgressRetries_<kHangProgressRetries) {
-        wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-        wdLastProgress_=wdLastBusy_=now;++wdProgressRetries_;
-        return false;
-    }
-    wdRptr_=rptr;wdIb1_=ib1;wdIb1Rem_=rem;
-    if(now-wdLastProgress_<uint64_t(config_.busyMs)*NsPerMs &&
-       now-wdLastBusy_<uint64_t(config_.watchdogLimitMs)*NsPerMs)return false;
-    wdArmed_=false;wdProgressRetries_=0;
-    report(A830FaultWatchdog,uint64_t(rptr)<<32|fence);
-    return true;
+    if(shading) {wdBusy_=now;wdStall_=sample;}
+    else wdStall_.check(sample);
+    if(now-wdBusy_<config_.stuckMs*NsPerMs)return false;
+    wdArmed_=false;
+    return timedOut(rptr,wdStall_);
 }
 
 /* ---- C entry points ------------------------------------------------------------------------------------------------ */
@@ -370,21 +365,6 @@ bool A830Recovery::watchdogTick(uint64_t now)
 extern "C" void adreno830_recovery_report(uint8_t cause,uint64_t detail)
 {
     if(A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE))recovery->report(cause,detail);
-}
-
-extern "C" bool adreno830_recovery_report_pending(void)
-{
-    A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE);
-    return recovery && recovery->faultPending();
-}
-
-extern "C" uint8_t adreno830_recovery_gate(void)
-{
-    A830Recovery *recovery=__atomic_load_n(&gRecovery,__ATOMIC_ACQUIRE);
-    if(!recovery)return A830GateOpen;
-    if(recovery->lost())return A830GateLost;
-    if(recovery->pending() || recovery->busy())return A830GateRecovering;
-    return A830GateOpen;
 }
 
 extern "C" bool adreno830_recovery_stats(A830RecoveryStats *out)

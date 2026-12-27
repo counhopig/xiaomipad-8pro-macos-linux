@@ -53,8 +53,3 @@ const char *vendorFirmwareBoardName()
 {
     return vendorFirmwareLabel(__atomic_load_n(&activeBoard, __ATOMIC_ACQUIRE));
 }
-
-bool vendorFirmwareIsPiano()
-{
-    return __atomic_load_n(&activeBoard, __ATOMIC_ACQUIRE) == kVendorFirmwarePiano;
-}

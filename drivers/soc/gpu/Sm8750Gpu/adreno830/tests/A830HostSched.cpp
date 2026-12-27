@@ -22,7 +22,7 @@ struct Waiter {
     void *event=nullptr;
     uint64_t deadline=0;
     int result=A830WaitAwakened;
-    bool waiting=false,abort=false;
+    bool waiting=false,blocked=false,abort=false;
 };
 
 std::mutex &lock() {static std::mutex m;return m;}
@@ -58,11 +58,18 @@ Clock::time_point at(uint64_t abs)
 }
 }
 
-uint64_t a830Now(void) {return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());}
+static thread_local uint64_t manualTime;
+void a830HostSetTime(uint64_t ns) {manualTime=ns;}
+void a830HostAdvance(uint64_t ns) {if(manualTime)manualTime+=ns;}
+uint64_t a830Now(void)
+{
+    if(manualTime)return manualTime;
+    return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count());
+}
 uint64_t a830NsToAbs(uint64_t ns) {return ns;}
 uint64_t a830AbsToNs(uint64_t abs) {return abs;}
 
-int a830AssertWait(void *event,uint64_t deadline)
+int a830AssertWait(void *event,uint64_t deadline,bool)
 {
     Waiter &w=self();
     std::lock_guard<std::mutex> g(lock());
@@ -75,11 +82,15 @@ int a830Block(void)
 {
     Waiter &w=self();
     std::unique_lock<std::mutex> g(lock());
+    w.blocked=true;
     while(w.waiting) {
         if(w.abort) {w.abort=false;w.waiting=false;w.result=A830WaitInterrupted;break;}
         if(a830Now()>=w.deadline) {w.waiting=false;w.result=A830WaitTimedOut;break;}
-        changed().wait_until(g,at(w.deadline));
+        /* A manual clock has no relation to a steady-clock deadline. Only a wake can advance this thread. */
+        if(manualTime)changed().wait(g);
+        else changed().wait_until(g,at(w.deadline));
     }
+    w.blocked=false;
     return w.result==A830WaitWaiting?A830WaitAwakened:w.result;
 }
 
@@ -112,11 +123,11 @@ void a830HostAbort(std::thread::id thread)
     changed().notify_all();
 }
 
-unsigned a830HostWaiting(void *event)
+unsigned a830HostWaiting(void *event,bool blocked)
 {
     std::lock_guard<std::mutex> g(lock());
     unsigned n=0;
-    for(Waiter *w:waiters())if(w->waiting && w->event==event)++n;
+    for(Waiter *w:waiters())if(w->waiting && w->event==event && (!blocked || w->blocked))++n;
     return n;
 }
 

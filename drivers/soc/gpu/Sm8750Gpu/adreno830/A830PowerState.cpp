@@ -55,11 +55,10 @@ IOReturn A830PowerState::init(const A830PowerConfig &config,const A830PowerIo &i
     phase_=A830PowerDown;refs_=access_=gxAccess_=0;
     cxOn_=true;cxLost_=cxRestored_=false;rsccSlept_=false;ifpcActive_=false;ifpcWanted_=config.ifpc;touchPending_=false;
     screenOff_=screenSlept_=screenEntering_=false;screenOffAt_=0;
-#ifdef ADRENO830_MACOS
     suspended_=false;
-#endif
-    targetLevel_=votedLevel_=config.defaultLevel;targetBus_=votedBus_=config.defaultBus;
-    submitLevel_=submitBus_=touchLevel_=touchBus_=0;
+    votedLevel_=config.defaultLevel;votedBus_=config.defaultBus;
+    targetVote_=vote(votedLevel_,votedBus_);
+    wakeVotes_=0;
     initialized_=true;
     return kIOReturnSuccess;
 }
@@ -69,7 +68,8 @@ void A830PowerState::start(uint8_t level,uint8_t bus)
     if(!initialized_)return;
     /* S5 always starts the GMU with IFPC off (P0, HFI M5 {9,0,0}); config.ifpc switches at the first idle cycle. */
     ifpcActive_=false;
-    targetLevel_=votedLevel_=level;targetBus_=votedBus_=bus;
+    votedLevel_=level;votedBus_=bus;
+    targetVote_=vote(level,bus);
     __atomic_store_n(&lastActivity_,now(),__ATOMIC_RELEASE);
     idleSince_=0;
     seenSubmitted_=ops_.lastSubmitted(ops_.context);
@@ -89,7 +89,6 @@ IOReturn A830PowerState::acquire()
 {
     /* Fast path: increment, then look at the phase (a transition stores its phase, then looks at the count). */
     __atomic_fetch_add(&refs_,1u,__ATOMIC_SEQ_CST);
-#ifdef ADRENO830_MACOS
     /* UniXNU-piano (A830Suspend.h): the suspend gate is a second word of the same protocol (suspend() stores it, then looks at the
      * count): a holder either counts before the gate shut or sees it and backs off. */
     if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)==A830PowerActive && !__atomic_load_n(&suspended_,__ATOMIC_SEQ_CST))
@@ -99,18 +98,10 @@ IOReturn A830PowerState::acquire()
     /* Shut: wait for the resume without the mutex (suspend() and resume() take it). */
     const auto resumed=[](void *self) {return !static_cast<A830PowerState *>(self)->suspended();};
     for(const uint64_t until=now()+uint64_t(config_.suspendWaitMs)*NsPerMs;suspended() && now()<until;)waitFor(resumed,until);
-#else
-    if(__atomic_load_n(&phase_,__ATOMIC_SEQ_CST)==A830PowerActive)return kIOReturnSuccess;
-    __atomic_fetch_sub(&refs_,1u,__ATOMIC_SEQ_CST);
-#endif
     lock();
     IOReturn result=kIOReturnSuccess;
     switch(phase()) {
-#ifdef ADRENO830_MACOS
     case A830PowerActive: if(suspended())result=A830ReturnNotResponding;break;   /* still shut: as a transition in progress */
-#else
-    case A830PowerActive: break;
-#endif
     case A830PowerSlumber: result=wakeLocked(A830WakeSubmit);break;
     default: result=A830ReturnNotResponding;break;   /* down, recovering, lost (transitions hold the mutex) */
     }
@@ -180,6 +171,16 @@ void A830PowerState::waitSettled()
     while(!settled(this))waitFor(settled,0);
 }
 
+bool A830PowerState::waitStill()
+{
+    const auto known=[](void *self) {
+        const A830PowerPhase p=static_cast<A830PowerState *>(self)->phase();
+        return p!=A830PowerEntering && p!=A830PowerRecovering;
+    };
+    while(!known(this))waitFor(known,0);
+    return phase()!=A830PowerActive;
+}
+
 /* ---- service thread --------------------------------------------------------------------------------------------- */
 
 void A830PowerState::noteTouch()
@@ -199,10 +200,8 @@ void A830PowerState::setScreenOff(bool off,uint64_t now)
 
 uint64_t A830PowerState::tick(uint64_t now)
 {
-#ifdef ADRENO830_MACOS
     /* UniXNU-piano: the system suspend owns the GPU until resume(): no slumber, no pre-wake, no IFPC cycle. */
     if(suspended()) {touchPending_=false;return now+NsPerS;}
-#endif
     const uint64_t idleNs=uint64_t(config_.idleMs)*NsPerMs;
     switch(phase()) {
     case A830PowerSlumber:
@@ -283,13 +282,13 @@ void A830PowerState::setIfpc(bool enable) {ifpcWanted_=enable;}
 void A830PowerState::setTarget(uint8_t level,uint8_t bus)
 {
     if(!level)return;   /* GMU level 0 is off (KGSL gen8_gmu_dcvs_set refuses it) */
-    __atomic_store_n(&targetLevel_,level,__ATOMIC_RELAXED);
-    __atomic_store_n(&targetBus_,bus,__ATOMIC_RELAXED);
+    __atomic_store_n(&targetVote_,vote(level,bus),__ATOMIC_RELEASE);
 }
 
 void A830PowerState::setWakeTargets(uint8_t submitLevel,uint8_t submitBus,uint8_t touchLevel,uint8_t touchBus)
 {
-    submitLevel_=submitLevel;submitBus_=submitBus;touchLevel_=touchLevel;touchBus_=touchBus;
+    const uint32_t votes=uint32_t(vote(touchLevel,touchBus))<<16|vote(submitLevel,submitBus);
+    __atomic_store_n(&wakeVotes_,votes,__ATOMIC_RELEASE);
 }
 
 void A830PowerState::noteVoted(uint8_t level,uint8_t bus)
@@ -437,7 +436,7 @@ IOReturn A830PowerState::enterLocked(uint8_t mode,uint64_t now)
 /* ---- wake ---------------------------------------------------------------------------------------------------------- */
 
 IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t *step,uint16_t *subStep,
-                                 void (*progress)(void *,uint16_t),void *progressContext,const uint32_t *restart)
+                                 void (*progress)(void *,uint16_t),void *progressContext)
 {
     uint16_t local=0,sub=0;
     if(!step)step=&local;
@@ -482,7 +481,7 @@ IOReturn A830PowerState::bringUp(uint8_t level,uint8_t bus,bool powerOn,uint16_t
     if(ops_.gxSupply && (result=ops_.gxSupply(ops_.context,false))!=kIOReturnSuccess)return result;
     __atomic_store_n(&ifpcActive_,ifpcWanted_,__ATOMIC_RELEASE);
     at(A830WakeStepCp);
-    result=ops_.cpStart(ops_.context,restart?*restart:ops_.lastSubmitted(ops_.context),subStep);
+    result=ops_.cpStart(ops_.context,subStep);
     if(result!=kIOReturnSuccess)return result;
     at(A830WakeStepSecure);
     result=ops_.secureResume(ops_.context,subStep);
@@ -506,17 +505,16 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     const A830PowerPhase current=phase();
     if(current==A830PowerActive)return kIOReturnSuccess;
     if(current!=A830PowerSlumber)return A830ReturnNotResponding;
-#ifdef ADRENO830_MACOS
     if(suspended() && reason!=A830WakeSuspend)return A830ReturnNotResponding;   /* UniXNU-piano: the suspend gate */
-#endif
     setPhase(A830PowerWaking);
     const uint64_t begin=env_.nowNs(env_.context);
-    uint8_t level=targetLevel(),bus=targetBus();
-    if(reason==A830WakeSubmit && (submitLevel_>level || (submitLevel_==level && submitBus_>bus))) {level=submitLevel_;bus=submitBus_;}
-    /* A touch, or the display coming back (its first frames follow), starts the GMU at the touch boost level. */
-    if((reason==A830WakeTouch || reason==A830WakeScreen) && (touchLevel_>level || (touchLevel_==level && touchBus_>bus))) {
-        level=touchLevel_;bus=touchBus_;
-    }
+    const uint32_t wakes=__atomic_load_n(&wakeVotes_,__ATOMIC_ACQUIRE);
+    const uint16_t target=targetVote();
+    uint16_t floor=0;
+    if(reason==A830WakeSubmit)floor=uint16_t(wakes);
+    if(reason==A830WakeTouch || reason==A830WakeScreen)floor=uint16_t(wakes>>16);
+    const uint16_t start=target>floor?target:floor;
+    const uint8_t level=uint8_t(start>>8),bus=uint8_t(start);
     uint16_t step=0,sub=0;
     const IOReturn result=bringUp(level,bus,slumberMode_==A830SlumberFull,&step,&sub,nullptr,nullptr);
     if(result!=kIOReturnSuccess) {
@@ -539,7 +537,6 @@ IOReturn A830PowerState::wakeLocked(A830WakeReason reason)
     return kIOReturnSuccess;
 }
 
-#ifdef ADRENO830_MACOS
 /* ---- UniXNU-piano: the system suspend (A830Suspend.h) ---------------------------------------------------------------------- */
 
 IOReturn A830PowerState::suspendLocked(SuspendInfo *info)
@@ -621,7 +618,6 @@ IOReturn A830PowerState::resume(bool wakeNow,uint32_t *wakeUs)
     unlock();
     return result;
 }
-#endif
 
 void A830PowerState::publishSlumber(uint64_t now)
 {

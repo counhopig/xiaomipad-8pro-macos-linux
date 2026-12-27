@@ -327,4 +327,6 @@ private:
         return settle();
     }
 };
+Sm8750BandwidthVotes &Sm8750Bandwidth();
+int32_t Sm8750BandwidthStart(const Sm8750RpmhIo *,const Sm8750RpmhResources *);
 #endif

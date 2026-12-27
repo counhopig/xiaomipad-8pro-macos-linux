@@ -3,12 +3,6 @@
 #include "../../../../../../common/include/Sm8750RpmhAbi.h"
 #include <stddef.h>
 
-/* The DRV-2 lock word (ARCHITECTURE 4.3.4). Every DRV-2 user defines it weak with this exact
- * name and type; the static kernel link coalesces the definitions into one word. */
-#ifndef ADRENO830_MACOS
-__attribute__((weak)) volatile uint32_t sm8750_rpmh_drv2_owner;
-#endif
-
 /* DRV-2 registers outside the TCSes */
 enum {
     RscId = 0x00,                           /* version major [23:16] */
@@ -410,8 +404,7 @@ static int ddr_request(const Sm8750RpmhResources *res, uint64_t average, uint32_
                 peak >= (uint32_t)Sm8750RpmhAcvPerfmodeKbps ? (uint32_t)Sm8750RpmhAcvGpuPerfmode : 0;
             data = average || peak ? Sm8750BcmCommand(commit, 1, 0, bit) : Sm8750BcmCommand(commit, 0, 0, 0);
         } else {
-            uint32_t x = bcm_vote(bcm[i], average, buswidth[i] * Sm8750RpmhDdrChannels);
-            uint32_t y = bcm_vote(bcm[i], peak, buswidth[i]);
+            uint32_t x = bcm_vote(bcm[i], average, buswidth[i] * Sm8750RpmhDdrChannels), y = bcm_vote(bcm[i], peak, buswidth[i]);
             if (!x && !y && use == HostVote)
                 x = y = 1;                  /* keepalive */
             data = Sm8750BcmCommand(commit, x || y, x, y);
@@ -659,7 +652,6 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
     for (unsigned i = 0; i < n; i++)
         if (!command_ok(&cmds[i]))
             return Sm8750RpmhArgument;
-#ifdef ADRENO830_MACOS
     if (!response) {
         struct sm8750_rpmh_cmd batch[Sm8750RpmhMaxCommands];
         for (unsigned i = 0; i < n; i++) {
@@ -679,7 +671,6 @@ static int run_active(const Sm8750RpmhIo *drv2, const Sm8750RpmhCmd *cmds, unsig
             return Sm8750RpmhBusy;
         return Sm8750RpmhIoError;
     }
-#endif
     result->step = Sm8750RpmhStepLock;
     int rc = Sm8750RpmhDrv2Acquire(drv2, Sm8750RpmhLockOwnerGpu, &result->lock_waits);
     if (rc)
@@ -812,8 +803,6 @@ int Sm8750RpmhHostDdr(Sm8750RpmhHost *host, uint32_t average_kbps, uint32_t peak
     return Sm8750RpmhOk;
 }
 
-#ifdef ADRENO830_MACOS
-/* UniXNU-piano: the idle rails (A830Idle.h). */
 static uint32_t idle_level(const Sm8750RpmhArc *arc, uint32_t held, uint32_t vlvl)
 {
     uint32_t h = 0;
@@ -861,4 +850,3 @@ int Sm8750RpmhHostRailsSet(Sm8750RpmhHost *host, uint32_t mx_hlvl, uint32_t cx_h
     host->cx_hlvl = cx_hlvl;
     return Sm8750RpmhOk;
 }
-#endif
