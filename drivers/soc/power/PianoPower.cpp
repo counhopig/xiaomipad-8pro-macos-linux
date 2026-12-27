@@ -417,6 +417,7 @@ static uint64_t reviewedAt;
 static bool reviewing() { return mode != McaMode::Off && pianoMcaOs4(sm8750_adsp_metadata_sha256()); }
 static uint64_t directGaugeRefresh;
 static bool publishedRating;
+static bool polledOnline;
 static constexpr uint64_t kDirectGaugePeriodMs = 5000;
 #endif
 
@@ -592,6 +593,8 @@ static void reset(uint32_t epoch, uint32_t pd, bool ready) {
     reportPolicy({ready ? reviewing() ? "source" : "firmware" : "offline"});
     busInput.cancel(session.contract);
     directGaugeRefresh = 0;
+    publishedRating = false;
+    polledOnline = false;
 #else
     invalidate();
 #endif
@@ -1228,8 +1231,8 @@ static bool pollDirectGauges(uint64_t now) {
     const bq27z561::CombinedPack combined = bq27z561::combinePacks(packs, 2);
     Sm8750ChargeContract c = session.contract;
     now = uptimeMs();
-    const bool externalOnline = sm8750_contract_status_fresh(&c, now) && c.connected && c.sink &&
-                                !c.connector_event && !c.quarantined;
+    const bool externalOnline = directGaugeExternalOnline(c, now);
+    polledOnline = externalOnline; // A failed pack read must not retrigger the same transition.
     if (!externalOnline) clearLastMcaReadings();
 
     PbmState &b = session.battery;
@@ -1686,11 +1689,9 @@ static void worker(void *, wait_result_t) {
         uint64_t now = uptimeMs();
         bool exclusive = false;
 #if PIANO_POWER_USE_BQ27Z561
-        // Dispatch may already have revoked a published rating. Refresh
-        // once even when a dropped event was noticed inside a UCSI reply.
         checkBusSource(now);
-        if (publishedRating && !session.contract.valid) directGaugeRefresh = 0;
         const auto &c = session.contract;
+        if (shouldRefreshDirectGauge(publishedRating, polledOnline, c, now)) directGaugeRefresh = 0;
         // A notification also signals command completion. Never raise
         // until CCI resolves it. An unresolved change withdraws the vote.
         if (decision.safe && !mcaPump.ownsVolt() && !control.settlingHv() && !control.hvGrace(now) &&

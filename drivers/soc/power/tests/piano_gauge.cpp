@@ -340,6 +340,61 @@ void testPianoBoardHeader()
     assert(PIANO_POWER_GAUGE_B_SDA == 12u && PIANO_POWER_GAUGE_B_SCL == 13u);
 }
 
+void testDirectGaugeRefresh()
+{
+    Sm8750ChargeContract c{};
+    const uint64_t now = 1000;
+    c.linked = c.stage_connected = c.stage_sink = 1;
+    sm8750_contract_publish(&c, now);
+    assert(!c.pd && !c.valid);
+    assert(shouldRefreshDirectGauge(false, false, c, now));
+    // Even a failed pack read consumes this connector transition.
+    PbmState bm{};
+    ChargeView view{};
+    const bool online = directGaugeExternalOnline(c, now);
+    assert(online && !populatePbmState(bm, {}, online, view));
+    assert(!shouldRefreshDirectGauge(false, online, c, now));
+
+    // A notification can simply announce command completion.
+    c.notify_pending = 1;
+    assert(!shouldRefreshDirectGauge(false, true, c, now));
+    assert(shouldRefreshDirectGauge(true, true, c, now));
+    c.notify_pending = 0;
+    c.stage = Sm8750ContractStatus;
+    c.connector_event = 1;
+    assert(!shouldRefreshDirectGauge(false, true, c, now));
+    c.connector_event = 0;
+    assert(!shouldRefreshDirectGauge(false, false, c, now));
+
+    c.stage_connected = 0;
+    sm8750_contract_publish(&c, now);
+    assert(shouldRefreshDirectGauge(false, true, c, now));
+    assert(!shouldRefreshDirectGauge(false, false, c, now));
+    c.stage_connected = 1;
+    c.stage_sink = 0;
+    sm8750_contract_publish(&c, now);
+    assert(shouldRefreshDirectGauge(false, true, c, now));
+
+    c.stage_sink = 1;
+    sm8750_contract_publish(&c, now);
+    auto expectOfflineOnce = [&](uint64_t at) {
+        assert(shouldRefreshDirectGauge(false, true, c, at));
+        const bool polledOnline = directGaugeExternalOnline(c, at);
+        assert(!polledOnline);
+        assert(!shouldRefreshDirectGauge(false, polledOnline, c, at));
+    };
+    assert(!shouldRefreshDirectGauge(false, true, c, now + SM8750_CONTRACT_FRESH_MS));
+    expectOfflineOnce(now + SM8750_CONTRACT_FRESH_MS + 1);
+    c.connector_event = 1;
+    expectOfflineOnce(now);
+    c.connector_event = 0;
+    c.quarantined = 1;
+    expectOfflineOnce(now);
+    c.quarantined = 0;
+    sm8750_contract_fail(&c, SM8750_CONTRACT_RETURN, 0);
+    expectOfflineOnce(now);
+}
+
 void testDualPackCombineAndMap()
 {
     // Two parallel 4600 mAh packs charging at +1500 mA and +1400 mA
@@ -469,6 +524,7 @@ int main()
     testInputQueue();
     testInputLimits();
     testInput();
+    testDirectGaugeRefresh();
     testDualPackCombineAndMap();
     testInstantPower();
     testSinglePackDegradedMode();

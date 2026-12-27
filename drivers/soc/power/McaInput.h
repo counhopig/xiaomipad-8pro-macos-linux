@@ -11,6 +11,19 @@
 #include "PowerValues.h"
 
 namespace pianopower {
+inline bool directGaugeExternalOnline(const Sm8750ChargeContract &c, uint64_t now) {
+    return sm8750_contract_status_fresh(&c, now) && c.connected && c.sink &&
+           !c.connector_event && !c.quarantined;
+}
+
+inline bool shouldRefreshDirectGauge(bool publishedRating, bool polledOnline,
+                                     const Sm8750ChargeContract &c, uint64_t now) {
+    if (publishedRating && !c.valid) return true;
+    // A command completion can temporarily invalidate the connector snapshot.
+    if (c.stage != Sm8750ContractIdle || c.notify_pending) return false;
+    return directGaugeExternalOnline(c, now) != polledOnline;
+}
+
 class McaInput {
     friend class McaControl; // One sequence for all 0x800a requests, including readback.
     enum Field : uint8_t { Voltage, Current, Limit, Aicl, Type, Verify, Lpd, Wet,
