@@ -152,6 +152,13 @@ void testPins() {
     const uint32_t high = i2cCtl(0x00000004u, false);
     CHECK((low & kCtlPull) == kCtlPullUp && (low & kCtlFunction) == 0u && (low & kCtlOe) == kCtlOe);
     CHECK((high & kCtlPull) == kCtlPullUp && (high & kCtlFunction) == 0u && (high & kCtlOe) == 0u);
+
+    // TLMM CTL from a cleared pin: strong I2C pull and normal bias, with OE only when low.
+    CHECK(i2cCtl(0, false) == 0x2003u);
+    CHECK(i2cCtl(0, true) == 0x2203u);
+    const uint32_t saved = 0x2000u | kCtlDrive;
+    CHECK(i2cCtl(saved | kCtlOe, false) == (kCtlDrive | 0x2003u));
+    CHECK(i2cCtl(saved, true) == (kCtlDrive | 0x2203u));
 }
 
 // Build a valid synthetic fs19xx.fsm container with blocks for all 4 piano addresses.

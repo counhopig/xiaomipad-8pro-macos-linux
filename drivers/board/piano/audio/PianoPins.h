@@ -16,6 +16,9 @@ constexpr uint32_t kCtlDrive = 7u << 6;
 constexpr uint32_t kCtlOe = 1u << 9;
 constexpr uint32_t kCtlEgpioPresent = 1u << 11;
 constexpr uint32_t kCtlEgpioEnable = 1u << 12;
+// sm8750-xiaomi-piano.dts requests 2200 ohms on hub_i2c0_data_clk.
+// pinctrl-sm8750.c defines PINGROUP.i2c_pull_bit alongside the normal bias.
+constexpr uint32_t kCtlI2cPull = 1u << 13;
 constexpr uint32_t kIoOut = 1u << 1;
 
 constexpr unsigned kFunctionI2s1 = 1u;
@@ -44,7 +47,8 @@ inline uint32_t resetIo(bool release) {
 }
 
 inline uint32_t i2cCtl(uint32_t found, bool low) {
-    return (found & ~(kCtlFunction | kCtlOe | kCtlPull)) | kCtlPullUp | (low ? kCtlOe : 0u);
+    return (found & ~(kCtlFunction | kCtlOe | kCtlPull)) | kCtlPullUp | kCtlI2cPull |
+           (low ? kCtlOe : 0u);
 }
 
 }  // namespace pianoaudio
