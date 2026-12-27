@@ -23,6 +23,8 @@
 //          secure world (then the Gunyah watchdog resets the board soon anyway) or a leaked lock; taking over keeps the system going
 //          and never turns a wait into a new failure path for the caller.
 //   give:  the last holder of the kext compare-exchanges tag -> 0; finding another tag there (taken over) is counted, not undone.
+//   held:  request WFI for the duration of the outermost hold. Upstream saw CPUs fail to return from their first PSCI suspend
+//          when it overlapped DSP authentication.
 //   use:   the kext's Sm8750Scm ops->lock/unlock take and give it around every yielding request (after / before the kext's own SCM
 //          mutex: lock order SCM mutex -> hold mutex), and a multi-call sequence takes it once around the whole sequence (the calls
 //          inside then only count). Fast calls (GET_WQ_CTX in the wait-queue interrupt) take nothing, as before.
@@ -53,6 +55,8 @@ typedef struct Sm8750ScmLockOps {
     void (*sleep_ms)(void *context, uint32_t ms);   // blocks (thread context)
     void (*mutex_lock)(void *context);               // the kext's hold mutex (not its SCM request mutex)
     void (*mutex_unlock)(void *context);
+    // Optional: the kext's first hold (1) and its last give (0), under the hold mutex.
+    void (*held)(void *context, int on);
     // Optional: called with the hold mutex held (keep it short: one log line).
     void (*report)(void *context, uint32_t event, uint32_t other, uint32_t waited_ms);
 } Sm8750ScmLockOps;
@@ -120,6 +124,7 @@ static inline int sm8750_scm_lock_take(Sm8750ScmLock *l)
     if (waited > l->max_wait_ms) l->max_wait_ms = waited;
     l->holds = 1;
     l->takes++;
+    if (l->ops->held) l->ops->held(l->ops->context, 1);
     l->ops->mutex_unlock(l->ops->context);
     return answer;
 }
@@ -133,6 +138,7 @@ static inline void sm8750_scm_lock_give(Sm8750ScmLock *l)
         l->unbalanced++;
         sm8750_scm_lock_report(l, Sm8750ScmLockUnbalanced, sm8750_scm_lock_owner(l), 0);
     } else if (!--l->holds) {
+        if (l->ops->held) l->ops->held(l->ops->context, 0);
         uint32_t expected = l->tag;
         if (!__atomic_compare_exchange_n(l->word, &expected, 0u, 0, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
             l->lost++;
@@ -155,12 +161,15 @@ static inline void sm8750_scm_lock_give(Sm8750ScmLock *l)
 #include <libkern/libkern.h>
 
 extern "C" volatile uint32_t sm8750_scm_owner;   // Sm8750Gpu's (board/Sm8750Gpu.cpp)
+extern "C" int sm8750_cpuidle_latency_hold(uint32_t max_exit_us);
+extern "C" void sm8750_cpuidle_latency_release(int handle);
 
 struct Sm8750ScmKernelLock {
     Sm8750ScmLock lock;
     Sm8750ScmLockOps ops;
     IOLock *mutex;
     const char *label;
+    int idle;                  // the latency hold's handle, while held
 };
 
 static inline IOLock *sm8750_scm_kernel_mutex(Sm8750ScmKernelLock *k)
@@ -175,6 +184,12 @@ static inline IOLock *sm8750_scm_kernel_mutex(Sm8750ScmKernelLock *k)
 static inline void sm8750_scm_kernel_sleep(void *, uint32_t ms) { IOSleep(ms); }
 static inline void sm8750_scm_kernel_mutex_lock(void *c) { IOLockLock(sm8750_scm_kernel_mutex(static_cast<Sm8750ScmKernelLock *>(c))); }
 static inline void sm8750_scm_kernel_mutex_unlock(void *c) { IOLockUnlock(static_cast<Sm8750ScmKernelLock *>(c)->mutex); }
+static inline void sm8750_scm_kernel_held(void *c, int on)
+{
+    Sm8750ScmKernelLock *k = static_cast<Sm8750ScmKernelLock *>(c);
+    if (on) k->idle = sm8750_cpuidle_latency_hold(1);
+    else sm8750_cpuidle_latency_release(k->idle);
+}
 static inline void sm8750_scm_kernel_report(void *c, uint32_t event, uint32_t other, uint32_t waited)
 {
     const Sm8750ScmKernelLock *k = static_cast<const Sm8750ScmKernelLock *>(c);
@@ -191,8 +206,8 @@ static inline void sm8750_scm_kernel_report(void *c, uint32_t event, uint32_t ot
 #define SM8750_SCM_KERNEL_LOCK(name, tag, label)                                                                                  \
     Sm8750ScmKernelLock name = {{&sm8750_scm_owner, (tag), 0, &name.ops, 0, 0, 0, 0, 0, 0, 0},                                    \
                                {&name, sm8750_scm_kernel_sleep, sm8750_scm_kernel_mutex_lock, sm8750_scm_kernel_mutex_unlock,       \
-                                sm8750_scm_kernel_report},                                                                         \
-                               nullptr, (label)}
+                                sm8750_scm_kernel_held, sm8750_scm_kernel_report},                                                 \
+                               nullptr, (label), -1}
 static inline int sm8750_scm_kernel_take(Sm8750ScmKernelLock *k) { return sm8750_scm_lock_take(&k->lock); }
 static inline void sm8750_scm_kernel_give(Sm8750ScmKernelLock *k) { sm8750_scm_lock_give(&k->lock); }
 #endif

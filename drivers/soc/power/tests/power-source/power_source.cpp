@@ -76,6 +76,17 @@ int main() {
     assert(published->isCharging() == false);
     checkReason(0);
 
+    // The bank attaches first. A failed pack attachment must undo that link before retrying.
+    battery.value[PbmCycles] = 42;
+    battery.valid |= pagani_bm_bit(PbmCycles);
+    IOService::failAttachTo = published;
+    const unsigned before = IOService::attaches;
+    assert(publish(&owner, battery, contract, view, 10000));
+    assert(IOService::attaches == before + 1 && IOService::detaches == 1);
+    IOService::failAttachTo = nullptr;
+    assert(publish(&owner, battery, contract, view, 10000));
+    assert(IOService::attaches == before + 3 && IOService::detaches == 1);
+
     puts("PowerSource: ChargerData NotChargingReason is 64-bit and resets on release/stale");
     return 0;
 }

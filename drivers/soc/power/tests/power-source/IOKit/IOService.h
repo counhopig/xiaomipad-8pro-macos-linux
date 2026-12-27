@@ -114,7 +114,20 @@ public:
     bool registered_ = false;
     virtual bool init() { return true; }
     virtual void free() {}
-    bool attach(IOService *) { return true; }
+    inline static IOService *failAttachTo = nullptr;
+    inline static unsigned attaches = 0, detaches = 0;
+    IOService *provider = nullptr;
+    bool attach(IOService *parent) {
+        if (parent == failAttachTo) return false;
+        provider = parent;
+        ++attaches;
+        return true;
+    }
+    void detach(IOService *parent) {
+        assert(provider == parent);
+        provider = nullptr;
+        ++detaches;
+    }
     void registerService(unsigned = 0) { registered_ = true; }
     bool setProperty(const char *key, OSObject *value) {
         if (!key || !value) return false;
