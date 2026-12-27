@@ -29,8 +29,8 @@ _HEX = frozenset('0123456789abcdef')
 
 
 def resolve(inputs):
-    """Return the shared product cache directory under inputs (INPUTS/products)."""
-    return Path(inputs).resolve() / 'products'
+    """Return the product cache under the writable cache root, defaulting to INPUTS."""
+    return Path(os.environ.get('PIANO_BUILD_CACHE') or inputs).resolve() / 'products'
 
 
 def _is_hex_key(name):

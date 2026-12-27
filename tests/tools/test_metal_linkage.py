@@ -1,127 +1,114 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Host unit tests for tools/build-support/macho-weak-self-binds.py."""
-import hashlib
+"""Link and sign the Metal driver without editing a Mach-O bind stream after the link."""
+import contextlib
+import importlib.util
+import io
 from pathlib import Path
-import runpy
-import struct
+import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[2]
-MOD = runpy.run_path(str(REPO / 'tools/build-support/macho-weak-self-binds.py'))
+spec = importlib.util.spec_from_file_location('metal_driver', REPO / 'tools/build-support/metal_driver.py')
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
 
 
-def _build_macho(bind_stream, *, with_sig=True, page_shift=12, defined_syms=None):
-    ncmds = 1 + int(with_sig) + int(defined_syms is not None)
-    lc_dyld_size = 48
-    lc_sig_size = 16 if with_sig else 0
-    lc_sym_size = 24 if defined_syms is not None else 0
-    sizeofcmds = lc_dyld_size + lc_sig_size + lc_sym_size
-    bind_off = 32 + sizeofcmds
-    bind_padded = bind_stream + b'\x00' * ((-len(bind_stream)) % 16)
-    sym_bytes = b''
-    str_bytes = b''
-    sym_off = bind_off + len(bind_padded)
-    if defined_syms is not None:
-        str_buf = bytearray(b'\x00')
-        entries = bytearray()
-        for name in defined_syms:
-            strx = len(str_buf)
-            str_buf.extend(name + b'\x00')
-            entries.extend(struct.pack('<IBBHQ', strx, 0x0f, 1, 0, 0x1000))
-        sym_bytes = bytes(entries)
-        str_bytes = bytes(str_buf)
-        pad = b'\x00' * ((-(len(sym_bytes) + len(str_bytes))) % 16)
-        str_bytes += pad
-    str_off = sym_off + len(sym_bytes)
-    code_limit = str_off + len(str_bytes)
+class MetalLinkageTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.output = Path(folder.name)
+        self.executable = self.output / 'TurnipMetal'
+        self.plugin = self.output / 'compiler.dylib'
 
-    header = struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 2, 6, ncmds, sizeofcmds, 0, 0)
-    lc_dyld = struct.pack('<II10I', 0x80000022, lc_dyld_size,
-                          0, 0, bind_off, len(bind_stream), 0, 0, 0, 0, 0, 0)
-    lc_sym = (struct.pack('<IIIIII', 0x2, lc_sym_size, sym_off, len(defined_syms), str_off, len(str_bytes))
-              if defined_syms is not None else b'')
-    if not with_sig:
-        return bytearray(header + lc_dyld + lc_sym + bind_padded + sym_bytes + str_bytes)
+    def test_link_exports_the_registered_device_class_and_resolves_the_backend(self):
+        objects = ['Device.o', 'Queue.o']
+        archives = ['libfreedreno.a', 'libvulkan.a']
+        frameworks = self.output / 'frameworks'
+        with patch.object(driver, 'run') as run:
+            driver.link(objects, archives, frameworks, self.executable, '-S')
+        run.assert_called_once()
+        args = run.call_args.args
+        self.assertEqual(args[0], driver.LD)
+        self.assertEqual(args[args.index('-arch') + 1], 'arm64e')
+        self.assertIn('-bundle', args)
+        self.assertNotIn('-undefined', args)
+        self.assertNotIn('dynamic_lookup', args)
+        self.assertEqual(args.count('-exported_symbol'), 1)
+        self.assertEqual(args[args.index('-exported_symbol') + 1], '_OBJC_CLASS_$_TurnipMetalDevice')
+        self.assertEqual(args[args.index('-o') + 1], self.executable)
+        self.assertEqual(args[args.index(objects[0]):args.index(archives[-1]) + 1], tuple(objects + archives))
+        linked = [args[i + 1] for i, arg in enumerate(args) if arg == '-framework']
+        for name in ('Metal', 'IOGPU', 'IOSurface', 'IOKit'):
+            self.assertIn(name, linked)
+        self.assertNotIn('Vulkan', linked)
+        stub = (frameworks / 'IOGPU.framework/IOGPU.tbd').read_text()
+        self.assertIn('arm64e-macos', stub)
+        self.assertIn('IOGPUMetalDevice', stub)
+        self.assertIn('IOGPU.framework/Versions/A/IOGPU', stub)
 
-    page = code_limit if page_shift == 0 else (1 << page_shift)
-    code_slots = 1 if page_shift == 0 else (code_limit + page - 1) // page
-    cd_header_size = 44
-    hash_size = 32
-    cd_size = cd_header_size + code_slots * hash_size
-    super_size = 12 + 8 + cd_size
-    sig_off = code_limit
-    lc_sig = struct.pack('<IIII', 0x1d, lc_sig_size, sig_off, super_size)
-    image = bytearray(header + lc_dyld + lc_sym + lc_sig + bind_padded + sym_bytes + str_bytes)
-    assert len(image) == code_limit
+    def test_object_check_accepts_only_backend_lookups(self):
+        # llvm-nm -m distinguishes a symbol bound to a framework from dynamic lookup.
+        listing = '''                 (undefined) external _objc_retain (from libobjc)
+                 (undefined) external __ZN6adreno6Device4openEv (dynamically looked up)
+                 (undefined) external __ZNK6adreno5Queue4idleEv (dynamically looked up)
+                 (undefined) external _vkCreateInstance (dynamically looked up)
+                 (undefined) external _vkbad (dynamically looked up)
+                 (undefined) weak external _shaderCacheLookup (dynamically looked up)
+                 (undefined) external _OBJC_CLASS_$_MissingDevice (dynamically looked up)
+'''
+        with patch.object(driver, 'run', return_value=subprocess.CompletedProcess([], 0, listing)) as run:
+            missing = driver.missing_symbols(self.executable)
+        run.assert_called_once_with(driver.LLVM / 'llvm-nm', '-m', '--undefined-only', self.executable,
+                                    capture_output=True, text=True)
+        self.assertEqual(missing, ['_vkbad', '_shaderCacheLookup', '_OBJC_CLASS_$_MissingDevice'])
 
-    hashes = bytearray()
-    for slot in range(code_slots):
-        s = slot * page
-        e = min(s + page, code_limit)
-        hashes += hashlib.sha256(image[s:e]).digest()
-    cd = struct.pack('>IIIIIIIII',
-                     0xfade0c02, cd_size, 0x20100, 0,
-                     cd_header_size, 0, 0, code_slots, code_limit)
-    cd += bytes([hash_size, 2, 0, page_shift]) + b'\x00' * (cd_header_size - 40) + hashes
-    superblob = struct.pack('>IIIII', 0xfade0cc0, super_size, 1, 0, 20) + cd
-    image += superblob
-    return image
+    def test_backend_and_plugin_are_an_indivisible_pair(self):
+        for incomplete in (['--backend', 'turnip.a'], ['--compiler', 'compiler.dylib']):
+            with self.subTest(incomplete=incomplete):
+                args = ['driver', '--vulkan', 'include', '--output', str(self.output), *incomplete]
+                with patch.object(sys, 'argv', args), contextlib.redirect_stderr(io.StringIO()) as errors, \
+                        patch.object(driver, 'compile_units') as compile_units, self.assertRaises(SystemExit) as error:
+                    driver.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn('--backend and --compiler go together', errors.getvalue())
+                compile_units.assert_not_called()
 
+    def test_sign_nested_plugin_first_and_do_not_rewrite_the_linked_bytes(self):
+        self.executable.write_bytes(b'linked driver')
+        self.plugin.write_bytes(b'unsigned compiler')
+        calls = []
 
-class WeakSelfBindsTest(unittest.TestCase):
-    def test_rewrites_all_weak_flat_run_and_refreshes_signature(self):
-        # Run 1: flat-lookup (-2 = 0x3e), two weak symbols -> rewritten to 0x30
-        # Run 2: flat-lookup (0x3e), one weak + one strong -> untouched
-        # Run 3: ordinary dylib ordinal 1 (0x11) + uleb ordinal (0x20 0x02) + addend/offset/times -> untouched
-        stream = (
-            b'\x3e'
-            b'\x41_weak_a\x00\x51\x71\x10\x90'
-            b'\x41_weak_b\x00\x80\x08\xa0\x04\xc0\x02\x08'
-            b'\x3e'
-            b'\x41_weak_c\x00\x90'
-            b'\x40_strong_d\x00\x90'
-            b'\x11\x40_ext_e\x00\x60\x00\x90'
-            b'\x20\x02\x41_ext_f\x00\xd0\x00\x01\xd1\x00'
-        )
-        with tempfile.TemporaryDirectory() as tmp:
-            img = Path(tmp) / 'libtest.dylib'
-            raw = _build_macho(stream, with_sig=True)
-            img.write_bytes(raw)
-            syms, ords, skipped, pages = MOD['rewrite_weak_flat_binds'](img)
-            self.assertEqual((syms, ords, skipped, pages), (2, 1, 2, 1))
-            updated = img.read_bytes()
-            bind_off = 32 + 48 + 16
-            self.assertEqual(updated[bind_off], 0x30)
-            # Second 0x3e run (mixed weak+strong) must remain 0x3e.
-            second_run_off = bind_off + stream.index(b'\x3e', 1)
-            self.assertEqual(updated[second_run_off], 0x3e)
-            # Re-running is idempotent and recomputes zero pages.
-            self.assertEqual(MOD['rewrite_weak_flat_binds'](img), (0, 0, 2, 0))
+        def sign(*args):
+            self.assertEqual(args[:4], ('rcodesign', 'sign', '--config-file', '/dev/null'))
+            calls.append(args[4:])
+            if len(args) == 5:
+                plugin = args[4]
+                self.assertEqual(plugin.name, 'libAdrenoCompiler.dylib')
+                self.assertEqual(plugin.read_bytes(), self.plugin.read_bytes())
+                plugin.write_bytes(b'signed compiler')
+            else:
+                src, dst = args[4:]
+                contents = src / 'Contents'
+                self.assertEqual((contents / 'Resources/libAdrenoCompiler.dylib').read_bytes(), b'signed compiler')
+                self.assertEqual((contents / 'Resources/compiler.identity').read_bytes(), driver.compiler_identity(self.plugin))
+                self.assertEqual((contents / 'MacOS/TurnipMetal').read_bytes(), self.executable.read_bytes())
+                shutil.copytree(src, dst)
+                signature = dst / 'Contents/_CodeSignature'
+                signature.mkdir()
+                (signature / 'CodeResources').write_bytes(b'signed bundle')
 
-    def test_preserves_external_weak_imports_and_handles_page_shift_zero(self):
-        stream = b'\x3e\x41_local_weak\x00\x90\x3e\x41_ext_weak\x00\x90'
-        with tempfile.TemporaryDirectory() as tmp:
-            img = Path(tmp) / 'libext.dylib'
-            img.write_bytes(_build_macho(stream, with_sig=True, page_shift=0, defined_syms=[b'_local_weak']))
-            syms, ords, skipped, pages = MOD['rewrite_weak_flat_binds'](img)
-            self.assertEqual((syms, ords, skipped, pages), (1, 1, 1, 1))
-            updated = img.read_bytes()
-            bind_off = 32 + 48 + 24 + 16
-            self.assertEqual(updated[bind_off], 0x30)
-            self.assertEqual(updated[bind_off + stream.index(b'\x3e', 1)], 0x3e)
-
-    def test_rejects_non_macho_and_missing_dyld_info(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            bad = Path(tmp) / 'bad.bin'
-            bad.write_bytes(b'not-a-macho' * 4)
-            with self.assertRaises(ValueError):
-                MOD['rewrite_weak_flat_binds'](bad)
-            no_dyld = Path(tmp) / 'nodyld.bin'
-            no_dyld.write_bytes(struct.pack('<IIIIIIII', 0xfeedfacf, 0x0100000c, 2, 6, 0, 0, 0, 0))
-            with self.assertRaises(ValueError):
-                MOD['rewrite_weak_flat_binds'](no_dyld)
+        with patch.object(driver, 'run', side_effect=sign):
+            bundle = driver.assemble(self.executable, self.plugin, self.output)
+        self.assertEqual(list(map(len, calls)), [1, 2])
+        self.assertTrue(driver.bundle_complete(bundle))
+        self.assertEqual(self.plugin.read_bytes(), b'unsigned compiler')
+        self.assertEqual(self.executable.read_bytes(), b'linked driver')
 
 
 if __name__ == '__main__':

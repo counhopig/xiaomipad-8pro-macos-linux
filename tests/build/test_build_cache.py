@@ -58,10 +58,29 @@ class ProductCacheTest(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
 
-    def test_resolve_is_always_inputs_products(self):
+    def test_default_cache_is_inputs_products(self):
         inputs = self.root / 'inputs'
         inputs.mkdir()
         self.assertEqual(product_cache.resolve(inputs), (inputs / 'products').resolve())
+
+    def test_separate_writable_cache_leaves_inputs_unchanged(self):
+        inputs = self.root / 'inputs'
+        inputs.mkdir()
+        build = runpy.run_path(str(REPO / 'tools/build'))
+        cache = self.root / 'private'
+        archive = self.root / 'mesa.tar'
+        source = self.root / 'source'
+        source.write_bytes(b'archive')
+        pin = dict(filename=archive.name, url=source.as_uri(), sha256=build['digest'](source))
+        with patch.dict(os.environ, PIANO_BUILD_CACHE=str(cache)):
+            self.assertEqual(product_cache.resolve(inputs), cache / 'products')
+            self.assertIn(f'{cache}/compile-cache:/compile-cache', build['compile_cache_args'](inputs))
+            build['stage_file'](pin, inputs, archive)
+            self.assertEqual(archive.read_bytes(), source.read_bytes())
+            self.assertEqual(list(inputs.iterdir()), [])
+        archive.unlink()
+        build['stage_file'](pin, inputs, archive)
+        self.assertEqual((inputs / archive.name).read_bytes(), source.read_bytes())
 
     def test_store_restore_isolation_hardlinks_and_corruption_eviction(self):
         cache = self.root / 'cache'
@@ -736,7 +755,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         initial = build['graphics_versions'](image=image)
         with patch.dict(build['PIN']['container'], image='piano-macos-build:' + 'a' * 16):
             upgraded = build['graphics_versions'](image=image)
-        for name in ('metal', 'turnip', 'graphics'):
+        for name in ('metal-compiler', 'graphics'):
             self.assertNotEqual(initial[name], upgraded[name])
             stamp = out / f'{name}.inputs.sha256'
             inputs = self.root / f'inputs-{name}'
@@ -744,7 +763,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             product_cache.store_tree(product_cache.resolve(inputs), name, initial[name], items)
             rebuilt = []
             with patch.dict(build['PIN']['container'], image='piano-macos-build:' + 'a' * 16):
-                build['graphics_product'](out, inputs, name, items, None, image, rebuilt.append)
+                build['graphics_product'](out, inputs, name, items, image, rebuilt.append)
             self.assertEqual(rebuilt, [image])
             self.assertEqual(stamp.read_text(), f'{upgraded[name]}\n{image}')
 
@@ -806,7 +825,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                 with patch.object(tomllib, 'loads', side_effect=[cfg, gop]), self.assertRaises(problem):
                     generate(board)
 
-    def test_board_toml_scoping_for_turnip_torch_dp_camera_touch(self):
+    def test_board_toml_scoping_for_graphics_torch_dp_camera_touch(self):
         repo = cloned_repo(self.root, ['boards', 'image', 'tools'])
         board_path = repo / 'boards/piano/board.toml'
         original = board_path.read_text()
@@ -814,9 +833,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         def snap():
             return {
-                'turnip': build_mod['graphics_versions']()['turnip'],
-                'metal': build_mod['graphics_versions']()['metal'],
-                'graphics': build_mod['graphics_versions']()['graphics'],
+                **build_mod['graphics_versions'](),
                 'torch': build_mod['extra_version']('torch'),
                 'dp': build_mod['extra_version']('dp'),
                 'camera': build_mod['extra_version']('camera'),
@@ -827,34 +844,34 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         base = snap()
 
-        # 1. Changing [thermal] affects only thermal, not turnip/torch/dp/camera/touch.
+        # 1. Changing [thermal] affects only thermal, not graphics/torch/dp/camera/touch.
         board_path.write_text(original.replace('settle_us = 200', 'settle_us = 250'))
         s = snap()
         self.assertNotEqual(s['thermal'], base['thermal'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'backlight', 'touch'):
+        for k in ('metal-backend', 'metal-compiler', 'graphics', 'torch', 'dp', 'camera', 'backlight', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [thermal] edit')
 
-        # 2. Changing [display.backlight] affects backlight, NOT turnip or touch.
+        # 2. Changing [display.backlight] affects backlight, not graphics or touch.
         board_path.write_text(original.replace('default_level = 1535', 'default_level = 900'))
         s = snap()
         self.assertNotEqual(s['backlight'], base['backlight'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'touch'):
+        for k in ('metal-backend', 'metal-compiler', 'graphics', 'torch', 'dp', 'camera', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.backlight] edit')
 
-        # 3. Changing [display.panel] active affects turnip, graphics and touch, not metal/torch/dp/camera.
+        # 3. Changing [display.panel] active affects touch and scanout. Metal takes dimensions from IOSurfaces.
         board_path.write_text(original.replace('active = [3200, 2136]', 'active = [3200, 2000]'))
         s = snap()
-        self.assertNotEqual(s['turnip'], base['turnip'])
-        self.assertNotEqual(s['graphics'], base['graphics'])
+        self.assertNotEqual(s['backlight'], base['backlight'])
+        self.assertEqual(s['graphics'], base['graphics'])
         self.assertNotEqual(s['touch'], base['touch'])
-        for k in ('metal', 'torch', 'dp', 'camera'):
+        for k in ('metal-backend', 'metal-compiler', 'torch', 'dp', 'camera'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.panel] active edit')
 
-        # 4. Changing [camera] affects camera only, not turnip/torch/dp/touch.
+        # 4. Changing [camera] affects camera only, not graphics/torch/dp/touch.
         board_path.write_text(original.replace('rear_link_hz = 700000000', 'rear_link_hz = 500000000'))
         s = snap()
         self.assertNotEqual(s['camera'], base['camera'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'thermal', 'touch'):
+        for k in ('metal-backend', 'metal-compiler', 'graphics', 'torch', 'dp', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [camera] edit')
 
         # 5. Changing [desktop] keyboard types rebuilds the Data seed, which carries them.
@@ -888,25 +905,64 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertNotEqual(s['backlight'], base['backlight'])
         self.assertNotEqual(digests['Project'], base_digests['Project'])
         self.assertEqual(digests['Data'], base_digests['Data'])
-        for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
+        for k in ('metal-backend', 'metal-compiler', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
-    def test_metal2vulkan_pin_invalidates_metal_and_graphics_only(self):
-        repo = cloned_repo(self.root, ['pins', 'tools', 'userland'])
-        build_mod = runpy.run_path(str(repo / 'tools/build'))
-        base = build_mod['graphics_versions']()
-        pin = repo / 'pins/metal2vulkan.lock.toml'
-        pin.write_text(pin.read_text() + '\n# bump\n')
-        after_pin = build_mod['graphics_versions']()
-        self.assertNotEqual(after_pin['metal'], base['metal'])
-        self.assertNotEqual(after_pin['graphics'], base['graphics'])
-        self.assertEqual(after_pin['turnip'], base['turnip'])
-        lock = repo / 'userland/metal/Cargo.lock'
-        lock.write_text(lock.read_text() + '\n# bump\n')
-        after_lock = build_mod['graphics_versions']()
-        self.assertNotEqual(after_lock['metal'], after_pin['metal'])
-        self.assertNotEqual(after_lock['graphics'], after_pin['graphics'])
-        self.assertEqual(after_lock['turnip'], base['turnip'])
+    def test_each_part_of_the_metal_driver_rebuilds_only_what_holds_it(self):
+        repo = cloned_repo(self.root, ['drivers', 'pins', 'tools', 'userland'])
+        versions = runpy.run_path(str(repo / 'tools/build'))['graphics_versions']
+        backend, compiler, everything = {'metal-backend', 'graphics'}, {'metal-compiler', 'graphics'}, {'metal-backend', 'metal-compiler', 'graphics'}
+        for name, rebuilt in (('userland/metal/driver/Device.mm', {'graphics'}),
+                              ('userland/metal/driver/metal4/Queue4.mm', {'graphics'}),
+                              ('userland/metal/driver/metal4/Queue4.h', {'graphics'}),
+                              ('userland/metal/driver/metal4/EncoderCommon4.inc', {'graphics'}),
+                              ('userland/metal-probe/main.m', {'graphics'}),
+                              ('drivers/common/include/SurfacePixels.h', {'graphics'}),
+                              ('tools/build-support/metal_driver.py', {'graphics'}),
+                              ('tools/build-support/metal_compiler.py', compiler),
+                              ('tools/build-support/metal_backend.py', everything),
+                              ('userland/metal/compiler/air.cpp', compiler),
+                              ('pins/metal-compiler.lock.toml', compiler),
+                              ('userland/metal/backend/queue.cc', backend),
+                              ('drivers/soc/gpu/Sm8750Gpu/gpu_abi.h', backend),
+                              ('userland/metal/mesa/series', everything),
+                              ('pins/mesa.lock.toml', everything),
+                              ('userland/metal/shader_abi.h', everything)):
+            with self.subTest(name):
+                before = versions()
+                file = repo / name
+                file.write_bytes(file.read_bytes() + b'\n')
+                after = versions()
+                self.assertEqual({stage for stage in after if after[stage] != before[stage]}, rebuilt)
+
+    def test_ninja_trees_of_the_metal_driver_start_over_with_another_toolchain_or_llvm(self):
+        def ninja_tree(script, tree, make):
+            """Whether MAKE, a build in TREE, kept what an earlier one left there."""
+            def run(*command, **_):
+                tree.mkdir(parents=True, exist_ok=True)
+                (tree / 'compile_commands.json').write_text('[]')
+
+            def kept(toolchain):
+                with patch.dict(script['main'].__globals__, run=run, ROOT=self.root), patch.dict(os.environ, TOOLCHAIN=toolchain):
+                    make(script)
+                left = (tree / 'object.o').is_file()
+                (tree / 'object.o').write_bytes(b'')
+                return left
+            return kept
+
+        support = REPO / 'tools/build-support'
+        archive = self.root / 'llvm/llvm.sha256'
+        archive.parent.mkdir()
+        archive.write_text('1' * 64)
+        compiler = ninja_tree(runpy.run_path(str(support / 'metal_compiler.py')), self.root / 'llvm-build',
+                              lambda script: script['build_llvm']('/macos-sdk', [], '1'))
+        backend = ninja_tree(runpy.run_path(str(support / 'metal_backend.py')), self.root / 'driver',
+                             lambda script: script['Build'](self.root / 'mesa', self.root / 'driver', []))
+        for kept in (compiler, backend):
+            self.assertEqual([kept('image-a sdk'), kept('image-a sdk'), kept('image-b sdk'), kept('image-b sdk')],
+                             [False, True, False, True])
+        archive.write_text('2' * 64)
+        self.assertEqual([compiler('image-b sdk'), compiler('image-b sdk')], [False, True])
 
     def test_graphics_and_utilities_versions_ignore_tests_and_docs(self):
         repo = cloned_repo(self.root, ['pins', 'tools', 'userland', 'boards'])
@@ -1738,13 +1794,18 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
 
         # LaunchAgent plist is staged into the Project volume and invalidates project_cache_key.
         fake_out = self.root / 'desk-out'
-        for sub in ('wifi/install', 'rotate/install', 'utilities/install', 'graphics/NativeAdrenoMetal.bundle'):
+        for sub in ('wifi/install', 'rotate/install', 'utilities/install', 'graphics/TurnipMetal.bundle'):
             (fake_out / sub).mkdir(parents=True)
         for mod_name, sub in (('wifi.py', 'wifi/install'), ('rotate.py', 'rotate/install')):
             for entry_path, _ in runpy.run_path(str(repo / 'tools/build-support' / mod_name))['install_entries'](fake_out / sub):
                 entry_path.parent.mkdir(parents=True, exist_ok=True)
                 entry_path.write_bytes(b'stub')
-        (fake_out / 'graphics/NativeAdrenoMetal.bundle/Info.plist').write_bytes(b'plist')
+        contents = fake_out / 'graphics/TurnipMetal.bundle/Contents'
+        for rel in ('MacOS/TurnipMetal', 'Resources/libAdrenoCompiler.dylib', '_CodeSignature/CodeResources'):
+            (contents / rel).parent.mkdir(parents=True, exist_ok=True)
+            (contents / rel).write_bytes(b'bin')
+        (contents / 'Resources/compiler.identity').write_bytes(bytes(32))
+        shutil.copyfile(repo / 'userland/metal/driver/Info.plist', contents / 'Info.plist')
         for helper in ('adreno-firmware', 'piano-metal-probe'):
             (fake_out / 'graphics' / helper).write_bytes(b'bin')
         tools_lock = tomllib.loads((repo / 'pins/image-tools.lock.toml').read_text())
@@ -1785,7 +1846,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertEqual((fresh_out / name).read_bytes(), name.encode())
         self.assertEqual((fresh_out / 'piano-esp.inputs.sha256').read_text(), fw0_esp)
 
-    def test_kernel_kdk_key_and_reset_checkout(self):
+    def test_kernel_kdk_key(self):
         repo = cloned_repo(self.root, ['tools', 'pins', 'kernel'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))
         k0 = build_mod['kernel_kdk_version']()
@@ -1804,8 +1865,8 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         kh.write_bytes(kh.read_bytes() + b'\n')
         self.assertNotEqual(build_mod['kernel_kdk_version'](), k0)
 
-        # reset_checkout restores tracked files, drops untracked files, preserves excluded dirs,
-        # and cleanly replaces a non-git directory.
+    def test_mesa_object_store_fetches_a_new_pin_without_touching_its_worktree(self):
+        build_mod = runpy.run_path(str(REPO / 'tools/build'))
         origin = self.root / 'origin'
         origin.mkdir()
         subprocess.run(['git', 'init', '-q', origin], check=True)
@@ -1815,21 +1876,26 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
                         'commit', '-q', '-m', 'init'], check=True)
         commit = subprocess.check_output(['git', '-C', origin, 'rev-parse', 'HEAD'], text=True).strip()
         dest = self.root / 'work'
-        dest.mkdir()
-        (dest / 'partial').write_text('from-cache')
         pin = {'url': str(origin), 'commit': commit}
-        build_mod['reset_checkout']('sample', pin, self.root / 'inputs', dest, clean_excludes=('keep',))
+        inputs = self.root / 'inputs'
+        source = inputs / 'git/sample'
+        source.parent.mkdir(parents=True)
+        subprocess.run(['git', 'clone', '-q', origin, source], check=True)
+        build_mod['checkout']('sample', pin, inputs, dest, objects_only=True)
         self.assertEqual((dest / 'a.txt').read_text(), 'clean\n')
-        self.assertFalse((dest / 'partial').exists())
-
         (dest / 'a.txt').write_text('dirty\n')
-        (dest / 'junk.tmp').write_text('remove-me')
-        (dest / 'keep').mkdir()
-        (dest / 'keep/cached').write_text('stay')
-        build_mod['reset_checkout']('sample', pin, self.root / 'inputs', dest, clean_excludes=('keep',))
-        self.assertEqual((dest / 'a.txt').read_text(), 'clean\n')
-        self.assertFalse((dest / 'junk.tmp').exists())
-        self.assertEqual((dest / 'keep/cached').read_text(), 'stay')
+        (dest / 'keep').write_text('stay')
+        (origin / 'a.txt').write_text('new\n')
+        subprocess.run(['git', '-C', origin, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qam', 'new'], check=True)
+        new = subprocess.check_output(['git', '-C', origin, 'rev-parse', 'HEAD'], text=True).strip()
+        pin['commit'] = new
+        build_mod['checkout']('sample', pin, inputs, dest, objects_only=True)
+        self.assertNotEqual(commit, new)
+        self.assertEqual(subprocess.check_output(['git', '-C', dest, 'show', f'{new}:a.txt']), b'new\n')
+        self.assertEqual(subprocess.check_output(['git', '-C', dest, 'rev-parse', 'HEAD'], text=True).strip(), commit)
+        self.assertEqual((dest / 'a.txt').read_text(), 'dirty\n')
+        self.assertEqual((dest / 'keep').read_text(), 'stay')
+        self.assertEqual((source / 'a.txt').read_text(), 'clean\n')
 
     def test_backlight_nested_patch_and_decoupled_driver_and_kernel_abi_keys(self):
         repo = cloned_repo(self.root, ['tools', 'drivers', 'kernel'])
@@ -1909,14 +1975,17 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         self.assertIn('bt-transport-override=3', tokens)
         self.assertLess(tokens.index('bt_pcie_srs=2'), tokens.index('bt-transport-override=3'))
 
-    def test_metal_v2_ws_boot_arg_in_command_line_head(self):
+    def test_gpu_kernel_args_can_follow_userland_args_in_the_adt(self):
         kc_mod = runpy.run_path(str(REPO / 'tools/boot-build-kc.py'))
         filler = ' '.join(f'k{i}=1' for i in range(180))
-        raw = f'sheng-smp=1 {filler} sm8750-metal-v2=1 piano-metal-v2-ws=1'
+        raw = f'sheng-smp=1 {filler} sm8750-gpu=2 sm8750-gpu-mem-ws-reserve-mib=1536 sm8750-rotate=3'
         head, tail = kc_mod['split_boot_args'](raw)
         self.assertIsNotNone(tail)
         tokens = head.decode('ascii').split()
-        self.assertIn('piano-metal-v2-ws=1', tokens)
+        self.assertIn('sm8750-rotate=3', tokens)
+        self.assertIn('sm8750-gpu=2', tail.split())
+        self.assertIn('sm8750-gpu-mem-ws-reserve-mib=1536', tail.split())
+        self.assertCountEqual(tokens + tail.split(), raw.split())
 
 
 class KernelEntryCacheTest(unittest.TestCase):
@@ -2657,6 +2726,34 @@ class DriverGroupRegistryTest(unittest.TestCase):
             cache['restore_tree'].assert_called_once()
             self.assertEqual(stamps[0].read_text(), old)
 
+    def test_external_power_header_outside_shared_compile_cache(self):
+        cache = self.root / 'cache'
+        inputs = cache / 'compile-cache' / 'inputs'
+        inputs.mkdir(parents=True)
+        (inputs / 'mipps_keys_local.h').write_text('// synthetic')
+        with patch.dict(os.environ, PIANO_BUILD_CACHE=str(cache)), patch.dict(self.globals, in_container=Mock()):
+            with self.assertRaisesRegex(ValueError, 'MiPPS'):
+                self.globals['_build_power'](self.root / 'output', inputs, 'image')
+            self.globals['in_container'].assert_not_called()
+
+    def test_mipps_rejects_external_header_under_linked_sdk(self):
+        for pin in ('mac_sdk', 'sdk'):
+            with self.subTest(pin=pin), patch.dict(self.globals, in_container=Mock()):
+                sdk = self.root / pin
+                inputs = sdk / 'inputs'
+                inputs.mkdir(parents=True)
+                (sdk / 'SDKSettings.json').write_text('{}')
+                (inputs / self.globals['PIN'][pin]['directory']).symlink_to(sdk)
+                (inputs / 'mipps_keys_local.h').write_text('// synthetic')
+                with self.assertRaisesRegex(ValueError, 'MiPPS'):
+                    self.globals['_build_power'](self.root / 'output', inputs, 'image')
+                self.globals['in_container'].assert_not_called()
+                argv = ['tools/build', 'graphics', '--inputs', str(inputs), '--output', str(self.root / 'output')]
+                with patch.object(sys, 'argv', argv), patch.object(sys, 'stderr', io.StringIO()) as err, \
+                        patch.dict(self.globals, _dispatch=Mock()), patch.dict(os.environ), self.assertRaises(SystemExit):
+                    self.globals['main']()
+                self.assertIn('MiPPS', err.getvalue())
+
     def test_mipps_rejects_inputs_under_any_shared_mount(self):
         out = self.root / 'output'
         repo = self.root / 'repo'
@@ -2719,6 +2816,7 @@ class DriverGroupRegistryTest(unittest.TestCase):
         orig_stage = self.globals['stage_piano_firmware']
         orig_pc = self.globals['product_cache_tools']
         fake_pc = {
+            'hash_paths': orig_pc()['hash_paths'],
             'resolve': lambda _inp: self.root / 'cache',
             'restore_tree': lambda *a, **kw: None,
             'store_tree': lambda _root, cat, key, items, **kw: stored.append((cat, key, [r for r, _ in items])),
@@ -2893,12 +2991,13 @@ class DriverGroupRegistryTest(unittest.TestCase):
             'DramStage1.h': 'drivers/common/smmu/DramStage1.h',
             'LogLine.h': 'drivers/common/log/LogLine.h',
             'FrameTrace.h': 'drivers/soc/frametrace/FrameTrace.h',
-            'DisplayHold.h': 'drivers/soc/gpu/DisplayHold.h',
+            'GpuFrame.h': 'drivers/soc/gpu/GpuFrame.h',
         }
         group_inc = {
             'storage-common': ['drivers/common/crypto', 'drivers/common/boot-mailbox', *common_inc],
             'ufs': common_inc,
-            'gpu': ['drivers/soc/gpu/Sm8750Gpu/adreno830', 'drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750',
+            'gpu': ['drivers/soc/gpu/Sm8750Gpu', 'drivers/soc/gpu/Sm8750Gpu/core',
+                    'drivers/soc/gpu/Sm8750Gpu/adreno830', 'drivers/soc/gpu/Sm8750Gpu/adreno830/platform/sm8750',
                     'drivers/soc/gpu/Sm8750Gpu/kits/ArmSmmu4K', 'drivers/soc/gpu/Sm8750Gpu/kits/AdrenoPM4',
                     'drivers/soc/gpu/Sm8750Gpu/board', 'drivers/soc/gpu', *common_inc],
             'usb': ['drivers/soc/usb/Sm8750Dwc3', 'drivers/soc/usb/host/Sm8750UsbHost', 'drivers/soc/bluetooth',
@@ -3004,7 +3103,8 @@ class DriverGroupRegistryTest(unittest.TestCase):
             'drivers/common/rpmh/CmdDb.h',
             'drivers/common/tlmm/Sm8750TlmmPins.h',
             'drivers/common/tlmm/Sm8750TimedI2c.h',
-            'drivers/soc/gpu/DisplayHold.h',
+            'drivers/soc/gpu/GpuFrame.h',
+            'drivers/common/include/SurfacePixels.h',
             'drivers/common/include/Sm8750SpmiObserverCore.h',
         ):
             self.assertIn(required, target_groups, f'Expected cross-directory header {required} to be discovered')
@@ -3044,6 +3144,10 @@ class DriverGroupRegistryTest(unittest.TestCase):
             ('compiler-inputs-irq', 'drivers/common/irq/Sm8750Irq.h', lambda: by_name['backlight'].version_fn(None)),
             ('backlight', 'drivers/soc/display/Sm8750Dpu/DpuSmmu.h', lambda: by_name['backlight'].version_fn(None)),
             ('gpu', 'drivers/soc/frametrace/FrameTrace.h', lambda: by_name['gpu'].version_fn(None)),
+            ('gpu', 'drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.cpp', lambda: by_name['gpu'].version_fn(None)),
+            ('gpu', 'drivers/soc/gpu/Sm8750Gpu/adreno830/A830Rings.h', lambda: by_name['gpu'].version_fn(None)),
+            ('gpu', 'drivers/soc/gpu/Sm8750Gpu/core/GpuWindows.cpp', lambda: by_name['gpu'].version_fn(None)),
+            ('gpu', 'drivers/common/include/AppleARMIODevice.h', lambda: by_name['gpu'].version_fn(None)),
             ('backlight', 'drivers/soc/frametrace/FrameTrace.h', lambda: by_name['backlight'].version_fn(None)),
             ('utilities', 'drivers/soc/frametrace/FrameTrace.h', lambda: util_mod['version']()),
             ('keyboard', 'drivers/board/piano/keyboard/Wn8030Piano.h', lambda: by_name['keyboard'].version_fn(None)),
