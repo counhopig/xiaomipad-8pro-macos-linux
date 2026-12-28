@@ -105,7 +105,7 @@ python3 "$touch/tests/touch_irq_status_test.py"
 cc -std=c11 $flags -I"$touch" -c "$touch/GeniSpi.c" -o "$OUT/spi.o"
 cc -std=c11 $flags "$touch/tests/geni_spi_host.c" "$OUT/spi.o" -o "$OUT/spi"
 "$OUT/spi"
-for test in touch_host touch_mt_host touch_native_host stylus_hid_host touch_mt_gesture_stress_host; do
+for test in touch_host touch_mt_host touch_native_host stylus_hid_host stylus_solver_host touch_mt_gesture_stress_host; do
     c++ -std=c++20 $flags -I"$touch" -Idrivers/common/include -Idrivers/common/irq "$touch/tests/$test.cpp" "$OUT/spi.o" -o "$OUT/$test"
     "$OUT/$test"
 done

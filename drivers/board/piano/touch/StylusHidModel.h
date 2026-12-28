@@ -1,8 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Offline model for docs/drivers/stylus.md, aligned to the pinned reference
-// contract (20261202-stylus/STYLUS-FOCUS-PEN-REA.md): Xiaomi Focus Pen (M80p)
-// over BLE HID (pressure report 5, barrel usage report 2) fused with NT36532E
-// SPI type-29 raw matrices (coordinates/tilt come from the solver, stage 3).
+// Offline Focus Pen / Focus Pen Pro reports and NT36532E type-29 fusion.
 #ifndef PIANO_TOUCH_STYLUS_HID_MODEL_H
 #define PIANO_TOUCH_STYLUS_HID_MODEL_H
 
@@ -22,7 +19,7 @@ constexpr uint8_t kFlags = kTip | kBarrel | kEraser | kInvert | kInRange;
 constexpr uint8_t kPenReportId = 1;
 constexpr size_t kPenReportBytes = 11;
 constexpr int32_t kXMax = kPanelW - 1, kYMax = kPanelH - 1;
-constexpr int32_t kPressureMax = 8191, kTiltMax = 60;   // M80p BLE report-5 range; reference tilt limits
+constexpr int32_t kPressureMax = 16383, kTiltMax = 60;
 
 namespace detail {
 constexpr uint8_t kDesktop = 0x01, kButtonPage = 0x09, kDigitizer = 0x0d, kPen = 0x02, kStylus = 0x20;
@@ -46,8 +43,8 @@ constexpr Input kInputs[] = {
   {kDesktop, {0x31}, 16, 1, 0, 0, kYMax},
   {kDigitizer, {0x30}, 16, 1, 0, 0, kPressureMax},
   {kDigitizer, {0x3d, 0x3e}, 8, 2, kDegrees, -kTiltMax, kTiltMax},
-  {kButtonPage, {0x02}, 1, 2, 0, 0, 2},   // button usage 2 (+ the auto-incremented 3), second barrel
-  {kButtonPage, {}, 1, 6, 0, 0, 1},       // pad the last byte with constant bits
+  {kButtonPage, {0x02}, 1, 1, 0, 0, 1},
+  {kButtonPage, {}, 1, 7, 0, 0, 1},
 };
 constexpr size_t kInputCount = sizeof(kInputs) / sizeof(kInputs[0]);
 constexpr size_t kMaxDescriptorBytes = 256;
@@ -161,9 +158,7 @@ constexpr bool validatePenDescriptor(const uint8_t *data, size_t len)
       if (depth != 2 || !id || group == kInputCount) return false;
       const Input &input = kInputs[group++];
       const bool padding = input.usages[0] == 0;
-      // One Usage may cover several fields (the Button row declares usage 2
-      // with count 2; HID applies it to the first and increments the rest).
-      if (padding ? used != 0 : !used || used > input.count) return false;
+      if (used != (padding ? 0 : input.count)) return false;
       if (size != input.bits || count != input.count || min != input.min || max != input.max ||
           unit != input.unit || v != (padding ? kPadding : kAbsolute)) return false;
       for (size_t u = 0; u < used; ++u)
@@ -272,18 +267,12 @@ inline bool decodePenReport(const uint8_t *data, size_t len, PenSample &out)
   return true;
 }
 
-// HOGP 1.0 §4.8.1: the Report Reference supplies the ID and type separately
-// from the ATT notification. The Focus Pen (M80p, product 0x4d80) Report Map
-// (pinned reference pen.cpp): report 5 carries the tip pressure — 15 bytes
-// including the ID, LE16 at +1, accepted range 0..kPressureMax; the remaining
-// 12 bytes are reserved and not decoded (no invented tilt/position fields).
-// Report 2 carries the barrel usage byte — 2 bytes including the ID: 0x4e is
-// the first (lower) barrel, 0x4b the second (upper), 0 none. P81c's 0x6e
-// squeeze belongs to another product and is rejected here.
+// IOHID buffers start with the report ID. Only the first LE16 after ID 5
+// is pressure. The remaining 12 bytes are opaque.
 constexpr uint8_t kInputReport = 1, kAttNotification = 0x1b;
 constexpr uint8_t kPressureReportId = 5, kButtonsReportId = 2;
 constexpr size_t kPressureReportBytes = 15, kButtonsReportBytes = 2;
-constexpr size_t kAttHeaderBytes = 3;   // opcode, value handle LE16, report ID
+constexpr size_t kAttHeaderBytes = 3;   // opcode, value handle LE16
 constexpr uint8_t kBarrelLowerUsage = 0x4e, kBarrelUpperUsage = 0x4b;
 constexpr uint8_t kBarrelLower = 1u << 0, kBarrelUpper = 1u << 1;
 
@@ -298,31 +287,85 @@ inline bool hogpHeader(const HogpReport &report, const uint8_t *data, size_t len
          data[0] == kAttNotification && le16(data + 1) == report.handle && data[3] == report.id;
 }
 
-// BLE report 5 -> the tip pressure (0..kPressureMax; larger is rejected).
-inline bool decodePressureNotification(const HogpReport &report, const uint8_t *data, size_t len, int32_t &pressure)
+enum class PenModel : uint8_t { M80p, P81C, unknown };
+
+struct PenSpec {
+  PenModel model;
+  uint16_t vid, pid, pressureMax;
+  uint8_t lower, upper;
+};
+
+constexpr PenSpec kPens[] = {
+  {PenModel::M80p, 0x0022, 0x4d80, 8191, kBarrelLowerUsage, kBarrelUpperUsage},
+  {PenModel::P81C, 0x0022, 0x5081, 16383, 0x6e, 0},
+};
+
+constexpr PenModel penModel(uint16_t vid, uint16_t pid)
 {
-  if (!hogpHeader(report, data, len, kPressureReportBytes)) return false;
-  const int32_t value = le16(data + 4);
-  if (value > kPressureMax) return false;
-  pressure = value;
+  for (const auto &spec : kPens)
+    if (spec.vid == vid && spec.pid == pid) return spec.model;
+  return PenModel::unknown;
+}
+
+constexpr const PenSpec *penSpec(PenModel model)
+{
+  for (const auto &spec : kPens)
+    if (spec.model == model) return &spec;
+  return nullptr;
+}
+
+inline bool decodePressureReport(PenModel model, const uint8_t *data, size_t len, int32_t *pressure)
+{
+  const auto *spec = penSpec(model);
+  if (!spec || !pressure || !data || len != kPressureReportBytes || data[0] != kPressureReportId) return false;
+  const int32_t raw = le16(data + 1);
+  if (raw > spec->pressureMax) return false;
+  *pressure = (raw * kPressureMax + spec->pressureMax / 2) / spec->pressureMax;
   return true;
 }
 
-// BLE report 2 -> the raw barrel bits (kBarrelLower / kBarrelUpper).
+inline bool decodeButtonsReport(PenModel model, const uint8_t *data, size_t len, uint8_t *barrels)
+{
+  const auto *spec = penSpec(model);
+  if (!spec || !barrels || !data || len != kButtonsReportBytes || data[0] != kButtonsReportId) return false;
+  if (!data[1]) *barrels = 0;
+  else if (data[1] == spec->lower) *barrels = kBarrelLower;
+  else if (data[1] == spec->upper) *barrels = kBarrelUpper;
+  else return false;
+  return true;
+}
+
+inline bool decodePressureNotification(PenModel model, const HogpReport &report, const uint8_t *data,
+                                       size_t len, int32_t &pressure)
+{
+  return hogpHeader(report, data, len, kPressureReportBytes) &&
+         decodePressureReport(model, data + kAttHeaderBytes, kPressureReportBytes, &pressure);
+}
+
+inline bool decodeButtonsNotification(PenModel model, const HogpReport &report, const uint8_t *data,
+                                      size_t len, uint8_t &barrels)
+{
+  return hogpHeader(report, data, len, kButtonsReportBytes) &&
+         decodeButtonsReport(model, data + kAttHeaderBytes, kButtonsReportBytes, &barrels);
+}
+
+// Preserve the original M80p API in native units. Nearest scaling above
+// produces 2*raw or 2*raw+1, so the inverse is exact.
+inline bool decodePressureNotification(const HogpReport &report, const uint8_t *data, size_t len, int32_t &pressure)
+{
+  if (!decodePressureNotification(PenModel::M80p, report, data, len, pressure)) return false;
+  pressure /= 2;
+  return true;
+}
+
 inline bool decodeButtonsNotification(const HogpReport &report, const uint8_t *data, size_t len, uint8_t &barrels)
 {
-  if (!hogpHeader(report, data, len, kButtonsReportBytes)) return false;
-  switch (data[4]) {
-  case 0: barrels = 0; return true;
-  case kBarrelLowerUsage: barrels = kBarrelLower; return true;
-  case kBarrelUpperUsage: barrels = kBarrelUpper; return true;
-  default: return false;
-  }
+  return decodeButtonsNotification(PenModel::M80p, report, data, len, barrels);
 }
 
 // --- NT36532E type-29 pen frames -----------------------------------------------------------
 // A type-29 packet carries raw mutual-capacitance matrices plus metadata, not
-// coordinates: the solver (stage 3, private M80p calibration) turns the four
+// coordinates: StylusSolver.h turns the four
 // arrays into the point and tilt. Layout and checks follow the pinned reference
 // decoder (nvt_stylus_frame.cpp) for this panel's geometry: 60 x 40 main-touch
 // planes, 12 x 40 and 60 x 8 pen planes, four 480-element signed LE16 arrays,
@@ -418,10 +461,22 @@ inline bool parseStylusFrame(const uint8_t *p, size_t len, StylusFrameInfo &out)
   return true;
 }
 
+// Integer coordinates only. Missing or non-finite source values must be
+// represented by valid=false before conversion to panel pixels.
+struct PenPoint {
+  PanelPoint point{};
+  int32_t tiltX = 0, tiltY = 0;
+  bool valid = false;
+};
+
 struct PenUpdate {
-  bool hasReport = false;
-  bool cancelTouches = false;  // cancel and release forwarded contacts before the pen report
-  uint8_t report[kPenReportBytes] = {};
+  // Dispatch in index order. advance() emits at most one combined expiry
+  // report, then the incoming event can emit one more (including re-entry).
+  static constexpr unsigned kCapacity = 2;
+  uint8_t reports[kCapacity][kPenReportBytes] = {};
+  uint8_t reportCount = 0;
+  bool overflow = false;
+  bool cancelTouches = false;  // release forwarded contacts before dispatch
 };
 
 // Feed host receipt timestamps from a single monotonic clock, in milliseconds.
@@ -434,17 +489,29 @@ struct PenUpdate {
 // poll() handles silence; disconnect() releases the pen and clears all caches.
 class PenFusion {
 public:
-  explicit PenFusion(uint64_t maxAgeMs, uint32_t rotation = 0)
-    : maxAgeMs_(maxAgeMs ? maxAgeMs : 1), rotation_(rotation) {}
+  explicit PenFusion(uint64_t maxAgeMs, uint32_t rotation = 0, PenModel model = PenModel::M80p)
+    : maxAgeMs_(maxAgeMs ? maxAgeMs : 1), rotation_(rotation), model_(model) {}
 
-  // The point is the type-29 solver's output for this frame (stage 3 owns the
-  // solver; stage 1 feeds the validated raw frame and its point here).
+  // Compatibility path for a transport frame and an already solved position.
   PenUpdate panelFrame(uint64_t now, const uint8_t *frame, size_t len, uint32_t payloadBytes, PanelPoint point)
   {
+    StylusFrameInfo info;
+    if (!frame || len != kTransportBytes + payloadBytes ||
+        !parseStylusFrame(frame + kTransportBytes, payloadBytes, info)) return poll(now);
+    return matrixFrame(now, {point, 0, 0, true});
+  }
+
+  // A rejected solution never refreshes proximity or consumes queued force.
+  PenUpdate matrixFrame(uint64_t now, PenPoint solution)
+  {
     PenUpdate out;
-    if (!advance(now, out) || len != kTransportBytes + payloadBytes || !parseStylusFrame(frame + kTransportBytes, payloadBytes, scratch_))
-      return out;
-    point_ = point;
+    const PanelPoint p = solution.point;
+    if (!advance(now, out) || !solution.valid || p.x < 0 || p.x > kXMax || p.y < 0 || p.y > kYMax ||
+        solution.tiltX < -kTiltMax || solution.tiltX > kTiltMax ||
+        solution.tiltY < -kTiltMax || solution.tiltY > kTiltMax) return out;
+    point_ = p;
+    tiltX_ = solution.tiltX;
+    tiltY_ = solution.tiltY;
     havePoint_ = true;
     pointTime_ = now;
     emitFrame(out);
@@ -457,7 +524,7 @@ public:
   {
     PenUpdate out;
     int32_t value = 0;
-    if (!advance(now, out) || !decodePressureNotification(report, data, len, value)) return out;
+    if (!advance(now, out) || !decodePressureNotification(model_, report, data, len, value)) return out;
     if (haveLastPressure_ && now < lastPressureMs_) return out;
     haveLastPressure_ = true;
     lastPressureMs_ = now;
@@ -477,7 +544,7 @@ public:
   {
     PenUpdate out;
     uint8_t barrels = 0;
-    if (!advance(now, out) || !decodeButtonsNotification(report, data, len, barrels)) return out;
+    if (!advance(now, out) || !decodeButtonsNotification(model_, report, data, len, barrels)) return out;
     barrels_ = barrels;
     haveButtons_ = true;
     buttonsTime_ = now;
@@ -505,8 +572,9 @@ public:
   }
 
   // Call for each validated touch snapshot, including palms and the empty
-  // snapshot. After range exit, require a fresh all-up frame before forwarding
-  // further contacts so a resting finger or palm cannot become a new touch.
+  // snapshot. Do not skip forwardTouches(0). After range exit, require
+  // a fresh all-up frame before forwarding further contacts so a resting
+  // finger or palm cannot become a new touch.
   bool forwardTouches(unsigned contacts)
   {
     if (!touchBlocked_) return true;
@@ -522,14 +590,20 @@ private:
     if (now < now_) return false;
     now_ = now;
     if (havePoint_ && now - pointTime_ >= maxAgeMs_) havePoint_ = false;
-    if (haveButtons_ && now - buttonsTime_ >= maxAgeMs_) haveButtons_ = false;
+    bool changed = false;
+    if (haveButtons_ && now - buttonsTime_ >= maxAgeMs_) {
+      changed = barrels_ != 0;
+      barrels_ = 0;
+      haveButtons_ = false;
+    }
     // The tip releases as soon as its force goes stale; the coordinates'
     // staleness ends the whole range.
     if (inRange_ && pressure_ && now - pressureTime_ >= maxAgeMs_) {
       pressure_ = 0;
-      emit({point_, current()}, out);
+      changed = true;
     }
     if (inRange_ && !havePoint_) endRange(out);
+    else if (inRange_ && changed) emit({point_, current()}, out);
     return true;
   }
 
@@ -549,14 +623,14 @@ private:
     return pressure_;
   }
 
-  PenAxes current()
+  PenAxes current() const
   {
     PenAxes a;
     a.flags = kInRange;
-    if (!haveButtons_) barrels_ = 0;
+    a.tiltX = tiltX_;
+    a.tiltY = tiltY_;
     if (barrels_ & kBarrelLower) a.flags |= kBarrel;      // first (lower) barrel
     a.buttons = (barrels_ & kBarrelUpper) ? 1 : 0;        // second (upper): Button usage 2
-    if (pressure_ && now_ - pressureTime_ >= maxAgeMs_) pressure_ = 0;   // the freshness cap
     a.pressure = pressure_;
     if (a.pressure > 0) a.flags |= kTip;
     return a;
@@ -564,7 +638,12 @@ private:
 
   void emit(PenSample sample, PenUpdate &out) const
   {
-    out.hasReport = packPenReport(sample, rotation_, out.report, sizeof out.report);
+    if (out.reportCount >= PenUpdate::kCapacity) {
+      out.overflow = true;
+      return;
+    }
+    auto &report = out.reports[out.reportCount];
+    if (packPenReport(sample, rotation_, report, sizeof report)) ++out.reportCount;
   }
 
   void emitFrame(PenUpdate &out)
@@ -587,12 +666,13 @@ private:
 
   const uint64_t maxAgeMs_;
   const uint32_t rotation_;
+  const PenModel model_;
   uint64_t now_ = 0, pointTime_ = 0, buttonsTime_ = 0, lastPressureMs_ = 0;
   int32_t pressureQueue_[kPressureQueue] = {};
   uint64_t pressureTimes_[kPressureQueue] = {};
   size_t pressureHead_ = 0, pressureCount_ = 0;
   PanelPoint point_;
-  StylusFrameInfo scratch_;
+  int32_t tiltX_ = 0, tiltY_ = 0;
   int32_t pressure_ = 0;
   uint64_t pressureTime_ = 0;
   uint8_t barrels_ = 0;

@@ -42,7 +42,7 @@ static bool samePoint(PanelPoint a, PanelPoint b)
 static void testDescriptor()
 {
   // Independent HID 1.11 fixture for the input layout: the reference contract's
-  // field set (pressure 8191, tilt +-60, Button-page second barrel). Check
+  // field set (pressure 16383, tilt +-60, Button-page second barrel). Check
   // usage IDs against Apple's SDK on macOS and fixed HID Usage Tables values
   // elsewhere.
   constexpr uint8_t expected[] = {
@@ -57,15 +57,19 @@ static void testDescriptor()
     0x09, kHIDUsage_GD_Y,
     0x15, 0, 0x26, 0x57, 0x08, 0x65, 0, 0x75, 16, 0x95, 1, 0x81, 2,
     0x05, kHIDPage_Digitizer, 0x09, kHIDUsage_Dig_TipPressure,
-    0x15, 0, 0x26, 0xff, 0x1f, 0x65, 0, 0x75, 16, 0x95, 1, 0x81, 2,
+    0x15, 0, 0x26, 0xff, 0x3f, 0x65, 0, 0x75, 16, 0x95, 1, 0x81, 2,
     0x09, kHIDUsage_Dig_XTilt, 0x09, kHIDUsage_Dig_YTilt,
     0x15, 0xc4, 0x25, 60, 0x65, 0x14, 0x75, 8, 0x95, 2, 0x81, 2,
     0x05, kHIDPage_Button, 0x09, 2,
-    0x15, 0, 0x25, 2, 0x65, 0, 0x75, 1, 0x95, 2, 0x81, 2,
-    0x15, 0, 0x25, 1, 0x65, 0, 0x75, 1, 0x95, 6, 0x81, 3,
+    0x15, 0, 0x25, 1, 0x65, 0, 0x75, 1, 0x95, 1, 0x81, 2,
+    0x15, 0, 0x25, 1, 0x65, 0, 0x75, 1, 0x95, 7, 0x81, 3,
     0xc0, 0xc0,
   };
   const auto d = makePenDescriptor();
+  static_assert(kPenReportBytes == 11);
+  auto badButton = d;
+  badButton.bytes[118] = 2;  // one bit cannot represent logical maximum 2
+  CHECK(!validatePenDescriptor(badButton.bytes, badButton.length));
   CHECK(d.length == sizeof expected);
   CHECK(std::equal(std::begin(expected), std::end(expected), d.bytes));
   CHECK(validatePenDescriptor(expected, sizeof expected));
@@ -113,8 +117,8 @@ using HidBytes = std::array<uint8_t, kPenReportBytes>;
 
 static void testPenReports()
 {
-  const PenSample sample{{3199, 2135}, {0x1f, 1, 8191, -60, 60}};
-  constexpr HidBytes expected{1, 0x1f, 0x7f, 0x0c, 0x57, 0x08, 0xff, 0x1f, 0xc4, 0x3c, 1};
+  const PenSample sample{{3199, 2135}, {0x1f, 1, 16383, -60, 60}};
+  constexpr HidBytes expected{1, 0x1f, 0x7f, 0x0c, 0x57, 0x08, 0xff, 0x3f, 0xc4, 0x3c, 1};
   HidBytes packed{};
   CHECK(packPenReport(sample, 0, packed.data(), packed.size()));
   CHECK(packed == expected);
@@ -141,7 +145,7 @@ static void testPenReports()
     {1, 0x30, 0, 0, 0, 0, 0, 0, 0, 0, 0},
     {1, 0x10, 0x80, 0x0c, 0, 0, 0, 0, 0, 0, 0},
     {1, 0x10, 0, 0, 0x58, 0x08, 0, 0, 0, 0, 0},
-    {1, 0x11, 0, 0, 0, 0, 0, 0x20, 0, 0, 0},
+    {1, 0x11, 0, 0, 0, 0, 0, 0x40, 0, 0, 0},
     {1, 0x10, 0, 0, 0, 0, 1, 0, 0, 0, 0},
     {1, 0x10, 0, 0, 0, 0, 0, 0, 0x3d, 0, 0},
     {1, 0x10, 0, 0, 0, 0, 0, 0, 0, 0xc3, 0},
@@ -183,7 +187,7 @@ static void testRotation()
       PenSample out;
       CHECK(decodePenReport(packet.data(), packet.size(), out));
       CHECK(samePoint(out.point, expected[r][i]));
-      CHECK(sameAxes(out.axes, {0x11, 0, 8191, tilt[r][0], tilt[r][1]}));
+      CHECK(sameAxes(out.axes, {0x11, 0, 16383, tilt[r][0], tilt[r][1]}));
     }
   }
   const auto fallback = mapPen({inputs[4], {0x11, 0, low, low, high}}, 45);
@@ -227,9 +231,9 @@ static void testBle()
   CHECK(decodePressureNotification(pressureReport, down.data(), down.size(), pressure));
   CHECK(pressure == 564);
   CHECK(decodePressureNotification(pressureReport, pressurePacket(0).data(), kPressureBytes, pressure) && pressure == 0);
-  CHECK(decodePressureNotification(pressureReport, pressurePacket(kPressureMax).data(), kPressureBytes, pressure) &&
-        pressure == kPressureMax);
-  CHECK(!decodePressureNotification(pressureReport, pressurePacket(kPressureMax + 1).data(), kPressureBytes, pressure));
+  CHECK(decodePressureNotification(pressureReport, pressurePacket(8191).data(), kPressureBytes, pressure) &&
+        pressure == 8191);
+  CHECK(!decodePressureNotification(pressureReport, pressurePacket(8191 + 1).data(), kPressureBytes, pressure));
   CHECK(decodePressureNotification(pressureReport, pressurePacket(10, 0xee).data(), kPressureBytes, pressure) &&
         pressure == 10);   // the reserved bytes carry anything
   CHECK(!decodePressureNotification(pressureReport, nullptr, kPressureBytes, pressure));
@@ -321,15 +325,66 @@ static FrameBytes stylusFrame()
   return f;
 }
 
-static void expectPen(const PenUpdate &update, PanelPoint point, const PenAxes &axes, bool cancel = false)
+static void expectReport(const PenUpdate &update, unsigned index, PanelPoint point, const PenAxes &axes)
 {
   PenSample out;
-  CHECK(update.hasReport && update.cancelTouches == cancel);
-  CHECK(decodePenReport(update.report, sizeof update.report, out));
+  const auto &report = update.reports[index];
+  CHECK(decodePenReport(report, sizeof report, out));
   CHECK(samePoint(out.point, point) && sameAxes(out.axes, axes));
 }
 
-static void expectQuiet(const PenUpdate &update) { CHECK(!update.hasReport && !update.cancelTouches); }
+static void expectPen(const PenUpdate &update, PanelPoint point, const PenAxes &axes, bool cancel = false)
+{
+  CHECK(!update.overflow && update.reportCount == 1 && update.cancelTouches == cancel);
+  expectReport(update, 0, point, axes);
+}
+
+static void expectQuiet(const PenUpdate &update)
+{
+  CHECK(!update.overflow && !update.reportCount && !update.cancelTouches);
+}
+
+static void testNoPollExpiry()
+{
+  constexpr PenPoint point{{100, 200}, 3, -7, true};
+  constexpr PenAxes hover{kInRange, 0, 0, 3, -7};
+  struct Case { PenModel model; uint8_t usage; PenAxes held; };
+  constexpr Case cases[] = {
+    {PenModel::M80p, 0x4e, {kInRange | kBarrel, 0, 0, 3, -7}},
+    {PenModel::M80p, 0x4b, {kInRange, 1, 0, 3, -7}},
+    {PenModel::P81C, 0x6e, {kInRange | kBarrel, 0, 0, 3, -7}},
+  };
+  for (const auto &c : cases) {
+    PenFusion f(10, 0, c.model);
+    const auto packet = buttonsPacket(c.usage);
+    expectPen(f.matrixFrame(0, point), point.point, hover, true);
+    expectPen(f.buttons(1, buttonsReport, packet.data(), packet.size()), point.point, c.held);
+    expectPen(f.matrixFrame(9, point), point.point, c.held);
+    const auto repeat = f.buttons(12, buttonsReport, packet.data(), packet.size());
+    CHECK(!repeat.overflow && repeat.reportCount == 2 && !repeat.cancelTouches);
+    expectReport(repeat, 0, point.point, hover);
+    expectReport(repeat, 1, point.point, c.held);
+    expectQuiet(f.poll(12));
+  }
+
+  // Force and button expire together, immediately followed by disconnect.
+  PenFusion f(10);
+  const auto force = pressurePacket(100), lower = buttonsPacket(0x4e);
+  expectQuiet(f.pressure(0, pressureReport, force.data(), force.size()));
+  expectQuiet(f.buttons(0, buttonsReport, lower.data(), lower.size()));
+  expectPen(f.matrixFrame(1, point), point.point, {kInRange | kTip | kBarrel, 0, 200, 3, -7}, true);
+  const auto exit = f.disconnect(10);
+  CHECK(!exit.overflow && exit.reportCount == 2 && !exit.cancelTouches);
+  expectReport(exit, 0, point.point, hover);
+  expectReport(exit, 1, point.point, {});
+
+  // Expired proximity and a new point in one call must retain both positions.
+  expectPen(f.matrixFrame(11, point), point.point, hover, true);
+  const auto entry = f.matrixFrame(21, {{9, 8}, 0, 0, true});
+  CHECK(!entry.overflow && entry.reportCount == 2 && entry.cancelTouches);
+  expectReport(entry, 0, point.point, {});
+  expectReport(entry, 1, {9, 8}, {kInRange, 0, 0, 0, 0});
+}
 
 static void testHandoff()
 {
@@ -360,15 +415,15 @@ static void testHandoff()
   const auto force = pressurePacket(564);
   expectQuiet(model.pressure(11, pressureReport, force.data(), force.size()));
   expectPen(model.panelFrame(12, frame.data(), frame.size(), payloadBytes, {15, 96}), {15, 96},
-            {kTip | kInRange, 0, 564, 0, 0});
+            {kTip | kInRange, 0, 1128, 0, 0});
   // Report 2 publishes immediately with the still-fresh pressure. The lower
   // usage is the first barrel (the digitizer BarrelSwitch), the upper one rides
   // the Button-page bit.
   const auto barrelDown = buttonsPacket(kBarrelLowerUsage), barrelUp = buttonsPacket(kBarrelUpperUsage);
   expectPen(model.buttons(13, buttonsReport, barrelDown.data(), barrelDown.size()), {15, 96},
-            {kTip | kBarrel | kInRange, 0, 564, 0, 0});
+            {kTip | kBarrel | kInRange, 0, 1128, 0, 0});
   expectPen(model.buttons(14, buttonsReport, barrelUp.data(), barrelUp.size()), {15, 96},
-            {kTip | kInRange, 1, 564, 0, 0});
+            {kTip | kInRange, 1, 1128, 0, 0});
   // Touches stay blocked while the pen is in range; the range ends when the
   // coordinates go stale, and the release zeroes tip, barrels and pressure.
   CHECK(touchFrame(2).count == 0 && touchFrame(0).count == 0 && touchFrame(2).count == 0);
@@ -392,13 +447,13 @@ static void testHandoff()
     expectQuiet(queue.pressure(uint64_t(v), pressureReport, packet.data(), packet.size()));
   }
   expectPen(queue.panelFrame(12, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
-            {kTip | kInRange, 0, 2, 0, 0}, true);
+            {kTip | kInRange, 0, 4, 0, 0}, true);
   expectPen(queue.panelFrame(13, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
-            {kTip | kInRange, 0, 3, 0, 0});
+            {kTip | kInRange, 0, 6, 0, 0});
   const auto tooBig = pressurePacket(kPressureMax + 1);
   expectQuiet(queue.pressure(14, pressureReport, tooBig.data(), tooBig.size()));
   expectPen(queue.panelFrame(15, frame.data(), frame.size(), payloadBytes, {1, 1}), {1, 1},
-            {kTip | kInRange, 0, 4, 0, 0});
+            {kTip | kInRange, 0, 8, 0, 0});
 }
 
 static void testExpiry()
@@ -412,7 +467,7 @@ static void testExpiry()
     return m.pressure(now, pressureReport, packet.data(), packet.size());
   };
   constexpr PanelPoint rotated{3199, 0};
-  constexpr PenAxes tipDown{kTip | kInRange, 0, 564, 0, 0};
+  constexpr PenAxes tipDown{kTip | kInRange, 0, 1128, 0, 0};
   constexpr PenAxes hover{kInRange, 0, 0, 0, 0};
   // The BLE sample arrives first and starts nothing until a matrix frame consumes it.
   PenFusion model(20, 90);
@@ -528,12 +583,105 @@ static void testStylusFrame()
   }
 }
 
+static void testModels()
+{
+  CHECK(penModel(0x22, 0x4d80) == PenModel::M80p);
+  CHECK(penModel(0x22, 0x5081) == PenModel::P81C);
+  CHECK(penModel(0, 0x5081) == PenModel::unknown && penModel(0x22, 0) == PenModel::unknown);
+  for (PenModel model : {PenModel::M80p, PenModel::P81C}) {
+    const bool pro = model == PenModel::P81C;
+    const int32_t limit = pro ? 16383 : 8191;
+    auto packet = pressurePacket(0, 0xab);
+    auto *raw = packet.data() + 3;
+    int32_t value = -1;
+    for (int32_t i = 0; i <= limit; ++i) {
+      writeLe(raw + 1, i, 2);
+      const int32_t expected = pro ? i : 2 * i + (i >= 4096);
+      CHECK(decodePressureReport(model, raw, 15, &value) && value == expected);
+      CHECK(decodePressureNotification(model, pressureReport, packet.data(), packet.size(), value) &&
+            value == expected);
+      if (!pro) CHECK(decodePressureNotification(pressureReport, packet.data(), packet.size(), value) && value == i);
+    }
+    writeLe(raw + 1, limit + 1, 2);
+    CHECK(!decodePressureReport(model, raw, 15, &value));
+    CHECK(!decodePressureNotification(model, pressureReport, packet.data(), packet.size(), value));
+    writeLe(raw + 1, 0, 2);
+    CHECK(!decodePressureReport(model, raw, 14, &value));
+    CHECK(!decodePressureReport(model, raw, 16, &value));
+    CHECK(!decodePressureReport(model, raw, 15, nullptr));
+    CHECK(!decodePressureReport(PenModel::unknown, raw, 15, &value));
+    raw[0] = 2;
+    CHECK(!decodePressureReport(model, raw, 15, &value));
+    CHECK(!decodePressureNotification(model, buttonsReport, packet.data(), packet.size(), value));
+    uint8_t barrels = 0;
+    for (unsigned usage = 0; usage <= 255; ++usage) {
+      auto b = buttonsPacket(uint8_t(usage));
+      const bool ok = !usage || (pro ? usage == 0x6e : usage == 0x4e || usage == 0x4b);
+      barrels = 0xff;
+      CHECK(decodeButtonsReport(model, b.data() + 3, 2, &barrels) == ok);
+      CHECK(barrels == (!ok ? 0xff : !usage ? 0 : usage == 0x4b ? kBarrelUpper : kBarrelLower));
+      CHECK(decodeButtonsNotification(model, buttonsReport, b.data(), b.size(), barrels) == ok);
+    }
+    uint8_t b[] = {5, 0};
+    CHECK(!decodeButtonsReport(model, b, 2, &barrels));
+    b[0] = 2;
+    CHECK(!decodeButtonsReport(model, b, 1, &barrels));
+    CHECK(!decodeButtonsReport(model, b, 3, &barrels));
+    CHECK(!decodeButtonsReport(model, b, 2, nullptr));
+  }
+}
+
+static void testMatrixFusion()
+{
+  constexpr PanelPoint expected[] = {{800, 500}, {2450, 534}, {2399, 1635}, {749, 1601}};
+  constexpr int32_t tilt[][2] = {{-33, 60}, {-60, -33}, {33, -60}, {60, 33}};
+  const PenPoint point{{800, 500}, -33, 60, true};
+  PenFusion legacy(10);
+  const auto upper = buttonsPacket(0x4b);
+  expectQuiet(legacy.buttons(0, buttonsReport, upper.data(), upper.size()));
+  expectPen(legacy.matrixFrame(1, point), point.point, {kInRange, 1, 0, -33, 60}, true);
+  expectPen(legacy.poll(10), point.point, {kInRange, 0, 0, -33, 60});
+  expectPen(legacy.poll(11), point.point, {});
+  const auto down = buttonsPacket(0x6e), hover = pressurePacket(0), force = pressurePacket(16000);
+  for (unsigned r = 0; r < 4; ++r) {
+    PenFusion f(10, r * 90, PenModel::P81C);
+    const PenAxes up{kInRange, 0, 0, tilt[r][0], tilt[r][1]};
+    expectQuiet(f.pressure(0, pressureReport, hover.data(), hover.size()));
+    expectPen(f.matrixFrame(1, point), expected[r], up, true);
+    expectPen(f.buttons(2, buttonsReport, down.data(), down.size()), expected[r],
+              {kInRange | kBarrel, 0, 0, tilt[r][0], tilt[r][1]});
+    expectQuiet(f.pressure(4, pressureReport, force.data(), force.size()));
+    const PenPoint bad[] = {{}, {{-1, 0}, 0, 0, true}, {{0, -1}, 0, 0, true},
+                            {{3200, 0}, 0, 0, true}, {{0, 2136}, 0, 0, true}, {{0, 0}, 61, 0, true}};
+    for (auto p : bad) expectQuiet(f.matrixFrame(5, p));
+    expectPen(f.matrixFrame(6, point), expected[r], {kInRange | kBarrel | kTip, 0, 16000, tilt[r][0], tilt[r][1]});
+    expectQuiet(f.poll(11));
+    expectPen(f.poll(12), expected[r], {kInRange | kTip, 0, 16000, tilt[r][0], tilt[r][1]});
+    expectQuiet(f.poll(13));
+    const auto disconnected = f.disconnect(14);
+    CHECK(!disconnected.overflow && disconnected.reportCount == 2 && !disconnected.cancelTouches);
+    expectReport(disconnected, 0, expected[r], up);
+    expectReport(disconnected, 1, expected[r], {});
+    CHECK(!f.forwardTouches(1));
+    expectPen(f.matrixFrame(15, point), expected[r], up, true);
+    CHECK(!f.forwardTouches(0));
+    expectQuiet(f.matrixFrame(24, {}));
+    expectPen(f.poll(25), expected[r], {});
+    CHECK(!f.forwardTouches(1));
+    CHECK(!f.forwardTouches(0));
+    CHECK(f.forwardTouches(1));
+  }
+}
+
 int main()
 {
   testDescriptor();
   testPenReports();
   testRotation();
   testBle();
+  testModels();
+  testMatrixFusion();
+  testNoPollExpiry();
   testStylusFrame();
   testHandoff();
   testExpiry();
