@@ -63,7 +63,7 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 | 操作 | Android 用户数据 | macOS Data | 写入范围 |
 |---|---|---|---|
-| 同一构建下的兼容项目升级（如在 `26C62` 上从 `1.4.0` 升至 `2.0.0`） | **保留** | **保留** | 主要更新 FAT32 ESP 上的 `BOOT.BIN`、`UniXNU.efi`、`VERSION` 和固件清单，保持 LUN0 分区布局不变。 |
+| 同一构建下的兼容项目升级（如在 `26C62` 上从 `2.0.0` 或 `1.4.0` 升至 `2.1.0`） | **保留** | **保留** | 主要更新 FAT32 ESP 上的 `BOOT.BIN`、`UniXNU.efi`、`VERSION` 和固件清单，保持 LUN0 分区布局不变。 |
 | 跨构建升级 macOS（仅限主机 `tools/install update`） | **保留** | **保留** | 替换 APFS 的 `System` 和 `Preboot` 卷并更新 ESP，保留 `Data`、`VM` 和 LUN0 分区布局。 |
 | 只重装 macOS | **保留**（如有 Linux 也保留） | **清空** | 在 `macos` 分区重新写入全新的 macOS。 |
 | 全新安装 | **清空** | **清空** | 重新分区，擦除 Android 的 `userdata` 和 `metadata`，移除已有的 macOS 和 Linux 分区及其数据。 |

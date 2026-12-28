@@ -5,6 +5,26 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.1.0
+
+2026-12-28 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+On the same `26C62` build with a matching system and boot hook, [upgrade in place](docs/INSTALL.en.md#upgrade) from 2.0.0 or 1.4.0 to 2.1.0. Updating the ESP files preserves the macOS APFS `Data` volume, Android user data and the LUN0 partition layout. Back up both systems independently first. Use host inspection for older installations without a matching scan.
+
+### Display scaling (#28)
+
+- Sm8750Dpu now supports QSEED4 hardware scaling on full-panel splits with either two VIG pipes (VIG0 + VIG1 at 1600 pixels each, feeding LM0 + LM1) or four. The driver publishes scaling readiness before entering service and allows MISR reads through sysctl only once serving. Cold wake reloads scaler coefficients only with an active CTL.
+- The BOE `p81 35-02-0b` tablet (OS4.0.6.0) booted directly into the saved `1280×854 @ 2×` mode (2560×1708 UBWC) that previously froze the display. All five HiDPI modes worked during live switching (250% 2560×1708, 225% 2844×1898, 200% 3200×2136, 175% 3658×2442, 150% 4266×2848). Each reported `sm8750-dpu-scale-ready=Yes`, `result=shown` and `frames-copied=0`, with zero underruns, decode errors, SMMU faults or latch timeouts. Physical CSOT `42-02-0a` testing and visual checks after cold wake while scaled remain pending.
+
+### PianoStatus (#25, #29)
+
+- Menu bar metrics use tighter, symmetric spacing. The GPU readout identifies the frequency ceiling (e.g. “Uncapped · Max 1100 MHz”). The Liquid Glass popover now has Overview, Power and Hardware tabs with a shared pending-boot banner. Overview and Power keep the 80%, 85%, 100% and Bypass presets in sync and hide redundant captions once the driver confirms a standard setting.
+- Adaptive shading reduces background text bleed-through. Empty values and idle interfaces disappear, and the entire view scrolls in short windows. Labels now read “Est. system” and “Most active”, and memory pressure colors agree across views. Five native `arm64e` suites passed. Device captures covered all three tabs over wallpaper and System Settings.
+
+### Upgrade guides (#26)
+
+- Both languages distinguish data-preserving updates from fresh installation, reinstallation and stock restore, detailing the effects on user data and partitions for both systems.
+
 ## 2.0.0
 
 2026-12-28 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

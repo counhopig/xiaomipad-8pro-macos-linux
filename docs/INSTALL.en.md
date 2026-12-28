@@ -63,7 +63,7 @@ The old host path disconnected during a roughly 21 GiB sparse transfer after era
 
 | Operation | Android user data | macOS Data | What changes |
 |---|---|---|---|
-| Compatible project update on the same build (e.g. `1.4.0` → `2.0.0` on `26C62`) | **Kept** | **Kept** | Primarily updates `BOOT.BIN`, `UniXNU.efi`, `VERSION` and the firmware inventory on the FAT32 ESP. Preserves the LUN0 partition layout. |
+| Compatible project update on the same build (e.g. `2.0.0` or `1.4.0` → `2.1.0` on `26C62`) | **Kept** | **Kept** | Primarily updates `BOOT.BIN`, `UniXNU.efi`, `VERSION` and the firmware inventory on the FAT32 ESP. Preserves the LUN0 partition layout. |
 | Upgrade to a different macOS build (host `tools/install update` only) | **Kept** | **Kept** | Replaces APFS `System` and `Preboot` and updates the ESP. Keeps `Data`, `VM` and the LUN0 partition layout. |
 | Reinstall macOS only | **Kept** (Linux too, if present) | **Erased** | Rewrites the `macos` partition with a fresh installation. |
 | Clean install | **Erased** | **Erased** | Creates a new partition layout, erases Android `userdata` and `metadata` and removes any existing macOS and Linux partitions and their data. |
