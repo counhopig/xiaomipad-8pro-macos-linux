@@ -152,8 +152,9 @@
 
 "app.quit" = "退出";
 "panel.net.ethernet" = "以太网";
-"panel.hw.gpu" = "用户上限 %@ · 可用最高 %@";
-"panel.hw.uncapped" = "未设置";
+"panel.hw.gpu.uncapped" = "未限频 · 最高 %@";
+"panel.hw.gpu.capped" = "用户限频 %u MHz · 最高 %@";
+"panel.hw.gpu.maxOnly" = "最高 %@";
 "panel.hw.driver" = "已注册驱动";
 "panel.hw.storage" = "文件系统估算";
 "panel.hw.reset" = "重置记录";

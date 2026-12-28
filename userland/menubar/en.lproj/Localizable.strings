@@ -152,8 +152,9 @@
 
 "app.quit" = "Quit";
 "panel.net.ethernet" = "Ethernet";
-"panel.hw.gpu" = "Cap %@ · Max %@";
-"panel.hw.uncapped" = "Unset";
+"panel.hw.gpu.uncapped" = "Uncapped · Max %@";
+"panel.hw.gpu.capped" = "User cap %u MHz · Max %@";
+"panel.hw.gpu.maxOnly" = "Max %@";
 "panel.hw.driver" = "Registered";
 "panel.hw.storage" = "FS estimate";
 "panel.hw.reset" = "Reset";

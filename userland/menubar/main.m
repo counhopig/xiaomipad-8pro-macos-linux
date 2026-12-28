@@ -805,6 +805,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     [NSApp activateIgnoringOtherApps:YES];
     [self.popover showRelativeToRect:btn.bounds ofView:btn preferredEdge:NSRectEdgeMinY];
     [self.popover.contentViewController.view.window makeKeyWindow];
+    [self.popover.contentViewController.view.window makeFirstResponder:nil];
 }
 
 - (void)stepLaunchOpenPopover:(NSTimer *)timer {

@@ -32,6 +32,18 @@ static BOOL isDarkAppearance(NSAppearance *appearance) {
     return [match isEqualToString:NSAppearanceNameDarkAqua];
 }
 
+static NSColor *accentForegroundColor(void) {
+    return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+        if (!isDarkAppearance(appearance)) return [NSColor controlAccentColor];
+        __block NSColor *accent;
+        [appearance performAsCurrentDrawingAppearance:^{
+            accent = [[NSColor controlAccentColor] colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+        }];
+        return [accent blendedColorWithFraction:0.40 ofColor:NSColor.whiteColor]
+            ?: [NSColor colorWithSRGBRed:0.42 green:0.74 blue:1.0 alpha:1.0];
+    }];
+}
+
 static NSColor *bentoCardFillColor(BOOL hovered) {
     NSAppearance *app = [NSAppearance currentDrawingAppearance] ?: [NSApp effectiveAppearance];
     BOOL dark = isDarkAppearance(app);
@@ -211,7 +223,7 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 - (instancetype)initWithFrame:(NSRect)frameRect symbolName:(NSString *)symbolName {
     self = [super initWithFrame:frameRect];
     if (!self) return nil;
-    _symbolView = makeSymbolView(symbolName, 15.5, NSFontWeightMedium, [NSColor controlAccentColor]);
+    _symbolView = makeSymbolView(symbolName, 15.5, NSFontWeightMedium, accentForegroundColor());
     _symbolView.frame = NSMakeRect(5.0, 5.0, frameRect.size.width - 10.0, frameRect.size.height - 10.0);
     [self addSubview:_symbolView];
     return self;
@@ -221,10 +233,11 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
     (void)dirtyRect;
     NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
     NSBezierPath *p = [NSBezierPath bezierPathWithRoundedRect:r xRadius:9.0 yRadius:9.0];
-    [[[NSColor controlAccentColor] colorWithAlphaComponent:0.16] setFill];
+    BOOL dark = isDarkAppearance(self.effectiveAppearance);
+    [[[NSColor controlAccentColor] colorWithAlphaComponent:(dark ? 0.22 : 0.16)] setFill];
     [p fill];
     p.lineWidth = 0.5;
-    [[[NSColor controlAccentColor] colorWithAlphaComponent:0.28] setStroke];
+    [[[NSColor controlAccentColor] colorWithAlphaComponent:(dark ? 0.36 : 0.28)] setStroke];
     [p stroke];
 }
 
@@ -424,7 +437,7 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
 
 - (void)setActiveHighlight:(BOOL)activeHighlight {
     _activeHighlight = activeHighlight;
-    _iconView.contentTintColor = activeHighlight ? [NSColor controlAccentColor] : [NSColor secondaryLabelColor];
+    _iconView.contentTintColor = activeHighlight ? accentForegroundColor() : [NSColor secondaryLabelColor];
     [self setNeedsDisplay:YES];
 }
 
@@ -452,12 +465,17 @@ static NSImageView *makeSymbolView(NSString *symbolName, CGFloat ptSize, NSFontW
     }
 }
 
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithOvalInRect:self.bounds] fill];
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     if (!_activeHighlight && !_hovered && !_pressed) return;
     NSBezierPath *p = [NSBezierPath bezierPathWithOvalInRect:NSInsetRect(self.bounds, 0.5, 0.5)];
     if (_activeHighlight) {
-        [[[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.28 : 0.18)] setFill];
+        CGFloat alpha = isDarkAppearance(self.effectiveAppearance) ? (_pressed ? 0.34 : 0.24) : (_pressed ? 0.28 : 0.18);
+        [[[NSColor controlAccentColor] colorWithAlphaComponent:alpha] setFill];
     } else {
         [[[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : 0.08)] setFill];
     }
@@ -565,6 +583,10 @@ typedef NS_ENUM(NSInteger, PianoPillStyle) {
     }
 }
 
+- (void)drawFocusRingMask {
+    [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:_cornerRadius yRadius:_cornerRadius] fill];
+}
+
 - (void)drawRect:(NSRect)dirtyRect {
     (void)dirtyRect;
     NSRect r = NSInsetRect(self.bounds, 0.5, 0.5);
@@ -585,11 +607,15 @@ typedef NS_ENUM(NSInteger, PianoPillStyle) {
             fill = [[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.82 : (hi ? 0.92 : 1.0))];
             fg = [NSColor whiteColor];
             break;
-        case PianoPillStyleAccentSubtle:
-            fill = [[NSColor controlAccentColor] colorWithAlphaComponent:(_pressed ? 0.26 : (hi ? 0.20 : 0.13))];
-            stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:0.25];
-            fg = [NSColor controlAccentColor];
+        case PianoPillStyleAccentSubtle: {
+            BOOL dark = isDarkAppearance(self.effectiveAppearance);
+            CGFloat alpha = dark ? (_pressed ? 0.36 : (hi ? 0.30 : 0.22))
+                                 : (_pressed ? 0.26 : (hi ? 0.20 : 0.13));
+            fill = [[NSColor controlAccentColor] colorWithAlphaComponent:alpha];
+            stroke = [[NSColor controlAccentColor] colorWithAlphaComponent:(dark ? 0.38 : 0.25)];
+            fg = accentForegroundColor();
             break;
+        }
         case PianoPillStyleNeutral:
         default:
             fill = [[NSColor labelColor] colorWithAlphaComponent:(_pressed ? 0.14 : (hi ? 0.10 : 0.065))];
@@ -1142,7 +1168,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _cpuCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kTileWidth, 88.0)];
     [_computeRow addSubview:_cpuCard];
 
-    NSImageView *cpuSym = makeSymbolView(@"cpu", 12.0, NSFontWeightMedium, [NSColor controlAccentColor]);
+    NSImageView *cpuSym = makeSymbolView(@"cpu", 12.0, NSFontWeightMedium, accentForegroundColor());
     cpuSym.frame = NSMakeRect(11.0, 11.0, 15.0, 15.0);
     [_cpuCard addSubview:cpuSym];
 
@@ -1227,7 +1253,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _netCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 78.0)];
     [_dashboardGroup addSubview:_netCard];
 
-    _netSymbolView = makeSymbolView(@"wifi", 12.0, NSFontWeightMedium, [NSColor controlAccentColor]);
+    _netSymbolView = makeSymbolView(@"wifi", 12.0, NSFontWeightMedium, accentForegroundColor());
     _netSymbolView.frame = NSMakeRect(12.0, 11.0, 15.0, 15.0);
     [_netCard addSubview:_netSymbolView];
 
@@ -1383,7 +1409,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     _hwCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 94.0)];
     [_dashboardGroup addSubview:_hwCard];
 
-    NSImageView *hwSym = makeSymbolView(@"desktopcomputer", 12.0, NSFontWeightMedium, [NSColor controlAccentColor]);
+    NSImageView *hwSym = makeSymbolView(@"desktopcomputer", 12.0, NSFontWeightMedium, accentForegroundColor());
     hwSym.frame = NSMakeRect(12.0, 10.0, 15.0, 15.0);
     [_hwCard addSubview:hwSym];
 
@@ -1428,7 +1454,7 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
     _pendingBanner = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(12.0, 8.0, kInnerWidth - 24.0, 24.0)];
     _pendingLabel = makeLabel([NSFont systemFontOfSize:11.5 weight:NSFontWeightMedium],
-                              [NSColor controlAccentColor], NSTextAlignmentLeft);
+                              accentForegroundColor(), NSTextAlignmentLeft);
     _pendingLabel.frame = NSMakeRect(2.0, 4.0, 236.0, 16.0);
     [_pendingBanner addSubview:_pendingLabel];
 
@@ -2067,7 +2093,7 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
                        imageWithSymbolConfiguration:netSymCfg];
     netImg.template = YES;
     _netSymbolView.image = netImg;
-    _netSymbolView.contentTintColor = net.activeLink ? [NSColor controlAccentColor] : [NSColor tertiaryLabelColor];
+    _netSymbolView.contentTintColor = net.activeLink ? accentForegroundColor() : [NSColor tertiaryLabelColor];
 
     _netKindPill.text = kindText;
     _netKindPill.pillStyle = net.activeLink ? PianoPillStyleAccentSubtle : PianoPillStyleNeutral;
@@ -2116,18 +2142,26 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
 }
 
 - (void)refreshHardwareCardWithDetails:(PianoMenuDetails)details {
-    NSString *cap = !details.gpuCeilingValid ? @"--" : details.gpuCeilingMhz ?
-        [NSString stringWithFormat:@"%u MHz", details.gpuCeilingMhz] : LPop(@"panel.hw.uncapped");
     NSString *available = details.gpuValid ? [NSString stringWithFormat:@"%u MHz", details.gpuMaxMhz] : @"--";
-    _hwKvGfxVal.stringValue = [NSString stringWithFormat:LPop(@"panel.hw.gpu"), cap, available];
+    if (!details.gpuCeilingValid) {
+        _hwKvGfxVal.stringValue = details.gpuValid ?
+            [NSString stringWithFormat:LPop(@"panel.hw.gpu.maxOnly"), available] : @"--";
+    } else if (details.gpuCeilingMhz) {
+        _hwKvGfxVal.stringValue = [NSString stringWithFormat:LPop(@"panel.hw.gpu.capped"),
+                                   details.gpuCeilingMhz, available];
+    } else {
+        _hwKvGfxVal.stringValue = [NSString stringWithFormat:LPop(@"panel.hw.gpu.uncapped"), available];
+    }
     NSString *irq = !details.gpuIrqValid ? @"--" : details.gpuIrqActive ? LPop(@"hw.active") : LPop(@"hw.idle");
     _driverLabel.stringValue = [NSString stringWithFormat:@"%@ · IRQ %@", details.turnipMetal ? @"TurnipMetal" : @"--", irq];
 
     NSMutableArray<NSString *> *ufsParts = [NSMutableArray arrayWithCapacity:3];
     if (details.displayValid) {
         if (details.displayRefreshHz > 0) {
-            [ufsParts addObject:[NSString stringWithFormat:@"%u×%u @ %.3f Hz",
-                                 details.displayWidthPx, details.displayHeightPx, details.displayRefreshHz]];
+            double hz = details.displayRefreshHz;
+            NSString *format = fabs(hz - round(hz)) < 0.005 ? @"%u×%u @ %.0f Hz" : @"%u×%u @ %.2f Hz";
+            [ufsParts addObject:[NSString stringWithFormat:format,
+                                 details.displayWidthPx, details.displayHeightPx, hz]];
         } else {
             [ufsParts addObject:[NSString stringWithFormat:@"%u×%u",
                                  details.displayWidthPx, details.displayHeightPx]];
@@ -2250,7 +2284,7 @@ static NSString *bypassLabel(PowerDisplayModel d, PianoPowerSample p) {
         case BatteryCharging:
             title = LPop(@"panel.power.charging");
             symbol = @"battery.100percent.bolt";
-            tint = d.glyph == GlyphFast ? NSColor.controlAccentColor : NSColor.systemGreenColor;
+            tint = d.glyph == GlyphFast ? accentForegroundColor() : NSColor.systemGreenColor;
             break;
         case BatteryFull:
         case BatteryPlugged:
