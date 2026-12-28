@@ -23,6 +23,7 @@
 #include <linux/kd.h>
 #include <sys/ioctl.h>
 #include <linux/input.h>
+#include <wchar.h>
 #endif
 
 #define SCREEN_W 3200
@@ -279,31 +280,65 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     headless_read(indev, data);
 }
 
+static int framebuffer_init(const char *path)
+{
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+    if (fd < 0)
+        return errno;
+    struct fb_var_screeninfo v;
+    struct fb_fix_screeninfo f;
+    if (ioctl(fd, FBIOGET_VSCREENINFO, &v) || ioctl(fd, FBIOGET_FSCREENINFO, &f)) {
+        int error = errno;
+        close(fd);
+        return error;
+    }
+    close(fd);
+    int valid = ((v.xres == SCREEN_W && v.yres == SCREEN_H) ||
+                 (v.xres == SCREEN_H && v.yres == SCREEN_W)) && !v.xoffset && !v.yoffset &&
+                v.bits_per_pixel == 32 && v.green.offset == 8 &&
+                ((v.blue.offset == 0 && v.red.offset == 16) || (v.red.offset == 0 && v.blue.offset == 16)) &&
+                f.line_length >= v.xres * 4 && (uint64_t)f.line_length * v.yres <= f.smem_len;
+    if (!valid)
+        return EINVAL;
+
+    /* LVGL reopens the path and owns that fd and mapping, even on a partial failure. */
+    disp = lv_linux_fbdev_create();
+    if (!disp)
+        return ENOMEM;
+    errno = 0;
+    if (lv_linux_fbdev_set_file(disp, path) != LV_RESULT_OK) {
+        int error = errno;
+        lv_display_delete(disp);
+        disp = NULL;
+        return error ? error : EINVAL;
+    }
+    if (lv_display_get_horizontal_resolution(disp) == SCREEN_H)
+        lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_90);
+    return 0;
+}
+
 static void device_init(void)
 {
     int tty = open("/dev/tty0", O_RDWR | O_CLOEXEC);
-    if (tty >= 0)
+    if (tty >= 0) {
         ioctl(tty, KDSETMODE, KD_GRAPHICS);
-    disp = lv_linux_fbdev_create();
-    for (int i = 0; disp && i < 8; ++i) {
+        close(tty);
+    }
+    /* LVGL reports syscall errors with perror. On an unoriented write-only log,
+     * glibc's first perror can replace the device errno with EINVAL. */
+    fwide(stderr, -1);
+    for (int i = 0; i < 8; ++i) {
         char path[32];
         snprintf(path, sizeof path, "/dev/fb%d", i);
-        int fd = open(path, O_RDWR | O_CLOEXEC);
-        if (fd < 0)
+        int error = framebuffer_init(path);
+        /* msm_kms.c removes simpledrm before drm_client_setup. If init's last
+         * poll lands in the gap, give fb0 the same 50 x 100 ms here. */
+        for (int n = 0; i == 0 && n < 50 && (error == ENOENT || error == ENODEV || error == ENXIO); n++) {
+            usleep(100000);
+            error = framebuffer_init(path);
+        }
+        if (error)
             continue;
-        struct fb_var_screeninfo v;
-        struct fb_fix_screeninfo f;
-        int valid = !ioctl(fd, FBIOGET_VSCREENINFO, &v) && !ioctl(fd, FBIOGET_FSCREENINFO, &f) &&
-                    ((v.xres == SCREEN_W && v.yres == SCREEN_H) ||
-                     (v.xres == SCREEN_H && v.yres == SCREEN_W)) && !v.xoffset && !v.yoffset &&
-                    v.bits_per_pixel == 32 && v.green.offset == 8 &&
-                    ((v.blue.offset == 0 && v.red.offset == 16) || (v.red.offset == 0 && v.blue.offset == 16)) &&
-                    f.line_length >= v.xres * 4 && (uint64_t)f.line_length * v.yres <= f.smem_len;
-        close(fd);
-        if (!valid || lv_linux_fbdev_set_file(disp, path) != LV_RESULT_OK)
-            continue;
-        if (v.xres == SCREEN_H)
-            lv_display_set_rotation(disp, LV_DISPLAY_ROTATION_90);
         pointer = lv_indev_create();
         lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);
         lv_indev_set_read_cb(pointer, touch_read);

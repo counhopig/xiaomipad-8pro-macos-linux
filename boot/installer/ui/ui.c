@@ -962,7 +962,7 @@ static lv_obj_t *field(int x, int y, int w, char *buf, int focused)
     lv_obj_set_pos(t, x, y);
     lv_obj_set_size(t, w, 140);
     lv_textarea_set_one_line(t, true);
-    lv_obj_remove_flag(t, LV_OBJ_FLAG_CLICK_FOCUSABLE);
+    lv_obj_set_click_focusable(t, false);
     lv_obj_set_style_text_font(t, font[F52], 0);
     lv_obj_set_style_text_color(t, lv_color_hex(C_FG), 0);
     lv_obj_set_style_text_color(t, lv_color_hex(C_MUTED), LV_PART_TEXTAREA_PLACEHOLDER);
@@ -1337,13 +1337,13 @@ static void step_icon(lv_obj_t *row, const char *state)
 static void fill_steps(const cJSON *m)
 {
     lv_obj_clean(pg_steps);
-    lv_obj_add_flag(pg_network, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_hidden(pg_network, true);
     const cJSON *s;
     cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(m, "steps")) {
         const char *state = jstr(s, "state") ? jstr(s, "state") : "pending";
         lv_obj_t *row = box(pg_steps, 0, 0, 1132, 156, -1, -1, 0, 0);
         if (!strcmp(state, "active") && jstr(s, "id") && !strcmp(jstr(s, "id"), "download"))
-            lv_obj_remove_flag(pg_network, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_hidden(pg_network, false);
         step_icon(row, state);
         int pending = strcmp(state, "done") && strcmp(state, "active");
         lv_obj_t *l = text(row, name_of(STEP_NAMES, jstr(s, "id")), F52, pending ? C_MUTED : C_FG, 0);

@@ -90,7 +90,28 @@ set -- /sys/class/udc/*
 echo "${1##*/}" >"$g/UDC"
 # A failed display, panel or radio must never prevent an ACM connection.
 if [ -x /bin/installer-setup ] && [ -f /run/firmware-tmpfs ] && [ -f /run/disk-protected ]; then
-    setsid installer-setup </dev/null >/dev/null 2>&1 &
+    (
+        # MSM waits for the DP bridge even on the internal panel. THP follows panel enable.
+        # fw_devlink needs the ADC supplier and PDR opens QRTR sockets during GLINK probe.
+        for mod in qcom-vadc-common qcom-spmi-adc5-gen3 qrtr qmi_helpers qcom_pdr_msg pdr_interface \
+                   aux-hpd-bridge fsa4480 pmic_glink pmic_glink_altmode; do
+            insmod "/lib/modules/$mod.ko" || :
+        done
+        # Opening simpledrm just before takeover leaves the UI with a stale fd.
+        # Give fb0 up to 5 s (50 x 100 ms) to reappear, then try the available framebuffer.
+        i=0
+        while :; do
+            fb=$(cat /sys/class/graphics/fb0/name 2>/dev/null)
+            case "$fb" in
+                msmdrmfb|msm-kmsdrmfb) [ -c /dev/fb0 ] && break ;;
+            esac
+            [ "$i" -lt 50 ] || break
+            sleep 0.1
+            i=$((i+1))
+        done
+        echo "Starting installer-setup with fb0=${fb:-unavailable} after $i polls"
+        exec setsid installer-setup
+    ) </dev/null >/run/installer-setup.log 2>&1 &
 fi
 # The host installer's channel. PID 1 stays here; a host that reconnects gets a fresh server. Raw framing (no
 # prompts, echo, newline translation or terminal signals) is set on every open, on the descriptor the server reads.

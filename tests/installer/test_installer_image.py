@@ -13,12 +13,124 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
 BUILD = runpy.run_path(str(REPO / 'tools/installer-build'))
 AUDIT = runpy.run_path(str(REPO / 'tools/build-support/prebuilt_audit.py'))
+LOCK = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
+
+
+class Hardware(unittest.TestCase):
+    def display_harness(self, root, initial):
+        init = (REPO / 'boot/installer/init').read_text()
+        setup = init[init.index('if [ -x /bin/installer-setup ]'):init.index('# The host installer')]
+        setup = (setup.replace('/bin/installer-setup', './installer-setup').replace('/run/', './')
+                 .replace('/sys/class/graphics/fb0/name', 'name').replace('/dev/fb0', 'fb0'))
+        # Block the first insmod until PID 1 can serve ACM. Simulate fb0 disappearing during takeover.
+        os.mkfifo(root / 'acm')
+        for name in ('firmware-tmpfs', 'disk-protected', 'waits', 'installer-setup', 'setsid'):
+            (root / name).touch(mode=0o700)
+        (root / 'name').write_text(initial + '\n')
+        (root / 'fb0').symlink_to('/dev/null')
+        return init.split('mount -t proc')[0] + '''
+PATH=.:$PATH
+exec 3<>acm
+insmod() {
+    [ -f modules ] || read -r ready <&3
+    echo "$1" >> modules
+    [ "$1" != /lib/modules/fsa4480.ko ] || [ "$fault" != mux ]
+}
+sleep() {
+    echo "$1" >> waits
+    if [ "$i" = 49 ] && [ "$fault" != mux ]; then
+        rm name fb0
+    elif [ "$fault" = early ]; then
+        if [ -f name ]; then rm name; else echo "$final" >name; fi
+    fi
+}
+''' + setup + '\n[ -n "$!" ] || exit 1\necho ready >&3\nwait "$!"\n'
+
+    def test_display_handover_and_private_fallback(self):
+        for initial, final, polls in (('msmdrmfb', 'msmdrmfb', 0), ('simpledrmdrmfb', 'msm-kmsdrmfb', 2),
+                                      ('simpledrmdrmfb', 'simpledrmdrmfb', 50)):
+            with self.subTest(final=final), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                harness = self.display_harness(root, initial)
+                (root / 'setsid').write_text('#!/bin/sh\necho "$1 $(cat name)"\necho diagnostic >&2\n')
+                subprocess.run(['sh', '-c', harness], cwd=root, timeout=5, check=True,
+                               env=dict(final=final, fault='mux' if polls == 50 else 'early'))
+                modules = [Path(p).stem for p in (root / 'modules').read_text().splitlines()]
+                self.assertEqual(modules, ['qcom-vadc-common', 'qcom-spmi-adc5-gen3', 'qrtr', 'qmi_helpers',
+                                           'qcom_pdr_msg', 'pdr_interface', 'aux-hpd-bridge', 'fsa4480',
+                                           'pmic_glink', 'pmic_glink_altmode'])
+                display = {Path(p['member']).stem for p in LOCK['display']}
+                self.assertEqual(set(modules), display | {'qrtr', 'qmi_helpers'})
+                self.assertEqual((root / 'waits').read_text().splitlines(), ['0.1'] * polls)
+                log = root / 'installer-setup.log'
+                self.assertEqual(stat.S_IMODE(log.stat().st_mode), 0o600)
+                self.assertIn(f'installer-setup {final}\ndiagnostic\n', log.read_text())
+
+    @unittest.skipUnless('INSTALLER_AUDIT_DIR' in os.environ, 'needs the built installer UI sources')
+    def test_ui_during_final_display_poll(self):
+        # Reuse the image build's pinned LVGL sources, including its second open, ioctls and mmap.
+        ui = Path(os.environ['INSTALLER_AUDIT_DIR']).resolve() / 'ui'
+        build = runpy.run_path(str(REPO / 'boot/installer/ui/build'))
+        tmp = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (tmp / 'src').symlink_to(ui / 'src')
+        obj = tmp / 'obj'
+        fixture = Path(__file__).resolve().with_name('fbdev_host.c')
+        cc = os.environ.get('CC', 'cc') + ' -fsanitize=address,undefined -fno-sanitize-recover=all'
+        wraps = '-Wl,--wrap=open,--wrap=ioctl,--wrap=mmap,--wrap=usleep'
+        build['ninja'](obj, tmp / 'src', build['UI'], cc, '-DINSTALLER_UI_DEVICE', f'{fixture} {wraps} -lm -lpthread')
+        subprocess.run(['ninja', '-C', obj, '-j8', '--quiet'], check=True)
+        for fault, tick in (('swap', 3), ('ioctl', 4), ('reopen', 4), ('mmap', 4), ('denied', 3), ('missing', 50)):
+            with self.subTest(fault=fault):
+                root = tmp / fault
+                root.mkdir()
+                harness = self.display_harness(root, 'simpledrmdrmfb')
+                # Run the real one-shot launcher. Stub out tablet operations and give the UI EOF after init.
+                (root / 'setsid').write_text(f'''#!{sys.executable}
+import sys
+from unittest.mock import Mock
+sys.path.insert(0, {str(REPO / 'tools/installer')!r})
+import setup_server
+print(sys.argv[1], file=sys.stderr)
+setup_server.Server = Mock(return_value=Mock(worker=None, touch=None))
+setup_server.UI = './ui'
+setup_server.main()
+''')
+                (root / 'ui').write_text(f'#!/bin/sh\necho ui-start >&2\nexec "{obj}/installer-ui" </dev/null\n')
+                (root / 'ui').chmod(0o700)
+                run = subprocess.run(['sh', '-c', harness], cwd=root, timeout=10,
+                                     env=dict(fault=fault, INSTALLER_UI_FONT=str(ui / 'NotoSansCJKsc-Regular.otf')))
+                log = (root / 'installer-setup.log').read_text()
+                self.assertEqual((root / 'waits').read_text().splitlines(), ['0.1'] * 50)
+                self.assertIn('fb0=unavailable after 50 polls', log)
+                self.assertEqual(log.splitlines().count('installer-setup'), 1, log)
+                self.assertEqual(log.splitlines().count('ui-start'), 1, log)
+                failed = fault in ('denied', 'missing')
+                self.assertEqual(run.returncode, int(failed), log)
+                self.assertIn(f'fb0 open {tick}\n', log)
+                self.assertNotIn(f'fb0 open {tick + 1}\n', log)
+                if failed:
+                    self.assertIn('no compatible framebuffer, use USB recovery', log)
+                else:
+                    self.assertIn(f'fb0 mapped {tick}\n', log)
+
+    def test_radio_modules_after_display(self):
+        start = runpy.run_path(str(REPO / 'boot/installer/installer-net'))['start']
+        quiet = Mock()
+        with patch.dict(sys.modules, owner_inputs=Mock()), patch.dict(
+                start.__globals__, quiet=quiet, interface=Mock(), ensure_address=Mock()), \
+                patch.object(Path, 'exists', lambda p: p.name in ('qrtr', 'qmi_helpers')):
+            start()
+        loaded = [Path(call.args[0][1]).stem for call in quiet.call_args_list]
+        self.assertEqual(loaded[:2], ['phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq'])
+        self.assertEqual(loaded, [Path(p['member']).stem for p in LOCK['wifi']
+                                  if Path(p['member']).stem not in ('qrtr', 'qmi_helpers')])
 
 
 class Image(unittest.TestCase):
@@ -171,6 +283,11 @@ assert tablet.main.menu_config.LAYOUTS['android-macos']
         image = directory / 'installer.img'
         self.assertEqual(AUDIT['audit_installer'](image, inventory, export=BUILD['exports'](directory, 900)),
                          len(inventory))
+        for pin in LOCK['display'] + LOCK['wifi']:
+            self.assertEqual(inventory['lib/modules/' + Path(pin['member']).name][2], pin['sha256'])
+        cmdline = (directory / 'esp/cmdline').read_text().split()
+        for flag in ('clk_ignore_unused', 'pd_ignore_unused', 'regulator_ignore_unused'):
+            self.assertEqual(cmdline.count(flag), 1)
         for name in ('apfs', 'erofs', 'dm-mod', 'socinfo', 'ath12k', 'ath12k_wifi7', 'qrtr-mhi'):
             self.assertIn(f'lib/modules/{name}.ko', inventory)
         for name in ('installer-net', 'installer-setup', 'installer-ui', 'thp-touch', 'blkstream', 'reboot-bootloader'):

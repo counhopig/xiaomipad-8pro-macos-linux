@@ -95,7 +95,7 @@ def newc(root, target):
         record('TRAILER!!!', 0, b'', 0)
 
 
-def install_modules(package, lock, target, *, wifi=False):
+def install_modules(package, lock, target, *, groups=()):
     """Select only the unmodified, pinned kernel objects from the verified package."""
     with package.open('rb') as source:
         if hashlib.file_digest(source, 'sha256').hexdigest() != lock['socinfo']['package_sha256']:
@@ -103,8 +103,8 @@ def install_modules(package, lock, target, *, wifi=False):
         offset, _, _ = runpy.run_path(str(REPO / 'tools/build-support/deb_extract.py'))['_ar_data_member'](package)
         source.seek(offset)
         pins = {lock[key]['member']: lock[key]['sha256'] for key in ('socinfo', 'dm-mod', 'erofs')}
-        if wifi:
-            pins.update({pin['member']: pin['sha256'] for pin in lock['wifi']})
+        for group in groups:
+            pins.update({pin['member']: pin['sha256'] for pin in lock[group]})
         seen = set()
         with tarfile.open(fileobj=source, mode='r|xz') as archive:
             for member in archive:
@@ -252,9 +252,10 @@ def smoke(root, qemu, cache, jobs):
 
 
 def verify_module(image, path, release):
-    """Check the PREL32 export table as well as vermagic. The release has no symbol CRCs or Module.symvers."""
-    if b'vermagic=' + release.encode() + b' SMP preempt mod_unload aarch64' not in path.read_bytes():
-        raise ValueError('wrong apfs.ko vermagic')
+    """Check vermagic and imports against the kernel and the module's declared, bundled dependencies."""
+    info = subprocess.check_output(['aarch64-linux-gnu-readelf', '-p', '.modinfo', path])
+    if b'vermagic=' + release.encode() + b' SMP preempt mod_unload aarch64' not in info:
+        raise ValueError(f'wrong {path.name} vermagic')
     # Locate the export array by a known name reference, then walk its 12-byte
     # value/name/namespace records. Never count a stray string as an export.
     anchor = image.index(b'zlib_inflate_blob\0')
@@ -273,11 +274,22 @@ def verify_module(image, path, release):
                 break
             exports.add(symbol)
             pos += step
+    # The pinned modules retain local __ksymtab_* symbols. Ordinary globals are not exports.
+    depends, = re.findall(rb'\] +depends=([\w,-]*)$', info, re.M)
+    for name in filter(None, depends.decode().split(',')):
+        provider = path.with_name(name + '.ko')
+        if not provider.is_file():
+            raise ValueError(f'{path.name} missing dependency: {name}')
+        symbols = subprocess.check_output(['aarch64-linux-gnu-nm', '--defined-only', provider])
+        exports.update(re.findall(rb'^[0-9a-f]+ r __ksymtab_(\w+)$', symbols, re.M))
     imports = subprocess.check_output(['aarch64-linux-gnu-nm', '-u', path])
     needed = {line.split()[-1] for line in imports.splitlines() if line.split()[0] == b'U'}
-    if not needed or needed - exports:
-        raise ValueError(f'apfs.ko unresolved symbols: {sorted(needed - exports)}')
-    print(f'apfs.ko: {release}, {len(needed)} imports checked', flush=True)
+    # The pinned libarc4 exports two routines and imports nothing.
+    if not needed and path.name != 'libarc4.ko':
+        raise ValueError(f'{path.name} has no imports')
+    if needed - exports:
+        raise ValueError(f'{path.name} unresolved symbols: {sorted(needed - exports)}')
+    print(f'{path.name}: {release}, {len(needed)} imports checked', flush=True)
 
 
 def extract_sysroot(work):
@@ -442,7 +454,11 @@ def native(work):
     (root / 'lib/ld-linux-aarch64.so.1').symlink_to('aarch64-linux-gnu/ld-linux-aarch64.so.1')
     (root / 'lib/firmware').mkdir()
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
-    install_modules(work / 'inputs' / lock['socinfo']['package'], lock, root / 'lib/modules', wifi=True)
+    install_modules(work / 'inputs' / lock['socinfo']['package'], lock, root / 'lib/modules', groups=('display', 'wifi'))
+    kernel = (work / 'Image').read_bytes()
+    kernel_release = (work / 'modules/release').read_text().strip()
+    for module in sorted((root / 'lib/modules').glob('*.ko')):
+        verify_module(kernel, module, kernel_release)
     shutil.copyfile(work / 'modules/apfs.ko', root / 'lib/modules/apfs.ko')
     shutil.copytree(work / 'autoload-modules', root / 'lib/modules/autoload')
     # Retain distribution copyright/license notices in the resulting RAM image.
@@ -533,7 +549,6 @@ def native(work):
         f'SDAM_OF_SUFFIX={sdam_of_suffix}\nSDAM_HEADER_OFFSET={sdam_header_offset}\n'
         f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={sdam_offset}\n'
         f'SDAM_TRIAL_OFFSET={sdam_trial_offset}\nSESSION_SECONDS={seconds}\n')
-    kernel = (work / 'Image').read_bytes()
     dtb = (work / 'linux.dtb').read_bytes()
     # Deterministic gzip: ABL inflates a gzip kernel, and the 66 MB Image would leave no room in boot_a.
     kernel_gz = gzip.compress(kernel, 9, mtime=0)
@@ -541,7 +556,7 @@ def native(work):
     (root / 'etc/piano-installer.json').write_text(json.dumps(dict(
         version=version, url=f'{options["release_base"]}/v{version}/installer.img',
         kernel_sha256=hashlib.sha256(kernel).hexdigest(), dtb_sha256=hashlib.sha256(dtb).hexdigest(),
-        kernel_release=(work / 'modules/release').read_text().strip()), indent=2) + '\n')
+        kernel_release=kernel_release), indent=2) + '\n')
     runnable(root)
     smoke(root, work / 'tools/usr/bin/qemu-aarch64-static', work / 'smoke-pycache', options['jobs'])
     audit = runpy.run_path(str(REPO / 'tools/build-support/prebuilt_audit.py'))
@@ -553,7 +568,9 @@ def native(work):
     (work / 'initramfs.list').write_text('\n'.join(str(p.relative_to(root)) for p in sorted(root.rglob('*'))) + '\n')
     initramfs_sha = hashlib.sha256(initramfs).hexdigest()
     # Deep idle stays off in this session so the hypervisor does not freeze the watchdog while the guest idles.
+    # Preserve ABL scanout and panel bias until MSM takes over, including a simpledrm fallback.
     cmdline = ('rdinit=/init piano.installer=1 console=tty0 panic=10 softlockup_panic=1 cpuidle.off=1 '
+               'clk_ignore_unused pd_ignore_unused regulator_ignore_unused '
                f'deferred_probe_timeout=-1 piano.initrd_sha256={initramfs_sha}').encode()
     payload = hook['write_v2_boot'](kernel_gz, initramfs, dtb, cmdline, options['version'], options['addresses'])
     sealed = work / 'installer.img'

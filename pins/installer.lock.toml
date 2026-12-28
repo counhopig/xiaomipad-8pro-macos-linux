@@ -565,6 +565,44 @@ url = "https://ports.ubuntu.com/ubuntu-ports/pool/main/g/gcc-13/libstdc++-13-dev
 filename = "libstdc++-13-dev_13.2.0-23ubuntu4_arm64.deb"
 sha256 = "30707afa137c328dd99c76e752068f144b124b655f4ddc649d42931e48b1acd4"
 
+# The PMIC GLINK node's io-channels supplier must bind before its probe.
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/iio/adc/qcom-vadc-common.ko"
+sha256 = "9545c12c120217ff20baaa7d6091f838e188ecf68ea77b1d2ae1120d7a833bf4"
+
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/iio/adc/qcom-spmi-adc5-gen3.ko"
+sha256 = "d9d9a7c797e786701670ab1db4070b4ab259846c571d33c39eb003f4d3aeaa3f"
+
+# PDR shares qrtr and qmi_helpers with Wi-Fi below.
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/soc/qcom/qcom_pdr_msg.ko"
+sha256 = "3667f9c8cefa8ec36bacbb81644870ffef900c823801b5a948769959e88c431e"
+
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/soc/qcom/pdr_interface.ko"
+sha256 = "f4d39793e2cf2c824bad0f219f67006189e9b1098baee058bcb0b027b07d9890"
+
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/gpu/drm/bridge/aux-hpd-bridge.ko"
+sha256 = "b43313bf6131728a450d685805bb89ad9524e495b44f67ad76d8c801d6a88024"
+
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/usb/typec/mux/fsa4480.ko"
+sha256 = "0bf4b1d1fca1f957b1fd0bf03dde847927f99cdec4669d8a22c22a779a432c6f"
+
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/soc/qcom/pmic_glink.ko"
+sha256 = "23276608823bbefbe95231c071b0991c007d3f57f98764a680cf18193c1cfc07"
+
+[[display]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/soc/qcom/pmic_glink_altmode.ko"
+sha256 = "f2e31206656c44ed6a3e6da757386f403f883bccea0d6d0c2f8cad370c073c78"
+
+[[wifi]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/phy/qualcomm/phy-qcom-qmp-pcie.ko"
+sha256 = "64dfd4b266b63b666e2753b3d29929dc56c4921e905506435d5b83776057ab29"
+
 [[wifi]]
 member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/pci/pwrctrl/pci-pwrctrl-pwrseq.ko"
 sha256 = "23526f81fc8838afc2d8e5b6b77259bf495950d47f3a3b3106c370a9b95b17f5"

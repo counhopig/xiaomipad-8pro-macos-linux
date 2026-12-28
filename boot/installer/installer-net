@@ -61,7 +61,7 @@ def ensure_address(ifname):
 def start():
     from owner_inputs import aliases, FIRMWARE, RAM
     aliases(FIRMWARE, RAM, wireless=True)
-    for name in ('pci-pwrctrl-pwrseq', 'cfg80211', 'libarc4', 'mac80211', 'qmi_helpers', 'mhi',
+    for name in ('phy-qcom-qmp-pcie', 'pci-pwrctrl-pwrseq', 'cfg80211', 'libarc4', 'mac80211', 'qmi_helpers', 'mhi',
                  'qrtr', 'qrtr-mhi', 'ath12k', 'ath12k_wifi7'):
         if not (Path('/sys/module') / name.replace('-', '_')).exists():
             quiet(['insmod', '/lib/modules/' + name + '.ko'])
