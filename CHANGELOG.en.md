@@ -3,57 +3,59 @@
 
 [中文](CHANGELOG.md)
 
-> This repository uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
+> `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
-## 2.0.0-rc1
+## 2.0.0
 
-2026-12-28 · **Pre-release · Release Candidate 1** (`--prerelease`) · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (26C62)
+2026-12-28 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
 
-**RC1 still needs qualification on the tablet before v2.0.0 GA.** These notes cover changes since 1.4.0. A fresh install erases Android user data. Keep an independent backup, verify both installer files against the same release and [read the installation guide](docs/INSTALL.en.md). Boot `installer.img` temporarily. Never flash it to `boot_a`.
+This release adds a bilingual touch installer and collects firmware from the owner's HyperOS installation. Two separate BOE runs verified the RAM installer and the first macOS boot from a keyless Option A build. These notes cover changes since 1.4.0.
 
-### Earlier device results on Xiaomi Pad 8 Pro · v1.5.0-rc1 · PRs #10–#11
+**A fresh installation erases Android user data. Reinstallation erases macOS data.** Back up independently and read the [installation guide](docs/INSTALL.en.md). Verify `installer.img` and `installer-manifest.json` from the same release. Use `fastboot boot` for temporary startup. Never flash the installer to `boot_a`.
 
-These measurements belong to the earlier `piano` run. RC1 needs a separate run with its own public build.
+### Installation, updates and distribution
 
-| Test | Earlier result |
+- The 3200×2136 LVGL interface runs in RAM. Userspace decodes THP touch with the tablet's own calibration and `ath12k` provides Wi-Fi. The owner holds for two seconds on the tablet to confirm writes. Local actions and USB ACM recovery share a single writer lock. Host `tools/install` stops at preview for fresh installs and reinstalls.
+- Before [upgrading](docs/INSTALL.en.md#upgrade) from 1.4.0, check 26C62, the scan and live checkpoint. Keep `BOOT.BIN` and `VERSION` together. Use the host for missing records, a different macOS build or a boot hook change. A cross-build upgrade writes new System and Preboot volumes alongside the old ones and preserves Data. A new hook requires a UEFI trial.
+- UniXNU's “Install and update” entry preserves installed OS boot attempts. Firmware passes the ABL command line through `/chosen/piano,abl-bootargs`. `installer-self-image` verifies the next ESP installer generation, switches the menu atomically and waits for the matching EFI boot before cleanup. The arm64 `apfs.ko` matches `7.4.0-rc2-piano113`. The patched `apfsck` checks the four slots reserved in the 1 GiB iSC for xART, Hardware and iSCPreboot.
+- [Option A](docs/BUILD.en.md) separates the six public `tools/build prebuilt` files from the two installer files. Recursive audits exclude Apple payloads, vendor firmware and private keys. UEFI drops `SecParti.cfg` and `--secpart`. Collection reads the owner's `super`, `persist`, `modem_a` and `bluetooth_a` without writing to them. Touch, keyboard and amplifier drivers read firmware or presets from the ESP at runtime. Keep the assembled bundle private.
+- Public builds use linear QSEED filtering and retain 5/9/12 V PD, QC, charge limits, bypass and the standard PPS 2:1 charge pump up to 5000 mA. Only Xiaomi's authenticated MiPPS extension from 5 A to 6 A requires local owner keys.
+
+### Hardware fixes since the release candidate
+
+- **#19 and #21 · PianoStatus** packs icons and readings from right to left, leaving spare width at the leading edge. Icons sit 4 pt from their values, or 3 pt for network readings. Items are 11 pt apart. Layout reserves space for `99.95 W` rounding to `100 W` and the `GlyphUnknown` gauge. Spacing tests cover 1× and 2× Retina.
+- **#20 · Display, touch and Wi-Fi** adds nine pinned `piano113` modules, `qcom-vadc-common`, `qcom-spmi-adc5-gen3`, `qcom_pdr_msg`, `pdr_interface`, `aux-hpd-bridge`, `fsa4480`, `pmic_glink`, `pmic_glink_altmode` and `phy-qcom-qmp-pcie`. The flags `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` keep resources on during probing. `installer-ui` retries `/dev/fb0` for a bounded interval during handover. Setup logs stay private in `/run/installer-setup.log`. Wi-Fi loads the PHY, PCIe and `ath12k` in order.
+- **#22 · Multi-ROM firmware** supports `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN`. Later OTAs must pass partition and path allowlists, non-overlapping ELF/MDT range checks and hash validation. GPU SQE needs at least 32 KiB and AQE at least 8 KiB, both with nonzero versions. Bluetooth NVM is capped at 16,384 bytes throughout. Known regions require the matching board file, `bd_p81.elf` for China and `bd_p81gl.elf` for Global. Collection, packaging, desktop and drivers share observed sizes and SHA-256 digests in `EFI/DARWIN/firmware/current/COMPLETE` and retain `previous/` for rollback. Structural checks do not establish hardware compatibility for every OTA.
+- **#23 · RTC** pins and loads `nvmem_qcom-spmi-sdam.ko` and `rtc-pm8xxx.ko`. The resulting `installer.img` contains 27 module paths with 2,278 symbol imports checked against exports. `CLOCK_FLOOR` in `/etc/installer-board` is the later of the commit time and 2026-01-01 UTC. Boot reads `rtc0/since_epoch` off the ACM path without writing the RTC. Only times at or above the floor and before 2100 set the system clock.
+- **#23 · HTTPS clock setup** uses `X509_V_FLAG_NO_CHECK_TIME` only in phase one when the clock is below the floor or unconfirmed. It still checks the CA chain and hostname. `NoRedirectHandler` rejects redirects. Require `CLOCK_FLOOR ≤ Date < 2100` and a time before 2100 after adding up to one hour of `Age`. Write `/run/installer/clock-unconfirmed` before setting tentative time. Phase two opens a fresh default TLS connection and clears the marker only on agreement within 60 seconds. Failure keeps the marker and attempts rollback adjusted for elapsed monotonic time only if the target remains below the floor.
+
+### Graphics, peripherals and desktop
+
+- [TurnipMetal 1.0.0](docs/METAL.en.md) integrates upstream `b3a3e7f` with piano firmware and bandwidth policy. It adds ray tracing, mesh shaders, sparse memory, Metal 4 tensors, machine learning, pipeline archives, tile shaders, imageblocks and rasterization rate maps. GPU ABI is 2 and submit selector is 7. Independent scaled cursor movement during GPU waits requires the four-mixer hardware path. Two-mixer BOE defaults to WindowServer's software cursor.
+- VideoToolbox improves 8K encoding, low-latency rate control and queue refusal handling. Teardown waits for completion and releases resources. AirPlay selects H.264. Fixes cover amplifier I²C pull-up, gain rounding, audio period storage, Bluetooth wideband SCO, LE scanning and wake, Wi-Fi AirLink parenting and stalled link recovery.
+- Sensor collection supports multiple ODM paths and 66 reference files. The host can repair the pack separately. `piano-touch-rotate=1` follows orientation. HID exposes both CPU cluster temperatures, GPU temperature, battery temperature, net current and voltage. Missing samples are withdrawn. Non-PD connections also refresh the gauges.
+- PianoStatus resolves 18 audit findings. It reads the driver's charge limit at launch, offers one-click restoration when preferences differ, separates input and battery power and shows a pending Next Boot choice after a cancelled restart. It reads `CHANGELOG.md` and `CHANGELOG.en.md` from `main` and excludes nested examples. Both 1.4.0 and the release candidate see the 2.0.0 update. `VERSION`, firmware identity, manifests, `CFBundleShortVersionString`, `CFBundleVersion` and in-project dependency versions all use `2.0.0`.
+- Kernel changes restore 16 KiB user mappings, preserve individual rail votes and balance idle holds and display power transitions. All kexts enforce `-Wframe-larger-than=2048` with `-Werror` after smaller keyboard, audio and USB frames. USB role changes retain transfer ownership. UFS reaps late completions and reports polling DMA. Other changes distinguish programmable mice from keyboards, batch boot reads and signature checks and improve menu writes, disk and helper errors. CI installs `dtc` and the sensor RPC test fixes a wakeup race.
+
+**Earlier measurements (#10–#11)** The earlier BOE run passed `metal-conformance` 358/358, reached 411.6 M rays/s and 2664.8 GFLOPS and cut pipeline build time by 77.0%. Recovery after a skipped bind took 2011.9 ms and the wait with continuous 120 Hz cursor updates lasted 2022.3 ms. That run also exercised 8-bit 8K HEVC encoding, 4K low-latency encoding and six live HID readings. No 8K frame rate is implied.
+
+### Hardware qualification and limits
+
+The owner verified the following on a Xiaomi Pad 8 Pro with BOE `p81 35-02-0b` and HyperOS `OS4.0.6.0.XPYCN`. Both Android and macOS user data were preserved.
+
+| Path | Observed result |
 |---|---|
-| TurnipMetal 1.0.0 | `metal-conformance` passed 358/358. `metal-rays` reached 411.6 M rays/s and `piano-metal-probe` reached 2664.8 GFLOPS. Pipeline build time fell by 77.0% in the comparison run. |
-| GPU waits | Scheduler recovery after a skipped bind took 2011.9 ms. The wait with continuous 120 Hz cursor updates lasted 2022.3 ms. |
-| VideoToolbox | 8-bit 8K HEVC encoding and 4K low-latency encoding were exercised. No 8K frame rate is implied. |
-| Six live HID readings | `Sm8750ThermalHidService` reported both CPU cluster temperatures and GPU temperature. `PowerHidService` reported battery temperature, net current and voltage. |
+| RAM display and touch | `fastboot boot installer.img` made zero writes to `boot_a`. `af54000.displayport-controller` bound and `fb0` switched to 3200×2136 `msmdrmfb` after two polls (200 ms). `/dev/dri/card1` was active. The display subsystem and both panel rails stayed on past 133 seconds without the 31.7-second cutoff. `installer-ui` ran and `nt36532e-thp` delivered its first frame (5192 bytes) in 124 ms. `thp-touch` provided `/dev/input/event3`. |
+| RAM clock and network | PMIC `rtc0` synced to 2026-12-28 UTC at 6.37 seconds. `1c00000.pcie` linked at PCIe Gen 3 ×2 and `wcn7860 hw2.0` came online. `installer-net scan` found over 20 access points across 2.4 and 5 GHz. |
+| OS4 firmware | `collect-owner`, `unpack`, `verify` and `stage_esp` processed all 17 files and published the inventory with a rollback copy. Changes covered `gen80000_aqe.fw` (25,340 bytes), `gen80000_sqe.fw` (111,892 bytes), `gen80000_zap.mbn` (12,088 bytes) and `vpu35_4v.mbn` (2,413,256 bytes). |
+| Keyless boot | A clean six-file `DIST` contained no vendor firmware or private keys. The host added local OS4 firmware with `tools/build bundle --prebuilt` and `--firmware-root` and verified 28 files in `BUILD-MANIFEST.json`. macOS 27.3 (`26C62`) booted on the first attempt. |
+| Graphics, video and display | SHA-256 digests in `/Library/Firmware/` matched the owner's OS4 files. `Sm8750Gpu` (Adreno 830, TurnipMetal, `sm8750-gpu = 2`) passed PAS 13 ZAP and `Sm8750Video` (`sm8750-video = 6`) passed PAS 9 VPU35. The VideoToolbox check for native V11 AVC, HEVC, VP9 and AV1 returned 0. `Sm8750Dpu` ran at 3200×2136 and 120 Hz with dual KTZ8866, 0 underruns and 0 faults. |
+| Input, audio and wireless | `PianoTouch` reached stage 7 and `PianoKeyboard` stage 6 with `PianoKeyboardMT` and `AppleMultitouchTrackpadHIDEventDriver`. `PianoAudio` reported `PlaybackAmplifiers=ready` with 4 FS19xx and ADSP. `Sm8750Wifi` reported −25 dBm and 2402 Mbps on `en0`. `Sm8750Bluetooth` registered H4. |
+| Power | The keyless `PianoChargePump` had no `MiPpsKeys` property (0 keys), reported `Present=1, Enabled=1, Faults=0, HwFaultLatched=0` and ran under `PianoChargePolicy` supervision. The owner separately verified `MiPpsKeys=10` in a private build. |
+| Light and rotation | `Sm8750Sensors` loaded the 318-entry, 338,483-byte `piano-sensors.pack` from the ESP. The owner confirmed live `Sm8750AlsService` readings, automatic brightness and four-way gravity rotation through `sm8750-rotated`, which paused with the keyboard cover attached. |
+| PianoStatus | All five signed `arm64e` Darwin suites exited 0, including `boot_state_test`, `update_test`, `metrics_test`, `test_power` and `StatusFixture.app`. The `popover-test` passed for `en` and `zh-Hans`. The owner checked spacing on the desktop and both GitHub changelogs returned HTTP 200. |
 
-- [TurnipMetal 1.0.0](docs/METAL.en.md) integrates upstream `b3a3e7f` with the piano firmware and bandwidth policy. It adds ray tracing, mesh shaders, sparse memory, Metal 4 tensors, machine learning, pipeline archives, tile shaders, imageblocks and rasterization rate maps (RRM). GPU ABI is 2. Selector 7 submits work. A scaled cursor can move independently during a GPU wait only on the enabled four-mixer hardware path. The two-mixer BOE panel uses WindowServer's software cursor by default.
-- VideoToolbox now waits for completion replies during teardown, handles queue refusals and releases session resources on close. Missing sensor samples are withdrawn. All kext builds enforce `-Wframe-larger-than=2048` with `-Werror` after reducing keyboard, audio and USB stack frames.
-
-### Installer and distribution · PRs #12–#17
-
-The changes below have host, QEMU or KVM coverage depending on the component. **The full RC1 path still awaits on-device verification.**
-
-- The 3200×2136 bilingual LVGL installer pairs `installer.img` with `installer-manifest.json`. It handles raw THP touch in userspace, extracts owner calibration through Option A and starts `ath12k` Wi-Fi in RAM. The installer uses arm64 `apfs.ko` for `7.4.0-rc2-piano113`. The `apfsprogs-volume-limit.patch` fix (`1988ee6a`) lets `apfsck` validate the four slots reserved in the 1 GiB iSC for xART, Hardware and iSCPreboot.
-- Only the owner should confirm writes by holding for two seconds on the tablet. The local writer and USB ACM recovery share a single writer lock. Host `tools/install` stops at preview for fresh installs and reinstalls. For upgrades from 1.4.0, check for a compatible 26C62 system and keep `BOOT.BIN` and `VERSION` together. The host handles a different Apple build installed alongside the old system and a changed boot hook requiring a UEFI trial.
-- UniXNU adds “Install and update” without consuming an installed OS boot attempt. Firmware passes the ABL command line through `/chosen/piano,abl-bootargs`. `installer-self-image` verifies a new ESP generation and switches the menu atomically. Cleanup waits for the matching EFI boot.
-- [Option A](docs/BUILD.en.md) separates the six public `prebuilt` files from the installer pair. A recursive audit checks that the public distribution contains no proprietary firmware, keys or Apple assets. Read-only collection uses the owner's `super`, `persist`, `modem_a` and `bluetooth_a`. At runtime, `PianoTouch` and `PianoKeyboard` load firmware and `PianoAmps` reads the amplifier preset from `EFI/DARWIN/firmware/`. The UEFI build drops `SecParti.cfg` and retires `--secpart`.
-- Public builds use linear QSEED filtering and retain 5/9/12 V PD, QC, charge limits, bypass and the standard PPS 2:1 charge pump up to 5000 mA. Only Xiaomi's authenticated MiPPS extension from 5 A to 6 A (6000 mA) requires the owner's local `mipps_keys_local.h`.
-
-### Sensors, PianoStatus and versioning
-
-- Ambient light sensing (ALS) and four-way automatic rotation use a 66-file ODM/vendor manifest supporting plural ODM paths. The collector reads `super` and `persist` without writing either partition. The host can repair the sensor pack independently of a boot payload update. Touch follows orientation with `piano-touch-rotate=1`.
-- PianoStatus addresses 18 audit findings. It reads the driver’s charge limit on launch and offers a one-click “Restore saved setting …” action when preferences differ. It separates input power from battery power and shows a pending Next Boot choice after a cancelled restart.
-- PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main. A CommonMark container stack keeps nested examples out of release detection. The RC stays in history. A client running 1.4.0 remains up to date until a newer stable release appears. The installer can fetch its own exact candidate tag. Automatic discovery offers stable releases only.
-- XNU sees `2.0.0fc1` in module and dependency versions. The short bundle version, firmware identity, manifests and `VERSION` retain `2.0.0-rc1`. The bilingual documentation review covered 73 files and aligned installation, distribution, recovery and driver guidance.
-
-### Other changes since 1.4.0
-
-- Fixed amplifier I²C pull-up, gain rounding and audio period storage. Refreshed battery gauges on non-PD connections. Updated wideband Bluetooth SCO, LE scan and wake handling, Wi-Fi AirLink parenting and stalled station recovery.
-- Preserved USB transfer ownership across role changes, reaped delayed UFS completions, reported polling DMA and distinguished programmable mice from typing keyboards. Restored 16 KiB user mappings, kept individual rail votes and balanced idle holds and display power transitions.
-- Batched boot reads and signature checks, improved menu writes, selected H.264 for AirPlay and handled disk and helper errors. CI installs `dtc` and the sensor RPC test avoids a wakeup race.
-
-### On-device checks required before v2.0.0 GA
-
-1. Verify the exact eight published assets, boot the installer, test THP calibration and touch, join Wi-Fi, assemble from owner inputs and complete an authorized fresh install. Check iSC validation, cold boots, Android A, slot health and recovery after interruption.
-2. Test upgrade from 1.4.0 with Data preserved, installer refresh and EFI confirmation, ACM exclusion, rollback, host handoff for cross-build and hook changes, and sensor repair with an unchanged payload.
-3. Verify live lux, automatic brightness, all four rotations with touch, the six HID readings and wake. Test PianoStatus on Darwin, including launch, explicit restore, restart cancellation and both update languages.
-4. Recheck GPU conformance and recovery, scaling, video teardown, keyless charging, audio, USB, storage and wireless after sleep. Record the exact commit, ROM, panel, capacity, attempts, failures and untested combinations.
+**Still unverified on hardware** are CSOT panels, Global ROM tablets, Bluetooth pairing and audio streaming, internal camera capture and actual power loss during a FAT rename. The Global board file has synthetic host coverage only. Destructive on-tablet installation, reinstallation, `restore-android` and a GitHub release download over Wi-Fi on untouched stock HyperOS starting in 1970 have host, QEMU or KVM coverage as applicable. The RAM Wi-Fi run stopped at scanning and the ESP update preserved data.
 
 ## 1.4.0
 

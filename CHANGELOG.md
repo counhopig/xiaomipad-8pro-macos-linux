@@ -5,55 +5,57 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
-## 2.0.0-rc1
+## 2.0.0
 
-2026-12-28 · **预发布版 · 第一个候选版本（Release Candidate 1）**（`--prerelease`）· 小米平板 8 Pro（`piano`）· macOS 27.3（26C62）
+2026-12-28 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
 
-**RC1 尚待平板实机验收，通过后才能发布 v2.0.0 正式版。** 以下记录自 1.4.0 以来的变化。全新安装会清除 Android 用户数据。请先独立备份，按同一发布版本核验两个安装器文件，并阅读[安装指南](docs/INSTALL.md)。仅临时引导 `installer.img`，切勿将其刷入 `boot_a`。
+本版加入中英文触控安装器，可从机主自己的 HyperOS 提取固件。BOE 样机已分别验证 RAM 安装器和无密钥 Option A 构建的 macOS 首次启动。下列变更自 1.4.0 起算。
 
-### 小米平板 8 Pro 早期实测 · v1.5.0-rc1 · PR #10–#11
+**全新安装会清空 Android 用户数据，重装会清空 macOS 数据。** 请先独立备份并阅读[安装指南](docs/INSTALL.md)。核对同一版本的 `installer.img` 与 `installer-manifest.json`，仅用 `fastboot boot` 临时启动，切勿将安装器刷入 `boot_a`。
 
-以下数据来自此前的 `piano` 实测。RC1 仍需使用本次公开构建单独复测。
+### 安装、更新与分发
 
-| 测试 | 早期实测结果 |
+- 3200×2136 的 LVGL 界面在 RAM 中运行，用户态解码 THP 触控并使用本机校准，`ath12k` 提供 Wi-Fi。机主在平板上长按两秒确认写入。本地操作与 USB ACM 恢复共用一把写锁，主机上的 `tools/install` 全新安装和重装止于预览。
+- 从 1.4.0 [升级](docs/INSTALL.md#升级)前核对 26C62、扫描记录与实时检查点，`BOOT.BIN` 和 `VERSION` 须配套。缺少匹配记录、跨 macOS 构建或需要重建引导时转主机处理。跨构建会在旧卷旁写入新 System 与 Preboot 并保留 Data，重建引导须通过 UEFI 试启。
+- UniXNU 的“安装与更新”入口不扣减已安装系统的启动次数。固件通过 `/chosen/piano,abl-bootargs` 传递 ABL 命令行。`installer-self-image` 验证新一代 ESP 安装器后原子切换菜单，等匹配的 EFI 启动再清理。arm64 `apfs.ko` 匹配 `7.4.0-rc2-piano113`，修复后的 `apfsck` 可检查 1 GiB iSC 为 xART、Hardware、iSCPreboot 预留的四个槽位。
+- [Option A](docs/BUILD.md) 将 `tools/build prebuilt` 的六个公开文件与两个安装器文件分开，递归审计排除 Apple 载荷、厂商固件和私钥。UEFI 移除 `SecParti.cfg` 与 `--secpart`。只读采集使用本机 `super`、`persist`、`modem_a` 和 `bluetooth_a`。触控、键盘和功放在运行时读取 ESP 上的固件或预设。组装后的安装包须私有保存。
+- 公开构建使用线性 QSEED 滤波，保留 5/9/12 V PD、QC、充电上限、旁路和最高 5000 mA 的标准 PPS 2:1 电荷泵。仅小米 MiPPS 从 5 A 到 6 A 的认证扩展需要机主的本地密钥。
+
+### 候选版后的实机修复
+
+- **#19、#21 · PianoStatus** 从右向左排紧图标和读数，把余量留在起始端。图标与读数的间距通常为 4 pt，网络项为 3 pt，项目间距为 11 pt。为 `99.95 W` 舍入到 `100 W` 及 `GlyphUnknown` 仪表预留宽度。间距测试覆盖 1× 和 2× Retina。
+- **#20 · 显示、触控与 Wi-Fi** 新增九个固定版本的 `piano113` 模块，包括 `qcom-vadc-common`、`qcom-spmi-adc5-gen3`、`qcom_pdr_msg`、`pdr_interface`、`aux-hpd-bridge`、`fsa4480`、`pmic_glink`、`pmic_glink_altmode` 和 `phy-qcom-qmp-pcie`。启用 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` 防止探测期间断电。`installer-ui` 在 `/dev/fb0` 交接时限次重试，启动日志私存于 `/run/installer-setup.log`。Wi-Fi 依次加载 PHY、PCIe 和 `ath12k`。
+- **#22 · 多 ROM 固件** 支持 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN`。后续 OTA 必须通过分区与路径白名单、ELF/MDT 非重叠区间及哈希检查。GPU SQE 至少 32 KiB，AQE 至少 8 KiB，版本均须非零。蓝牙 NVM 上限统一为 16,384 字节。已知地区严格区分国行 `bd_p81.elf` 与 Global `bd_p81gl.elf`。采集、打包、桌面和驱动共用 `EFI/DARWIN/firmware/current/COMPLETE` 的实测长度和 SHA-256 清单，保留 `previous/` 供回退。通过结构校验不代表每个 OTA 都已实测。
+- **#23 · RTC** 固定并加载 `nvmem_qcom-spmi-sdam.ko` 和 `rtc-pm8xxx.ko`，`installer.img` 合计 27 条模块路径，已对照导出表核验 2,278 项符号导入。`/etc/installer-board` 的 `CLOCK_FLOOR` 取提交时间与 2026-01-01 UTC 的较晚者。启动时在 ACM 路径之外只读 `rtc0/since_epoch`，仅用下限至 2100 年之前的值设置系统时间。
+- **#23 · HTTPS 校时** 仅在时钟低于下限或尚未确认时，第一阶段才用 `X509_V_FLAG_NO_CHECK_TIME` 暂缓证书日期检查。仍校验 CA 和主机名，`NoRedirectHandler` 拒绝重定向，要求 `CLOCK_FLOOR ≤ Date < 2100`，计入最多一小时的 `Age` 后仍须早于 2100 年。先写 `/run/installer/clock-unconfirmed` 再设临时时间。第二阶段使用全新默认 TLS 连接，误差不超过 60 秒才清除标记。失败时保留标记，仅在回退目标仍低于下限时尝试按单调时钟补偿回退。
+
+### 图形、外设与桌面
+
+- [TurnipMetal 1.0.0](docs/METAL.md) 集成上游 `b3a3e7f` 和本机固件与带宽策略，新增光线追踪、网格着色器、稀疏内存、Metal 4 张量、机器学习、管线归档、分块着色器、图像块和光栅化速率图。GPU ABI 为 2，提交选择器为 7。仅启用四混合器硬件路径时，缩放光标能在 GPU 等待期间独立移动。双混合器 BOE 默认使用 WindowServer 软件光标。
+- VideoToolbox 改进 8K 编码、低延迟码率控制和队列拒绝处理，关闭时等待完成回复并释放资源。AirPlay 选择 H.264。修复功放 I²C 强上拉、增益取整和音频周期存储，改进蓝牙宽带 SCO、LE 扫描与唤醒、Wi-Fi AirLink 归属及停滞链路恢复。
+- 传感器采集支持多种 ODM 路径和 66 份参考文件。主机可单独修复传感器包。`piano-touch-rotate=1` 使触控跟随方向。HID 暴露两个 CPU 簇和 GPU 温度、电池温度、净电流与电压，样本缺失时撤回读数。非 PD 接入也会刷新电量计。
+- PianoStatus 修复 18 项审计问题。启动时读取驱动的充电上限，偏好不同时可一键恢复已存设置。区分输入功率与电池功率，在取消重启后显示待生效的下次启动项。直接读取 `main` 上的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，解析时排除嵌套示例。1.4.0 与本版候选版均会收到 2.0.0 提示。`VERSION`、固件标识、清单、`CFBundleShortVersionString`、`CFBundleVersion` 和项目内依赖版本统一为 `2.0.0`。
+- 恢复 16 KiB 用户映射，保留各方电源轨请求，平衡空闲保持和显示电源切换。缩减键盘、音频和 USB 栈帧后，所有 kext 启用 `-Wframe-larger-than=2048` 和 `-Werror`。USB 角色切换保留传输归属，UFS 回收延迟完成请求并报告轮询 DMA。区分可编程鼠标与键盘，批量读取引导数据并验签，改进菜单写入、磁盘和辅助程序错误处理。CI 安装 `dtc`，传感器 RPC 测试修复唤醒竞态。
+
+**早期实测（#10–#11）** 之前的 BOE 测试通过 `metal-conformance` 358/358，光追达 411.6 M rays/s，计算达 2664.8 GFLOPS，管线构建耗时下降 77.0%。跳过绑定后的恢复耗时 2011.9 ms，120 Hz 光标持续更新时等待 2022.3 ms。另测过 8 位 8K HEVC 编码、4K 低延迟编码和六项 HID 读数。这些数据来自此前的测试，8K 结果不包含帧率承诺。
+
+### 本版实机验证与范围
+
+机主在 BOE `p81 35-02-0b`、HyperOS `OS4.0.6.0.XPYCN` 的小米平板 8 Pro 上完成以下验证，保留了 Android 和 macOS 用户数据。
+
+| 路径 | 实测结果 |
 |---|---|
-| TurnipMetal 1.0.0 | `metal-conformance` 通过 358/358，`metal-rays` 达到 411.6 M rays/s，`piano-metal-probe` 达到 2664.8 GFLOPS。对比测试中管线构建耗时缩短了 77.0%。 |
-| GPU 等待 | 跳过绑定操作后，调度器恢复用时 2011.9 ms。光标以 120 Hz 持续更新时，等待用时 2022.3 ms。 |
-| VideoToolbox | 已实测 8 位 8K HEVC 编码和 4K 低延迟编码。此处未给出 8K 帧率。 |
-| 六项实时 HID 读数 | `Sm8750ThermalHidService` 上报两个 CPU 簇和 GPU 的温度。`PowerHidService` 上报电池温度、净电流和电压。 |
+| RAM 显示与触控 | `fastboot boot installer.img` 未写 `boot_a`。`af54000.displayport-controller` 绑定成功。两次轮询（200 ms）后 `fb0` 切到 3200×2136 `msmdrmfb`，`/dev/dri/card1` 可用。显示子系统和两路面板电源在 133 秒后仍开启，未再出现 31.7 秒断电。`installer-ui` 正常运行，`nt36532e-thp` 在 124 ms 收到首帧（5192 字节），`thp-touch` 提供 `/dev/input/event3`。 |
+| RAM 时钟与网络 | PMIC `rtc0` 在启动 6.37 秒时同步至 2026-12-28 UTC。`1c00000.pcie` 建立 PCIe Gen 3 ×2 链路，`wcn7860 hw2.0` 上线。`installer-net scan` 在 2.4 和 5 GHz 扫到 20 多个热点。 |
+| OS4 固件 | `collect-owner`、`unpack`、`verify` 和 `stage_esp` 成功处理全部 17 个文件并发布带回退副本的清单。变化的文件为 `gen80000_aqe.fw`（25,340 字节）、`gen80000_sqe.fw`（111,892 字节）、`gen80000_zap.mbn`（12,088 字节）及 `vpu35_4v.mbn`（2,413,256 字节）。 |
+| 无密钥启动 | 全新环境构建的六文件 `DIST` 不含厂商固件或私钥。主机用 `tools/build bundle --prebuilt` 和 `--firmware-root` 加入本机 OS4 固件，核验 `BUILD-MANIFEST.json` 的 28 个文件后，首次即启动 macOS 27.3（`26C62`）。 |
+| 图形、视频与显示 | `/Library/Firmware/` 的 SHA-256 与本机 OS4 一致。`Sm8750Gpu`（Adreno 830、TurnipMetal、`sm8750-gpu = 2`）通过 PAS 13 ZAP，`Sm8750Video`（`sm8750-video = 6`）通过 PAS 9 VPU35。VideoToolbox 的原生 V11 AVC、HEVC、VP9、AV1 检查返回 0。`Sm8750Dpu` 在双 KTZ8866 下以 3200×2136、120 Hz 运行，欠载 0 次、故障 0 次。 |
+| 输入、音频与无线 | `PianoTouch` 到达阶段 7，`PianoKeyboard` 到达阶段 6，`PianoKeyboardMT` 与 `AppleMultitouchTrackpadHIDEventDriver` 配套运行。`PianoAudio` 报告 `PlaybackAmplifiers=ready`（4 个 FS19xx 与 ADSP）。`Sm8750Wifi` 的 `en0` 为 −25 dBm、2402 Mbps。`Sm8750Bluetooth` 注册 H4。 |
+| 电源 | 无密钥 `PianoChargePump` 无 `MiPpsKeys` 属性（0 个密钥），`Present=1, Enabled=1, Faults=0, HwFaultLatched=0`。`PianoChargePolicy` 正在监管。机主在另一次私有构建中单独验证了 `MiPpsKeys=10`。 |
+| 光感与旋转 | `Sm8750Sensors` 从 ESP 载入 318 项、338,483 字节的 `piano-sensors.pack`。机主确认 `Sm8750AlsService` 实时光感、自动亮度与 `sm8750-rotated` 四向重力旋转均正常，接上键盘保护套时暂停旋转。 |
+| PianoStatus | 五套已签名的 `arm64e` Darwin 测试 `boot_state_test`、`update_test`、`metrics_test`、`test_power`、`StatusFixture.app` 均以 0 退出。`popover-test` 的 `en` 和 `zh-Hans` 均通过，机主目视确认桌面间距，两份 GitHub 更新日志均返回 HTTP 200。 |
 
-- [TurnipMetal 1.0.0](docs/METAL.md) 引入上游 `b3a3e7f`，保留 piano 的固件和带宽策略。新增光线追踪、网格着色器、稀疏内存、Metal 4 张量、机器学习、管线归档、图块着色器、imageblock 和光栅化速率图（RRM）。GPU ABI 为 2，选择器 7 用于提交任务。仅启用四混合器硬件光标时，缩放光标才可在等待 GPU 时独立移动。双混合器 BOE 面板默认由 WindowServer 合成软件光标。
-- VideoToolbox 在销毁会话时等待完成应答，处理队列拒收并在关闭时释放资源。传感器采样失效时会撤回对应读数。缩减键盘、音频和 USB 的栈帧后，所有 kext 构建统一启用 `-Wframe-larger-than=2048` 和 `-Werror`。
-
-### 安装器与分发 · PR #12–#17
-
-下列改动已按组件在主机、QEMU 或 KVM 上测试。**RC1 的完整流程仍待实机验证。**
-
-- 3200×2136 中英双语 LVGL 安装器配套使用 `installer.img` 和 `installer-manifest.json`。用户态处理原始 THP 触控数据，通过方案 A 提取机主设备上的校准数据，在内存中启动 `ath12k` Wi-Fi。安装器使用匹配 `7.4.0-rc2-piano113` 的 arm64 `apfs.ko`。`apfsprogs-volume-limit.patch` 修复（`1988ee6a`）让 `apfsck` 能校验 1 GiB iSC 容器为 xART、Hardware 和 iSCPreboot 预留的四个卷槽位。
-- 写入须由机主本人在平板上长按两秒确认。本机写入流程与 USB ACM 恢复通道共用写锁。主机 `tools/install` 的全新安装和重装停在预览。从 1.4.0 升级时，请检查现有 26C62 系统是否兼容，并保持 `BOOT.BIN` 与 `VERSION` 配套。跨 Apple 构建的并排安装，以及启动钩子变更所需的 UEFI 试启动，均交由主机处理。
-- UniXNU 新增“安装与更新”（Install and update）菜单项，不消耗已安装系统的启动尝试次数。固件通过 `/chosen/piano,abl-bootargs` 传递 ABL 命令行。`installer-self-image` 校验 ESP 上的新一代安装器并原子切换菜单，等对应版本通过 EFI 启动后才清理旧版本。
-- [方案 A](docs/BUILD.md) 将六个公开 `prebuilt` 文件与两个安装器文件分开。公开分发包须通过递归审计，不含专有固件、密钥或 Apple 资源。只读采集使用机主设备的 `super`、`persist`、`modem_a` 和 `bluetooth_a`。运行时，`PianoTouch` 和 `PianoKeyboard` 从 `EFI/DARWIN/firmware/` 加载固件，`PianoAmps` 从同一目录读取功放预设。UEFI 构建移除 `SecParti.cfg`，停用 `--secpart`。
-- 公开构建采用线性 QSEED 滤波，保留 5/9/12 V PD、QC、充电上限、旁路和最高 5000 mA 的标准 PPS 2:1 电荷泵。仅小米 MiPPS 从 5 A 到 6 A（6000 mA）的认证解锁需要机主本地的 `mipps_keys_local.h`。
-
-### 传感器、PianoStatus 与版本标识
-
-- 环境光感应（ALS）和四向自动旋转使用含 66 个文件的 ODM/vendor 清单，支持复数形式的 ODM 路径。采集器只读访问 `super` 和 `persist`。即使启动载荷不变，主机也能独立修复传感器包。默认启用 `piano-touch-rotate=1`，让触控坐标跟随方向旋转。
-- PianoStatus 修复了 18 项审计问题。启动时以驱动中实际生效的充电上限为准，保存值不一致时提供“恢复已保存的设置……”按钮，由用户一键恢复。界面区分输入功率和电池功率，取消重启后仍会提示尚未清除的“下次启动”目标。
-- PianoStatus 直接读取 main 上的 `CHANGELOG.md` 和 `CHANGELOG.en.md`。CommonMark 容器栈可避免把嵌套示例当成发布版本。RC 保留在历史记录中。在下一个正式版发布前，1.4.0 客户端仍显示为最新。安装器可按准确标签获取对应候选版，自动检查只推荐正式版。
-- XNU 使用的模块和依赖版本为 `2.0.0fc1`。软件包显示版本、固件标识、清单及 `VERSION` 保留 `2.0.0-rc1`。本次双语文档审校覆盖 73 个文件，统一了安装、分发、恢复和驱动说明。
-
-### 自 1.4.0 以来的其他变化
-
-- 修正功放 I²C 上拉、增益取整和音频周期存储，接入非 PD 电源时刷新电量计。调整蓝牙宽带 SCO、LE 扫描与唤醒、Wi-Fi AirLink 挂接关系和站点连接停滞后的恢复逻辑。
-- USB 切换角色时保留传输所有权，回收延迟完成的 UFS 请求，上报轮询 DMA，区分可编程鼠标与打字键盘。恢复 16 KiB 用户映射，保留各方的电源轨请求，平衡空闲保持和显示供电切换。
-- 批量处理启动读取和签名检查，改进菜单写入，为 AirPlay 选择 H.264，处理磁盘和辅助程序错误。CI 安装 `dtc`，传感器 RPC 测试修复唤醒竞态。
-
-### v2.0.0 正式版发布前必须完成的实机检查
-
-1. 核验同一版本的八个发布文件，引导安装器，测试 THP 校准和触控、Wi-Fi 联网、使用机主设备上的文件组装系统及经授权的全新安装。检查 iSC 校验、冷启动、Android A、槽位状态和中断恢复。
-2. 测试从 1.4.0 升级并保留 Data、安装器刷新及 EFI 确认、ACM 互斥、回滚、跨构建与钩子变更时转交主机，以及载荷未变时修复传感器包。
-3. 验证实时照度、自动亮度、四向旋转与触控、六项 HID 读数和唤醒。在 Darwin 上测试 PianoStatus 启动、手动恢复、取消重启和两种语言的更新检查。
-4. 复测 GPU 一致性与恢复、显示缩放、视频会话销毁、无密钥充电，以及休眠后的音频、USB、存储和无线连接。记录准确提交、ROM、面板、容量、尝试次数、失败情况和未测组合。
+**尚未实机验证** 的范围包括 CSOT 面板、Global ROM 平板、蓝牙配对与音频串流、内置摄像头采集，以及 FAT 重命名途中真实掉电。Global 板文件仅经主机模拟测试。平板端清盘全新安装、重装、`restore-android` 及在时钟为 1970 年的未改动原厂 HyperOS 上经 Wi-Fi 从 GitHub 下载发布包，仅有相应的主机、QEMU 或 KVM 测试覆盖。实机无线测试止于扫描，ESP 更新未清空数据。
 
 ## 1.4.0
 
