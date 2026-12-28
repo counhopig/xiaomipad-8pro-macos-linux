@@ -3,6 +3,10 @@
 
 [中文](METAL.md) · [Build guide](BUILD.en.md) · [Architecture](ARCHITECTURE.en.md)
 
+Current integration is **TurnipMetal 1.0.0** (upstream `b3a3e7f5`, local `709652c6` and `717ac7a6`). Previous `piano` device results were `metal-conformance` 358/358, `metal-rays` 411.6 M rays/s and `piano-metal-probe` 2664.8 GFLOPS. Date and full build identity were unspecified for this set. Do not extrapolate to other units, test groups or v2.0.0 qualification.
+
+## Historical baseline
+
 Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17.0 desktop and boot images at `500a4b3a`.
 
 `AGXAccelerator` · `MetalPluginName = TurnipMetal` · `MetalPluginClassName = TurnipMetalDevice` · `gpu-core-count = 6` · 11520 MiB GPU / 1536 MiB WindowServer · DCVS 1100 MHz · ACD on · Slumber 5.57 ms.
@@ -15,16 +19,18 @@ Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17
 
 1. The [accelerator descriptor](../drivers/soc/gpu/Sm8750Gpu.json) names `TurnipMetal` and `TurnipMetalDevice`. Metal loads `/System/Library/Extensions/TurnipMetal.bundle`. PianoStatus shows the detected plug-in. HardwareDiag also shows the class.
 2. On a shader cache miss, the [driver](../userland/metal/driver/Compiler.mm) passes the target, plug-in path and cache identity to `MTLCompiler`. A separate process runs `Contents/Resources/libAdrenoCompiler.dylib`. The compiler reads AIR bitcode, lowers it to NIR and uses ir3 to produce Adreno code. The driver and compiler exchange the format in [shader_abi.h](../userland/metal/shader_abi.h).
-3. The [backend](../userland/metal/backend/) uses Mesa Turnip and submits through [gpu_abi.h](../drivers/soc/gpu/Sm8750Gpu/gpu_abi.h). The [kernel core](../drivers/soc/gpu/Sm8750Gpu/core/) owns mappings, residency, scheduling and completion. The GPU uses a 39-bit virtual address space. Each connection has handles for buffer objects, queues and timeline events.
-4. The compositor waits on the producers of its base and overlay through [GpuFrame.h](../drivers/soc/gpu/GpuFrame.h). A refresh polls for completion and can leave the last frame displayed. The video encoder waits on its input surface. A screenshot holds swap completion while reading so WindowServer cannot reuse the frame early.
+3. The [backend](../userland/metal/backend/) uses Mesa Turnip and submits through [gpu_abi.h](../drivers/soc/gpu/Sm8750Gpu/gpu_abi.h). The [kernel core](../drivers/soc/gpu/Sm8750Gpu/core/) owns mappings, residency, scheduling and completion. The GPU uses a 39-bit virtual address space. Each connection has handles for buffer objects, queues and timeline events. `GpuAbiVersion = 2` and `GpuOpenType = 0x41330002`. Selector 7 is `GpuMethodSubmit` and 12 is Bind. Shader ABI and compiler cache identity are separate.
+4. The compositor waits on the producers of its base and overlay through [GpuFrame.h](../drivers/soc/gpu/GpuFrame.h). A refresh polls for completion and can leave the last frame displayed. The video encoder waits on its input surface. A screenshot holds swap completion while reading so WindowServer cannot reuse the frame early. Only the four-mixer hardware cursor path, when enabled, lets a scaled cursor move independently while the desktop waits for the GPU. On the two-mixer BOE panel, WindowServer composites the software cursor by default (`native-gop-display-hw-cursor=0`). A moving cursor cannot establish a completed desktop flip.
 
 Platform-signed `com.apple.WindowServer` owns ring 0 and preempts apps. Rings 1–3 use owner affinity, GPU-time fairness and cross-ring dependencies. The default is `sm8750-gpu-mem-ws-reserve-mib=1536`. A zero mapped cap derives the budget from RAM. The static backend shares Mesa with the compiler. Recovery tracks event and surface dependencies and rechecks the original ring and fence before assigning blame.
 
-Metal 4 covers queues, command allocators and buffers, argument tables, compiler, counters and ICB, with 8×8 SIMD-group matrices and hazard tracking. Tensors, pipeline archives and texture view pools are unavailable. Extend hardware tests to compositor contention, preemption recovery, memory pressure and sustained rendering.
+Metal 4 implements queues, command allocators, buffers and encoders, argument tables, compiler, counters, ICB, 8×8 SIMD-group matrices, hazard tracking, single-plane tensors, pipeline archives and texture view pools. Sparse heap, texture, depth and placement paths exist. Mesh shaders run as compute before the render pass. Ray tracing is capability-gated.
+
+Mesh in ICB, multi-plane tensors, ray curves and traversal metrics remain unsupported. Report per-case device results separately from implementation coverage. Exercise compositor contention, preemption recovery, memory pressure and sustained rendering.
 
 ## Build a matched set
 
-Use the SDKs, firmware and container from the [build guide](BUILD.en.md). Set `inputs` to the input directory and `out` to a writable directory outside the repository with room for the full desktop. The commands below keep writable caches under `out` so the input tree can remain read-only.
+This is a private source build. Keep this cache configuration out of public release builds. Use the SDKs, firmware and container from the [build guide](BUILD.en.md). Set `inputs` to the input directory and `out` to a writable directory outside the repository with room for the full desktop. The commands below keep writable caches under `out` so the input tree can remain read-only.
 
 Check sector count and Android allocation in the [runbook](INSTALL-RUNBOOK.en.md). The example assumes 512 GB with Android 16 GiB. `--esp --persistent-data --reset-after 0` belong to desktop and cannot be passed directly to bundle.
 
@@ -51,7 +57,7 @@ The graphics build fetches missing source objects and archives. There is no need
 
 `PianoTouch` requests pre-wake before delivering a native touchscreen HID report. With the default `sm8750-gpu-boost=1`, the DCVS service wakes a sleeping GPU on input and requests a 734 MHz floor for 300 ms after the latest event. The thermal and launch caps apply to the initial wake vote. With screen slumber active, touches on a dark panel do not wake the GPU. Check the run-time switch with `sysctl machdep.sm8750_gpu_boost`.
 
-[Display bandwidth](../drivers/soc/display/Sm8750Dpu/DpuHw.h) for the 3200×2136 panel is independent of CPU requests. The 60 Hz timing has a longer vertical total and uses the same average vote as 120 Hz.
+[Display bandwidth](../drivers/soc/display/Sm8750Dpu/DpuHw.h) for the 3200×2136 panel is independent of CPU requests. The 60 Hz timing has a longer vertical total and uses the same average vote as 120 Hz. Compare scaling and seams in identical modes for public prebuilt separable linear QSEED and ordinary builds using OnePlus `DpuScaleLut.h`. Label version and filter. PianoStatus can corroborate plug-in, mode and refresh. Clock ceilings and IRQ metrics cannot establish an instantaneous GPU clock.
 
 | Refresh | Average kB/s | Peak kB/s per channel |
 | --- | ---: | ---: |
@@ -85,6 +91,11 @@ Set `llvm21` to the LLVM prefix and `MACOS_SHARED_CACHE` to the cache directory.
 
 ## Tablet acceptance and rollback
 
+Desktop includes `/opt/piano/libexec/piano-metal-probe`. Build the [three standalone tools](../userland/bench/README.en.md) with `python3 tools/build-support/metal_programs.py OUTPUT` **inside the build container**. Both the default desktop and public userland archive omit them. `--driver PATH.bundle` affects only the current process.
+
+- On the tablet, enumerate cases with `metal-conformance --list` and select cases or groups by name. Exclude the deliberate `fault` group from routine runs. The host target runs harness unit tests and conditional shader syntax checks only.
+- `metal-bench [submits encoding passes layers meshes memory pipelines]` accepts one or more names. `metal-rays [--frames N] [--picture FILE.png]` times builds, refits and traversal. Record options, temperature, settings and frame count.
+
 Keep a known-working boot and desktop set available before installing a test build. After boot, inspect the registry and run the ordinary probes on the tablet.
 
 ```sh
@@ -102,6 +113,6 @@ For a separate Metal copy test and storage benchmark, run `hardware-diag --json 
 - Verify the plug-in and class above, WindowServer login, the first shader compile and repeat launch. Confirm the compiler service can load its signed plug-in and subsequent runs reuse valid shader cache entries.
 - Test scrolling, rotation, scaling, animations and repeated screenshots at every available panel mode. As root, capture a frame with `/usr/local/bin/gop-shot /tmp/frame.png`. Check colors, cursor position, split-pipe seams, underrun counters and SMMU faults under simultaneous GPU and video activity.
 - Exercise idle, first touch, screen blanking, suspend and resume. Check the first rendered frame, cap enforcement, panel power and battery temperature under sustained load. Compare the same workload and display settings with the previous build.
-- Test Core Image, IOSurface sharing and hardware encode/decode. Run the [device conformance cases](../tests/metal/conformance/) on a development device. The intentional fault group requires a separate recovery test window.
+- Test Core Image, IOSurface sharing and hardware encode/decode. Run the [device conformance cases](../tests/metal/conformance/) on a development device. The intentional fault group requires a separate recovery test window. Count DPU underruns, late latches, display SMMU faults, GPU page faults, hangs and resets separately, including startup. Record passes, failures and skips by group. For VideoToolbox record 8K HEVC bit depth, frame rate and low-latency settings and check close errors and surface release.
 
 For rollback, follow the [recovery guide](INSTALL.en.md#recovery). Keep the boot products, kernel collection, trust cache and desktop from the same known-good build. A plug-in switch cannot change the kernel ABI. Preserve user data and customized startup files. Avoid downgrading macOS on a Data volume already used by a newer release.

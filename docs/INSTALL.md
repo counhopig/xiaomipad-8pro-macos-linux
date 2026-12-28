@@ -3,11 +3,13 @@
 
 [English](INSTALL.en.md)
 
-本指南适用于小米平板 8 Pro（`piano`）。实测样机为 16 GB RAM、512 GB UFS、BOE 面板，使用 `android-macos` 布局。当前命令行仅支持预览全新安装和重装。已有系统可检查升级条件、中断记录和原厂恢复备份。
+**先备份。** 在平板上全新安装会清空 Android 用户数据，重装会清空 macOS 数据，恢复原厂也会擦除数据。把个人文件与可单独恢复的原厂 GPT、同版 A 槽启动三件套分别保存在平板外并核验。ESP 上的副本无法替代独立备份。主机 `tools/install install` 新装和重装只预览。
+
+仅限小米平板 8 Pro（`piano`），目标为 macOS 27.3（26C62）。已有实测来自 BOE、16 GB RAM、512 GB UFS 的双启动样机。动态内存表和实时分区校验允许检查其他容量，CSOT、其他容量组合及面板校准须另验。下述平板安装流程已实现并有主机测试，全新安装与 THP 触控仍待 v2.0.0 真机验证。只使用已发布、核验过的配套资产。
 
 ## 准备
 
-按[快速上手](HOW-TO-START.md)准备主机和固件，按[构建说明](BUILD.md)生成安装包。USB 权限规则为 `tools/installer/70-piano-macos-installer.rules`。进入引导程序 Fastboot 后，把示例路径和序列号替换成本机实际值。
+先按[快速上手](HOW-TO-START.md)确认 Android A 能独立启动，OTA 已结束且未在合并快照，启动加载器已解锁。开机验证后回到引导程序 Fastboot。将下例的序列号换成本机值，每次 USB 重连都要复核。`WORK` 仅供主机操作使用。
 
 ```sh
 fastboot devices
@@ -21,9 +23,28 @@ done
 
 期望值依次为 `piano`、`yes`、`no`、`a`、`yes`、`no`，最后一项是剩余重试次数。若状态异常，先停下排查。即使 A 槽已标记成功，也要在安装前验证 Android A 能完成启动。
 
-## 安装
+## 在平板上安装
 
-下面的命令会连接 Fastboot 中的平板，临时启动 RAM 维护环境并预览布局。它不写分区，也不生成完整备份。请先保存工作。
+1. 从 [piano 发布页](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases) 的同一完整正式版下载镜像和安装器清单。在下载目录运行 `sha256sum installer.img installer-manifest.json`（macOS 用 `shasum -a 256 installer.img installer-manifest.json`），分别与可信发布元数据中对应文件的 SHA-256 比对。再查清单格式 1、`board=piano`、版本、镜像大小（96 MiB）和摘要。`PREBUILT-SHA256SUMS` 不覆盖这两个文件。缺件或不符就停。
+2. 在下载目录临时启动。**绝不能把这个 Android v2 镜像刷入 `boot_a`。**
+
+```sh
+fastboot -s "$SERIAL" boot installer.img
+```
+
+3. 等待「小米平板 8 Pro · macOS 安装」。Fastboot 返回成功不代表界面已运行。切换中文或英文，检查项目版本、型号、容量、现有系统及电量。安装器核验 `hwid.project=9`、序列号、解锁与 A 槽健康状态、合并状态、实时 FDT 和 GPT。两颗电量计均须 ≥30%，可用 RAM ≥3 GiB。原厂布局要求原始 Android v4 `boot_a`。若已挂接引导、界面只读、触控失效或 Wi-Fi 不可用，停止并用 USB 主机检查，备齐匹配的 Android 原件。主机 ACM 通道优先并与本机共用写锁。看到「电脑正在操作这台平板」就到电脑查看进度，别断电。
+4. 在可选操作中选全新安装。只提供 `android-macos` 和 `android-linux-macos`，后者仅给 Linux 留空分区。界面标 GB，按 GiB 计算。Android 数据区至少 16 GiB，可选 Linux 至少 68 GiB（含固定 60 GiB 根分区），余量给 macOS（至少 64 GiB）。另留 ESP 1 GiB、NVRAM 8 MiB。要求 4096 字节扇区和 8 MiB 对齐。原厂启动备份大小加 560 MiB 必须严格小于新 ESP 容量。
+5. 选择地区（`zh_CN`、`zh_TW`、`en_US`、`en_GB`、`ja_JP`、`ko_KR`），决定系统语言、区域和时区，与安装界面语言分开。默认管理员为 `admin`，密码 `admin`。自定义用户名须符合 `[a-z][a-z0-9_]{0,30}` 且非保留名，密码 1–128 个字符、不含 NUL，两次输入一致。两种账户均启用自动登录。首次登录立即改默认密码，另行关闭自动登录。
+6. 连接可上网的开放或个人 PSK/SAE Wi-Fi。SSID 为 1–32 字节可打印字符，个人网络口令 8–63 字节。不要依赖门户认证或 802.1X。须能访问 GitHub Releases/API、Apple 恢复镜像成员及解密所需资料。以现场估算的下载量和耗时为准。
+7. 逐项核对「将清空」「保留」和「分配」。**仅机主确认无误后长按 2 秒才开始事务。** 接好电源，完成前不要关机。助手须停在预览，不能代为确认。
+
+全新安装会改 GPT、格式化 ESP、保存恢复文件和进度、擦除数据，在 `macos` 暂存下载并直接组装 APFS，最后写存储头。可复用匹配的中断下载。安装器会核验 ESP，首次可为原厂 v4 `boot_a` 接入引导并写入、回读。安装后分开验证 macOS 冷启动、Android A 完整启动和槽位状态。
+
+**本机材料。** 安装器优先校验本机缓存，也可只读采集 `super` 中的 `vendor_a`、`odm_a` 及 `modem_a`、`bluetooth_a` 的 17 项固件，结合 `persist`、SoC 属性和 ROM 配置绑定校准。需有已绑定的传感器包或通过固定清单的采集结果。包不符时转主机。不要上传原厂数据。
+
+## 主机预览
+
+按[构建说明](BUILD.md)在 Linux 上用同版公开组件或从源码生成匹配磁盘的私有安装包。USB 权限规则为 `tools/installer/70-piano-macos-installer.rules`。保存工作后，以下命令从 Fastboot 临时启动 RAM 环境，只预览布局，不写分区也不生成完整备份。
 
 ```sh
 python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
@@ -32,9 +53,24 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 检查本机磁盘容量、原厂保护分区、`userdata` 起点及分配方案。示例中 16 GiB 是 Android 数据区大小。**预览后停止，不要照抄计划中的擦除或刷写命令。**
 
-样机的引导程序在传输约 21 GiB 稀疏系统盘时断连，旧流程在传输前已擦除数据。RAM 维护环境的 `blkstream` 流式写入当前仅接入 `tools/install update`（在已有 APFS 容器内替换 System 与 Preboot 卷），尚未接入全新安装与重装路径。安装器始终通过 Fastboot 在 RAM 中启动 v2 维护镜像。将其写入 `boot_a` 曾导致引导程序切槽。独立 v2 Stage 0 镜像的格式和回滚索引与原厂 v4 镜像不同，未在本机验证持久启动。
+旧主机流程曾在擦除后传输约 21 GiB 稀疏镜像时断连。主机仅在升级中用 RAM Linux `blkstream` 替换 System 和 Preboot。曾把 v2 维护镜像写入 `boot_a` 导致切槽，独立 v2 Stage 0 与原厂 v4 的格式和回滚索引不同，未验证持久启动。
 
 ## 升级
+
+PianoStatus 从 main 直接读 `CHANGELOG.md` 和 `CHANGELOG.en.md`，仅提示项目版本和说明。安装器另查 GitHub 发布资产。不要使用 Apple 系统更新，也不要降级。
+
+| 当前情况 | 路径 |
+|---|---|
+| UniXNU 已有「安装与更新」 | 进入该项检查新版本。更新安装环境后重启，再选该项确认新一代，随后单独选择系统更新。 |
+| macOS 构建号相同，扫描、APFS 检查点、机主资料和引导均匹配 | 平板可按已装扫描记录下载匹配组件及 Apple 内核集合成员，更新项目并保留 Data。 |
+| 旧版或主机安装（含 1.4.0）缺少匹配扫描，引导损坏、需重新挂接或试启动，或跨 macOS 构建 | 用主机检查或恢复。跨构建保 Data 要由主机核实新旧空间不重叠，在原系统旁写入新的 System/Preboot 再切换。 |
+| 存在未完成的事务 | 保留所有暂存文件，只继续界面提供的原操作。无法验证就转主机。 |
+
+**安装环境。** 菜单切换到已校验的 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}`。这四个启动部件来自镜像。下一次匹配的 EFI 启动才核验待确认记录、确认并清理旧代，期间即使未安装系统也可能写 ESP。直接 Fastboot 启动不能确认。该 Linux 类型入口不消耗已装系统尝试次数。macOS 暂停且入口可用时可停在该项等待选择，不承诺自动恢复。单有主机安装包不能保证此入口存在。
+
+已有 ESP 的预检下限为更新安装器 128 MiB、重装 256 MiB、普通更新 320 MiB、恢复已暂存更新 4 MiB。发布新安装环境时可用空间还须严格大于四个部件总大小加 4 MiB。暂存实际文件和回退副本另有容量检查。
+
+### 主机升级
 
 保留原始 `WORK`，将 `UPDATE_WORK` 指向新空目录，`OUT` 为对应构建输出。预览后单独授权才可追加 `--execute`。更新不读取原始 backup.json，手动核实备份。
 
@@ -45,17 +81,19 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
   --work "$UPDATE_WORK"
 ```
 
-执行升级时，即使引导载荷未变，安装器也会检查 `EFI/UniXNU/piano-sensors.pack`。包缺失或损坏时，只读采集本机传感器注册表、SoC 属性和活动槽配置。采集失败时保留 ESP 原文件。`rom.tar` 和本地复数目录 `sensors` 的 ODM 配置都须匹配 `pins/stock-piano.toml` 中的 OS3.0.303.0.WPYCNXM 清单。对 OS4 等未验证的 ROM，显式指定 `--allow-unpinned-rom-sensors` 可跳过参考文件摘要和长度匹配，仍检查路径、大小上限和文件类型。
+主机单独判断 System/Preboot、引导和 ESP 更新。需要时先发布完整的 17 项私有固件再替换 `BOOT.BIN`。传感器修复独立进行。主机优先只读采集 `persist.tar`、SoC 属性和 `rom.tar`，无 ROM 归档才回退到 `firmware/vendor/piano/sensors/`。固定清单共 66 条 ODM 与 vendor 记录，复数 `/odm/etc/sensors/config/json.lst`、`sns_reg_config` 与旧版单数 `/odm/etc/sensor/config/json_list` 有别。
+
+执行升级时，即使引导载荷未变，安装器也会检查 `EFI/UniXNU/piano-sensors.pack`。包缺失或损坏时，只读采集本机传感器注册表、SoC 属性和活动槽配置。主机采集失败时会告警并保留 ESP 原文件。`rom.tar` 和本地复数目录 `sensors` 的 ODM 配置都须匹配 `pins/stock-piano.toml` 中的 OS3.0.303.0.WPYCNXM 清单。对 OS4 等未验证的 ROM，显式指定 `--allow-unpinned-rom-sensors` 可跳过参考文件摘要和长度匹配，仍检查路径、大小上限和文件类型。
 
 工作目录应放在仓库之外并限制访问。`resume` 在写入暂存包前会核对 `install-state.json` 中的 SHA-256，拒绝内容已变的文件和符号链接。安装器校验 ESP 上的两份临时文件后，先写入 SHA-256 校验文件，再替换包。修复时会把旧包保留为 `piano-sensors.pack.PREV`，直到回读校验通过。若写入中断，请保留现场文件供下次升级使用。没有校验文件且没有写入中断痕迹的旧包只能核对结构和必需路径。
 
 RAM 环境的 `installer-device stock-probe` 报告槽位、逻辑分区映射、文件系统、无线分区和面板文件是否存在。`collect-sensors` 只在内存中暂存允许的校准输入。独立的 `collect-stock` 按 A 槽参考清单校验 17 项固件后暂存于内存，不选择尚未验证的国际版无线配置。这些辅助命令不写入闪存，也不构成操作设备的授权。
 
-新事务分别判断两项。System UUID 或 `root_code_sha256` 不同，或选择 `--reinstall-system`，才通过 RAM Linux blkstream 替换 System/Preboot。提交前检查元数据和位图，提交后核对超级块和块 0，不能据此宣称完整回读所有数据页。保留 Data、VM 和 LUN0 布局。不得降级。
+System UUID 或 `root_code_sha256` 不同，或选择 `--reinstall-system`，才通过 RAM Linux blkstream 替换 System/Preboot。提交前检查元数据和位图，提交后核对超级块和块 0，不能据此宣称完整回读所有数据页。保留 Data、VM 和 LUN0 布局。不得降级。
 
 **批准 `tools/install update --execute` 前检查空间。** 若预览要求替换 System，在主机执行 `df -B1 "$UPDATE_WORK"`，再对所选安装包执行 `stat -c %s "$OUT/bundle-android-macos/disk.sparse"`（按实际布局调整路径）。`$UPDATE_WORK` 所在文件系统的可用字节数必须**严格大于 `disk.sparse` 的逻辑大小加上暂存、备份及文件系统元数据开销**。无法确认余量就停止。安装器先写入 `PREPARED` 才检查空间。
 
-引导匹配（`boot_a: unchanged`）即跳过试启动和刷写，即使替换了 System。Stage 0 或 UEFI 改变时可能要求 `re-hook required`，须有匹配 Android v4 内核。无 Android 的现有布局仅支持引导匹配的更新。两项均不变时仅换 ESP 载荷，仍须检查槽位标记。
+引导匹配（`boot_a: unchanged`）即跳过试启动和刷写，即使替换了 System。Stage 0 或 UEFI 改变时可能要求 `re-hook required`，须有匹配 Android v4 内核。无 Android 的现有布局仅支持引导匹配的更新。仍可能需要修复 ESP 和标记槽位。
 
 仅重建引导时，安装器在 RAM 试启 `uefi-esp.img`，180 秒定时返回引导程序。须由安装器确认六个 SDAM2 守卫字节清零，且互补双字节 ACK 置位 bit 7 并匹配本轮 1–127 随机数。之后才允许写 boot_a 并完整回读。`inspect`、USB 枚举或守卫清零本身均不能证明成功。
 
@@ -65,7 +103,7 @@ RAM 环境的 `installer-device stock-probe` 报告槽位、逻辑分区映射�
 
 ### 只重装 macOS
 
-使用 `install --keep-android-linux`、原布局和同版本原厂启动镜像目录预览。此路径同样需要传输系统盘，当前只提供预览。
+平板重装须有已保存的有效备份和兼容引导。确认后保留 Android/Linux，清空 macOS，旧载荷及其回退副本失效。主机则使用 `install --keep-android-linux`、原布局及匹配的原厂启动镜像，**只预览**。
 
 ```sh
 python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-android-macos \
@@ -77,7 +115,13 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 ### 备份放在哪
 
-完整保存原始 `$WORK/backup`，含 `backup.json`、`table.txt`、`gpt.bin` 和 `android/{boot_a,init_boot_a,vendor_boot_a}.img`。doctor 使用其父目录。备份不含个人文件，须另存。摘要无法证明序列号、磁盘 GUID、受保护前缀、分区表或 Android 来源一致。
+**平板 ESP。** 保留以下目录及校验文件。它们与主机工作目录不可互换。
+
+- `EFI/DARWIN/{BOOT.BIN,VERSION,IDENTITY.BIN,UPDATE.TXN}` 是载荷、版本、身份和更新事务。`EFI/UniXNU/{UniXNU.efi,unixnu.toml,piano-sensors.pack}` 保存加载器、菜单和传感器包。
+- `EFI/DARWIN/firmware/current/COMPLETE` 标识完整代，保留固件和可用的 `previous/`。`EFI/DARWIN/scan/{root-inventory.json,apple.trustcache,disk.json,recipe.toml}` 供同构建更新核验。
+- `EFI/DARWIN/setup/{state.json,update/target.json,pending-installer.json}` 分别记录本机安装进度、已暂存的更新和待确认的安装器。`EFI/piano-installer/backup/` 保存本机恢复资料。
+
+**主机。** 完整保存原始 `$WORK/backup`，含 `backup.json`、`table.txt`、`gpt.bin` 和 `android/{boot_a,init_boot_a,vendor_boot_a}.img`。doctor 使用其父目录。备份不含个人文件，须另存。摘要无法证明序列号、磁盘 GUID、受保护前缀、分区表或 Android 来源一致。 下表中安装文件相对 `$WORK`，升级备份相对 `$UPDATE_WORK`。
 
 | 位置 | 内容 | 什么时候用 |
 | --- | --- | --- |
@@ -99,6 +143,8 @@ python3 tools/install inspect --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 ### 安装中途停下
 
+平板只按已保存的模式、布局和地区继续。已暂存的本机更新须重新验证目标、文件、APFS 检查点和引导。缺件、需替换系统或检查失败时保留现场并转主机。
+
 以下 resume 仅用于旧安装中断，须匹配设备、状态、包与 GPT，且 ESP、NVRAM 和系统传输前缀已验证完成。无法补做缺失的大文件传输。保留模式用 `--execute`，破坏性模式另需 `--erase-android`。严禁用于中断的更新。
 
 ```sh
@@ -108,7 +154,9 @@ python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android
 
 ### 恢复 Android
 
-确认 Android A 后单独返回已解锁的引导程序 Fastboot 并再核序列号。以下只读预览不会擦除数据。直接用 `--installer-image` 会跳过安装包摘要校验，须独立验证该镜像。
+**平板恢复会清空数据。** 须验证本机备份并完整比对现有 `init_boot_a` 和 `vendor_boot_a`，然后写回原厂 `boot_a`、恢复分区表并擦除 `metadata` 和 `userdata`。提前另存所有系统的个人文件。
+
+**主机恢复。** 确认 Android A 后单独返回已解锁的引导程序 Fastboot 并再核序列号。以下只读预览不会擦除数据。直接用 `--installer-image` 会跳过安装包摘要校验，须独立验证该镜像。
 
 ```sh
 python3 tools/install restore-android --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --backup "$WORK/backup"
@@ -118,7 +166,7 @@ python3 tools/install restore-android --serial "$SERIAL" --bundle "$OUT/bundle-a
 
 ### 多系统切换
 
-UniXNU 默认进入 macOS。在倒计时内选 Android 会请求一次 Android 启动，活动槽位不变。Android 桌面可用后用 ADB 验证。
+PianoStatus 经确认可请求一次启动。取消系统重启或重启报错后重开面板，若「下次启动」仍显示目标，点「取消」清除并复核。该操作不修改默认系统。UniXNU 默认进入 macOS。在倒计时内选 Android 会请求一次 Android 启动，活动槽位不变。Android 桌面可用后用 ADB 验证。
 
 ```sh
 adb -s "$SERIAL" shell getprop ro.boot.slot_suffix

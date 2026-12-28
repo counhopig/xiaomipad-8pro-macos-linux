@@ -10,6 +10,7 @@ Battery, HyperOS 4 fast charging, hardware smart power-path bypass, UCSI Type-C 
 - Coordinates the opt-in SC8541 2:1 direct charge pump (`pump/`, `PumpSleep.h`).
 - Serves the minimal `AppleSMC` / `AppleSMCClient` `CHLS` charge-limit endpoint (`AppleSMCBridge.cpp`, `SmcChargeLimit.h`) and publishes `NotChargingReason` bit 24 while holding at the limit.
 - Owns the UCSI mailbox and publishes locked snapshots (`drivers/common/include/Sm8750UsbcContract.h`) consumed by `Sm8750UsbHost` and `Sm8750Dwc3`.
+- `PowerHidService` in `PowerHidSensor.h` publishes pack temperature, net current (positive into the pack) and voltage in °C, A and V. Raw properties use centi-°C, µA and µV. Gauge failure or charger reset withdraws all three until valid. These are battery readings, independent of USB input.
 
 ## Boot Arguments & Defaults
 
@@ -28,7 +29,9 @@ Battery, HyperOS 4 fast charging, hardware smart power-path bypass, UCSI Type-C 
 
 ## Charging and diagnostics
 
-Public builds are keyless. An owner-managed build can use a regular,
+Public keyless builds support 5 V, eligible fixed 9/12 V PD, QC, 9 V PPS, charge limits and bypass. The pump defaults off. With active policy, opt-in and source and thermal admission, standard PPS 2:1 has a source budget up to 5000 mA. Only Xiaomi’s proprietary 5 A → 6 A MiPPS extension requires successful private authentication and a compatible adapter for up to 6000 mA. The release builder enforces `PIANO_PUBLIC_PREBUILT=1`, `PIANO_MIPPS_KEYS_MODE=none` and `PIANO_DISABLE_LOCAL_MIPPS_KEYS=1`.
+
+An owner-managed build can use a regular,
 non-symlink `mipps_keys_local.h` in the external `--inputs` directory.
 Keep it outside the checkout, SDKs, output and shared compiler cache.
 An existing source-local override wins. The builder mounts the external
@@ -38,7 +41,9 @@ collections and images private, even when authentication is disabled.
 `piano-power-policy=1 piano-power-cp=1` enables pump consideration.
 `McaWorker.inc` processes immediately due digest chunks in one bounded
 pass until I/O, a wait or completion. The 500 ms command 4/5 settle remains.
-The negotiated input budget does not measure battery current.
+Distinguish source budget, negotiated contract, measured input and signed net battery current. The driver may combine Buck and pump readings when qualified. Never add pump ADC a second time. A requested or held limit alone cannot establish actual bypass.
+
+PianoStatus reads current driver settings at launch without replaying saved settings. “Restore saved setting” explicitly requests a valid differing saved value when writable and idle. Only accepted requests confirmed by readback are saved. A preset clears manual bypass and manual bypass clears the limit.
 
 - `McaPolicy.h` rejects raw `0x2007` values of zero or above 5360. Pack
   FV is (raw + 3600) / 2 mV. Reject either cell above FV + 20 mV or
@@ -70,6 +75,6 @@ The negotiated input budget does not measure battery current.
 
 ## Host Tests
 
-Registered in `tests/host-tests.toml`: `power-battmgr`, `power-wire`, `power-charge`, `power-controls`, `power-smc`, `power-state`, `power-reserve`, `power-telemetry`, `power-source`, `power-piano-charging`, `power-mca`, `power-seam`, `power-ucsi-contract`, `power-ucsi-init`, `adsp-trace`, `adsp-observe`, `adsp-glink-return`, `adsp-port-events`, `adsp-ports`, `power-pen-link`, `power-wake-drain`, `pump-sc8541`, `pump-session`, `pump-cpu-hold`, `pump-usbss`.
+Registered in `tests/host-tests.toml`: `hid-sensor-host`, `power-battmgr`, `power-wire`, `power-charge`, `power-controls`, `power-smc`, `power-state`, `power-reserve`, `power-telemetry`, `power-source`, `power-piano-charging`, `power-mca`, `power-seam`, `power-ucsi-contract`, `power-ucsi-init`, `adsp-trace`, `adsp-observe`, `adsp-glink-return`, `adsp-port-events`, `adsp-ports`, `power-pen-link`, `power-wake-drain`, `pump-sc8541`, `pump-session`, `pump-cpu-hold`, `pump-usbss`.
 
 See [docs/ARCHITECTURE.en.md](../../../docs/ARCHITECTURE.en.md) for system context.

@@ -48,7 +48,13 @@ git show "$base:tools/pr-check" | python3 - --base "$base" --pr-body "$BODY"
 python3 tools/pr-check --base "$base" --review --pr-body "$BODY" > "$PACKET"
 ```
 
-PR 在 opened、synchronize、reopened、edited 时检查 PR 头与正文，优先基线检查器，取不到才回退。推送用当前脚本与推送前 SHA（回退 HEAD~1），不带正文。每个提交按自己的清单运行相关测试，缺输入记 NOTE。评审模式读取基线规则和示例，只生成含 CHECK 的材料，不验证正文也不跑宿主测试。分享前获授权并脱敏。
+针对 `main` 的 PR 在 opened、synchronize、reopened、edited 时检查 PR 头与正文，优先基线检查器，取不到才回退。推送用当前脚本与推送前 SHA（回退 HEAD~1），不带正文。每个提交按自己的清单运行相关测试，缺输入记 NOTE。评审模式读取基线规则和示例，只生成含 CHECK 的材料，不验证正文也不跑宿主测试。分享前获授权并脱敏。发布文档另跑 `tools/check-docs.py --release`。自动检查不能替代设计共识、独立评审、发布复核或设备操作授权。
+
+### 发布文档
+
+无论界面语言，PianoStatus 都从 `main` 依次读取原始 `CHANGELOG.md` 和 `CHANGELOG.en.md`。等发布资产就绪再同步公开版本。在同一发布变更中设置数字版 `VERSION`，两份日志各加唯一可见的 `## X.Y.Z` 和非空正文。主版本不能为零，保留历史，每份不超过 1 MiB、512 个索引章节。保留 `docs/INSTALL.md#升级` 和 `docs/INSTALL.en.md#upgrade`。精确提交、规范标签 `vX.Y.Z`、清单和产物须一致。提交改变后重新构建。RC 标签不会切换到单独的更新通道。
+
+用两份真实文件覆盖翻译齐全、单侧陈旧和不可用。发布 2.0.0 时核对 1.4.0 提示新版、2.0.0 为当前、后续版本为超前。`userland/menubar/tests/changelog_test.c` 的八条目条件在第九条加入后会跳过原有超前用例，需明确核查覆盖。设备、构建、路径和缺口与主机测试分开记录。
 
 ### 分层命名规范
 
@@ -56,7 +62,7 @@ PR 在 opened、synchronize、reopened、edited 时检查 PR 头与正文，优�
 
 ### 硬性规则
 
-1. 不削弱测试、警告或策略。超过 40 行非测试有效代码的本地系列需被识别的测试变更。
+1. 不削弱测试、警告或策略。超过 40 行非测试有效代码的本地系列需被识别的测试变更。全部 kext（含平台、相机）保留 `-Wframe-larger-than=2048` 与 `-Werror`。逐函数栈帧检查不能证明整个调用链的栈深安全。
 2. 不合并分支、不堆修补提交。每个提交独立可验证。英文 ASCII 标题 `area: summary`，小写领域，至多 80 字符，末尾无句点。正文说明原因，超过 20 行非测试改动时不能仅有尾注。
 3. 用本人身份。外部 PR 披露获准 AI 工具、模型与范围，可按上游惯例保留真实 `Co-Authored-By:`。严禁伪造 Signed-off-by、Tested-by、Reviewed-by。依下述许可的项目规则，排除 Anthropic 和 Claude。
 
@@ -64,5 +70,5 @@ PR 在 opened、synchronize、reopened、edited 时检查 PR 头与正文，优�
 
 1. 保留来源、作者和许可。新文件前五行写 SPDX 或配套 .license，二进制用后者。Origin 仅用于 ORIGIN.toml 树及获准配套路径的纯导入，另列本地修改。核对 GPL 与 NOTICE 门禁。
 2. 依 [LICENSE](LICENSE)，指定原创与无其他许可的独立原创采用 `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1`。组合发布须同时满足全部适用条件，包括非商业和禁止捕获。上游逐文件 SPDX 或配套声明优先。
-3. 原厂数据留在本机或设备，提交提取方法和授权来源。新增分发需明确许可和维护者复核。公开复现不带密钥。禁止读取、复制、散列、上传 MiPPS 私有头文件，禁止分享带密钥缓存、对象、KC、BOOT.BIN、安装包、Apple 载荷、单机数据或备份。
-4. 非持久构建禁写，持久 NativeUfs 只写已核实的 macos APFS 范围，RAM 启动也可能写入。inspect 只读，新装与重装仅预览。update 可写 ESP、替换 System/Preboot、按需重写 boot_a 并更新 LUN4 槽位。旧 resume 须验证同设备、包、GPT、状态和传输前缀。restore-android 擦除需独立授权与备份。详见[安装](docs/INSTALL.md)。
+3. 原厂数据留在本机或设备，提交提取方法和授权来源。机主可在本机核验固件及备份摘要。公开复现不带密钥，禁止打开、读取、复制、粘贴、散列、收集、提交或上传 MiPPS 私有头文件。含密钥缓存、对象、KC、BOOT.BIN、完整安装包、Apple 载荷、单机数据、备份和完整日志均保密。只分享[最小脱敏摘录](SECURITY.md)。[Option A](docs/BUILD.md#option-a-公开组件) 的六个文件与独立安装镜像和清单须逐项复核来源、许可、声明和源码提供。新增分发需明确许可和维护者复核。
+4. 非持久构建禁写，持久 NativeUfs 只写已核实的 macos APFS 范围，RAM 启动也可能写入。主机 inspect 只读，`tools/install install` 新装与重装只预览。平板 RAM 安装器允许机主长按确认后写盘。助手须在预览处停止，不得代为确认。设备授权须明确目标和具体操作。主机 update 可写 ESP、并排替换跨构建的 System/Preboot、按需试启动并重写 boot_a 和更新 LUN4 槽位。旧 resume 须验证同设备、包、GPT、状态和传输前缀。restore-android 擦除需独立授权与备份。详见[安装](docs/INSTALL.md)。

@@ -48,7 +48,13 @@ git show "$base:tools/pr-check" | python3 - --base "$base" --pr-body "$BODY"
 python3 tools/pr-check --base "$base" --review --pr-body "$BODY" > "$PACKET"
 ```
 
-PRs on opened, synchronize, reopened and edited check the PR head and body using the base checker with a head fallback. Pushes use the current script and previous SHA (fallback HEAD~1) without a body. Each commit selects relevant tests from its own manifest. Missing inputs yield NOTE. Review mode uses base rules and examples to assemble a packet with CHECK observations. It skips host tests and body validation. Obtain permission and redact before sharing.
+For `main`, PRs on opened, synchronize, reopened and edited check the PR head and body using the base checker with a head fallback. Pushes use the current script and previous SHA (fallback HEAD~1) without a body. Each commit selects relevant tests from its own manifest. Missing inputs yield NOTE. Review mode uses base rules and examples to assemble a packet with CHECK observations. It skips host tests and body validation. Obtain permission and redact before sharing. Run `tools/check-docs.py --release` separately. Automation cannot grant design agreement, independent acceptance, release clearance or permission to operate a device.
+
+### Release documentation
+
+PianoStatus fetches raw `CHANGELOG.md` then `CHANGELOG.en.md` from `main` regardless of locale. Coordinate publication with asset availability. In the same release change, set numeric `VERSION` and add one visible, unique `## X.Y.Z` with a nonempty body in each language. Use a nonzero major, keep history and stay within 1 MiB and 512 indexed sections per file. Preserve `docs/INSTALL.md#升级` and `docs/INSTALL.en.md#upgrade`. Match the exact commit, canonical `vX.Y.Z` tag, manifests and artifacts. Rebuild if the commit changes. An RC label does not select a separate update channel.
+
+Check both real files with complete, stale and unavailable translations. At 2.0.0, verify that 1.4.0 sees a newer version, 2.0.0 is current and a later version is ahead. The eight-entry condition in `userland/menubar/tests/changelog_test.c` skips the old ahead case on entry nine. Verify coverage explicitly. Record the device, build, route and gaps separately from host tests.
 
 ### Naming
 
@@ -56,7 +62,7 @@ Preserve shipped ABI. Use Sm8750 or Adreno830 for SoC code and descriptive board
 
 ### Hard rules
 
-1. Preserve tests, warnings and policy. A local series above 40 effective non-test code lines needs a recognized test change.
+1. Preserve tests, warnings and policy. A local series above 40 effective non-test code lines needs a recognized test change. Keep `-Wframe-larger-than=2048` with `-Werror` across all kexts, including platform and camera. A frame check alone cannot establish safe call-chain depth.
 2. No merges or fixup chains. Verify each commit separately. Use English ASCII `area: summary` with lowercase area, up to 80 characters and no final period. Explain why in the body. Above 20 non-test lines, trailers alone are insufficient.
 3. Commit under your identity. Disclose permitted AI tools, models and scope in external PRs. Genuine `Co-Authored-By:` credit may follow upstream convention. Never forge Signed-off-by, Tested-by or Reviewed-by. Project policy under the terms below excludes Anthropic and Claude.
 
@@ -64,5 +70,5 @@ Preserve shipped ABI. Use Sm8750 or Adreno830 for SoC code and descriptive board
 
 1. Preserve authors, source and rights. Put SPDX within five lines or use a .license sidecar, required for binaries. Reserve Origin for imports confined to ORIGIN.toml trees and allowed supporting paths. Separate local changes and check GPL and NOTICE gates.
 2. Under [LICENSE](LICENSE), marked originals and otherwise unlicensed standalone originals by counhopig use `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1`. Combined releases must satisfy every applicable condition including noncommercial use and No Capture. Inherited file SPDX or sidecar terms take precedence.
-3. Keep stock data local or on-device. Submit extraction methods and rights evidence. Redistribution needs permission and review. Reproduce keyless. Never read, copy, hash or upload private MiPPS headers. Keep keyed caches, objects, KCs, BOOT.BIN, installers, Apple assets, device data and backups private.
-4. Nonpersistent builds disable store writes. Persistent NativeUfs writes only within the validated macos APFS range, even from RAM. Inspect is read-only. Fresh and reinstall paths stop at preview. Update can write ESP, replace System/Preboot, conditionally rewrite boot_a and mark the LUN4 slot. Legacy resume needs matching device, bundle, GPT, state and transfer prefix. Destructive restore requires separate approval and a backup. See [installation](docs/INSTALL.en.md).
+3. Keep stock data local or on-device. Submit extraction methods and rights evidence. Owners may verify firmware and backup digests locally. Reproduce keyless. Never open, read, copy, paste, hash, collect, submit or upload a private MiPPS header. Keep keyed caches, objects, KCs, BOOT.BIN, full install bundles, Apple assets, device data, backups and full logs private. Share only [minimal redacted excerpts](SECURITY.en.md). Review provenance, rights, notices and source provision for each of the six [Option A](docs/BUILD.en.md#option-a-public-components) files and the separate installer image and manifest. Additional redistribution requires permission and maintainer review.
+4. Nonpersistent builds disable store writes. Persistent NativeUfs writes only within the validated macos APFS range, even from RAM. Host inspect is read-only. Host `tools/install install` stops at preview for fresh installs and reinstalls. The tablet RAM installer lets the owner hold to confirm writes. Assistants must stop at preview and never confirm for the owner. Device authorization must name the target and operation. Host update can write the ESP, replace System/Preboot beside the existing system across builds, trial and rewrite boot_a as needed and mark the LUN4 slot. Legacy resume needs matching device, bundle, GPT, state and transfer prefix. Destructive restore requires separate approval and a backup. See [installation](docs/INSTALL.en.md).

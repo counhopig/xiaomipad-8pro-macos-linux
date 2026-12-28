@@ -25,7 +25,7 @@ Imported patches keep their original author, date and message, and carry an
 XNU revision is recorded in [`../pins/kernel.lock.toml`](../pins/kernel.lock.toml)
 and the import origins in [`NOTICE`](../NOTICE).
 
-The XNU series contains 167 listed patches. `tools/xnu-tree` sync and export operate only on that sequence. `tools/build-support/kernel.py` applies platform patches separately to ArmCpu and ArmDTPlatform, outside the XNU checkout.
+Count the XNU series from the repository root with `grep -Ec '^[^#[:space:]]' kernel/patches/xnu-12377.121.6/series`. At `1988ee6a` its 175 entries comprise 48 droidvm, 3 veil, 23 sm8750 and 101 local patches. `tools/xnu-tree` sync and export operate only on that sequence. `tools/build-support/kernel.py` applies platform patches separately to ArmCpu and ArmDTPlatform, outside the XNU checkout.
 
 ## Working on the kernel
 

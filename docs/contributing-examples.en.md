@@ -5,7 +5,7 @@
 
 ## Patterns that were rewritten
 
-These design questions and schematic counterexamples come from upstream history at `5491d946`. Local piano references below use `500a4b3a`. Examples imply no PR verdict, measurement or permission to operate hardware.
+These design questions and schematic counterexamples come from upstream history at `5491d946`. Local piano references below use `500a4b3a`. That historical commit is outside the ancestry of `1988ee6a`. Line numbers refer to the historical tree. Recheck the target revision, including the Bluetooth worker, before citing them. Examples imply no PR verdict, measurement or permission to operate hardware.
 
 | Pitfall | What to check |
 |---|---|

@@ -8,6 +8,8 @@ body:
       value: |
         在编写大规模或跨模块代码前，请先阅读 [CONTRIBUTING.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.md) 与 [ARCHITECTURE.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.md)，使用本模板对齐架构边界、参照依据与拆分方案，避免实现后返工。
         Read [CONTRIBUTING.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/CONTRIBUTING.en.md) and [ARCHITECTURE.en.md](https://github.com/counhopig/xiaomipad-8pro-macos-linux/blob/main/docs/ARCHITECTURE.en.md) before writing code. Use this RFC to align on ownership, references, and PR splitting up front.
+        设计共识须由人确认。仅提供脱敏证据，设备操作须另行明确授权具体目标和动作。
+        Maintainers confirm design agreement. Provide redacted evidence only. Device operations require separate authorization for the exact target and action.
   - type: textarea
     id: gap
     attributes:
@@ -21,8 +23,8 @@ body:
       label: 2. 行为参照与根因边界 / 2. Reference Specification & Root-Cause Origin
       description: |
         记录同机实证、piano 设备树节点与提交、对应 HyperOS 4 或同版本 Mac17,11 行为及首次偏离点。
-        Cite same-device observations, pinned piano DT, matching HyperOS 4 or same-build Mac17,11 and the first divergence.
-        • 归属层与同类核查：拟修改的拥有者模块，以及仓库内是否存在同一根因的其他路径。
+        明确负责模块及同源问题的其他路径。
+        Cite same-device observations, the pinned piano DT node and revision, matching HyperOS 4 or same-build Mac17,11 and the first divergence. Identify the owner and other paths with the same cause.
     validations:
       required: true
   - type: textarea
@@ -30,10 +32,8 @@ body:
     attributes:
       label: 3. 最小架构机制与接口契约 / 3. Minimal Architecture & Interface Contract
       description: |
-        阐述核心数据结构、模块接口与状态不变量：
-        • 复用与单路径原则：复用哪些既有设施；确认不引入无硬件依据的开关（boot-arg）、轮询、盲延时或兼容分支（若有新增常数/超时，列出精确出处）；
-        • 并发与生命周期：跨线程/中断共享状态的串行化锁序、DMA/SMMU 映射生命周期及真实错误路径的干净回退行为；
-        Give interface invariants, lock and DMA lifetime, timing sources and independently testable commits.
+        说明数据结构、接口不变量、复用路径和可独立验证的提交。列出常数与超时出处，避免无硬件依据的开关、轮询、延时和兼容分支。说明线程与中断的锁序、DMA/SMMU 映射寿命及故障清理。
+        Give data structures, interface invariants, reused paths and independently testable commits. Source constants and timeouts. Avoid switches, polling, delays or compatibility paths without hardware evidence. Explain thread and IRQ lock order, DMA/SMMU mapping lifetimes and error cleanup.
     validations:
       required: true
   - type: textarea
@@ -41,11 +41,8 @@ body:
     attributes:
       label: 4. 验证矩阵与放行判据 / 4. Verification Matrix & Acceptance Criteria
       description: |
-        与问题性质匹配的量化验收标准：
-        • 确定性逻辑：ASan/UBSan 宿主机单元测试（须说明如何在修改前代码或注入错误时必败）；
-        • 偶发/竞态问题：确定性复现器与多轮压力计数；
-        • 性能/功耗优化：同一量具与条件下的三组对比数据（修改前 / 修改后 / 同机 Ubuntu 原生参照）；
-        Give failing and passing tests, race counts, matched performance comparisons and untested scope.
+        列出量化通过条件和未测范围。说明 ASan/UBSan 主机测试如何在修复前或注入故障时失败、修复后通过。竞态给出复现器与压力轮数。性能或功耗给出同量具、同条件下修改前后和同机 Ubuntu 的对照。分开记录主机与真机结果。
+        Give measurable pass criteria and gaps. Explain how ASan/UBSan host tests fail before the fix or with an injected fault and pass afterward. Include a race reproducer and stress counts where relevant. Compare performance or power before, after and against same-device Ubuntu under matched conditions and instruments. Separate host and device results.
     validations:
       required: true
   - type: textarea

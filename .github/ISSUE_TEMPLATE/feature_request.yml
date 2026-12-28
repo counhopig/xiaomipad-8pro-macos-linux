@@ -6,8 +6,8 @@ body:
   - type: markdown
     attributes:
       value: |
-        查阅 README 硬件状态、开放议题和所有 PR（含草稿）。按贡献指南判断是否需先提设计。
-        Search README hardware status, issues and PRs including drafts. Apply the design thresholds in CONTRIBUTING before implementation.
+        查阅 README 硬件状态、代码、补丁、议题和所有 PR（含草稿）。缺证据、扩大权限或隔离边界、非测试增删超过 300 行或超过两个模块时，按 CONTRIBUTING 先达成设计共识。
+        Check README hardware status, code, patches, issues and PRs including drafts. Follow CONTRIBUTING and agree on a design first for missing evidence, wider privilege or containment, over 300 non-test changed lines or more than two modules.
   - type: dropdown
     id: category
     attributes:
@@ -32,7 +32,7 @@ body:
     id: reference
     attributes:
       label: 已知技术线索或参照（可选）/ Technical Context or Prior Art (Optional)
-      description: 请注明同机实证与来源许可 / Cite same-device evidence, pinned piano DT, corresponding HyperOS or same-build Mac17,11 and source licence.
+      description: 注明同机实证、固定版 piano 设备树、对应 HyperOS 4 或同构建 Mac17,11 行为和来源许可 / Cite same-device evidence, pinned piano DT, matching HyperOS 4 or same-build Mac17,11 and source license.
   - type: checkboxes
     id: check
     attributes:

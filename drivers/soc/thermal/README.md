@@ -7,8 +7,9 @@ CPU/GPU/DDR thermal governor, SCMI cpufreq controller, and PMIC/TSENS monitoring
 
 - Implements symmetric CPU cpufreq rate limiting (`Governor.h`, `Scmi.h`) while preserving `UTIL_EST` across preemptions.
 - Reports per-domain frequency-derived bandwidth through the `drivers/common/include/Sm8750Bandwidth.h` API. The shared [Sm8750BandwidthVotes.h](../gpu/Sm8750Gpu/adreno830/platform/sm8750/Sm8750BandwidthVotes.h#L50-L58) aggregator sums average rates with saturation and takes the highest peak subject to a floor. GPU memory settings in board.toml do not specify an idle DDR level.
-- Defaults to `allClusters = 0` (anonymous-namespace `allClusters` in `Sm8750Thermal.cpp`), locking utility/background thread groups onto the 6-core cluster to avoid 105 °C spikes while supporting macOS Low Power Mode caps.
+- Defaults to `allClusters = 0` (anonymous-namespace `allClusters` in `Sm8750Thermal.cpp`), locking utility/background thread groups onto the 6-core cluster to mitigate thermal spikes while supporting macOS Low Power Mode caps.
 - Bridges junction/skin temperatures (`PmicAdc.h`, `Thermistor.h`) to macOS thermal notifications and exposes sysctls under `kern.piano_cpu.*` (`mode`, `all_clusters`, `fixed0_khz`, `fixed1_khz`, `cap0_khz`, `cap1_khz`; registered via `CPU_CTL` and `controls[]` in `Sm8750Thermal.cpp`).
+- `Sm8750ThermalHidService` in `Sm8750ThermalHid.h` exposes two CPU cluster temperatures and GPU temperature (°C). TSENS properties are in tenths of a degree. Missing samples are withdrawn even if policy retains a peak. Governor limits cannot guarantee a temperature ceiling.
 
 ## Runtime Controls
 
@@ -24,6 +25,6 @@ CPU/GPU/DDR thermal governor, SCMI cpufreq controller, and PMIC/TSENS monitoring
 
 ## Host Tests
 
-Registered in `tests/host-tests.toml`: `gpu-opp-policy`, `thermal-channels`, `thermal-envelope-governor`, `menubar-thermal-keys`.
+Registered in `tests/host-tests.toml`: `hid-sensor-host`, `gpu-opp-policy`, `thermal-channels`, `thermal-envelope-governor`, `menubar-thermal-keys`.
 
 See [docs/ARCHITECTURE.en.md](../../../docs/ARCHITECTURE.en.md) for system context.

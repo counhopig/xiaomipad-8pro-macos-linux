@@ -38,7 +38,8 @@ flips, a ladder of four steps (`sm8750-dpu-flip=1..4`), the last of which serves
 
 - **SMMU `SCTLR.HUPCF` fault resilience (`DpuSmmu.h`, `Sm8750DpuFlipClient.h`):** the flip ABI is `kSm8750DpuFlipVersion = 7u`. Separately, the SMMU SCTLR sets `HUPCF` so transient context faults are logged and cleared without stalling the entire display pipeline.
 - **`gop-shot` frame hold:** `NativeGopDisplay` and `userland/gop-shot/` capture clean frames using shared `GopShot.h` layout and display-hold synchronization (`gop-shot` tests capture format only, not synchronization).
-- **QSEED4 / QSEED3LITE scaling (`DpuScale.h`, `DpuScaleLut.h`):** continuous-phase QSEED4 split-pipe scaling across the 4×800 pipeline eliminates non-native HiDPI seam artifacts, using ten 33-word QSEED3LITE LUT filters.
+- **Scaling.** `DpuScale.h` maintains continuous QSEED4 phase across the 4×800 split. Ordinary builds use ten 33-word QSEED3LITE filters from the OnePlus `DpuScaleLut.h`. The public prebuilt export excludes that table and generates a separable linear filter. Label each variant and compare seams at the same mode and refresh.
+- **Completion.** The compositor can move a scaled cursor independently during GPU fence waits only when the four-mixer hardware cursor path is enabled. On the two-mixer BOE panel, WindowServer composites the software cursor by default (`native-gop-display-hw-cursor=0`). A moving cursor does not prove a completed desktop flip. Count DPU underruns and SMMU faults separately from GPU page faults. GPU ABI 2 uses submit selector 7 independently of the display flip ABI.
 
 Architecture and integration details: [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md). The cold path (`sm8750-dpu-cold`)
 is described above and in `DpuCold.h`.
@@ -56,7 +57,7 @@ is described above and in `DpuCold.h`.
 | `tests/` | host tests registered in `tests/host-tests.toml` (`display`, `display-swap-timeline`) |
 | `DpuSlices.h` | portable: what B1d/B1e share: the Io, the store guard, the live path, frame edges, line windows, latches, the rate |
 | `DpuPcc.h`, `DpuPanel.h` | portable: B1d's conversion and stores, B1e's DCS FIFO packets and sleep/wake |
-| `DpuScale.h`, `DpuScaleLut.h` | portable: QSEED4 split-pipe scaling math and 10×33 QSEED3LITE LUT filters |
+| `DpuScale.h`, `DpuScaleLut.h` | Split-pipe scaling with generated linear coefficients for public prebuilt builds or the ordinary 10×33 table |
 | `DpuSlices.cpp` | the slices in the kernel: arguments, the worker thread, page maps, the platform functions NativeGopDisplay calls; the sleep actions and the cold path's maps, RPMh votes and log lines |
 | `DpuCold.h` | portable: the cold path's capture, power-off and rebuild by depth, its store list |
 

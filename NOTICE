@@ -16,6 +16,9 @@ Licences
   Selected Linux and driver code   GPL-2.0-only or GPL-2.0-or-later per file
   Mesa patches                     MIT
   Boot picker bitmap font subset   OFL-1.1
+  Installer UI LVGL and cJSON      MIT
+  Installer Noto Sans CJK SC       OFL-1.1
+  Installer THP integration        Apache-2.0 AND MIT
   DpuScaleLut.h                    LicenseRef-OnePlus-C34-Stock (provenance only)
   docs/images (photographs)        CC-BY-4.0
 
@@ -39,19 +42,35 @@ The macOS user interface and wallpaper shown on screen in the photographs
 and screenshots remain copyright Apple Inc. CC-BY-4.0 applies only to the
 photographs themselves.
 
-Build outputs must not be distributed
-  The source tree includes the Linux installer modules. Users provide the board
-  firmware locally. The Xiaomi kernel collection combines the APSL-2.0
+Public release candidates and private owner outputs
+  Option A separates six distribution files
+    piano-prebuilt-boot.tar.zst
+    piano-prebuilt-host-tools.tar.zst
+    piano-prebuilt-kernel.tar.zst
+    piano-prebuilt-userland.tar.zst
+    prebuilt-manifest.json
+    PREBUILT-SHA256SUMS
+  from two separately built release assets
+    installer.img
+    installer-manifest.json
+  These candidates exclude Apple material, proprietary firmware, private
+  keys and owner data. Check each actual binary, licence, attribution,
+  notice and corresponding source obligation before distribution.
+  Package verification alone does not grant redistribution rights.
+
+  Owners assemble privately on the tablet or host using local firmware
+  and Apple inputs. The Xiaomi kernel collection combines the APSL-2.0
   XNU kernel and Apple kernel extensions with GPL-covered driver code.
   GPL-2.0-only sources include drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h, ChargeEnvelope.h and the pump register,
   session and USB switch headers. GPL-2.0-or-later sources include
   drivers/board/piano/audio/PianoAmps.cpp and PianoCapture.cpp and the
   SmmuStream.h and TouchRotation.h headers in drivers/board/piano/touch.
-  The build outputs (BOOT.BIN, the kernel collection, the system volumes and
-  the installer bundles) contain Apple files and combine code under these
-  licences. Each user builds them locally for their own tablet. They must
-  not be distributed.
+  Never distribute the resulting linked kernel collection, trust caches,
+  BOOT.BIN, system volumes, complete installer bundles or private ESP
+  contents. Keep Apple inputs, keyed outputs and caches, device firmware,
+  calibration, sensor packs, identities, account data, logs and backups
+  private.
 
 Third-party sources
 Each entry names the upstream, the pinned revision, its licence, the files
@@ -59,9 +78,9 @@ taken and what was changed here. Entries are added in the same commit that
 imports the code.
 
 This tree targets Xiaomi Pad 8 Pro (piano). Drivers use the shared
-Sm8750* and sm8750-* names. Some kernel classes, service identifiers,
-boot arguments and sysctls keep the upstream Erhai* and erhai-* names
-for compatibility. Historical attributions retain the upstream names.
+Sm8750* and sm8750-* names. Historical credits retain upstream names.
+image/project-links.sh removes stale project symlinks and migrates
+only recognized, unmodified startup scripts from earlier installations.
 
 Kernel collection linker (tools/build-support/kc/):
   fileset_kc.py, ptrauth_disc.py, kc_reloc.py, kc_native.py, kc-build.py,
@@ -349,6 +368,12 @@ WCN7860 Wi-Fi and macOS network services
 Local SM8750 firmware
   The piano UEFI profile uses no stock RAW configuration.
   GPU, audio, touch, keyboard and Wi-Fi firmware are supplied locally.
+  Read-only owner collection uses vendor_a and odm_a on super, modem_a
+  and bluetooth_a for the 17 private files. pins/prebuilt-exclusions.lock.toml
+  contains public exclusion metadata. The verified generation resides in
+  EFI/DARWIN/firmware/current/ on the owner's ESP. SecParti.cfg is excluded.
+  Read-only persist data, SoC identity and stock sensor registry files
+  also supply the separate private EFI/UniXNU/piano-sensors.pack.
   The piano kernel collection includes Sm8750Video. Seeded builds use
   sm8750-video=6 sm8750-video-vt=1 and require local Iris firmware.
   Earlier upstream paths in this notice identify the source of adapted code.
@@ -718,20 +743,48 @@ Standalone host installer and RAM environment
   adapts initramfs/init and initramfs/usb-acm. These adaptations are GPL-2.0-only;
   the standalone transport, sparse encoder and packaging helpers are original
   BSD-2-Clause-Patent code.
-  The generated RAM image includes unmodified Ubuntu arm64 BusyBox, GPT fdisk,
-  util-linux blkid, Python 3.12 and their runtime libraries, downloaded from the URLs and hashes in
-  pins/installer.lock.toml.
+  The generated RAM image includes Ubuntu arm64 BusyBox, GPT fdisk,
+  util-linux tools including blkid, dosfstools, e2fsprogs, wpa_supplicant,
+  cpio, tar, zstd, Python 3.12, cryptography and runtime libraries from
+  packages pinned by URL and digest in pins/installer.lock.toml.
   It preserves each distribution package's copyright/license notices under
-  usr/share/doc. Binaries are generated build outputs, not source-tree files.
+  usr/share/doc. The repository tracks boot/installer/socinfo.ko with a
+  licence sidecar. The builder verifies the Linux package and the selected
+  module members, including socinfo.ko, before staging them.
   It also carries unmodified socinfo.ko, dm-mod.ko and erofs.ko modules
   (GPL-2.0-only) from the 7.4.0-rc2-piano113 package built from
   yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a and pinned
   in pins/installer.lock.toml for SoC identity and read-only logical partitions.
+  The ten [[wifi]] modules in that lockfile come from the same Linux
+  package for WLAN, including cfg80211, mac80211 and the ath12k stack.
+  The kernel and headers are pinned in pins/kernel-build.lock.toml.
   tools/installer/sensors.py (GPL-2.0-only) takes the hw_platform and
   platform_subtype names and the soc0 attribute formats from Qualcomm's Android
   socinfo driver (The Linux Foundation, Linaro Ltd., Qualcomm Innovation
   Center): https://github.com/MiCode/Xiaomi_Kernel_OpenSource,
   45fb9bd6ae5ba2942fc1d53e4b6b46ef76992f71, drivers/soc/qcom/socinfo.c.
+
+On-tablet installer
+  boot/installer/NOTICE credits yzddmr6 and contributors and counhopig and
+  contributors (2026). The UI, networking, local transport, setup server,
+  tablet assembly, image tooling and tests adapt yzddmr6/onepluspad-2pro-macos
+  4c19514fc7847b5dd0d81e6828c0347e28923fb3. See the per-file SPDX identifiers
+  and sidecars. The GPL-2.0-only init retains the mainline origin above.
+  boot/installer/ui/NOTICE and pins/installer-ui.lock.toml identify LVGL
+  9.6.1 lite and cJSON c859b25d (MIT) and Noto Sans CJK SC 523d033d
+  (SIL OFL 1.1). The UI font is separate from the boot picker bitmap.
+
+  pins/installer.lock.toml takes THP files from yzddmr6's
+  xiaomipad-8pro-mainline v1.6.7 (MIT), revision
+  8eb77f92db53d23fa167d561a4bda751da9ff304. Those files adapt ianchb's
+  xiaomi-sheng-thp 34046210932d654a4c0df0121ecc31c008f8148c (Apache-2.0).
+  The finger-only reader, core, filter and live pipeline omit pen input,
+  recording and vendor calibration. See boot/installer/thp-touch/NOTICE.
+
+  The RAM environment runs native arm64 mkapfs, apfsck and apfs.ko from
+  the pinned sources below. The module also uses the compatibility patch
+  boot/installer/patches/linux-apfs-rw-linux-7.4.patch for the tablet kernel.
+  Host disk assembly uses the separate x86_64 KVM guest.
 
 Disk image tools
   pins/image-tools.lock.toml pins the tools that write the macOS volumes on
@@ -782,13 +835,13 @@ Boot picker bitmap font subset (OFL-1.1)
   referenced by the built-in bilingual boot picker strings.
 
 Apple inputs (never included)
-  The build reads Apple files that each user obtains from Apple under
-  Apple's terms: members of the macOS restore images in
-  pins/apple.lock.toml, the Kernel Debug Kit 26.5.2, the Command Line Tools
-  package and the iPhoneOS 26.5 and MacOSX 26.1 SDKs from Xcode
-  (pins/kernel-build.lock.toml). They stay in the external cache and build
-  directories. Only their names, download locations and digests are
-  recorded in this repository.
+  Each owner obtains the required restore members in pins/apple.lock.toml
+  from Apple under Apple's terms. Source builds also use Kernel Debug Kit
+  26.5.2 (25F84), iPhoneOS26.5.sdk and MacOSX26.1.sdk as specified in
+  pins/kernel-build.lock.toml. Command Line Tools are an optional SDK
+  source. Assembly from prebuilt components skips compiler SDK and KDK
+  checks. Apple files stay in private caches, working directories and
+  owner installations. The repository records names, locations and digests.
 
 Xiaomi Pad 8 Pro (piano) port provenance
   This independent project (xiaomipad-8pro-macos-linux) is derived from
@@ -812,6 +865,8 @@ Xiaomi Pad 8 Pro (piano) port provenance
   drivers/soc/display/Sm8750Dpu/DpuScaleLut.h holds the SM8750 QSEED3LITE
   scaler coefficient table sep1DLUTs from vendor.img /lib64/libqseed3.so
   (LicenseRef-OnePlus-C34-Stock), recorded in pins/stock-license-status.lock.toml.
+  This entry records provenance only. Public prebuilt components exclude
+  that table and generate a separable linear QSEED filter in DpuScale.h.
 
 Snapdragon8Elite-Hackintosh (mccding), commits 17ff3d2c / 343da589 / dba4d8e2,
 MIT / BSD-2-Clause-Patent

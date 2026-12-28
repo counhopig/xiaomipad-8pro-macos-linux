@@ -30,10 +30,22 @@ body:
     id: version
     attributes:
       label: 系统版本与构建提交 / Release & Commit SHA
-      description: 提供系统版本和提交，未启动可填包版本、阶段与原因 / Give release and commit or bundle revision, failed stage and reason if unavailable.
-      placeholder: xiaomipad-8pro-macos-linux 1.0.0 (<12-char-sha>)
+      description: 分开填写已装项目版本、安装器版本、macOS 构建号和提交。缺项请说明 / Separate the installed project version, installer version, macOS build and commit. Explain unavailable values.
+      placeholder: installed X.Y.Z, installer A.B.C, macOS <build>, commit <12-char-sha>
     validations:
       required: true
+  - type: input
+    id: route
+    attributes:
+      label: 操作路径与构建来源 / Operation and build source
+      description: 平板新装、重装、同构建更新或刷新安装器，主机预览、更新或恢复。注明公开预编译或源码构建，以及无密钥版能否复现 / Specify tablet install, reinstall, same-build update or installer refresh, or host preview, update or recovery. Include prebuilt or source and whether a public keyless build reproduces it.
+    validations:
+      required: true
+  - type: input
+    id: stage
+    attributes:
+      label: 故障阶段与脱敏错误码 / Failed stage and sanitized code
+      description: 如涉及暂存更新，请注明目标版本。固件只报代次状态（完整、缺失或未知），不附文件 / Include any staged target version. Report firmware generation status only (complete, missing or unknown). Omit files.
   - type: input
     id: hardware
     attributes:
@@ -46,12 +58,14 @@ body:
     id: layout
     attributes:
       label: 分区与启动形态 / Partition & Boot Layout
+      description: 主机可规划四种布局。平板新装仅支持两种含 Android 的布局，Linux 空间只预留 / The host can plan four layouts. Tablet clean install offers the two Android layouts and reserves empty space for Linux if selected.
       options:
         - 单系统 macOS（macos）/ macOS only (macos)
         - Android + macOS 双系统（android-macos）/ Dual boot (android-macos)
         - Linux + macOS 双系统（linux-macos）/ Dual boot (linux-macos)
-        - Android + Linux + macOS 三系统（android-linux-macos）/ Triple boot (android-linux-macos)
+        - Android + Linux 预留空间 + macOS / Android + reserved Linux space + macOS (android-linux-macos)
         - 临时镜像启动（fastboot boot）/ Temporary RAM boot (fastboot boot)
+        - 未知或不适用 / Unknown or inapplicable
     validations:
       required: true
   - type: dropdown
@@ -84,9 +98,9 @@ body:
     attributes:
       label: 最小复现步骤 / Minimal Reproduction Steps
       placeholder: |
-        1. 启动进入桌面，连接 ...
-        2. 执行操作 ...
-        3. 观察到 ...
+        1. 启动进入桌面，连接 ... / Start the desktop and connect ...
+        2. 执行操作 ... / Perform ...
+        3. 观察到 ... / Observe ...
     validations:
       required: true
   - type: textarea
@@ -94,11 +108,11 @@ body:
     attributes:
       label: 诊断日志与遥测输出 / Diagnostic Logs & Telemetry
       description: |
-        仅提供脱敏片段、错误码。无法启动时说明阶段和原因。禁止提交私钥、MiPPS 头文件、带密钥产物、备份与设备身份。
-        Include selected redacted lines and codes only, or the failed stage and reason if unavailable. Exclude secrets, keyed products, backups and identities.
+        仅提供脱敏片段和错误码。若无日志，说明阶段和原因。禁止提交完整日志、诊断归档、原厂固件、校准、备份、密钥、MiPPS 头文件或含密钥产物。私有构建只说明与公开无密钥版的行为差异。
+        Give minimal redacted lines and codes or the failed stage and reason. Exclude full logs, diagnostic archives, stock firmware, calibration, backups, keys, MiPPS headers and keyed products. For private builds, describe only how behavior differs from public keyless builds.
         GPU · `ioreg -r -c AGXAccelerator -l | grep -E 'MetalPlugin(Name|ClassName)|gpu-core-count'`
         充电 / Charging · `ioreg -rc PianoPower -w0` (select relevant fields only)
-        安装 / Installer · failed operation and code, omit identifiers and private paths.
+        安装 / Installer · 失败操作和错误码，去除标识符和路径 / Failed operation and code, omitting identifiers and paths.
       render: text
     validations:
       required: true
@@ -107,5 +121,5 @@ body:
     attributes:
       label: 隐私脱敏与合规确认 / Sanitization & Compliance
       options:
-        - label: 我已移除序列号、MAC/蓝牙地址、Wi-Fi 名称、个人账户及路径信息，且未附带 Apple 系统二进制文件 / I have removed serial numbers, MAC addresses, Wi-Fi SSIDs, account names, and personal paths, and attached no Apple binaries
+        - label: 已移除序列号、地址、Wi-Fi 名称、身份、账户、凭据和路径，未附 Apple 文件 / I removed serials, addresses, SSIDs, identities, accounts, credentials and paths and attached no Apple files
           required: true

@@ -4,26 +4,27 @@
 [English](ARCHITECTURE.en.md)
 
 ```text
-Linux 主机
-│  输入：从 Apple 官方获取的 macOS 系统、SDK、KDK，以及本仓源码
-│
-├─▶ tools/build    构建安装包（仅供自用，不可分发）
-└─▶ tools/install  preview · conditional System/Preboot and boot_a update
-                       │
-                       ▼
+公开构建 → 六文件 prebuilt 目录 + 单独的 installer.img 与 installer-manifest.json
+           ├─▶ 平板 arm64 RAM → 核验本机资料及在线组件 → 机主确认写入
+           └─▶ Linux 主机核验组装 ─┐
+源码 + SDK/KDK → Linux 主机构建 ───┴─▶ 私有包 → tools/install
+                                      ├─▶ 新装与重装只预览
+                                      └─▶ 已装系统升级或恢复须另行授权
+
 小米平板 8 Pro 启动
 │  原厂引导程序（XBL → ABL，已解锁，不作修改）；原厂 Gunyah 虚拟化层保留在 EL2
 │
 └─▶ boot_a 第 0 段（Stage 0）
      ├─▶ 原厂 Android 内核（仅含 Android 布局，按请求或充电/recovery 模式进入）
      └─▶ 板级 UEFI → macos_esp 上的 UniXNU 启动菜单（UniXNU.efi）
-          ├─▶ Ubuntu：经 Ext4Dxe 从 linux_rootfs 读取内核并移植设备树
+          ├─▶ 安装与更新（若已配置）→ ESP 上已核验的 Linux 安装环境
+          ├─▶ Ubuntu（另行安装后）→ Ext4Dxe 读取 linux_rootfs 内核并移植实时 FDT
           └─▶ macOS：DarwinBoot 从 ESP 分区读取 BOOT.BIN
                └─▶ XNU 内核：Apple 开源内核与本项目补丁，运行于 EL1
                     └─▶ 原生驱动：显示、GPU、存储、触控、键盘、Wi-Fi、音频、传感器与电源
                          └─▶ macOS 桌面
 
-存储分区：Android（16 GiB）│ Linux（可选）│ macOS：ESP · NVRAM · 系统盘
+本机新装布局：Android 数据 ≥16 GiB │ Linux 可选预留 ≥68 GiB │ ESP · NVRAM · macOS ≥64 GiB
 ```
 
 ## 仓库布局与改动位置
@@ -52,8 +53,10 @@ Linux 主机
 | 平面 1：板级契约与引导交接（Board Contract & Boot Handoff） | `boards/<板>/board.toml`、`boot/`、`firmware/` | `board.toml` 是物理地址、GPIO、总线、电压与时序的唯一真源；Stage 0、PMIC SDAM2 跨复位信箱、板级 UEFI / `UniXNU.efi` 与 `DarwinBoot` 生成 Apple 设备树并完成 EL1 交接，不修改原厂 XBL/TZ/Gunyah/ABL |
 | 平面 2：内核核心与 Darwin 26 ABI 边界（Kernel Core & Darwin 26 ABI Boundary） | `kernel/patches/<xnu 版本>/` | EL1 4 KiB 页 XNU 内核补丁序列（严格与 `series` 一一对应）；对齐 Darwin 26 / macOS 27.3 系统调用、描述符语义与 IOKit KPI/vtable 边界；调用者鉴权只走 UID 或 entitlement，绝不按进程名或全局沙盒豁免放行 |
 | 平面 3：SoC 互连、电源、温控与调度闭环平面（SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane） | `drivers/common/`、`drivers/soc/{thermal,power,adsp}/`、`kernel/` | 统一 RPMh 活跃/睡眠 TCS 缓存、PDC 唤醒路由、LLCC 与 Stage-1 SMMU 隔离；基于就绪队列与 QoS 的 CPU/GMU 协同调频、结温/壳温闭环温控与系统热通知桥接、双电池电量计和 USB 输入功率采样及 `s2idle` 电源轨塌缩 |
-| 平面 4，图形、显示与多媒体 | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/metal/` | TurnipMetal 通过 `gpu_abi.h` 提交任务。内核管理驻留内存、连接内的句柄、队列和时间线。显示与视频通过 `GpuFrame.h` 等待各表面的写入完成。 |
-| 平面 5：原版用户态集成与零修改策略（Stock Userland Integration & Zero-Modification Policy） | `image/`、`userland/` | `macos` 分区上系统盘里的 Apple 系统卷保持原样只读（只写入卷组字段）；本项目所有框架、守护进程、固件与签名工具统一装入 `BOOT.BIN` 的只读项目映像与信任缓存叠加挂载，通过标准 macOS 服务与属性契约接入原版桌面栈 |
+| 平面 4，图形、显示与多媒体 | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/metal/` | TurnipMetal 1.0.0（GPU ABI 2，提交选择器 7）通过 `gpu_abi.h` 提交任务。内核管理驻留内存、连接内的句柄、队列和时间线。显示与视频通过 `GpuFrame.h` 等待各表面的写入完成。 |
+| 平面 5，用户态集成 | `image/`、`userland/` | 默认 Apple System 卷保持只读，仅改卷组字段。`BOOT.BIN` 含只读 Project 覆盖层与信任缓存。私有 GPU、视频及 Wi-Fi 文件可进 Project，其他驱动另读 ESP 或原厂分区。 |
+
+平台、相机和其他 kext 均用 `-Werror -Wframe-larger-than=2048` 检查单个栈帧。整条调用链栈深须单独核查，此规则不覆盖所有用户程序。
 
 ### 去补丁栈化规则
 
@@ -63,11 +66,11 @@ Linux 主机
 
 | 方式 | 入口 | 用途 |
 | --- | --- | --- |
-| 临时启动 | 电脑执行 `fastboot boot` | 开发和测试，不写启动分区 |
+| 临时启动 | `fastboot boot` | 本次加载本身不刷引导分区。后续持久化桌面或 RAM 安装器可写 UFS。 |
 | macos / linux-macos | `--no-android` v2 | 只支持规划与构建，不能持久刷写。已有安装仅支持引导匹配的更新。 |
-| android-macos / android-linux-macos | Android v4 + UniXNU.efi | 新装或重装仅预览。 |
+| android-macos / android-linux-macos | Android v4 + UniXNU.efi | 主机新装与重装只预览。平板首次可挂接原厂 v4 引导并回读，Linux 空间仅预留。 |
 
-需要已解锁 Bootloader、专用 macOS 分区及本地构建的载荷。[构建说明](BUILD.md)包含完整依赖和系统卷入口。[安装与恢复](INSTALL.md)列出全新安装只能预览的原因及已有系统的更新条件。
+[构建说明](BUILD.md)区分公开组件、私有主机包与本机组装。公开件排除 Apple 资产、专有固件与密钥，UEFI 不含 `SecParti.cfg`，`--secpart` 已退役。按[安装与恢复](INSTALL.md)核验机主备份、解锁与原厂 A 槽。平板需可用的 THP 触控，主机 ACM 优先，共用独占写锁。机主长按 2 秒确认后，全新安装清空 Android 用户数据，重装清空 macOS 数据。平板新装及 THP 尚待 v2.0.0 真机验收。
 
 ### 临时启动
 
@@ -81,11 +84,15 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 ### Stage 0 与统一启动菜单
 
-更新按 System UUID 与根代码判断是否替换 System/Preboot。另按 Stage 0 和 UEFI 判断是否需要试启动、ACK 与 boot_a 重建。LUN4 A 槽标记另验。
+平板更新仅支持同一 macOS 构建。机主数据和引导须匹配，ESP 扫描须与实时 APFS 的 System、Preboot UUID 及事务检查点一致。缺扫描、损坏或变更引导、跨构建保 Data 均交主机。主机按 System UUID 和根代码决定是否在不重叠空间旁装 System/Preboot。Stage 0 或 UEFI 需重建时，另试启、验证 ACK 后才写 `boot_a` 并完整回读。独立检查 ESP 固件代、传感器修复和 LUN4 槽位标记。
+
+一次性目标（`0x50`）、阶段（`0x4b`）、试启动 ACK（`0x45`）和 Fastboot（`0x48`）分开处理。PianoStatus 取消重启后重开面板检查「下次启动」，必要时点「取消」。PianoStatus 直接读 main 的双语更新日志，仅显示版本和说明。安装器另查发布资产。
 
 开机时 ABL 进入 Stage 0（`boot/stage0/`）：充电和 recovery 模式在含 Android 时直接跳回原厂内核，其余情况检查 PMIC SDAM2 里跨复位保留的一次性请求（`0x50..0x57`）与 SPMI 音量键，默认进入内置 UEFI 和 `macos_esp` 上的 `EFI/UniXNU/UniXNU.efi`。`UniXNU.efi` 读取 `EFI/UniXNU/unixnu.toml`：macOS 由 `EFI/DARWIN/BOOT.BIN` 启动，Linux 由 `Ext4Dxe.efi` 读取 `linux_rootfs` 的 `/boot/piano/` 并从 ABL 实时设备树移植校准与授权内存，Android 由 Stage 0 在下次复位时直进原厂内核。在系统内通过 `boot-switch next` 设置一次性启动目标，在 Ubuntu 内还可用 `boot-switch list` 与 `boot-switch default` 查看和修改默认项（macOS 内 `macos_esp` 只读，只提供 `next` 与 `clear-attempts`）。
 
 ### 启动守卫与回退
+
+「安装与更新」是 Linux 类型菜单项，不占已装系统尝试次数。macOS 暂停且该项可用时可停在该项，等待选择。更新安装环境时先验证 `EFI/installer/<version>-<manifest-sha256>/{Image,initramfs.img,piano.dtb,cmdline,.installer-manifest.json}` 再切换菜单。保留上一代，重启后从匹配 EFI 入口再次进入才确认并清理。直接 Fastboot 启动不能确认。系统更新另行选择，主机包本身不保证创建该入口。
 
 启动器计数与 `UniXNU.prev.efi` 独立于 macOS 回退。两次失败后仅当 `BOOT.PREV.ID` 与根代码兼容才在第 3–4 次使用 `BOOT.PREV.BIN`，否则暂停。最终可能在无 VBUS 时关机或返回 Fastboot。内核守卫检查 WindowServer 执行，不能证明桌面可用或定时 RAM 试启动通过。
 
@@ -101,6 +108,17 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 
 `BOOT.BIN` 包含内核集合、Apple 设备树、系统盘的空种子、项目映像和信任缓存。项目映像装着项目自己的组件，启动时只读叠在项目专属的目录上，所以升级换 `BOOT.BIN` 时它们一起更换，见[构建](BUILD.md#完整桌面构建)。UEFI 按 GPT 类型和 `macos_esp` 名称识别只读窗口，从中读取 `BOOT.BIN`。
 
+1 GiB iSC 有 xART、Hardware、iSCPreboot 三个卷、四个槽。`1988ee6a` 的 `apfsprogs-volume-limit.patch` 让检查器接受该布局，仍检查容量下限及 100 槽上限。
+
+| ESP 目录 | 状态和用途 |
+|---|---|
+| `EFI/DARWIN/` | `BOOT.BIN`、`VERSION`、`IDENTITY.BIN`、`UPDATE.TXN` |
+| `EFI/DARWIN/firmware/` | 只读采集 `super`、`modem_a`、`bluetooth_a` 共 17 项，完整代标记 `current/COMPLETE`，保留可用上代。触控、WN8030、FS19xx 可按固定摘要运行时加载。 |
+| `EFI/UniXNU/` | `UniXNU.efi`、`unixnu.toml`、`piano-sensors.pack`。传感器另用 `persist`、SoC 属性与 ROM，OS3.0.303.0.WPYCNXM 的 ODM 与 vendor 共 66 条。 |
+| `EFI/DARWIN/scan/` | `root-inventory.json`、`apple.trustcache`、`disk.json`、`recipe.toml` |
+| `EFI/DARWIN/setup/` | `state.json` 记录本机安装，`update/target.json` 绑定暂存更新，`pending-installer.json` 标记待确认安装器。 |
+| `EFI/piano-installer/backup/` | 本机恢复文件。主机另存旧安装 `install-state.json` 与升级 `update-backup/`，均不替代独立备份。 |
+
 见[四种布局](BUILD.md#独立安装器与安装包)和[安装与恢复](INSTALL.md)。
 
 ## 各子系统的实现
@@ -109,21 +127,21 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | --- | --- | --- | --- |
 | CPU、内存与温度 | macOS: XNU、`IOPlatformExpert`；Linux: `scmi-cpufreq`、`tsens-v2`、`qcom-spmi-adc5-gen3` | 八个 CPU 核心启用；开机时由 UEFI/DarwinLoader 从 ABL 实时设备树动态计算内存表，16 GB 机型约 14.8 GiB 可用；Sm8750Thermal 采用对称 cpufreq 限速并在抢占间保留 `UTIL_EST`，按负载经 `Sm8750BandwidthVotes` 汇总 split-BCM DDR 投票（8 ms 升频防抖、64 ms 降频回滞，支持 `WAKE_UNSAFE` 延迟执行），保留温度保护 | `kernel/`、`boot/darwin/`、`drivers/soc/thermal/` |
 | 系统根卷 | macOS: `IOBlockStorageDevice`；Linux: `ufs-qcom` | 从内部 UFS 读取 macOS 系统；`HostLifecycle.h` 状态机安全回滚部分 `hostBringUp()` 失败状态，并校验 GPT 条目几何与隔离存活 DMA 阶段 | `drivers/soc/ufs/`、`drivers/common/ramblock/` |
-| 显示与图形 | [TurnipMetal](METAL.md) | Adreno 830 四个硬件环（WindowServer 独占环 0，应用使用环 1–3）、桌面预留 1536 MiB、进程外 `MTLCompiler`、按帧调频的 `A830Governor`、触摸预唤醒和逐表面扫描同步。 | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/metal/` |
+| 显示与图形 | [TurnipMetal](METAL.md) | Adreno 830 四个硬件环（WindowServer 独占环 0，应用使用环 1–3）、桌面预留 1536 MiB、进程外 `MTLCompiler`、按帧调频的 `A830Governor`、触摸预唤醒和逐表面扫描同步。双混合器 BOE 面板默认 `native-gop-display-hw-cursor=0`，由 WindowServer 合成软件指针。只有启用四混合器硬件光标路径，缩放后的指针才可能在等待 GPU 时独立移动。桌面翻转须另验。公开预编译版用线性 QSEED。见[测试](../userland/bench/README.md)。 | `drivers/soc/gpu/`、`drivers/soc/display/`、`userland/metal/` |
 | 应用 | macOS: XNU、AppKit | arm64 命令行程序与 AppKit 图形应用，包括 ad-hoc 签名应用；`KeyStoreStandIn` 支持 26C62 selector 142/150/`device.uuid` 查询及 selector 43 软件 NIST P-256/P-384 与 Kyber/ML-KEM 引用密钥 | `kernel/`、`image/`、`drivers/common/platform/` |
 | 触屏 | macOS: `IOHIDDevice`；Linux: `nt36532` | 控制器初始化、固件通信、默认纯原生多点直触（`piano-touch-mt=0`，1–10 指直通 `PianoTouchScreen`、`piano-touch-mt=1` 显式开启）、默认 `19.2 MHz` GENI SPI（`piano-touch-khz=19200`、`9600` 回退）、预分配 HID 缓冲复用（`fScreenReportBuf`）、`handleReport()` 前 GPU 预唤醒及 `piano-osk` 自动屏幕键盘。单个电极的信号低于连通区域阈值的四倍时，不能开始或确认新触点。触点结束且丢帧后确认触屏已松开，基线才可继续更新。弱单点轻触可能漏报，电极持续偏高可能让丢帧后的输入一直无法恢复。 | `drivers/board/piano/touch/`、`userland/osk/` |
 | 主动笔 | NT36532 | 默认关闭笔扫描，调试模式仅记录笔数据。尚未向 macOS 发布独立的 HID 笔设备。 | `drivers/board/piano/touch/` |
 | WN8030 | [PianoKeyboard](../drivers/board/piano/keyboard/README.md) | 三槽触控板，确认写入后重放，输入排空后刷新定时器。 `piano-keyboard-backlight=50` (0–100), `piano-keyboard-backlight-idle=30` (0–3600 s, 0 关闭超时) | `drivers/board/piano/keyboard/` |
-| Wi‑Fi | macOS: CoreWLAN；Linux: `ath12k` | Sm8750Wifi、WCN7860 固件、supplicant、桌面开关和 CoreWLAN 入网程序；收发环由根端口 iMSI-RX（GIC SPI 141）中断驱动，仅在收到对端帧后开启 AWDL RX 选择（`reo_rx`）；5 GHz WPA2/WPA3、系统接口关联、DHCP、DNS 与 HTTPS 访问 | `drivers/soc/wifi/`、`userland/wifi-services/` |
-| 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a` 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
+| Wi‑Fi | macOS CoreWLAN，Linux `ath12k` | 特权加载器分块提交 `/Library/Firmware/WCN7860/` 六项私有文件，Sm8750Wifi 完整核验后启动工作线程。用户空间提供 supplicant、桌面开关和 CoreWLAN 入网程序。根端口 iMSI-RX（GIC SPI 141）中断驱动收发环，收到对端帧后才开启 AWDL RX 选择（`reo_rx`）。覆盖 5 GHz WPA2/WPA3、系统接口关联、DHCP、DNS 和 HTTPS 访问。 | `drivers/soc/wifi/`、`userland/wifi-services/` |
+| 蓝牙 | macOS: `IOBluetooth`；Linux: `hci_qca` | WCN7860 固件从原厂 `bluetooth_a`（FAT 读取器列 B 为后备，发布采集只固定 A） 分区加载，经内核 POSIX H4 串口兼容垫片接入原版 `BlueTool` 与 `bluetoothd`（经典蓝牙与 BLE 发现、配对及 A2DP 音频传输） | `drivers/soc/bluetooth/`、`userland/bt-probe/` |
 | 声音 | CoreAudio、ADSP | 四路 FS19xx 功放（`SpeakerRoute.h` 随屏幕旋转映射声道）与 VA DMIC 输入路径（启动稳定 300 ms 后恢复 150 Hz HPF） | `drivers/board/piano/audio/`、`drivers/soc/audio/` |
-| PianoPower | BQ27Z561 × 2 + SC8541 | 9 V PPS, 12/9 V PD, QC · `piano-power-cp=1` opt-in · CV, thermal bypass, floorSync, grouped-list · [FAQ](FAQ.md) | `drivers/soc/power/` |
+| PianoPower | BQ27Z561 × 2 + SC8541 | 公开无密钥版保留 5/9/12 V PD、QC、9 V PPS、上限、旁路与 `piano-power-policy=1`。电荷泵默认关闭，`piano-power-cp=1` 且准入后标准 PPS 2:1 预算 5000 mA。仅私有 MiPPS 认证成功可扩至 6000 mA。CV、热旁路、floorSync 和 grouped-list 见 [FAQ](FAQ.md)。 | `drivers/soc/power/` |
 | 背光 | Linux: `ktz8866` | 系统亮度调节、两颗 KTZ8866 双背光同步与显示熄屏/唤醒 | `drivers/board/piano/backlight/` |
-| 环境光与屏幕旋转 | `IOHIDEventService`、`sm8750-rotated` | 传感器以 lux 上报照度，供 CoreBrightness 使用。自动亮度调节仍待实测。`Sm8750Sensors` 亮屏下按流截止时间等待（消除 4 Hz 轮询）。加速度计支持四向旋屏，桌面构建默认启用 `piano-touch-rotate=1` 使触控坐标跟随旋转，并保留面板校正参数 `piano-touch-flip=2`。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
-| 硬件监控 | macOS HID 传感器服务 | 应用可查询两个 CPU 簇、GPU 和电池的温度，以及电池净电流和电压。电量计采样失败或充电服务重启时，三项电池读数同时撤下，直至下次有效采样。 | `drivers/common/hid/`、`drivers/soc/thermal/`、`drivers/soc/power/` |
+| 环境光与旋转 | `IOHIDEventService`、`sm8750-rotated` | 桌面 `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`。面板校正与随屏变换分开。亮屏按流截止时间等待，结合加速度计、键盘盖与霍尔状态和旋转锁。CoreBrightness 可用 lux，实时照度、自动亮度及四向旋转待 v2.0.0 真机验证。 | `drivers/soc/sensors/`、`drivers/board/piano/touch/`、`drivers/soc/adsp/` |
+| 六路 HID 监测 | `Sm8750ThermalHidService`、`PowerHidService` | 前者报告两个 CPU 簇与 GPU 温度（°C），缺样即撤下。后者报告电池温度（°C）、净电流（A，充入为正）、电压（V），与 USB 输入分开。电量计失败或充电服务复位后撤下三项，等有效采样恢复。 | `drivers/common/hid/`、`drivers/soc/thermal/`、`drivers/soc/power/` |
 | 睡眠与唤醒 | macOS: `IOPMrootDomain`；Linux: `pm8941-pwrkey` | `s2idle` 系统深度睡眠（核心电源域断电），电源键（`PianoButtons` 等待 PMIC SPMI 中断）唤醒、合盖霍尔传感器（`piano` GPIO 80 / PDC 122 / INTID 665，经 `Sm8750TlmmIrq` v2 共享 `wakeSlot`）熄屏、唤醒后 Wi‑Fi 自动重连；系统安排的定时唤醒暂不生效 | `kernel/`、`drivers/board/piano/input/`、`drivers/soc/power/` |
 | USB-C | PianoPower UCSI + DWC3 | SPI 133 不可用时，或启用 wall-idle 且处于空闲、未配置或链路休眠状态时，角色轮询间隔上限为 250 ms。空端口或符合条件的充电器通常防抖 500 ms，未配置的 PD 可直接进入 wall-idle。非 PD 退出需 1000 ms。参见 [DWC3](../drivers/soc/usb/Sm8750Dwc3/README.md)。 | `drivers/soc/usb/` |
-| 视频 | Iris | `piano` 默认启用 `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`，加载 `vpu35_4v.mbn`），支持 16 路并发会话预算、多编码会话、HEIC 网格瓦片与经 `VTDecoderXPCService` 的沙盒硬解，已实机验证零拷贝 VideoToolbox 1080p H.264/HEVC 硬件编解码与休眠唤醒。 | `drivers/soc/video/`、`userland/video-service/` |
+| 视频 | Iris VPU 3.5 | `sm8750-video=6 sm8750-video-vt=1`，`vpu35_4v.mbn`。VideoToolbox 零拷贝 1080p H.264 与 4K HEVC、休眠唤醒与 8K HEVC 有既往实测。沙盒 `VTDecoderXPCService` 硬解，HEIC 瓦片仅解码。8 位编码每边 ≤8192，块预算 8192×4352，P010 测试限 4096×2176。低延迟码率由客户端控制，按负载选级。最多 16 路共享每帧与等效 8K60 吞吐预算，非实测速率。销毁前唤醒并等待工作线程，传递关闭错误，释放表面。 | `drivers/soc/video/`、`userland/video-service/` |
 | 外接显示器 | Linux: `drm/msm/dp`、`phy-qcom-qmp-combo` | `Sm8750Dp` 将端口 0 最近一次有效通知发布到 `LastPortEvent`。通道数反映引脚分配。尚无 DP 链路训练和外屏输出。 | `drivers/soc/dp/` |
 | 红外 | GPIO29 上的 SPI15 MOSI | 默认关闭。仅一个 `piano-ir=1` 时在 `PianoIR/BootIRSurvey` 发布一次采样，记录 GPIO 输出、引脚和锁存均低的条件、GCC 分支原值及 CLK_SEL 0 配置。不发射，不测实时频率。 | [红外采样](../drivers/board/piano/ir/PianoIR.cpp) |
 | 相机与闪光灯 | GCC、TLMM 与 PM8550 | `piano` 默认启用 `sm8750-camera=5`（CoreMediaIO ABI v2 实时流，前后摄 1080p30 + Spectra TFE 980 + GT9764 AF）与 `sm8750-torch=2`（PM8550 常亮与 400 mA / ≤300 ms 硬件定时脉冲）；无对应启动参数时驱动仍跳过探测。 | [相机](../drivers/soc/camera/INTEGRATION.md)、[闪光灯](../drivers/soc/torch/README.md) |

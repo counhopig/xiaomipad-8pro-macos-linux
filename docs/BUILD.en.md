@@ -5,7 +5,66 @@
 
 Installation, upgrades and recovery are in [installation](INSTALL.en.md). SDK `settings_sha256` checks only `SDKSettings.json`, not the entire SDK; acquisition sources are the Apple Developer Downloads pages in the lockfile.
 
-Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach (a single unprivileged native `ld64-957.1` container; Darling, SYS_ADMIN/SYS_PTRACE, and Apple CLTools are no longer needed). On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io fastboot`. `tools/build bundle` checks selected host tools, disk space, Apple inputs and SDK settings. With a built kernel present it skips the iOS SDK and KDK checks. Verify firmware and device tools separately. See the [Metal host checks](METAL.en.md#host-checks) for extra graphics test dependencies. Keep the input and output directories outside the repository. The kernel, drivers, graphics libraries, userland and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot (if the lockfile configures a `registry`, set `PIANO_PULL_IMAGE=1` to pull the prebuilt image; the current lockfile has no `registry`, so it builds locally). Allow about 8 GiB of working space for a boot image with cached sources. The system disk requires additional space for the Apple inputs and its image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system disk, empty seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
+## Choose a route
+
+| Goal | Inputs and result |
+|---|---|
+| Install on the tablet | Verify the published matching `installer.img` and `installer-manifest.json` and boot temporarily. The arm64 RAM environment assembles online and writes after the owner’s hold. Fresh install erases Android user data and reinstall erases macOS data. Back up independently first. This route awaits v2.0.0 device qualification. |
+| Assemble on a host | `tools/build bundle --prebuilt` verifies public components before linking Apple components locally and adding owner firmware. The resulting bundle is private. |
+| Build from source | `tools/build bundle` defaults to source, also selected by `--from-source`. The ordinary cache and toolchain notes below apply here. |
+| Prepare public candidates | Maintainers run `tools/build prebuilt` and `tools/installer-build` separately. Review only the eight items below for release. Never repack a private output directory. |
+
+## Option A public components
+
+Public assets omit Apple material, proprietary firmware, calibration and private keys. `DIST` must contain exactly six files. The other two sit alongside them on the release page. Adding either to the directory fails verification.
+
+| Location | File | Contents |
+|---|---|---|
+| `DIST` | `piano-prebuilt-boot.tar.zst` | Stage 0, board UEFI, UniXNU and boot parts |
+| `DIST` | `piano-prebuilt-host-tools.tar.zst` | Guest APFS tools and module |
+| `DIST` | `piano-prebuilt-kernel.tar.zst` | Self-built XNU and driver objects before linking Apple members |
+| `DIST` | `piano-prebuilt-userland.tar.zst` | Graphics, utilities, wireless and rotation services |
+| `DIST` | `prebuilt-manifest.json` | Schema, project, board, profile, version, full commit, component, archive and member metadata |
+| `DIST` | `PREBUILT-SHA256SUMS` | Four archives and the prebuilt manifest, five records sorted by filename with two spaces after each digest and LF endings |
+| Separate | `installer.img` | 96 MiB Android v2 RAM image padded and sealed with an AVB SHA-256 footer, algorithm NONE |
+| Separate | `installer-manifest.json` | Format 1, sizes and SHA-256 for the image and its extracted `Image`, `initramfs.img`, `piano.dtb` and `cmdline` |
+
+### Owner assembly on a host
+
+Check out the exact commit in the release manifest. The host still needs x86_64 Linux, Python 3.12+, working Docker, read/write KVM, QEMU, static busybox, mtools, zstd/libzstd and the other preflight tools. This route skips SDK/KDK checks, handles Apple restore members locally and builds its RAM installer separately. Set `DIST` to a trusted six-file directory or `https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases/download/v<VERSION>` (replace `<VERSION>` with the version number). For another HTTPS mirror append a trusted digest of the sums file as `#sha256=<64 lowercase hex digits>`. Downloads use a temporary directory. Plain HTTP is rejected. Supply a directory or URL only.
+
+Keep `PRIVATE_INPUTS`, empty `HOST_OUT` and any local distribution separate outside the repository. Set `OWNER_FW` to the complete 17-file root. Inspect capacity in a separate directory. This dual-boot example uses inspected sectors and approved Android GiB. For updates match the installed layout exactly. Do not combine with `--development` or `--from-source`.
+
+```sh
+export PYTHONDONTWRITEBYTECODE=1
+tools/build bundle --inputs "$PRIVATE_INPUTS" --output "$HOST_OUT" \
+  --layout android-macos --disk-sectors "$DISK_SECTORS" --android-gib "$ANDROID_GIB" \
+  --prebuilt "$DIST" --firmware-root "$OWNER_FW" &&
+python3 tools/build-support/release_manifest.py verify "$HOST_OUT/bundle-android-macos"
+```
+
+The private bundle has its own `BUILD-MANIFEST.json` and optional `SHA256SUMS`. Keep Apple members, linked kernel collections, trust caches, `BOOT.BIN`, APFS volumes, full bundles, private ESPs, keyed products and caches, identities, accounts, sensor packs, backups and logs private.
+
+### Maintainer build and verification
+
+Use clean tracked source and dedicated pinned build dependencies and installer inputs free of owner files. Keep repository, inputs, outputs and local `DIST` disjoint and start with fresh empty outputs and dist. Exclude local key headers, firmware, shared product and driver caches, and ambient overrides including `PIANO_BUILD_CACHE`. The builder exports a fixed Git tree, independently recompiles and compares keyless power objects and checks component identity and directory contents.
+
+```sh
+export PYTHONDONTWRITEBYTECODE=1
+tools/build prebuilt --inputs "$PUBLIC_INPUTS" --output "$PUBLIC_OUT" --dist "$DIST" &&
+python3 tools/installer-build --inputs "$INSTALLER_INPUTS" --output "$INSTALLER_OUT" \
+  --prebuilt-sums "$DIST/PREBUILT-SHA256SUMS"
+```
+
+The `tools/build installer` wrapper also forwards `--prebuilt-sums`. Only direct invocation accepts positive `--session-seconds` (default 900 for the host recovery deadline). Check the pinned kernel and DTB, v2 layout, AVB padding, initrd digest, XZ and nested archive inventory. Content checks cannot establish authorship or distribution rights. Review applicable notices, licenses and corresponding source obligations for each item.
+
+The release build embeds `/opt/installer/prebuilt.sha256`. A normal `bundle` builds its installer without that argument. In its absence the tablet resolves the exact release and checks the API digest of the sums file. Both paths verify manifest and archive identity. Installer provisioning still requires GitHub metadata, a canonical three-part version tag, matching URLs and independent API digests for the image and installer manifest. Plan for network access.
+
+Regenerate all eight assets at the final commit if merging changes it. Check tag, version, full revision, unique names, URLs, digests and the four boot parts. Repeat fresh private assembly and the published tablet flow. RC labels identify test runs with no automatic discovery guarantee. Keep unverified steps explicit until observed.
+
+## Host requirements for source builds
+
+Run `tools/build` from the clone on x86_64 Linux. The host needs Python 3.12+, Git, GNU patch, GNU tar, cpio, dpkg-deb, make, a C compiler and gcc-13, a static busybox, x86_64 QEMU with read and write access to `/dev/kvm`, mtools, the libelf runtime, and a Docker daemon this user can reach (a single unprivileged native `ld64-957.1` container; Darling, SYS_ADMIN/SYS_PTRACE, and Apple CLTools are no longer needed). On Ubuntu 24.04: `sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io zstd libzstd1 fastboot`. `tools/build bundle` checks selected host tools, disk space, Apple inputs and SDK settings. With a built kernel present it skips the iOS SDK and KDK checks. Verify firmware and device tools separately. See the [Metal host checks](METAL.en.md#host-checks) for extra graphics test dependencies. Keep the input and output directories outside the repository. The kernel, drivers, graphics libraries, userland and board firmware compile in a local x86_64 container built from a fixed Ubuntu snapshot (if the lockfile configures a `registry`, set `PIANO_PULL_IMAGE=1` to pull the prebuilt image; the current lockfile has no `registry`, so it builds locally). Allow about 8 GiB of working space for a boot image with cached sources. The system disk requires additional space for the Apple inputs and its image. Install the Python cryptography package for IPSW downloads and liblzfse when decrypting AEA members. Build products (kernel, drivers, kernel collection, system disk, empty seed, project image, trust caches and similar) are cached by content hash under `products/` in the input directory, shared across output directories, keeping the two most recent entries per kind; use a fresh output directory after changing a source or pin, and unchanged parts are restored from the cache.
 Also install file, adb and fastboot. Eight CPUs are recommended. Keep `PIANO_BUILD_JOBS` within host capacity. Allow 75 GiB fresh or 25 GiB with a disk image, plus 8 GiB for uncached Docker.
 For a read-only input set, point `PIANO_BUILD_CACHE` at a separate writable directory. The build stores `products/` and `compile-cache/` there and keeps downloaded archives in the output directory. The default remains to cache under the input directory.
 
@@ -15,7 +74,7 @@ Use a remote x86_64 Linux builder with read/write KVM from Apple Silicon. Suppor
 
 ## Target memory map
 
-UEFI SEC (`BuildDynamicMemoryMap`) and `DarwinLoader` parse ABL's live flattened device tree (FDT) on every boot to derive the UEFI memory map and `/chosen` memory properties dynamically, combined with the fixed board carve-outs declared in `boards/piano/piano.dts` and `boards/piano/board.toml` (display, CVP mailbox/console, ADSP, Video, etc.). Builds no longer require extracting `piano-memory.json` or passing `--memory-map`, and one bundle serves 8/12/16 GB Xiaomi Pad 8 Pro SKUs. The installer still validates the live device tree against the same rules in `inspect`, `install`, and `update` before writing anything and refuses unsupported FDTs.
+UEFI SEC (`BuildDynamicMemoryMap`) and `DarwinLoader` parse ABL's live flattened device tree (FDT) on every boot to derive the UEFI memory map and `/chosen` memory properties dynamically, combined with the fixed board carve-outs declared in `boards/piano/piano.dts` and `boards/piano/board.toml` (display, CVP mailbox/console, ADSP, Video, etc.). Builds no longer require extracting `piano-memory.json` or passing `--memory-map`, and can adapt to 8/12/16 GB memory configurations. Disk bundles still require matching storage geometry. Prior tests used 16 GB / 512 GB BOE. The installer still validates the live device tree against the same rules in `inspect`, `install`, and `update` before writing anything and refuses unsupported FDTs.
 
 To inspect a tablet's FDT layout offline, you can run the extractor manually:
 
@@ -50,7 +109,7 @@ This produces `boot-esp-persistent.img` and a separate `BOOT.BIN`. The boot imag
 
 Each build writes the matched `boot-esp-persistent.img` and `BOOT.BIN` pair under the output directory; use a fresh output directory to keep the previous generation intact.
 
-The ESP firmware uses its own `firmware-esp/` build tree and `piano-esp.fd` output. An existing output directory can supply the kernel, matching collection, graphics and system disk. The UFS reader sources are in `firmware/ufs-loader/`. UEFI identifies the read-only window by its ESP type GUID and `macos_esp` GPT name and opens `EFI/DARWIN/BOOT.BIN` on FAT32.
+The ESP firmware uses its own `firmware-esp/` build tree and `piano-esp.fd` output. An existing output directory can supply the kernel, matching collection, graphics and system disk. The UFS reader sources are in `firmware/ufs-loader/`. UEFI identifies the read-only window by its ESP type GUID and `macos_esp` GPT name and opens `EFI/DARWIN/BOOT.BIN` on FAT32. UEFI no longer includes `SecParti.cfg` and `--secpart` is retired. The RAW exclusion exists only to prevent packaging.
 
 To build a local FAT32 partition image, install mtools and set the ESP start and length from the target device's existing GPT, both in 4096-byte blocks. The tool reads back the bundle from the completed image and verifies its SHA-256.
 
@@ -61,7 +120,7 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 ## Inputs
 
-The default board is `piano`. Follow [How to Start](HOW-TO-START.en.md) to stage device firmware in `piano-firmware/` under `--inputs`.
+The default board is `piano`. Follow [How to Start](HOW-TO-START.en.md) to stage device firmware in `piano-firmware/` under `--inputs`. Both `bundle --prebuilt` and `bundle --firmware-root` require all 17 files for ESP staging. The standalone `wifi --firmware-root` target reads only the six WCN7860 firmware files from the specified directory. The default firmware root is `$INPUTS/piano-firmware`. Read-only collection uses `vendor_a` and `odm_a` on `super` for four GPU files, two touch files, keyboard, audio and Iris. `modem_a` supplies six WCN7860 files and `bluetooth_a` supplies `Bluetooth/gngbtfw20.mbn` and `Bluetooth/gngbtnv20.b2e`. Only the A-slot reference is qualified. Bind `persist`, SoC, ROM sensors and panel calibration separately.
 
 The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera`, `Sm8750Torch`, and `Sm8750Video` (Iris VPU 3.5); `tools/build` appends `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5` by default on `piano` (each driver still declines to probe when its boot-arg is absent). `Sm8750Dp` only listens for USB-C notifications. For a desktop build, supply the local `piano-firmware/Sm8750Video/vpu35_4v.mbn` under the inputs directory. The build checks its length and digest against `pins/vendor-firmware.lock.toml`.
 
@@ -76,6 +135,8 @@ Put the local files in the directory passed to `--inputs`. The build downloads t
 | `piano-ubuntu-v1.6.7-boot.zip` | The build downloads and checks the archive, extracts `boot/boot-ram-maintenance.img` and verifies the image, kernel and DTB. Offline, supply the ZIP or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img`. See [kernel build pins](../pins/kernel-build.lock.toml). |
 
 Stage pinned files offline. Where supported use verified extracted members instead of the full IPSW. Include complete `git/uefi` subtrees, `git/UniXNU`, `git/ext4` even for Android ESP, pinned `git/mesa`, `llvm-21.1.8.src.tar.xz`, `cmake-21.1.8.src.tar.xz` and `third-party-21.1.8.src.tar.xz`. Preflight checks selected Apple inputs and SDK settings and skips iOS SDK and KDK with a built kernel. Check firmware and device tools separately.
+
+For an offline RAM installer also stage `linux-sm8750-e8702034.tar.gz`, the full arm64 kernel package matching `7.4.0-rc2-piano113`, runtime and build packages, kernel build tools and THP sources in `pins/installer.lock.toml`, LVGL, cJSON, Noto font, licenses and development packages in `pins/installer-ui.lock.toml` and both APFS source trees with the pinned patches below. Verify the module package and each extracted member.
 
 ### Apple SDKs on Linux
 
@@ -107,13 +168,13 @@ The desktop build finishes bundle metadata, signing and all file overlays before
 
 A Linux build host needs x86_64 QEMU with access to `/dev/kvm`, busybox-static, GNU tar, cpio, make, gcc-13, dpkg-deb, and the libelf runtime used by the kernel tools. The `desktop` and `volumes` targets fetch the guest kernel image, common headers and amd64 generic headers from a fixed Ubuntu snapshot, extract the three packages (about 31.5 MiB) into the output directory, and build the APFS module there. The host keeps its own kernel. For offline builds, place the three files named under `guest.debs` in `pins/image-tools.lock.toml` directly in `--inputs`. A disposable Linux guest reads and writes the local APFS images.
 
-System disk assembly and scanning run only on x86_64 Linux hosts; see [Apple Silicon build host](#apple-silicon-build-host).
+Host assembly and scanning require x86_64 Linux. See [Apple Silicon build host](#apple-silicon-build-host). The tablet uses native APFS tools inside its arm64 RAM environment. The 1 GiB iSC has three volumes (xART, Hardware, iSCPreboot) and four slots. At `1988ee6a` the pinned `apfsprogs-volume-limit.patch` lets `apfsck` accept four slots while retaining the size-based minimum and upper bound of 100. Rebuild stale tools from current pins if they report `bad maximum volume number`.
 
 ```sh
 tools/build volumes --inputs /path/to/inputs --output /path/to/build
 ```
 
-This writes `volumes/disk.img` (the system disk: an ISC container holding xART and Hardware, and a main container grown from Apple's OS container holding System, Data, Preboot and VM, with System and Data in one volume group), `volumes/disk.json` (where the two containers are and their volumes), `volumes/scratch-disk.img` (the empty seed of the same size), `volumes/scratch-project.img` (packed project image, built when the recipe has `volume = "Project"` files) and `volumes/apple.trustcache` (Apple modules). Only the volume group field of Apple's System volume is written; the OS and App cryptexes go to Preboot's `Cryptexes/`, where the System volume's `/System/Cryptexes` links point. `--cryptex-in-system` lays the OS cryptex over the System volume instead (it changes that volume and is off by default). `--layout` sizes the disk; `--disk-size-mib` sets it directly. Pass a private `--recipe /path/to/desktop.toml` to supply account settings and local file overlays. Files go into a volume only through `volume_job` in `image/apfs_vm.py`; `image/system_disk.py` lays out, grows and groups the containers by editing the image file. The APFS tools can use the pinned Git commits or the corresponding `apfsprogs-1bd1c1c2.tar.gz` and `linux-apfs-rw-03187127.tar.gz` archives in the input directory.
+This writes `volumes/disk.img` (the system disk: an iSC container holding xART, Hardware and iSCPreboot, and a main container grown from Apple's OS container holding System, Data, Preboot and VM, with System and Data in one volume group), `volumes/disk.json` (where the two containers are and their volumes), `volumes/scratch-disk.img` (the empty seed of the same size), `volumes/scratch-project.img` (packed project image, built when the recipe has `volume = "Project"` files) and `volumes/apple.trustcache` (Apple modules). Only the volume group field of Apple's System volume is written; the OS and App cryptexes go to Preboot's `Cryptexes/`, where the System volume's `/System/Cryptexes` links point. `--cryptex-in-system` lays the OS cryptex over the System volume instead (it changes that volume and is off by default). `--layout` sizes the disk; `--disk-size-mib` sets it directly. Pass a private `--recipe /path/to/desktop.toml` to supply account settings and local file overlays. Files go into a volume only through `volume_job` in `image/apfs_vm.py`; `image/system_disk.py` lays out, grows and groups the containers by editing the image file. The APFS tools can use the pinned Git commits or the corresponding `apfsprogs-1bd1c1c2.tar.gz` and `linux-apfs-rw-03187127.tar.gz` archives in the input directory.
 
 ## Graphics userspace sources
 
@@ -121,12 +182,14 @@ This writes `volumes/disk.img` (the system disk: an ISC container holding xART a
 tools/build graphics --inputs /path/to/inputs --output /path/to/build
 ```
 
-`graphics` builds [TurnipMetal](METAL.en.md), its out-of-process `MTLCompiler` plug-in, the probe and the firmware loader. The signed bundle is written to `graphics/TurnipMetal.bundle`. A full `desktop` build installs it under `/System/Library/Extensions` and includes the executable and plug-in in the trust inventory.
+`graphics` builds [TurnipMetal](METAL.en.md), its out-of-process `MTLCompiler` plug-in, the probe and the firmware loader. The signed bundle is written to `graphics/TurnipMetal.bundle`. A full `desktop` build installs it under `/System/Library/Extensions` and includes the executable and plug-in in the trust inventory. This is TurnipMetal 1.0.0, GPU ABI 2 (7 selects submit). Compile [standalone tests](../userland/bench/README.en.md) separately in the container. Platform, camera and other kexts enforce `-Wframe-larger-than=2048` with `-Werror`. The limit applies to individual frames and cannot prove total stack safety.
 
-A fresh build requires all Adreno830 and WCN7860 files under `piano-firmware/`. Check them with `tools/piano-doctor.py`. Its JSON profile `feat/turnipmetal` identifies the graphics workflow.
+A private source desktop requires video, Adreno830 and WCN7860 files. Doctor’s `feat/turnipmetal` is a profile name. `tools/piano-doctor.py` checks presence of these and selected optional files. It cannot certify a complete private generation.
 
-For a private MiPPS build, the external header is `$INPUTS/mipps_keys_local.h` when using `--inputs "$INPUTS"`. The builder selects it automatically. There is no `--mipps-keys-header` option. Keep the header (0600) outside the checkout, output, SDKs and compiler cache. Only the power compile receives the read-only mount. Keep keyed objects, collections and caches private (0600) and the published boot payload read-only (0400). Leave the header out of shared builds and diagnostics.
-An existing source-local override wins. For keyless reproduction ensure both override and external header are absent. Never ask an assistant to inspect or collect them.
+An ordinary source build automatically prefers a source-local override, then optional `$INPUTS/mipps_keys_local.h` (0600 outside the checkout, mounted read-only for the power compile only). Reproduce keyless with both absent. Never inspect, copy, hash or collect private headers. Keep keyed objects, caches and kernel collections private (0600) and the payload owner-readable only (0400). Disabling authentication at boot cannot sanitize a build.
+
+The isolated public path sets `PIANO_PUBLIC_PREBUILT=1`, `PIANO_MIPPS_KEYS_MODE=none` and `PIANO_DISABLE_LOCAL_MIPPS_KEYS=1` internally. Public builds retain 5 V, eligible 9/12 V PD, QC, 9 V PPS, limits and bypass. Desktop defaults to `piano-power-policy=1` with the pump off. After explicit `piano-power-cp=1` and admission, standard PPS 2:1 has a 5000 mA source budget ceiling. Only Xiaomi’s 5 A → 6 A MiPPS extension needs local keys, a compatible adapter and successful authentication (up to 6000 mA). `piano-power-mipps=0` disables authentication.
+
 The first build fetches the Git object in [mesa.lock.toml](../pins/mesa.lock.toml) and the three LLVM 21.1.8 source archives in [metal-compiler.lock.toml](../pins/metal-compiler.lock.toml). It applies [the Mesa series](../userland/metal/mesa/series) to a work copy. Keep `metal-backend/store` for the host tests and set `PIANO_BUILD_CACHE` to a writable directory outside shared inputs. The compiler and driver share the same Mesa pin and shader ABI. An earlier Mesa checkout alone cannot supply the new revision.
 
 ## Kernel source
@@ -135,7 +198,7 @@ The first build fetches the Git object in [mesa.lock.toml](../pins/mesa.lock.tom
 python3 tools/xnu-tree sync /path/to/xnu
 ```
 
-The kernel lock defines the Apple revision; local patches are named by topic, and order comes solely from `series`. Use `--reference /path/to/xnu-git` to reuse an existing XNU checkout. `sync` records each patch name in checkout-local `refs/notes/xnu-tree` (configuring `notes.rewriteRef` across amend/rebase) so `python3 tools/xnu-tree export /path/to/xnu` preserves local patch names and byte-for-byte contents while updating `series`.
+The kernel lock defines the Apple revision; local patches are named by topic, and order comes solely from `series`. Use `--reference /path/to/xnu-git` to reuse an existing XNU checkout. `sync` records each patch name in checkout-local `refs/notes/xnu-tree` (configuring `notes.rewriteRef` across amend/rebase) so `python3 tools/xnu-tree export /path/to/xnu` updates `series`, preserves unchanged patches byte for byte, regenerates edited patches and removes deleted ones.
 
 After appending implementation-only XNU patches, `tools/build kernel-update --inputs /path/to/inputs --output /path/to/build` fast-forwards the clean generated tree and rebuilds changed kernel objects. Re-run `boot` or `desktop` to relink its collection. Storage drivers are split into `storage-common` and `ufs` groups (separate `$OUTPUT/drivers/ufs-ro` / `$OUTPUT/drivers/ufs-rw` caches and stamps), shared compiler-input hashing lives in `tools/build-support/compiler_inputs.py`, audio cache inputs hash relative paths across `drivers/soc/audio-input` including `.hpp`/`.inc` files, and `product_cache.py` uses format 2 (streaming SHA-256 verification and Linux `FICLONE` CoW reflinks instead of shared mutable hardlinks). Changes to the storage driver sources and shared storage headers trigger a rebuild of their objects. Use a fresh output when changing toolchain pins, kernel headers, graphics sources or the account/volume recipe.
 
@@ -148,7 +211,7 @@ tools/build wifi --persistent-data --inputs /path/to/inputs --output /path/to/bu
   --trust-cache /path/to/current.trustcache
 ```
 
-The development Data archive has 16 items (4 Mach-Os, 1 script, 6 firmware files and 5 plists). Normal desktop maps read-only `/Library/Firmware/WCN7860` and LaunchDaemons via Project. Avoid overwriting or duplicating jobs. Rebuild matched desktop/KC/Project by default. Only deploy the archive to isolated development Data without that overlay or matching jobs. Restore pre-existing files on rollback and remove only new ones.
+The development Data archive has 16 items (4 Mach-Os, 1 script, 6 firmware files and 5 plists). Normal desktop maps read-only `/Library/Firmware/WCN7860` and LaunchDaemons via Project. Avoid overwriting or duplicating jobs. Rebuild matched desktop/KC/Project by default. Only deploy the archive to isolated development Data without that overlay or matching jobs. Restore pre-existing files on rollback and remove only new ones. The privileged loader submits chunks from that directory. The driver verifies the complete set before starting its worker.
 
 ## Transfer the install tar over USB NCM
 
@@ -180,7 +243,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ### Internal speaker and ADSP firmware
 
-`PianoAdsp` reads firmware from the stock modem partition. The [FS19xx generator](../drivers/board/piano/audio/fs19xx-preset.py) processes the local `piano-firmware/fs19xx.fsm` at build time.
+`PianoAdsp` reads the stock modem partition. The [FS19xx generator](../drivers/board/piano/audio/fs19xx-preset.py) processes `piano-firmware/fs19xx.fsm` when supplied to ordinary source builds. Public drivers omit amplifier, touch and keyboard blobs and can load verified owner files at runtime from `EFI/DARWIN/firmware/current/`. `EFI/UniXNU/firmware/` is a legacy read path. Private Project can supply GPU, video and Wi-Fi files.
 
 ## Bluetooth and suspend-to-idle (WCN7860 / `s2idle`)
 
@@ -190,7 +253,7 @@ Desktop builds include `Sm8750Bluetooth`, `Sm8750Policy` and `s2idle`. The drive
 
 The [board configuration](../boards/piano/board.toml) defines the NT36532 panel, dual KTZ8866 backlight and keyboard pins. The [driver list](../boards/piano/kc-modules.txt) selects the modules in the kernel collection.
 
-The keyboard firmware is `piano-firmware/MCU_Upgrade.bin`.
+The keyboard firmware is `piano-firmware/MCU_Upgrade.bin`. Public prebuilt builds exclude OnePlus `DpuScaleLut.h` and generate a separable linear QSEED filter. Label the build variant and use identical modes when comparing with the ordinary build.
 
 The built-in panel has 3200 × 2136 pixels. These are the modes requested by the display override. macOS may show a subset in System Settings → Displays.
 
@@ -203,11 +266,11 @@ The built-in panel has 3200 × 2136 pixels. These are the modes requested by the
 | 250% | 1280 × 854 | 2560 × 1708 |
 
 At 200% the backing buffer matches the physical panel. [desktop.py](../tools/build-support/desktop.py) generates the override from the panel dimensions and scale list in [board.toml](../boards/piano/board.toml). When reporting clipping or seams, include the active mode, panel type and a photo alongside a screenshot.
-- Auto-brightness and rotation rely on board sensor configuration. Check the readings in HardwareDiag.
+- Desktop defaults to `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. Check lux, actual brightness response, orientation and touch alignment separately in HardwareDiag. Live ambient light and automatic rotation await v2.0.0 hardware testing.
 
 ## Version identity
 
-The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version).
+The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62).
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS is optional. Verification covers listed files, excluding install.json itself, extras and source provenance.
 
@@ -215,7 +278,7 @@ Project bundle attribution comes from the required `copyright` field in each dri
 
 ## Standalone installer and bundle
 
-Use Python and Fastboot to preview the tablet layout. Fresh installs and reinstalls are preview-only as explained in [Installation](INSTALL.en.md#installation). Build a dual-boot bundle on the build host.
+Host `tools/install install` stops at preview for fresh installs and reinstalls. Owners can confirm writes through [tablet installation](INSTALL.en.md#install-on-the-tablet). This example builds a dual-boot bundle from source.
 
 ```sh
 tools/build bundle --inputs /path/to/inputs --output /path/to/build \
@@ -223,11 +286,11 @@ tools/build bundle --inputs /path/to/inputs --output /path/to/build \
 python3 tools/build-support/release_manifest.py verify /path/to/build/bundle-android-macos
 ```
 
-Build and planning layouts · macos, linux-macos, android-macos, android-linux-macos. No standalone v2 persistent write. Existing non-Android installations require matching boot components. Use verified sizes from the [runbook](INSTALL-RUNBOOK.en.md).
+Build and planning layouts · macos, linux-macos, android-macos, android-linux-macos. No standalone v2 persistent write. Existing non-Android installations require matching boot components. Use verified sizes from the [runbook](INSTALL-RUNBOOK.en.md). Tablet fresh installation offers only the two Android-inclusive layouts.
 
-In an output directory where `desktop` has already run, the kernel, drivers, firmware, graphics libraries and the system disk are reused once their own inputs check out; the system disk is rebuilt when its size does not match the layout, followed by a new BOOT.BIN. The RAM installer can be reused locally or restored from cache when its build identity and inputs match. Building both layouts in turn in one output directory rebuilds the system disk and BOOT.BIN for the later one; the bundle built first carries its own BOOT.BIN and system disk store and stays valid. `--dry-run` previews commands and estimates system disk reuse from size alone. Matching sizes do not establish cache validity.
+The following reuse applies to source builds only. In an output directory where `desktop` has already run, the kernel, drivers, firmware, graphics libraries and the system disk are reused once their own inputs check out. A size mismatch with the layout triggers a rebuild of the system disk followed by a new BOOT.BIN. `tools/installer-build` can reuse only a verified `installer.img` in the same output directory (`$OUT/ram-installer/` for `bundle`). It rebuilds if the image, `.installer-version` or `ram-inventory.json` is missing or if the stamp fails to match the current build identity and inventory digest. If the stamp matches but the image or its exports fail verification, the tool stops with an error. Building both layouts in turn in one output directory rebuilds the system disk and BOOT.BIN for the later one. The bundle built first carries its own BOOT.BIN and system disk store and stays valid. `--dry-run` previews commands and estimates system disk reuse from size alone. Matching sizes do not establish cache validity.
 
-`--esp-files /path/to/esp-files` adds any extra shared ESP files at their relative ESP paths. Files in a bundle are the same on every tablet: the installer generates the sensor pack and the identity file for each tablet, so leave them out of here, or every tablet installed from the bundle would use one tablet's calibration. `--recipe` works as for `desktop`.
+`--esp-files /path/to/esp-files` adds shared files at relative ESP paths. Omit identity and sensor packs. `--recipe` works as for `desktop`. Source bundles may omit an ESP firmware generation. With a complete generation, format 2 includes `esp-firmware-00.bin` through `esp-firmware-16.bin` and `esp-firmware.json` bound by `esp_firmware_sha256`. Rebuild early image-only firmware bundles. They cannot be treated as legacy embedded builds. Host updates publish a required generation before replacing `BOOT.BIN` and can repair the sensor pack independently.
 
 While macOS runs, the USB debug device reports `piano macOS debug` with the fixed serial `PIANODBG`. Serial-based port names may change after an upgrade. The RAM installer uses the tablet’s own serial number. Do not pass `PIANODBG` as the installation target.
 
@@ -235,7 +298,7 @@ Desktop, bundle and seeded boot enable NCM and console. Bare boot differs. Devel
 
 A development `boot` or `desktop` build also accepts `--boot-arg NAME[=VALUE]` (repeatable): it adds a kernel boot argument, or replaces the default of the same name.
 
-Bundles can be large and contain Apple files and device inputs; keep them local. See [installation](INSTALL.en.md#installation). Offline regressions do not touch devices:
+Bundles can be large and contain Apple files and device inputs; keep them local. See [installation](INSTALL.en.md#host-preview). Offline regressions do not touch devices:
 
 ```sh
 python3 tests/installer/test_install.py --logs /path/to/private-test-logs -v
@@ -246,13 +309,13 @@ The first command also accepts `--recorded-gpt /path/to/private-gpt-capture.txt`
 
 ### Step by step (developers)
 
-`bundle` · kernel → RAM installer → desktop → Stage 0 → installer-pack. `boot-esp-persistent.img` → `uefi-esp.img`.
+Source `bundle` · kernel → RAM installer → desktop → Stage 0 → installer-pack. `boot-esp-persistent.img` → `uefi-esp.img`.
 
 ```sh
 python3 tools/installer-build --inputs /path/to/inputs --output /path/to/ram-installer
 ```
 
-Published outputs are installer.img and build.json with a local .installer-version stamp. The initramfs and staging tree are temporary. Verify GPT and live FDT with inspect.
+Only `installer.img` and `installer-manifest.json` are installer release candidates. Keep `esp/`, `build.json`, `initramfs.list`, `ram-inventory.json`, `.installer-version` and UI intermediates in the build directory. Verify a direct image independently before using inspect to check GPT and live FDT.
 
 ```sh
 python3 tools/install inspect --serial DEVICE_SERIAL \
@@ -265,7 +328,7 @@ python3 tools/install inspect --serial DEVICE_SERIAL \
 tools/build stage0 --inputs /path/to/inputs --output /path/to/build
 ```
 
-To start a development build on an installed tablet without changing the ESP, put `BOOT.BIN` and the `UniXNU.efi` that boots it into an image for `fastboot boot` only (not sealed with AVB, at most 240 MiB). That boot reads only the tablet's identity and menu from the ESP; a reset returns the tablet to the installed system.
+For temporary development boot on an installed tablet, combine `BOOT.BIN` and `UniXNU.efi` in an unsealed image for `fastboot boot` only (maximum 240 MiB). It reads ESP identity and menu and drivers may also read ESP firmware. A persistent system booted from RAM can still write UFS.
 
 ```sh
 python3 tools/boot-hook.py --no-android --stage0 /path/to/build/stage0.bin --uefi /path/to/build/boot-esp-persistent.img \
@@ -289,8 +352,8 @@ python3 tools/installer-pack --inputs /path/to/inputs \
 
 Use the same `--layout` and size arguments for the query and the packer. The packer checks both `disk.img` and the empty disk seed in BOOT.BIN against the queried size. Supply `EFI/UniXNU/` and other shared files with `--esp-files /path/to/esp-files`, keeping their ESP paths. Sensor data and device identity are specific to each tablet and stay out of the bundle.
 
-Format only. Fresh and reinstall execution stops at preview. `disk.sparse` (block 0 = 0) + `disk-header.sparse` (block 0).
+Host fresh and reinstall operations stop at preview. Private format uses `disk.sparse` (block 0 zeroed) and `disk-header.sparse` (block 0).
 
-The bundle also contains `installer.img`, a 1 GiB `esp.fat`, `BOOT.BIN`, `VERSION`, `stage0.bin`, `uefi-esp.img`, `UniXNU.efi`, `unixnu.toml` and a format-2 `install.json`. Linux layouts also include `Ext4Dxe.efi`. The installer patches the FAT hidden-sector fields with the calculated ESP LBA before converting the ESP to sparse format. `VERSION` records the version, disk size and `root_code_sha256`; `tools/install update` inspects the live APFS store, compares the installed System volume UUID and `root_code_sha256`, and replaces System and Preboot in place while preserving Data when needed.
+The bundle also contains `installer.img`, a 1 GiB `esp.fat`, `BOOT.BIN`, `VERSION`, `stage0.bin`, `uefi-esp.img`, `UniXNU.efi`, `unixnu.toml` and a format-2 `install.json`. Linux layouts also include `Ext4Dxe.efi`. The installer patches the FAT hidden-sector fields with the calculated ESP LBA before converting the ESP to sparse format. `VERSION` records the version, disk size and `root_code_sha256`; `tools/install update` inspects the live APFS store, compares the installed System volume UUID and `root_code_sha256`, and determines whether System and Preboot need replacement. For cross-build upgrades, the host verifies disjoint workspace and writes new volumes beside the old ones while preserving Data. Assess re-hook and trial independently. Same-build tablet updates need matching scan, live checkpoint, hook and owner data.
 
 Preview the device layout with `tools/install`. The installer preserves the first 33 partitions on LUN0. Use the capacity in the preview for this tablet.

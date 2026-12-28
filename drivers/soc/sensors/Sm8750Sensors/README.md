@@ -14,12 +14,18 @@ hangs off the audio DSP's sensor hub (the SSC in `msm/adsp/sensor_pd`), so this 
 
 Desktop level `sm8750-sensors=4` checks PianoPower health and watches `piano-keyboard-attached` and `piano-keyboard-hall`. Display off blocks both streams. ALS needs an open client and an open lid. Acceleration needs a consumer and normally stops with the cover attached. Notifications drive updates. Backstops are 250 ms while settling and 1000 ms once settled, shortened by deadlines.
 
+Desktop seeds `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. Check rotation lock independently from cover and lid. Live lux, automatic brightness response and rotation await v2.0.0 hardware checks.
+
+Host capture reads `persist.tar`, SoC attributes and, when available, `rom.tar`. Only without a ROM archive does it use `firmware/vendor/piano/sensors/` aliases (`sns_reg.conf`, `config/`, `odm-config/`). The OS3.0.303.0.WPYCNXM profile pins **66 records across ODM and vendor**. Distinguish plural `/odm/etc/sensors/config/json.lst` and `sns_reg_config` from legacy singular `/odm/etc/sensor/config/json_list`. OS4 remains unqualified.
+
+Tablet operations require a bound pack or pinned capture. A conflicting pack can require host recovery. Authorized host `update --execute` checks `EFI/UniXNU/piano-sensors.pack` independently even with unchanged `BOOT.BIN`. Capture failure warns and preserves the old file. Keep the sidecar, `.PREV` and temporary files through interrupted readback. The explicit host exception `--allow-unpinned-rom-sensors` retains path, type and size limits. See [upgrade and recovery](../../../../docs/INSTALL.en.md#upgrade).
+
 | File | What |
 |---|---|
 | `SensorsPb.c/.h` | protobuf wire format (PaganiSensors, unchanged) |
 | `SensorsSsc.c/.h` | QMI frames and the SNS messages of service 400 (PaganiSensors, unchanged) |
 | `SensorsRpc.c/.h` | the FastRPC reverse file service, portable over an ops table (PaganiSensors; derived: the guard's admit hook) |
-| `SensorsPack.c/.h`, `../make-piano-sensor-pack.py` | the read-only file pack and its builder (piano's archives, no serials, never in a repository) |
+| `SensorsPack.c/.h`, `../make-piano-sensor-pack.py` | Read-only owner pack and builder. Keep calibration and identifying data private. |
 | `SensorsFixed.c/.h`, `SensorsOrient.c/.h` | integer float conversions, axis maps, the orientation state machine (PaganiSensors, unchanged) |
 | `Sm8750Sensors.cpp` | the kext: two threads, the retained Sm8750 contract (channel, QRTR port, health, quiet), the pack, the arena, the SMMU streams, the properties |
 | `SensorsGuard.c/.h`, `SensorsHealth.h` | new: when the client may act at all (charger first, tokens, backoff, one strike on any DSP trouble); Sm8750Power's report as its input |

@@ -6,7 +6,10 @@ Iris VPU 3.5 hardware video decode and encode driver for SM8750 (`piano`), servi
 ## Role
 
 - Brings up Iris VPU 3.5 (`vpu35_4v.mbn`, PAS 9 authentication) with SMMU isolation, HFI command/response queues, and power collapse/resume cycles.
-- Supports H.264, HEVC, and AV1 decode, multi-session encode, 16-session macroblock budgeting, and HEIC tile decoding.
+- Supports H.264, HEVC and AV1 decode and multi-session encode. HEIC tiles support decode only.
+- VideoToolbox lets clients request low-latency rate control and selects a codec level for the stream. Tested 8-bit encode geometry allows up to 8192 per side within the 8192×4352 macroblock budget. P010 tests cap at 4096×2176 (or portrait equivalent).
+- `VideoLoad.h` admits up to 16 sessions sharing per-frame capacity equivalent to two 8192×4352 frames and throughput equivalent to 7680×4320 at 60 fps. Earlier piano 8K HEVC use does not demonstrate 8K60 or 16 full-rate encodes.
+- The VT host wakes workers and waits before teardown, propagates close errors and releases retained surfaces. Check concurrent close/reopen, sleep and IOSurface ownership separately.
 - Publishes aligned `IOSurfaceAllocSize` attributes and concise level-6 lifecycle logging with a failure diagnostic ring.
 
 ## Boot Arguments & Defaults
@@ -28,5 +31,7 @@ Iris VPU 3.5 hardware video decode and encode driver for SM8750 (`piano`), servi
 ## Host Tests
 
 Registered in `tests/host-tests.toml`: `video-service-info`, `video-bringup`, `video-zerocopy`, `video-encode`, `video-irq`, `video-vt-paravirt`.
+
+Geometry and admission tests run on the host. For device results record codec, bit depth, resolution, latency, frame rate, drops and concurrency. Retest Core Image and `CVMetalTextureCache` with the matched TurnipMetal build.
 
 See [docs/ARCHITECTURE.en.md](../../../docs/ARCHITECTURE.en.md) for system context.

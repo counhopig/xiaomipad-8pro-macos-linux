@@ -26,6 +26,8 @@ fails. A limit below what the hardware supports needs a hardware reason.
 T2. Switches and paths: every new boot-arg, NVRAM or configuration key, mode, debug file, fallback path,
 recovery state machine, error path and compatibility path for older installs.
 | Where | What it selects or handles | Fact that decides it, or how the failure occurs in the real system | Why it cannot be a fixed behaviour or read from hardware | Verdict |
+For storage changes, distinguish host preview, owner-confirmed tablet writes and delegated host updates.
+Check the exact target and operation authorized. Assistants stop at preview for fresh installs and reinstalls.
 
 T3. Behaviour: every behaviour the change adds or alters.
 | Behaviour | Reference followed (Linux file:line, specification, or stock macOS component and the key or call it uses) | Does the diff match it? | First divergence, fixed in the owning module? | Verdict |
@@ -35,6 +37,7 @@ translate, emulate, vote, retry, guess or special-case above the origin? Where e
 T4. Tests: every new or changed test.
 | Test | Defect it would catch | Fails on the code before this change, or on a plausible mistake? | Verdict |
 A test that reads a configuration value and asserts that value does not test behaviour.
+Separate host results from device evidence by model, build and route. Record gaps and skipped checks.
 
 T5. Overlap: search the repository (register names, addresses, property keys, helpers, existing patch files),
 open PRs including drafts, issues and README hardware status.
@@ -79,6 +82,8 @@ T1. 数字：每个新增或改动的常数、延时、睡眠、超时、重试�
 
 T2. 开关与路径：每个新增的 boot-arg、NVRAM 或配置键、模式、调试文件、回退路径、恢复状态机、错误路径，以及为旧安装保留的兼容路径。
 | 位置 | 它选择或处理什么 | 决定它的事实，或该失败在真实系统里如何发生 | 为什么不能是固定行为或从硬件读取 | 结论 |
+涉及存储时，区分主机预览、机主在平板确认的写入和交给主机的更新。
+核对授权的具体目标与操作。新装及重装时助手须止于预览。
 
 T3. 行为：改动新增或改变的每项行为。
 | 行为 | 依循的参照（Linux 文件:行、规范，或原版 macOS 组件及其使用的键或调用） | diff 是否与之一致 | 是否为第一次偏离之处、是否改在拥有它的模块 | 结论 |
@@ -88,6 +93,7 @@ T3. 行为：改动新增或改变的每项行为。
 T4. 测试：每个新增或改动的测试。
 | 测试 | 能抓到的缺陷 | 在改动前的代码或一个合理的错误上是否会失败 | 结论 |
 读出一个配置值再断言该值的测试，测的不是行为。
+按机型、构建和路径区分主机结果与真机证据，列出缺口和跳过项。
 
 T5. 重叠：检索本仓库（寄存器名、地址、属性键、辅助函数、已有补丁文件）、开放的 PR（含草稿）、开放的 issue 和 README 中的硬件支持状态。
 | 已有代码、PR 或 issue | 关系：重复、应在其上构建、或无关 | 检索方法 | 结论 |

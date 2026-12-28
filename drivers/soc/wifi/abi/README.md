@@ -28,10 +28,15 @@ the new address against the pinned 26C62 collection.
 - `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C62.h`, `AppleAwdlProtocol26C62.h`, and `AppleInfraProtocol26C62.h` from the pinned manifest.
 - `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the ten classes differ from `26C62-mac17j.json`.
 - `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, or 690), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
-- The import check uses the replacement kernel, base collection and four compiled objects.
+- The import check uses the replacement kernel, pinned base collection before `route-ir0` and four compiled objects. From the checkout root after a matching source build, set `OUT` to its output directory.
 
 ```sh
-awdl-abi.py check-imports --descriptor drivers/soc/wifi/Sm8750AirLink.json --kernel kernel.macho KC.bin Sm8750AirLinkController.o Sm8750AirLinkInterface.o Sm8750AirLinkInfra.o Sm8750SkywalkQueues.o
+obj="$OUT/native-kexts/Sm8750AirLink"
+python3 drivers/soc/wifi/tooling/awdl-abi.py check-imports \
+  --descriptor drivers/soc/wifi/Sm8750AirLink.json \
+  --kernel "$OUT/builder/out/k27/kernel.macho" "$OUT/driver-inputs/desktop_collection.bin" \
+  "$obj/Sm8750AirLinkController.o" "$obj/Sm8750AirLinkInterface.o" \
+  "$obj/Sm8750AirLinkInfra.o" "$obj/Sm8750SkywalkQueues.o"
 ```
 - `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
 

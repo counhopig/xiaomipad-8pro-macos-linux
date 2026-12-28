@@ -30,8 +30,8 @@ Build the same source separately per OS with matched compiler settings, workload
 
 ## Metal programs
 
-Run `python3 tools/build-support/metal_programs.py OUTPUT` in the build container. Each program uses the system device by default. Add `--driver PATH.bundle` to load another driver for that process only.
+Run `python3 tools/build-support/metal_programs.py OUTPUT` in the build container. Each program uses the system device by default. Add `--driver PATH.bundle` to load another driver for that process only. These three tools are absent from the default desktop and public userland archive. Desktop includes `/opt/piano/libexec/piano-metal-probe`. Host harness tests cannot establish on-device GPU execution.
 
 - `metal-conformance --list` lists cases. Pass a case or group to run it. The optional `fault` group deliberately triggers GPU faults and hangs.
-- `metal-bench [submits|encoding|passes|meshes|memory|pipelines]` measures CPU and GPU costs, including meshlet draws and pipeline compilation. Match clock and thermal conditions between runs.
+- `metal-bench [submits encoding passes layers meshes memory pipelines]` accepts one or more names, e.g. `metal-bench layers meshes`. Match clock and thermal conditions when comparing CPU and GPU costs, meshlet draws and pipeline compilation.
 - `metal-rays [--frames N] [--picture FILE.png]` times acceleration structure builds, refits and ray traversal and can save the rendered scene.

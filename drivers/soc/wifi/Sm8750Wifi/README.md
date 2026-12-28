@@ -22,8 +22,8 @@ root-port MSI (GIC SPI 141), band and DFS selection, AWDL A-MSDU and native
   TCSR reference gate, the two block resets, the PARF set-up, the 128-write QMP v7 PHY sequence, the endpoint's BDF-to-SID entry,
   the root port, PERST# released at least 100 ms after it went low, the LTSSM, L0, the configuration window and `17cb:110e`, the
   memory window, BAR0's size and address, and stream 0x1401 through an SMMU bypass context bank.
-- `sm8750-wifi=4`: a 24 MiB DMA window, BAR0's MHI block, `amss20.bin` read at run time from the tablet's own `modem_a` or `modem_b`
-  (never from this repository) and checked in the window against the stock file's SHA-256, then what the chip's own host does
+- `sm8750-wifi=4` uses a 24 MiB DMA window and BAR0's MHI block. The driver checks the supplied `amss20.bin`
+  in the window against the stock file's SHA-256 and follows the chip host's sequence
   before the doorbell (`WifiPbl.h`): ath12k's whole power-on reset of the chip (`sm8750-wifi-socreset=0` skips it), the BHIe
   receive vector block cleared, MSI on and taken by the root port's own receiver (`WifiIrq.h`); BHI for the boot
   loader (its status cleared first), the MHI contexts once the device reports READY (`sm8750-wifi-ctxearly=1` also writes them
@@ -43,7 +43,7 @@ root-port MSI (GIC SPI 141), band and DFS selection, AWDL A-MSDU and native
   firmware's QMI service: the radio's capability, the indication registration, the host capability, the firmware's memory regions
   answered out of the window, the chip's capability, the regulatory database and the China-region board file in 6 KiB segments,
   the PHY and auxiliary microcodes by address, the trace configuration, and the firmware's ready indication — the level's gate.
-  Every file is read at run time from the tablet's own `modem_a` or `modem_b`. `sm8750-wifi-mode=1` also sends the firmware's options, the host's
+  These files come from the verified owner set. `sm8750-wifi-mode=1` also sends the firmware's options, the host's
   copy-engine configuration (with the shadow register list under `sm8750-wifi-shadow=1`) and the mode, which is level 6's doorway;
   `sm8750-wifi-iova=1` gives the endpoint's stream a translating context bank whose 32-bit window maps the DMA window, the only way
   to hand this chip a 32-bit address (piano's XNU memory is all above 4 GiB).
@@ -91,7 +91,8 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `WifiWlfw.h` | portable: the WLAN firmware's message set and the step machine, the memory answer, the downloads, the copy-engine configuration and the shadow list, every answer and indication to the owner with its result and error codes, the board file for a board identifier |
 | `WifiSmmuWindow.h` | compatibility forwarding shim to `drivers/common/smmu/Sm8750SmmuWindow.h` (the 32-bit window for stream 0x1401: a translating context bank and its two-page table; `UPSTREAM`) |
 | `WifiQrtr.c/.h` | the IPC router and QMI codec, a copy of Sm8750Power's with its additions and one change, the flow-control answer naming our port (P21; `UPSTREAM`; Sm8750Power is not modified) |
-| `WifiFirmware.c/.h` | Read from `modem_a` with `modem_b` fallback via NativeUfs, supporting `image/peach/` and `image/` |
+| `../WifiFirmware.cpp` | Linked piano implementation. Validates the full set submitted by the privileged loader and reports `System`. |
+| `WifiFirmware.c/.h` | Alternate FAT reader for `modem_a` with `modem_b` fallback. The piano kext links the C++ implementation. |
 | `WifiCe.h` | portable: level 6's copy engine — the three rings of a pipe, their registers, a send, the receive buffers, the event walk, the teardown |
 | `WifiHtc.h` | portable: the host transport — the header, the ready message, a service connected, set-up complete, the credit records |
 | `WifiWmi.h` | portable: the firmware's message interface — the codec, the initialisation, the capability and ready events, a virtual device, the scan, the management-frame parse and the scan list |
@@ -105,7 +106,7 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `Sm8750WifiEthernet.cpp` | the macOS side: the built-in primary `en0`, and with level 8 the station's 802.3 frames and link through Sm8750Wifi's boundary; its own kext, matched on Sm8750Wifi from the boot on, linked against Sm8750Wifi |
 | `WifiHw.h` | the register facts, each with its source |
 | `SmmuStream.h` | namespace-aliasing shim to `drivers/common/smmu/Sm8750SmmuStream.h` |
-| `SpmiObserver.h` | compatibility bridge to `drivers/common/include/Sm8750SpmiObserverCore.h`; the shared FAT reader is `drivers/common/fat/FatVolume.{c,h}` (`UPSTREAM`) |
+| `SpmiObserver.h` | Compatibility bridge to `drivers/common/include/Sm8750SpmiObserverCore.h` |
 | `tests/wifi_host.cpp` | host tests of level 1 against register models (gates, decoders, SMMU, cmd-db, PMIC) |
 | `tests/bringup_host.cpp` | host tests of levels 2–4: the rail votes and their rules, the pin and PHY order, the link polls and timeouts, configuration space and BAR sizing, the MHI boot, each with injected faults |
 | `tests/irq_host.cpp` | host tests of the interrupt: the receiver against a model of its registers and line, the sleep call by call and against a chip on another thread |
@@ -114,4 +115,6 @@ Architecture and security details: [docs/ARCHITECTURE.en.md](../../../../docs/AR
 | `tests/assoc_host.cpp`, `tests/sta_host.cpp` | host tests of level 7: its messages read back as the firmware reads them; the frames, the choice, the reorder queues, the peer map and the whole join against a firmware and access-point model (refusals, silence, a late profile, a disconnect, a stop), and the menu's scans for hidden networks' names before their join |
 | `tests/dp_host.cpp`, `tests/net_host.cpp` | host tests of level 8: the rings' registers, the received frames and their buffers, a frame sent and its completion against a ring model; the 802.1X port's messages, the EAPOL frames, the frame queue and the keys' order |
 
-Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-host`, `wifi-datapath` [includes `tests/irq_host.cpp`], `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, and `wifi-iouc-host`). No firmware is in the build. Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).
+On piano the six WCN7860 files come from owner-side read-only collection of `modem_a` or the matching private input tree. The assembled desktop maps them read-only at `/Library/Firmware/WCN7860/` through Project. `userland/wifi-services/firmware.c` submits chunks with administrator privilege. `tools/build-support/wifi-kexts.py` links `drivers/soc/wifi/WifiFirmware.cpp`. The kext starts its worker only after the set passes validation. The public installer and archives contain no proprietary radio files.
+
+Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-host`, `wifi-datapath` [includes `tests/irq_host.cpp`], `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, and `wifi-iouc-host`). Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).

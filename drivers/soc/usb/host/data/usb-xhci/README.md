@@ -28,17 +28,14 @@ every build. The `slots` column with the symbol names is ours, from that read.
 
 ## How it is used, and what refuses a change
 
-Host tests run separately. The build checks `<inputs>/desktop_collection.bin`
-with `check-kc`, generates the ABI header, compiles the subclass, then
-generates and assembles its thunks. From the checkout root, set `INPUTS`
-and `OUT` to the input and build output directories, then run
+Host tests run separately. The source build checks the pinned base collection before `route-ir0`, generates the ABI header, compiles the subclass and assembles its thunks. From the checkout root, set `OUT` to the matching build output directory and run the following checks. Inside the container, `INPUTS` denotes `/build/driver-inputs`.
 
 ```sh
 abi=drivers/soc/usb/host/tooling/k27/xhci-abi.py
 obj="$OUT/native-kexts/Sm8750XhciHost"
-python3 "$abi" check-kc "$INPUTS/desktop_collection.bin"
+python3 "$abi" check-kc "$OUT/driver-inputs/desktop_collection.bin"
 python3 "$abi" check-object "$obj/Sm8750XhciHost.o" --thunks "$obj/xhci-thunks.o"
-python3 "$abi" check-imports "$INPUTS/desktop_collection.bin" \
+python3 "$abi" check-imports "$OUT/driver-inputs/desktop_collection.bin" \
   --objects "$obj/Sm8750XhciHost.o" "$obj/xhci-thunks.o" \
   --descriptor drivers/soc/usb/host/Sm8750XhciHost.json
 ```

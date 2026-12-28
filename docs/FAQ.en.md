@@ -10,39 +10,43 @@ Other SM8750 devices cannot be installed directly either. The code keeps the chi
 
 ## Will it erase my data, and can I go back to Android
 
-Installation and reinstallation previews boot a RAM environment without repartitioning the tablet, erasing data or creating full backups. A stock restore erases data. Save personal files elsewhere and check the layout in [Preparation](INSTALL.en.md#preparation) and [Installation](INSTALL.en.md#installation).
+Host `tools/install install` boots RAM for fresh and reinstall previews without repartitioning, erasing or making full backups. On the tablet, holding for 2 seconds on the final `installer.img` confirmation page permits writes. Clean installation erases Android user data. Reinstallation erases macOS data. Stock restore also erases data. Save personal files and independent stock GPT and slot A triplet copies first. Check [Preparation](INSTALL.en.md#preparation) and [tablet installation](INSTALL.en.md#install-on-the-tablet). Tablet fresh installation and THP touch await v2.0.0 device qualification.
 
 Check that your backup matches the installed Android build. An old GPT and boot triplet cannot restore shared partitions changed by an OTA. See [Restore Android](INSTALL.en.md#restore-android).
 
-## Why do I have to build it myself instead of downloading it
+## Do I need to compile everything
 
-The build outputs (`BOOT.BIN`, the kernel collection, the system disk and the bundles) must not be distributed:
+With a matching stable release, verify the installer image and manifest and assemble online on the tablet. Alternatively verify the [six-file public distribution](BUILD.en.md#option-a-public-components) on Linux for private assembly or build from source. Public components omit Apple assets, proprietary firmware and private keys. Keep linked kernel collections, `BOOT.BIN`, system disks and full bundles private.
 
 - Obtain proprietary Apple restore images, SDKs, KDK images and system binaries from Apple under its license terms. The repository excludes these assets. It includes open-source XNU patches and twelve IONetworkingFamily headers (APSL-1.1). See [NOTICE](../NOTICE) for sources and licenses.
-- They link together code under incompatible licenses. Several drivers taken from Linux are GPL-2.0-only; compiled into the kernel collection, they are linked with the APSL-2.0 XNU kernel and Apple's own kernel extensions, and such a combination cannot be redistributed. The files are listed in [NOTICE](../NOTICE).
+- The private kernel collection links GPL-2.0-only Linux drivers with APSL-2.0 XNU and Apple’s own kernel extensions. Do not redistribute that combination. See [NOTICE](../NOTICE) for the files.
 - A bundle carries no per-tablet identity (generated at installation), and UEFI/DarwinLoader compute the memory map dynamically from ABL's live device tree on every boot (see [Target memory map](BUILD.en.md#target-memory-map)).
 
-Build locally for your own tablet and supply the Xiaomi firmware locally. [NOTICE](../NOTICE) records the origins of the shared configuration and the maintenance kernel module. See [preparation](INSTALL.en.md#preparation) for the requirements.
+Dynamic memory handling does not make private bundles interchangeable across disk layouts. Follow [preparation](INSTALL.en.md#preparation) for the actual disk. [NOTICE](../NOTICE) records shared configuration and maintenance modules. Review licenses and source obligations per release asset.
 
 ## Can I use the App Store and iCloud
 
 Apple Account sign-in has been verified on Xiaomi Pad 8 Pro with a valid `EFI/DARWIN/IDENTITY.BIN` (avoid switching away from System Settings during the local password prompt, as nested remote views can lose keyboard focus). App Store downloads and iCloud sync still await verification; keep a local backup. This port does not support iCloud Advanced Data Protection or FileVault.
 
-Online system updates do not work: the system is assembled on your computer from a fixed macOS version. Once this project supports a newer macOS version, you can run an [upgrade](INSTALL.en.md#upgrade) (`tools/install update`) to stream the new System and Preboot volumes over RAM-Linux `blkstream` while preserving the Data volume and personal files (do not downgrade across macOS builds).
-
 You can install apps by downloading their arm64 versions from the developers' websites, including apps with only an ad-hoc signature. x86 apps do not run.
+
+## How do I check for and install updates
+
+Apple Software Update is unsupported. Opening PianoStatus can trigger one automatic attempt per 86,400 seconds. Manual checks are available. In either locale it fetches raw `CHANGELOG.md` and then `CHANGELOG.en.md` from main and rejects redirects. The highest eligible version wins, followed by coverage of the installed version, entry count and language preference. One available file can give partial notes. It only reports versions and notes. The Releases button opens a web page.
+
+The tablet installer checks GitHub release assets separately. After refreshing it, restart and re-enter “Install and update”. Only the same macOS build with compatible scan, APFS checkpoint, owner data and hook supports local update. Use [host upgrade](INSTALL.en.md#upgrade) for missing scans, trials or cross-build changes. Across builds the host verifies disjoint space and uses `blkstream` to install System/Preboot beside the old volumes while preserving Data. Never downgrade.
 
 ## What are the default account and password
 
-Fresh Data without a custom recipe uses admin/admin with automatic login. Change the password immediately and review automatic login separately. Boot upgrades preserve existing accounts.
+New Data defaults to admin/admin with automatic login. Custom tablet accounts also log in automatically. Disable automatic login separately after changing the password. Boot updates preserve accounts.
 
 Please change this password after installation by running `passwd` in Terminal. You can also supply your own account settings at build time with `--recipe /path/to/private.toml`; see [building](BUILD.en.md#complete-desktop-build). The build output contains account data; keep it on your own computer.
 
 ## How do I rescue a broken installation
 
-Preserve the host `--work` directory and logs first. Check which backups exist for the stage that failed.
+Preserve ESP `EFI/DARWIN/setup/`, `EFI/DARWIN/UPDATE.TXN` and `EFI/piano-installer/backup/` along with original host work, update workspace and logs. On the tablet continue only the offered original mode, layout and region. Never edit transaction files or use legacy `resume` for an update.
 
-- **No response at all**: hold the power key to force a restart, then enter fastboot as described in [preparation](INSTALL.en.md#preparation).
+- If a host takes over, touch fails or the UI is read-only, check USB and progress first. Never force a restart during writes or through `/run/installer-hold`. Once safely back in Fastboot, follow [preparation](INSTALL.en.md#preparation).
 - **Not sure where it stopped**: in fastboot, run the read-only `tools/install inspect`; it prints the current partition table without writing; see [the tablet does not boot](INSTALL.en.md#the-tablet-does-not-boot).
 - **Interrupted installation**: preserve the work directory and logs. See [recovery](INSTALL.en.md#installation-stopped-midway).
 - **If macOS fails to start or Android opens unexpectedly**, read the active slot, boot success flag and retry count in Fastboot. The UniXNU [boot guard](ARCHITECTURE.en.md#boot-guard-and-fallback) and Android slot state are independent. Check the installed system version against your backups before attempting recovery. Avoid flashing boot partitions from an older version.
@@ -55,15 +59,29 @@ If the problem persists, open an issue with the relevant redacted output. See [h
 Not available:
 
 - iCloud Advanced Data Protection. See [above](#can-i-use-the-app-store-and-icloud) for the verification status of other cloud services.
-- online system updates;
+- Apple Software Update.
 - FileVault disk encryption;
-- x86 apps;
-- legacy OpenGL apps (the graphics stack targets Metal/Turnip without `NSOpenGLPixelFormat`; for terminals such as WezTerm, set `front_end = 'WebGpu'` in `~/.wezterm.lua` to use Metal).
+- x86 apps.
 
-Known limitations:
+**Compatibility limits**
+
+The driver registers `AppleMetalOpenGLRenderer` and has drawable and translation paths. Particular `NSOpenGLPixelFormat` requests or apps can still fail. Report the version and specific failure. For WezTerm try `front_end = 'WebGpu'` in `~/.wezterm.lua`.
+
 See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag finds no peripheral, check the connection and driver. Internal cameras and flash are verified on hardware and enabled by default (`sm8750-camera=5`, `sm8750-torch=2`). Stylus input, external display output, IR transmission and the Hexagon NPU remain unsupported. Stylus telemetry does not publish a pen device. On-device validation of Metal 4 and ICB continues.
 
+TurnipMetal 1.0.0 uses GPU ABI 2. Method 7 submits work. Build [standalone tests](../userland/bench/README.en.md) separately.
+
+VideoToolbox has an 8K HEVC observation and a client-controlled low-latency rate-control path. 8-bit encoding allows up to 8192 pixels per side within a macroblock budget equivalent to 8192×4352. P010 tests cap at 4096×2176. Up to 16 sessions share the budget. Neither 16 full-rate sessions nor 8K60 follows. HEIC tiles support decode only.
+
 ## How do smart power-path bypass and charge limits work
+
+PianoStatus reads driver state at login without writing preferences back. Limits are unset (0) or 55–100%. Display treats 0 and 100 alike. A custom value can leave all presets unselected. A limit and manual bypass clear each other. Only accepted requests confirmed by readback are saved. For a valid differing saved value, writable controls and no pending request, select “Restore saved setting · 80%” (value varies) to request it again. The new UI awaits Darwin device tests. After cancelling a restart or a restart failure, reopen the panel. If Next Boot is set, select Cancel and verify clearance.
+
+Public keyless builds retain 5 V, eligible 9/12 V PD, QC, 9 V PPS, limits and bypass. Desktop defaults to `piano-power-policy=1` with the pump off. With explicit `piano-power-cp=1` and admission, the standard PPS 2:1 source budget is up to 5000 mA. Only Xiaomi’s 5 A → 6 A MiPPS extension needs local `mipps_keys_local.h`, a compatible source and successful authentication for up to 6000 mA.
+
+Badges such as `9V PD` or `12V PD` require consistent state. Distinguish opening, switching in CC/CV, stopping, loss and fault, and verified MiPPS, standard PPS and SC8541 fallback. Requests, held limits, inhibition, failure and unknown state cannot prove bypass. Check confirmed manual, limit, thermal and full reasons. Prefer measured input, avoid counting pump ADC twice and separate contract power and signed net battery power.
+
+`Sm8750ThermalHidService` publishes two CPU cluster and GPU temperatures (°C), withdrawing missing samples. `PowerHidService` reports battery temperature (°C), net current (A, positive into the pack) and voltage (V) separately from USB input. A failed sample or charger reset withdraws all three until valid readings return.
 
 At ≤0 °C or ≥52 °C withdraw in emergency. Above 0 and below 15 °C or at 45 to below 52 °C use recoverable thermal bypass. At 42–44.9 °C cap FCC at 1500 mA. Recovery requires 17–43 °C and clearance of reduced float. Manual, CHLS and full holds are separate.
 
@@ -77,7 +95,7 @@ Boot defaults to 120 Hz. Check active mode (144/120/90/60 Hz) and separate app s
 
 ## Which settings differ from native macOS
 
-Only what had to change:
+Account and language rows describe the default host recipe. Six tablet region presets set language, locale and time zone separately from installer UI language.
 
 | Setting | Here | Why |
 | --- | --- | --- |
@@ -87,29 +105,29 @@ Only what had to change:
 | SecureToken for the account | Not enabled | The default account logs in with the password check only; accounts created in Users & Groups get a software SecureToken (no security chip behind it, see [SECURITY](../SECURITY.en.md)) |
 | Lock delay | One extra system profile setting | Without a security chip the system locks the moment the screen turns off; with this setting, locking follows the native delay |
 | Background services: watchdogd, mobileactivationd, prngseedd, xprotectd, endpointsecurityd, and modelcatalogd and ModelCatalogAgent, which download Apple Intelligence's models | Off | The first five do harm when they run on this tablet: they keep restarting, keep the programs that call them waiting, or make the kernel fail when they exit. macOS counts every Mac that is not a virtual machine as supporting Apple Intelligence and would download gigabytes of models for a Neural Engine this tablet does not have, so the models are not downloaded and Apple Intelligence's features show their models as unavailable; Spotlight and Siri (`com.apple.campo`), SMB, SSO, and PerfPowerServices work as usual. Touch ID, NFC, cellular and the like run as usual and find no hardware, as on a Mac without it. `image/disabled-jobs` lists each with its reason. An upgrade turns them off at boot too, and turns back on at boot a service that a newer version no longer turns off |
+| Screen Sharing | High-performance connections disabled | Avoid incompatible modes |
+| AirPlay mirroring | Prefer H.264 (`avc1`) and 4:2:0 | Avoid 4:4:4. Actual negotiation awaits retesting. |
 
 The wallpaper, screen saver, password on wake and Spotlight are the same as on native macOS. Security differences are described in [security](../SECURITY.en.md).
 
 ## How to check the version
 
 - In Terminal, run `ioreg -p IODeviceTree -n chosen -r -l`: `system-firmware-version` is the project version and 12-character commit, `firmware-version` the pinned DarwinBoot and UEFI commits.
-- `uname -v` prints kernel build information.
+- `uname -v` prints kernel build information. Use `sw_vers -buildVersion` separately for the Apple build (26C62). Also check the tablet installer’s project version.
 - `VERSION` in `/Library/Application Support/xiaomipad-8pro-macos-linux/` records the project version, commit and UTC build date; the same directory holds the notices and licenses of the project and its components (`NOTICE`, `LICENSE`, `LICENSES`, `components`). Like the project's apps and tools, this directory is in `BOOT.BIN` and is replaced by upgrades; to check the kernel actually loaded, use the two items above.
 
 The project version has a single source, `VERSION` at the source root; the commit is the repository's Git commit at build time and does not cover uncommitted local changes. Set `SOURCE_DATE_EPOCH` at build time to fix the build date.
 
 ## How to collect logs
 
-When you open an issue, include the version, the installation layout (`--layout`), the steps to reproduce and the relevant logs:
+Report project version, commit, Apple build, installer version, route, layout, keyless reproduction steps, failure stage and sanitized error code. For firmware give only the generation verification status.
 
-- **Version**: run `ioreg -p IODeviceTree -n chosen -r -l` in Terminal and copy the `system-firmware-version` line, or attach the contents of `/Library/Application Support/xiaomipad-8pro-macos-linux/VERSION`.
-- **System log**: soon after the problem, run `log show --last 10m --style compact > ~/Desktop/system-log.txt` and attach the file.
-- **App crashes**: crash reports are in `/Library/Logs/DiagnosticReports` and `~/Library/Logs/DiagnosticReports`.
-- **Kernel log**: `sudo dmesg > ~/Desktop/kernel-log.txt`.
-- **For installation or upgrade errors**, attach redacted `tools/install` output around the failed step. Keep the backups in `--work` private.
-
-Remove personal information such as serial numbers, Wi‑Fi network names and account names before attaching. Do not report security problems in public issues; see [security](../SECURITY.en.md).
+- Use `log show --last 10m --style compact`, `sudo dmesg` or inspect `/Library/Logs/DiagnosticReports` and `~/Library/Logs/DiagnosticReports` locally.
+- Quote only essential lines around the failure. Remove serials, SSIDs, addresses, identities, accounts, paths and credentials. Keep full logs, collections, stock files, calibration, Apple assets, backups and keyed products private. Never handle a private MiPPS header.
+- Use the private channel in [Security](../SECURITY.en.md) for security issues.
 
 ## Stock firmware sources
 
-Follow the [input list](HOW-TO-START.en.md) under `$INPUTS/piano-firmware` for touch, keyboard, amplifiers, `Sm8750Video/vpu35_4v.mbn`, Adreno830 and WCN7860. Keep optional sensor configuration separate.
+The tablet uses cached files or reads `super`, `modem_a` and `bluetooth_a` read-only, verifying 17 files before publication to `EFI/DARWIN/firmware/current/`. Hosts follow the [complete list](HOW-TO-START.en.md), including `Bluetooth/gngbtfw20.mbn` and `Bluetooth/gngbtnv20.b2e`. `SecParti.cfg` was removed and `--secpart` retired.
+
+The sensor pack separately uses `persist`, SoC attributes and ROM. Host capture prefers `rom.tar` and uses local configuration only when absent. The OS3.0.303.0.WPYCNXM pins cover 66 records across plural ODM and vendor. Host update execution can repair the pack independently with unchanged `BOOT.BIN`. The tablet requires bound cache or pinned capture. OS4 remains unqualified. Live ambient light, actual automatic brightness and rotation await v2.0.0 device testing.
