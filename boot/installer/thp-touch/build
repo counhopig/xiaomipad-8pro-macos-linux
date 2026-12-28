@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Compile the pinned open finger pipeline, with no access to the firmware directory."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import subprocess
+import tomllib
+
+HERE = Path(__file__).resolve().parent
+LOCK = tomllib.loads((HERE.parents[2] / 'pins/installer.lock.toml').read_text())
+
+
+def build(inputs, out, sysroot=None):
+    out.mkdir(parents=True, exist_ok=True)
+    sources = []
+    for pin in LOCK['thp']:
+        data = (inputs / pin['filename']).read_bytes()
+        if hashlib.sha256(data).hexdigest() != pin['sha256']:
+            raise ValueError('Wrong THP processor source')
+        target = out / pin['filename'][4:]
+        target.write_bytes(data)
+        if target.suffix == '.cpp':
+            sources.append(target)
+    shutil.copyfile(HERE / 'NOTICE', out / 'NOTICE')
+    args = ['-std=c++20', '-I', out, '-Wall', '-Wextra', '-Werror', *sources]
+    if sysroot:
+        target = out / 'thp-touch'
+        subprocess.run(['clang++', '--target=aarch64-linux-gnu', f'--sysroot={sysroot}', '-nostdinc++',
+                        '-isystem', sysroot / 'usr/include/c++/13',
+                        '-isystem', sysroot / 'usr/include/aarch64-linux-gnu/c++/13',
+                        '-L', sysroot / 'usr/lib/gcc/aarch64-linux-gnu/13', *args, HERE / 'touch.cpp',
+                        '-O2', '-static', '-fuse-ld=lld', '-Wl,--gc-sections,-s,--build-id=none', '-o', target],
+                       check=True)
+    else:
+        target = out / 'test'
+        subprocess.run(['c++', *args, HERE / 'test.cpp', '-g', '-O1', '-fsanitize=address,undefined',
+                        '-fno-sanitize-recover=all', '-o', target], check=True)
+        subprocess.run([target], check=True)
+    return target
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('inputs', type=Path)
+    parser.add_argument('out', type=Path)
+    parser.add_argument('--sysroot', type=Path)
+    print(build(**vars(parser.parse_args())))

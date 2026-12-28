@@ -1,0 +1,263 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Wi-Fi of the installer environment through wpa_supplicant's control socket.
+
+  installer-net scan                           one JSON object per network: ssid, signal (0-4), secure
+  installer-net connect     one JSON object on stdin (ssid, psk)
+  installer-net status      one JSON object on stdout (state, ssid, ip)
+  installer-net start       stage verified owner files in RAM and load the matching modules
+"""
+import argparse
+import signal
+import email.utils
+import ssl
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+
+sys.path.insert(0, '/opt/installer/src/tools/installer')
+NET = Path('/sys/class/net')
+READY = Path('/run/installer/network-ready')
+CTRL = Path('/run/wpa_supplicant')
+CONF = Path('/run/installer/wpa_supplicant.conf')
+RESOLV = Path('/run/resolv.conf')   # written by udhcpc.script from the lease
+
+
+def quiet(args, timeout=10):
+    return subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+
+
+def interface(wait=0):
+    deadline = time.monotonic() + wait
+    while True:
+        found = [p for p in NET.iterdir() if (p / 'phy80211').exists() and 'usb' not in str(p.resolve())]
+        if len(found) == 1:
+            return found[0].name
+        if len(found) > 1 or time.monotonic() >= deadline:
+            sys.exit('timeout')
+        time.sleep(0.25)
+
+
+def ensure_address(ifname):
+    address = (NET / ifname / 'address').read_text().strip()
+    if not re.fullmatch(r'(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}', address):
+        sys.exit('timeout')
+    mac = bytes.fromhex(address.replace(':', ''))
+    if mac != bytes(6) and not mac[0] & 1:
+        return  # Preserve a factory address. Never write permanent storage.
+    random = bytearray(os.urandom(6))
+    random[0] = (random[0] | 2) & 0xfe
+    quiet(['ip', 'link', 'set', ifname, 'address', random.hex(':')])
+
+
+def start():
+    from owner_inputs import aliases, FIRMWARE, RAM
+    aliases(FIRMWARE, RAM, wireless=True)
+    for name in ('pci-pwrctrl-pwrseq', 'cfg80211', 'libarc4', 'mac80211', 'qmi_helpers', 'mhi',
+                 'qrtr', 'qrtr-mhi', 'ath12k', 'ath12k_wifi7'):
+        if not (Path('/sys/module') / name.replace('-', '_')).exists():
+            quiet(['insmod', '/lib/modules/' + name + '.ko'])
+    ensure_address(interface(25))
+
+
+class Supplicant:
+    def __init__(self, ifname):
+        self.ifname = ifname
+        if not (CTRL / ifname).exists():
+            CONF.parent.mkdir(parents=True, exist_ok=True)
+            CONF.write_text(f'ctrl_interface={CTRL}\nupdate_config=0\n')
+            quiet(['ip', 'link', 'set', ifname, 'up'])
+            quiet(['wpa_supplicant', '-B', '-q', '-i', ifname, '-c', CONF, '-P', '/run/wpa_supplicant.pid'])
+            for _ in range(50):
+                if (CTRL / ifname).exists():
+                    break
+                time.sleep(0.1)
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        # wpa_supplicant replies to the sender's address: an abstract one needs no file and leaves none behind.
+        self.sock.bind(f'\0installer-net-{os.getpid()}')
+        self.sock.connect(str(CTRL / ifname))
+        self.sock.settimeout(10)
+        self.events = []
+
+    def request(self, command):
+        self.sock.send(command.encode())
+        while True:
+            reply = self.sock.recv(65536).decode(errors='replace')
+            if reply.startswith('<'):
+                self.events.append(reply.split('>', 1)[-1])
+                if len(self.events) > 512:
+                    sys.exit('timeout')
+            else:
+                return reply.rstrip('\r\n')
+
+    def event(self):
+        """The next unsolicited message after ATTACH, or None when none arrives within the socket timeout."""
+        if self.events:
+            return self.events.pop(0)
+        try:
+            while True:
+                reply = self.sock.recv(65536).decode(errors='replace')
+                if reply.startswith('<'):
+                    return reply.split('>', 1)[-1]
+        except TimeoutError:
+            return None
+
+    def status(self):
+        return dict(line.split('=', 1) for line in self.request('STATUS').splitlines() if '=' in line)
+
+
+def unescape(ssid):
+    """wpa_supplicant prints SSIDs with printf escapes; the bytes are usually UTF-8."""
+    raw = re.sub(rb'\\(x[0-9a-fA-F]{2}|.)', lambda m: bytes([int(m.group(1)[1:], 16)]) if m.group(1)[:1] == b'x'
+                 else {b'n': b'\n', b'r': b'\r', b't': b'\t', b'e': b'\x1b'}.get(m.group(1), m.group(1)), ssid.encode())
+    return raw.decode('utf-8', errors='replace')
+
+
+def bars(dbm):
+    return 0 if dbm <= -90 else 1 if dbm <= -80 else 2 if dbm <= -70 else 3 if dbm <= -60 else 4
+
+
+def scan(wpa):
+    wpa.request('ATTACH')
+    if wpa.request('SCAN') not in ('OK', 'FAIL-BUSY'):
+        sys.exit('timeout: scan refused')
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        event = wpa.event()
+        if event and event.startswith('CTRL-EVENT-SCAN-RESULTS'):
+            break
+    best = {}
+    for line in wpa.request('SCAN_RESULTS').splitlines()[1:]:
+        fields = line.split('\t')
+        if len(fields) < 5 or not fields[4]:
+            continue
+        ssid, level, flags = unescape(fields[4]), int(fields[2]), fields[3]
+        if not ssid.isprintable() or len(ssid.encode()) > 32 or '\ufffd' in ssid:
+            continue
+        if ssid not in best or level > best[ssid][0]:
+            best[ssid] = (level, any(k in flags for k in ('WPA', 'WEP', 'SAE', 'RSN')))
+    for ssid, (level, secure) in sorted(best.items(), key=lambda item: -item[1][0])[:128]:
+        print(json.dumps(dict(ssid=ssid, signal=bars(level), secure=secure), ensure_ascii=False))
+
+
+def connect(wpa, ssid, psk):
+    if (not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32 or not ssid.isprintable()
+            or not isinstance(psk, str) or (psk and (not 8 <= len(psk.encode()) <= 63 or not psk.isprintable()))):
+        sys.exit('auth')
+    READY.unlink(missing_ok=True)
+    RESOLV.unlink(missing_ok=True)
+    wpa.request('REMOVE_NETWORK all')
+    network = wpa.request('ADD_NETWORK')
+    if not network.isdecimal():
+        sys.exit('timeout')
+    settings = [('ssid', ssid.encode().hex()), ('scan_ssid', '1')]
+    if psk:
+        settings += [('key_mgmt', 'WPA-PSK WPA-PSK-SHA256 SAE'), ('ieee80211w', '1'), ('psk', '"' + psk + '"'),
+                     ('sae_password', '"' + psk + '"')]
+    else:
+        settings += [('key_mgmt', 'NONE')]
+    for key, value in settings:
+        if wpa.request(f'SET_NETWORK {network} {key} {value}') != 'OK':
+            sys.exit('auth')
+    wpa.request('ATTACH')
+    wpa.request(f'SELECT_NETWORK {network}')
+    deadline = time.monotonic() + 30
+    wpa.sock.settimeout(2)
+    while True:
+        status = wpa.status()
+        if status.get('wpa_state') == 'COMPLETED' and status.get('id') == network:
+            break
+        if time.monotonic() > deadline:
+            sys.exit('timeout')
+        event = wpa.event() or ''
+        if 'reason=WRONG_KEY' in event or 'CTRL-EVENT-AUTH-REJECT' in event:
+            wpa.request(f'DISABLE_NETWORK {network}')
+            sys.exit('auth')
+    if subprocess.run(['udhcpc', '-i', wpa.ifname, '-n', '-q', '-f', '-t', '6', '-T', '3', '-s', '/etc/udhcpc.script'],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=24).returncode:
+        sys.exit('dhcp')
+    check_names()
+    set_clock()
+    READY.write_text(network)
+
+
+def by_address(url):
+    try:
+        ipaddress.ip_address(urllib.parse.urlsplit(url).hostname or '')
+    except ValueError:
+        return False
+    return True
+
+
+def check_names():
+    """Exit with dns when no name can resolve: the lease named no DNS server, and the requests do not all go to a
+    proxy given by address, which resolves names for them."""
+    proxies = urllib.request.getproxies()
+    if all(by_address(proxies.get(scheme, '')) for scheme in ('http', 'https')):
+        return
+    if not re.search(r'^nameserver\s', RESOLV.read_text() if RESOLV.is_file() else '', re.M):
+        sys.exit('dns')
+
+
+def set_clock():
+    """Only accept time from verified HTTPS. An unusable RTC requires host recovery."""
+    request = urllib.request.Request('https://github.com/', method='HEAD', headers={'Cache-Control': 'no-cache'})
+    context = ssl.create_default_context()
+    with urllib.request.urlopen(request, context=context, timeout=10) as reply:
+        if urllib.parse.urlsplit(reply.url).scheme != 'https':
+            sys.exit('timeout')
+        date = email.utils.parsedate_to_datetime(reply.headers['Date'])
+        if not date or not date.tzinfo:
+            sys.exit('timeout')
+        now = date.timestamp() + int(reply.headers.get('Age', 0))
+        if abs(now - time.time()) > 86400:
+            sys.exit('timeout')
+        if abs(now - time.time()) > 60:
+            time.clock_settime(time.CLOCK_REALTIME, now)
+
+
+def main():
+    os.umask(0o077)
+    signal.alarm(90)
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('command', choices=('start', 'scan', 'connect', 'status'))
+    args = p.parse_args()
+    if args.command == 'start':
+        return start()
+    wpa = Supplicant(interface())
+    if args.command == 'scan':
+        scan(wpa)
+    elif args.command == 'connect':
+        data = json.loads(sys.stdin.buffer.read(1025))
+        connect(wpa, data['ssid'], data['psk'])
+    else:
+        status = wpa.status()
+        online = READY.is_file() and READY.read_text() == status.get('id')
+        print(json.dumps(dict(state=status.get('wpa_state') if online else 'DISCONNECTED',
+                              ssid=unescape(status.get('ssid', '')), ip=status.get('ip_address') if online else None)))
+
+
+def run():
+    try:
+        main()
+    except SystemExit as error:
+        if isinstance(error.code, int):
+            raise
+        print(error.code if error.code in ('auth', 'dhcp', 'dns') else 'timeout')
+        return 1
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        print('timeout')
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(run())

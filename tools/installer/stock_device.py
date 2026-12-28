@@ -286,19 +286,21 @@ def protected(cfg, label, optional=False):
 
 def collect(action, work, prefix):
     probe = action in ('stock-probe', 'probe-stock')
-    firmware = action == 'collect-stock'
+    firmware = action in ('collect-stock', 'collect-owner')
+    touch = action in ('collect-touch', 'collect-owner')
     cfg = json.loads(Path('/etc/stock-board.json').read_bytes())
-    cmdline = Path('/proc/cmdline').read_text()
+    abl = Path('/sys/firmware/devicetree/base/chosen/piano,abl-bootargs')
+    cmdline = abl.read_bytes().rstrip(b'\0').decode() if abl.exists() else Path('/proc/cmdline').read_text()
     model = Path('/sys/firmware/devicetree/base/model').read_bytes().rstrip(b'\0').decode()
     need((model in cfg['model_names'] or any(s in model for s in cfg['model_substrings']))
          and all(t in cmdline.split() for t in cfg['cmdline_match']), 'Wrong installer target')
-    if not probe and not firmware:
+    if not probe and not firmware and not touch:
         socinfo()
         persist = source('persist', '/dev/sdf', 7, 32 << 20)
         need(probe_fs(persist) == 'ext4', 'Unexpected persist filesystem')
         with mount(persist, work / 'persist', 'ext4') as root:
             archive(work / 'persist.tar', collect_tree(root, False))
-    super_dev = protected(cfg, 'super', optional=not probe and not firmware)
+    super_dev = protected(cfg, 'super', optional=not probe and not firmware and not touch)
     if super_dev is None:
         return
     slot = active_slot(cfg, cmdline)
@@ -323,6 +325,12 @@ def collect(action, work, prefix):
             kind = probe_fs(node)
             print(part.name, kind, *part.dm_table('super'))
             stack.enter_context(mount(node, work / base, kind))
+        if touch:
+            sys.path.insert(0, str(HERE.parents[2] / "boot/installer/thp-touch"))
+            import calibration
+            need(slot == 'a', 'Touch bootstrap requires slot A')
+            _, panel = calibration.device()
+            (work / 'electrodes').write_bytes(calibration.probe(work, panel))
         if probe:
             probe_panels(work)
         elif firmware:
@@ -330,7 +338,7 @@ def collect(action, work, prefix):
             files = {row['output']: stock.firmware(work / row['partition'][:-2], row)
                      for row in stock.load()['firmware']}
             archive(work / 'firmware.tar', files)
-        else:
+        elif not touch:
             archive(work / 'rom.tar', collect_tree(work, True))
             print('ROM_ARCHIVE rom.tar')
 
@@ -404,6 +412,8 @@ def supervise(action):
             report.seek(0)
             sys.stdout.write(report.read().decode())
             need(result == 0, 'Stock read failed')
+            if action in ('collect-touch', 'collect-owner'):
+                (Path(tmp) / 'electrodes').replace(RUN / 'electrodes')
             for item in Path(tmp).glob('*.tar'):
                 item.replace(RUN / item.name)
 

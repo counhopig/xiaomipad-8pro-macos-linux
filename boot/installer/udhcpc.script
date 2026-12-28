@@ -1,0 +1,34 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# BusyBox udhcpc hook: address, default route and resolvers of the Wi-Fi lease.
+set -efu
+umask 077
+# Readers see a complete lease or an empty resolver, never a partial list.
+publish_dns() {
+    : >/run/resolv.conf.new
+    for d in "$@"; do
+        case "$d" in *[!0-9.]*|'') continue ;; esac
+        printf 'nameserver %s\n' "$d" >>/run/resolv.conf.new
+    done
+    mv /run/resolv.conf.new /run/resolv.conf
+}
+case "$1" in
+deconfig)
+    publish_dns
+    ip route del default dev "$interface" 2>/dev/null || :
+    ip -4 addr flush dev "$interface"
+    ip link set "$interface" up
+    ;;
+bound|renew)
+    # Keep the last complete resolver list until the new lease is ready.
+    # If address or route setup fails, invalidate the old list on exit.
+    trap 'publish_dns' EXIT
+    ip -4 addr flush dev "$interface"
+    ip addr add "$ip/${mask:-24}" ${broadcast:+broadcast "$broadcast"} dev "$interface"
+    ip route del default dev "$interface" 2>/dev/null || :
+    for r in ${router:-}; do ip route add default via "$r" dev "$interface"; break; done
+    publish_dns ${dns:-}
+    trap - EXIT
+    ;;
+esac
+exit 0

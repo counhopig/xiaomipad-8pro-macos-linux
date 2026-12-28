@@ -1,0 +1,20 @@
+SPDX-License-Identifier: Apache-2.0 AND MIT
+Finger-only integration using xiaomipad-8pro-mainline v1.6.7,
+8eb77f92db53d23fa167d561a4bda751da9ff304, copyright 2026 yzddmr6.
+The build installs its MIT license and Apache-2.0 text alongside this notice.
+Only the pinned frame reader, core, filter and live pipeline are linked.
+No pen, systemd, vendor calibration data or recording support is included.
+The numeric reader follows tools/extract-thp-calibration.py (MIT).
+
+Novatek touch userspace
+----------------------
+Source: https://github.com/ianchb/xiaomi-sheng-thp
+at 34046210932d654a4c0df0121ecc31c008f8148c, author ianchb.
+License: Apache-2.0; LICENSES/Apache-2.0.txt.
+Files: device/piano-thp/src/nvt_touch_core.{cpp,hpp}, nvt_finger_filter.{cpp,hpp},
+processor.{cpp,hpp}, stream/input/live_pipeline.{cpp,hpp} and live.cpp.
+Origins: upstream core/filter files and LiveTouchAdapter, StreamReader,
+UInputTouch and finger lifecycle in src/xiaomi_sheng_thp.cpp.
+Changes: caller-provided calibration, bounded arithmetic and framing, explicit
+paths, epoch/time handling, stale-contact release, collision-free tracking IDs,
+cleanup and opt-in recording; omit reference-panel maps, pen/SSC and Android code.
