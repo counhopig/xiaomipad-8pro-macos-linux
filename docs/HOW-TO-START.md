@@ -3,7 +3,7 @@
 
 [English](HOW-TO-START.en.md)
 
-**先单独保存并核验个人文件和原厂恢复备份（GPT 与同版 A 槽启动三件套），放在平板外。** 平板全新安装清空 Android 用户数据，重装清空 macOS 数据。主机新装与重装只预览。BOE `p81 35-02-0b` 样机已实测 RAM 显示、THP、RTC、Wi-Fi 扫描和固件采集，并在独立的无密钥 Option A 更新后进入 macOS。全新擦盘安装、重装、恢复 Android 和从 1970 年时钟开始的联网下载未经真机验证。
+**先单独保存并核验个人文件和原厂恢复备份（GPT 与同版 A 槽启动三件套），放在平板外。** 平板全新安装清空 Android 用户数据，重装清空 macOS 数据。若 macOS 构建号不变、系统和启动钩子匹配且未强制替换 `System` 卷，[项目升级](INSTALL.md#升级)主要更新 EFI 系统分区（ESP）上的启动文件，**保留 Android 用户数据和 macOS 的 APFS `Data` 卷**，并保持 LUN0 分区布局不变。主机新装与重装只预览。BOE `p81 35-02-0b` 样机已实测 RAM 显示、THP、RTC、Wi-Fi 扫描和固件采集，并在独立的无密钥 Option A 更新后进入 macOS。全新擦盘安装、重装、恢复 Android 和从 1970 年时钟开始的联网下载未经真机验证。
 
 [许可](../LICENSE) `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1` 适用于 counhopig 指定原创与无其他许可的独立原创。组合分发须同时满足所有条件，限非商业使用，禁止捕获。项目排除 Anthropic 和 Claude 工具。上游逐文件 SPDX 与配套声明优先。
 

@@ -20,7 +20,7 @@
 
 ## Quick Start
 
-> **Back up first.** Clean installation on the tablet erases Android user data. Reinstallation erases macOS data. Save personal files separately from verified, independently restorable copies of the stock GPT and matching `boot_a`, `init_boot_a` and `vendor_boot_a` off the tablet. A RAM environment can write persistent storage.
+> **Back up first.** Clean installation on the tablet erases Android user data. Reinstallation erases macOS data. If the system and boot hook match and you do not force `System` replacement, a [project update](docs/INSTALL.en.md#upgrade) on the same macOS build primarily updates boot files on the EFI System Partition (ESP). It **preserves Android user data and the macOS APFS `Data` volume** and keeps the LUN0 partition layout intact. Save personal files separately from verified, independently restorable copies of the stock GPT and matching `boot_a`, `init_boot_a` and `vendor_boot_a` off the tablet. A RAM environment can write persistent storage.
 >
 > **What we tested for v2.0.0**. The BOE tablet booted the RAM installer with working touch and separately booted macOS from keyless public components assembled with its own firmware. Destructive installation, reinstallation and Android restore remain untested on hardware. Use only verified assets from one published stable release.
 

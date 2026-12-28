@@ -3,7 +3,7 @@
 
 [English](INSTALL.en.md)
 
-**先备份。** 在平板上全新安装会清空 Android 用户数据，重装会清空 macOS 数据，恢复原厂也会擦除数据。把个人文件与可单独恢复的原厂 GPT、同版 A 槽启动三件套分别保存在平板外并核验。ESP 上的副本无法替代独立备份。主机 `tools/install install` 新装和重装只预览。
+**先备份。** 在平板上全新安装会清空 Android 用户数据，重装会清空 macOS 数据，恢复原厂也会擦除数据。若 macOS 构建号不变、系统和启动钩子匹配且未强制替换 `System` 卷，项目升级主要更新 EFI 系统分区（ESP）上的启动文件，**保留 Android 用户数据和 macOS 的 APFS `Data` 卷**，并保持 LUN0 分区布局不变。把个人文件与可单独恢复的原厂 GPT、同版 A 槽启动三件套分别保存在平板外并核验。ESP 上的副本无法替代独立备份。主机 `tools/install install` 新装和重装只预览。
 
 本指南仅适用于小米平板 8 Pro（`piano`）和 macOS 27.3（`26C62`）。实测机为 16 GB RAM、512 GB UFS、BOE `p81 35-02-0b`、HyperOS `OS4.0.6.0.XPYCN`。请只使用已发布且核验过的同版资产。
 
@@ -60,6 +60,26 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 旧主机流程曾在擦除后传输约 21 GiB 稀疏镜像时断连。主机仅在升级中用 RAM Linux `blkstream` 替换 System 和 Preboot。曾把 v2 维护镜像写入 `boot_a` 导致切槽，独立 v2 Stage 0 与原厂 v4 的格式和回滚索引不同，未验证持久启动。
 
 ## 升级
+
+| 操作 | Android 用户数据 | macOS Data | 写入范围 |
+|---|---|---|---|
+| 同一构建下的兼容项目升级（如在 `26C62` 上从 `1.4.0` 升至 `2.0.0`） | **保留** | **保留** | 主要更新 FAT32 ESP 上的 `BOOT.BIN`、`UniXNU.efi`、`VERSION` 和固件清单，保持 LUN0 分区布局不变。 |
+| 跨构建升级 macOS（仅限主机 `tools/install update`） | **保留** | **保留** | 替换 APFS 的 `System` 和 `Preboot` 卷并更新 ESP，保留 `Data`、`VM` 和 LUN0 分区布局。 |
+| 只重装 macOS | **保留**（如有 Linux 也保留） | **清空** | 在 `macos` 分区重新写入全新的 macOS。 |
+| 全新安装 | **清空** | **清空** | 重新分区，擦除 Android 的 `userdata` 和 `metadata`，移除已有的 macOS 和 Linux 分区及其数据。 |
+| 恢复原厂 Android | **清空** | **清空** | 恢复原厂 GPT，擦除 Android 的 `userdata` 和 `metadata`，移除已有的 macOS 和 Linux 分区及其数据。 |
+
+### 为什么升级不会清空 macOS 数据
+
+你安装的应用、个人文件、账户和设置都保存在 UFS 存储的 `macos` 分区内，位于 APFS 的 `Data` 卷。项目从另一个 FAT32 分区 `macos_esp` 启动。这里的 `EFI/DARWIN/BOOT.BIN` 包含内核集合和只读的 `Project` 内存盘，内存盘中有驱动、TurnipMetal 和 `PianoStatus`。
+
+在同一 Apple 构建（如 `26C62`）下，若系统和启动钩子匹配且未强制替换 `System` 卷，安装器不会格式化或重写 `macos` 分区。它会暂存 ESP 文件，再通过原子重命名逐个替换，保留 `BOOT.PREV.BIN` 等回滚副本。
+
+主机还可补齐或修复 ESP 上的 `piano-sensors.pack`，或在需要更换启动钩子时重新写入 `boot_a`。即使钩子匹配，安装器也可能更新 LUN4 的槽位属性和 GPT 校验值。这些启动相关的写入会保留 LUN0 分区布局和两套系统的用户数据。
+
+**每次升级前仍要把两套系统的数据备份到平板外。** 断电或意外错误可能让升级在文件替换途中中断。
+
+### 选择升级路径
 
 PianoStatus 从 main 直接读 `CHANGELOG.md` 和 `CHANGELOG.en.md`，仅提示项目版本和说明。安装器另查 GitHub 发布资产。不要使用 Apple 系统更新，也不要降级。
 

@@ -3,7 +3,7 @@
 
 [中文](INSTALL.md)
 
-**Back up first.** On the tablet a clean install erases Android user data, reinstalling erases macOS data and stock recovery also erases data. Save personal files separately from a verified, independently restorable stock GPT and matching slot A boot triplet off the tablet. Keep these even if the ESP has a copy. Host `tools/install install` stops at preview for both fresh installs and reinstalls.
+**Back up first.** On the tablet a clean install erases Android user data, reinstalling erases macOS data and stock recovery also erases data. If the system and boot hook match and you do not force `System` replacement, a project update on the same macOS build primarily updates boot files on the EFI System Partition (ESP). It **preserves Android user data and the macOS APFS `Data` volume** and keeps the LUN0 partition layout intact. Save personal files separately from a verified, independently restorable stock GPT and matching slot A boot triplet off the tablet. Keep these even if the ESP has a copy. Host `tools/install install` stops at preview for both fresh installs and reinstalls.
 
 This guide covers macOS 27.3 (`26C62`) on Xiaomi Pad 8 Pro (`piano`) only. The tested tablet had 16 GB RAM, 512 GB UFS, BOE `p81 35-02-0b` and HyperOS `OS4.0.6.0.XPYCN`. Use only verified assets from one published release.
 
@@ -60,6 +60,26 @@ Check capacity, protected partitions, the start of `userdata` and the proposed l
 The old host path disconnected during a roughly 21 GiB sparse transfer after erasure. Host RAM Linux `blkstream` replaces System and Preboot only during update. Writing the v2 maintenance image to `boot_a` once caused a slot change. Standalone v2 Stage 0 differs from stock v4 in format and rollback index and lacks persistent boot validation.
 
 ## Upgrade
+
+| Operation | Android user data | macOS Data | What changes |
+|---|---|---|---|
+| Compatible project update on the same build (e.g. `1.4.0` → `2.0.0` on `26C62`) | **Kept** | **Kept** | Primarily updates `BOOT.BIN`, `UniXNU.efi`, `VERSION` and the firmware inventory on the FAT32 ESP. Preserves the LUN0 partition layout. |
+| Upgrade to a different macOS build (host `tools/install update` only) | **Kept** | **Kept** | Replaces APFS `System` and `Preboot` and updates the ESP. Keeps `Data`, `VM` and the LUN0 partition layout. |
+| Reinstall macOS only | **Kept** (Linux too, if present) | **Erased** | Rewrites the `macos` partition with a fresh installation. |
+| Clean install | **Erased** | **Erased** | Creates a new partition layout, erases Android `userdata` and `metadata` and removes any existing macOS and Linux partitions and their data. |
+| Restore stock Android | **Erased** | **Erased** | Restores the stock GPT, erases Android `userdata` and `metadata` and removes any existing macOS and Linux partitions and their data. |
+
+### Why upgrades keep your macOS data
+
+Your installed apps, files, accounts and settings live on the APFS `Data` volume inside the `macos` partition on UFS storage. The project boots from a separate FAT32 partition, `macos_esp`. Its `EFI/DARWIN/BOOT.BIN` contains the kernel collection and a read-only `Project` RAM disk with drivers, TurnipMetal and `PianoStatus`.
+
+On the same Apple build (e.g. `26C62`), if the system and boot hook match and you do not force `System` replacement, the installer leaves the `macos` partition intact. It stages ESP files, replaces them one at a time by atomic rename and keeps rollback copies such as `BOOT.PREV.BIN`.
+
+The host can also refresh a missing or damaged `piano-sensors.pack` on the ESP or re-hook `boot_a` if the hook needs to change. Even with a matching hook, the installer may update LUN4 slot attributes and GPT checksums. These boot changes preserve the LUN0 partition layout and both systems’ user data.
+
+**Back up both systems off the tablet before every update.** Power loss or an unexpected error can interrupt the update between files.
+
+### Choosing an update route
 
 PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main for project versions and notes only. The installer looks up GitHub release assets separately. Avoid Apple Software Update and never downgrade.
 
