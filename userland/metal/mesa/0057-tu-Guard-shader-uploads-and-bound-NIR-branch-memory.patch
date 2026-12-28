@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: counhopig <counhopig@163.com>
+Date: Tue, 29 Dec 2026 02:58:00 +0800
+Subject: [PATCH] tu: Guard shader uploads and bound NIR branch memory
+
+Keep the local truncated shader check before tu_upload_shader. Skip
+memcpy for a zero-sized variant whose upload mapping can be null.
+
+Free copy tables with their owning branches. A buffer write need not
+clone private variable copies unless their source can alias the write.
+
+Combined from https://github.com/yzddmr6/TurnipMetal for the piano
+Mesa series, retaining the local guard from onepluspad-2pro-macos
+integration. Upstream patches and authors:
+
+  0057 7c60417d1485528f45c4a184ac3dc10c4eb59256 John962-65
+  0058 b35de75e3294ba58aa89dd77e4885c1593b0ba4d wuyi-levard
+  0059 45ce9ba5fa0641f44d81debe1f33a070a7a8080c wuyi-levard
+---
+ src/compiler/nir/nir_deref.c              |  8 +++----
+ src/compiler/nir/nir_deref.h              |  2 ++
+ src/compiler/nir/nir_opt_copy_prop_vars.c | 39 +++++++++++++++++++++++++++----
+ src/freedreno/vulkan/tu_shader.cc         |  5 ++--
+ 4 files changed, 44 insertions(+), 10 deletions(-)
+
+diff --git a/src/compiler/nir/nir_deref.c b/src/compiler/nir/nir_deref.c
+index 3a9b081..d145cf2 100644
+--- a/src/compiler/nir/nir_deref.c
++++ b/src/compiler/nir/nir_deref.c
+@@ -498,8 +498,8 @@ nir_fixup_deref_types(nir_shader *shader)
+                                        NULL);
+ }
+ 
+-static bool
+-modes_may_alias(nir_variable_mode a, nir_variable_mode b)
++bool
++nir_modes_may_alias(nir_variable_mode a, nir_variable_mode b)
+ {
+    /* Generic pointers can alias with SSBOs */
+    if ((a & (nir_var_mem_ssbo | nir_var_mem_global)) &&
+@@ -644,7 +644,7 @@ nir_deref_compare_result
+ nir_compare_deref_paths(nir_deref_path *a_path,
+                         nir_deref_path *b_path)
+ {
+-   if (!modes_may_alias(b_path->path[0]->modes, a_path->path[0]->modes))
++   if (!nir_modes_may_alias(b_path->path[0]->modes, a_path->path[0]->modes))
+       return nir_derefs_do_not_alias;
+ 
+    if (a_path->path[0]->deref_type != b_path->path[0]->deref_type)
+@@ -656,7 +656,7 @@ nir_compare_deref_paths(nir_deref_path *a_path,
+       const nir_variable *b_var = b_path->path[0]->var;
+ 
+       /* If we got here, the two variables must have the same mode.  The
+-       * only way modes_may_alias() can return true for two different modes
++       * only way nir_modes_may_alias() can return true for two different modes
+        * is if one is global and the other ssbo.  However, Global variables
+        * only exist in OpenCL and SSBOs don't exist there.  No API allows
+        * both for variables.
+diff --git a/src/compiler/nir/nir_deref.h b/src/compiler/nir/nir_deref.h
+index 290dc3c..1ec3903 100644
+--- a/src/compiler/nir/nir_deref.h
++++ b/src/compiler/nir/nir_deref.h
+@@ -68,6 +68,8 @@ typedef enum {
+    nir_derefs_b_contains_a_bit = (1 << 3),
+ } nir_deref_compare_result;
+ 
++bool nir_modes_may_alias(nir_variable_mode a, nir_variable_mode b);
++
+ nir_deref_compare_result nir_compare_deref_paths(nir_deref_path *a_path, nir_deref_path *b_path);
+ nir_deref_compare_result nir_compare_derefs(nir_deref_instr *a, nir_deref_instr *b);
+ nir_deref_compare_result nir_compare_derefs_and_paths(void *mem_ctx,
+diff --git a/src/compiler/nir/nir_opt_copy_prop_vars.c b/src/compiler/nir/nir_opt_copy_prop_vars.c
+index 85ee3bf..9e080c0 100644
+--- a/src/compiler/nir/nir_opt_copy_prop_vars.c
++++ b/src/compiler/nir/nir_opt_copy_prop_vars.c
+@@ -375,6 +375,27 @@ get_copies_array_from_ht_entry(struct copy_prop_var_state *state,
+    return copies_array;
+ }
+ 
++/* Frees the array of the hash table entry, unless it was inherited from when
++ * the hash table was cloned.
++ */
++static void
++free_copies_array_of_ht_entry(struct copies *copies,
++                              struct hash_entry *ht_entry)
++{
++   if (copies_owns_ht_entry(copies, ht_entry)) {
++      struct copies_dynarray *copies_array = ht_entry->data;
++      util_dynarray_fini(&copies_array->arr);
++      ralloc_free(copies_array);
++   }
++}
++
++static void
++remove_copies_array(struct copies *copies, struct hash_entry *ht_entry)
++{
++   free_copies_array_of_ht_entry(copies, ht_entry);
++   _mesa_hash_table_remove(&copies->ht, ht_entry);
++}
++
+ static struct copies_dynarray *
+ copies_array_for_var(struct copy_prop_var_state *state,
+                      struct copies *copies, nir_variable *var)
+@@ -571,6 +592,13 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+              var->data.mode != deref->_path->path[0]->var->data.mode)
+             continue;
+ 
++         /* Leave alone what the write cannot reach: looking at an array of
++          * another control-flow node clones it.
++          */
++         if (!state->has_non_ssa_src_entries &&
++             !nir_modes_may_alias(deref->_path->path[0]->modes, var->data.mode))
++            continue;
++
+          struct copies_dynarray *copies_array =
+             get_copies_array_from_ht_entry(state, copies, ht_entry);
+ 
+@@ -580,7 +608,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+                                                   &entry_removed);
+ 
+          if (copies_array->arr.size == 0) {
+-            _mesa_hash_table_remove(&copies->ht, ht_entry);
++            remove_copies_array(copies, ht_entry);
+          }
+       }
+ 
+@@ -607,7 +635,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+                                                   &entry, &entry_removed);
+ 
+          if (cpda->arr.size == 0)
+-            _mesa_hash_table_remove(&copies->ht, ht_entry);
++            remove_copies_array(copies, ht_entry);
+       }
+ 
+       /*
+@@ -627,7 +655,7 @@ lookup_entry_and_kill_aliases(struct copy_prop_var_state *state,
+             kill_source_aliases_copy_array(state, &other_cpda->arr, deref);
+ 
+             if (other_cpda->arr.size == 0)
+-               _mesa_hash_table_remove(&copies->ht, ht_entry);
++               remove_copies_array(copies, ht_entry);
+          }
+       }
+ 
+@@ -1010,7 +1038,7 @@ invalidate_copies_for_cf_node(struct copy_prop_var_state *state,
+          }
+ 
+          if (copies_array->arr.size == 0) {
+-            _mesa_hash_table_remove(&copies->ht, ht_entry);
++            remove_copies_array(copies, ht_entry);
+          }
+       }
+ 
+@@ -1533,6 +1561,9 @@ static void
+ clear_copies_structure(struct copy_prop_var_state *state,
+                        struct copies *copies)
+ {
++   hash_table_foreach(&copies->ht, ht_entry)
++      free_copies_array_of_ht_entry(copies, ht_entry);
++
+    list_add(&copies->node, &state->unused_copy_structs_list);
+ }
+ 
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 337b12c..745b1d3 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -3275,7 +3275,8 @@ tu_upload_variant(struct tu_cs *cs,
+    if (tu_cs_alloc(cs, variant->info.size / 4, 1, &memory) != VK_SUCCESS)
+       return 0;
+ 
+-   memcpy(memory.map, variant->bin, variant->info.size);
++   if (variant->info.size)
++      memcpy(memory.map, variant->bin, variant->info.size);
+    return memory.iova;
+ }
+ 
+@@ -3545,7 +3546,7 @@ tu_shader_read(struct tu_device *dev,
+    ir3_blob_read reader { blob, dev->compiler };
+    tu_shader_cache_process_blob(reader, shader);
+ 
+-   if (tu_upload_shader(dev, shader) != VK_SUCCESS) {
++   if (blob->overrun || tu_upload_shader(dev, shader) != VK_SUCCESS) {
+       tu_shader_free(shader, &dev->vk.alloc);
+       return NULL;
+    }

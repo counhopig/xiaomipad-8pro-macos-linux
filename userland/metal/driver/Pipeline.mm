@@ -147,19 +147,58 @@ VkFormat attributeFormat(MTLVertexDescriptor *descriptor, const shader::Compiled
     return format::vertex(descriptor.attributes[location].format, vertex.floatAttributes >> location & 1);
 }
 
-// The attributes that the function fetches. A buffer keeps its Metal index as its binding.
-VertexInput vertexInput(MTLVertexDescriptor *descriptor, const shader::CompiledStage &vertex, VertexBuffers &buffers) {
-    VertexInput input;
+// Hardware VFD_FETCH_INSTR_INSTR.OFFSET holds 12 bits (Turnip's maxVertexInputAttributeOffset = 4095) across up to 32 bindings.
+// Attributes further into a buffer shift their base offset onto the Vulkan binding; attributes of one Metal buffer more than that
+// apart split onto spare Vulkan bindings.
+constexpr uint32_t maxAttributeOffset = 4095;
+
+// The attributes that the function fetches. A buffer keeps its Metal index as its first binding.
+bool vertexInput(MTLVertexDescriptor *descriptor, const shader::CompiledStage &vertex, VertexInput &input, VertexBuffers &buffers) {
+    input = {};
     buffers = {};
+    struct Placed {
+        unsigned location;
+        uint64_t offset;
+    };
+    std::vector<Placed> byBuffer[31];
+    uint32_t reserved = 0;
     forEachBit(vertex.vertexAttributes, [&](unsigned location) {
         MTLVertexAttributeDescriptor *attribute = descriptor.attributes[location];
-        const uint32_t binding = uint32_t(attribute.bufferIndex);
-        input.attributes.push_back({location, binding, attributeFormat(descriptor, vertex, location), uint32_t(attribute.offset)});
-        buffers.used |= 1u << binding;
+        const uint32_t source = uint32_t(attribute.bufferIndex);
+        if (source >= 31) return;
+        byBuffer[source].push_back({location, attribute.offset});
+        reserved |= 1u << source;
     });
+    forEachBit(reserved, [&](unsigned source) {
+        auto &list = byBuffer[source];
+        std::ranges::sort(list, {}, &Placed::offset);
+        bool first = true;
+        for (size_t i = 0; i < list.size();) {
+            size_t end = i + 1;
+            while (end < list.size() && list[end].offset - list[i].offset <= maxAttributeOffset) end++;
+            const uint64_t base = list[end - 1].offset > maxAttributeOffset ? list[i].offset : 0;
+            uint32_t binding = source;
+            if (!first) {
+                const uint32_t taken = buffers.used | reserved;
+                if (taken == ~0u) return;
+                binding = std::countr_one(taken);
+            }
+            first = false;
+            buffers.used |= 1u << binding;
+            buffers.sources[binding] = uint8_t(source);
+            buffers.offsets[binding] = base;
+            if (base || binding != source) buffers.shifted = true;
+            for (size_t k = i; k < end; k++) {
+                const unsigned location = list[k].location;
+                input.attributes.push_back({location, binding, attributeFormat(descriptor, vertex, location), uint32_t(list[k].offset - base)});
+            }
+            i = end;
+        }
+    });
+    if (input.attributes.size() != size_t(std::popcount(vertex.vertexAttributes))) return false;
     for (uint32_t used = buffers.used; used; used &= used - 1) {
         const uint32_t binding = std::countr_zero(used);
-        MTLVertexBufferLayoutDescriptor *layout = descriptor.layouts[binding];
+        MTLVertexBufferLayoutDescriptor *layout = descriptor.layouts[buffers.sources[binding]];
         const bool perVertex = layout.stepFunction == MTLVertexStepFunctionPerVertex;
         // Instances a stride of zero apart all fetch the first element. A divisor of zero would fetch that of the base instance.
         const bool constant = layout.stepFunction == MTLVertexStepFunctionConstant;
@@ -170,7 +209,7 @@ VertexInput vertexInput(MTLVertexDescriptor *descriptor, const shader::CompiledS
         if (dynamic) buffers.dynamicStrides |= 1u << binding;
         if (!perVertex) input.divisors.push_back({binding, constant ? 1 : uint32_t(layout.stepRate)});
     }
-    return input;
+    return true;
 }
 
 // Whatever Metal sets on an encoder or in its pass.
@@ -269,6 +308,12 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
             problem = [NSString stringWithFormat:@"attribute %u cannot be fetched from vertex format %lu", location,
                                                  descriptor.vertexDescriptor.attributes[location].format];
     });
+    if (!problem && !meshed) {
+        VertexInput checkInput;
+        VertexBuffers checkBuffers;
+        if (!vertexInput(descriptor.vertexDescriptor, vertex->_compiled, checkInput, checkBuffers))
+            problem = @"vertex attributes need more than 32 buffer offset windows";
+    }
     _ordered = fragment && (fragment->_compiled.readsAttachments || fragment->_compiled.ordered);
     _vertexCode = vertex->_compiled;
     if (descriptor.maxVertexAmplificationCount > 2) problem = @"vertices of more than two views are not supported";
@@ -342,6 +387,7 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     if (!_takesCommands) return @"without supportIndirectCommandBuffers, or of patches with strides that it leaves open";
     if (_tessellation.vertices) return @"of patches";
     if (takesTextures(_vertex.arguments) || takesTextures(_fragment.arguments)) return @"with textures or samplers outside argument buffers";
+    if (_vertexBuffers.shifted) return @"with vertex attribute offsets over 4095 bytes";
     if (_mapsColors) return @"whose colours the encoder maps";
     if (_amplifies) return @"that amplifies vertices";
     if (_ordered) return @"whose fragments wait for others or read the attachments";
@@ -423,7 +469,8 @@ uint32_t disputedStrides(AdrenoDevice *device) {
         stageCount++;
     }
 
-    const VertexInput input = vertexInput(descriptor.vertexDescriptor, vertex, _vertexBuffers);
+    VertexInput input;
+    if (!vertexInput(descriptor.vertexDescriptor, vertex, input, _vertexBuffers)) return VK_NULL_HANDLE;
     const VkPipelineVertexInputDivisorStateCreateInfo divisorState = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO,
         .vertexBindingDivisorCount = uint32_t(input.divisors.size()),

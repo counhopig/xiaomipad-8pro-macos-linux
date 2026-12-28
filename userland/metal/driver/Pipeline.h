@@ -15,9 +15,12 @@ struct StageInterface {
 };
 
 struct VertexBuffers {
-    uint32_t used;                                     // the buffers the hardware fetches attributes from
+    uint32_t used;                                     // the Vulkan bindings the hardware fetches attributes from
     uint32_t dynamicStrides;                           // those whose stride comes with the buffer
-    uint32_t strides[31];
+    uint32_t strides[32];
+    uint64_t offsets[32];                              // shifted out of attributes wider than the hardware's 12-bit offset
+    uint8_t sources[32];                               // Metal buffer index for each Vulkan binding
+    bool shifted;                                      // any binding shifts its buffer or uses a slot other than its Metal index
 };
 
 // An object or mesh function, which runs as a compute function, see shader::MeshDraw; and a tile function, which is one.

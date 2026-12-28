@@ -27,6 +27,7 @@ struct TextureShape {
     MTLSize sizeOfLevel(NSUInteger level) const;
 };
 TextureShape shapeOf(MTLTextureDescriptor *);
+NSUInteger textureBufferBytes(MTLTextureDescriptor *);  // of the buffer that a texture buffer made without one shows
 
 @interface AdrenoTexture : AdrenoResource <MTLTextureSPI> {
 @public

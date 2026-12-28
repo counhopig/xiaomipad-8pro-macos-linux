@@ -119,6 +119,62 @@ CASE("heap.automatic") {
     }
 }
 
+CASE("heap.texture-buffers") {
+    // Texels in a heap that are a buffer, not an image: more of them than an image is wide, between two buffers that keep what is theirs.
+    constexpr NSUInteger texels = 20000, first = 77, count = 1000;
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+kernel void run(texture_buffer<uint, access::read_write> words [[texture(0)]], uint at [[thread_position_in_grid]]) {
+    words.write(uint4(words.read(at).x * 2 + words.get_width()), at);
+}
+)metal");
+    std::vector<uint32_t> values(texels), part(count);
+    for (uint32_t i = 0; i < texels; i++) values[i] = i;
+    for (uint32_t i = 0; i < count; i++) part[i] = 1000000 + i;
+    for (MTLStorageMode storage : {MTLStorageModePrivate, MTLStorageModeShared})
+        for (MTLHeapType type : {MTLHeapTypeAutomatic, MTLHeapTypePlacement}) {
+            const bool placed = type == MTLHeapTypePlacement;
+            const MTLResourceOptions options = MTLResourceOptions(storage << MTLResourceStorageModeShift);
+            MTLTextureDescriptor *descriptor = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Uint width:texels
+                resourceOptions:options usage:MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite];
+            MTLSizeAndAlign need = [device heapTextureSizeAndAlignWithDescriptor:descriptor];
+            MTLSizeAndAlign guard = [device heapBufferSizeAndAlignWithLength:4096 options:options];
+            require(need.size >= texels * 4 && need.align, @"heapTextureSizeAndAlign answers %lu and %lu", need.size, need.align);
+            const NSUInteger place = roundedUp(guard.size, need.align), behind = roundedUp(place + need.size, guard.align);
+            id<MTLHeap> memory = heap(behind + guard.size, type, MTLHazardTrackingModeTracked, storage);
+            id<MTLBuffer> before = placed ? [memory newBufferWithLength:4096 options:options offset:0]
+                                          : [memory newBufferWithLength:4096 options:options];
+            id<MTLTexture> words = placed ? [memory newTextureWithDescriptor:descriptor offset:place] : [memory newTextureWithDescriptor:descriptor];
+            id<MTLBuffer> after = placed ? [memory newBufferWithLength:4096 options:options offset:behind]
+                                         : [memory newBufferWithLength:4096 options:options];
+            require(before && words && after, @"heap type %ld, storage mode %lu: no texture buffer between two buffers", type, storage);
+            expect(words.textureType == MTLTextureTypeTextureBuffer && words.width == texels, @"it has type %lu and %lu texels", words.textureType, words.width);
+            expect(words.heap == memory && (!placed || words.heapOffset == place), @"it is at %lu, not %lu", words.heapOffset, place);
+            blit(^(id<MTLBlitCommandEncoder> encoder) {
+                for (id<MTLBuffer> one in @[before, after]) [encoder fillBuffer:one range:NSMakeRange(0, 4096) value:0x5a];
+            });
+
+            fill(words, values.data(), 4);
+            dispatch(state, MTLSizeMake(texels, 1, 1), ^(id<MTLComputeCommandEncoder> encoder) { [encoder setTexture:words atIndex:0]; });
+            id<MTLBuffer> some = buffer(part), out = buffer(8192);
+            blit(^(id<MTLBlitCommandEncoder> encoder) {
+                [encoder copyFromBuffer:some sourceOffset:0 sourceBytesPerRow:count * 4 sourceBytesPerImage:count * 4 sourceSize:MTLSizeMake(count, 1, 1)
+                              toTexture:words destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(first, 0, 0)];
+                [encoder copyFromBuffer:before sourceOffset:0 toBuffer:out destinationOffset:0 size:4096];
+                [encoder copyFromBuffer:after sourceOffset:0 toBuffer:out destinationOffset:4096 size:4096];
+            });
+            const std::vector<uint32_t> seen = read<uint32_t>(words);
+            for (uint32_t i = 0; i < texels; i++) {
+                const uint32_t want = i >= first && i < first + count ? part[i - first] : i * 2 + texels;
+                require(seen[i] == want, @"heap type %ld, storage mode %lu: texel %u is %u, not %u", type, storage, i, seen[i], want);
+            }
+            for (int i = 0; i < 8192; i++) require(contents<uint8_t>(out)[i] == 0x5a, @"byte %d beside it is %#x", i, contents<uint8_t>(out)[i]);
+
+            [words makeAliasable];
+            expect(words.isAliasable, @"makeAliasable is forgotten");
+            if (!placed) expect([memory newTextureWithDescriptor:descriptor], @"the memory of a texture buffer cannot be used again");
+        }
+}
+
 CASE("heap.of-one-resource") {
     // As large as what goes into it, before anything is rounded up.
     for (NSUInteger bytes : {1, 100, 257, 20000}) {

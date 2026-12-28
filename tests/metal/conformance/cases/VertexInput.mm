@@ -228,3 +228,58 @@ CASE("vertex.many-attributes") {
         return {sum, sum, sum, sum};
     });
 }
+
+CASE("vertex.large-attribute-offsets") {
+    // Attribute offsets past Adreno's 12-bit hardware offset (4095 bytes), including far-apart attributes on one dynamic-stride buffer.
+    constexpr NSUInteger farA = 591708, farB = 65540, count = 8;
+    id<MTLRenderPipelineState> state = pipeline(@R"metal(
+struct In {
+    float a [[attribute(0)]];
+    float b [[attribute(1)]];
+    float c [[attribute(2)]];
+    float d [[attribute(3)]];
+};
+struct Out { float4 position [[position]]; float size [[point_size]]; float4 value [[flat]]; };
+vertex Out v(In in [[stage_in]], uint id [[vertex_id]]) {
+    return {place(float2(id, 0) + 0.5, float2(8, 1)), 1, float4(in.a, in.b, in.c, in.d)};
+}
+fragment float4 f(Out in [[stage_in]]) { return in.value; }
+)metal", ^(MTLRenderPipelineDescriptor *descriptor) {
+        MTLVertexDescriptor *input = [MTLVertexDescriptor vertexDescriptor];
+        input.attributes[0].format = MTLVertexFormatFloat;
+        input.attributes[0].offset = farA;
+        input.attributes[0].bufferIndex = 0;
+        input.layouts[0].stride = 12;
+
+        input.attributes[1].format = MTLVertexFormatFloat;
+        input.attributes[1].offset = 0;
+        input.attributes[1].bufferIndex = 1;
+        input.attributes[2].format = MTLVertexFormatFloat;
+        input.attributes[2].offset = farB;
+        input.attributes[2].bufferIndex = 1;
+        input.attributes[3].format = MTLVertexFormatFloat;
+        input.attributes[3].offset = farB + 4;
+        input.attributes[3].bufferIndex = 1;
+        input.layouts[1].stride = MTLBufferLayoutStrideDynamic;
+        descriptor.vertexDescriptor = input;
+    });
+    std::vector<float> bufA((farA + 16 + count * 12) / 4, -1.f);
+    std::vector<float> bufB((farB + 8 + count * 16) / 4, -2.f);
+    for (NSUInteger i = 0; i < count; i++) {
+        bufA[(farA + 16 + i * 12) / 4] = 100.f + float(i);
+        bufB[(8 + i * 16) / 4] = 200.f + float(i);
+        bufB[(farB + 8 + i * 16) / 4] = 300.f + float(i);
+        bufB[(farB + 4 + 8 + i * 16) / 4] = 400.f + float(i);
+    }
+    id<MTLBuffer> a = buffer(bufA), b = buffer(bufB);
+    id<MTLTexture> image = target(count, 1);
+    render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setRenderPipelineState:state];
+        [encoder setVertexBuffer:a offset:16 atIndex:0];
+        [encoder setVertexBuffer:b offset:8 attributeStride:16 atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypePoint vertexStart:0 vertexCount:count];
+    });
+    expectPixels(image, @"attribute offsets over 4095 bytes", ^Color(int x, int) {
+        return {100.f + float(x), 200.f + float(x), 300.f + float(x), 400.f + float(x)};
+    });
+}

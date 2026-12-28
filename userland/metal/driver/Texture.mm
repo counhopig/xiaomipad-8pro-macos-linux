@@ -142,6 +142,8 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
     };
 }
 
+NSUInteger textureBufferBytes(MTLTextureDescriptor *descriptor) { return descriptor.width * format::info(descriptor.pixelFormat).blockBytes; }
+
 @implementation AdrenoTexture {
     bool _ownsImage;
     os_unfair_lock _lock;
@@ -795,6 +797,10 @@ TextureShape shapeOf(MTLTextureDescriptor *descriptor) {
 - (id<MTLBuffer>)buffer { return _buffer; }
 - (NSUInteger)bufferOffset { return _buffer ? _bufferOffset : 0; }
 - (NSUInteger)bufferBytesPerRow { return _buffer ? _bytesPerRow : 0; }
+- (void)makeAliasable {
+    [super makeAliasable];
+    if (_heap && !_parent) [_buffer makeAliasable];    // which has the place in the heap
+}
 - (IOSurfaceRef)iosurface { return _source ? _source.iosurface : super.iosurface; }
 - (NSUInteger)iosurfacePlane { return _plane; }
 - (BOOL)isDrawable { return self.iosurface != nil; }

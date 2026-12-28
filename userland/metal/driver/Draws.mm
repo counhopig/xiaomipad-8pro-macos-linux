@@ -233,11 +233,12 @@ void Draws::writeArguments(BoundArguments &bound, const StageInterface &function
 
 void Draws::bindVertexBuffers(const VertexBuffers &wanted) {
     if (!wanted.used) return;
-    adreno::Memory buffers[31] = {};
-    VkDeviceSize strides[31] = {};
+    adreno::Memory buffers[32] = {};
+    VkDeviceSize strides[32] = {};
     forEachBit(wanted.used, [&](unsigned i) {
-        const BoundBuffer &bound = _vertex->buffer(i);
-        buffers[i] = {bound.address(), bound.bytes()};
+        const BoundBuffer &bound = _vertex->buffer(wanted.shifted ? wanted.sources[i] : i);
+        const uint64_t shift = wanted.shifted ? wanted.offsets[i] : 0, address = bound.address(), bytes = bound.bytes();
+        buffers[i] = address && bytes > shift ? adreno::Memory{address + shift, bytes - shift} : adreno::Memory{};
         strides[i] = wanted.dynamicStrides >> i & 1 ? bound.stride : wanted.strides[i];
         if (bound.memory) use(bound.memory, bit(UnitVertex), false);
     });
@@ -458,6 +459,10 @@ bool Draws::prepareToExecute(AdrenoIndirectCommands *commands, AdrenoRenderPipel
     if (pipeline) setPipeline(pipeline);
     if (_pipeline && !_pipeline->_takesCommands) {
         _recording.fail(@"a render pipeline for an indirect command buffer without supportIndirectCommandBuffers, or of patches with open strides");
+        return false;
+    }
+    if (_pipeline && _pipeline->_vertexBuffers.shifted && commands->_layout.work) {
+        _recording.fail(@"a render pipeline with vertex attribute offsets over 4095 bytes for commands that bring their vertex buffers");
         return false;
     }
     const bool patched = _pipeline && _pipeline->_tessellation.vertices;

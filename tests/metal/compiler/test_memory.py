@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Memory reached by other types than its own: what clears, moves and pointers make of it."""
+from pathlib import Path
+import re
 import struct
 import unittest
 
@@ -34,6 +36,11 @@ def private(whole, body, words):
     each = ''.join(f'%o{n} = getelementptr i32, ptr addrspace(1) %b, i64 {n}\n%q{n} = getelementptr i32, ptr %x, i64 {n}\n' for n in range(words))
     fill = ''.join(f'%v{n} = load i32, ptr addrspace(1) %o{n}\nstore i32 %v{n}, ptr %q{n}\n' for n in range(words))
     return f'%x = alloca {whole}, align 16\n{each}{fill}{body}' + ''.join(f'%w{n} = load i32, ptr %q{n}\nstore i32 %w{n}, ptr addrspace(1) %o{n}\n' for n in range(words))
+
+
+def peak():
+    """The most memory this process had at once, in bytes."""
+    return 1024 * int(re.search(r'VmHWM:\s*(\d+)', Path('/proc/self/status').read_text())[1])
 
 
 class Clears(unittest.TestCase):
@@ -86,6 +93,40 @@ store <4 x i32> %n, ptr addrspace(1) %b
 '''
         self.assertEqual(*(list(compile(body.format(clear))[1].codeBytes) for clear in ('', loop)))
         self.assertEqual([1, 6, 7, 8, 5, 6, 7, 8], run(body.format(loop), list(range(1, 9))))
+
+
+class Branches(unittest.TestCase):
+    def shader(self, elements, branches):
+        """A variable that holds 3 n + 1 at n, then branches of which the first %w write a buffer, then a load at %w, which keeps the variable in memory."""
+        fill = ''.join(f'%q{n} = getelementptr i32, ptr %x, i64 {n}\nstore i32 {3 * n + 1}, ptr %q{n}\n' for n in range(elements))
+        writes = ''.join(f'''%o{n} = getelementptr i32, ptr addrspace(1) %b, i64 {n + 1}
+%c{n} = icmp ugt i32 %w, {n}
+br i1 %c{n}, label %write{n}, label %after{n}
+write{n}:
+store i32 {n}, ptr addrspace(1) %o{n}
+br label %after{n}
+after{n}:
+''' for n in range(branches))
+        return f'''%x = alloca [{elements} x i32], align 16
+%w = load i32, ptr addrspace(1) %b
+{fill}{writes}%at = getelementptr i32, ptr %x, i32 %w
+%v = load i32, ptr %at
+store i32 %v, ptr addrspace(1) %b
+'''
+
+    def test_write_a_buffer(self):
+        for taken in (0, 5, 20):
+            with self.subTest(taken=taken):
+                self.assertEqual([3 * taken + 1, *range(taken), *[-1] * (20 - taken)], run(self.shader(40, 20), [taken] + [-1] * 20))
+
+    def test_do_not_each_keep_a_copy_of_what_is_known(self):
+        """Mesa's nir_opt_copy_prop_vars did, 168 bytes for each element. Few branches: its checks of the registers take 24 KB for each block."""
+        elements, branches = 3000, 800
+        body = self.shader(elements, branches)
+        Path('/proc/self/clear_refs').write_text('5')          # the peak starts over
+        before = peak()
+        compile(body)
+        self.assertLess(peak() - before, elements * branches * 168 // 2)
 
 
 class Moves(unittest.TestCase):

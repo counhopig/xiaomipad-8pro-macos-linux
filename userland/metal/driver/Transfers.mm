@@ -28,6 +28,18 @@ Part partOf(AdrenoTexture *texture, MTLBlitOption options) {
     return {all, format::info(texture->_shape.pixelFormat).blockBytes};
 }
 
+// SIZE texels from PLACE on in the buffer that a texture buffer shows, or no buffer for a texture with an image.
+struct Texels {
+    AdrenoBuffer *buffer;
+    NSUInteger offset, bytes;
+};
+Texels texelsOf(const Transfers::Place &place, MTLSize size) {
+    AdrenoTexture *texture = place.texture;
+    if (texture->_shape.type != MTLTextureTypeTextureBuffer) return {};
+    const NSUInteger texelBytes = format::info(texture->_shape.pixelFormat).blockBytes;
+    return {(AdrenoBuffer *)texture.buffer, texture.bufferOffset + place.origin.x * texelBytes, size.width * texelBytes};
+}
+
 // Describes a copy between PLACE and ROWS; false when rows have no such layout.
 bool describe(const Transfers::Place &place, const Transfers::Rows &rows, MTLSize size, MTLBlitOption options, VkBufferImageCopy *region) {
     if (!isPlain(place.texture)) return false;
@@ -97,6 +109,10 @@ void Transfers::fill(AdrenoBuffer *buffer, NSRange range, uint32_t pattern) {
 // ---- textures
 
 bool Transfers::copy(const Rows &source, const Place &destination, MTLSize size, MTLBlitOption options) {
+    if (const Texels texels = texelsOf(destination, size); texels.buffer) {
+        copy(source.buffer, source.offset, texels.buffer, texels.offset, texels.bytes);
+        return true;
+    }
     VkBufferImageCopy region;
     if (!describe(destination, source, size, options, &region)) return false;
     order(source.buffer, destination.texture);
@@ -104,6 +120,10 @@ bool Transfers::copy(const Rows &source, const Place &destination, MTLSize size,
     return true;
 }
 bool Transfers::copy(const Place &source, const Rows &destination, MTLSize size, MTLBlitOption options) {
+    if (const Texels texels = texelsOf(source, size); texels.buffer) {
+        copy(texels.buffer, texels.offset, destination.buffer, destination.offset, texels.bytes);
+        return true;
+    }
     VkBufferImageCopy region;
     if (!describe(source, destination, size, options, &region)) return false;
     order(source.texture, destination.buffer);

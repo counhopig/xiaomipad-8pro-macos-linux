@@ -235,7 +235,7 @@ void startThread(const char *name, std::function<void()> run) {
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor {
     if (descriptor.textureType != MTLTextureTypeTextureBuffer) return [[AdrenoTexture alloc] initWithDevice:self descriptor:descriptor];
-    const NSUInteger bytes = descriptor.width * format::info(descriptor.pixelFormat).blockBytes;
+    const NSUInteger bytes = textureBufferBytes(descriptor);
     return [[self newBufferWithLength:bytes options:descriptor.resourceOptions] newTextureWithDescriptor:descriptor offset:0 bytesPerRow:bytes];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)descriptor iosurface:(IOSurfaceRef)surface plane:(NSUInteger)plane {
@@ -281,7 +281,8 @@ void startThread(const char *name, std::function<void()> run) {
     return {(length + bufferAlignment - 1) / bufferAlignment * bufferAlignment, bufferAlignment};
 }
 - (MTLSizeAndAlign)heapTextureSizeAndAlignWithDescriptor:(MTLTextureDescriptor *)descriptor {
-    return [AdrenoTexture imageSizeOf:descriptor device:self];
+    if (descriptor.textureType != MTLTextureTypeTextureBuffer) return [AdrenoTexture imageSizeOf:descriptor device:self];
+    return [self heapBufferSizeAndAlignWithLength:textureBufferBytes(descriptor) options:descriptor.resourceOptions];
 }
 - (NSUInteger)currentAllocatedSize { return _allocatedBytes; }
 

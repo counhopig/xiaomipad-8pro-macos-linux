@@ -247,6 +247,7 @@ static VkPipeline graphics(const char *fragment, bool blends = false, VkSampleCo
         stages.push_back(loadShader(device, code(name.c_str())));
         CHECK(stages.back());
         links.push_back(link(stages.back()));
+        CHECK(static_cast<const tu_shader *>(links.back().shader)->variant->type == vk_to_mesa_shader_stage(stage));
         infos.push_back({.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, .pNext = &links.back(), .stage = stage, .pName = "main"});
     }
     const VkPipelineTessellationStateCreateInfo tessellation = {.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,

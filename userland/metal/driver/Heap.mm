@@ -143,7 +143,20 @@ struct Range {
     return buffer;
 }
 
+// Over a buffer, which has the place in the heap: a texture buffer has no image.
+- (id<MTLTexture>)textureBufferWithDescriptor:(MTLTextureDescriptor *)descriptor at:(NSUInteger)offset {
+    const NSUInteger bytes = textureBufferBytes(descriptor);
+    AdrenoBuffer *buffer = (AdrenoBuffer *)[self bufferWithLength:bytes options:descriptor.resourceOptions at:offset];
+    AdrenoTexture *texture = (AdrenoTexture *)[buffer newTextureWithDescriptor:descriptor offset:0 bytesPerRow:bytes];
+    if (!texture) return nil;
+    texture->_heap = self;
+    texture->_heapOffset = buffer->_heapOffset;
+    texture->_heapBytes = buffer->_heapBytes;
+    return texture;
+}
+
 - (id<MTLTexture>)textureWithDescriptor:(MTLTextureDescriptor *)descriptor at:(NSUInteger)offset {
+    if (descriptor.textureType == MTLTextureTypeTextureBuffer) return [self textureBufferWithDescriptor:descriptor at:offset];
     if (![self accepts:descriptor.resourceOptions at:offset]) return nil;
     AdrenoTexture *texture = [[AdrenoTexture alloc] initInHeapOf:_device memory:_memory descriptor:descriptor];
     if (!texture) return nil;
