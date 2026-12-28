@@ -496,6 +496,19 @@ struct Slot {   // the copy thread's one waiting job (under the caller's lock)
   bool busy = false;
   Job job;
 };
+// Leave the latest retained snapshot in the slot until power is published on.
+// Promote cursor-only and partial updates too, since scanout may have been lost.
+inline void promoteSlotForWake(Slot &slot, bool flip)
+{
+  if (!slot.busy) return;
+  slot.job.kind = Job::kFull;
+  slot.job.frameAll = true;
+  slot.job.frameDamage = {};
+  slot.job.overlayChanged = true;
+  slot.job.ordered = true;
+  slot.job.flip = flip && slot.job.base;
+  slot.job.refresh = false;
+}
 enum class Offer : uint8_t {Taken, Merged, Dropped};
 // A refresh never displaces a swap's job (that job draws a newer state anyway); anything else is merged into what waits. Merged: the
 // waiting job's references are the caller's to drop (*displaced); Dropped: the new job's.
@@ -569,6 +582,7 @@ struct InFlight {
     uint64_t serial = 0;
     uint64_t start = 0;
     bool cursor = false;   // a kCursor job that is not ordered
+    uint32_t layerMask = 0;
   };
   Entry entry[N];
   unsigned first = 0, count = 0;
@@ -583,6 +597,22 @@ struct InFlight {
   // A swap programmed now waits: for the ones before it, for a reader, or for the job with this serial (0: none).
   bool mustWait(uint64_t serial, uint64_t done) const { return count || readers || (serial && done < serial); }
   void push(const Entry &e) { entry[(first + count++) % N] = e; }
+  // Only a waiting swap whose entire state was replaced may be dropped.
+  // Keep readers, started jobs and partially covered swaps in FIFO order.
+  unsigned takeSupersededBlank(uint64_t taken, uint32_t mask, Entry (&out)[N])
+  {
+    if (readers) return 0;
+    unsigned removed = 0, kept = 0;
+    for (unsigned i = 0; i < count; ++i) {
+      const Entry e = entry[(first + i) % N];
+      if (e.serial > taken && e.layerMask && !(e.layerMask & ~mask))
+        out[removed++] = e;
+      else
+        entry[(first + kept++) % N] = e;
+    }
+    count = kept;
+    return removed;
+  }
   // done: the last job done; cursorShown: the newest swap whose cursor is on the panel.
   bool popDone(uint64_t done, uint64_t cursorShown, Entry *out)
   {

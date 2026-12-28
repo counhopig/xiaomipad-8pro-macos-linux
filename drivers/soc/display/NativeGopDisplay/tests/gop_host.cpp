@@ -2681,8 +2681,79 @@ static void testFrameInfo()
     CHECK(count == 5 && mask == 0);
 }
 
+static void testVsyncBlankRace()
+{
+  bool off = false, enabled = false, locked = false;
+  unsigned calls = 0;
+  auto enter = [&] { CHECK(!locked); locked = true; };
+  auto leave = [&] { CHECK(locked); locked = false; };
+  auto request = [&](bool activity) {
+    goprefresh::serializeVsync(activity, off, enter, leave, [&] {
+      CHECK(locked);
+      enabled = activity;
+      ++calls;
+    });
+  };
+  request(true);
+  CHECK(enabled);
+  // Submit has passed the fast check but stalls looking up the service.
+  CHECK(goprefresh::allowDpuVsyncActivity(off));
+  enter();
+  off = true;
+  leave();
+  request(false);
+  request(true); // stale submit resumes after disable
+  CHECK(!enabled && !locked && calls == 2);
+  off = false;
+  request(true);
+  CHECK(enabled && calls == 3);
+}
+
+static void testBlank()
+{
+  CHECK(goprefresh::allowDpuVsyncActivity(false));
+  CHECK(!goprefresh::allowDpuVsyncActivity(true));
+  InFlight<int, 4> q;
+  decltype(q)::Entry removed[4], e;
+  int surfaces[5]{};
+  for (unsigned round = 0; round < 32; ++round) {
+    q.push({surfaces, 1, 1, 0, false, 1});
+    q.push({surfaces + 1, 2, 2, 0, true, 2});
+    q.push({surfaces + 2, 3, 3, 0, false, 3});
+    q.push({surfaces + 3, 4, 4, 0, false, 1});
+    q.readers = 1;
+    CHECK(!q.takeSupersededBlank(1, 3, removed));
+    q.readers = 0;
+    CHECK(q.takeSupersededBlank(1, 1, removed) == 1 && removed[0].id == 4);
+    CHECK(q.takeSupersededBlank(1, 2, removed) == 1 && removed[0].id == 2);
+    CHECK(q.takeSupersededBlank(1, 3, removed) == 1 && removed[0].id == 3);
+    CHECK(q.popDone(1, 0, &e) && e.id == 1 && q.empty());
+  }
+  Pipeline pipe;
+  Slot slot;
+  Job displaced, shown;
+  Busy busy;
+  LayerChange change;
+  SwapLayers layers{};
+  promoteSlotForWake(slot, true);
+  CHECK(!slot.busy);
+  for (unsigned i = 0; i < 1000; ++i) {
+    layers.mask = i % 2 ? 2 : 1;
+    layers.surface[i % 2] = surfaces + i % 4;
+    Job job = pipe.swapJob(layers, true, &change);
+    CHECK(offer(slot, job, &displaced) == (i ? Offer::Merged : Offer::Taken));
+    promoteSlotForWake(slot, true);
+    CHECK(slot.job.frameAll && slot.job.ordered && slot.job.kind == Job::kFull);
+  }
+  CHECK(takeJob(slot, busy, &shown) && shown.base == surfaces + 2 && shown.overlay == surfaces + 3);
+  CHECK(shown.flip && !shown.refresh && shown.frameDamage.empty());
+  CHECK(!takeJob(slot, busy, &shown));
+}
+
 int main()
 {
+    testVsyncBlankRace();
+    testBlank();
     testPresentationContent();
     testRefreshContract();
     testVsyncPacing();

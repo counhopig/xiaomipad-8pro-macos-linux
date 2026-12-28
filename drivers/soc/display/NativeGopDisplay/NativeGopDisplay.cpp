@@ -165,6 +165,7 @@ static constexpr size_t kSwapDropReasons = 1164;
 static constexpr size_t kSwapInfoA = 1072;
 static constexpr size_t kSwapAcceptedTime = 1080;
 static constexpr size_t kSwapInfoB = 1136;
+static constexpr size_t kSwapLayerFence = 3304; // 27.3 IOMFB surface_complete
 static constexpr size_t kSwapMainSurface = 3336;
 static constexpr unsigned kSwapLayerCount = gopcompose::kLayers;
 static constexpr size_t kSwapDirtyRegion = 417;
@@ -259,6 +260,10 @@ void iomfbSwapInfoDispatch(IOMobileFramebufferLegacy *, void *)
 #if NATIVE_GOP_IOMFB_ABI == 2
 IOReturn iomfbRelbufInfoDispatch(IOMobileFramebufferLegacy *, uint32_t, uint64_t, uint64_t)
     __asm("__ZN25IOMobileFramebufferLegacy26relbufinfo_notify_dispatchEjyy");
+void iomfbSwapCompleteGated(IOMobileFramebufferLegacy *, bool)
+    __asm("__ZN25IOMobileFramebufferLegacy19swap_complete_gatedEb");
+class IOFence;
+void ioFenceComplete(IOFence *, IOReturn) __asm("__ZN7IOFence8completeEi");
 void iomfbSwapNotifyDispatch(IOMobileFramebufferLegacy *, uint64_t, uint64_t, uint64_t)
     __asm("__ZN25IOMobileFramebufferLegacy26swap_notify_dispatch_gatedEyyy");
 #endif
@@ -565,6 +570,7 @@ private:
     // PianoBacklight (package/PianoBacklight/PianoBacklightClient.h), found by class like the GPU.
     bool fBacklightCallout;
     IOService *fBacklight;            // retained once found
+    bool fPanelOff = false; // published under fCopyLock, also read by off-gate VSync clients
     bool fPowerPublished, fPowerPublishedOn;   // what "sm8750-display-power" was last messaged as
     gopcompose::PanelPower fPanelPower;        // under fCopyLock
     uint32_t fPanelSystem, fPanelAPI;          // under fCopyLock: raw states for the backlight
@@ -697,6 +703,7 @@ private:
     void ensureDpuVsync();
     void dpuVsyncActivity();
     void dpuVsyncDisable();
+    void sendDpuVsync(bool activity);
     static void vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq);
     static void vsyncAction(OSObject *, IOInterruptEventSource *, int);
     IOLock *fSwapWaitLock = nullptr;
@@ -1314,7 +1321,7 @@ void NativeGopDisplay::vblFired(OSObject *owner, IOTimerEventSource *)
         if (late > display->fVBLLateMaxNs)
             display->fVBLLateMaxNs = late;
     }
-    if (!display->fHwVsyncLive) {
+    if (!__atomic_load_n(&display->fHwVsyncLive, __ATOMIC_ACQUIRE)) {
         display->dispatchVsyncNotify(now, display->effectivePeriodAbs());
         display->recordVblankEdge(now, display->fTickRuns);
     }
@@ -1352,11 +1359,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
     if (!fVBL)
         return kIOReturnNotReady;
     fVBL->cancelTimeout();
-    if (fDpuPanel && fPowerPublished && !fPowerPublishedOn) {
-        fVblStopped = true;
-        fVBLDue = 0;
-        return kIOReturnSuccess;
-    }
+    const bool panelOff = fPowerPublished && !fPowerPublishedOn;
     uint64_t frames = fFrames;
     bool timedHeld = false;
     while (!fInFlight.full() && clean_queue_gated()) {
@@ -1380,6 +1383,11 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             dropSwap_gated(swap, false);
             fDropped++;
         }
+    }
+    if (panelOff) {
+        fVblStopped = true;
+        fVBLDue = 0;
+        return kIOReturnSuccess;
     }
     reconcileIdle_gated();
     // The refresh countdown of the frame on screen (none while a swap waits for the copy thread; the copy thread skips the ones a
@@ -1524,7 +1532,7 @@ IOReturn NativeGopDisplay::swap_begin_gated()
             dpuVsyncActivity();
     }
     const goprefresh::VblDecision vbl = goprefresh::chooseVblSource(
-        fHwVsyncLive && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
+        __atomic_load_n(&fHwVsyncLive, __ATOMIC_ACQUIRE) && fVsyncEvent != nullptr, fPowerPublished && !fPowerPublishedOn,
         fFlipMode || fVblIdleStop, fVblDarkStop, fPipe.refreshLeft,
         __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE), !fInFlight.empty(),
         at<IOMFBSwapIORequest *>(this, kSwapQueueFirst) != nullptr, hasActivity, vsyncClients, timedHeld);
@@ -1604,7 +1612,7 @@ void NativeGopDisplay::dispatchVsyncNotify(uint64_t edgeAbs, uint64_t periodAbs)
 bool NativeGopDisplay::swapNotDue(IOMFBSwapIORequest *swap) const
 {
 #if NATIVE_GOP_IOMFB_ABI == 2
-    if (!swap || !fHwVsyncLive)
+    if (!swap || !__atomic_load_n(&fHwVsyncLive, __ATOMIC_ACQUIRE))
         return false;
     uint64_t requestedCont = 0, acceptedCont = 0;
     memcpy(&requestedCont, reinterpret_cast<const uint8_t *>(swap) + kSwapInfoA, sizeof(requestedCont));
@@ -1657,7 +1665,7 @@ void NativeGopDisplay::ensureDpuVsync()
             fDpuVsyncRegistered = true;
             GOPLOG("hardware vsync subscribed via Sm8750Dpu (irqLive %u)\n", req.irqLive);
         }
-        fHwVsyncLive = req.irqLive != 0;
+        __atomic_store_n(&fHwVsyncLive, req.irqLive != 0, __ATOMIC_RELEASE);
         if (req.timestampAbs && !__atomic_load_n(&fVsyncAbs, __ATOMIC_ACQUIRE)) {
             __atomic_store_n(&fVsyncAbs, req.timestampAbs, __ATOMIC_RELEASE);
             __atomic_store_n(&fVsyncSeq, req.seq, __ATOMIC_RELEASE);
@@ -1667,32 +1675,33 @@ void NativeGopDisplay::ensureDpuVsync()
 
 void NativeGopDisplay::dpuVsyncActivity()
 {
-    if (!fDpuVsyncSymbol)
+    if (!goprefresh::allowDpuVsyncActivity(__atomic_load_n(&fPanelOff, __ATOMIC_ACQUIRE)) || !fDpuVsyncSymbol)
         return;
-    IOService *dpu = lookupDpuForVsync(true);
-    if (!dpu)
-        return;
-    Sm8750DpuVsyncRequest req{};
-    req.size = sizeof(req);
-    req.version = kSm8750DpuVsyncVersion;
-    req.op = kSm8750DpuVsyncActivity;
-    req.idleFrames = 0;   // Sm8750Dpu's off delay
-    if (dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess)
-        fHwVsyncLive = req.irqLive != 0;
+    sendDpuVsync(true);
 }
 
 void NativeGopDisplay::dpuVsyncDisable()
 {
-    if (!fDpuVsyncSymbol)
-        return;
-    IOService *dpu = lookupDpuForVsync(false);
-    if (!dpu)
+    if (fDpuVsyncSymbol)
+        sendDpuVsync(false);
+}
+
+void NativeGopDisplay::sendDpuVsync(bool activity)
+{
+    IOLock *lock = __atomic_load_n(&fCopyLock, __ATOMIC_ACQUIRE);
+    IOService *dpu = lookupDpuForVsync(activity);
+    if (!lock || !dpu)
         return;
     Sm8750DpuVsyncRequest req{};
     req.size = sizeof(req);
     req.version = kSm8750DpuVsyncVersion;
-    req.op = kSm8750DpuVsyncDisable;
-    dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr);
+    req.op = activity ? kSm8750DpuVsyncActivity : kSm8750DpuVsyncDisable;
+    // Lookup stays outside the copy lock. The DPU takes its interrupt lock
+    // here and its IRQ callback only signals the event source.
+    goprefresh::serializeVsync(activity, fPanelOff, [lock] { IOLockLock(lock); }, [lock] { IOLockUnlock(lock); }, [&] {
+        if (dpu->callPlatformFunction(fDpuVsyncSymbol, false, &req, nullptr, nullptr, nullptr) == kIOReturnSuccess)
+            __atomic_store_n(&fHwVsyncLive, activity && req.irqLive, __ATOMIC_RELEASE);
+    });
 }
 
 void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq)
@@ -2050,6 +2059,19 @@ void NativeGopDisplay::publishDisplayPower(bool on)
         return;
     fPowerPublished = true;
     fPowerPublishedOn = on;
+    if (fCopyLock) {
+        IOLockLock(fCopyLock);
+        __atomic_store_n(&fPanelOff, !on, __ATOMIC_RELEASE);
+        if (!on) {
+            if (fPipe.refreshLeft)
+                __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
+            fPipe.refreshLeft = 0;
+        } else {
+            gopcompose::promoteSlotForWake(fSlot, fFlipMode);
+            IOLockWakeup(fCopyLock, &fSlot, true);
+        }
+        IOLockUnlock(fCopyLock);
+    }
     messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-display-power"));
 }
 
@@ -2293,12 +2315,29 @@ void NativeGopDisplay::program_hardware_gated()
     // The job and the completion rule in one step under the lock: the copy thread cannot take a job that reads a surface this swap
     // releases between the check and the offer (the offer merges such a job into this one, which reads only what stays on screen).
     retainJob(job);
+#if NATIVE_GOP_IOMFB_ABI == 2
+    decltype(fInFlight)::Entry dropped[16];
+    unsigned drops = 0;
+#endif
     IOLockLock(fCopyLock);
-    const gopcompose::Admission admission = gopcompose::admitSwap(fSlot, fBusy, job, change, fDefer);
+    const bool blank = __atomic_load_n(&fPanelOff, __ATOMIC_ACQUIRE);
+    const auto admission = gopcompose::admitSwap(fSlot, fBusy, job, change, blank ? gopcompose::kDeferAlways : fDefer);
+    if (blank && admission.hadJob) {
+        fPipe.refreshLeft = 0;
+        gopcompose::promoteSlotForWake(fSlot, fFlipMode);
+#if NATIVE_GOP_IOMFB_ABI == 2
+        // Dropped swaps never become displayed data. Keep the last displayed
+        // front owned by IOMFB until a real presentation replaces it on wake.
+        if (!fBusy.serial && admission.offer == gopcompose::Offer::Merged)
+            drops = fInFlight.takeSupersededBlank(fDoneSerial > fCursorSerial ? fDoneSerial : fCursorSerial, layers.mask, dropped);
+#endif
+    }
     const uint64_t waitSerial = admission.waitSerial > fInFlight.lastSerial() ? admission.waitSerial : fInFlight.lastSerial();
     const bool wait = fInFlight.mustWait(waitSerial, fDoneSerial);
-    if (wait && fInFlight.empty())
-        fWaitSerial = waitSerial;
+    if (wait)
+        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time(), job.kind == Job::kCursor && !job.ordered,
+                        admission.hadJob ? layers.mask : 0u});
+    fWaitSerial = fInFlight.empty() ? 0 : fInFlight.front().serial;
     if (wait && admission.abortBusy)   // the refresh in the way stops at its next row
         __atomic_store_n(&fAbortSerial, fBusy.serial, __ATOMIC_RELEASE);
     if (admission.hadJob) {
@@ -2315,9 +2354,33 @@ void NativeGopDisplay::program_hardware_gated()
     for (const void *released : change.released)   // still held by any job that reads them
         if (released)
             reinterpret_cast<const OSObject *>(released)->release();
+    __atomic_store_n(&fInFlightCount, fInFlight.count, __ATOMIC_RELEASE);
+#if NATIVE_GOP_IOMFB_ABI == 2
+    for (unsigned i = 0; i < drops; ++i) {
+        auto *old = dropped[i].swap;
+        at<uint32_t>(old, kSwapDropReasons) |= 1u;
+        // Our map hooks never wire the layers. Clear them before IOMFB's
+        // nonvirtual surface_complete can unmap them a second time.
+        for (unsigned layer = 0; layer < kSwapLayerCount; ++layer) {
+            auto &fence = at<IOFence *>(old, kSwapLayerFence + 8 * layer);
+            if (fence) {
+                ioFenceComplete(fence, kIOReturnSuccess);
+                reinterpret_cast<OSObject *>(fence)->release();
+                fence = nullptr;
+            }
+            auto &surface = at<IOSurface *>(old, kSwapMainSurface + 8 * layer);
+            if (surface) {
+                reinterpret_cast<OSObject *>(surface)->release();
+                surface = nullptr;
+            }
+        }
+        at<IOMFBSwapIORequest *>(this, kCurrentSwap) = old;
+        iomfbSwapCompleteGated(this, false);
+        ++fDropped;
+    }
+    at<IOMFBSwapIORequest *>(this, kCurrentSwap) = swap;
+#endif
     if (wait) {
-        fInFlight.push({swap, swapID, waitSerial, mach_absolute_time(), job.kind == Job::kCursor && !job.ordered});
-        __atomic_store_n(&fInFlightCount, fInFlight.count, __ATOMIC_RELEASE);
         fPipe.pending = true;
         at<IOMFBSwapIORequest *>(this, kCurrentSwap) = nullptr;
         return;
@@ -2935,7 +2998,7 @@ void NativeGopDisplay::showCursor(Job &job)
 {
     gopcompose::CursorTaken taken;
     IOLockLock(fCopyLock);
-    if (!fCopyStop && fPanelPower.canPresent())
+    if (!fCopyStop && !__atomic_load_n(&fPanelOff, __ATOMIC_ACQUIRE) && fPanelPower.canPresent())
         taken = gopcompose::takeCursor(fSlot, fBusy, job);
     if (taken.shared && job.overlay)
         reinterpret_cast<const OSObject *>(job.overlay)->retain();
@@ -2994,7 +3057,7 @@ void NativeGopDisplay::copyLoop()
             continue;
         }
         Job job;
-        if (!fPanelPower.canPresent() || !gopcompose::takeJob(fSlot, fBusy, &job)) {
+        if (__atomic_load_n(&fPanelOff, __ATOMIC_ACQUIRE) || !fPanelPower.canPresent() || !gopcompose::takeJob(fSlot, fBusy, &job)) {
             IOLockSleep(fCopyLock, &fSlot, THREAD_UNINT);
             continue;
         }

@@ -515,13 +515,18 @@ class Flipper {
     hw.wr(path.flushPa(), path.flushMask);
     hw.barrier();
   }
+  // Re-evaluate on each wait. Piano uses the surveyed bonded timing and
+  // does not program the other board's idle-frame stretching mode.
+  uint32_t latchSliceUs() const
+  {
+    const unsigned hz = panelHz ? panelHz : kModes[kBootModeIndex].hz;
+    return ((1000 + hz - 1) / hz + 1) * 1000;
+  }
   Latch waitLatch(uint64_t beforeSeq = 0, uint32_t waitMask = 0)
   {
     Latch l;
     // Cover earlier timeouts too, including a cursor hide when returning to the boot framebuffer.
     const uint32_t mask = (waitMask ? waitMask : path.flushMask) | pendingFlushMask;
-    // One frame rounded up to milliseconds plus the 1 ms step of waitVsync().
-    const uint32_t slice = ((1000 + panelHz - 1) / panelHz + 1) * 1000;
     const uint64_t t0 = hw.nowUs(), limit = uint64_t(cfg.latchMs) * 1000;
     for (;;) {
       l.flush = hw.rd(path.flushPa());
@@ -540,6 +545,7 @@ class Flipper {
       if (dt >= limit) return l;
       const bool live = hw.irqLive();
       const uint64_t before = hw.nowUs();
+      const uint32_t slice = latchSliceUs();
       ++l.slices;
       const bool woke = hw.waitVsync(uint32_t(limit - dt < slice ? limit - dt : slice));
       if (woke) {

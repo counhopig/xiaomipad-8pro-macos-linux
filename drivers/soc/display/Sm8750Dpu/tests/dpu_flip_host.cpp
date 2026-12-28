@@ -1463,6 +1463,15 @@ static void testIrq()
   t.hw.nextFrame = t.hw.now + 60000;
   q = req(&a);
   CHECK(t.f.request(q) == kSm8750DpuFlipShown && q.latchUs > 50000 && t.hw.misses == 0 && t.hw.irqLive());
+  Rig slow;
+  CHECK(slow.ready());
+  slow.f.panelHz = 30;
+  slow.hw.frameUs = 33334;
+  slow.hw.nextFrame = slow.hw.now + slow.hw.frameUs;
+  CHECK(slow.f.latchSliceUs() == 35000 && slow.f.flushTo(Target{}).slices == 1);
+  slow.hw.deliver = false;
+  for (unsigned i = 0; i < 3; ++i) CHECK(slow.f.flushTo(Target{}).ok);
+  CHECK(!slow.hw.irqLive());
   // Start a full frame away from vsync in each of the bonded panel's boot timings.
   for (const Mode &m : kModes) {
     Rig w;
