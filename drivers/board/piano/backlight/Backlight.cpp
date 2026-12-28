@@ -134,16 +134,7 @@ struct LampArrayIo {
 };
 
 unsigned nearest(uint32_t value, bool byCode) {
-    unsigned first = kMinLevel, last = kLastLevel;
-    auto at = [byCode](unsigned n) -> uint32_t { return byCode ? kPanel[n].code : kPanel[n].nits; };
-    if (value <= at(first)) return first;
-    if (value >= at(last)) return last;
-    while (last - first > 1) {
-        unsigned mid = (first + last) / 2;
-        if (at(mid) < value) first = mid;
-        else last = mid;
-    }
-    return value - at(first) <= at(last) - value ? first : last;
+    return pianobacklight::nearestLevel(kPanel, kMinLevel, kLastLevel, value, byCode);
 }
 uint32_t milli(uint32_t fixed) { return (uint64_t(fixed) * 1000 + 32768) >> 16; }
 
@@ -317,8 +308,7 @@ IOReturn PianoBacklight::request(bool powerRequest, int64_t value, bool sync) {
     unsigned code = 0;
     bool powerOn = false;
     if (powerRequest) powerOn = value != 0;
-    else if (value > 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
-    else if (value == 0) code = 0;
+    else if (value >= 0) code = kPanel[nearest(value > INT32_MAX ? INT32_MAX : uint32_t(value), false)].code;
     else { IOLockUnlock(stateLock); return kIOReturnBadArgument; }
     const bool needsSync = policy.updateRequest(powerRequest, code, powerOn, sync);
     if (needsSync && !sync) IOLockWakeup(stateLock, &policy, true);

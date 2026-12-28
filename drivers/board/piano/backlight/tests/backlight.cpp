@@ -47,6 +47,30 @@ int main() {
     FakeKtz8866 io;
     pianobacklight::LampState rb[2]{};
 
+    {
+        using namespace pianobacklight;
+        constexpr struct Point { unsigned nits, code; } panel[] = {{0, 0}, {20, 8}, {40, 12}};
+        PolicyState state{};
+        state.ready = state.displayPower = true;
+        auto check = [&](bool power, unsigned value, unsigned expected) {
+            const unsigned code = power ? 0 : panel[nearestLevel(panel, 1, 2, value, false)].code;
+            state.updateRequest(power, code, power && value);
+            assert(state.wantCode() == expected && state.wantOn() == (expected != 0));
+            assert(applyLamps(io, [](unsigned) {}, state.wantCode(), state.wantOn(), 0x3fu, rb));
+            for (const auto &lamp : rb)
+                assert(lamp.code == expected && (expected ? lamp.on() : lamp.fullyOff()));
+        };
+        check(false, 0, 8);
+        check(true, 0, 0);
+        check(true, 1, 8);
+        check(false, 41, 12);
+        check(true, 0, 0);
+        check(false, 0, 0);
+        check(true, 1, 8);
+        assert(!io.forbiddenWrite && !io.softResetWrite);
+        io = FakeKtz8866{};
+    }
+
     // 1. Update brightness while on: writes only 0x04/0x05, never 0x01/0x02/0x09..0x0e
     assert(pianobacklight::applyLamps(io, [&](unsigned) { ++io.sleeps; }, 1024u, true, 0x3fu, rb));
     assert(!io.forbiddenWrite && !io.softResetWrite);

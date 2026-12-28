@@ -46,6 +46,21 @@ struct LampState {
     bool fullyOff() const { return code == 0u && (sinks & kEnBacklight) == 0u; }
 };
 
+// Only display power can extinguish the lamps. Zero nits selects the first visible point.
+template <class Point>
+inline unsigned nearestLevel(const Point *kPanel, unsigned kMinLevel, unsigned kLastLevel, uint32_t value, bool byCode) {
+    unsigned first = kMinLevel, last = kLastLevel;
+    auto at = [byCode, kPanel](unsigned n) -> uint32_t { return byCode ? kPanel[n].code : kPanel[n].nits; };
+    if (value <= at(first)) return first;
+    if (value >= at(last)) return last;
+    while (last - first > 1) {
+        unsigned mid = (first + last) / 2;
+        if (at(mid) < value) first = mid;
+        else last = mid;
+    }
+    return value - at(first) <= at(last) - value ? first : last;
+}
+
 struct PolicyState {
     bool ready = false;
     bool displayPower = false;
