@@ -3,7 +3,7 @@
 
 `26C62-mac17j.json` records provenance, class ABI and linked symbols for Sm8750AirLink. Apple80211 events live in source headers.
 
-The hierarchy contains six IO80211 classes. The build checks three direct subclasses (Controller, Interface and Infra) and resolves their imports together with Skywalk queues.
+The build checks the Controller, Interface, Infra and TX packet pool subclasses and resolves their imports together.
 
 | Field | Value |
 | --- | --- |
@@ -15,19 +15,20 @@ The hierarchy contains six IO80211 classes. The build checks three direct subcla
 | `IO80211AWDLProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **585** slots (base 521), **65** pure virtuals (slot 504 + slots 521–584) |
 | `IO80211InfraInterface` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **484** slots (base 475), **1** pure virtual (slot 483 `setMacAddress(mloAddrArray &)`) |
 | `IO80211InfraProtocol` | `com.apple.iokit.IO80211Family` `1200.13.1`, instance size `0x130` (304 B), **690** slots (base 484), **206** new `pure_slots` (slots 484–689) + inherited slot 483 = **207** `pure_slot_indices` |
-| Linked symbols | 70 uniquely exported symbols across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
+| `IOSkywalkPacketBufferPool` | `com.apple.iokit.IOSkywalkFamily`, instance size `0xc0` (192 B), **55** slots (base 39), 0 pure virtuals; `allocatePacket(IOSkywalkPacket**, unsigned int)` = slot 41 (`0xdfd1`) |
+| Linked symbols | 73 pinned addresses across `com.apple.kernel`, `IO80211Family`, `IOSkywalkFamily`, `corecapture` |
 
-The expected address of `IO80211SkywalkInterface::getBSDName()` comes from
-`yzddmr6/onepluspad-2pro-macos@67acb65c15` (26C91). All ten class records
-and the other 69 linked addresses match the 26C62 manifest. Slot 293 is
-`getBSDInterface() const` in 26C62. The import check must still confirm
-the new address against the pinned 26C62 collection.
+In the 26C62 collection, slot 293 of both IO80211SkywalkInterface and IO80211InfraProtocol
+targets `IOSkywalkNetworkInterface::getBSDInterface() const` at `0xfffffe000ae887f4`
+(diversity `0xe8e7`). The shadow lends en0 to the non-virtual
+`IO80211SkywalkInterface::getBSDName()` at `0xfffffe000a683b24` during naming only.
+The Skywalk queues object is checked for the packet pool override during import verification.
 
 ## Build-Time Gates (`drivers/soc/wifi/tooling/awdl-abi.py`)
 
-- `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C62.h`, `AppleAwdlProtocol26C62.h`, and `AppleInfraProtocol26C62.h` from the pinned manifest.
-- `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the ten classes differ from `26C62-mac17j.json`.
-- `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, or 690), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
+- `awdl-abi.py header [--abi DATA.json] --out DIR`: generates `AppleController26C62.h`, `AppleAwdlProtocol26C62.h`, `AppleInfraProtocol26C62.h`, and `ApplePacketPool26C62.h` from the pinned manifest.
+- `awdl-abi.py check-kc [--abi DATA.json] KC.bin`: refuses any kernel collection whose SHA-256, `OSMetaClass` instance sizes, or vtable slots (counts, symbols, `IA + addr` PAC diversities) of any of the eleven classes differ from `26C62-mac17j.json`.
+- `awdl-abi.py check-object [--abi DATA.json] --class Sm8750AirLinkController|Sm8750AirLinkInterface|Sm8750AirLinkInfra|Sm8750SkywalkPacketPool OBJECT.o`: parses Mach-O arm64e `ARM64_RELOC_AUTHENTICATED_POINTER` relocations and verifies exact slot count (471, 585, 690, or 55), every 16-bit PAC diversity, zero `___cxa_pure_virtual` residue, exact allowlisted overrides (including `enable`/`disable` slots 272/273 and `configureIfnet` slot 492 on `Sm8750AirLinkInterface`, and `allocatePacket` slot 41 on `Sm8750SkywalkPacketPool`), and exact Apple targets in every inherited slot (including slot 16 `__ZN15OSMetaClassBase8DispatchE5IORPC` after `llvm-objcopy --redefine-sym`).
 - The import check uses the replacement kernel, pinned base collection before `route-ir0` and four compiled objects. From the checkout root after a matching source build, set `OUT` to its output directory.
 
 ```sh
@@ -38,6 +39,6 @@ python3 drivers/soc/wifi/tooling/awdl-abi.py check-imports \
   "$obj/Sm8750AirLinkController.o" "$obj/Sm8750AirLinkInterface.o" \
   "$obj/Sm8750AirLinkInfra.o" "$obj/Sm8750SkywalkQueues.o"
 ```
-- `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
+- `awdl-abi.py self-test [--abi DATA.json]`: offline synthetic regression test verifying the gates accept valid 471/585/690/55-slot subclasses and refuse drifted PAC diversities, extra/missing slots, pure-virtual residue, stolen overrides, wrong keys/relocations, un-rebound slot 16, and changed KC SHA-256.
 
 **Never carry slot numbers across macOS seeds.** Rebuild `26C62-mac17j.json` for a new donor collection; the gates are designed to fail loudly if the collection changes.
