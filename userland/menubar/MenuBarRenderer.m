@@ -9,16 +9,16 @@ static const CGFloat kBarHeight       = 22.0;
 static const CGFloat kOuterMarginX    = 4.0;
 static const CGFloat kItemGapX        = 11.0;
 static const CGFloat kIconTextGapX    = 4.0;
+static const CGFloat kNetIconTextGapX = 3.0;
 static const CGFloat kNetDualColWidth = 72.0;
 
-static NSString *formatBarPowerString(PianoPowerSample power) {
-    if (!power.valid) return @"--";
-    StatusPowerDisplay d = status_resolve(&power).measured;
+static NSString *formatBarPowerString(StatusPowerDisplay d) {
     if (d.source == StatusPowerUnknown) return @"--";
     if (d.source == StatusPowerNet) {
         return [NSString stringWithFormat:NSLocalizedString(@"bar.power.net", nil), d.watts];
     }
-    return [NSString stringWithFormat:d.watts < 100.0 ? @"%.1f W" : @"%.0f W", d.watts];
+    // At 99.95 W the tenths display would round up to "100.0 W".
+    return [NSString stringWithFormat:d.watts < 99.95 ? @"%.1f W" : @"%.0f W", d.watts];
 }
 
 static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weight, NSImageSymbolScale scale) {
@@ -90,7 +90,7 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
             : d.battery == BatteryDraining ? NSLocalizedString(@"power.draining", nil)
             : d.battery == BatteryBypass ? NSLocalizedString(@"panel.power.bypass", nil)
             : power.online ? NSLocalizedString(@"panel.power.external", nil) : NSLocalizedString(@"panel.power.battery", nil);
-        [values addObject:[NSString stringWithFormat:@"%@ %@", kind, formatBarPowerString(power)]];
+        [values addObject:[NSString stringWithFormat:@"%@ %@", kind, formatBarPowerString(d.measured)]];
     }
     return [values componentsJoinedByString:@", "];
 }
@@ -111,8 +111,8 @@ static NSImage *makeBarSymbol(NSString *name, CGFloat ptSize, NSFontWeight weigh
     int cpuPct = (prefs.showCpu && cpu.valid) ? (int)llround(piano_clamp_percent(cpu.totalPercent)) : -1;
     int memPct = (prefs.showMemory && mem.valid) ? (int)llround(piano_clamp_percent(mem.usedPercent)) : -1;
     BOOL showPwr = [self shouldShowPowerForPrefs:prefs power:power];
-    NSString *pwrVal = showPwr ? formatBarPowerString(power) : @"";
     PowerDisplayModel d = status_resolve(&power);
+    NSString *pwrVal = showPwr ? formatBarPowerString(d.measured) : @"";
 
     return [NSString stringWithFormat:@"ND%d|C%d:%d|M%d:%d|N%d:%d:%s:%s|P%d:%d:%d:%d:%d:%d:%@",
             prefs.barNetDualStacked ? 1 : 0,
@@ -226,10 +226,10 @@ static CGImageRef _Nullable createOffscreenBarImage(
     NSString *memStr = mem.valid
         ? [NSString stringWithFormat:@"%d%%", (int)llround(piano_clamp_percent(mem.usedPercent))]
         : @"--";
-    NSString *pwrStr = formatBarPowerString(power);
-    PowerGlyph glyph = status_resolve(&power).glyph;
-    NSImage *pwrIcon = glyph == GlyphFast ? _boltFillIcon : glyph == GlyphExternal ? _boltIcon :
-        glyph == GlyphBattery ? _batteryIcon : _fallbackGaugeIcon;
+    PowerDisplayModel d = status_resolve(&power);
+    NSString *pwrStr = formatBarPowerString(d.measured);
+    NSImage *pwrIcon = d.glyph == GlyphFast ? _boltFillIcon : d.glyph == GlyphExternal ? _boltIcon :
+        d.glyph == GlyphBattery ? _batteryIcon : _fallbackGaugeIcon;
 
     NSDictionary<NSAttributedStringKey, id> *valAttrs = @{
         NSFontAttributeName: _barFont,
@@ -238,7 +238,7 @@ static CGImageRef _Nullable createOffscreenBarImage(
     BOOL rxIdle = net.valid && net.rxBytesPerSec < 512;
     BOOL txIdle = net.valid && net.txBytesPerSec < 512;
 
-    // Measure item slots cleanly so widths stay balanced without jumpy jitter.
+    // Only the status item length uses reserved widths. Draw at the actual sizes below.
     CGFloat cpuIconW = _cpuIcon ? ceil(_cpuIcon.size.width) : 0.0;
     CGFloat cpuValW = MAX(ceil([cpuStr sizeWithAttributes:valAttrs].width),
                           ceil([@"99%" sizeWithAttributes:valAttrs].width));
@@ -249,17 +249,20 @@ static CGImageRef _Nullable createOffscreenBarImage(
                           ceil([@"99%" sizeWithAttributes:valAttrs].width));
     CGFloat memSlotW = memIconW + (memIconW > 0.0 ? kIconTextGapX : 0.0) + memValW;
 
-    CGFloat netIconW = netIcon ? ceil(netIcon.size.width) : 0.0;
-    CGFloat netSingleW = netIconW + (netIconW > 0.0 ? 3.0 : 0.0) +
-                         MAX(ceil([singleNetText sizeWithAttributes:valAttrs].width),
-                             ceil([@"0.0 MiB/s" sizeWithAttributes:valAttrs].width));
+    CGFloat netIconW = ceil(MAX(_netDownIcon.size.width, _netUpIcon.size.width));
+    CGFloat netMinW = MAX([@"999 KiB/s" sizeWithAttributes:valAttrs].width,
+                          [@"0.0 MiB/s" sizeWithAttributes:valAttrs].width);
+    CGFloat netSingleW = netIconW + (netIconW > 0.0 ? kNetIconTextGapX : 0.0) +
+                         ceil(MAX([singleNetText sizeWithAttributes:valAttrs].width, netMinW));
     CGFloat netSlotW = prefs.barNetDualStacked ? kNetDualColWidth : netSingleW;
 
-    CGFloat pwrIconW = ceil(MAX(MAX(_boltIcon.size.width, _boltFillIcon.size.width),
-                                MAX(_batteryIcon.size.width, _fallbackGaugeIcon.size.width)));
-    NSString *netSample = [NSString stringWithFormat:NSLocalizedString(@"bar.power.net", nil), -160.0];
+    CGFloat pwrIconW = ceil(d.glyph == GlyphUnknown ? pwrIcon.size.width :
+                            MAX(MAX(_boltIcon.size.width, _boltFillIcon.size.width), _batteryIcon.size.width));
+    // Only signed net readings need the localized label and two-pack limit (PowerTelemetry.h).
+    NSString *pwrSample = d.measured.source == StatusPowerNet
+        ? [NSString stringWithFormat:NSLocalizedString(@"bar.power.net", nil), -160.0] : @"99.9 W";
     CGFloat pwrValW = MAX(ceil([pwrStr sizeWithAttributes:valAttrs].width),
-                          ceil([netSample sizeWithAttributes:valAttrs].width));
+                          ceil([pwrSample sizeWithAttributes:valAttrs].width));
     CGFloat pwrSlotW = pwrIconW + (pwrIconW > 0.0 ? kIconTextGapX : 0.0) + pwrValW;
 
     CGFloat totalX = kOuterMarginX;
@@ -291,36 +294,25 @@ static CGImageRef _Nullable createOffscreenBarImage(
             NSForegroundColorAttributeName: [fgColor colorWithAlphaComponent:CGColorGetAlpha(fgCG) * 0.65],
         };
 
-        CGFloat x = kOuterMarginX;
-        unsigned drawn = 0;
-
-        void (^drawIconText)(CGFloat, NSImage *, CGFloat, CGFloat, NSString *, CGFloat) =
-            ^(CGFloat slotX, NSImage *icon, CGFloat iconW, CGFloat gap, NSString *val, CGFloat slotRight) {
+        // Pack from the right so all unused reserve stays before the first item.
+        CGFloat (^drawIconText)(CGFloat, NSImage *, CGFloat, NSString *) =
+            ^CGFloat(CGFloat right, NSImage *icon, CGFloat gap, NSString *val) {
+                CGFloat textOffset = icon ? icon.size.width + gap : 0.0;
+                CGFloat contentWidth = textOffset + [val sizeWithAttributes:drawAttrs].width;
+                CGFloat slotX = right - contentWidth;
                 if (icon) {
                     NSSize isz = icon.size;
                     CGFloat iy = (kBarHeight - isz.height) * 0.5;
                     drawTintedIcon(cgCtx, icon, CGRectMake(slotX, iy, isz.width, isz.height), fgCG);
                 }
-                CGFloat vx = slotX + iconW + (icon ? gap : 0.0);
-                NSSize vsz = [val sizeWithAttributes:drawAttrs];
-                CGFloat rightEdge = MAX(vx + vsz.width, slotRight);
-                [val drawAtPoint:NSMakePoint(rightEdge - vsz.width, textY) withAttributes:drawAttrs];
+                [val drawAtPoint:NSMakePoint(slotX + textOffset, textY) withAttributes:drawAttrs];
+                return slotX - kItemGapX;
             };
 
-        if (prefs.showCpu) {
-            drawIconText(x, cpuImg, cpuIconW, kIconTextGapX, cpuStr, x + cpuSlotW);
-            x += cpuSlotW;
-            ++drawn;
-        }
-        if (prefs.showMemory) {
-            if (drawn++) x += kItemGapX;
-            drawIconText(x, memImg, memIconW, kIconTextGapX, memStr, x + memSlotW);
-            x += memSlotW;
-        }
+        CGFloat rightEdge = totalWidth - kOuterMarginX;
+        if (showPowerNow) rightEdge = drawIconText(rightEdge, pwrIcon, kIconTextGapX, pwrStr);
         if (prefs.showBarNetwork) {
-            if (drawn++) x += kItemGapX;
             if (prefs.barNetDualStacked) {
-                CGFloat rightEdge = x + kNetDualColWidth;
                 NSString *upLine = [NSString stringWithFormat:@"↑ %@", txText];
                 NSString *dnLine = [NSString stringWithFormat:@"↓ %@", rxText];
                 NSDictionary<NSAttributedStringKey, id> *upAttr = txIdle ? netDualIdleAttrs : netDualAttrs;
@@ -329,15 +321,13 @@ static CGImageRef _Nullable createOffscreenBarImage(
                 NSSize dnSz = [dnLine sizeWithAttributes:dnAttr];
                 [upLine drawAtPoint:NSMakePoint(rightEdge - upSz.width, 1.0) withAttributes:upAttr];
                 [dnLine drawAtPoint:NSMakePoint(rightEdge - dnSz.width, 11.0) withAttributes:dnAttr];
+                rightEdge -= kNetDualColWidth + kItemGapX;
             } else {
-                drawIconText(x, netIcon, netIconW, 3.0, singleNetText, x + netSlotW);
+                rightEdge = drawIconText(rightEdge, netIcon, kNetIconTextGapX, singleNetText);
             }
-            x += netSlotW;
         }
-        if (showPowerNow) {
-            if (drawn++) x += kItemGapX;
-            drawIconText(x, pwrIcon, pwrIconW, kIconTextGapX, pwrStr, x + pwrSlotW);
-        }
+        if (prefs.showMemory) rightEdge = drawIconText(rightEdge, memImg, kIconTextGapX, memStr);
+        if (prefs.showCpu) drawIconText(rightEdge, cpuImg, kIconTextGapX, cpuStr);
     });
 }
 

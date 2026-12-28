@@ -3,6 +3,7 @@
 #import "PowerTelemetry.h"
 #import "MenuBarRenderer.h"
 #include <assert.h>
+#include <stdlib.h>
 
 @interface ChargeRecorder : NSObject
 @property (nonatomic) unsigned calls, limit;
@@ -41,8 +42,137 @@ static void testTelemetry(void) {
     assert(p.valid && p.telemetry.batteryKnown && !p.telemetry.batteryMw);
 }
 
+typedef struct { CGFloat left, right; } BarSpan;
+
+static void checkBarPixels(const UInt8 *pixels, size_t width, size_t height, size_t stride, CGFloat scale,
+                           const BarSpan *spans, size_t count) {
+    bool *ink = calloc(width, sizeof(*ink));
+    assert(ink && width > 1 && stride >= width * 4);
+    for (size_t x = 0; x < width; ++x) {
+        for (size_t y = 0; y < height; ++y) {
+            if (pixels[y * stride + x * 4 + 3]) {
+                ink[x] = true;
+                break;
+            }
+        }
+    }
+    assert(!ink[0] && !ink[width - 1]);
+
+    // Measure the entire expected symbol or label, including spaces inside the label.
+    // Ink in the gap itself must fail even if a later space looks like a plausible gap.
+    size_t previousEnd = 0;
+    for (size_t i = 0; i < count; ++i) {
+        assert(spans[i].left >= 0 && spans[i].right * scale <= width);
+        size_t first = (size_t)floor(spans[i].left * scale);
+        size_t end = (size_t)ceil(spans[i].right * scale);
+        assert(first >= previousEnd && first < end);
+        for (size_t x = previousEnd; x < first; ++x) assert(!ink[x]);
+        while (first < end && !ink[first]) ++first;
+        assert(first < end);
+        while (!ink[end - 1]) --end;
+        if (i) {
+            // Allow for side bearings and antialiasing around the 3/4 pt and 11 pt gaps.
+            CGFloat gap = (first - previousEnd) / scale;
+            if (i % 2) assert(gap >= 2.0 && gap <= 7.0);
+            else assert(gap >= 9.0 && gap <= 16.0);
+        }
+        previousEnd = end;
+    }
+    for (size_t x = previousEnd; x < width; ++x) assert(!ink[x]);
+    free(ink);
+}
+
+static CGFloat checkBarWidth(PianoMenuBarRenderer *renderer, PianoStatusPrefs prefs, PianoNetSample net,
+                             PianoPowerSample power, CGFloat scale, NSArray<NSString *> *icons,
+                             NSArray<NSString *> *labels) {
+    CGFloat width = 0;
+    CGImageRef image = [renderer createBarCGImageForPrefs:prefs cpu:(PianoCpuSample){.valid = YES, .totalPercent = 12}
+        memory:(PianoMemSample){.valid = YES, .usedPercent = 45} network:net power:power
+        appearance:nil scale:scale outWidth:&width];
+    assert(image && width > 0 && CGImageGetWidth(image) == (size_t)(width * scale));
+    assert(CGImageGetBitsPerPixel(image) == 32 && CGImageGetAlphaInfo(image) == kCGImageAlphaPremultipliedFirst);
+    assert(CGImageGetByteOrderInfo(image) == kCGImageByteOrder32Little);
+
+    // Derive the eight possible ink spans from the configured symbols and font.
+    NSDictionary *attrs = @{NSFontAttributeName: [renderer valueForKey:@"barFont"]};
+    BarSpan spans[8];
+    assert(icons.count == labels.count && icons.count > 0 && icons.count <= 4);
+    CGFloat right = width - 4.0;
+    for (NSUInteger i = icons.count; i-- > 0;) {
+        NSImage *icon = [renderer valueForKey:icons[i]];
+        assert(icon && icon.size.width > 0);
+        CGFloat textX = right - [labels[i] sizeWithAttributes:attrs].width;
+        CGFloat iconEnd = textX - ([icons[i] hasPrefix:@"net"] ? 3.0 : 4.0);
+        spans[2 * i + 1] = (BarSpan){textX, right};
+        spans[2 * i] = (BarSpan){iconEnd - icon.size.width, iconEnd};
+        right = spans[2 * i].left - 11.0;
+    }
+    assert(spans[0].left >= 4.0);
+    size_t stride = CGImageGetBytesPerRow(image), height = CGImageGetHeight(image);
+    CFDataRef data = CGDataProviderCopyData(CGImageGetDataProvider(image));
+    assert(data && (size_t)CFDataGetLength(data) >= stride * height);
+    checkBarPixels(CFDataGetBytePtr(data), CGImageGetWidth(image), height, stride, scale, spans, 2 * icons.count);
+    CFRelease(data);
+    CGImageRelease(image);
+    return width;
+}
+
+static void testMultiItemBar(PianoMenuBarRenderer *renderer) {
+    PianoStatusPrefs prefs = {.showCpu = YES, .showMemory = YES, .showBarNetwork = YES, .showPower = YES};
+    PianoPowerSample p = {.valid = true, .sourceKnown = true, .online = true};
+    const struct {
+        PianoNetSample net;
+        NSString *icon, *label;
+    } rates[] = {
+        {{0}, @"netDownIcon", @"--"},
+        {{.valid = YES}, @"netDownIcon", @"0 KiB/s"},
+        {{.valid = YES, .rxBytesPerSec = 1200 * 1024}, @"netDownIcon", @"1.2 MiB/s"},
+        {{.valid = YES, .txBytesPerSec = 999 * 1024}, @"netUpIcon", @"999 KiB/s"},
+    };
+    const struct { unsigned mw; NSString *label; } readings[] = {
+        {2500, @"2.5 W"}, {65000, @"65.0 W"}, {99960, @"100 W"},
+    };
+    CGFloat first = 0;
+    for (int scale = 1; scale <= 2; ++scale) {
+        for (size_t i = 0; i < sizeof(rates) / sizeof(rates[0]); ++i) {
+            for (size_t j = 0; j < sizeof(readings) / sizeof(readings[0]); ++j) {
+                p.telemetry.inputMw = readings[j].mw;
+                CGFloat width = checkBarWidth(renderer, prefs, rates[i].net, p, scale,
+                    @[@"cpuIcon", @"memIcon", rates[i].icon, @"boltIcon"],
+                    @[@"12%", @"45%", rates[i].label, readings[j].label]);
+                if (!first) first = width;
+                assert(width == first);
+            }
+        }
+    }
+}
+
+static void testMissingPowerIcons(PianoStatusPrefs prefs, CGFloat scale) {
+    PianoMenuBarRenderer *renderer = [PianoMenuBarRenderer new];
+    [renderer setValue:nil forKey:@"boltIcon"];
+    [renderer setValue:nil forKey:@"fallbackGaugeIcon"];
+    assert([renderer valueForKey:@"batteryIcon"]);
+
+    PianoPowerSample p = {.valid = true, .sourceKnown = true, .online = true, .telemetry = {.inputMw = 2500}};
+    CGFloat widths[2] = {0};
+    for (int warn = 0; warn <= 1; ++warn) {
+        p.warn = warn;
+        assert(status_resolve(&p).glyph == (warn ? GlyphBattery : GlyphExternal));
+        NSString *spoken = [renderer accessibilityValueForPrefs:prefs cpu:(PianoCpuSample){0}
+            memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p];
+        assert([spoken hasSuffix:@" 2.5 W"]);
+        CGImageRef image = [renderer createBarCGImageForPrefs:prefs cpu:(PianoCpuSample){0}
+            memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p
+            appearance:nil scale:scale outWidth:&widths[warn]];
+        assert(image && widths[warn] > 0 && CGImageGetWidth(image) == (size_t)(widths[warn] * scale));
+        CGImageRelease(image);
+    }
+    assert(widths[0] == widths[1]);
+}
+
 static void testBar(BOOL zh) {
     PianoMenuBarRenderer *renderer = [PianoMenuBarRenderer new];
+    testMultiItemBar(renderer);
     PianoStatusPrefs prefs = {.showPower = YES, .showPowerOnBattery = YES};
     PianoPowerSample p = {.valid = true, .sourceKnown = true, .online = true,
         .telemetry = {.inputMw = 5000, .loadMw = 3000, .batteryKnown = true, .batteryMw = -3000}};
@@ -59,19 +189,63 @@ static void testBar(BOOL zh) {
     NSString *drain = [renderer signatureForPrefs:prefs cpu:(PianoCpuSample){0}
         memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p];
     assert(![drain isEqual:reserve]);
+
+    p.telemetry.inputMw = 0;
+    assert(status_resolve(&p).measured.source == StatusPowerNet);
+    spoken = [renderer accessibilityValueForPrefs:prefs cpu:(PianoCpuSample){0}
+        memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p];
+    NSString *netLabel = zh ? @"电池 -3.0 W" : @"Batt -3.0 W";
+    assert([spoken hasSuffix:netLabel]);
+
+    const struct {
+        PowerGlyph glyph;
+        NSString *icon;
+        PianoPowerSample sample;
+    } states[] = {
+        {GlyphExternal, @"boltIcon", {.valid = true, .sourceKnown = true, .online = true}},
+        {GlyphFast, @"boltFillIcon", {.valid = true, .sourceKnown = true, .online = true,
+            .chargingKnown = true, .charging = true, .mode = "active", .pumpKnown = true,
+            .pumpPresent = true, .pumpEnabled = true, .pumpSwitching = true, .pumpState = "cc"}},
+        {GlyphBattery, @"batteryIcon", {.valid = true, .sourceKnown = true}},
+    };
+    PianoNetSample noNet = {0};
+    CGFloat first = 0;
     for (int scale = 1; scale <= 2; ++scale) {
-        CGFloat first = 0;
-        for (int state = 0; state < 3; ++state) {
-            p.online = state != 2;
-            p.telemetry.inputMw = state ? 0 : 5000;
-            CGFloat width = 0;
-            CGImageRef image = [renderer createBarCGImageForPrefs:prefs cpu:(PianoCpuSample){0}
-                memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p appearance:nil scale:scale outWidth:&width];
-            assert(image && width > 0 && CGImageGetWidth(image) == (size_t)(width * scale));
-            if (!state) first = width;
-            assert(width == first);
-            CGImageRelease(image);
+        for (size_t i = 0; i < sizeof(states) / sizeof(states[0]); ++i) {
+            PianoPowerSample sample = states[i].sample;
+            for (NSNumber *mw in @[@500, @2500, @12500, @99900]) {
+                if (sample.online) sample.telemetry.inputMw = mw.unsignedIntValue;
+                else sample.telemetry.loadMw = mw.unsignedIntValue;
+                PowerDisplayModel d = status_resolve(&sample);
+                assert(d.glyph == states[i].glyph);
+                assert(d.measured.source == (sample.online ? StatusPowerInput : StatusPowerLoad));
+                NSString *label = [NSString stringWithFormat:@"%.1f W", d.measured.watts];
+                CGFloat width = checkBarWidth(renderer, prefs, noNet, sample, scale, @[states[i].icon], @[label]);
+                if (!first) first = width;
+                assert(width == first);
+            }
+            // The last sample was 99.9 W. Rounding must not briefly allocate space for "100.0 W".
+            if (sample.online) sample.telemetry.inputMw = 99960;
+            else sample.telemetry.loadMw = 99960;
+            spoken = [renderer accessibilityValueForPrefs:prefs cpu:(PianoCpuSample){0}
+                memory:(PianoMemSample){0} network:noNet power:sample];
+            assert([spoken hasSuffix:@" 100 W"]);
+            CGFloat roundedWidth = checkBarWidth(renderer, prefs, noNet, sample, scale, @[states[i].icon], @[@"100 W"]);
+            assert(roundedWidth == first);
         }
+        testMissingPowerIcons(prefs, scale);
+        CGFloat missingWidth = checkBarWidth(renderer, prefs, noNet, states[0].sample, scale, @[@"boltIcon"], @[@"--"]);
+        assert(missingWidth == first);
+        PianoPowerSample unknown = {.valid = true, .sourceKnown = false};
+        assert(status_resolve(&unknown).glyph == GlyphUnknown);
+        checkBarWidth(renderer, prefs, noNet, unknown, scale, @[@"fallbackGaugeIcon"], @[@"--"]);
+        CGFloat netWidth = checkBarWidth(renderer, prefs, noNet, p, scale, @[@"batteryIcon"], @[netLabel]);
+        assert(first < netWidth);
+        PianoPowerSample limit = p;
+        limit.telemetry.batteryMw = -160000;
+        CGFloat limitWidth = checkBarWidth(renderer, prefs, noNet, limit, scale, @[@"batteryIcon"],
+                                           @[zh ? @"电池 -160.0 W" : @"Batt -160.0 W"]);
+        assert(limitWidth == netWidth);
     }
 }
 
