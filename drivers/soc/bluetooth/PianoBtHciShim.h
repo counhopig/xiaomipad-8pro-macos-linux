@@ -12,7 +12,8 @@
 //     0xfc79/0xfc5a identify BCM4388C2 0xb8, 0xfdd0 sub (0x01, 0x17) returns 0x79b8 (matching BCM4388C2 0xb8 / SRS_7932)
 //     while echoing 2-byte sub-opcodes for other 0xfdd0 VSCs so bluetoothd's _SRS_SubOpcodeChecker
 //     completes immediately instead of timing out, 0xfc01/0xfc1a acknowledge BD_ADDR, 0xfc1c/0xfc1e/0xfc7e/0xfd02
-//     acknowledge Broadcom SCO/PCM/WBS setup so HFP proceeds to standard HCI SCO, remaining
+//     acknowledge Broadcom SCO/PCM/WBS setup so HFP proceeds to standard HCI SCO, 0xfe29 and 0xfdd0 sub 0x04
+//     translate to standard LE scan commands, remaining
 //     0xfc00..0xffff return Unknown HCI Command 0x01) and Default Erroneous Data Reporting
 //     (0x0c5a -> 0x00 disabled, 0x0c5b -> 0x00 success).
 //   - Standard HCI sanitization: strips random Own_Address_Type bit 0 when no random address
@@ -30,6 +31,7 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+#include "HciH4.h"
 
 namespace sm8750bt {
 
@@ -47,10 +49,17 @@ struct PianoBtHciShim {
   size_t txNeed = 0;
   size_t txDiscard = 0;
   bool txReady = false;
+  // One HCI command credit, held in its original form until it is safe to
+  // translate. The H4 command header has one octet of parameter length.
+  uint8_t heldCommand[4 + 255] = {};
+  size_t heldLen = 0;
 
   uint8_t rxBuf[kRxBufBytes] = {};
   size_t rxHead = 0;
   size_t rxLen = 0;
+  // At most one translation can finish while the regular RX ring is full.
+  uint8_t deferredReply[9] = {};  // longest CC includes the two SRS sub-opcodes
+  size_t deferredReplyLen = 0;
 
   struct RxFramer {
     uint8_t hdr[13] = {};   // through Link_Type in H4 Connection Complete
@@ -111,12 +120,12 @@ struct PianoBtHciShim {
   bool advRandNeedReplay = false;
   uint16_t advRandOp = 0;
   uint8_t advRandHandle = 0;
-  uint8_t advRandHold[8] = {};
-  size_t advRandHoldLen = 0;
+  uint8_t replyHold[8] = {};
+  size_t replyHoldLen = 0;
   uint8_t advRandReply[8] = {};
-  uint8_t advRandFlush[8] = {};
-  size_t advRandFlushPos = 0;
-  size_t advRandFlushLen = 0;
+  uint8_t replyFlush[8] = {};
+  size_t replyFlushPos = 0;
+  size_t replyFlushLen = 0;
   uint64_t advRandReplayed = 0;
   uint16_t leHandles[kMaxLeHandles] = {};
   uint8_t leHandleReadySeen[kMaxLeHandles] = {};
@@ -135,54 +144,56 @@ struct PianoBtHciShim {
   enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
+  uint16_t scanReplyOpcode = 0xfdd0u;
   uint8_t scanReplySub2 = 0x01u;
   uint8_t scanTargetEnable = 0;
   uint8_t scanTargetFilterDup = 0;
   uint8_t scanParamsCmd[12] = {};
   uint8_t synthTxBuf[16] = {};
   size_t synthTxLen = 0;
-  uint8_t scanHold[7] = {};
-  size_t scanHoldLen = 0;
-  uint8_t scanFlush[7] = {};
-  size_t scanFlushPos = 0;
-  size_t scanFlushLen = 0;
   uint64_t scanTranslated = 0;
 
   // Discards client-scoped TX partial state and queued synthetic replies on /dev/cu.BLTH close
   // while keeping rxFramer synchronized with the controller's continuous UART byte stream.
   void resetSession()
   {
-    // Advance rxFramer across any controller bytes already pulled from gStream into hold/flush buffers
-    // so H4 packet boundaries stay aligned across the next client session.
-    for (size_t i = advRandFlushPos; i < advRandFlushLen; ++i) (void)filterRxByte(rxFramer, advRandFlush[i]);
-    for (size_t i = 0; i < advRandHoldLen; ++i) (void)filterRxByte(rxFramer, advRandHold[i]);
-    for (size_t i = scanFlushPos; i < scanFlushLen; ++i) (void)filterRxByte(rxFramer, scanFlush[i]);
-    for (size_t i = 0; i < scanHoldLen; ++i) (void)filterRxByte(rxFramer, scanHold[i]);
+    // The controller keeps running across close. Keep the undecided CC/CS
+    // prefix and all confirmed sends, even when the address FIFO is discarded.
+    if (translationSent()) fenceReply();
+    for (auto &d : directCommands) d.orphaned = d.pending != 0;
+    orphanResetCount += activeResetCount;
+    activeResetCount = 0;
+    if (!resetPending() && fencedOpcode() && !recoveryFailed()) recovery = Recovery::WaitLate;
+    for (size_t i = replyFlushPos; i < replyFlushLen; ++i) (void)filterRxByte(rxFramer, replyFlush[i], this);
+    if (!fencedOpcode() && !orphanResetCount) {
+      for (size_t i = 0; i < replyHoldLen; ++i) (void)filterRxByte(rxFramer, replyHold[i]);
+      replyHoldLen = 0;
+    }
     rxFramer.legacySco = 0;
     txHave = 0;
     txNeed = 0;
     txDiscard = 0;
     txReady = false;
+    heldLen = 0;
     rxHead = 0;
-    rxLen = 0;
+    rxLen = deferredReplyLen = 0;
     scanTrans = ScanTrans::Idle;
     synthTxLen = 0;
-    scanHoldLen = 0;
-    scanFlushPos = 0;
-    scanFlushLen = 0;
     advRandTrans = AdvRandTrans::Idle;
     advRandNeedReplay = false;
-    advRandHoldLen = 0;
-    advRandFlushPos = 0;
-    advRandFlushLen = 0;
+    replyFlushPos = 0;
+    replyFlushLen = 0;
     pendingSetRandHead = 0;
     pendingSetRandCount = 0;
     pendingRemoveHead = 0;
     pendingRemoveCount = 0;
   }
 
+  // Outgoing Reset must preserve undecided and undelivered RX prefixes.
   void resetControllerState()
   {
+    translationReceived = false;
+    for (auto &d : directCommands) d = DirectReplies{d.opcode};
     hasRandomAddress = false;
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
@@ -201,21 +212,20 @@ struct PianoBtHciShim {
       for (size_t i = 0; i < 6; ++i) advSetRandAddr[h][i] = 0;
     advRandTrans = AdvRandTrans::Idle;
     advRandNeedReplay = false;
-    advRandHoldLen = 0;
-    advRandFlushPos = 0;
-    advRandFlushLen = 0;
     leHandleCount = 0;
     scanTrans = ScanTrans::Idle;
     leScanActive = false;
     synthTxLen = 0;
-    scanHoldLen = 0;
-    scanFlushPos = 0;
-    scanFlushLen = 0;
   }
 
   void resetController()
   {
     resetSession();
+    orphanResetCount = receivedResetCount = 0;
+    replyHoldLen = 0;
+    replyDeadlineUs = 0;
+    staleOpcode = 0;
+    recovery = Recovery::None;
     rxFramer = RxFramer{};
     resetControllerState();
   }
@@ -261,15 +271,179 @@ struct PianoBtHciShim {
 
   bool isLeHandle(uint16_t handle) const { return findLeHandle(handle) >= 0; }
 
+  // Linux include/net/bluetooth/hci.h HCI_CMD_TIMEOUT (2 * HZ), per physical command.
+  static constexpr uint32_t kReplyTimeoutUs = 2000000;
+  uint64_t replyDeadlineUs = 0;
+  uint16_t staleOpcode = 0;
+  bool translationReceived = false;
+  enum class Recovery : uint8_t { None, WaitLate, Drained, WaitReset, ResetReceived, Failed };
+  Recovery recovery = Recovery::None;
+  // Reset replies are FIFO. Only the last send can be a recovery Reset,
+  // since it blocks further TX. UART may run ahead of ordered consumption.
+  size_t activeResetCount = 0;
+  size_t orphanResetCount = 0;
+  size_t receivedResetCount = 0;
+  size_t pendingResets() const { return orphanResetCount + activeResetCount; }
+
+  // A direct command and a translation can share a physical opcode. Count
+  // each confirmed direct send, including pipelined advertising addresses.
+  struct DirectReplies {
+    uint16_t opcode;
+    size_t pending = 0;
+    size_t received = 0;  // complete at UART, still pending ordered consumption
+    bool orphaned = false;
+  };
+  // All physical targets of expectedReplyOpcode(). Advertising parameters
+  // for handles outside our cache pass through without a translation.
+  DirectReplies directCommands[5] = {{0x2041}, {0x2042}, {0x2035}, {0x2036}, {0x207f}};
+  DirectReplies *directReplies(uint16_t opcode)
+  {
+    for (auto &d : directCommands)
+      if (d.opcode == opcode) return &d;
+    return nullptr;
+  }
+  bool directPending() const
+  {
+    for (const auto &d : directCommands)
+      if (d.pending) return true;
+    return false;
+  }
+  uint16_t fencedOpcode() const
+  {
+    if (staleOpcode) return staleOpcode;
+    for (const auto &d : directCommands)
+      if (d.orphaned) return d.opcode;
+    return 0;
+  }
+  bool resetPending() const { return recovery == Recovery::WaitReset || recovery == Recovery::ResetReceived; }
+  // Commit on the final ordered byte, including a short write drained at close.
+  void retireReset(bool status, uint8_t error)
+  {
+    if (!pendingResets()) return;
+    const bool recovering = resetPending() && pendingResets() == 1;
+    if (status && !error) return;  // Still waiting for the CC.
+    if (orphanResetCount) --orphanResetCount;
+    else --activeResetCount;
+    if (receivedResetCount) --receivedResetCount;
+    if (!recovering) return;
+
+    // Core Vol 4 Part E 7.3.2. Only a successful recovery CC synchronizes
+    // the controller. Ordinary Resets cleared their state at TX confirmation.
+    if (status) recovery = Recovery::Failed;
+    else if (error) recovery = fencedOpcode() ? Recovery::WaitLate : Recovery::None;
+    else {
+      recovery = Recovery::None;
+      staleOpcode = 0;
+      resetControllerState();
+    }
+  }
+  bool watchingReplies() const
+  {
+    return translationSent() || staleOpcode || directPending() || pendingResets();
+  }
+
+  static bool validCompletion(uint16_t opcode, const uint8_t *ret, size_t len)
+  {
+    // Advertising parameters return selected TX power after status.
+    // Rejected commands can return only the error status.
+    if (opcode == 0x2036u || opcode == 0x207fu) return len == 2 || (len == 1 && ret[0]);
+    return len == 1;
+  }
+
+  // Match in the same order as finishReply. UART receipt stops the timer,
+  // but only ordered consumption may update the address FIFO or release TX.
+  void observeControllerEvent(const uint8_t *ev, size_t len)
+  {
+    CommandComplete cc;
+    CommandStatus cs;
+    uint16_t opcode;
+    const bool complete = parseCommandComplete(ev, len, cc) && validCompletion(cc.opcode, cc.ret, cc.retLen);
+    if (complete) {
+      opcode = cc.opcode;
+    } else if (parseCommandStatus(ev, len, cs)) {
+      opcode = cs.opcode;  // Reset still requires a CC.
+    } else {
+      return;
+    }
+
+    if (opcode == 0x0c03u && receivedResetCount < pendingResets()) {
+      if (!complete && !cs.status) return;
+      if (resetPending() && receivedResetCount + 1 == pendingResets()) {
+        if (!complete) return;
+        recovery = Recovery::ResetReceived;
+      }
+      ++receivedResetCount;
+      return;
+    }
+    DirectReplies *direct = directReplies(opcode);
+    if (direct && direct->received < direct->pending)
+      ++direct->received;
+    else if ((translationSent() || staleOpcode) && opcode == expectedReplyOpcode())
+      translationReceived = true;
+  }
+
+  bool translationSent() const { return translating() && !txReady && !synthTxLen; }
+  void fenceReply()
+  {
+    staleOpcode = expectedReplyOpcode();
+    recovery = Recovery::WaitLate;
+  }
+
+  bool recoveryFailed() const { return recovery == Recovery::Failed; }
+  bool awaitingRecovery() const
+  {
+    if (recovery == Recovery::WaitReset) return true;
+    if (recovery != Recovery::WaitLate || !heldLen || txReady) return false;
+    for (const auto &d : directCommands)
+      if (d.orphaned && d.received < d.pending) return true;
+    return staleOpcode && !translationReceived;
+  }
+  uint32_t replyWaitUs(uint64_t now) const
+  {
+    if (!(translationSent() && !translationReceived) && !awaitingRecovery()) return 0;
+    return now < replyDeadlineUs ? uint32_t(replyDeadlineUs - now) : 1u;
+  }
+
+  bool expireReply(uint64_t now)
+  {
+    if (now < replyDeadlineUs) return false;
+    if (awaitingRecovery()) {
+      // Neither a held retry nor an unanswered Reset can safely reuse the wire.
+      recovery = Recovery::Failed;
+      return true;
+    }
+    if (!translationSent() || translationReceived) return false;
+    fenceReply();
+    // HCI Hardware Failure, with a command credit so the host can recover.
+    if (scanTrans != ScanTrans::Idle) {
+      completeScanReply(1u, 0x03u);
+    } else {
+      const uint8_t ev[] = {0x04, 0x0e, 0x04, 1, uint8_t(advRandOp), uint8_t(advRandOp >> 8), 0x03};
+      queueReply(ev);
+      advRandTrans = AdvRandTrans::Idle;
+      advRandNeedReplay = false;
+    }
+    return true;
+  }
+
+  bool translating() const { return scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle; }
   bool txPending() const
   {
-    return txReady || txHave != 0 || txDiscard != 0 || synthTxLen != 0 ||
-           scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle;
+    return txReady || txHave || txDiscard || synthTxLen || heldLen || translating();
   }
-  bool hasTxWork() const { return txReady || synthTxLen != 0; }
+  bool hostBlocked() const
+  {
+    return translating() || resetPending() || recoveryFailed() || deferredReplyLen;
+  }
+  bool hasTxWork(bool hostQueued = false) const
+  {
+    const bool held = heldLen && !fencedOpcode() && !txHave && !txDiscard;
+    return txReady || synthTxLen != 0 || ((held || hostQueued) && !hostBlocked());
+  }
+  bool canDrainRx() const { return rxLen && rxFramer.pos == 0; }
   bool hasDrainableRx() const
   {
-    return scanFlushLen != 0 || advRandFlushLen != 0 || (rxLen != 0 && rxFramer.pos == 0);
+    return replyFlushLen != 0 || canDrainRx();
   }
   bool hasReadyWork() const { return hasTxWork() || hasDrainableRx(); }
   size_t rxAvailable() const { return rxLen; }
@@ -406,9 +580,7 @@ struct PianoBtHciShim {
   //   0x2043 hci_cp_le_ext_create_conn.own_addr_type (1, len >= 10)
   void sanitizeStandardCmd(uint16_t opcode, uint8_t *params, uint8_t plen)
   {
-    if (opcode == 0x0c03u) {
-      resetControllerState();
-    } else if (opcode == 0x043du && plen == 59u) {
+    if (opcode == 0x043du && plen == 59u) {
       forceHciScoPath(params, 0u);
     } else if (opcode == 0x043eu && plen == 63u) {
       forceHciScoPath(params, 4u);
@@ -487,7 +659,6 @@ struct PianoBtHciShim {
         // Only replay 0x2035 when the host explicitly set a per-set random address before creating handle h.
         advRandNeedReplay = wantRand && ((advSetRandAppliedMask & uint16_t(1u << h)) == 0u) &&
                             ((advSetRandCachedMask & uint16_t(1u << h)) != 0u);
-        advRandHoldLen = 0;
         advRandTrans = AdvRandTrans::WaitParams;
       }
     } else if (opcode == 0x2041u && plen >= 3u) {
@@ -593,7 +764,9 @@ struct PianoBtHciShim {
       }
       if (self && f.hdr[1] == 0x0eu && f.total >= 7u) {
         const uint16_t ccOp = uint16_t(f.hdr[4]) | (uint16_t(f.hdr[5]) << 8);
-        if (ccOp == 0x2035u) {
+        if (ccOp == 0x0c03u && f.total == 7u) {
+          self->retireReset(false, b);
+        } else if (ccOp == 0x2035u && f.total == 7u) {
           if (self->pendingSetRandCount > 0u) {
             const PendingSetRand slot = self->pendingSetRandQ[self->pendingSetRandHead];
             self->pendingSetRandHead = uint8_t((self->pendingSetRandHead + 1u) % kPendingAdvQueueCap);
@@ -628,7 +801,9 @@ struct PianoBtHciShim {
         }
       } else if (self && f.hdr[1] == 0x0fu && f.total >= 7u) {
         const uint16_t csOp = uint16_t(f.hdr[5]) | (uint16_t(b) << 8);
-        if (csOp == 0x2035u && self->pendingSetRandCount > 0u) {
+        if (csOp == 0x0c03u && f.total == 7u) {
+          self->retireReset(true, f.hdr[3]);
+        } else if (csOp == 0x2035u && f.total == 7u && self->pendingSetRandCount > 0u) {
           self->pendingSetRandHead = uint8_t((self->pendingSetRandHead + 1u) % kPendingAdvQueueCap);
           --self->pendingSetRandCount;
         } else if (csOp == 0x203cu && self->pendingRemoveCount > 0u) {
@@ -718,8 +893,12 @@ struct PianoBtHciShim {
     out[9] = 0x00u;
   }
 
-  uint16_t expectedScanOpcode() const
+  uint16_t expectedReplyOpcode() const
   {
+    if (staleOpcode) return staleOpcode;
+    if (advRandTrans != AdvRandTrans::Idle)
+      return advRandTrans == AdvRandTrans::WaitParams ? advRandOp : 0x2035u;
+    if (scanTrans == ScanTrans::Idle) return 0;
     return scanTrans == ScanTrans::WaitParams ? 0x2041u : 0x2042u;
   }
 
@@ -729,10 +908,23 @@ struct PianoBtHciShim {
     synthTxLen = len;
   }
 
-  void completeSrsScanReply(uint8_t ncmd, uint8_t status)
+  template <size_t N>
+  void queueReply(const uint8_t (&ev)[N])
   {
-    const uint8_t ev[9] = {0x04u, 0x0eu, 0x06u, ncmd, 0xd0u, 0xfdu, status, 0x04u, scanReplySub2};
-    (void)enqueueRx(ev, sizeof(ev));
+    static_assert(N <= sizeof(deferredReply), "translated reply too large");
+    const size_t len = 3u + ev[2];
+    if (enqueueRx(ev, len)) return;
+    // No further host frame can start until drainRx appends this entire CC.
+    for (size_t i = 0; i < len; ++i) deferredReply[i] = ev[i];
+    deferredReplyLen = len;
+  }
+
+  void completeScanReply(uint8_t ncmd, uint8_t status)
+  {
+    const bool srs = scanReplyOpcode == 0xfdd0u;
+    const uint8_t ev[9] = {0x04u, 0x0eu, uint8_t(srs ? 0x06u : 0x04u), ncmd, uint8_t(scanReplyOpcode & 0xffu),
+                           uint8_t(scanReplyOpcode >> 8), status, 0x04u, scanReplySub2};
+    queueReply(ev);
     scanTrans = ScanTrans::Idle;
   }
 
@@ -740,7 +932,7 @@ struct PianoBtHciShim {
   {
     if (scanTrans == ScanTrans::WaitDisable) {
       if (status != 0x00u) {
-        completeSrsScanReply(ncmd, status);
+        completeScanReply(ncmd, status);
         return;
       }
       leScanActive = false;
@@ -749,7 +941,7 @@ struct PianoBtHciShim {
     } else if (scanTrans == ScanTrans::WaitParams) {
       if (status != 0x00u) {
         leScanActive = false;
-        completeSrsScanReply(ncmd, status);
+        completeScanReply(ncmd, status);
       } else {
         uint8_t enCmd[10];
         buildExtScanEnable(enCmd, 1u, scanTargetFilterDup);
@@ -758,8 +950,29 @@ struct PianoBtHciShim {
       }
     } else if (scanTrans == ScanTrans::WaitFinalEnable) {
       if (status == 0x00u) leScanActive = (scanTargetEnable != 0u);
-      completeSrsScanReply(ncmd, status);
+      completeScanReply(ncmd, status);
     }
+  }
+
+  void sendFinalScanEnable(uint8_t enable, uint8_t filterDup)
+  {
+    buildExtScanEnable(txBuf, enable, filterDup);
+    txHave = 10u;
+    txNeed = 10u;
+    txReady = true;
+    scanTrans = ScanTrans::WaitFinalEnable;
+  }
+
+  // _BCM_OlympicLESetScanEnable (0xfe29), which bluetoothd uses from the second power-on of one process on, when it has read the
+  // chip: enable and its cores, 1 legacy or 2 extended, filter duplicates. The interval and window are zero, as it has set the
+  // parameters with 0x2041 before.
+  void startBcmScanTranslation(const uint8_t *params)
+  {
+    scanReplyOpcode = 0xfe29u;
+    scanTargetEnable = params[0] ? 1u : 0u;
+    ++scanTranslated;
+    ++vscCount;
+    sendFinalScanEnable(scanTargetEnable, params[2]);
   }
 
   // Translates SRS _SRS_LESetScanEnable (0xfdd0 sub 0x04 0x01, plen=11) and
@@ -779,6 +992,7 @@ struct PianoBtHciShim {
     if (window < 0x0004u) window = 0x0010u;
     if (window > interval) window = interval;
 
+    scanReplyOpcode = 0xfdd0u;
     scanReplySub2 = sub2;
     scanTargetEnable = enable;
     scanTargetFilterDup = filterDup;
@@ -786,11 +1000,7 @@ struct PianoBtHciShim {
     ++vscCount;
 
     if (!enable) {
-      buildExtScanEnable(txBuf, 0u, 0u);
-      txHave = 10u;
-      txNeed = 10u;
-      txReady = true;
-      scanTrans = ScanTrans::WaitFinalEnable;
+      sendFinalScanEnable(0u, 0u);
       return;
     }
 
@@ -848,57 +1058,99 @@ struct PianoBtHciShim {
   }
 
   template <class Deliver>
-  bool flushScanHeld(Deliver &&deliver)
-  {
-    while (scanFlushPos < scanFlushLen) {
-      uint8_t tmp[7];
-      const size_t rem = scanFlushLen - scanFlushPos;
-      RxFramer trial = rxFramer;
-      trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) {
-        const uint8_t *q = scanFlush + scanFlushPos + i;
-        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
-      }
-      const size_t took = deliver(tmp, rem);
-      for (size_t i = 0; i < took; ++i)
-        (void)filterRxByte(rxFramer, scanFlush[scanFlushPos + i], this);
-      scanFlushPos += took;
-      if (took < rem) return false;
-    }
-    scanFlushPos = 0;
-    scanFlushLen = 0;
-    return true;
-  }
-
-  template <class Deliver>
-  bool flushAdvRandHeld(Deliver &&deliver)
-  {
-    while (advRandFlushPos < advRandFlushLen) {
-      uint8_t tmp[8];
-      const size_t rem = advRandFlushLen - advRandFlushPos;
-      RxFramer trial = rxFramer;
-      trial.stopAfterFrame = false;
-      for (size_t i = 0; i < rem; ++i) {
-        const uint8_t *q = advRandFlush + advRandFlushPos + i;
-        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
-      }
-      const size_t took = deliver(tmp, rem);
-      for (size_t i = 0; i < took; ++i)
-        (void)filterRxByte(rxFramer, advRandFlush[advRandFlushPos + i], this);
-      advRandFlushPos += took;
-      if (took < rem) return false;
-    }
-    advRandFlushPos = 0;
-    advRandFlushLen = 0;
-    return true;
-  }
-
-  template <class Deliver>
   bool drainHeldRx(Deliver &&deliver)
   {
-    if (scanFlushPos < scanFlushLen && !flushScanHeld(deliver)) return false;
-    if (advRandFlushPos < advRandFlushLen && !flushAdvRandHeld(deliver)) return false;
+    while (replyFlushPos < replyFlushLen) {
+      uint8_t tmp[8];
+      const size_t rem = replyFlushLen - replyFlushPos;
+      RxFramer trial = rxFramer;
+      trial.stopAfterFrame = false;
+      for (size_t i = 0; i < rem; ++i) {
+        const uint8_t *q = replyFlush + replyFlushPos + i;
+        tmp[i] = filterRxByte(trial, q[0], nullptr, i + 1u < rem ? q[1] : -1);
+      }
+      const size_t took = deliver(tmp, rem);
+      for (size_t i = 0; i < took; ++i)
+        (void)filterRxByte(rxFramer, replyFlush[replyFlushPos + i], this);
+      replyFlushPos += took;
+      if (took < rem) return false;
+    }
+    replyFlushPos = 0;
+    replyFlushLen = 0;
     return true;
+  }
+
+  // Decide ownership of a whole CC/CS before a single byte can reach the
+  // TTY or the address FIFO. Leave host-visible events in replyHold.
+  void finishReply(bool isCmdStatus)
+  {
+    const uint16_t opcode = le16(replyHold + (isCmdStatus ? 5 : 4));
+    if (!isCmdStatus && !validCompletion(opcode, replyHold + 6, replyHoldLen - 6)) return;
+    if (opcode == 0x0c03u && pendingResets()) {
+      if (!isCmdStatus && resetPending() && pendingResets() == 1) recovery = Recovery::ResetReceived;
+      if (orphanResetCount) {
+        for (size_t i = 0; i < replyHoldLen; ++i) (void)filterRxByte(rxFramer, replyHold[i], this);
+        replyHoldLen = 0;
+      }
+      return;
+    }
+
+    // Direct sends can precede a translation on the same wire. No new
+    // command can reuse an orphaned opcode until its last reply drains.
+    DirectReplies *direct = directReplies(opcode);
+    if (direct && direct->pending) {
+      --direct->pending;
+      if (direct->received) --direct->received;
+      if (!direct->orphaned) return;
+      direct->orphaned = direct->pending != 0;
+    } else if (staleOpcode && opcode == staleOpcode) {
+      staleOpcode = 0;
+      translationReceived = false;
+    } else {
+      if (translationSent() && opcode == expectedReplyOpcode()) finishTranslation(isCmdStatus);
+      return;
+    }
+    replyHoldLen = 0;
+    if (!fencedOpcode() && recovery == Recovery::WaitLate) recovery = Recovery::Drained;
+  }
+
+  void finishTranslation(bool isCmdStatus)
+  {
+    const uint8_t ncmd = isCmdStatus ? replyHold[4] : replyHold[3];
+    // A status event in place of the required completion cannot indicate success.
+    const uint8_t status = isCmdStatus ? (replyHold[3] ? replyHold[3] : 0x01u) : replyHold[6];
+    if (scanTrans != ScanTrans::Idle) {
+      replyHoldLen = 0;
+      onScanTransComplete(ncmd, status);
+      return;
+    }
+
+    const uint16_t mask = uint16_t(1u << advRandHandle);  // bounded by kMaxAdvSets on entry
+    if (advRandTrans == AdvRandTrans::WaitParams) {
+      // A rejected 0x2036/0x207f (short CC or CS) goes back verbatim.
+      if (replyHoldLen == 8u && !status) {
+        advSetCreatedMask |= mask;
+        if (advRandNeedReplay && (advSetRandCachedMask & mask)) {
+          for (size_t i = 0; i < 8u; ++i) advRandReply[i] = replyHold[i];
+          const uint8_t *addr = advSetRandAddr[advRandHandle];
+          const uint8_t cmd[] = {0x01u, 0x35u, 0x20u, 0x07u, advRandHandle,
+                                 addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]};
+          replyHoldLen = 0;
+          advRandTrans = AdvRandTrans::WaitSetRand;
+          ++advRandReplayed;
+          stageSynthTx(cmd, sizeof(cmd));
+          return;
+        }
+      }
+    } else {
+      // Return the held parameters CC with the result of the synthetic 0x2035.
+      if (!status) advSetRandAppliedMask |= mask;
+      for (size_t i = 0; i < 8u; ++i) replyHold[i] = advRandReply[i];
+      replyHoldLen = 8u;
+      replyHold[3] = ncmd;
+      replyHold[6] = status;
+    }
+    advRandTrans = AdvRandTrans::Idle;
   }
 
   template <class Deliver>
@@ -908,133 +1160,36 @@ struct PianoBtHciShim {
     size_t totalAccepted = 0;
     while (totalAccepted < n) {
       if (!drainHeldRx(deliver)) break;
-      if (rxLen != 0 && rxFramer.pos == 0 && scanHoldLen == 0 && advRandHoldLen == 0) break;
+      if (canDrainRx() && replyHoldLen == 0) break;
 
-      if (advRandTrans != AdvRandTrans::Idle && rxFramer.pos == 0 &&
-          (advRandHoldLen > 0 || p[totalAccepted] == 0x04u)) {
+      if (watchingReplies() && rxFramer.pos == 0 &&
+          (replyHoldLen > 0 || p[totalAccepted] == 0x04u)) {
         const uint8_t b = p[totalAccepted++];
-        advRandHold[advRandHoldLen++] = b;
-        const bool isWaitParams = (advRandTrans == AdvRandTrans::WaitParams);
-        const uint16_t expectOp = isWaitParams ? advRandOp : 0x2035u;
-        const bool isCmdStatus = (advRandHoldLen >= 2u && advRandHold[1] == 0x0fu);
+        replyHold[replyHoldLen++] = b;
+        const bool isCmdStatus = (replyHoldLen >= 2u && replyHold[1] == 0x0fu);
         bool mismatch = false;
-        if (advRandHoldLen == 2u && advRandHold[1] != 0x0eu && advRandHold[1] != 0x0fu) {
+        if (replyHoldLen == 2u && replyHold[1] != 0x0eu && replyHold[1] != 0x0fu) {
           mismatch = true;
-        } else if (advRandHoldLen == 3u) {
+        } else if (replyHoldLen == 3u) {
           // 0x2036/0x207f return 5-byte CC (status + tx_power) on supported commands, or a 4-byte
           // error CC / Command Status (0x0f, plen=4) on unsupported/rejected commands.
-          const bool plenOk = isCmdStatus
-                                  ? (advRandHold[2] == 0x04u)
-                                  : (isWaitParams ? (advRandHold[2] == 0x04u || advRandHold[2] == 0x05u)
-                                                  : (advRandHold[2] == 0x04u));
-          if (!plenOk) mismatch = true;
-        } else if (!isCmdStatus && advRandHoldLen == 6u) {
-          const uint16_t ccOp = uint16_t(advRandHold[4]) | (uint16_t(advRandHold[5]) << 8);
-          if (ccOp != expectOp) mismatch = true;
-        } else if (isCmdStatus && advRandHoldLen == 7u) {
-          const uint16_t csOp = uint16_t(advRandHold[5]) | (uint16_t(advRandHold[6]) << 8);
-          if (csOp != expectOp) mismatch = true;
+          mismatch = replyHold[2] != 4u && (isCmdStatus || replyHold[2] != 5u);
+        } else if (!isCmdStatus && replyHoldLen == 6u) {
+          // Stream unrelated completions as soon as their opcode is known.
+          const uint16_t op = le16(replyHold + 4);
+          const DirectReplies *direct = directReplies(op);
+          mismatch = op != expectedReplyOpcode() && !(direct && direct->pending) && !(pendingResets() && op == 0x0c03u);
         }
-        const size_t expectLen = (advRandHoldLen >= 3u) ? (3u + size_t(advRandHold[2])) : 8u;
-        if (mismatch) {
-          for (size_t i = 0; i < advRandHoldLen; ++i) advRandFlush[i] = advRandHold[i];
-          advRandFlushPos = 0;
-          advRandFlushLen = advRandHoldLen;
-          advRandHoldLen = 0;
-          if (!flushAdvRandHeld(deliver)) break;
-        } else if (advRandHoldLen >= 7u && advRandHoldLen == expectLen) {
-          if (isCmdStatus) {
-            if (isWaitParams) {
-              // Firmware rejected 0x2036/0x207f via Command Status: forward verbatim and clear transaction.
-              for (size_t i = 0; i < advRandHoldLen; ++i) advRandFlush[i] = advRandHold[i];
-              advRandFlushPos = 0;
-              advRandFlushLen = advRandHoldLen;
-              advRandHoldLen = 0;
-              advRandTrans = AdvRandTrans::Idle;
-              if (!flushAdvRandHeld(deliver)) break;
-            } else {
-              // Firmware answered synthetic 0x2035 with Command Status: propagate non-zero status into held 0x2036 CC.
-              const uint8_t status = advRandHold[3];
-              const uint8_t ncmd = advRandHold[4];
-              advRandReply[3] = ncmd;
-              advRandReply[6] = status ? status : 0x01u;
-              for (size_t i = 0; i < 8u; ++i) advRandFlush[i] = advRandReply[i];
-              advRandFlushPos = 0;
-              advRandFlushLen = 8u;
-              advRandHoldLen = 0;
-              advRandTrans = AdvRandTrans::Idle;
-              if (!flushAdvRandHeld(deliver)) break;
-            }
-          } else if (isWaitParams) {
-            const uint8_t status = advRandHold[6];
-            if (expectLen == 8u && status == 0x00u && advRandHandle < kMaxAdvSets) {
-              advSetCreatedMask |= uint16_t(1u << advRandHandle);
-              if (advRandNeedReplay && ((advSetRandCachedMask & uint16_t(1u << advRandHandle)) != 0u)) {
-                for (size_t i = 0; i < 8u; ++i) advRandReply[i] = advRandHold[i];
-                const uint8_t *addr = advSetRandAddr[advRandHandle];
-                uint8_t cmd[11] = {0x01u, 0x35u, 0x20u, 0x07u, advRandHandle,
-                                   addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]};
-                advRandHoldLen = 0;
-                advRandTrans = AdvRandTrans::WaitSetRand;
-                ++advRandReplayed;
-                stageSynthTx(cmd, sizeof(cmd));
-                continue;
-              }
-            }
-            for (size_t i = 0; i < advRandHoldLen; ++i) advRandFlush[i] = advRandHold[i];
-            advRandFlushPos = 0;
-            advRandFlushLen = advRandHoldLen;
-            advRandHoldLen = 0;
-            advRandTrans = AdvRandTrans::Idle;
-            if (!flushAdvRandHeld(deliver)) break;
-          } else {
-            const uint8_t ncmd = advRandHold[3];
-            const uint8_t status = advRandHold[6];
-            if (status == 0x00u && advRandHandle < kMaxAdvSets) {
-              advSetRandAppliedMask |= uint16_t(1u << advRandHandle);
-            } else if (status != 0x00u) {
-              advRandReply[6] = status;
-            }
-            advRandReply[3] = ncmd;
-            for (size_t i = 0; i < 8u; ++i) advRandFlush[i] = advRandReply[i];
-            advRandFlushPos = 0;
-            advRandFlushLen = 8u;
-            advRandHoldLen = 0;
-            advRandTrans = AdvRandTrans::Idle;
-            if (!flushAdvRandHeld(deliver)) break;
-          }
+        if (!mismatch) {
+          if (replyHoldLen < 3u || replyHoldLen != 3u + size_t(replyHold[2])) continue;
+          finishReply(isCmdStatus);
         }
-        continue;
-      }
-
-      if (scanTrans != ScanTrans::Idle && rxFramer.pos == 0 &&
-          (scanHoldLen > 0 || p[totalAccepted] == 0x04u)) {
-        const uint8_t b = p[totalAccepted++];
-        scanHold[scanHoldLen++] = b;
-        const bool isCmdStatus = (scanHoldLen >= 2u && scanHold[1] == 0x0fu);
-        bool mismatch = false;
-        if (scanHoldLen == 2u && scanHold[1] != 0x0eu && scanHold[1] != 0x0fu) {
-          mismatch = true;
-        } else if (scanHoldLen == 3u && scanHold[2] != 0x04u) {
-          mismatch = true;
-        } else if (!isCmdStatus && scanHoldLen == 6u) {
-          const uint16_t ccOp = uint16_t(scanHold[4]) | (uint16_t(scanHold[5]) << 8);
-          if (ccOp != expectedScanOpcode()) mismatch = true;
-        } else if (isCmdStatus && scanHoldLen == 7u) {
-          const uint16_t csOp = uint16_t(scanHold[5]) | (uint16_t(scanHold[6]) << 8);
-          if (csOp != expectedScanOpcode()) mismatch = true;
-        }
-        if (mismatch) {
-          for (size_t i = 0; i < scanHoldLen; ++i) scanFlush[i] = scanHold[i];
-          scanFlushPos = 0;
-          scanFlushLen = scanHoldLen;
-          scanHoldLen = 0;
-          if (!flushScanHeld(deliver)) break;
-        } else if (scanHoldLen == 7u) {
-          const uint8_t ncmd = isCmdStatus ? scanHold[4] : scanHold[3];
-          const uint8_t status = isCmdStatus ? (scanHold[3] ? scanHold[3] : 0x01u) : scanHold[6];
-          scanHoldLen = 0;
-          onScanTransComplete(ncmd, status);
+        if (replyHoldLen) {
+          for (size_t i = 0; i < replyHoldLen; ++i) replyFlush[i] = replyHold[i];
+          replyFlushPos = 0;
+          replyFlushLen = replyHoldLen;
+          replyHoldLen = 0;
+          if (!drainHeldRx(deliver)) break;
         }
         continue;
       }
@@ -1053,9 +1208,7 @@ struct PianoBtHciShim {
           break;
         }
         tmp[i] = filterRxByte(trial, q[0], nullptr, next);
-        if (trial.stopAfterFrame || (rxLen != 0 && trial.pos == 0) ||
-            (scanTrans != ScanTrans::Idle && trial.pos == 0) ||
-            (advRandTrans != AdvRandTrans::Idle && trial.pos == 0)) {
+        if (trial.stopAfterFrame || (trial.pos == 0 && (rxLen || watchingReplies()))) {
           chunk = i + 1u;
           break;
         }
@@ -1091,6 +1244,7 @@ struct PianoBtHciShim {
       rxHead = (rxHead + took) % kRxBufBytes;
       rxLen -= took;
       drained += took;
+      if (deferredReplyLen && enqueueRx(deferredReply, deferredReplyLen)) deferredReplyLen = 0;
     }
     return drained;
   }
@@ -1217,12 +1371,32 @@ struct PianoBtHciShim {
     }
   }
 
+  // Keep one conflicting command unmodified while looking for Reset. A
+  // second one exceeds the returned credit. Retire the older one explicitly
+  // in host order, preserving the SRS sub-opcodes and the original deadline.
+  bool holdCommand(uint64_t now)
+  {
+    const bool displaced = heldLen != 0;
+    if (displaced) {
+      const bool srs = heldCommand[1] == 0xd0 && heldCommand[2] == 0xfd && heldLen >= 6;
+      const uint8_t ev[] = {4, 0x0e, uint8_t(srs ? 6 : 4), 1, heldCommand[1], heldCommand[2],
+                            3, heldCommand[4], heldCommand[5]};
+      queueReply(ev);
+    } else {
+      replyDeadlineUs = now + kReplyTimeoutUs;
+    }
+    for (size_t i = 0; i < txHave; ++i) heldCommand[i] = txBuf[i];
+    heldLen = txHave;
+    txHave = txNeed = 0;
+    return displaced;
+  }
+
   // Pulls bytes from the host TX FIFO into one complete H4 frame:
   //   0 = FIFO empty or incomplete frame (or oversized payload still draining),
   //   1 = forward txBuf[0..txHave) to WCN7860,
-  //   2 = intercepted VSC / Erroneous Data Reporting command (reply queued in rxBuf).
+  //   2 = intercepted command (synthetic reply queued).
   template <class Take>
-  int pullFrame(Take &&take)
+  int pullFrame(Take &&take, uint64_t now = 0)
   {
     if (txReady) return 1;
     if (synthTxLen > 0) {
@@ -1233,13 +1407,18 @@ struct PianoBtHciShim {
       txReady = true;
       return 1;
     }
-    if (scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle) return 0;
+    if (hostBlocked()) return 0;
     for (;;) {
       while (txDiscard > 0) {
         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
         const size_t got = take(txBuf, want);
         txDiscard -= got;
         if (got < want) return 0;
+      }
+      if (!txHave && heldLen && !fencedOpcode()) {
+        for (size_t i = 0; i < heldLen; ++i) txBuf[i] = heldCommand[i];
+        txHave = txNeed = heldLen;
+        heldLen = 0;
       }
       if (txHave == 0) {
         uint8_t type = 0;
@@ -1271,7 +1450,22 @@ struct PianoBtHciShim {
       sawLeMaskThisFrame = false;
       if (txBuf[0] == 0x01u && txNeed >= 4u) {
         const uint16_t opcode = uint16_t(txBuf[1]) | (uint16_t(txBuf[2]) << 8);
+        // Keep pulling complete H4 frames so a retry cannot hide a recovery
+        // Reset. Only one physical translation may own the CC/CS matcher.
+        if (fencedOpcode()) {
+          const DirectReplies *direct = directReplies(opcode);
+          if ((staleOpcode && opcode == staleOpcode) || (direct && direct->orphaned) ||
+              opcode == 0xfe29u || opcode == 0x2036u || opcode == 0x207fu ||
+              (opcode == 0xfdd0u && txNeed >= 6 && txBuf[4] == 4)) {
+            if (holdCommand(now)) return 2;
+            continue;
+          }
+        }
         if (opcode == 0xfdd0u && tryStartSrsScanTranslation(txBuf + 4, txBuf[3])) {
+          return 1;
+        }
+        if (opcode == 0xfe29u && txBuf[3] == 9u) {
+          startBcmScanTranslation(txBuf + 4);
           return 1;
         }
         if ((opcode >> 10) == 0x3fu || opcode == 0x0c5au || opcode == 0x0c5bu) {
@@ -1320,8 +1514,29 @@ struct PianoBtHciShim {
     }
   }
 
-  void consumeForwarded()
+  void consumeForwarded(uint64_t now = 0)
   {
+    if (translating()) {
+      recovery = Recovery::None;
+      translationReceived = false;
+      replyDeadlineUs = now + kReplyTimeoutUs;
+    } else if (txBuf[0] == kH4Command) {
+      if (DirectReplies *direct = directReplies(le16(txBuf + 1))) ++direct->pending;
+    }
+    if (txHave == 4 && txBuf[0] == 1 && txBuf[1] == 3 && txBuf[2] == 0x0c && !txBuf[3]) {
+      if (pendingResets() == size_t(-1)) {
+        recovery = Recovery::Failed;  // Never wrap and misattribute a later CC.
+      } else if (recovery == Recovery::None && !directPending()) {
+        ++activeResetCount;
+        resetControllerState();
+      } else {
+        // Core Vol 4 Part E 7.3.2. A Reset is outstanding only after GENI
+        // reports TX done. No other command may pass it until its CC.
+        recovery = Recovery::WaitReset;
+        ++activeResetCount;
+        replyDeadlineUs = now + kReplyTimeoutUs;
+      }
+    }
     txHave = 0;
     txNeed = 0;
     txReady = false;

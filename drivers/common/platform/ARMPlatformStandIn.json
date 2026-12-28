@@ -32,6 +32,14 @@
       "IONameMatch": "chosen",
       "IOMatchCategory": "AppleDiagnosticDataAccessReadOnly"
     },
+    "Wi-Fi module vendor": {
+      "CFBundleIdentifier": "org.piano.driver.ARMPlatformStandIn",
+      "IOClass": "AppleOLYHAL",
+      "IOMatchCategory": "AppleOLYHAL",
+      "IOProviderClass": "IOResources",
+      "IOResourceMatch": "IOKit",
+      "vendor-id": "Qualcomm"
+    },
     "AppleKeyStore": {
       "CFBundleIdentifier": "org.piano.driver.ARMPlatformStandIn",
       "IOClass": "AppleKeyStore",

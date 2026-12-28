@@ -35,6 +35,7 @@ struct SleepBoard {
   std::deque<uint32_t> txFifo;
   std::deque<uint8_t> rxFifo, chipTx;
   static constexpr size_t kRxBytes = 64;
+  std::deque<uint8_t> onCancel;
   Sim chip;
   bool powered = false, railsOn = false;
   uint64_t poweredAt = 0;
@@ -262,6 +263,8 @@ struct SleepBoard {
       break;
     case kSCmdCtrl:
       if (v & (kCmdCancel | kCmdAbort)) {
+        rxFifo.insert(rxFifo.end(), onCancel.begin(), onCancel.end());
+        onCancel.clear();
         sActive = false;
         sIrq |= (v & kCmdCancel) ? kIrqCmdCancel : kIrqCmdAbort;
       }
@@ -408,6 +411,53 @@ static void testSleepModeSelection()
   CHECK(sleepMode(true, true, true, true, 0) == SleepMode::kQuiesce);
 }
 
+static void testParkWithBlockedReader()
+{
+  SleepBoard b;
+  const Hw hw = hwFor(b);
+  const Options o = level4Options();
+  gB = Bringup{};
+  CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk);
+  const unsigned resets = b.chip.resets;
+  Port &p = gB.port;
+  p.raw = gStream;
+  p.rawHave = p.rawCap = sizeof gStream - kSleepRxTail;
+  const size_t limit = p.rawCap;
+  const uint8_t event[] = {0x04, 0x0e, 0x04, 0x01, 0x01, 0x10, 0x00};
+  b.rxFifo = {event[0], event[1], event[2], event[3]};
+  b.onCancel = {event[4], event[5], event[6]};
+  CHECK(portPoll(p) == 0 && b.rxFifo.size() == 4);
+  for (unsigned cycle = 0; cycle < 2; ++cycle) {
+    CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
+    CHECK(b.rxFifo.empty() && p.rawHave == limit + sizeof event);
+    b.rxFifo.clear();
+    b.se.clear();
+    CHECK(uartResume(gB, hw, o) == kBtOk);
+    CHECK(b.sActive && !b.rfrReady() && p.rawCap == limit);
+    CHECK(!std::memcmp(gStream + limit, event, sizeof event));
+  }
+  auto consume = [&](size_t n) {
+    std::memmove(gStream, gStream + n, p.rawHave - n);
+    portConsumeRaw(p, n);
+  };
+  b.chipTx.push_back(kH4Event);
+  consume(sizeof event - 1);
+  b.tick();
+  CHECK(p.rawHave == limit + 1 && !b.rfrReady() && b.rxFifo.empty());
+  consume(1);
+  CHECK(p.rawHave == limit && b.rfrReady());
+  consume(limit - sizeof event);
+  CHECK(portPoll(p) == 1 && p.rawHave == sizeof event + 1);
+  CHECK(!std::memcmp(gStream, event, sizeof event) && gStream[sizeof event] == kH4Event);
+
+  p.rawHave = limit - sizeof event;
+  b.rxFifo.assign(event, event + sizeof event);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk && p.rawHave == limit);
+  CHECK(uartResume(gB, hw, o) == kBtOk && b.rfrReady());
+  CHECK(!std::memcmp(gStream + limit - sizeof event, event, sizeof event));
+  CHECK(b.powered && b.chip.resets == resets && !b.railsPuts && !b.unclocked);
+}
+
 static void testUartSuspendResumePreservesControllerAndState()
 {
   SleepBoard b;
@@ -419,7 +469,7 @@ static void testUartSuspendResumePreservesControllerAndState()
 
   // Attach runtime raw stream and populate shim controller state (as after bluetoothd init + LE connect).
   gB.port.raw = gStream;
-  gB.port.rawCap = sizeof gStream;
+  gB.port.rawCap = sizeof gStream - kSleepRxTail;
   gB.port.rawHave = 0;
   PianoBtHciShim shim;
   shim.resetController();
@@ -446,9 +496,9 @@ static void testUartSuspendResumePreservesControllerAndState()
   const unsigned railsPutsBefore = b.railsPuts;
   b.writeOrder.clear();
 
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
   // Idempotent second suspend must do nothing and touch no unclocked SE6.
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
   CHECK(b.unclocked == 0);
   CHECK(!gB.uart.clocked && !gB.uart.engineUp && gB.uart.added == 0);
   CHECK(b.g(kGccQup2Vote) == 0);
@@ -508,7 +558,7 @@ static void testUartSuspendResumePreservesControllerAndState()
   CHECK(gStream[3] == kH4Event && gStream[4] == kEvCommandComplete && gStream[6] == 0x01 && gStream[7] == 0x01 && gStream[8] == 0x10);
 
   // Branch failure during uartResume must withdraw votes cleanly and report kBtBranch.
-  CHECK(uartSuspend(gB, hw) == kBtOk);
+  CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
   b.stuckBranch = true;
   CHECK(uartResume(gB, hw, o) == kBtBranch);
   CHECK(!gB.uart.clocked && gB.uart.added == 0 && b.g(kGccQup2Vote) == 0);
@@ -531,17 +581,190 @@ static void testUartSuspendResumePreservesControllerAndState()
   Bringup db;
   const Hw dhw = hwFor(dfsBoard);
   CHECK(bringUp(db, dhw, o, fwFor(dfsBoard), gNvm, sizeof gNvm) == kBtOk);
-  CHECK(uartSuspend(db, dhw) == kBtOk);
+  CHECK(uartSuspend(db, dhw, 0) == kBtOk);
   dfsBoard.se.clear();
   CHECK(uartResume(db, dhw, o) == kBtOk);
   CHECK(dfsBoard.hostBaud() == 3200000 && dfsBoard.unclocked == 0);
   CHECK(portSend(db.port, cmd, cmdLen, 500) == kBtOk && dfsBoard.chip.junk == 0);
 }
 
+static void testRecoveryResetAcrossPark()
+{
+  enum class Fault { BeforeStart, AfterFifo, LostDone, TxTimeout };
+  for (const Fault fault : {Fault::BeforeStart, Fault::AfterFifo, Fault::LostDone, Fault::TxTimeout}) {
+    SleepBoard b;
+    Hw hw = hwFor(b);
+    const Options o = level4Options();
+    gB = Bringup{};
+    CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up);
+    Port &p = gB.port;
+    p.raw = gStream;
+    p.rawCap = sizeof gStream - kSleepRxTail;
+    const unsigned resets = b.chip.resets;
+    PianoBtHciShim shim;
+    const uint8_t scan[] = {1, 0x29, 0xfe, 9, 1, 2, 1, 0, 1, 0, 0, 0, 0};
+    std::vector<uint8_t> host(scan, scan + sizeof scan);
+    host.insert(host.end(), {1, 3, 0x0c, 0});
+    host.insert(host.end(), scan, scan + sizeof scan);
+    host.insert(host.end(), {1, 1, 0x10, 0});
+    size_t pos = 0;
+    auto pull = [&] {
+      return shim.pullFrame([&](uint8_t *dst, uint32_t n) {
+        if (n > host.size() - pos) n = uint32_t(host.size() - pos);
+        std::memcpy(dst, host.data() + pos, n);
+        pos += n;
+        return n;
+      }, b.us);
+    };
+    CHECK(pull() == 1 && shim.txBuf[1] == 0x42);
+    shim.consumeForwarded(b.us);
+    b.us += shim.kReplyTimeoutUs;
+    CHECK(shim.expireReply(b.us));
+    CHECK(shim.drainRx([](const uint8_t *, size_t n) { return n; }) == 7);
+    CHECK(pull() == 1 && shim.txBuf[1] == 3 && host.size() - pos == 17);
+    const uint64_t sent = p.txBytes;
+    if (fault == Fault::BeforeStart) {
+      hw.cancelled = [](void *) { return true; };
+    } else if (fault == Fault::LostDone) {
+      // The controller saw all four bytes, but the worker missed M_CMD_DONE.
+      hw.read = [](void *ctx, unsigned win, uint32_t off) {
+        const auto v = static_cast<SleepBoard *>(ctx)->read(win, off);
+        return win == kWinSe && off == kMIrqStatus ? v & ~kMCmdDone : v;
+      };
+      hw.cancelled = [](void *ctx) { return (static_cast<SleepBoard *>(ctx)->mIrq & kMCmdDone) != 0; };
+    } else {
+      b.tlmm[kPins[kPinCts].gpio * kTlmmStride] = 0;
+      if (fault == Fault::AfterFifo)
+        hw.cancelled = [](void *ctx) { return !static_cast<SleepBoard *>(ctx)->txFifo.empty(); };
+    }
+    const int rc = portSendFrame(p, shim);
+    CHECK(!shim.replyWaitUs(b.us) && p.txBytes == sent && host.size() - pos == 17);
+    CHECK(b.chip.resets == resets + unsigned(fault == Fault::LostDone));
+    hw = hwFor(b);
+    if (fault == Fault::BeforeStart) {
+      CHECK(rc == kBtCancelled && shim.txReady && shim.txPending());
+      CHECK(uartSuspend(gB, hw, sizeof gStream) == kBtOk);
+      CHECK(uartResume(gB, hw, o) == kBtOk);
+      CHECK(pull() == 1 && shim.txHave == 4 && shim.txBuf[1] == 3 && host.size() - pos == 17);
+      CHECK(portSendFrame(p, shim) == kBtOk && p.txBytes == sent + 4);
+      CHECK(shim.replyWaitUs(b.us) == shim.kReplyTimeoutUs && !pull());
+      CHECK(b.chip.resets == resets + 1);
+      (void)portPoll(p);
+      const uint8_t cc[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+      CHECK(p.rawHave == sizeof cc && !std::memcmp(p.raw, cc, sizeof cc));
+      CHECK(shim.forwardRealRx(p.raw, p.rawHave, [](const uint8_t *, size_t n) { return n; }) == sizeof cc);
+      CHECK(!shim.replyWaitUs(b.us) && pull() == 1 && shim.txBuf[1] == 0x42 && host.size() - pos == 4);
+      shim.consumeForwarded(b.us);
+      const uint8_t ack[] = {4, 0x0e, 4, 1, 0x42, 0x20, 0};
+      CHECK(shim.forwardRealRx(ack, sizeof ack, [](const uint8_t *, size_t n) { return n; }) == sizeof ack);
+      CHECK(pull() == 1 && shim.txBuf[1] == 1 && host.size() == pos);
+    } else {
+      CHECK(rc == kBtTx && (fault != Fault::TxTimeout || p.txTimeouts));
+      // The worker handles kBtTx by tearing down the radio. The next open
+      // runs the full bring-up, never a second send on the same stream.
+      safeOff(gB, hw, o);
+      shim.resetController();
+      CHECK(!gB.up && !b.powered && !shim.txPending() && !shim.staleOpcode);
+      CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up);
+      CHECK(!b.unclocked && !b.chip.junk);
+    }
+  }
+}
+
+static void testResetWithStalledReader()
+{
+  const uint8_t host[] = {1, 0x29, 0xfe, 9, 1, 2, 1, 0, 1, 0, 0, 0, 0,  // translated scan, no reply
+                          1, 3, 0x0c, 0, 1, 1, 0x10, 0};                // Reset then Read Local Version
+  const uint8_t cc[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  const uint8_t other[] = {2, 1, 0, 7, 0, 4, 0x0e, 4, 1, 3, 0x0c, 0,  // look-alike inside ACL
+                           4, 0x0e, 4, 1, 1, 0x10, 0,                   // different opcode
+                           4, 0x0f, 4, 0, 1, 3, 0x0c};                  // successful CS alone is insufficient
+  for (size_t used : {0, 1022, 1024}) for (size_t prefix = 0; prefix <= sizeof cc; ++prefix) {
+    SleepBoard b;
+    const Hw hw = hwFor(b);
+    const Options o = level4Options();
+    gB = Bringup{};
+    CHECK(bringUp(gB, hw, o, fwFor(b), gNvm, sizeof gNvm) == kBtOk && gB.up);
+    Port &p = gB.port;
+    p.raw = gStream;
+    p.rawCap = sizeof gStream - kSleepRxTail;
+    PianoBtHciShim shim;
+    size_t pos = 0;
+    auto pull = [&] {
+      return shim.pullFrame([&](uint8_t *dst, uint32_t n) {
+        if (n > sizeof host - pos) n = uint32_t(sizeof host - pos);
+        std::memcpy(dst, host + pos, n);
+        pos += n;
+        return n;
+      }, b.us);
+    };
+    CHECK(pull() == 1 && shim.txBuf[1] == 0x42 && portSendFrame(p, shim) == kBtOk);
+    std::vector<uint8_t> expected(used), out;
+    for (size_t i = 0; i < used; ++i) expected[i] = uint8_t(i * 17);
+    CHECK(shim.enqueueRx(expected.data(), used));
+    b.us += shim.kReplyTimeoutUs;
+    CHECK(shim.expireReply(b.us));
+    expected.insert(expected.end(), {4, 0x0e, 4, 1, 0x29, 0xfe, 3});
+    // Let the deferred failure enter the ring, then stop reading completely.
+    size_t budget = used ? expected.size() - shim.kRxBufBytes : 0;
+    auto deliver = [&](const uint8_t *data, size_t n) {
+      if (n > budget) n = budget;
+      out.insert(out.end(), data, data + n);
+      budget -= n;
+      return n;
+    };
+    shim.drainRx(deliver);
+    CHECK(!budget && shim.canDrainRx() && !shim.deferredReplyLen);
+    CHECK(pull() == 1 && shim.txBuf[1] == 3 && portSendFrame(p, shim) == kBtOk);
+    const uint64_t deadline = b.us + shim.kReplyTimeoutUs;
+    CHECK(b.rxFifo == std::deque<uint8_t>(cc, cc + sizeof cc));
+    b.rxFifo.resize(prefix);  // lose the suffix on the simulated UART
+    if (prefix) b.rxFifo.insert(b.rxFifo.begin(), other, other + sizeof other);
+    (void)portPoll(p);
+    CHECK(p.rawHave == (prefix ? sizeof other + prefix : 0));
+    H4Decoder decoder;
+    for (size_t i = 0; i < p.rawHave; ++i) {
+      CHECK(shim.replyWaitUs(deadline - 1) == 1);
+      decoder.feed(gStream + i, 1, [&](uint8_t type, const uint8_t *packet, size_t n) {
+        if (type == kH4Event) shim.observeControllerEvent(packet, n);
+      });
+    }
+    CHECK(!shim.drainRx(deliver) && !pull() && !shim.expireReply(deadline - 1));
+    if (prefix < sizeof cc) {
+      CHECK(shim.expireReply(deadline) && shim.recoveryFailed());
+      safeOff(gB, hw, o);
+      CHECK(!gB.up && !b.powered);
+      continue;
+    }
+    b.us = deadline + 1;
+    CHECK(!shim.replyWaitUs(b.us) && !shim.expireReply(b.us) && !shim.recoveryFailed());
+    CHECK(gB.up && b.powered && !pull() && sizeof host - pos == 4);
+    expected.insert(expected.end(), other, other + sizeof other);
+    expected.insert(expected.end(), cc, cc + sizeof cc);
+    // Resume one byte at a time, including short writes of the held Reset CC.
+    for (size_t i = 0; i <= expected.size(); ++i) {
+      budget = 1;
+      shim.drainHeldRx(deliver);
+      if (shim.canDrainRx()) shim.drainRx(deliver);
+      if (p.rawHave && !shim.canDrainRx()) {
+        const size_t n = shim.forwardRealRx(gStream, p.rawHave, deliver);
+        std::memmove(gStream, gStream + n, p.rawHave - n);
+        portConsumeRaw(p, n);
+      }
+      if (out.size() < expected.size()) CHECK(!shim.hasTxWork(true));
+    }
+    CHECK(out == expected && !p.rawHave && !shim.hasDrainableRx() && !shim.recoveryFailed());
+    CHECK(pull() == 1 && shim.txBuf[1] == 1 && pos == sizeof host);
+  }
+}
+
 int main()
 {
   testTtyBlockingWriteAndSelect();
   testSleepModeSelection();
+  testParkWithBlockedReader();
+  testRecoveryResetAcrossPark();
+  testResetWithStalledReader();
   testUartSuspendResumePreservesControllerAndState();
   if (failures) {
     std::printf("sleep_resume_host: %d failure(s)\n", failures);

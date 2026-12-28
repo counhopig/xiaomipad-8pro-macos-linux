@@ -326,6 +326,8 @@ void testNormalStartStopAndIdempotentStop() {
 
   h.stop(500);
   assert(h.lifecycle.state() == BtLifecycleState::Stopped);
+  // stop() observes finishWorkerExit under lifecycleMu. The final store follows the unlock.
+  h.workerThread.join();
   assert(h.workerFinished.load(std::memory_order_acquire));
   assert(h.irqDestroys.load() == 1);
   assert(h.sysctlUnregs.load() == 1);

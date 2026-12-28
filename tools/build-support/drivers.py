@@ -326,7 +326,8 @@ def platform_standin():
                    DRIVERS / 'common/smmu/Sm8750SmmuLock.cpp',
                    plat / 'SepManagerStandIn.cpp',
                    plat / 'KeyStoreStandIn.cpp',
-                   plat / 'DiagnosticDataReadOnly.cpp'],
+                   plat / 'DiagnosticDataReadOnly.cpp',
+                   plat / 'WifiModuleVendor.cpp'],
                    descriptor=plat / 'ARMPlatformStandIn.json')
 
 

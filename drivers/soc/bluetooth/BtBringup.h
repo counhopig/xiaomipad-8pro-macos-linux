@@ -302,7 +302,8 @@ inline void portStopTx(Port &p)
   seWr(p, kMIrqClear, kIrqCmdCancel | kMCmdDone, "clear the main sequencer's cancel");
 }
 
-// Sends n bytes as one TX command. 0, kBtTx (the deadline passed: the command cancelled) or kBtCancelled.
+// kBtCancelled guarantees no payload reached the FIFO. Once a word has
+// been submitted, a cancellation is ambiguous and kBtTx forbids replay.
 inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
 {
   using namespace detail;
@@ -325,7 +326,7 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
     }
     if (cancelled(hw)) {
       portStopTx(p);
-      return kBtCancelled;
+      return i ? kBtTx : kBtCancelled;
     }
     if (hw.nowUs(hw.ctx) >= deadline) {
       ++p.txTimeouts;
@@ -338,7 +339,7 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
   while (!(seRd(p, kMIrqStatus) & kMCmdDone)) {
     if (cancelled(hw)) {
       portStopTx(p);
-      return kBtCancelled;
+      return kBtTx;
     }
     if (hw.nowUs(hw.ctx) >= deadline) {
       ++p.txTimeouts;
@@ -351,6 +352,16 @@ inline int portSend(Port &p, const uint8_t *b, size_t n, unsigned timeoutMs)
   seWr(p, kMIrqClear, kMCmdDone | kMTxFifoWatermark, "clear the main sequencer's done");
   p.txBytes += n;
   return kBtOk;
+}
+
+// Keep a definitely unsent H4 frame ready across UART park. The owner
+// powers down on ambiguous TX, so it cannot replay an on-wire prefix.
+template <class Shim>
+inline int portSendFrame(Port &p, Shim &shim)
+{
+  const int rc = portSend(p, shim.txBuf, shim.txHave, 1000);
+  if (!rc) shim.consumeForwarded(p.hw->nowUs(p.hw->ctx));
+  return rc;
 }
 
 // The next HCI event: its length, 0 at the timeout, negative when cancelled.
@@ -803,9 +814,26 @@ inline void withdrawClockVotes(UartState &u, const Hw &hw)
 }
 }  // namespace detail
 
+// portStopRx takes two FIFO snapshots. SE_HW_PARAM_1 has at most eight depth bits
+// (Linux geni-se.h, RX_FIFO_DEPTH_MSK_256_BYTES), and each word carries four bytes.
+constexpr size_t kSleepRxTail = 2 * UINT8_MAX * sizeof(uint32_t);
+
+inline void portReleaseRfr(Port &p)
+{
+  if (p.rawHave <= p.rawCap) detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
+}
+
+inline void portConsumeRaw(Port &p, size_t n)
+{
+  const bool held = p.rawHave > p.rawCap;
+  p.rawHave -= n;
+  if (held) portReleaseRfr(p);
+}
+
 // Parks QUP2 SE6 for system sleep while keeping WCN7860 powered (BT_EN high, rails held, b.up and
 // p.raw/p.baud intact; Linux qcom_geni_serial_suspend/deactivate, sm8750-piano.dts default pins).
-inline int uartSuspend(Bringup &b, const Hw &hw)
+// rawBytes is the full size of the backing array, including kSleepRxTail, or zero for the decoder.
+inline int uartSuspend(Bringup &b, const Hw &hw, size_t rawBytes)
 {
   if (!hwUsable(hw)) return kBtArgument;
   UartState &u = b.uart;
@@ -815,7 +843,11 @@ inline int uartSuspend(Bringup &b, const Hw &hw)
     p.hw = &hw;
     detail::seWr(p, kUartManualRfr, kRfrManual | kRfrNotReady, "RFR held not ready");
     (void)portDrain(p, 100);  // 100 ms TX drain matching portSetBaud/portSetFlow and Linux qcom_geni_serial.c
-    portStopTx(p); portStopRx(p);
+    portStopTx(p);
+    const size_t limit = p.rawCap;
+    p.rawCap = rawBytes;
+    portStopRx(p);
+    p.rawCap = limit;
     hw.write(hw.ctx, kWinSe, kMIrqClear, hw.read(hw.ctx, kWinSe, kMIrqStatus), "clear the main sequencer's status");
     hw.write(hw.ctx, kWinSe, kSIrqClear, hw.read(hw.ctx, kWinSe, kSIrqStatus), "clear the secondary sequencer's status");
     hw.write(hw.ctx, kWinSe, kSeIrqEn, 0, "interrupt outputs off (polled)");
@@ -907,7 +939,8 @@ inline int uartResume(Bringup &b, const Hw &hw, const Options &o)
   }
   u.engineUp = true; p.baud = plan.clock.baud; p.flow = true;
   portStartRx(p);
-  detail::seWr(p, kUartManualRfr, 0, "RFR by the engine");
+  // Keep room for another park even if the reader has not consumed the previous tail.
+  portReleaseRfr(p);
   u.ios = hw.read(hw.ctx, kWinSe, kGeniIos);
   return u.error = kBtOk;
 }

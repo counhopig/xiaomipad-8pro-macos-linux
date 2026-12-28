@@ -7,6 +7,7 @@
 #ifdef KERNEL
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <kern/clock.h>
 #include <kern/sched_prim.h>
 #include <kern/thread.h>
 #include "BtHw.h"
@@ -280,7 +281,7 @@ struct PianoBtUartIrq {
     return rc;
   }
 
-  bool sleepIfIdle(bool canSleep, uint32_t obs, bool rxPending)
+  bool sleepIfIdle(bool canSleep, uint32_t obs, bool rxPending, uint32_t replyUs)
   {
     Slot &s = slot();
     return wake.waitIfIdle(
@@ -297,7 +298,13 @@ struct PianoBtUartIrq {
           return ok;
         },
         [&] { return s.seVa && (mmioRd(s.seVa + kRxFifoStatus) & kRxWordsMask); },
-        [&] { return assert_wait(static_cast<event_t>(wakeEvent), THREAD_UNINT) == THREAD_WAITING; },
+        [&] {
+          const auto event = static_cast<event_t>(wakeEvent);
+          // XNU osfmk/kern/waitq.c arms a timer only for a nonzero deadline.
+          uint64_t deadline = 0;
+          if (replyUs) clock_interval_to_deadline(replyUs, kMicrosecondScale, &deadline);
+          return assert_wait_deadline(event, THREAD_UNINT, deadline) == THREAD_WAITING;
+        },
         [&] { IOLockUnlock(wakeLock); },
         [&] { thread_block(THREAD_CONTINUE_NULL); },
         [&] { IOLockLock(wakeLock); },

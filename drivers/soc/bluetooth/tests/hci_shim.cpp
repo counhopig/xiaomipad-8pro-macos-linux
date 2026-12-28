@@ -177,6 +177,9 @@ static void testLeOwnAddressSanitization()
   assert(toCtrl[4][4 + 12] == 0x02);
   assert(toCtrl[5][4 + 1] == 0x00);
   toCtrl.clear();
+  // Retire the direct scan parameters before the later ordinary Reset.
+  const uint8_t scanReply[] = {4, 14, 4, 1, 0x41, 0x20, 0x12};
+  assert(shim.forwardRealRx(scanReply, sizeof scanReply, [](const uint8_t *, size_t n) { return n; }) == sizeof scanReply);
 
   // Pre-set 0x2035 before set creation is cached locally with synthetic CC, then replayed after 0x2036 succeeds.
   txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xc1, 0x11, 0x22, 0x33, 0x44, 0xc5});
@@ -818,7 +821,7 @@ static void testLeEventMaskAndLinkReadySynthesis()
   const uint8_t vscEv[] = {0x04, 0x0e, 0x04, 0x01, 0x01, 0xfc, 0x00};
   streamOut.clear();
   assert(shim.forwardRealRx(part1, sizeof(part1), pushOut) == sizeof(part1));
-  assert(shim.rxFramer.pos == sizeof(part1));
+  assert(shim.replyHoldLen == sizeof(part1) && streamOut.empty());
   assert(shim.enqueueRx(vscEv, sizeof(vscEv)));
   const size_t stoppedAt = shim.forwardRealRx(restAndNext, sizeof(restAndNext), pushOut);
   assert(stoppedAt == 3u && shim.rxFramer.pos == 0u);
@@ -940,6 +943,7 @@ static void testSrsAtomicScanTranslation()
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x41, 0x20, 0x08, 0x00, 0x00, 0x01, 0x00, 0xe0, 0x01, 0x30, 0x00}));
   assert(shim.txPending());
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Feed an interleaved unrelated Command Complete (0x0c01), an Extended Adv Report (0x3e/0x0d),
   // an ACL packet, AND the 0x2041 Command Complete — split 1 byte at a time with 1-byte deliver backpressure!
@@ -958,7 +962,7 @@ static void testSrsAtomicScanTranslation()
       return 1;  // 1-byte short write stress test
     });
     pos += took;
-    // If flushScanHeld paused on short write, call again with remaining bytes
+    // If drainHeldRx paused on short write, call again with remaining bytes
     if (took == 0) {
       (void)shim.forwardRealRx(rxBurst.data() + pos, rxBurst.size() - pos, [&](const uint8_t *p, size_t n) -> size_t {
         if (n == 0) return 0;
@@ -970,12 +974,14 @@ static void testSrsAtomicScanTranslation()
   assert(rxOut.size() == 7u + 8u + 7u);  // all 3 unrelated packets intact, 0x2041 CC suppressed
   assert(std::memcmp(rxOut.data(), rxBurst.data(), rxOut.size()) == 0);
   assert(shim.rxAvailable() == 0u);  // not done yet; 0x2042 staged
+  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork());
 
   // Step 2: pullFrame emits staged 0x2042 (enable=1, fdup=1), STILL holding queued 0x1001!
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u);
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00}));
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Feed 0x2042 Command Complete followed back-to-back by another ExtAdvReport
   const uint8_t cc2042AndAdv[] = {
@@ -996,6 +1002,7 @@ static void testSrsAtomicScanTranslation()
     return n;
   });
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x01}));
+  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
   // Trailing ExtAdvReport passes cleanly afterward
   rxOut.clear();
   assert(shim.forwardRealRx(cc2042AndAdv + c1, sizeof(cc2042AndAdv) - c1, [&](const uint8_t *p, size_t n) {
@@ -1135,6 +1142,900 @@ static void testSrsAtomicScanTranslation()
   });
   assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x06, 0x01, 0xd0, 0xfd, 0x00, 0x04, 0x39}));
   assert(!shim.leScanActive && !shim.txPending());
+
+  // 6. _BCM_OlympicLESetScanEnable (0xfe29) -> one 0x2042, which leaves the parameters as 0x2041 set them -> its own reply.
+  for (const bool on : {true, false}) {
+    toCtrl.clear();
+    txIn.push({0x01, 0x29, 0xfe, 0x09, uint8_t(on ? 0x43 : 0x00), 0x02, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00});
+    drainAllTx(shim, txIn, toCtrl, toHost);
+    assert(toCtrl.size() == 1u);
+    assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x42, 0x20, 0x06, on, on, 0x00, 0x00, 0x00, 0x00}));
+    assert(shim.forwardRealRx(cc2042Ok, sizeof(cc2042Ok), [](const uint8_t *, size_t n) { return n; }) == 7u);
+    rxOut.clear();
+    shim.drainRx([&](const uint8_t *p, size_t n) {
+      rxOut.insert(rxOut.end(), p, p + n);
+      return n;
+    });
+    assert((rxOut == std::vector<uint8_t>{0x04, 0x0e, 0x04, 0x01, 0x29, 0xfe, 0x00}));
+    assert(shim.leScanActive == on && !shim.txPending());
+  }
+}
+
+static void testMissingScanReply()
+{
+  PianoBtHciShim shim;
+  Fifo in;
+  in.push({1, 0x29, 0xfe, 9, 0x43, 2, 1, 0, 1, 0, 0, 0, 0, 1, 3, 0x0c, 0});
+  auto take = [&](uint8_t *p, uint32_t n) { return in.take(p, n); };
+  assert(shim.pullFrame(take) == 1 && shim.txBuf[1] == 0x42);
+  shim.consumeForwarded(700);
+  const uint64_t end = 700 + shim.kReplyTimeoutUs;
+  for (unsigned i = 0; i < 100001; ++i) {
+    assert(!shim.expireReply(700 + i) && !shim.pullFrame(take));
+    assert(in.pos == 13 && !shim.hasTxWork(true));
+  }
+  assert(shim.replyWaitUs(end - 1) == 1 && !shim.expireReply(end - 1));
+  // A split unrelated event must survive both expiry and Reset under TTY backpressure.
+  const uint8_t event[] = {4, 0x10, 1, 0};
+  auto blocked = [](const uint8_t *, size_t) -> size_t { return 0; };
+  assert(shim.forwardRealRx(event, 1, blocked) == 1);
+  assert(shim.expireReply(end) && !shim.expireReply(end + 1));
+  // The H4 indicator alone could still begin the stale CC. Do not emit it.
+  assert(shim.drainHeldRx(blocked) && shim.rxFramer.pos == 0);
+  assert(!shim.replyWaitUs(end) && shim.hasTxWork(true));
+  assert(shim.pullFrame(take) == 1 && shim.txHave == 4 && in.pos == in.bytes.size());
+  assert(!std::memcmp(shim.txBuf, in.bytes.data() + 13, 4));
+  shim.consumeForwarded(end);
+  assert(!shim.txPending());
+  std::vector<uint8_t> rx;
+  auto accept = [&](const uint8_t *p, size_t n) { rx.insert(rx.end(), p, p + n); return n; };
+  shim.drainRx(accept);
+  assert(shim.forwardRealRx(event + 1, 1, blocked) == 1);
+  assert(!shim.drainHeldRx(blocked) && shim.drainHeldRx(accept));
+  assert(shim.forwardRealRx(event + 2, 2, accept) == 2);
+  assert((rx == std::vector<uint8_t>{4, 0x0e, 4, 1, 0x29, 0xfe, 3, 4, 0x10, 1, 0}));
+}
+
+// Use physical commands and actual H4 bytes for both translation paths. The
+// controller has no transaction ID to distinguish a delayed reply from a new one.
+struct TimeoutFixture {
+  PianoBtHciShim shim;
+  Fifo in;
+  std::vector<uint8_t> out;
+  static constexpr uint64_t end = 123 + PianoBtHciShim::kReplyTimeoutUs;
+  int pull() { return shim.pullFrame([&](uint8_t *p, uint32_t n) { return in.take(p, n); }); }
+  void send(uint8_t op)
+  {
+    assert(pull() == 1 && shim.txBuf[1] == op);
+    shim.consumeForwarded(123);
+  }
+  void receive(const uint8_t *p, size_t len)
+  {
+    for (size_t i = 0; i < len; ++i) {
+      assert(shim.forwardRealRx(p + i, 1, [&](const uint8_t *b, size_t n) {
+        out.insert(out.end(), b, b + n);
+        return n;
+      }) == 1);
+    }
+  }
+  void drain(size_t budget = 4096)
+  {
+    shim.drainRx([&](const uint8_t *p, size_t n) {
+      if (n > budget) n = budget;
+      out.insert(out.end(), p, p + n);
+      budget -= n;
+      return n;
+    });
+  }
+  void scan() { in.push({1, 0x29, 0xfe, 9, 1, 2, 1, 0, 1, 0, 0, 0, 0}); }
+  void direct(bool address)
+  {
+    if (address) {
+      shim.advSetCreatedMask |= 4;
+      in.push({1, 0x35, 0x20, 7, 2, 1, 2, 3, 4, 5, 6});
+    } else {
+      in.push({1, 0x42, 0x20, 6, 0, 0, 0, 0, 0, 0});
+    }
+  }
+  void start(bool address)
+  {
+    if (!address) {
+      scan();
+      send(0x42);
+      return;
+    }
+    in.push({1, 0x35, 0x20, 7, 2, 1, 2, 3, 4, 5, 6});
+    assert(pull() == 2);
+    drain();
+    out.clear();
+    uint8_t params[29] = {1, 0x36, 0x20, 25, 2};
+    params[14] = 1;
+    in.push(params, sizeof(params));
+    send(0x36);
+    const uint8_t ok[] = {4, 0x0e, 5, 1, 0x36, 0x20, 0, 4};
+    receive(ok, sizeof(ok));
+    send(0x35);
+    assert(out.empty() && shim.advRandReplayed == 1);
+  }
+};
+
+struct ParameterFixture : TimeoutFixture {
+  uint8_t op;
+  explicit ParameterFixture(uint8_t opcode) : op(opcode) {}
+
+  void command(bool direct = false)
+  {
+    if (op == 0x41) {
+      if (direct) in.push({1, 0x41, 0x20, 8, 0, 0, 1, 1, 16, 0, 16, 0});
+      else in.push({1, 0xd0, 0xfd, 11, 4, 1, 1, 0, 0, 0, 0, 16, 0, 16, 0});
+    } else {
+      uint8_t params[31] = {1, op, 0x20, uint8_t(op == 0x36 ? 25 : 27), uint8_t(direct ? 16 : 2)};
+      in.push(params, 4 + params[3]);
+    }
+  }
+
+  std::vector<uint8_t> reply(bool cs, uint8_t status) const
+  {
+    if (cs) return {4, 15, 4, status, 1, op, 0x20};
+    if (op == 0x41) return {4, 14, 4, 1, op, 0x20, status};
+    return {4, 14, 5, 1, op, 0x20, status, 0xf9};
+  }
+
+  void finish(std::vector<uint8_t> expected, bool cs)
+  {
+    if (op == 0x41) {
+      if (!cs) {
+        send(0x42);
+        assert(shim.replyWaitUs(123) == shim.kReplyTimeoutUs);
+        const uint8_t enabled[] = {4, 14, 4, 1, 0x42, 0x20, 0};
+        receive(enabled, sizeof enabled);
+      }
+      drain();
+      expected.insert(expected.end(), {4, 14, 6, 1, 0xd0, 0xfd, uint8_t(cs ? 12 : 0), 4, 1});
+    } else {
+      const auto event = reply(cs, cs ? 12 : 0);
+      expected.insert(expected.end(), event.begin(), event.end());
+      assert(shim.advSetCreatedMask == (cs ? 0 : 4));
+    }
+    assert(out == expected && !shim.txPending() && !shim.fencedOpcode());
+  }
+};
+
+static void testParameterBacklog()
+{
+  for (uint8_t op : {0x41, 0x36, 0x7f})
+  for (bool cs : {false, true})
+  for (bool late : {false, true})
+  for (size_t used : {0, 1022, 1024}) {
+    const auto event = ParameterFixture(op).reply(cs, cs ? 12 : 0);
+    for (size_t bytes = 0; bytes <= event.size(); ++bytes) {
+      ParameterFixture f(op);
+      f.command();
+      f.send(op);
+      if (late) {
+        assert(f.shim.expireReply(f.end));
+        f.drain();
+        f.out.clear();
+        f.command();
+        assert(!f.pull() && f.shim.heldLen);
+      }
+      std::vector<uint8_t> expected(used, 0x55);
+      assert(f.shim.enqueueRx(expected.data(), used));
+      std::vector<uint8_t> raw = {2, 1, 0, 7, 0, 4, 14, 4, 1, op, 0x20, 12};
+      expected.insert(expected.end(), raw.begin(), raw.end());
+      raw.insert(raw.end(), event.begin(), event.begin() + bytes);
+      sm8750bt::H4Decoder decoder;
+      decoder.feed(raw.data(), raw.size(), [&](uint8_t type, const uint8_t *p, size_t n) {
+        if (type == sm8750bt::kH4Event) f.shim.observeControllerEvent(p, n);
+      });
+      auto blocked = [](const uint8_t *, size_t) -> size_t { return 0; };
+      if (!f.shim.canDrainRx()) assert(!f.shim.forwardRealRx(raw.data(), raw.size(), blocked));
+      const uint64_t deadline = late ? f.shim.kReplyTimeoutUs : f.end;
+      assert(!f.shim.expireReply(deadline - 1));
+      if (bytes < event.size()) {
+        assert(f.shim.replyWaitUs(deadline - 1) == 1);
+        assert(f.shim.expireReply(deadline) && f.shim.recoveryFailed() == late);
+        if (!late) {
+          f.drain();
+          assert(f.out.size() == used + (op == 0x41 ? 9 : 7) && f.out[used + 6] == 3);
+        }
+        continue;
+      }
+      assert(!f.shim.replyWaitUs(deadline) && !f.shim.expireReply(deadline + 1));
+      assert(!f.shim.recoveryFailed() && !f.shim.hasTxWork() && !f.shim.advSetCreatedMask);
+      f.drain();
+      f.receive(raw.data(), raw.size());
+      if (late) {
+        assert(f.out == expected && f.shim.hasTxWork() && !f.shim.advSetCreatedMask);
+        f.send(op);
+        const auto fresh = f.reply(false, 0);
+        f.receive(fresh.data(), fresh.size());
+      }
+      f.finish(expected, cs && !late);
+    }
+  }
+}
+
+static void testDirectParameterHandoff()
+{
+  for (uint8_t op : {0x36, 0x7f}) {
+    ParameterFixture f(op);
+    f.command();
+    f.send(op);
+    // A status-only success lacks TX power. A short rejection is valid.
+    uint8_t shortCC[] = {4, 14, 4, 1, op, 0x20, 0};
+    f.shim.observeControllerEvent(shortCC + 1, sizeof shortCC - 1);
+    assert(f.shim.replyWaitUs(f.end - 1) == 1);
+    shortCC[6] = 12;
+    f.shim.observeControllerEvent(shortCC + 1, sizeof shortCC - 1);
+    assert(!f.shim.expireReply(f.end));
+    f.receive(shortCC, sizeof shortCC);
+    assert(!f.shim.txPending() && f.out == std::vector<uint8_t>(shortCC, shortCC + 7));
+  }
+
+  for (uint8_t op : {0x41, 0x36, 0x7f}) {
+    ParameterFixture f(op);
+    f.command(true);
+    f.send(op);
+    f.shim.resetSession();
+    f.command();
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    assert(f.shim.resetPending() && f.shim.heldLen);
+    const uint8_t reset[] = {4, 14, 4, 1, 3, 0x0c, 0};
+    f.receive(reset, sizeof reset);
+    assert(!f.shim.directPending() && f.shim.hasTxWork());
+    f.send(op);
+    f.out.clear();
+    const auto fresh = f.reply(false, 0);
+    f.receive(fresh.data(), fresh.size());
+    f.finish({}, false);
+  }
+
+  for (uint8_t op : {0x41, 0x36, 0x7f})
+  for (bool cs : {false, true}) {
+    const auto old = ParameterFixture(op).reply(cs, 12);
+    for (size_t split = 0; split < old.size(); ++split) {
+      ParameterFixture f(op);
+      f.command(true);
+      f.send(op);
+      f.receive(old.data(), split);
+      f.shim.resetSession();
+      f.command();
+      assert(!f.pull() && f.shim.heldLen);
+      f.shim.observeControllerEvent(old.data() + 1, old.size() - 1);
+      assert(!f.shim.expireReply(f.end) && !f.shim.hasTxWork());
+      f.receive(old.data() + split, old.size() - split);
+      assert(f.out.empty() && f.shim.hasTxWork());
+      f.send(op);
+      const auto fresh = f.reply(false, 0);
+      f.receive(fresh.data(), fresh.size());
+      f.finish({}, false);
+    }
+  }
+}
+
+enum class BacklogCase { Active, LateTranslation, LateDirect };
+
+static void checkReplyBehindAcl(BacklogCase mode, bool address, bool cs, size_t used, size_t bytes)
+{
+  TimeoutFixture f;
+  const uint8_t op = address ? 0x35 : 0x42;
+  const bool late = mode != BacklogCase::Active;
+  if (mode == BacklogCase::LateDirect) {
+    f.direct(address);
+    f.send(op);
+    f.shim.resetSession();
+  } else {
+    f.start(address);
+    if (late) {
+      assert(f.shim.expireReply(f.end));
+      f.drain();
+      f.out.clear();
+    }
+  }
+  if (late) {
+    if (address) f.in.push({1, 0x35, 0x20, 7, 2, 6, 5, 4, 3, 2, 1});
+    else f.scan();
+    assert(!f.shim.pullFrame([&](uint8_t *p, uint32_t n) { return f.in.take(p, n); }, f.end));
+    assert(f.shim.heldLen);
+  }
+
+  std::vector<uint8_t> expected(used, 0x55);
+  assert(f.shim.enqueueRx(expected.data(), used));
+  // The ACL payload itself looks like a complete matching CC.
+  std::vector<uint8_t> raw = {2, 1, 0, 7, 0, 4, 14, 4, 1, op, 0x20, 0};
+  expected.insert(expected.end(), raw.begin(), raw.end());
+  const uint8_t cc[] = {4, 14, 4, 1, op, 0x20, 0};
+  const uint8_t status[] = {4, 15, 4, 12, 1, op, 0x20};
+  const uint8_t *reply = cs ? status : cc;
+  raw.insert(raw.end(), reply, reply + bytes);
+  sm8750bt::H4Decoder decoder;
+  for (uint8_t b : raw) {
+    decoder.feed(&b, 1, [&](uint8_t type, const uint8_t *packet, size_t n) {
+      if (type == sm8750bt::kH4Event) f.shim.observeControllerEvent(packet, n);
+    });
+  }
+  f.drain(0);
+  auto blocked = [](const uint8_t *, size_t) -> size_t { return 0; };
+  if (!f.shim.canDrainRx()) assert(!f.shim.forwardRealRx(raw.data(), raw.size(), blocked));
+  const uint64_t deadline = f.end + (late ? f.shim.kReplyTimeoutUs : 0);
+  assert(!f.shim.expireReply(deadline - 1));
+  if (bytes < sizeof cc) {
+    assert(f.shim.replyWaitUs(deadline - 1) == 1);
+    assert(f.shim.expireReply(deadline) && f.shim.recoveryFailed() == late);
+    if (!late) {
+      f.drain();
+      expected.resize(used);
+      expected.insert(expected.end(), {4, 14, 4, 1, uint8_t(address ? 0x36 : 0x29), uint8_t(address ? 0x20 : 0xfe), 3});
+      assert(f.out == expected && f.shim.fencedOpcode() == (0x2000 | op));
+    }
+    return;
+  }
+
+  assert(!f.shim.replyWaitUs(deadline) && !f.shim.expireReply(deadline + 1));
+  assert(!f.shim.recoveryFailed() && !f.shim.hasTxWork() && !f.shim.advSetRandAppliedMask);
+  f.drain();
+  f.receive(raw.data(), raw.size());
+  f.drain();
+  if (late) {
+    assert(f.out == expected && f.shim.hasTxWork() && !f.shim.advSetRandAppliedMask);
+    f.send(op);
+    if (!address) assert(f.shim.replyWaitUs(123) == f.shim.kReplyTimeoutUs);
+    f.receive(cc, sizeof cc);
+    f.drain();
+    expected.insert(expected.end(), {4, 14, 4, 1, uint8_t(address ? 0x35 : 0x29), uint8_t(address ? 0x20 : 0xfe), 0});
+  } else if (address) {
+    expected.insert(expected.end(), {4, 14, 5, 1, 0x36, 0x20, uint8_t(cs ? 12 : 0), 4});
+  } else {
+    expected.insert(expected.end(), {4, 14, 4, 1, 0x29, 0xfe, uint8_t(cs ? 12 : 0)});
+  }
+  assert(f.out == expected && !f.shim.txPending());
+  assert(f.shim.advSetRandAppliedMask == (address && (late || !cs) ? 4 : 0));
+}
+
+static void testRepliesBehindAcl()
+{
+  for (auto mode : {BacklogCase::Active, BacklogCase::LateTranslation, BacklogCase::LateDirect})
+    for (bool address : {false, true})
+      for (bool cs : {false, true})
+        for (size_t used : {0, 1022, 1024})
+          for (size_t bytes = 0; bytes <= 7; ++bytes)
+            checkReplyBehindAcl(mode, address, cs, used, bytes);
+
+  // A direct send owns the first CC even if a translation shares its opcode.
+  TimeoutFixture f;
+  f.direct(false);
+  f.send(0x42);
+  f.start(false);
+  const uint8_t cc[] = {14, 4, 1, 0x42, 0x20, 0};
+  f.shim.observeControllerEvent(cc, sizeof cc);
+  assert(f.shim.replyWaitUs(f.end - 1) == 1);
+  f.shim.observeControllerEvent(cc, sizeof cc);
+  f.shim.resetSession();
+  f.scan();
+  assert(!f.pull() && f.shim.heldLen && !f.shim.expireReply(f.end + 1));
+  const uint8_t replies[] = {4, 14, 4, 1, 0x42, 0x20, 0, 4, 14, 4, 1, 0x42, 0x20, 0};
+  f.receive(replies, 7);
+  assert(!f.shim.hasTxWork() && !f.shim.expireReply(f.end + 1));
+  f.receive(replies + 7, 7);
+  assert(f.out.empty() && f.shim.hasTxWork());
+}
+
+static void testLateTranslatedReplies()
+{
+  for (bool address : {false, true}) for (bool cs : {false, true}) for (size_t split = 0; split < 7; ++split) {
+    TimeoutFixture f;
+    f.start(address);
+    const uint8_t op = address ? 0x35 : 0x42;
+    const uint8_t cc[] = {4, 0x0e, 4, 1, op, 0x20, 0};
+    const uint8_t status[] = {4, 0x0f, 4, 0x0c, 1, op, 0x20};
+    const uint8_t *late = cs ? status : cc;
+    f.receive(late, split);
+    f.in.push({1, 3, 0x0c, 0});
+    if (address) {
+      // Re-create the advertising set so the next address is a real FIFO entry.
+      const uint8_t params[29] = {1, 0x36, 0x20, 25, 2};
+      f.in.push(params, sizeof(params));
+      f.in.push({1, 0x35, 0x20, 7, 2, 6, 5, 4, 3, 2, 1});
+    } else {
+      f.scan();
+    }
+    assert(f.shim.expireReply(f.end));
+    f.drain();
+    assert((f.out == std::vector<uint8_t>{4, 0x0e, 4, 1, uint8_t(address ? 0x36 : 0x29),
+                                          uint8_t(address ? 0x20 : 0xfe), 3}));
+    f.out.clear();
+    f.send(3);
+    const size_t queued = f.in.pos;
+    assert(!f.pull() && !f.shim.hasTxWork(true) && f.in.pos == queued);
+    f.receive(late + split, 7 - split);
+    f.drain();
+    assert(f.out.empty() && !f.shim.pendingSetRandCount && !f.shim.leScanActive);
+    assert(!f.pull() && !f.shim.hasTxWork(true) && f.in.pos == queued);
+    const uint8_t reset[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+    f.receive(reset, 6);
+    assert(!f.pull());
+    f.receive(reset + 6, 1);
+    assert(f.out == std::vector<uint8_t>(reset, reset + 7));
+    f.out.clear();
+    assert(f.shim.hasTxWork(true));
+    if (address) {
+      assert(!f.shim.advSetCreatedMask && !f.shim.advSetRandAppliedMask);
+      f.send(0x36);
+      const uint8_t created[] = {4, 0x0e, 5, 1, 0x36, 0x20, 0, 4};
+      f.receive(created, sizeof(created));
+      assert(f.out == std::vector<uint8_t>(created, created + 8));
+      f.out.clear();
+    }
+    f.send(op);
+    assert(f.shim.pendingSetRandCount == unsigned(address));
+    f.receive(cc, 7);
+    f.drain();
+    assert(!f.shim.pendingSetRandCount && !f.shim.txPending());
+    assert((f.out == std::vector<uint8_t>{4, 0x0e, 4, 1, uint8_t(address ? 0x35 : 0x29),
+                                          uint8_t(address ? 0x20 : 0xfe), 0}));
+    assert(f.shim.leScanActive == !address && !f.pull());
+    if (address) {
+      const uint8_t fresh[] = {6, 5, 4, 3, 2, 1};
+      assert(f.shim.advSetRandAppliedMask == (1u << 2));
+      assert(!std::memcmp(f.shim.advSetRandAddr[2], fresh, sizeof(fresh)));
+    }
+  }
+}
+
+static void testRecoveryBoundaries()
+{
+  const uint8_t late[] = {4, 0x0e, 4, 1, 0x42, 0x20, 0};
+  const uint8_t reset[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  const uint8_t failed[] = {4, 0x0e, 4, 1, 3, 0x0c, 3};
+  for (bool early : {false, true}) {
+    TimeoutFixture f;
+    f.start(false);
+    assert(f.shim.expireReply(f.end));
+    f.drain();
+    f.out.clear();
+    if (early) f.receive(late, sizeof(late));
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    if (!early) {
+      f.in.push({1, 3, 0x0c, 0});
+      assert(!f.pull());
+      f.receive(failed, sizeof(failed));
+      assert(f.out == std::vector<uint8_t>(failed, failed + 7));
+      f.out.clear();
+      f.send(3);
+    }
+    f.scan();
+    assert(!f.pull() && !f.shim.hasTxWork(true));
+    f.receive(reset, sizeof(reset));
+    assert(f.out == std::vector<uint8_t>(reset, reset + 7));
+    f.send(0x42);
+  }
+  // If the host did not request Reset, a single late reply drains the old
+  // command. Its successor must survive intact even with an empty host FIFO.
+  TimeoutFixture f;
+  f.start(false);
+  assert(f.shim.expireReply(f.end));
+  f.drain();
+  f.out.clear();
+  f.scan();
+  assert(!f.pull() && f.shim.txPending() && !f.shim.hasTxWork());
+  assert(f.shim.hasTxWork(true));  // more host bytes may contain Reset
+  f.receive(late, sizeof(late));
+  assert(f.out.empty() && f.shim.hasTxWork());
+  f.send(0x42);
+  assert(f.shim.expireReply(f.end));
+  f.drain();
+  f.out.clear();
+  f.in.push({1, 3, 0x0c, 0});
+  f.send(3);
+  f.receive(late, 5);
+  f.shim.resetSession();
+  f.scan();
+  f.receive(late + 5, 2);
+  assert(f.out.empty() && !f.pull());
+  f.receive(reset, sizeof(reset));
+  f.send(0x42);
+}
+
+static void testCloseWhileOnWire()
+{
+  for (bool direct : {false, true}) for (uint8_t error : {0, 0x0c})
+  for (bool address : {false, true}) for (bool cs : {false, true}) for (size_t split = 0; split < 7; ++split) {
+    TimeoutFixture f;
+    const uint8_t op = address ? 0x35 : 0x42;
+    if (direct) {
+      f.direct(address);
+      f.send(op);
+    } else {
+      f.start(address);
+    }
+    const uint8_t cc[] = {4, 0x0e, 4, 1, op, 0x20, error};
+    const uint8_t status[] = {4, 0x0f, 4, error, 1, op, 0x20};
+    const uint8_t *late = cs ? status : cc;
+    f.receive(late, split);
+    assert(f.out.empty());
+    f.shim.resetSession();  // BlueTool closes before expiry. The radio stays up.
+    assert(!f.shim.txPending() && !f.shim.replyWaitUs(124));
+    if (address) f.in.push({1, 0x35, 0x20, 7, 2, 6, 5, 4, 3, 2, 1});
+    else f.scan();
+    assert(!f.pull() && !f.shim.pendingSetRandCount);
+    f.receive(late + split, 7 - split);
+    f.drain();
+    assert(f.out.empty() && !f.shim.advSetRandAppliedMask && !f.shim.leScanActive);
+    assert(f.shim.hasTxWork());
+    f.send(op);
+    assert(f.shim.pendingSetRandCount == unsigned(address));
+    const uint8_t failed[] = {4, 0x0e, 4, 1, op, 0x20, 0x0c};
+    f.receive(failed, 7);
+    f.drain();
+    assert((f.out == std::vector<uint8_t>{4, 0x0e, 4, 1, uint8_t(address ? 0x35 : 0x29),
+                                          uint8_t(address ? 0x20 : 0xfe), 0x0c}));
+    assert(!f.shim.advSetRandAppliedMask && !f.shim.pendingSetRandCount && !f.shim.leScanActive);
+    assert(!f.shim.txPending());
+  }
+  // A close between preparation and UART submission has no wire reply to drain.
+  TimeoutFixture f;
+  f.scan();
+  assert(f.pull() == 1);
+  f.shim.resetSession();
+  f.scan();
+  f.send(0x42);
+}
+
+static void testDirectReplyOwnership()
+{
+  const uint8_t addr[] = {4, 0x0e, 4, 1, 0x35, 0x20, 0};
+  const uint8_t scan[] = {4, 0x0f, 4, 0x0c, 1, 0x42, 0x20};
+  const uint8_t reset[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  for (bool address : {false, true}) {
+    TimeoutFixture f;
+    f.direct(address);
+    assert(f.pull() == 1);  // prepared but never submitted
+    f.shim.resetSession();
+    f.direct(address);
+    f.send(address ? 0x35 : 0x42);
+    const uint8_t *event = address ? addr : scan;
+    f.receive(event, 7);
+    assert(f.out == std::vector<uint8_t>(event, event + 7));
+    f.shim.resetSession();  // already answered, no fence
+    f.scan();
+    f.send(0x42);
+  }
+  for (bool recover : {false, true}) {
+    TimeoutFixture f;
+    for (bool address : {true, false, true}) {
+      f.direct(address);
+      f.send(address ? 0x35 : 0x42);
+    }
+    assert(f.shim.pendingSetRandCount == 2);
+    f.shim.resetSession();
+    f.receive(addr, sizeof addr);
+    f.receive(scan, 6);
+    f.shim.resetSession();
+    f.receive(scan + 6, 1);
+    f.direct(true);
+    assert(!f.pull() && !f.shim.pendingSetRandCount && f.out.empty());
+    if (recover) {
+      f.in.push({1, 3, 0x0c, 0});
+      f.send(3);
+      assert(!f.pull());
+      f.receive(reset, sizeof reset);
+      assert(f.out == std::vector<uint8_t>(reset, reset + 7));
+      assert(f.pull() == 2 && !f.shim.pendingSetRandCount);  // set removed, cache locally
+    } else {
+      f.receive(addr, sizeof addr);
+      assert(f.out.empty() && !f.shim.advSetRandAppliedMask);
+      f.send(0x35);
+      assert(f.shim.pendingSetRandCount == 1);
+    }
+  }
+}
+
+static void testOrdinaryResetHandoff()
+{
+  const uint8_t cc[] = {4, 14, 4, 1, 3, 0x0c, 0};
+  const uint8_t cs[] = {4, 15, 4, 12, 1, 3, 0x0c};
+  const uint8_t pending[] = {4, 15, 4, 0, 1, 3, 0x0c};
+  for (const uint8_t *event : {cc, cs, pending}) for (size_t split = 0; split < 7; ++split) {
+    TimeoutFixture f;
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    f.receive(event, split);
+    f.shim.resetSession();
+    f.receive(event + split, 7 - split);
+    if (event == pending) f.receive(cc, sizeof cc);
+    f.drain();
+    assert(f.out.empty() && !f.shim.rxFramer.pos);
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    f.receive(cc, sizeof cc);
+    assert(f.out == std::vector<uint8_t>(cc, cc + 7));
+  }
+
+  const struct { int count; bool withStatus; } cases[] = {{1, false}, {2, false}, {1, true}};
+  for (uint8_t op : {0x41, 0x42, 0x35, 0x36, 0x7f})
+  for (bool blocked : {false, true}) for (const auto [count, withStatus] : cases) {
+    ParameterFixture f(op);
+    for (int i = 0; i < count; ++i) {
+      f.in.push({1, 3, 0x0c, 0});
+      f.send(3);
+    }
+    f.shim.resetSession();
+    if (op == 0x42 || op == 0x35) f.direct(op == 0x35);
+    else f.command(true);
+    f.send(op);
+    f.shim.resetSession();
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    const uint8_t error[] = {4, 14, 4, 1, op, 0x20, 12};
+    std::vector<uint8_t> raw, expected;
+    if (blocked) {
+      raw = expected = {2, 1, 0, 1, 0, 7};
+      assert(!f.shim.forwardRealRx(raw.data(), raw.size(), [](const uint8_t *, size_t) { return 0; }));
+    }
+    auto event = [&](const uint8_t *p) {
+      f.shim.observeControllerEvent(p + 1, 6);
+      if (blocked) raw.insert(raw.end(), p, p + 7);
+      else f.receive(p, 7);
+    };
+    for (int i = 0; i < count; ++i) {
+      if (withStatus) event(pending);
+      event(cc);
+      assert(f.shim.replyWaitUs(123) == f.shim.kReplyTimeoutUs);
+      assert(f.shim.fencedOpcode() == (0x2000 | op) && f.shim.resetPending() && f.out.empty());
+    }
+    event(error);
+    assert(f.shim.replyWaitUs(123) && f.out.empty());
+    event(cc);
+    assert(!f.shim.replyWaitUs(123) && !f.shim.expireReply(f.end));
+    if (blocked) {
+      assert(f.shim.resetPending() && f.shim.fencedOpcode());
+      f.receive(raw.data(), raw.size());
+    }
+    f.drain();
+    expected.insert(expected.end(), cc, cc + 7);
+    assert(f.out == expected && !f.shim.resetPending() && !f.shim.fencedOpcode());
+  }
+}
+
+static void testOrphanReset()
+{
+  const uint8_t late[] = {4, 0x0e, 4, 1, 0x42, 0x20, 0};
+  const uint8_t success[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  const uint8_t own[] = {4, 0x0e, 4, 1, 3, 0x0c, 3};
+  for (bool drained : {false, true}) for (bool cs : {false, true})
+  for (uint8_t error : {0, 0x0c}) for (size_t split = 0; split < 7; ++split) {
+    TimeoutFixture f;
+    f.start(false);
+    assert(f.shim.expireReply(f.end));
+    f.drain();
+    f.out.clear();
+    if (drained) f.receive(late, sizeof late);
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    const uint8_t cc[] = {4, 0x0e, 4, 1, 3, 0x0c, error};
+    const uint8_t status[] = {4, 0x0f, 4, error, 1, 3, 0x0c};
+    const uint8_t *event = cs ? status : cc;
+    f.receive(event, split);
+    assert(f.out.empty());
+    f.shim.resetSession();
+    f.in.push({1, 3, 0x0c, 0});
+    assert(!f.pull());
+    f.receive(event + split, 7 - split);
+    f.drain();
+    assert(f.out.empty() && !f.shim.hasDrainableRx() && !f.shim.rxFramer.pos);
+    if (cs && error) {
+      assert(f.shim.recoveryFailed() && !f.pull());
+      continue;
+    }
+    if (cs) {
+      assert(!f.pull() && f.shim.replyWaitUs(124));
+      f.receive(success, sizeof success);
+      assert(f.out.empty());
+    }
+    f.send(3);
+    f.receive(own, sizeof own);
+    assert(f.out == std::vector<uint8_t>(own, own + sizeof own));
+  }
+  // UART has already buffered the entire event. The old TTY can also
+  // close during a short write, leaving an undelivered suffix in replyFlush.
+  for (size_t accepted = 0; accepted < sizeof success; ++accepted) {
+    TimeoutFixture f;
+    f.start(false);
+    f.shim.resetSession();
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    f.shim.observeControllerEvent(success + 1, sizeof success - 1);
+    assert(!f.shim.expireReply(f.end + 1) && !f.shim.replyWaitUs(124));
+    assert(f.shim.forwardRealRx(success, sizeof success, [&](const uint8_t *, size_t n) {
+      assert(n == sizeof success);
+      return accepted;
+    }) == sizeof success);
+    assert(!f.shim.hasTxWork(true));
+    f.shim.resetSession();
+    f.in.push({1, 3, 0x0c, 0});
+    f.send(3);
+    f.receive(own, sizeof own);
+    assert(f.out == std::vector<uint8_t>(own, own + sizeof own));
+  }
+}
+
+static void testResetBehindFrames()
+{
+  const uint8_t acl[] = {2, 1, 0, 4, 0, 1, 3, 0x0c, 0};  // Reset bytes inside a payload
+  const uint8_t version[] = {1, 1, 0x10, 0};
+  const uint8_t reset[] = {1, 3, 0x0c, 0};
+  const uint8_t cc[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  for (bool address : {false, true}) for (unsigned mask = 1; mask < 8; ++mask) for (uint32_t cap : {1, 2, 64}) {
+    TimeoutFixture f;
+    f.start(address);
+    assert(f.shim.expireReply(f.end));
+    f.drain();
+    f.out.clear();
+    if (mask & 1) {
+      if (address) f.in.push({1, 0x35, 0x20, 7, 2, 6, 5, 4, 3, 2, 1});
+      else f.scan();
+    }
+    if (mask & 2) f.in.push(acl, sizeof acl);
+    if (mask & 4) f.in.push(version, sizeof version);
+    f.in.push(reset, sizeof reset);
+    const size_t afterReset = f.in.bytes.size();
+    f.in.push(version, sizeof version);
+    unsigned seen = 0;
+    for (unsigned i = 0; i < 32 && !(seen & 8); ++i) {
+      const int action = f.shim.pullFrame([&](uint8_t *p, uint32_t n) {
+        return f.in.take(p, n < cap ? n : cap);
+      }, f.end + i);
+      if (!action) {
+        assert(f.shim.hasTxWork(f.in.pos < f.in.bytes.size()));
+        continue;
+      }
+      assert(action == 1 && !f.shim.pendingSetRandCount);
+      auto matches = [&](const uint8_t *p, size_t n) {
+        return f.shim.txHave == n && !std::memcmp(f.shim.txBuf, p, n);
+      };
+      if (matches(acl, sizeof acl)) seen |= 2;
+      else if (matches(version, sizeof version)) seen |= 4;
+      else {
+        assert(matches(reset, sizeof reset));
+        seen |= 8;
+      }
+      f.shim.consumeForwarded(f.end + i);
+    }
+    assert(seen == ((mask & 6) | 8) && f.in.pos == afterReset);
+    assert(!f.pull() && f.in.pos == afterReset && !f.shim.hasTxWork(true));
+    f.receive(cc, sizeof cc);
+    assert(f.out == std::vector<uint8_t>(cc, cc + sizeof cc));
+    f.out.clear();
+    if (mask & 1) {
+      if (address) {
+        // Reset removed the set, so this must take the ordinary cache path.
+        assert(f.pull() == 2 && !f.shim.pendingSetRandCount);
+        f.drain();
+        assert(f.shim.advSetRandCachedMask == 4 && f.shim.advSetRandAddr[2][0] == 6);
+      } else {
+        f.send(0x42);
+        const uint8_t reply[] = {4, 0x0e, 4, 1, 0x42, 0x20, 0};
+        f.receive(reply, sizeof reply);
+        f.drain();
+        assert((f.out == std::vector<uint8_t>{4, 0x0e, 4, 1, 0x29, 0xfe, 0}));
+      }
+    }
+    f.send(1);
+    assert(!f.pull() && !f.shim.txPending());
+  }
+}
+
+static void testRecoveryBackpressure()
+{
+  TimeoutFixture f;
+  f.start(false);
+  assert(f.shim.expireReply(f.end));
+  f.drain();
+  f.out.clear();
+  // A second retry beyond the single returned credit cannot block Reset
+  // or overwrite an undelivered completion. Exercise the longest H4 command.
+  uint8_t srs[259] = {1, 0xd0, 0xfd, 255, 4, 0x39};
+  f.in.push(srs, sizeof srs);
+  assert(!f.pull());
+  std::vector<uint8_t> full(f.shim.kRxBufBytes, 0x5a);
+  assert(f.shim.enqueueRx(full.data(), full.size()));
+  f.scan();
+  f.in.push({1, 3, 0x0c, 0});
+  assert(f.pull() == 2 && !f.pull());
+  f.drain();
+  full.insert(full.end(), {4, 0x0e, 6, 1, 0xd0, 0xfd, 3, 4, 0x39});
+  assert(f.out == full);
+  f.send(3);
+  const uint8_t reset[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  f.receive(reset, sizeof reset);
+  f.send(0x42);
+
+  // Cold recovery drops undecided wire bytes. A partial CC from the
+  // powered-off controller must not prefix the next controller's reply.
+  const uint8_t late[] = {4, 0x0e, 4, 1, 0x42, 0x20, 0};
+  f.receive(late, 6);
+  f.shim.resetController();
+  f.out.clear();
+  f.scan();
+  f.send(0x42);
+  f.receive(late, sizeof late);
+  f.drain();
+  assert((f.out == std::vector<uint8_t>{4, 0x0e, 4, 1, 0x29, 0xfe, 0}));
+}
+
+static void testRecoveryDeadline()
+{
+  for (bool close : {false, true}) for (int status : {-1, 0, 12}) {
+    TimeoutFixture f;
+    f.start(false);
+    assert(f.shim.expireReply(f.end));
+    f.drain();
+    f.out.clear();
+    f.in.push({1, 3, 0x0c, 0});
+    assert(f.pull() == 1);
+    f.shim.consumeForwarded(f.end);
+    const uint64_t deadline = f.end + f.shim.kReplyTimeoutUs;
+    assert(f.shim.replyWaitUs(f.end) == f.shim.kReplyTimeoutUs);
+    if (close) f.shim.resetSession();
+    f.scan();
+    if (status >= 0) {
+      const uint8_t cs[] = {4, 0x0f, 4, uint8_t(status), 1, 3, 0x0c};
+      f.receive(cs, sizeof cs);
+    }
+    if (status <= 0) {
+      // Neither an absent event nor a successful CS satisfies Reset's CC.
+      assert(!f.shim.expireReply(deadline - 1) && f.shim.replyWaitUs(deadline - 1) == 1);
+      assert(!f.pull() && f.shim.expireReply(deadline));
+    }
+    assert(f.shim.recoveryFailed() && !f.shim.replyWaitUs(deadline) && !f.pull());
+    f.shim.resetController();
+    assert(!f.shim.recoveryFailed() && !f.shim.staleOpcode);
+    f.in = Fifo{};  // qbt_transport_power_result(false, ...) clears the TTY FIFO
+    f.scan();
+    f.send(0x42);
+  }
+  // A retry without either a late reply or a host Reset cannot wait forever.
+  TimeoutFixture f;
+  f.start(false);
+  f.shim.resetSession();
+  f.scan();
+  assert(!f.pull() && !f.shim.hasTxWork());
+  assert(f.shim.expireReply(f.shim.kReplyTimeoutUs) && f.shim.recoveryFailed());
+}
+
+static void testTimeoutWithFullRx()
+{
+  for (uint16_t hostOp : {0xfe29u, 0x2036u, 0xfdd0u}) for (size_t used : {1022u, 1024u}) {
+    TimeoutFixture f;
+    const bool srs = hostOp == 0xfdd0u;
+    if (srs) {
+      f.in.push({1, 0xd0, 0xfd, 11, 4, 1, 1, 0, 0, 0, 0, 16, 0, 16, 0});
+      f.send(0x41);
+    } else {
+      f.start(hostOp == 0x2036u);
+    }
+    // Wrap the RX ring with a reader taking one byte at a time.
+    std::vector<uint8_t> expected;
+    for (size_t i = 0; i < used / 7; ++i)
+      expected.insert(expected.end(), {4, 0x0e, 4, 1, uint8_t(i), 0xfc, 0});
+    if (used == 1024) {
+      expected[expected.size() - 5] = 6;
+      expected.insert(expected.end(), {4, 1});
+    }
+    assert(expected.size() == used && f.shim.enqueueRx(expected.data(), used));
+    assert(f.shim.expireReply(f.end) && !f.shim.expireReply(f.end + 1));
+    f.drain(0);
+    assert(f.out.empty() && !f.shim.hasTxWork(true));
+    expected.insert(expected.end(), {4, 0x0e, uint8_t(srs ? 6 : 4), 1, uint8_t(hostOp), uint8_t(hostOp >> 8), 3});
+    if (srs) expected.insert(expected.end(), {4, 1});
+    for (size_t i = 0; i < expected.size(); ++i) f.drain(1);
+    assert(f.out == expected && !f.shim.rxAvailable());
+    f.drain();
+    assert(f.out == expected && !f.shim.expireReply(f.end + 2));
+  }
 }
 
 static void testExtAdvSetRandDeferredReplay()
@@ -1164,6 +2065,7 @@ static void testExtAdvSetRandDeferredReplay()
   assert(shim.txPending());
   toHost.clear();
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Interleaved ExtAdvReport + 0x207f Command Complete (Selected_Tx_Power=0x04), 1 byte at a time
   // with 1-byte backpressure.
@@ -1196,13 +2098,14 @@ static void testExtAdvSetRandDeferredReplay()
   assert(toCtrl.size() == 1u);
   assert((toCtrl[0] == std::vector<uint8_t>{0x01, 0x35, 0x20, 0x07, 0x02, 0xc2, 0x11, 0x22, 0x33, 0x44, 0x02}));
   toCtrl.clear();
+  assert(txIn.pos < txIn.bytes.size() && !shim.hasTxWork(true));
 
   // Controller completes 0x2035 (ncmd=3) -> shim releases original 0x207f reply with ncmd=3 and tx_power=0x04.
   const uint8_t cc2035[7] = {0x04, 0x0e, 0x04, 0x03, 0x35, 0x20, 0x00};
   assert(shim.forwardRealRx(cc2035, sizeof(cc2035), [&](const uint8_t *p, size_t n) -> size_t {
     if (!n) return 0;
     toHost.push_back(p[0]);
-    return 1;  // backpressure flushAdvRandHeld
+    return 1;  // backpressure drainHeldRx
   }) == 7u);
   assert(shim.hasReadyWork());
   while (shim.hasReadyWork()) {
@@ -1214,6 +2117,7 @@ static void testExtAdvSetRandDeferredReplay()
   }
   assert((toHost == std::vector<uint8_t>{0x04, 0x0e, 0x05, 0x03, 0x7f, 0x20, 0x00, 0x04}));
   toHost.clear();
+  assert(txIn.pos < txIn.bytes.size() && shim.hasTxWork(true));
 
   // Queued 0x2039 now flows cleanly, and subsequent 0x2035 rotation on created handle 2 forwards directly!
   txIn.push({0x01, 0x35, 0x20, 0x07, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x5f});
@@ -1256,6 +2160,11 @@ static void testExtAdvSetRandDeferredReplay()
   assert(!shim.txPending());
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 1u && (toCtrl[0] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
+  // The direct rotation of set 2 never replied. Only the Reset CC clears it.
+  const uint8_t reset[] = {4, 0x0e, 4, 1, 3, 0x0c, 0};
+  assert(shim.pendingSetRandCount == 1 && shim.replyWaitUs(0));
+  assert(shim.forwardRealRx(reset, sizeof reset, [](const uint8_t *, size_t n) { return n; }) == sizeof reset);
+  assert(!shim.pendingSetRandCount && !shim.replyWaitUs(0));
   toCtrl.clear();
   toHost.clear();
 
@@ -1319,14 +2228,14 @@ static void testExtAdvSetRandDeferredReplay()
   assert(toHost.size() == 8u && !shim.txPending());
   toHost.clear();
 
-  // resetSession() mid-hold must advance rxFramer so the remainder of the interrupted packet stays framed.
+  // Keep the undecided physical reply across close so its tail cannot leak to the next client.
   txIn.push(v1Set4.data(), v1Set4.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
   toCtrl.clear();
-  // Feed first 4 bytes of an 8-byte CC into advRandHold, then close session (resetSession).
+  // Feed first 4 bytes of an 8-byte CC into replyHold, then close session (resetSession).
   assert(shim.forwardRealRx(cc2036Ok, 4u, [](const uint8_t *, size_t n) { return n; }) == 4u);
   shim.resetSession();
-  assert(shim.rxFramer.pos == 4u && shim.rxFramer.total == 8u);
+  assert(shim.replyHoldLen == 4u && shim.rxFramer.pos == 0u);
   // Remaining 4 bytes of interrupted CC + fresh valid 7-byte CC must stay framed cleanly.
   uint8_t tailAndNext[11] = {
       cc2036Ok[4], cc2036Ok[5], cc2036Ok[6], cc2036Ok[7],
@@ -1336,6 +2245,7 @@ static void testExtAdvSetRandDeferredReplay()
     toHost.insert(toHost.end(), p, p + n);
     return n;
   }) == sizeof(tailAndNext));
+  assert(toHost == std::vector<uint8_t>(tailAndNext + 4, tailAndNext + sizeof tailAndNext));
   assert(shim.rxFramer.pos == 0u);
   toHost.clear();
 
@@ -1462,6 +2372,20 @@ int main()
   testLeEventMaskAndLinkReadySynthesis();
   testPlacementNewAndPassiveBle50();
   testSrsAtomicScanTranslation();
+  testMissingScanReply();
+  testParameterBacklog();
+  testDirectParameterHandoff();
+  testRepliesBehindAcl();
+  testLateTranslatedReplies();
+  testTimeoutWithFullRx();
+  testRecoveryBoundaries();
+  testCloseWhileOnWire();
+  testDirectReplyOwnership();
+  testOrdinaryResetHandoff();
+  testOrphanReset();
+  testResetBehindFrames();
+  testRecoveryDeadline();
+  testRecoveryBackpressure();
   testExtAdvSetRandDeferredReplay();
   std::puts("hci_shim: Broadcom VSCs, SRS atomic scan translation, deferred ExtAdv rand-addr replay, continuous RX framer, LE address/mask/PB sanitization, ready events, HFP/SCO routing, oversized drop and A2DP MTU PASS");
   return 0;
