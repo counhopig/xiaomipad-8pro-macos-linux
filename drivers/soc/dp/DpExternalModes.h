@@ -3,6 +3,7 @@
 // D6 timings for a future IOAV/WindowServer publisher. No allocation or I/O.
 #pragma once
 #include "DpLinkTrain.h"
+#include "../../common/include/Sm8750DpuOutput.h"
 
 namespace sm8750dp {
 
@@ -29,9 +30,14 @@ struct DpExternalModes {
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
 };
 
-// Linux's pixel clock bound (DP_MAX_PIXEL_CLK_KHZ 675000 per clock, two pixels a clock on the SM8750 wide bus) lies
-// above anything 8 bpc RGB fits on HBR3 x4, so the link budget alone admits a mode.
-static_assert(uint64_t(kDpHbr3Khz) * 4 * 8 * kDpTuMaxValidSymbols / (kDpRgb8BitsPerPixel * kDpTuSize) <= 2 * 675000);
+constexpr uint32_t kDpMaxPixelKhz = 675000;   // dp_display.h DP_MAX_PIXEL_CLK_KHZ, two pixels per INTF clock
+
+constexpr Sm8750DpuTiming dpuTiming(const DpExternalTiming &t)
+{
+  const DpExternalAxis &h = t.horizontal, &v = t.vertical;
+  return {h.active, h.frontPorch, h.syncWidth, h.backPorch, v.active, v.frontPorch, v.syncWidth, v.backPorch,
+          t.pixelHz / 1000, !h.positiveSync, !v.positiveSync};
+}
 
 // Keep detailed timings (including the base preferred timing) before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
@@ -58,6 +64,7 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
         {stream.vTotal, t.vActive, t.vSyncWidth, uint16_t(stream.vStart - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
         pixelHz, uint32_t(refresh),
       };
+      if (t.pixelKhz / 2 > kDpMaxPixelKhz || !sm8750DpuMixers(dpuTiming(timing))) continue;
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;
       if (index != table.count) continue;

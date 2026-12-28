@@ -471,7 +471,9 @@ void checkFallback(const StressSink &sink)
   CHECK(sink.probeReads == 1 && sink.pattern == Pattern::Disabled);
   for (size_t i = 0; i < kFallback.size(); ++i) {
     const auto &attempt = sink.attempts[i];
-    CHECK(attempt.link.rateKhz == kFallback[i].rateKhz && attempt.link.lanes == kFallback[i].lanes);
+    // VGA fits at every rate. A raw PHY probe still starts at HBR3.
+    const size_t index = sink.training == Training::Fallback ? (i ^ 3u) : i;
+    CHECK(attempt.link.rateKhz == kFallback[index].rateKhz && attempt.link.lanes == kFallback[index].lanes);
     CHECK(attempt.stops == 1);
   }
 }
@@ -490,7 +492,7 @@ void testFallbackAndQmp()
       sink.expectedPixelHz = 25170000;
       DpHotplug port;
       CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
-      CHECK(port.link().rateKhz == kDpRbrKhz && port.link().lanes == 1 && port.modes().count == 1);
+      CHECK(port.link().rateKhz == kDpHbr3Khz && port.link().lanes == 1 && port.modes().count > 1);
       CHECK(sink.edidReads == 128 && sink.burstReplies == 128 && sink.retryDelays == 96 && sink.edidOffset == edid.size());
       checkFallback(sink);
       for (const auto &attempt : sink.attempts) {
@@ -562,7 +564,7 @@ void testHpdStorm()
     h.maxTrainedRate = kDpHbrKhz;
     plug(h, pin);
     active(h, kDpHbrKhz, 2, 1920, 1080, 148500000);
-    CHECK(h.probes == probes + 2 && h.phyAttempts == attempts + 1 + (pin == 3 ? 7u : 3u));
+    CHECK(h.probes == probes + 2 && h.phyAttempts == attempts + 1 + (pin == 3 ? 5u : 1u));
     CHECK(h.streamStarts == starts + 1 && h.notices.size() == 2 * i + 1);
     CHECK(h.external.submit(1) && h.vblank(h.external.begin()));
     CHECK(h.external.submit(2) && h.external.submit(3));

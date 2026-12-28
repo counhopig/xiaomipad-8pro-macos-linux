@@ -57,13 +57,19 @@ constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
 
 constexpr uint32_t dpLinkPayloadKbps(DpLink link) { return link.rateKhz * link.lanes * 8; }
 
+// Reserve the same FS and FE slots as the piano TU calculation.
+constexpr bool dpCarries(DpLink link, uint32_t pixelKhz)
+{
+  return uint64_t(pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize <=
+         uint64_t(dpLinkPayloadKbps(link)) * kDpTuMaxValidSymbols;
+}
+
 constexpr bool dpStreamFits(const DpTiming &timing, DpLink link)
 {
   return edidModeFits(timing, link) && !timing.interlaced && timing.separateSync &&
          timing.hSyncWidth <= 0x7fff && timing.vSyncWidth <= 0x7fff &&
          uint64_t(timing.pixelKhz) * kDpNvid + link.rateKhz / 2 >= link.rateKhz &&
-         uint64_t(timing.pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize <=
-             uint64_t(dpLinkPayloadKbps(link)) * kDpTuMaxValidSymbols;
+         dpCarries(link, timing.pixelKhz);
 }
 
 struct EdidMode {

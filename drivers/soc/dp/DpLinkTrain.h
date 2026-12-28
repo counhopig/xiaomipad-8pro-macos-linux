@@ -176,7 +176,10 @@ struct TrainAttempt {
 
   bool setDrive()
   {
-    return io.setPhy(result.link.rateKhz, result.link.lanes, drive.swing, drive.preemphasis);
+    if constexpr (requires { io.setPhy(result.link.rateKhz, result.link.lanes, caps.enhancedFraming, drive.swing, drive.preemphasis); })
+      return io.setPhy(result.link.rateKhz, result.link.lanes, caps.enhancedFraming, drive.swing, drive.preemphasis);
+    else
+      return io.setPhy(result.link.rateKhz, result.link.lanes, drive.swing, drive.preemphasis);
   }
 
   DpTrainStatus adjustDrive(DpDrive next)
@@ -249,18 +252,28 @@ struct TrainAttempt {
   }
 };
 
-template <typename Io>
-DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps)
+// The most the port and the sink have between them.
+constexpr DpLink bestDpLink(unsigned pinLanes, const DpReceiverCaps &caps)
 {
-  DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {},
-                       .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
-  constexpr uint32_t rates[] = {kDpHbr3Khz, kDpHbr2Khz, kDpHbrKhz, kDpRbrKhz};
-  static_assert(rates[0] == kSm8750DpMaxRateKhz);
-  const unsigned maxLanes = pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes;
-  // Check lower rates before dropping lanes, including when CR passes but EQ fails.
-  for (unsigned lanes = maxLanes; lanes; lanes /= 2) {
-    for (const uint32_t rate : rates) {
-      if (rate > caps.maxRateKhz) continue;
+  return {caps.maxRateKhz < kSm8750DpMaxRateKhz ? caps.maxRateKhz : kSm8750DpMaxRateKhz, pinLanes < caps.maxLanes ? pinLanes : caps.maxLanes};
+}
+
+// As i915 and amdgpu do, the slowest rate that carries the mode comes first: it has the most margin and needs the least power.
+// Then the faster ones, then the ones that carry less, the fastest first; fewer lanes last.
+template <typename Io>
+DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &caps, uint32_t pixelKhz)
+{
+  DpTrainResult result{.status = DpTrainStatus::InvalidCaps, .link = {}, .enhancedFraming = caps.enhancedFraming, .downspread = caps.downspread};
+  constexpr uint32_t rates[] = {kDpRbrKhz, kDpHbrKhz, kDpHbr2Khz, kDpHbr3Khz};
+  constexpr unsigned count = sizeof rates / sizeof *rates;
+  static_assert(rates[count - 1] == kSm8750DpMaxRateKhz);
+  const DpLink best = bestDpLink(pinLanes, caps);
+  for (unsigned lanes = best.lanes; lanes; lanes /= 2) {
+    unsigned enough = 0;
+    while (enough < count && !dpCarries({rates[enough], lanes}, pixelKhz)) ++enough;
+    for (unsigned i = 0; i < count; ++i) {
+      const uint32_t rate = rates[enough + i < count ? enough + i : count - 1 - i];
+      if (rate > best.rateKhz) continue;
       result.link = {rate, lanes};
       ++result.attempts;
       result.status = TrainAttempt<Io>{io, result, caps}.run();
@@ -274,11 +287,11 @@ DpTrainResult trainWithCaps(Io &io, unsigned pinLanes, const DpReceiverCaps &cap
 } // namespace dp_train_detail
 
 // Io supplies auxRead/auxWrite(addr, buf, len) returning DpAuxStatus (Ack means
-// the full length), setPhy(rateKhz, lanes, swing, preemphasis) returning bool,
+// the full length), setPhy(rateKhz, lanes, enhanced, swing, preemphasis) returning bool,
 // setPattern(DpTrainingPattern) and delayUs(us). The adapter owns power and timing
 // prerequisites. The model trains one upstream link up to the board's HBR3.
 template <typename Io>
-DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
+DpTrainResult trainDpLink(Io &io, unsigned pinLanes, uint32_t pixelKhz = UINT32_MAX)
 {
   DpTrainResult result{.status = DpTrainStatus::InvalidPinLanes, .link = {}};
   if (!validDpLaneCount(pinLanes)) return result;
@@ -287,7 +300,7 @@ DpTrainResult trainDpLink(Io &io, unsigned pinLanes)
     result.status = result.auxStatus == DpAuxStatus::Ack ? DpTrainStatus::InvalidCaps : DpTrainStatus::AuxError;
     return result;
   }
-  return dp_train_detail::trainWithCaps(io, pinLanes, caps);
+  return dp_train_detail::trainWithCaps(io, pinLanes, caps, pixelKhz);
 }
 
 struct DpMsaTu {

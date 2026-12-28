@@ -4,7 +4,8 @@
 // After generating that header in /tmp, the standalone build from this directory is:
 // c++ -std=c++20 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I.. -I/tmp dp_d0_host.cpp -o /tmp/dp_d0_host && /tmp/dp_d0_host
 #include "DpHotplug.h"
-#include "DpQmpPhy.h"
+#include "DpSource.h"
+#include "DpPllRail.h"
 
 #include <algorithm>
 #include <array>
@@ -1043,7 +1044,7 @@ struct HotplugSink : Sink {
       if (countReply == Aux::Ack) bytes[0] = sinkCount;
       return countReply;
     }
-    if (addr == 0x202) CHECK(nextOffset == edid.size());
+    if (addr == 0x202) CHECK(nextOffset == edid.size() || (starts && !nextOffset));
     return Sink::auxRead(addr, bytes, size);
   }
 
@@ -1090,7 +1091,7 @@ static void testHotplug()
   DpHotplug port;
   const std::vector<StatusBytes> noLock(4, kCrPending);
   HotplugSink sink{{{kDpHbr2Khz, 4}, noLock}, {{kDpHbrKhz, 4}, noLock}, {{kDpRbrKhz, 4}, noLock},
-                   {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 4}}, {{kDpHbr2Khz, 2}}};
+                   {{kDpHbr2Khz, 2}}, {{kDpRbrKhz, 4}}, {{kDpHbr2Khz, 2}}};
   checkParked(port, sink);
   CHECK(port.hpd(sink, false, true, 4) == Hotplug::Disconnected);
   CHECK(port.hpd(sink, true, false, 3) == Hotplug::InvalidPinLanes);
@@ -1103,7 +1104,7 @@ static void testHotplug()
   CHECK(sink.delays.size() >= 2 && sink.delays[0] == kDpEdidAuxRetryDelayUs && sink.delays[1] == kDpEdidAuxRetryDelayUs);
   CHECK(port.link().rateKhz == kDpHbr2Khz && port.link().lanes == 2);
   CHECK(port.modes().count == 3 && port.modes().modes[0].pixelHz == 241500000);
-  CHECK(sink.runningMode == port.modes().modes[0]);
+  CHECK(port.mode() == 2 && sink.runningMode == port.modes().modes[2]);
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
   CHECK(sink.edidReads == 34 && !sink.irqReads && !sink.teardowns);
   sink.irqStatus = {0x77, 0, 1};  // the other two lanes are inactive after fallback
@@ -1130,13 +1131,77 @@ static void testHotplug()
   for (unsigned cycle = 0; cycle < 6; ++cycle) {
     const DpTiming &mode = cycle & 1 ? k1440p60 : k1080p60;
     sink.edid = wireEdid({baseBlock(mode)});
-    sink.script.push_back({{kDpHbr2Khz, 2}});
+    sink.script.push_back({{cycle & 1 ? kDpHbr2Khz : kDpHbrKhz, 2}});
     CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
     CHECK(port.modes().count == 1 && port.modes().modes[0].pixelHz == mode.pixelKhz * 1000);
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
     checkParked(port, sink);
   }
   CHECK(sink.starts == 9 && sink.teardowns == 9 && sink.attempt == sink.script.size());
+}
+
+static void testPll()
+{
+  struct Hw {
+    DpPllRail rail{{0x100, {0, 0x140, 0x180}, 3}};
+    unsigned votes = 0, ivco = 0;
+    bool deny = false, timeout = false, powered = false;
+    bool pllRail(bool turbo) {
+      return rail.set(turbo, [&](uint32_t tag, uint32_t addr, uint32_t level) {
+        CHECK(tag == 0x44505458 && addr == 0x100 && level == (turbo ? 2u : 0u));
+        ++votes;
+        return deny;
+      });
+    }
+    bool phy(bool on, uint8_t, bool) { powered = on; return true; }
+    uint32_t rd(DpBlock b, uint32_t reg) {
+      if (timeout && b == DpBlock::Qmp && reg == kQmpDpSerdes + kSerdesCReadyStatus) return 0;
+      return b == DpBlock::Qmp ? 0xffffffff : 0;
+    }
+    void wr(DpBlock b, uint32_t reg, uint32_t value) {
+      if (b == DpBlock::Qmp && reg == kQmpDpSerdes + 0xf4) ivco = value;
+    }
+    void delayUs(unsigned) {}
+    void sleepMs(unsigned) {}
+    bool wanted() { return true; }
+  } hw;
+  DpSource<Hw> source(hw);
+  CHECK(source.open(2, false));
+  hw.deny = true;
+  CHECK(!source.setPhy(kDpHbr3Khz, 2, true, 0, 0) && !hw.ivco && !hw.rail.vote);
+  hw.deny = false;
+  CHECK(source.setPhy(kDpHbr3Khz, 2, true, 0, 0) && hw.ivco == 7 && hw.rail.vote == 2);
+  CHECK(source.setPhy(kDpHbr3Khz, 2, true, 1, 0) && hw.votes == 2);
+  CHECK(source.setPhy(kDpHbr2Khz, 2, true, 0, 0) && !hw.rail.vote && hw.votes == 3);
+  CHECK(source.setPhy(kDpHbr3Khz, 2, true, 0, 0) && hw.rail.vote == 2);
+  source.linkOff();
+  CHECK(!hw.rail.vote && !hw.powered);
+  source.close();
+
+  hw.timeout = true;
+  CHECK(source.open(2, false) && hw.powered);
+  const auto votes = hw.votes;
+  CHECK(!source.setPhy(kDpHbr3Khz, 2, true, 0, 0));
+  CHECK(source.failure && !std::strcmp(source.failure, "PHY PLL"));
+  CHECK(!hw.rail.vote && !hw.powered && hw.votes == votes + 2);
+  source.linkOff();
+  CHECK(!hw.rail.vote && !hw.powered && hw.votes == votes + 2);
+  source.close();
+}
+
+static void testModeSwitch()
+{
+  DpHotplug port;
+  HotplugSink sink{{{kDpHbr2Khz, 4}}, {{kDpHbrKhz, 4}}};
+  sink.edid = multiBlockEdid();
+  CHECK(port.hpd(sink, true, false, 4) == Hotplug::Active);
+  const unsigned reads = sink.edidReads;
+  sink.edid[127] ^= 1;
+  CHECK(port.selectMode(sink, 1) == Hotplug::Active);
+  CHECK(port.mode() == 1 && sink.runningMode == port.modes().modes[1] && sink.edidReads == reads);
+  CHECK(port.selectMode(sink, 1) == Hotplug::Active && sink.starts == 2);
+  CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+  CHECK(port.hpd(sink, true, false, 4) == Hotplug::BadEdid && sink.edidReads > reads);
 }
 
 static void testHotplugErrors()
@@ -1155,7 +1220,7 @@ static void testHotplugErrors()
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected && sink.teardowns == 1);
   }
 
-  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+  HotplugSink sink{{{kDpHbrKhz, 2}}, {{kDpHbrKhz, 2}}};
   sink.edid = wireEdid({baseBlock(k1080p60, kEdidMaxBlocks)});
   CHECK(port.hpd(sink, true, false, 2) == Hotplug::BadEdid);
   CHECK(sink.edidReads == 8 && sink.reads == 1);
@@ -1166,7 +1231,7 @@ static void testHotplugErrors()
   checkParked(port, sink);
 
   sink.edid = wireEdid({baseBlock(k4k60Cta)});
-  CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoMode && !sink.starts && sink.attempt == 1);
+  CHECK(port.hpd(sink, true, true, 2) == Hotplug::NoMode && !sink.starts && !sink.attempt);
   checkParked(port, sink);
   sink.edid = wireEdid({baseBlock(k1080p60)});
   sink.failStream = true;
@@ -1205,7 +1270,7 @@ static void testHpdIrq()
 static void testBranchHotplug()
 {
   DpHotplug port;
-  HotplugSink sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+  HotplugSink sink{{{kDpHbrKhz, 2}}, {{kDpHbrKhz, 2}}, {{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
   sink.caps[5] = 0x15; // TMDS branch, detailed port caps
   sink.caps[7] = 2;
   sink.sinkCount = 0x40; // CP_READY alone means zero sinks
@@ -1317,6 +1382,8 @@ int main()
   testExternalModes();
   testHotplug();
   testHotplugErrors();
+  testModeSwitch();
+  testPll();
   testHpdIrq();
   testBranchHotplug();
   testQmpTables();
