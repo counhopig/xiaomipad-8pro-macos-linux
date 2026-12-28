@@ -15,13 +15,15 @@ INDEX = 'esp_firmware'
 REQUIRED = 'esp_firmware_sha256'
 
 
-def members():
+def members(pins=None, data=None):
+    if pins is None:
+        pins = CACHE['pins']()
+    if data is None:
+        data = json.dumps(CACHE['inventory'](pins), sort_keys=True).encode()
     # Never use paths supplied by the bundle or by a device as commands.
-    pins = CACHE['pins']()
     need(len(pins) == 17 and len({p['path'] for p in pins}) == len(pins), 'Incomplete piano firmware pins')
     for i, pin in enumerate(pins):
         yield f'{INDEX}_{i:02}', f'esp-firmware-{i:02}.bin', pin['path'], pin['size'], pin['sha256']
-    data = json.dumps(CACHE['inventory'](pins), sort_keys=True).encode()
     yield INDEX, 'esp-firmware.json', 'COMPLETE', len(data), hashlib.sha256(data).hexdigest()
 
 
@@ -30,7 +32,12 @@ def add_to_bundle(esp_files, version, add, *, required):
     base = esp_files / BASE
     if not required and not base.exists():
         return
-    for role, name, rel, size, sha in members():
+    current = base / 'current'
+    data = CACHE['read_file'](current, 'COMPLETE', 65536)
+    pins = CACHE['pins']()
+    record = CACHE['parse_inventory'](data, pins)
+    actual = [CACHE['inspect_file'](current, pin, record)[0] for pin in pins]
+    for role, name, rel, size, sha in members(actual, data):
         source = CACHE['verified'](base / 'current', rel, size, sha)
         entry = add(role, source, name)
         need(entry['bytes'] == size and entry['sha256'] == sha, f'Firmware changed while packing {rel}')
@@ -56,9 +63,20 @@ def read_bundle(installer):
                 need(fat.find(b'{"board": "piano", "files": {') < 0,
                      'Image-only ESP firmware bundle. Rebuild with a firmware-aware installer-pack.')
         return []  # Older source bundles have embedded driver images.
-    expected = list(members())
-    need(roles == {role for role, *_ in expected}, 'Incomplete ESP firmware bundle')
-    need(marker == manifest.get(REQUIRED) == expected[-1][-1], 'Incompatible ESP firmware inventory')
+    pins = CACHE['pins']()
+    need(roles == {INDEX, *(f'{INDEX}_{i:02}' for i in range(len(pins)))}, 'Incomplete ESP firmware bundle')
+    try:
+        data = CACHE['read_file'](installer.bundle, 'esp-firmware.json', 65536)
+    except OSError as error:
+        raise ValueError('Missing or unsafe ESP firmware inventory') from error
+    need(marker == manifest.get(REQUIRED) == hashlib.sha256(data).hexdigest(), 'Incompatible ESP firmware inventory')
+    record = CACHE['parse_inventory'](data, pins)
+    try:
+        actual = [CACHE['inspect_file'](installer.bundle, pin, record, source=f'esp-firmware-{i:02}.bin')[0]
+                  for i, pin in enumerate(pins)]
+    except OSError as error:
+        raise ValueError('Missing or unsafe ESP firmware file') from error
+    expected = list(members(actual, data))
     files = []
     for role, name, rel, size, sha in expected:
         need(manifest['files'][role] == dict(name=name, bytes=size, sha256=sha),
@@ -97,8 +115,10 @@ def publish(esp, files):
     run(f'rm -rf {pending}')
     # write_bytes verifies both the USB upload and the on-disk readback.
     # The inventory is the last member, after all its pinned files.
+    limits = {p['path']: p.get('max_bytes', p['size']) for p in CACHE['pins']()}
+    limits['COMPLETE'] = 65536
     for rel, path, sha in files:
-        data = path.read_bytes()
+        data = CACHE['read_file'](path.parent, path.name, limits[rel])
         need(hashlib.sha256(data).hexdigest() == sha, f'Firmware changed during update: {rel}')
         esp.write_bytes(f'{BASE}/update.new/{rel}', data, mount=False)
     had_current = exists(current)

@@ -245,10 +245,10 @@ class MetalWiringTests(unittest.TestCase):
             if Path(path).name == 'project_identity.py':
                 return {'stage': lambda target: target}
             if Path(path).name in ('wifi.py', 'rotate.py', 'utilities.py'):
-                return {'install_entries': lambda *_a, **_kw: [], 'firmware_entries': lambda _: []}
+                return {'install_entries': lambda *_a, **_kw: [], 'firmware_entries': lambda *_: []}
             return original(path, *args, **kwargs)
 
-        with patch.dict(render.__globals__, firmware_entries=lambda _: [], video_firmware=lambda _: None,
+        with patch.dict(render.__globals__, firmware_entries=lambda *_: [], video_firmware=lambda *_: None,
                         display_override=lambda _: (override, 'Library/Displays/override.plist')), \
                 patch.object(runpy, 'run_path', side_effect=module):
             profile = tomllib.loads(render(self.out, None, work).read_text())

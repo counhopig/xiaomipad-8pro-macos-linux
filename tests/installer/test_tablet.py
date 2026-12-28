@@ -727,6 +727,7 @@ class StockBoot(unittest.TestCase):
         self.enterContext(patch.dict(cache, pins=lambda: pins))
         self.enterContext(patch.dict(cache['stage_esp'].__globals__, pins=lambda: pins))
         self.enterContext(patch.object(owner.firmware_cache, 'pins', return_value=pins))
+        (firmware / 'COMPLETE').write_text(json.dumps(cache['inventory'](pins), sort_keys=True))
         self.enterContext(patch.object(owner, 'OWNER', directory))
         self.enterContext(patch.object(owner, 'FIRMWARE', firmware))
         self.enterContext(patch.object(owner.calibration, 'device', return_value=('fixture', 'boe')))

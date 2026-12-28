@@ -5,3 +5,5 @@ path = "Sm8750Video/vpu35_4v.mbn"
 size = 2409160
 sha256 = "95c5882f9b66b93ad2635604b7db563cc310481e017fa6b82e0ce6cbb9eae01b"
 source = "Local piano-firmware input (not distributed)"
+profile = "OS3.0.303.0.WPYCNXM"
+variants = [{ profile = "OS4.0.6.0.XPYCN", size = 2413256, sha256 = "fc2f1ee6bcb4d6d8b18fafe652a06a93908734882bed8f179aac00fe8c7cdf65" }]

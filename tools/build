@@ -328,9 +328,10 @@ def stage_piano_firmware(output, inputs):
         if not item.is_file():
             target.unlink(missing_ok=True)
             continue
-        data = item.read_bytes()
-        if not target.is_file() or target.read_bytes() != data:
-            target.write_bytes(data)
+        cache = runpy.run_path(str(REPO / 'tools/build-support/firmware_cache.py'))
+        entry, data = cache['owner_entry'](src, name)
+        target.unlink(missing_ok=True)
+        cache['write_checked'](dst, name, data, entry)
 
 
 def keyboard_version(inputs=None):
@@ -1998,6 +1999,12 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
             print('  - ' + problem, file=sys.stderr)
         sys.exit(1)
     print('==> Preflight: host tools, Docker, KVM, disk space and Apple inputs are in place', flush=True)
+    require_firmware = prebuilt is not None or firmware_root is not None
+    firmware_root = Path(os.path.abspath(firmware_root or inputs / 'piano-firmware'))
+    if not dry_run:
+        cache = runpy.run_path(str(REPO / 'tools/build-support/firmware_cache.py'))
+        captured = cache['bundle_inventory'](firmware_root, required=require_firmware)
+        require_firmware = captured is not None
     if prebuilt is not None:
         print(f'==> Prebuilt source {prebuilt}', flush=True)
         if not dry_run:
@@ -2023,8 +2030,6 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
     size_args = (['--disk-sectors', str(sectors)] +
                  (['--android-gib', str(android_gib)] if android_gib is not None else []) +
                  (['--linux-gib', str(linux_gib)] if linux_gib is not None else []))
-    require_firmware = prebuilt is not None or firmware_root is not None
-    firmware_root = Path(firmware_root or inputs / 'piano-firmware').resolve()
     if prebuilt is not None:
         if not dry_run:
             size = disk_capacity(layout, disk_sectors=sectors, android_gib=android_gib, linux_gib=linux_gib)
@@ -2061,7 +2066,14 @@ def bundle(output, inputs, layout, recipe=None, esp_files=None, dry_run=False, d
         if esp_files:
             shutil.copytree(esp_files, esp_stage)
         if require_firmware:
-            runpy.run_path(str(REPO / 'tools/build-support/firmware_cache.py'))['stage_esp'](firmware_root, esp_stage)
+            cache['stage_esp'](firmware_root, esp_stage)
+            staged = esp_stage / 'EFI/DARWIN/firmware/current'
+            assembled = cache['resolve'](staged, require_index=True)
+        else:
+            # Recheck the unindexed Wi-Fi pins after the desktop build.
+            assembled = cache['bundle_inventory'](firmware_root, required=False)
+        if assembled != captured:
+            raise ValueError('Owner firmware changed while assembling the bundle')
         (esp_stage / 'EFI/UniXNU').mkdir(parents=True, exist_ok=True)
         efi_names = ('UniXNU.efi', 'Ext4Dxe.efi') if has_linux else ('UniXNU.efi',)
         for name in efi_names:
@@ -2093,7 +2105,7 @@ def main():
     parser.add_argument('--prebuilt-sums', type=Path, help='Trusted release checksums for the installer target')
     parser.add_argument('--prebuilt', metavar='DIR|URL', help='bundle using a verified piano release')
     parser.add_argument('--from-source', action='store_true', help='bundle using a local source build (default)')
-    parser.add_argument('--firmware-root', type=lambda p: Path(p).resolve(),
+    parser.add_argument('--firmware-root', type=lambda p: Path(os.path.abspath(p)),
                         help='private piano-firmware directory for drivers, desktop and ESP assembly')
     parser.add_argument('--output', type=Path, required=True, help='new or empty build directory')
     parser.add_argument('--inputs', type=Path, required=True, help='local Apple inputs and optional download cache')

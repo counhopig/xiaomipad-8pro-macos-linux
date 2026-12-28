@@ -22,6 +22,7 @@ whole directory read-only, so list only directories nobody else writes. Every Pr
 below one of those directories; the image records them in /.project-mounts for the kernel.
 """
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -33,6 +34,7 @@ import tempfile
 import tomllib
 
 from apfs_vm import HERE, Tools, job, q, run, volume_job
+sys.path.insert(0, str(HERE.parent / 'tools'))
 from packed_ramdisk import pack
 import seed_settings as seed
 import system_disk
@@ -108,7 +110,14 @@ def overlay(path, volume, recipe, settings, originals):
             entry.size = src.stat().st_size
             entry.uid, entry.gid = item.get('uid', 0), item.get('gid', 0)
             entry.mode = item.get('mode', src.stat().st_mode & 0o777)
-            if volume == 'Data' and str(dest) == seed.DISABLED:
+            if 'firmware_sha256' in item:
+                from stock_schema import read_file
+                data = read_file(src.parent.parent, '/'.join(src.parts[-2:]), item['firmware_bytes'])
+                if len(data) != item['firmware_bytes'] or hashlib.sha256(data).hexdigest() != item['firmware_sha256']:
+                    raise ValueError(f'Firmware changed after recipe verification: {dest}')
+                entry.size = len(data)
+                tar.addfile(entry, io.BytesIO(data))
+            elif volume == 'Data' and str(dest) == seed.DISABLED:
                 data = seed.launchd_overrides(src.read_bytes())
                 entry.size = len(data)
                 tar.addfile(entry, io.BytesIO(data))

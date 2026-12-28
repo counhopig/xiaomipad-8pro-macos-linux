@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Stage the pinned WCN7860 userland sources, build the macOS services and installable Data overlay."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -32,7 +33,7 @@ def kext_version():
     digest.update(runpy.run_path(str(PROJECT / 'tools/build-support/compiler_inputs.py'))['compiler_inputs']('wifi'))
     sources = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))['sources']
     shared = PROJECT / 'drivers/common/include'
-    for path in [PROJECT / 'tools/build-support/wifi-kexts.py',
+    for path in [PROJECT / 'tools/build-support/wifi-kexts.py', PROJECT / 'pins/stock-piano.toml',
                  *(p for p in sources(KEXT) if 'tests' not in p.relative_to(KEXT).parts),
                  *(p for p in sources(shared) if 'tests' not in p.relative_to(shared).parts)]:
         digest.update(path.relative_to(PROJECT).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
@@ -48,7 +49,7 @@ def artifacts_version():
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     pc = runpy.run_path(str(PROJECT / 'tools/build-support/product_cache.py'))
     paths = [
-        PROJECT / 'tools/build-support/wifi.py',
+        PROJECT / 'tools/build-support/wifi.py', PROJECT / 'pins/stock-piano.toml',
         KEXT / 'Sm8750Wifi/Sm8750WifiNet.h',
         KEXT / 'Sm8750Wifi/WifiProfile.h',
         *(p for p in pc['sources'](SERVICES) if p.suffix != '.license'),
@@ -64,7 +65,10 @@ def compile_services():
     plists = root / 'Library/LaunchDaemons'
     plists.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
-    (work / 'WifiFiles.inc').write_text(''.join(f'{{"{f["name"]}", {f["size"]}}},\n' for f in board()['firmware']))
+    stock = tomllib.loads((PROJECT / 'pins/stock-piano.toml').read_text())
+    limits = {Path(r['output']).name: (r['min_bytes'], r['max_bytes']) for r in stock['firmware'] if 'ath12k' in r}
+    (work / 'WifiFiles.inc').write_text(''.join(
+        f'{{"{name}", {low}, {high}, 0}},\n' for name, (low, high) in limits.items()))
     sdk = Path('/sdk')
     cc = '/usr/lib/llvm-21/bin/clang'
     frameworks = {'wcn7860-firmware': ['CoreFoundation', 'IOKit'],
@@ -103,11 +107,14 @@ def install_entries(root):
     return sorted(entries)
 
 
-def firmware_entries(firmware_root):
-    verify = runpy.run_path(str(PROJECT / 'tools/build-support/firmware_cache.py'))['verified']
+def firmware_entries(firmware_root, inventory=None):
+    owner = runpy.run_path(str(PROJECT / 'tools/build-support/firmware_cache.py'))['owner_entry']
     for pin in board()['firmware']:
         member = 'WCN7860/' + pin['name']
-        yield verify(firmware_root, member, pin['size'], pin['sha256']), 'Library/Firmware/' + member
+        entry, _ = owner(firmware_root, member, pin)
+        if inventory is not None:
+            inventory[member] = entry
+        yield Path(firmware_root) / member, 'Library/Firmware/' + member
 
 
 def private_overlay(output, firmware_root):
@@ -116,14 +123,23 @@ def private_overlay(output, firmware_root):
     work = output / 'wifi'
     root = work / 'install'
     entries = [(src, str(src.relative_to(root)), mode) for src, mode in install_entries(root)]
-    entries.extend((src, name, 0o644) for src, name in firmware_entries(firmware_root))
+    inventory = {}
+    entries.extend((src, name, 0o644) for src, name in firmware_entries(firmware_root, inventory))
+    checked = runpy.run_path(str(PROJECT / 'tools/build-support/firmware_cache.py'))['checked']
     with tarfile.open(work / 'private.tar.tmp', 'w') as tar:
         for src, name, mode in entries:
             info = tar.gettarinfo(str(src), arcname=name)
             info.uid = info.gid = info.mtime = 0
             info.uname, info.gname, info.mode = 'root', 'wheel', mode
-            with src.open('rb') as data:
-                tar.addfile(info, data)
+            member = name.removeprefix('Library/Firmware/')
+            if member in inventory:
+                entry = inventory[member]
+                blob = checked(firmware_root, member, entry['size'], entry['sha256'])
+                info.size = len(blob)
+                tar.addfile(info, io.BytesIO(blob))
+            else:
+                with src.open('rb') as data:
+                    tar.addfile(info, data)
     (work / 'private.tar.tmp').replace(work / 'install.tar')
 
 

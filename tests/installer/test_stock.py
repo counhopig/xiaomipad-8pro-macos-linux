@@ -20,6 +20,7 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(REPO / 'tools/installer'), str(REPO / 'drivers/soc/sensors/tests')]
 import lp_metadata as lp
 from pack_host import compile_checker
+import owner_inputs as owner
 import sensors
 import stock_device as device
 import stock_schema as stock
@@ -266,7 +267,7 @@ class Stock(unittest.TestCase):
             self.enterContext(patch.object(device, function))
         cfg = dict(model_names=['fixture'], cmdline_match=[], boot_disk='test')
         with patch.object(Path, 'read_bytes', side_effect=[json.dumps(cfg).encode(), b'fixture']), \
-                patch.object(Path, 'read_text', return_value=''), patch.object(Path, 'open', open_node), \
+                patch.object(Path, 'read_text', side_effect=['', '639']), patch.object(Path, 'open', open_node), \
                 patch('builtins.open'), patch.object(device.fcntl, 'ioctl', side_effect=[8, 0, 9, 0]) as ioctl:
             with self.assertRaisesRegex(OSError, 'unmount failed'):
                 device.collect('stock-probe', self.root, 'fixture-')
@@ -316,6 +317,194 @@ class Stock(unittest.TestCase):
             self.assertNotEqual(key, build['installer_version'](900))
 
 
+class OwnerFirmware(unittest.TestCase):
+    """Use no vendor bytes. Exercise sizes from OS4 and independent owner hashes."""
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.rows = stock.load()['firmware']
+
+    @staticmethod
+    def image(row):
+        data = bytearray(row.get('variants', [row])[0]['bytes'])
+        fmt = row['format']
+        if fmt == 'elf':
+            data[:7] = b'\x7fELF\1\1\1'
+            struct.pack_into('<I', data, 28, 52)
+            signed = row['output'].endswith('.mbn')
+            struct.pack_into('<3H', data, 40, 52, 32, 3 if signed else 1)
+            if signed:
+                struct.pack_into('<8I', data, 52, 0, 0, 0, 0, 148, 0, 7 << 24, 4096)
+                struct.pack_into('<8I', data, 116, 0, 256, 0, 0, 128, 128, 2 << 24, 4096)
+            length = len(data) - 4096
+            struct.pack_into('<8I', data, 84 if signed else 52, 1, 4096, 0, 0, length, length, 5, 4096)
+            data[4096] = 1
+        elif fmt == 'gmu':
+            struct.pack_into('<4I', data, 0, 0x4000, len(data) - 16, 0, 0)
+            data[16] = 1
+        elif fmt == 'adreno_fw':
+            data[4] = 1
+        elif fmt == 'novatek_fw':
+            struct.pack_into('<6I', data, 0, 0x30, 0, 4, 0x100, 0, 4)
+            data[-3:] = b'NVT'
+            data[-4096] = 255
+        elif fmt == 'fs19xx_fsm':
+            crc = runpy.run_path(str(REPO / 'drivers/board/piano/audio/fs19xx-preset.py'))['fsm_crc16']
+            data[26] = 1
+            struct.pack_into('<HH', data, 22, len(data), crc(data[26:]))
+        elif row['consumer'] == 'WN8030':
+            data[0x7fc0:0x7fc7] = b'NANO IC'
+            struct.pack_into('<II', data, 0x7ff0, 4, 1)
+            data[0x8000] = 1
+        elif row['consumer'] == 'Sm8750Bluetooth':
+            data[0] = 2
+            data[1:4] = (len(data) - 4).to_bytes(3, 'little')
+        elif fmt == 'text':
+            data[:] = b'a' * len(data)
+        else:
+            data[0] = 1
+        return bytes(data)
+
+    def test_profiles_and_format_refusals(self):
+        self.assertEqual(sum('variants' in row for row in self.rows), 4)
+        for row in self.rows:
+            with self.subTest(path=row['output']):
+                blob = self.image(row)
+                self.assertEqual(stock.identify(row, blob)['profile'], 'owner-stock')
+                if 'variants' in row:
+                    pin, = row['variants']
+                    self.assertEqual(len(blob), pin['bytes'])
+                    with patch.object(stock.hashlib, 'sha256') as h:
+                        h.return_value.hexdigest.return_value = pin['sha256']
+                        self.assertEqual(stock.identify(row, blob)['profile'], 'OS4.0.6.0.XPYCN')
+                for bad in (blob[:row['min_bytes'] - 1], bytes(len(blob)), bytes(row['max_bytes'] + 1)):
+                    with self.assertRaises(ValueError):
+                        stock.identify(row, bad)
+                if row['format'] in ('gmu', 'adreno_fw', 'elf', 'novatek_fw', 'fs19xx_fsm'):
+                    with self.assertRaises(ValueError):
+                        stock.identify(row, blob[:-1])
+
+    def test_inline_mdt_hash_boundaries(self):
+        for row in self.rows:
+            if not row['output'].endswith('.mbn'):
+                continue
+            data = bytearray(self.image(row))
+            cap = 4096 if row['consumer'] == 'Sm8750Gpu' else 65536
+            if row['consumer'] == 'Sm8750Video':
+                data.extend(bytes((8 << 20) - len(data)))
+            # End the file-backed load at 0x1c00, before the large hash fixtures.
+            struct.pack_into('<II', data, 84 + 16, 0xc00, 0x2000)
+            for offset, size in ((256, 0), (0, len(data)), (147, 1), (len(data) - 1, 2),
+                                 (0x1c00, cap - 148 + 1), (0xfffffff0, 32)):
+                with self.subTest(name=row['output'], offset=offset, size=size):
+                    struct.pack_into('<I', data, 116 + 4, offset)
+                    struct.pack_into('<I', data, 116 + 16, size)
+                    with self.assertRaises(ValueError):
+                        stock.identify(row, data)
+            struct.pack_into('<I', data, 116 + 4, 0x1c00)
+            struct.pack_into('<I', data, 116 + 16, cap - 148)
+            self.assertEqual(stock.identify(row, data)['profile'], 'owner-stock')
+            struct.pack_into('<I', data, 116 + 24, 0)
+            with self.subTest(missing_hash=row['output']), self.assertRaises(ValueError):
+                stock.identify(row, data)
+
+    def test_inline_mdt_hash_and_load_ranges(self):
+        row, = (r for r in self.rows if r['consumer'] == 'Sm8750Video')
+        data = bytearray(self.image(row))
+        # PT_LOAD occupies [0x1000, 0x1c00) in the file, with a longer in-memory tail.
+        for load_ph, hash_ph in ((84, 116), (116, 84)):
+            struct.pack_into('<8I', data, load_ph, 1, 0x1000, 0, 0, 0xc00, 0x2000, 5, 4096)
+            for offset, overlaps in ((0xf01, True), (0x1bff, True), (0xf00, False), (0x1c00, False)):
+                with self.subTest(hash_ph=hash_ph, offset=offset):
+                    struct.pack_into('<8I', data, hash_ph, 0, offset, 0, 0, 0x100, 0x100, 2 << 24, 4096)
+                    if overlaps:
+                        with self.assertRaises(ValueError):
+                            stock.identify(row, data)
+                    else:
+                        self.assertEqual(stock.identify(row, data)['profile'], 'owner-stock')
+
+    def test_bluetooth_nvm_driver_capacity(self):
+        row, = (r for r in self.rows if r['output'].endswith('.b2e'))
+        for size in (16384, 16385):
+            # A type-2 TLV holding one complete tag with a twelve-byte header.
+            data = struct.pack('<IHH8x', (size - 4) << 8 | 2, 42, size - 16) + bytes(size - 16)
+            if size == 16384:
+                self.assertEqual(stock.identify(row, data)['size'], size)
+            else:
+                with self.assertRaises(ValueError):
+                    stock.identify(row, data)
+
+    def test_global_board_and_missing_cn(self):
+        row, = (r for r in self.rows if 'global_variant' in r)
+        cn, gl = (self.root / item['source'] for item in (row, row['global_variant']))
+        cn.parent.mkdir(parents=True)
+        blob = self.image(row)
+        gl.write_bytes(blob + b'GL')
+        self.assertEqual(stock.firmware(self.root, row), gl.read_bytes())
+        self.assertEqual(stock.firmware(self.root, row, 'unknown'), gl.read_bytes())
+        with self.assertRaises(FileNotFoundError):
+            stock.firmware(self.root, row, 'CN')
+        cn.write_bytes(blob)
+        self.assertEqual(stock.firmware(self.root, row), blob)
+        self.assertEqual(stock.firmware(self.root, row, 'unknown'), blob)
+        self.assertEqual(stock.firmware(self.root, row, 'CN'), blob)
+        self.assertEqual(stock.firmware(self.root, row, 'GLOBAL'), gl.read_bytes())
+        cn.write_bytes(b'bad')
+        with self.assertRaises(ValueError):
+            stock.firmware(self.root, row, 'CN')
+        cn.write_bytes(blob)
+        gl.unlink()
+        with self.assertRaises(FileNotFoundError):
+            stock.firmware(self.root, row, 'GL')
+        gl.symlink_to(cn)
+        with self.assertRaises(OSError):
+            stock.firmware(self.root, row, 'GL')
+
+    def test_indexed_capture_aliases_and_esp(self):
+        files = {r['output']: self.image(r) for r in self.rows}
+        record = dict(schema=1, board='piano', files={k: sha(v).hex() for k, v in files.items()},
+                      sizes={k: len(v) for k, v in files.items()})
+        archive = self.root / 'firmware.tar'
+        device.archive(archive, dict(files, COMPLETE=json.dumps(record).encode()))
+        src, ram, esp = (self.root / name for name in ('src', 'ram', 'esp'))
+        owner.unpack(archive, src)
+        for wireless in (False, True):
+            owner.aliases(src, ram, wireless=wireless)
+        for row in self.rows:
+            if 'ath12k' in row:
+                name = 'ath12k/WCN7860/hw2.0/' + row['ath12k']
+            elif row['consumer'] == 'NT36532':
+                name = 'novatek/piano/' + row['output']
+            else:
+                continue
+            self.assertEqual((ram / name).read_bytes(), files[row['output']])
+        cache = owner.firmware_cache
+        cache.stage_esp(src, esp)
+        cur = esp / owner.ESP_CACHE / 'current'
+        index = cur / 'COMPLETE'
+        self.assertEqual(json.loads(index.read_bytes()), record)
+        self.assertTrue(cache.valid_generation(cur, cache.pins()))
+        pin = next(iter(files))
+        record['sizes'][pin] += 1
+        index.write_text(json.dumps(record))
+        self.assertFalse(cache.valid_generation(cur, cache.pins()))
+        del record['sizes']
+        self.assertEqual(owner.inventory_key(owner.verify(src)), sha(json.dumps(record, sort_keys=True).encode()).hex())
+        index.write_text(json.dumps(record))
+        self.assertTrue(cache.valid_generation(cur, cache.pins()))
+        index.write_text('{"schema": 1, ' + json.dumps(record)[1:])
+        self.assertFalse(cache.valid_generation(cur, cache.pins()))
+        files[pin] = files[pin][:-1] + b'X'
+        (src / pin).write_bytes(files[pin])
+        with self.assertRaises(ValueError):
+            cache.stage_esp(src, esp)
+        with self.assertRaises(ValueError):
+            owner.aliases(src, ram, wireless=True)
+        archive.unlink()
+        device.archive(archive, dict(files, COMPLETE=json.dumps(record).encode()))
+        with self.assertRaises(ValueError):
+            owner.unpack(archive, self.root / 'bad')
+
+
 class Capture(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -351,6 +540,9 @@ class Capture(unittest.TestCase):
         subprocess.run([self.checker], input=blob, check=True)
         self.assertEqual(sensors.validate(blob), '1ffff5669ee39d7f6d02c2c9435500870354e5314e790a9a7fceeed23cd98c41')
         self.assertNotIn(b'excluded', blob)
+        with patch('sys.stdout', new_callable=io.StringIO) as notice:
+            self.assertEqual(sensors.build(REPORT, self.stage, live_rom=True).read_bytes(), blob)
+        self.assertIn('--allow-unpinned-rom-sensors', notice.getvalue())
         self.assertEqual(sensors.build(REPORT, self.stage, allow_unpinned_rom_sensors=True).read_bytes(), blob)
         self.assertEqual(set(self.stage.iterdir()), {path, self.rom, self.persist})
         for offset in (0, 8, 12, 16, 24, 28, 36):

@@ -143,7 +143,7 @@ def staged_pack(stage, expected):
     return blob
 
 
-def build(text, stage, *, allow_unpinned_rom_sensors=False):
+def build(text, stage, *, allow_unpinned_rom_sensors=False, live_rom=False):
     """Publish a checked pack only after the entire private capture validates."""
     check_stage(stage)
     attrs = soc0(text)
@@ -163,15 +163,24 @@ def build(text, stage, *, allow_unpinned_rom_sensors=False):
             rom = ['--rom-config', ROM]
             # Only the legacy singular configuration uses json_list without json.lst.
             plural = not (ROM / 'odm-config/json_list').is_file() or (ROM / 'odm-config/json.lst').exists()
-        if plural:
-            if allow_unpinned_rom_sensors:
-                print('WARNING Using an unpinned stock sensor configuration', flush=True)
-            else:
-                rom += ['--manifest', MANIFEST]
         pending = root / 'piano-sensors.pack'
-        result = subprocess.run([sys.executable, '-IB', GENERATOR, *rom, '--persist', root / 'persist/sensors',
-                                 '--soc0', root / 'soc0', '--out', pending],
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        def generate(strict):
+            manifest = ['--manifest', MANIFEST] if strict else []
+            return subprocess.run([sys.executable, '-IB', GENERATOR, *rom, *manifest, '--persist', root / 'persist/sensors',
+                                   '--soc0', root / 'soc0', '--out', pending],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        if plural and allow_unpinned_rom_sensors:
+            print('WARNING Using an unpinned stock sensor configuration', flush=True)
+        result = generate(plural and not allow_unpinned_rom_sensors)
+        if (result.returncode and live_rom and archive.exists() and not allow_unpinned_rom_sensors
+                and result.stdout.strip() in ('Sensor ROM size or SHA-256 mismatch',
+                                              'Sensor files do not match the manifest',
+                                              'Duplicate or unexpected sensor manifest path')):
+            print('NOTICE Live ROM sensors differ from the reference manifest. '
+                  'Using --allow-unpinned-rom-sensors for this validated tablet archive.', flush=True)
+            result = generate(False)
         need(result.returncode == 0, 'Sensor pack: ' + result.stdout.strip())
         digest = validate(stock.read_file(root, pending.name, stock.MAX_PACK), attrs)
         with pending.open('rb') as stream:

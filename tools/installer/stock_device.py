@@ -294,6 +294,8 @@ def collect(action, work, prefix):
     model = Path('/sys/firmware/devicetree/base/model').read_bytes().rstrip(b'\0').decode()
     need((model in cfg['model_names'] or any(s in model for s in cfg['model_substrings']))
          and all(t in cmdline.split() for t in cfg['cmdline_match']), 'Wrong installer target')
+    module('socinfo')
+    need(Path('/sys/devices/soc0/soc_id').read_text().strip() == '639', 'Wrong piano SoC')
     if not probe and not firmware and not touch:
         socinfo()
         persist = source('persist', '/dev/sdf', 7, 32 << 20)
@@ -335,8 +337,15 @@ def collect(action, work, prefix):
             probe_panels(work)
         elif firmware:
             need(slot == 'a', 'Only the A-slot firmware reference is qualified')
-            files = {row['output']: stock.firmware(work / row['partition'][:-2], row)
-                     for row in stock.load()['firmware']}
+            regions = re.findall(r'(?:^|\s)androidboot\.hwc=(\S+)', cmdline)
+            need(len(regions) <= 1, 'Ambiguous hardware region')
+            files, records = {}, []
+            for row in stock.load()['firmware']:
+                name = row['output']
+                data = stock.firmware(work / row['partition'][:-2], row, regions[0] if regions else '')
+                files[name] = data
+                records.append(dict(path=name, **stock.identify(row, data)))
+            files['COMPLETE'] = json.dumps(stock.inventory(records), sort_keys=True).encode()
             archive(work / 'firmware.tar', files)
         elif not touch:
             archive(work / 'rom.tar', collect_tree(work, True))

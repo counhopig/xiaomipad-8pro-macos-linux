@@ -2,6 +2,8 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,19 +11,35 @@
 static int result = 1;
 static int finished;
 
-struct firmware_file { const char *name; size_t size; };
-static const struct firmware_file firmware[] = {
+struct firmware_file { const char *name; size_t minimum, maximum, size; };
+static struct firmware_file firmware[] = {
 #include "WifiFiles.inc"
 };
 
-static CFDataRef read_range(const struct firmware_file *file, size_t offset, size_t length)
+static FILE *open_file(const struct firmware_file *file, size_t *length)
 {
     char path[128];
     snprintf(path, sizeof(path), "/Library/Firmware/WCN7860/%s", file->name);
-    FILE *fp = fopen(path, "rb");
-    if (!fp) { perror(path); return NULL; }
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) { perror(path); return NULL; }
+    struct stat info;
+    FILE *fp = NULL;
+    if (fstat(fd, &info) == 0 && S_ISREG(info.st_mode) && info.st_size >= (off_t)file->minimum &&
+        info.st_size <= (off_t)file->maximum) {
+        *length = (size_t)info.st_size;
+        fp = fdopen(fd, "rb");
+    }
+    if (!fp) close(fd);
+    return fp;
+}
+
+static CFDataRef read_range(const struct firmware_file *file, size_t offset, size_t length)
+{
+    size_t actual;
+    FILE *fp = open_file(file, &actual);
+    if (!fp) return NULL;
     CFMutableDataRef data = NULL;
-    if (fseek(fp, 0, SEEK_END) == 0 && ftell(fp) == (long)file->size && fseek(fp, (long)offset, SEEK_SET) == 0)
+    if (actual == file->size && fseek(fp, (long)offset, SEEK_SET) == 0)
         data = CFDataCreateMutable(NULL, length);
     if (data) {
         CFDataSetLength(data, length);
@@ -38,13 +56,18 @@ static int send_firmware(io_service_t wifi)
 {
     const struct firmware_file *amss = NULL;
     size_t count = sizeof(firmware) / sizeof(firmware[0]);
-    for (size_t i = 0; i < count; ++i)
+    for (size_t i = 0; i < count; ++i) {
+        FILE *fp = open_file(&firmware[i], &firmware[i].size);
+        if (!fp) return 1;
+        fclose(fp);
         if (!strcmp(firmware[i].name, "amss20.bin")) amss = &firmware[i];
+    }
     if (!amss) return 1;
 
     // IOUserClient's set-properties MIG entry accepts 4 MiB of serialized
     // data. Leave room for dictionary keys and even XML/base64 serialization.
-    const size_t chunk = 0x280000;
+    // At most 1 MiB of other files accompany the final AMSS chunk.
+    const size_t chunk = 0x1e0000;
     for (size_t offset = 0; offset < amss->size; offset += chunk) {
         size_t part = amss->size - offset;
         if (part > chunk) part = chunk;

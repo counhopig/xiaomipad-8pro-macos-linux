@@ -644,7 +644,7 @@ class Installer:
                     need(tokens and re.fullmatch('[0-9a-f]{64}', tokens[0]), 'Invalid sensor archive checksum')
                     need((capture / name).stat().st_size == size and digest(capture / name) == tokens[0],
                          'Sensor archive transfer mismatch')
-                pack = sensors.build(text, capture, allow_unpinned_rom_sensors=getattr(
+                pack = sensors.build(text, capture, live_rom=True, allow_unpinned_rom_sensors=getattr(
                     self.args, 'allow_unpinned_rom_sensors', False))
                 checksum = digest(pack)
                 pack.replace(target)

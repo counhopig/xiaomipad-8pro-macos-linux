@@ -1558,6 +1558,12 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             (directory / name).write_bytes(data)
         subprocess.run([sys.executable, repo / 'tools/stock-inputs.py', '--inputs', inputs],
                        check=True, capture_output=True)
+        cache = runpy.run_path(str(repo / 'tools/build-support/firmware_cache.py'))
+        fixtures = [dict(path='Adreno830/' + name, size=len(data), sha256=hashlib.sha256(data).hexdigest())
+                    for name, data in blobs.items()]
+        self.enterContext(patch.dict(cache['owner_entry'].__globals__, pins=lambda: fixtures))
+        self.enterContext(patch.dict(cache, pins=lambda: fixtures))
+        self.enterContext(patch.object(runpy, 'run_path', return_value=cache))
         self.assertEqual({src.name for src, _ in desktop['firmware_entries'](inputs / 'piano-firmware')}, set(blobs))
         name = next(iter(blobs))
         for data in (blobs[name][:-1], bytes(len(blobs[name]))):
@@ -1698,7 +1704,12 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for name in names:
             (src / name).write_bytes(name.encode())
         self.assertNotEqual(build['keyboard_version'](inputs), changed)
-        build['stage_piano_firmware'](out, inputs)
+        with self.assertRaises(ValueError):
+            build['stage_piano_firmware'](out, inputs)
+        cache = runpy.run_path(str(repo / 'tools/build-support/firmware_cache.py'))
+        pins = [dict(path=n, size=len(n), sha256=hashlib.sha256(n.encode()).hexdigest()) for n in names]
+        with patch.dict(cache['owner_entry'].__globals__, pins=lambda: pins), patch.object(runpy, 'run_path', return_value=cache):
+            build['stage_piano_firmware'](out, inputs)
         for name in names:
             self.assertEqual((dst / name).read_bytes(), (src / name).read_bytes())
         (dst / 'unrelated').touch()
@@ -1884,7 +1895,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             (private / 'WCN7860' / pin['name']).write_bytes(blob)
             text = text.replace(pin['sha256'], hashlib.sha256(blob).hexdigest())
         board.write_text(text)
-        self.enterContext(patch.dict(desk_mod["desktop_recipe"].__globals__, firmware_entries=lambda inputs: (), video_firmware=lambda inputs: None))
+        self.enterContext(patch.dict(desk_mod["desktop_recipe"].__globals__, firmware_entries=lambda *inputs: (), video_firmware=lambda *inputs: None))
         with patch.dict(os.environ, {'PROJECT_REVISION': '000000000000'}):
             prof0 = desk_mod['desktop_recipe'](fake_out, None, self.root / 'desk-w0',
                                                firmware_root=Path(os.path.relpath(private)))

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import stat
 import struct
 import sys
 import tarfile
@@ -323,6 +324,30 @@ class Isolation(Temporary):
         with patch.dict(A['scan'].__globals__, PINS=[fake]), self.assertRaisesRegex(ValueError, 'window'):
             A['scan']('renamed', b'prefix' + blob + b'suffix')
 
+    def test_variant_and_global_exclusions(self):
+        variants = [v for pin in A['PINS'] for v in pin.get('variants', ())]
+        self.assertEqual(sorted(v['size'] for v in variants), [12088, 25340, 111892, 125292, 2413256])
+        for variant in variants:
+            self.assertIn(variant['sha256'], A['_owner_digests']())
+            for data in (variant['sha256'].upper().encode(), bytes.fromhex(variant['sha256'])):
+                with self.assertRaisesRegex(ValueError, 'stock digest'):
+                    A['scan']('renamed', b'prefix' + data)
+        for name in ('bd_p81.elf', 'bd_p81gl.elf', 'regdb_xiaomi.bin', 'gen80000_aqe.fw'):
+            with self.assertRaises(ValueError):
+                A['scan']('some/path/' + name, b'changed')
+            with self.assertRaises(ValueError):
+                A['_ram_member']('opt/' + name, stat.S_IFREG, b'changed')
+        for name, header, size in (('zap.mbn', b'\x7fELF', 12088), ('aqe.fw', bytes(4) + b'\1\0P\1', 25340)):
+            blob = header.ljust(size, b'x')
+            fake = dict(path=name, size=1, sha256='0' * 64, windows=[],
+                        variants=[dict(size=size, sha256=SHA(blob))])
+            with patch.dict(A['scan'].__globals__, PINS=[fake]):
+                for data in (blob, b'pad' + blob + b'other'):
+                    with self.assertRaisesRegex(ValueError, 'stock payload'):
+                        A['scan']('renamed', data)
+                    with self.assertRaisesRegex(ValueError, 'stock payload'):
+                        A['_ram_member']('renamed', stat.S_IFREG, data)
+
     def test_generation_rollback_and_corrupt_current(self):
         cache = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
         parent = self.output / 'EFI/DARWIN/firmware'
@@ -358,6 +383,67 @@ class Isolation(Temporary):
         self.assertEqual((previous / name).read_bytes(), b'A')
         stage(b'E')
         self.assertEqual((previous / name).read_bytes(), b'D')
+
+    def test_changed_wlan_requires_complete_default_bundle(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        cache = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
+        owner = self.inputs / 'piano-firmware'
+        board = owner / 'WCN7860/bdwlan.elf'
+        nvm = owner / 'Bluetooth/gngbtnv20.b2e'
+        pins = []
+        for entry in cache['pins']():
+            path = owner / entry['path']
+            path.parent.mkdir(exist_ok=True, parents=True)
+            data = entry['path'].encode()
+            if path == board:
+                data = bytearray(32768)
+                data[:7] = b'\x7fELF\1\1\1'
+                struct.pack_into('<I', data, 28, 52)
+                struct.pack_into('<3H', data, 40, 52, 32, 1)
+                struct.pack_into('<8I', data, 52, 1, 1024, 0, 0, 4096, 4096, 6, 4096)
+            pin = dict(path=entry['path'], size=len(data), sha256=SHA(data))
+            if path == board:
+                pin = dict(entry, **pin, bytes=len(data))
+            pins.append(pin)
+            if path != nvm:
+                path.write_bytes(data)
+        (self.output / 'UniXNU.efi').write_bytes(b'fixture')
+        self.enterContext(patch.dict(cache['stage_esp'].__globals__, pins=lambda: pins))
+        self.enterContext(patch.dict(cache, pins=lambda: pins))
+        original = runpy.run_path
+        steps = []
+
+        def load(path, *args, **kwargs):
+            if Path(path).name == 'preflight.py':
+                return dict(check=lambda *a, **kw: [])
+            if Path(path).name == 'firmware_cache.py':
+                return cache
+            return original(path, *args, **kwargs)
+
+        def run(python, script, *args):
+            steps.append(Path(script).name)
+            if steps[-1] == 'installer-pack':
+                index = args[args.index('--esp-files') + 1] / 'EFI/DARWIN/firmware/current/COMPLETE'
+                self.assertEqual('--require-firmware' in args, nvm.exists())
+                self.assertEqual(index.exists(), nvm.exists())
+                if index.exists():
+                    files = json.loads(index.read_bytes())['files']
+                    self.assertEqual(len(files), 17)
+                    self.assertEqual(files['WCN7860/bdwlan.elf'], SHA(board.read_bytes()))
+                args[args.index('--output') + 1].mkdir()
+
+        with patch.dict(build['bundle'].__globals__, run=run, _pin_boot_batch=lambda *args: args), \
+                patch.object(runpy, 'run_path', load), redirect_stdout(io.StringIO()):
+            build['bundle'](self.output, self.inputs, 'macos')
+            self.assertIn('installer-pack', steps)
+            steps.clear()
+            board.write_bytes(board.read_bytes()[:-1] + b'X')
+            with self.assertRaisesRegex(ValueError, 'WCN7860.*complete.*ESP.*gngbtnv20.b2e'):
+                build['bundle'](self.output, self.inputs, 'macos')
+            self.assertEqual(steps, [])
+            nvm.write_bytes(b'Bluetooth/gngbtnv20.b2e')
+            build['bundle'](self.output, self.inputs, 'macos')
+            self.assertIn('installer-pack', steps)
 
     def test_source_bundle_uses_one_relative_owner_root_for_drivers_and_esp(self):
         build = runpy.run_path(str(ROOT / 'tools/build'))
@@ -453,7 +539,7 @@ class Isolation(Temporary):
         (self.repo / 'pins').mkdir()
         (self.repo / 'pins/prebuilt-exclusions.lock.toml').write_text(
             f'[[file]]\npath="{pin["path"]}"\nsize={len(blob)}\nsha256="{SHA(blob)}"\n')
-        with patch.dict(cache['stage_esp'].__globals__, ROOT=self.repo):
+        with patch.dict(cache['stage_esp'].__globals__, pins=lambda: [pin]):
             cache['stage_esp'](self.inputs, self.output)
             current = self.output / 'EFI/DARWIN/firmware/current'
             self.assertEqual((current / pin['path']).read_bytes(), blob)

@@ -16,6 +16,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PINS = tomllib.loads((ROOT / 'pins/prebuilt-exclusions.lock.toml').read_text())['file']
 UEFI = runpy.run_path(str(ROOT / 'tools/fw-extract-stock-uefi.py'))
 NAMES = [Path(pin['path']).name.lower() for pin in PINS]
+NAMES += ['bd_p81.elf', 'bd_p81gl.elf', 'regdb_xiaomi.bin', 'novatek_nt36532e_boe_fw.bin',
+          'novatek_nt36532e_csot_fw.bin']
 PRIVATE = NAMES + [
     'mipps_keys_local', 'mipps-keys.bin', 'mippskeys', 'piano-sensors.pack', 'identity.bin',
     'libclang_rt.cc_kext', 'kernelcollection', 'kernel_debug_kit', 'desktop_collection.bin',
@@ -25,7 +27,8 @@ PRIVATE = NAMES + [
     '/home/', '/users/', '/private/var/folders/', '/private/tmp/', '/run/private/', '/root/', '/tmp/',
 ]
 MARKERS = tuple(m.encode(enc) for m in PRIVATE for enc in ('ascii', 'utf-16le'))
-DIGESTS = tuple(m for pin in PINS for m in (pin['sha256'].encode(), bytes.fromhex(pin['sha256'])))
+DIGESTS = tuple(m for entry in PINS for pin in (entry, *entry.get('variants', ()))
+                for m in (pin['sha256'].encode(), bytes.fromhex(pin['sha256'])))
 STOCK_GUID = uuid.UUID('A1E235DE-E825-4591-9623-C43175811826').bytes_le
 # Only generated APRIORI, PcdDxe and the alignment section in the source-built piano profile.
 RAW = {
@@ -71,7 +74,36 @@ def reject_container(name, data):
     check(not data.startswith(CONTAINERS), f'{name}: unexpected container')
 
 
+def stock_payload(name, data):
+    # Reject a renamed file, a whole image inside another member or a recognizable
+    # unaligned slice. Search keys and SHA-256 windows are public metadata only.
+    for pin in PINS:
+        for variant in (pin, *pin.get('variants', ())):
+            if len(data) == variant['size']:
+                check(hashlib.sha256(data).hexdigest() != variant['sha256'], f'{name}: stock payload')
+        for _, prefix, digest in pin['windows']:
+            key = prefix.to_bytes(2, 'big')
+            pos = data.find(key)
+            while pos != -1:
+                check(hashlib.sha256(data[pos:pos + 64]).hexdigest() != digest, f'{name}: stock payload window')
+                pos = data.find(key, pos + 1)
+    # Variant bytes need not be present on the build host. Search embedded ELF
+    # and A8xx microcode starts (reserved word and version), then compare the
+    # complete image digest. Keep every existing unaligned 64-byte window.
+    for start, suffix in ((rb'\x7fELF', ('.elf', '.mbn')), (rb'\x00{4}.\x00.\x01', ('.fw',))):
+        candidates = [v for p in PINS if p.get('path', '').endswith(suffix)
+                      for v in p.get('variants', ()) if v['size'] <= len(data)]
+        if candidates:
+            for match in re.finditer(start, data, re.S):
+                pos = match.start()
+                for variant in candidates:
+                    if pos + variant['size'] <= len(data):
+                        digest = hashlib.sha256(memoryview(data)[pos:pos + variant['size']]).hexdigest()
+                        check(digest != variant['sha256'], f'{name}: embedded stock payload')
+
+
 def scan(name, data):
+    check(Path(name).name.lower() not in NAMES, f'{name}: private firmware filename')
     lower = data.lower()
     check(not any(marker in lower for marker in MARKERS) and STOCK_GUID not in data,
           f'{name}: forbidden release marker')
@@ -82,17 +114,7 @@ def scan(name, data):
     for match in re.finditer(b'PMIPKEY1', data):
         start = match.end()
         check(data[start:start + 4] == bytes(4), f'{name}: populated MiPPS table')
-    # Reject a renamed file, a whole image inside another member or a recognizable
-    # unaligned slice. Search keys and SHA-256 windows are public metadata only.
-    for pin in PINS:
-        if len(data) == pin['size']:
-            check(hashlib.sha256(data).hexdigest() != pin['sha256'], f'{name}: stock payload')
-        for _, prefix, digest in pin['windows']:
-            key = prefix.to_bytes(2, 'big')
-            pos = data.find(key)
-            while pos != -1:
-                check(hashlib.sha256(data[pos:pos + 64]).hexdigest() != digest, f'{name}: stock payload window')
-                pos = data.find(key, pos + 1)
+    stock_payload(name, data)
     # Archive wrappers inside code or alignment gaps are equally unsupported.
     # Use complete magic values to avoid accidental two-byte opcode matches.
     check(not any(m in data for m in (b'!<arch>\n', b'!<thin>\n', b'PK\x03\x04', b'\xfd7zXZ\x00',
@@ -230,6 +252,10 @@ def literals(name):
             result.append((b'__cstring', Path(pin['path']).name.encode()))
             if hashes:
                 result.append((b'__const', bytes.fromhex(pin['sha256'])))
+    # Literal indices are serialized. Append new fields to retain the original indices.
+    if hashes:
+        result.extend((b'__const', bytes.fromhex(v['sha256'])) for p in PINS
+                      if p['path'].startswith(group) for v in p.get('variants', ()))
     return result
 
 
@@ -321,7 +347,8 @@ def _owner_digests():
     profile = tomllib.loads((ROOT / 'pins/stock-piano.toml').read_text())
     rows = [*profile['sensors']['files'], *profile['firmware']]
     rows.extend(r['global_variant'] for r in profile['firmware'] if 'global_variant' in r)
-    return {r['sha256'] for r in rows}
+    rows.extend(v for r in profile['firmware'] for v in r.get('variants', ()))
+    return {r['sha256'] for r in rows} | {v['sha256'] for p in PINS for v in (p, *p.get('variants', ()))}
 
 
 def _ram_json(name, data):
@@ -365,6 +392,7 @@ def _ram_member(name, mode, data):
     digest = hashlib.sha256(data).hexdigest()
     if stat.S_ISREG(mode):
         check(digest not in _owner_digests(), f'{name}: owner firmware or sensor payload')
+        stock_payload(name, data)
         if lower.endswith('.json'):
             _ram_json(name, data)
         check(not re.search(rb'(?m)^[ \t]*(?:default_mapping_[xy]|project_vendor_id|cfg_lcd_base_edge)\s*=',

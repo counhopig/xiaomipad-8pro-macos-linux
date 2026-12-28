@@ -100,19 +100,18 @@ def _board_name():
     return os.environ.get('BOARD', 'piano')
 
 
-def firmware_entries(firmware_root):
-    specs = runpy.run_path(str(PROJECT / 'tools/stock-inputs.py'))['firmware_specs']()
-    for name, (length, digest) in specs.items():
-        src = Path(firmware_root) / 'Adreno830' / name
-        if src.is_symlink() or src.parent.is_symlink() or not src.is_file():
-            raise ValueError(f'Missing GPU firmware {name}: expected {src}')
-        if src.stat().st_size != length or hashlib.sha256(src.read_bytes()).hexdigest() != digest:
-            raise ValueError(f'GPU firmware differs from the board pin: {src}')
-        yield src, 'Library/Firmware/Adreno830/' + name
+def firmware_entries(firmware_root, inventory=None):
+    cache = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))
+    for pin in cache['pins']():
+        if pin['path'].startswith('Adreno830/'):
+            entry, _ = cache['owner_entry'](firmware_root, pin['path'])
+            if inventory is not None:
+                inventory[pin['path']] = entry
+            yield Path(firmware_root) / pin['path'], 'Library/Firmware/' + pin['path']
 
 
-def video_firmware(firmware_root=None):
-    """The Iris VPU firmware at the path Sm8750Video reads, checked against its stock pin."""
+def video_firmware(firmware_root=None, inventory=None):
+    """The Iris VPU firmware at the path Sm8750Video reads, checked against the owner inventory."""
     board = _board_name()
     if 'Sm8750Video' not in runpy.run_path(str(SUPPORT / 'collection.py'))['MODULES']:
         return None
@@ -122,8 +121,12 @@ def video_firmware(firmware_root=None):
         raise ValueError(f'Missing video firmware {member}: expected {src}')
     pins = tomllib.loads((PROJECT / 'pins/vendor-firmware.lock.toml').read_text())['file']
     pin, = [entry for entry in pins if entry['path'] == member]
-    if src.stat().st_size != pin['size'] or hashlib.sha256(src.read_bytes()).hexdigest() != pin['sha256']:
-        raise ValueError(f'Invalid video firmware, expected the board pin: {src}')
+    try:
+        entry, _ = runpy.run_path(str(SUPPORT / 'firmware_cache.py'))['owner_entry'](firmware_root, member, pin)
+        if inventory is not None:
+            inventory[member] = entry
+    except ValueError as error:
+        raise ValueError(f'Invalid video firmware: {src}') from error
     return src, 'Library/Firmware/' + member
 
 
@@ -145,7 +148,7 @@ def display_override(work):
 def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
     # build_volumes consumes this recipe under the desktop work directory.
     if firmware_root is not None:
-        firmware_root = Path(firmware_root).resolve()
+        firmware_root = Path(os.path.abspath(firmware_root))
     graphics = output / 'graphics'
     bundle = graphics / BUNDLE
     if not runpy.run_path(str(SUPPORT / 'metal_driver.py'))['bundle_complete'](bundle):
@@ -157,8 +160,13 @@ def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
         settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, accessibility_keyboard=True, skip_setup=True)
 
     files = []
+    inventory = {}
     def add(source, target, volume='Project', mode=0o644):
-        files.append(dict(source=str(source), path=target, volume=volume, mode=mode))
+        item = dict(source=str(source), path=target, volume=volume, mode=mode)
+        if target.startswith('Library/Firmware/'):
+            entry = inventory[target.removeprefix('Library/Firmware/')]
+            item.update(firmware_sha256=entry['sha256'], firmware_bytes=entry['size'])
+        files.append(item)
 
     identity = runpy.run_path(str(PROJECT / 'tools/project_identity.py'))
     identity_root = work / 'identity'
@@ -178,11 +186,11 @@ def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
     utilities = output / 'utilities/install'
     for file, mode in runpy.run_path(str(SUPPORT / 'utilities.py'))['install_entries'](utilities, development=development):
         add(file, str(file.relative_to(utilities)), mode=mode)
-    for src, target in services['firmware_entries'](firmware_root):
+    for src, target in services['firmware_entries'](firmware_root, inventory):
         add(src, target)
-    for src, target in firmware_entries(firmware_root):
+    for src, target in firmware_entries(firmware_root, inventory):
         add(src, target)
-    vfw = video_firmware(firmware_root)
+    vfw = video_firmware(firmware_root, inventory)
     if vfw is not None:
         add(*vfw)
     for src in sorted(path for path in bundle.rglob('*') if path.is_file()):
@@ -376,8 +384,11 @@ def _recipe_volume_digests(profile_path):
             # What image/build_volumes.py overlay() gives the entry: without a mode, the source file's.
             mode = item.get('mode', Path(item['source']).stat().st_mode & 0o777)
             h.update(json.dumps([mode, item.get('uid', 0), item.get('gid', 0)]).encode() + b'\0')
-            with Path(item['source']).open('rb') as stream:
-                h.update(hashlib.file_digest(stream, 'sha256').digest())
+            if 'firmware_sha256' in item:
+                h.update(bytes.fromhex(item['firmware_sha256']))
+            else:
+                with Path(item['source']).open('rb') as stream:
+                    h.update(hashlib.file_digest(stream, 'sha256').digest())
         hashes[vol] = h.hexdigest()
     return hashes
 

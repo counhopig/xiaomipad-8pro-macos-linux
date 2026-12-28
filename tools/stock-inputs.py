@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import subprocess
 import tempfile
 
@@ -17,7 +18,7 @@ PROJECT = Path(__file__).resolve().parents[1]
 
 def firmware_specs():
     source = PROJECT / 'drivers/soc/gpu/piano/StockFirmware.h'
-    records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', source.read_text())
+    records = re.findall(r'\{"([^"]+)",\s*(\d+),\s*\{([^}]*)\}\}', source.read_text().split('kFilesOS4[', 1)[0])
     specs = {}
     for name, length, values in records:
         digest = bytes(int(x, 0) for x in values.strip().removesuffix(',').split(','))
@@ -59,7 +60,7 @@ def read_device(wanted):
                     data = decoded.stdout
                 else:
                     data = path.read_bytes()
-                if hashlib.sha256(data).hexdigest() == digest:
+                if hashlib.sha256(data).hexdigest() in digest:
                     result[name] = base64.b64encode(data).decode()
                     break
             if name in result:
@@ -73,10 +74,31 @@ def collect(inputs, host):
     specs = firmware_specs()
     paths = {name: inputs / 'piano-firmware/Adreno830' / name for name in specs}
 
-    def matches(name, data):
-        return (len(data), hashlib.sha256(data).hexdigest()) == specs[name]
+    sys.path.insert(0, str(PROJECT / 'tools'))
+    import stock_schema as schema
+    manifest = PROJECT / 'pins/stock-piano.toml'
+    policy = {Path(row['output']).name: row for row in schema.load(manifest)['firmware']
+              if row['consumer'] == 'Sm8750Gpu'} if manifest.is_file() else {}
 
-    missing = {n for n, p in paths.items() if not p.is_file() or not matches(n, p.read_bytes())}
+    def matches(name, data):
+        if name not in policy or specs[name] != (policy[name]['bytes'], policy[name]['sha256']):
+            return (len(data), hashlib.sha256(data).hexdigest()) == specs[name]
+        try:
+            schema.identify(policy[name], data)
+            return True
+        except ValueError:
+            return False
+
+    missing = set()
+    for name in paths:
+        try:
+            limit = policy[name]['max_bytes'] if name in policy else specs[name][0]
+            data = schema.read_file(inputs / 'piano-firmware', 'Adreno830/' + name, limit)
+        except FileNotFoundError:
+            missing.add(name)
+        else:
+            if not matches(name, data):
+                missing.add(name)
     inputs.mkdir(parents=True, exist_ok=True)
 
     def install(blobs):
@@ -94,7 +116,7 @@ def collect(inputs, host):
             print(f'{name} verified')
 
     if host and missing:
-        selected = {n: specs[n][1] for n in missing}
+        selected = {n: [specs[n][1], *(v['sha256'] for v in policy.get(n, {}).get('variants', ()))] for n in missing}
         code = inspect.getsource(read_device) + f'\nread_device({selected!r})\n'
         raw = subprocess.check_output(['ssh', '-T', '--', host, 'python3 -B -'], input=code.encode())
         install({n: base64.b64decode(b, validate=True) for n, b in json.loads(raw).items()})
