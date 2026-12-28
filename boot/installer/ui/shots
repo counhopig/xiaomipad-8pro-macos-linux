@@ -1,0 +1,47 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Render every sample state in samples.jsonl, in Chinese and English, to OUTDIR/shots/*.png at
+3200x2136 with the same code the tablet runs (headless LVGL)."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+try:
+    from PIL import Image
+except ImportError:
+    Image = None  # ImageMagick also handles the raw P6 buffers.
+
+UI = Path(__file__).resolve().parent
+
+
+def main():
+    out = Path(sys.argv[1]).resolve()
+    subprocess.run([UI / 'build', '--host', out], check=True, stdout=subprocess.DEVNULL)
+    shots = out / 'shots'
+    shots.mkdir(exist_ok=True)
+    samples = [json.loads(line) for line in (UI / 'samples.jsonl').read_text().splitlines() if line.strip()]
+    for lang in ('zh', 'en'):
+        feed, names = [], []
+        for i, msg in enumerate(samples):
+            name = shots / f'{i + 1:02d}-{msg["screen"]}-{lang}'
+            feed += [json.dumps(msg, ensure_ascii=False), '{"wait":300}', json.dumps({'shot': f'{name}.ppm'})]
+            names.append(name)
+        subprocess.run([out / 'host/installer-ui', '--headless', '--lang', lang,
+                        '--font', out / 'inputs/NotoSansCJKsc-Regular.otf'],
+                       input='\n'.join(feed) + '\n', text=True, check=True, stdout=subprocess.DEVNULL)
+        for name in names:
+            ppm = name.with_suffix('.ppm')
+            with ppm.open('rb') as stream:
+                if stream.read(17) != b'P6\n3200 2136\n255\n' or ppm.stat().st_size != 17 + 3200 * 2136 * 3:
+                    raise ValueError(f'invalid landscape snapshot {name}')
+            if Image:
+                Image.open(ppm).save(name.with_suffix('.png'))
+            else:
+                subprocess.run(['magick', ppm, name.with_suffix('.png')], check=True)
+            ppm.unlink()
+            print(name.with_suffix('.png'))
+
+
+if __name__ == '__main__':
+    main()

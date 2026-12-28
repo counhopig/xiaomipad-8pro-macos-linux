@@ -1,0 +1,5 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Adapted from yzddmr6, installer UI, revision 4c19514fc7847b5dd0d81e6828c0347e28923fb3.
+The installer ships LVGL 9.6.1 lite and cJSON c859b25d under MIT, and
+Noto Sans CJK SC 523d033d under SIL OFL 1.1. See pins/installer-ui.lock.toml.
+The build verifies the upstream distributions and installs their notices.
