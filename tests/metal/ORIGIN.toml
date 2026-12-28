@@ -6,6 +6,9 @@ commit = "863cf340c258dd731765f3b79533c4fcbecdc8fc"
 license = "BSD-2-Clause-Patent"
 source_root = "tests"
 paths = ["tests/backend", "tests/compiler", "tests/conformance", "tests/driver_contract.py",
+         "tests/memoryless_pool.cpp",
          "tests/hazards.cpp", "tests/notifications.cpp", "tests/objc_images.py",
          "tests/pipeline_variants.cpp", "tests/retirement.cpp"]
 # test_fp32_probe.c is local. Kernel tests and the host manifest live outside this tree.
+# Memoryless pool backport from https://github.com/yzddmr6/TurnipMetal/pull/26
+# at 4355919174691e504b827e4a3a649749439a24b4.
