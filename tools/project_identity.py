@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Project version and attribution shared by the boot and image builders."""
 from datetime import datetime, timezone
+import json
 import os
 from pathlib import Path
 import re
@@ -65,7 +66,17 @@ def bundle_version(v=None):
 
 def revision():
     # The builder passes the revision into its containers, which cannot read a worktree's git directory.
-    return os.environ.get('PROJECT_REVISION') or subprocess.check_output(
+    override = os.environ.get('PROJECT_REVISION', '').strip()
+    if override:
+        return override
+    try:
+        identity = json.loads((ROOT.parent / 'release-identity.json').read_bytes())
+    except (FileNotFoundError, ValueError):
+        identity = None
+    commit = identity.get('commit') if isinstance(identity, dict) else None
+    if isinstance(commit, str) and re.fullmatch('[0-9a-fA-F]{12,40}', commit):
+        return commit[:12].lower()
+    return subprocess.check_output(
         ['git', '-C', ROOT, 'rev-parse', '--short=12', 'HEAD'], text=True).strip()
 
 

@@ -27,7 +27,7 @@ if test -n "$SEED_USER"; then
         fi
     done
 fi
-/usr/bin/tar -xpf "$overlay"
+/usr/bin/tar --no-overwrite-dir -xpf "$overlay"
 if test -n "$SEED_USER"; then
     chown -R 501:20 "$home"
     chmod 750 "$home"

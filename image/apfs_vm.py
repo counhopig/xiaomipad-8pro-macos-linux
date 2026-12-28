@@ -318,7 +318,7 @@ def volume_job(tools, name, container, volume, script, log, inputs=None, env=Non
     is given as the path read-only at /in/NAME (after VOLUME, whose mount decides that the container is writable). Laying out a
     container (its size, its volumes, their roles and groups) is not done here but on the image file itself (system_disk.py)."""
     path, window = (container, None) if isinstance(container, (str, Path)) else (container[0], container[1:])
-    disks, lines = [(path, writable)], ['set -eu', 'set -o pipefail']
+    disks, lines = [(path, writable)], ['set -eu', 'set -o pipefail', 'umask 022']
     for key, value in (env or {}).items():
         lines.append(f'export {key}={q(value)}')
     mounts, own = [], []

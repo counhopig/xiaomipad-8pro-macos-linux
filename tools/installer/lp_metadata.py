@@ -8,6 +8,12 @@ from hashlib import sha256
 import re
 from struct import Struct, unpack_from
 
+ATTR_READONLY = 0x1
+ATTR_SLOT_SUFFIXED = 0x2
+ATTR_UPDATED = 0x4
+ATTR_DISABLED = 0x8
+ALLOWED_ATTRS = ATTR_READONLY | ATTR_UPDATED
+
 SECTOR = 512
 PAGE = 4096
 HEADER = 3 * PAGE  # reserved sector area and two geometry blocks
@@ -38,9 +44,12 @@ def parse_geometry(data):
 
 def name(raw):
     value = raw.rstrip(b'\0').decode('ascii')
-    require(re.fullmatch('[a-zA-Z0-9_.-]+', value) and not re.search('cow|snapshot', value, re.I),
-            'Invalid LP name or unfinished snapshot')
+    require(re.fullmatch('[a-zA-Z0-9_.-]+', value), 'Invalid LP name')
     return value
+
+
+def is_snapshot_name(value):
+    return re.search('cow|snapshot', value, re.I) is not None
 
 
 @dataclass(frozen=True)
@@ -107,12 +116,14 @@ def parse_metadata(data, geometry, device_size, slot):
     result = {}
     for label, attrs, index, count, group in partitions:
         key = name(label)
-        # Refuse UPDATED/DISABLED, retrofit suffixes, stale COW and unsuffixed aliases.
-        require(key not in result and key not in ('vendor', 'odm') and attrs in (0, 1)
+        require(key not in result and key not in ('vendor', 'odm') and attrs & ~ALLOWED_ATTRS == 0
                 and group < len(groups) and index + count <= len(extents), 'Invalid LP partition or snapshot')
         group_name = name(groups[group][0])
+        # Completed Virtual A/B updates can leave empty COW groups and placeholders.
+        if is_snapshot_name(key) or is_snapshot_name(group_name):
+            require(count == 0, 'Unfinished LP snapshot')
         if group_name.endswith(('_a', '_b')):
-            require(key.endswith(group_name[-2:]), 'LP group slot mismatch')
+            require(key.removesuffix('-cow').endswith(group_name[-2:]), 'LP group slot mismatch')
         rows = []
         for i in range(index, index + count):
             sectors, target, physical, source = extents[i]

@@ -191,6 +191,25 @@ class Image(unittest.TestCase):
                 self.assertEqual(BUILD['clock_floor'](), floor)
                 self.assertIn('--format=%ct', git.call_args.args[0])
 
+    def test_revision_sources(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        identity = root / 'release-identity.json'
+        revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']
+        with patch.dict(revision.__globals__, ROOT=root / 'src'), patch.dict(os.environ), \
+                patch('subprocess.check_output', return_value='abcdef012345\n') as git:
+            os.environ['PROJECT_REVISION'] = '  '
+            for invalid in (None, '{', '[]', '{}', '{"commit":42}', '{"commit":"g123456789ab"}',
+                            '{"commit":"0123456789a"}', json.dumps(dict(commit='a' * 41))):
+                if invalid is not None:
+                    identity.write_text(invalid)
+                self.assertEqual(revision(), 'abcdef012345')
+            git.side_effect = FileNotFoundError('git')
+            identity.write_text(json.dumps(dict(commit='ABCDEF012345' + 'f' * 28)))
+            del os.environ['PROJECT_REVISION']
+            self.assertEqual(revision(), 'abcdef012345')
+            os.environ['PROJECT_REVISION'] = '  override  '
+            self.assertEqual(revision(), 'override')
+
     def test_clean_room_import(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'src'
@@ -202,8 +221,12 @@ class Image(unittest.TestCase):
             self.assertFalse((src / 'firmware').exists())
             self.assertTrue((src / 'tools/installer/installer-setup').is_file())
             self.assertTrue((src / 'drivers/soc/sensors/make-piano-sensor-pack.py').is_file())
+            (src.parent / 'release-identity.json').write_text(json.dumps(dict(commit='123456789abc')))
             script = BUILD['PYTHON_CHECK'].replace('/opt/installer/src', str(src))
             script += """
+import os
+os.environ['PATH'] = ''
+assert runpy.run_path(str(tablet.REPO / 'tools/project_identity.py'))['revision']() == '123456789abc'
 assert tablet.REPO == setup_server.tablet.REPO
 assert len(list(tablet.esp_firmware.members())) == 18
 assert len(tablet.owner_inputs.stock.load()['firmware']) == 17
@@ -340,9 +363,17 @@ assert tablet.main.menu_config.LAYOUTS['android-macos']
         image = directory / 'installer.img'
         modules = Path(self.enterContext(tempfile.TemporaryDirectory()))
         board = []
+        package = modules / 'opt/installer'
+        scripts = {}
 
         def inspect(name, mode, data):
             record = AUDIT['_ram_member'](name, mode, data)
+            if name in ('init', 'opt/installer/src/image/apfs_vm.py'):
+                scripts[name] = data.decode()
+            if name in ('opt/installer/release-identity.json', 'opt/installer/src/tools/project_identity.py'):
+                dest = modules / name
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(data)
             if name == 'etc/installer-board':
                 board.append(data.decode())
             if name.startswith('lib/modules/') and name.endswith('.ko'):
@@ -353,6 +384,15 @@ assert tablet.main.menu_config.LAYOUTS['android-macos']
             self.assertEqual(AUDIT['audit_installer'](image, inventory, export=BUILD['exports'](directory, 900)),
                              len(inventory))
         config, = board
+        revision = json.loads((package / 'release-identity.json').read_text())['commit'][:12]
+        self.assertRegex(revision, '^[0-9a-f]{12}$')
+        self.assertIn(f"PROJECT_REVISION='{revision}'", config.splitlines())
+        self.assertIn('umask 077', scripts['init'])
+        self.assertIn('export PROJECT_REVISION', scripts['init'].split('. /etc/installer-board')[1])
+        self.assertIn('umask 022', scripts['opt/installer/src/image/apfs_vm.py'].split('def volume_job(')[1])
+        code = "import runpy; print(runpy.run_path('src/tools/project_identity.py')['revision']())"
+        self.assertEqual(subprocess.check_output([sys.executable, '-IB', '-c', code], cwd=package, text=True,
+                                                 env={'PATH': '', 'PYTHONDONTWRITEBYTECODE': '1'}).strip(), revision)
         self.assertIn(f"CLOCK_FLOOR={BUILD['clock_floor']()}", config.splitlines())
         self.assertEqual(len(list(modules.glob('*.ko'))), 27)
         self.assertEqual(inventory['lib/modules/autoload/01-nvmem_qcom-spmi-sdam.ko'][2], LOCK['rtc'][0]['sha256'])

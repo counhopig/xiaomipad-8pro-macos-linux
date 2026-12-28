@@ -83,21 +83,30 @@ def project_mounts(recipe):
 
 
 def overlay(path, volume, recipe, settings, originals):
+    items = []
+    for item in recipe.get('file', []):
+        if item['volume'] not in RECIPE_VOLUMES:
+            raise ValueError('invalid overlay volume')
+        if item['volume'] == volume:
+            dest = PurePosixPath(item['path'])
+            if dest.is_absolute() or '..' in dest.parts or not dest.parts:
+                raise ValueError('expected a relative destination within the volume')
+            items.append((dest, item))
+    seeds = list(seed.files(settings, originals)) if volume == 'Data' else []
+    paths = [dest for dest, _ in items] + [PurePosixPath(row[0]) for row in seeds]
+    parents = {parent for dest in paths for parent in dest.parents if parent.parts}
     with tarfile.open(path, 'x') as tar:
+        for parent in sorted(parents):
+            entry = tarfile.TarInfo(str(parent))
+            entry.type, entry.mode, entry.uid, entry.gid = tarfile.DIRTYPE, 0o755, 0, 0
+            tar.addfile(entry)
         has_launchd_overrides = False
         if volume == 'Project':
             listing = project_mounts(recipe)
             entry = tarfile.TarInfo(MOUNTS)
             entry.mode, entry.size = 0o644, len(listing)
             tar.addfile(entry, io.BytesIO(listing))
-        for item in recipe.get('file', []):
-            if item['volume'] not in RECIPE_VOLUMES:
-                raise ValueError('invalid overlay volume')
-            if item['volume'] != volume:
-                continue
-            dest = PurePosixPath(item['path'])
-            if dest.is_absolute() or '..' in dest.parts or not dest.parts:
-                raise ValueError('expected a relative destination within the volume')
+        for dest, item in items:
             if 'link' in item:
                 entry = tarfile.TarInfo(str(dest))
                 entry.type, entry.linkname, entry.mode = tarfile.SYMTYPE, item['link'], 0o755
@@ -126,7 +135,7 @@ def overlay(path, volume, recipe, settings, originals):
                 with src.open('rb') as file:
                     tar.addfile(entry, file)
         if volume == 'Data':
-            for dest, data, mode, uid, gid in seed.files(settings, originals):
+            for dest, data, mode, uid, gid in seeds:
                 if dest == seed.DISABLED and has_launchd_overrides:
                     continue
                 entry = tarfile.TarInfo(dest)
@@ -136,6 +145,8 @@ def overlay(path, volume, recipe, settings, originals):
                     continue
                 entry.mode, entry.uid, entry.gid, entry.size = mode, uid, gid, len(data)
                 tar.addfile(entry, io.BytesIO(data))
+    # Data templates retain their own directory modes and ownership. Compare only payload members.
+    return str(paths[0]) if paths else None
 
 
 def original_settings(tools, os_image, tmp):
@@ -162,13 +173,13 @@ def stage_data(tools, container, os_image, tmp, recipe):
     work = tmp.parent
     archive = tmp / 'overlay.tar'
     settings = recipe.get('settings', {})
-    overlay(archive, 'Data', recipe, settings, original_settings(tools, os_image or container, tmp))
+    first = overlay(archive, 'Data', recipe, settings, original_settings(tools, os_image or container, tmp))
     env = {'SEED_USER': settings.get('user', ''), 'SEED_TEMPLATES': ' '.join(seed.user_templates(settings))}
     inputs = {'os': (os_image, 'apfs') if os_image else (VOLUME['System'], 'volume'), 'overlay': (archive, 'file')}
     volume_job(tools, 'Data', container, VOLUME['Data'], ARCHIVE_OPTIONS + (HERE / 'data-template.sh').read_text(),
                work/'Data.log', inputs=inputs, env=env)
-    verify = '''ls -ld *
-/usr/bin/tar -df "$overlay"
+    verify = f'''ls -ld *
+/usr/bin/tar -df "$overlay" --starting-file={q(first)}
 test -d private/var/db/dslocal/nodes/Default/users
 ls -ld Library/Apple Users Volumes private/var
 '''

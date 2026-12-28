@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from pathlib import Path
 import struct
 import sys
+import tarfile
 import tempfile
 import tomllib
 import unittest
@@ -330,6 +331,48 @@ class SystemDiskCheckpointTests(unittest.TestCase):
                     with system_disk.StoreImage(path, 1) as store:
                         with self.assertRaisesRegex(OSError, 'short read'):
                             store.pages(0, 1)
+
+
+class VolumePermissions(unittest.TestCase):
+    def test_job_resets_private_installer_umask(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        with tarfile.open(root / 'files.tar', 'w') as archive:
+            archive.addfile(tarfile.TarInfo('Library/Displays/file'))
+        with patch.object(apfs_vm, 'job') as job:
+            apfs_vm.volume_job(None, 'Data', 'disk', 0, 'mkdir -p Cryptexes/OS\ntar -xpf files.tar', 'log')
+        script = job.call_args.args[2]
+        self.assertTrue(script.startswith('set -eu\nset -o pipefail\numask 022\n'))
+        script = script.replace('cd /m', 'cd .')
+        previous = os.umask(0o077)
+        try:
+            subprocess.run(['bash', '-c', 'mount() { :; }\numount() { :; }\n' + script], cwd=root, check=True)
+        finally:
+            os.umask(previous)
+        for directory in ('Cryptexes', 'Cryptexes/OS', 'Library', 'Library/Displays'):
+            self.assertEqual((root / directory).stat().st_mode & 0o777, 0o755)
+
+    def test_overlay_parents(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / 'file').write_bytes(b'test')
+        for volume in ('Project', 'Data'):
+            recipe = dict(base=root, project_mounts=['usr/local'], file=[
+                dict(volume=volume, path='usr/local/bin/tool', source='file', uid=os.getuid(), gid=os.getgid()),
+                dict(volume=volume, path='usr/local/lib/link', link='../bin/tool')])
+            path = root / volume
+            first = build_volumes.overlay(path, volume, recipe, {}, {})
+            with tarfile.open(path) as archive:
+                entries = archive.getmembers()
+                dirs = [e for e in entries if e.isdir()]
+                self.assertEqual(entries[:len(dirs)], dirs)
+                expected = {str(p) for e in entries if not e.isdir() for p in Path(e.name).parents if p.parts}
+                self.assertEqual([e.name for e in dirs], sorted(expected, key=Path))
+                self.assertTrue(all((e.mode, e.uid, e.gid) == (0o755, 0, 0) for e in dirs))
+                self.assertTrue(archive.getmember('usr/local/lib/link').issym())
+            if volume == 'Data':
+                (root / 'usr').mkdir(mode=0o700)
+                subprocess.run(['tar', '--no-overwrite-dir', '-xpf', path], cwd=root, check=True)
+                self.assertEqual((root / 'usr').stat().st_mode & 0o777, 0o700)
+                subprocess.run(['tar', '-df', path, '--starting-file', first], cwd=root, check=True)
 
 
 class GuestJobCleanup(unittest.TestCase):

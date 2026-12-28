@@ -550,7 +550,9 @@ def native(work):
         raise ValueError(f'{board}: missing sdam_trial_offset in [boot.stage0]')
     options = json.loads((work / 'options.json').read_text())
     seconds = options['session_seconds']
+    identity = json.loads((work / 'release-identity.json').read_text())
     (root / 'etc/installer-board').write_text(
+        f"PROJECT_REVISION='{identity['commit'][:12]}'\n"
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
         f'SDAM_OF_SUFFIX={sdam_of_suffix}\nSDAM_HEADER_OFFSET={sdam_header_offset}\n'
         f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={sdam_offset}\n'

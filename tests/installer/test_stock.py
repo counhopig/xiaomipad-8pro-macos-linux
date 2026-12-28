@@ -35,7 +35,8 @@ def sha(data):
     return hashlib.sha256(data).digest()
 
 
-def image(slot='a', minor=2, physical=256, fragment=False, attrs=1, group='default', target=0, wrong=False):
+def image(slot='a', minor=2, physical=256, fragment=False, attrs=1, group='default', target=0, wrong=False,
+          flags=1, cow_limit=None, placeholders=(), active=None):
     """Independent wire fixture, two slots with only the selected slot populated."""
     data = bytearray(SIZE)
     geom = bytearray(struct.pack('<II32sIII', 0x616c4467, 52, b'', PAGE, 2, PAGE))
@@ -44,12 +45,20 @@ def image(slot='a', minor=2, physical=256, fragment=False, attrs=1, group='defau
         data[offset:offset + len(geom)] = geom
     prefix = 'vendor_' + ('b' if wrong else slot)
     parts = struct.pack('<36s4I', prefix.encode(), attrs, 0, 1 + fragment, 0)
-    parts += struct.pack('<36s4I', ('odm_' + slot).encode(), 1, 1 + fragment, 1, 0)
+    parts += struct.pack('<36s4I', ('odm_' + slot).encode(), attrs, 1 + fragment, 1, 0)
     extents = struct.pack('<QIQI', 16, target, 128, 0)
     if fragment:
         extents += struct.pack('<QIQI', 24, 0, 384, 0)
     extents += struct.pack('<QIQI', 8, 0, physical, 0)
     groups = struct.pack('<36sIQ', group.encode(), 0, SIZE)
+    if cow_limit is not None:
+        groups += struct.pack('<36sIQ', b'cow', 0, cow_limit)
+    for key, group_index in placeholders:
+        parts += struct.pack('<36s4I', key.encode(), 0, len(extents) // 24, 0, group_index)
+    if active:
+        key, group_index = active
+        parts += struct.pack('<36s4I', key.encode(), 0, len(extents) // 24, 1, group_index)
+        extents += struct.pack('<QIQI', 8, 0, 512, 0)
     devices = struct.pack('<QIIQ36sI', 128, PAGE, 0, SIZE, b'super', 0)
     area = parts + extents + groups + devices
     size = 256 if minor == 2 else 128
@@ -59,7 +68,7 @@ def image(slot='a', minor=2, physical=256, fragment=False, attrs=1, group='defau
         header.extend(struct.pack('<3I', cursor, len(rows) // stride, stride))
         cursor += len(rows)
     if size == 256:
-        header.extend(struct.pack('<I124x', 1))
+        header.extend(struct.pack('<I124x', flags))
     header[12:44] = sha(header)
     for copy in (0, 2):
         start = (3 + 'ab'.index(slot) + copy) * PAGE
@@ -78,6 +87,29 @@ class LogicalPartition(unittest.TestCase):
                 self.assertEqual(parts['vendor'].dm_table('8:33'), ['0 16 linear 8:33 128'])
                 with self.assertRaises(ValueError):
                     lp.read_super(io.BytesIO(data), 'a' if slot == 'b' else 'b')
+
+    def test_completed_hyperos_406_ota(self):
+        placeholders = [('vendor_a-cow', 1), ('odm_a-cow', 1), ('system_a-cow', 1)]
+        for limit in (0, SIZE // 2):
+            for attrs in (0, 1, 4, 5):
+                with self.subTest(limit=limit, attrs=attrs):
+                    data = image(group='dynamic_a', attrs=attrs, cow_limit=limit, placeholders=placeholders)
+                    self.assertEqual(lp.read_super(io.BytesIO(data), 'a'), {
+                        'vendor': lp.Partition('vendor_a', ((128, 16),)),
+                        'odm': lp.Partition('odm_a', ((256, 8),)),
+                    })
+
+    def test_snapshot_allocations_and_slot_placeholders(self):
+        for active in (('system_a', 1), ('vendor_a-cow', 0), ('system_Snapshot_a', 0)):
+            with self.subTest(active=active), self.assertRaisesRegex(ValueError, 'Unfinished LP snapshot'):
+                lp.read_super(io.BytesIO(image(group='dynamic_a', cow_limit=0, active=active)), 'a')
+        for slot in 'ab':
+            data = image(group='dynamic_a', placeholders=[(f'vendor_{slot}-cow', 0)])
+            if slot == 'a':
+                lp.read_super(io.BytesIO(data), 'a')
+            else:
+                with self.assertRaisesRegex(ValueError, 'slot mismatch'):
+                    lp.read_super(io.BytesIO(data), 'a')
 
     def test_fragmented_dm_and_no_loop(self):
         part = lp.read_super(io.BytesIO(image(fragment=True)), 'a')['vendor']
@@ -103,7 +135,8 @@ class LogicalPartition(unittest.TestCase):
 
     def test_reject_unsupported_or_ambiguous_maps(self):
         for kw in (dict(physical=128), dict(physical=4096), dict(physical=127), dict(physical=257),
-                   dict(target=1), dict(attrs=5), dict(attrs=2), dict(attrs=9), dict(group='cow'),
+                   dict(target=1), dict(flags=2), dict(attrs=2), dict(attrs=8), dict(attrs=9), dict(attrs=16),
+                   dict(group='cow'), dict(group='dynamic_a', wrong=True),
                    dict(group='dynamic_b'), dict(wrong=True), dict(minor=3)):
             with self.subTest(kw=kw), self.assertRaises(ValueError):
                 lp.read_super(io.BytesIO(image(**kw)), 'a')

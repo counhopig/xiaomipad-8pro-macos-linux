@@ -28,6 +28,7 @@ else
 fi
 exec </dev/console >/dev/console 2>&1
 . /etc/installer-board
+if [ -n "${PROJECT_REVISION:-}" ]; then export PROJECT_REVISION; fi
 # The RAM session returns to fastboot once the host has given no command for
 # SESSION_SECONDS, or one command has run that long: installer-server marks the
 # uptime as each command starts and ends. A host that disconnects or a command
