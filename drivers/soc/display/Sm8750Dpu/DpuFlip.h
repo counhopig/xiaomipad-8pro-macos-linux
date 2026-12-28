@@ -190,7 +190,8 @@ inline Need checkSurface(const Sm8750DpuFlipRequest &r)
   const uint32_t w = r.sourceWidth ? r.sourceWidth : kPanelWidth, h = r.sourceHeight ? r.sourceHeight : kPanelHeight;
   if (r.format != kFourccBgra) n.result = kSm8750DpuFlipFormat;
   else if (r.planes > 1) n.result = kSm8750DpuFlipPlanes;
-  else if (!w || !h || w > 8192 || h > 8192 || uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
+  else if (!w || !h || w > 8192 || h > 8192 || !scale::cropFits(r.sourceX, r.sourceY, w, h) ||
+           uint64_t(r.sourceX) + w > r.width || uint64_t(r.sourceY) + h > r.height) n.result = kSm8750DpuFlipSize;
   else if (r.rowBytes > 0xffff || r.width > r.rowBytes / 4 || r.rowBytes % kRowAlign) n.result = kSm8750DpuFlipStride;
   else if (r.offset % kRowAlign) n.result = kSm8750DpuFlipAlign;
   if (n.result != kSm8750DpuFlipShown) return n;
@@ -457,9 +458,10 @@ class Flipper {
   // ------------------------------------------------------------------------------------------------- program and latch
   // Vertical downscaling raises the per-pipe clock floor by src_h / dst_h (Linux dpu_plane.c _dpu_plane_calc_clk and
   // dpu_core_perf.c dpu_core_perf_adjusted_mode_clk, clk_inefficiency_factor = 105 in catalog/dpu_12_0_sm8750.h).
-  // On Piano (dst_w = 848 per pipe, vtotal = 2658, 120 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 360.64 MHz raw /
-  // 378.67 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
-  // div 3, MMCX NOM_L1), leaving 34.1% headroom with no runtime clock vote change required.
+  // Piano at 120 Hz: 1600 * 2310 * 120 = 443.52 MHz per pipe (half for 4x800). With 5% overhead,
+  // 250% and 225% upscaling and 175% downscaling stay below 575 MHz. At 150% (4266x2848), the
+  // 2848/2136 factor needs 591.36 MHz raw, 620.93 MHz adjusted on 2x1600 at nominal 120 Hz.
+  // At the measured BOE 120.876 Hz this rises to 595.68 MHz raw, 625.46 MHz adjusted. Verify DISP_CC_MDSS_MDP_CLK on device.
   void programBase(const Target &t)
   {
     const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
@@ -683,12 +685,13 @@ class Flipper {
       hw.note("B1b: not flippable: %s", path.why);
       return false;
     }
-    scaleReady = path.count == 4;
+    scaleReady = path.count > 0;
     for (unsigned i = 0; i < path.count && scaleReady; ++i) {
       const PipeState &ps = path.pipe[i];
       scaleReady = kPipes[ps.pipe].vig && !ps.multirect && !ps.offset[0] &&
                    scale::capture(hw, kMdp + kPipes[ps.pipe].base, scaling[i], kPanelWidth, kPanelHeight);
     }
+    scaleReady = scaleReady && scale::coversPanel(scaling, path.count, kPanelWidth, kPanelHeight);
     ubwcReady = path.count > 0;
     for (unsigned i = 0; i < path.count; ++i) {
       plainRows[i].capture(hw, kMdp + kPipes[path.pipe[i].pipe].base);
@@ -696,8 +699,9 @@ class Flipper {
     }
     programmed = Target{};   // the boot framebuffer, as the survey found it
     programmedValid = true;
-    hw.note("QSEED full-panel scaling: %s; compressed surfaces: %s (MDSS UBWC words were %08x %08x %08x)", scaleReady ? "ready" : "unsupported boot geometry",
-            ubwcReady ? "ready" : "unsupported boot geometry", hw.rd(kMdss + ubwc::kMdssWords[0].offset), hw.rd(kMdss + ubwc::kMdssWords[1].offset),
+    hw.note("QSEED full-panel scaling: %s (%u pipes); compressed surfaces: %s (MDSS UBWC words were %08x %08x %08x)",
+            scaleReady ? "ready" : "unsupported boot geometry", path.count, ubwcReady ? "ready" : "unsupported boot geometry",
+            hw.rd(kMdss + ubwc::kMdssWords[0].offset), hw.rd(kMdss + ubwc::kMdssWords[1].offset),
             hw.rd(kMdss + ubwc::kMdssWords[2].offset));
     cursorReady = cursor::capable(s, path.ctl, &cursorDefaults);
     cursorCurrent = {};

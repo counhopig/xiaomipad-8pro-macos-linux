@@ -91,7 +91,9 @@ inline bool axis(uint32_t source, uint32_t panel, uint32_t begin, uint32_t count
   const int64_t availRight = int64_t(source) - int64_t(a.first) - int64_t(a.count);
   const int64_t left = numExtLeft < int64_t(a.first) ? numExtLeft : int64_t(a.first);
   const int64_t right = numExtRight < availRight ? numExtRight : availRight;
-  const int64_t preload = left - numExtLeft + 2 * int64_t(halfSupport + 1);
+  const int64_t preload = left - numExtLeft + 2 * (int64_t(halfSupport) + 1);
+  if (left > 0xff || right > 0xff || preload < 0 || preload > 0x7f)
+    return false;
   a.phase = uint32_t(uint64_t(rawIp) & (kUnitStep - 1));
   a.leftFtch = uint8_t(left);
   a.rightFtch = uint8_t(right);
@@ -116,6 +118,7 @@ struct Saved {
 template <class Hw>
 bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH)
 {
+  s.valid = false;
   if (hw.rd(b + 0xa00) != kQseed4Version)
     return false;
   for (unsigned i = 0; i < kCount; ++i)
@@ -125,8 +128,25 @@ bool capture(Hw &hw, uint64_t b, Saved &s, uint32_t panelW, uint32_t panelH)
   s.y = xy >> 16;
   s.w = src & 0xffff;
   s.h = src >> 16;
-  s.valid = src == out && s.x + s.w <= panelW && s.y + s.h <= panelH && !(s.value[12] & 1);
+  s.valid = s.w > 0 && s.h > 0 && src == out && s.x + s.w <= panelW && s.y + s.h <= panelH && !(s.value[12] & 1);
   return s.valid;
+}
+
+// Follow adjacent source rectangles from the left edge. Positive widths ensure
+// each step consumes a distinct pipe even when the survey order is reversed.
+inline bool coversPanel(const Saved *s, unsigned count, uint32_t panelW, uint32_t panelH)
+{
+  if (!s || !count || count > 4 || !panelH)
+    return false;
+  uint32_t x = 0;
+  for (unsigned n = 0; n < count; ++n) {
+    unsigned i = 0;
+    while (i < count && s[i].x != x) ++i;
+    if (i == count || !s[i].valid || s[i].y || s[i].h != panelH || !s[i].w || s[i].w > panelW - x)
+      return false;
+    x += s[i].w;
+  }
+  return x == panelW;
 }
 
 template <class Hw>
@@ -138,10 +158,27 @@ void restore(Hw &hw, uint64_t b, const Saved &s)
     hw.wr(b + kRegs[i], s.value[i]);
 }
 
+// SSPP_SRC_XY packs two 16-bit coordinates. Every pipe starts inside the crop.
+inline bool cropFits(uint32_t sx, uint32_t sy, uint32_t sw, uint32_t sh)
+{
+  constexpr uint32_t limit = 1u << 16;
+  return uint64_t(sx) + sw <= limit && uint64_t(sy) + sh <= limit;
+}
+
 inline bool supported(const Saved &s, uint32_t sw, uint32_t sh, uint32_t pw, uint32_t ph)
 {
   Axis x, y;
   return s.valid && axis(sw, pw, s.x, s.w, kHalfSupportH, x) && axis(sh, ph, s.y, s.h, kHalfSupportV, y);
+}
+
+template <class Hw>
+void loadLut(Hw &hw, uint64_t b, unsigned row)
+{
+  // Linux _dpu_hw_setup_scaler3lite_lut: 33 words at COEF_LUT, then LUT_CTRL swap to the new table.
+  const auto &lut = kSepLut[row];
+  for (unsigned i = 0; i < kSepLutWords; ++i)
+    hw.wr(b + 0xa00 + kLutY + 4 * i, lut[i]);
+  hw.wr(b + kLutCtrl, kLutSwap);
 }
 
 // Returns the coefficient table written, kSepLuts if nothing was.
@@ -150,7 +187,8 @@ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
                  uint32_t pw, uint32_t ph, uint32_t sx, uint32_t sy)
 {
   Axis x, y;
-  if (!axis(sw, pw, s.x, s.w, kHalfSupportH, x) || !axis(sh, ph, s.y, s.h, kHalfSupportV, y))
+  if (!s.valid || !cropFits(sx, sy, sw, sh) ||
+      !axis(sw, pw, s.x, s.w, kHalfSupportH, x) || !axis(sh, ph, s.y, s.h, kHalfSupportV, y))
     return kSepLuts;
   const uint32_t size = (y.count << 16) | x.count;
   const uint32_t reqSize = (y.req << 16) | x.req;
@@ -178,12 +216,8 @@ unsigned program(Hw &hw, uint64_t b, const Saved &s, uint32_t sw, uint32_t sh,
   hw.wr(b + 0xa94, y.phase);
   hw.wr(b + 0xa98, x.phase);
   hw.wr(b + 0xa9c, y.phase);
-  // Linux _dpu_hw_setup_scaler3lite_lut: 33 words at COEF_LUT, then LUT_CTRL swap to the new table.
   const unsigned row = lutRow(x.step, y.step);
-  const auto &lut = kSepLut[row];
-  for (unsigned i = 0; i < kSepLutWords; ++i)
-    hw.wr(b + 0xa00 + kLutY + 4 * i, lut[i]);
-  hw.wr(b + kLutCtrl, kLutSwap);
+  loadLut(hw, b, row);
   hw.wr(b + 0xa04, kOpModeSeparableOpaque);
   return row;
 }

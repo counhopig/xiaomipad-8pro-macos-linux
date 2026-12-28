@@ -1736,6 +1736,82 @@ static void testCadence()
   CHECK(off.f.cad.flips == 0 && !off.hw.said("cadence "));
 }
 
+static void testTwoPipeScaling()
+{
+  Rig r;
+  const uint64_t first = kMdp + kPipes[0].base, second = kMdp + kPipes[1].base;
+  for (uint64_t b : {first, second}) r.dpu.regs[b + 0xa00] = scale::kQseed4Version;
+  CHECK(r.ready() && r.f.scaleReady && r.f.ubwcReady && r.f.path.count == 2);
+  FakeSurface canvas(0x960000000ull, 50ull << 20), native(0x970000000ull, 2136ull * 12800);
+  const auto restored = [&] {
+    for (unsigned v = 0; v < 2; ++v)
+      for (unsigned j = 0; j < scale::kCount; ++j)
+        CHECK(r.dpu.rd(kMdp + kPipes[v].base + scale::kRegs[j]) == r.f.scaling[v].value[j]);
+  };
+  struct Mode { unsigned w, h, stride, flagsStride, flagsBytes, row; };
+  const Mode modes[] = {{2560, 1708, 10240, 192, 86016, 0}, {2844, 1898, 11520, 192, 94208, 0},
+                        {3658, 2442, 14848, 256, 159744, 1}, {4266, 2848, 17152, 320, 229376, 2}};
+  for (const auto &m : modes) {
+    for (bool compressed : {true, false}) {
+      auto q = req(&canvas, m.stride);
+      q.width = q.sourceWidth = m.w;
+      q.height = q.sourceHeight = m.h;
+      if (compressed) {
+        q.flagsRowBytes = m.flagsStride;
+        q.flagsBytes = m.flagsBytes;
+      }
+      CHECK(checkSurface(q).result == kSm8750DpuFlipShown);
+      CHECK(r.f.request(q) == kSm8750DpuFlipShown && q.latched);
+      if (!q.latched) continue;
+      for (unsigned v = 0; v < 2; ++v) {
+        const uint64_t b = kMdp + kPipes[v].base;
+        CHECK(r.dpu.rd(b + kSrcXy) == v * m.w / 2 && r.dpu.rd(b + kSrcSize) == (m.h << 16 | m.w / 2));
+        CHECK(r.dpu.rd(b + kOpMode) == (scale::kPixelExtension | (compressed ? ubwc::kOpModeDecompress : 0)));
+        CHECK(r.dpu.rd(b + 0xa04) == scale::kOpModeSeparableOpaque && r.dpu.rd(b + scale::kLutCtrl) == scale::kLutSwap);
+        CHECK(r.dpu.rd(b + kSrc0Addr) == sm::slotIova(unsigned(r.f.slots.shown)) + q.flagsBytes);
+        CHECK(r.dpu.rd(b + kYStride0) == m.stride && r.dpu.rd(b + kYStride1) == q.flagsRowBytes);
+        for (unsigned j = 0; j < scale::kSepLutWords; ++j)
+          CHECK(r.dpu.rd(b + 0xb00 + 4 * j) == scale::kSepLut[m.row][j]);
+      }
+      q = req(&native);
+      CHECK((compressed ? r.f.request(q) : r.f.toBoot(q)) == kSm8750DpuFlipShown);
+      restored();
+    }
+  }
+  r.letGo();
+  CHECK(!r.hw.liveCookies);
+
+  Rig offset(1);
+  offset.dpu.regs[first + 0xa00] = offset.dpu.regs[second + 0xa00] = scale::kQseed4Version;
+  offset.dpu.regs[second + kSrcXy] = 1600;
+  CHECK(offset.f.setup(offset.s) && !offset.f.scaleReady);
+  Rig dma(2);
+  dma.s.pipes[4].multirect = 0;
+  const uint64_t d = kMdp + kPipes[4].base;
+  dma.dpu.regs[d + 0xa00] = scale::kQseed4Version;
+  dma.dpu.regs[d + kSrcSize] = dma.dpu.regs[d + kOutSize] = kPanelHeight << 16 | kPanelWidth;
+  CHECK(dma.f.setup(dma.s) && !dma.f.scaleReady);
+  Rig invalid;
+  auto &regs = invalid.dpu.regs;
+  regs[first + 0xa00] = regs[second + 0xa00] = scale::kQseed4Version;
+  regs[first + 0xa04] = 1;
+  CHECK(invalid.f.setup(invalid.s) && !invalid.f.scaleReady);
+  regs[first + 0xa04] = 0;
+  regs[first + kSrcSize] = regs[first + kOutSize] = kPanelHeight << 16 | 1599;
+  CHECK(invalid.f.setup(invalid.s) && !invalid.f.scaleReady);
+  regs[first + kSrcSize] = regs[first + kOutSize] = kPanelHeight << 16 | 1601;
+  CHECK(invalid.f.setup(invalid.s) && !invalid.f.scaleReady);
+  regs[first + kSrcSize] = regs[first + kOutSize] = kPanelHeight << 16 | 1600;
+  auto &p = invalid.s.pipes[0];
+  p.multirect = 1;
+  p.addr[1] = p.addr[0];
+  p.srcSize1 = p.srcSize;
+  p.ystride[0] |= kSplashStride << 16;
+  p.format1 = p.format;
+  p.unpack1 = p.unpack;
+  CHECK(invalid.f.setup(invalid.s) && invalid.f.path.pipe[0].multirect && !invalid.f.scaleReady);
+}
+
 static void testHiDPIValidation()
 {
   Rig r;
@@ -1756,7 +1832,8 @@ static void testHiDPIValidation()
   surface.length = length;
   q.offset = 4096;  // same buffer and geometry; rows no longer fit its backing
   CHECK(r.f.request(q) == kSm8750DpuFlipSize && sameTarget(before, r.f.current));
-  // 150% HiDPI canvas (4266x2848, stride 17088 = 48,666,624 bytes): refused on 2-pipe, shown on piano 4-pipe QSEED4.
+  // 150% HiDPI canvas (4266x2848, stride 17088 = 48,666,624 bytes): refused without QSEED4, shown on four VIGs.
+  CHECK(!r.f.scaleReady);
   FakeSurface hidpi150(0x960000000ull, 2848ull * 17088);
   q = req(&hidpi150, 17088);
   q.width = q.sourceWidth = 4266;
@@ -2151,6 +2228,7 @@ int main(int argc, char **argv)
   testSharedPrepare();
   testCheckSurface();
   testHiDPIValidation();
+  testTwoPipeScaling();
   testCompressed();
   testCompressedOddCursor();
   testCadence();

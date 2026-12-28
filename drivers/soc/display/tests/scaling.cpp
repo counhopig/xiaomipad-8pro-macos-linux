@@ -32,12 +32,12 @@ static std::pair<int64_t, int64_t> sampleSpanFromRegs(Hw &h, unsigned long long 
     const int64_t leftFtch = int64_t((ext >> 8) & 0xff);
     const int64_t preload = vertical ? int64_t((preloadReg >> 8) & 0x7f) : int64_t(preloadReg & 0x7f);
     const int64_t sampleBase = roiStart - leftFtch + preload - int64_t(halfSupport + 2);
-    const int64_t first = (sampleBase << 21) + int64_t(phase);
+    const int64_t first = (sampleBase * kUnitStep) + int64_t(phase);
     const int64_t last = first + int64_t(dstCount - 1) * int64_t(step);
     return {first, last};
 }
 
-int main()
+static void checkSplit(unsigned pipes)
 {
     struct ModeExpect {
         uint32_t sw, sh;
@@ -56,24 +56,25 @@ int main()
         {2560, 1708, 1677721, 1676936, 0x1d0ccc, 0x1d0b44, {0, 6, 6, 6}, {6, 6, 6, 0}, {646, 652, 652, 646}, {6, 12, 12, 12}, 2, 0},
     };
 
+    const unsigned width = 3200 / pipes;
     const uint32_t cropOrigins[][2] = {{0, 0}, {16, 8}};
     for (const auto &origin : cropOrigins) {
         const uint32_t sx = origin[0], sy = origin[1];
         for (const auto &m : modes) {
             Hw h;
             Saved s[4];
-            for (unsigned p = 0; p < 4; ++p) {
+            for (unsigned p = 0; p < pipes; ++p) {
                 const unsigned long long b = 0x1000ull + p * 0x2000ull;
                 h.r[b + 0xa00] = kQseed4Version;
-                h.r[b + 0x000] = (2136u << 16) | 800u;
-                h.r[b + 0x008] = p * 800u;
+                h.r[b + 0x000] = (2136u << 16) | width;
+                h.r[b + 0x008] = p * width;
                 h.r[b + 0x00c] = h.r[b + 0x000];
                 for (auto r : kRegs)
                     if (!h.r.count(b + r))
                         h.r[b + r] = 0;
             }
             const auto original = h.r;
-            for (unsigned p = 0; p < 4; ++p) {
+            for (unsigned p = 0; p < pipes; ++p) {
                 const unsigned long long b = 0x1000ull + p * 0x2000ull;
                 assert(capture(h, b, s[p], 3200, 2136));
                 assert(supported(s[p], m.sw, m.sh, 3200, 2136));
@@ -81,7 +82,7 @@ int main()
             }
 
             std::pair<int64_t, int64_t> spanX[4];
-            for (unsigned p = 0; p < 4; ++p) {
+            for (unsigned p = 0; p < pipes; ++p) {
                 const unsigned long long b = 0x1000ull + p * 0x2000ull;
                 const uint32_t xy = h.rd(b + 0x008), sz = h.rd(b + 0x000);
                 const uint32_t roiX = xy & 0xffff, roiY = xy >> 16;
@@ -97,19 +98,21 @@ int main()
                     assert(h.rd(ext) == lr && h.rd(ext + 4) == tb && h.rd(ext + 8) == req);
                 }
                 assert((lr & 0x00ff00ffu) == 0 && (tb & 0x00ff00ffu) == 0);
-                assert(leftF == m.left[p] && rightF == m.right[p] && topF == 0 && btmF == 0);
-                assert((req & 0xffff) == m.req[p] && (req >> 16) == m.sh);
+                // A wider pipe keeps the outer fetches of its constituent 800-pixel slices.
+                const unsigned start = p * 4 / pipes, end = (p + 1) * 4 / pipes - 1;
+                assert(leftF == m.left[start] && rightF == m.right[end] && topF == 0 && btmF == 0);
+                const unsigned expected = pipes == 4 ? m.req[p] : m.sw / pipes + m.left[start] + m.right[end];
+                assert((req & 0xffff) == expected && (req >> 16) == m.sh);
                 assert((req & 0xffff) == roiW + leftF + rightF && (req >> 16) == roiH + topF + btmF);
                 assert(h.rd(b + 0xa40) == req && h.rd(b + 0xa44) == req);
-                assert(h.rd(b + 0xa48) == ((2136u << 16) | 800u));
+                assert(h.rd(b + 0xa48) == ((2136u << 16) | width));
                 assert(h.rd(b + 0x00c) == original.at(b + 0x00c));
                 assert(h.rd(b + 0xa10) == m.stepX && h.rd(b + 0xa18) == m.stepX);
                 assert(h.rd(b + 0xa14) == m.stepY && h.rd(b + 0xa1c) == m.stepY);
                 assert(h.rd(b + 0xa90) == h.rd(b + 0xa98) && h.rd(b + 0xa90) < kUnitStep);
-                if (p == 0)
-                    assert(h.rd(b + 0xa90) == m.phaseX0);
+                assert(h.rd(b + 0xa90) == ((m.phaseX0 + uint64_t(p * width) * m.stepX) % kUnitStep));
                 assert(h.rd(b + 0xa94) == m.phaseY && h.rd(b + 0xa9c) == m.phaseY);
-                const uint32_t wantPreload = (m.preloadY << 24) | (m.preloadX[p] << 16) | (m.preloadY << 8) | m.preloadX[p];
+                const uint32_t wantPreload = (m.preloadY << 24) | (m.preloadX[start] << 16) | (m.preloadY << 8) | m.preloadX[start];
                 assert(h.rd(b + 0xa20) == wantPreload);
                 assert(h.rd(b + 0xa04) == kOpModeSeparableOpaque && h.rd(b + 0xa4c) == kLutSwap);
                 for (unsigned i = 0; i < kSepLutWords; ++i)
@@ -123,7 +126,7 @@ int main()
                 assert(fetchX0 >= int64_t(sx) && fetchX1 <= int64_t(sx + m.sw));
                 assert(fetchY0 >= int64_t(sy) && fetchY1 <= int64_t(sy + m.sh));
 
-                spanX[p] = sampleSpanFromRegs(h, b, 800, kHalfSupportH, false);
+                spanX[p] = sampleSpanFromRegs(h, b, width, kHalfSupportH, false);
                 const auto spanY = sampleSpanFromRegs(h, b, 2136, kHalfSupportV, true);
                 const int64_t wantBaseY = floorShift(int64_t(m.stepY) - int64_t(kUnitStep), 1) + kInitPhaseRound;
                 assert(spanY.first == (int64_t(sy) << 21) + wantBaseY);
@@ -132,25 +135,27 @@ int main()
                 const int64_t lastPx = floorShift(spanX[p].second, 21);
                 if (p > 0)
                     assert(firstPx - 1 >= fetchX0);
-                if (p < 3)
+                if (p + 1 < pipes)
                     assert(lastPx + 2 < fetchX1);
             }
 
-            // The reconstructed grid starts at the global phase and is continuous across all three seams.
+            // The reconstructed grid starts at the global phase and is continuous across every seam.
             const int64_t wantBaseX = floorShift(int64_t(m.stepX) - int64_t(kUnitStep), 1) + kInitPhaseRound;
             assert(spanX[0].first == (int64_t(sx) << 21) + wantBaseX);
-            for (unsigned p = 0; p < 3; ++p)
+            for (unsigned p = 0; p + 1 < pipes; ++p)
                 assert(spanX[p].second + int64_t(m.stepX) == spanX[p + 1].first);
 
-            // Perturbing pipe 1's preload breaks the modeled seam continuity.
-            const unsigned long long p1 = 0x1000ull + 0x2000ull;
-            const uint32_t savedPreload = h.rd(p1 + 0xa20);
-            h.r[p1 + 0xa20] = (savedPreload & ~0x7fu) | ((savedPreload & 0x7fu) - 1);
-            assert(spanX[0].second + int64_t(m.stepX) != sampleSpanFromRegs(h, p1, 800, kHalfSupportH, false).first);
-            h.r[p1 + 0xa20] = savedPreload;
+            if (pipes > 1) {
+                // Perturbing pipe 1's preload breaks the modeled seam continuity.
+                const unsigned long long p1 = 0x1000ull + 0x2000ull;
+                const uint32_t savedPreload = h.rd(p1 + 0xa20);
+                h.r[p1 + 0xa20] = (savedPreload & ~0x7fu) | ((savedPreload & 0x7fu) - 1);
+                assert(spanX[0].second + int64_t(m.stepX) != sampleSpanFromRegs(h, p1, width, kHalfSupportH, false).first);
+                h.r[p1 + 0xa20] = savedPreload;
+            }
 
             // Restoration brings back every saved register in kRegs and leaves nothing outside LUT/ctrl altered.
-            for (unsigned p = 0; p < 4; ++p) {
+            for (unsigned p = 0; p < pipes; ++p) {
                 const unsigned long long b = 0x1000ull + p * 0x2000ull;
                 restore(h, b, s[p]);
                 assert((h.rd(b + 0xa04) & 1u) == 0);
@@ -162,6 +167,44 @@ int main()
             }
         }
     }
+}
+
+int main()
+{
+    for (unsigned pipes : {1u, 2u, 4u}) checkSplit(pipes);
+
+    Saved split[4];
+    const auto covers = [&](unsigned count) { return coversPanel(split, count, 3200, 2136); };
+    assert(!covers(0) && !covers(5));
+    for (unsigned n : {1u, 2u, 4u}) {
+        for (unsigned i = 0; i < n; ++i) {
+            auto &v = split[i];
+            v.valid = true;
+            v.w = 3200 / n;
+            v.x = i * v.w;
+            v.h = 2136;
+            assert(supported(v, 8192, 8192, 3200, 2136));
+            Hw h;
+            assert(program(h, 0, v, 3657, 2441, 3200, 2136, 7, 5) == 1);
+            const unsigned first = i * 3657 / n, end = (i + 1) * 3657 / n;
+            assert(h.rd(8) == ((5u << 16) | (7 + first)) && (h.rd(0) & 0xffff) == end - first);
+            assert(((h.rd(0x100) >> 8) & 255) <= first && end + (h.rd(0x100) >> 24) <= 3657);
+        }
+        assert(covers(n));
+        if (n == 1) assert(supported(split[0], 1, 1, 3200, 2136));
+        if (n == 2) {
+            std::swap(split[0], split[1]);
+            assert(covers(n));
+        }
+    }
+    for (auto bad : {Saved{{}, 801, 0, 799, 2136, true}, Saved{{}, 799, 0, 801, 2136, true},
+                     Saved{{}, 800, 1, 800, 2136, true}, Saved{{}, 800, 0, 800, 2135, true},
+                     Saved{{}, 800, 0, 0, 2136, true}, Saved{{}, 800, 0, 800, 0, true},
+                     Saved{{}, 800, 0, 800, 2136, false}}) {
+        split[1] = bad;
+        assert(!covers(4));
+    }
+    assert(!covers(1));
 
     // Same-size crop (3200x2136 at non-zero origin): 1:1 step, exact unit-step phase, continuous seams, DMA inside crop.
     {
@@ -225,11 +268,18 @@ int main()
             assert(!supported(s, bad.first, bad.second, 3200, 2136));
             assert(program(h, b, s, bad.first, bad.second, 3200, 2136, 0, 0) == kSepLuts);
         }
+        assert(program(h, b, s, 3200, 2136, 3200, 2136, UINT32_MAX, 0) == kSepLuts);
+        assert(program(h, b, s, 3200, 2136, 3200, 2136, 0, 65536) == kSepLuts);
         assert(h.writes == 0);
 
         Axis badAxis;
+        assert(!axis(3200, 3200, 0, 1600, UINT32_MAX, badAxis));
         assert(!axis(8, 1, 0, 1, kHalfSupportH, badAxis));  // 0x1000000 is the first unencodable phase step.
         assert(!axis(4266, 3200, 3000, 800, kHalfSupportH, badAxis));
+        for (unsigned size : {2136u << 16, 800u}) {
+            h.r[b] = h.r[b + 0xc] = size;
+            assert(!capture(h, b, s, 3200, 2136));
+        }
         h.r[b + 0xa00] = 0x1002;
         assert(!capture(h, b, s, 3200, 2136));
     }

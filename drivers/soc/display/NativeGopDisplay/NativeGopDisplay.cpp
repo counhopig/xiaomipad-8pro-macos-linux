@@ -3936,7 +3936,7 @@ bool NativeGopDisplay::createDisplayAttributes()
               appendNumber(sourceLimits, "MaxSrcRectWidth", 8192) && appendNumber(sourceLimits, "MaxSrcRectTotal", maxSrcTotal) &&
               appendNumber(sourceLimits, "IOMFBMaxCompressedSizeInBytes", 0)))
             break;
-        // One flattened desktop canvas is handed to IOMFB and split across the four VIG pipes by Sm8750Dpu.
+        // One flattened desktop canvas is handed to IOMFB and split across the active VIG pipes by Sm8750Dpu.
         OSArray *pipeWidths = OSArray::withCapacity(4), *pipeHeights = OSArray::withCapacity(4);
         if (!pipeWidths || !pipeHeights) {
             OSSafeReleaseNULL(pipeWidths);

@@ -754,8 +754,9 @@ struct WatchState {
   flip::Stats st;
   uint64_t refusedStores;
   bool cursorReady;
+  bool scaleReady;
 };
-WatchState watchState() { return {gFlipper.st, gHw.refusedStores, gFlipper.cursorReady}; }
+WatchState watchState() { return {gFlipper.st, gHw.refusedStores, gFlipper.cursorReady, gFlipper.scaleReady}; }
 void publishWatchProperties(const WatchState &w)
 {
   if (!gOwner) return;
@@ -766,6 +767,7 @@ void publishWatchProperties(const WatchState &w)
   gOwner->setProperty("sm8750-dpu-smmu-faults", w.st.smmuFaults, 64);
   gOwner->setProperty("sm8750-dpu-refused-stores", w.refusedStores, 64);
   gOwner->setProperty("sm8750-dpu-cursor-ready", w.cursorReady);
+  gOwner->setProperty("sm8750-dpu-scale-ready", w.scaleReady);
   gOwner->setProperty("sm8750-dpu-cursor-flips", w.st.cursorFlips, 64);
   gOwner->setProperty("sm8750-dpu-cursor-only-flips", w.st.cursorOnlyFlips, 64);
   gOwner->setProperty("sm8750-dpu-cursor-maps", w.st.cursorMaps, 64);
@@ -779,6 +781,8 @@ int misrSysctl(struct sysctl_oid *, void *, int, struct sysctl_req *req)
   if (!kauth_cred_issuser(kauth_cred_get())) return EPERM;
   IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE);
   if (!lock) return ENODEV;
+  // The level-4 sysctl is registered before ladder. Never publish a pre-setup snapshot after startup.
+  if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return EAGAIN;
   IOLockLock(lock);
   if (!gHw.mdss || __atomic_load_n(&gPanelPaused, __ATOMIC_ACQUIRE)) {
     IOLockUnlock(lock);
@@ -918,7 +922,9 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
   IOLockLock(lock);
   const bool ok = gFlipper.ladder(s, m, identity);
   const bool ready = gFlipper.state == flip::State::ready;
+  const WatchState initial = watchState();
   IOLockUnlock(lock);
+  publishWatchProperties(initial);   // Advertise capabilities before publishing the serving state.
   note("B1b: %llu DPU stores, %llu SMMU stores (all to bank page %#x), %llu refused stores", (unsigned long long)gHw.stores,
        (unsigned long long)gHw.smmuStores, gHw.bankOff, (unsigned long long)gHw.refusedStores);
   char what[160];

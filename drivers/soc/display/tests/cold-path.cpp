@@ -463,12 +463,28 @@ static void guard()
   CHECK(storeAllowed(kDsiPll[1] + kPllSystemMuxes) && storeAllowed(kDsiPhy[1] + kDsiPhyLanes + 4 * kDsiPhyLaneStride + 0x18));
 }
 
-static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
+static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo, bool twoPipes = false)
 {
   Model m;
   Boot b = boot(m, ahbCfg);
   if (depth >= kLink) slaveAsLinux(b);
   const bool pll1 = ahbCfg != kAhbOnXo;
+  // Exercise two separable pipes with different dominant axes, one disabled and one non-separable.
+  for (unsigned v = 0; v < kVigCount; ++v) {
+    const uint64_t base = kMdp + kPipes[v].base;
+    const uint32_t op = !pll1 || v == 2 ? 2u << 16 : v == 3 ? 1u : scale::kOpModeSeparableOpaque;
+    b.set(m, base + 0xa04, op);
+    b.set(m, base + 0xa10, v ? 1677721 : 2397306);
+    b.set(m, base + 0xa14, v ? 2796202 : 1676936);
+  }
+  if (twoPipes) {
+    // CTL0 uses VIG0 and VIG1. The disabled CTL1 and VIG2 retain stale configuration.
+    const uint64_t ctl = kMdp + kCtlBase;
+    b.set(m, ctl + kCtlPipeActive, 1u << 16);
+    b.set(m, ctl + kCtlFetchActive, 1u << 17);
+    b.set(m, ctl + kCtlStride + kCtlPipeActive, 1u << 18);
+    b.set(m, kMdp + kPipes[2].base + 0xa04, scale::kOpModeSeparableOpaque);
+  }
   Snapshot s;
   const char *why = "";
   CHECK(capture(m, depth, s, &why) && s.valid);
@@ -526,7 +542,23 @@ static void cycle(unsigned depth, uint32_t ahbCfg = kAhbOnXo)
     CHECK(m.pllRuns(0) && m.pllRuns(1) == pll1);
     // An unused PLL is neither stopped nor rebuilt.
     if (!pll1) CHECK(m.storesIn(kDispCc + kCcPll[1], kDispCc + kCcPll[1] + 0x40) == 0);
-    CHECK(m.get(kMdp + kCtlBase + kCtlFlush) == 0xa04603c7u);
+    const auto flush = std::find(m.stored.begin(), m.stored.end(), kMdp + kCtlBase + kCtlFlush);
+    CHECK(flush != m.stored.end());
+    for (unsigned v = 0; v < kVigCount; ++v) {
+      const uint64_t base = kMdp + kPipes[v].base;
+      const bool active = pll1 && v < 2;
+      CHECK(m.storesIn(base + 0xb00, base + 0xb84) == (active ? 33u : 0u));
+      CHECK(m.storesIn(base + 0xa4c, base + 0xa50) == unsigned(active));
+      if (!active) continue;
+      const auto swap = std::find(m.stored.begin(), m.stored.end(), base + 0xa4c);
+      CHECK(swap < flush && m.get(base + 0xa4c) == scale::kLutSwap);
+      for (unsigned i = 0; i < 33; ++i) {
+        const uint64_t addr = base + 0xb00 + 4 * i;
+        CHECK(std::find(m.stored.begin(), swap, addr) != swap);
+        CHECK(m.get(addr) == scale::kSepLut[v ? 2 : 1][i]);
+      }
+    }
+    CHECK(m.get(kMdp + kCtlBase + kCtlFlush) == (twoPipes ? 0xa04203c3u : 0xa04603c7u));
     CHECK(m.get(kMdp + kCtlBase + kCtlIntfFlush) == slices::kIntfFlushDsi && m.get(kMdp + kCtlBase + kCtlDscFlush) == 3);
   }
   noViolations(m);
@@ -682,6 +714,7 @@ int main()
   guard();
   for (unsigned depth : {kPanel, kLink, kMdssDepth}) cycle(depth);
   cycle(kMdssDepth, kAhbOnPll1);
+  cycle(kMdssDepth, kAhbOnPll1, true);
   slavePll();
   pllFails();
   offFailsUndo();

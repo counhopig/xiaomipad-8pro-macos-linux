@@ -33,6 +33,7 @@
 #include <stdint.h>
 #include "DpuSurvey.h"
 #include "DpuPanel.h"
+#include "DpuScale.h"
 
 namespace sm8750dpu {
 namespace cold {
@@ -919,6 +920,21 @@ struct Run {
   {
     at("DPU configuration");
     for (unsigned k = kDpuUbwcWords; k < kDpu.n; ++k) wr(kMdss + kDpu.off[k], s.dpu[k]);
+    // Inactive VIGs may retain stale scaler settings in the snapshot.
+    uint32_t activePipes = 0;
+    for (unsigned c = 0; c < kCtlCount; ++c) {
+      const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
+      if (dpuWord(b + kCtlIntfActive))
+        activePipes |= dpuWord(b + kCtlPipeActive) | dpuWord(b + kCtlFetchActive);
+    }
+    // The GDSC loses coefficient RAM. Populate and swap it before any CTL latches the restored scaler.
+    for (unsigned v = 0; v < kVigCount; ++v) {
+      if (!(activePipes & (1u << kPipes[v].activeBit))) continue;
+      const uint64_t b = kMdp + kPipes[v].base;
+      const uint32_t opMode = dpuWord(b + 0xa04);
+      if ((opMode & 1u) && ((opMode >> 16) & 3u) == 2u)
+        scale::loadLut(*this, b, scale::lutRow(dpuWord(b + 0xa10), dpuWord(b + 0xa14)));
+    }
     for (unsigned c = 0; c < kCtlCount; ++c) {
       const uint64_t b = kMdp + kCtlBase + kCtlStride * c;
       const uint32_t intf = dpuWord(b + kCtlIntfActive);

@@ -45,32 +45,20 @@ struct Hw {
 static unsigned failures;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++failures; } } while (0)
 
-int main()
+static void checkScanout(unsigned pipes)
 {
-    Sm8750DpuFlipRequest request{};
-    request.size = sizeof request;
-    request.version = kSm8750DpuFlipVersion;
-    request.format = flip::kFourccBgra;
-    request.width = uint64_t(1) << 62;  // width * 4 must not wrap and validate a short row
-    request.height = request.sourceWidth = request.sourceHeight = 1;
-    request.rowBytes = 64;
-    CHECK(flip::checkSurface(request).result == kSm8750DpuFlipStride);
-    CHECK(!sm8750DpuFlipResultFits(16));
-    CHECK(!sm8750DpuFlipResultFits(offsetof(Sm8750DpuFlipRequest, result)));
-    CHECK(sm8750DpuFlipResultFits(offsetof(Sm8750DpuFlipRequest, result) + sizeof(uint32_t)));
-
     Hw hw;
     flip::Flipper<Hw> flipper(hw);
-    flipper.path.count = 4;
+    flipper.path.count = pipes;
     flipper.path.ctl = 0;
     flipper.scaleReady = true;
-    for (unsigned i = 0; i < 4; ++i) {
+    for (unsigned i = 0; i < pipes; ++i) {
         auto &pipe = flipper.path.pipe[i];
         pipe.pipe = i;
         const uint64_t base = kMdp + kPipes[i].base;
         hw.registers[base + 0xa00] = scale::kQseed4Version;
-        hw.registers[base + kSrcSize] = hw.registers[base + kOutSize] = (kPanelHeight << 16) | (kPanelWidth / 4);
-        hw.registers[base + kSrcXy] = i * (kPanelWidth / 4);
+        hw.registers[base + kSrcSize] = hw.registers[base + kOutSize] = (kPanelHeight << 16) | (kPanelWidth / pipes);
+        hw.registers[base + kSrcXy] = i * (kPanelWidth / pipes);
         CHECK(scale::capture(hw, base, flipper.scaling[i], kPanelWidth, kPanelHeight));
     }
     flipper.programmed = flip::Target{};
@@ -84,10 +72,10 @@ int main()
     CHECK(hw.scaleWrites() == 0);
     hw.writes.clear();
 
-    // Switch to 175% (3658x2442): programs QSEED once across all 4 pipes (regs + LUT + swap).
+    // Switch to 175% (3658x2442): programs QSEED once across all active pipes (regs + LUT + swap).
     flip::Target frame{0x10000000, 14656, true, 0, 0, 3658, 2442};
     flipper.program(frame);
-    CHECK(hw.scaleWrites() == 4 * kScaledPipeWrites);
+    CHECK(hw.scaleWrites() == pipes * kScaledPipeWrites);
     hw.writes.clear();
 
     // Next backing buffer with identical geometry: zero QSEED writes.
@@ -100,7 +88,7 @@ int main()
     frame.sourceWidth = 2560;
     frame.sourceHeight = 1708;
     flipper.program(frame);
-    CHECK(hw.scaleWrites() == 4 * kScaledPipeWrites);
+    CHECK(hw.scaleWrites() == pipes * kScaledPipeWrites);
     hw.writes.clear();
 
     frame.base -= smmu::kSlotBytes;
@@ -111,8 +99,8 @@ int main()
     // Same-size crop with non-zero origin dispatches through the scaler and keeps fetch inside the crop.
     flip::Target sameCrop{0x10000000, 14080, true, 16, 8, kPanelWidth, kPanelHeight};
     flipper.program(sameCrop);
-    CHECK(hw.scaleWrites() == 4 * kScaledPipeWrites);
-    for (unsigned i = 0; i < 4; ++i) {
+    CHECK(hw.scaleWrites() == pipes * kScaledPipeWrites);
+    for (unsigned i = 0; i < pipes; ++i) {
         const uint64_t base = kMdp + kPipes[i].base;
         const uint32_t xy = hw.rd(base + kSrcXy), sz = hw.rd(base + kSrcSize);
         const uint32_t lr = hw.rd(base + 0x100), tb = hw.rd(base + 0x104);
@@ -128,19 +116,42 @@ int main()
     // Mode/power discontinuity invalidates cached programming even for the same geometry.
     flipper.invalidateCleanEpochs();
     flipper.program(sameCrop);
-    CHECK(hw.scaleWrites() == 4 * kScaledPipeWrites);
+    CHECK(hw.scaleWrites() == pipes * kScaledPipeWrites);
     hw.writes.clear();
 
     // Rollback follows staged registers even when current never latched, restoring all 25 saved regs.
     CHECK(!flipper.current.surface);
     flipper.program(flip::Target{});
-    CHECK(hw.scaleWrites() == 4 * scale::kCount);
-    for (unsigned i = 0; i < 4; ++i) {
+    CHECK(hw.scaleWrites() == pipes * scale::kCount);
+    for (unsigned i = 0; i < pipes; ++i) {
         for (unsigned j = 0; j < scale::kCount; ++j)
             CHECK(hw.rd(kMdp + kPipes[i].base + scale::kRegs[j]) == flipper.scaling[i].value[j]);
         CHECK((hw.rd(kMdp + kPipes[i].base + 0xa04) & 1u) == 0);
     }
+}
 
+int main()
+{
+    Sm8750DpuFlipRequest request{};
+    request.size = sizeof request;
+    request.version = kSm8750DpuFlipVersion;
+    request.format = flip::kFourccBgra;
+    request.width = uint64_t(1) << 62;  // width * 4 must not wrap and validate a short row
+    request.height = request.sourceWidth = request.sourceHeight = 1;
+    request.rowBytes = 64;
+    CHECK(flip::checkSurface(request).result == kSm8750DpuFlipStride);
+    request.width = 16;
+    request.height = 65537;
+    request.sourceY = 65535;
+    CHECK(flip::checkSurface(request).result == kSm8750DpuFlipShown);
+    ++request.sourceY;
+    CHECK(flip::checkSurface(request).result == kSm8750DpuFlipSize);
+    CHECK(!sm8750DpuFlipResultFits(16));
+    CHECK(!sm8750DpuFlipResultFits(offsetof(Sm8750DpuFlipRequest, result)));
+    CHECK(sm8750DpuFlipResultFits(offsetof(Sm8750DpuFlipRequest, result) + sizeof(uint32_t)));
+
+    checkScanout(2);
+    checkScanout(4);
     std::printf("scanout range, default-200%% zero-QSEED-writes, register cache and rollback: %u failure(s)\n", failures);
     return failures ? 1 : 0;
 }
