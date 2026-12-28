@@ -57,19 +57,39 @@ constexpr bool edidModeFits(const DpTiming &timing, DpLink link)
 
 constexpr uint32_t dpLinkPayloadKbps(DpLink link) { return link.rateKhz * link.lanes * 8; }
 
+// dp_panel_update_tu_timings packs each 8 bpp slice into whole lane
+// groups, followed by one end-of-chunk symbol per lane.
+struct DpDscLine {
+  unsigned width = 0, slices = 0;
+
+  constexpr unsigned bytes(unsigned lanes) const
+  {
+    if (!validDpLaneCount(lanes) || !width || width > UINT16_MAX ||
+        (slices != 2 && slices != 4) || width % slices) return 0;
+    const unsigned chunk = width / slices;
+    return ((chunk + lanes - 1) / lanes + 1) * lanes * slices;
+  }
+};
+
 // Reserve the same FS and FE slots as the piano TU calculation.
-constexpr bool dpCarries(DpLink link, uint32_t pixelKhz)
+constexpr bool dpCarries(DpLink link, uint32_t pixelKhz, DpDscLine dsc = {})
 {
+  // DSC uses eight bits per pixel and FEC takes 2.4% (msm dp_ctrl.c).
+  if (dsc.slices) {
+    const unsigned bytes = dsc.bytes(link.lanes);
+    return bytes && uint64_t(pixelKhz) * bytes * 1000 <=
+                    uint64_t(link.rateKhz) * link.lanes * dsc.width * 976;
+  }
   return uint64_t(pixelKhz) * kDpRgb8BitsPerPixel * kDpTuSize <=
          uint64_t(dpLinkPayloadKbps(link)) * kDpTuMaxValidSymbols;
 }
 
-constexpr bool dpStreamFits(const DpTiming &timing, DpLink link)
+constexpr bool dpStreamFits(const DpTiming &timing, DpLink link, unsigned slices = 0)
 {
-  return edidModeFits(timing, link) && !timing.interlaced && timing.separateSync &&
+  return validDpTiming(timing) && validDpLink(link) && !timing.interlaced && timing.separateSync &&
          timing.hSyncWidth <= 0x7fff && timing.vSyncWidth <= 0x7fff &&
          uint64_t(timing.pixelKhz) * kDpNvid + link.rateKhz / 2 >= link.rateKhz &&
-         dpCarries(link, timing.pixelKhz);
+         dpCarries(link, timing.pixelKhz, {timing.hActive, slices});
 }
 
 struct EdidMode {
@@ -89,7 +109,7 @@ struct EdidTile {
 
 struct EdidInfo {
   // Four base DTDs, up to six per extension, and one entry per supported VIC.
-  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 8;
+  static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 9;
   char manufacturer[4]{};
   uint16_t productCode = 0;
   uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
@@ -172,6 +192,7 @@ constexpr DpTiming vicTiming(uint8_t vic)
     case 94: return {297000, 3840, 1440, 1056, 88, 2160, 90, 8, 10, true, true};
     case 95: case 105: return {297000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
     case 97: case 107: return {594000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true};
+    case 118: return {1188000, 3840, 560, 176, 88, 2160, 90, 8, 10, true, true}; // CTA-861 UHD120
     case 98: return {297000, 4096, 1404, 1020, 88, 2160, 90, 8, 10, true, true};
     default: return {};
   }

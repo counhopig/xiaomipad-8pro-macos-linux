@@ -14,6 +14,7 @@
 #include <iterator>
 #include <limits>
 #include <vector>
+#include <utility>
 
 using namespace sm8750dp;
 using Pattern = DpTrainingPattern;
@@ -157,8 +158,8 @@ static void testEdidTimings()
   auto fullBase = baseBlock(k1080p60, 3);
   for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
   seal(fullBase.data());
-  Block fullCta{2, 3, 13, 2, 0x48, 16, 93, 94, 95, 97, 98, 105, 107};
-  for (size_t offset = 13; offset <= 103; offset += 18) putDtd(fullCta, offset, k4k30);
+  Block fullCta{2, 3, 14, 2, 0x49, 16, 93, 94, 95, 97, 98, 105, 107, 118};
+  for (size_t offset = 14; offset <= 104; offset += 18) putDtd(fullCta, offset, k4k30);
   seal(fullCta.data());
   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
   CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);
@@ -1140,6 +1141,123 @@ static void testHotplug()
   CHECK(sink.starts == 9 && sink.teardowns == 9 && sink.attempt == sink.script.size());
 }
 
+static void testStreamMath()
+{
+  const DpFraction uhd = dpPixelFraction(533250, 1350000), qhd = dpPixelFraction(241500, 1350000), whole = dpPixelFraction(675000, 675000);
+  CHECK(uhd.m == 79 && uhd.n == 200 && qhd.m == 161 && qhd.n == 900 && whole.m == whole.n);
+  const DpMvidNvid msa = dpMvidNvid(uhd, kDpHbr3Khz);
+  CHECK(uint64_t(msa.m) * kDpHbr3Khz == uint64_t(533250) * msa.n);
+  const DpTransferUnit wide = dpTransferUnit(533250, 3840, 160, kDpHbr3Khz, 2), one = dpTransferUnit(241500, 2560, 160, kDpHbr3Khz, 2);
+  CHECK(wide.tu == 0x1f && wide.validBoundary == 0xc0020 && wide.validBoundary2 == 0x23003f);
+  CHECK(one.tu == 0x23 && one.validBoundary == 0x260011 && one.validBoundary2 == 0x910021);
+  // Qualcomm's _dp_panel_calc_tu, four slices.
+  const DpTransferUnit four = dpTransferUnit(1188000, 3840, 560, kDpHbr3Khz, 4, 4), two = dpTransferUnit(1188000, 3840, 560, kDpHbr3Khz, 2, 4);
+  CHECK(four.tu == 0x34 && four.validBoundary == 0x2b0014 && four.validBoundary2 == 0);
+  CHECK(two.tu == 0x21 && two.validBoundary == 0x15001a && two.validBoundary2 == 0x230033);
+}
+
+// The sets drm_dsc_pps_payload_pack makes of 3840x2160 for DSC 1.2 and of 5120x2880 for DSC 1.1, four slices each.
+static void testDsc()
+{
+  uint8_t caps[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+  static constexpr uint8_t uhd[] = {
+    0x12, 0x00, 0x00, 0x89, 0x30, 0x80, 0x08, 0x70, 0x0f, 0x00, 0x00, 0x6c, 0x03, 0xc0, 0x03, 0xc0, 0x02, 0x00, 0x02, 0xe0, 0x00, 0x20,
+    0x0d, 0x8a, 0x00, 0x0d, 0x00, 0x0c, 0x00, 0xe6, 0x00, 0x88, 0x18, 0x00, 0x10, 0xf0, 0x03, 0x0c, 0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33,
+    0x0e, 0x1c, 0x2a, 0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xbe,
+    0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xb6, 0x2a, 0xf4, 0x2a, 0xf4, 0x4b, 0x34, 0x63, 0x74};
+  static constexpr uint8_t wide[] = {
+    0x11, 0x00, 0x00, 0x88, 0x10, 0x80, 0x0b, 0x40, 0x14, 0x00, 0x00, 0x10, 0x05, 0x00, 0x05, 0x00, 0x02, 0x00, 0x03, 0x81, 0x00, 0x20,
+    0x02, 0x1f, 0x00, 0x11, 0x00, 0x0c, 0x06, 0x67, 0x02, 0xa5, 0x18, 0x00, 0x10, 0xd0, 0x03, 0x0c, 0x20, 0x00, 0x06, 0x0b, 0x0b, 0x33,
+    0x0e, 0x1c, 0x2a, 0x38, 0x46, 0x54, 0x62, 0x69, 0x70, 0x77, 0x79, 0x7b, 0x7d, 0x7e, 0x01, 0x02, 0x01, 0x00, 0x09, 0x40, 0x09, 0xbe,
+    0x19, 0xfc, 0x19, 0xfa, 0x19, 0xf8, 0x1a, 0x38, 0x1a, 0x78, 0x1a, 0xb6, 0x2a, 0xf6, 0x2b, 0x34, 0x2b, 0x74, 0x3b, 0x74, 0x6b, 0xf4};
+  uint8_t pps[kDpPpsBytes];
+  Sm8750DpuDscConfig dsc = dpDscConfig(3840, 2160, 1188000, dpDscSinkCaps(caps));
+  dpDscPps(dsc, pps);
+  CHECK(dsc.slices == 4 && std::equal(std::begin(pps), std::end(pps), std::begin(uhd), std::end(uhd)));
+  CHECK(dpDscConfig(3840, 2160, 594000, dpDscSinkCaps(caps)).slices == 2);   // 340 MHz each
+  CHECK(!dpDscConfig(3840, 2160, 1400000, dpDscSinkCaps(caps)).slices && !dpDscConfig(3840, 2161, 594000, dpDscSinkCaps(caps)).slices);
+  caps[1] = 0x11;
+  caps[5] = 8;
+  caps[6] = 0;
+  dsc = dpDscConfig(5120, 2880, 967330, dpDscSinkCaps(caps));
+  dpDscPps(dsc, pps);
+  CHECK(std::equal(std::begin(pps), std::end(pps), std::begin(wide), std::end(wide)));
+  // A sink that does not say it: no DSC, a later version, no RGB, not at 8 bits, no throughput, a line too wide.
+  for (const auto &[at, value] : {std::array<uint8_t, 2>{0, 0}, {1, 0x31}, {9, 2}, {10, 4}, {11, 0}, {12, 3}}) {
+    const uint8_t had = std::exchange(caps[at], value);
+    CHECK(!dpDscConfig(5120, 2880, 967330, dpDscSinkCaps(caps)).slices);
+    caps[at] = had;
+  }
+}
+
+static void testDscLinkBudget()
+{
+  constexpr DpTiming uhd{1054080, 3840, 160, 48, 32, 2160, 36, 3, 5, true, false};
+  constexpr DpDscLine line{3840, 4};
+  constexpr DpLink slow{kDpHbr2Khz, 2}, fast{kDpHbr3Khz, 2};
+  static_assert(line.bytes(2) == 3848 && DpDscLine{3844, 4}.bytes(2) == 3856);
+  static_assert(!dpStreamFits(uhd, slow, 4) && dpStreamFits(uhd, fast, 4));
+  static_assert(!DpTransferUnit{55, 57, 0}.valid());
+  CHECK(!dpTransferUnit(uhd.pixelKhz, 3840, 160, slow.rateKhz, 2, 4).valid());
+  CHECK(dpTransferUnit(uhd.pixelKhz, 3840, 160, fast.rateKhz, 2, 4).valid());
+  const uint8_t support[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+  EdidInfo info{};
+  info.modeCount = 2;
+  info.modes[0].timing = k1080p60;
+  info.modes[1].timing = uhd;
+  auto table = buildDpExternalModes(info, slow, DpPixelFormat::Rgb8);
+  addCompressedModes(table, info, slow, dpDscSinkCaps(support));
+  CHECK(table.count == 1);
+  addCompressedModes(table, info, fast, dpDscSinkCaps(support));
+  CHECK(table.count == 2 && table.modes[1].dsc);
+  Sink sink{{fast}};
+  DpReceiverCaps caps;
+  CHECK(parseDpReceiverCaps(sink.caps.data(), sink.caps.size(), caps));
+  CHECK(!dp_train_detail::trainWithCaps(sink, 2, caps, uhd.pixelKhz, line).attempts);
+  sink.caps[1] = 0x1e;
+  CHECK(parseDpReceiverCaps(sink.caps.data(), sink.caps.size(), caps));
+  const auto result = dp_train_detail::trainWithCaps(sink, 2, caps, uhd.pixelKhz, line);
+  CHECK(result.status == Train::Trained && result.attempts == 1 && result.link.rateKhz == fast.rateKhz);
+}
+
+static void testDockCompression()
+{
+  struct Dock : HotplugSink {
+    using HotplugSink::HotplugSink;
+    bool accept = true;
+    Aux auxRead(uint32_t addr, uint8_t *bytes, size_t size)
+    {
+      if (addr == kDpFecCapability && size == 1) { *bytes = 1; return Aux::Ack; }
+      if (addr == kDpDscSupport && size == 16) {
+        const uint8_t support[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
+        std::copy_n(support, size, bytes);
+        return Aux::Ack;
+      }
+      return HotplugSink::auxRead(addr, bytes, size);
+    }
+    bool compress(const Sm8750DpuDscConfig &config)
+    {
+      CHECK(config.width == 3840 && config.slices);
+      return accept;
+    }
+  };
+  for (bool accept : {false, true}) {
+    DpHotplug port;
+    Dock sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
+    sink.accept = accept;
+    sink.edid = multiBlockEdid();
+    CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
+    CHECK(port.modes().count == 5 && !port.modes().modes[2].dsc && port.modes().modes[3].dsc);
+    CHECK(port.mode() == 2 && port.modes().timingId(2) == 1002);
+    const unsigned reads = sink.edidReads;
+    CHECK(port.selectMode(sink, 3) == Hotplug::Active);
+    CHECK(sink.runningMode.dsc == accept && sink.edidReads == reads);
+    CHECK(port.mode() == (accept ? 3u : 2u) && port.modes().count == (accept ? 5u : 3u));
+    CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+    checkParked(port, sink);
+  }
+}
+
 static void testPll()
 {
   struct Hw {
@@ -1384,6 +1502,10 @@ int main()
   testHotplugErrors();
   testModeSwitch();
   testPll();
+  testDsc();
+  testStreamMath();
+  testDscLinkBudget();
+  testDockCompression();
   testHpdIrq();
   testBranchHotplug();
   testQmpTables();

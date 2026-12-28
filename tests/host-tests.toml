@@ -2449,3 +2449,14 @@ run = """python3 tests/installer/test_tablet.py
 python3 tests/installer/test_setup_server.py
 python3 tests/installer/test_bootstrap.py
 python3 tests/installer/test_installer_image.py"""
+
+[[test]]
+name = "display-external"
+paths = ["drivers/soc/display/", "drivers/soc/dp/", "drivers/common/include/Sm8750DpuOutput.h", "drivers/common/include/Sm8750DpClient.h"]
+run = '''
+python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/PianoDpuBoard.h"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$OUT" -Idrivers/common/include -Idrivers/soc/dp -Idrivers/soc/display/NativeGopDisplay -Idrivers/soc/display/Sm8750Dpu \
+  drivers/soc/display/Sm8750Dpu/tests/external_host.cpp -o "$OUT/external_host"
+"$OUT/external_host"
+'''

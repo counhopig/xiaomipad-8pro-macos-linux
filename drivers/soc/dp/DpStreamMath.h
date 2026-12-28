@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // The stream arithmetic of Linux's DisplayPort driver: the pixel clock as a fraction of the PHY's, MSA M/N and the transfer unit.
 // From drivers/gpu/drm/msm/dp/dp_ctrl.c, include/drm/drm_fixed.h and lib/math/rational.c in yzddmr6/linux-sm8750@erhai-v1.0.2, for
-// 8 bpc RGB without DSC or FEC. The results are bit for bit Linux's (tests/dp_d0_host.cpp).
+// 8 bpc RGB; a compressed stream's transfer unit from Qualcomm's msm/dp/dp_panel.c. The results are bit for bit theirs
+// (tests/dp_d0_host.cpp).
 // Copyright (c) 2012-2020, The Linux Foundation. All rights reserved.
 // Copyright 2009 Red Hat Inc. (drm_fixed.h: MIT); Copyright (C) 2009 emlix GmbH; Copyright (C) 2019 Trent Piepho
 #pragma once
-#include <stdint.h>
+#include "DpEdid.h"
 
 namespace sm8750dp {
 
@@ -60,6 +61,11 @@ inline DpMvidNvid dpMvidNvid(DpFraction f, uint32_t rateKhz)
 
 struct DpTransferUnit {
   uint32_t tu = 0, validBoundary = 0, validBoundary2 = 0;   // the registers' words
+  constexpr bool valid() const
+  {
+    const unsigned symbols = validBoundary & 0xffff;
+    return symbols && symbols <= tu + 1; // the TU register stores size minus one
+  }
 };
 
 namespace dp_tu_detail {
@@ -159,19 +165,31 @@ struct Tu {
 
 }  // namespace dp_tu_detail
 
-inline DpTransferUnit dpTransferUnit(uint32_t pixelKhz, unsigned hActive, unsigned hBlank, uint32_t rateKhz, unsigned lanes)
+// dscSlices: of a compressed line, 0 when it is not.
+inline DpTransferUnit dpTransferUnit(uint32_t pixelKhz, unsigned hActive, unsigned hBlank, uint32_t rateKhz, unsigned lanes,
+                                     unsigned dscSlices = 0)
 {
   using namespace dp_tu_detail;
+  const DpDscLine line{hActive, dscSlices};
+  if (dscSlices && !dpCarries({rateKhz, lanes}, pixelKhz, line)) return {};
+  if (dscSlices && rateKhz == 540000 && lanes == 1 && hActive == 3840) return {31, 32 | 7 << 16, 0};   // _dp_panel_calc_tu's own words
   Tu t{};
   t.lclk = whole(rateKhz / 1000);
   t.pclk = fraction(pixelKhz, 1000);
   t.width = whole(hActive);
   t.hblank = whole(hBlank);
+  if (dscSlices) {   // dp_panel_update_tu_timings: every slice's bytes filled up to the lanes and an end of chunk on each, under FEC
+    t.width = fraction(line.bytes(lanes), 3);
+    const int64_t pclk = div(mul(t.pclk, t.width), whole(hActive));
+    t.hblank = mul(t.hblank, div(pclk, t.pclk));
+    t.pclk = pclk;
+    t.lclk = mul(t.lclk, fraction(976, 1000));
+  }
   t.symbols = mul(t.width, whole(3));
   t.lanes = int(lanes);
   t.margin = ceilInt(div(mul(whole(4), t.lclk), t.pclk));
   t.ratio = t.originalRatio = div(div(mul(t.pclk, whole(3)), whole(lanes)), t.lclk);
-  if (hActive % lanes && !toInt(t.ratio)) {
+  if (!dscSlices && hActive % lanes && !toInt(t.ratio)) {
     t.ratio = mul(t.ratio, fraction(1001, 1000));
     if (toInt(t.ratio)) t.ratio = kOne;
   }
@@ -208,6 +226,7 @@ inline DpTransferUnit dpTransferUnit(uint32_t pixelKhz, unsigned hActive, unsign
       if (t.moderated || !t.lowerErr) break;
     }
   }
+  if (t.boundary > t.size) return {};
   return {uint32_t(t.size - 1), uint32_t(t.boundary) | uint32_t(t.delay) << 16,
           t.moderated ? 1u | uint32_t(t.boundary - 1) << 1 | uint32_t(t.upper) << 16 | uint32_t(t.lower) << 20 : 0u};
 }

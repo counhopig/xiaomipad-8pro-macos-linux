@@ -3,7 +3,7 @@
 // D6 timings for a future IOAV/WindowServer publisher. No allocation or I/O.
 #pragma once
 #include "DpLinkTrain.h"
-#include "../../common/include/Sm8750DpuOutput.h"
+#include "DpDsc.h"
 
 namespace sm8750dp {
 
@@ -18,6 +18,7 @@ struct DpExternalAxis {
 struct DpExternalTiming {
   DpExternalAxis horizontal, vertical;
   uint32_t pixelHz, refresh16_16;
+  bool dsc = false;
   constexpr bool operator==(const DpExternalTiming &) const = default;
 };
 
@@ -39,6 +40,30 @@ constexpr Sm8750DpuTiming dpuTiming(const DpExternalTiming &t)
           t.pixelHz / 1000, !h.positiveSync, !v.positiveSync};
 }
 
+// Whether a mode goes over the link and through the DPU, compressed or as it is.
+constexpr bool dpCarried(const EdidMode &mode, DpLink link, unsigned slices, DpExternalTiming &timing)
+{
+  const DpTiming &t = mode.timing;
+  if (!mode.rgb || !dpStreamFits(t, link, slices) || t.pixelKhz / 2 > kDpMaxPixelKhz) return false;
+  const uint16_t hTotal = uint16_t(t.hActive + t.hBlank), vTotal = uint16_t(t.vActive + t.vBlank);
+  const uint32_t pixelHz = t.pixelKhz * 1000;
+  const uint32_t framePixels = uint32_t(hTotal) * vTotal;
+  const uint64_t refresh = ((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels;
+  if (refresh > UINT32_MAX) return false;  // not representable in 16.16
+  timing = {
+    {hTotal, t.hActive, t.hSyncWidth, uint16_t(t.hBlank - t.hSyncOffset - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
+    {vTotal, t.vActive, t.vSyncWidth, uint16_t(t.vBlank - t.vSyncOffset - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
+    pixelHz, uint32_t(refresh), slices != 0,
+  };
+  return sm8750DpuMixers(dpuTiming(timing), slices != 0);
+}
+
+// Whether only compression brings a mode within the link.
+constexpr bool dpNeedsDsc(const EdidMode &mode, DpLink link)
+{
+  return mode.rgb && !dpStreamFits(mode.timing, link);
+}
+
 // Keep detailed timings (including the base preferred timing) before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
 inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format)
@@ -50,21 +75,8 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount; ++i) {
       const EdidMode &mode = edid.modes[i];
-      const DpTiming &t = mode.timing;
-      if (unsigned(mode.vic != 0) != source || !mode.rgb) continue;
-      DpMsaTu stream;
-      if (!computeDpMsaTu(t, link, stream)) continue;
-
-      const uint32_t pixelHz = t.pixelKhz * 1000;
-      const uint32_t framePixels = uint32_t(stream.hTotal) * stream.vTotal;
-      const uint64_t refresh = ((uint64_t(pixelHz) << 16) + framePixels / 2) / framePixels;
-      if (refresh > UINT32_MAX) continue;  // not representable in 16.16
-      const DpExternalTiming timing{
-        {stream.hTotal, t.hActive, t.hSyncWidth, uint16_t(stream.hStart - t.hSyncWidth), t.hSyncOffset, t.hSyncPositive},
-        {stream.vTotal, t.vActive, t.vSyncWidth, uint16_t(stream.vStart - t.vSyncWidth), t.vSyncOffset, t.vSyncPositive},
-        pixelHz, uint32_t(refresh),
-      };
-      if (t.pixelKhz / 2 > kDpMaxPixelKhz || !sm8750DpuMixers(dpuTiming(timing))) continue;
+      DpExternalTiming timing;
+      if (unsigned(mode.vic != 0) != source || !dpCarried(mode, link, 0, timing)) continue;
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;
       if (index != table.count) continue;
@@ -73,6 +85,25 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
     }
   }
   return table;
+}
+
+// The modes only compression brings within the link, in the same order after the others, whose places, IDs and default stay.
+inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const DpDscSinkCaps &sink)
+{
+  if (!table.count || !sink.versionMinor || !validDpLink(link) || edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return;
+  for (unsigned source = 0; source < 2; ++source) {
+    for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
+      const EdidMode &mode = edid.modes[i];
+      const DpTiming &t = mode.timing;
+      DpExternalTiming timing;
+      if (unsigned(mode.vic != 0) != source || !dpNeedsDsc(mode, link)) continue;
+      const auto config = dpDscConfig(t.hActive, t.vActive, t.pixelKhz, sink);
+      if (!config.slices || !dpCarried(mode, link, config.slices, timing)) continue;
+      size_t index = 0;
+      while (index < table.count && table.modes[index] != timing) ++index;
+      if (index == table.count) table.modes[table.count++] = timing;
+    }
+  }
 }
 
 } // namespace sm8750dp

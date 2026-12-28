@@ -144,7 +144,7 @@ constexpr unsigned kIntfCount = 4;
 constexpr uint32_t kIntfEn = 0x000, kIntfConfig = 0x004, kIntfHsyncCtl = 0x008, kIntfVsyncPeriod = 0x00c, kIntfVsyncWidth = 0x014,
                    kIntfDispVStart = 0x01c, kIntfDispVEnd = 0x024, kIntfActVStart = 0x02c, kIntfActVEnd = 0x034,
                    kIntfDispHctl = 0x03c, kIntfActHctl = 0x040, kIntfBorder = 0x044, kIntfUnderflowColor = 0x048,
-                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064,
+                   kIntfHsyncSkew = 0x04c, kIntfPolarity = 0x050, kIntfConfig2 = 0x060, kIntfDataHctl = 0x064, kIntfActDataHctl = 0x068,
                    kIntfPanelFormat = 0x090, kIntfCountEn = 0x0a8, kIntfFrameCount = 0x0ac, kIntfLineCount = 0x0b0,
                    kIntfProgFetch = 0x170, kIntfMux = 0x25c, kIntfStatus = 0x26c, kIntfAvrControl = 0x270, kIntfIntrEn = 0x1c0,
                    kIntfIntrStatus = 0x1c4;

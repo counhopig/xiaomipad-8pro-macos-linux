@@ -11,6 +11,7 @@ enum class DpHotplugStatus : uint8_t {
   NoSink, UnsupportedTopology,
 };
 
+constexpr uint32_t kDpDscSupport = 0x060, kDpFecCapability = 0x090;
 constexpr uint32_t kDpSinkCount = 0x200;
 constexpr size_t kDpHpdIrqBytes = 8; // DPCD 0x200–0x207
 constexpr size_t kDpEdidAuxChunk = 16;
@@ -145,7 +146,28 @@ class DpHotplug {
   }
 
   template <typename Io>
-  DpHotplugStatus activate(Io &io, const DpExternalTiming *wanted = nullptr)
+  DpDscSinkCaps readDsc(Io &io)
+  {
+    uint8_t fec = 0, dsc[16]{};
+    if (io.auxRead(kDpFecCapability, &fec, 1) != DpAuxStatus::Ack || !(fec & 1)) return {};
+    return io.auxRead(kDpDscSupport, dsc, sizeof dsc) == DpAuxStatus::Ack ? dpDscSinkCaps(dsc) : DpDscSinkCaps{};
+  }
+
+  // False: the sink did not take it, or the cable carries less.
+  template <typename Io>
+  bool startCompressed(Io &io, const DpReceiverCaps &caps, const DpDscSinkCaps &sink, const DpExternalTiming &timing, DpLink &link)
+  {
+    const uint32_t khz = timing.pixelHz / 1000;
+    const auto config = dpDscConfig(timing.horizontal.active, timing.vertical.active, khz, sink);
+    if (!config.slices || !io.compress(config)) return false;
+    const DpDscLine line{config.width, config.slices};
+    const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, khz, line);
+    link = training.link;
+    return training.status == DpTrainStatus::Trained && dpCarries(link, khz, line) && io.startStream(link, timing);
+  }
+
+  template <typename Io>
+  DpHotplugStatus activate(Io &io, const DpExternalTiming *wanted = nullptr, bool allowDsc = true)
   {
     DpReceiverCaps caps;
     DpAuxStatus aux;
@@ -164,17 +186,40 @@ class DpHotplug {
     const auto best = dp_train_detail::bestDpLink(pinLanes_, caps);
     auto modes = buildDpExternalModes(edid_, best, DpPixelFormat::Rgb8);
     if (!modes.count) return DpHotplugStatus::NoMode;
+    // Keep the uncompressed default and IDs even if the preferred EDID
+    // timing would be available only with compression.
     size_t mode = pick(modes, best, wanted);
-    const auto training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, modes.modes[mode].pixelHz / 1000);
-    if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
-    if (!dpCarries(training.link, modes.modes[mode].pixelHz / 1000)) {
-      modes = buildDpExternalModes(edid_, training.link, DpPixelFormat::Rgb8);
-      if (!modes.count) return DpHotplugStatus::NoMode;
-      mode = pick(modes, training.link, wanted);
+    if constexpr (requires { io.compress(Sm8750DpuDscConfig{}); }) {
+      if (allowDsc && caps.revision >= 0x14) {
+        for (size_t i = 0; i < edid_.modeCount; ++i) {
+          if (!dpNeedsDsc(edid_.modes[i], best)) continue;
+          const auto sink = readDsc(io);
+          addCompressedModes(modes, edid_, best, sink);
+          if (wanted && wanted->dsc) {
+            for (size_t n = 0; n < modes.count; ++n)
+              if (modes.modes[n] == *wanted) mode = n;
+          }
+          if (modes.modes[mode].dsc && !startCompressed(io, caps, sink, modes.modes[mode], link_)) {
+            io.teardown();
+            link_ = {};
+            return activate(io, wanted, false);
+          }
+          break;
+        }
+      }
     }
-    if (!io.startStream(training.link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;
+    if (!modes.modes[mode].dsc) {
+      const auto training = dp_train_detail::trainWithCaps(io, pinLanes_, caps, modes.modes[mode].pixelHz / 1000);
+      if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
+      if (!dpCarries(training.link, modes.modes[mode].pixelHz / 1000)) {
+        modes = buildDpExternalModes(edid_, training.link, DpPixelFormat::Rgb8);
+        if (!modes.count) return DpHotplugStatus::NoMode;
+        mode = pick(modes, training.link, wanted);
+      }
+      if (!io.startStream(training.link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;
+      link_ = training.link;
+    }
     mode_ = mode;
-    link_ = training.link;
     modes_ = modes;
     caps_ = caps;
     return DpHotplugStatus::Active;

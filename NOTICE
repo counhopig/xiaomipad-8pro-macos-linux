@@ -61,7 +61,7 @@ Public release candidates and private owner outputs
   Owners assemble privately on the tablet or host using local firmware
   and Apple inputs. The Xiaomi kernel collection combines the APSL-2.0
   XNU kernel and Apple kernel extensions with GPL-covered driver code.
-  GPL-2.0-only sources include drivers/soc/dp/DpSource.h and DpStreamMath.h,
+  GPL-2.0-only sources include drivers/soc/dp/DpSource.h, DpStreamMath.h and DpDsc.h,
   drivers/soc/thermal/Thermistor.h,
   drivers/soc/power/ChargeCell.h, ChargeEnvelope.h and the pump register,
   session and USB switch headers. GPL-2.0-or-later sources include
@@ -694,6 +694,10 @@ Native peripheral and display integration:
   e87020348141086978e542fcd9661fbf4359e82a; DpSource.h's first form is
   hvp4cjj6yj's DpBridge, https://github.com/yzddmr6/onepluspad-2pro-macos
   pull request 533);
+  drivers/soc/dp/DpDsc.h (from drivers/gpu/drm/display/drm_dsc_helper.c,
+  copyright 2018 Intel Corp, MIT, and msm/dp/dp_panel.c of Qualcomm's display
+  driver, copyright 2012-2021 The Linux Foundation and 2022-2024 Qualcomm
+  Innovation Center, Inc.);
   drivers/soc/camera/SmartSens.h and SmartSensTables.h,
   adapted sc1300cs.c/sc820cs.c register sequences with the original
   MediaTek gain encoding attribution retained in the source files. The gain
