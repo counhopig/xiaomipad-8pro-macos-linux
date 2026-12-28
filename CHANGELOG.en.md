@@ -5,6 +5,56 @@
 
 > This repository uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.0.0-rc1
+
+2026-12-28 · **Pre-release · Release Candidate 1** (`--prerelease`) · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (26C62)
+
+**RC1 still needs qualification on the tablet before v2.0.0 GA.** These notes cover changes since 1.4.0. A fresh install erases Android user data. Keep an independent backup, verify both installer files against the same release and [read the installation guide](docs/INSTALL.en.md). Boot `installer.img` temporarily. Never flash it to `boot_a`.
+
+### Earlier device results on Xiaomi Pad 8 Pro · v1.5.0-rc1 · PRs #10–#11
+
+These measurements belong to the earlier `piano` run. RC1 needs a separate run with its own public build.
+
+| Test | Earlier result |
+|---|---|
+| TurnipMetal 1.0.0 | `metal-conformance` passed 358/358. `metal-rays` reached 411.6 M rays/s and `piano-metal-probe` reached 2664.8 GFLOPS. Pipeline build time fell by 77.0% in the comparison run. |
+| GPU waits | Scheduler recovery after a skipped bind took 2011.9 ms. The wait with continuous 120 Hz cursor updates lasted 2022.3 ms. |
+| VideoToolbox | 8-bit 8K HEVC encoding and 4K low-latency encoding were exercised. No 8K frame rate is implied. |
+| Six live HID readings | `Sm8750ThermalHidService` reported both CPU cluster temperatures and GPU temperature. `PowerHidService` reported battery temperature, net current and voltage. |
+
+- [TurnipMetal 1.0.0](docs/METAL.en.md) integrates upstream `b3a3e7f` with the piano firmware and bandwidth policy. It adds ray tracing, mesh shaders, sparse memory, Metal 4 tensors, machine learning, pipeline archives, tile shaders, imageblocks and rasterization rate maps (RRM). GPU ABI is 2. Selector 7 submits work. A scaled cursor can move independently during a GPU wait only on the enabled four-mixer hardware path. The two-mixer BOE panel uses WindowServer's software cursor by default.
+- VideoToolbox now waits for completion replies during teardown, handles queue refusals and releases session resources on close. Missing sensor samples are withdrawn. All kext builds enforce `-Wframe-larger-than=2048` with `-Werror` after reducing keyboard, audio and USB stack frames.
+
+### Installer and distribution · PRs #12–#17
+
+The changes below have host, QEMU or KVM coverage depending on the component. **The full RC1 path still awaits on-device verification.**
+
+- The 3200×2136 bilingual LVGL installer pairs `installer.img` with `installer-manifest.json`. It handles raw THP touch in userspace, extracts owner calibration through Option A and starts `ath12k` Wi-Fi in RAM. The installer uses arm64 `apfs.ko` for `7.4.0-rc2-piano113`. The `apfsprogs-volume-limit.patch` fix (`1988ee6a`) lets `apfsck` validate the four slots reserved in the 1 GiB iSC for xART, Hardware and iSCPreboot.
+- Only the owner should confirm writes by holding for two seconds on the tablet. The local writer and USB ACM recovery share a single writer lock. Host `tools/install` stops at preview for fresh installs and reinstalls. For upgrades from 1.4.0, check for a compatible 26C62 system and keep `BOOT.BIN` and `VERSION` together. The host handles a different Apple build installed alongside the old system and a changed boot hook requiring a UEFI trial.
+- UniXNU adds “Install and update” without consuming an installed OS boot attempt. Firmware passes the ABL command line through `/chosen/piano,abl-bootargs`. `installer-self-image` verifies a new ESP generation and switches the menu atomically. Cleanup waits for the matching EFI boot.
+- [Option A](docs/BUILD.en.md) separates the six public `prebuilt` files from the installer pair. A recursive audit checks that the public distribution contains no proprietary firmware, keys or Apple assets. Read-only collection uses the owner's `super`, `persist`, `modem_a` and `bluetooth_a`. At runtime, `PianoTouch` and `PianoKeyboard` load firmware and `PianoAmps` reads the amplifier preset from `EFI/DARWIN/firmware/`. The UEFI build drops `SecParti.cfg` and retires `--secpart`.
+- Public builds use linear QSEED filtering and retain 5/9/12 V PD, QC, charge limits, bypass and the standard PPS 2:1 charge pump up to 5000 mA. Only Xiaomi's authenticated MiPPS extension from 5 A to 6 A (6000 mA) requires the owner's local `mipps_keys_local.h`.
+
+### Sensors, PianoStatus and versioning
+
+- Ambient light sensing (ALS) and four-way automatic rotation use a 66-file ODM/vendor manifest supporting plural ODM paths. The collector reads `super` and `persist` without writing either partition. The host can repair the sensor pack independently of a boot payload update. Touch follows orientation with `piano-touch-rotate=1`.
+- PianoStatus addresses 18 audit findings. It reads the driver’s charge limit on launch and offers a one-click “Restore saved setting …” action when preferences differ. It separates input power from battery power and shows a pending Next Boot choice after a cancelled restart.
+- PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main. A CommonMark container stack keeps nested examples out of release detection. The RC stays in history. A client running 1.4.0 remains up to date until a newer stable release appears. The installer can fetch its own exact candidate tag. Automatic discovery offers stable releases only.
+- XNU sees `2.0.0fc1` in module and dependency versions. The short bundle version, firmware identity, manifests and `VERSION` retain `2.0.0-rc1`. The bilingual documentation review covered 73 files and aligned installation, distribution, recovery and driver guidance.
+
+### Other changes since 1.4.0
+
+- Fixed amplifier I²C pull-up, gain rounding and audio period storage. Refreshed battery gauges on non-PD connections. Updated wideband Bluetooth SCO, LE scan and wake handling, Wi-Fi AirLink parenting and stalled station recovery.
+- Preserved USB transfer ownership across role changes, reaped delayed UFS completions, reported polling DMA and distinguished programmable mice from typing keyboards. Restored 16 KiB user mappings, kept individual rail votes and balanced idle holds and display power transitions.
+- Batched boot reads and signature checks, improved menu writes, selected H.264 for AirPlay and handled disk and helper errors. CI installs `dtc` and the sensor RPC test avoids a wakeup race.
+
+### On-device checks required before v2.0.0 GA
+
+1. Verify the exact eight published assets, boot the installer, test THP calibration and touch, join Wi-Fi, assemble from owner inputs and complete an authorized fresh install. Check iSC validation, cold boots, Android A, slot health and recovery after interruption.
+2. Test upgrade from 1.4.0 with Data preserved, installer refresh and EFI confirmation, ACM exclusion, rollback, host handoff for cross-build and hook changes, and sensor repair with an unchanged payload.
+3. Verify live lux, automatic brightness, all four rotations with touch, the six HID readings and wake. Test PianoStatus on Darwin, including launch, explicit restore, restart cancellation and both update languages.
+4. Recheck GPU conformance and recovery, scaling, video teardown, keyless charging, audio, USB, storage and wireless after sleep. Record the exact commit, ROM, panel, capacity, attempts, failures and untested combinations.
+
 ## 1.4.0
 
 2026-12-27
