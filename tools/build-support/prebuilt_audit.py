@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Format and content gates shared by the release writer and the offline reader."""
+from functools import cache
 import hashlib
-import io
+import json
 from pathlib import Path
 import re
 import runpy
@@ -47,6 +48,29 @@ def link_map(data):
           'non-public kernel link input')
 
 
+# Shared outer signatures. RAM utilities and source code can themselves
+# contain magic constants. The regular prebuilt roles additionally reject
+# embedded archive headers and noncanonical padding.
+CONTAINERS = (b'!<arch>\n', b'!<thin>\n', b'PK\x03\x04', b'PK\x05\x06', b'PK\x07\x08', b'ANDROID!',
+              b'\x1f\x8b', b'BZh', b'\xfd7zXZ\x00', b'\x28\xb5\x2f\xfd', b'070701', b'070702',
+              b'070707', b'pbzx', b'7z\xbc\xaf\x27\x1c', b'Rar!\x1a\x07', b'\x04\x22\x4d\x18')
+
+
+def reject_container(name, data):
+    # POSIX and GNU tar have no magic at byte zero. A V7 header has
+    # only a checksum. TarInfo validates both types without extracting.
+    if data[257:262] == b'ustar':
+        raise ValueError(f'{name}: unexpected nested tar')
+    if len(data) >= 512 and data[148:156].strip(b' \0').isdigit():
+        try:
+            tarfile.TarInfo.frombuf(data[:512], 'utf-8', 'surrogateescape')
+        except tarfile.HeaderError:
+            pass
+        else:
+            raise ValueError(f'{name}: unexpected nested tar')
+    check(not data.startswith(CONTAINERS), f'{name}: unexpected container')
+
+
 def scan(name, data):
     lower = data.lower()
     check(not any(marker in lower for marker in MARKERS) and STOCK_GUID not in data,
@@ -84,16 +108,8 @@ def scan(name, data):
               and any(label == b'__const' and start <= pos and pos + len(vector) <= end
                       for label, start, end in macho(name, data)), f'{name}: unexpected gzip data')
         scan('XNU sum16 test vector', zlib.decompress(vector, wbits=31))
-    # There are no nested archives in any release role. Inspect tar members
-    # for diagnostics, then refuse even a clean nested archive. Never extract.
-    if data[257:262] == b'ustar':
-        with tarfile.open(fileobj=io.BytesIO(data), mode='r:') as tar:
-            for item in tar:
-                check(item.isreg() and item.size <= 1 << 28, f'{name}: unsafe nested tar')
-                check(not any(n in item.name.lower() for n in PRIVATE), f'{name}: private nested path')
-        raise ValueError(f'{name}: unexpected nested tar')
-    check(b'ustar\x0000' not in data and not data.startswith((b'\x1f\x8b', b'BZh', b'070701', b'070702', b'pbzx')),
-          f'{name}: unexpected container')
+    reject_container(name, data)
+    check(b'ustar\x0000' not in data, f'{name}: unexpected container')
 
 
 def macho(name, data):
@@ -298,3 +314,149 @@ def validate(name, data, mode):
         macho(name, data)
     elif name.endswith('sm8750-airportd-kick'):
         check(data.startswith(b'#!'), f'{name}: expected launch script')
+
+
+@cache
+def _owner_digests():
+    profile = tomllib.loads((ROOT / 'pins/stock-piano.toml').read_text())
+    rows = [*profile['sensors']['files'], *profile['firmware']]
+    rows.extend(r['global_variant'] for r in profile['firmware'] if 'global_variant' in r)
+    return {r['sha256'] for r in rows}
+
+
+def _ram_json(name, data):
+    """The four generated metadata files, the source USB ABI and two-field license records only."""
+    if name in ('etc/piano-installer.json', 'etc/stock-board.json', 'opt/installer/release-identity.json',
+                'opt/installer/release.json'):
+        check(isinstance(json.loads(data), dict), f'{name}: invalid installer metadata')
+        return
+    prefix = 'opt/installer/src/'
+    check(name.startswith(prefix + 'drivers/'), f'{name}: unexpected installer JSON')
+    source = ROOT / name[len(prefix):]
+    check(source.is_file() and not source.is_symlink(), f'{name}: unknown source metadata')
+    if name == prefix + 'drivers/soc/usb/host/data/usb-xhci/abi-26C62-mac17j.json':
+        check(data == source.read_bytes(), 'unexpected USB ABI data')
+        return
+    entry = json.loads(source.read_text())
+    license_fields = {key: entry[key] for key in ('bundle', 'copyright') if isinstance(entry.get(key), str)}
+    check(len(license_fields) == 2 and data == json.dumps(license_fields).encode(), f'{name}: non-license driver data')
+
+
+def _ram_member(name, mode, data):
+    """Public pins may name a private input. Payloads are never allowed."""
+    import stat
+    path = Path(name)
+    check(not path.is_absolute() and '..' not in path.parts and path.as_posix() == name and name != '.',
+          'noncanonical RAM path')
+    check(stat.S_ISLNK(mode) or stat.S_ISDIR(mode) or stat.S_ISREG(mode), 'unexpected RAM object')
+    lower = name.lower()
+    check(not lower.startswith(('lib/firmware/', 'usr/lib/firmware/', 'run/owner/'))
+          and path.name.lower() not in NAMES and 'mipps_keys' not in lower
+          and not lower.endswith(('.ipsw', '.aea', '.dmg', '.fw', '.mbn', '.bin', '.ini', '.pack', '.trustcache'))
+          and not re.search(r'(?:^|/)(?:vendor|odm|persist)/.*\.json$', lower), f'{name}: private installer member')
+    if stat.S_ISLNK(mode):
+        depth = 0
+        target = Path(data.decode())
+        for part in (target if target.is_absolute() else path.parent / target).parts:
+            depth += -1 if part == '..' else 1
+            check(depth >= 0, 'escaping RAM symlink')
+    if stat.S_ISDIR(mode):
+        check(not data, 'nonempty directory record')
+    digest = hashlib.sha256(data).hexdigest()
+    if stat.S_ISREG(mode):
+        check(digest not in _owner_digests(), f'{name}: owner firmware or sensor payload')
+        if lower.endswith('.json'):
+            _ram_json(name, data)
+        check(not re.search(rb'(?m)^[ \t]*(?:default_mapping_[xy]|project_vendor_id|cfg_lcd_base_edge)\s*=',
+                            data), f'{name}: THP calibration')
+        reject_container(name, data)
+        check(not data.startswith((b'AEA1', b'SSCPACK1', b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe')),
+              f'{name}: Apple input or owner pack')
+        check(not re.search(rb'-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----\s+[A-Za-z0-9+/=]{24}', data),
+              f'{name}: private key')
+        for match in re.finditer(b'PMIPKEY1', data):
+            rest = data[match.end():match.end() + 4]
+            check(rest == bytes(4) or (rest[:1] in (b"'", b'"') and b'\0' not in data),
+                  f'{name}: populated MiPPS table')
+    return [mode, len(data), digest]
+
+
+def ram_inventory(root):
+    """Record the complete, trusted staging tree outside the image, before packing."""
+    import os
+    result = {}
+    for path in sorted(root.rglob('*')):
+        name = path.relative_to(root).as_posix()
+        data = os.readlink(path).encode() if path.is_symlink() else path.read_bytes() if path.is_file() else b''
+        result[name] = _ram_member(name, path.lstat().st_mode, data)
+    return result
+
+
+def audit_newc(raw, inventory):
+    """Require exactly one canonical newc and match every byte, type and link against the independent staging tree."""
+    pos, seen = 0, set()
+    while True:
+        header = raw[pos:pos + 110]
+        check(len(header) == 110 and header.startswith(b'070701'), 'bad newc header')
+        ino, mode, uid, gid, nlink, mtime, size, major, minor, rmajor, rminor, length, crc = struct.unpack(
+            '>13I', bytes.fromhex(header[6:].decode()))
+        check(not any((uid, gid, mtime, major, minor, rmajor, rminor, crc)) and nlink == 1 and 1 < length < 1024,
+              'bad newc metadata')
+        pos += 110
+        name = raw[pos:pos + length - 1].decode()
+        start = (pos + length + 3) & ~3
+        end = start + size
+        check('\0' not in name and not any(raw[pos + length - 1:start]) and end <= len(raw), 'bad newc length')
+        pos = (end + 3) & ~3
+        check(not any(raw[end:pos]), 'hidden newc padding')
+        if name == 'TRAILER!!!':
+            check(pos == len(raw) and not (ino or mode or size), 'extra newc data')
+            break
+        check(name not in seen and ino == len(seen) + 1, 'duplicate newc name')
+        seen.add(name)
+        check(_ram_member(name, mode, raw[start:end]) == inventory.get(name), f'{name}: unexpected installer member')
+    check(seen == inventory.keys(), 'missing newc member')
+    # Search even unaligned, renamed stock slices. Public two-byte filters
+    # and hashes are metadata and contain none of the reference payload.
+    for pin in PINS:
+        for _, prefix, digest in pin['windows']:
+            key = prefix.to_bytes(2, 'big')
+            pos = raw.find(key)
+            while pos != -1:
+                check(hashlib.sha256(raw[pos:pos + 64]).hexdigest() != digest, 'stock payload window')
+                pos = raw.find(key, pos + 1)
+    return len(seen)
+
+
+def audit_installer(path, inventory, *, export=None):
+    """Verify AVB padding/footer, Android v2, exactly one pinned Linux Image, DTB, XZ/CRC32 and the entire newc."""
+    import lzma
+    import tempfile
+    hook = runpy.run_path(str(ROOT / 'tools/boot-hook.py'))
+    pin = tomllib.loads((ROOT / 'pins/kernel-build.lock.toml').read_text())['linux_boot_piano']
+    capacity = hook['load_board_config'](ROOT / 'boards/piano/board.toml')['boot_bytes']
+    check(path.stat().st_size == capacity, 'unexpected installer capacity')
+    data = path.read_bytes()
+    info = hook['read_v2_boot'](data)
+    check(info and info['compressed'] and not info['second'], 'bad v2 layout')
+    raw = data[4096:4096 + struct.unpack_from('<I', data, 8)[0]]
+    dec = zlib.decompressobj(wbits=31)
+    kernel = dec.decompress(raw, 64 << 20)
+    check(dec.eof and not dec.unused_data and hashlib.sha256(kernel).hexdigest() == pin['image_sha256']
+          and hashlib.sha256(info['dtb']).hexdigest() == pin['dtb_sha256'], 'wrong Linux or DTB')
+    xz = info['ramdisk']
+    cmd = info['cmdline']
+    check(cmd.endswith(b'piano.initrd_sha256=' + hashlib.sha256(xz).hexdigest().encode()), 'wrong ramdisk hash')
+    payload = hook['write_v2_boot'](raw, xz, info['dtb'], cmd, info['version'], info['addresses'])
+    with tempfile.TemporaryDirectory() as work:
+        expected = Path(work) / 'installer.img'
+        hook['seal_boot_image'](payload, capacity, None, ROOT / 'tools/build-support/avbtool.py', expected)
+        check(hashlib.sha256(expected.read_bytes()).digest() == hashlib.sha256(data).digest(), 'unexpected AVB or padding')
+    decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=128 << 20)
+    cpio = decoder.decompress(xz, max_length=256 << 20)
+    check(decoder.eof and not decoder.unused_data and decoder.check == lzma.CHECK_CRC32, 'bad initramfs stream')
+    count = audit_newc(cpio, inventory)
+    if export:
+        export(data, payload, len(raw), {'Image': kernel, 'initramfs.img': xz,
+                                         'piano.dtb': info['dtb'], 'cmdline': cmd + b'\n'})
+    return count

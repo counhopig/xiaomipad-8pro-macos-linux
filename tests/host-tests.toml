@@ -2440,3 +2440,11 @@ run = "python3 -m unittest discover -s tests/build -p test_firmware_profile.py"
 name = "prebuilt"
 paths = ["tools/build", "tools/build-support/", "image/apfs_vm.py", "image/trust_gate.py", "pins/prebuilt-exclusions.lock.toml", "tests/build/test_prebuilt.py"]
 run = "python3 -m unittest discover -s tests/build -p test_prebuilt.py"
+
+[[test]]
+name = "tablet-installer"
+paths = ["tests/installer/test_tablet.py", "tests/installer/test_setup_server.py", "tests/installer/test_bootstrap.py", "tests/installer/test_installer_image.py", "tools/installer-build", "tools/installer/", "tools/build-support/tablet.py", "boot/installer/", "image/macos_release.py"]
+run = """python3 tests/installer/test_tablet.py
+python3 tests/installer/test_setup_server.py
+python3 tests/installer/test_bootstrap.py
+python3 tests/installer/test_installer_image.py"""
