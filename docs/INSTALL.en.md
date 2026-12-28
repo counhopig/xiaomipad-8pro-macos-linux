@@ -5,7 +5,9 @@
 
 **Back up first.** On the tablet a clean install erases Android user data, reinstalling erases macOS data and stock recovery also erases data. Save personal files separately from a verified, independently restorable stock GPT and matching slot A boot triplet off the tablet. Keep these even if the ESP has a copy. Host `tools/install install` stops at preview for both fresh installs and reinstalls.
 
-This guide targets macOS 27.3 (26C62) on Xiaomi Pad 8 Pro (`piano`) only. Prior tests used a dual-boot BOE unit with 16 GB RAM and 512 GB UFS. Live memory and partition checks can accommodate different capacities. CSOT, other combinations and panel calibration need separate qualification. The tablet flow is implemented with host tests. Fresh installation and THP touch await v2.0.0 device verification. Use only verified assets from a matching published release.
+This guide covers macOS 27.3 (`26C62`) on Xiaomi Pad 8 Pro (`piano`) only. The tested tablet had 16 GB RAM, 512 GB UFS, BOE `p81 35-02-0b` and HyperOS `OS4.0.6.0.XPYCN`. Use only verified assets from one published release.
+
+**What ran on hardware**. RAM boot left `boot_a` untouched. Display, THP touch, RTC, Wi-Fi scanning and collection of 17 owner files worked. A separate ESP update using a host-assembled keyless Option A bundle booted macOS and preserved user data on both systems. Hardware testing did not cover destructive fresh installation, reinstall, Android restore, live release downloads from a stock 1970 clock or power loss during a FAT rename. CSOT, Global ROMs and other capacities need separate verification.
 
 ## Preparation
 
@@ -40,7 +42,9 @@ fastboot -s "$SERIAL" boot installer.img
 
 Clean installation changes the GPT, formats the ESP, persists recovery files and progress, erases data, stages downloads on `macos` and assembles APFS there, writing the store header last. Compatible interrupted downloads can be reused. The installer checks the ESP and can add the first hook to the original v4 `boot_a`, write it and verify readback. Check macOS cold boot, successful Android A startup and slot state separately.
 
-**Owner inputs.** The installer checks local caches or collects 17 firmware files read-only from `vendor_a` and `odm_a` in `super` plus `modem_a` and `bluetooth_a`. Calibration uses `persist`, SoC attributes and ROM configuration. A bound sensor pack or a capture matching the pins is required. Use the host for conflicting packs. Keep stock data private.
+**Owner inputs**. The installer validates cached files or collects 17 files read-only from `vendor_a` and `odm_a` in `super`, plus `modem_a` and `bluetooth_a`. Known profiles include `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN`. Later OTAs must pass [path, format and size checks](BUILD.en.md#inputs). The device’s hardware region selects the Wi-Fi board file independently of the system region in the UI. Calibration uses `persist`, SoC attributes and ROM configuration. Local installation needs a bound sensor pack or a validated live ROM archive. Use the host for conflicts. Keep stock data private.
+
+**Clock and downloads**. The installer tries to set time from the read-only PMIC RTC. If the clock is below `CLOCK_FLOOR` or a previous correction is unconfirmed, joining a network requires [two-phase HTTPS time verification](ARCHITECTURE.en.md#ram-installer). If that fails, check direct access to GitHub. Never bypass certificate checks or delete `/run/installer/clock-unconfirmed` manually.
 
 ## Host preview
 
@@ -83,11 +87,11 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
 
 The host evaluates System/Preboot, boot and ESP updates separately. When needed it publishes the complete 17-file private firmware generation before replacing `BOOT.BIN`. Sensor repair is independent. Read-only capture prefers `persist.tar`, SoC attributes and `rom.tar`, falling back to `firmware/vendor/piano/sensors/` only without a ROM archive. The pins cover 66 records across ODM and vendor. Distinguish plural `/odm/etc/sensors/config/json.lst` and `sns_reg_config` from legacy singular `/odm/etc/sensor/config/json_list`.
 
-An applied update also checks `EFI/UniXNU/piano-sensors.pack` when the boot payload is unchanged. A missing or invalid pack triggers a read-only capture of the tablet's sensor registry, SoC attributes and active-slot configuration. A failed host capture issues a warning and leaves the ESP copy in place. Both `rom.tar` and local plural ODM inputs must match the OS3.0.303.0.WPYCNXM profile in `pins/stock-piano.toml`. For an unqualified ROM such as OS4, `--allow-unpinned-rom-sensors` skips the reference digests and lengths while retaining path, size and file type checks.
+An applied update checks `EFI/UniXNU/piano-sensors.pack` even with an unchanged boot payload. Missing or damaged packs trigger read-only capture of the sensor registry, SoC attributes and active-slot configuration. Failed host capture warns and preserves the ESP copy. Plural-directory inputs default to the OS3 reference in `pins/stock-piano.toml`. Only a validated live `rom.tar` can retry automatically with a notice on specific file-list, length or digest differences. Path, type, size and final pack checks still apply. Local files have no automatic exception. The explicit host option `--allow-unpinned-rom-sensors` skips reference matching and is unnecessary for routine OS4 capture.
 
 Keep the work directory private and outside the checkout. Before writing a saved pack, `resume` checks its SHA-256 against `install-state.json` and refuses changed files or links. The installer verifies both ESP temporary files and commits the SHA-256 sidecar before the pack. During repair it keeps a previous copy as `piano-sensors.pack.PREV` until readback succeeds. After an interruption, leave the pending files in place for the next update. Legacy packs without a sidecar or evidence of an interrupted write can only be checked for structure and required paths.
 
-The RAM helper `installer-device stock-probe` reports slot, logical mappings, filesystem types, radio partitions and panel file presence. `collect-sensors` stages only allowlisted calibration inputs in RAM. The separate `collect-stock` action verifies the 17 firmware inputs against the A-slot reference before staging them in RAM. It does not select the unqualified global radio variant. These helpers do not write flash or authorize a device operation.
+The RAM helper `installer-device stock-probe` reports slot, logical mappings, filesystem types, radio partitions and panel file presence. `collect-sensors` stages only allowlisted calibration inputs. `collect-stock` stages 17 firmware files and `COMPLETE` in RAM. `collect-owner` also collects touch calibration. Explicit CN hardware uses only `bd_p81.elf` and explicit non-CN hardware only `bd_p81gl.elf`. Global selection has synthetic host tests only. These helpers never write flash or authorize a device operation.
 
 A System UUID or `root_code_sha256` mismatch or `--reinstall-system` requests System/Preboot replacement via RAM Linux blkstream. Metadata and bitmap checks before commit and superblock and block-0 checks after commit do not verify every data page. Preserve Data, VM and LUN0 layout. Never downgrade.
 
@@ -95,7 +99,7 @@ A System UUID or `root_code_sha256` mismatch or `--reinstall-system` requests Sy
 
 Matching boot components (`boot_a: unchanged`) skip trial and flash even after System replacement. Stage 0 or UEFI changes may report `re-hook required` and need matching Android v4 input. Existing layouts without Android require matching boot components. ESP repairs and slot marking may still be needed.
 
-Only a re-hook trials `uefi-esp.img` in RAM with a 180-second reset to bootloader. Require the installer verdict covering six cleared SDAM2 guards and a complementary two-byte ACK with bit 7 set and the fresh 1–127 nonce. Only then may boot_a be written and fully read back. Inspect, USB enumeration or zero guards alone cannot establish success.
+Only a re-hook requires a trial of `uefi-esp.img` in RAM with a 180-second reset to bootloader. Require the installer verdict covering six cleared SDAM2 guards and a complementary two-byte ACK with bit 7 set and the fresh 1–127 nonce. Only then may `boot_a` be written and fully read back. Running `inspect`, USB enumeration or zero guards alone cannot establish success.
 
 Every completed update requests a slot-A success mark. This may modify GPT attributes and CRCs on LUN4 `/dev/sde`. Check warnings and slot flags on the next Fastboot return. Never force a reboot through `/run/installer-hold`. Verify cold boot separately.
 
@@ -118,7 +122,7 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 **Tablet ESP.** Preserve these directories and their verification files separately from the host work directory.
 
 - `EFI/DARWIN/{BOOT.BIN,VERSION,IDENTITY.BIN,UPDATE.TXN}` holds the payload, version, identity and update transaction. `EFI/UniXNU/{UniXNU.efi,unixnu.toml,piano-sensors.pack}` holds the loader, menu and sensor pack.
-- `EFI/DARWIN/firmware/current/COMPLETE` marks a complete generation. Retain the firmware and any available `previous/`. `EFI/DARWIN/scan/{root-inventory.json,apple.trustcache,disk.json,recipe.toml}` supports same-build verification.
+- `EFI/DARWIN/firmware/current/COMPLETE` records observed lengths and SHA-256 digests for all 17 files. Keep the full directory and any available `previous/`. Never mix generations or edit the inventory. `EFI/DARWIN/scan/{root-inventory.json,apple.trustcache,disk.json,recipe.toml}` supports same-build verification.
 - `EFI/DARWIN/setup/{state.json,update/target.json,pending-installer.json}` records local installation progress, staged update and pending installer respectively. `EFI/piano-installer/backup/` holds local recovery files.
 
 **Host.** Keep the original `$WORK/backup` intact including `backup.json`, `table.txt`, `gpt.bin` and `android/{boot_a,init_boot_a,vendor_boot_a}.img`. Doctor takes its parent. Back up personal files separately. Digests do not establish serial, disk GUID, protected prefix, partition table identity or Android origin. Installation paths below are relative to `$WORK` and upgrade backups to `$UPDATE_WORK`.

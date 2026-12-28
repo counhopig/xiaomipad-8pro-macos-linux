@@ -9,7 +9,7 @@
 
 | 目的 | 输入与结果 |
 |---|---|
-| 机主在平板上安装 | 核验已发布的同版 `installer.img` 和 `installer-manifest.json`，临时启动。arm64 RAM 环境联网组装并在机主长按确认后写盘。新装清空 Android 用户数据，重装清空 macOS 数据。先独立备份。该流程待 v2.0.0 真机验收。 |
+| 机主在平板上安装 | 核验已发布的同版 `installer.img` 和 `installer-manifest.json`，临时启动。arm64 RAM 环境联网组装并在机主长按确认后写盘。新装清空 Android 用户数据，重装清空 macOS 数据。先独立备份。BOE 已实测 RAM 界面、触控和 Wi-Fi 扫描，完整下载与擦盘流程仍缺真机验证。 |
 | 机主在主机组装 | `tools/build bundle --prebuilt` 核验公开组件，再本地链接 Apple 组件并加入机主固件。产物为私有安装包。 |
 | 从源码构建 | `tools/build bundle` 默认从源码构建，也可显式用 `--from-source`。下文常规缓存和工具链说明适用于此路径。 |
 | 维护者制作公开候选件 | `tools/build prebuilt` 与 `tools/installer-build` 分开运行。只审查发布下列八项，严禁重打包私有目录。 |
@@ -45,6 +45,8 @@ python3 tools/build-support/release_manifest.py verify "$HOST_OUT/bundle-android
 
 私有包的 `BUILD-MANIFEST.json`、可选 `SHA256SUMS` 与公开清单分开。保密保存 Apple 成员、链接后的内核集合、信任缓存、`BOOT.BIN`、APFS 卷、完整安装包、私有 ESP、密钥相关产物及缓存、身份、账户、传感器包、备份与日志。
 
+**无密钥实测**　独立环境运行 `tools/build prebuilt` 得到六文件 `DIST`，未内嵌厂商固件或私有密钥。主机用上述流程加入 `OS4.0.6.0.XPYCN` 的 17 项本机固件，私有清单覆盖 28 个文件。BOE `p81 35-02-0b` 首次即启动 macOS 27.3（`26C62`）。该测试使用既有安装和 ESP 更新，保留了两套系统的用户数据。
+
 ### 维护者构建与核验
 
 在干净的已跟踪源码上，另备固定构建依赖和不含机主资料的安装器输入。仓库、输入、输出和本地 `DIST` 互不嵌套，输出和发行目录全新空白。不得混入本地密钥头、固件、共享产品或驱动缓存，清除包括 `PIANO_BUILD_CACHE` 在内的外部覆盖。构建器导出固定 Git 树，独立重编并比对无密钥电源对象，核对组件身份与目录内容。
@@ -60,7 +62,7 @@ python3 tools/installer-build --inputs "$INSTALLER_INPUTS" --output "$INSTALLER_
 
 发布构建把校验文件嵌入 `/opt/installer/prebuilt.sha256`。常规 `bundle` 构建安装器不传该参数。缺省时平板按精确版本获取发布记录并核对 API 提供的校验文件摘要。两条路径都核验清单和归档身份。安装环境仍需 GitHub 元数据、规范三段版本标签、匹配 URL 以及镜像和安装清单各自的 API 摘要，不能假定离线可用。
 
-合并改变提交时须基于最终提交重建八项。核对标签、版本、完整提交、唯一文件名、URL、摘要及四个启动部件，再复测全新私有组装和正式发布后的平板路径。RC 标签只标识试验批次，无自动发现保证。未完成实测前保留验证限制。
+合并改变提交时须基于最终提交重建八项。核对标签、版本、完整提交、唯一文件名、URL、摘要及四个启动部件，再复测全新私有组装和正式发布后的平板路径。安装器自动发现仅列出稳定版。PianoStatus 直接读取主分支的双语更新日志，发布时须协调资产与版本公告。
 
 ## 从源码构建的主机要求
 
@@ -120,9 +122,13 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 ## 输入
 
-构建默认使用 `piano`。请按[快速上手](HOW-TO-START.md)将本机固件放在 `--inputs` 下的 `piano-firmware/`。`bundle --prebuilt` 和 `bundle --firmware-root` 都需要为 ESP 备齐 17 项固件。单独运行 `wifi --firmware-root` 只从指定目录读取 6 项 WCN7860 固件。默认固件目录为 `$INPUTS/piano-firmware`。只读采集由 `super` 的 `vendor_a`、`odm_a` 提供 4 项 GPU、2 项触控、键盘、音频和 Iris，`modem_a` 提供 6 项 WCN7860，`bluetooth_a` 提供 `Bluetooth/gngbtfw20.mbn` 和 `Bluetooth/gngbtnv20.b2e`。仅 A 槽参考通过限定。`persist`、SoC、ROM 传感器与面板校准另行绑定。
+构建默认使用 `piano`。请按[快速上手](HOW-TO-START.md)将本机固件放在 `--inputs` 下的 `piano-firmware/`。`bundle --prebuilt` 和 `bundle --firmware-root` 都需要为 ESP 备齐 17 项固件。单独运行 `wifi --firmware-root` 只从指定目录读取 6 项 WCN7860 固件。默认固件目录为 `$INPUTS/piano-firmware`。只读采集由 `super` 的 `vendor_a`、`odm_a` 提供 4 项 GPU、2 项触控、键盘、音频和 Iris，`modem_a` 提供 6 项 WCN7860，`bluetooth_a` 提供 `Bluetooth/gngbtfw20.mbn` 和 `Bluetooth/gngbtnv20.b2e`。
 
-构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`Sm8750Dp` 只接收 USB-C 通知。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。构建会按 `pins/vendor-firmware.lock.toml` 检查长度和摘要。
+[固件清单](../pins/stock-piano.toml)同时记录 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN` 的已知长度与 SHA-256。后续 HyperOS OTA 的机主文件须符合允许的分区、路径、格式和大小范围。SQE 至少 32 KiB，AQE 至少 8 KiB，均须按 4 字节对齐且版本字非零。ZAP 和 VPU35 的 ELF/MDT 内联哈希段不得与头部或加载段重叠，仍须通过 PAS 鉴权。蓝牙 NVM 上限为 16,384 字节。结构校验通过不能保证新 ROM 可启动。
+
+采集器按 `androidboot.hwc` 选择 `modem_a:image/peach/` 下的无线板文件。CN 只取 `bd_p81.elf`，明确的非 CN 地区只取 `bd_p81gl.elf`，仅在缺失或未知时才允许前者缺失后尝试后者。输出均为 `WCN7860/bdwlan.elf`。Global 只在主机上用合成样本验证。`EFI/DARWIN/firmware/current/COMPLETE` 记录实收的长度与 SHA-256，打包、桌面组装和 ESP 更新复核同一代文件。`persist`、SoC、ROM 传感器与面板校准另行绑定。
+
+构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`Sm8750Dp` 只接收 USB-C 通知。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。内置摄像头采集未经本版真机验证。
 
 本地输入放在 `--inputs` 指定的目录。构建按需下载其余固定依赖。版本、URL、文件名和 SHA-256 见 `pins/kernel-build.lock.toml`、`pins/apple.lock.toml` 和 `pins/firmware.lock.toml`。
 
@@ -137,6 +143,10 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 离线准备固定输入，允许时以已验证的提取成员代替完整 IPSW。需完整的 `git/uefi` 子树、`git/UniXNU`、`git/ext4`（Android 的 ESP 也用）、固定提交的 `git/mesa`、`llvm-21.1.8.src.tar.xz`、`cmake-21.1.8.src.tar.xz`、`third-party-21.1.8.src.tar.xz`。预检只查所选 Apple 输入和 SDK 设置，已有内核时跳过 iOS SDK 与 KDK。仍须另核固件与设备工具。
 
 离线构建 RAM 安装器还要准备 `linux-sm8750-e8702034.tar.gz`、`7.4.0-rc2-piano113` 对应的完整 arm64 内核包、`pins/installer.lock.toml` 的运行和构建包、内核构建工具和 THP 源码，`pins/installer-ui.lock.toml` 的 LVGL、cJSON、Noto 字体、许可文件和开发包，以及下文 APFS 两套源码及固定补丁。模块包和所取成员都要核验。
+
+`installer.img` 含 **27 条模块路径**，本次镜像核验了 **2,278 项符号导入**。内核包提供 3 个基础模块、2 个 RTC 相关模块、8 个显示依赖和 11 个无线依赖。另有维护镜像的 2 条自动加载路径及单独编译的 `apfs.ko`。SDAM 的两份文件须逐字节相同。macOS 侧内核集合另有 34 项。
+
+`tools/installer-build` 将提交时间和 2026-01-01 UTC 中较晚者写为 `/etc/installer-board` 的 `CLOCK_FLOOR`。无提交时间时取后者。镜像用 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` 保持显示交接期间的时钟、电源域和供电。启动与时钟校验见[架构](ARCHITECTURE.md#ram-安装器)。
 
 ### 在 Linux 上取得 Apple SDK
 
@@ -247,7 +257,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 蓝牙与待机（WCN7860 / `s2idle`）
 
-桌面包含 `Sm8750Bluetooth`、`Sm8750Policy` 和 `s2idle`。驱动从原厂 `bluetooth_a` 加载 WCN7860 固件，在内核中为系统 `BlueTool` 和 `bluetoothd` 提供 H4 UART 接口。日用持久安装更新蓝牙时，重建同配置的 `bundle`，或运行 `tools/build collection --persistent-data --inputs "$INPUTS" --output "$OUT"` 后重新打包匹配的持久启动文件。`--development` 会加入 `/usr/local/bin/piano-bt-probe`，请先阅读[安全说明](../SECURITY.md)。
+桌面包含 `Sm8750Bluetooth`、`Sm8750Policy` 和 `s2idle`。驱动从原厂 `bluetooth_a` 加载 WCN7860 固件，在内核中为系统 `BlueTool` 和 `bluetoothd` 提供 H4 UART 接口。OS4 真机已注册 H4，未实测配对和音频串流。日用持久安装更新蓝牙时，重建同配置的 `bundle`，或运行 `tools/build collection --persistent-data --inputs "$INPUTS" --output "$OUT"` 后重新打包匹配的持久启动文件。`--development` 会加入 `/usr/local/bin/piano-bt-probe`，请先阅读[安全说明](../SECURITY.md)。
 
 ## 显示与外设
 
@@ -266,11 +276,11 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 | 250% | 1280 × 854 | 2560 × 1708 |
 
 200% 档位的渲染缓冲区与面板分辨率一致。[desktop.py](../tools/build-support/desktop.py) 根据 [board.toml](../boards/piano/board.toml) 中的面板尺寸和档位生成配置。反馈裁切或拼接缝时，请附上当前档位、面板类型、截图和屏幕实拍照片。
-- 桌面默认 `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`。用 HardwareDiag 分别检查光照、背光实际响应、方向和触控对齐。实时光照和自动旋转待 v2.0.0 真机验证。
+- 桌面默认 `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`。用 HardwareDiag 分别检查光照、背光实际响应、方向和触控对齐。机主已在 BOE 样机上确认环境光自动亮度和四向重力旋转，接上键盘盖后旋转暂停。
 
 ## 版本标识
 
-版本来自根目录 `VERSION` 和构建时 Git 提交。见[查看版本](FAQ.md#怎么看版本)。 另核对 `sw_vers -buildVersion` 的 Apple 构建号（26C62）。
+版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版的 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均为 `2.0.0`。只有预发布版需要映射为 XNU 阶段后缀。
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS 可选。验证只覆盖列出的文件，不证明 install.json 自身、额外文件或来源。
 
@@ -290,7 +300,7 @@ python3 tools/build-support/release_manifest.py verify /path/to/build/bundle-and
 
 以下复用仅指源码构建。在已经跑过 `desktop` 的输出目录上，内核、驱动、固件、图形库和系统盘按各自的输入核对后复用，系统盘大小与布局不符时重建，随后重打 BOOT.BIN。`tools/installer-build` 只复用同一输出目录内通过核验的 `installer.img`（`bundle` 使用 `$OUT/ram-installer/`）。镜像、`.installer-version` 或 `ram-inventory.json` 缺失，或标记与当前构建标识及清单摘要不匹配时，工具会重新构建。标记匹配后若镜像或导出文件核验失败，工具会报错并停止。同一输出目录先后打两种布局时，系统盘和 BOOT.BIN 按后一种重建。先打好的安装包自带 BOOT.BIN 和系统盘存储，不受影响。`--dry-run` 预览命令，仅按大小估算系统盘能否复用，大小相同不代表缓存有效。
 
-`--esp-files /path/to/esp-files` 按 ESP 相对路径加入共享文件。勿放入身份和传感器包。`--recipe` 与 `desktop` 相同。源码包可省略完整 ESP 固件代。指定完整代时，格式 2 包包含 `esp-firmware-00.bin` 至 `esp-firmware-16.bin` 和 `esp-firmware.json`，以 `esp_firmware_sha256` 绑定。仅 FAT 镜像内有固件的早期包须重建，不能当作旧式内嵌包。主机升级按需在替换 `BOOT.BIN` 前发布完整代，传感器包可独立修复。
+`--esp-files /path/to/esp-files` 按 ESP 相对路径加入共享文件。勿放入身份和传感器包。`--recipe` 与 `desktop` 相同。未指定 `--firmware-root` 的源码包仅在 6 个 WCN7860 文件均匹配原始参考时可省略完整 ESP 固件代。指定完整代时，格式 2 包包含 `esp-firmware-00.bin` 至 `esp-firmware-16.bin` 和 `esp-firmware.json`，以 `esp_firmware_sha256` 绑定。仅 FAT 镜像内有固件的早期包须重建，不能当作旧式内嵌包。主机升级按需在替换 `BOOT.BIN` 前发布完整代，传感器包可独立修复。
 
 运行 macOS 时，USB 调试设备的产品名是 `piano macOS debug`，固定调试序列号为 `PIANODBG`。升级后，以序列号命名的串口路径可能变化。RAM 安装器使用平板本身的序列号，选择安装目标时不要填 `PIANODBG`。
 
@@ -354,6 +364,6 @@ python3 tools/installer-pack --inputs /path/to/inputs \
 
 主机新装与重装只预览。私有格式为 `disk.sparse`（块 0 清零）与 `disk-header.sparse`（块 0）。
 
-安装包还包含 `installer.img`、1 GiB 的 `esp.fat`、`BOOT.BIN`、`VERSION`、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml` 和格式版本 2 的 `install.json`。Linux 布局另含 `Ext4Dxe.efi`。安装器按计算的 ESP LBA 修正 FAT 的隐藏扇区字段，再将 ESP 转换为稀疏镜像。`VERSION` 记录版本、系统盘大小和程序标识（`root_code_sha256`）；升级时会读取平板上的实际 APFS 容器并比对 System 卷 UUID 与 `root_code_sha256`，判断是否需要替换 System 与 Preboot。跨 macOS 构建时主机须核实不重叠工作区，在旧卷旁写入新卷并保留 Data。引导是否重建及试启另行判断。同构建平板更新要求匹配的扫描、实时检查点、引导和本机资料。
+安装包还包含 `installer.img`、1 GiB 的 `esp.fat`、`BOOT.BIN`、`VERSION`、`stage0.bin`、`uefi-esp.img`、`UniXNU.efi`、`unixnu.toml` 和格式版本 2 的 `install.json`。Linux 布局另含 `Ext4Dxe.efi`。安装器按计算的 ESP LBA 修正 FAT 的隐藏扇区字段，再将 ESP 转换为稀疏镜像。`VERSION` 记录版本、系统盘大小和程序标识（`root_code_sha256`）；升级时 `tools/install update` 会读取平板上的实际 APFS 容器并比对 System 卷 UUID 与 `root_code_sha256`，判断是否需要替换 System 与 Preboot。跨 macOS 构建时主机须核实不重叠工作区，在旧卷旁写入新卷并保留 Data。引导是否重建及试启另行判断。同构建平板更新要求匹配的扫描、实时检查点、引导和本机资料。
 
 用 `tools/install` 预览本机的分区几何。安装器保留 LUN0 的前 33 个分区，实际空间以本机预览为准。

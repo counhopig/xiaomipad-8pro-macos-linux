@@ -6,7 +6,8 @@ Novatek NT36532E touchscreen driver for Xiaomi Pad 8 Pro (`piano`), supporting d
 ## Role
 
 - Communicates over SPI2 GENI at `19.2 MHz` by default (`piano-touch-khz=19200`), falling back to bit-banged GPIO SPI on the same pins under default `piano-touch-bus=0` if GENI fails.
-- Select BOE or CSOT firmware by GPIO100. Public prebuilt drivers omit embedded images and load the matching owner file from `EFI/DARWIN/firmware/current/` after checking size and SHA-256. Downloads use HW-CRC. BOE 0x13 was observed. CSOT and the RAM installer’s separate THP path require device validation.
+- GPIO100 selects BOE or CSOT. Public builds omit embedded images. The driver checks the matching file under `EFI/DARWIN/firmware/current/` against its original pin or the size and SHA-256 in `COMPLETE` before HW-CRC download. BOE firmware `0x13` was observed. The keyless `OS4.0.6.0.XPYCN` desktop reached `PianoTouch` stage 7 on BOE `p81 35-02-0b`. CSOT hardware remains untested.
+- The Linux RAM installer uses a separate `nt36532e-thp` path. On the same BOE unit it delivered the first frame in 124 ms, reported a 5,192-byte stream and exposed `Installer THP fingers` through `thp-touch`.
 - Routes 1–10 fingers directly through `PianoTouchScreen` by default (`piano-touch-mt=0`, skipping legacy `PianoTouchHID` when `piano-touch-native=1`), triggers GPU slumber pre-wake (`PianoGpuBoost.h`) before `handleReport()`, and binds `displayUUID` via `NativeGopDisplay` publish notifications (`TouchDisplaySync.h`).
 
 ## Key Boot Arguments & Defaults
@@ -33,6 +34,6 @@ Novatek NT36532E touchscreen driver for Xiaomi Pad 8 Pro (`piano`), supporting d
 
 Registered in `tests/host-tests.toml`: `piano-touch-display-sync`, `piano-touch`.
 
-Desktop sets `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. Check the owner’s sensor pack, rotation lock, keyboard cover and Hall state. Four orientations and touch alignment await v2.0.0 tablet testing.
+Desktop sets `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. Check the owner’s sensor pack, rotation lock, keyboard cover and Hall state. The owner confirmed four-way rotation on the BOE unit. Verify touch alignment independently in each orientation.
 
 See [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md) for system context.

@@ -9,7 +9,7 @@ Installation, upgrades and recovery are in [installation](INSTALL.en.md). SDK `s
 
 | Goal | Inputs and result |
 |---|---|
-| Install on the tablet | Verify the published matching `installer.img` and `installer-manifest.json` and boot temporarily. The arm64 RAM environment assembles online and writes after the owner’s hold. Fresh install erases Android user data and reinstall erases macOS data. Back up independently first. This route awaits v2.0.0 device qualification. |
+| Install on the tablet | Verify the published matching `installer.img` and `installer-manifest.json` and boot temporarily. The arm64 RAM environment assembles online and writes after the owner’s hold. Fresh install erases Android user data and reinstall erases macOS data. Back up independently first. The BOE tablet ran the RAM UI, touch and Wi-Fi scan. The full download and wipe remain untested on hardware. |
 | Assemble on a host | `tools/build bundle --prebuilt` verifies public components before linking Apple components locally and adding owner firmware. The resulting bundle is private. |
 | Build from source | `tools/build bundle` defaults to source, also selected by `--from-source`. The ordinary cache and toolchain notes below apply here. |
 | Prepare public candidates | Maintainers run `tools/build prebuilt` and `tools/installer-build` separately. Review only the eight items below for release. Never repack a private output directory. |
@@ -45,6 +45,8 @@ python3 tools/build-support/release_manifest.py verify "$HOST_OUT/bundle-android
 
 The private bundle has its own `BUILD-MANIFEST.json` and optional `SHA256SUMS`. Keep Apple members, linked kernel collections, trust caches, `BOOT.BIN`, APFS volumes, full bundles, private ESPs, keyed products and caches, identities, accounts, sensor packs, backups and logs private.
 
+**Keyless hardware test**. A clean `tools/build prebuilt` produced a six-file `DIST` without vendor firmware or private keys. The host added the 17 owner files from `OS4.0.6.0.XPYCN` as above and verified 28 files in the private manifest. The BOE `p81 35-02-0b` tablet booted macOS 27.3 (`26C62`) on the first attempt. This test updated the ESP on an existing installation and preserved both systems’ user data.
+
 ### Maintainer build and verification
 
 Use clean tracked source and dedicated pinned build dependencies and installer inputs free of owner files. Keep repository, inputs, outputs and local `DIST` disjoint and start with fresh empty outputs and dist. Exclude local key headers, firmware, shared product and driver caches, and ambient overrides including `PIANO_BUILD_CACHE`. The builder exports a fixed Git tree, independently recompiles and compares keyless power objects and checks component identity and directory contents.
@@ -60,7 +62,7 @@ The `tools/build installer` wrapper also forwards `--prebuilt-sums`. Only direct
 
 The release build embeds `/opt/installer/prebuilt.sha256`. A normal `bundle` builds its installer without that argument. In its absence the tablet resolves the exact release and checks the API digest of the sums file. Both paths verify manifest and archive identity. Installer provisioning still requires GitHub metadata, a canonical three-part version tag, matching URLs and independent API digests for the image and installer manifest. Plan for network access.
 
-Regenerate all eight assets at the final commit if merging changes it. Check tag, version, full revision, unique names, URLs, digests and the four boot parts. Repeat fresh private assembly and the published tablet flow. RC labels identify test runs with no automatic discovery guarantee. Keep unverified steps explicit until observed.
+Regenerate all eight assets at the final commit if merging changes it. Check tag, version, full revision, unique names, URLs, digests and the four boot parts. Repeat fresh private assembly and the published tablet flow. The installer automatically discovers stable releases only. Coordinate asset availability with both changelogs because PianoStatus reads them directly from main.
 
 ## Host requirements for source builds
 
@@ -105,7 +107,7 @@ The example below is for the 512 GB dual-boot layout with 16 GiB allocated to An
 tools/build desktop --inputs /path/to/inputs --output /path/to/build --esp --persistent-data --reset-after 0 --layout android-macos --disk-gib 512 --android-gib 16
 ```
 
-This produces `boot-esp-persistent.img` and a separate `BOOT.BIN`. The boot image contains the shim, board UEFI and ABL device tree. The bundle contains the KC, Apple device tree, the system disk's empty seed, project image and trust cache. The `boot` target also accepts `--esp` with an existing empty seed, project image and trust cache.
+This produces `boot-esp-persistent.img` and a separate `BOOT.BIN`. The boot image contains the shim, board UEFI and ABL device tree. `BOOT.BIN` contains the KC, Apple device tree, the system disk's empty seed, project image and trust cache. `tools/build boot` also accepts `--esp` with an existing empty seed, project image and trust cache.
 
 Each build writes the matched `boot-esp-persistent.img` and `BOOT.BIN` pair under the output directory; use a fresh output directory to keep the previous generation intact.
 
@@ -120,9 +122,13 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 ## Inputs
 
-The default board is `piano`. Follow [How to Start](HOW-TO-START.en.md) to stage device firmware in `piano-firmware/` under `--inputs`. Both `bundle --prebuilt` and `bundle --firmware-root` require all 17 files for ESP staging. The standalone `wifi --firmware-root` target reads only the six WCN7860 firmware files from the specified directory. The default firmware root is `$INPUTS/piano-firmware`. Read-only collection uses `vendor_a` and `odm_a` on `super` for four GPU files, two touch files, keyboard, audio and Iris. `modem_a` supplies six WCN7860 files and `bluetooth_a` supplies `Bluetooth/gngbtfw20.mbn` and `Bluetooth/gngbtnv20.b2e`. Only the A-slot reference is qualified. Bind `persist`, SoC, ROM sensors and panel calibration separately.
+The default board is `piano`. Follow [How to Start](HOW-TO-START.en.md) to stage device firmware in `piano-firmware/` under `--inputs`. Both `bundle --prebuilt` and `bundle --firmware-root` require all 17 files for ESP staging. The standalone `wifi --firmware-root` target reads only the six WCN7860 firmware files from the specified directory. The default firmware root is `$INPUTS/piano-firmware`. Read-only collection uses `vendor_a` and `odm_a` on `super` for four GPU files, two touch files, keyboard, audio and Iris. `modem_a` supplies six WCN7860 files and `bluetooth_a` supplies `Bluetooth/gngbtfw20.mbn` and `Bluetooth/gngbtnv20.b2e`.
 
-The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera`, `Sm8750Torch`, and `Sm8750Video` (Iris VPU 3.5); `tools/build` appends `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5` by default on `piano` (each driver still declines to probe when its boot-arg is absent). `Sm8750Dp` only listens for USB-C notifications. For a desktop build, supply the local `piano-firmware/Sm8750Video/vpu35_4v.mbn` under the inputs directory. The build checks its length and digest against `pins/vendor-firmware.lock.toml`.
+The [firmware manifest](../pins/stock-piano.toml) identifies known lengths and SHA-256 digests for `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN`. Owner files from later HyperOS OTAs must meet the partition, path, format and size rules. SQE needs at least 32 KiB and AQE at least 8 KiB. Both require 4-byte alignment and a nonzero version word. ZAP and VPU35 need an inline ELF/MDT hash segment clear of headers and load segments. PAS authentication still applies. Bluetooth NVM is limited to 16,384 bytes. Structural validation cannot predict whether a new ROM will boot.
+
+The collector uses `androidboot.hwc` to select the board file under `modem_a:image/peach/`. CN requires `bd_p81.elf` and an explicit non-CN region requires `bd_p81gl.elf`. Only a missing or unknown region permits trying the latter if the former is absent. Both map to `WCN7860/bdwlan.elf`. Global coverage is limited to synthetic host tests. `EFI/DARWIN/firmware/current/COMPLETE` records the observed lengths and SHA-256 digests. Packaging, desktop assembly and ESP updates recheck the same generation. Bind `persist`, SoC, ROM sensors and panel calibration separately.
+
+The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera`, `Sm8750Torch`, and `Sm8750Video` (Iris VPU 3.5); `tools/build` appends `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5` by default on `piano` (each driver still declines to probe when its boot-arg is absent). `Sm8750Dp` only listens for USB-C notifications. For a desktop build, supply the local `piano-firmware/Sm8750Video/vpu35_4v.mbn` under the inputs directory. `pins/vendor-firmware.lock.toml` identifies both known versions by size and digest. Other owner versions still need the checks above. Internal camera capture remains unverified on hardware for this release.
 
 Put the local files in the directory passed to `--inputs`. The build downloads the remaining fixed dependencies as needed. Versions, URLs, names and SHA-256 values are in `pins/kernel-build.lock.toml`, `pins/apple.lock.toml` and `pins/firmware.lock.toml`.
 
@@ -137,6 +143,10 @@ Put the local files in the directory passed to `--inputs`. The build downloads t
 Stage pinned files offline. Where supported use verified extracted members instead of the full IPSW. Include complete `git/uefi` subtrees, `git/UniXNU`, `git/ext4` even for Android ESP, pinned `git/mesa`, `llvm-21.1.8.src.tar.xz`, `cmake-21.1.8.src.tar.xz` and `third-party-21.1.8.src.tar.xz`. Preflight checks selected Apple inputs and SDK settings and skips iOS SDK and KDK with a built kernel. Check firmware and device tools separately.
 
 For an offline RAM installer also stage `linux-sm8750-e8702034.tar.gz`, the full arm64 kernel package matching `7.4.0-rc2-piano113`, runtime and build packages, kernel build tools and THP sources in `pins/installer.lock.toml`, LVGL, cJSON, Noto font, licenses and development packages in `pins/installer-ui.lock.toml` and both APFS source trees with the pinned patches below. Verify the module package and each extracted member.
+
+`installer.img` contains **27 module paths**. Verification of this image resolved **2,278 symbol imports** against kernel and dependency exports. The kernel package supplies 3 base modules, 2 RTC dependencies, 8 display dependencies and 11 wireless dependencies. Two maintenance autoload paths and the separately built `apfs.ko` complete the count. The two SDAM copies must match byte for byte. The macOS kernel collection has its own 34 entries.
+
+`tools/installer-build` sets `CLOCK_FLOOR` in `/etc/installer-board` to the later of the commit timestamp and 2026-01-01 UTC, using the latter when Git time is unavailable. The image uses `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` to retain clocks, power domains and supplies through display handover. See [RAM installer startup and clock checks](ARCHITECTURE.en.md#ram-installer).
 
 ### Apple SDKs on Linux
 
@@ -247,7 +257,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## Bluetooth and suspend-to-idle (WCN7860 / `s2idle`)
 
-Desktop builds include `Sm8750Bluetooth`, `Sm8750Policy` and `s2idle`. The driver loads WCN7860 firmware from stock `bluetooth_a` and provides an in-kernel H4 UART interface to stock `BlueTool` and `bluetoothd`. For Bluetooth updates on a persistent installation, rebuild the matching `bundle` or run `tools/build collection --persistent-data --inputs "$INPUTS" --output "$OUT"` and repackage the matching persistent boot files. Read [Security](../SECURITY.en.md) before enabling `--development` for `/usr/local/bin/piano-bt-probe`.
+Desktop builds include `Sm8750Bluetooth`, `Sm8750Policy` and `s2idle`. The driver loads WCN7860 firmware from stock `bluetooth_a` and provides an in-kernel H4 UART interface to stock `BlueTool` and `bluetoothd`. The OS4 tablet registered H4. Pairing and audio streaming remain untested on hardware. For Bluetooth updates on a persistent installation, rebuild the matching `bundle` or run `tools/build collection --persistent-data --inputs "$INPUTS" --output "$OUT"` and repackage the matching persistent boot files. Read [Security](../SECURITY.en.md) before enabling `--development` for `/usr/local/bin/piano-bt-probe`.
 
 ## Display and peripherals
 
@@ -266,11 +276,11 @@ The built-in panel has 3200 × 2136 pixels. These are the modes requested by the
 | 250% | 1280 × 854 | 2560 × 1708 |
 
 At 200% the backing buffer matches the physical panel. [desktop.py](../tools/build-support/desktop.py) generates the override from the panel dimensions and scale list in [board.toml](../boards/piano/board.toml). When reporting clipping or seams, include the active mode, panel type and a photo alongside a screenshot.
-- Desktop defaults to `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. Check lux, actual brightness response, orientation and touch alignment separately in HardwareDiag. Live ambient light and automatic rotation await v2.0.0 hardware testing.
+- Desktop defaults to `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. Check lux, actual brightness response, orientation and touch alignment separately in HardwareDiag. The owner confirmed ambient-light auto-brightness, four-way gravity rotation and the pause with the keyboard cover attached on the BOE unit.
 
 ## Version identity
 
-The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62).
+The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62). For the stable release, `CFBundleVersion`, `CFBundleShortVersionString`, project kext compatibility and in-project dependency versions all use `2.0.0`. Only pre-release builds need XNU stage suffixes.
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS is optional. Verification covers listed files, excluding install.json itself, extras and source provenance.
 
@@ -290,7 +300,7 @@ Build and planning layouts · macos, linux-macos, android-macos, android-linux-m
 
 The following reuse applies to source builds only. In an output directory where `desktop` has already run, the kernel, drivers, firmware, graphics libraries and the system disk are reused once their own inputs check out. A size mismatch with the layout triggers a rebuild of the system disk followed by a new BOOT.BIN. `tools/installer-build` can reuse only a verified `installer.img` in the same output directory (`$OUT/ram-installer/` for `bundle`). It rebuilds if the image, `.installer-version` or `ram-inventory.json` is missing or if the stamp fails to match the current build identity and inventory digest. If the stamp matches but the image or its exports fail verification, the tool stops with an error. Building both layouts in turn in one output directory rebuilds the system disk and BOOT.BIN for the later one. The bundle built first carries its own BOOT.BIN and system disk store and stays valid. `--dry-run` previews commands and estimates system disk reuse from size alone. Matching sizes do not establish cache validity.
 
-`--esp-files /path/to/esp-files` adds shared files at relative ESP paths. Omit identity and sensor packs. `--recipe` works as for `desktop`. Source bundles may omit an ESP firmware generation. With a complete generation, format 2 includes `esp-firmware-00.bin` through `esp-firmware-16.bin` and `esp-firmware.json` bound by `esp_firmware_sha256`. Rebuild early image-only firmware bundles. They cannot be treated as legacy embedded builds. Host updates publish a required generation before replacing `BOOT.BIN` and can repair the sensor pack independently.
+`--esp-files /path/to/esp-files` adds shared files at relative ESP paths. Omit identity and sensor packs. `--recipe` works as for `desktop`. Source bundles without `--firmware-root` can omit an ESP firmware generation only when all six WCN7860 files match their original pins. With a complete generation, format 2 includes `esp-firmware-00.bin` through `esp-firmware-16.bin` and `esp-firmware.json` bound by `esp_firmware_sha256`. Rebuild early image-only firmware bundles. They cannot be treated as legacy embedded builds. Host updates publish a required generation before replacing `BOOT.BIN` and can repair the sensor pack independently.
 
 While macOS runs, the USB debug device reports `piano macOS debug` with the fixed serial `PIANODBG`. Serial-based port names may change after an upgrade. The RAM installer uses the tablet’s own serial number. Do not pass `PIANODBG` as the installation target.
 

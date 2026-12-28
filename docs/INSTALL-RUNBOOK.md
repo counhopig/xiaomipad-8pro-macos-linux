@@ -10,7 +10,7 @@
 - 仅对明确授权的设备、操作和数据范围执行。每次切换模式重新核对序列号，不得修改代码、绕开校验或自行切槽。
 - x86_64 Linux · Python 3.12+ · Docker · KVM (rw) · file · adb · fastboot · 75 GiB (25 GiB cached disk) + 8 GiB (uncached Docker).
 - **主机边界**　`tools/install install` 及 `--keep-android-linux` 重装只读预览。旧主机大镜像传输曾断连。已有系统可单独授权 `tools/install update --execute` 更新 ESP、保留 Data 替换 System/Preboot，必要时试启并重建引导。恢复 Android 另行授权。
-- **机主边界**　正式版 `installer.img` 可在 RAM 启动后交互写盘。全新安装清空 Android 用户数据，重装清空 macOS 数据。新装与重装时助手始终止于预览，不代按、不引导绕过确认。平板 THP 及全新安装仍待 v2.0.0 真机验证。出现主机接管提示时仅跟踪主机。
+- **机主边界**　正式版 `installer.img` 可在 RAM 启动后交互写盘。全新安装清空 Android 用户数据，重装清空 macOS 数据。新装与重装时助手始终止于预览，不代按、不引导绕过确认。BOE `p81 35-02-0b` 与 `OS4.0.6.0.XPYCN` 已实测 RAM 显示、THP、RTC、Wi-Fi 扫描和本机采集，另以无密钥 Option A 更新 ESP 并启动 macOS。未在真机执行擦盘新装、重装、恢复 Android 或从 1970 年时钟经 Wi-Fi 下载 GitHub 发布资产。出现主机接管提示时仅跟踪主机。
 
 ## 硬停止条件（Hard Stops）
 
@@ -19,8 +19,8 @@
 1. **禁止修改仓库源码或补丁脚本**：安装或排查过程中不得编辑 `tools/`、`drivers/`、`kernel/` 或 `boards/`。
 2. 仅用无密钥输入。不得打开、复制、散列、收集或上传 MiPPS 头文件及私有产物。
 3. 任何失败或不一致都须停止。保留失败的 JSON 和日志。另生成本地诊断包，分享摘录前人工脱敏。
-4. 使用仓库外绝对路径和新文件名。Phase 4 前用 `WORK`，更新期间用 `UPDATE_WORK`。
-5. 经授权可在本地核验机主备份和固定固件摘要。诊断归档只留本机，仅摘录必要的脱敏行。移除序列号、身份、SSID、地址、路径、账户、固件、备份和含密钥产物。下例仅用于源码构建排查。
+4. 使用仓库外的绝对路径。Phase 4 前用已有原厂备份的 `WORK`，更新时另建空的 `UPDATE_WORK`。
+5. 经授权可在本地核验机主备份和本代固件摘要。诊断归档只留本机，仅摘录必要的脱敏行。移除序列号、身份、SSID、地址、路径、账户、固件、备份和含密钥产物。下例仅用于源码构建排查。
 
 ```sh
 python3 tools/piano-doctor.py --inputs "$INPUTS" --output "$OUT" --work-dir "$WORK" --collect-logs "$OUT/doctor-$(date -u +%Y%m%dT%H%M%SZ).zip"
@@ -41,8 +41,9 @@ ADB 容量档位仅供估计。冲突或未知时按 Phase 2 实测。 实测样
 
 ### Phase 0：宿主机、输入与设备预检
 
-- 检出与发布标签和清单完整提交相符的干净源码。核对 `VERSION`、`git rev-parse HEAD` 和 Apple 构建号 26C62。输入无密钥，输入、空输出及工作目录位于仓外且互不嵌套。
+- 检出与发布标签和清单完整提交相符的干净源码。核对 `VERSION`、`git rev-parse HEAD` 和 Apple 构建号 26C62。输入无密钥，输入、空输出及工作目录位于仓外且互不嵌套。初始化时仅 `OUT` 须为空。`WORK` 应已有原厂备份，包括 `$WORK/backup/backup.json`。更新时另建空的 `UPDATE_WORK`。
 - 源码路线准备 KDK 26.5.2 (25F84)、`iPhoneOS26.5.sdk`、`MacOSX26.1.sdk` 及本机固件。`--prebuilt` 路线另需 zstd/libzstd、完整 17 项私有固件和同版六文件目录或 HTTPS URL。两者均需 Apple 恢复成员及 RAM 安装器依赖，离线清单见[构建指南](BUILD.md#输入)。
+- 核对[固件规则](BUILD.md#输入)。OS3 和 OS4 有参考记录。后续 OTA 仍须符合分区、路径、格式和大小限制。按设备 `androidboot.hwc` 核对无线板文件，勿按界面地区替换。Global 和 CSOT 缺真机验证。
 - 下例为源码路线。预编译路线的 doctor 命令省略 `--inputs "$INPUTS"`，避免执行源码 SDK/KDK 检查。另用对应的构建预检与组装核验实际输入。
 - **执行命令**：
   ```sh
@@ -114,6 +115,8 @@ bundle 内部为 desktop 设置 `--esp --persistent-data --reset-after 0`，不�
 
 先检查身份、GPT、实时 FDT 和磁盘扇区数。现有系统升级直接进入 Phase 4。
 
+RAM 界面异常时先核对 ACM 是否已接管。`/run/installer-setup.log` 只供本机诊断。扫描到接入点只说明无线电可用。网络就绪还需 DHCP、DNS 和[时钟验证](ARCHITECTURE.md#ram-安装器)。保留 `/run/installer/clock-unconfirmed`，勿关闭 TLS 检查。
+
 ```sh
 python3 tools/install inspect --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$WORK"
 ```
@@ -145,7 +148,7 @@ python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-android-ma
 
 **批准 `tools/install update --execute` 前检查空间。** 若预览要求替换 System，在主机执行 `df -B1 "$UPDATE_WORK"`，再对所选安装包执行 `stat -c %s "$OUT/bundle-android-macos/disk.sparse"`（按实际布局调整路径）。`$UPDATE_WORK` 所在文件系统的可用字节数必须**严格大于 `disk.sparse` 的逻辑大小加上暂存、备份及文件系统元数据开销**。无法确认余量就停止。安装器先写入 `PREPARED` 才检查空间。
 
-引导匹配（`boot_a: unchanged`）即跳过试启动和刷写，即使替换了 System。Stage 0 或 UEFI 改变时可能要求 `re-hook required`，须有匹配 Android v4 内核。无 Android 的现有布局仅支持引导匹配的更新。另查整套固件，必要时先发布再换 `BOOT.BIN`。载荷不变也会在执行时检查并独立修复 `EFI/UniXNU/piano-sensors.pack`。采集失败会告警并保留旧包。
+引导匹配（`boot_a: unchanged`）即跳过试启动和刷写，即使替换了 System。Stage 0 或 UEFI 改变时可能要求 `re-hook required`，须有匹配 Android v4 内核。无 Android 的现有布局仅支持引导匹配的更新。另查整套固件，必要时先发布再换 `BOOT.BIN`。载荷不变也会在执行时检查并独立修复 `EFI/UniXNU/piano-sensors.pack`。采集失败会告警并保留旧包。 核对 `EFI/DARWIN/firmware/current/COMPLETE` 的 17 项长度和 SHA-256，保留有效 `previous/`。FAT 重命名中途真实断电未经实测。
 
 **停止并单独取得执行授权。** 核对预览、备份、供电与操作范围。保持 USB 供电，首次启动可能需 5–6 分钟。
 
@@ -155,7 +158,7 @@ python3 tools/install update --serial "$SERIAL" --bundle "$OUT/bundle-android-ma
 
 ### Phase 5 · 同一次执行中的条件试启动
 
-仅重建引导时，安装器在 RAM 试启 `uefi-esp.img`，180 秒定时返回引导程序。须由安装器确认六个 SDAM2 守卫字节清零，且互补双字节 ACK 置位 bit 7 并匹配本轮 1–127 随机数。之后才允许写 boot_a 并完整回读。`inspect`、USB 枚举或守卫清零本身均不能证明成功。
+仅重建引导时，安装器在 RAM 试启 `uefi-esp.img`，180 秒定时返回引导程序。须由安装器确认六个 SDAM2 守卫字节清零，且互补双字节 ACK 置位 bit 7 并匹配本轮 1–127 随机数。之后才允许写 `boot_a` 并完整回读。`inspect`、USB 枚举或守卫清零本身均不能证明成功。
 
 每次更新完成均请求 A 槽成功标记，可能修改 LUN4 `/dev/sde` GPT 属性和 CRC。检查警告和下次 Fastboot 槽位状态。出现 `/run/installer-hold` 严禁强制重启。另验最终冷启动。
 
@@ -169,7 +172,7 @@ python3 tools/piano-doctor.py --output "$OUT" --work-dir "$UPDATE_WORK" --collec
 
 ### Phase 6 · 冷启动与可选恢复
 
-核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。
+核实 macOS 桌面、触控、Wi-Fi 和蓝牙。新 Data 无自定义配方默认 admin/admin 自动登录，平板自定义账户也默认自动登录。首次登录改密，另行关闭自动登录。启动更新保留账户。另选 Android，重复 Phase 1 的 ADB 检查。 分开记录蓝牙 H4 注册、配对和音频串流。本版实测仅覆盖注册。
 
 确认 Android A 后单独返回已解锁的引导程序 Fastboot 并再核序列号。以下只读预览不会擦除数据。直接用 `--installer-image` 会跳过安装包摘要校验，须独立验证该镜像。
 

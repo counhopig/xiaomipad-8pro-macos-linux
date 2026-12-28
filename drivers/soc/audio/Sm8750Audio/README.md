@@ -2,6 +2,12 @@
 
 The parts PianoAudio and PianoAudioOutput build from (`drivers/soc/audio/compile.py`, `drivers/soc/audio-output/compile.py`).
 
+With keyless Option A, `PianoAmps` reads the owner’s `fs19xx.fsm` from
+`EFI/DARWIN/firmware/current/`, checking the original pin or the length and
+SHA-256 in `COMPLETE`. The OS4 desktop reported `PlaybackAmplifiers=ready`
+with four FS19xx amplifiers and the ADSP. Per-channel localization still
+needs a separate test.
+
 | File | What |
 |---|---|
 | `Sm8750AudioDevice.cpp`, `AudioPcm.h` | the Speaker and the Mic as IOAudio2Devices for the HAL, and the PCM transport they run on |

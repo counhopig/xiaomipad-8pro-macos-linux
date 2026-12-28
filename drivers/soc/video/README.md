@@ -5,6 +5,7 @@ Iris VPU 3.5 hardware video decode and encode driver for SM8750 (`piano`), servi
 
 ## Role
 
+- The OS3 and OS4 pins identify known images. Other owner images still require size and ELF/MDT validation, including a hash segment clear of the headers and load segments. PAS 9 always applies. On `OS4.0.6.0.XPYCN` the keyless desktop used the 2,413,256-byte owner file with the expected SHA-256. The VideoToolbox native V11 AVC/HEVC/VP9/AV1 probe returned 0.
 - Brings up Iris VPU 3.5 (`vpu35_4v.mbn`, PAS 9 authentication) with SMMU isolation, HFI command/response queues, and power collapse/resume cycles.
 - Supports H.264, HEVC and AV1 decode and multi-session encode. HEIC tiles support decode only.
 - VideoToolbox lets clients request low-latency rate control and selects a codec level for the stream. Tested 8-bit encode geometry allows up to 8192 per side within the 8192×4352 macroblock budget. P010 tests cap at 4096×2176 (or portrait equivalent).

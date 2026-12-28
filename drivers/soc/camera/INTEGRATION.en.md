@@ -7,11 +7,11 @@ Desktop builds on `piano` enable `sm8750-camera=5` by default in [`tools/build`]
 
 - `sm8750-camera=1` surveys hardware with six optional switches on by default, subject to clock and mapping gates. The SPMI observer stores a read command without changing a PMIC register. The SMMU survey spans 0x1c00–0x1c1f.
 - `sm8750-camera=2`: power each selected sensor (`sm8750-camera-sensor=1|2|3`), read its chip ID (rear S5KJN1 `0x0000→0x38e1`, front OV32D40 `0x300a→0x5632`), and power down in reverse order.
-- `sm8750-camera=3`: bounded capture test (RAW10 or the default `piano-camera-pix=1` Spectra TFE 980 hardware ISP 1080p NV12; set `piano-camera-pix=0` to disable; GT9764 autofocus, AE/AWB) followed by full power-down.
+- `sm8750-camera=3` tests RAW10 capture on one sensor with a frame limit, a timeout and optional auto-exposure (AE). The driver powers down the sensor after the test.
 - Level `4` is skipped (formerly reserved for the user-space ISP stage; passing `4` runs level `5`).
-- Levels above 3 map to 5. The live `Sm8750CameraUserClient` checks entitlement and uses three 16 MiB ABI v2 slots (48 MiB total). `org.piano.camera.extension` supplies live capture.
+- Levels above 3 map to `sm8750-camera=5`. Live capture defaults to the Spectra TFE 980 hardware ISP pixel path (`piano-camera-pix=1`). It outputs 1080p NV12 and supports GT9764 autofocus (AF) on the rear camera and automatic white balance (AWB). Set `piano-camera-pix=0` to disable this path. The live `Sm8750CameraUserClient` checks entitlement and uses three 16 MiB ABI v2 slots (48 MiB total). `org.piano.camera.extension` supplies live capture.
 
-> Progressive `1 → 2 → 3 → 5` verification and on-demand 4 KiB L3 SMMU page tables are complete on the BOE tablet; see [Hardware Support Status](../../../README.en.md#hardware-support-status).
+> `1 → 2 → 3 → 5` is the staged test sequence. The driver allocates 4 KiB L3 SMMU page tables on demand. Internal camera capture remains unverified on hardware for this release. Neither simulated frames nor a working flash establish camera output. See [Hardware Support Status](../../../README.en.md#hardware-support-status).
 
 ## Scope
 

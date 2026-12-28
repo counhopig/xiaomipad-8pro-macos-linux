@@ -2,6 +2,10 @@
 # Sm8750Bluetooth (`drivers/soc/bluetooth`)
 
 WCN7860 Bluetooth reads the stock `bluetooth_a` partition with `bluetooth_b` fallback.
+The installer collects only from `bluetooth_a`. Collection and the driver
+limit `gngbtnv20.b2e` to 16,384 bytes. On the keyless `OS4.0.6.0.XPYCN`
+desktop the H4 radio registered. Device pairing and Bluetooth audio
+streaming remain unverified on hardware.
 
 ## Role
 

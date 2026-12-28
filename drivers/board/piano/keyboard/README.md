@@ -10,6 +10,11 @@ rejection. PianoKeyboardMT publishes the multitouch HID interface for
 gestures. A scan can span multiple reports, allowing the driver to track
 up to five contacts. Hardware gesture tests covered up to three fingers.
 
+The public driver loads `MCU_Upgrade.bin` from `EFI/DARWIN/firmware/current/`
+using the original pin or the length and SHA-256 in `COMPLETE`. On the
+keyless OS4 desktop, `PianoKeyboard` reached stage 6 and `PianoKeyboardMT`
+bound to `AppleMultitouchTrackpadHIDEventDriver`.
+
 ## Lid and wake
 
 [CoverPower.h](CoverPower.h) gates input on the Hall state. Closing or

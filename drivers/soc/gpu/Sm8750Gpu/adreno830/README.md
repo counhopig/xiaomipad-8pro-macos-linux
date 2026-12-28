@@ -6,7 +6,7 @@ A830 (Gen8, chip id `0x44050001`) kernel GPU driver for SM8750. Source-level: ev
 
 Design notes live in upstream Adreno830 (`ARCHITECTURE.md`, `IMPLEMENTATION_PLAN.md`, `PROGRESS.md`). Measured hardware facts win over every other source.
 
-## Bring-up
+## Upstream bring-up on the OnePlus 13T
 
 The board (device repository, `package/PaganiGpuBoard.cpp`) fills `Adreno830Board` (`Adreno830Board.h`) from its
 generated device-tree constants and the embedded gen80000 firmware, parses the `pagani-gpu-*` boot arguments
@@ -74,7 +74,9 @@ CP_INIT on the 13T: only 0 exists in this build, and any other value stops S0 (s
 - Host tests: `tests/host-tests.toml` (the `gpu-*` entries, ASan/UBSan over the host doubles in `tests/`).
 - Board glue and input checks: `drivers/soc/gpu/Sm8750Gpu/board/Sm8750Gpu.cpp`, `drivers/soc/gpu/Sm8750Gpu/board/Sm8750GpuBoard.cpp`, and `sm8750-gpu-inputs.json`.
 
-Firmware (`gen80000_gmu.bin`, `_sqe.fw`, `_aqe.fw`, `_zap.mbn`) is never committed: the device build embeds the local copies
-after checking their pinned lengths and SHA-256.
+On `piano` the public build contains no vendor firmware. The private desktop supplies `gen80000_gmu.bin`, `gen80000_sqe.fw`,
+`gen80000_aqe.fw` and `gen80000_zap.mbn` from `/Library/Firmware/Adreno830/`. OS3 and OS4 are known profiles.
+Later owner files must pass [board checks](../../../../../docs/BUILD.en.md#inputs), including SQE ≥32 KiB, AQE ≥8 KiB,
+nonzero version words and a non-overlapping MDT hash for ZAP. PAS 13 authenticated the OS4 ZAP on the BOE tablet.
 
 License: MIT.

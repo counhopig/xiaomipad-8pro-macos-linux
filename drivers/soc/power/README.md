@@ -31,6 +31,12 @@ Battery, HyperOS 4 fast charging, hardware smart power-path bypass, UCSI Type-C 
 
 Public keyless builds support 5 V, eligible fixed 9/12 V PD, QC, 9 V PPS, charge limits and bypass. The pump defaults off. With active policy, opt-in and source and thermal admission, standard PPS 2:1 has a source budget up to 5000 mA. Only Xiaomi’s proprietary 5 A → 6 A MiPPS extension requires successful private authentication and a compatible adapter for up to 6000 mA. The release builder enforces `PIANO_PUBLIC_PREBUILT=1`, `PIANO_MIPPS_KEYS_MODE=none` and `PIANO_DISABLE_LOCAL_MIPPS_KEYS=1`.
 
+On the keyless `OS4.0.6.0.XPYCN` desktop, `PianoChargePolicy` supervised
+`PianoChargePump` with `Present=1`, `Enabled=1`, `Faults=0` and
+`HwFaultLatched=0`. The owner observed no `MiPpsKeys` property (zero keys).
+A separate personal build reported `MiPpsKeys=10`. Neither reading measures
+charging power or confirms a 6 A contract.
+
 An owner-managed build can use a regular,
 non-symlink `mipps_keys_local.h` in the external `--inputs` directory.
 Keep it outside the checkout, SDKs, output and shared compiler cache.

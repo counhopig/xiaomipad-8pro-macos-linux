@@ -5,6 +5,8 @@
 
 Current integration is **TurnipMetal 1.0.0** (upstream `b3a3e7f5`, local `709652c6` and `717ac7a6`). Previous `piano` device results were `metal-conformance` 358/358, `metal-rays` 411.6 M rays/s and `piano-metal-probe` 2664.8 GFLOPS. Date and full build identity were unspecified for this set. Do not extrapolate to other units, test groups or v2.0.0 qualification.
 
+**v2.0.0 hardware test**. On 2026-12-28 the BOE `p81 35-02-0b` tablet booted `26C62` using keyless Option A components and local `OS4.0.6.0.XPYCN` firmware. GPU and video SHA-256 digests under `/Library/Firmware/` matched OS4. Adreno 830 (`sm8750-gpu=2`) passed ZAP PAS 13 authentication. TurnipMetal loaded and the DPU reported zero underruns and faults at 3200×2136, 120 Hz. Apply the [firmware checks](BUILD.en.md#inputs) to later OTAs and retest conformance and performance separately.
+
 ## Historical baseline
 
 Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17.0 desktop and boot images at `500a4b3a`.

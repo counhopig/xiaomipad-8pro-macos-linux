@@ -21,6 +21,8 @@
 - 不支持 FileVault。持久 NativeUfs 仅写核实过的 macos APFS 存储。System 只读，RAM 启动时 Data 也可能可写。主机更新还可能写 ESP、boot_a 与 A 槽 GPT 属性。
 - 主机 `tools/install install` 新装和重装只预览。RAM 安装器有独立写盘权限。机主在平板最终确认页长按 2 秒即开始写入，新装清除 Android 用户数据，重装清除 macOS 数据。先在设备外保存个人文件和独立可恢复的原厂备份。跨构建并排替换及已有系统换钩子的 UEFI 试启动交给主机。详见[安装与恢复](docs/INSTALL.md)。
 - 在线安装依赖 GitHub Releases/API、Apple 恢复文件及解密材料。PianoStatus 从 `main` 直接读取双语更新日志用于提示版本和展示说明，不执行安装。
+- [安装器校时](docs/ARCHITECTURE.md#ram-安装器)只读 PMIC RTC，修改 RAM 系统时间。仅在低于 `CLOCK_FLOOR` 或上次未确认时，首次 HTTPS HEAD 暂缓证书时间检查。两次请求均验证 CA 链、主机名和日期范围并拒绝重定向。设时后须通过全新默认 TLS 握手和 60 秒误差检查。失败时不标记网络就绪，保留 `/run/installer/clock-unconfirmed` 并在条件允许时按单调时钟补偿回滚。此例外不适用于下载。
+- `EFI/DARWIN/firmware/current/COMPLETE` 记录 17 项机主文件的长度与 SHA-256，供后续一致性检查。可写 ESP 上的清单无法证明来源。仅使用本机原厂分区的文件，后续 OTA 仍受路径、结构和长度限制。保密 `/run/installer-setup.log`。
 
 桌面、安装包和带种子的启动默认启用 NCM 与内核控制台，裸启动不同。USB shell 和 HID 注入默认关闭，开发模式开启二者，桌面或安装包加入 `piano-bt-probe` 和 `piano-abi-probe`。boot 仅打包输入。shell 无认证，仅连接可信主机。
 

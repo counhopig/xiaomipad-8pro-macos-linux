@@ -3,7 +3,7 @@
 
 [English](HOW-TO-START.en.md)
 
-**先单独保存并核验个人文件和原厂恢复备份（GPT 与同版 A 槽启动三件套），放在平板外。** 平板全新安装清空 Android 用户数据，重装清空 macOS 数据。主机新装与重装只预览。以下平板流程已有实现和主机测试，全新安装与 THP 触控待 v2.0.0 真机验收。
+**先单独保存并核验个人文件和原厂恢复备份（GPT 与同版 A 槽启动三件套），放在平板外。** 平板全新安装清空 Android 用户数据，重装清空 macOS 数据。主机新装与重装只预览。BOE `p81 35-02-0b` 样机已实测 RAM 显示、THP、RTC、Wi-Fi 扫描和固件采集，并在独立的无密钥 Option A 更新后进入 macOS。全新擦盘安装、重装、恢复 Android 和从 1970 年时钟开始的联网下载未经真机验证。
 
 [许可](../LICENSE) `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1` 适用于 counhopig 指定原创与无其他许可的独立原创。组合分发须同时满足所有条件，限非商业使用，禁止捕获。项目排除 Anthropic 和 Claude 工具。上游逐文件 SPDX 与配套声明优先。
 
@@ -60,6 +60,7 @@ fastboot -s "$SERIAL" boot installer.img
    - GPU 固件位于 `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
    - 无线：`WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
    - 蓝牙：`Bluetooth/{gngbtfw20.mbn,gngbtnv20.b2e}`。`bundle --prebuilt` 和 `bundle --firmware-root` 都要备齐以上 17 项私有固件。单独运行 `wifi --firmware-root` 只读取其中 6 项 WCN7860 固件。源码桌面可按驱动需要提供子集。勿放入公开目录。
+   - `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN` 均有参考记录，后续 OTA 须通过结构校验。按硬件地区采集 CN 的 `bd_p81.elf` 或 Global 的 `bd_p81gl.elf`，统一保存为 `WCN7860/bdwlan.elf`。Global 仅在主机用合成样本验证。已有 `COMPLETE` 时须与本代文件一并保留。
 3. **维护内核（动态内存表）**：
    - UEFI 与 DarwinLoader 在每次开机时从 ABL 实时设备树动态计算内存表，构建不再需要 `piano-memory.json` 或 `--memory-map`。
    - 构建时自动获取维护镜像。离线时将 `piano-ubuntu-v1.6.7-boot.zip` 或已提取的 `piano-ubuntu-v1.6.7-maintenance-boot.img` 放在 `inputs/`。
@@ -73,7 +74,7 @@ fastboot -s "$SERIAL" boot installer.img
 
 ---
 
-主机优先从平板只读采集 `persist.tar`、SoC 属性和 `rom.tar`。缺少 ROM 归档才用 `firmware/vendor/piano/sensors/` 的本地别名（`sns_reg.conf`、`config/`、`odm-config/`）。OS3.0.303.0.WPYCNXM 固定清单含 ODM 与 vendor 共 66 条，支持复数 `/odm/etc/sensors/config/json.lst` 与 `sns_reg_config`。本机安装要求绑定的缓存或通过固定校验的采集。主机[独立修复](INSTALL.md#升级)不要求引导载荷变化。实时光照、亮度响应及自动旋转仍待 v2.0.0 真机验证，读到 lux 不能证明背光会调整。
+主机优先从平板只读采集 `persist.tar`、SoC 属性和 `rom.tar`。缺少 ROM 归档才用 `firmware/vendor/piano/sensors/` 的本地别名（`sns_reg.conf`、`config/`、`odm-config/`）。OS3.0.303.0.WPYCNXM 固定清单含 ODM 与 vendor 共 66 条，支持复数 `/odm/etc/sensors/config/json.lst` 与 `sns_reg_config`。本机安装要求已绑定的缓存或经校验的实时归档。主机[独立修复](INSTALL.md#升级)不要求引导载荷变化。机主在 OS4 上已确认实时环境光、自动亮度及四向重力旋转，接上键盘盖后旋转暂停。
 
 ## 3. 纯 Linux 构建
 
@@ -91,7 +92,7 @@ python3 tools/build-support/release_manifest.py verify "$OUT/bundle-android-maco
 ## 5. 日常使用
 
 - **切换系统**　在 UniXNU 倒计时内选 Android 只影响下一次启动。PianoStatus 确认后可请求 Android A 或 Fastboot。取消系统重启或重启报错后重开面板，若「下次启动」仍有目标，点「取消」并复核。即时失败时的回滚也可能失败。
-- **检查更新**　PianoStatus 直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，只提示版本和显示说明。打开面板的自动尝试间隔至少 86400 秒，也可手动查。平板安装器另查发布资产，Apple 系统更新不受支持。新版面板仍待 Darwin 真机验证。
+- **检查更新**　PianoStatus 直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，只提示版本和显示说明。打开面板的自动尝试间隔至少 86400 秒，也可手动查。平板安装器另查发布资产，Apple 系统更新不受支持。5 组签名测试已在 macOS 27.3 通过，包括中英文 1×/2× 界面。两份更新日志均返回 HTTP 200。
 - **交互测试**　打开 `/Applications/HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。 即使退出码为 0，也要检查 `hardware-diag --json --bench` 输出中的 `metal_test` 和 `storage_bench`。
 - **Wi-Fi 省电**　默认 `sm8750-wifi-ps=1`。用 `sysctl machdep.sm8750_wifi_ps` 查看运行时设置。
@@ -132,6 +133,8 @@ PianoStatus 启动时显示驱动回读，登录不自动写回。设置不同�
 ### 相机与闪光灯检查
 
 `sm8750-camera=5` · `sm8750-torch=2` · `hardware-diag --json`
+
+本版未在真机验证内置摄像头采集。请将闪光灯状态与取景结果分开记录。
 
 - `piano-torch status`
 - `piano-torch on MA SECONDS` (10–100 mA / 10 mA, 1–300 s)

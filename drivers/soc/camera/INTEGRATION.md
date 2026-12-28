@@ -7,11 +7,11 @@
 
 - `sm8750-camera=1` 启用硬件探测。六个可选开关默认开启，访问受时钟和映射约束。SPMI 观察器会写读取命令，不改 PMIC 寄存器。SMMU 范围为 0x1c00–0x1c1f。
 - `sm8750-camera=2`：在只读检查后按序为前后摄上电、读取芯片 ID（后摄 S5KJN1 `0x0000→0x38e1` / 前摄 OV32D40 `0x300a→0x5632`），随后按逆序完全断电复原（可用 `sm8750-camera-sensor=1|2|3` 选单摄或双摄）。
-- `sm8750-camera=3`：有界实机抓帧测试（RAW10 或默认的 `piano-camera-pix=1` 走 Spectra TFE 980 硬件 ISP 1080p NV12，传 `piano-camera-pix=0` 关闭；支持 GT9764 自动对焦与 AE/AWB），完成后自动断电复原。
+- `sm8750-camera=3` 对单个传感器进行 RAW10 采集测试，限制帧数和采集时间，可选自动曝光（AE）。测试结束后关闭传感器电源。
 - 级别 `4` 已跳过（原为用户态 ISP 阶段；传入 `4` 时驱动按级别 `5` 运行）。
-- 高于 3 的级别映射到 5。`Sm8750CameraUserClient` 检查权限，ABI v2 环形缓冲区有三个 16 MiB 槽，共 48 MiB。`org.piano.camera.extension` 提供实时取景。
+- 高于 3 的级别映射到 `sm8750-camera=5`。实时采集默认使用 Spectra TFE 980 硬件 ISP 的像素路径（`piano-camera-pix=1`），输出 1080p NV12，支持后摄 GT9764 自动对焦（AF）和自动白平衡（AWB）。设为 `piano-camera-pix=0` 可关闭该路径。`Sm8750CameraUserClient` 检查权限，ABI v2 环形缓冲区有三个 16 MiB 槽，共 48 MiB。`org.piano.camera.extension` 提供实时取景。
 
-> 注：BOE 样机已完成 `1 → 2 → 3 → 5` 实机验收并升级为按需 4 KiB L3 SMMU 页表，详见[硬件支持状态](../../../README.md#硬件支持状态)。
+> `1 → 2 → 3 → 5` 为分级检查流程。驱动按需分配 4 KiB L3 SMMU 页表。本版未在真机验证内置摄像头采集，模拟测试和闪光灯结果不能证明摄像头出帧。见[硬件支持状态](../../../README.md#硬件支持状态)。
 
 ## 检查范围
 

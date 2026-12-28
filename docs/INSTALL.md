@@ -5,7 +5,9 @@
 
 **先备份。** 在平板上全新安装会清空 Android 用户数据，重装会清空 macOS 数据，恢复原厂也会擦除数据。把个人文件与可单独恢复的原厂 GPT、同版 A 槽启动三件套分别保存在平板外并核验。ESP 上的副本无法替代独立备份。主机 `tools/install install` 新装和重装只预览。
 
-仅限小米平板 8 Pro（`piano`），目标为 macOS 27.3（26C62）。已有实测来自 BOE、16 GB RAM、512 GB UFS 的双启动样机。动态内存表和实时分区校验允许检查其他容量，CSOT、其他容量组合及面板校准须另验。下述平板安装流程已实现并有主机测试，全新安装与 THP 触控仍待 v2.0.0 真机验证。只使用已发布、核验过的配套资产。
+本指南仅适用于小米平板 8 Pro（`piano`）和 macOS 27.3（`26C62`）。实测机为 16 GB RAM、512 GB UFS、BOE `p81 35-02-0b`、HyperOS `OS4.0.6.0.XPYCN`。请只使用已发布且核验过的同版资产。
+
+**哪些步骤已在真机上做过**　RAM 启动未刷写 `boot_a`。显示、THP 触控、RTC、Wi-Fi 扫描、17 项本机固件采集均已通过。另用主机组装的无密钥 Option A 包更新 ESP，保留两套系统的用户数据并启动 macOS。全新擦盘安装、重装、恢复 Android、从初始时钟为 1970 年的原厂系统联网下载发布资产以及 FAT 重命名时断电均未实测。CSOT、Global ROM 和其他容量也需单独验证。
 
 ## 准备
 
@@ -40,7 +42,9 @@ fastboot -s "$SERIAL" boot installer.img
 
 全新安装会改 GPT、格式化 ESP、保存恢复文件和进度、擦除数据，在 `macos` 暂存下载并直接组装 APFS，最后写存储头。可复用匹配的中断下载。安装器会核验 ESP，首次可为原厂 v4 `boot_a` 接入引导并写入、回读。安装后分开验证 macOS 冷启动、Android A 完整启动和槽位状态。
 
-**本机材料。** 安装器优先校验本机缓存，也可只读采集 `super` 中的 `vendor_a`、`odm_a` 及 `modem_a`、`bluetooth_a` 的 17 项固件，结合 `persist`、SoC 属性和 ROM 配置绑定校准。需有已绑定的传感器包或通过固定清单的采集结果。包不符时转主机。不要上传原厂数据。
+**本机材料**　安装器校验缓存或只读采集 `super` 中的 `vendor_a`、`odm_a` 及 `modem_a`、`bluetooth_a` 的 17 项固件。已知版本包括 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN`。后续 OTA 须通过[路径、格式和大小检查](BUILD.md#输入)。无线板文件按设备硬件地区选择，与界面中的系统地区无关。校准使用 `persist`、SoC 属性和 ROM 配置。本机安装需要已绑定的传感器包或经校验的实时 ROM 归档，冲突时转主机。不要上传原厂数据。
+
+**时钟和下载**　安装器尝试只读同步 PMIC RTC。若系统时间早于 `CLOCK_FLOOR` 或上次校时尚未确认，联网后须先完成[两阶段 HTTPS 校时](ARCHITECTURE.md#ram-安装器)。若失败，请检查网络能否直接访问 GitHub。不要绕过证书校验或手工删除 `/run/installer/clock-unconfirmed`。
 
 ## 主机预览
 
@@ -83,11 +87,11 @@ python3 tools/install update --serial "$SERIAL" --bundle /path/to/bundle-android
 
 主机单独判断 System/Preboot、引导和 ESP 更新。需要时先发布完整的 17 项私有固件再替换 `BOOT.BIN`。传感器修复独立进行。主机优先只读采集 `persist.tar`、SoC 属性和 `rom.tar`，无 ROM 归档才回退到 `firmware/vendor/piano/sensors/`。固定清单共 66 条 ODM 与 vendor 记录，复数 `/odm/etc/sensors/config/json.lst`、`sns_reg_config` 与旧版单数 `/odm/etc/sensor/config/json_list` 有别。
 
-执行升级时，即使引导载荷未变，安装器也会检查 `EFI/UniXNU/piano-sensors.pack`。包缺失或损坏时，只读采集本机传感器注册表、SoC 属性和活动槽配置。主机采集失败时会告警并保留 ESP 原文件。`rom.tar` 和本地复数目录 `sensors` 的 ODM 配置都须匹配 `pins/stock-piano.toml` 中的 OS3.0.303.0.WPYCNXM 清单。对 OS4 等未验证的 ROM，显式指定 `--allow-unpinned-rom-sensors` 可跳过参考文件摘要和长度匹配，仍检查路径、大小上限和文件类型。
+即使引导载荷未变，执行升级也会检查 `EFI/UniXNU/piano-sensors.pack`。缺失或损坏时只读采集传感器注册表、SoC 属性和活动槽配置。主机采集失败时告警并保留 ESP 原文件。复数目录的配置默认与 `pins/stock-piano.toml` 中的 OS3 参考清单比对。仅对已校验的实时 `rom.tar`，遇到特定文件清单、长度或摘要差异时才自动报告并重试，仍检查路径、类型、大小和最终包。本地配置不会自动放宽。主机显式选项 `--allow-unpinned-rom-sensors` 只跳过参考清单匹配，正常采集 OS4 无需指定。
 
 工作目录应放在仓库之外并限制访问。`resume` 在写入暂存包前会核对 `install-state.json` 中的 SHA-256，拒绝内容已变的文件和符号链接。安装器校验 ESP 上的两份临时文件后，先写入 SHA-256 校验文件，再替换包。修复时会把旧包保留为 `piano-sensors.pack.PREV`，直到回读校验通过。若写入中断，请保留现场文件供下次升级使用。没有校验文件且没有写入中断痕迹的旧包只能核对结构和必需路径。
 
-RAM 环境的 `installer-device stock-probe` 报告槽位、逻辑分区映射、文件系统、无线分区和面板文件是否存在。`collect-sensors` 只在内存中暂存允许的校准输入。独立的 `collect-stock` 按 A 槽参考清单校验 17 项固件后暂存于内存，不选择尚未验证的国际版无线配置。这些辅助命令不写入闪存，也不构成操作设备的授权。
+RAM 环境的 `installer-device stock-probe` 报告槽位、逻辑分区映射、文件系统、无线分区和面板文件是否存在。`collect-sensors` 仅暂存允许的校准输入。`collect-stock` 在内存中暂存 17 项固件和 `COMPLETE`，`collect-owner` 另采集触控校准。明确的 CN 地区只读 `bd_p81.elf`，明确的非 CN 地区只读 `bd_p81gl.elf`。Global 选择逻辑只在主机用合成样本验证，未在 Global 设备实测。这些辅助命令不写闪存，也不构成设备操作授权。
 
 System UUID 或 `root_code_sha256` 不同，或选择 `--reinstall-system`，才通过 RAM Linux blkstream 替换 System/Preboot。提交前检查元数据和位图，提交后核对超级块和块 0，不能据此宣称完整回读所有数据页。保留 Data、VM 和 LUN0 布局。不得降级。
 
@@ -95,7 +99,7 @@ System UUID 或 `root_code_sha256` 不同，或选择 `--reinstall-system`，才
 
 引导匹配（`boot_a: unchanged`）即跳过试启动和刷写，即使替换了 System。Stage 0 或 UEFI 改变时可能要求 `re-hook required`，须有匹配 Android v4 内核。无 Android 的现有布局仅支持引导匹配的更新。仍可能需要修复 ESP 和标记槽位。
 
-仅重建引导时，安装器在 RAM 试启 `uefi-esp.img`，180 秒定时返回引导程序。须由安装器确认六个 SDAM2 守卫字节清零，且互补双字节 ACK 置位 bit 7 并匹配本轮 1–127 随机数。之后才允许写 boot_a 并完整回读。`inspect`、USB 枚举或守卫清零本身均不能证明成功。
+仅重建引导时，安装器在 RAM 试启 `uefi-esp.img`，180 秒定时返回引导程序。须由安装器确认六个 SDAM2 守卫字节清零，且互补双字节 ACK 置位 bit 7 并匹配本轮 1–127 随机数。之后才允许写 `boot_a` 并完整回读。`inspect`、USB 枚举或守卫清零本身均不能证明成功。
 
 每次更新完成均请求 A 槽成功标记，可能修改 LUN4 `/dev/sde` GPT 属性和 CRC。检查警告和下次 Fastboot 槽位状态。出现 `/run/installer-hold` 严禁强制重启。另验最终冷启动。
 
@@ -118,7 +122,7 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 **平板 ESP。** 保留以下目录及校验文件。它们与主机工作目录不可互换。
 
 - `EFI/DARWIN/{BOOT.BIN,VERSION,IDENTITY.BIN,UPDATE.TXN}` 是载荷、版本、身份和更新事务。`EFI/UniXNU/{UniXNU.efi,unixnu.toml,piano-sensors.pack}` 保存加载器、菜单和传感器包。
-- `EFI/DARWIN/firmware/current/COMPLETE` 标识完整代，保留固件和可用的 `previous/`。`EFI/DARWIN/scan/{root-inventory.json,apple.trustcache,disk.json,recipe.toml}` 供同构建更新核验。
+- `EFI/DARWIN/firmware/current/COMPLETE` 记录本代 17 项固件的实收长度与 SHA-256。保留整个目录和可用的 `previous/`，切勿混合两代文件或手改清单。`EFI/DARWIN/scan/{root-inventory.json,apple.trustcache,disk.json,recipe.toml}` 供同构建更新核验。
 - `EFI/DARWIN/setup/{state.json,update/target.json,pending-installer.json}` 分别记录本机安装进度、已暂存的更新和待确认的安装器。`EFI/piano-installer/backup/` 保存本机恢复资料。
 
 **主机。** 完整保存原始 `$WORK/backup`，含 `backup.json`、`table.txt`、`gpt.bin` 和 `android/{boot_a,init_boot_a,vendor_boot_a}.img`。doctor 使用其父目录。备份不含个人文件，须另存。摘要无法证明序列号、磁盘 GUID、受保护前缀、分区表或 Android 来源一致。 下表中安装文件相对 `$WORK`，升级备份相对 `$UPDATE_WORK`。

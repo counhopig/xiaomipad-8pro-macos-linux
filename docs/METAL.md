@@ -5,6 +5,8 @@
 
 当前集成 **TurnipMetal 1.0.0**（上游 `b3a3e7f5`，本仓 `709652c6`、`717ac7a6`）。已有 `piano` 平板实测为 `metal-conformance` 358/358、`metal-rays` 411.6 M rays/s、`piano-metal-probe` 2664.8 GFLOPS。该组记录未注明日期和完整构建，不能外推到其他机型、测试组或 v2.0.0 整体验收。
 
+**v2.0.0 实测**　2026-12-28，BOE `p81 35-02-0b` 样机用无密钥 Option A 组件与本机 `OS4.0.6.0.XPYCN` 固件启动 `26C62`。`/Library/Firmware/` 中 GPU 与视频文件的 SHA-256 均匹配 OS4。Adreno 830（`sm8750-gpu=2`）通过 ZAP PAS 13 鉴权，TurnipMetal 正常加载，3200×2136、120 Hz 下 DPU 欠载与故障均为 0。新 OTA 须通过[固件检查](BUILD.md#输入)，另行复测一致性和性能。
+
 ## 历史基线
 
 以下为 2026-12-27 在 16 GB / 512 GB `piano` 上以 `500a4b3a` 配套 TurnipMetal v0.17.0 桌面与启动镜像实测。

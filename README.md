@@ -22,7 +22,7 @@
 
 > **先备份再操作。** 平板全新安装会清空 Android 用户数据，重装会清空 macOS 数据。个人文件和可独立恢复的原厂 GPT、同版 `boot_a`、`init_boot_a`、`vendor_boot_a` 必须在平板外分别保存并核验。临时启动的环境也能写盘。
 >
-> 本分支描述 v2.0.0 的实现。平板全新安装、安装器 THP 触控、实时环境光与自动旋转、新版 PianoStatus 在 Darwin 上的行为均有实现和主机测试，仍待 v2.0.0 真机验收。仅在配套正式资产发布并核验后按下列步骤操作。旧版资产不可混用。
+> **v2.0.0 实测范围**　BOE 样机已从 RAM 启动安装器并识别触控，也已用无密钥公开组件配合本机固件启动 macOS。真机未做全新擦盘安装、重装或恢复 Android。请先确认同版正式资产已发布并核验，勿混用不同版本。
 
 1. 仅限 `piano`。确认已解锁、Android A 能独立启动、OTA 合并已结束、两颗电量计均 ≥30%。按[平板检查](docs/INSTALL.md#准备)核对 Fastboot 序列号 `SERIAL`、型号和槽位。已有样机是 16 GB / 512 GB、BOE 3200×2136。CSOT 及其他容量组合需另验。
 2. 从 [piano 发布页](https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases) 取同版 `installer.img` 和 `installer-manifest.json`，分别核对发布元数据的 SHA-256，再按清单核对机型、版本和镜像。用数据线连接装有 Fastboot 的电脑。进入引导程序 Fastboot，在下载目录临时启动。**禁止刷入 `boot_a`。**
@@ -42,7 +42,20 @@ fastboot -s "$SERIAL" boot installer.img
 
 [构建指南](docs/BUILD.md)区分六文件公开目录、另发的安装器镜像与清单，以及私有产物。公开件不带 Apple 资产、专有固件或密钥。私有安装包须匹配实际磁盘布局。既有安装先读[升级](docs/INSTALL.md#升级)，分开判断 System/Preboot、引导和 ESP，再单独授权主机执行。PianoStatus 直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md` 提示版本，不安装更新。平板安装器另查发布资产。Apple 系统更新不受支持。
 
-## 已有平板实测
+## v2.0.0 真机验证
+
+2026-12-28，小米平板 8 Pro（`piano`，BOE `p81 35-02-0b`，HyperOS `OS4.0.6.0.XPYCN`）。两次测试均保留了 Android 和 macOS 用户数据。
+
+| 路径 | 结果 |
+|---|---|
+| `fastboot boot installer.img` | 未刷写 `boot_a`。200 ms 后 `msmdrmfb` 接管 3200×2136 显示，面板供电持续超过 133 秒。THP 首帧耗时 124 ms，PMIC RTC 在启动后 6.37 秒同步 UTC。WCN7860 以 PCIe Gen 3 ×2 连接，扫到 20 多个 2.4/5 GHz 接入点。 |
+| 本机固件 | 只读采集并核验 17 项，更新 ESP 的 `EFI/DARWIN/firmware/current/COMPLETE`，保留 `previous/`。支持 OS3、OS4 和通过结构校验的后续 OTA，详见[输入要求](docs/BUILD.md#输入)。 |
+| 无密钥 Option A | 六个公开文件不含厂商固件。主机加入本机 OS4 固件后核验 28 项私有清单，首次启动即进入 macOS 27.3（`26C62`）。Adreno 830 ZAP 和 VPU35 分别通过 PAS 13 和 PAS 9 鉴权。触控、键盘、功放及充电策略均已启动。 |
+| PianoStatus | 5 组签名 `arm64e` 测试通过，含中英文 1×/2× 菜单栏测试。机主确认桌面间距正常，两份 GitHub 更新日志均返回 HTTP 200。 |
+
+从初始时间为 1970 年的原厂平板经 Wi-Fi 下载 GitHub 发布资产，以及 FAT 重命名中途真实断电，仍缺真机验证。CSOT 面板和 Global ROM 也未在真机上测试。
+
+## 早期平板实测
 
 以下是 `piano` 的历史观测。各次测试版本不同，未记录的日期、提交或构建类型不作推断，不能作为 v2.0.0 整体验收。
 
@@ -97,23 +110,23 @@ fastboot -s "$SERIAL" boot installer.img
 
 实测机型：小米平板 8 Pro（`piano`，16 GB RAM / 512 GB UFS，BOE 面板 `gpio100=1`）。
 
-✅ 该样机已有实测（不代表本次候选版已验收）　🟡 待进一步实测　⚪ 尚未集成
+✅ BOE 样机上有实测记录，版本和范围见各项说明　🟡 部分功能待测　⚪ 尚未集成
 
 | 状态 | 子系统 | 实测与实现说明 |
 | :---: | --- | --- |
-| ✅ | 持久启动与双启动 | HyperOS 4.0.6.0 v4 `boot_a`、UniXNU、`BOOT.BIN` 冷启及旧版 PianoStatus 切换 Android A / Fastboot、重启回 macOS 已验证。新版取消重启流程待测。 |
-| ✅ | 显示与图形 | `500a4b3a` 的 [TurnipMetal](docs/METAL.md) 在 3200×2136、120 Hz 完成 2515/2515 次 UBWC 翻转，欠载 0 次。公开预编译版使用线性 QSEED 滤波，常规构建使用 OnePlus `DpuScaleLut.h`，同模式缩放需分别验收。 |
+| ✅ | 持久启动与双启动 | HyperOS 4.0.6.0 v4 `boot_a`、UniXNU、`BOOT.BIN` 冷启及旧版 PianoStatus 切换 Android A / Fastboot、重启回 macOS 已验证。新版已通过 Darwin 启动状态测试，取消重启后仍须核对「下次启动」。 |
+| ✅ | 显示与图形 | 无密钥 OS4 桌面以 3200×2136、120 Hz 运行，双 KTZ8866 工作正常，欠载和故障均为 0。此前 `500a4b3a` 的 [TurnipMetal](docs/METAL.md) 在 3200×2136、120 Hz 完成 2515/2515 次 UBWC 翻转，欠载 0 次。公开预编译版使用线性 QSEED 滤波，常规构建使用 OnePlus `DpuScaleLut.h`，同模式缩放需分别验收。 |
 | ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`），加载 `vpu35_4v.mbn`，已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264（311/212 fps）与 4K HEVC（213/172 fps）硬件编解码（需复测 TurnipMetal 与 `CVMetalTextureCache`、Core Image 的互操作），已收口 `Bringup::v3()`/`releaseResidentSession()`/VT 消息路径大栈帧根治冷启 `vn_rdwr` 栈溢出 Panic，并补齐 `Sm8750VideoService.bundle`（只读联合挂载 `/System/Library/Video/Plug-Ins` 支持 `VTDecoderXPCService` 沙盒硬解，实机验证 `avc1`/`hvc1`/`av01` 硬解就绪）、16 路并发宏块预算、多路编码与 HEIC 网格解码，静默常规 SMMU 日志并将账本迁至 `IOMalloc`。 |
 | ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：默认 SPI2 **19.2 MHz**（`piano-touch-khz=19200`；默认 `piano-touch-bus=0` 下 GENI 失败回退至同引脚 GPIO 模拟 SPI，`--development --boot-arg piano-touch-khz=9600` 用于手动降频）+ GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认纯原生多点直触（`piano-touch-mt=0`，1–10 指直通 `PianoTouchScreen`，不再发布虚拟触控板或旧 `PianoTouchHID` 设备，保留 `piano-touch-mt=1` 显式启用），预分配复用 HID 上报缓冲（`fScreenReportBuf`）并在 `handleReport()` 前触发 GPU slumber 预唤醒；通过 `NativeGopDisplay` publish 通知零轮询绑定 `displayUUID`，默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向。公开驱动可从 ESP 读取核验过的本机固件。 |
-| ✅ | WCN7860 | `sm8750-wifi-ps=1` · `machdep.sm8750_wifi_ps`。关联后按需启用省电，AWDL 活跃时抑制。蓝牙使用设备固件。 |
+| ✅ | WCN7860 | OS4 桌面 `en0` 链路为 2402 Mbps、−25 dBm。`sm8750-wifi-ps=1` · `machdep.sm8750_wifi_ps`。关联后按需启用省电，AWDL 活跃时抑制。蓝牙 H4 已注册，配对和音频串流未经真机验证。 |
 | ✅ | 扬声器与麦克风 | 四路 FourSemi FS19xx 功放（本机 `fs19xx.fsm`）与 VA DMIC 麦克风已实测可用，逐声道定位待复测。 |
 | ✅ | [WN8030](drivers/board/piano/keyboard/README.md) | 三槽触控板。`piano-keyboard-backlight=50` (0–100) · `piano-keyboard-backlight-idle=30` (0–3600 s)。0 秒禁用超时。 |
 | ✅ | UFS / USB | 持久 APFS。DWC3 在 SPI 133 不可用时，或启用 wall-idle 且处于空闲、未配置或链路休眠状态时，角色轮询间隔上限为 250 ms。空端口或符合条件的充电器通常防抖 500 ms，未配置的 PD 可直接进入 wall-idle。非 PD 退出需 1000 ms，确认数据主机立即退出，端口号由主机分配。 |
 | ✅ | 电源与充电 | 已验证 `CHLS` 充电上限、智能旁路和双电芯遥测。通过安全检查后，可恢复热旁路有两种独立触发条件。任一电池温度读数落在 `0 < T < 15 °C` 或 `45 ≤ T < 52 °C` 即可触发。即使温度正常，若浮充电压降低（`0x2007` 原始值 ≤ 4520，FV ≤ 4060 mV）且任一电芯电压高于 `FV - 30 mV`，也可触发。`floorSync` 确认空闲输入限流回到 100 mA。`grouped-list` 仅标注 OS4 分组报价，不授权增流。 |
-| 🟡 | 光照与旋转 | `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`。ODM 与 vendor 共 66 条记录。主机可单独修复传感器包。光照、亮度响应、方向和触控对齐须分别实测。 |
+| ✅ | 环境光与旋转 | `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`。从 ESP 加载 318 项、338,483 字节的传感器包，机主确认自动亮度随环境光变化、四向重力旋转及接上键盘盖暂停旋转均正常。各方向触控对齐需另验。 |
 | ✅ | HID | `Sm8750ThermalHidService` 报告两个 CPU 簇与 GPU 温度（°C），缺样即撤下。`PowerHidService` 报告电池温度（°C）、净电流（A，充入为正）和电压（V），采样失败或充电器复位后撤下三项，等有效样本恢复。 |
 | ✅ | 键盘盖事件与 USB Host | `Sm8750Sensors` 监听 `Sm8750DisplayFollow` 和 `PianoKeyboard` 的 `piano-keyboard-attached`、`piano-keyboard-hall` 属性。USB Host 使用共享 SPI 133 中断，正常会话无固定超时，确认拔出或角色丢失后交还控制器。实机鼠标枚举耗时 0.6 s，1,400 次中断、零轮询。USB 3.2 存储吞吐量仍待测。 |
-| ✅ | 内置摄像头与闪光灯 | `tools/build` 已对 `piano` 默认启用 `sm8750-torch=2` 与 `sm8750-camera=5`。[闪光灯](drivers/soc/torch/README.md) `on/off/flash`（含 400 mA 硬件定时拍照脉冲）实机通过。[相机](drivers/soc/camera/INTEGRATION.md)完成 `L1 → L2 → L3 → L5` 逐级实机验收并已升级为**按需 4 KiB L3 SMMU 页表**（移除开机 16 MiB 连续物理内存常驻预留）：开机零预留，后摄 S5KJN1（`0x38e1`，`4080×3072` / 4096 个离散 4 KiB 页 + 10 页 L3 页表）与前摄 OV32D40（`0x5632`，`3264×1836` / 2048 个离散 4 KiB 页 + 6 页 L3 页表）单摄 RAW10 AE 收敛、常驻 1080p @ 30 fps Spectra TFE 980 硬件 ISP 与 GT9764 自动对焦通过，空闲退出释放全部缓冲且 4 路相机 GPIO 全 `No`。 |
+| 🟡 | 内置摄像头与闪光灯 | 默认启用 `sm8750-camera=5` 和 `sm8750-torch=2`。[相机](drivers/soc/camera/INTEGRATION.md)使用按需分配的 4 KiB L3 SMMU 页表，本版未实测内置摄像头采集。此前 BOE 样机已通过[闪光灯](drivers/soc/torch/README.md) `on/off/flash` 测试，含 400 mA 硬件定时脉冲。 |
 | ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |
 
 ---

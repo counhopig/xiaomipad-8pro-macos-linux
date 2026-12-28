@@ -3,7 +3,7 @@
 
 [中文](HOW-TO-START.md)
 
-**Save and verify personal files and independent stock recovery copies (GPT and matching slot A boot triplet) off the tablet first.** Tablet fresh installation erases Android user data. Reinstallation erases macOS data. Host fresh and reinstall operations stop at preview. The tablet flow is implemented with host tests. Fresh installation and THP touch await v2.0.0 device qualification.
+**Save and verify personal files and independent stock recovery copies (GPT and matching slot A boot triplet) off the tablet first.** Tablet fresh installation erases Android user data. Reinstallation erases macOS data. Host fresh and reinstall operations stop at preview. The BOE `p81 35-02-0b` tablet ran the RAM display, THP, RTC, Wi-Fi scan and firmware collection and booted macOS after a separate keyless Option A update. A destructive fresh install, reinstall, Android restore and online download from a 1970 clock remain untested on hardware.
 
 [License](../LICENSE) `PolyForm-Noncommercial-1.0.0 AND LicenseRef-MITNC-1.1` covers marked and otherwise unlicensed standalone originals by counhopig. Combined distributions must meet all applicable conditions, including noncommercial use and No Capture. Project policy excludes Anthropic and Claude tools. Upstream file SPDX and sidecars take precedence.
 
@@ -60,6 +60,7 @@ Stage private host inputs outside the checkout. With `--prebuilt` add zstd/libzs
    - GPU firmware in `Adreno830/{gen80000_aqe.fw,gen80000_gmu.bin,gen80000_sqe.fw,gen80000_zap.mbn}`
    - Wireless: `WCN7860/{amss20.bin,aux_ucode20.elf,bdwlan.elf,phy_ucode20.elf,qdss_trace_config_v2.cfg,regdb.bin}`
    - Bluetooth uses `Bluetooth/{gngbtfw20.mbn,gngbtnv20.b2e}`. Both `bundle --prebuilt` and `bundle --firmware-root` require all 17 private files. A standalone `wifi --firmware-root` build reads only the six WCN7860 firmware files. Source desktops can use a driver-specific subset. Keep these files out of public distributions.
+   - Known profiles include `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN`. Later OTAs require structural checks. Collect `bd_p81.elf` for CN or `bd_p81gl.elf` for Global according to hardware region. Both map to `WCN7860/bdwlan.elf`. Global coverage is synthetic and host-only. Keep any existing `COMPLETE` with the files of that generation.
 3. **Maintenance kernel (dynamic memory maps)**:
    - UEFI and DarwinLoader compute the memory map dynamically from ABL's live FDT on every boot; `piano-memory.json` and `--memory-map` are no longer needed.
    - The build fetches the maintenance image automatically. Offline, place `piano-ubuntu-v1.6.7-boot.zip` or the extracted `piano-ubuntu-v1.6.7-maintenance-boot.img` under `inputs/`.
@@ -73,7 +74,7 @@ Stage private host inputs outside the checkout. With `--prebuilt` add zstd/libzs
 
 ---
 
-The host prefers read-only capture of `persist.tar`, SoC attributes and `rom.tar`. Only a missing ROM archive calls for local aliases in `firmware/vendor/piano/sensors/` (`sns_reg.conf`, `config/` and `odm-config/`). The OS3.0.303.0.WPYCNXM pins cover 66 ODM and vendor records, including plural `/odm/etc/sensors/config/json.lst` and `sns_reg_config`. Local installation requires a bound cache or pinned capture. [Independent host repair](INSTALL.en.md#upgrade) works with an unchanged boot payload. Live lux, actual brightness response and automatic rotation await v2.0.0 tablet tests. Lux alone cannot establish backlight adjustment.
+The host prefers read-only capture of `persist.tar`, SoC attributes and `rom.tar`. Only a missing ROM archive calls for local aliases in `firmware/vendor/piano/sensors/` (`sns_reg.conf`, `config/` and `odm-config/`). The OS3.0.303.0.WPYCNXM pins cover 66 ODM and vendor records, including plural `/odm/etc/sensors/config/json.lst` and `sns_reg_config`. Local installation needs a bound cache or validated live archive. [Independent host repair](INSTALL.en.md#upgrade) works with an unchanged boot payload. On OS4 the owner confirmed live lux, automatic brightness and four-way gravity rotation that pauses with the keyboard cover attached.
 
 ## 3. Pure Linux Build
 
@@ -91,7 +92,7 @@ Host fresh and reinstall operations are preview-only. Never execute plan fragmen
 ## 5. Daily use
 
 - **Switch systems** by choosing Android during the UniXNU countdown for one boot. PianoStatus can request Android A or Fastboot after confirmation. If a restart is cancelled or fails, reopen the panel. If Next Boot still shows a target, select Cancel and verify clearance. Rollback after an immediate error can itself fail.
-- **Check for updates.** PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main for versions and notes only. Automatic attempts on opening the panel are at least 86,400 seconds apart. Manual checks are available. The tablet installer separately checks release assets. Apple Software Update is unsupported. The new panel awaits device verification on Darwin.
+- **Check for updates.** PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main for versions and notes only. Automatic attempts on opening the panel are at least 86,400 seconds apart. Manual checks are available. The tablet installer separately checks release assets. Apple Software Update is unsupported. Five signed suites passed on macOS 27.3, including English and Chinese UI tests at 1× and 2×. Both changelogs returned HTTP 200.
 - **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
 - **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing. Inspect `metal_test` and `storage_bench` in `hardware-diag --json --bench` even on exit 0.
 - **Wi-Fi power saving** defaults to `sm8750-wifi-ps=1`. Check the runtime setting with `sysctl machdep.sm8750_wifi_ps`.
@@ -132,6 +133,8 @@ Both adapters entered MiPPS 2:1 on a private build with explicit `piano-power-cp
 ### Camera and light checks
 
 `sm8750-camera=5` · `sm8750-torch=2` · `hardware-diag --json`
+
+Internal camera capture remains unverified on hardware for this release. Record flash status separately from preview results.
 
 - `piano-torch status`
 - `piano-torch on MA SECONDS` (10–100 mA / 10 mA, 1–300 s)

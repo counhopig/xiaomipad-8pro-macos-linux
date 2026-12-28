@@ -3,7 +3,7 @@
 `sm8750-rotate=1` observes, level 2 rotates the display and level 3 also requests touch rotation. Desktop seeds `sm8750-sensors=4 sm8750-rotate=3 piano-touch-flip=2 piano-touch-rotate=1`. Without a touch-rotation argument the receiver defaults to 0. Keep BOE Y correction separate from rotating coordinates. Check rotation lock, cover attachment and lid state before diagnosing inactivity.
 
 The kernel uses `AutoStream` in `Sm8750Sensors` to manage the sensor streams. It reports
-ambient light in lux when the display is on, the lid is open and an ALS client is active. A lux reading alone cannot establish automatic brightness. Live ALS, four-way rotation and touch alignment await v2.0.0 tablet verification. See the [owner pack](../Sm8750Sensors/README.md).
+ambient light in lux when the display is on, the lid is open and an ALS client is active. A lux reading alone cannot establish automatic brightness. On the BOE OS4 desktop the owner verified actual brightness changes, four-way gravity rotation and the pause with the cover attached. Check touch alignment separately. See the [owner pack](../Sm8750Sensors/README.md).
 
 | File | What | Used by |
 |---|---|---|

@@ -54,7 +54,7 @@ python3 tools/pr-check --base "$base" --review --pr-body "$BODY" > "$PACKET"
 
 无论界面语言，PianoStatus 都从 `main` 依次读取原始 `CHANGELOG.md` 和 `CHANGELOG.en.md`。等发布资产就绪再同步公开版本。在同一发布变更中设置数字版 `VERSION`，两份日志各加唯一可见的 `## X.Y.Z` 和非空正文。主版本不能为零，保留历史，每份不超过 1 MiB、512 个索引章节。保留 `docs/INSTALL.md#升级` 和 `docs/INSTALL.en.md#upgrade`。精确提交、规范标签 `vX.Y.Z`、清单和产物须一致。提交改变后重新构建。RC 标签不会切换到单独的更新通道。
 
-用两份真实文件覆盖翻译齐全、单侧陈旧和不可用。发布 2.0.0 时核对 1.4.0 提示新版、2.0.0 为当前、后续版本为超前。`userland/menubar/tests/changelog_test.c` 的八条目条件在第九条加入后会跳过原有超前用例，需明确核查覆盖。设备、构建、路径和缺口与主机测试分开记录。
+用两份真实文件覆盖翻译齐全、单侧陈旧和不可用。发布 2.0.0 时核对 1.4.0 和 2.0.0-rc1 均提示新版、2.0.0 为当前、后续版本为超前。`userland/menubar/tests/changelog_test.c` 的八条目条件在第九条加入后会跳过原有超前用例，需明确核查覆盖。设备、构建、路径和缺口与主机测试分开记录。
 
 ### 分层命名规范
 

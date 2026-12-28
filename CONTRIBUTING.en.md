@@ -54,7 +54,7 @@ For `main`, PRs on opened, synchronize, reopened and edited check the PR head an
 
 PianoStatus fetches raw `CHANGELOG.md` then `CHANGELOG.en.md` from `main` regardless of locale. Coordinate publication with asset availability. In the same release change, set numeric `VERSION` and add one visible, unique `## X.Y.Z` with a nonempty body in each language. Use a nonzero major, keep history and stay within 1 MiB and 512 indexed sections per file. Preserve `docs/INSTALL.md#升级` and `docs/INSTALL.en.md#upgrade`. Match the exact commit, canonical `vX.Y.Z` tag, manifests and artifacts. Rebuild if the commit changes. An RC label does not select a separate update channel.
 
-Check both real files with complete, stale and unavailable translations. At 2.0.0, verify that 1.4.0 sees a newer version, 2.0.0 is current and a later version is ahead. The eight-entry condition in `userland/menubar/tests/changelog_test.c` skips the old ahead case on entry nine. Verify coverage explicitly. Record the device, build, route and gaps separately from host tests.
+Check both real files with complete, stale and unavailable translations. At 2.0.0, verify that 1.4.0 and 2.0.0-rc1 both see a newer version, 2.0.0 is current and a later version is ahead. The eight-entry condition in `userland/menubar/tests/changelog_test.c` skips the old ahead case on entry nine. Verify coverage explicitly. Record the device, build, route and gaps separately from host tests.
 
 ### Naming
 
