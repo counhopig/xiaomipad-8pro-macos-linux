@@ -103,6 +103,11 @@ class ScreenLock(unittest.TestCase):
         self.assertFalse([p for p, (v, *_) in entries.items() if isinstance(v, dict) and 'mcx_settings' in v])
         self.assertFalse([p for p, (v, *_) in entries.items() if isinstance(v, dict) and 'mcx_flags' in v])
 
+    def test_airdrop_pairing_codes_are_off_unless_the_user_set_them(self):
+        links = (Path(__file__).resolve().parents[2] / 'image/project-links.sh').read_text()
+        self.assertIn('if airdrop_missing "$airdrop.plist"; then', links)
+        self.assertIn('/usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false', links)
+
     def test_lock_delay_is_the_keybags(self):
         # The keybag's configuration carries the grace period; the seed forces none of loginwindow's defaults.
         for auto in (True, False):

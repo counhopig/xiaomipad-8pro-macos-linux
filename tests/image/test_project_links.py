@@ -104,7 +104,10 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         (tmp / 'launchctl').write_text(LAUNCHCTL)
         (tmp / 'plistbuddy.py').write_text(PLISTBUDDY)
         (tmp / 'plistbuddy').write_text(f'#!/bin/sh\nexec {sys.executable} {tmp / "plistbuddy.py"} "$@"\n')
-        (tmp / 'defaults').write_text('#!/bin/sh\nprintf \'defaults %s\\n\' "$*" >> "$STATE/calls"\ncase $1 in read) exit 1 ;; *) exit 0 ;; esac\n')
+        (tmp / 'defaults').write_text(
+            '#!/bin/sh\nprintf \'defaults %s\\n\' "$*" >> "$STATE/calls"\n'
+            '[ "$1" != read ]\n'
+        )
         for tool in ('launchctl', 'plistbuddy', 'defaults'):
             (tmp / tool).chmod(0o755)
         (tmp / 'relocated').write_text('')
@@ -117,6 +120,9 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
 
         text = SCRIPT.read_text()
         for old, new in [
+            ('/private/var/db/.AppleSetupDone', tmp / 'setup-done'),
+            ('/Library/Managed Preferences', tmp / 'managed'),
+            ('/Library/Preferences/com.apple.Sharing', tmp / 'com.apple.Sharing'),
             ('/bin/launchctl', tmp / 'launchctl'),
             ('/usr/libexec/PlistBuddy', tmp / 'plistbuddy'),
             ('/usr/bin/defaults', tmp / 'defaults'),
@@ -142,6 +148,8 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
             capture_output=True,
             check=True,
         )
+        pages = tmp / 'managed/com.apple.SetupAssistant.managed.plist'
+        assert not pages.exists()
         written = {int(f.name.split('.')[1]): plistlib.loads(f.read_bytes()) for f in db.glob('disabled.*.plist')}
         return (
             (state / 'calls').read_text().splitlines(),
@@ -151,7 +159,185 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         )
 
 
+class PairingPreference(unittest.TestCase):
+    def check_boot(self, contents, *, write=False, error=None, unreadable=False, dangling=False):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            domain = root / 'com.apple.Sharing'
+            plist = root / 'com.apple.Sharing.plist'
+            if contents is not None:
+                plist.write_bytes(contents)
+                if unreadable:
+                    plist.chmod(0)
+            if dangling:
+                plist.symlink_to('missing')
+            # Model plutil's binary/XML conversion and defaults' write on actual files.
+            tool = root / 'tool'
+            tool.write_text(f'#!{sys.executable}\n' + r'''
+import plistlib, sys
+from pathlib import Path
+args = sys.argv[1:]
+if args[0] == '-convert':
+    assert args[:-1] == ['-convert', 'xml1', '-o', '-', '--']
+    path = Path(args[-1])
+    if Path('error').exists():
+        print(Path('error').read_text(), file=sys.stderr)
+        sys.exit(1)
+    if path.stat().st_mode & 0o444 == 0:
+        sys.exit('Permission denied')
+    sys.stdout.buffer.write(plistlib.dumps(plistlib.loads(path.read_bytes())))
+elif args[0] == '--nonet':
+    import xml.etree.ElementTree as ET
+    assert args == ['--nonet', '--xpath', 'count(/plist/dict[not(key="PINPairingAirDrop")])', '-']
+    root_el = ET.fromstring(sys.stdin.buffer.read())
+    count = 0
+    if root_el.tag == 'plist':
+        for child in root_el:
+            if child.tag == 'dict' and not any(k.tag == 'key' and k.text == 'PINPairingAirDrop' for k in child):
+                count += 1
+    print(count)
+else:
+    Path('writes').write_text(' '.join(args))
+    assert args == ['write', str(Path.cwd() / 'com.apple.Sharing'), 'PINPairingAirDrop', '-bool', 'false']
+    path = Path(args[1] + '.plist')
+    data = plistlib.loads(path.read_bytes()) if path.exists() else {}
+    data['PINPairingAirDrop'] = False
+    path.write_bytes(plistlib.dumps(data))
+''')
+            tool.chmod(0o755)
+            if error is not None:
+                (root / 'error').write_text(error.replace('DOMAIN', str(domain)))
+            script = SCRIPT.read_text()
+            script = script[script.index('airdrop_missing()'):script.index('bt=/Library/Preferences')]
+            script = script.replace('/Library/Preferences/com.apple.Sharing', str(domain))
+            script = script.replace('/usr/bin/plutil', str(tool)).replace('/usr/bin/defaults', str(tool))
+            if not Path('/usr/bin/xmllint').exists():
+                script = script.replace('/usr/bin/xmllint', str(tool))
+            try:
+                before = plist.lstat() if contents is not None or dangling else None
+                subprocess.run(['sh', '-uc', script], cwd=root, check=True, capture_output=True)
+                self.assertEqual((root / 'writes').exists(), write)
+                if write:
+                    expected = plistlib.loads(contents) if contents else {}
+                    self.assertEqual(plistlib.loads(plist.read_bytes()), dict(expected, PINPairingAirDrop=False))
+                else:
+                    self.assertEqual(plist.lstat().st_ino, before.st_ino)
+                    self.assertEqual(plist.lstat().st_mtime_ns, before.st_mtime_ns)
+                    self.assertEqual(plist.lstat().st_mode, before.st_mode)
+            finally:
+                if unreadable:
+                    plist.chmod(0o600)
+            if dangling:
+                self.assertTrue(plist.is_symlink())
+                self.assertFalse((root / 'missing').exists())
+            elif not write:
+                self.assertEqual(plist.read_bytes(), contents)
+
+    def test_absent_file_and_missing_top_level_key(self):
+        self.check_boot(None, write=True)
+        for fmt in (plistlib.FMT_XML, plistlib.FMT_BINARY):
+            self.check_boot(plistlib.dumps({'Other': {'PINPairingAirDrop': True}}, fmt=fmt), write=True)
+
+    def test_explicit_value_and_non_dictionary_are_untouched(self):
+        for data in ({'PINPairingAirDrop': True}, {'PINPairingAirDrop': False}, ['unrelated']):
+            self.check_boot(plistlib.dumps(data, fmt=plistlib.FMT_BINARY))
+        self.check_boot(None, dangling=True)
+
+    def test_airdrop_read_errors_preserve_preferences(self):
+        self.check_boot(plistlib.dumps({'Other': True}), unreadable=True)
+        self.check_boot(b'<plist><dict><key>Other')
+        hint = 'The domain/default pair of (DOMAIN, PINPairingAirDrop) does not exist'
+        for error in ('Permission denied', 'Input/output error', '', hint, 'Permission denied\n' + hint,
+                      'Malformed plist\n' + hint, hint + '\nInput/output error'):
+            with self.subTest(error=error):
+                self.check_boot(plistlib.dumps({'Other': True}), error=error)
+
+
+@unittest.skipUnless(shutil.which('ruby'), 'requires host Ruby with Fiddle for Darwin file flag simulation')
+class SetupPolicy(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.pages = self.root / 'com.apple.SetupAssistant.managed.plist'
+
+    def install(self, fail=None, before_lock='', before_open='', owner='Process.euid'):
+        script = SCRIPT.read_text().split('install_setup_pages() (', 1)[1].split('\n)\n', 1)[0]
+        script = script.replace('/Library/Managed Preferences', str(self.root))
+        script = script.replace('/usr/bin/ruby', shutil.which('ruby')).replace('st.uid == 0', 'st.uid == ' + owner)
+        # Simulate RENAME_EXCL with a no-clobber link. Exercise Fiddle and the
+        # actual verified descriptor by substituting fchmod(0444) for fchflags.
+        publish = next(line for line in script.splitlines() if line.startswith('publish = '))
+        script = script.replace(publish, 'publish = ->(src, dst, flags) { raise unless flags == 4; '
+                                         'File.link(src, dst); File.unlink(src); 0 }')
+        script = script.replace("['fchflags']", "['fchmod']").replace('UF_IMMUTABLE = 0x02', 'UF_IMMUTABLE = 0444')
+        script = script.replace('File.open(path,', before_open + '\nFile.open(path,')
+        script = script.replace("  raise SystemCallError.new('fchflags'", before_lock + "\n  raise SystemCallError.new('fchflags'")
+        if fail == 'write':
+            script = script.replace('tmp.write(policy)', 'tmp.write("partial")')
+        if fail == 'concurrent':
+            script = script.replace('original = tmp.stat', 'original = tmp.stat\n      File.write(path, "winner")')
+        if fail == 'lock':
+            script = script.replace('lock.call(file.fileno, UF_IMMUTABLE)', 'lock.call(-1, UF_IMMUTABLE)')
+        result = subprocess.run(['sh', '-uc', script], capture_output=True, text=True, cwd=self.root)
+        self.assertEqual(bool(result.returncode), bool(fail), result.stderr)
+        self.assertEqual(list(self.root.glob('*.plist.*')), [])
+
+    def test_setup_install_retries(self):
+        self.install(fail='write')
+        self.assertFalse(self.pages.exists())
+        self.install(fail='lock')
+        self.assertEqual(plistlib.loads(self.pages.read_bytes()), {'SkipSetupItems': ['All']})
+        inode = self.pages.stat().st_ino
+        self.assertEqual(self.pages.stat().st_mode & 0o777, 0o644)
+        self.install()
+        self.assertEqual(self.pages.stat().st_ino, inode)
+        self.assertEqual(self.pages.stat().st_mode & 0o777, 0o444)
+
+    def test_concurrent_creator_wins_without_replacement(self):
+        self.install(fail='concurrent')
+        self.assertEqual(self.pages.read_bytes(), b'winner')
+        self.assertTrue(self.pages.stat().st_mode & 0o200)
+
+    def test_swap_before_fchflags_only_locks_the_verified_descriptor(self):
+        self.install(before_lock='File.rename(path, "owned"); File.write(path, "foreign")')
+        self.assertEqual(self.pages.read_bytes(), b'foreign')
+        self.assertTrue(self.pages.stat().st_mode & 0o200)
+        owned = self.root / 'owned'
+        self.assertEqual(plistlib.loads(owned.read_bytes()), {'SkipSetupItems': ['All']})
+        self.assertEqual(owned.stat().st_mode & 0o777, 0o444)
+
+    def test_swap_before_open_does_not_lock_a_byte_identical_replacement(self):
+        self.install(before_open='File.rename(path, "owned"); File.write(path, policy); File.chmod(0644, path)')
+        self.assertTrue(self.pages.stat().st_mode & 0o200)
+        self.assertTrue((self.root / 'owned').stat().st_mode & 0o200)
+
+    def test_preserves_other_policies_links_and_unverified_owners(self):
+        other = plistlib.dumps({'SkipSetupItems': ['Siri'], 'OtherPolicy': True})
+        self.pages.write_bytes(other)
+        self.pages.chmod(0o644)
+        self.install()
+        self.assertEqual(self.pages.read_bytes(), other)
+        self.assertEqual(self.pages.stat().st_mode & 0o777, 0o644)
+        self.pages.unlink()
+        self.install(fail='lock')
+        self.install(owner='Process.euid + 1')
+        self.assertTrue(self.pages.stat().st_mode & 0o200)
+        alias = self.root / 'alias'
+        alias.hardlink_to(self.pages)
+        self.install()
+        self.assertTrue(alias.stat().st_mode & 0o200)
+        self.pages.unlink()
+        self.pages.symlink_to(alias)
+        self.install()
+        self.assertTrue(self.pages.is_symlink() and alias.stat().st_mode & 0o200)
+
+
 class DisabledJobs(unittest.TestCase):
+    def test_setup_pending_keeps_managed_preferences_absent(self):
+        calls, *_ = run([])
+        self.assertTrue(any(c.endswith('/com.apple.Sharing PINPairingAirDrop -bool false') for c in calls))
+
     def test_screen_sharing_offers_no_high_performance_mode(self):
         calls, _, _, _ = run([])
         self.assertIn('defaults write /Library/Preferences/com.apple.ScreenSharingServer hostSettings -dict-add '
@@ -513,6 +699,7 @@ class DataTemplate(unittest.TestCase):
                 (tmp / tool).chmod(0o755)
             text = SCRIPT.read_text()
             for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/usr/bin/defaults', 'true'),
+                             ('/private/var/db/.AppleSetupDone', tmp / 'no-setup'),
                              ('/usr/bin/sw_vers', tmp / 'sw_vers'), ('/usr/bin/ditto "$template', str(tmp / 'ditto') + ' "$template'),
                              ('/System/Library/Sandbox/rootless.conf', tmp / 'rootless.conf'),
                              ('/System/Library/Templates/Data', tmp / 'template'),

@@ -142,6 +142,78 @@ for job in $listed; do
     done
 done
 echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"
+# macOS clears managed preferences on boot. Install only after initial setup.
+# 26C62 ships /usr/bin/ruby and Ruby.framework 2.6 with Fiddle. Install
+# before setting uchg since Darwin can reject renaming an immutable file.
+install_setup_pages() (
+    pages='/Library/Managed Preferences/com.apple.SetupAssistant.managed.plist'
+    /bin/mkdir -p "${pages%/*}" || exit 1
+    /usr/bin/ruby --disable-gems - "$pages" <<'RUBY'
+require 'fiddle'
+path = ARGV.fetch(0)
+policy = '<plist version="1.0"><dict><key>SkipSetupItems</key><array><string>All</string></array></dict></plist>' + "\n"
+# Darwin sys/stdio.h and sys/stat.h
+RENAME_EXCL = 0x04
+UF_IMMUTABLE = 0x02
+int = Fiddle::TYPE_INT
+ptr = Fiddle::TYPE_VOIDP
+publish = Fiddle::Function.new(Fiddle::Handle::DEFAULT['renamex_np'], [ptr, ptr, int], int)
+lock = Fiddle::Function.new(Fiddle::Handle::DEFAULT['fchflags'], [int, int], int)
+
+begin
+  original = File.lstat(path)
+  exit unless original.file?
+rescue Errno::ENOENT
+  # Publish without replacing a concurrent policy or leaving a second hard
+  # link behind on interruption. A failed fchflags can be retried next boot.
+  staged = "#{path}.#{$$}.#{rand(1 << 64)}"
+  File.open(staged, File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, 0644) do |tmp|
+    begin
+      tmp.chmod(0644)
+      raise IOError unless tmp.write(policy) == policy.bytesize
+      tmp.fsync
+      original = tmp.stat
+      unless publish.call(staged, path, RENAME_EXCL).zero?
+        raise SystemCallError.new('renamex_np', Fiddle.last_error)
+      end
+    ensure
+      File.unlink(staged) if File.identical?(tmp, staged)
+    end
+  end
+end
+
+File.open(path, File::RDONLY | File::NOFOLLOW | File::NONBLOCK) do |file|
+  st = file.stat
+  next unless st.file? && st.dev == original.dev && st.ino == original.ino
+  next unless file.read(policy.bytesize + 1) == policy
+  st = file.stat
+  next unless st.uid == 0 && st.nlink == 1 && (st.mode & 07777) == 0644 && st.size == policy.bytesize
+  raise SystemCallError.new('fchflags', Fiddle.last_error) unless lock.call(file.fileno, UF_IMMUTABLE).zero?
+end
+RUBY
+)
+[ ! -e /private/var/db/.AppleSetupDone ] || install_setup_pages ||
+    printf 'project-links: could not retain Setup Assistant preferences\n' >&2
+
+# Use a successful parse of the entire dictionary. A failed defaults lookup
+# can report a missing key even when the file was inaccessible or malformed.
+airdrop_missing() {
+    if [ ! -e "$1" ]; then
+        # A failed shell test alone cannot distinguish ENOENT from EACCES/EIO.
+        /usr/bin/perl -e 'exit(!lstat($ARGV[0]) && $!{ENOENT} ? 0 : 1)' "$1"
+        return
+    fi
+    [ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+    xml=$(/usr/bin/plutil -convert xml1 -o - -- "$1" 2>&1) || return 1
+    missing=$(printf '%s\n' "$xml" | /usr/bin/xmllint --nonet --xpath 'count(/plist/dict[not(key="PINPairingAirDrop")])' - 2>&1) ||
+        return 1
+    [ "$missing" = 1 ]
+}
+airdrop=/Library/Preferences/com.apple.Sharing
+if airdrop_missing "$airdrop.plist"; then
+    /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false &&
+        printf 'project-links: %s PINPairingAirDrop\n' "$airdrop"
+fi
 bt=/Library/Preferences/com.apple.MobileBluetooth.debug
 /usr/bin/defaults read "$bt" ScanEnhancements 2>/dev/null | /usr/bin/grep -q DisableScanEnhancements &&
     /usr/bin/defaults delete "$bt" ScanEnhancements && printf 'project-links: %s ScanEnhancements removed\n' "$bt"
