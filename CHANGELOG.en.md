@@ -5,6 +5,17 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.1.1
+
+2026-12-29 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+- **Fresh tablet installation (PR #31, fixes #27)**. `/init` keeps `umask 077` while each APFS `volume_job` uses `umask 022`. Overlays include explicit `root:root 0755` parents. Data extraction uses `tar --no-overwrite-dir` to preserve template directory modes and ownership.
+- **Offline revision**. The installer packages the revision and exports `PROJECT_REVISION`, with `release-identity.json` as a fallback without `git`. Online installation still downloads release and Apple assets.
+- **Stock firmware**. After confirmed Virtual A/B merge on HyperOS `4.0.6.0.XPYCNXM`, the `super` LP parser accepts `UPDATED` (`0x4` or `0x5` with read-only), empty `cow` groups and zero-extent `*-cow` placeholders. It still rejects allocated snapshots.
+- **Bilingual documentation**. Guides and subsystem READMEs cover two-pipe QSEED4 scaling, cold-wake LUT replay, the three-tab Liquid Glass PianoStatus panel and the lack of Find My Mac and FileVault support without a SEP. They correct bundle rules derived from `VERSION` and the read-only `inspect` example and separate verification records by release.
+- **[In-place upgrade](docs/INSTALL.en.md#upgrade)**. Back up both systems independently before upgrading from 2.1.0, 2.0.0 or 1.4.0. On the same `26C62` build with matching System/Preboot and boot hook and no system replacement, updating the ESP preserves macOS and Android user data and the LUN0 layout. Inspect older installations without a matching scan on the host first.
+- **Verification**. The #27 fixes passed live read-only HyperOS 4.0.6.0 RAM and ARM64 kernel tmpfs checks. Destructive tablet installation, reinstall, Android restore, physical CSOT `42-02-0a`, visual checks after scaled cold wake, internal camera capture and end-to-end `piano` AirDrop remain unverified.
+
 ## 2.1.0
 
 2026-12-28 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

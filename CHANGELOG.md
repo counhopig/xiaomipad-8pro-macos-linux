@@ -5,6 +5,17 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.1.1
+
+2026-12-29 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+- **平板新装（PR #31，修复 #27）**。`/init` 保持 `umask 077`，APFS `volume_job` 改用 `umask 022`。覆盖包显式写入 `root:root 0755` 父目录，Data 解包用 `tar --no-overwrite-dir` 保留模板目录权限和属主。
+- **离线提交号**。安装器打包提交号并导出 `PROJECT_REVISION`，可从 `release-identity.json` 回读，无需 `git`。在线安装仍需下载发布资产和 Apple 文件。
+- **原厂固件**。确认 HyperOS `4.0.6.0.XPYCNXM` 的 Virtual A/B 合并完成后，`super` LP 解析接受 `UPDATED`（`0x4` 或含只读位的 `0x5`）、空 `cow` 组和零 extent 的 `*-cow` 占位。仍拒绝已分配空间的快照。
+- **双语文档**。指南与子系统说明补充双路 QSEED4、冷唤醒 LUT 重载、三页 Liquid Glass PianoStatus 和无 SEP 时不支持查找我的 Mac 与 FileVault 的限制。修正从 `VERSION` 派生包版本的规则和只读 `inspect` 示例，按版本区分验证记录。
+- **[原地升级](docs/INSTALL.md#升级)**。从 2.1.0、2.0.0 或 1.4.0 升级前独立备份两套系统。同为 `26C62`、System/Preboot 和引导钩子匹配且无需替换系统时，更新 ESP 即可保留 macOS 用户数据、Android 用户数据和 LUN0 布局。旧安装缺少匹配扫描时先用主机检查。
+- **验证范围**。#27 通过 HyperOS 4.0.6.0 真机只读 RAM 与 ARM64 内核 tmpfs 检查。平板擦盘新装、重装、恢复 Android、CSOT `42-02-0a` 实机、缩放冷唤醒目视检查、内置相机采集和 `piano` 端到端 AirDrop 仍待验证。
+
 ## 2.1.0
 
 2026-12-28 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
