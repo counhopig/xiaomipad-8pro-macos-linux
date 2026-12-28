@@ -94,7 +94,6 @@ static PianoStatusPrefs defaultStatusPrefs(void) {
     p.showPanelNetwork = YES;
     p.showPanelPower = YES;
     p.showPanelBootSwitch = YES;
-    p.expandAllDetails = NO;
     p.refreshIntervalSec = 2.0;
     return p;
 }
@@ -111,7 +110,6 @@ static NSDictionary<NSString *, id> *defaultPrefsDictionary(void) {
         kPrefShowPanelNetwork:    @YES,
         kPrefShowPanelPower:      @YES,
         kPrefShowPanelBootSwitch: @YES,
-        kPrefExpandAllDetails:    @NO,
         kPrefRefreshIntervalSec:  @(2.0),
     };
 }
@@ -128,7 +126,6 @@ static PianoStatusPrefs loadStatusPrefs(NSUserDefaults *d) {
     p.showPanelNetwork = [d boolForKey:kPrefShowPanelNetwork];
     p.showPanelPower = [d boolForKey:kPrefShowPanelPower];
     p.showPanelBootSwitch = [d boolForKey:kPrefShowPanelBootSwitch];
-    p.expandAllDetails = [d boolForKey:kPrefExpandAllDetails];
     p.refreshIntervalSec = piano_clamp_refresh_interval([d doubleForKey:kPrefRefreshIntervalSec]);
     return p;
 }
@@ -144,7 +141,6 @@ static void saveStatusPrefs(NSUserDefaults *d, PianoStatusPrefs p) {
     [d setBool:p.showPanelNetwork forKey:kPrefShowPanelNetwork];
     [d setBool:p.showPanelPower forKey:kPrefShowPanelPower];
     [d setBool:p.showPanelBootSwitch forKey:kPrefShowPanelBootSwitch];
-    [d setBool:p.expandAllDetails forKey:kPrefExpandAllDetails];
     [d setDouble:piano_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
 }
 
@@ -199,7 +195,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     NSTimer *_launchOpenTimer;
     unsigned _launchOpenStepsLeft;
     BOOL _launchOpenCustomize;
-    BOOL _launchOpenExpanded;
+    PianoPopoverTab _launchTab;
     NSTimer *_idleTimer;
     double _idleTimerInterval;
     NSTimer *_popoverTimer;
@@ -274,14 +270,16 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     BOOL openMenu = [defaults boolForKey:@"OpenMenuAtLaunch"];
     BOOL openCust = [defaults boolForKey:@"OpenCustomizeAtLaunch"];
     BOOL openExpanded = [defaults boolForKey:@"OpenExpandedAtLaunch"];
+    NSString *tab = ([defaults stringForKey:@"OpenTabAtLaunch"] ?: [defaults stringForKey:@"OpenTab"]).lowercaseString;
     BOOL openAbout = [defaults boolForKey:@"OpenAboutAtLaunch"];
     if (openAbout) {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self showAbout:nil];
         });
-    } else if (openMenu || openCust || openExpanded) {
+    } else if (openMenu || openCust || openExpanded || tab.length) {
         _launchOpenCustomize = openCust;
-        _launchOpenExpanded = openExpanded;
+        _launchTab = [tab isEqual:@"power"] ? PianoPopoverTabPower :
+            ([tab isEqual:@"hardware"] || (!tab.length && openExpanded)) ? PianoPopoverTabHardware : PianoPopoverTabOverview;
         _launchOpenStepsLeft = 12;
         _launchOpenTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                             target:self
@@ -375,6 +373,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                          keyEquivalent:@""];
     _aboutMenuItem.target = self;
     [self.adminMenu addItem:_aboutMenuItem];
+    NSMenuItem *project = [[NSMenuItem alloc] initWithTitle:L(@"admin.project")
+        action:@selector(openProject:) keyEquivalent:@""];
+    project.target = self;
+    [self.adminMenu addItem:project];
 
     [self.adminMenu addItem:[NSMenuItem separatorItem]];
 
@@ -725,7 +727,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     uint64_t epoch = _epoch, generation = _intent.generation;
     uint64_t mailboxRequest = open ? ++_mailboxGeneration : 0;
     PianoStatusPrefs prefs = _prefs;
-    prefs.expandAllDetails = _popoverController.expandAllDetails;
+    // Hardware includes interface details even when Overview hides the network card.
+    if (open) prefs.showPanelNetwork = YES;
     double now = NSProcessInfo.processInfo.systemUptime;
     // Limited-power notifications can miss a raw reconnect under reserve.
     // The slowest selectable awake interval is also the hidden-power fallback.
@@ -734,10 +737,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _forcePower = NO;
     dispatch_async(_collector, ^{
         PianoMetricsCollector *metrics = self->_metrics;
-        BOOL compute = open && prefs.showPanelCompute;
-        PianoCpuSample cpu = compute || prefs.showCpu ? [metrics sampleCpu] : (PianoCpuSample){0};
-        PianoMemSample mem = compute || prefs.showMemory ? [metrics sampleMemory] : (PianoMemSample){0};
-        PianoNetSample net = (open && prefs.showPanelNetwork) || prefs.showBarNetwork
+        PianoCpuSample cpu = open || prefs.showCpu ? [metrics sampleCpu] : (PianoCpuSample){0};
+        PianoMemSample mem = open || prefs.showMemory ? [metrics sampleMemory] : (PianoMemSample){0};
+        PianoNetSample net = open || prefs.showBarNetwork
             ? [metrics sampleNetwork] : (PianoNetSample){0};
         PianoMenuDetails details = open ? [metrics sampleMenuDetailsForPrimaryInterface:net.primaryInterface
                                                                                  prefs:prefs] : (PianoMenuDetails){0};
@@ -833,9 +835,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     self.popover.behavior = NSPopoverBehaviorApplicationDefined;
     self.popover.animates = NO;
     (void)_popoverController.view;
-    if (_launchOpenExpanded) {
-        _popoverController.expandAllDetails = YES;
-    }
+    _popoverController.selectedTab = _launchTab;
     _popoverController.customizeMode = _launchOpenCustomize;
     if (!self.popover.shown) {
         [self presentPopoverRelativeToButton:btn];
@@ -919,6 +919,11 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     PianoStatusPrefs defs = defaultStatusPrefs();
     [_popoverController setPrefs:defs];
     [self applyUpdatedPrefs:defs];
+}
+
+- (void)openProject:(id)sender {
+    (void)sender;
+    [self popoverRequestOpenProjectURL];
 }
 
 - (void)popoverRequestOpenProjectURL {

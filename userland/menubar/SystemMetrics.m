@@ -411,8 +411,7 @@ static io_service_t service(io_service_t *slot, const char *name) {
 
 - (PianoMenuDetails)sampleMenuDetailsForPrimaryInterface:(const char *)primaryIf prefs:(PianoStatusPrefs)prefs {
     PianoMenuDetails out = {0};
-    io_service_t thermal = prefs.showPanelCompute || prefs.showPanelPower
-        ? service(&_thermal, "Sm8750Thermal") : IO_OBJECT_NULL;
+    io_service_t thermal = service(&_thermal, "Sm8750Thermal");
     if (thermal) {
         for (unsigned d = 0; d < 2; ++d) {
             char curKey[32], maxKey[32], ceilKey[32], hotKey[32];
@@ -466,35 +465,32 @@ static io_service_t service(io_service_t *slot, const char *name) {
     }
 
     // Governor.h domain 0 is Perf, domain 1 is Prime. Preserve holes.
-    if (prefs.showPanelCompute) {
-        double loads[3] = {0};
-        if (getloadavg(loads, 3) >= 3) {
-            out.loadValid = YES;
-            out.load1m = loads[0];
-            out.load5m = loads[1];
-            out.load15m = loads[2];
-        }
-
-        struct xsw_usage xsw = {0};
-        size_t xswSize = sizeof(xsw);
-        if (sysctlbyname("vm.swapusage", &xsw, &xswSize, NULL, 0) == 0 && xswSize >= sizeof(xsw)) {
-            out.swapValid = YES;
-            out.swapUsedBytes = xsw.xsu_used;
-            out.swapTotalBytes = xsw.xsu_total;
-        }
-
-        int pressure = 0;
-        if (readSysctlInt("kern.memorystatus_vm_pressure_level", &pressure) &&
-            (pressure == 1 || pressure == 2 || pressure == 4)) {
-            out.pressureValid = YES;
-            out.pressureLevel = pressure;
-        }
-
+    double loads[3] = {0};
+    if (getloadavg(loads, 3) >= 3) {
+        out.loadValid = YES;
+        out.load1m = loads[0];
+        out.load5m = loads[1];
+        out.load15m = loads[2];
     }
-    if (prefs.showPanelNetwork && prefs.expandAllDetails)
+
+    struct xsw_usage xsw = {0};
+    size_t xswSize = sizeof(xsw);
+    if (sysctlbyname("vm.swapusage", &xsw, &xswSize, NULL, 0) == 0 && xswSize >= sizeof(xsw)) {
+        out.swapValid = YES;
+        out.swapUsedBytes = xsw.xsu_used;
+        out.swapTotalBytes = xsw.xsu_total;
+    }
+
+    int pressure = 0;
+    if (readSysctlInt("kern.memorystatus_vm_pressure_level", &pressure) &&
+        (pressure == 1 || pressure == 2 || pressure == 4)) {
+        out.pressureValid = YES;
+        out.pressureLevel = pressure;
+    }
+
+    if (prefs.showPanelNetwork)
         [self sampleIPv4AddressesInto:&out primaryInterface:primaryIf];
 
-    if (!prefs.expandAllDetails) return out;
     int gpuAvail = 0, gpuUser = 0, gpuIrq = 0;
     if (readSysctlInt("machdep.sm8750_gpu_max_available_mhz", &gpuAvail) && gpuAvail > 0) {
         out.gpuValid = YES;

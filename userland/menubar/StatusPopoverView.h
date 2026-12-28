@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Apple Control Center–style Bento popover view controller for PianoStatus:
-// Dashboard Mode with Progressive Disclosure ("Expand All Parameters") and
-// inline Customize Mode.
+// Tabbed Control Center and inline customization.
 #import <AppKit/AppKit.h>
 #import "StatusFormat.h"
 #import "StatusPrefs.h"
@@ -9,6 +7,12 @@
 #import "UpdateChecker.h"
 
 NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, PianoPopoverTab) {
+    PianoPopoverTabOverview = 0,
+    PianoPopoverTabPower = 1,
+    PianoPopoverTabHardware = 2
+};
 
 @class PianoStatusPopoverController;
 
@@ -28,7 +32,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property (nonatomic, weak, nullable) id<PianoStatusPopoverDelegate> delegate;
 @property (nonatomic, weak, nullable) NSPopover *owningPopover;
 @property (nonatomic, assign, getter=isCustomizeMode) BOOL customizeMode;
-@property (nonatomic, assign) BOOL expandAllDetails;
+@property (nonatomic, assign) PianoPopoverTab selectedTab;
 @property (nonatomic, assign) CGFloat maximumHeight;
 @property (nonatomic, assign) ChargeIntent chargeIntent;
 @property (nonatomic, assign) ChargeSetting savedCharge;

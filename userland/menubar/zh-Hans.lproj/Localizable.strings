@@ -1,10 +1,19 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-"header.expand.tip" = "展开 / 收起全部硬件与系统参数";
+"tab.overview" = "概览";
+"tab.power" = "供电";
+"tab.hardware" = "硬件";
+"panel.power.flow.title" = "实时功率流向";
+"panel.power.flow.input" = "外部输入";
+"panel.power.flow.battery" = "电池净功";
+"panel.power.flow.system" = "整机估算";
+"panel.power.net" = "净功 %@";
+"panel.hw.gfxSection" = "图形与显示";
+"panel.hw.computeSection" = "处理器与内存";
+"panel.hw.sysSection" = "系统与存储";
+"admin.project" = "在 GitHub 打开项目";
 "header.customize.tip" = "自定义菜单栏与详情面板";
 "header.more.tip" = "更多选项";
 "panel.empty.hint" = "已隐藏全部模块，点击右上角滑块开启";
-"panel.expand.more" = "展开全部参数";
-"panel.expand.less" = "收起详细参数";
 
 "panel.cpu.title" = "处理器";
 "panel.cpu.userSys" = "用户 %d%% · 系统 %d%%";
@@ -26,7 +35,6 @@
 "panel.net.wifi" = "Wi-Fi";
 "panel.net.cellular" = "蜂窝";
 "panel.net.offline" = "空闲";
-"panel.net.session" = "会话 ↓ %@ · ↑ %@";
 "panel.net.kv.iface" = "最活跃接口";
 "panel.net.kv.packets" = "累计报文";
 "panel.net.packets.val" = "收 %@ · 发 %@ · 错 %@";
@@ -56,12 +64,9 @@
 "panel.power.kv.input" = "外部输入";
 "panel.power.kv.proto" = "供电路径";
 "panel.power.kv.cell" = "电芯采样";
-"panel.power.kv.battSys" = "电池 / 整机";
 "panel.power.kv.thermal" = "温控调频";
-"panel.power.val.battSys" = "电池 %@ · 整机估算 %@";
 "panel.power.val.therm" = "CPU 策略温度 %@ · 上限 %@";
 
-"panel.hw.title" = "硬件与系统";
 "panel.hw.kv.gfx" = "图形处理器";
 "panel.hw.kv.ufs" = "显示与亮度";
 "panel.hw.kv.sys" = "运行时长";
@@ -110,12 +115,11 @@
 "cust.bar.netSingle" = "单行图标";
 "cust.bar.netDual" = "上下行双排";
 
-"cust.panel.section" = "详情面板模块";
+"cust.panel.section" = "概览模块";
 "cust.panel.compute" = "CPU 与内存";
 "cust.panel.network" = "实时网速";
 "cust.panel.power" = "电源与温控";
 "cust.panel.switch" = "多系统切换";
-"cust.panel.expandDefault" = "默认展开详情";
 
 "cust.refresh.section" = "刷新间隔";
 "cust.refresh.1s" = "1 秒";

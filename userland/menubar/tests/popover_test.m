@@ -8,9 +8,13 @@
 @interface ChargeRecorder : NSObject
 @property (nonatomic) unsigned calls, limit;
 @property (nonatomic) BOOL manual;
+@property (nonatomic) double interval;
 @end
 
 @implementation ChargeRecorder
+- (void)popoverDidUpdatePrefs:(PianoStatusPrefs)prefs {
+    _interval = prefs.refreshIntervalSec;
+}
 - (void)popoverRequestSetChargeLimit:(unsigned)limitPct manualBypass:(BOOL)bypass {
     ++_calls;
     _limit = limitPct;
@@ -25,6 +29,8 @@ static BOOL checkLocalization(void) {
     BOOL zh = [lang isEqual:@"zh-Hans"];
     assert([NSLocalizedString(@"mode.confirmed", nil) isEqual:(zh ? @"驱动设置 · %@" : @"Driver setting · %@")]);
     assert([NSLocalizedString(@"panel.switch.cancel", nil) isEqual:(zh ? @"取消" : @"Cancel")]);
+    assert([NSLocalizedString(@"panel.power.flow.system", nil) isEqual:(zh ? @"整机估算" : @"Est. system")]);
+    assert([NSLocalizedString(@"panel.net.kv.iface", nil) isEqual:(zh ? @"最活跃接口" : @"Most active")]);
     return zh;
 }
 
@@ -327,16 +333,95 @@ static void showSample(PianoStatusPopoverController *controller, PianoPowerSampl
         power:p thermalState:NSProcessInfoThermalStateNominal];
 }
 
+static void checkChargeCaption(PianoStatusPopoverController *controller, BOOL visible, NSString *expected) {
+    for (NSString *key in @[@"modeLabel", @"modeLabelDetail"]) {
+        NSTextField *label = [controller valueForKey:key];
+        NSButton *restore = [controller valueForKey:[key isEqual:@"modeLabel"] ? @"restoreCharge" : @"restoreChargeDetail"];
+        assert(label.hidden == !visible && NSHeight(label.frame) == (visible ? 16 : 0));
+        if (visible) assert(label.alignment == NSTextAlignmentLeft && NSMinX(label.frame) == 12);
+        assert([label.stringValue containsString:expected]);
+        CGFloat height = (visible ? 142 : 122) + (restore.hidden ? 0 : 30);
+        assert(NSHeight(label.superview.frame) == height);
+        if (!restore.hidden) assert(NSMaxY(restore.frame) == height - 10);
+    }
+}
+
+static void checkNetworkRows(PianoStatusPopoverController *controller) {
+    NSTextField *overview = [controller valueForKey:@"netInterfaceLabel"];
+    NSTextField *hardware = [controller valueForKey:@"netKvIfaceVal"];
+    NSView *packets = [[controller valueForKey:@"netKvPacketsVal"] superview];
+    controller.selectedTab = PianoPopoverTabHardware;
+    CGFloat idleHeight = controller.preferredContentSize.height;
+    NSArray *names = @[@"", @"--", @"en0", @"en0", @""];
+    for (NSUInteger i = 0; i < names.count; ++i) {
+        NSString *name = names[i];
+        PianoNetSample net = {.valid = YES, .activeLink = name.length > 0};
+        strcpy(net.primaryInterface, name.UTF8String);
+        PianoMenuDetails details = {0};
+        BOOL active = [name isEqual:@"en0"];
+        BOOL withAddress = i == 3;
+        if (withAddress) strcpy(details.primaryIpv4, "192.168.31.33");
+        double history[1] = {0};
+        [controller updateWithCpu:(PianoCpuSample){0} cpuSparkline:history cpuCount:0
+            memory:(PianoMemSample){0} details:details network:net rxSparkline:history txSparkline:history
+            netCount:0 power:(PianoPowerSample){0} thermalState:NSProcessInfoThermalStateNominal];
+        assert(hardware.hidden == !active && hardware.superview.hidden == !active);
+        assert(controller.preferredContentSize.height == idleHeight + (active ? 14 : 0));
+        assert(NSMinY(packets.frame) == NSMinY(hardware.superview.frame) + (active ? 14 : 0));
+        controller.selectedTab = PianoPopoverTabOverview;
+        assert(overview.hidden == !active && [overview.stringValue isEqual:hardware.stringValue]);
+        assert([overview.stringValue isEqual:(withAddress ? @"en0 · 192.168.31.33" : active ? @"en0" : @"")]);
+        controller.selectedTab = PianoPopoverTabHardware;
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         BOOL zh = checkLocalization();
         testTelemetry();
         testBar(zh);
-        PianoStatusPrefs prefs = { .showCpu = YES, .showPanelCompute = YES };
+        PianoStatusPrefs prefs = {.showCpu = YES, .showPanelCompute = YES, .showPanelPower = YES,
+            .showPanelNetwork = YES, .showPanelBootSwitch = YES};
         PianoStatusPopoverController *controller = [[PianoStatusPopoverController alloc]
             initWithAppVersion:@"1" macOSLabel:@"macOS" commitShort:nil prefs:prefs];
         NSView *root = controller.view;
+        NSSegmentedControl *tabs = [controller valueForKey:@"tabControl"];
+        NSScrollView *scroll = [controller valueForKey:@"scroll"];
+        NSSize overview = controller.preferredContentSize;
+        assert(overview.width == 356 && overview.height >= 440 && overview.height <= 520);
+        assert(controller.selectedTab == PianoPopoverTabOverview && tabs.segmentCount == 3);
+        assert(NSHeight(scroll.documentView.frame) <= NSHeight(scroll.frame));
+        NSArray *sections = @[@"computeRow", @"flowCard", @"gfxCard"];
+        for (NSInteger i = 0; i < 3; i++) {
+            tabs.selectedSegment = i;
+            assert([tabs sendAction:tabs.action to:tabs.target]);
+            assert(controller.selectedTab == i && !tabs.hidden);
+            NSSize size = controller.preferredContentSize;
+            assert(size.width == 356 && size.height <= 520 && NSEqualSizes(root.frame.size, size));
+            for (NSInteger j = 0; j < 3; j++) {
+                NSView *section = [controller valueForKey:sections[j]];
+                assert(section.hidden == (i != j));
+            }
+            controller.customizeMode = YES;
+            assert(tabs.hidden);
+            controller.customizeMode = NO;
+            assert(!tabs.hidden && controller.selectedTab == i && NSEqualSizes(controller.preferredContentSize, size));
+        }
+        assert([(NSVisualEffectView *)root state] == NSVisualEffectStateActive);
+        for (NSAppearanceName name in @[NSAppearanceNameDarkAqua, NSAppearanceNameAqua]) {
+            root.appearance = [NSAppearance appearanceNamed:name];
+            NSColor *scrim = [root.subviews.firstObject valueForKey:@"scrimColor"];
+            BOOL dark = [name isEqual:NSAppearanceNameDarkAqua];
+            assert(fabs(scrim.alphaComponent - (dark ? 0.72 : 0.80)) < 0.001);
+            assert(dark ? scrim.redComponent < 0.1 : scrim.redComponent > 0.95);
+        }
+        root.appearance = nil;
+        checkNetworkRows(controller);
+        NSView *reset = [controller valueForKey:@"usbLabel"];
+        CGFloat hardwareHeight = controller.preferredContentSize.height;
+        assert(hardwareHeight >= 360 && hardwareHeight <= 420);
+        assert(reset.hidden && reset.superview.hidden);
         PianoMenuDetails details = {.gpuMaxMhz = 1100,
             .displayValid = YES, .displayWidthPx = 3200, .displayHeightPx = 2136};
         NSArray *gpuLabels = @[
@@ -344,7 +429,14 @@ int main(void) {
             zh ? @"用户限频 700 MHz · 最高 1100 MHz" : @"User cap 700 MHz · Max 1100 MHz",
             zh ? @"最高 1100 MHz" : @"Max 1100 MHz", @"--"
         ];
+        const int levels[] = {1, 2, 4, 0};
+        NSArray *colors = @[NSColor.systemGreenColor, NSColor.systemOrangeColor,
+                            NSColor.systemRedColor, NSColor.secondaryLabelColor];
         for (NSUInteger i = 0; i < gpuLabels.count; ++i) {
+            details.pressureValid = levels[i] != 0;
+            details.pressureLevel = levels[i];
+            details.lastResetUsbStep = i == 1 ? 7 : 0;
+            details.turnipMetal = i == 1;
             details.gpuCeilingMhz = i ? 700 : 0;
             details.gpuCeilingValid = i < 2;
             details.gpuValid = i < 3;
@@ -354,11 +446,25 @@ int main(void) {
                 memory:(PianoMemSample){0} details:details network:(PianoNetSample){0}
                 rxSparkline:history txSparkline:history netCount:0 power:(PianoPowerSample){0}
                 thermalState:NSProcessInfoThermalStateNominal];
+            assert([[controller valueForKeyPath:@"memPressureDot.dotColor"] isEqual:colors[i]]);
+            assert([[controller valueForKeyPath:@"memPressureLabel.textColor"] isEqual:colors[i]]);
+            assert(reset.hidden == (i != 1) && reset.superview.hidden == reset.hidden);
+            assert(controller.preferredContentSize.height == hardwareHeight + (i == 1 ? 14 : 0));
+            if (i == 1) {
+                assert([[controller valueForKeyPath:@"usbLabel.stringValue"]
+                    isEqual:(zh ? @"上次复位于 USB 第 7 步" : @"last reset at USB step 7")]);
+            }
+            assert([[controller valueForKeyPath:@"macOSField.stringValue"] containsString:@"TurnipMetal"] == (i == 1));
             assert([[controller valueForKeyPath:@"hwKvGfxVal.stringValue"] isEqual:gpuLabels[i]]);
             assert([[controller valueForKeyPath:@"hwKvUfsVal.stringValue"]
                 isEqual:(i ? @"3200×2136 @ 59.94 Hz" : @"3200×2136 @ 120 Hz")]);
         }
 
+        [controller setPrefs:(PianoStatusPrefs){0}];
+        controller.selectedTab = PianoPopoverTabOverview;
+        assert(![[controller valueForKeyPath:@"emptyHintCard.hidden"] boolValue]);
+        [controller setPrefs:prefs];
+        assert(NSEqualSizes(controller.preferredContentSize, overview));
         NSView *container = root.subviews.firstObject;
         NSSize dashboard = root.frame.size;
         controller.customizeMode = YES;
@@ -379,10 +485,11 @@ int main(void) {
 
         // When hosted in an NSPopover, relayout must drive NSPopover.contentSize without
         // mutating the content view frame directly (which prevents NSPopover from growing
-        // its window when expanding details and clips the top).
+        // its window when switching tabs and clips the top).
         NSPopover *popover = [[NSPopover alloc] init];
         PianoStatusPopoverController *hosted = [[PianoStatusPopoverController alloc]
             initWithAppVersion:@"1" macOSLabel:@"macOS" commitShort:nil prefs:prefs];
+        hosted.selectedTab = PianoPopoverTabPower;
         popover.contentViewController = hosted;
         hosted.owningPopover = popover;
         NSView *hostedRoot = hosted.view;
@@ -390,7 +497,7 @@ int main(void) {
         assert(NSEqualSizes(popover.contentSize, collapsed));
         [hostedRoot setFrameOrigin:NSMakePoint(13, 9)];
         NSRect beforeExpand = hostedRoot.frame;
-        hosted.expandAllDetails = YES;
+        hosted.selectedTab = PianoPopoverTabHardware;
         assert(hosted.preferredContentSize.height > collapsed.height);
         assert(NSEqualSizes(popover.contentSize, hosted.preferredContentSize));
         assert(NSEqualPoints(hostedRoot.frame.origin, beforeExpand.origin));
@@ -398,14 +505,17 @@ int main(void) {
 
         prefs.showPanelPower = YES;
         prefs.showPanelBootSwitch = NO;
-        prefs.expandAllDetails = YES;
         [controller setPrefs:prefs];
         controller.maximumHeight = 360;
         [controller updateBootMailbox:@{@"pending-next": @"android"}];
         assert(controller.preferredContentSize.height == 360);
-        NSScrollView *scroll = [controller valueForKey:@"scroll"];
         NSView *pending = [controller valueForKey:@"pendingBanner"];
         NSView *cancel = [controller valueForKey:@"pendingCancelPill"];
+        for (NSInteger i = 0; i < 3; ++i) {
+            controller.selectedTab = i;
+            assert(!pending.hidden && NSMaxY(pending.frame) <= NSMinY(tabs.frame));
+        }
+        controller.selectedTab = PianoPopoverTabOverview;
         assert(!pending.hidden && pending.superview == container && NSMaxY(pending.frame) <= NSMinY(scroll.frame));
         assert(scroll.hasVerticalScroller && scroll.documentView.frame.size.height > scroll.frame.size.height);
         assert(cancel.acceptsFirstResponder && [cancel.accessibilityRole isEqual:NSAccessibilityButtonRole]);
@@ -415,6 +525,35 @@ int main(void) {
         controller.customizeMode = NO;
         [controller updateBootMailbox:@{}];
         assert(pending.hidden);
+        NSView *header = [controller valueForKey:@"headerRow"];
+        NSView *dashboardGroup = [controller valueForKey:@"dashboardGroup"];
+        for (NSNumber *height in @[@120, @90]) {
+            controller.maximumHeight = height.doubleValue;
+            for (NSDictionary *snapshot in @[@{}, @{@"pending-next": @"android"}]) {
+                [controller updateBootMailbox:snapshot];
+                for (NSInteger i = 0; i < 3; ++i) {
+                    controller.selectedTab = i;
+                    NSView *document = scroll.documentView;
+                    assert(NSHeight(root.frame) == height.doubleValue);
+                    assert(controller.preferredContentSize.height == height.doubleValue);
+                    assert(NSEqualRects(scroll.frame, container.bounds));
+                    assert(header.superview == document && tabs.superview == document);
+                    assert(pending.superview == document && pending.hidden == (snapshot.count == 0));
+                    assert(NSMaxY(header.frame) <= NSMinY(tabs.frame));
+                    if (!pending.hidden) assert(NSMaxY(pending.frame) <= NSMinY(tabs.frame));
+                    assert(NSMaxY(tabs.frame) <= NSMinY(dashboardGroup.frame));
+                    assert(NSHeight(dashboardGroup.frame) > 0 && NSHeight(document.frame) > NSHeight(scroll.frame));
+                    assert(NSMaxY(dashboardGroup.frame) < NSHeight(document.frame));
+                    [document scrollPoint:NSMakePoint(0, NSHeight(document.frame))];
+                    assert(NSMaxY(scroll.contentView.bounds) >= NSMaxY(dashboardGroup.frame));
+                }
+            }
+        }
+        [controller updateBootMailbox:@{}];
+        controller.maximumHeight = 0;
+        controller.selectedTab = PianoPopoverTabOverview;
+        assert(header.superview == container && tabs.superview == container && pending.superview == container);
+        assert(NSMinY(dashboardGroup.frame) == 0 && NSMinY(scroll.contentView.bounds) == 0);
         PianoPowerSample p = {.valid = true, .sourceKnown = true, .online = true, .controlsKnown = true,
             .mode = "active", .chargeLimitPct = 75, .percentValid = true, .percent = 0};
         showSample(controller, p, YES);
@@ -422,6 +561,11 @@ int main(void) {
         assert(mode.enabled && mode.selectedSegment == -1);
         NSTextField *driver = [controller valueForKey:@"modeLabel"];
         assert([driver.stringValue isEqual:(zh ? @"驱动设置 · 75%" : @"Driver setting · 75%")]);
+        checkChargeCaption(controller, YES, @"75%");
+        p.chargeLimitPct = 90;
+        showSample(controller, p, YES);
+        checkChargeCaption(controller, YES, @"90%");
+        p.chargeLimitPct = 75;
         ChargeRecorder *recorder = [ChargeRecorder new];
         controller.delegate = (id)recorder;
         NSButton *restore = [controller valueForKey:@"restoreCharge"];
@@ -433,16 +577,104 @@ int main(void) {
         assert([driver.stringValue containsString:(zh ? @"旁路" : @"Bypass")]);
         assert(!restore.hidden && [restore.title isEqual:(zh ? @"恢复已保存的设置 · 80%" : @"Restore saved setting · 80%")]);
         assert(recorder.calls == 0);
+        prefs.showPanelBootSwitch = YES;
+        [controller setPrefs:prefs];
+        [controller updateBootMailbox:@{@"pending-next": @"fastboot"}];
+        assert(controller.preferredContentSize.height <= 520 && !pending.hidden);
+        assert(NSHeight(scroll.documentView.frame) <= NSHeight(scroll.frame));
+        [controller updateBootMailbox:@{}];
         [restore performClick:nil];
         assert(recorder.calls == 1 && recorder.limit == 80 && !recorder.manual);
-        controller.chargeIntent = (ChargeIntent){.limit = 80, .pending = true};
-        showSample(controller, p, YES);
-        assert(restore.hidden);
-        controller.chargeIntent = (ChargeIntent){0};
-        p.chargeLimitPct = 80;
+        NSSegmentedControl *detail = [controller valueForKey:@"segPowerModeDetail"];
+        NSSegmentedControl *refresh = [controller valueForKey:@"segRefresh"];
+        NSButton *restoreDetail = [controller valueForKey:@"restoreChargeDetail"];
+        assert(!restoreDetail.hidden && [restoreDetail.title isEqual:restore.title]);
+        controller.selectedTab = PianoPopoverTabPower;
+        [restoreDetail performClick:nil];
+        assert(recorder.calls == 2 && recorder.limit == 80 && !recorder.manual);
+
+        // Charge feedback must not disable interval changes or lose the selected interval.
+        const ChargeIntent intents[] = {
+            {.limit = 80, .pending = true}, {.error = 42}, {.timedOut = true}, {0}
+        };
+        NSArray *feedback = @[zh ? @"正在请求" : @"Requesting", @"0x2a",
+                              zh ? @"请求未确认" : @"Unconfirmed", zh ? @"驱动设置" : @"Driver setting"];
+        const double intervals[] = {1, 2, 5, 10};
         p.manualBypass = false;
+        p.chargeLimitPct = 85;
+        for (NSInteger i = 0; i < 4; ++i) {
+            controller.chargeIntent = intents[i];
+            showSample(controller, p, YES);
+            checkChargeCaption(controller, i != 3, feedback[i]);
+            assert([driver.stringValue containsString:@"85%"]);
+            assert([[controller valueForKeyPath:@"modeLabelDetail.stringValue"] isEqual:driver.stringValue]);
+            assert(restore.hidden == intents[i].pending && restoreDetail.hidden == restore.hidden);
+            controller.customizeMode = YES;
+            assert(refresh.enabled);
+            refresh.selectedSegment = i;
+            assert([refresh sendAction:refresh.action to:refresh.target]);
+            assert(recorder.interval == intervals[i]);
+            controller.customizeMode = NO;
+            assert(refresh.selectedSegment == i && recorder.calls == 2);
+            for (NSSegmentedControl *charge in @[mode, detail])
+                assert(charge.enabled && charge.selectedSegment == 1);
+        }
+        p.chargeLimitPct = 80;
         showSample(controller, p, YES);
-        assert(restore.hidden && mode.selectedSegment == 1 && recorder.calls == 1);
+        assert(restore.hidden && restoreDetail.hidden && mode.selectedSegment == 0 && detail.selectedSegment == 0);
+        const unsigned limits[] = {80, 85, 0, 0};
+        NSArray *labels = @[@"80%", @"85%", @"100%", zh ? @"旁路" : @"Bypass"];
+        for (NSSegmentedControl *control in @[mode, detail]) {
+            controller.selectedTab = control == mode ? PianoPopoverTabOverview : PianoPopoverTabPower;
+            for (NSInteger i = 0; i < 4; ++i) {
+                assert([[control labelForSegment:i] isEqual:labels[i]]);
+                unsigned calls = recorder.calls;
+                control.selectedSegment = i;
+                assert([control sendAction:control.action to:control.target]);
+                assert(recorder.calls == calls + 1 && recorder.limit == limits[i] && recorder.manual == (i == 3));
+                assert(mode.selectedSegment == i && detail.selectedSegment == i);
+                p.chargeLimitPct = limits[i];
+                p.manualBypass = i == 3;
+                showSample(controller, p, YES);
+                assert(mode.selectedSegment == i && detail.selectedSegment == i);
+                checkChargeCaption(controller, NO, labels[i]);
+                assert(restore.hidden == (i == 0) && restoreDetail.hidden == restore.hidden);
+                assert([[controller valueForKeyPath:@"modeLabelDetail.stringValue"] isEqual:driver.stringValue]);
+            }
+        }
+        p.manualBypass = false;
+        p.chargeLimitPct = 100;
+        showSample(controller, p, YES);
+        checkChargeCaption(controller, NO, @"100%");
+        controller.savedCharge = (ChargeSetting){0};
+        showSample(controller, p, YES);
+        NSView *adc = [controller valueForKey:@"pumpLabel"];
+        NSView *history = [controller valueForKey:@"pumpHistory"];
+        NSView *telemetry = [controller valueForKey:@"powerDetailGroup"];
+        CGFloat idle = controller.preferredContentSize.height;
+        assert(idle >= 350 && idle <= 430 && adc.hidden && history.hidden);
+        PianoPowerSample pump = p;
+        pump.pumpKnown = pump.pumpEnabled = pump.pumpPresent = pump.pumpSwitching = true;
+        strcpy(pump.pumpState, "cc");
+        pump.adcValid = true;
+        pump.pumpVbusMv = 9000;
+        pump.pumpIbusMa = 2000;
+        pump.faults = 1;
+        strcpy(pump.exitReason, "fault");
+        showSample(controller, pump, YES);
+        assert(!adc.hidden && !history.hidden && controller.preferredContentSize.height == idle + 40);
+        assert([[controller valueForKeyPath:@"pumpLabel.stringValue"] containsString:@"18.0 W"]);
+        assert([[controller valueForKeyPath:@"pumpHistory.stringValue"] containsString:@"fault"]);
+        assert(NSMaxY(adc.superview.frame) <= NSMinY(history.superview.frame));
+        assert(NSMaxY(history.superview.frame) <= NSHeight(telemetry.frame));
+        CGFloat adcY = NSMinY(adc.superview.frame);
+        pump.adcValid = false;
+        showSample(controller, pump, YES);
+        assert(adc.hidden && !history.hidden && NSMinY(history.superview.frame) == adcY);
+        assert(controller.preferredContentSize.height == idle + 20);
+        showSample(controller, p, YES);
+        assert(adc.hidden && history.hidden && controller.preferredContentSize.height == idle);
+        controller.selectedTab = PianoPopoverTabOverview;
         p.chargeLimitPct = 75;
         p.telemetry.batteryKnown = p.policyKnown = p.supervised = p.bypassActive = p.chargingKnown = true;
         p.telemetry.batteryMw = -4;
@@ -451,20 +683,30 @@ int main(void) {
         showSample(controller, p, YES);
         NSTextField *subtitle = [controller valueForKey:@"powerTimeLabel"];
         assert([subtitle.stringValue containsString:@"75%"]);
-        assert([[[controller valueForKey:@"powerKvBattSysVal"] stringValue] containsString:@"-4 mW"]);
+        assert([[[controller valueForKey:@"flowBattery"] stringValue] containsString:@"-4 mW"]);
         p.bypassFailed = true;
         showSample(controller, p, YES);
         assert([subtitle.stringValue containsString:(zh ? @"旁路失败" : @"Bypass failed")]);
-        assert([[[controller valueForKey:@"powerKvBattSysVal"] stringValue] containsString:@"-4 mW"]);
-        assert(recorder.calls == 1);
+        assert([[[controller valueForKey:@"flowBattery"] stringValue] containsString:@"-4 mW"]);
+        assert(recorder.calls == 10);
         NSView *used = [controller valueForKey:@"memUsedLabel"];
         NSView *dot = [controller valueForKey:@"memPressureDot"];
-        assert(NSMaxX(used.frame) < NSMinX(dot.frame));
+        assert([[dot valueForKey:@"dotColor"] isEqual:NSColor.systemRedColor]);
+        assert(NSMaxY(dot.frame) < NSMinY(used.frame));
         assert([[[controller valueForKey:@"cpuKvPrimeVal"] stringValue] hasPrefix:@"--"]);
         assert([[[controller valueForKey:@"cpuKvPerfVal"] stringValue] hasPrefix:@"1.80 / --"]);
         assert([[[controller valueForKey:@"powerStateLabel"] stringValue] containsString:@"0%"]);
         showSample(controller, (PianoPowerSample){0}, NO);
+        checkChargeCaption(controller, YES, zh ? @"不可用" : @"Unavailable");
         assert(!mode.enabled && mode.selectedSegment == -1);
+        assert(!detail.enabled && detail.selectedSegment == -1);
+        assert(restore.hidden && restoreDetail.hidden);
+        controller.customizeMode = YES;
+        assert(refresh.enabled && refresh.selectedSegment == 3);
+        refresh.selectedSegment = 1;
+        assert([refresh sendAction:refresh.action to:refresh.target]);
+        controller.customizeMode = NO;
+        assert(recorder.interval == 2 && recorder.calls == 10 && !detail.enabled && !mode.enabled);
         assert([[[controller valueForKey:@"hwKvUfsVal"] stringValue] isEqual:@"0%"]);
         assert([[controller valueForKeyPath:@"memBarView.primaryFraction"] doubleValue] == 0);
         assert([[controller valueForKeyPath:@"powerBadgePill.hidden"] boolValue]);
