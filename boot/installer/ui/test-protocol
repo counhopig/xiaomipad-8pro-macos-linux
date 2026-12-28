@@ -29,6 +29,26 @@ PASSWORD = {'tap': [2356, 540]}
 PROXY = {'tap': [2506, 790]}
 
 
+def cold_boot(command, welcome, host_busy):
+    starting = {'tap': '正在初始化… · Initializing…'}
+    unavailable = {'tap': '触控不可用 · Touch unavailable'}
+    ready = {'tap': '检查新版本'}
+    cases = [
+        [starting, {'touch': 0}, starting, welcome, unavailable, {'touch': 1}, ready],
+        [starting, {'touch': 0}, starting, {'touch': 1}, starting, welcome, ready],
+        [starting, {'touch': 0}, host_busy, {'tap': '电脑正在操作这台平板'}],
+        [starting, {'screen': 'read_only'}, {'touch': 1}, unavailable],
+        [starting, {'touch': 0}, {'screen': 'android_backup'}, {'tap': '需要原厂备份 · Android backup required'}],
+    ]
+    for sequence in cases:
+        data = ''.join(json.dumps(step) + '\n' for step in sequence)
+        run = subprocess.run(command, input=data, text=True, capture_output=True, timeout=30)
+        expected = [{'action': 'check_update'}] if sequence[-1] == ready else []
+        assert run.returncode == 0 and [json.loads(x) for x in run.stdout.splitlines()] == expected, (
+            sequence, run.stderr, run.stdout)
+    print(f'{command[1]} cold boot and touch recovery passed')
+
+
 def main():
     out = Path(sys.argv[1]).resolve()
     inputs = Path(sys.argv[2]).resolve() if len(sys.argv) > 2 else out / 'inputs'
@@ -136,6 +156,7 @@ def main():
     ]
     for mode in ('--headless', '--headless-portrait'):
         command[1] = mode
+        cold_boot(command, welcome_installed, host_busy)
         run = subprocess.run(command, input='\n'.join(lines) + '\n', text=True, capture_output=True)
         got = [json.loads(line) for line in run.stdout.splitlines()]
         if run.returncode or got != want:

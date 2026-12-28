@@ -406,7 +406,9 @@ int main(int argc, char **argv)
     if (ui_init(disp, font, !strcmp(lang, "en")) != 0)
         return 1;
 
-    ui_touch(headless != 0);
+    /* Device input stays unavailable until evdev opens. Headless has a virtual pointer. */
+    if (headless)
+        ui_touch(1);
     fcntl(0, F_SETFL, fcntl(0, F_GETFL) | O_NONBLOCK);
     static char buf[1 << 16];
     size_t len = 0;

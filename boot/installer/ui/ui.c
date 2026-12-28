@@ -1497,15 +1497,21 @@ static void build_error(const cJSON *m)
     button(row, 400, 150, T(S_POWEROFF), 0, on_action, "poweroff");
 }
 
-/* ---- host busy ---- */
+/* ---- startup and noninteractive status cards ---- */
 
-static void build_host_status(const char *screen)
+static lv_obj_t *status_card(void)
 {
     lv_obj_t *card = box(root, 0, 0, 2200, LV_SIZE_CONTENT, C_IDLE, C_BDR, 2, 40);
     lv_obj_set_style_pad_all(card, 96, 0);
     lv_obj_set_flex_flow(card, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(card, 28, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
+    return card;
+}
+
+static void build_host_status(const char *screen)
+{
+    lv_obj_t *card = status_card();
     if (!strcmp(screen, "android_backup")) {
         text(card, "需要原厂备份 · Android backup required", F64, C_FG, 2008);
         text(card, "boot_a 已有启动挂钩。请用 USB 连接电脑，指定本机原厂 Android 备份目录。", F52, C_MUTED, 2008);
@@ -1581,9 +1587,7 @@ void ui_touch(int available)
     have_touch = available;
     hold_start = 0;
     hold_fill = NULL;
-    if (!cur && !available)
-        ui_show(cJSON_Parse("{\"screen\":\"read_only\"}"));
-    else
+    if (cur)
         redraw();
 }
 
@@ -1695,5 +1699,10 @@ int ui_init(lv_display_t *disp, const char *font_path, int english)
     lv_timer_create(hold_tick, 30, NULL);
     done_timer = lv_timer_create(done_tick, 1000, NULL);
     frame();
+    /* Keep cur empty until the backend sends its first screen. */
+    lv_obj_t *card = status_card();
+    text(card, "正在初始化… · Initializing…", F96, C_FG, 2008);
+    text(card, "正在加载屏幕、触控与网络环境，请稍候。", F52, C_MUTED, 2008);
+    text(card, "Preparing display, touch, and network. Please wait.", F52, C_MUTED, 2008);
     return 0;
 }
