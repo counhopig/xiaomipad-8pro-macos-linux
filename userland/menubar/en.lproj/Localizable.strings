@@ -219,3 +219,7 @@
 "changelog.current" = "Installed";
 "changelog.newest" = "Latest";
 "changelog.history" = "Show full history";
+"changelog.restartToUpdate" = "Restart to Update";
+"switch.updateTitle" = "Restart to update to %@?";
+"switch.updateSteps" = "In the boot menu, choose “Install and update”, then “Check for update”. If the installer is missing, start macOS and follow the upgrade guide.";
+"switch.updateChanged" = "The update or boot target changed. Check again before restarting.";

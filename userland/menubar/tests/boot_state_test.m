@@ -84,7 +84,14 @@ int main(void) {
         assert(sends == 3);
         assert(pianoPerformSwitch(@"none", NO, NULL, &error) && !pending);
         assert(pianoPerformSwitch(@"bootloader", NO, NULL, &error) && [pending isEqual:@"fastboot"]);
+        assert(!pianoPerformSwitch(@"menu", YES, NULL, &error) && [pending isEqual:@"fastboot"]);
         assert(sends == 3);
+        assert(pianoPerformSwitch(@"none", NO, NULL, &error));
+        replacement = nil;
+        assert(!pianoPerformSwitch(@"menu", YES, NULL, &error) && !pending);
+        sendResult = noErr;
+        assert(pianoPerformSwitch(@"menu", YES, NULL, &error) && [pending isEqual:@"menu"]);
+        assert(sends == 5);
     }
     return 0;
 }

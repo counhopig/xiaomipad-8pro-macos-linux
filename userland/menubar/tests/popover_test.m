@@ -22,15 +22,18 @@
 }
 @end
 
+static BOOL hant;
+
 static BOOL checkLocalization(void) {
     NSString *lang = NSProcessInfo.processInfo.environment[@"EXPECTED_LANGUAGE"];
-    assert([lang isEqual:@"en"] || [lang isEqual:@"zh-Hans"]);
+    hant = [lang isEqual:@"zh-Hant"];
+    assert(hant || [lang isEqual:@"en"] || [lang isEqual:@"zh-Hans"]);
     assert([NSBundle.mainBundle.preferredLocalizations.firstObject isEqual:lang]);
-    BOOL zh = [lang isEqual:@"zh-Hans"];
-    assert([NSLocalizedString(@"mode.confirmed", nil) isEqual:(zh ? @"驱动设置 · %@" : @"Driver setting · %@")]);
+    BOOL zh = hant || [lang isEqual:@"zh-Hans"];
+    assert([NSLocalizedString(@"mode.confirmed", nil) isEqual:(hant ? @"驅動程式設定 · %@" : zh ? @"驱动设置 · %@" : @"Driver setting · %@")]);
     assert([NSLocalizedString(@"panel.switch.cancel", nil) isEqual:(zh ? @"取消" : @"Cancel")]);
-    assert([NSLocalizedString(@"panel.power.flow.system", nil) isEqual:(zh ? @"整机估算" : @"Est. system")]);
-    assert([NSLocalizedString(@"panel.net.kv.iface", nil) isEqual:(zh ? @"最活跃接口" : @"Most active")]);
+    assert([NSLocalizedString(@"panel.power.flow.system", nil) isEqual:(hant ? @"整機估算" : zh ? @"整机估算" : @"Est. system")]);
+    assert([NSLocalizedString(@"panel.net.kv.iface", nil) isEqual:(hant ? @"最活躍介面" : zh ? @"最活跃接口" : @"Most active")]);
     return zh;
 }
 
@@ -249,8 +252,8 @@ static void testBar(BOOL zh) {
     p.chargingKnown = p.effectiveKnown = p.warn = p.critical = true;
     NSString *spoken = [renderer accessibilityValueForPrefs:prefs cpu:(PianoCpuSample){0}
         memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p];
-    assert([spoken containsString:(zh ? @"低电量保护" : @"Battery reserve")]);
-    assert([spoken containsString:(zh ? @"电量极低" : @"Battery critically low")]);
+    assert([spoken containsString:(hant ? @"低電量保護" : zh ? @"低电量保护" : @"Battery reserve")]);
+    assert([spoken containsString:(hant ? @"電量極低" : zh ? @"电量极低" : @"Battery critically low")]);
     assert(status_resolve(&p).glyph == GlyphBattery);
     NSString *reserve = [renderer signatureForPrefs:prefs cpu:(PianoCpuSample){0}
         memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p];
@@ -264,7 +267,7 @@ static void testBar(BOOL zh) {
     assert(status_resolve(&p).measured.source == StatusPowerNet);
     spoken = [renderer accessibilityValueForPrefs:prefs cpu:(PianoCpuSample){0}
         memory:(PianoMemSample){0} network:(PianoNetSample){0} power:p];
-    NSString *netLabel = zh ? @"电池 -3.0 W" : @"Batt -3.0 W";
+    NSString *netLabel = hant ? @"電池 -3.0 W" : zh ? @"电池 -3.0 W" : @"Batt -3.0 W";
     assert([spoken hasSuffix:netLabel]);
 
     const struct {
@@ -316,7 +319,7 @@ static void testBar(BOOL zh) {
         PianoPowerSample limit = p;
         limit.telemetry.batteryMw = -160000;
         CGFloat limitWidth = checkBarWidth(renderer, prefs, 12, noNet, limit, scale, @[@"batteryIcon"],
-                                           @[zh ? @"电池 -160.0 W" : @"Batt -160.0 W"]);
+                                           @[hant ? @"電池 -160.0 W" : zh ? @"电池 -160.0 W" : @"Batt -160.0 W"]);
         assert(limitWidth > netWidth);
     }
 }
@@ -425,8 +428,8 @@ int main(void) {
         PianoMenuDetails details = {.gpuMaxMhz = 1100,
             .displayValid = YES, .displayWidthPx = 3200, .displayHeightPx = 2136};
         NSArray *gpuLabels = @[
-            zh ? @"未限频 · 最高 1100 MHz" : @"Uncapped · Max 1100 MHz",
-            zh ? @"用户限频 700 MHz · 最高 1100 MHz" : @"User cap 700 MHz · Max 1100 MHz",
+            hant ? @"未限頻 · 最高 1100 MHz" : zh ? @"未限频 · 最高 1100 MHz" : @"Uncapped · Max 1100 MHz",
+            hant ? @"使用者限頻 700 MHz · 最高 1100 MHz" : zh ? @"用户限频 700 MHz · 最高 1100 MHz" : @"User cap 700 MHz · Max 1100 MHz",
             zh ? @"最高 1100 MHz" : @"Max 1100 MHz", @"--"
         ];
         const int levels[] = {1, 2, 4, 0};
@@ -452,7 +455,7 @@ int main(void) {
             assert(controller.preferredContentSize.height == hardwareHeight + (i == 1 ? 14 : 0));
             if (i == 1) {
                 assert([[controller valueForKeyPath:@"usbLabel.stringValue"]
-                    isEqual:(zh ? @"上次复位于 USB 第 7 步" : @"last reset at USB step 7")]);
+                    isEqual:(hant ? @"上次重設於 USB 第 7 步" : zh ? @"上次复位于 USB 第 7 步" : @"last reset at USB step 7")]);
             }
             assert([[controller valueForKeyPath:@"macOSField.stringValue"] containsString:@"TurnipMetal"] == (i == 1));
             assert([[controller valueForKeyPath:@"hwKvGfxVal.stringValue"] isEqual:gpuLabels[i]]);
@@ -560,7 +563,7 @@ int main(void) {
         NSSegmentedControl *mode = [controller valueForKey:@"segPowerMode"];
         assert(mode.enabled && mode.selectedSegment == -1);
         NSTextField *driver = [controller valueForKey:@"modeLabel"];
-        assert([driver.stringValue isEqual:(zh ? @"驱动设置 · 75%" : @"Driver setting · 75%")]);
+        assert([driver.stringValue isEqual:(hant ? @"驅動程式設定 · 75%" : zh ? @"驱动设置 · 75%" : @"Driver setting · 75%")]);
         checkChargeCaption(controller, YES, @"75%");
         p.chargeLimitPct = 90;
         showSample(controller, p, YES);
@@ -575,7 +578,7 @@ int main(void) {
         showSample(controller, p, YES);
         assert(mode.selectedSegment == -1 && [driver.stringValue containsString:@"75%"]);
         assert([driver.stringValue containsString:(zh ? @"旁路" : @"Bypass")]);
-        assert(!restore.hidden && [restore.title isEqual:(zh ? @"恢复已保存的设置 · 80%" : @"Restore saved setting · 80%")]);
+        assert(!restore.hidden && [restore.title isEqual:(hant ? @"恢復已儲存的設定 · 80%" : zh ? @"恢复已保存的设置 · 80%" : @"Restore saved setting · 80%")]);
         assert(recorder.calls == 0);
         prefs.showPanelBootSwitch = YES;
         [controller setPrefs:prefs];
@@ -597,8 +600,8 @@ int main(void) {
         const ChargeIntent intents[] = {
             {.limit = 80, .pending = true}, {.error = 42}, {.timedOut = true}, {0}
         };
-        NSArray *feedback = @[zh ? @"正在请求" : @"Requesting", @"0x2a",
-                              zh ? @"请求未确认" : @"Unconfirmed", zh ? @"驱动设置" : @"Driver setting"];
+        NSArray *feedback = @[hant ? @"正在請求" : zh ? @"正在请求" : @"Requesting", @"0x2a",
+                              hant ? @"請求未確認" : zh ? @"请求未确认" : @"Unconfirmed", hant ? @"驅動程式設定" : zh ? @"驱动设置" : @"Driver setting"];
         const double intervals[] = {1, 2, 5, 10};
         p.manualBypass = false;
         p.chargeLimitPct = 85;
@@ -686,7 +689,7 @@ int main(void) {
         assert([[[controller valueForKey:@"flowBattery"] stringValue] containsString:@"-4 mW"]);
         p.bypassFailed = true;
         showSample(controller, p, YES);
-        assert([subtitle.stringValue containsString:(zh ? @"旁路失败" : @"Bypass failed")]);
+        assert([subtitle.stringValue containsString:(hant ? @"旁路失敗" : zh ? @"旁路失败" : @"Bypass failed")]);
         assert([[[controller valueForKey:@"flowBattery"] stringValue] containsString:@"-4 mW"]);
         assert(recorder.calls == 10);
         NSView *used = [controller valueForKey:@"memUsedLabel"];

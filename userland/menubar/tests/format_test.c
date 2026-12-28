@@ -739,6 +739,9 @@ static void test_controls_and_units(void) {
 }
 
 int main(void) {
+    assert(piano_storage_gb(0) == 0);
+    assert(piano_storage_gb(474500000000ULL) == 474.5);
+    assert(piano_storage_gb(1ULL << 30) == 1.073741824);
     test_charge_paths();
     test_bypass_and_freshness();
     test_connection_and_alarms();

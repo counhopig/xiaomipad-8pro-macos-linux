@@ -52,11 +52,11 @@ def build(work):
         'CFBundlePackageType': 'APPL',
         'CFBundleIconFile': 'AppIcon',
         'CFBundleDevelopmentRegion': 'en',
-        'CFBundleLocalizations': ['en', 'zh-Hans'],
+        'CFBundleLocalizations': ['en', 'zh-Hans', 'zh-Hant'],
         'LSMinimumSystemVersion': '14.0',
         'LSUIElement': True,
         'NSHighResolutionCapable': True,
-        'NSAppleEventsUsageDescription': 'Restart the tablet into Android or Fastboot through loginwindow.',
+        'NSAppleEventsUsageDescription': 'Restart the tablet into Android, Fastboot or the boot menu through loginwindow.',
     }
     bundle(info, APP_CONFIG)
     (contents / 'Info.plist').write_bytes(plistlib.dumps(info))
@@ -65,7 +65,7 @@ def build(work):
     shutil.copyfile(source / 'AppIcon.icns', resources / 'AppIcon.icns')
     (resources / 'AppIcon.icns').chmod(0o644)
 
-    for lang in ('en', 'zh-Hans'):
+    for lang in info['CFBundleLocalizations']:
         lproj = resources / f'{lang}.lproj'
         lproj.mkdir(parents=True, exist_ok=True)
         dst = lproj / 'Localizable.strings'

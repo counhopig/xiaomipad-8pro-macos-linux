@@ -6,7 +6,7 @@ import shutil
 import sys
 
 MENU = Path(__file__).resolve().parents[1]
-LANGUAGES = ('en', 'zh-Hans')
+LANGUAGES = ('en', 'zh-Hans', 'zh-Hant')
 
 
 def stage(app: Path):

@@ -2045,8 +2045,8 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
         [ufsParts addObject:details.backlightOff ? LPop(@"hw.off") :
             [NSString stringWithFormat:@"%d%%", details.backlightPct]];
     }
-    _storageLabel.stringValue = details.storageValid ? [NSString stringWithFormat:@"%@ / %@",
-        formatBytesCompact(details.storageUsedBytes), formatBytesCompact(details.storageTotalBytes)] : @"--";
+    _storageLabel.stringValue = details.storageValid ? [NSString stringWithFormat:@"%.1f / %.1f GB",
+        piano_storage_gb(details.storageUsedBytes), piano_storage_gb(details.storageTotalBytes)] : @"--";
     _hwKvUfsVal.stringValue = ufsParts.count > 0 ? [ufsParts componentsJoinedByString:@" · "] : @"--";
 
     if (details.uptimeValid) {

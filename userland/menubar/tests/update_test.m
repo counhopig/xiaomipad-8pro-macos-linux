@@ -100,6 +100,21 @@ static void selectionTests(void) {
     NSData *invalid = [@"## 2.0.0\n<!-- release notes pending -->\n## 1.4.0\ninstalled" dataUsingEncoding:NSUTF8StringEncoding];
     assert(!parsePair(invalid, invalid, YES, @"1.4.0"));
     ChangelogSnapshot *fallback = parsePair(invalid, zh, YES, @"1.4.0");
+    PianoUpdateController *updates = [[PianoUpdateController alloc] initWithCurrentVersion:@"1.4.0"];
+    [updates setValue:fallback forKey:@"snapshot"];
+    __block unsigned calls = 0;
+    updates.onRestartToUpdate = ^{ ++calls; };
+    [updates setState:PianoUpdateStateAvailable];
+    [updates restartToUpdate:nil];
+    assert(!calls);
+    updates.updateBootAvailable = YES;
+    [updates restartToUpdate:nil];
+    assert(calls == 1);
+    for (NSNumber *state in @[@(PianoUpdateStateChecking), @(PianoUpdateStateFailed), @(PianoUpdateStateUpToDate)]) {
+        [updates setState:state.integerValue];
+        [updates restartToUpdate:nil];
+        assert(calls == 1);
+    }
     assert(!fallback.chinese && fallback.partial && fallback.comparison == NewerAvailable);
 }
 

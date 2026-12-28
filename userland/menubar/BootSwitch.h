@@ -9,7 +9,7 @@ NSDictionary * _Nullable bootMailboxSnapshot(void);
 BOOL cancelPendingBoot(NSString * _Nonnull expected, ActionTicket ticket,
                        NSString * _Nullable * _Nullable errorOut);
 
-// target: "android", "fastboot", "bootloader", or "none".
+// target: "android", "fastboot", "bootloader", "menu", or "none".
 // When restart is YES and target is not "none", sends kAERestart to loginwindow.
 // Only the synchronous CLI has no queue ticket.
 BOOL pianoPerformSwitch(NSString * _Nonnull target, BOOL restart, const ActionTicket * _Nullable ticket,

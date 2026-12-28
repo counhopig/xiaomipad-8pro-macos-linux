@@ -331,7 +331,7 @@ static NSMutableURLRequest *notesRequest(NSString *endpoint) {
     NSPanel *_panel;
     NSTextView *_textView;
     NSTextField *_status;
-    NSButton *_retry, *_history, *_installed, *_newest;
+    NSButton *_restart, *_retry, *_history, *_installed, *_newest;
     NSDictionary<NSString *, NSNumber *> *_offsets;
     NSArray<NSString *> *_visibleSections;
     NSArray<NSAttributedString *> *_rendered;
@@ -431,7 +431,20 @@ static NSMutableURLRequest *notesRequest(NSString *endpoint) {
     }
 }
 
+- (void)setUpdateBootAvailable:(BOOL)available {
+    _updateBootAvailable = available;
+    _restart.enabled = available;
+}
+
+- (void)restartToUpdate:(id)sender {
+    (void)sender;
+    if (self.latestAvailableVersion && self.updateBootAvailable && self.onRestartToUpdate)
+        self.onRestartToUpdate();
+}
+
 - (void)refreshPanelText {
+    _restart.hidden = !self.latestAvailableVersion || !self.onRestartToUpdate;
+    _restart.enabled = self.updateBootAvailable;
     NSString *summary = [self resultLabel];
     if (_snapshot) {
         NSString *lang = _snapshot.chinese ? @"中文" : @"English";
@@ -555,7 +568,6 @@ static NSMutableURLRequest *notesRequest(NSString *endpoint) {
                                           backing:NSBackingStoreBuffered
                                             defer:NO];
     _panel.title = L(@"changelog.title");
-    _panel.minSize = NSMakeSize(610, 320);
     _panel.releasedWhenClosed = NO;
 
     NSView *root = _panel.contentView;
@@ -631,6 +643,14 @@ static NSMutableURLRequest *notesRequest(NSString *endpoint) {
         [root addSubview:button];
         x = NSMaxX(button.frame) + 5;
     }
+    _restart = [NSButton buttonWithTitle:L(@"changelog.restartToUpdate")
+                                   target:self action:@selector(restartToUpdate:)];
+    [_restart sizeToFit];
+    CGFloat width = _restart.frame.size.width + 6;
+    _restart.frame = NSMakeRect(frame.size.width - width - 12, 9, width, 26);
+    _restart.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+    [root addSubview:_restart];
+    _panel.contentMinSize = NSMakeSize(MAX(610, x + width + 12), 300);
     [_panel center];
 }
 

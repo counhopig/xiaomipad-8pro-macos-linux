@@ -11,6 +11,11 @@
 #include <stdio.h>
 #include <string.h>
 
+/* Like yzddmr6/ErhaiStatus 4c0a63f57b, use decimal GB only for storage. */
+static inline double piano_storage_gb(uint64_t bytes) {
+    return (double)bytes / 1e9;
+}
+
 /* PowerTelemetryData carries measured input and signed net battery power.
  * AdapterDetails describes a limit. It cannot substitute for an IBUS sample. */
 typedef struct {

@@ -25,6 +25,21 @@ def extract_function(source: str, signature_prefix: str) -> str:
 
 
 class BootSwitchRollbackTest(unittest.TestCase):
+    def test_update_requires_fresh_release_and_conflict_free_mailbox(self):
+        checker = (MAIN_M.parent / 'UpdateChecker.m').read_text()
+        version = extract_function(checker, '- (NSString *)latestAvailableVersion')
+        self.assertIn('_state == PianoUpdateStateAvailable ? _snapshot.latest : nil', version)
+        action = extract_function(checker, '- (void)restartToUpdate:')
+        self.assertIn('self.latestAvailableVersion && self.updateBootAvailable && self.onRestartToUpdate', action)
+        self.assertIn('_restart.hidden = !self.latestAvailableVersion', checker)
+        main = MAIN_M.read_text()
+        self.assertIn('snapshot && (!pending.length || [pending isEqual:@"menu"])', main)
+        self.assertIn('[weakSelf confirmAndSwitchTo:@"menu"]', main)
+        confirm = extract_function(main, '- (void)confirmAndSwitchTo:')
+        self.assertLess(confirm.index('runModal'), confirm.index('[version isEqual:_updater.latestAvailableVersion]'))
+        self.assertLess(confirm.index('[version isEqual:_updater.latestAvailableVersion]'), confirm.index('pianoPerformSwitch'))
+        self.assertIn('if ([lower isEqualToString:@"menu"]) return @"menu"', BOOT_SWITCH.read_text())
+
     def test_restart_failure_rolls_back_mailbox_and_reports_rollback_error(self):
         src = BOOT_SWITCH.read_text(encoding='utf-8')
         fn = extract_function(src, 'BOOL pianoPerformSwitch(')

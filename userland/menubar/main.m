@@ -231,6 +231,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
     _updater = [[PianoUpdateController alloc] initWithCurrentVersion:_appVersion];
     __weak typeof(self) weakSelf = self;
+    _updater.onRestartToUpdate = ^{
+        [weakSelf confirmAndSwitchTo:@"menu"];
+    };
     _updater.onStateChange = ^{
         [weakSelf refreshUpdateState];
     };
@@ -494,6 +497,8 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)applyMailbox:(NSDictionary *)snapshot epoch:(uint64_t)epoch request:(uint64_t)request {
     if ([self isSuspended] || !mailbox_current(epoch, request, _epoch, _mailboxGeneration)) return;
     _mailbox = snapshot;
+    NSString *pending = snapshot[@"pending-next"];
+    _updater.updateBootAvailable = snapshot && (!pending.length || [pending isEqual:@"menu"]);
     [_popoverController updateBootMailbox:snapshot];
 }
 
@@ -935,6 +940,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     if (self.popover.shown) {
         [self.popover performClose:nil];
     }
+    [self refreshPopoverBootSwitch];
     [_updater showChangelogPanel];
 }
 
@@ -1015,13 +1021,22 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     uint64_t epoch = _epoch;
     NSAlert *alert = [[NSAlert alloc] init];
     alert.alertStyle = NSAlertStyleInformational;
-    alert.messageText = [NSString stringWithFormat:L(@"switch.confirmTitle"), localizedTargetName(target)];
-    alert.informativeText = L(@"switch.confirmBody");
+    BOOL update = [target isEqual:@"menu"];
+    NSString *version = _updater.latestAvailableVersion;
+    if (update && (!version || !_updater.updateBootAvailable)) return;
+    alert.messageText = update ? [NSString stringWithFormat:L(@"switch.updateTitle"), version]
+                               : [NSString stringWithFormat:L(@"switch.confirmTitle"), localizedTargetName(target)];
+    alert.informativeText = update ? [NSString stringWithFormat:@"%@\n\n%@", L(@"switch.updateSteps"), L(@"switch.confirmBody")]
+                                   : L(@"switch.confirmBody");
     [alert addButtonWithTitle:L(@"switch.confirmButton")];
     [alert addButtonWithTitle:L(@"switch.cancelButton")];
 
     [NSApp activateIgnoringOtherApps:YES];
     if ([alert runModal] != NSAlertFirstButtonReturn || epoch != _epoch || [self isSuspended]) return;
+    if (update && (![version isEqual:_updater.latestAvailableVersion] || !_updater.updateBootAvailable)) {
+        [self showSwitchError:L(@"switch.updateChanged")];
+        return;
+    }
     ++_mailboxGeneration;
     ActionTicket ticket = action_begin(&_bootGate, NSProcessInfo.processInfo.systemUptime);
     dispatch_async(_collector, ^{
@@ -1139,7 +1154,7 @@ static int runCliSwitch(int argc, const char *argv[]) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--switch") == 0) {
             if (i + 1 >= argc || argv[i + 1][0] == '-') {
-                fprintf(stderr, "PianoStatus: --switch requires <android|fastboot|none>\n");
+                fprintf(stderr, "PianoStatus: --switch requires <android|fastboot|menu|none>\n");
                 return 2;
             }
             target = argv[++i];

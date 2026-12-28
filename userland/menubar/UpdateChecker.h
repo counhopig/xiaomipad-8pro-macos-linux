@@ -19,6 +19,10 @@ typedef NS_ENUM(NSInteger, PianoUpdateState) {
 @property (nonatomic, readonly, copy, nullable) NSString *latestAvailableVersion;
 @property (nonatomic, copy, nullable) void (^onStateChange)(void);
 
+// Release notes action inspired by yzddmr6/ErhaiStatus d87b986822.
+@property (nonatomic, copy, nullable) void (^onRestartToUpdate)(void);
+@property (nonatomic) BOOL updateBootAvailable;
+
 - (instancetype)initWithCurrentVersion:(NSString *)currentVersion;
 - (void)checkIfDue;
 - (void)checkNow;

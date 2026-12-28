@@ -13,6 +13,8 @@ static NSString *canonicalSwitchTarget(NSString *target) {
     NSString *lower = [target lowercaseString];
     if ([lower isEqualToString:@"android"]) return @"android";
     if ([lower isEqualToString:@"fastboot"] || [lower isEqualToString:@"bootloader"]) return @"fastboot";
+    // The EFI installer is a boot menu entry, not a Stage 0 mailbox target.
+    if ([lower isEqualToString:@"menu"]) return @"menu";
     if ([lower isEqualToString:@"none"]) return @"none";
     return nil;
 }

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Contract of both string tables, including conditional and macro lookups."""
+"""Contract of all string tables, including conditional and macro lookups."""
 from pathlib import Path
 import re
 import plistlib
@@ -49,6 +49,8 @@ class LocalizationTest(unittest.TestCase):
 
     def test_runtime_keys_and_parity(self):
         en, zh = self.table('en'), self.table('zh-Hans')
+        hant = self.table('zh-Hant')
+        self.assertEqual(en.keys(), hant.keys())
         keys = set()
         for source in [*MENU.glob('*.m'), *MENU.glob('*.h')]:
             keys.update(lookups(source.read_text()))
@@ -58,7 +60,8 @@ class LocalizationTest(unittest.TestCase):
         self.assertEqual(en.keys() - keys, set(), 'unused translations')
         for key in keys:
             with self.subTest(key=key):
-                self.assertEqual(SPEC.findall(en[key]), SPEC.findall(zh[key]))
+                for table in (zh, hant):
+                    self.assertEqual(SPEC.findall(en[key]), SPEC.findall(table[key]))
         self.assertEqual(zh['panel.mem.kv.wired'], '固定内存')
         self.assertNotIn('Free', en['panel.mem.kv.availSwap'])
         self.assertNotIn(chr(96), en['changelog.upgradeHint'])
@@ -69,7 +72,7 @@ class LocalizationTest(unittest.TestCase):
             stage(app)
             info = plistlib.loads((app / 'Contents/Info.plist').read_bytes())
             self.assertEqual(info['CFBundleExecutable'], 'popover-test')
-            self.assertEqual(info['CFBundleLocalizations'], ['en', 'zh-Hans'])
+            self.assertEqual(info['CFBundleLocalizations'], ['en', 'zh-Hans', 'zh-Hant'])
             for lang in info['CFBundleLocalizations']:
                 name = f'{lang}.lproj/Localizable.strings'
                 staged = app / 'Contents/Resources' / name
