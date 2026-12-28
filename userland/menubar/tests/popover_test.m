@@ -71,9 +71,9 @@ static void checkBarPixels(const UInt8 *pixels, size_t width, size_t height, siz
         assert(first < end);
         while (!ink[end - 1]) --end;
         if (i) {
-            // Allow for side bearings and antialiasing around the 3/4 pt and 11 pt gaps.
+            // At 2x, side bearings can widen the 4 pt gap between a bolt and "100 W" to 7.5 pt of blank pixels.
             CGFloat gap = (first - previousEnd) / scale;
-            if (i % 2) assert(gap >= 2.0 && gap <= 7.0);
+            if (i % 2) assert(gap >= 2.0 && gap <= 8.0);
             else assert(gap >= 9.0 && gap <= 16.0);
         }
         previousEnd = end;
