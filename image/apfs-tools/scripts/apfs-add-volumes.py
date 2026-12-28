@@ -751,6 +751,14 @@ def add_volumes(image, specs, grow_to=None, group_with=None):
     if grow_to:
         grow.grow_container(image, grow_to // PAGE)
     txn = Transaction(Blocks(image))
+    put_volumes(txn, specs, group, group_with)
+    txn.apply(image)
+    print(f'{len(specs)} volumes added in checkpoint {txn.xid}, {len(txn.writes) + 2} blocks written')
+
+
+def put_volumes(txn, specs, group=None, group_with=None):
+    """The empty volumes SPECS, as add_volumes takes them, into the free slots of TXN's container."""
+    free = [i for i in range(struct.unpack_from('<I', txn.sb, NX_MAX_FS)[0]) if not u64(txn.sb, NX_FS_OID + 8 * i)]
     if group:
         (_, oid, block, apsb), = [v for v in txn.volumes() if v[0] == group_with]
         set_group(apsb, group)
@@ -770,8 +778,6 @@ def add_volumes(image, specs, grow_to=None, group_with=None):
             next_oid = move_volume(volume, txn, index, oid, u64(txn.sb, NX_NEXT_OID))
             struct.pack_into('<Q', txn.sb, NX_NEXT_OID, next_oid)
             print(f'volume {index} {name!r} role {ROLE_NAMES.get(role, hex(role))} uuid {volume_uuid} oid {oid:#x}')
-        txn.apply(image)
-    print(f'{len(specs)} volumes added in checkpoint {txn.xid}, {len(txn.writes) + 2} blocks written')
 
 
 def replace_volumes(target, sources):

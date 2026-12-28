@@ -238,7 +238,7 @@ def validate_stage0_template(stage0):
     return pos
 
 
-def parse_avb_footer(data):
+def parse_avb_footer(data, *, expected_partition='boot'):
     """Parse and digest-verify an AVB footer when present; return None if unsealed."""
     if len(data) < 64 or data[-64:-60] != b'AVBf':
         return None
@@ -301,7 +301,8 @@ def parse_avb_footer(data):
             hasher.update(memoryview(data)[:orig_size])
             need(hmac.compare_digest(hasher.digest(), body[send:dend]), 'AVB payload digest mismatch')
 
-    need(partition_name == 'boot', f'expected AVB partition "boot", got {partition_name!r}')
+    need(expected_partition in ('boot', 'init_boot', 'vendor_boot') and partition_name == expected_partition,
+         f'expected AVB partition "{expected_partition}", got {partition_name!r}')
     return dict(
         original_size=orig_size,
         partition_size=len(data),

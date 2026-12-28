@@ -265,7 +265,7 @@ def _write_dist(output, dist, build, identity):
             stream.write(data)
 
 
-def verify_prebuilt_dist(dist, build=None, *, sums_sha256=None):
+def verify_prebuilt_dist(dist, build=None, *, sums_sha256=None, expected_identity=None):
     """Return only verified in-memory products. No archive pathname is ever extracted."""
     dist = Path(dist)
     check(dist.is_dir() and not dist.is_symlink() and {p.name for p in dist.iterdir()} == LIMITS.keys(),
@@ -280,7 +280,7 @@ def verify_prebuilt_dist(dist, build=None, *, sums_sha256=None):
     check(isinstance(obj, dict) and manifest == _json(obj), 'noncanonical manifest')
     archives = obj.pop('archives', None)
     build = build or runpy.run_path(str(REPO / 'tools/build'))
-    check(_json(obj) == _json(_identity(build)), 'incompatible piano release')
+    check(_json(obj) == _json(expected_identity if expected_identity is not None else _identity(build)), 'incompatible piano release')
     check(isinstance(archives, dict) and archives.keys() == ARCHIVE_NAMES.keys(), 'unexpected archive roles')
     for role, filename in ARCHIVE_NAMES.items():
         record = archives[role]
@@ -439,7 +439,7 @@ def _download(url, directory, build):
     return pin or None
 
 
-def hydrate(source, inputs, output, build):
+def hydrate(source, inputs, output, build, *, expected_identity=None):
     output = Path(output)
     _empty(output)
     remote = '://' in str(source)
@@ -448,7 +448,7 @@ def hydrate(source, inputs, output, build):
     with tempfile.TemporaryDirectory(dir=output.parent) as directory:
         root = Path(directory)
         pin = _download(str(source), root, build) if remote else None
-        verified = verify_prebuilt_dist(root if remote else source, build, sums_sha256=pin)
+        verified = verify_prebuilt_dist(root if remote else source, build, sums_sha256=pin, expected_identity=expected_identity)
         stage = root / 'assembled'
         for relative, (mode, data) in verified.items():
             dest = stage / relative

@@ -23,6 +23,10 @@ url = "https://developer.apple.com/download/all/?q=Xcode%2026.1"
 directory = "MacOSX26.1.sdk"
 settings_sha256 = "5129596158c8ed65953feb9f40eac98e74c8e4fcf5acb5629a0642f3f65663ff"
 
+[macos_system]
+# 26C62 System and Preboot Mach-O inventory, excluding the customizable Data volume.
+system_sha256 = "2bb59d256f20e3c9e073290069bd54c157e6f2980c5e763602fd95dfa39f9117"
+
 [desktop_collection]
 build = "26C62"
 member = "kernelcache.release.mac17j"
@@ -39,6 +43,12 @@ sha256 = "bac4a188e9d15aa473921e6f8dd6674b128b7529068b601a6be7e113ddd86c87"
 tag = "piano-v1.6.7"
 image_sha256 = "47514577fe9de0346fcc5b1f1d8a949669ad46dad24727b84f43cd8557bbe66c"
 dtb_sha256 = "03e65ff6b191f4f9253f4412d1dd079eb2fc8fafd0c170de1891befc0689b25f"
+
+[linux_boot_piano.source]
+url = "https://codeload.github.com/yzddmr6/linux-sm8750/tar.gz/e87020348141086978e542fcd9661fbf4359e82a"
+filename = "linux-sm8750-e8702034.tar.gz"
+sha256 = "d8143abfab9b1c54f15e9faaa44f31b7da41dcbe51f5a88b519c86e11fbd55aa"
+release = "7.4.0-rc2-piano113"
 
 [linux_boot_piano.archive]
 url = "https://github.com/yzddmr6/xiaomipad-8pro-mainline/releases/download/v1.6.7/piano-ubuntu-v1.6.7-boot.zip"

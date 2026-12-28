@@ -6,6 +6,7 @@ from collections import deque
 import glob
 import grp
 import gzip
+import shutil
 import os
 from pathlib import Path
 import plistlib
@@ -548,3 +549,45 @@ class Fastboot:
 
     def flash(self, name, path):
         self.run('-S', '256M', 'flash', name, path)
+
+
+class LocalSerial:
+    """The installer's own shell, for the installer running on the tablet: the commands the host sends over USB run
+    here, and a transfer is a copy. ROOT prefixes the paths this side opens itself (tests give a scratch tree)."""
+
+    def __init__(self, root='/'):
+        self.root = Path(root)
+
+    def path(self, name):
+        return self.root / str(name).lstrip('/')
+
+    def close(self):
+        pass
+
+    def run(self, command, timeout=600, label=None, data=None, quiet=False):
+        if not quiet:
+            print('LOCAL ' + (label or command), flush=True)
+        result = subprocess.run(['sh', '-c', command], input=data, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                timeout=timeout)
+        output = result.stdout
+        if data is not None:
+            output = output.removeprefix(b'READY\n')
+        text = output.decode(errors='replace')
+        if result.returncode:
+            raise RuntimeError(text)
+        return text.strip()
+
+    def download(self, remote, local):
+        print(f'LOCAL copy {remote} -> {local}', flush=True)
+        with self.path(remote).open('rb') as src, Path(local).open('xb') as dst:
+            shutil.copyfileobj(src, dst, 4 << 20)
+            dst.flush()
+            os.fsync(dst.fileno())
+
+    def upload(self, local, remote):
+        print(f'LOCAL copy {local} -> {remote}', flush=True)
+        shutil.copyfile(local, self.path(remote))
+
+    def reboot_bootloader(self):
+        """Nothing to restart: the installer on the tablet writes every partition itself."""
+        self.run('sync', quiet=True)

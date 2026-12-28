@@ -76,6 +76,9 @@ def stage_adt_sources(work):
     modules.mkdir(parents=True)
     for name in ("__init__.py", "config.py", "devicetree.py", "profiles.py", "util.py"):
         shutil.copyfile(ADT / "unixnu" / name, modules / name)
+    # The RAM installer stages these two patches at image build time.
+    if (ADT / "unixnu/.installer-patched").is_file() and ROOT == Path("/opt/installer/src"):
+        return
     for patch in ("unixnu-chosen-children.patch", "adt-memory-banks.patch"):
         subprocess.run(["patch", "--batch", "--fuzz=0", "-p1", "-i", ROOT / "boot/patches" / patch],
                        cwd=target, check=True)

@@ -33,7 +33,10 @@ from packed_ramdisk import data_ranges, logical_hash  # noqa: E402
 PAGE = 4096
 SECTOR = 512
 MIB = 1 << 20
-ISC_BYTES = 1024 * MIB   # mkapfs allows a volume per 512 MiB: room for xART and Hardware
+ISC_BYTES = 1024 * MIB
+# The volumes of the iBoot system container by role (apfs-add-volumes.py ROLES), and the volumes it has room for, as many as a
+# Mac's: mkapfs allows one per 512 MiB. launchd's first mount phase waits 30 s for each of iSCPreboot and Hardware it does not find.
+ISC_VOLUMES, ISC_SLOTS = {'xART': 'X', 'Hardware': 'H', 'iSCPreboot': 'B'}, 4
 APFS = uuid.UUID('7c3457ef-0000-11aa-aa11-00306543ecac')
 APFS_ISC = uuid.UUID('69646961-6700-11aa-aa11-00306543ecac')
 # The disk's own GUIDs are derived from these names, so the same inputs give the same bytes.
@@ -53,8 +56,10 @@ def store_pages(partition_bytes):
 
 def geometry(logical):
     """(first byte, bytes) of the iBoot system container and of the main container on a disk of LOGICAL bytes."""
-    if logical % MIB or logical < 64 * 1024 * MIB:
-        raise ValueError('the system disk must be whole MiB and at least 64 GiB')
+    # The board minimum is a 64 GiB *partition*. The bitmap and header
+    # precede its whole-MiB disk, including on 256 GB units.
+    if logical % MIB or logical < store_pages(64 * 1024 * MIB) * PAGE:
+        raise ValueError('the system disk must be whole MiB and fit the minimum 64 GiB partition')
     isc = (MIB, ISC_BYTES)
     main = (MIB + ISC_BYTES, logical - MIB - ISC_BYTES - MIB)
     return isc, main
@@ -88,8 +93,14 @@ def gpt(logical):
             ((sectors - 33) * SECTOR, bytes(entries)), ((sectors - 1) * SECTOR, header(sectors - 1, 1, sectors - 33))]
 
 
+def size_of(path):
+    """The bytes of a file or a block device."""
+    with open(path, 'rb') as handle:
+        return os.lseek(handle.fileno(), 0, os.SEEK_END)
+
+
 def copy_into(source, disk, offset):
-    """Copy the data regions of SOURCE into DISK at OFFSET; its holes stay holes."""
+    """Copy the data regions of SOURCE into DISK at OFFSET; its holes stay holes (on a block device: are not written)."""
     size = Path(source).stat().st_size
     with open(source, 'rb') as src, open(disk, 'r+b') as dst:
         copy_range = getattr(os, 'copy_file_range', None) if stat.S_ISREG(os.fstat(dst.fileno()).st_mode) else None
@@ -97,13 +108,12 @@ def copy_into(source, disk, offset):
             done = start
             while done < end:
                 if copy_range:
-                    copied = copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
+                    count = copy_range(src.fileno(), dst.fileno(), end - done, done, offset + done)
                 else:
-                    data = os.pread(src.fileno(), min(end - done, 4 * MIB), done)
-                    copied = os.pwrite(dst.fileno(), data, offset + done)
-                if copied == 0:
+                    count = os.pwrite(dst.fileno(), os.pread(src.fileno(), min(end - done, 4 * MIB), done), offset + done)
+                if count <= 0:
                     raise EOFError(f'unexpected short copy from {source} at offset {done}')
-                done += copied
+                done += count
 
 
 def volume_tools(mkapfs=None):
@@ -117,7 +127,7 @@ def volume_tools(mkapfs=None):
 
 
 def isc_container(tools, mkapfs, path, uuids):
-    """The iBoot system container: an xART and a Hardware volume. mkapfs makes the first volume; its role is set in place."""
+    """The iBoot system container. mkapfs makes the first volume; its role is set in place."""
     with open(path, 'xb') as handle:
         handle.truncate(ISC_BYTES)
     tools.subprocess.run(['unshare', '-r', str(mkapfs), '-L', 'xART', '-u', uuids['xART'], str(path)], check=True,
@@ -126,38 +136,89 @@ def isc_container(tools, mkapfs, path, uuids):
     (_, _, block, apsb), = tools.Container(image).volumes()
     struct.pack_into('<H', apsb, tools.APSB_ROLE, tools.ROLES['X'])
     image.put(block, apsb)
-    image.map.flush()
-    tools.add_volumes(image, [('Hardware', tools.ROLES['H'], False, uuids['Hardware'])])
+    txn = tools.Transaction(tools.Blocks(image))
+    complete_isc(tools, txn, uuids)
+    txn.apply(image)
 
 
-def assemble(os_image, disk, logical, uuids, mkapfs):
+def complete_isc(tools, txn, uuids):
+    """Add the volumes of ISC_VOLUMES that TXN's container lacks. False when it has them all."""
+    present = {struct.unpack_from('<H', apsb, tools.APSB_ROLE)[0] for _, _, _, apsb in txn.volumes()}
+    missing = [(name, tools.ROLES[role], False, uuids[name]) for name, role in ISC_VOLUMES.items() if tools.ROLES[role] not in present]
+    struct.pack_into('<I', txn.sb, tools.NX_MAX_FS, ISC_SLOTS)
+    if missing:
+        tools.put_volumes(txn, missing)
+    return bool(missing)
+
+
+def assemble(os_image, disk, logical, uuids, mkapfs, container=None, scratch=None):
     """Write the system disk DISK (LOGICAL bytes) from Apple's OS container OS_IMAGE: the partition table, the iBoot system
-    container and the main container with its added volumes. UUIDS names the volumes' UUIDs. Returns the volume layout."""
+    container and the main container with its added volumes. UUIDS names the volumes' UUIDs. Returns the volume layout.
+
+    An existing DISK (a block device) is written in place, with OS_IMAGE None when Apple's container is already at the main
+    container's place; CONTAINER then is the bytes the main container grows to now, the rest of the disk not written until
+    finish() grows it to its partition. SCRATCH: a directory for the iBoot system container while it is made."""
     isc, main = geometry(logical)
     tools = volume_tools(mkapfs)
-    with open(disk, 'xb') as handle:
-        handle.truncate(logical)
+    if not Path(disk).exists():
+        with open(disk, 'xb') as handle:
+            handle.truncate(logical)
+    end = main[0] + container if container else logical
+    with open(disk, 'r+b') as handle:
         for offset, data in gpt(logical):
-            handle.seek(offset)
-            handle.write(data)
-    with tempfile.TemporaryDirectory(dir=Path(disk).parent) as scratch:
-        isc_path = Path(scratch) / 'isc.img'
+            if offset < end:
+                handle.seek(offset)
+                handle.write(data)
+    with tempfile.TemporaryDirectory(dir=scratch or Path(disk).parent) as folder:
+        isc_path = Path(folder) / 'isc.img'
         isc_container(tools, mkapfs, isc_path, uuids)
         copy_into(isc_path, disk, isc[0])
-    copy_into(os_image, disk, main[0])
-    image = tools.Image(disk, main[0], main[1])
+    if os_image:
+        copy_into(os_image, disk, main[0])
+    image = tools.Image(disk, main[0], container or main[1])
     tools.add_volumes(image, [('Data', tools.ROLES['D'], False, uuids['Data']),
                               ('Preboot', tools.ROLES['B'], False, uuids['Preboot']),
-                              ('VM', tools.ROLES['V'], False, uuids['VM'])], grow_to=main[1], group_with=0)
+                              ('VM', tools.ROLES['V'], False, uuids['VM'])], grow_to=container or main[1], group_with=0)
+    image.map.flush()
     image.handle.close()
     return volumes(disk, mkapfs)
+
+
+def gpt_pages(logical, start):
+    """{page: its bytes} of the whole pages holding the partition table's parts from byte START on (zeros around them)."""
+    pages = {}
+    for offset, data in gpt(logical):
+        if offset >= start:
+            for at in range(offset, offset + len(data), SECTOR):
+                pages.setdefault(at // PAGE, bytearray(PAGE))[at % PAGE:at % PAGE + SECTOR] = data[at - offset:at - offset + SECTOR]
+    return pages
+
+
+def finish(disk, mkapfs):
+    """Grow the main container of a disk assemble() laid out smaller to its whole partition and write the end of the partition
+    table. Returns the pages it wrote, each written whole."""
+    logical = size_of(disk)
+    _, main = geometry(logical)
+    tools = volume_tools(mkapfs)
+    image = tools.Image(disk, main[0], main[1])
+    tools.grow.grow_container(image, main[1] // PAGE)
+    image.map.flush()
+    image.handle.close()
+    written = {main[0] // PAGE + block for block in image.changed}
+    pages = gpt_pages(logical, main[0] + main[1])
+    with open(disk, 'r+b') as handle:
+        for page, data in pages.items():
+            if os.pwrite(handle.fileno(), data, page * PAGE) != len(data):
+                raise OSError('short write finishing GPT')
+        os.fsync(handle.fileno())
+    return written | set(pages)
 
 
 def volumes(disk, mkapfs):
     """For each container of the disk, its window and its volumes: index (the Linux driver's vol=), name, role, UUID, group
     UUID and feature flags, read from the latest checkpoint."""
     tools = volume_tools(mkapfs)
-    logical = Path(disk).stat().st_size
+    logical = size_of(disk)
     result = {}
     for name, (offset, size) in zip(('isc', 'main'), geometry(logical)):
         image = tools.Image(disk, offset, size)

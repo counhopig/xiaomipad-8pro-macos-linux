@@ -1,0 +1,13 @@
+SPDX-License-Identifier: BSD-2-Clause-Patent
+Copyright (c) 2026 yzddmr6 and contributors
+Copyright (c) 2026 counhopig and contributors
+
+Installer user interface, networking, local transport, setup server, tablet
+assembly, image tooling and tests adapted from yzddmr6, revision
+4c19514fc7847b5dd0d81e6828c0347e28923fb3. The per-file SPDX identifiers
+and sidecars apply. See LICENSES/BSD-2-Clause-Patent.txt, ui/NOTICE and
+thp-touch/NOTICE for the distribution terms and dependency notices.
+The GPL-2.0-only init retains the mainline origin and revision in its header.
+The APFS module and utilities use the sources in pins/image-tools.lock.toml.
+The kernel, headers, userspace and module pins are recorded in
+pins/kernel-build.lock.toml and pins/installer.lock.toml.

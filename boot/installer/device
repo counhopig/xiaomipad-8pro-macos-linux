@@ -23,7 +23,16 @@ sdam_nvmem() {
 case "$1" in
 inspect)
     printf 'MODEL='; tr -d '\000' </sys/firmware/devicetree/base/model; echo
-    printf 'CMDLINE='; cat /proc/cmdline
+    printf 'CMDLINE='
+    abl=/sys/firmware/devicetree/base/chosen/piano,abl-bootargs
+    if [ -s "$abl" ]; then
+        tr -d '\000\n' <"$abl"
+        printf ' '
+        tr ' ' '\n' </proc/cmdline | grep -E '^(rdinit|piano.installer)=' | tr '\n' ' '
+        echo
+    else
+        cat /proc/cmdline
+    fi
     printf 'SECTOR='; blockdev --getss "$DISK"
     echo TABLE
     sgdisk --print "$DISK"
@@ -55,7 +64,7 @@ android-archive)
     umount /run/linux
     trap - EXIT
     ;;
-sensors|collect-sensors|stock-probe|probe-stock|collect-stock)
+sensors|collect-sensors|stock-probe|probe-stock|collect-stock|collect-owner|collect-touch)
     # The supervisor owns the 60 s deadline. The child loads socinfo, dm-mod and
     # erofs and uses only read-only private mounts, including ro,noload for persist.
     exec /usr/bin/python3.12 -IBS /opt/tools/installer/stock_device.py "$1"

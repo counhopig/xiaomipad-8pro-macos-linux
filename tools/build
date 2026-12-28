@@ -1595,61 +1595,9 @@ def boot_parts(output, inputs):
     return directory / 'esp-shim.bin', directory / 'board.dtb'
 
 
-def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, development=False, root_image=None,
-              project=None, boot_args=(), *, collection_ver, private, prebuilt=False):
-    directory = output / 'boot-inputs'
-    directory.mkdir(exist_ok=True)
-    if not prebuilt:
-        boot_device_tree(output, inputs)
+def boot_arguments(output, data, reset_after=300, development=False, boot_args=()):
     firmware_lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
-    suffix = '-persistent' if persistent else ''
-    variant = '-esp' if esp else ''
-    filename = f'boot{variant}{suffix}.img'
-    command = ['python3', '/project/tools/boot-build-kc.py', '--kc', f'/build/kernelcollection{suffix}.bin',
-               '--fd', f'/build/{board_name()}{variant}.fd', '--dtb', f'/build/boot-inputs/{board_name()}-abl.dtb',
-               '--abl-splash-region', '--output', f'/boot-output/{filename}']
-    if esp:
-        command += ['--esp-bundle', '/boot-output/BOOT.BIN']
-    if prebuilt:
-        command += ['--shim', '/build/boot-inputs/esp-shim.bin', '--board-dtb', '/build/boot-inputs/board.dtb']
-    mounts = []
     if data:
-        for name, path in [('data-seed', data), ('trust-cache', trust)]:
-            if not path or not path.is_file():
-                sys.exit(f'Missing local {name}: {path}')
-        root_image = root_image or output / 'desktop/volumes/disk.img'
-        sys.path.insert(0, str(REPO / 'image'))
-        import trust_gate
-        inventory_dir = output / 'desktop/volumes'
-        previous = inventory_dir / 'inventory.json'
-        inventory = json.loads(previous.read_text()) if previous.is_file() else None
-        if project and not project.is_file():
-            sys.exit(f'Missing local project image: {project}')
-        if (not inventory or not trust_gate.root_matches(inventory, root_image)
-                or inventory['seed_sha256'] != digest(data)
-                or inventory.get('project_sha256') != (digest(project) if project else None)):
-            inventory_dir = output / 'boot-trust-inventory'
-            inventory_dir.mkdir(exist_ok=True)
-            tools = output / 'desktop/volumes/tools'
-            if tools.is_dir() and not (inventory_dir / 'tools').exists():
-                (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
-            scanner = trust_gate.prepare_scanner(inventory_dir)
-            root_inv = output / 'desktop/volumes/root-inventory.json'
-            same_root = root_inv.is_file() and trust_gate.root_matches(json.loads(root_inv.read_text()), root_image)
-            inventory = trust_gate.scan(
-                root_image, data, inventory_dir, scanner,
-                root_inventory=root_inv if same_root else None,
-                project_image=project)
-        mounts += ['-v', f'{root_image.resolve()}:/trust-root.img:ro',
-                   '-v', f'{inventory_dir.resolve()}:/trust-inventory:ro']
-        # The kernel mounts as root the volume with this UUID; Apple's System volume UUID changes with every macOS build.
-        layout = json.loads((root_image.parent / 'disk.json').read_text())
-        system = next(v for v in layout['main']['volumes'] if v['role'] == 1)
-        command += ['--root-image', '/trust-root.img', '--trust-inventory', '/trust-inventory/inventory.json',
-                    '--root-volume-uuid', system['uuid']]
-        for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
-            mounts += ['-v', f'{path.resolve()}:/{name}:ro']
-            command += ['--' + name, '/' + name]
         # Boot the desktop from the system disk on the macos partition. The firmware keeps the panel state.
         config = firmware_lock[board_name()]
         console = config['ramoops_base'] + config['console_offset']
@@ -1714,6 +1662,65 @@ def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_af
         args += ' piano-boot-guard=180 piano-boot-guard-exec=WindowServer piano-reset-to=normal'
     if boot_args:
         args = merge_boot_args(args, boot_args)
+    return args
+
+
+def pack_boot(output, inputs, data, trust, persistent=False, esp=False, reset_after=300, development=False, root_image=None,
+              project=None, boot_args=(), *, collection_ver, private, prebuilt=False):
+    directory = output / 'boot-inputs'
+    directory.mkdir(exist_ok=True)
+    if not prebuilt:
+        boot_device_tree(output, inputs)
+    firmware_lock = tomllib.loads((REPO / 'pins/firmware.lock.toml').read_text())
+    suffix = '-persistent' if persistent else ''
+    variant = '-esp' if esp else ''
+    filename = f'boot{variant}{suffix}.img'
+    command = ['python3', '/project/tools/boot-build-kc.py', '--kc', f'/build/kernelcollection{suffix}.bin',
+               '--fd', f'/build/{board_name()}{variant}.fd', '--dtb', f'/build/boot-inputs/{board_name()}-abl.dtb',
+               '--abl-splash-region', '--output', f'/boot-output/{filename}']
+    if esp:
+        command += ['--esp-bundle', '/boot-output/BOOT.BIN']
+    if prebuilt:
+        command += ['--shim', '/build/boot-inputs/esp-shim.bin', '--board-dtb', '/build/boot-inputs/board.dtb']
+    mounts = []
+    if data:
+        for name, path in [('data-seed', data), ('trust-cache', trust)]:
+            if not path or not path.is_file():
+                sys.exit(f'Missing local {name}: {path}')
+        root_image = root_image or output / 'desktop/volumes/disk.img'
+        sys.path.insert(0, str(REPO / 'image'))
+        import trust_gate
+        inventory_dir = output / 'desktop/volumes'
+        previous = inventory_dir / 'inventory.json'
+        inventory = json.loads(previous.read_text()) if previous.is_file() else None
+        if project and not project.is_file():
+            sys.exit(f'Missing local project image: {project}')
+        if (not inventory or not trust_gate.root_matches(inventory, root_image)
+                or inventory['seed_sha256'] != digest(data)
+                or inventory.get('project_sha256') != (digest(project) if project else None)):
+            inventory_dir = output / 'boot-trust-inventory'
+            inventory_dir.mkdir(exist_ok=True)
+            tools = output / 'desktop/volumes/tools'
+            if tools.is_dir() and not (inventory_dir / 'tools').exists():
+                (inventory_dir / 'tools').symlink_to(tools.resolve(), target_is_directory=True)
+            scanner = trust_gate.prepare_scanner(inventory_dir)
+            root_inv = output / 'desktop/volumes/root-inventory.json'
+            same_root = root_inv.is_file() and trust_gate.root_matches(json.loads(root_inv.read_text()), root_image)
+            inventory = trust_gate.scan(
+                root_image, data, inventory_dir, scanner,
+                root_inventory=root_inv if same_root else None,
+                project_image=project)
+        mounts += ['-v', f'{root_image.resolve()}:/trust-root.img:ro',
+                   '-v', f'{inventory_dir.resolve()}:/trust-inventory:ro']
+        # The kernel mounts as root the volume with this UUID; Apple's System volume UUID changes with every macOS build.
+        layout = json.loads((root_image.parent / 'disk.json').read_text())
+        system = next(v for v in layout['main']['volumes'] if v['role'] == 1)
+        command += ['--root-image', '/trust-root.img', '--trust-inventory', '/trust-inventory/inventory.json',
+                    '--root-volume-uuid', system['uuid']]
+        for name, path in [('data-seed', data), ('trust-cache', trust), *([('project-image', project)] if project else [])]:
+            mounts += ['-v', f'{path.resolve()}:/{name}:ro']
+            command += ['--' + name, '/' + name]
+    args = boot_arguments(output, data, reset_after, development, boot_args)
     command += ['--boot-args', args]
     jobs = build_jobs()
     revision = runpy.run_path(str(REPO / 'tools/project_identity.py'))['revision']()
@@ -2081,8 +2088,9 @@ def main():
     layouts = layout_mod['LAYOUTS']
     presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle', 'prebuilt'])
+    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle', 'prebuilt', 'installer'])
     parser.add_argument('--dist', type=Path, help='empty directory for the four public release archives')
+    parser.add_argument('--prebuilt-sums', type=Path, help='Trusted release checksums for the installer target')
     parser.add_argument('--prebuilt', metavar='DIR|URL', help='bundle using a verified piano release')
     parser.add_argument('--from-source', action='store_true', help='bundle using a local source build (default)')
     parser.add_argument('--firmware-root', type=lambda p: Path(p).resolve(),
@@ -2186,6 +2194,14 @@ def main():
     if output.is_relative_to(REPO):
         parser.error('Build outside the source repository to keep Apple and stock files local')
     inputs = args.inputs.resolve()
+    if args.prebuilt_sums and args.target != 'installer':
+        parser.error('--prebuilt-sums requires installer')
+    if args.target == 'installer':
+        if args.board != 'piano':
+            parser.error('installer requires piano')
+        subprocess.run([sys.executable, REPO / 'tools/installer-build', '--inputs', inputs, '--output', output,
+                        *(['--prebuilt-sums', args.prebuilt_sums] if args.prebuilt_sums else [])], check=True)
+        return
     if args.target == 'prebuilt':
         if args.development or args.persistent_data or args.dry_run:
             parser.error('prebuilt requires a fresh release build')

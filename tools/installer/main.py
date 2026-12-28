@@ -1116,7 +1116,7 @@ class Installer:
             has_prev_id = live_esp_hashes.get(BOOT_PREV_ID) is not None
             remove_prev = decision.drop_prev
             if has_prev_id:
-                prev_id_file = esp.fetch(BOOT_PREV_ID, directory / 'BOOT.PREV.ID')
+                prev_id_file = esp.fetch(BOOT_PREV_ID, directory / 'inspected-BOOT.PREV.ID')
                 prev_id = prev_id_file.read_text(encoding='utf-8', errors='replace')
                 remove_prev = remove_prev or not _prev_id_compatible(prev_id, self.manifest['root_code_sha256'])
             to_remove = []

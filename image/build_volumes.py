@@ -42,7 +42,8 @@ BOARD = tomllib.loads((HERE.parent / 'boards' / os.environ.get('BOARD', 'piano')
 # /chosen/owner-preboot-uuid) and the project image by its own.
 UUID = {'Data': '8748FE31-7E7F-4BFA-A7E2-7A4F5E14D0F6', 'Preboot': BOARD['adt']['chosen']['string']['owner-preboot-uuid'],
         'VM': '94D9A681-30FD-4E05-A25B-CCC880E223F4', 'xART': 'BEAD0774-B5B1-4340-AA3E-281CFF2E0EF1',
-        'Hardware': '309C890D-A9BD-4465-9741-9826BB6C3C70', 'Project': '5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3'}
+        'Hardware': '309C890D-A9BD-4465-9741-9826BB6C3C70', 'iSCPreboot': '8A7B9546-1F9B-402A-BB56-19ABF4557660',
+        'Project': '5E1D2B7C-93A4-4F06-8C2E-6B0F4D9A71C3'}
 VOLUME = {'System': 0, 'Data': 1, 'Preboot': 2, 'VM': 3}   # the main container's volumes, by the Linux driver's vol=
 RECIPE_VOLUMES = ('Data', 'Project')
 MOUNTS = '.project-mounts'
@@ -147,13 +148,14 @@ test "$#" -gt 0
 
 
 def stage_data(tools, container, os_image, tmp, recipe):
-    """Apple's Data template, the account and the recipe's Data files into the Data volume."""
+    """Apple's Data template, the account and the recipe's Data files into the Data volume. OS_IMAGE: Apple's OS container, or
+    None to read Apple's System volume from CONTAINER, where it is the same volume."""
     work = tmp.parent
     archive = tmp / 'overlay.tar'
     settings = recipe.get('settings', {})
-    overlay(archive, 'Data', recipe, settings, original_settings(tools, os_image, tmp))
+    overlay(archive, 'Data', recipe, settings, original_settings(tools, os_image or container, tmp))
     env = {'SEED_USER': settings.get('user', ''), 'SEED_TEMPLATES': ' '.join(seed.user_templates(settings))}
-    inputs = {'os': (os_image, 'apfs'), 'overlay': (archive, 'file')}
+    inputs = {'os': (os_image, 'apfs') if os_image else (VOLUME['System'], 'volume'), 'overlay': (archive, 'file')}
     volume_job(tools, 'Data', container, VOLUME['Data'], ARCHIVE_OPTIONS + (HERE / 'data-template.sh').read_text(),
                work/'Data.log', inputs=inputs, env=env)
     verify = '''ls -ld *
@@ -177,23 +179,30 @@ def cryptexes(tools, container, system_cryptex, app_cryptex, in_system):
                    inputs={'os': (system_cryptex, 'apfs')}, env={'PART': 'system', 'IN_SYSTEM': 1})
 
 
-def check(tools, disk, layout):
+def check(tools, disk, layout, work=None):
     """The pinned apfsck over both containers of the disk, in the guest (each container is a window of the disk)."""
-    work = tools.work.parent
+    work = work or tools.work.parent
     apfsck = tools.apfsck()
-    script = 'for disk in /dev/vda /dev/vdb; do status=0; /apfsck "$disk" || status=$?; echo "apfsck $disk: $status"; done\n'
+    script = ''.join(f'status=0; {q(apfsck)} {device} || status=$?; echo "apfsck {name}: $status"\n'
+                     for device, name in (('/dev/vda', 'isc'), ('/dev/vdb', 'main')))
     windows = {i: (layout[name]['offset'], layout[name]['size']) for i, name in enumerate(('isc', 'main'))}
-    text = job(tools, 'apfsck', script, [(disk, False), (disk, False)], work/'apfsck.log', ranges=windows, binaries={'/apfsck': apfsck})
-    if re.findall(r'apfsck (/dev/vd[ab]): (\d+)', text) != [('/dev/vda', '0'), ('/dev/vdb', '0')]:
+    text = job(tools, 'apfsck', script, [(disk, False), (disk, False)], work/'apfsck.log', ranges=windows,
+               binaries={str(apfsck): apfsck})
+    if re.findall(r'apfsck (isc|main): (\d+)', text) != [('isc', '0'), ('main', '0')]:
         raise RuntimeError(f'apfsck found errors in the system disk (log {work / "apfsck.log"})')
 
 
-def system(tools, disk, size, image, recipe, in_system):
-    tmp = disk.parent
-    layout = system_disk.assemble(image('OS'), disk, size, UUID, tools.mkapfs())
-    container = (disk, layout['main']['offset'], layout['main']['size'])
+def system(tools, disk, size, image, recipe, in_system, tmp=None, grown=None):
+    """The system disk DISK of SIZE bytes. On a disk written in place (system_disk.assemble), image('OS') is None (Apple's
+    container is in place), GROWN the bytes its main container has until system_disk.finish, and TMP a scratch directory; the
+    check then waits for finish()."""
+    tmp = tmp or disk.parent
+    layout = system_disk.assemble(image('OS'), disk, size, UUID, tools.mkapfs(), grown, tmp)
+    container = (disk, layout['main']['offset'], grown or layout['main']['size'])
     cryptexes(tools, container, image('Cryptex1,SystemOS'), image('Cryptex1,AppOS'), in_system)
     stage_data(tools, container, image('OS'), tmp, recipe)
+    if grown:
+        return layout
     check(tools, disk, layout)
     layout = system_disk.volumes(disk, tools.mkapfs())
     for name, container in layout.items():

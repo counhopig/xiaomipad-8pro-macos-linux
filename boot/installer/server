@@ -6,13 +6,37 @@ export PATH=/bin LC_ALL=C
 # The session deadline in init counts from the last of these marks: the uptime when a command starts and
 # when it ends.
 mark() { { read -r up _ </proc/uptime && echo "${up%.*}" >/run/installer-active; } 2>/dev/null; }
+# The first complete frame takes ownership through disconnect. The latch
+# prevents the UI taking over between commands or during a host reconnect.
+# A standalone host-only server has no competing setup process. In
+# the RAM image latch ownership before accepting even the first command.
+shared=no
+if [ -e /etc/installer-board ] || [ -x /bin/installer-setup ]; then
+    exec 9>>/run/installer-writer
+    shared=yes
+fi
+# Only the initial read-only inspection may wait behind the tablet probe.
+# Stay within Serial.run's 180-second frame deadline. Never retry a command.
+claim() {
+    [ "$shared" = yes ] || return 0
+    case "$1" in
+        'installer-device inspect') flock -w 120 9 || return 1 ;;
+        *) flock -n 9 || return 1 ;;
+    esac
+    touch /run/installer-host
+}
 while IFS=' ' read -r token command; do
     case "$token" in
         I[0-9]*)
             mark
             printf '\nBEGIN %s\n' "$token"
-            /bin/sh -c "$command"
-            result=$?
+            if claim "$command"; then
+                /bin/sh -c "$command"
+                result=$?
+            else
+                printf 'Tablet installer busy. Retry after it finishes.\n'
+                result=75
+            fi
             mark
             printf '\nEND %s %s\n' "$token" "$result"
             ;;

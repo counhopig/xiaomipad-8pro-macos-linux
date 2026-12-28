@@ -1,0 +1,1004 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""Offline local assembly, stock-preserving gates and interrupted writes on synthetic storage."""
+from contextlib import nullcontext, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import shlex
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+REPO = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO / 'tools/installer'))
+import tablet
+import setup_server
+import test_install as host
+import test_self_image as publisher
+import isc_volumes
+import system_disk as disk
+from layout import CFG, GIB, MACOS_NAME, SECTOR, PROTECTED_COUNT, stock, validate
+from transport import LocalSerial
+
+assembly = runpy.run_path(str(tablet.ASSEMBLY))
+SERIAL = 'DEMO0001'
+
+
+def factory():
+    import layout
+    cfg = layout.CFG
+    parts = [layout.Partition(row['number'], row['first'], row['last'], row['name'], row['type'], str(row['number']))
+             for row in cfg['protected']]
+    parts.append(layout.Partition(PROTECTED_COUNT + 1, cfg['userdata_first_lba'], cfg['last_usable_lba'],
+                                  'userdata', layout.ANDROID, 'USER'))
+    return layout.Table(cfg['disk_sectors'], cfg['last_usable_lba'], 'TEST', parts)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class CutPower(Exception):
+    pass
+
+
+class FixtureSerial(LocalSerial):
+    """Run the common update's file copies and readbacks inside a disposable root only."""
+    def run(self, command, **options):
+        if command == 'sync && blockdev --setro ' + CFG['disk']:
+            return ''
+        if '/dev/' in command and command != 'sha256sum ' + tablet.LIVE + 'boot_a':
+            raise AssertionError(command)
+        rename_id = f'mv /run/esp/{tablet.main.BOOT_PREV_ID}.NEW /run/esp/{tablet.main.BOOT_PREV_ID}'
+        cut = self.cut == 'rotation' and rename_id in command
+        for prefix in ('/run/', tablet.LIVE):
+            command = command.replace(prefix, shlex.quote(str(self.root)) + prefix)
+        result = super().run(command.replace('sync', ':'), quiet=True)
+        if cut:
+            raise CutPower()
+        return result
+
+
+def local_update(root, cut=None, firmware=None):
+    """Simulate a boot with fresh Python state and a completely empty RAM workspace."""
+    esp = root / 'run/esp'
+    work = root / 'work'
+    work.mkdir()
+    layout = 'android-linux-macos'
+    version = (REPO / 'VERSION').read_text().strip()
+    installed = dict(version='old', disk_bytes=64 * GIB, root_code_sha256='a' * 64,
+                     system_sha256='b' * 64, macos='26C62', scan={'disk.json': 'c' * 64})
+    app = tablet.TabletInstaller('update', layout, work=work, shell=FixtureSerial(root))
+    app.channel.cut = cut
+    app.table = tablet.new_table(factory(), layout, {})
+    for part in app.table.parts:
+        # GUIDs of a fixed device are stable across boots.
+        if part.number > PROTECTED_COUNT:
+            app.table.parts[app.table.parts.index(part)] = tablet.replace(part, guid=str(part.number))
+    boot = app.path(tablet.LIVE + 'boot_a')
+    app.current = {'boot_a': dict(bytes=boot.stat().st_size, sha256=tablet.main.digest(boot))}
+    app.args.serial = SERIAL
+    app.pack_digest = 'd' * 64
+    app.installed, app.scan = installed, installed['scan']
+    app.checkpoint = (17, 19, 'e' * 64)
+    app.resuming_update = (esp / tablet.UPDATE_TXN).exists()
+    app.ready_to_write = app.connect = app.prepare = app.mark_boot = Mock()
+    app.esp = lambda write=False: nullcontext(esp)
+    mounted = tablet.main.Esp(app.channel, 'fixture', 'fixture')
+    mounted.mount_ro = mounted.mount_rw = lambda: nullcontext(mounted)
+    app._esp = lambda device: mounted
+    app.installed_sensor_pack = Mock(return_value=True)
+    if firmware:
+        app.board_toml, app.gop_toml = firmware.board_toml, firmware.gop_toml
+    else:
+        app._inspect_boot_result = lambda path: (True, {}, None)
+        app.keeps_boot = Mock(return_value=True)
+    system = Mock(installed_xid=17, installed_checkpoint_block=19, installed_checkpoint_sha256='e' * 64)
+    system.differs.return_value = False
+    system.system.return_value = ['fixture']
+    app.installed_system = lambda: nullcontext(system)
+
+    def assemble(*args, **kwargs):
+        files = {}
+        for role, name in app.update_files().items():
+            path = work / name
+            data = {'stage0': firmware.stage0_bytes, 'uefi_esp': firmware.uefi_esp_bytes} if firmware else {}
+            path.write_bytes(data.get(role, os.urandom(32)))
+            files[role] = path
+        return dict(files=files, version=dict(installed, version=version, project_sha256=sha(os.urandom(32))))
+
+    def offline(*args, **kwargs):
+        raise AssertionError('resume tried to reassemble or download')
+
+    app.assembly_module = {'release_sums': offline, 'update': offline} if app.resuming_update else {
+        'release_sums': Mock(), 'update': assemble}
+    write = app._write_update_txn
+
+    def interrupt(state, *args, **kwargs):
+        if not (esp / tablet.UPDATE_TARGET).is_file():
+            raise AssertionError('PREPARED before durable target')
+        write(state, *args, **kwargs)
+        if state == cut:
+            raise CutPower()
+
+    app._write_update_txn = interrupt
+    with patch.object(tablet.esp_firmware, 'read_bundle', return_value=[]), \
+            patch.dict(tablet.esp_firmware.CACHE, stage_esp=Mock()), patch.object(tablet.esp_firmware, 'add_to_bundle'), \
+            patch.object(tablet.owner_inputs, 'publish'), patch.object(os, 'sync'), \
+            patch.object(isc_volumes, 'check_live', return_value=app.checkpoint):
+        app.run(confirmed=True)
+    return app
+
+
+class Tablet(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.shell = LocalSerial(self.root)
+        self.app = tablet.TabletInstaller('install', 'android-macos', work=self.root, shell=self.shell)
+        self.app.args.serial = SERIAL
+        self.app.table = factory()
+        self.app.existing = 'stock'
+
+    def test_geometry_and_partition_identity(self):
+        for layout in tablet.LAYOUTS:
+            table = tablet.new_table(factory(), layout, {})
+            self.assertEqual(table.parts[:PROTECTED_COUNT], factory().parts[:PROTECTED_COUNT])
+            self.assertEqual(stock(table), factory())
+            self.assertGreaterEqual(table.part(MACOS_NAME).size, 64 * GIB)
+            self.assertEqual(tablet.shares(table, layout)['android'], CFG['android_gib'])
+            self.assertEqual(validate(table), layout.removeprefix('android-'))
+        for layout, sizes in [('macos', {}), ('android-macos', {'android': True}),
+                              ('android-macos', {'android': 1024}), ('android-linux-macos', {'linux': 1})]:
+            self.assertRaises(ValueError, tablet.new_table, factory(), layout, sizes)
+
+    def test_wrong_board_lock_serial_and_slot(self):
+        good = 'hwid.project=9 androidboot.serialno=DEMO0001 androidboot.slot_suffix=_a androidboot.flash.locked=0'
+        self.assertEqual(tablet.boot_identity(good), SERIAL)
+        for bad in (good.replace('=9', '=8'), good.replace('=_a', '=_b'), good.replace('=0', '=1'),
+                    good.replace(SERIAL, ''), good + ' hwid.project=9', good + ' androidboot.verifiedbootstate=green',
+                    good + ' androidboot.vbmeta.device_state=locked', good.split(' androidboot.flash')[0],
+                    good + ' androidboot.vbmeta.device_state=locked androidboot.vbmeta.device_state=unlocked'):
+            self.assertRaises(ValueError, tablet.boot_identity, bad)
+        self.shell.path('/run').mkdir()
+        self.shell.path('/run/abl-bootargs').write_text(good.replace('=9', '=8'))
+        with patch.object(self.shell, 'run') as run:
+            self.assertRaises(ValueError, self.app.connect)
+            run.assert_not_called()
+
+    def test_double_gauge_and_low_power(self):
+        supplies = self.shell.path('/sys/class/power_supply')
+        for number in range(2):
+            gauge = supplies / f'bq-{number}'
+            (gauge / 'device/of_node').mkdir(parents=True)
+            (gauge / 'device/of_node/compatible').write_bytes(b'ti,bq27z561\0')
+            (gauge / 'type').write_text('Battery')
+            (gauge / 'capacity').write_text('50')
+            (gauge / 'status').write_text('Charging')
+            if number == 0:
+                self.assertRaises(ValueError, self.app.check_power)
+        self.app.check_power()
+        for invalid in ('29', '-1', '101', 'unknown'):
+            (gauge / 'capacity').write_text(invalid)
+            self.assertRaises(ValueError, self.app.check_power)
+
+    def test_five_modes_require_exact_confirmation(self):
+        for mode in tablet.MODES:
+            app = tablet.TabletInstaller(mode, shell=self.shell, work=self.root)
+            with patch.object(app, 'connect') as connect:
+                for value in (False, None, 'yes', 1):
+                    self.assertRaises(ValueError, app.run, confirmed=value)
+                connect.assert_not_called()
+        self.assertEqual(self.app.modes({}), ['install'])
+        self.app.existing = 'macos'
+        self.assertEqual(self.app.modes({'txn': True}), ['update'])
+        self.assertNotIn('restore-android', self.app.modes({}))
+        self.assertNotIn('reinstall-macos', self.app.modes({}))
+        self.assertIn('restore-android', self.app.modes({'backup': True}))
+
+    def test_owner_failure_precedes_writes(self):
+        with patch.object(self.app, 'connect'), patch.object(self.app, 'read_esp', return_value={}), \
+                patch.object(self.app, 'check_memory'), \
+                patch.object(self.app, 'check_power'), patch.object(self.app, 'boot_inputs'), \
+                patch.object(self.app, 'owner', side_effect=ValueError('Missing sensors')), \
+                patch.object(self.shell, 'run') as command, patch.object(self.app, 'install') as install:
+            self.shell.path('/proc').mkdir()
+            self.shell.path('/proc/meminfo').write_text('MemAvailable: 8388608 kB')
+            self.assertRaisesRegex(ValueError, 'Missing sensors', self.app.run, confirmed=True)
+            command.assert_not_called()
+            install.assert_not_called()
+
+    def test_resume_binding_and_no_erase_replay(self):
+        self.app.table = tablet.new_table(factory(), 'android-macos', {})
+        backup = self.root / 'backup'
+        backup.mkdir()
+        (backup / 'backup.json').write_text('{}')
+        saved = self.app.state_record('assembling')
+        tablet.validate_resume(saved, self.app.table, SERIAL, backup)
+        for key in ('layout', 'mode', 'region', 'serial', 'table', 'phase', 'version', 'backup'):
+            self.assertRaises(ValueError, tablet.validate_resume, dict(saved, **{key: 'bad'}), self.app.table, SERIAL, backup)
+        self.app.saved = saved
+        with patch.object(self.app, 'save_phase'), patch.object(self.app, 'erase') as erase, \
+                patch.object(self.app, 'write_table') as gpt:
+            self.app.partition()
+            erase.assert_not_called()
+            gpt.assert_not_called()
+        (backup / 'backup.json').write_text('changed')
+        self.assertRaises(ValueError, tablet.validate_resume, saved, self.app.table, SERIAL, backup)
+
+    def test_reject_stale_erase_on_resume(self):
+        self.app.saved = dict(phase='prepared')
+        self.app.current = {'boot_a': 'stock'}
+        (self.root / 'backup').mkdir()
+        (self.root / 'backup/backup.json').write_text(json.dumps({'android': self.app.current}))
+        esp = self.root / 'esp'
+        device_id = esp / tablet.identity.FILE
+        device_id.parent.mkdir(parents=True)
+        device_id.touch()
+        with patch.object(tablet.identity, 'unpack'):
+            self.app.check_resume(esp)
+            for name in (tablet.BOOT, tablet.VERSION, tablet.main.MENU, tablet.UPDATE_TXN):
+                path = esp / name
+                path.parent.mkdir(exist_ok=True, parents=True)
+                path.touch()
+                self.assertRaises(ValueError, self.app.check_resume, esp)
+                path.unlink()
+            self.app.current = {'boot_a': 'hooked'}
+            self.assertRaises(ValueError, self.app.check_resume, esp)
+
+    def test_only_known_erase_targets(self):
+        self.app.apply = True
+        with patch.object(self.shell, 'run') as run:
+            for name in ('persist', 'super', 'boot_a', 'init_boot_a', 'modem_b', 'macos', 'macos_esp'):
+                self.assertRaises(ValueError, self.app.erase, name)
+            run.assert_not_called()
+
+    def test_store_bitmap_before_header_and_short_write(self):
+        path = self.root / 'store'
+        with path.open('wb') as f:
+            f.truncate(64 * GIB)
+        pages = disk.store_pages(64 * GIB)
+        first, workspace = assembly['workspace_of'](64 * GIB, pages)
+        self.assertGreaterEqual(64 * GIB - (first + workspace) * SECTOR, 24 * GIB)
+        self.assertLess(workspace * SECTOR, 40 * GIB)
+        self.assertGreater(disk.geometry(pages * SECTOR)[1][1], 60 * GIB)
+        for size in (32 * GIB, 63 * GIB + 1):
+            self.assertRaises(ValueError, assembly['workspace_of'], size, disk.store_pages(size))
+        commit = assembly['store_commit']
+        self.assertRaises(ValueError, commit, path, pages, (workspace, {pages}))
+        with patch.object(os, 'pwrite', return_value=1):
+            self.assertRaises(OSError, commit, path, pages, (workspace, set()))
+        self.assertEqual(isc_volumes.read_blocks(path, [0])[0], bytes(SECTOR))
+        offsets = []
+        write = os.pwrite
+
+        def record(fd, data, offset):
+            offsets.append(offset)
+            return write(fd, data, offset)
+        with patch.object(os, 'pwrite', side_effect=record):
+            self.assertEqual(commit(path, pages, (workspace, {pages - 1})), workspace + 1)
+        self.assertEqual(offsets, [SECTOR, 0])
+        self.assertEqual(isc_volumes.read_blocks(path, [0])[0], disk.store_header(pages, workspace + 1))
+        self.assertRaises(ValueError, isc_volumes.read_blocks, path, [-1])
+        self.assertRaises(ValueError, isc_volumes.read_blocks, path, [64 * GIB // SECTOR])
+
+    def test_cancelled_download_is_resumed_and_rehashed(self):
+        target = self.root / 'bundle'
+        response = io.BytesIO(b'first')
+        response.status, response.url = 200, 'https://example.invalid/file'
+        progress = assembly['Progress'](lambda *args: False, 'download', 10)
+        check = lambda path: self.assertEqual(path.read_bytes(), b'firstagain')
+        with patch('urllib.request.urlopen', return_value=response):
+            self.assertRaises(InterruptedError, assembly['download'], response.url, target, progress, check)
+        self.assertFalse(target.exists())
+        response = io.BytesIO(b'again')
+        response.headers = {'Content-Range': 'bytes 5-9/10'}
+        response.status, response.url = 206, 'https://example.invalid/file'
+        with patch('urllib.request.urlopen', return_value=response) as request:
+            assembly['download'](response.url, target, assembly['Progress'](None, 'download', 10), check)
+            self.assertEqual(request.call_args.args[0].get_header('Range'), 'bytes=5-')
+        self.assertEqual(target.read_bytes(), b'firstagain')
+        self.assertRaises(ValueError, assembly['download'], 'http://example.invalid', target, progress, check)
+
+    def test_region_is_the_only_recipe_on_esp(self):
+        account = self.root / 'account'
+        account.write_text(tablet.recipe('zh_CN', 'privateuser', 'do-not-write'))
+        path = assembly['region_recipe'](account, self.root / 'region')
+        self.assertIn('zh_CN', path.read_text())
+        self.assertNotIn('privateuser', path.read_text())
+        self.assertNotIn('do-not-write', path.read_text())
+
+    def test_missing_or_tampered_scan_blocks_download(self):
+        path = self.root / tablet.VERSION
+        path.parent.mkdir(parents=True)
+        path.write_text('{}')
+        with patch('urllib.request.urlopen') as fetch:
+            self.assertRaises(ValueError, assembly['check_scan'], self.root, 64 * GIB)
+            scan = self.root / assembly['SCAN']
+            scan.mkdir()
+            for name in ('root-inventory.json', 'apple.trustcache', 'disk.json', 'recipe.toml'):
+                (scan / name).write_bytes(b'fixture')
+            assembly['bind_scan'](self.root, dict(disk_bytes=64 * GIB))
+            (scan / 'disk.json').write_bytes(b'corrupt')
+            self.assertRaisesRegex(ValueError, 'Damaged scan', assembly['check_scan'], self.root, 64 * GIB)
+            fetch.assert_not_called()
+
+    def test_live_apfs_checkpoint_is_required(self):
+        system = Mock(installed_xid=7, installed_checkpoint_block=9, installed_checkpoint_sha256='a' * 64)
+        system.system.return_value = {0: 'SYSTEM', 2: 'PREBOOT'}
+        layout = {'main': {'volumes': [dict(index=0, role=1, uuid='system'), dict(index=2, role=16, uuid='preboot')]}}
+        self.assertEqual(isc_volumes.check_live(system, layout), (7, 9, 'a' * 64))
+        system.system.return_value[0] = 'FOREIGN'
+        self.assertRaises(ValueError, isc_volumes.check_live, system, layout)
+
+    def test_failed_android_readback_restores_verified_previous_boot(self):
+        app = self.app
+        app.mode = 'restore-android'
+        app.current = {'boot_a': dict(bytes=4, sha256=sha(b'boot'))}
+        live = self.shell.path(tablet.LIVE + 'boot_a')
+        live.parent.mkdir(parents=True)
+        live.write_bytes(b'boot')
+        target = self.root / 'backup/android/boot_a.img'
+        target.parent.mkdir(parents=True)
+        target.write_bytes(b'orig')
+
+        def command(cmd):
+            if '--flushbufs' in cmd and live.read_bytes() == b'orig':
+                live.write_bytes(b'or')
+
+        with patch.object(app, 'ready_to_write'), patch.object(tablet.stock_device, 'source', return_value=live), \
+                patch.object(app.channel, 'run', side_effect=command) as run:
+            self.assertRaisesRegex(ValueError, 'restored and verified', app.write_boot, target)
+        self.assertEqual(live.read_bytes(), b'boot')
+        self.assertIn('--setro', run.call_args.args[0])
+
+    def update_device(self, case):
+        root = self.root / case
+        esp = root / 'run/esp'
+        (esp / tablet.BOOT).parent.mkdir(parents=True)
+        (esp / tablet.BOOT).write_bytes(b'old-payload')
+        boot = root / (tablet.LIVE + 'boot_a').lstrip('/')
+        boot.parent.mkdir(parents=True)
+        boot.write_bytes(b'boot')
+        return root, esp
+
+    def lose_ram(self, root):
+        shutil.rmtree(root / 'work')
+        for path in (root / 'run').iterdir():
+            if path.is_file():
+                path.unlink()
+
+    def interrupted(self, phase):
+        root, esp = self.update_device(phase)
+        self.assertRaises(CutPower, local_update, root, phase)
+        self.lose_ram(root)
+        state = 'PREPARED' if phase == 'rotation' else phase
+        self.assertEqual(json.loads((esp / tablet.UPDATE_TXN).read_text())['state'], state)
+        return root, esp
+
+    def next_boot(self, root, esp, previous):
+        child = 'from test_tablet import local_update, Path, sys; local_update(Path(sys.argv[1]))'
+        subprocess.run([sys.executable, '-B', '-c', child, str(root)], cwd=Path(__file__).parent,
+                       check=True, stdout=subprocess.DEVNULL)
+        self.assertFalse((esp / tablet.UPDATE_TXN).exists())
+        self.assertFalse((esp / tablet.UPDATE_TARGET).exists())
+        self.assertEqual((esp / 'EFI/DARWIN/BOOT.PREV.BIN').read_bytes(), previous)
+        self.assertEqual((esp / tablet.main.BOOT_PREV_ID).read_text(), 'a' * 64 + '\n')
+        self.assertNotEqual((esp / tablet.BOOT).read_bytes(), previous)
+
+    def test_second_local_update_rotates_the_first_payload(self):
+        root, esp = self.update_device('second')
+        local_update(root)
+        self.assertFalse((esp / tablet.UPDATE_TXN).exists())
+        self.assertEqual((esp / 'EFI/DARWIN/BOOT.PREV.BIN').read_bytes(), b'old-payload')
+        self.assertTrue((esp / tablet.main.BOOT_PREV_ID).is_file())
+        previous = (esp / tablet.BOOT).read_bytes()
+        self.lose_ram(root)
+        self.next_boot(root, esp, previous)
+
+    def test_resume_after_previous_id_rename_before_payload(self):
+        root, esp = self.interrupted('rotation')
+        expected = (esp / tablet.STAGED / 'BOOT.BIN').read_bytes()
+        self.assertTrue((esp / tablet.main.BOOT_PREV_ID).is_file())
+        self.assertEqual((esp / tablet.BOOT).read_bytes(), b'old-payload')
+        self.next_boot(root, esp, b'old-payload')
+        self.assertEqual((esp / tablet.BOOT).read_bytes(), expected)
+
+    def test_resume_exact_files_in_fresh_process_after_each_local_phase(self):
+        for phase in ('PREPARED', 'ESP_COMMITTED'):
+            with self.subTest(phase=phase):
+                root, esp = self.interrupted(phase)
+                staged = esp / tablet.STAGED
+                expected = {name: (staged / name).read_bytes() for name in
+                            ('BOOT.BIN', 'VERSION', 'UniXNU.efi', 'Ext4Dxe.efi')}
+                self.next_boot(root, esp, b'old-payload')
+                for name, data in expected.items():
+                    directory = 'EFI/UniXNU' if name.endswith('.efi') else 'EFI/DARWIN'
+                    self.assertEqual((esp / directory / name).read_bytes(), data)
+
+    def test_resume_rejects_changed_artifacts_identity_or_checkpoint(self):
+        root, esp = self.interrupted('PREPARED')
+        for path in [esp / tablet.UPDATE_TXN, *(esp / tablet.STAGED).iterdir()]:
+            name = path.name
+            original = path.read_bytes()
+            if name.endswith('.json') or name.endswith('.TXN'):
+                obj = json.loads(original)
+                if name.endswith('.json'):
+                    obj['binding']['checkpoint'][0] += 1
+                else:
+                    obj['bundle_sha256'] = '0' * 64
+                path.write_text(json.dumps(obj))
+            else:
+                path.write_bytes(original[:-1])
+            with self.subTest(name=name):
+                self.assertRaises(ValueError, local_update, root)
+            shutil.rmtree(root / 'work')
+            path.write_bytes(original)
+        self.assertEqual((esp / tablet.BOOT).read_bytes(), b'old-payload')
+
+    def test_update_never_attempts_a_remote_trial(self):
+        self.app.mode = 'update'
+        self.app.args.action = 'update'
+        self.app.scan, self.app.installed = {}, {}
+        self.app.checkpoint = (1, 2, 'a' * 64)
+        self.app.assembly_module = {'update': Mock()}
+        self.app.sums = self.root / 'sums'
+        with patch.object(self.app, 'esp', return_value=nullcontext(self.root)), \
+                patch.object(self.app, 'local_bundle'), patch.object(self.app, 'ready_to_write'), \
+                patch.object(self.app, 'installed_system', return_value=nullcontext(Mock())), \
+                patch.object(isc_volumes, 'check_live', return_value=self.app.checkpoint), \
+                patch.object(self.app, 'keeps_boot', return_value=False), \
+                patch.object(self.app, '_update_with_system') as apply:
+            self.assertRaisesRegex(ValueError, 'host tools/install', self.app.update)
+            apply.assert_not_called()
+
+    def environment_release(self):
+        version = (REPO / 'VERSION').read_text().strip()
+        image, initrd = b'sealed-fixture', b'initrd'
+        cmdline = f'piano.installer=1 piano.initrd_sha256={sha(initrd)}\n'.encode()
+        files = {'installer.img': image, 'Image': b'kernel', 'initramfs.img': initrd,
+                 'piano.dtb': b'dtb', 'cmdline': cmdline}
+        specs = {name: dict(size=len(data), sha256=sha(data)) for name, data in files.items()}
+        raw = json.dumps(dict(format=1, board='piano', version=version, files=specs)).encode()
+        assets = [dict(name=name, browser_download_url=f'{tablet.ASSETS}/v{version}/{name}', digest='sha256:' + sha(data))
+                  for name, data in [('PREBUILT-SHA256SUMS', b'index'), ('installer.img', image),
+                                     (tablet.RELEASE_MANIFEST, raw)]]
+        return dict(tag_name='v' + version, assets=assets), raw, files
+
+    def test_release_must_authenticate_the_manifest_and_image(self):
+        entry, raw, files = self.environment_release()
+        version = entry['tag_name'][1:]
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps([entry]).encode(), raw]):
+            selected = tablet.latest_release()
+        self.assertEqual(selected['manifest'], raw)
+        self.assertEqual(selected['manifest_sha256'], sha(raw))
+        self.assertEqual(selected['sha256'], sha(files['installer.img']))
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps(entry).encode(), raw]) as fetch:
+            self.assertEqual(tablet.latest_release(version=version), selected)
+            self.assertEqual(fetch.call_args_list[0].args[0], tablet.RELEASES_API + '/tags/v' + version)
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps([entry]).encode(), raw + b' ']):
+            self.assertRaisesRegex(ValueError, 'digest', tablet.latest_release)
+        doc = json.loads(raw)
+        for bad in (dict(doc, board='another'), dict(doc, format=True), dict(doc, files={}),
+                    dict(doc, version='0.0.0'), dict(doc, files=dict(doc['files'], Image=dict(size=-1)))):
+            data = json.dumps(bad).encode()
+            self.assertRaises(ValueError, tablet.release_files, data, sha(data), version)
+        for key, value in (('browser_download_url', 'https://example.invalid/installer-manifest.json'),
+                           ('digest', None)):
+            bad = dict(entry, assets=[*entry['assets'][:2], dict(entry['assets'][2], **{key: value})])
+            with patch.object(tablet, 'release_bytes', return_value=json.dumps([bad]).encode()):
+                self.assertIsNone(tablet.latest_release())
+
+    def test_helper_invocation_and_confirmation_only_after_matching_efi_boot(self):
+        entry, raw, files = self.environment_release()
+        pin, version = sha(raw), entry['tag_name'][1:]
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps([entry]).encode(), raw]):
+            self.app.target_release = tablet.latest_release()
+        self.app.current = {'boot_a': dict(bytes=len(files['installer.img']))}
+        self.app.existing = 'macos'
+        esp = self.root / 'esp'
+        menu = esp / tablet.main.MENU
+        menu.parent.mkdir(parents=True)
+        menu.write_text('fixture')
+        directory = f'EFI/installer/{version}-{pin}'
+        active = Mock(return_value=directory)
+        helper = self.root / 'helper'
+        helper.touch(mode=0o755)
+        writable = []
+        ready = Mock()
+
+        def mount(write=False):
+            if write:
+                self.assertTrue(ready.called)
+                writable.append(write)
+            return nullcontext(esp)
+
+        def download(url, path, progress, check, size):
+            path.write_bytes(files['installer.img'])
+            check(path)
+
+        self.app.assembly_module = dict(Progress=assembly['Progress'], download=download)
+        self.app.esp, self.app.ready_to_write = mount, ready
+        self.app.boot_inputs = Mock(return_value=self.app.current)
+        with patch.object(tablet, 'SELF_IMAGE', helper), patch.object(os, 'sync'), \
+                patch.object(tablet.main.menu_config, 'installer_directory', active, create=True), \
+                patch('subprocess.run') as run:
+            self.app.update_installer()
+            run.assert_called_once_with([helper, esp, '--from', self.root / 'installer.img',
+                                         '--manifest', self.root / tablet.RELEASE_MANIFEST, '--manifest-sha256', pin],
+                                        check=True, timeout=180)
+            self.assertEqual((self.root / tablet.RELEASE_MANIFEST).read_bytes(), raw)
+            self.assertEqual(json.loads((esp / tablet.PENDING).read_bytes())['pin'], pin)
+            run.reset_mock()
+            self.app.confirm_environment()  # same session or direct fastboot
+            (esp / directory).mkdir(parents=True)
+            (esp / directory / '.installer-manifest.json').write_bytes(raw)
+            for name, data in [('/run/installer-efi', b''), ('/proc/cmdline', files['cmdline']),
+                               ('/sys/firmware/devicetree/base/chosen/piano,installed-os', bytes(4)),
+                               ('/etc/piano-installer.json', json.dumps(dict(version=version, kernel_sha256=sha(b'kernel'),
+                                                                            dtb_sha256=sha(b'dtb'))).encode())]:
+                path = self.shell.path(name)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(data)
+            self.app.confirm_environment()  # no EFI firmware directory
+            self.shell.path('/sys/firmware/efi').mkdir()
+            active.return_value = 'EFI/installer/old'
+            self.assertRaisesRegex(ValueError, 'Active installer', self.app.confirm_environment)
+            active.return_value = directory
+            self.shell.path('/proc/cmdline').write_bytes(b'older installer\n')
+            self.assertRaisesRegex(ValueError, 'Running installer', self.app.confirm_environment)
+            run.assert_not_called()
+            self.assertEqual(len(writable), 1)
+            self.shell.path('/proc/cmdline').write_bytes(files['cmdline'])
+            run.side_effect = subprocess.CalledProcessError(1, 'fixture')
+            self.assertRaises(subprocess.CalledProcessError, self.app.confirm_environment)
+            self.assertTrue((esp / tablet.PENDING).is_file())
+            self.assertFalse(self.app.apply)
+            run.reset_mock(side_effect=True)
+            self.app.confirm_environment()
+            run.assert_called_once_with([helper, esp, '--manifest-sha256', pin, '--confirm'], check=True, timeout=180)
+            self.assertFalse((esp / tablet.PENDING).exists())
+            self.app.confirm_environment()
+            self.assertEqual(run.call_count, 1)
+
+    def test_installer_mode_requires_the_external_helper(self):
+        with patch.object(tablet, 'SELF_IMAGE', self.root / 'not-present'), patch('subprocess.run') as command:
+            self.assertRaisesRegex(ValueError, 'menu support', self.app.update_installer)
+            command.assert_not_called()
+
+    def test_apple_member_set_and_release(self):
+        assembly['preflight']()
+        self.assertEqual(assembly['macos_build'](), '26C62')
+        _, members = assembly['apple_members']('26C62')
+        self.assertEqual(set(members), {*assembly['APPLE'], 'KernelCache'})
+        self.assertEqual(len(assembly['macos_release'].release()['system_sha256']), 64)
+        self.assertRaises(ValueError, assembly['macos_release'].check_release, [])
+
+    @unittest.skipUnless(os.environ.get('INSTALLER_LOOP_TEST') == '1', 'requires isolated Linux loop devices')
+    def test_loop_store(self):
+        backing = self.root / 'disk'
+        size = 64 * GIB
+        with backing.open('wb') as stream:
+            stream.truncate(size)
+        node = assembly['loop'](backing, 0, size)
+        try:
+            self.assertEqual(disk.size_of(node), size)
+            pages = disk.store_pages(size)
+            _, prefix = assembly['workspace_of'](size, pages)
+            assembly['store_commit'](node, pages, (prefix, {pages - 1}))
+            self.assertEqual(isc_volumes.read_blocks(backing, [0])[0], disk.store_header(pages, prefix + 1))
+        finally:
+            assembly['detach'](node)
+
+
+class StockDevice(host.FakeSerial):
+    """LUN0 is FakeSerial's GPT model. LUN4 and the mounted ESP are ordinary temporary files."""
+    def __init__(self, root, images):
+        super().__init__(host.stock_table(), images['boot_a'])
+        self.root = root
+        self.path(tablet.ESP_MOUNT).mkdir(parents=True)
+        self.path('/run/abl-bootargs').write_text('hwid.project=9 androidboot.serialno=FIXTURE '
+                                                  'androidboot.slot_suffix=_a androidboot.flash.locked=0')
+        self.path('/proc').mkdir()
+        self.path('/proc/meminfo').write_text('MemAvailable: 8388608 kB')
+        self.path(tablet.LIVE).mkdir(parents=True)
+        for name, data in images.items():
+            self.path(tablet.LIVE + name).write_bytes(data)
+        self.boot = self.path(tablet.LIVE + 'boot_a')
+        self.on_enable = self.on_flush = lambda: None
+
+    path = LocalSerial.path
+
+    def run(self, command, **kwargs):
+        if command == 'installer-device boot-info':
+            self.live = {n: self.path(tablet.LIVE + n).read_bytes() for n in tablet.main.TRIPLET}
+        if command.startswith('blockdev --getsize64 ' + CFG['disk']):
+            n = int(command.split()[-1].removeprefix(CFG['disk']))
+            return str(next(p.size for p in self.table.parts if p.number == n))
+        result = super().run(command, **kwargs)
+        if command == f'blockdev --setrw {self.boot}':
+            self.on_enable()
+        if command == f'blockdev --flushbufs {self.boot}':
+            self.on_flush()
+        return result
+
+
+class StockBoot(unittest.TestCase):
+    """Real v4 composition, AVB digests, backup, matching, menu publisher and final writes. No device I/O."""
+    @classmethod
+    def setUpClass(cls):
+        cls.fw = host.Acceptance
+        cls.fw.setUpClass()
+        cls.addClassCleanup(cls.fw.tearDownClass)
+        directory = cls.fw.board_toml.parent
+        cls.images = {'boot_a': cls.fw.android_boot_bytes}
+        # The host's dummy auxiliary footers have no hash descriptors. Seal both test partitions for real.
+        vendor = bytearray(8192)
+        struct.pack_into('<8sII', vendor, 0, b'VNDRBOOT', 4, 4096)
+        struct.pack_into('<I', vendor, 24, 4096)
+        struct.pack_into('<I', vendor, 2096, 2128)
+        for part, data in [('init_boot', host.make_v4_android_raw(b'')), ('vendor_boot', vendor)]:
+            path = directory / part
+            path.write_bytes(data)
+            subprocess.run([sys.executable, host.AVBTOOL, 'add_hash_footer', '--image', path,
+                            '--partition_name', part, '--partition_size', str(128 << 10), '--salt', 'ab'], check=True)
+            cls.images[part + '_a'] = path.read_bytes()
+        cls.version = (REPO / 'VERSION').read_text().strip()
+        image, doc, cls.parts = publisher.release(cls.version)
+        sealed = directory / 'environment.img'
+        host.HOOK['seal_boot_image'](image, host.BOOT_BYTES, None, host.AVBTOOL, sealed)
+        cls.environment = sealed.read_bytes()
+        doc['files']['installer.img'] = publisher.record(cls.environment)
+        raw = json.dumps(doc).encode()
+        cls.release = dict(version=cls.version, manifest=raw, manifest_sha256=sha(raw), sha256=sha(cls.environment),
+                           image_url=f'{tablet.ASSETS}/v{cls.version}/installer.img')
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(redirect_stdout(io.StringIO()))
+        self.shell = StockDevice(self.root, self.images)
+        self.esp = self.shell.path(tablet.ESP_MOUNT)
+        self.boot = self.shell.boot
+        self.fb = host.FakeFastboot(self.shell)
+        misc = self.root / 'misc'
+        misc.write_bytes(bytes((32 << 10) + 64))
+        self.enterContext(patch.object(tablet.stock_device, 'protected', return_value=misc))
+        self.enterContext(patch.object(tablet.stock_device, 'source',
+                                      lambda name, disk, **kw: self.shell.path(tablet.LIVE + name)))
+        self.enterContext(patch.object(os, 'sync'))
+        self.mark = self.enterContext(patch.object(tablet.main.boot_slot, 'request', return_value=True))
+        self.enterContext(patch.object(tablet, 'SELF_IMAGE', publisher.SCRIPT))
+        self.latest = self.enterContext(patch.object(tablet, 'latest_release', return_value=self.release))
+        self.stage0 = self.fw.stage0_bytes
+        self.uefi = self.fw.uefi_esp_bytes
+        self.assemble = Mock(side_effect=self.build)
+        self.assets = Mock(side_effect=self.select)
+        self.sums = Mock()
+        self.zero = Mock()
+        self.module = dict(assembly, boot_assets=self.assets, assemble=self.assemble, release_sums=self.sums,
+                           download=self.download, zero=self.zero)
+        macos = assembly['macos_release']
+        synthetic = dict(macos.release(), system_sha256=macos.system_code([]))
+        self.enterContext(patch.object(macos, 'release', return_value=synthetic))
+        self.owner_inputs()
+        self.app = self.installer('install')
+
+    def owner_inputs(self):
+        owner = tablet.owner_inputs
+        cache = tablet.esp_firmware.CACHE
+        directory = self.root / 'owner'
+        firmware = directory / 'piano-firmware'
+        pins = []
+        for entry in cache['pins']():
+            rel = entry['path']
+            data = ('test ' + rel).encode()
+            (firmware / rel).parent.mkdir(parents=True, exist_ok=True)
+            (firmware / rel).write_bytes(data)
+            pins.append(dict(path=rel, size=len(data), sha256=sha(data)))
+        self.enterContext(patch.dict(cache, pins=lambda: pins))
+        self.enterContext(patch.dict(cache['stage_esp'].__globals__, pins=lambda: pins))
+        self.enterContext(patch.object(owner.firmware_cache, 'pins', return_value=pins))
+        self.enterContext(patch.object(owner, 'OWNER', directory))
+        self.enterContext(patch.object(owner, 'FIRMWARE', firmware))
+        self.enterContext(patch.object(owner.calibration, 'device', return_value=('fixture', 'boe')))
+        fields = [26, 1, 10, 20, *range(40), *range(60)]
+        (directory / 'electrodes').write_text(' '.join(map(str, fields)))
+        pack = directory / 'pack'
+        pack.write_bytes(host.VALID_PACK)
+        self.enterContext(patch.object(owner, 'sensors_for', return_value=(pack, sha(host.VALID_PACK))))
+
+    def installer(self, mode):
+        work = Path(tempfile.mkdtemp(dir=self.root))
+        app = tablet.TabletInstaller(mode, 'android-macos', work=work, shell=self.shell,
+                                     fastboot=self.fb, assembly=self.module)
+        app.board_toml, app.gop_toml = self.fw.board_toml, self.fw.gop_toml
+        app.power = lambda: (70, True)
+        return app
+
+    def download(self, url, path, progress, check, size):
+        self.assertEqual(url, self.release['image_url'])
+        path.write_bytes(self.environment)
+        check(path)
+
+    def select(self, directory, *args):
+        directory.mkdir()
+        stage, uefi = directory / 'stage0.bin', directory / 'uefi-esp.img'
+        stage.write_bytes(self.stage0)
+        uefi.write_bytes(self.uefi)
+        return dict(stage0=stage, uefi_esp=uefi)
+
+    def build(self, device, layout, account, *args, out, **kwargs):
+        # Substitute a tiny synthetic inventory for APFS and Apple downloads, preserving the real ESP layout and checks.
+        self.assertEqual(validate(self.shell.table), layout.removeprefix('android-'))
+        files = self.select(out)
+        size = disk.store_pages(self.shell.table.part(MACOS_NAME).size) * SECTOR
+        record = assembly['macos_release'].version_record(self.version, [], size)
+        geometry = {name: dict(offset=a, size=b) for name, (a, b) in zip(('isc', 'main'), disk.geometry(size))}
+        scan = {}
+        for name, data in [('disk.json', json.dumps(geometry)), ('root-inventory.json', '{"records":[]}'),
+                           ('recipe.toml', '[settings]'), ('apple.trustcache', 'fixture')]:
+            scan[name] = out / name
+            scan[name].write_text(data)
+        (out / 'UniXNU.efi').write_bytes(b'loader')
+        (out / 'Ext4Dxe.efi').write_bytes(b'ext4')
+        (out / 'payload').write_bytes(b'macOS payload')
+        assembly['esp_tree'](out / 'esp', layout, out, out / 'payload', record, scan)
+        assembly['bind_scan'](out / 'esp', record)
+        return dict(files=files, version=record, esp=out / 'esp')
+
+    def check_esp(self):
+        backup = self.esp / 'EFI/piano-installer/backup'
+        self.assertEqual((backup / 'gpt.bin').read_bytes(), b'fixture-gpt-backup')
+        record = json.loads((backup / 'backup.json').read_bytes())
+        self.assertEqual(record['gpt_sha256'], tablet.main.digest(backup / 'gpt.bin'))
+        self.assertEqual(record['android_source'], 'current-stock-layout')
+        for name, data in self.images.items():
+            path = backup / 'android' / (name + '.img')
+            self.assertEqual(path.read_bytes(), data)
+            self.assertEqual(record['android'][name], dict(bytes=len(data), sha256=sha(data)))
+        self.assertEqual((self.esp / tablet.BOOT).read_bytes(), b'macOS payload')
+        self.assertEqual((self.esp / 'EFI/UniXNU/UniXNU.efi').read_bytes(), b'loader')
+        self.assertEqual((self.esp / tablet.sensors.PACK).read_bytes(), host.VALID_PACK)
+        menu = (self.esp / tablet.main.MENU).read_text()
+        selected = tablet.main.menu_config.installer_directory(menu)
+        self.assertEqual(selected, f'EFI/installer/{self.version}-' + self.release['manifest_sha256'])
+        for name, data in self.parts.items():
+            self.assertEqual((self.esp / selected / name).read_bytes(), data)
+
+    def test_fresh_stock_commits_before_one_verified_boot_write(self):
+        def before_write():
+            self.check_esp()
+            self.assertEqual(self.boot.read_bytes(), self.images['boot_a'])
+            self.assertEqual(json.loads((self.esp / tablet.STATE).read_bytes())['phase'], 'boot')
+            self.mark.assert_not_called()
+
+        self.shell.on_enable = before_write
+        self.app.run(confirmed=True)
+        self.assertEqual(self.boot.read_bytes(), self.fw.hooked_android_boot)
+        self.assertEqual(self.shell.commands.count(f'blockdev --setrw {self.boot}'), 1)
+        self.assertEqual(self.shell.commands.count(f'blockdev --flushbufs {self.boot}'), 1)
+        self.assertIn(f'blockdev --setro {self.boot}', self.shell.commands)
+        self.assertFalse((self.esp / tablet.STATE).exists())
+        self.mark.assert_called_once()
+        self.check_esp()
+
+    def test_failed_boot_readback_restores_esp_original_and_resumes(self):
+        writes = []
+
+        def after_write():
+            writes.append(self.boot.read_bytes())
+            if len(writes) == 1:
+                self.boot.write_bytes(b'short readback')
+                shutil.rmtree(self.app.work / 'backup')
+
+        self.shell.on_flush = after_write
+        with self.assertRaisesRegex(ValueError, 'restored and verified'):
+            self.app.run(confirmed=True)
+        self.assertEqual(writes, [self.fw.hooked_android_boot, self.images['boot_a']])
+        self.assertEqual(self.boot.read_bytes(), self.images['boot_a'])
+        self.assertIn(f'blockdev --setro {self.boot}', self.shell.commands)
+        self.mark.assert_not_called()
+        self.check_esp()
+        shutil.rmtree(self.app.work)
+        self.installer('install').run(confirmed=True)
+        self.assertEqual(writes[-1], self.fw.hooked_android_boot)
+        self.assertFalse((self.esp / tablet.STATE).exists())
+        self.assertEqual(self.zero.call_count, 3)  # Only the first pass erases Android and NVRAM.
+
+    def test_partial_write_restores_original_before_reprotecting(self):
+        opened = Path.open
+        writes = []
+
+        def intercept(path, mode='r', *args, **kwargs):
+            stream = opened(path, mode, *args, **kwargs)
+            if path == self.boot and mode == 'r+b':
+                writes.append(mode)
+                if len(writes) == 1:
+                    write = stream.write
+                    stream.write = lambda data: write(data[:-1])
+            return stream
+
+        with patch.object(Path, 'open', intercept), self.assertRaisesRegex(ValueError, 'restored and verified'):
+            self.app.run(confirmed=True)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(self.boot.read_bytes(), self.images['boot_a'])
+        flush = self.shell.commands.index(f'blockdev --flushbufs {self.boot}')
+        self.assertEqual(self.shell.commands[flush + 1], f'blockdev --setro {self.boot}')
+        self.mark.assert_not_called()
+
+    def test_rollback_readback_failure_holds_the_ram_session(self):
+        def corrupt():
+            self.boot.write_bytes(b'bad readback')
+
+        self.shell.on_flush = corrupt
+        with self.assertRaisesRegex(ValueError, 'Boot rollback failed'):
+            self.app.run(confirmed=True)
+        self.assertTrue(self.shell.path(tablet.main.boot_slot.HOLD).is_file())
+        self.assertEqual(self.shell.commands.count(f'blockdev --flushbufs {self.boot}'), 2)
+        self.assertIn(f'blockdev --setro {self.boot}', self.shell.commands)
+        self.mark.assert_not_called()
+        self.check_esp()
+
+    def test_esp_damage_after_publishing_prevents_first_hook(self):
+        publish = self.app.publish_environment
+
+        def damage(root, *args):
+            publish(root, *args)
+            (root / tablet.BACKUP / 'gpt.bin').write_bytes(b'corrupt')
+
+        self.app.publish_environment = damage
+        self.assertRaisesRegex(ValueError, 'GPT backup differs', self.app.run, confirmed=True)
+        self.assertEqual(self.boot.read_bytes(), self.images['boot_a'])
+        self.assertNotIn(f'blockdev --setrw {self.boot}', self.shell.commands)
+        self.mark.assert_not_called()
+
+    def test_power_cut_after_final_readback_never_rewrites_boot(self):
+        self.mark.side_effect = CutPower()
+        self.assertRaises(CutPower, self.app.run, confirmed=True)
+        self.assertEqual(self.boot.read_bytes(), self.fw.hooked_android_boot)
+        shutil.rmtree(self.app.work)
+        self.mark.side_effect = None
+        self.installer('install').run(confirmed=True)
+        self.assertFalse((self.esp / tablet.STATE).exists())
+        self.assertEqual(self.shell.commands.count(f'blockdev --setrw {self.boot}'), 1)
+        self.assertEqual(self.zero.call_count, 3)
+
+    def test_avb_boot_version_survives_a_zero_header_version(self):
+        raw = bytearray(host.make_v4_android_raw(self.fw.android_kernel))
+        struct.pack_into('<I', raw, 16, 0)
+        props = {'com.android.build.boot.os_version': '16', 'com.android.build.boot.security_patch': '2026-07-01'}
+        meta = dict(rollback_index=7, rollback_index_location=1, flags=0, props=props)
+        host.HOOK['seal_boot_image'](raw, host.BOOT_BYTES, meta, host.AVBTOOL, self.boot)
+        self.app.args.layout = 'android-linux-macos'
+        self.app.run(confirmed=True)
+        avb = host.HOOK['parse_avb_footer'](self.boot.read_bytes())
+        self.assertEqual({k: avb[k] for k in meta}, meta)
+        self.assertEqual((self.esp / 'EFI/UniXNU/Ext4Dxe.efi').read_bytes(), b'ext4')
+        self.assertTrue(self.app.keeps_boot(self.boot))
+
+    def test_reject_resealed_hook_with_different_avb_before_partition(self):
+        compose = self.app.compose_boot_target
+
+        def wrong_version(size):
+            target = compose(size)
+            data = target.read_bytes()
+            avb = host.HOOK['parse_avb_footer'](data)
+            avb['props']['com.android.build.boot.os_version'] = '13'
+            host.HOOK['seal_boot_image'](data[:avb['original_size']], size, avb, host.AVBTOOL, target)
+            return target
+
+        self.app.compose_boot_target = wrong_version
+        self.assertRaisesRegex(ValueError, 'AVB metadata differs', self.app.run, confirmed=True)
+        self.assert_no_write()
+
+    def test_slot_change_before_partition_requires_host_recovery(self):
+        def flip_slot(*args, **kwargs):
+            self.fb.slot_vars = {'current-slot': 'b'}
+            return self.release
+
+        self.latest.side_effect = flip_slot
+        self.assertRaisesRegex(ValueError, 'wrong slot', self.app.run, confirmed=True)
+        self.assert_no_write()
+
+    def test_hooked_stock_hands_off_before_setup_or_network(self):
+        self.boot.write_bytes(self.fw.hooked_android_boot)
+        sent = []
+        service = setup_server.Server(lambda line: sent.append(json.loads(line)), installer=lambda _: self.app, mark=Mock())
+        with patch.object(setup_server, 'HOST', str(self.root / 'host')), \
+                patch.object(setup_server, 'WRITER', str(self.root / 'writer')), \
+                patch.object(service, 'network_command') as network, patch.object(self.app, 'bootstrap') as bootstrap:
+            service.start()
+            for action in ('mode', 'check_update', 'default_account', 'confirm'):
+                service.handle(dict(action=action, value='install'))
+            self.assertEqual(sent, [dict(screen='android_backup')])
+            self.assertFalse(self.app.modes(service.esp))
+            bootstrap.assert_not_called()
+            network.assert_not_called()
+        self.assertRaisesRegex(ValueError, '--android-backup', self.app.run, confirmed=True)
+        self.sums.assert_not_called()
+        self.assets.assert_not_called()
+        self.latest.assert_not_called()
+        self.assert_no_write()
+
+    def assert_no_write(self):
+        self.assertFalse(any('--setrw' in cmd or '--set-alignment' in cmd for cmd in self.shell.commands))
+        self.assemble.assert_not_called()
+        self.zero.assert_not_called()
+        self.mark.assert_not_called()
+
+    def test_reinstall_keeps_identical_hook_and_rejects_different_firmware(self):
+        self.app.run(confirmed=True)
+        identity = (self.esp / tablet.identity.FILE).read_bytes()
+        self.shell.commands.clear()
+        self.installer('reinstall-macos').run(confirmed=True)
+        self.assertFalse(any(str(self.boot) in cmd for cmd in self.shell.commands))
+        self.assertEqual((self.esp / tablet.identity.FILE).read_bytes(), identity)
+        self.assertEqual(self.boot.read_bytes(), self.fw.hooked_android_boot)
+        self.latest.assert_called_once()
+        self.check_esp()
+        self.assemble.reset_mock()
+        self.zero.reset_mock()
+        self.mark.reset_mock()
+        self.shell.commands.clear()
+        self.shell.fail_backup = True
+        self.assertRaisesRegex(ValueError, 'Incomplete boot_a', self.installer('reinstall-macos').run, confirmed=True)
+        self.assert_no_write()
+        self.shell.fail_backup = False
+        self.stage0 = b'\0' + self.stage0[1:]
+        self.assertRaisesRegex(ValueError, 'target UEFI trial', self.installer('reinstall-macos').run, confirmed=True)
+        self.assert_no_write()
+        self.stage0 = self.fw.stage0_bytes
+        self.uefi = self.uefi.replace(b'bootshim', b'diffshim')
+        self.assertRaisesRegex(ValueError, 'target UEFI trial', self.installer('reinstall-macos').run, confirmed=True)
+        self.assert_no_write()
+
+    def test_update_rereads_and_retains_only_matching_installed_hook(self):
+        for match in (False, True):
+            root = self.root / str(match)
+            live = root / (tablet.LIVE + 'boot_a').lstrip('/')
+            live.parent.mkdir(parents=True)
+            data = self.fw.hooked_android_boot
+            live.write_bytes(data)
+            esp = root / 'run/esp'
+            (esp / tablet.BOOT).parent.mkdir(parents=True)
+            (esp / tablet.BOOT).write_bytes(b'old')
+            if match:
+                local_update(root, firmware=self.fw)
+                self.assertNotEqual((esp / tablet.BOOT).read_bytes(), b'old')
+            else:
+                changed = b'\0' + self.fw.stage0_bytes[1:]
+                with patch.object(self.fw, 'stage0_bytes', changed), self.assertRaisesRegex(ValueError, 'target UEFI trial'):
+                    local_update(root, firmware=self.fw)
+                self.assertEqual([esp / tablet.BOOT], [p for p in esp.rglob('*') if p.is_file()])
+            self.assertEqual(live.read_bytes(), data)
+
+    def test_bad_stock_triplet_or_owner_data_stops_before_writes(self):
+        for name in tablet.main.TRIPLET:
+            with self.subTest(name=name):
+                path = self.shell.path(tablet.LIVE + name)
+                data = self.images[name]
+                path.write_bytes(data[:4096] + bytes([data[4096] ^ 1]) + data[4097:])
+                self.assertRaisesRegex(ValueError, 'AVB|Damaged', self.installer('install').run, confirmed=True)
+                path.write_bytes(data)
+        self.shell.fail_backup = True
+        self.assertRaisesRegex(ValueError, 'Incomplete boot_a', self.installer('install').run, confirmed=True)
+        self.shell.fail_backup = False
+        owner = tablet.owner_inputs
+        for path in (owner.OWNER / 'electrodes', owner.OWNER / 'pack', next(p for p in owner.FIRMWARE.rglob('*') if p.is_file())):
+            with self.subTest(path=path):
+                data = path.read_bytes()
+                path.write_bytes(b'bad')
+                self.assertRaises(ValueError, self.installer('install').run, confirmed=True)
+                path.write_bytes(data)
+        self.assert_no_write()
+
+
+
+if __name__ == '__main__':
+    unittest.main()
