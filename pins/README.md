@@ -19,6 +19,7 @@ Git 输入以 URL 和提交固定，下载文件以 SHA-256 固定。SDK setting
 - [piano-peripherals.lock.toml](piano-peripherals.lock.toml)
 - [prebuilt-exclusions.lock.toml](prebuilt-exclusions.lock.toml) 列出公开件须排除的 17 项机主固件及 RAW 记录。`SecParti.cfg` 已移除，`--secpart` 已退役。
 - [stock-piano.toml](stock-piano.toml) 列出 17 项机主固件的允许分区、路径、格式和长度范围。`OS3.0.303.0.WPYCNXM` 与 `OS4.0.6.0.XPYCN` 为已知版本，后续 OTA 通过结构检查后按实收长度和 SHA-256 生成 `COMPLETE`。Global 无线板文件 `bd_p81gl.elf` 仅在主机用合成样本验证。另有 OS3 的 66 条 ODM/vendor 传感器参考记录。
+  - 已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml) 提供 VPU35 的 OS3 和 OS4 参考长度与摘要，未知版本仍需通过 ELF/MDT 检查和 PAS 9 鉴权。
 

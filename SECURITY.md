@@ -11,6 +11,7 @@
 - 无自定义配方的新 Data 默认 admin/admin 自动登录。构建前配置私有账户和登录选项，或首次登录后立即运行 `passwd` 并单独检查自动登录。保护配方和种子。启动更新保留账户。平板安装器即使选自定义账户也会开启自动登录。仅改密码不会关闭自动登录。
 - 无 Secure Enclave。AppleCredentialManager 使用软件模式（`acm_fastsim=1`）。AppleKeyStore 通过未封印的 ESP 身份包装蓝牙及用户密钥包。丢失 `IDENTITY.BIN` 或 Data 文件可能使配对和钥匙串失效。不提供硬件证明、硬件通行密钥、防重放或硬件隔离。
 - 软件 SecureToken 需要 root 和 FileVault 权限，控制台验证另需域选择。密码派生使用 100,000 轮 PBKDF2-HMAC-SHA512，访问令牌绑定与软件密钥包包装各自独立。未加密 APFS 使用公开占位包装，无硬件尝试限速。
+- Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
 - 锁定查询取决于设备、会话或已解析的用户句柄。`sm8750-keystore-grace-period` 支持立即、限时或禁用锁定。免密解锁要求密钥包仍解锁。密码核对依赖 root 可修改的本地影子记录。带密码更改宽限期时校验会话用户。
 - 选择器 23 要求状态或 UUID 能力并解析密钥包。142 要求 info，150 仅确认能力，无输出。43 校验权限并依赖每次安装独有的 root 私密文件。通过选择器 43 使用设备句柄 `-6` 时需要 `com.apple.keystore.access-keychain-keys` 权限。锁定状态查询接受公开设备句柄 `-6`。报告不得含密钥、密钥包或身份文件。
 - 运行时整组校验。root 或控制台用户可设 `piano-charge-limit`（0 或 55–100）和 `piano-charge-bypass`（0/1）。仅 root 可设 `piano-input-suspend`（0/1）。启动限制另计。AppleSMC 端点只服务 `CHLS`（键枚举返回 0 个键）；type 0 和 type 1（经 `AppleSMCClient`，支持 80 字节和 168 字节 selector 2 请求）仅向同时持有 `com.apple.private.iokit.soc-limit`、`com.apple.private.applesmc.user-access` 且为平台二进制的任务开放。其他客户端类型返回 `kIOReturnUnsupported`，无授权打开返回 `kIOReturnNotPrivileged`。若引入真正的 AppleSMC，必须移除此端点。
@@ -18,7 +19,7 @@
 - GPU 插件名和类名由驱动配置指定。PianoStatus 从 `AGXAccelerator` 读取 `MetalPluginName`，HardwareDiag 还会读取 `MetalPluginClassName`。用户客户端接受 ABI 2（`GpuOpenType = 0x41330002`，`GpuMethodSubmit` 的选择器为 7），检查方法的输入和输出长度，并以只读方式映射状态页。句柄属于各自的连接，共享事件通过 Mach 发送权跨任务传递。加载 `AdrenoFirmware` 需要管理员权限，并校验小米原厂固件。更改任一侧的 ABI 前请参阅 [TurnipMetal](docs/METAL.md)。
 - `Sm8750Torch::setProperties` 通过 `drivers/common/privilege/CallerPrivilege.h` 限制调用者为 root 或当前图形控制台用户，其他调用者收到 `kIOReturnNotPrivileged`。常亮（`sm8750-torch-set`，10–100 mA）由驱动软件计时，最长 300 秒，可用 `sm8750-torch-seconds` 缩短。闪光（`sm8750-torch-flash-ma` / `sm8750-torch-flash-ms`，25–400 mA）由 PM8550 硬件定时 10–300 ms。驱动软件强制相邻闪光间冷却 1 秒。未指定启动参数时关闭，级别 1 仅探测，预置桌面级别 2 允许控制。
 - 企业 Wi-Fi IOC 3 核对平台签名 `com.apple.eapolclient`、`com.apple.wlan.authentication` 与关联代次。从 64 字节 MSK 提取的 32 字节 PMK 临时副本在交接后清除。一个待发 PMK 可等待特权单客户端套接字，入队失败可重试，传输成功或重置才清除。预期消费者是 supplicant。
-- 不支持 FileVault。持久 NativeUfs 仅写核实过的 macos APFS 存储。System 只读，RAM 启动时 Data 也可能可写。主机更新还可能写 ESP、boot_a 与 A 槽 GPT 属性。
+- 持久 NativeUfs 仅写核实过的 macos APFS 存储。System 只读，RAM 启动时 Data 也可能可写。主机更新还可能写 ESP、boot_a 与 A 槽 GPT 属性。
 - 主机 `tools/install install` 新装和重装只预览。RAM 安装器有独立写盘权限。机主在平板最终确认页长按 2 秒即开始写入，新装清除 Android 用户数据，重装清除 macOS 数据。先在设备外保存个人文件和独立可恢复的原厂备份。跨构建并排替换及已有系统换钩子的 UEFI 试启动交给主机。详见[安装与恢复](docs/INSTALL.md)。
 - 在线安装依赖 GitHub Releases/API、Apple 恢复文件及解密材料。PianoStatus 从 `main` 直接读取双语更新日志用于提示版本和展示说明，不执行安装。
 - [安装器校时](docs/ARCHITECTURE.md#ram-安装器)只读 PMIC RTC，修改 RAM 系统时间。仅在低于 `CLOCK_FLOOR` 或上次未确认时，首次 HTTPS HEAD 暂缓证书时间检查。两次请求均验证 CA 链、主机名和日期范围并拒绝重定向。设时后须通过全新默认 TLS 握手和 60 秒误差检查。失败时不标记网络就绪，保留 `/run/installer/clock-unconfirmed` 并在条件允许时按单调时钟补偿回滚。此例外不适用于下载。

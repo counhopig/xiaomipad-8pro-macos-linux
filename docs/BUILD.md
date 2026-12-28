@@ -64,6 +64,8 @@ python3 tools/installer-build --inputs "$INSTALLER_INPUTS" --output "$INSTALLER_
 
 合并改变提交时须基于最终提交重建八项。核对标签、版本、完整提交、唯一文件名、URL、摘要及四个启动部件，再复测全新私有组装和正式发布后的平板路径。安装器自动发现仅列出稳定版。PianoStatus 直接读取主分支的双语更新日志，发布时须协调资产与版本公告。
 
+验收时每次启动新进程，分别传 `-OpenTabAtLaunch overview`、`power` 或 `hardware`，覆盖中英文与明暗外观。`-OpenTab` 是别名，未指定页时 `-OpenExpandedAtLaunch YES` 选硬件。`-OpenMenuAtLaunch YES` 打开面板，`-OpenCustomizeAtLaunch YES` 打开自定界面，`-OpenAboutAtLaunch YES` 优先于上述选项。v2.1.0 曾通过五组签名 `arm64e` 测试。
+
 ## 从源码构建的主机要求
 
 在 x86_64 Linux 上于本仓目录运行 `tools/build`。主机需要 Python 3.12 以上、Git、GNU patch、GNU tar、cpio、dpkg-deb、make、C 编译器和 gcc-13、静态 busybox、x86_64 QEMU 及可读写的 `/dev/kvm`、mtools、libelf 运行库，以及本用户可用的 Docker 守护进程（单一无特权原生 `ld64-957.1` 容器，不再需要 Darling、SYS_ADMIN/SYS_PTRACE 或 Apple CLTools）。Ubuntu 24.04 上：`sudo apt install git patch tar cpio dpkg make gcc gcc-13 busybox-static qemu-system-x86 mtools libelf1t64 python3-cryptography liblzfse1 docker.io zstd libzstd1 fastboot`。`tools/build bundle` 检查指定的主机工具、磁盘空间、部分 Apple 输入及 SDK 设置。已有编译好的内核时跳过 iOS SDK 和 KDK 检查。固件和设备工具需另行核实。图形主机测试另需的依赖见 [Metal 主机检查](METAL.md#主机检查)。输入和输出目录均放在仓外。内核、驱动、图形库、用户态与板级固件全部在固定 Ubuntu 快照的本地 x86_64 容器里编译（若锁文件配置了 `registry`，设置 `PIANO_PULL_IMAGE=1` 可拉取预构建镜像；当前锁文件未配置 `registry`，默认本地构建）。复用上游源码缓存时，构建启动镜像预留约 8 GiB 工作空间。系统盘另外需要 Apple 输入和系统盘映像的空间。下载 IPSW 成员需要 Python cryptography 包，解密 AEA 成员还需要 liblzfse。构建产物（内核、驱动、内核集合、系统盘、空种子、项目映像、信任缓存等）按内容哈希缓存在输入目录的 `products/` 下，各输出目录共用，每类保留最近两份；更换源码或锁文件后使用新的输出目录，没有变化的部分直接从缓存取回。
@@ -126,6 +128,8 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 [固件清单](../pins/stock-piano.toml)同时记录 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN` 的已知长度与 SHA-256。后续 HyperOS OTA 的机主文件须符合允许的分区、路径、格式和大小范围。SQE 至少 32 KiB，AQE 至少 8 KiB，均须按 4 字节对齐且版本字非零。ZAP 和 VPU35 的 ELF/MDT 内联哈希段不得与头部或加载段重叠，仍须通过 PAS 鉴权。蓝牙 NVM 上限为 16,384 字节。结构校验通过不能保证新 ROM 可启动。
 
+已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
+
 采集器按 `androidboot.hwc` 选择 `modem_a:image/peach/` 下的无线板文件。CN 只取 `bd_p81.elf`，明确的非 CN 地区只取 `bd_p81gl.elf`，仅在缺失或未知时才允许前者缺失后尝试后者。输出均为 `WCN7860/bdwlan.elf`。Global 只在主机上用合成样本验证。`EFI/DARWIN/firmware/current/COMPLETE` 记录实收的长度与 SHA-256，打包、桌面组装和 ESP 更新复核同一代文件。`persist`、SoC、ROM 传感器与面板校准另行绑定。
 
 构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`Sm8750Dp` 只接收 USB-C 通知。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。内置摄像头采集未经本版真机验证。
@@ -144,9 +148,11 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 离线构建 RAM 安装器还要准备 `linux-sm8750-e8702034.tar.gz`、`7.4.0-rc2-piano113` 对应的完整 arm64 内核包、`pins/installer.lock.toml` 的运行和构建包、内核构建工具和 THP 源码，`pins/installer-ui.lock.toml` 的 LVGL、cJSON、Noto 字体、许可文件和开发包，以及下文 APFS 两套源码及固定补丁。模块包和所取成员都要核验。
 
-`installer.img` 含 **27 条模块路径**，本次镜像核验了 **2,278 项符号导入**。内核包提供 3 个基础模块、2 个 RTC 相关模块、8 个显示依赖和 11 个无线依赖。另有维护镜像的 2 条自动加载路径及单独编译的 `apfs.ko`。SDAM 的两份文件须逐字节相同。macOS 侧内核集合另有 34 项。
+已核验的 `piano113` `installer.img` 含 **27 条模块路径**，本次镜像核验了 **2,278 项符号导入**。内核包提供 3 个基础模块、2 个 RTC 相关模块、8 个显示依赖和 11 个无线依赖。另有维护镜像的 2 条自动加载路径及单独编译的 `apfs.ko`。SDAM 的两份文件须逐字节相同。macOS 侧内核集合另有 34 项。请在最终镜像上重新统计路径并验证导入。
 
 `tools/installer-build` 将提交时间和 2026-01-01 UTC 中较晚者写为 `/etc/installer-board` 的 `CLOCK_FLOOR`。无提交时间时取后者。镜像用 `clk_ignore_unused pd_ignore_unused regulator_ignore_unused` 保持显示交接期间的时钟、电源域和供电。启动与时钟校验见[架构](ARCHITECTURE.md#ram-安装器)。
+
+`tools/installer-build` 将完整提交号的前 12 位十六进制写入 `/etc/installer-board`，`/init` 导出 `PROJECT_REVISION`。运行时先用非空环境值，再取 `ROOT.parent` 下 `release-identity.json` 的 `commit`（12–40 位十六进制，取前 12 位转小写），最后才调用 `git`。正确打包后平板无需 Git 仓库即可离线解析短提交号。项目 `VERSION`、短提交号、完整提交号和 Apple 构建号 `26C62` 分别核对。在线安装仍需下载发布资产和 Apple 文件。
 
 ### 在 Linux 上取得 Apple SDK
 
@@ -173,6 +179,8 @@ tools/build boot --inputs /path/to/inputs --output /path/to/build
 打包已配好的桌面时，加 `--persistent-data --data-seed /path/to/scratch-disk.img --project-image /path/to/scratch-project.img --trust-cache /path/to/graphics.trustcache --root-image /path/to/disk.img`。空种子、项目映像和信任缓存须与准备好的系统盘匹配。`desktop` 会自动生成相互匹配的输入。
 保留 disk.img 相邻的 `disk.json`、对应根卷 UUID 与配套产物。
 桌面构建先完成 bundle 元数据、签名和所有文件覆盖，再组装系统盘，最后只读扫描系统盘的 System、Preboot、Data 卷和项目映像中的 Mach-O，按 XNU 的 CodeDirectory 算法选择生成信任缓存。打包器读取实际生成的启动载荷，检查其中的空种子与扫描时一致，并逐项核对嵌入的信任缓存；缺项会列出路径并使构建失败，已有产物不会被覆盖。`inventory.json` 保存清单；`non-user-executable.json` 单列没有用户态 CodeDirectory 的 GPU 着色器、启动内核及未被选择的无签名 x86 FAT 切片（对应 ARM64 切片仍检查）。任何无签名 ARM64 用户程序都会失败。直接调用 `tools/boot-build-kc.py` 打包空种子时也必须提供 `--root-image /path/to/disk.img --root-volume-uuid "$ROOT_UUID" --trust-inventory /path/to/inventory.json`。将 `ROOT_UUID` 设为同目录 `disk.json` 的 `main.volumes` 中 System 条目（`role == 1`）的 `uuid`，清单使用最终扫描结果。系统盘装好后如另行替换程序，必须按替换后的内容重新生成信任缓存。
+
+`/init` 保留 `umask 077` 保护私有的 `/run` 和 `/lib/firmware`。每个 APFS `volume_job` 使用 `umask 022`，覆盖包显式写入 `root:root 0755` 父目录。Data 用 `tar --no-overwrite-dir` 解包，保留模板已有目录的权限和属主。失败时保留日志和进度，勿递归执行 `chmod`。
 
 ## APFS 系统卷
 
@@ -280,7 +288,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 版本标识
 
-版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版的 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均为 `2.0.0`。只有预发布版需要映射为 XNU 阶段后缀。
+版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版的 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均取自根目录 `VERSION` 中的正式版号（本次为 `2.1.1`）。只有预发布版需要映射为 XNU 阶段后缀。
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS 可选。验证只覆盖列出的文件，不证明 install.json 自身、额外文件或来源。
 
@@ -316,6 +324,8 @@ python3 tests/installer/test_transport.py -v
 ```
 
 第一条还可用 `--recorded-gpt /path/to/private-gpt-capture.txt` 输入同机 `sgdisk --print`、`--info` 和 `lsblk` 读数；源码夹具仅保留通用几何，真实设备 GUID 留在本地日志。
+
+**安装器回归（v2.1.1，#27）**　在 `test_install.py` 和 `test_transport.py` 之外，用 `tests/image/test_system_disk.py` 检查目录权限，用 `tests/installer/test_stock.py` 模拟合并后占位和非空快照拒绝，用 `tests/installer/test_installer_image.py` 检查无 Git 解析。另验打包镜像的身份文件和导出值。HyperOS 4.0.6.0 真机只读 RAM 和 ARM64 tmpfs 验证通过。主机新装仅预览，真机擦盘新装须机主确认，仍待验。
 
 ### 分步构建（开发者）
 

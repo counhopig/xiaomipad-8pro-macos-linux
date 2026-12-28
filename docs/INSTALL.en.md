@@ -9,6 +9,8 @@ This guide covers macOS 27.3 (`26C62`) on Xiaomi Pad 8 Pro (`piano`) only. The t
 
 **What ran on hardware**. RAM boot left `boot_a` untouched. Display, THP touch, RTC, Wi-Fi scanning and collection of 17 owner files worked. A separate ESP update using a host-assembled keyless Option A bundle booted macOS and preserved user data on both systems. Hardware testing did not cover destructive fresh installation, reinstall, Android restore, live release downloads from a stock 1970 clock or power loss during a FAT rename. CSOT, Global ROMs and other capacities need separate verification.
 
+**Installer regressions (v2.1.1, #27)**. Alongside `test_install.py` and `test_transport.py`, check directory modes with `tests/image/test_system_disk.py`, synthetic post-merge placeholders and rejection of allocated snapshots with `tests/installer/test_stock.py`, and Git-free resolution with `tests/installer/test_installer_image.py`. Separately verify the packaged image’s identity file and exported value. Live HyperOS 4.0.6.0 read-only RAM and ARM64 tmpfs checks passed. Host fresh installs stop at preview. Destructive fresh installation requires owner confirmation and remains unverified.
+
 ## Preparation
 
 Follow [How to Start](HOW-TO-START.en.md). Check that Android A boots independently, no OTA or snapshot merge is in progress and the bootloader is unlocked. Return to bootloader Fastboot. Substitute the actual serial below and recheck it after every USB reconnection. `WORK` is for host operations only.
@@ -42,7 +44,13 @@ fastboot -s "$SERIAL" boot installer.img
 
 Clean installation changes the GPT, formats the ESP, persists recovery files and progress, erases data, stages downloads on `macos` and assembles APFS there, writing the store header last. Compatible interrupted downloads can be reused. The installer checks the ESP and can add the first hook to the original v4 `boot_a`, write it and verify readback. Check macOS cold boot, successful Android A startup and slot state separately.
 
+`/init` keeps `umask 077` for private `/run` and `/lib/firmware`. Each APFS `volume_job` uses `umask 022`. Overlays include explicit `root:root 0755` parent directories. Data extraction uses `tar --no-overwrite-dir` to preserve existing template directory modes and ownership. On failure keep logs and progress and avoid recursive `chmod`.
+
+`tools/installer-build` stamps the first 12 hex digits of the full commit into `/etc/installer-board`. `/init` exports `PROJECT_REVISION`. Runtime prefers the nonempty environment value, then `commit` in `release-identity.json` under `ROOT.parent` (12–40 hex digits, first 12 lowercased), then `git`. The packaged installer resolves the short revision offline without a Git checkout. Check project `VERSION`, short revision, full commit and Apple build `26C62` separately. Online installation still downloads release and Apple assets.
+
 **Owner inputs**. The installer validates cached files or collects 17 files read-only from `vendor_a` and `odm_a` in `super`, plus `modem_a` and `bluetooth_a`. Known profiles include `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN`. Later OTAs must pass [path, format and size checks](BUILD.en.md#inputs). The device’s hardware region selects the Wi-Fi board file independently of the system region in the UI. Calibration uses `persist`, SoC attributes and ROM configuration. Local installation needs a bound sensor pack or a validated live ROM archive. Use the host for conflicts. Keep stock data private.
+
+A known HyperOS 4.0.6.0 firmware profile does not guarantee older installers can parse `super` LP metadata. Stop until Virtual A/B merge completion is confirmed. After merge, empty `cow` groups and zero-extent `*-cow` placeholders are allowed. Partition attributes are limited to `0x0`, `READONLY` (`0x1`), `UPDATED` (`0x4`) or both (`0x5`). Reject allocated COW or snapshot members including ordinary names in snapshot groups, slot mismatches and invalid flags including disabled and slot-suffixed flags. Never edit `super` by hand.
 
 **Clock and downloads**. The installer tries to set time from the read-only PMIC RTC. If the clock is below `CLOCK_FLOOR` or a previous correction is unconfirmed, joining a network requires [two-phase HTTPS time verification](ARCHITECTURE.en.md#ram-installer). If that fails, check direct access to GitHub. Never bypass certificate checks or delete `/run/installer/clock-unconfirmed` manually.
 
@@ -63,11 +71,13 @@ The old host path disconnected during a roughly 21 GiB sparse transfer after era
 
 | Operation | Android user data | macOS Data | What changes |
 |---|---|---|---|
-| Compatible project update on the same build (e.g. `2.0.0` or `1.4.0` → `2.1.0` on `26C62`) | **Kept** | **Kept** | Primarily updates `BOOT.BIN`, `UniXNU.efi`, `VERSION` and the firmware inventory on the FAT32 ESP. Preserves the LUN0 partition layout. |
+| Compatible project update on the same build (e.g. `2.1.0`, `2.0.0` or `1.4.0` → `2.1.1` on `26C62`) | **Kept** | **Kept** | Primarily updates `BOOT.BIN`, `UniXNU.efi`, `VERSION` and the firmware inventory on the FAT32 ESP. Preserves the LUN0 partition layout. |
 | Upgrade to a different macOS build (host `tools/install update` only) | **Kept** | **Kept** | Replaces APFS `System` and `Preboot` and updates the ESP. Keeps `Data`, `VM` and the LUN0 partition layout. |
 | Reinstall macOS only | **Kept** (Linux too, if present) | **Erased** | Rewrites the `macos` partition with a fresh installation. |
 | Clean install | **Erased** | **Erased** | Creates a new partition layout, erases Android `userdata` and `metadata` and removes any existing macOS and Linux partitions and their data. |
 | Restore stock Android | **Erased** | **Erased** | Restores the stock GPT, erases Android `userdata` and `metadata` and removes any existing macOS and Linux partitions and their data. |
+
+Check System/Preboot, the boot hook and ESP independently. On the same build with a matching system and hook and no forced System replacement, the installer updates the ESP and preserves System, Preboot, the LUN0 partition layout and both systems’ user data. Marking the boot slot may also update slot attributes and CRCs in both copies of the LUN4 GPT.
 
 ### Why upgrades keep your macOS data
 
@@ -189,6 +199,8 @@ python3 tools/install restore-android --serial "$SERIAL" --bundle "$OUT/bundle-a
 Only after checking the stock build and full backup and receiving separate authorization does adding `--erase-android` erase userdata and metadata and restore stock GPT and the A-slot triplet. Never rewrite slot B, super, vbmeta, dtbo or calibration data or relock the bootloader.
 
 ### Switching across systems
+
+The PianoStatus Liquid Glass Control Center has three tabs. Overview offers a configurable boot switcher, Power shows power and both batteries, and Hardware shows the GPU. All three share the Next Boot banner.
 
 PianoStatus can request one boot after confirmation. After a cancelled or failed restart, reopen the panel. If Next Boot still shows a target, select Cancel and verify clearance. This leaves the default unchanged. UniXNU defaults to macOS. Choosing Android during the countdown requests one Android boot on the same slot. Verify it through ADB after Android starts.
 

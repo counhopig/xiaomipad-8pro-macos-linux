@@ -9,6 +9,8 @@
 
 **哪些步骤已在真机上做过**　RAM 启动未刷写 `boot_a`。显示、THP 触控、RTC、Wi-Fi 扫描、17 项本机固件采集均已通过。另用主机组装的无密钥 Option A 包更新 ESP，保留两套系统的用户数据并启动 macOS。全新擦盘安装、重装、恢复 Android、从初始时钟为 1970 年的原厂系统联网下载发布资产以及 FAT 重命名时断电均未实测。CSOT、Global ROM 和其他容量也需单独验证。
 
+**安装器回归（v2.1.1，#27）**　在 `test_install.py` 和 `test_transport.py` 之外，用 `tests/image/test_system_disk.py` 检查目录权限，用 `tests/installer/test_stock.py` 模拟合并后占位和非空快照拒绝，用 `tests/installer/test_installer_image.py` 检查无 Git 解析。另验打包镜像的身份文件和导出值。HyperOS 4.0.6.0 真机只读 RAM 和 ARM64 tmpfs 验证通过。主机新装仅预览，真机擦盘新装须机主确认，仍待验。
+
 ## 准备
 
 先按[快速上手](HOW-TO-START.md)确认 Android A 能独立启动，OTA 已结束且未在合并快照，启动加载器已解锁。开机验证后回到引导程序 Fastboot。将下例的序列号换成本机值，每次 USB 重连都要复核。`WORK` 仅供主机操作使用。
@@ -42,7 +44,13 @@ fastboot -s "$SERIAL" boot installer.img
 
 全新安装会改 GPT、格式化 ESP、保存恢复文件和进度、擦除数据，在 `macos` 暂存下载并直接组装 APFS，最后写存储头。可复用匹配的中断下载。安装器会核验 ESP，首次可为原厂 v4 `boot_a` 接入引导并写入、回读。安装后分开验证 macOS 冷启动、Android A 完整启动和槽位状态。
 
+`/init` 保留 `umask 077` 保护私有的 `/run` 和 `/lib/firmware`。每个 APFS `volume_job` 使用 `umask 022`，覆盖包显式写入 `root:root 0755` 父目录。Data 用 `tar --no-overwrite-dir` 解包，保留模板已有目录的权限和属主。失败时保留日志和进度，勿递归执行 `chmod`。
+
+`tools/installer-build` 将完整提交号的前 12 位十六进制写入 `/etc/installer-board`，`/init` 导出 `PROJECT_REVISION`。运行时先用非空环境值，再取 `ROOT.parent` 下 `release-identity.json` 的 `commit`（12–40 位十六进制，取前 12 位转小写），最后才调用 `git`。正确打包后平板无需 Git 仓库即可离线解析短提交号。项目 `VERSION`、短提交号、完整提交号和 Apple 构建号 `26C62` 分别核对。在线安装仍需下载发布资产和 Apple 文件。
+
 **本机材料**　安装器校验缓存或只读采集 `super` 中的 `vendor_a`、`odm_a` 及 `modem_a`、`bluetooth_a` 的 17 项固件。已知版本包括 `OS3.0.303.0.WPYCNXM` 和 `OS4.0.6.0.XPYCN`。后续 OTA 须通过[路径、格式和大小检查](BUILD.md#输入)。无线板文件按设备硬件地区选择，与界面中的系统地区无关。校准使用 `persist`、SoC 属性和 ROM 配置。本机安装需要已绑定的传感器包或经校验的实时 ROM 归档，冲突时转主机。不要上传原厂数据。
+
+已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
 
 **时钟和下载**　安装器尝试只读同步 PMIC RTC。若系统时间早于 `CLOCK_FLOOR` 或上次校时尚未确认，联网后须先完成[两阶段 HTTPS 校时](ARCHITECTURE.md#ram-安装器)。若失败，请检查网络能否直接访问 GitHub。不要绕过证书校验或手工删除 `/run/installer/clock-unconfirmed`。
 
@@ -63,11 +71,13 @@ python3 tools/install install --serial "$SERIAL" --bundle /path/to/bundle-androi
 
 | 操作 | Android 用户数据 | macOS Data | 写入范围 |
 |---|---|---|---|
-| 同一构建下的兼容项目升级（如在 `26C62` 上从 `2.0.0` 或 `1.4.0` 升至 `2.1.0`） | **保留** | **保留** | 主要更新 FAT32 ESP 上的 `BOOT.BIN`、`UniXNU.efi`、`VERSION` 和固件清单，保持 LUN0 分区布局不变。 |
+| 同一构建下的兼容项目升级（如在 `26C62` 上从 `2.1.0`、`2.0.0` 或 `1.4.0` 升至 `2.1.1`） | **保留** | **保留** | 主要更新 FAT32 ESP 上的 `BOOT.BIN`、`UniXNU.efi`、`VERSION` 和固件清单，保持 LUN0 分区布局不变。 |
 | 跨构建升级 macOS（仅限主机 `tools/install update`） | **保留** | **保留** | 替换 APFS 的 `System` 和 `Preboot` 卷并更新 ESP，保留 `Data`、`VM` 和 LUN0 分区布局。 |
 | 只重装 macOS | **保留**（如有 Linux 也保留） | **清空** | 在 `macos` 分区重新写入全新的 macOS。 |
 | 全新安装 | **清空** | **清空** | 重新分区，擦除 Android 的 `userdata` 和 `metadata`，移除已有的 macOS 和 Linux 分区及其数据。 |
 | 恢复原厂 Android | **清空** | **清空** | 恢复原厂 GPT，擦除 Android 的 `userdata` 和 `metadata`，移除已有的 macOS 和 Linux 分区及其数据。 |
+
+分别核对 System/Preboot、引导钩子和 ESP。同一构建下，系统与钩子匹配且未强制替换 System 时，安装器更新 ESP，保留 System、Preboot、LUN0 分区布局和两套系统的用户数据。若需标记启动槽位，还可能更新 LUN4 主备 GPT 的启动槽位属性和 CRC。
 
 ### 为什么升级不会清空 macOS 数据
 
@@ -189,6 +199,8 @@ python3 tools/install restore-android --serial "$SERIAL" --bundle "$OUT/bundle-a
 核对原厂版本与完整备份后，另行授权并追加 `--erase-android` 才会清空 userdata 与 metadata，恢复原厂 GPT 和 A 槽三个镜像。不得改写 B 槽、super、vbmeta、dtbo、校准数据或重新锁定引导程序。
 
 ### 多系统切换
+
+PianoStatus 的 Liquid Glass 控制中心分为概览、供电和硬件三页。概览可配置启动切换，供电显示功率和双电池，硬件显示 GPU。三页共用「下次启动」提示。
 
 PianoStatus 经确认可请求一次启动。取消系统重启或重启报错后重开面板，若「下次启动」仍显示目标，点「取消」清除并复核。该操作不修改默认系统。UniXNU 默认进入 macOS。在倒计时内选 Android 会请求一次 Android 启动，活动槽位不变。Android 桌面可用后用 ADB 验证。
 

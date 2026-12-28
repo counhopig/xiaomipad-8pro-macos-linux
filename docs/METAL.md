@@ -7,6 +7,12 @@
 
 **v2.0.0 实测**　2026-12-28，BOE `p81 35-02-0b` 样机用无密钥 Option A 组件与本机 `OS4.0.6.0.XPYCN` 固件启动 `26C62`。`/Library/Firmware/` 中 GPU 与视频文件的 SHA-256 均匹配 OS4。Adreno 830（`sm8750-gpu=2`）通过 ZAP PAS 13 鉴权，TurnipMetal 正常加载，3200×2136、120 Hz 下 DPU 欠载与故障均为 0。新 OTA 须通过[固件检查](BUILD.md#输入)，另行复测一致性和性能。
 
+同日 v2.0.0 另验 RAM 安装器启动和无密钥主机组装。
+
+**v2.1.0（2026-12-28）**　BOE `35-02-0b` 通过 QSEED4 五档 HiDPI 切换，PianoStatus 三页均在壁纸和系统设置上方截屏留档。
+
+**安装器回归（PR #31，修复 #27，合入 `c66b6b1f94eb`）**　599 项主机/KVM 测试通过。国行 16+512 BOE（HyperOS `4.0.6.0.XPYCNXM`）只读 RAM 验证覆盖无 `git` 离线解析 `01ca31b651fd`、读取真实 `super`（`SUPER_HDR_FLAGS=0x1`）及提取 BOE 触控和 Wi-Fi 固件。真实 ARM64 内核、`apfs.ko` 和 `apfs_vm.Local` 在外层 `umask 077` 下用 tmpfs 测得 13 个覆盖目录及父目录均为 `0755`，私有目录仍为 `0700`。这些记录未验证 v2.1.1 真机擦盘新装、重装或恢复。
+
 ## 历史基线
 
 以下为 2026-12-27 在 16 GB / 512 GB `piano` 上以 `500a4b3a` 配套 TurnipMetal v0.17.0 桌面与启动镜像实测。
@@ -60,6 +66,14 @@ tools/build desktop --layout android-macos --disk-gib 512 --persistent-data --es
 `PianoTouch` 在提交原生触摸屏 HID 报告前请求预唤醒。默认启用 `sm8750-gpu-boost=1`，触摸时 DCVS 服务唤醒休眠的 GPU，在最后一次事件后 300 ms 内请求至少 734 MHz。首次唤醒的投票也遵守温控和启动提频上限。启用熄屏休眠策略时，黑屏触摸不会唤醒 GPU。用 `sysctl machdep.sm8750_gpu_boost` 查看运行时开关。
 
 3200×2136 面板的[扫描带宽](../drivers/soc/display/Sm8750Dpu/DpuHw.h) 独立于 CPU 请求。60 Hz 模式的垂直总行数较大，平均投票与 120 Hz 相同。 公开预编译版用可分离线性 QSEED 滤波，常规版使用 OnePlus `DpuScaleLut.h`。同模式比对缩放与接缝，标注版本及滤波类型。PianoStatus 可辅助核对插件、模式和刷新率。时钟上限或 IRQ 指标不代表 GPU 瞬时频率。
+
+BOE 和 CSOT 路径均按启动几何判断 QSEED4 资格，全屏 `VIG0+VIG1 → LM0+LM1`（2×1600）和 4×800 均可。`DMA4+DMA5` 独立硬件光标另需四个混合器。双混合器 BOE 默认 `native-gop-display-hw-cursor=0`，WindowServer 合成光标，仍可直接翻页。
+
+五档 HiDPI 的 2× 画布依次为 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`。200% 从原点覆盖全屏时无需重采样。切换到 250% 用 `piano-bench modes 1280x854`，参数是逻辑尺寸。BOE `35-02-0b` 五档实测欠载、解码错误、SMMU 故障和锁存超时均为零。分别核对缩放就绪 `sm8750-dpu-scale-ready=Yes`、显示结果 `result=shown` 和复制计数 `frames-copied=0`。公开线性滤波与常规 LUT 构建应在相同模式和刷新率下比较。
+
+MDSS 掉电后系数 RAM 丢失。冷唤醒时仅对活跃 CTL 的 pipe/fetch 掩码选中且启用缩放的 VIG 在 `CTL_FLUSH` 前重载 QSEED4 LUT。实机 CSOT `42-02-0a` 与缩放冷唤醒目视检查仍待验证。
+
+菜单栏读数采用紧凑对称留白。「未限频 · 最高 1100 MHz」中的频率是 GPU 上限。面板隐藏仅有 `--` 的详情行和缺少接口的网络行，已有名称的接口即使流量为零也可显示。未知功率不等于零。
 
 | 刷新率 | 平均 kB/s | 每通道峰值 kB/s |
 | --- | ---: | ---: |

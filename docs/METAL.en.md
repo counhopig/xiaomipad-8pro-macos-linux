@@ -7,6 +7,12 @@ Current integration is **TurnipMetal 1.0.0** (upstream `b3a3e7f5`, local `709652
 
 **v2.0.0 hardware test**. On 2026-12-28 the BOE `p81 35-02-0b` tablet booted `26C62` using keyless Option A components and local `OS4.0.6.0.XPYCN` firmware. GPU and video SHA-256 digests under `/Library/Firmware/` matched OS4. Adreno 830 (`sm8750-gpu=2`) passed ZAP PAS 13 authentication. TurnipMetal loaded and the DPU reported zero underruns and faults at 3200×2136, 120 Hz. Apply the [firmware checks](BUILD.en.md#inputs) to later OTAs and retest conformance and performance separately.
 
+Separate v2.0.0 checks that day covered RAM installer boot and keyless host assembly.
+
+**v2.1.0 (2026-12-28)**. BOE `35-02-0b` switched through five QSEED4 HiDPI modes. Captures show all three PianoStatus tabs over wallpaper and System Settings.
+
+**Installer regression (PR #31, fixes #27, merged as `c66b6b1f94eb`)**. 599 host/KVM tests passed. Read-only RAM checks on CN 16+512 BOE (HyperOS `4.0.6.0.XPYCNXM`) resolved `01ca31b651fd` offline without `git`, read real `super` (`SUPER_HDR_FLAGS=0x1`) and extracted BOE touch and Wi-Fi firmware. With an outer `umask 077`, the real ARM64 kernel, `apfs.ko` and `apfs_vm.Local` created all 13 overlay and parent directories as `0755` on tmpfs while private directories stayed `0700`. These records leave v2.1.1 destructive fresh installation, reinstall and restore unverified.
+
 ## Historical baseline
 
 Measured on 2026-12-27 on 16 GB / 512 GB `piano` with matching TurnipMetal v0.17.0 desktop and boot images at `500a4b3a`.
@@ -60,6 +66,14 @@ The graphics build fetches missing source objects and archives. There is no need
 `PianoTouch` requests pre-wake before delivering a native touchscreen HID report. With the default `sm8750-gpu-boost=1`, the DCVS service wakes a sleeping GPU on input and requests a 734 MHz floor for 300 ms after the latest event. The thermal and launch caps apply to the initial wake vote. With screen slumber active, touches on a dark panel do not wake the GPU. Check the run-time switch with `sysctl machdep.sm8750_gpu_boost`.
 
 [Display bandwidth](../drivers/soc/display/Sm8750Dpu/DpuHw.h) for the 3200×2136 panel is independent of CPU requests. The 60 Hz timing has a longer vertical total and uses the same average vote as 120 Hz. Compare scaling and seams in identical modes for public prebuilt separable linear QSEED and ordinary builds using OnePlus `DpuScaleLut.h`. Label version and filter. PianoStatus can corroborate plug-in, mode and refresh. Clock ceilings and IRQ metrics cannot establish an instantaneous GPU clock.
+
+On BOE and CSOT paths, startup geometry determines QSEED4 eligibility. Both full-panel `VIG0+VIG1 → LM0+LM1` (2×1600) and 4×800 qualify. The independent `DMA4+DMA5` hardware cursor requires four mixers. Two-mixer BOE defaults to `native-gop-display-hw-cursor=0` with a WindowServer-composited cursor and direct flips.
+
+The five HiDPI modes use these 2× canvases in order 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`. At 200% a full frame at the origin is native and needs no resampling. For 250%, pass logical dimensions to `piano-bench modes 1280x854`. The BOE `35-02-0b` sweep recorded zero underruns, decode errors, SMMU faults and latch timeouts across all five. Check scaler readiness (`sm8750-dpu-scale-ready=Yes`), presentation (`result=shown`) and copy count (`frames-copied=0`) separately. Compare public linear and ordinary LUT builds at equal mode and refresh rate.
+
+MDSS power loss clears coefficient RAM. Cold wake reloads QSEED4 LUTs before `CTL_FLUSH` only for enabled scalers on VIGs selected by active CTL pipe/fetch masks. Physical CSOT `42-02-0a` and visual checks after scaled cold wake remain pending.
+
+Menu bar readings have compact symmetric margins. “Uncapped · Max 1100 MHz” shows a GPU ceiling. The panel hides empty `--` detail rows and rows without a network interface. A named interface can remain visible at zero traffic. Unknown power is distinct from zero.
 
 | Refresh | Average kB/s | Peak kB/s per channel |
 | --- | ---: | ---: |

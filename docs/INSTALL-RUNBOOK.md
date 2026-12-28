@@ -12,6 +12,10 @@
 - **主机边界**　`tools/install install` 及 `--keep-android-linux` 重装只读预览。旧主机大镜像传输曾断连。已有系统可单独授权 `tools/install update --execute` 更新 ESP、保留 Data 替换 System/Preboot，必要时试启并重建引导。恢复 Android 另行授权。
 - **机主边界**　正式版 `installer.img` 可在 RAM 启动后交互写盘。全新安装清空 Android 用户数据，重装清空 macOS 数据。新装与重装时助手始终止于预览，不代按、不引导绕过确认。BOE `p81 35-02-0b` 与 `OS4.0.6.0.XPYCN` 已实测 RAM 显示、THP、RTC、Wi-Fi 扫描和本机采集，另以无密钥 Option A 更新 ESP 并启动 macOS。未在真机执行擦盘新装、重装、恢复 Android 或从 1970 年时钟经 Wi-Fi 下载 GitHub 发布资产。出现主机接管提示时仅跟踪主机。
 
+**安装器回归（v2.1.1，#27）**　在 `test_install.py` 和 `test_transport.py` 之外，用 `tests/image/test_system_disk.py` 检查目录权限，用 `tests/installer/test_stock.py` 模拟合并后占位和非空快照拒绝，用 `tests/installer/test_installer_image.py` 检查无 Git 解析。另验打包镜像的身份文件和导出值。HyperOS 4.0.6.0 真机只读 RAM 和 ARM64 tmpfs 验证通过。主机新装仅预览，真机擦盘新装须机主确认，仍待验。
+
+`/init` 保留 `umask 077` 保护私有的 `/run` 和 `/lib/firmware`。每个 APFS `volume_job` 使用 `umask 022`，覆盖包显式写入 `root:root 0755` 父目录。Data 用 `tar --no-overwrite-dir` 解包，保留模板已有目录的权限和属主。失败时保留日志和进度，勿递归执行 `chmod`。
+
 ## 硬停止条件（Hard Stops）
 
 以下任意一条被触发时，Agent **必须立即停止**，不得尝试变通方案：
@@ -44,6 +48,8 @@ ADB 容量档位仅供估计。冲突或未知时按 Phase 2 实测。 实测样
 - 检出与发布标签和清单完整提交相符的干净源码。核对 `VERSION`、`git rev-parse HEAD` 和 Apple 构建号 26C62。输入无密钥，输入、空输出及工作目录位于仓外且互不嵌套。初始化时仅 `OUT` 须为空。`WORK` 应已有原厂备份，包括 `$WORK/backup/backup.json`。更新时另建空的 `UPDATE_WORK`。
 - 源码路线准备 KDK 26.5.2 (25F84)、`iPhoneOS26.5.sdk`、`MacOSX26.1.sdk` 及本机固件。`--prebuilt` 路线另需 zstd/libzstd、完整 17 项私有固件和同版六文件目录或 HTTPS URL。两者均需 Apple 恢复成员及 RAM 安装器依赖，离线清单见[构建指南](BUILD.md#输入)。
 - 核对[固件规则](BUILD.md#输入)。OS3 和 OS4 有参考记录。后续 OTA 仍须符合分区、路径、格式和大小限制。按设备 `androidboot.hwc` 核对无线板文件，勿按界面地区替换。Global 和 CSOT 缺真机验证。
+- 已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
+- `tools/installer-build` 将完整提交号的前 12 位十六进制写入 `/etc/installer-board`，`/init` 导出 `PROJECT_REVISION`。运行时先用非空环境值，再取 `ROOT.parent` 下 `release-identity.json` 的 `commit`（12–40 位十六进制，取前 12 位转小写），最后才调用 `git`。正确打包后平板无需 Git 仓库即可离线解析短提交号。项目 `VERSION`、短提交号、完整提交号和 Apple 构建号 `26C62` 分别核对。在线安装仍需下载发布资产和 Apple 文件。
 - 下例为源码路线。预编译路线的 doctor 命令省略 `--inputs "$INPUTS"`，避免执行源码 SDK/KDK 检查。另用对应的构建预检与组装核验实际输入。
 - **执行命令**：
   ```sh

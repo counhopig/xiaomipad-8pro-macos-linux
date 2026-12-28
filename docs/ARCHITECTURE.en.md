@@ -74,7 +74,11 @@ The [build guide](BUILD.en.md) distinguishes public components, private host bun
 
 ### RAM installer
 
-`installer.img` pairs the `piano113` kernel with 27 module paths. Checks resolved 2,278 symbol imports against kernel and dependency exports. After configuring USB ACM, `init` probes the RTC and display in the background and logs privately to `/run/installer-setup.log`.
+The checked `installer.img` pairs the `piano113` kernel with 27 module paths. Checks resolved 2,278 symbol imports against kernel and dependency exports. After configuring USB ACM, `init` probes the RTC and display in the background and logs privately to `/run/installer-setup.log`. Recount paths and verify imports on the final image.
+
+`tools/installer-build` stamps the first 12 hex digits of the full commit into `/etc/installer-board`. `/init` exports `PROJECT_REVISION`. Runtime prefers the nonempty environment value, then `commit` in `release-identity.json` under `ROOT.parent` (12–40 hex digits, first 12 lowercased), then `git`. The packaged installer resolves the short revision offline without a Git checkout. Check project `VERSION`, short revision, full commit and Apple build `26C62` separately. Online installation still downloads release and Apple assets.
+
+`/init` keeps `umask 077` for private `/run` and `/lib/firmware`. Each APFS `volume_job` uses `umask 022`. Overlays include explicit `root:root 0755` parent directories. Data extraction uses `tar --no-overwrite-dir` to preserve existing template directory modes and ownership. On failure keep logs and progress and avoid recursive `chmod`.
 
 - **Display and touch**. Keeping clocks, power domains and regulators on while loading ADC, PDR and GLINK dependencies lets MSM bind the DP bridge and take over the internal panel. `init` waits up to 50 × 100 ms. If `/dev/fb0` disappears during handover, `installer-ui` retries only `ENOENT`, `ENODEV` and `ENXIO`, up to 50 times at 100 ms intervals. Once the panel is active, `thp-touch` supplies contacts to the UI.
 - **Wi-Fi**. After owner firmware validation, `installer-net` loads `phy-qcom-qmp-pcie`, PCIe power control and the remaining dependencies before `ath12k` and `ath12k_wifi7`. The BOE tablet completed a scan.
@@ -129,6 +133,8 @@ The 1 GiB iSC has three volumes (xART, Hardware and iSCPreboot) and four slots. 
 | `EFI/DARWIN/setup/` | `state.json` records local installation, `update/target.json` binds a staged update and `pending-installer.json` marks an installer awaiting confirmation. |
 | `EFI/piano-installer/backup/` | Tablet recovery files. Host legacy `install-state.json` and upgrade `update-backup/` are separate. Keep independent backups. |
 
+A known HyperOS 4.0.6.0 firmware profile does not guarantee older installers can parse `super` LP metadata. Stop until Virtual A/B merge completion is confirmed. After merge, empty `cow` groups and zero-extent `*-cow` placeholders are allowed. Partition attributes are limited to `0x0`, `READONLY` (`0x1`), `UPDATED` (`0x4`) or both (`0x5`). Reject allocated COW or snapshot members including ordinary names in snapshot groups, slot mismatches and invalid flags including disabled and slot-suffixed flags. Never edit `super` by hand.
+
 See [four layouts](BUILD.en.md#standalone-installer-and-bundle) and [installation](INSTALL.en.md).
 
 ## How each subsystem is implemented
@@ -156,6 +162,14 @@ See [four layouts](BUILD.en.md#standalone-installer-and-bundle) and [installatio
 | Infrared | SPI15 MOSI on GPIO29 | Off by default. A single `piano-ir=1` publishes `PianoIR/BootIRSurvey` once. It records the GPIO output, pad and latch low condition, raw GCC branches and the CLK_SEL 0 configuration. No transmission or active frequency measurement. | [IR survey](../drivers/board/piano/ir/PianoIR.cpp) |
 | Cameras and flash | GCC, TLMM and PM8550 | `piano` enables `sm8750-camera=5` (CoreMediaIO ABI v2 live stream, front/rear 1080p30 + Spectra TFE 980 + GT9764 AF) and `sm8750-torch=2` (PM8550 torch and hardware-timed 400 mA / <=300 ms flash pulse) by default; each driver skips probing without its boot argument. Internal camera capture remains unverified on hardware for this release. | [Camera](../drivers/soc/camera/INTEGRATION.en.md), [light](../drivers/soc/torch/README.en.md) |
 | NPU | Hexagon | No inference driver yet. The 25 MiB CDSP region allocates 8 MiB to sensor FastRPC and reserves 16 MiB for audio. Resolve the overlap before starting CDSP. | [DSP memory layout](../drivers/common/include/Sm8750DspMemory.h) |
+
+On BOE and CSOT paths, startup geometry determines QSEED4 eligibility. Both full-panel `VIG0+VIG1 → LM0+LM1` (2×1600) and 4×800 qualify. The independent `DMA4+DMA5` hardware cursor requires four mixers. Two-mixer BOE defaults to `native-gop-display-hw-cursor=0` with a WindowServer-composited cursor and direct flips.
+
+MDSS power loss clears coefficient RAM. Cold wake reloads QSEED4 LUTs before `CTL_FLUSH` only for enabled scalers on VIGs selected by active CTL pipe/fetch masks. Physical CSOT `42-02-0a` and visual checks after scaled cold wake remain pending.
+
+Apple Account sign-in works. Find My Mac, FileVault and iCloud Advanced Data Protection remain unsupported. Software keybags and SecureToken cannot supply SEP-backed LocalPolicy or Device Owner Credentials. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data. App Store downloads and iCloud sync remain unverified.
+
+The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
 
 ## Where the names come from
 

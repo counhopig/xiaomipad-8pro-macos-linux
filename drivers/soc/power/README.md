@@ -51,6 +51,8 @@ Distinguish source budget, negotiated contract, measured input and signed net ba
 
 PianoStatus reads current driver settings at launch without replaying saved settings. “Restore saved setting” explicitly requests a valid differing saved value when writable and idle. Only accepted requests confirmed by readback are saved. A preset clears manual bypass and manual bypass clears the limit.
 
+Overview and Power mirror 80%, 85%, 100% and Bypass. Driver confirmation of a standard preset hides the redundant caption. Unavailable, custom or unselected, pending, error and timeout states retain left-aligned detail.
+
 - `McaPolicy.h` rejects raw `0x2007` values of zero or above 5360. Pack
   FV is (raw + 3600) / 2 mV. Reject either cell above FV + 20 mV or
   at least 4520 mV. At reduced float (raw ≤4520), above FV − 30 mV

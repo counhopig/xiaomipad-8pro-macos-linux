@@ -121,4 +121,6 @@ Collection uses the hardware region in `androidboot.hwc`. CN requires `image/pea
 
 On BOE `OS4.0.6.0.XPYCN` the RAM installer brought up WCN7860 hw2.0 at PCIe Gen 3 ×2 and found more than 20 access points. This scan did not test release downloads. The keyless macOS desktop separately reported a 2402 Mbps `en0` link at −25 dBm.
 
+The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
+
 Build: `tools/build` (`boards/piano/kc-modules.txt` links `Sm8750Wifi`, `Sm8750WifiEthernet`, and `Sm8750AirLink`; userland services live in `userland/wifi-services/`). Host tests are registered in `tests/host-tests.toml` (`wifi-host`, `wifi-datapath` [includes `tests/irq_host.cpp`], `wifi-en0`, `wifi-supplicant-sae`, `wifi-awdl-abi`, `wifi-airlink`, `wifi-pcie-sleep`, `wifi-controls-desktop-gate`, and `wifi-iouc-host`). Sources and licences: `UPSTREAM`, `LICENSE` (BSD-2-Clause-Patent).

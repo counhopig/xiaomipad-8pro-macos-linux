@@ -26,6 +26,8 @@ Choose commands by platform.
 - `piano-bench telemetry [s=10]` reports CPU frequency residency deltas per cluster and battery current, voltage and temperature (°C). GPU frequency sampling is available only on Linux.
 - `piano-bench modes [WxH]` (macOS): lists the main display's modes, HiDPI modes included; with `WxH` it switches the session to the HiDPI mode of that size. Run it in the console user's session.
 
+The five HiDPI modes use these 2× canvases in order 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`. At 200% a full frame at the origin is native and needs no resampling. For 250%, pass logical dimensions to `piano-bench modes 1280x854`. The BOE `35-02-0b` sweep recorded zero underruns, decode errors, SMMU faults and latch timeouts across all five. Check scaler readiness (`sm8750-dpu-scale-ready=Yes`), presentation (`result=shown`) and copy count (`frames-copied=0`) separately. Compare public linear and ordinary LUT builds at equal mode and refresh rate.
+
 Build the same source separately per OS with matched compiler settings, workload, thread count, resolution, refresh, power and initial temperature.
 
 ## Metal programs

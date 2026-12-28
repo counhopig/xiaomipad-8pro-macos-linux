@@ -37,6 +37,16 @@ Both custom and default tablet accounts enable automatic login. Change the defau
 | Menu bar utility | **`PianoStatus.app`** | Live CPU/memory/network/fast-charge/dual-battery/thermal HUD, charge-limit & bypass controls, read-only [TurnipMetal status](METAL.en.md), rotation lock, and restart to Android/Fastboot |
 | Hardware diagnostics | **`HardwareDiag.app`** / `hardware-diag` | The app shows light, accelerometer orientation and Hall readings, with interactive touch, keys, display, audio, Wi-Fi and BLE tests. The CLI provides snapshots, a Metal test and a storage benchmark. |
 
+Apple Account sign-in works. Find My Mac, FileVault and iCloud Advanced Data Protection remain unsupported. Software keybags and SecureToken cannot supply SEP-backed LocalPolicy or Device Owner Credentials. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data. App Store downloads and iCloud sync remain unverified.
+
+The PianoStatus Liquid Glass Control Center has three tabs. Overview offers a configurable boot switcher, Power shows power and both batteries, and Hardware shows the GPU. All three share the Next Boot banner. Reopen it after cancelling a restart to recheck the target.
+
+The panel uses an adaptive translucent scrim with whole-view scrolling in short windows. Opacity is 0.72 in dark mode and 0.80 in light mode.
+
+Menu bar readings have compact symmetric margins. “Uncapped · Max 1100 MHz” shows a GPU ceiling. The panel hides empty `--` detail rows and rows without a network interface. A named interface can remain visible at zero traffic. Unknown power is distinct from zero.
+
+For QA start a fresh process with `-OpenTabAtLaunch overview`, substituting `power` or `hardware` for the other tabs. Check both languages in light and dark appearances. `-OpenTab` is an alias. Without a tab, `-OpenExpandedAtLaunch YES` selects Hardware. `-OpenMenuAtLaunch YES` opens the panel and `-OpenCustomizeAtLaunch YES` opens customization. `-OpenAboutAtLaunch YES` takes precedence over all of them.
+
 > Host `desktop` or source `bundle` accepts `--recipe /path/to/recipe.toml` for account or file customization.
 
 ---
@@ -92,7 +102,7 @@ Host fresh and reinstall operations are preview-only. Never execute plan fragmen
 ## 5. Daily use
 
 - **Switch systems** by choosing Android during the UniXNU countdown for one boot. PianoStatus can request Android A or Fastboot after confirmation. If a restart is cancelled or fails, reopen the panel. If Next Boot still shows a target, select Cancel and verify clearance. Rollback after an immediate error can itself fail.
-- **Check for updates.** PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main for versions and notes only. Automatic attempts on opening the panel are at least 86,400 seconds apart. Manual checks are available. The tablet installer separately checks release assets. Apple Software Update is unsupported. Five signed suites passed on macOS 27.3, including English and Chinese UI tests at 1× and 2×. Both changelogs returned HTTP 200.
+- **Check for updates.** PianoStatus reads `CHANGELOG.md` and `CHANGELOG.en.md` directly from main for versions and notes only. Opening the PianoStatus panel normally triggers at most one automatic check every 86,400 seconds. If the last check’s timestamp is in the future, the panel can retry sooner. Manual checks are available. The tablet installer separately checks release assets. Apple Software Update is unsupported. Five signed `arm64e` suites for v2.1.0 passed on macOS 27.3, including English and Chinese UI tests at 1× and 2×. Both changelogs returned HTTP 200.
 - **Interactive tests** in `/Applications/HardwareDiag.app` cover touch, buttons, display, left and right audio, microphone loopback, Wi-Fi and BLE scans. Pen Hall readings come from the boot probe. Bluetooth service registration alone does not establish pairing or connectivity.
 - **Reports** from `hardware-diag` contain a snapshot. Use `--json` for JSON and `--bench` for additional Metal copy and 64 MiB temporary file tests. Desktop snapshots exclude audio recordings, key logs and nearby device lists. Review before sharing. Inspect `metal_test` and `storage_bench` in `hardware-diag --json --bench` even on exit 0.
 - **Wi-Fi power saving** defaults to `sm8750-wifi-ps=1`. Check the runtime setting with `sysctl machdep.sm8750_wifi_ps`.
@@ -105,6 +115,8 @@ Host fresh and reinstall operations are preview-only. Never execute plan fragmen
 Connect the charger, open the power and thermal panel in `HardwareDiag.app` and let it refresh a few times. Compare **USB input** (USB 输入) with **net battery power** (电池净功率). For example, 8 W in and +3 W into the battery leave about 5 W for the system and conversion losses. A negative net value means the battery is still discharging. The **contract** (协商档位) describes the agreed voltage and current. Actual input varies with load.
 
 PianoStatus shows driver readback at launch and never reapplies settings at login. If a saved setting differs and controls are writable with no request pending, choose “Restore saved setting · 80%” (value varies). Only an accepted request confirmed by readback is saved. Selecting a limit clears manual bypass and vice versa. Custom limits can leave all presets unselected.
+
+Overview and Power mirror 80%, 85%, 100% and Bypass. Driver confirmation of a standard preset hides the redundant caption. Unavailable, custom or unselected, pending, error and timeout states retain left-aligned detail.
 
 The menu prefers measured input. The driver combines Buck and pump only under qualified conditions. Keep pump ADC separate to avoid double counting. “Batt +3.0 W” means 3 W net into the battery. Enable “Power (in or net)” and “Battery Draw” to see estimated load when available.
 
@@ -173,6 +185,10 @@ The owner selected three-finger gestures and reported no misses on a repeat test
 ### Pointer and display tests
 
 The BOE panel uses two mixers and defaults to `native-gop-display-hw-cursor=0`. WindowServer draws the software cursor into the desktop image, keeping direct flips enabled. A scaled cursor can move independently during a GPU wait only when the four-mixer hardware cursor path is enabled. Move the pointer quickly over text, stop, and check for a second pointer. Then drag a window in circles. On the test tablet the extra pointer disappeared and motion looked smoother. A moving cursor cannot confirm a desktop flip. Compare public prebuilt linear QSEED and ordinary scaling in identical modes and record DPU and GPU faults separately.
+
+The five HiDPI modes use these 2× canvases in order 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`. At 200% a full frame at the origin is native and needs no resampling. For 250%, pass logical dimensions to `piano-bench modes 1280x854`. The BOE `35-02-0b` sweep recorded zero underruns, decode errors, SMMU faults and latch timeouts across all five. Check scaler readiness (`sm8750-dpu-scale-ready=Yes`), presentation (`result=shown`) and copy count (`frames-copied=0`) separately. Compare public linear and ordinary LUT builds at equal mode and refresh rate.
+
+MDSS power loss clears coefficient RAM. Cold wake reloads QSEED4 LUTs before `CTL_FLUSH` only for enabled scalers on VIGs selected by active CTL pipe/fetch masks. Physical CSOT `42-02-0a` and visual checks after scaled cold wake remain pending.
 
 For a quick comparison, run `piano-bench frames 10` and move a window continuously for ten seconds. The command samples the driver's `frames-shown` counter. An idle desktop can produce very few new frames even when the panel scans at 120 Hz.
 

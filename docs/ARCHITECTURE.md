@@ -74,7 +74,11 @@
 
 ### RAM 安装器
 
-`installer.img` 的 `piano113` 内核与 27 条模块路径配套，已对照内核及依赖模块导出表核验 2,278 项符号导入。`init` 配置 USB ACM 后在后台探测 RTC 和显示，私有日志写入 `/run/installer-setup.log`。
+在已核验的 `installer.img` 中， `piano113` 内核与 27 条模块路径配套，已对照内核及依赖模块导出表核验 2,278 项符号导入。`init` 配置 USB ACM 后在后台探测 RTC 和显示，私有日志写入 `/run/installer-setup.log`。请在最终镜像上重新统计路径并验证导入。
+
+`tools/installer-build` 将完整提交号的前 12 位十六进制写入 `/etc/installer-board`，`/init` 导出 `PROJECT_REVISION`。运行时先用非空环境值，再取 `ROOT.parent` 下 `release-identity.json` 的 `commit`（12–40 位十六进制，取前 12 位转小写），最后才调用 `git`。正确打包后平板无需 Git 仓库即可离线解析短提交号。项目 `VERSION`、短提交号、完整提交号和 Apple 构建号 `26C62` 分别核对。在线安装仍需下载发布资产和 Apple 文件。
+
+`/init` 保留 `umask 077` 保护私有的 `/run` 和 `/lib/firmware`。每个 APFS `volume_job` 使用 `umask 022`，覆盖包显式写入 `root:root 0755` 父目录。Data 用 `tar --no-overwrite-dir` 解包，保留模板已有目录的权限和属主。失败时保留日志和进度，勿递归执行 `chmod`。
 
 - **显示和触控**　保持时钟、电源域和稳压器开启，先加载 ADC、PDR 和 GLINK 等依赖，使 MSM 能绑定 DP 桥并接管内屏。`init` 最多等待 50 × 100 ms。若 `/dev/fb0` 在交接时短暂消失，`installer-ui` 仅对 `ENOENT`、`ENODEV` 或 `ENXIO` 再试最多 50 次，每次间隔 100 ms。面板启用后，`thp-touch` 向 UI 提供触点。
 - **无线**　校验机主固件后，`installer-net` 依次加载 `phy-qcom-qmp-pcie`、PCIe 供电及其余依赖，再启动 `ath12k` 和 `ath12k_wifi7`。BOE 样机已完成扫描。
@@ -129,6 +133,8 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | `EFI/DARWIN/setup/` | `state.json` 记录本机安装，`update/target.json` 绑定暂存更新，`pending-installer.json` 标记待确认安装器。 |
 | `EFI/piano-installer/backup/` | 本机恢复文件。主机另存旧安装 `install-state.json` 与升级 `update-backup/`，均不替代独立备份。 |
 
+已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
+
 见[四种布局](BUILD.md#独立安装器与安装包)和[安装与恢复](INSTALL.md)。
 
 ## 各子系统的实现
@@ -156,6 +162,14 @@ fastboot -s DEVICE_SERIAL boot /path/to/macos-boot.img
 | 红外 | GPIO29 上的 SPI15 MOSI | 默认关闭。仅一个 `piano-ir=1` 时在 `PianoIR/BootIRSurvey` 发布一次采样，记录 GPIO 输出、引脚和锁存均低的条件、GCC 分支原值及 CLK_SEL 0 配置。不发射，不测实时频率。 | [红外采样](../drivers/board/piano/ir/PianoIR.cpp) |
 | 相机与闪光灯 | GCC、TLMM 与 PM8550 | `piano` 默认启用 `sm8750-camera=5`（CoreMediaIO ABI v2 实时流，前后摄 1080p30 + Spectra TFE 980 + GT9764 AF）与 `sm8750-torch=2`（PM8550 常亮与 400 mA / ≤300 ms 硬件定时脉冲）；无对应启动参数时驱动仍跳过探测。本版未实测内置摄像头采集。 | [相机](../drivers/soc/camera/INTEGRATION.md)、[闪光灯](../drivers/soc/torch/README.md) |
 | NPU | Hexagon | 尚无推理驱动。CDSP 的 25 MiB 保留区已有 8 MiB 分给传感器 FastRPC，另有 16 MiB 预留给音频。启动 CDSP 前须消除冲突。 | [DSP 内存分配](../drivers/common/include/Sm8750DspMemory.h) |
+
+BOE 和 CSOT 路径均按启动几何判断 QSEED4 资格，全屏 `VIG0+VIG1 → LM0+LM1`（2×1600）和 4×800 均可。`DMA4+DMA5` 独立硬件光标另需四个混合器。双混合器 BOE 默认 `native-gop-display-hw-cursor=0`，WindowServer 合成光标，仍可直接翻页。
+
+MDSS 掉电后系数 RAM 丢失。冷唤醒时仅对活跃 CTL 的 pipe/fetch 掩码选中且启用缩放的 VIG 在 `CTL_FLUSH` 前重载 QSEED4 LUT。实机 CSOT `42-02-0a` 与缩放冷唤醒目视检查仍待验证。
+
+Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
+
+0.11.0 的 AirDrop 收发记录来自上游。AWDL 代码、Wi-Fi 链路和蓝牙 H4 注册均不能证明传输成功。`piano` 的端到端 AirDrop、蓝牙配对与音频仍待实测，CSOT 和 Global 硬件需分别验证。
 
 ## 名字的来历
 

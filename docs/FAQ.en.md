@@ -26,13 +26,13 @@ Dynamic memory handling does not make private bundles interchangeable across dis
 
 ## Can I use the App Store and iCloud
 
-Apple Account sign-in has been verified on Xiaomi Pad 8 Pro with a valid `EFI/DARWIN/IDENTITY.BIN` (avoid switching away from System Settings during the local password prompt, as nested remote views can lose keyboard focus). App Store downloads and iCloud sync still await verification; keep a local backup. This port does not support iCloud Advanced Data Protection or FileVault.
+Apple Account sign-in has been verified on Xiaomi Pad 8 Pro with a valid `EFI/DARWIN/IDENTITY.BIN` (avoid switching away from System Settings during the local password prompt, as nested remote views can lose keyboard focus). Keep a local backup. Find My Mac, FileVault and iCloud Advanced Data Protection remain unsupported. Software keybags and SecureToken cannot supply SEP-backed LocalPolicy or Device Owner Credentials. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data. App Store downloads and iCloud sync remain unverified.
 
 You can install apps by downloading their arm64 versions from the developers' websites, including apps with only an ad-hoc signature. x86 apps do not run.
 
 ## How do I check for and install updates
 
-Apple Software Update is unsupported. Opening PianoStatus can trigger one automatic attempt per 86,400 seconds. Manual checks are available. In either locale it fetches raw `CHANGELOG.md` and then `CHANGELOG.en.md` from main and rejects redirects. The highest eligible version wins, followed by coverage of the installed version, entry count and language preference. One available file can give partial notes. It only reports versions and notes. The Releases button opens a web page. Once both files list `2.0.0`, users on `1.4.0` or the preceding release candidate see an update. Users on `2.0.0` are current.
+Apple Software Update is unsupported. Opening the PianoStatus panel normally triggers at most one automatic check every 86,400 seconds. If the last check’s timestamp is in the future, the panel can retry sooner. Manual checks are available. In either locale it fetches raw `CHANGELOG.md` and then `CHANGELOG.en.md` from main and rejects redirects. The highest eligible version wins, followed by coverage of the installed version, entry count and language preference. One available file can give partial notes. It only reports versions and notes. The Releases button opens a web page. When `2.1.1` tops both eligible lists, `2.0.0`, `2.1.0` and `2.1.1-rc1` see an update. `2.1.1` is current.
 
 The tablet installer checks GitHub release assets separately. After refreshing it, restart and re-enter “Install and update”. Only the same macOS build with compatible scan, APFS checkpoint, owner data and hook supports local update. Use [host upgrade](INSTALL.en.md#upgrade) for missing scans, trials or cross-build changes. Across builds the host verifies disjoint space and uses `blkstream` to install System/Preboot beside the old volumes while preserving Data. Never downgrade.
 
@@ -48,8 +48,9 @@ Preserve ESP `EFI/DARWIN/setup/`, `EFI/DARWIN/UPDATE.TXN` and `EFI/piano-install
 
 - If a host takes over, touch fails or the UI is read-only, check USB and progress first. Never force a restart during writes or through `/run/installer-hold`. Once safely back in Fastboot, follow [preparation](INSTALL.en.md#preparation).
 - **Wi-Fi scans work but downloads fail**. Check DHCP, DNS and whether GitHub is accessible without a portal redirect. A stock RTC can start in 1970. The installer then [checks HTTPS time twice](ARCHITECTURE.en.md#ram-installer), requiring full TLS validation on the second request. Keep the unconfirmed marker and retry the connection. The tested device synced from RTC. A Wi-Fi release download starting in 1970 remains untested on hardware.
-- **Not sure where it stopped**: in fastboot, run the read-only `tools/install inspect`; it prints the current partition table without writing; see [the tablet does not boot](INSTALL.en.md#the-tablet-does-not-boot).
+- **Not sure where it stopped**: in fastboot, run the read-only `python3 tools/install inspect --serial "$SERIAL" --bundle "$OUT/bundle-android-macos" --work "$WORK"`; it prints the current partition table without writing; see [the tablet does not boot](INSTALL.en.md#the-tablet-does-not-boot). An independently verified `--installer-image` can replace `--bundle`.
 - **Interrupted installation**: preserve the work directory and logs. See [recovery](INSTALL.en.md#installation-stopped-midway).
+- `/init` keeps `umask 077` for private `/run` and `/lib/firmware`. Each APFS `volume_job` uses `umask 022`. Overlays include explicit `root:root 0755` parent directories. Data extraction uses `tar --no-overwrite-dir` to preserve existing template directory modes and ownership. On failure keep logs and progress and avoid recursive `chmod`.
 - **If macOS fails to start or Android opens unexpectedly**, read the active slot, boot success flag and retry count in Fastboot. The UniXNU [boot guard](ARCHITECTURE.en.md#boot-guard-and-fallback) and Android slot state are independent. Check the installed system version against your backups before attempting recovery. Avoid flashing boot partitions from an older version.
 - **To restore Android**, check the backup version and the prerequisites in [restore Android](INSTALL.en.md#restore-android).
 
@@ -61,7 +62,7 @@ Not available:
 
 - iCloud Advanced Data Protection. See [above](#can-i-use-the-app-store-and-icloud) for the verification status of other cloud services.
 - Apple Software Update.
-- FileVault disk encryption;
+- Find My Mac and FileVault disk encryption.
 - x86 apps.
 
 **Compatibility limits**
@@ -70,13 +71,19 @@ The driver registers `AppleMetalOpenGLRenderer` and has drawable and translation
 
 See [hardware status](../README.en.md#hardware-support-status). If HardwareDiag finds no peripheral, check the connection and driver. Desktop enables internal cameras and flash (`sm8750-camera=5`, `sm8750-torch=2`). Earlier flash tests passed. Internal camera capture remains unverified for this release. Bluetooth H4 registered, with pairing and audio streaming still untested. Stylus input, external display output, IR transmission and the Hexagon NPU remain unsupported. Stylus telemetry does not publish a pen device. On-device validation of Metal 4 and ICB continues.
 
+The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
+
 TurnipMetal 1.0.0 uses GPU ABI 2. Method 7 submits work. Build [standalone tests](../userland/bench/README.en.md) separately.
 
 VideoToolbox has an 8K HEVC observation and a client-controlled low-latency rate-control path. 8-bit encoding allows up to 8192 pixels per side within a macroblock budget equivalent to 8192×4352. P010 tests cap at 4096×2176. Up to 16 sessions share the budget. Neither 16 full-rate sessions nor 8K60 follows. HEIC tiles support decode only.
 
 ## How do smart power-path bypass and charge limits work
 
-PianoStatus reads driver state at login without writing preferences back. Limits are unset (0) or 55–100%. Display treats 0 and 100 alike. A custom value can leave all presets unselected. A limit and manual bypass clear each other. Only accepted requests confirmed by readback are saved. For a valid differing saved value, writable controls and no pending request, select “Restore saved setting · 80%” (value varies) to request it again. Five signed suites passed on macOS 27.3. The owner confirmed the icon-to-value spacing on the desktop. Both changelogs returned HTTP 200. After cancelling a restart or a restart failure, reopen the panel. If Next Boot is set, select Cancel and verify clearance.
+PianoStatus reads driver state at login without writing preferences back. Limits are unset (0) or 55–100%. Display treats 0 and 100 alike. A custom value can leave all presets unselected. A limit and manual bypass clear each other. Only accepted requests confirmed by readback are saved. For a valid differing saved value, writable controls and no pending request, select “Restore saved setting · 80%” (value varies) to request it again. Five signed v2.1.0 suites passed on macOS 27.3. The owner confirmed the icon-to-value spacing on the desktop. Both changelogs returned HTTP 200. After cancelling a restart or a restart failure, reopen the panel. If Next Boot is set, select Cancel and verify clearance.
+
+Overview and Power mirror 80%, 85%, 100% and Bypass. Driver confirmation of a standard preset hides the redundant caption. Unavailable, custom or unselected, pending, error and timeout states retain left-aligned detail.
+
+Menu bar readings have compact symmetric margins. “Uncapped · Max 1100 MHz” shows a GPU ceiling. The panel hides empty `--` detail rows and rows without a network interface. A named interface can remain visible at zero traffic. Unknown power is distinct from zero.
 
 Public keyless builds retain 5 V, eligible 9/12 V PD, QC, 9 V PPS, limits and bypass. Desktop defaults to `piano-power-policy=1` with the pump off. With explicit `piano-power-cp=1` and admission, the standard PPS 2:1 source budget is up to 5000 mA. Only Xiaomi’s 5 A → 6 A MiPPS extension needs local `mipps_keys_local.h`, a compatible source and successful authentication for up to 6000 mA. In the keyless OS4 run, `PianoChargePolicy` was active. `PianoChargePump` showed `Present=1`, `Enabled=1`, `Faults=0` and `HwFaultLatched=0` with no `MiPpsKeys` property. These readings do not establish a 6 A contract.
 
@@ -93,6 +100,8 @@ Sleep handover attempts to confirm bypass before raising ICL. PD allows up to 3 
 ## Why do browser tests report 60 Hz
 
 Boot defaults to 120 Hz. Check active mode (144/120/90/60 Hz) and separate app submissions from panel scans. Safari throttling is one possible explanation.
+
+The five HiDPI modes use these 2× canvases in order 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`. At 200% a full frame at the origin is native and needs no resampling. For 250%, pass logical dimensions to `piano-bench modes 1280x854`. The BOE `35-02-0b` sweep recorded zero underruns, decode errors, SMMU faults and latch timeouts across all five. Check scaler readiness (`sm8750-dpu-scale-ready=Yes`), presentation (`result=shown`) and copy count (`frames-copied=0`) separately. Compare public linear and ordinary LUT builds at equal mode and refresh rate.
 
 ## Which settings differ from native macOS
 
@@ -119,6 +128,8 @@ The wallpaper, screen saver, password on wake and Spotlight are the same as on n
 
 The project version has a single source, `VERSION` at the source root; the commit is the repository's Git commit at build time and does not cover uncommitted local changes. Set `SOURCE_DATE_EPOCH` at build time to fix the build date.
 
+`tools/installer-build` stamps the first 12 hex digits of the full commit into `/etc/installer-board`. `/init` exports `PROJECT_REVISION`. Runtime prefers the nonempty environment value, then `commit` in `release-identity.json` under `ROOT.parent` (12–40 hex digits, first 12 lowercased), then `git`. The packaged installer resolves the short revision offline without a Git checkout. Check project `VERSION`, short revision, full commit and Apple build `26C62` separately. Online installation still downloads release and Apple assets.
+
 ## How to collect logs
 
 Report project version, commit, Apple build, installer version, route, layout, keyless reproduction steps, failure stage and sanitized error code. For firmware give only the generation verification status.
@@ -132,5 +143,7 @@ Report project version, commit, Apple build, installer version, route, layout, k
 The tablet uses cached files or reads `super`, `modem_a` and `bluetooth_a` read-only, verifying 17 files before publication to `EFI/DARWIN/firmware/current/`. Hosts follow the [complete list](HOW-TO-START.en.md), including `Bluetooth/gngbtfw20.mbn` and `Bluetooth/gngbtnv20.b2e`. `SecParti.cfg` was removed and `--secpart` retired.
 
 `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN` are known profiles. Later OTA files must pass [partition, path, format and size checks](BUILD.en.md#inputs). `COMPLETE` records lengths and SHA-256 digests for the generation and cannot establish provenance. Hardware region selects the Wi-Fi board file. Global `bd_p81gl.elf` has synthetic host coverage only.
+
+A known HyperOS 4.0.6.0 firmware profile does not guarantee older installers can parse `super` LP metadata. Stop until Virtual A/B merge completion is confirmed. After merge, empty `cow` groups and zero-extent `*-cow` placeholders are allowed. Partition attributes are limited to `0x0`, `READONLY` (`0x1`), `UPDATED` (`0x4`) or both (`0x5`). Reject allocated COW or snapshot members including ordinary names in snapshot groups, slot mismatches and invalid flags including disabled and slot-suffixed flags. Never edit `super` by hand.
 
 The sensor pack combines `persist`, SoC attributes and ROM data. Host capture prefers `rom.tar` and uses local configuration only when absent. The 66 OS3 reference records cover only ODM and vendor. The tablet accepts a bound cache or validated live archive. The host can [repair it independently](INSTALL.en.md#upgrade) with unchanged `BOOT.BIN`. On OS4 the tablet loaded a complete 318-entry, 338,483-byte pack from the ESP. The owner confirmed live ambient light, automatic brightness and four-way gravity rotation that pauses with the keyboard cover attached.

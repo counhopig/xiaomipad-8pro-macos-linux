@@ -41,6 +41,12 @@ flips, a ladder of four steps (`sm8750-dpu-flip=1..4`), the last of which serves
 - **Scaling.** `DpuScale.h` maintains continuous QSEED4 phase across full-panel VIG splits, including 2×1600 and 4×800. Ordinary builds use ten 33-word QSEED3LITE filters from the OnePlus `DpuScaleLut.h`. The public prebuilt export excludes that table and generates a separable linear filter. Label each variant and compare seams at the same mode and refresh.
 - **Completion.** The compositor can move a scaled cursor independently during GPU fence waits only when the four-mixer hardware cursor path is enabled. On the two-mixer BOE panel, WindowServer composites the software cursor by default (`native-gop-display-hw-cursor=0`). A moving cursor does not prove a completed desktop flip. Count DPU underruns and SMMU faults separately from GPU page faults. GPU ABI 2 uses submit selector 7 independently of the display flip ABI.
 
+On BOE and CSOT paths, startup geometry determines QSEED4 eligibility. Both full-panel `VIG0+VIG1 → LM0+LM1` (2×1600) and 4×800 qualify. The independent `DMA4+DMA5` hardware cursor requires four mixers. Two-mixer BOE defaults to `native-gop-display-hw-cursor=0` with a WindowServer-composited cursor and direct flips.
+
+The five HiDPI modes use these 2× canvases in order 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`. At 200% a full frame at the origin is native and needs no resampling. For 250%, pass logical dimensions to `piano-bench modes 1280x854`. The BOE `35-02-0b` sweep recorded zero underruns, decode errors, SMMU faults and latch timeouts across all five. Check scaler readiness (`sm8750-dpu-scale-ready=Yes`), presentation (`result=shown`) and copy count (`frames-copied=0`) separately. Compare public linear and ordinary LUT builds at equal mode and refresh rate.
+
+MDSS power loss clears coefficient RAM. Cold wake reloads QSEED4 LUTs before `CTL_FLUSH` only for enabled scalers on VIGs selected by active CTL pipe/fetch masks. Physical CSOT `42-02-0a` and visual checks after scaled cold wake remain pending.
+
 Architecture and integration details: [docs/ARCHITECTURE.en.md](../../../../docs/ARCHITECTURE.en.md). The cold path (`sm8750-dpu-cold`)
 is described above and in `DpuCold.h`.
 

@@ -55,6 +55,12 @@ fastboot -s "$SERIAL" boot installer.img
 
 从初始时间为 1970 年的原厂平板经 Wi-Fi 下载 GitHub 发布资产，以及 FAT 重命名中途真实断电，仍缺真机验证。CSOT 面板和 Global ROM 也未在真机上测试。
 
+## 后续版本验证
+
+**v2.1.0（2026-12-28）**　BOE `35-02-0b` 通过 QSEED4 五档 HiDPI 切换，PianoStatus 三页均在壁纸和系统设置上方截屏留档。
+
+**安装器回归（PR #31，修复 #27，合入 `c66b6b1f94eb`）**　599 项主机/KVM 测试通过。国行 16+512 BOE（HyperOS `4.0.6.0.XPYCNXM`）只读 RAM 验证覆盖无 `git` 离线解析 `01ca31b651fd`、读取真实 `super`（`SUPER_HDR_FLAGS=0x1`）及提取 BOE 触控和 Wi-Fi 固件。真实 ARM64 内核、`apfs.ko` 和 `apfs_vm.Local` 在外层 `umask 077` 下用 tmpfs 测得 13 个覆盖目录及父目录均为 `0755`，私有目录仍为 `0700`。这些记录未验证 v2.1.1 真机擦盘新装、重装或恢复。
+
 ## 早期平板实测
 
 以下是 `piano` 的历史观测。各次测试版本不同，未记录的日期、提交或构建类型不作推断，不能作为 v2.0.0 整体验收。
@@ -93,8 +99,11 @@ fastboot -s "$SERIAL" boot installer.img
 - [PianoPower](drivers/soc/power/README.md) 桌面默认 `piano-power-policy=1`。公开无密钥版保留 5 V、符合条件的 9/12 V 固定 PD、QC、9 V PPS、充电上限和旁路。SC8541 电荷泵默认关闭。显式开启 `piano-power-cp=1` 且通过电源与温控检查后，标准 PPS 2:1 电源预算上限为 5000 mA。仅小米 MiPPS 5 A → 6 A 扩展需本地 `mipps_keys_local.h`、兼容适配器和认证成功，上限 6000 mA。`piano-power-mipps=0` 可禁认证。
 - Iris VPU 3.5 默认启用 VideoToolbox。8 位编码支持 8K 级尺寸和客户端低延迟码率控制。最多 16 路共享宏块与吞吐预算。所有 kext（含平台及相机）以 `-Werror -Wframe-larger-than=2048` 限制单帧，不能保证整个调用栈安全。
 - **PianoStatus 与 PianoBootMailbox**
+  - PianoStatus 的 Liquid Glass 控制中心分为概览、供电和硬件三页。概览可配置启动切换，供电显示功率和双电池，硬件显示 GPU。三页共用「下次启动」提示。
+  - 概览和供电同步显示 80%、85%、100% 和旁路。驱动确认标准预设后隐藏重复说明。不可用、自定义未选中、等待、错误或超时时保留左对齐详情。
+  - 菜单栏读数采用紧凑对称留白。「未限频 · 最高 1100 MHz」中的频率是 GPU 上限。面板隐藏仅有 `--` 的详情行和缺少接口的网络行，已有名称的接口即使流量为零也可显示。未知功率不等于零。
   - 优先显示实测输入，合格时由驱动合并 Buck 与泵功率。带符号的「电池」是电池净功率。协商档位仅为额定值，泵 ADC 不再相加。
-  - 启动时以驱动回读为准，登录不自动写回。不一致时可点「恢复已保存的设置 · 80%」（数值随设置变化）。硬件卡片只读显示已注册插件。旋转锁独立控制。
+  - 启动时以驱动回读为准，登录不自动写回。不一致时可点「恢复已保存的设置 · 80%」（数值随设置变化）。硬件页只读显示已注册插件。旋转锁独立控制。
   - 确认后请求一次 Android A 或 Fastboot。PMIC `PPID 0x071` 下，Android 请求写 SDAM2 `0x50`，Fastboot 重启原因写 `0x48`。取消重启或重启报错后重开面板，若「下次启动」仍有目标，点「取消」清除并复核。
   - `piano-osk` 区分可编程鼠标和打字键盘，接入实体键盘盖可抑制误弹。
 - **[小米平板上的 TurnipMetal](docs/METAL.md)**。桌面包含一套已签名的驱动包和编译器插件。驱动与内核共用 `gpu_abi.h`，显示和视频编码只等待所读表面的 GPU 写入完成。GPU ABI 为 2，7 是提交方法编号。
@@ -128,6 +137,12 @@ fastboot -s "$SERIAL" boot installer.img
 | ✅ | 键盘盖事件与 USB Host | `Sm8750Sensors` 监听 `Sm8750DisplayFollow` 和 `PianoKeyboard` 的 `piano-keyboard-attached`、`piano-keyboard-hall` 属性。USB Host 使用共享 SPI 133 中断，正常会话无固定超时，确认拔出或角色丢失后交还控制器。实机鼠标枚举耗时 0.6 s，1,400 次中断、零轮询。USB 3.2 存储吞吐量仍待测。 |
 | 🟡 | 内置摄像头与闪光灯 | 默认启用 `sm8750-camera=5` 和 `sm8750-torch=2`。[相机](drivers/soc/camera/INTEGRATION.md)使用按需分配的 4 KiB L3 SMMU 页表，本版未实测内置摄像头采集。此前 BOE 样机已通过[闪光灯](drivers/soc/torch/README.md) `on/off/flash` 测试，含 400 mA 硬件定时脉冲。 |
 | ⚪ | Hexagon NPU | macOS 尚无已验证的推理路径。CDSP 保留区与现有传感器和音频内存分配冲突。 |
+
+BOE 和 CSOT 路径均按启动几何判断 QSEED4 资格，全屏 `VIG0+VIG1 → LM0+LM1`（2×1600）和 4×800 均可。`DMA4+DMA5` 独立硬件光标另需四个混合器。双混合器 BOE 默认 `native-gop-display-hw-cursor=0`，WindowServer 合成光标，仍可直接翻页。
+
+Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
+
+0.11.0 的 AirDrop 收发记录来自上游。AWDL 代码、Wi-Fi 链路和蓝牙 H4 注册均不能证明传输成功。`piano` 的端到端 AirDrop、蓝牙配对与音频仍待实测，CSOT 和 Global 硬件需分别验证。
 
 ---
 

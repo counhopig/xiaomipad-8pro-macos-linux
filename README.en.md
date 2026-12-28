@@ -55,6 +55,12 @@ On 2026-12-28 the owner tested a Xiaomi Pad 8 Pro (`piano`, BOE `p81 35-02-0b`, 
 
 Hardware testing still excludes Wi-Fi downloads of GitHub release assets on untouched stock tablets with a 1970 clock, actual power loss during a FAT rename, CSOT panels and Global ROMs.
 
+## Subsequent verification
+
+**v2.1.0 (2026-12-28)**. BOE `35-02-0b` switched through five QSEED4 HiDPI modes. Captures show all three PianoStatus tabs over wallpaper and System Settings.
+
+**Installer regression (PR #31, fixes #27, merged as `c66b6b1f94eb`)**. 599 host/KVM tests passed. Read-only RAM checks on CN 16+512 BOE (HyperOS `4.0.6.0.XPYCNXM`) resolved `01ca31b651fd` offline without `git`, read real `super` (`SUPER_HDR_FLAGS=0x1`) and extracted BOE touch and Wi-Fi firmware. With an outer `umask 077`, the real ARM64 kernel, `apfs.ko` and `apfs_vm.Local` created all 13 overlay and parent directories as `0755` on tmpfs while private directories stayed `0700`. These records leave v2.1.1 destructive fresh installation, reinstall and restore unverified.
+
 ## Earlier tablet measurements
 
 These `piano` observations span different builds. Unreported dates, revisions and build variants remain unspecified. They do not qualify v2.0.0 as a whole.
@@ -93,8 +99,11 @@ Building on the three upstream foundations above, this repository contributes th
 - [PianoPower](drivers/soc/power/README.md) seeds `piano-power-policy=1` on desktop. Public keyless builds retain 5 V, eligible 9/12 V fixed PD, QC, 9 V PPS, limits and bypass. The SC8541 pump defaults off. With `piano-power-cp=1` and source and thermal admission, standard PPS 2:1 has a 5000 mA source budget ceiling. Only Xiaomi’s 5 A → 6 A MiPPS extension requires local `mipps_keys_local.h`, a compatible adapter and successful authentication for up to 6000 mA. `piano-power-mipps=0` disables authentication.
 - Iris VPU 3.5 enables VideoToolbox by default. The 8-bit encode path supports 8K-class geometry and client-controlled low-latency rate control. Up to 16 sessions share block and throughput budgets. All kexts including platform and camera use `-Werror -Wframe-larger-than=2048` to limit individual frames. Total stack safety still needs review.
 - **PianoStatus and PianoBootMailbox**
+  - The PianoStatus Liquid Glass Control Center has three tabs. Overview offers a configurable boot switcher, Power shows power and both batteries, and Hardware shows the GPU. All three share the Next Boot banner.
+  - Overview and Power mirror 80%, 85%, 100% and Bypass. Driver confirmation of a standard preset hides the redundant caption. Unavailable, custom or unselected, pending, error and timeout states retain left-aligned detail.
+  - Menu bar readings have compact symmetric margins. “Uncapped · Max 1100 MHz” shows a GPU ceiling. The panel hides empty `--` detail rows and rows without a network interface. A named interface can remain visible at zero traffic. Unknown power is distinct from zero.
   - Measured input takes priority. The driver can combine Buck and pump power when qualified. Signed “Batt” means net battery power. Contract power is a rating. Never add pump ADC again.
-  - Driver readback governs at launch. Login does not reapply preferences. When settings differ, choose “Restore saved setting · 80%” (value varies). The hardware panel reports the registered plug-in read-only. Rotation lock is independent.
+  - Driver readback governs at launch. Login does not reapply preferences. When settings differ, choose “Restore saved setting · 80%” (value varies). The Hardware tab reports the registered plug-in read-only. Rotation lock is independent.
   - Confirm a one-shot Android A or Fastboot request. On PMIC `PPID 0x071`, Android uses the SDAM2 mailbox at `0x50` and Fastboot uses the restart reason at `0x48`. After a cancelled or failed restart, reopen the panel. If Next Boot still shows a target, select Cancel and verify clearance.
   - `piano-osk` distinguishes programmable mice from typing keyboards and suppresses unintended popups with a keyboard cover attached.
 - **[TurnipMetal on piano](docs/METAL.en.md)**. The desktop includes one signed driver bundle and its compiler plug-in. The driver shares `gpu_abi.h` with the kernel, and the display and video encoder wait for GPU writes to the surfaces they read. GPU ABI is 2. Selector 7 submits work.
@@ -128,6 +137,12 @@ Verified device: Xiaomi Pad 8 Pro (`piano`, 16 GB RAM / 512 GB UFS, BOE panel `g
 | ✅ | Cover events and USB host | `Sm8750Sensors` watches `Sm8750DisplayFollow` and the `piano-keyboard-attached` and `piano-keyboard-hall` properties of `PianoKeyboard`. USB host shares SPI 133. Normal sessions have no fixed timeout and return the controller after confirmed detach or role loss. A mouse enumerated in 0.6 s with 1,400 interrupts and zero polls. USB 3.2 storage throughput remains untested. |
 | 🟡 | Internal cameras and flash | Desktop enables `sm8750-camera=5` and `sm8750-torch=2`. The [camera driver](drivers/soc/camera/INTEGRATION.en.md) allocates 4 KiB L3 SMMU tables on demand. Internal camera capture remains unverified on hardware for this release. Earlier BOE [flash](drivers/soc/torch/README.en.md) tests passed `on/off/flash` including a hardware-timed 400 mA pulse. |
 | ⚪ | Hexagon NPU | No verified inference path on macOS. The CDSP reservation overlaps the current sensor and audio allocations. |
+
+On BOE and CSOT paths, startup geometry determines QSEED4 eligibility. Both full-panel `VIG0+VIG1 → LM0+LM1` (2×1600) and 4×800 qualify. The independent `DMA4+DMA5` hardware cursor requires four mixers. Two-mixer BOE defaults to `native-gop-display-hw-cursor=0` with a WindowServer-composited cursor and direct flips.
+
+Apple Account sign-in works. Find My Mac, FileVault and iCloud Advanced Data Protection remain unsupported. Software keybags and SecureToken cannot supply SEP-backed LocalPolicy or Device Owner Credentials. There is no persistent hardware NVRAM controller. The reserved `macos_nvram` partition provides none, and `piano-persist.sh` replays only selected variables from Data. App Store downloads and iCloud sync remain unverified.
+
+The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
 
 ---
 

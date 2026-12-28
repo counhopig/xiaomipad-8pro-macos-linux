@@ -19,6 +19,7 @@ Git inputs are pinned by URL and commit; downloaded files by SHA-256. SDK settin
 - [piano-peripherals.lock.toml](piano-peripherals.lock.toml)
 - [prebuilt-exclusions.lock.toml](prebuilt-exclusions.lock.toml) identifies 17 owner files and a RAW record excluded from public assets. `SecParti.cfg` was removed and `--secpart` retired.
 - [stock-piano.toml](stock-piano.toml) lists allowed partitions, paths, formats and sizes for 17 owner files. `OS3.0.303.0.WPYCNXM` and `OS4.0.6.0.XPYCN` are known profiles. Later OTAs that pass structural checks get their observed lengths and SHA-256 digests recorded in `COMPLETE`. The Global board file `bd_p81gl.elf` has synthetic host coverage only. The 66 OS3 ODM/vendor sensor records are a separate reference.
+  - A known HyperOS 4.0.6.0 firmware profile does not guarantee older installers can parse `super` LP metadata. Stop until Virtual A/B merge completion is confirmed. After merge, empty `cow` groups and zero-extent `*-cow` placeholders are allowed. Partition attributes are limited to `0x0`, `READONLY` (`0x1`), `UPDATED` (`0x4`) or both (`0x5`). Reject allocated COW or snapshot members including ordinary names in snapshot groups, slot mismatches and invalid flags including disabled and slot-suffixed flags. Never edit `super` by hand.
 - [stock-license-status.lock.toml](stock-license-status.lock.toml)
 - [vendor-firmware.lock.toml](vendor-firmware.lock.toml) provides OS3 and OS4 reference lengths and digests for VPU35. Other versions still require ELF/MDT checks and PAS 9 authentication.
 

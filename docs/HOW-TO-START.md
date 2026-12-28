@@ -37,6 +37,16 @@ fastboot -s "$SERIAL" boot installer.img
 | 菜单栏状态工具 | **`PianoStatus.app`** | 显示 CPU/内存/网速/快充功率与协议/双电池功耗/温控，内置充电上限与旁路切换、[TurnipMetal 状态显示](METAL.md)（只读）、旋转锁定及重启到 Android/Fastboot |
 | 外设与传感器检测 | **`HardwareDiag.app`** / `hardware-diag` | 图形界面提供光照、加速度计方向与霍尔读数，支持触控、按键、显示、音频回放、Wi-Fi 和 BLE 交互测试。命令行提供快照、Metal 自检和存储测速。 |
 
+Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
+
+PianoStatus 的 Liquid Glass 控制中心分为概览、供电和硬件三页。概览可配置启动切换，供电显示功率和双电池，硬件显示 GPU。三页共用「下次启动」提示，取消重启后请重开面板复核。
+
+面板使用随外观切换的半透明衬底，短窗口可整页滚动。深色不透明度为 0.72，浅色为 0.80。
+
+菜单栏读数采用紧凑对称留白。「未限频 · 最高 1100 MHz」中的频率是 GPU 上限。面板隐藏仅有 `--` 的详情行和缺少接口的网络行，已有名称的接口即使流量为零也可显示。未知功率不等于零。
+
+验收时每次启动新进程，分别传 `-OpenTabAtLaunch overview`、`power` 或 `hardware`，覆盖中英文与明暗外观。`-OpenTab` 是别名，未指定页时 `-OpenExpandedAtLaunch YES` 选硬件。`-OpenMenuAtLaunch YES` 打开面板，`-OpenCustomizeAtLaunch YES` 打开自定界面，`-OpenAboutAtLaunch YES` 优先于上述选项。
+
 > 主机 `desktop` 或源码 `bundle` 可用 `--recipe /path/to/recipe.toml` 自定义账户或文件。
 
 ---
@@ -92,7 +102,7 @@ python3 tools/build-support/release_manifest.py verify "$OUT/bundle-android-maco
 ## 5. 日常使用
 
 - **切换系统**　在 UniXNU 倒计时内选 Android 只影响下一次启动。PianoStatus 确认后可请求 Android A 或 Fastboot。取消系统重启或重启报错后重开面板，若「下次启动」仍有目标，点「取消」并复核。即时失败时的回滚也可能失败。
-- **检查更新**　PianoStatus 直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，只提示版本和显示说明。打开面板的自动尝试间隔至少 86400 秒，也可手动查。平板安装器另查发布资产，Apple 系统更新不受支持。5 组签名测试已在 macOS 27.3 通过，包括中英文 1×/2× 界面。两份更新日志均返回 HTTP 200。
+- **检查更新**　PianoStatus 直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，只提示版本和显示说明。打开 PianoStatus 面板时通常每 86400 秒最多自动检查一次。若上次检查的时间戳晚于当前时间，可提前自动重试。也可手动检查。平板安装器另查发布资产，Apple 系统更新不受支持。v2.1.0 的 5 组签名 `arm64e` 测试已在 macOS 27.3 通过，包括中英文 1×/2× 界面。两份更新日志均返回 HTTP 200。
 - **交互测试**　打开 `/Applications/HardwareDiag.app`。逐项测试触控和按键、显示、左右声道、麦克风录音回放及 Wi-Fi 和 BLE 扫描。手写笔霍尔值来自启动时的探测。蓝牙服务已注册只表示驱动可见，配对与连接还需实测。
 - **命令行与报告**　`hardware-diag` 输出设备快照，`--json` 输出 JSON，`--bench` 加测 Metal 数据拷贝和 64 MiB 临时文件读写。桌面导出的快照不含录音、按键日志和附近设备清单，分享前仍请检查。 即使退出码为 0，也要检查 `hardware-diag --json --bench` 输出中的 `metal_test` 和 `storage_bench`。
 - **Wi-Fi 省电**　默认 `sm8750-wifi-ps=1`。用 `sysctl machdep.sm8750_wifi_ps` 查看运行时设置。
@@ -105,6 +115,8 @@ python3 tools/build-support/release_manifest.py verify "$OUT/bundle-android-maco
 接上充电器，在 `HardwareDiag.app` 打开「电源、双电池与温控」，等几次刷新。先比较 **USB 输入** 和 **电池净功率**。例如，输入 8 W、净功率 +3 W 时，约 5 W 用于系统运行和转换损耗。净功率为负表示电池仍在放电。**协商档位**表示电源约定的电压和电流，实际输入会随负载变化。
 
 PianoStatus 启动时显示驱动回读，登录不自动写回。设置不同、可写且无待处理请求时，可点「恢复已保存的设置 · 80%」（数值随设置变化）。驱动接受且回读确认后才保存。选上限会清手动旁路，反之亦然。自定义上限可能不选中任何预设。
+
+概览和供电同步显示 80%、85%、100% 和旁路。驱动确认标准预设后隐藏重复说明。不可用、自定义未选中、等待、错误或超时时保留左对齐详情。
 
 菜单优先显示实测输入，驱动在满足条件时才合并 Buck 与泵。泵 ADC 单列，勿重复相加。「电池 +3.0 W」表示净充入 3 W。开启「功率（输入或净值）」和「电池时显示功耗」可查看可用的估算负载。
 
@@ -173,6 +185,10 @@ CPU 命令先后测单线程和八线程，每段 5 秒。STREAM 报告有效内
 ### 指针与显示测试
 
 这台 BOE 平板使用两个图层混合器，默认设置为 `native-gop-display-hw-cursor=0`。WindowServer 将软件指针合成到桌面，显示控制器仍可直接翻页。只有启用四混合器硬件光标路径，缩放后的指针才可能在桌面等待 GPU 时独立移动。可以在文字上快速左右移动指针，停手后观察是否留下第二个指针，再拖动窗口绕圈。机主复测时残影消失，拖动明显更流畅。指针可动不能证明桌面已翻转。比较同模式下公开预编译版线性 QSEED 与常规构建的缩放，分别记录 DPU 与 GPU 故障。
+
+五档 HiDPI 的 2× 画布依次为 150% `4266x2848` · 175% `3658x2442` · 200% `3200x2136` · 225% `2844x1898` · 250% `2560x1708`。200% 从原点覆盖全屏时无需重采样。切换到 250% 用 `piano-bench modes 1280x854`，参数是逻辑尺寸。BOE `35-02-0b` 五档实测欠载、解码错误、SMMU 故障和锁存超时均为零。分别核对缩放就绪 `sm8750-dpu-scale-ready=Yes`、显示结果 `result=shown` 和复制计数 `frames-copied=0`。公开线性滤波与常规 LUT 构建应在相同模式和刷新率下比较。
+
+MDSS 掉电后系数 RAM 丢失。冷唤醒时仅对活跃 CTL 的 pipe/fetch 掩码选中且启用缩放的 VIG 在 `CTL_FLUSH` 前重载 QSEED4 LUT。实机 CSOT `42-02-0a` 与缩放冷唤醒目视检查仍待验证。
 
 快速对比时可运行 `piano-bench frames 10`，立即连续拖窗 10 秒。命令读取驱动的 `frames-shown` 计数。即使屏幕按 120 Hz 扫描，静止桌面每秒也可能只更新几帧。
 

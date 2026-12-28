@@ -7,6 +7,8 @@ limit `gngbtnv20.b2e` to 16,384 bytes. On the keyless `OS4.0.6.0.XPYCN`
 desktop the H4 radio registered. Device pairing and Bluetooth audio
 streaming remain unverified on hardware.
 
+The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and Bluetooth H4 registration cannot establish transfer success. End-to-end AirDrop, Bluetooth pairing and audio on `piano` remain unverified. CSOT and Global hardware each need separate qualification.
+
 ## Role
 
 - Brings up UART14 (`GeniUart.h`) and `PM8550VE_F` GPIO3 (`BT_EN`), sharing WCN rails with `Sm8750Wifi` (`BtRpmh.h`).
