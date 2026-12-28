@@ -5,7 +5,6 @@
 If no preset file is staged at build time, emits PIANO_FS19XX_EMBEDDED_PRESET=0 so
 PianoAudio loads the verified stock preset from the tablet ESP at runtime via NativeUfs.
 """
-import hashlib
 import os
 import runpy
 from pathlib import Path
@@ -49,12 +48,10 @@ def emit_header(preset_path: Path | None, destination: Path) -> None:
         destination.write_text('\n'.join(lines) + '\n')
         return
 
-    data = preset_path.read_bytes()
-    if len(data) != STOCK_SIZE:
-        raise ValueError(f'unexpected fs19xx.fsm size: {len(data)} (expected {STOCK_SIZE})')
-    digest = hashlib.sha256(data).hexdigest()
-    if digest != STOCK_SHA256:
-        raise ValueError(f'unexpected fs19xx.fsm sha256: {digest}')
+    repo = Path(__file__).resolve().parents[4]
+    owner = runpy.run_path(str(repo / 'tools/build-support/firmware_cache.py'))['owner_entry']
+    _, data = owner(preset_path.parent, 'fs19xx.fsm', dict(size=STOCK_SIZE, sha256=STOCK_SHA256),
+                    source=preset_path.name)
     declared_size, declared_crc = struct.unpack_from('<2H', data, 22)
     if declared_size != len(data) or fsm_crc16(data[26:]) != declared_crc:
         raise ValueError('invalid fs19xx.fsm container header or CRC16')

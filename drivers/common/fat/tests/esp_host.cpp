@@ -4,6 +4,7 @@
 #include <initializer_list>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include "EspPins.h"
 
 static FILE *disk;
@@ -69,5 +70,30 @@ int main(int argc, char **argv)
     ++large.bytes;
     const unsigned before = reads;
     assert(!image.load(large) && reads == before);
+    assert(image.load(changedPin) && image.bytes == 8192);
+    image.reset();
+    assert(image.load(resizedPin) && image.bytes == 16640);
+    image.reset();
+    assert(!image.load(unlistedPin));
+    assert(!image.load(oversizePin));
+    uint8_t digest[32] = {};
+    const auto match = [&](const std::string &json) {
+        return espfw::FirmwareIndex(reinterpret_cast<const uint8_t *>(json.data()), json.size())
+            .matches("MCU_Upgrade.bin", 27, digest);
+    };
+    const std::string hash(64, '0');
+    const std::string base = R"({"schema":1,"board":"piano","files":{)";
+    const std::string entry = R"("MCU_Upgrade.bin":")" + hash + '"';
+    const std::string valid = base + entry + "}}";
+    assert(match(valid));
+    assert(match(base + entry + R"(},"sizes":{"MCU_Upgrade.bin":27}})"));
+    assert(!match(base + entry + R"(},"sizes":{"MCU_Upgrade.bin":28}})"));
+    assert(!match(base + entry + R"(},"schema":1})"));
+    assert(!match(base + entry + "," + entry + "}}"));
+    assert(!match(base + R"("else/MCU_Upgrade.bin":")" + hash + R"("}})"));
+    assert(!match(base + R"("MCU_Upgrade.bin":")" + hash + R"(a"}})"));
+    assert(!match(base + R"("MCU_Upgrade.bin":")" + hash.substr(1) + R"(g"}})"));
+    assert(!match(valid + "x") && !match(valid + std::string(65536, ' ')));
+    for (size_t n = 0; n < valid.size(); ++n) assert(!match(valid.substr(0, n)));
     fclose(disk);
 }

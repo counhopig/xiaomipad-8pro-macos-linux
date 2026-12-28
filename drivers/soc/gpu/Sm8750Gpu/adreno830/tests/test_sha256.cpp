@@ -49,11 +49,21 @@ int main(int argc,char **argv)
     /* The board profile is the sole authority for the images presented to S0.
      * Exercise every rule without proprietary inputs, including an empty or truncated image. */
     const auto &pins=piano_stock_firmware::kFiles;
+    const auto &os4=piano_stock_firmware::kFilesOS4;
+    const char *expected[]={
+        "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5",
+        "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5",
+        "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20",
+        "778b4a33227e5e57a9724522344d81fd78f598bdc8eb9457508fe598cdf1f485"};
+    for(unsigned i=0;i<4;++i) {
+        CHECK(hex(expected[i],digest,32)==0 && !std::memcmp(digest,os4[i].digest,32));
+        CHECK(!std::strcmp(pins[i].name,os4[i].name));
+    }
     static_assert(sizeof(pins)/sizeof(pins[0])==4);
-    for(const auto &pin:pins) {
+    for(const auto &profile:{&pins,&os4}) for(const auto &pin:*profile) {
         CHECK(pin.length>1);
         CHECK(std::strncmp(pin.name,"gen80000_",9)==0);
-        for(const auto &other:pins) {
+        for(const auto &other:*profile) {
             if(&other==&pin)continue;
             CHECK(std::strcmp(other.name,pin.name));
             CHECK(std::memcmp(other.digest,pin.digest,32));
@@ -89,7 +99,8 @@ int main(int argc,char **argv)
         /* The file the runner names must be one the driver pins, with the same digest. */
         const char *base=std::strrchr(argv[1],'/');base=base?base+1:argv[1];
         const piano_stock_firmware::StockFirmwareFile *matched=nullptr;
-        for(const auto &pin:pins)if(!std::strcmp(base,pin.name))matched=&pin;
+        for(const auto &profile:{&pins,&os4}) for(const auto &pin:*profile)
+            if(!std::strcmp(base,pin.name) && !std::memcmp(pin.digest,rules.sha256,32))matched=&pin;
         CHECK(matched);
         CHECK(matched->length==rules.bytes);
         CHECK(!std::memcmp(matched->digest,rules.sha256,32));

@@ -1,5 +1,5 @@
 {
-  "comment": "Identities of piano's own gen80000 GPU firmware (stock OS3.0.303.0.WPYCNXM vendor_a and odm_a). Not the firmware: tooling/k27/build-native-sm8750-a830.sh copies the files from SM8750_GPU_FW (default ../xiaomipad-8pro-mainline/firmware, pinned there by sm8750-gpu.json) into the ignored out/native-kexts/Sm8750Gpu/firmware after checking these pins, and embeds them from there. Same layout as UniXNU-Pagani_SM8750 scripts/data/sm8750-gpu-inputs.json 'firmware', so Adreno830's tests/run-host-tests.py --pins reads it.",
+  "comment": "Reference identities only. Runtime files come from the owner's Project volume.",
   "firmware": {
     "directory": "out/native-kexts/Sm8750Gpu/firmware",
     "files": {
@@ -31,6 +31,30 @@
         "symbol": "native_adreno_zap_image",
         "header": "ZAP"
       }
-    }
+    },
+    "profile": "OS3.0.303.0.WPYCNXM",
+    "variants": [
+      {
+        "profile": "OS4.0.6.0.XPYCN",
+        "files": {
+          "gen80000_gmu.bin": {
+            "bytes": 88896,
+            "sha256": "1ad8175e6cd01ea76c64d20b83600038c52dd29844b48d57b11b769b038863a5"
+          },
+          "gen80000_sqe.fw": {
+            "bytes": 111892,
+            "sha256": "9c8f009bea112d7c06dd2ccb67e889999459e53b92f0f4859f5ea0db067ad6b5"
+          },
+          "gen80000_aqe.fw": {
+            "bytes": 25340,
+            "sha256": "f04cb97e1e629b9003a26c5670b8f7e5b7bfeca95d35b2abd581fd8672efed20"
+          },
+          "gen80000_zap.mbn": {
+            "bytes": 12088,
+            "sha256": "778b4a33227e5e57a9724522344d81fd78f598bdc8eb9457508fe598cdf1f485"
+          }
+        }
+      }
+    ]
   }
 }

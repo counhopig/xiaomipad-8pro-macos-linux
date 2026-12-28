@@ -12,6 +12,8 @@
 #include <IOKit/IOReturn.h>
 constexpr IOReturn kIOReturnBadMedia = static_cast<IOReturn>(0xe00002d3u);
 
+#define IOMallocType(T) new T
+#define IOFreeType(p, T) delete (p)
 #include "VendorFirmwarePolicy.h"
 #include "NativeAdrenoSha256.h"
 #include "A830Cp.h"
@@ -58,13 +60,13 @@ static IOReturn runFakeMatch(const BlobMap &m, Adreno830Firmware out[4], VendorF
       out, board);
 }
 
-static BlobMap makeSet()
+static BlobMap makeSet(const piano_stock_firmware::StockFirmwareFile *profile = piano_stock_firmware::kFiles)
 {
   BlobMap m;
   for (unsigned i = 0; i < 4; ++i) {
-    const char *name = piano_stock_firmware::kFiles[i].name;
-    const size_t len = piano_stock_firmware::kFiles[i].length;
-    const uint8_t *dig = piano_stock_firmware::kFiles[i].digest;
+    const char *name = profile[i].name;
+    const size_t len = profile[i].length;
+    const uint8_t *dig = profile[i].digest;
     m.files[name] = std::vector<uint8_t>(len, uint8_t(i + 0x20));
     m.fakeHashes[name] = std::vector<uint8_t>(dig, dig + 32);
   }
@@ -80,6 +82,10 @@ static void testProfileMatching()
   CHECK(runFakeMatch(piano, out, &board) == kIOReturnSuccess);
   CHECK(board == kVendorFirmwarePiano && std::strcmp(vendorFirmwareLabel(board), "piano") == 0);
   CHECK(out[0].length == 88896u && out[1].length == 111476u && out[2].length == 25044u && out[3].length == 12088u);
+
+  BlobMap os4 = makeSet(piano_stock_firmware::kFilesOS4);
+  CHECK(runFakeMatch(os4, out, &board) == kIOReturnSuccess);
+  CHECK(out[0].length == 88896u && out[1].length == 111892u && out[2].length == 25340u && out[3].length == 12088u);
 
   // A corrupted final file must not publish a partially matched set.
   BlobMap badZap = piano;
@@ -109,6 +115,91 @@ static void testProfileMatching()
   BlobMap missing = piano;
   missing.files.erase("gen80000_gmu.bin");
   CHECK(runFakeMatch(missing, out, &board) == kIOReturnBadArgument);
+}
+
+static void testOwnerSet()
+{
+  BlobMap ota;
+  auto put = [](std::vector<uint8_t> &v, unsigned at, uint32_t n) {
+    for (unsigned i = 0; i < 4; ++i) v.at(at + i) = uint8_t(n >> (8 * i));
+  };
+  auto &gmu = ota.files["gen80000_gmu.bin"];
+  gmu.resize(20);
+  put(gmu, 4, 4);
+  gmu[16] = 1;
+  ota.files["gen80000_aqe.fw"].resize(25344, 2);
+  ota.files["gen80000_sqe.fw"].resize(111896, 3);
+  auto &zap = ota.files["gen80000_zap.mbn"];
+  zap.resize(8192);
+  std::memcpy(zap.data(), "\x7f" "ELF\1\1\1", 7);
+  put(zap, 28, 52);
+  put(zap, 42, 32 | (3 << 16));
+  put(zap, 52 + 16, 148);
+  put(zap, 84, 1);
+  put(zap, 84 + 4, 4096);
+  put(zap, 84 + 16, 256);
+  put(zap, 84 + 20, 4096);
+  put(zap, 84 + 24, A830ZapMdtRelocatable);
+  put(zap, 116 + 4, 7904);
+  put(zap, 116 + 16, 288);
+  put(zap, 116 + 24, A830ZapMdtTypeHash);
+
+  Adreno830Firmware images[4]{};
+  VendorFirmwareBoard board = kVendorFirmwareNone;
+  CHECK(runFakeMatch(ota, images, &board) == kIOReturnSuccess && board == kVendorFirmwarePiano);
+  for (const auto &image : images) {
+    uint8_t digest[32];
+    NativeAdrenoSha256::hash(image.bytes, image.length, digest);
+    CHECK(!std::memcmp(digest, image.sha256, sizeof digest));
+  }
+  auto reject = [](const BlobMap &m) {
+    Adreno830Firmware out[4]{};
+    VendorFirmwareBoard result = kVendorFirmwareNone;
+    CHECK(runFakeMatch(m, out, &result) != kIOReturnSuccess && result == kVendorFirmwareNone);
+    for (const auto &image : out) CHECK(!image.bytes && !image.length);
+  };
+  for (unsigned i : {1u, 2u}) {
+    const auto *name = piano_stock_firmware::kFiles[i].name;
+    auto set = ota;
+    auto &code = set.files[name];
+    put(code, 4, 0);   // rest of payload still non-zero
+    reject(set);
+    put(code, 4, 1);
+    const size_t minimum = i == 1 ? 32768 : 8192;
+    code.resize(minimum);
+    CHECK(runFakeMatch(set, images, &board) == kIOReturnSuccess);
+    code.resize(minimum - 4);
+    reject(set);
+    code.resize(8);    // version but no executable body
+    reject(set);
+  }
+  for (const auto &[name, data] : ota.files) {
+    auto bad = ota;
+    auto &file = bad.files[name];
+    file.pop_back();
+    reject(bad);
+    file.assign(data.size(), 0);
+    reject(bad);
+    file.resize(4);
+    reject(bad);
+    file.clear();
+    reject(bad);
+    file.resize(256 * 1024 + 4, 1);
+    reject(bad);
+    bad.files.erase(name);
+    reject(bad);
+  }
+  zap[0] = 0;
+  reject(ota);
+  zap[0] = 127;
+  put(zap, 116 + 4, 8192);
+  reject(ota);
+  put(zap, 116 + 4, 7904);
+  put(gmu, 4, 8);
+  reject(ota);
+  put(gmu, 4, 4);
+  gmu[16] = 0;
+  reject(ota);
 }
 
 static void testPianoMicrocodeSizes()
@@ -165,6 +256,17 @@ static void testRealPianoFirmwareIfPresent()
       out, &board);
   CHECK(r == kIOReturnSuccess && board == kVendorFirmwarePiano);
 
+  for (const char *name : {"gen80000_sqe.fw", "gen80000_aqe.fw"}) {
+    BlobMap bad{files, {}};
+    auto &code = bad.files[name];
+    CHECK(code.size() >= 8 && (code[4] || code[5] || code[6] || code[7]));
+    code.resize(8);
+    CHECK(runFakeMatch(bad, out, &board) != kIOReturnSuccess);
+    code = files.at(name);
+    std::memset(code.data() + 4, 0, 4);
+    CHECK(runFakeMatch(bad, out, &board) != kIOReturnSuccess);
+  }
+
   // Verify real Xiaomi-signed ZAP parses cleanly with A830Zap::parseMdt.
   A830ZapImage zap{};
   CHECK(A830Zap::parseMdt(files["gen80000_zap.mbn"].data(), files["gen80000_zap.mbn"].size(), &zap) == kIOReturnSuccess);
@@ -175,6 +277,7 @@ int main()
 {
   testProfileMatching();
   testPianoMicrocodeSizes();
+  testOwnerSet();
   testRealPianoFirmwareIfPresent();
   std::printf("vendor-firmware: %u checks, %u failures\n", gChecks, gFailures);
   return gFailures ? 1 : 0;

@@ -5,10 +5,10 @@
 //
 // Where the file comes from: bundled in inputs/piano-firmware/Sm8750Video/vpu35_4v.mbn, carried in the boot bundle's
 // project image at /Library/Firmware/Sm8750Video/vpu35_4v.mbn, and read by Sm8750Video via kernel VFS against the size
-// and SHA-256 pinned in pins/vendor-firmware.lock.toml.
+// and SHA-256 compared to pins/vendor-firmware.lock.toml before MDT validation.
 //
 // The sequence (Linux iris_firmware.c iris_fw_load and drivers/soc/qcom/mdt_loader.c qcom_mdt_load as the specification):
-//   30 the file (the owner's fwRead)          31 the pin once more (the loader checked it): board size and SHA-256
+//   30 the file (the owner's fwRead)          31 bounded size and profile identification
 //   32 the image: an ELF with a hash segment, every loadable segment inside the 8 MiB carveout (relocatable: the span; fixed: the
 //      addresses)                              33 the metadata (headers + hash segment) in contiguous memory, cleaned to the PoC
 //   then, holding the kernel-wide secure-call lock once (package/include/Sm8750ScmLock.h, tag VIDE) across all of it:
@@ -39,7 +39,7 @@ struct FwState {
   QcomMdtImage mdt;
   uint64_t size = 0, metaBytes = 0, span = 0, stored = 0;
   unsigned loadable = 0;
-  int pinOk = 0;           // 1 matched, -1 refused
+  int pinOk = 0;           // 1 matched, 0 unpinned owner image, -1 refused
   uint8_t sha[32] = {};
   int failedStep = 0, error = kOk;
 };
@@ -64,15 +64,43 @@ inline bool samePin(const uint8_t a[32], const uint8_t b[32])
   return !diff;
 }
 
-// The image's place in the carveout: every loadable segment fits (relocatable images by their span from the lowest address).
+// Keep the 64 KiB minimum for the piano VPU and cap both allocations and reads at the DT reservation.
+inline bool firmwareSizeAllowed(uint64_t bytes) { return bytes >= 64 * 1024 && bytes <= kCarveoutBytes; }
+
+inline const char *firmwareProfile(uint64_t size, const uint8_t digest[32])
+{
+  if (size == kFirmwareBytes && samePin(digest, kFirmwareSha256)) return kFirmwareProfile;
+  if (size == kFirmwareBytesOS4 && samePin(digest, kFirmwareSha256OS4)) return kFirmwareProfileOS4;
+  return nullptr;
+}
+
+// Piano's OS3 image uses 756 + 4808 bytes. Limit the contiguous PAS 9
+// allocation to 64 KiB, independently of the 8 MiB image reservation.
+constexpr uint64_t kMaxPasMetadataBytes = 64 * 1024;
+
+// Validate the inline hash and every loadable segment before computing metadata size.
 inline const char *imageVerdict(const QcomMdtImage &m, unsigned *loadable)
 {
   *loadable = 0;
+  // qcom_mdt_parse guarantees header_size covers the entire program table.
+  // The Project file must contain its own hash, unlike a split MDT.
+  if (m.hash <= 0 || m.segment[0].file_offset || m.header_size > kMaxPasMetadataBytes)
+    return "invalid MDT headers";
+  const auto &hash = m.segment[m.hash];
+  if (!hash.file_size || hash.file_offset < m.header_size || hash.file_offset > m.file_size ||
+      hash.file_size > m.file_size - hash.file_offset || hash.file_size > kMaxPasMetadataBytes - m.header_size)
+    return "invalid or oversized inline MDT hash";
   if (m.relocatable && qcom_mdt_span(&m) > kCarveoutBytes) return "the image's span is larger than the 8 MiB carveout";
   for (unsigned i = 0; i < m.count; ++i) {
-    if (!m.segment[i].load) continue;
+    const auto &s = m.segment[i];
+    if (int(i) != m.hash && (s.flags & QCOM_MDT_TYPE_MASK) == QCOM_MDT_TYPE_HASH)
+      return "multiple MDT hash segments";
+    if (!s.load) continue;
     uint64_t at = 0;
     if (qcom_mdt_place(&m, i, kCarveout, kCarveoutBytes, &at)) return "a segment lies outside the carveout or the file";
+    // Both file ranges now fit. Ignore zero-fill and allow adjacent endpoints.
+    if (s.file_size && hash.file_offset < s.file_offset + s.file_size && s.file_offset < hash.file_offset + hash.file_size)
+      return "inline MDT hash overlaps a loadable segment";
     ++*loadable;
   }
   return *loadable ? nullptr : "no loadable segment";
@@ -109,9 +137,9 @@ class Firmware {
   O &ops;
   FwState &st;
   int stopAt = 0;
-  // The pin (the kernel never changes it; the host tests point it at their synthetic image's own size and SHA-256).
+  // A caller that supplies an explicit pin requires an exact match, even for a known profile.
   uint64_t pinBytes = kFirmwareBytes;
-  const uint8_t *pinSha = kFirmwareSha256;
+  const uint8_t *pinSha = nullptr;
 
   int fail(int stepNo, int error)
   {
@@ -145,20 +173,25 @@ class Firmware {
   {
     auto &hw = ops.hw;
     hw.stage(kStepFwPin, "the pin: size and SHA-256");
+    st.pinOk = -1;
+    if (!bytes || !firmwareSizeAllowed(size)) return fail(kStepFwPin, kErrFwPin);
     hw.sha256(bytes, size, st.sha);
-    const bool match = size == pinBytes && samePin(st.sha, pinSha);
-    st.pinOk = match ? 1 : -1;
-    if (!match || hw.ladder()) hw.note("firmware: %llu bytes, sha256 %02x%02x%02x%02x%02x%02x%02x%02x...: %s", (unsigned long long)size, st.sha[0], st.sha[1],
-            st.sha[2], st.sha[3], st.sha[4], st.sha[5], st.sha[6], st.sha[7],
-            match ? "the pinned vpu35_4v.mbn" : "NOT the pinned file: refused");
-    if (!match) return fail(kStepFwPin, kErrFwPin);
+    if (pinSha && (size != pinBytes || !samePin(st.sha, pinSha))) {
+      hw.note("firmware: NOT the pinned file: refused");
+      return fail(kStepFwPin, kErrFwPin);
+    }
+    const char *profile = firmwareProfile(size, st.sha);
+    st.pinOk = (profile || pinSha) ? 1 : 0;
+    hw.note("firmware: %llu bytes, %s", (unsigned long long)size,
+            profile ? profile : (pinSha ? "the pinned vpu35_4v.mbn" : "owner-stock"));
+    // All three paths still require MDT validation and PAS 9 auth_and_reset.
     if (stopAt == kStepFwPin) return fail(kStepFwPin, kErrStopped);
     hw.stage(kStepFwParse, "the image's headers");
     MemFile f = {bytes, size};
     const int parsed = qcom_mdt_parse(&st.mdt, size, sm8750VideoMemRead, &f);
     const char *why = parsed ? "the ELF or program headers do not parse" : imageVerdict(st.mdt, &st.loadable);
     st.span = parsed ? 0 : qcom_mdt_span(&st.mdt);
-    st.metaBytes = parsed ? 0 : qcom_mdt_metadata_size(&st.mdt);
+    st.metaBytes = why ? 0 : qcom_mdt_metadata_size(&st.mdt);
     if (hw.ladder()) hw.note("firmware: ELF%u, %u program headers, %u loadable, hash at %d, %s, span %#llx at %#llx, metadata %llu bytes%s%s",
             st.mdt.elf64 ? 64 : 32, st.mdt.count, st.loadable, st.mdt.hash, st.mdt.relocatable ? "relocatable" : "fixed",
             (unsigned long long)st.span, (unsigned long long)st.mdt.min_address, (unsigned long long)st.metaBytes, why ? ": " : "",

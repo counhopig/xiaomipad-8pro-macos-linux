@@ -212,13 +212,15 @@ bool ampsProbe() {
         audio_amps_hold(&gAmps);
         return false;
     }
-    const int rc = audio_amps_configure(&gAmps, preset, presetBytes, 0);
+    // acquirePreset verified the compiled owner data or the current ESP digest.
+    // audio_amps_configure still checks the FSM CRC, descriptors and each device.
+    const int rc = audio_amps_configure(&gAmps, preset, presetBytes, 1);
     if (rc != AudioAmpsOk) {
         IOLog("PianoAudio: FS19xx configure failed: %s (preset: %s, fsm: %s)\n",
               audio_amps_error(rc), audio_preset_error(gAmps.preset), fsm_error(gAmps.preset_fsm));
         return false;
     }
-    IOLog("PianoAudio: all four FS19xx identified (0x35/0x37/0x34/0x36), stock preset configured, I2C hub pins restored\n");
+    IOLog("PianoAudio: all four FS19xx identified (0x35/0x37/0x34/0x36), verified preset configured, I2C hub pins restored\n");
     return true;
 }
 

@@ -10,10 +10,13 @@ board = tomllib.loads(Path(sys.argv[1]).read_text())["video"]
 pins = tomllib.loads(Path(sys.argv[2]).read_text())["file"]
 member = board["firmware_path"]
 pin, = [entry for entry in pins if entry["path"] == member]
+second, = pin["variants"]
 digest = bytes.fromhex(pin["sha256"])
-if len(digest) != 32:
+os4 = bytes.fromhex(second["sha256"])
+if len(digest) != 32 or len(os4) != 32:
     raise ValueError("Expected a SHA-256 digest")
 octets = ", ".join(f"0x{byte:02x}" for byte in digest)
+os4_octets = ", ".join(f"0x{byte:02x}" for byte in os4)
 Path(sys.argv[3]).write_text(f"""// SPDX-License-Identifier: BSD-2-Clause-Patent
 #pragma once
 #include <stdint.h>
@@ -22,6 +25,10 @@ constexpr const char *kFirmwareFsPath = {json.dumps("/Library/Firmware/" + membe
 constexpr const char *kFirmwareName = {json.dumps(board["firmware_name"])};
 constexpr uint32_t kFirmwareBytes = {pin["size"]};
 constexpr uint8_t kFirmwareSha256[32] = {{{octets}}};
+constexpr uint32_t kFirmwareBytesOS4 = {second["size"]};
+constexpr uint8_t kFirmwareSha256OS4[32] = {{{os4_octets}}};
+constexpr const char *kFirmwareProfile = {json.dumps(pin["profile"])};
+constexpr const char *kFirmwareProfileOS4 = {json.dumps(second["profile"])};
 constexpr uint64_t kCarveout = {board["carveout_base"]:#x};
 constexpr uint64_t kCarveoutBytes = {board["carveout_size"]:#x};
 }}

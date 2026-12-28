@@ -473,7 +473,8 @@ static SetupIo simIo(Sim &s)
 
 static void testSetup()
 {
-  static uint8_t nvm[16384];
+  static uint8_t nvm[kNvmMaxBytes];
+  static_assert(kNvmMaxBytes == 16384);
   {
     Sim s;
     stock(s);
@@ -602,6 +603,28 @@ static void testSetup()
     SetupResult r;
     CHECK(qcaSetup(simIo(s), o, r, nvm, sizeof nvm) == kSetupOk && r.baud == 115200 && s.periFrames == 0);
     CHECK(s.segments[Sim::kPatch] == 957 && s.segments[Sim::kNvm] != 0);
+  }
+  for (size_t bytes : {sizeof nvm, sizeof nvm + 1}) {
+    Sim s;
+    stock(s);
+    auto &file = s.files["gngbtnv20.b2e"];
+    file = makeNvm(false, 0x83, 0x00);
+    // Append one complete vendor tag to a type-2 TLV, preserving all required tags.
+    const size_t start = file.size(), length = bytes - start - 12;
+    file.resize(bytes, 0);
+    file[start] = 42;
+    file[start + 2] = uint8_t(length);
+    file[start + 3] = uint8_t(length >> 8);
+    file[1] = uint8_t(bytes - 4);
+    file[2] = uint8_t((bytes - 4) >> 8);
+    s.expect[Sim::kNvm] = uint32_t(bytes);
+    SetupResult r;
+    const int rc = qcaSetup(simIo(s), SetupOptions(), r, nvm, sizeof nvm);
+    if (bytes == sizeof nvm) {
+      CHECK(rc == kSetupOk && r.nvmInfo.ok && s.received[Sim::kNvm].size() == bytes);
+    } else {
+      CHECK(rc == kSetupBadFile && r.step == -kStepNvm && s.received[Sim::kNvm].empty());
+    }
   }
   {
     Sim s;   // an NVM larger than the buffer

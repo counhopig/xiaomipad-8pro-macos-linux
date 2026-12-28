@@ -2,6 +2,7 @@
 #include "PianoWifiBoard.h"
 #include "WifiFirmware.h"
 #include "WifiSha256.h"
+#include "EspFirmware.h"
 #include <IOKit/IOLib.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
@@ -10,12 +11,46 @@
 namespace {
 struct FirmwareFile {
     const char *name;
-    uint32_t size;
+    uint32_t size, minimum, maximum;
     uint8_t digest[32];
 };
 constexpr FirmwareFile files[] = {PIANO_WIFI_IMAGES};
 // The worker only sees the validated collection. It retains it across power cycles.
 OSDictionary *images;
+
+bool verified(OSDictionary *assembled)
+{
+    espfw::Volume *volume = nullptr;
+    bool valid = true;
+    for (const auto &f : files) {
+        auto *data = OSDynamicCast(OSData, assembled->getObject(f.name));
+        if (!data || data->getLength() < f.minimum || data->getLength() > f.maximum) {
+            valid = false;
+            break;
+        }
+        sm8750wifi::Sha256 hash{};
+        uint8_t digest[32];
+        sm8750wifi::sha256Update(hash, data->getBytesNoCopy(), data->getLength());
+        sm8750wifi::sha256Final(hash, digest);
+        if (data->getLength() == f.size && sm8750wifi::sha256Same(digest, f.digest)) continue;
+        // Never take a replacement hash from the upload. Compare against the ESP generation.
+        if (!volume) {
+            volume = IOMallocType(espfw::Volume);
+            if (!volume || !volume->mount(false, nullptr)) {
+                valid = false;
+                break;
+            }
+        }
+        char path[64];
+        const int n = snprintf(path, sizeof(path), "WCN7860/%s", f.name);
+        if (n < 0 || size_t(n) >= sizeof(path) || !volume->indexed(path, data->getLength(), digest)) {
+            valid = false;
+            break;
+        }
+    }
+    if (volume) IOFreeType(volume, espfw::Volume);
+    return valid;
+}
 }
 
 // The service serializes upload, publication and worker creation. The first
@@ -26,23 +61,23 @@ IOReturn piano_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64
     *complete = false;
     if (!input) return kIOReturnBadArgument;
     auto *chunk = OSDynamicCast(OSData, input->getObject(files[0].name));
-    if (!chunk || !chunk->getLength() || offset > files[0].size ||
-        chunk->getLength() > files[0].size - offset) return kIOReturnBadArgument;
-    bool last = offset + chunk->getLength() == files[0].size;
-    size_t count = sizeof(files) / sizeof(files[0]);
+    if (!chunk || !chunk->getLength() || offset > files[0].maximum ||
+        chunk->getLength() > files[0].maximum - offset) return kIOReturnBadArgument;
+    constexpr size_t count = sizeof(files) / sizeof(files[0]);
+    const bool last = input->getCount() == count;
+    const uint64_t end = offset + chunk->getLength();
+    if ((!last && (input->getCount() != 1 || end == files[0].maximum)) ||
+        (last && end < files[0].minimum)) return kIOReturnBadArgument;
     for (size_t i = 1; last && i < count; ++i) {
         auto *data = OSDynamicCast(OSData, input->getObject(files[i].name));
-        if (!data || data->getLength() != files[i].size) {
-            IOLog("Sm8750Wifi: firmware member %s requires %u bytes, received %u\n",
-                  files[i].name, files[i].size, data ? data->getLength() : 0u);
+        if (!data || data->getLength() < files[i].minimum || data->getLength() > files[i].maximum)
             return kIOReturnBadArgument;
-        }
     }
-    if (input->getCount() != (last ? count : 1)) return kIOReturnBadArgument;
 
     auto *active = __atomic_load_n(&images, __ATOMIC_ACQUIRE);
     if (active) {
         auto *amss = OSDynamicCast(OSData, active->getObject(files[0].name));
+        if (!amss || end > amss->getLength() || (last && end != amss->getLength())) return kIOReturnBadMedia;
         const auto *bytes = static_cast<const uint8_t *>(amss->getBytesNoCopy());
         if (memcmp(bytes + offset, chunk->getBytesNoCopy(), chunk->getLength())) return kIOReturnBadMedia;
         for (size_t i = 1; last && i < count; ++i)
@@ -70,16 +105,9 @@ IOReturn piano_wifi_accept_firmware(OSData *&upload, OSDictionary *input, uint64
     upload->release();
     upload = nullptr;
     if (!installed) { assembled->release(); return kIOReturnNoMemory; }
-    for (const auto &f : files) {
-        auto *data = OSDynamicCast(OSData, assembled->getObject(f.name));
-        sm8750wifi::Sha256 hash{};
-        uint8_t result[32];
-        sm8750wifi::sha256Update(hash, data->getBytesNoCopy(), f.size);
-        sm8750wifi::sha256Final(hash, result);
-        if (!sm8750wifi::sha256Same(result, f.digest)) {
-            assembled->release();
-            return kIOReturnBadMedia;
-        }
+    if (!verified(assembled)) {
+        assembled->release();
+        return kIOReturnBadMedia;
     }
     __atomic_store_n(&images, assembled, __ATOMIC_RELEASE);
     *complete = true;

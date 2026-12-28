@@ -120,7 +120,7 @@ constexpr uint32_t kImgMin = 0xf500000;
 static std::vector<uint8_t> makeImage(const ImageSpec &s = {})
 {
   const unsigned n = 5;
-  std::vector<uint8_t> f(0x2100, 0);
+  std::vector<uint8_t> f(64 * 1024, 0);
   for (size_t i = 0x1000; i < f.size(); ++i) f[i] = uint8_t(i * 7 + 3);
   const uint8_t ident[] = {0x7f, 'E', 'L', 'F', 1, 1, 1, 0};
   for (unsigned i = 0; i < 8; ++i) f[i] = ident[i];
@@ -1464,6 +1464,57 @@ static void testV2CpuLpiTimeoutCleanup()
 
 static void testV2Refusals()
 {
+  CHECK(kFirmwareBytes == 2409160 && kFirmwareBytesOS4 == 2413256);
+  CHECK(!std::strcmp(firmwareProfile(kFirmwareBytes, kFirmwareSha256), "OS3.0.303.0.WPYCNXM"));
+  CHECK(!std::strcmp(firmwareProfile(kFirmwareBytesOS4, kFirmwareSha256OS4), "OS4.0.6.0.XPYCN"));
+  CHECK(!firmwareProfile(kFirmwareBytesOS4, kFirmwareSha256));
+  {
+    Run x(3);
+    x.b->firmware.pinSha = nullptr;
+    CHECK(x.go() == kOk && x.m->logged("owner-stock") && !x.m->calls.empty());
+  }
+  for (int fault = 0; fault < 4; ++fault) {
+    Run x(3);
+    x.b->firmware.pinSha = nullptr;
+    if (fault == 0) x.m->image.resize(65535);
+    if (fault == 1) x.m->image.resize(kCarveoutBytes + 1);
+    if (fault == 2) x.m->image[0] = 0;
+    if (fault == 3) x.m->image = makeImage({true, false, false});
+    CHECK(x.go() == (fault < 2 ? kErrFwPin : kErrFwImage));
+    CHECK(x.m->calls.empty() && x.m->allOff() && x.m->releases == 1);
+  }
+  // Reject malformed inline MDT metadata before the contiguous allocation or any secure call.
+  constexpr unsigned hashPh = 52 + 4 * 32, headers = hashPh + 32;
+  struct HashRange { uint32_t offset, bytes, length; };
+  const HashRange invalid[] = {
+      {0x2000, 0, 65536}, {0, kCarveoutBytes, kCarveoutBytes}, {headers - 1, 16, 65536},
+      {0x2000, 65536 - headers + 1, 131072}, {0x2000, 1024 * 1024, kCarveoutBytes},
+      {65535, 2, 65536}, {0xfffffff0u, 32, 65536},
+      // One byte inside the first or last file-backed PT_LOAD.
+      {0xf01, 0x100, 65536}, {0x1bff, 0x100, 65536},
+  };
+  for (const auto &range : invalid) {
+    Run x(3);
+    x.b->firmware.pinSha = nullptr;
+    x.m->image.resize(range.length);
+    put32(x.m->image, hashPh + 4, range.offset);
+    put32(x.m->image, hashPh + 16, range.bytes);
+    CHECK(x.go() == kErrFwImage && x.b->rep.failedStep == kStepFwParse);
+    CHECK(x.m->meta.empty() && x.m->calls.empty() && x.m->allOff() && x.m->releases == 1);
+  }
+  // The loads occupy [0x1000, 0x1c00) in the file. Either edge can touch
+  // the hash. Keep the full 64 KiB metadata case clear of both loads too.
+  const HashRange valid[] = {
+      {0xf00, 0x100, 65536}, {0x1c00, 0x100, 65536}, {0x2000, 65536 - headers, 131072},
+  };
+  for (const auto &range : valid) {
+    Run x(3);
+    x.b->firmware.pinSha = nullptr;
+    x.m->image.resize(range.length);
+    put32(x.m->image, hashPh + 4, range.offset);
+    put32(x.m->image, hashPh + 16, range.bytes);
+    CHECK(x.b->firmware.check(x.m->image.data(), x.m->image.size()) == kOk);
+  }
   {   // the pin: another file is refused before any secure call
     Run x(3);
     x.b->firmware.pinBytes = kFirmwareBytes;

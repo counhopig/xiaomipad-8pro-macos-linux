@@ -24,7 +24,7 @@ subprocess.run([sys.executable, PIANO / 'board-header.py', (PROJECT / 'boards' /
                 WORK / 'PianoWifiBoard.h'], check=True)
 includes = [WORK, WIFI, PIANO / 'include', driver['INCLUDE']]
 driver['compile_driver']('Sm8750Wifi', [WIFI / 'Sm8750Wifi.cpp', PIANO / 'WifiFirmware.cpp', WIFI / 'WifiQrtr.c',
-                        WIFI / 'WifiProfileFile.c'], includes, descriptor=PIANO / 'Sm8750Wifi.json')
+                        WIFI / 'WifiProfileFile.c', PROJECT / 'drivers/common/fat/FatVolume.c'], includes, descriptor=PIANO / 'Sm8750Wifi.json')
 driver['compile_driver']('Sm8750WifiEthernet', [WIFI / 'Sm8750WifiEthernet.cpp'], includes,
                          descriptor=PIANO / 'Sm8750WifiEthernet.json')
 

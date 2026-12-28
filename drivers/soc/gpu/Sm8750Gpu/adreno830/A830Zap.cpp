@@ -67,7 +67,7 @@ IOReturn A830Zap::parseMdt(const uint8_t *image,size_t length,A830ZapImage *out)
     const uint32_t phoff=rd32(image+28),shoff=rd32(image+32);
     const uint32_t phentsize=rd16(image+42),phnum=rd16(image+44),shentsize=rd16(image+46),shnum=rd16(image+48);
     out->entry=rd32(image+24);out->phnum=phnum;
-    if(phentsize!=ProgramHeaderBytes || phnum>A830ZapMaxProgramHeaders ||
+    if(phoff<ElfHeaderBytes || phentsize!=ProgramHeaderBytes || phnum>A830ZapMaxProgramHeaders ||
        uint64_t(phoff)+uint64_t(phnum)*ProgramHeaderBytes>length)return refuse(out,A830ZapErrorHeaders);
     if((shentsize || shnum) &&
        (shentsize!=SectionHeaderBytes || uint64_t(shoff)+uint64_t(shnum)*SectionHeaderBytes>length))
@@ -81,14 +81,15 @@ IOReturn A830Zap::parseMdt(const uint8_t *image,size_t length,A830ZapImage *out)
     const ProgramHeader first=programHeader(image,phoff,0),hashHeader=programHeader(image,phoff,hash);
     out->header_bytes=first.filesz;
     out->hash_index=hash;out->hash_bytes=hashHeader.filesz;
-    if(out->header_bytes>length)return refuse(out,A830ZapErrorMetadata);
+    if(first.offset || first.filesz<uint64_t(phoff)+uint64_t(phnum)*ProgramHeaderBytes || first.filesz>length ||
+       !hashHeader.filesz || hashHeader.offset<first.filesz || first.filesz>A830ZapMetadataMax ||
+       hashHeader.filesz>A830ZapMetadataMax-first.filesz)return refuse(out,A830ZapErrorMetadata);
     /* The hash follows the header part directly in a split image (header + hash is the whole file); otherwise it is
      * its own segment inside the file. A hash segment beyond the file (a split .bNN file) is not supported. */
     if(uint64_t(out->header_bytes)+out->hash_bytes==length)out->hash_offset=out->header_bytes;
     else if(uint64_t(hashHeader.offset)+out->hash_bytes<=length)out->hash_offset=hashHeader.offset;
     else return refuse(out,A830ZapErrorMetadata);
     const uint64_t metadata=uint64_t(out->header_bytes)+out->hash_bytes;
-    if(metadata>A830ZapMetadataMax)return refuse(out,A830ZapErrorMetadata);
     out->metadata_bytes=uint32_t(metadata);
     /* qcom_mdt_get_size / __qcom_mdt_pas_init over the loadable segments; ARCHITECTURE 4.11 wants exactly one. */
     uint64_t low=UINT64_MAX,high=0;

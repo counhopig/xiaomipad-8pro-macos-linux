@@ -483,8 +483,8 @@ for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit
 done
 echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
 c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DGPU_HOST_TEST -ffunction-sections -fdata-sections \
-  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" -I"$gpu" \
-  "$gpu/tests/vendor-firmware.cpp" "$a/A830Cp.cpp" "$a/A830Zap.cpp" "$a/NativeAdrenoSha256.cpp" -Wl,--gc-sections -o "$OUT/t"
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$gpu/Sm8750Gpu/core" -isystem "$k/AdrenoPM4" -isystem "$k/ArmSmmu4K" -isystem drivers/common/include -isystem drivers/common/scm -isystem "$a/platform/sm8750" -I"$gpu" \
+  "$gpu/tests/vendor-firmware.cpp" "$a/A830GmuFirmware.cpp" "$a/A830Cp.cpp" "$a/A830Zap.cpp" "$a/NativeAdrenoSha256.cpp" -Wl,--gc-sections -o "$OUT/t"
 "$OUT/t"
 '''
 

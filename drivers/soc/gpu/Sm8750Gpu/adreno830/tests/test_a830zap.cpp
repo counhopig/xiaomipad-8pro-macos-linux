@@ -254,7 +254,9 @@ int main()
         uint8_t digest[32];
         NativeAdrenoSha256::hash(real.data(),real.size(),digest);
         const auto &pin=piano_stock_firmware::kFiles[3];
-        CHECK(real.size()==pin.length && std::memcmp(digest,pin.digest,32)==0,"%s is not the pinned gen80000_zap.mbn",path.c_str());
+        const auto &os4=piano_stock_firmware::kFilesOS4[3];
+        CHECK((real.size()==pin.length && std::memcmp(digest,pin.digest,32)==0) ||
+              (real.size()==os4.length && std::memcmp(digest,os4.digest,32)==0),"%s is not the pinned gen80000_zap.mbn",path.c_str());
         haveReal=true;
         CHECK(A830Zap::parseMdt(real.data(),real.size(),&image)==kIOReturnSuccess,"parse: error %u",image.error);
         CHECK(image.entry==0x1000 && image.phnum==3 && image.header_bytes==0x94 && image.hash_index==2 &&
@@ -301,12 +303,15 @@ int main()
         {"one header",[](std::vector<uint8_t> &x) {wr16(x,44,1);},A830ZapErrorFirstHeader},
         {"first header PT_LOAD",[](std::vector<uint8_t> &x) {wr32(x,0x34,1);},A830ZapErrorFirstHeader},
         {"no hash",[](std::vector<uint8_t> &x) {wr32(x,0x34+64+24,0x01000000);},A830ZapErrorHash},
+        {"empty hash",[](std::vector<uint8_t> &x) {wr32(x,0x34+64+16,0);},A830ZapErrorMetadata},
+        {"hash overlaps headers",[](std::vector<uint8_t> &x) {wr32(x,0x34+64+4,147);},A830ZapErrorMetadata},
+        {"short header part",[](std::vector<uint8_t> &x) {wr32(x,0x34+16,147);},A830ZapErrorMetadata},
         {"hash beyond the file",[](std::vector<uint8_t> &x) {wr32(x,0x34+64+4,0x2100);},A830ZapErrorMetadata},
         {"header part beyond the file",[](std::vector<uint8_t> &x) {wr32(x,0x34+16,0x3000);},A830ZapErrorMetadata},
         {"metadata above a page",[](std::vector<uint8_t> &x) {wr32(x,0x34+16,0x100);},A830ZapErrorMetadata},
         {"no loadable segment",[](std::vector<uint8_t> &x) {wr32(x,0x34+32+20,0);},A830ZapErrorLoad},
         {"loadable segment of hash type",[](std::vector<uint8_t> &x) {wr32(x,0x34+32+24,0x0A000007);},A830ZapErrorLoad},
-        {"two loadable segments",[](std::vector<uint8_t> &x) {wr16(x,44,4);putPh(x,3,{1,0x1000,0x3000,0x3000,0x100,0x100,
+        {"two loadable segments",[](std::vector<uint8_t> &x) {wr16(x,44,4);wr32(x,0x34+16,180);putPh(x,3,{1,0x1000,0x3000,0x3000,0x100,0x100,
                                                                                        0x08000007,0});},
          A830ZapErrorLoad},
         {"filesz above memsz",[](std::vector<uint8_t> &x) {wr32(x,0x34+32+20,0x300);},A830ZapErrorSegment},

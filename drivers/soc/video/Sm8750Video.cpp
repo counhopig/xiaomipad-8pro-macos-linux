@@ -15,7 +15,7 @@
 //                  the controller then the codec GDSC and clocks at 240 MHz, the readout with the gate open, off in Linux's order;
 //                  sm8750-video-cycles=N times (default 1; the test plan's 20), sm8750-video-hold-ms=MS powered (default 50)
 //   sm8750-video=3  V2: + the firmware (VideoFirmware.h): vpu35_4v.mbn read from the mounted project image via kernel VFS
-//                  (/Library/Firmware/Sm8750Video/vpu35_4v.mbn, checked against the pinned size and SHA-256), PAS 9
+//                  (/Library/Firmware/Sm8750Video/vpu35_4v.mbn, bounded by the carveout and checked by VideoFirmware), PAS 9
 //                  init_image / mem_setup / segments / auth_and_reset and MP_VIDEO_VAR under one hold of the kernel-wide
 //                  secure-call lock (package/include/Sm8750ScmLock.h), then PAS shutdown before the power-off
 //   sm8750-video=4  V3: + the streams' own SMMU bank and the UC region (VideoSmmu.h), the boot words and the HFI handshake
@@ -469,20 +469,29 @@ struct KernelHw {
       ::note("firmware: %s: not a regular file", kFirmwareFsPath);
       return EINVAL;
     }
-    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(kFirmwareBytes));
+    struct vnode_attr attr;
+    VATTR_INIT(&attr);
+    VATTR_WANTED(&attr, va_data_size);
+    err = vnode_getattr(file, &attr, ctx);
+    if (err || !VATTR_IS_SUPPORTED(&attr, va_data_size) || !firmwareSizeAllowed(attr.va_data_size)) {
+      vnode_put(file);
+      return err ? err : EFBIG;
+    }
+    const uint32_t length = uint32_t(attr.va_data_size);
+    uint8_t *buf = static_cast<uint8_t *>(IOMallocData(length));
     if (!buf) {
       vnode_put(file);
       return ENOMEM;
     }
     uint32_t off = 0;
-    while (off < kFirmwareBytes) {
-      const int want = int(kFirmwareBytes - off);
+    while (off < length) {
+      const int want = int(length - off);
       int resid = want;
       err = vn_rdwr(UIO_READ, file, reinterpret_cast<caddr_t>(buf + off), want, off_t(off), UIO_SYSSPACE, 0,
                     vfs_context_ucred(ctx), &resid, kernproc);
       if (err) break;
       const int got = want - resid;
-      if (got <= 0) {
+      if (got <= 0 || got > want) {
         err = EFBIG;
         break;
       }
@@ -491,25 +500,18 @@ struct KernelHw {
     if (!err) {
       uint8_t extra = 0;
       int extraResid = 1;
-      err = vn_rdwr(UIO_READ, file, reinterpret_cast<caddr_t>(&extra), 1, off_t(kFirmwareBytes), UIO_SYSSPACE, 0,
+      err = vn_rdwr(UIO_READ, file, reinterpret_cast<caddr_t>(&extra), 1, off_t(length), UIO_SYSSPACE, 0,
                     vfs_context_ucred(ctx), &extraResid, kernproc);
       if (!err && extraResid == 0) err = EFBIG;
     }
     vnode_put(file);
     if (err) {
-      IOFreeData(buf, kFirmwareBytes);
-      ::note("firmware: %s: read/size failed (errno %d, read %u/%u)", kFirmwareFsPath, err, off, kFirmwareBytes);
+      IOFreeData(buf, length);
+      ::note("firmware: %s: read/size failed (errno %d, read %u/%u)", kFirmwareFsPath, err, off, length);
       return err;
     }
-    uint8_t digest[32];
-    sha256(buf, kFirmwareBytes, digest);
-    if (!samePin(digest, kFirmwareSha256)) {
-      IOFreeData(buf, kFirmwareBytes);
-      ::note("firmware: %s: SHA-256 mismatch", kFirmwareFsPath);
-      return EINVAL;
-    }
     fwBuf = buf;
-    fwSize = kFirmwareBytes;
+    fwSize = length;
     ::note("firmware: %s: ok (%u bytes)", kFirmwareFsPath, fwSize);
     *bytes = fwBuf;
     *size = fwSize;

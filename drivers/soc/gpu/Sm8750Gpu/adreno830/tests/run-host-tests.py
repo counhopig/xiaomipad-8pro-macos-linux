@@ -3,13 +3,14 @@
 """Run the Adreno830 C and C++ host tests under ASan and UBSan.
 
 Use --macos to exercise the native conditional paths. Supply --firmware or
-PIANO_GPU_FW_DIR to validate the four board images against the pinned profile.
+PIANO_GPU_FW_DIR to validate the four board images against a qualified profile.
 Set METAL_MESA_SOURCE to the build's metal-backend/store for test_a830regs.
 A host-test directive names sources relative to adreno830, the kits tree or
 the repository for drivers/ sources. The container collection build performs
 the corresponding XNU object and link checks.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -235,7 +236,16 @@ def main():
             print('SKIP test_sha256 gen80000 images: no --firmware')
             runner.skipped.append('test_sha256 firmware')
             continue
-        pins = json.loads(args.pins.read_text())['firmware']['files']
+        firmware = json.loads(args.pins.read_text())['firmware']
+        pins = firmware['files']
+        for variant in firmware.get('variants', ()):
+            files = variant['files']
+            if set(files) == EXPECTED_FIRMWARE and all(
+                    (args.firmware / file).is_file() and (args.firmware / file).stat().st_size == pin['bytes']
+                    and hashlib.sha256((args.firmware / file).read_bytes()).hexdigest() == pin['sha256']
+                    for file, pin in files.items()):
+                pins = files
+                break
         if set(pins) != EXPECTED_FIRMWARE:
             runner.failures.append(f'firmware list must contain {sorted(EXPECTED_FIRMWARE)}')
             continue

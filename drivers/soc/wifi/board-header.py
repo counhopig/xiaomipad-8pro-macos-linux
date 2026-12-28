@@ -68,7 +68,9 @@ def generate(board):
     lines.append(f"#define PIANO_WIFI_AMSS_SIZE {files['amss20.bin']['size']}")
     lines.append("#define PIANO_WIFI_AMSS_DIGEST " + digest(files["amss20.bin"]["sha256"]))
     lines.append("#define PIANO_WIFI_SBL_DIGEST " + digest(files["amss20.bin"]["sbl_sha256"]))
-    images = ["    {" + f'{json.dumps(n)}, {files[n]["size"]}, {digest(files[n]["sha256"])}' + "},"
+    stock = tomllib.loads((Path(__file__).resolve().parents[3] / "pins/stock-piano.toml").read_text())
+    limits = {Path(r["output"]).name: (r["min_bytes"], r["max_bytes"]) for r in stock["firmware"] if "ath12k" in r}
+    images = ["    {" + f'{json.dumps(n)}, {files[n]["size"]}, {limits[n][0]}, {limits[n][1]}, {digest(files[n]["sha256"])}' + "},"
               for n in names]
     lines.append("#define PIANO_WIFI_IMAGES " + "\\\n" + " \\\n".join(images))
     return "\n".join(lines) + "\n"
