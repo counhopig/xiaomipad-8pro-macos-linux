@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -15,7 +16,47 @@ REPO = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO / 'image'))
 
 import apfs_vm  # noqa: E402
+import build_volumes  # noqa: E402
 import system_disk  # noqa: E402
+
+
+class IscVolumeLimitTests(unittest.TestCase):
+    def test_apfsprogs_volume_limit_patch(self):
+        pin = tomllib.loads(apfs_vm.LOCK.read_text())['apfsprogs']
+        name = 'patches/apfsprogs-volume-limit.patch'
+        self.assertIn(name, pin['patches'])
+        self.assertIn('+++ b/apfsck/super.c', (apfs_vm.HERE / name).read_text())
+        self.assertEqual((apfs_vm.HERE / (name + '.license')).read_text().splitlines(), [
+            'SPDX-License-Identifier: GPL-2.0-only',
+            'SPDX-FileCopyrightText: 2026 yzddmr6',
+        ])
+        self.assertIn('image/' + name, (REPO / 'NOTICE').read_text())
+
+    @unittest.skipUnless(os.environ.get('APFSPROGS_ARCHIVE'), 'set APFSPROGS_ARCHIVE to build the pinned tools')
+    def test_apfsck_isc_slots(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, APFS_PREBUILT_DIR=''):
+            builder = apfs_vm.Tools(tmp)
+            pin = builder.lock['apfsprogs']
+            self.assertEqual(pin['archive_env'], 'APFSPROGS_ARCHIVE')
+            os.environ['MAKEFLAGS'] = f'GIT_COMMIT={pin["commit"][:8]}'
+            mkapfs, apfsck = builder.mkapfs(), builder.apfsck()
+            tools = system_disk.volume_tools(mkapfs)
+            path = Path(tmp) / 'isc.img'
+            system_disk.isc_container(tools, mkapfs, path, build_volumes.UUID)
+            self.assertEqual(path.stat().st_size, 1 << 30)
+            image = tools.Image(path)
+            with image.handle, image.map:
+                cp = tools.Checkpoint(image)
+                self.assertEqual(struct.unpack_from('<I', cp.sb, tools.NX_MAX_FS)[0], 4)
+                subprocess.run([apfsck, path], check=True)
+                for slots in (1, 101):
+                    with self.subTest(slots=slots):
+                        struct.pack_into('<I', cp.sb, tools.NX_MAX_FS, slots)
+                        cp.put_superblock(image)  # Recompute checksums for both copies.
+                        image.map.flush()
+                        result = subprocess.run([apfsck, path], capture_output=True, text=True)
+                        self.assertEqual(result.returncode, 1, result)
+                        self.assertIn('Container superblock: bad maximum volume number.', result.stdout)
 
 
 class SystemDiskCheckpointTests(unittest.TestCase):

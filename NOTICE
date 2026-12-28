@@ -82,8 +82,11 @@ GunyahVM (yzddMr6), revision 5ba760ec, GPL-2.0-only
   image/apfs_vm.py follows src/gunyahvm/macos_create.py. The GPL-2.0-only
   image/patches/apfsprogs-root-owner.patch and
   linux-apfs-rw-user-data-block-counters.patch (by lateautumn233) come from
-  this revision. All three image/patches apply to the APFS tools listed
-  under "Disk image tools".
+  this revision. The patches apply to the tools listed under "Disk image tools".
+
+yzddmr6/onepluspad-2pro-macos, revision 4c19514fc7847b5dd0d81e6828c0347e28923fb3, GPL-2.0-only
+  image/patches/apfsprogs-volume-limit.patch by yzddmr6, unchanged.
+  It lets apfsck check the four-slot iBoot system container.
 
 UniXNU-xiaomipad8pro (Leo Zhang), revision 2438556, BSD-2-Clause-Patent
   tools/fetch-inputs.py follows tooling/k273/ipsw-members.py for the ZIP64

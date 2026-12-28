@@ -1197,7 +1197,8 @@ python3 userland/usb-shell/test_relay.py --sanitize userland/usb-shell/sm8750-us
 
 [[test]]
 name = "image-system-disk"
-paths = ["tests/image/test_system_disk.py", "image/system_disk.py", "image/apfs-tools/scripts/"]
+paths = ["tests/image/test_system_disk.py", "image/system_disk.py", "image/apfs-tools/scripts/",
+         "image/apfs_vm.py", "image/patches/apfsprogs-", "pins/image-tools.lock.toml"]
 run = "python3 -m unittest tests/image/test_system_disk.py"
 
 [[test]]
