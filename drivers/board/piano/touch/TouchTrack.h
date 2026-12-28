@@ -163,6 +163,30 @@ inline void activate(Tracker &tr, unsigned slot, uint64_t now)
   note(tr, TrackNoteKind::down, slot);
 }
 inline int32_t absolute(int32_t v) { return v < 0 ? -v : v; }
+
+// Preview matches without changing contacts. The wake filter and tracker
+// share the predicted positions, gate and tie order. n <= kMaxPoints.
+inline unsigned trackPairs(Tracker &tr, const MatrixPoint *pts, unsigned n)
+{
+  // The pairs within the gate, nearest first.
+  Tracker::Pair *pairs = tr.pairs;
+  unsigned np = 0;
+  for (unsigned s = 0; s < kMaxTracks; ++s) {
+    const Track &k = tr.t[s];
+    if (k.state == TrackState::free) continue;
+    const int32_t steps = int32_t(k.missed) + 1;
+    const int64_t px = k.rawX + int64_t(k.vx) * steps, py = k.rawY + int64_t(k.vy) * steps, gate = int64_t(tr.cfg.gatePx) * steps;
+    for (unsigned j = 0; j < n; ++j) {
+      if (k.state == TrackState::pending && !pts[j].strong) continue;
+      const int64_t dx = pts[j].x - px, dy = pts[j].y - py, d2 = dx * dx + dy * dy;
+      if (d2 > gate * gate) continue;
+      unsigned at = np++;
+      while (at > 0 && pairs[at - 1].d2 > d2) { pairs[at] = pairs[at - 1]; --at; }
+      pairs[at] = Tracker::Pair{d2, uint8_t(s), uint8_t(j)};
+    }
+  }
+  return np;
+}
 }  // namespace detail
 
 // One decoded frame: its points (Matrix::points, pointCount) at nowMs.
@@ -185,24 +209,9 @@ inline void trackerUpdate(Tracker &tr, const MatrixPoint *pts, unsigned n, uint6
       palmZone(tr, pts[j], now);
     }
   }
-  // The pairs within the gate, nearest first.
-  Tracker::Pair *pairs = tr.pairs;
-  unsigned np = 0;
-  for (unsigned s = 0; s < kMaxTracks; ++s) {
-    Track &k = tr.t[s];
-    k.matched = false;
-    if (k.state == TrackState::free) continue;
-    const int32_t steps = int32_t(k.missed) + 1;
-    const int64_t px = k.rawX + int64_t(k.vx) * steps, py = k.rawY + int64_t(k.vy) * steps, gate = int64_t(tr.cfg.gatePx) * steps;
-    for (unsigned j = 0; j < n; ++j) {
-      if (k.state == TrackState::pending && !pts[j].strong) continue;
-      const int64_t dx = pts[j].x - px, dy = pts[j].y - py, d2 = dx * dx + dy * dy;
-      if (d2 > gate * gate) continue;
-      unsigned at = np++;
-      while (at > 0 && pairs[at - 1].d2 > d2) { pairs[at] = pairs[at - 1]; --at; }
-      pairs[at] = Tracker::Pair{d2, uint8_t(s), uint8_t(j)};
-    }
-  }
+  for (Track &k : tr.t) k.matched = false;
+  const unsigned np = trackPairs(tr, pts, n);
+  const Tracker::Pair *pairs = tr.pairs;
   for (unsigned q = 0; q < np; ++q) {
     Track &k = tr.t[pairs[q].slot];
     const unsigned j = pairs[q].point;

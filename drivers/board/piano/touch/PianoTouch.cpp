@@ -686,6 +686,17 @@ class PianoTouch : public IOService {
   // while off, restarts on its own. The display's state from NativeGopDisplay's piano-display-power (fDisplay, retained once found).
   TouchPower fPower;
   TouchRearm fRearm;
+  // Publish frame-thread diagnostics without exposing the mutable matrix to sysctl.
+  uint32_t fRearmResets = 0, fStatusPower = 0, fStatusWaiting = 0, fStatusRef = 0, fStatusPoints = 0;
+  int fStatusDisplay = -1, fStatusDelta = 0;
+  void publishWakeStatus()
+  {
+    __atomic_store_n(&fStatusPower, unsigned(fPower.mode), __ATOMIC_RELAXED);
+    __atomic_store_n(&fStatusWaiting, fRearm.waiting, __ATOMIC_RELAXED);
+    __atomic_store_n(&fStatusRef, fMatrix->haveReference, __ATOMIC_RELAXED);
+    __atomic_store_n(&fStatusPoints, fMatrix->pointCount, __ATOMIC_RELAXED);
+    __atomic_store_n(&fStatusDelta, fMatrix->maxDelta, __ATOMIC_RELAXED);
+  }
   pianocompat::Waiter fWake = {};
   volatile bool fSystemOff = false, fParked = false, fServing = false;
   bool fFramesStopped = false;
@@ -776,7 +787,7 @@ class PianoTouch : public IOService {
   void waitParked(uint32_t seen);
   void nativeSwitch();
   void serve();
-  FrameResult frame(uint32_t readUs);
+  FrameResult frame(uint32_t readUs, const MatrixConfig &mc);
   void contacts(uint64_t now);
   void gestures(uint64_t now);
   void lost(uint64_t now);
@@ -2204,12 +2215,18 @@ void PianoTouch::nativeStatus(char *out, size_t size)
   append(out, size, used, " irq_redoze=%u irq_redoze_acks=%u irq_redoze_errors=%u",
          __atomic_load_n(&fReDozes, __ATOMIC_RELAXED), __atomic_load_n(&fReDozeAcks, __ATOMIC_RELAXED),
          __atomic_load_n(&fReDozeErrors, __ATOMIC_RELAXED));
+  append(out, size, used, " pwr=%u disp=%d rearm=%u rearm_resets=%u ref=%u pts=%u maxd=%d",
+         __atomic_load_n(&fStatusPower, __ATOMIC_RELAXED), __atomic_load_n(&fStatusDisplay, __ATOMIC_RELAXED),
+         __atomic_load_n(&fStatusWaiting, __ATOMIC_RELAXED), __atomic_load_n(&fRearmResets, __ATOMIC_RELAXED),
+         __atomic_load_n(&fStatusRef, __ATOMIC_RELAXED), __atomic_load_n(&fStatusPoints, __ATOMIC_RELAXED),
+         __atomic_load_n(&fStatusDelta, __ATOMIC_RELAXED));
 }
 
 // Frames lost (a read error, the watchdog): every contact ends, a held button or modifier is released.
 void PianoTouch::lost(uint64_t now)
 {
   fRearm.quiesce();
+  publishWakeStatus();
   trackerCancel(fTracker);
   contacts(now);
   if (fScreenLock) {
@@ -2383,8 +2400,9 @@ bool PianoTouch::restart(const MatrixConfig &mc, bool forceDownload)
   }
   fFramesStopped = plan == Restart::giveUp;
   if (!fFramesStopped) {
-    // A compatible reference can still identify fingers held through wake. Discard incomplete learning and changed geometry.
-    if (!fMatrix->haveReference || version != fChip.fwVersion || x != fChip.xNum || y != fChip.yNum) matrixReset(*fMatrix, mc);
+    const bool compatible = version == fChip.fwVersion && x == fChip.xNum && y == fChip.yNum;
+    if (resetOnRestart(tried, forceDownload, fMatrix->haveReference, compatible)) fRearm.relearn(*fMatrix, mc);
+    publishWakeStatus();
     fSequence = {};
     if (tried) fStart.started(nowMs());
   }
@@ -2413,6 +2431,7 @@ void PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
     return;
   case PowerStep::resume:
   case PowerStep::unmute: {
+    publishWakeStatus();
     const uint64_t t0 = nowMs();
     latchIrq(true);
     // System wake can precede the panel's wake. Defer the probe until it can be used.
@@ -2431,7 +2450,7 @@ void PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
 }
 
 // ------------------------------------------------------------------------------------------------------------- step 7
-FrameResult PianoTouch::frame(uint32_t readUs)
+FrameResult PianoTouch::frame(uint32_t readUs, const MatrixConfig &mc)
 {
   const uint32_t len = frameBytes(fChip);
   const uint8_t *packet = fFrame + kTransportBytes;
@@ -2502,7 +2521,14 @@ FrameResult PianoTouch::frame(uint32_t readUs)
     note("matrix: reference of %u frames of type %d (%u x %u) after %u good frames; decoding", fMatrix->refCount, fMatrix->refType,
          fMatrix->rows, fMatrix->cols, fGood);
   if (!fPower.reporting() || inputQuiescing()) return FrameResult::usable;
+  if (fRearm.stale(fMatrix->pointCount, fLastReadMs)) {
+    const unsigned resets = __atomic_add_fetch(&fRearmResets, 1u, __ATOMIC_RELAXED);
+    note("rearm: %u persistent points, max delta %d, relearning reference (%u)", fMatrix->pointCount, fMatrix->maxDelta, resets);
+    fRearm.relearn(*fMatrix, mc);
+    return FrameResult::usable;
+  }
   if (!fRearm.report(fMatrix->pointCount)) return FrameResult::usable;
+  fRearm.filterSlides(*fMatrix, fTracker);
   const uint64_t now = fLastReadMs;
   fStall.decoded(now, fMatrix->pointCount);
   trackerUpdate(fTracker, fMatrix->points, fMatrix->pointCount, now);
@@ -2609,9 +2635,9 @@ void PianoTouch::serve()
     fDisplayFollow.start(
         [](void *context, int state) {
           auto *self = static_cast<PianoTouch *>(context);
-          if (self->fPower.followDisplay && state == sm8750display::kOn &&
-              __atomic_exchange_n(&self->fDarkDisplayResume, 0u, __ATOMIC_ACQ_REL))
-            self->displayKick();
+          if (!self->fPower.displayChanged(state)) return;
+          if (state == sm8750display::kOn) __atomic_store_n(&self->fDarkDisplayResume, 0u, __ATOMIC_RELEASE);
+          self->displayKick();
         },
         this,
         onPublished);
@@ -2648,7 +2674,9 @@ void PianoTouch::serve()
     // The power states (TouchPower.h): the system's (setPowerState; a suspend parks the thread in powerStep) and the display's.
     const bool systemOff = __atomic_load_n(&fSystemOff, __ATOMIC_ACQUIRE);
     if (!systemOff && fPower.mode == PowerMode::suspended) fDisplayReadMs = 0;
-    const PowerStep step = fPower.step(systemOff, displayState(now));
+    const int display = displayState(now);
+    __atomic_store_n(&fStatusDisplay, display, __ATOMIC_RELAXED);
+    const PowerStep step = fPower.step(systemOff, display);
     if (step != PowerStep::none) resetStorm(now);
     powerStep(step, mc, now);
     if (step == PowerStep::suspend || step == PowerStep::resume || step == PowerStep::unmute) continue;
@@ -2760,7 +2788,7 @@ void PianoTouch::serve()
         fReadUsSum += us;
         if (us > fReadUsMax) fReadUsMax = us;
         if (rc) ++fReadErrors;
-        result = rc ? FrameResult::invalid : frame(us);
+        result = rc ? FrameResult::invalid : frame(us, mc);
         fRecovery.observed(result);
       }
       if (staleCandidate) {
@@ -2796,6 +2824,7 @@ void PianoTouch::serve()
     if (fQuiet.quiet && !fMatrix->haveReference && matrixSettle(*fMatrix))
       note("matrix: reference of %u frames of type %d (%u x %u), formed once the controller went quiet (TouchMatrix.h matrixSettle)",
            fMatrix->refCount, fMatrix->refType, fMatrix->rows, fMatrix->cols);
+    publishWakeStatus();
     // A clear frame can be followed by controller idle before the tracker has enough misses to finish a normal lift.
     const StallAction stall = fStall.action(liveContact(), pass);
     if (stall != StallAction::none) {
@@ -3033,7 +3062,7 @@ int sysctlTouchNative(struct sysctl_oid *, void *, int, struct sysctl_req *req)
 {
   PianoTouch *t = gTouch;
   if (!t) return ENOENT;
-  char line[1024];
+  char line[1280];
   t->nativeStatus(line, sizeof line);
   int e = SYSCTL_OUT(req, line, strlen(line) + 1);
   if (e || !req->newptr) return e;

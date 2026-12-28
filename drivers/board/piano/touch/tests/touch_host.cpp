@@ -14,6 +14,7 @@
 #include "TouchMatrix.h"
 #include "TouchTrack.h"
 #include "TouchGesture.h"
+#include "TouchNative.h"
 #include "TouchHid.h"
 #include "Se2Bus.h"
 #include "TouchPace.h"
@@ -1049,8 +1050,9 @@ void testRotation()
 struct Spot {
   double x, y, amp = 600, sigma = 0.8;   // panel pixels; the peak's delta; the spread in nodes
 };
+struct LineOffset { bool row; unsigned index; int counts; };
 constexpr double kNodeW = double(kPanelW) / 60, kNodeH = double(kPanelH) / 40;
-static std::vector<uint8_t> scenePacket(uint16_t counter, const std::vector<Spot> &spots, uint8_t type = 1)
+static std::vector<uint8_t> scenePacket(uint16_t counter, const std::vector<Spot> &spots, uint8_t type = 1, LineOffset line = {})
 {
   constexpr uint32_t payload = 5192;
   std::vector<uint8_t> p(payload, 0);
@@ -1068,7 +1070,8 @@ static std::vector<uint8_t> scenePacket(uint16_t counter, const std::vector<Spot
         const double dx = ((c + 0.5) * kNodeW - s.x) / kNodeW, dy = ((r + 0.5) * kNodeH - s.y) / kNodeH;
         v += s.amp * std::exp(-(dx * dx + dy * dy) / (2 * s.sigma * s.sigma));
       }
-      put16(&p[64 + (r * 60 + c) * 2], uint16_t(1000 + int((r * 7 + c * 13 + counter * 5) % 9) - 4 + int(v)));
+      const int offset = (line.row ? r : c) == line.index ? line.counts : 0;
+      put16(&p[64 + (r * 60 + c) * 2], uint16_t(1000 + int((r * 7 + c * 13 + counter * 5) % 9) - 4 + int(v) + offset));
     }
   const uint32_t words = (payload - 20) / 4;
   uint32_t sum = 0;
@@ -1844,12 +1847,562 @@ static void testGestureRotation()
   CHECK(p.noted(GestureKind::dragEnd) == 1 && p.sent.back().r.x > p.sent[0].r.x + 500 && near(p.sent.back().r.y, p.sent[0].r.y, 8));
 }
 
+// Issue #34. Feed the same intact THP packets through the wake gate, tracker
+// and both output models. The real driver selects one output route at a time.
+struct WakePipeline : Pipeline {
+  TouchRearm gate;
+  TouchPower power;
+  NativeRouter native;
+  LineOffset line = {};
+  unsigned good = 0, decoded = 0, resets = 0, updates = 0;
+
+  explicit WakePipeline(bool reload, bool sleep = true)
+  {
+    CHECK(m->haveReference);
+    CHECK(power.step(sleep, 0) == (sleep ? PowerStep::suspend : PowerStep::mute));
+    gate.quiesce();
+    trackerCancel(tr);
+    now += 13 * 60 * 1000;
+    CHECK(power.step(false, 1) == (sleep ? PowerStep::resume : PowerStep::unmute));
+    const MatrixConfig mc = m->cfg;
+    // Same firmware version and geometry in both cases. Only the download differs.
+    if (resetOnRestart(reload, false, m->haveReference, true)) gate.relearn(*m, mc);
+    CHECK(m->haveReference == !reload && gate.wakeReference == reload);
+  }
+
+  void feed(const std::vector<Spot> &spots, unsigned scans = 1, bool oldGate = false)
+  {
+    for (unsigned i = 0; i < scans; ++i) {
+      now += 13;
+      const auto packet = scenePacket(counter++, spots, 1, line);
+      const Feed result = matrixFeed(*m, packet.data(), uint32_t(packet.size()), gate.waiting || trackerLive(tr));
+      CHECK(result == Feed::learning || result == Feed::decoded);
+      ++good;
+      if (result != Feed::decoded || !power.reporting()) continue;
+      ++decoded;
+      if (!oldGate && gate.stale(m->pointCount, now)) {
+        CHECK(m->pointCount && gate.waiting);
+        const MatrixConfig mc = m->cfg;
+        gate.relearn(*m, mc);
+        ++resets;
+      } else if (gate.report(m->pointCount)) {
+        gate.filterSlides(*m, tr);
+        ++updates;
+        update(m->points, m->pointCount);
+        NativeOut out;
+        nativeTrackFrame(native, tr, 0, out);
+      }
+    }
+  }
+
+  void checkReleased() const
+  {
+    CHECK(!trackerLive(tr));
+    for (unsigned i = 0; i < gate.footprintCount; ++i) CHECK(gate.footprints[i].misses == kReferenceSettleFrames);
+  }
+};
+
+static void testWakeDrag(bool reload, bool learned, bool coast)
+{
+  WakePipeline p(reload);
+  const Spot a = finger(nodeX(10), nodeY(10)), b = finger(nodeX(14), nodeY(10));
+  if (learned) p.feed({a}, 180);
+  else p.feed({}, 180);
+  CHECK(!p.gate.waiting && !p.native.reports && !p.gate.footprintCount);
+  if (learned) p.feed({a, b}, 4);
+  else p.feed({b}, 4);
+  CHECK(p.native.downs == 1 && p.native.reports == 4 && p.tr.downs == 1);
+
+  // A lifts on frame 185. B enters the three-node radius and crosses the
+  // original electrode. Equal pressure there cancels the signal for a scan.
+  const uint8_t id = p.tr.t[0].id;
+  for (int x : {13, 13, 13, 12, 12, 11, 10, 9, 8, 7}) {
+    const bool center = x == 10 && learned;
+    const unsigned before = p.native.reports;
+    p.feed({finger(nodeX(x), nodeY(10), center && !coast ? 1000 : 600)});
+    if (center && coast) CHECK(!p.m->pointCount && p.tr.t[0].missed == 1);
+    else CHECK(p.m->pointCount == 1 && p.tr.t[0].matched && !p.tr.t[0].missed);
+    CHECK(p.tr.t[0].id == id && p.native.reports == before + 1 && !p.native.ups && !p.native.cancels);
+  }
+  p.feed({}, 15);
+  CHECK(p.tr.downs == 1 && p.tr.ups == 1 && p.native.downs == 1 && p.native.ups == 1 && !p.native.cancels);
+  CHECK(!p.g.taps && p.g.drags == 1);
+  p.checkReleased();
+}
+
+static void testWakeSlides(bool reload)
+{
+  struct Motion { int x, y, dx, dy; };
+  enum Scenario { slide, simultaneous, longSlide };
+  auto run = [&](Scenario scenario, double step, unsigned hold = 180, Motion path = {10, 10, 1, 0}) {
+    WakePipeline p(reload);
+    const Spot offset = finger(nodeX(path.x), nodeY(path.y));
+    p.feed({offset}, hold);
+    CHECK(p.resets == unsigned(!reload) && !p.gate.waiting);
+    const Spot moved = finger(nodeX(path.x + path.dx * step), nodeY(path.y + path.dy * step));
+    if (scenario == simultaneous) p.feed({moved, finger(nodeX(40), nodeY(25))}, 3);
+    else p.feed({moved}, 3);
+    if (scenario == longSlide)
+      for (double col = 10 + 2 * step; col <= 25; col += step) p.feed({finger(nodeX(col), nodeY(10))});
+    if (scenario != simultaneous && step < 4) CHECK(!trackerLive(p.tr));
+    if (scenario == simultaneous) {
+      CHECK(p.tr.downs == 1 && trackerLive(p.tr) == 1 && p.native.maxFingers == 1);
+      for (const Track &t : p.tr.t)
+        if (t.state == TrackState::active) CHECK(t.x > nodeX(35));
+    }
+    p.feed({}, 15);
+    p.checkReleased();
+    if (step == 4) {
+      CHECK(p.tr.downs == 1 && !p.sent.empty() && p.g.taps == 1 && p.native.downs == 1 && p.native.ups == 1);
+    } else if (scenario != simultaneous) {
+      CHECK(!p.tr.downs && p.sent.empty() && !p.g.taps && !p.native.reports);
+      p.feed({offset}, 5);
+      CHECK(p.tr.downs == 1 && trackerLive(p.tr) == 1 && p.native.downs == 1);
+    }
+  };
+  for (double step : {0.5, 1.0, 2.0, 3.0}) {
+    run(longSlide, step);
+    run(simultaneous, step);
+  }
+
+  // Every clipped side, both axes at corners and four-node controls outside
+  // the continuation radius. Corner diagonals stop at sqrt(8) nodes.
+  const Motion paths[] = {
+    {10, 10, 1, 0},
+    {0, 10, 1, 0}, {59, 10, -1, 0}, {10, 0, 0, 1}, {10, 39, 0, -1},
+    {0, 10, 0, 1}, {59, 10, 0, 1}, {10, 0, 1, 0}, {10, 39, 1, 0},
+    {0, 0, 1, 0}, {59, 0, -1, 0}, {0, 39, 1, 0}, {59, 39, -1, 0},
+    {0, 0, 0, 1}, {59, 0, 0, 1}, {0, 39, 0, -1}, {59, 39, 0, -1},
+  };
+  unsigned slides = 0, controls = 0;
+  for (unsigned hold : {147u, 148u, 150u, 160u, 180u, 240u, 500u}) {
+    for (Motion path : paths)
+      for (double step : {0.5, 1.0, 2.0, 3.0, 4.0}) {
+        run(slide, step, hold, path);
+        if (step == 4) ++controls;
+        else ++slides;
+      }
+    for (Motion path : {Motion{0, 0, 1, 1}, {59, 0, -1, 1}, {0, 39, 1, -1}, {59, 39, -1, -1}})
+      for (double step : {0.5, 1.0, 2.0}) {
+        run(slide, step, hold, path);
+        ++slides;
+      }
+  }
+  CHECK(slides == 560 && controls == 119);
+  std::printf("wake %s: %u slides, %u four-node controls\n", reload ? "reload" : "retained", slides, controls);
+}
+
+static void testWakeCornerSlides(bool reload)
+{
+  for (int x : {0, 59}) for (int y : {0, 39}) {
+    const int dx = x ? -1 : 1, dy = y ? -1 : 1;
+    const Spot corner = finger(nodeX(x), nodeY(y));
+    auto slide = [&](unsigned hold, double u, double v, LineOffset line = {}, double firstStep = 0) {
+      WakePipeline p(reload);
+      p.feed({corner}, hold);
+      if (line.counts) {
+        p.line = line;  // Keep the offset through the slide and lift.
+        p.feed({corner}, 60);
+      }
+      CHECK(p.resets == unsigned(!reload) && !p.gate.waiting && !p.gate.footprintCount);
+      if (firstStep) {
+        // A weak diagonal peak cannot yet start a touch or prove an isolated loss.
+        p.feed({finger(nodeX(x + dx * firstStep), nodeY(y + dy * firstStep))});
+        CHECK(p.m->pointCount == 1 && !p.m->points[0].strong && !p.gate.footprintCount);
+      }
+      const Spot moved = finger(nodeX(x + dx * u), nodeY(y + dy * v));
+      for (unsigned scan = 0; scan < 3; ++scan) {
+        p.feed({moved});
+        const auto &f = p.gate.footprints[0];
+        CHECK(p.gate.footprintCount == 1 && !f.misses && f.row == y && f.col == x);
+        CHECK(f.lastRow == y + (v >= u ? dy : 0) && f.lastCol == x + (u >= v ? dx : 0));
+      }
+      p.feed({}, 15);
+      p.checkReleased();
+      CHECK(!p.tr.downs && !p.native.reports && p.sent.empty() && !p.g.taps);
+    };
+    for (unsigned hold : {147u, 148u, 150u, 160u, 180u, 240u, 500u}) {
+      // The diagonal rises but the stronger edge electrode owns the peak.
+      slide(hold, 0.625, 0.25);
+      slide(hold, 0.25, 0.625);
+      slide(hold, 0.5, 0.15);
+      slide(hold, 0.15, 0.5);
+      // The first strong edge peak can exceed twice the corner loss.
+      slide(hold, 0.47, 0.05);
+      slide(hold, 0.05, 0.47);
+      slide(hold, 0.6, 0.6, {}, 0.3);
+
+      // The diagonal can rise above the noise floor before either edge does.
+      auto ramp = [&](double u, double v, unsigned scans, double amp = 600) {
+        WakePipeline p(reload);
+        auto at = [&](double t) { return finger(nodeX(x + dx * u * t), nodeY(y + dy * v * t), amp); };
+        p.feed({at(0)}, hold);
+        for (unsigned i = 1; i <= scans; ++i) p.feed({at(double(i) / scans)});
+        p.feed({at(1)}, 2);
+        p.feed({}, 15);
+        p.checkReleased();
+        CHECK(!p.tr.downs && !p.native.reports && p.sent.empty() && !p.g.taps);
+      };
+      ramp(0.8, 0.8, 12, 550);
+      ramp(0.6, 0.6, 6);
+      ramp(0.7, 0.7, 8);
+      ramp(0.6, 0.5, 6);
+    }
+    for (int counts : {-240, 240}) {
+      slide(180, 0.5, 0.5, {true, unsigned(y), counts});
+      slide(180, 0.5, 0.5, {false, unsigned(x), counts});
+    }
+  }
+}
+
+static void testWakeLearnedSites()
+{
+  const Spot a = finger(nodeX(10), nodeY(10)), b = finger(nodeX(40), nodeY(25));
+  for (unsigned rest : {7u, 8u, 9u, 20u, 60u, 500u}) {
+    WakePipeline p(true);
+    p.feed({a, b}, 180);
+    p.feed({a}, rest);
+    p.feed({finger(nodeX(11), nodeY(10))}, 3);
+    p.feed({}, 15);
+    CHECK(!p.tr.downs && !p.native.reports && p.sent.empty() && !p.g.taps);
+  }
+  // B's residual is still visible when A moves. A new tap two pitches
+  // from B must be the only contact, then both losses must fade away.
+  {
+    WakePipeline p(true);
+    p.feed({a, b}, 180);
+    p.feed({a}, kReferenceSettleFrames);
+    p.feed({finger(nodeX(11), nodeY(10)), finger(nodeX(42), nodeY(25))}, 3);
+    CHECK(p.m->pointCount == 1 && p.m->points[0].col == 42 && p.native.maxFingers == 1);
+    p.feed({}, 40);
+    CHECK(p.tr.downs == 1 && p.native.ups == 1 && p.g.taps == 1 && !p.gate.footprintCount);
+  }
+  // An unrelated real tap must not disarm discovery for a stationary A.
+  {
+    WakePipeline p(true);
+    p.feed({a}, 180);
+    p.feed({a, b}, 4);
+    p.feed({a}, 20);
+    CHECK(p.tr.downs == 1 && p.native.ups == 1 && p.g.taps == 1);
+    const auto reports = p.native.reports;
+    const auto sent = p.sent.size();
+    p.feed({finger(nodeX(11), nodeY(10))}, 3);
+    p.feed({}, 15);
+    CHECK(p.tr.downs == 1 && p.native.reports == reports && p.sent.size() == sent && p.g.taps == 1);
+  }
+
+  // (x, y) is the actual median site. The stale reset sees a peak two
+  // pitches away. The first probe scan and the final slide are halfway.
+  struct Shift { int x, y, dx, dy; };
+  const Shift shifts[] = {
+    {12, 10, -1, 0}, {8, 10, 1, 0}, {10, 12, 0, -1}, {10, 8, 0, 1},
+    {0, 10, 1, 0}, {59, 10, -1, 0}, {10, 0, 0, 1}, {10, 39, 0, -1},
+    {0, 0, 1, 0}, {59, 0, -1, 0}, {0, 39, 1, 0}, {59, 39, -1, 0},
+    {0, 0, 0, 1}, {59, 0, 0, 1}, {0, 39, 0, -1}, {59, 39, 0, -1},
+  };
+  for (auto [x, y, dx, dy] : shifts) {
+    auto site = [&](double n) { return finger(nodeX(x + n * dx), nodeY(y + n * dy)); };
+    auto run = [&](unsigned hold, double step) {
+      WakePipeline p(false);
+      p.feed({site(2)}, 98);
+      CHECK(p.resets == 1 && !p.m->haveReference);
+      p.feed({site(1)});
+      p.feed({site(0)}, hold);
+      CHECK(p.m->haveReference && !p.gate.waiting);
+      p.feed({site(step)}, 3);
+      p.feed({}, 15);
+      if (step == 4) CHECK(p.tr.downs == 1 && p.native.downs == 1 && p.native.ups == 1 && p.g.taps == 1);
+      else CHECK(!p.tr.downs && !p.native.reports && p.sent.empty() && !p.g.taps);
+    };
+    for (unsigned hold : {49u, 81u, 240u}) run(hold, 1);
+    for (double step : {0.5, 2.0, 3.0, 4.0}) run(81, step);
+  }
+
+  // An entire set of old losses can clear on the very scan a new one
+  // appears. Make the slot available before the tracker sees its peak.
+  {
+    WakePipeline p(true);
+    p.feed({}, kProbeFrames + kRefFrames + 1);
+    Matrix &m = *p.m;
+    for (unsigned i = 0; i < kMaxPoints; ++i) {
+      m.delta[3 * i] = -600;
+      m.delta[m.cols + 3 * i] = -240;
+    }
+    p.gate.filterSlides(m, p.tr);
+    CHECK(p.gate.footprintCount == kMaxPoints);
+    for (unsigned i = 0; i < kMaxPoints; ++i) m.delta[3 * i] = m.delta[m.cols + 3 * i] = 0;
+    m.delta[m.nodes - 1] = -600;
+    m.delta[m.nodes - 1 - m.cols] = -240;
+    m.delta[m.nodes - 2] = 600;
+    m.pointCount = 1;
+    m.points[0].row = 39;
+    m.points[0].col = 58;
+    p.gate.filterSlides(m, p.tr);
+    CHECK(!m.pointCount && p.gate.footprintCount == 1 && p.gate.footprints[0].col == 59);
+  }
+}
+
+static void testWakeFreshContacts(bool reload)
+{
+  struct Motion { int dx, dy; };
+  const Motion paths[] = {{0, 0}, {1, 0}};
+  auto press = [](WakePipeline &p, int x, int y, Motion move, int amplitude = 600, bool partialDrop = false) {
+    const unsigned downs = p.tr.downs + 1;
+    p.feed({finger(nodeX(x), nodeY(y), amplitude)}, 4);
+    CHECK(p.tr.downs == downs && p.native.downs == downs && trackerLive(p.tr) == 1);
+    const bool drag = move.dx || move.dy;
+    if (drag) {
+      const auto reports = p.native.reports;
+      for (int i = 1; i <= 13; ++i) p.feed({finger(nodeX(x + i * move.dx), nodeY(y + i * move.dy))});
+      CHECK(p.native.reports == reports + 13 && p.native.ups == downs - 1);
+    }
+    p.feed({}, 15);
+    CHECK(p.g.taps == downs - unsigned(drag) && p.g.drags == unsigned(drag));
+    CHECK(p.tr.ups == downs && p.native.ups == downs && !p.native.cancels);
+    p.checkReleased();
+    p.feed({}, kReferenceSettleFrames);
+    if (partialDrop) {
+      // The partial drop left more of the spike in the reference. Its tail
+      // still reaches half the threshold here, then fades within two scans.
+      const auto &f = p.gate.footprints[0];
+      const int32_t center = p.m->delta[f.row * p.m->cols + f.col], limit = -lowLevel(p.m->cfg);
+      CHECK(p.gate.footprintCount == 1 && f.misses == kReferenceSettleFrames && center > limit && 2 * center <= limit);
+      p.feed({}, 2);
+    }
+    CHECK(!p.gate.footprintCount);
+  };
+
+  // A re-press hides the retired loss while the reference is frozen. Its
+  // reappearance five scans before a new press must not start a slide.
+  for (Motion move : paths) {
+    WakePipeline p(reload);
+    const Spot a = finger(nodeX(10), nodeY(10));
+    p.feed({a}, 180);
+    p.feed({}, 8);
+    p.checkReleased();
+    p.feed({a}, 4);
+    CHECK(p.gate.footprintCount == 1 && p.gate.footprints[0].misses == kReferenceSettleFrames);
+    p.feed({}, 5);
+    CHECK(p.g.taps == 1 && p.native.downs == 1 && p.native.ups == 1);
+    CHECK(p.gate.footprintCount == 1 && p.gate.footprints[0].misses == kReferenceSettleFrames);
+    press(p, 12, 10, move);
+  }
+
+  // As in testElectrode, a lone spike can adapt into the reference without
+  // ever being a finger. Also try a light diagonal tap at a clipped corner.
+  auto spike = [&](int x, int y, Motion move) {
+    WakePipeline p(reload);
+    if (!reload) p.feed({finger(nodeX(x), nodeY(y))}, 98);
+    p.feed({}, kProbeFrames + kRefFrames + 1);
+    CHECK(p.gate.wakeReference && !p.gate.waiting);
+    p.feed({Spot{nodeX(x), nodeY(y), 320, 0.06}}, 100);
+    p.feed({}, 3);
+    CHECK(!p.native.reports && p.gate.footprintCount == unsigned(x == 0 && y == 0));
+    p.checkReleased();
+    if (x == 0 && y == 0) press(p, 1, 1, move, 240);
+    else press(p, x + 3, y, move);
+  };
+  for (Motion move : paths) {
+    spike(30, 20, move);
+    spike(0, 0, move);
+  }
+
+  // A spike in the wake samples passes the sample vote. Its isolated loss
+  // must already be inert when the first real finger arrives diagonally.
+  for (int x : {0, 59}) for (int y : {0, 39}) {
+    const int col = x ? x - 1 : 1, row = y ? y - 1 : 1;
+    const Motion directions[] = {{0, 0}, {col - x, 0}, {0, row - y}};
+    for (double residual : {0., 230.}) for (int amp : {240, 300}) for (Motion move : directions) {
+      WakePipeline p(reload);
+      p.feed({Spot{nodeX(x), nodeY(y), 320, 0.06}}, 180);
+      CHECK(p.resets == unsigned(!reload) && !p.gate.waiting && !p.gate.footprintCount);
+      // A partial drop from 320 to 230 leaves just a 90-count loss on clear glass.
+      for (unsigned scan = 0; scan < 3; ++scan) {
+        p.feed({Spot{nodeX(x), nodeY(y), residual, 0.06}});
+        const int32_t center = p.m->delta[y * p.m->cols + x], limit = -lowLevel(p.m->cfg);
+        CHECK(!p.m->pointCount && (!residual || (center > limit && 2 * center <= limit)));
+        CHECK(p.gate.footprintCount == 1 && p.gate.footprints[0].misses == kReferenceSettleFrames);
+      }
+      CHECK(!p.native.reports && !p.tr.downs);
+      press(p, col, row, move, amp, residual > 0);
+    }
+    // A real lift depresses the neighbors too. It retires only after
+    // the normal run of unmatched scans, then allows an adjacent tap.
+    WakePipeline lift(reload);
+    lift.feed({finger(nodeX(x), nodeY(y))}, 180);
+    for (unsigned missed = 1; missed <= kReferenceSettleFrames; ++missed) {
+      lift.feed({});
+      CHECK(lift.gate.footprintCount == 1 && lift.gate.footprints[0].misses == missed);
+    }
+    press(lift, col, row, {0, 0}, 300);
+  }
+}
+
+static void testWakeRearm()
+{
+  testWakeLearnedSites();
+  CHECK(resetOnRestart(0, true, true, true));
+  CHECK(resetOnRestart(0, false, false, true));
+  CHECK(resetOnRestart(0, false, true, false));
+  const Spot offset = finger(nodeX(10), nodeY(10)), touch = finger(nodeX(40), nodeY(25));
+  {
+    // A localized DC shift survives common-mode subtraction indefinitely.
+    WakePipeline p(false);
+    p.feed({offset}, 400, true);
+    CHECK(p.good == 400 && p.decoded == p.good && p.m->pointCount && p.gate.waiting && !p.updates);
+  }
+  {
+    WakePipeline p(false, false);
+    p.feed({touch}, 9);
+    CHECK(p.gate.waiting && p.m->pointCount && !p.resets && !p.updates);
+    p.feed({});
+    CHECK(!p.gate.waiting && !p.tr.downs && p.sent.empty() && !p.native.reports);
+    p.feed({touch}, 5);
+    CHECK(p.updates == 5 && p.tr.downs == 1 && trackerLive(p.tr) == 1);
+  }
+  for (bool reload : {false, true}) {
+    WakePipeline p(reload);
+    if (!reload) {
+      p.feed({offset}, 97);  // 96 intervals = 1248 ms
+      CHECK(p.gate.waiting && p.m->pointCount && !p.resets && !p.updates);
+      p.feed({offset});
+      CHECK(p.resets == 1 && !p.m->haveReference);
+    }
+    const unsigned before = p.decoded;
+    p.feed({offset}, kProbeFrames + kRefFrames);
+    CHECK(p.decoded == before && p.gate.waiting && p.m->haveReference && p.m->refCount == kRefFrames);
+    p.feed({offset});
+    CHECK(p.decoded == before + 1 && p.good * 13 < 2000 && p.resets == unsigned(!reload));
+    CHECK(!p.gate.waiting && !p.m->pointCount && !p.updates && !p.tr.downs && p.sent.empty());
+    p.feed({offset, touch}, 5);
+    CHECK(p.updates == 5 && p.tr.downs == 1 && trackerLive(p.tr) == 1);
+
+    WakePipeline uniform(reload);
+    const Spot dc{nodeX(20), nodeY(20), 500, 100000};
+    uniform.feed({dc}, reload ? kProbeFrames + kRefFrames + 1 : 1);
+    CHECK(!uniform.gate.waiting && !uniform.resets && !uniform.m->pointCount);
+    uniform.feed({dc, touch}, 5);
+    CHECK(uniform.tr.downs == 1 && trackerLive(uniform.tr) == 1);
+
+    for (bool fades : {false, true}) {
+      WakePipeline broad(reload);
+      const Spot drift{nodeX(20), nodeY(20), 500, 4.0};
+      broad.feed({drift}, 147);
+      CHECK(broad.resets == unsigned(!reload) && !broad.gate.waiting && broad.good * 13 < 2000 && !broad.tr.downs);
+      if (fades) broad.feed({finger(nodeX(21), nodeY(20), 1000)}, 5);
+      else broad.feed({drift, finger(nodeX(21), nodeY(20))}, 5);
+      CHECK(broad.tr.downs == 1 && trackerLive(broad.tr) == 1);
+    }
+    testWakeFreshContacts(reload);
+    testWakeDrag(reload, true, false);
+    testWakeDrag(reload, true, true);
+    // Both peaks are inside the tracker's gate. Only B owns a live track
+    // when A starts moving, even when A has the stronger peak.
+    WakePipeline nearby(reload);
+    const Spot second = finger(nodeX(14), nodeY(10), 450);
+    nearby.feed({offset}, 180);
+    nearby.feed({offset, second}, 4);
+    nearby.feed({finger(nodeX(8), nodeY(10)), second}, 3);
+    CHECK(nearby.tr.downs == 1 && nearby.native.maxFingers == 1 && nearby.native.reports == 7);
+    CHECK(nearby.m->pointCount == 1 && nearby.m->points[0].col == 14 && !nearby.tr.t[0].missed);
+    testWakeSlides(reload);
+    testWakeCornerSlides(reload);
+  }
+  testWakeDrag(true, false, false);
+  {
+    // A bare lift has no positive peak to start a track or a slide.
+    WakePipeline lift(true);
+    lift.feed({offset}, 500);
+    lift.feed({}, kReferenceSettleFrames);
+    lift.checkReleased();
+    CHECK(!lift.native.reports);
+    lift.feed({finger(nodeX(12), nodeY(10))}, 4);
+    CHECK(lift.native.downs == 1 && lift.tr.downs == 1);
+  }
+  {
+    WakePipeline clean(true);
+    clean.feed({}, kProbeFrames + kRefFrames + 1);
+    unsigned taps = 0;
+    for (int y = 0; y < 40; ++y)
+      for (int x = 0; x < 60; ++x) {
+        clean.feed({finger(nodeX(x), nodeY(y))}, 4);
+        clean.feed({}, 15);
+        ++taps;
+        CHECK(clean.tr.downs == taps && clean.g.taps == taps && clean.native.downs == taps && clean.native.ups == taps);
+        CHECK(!clean.gate.footprintCount);
+      }
+    CHECK(taps == 2400);
+    std::printf("wake reload: %u clean taps\n", taps);
+  }
+
+  // At the corner clip the depression search to the matrix. Include distance
+  // squared 9 but leave a new contact at distance squared 10 alone.
+  Pipeline edge;
+  Matrix &m = *edge.m;
+  TouchRearm guard;
+  guard.wakeReference = true;
+  m.delta[0] = -lowLevel(m.cfg);
+  m.delta[m.cols] = -kCoordinateReduce;
+  m.pointCount = 1;
+  m.points[0].col = 3;
+  m.points[0].row = 0;
+  guard.filterSlides(m, edge.tr);
+  CHECK(m.pointCount == 1 && guard.footprintCount == 1 && guard.footprints[0].misses == kReferenceSettleFrames);
+  m.delta[0] = -lowLevel(m.cfg) / 2;
+  CHECK(TouchRearm::depressed(m, guard.footprints[0]));
+  ++m.delta[0];
+  CHECK(!TouchRearm::depressed(m, guard.footprints[0]));
+  m.delta[0] = m.delta[m.cols] = 0;
+  guard.filterSlides(m, edge.tr);
+  CHECK(!guard.footprintCount);
+  m.delta[0] = -lowLevel(m.cfg);
+  m.delta[m.cols] = -60;
+  m.points[0].row = 1;
+  guard.filterSlides(m, edge.tr);
+  CHECK(m.pointCount == 1);
+  m.points[0].row = 0;
+  guard.filterSlides(m, edge.tr);
+  CHECK(m.pointCount == 0);
+
+  // A weak depression alone cannot suppress an independent contact. The
+  // adjacent negative sample must be on the edge perpendicular to motion.
+  m.delta[0] = -107;
+  m.delta[1] = 0;
+  m.delta[m.cols] = 0;
+  m.pointCount = 1;
+  m.points[0].col = 1;
+  CHECK(!TouchRearm::depressed(m, {}));
+  m.delta[m.cols] = -45;
+  CHECK(TouchRearm::depressed(m, {}));
+  m.points[0].col = 2;
+  CHECK(!TouchRearm::depressed(m, {}));
+
+  // Check retention directly so rediscovery on the same scan cannot hide a dropped slide.
+  m.delta[m.cols] = 0;
+  m.delta[1] = m.points[0].peak = m.cfg.threshold;
+  m.points[0].col = 1;
+  m.points[0].strong = true;
+  m.points[0].area = 2;
+  m.delta[m.cols + 1] = lowLevel(m.cfg);
+  CHECK(TouchRearm::depressed(m, {}));
+  m.delta[m.cols + 1] = kCoordinateReduce;
+  CHECK(!TouchRearm::depressed(m, {}));
+
+  TouchRearm sparse;
+  sparse.quiesce();
+  for (unsigned i = 0; i < 7; ++i) CHECK(!sparse.stale(1, i * 500));
+  sparse.quiesce();  // A new mute discards the previous partial window.
+  for (unsigned i = 0; i < 7; ++i) CHECK(!sparse.stale(1, 5000 + i * 500));
+  CHECK(sparse.stale(1, 8500) && sparse.waiting);
+}
+
 // The power states (TouchPower.h): the display off mutes (frames still read, slowly), the system off suspends (no frames) from
 // either, resume returns to what the display is; an unknown display counts as on; piano-touch-display=0 ignores it. The restart
 // plan: kept, go on; lost, at most two downloads per recovery pass.
 static void testPower()
 {
   TouchPower p;
+  CHECK(p.displayChanged(0) && p.displayChanged(1) && !p.displayChanged(-1));
   CHECK(p.step(false, -1) == PowerStep::none && p.reporting() && p.reading());
   CHECK(p.step(false, 1) == PowerStep::none);
   CHECK(p.step(false, 0) == PowerStep::mute && p.muted() && !p.reporting() && p.reading());
@@ -1862,6 +2415,7 @@ static void testPower()
   CHECK(p.suspends == 2 && p.resumes == 2 && p.mutes == 1 && p.unmutes == 1);
   TouchPower q;
   q.followDisplay = false;
+  CHECK(!q.displayChanged(0) && !q.displayChanged(1));
   CHECK(q.step(false, 0) == PowerStep::none && q.reporting() && q.step(true, 0) == PowerStep::suspend && q.step(false, 0) == PowerStep::resume &&
         q.reporting());
   CHECK(q.step(false, 1, true) == PowerStep::mute && !q.reporting());  // the M5a hold overrides the reporting policy
@@ -2654,6 +3208,7 @@ int main(int argc, char **argv)
   testGestureRotation();
   testBurstHold();
   testPower();
+  testWakeRearm();
   testCorruptFramesDuringContact();
   testSilentContactStall();
   testClock();
