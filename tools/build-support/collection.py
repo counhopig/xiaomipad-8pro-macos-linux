@@ -396,14 +396,16 @@ def main():
             specs[index].write_text(json.dumps(bluetooth))
         # Stamp every locally linked descriptor, including codeless bundles.
         identity = runpy.run_path('/project/tools/project_identity.py')
+        # The native linker embeds this version in kmod_info before the prelink plist hook runs.
+        version = identity['bundle_version']()
         descriptors = [json.loads(path.read_text()) for path in specs]
         identifiers = {spec['bundle'] for spec in descriptors}
         for index, spec in enumerate(descriptors):
             spec['copyright'] = copyrights[spec['bundle']]['copyright']
-            spec['version'] = identity['version']()
+            spec['version'] = version
             for dependency in spec.get('libraries', {}):
                 if dependency in identifiers:
-                    spec['libraries'][dependency] = identity['version']()
+                    spec['libraries'][dependency] = version
             specs[index] = staging / (spec['name'] + '.json')
             specs[index].write_text(json.dumps(spec))
         evict(normalized, kernel, keep, descriptors)

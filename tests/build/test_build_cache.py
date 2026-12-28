@@ -1451,6 +1451,43 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         source.write_text(source.read_text() + '\n')
         self.assertNotEqual(rot['version'](), r0)
 
+    def test_project_bundle_version(self):
+        convert = runpy.run_path(str(REPO / 'tools/project_identity.py'))['bundle_version']
+        for release, expected in (('1.4.0', '1.4.0'), ('0.0.0', '0.0.0'),
+                                  ('2.0.0-rc1', '2.0.0fc1'), ('2.0.0-beta22', '2.0.0b22'),
+                                  ('2.0.0-alpha1', '2.0.0a1'), ('2.0.0-dev3', '2.0.0d3'),
+                                  ('9999.9999.9999-rc255', '9999.9999.9999fc255')):
+            with self.subTest(release=release):
+                self.assertEqual(convert(release), expected)
+        for bad in ('2.0.0-rc0', '2.0.0-rc256', '2.0.0-dev1000', '10000.0.0', '0.10000.0', '0.0.10000',
+                    '2.0.0-rc', '2.0.0-rc.1', '2.0.0-preview1', '2.0.0fc1', '2.0.0+build', 'v2.0.0',
+                    '02.0.0', '2.0.0-alpha01', '2.0', '2.0.0\n', '2.0.０', '', 1):
+            with self.subTest(bad=bad):
+                self.assertRaises(ValueError, convert, bad)
+
+    def test_candidate_bundle_and_kext_dependencies_keep_the_public_identity(self):
+        identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
+        descriptor = {'copyright': ''}
+        driver = dict(CFBundleIdentifier='driver', OSBundleCompatibleVersion='1.0.0',
+                      OSBundleLibraries={'helper': '1.0.0', 'apple': '9.0'})
+        helper = dict(CFBundleIdentifier='helper')
+        external = dict(CFBundleIdentifier='apple', CFBundleVersion='9.0', OSBundleLibraries={'driver': '1.0.0'})
+        with patch.dict(identity['version'].__globals__, version=lambda: '2.0.0-rc1', revision=lambda: 'abc'):
+            self.assertEqual(identity['bundle_version'](), '2.0.0fc1')
+            app = identity['bundle']({}, descriptor)
+            identity['kext_entries']([driver, helper, external], dict(driver=descriptor, helper=descriptor))
+            self.assertEqual(identity['firmware']()['system-firmware-version'], identity['NAME'] + ' 2.0.0-rc1 (abc)')
+            staged = identity['stage'](self.root / 'candidate') / 'VERSION'
+            self.assertEqual(staged.read_text().splitlines()[0], '2.0.0-rc1')
+        for info in (app, driver, helper):
+            self.assertEqual(info['CFBundleVersion'], '2.0.0fc1')
+            self.assertEqual(info['CFBundleShortVersionString'], '2.0.0-rc1')
+        self.assertEqual(driver['OSBundleCompatibleVersion'], '2.0.0fc1')
+        self.assertNotIn('OSBundleCompatibleVersion', helper)
+        self.assertEqual(driver['OSBundleLibraries'], {'helper': '2.0.0fc1', 'apple': '9.0'})
+        self.assertEqual(external, dict(CFBundleIdentifier='apple', CFBundleVersion='9.0',
+                                        OSBundleLibraries={'driver': '2.0.0fc1'}))
+
     def test_project_identity_version_is_date_stable(self):
         identity = runpy.run_path(str(REPO / 'tools/project_identity.py'))
         d1 = self.root / 'id1'

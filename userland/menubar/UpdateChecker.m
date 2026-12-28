@@ -199,7 +199,7 @@ static NSString *versionString(const ChangelogSection *section) {
     if (doc->current != SIZE_MAX) _current = versionString(&doc->sections[doc->current]);
     NSMutableArray<NSNumber *> *release = [NSMutableArray array], *history = [NSMutableArray array];
     uint32_t installed[3];
-    BOOL valid = piano_version_parse(local.UTF8String, installed);
+    BOOL valid = piano_installed_version(local.UTF8String, installed, NULL);
     for (size_t i = 0; i < doc->count; ++i) {
         const ChangelogSection *part = &doc->sections[i];
         if (part->eligible && (i == doc->latest || (valid && version_compare(part->version, installed) >= 0)))

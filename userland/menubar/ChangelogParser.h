@@ -418,7 +418,8 @@ static inline ChangelogResult changelog_index(ChangelogDocument *doc, const char
     if (doc->count && doc->sections[doc->count - 1].eligible && !bodyVisible) return ChangelogIncomplete;
     if (!doc->count) return ChangelogInvalid;
     uint32_t installed[3];
-    bool parsed = piano_version_parse(local, installed);
+    bool candidate;
+    bool parsed = piano_installed_version(local, installed, &candidate);
     for (size_t i = 0; i < doc->count; ++i) {
         ChangelogSection *part = &doc->sections[i];
         if (!part->eligible) continue;
@@ -428,13 +429,15 @@ static inline ChangelogResult changelog_index(ChangelogDocument *doc, const char
         ++doc->eligibleCount;
         if (doc->latest == SIZE_MAX || version_compare(part->version, doc->sections[doc->latest].version) > 0)
             doc->latest = i;
-        if (parsed && !version_compare(part->version, installed)) doc->current = i;
+        if (parsed && !candidate && !version_compare(part->version, installed)) doc->current = i;
     }
     if (!parsed) doc->comparison = InvalidLocalVersion;
     else if (!doc->eligibleCount) doc->comparison = NoEligibleReleases;
     else {
         int cmp = version_compare(installed, doc->sections[doc->latest].version);
-        doc->comparison = cmp > 0 ? InstalledAhead : doc->current == SIZE_MAX ? MissingCurrent :
+        /* A candidate is earlier than the matching final, and has no eligible current section. */
+        doc->comparison = cmp > 0 ? InstalledAhead : candidate ? NewerAvailable :
+                          doc->current == SIZE_MAX ? MissingCurrent :
                           cmp < 0 ? NewerAvailable : UpToDate;
     }
     return ChangelogOK;

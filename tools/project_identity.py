@@ -3,6 +3,7 @@
 from datetime import datetime, timezone
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tomllib
@@ -40,6 +41,28 @@ def version():
     return (ROOT / 'VERSION').read_text().strip()
 
 
+def version_parts(v):
+    """Validate the project spelling within XNU's OSKextParseVersionString bounds."""
+    component = r'(?:0|[1-9][0-9]{0,3})'
+    pattern = rf'({component}\.{component}\.{component})' r'(?:-(dev|alpha|beta|rc)([1-9][0-9]{0,2}))?'
+    match = re.fullmatch(pattern, v) if isinstance(v, str) else None
+    if not match:
+        raise ValueError(f'Invalid project version: {v!r}')
+    number = int(match[3] or 0)
+    if number > 255:
+        raise ValueError(f'Invalid project version stage: {v!r}')
+    return match[1], match[2], number
+
+
+def bundle_version(v=None):
+    """Use XNU stage suffixes only for bundle versions and their dependencies."""
+    core, stage, number = version_parts(version() if v is None else v)
+    if stage is None:
+        return core
+    suffix = {'dev': 'd', 'alpha': 'a', 'beta': 'b', 'rc': 'fc'}[stage]
+    return f'{core}{suffix}{number}'
+
+
 def revision():
     # The builder passes the revision into its containers, which cannot read a worktree's git directory.
     return os.environ.get('PROJECT_REVISION') or subprocess.check_output(
@@ -61,22 +84,25 @@ def bundle(info, descriptor):
     authors = descriptor['copyright']
     if not isinstance(authors, str):
         raise ValueError('Bundle copyright must be a string')
-    info['CFBundleVersion'] = info['CFBundleShortVersionString'] = version()
+    release = version()
+    info['CFBundleVersion'] = bundle_version(release)
+    info['CFBundleShortVersionString'] = release
     prefix = f'{authors}; ' if authors else ''
     info['NSHumanReadableCopyright'] = prefix + f'Copyright © 2026 counhopig; upstream yzddmr6 & lenzhang · github.com/{OWNER}/{NAME}'
     return info
 
 
 def kext_entries(entries, descriptors):
+    compatible = bundle_version()
     for entry in entries:
         identifier = entry.get('CFBundleIdentifier')
         if identifier in descriptors:
             bundle(entry, descriptors[identifier])
             if 'OSBundleCompatibleVersion' in entry:
-                entry['OSBundleCompatibleVersion'] = version()
+                entry['OSBundleCompatibleVersion'] = compatible
         for dependency in entry.get('OSBundleLibraries', {}):
             if dependency in descriptors:
-                entry['OSBundleLibraries'][dependency] = version()
+                entry['OSBundleLibraries'][dependency] = compatible
 
 
 def stage(directory):

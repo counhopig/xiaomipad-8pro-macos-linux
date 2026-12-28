@@ -64,6 +64,7 @@ REGIONS = {
 ASSEMBLY = REPO / 'tools/build-support/tablet.py'
 RELEASE = Path('/opt/installer/release.json')
 DESKTOP = runpy.run_path(str(REPO / 'tools/build-support/desktop.py'))
+version_parts = runpy.run_path(str(REPO / 'tools/project_identity.py'))['version_parts']
 
 
 def recipe(region, user=DESKTOP['DEFAULT_USER'], password=DESKTOP['DEFAULT_PASSWORD']):
@@ -75,9 +76,12 @@ def recipe(region, user=DESKTOP['DEFAULT_USER'], password=DESKTOP['DEFAULT_PASSW
 
 
 def parse_version(text):
-    """Parse a release tag or version string ('v0.16.0' or '0.16.0') into (major, minor, patch), or None."""
-    match = re.fullmatch(r'v?(\d+)\.(\d+)\.(\d+)', (text or '').strip())
-    return tuple(int(part) for part in match.groups()) if match else None
+    """Order an installed candidate below its final release and above older releases."""
+    try:
+        core, stage, number = version_parts(text)
+    except ValueError:
+        return None
+    return (*map(int, core.split('.')), ('dev', 'alpha', 'beta', 'rc', None).index(stage), number)
 
 
 def release_bytes(url, limit):
@@ -113,6 +117,8 @@ def release_files(raw, pin, version):
 
 def latest_release(releases_url=RELEASES_API, *, version=None):
     """Pin both assets to GitHub's HTTPS release metadata, independently of the downloaded manifest."""
+    if version is not None:
+        need(parse_version(version), 'Invalid installer version')
     url = f'{releases_url}/tags/v{version}' if version else releases_url
     entries = json.loads(release_bytes(url, 4 * MIB))
     if version:
@@ -122,8 +128,13 @@ def latest_release(releases_url=RELEASES_API, *, version=None):
         if not isinstance(entry, dict) or entry.get('draft'):
             continue
         tag = entry.get('tag_name') or ''
-        parsed = parse_version(tag)
-        if not parsed or tag != 'v' + '.'.join(map(str, parsed)) or (version and tag != 'v' + version):
+        if not isinstance(tag, str) or not tag.startswith('v'):
+            continue
+        # Fresh installs fetch their own exact tag. Update discovery offers only stable releases.
+        if version is None and (entry.get('prerelease') or '-' in tag):
+            continue
+        parsed = parse_version(tag[1:])
+        if not parsed or (version and tag != 'v' + version):
             continue
         assets = entry.get('assets') or []
         by_name = {a.get('name'): a for a in assets if isinstance(a, dict)}

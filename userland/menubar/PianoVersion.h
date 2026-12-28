@@ -5,21 +5,49 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
 
-static inline bool piano_version_parse(const char *s, uint32_t out[3]) {
-    if (!s || !out) return false;
+static inline const char *piano_version_core(const char *s, uint32_t out[3], bool candidate) {
+    if (!s || !out) return NULL;
     if (*s == 'v' || *s == 'V') ++s;
     for (int i = 0; i < 3; ++i) {
-        if (*s < '0' || *s > '9') return false;
+        if (*s < '0' || *s > '9') return NULL;
+        if (candidate && *s == '0' && s[1] >= '0' && s[1] <= '9') return NULL;
         uint64_t v = 0;
         while (*s >= '0' && *s <= '9') {
             v = v * 10u + (uint64_t)(*s++ - '0');
-            if (v > UINT32_MAX) return false;
+            if (v > (candidate ? 9999u : UINT32_MAX)) return NULL;
         }
         out[i] = (uint32_t)v;
-        if (i < 2 && *s++ != '.') return false;
+        if (i < 2 && *s++ != '.') return NULL;
     }
-    return *s == '\0';
+    return s;
+}
+
+static inline bool piano_version_parse(const char *s, uint32_t out[3]) {
+    const char *end = piano_version_core(s, out, false);
+    return end && !*end;
+}
+
+/* Only the installed bundle can be a candidate. Keep release headings stable-only. */
+static inline bool piano_installed_version(const char *s, uint32_t out[3], bool *candidate) {
+    bool prerelease = s && strchr(s, '-');
+    if (candidate) *candidate = prerelease;
+    if (!prerelease) return piano_version_parse(s, out);
+    const char *p = piano_version_core(s, out, true);
+    if (!p || *p++ != '-') return false;
+    if (!strncmp(p, "rc", 2)) p += 2;
+    else if (!strncmp(p, "beta", 4)) p += 4;
+    else if (!strncmp(p, "alpha", 5)) p += 5;
+    else if (!strncmp(p, "dev", 3)) p += 3;
+    else return false;
+    if (*p < '1' || *p > '9') return false;
+    unsigned stage = 0;
+    while (*p >= '0' && *p <= '9') {
+        stage = stage * 10 + (unsigned)(*p++ - '0');
+        if (stage > 255) return false;
+    }
+    return *p == '\0';
 }
 
 static inline int version_compare(const uint32_t a[3], const uint32_t b[3]) {

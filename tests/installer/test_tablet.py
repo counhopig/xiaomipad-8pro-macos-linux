@@ -458,8 +458,7 @@ class Tablet(unittest.TestCase):
             self.assertRaisesRegex(ValueError, 'host tools/install', self.app.update)
             apply.assert_not_called()
 
-    def environment_release(self):
-        version = (REPO / 'VERSION').read_text().strip()
+    def environment_release(self, version):
         image, initrd = b'sealed-fixture', b'initrd'
         cmdline = f'piano.installer=1 piano.initrd_sha256={sha(initrd)}\n'.encode()
         files = {'installer.img': image, 'Image': b'kernel', 'initramfs.img': initrd,
@@ -471,8 +470,32 @@ class Tablet(unittest.TestCase):
                                      (tablet.RELEASE_MANIFEST, raw)]]
         return dict(tag_name='v' + version, assets=assets), raw, files
 
+    def test_candidate_requires_an_exact_tag_and_stays_out_of_update_discovery(self):
+        version = '2.0.0-rc1'
+        entry, raw, _ = self.environment_release(version)
+        entry['prerelease'] = True
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps(entry).encode(), raw]) as fetch:
+            self.assertEqual(tablet.latest_release(version=version)['version'], version)
+            self.assertEqual(fetch.call_args_list[0].args[0], tablet.RELEASES_API + '/tags/v' + version)
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps(entry).encode(), raw + b' ']):
+            self.assertRaisesRegex(ValueError, 'digest', tablet.latest_release, version=version)
+        stable, manifest, _ = self.environment_release('1.4.0')
+        preview, _, _ = self.environment_release('2.0.0')
+        entries = [entry, dict(entry, prerelease=False), dict(preview, prerelease=True), stable]
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps(entries).encode(), manifest]):
+            self.assertEqual(tablet.latest_release()['version'], '1.4.0')
+        for bad in (dict(entry, draft=True), stable):
+            with patch.object(tablet, 'release_bytes', return_value=json.dumps(bad).encode()):
+                self.assertIsNone(tablet.latest_release(version=version))
+        with patch.object(tablet, 'release_bytes') as fetch:
+            self.assertRaises(ValueError, tablet.latest_release, version='2.0.0-rc256')
+            fetch.assert_not_called()
+        versions = ['1.4.0', '2.0.0-dev1', '2.0.0-alpha2', '2.0.0-beta3', version, '2.0.0-rc10', '2.0.0']
+        for a, b in zip(versions, versions[1:]):
+            self.assertLess(tablet.parse_version(a), tablet.parse_version(b))
+
     def test_release_must_authenticate_the_manifest_and_image(self):
-        entry, raw, files = self.environment_release()
+        entry, raw, files = self.environment_release('1.4.0')
         version = entry['tag_name'][1:]
         with patch.object(tablet, 'release_bytes', side_effect=[json.dumps([entry]).encode(), raw]):
             selected = tablet.latest_release()
@@ -496,10 +519,10 @@ class Tablet(unittest.TestCase):
                 self.assertIsNone(tablet.latest_release())
 
     def test_helper_invocation_and_confirmation_only_after_matching_efi_boot(self):
-        entry, raw, files = self.environment_release()
+        entry, raw, files = self.environment_release((REPO / 'VERSION').read_text().strip())
         pin, version = sha(raw), entry['tag_name'][1:]
-        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps([entry]).encode(), raw]):
-            self.app.target_release = tablet.latest_release()
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps(entry).encode(), raw]):
+            self.app.target_release = tablet.latest_release(version=version)
         self.app.current = {'boot_a': dict(bytes=len(files['installer.img']))}
         self.app.existing = 'macos'
         esp = self.root / 'esp'

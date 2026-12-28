@@ -32,10 +32,16 @@ static void real_file(const char *name, ChangelogDocument *doc) {
     assert(doc->current != SIZE_MAX);
     size_t newer = 0;
     bool release = false, patch = false;
+    const char *rc = strstr(doc->text, "\n## 2.0.0-rc1\n");
+    bool history = false;
     for (size_t i = 0; i < doc->count; ++i) {
         const ChangelogSection *s = &doc->sections[i];
         assert(s->heading.end + 1 == s->body.start);
         assert(s->body.end == (i + 1 < doc->count ? doc->sections[i + 1].heading.start : doc->length));
+        if (rc && doc->text + s->heading.start == rc + 1) {
+            assert(!s->eligible && s->body.end > s->body.start);
+            history = true;
+        }
         if (!s->eligible) continue;
         assert(s->version[0] >= 1);
         if (version_compare(s->version, doc->sections[doc->current].version) <= 0) continue;
@@ -44,13 +50,32 @@ static void real_file(const char *name, ChangelogDocument *doc) {
         if (!version_compare(s->version, (uint32_t[]){1,3,3})) patch = true;
     }
     assert(newer >= 2 && release && patch);
+    assert(!rc || history);
     assert(!doc->sections[doc->count - 1].eligible);
     if (doc->eligibleCount == 8) {
-        assert(newer == 2 && doc->latest == 0 && doc->current == 2);
+        assert(newer == 2 && !version_compare(doc->sections[doc->latest].version, (uint32_t[]){1,4,0}));
         parse(doc, source, "1.4.0", UpToDate);
+        assert(doc->latest == doc->current);
+        parse(doc, source, "2.0.0-rc1", InstalledAhead);
         parse(doc, source, "2.0.0", InstalledAhead);
     }
     free(source);
+}
+
+static void candidates(void) {
+    const char *preview = "## 2.0.0-rc1\npreview\n## 1.4.0\nstable\n";
+    parse(&a, preview, "1.4.0", UpToDate);
+    assert(a.count == 2 && a.eligibleCount == 1 && !a.sections[0].eligible && a.current == 1 && a.latest == 1);
+    parse(&a, preview, "2.0.0-rc1", InstalledAhead);
+    const char *final = "## 2.0.0\nfinal\n## 2.0.0-rc1\npreview\n## 1.4.0\nstable\n";
+    const char *versions[] = {"2.0.0-dev1", "2.0.0-alpha3", "2.0.0-beta10", "2.0.0-rc255"};
+    for (size_t i = 0; i < sizeof(versions)/sizeof(*versions); ++i) {
+        parse(&a, final, versions[i], NewerAvailable);
+        assert(a.current == SIZE_MAX && a.latest == 0 && a.eligibleCount == 2);
+    }
+    const char *bad[] = {"2.0.0-rc", "2.0.0-rc0", "2.0.0-rc256", "2.0.0-rc1x",
+                         "2.0.0-other1", "10000.0.0-dev1", "02.0.0-rc1", "2.0.0-rc01"};
+    for (size_t i = 0; i < sizeof(bad)/sizeof(*bad); ++i) parse(&a, preview, bad[i], InvalidLocalVersion);
 }
 
 static void blocks(void) {
@@ -344,6 +369,7 @@ int main(void) {
     real_file("CHANGELOG.en.md", &b);
     bool partial;
     assert(changelog_select(&a, &b, &partial) == &a && !partial);
+    candidates();
     blocks();
     atx_and_stability();
     paragraph_boundaries();

@@ -228,6 +228,18 @@ class Server(unittest.TestCase):
             self.action('mode', value='update')
         self.assertEqual(self.server.screen, 'confirm')
 
+    def test_candidate_waits_for_its_final_instead_of_offering_a_downgrade(self):
+        self.probe.modes.return_value = ['update-installer']
+        self.server.release['version'] = '2.0.0-rc1'
+        self.server.checking = threading.current_thread()
+        self.server.checked({'version': '1.4.0'}, None)
+        self.assertEqual(self.sent[-1]['update_check']['state'], 'up_to_date')
+        self.server.checking = threading.current_thread()
+        with patch.object(tablet, 'SELF_IMAGE', Path(__file__)):
+            self.server.checked({'version': '2.0.0'}, None)
+        self.assertEqual(self.sent[-1]['screen'], 'confirm')
+        self.assertEqual(self.sent[-1]['target_version'], '2.0.0')
+
     def test_obsolete_release_check_cannot_replace_progress(self):
         self.server.checking = None
         self.server.send(dict(screen='progress', steps=[]))
