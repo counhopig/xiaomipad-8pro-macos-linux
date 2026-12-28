@@ -24,20 +24,26 @@ LOCK = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
 
 
 class Hardware(unittest.TestCase):
+    rtc_modules = ['nvmem_qcom-spmi-sdam.ko', 'autoload/02-nvmem-reboot-mode.ko', 'rtc-pm8xxx.ko']
+
     def display_harness(self, root, initial):
         init = (REPO / 'boot/installer/init').read_text()
-        setup = init[init.index('if [ -x /bin/installer-setup ]'):init.index('# The host installer')]
+        setup = init.split('>"$g/UDC"\n', 1)[1].split('# The host installer', 1)[0]
         setup = (setup.replace('/bin/installer-setup', './installer-setup').replace('/run/', './')
+                 .replace('/sys/class/rtc/rtc0/since_epoch', 'since_epoch')
                  .replace('/sys/class/graphics/fb0/name', 'name').replace('/dev/fb0', 'fb0'))
         # Block the first insmod until PID 1 can serve ACM. Simulate fb0 disappearing during takeover.
         os.mkfifo(root / 'acm')
         for name in ('firmware-tmpfs', 'disk-protected', 'waits', 'installer-setup', 'setsid'):
             (root / name).touch(mode=0o700)
         (root / 'name').write_text(initial + '\n')
+        (root / 'since_epoch').write_text('0\n')
         (root / 'fb0').symlink_to('/dev/null')
         return init.split('mount -t proc')[0] + '''
 PATH=.:$PATH
+CLOCK_FLOOR=1798436078
 exec 3<>acm
+date() { echo "date $*" >> modules; }
 insmod() {
     [ -f modules ] || read -r ready <&3
     echo "$1" >> modules
@@ -45,6 +51,10 @@ insmod() {
 }
 sleep() {
     echo "$1" >> waits
+    if [ ! -f since_epoch ]; then
+        if [ "$fault" = delayed ] && [ "$i" = 19 ]; then echo 1798436078 >since_epoch; fi
+        return
+    fi
     if [ "$i" = 49 ] && [ "$fault" != mux ]; then
         rm name fb0
     elif [ "$fault" = early ]; then
@@ -52,6 +62,44 @@ sleep() {
     fi
 }
 ''' + setup + '\n[ -n "$!" ] || exit 1\necho ready >&3\nwait "$!"\n'
+
+    def test_rtc_probe_before_setup(self):
+        self.assertEqual([Path(pin['member']).name for pin in LOCK['rtc']],
+                         ['nvmem_qcom-spmi-sdam.ko', 'rtc-pm8xxx.ko'])
+        self.assertIn('date', BUILD['APPLETS'])
+        for value, sync in [('1798436078', True), ('4102444799', True), ('4102444800', False),
+                            ('1798436077', False), ('0', False), ('bad', False), ('missing', False), ('delayed', True)]:
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                harness = self.display_harness(root, 'msmdrmfb')
+                (root / 'setsid').write_text('#!/bin/sh\necho "$1"\n')
+                rtc = root / 'since_epoch'
+                wait = value in ('missing', 'delayed')
+                if wait:
+                    rtc.unlink()
+                else:
+                    rtc.write_text(value + '\n')
+                subprocess.run(['sh', '-c', harness], cwd=root, timeout=5, check=True, env=dict(fault=value))
+                expected = ['/lib/modules/' + name for name in self.rtc_modules]
+                if sync:
+                    expected.append('date -u -s @' + ('1798436078' if wait else value))
+                calls = (root / 'modules').read_text().splitlines()
+                self.assertEqual(calls[:len(expected) + 1], expected + ['/lib/modules/qcom-vadc-common.ko'])
+                self.assertEqual((root / 'waits').read_text().splitlines(), ['0.1'] * (20 if wait else 0))
+                self.assertIn('installer-setup', (root / 'installer-setup.log').read_text())
+
+    def test_recovery_keeps_fastboot_without_setup_log(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        harness = self.display_harness(root, 'msmdrmfb').replace('/lib/modules/autoload/', 'autoload/')
+        (root / 'installer-setup').unlink()
+        (root / 'autoload').mkdir()
+        pair = ['autoload/01-nvmem_qcom-spmi-sdam.ko', 'autoload/02-nvmem-reboot-mode.ko']
+        for name in pair:
+            (root / name).touch()
+        subprocess.run(['sh', '-c', harness], cwd=root, timeout=5, check=True)
+        self.assertEqual((root / 'modules').read_text().splitlines(), pair)
+        self.assertFalse((root / 'installer-setup.log').exists())
+        self.assertEqual((root / 'waits').read_text(), '')
 
     def test_display_handover_and_private_fallback(self):
         for initial, final, polls in (('msmdrmfb', 'msmdrmfb', 0), ('simpledrmdrmfb', 'msm-kmsdrmfb', 2),
@@ -62,7 +110,9 @@ sleep() {
                 (root / 'setsid').write_text('#!/bin/sh\necho "$1 $(cat name)"\necho diagnostic >&2\n')
                 subprocess.run(['sh', '-c', harness], cwd=root, timeout=5, check=True,
                                env=dict(final=final, fault='mux' if polls == 50 else 'early'))
-                modules = [Path(p).stem for p in (root / 'modules').read_text().splitlines()]
+                calls = (root / 'modules').read_text().splitlines()
+                self.assertEqual(calls[:3], ['/lib/modules/' + name for name in self.rtc_modules])
+                modules = [Path(p).stem for p in calls[3:]]
                 self.assertEqual(modules, ['qcom-vadc-common', 'qcom-spmi-adc5-gen3', 'qrtr', 'qmi_helpers',
                                            'qcom_pdr_msg', 'pdr_interface', 'aux-hpd-bridge', 'fsa4480',
                                            'pmic_glink', 'pmic_glink_altmode'])
@@ -134,6 +184,13 @@ setup_server.main()
 
 
 class Image(unittest.TestCase):
+    def test_clock_floor_uses_commit_time(self):
+        for result, floor in [(b'1\n', 1767225600), (b'1798436078\n', 1798436078),
+                              (FileNotFoundError(), 1767225600), (subprocess.CalledProcessError(1, 'git'), 1767225600)]:
+            with self.subTest(result=result), patch('subprocess.check_output', side_effect=[result]) as git:
+                self.assertEqual(BUILD['clock_floor'](), floor)
+                self.assertIn('--format=%ct', git.call_args.args[0])
+
     def test_clean_room_import(self):
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'src'
@@ -281,10 +338,32 @@ assert tablet.main.menu_config.LAYOUTS['android-macos']
         directory = Path(os.environ['INSTALLER_AUDIT_DIR'])
         inventory = json.loads((directory / 'ram-inventory.json').read_text())
         image = directory / 'installer.img'
-        self.assertEqual(AUDIT['audit_installer'](image, inventory, export=BUILD['exports'](directory, 900)),
-                         len(inventory))
-        for pin in LOCK['display'] + LOCK['wifi']:
+        modules = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        board = []
+
+        def inspect(name, mode, data):
+            record = AUDIT['_ram_member'](name, mode, data)
+            if name == 'etc/installer-board':
+                board.append(data.decode())
+            if name.startswith('lib/modules/') and name.endswith('.ko'):
+                (modules / Path(name).name).write_bytes(data)
+            return record
+
+        with patch.dict(AUDIT['audit_newc'].__globals__, _ram_member=inspect):
+            self.assertEqual(AUDIT['audit_installer'](image, inventory, export=BUILD['exports'](directory, 900)),
+                             len(inventory))
+        config, = board
+        self.assertIn(f"CLOCK_FLOOR={BUILD['clock_floor']()}", config.splitlines())
+        self.assertEqual(len(list(modules.glob('*.ko'))), 27)
+        self.assertEqual(inventory['lib/modules/autoload/01-nvmem_qcom-spmi-sdam.ko'][2], LOCK['rtc'][0]['sha256'])
+        for pin in LOCK['rtc'] + LOCK['display'] + LOCK['wifi']:
             self.assertEqual(inventory['lib/modules/' + Path(pin['member']).name][2], pin['sha256'])
+        # Recheck the sealed bytes when the build container's cross-binutils are on PATH.
+        if all(shutil.which('aarch64-linux-gnu-' + tool) for tool in ('readelf', 'nm')):
+            kernel = (directory / 'esp/Image').read_bytes()
+            with contextlib.redirect_stdout(io.StringIO()):
+                for module in sorted(modules.glob('*.ko')):
+                    BUILD['verify_module'](kernel, module, '7.4.0-rc2-piano113')
         cmdline = (directory / 'esp/cmdline').read_text().split()
         for flag in ('clk_ignore_unused', 'pd_ignore_unused', 'regulator_ignore_unused'):
             self.assertEqual(cmdline.count(flag), 1)

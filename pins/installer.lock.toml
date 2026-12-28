@@ -558,6 +558,15 @@ sha256 = "f3f7c632a45905e052b77303428df423f9f444c27c5d5f6aecdc8a5d1cd532c6"
 member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/fs/erofs/erofs.ko"
 sha256 = "e93cfa45beca511108ece4b95ea04dbd25ef526a18a7031de62d8a578649ddcc"
 
+# piano113 rtc@6100 reads its offset from the PMK8550 SDAM at nvram@7100.
+[[rtc]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/nvmem/nvmem_qcom-spmi-sdam.ko"
+sha256 = "2e8d680fe23859dcb7890fb40b7dc696be27033502c8b558a571a4b3d6a94ed4"
+
+[[rtc]]
+member = "usr/lib/modules/7.4.0-rc2-piano113/kernel/drivers/rtc/rtc-pm8xxx.ko"
+sha256 = "2da67e59ecc67ef7495a2538e4a063660282f1c95ce99b1651ec3fe4962ed1f4"
+
 [[build]]
 name = "libstdc++-13-dev"
 version = "13.2.0-23ubuntu4"

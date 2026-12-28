@@ -26,9 +26,24 @@ import urllib.request
 sys.path.insert(0, '/opt/installer/src/tools/installer')
 NET = Path('/sys/class/net')
 READY = Path('/run/installer/network-ready')
+CLOCK_UNCONFIRMED = READY.with_name('clock-unconfirmed')
 CTRL = Path('/run/wpa_supplicant')
 CONF = Path('/run/installer/wpa_supplicant.conf')
 RESOLV = Path('/run/resolv.conf')   # written by udhcpc.script from the lease
+CLOCK_CEILING = 4102444800  # 2100-01-01 UTC, exclusive
+X509_V_FLAG_NO_CHECK_TIME = 0x200000  # OpenSSL x509_vfy.h, unnamed in Python 3.12
+
+
+def clock_floor(board):
+    minimum = 1767225600  # 2026-01-01 UTC, also used outside the installer image
+    if board.is_file():
+        for line in board.read_text().splitlines():
+            if line.startswith('CLOCK_FLOOR='):
+                return max(minimum, int(line.split('=', 1)[1]))
+    return minimum
+
+
+CLOCK_FLOOR = clock_floor(Path('/etc/installer-board'))
 
 
 def quiet(args, timeout=10):
@@ -207,25 +222,76 @@ def check_names():
         sys.exit('dns')
 
 
-def set_clock():
-    """Only accept time from verified HTTPS. An unusable RTC requires host recovery."""
+class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        fp.close()
+        raise OSError('redirected clock request')
+
+
+def https_time(context):
     request = urllib.request.Request('https://github.com/', method='HEAD', headers={'Cache-Control': 'no-cache'})
-    context = ssl.create_default_context()
-    with urllib.request.urlopen(request, context=context, timeout=10) as reply:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler(), NoRedirectHandler(),
+                                         urllib.request.HTTPSHandler(context=context))
+    with opener.open(request, timeout=10) as reply:
         if urllib.parse.urlsplit(reply.url).scheme != 'https':
             sys.exit('timeout')
-        date = email.utils.parsedate_to_datetime(reply.headers['Date'])
-        if not date or not date.tzinfo:
+        try:
+            date = email.utils.parsedate_to_datetime(reply.headers.get('Date', ''))
+        except (TypeError, ValueError, OverflowError):
             sys.exit('timeout')
-        now = date.timestamp() + int(reply.headers.get('Age', 0))
-        if abs(now - time.time()) > 86400:
+        # A proxy may serve a cached Date. Accept at most one hour of decimal Age seconds.
+        age = reply.headers.get('Age', '0').strip()
+        if date.utcoffset() is None or not re.fullmatch('[0-9]{1,4}', age) or int(age) > 3600:
             sys.exit('timeout')
-        if abs(now - time.time()) > 60:
+        stamp = date.timestamp()
+        now = stamp + int(age)
+        if stamp < CLOCK_FLOOR or now >= CLOCK_CEILING:
+            sys.exit('timeout')
+        return now
+
+
+def set_clock():
+    """Only a plausible RTC or a confirmed clock can use the one-day drift limit."""
+    context = ssl.create_default_context()
+    if time.time() >= CLOCK_FLOOR and not CLOCK_UNCONFIRMED.exists():
+        now = https_time(context)
+        drift = abs(now - time.time())
+        if drift > 86400:
+            sys.exit('timeout')
+        if drift > 60:
             time.clock_settime(time.CLOCK_REALTIME, now)
+        return
+
+    # Stock HyperOS can leave the PMIC offset unset. Keep chain and hostname
+    # checks for the tentative time, then require a new, fully checked handshake.
+    context.verify_flags |= X509_V_FLAG_NO_CHECK_TIME
+    now = https_time(context)
+    # A later connect runs in a new process, even if rollback failed or we were killed.
+    CLOCK_UNCONFIRMED.touch(mode=0o600)
+    before_real = time.time()
+    before_mono = time.monotonic()
+    try:
+        time.clock_settime(time.CLOCK_REALTIME, now)
+        confirmed = https_time(ssl.create_default_context())
+        if abs(confirmed - time.time()) > 60:
+            sys.exit('timeout')
+    except BaseException:  # Includes validation exits and the command deadline.
+        # Linux rejects CLOCK_REALTIME below CLOCK_MONOTONIC. Allow time for the syscall.
+        mono_now = time.monotonic()
+        elapsed = max(0.0, mono_now - before_mono)
+        target = max(before_real + elapsed, mono_now + 1.0)
+        if target < CLOCK_FLOOR:
+            try:
+                time.clock_settime(time.CLOCK_REALTIME, target)
+            except OSError:
+                pass
+        raise
+    CLOCK_UNCONFIRMED.unlink()
 
 
 def main():
     os.umask(0o077)
+    signal.signal(signal.SIGALRM, lambda *_: sys.exit('timeout'))
     signal.alarm(90)
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('command', choices=('start', 'scan', 'connect', 'status'))

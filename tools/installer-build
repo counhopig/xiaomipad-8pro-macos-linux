@@ -454,13 +454,19 @@ def native(work):
     (root / 'lib/ld-linux-aarch64.so.1').symlink_to('aarch64-linux-gnu/ld-linux-aarch64.so.1')
     (root / 'lib/firmware').mkdir()
     lock = tomllib.loads((REPO / 'pins/installer.lock.toml').read_text())
-    install_modules(work / 'inputs' / lock['socinfo']['package'], lock, root / 'lib/modules', groups=('display', 'wifi'))
+    modules = root / 'lib/modules'
+    install_modules(work / 'inputs' / lock['socinfo']['package'], lock, modules, groups=('rtc', 'display', 'wifi'))
+    shutil.copytree(work / 'autoload-modules', modules / 'autoload')
+    # Recovery-only boots use the maintenance pair. Require its SDAM supplier
+    # to match the one loaded for the RTC byte for byte.
+    sdam = 'nvmem_qcom-spmi-sdam.ko'
+    if (modules / 'autoload' / ('01-' + sdam)).read_bytes() != (modules / sdam).read_bytes():
+        raise ValueError('Maintenance SDAM differs from the pinned RTC provider')
     kernel = (work / 'Image').read_bytes()
     kernel_release = (work / 'modules/release').read_text().strip()
-    for module in sorted((root / 'lib/modules').glob('*.ko')):
+    for module in sorted(modules.rglob('*.ko')):
         verify_module(kernel, module, kernel_release)
-    shutil.copyfile(work / 'modules/apfs.ko', root / 'lib/modules/apfs.ko')
-    shutil.copytree(work / 'autoload-modules', root / 'lib/modules/autoload')
+    shutil.copyfile(work / 'modules/apfs.ko', modules / 'apfs.ko')
     # Retain distribution copyright/license notices in the resulting RAM image.
     for notice in sysroot.glob('usr/share/doc/*/copyright'):
         destination = root / 'usr/share/doc' / notice.parent.name
@@ -548,7 +554,8 @@ def native(work):
         f'DISK={config["disk"]}\nUSB_VENDOR={config["usb_vendor"]}\nUSB_PRODUCT={config["usb_product"]}\n'
         f'SDAM_OF_SUFFIX={sdam_of_suffix}\nSDAM_HEADER_OFFSET={sdam_header_offset}\n'
         f'SDAM_HEADER_B64={sdam_header_b64}\nSDAM_OFFSET={sdam_offset}\n'
-        f'SDAM_TRIAL_OFFSET={sdam_trial_offset}\nSESSION_SECONDS={seconds}\n')
+        f'SDAM_TRIAL_OFFSET={sdam_trial_offset}\nSESSION_SECONDS={seconds}\n'
+        f'CLOCK_FLOOR={options["clock_floor"]}\n')
     dtb = (work / 'linux.dtb').read_bytes()
     # Deterministic gzip: ABL inflates a gzip kernel, and the 66 MB Image would leave no room in boot_a.
     kernel_gz = gzip.compress(kernel, 9, mtime=0)
@@ -679,7 +686,18 @@ def apfs_sources(inputs, stage):
     (stage / 'linux-apfs-rw/version.h').write_text(f'#define GIT_COMMIT "{apfs_pin["commit"][:8]}"\n')
 
 
-def installer_version(session_seconds, prebuilt_sums=None):
+def clock_floor():
+    """Use the commit time, never the builder's wall clock. Minimum 2026-01-01 UTC."""
+    minimum = 1767225600
+    try:
+        stamp = subprocess.check_output(['git', '-C', REPO, 'show', '-s', '--format=%ct', 'HEAD'],
+                                        stderr=subprocess.DEVNULL)
+        return max(minimum, int(stamp))
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return minimum
+
+
+def installer_version(session_seconds, prebuilt_sums=None, *, floor=None):
     """Content key covering every source, pin and board option that builds installer.img."""
     board_name = os.environ.get('BOARD', 'piano')
     pin = tomllib.loads((REPO / 'pins/kernel-build.lock.toml').read_text())
@@ -694,6 +712,7 @@ def installer_version(session_seconds, prebuilt_sums=None):
         'stage0': board['boot']['stage0'],
         'boot_bytes': board['boot']['stage0']['boot_bytes'],
         'session_seconds': session_seconds,
+        'clock_floor': clock_floor() if floor is None else floor,
     }
     state = hashlib.sha256(json.dumps(meta, sort_keys=True).encode())
     pc = runpy.run_path(str(REPO / 'tools/build-support/product_cache.py'))
@@ -725,7 +744,8 @@ def main():
     work = args.output.resolve()
     work.mkdir(parents=True, exist_ok=True)
     inputs_dir = args.inputs.resolve()
-    key = installer_version(args.session_seconds, args.prebuilt_sums)
+    floor = clock_floor()
+    key = installer_version(args.session_seconds, args.prebuilt_sums, floor=floor)
     stamp = work / '.installer-version'
     sealed = work / 'installer.img'
     audit = runpy.run_path(str(REPO / 'tools/build-support/prebuilt_audit.py'))
@@ -803,7 +823,8 @@ def main():
         image = host_env['container_image'](build_pin, REPO, inputs_dir, stage)
         cpus = host_env['build_jobs'](max(1, min(int(os.environ.get('PIANO_BUILD_JOBS') or 8), os.cpu_count() or 1)))
         (stage / 'options.json').write_text(json.dumps(dict(
-            session_seconds=args.session_seconds, version=linux['version'], addresses=linux['addresses'],
+            session_seconds=args.session_seconds, clock_floor=floor,
+            version=linux['version'], addresses=linux['addresses'],
             boot_bytes=host_env['boot_board'](REPO)['boot_bytes'], jobs=int(cpus),
             sources=[str(p.relative_to(REPO)) for p in source_files()],
             release_base='https://github.com/counhopig/xiaomipad-8pro-macos-linux/releases/download')))
