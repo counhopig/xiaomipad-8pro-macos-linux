@@ -1303,7 +1303,12 @@ static void testStaleGroupKey()
     CHECK(r.stays() && !r.count(kStaRepGroupMissed, 2));
     staKeyInstalled(r.s, true);
     missGroup(r, 200, 100);
-    CHECK(r.stays());
+    CHECK(r.stays() && !r.s.group.missed && !r.count(kStaRepGroupMissed, 2));
+    // The first successful poll can still include old-key frames.
+    staGroupFrames(r.s, 1, 16, 2, r.now);
+    CHECK(r.s.group.read && !r.s.group.others && !r.s.group.missed && !r.count(kStaRepGroupMissed, 2));
+    missGroup(r, 51, 100);
+    CHECK(r.s.disconnect == kStaDiscGroupKey && r.count(kStaRepGroupMissed, 2) == 1);
   }
   // a key change that reaches us late: the frames missed until the new key is in do not count, and the new key is watched
   {
