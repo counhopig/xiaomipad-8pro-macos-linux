@@ -12,3 +12,6 @@ paths = ["backend", "compiler", "driver", "mesa", "shader_abi.h"]
 # c4e384803ec248868a5ab697decb841e5d7571be driver: avoid temporary retains on cached hazard lookups
 # 8cf834d2ea814e59fc836ed82cc240804343ef82 compiler: preserve negative zero in round for half and float
 # e90ed470b1f5ddc71897ca6e5eda2665e38ec751 compiler: accept texture samples that end at the LOD or bias
+# 6f804adbe76d1197f6913250a88c1ae7a7df1911 compiler: distinguish bfloat arithmetic and comparisons from half
+# 54e1b305bc944b1d26e370d2a2580fd157e71c71 compiler: compute half remainders without rounding the product to half
+# f3900ef3272042c3171f9ff51883919331447e5b compiler: widen bfloat in one place and round it in one

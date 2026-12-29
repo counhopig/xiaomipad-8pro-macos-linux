@@ -35,6 +35,8 @@ inline bool isMatrix(const llvm::Type *t) {
     return lane && (lane->isFloatTy() || lane->isHalfTy() || lane->isBFloatTy() || lane->isIntegerTy(1));
 }
 
+inline bool isBfloat(const llvm::Type *t) { return t->getScalarType()->isBFloatTy(); }
+
 enum AddressSpace { Private = 0, Device = 1, Constant = 2, Threadgroup = 3, Imageblock = 4, RayData = 5, ObjectData = 6, Resources = 8 };
 
 // An integer that is known, though the front end left it to functions without arguments.
@@ -96,6 +98,8 @@ public:
 
     Value get(const llvm::Value *);
     nir_def *def(const llvm::Value *value) { return get(value).def; }
+    // NIR's 16-bit arithmetic is that of halves. A bfloat, 16 bits of integer, comes from number() as a float, and fit() rounds the result.
+    nir_def *number(const llvm::Value *);
     Value zero(llvm::Type *type) { return filled(type, true); }
     nir_def *fit(nir_def *, llvm::Type *, bool isSigned = false);        // to the type's width, and the number of its components
 

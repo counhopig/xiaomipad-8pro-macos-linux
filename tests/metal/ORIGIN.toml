@@ -14,3 +14,7 @@ paths = ["tests/backend", "tests/compiler", "tests/conformance", "tests/driver_c
 # at 4355919174691e504b827e4a3a649749439a24b4.
 # 8cf834d2ea814e59fc836ed82cc240804343ef82 compiler: preserve negative zero in round for half and float
 # e90ed470b1f5ddc71897ca6e5eda2665e38ec751 compiler: accept texture samples that end at the LOD or bias
+# 6f804adbe76d1197f6913250a88c1ae7a7df1911 compiler: distinguish bfloat arithmetic and comparisons from half
+# 54e1b305bc944b1d26e370d2a2580fd157e71c71 compiler: compute half remainders without rounding the product to half
+# f3900ef3272042c3171f9ff51883919331447e5b compiler: widen bfloat in one place and round it in one
+# 4c5b0aab5dc64a9be891ad0295f8831d707ba66f tests: check that a bfloat multiply-add rounds in its own format

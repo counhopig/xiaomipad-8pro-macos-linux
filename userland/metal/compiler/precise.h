@@ -24,6 +24,8 @@ nir_def *quotientScale(nir_builder *, nir_def *greater);
 nir_def *divide(nir_builder *, nir_def *x, nir_def *y);              // also of halves
 nir_def *squareRoot(nir_builder *, nir_def *);
 nir_def *remainder(nir_builder *, nir_def *x, nir_def *y);            // with the sign of x
+nir_def *halfRemainder(nir_builder *, nir_def *x, nir_def *y);
+nir_def *bfloatRemainder(nir_builder *, nir_def *x, nir_def *y);      // of their bits
 nir_def *exponential(nir_builder *, nir_def *);
 nir_def *powerOfTen(nir_builder *, nir_def *);
 nir_def *powerOfMagnitude(nir_builder *, nir_def *x, nir_def *y);     // |x| to the y

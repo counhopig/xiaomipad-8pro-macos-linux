@@ -28,6 +28,8 @@ Value emitBuiltin(Translator &, const llvm::CallInst &, llvm::StringRef name);
 nir_def *convertNumber(nir_builder *, nir_def *, char from, char to, unsigned bits);
 nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const llvm::Type *to);        // bfloat is 16 bits of integer
 
+nir_def *fmod(nir_builder *, nir_def *x, nir_def *y, const llvm::Type *);        // x - y trunc(x / y), a bfloat as its bits
+
 nir_def *srgbColour(nir_builder *, nir_def *, nir_def *(*curve)(nir_builder *, nir_def *));             // through the curve, but for alpha
 
 // texture.cpp

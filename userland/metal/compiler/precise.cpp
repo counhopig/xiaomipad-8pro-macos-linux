@@ -85,6 +85,39 @@ nir_def *remainder(nir_builder *b, nir_def *x, nir_def *y) {
     return nir_ior(b, nir_bcsel(b, nir_flt(b, n, d), n, rest), signOf(b, x));
 }
 
+nir_def *halfRemainder(nir_builder *b, nir_def *x, nir_def *y) {
+    Exact exact(b);
+    // Finite half magnitudes are below 2^16 and nonzero ones at least 2^-24. Reduce in two steps so each quotient is below 2^20.
+    nir_def *d = nir_f2f32(b, y);
+    nir_def *rest = remainder(b, nir_f2f32(b, x), nir_fmul_imm(b, d, 0x1p20));
+    return nir_f2f16_rtne(b, remainder(b, rest, d));
+}
+
+// A bfloat significand is an eight-bit integer times a power of two. Even a float quotient can overflow before truncation.
+nir_def *bfloatRemainder(nir_builder *b, nir_def *x, nir_def *y) {
+    auto magnitude = [&](nir_def *v) { return nir_iand_imm(b, nir_u2u32(b, v), 0x7fff); };
+    // Subtracting one less than the biased exponent leaves the implicit bit in place, including its absence in subnormals.
+    auto exponent = [&](nir_def *v) { return nir_imax_imm(b, nir_iadd_imm(b, nir_ushr_imm(b, v, 7), -1), 0); };
+    auto significand = [&](nir_def *v, nir_def *e) { return nir_isub(b, v, nir_ishl_imm(b, e, 7)); };
+    nir_def *n = magnitude(x), *d = magnitude(y), *en = exponent(n), *ed = exponent(d);
+    nir_def *divisor = nir_umax_imm(b, significand(d, ed), 1), *delta = nir_iand_imm(b, nir_isub(b, en, ed), 255);
+
+    // For delta = 8h + l, reduce (2^h)^8 * 2^l modulo the divisor. A fourth power of an eight-bit residue fits in 32 bits.
+    nir_def *power = nir_umod(b, nir_ishl(b, nir_imm_int(b, 1), nir_ushr_imm(b, delta, 3)), divisor);
+    nir_def *square = nir_imul(b, power, power);
+    nir_def *fourth = nir_umod(b, nir_imul(b, square, square), divisor);
+    nir_def *scaled = nir_imul(b, nir_imul(b, fourth, fourth), significand(n, en));
+    nir_def *rest = nir_umod(b, nir_ishl(b, scaled, nir_iand_imm(b, delta, 7)), divisor);
+
+    // Normalize down to the least exponent. The leading bit adds one to the exponent unless the result is subnormal.
+    nir_def *shift = nir_umin(b, ed, nir_isub_imm(b, 7, nir_ufind_msb(b, rest)));
+    nir_def *bits = nir_iadd(b, nir_ishl_imm(b, nir_isub(b, ed, shift), 7), nir_ishl(b, rest, shift));
+    bits = nir_bcsel(b, nir_ieq_imm(b, rest, 0), nir_imm_int(b, 0), bits);
+    nir_def *result = nir_bcsel(b, nir_ult(b, n, d), x, nir_ior(b, nir_iand_imm(b, x, 0x8000), nir_u2u16(b, bits)));
+    nir_def *invalid = nir_ior(b, nir_uge_imm(b, n, 0x7f80), nir_ior(b, nir_ieq_imm(b, d, 0), nir_uge_imm(b, d, 0x7f81)));
+    return nir_bcsel(b, invalid, nir_imm_intN_t(b, 0x7fc0, 16), result);
+}
+
 nir_def *exponential(nir_builder *b, nir_def *x) {
     Exact exact(b);
     return power(b, x, M_E, 0x1.62ep-1);

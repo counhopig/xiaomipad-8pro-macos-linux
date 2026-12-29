@@ -8,7 +8,7 @@ HEADER = '''target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-
 v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64-apple-macosx26.0.0"
 '''
-FORMAT = {'float': 'f', 'half': 'e', 'i8': 'b', 'i16': 'h', 'i32': 'i', 'i64': 'q', 'i1': 'b'}
+FORMAT = {'float': 'f', 'half': 'e', 'bfloat': 'H', 'i8': 'b', 'i16': 'h', 'i32': 'i', 'i64': 'q', 'i1': 'b'}
 UNSIGNED = {'i8': 'B', 'i16': 'H', 'i32': 'I', 'i64': 'Q', 'i1': 'B'}
 
 
@@ -33,11 +33,18 @@ def stride(t):
     return struct.calcsize(FORMAT[scalar(t)]) * (4 if n == 3 else n)
 
 
+def bfloat(x):
+    """The bits of the nearest bfloat, of two as near the even one."""
+    word, = struct.unpack('<I', struct.pack('<f', x))
+    return 0x7fc0 if x != x else word + 0x7fff + (word >> 16 & 1) >> 16
+
+
 def pack(t, values):
     code = FORMAT[scalar(t)]
     out = b''
     for v in values:
         for x in (v if lanes(t) > 1 else [v]):
+            x = bfloat(x) if scalar(t) == 'bfloat' else x
             if code not in 'fe':
                 size = 8 * struct.calcsize(code)
                 x = int(x) & ((1 << size) - 1)
@@ -53,6 +60,8 @@ def unpack(t, data, unsigned=False):
     n, out = lanes(t), []
     for at in range(0, len(data), stride(t)):
         v = struct.unpack_from(f'<{n}{code}', data, at)
+        if scalar(t) == 'bfloat':
+            v = struct.unpack(f'<{n}f', struct.pack(f'<{n}I', *(word << 16 for word in v)))
         out.append(v if n > 1 else v[0])
     return out
 

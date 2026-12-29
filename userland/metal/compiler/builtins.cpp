@@ -56,8 +56,6 @@ nir_def *floatToBfloat(nir_builder *b, nir_def *x) {          // to nearest, tie
     return nir_u2u16(b, nir_ushr_imm(b, nir_bcsel(b, nir_fneu(b, x, x), nir_imm_int(b, 0x7fc00000), bits), 16));
 }
 
-bool isBfloat(const llvm::Type *t) { return t->getScalarType()->isBFloatTy(); }
-
 }  // namespace
 
 nir_def *convertFloat(nir_builder *b, nir_def *x, const llvm::Type *from, const llvm::Type *to) {
@@ -65,6 +63,11 @@ nir_def *convertFloat(nir_builder *b, nir_def *x, const llvm::Type *from, const 
     if (isBfloat(from)) x = bfloatToFloat(b, x);
     if (isBfloat(to)) return floatToBfloat(b, nir_f2f32(b, x));
     return to->getScalarType()->isHalfTy() && x->bit_size == 32 ? nir_f2f16_rtne(b, x) : nir_f2fN(b, x, to->getScalarSizeInBits());
+}
+
+nir_def *fmod(nir_builder *b, nir_def *x, nir_def *y, const llvm::Type *t) {
+    if (isBfloat(t)) return precise::bfloatRemainder(b, x, y);
+    return t->getScalarType()->isHalfTy() ? precise::halfRemainder(b, x, y) : nir_frem(b, x, y);
 }
 
 nir_def *srgbColour(nir_builder *b, nir_def *x, nir_def *(*curve)(nir_builder *, nir_def *)) {
@@ -78,14 +81,11 @@ Value convert(const Call &c) {
     llvm::SmallVector<StringRef, 8> parts;
     c.name.split(parts, '.');
     if (parts.size() < 5) c.refuse();
-    const auto *from = c.operand(0)->getType(), *to = c.call.getType();
+    auto *from = c.operand(0)->getType(), *to = c.call.getType();
     if (parts[2].contains("f8") || parts[4].contains("f8")) c.refuse();
-    nir_def *x = c.def(0);
     const char fromKind = parts[3][0], toKind = parts[1][0];
-    if (fromKind == 'f' && toKind == 'f') return {convertFloat(c.b(), x, from, to)};
-    if (isBfloat(from)) x = bfloatToFloat(c.b(), x);
-    if (isBfloat(to)) return {floatToBfloat(c.b(), convertNumber(c.b(), x, fromKind, 'f', 32))};
-    return {convertNumber(c.b(), x, fromKind, toKind, to->getScalarSizeInBits())};
+    if (fromKind == 'f' && toKind == 'f') return {convertFloat(c.b(), c.def(0), from, to)};
+    return {c.t.fit(convertNumber(c.b(), c.t.number(c.operand(0)), fromKind, toKind, isBfloat(to) ? 32 : to->getScalarSizeInBits()), to)};
 }
 
 // ---- arithmetic
@@ -319,10 +319,11 @@ nir_def *packFields(nir_builder *b, nir_def *x, std::initializer_list<Field> fie
 constexpr std::initializer_list<Field> bytes4 = {{0, 8}, {8, 8}, {16, 8}, {24, 8}}, words2 = {{0, 16}, {16, 16}}, tens = {{0, 10}, {10, 10}, {20, 10}, {30, 2}},
                                        r5g6b5 = {{0, 5}, {5, 6}, {11, 5}};
 
-template <Arithmetic function> Value arithmetic(const Call &c) {
+// MOVES: does no more with its operands than hand them on.
+template <Arithmetic function, bool moves = false> Value arithmetic(const Call &c) {
     nir_def *operands[4] = {};
     for (unsigned i = 0; i < std::min(c.count(), 4u); ++i)
-        if (!c.operand(i)->getType()->isPointerTy()) operands[i] = c.def(i);
+        if (!c.operand(i)->getType()->isPointerTy()) operands[i] = moves ? c.def(i) : c.t.number(c.operand(i));
     return {c.t.fit(function(c.b(), operands), c.call.getType())};
 }
 
@@ -584,10 +585,10 @@ Value reverseBits(const Call &c) {
     return {nir_ushr_imm(c.b(), reversed(c.b(), x), x->bit_size - c.call.getType()->getScalarSizeInBits())};      // LLVM swaps two flags as an i2
 }
 Value sineAndCosine(const Call &c) {
-    nir_def *x = c.def(0);
+    nir_def *x = c.t.number(c.operand(0));
     auto *t = c.call.getType();
-    c.t.store(c.t.deref(c.operand(1), t), t, {nir_fcos(c.b(), x)}, 0);
-    return {nir_fsin(c.b(), x)};
+    c.t.store(c.t.deref(c.operand(1), t), t, {c.t.fit(nir_fcos(c.b(), x), t)}, 0);
+    return {c.t.fit(nir_fsin(c.b(), x), t)};
 }
 Value preciseSineAndCosine(const Call &c) {
     const auto wave = precise::wave(c.b(), c.def(0));
@@ -597,16 +598,17 @@ Value preciseSineAndCosine(const Call &c) {
 }
 Value fraction(const Call &c) {                       // OpenCL's leaves the whole part in a second operand
     auto *b = c.b();
-    nir_def *x = c.def(0);
-    if (auto *t = c.call.getType(); c.count() == 2) c.t.store(c.t.deref(c.operand(1), t), t, {nir_ffloor(b, x)}, 0);
-    return {nir_fmin(b, nir_ffract(b, x), like(b, x, x->bit_size == 16 ? 0x1.ffcp-1 : 0x1.fffffep-1))};
+    auto *t = c.call.getType();
+    nir_def *x = c.t.number(c.operand(0));
+    if (c.count() == 2) c.t.store(c.t.deref(c.operand(1), t), t, {c.t.fit(nir_ffloor(b, x), t)}, 0);
+    return {c.t.fit(nir_fmin(b, nir_ffract(b, x), like(b, x, isBfloat(t) ? 0x1.fep-1 : x->bit_size == 16 ? 0x1.ffcp-1 : 0x1.fffffep-1)), t)};
 }
 Value fractionAndExponent(const Call &c) {
-    nir_def *x = c.def(0);
+    nir_def *x = c.t.number(c.operand(0));
     auto *t = c.call.getType(), *exponent = llvm::cast<llvm::Type>(llvm::Type::getInt32Ty(c.call.getContext()));
     if (auto *v = dyn_cast<llvm::FixedVectorType>(t)) exponent = llvm::FixedVectorType::get(exponent, v->getNumElements());
     c.t.store(c.t.deref(c.operand(1), exponent), exponent, {nir_frexp_exp(c.b(), x)}, 0);
-    return {nir_frexp_sig(c.b(), x)};
+    return {c.t.fit(nir_frexp_sig(c.b(), x), t)};
 }
 
 // Kernel attributes read by a program-scope variable: get_<name>.<type>, with the lane of a vector one as operand.
@@ -621,6 +623,7 @@ using Emit = Value (*)(const Call &);
 #define A(expression) arithmetic<[](nir_builder *b, nir_def **x) -> nir_def * { return (void)b, expression; }>
 // Of NaN and a number they choose the number, also with fast math: shaders clamp what pow() makes of a negative number.
 #define N(expression) A((Math(b, nir_fp_preserve_nan), expression))
+#define M(expression) arithmetic<[](nir_builder *b, nir_def **x) -> nir_def * { return (void)b, expression; }, true>
 #define S(attribute) [](const Call &c) -> Value { return system(c, attribute); }
 
 // Those of 32-bit floats, by name without type, that differ from their fast_ form.
@@ -658,7 +661,8 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"sinh", A(hyperbolicSine(b, x[0], exponential(b, nir_fabs(b, x[0]))))}, {"cosh", A(hyperbolicCosine(b, exponential(b, nir_fabs(b, x[0]))))},
         {"tanh", A(hyperbolicTangent(b, x[0]))}, {"asinh", A(inverseHyperbolicSine(b, x[0]))},
         {"acosh", A(inverseHyperbolicCosine(b, x[0]))}, {"atanh", A(inverseHyperbolicTangent(b, x[0]))},
-        {"pow", A(power(b, x[0], x[1], nir_fpow(b, nir_fabs(b, x[0]), x[1])))}, {"powr", A(nir_fpow(b, x[0], x[1]))}, {"fmod", A(nir_fsub(b, x[0], nir_fmul(b, x[1], nir_ftrunc(b, nir_fdiv(b, x[0], x[1])))))},
+        {"pow", A(power(b, x[0], x[1], nir_fpow(b, nir_fabs(b, x[0]), x[1])))}, {"powr", A(nir_fpow(b, x[0], x[1]))},
+        {"fmod", [](const Call &c) -> Value { return {fmod(c.b(), c.def(0), c.def(1), c.call.getType())}; }},
         {"fdim", A(nir_fmax(b, nir_fsub(b, x[0], x[1]), like(b, x[0], 0)))}, {"copysign", A(nir_copysign(b, x[0], x[1]))}, {"ldexp", A(nir_ldexp(b, x[0], x[1]))},
         {"fmin", N(nir_fmin(b, x[0], x[1]))}, {"fmax", N(nir_fmax(b, x[0], x[1]))}, {"minnum", N(nir_fmin(b, x[0], x[1]))}, {"maxnum", N(nir_fmax(b, x[0], x[1]))},
         {"fmin3", N(nir_fmin(b, nir_fmin(b, x[0], x[1]), x[2]))}, {"fmax3", N(nir_fmax(b, nir_fmax(b, x[0], x[1]), x[2]))},
@@ -713,13 +717,13 @@ const std::unordered_map<std::string_view, Emit> &table() {
         // simdgroups and quads
         {"is_uniform", A(nir_imm_false(b))}, {"simd_is_first", A(nir_elect(b, 1))}, {"simd_any", A(nir_vote_any(b, 1, x[0]))}, {"simd_all", A(nir_vote_all(b, 1, x[0]))},
         {"simd_ballot", A(ballot(b, x[0]))}, {"simd_active_threads_mask", A(ballot(b, nir_imm_true(b)))},
-        {"simd_broadcast_first", A(nir_read_first_invocation(b, x[0]))}, {"simd_broadcast", A(nir_read_invocation(b, x[0], nir_u2u32(b, x[1])))},
-        {"simd_shuffle", A(nir_shuffle(b, x[0], nir_u2u32(b, x[1])))}, {"simd_shuffle_xor", A(nir_shuffle_xor(b, x[0], nir_u2u32(b, x[1])))},
-        {"simd_shuffle_down", A(downWithin(b, x[0], x[1]))}, {"simd_shuffle_up", A(upWithin(b, x[0], x[1]))},
-        {"simd_shuffle_rotate_down", A(nir_rotate(b, x[0], nir_u2u32(b, x[1])))},
-        {"simd_shuffle_rotate_up", A(nir_rotate(b, x[0], nir_isub(b, nir_load_subgroup_size(b), nir_u2u32(b, x[1]))))},
-        {"simd_shuffle_and_fill_down", A(shuffleAndFill(b, x, true))}, {"simd_shuffle_and_fill_up", A(shuffleAndFill(b, x, false))},
-        {"quad_shuffle_and_fill_down", A(quadShuffleAndFill(b, x, true))}, {"quad_shuffle_and_fill_up", A(quadShuffleAndFill(b, x, false))},
+        {"simd_broadcast_first", M(nir_read_first_invocation(b, x[0]))}, {"simd_broadcast", M(nir_read_invocation(b, x[0], nir_u2u32(b, x[1])))},
+        {"simd_shuffle", M(nir_shuffle(b, x[0], nir_u2u32(b, x[1])))}, {"simd_shuffle_xor", M(nir_shuffle_xor(b, x[0], nir_u2u32(b, x[1])))},
+        {"simd_shuffle_down", M(downWithin(b, x[0], x[1]))}, {"simd_shuffle_up", M(upWithin(b, x[0], x[1]))},
+        {"simd_shuffle_rotate_down", M(nir_rotate(b, x[0], nir_u2u32(b, x[1])))},
+        {"simd_shuffle_rotate_up", M(nir_rotate(b, x[0], nir_isub(b, nir_load_subgroup_size(b), nir_u2u32(b, x[1]))))},
+        {"simd_shuffle_and_fill_down", M(shuffleAndFill(b, x, true))}, {"simd_shuffle_and_fill_up", M(shuffleAndFill(b, x, false))},
+        {"quad_shuffle_and_fill_down", M(quadShuffleAndFill(b, x, true))}, {"quad_shuffle_and_fill_up", M(quadShuffleAndFill(b, x, false))},
         {"simd_sum", A((reduce<nir_op_fadd, 0>(b, x)))}, {"simd_sum.s", A((reduce<nir_op_iadd, 0>(b, x)))}, {"simd_sum.u", A((reduce<nir_op_iadd, 0>(b, x)))},
         {"simd_product", A((reduce<nir_op_fmul, 0>(b, x)))}, {"simd_product.s", A((reduce<nir_op_imul, 0>(b, x)))}, {"simd_product.u", A((reduce<nir_op_imul, 0>(b, x)))},
         {"simd_min", A((reduce<nir_op_fmin, 0>(b, x)))}, {"simd_min.s", A((reduce<nir_op_imin, 0>(b, x)))}, {"simd_min.u", A((reduce<nir_op_umin, 0>(b, x)))},
@@ -732,11 +736,11 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"quad_is_first", A(nir_ieq(b, nir_find_lsb(b, quadBallot(b, nir_imm_true(b))), nir_iand_imm(b, lane(b), 3)))},
         {"quad_any", A(nir_ine_imm(b, quadBallot(b, x[0]), 0))}, {"quad_all", A(nir_ieq_imm(b, quadBallot(b, nir_inot(b, x[0])), 0))},
         {"quad_ballot", A(quadBallot(b, x[0]))}, {"quad_active_threads_mask", A(quadBallot(b, nir_imm_true(b)))},
-        {"quad_broadcast_first", A(fromQuadThread(b, x[0], nir_find_lsb(b, quadBallot(b, nir_imm_true(b)))))},
-        {"quad_broadcast", A(fromQuadThread(b, x[0], x[1]))}, {"quad_shuffle", A(fromQuadThread(b, x[0], x[1]))},
-        {"quad_shuffle_xor", A(fromQuadThread(b, x[0], nir_iand_imm(b, nir_ixor(b, lane(b), nir_u2u32(b, x[1])), 3)))},
-        {"quad_shuffle_down", A(quadNeighbour(b, x[0], x[1], true))}, {"quad_shuffle_up", A(quadNeighbour(b, x[0], x[1], false))},
-        {"quad_shuffle_rotate_down", A(quadNeighbour(b, x[0], x[1], true))}, {"quad_shuffle_rotate_up", A(quadNeighbour(b, x[0], x[1], false))},
+        {"quad_broadcast_first", M(fromQuadThread(b, x[0], nir_find_lsb(b, quadBallot(b, nir_imm_true(b)))))},
+        {"quad_broadcast", M(fromQuadThread(b, x[0], x[1]))}, {"quad_shuffle", M(fromQuadThread(b, x[0], x[1]))},
+        {"quad_shuffle_xor", M(fromQuadThread(b, x[0], nir_iand_imm(b, nir_ixor(b, lane(b), nir_u2u32(b, x[1])), 3)))},
+        {"quad_shuffle_down", M(quadNeighbour(b, x[0], x[1], true))}, {"quad_shuffle_up", M(quadNeighbour(b, x[0], x[1], false))},
+        {"quad_shuffle_rotate_down", M(quadNeighbour(b, x[0], x[1], true))}, {"quad_shuffle_rotate_up", M(quadNeighbour(b, x[0], x[1], false))},
         {"quad_sum", A((reduce<nir_op_fadd, 4>(b, x)))}, {"quad_sum.s", A((reduce<nir_op_iadd, 4>(b, x)))}, {"quad_sum.u", A((reduce<nir_op_iadd, 4>(b, x)))},
         {"quad_product", A((reduce<nir_op_fmul, 4>(b, x)))}, {"quad_product.s", A((reduce<nir_op_imul, 4>(b, x)))}, {"quad_product.u", A((reduce<nir_op_imul, 4>(b, x)))},
         {"quad_min", A((reduce<nir_op_fmin, 4>(b, x)))}, {"quad_min.s", A((reduce<nir_op_imin, 4>(b, x)))}, {"quad_min.u", A((reduce<nir_op_umin, 4>(b, x)))},
@@ -832,6 +836,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
 }
 #undef A
 #undef N
+#undef M
 #undef S
 
 // Families whose names go on with a shape, tried in order when the table has no entry.
