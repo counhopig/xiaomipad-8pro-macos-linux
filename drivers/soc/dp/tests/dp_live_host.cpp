@@ -49,6 +49,36 @@ std::vector<uint8_t> wideMonitor()
 }
 constexpr std::array<uint8_t, 16> kDsc12{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};   // two or four slices of 340 MHz
 
+void testCompressionStepDown()
+{
+  // EDID DTD: 3920 x 2222 at 522.61 MHz, just below two-lane HBR3's RGB limit.
+  constexpr Descriptor reduced{0x25, 0xcc, 0, 80, 0xf0, 0x70, 62, 0x80, 8, 32, 0x35, 0, 0, 0, 0, 0, 0, 0x1a};
+  static_assert(dpCarries({kDpHbr3Khz, 2}, 522610) && !dpCarries({kDpHbr2Khz, 2}, 522610));
+  for (bool corrects : {true, false}) {
+    Rig r;
+    r.m.edid = makeEdid(reduced, {Block{2, 3, 7, 0, 0x42, 16, 97}});
+    r.m.dsc = kDsc12;
+    r.m.goodRate = kDpHbr2Khz;
+    r.m.corrects = corrects;
+    r.port(true);
+    r.run();
+    CHECK(r.out.status() == Hotplug::Active && r.out.link().lanes == 2);
+    std::vector<unsigned> rates;
+    for (auto [block, address, value] : r.m.writes)
+      if (block == 3 && address == 0x100) rates.push_back(value);
+    CHECK(rates.size() == (corrects ? 3u : 4u) && rates[0] == 0x1e && rates[1] == 0x14 && rates[2] == 0x0a);
+    CHECK(r.out.link().rateKhz == kDpHbrKhz && !dpCarries(r.out.link(), 594000, {3840, 2}));
+    CHECK(r.m.shown.count == (corrects ? 2u : 1u) && r.m.shown.modes[0].timing.pixelKhz == 148500);
+    CHECK(r.m.scanned.pixelKhz == (corrects ? 522610u : 148500u));
+    CHECK(bool(r.m.scannedDsc.slices) == corrects && r.m.dscOn == corrects && r.m.fecReady == corrects);
+    CHECK(bool(r.link(kLinkMainlinkCtrl) & kMainlinkFec) == corrects && bool(r.link(kLinkCompressionCtrl)) == corrects);
+    CHECK(r.run().empty());
+    r.port(false);
+    r.run();
+    r.m.off();
+  }
+}
+
 void testCompressed()
 {
   Rig r;
@@ -60,7 +90,7 @@ void testCompressed()
   const auto uhd = r.m.scanned, wide = r.m.shown.modes[plain].timing;
   CHECK(wide.width == 5120 && r.m.shown.modes[plain + 1].timing.pixelKhz == 594000);
   r.d.mode = wide;
-  CHECK((r.run() == Log{"stop", "start 5120", "plugged"}) && r.run().empty());
+  CHECK((r.run() == Log{"stop", "start 5120", "unplugged", "plugged"}) && r.run().empty());
   CHECK(r.m.scanned == wide && r.m.scannedDsc.slices == 4 && r.m.scannedDsc.sliceHeight == 16 && r.m.fecReady && r.m.dscOn);
   CHECK(r.out.link().rateKhz == kDpHbr2Khz);   // 967.33 MHz at 8 bits
   CHECK(r.link(kLinkCompressionCtrl) == (1280u << 16 | 10 << 10 | 3 << 5 | 1 << 3 | 1) && r.link(kLinkFlush) == 1);
@@ -75,7 +105,7 @@ void testCompressed()
   CHECK(r.run() == kDown);
   r.m.off();
 
-  // Without the sink's error correction, or on a cable that carries less, the display runs as it did, and offers what it did.
+  // Fallback stays within the trained link, even when the cable could carry more.
   for (const bool cable : {false, true}) {
     r.d.mode = {};
     r.m.corrects = true;
@@ -87,7 +117,7 @@ void testCompressed()
     r.m.goodRate = cable ? kDpHbrKhz : kDpHbr3Khz;
     r.run();
     CHECK(r.out.status() == Hotplug::Active && !r.m.scannedDsc.slices && !r.m.fecReady && !r.m.dscOn && r.run().empty());
-    CHECK(cable ? r.m.scanned.width == 1920 : r.m.scanned == uhd && r.m.shown.count == plain);
+    CHECK(cable ? r.m.scanned.width == 1920 : r.m.scanned.pixelKhz == 297000 && r.m.shown.count == plain - 1);
     r.port(false);
     CHECK(r.run() == kDown);
     r.m.off();
@@ -166,8 +196,19 @@ void testUhd120Dock()
   Block block{0x70, 0x12, 23, 3, 0, 3, 1, 20, uint8_t(clk), uint8_t(clk >> 8), uint8_t(clk >> 16), 4,
               0xff, 14, 159, 0, 47, 128, 31, 0, 111, 8, 35, 0, 2, 0, 4, 0};
   checksum(block, 1, 28);
+  // The HD default trains at HBR. UHD120 cannot be offered on that link.
+  Rig hd;
+  hd.m.edid = makeEdid(kHd60, {block});
+  hd.m.dsc = kDsc12;
+  hd.port(true);
+  hd.run();
+  CHECK(hd.out.link().rateKhz == kDpHbrKhz && hd.m.shown.count == 1 && hd.m.scanned.width == 1920);
+  hd.port(false);
+  hd.run();
+  hd.m.off();
+
   Rig r;
-  r.m.edid = makeEdid(kHd60, {block});
+  r.m.edid = makeEdid(kUhd60Rb, {block});
   r.m.dsc = kDsc12;
   CHECK(r.m.combo.on(kPhyUsb3, false, true));
   r.port(true, false, 4, 1);
@@ -396,6 +437,7 @@ void testAuxSlices()
 }  // namespace
 int main()
 {
+  testCompressionStepDown();
   testSinkDisable();
   testDetachAtVideo();
   testUnwind();

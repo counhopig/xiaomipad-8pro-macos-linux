@@ -1238,11 +1238,14 @@ static void testDockCompression()
 {
   struct Dock : HotplugSink {
     using HotplugSink::HotplugSink;
-    bool accept = true;
+    bool accept = true, fec = true, failCaps = false;
+    unsigned fecReads = 0, dscReads = 0;
     Aux auxRead(uint32_t addr, uint8_t *bytes, size_t size)
     {
-      if (addr == kDpFecCapability && size == 1) { *bytes = 1; return Aux::Ack; }
+      if (addr == kDpFecCapability && size == 1) { ++fecReads; *bytes = fec; return Aux::Ack; }
       if (addr == kDpDscSupport && size == 16) {
+        ++dscReads;
+        if (failCaps) return Aux::Nack;
         const uint8_t support[16]{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};
         std::copy_n(support, size, bytes);
         return Aux::Ack;
@@ -1255,6 +1258,39 @@ static void testDockCompression()
       return accept;
     }
   };
+  for (bool fec : {false, true}) {
+    DpHotplug port;
+    Dock sink{{{kDpHbr2Khz, 2}}};
+    sink.edid = wireEdid({baseBlock(k4k60Cta)});
+    sink.fec = fec;
+    sink.failCaps = true;
+    CHECK(port.hpd(sink, true, false, 2) == Hotplug::NoMode);
+    CHECK(!sink.attempt && !port.modes().count && sink.fecReads == 1 && sink.dscReads == unsigned(fec));
+    CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+    sink.fec = true;
+    sink.failCaps = false;
+    CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
+    CHECK(port.modes().count == 1 && !port.mode() && sink.runningMode.dsc && sink.runningMode.pixelHz == 594000000);
+    CHECK(sink.fecReads == 2 && sink.dscReads == 1 + unsigned(fec));
+    CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+    checkParked(port, sink);
+  }
+  {
+    // The HD default trains at HBR. UHD30 fits HBR2 as RGB, but the
+    // published HBR entry requests DSC and must keep that encoding.
+    DpHotplug port;
+    Dock sink{{{kDpHbrKhz, 2}}, {{kDpRbrKhz, 2}}};
+    auto base = baseBlock(k1080p60);
+    putDtd(base, 72, k4k30);
+    seal(base.data());
+    sink.edid = wireEdid({base});
+    CHECK(port.hpd(sink, true, false, 2) == Hotplug::Active);
+    CHECK(!port.mode() && port.modes().count == 2 && port.modes().modes[1].dsc);
+    CHECK(port.selectMode(sink, 1) == Hotplug::Active);
+    CHECK(sink.runningMode.dsc && sink.runningMode.pixelHz == 297000000 && sink.dscReads == 1);
+    CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
+    checkParked(port, sink);
+  }
   for (bool accept : {false, true}) {
     DpHotplug port;
     Dock sink{{{kDpHbr2Khz, 2}}, {{kDpHbr2Khz, 2}}};
@@ -1265,6 +1301,7 @@ static void testDockCompression()
     CHECK(port.mode() == 2 && port.modes().timingId(2) == 1002);
     const unsigned reads = sink.edidReads;
     CHECK(port.selectMode(sink, 3) == Hotplug::Active);
+    CHECK(sink.fecReads == 1 && sink.dscReads == 1);
     CHECK(sink.runningMode.dsc == accept && sink.edidReads == reads);
     CHECK(port.mode() == (accept ? 3u : 2u) && port.modes().count == (accept ? 5u : 3u));
     CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
@@ -1331,8 +1368,9 @@ static void testModeSwitch()
   const unsigned reads = sink.edidReads;
   sink.edid[127] ^= 1;
   CHECK(port.selectMode(sink, 1) == Hotplug::Active);
-  CHECK(port.mode() == 1 && sink.runningMode == port.modes().modes[1] && sink.edidReads == reads);
-  CHECK(port.selectMode(sink, 1) == Hotplug::Active && sink.starts == 2);
+  // Four lanes at HBR lose both UHD60 timings, moving QHD to the first slot.
+  CHECK(port.modes().count == 3 && !port.mode() && sink.runningMode.pixelHz == 241500000 && sink.edidReads == reads);
+  CHECK(port.selectMode(sink, 0) == Hotplug::Active && sink.starts == 2);
   CHECK(port.hpd(sink, false, false, 0) == Hotplug::Disconnected);
   CHECK(port.hpd(sink, true, false, 4) == Hotplug::BadEdid && sink.edidReads > reads);
 }

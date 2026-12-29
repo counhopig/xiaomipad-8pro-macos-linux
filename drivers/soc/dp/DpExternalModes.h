@@ -90,7 +90,8 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
 // The modes only compression brings within the link, in the same order after the others, whose places, IDs and default stay.
 inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpLink link, const DpDscSinkCaps &sink)
 {
-  if (!table.count || !sink.versionMinor || !validDpLink(link) || edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return;
+  if (!sink.versionMinor || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
+      edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
       const EdidMode &mode = edid.modes[i];
