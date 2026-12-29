@@ -135,10 +135,12 @@ static void attributeTests()
   uint8_t plistBuf480[512] = {};
   const uint32_t plistLen480 = root480 >= 0 ? plist480.write(root480, plistBuf480, sizeof plistBuf480) : 0;
   CHECK(root480 >= 0 && plist480.ok() && containsBytes(plistBuf480, plistLen480, "IOSurfaceAllocSize"));
-  CHECK(containsBplistInteger(plistBuf480, plistLen480, 647168u));
+  CHECK(containsBplistInteger(plistBuf480, plistLen480, 4096u + l480.bytes));
 
   // Verify IOSurfaceAllocSize is emitted for 1600x900, 1080p, and 4K NV12/P010.
   const struct { uint32_t w, h, cw, ch, depth, fmt; } allocCases[] = {
+      {852, 480, 864, 480, 8, vtwire::cc("420v")},
+      {1920, 1090, 1920, 1104, 8, vtwire::cc("420v")},
       {1600, 900, 1600, 912, 8, vtwire::cc("420v")},
       {1920, 1080, 1920, 1088, 8, vtwire::cc("420v")},
       {1920, 1080, 1920, 1088, 10, vtwire::cc("x420")},
@@ -152,7 +154,10 @@ static void attributeTests()
     uint8_t ab[512] = {};
     const uint32_t al = ar >= 0 ? ap.write(ar, ab, sizeof ab) : 0;
     CHECK(ar >= 0 && ap.ok() && containsBytes(ab, al, "IOSurfaceAllocSize"));
-    CHECK(containsBplistInteger(ab, al, a.allocationBytes));
+    const auto layout = makeLinearLayout(ac.w, ac.h, ac.cw, ac.ch, ac.depth, vtwire::cc("vp09"));
+    const uint64_t size = 4096ull + layout.bytes;
+    CHECK(a.planeAlignment == 4096 && containsBplistInteger(ab, al, size));
+    CHECK(vt::zeroCopyPlan(layout, makeMatchingSurface(layout, 4096, size), 0, vsmmu::kZeroCopyBytes).ok());
   }
 
   vtwire::Plist plistNoExt;
