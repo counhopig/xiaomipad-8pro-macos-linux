@@ -188,6 +188,8 @@ python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android
 
 ### Restore Android
 
+See the [recovery guide](RESTORE-ANDROID.en.md) for eligibility and manual recovery limits.
+
 **Tablet restore erases data.** It requires the saved backup, verifies the existing `init_boot_a` and `vendor_boot_a` in full, writes the original `boot_a`, restores the partition table and erases `metadata` and `userdata`. Save personal files from every OS first.
 
 **Host restore.** After checking Android A, return separately to unlocked bootloader Fastboot and recheck the serial. This read-only preview erases nothing. Direct `--installer-image` bypasses bundle digest checks and needs independent verification.

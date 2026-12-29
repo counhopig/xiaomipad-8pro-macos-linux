@@ -188,6 +188,8 @@ python3 tools/install resume --serial "$SERIAL" --bundle /path/to/bundle-android
 
 ### 恢复 Android
 
+请先阅读[恢复指南](RESTORE-ANDROID.md)，确认适用条件和手动恢复的限制。
+
 **平板恢复会清空数据。** 须验证本机备份并完整比对现有 `init_boot_a` 和 `vendor_boot_a`，然后写回原厂 `boot_a`、恢复分区表并擦除 `metadata` 和 `userdata`。提前另存所有系统的个人文件。
 
 **主机恢复。** 确认 Android A 后单独返回已解锁的引导程序 Fastboot 并再核序列号。以下只读预览不会擦除数据。直接用 `--installer-image` 会跳过安装包摘要校验，须独立验证该镜像。
