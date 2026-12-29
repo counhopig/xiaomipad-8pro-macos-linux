@@ -5,6 +5,35 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.2.0
+
+2026-12-29 · **Stable** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Experimental USB-C DisplayPort external display (PR #43)
+
+- **Enabled by default for community testing**. `d586380c` connects the DIO4485 SBU mux on I2C3 at `0x42` and the shared QMP combo PHY. `a8b3617f` adds SST/DSC link training and optional DP audio callbacks to `Sm8750Dp`. `c84ad912` provides independent external scanout via `NativeGopDisplayExternal` and `Sm8750Dpu` (`CTL1/LM4-5/DMA0-2/INTF0`), with `IOPower` ordering power transitions through the `Sm8750Dwc3 -> Sm8750UsbHost` parent-child relationship.
+- **On hardware without a monitor**. The CN 16 GB / 512 GB BOE `p81 35-02-0b` on macOS 27.3 `26C62` completed three consecutive boots (one Fastboot cold boot and two warm `sudo reboot` restarts) with zero kernel panics (`piano-panic-record: none`, `piano-reset-cause: orderly restart`). Idle `WindowServer` CPU usage was 0.1%.
+- Both internal (`3200x2136@120 Hz`, `swap-finishes-unseen=0`) and external (`frames-shown=0`) instances were active. `Sm8750Dp = off` (`aux=0`, `aux-errors=0`). `IOPower` confirmed the parent-child relationship (`sm8750-usbhost-pm = ready`). `Sm8750Dpu` showed 0 underruns, 0 SMMU faults and `scale-ready=Yes`. On wake after `pmset displaysleepnow`, `PianoTouch` recovered in 0 ms (`errors=0`).
+- **Code or host models only**. Physical USB-C to DP/HDMI monitors and docks (hotplug, 4K120, 5K60 DSC, DP audio and USB 3 + DP coexistence), full system sleep/wake (`pmset sleepnow`) and boot with `sm8750-dp=0` remain unverified on hardware. Host simulation verified USB power management suspend/resume ordering over 40,000 cycles only.
+- **Opt-out and reporting**. If a USB-C adapter or dock disrupts boot, **unplug it first** and boot normally. Then use dual-boot Ubuntu or the RAM installer to edit `EFI/UniXNU/unixnu.toml` on `macos_esp`, or roll back to `v2.1.1`. In the `[[entry]]` with `id = "macos"`, **append ` sm8750-dp=0` inside the existing `args` quotes**. A duplicate `args` key can prevent the loader from parsing TOML. Only add `args = "sm8750-dp=0"` if the key is absent. `DarwinLoader` appends entry `args` to `/chosen/piano-boot-args`. The last occurrence wins. The opt-out without rebuilding `BOOT.BIN` has been verified only in loader and driver code and has yet to be retested on hardware. Include adapter and monitor models plus `piano-panic-record` / `machdep.sm8750_last_console` or USB `COM8` console logs in reports.
+
+### Graphics, display, backlight and touch
+
+- **TurnipMetal (#36)**. `4cc55a1c` syncs through the 360-case conformance suite. `d047998b` keeps idle memoryless buffers for 15 s and drains the pool under memory pressure.
+- **Backlight and display (#37)**. `PianoBacklight` clamps zero nits to the lowest visible level on `piano` (`7f961641`). `NativeGopDisplay` defers blanked scanout and safely retires replaced waiting layers (`50e7c190`). The portable DP core selects the lowest viable link rate, reuses EDID across mode changes and prepares two-lane DSC modes (`f5b23b0d`, `212899bb`).
+- **Touch (#40, `212f264d`)**. After display wake, the driver relearns stale matrix references to prevent phantom taps from residual pressed frames (#34).
+- **Stylus PR1 (#38, issue #33, `093b9c57`)**. `StylusHidModel.h` covers `M80p` and Focus Pen Pro `P81C` with 14-bit pressure and barrel-button descriptor fixes. The Type-29 fixed-point solver in `StylusSolver.h` passed host tests. PR1 provides report and solver foundations only. The default remains `piano-touch-stylus=0`. BOE plane transposition on hardware and live HID Pen integration await PR2a/PR2b.
+
+### Menu bar, installer, Wi-Fi, Bluetooth and AirDrop preparation
+
+- **UI (#35)**. PianoStatus adds restart to update, decimal storage display and Traditional Chinese (`zh-Hant`) (`ffe2b6bc`). The build sets `CFBundleShortVersionString` in `PianoStatus.app` to `2.2.0` from the root `VERSION` file. About displays this version and update checks compare it with the latest release. The tablet installer shows a neutral startup card until setup responds (`8284b9ad`).
+- **Wireless and image (#39)**. Wi-Fi verifies `en0` parenting and prepares the AirLink TX pool (`70274b6d`). Bluetooth handles repeated BLE scans and preserves parked H4 bytes (`504afb8b`). The image defaults to `PINPairingAirDrop = 0` and protects the managed `SetupAssistant` plist with `uchg` (`30e935ab`). End-to-end AirDrop transfers, Bluetooth audio and pairing remain unverified on `piano` hardware.
+
+### Accounts, security and upgrades
+
+- **Wave 2B (documentation clarification only, no code changes)**. Basic Apple Account sign-in works (App Store downloads and iCloud sync remain unverified). The following SEP-dependent features remain unsupported: the **Find My Mac toggle**, Activation Lock (`mobileactivationd` is disabled), FileVault and iCloud Advanced Data Protection (ADP). `KeyStoreStandIn::fvVerify` uses real PBKDF2 to verify local passwords. Without an Apple hardware SEP, `piano` cannot provide SEP-backed `LocalPolicy`, `UIK`/`UCRT` or Device Owner Credentials. In `acm_fastsim` software mode, the native macOS ACM kext accepts credential context injection only through the private kernel-only `performCommandV3` interface. The project deliberately neither reverse-engineers ACM's private kernel credential interface nor injects credential contexts.
+- **In-place upgrade**. Make independent off-device backups first. On the same `26C62` build, an ESP [upgrade](docs/INSTALL.en.md#upgrade) from `2.1.1`, `2.1.0`, `2.0.0` or `1.4.0` to `2.2.0` preserves macOS `Data`, Android user data and the LUN0 partition layout.
+
 ## 2.1.1
 
 2026-12-29 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

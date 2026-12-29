@@ -5,6 +5,35 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.2.0
+
+2026-12-29 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+### 实验性 USB-C DisplayPort 外接显示（PR #43）
+
+- **默认开启，供社区试用**。`d586380c` 接入 I2C3 `0x42` 上的 DIO4485 SBU 多路复用器和共享 QMP 组合 PHY。`a8b3617f` 为 `Sm8750Dp` 加入 SST/DSC 链路训练和可选 DP 音频回调。`c84ad912` 通过 `NativeGopDisplayExternal` 和 `Sm8750Dpu` 独立输出外屏（`CTL1/LM4-5/DMA0-2/INTF0`），由 `IOPower` 按 `Sm8750Dwc3 -> Sm8750UsbHost` 父子关系安排电源顺序。
+- **实机未接外屏**。国行 16 GB / 512 GB BOE `p81 35-02-0b` 在 macOS 27.3 `26C62` 连续启动 3 次（1 次 Fastboot 冷启、2 次 `sudo reboot` 热重启），无内核恐慌（`piano-panic-record: none`、`piano-reset-cause: orderly restart`）。`WindowServer` 空闲 CPU 占用 0.1%。
+- 内屏（`3200x2136@120 Hz`、`swap-finishes-unseen=0`）与外屏（`frames-shown=0`）实例均活跃。`Sm8750Dp = off`（`aux=0`、`aux-errors=0`）。`IOPower` 已确认上述父子关系（`sm8750-usbhost-pm = ready`）。`Sm8750Dpu` 欠载 0 次、SMMU 故障 0 次、`scale-ready=Yes`。`pmset displaysleepnow` 后唤醒，`PianoTouch` 在 0 ms 内恢复（`errors=0`）。
+- **仅有代码或主机模型，尚未实测**。USB-C 转 DP/HDMI 显示器或扩展坞的热插拔、4K120、5K60 DSC、DP 音频、USB 3 与 DP 共存，以及整机睡眠唤醒（`pmset sleepnow`）和 `sm8750-dp=0` 启动均待实测。主机模拟仅验证了 40,000 轮 USB 电源管理挂起与恢复顺序。
+- **停用与反馈**。若 USB-C 转接器或扩展坞影响启动，**先拔掉转接器或扩展坞**，恢复正常启动。随后从双启动 Ubuntu 或 RAM 安装器编辑 `macos_esp` 上的 `EFI/UniXNU/unixnu.toml`，或回退到 `v2.1.1`。在 `id = "macos"` 的 `[[entry]]` 中，若已有 `args`，**在原值的结束引号前追加 ` sm8750-dp=0`**。重复的 `args` 键可能导致加载器无法解析 TOML。仅在该键不存在时添加 `args = "sm8750-dp=0"`。`DarwinLoader` 将条目 `args` 追加到 `/chosen/piano-boot-args`，同名参数以最后一次为准。无需重建 `BOOT.BIN` 即可停用 DP 的路径仅在加载器和驱动代码中核对过，尚未在实机上复测。报错请附转接器和显示器型号，以及 `piano-panic-record` / `machdep.sm8750_last_console` 或 USB `COM8` 控制台日志。
+
+### 图形、显示、背光与触控
+
+- **TurnipMetal（#36）**。`4cc55a1c` 同步至 360 项一致性测试套件。`d047998b` 让 memoryless 缓冲池保留空闲缓冲区 15 秒，内存紧张时清空。
+- **背光与显示（#37）**。`PianoBacklight` 将零尼特请求限制在 `piano` 最低可见亮度（`7f961641`）。`NativeGopDisplay` 在黑屏时推迟扫描输出，安全释放被替换的等待图层（`50e7c190`）。可移植 DP 核心选择最低可用链路速率，切换模式时复用 EDID，并准备双通道 DSC 模式（`f5b23b0d`、`212899bb`）。
+- **触控（#40，`212f264d`）**。显示唤醒后重新学习失效的矩阵基线，避免残留按压帧造成误触（#34）。
+- **手写笔 PR1（#38，议题 #33，`093b9c57`）**。`StylusHidModel.h` 支持 `M80p` 和 Focus Pen Pro `P81C`，修正 14 位压感和笔身按键描述符。`StylusSolver.h` 的 Type-29 定点解算器已通过主机测试。PR1 仅提供笔报告和解算基础，默认 `piano-touch-stylus=0`。BOE 实机平面转置和 HID Pen 接入仍待 PR2a/PR2b。
+
+### 菜单栏、安装器、Wi-Fi、蓝牙与 AirDrop 准备
+
+- **界面（#35）**。PianoStatus 新增重启更新流程、十进制存储容量和繁体中文（`zh-Hant`）（`ffe2b6bc`）。构建时从根目录 `VERSION` 读取 `2.2.0`，写入 `PianoStatus.app` 的 `CFBundleShortVersionString`。“关于”显示此版本，更新检查也用它与最新版本比较。平板安装器在设置程序响应前显示中性启动卡片（`8284b9ad`）。
+- **无线与镜像（#39）**。Wi-Fi 校验 `en0` 父节点并准备 AirLink TX 池（`70274b6d`）。蓝牙处理重复 BLE 扫描并保留暂存的 H4 字节（`504afb8b`）。镜像默认 `PINPairingAirDrop = 0`，用 `uchg` 保护受管理的 `SetupAssistant` plist（`30e935ab`）。`piano` 的端到端 AirDrop 传输、蓝牙音频与配对仍待实测。
+
+### 账户、安全与升级
+
+- **Wave 2B（仅澄清文档，无代码变更）**。基础 Apple 账户登录可用（App Store 下载与 iCloud 同步仍待验），但以下依赖 SEP 的功能仍不受支持：**查找我的 Mac 开关**、激活锁（`mobileactivationd` 已停用）、FileVault 和 iCloud 高级数据保护（ADP）。本地密码由 `KeyStoreStandIn::fvVerify` 使用真正的 PBKDF2 校验。`piano` 没有 Apple 硬件 SEP，无法提供由 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 或设备所有者凭据。macOS 原生 ACM 内核扩展在 `acm_fastsim` 软件模式下仅通过内核私有接口 `performCommandV3` 接受凭据上下文注入。项目明确不逆向 ACM 的私有内核凭据接口，也不注入凭据上下文。
+- **原地升级**。请先在设备外独立备份。同为 `26C62` 时，从 `2.1.1`、`2.1.0`、`2.0.0` 或 `1.4.0` 通过 ESP [升级](docs/INSTALL.md#升级)至 `2.2.0`，保留 macOS `Data`、Android 用户数据和 LUN0 分区布局。
+
 ## 2.1.1
 
 2026-12-29 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
