@@ -11,6 +11,8 @@ struct FakeKtz8866 {
     bool forbiddenWrite = false;
     bool softResetWrite = false;
     unsigned sleeps = 0;
+    bool muxed = false;
+    void finishBurst() { muxed = false; }
 
     FakeKtz8866() {
         for (unsigned i = 0; i < 2; ++i) {
@@ -22,11 +24,13 @@ struct FakeKtz8866 {
         }
     }
     bool read(unsigned i, uint8_t reg, uint8_t &val) {
+        muxed = true;
         if (i >= 2 || reg >= 0x16) return false;
         val = regs[i][reg];
         return true;
     }
     bool write(unsigned i, uint8_t reg, uint8_t val) {
+        muxed = true;
         if (i >= 2 || reg >= 0x16) return false;
         ++writeCount;
         if (reg != 0x04 && reg != 0x05 && reg != 0x08) {
@@ -57,6 +61,7 @@ int main() {
             state.updateRequest(power, code, power && value);
             assert(state.wantCode() == expected && state.wantOn() == (expected != 0));
             assert(applyLamps(io, [](unsigned) {}, state.wantCode(), state.wantOn(), 0x3fu, rb));
+            assert(!io.muxed);
             for (const auto &lamp : rb)
                 assert(lamp.code == expected && (expected ? lamp.on() : lamp.fullyOff()));
         };
@@ -113,6 +118,7 @@ int main() {
     // 5. Reject invalid device ID
     io.regs[1][0x01] = 0x00;
     assert(!pianobacklight::applyLamps(io, [&](unsigned) {}, 1535u, true, 0x3fu, rb));
+    assert(!io.muxed);
 
     // 6. PolicyState::updateRequest coalesces unchanged effective targets and retries after failures
     {
@@ -179,6 +185,7 @@ int main() {
                     seq = e2e.seq;
                 },
                 [&](uint64_t seq, bool appliedOk, unsigned, bool, const pianobacklight::LampState[2]) {
+                    assert(!hw.muxed);
                     e2e.appliedSeq = seq;
                     e2e.appliedOk = appliedOk;
                 },

@@ -107,6 +107,11 @@ inline bool readLampState(Io &io, unsigned i, LampState &s)
 template <class Io, class SleepMs>
 inline bool applyLamps(Io &io, SleepMs &&sleepMs, unsigned code, bool on, uint8_t defaultSinks, LampState out[2])
 {
+    // The caller may keep io alive after releasing hwLock or publishing the service.
+    struct Burst {
+        Io &io;
+        ~Burst() { io.finishBurst(); }
+    } burst{io};
     if (code > kMaxCode) code = kMaxCode;
     LampState initial[2]{};
     if (!readLampState(io, 0u, initial[0]) || !readLampState(io, 1u, initial[1])) {

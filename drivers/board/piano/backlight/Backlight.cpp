@@ -124,7 +124,6 @@ struct Lamp {
 
 struct LampArrayIo {
     Lamp *lamps;
-    ~LampArrayIo() { finishBurst(); }
     void finishBurst() {
         lamps[0].finishBurst();
         lamps[1].finishBurst();
