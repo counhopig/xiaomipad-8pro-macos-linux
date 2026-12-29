@@ -1,6 +1,6 @@
 // Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Offline hotplug model for one routed SST sink. Events are serialized.
+// Hotplug model for one routed SST sink. Events are serialized.
 #pragma once
 #include "DpExternalModes.h"
 
@@ -54,6 +54,7 @@ class DpHotplug {
 
   DpHotplugStatus status() const { return status_; }
   DpLink link() const { return link_; }
+  const EdidInfo &edid() const { return edid_; }
   const DpExternalModes &modes() const { return modes_; }
   // The service vector is diagnostic. This model handles topology and link status.
   size_t mode() const { return mode_; }
@@ -77,7 +78,7 @@ class DpHotplug {
   const DpHpdIrq &lastIrq() const { return lastIrq_; }
 
   template <typename Io>
-  DpHotplugStatus hpd(Io &io, bool high, bool irq, unsigned pinLanes)
+  DpHotplugStatus hpd(Io &io, bool high, bool irq, unsigned pinLanes, Sm8750DpuTiming resume = {})
   {
     if (!high) {
       disconnect(io);
@@ -101,7 +102,7 @@ class DpHotplug {
     pinLanes_ = pinLanes;
     if (!validDpLaneCount(pinLanes)) return status_ = DpHotplugStatus::InvalidPinLanes;
 
-    status_ = activate(io);
+    status_ = activate(io, nullptr, true, resume);
     if (status_ != DpHotplugStatus::Active) io.teardown();
     return status_;
   }
@@ -167,7 +168,7 @@ class DpHotplug {
   }
 
   template <typename Io>
-  DpHotplugStatus activate(Io &io, const DpExternalTiming *wanted = nullptr, bool allowDsc = true)
+  DpHotplugStatus activate(Io &io, const DpExternalTiming *wanted = nullptr, bool allowDsc = true, Sm8750DpuTiming resume = {})
   {
     DpReceiverCaps caps;
     DpAuxStatus aux;
@@ -189,20 +190,24 @@ class DpHotplug {
     // Keep the uncompressed default and IDs even if the preferred EDID
     // timing would be available only with compression.
     size_t mode = pick(modes, best, wanted);
+    if (resume.width)
+      for (size_t n = 0; n < modes.count; ++n)
+        if (dpuTiming(modes.modes[n]) == resume) mode = n;
     if constexpr (requires { io.compress(Sm8750DpuDscConfig{}); }) {
       if (allowDsc && caps.revision >= 0x14) {
         for (size_t i = 0; i < edid_.modeCount; ++i) {
           if (!dpNeedsDsc(edid_.modes[i], best)) continue;
           const auto sink = readDsc(io);
           addCompressedModes(modes, edid_, best, sink);
-          if (wanted && wanted->dsc) {
+          if ((wanted && wanted->dsc) || resume.width) {
             for (size_t n = 0; n < modes.count; ++n)
-              if (modes.modes[n] == *wanted) mode = n;
+              if ((wanted && modes.modes[n] == *wanted) || dpuTiming(modes.modes[n]) == resume) mode = n;
           }
           if (modes.modes[mode].dsc && !startCompressed(io, caps, sink, modes.modes[mode], link_)) {
             io.teardown();
             link_ = {};
-            return activate(io, wanted, false);
+            const auto failed = modes.modes[mode];
+            return activate(io, &failed, false);
           }
           break;
         }

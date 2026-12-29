@@ -1,0 +1,376 @@
+// Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro, 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// DpRuntime and DpSource against the register model: what each step needs has to be on when it runs, the words of a stream are
+// Linux's, and whatever ends a plug leaves everything off.
+#include "DpLiveModel.h"
+
+namespace {
+using namespace sm8750dp;
+using namespace sm8750dp::test;
+
+void testPlug()
+{
+  Rig r;
+  CHECK(r.run().empty());
+  r.port(true);
+  CHECK(r.run() == kUp && r.out.status() == Hotplug::Active);
+  CHECK(r.out.link().rateKhz == kDpHbr3Khz && r.out.link().lanes == 2 && r.usb3() && r.m.trained && !r.m.sinkPattern);
+  // 500 MHz UHD fits the piano two-lane TU budget with FS/FE reserved.
+  CHECK(r.link(kLinkConfigCtrl) == 0x4157 && r.link(kLinkTotalHorVer) == (2222u << 16 | 4000) && r.link(kLinkStart) == (59u << 16 | 112));
+  CHECK(r.link(kLinkSync) == (0x80000000u | 5u << 16 | 32) && r.link(kLinkActiveHorVer) == (2160u << 16 | 3840));
+  CHECK(uint64_t(r.link(kLinkMvid)) * kDpHbr3Khz == uint64_t(500000) * r.link(kLinkNvid));
+  CHECK(r.link(kLinkMisc) == 0x21 && r.link(kLinkLaneMap) == 0xe4 && r.link(kLinkMainlinkCtrl) == 0x3800001);
+  CHECK(r.m.reg(DpBlock::Dp, kP0 + kP0IntfConfig) & 0x10);
+  CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgCfg) == 0x2200);
+  // Two lanes the plain way round: the pair away from USB.
+  CHECK(r.m.reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyPdCtl) == 0x75 && r.m.reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyMode) == 0x5c);
+  CHECK(r.m.reg(DpBlock::Qmp, kComMode) == 3);
+
+  const Sm8750DpDisplay &s = r.m.shown;
+  CHECK(std::string(s.vendor) == "TST" && std::string(s.name) == "UHD 60" && s.serial == 7 && s.widthMm == 600 && s.heightMm == 340);
+  CHECK(s.count == 3 && !s.current && s.modes[0].timing.pixelKhz == 500000);
+  CHECK(s.modes[1].timing == dpuTiming(kTest1440p60) && s.modes[1].refresh == kTest1440p60.refresh16_16 && s.modes[2].timing.width == 1920);
+  CHECK(s.modes[0].id == 1000 && s.modes[2].id == 1002);
+
+  CHECK(r.run().empty());
+  r.port(false);
+  CHECK(r.run() == kDown);
+  r.m.off();
+  const unsigned quiet = r.m.transfers;
+  CHECK(r.run().empty() && r.m.transfers == quiet);
+}
+
+// 5120x2880 at 60 Hz and the VICs at 594 MHz are beyond two lanes.
+std::vector<uint8_t> wideMonitor()
+{
+  Block block{0x70, 0x12, 23, 3, 0, 3, 1, 20, 0xdc, 0x79, 1, 0x84, 0xff, 19, 103, 1, 23, 128, 95, 0, 63, 11, 61, 0, 47, 0, 7, 0};
+  checksum(block, 1, 28);
+  return makeEdid(kUhd60Rb, {kCta, block});
+}
+constexpr std::array<uint8_t, 16> kDsc12{1, 0x21, 0, 0, 0x0a, 0, 1, 0, 0, 1, 2, 1, 8};   // two or four slices of 340 MHz
+
+void testCompressed()
+{
+  Rig r;
+  r.m.edid = wideMonitor();
+  r.m.dsc = kDsc12;
+  r.port(true);
+  CHECK(r.run() == kUp && r.m.scanned.width == 3840 && !r.m.scannedDsc.slices);
+  const unsigned plain = r.m.shown.count - 2;   // 594 MHz and 5K follow
+  const auto uhd = r.m.scanned, wide = r.m.shown.modes[plain].timing;
+  CHECK(wide.width == 5120 && r.m.shown.modes[plain + 1].timing.pixelKhz == 594000);
+  r.d.mode = wide;
+  CHECK((r.run() == Log{"stop", "start 5120", "plugged"}) && r.run().empty());
+  CHECK(r.m.scanned == wide && r.m.scannedDsc.slices == 4 && r.m.scannedDsc.sliceHeight == 16 && r.m.fecReady && r.m.dscOn);
+  CHECK(r.out.link().rateKhz == kDpHbr2Khz);   // 967.33 MHz at 8 bits
+  CHECK(r.link(kLinkCompressionCtrl) == (1280u << 16 | 10 << 10 | 3 << 5 | 1 << 3 | 1) && r.link(kLinkFlush) == 1);
+  CHECK(r.m.reg(DpBlock::Dp, kP0 + kP0DscDtoCount) == 853 && r.m.reg(DpBlock::Dp, kP0 + kP0DscDto) == 0x30109);
+  CHECK(r.link(kLinkPps) == 0x89000012 && r.link(kLinkPps + 84) == 0x7463344b);
+  r.awake = false;
+  r.run();
+  r.m.off();
+  r.awake = true;
+  CHECK((r.run() == Log{"hold", "power", "start 5120", "plugged"}));
+  r.port(false);
+  CHECK(r.run() == kDown);
+  r.m.off();
+
+  // Without the sink's error correction, or on a cable that carries less, the display runs as it did, and offers what it did.
+  for (const bool cable : {false, true}) {
+    r.d.mode = {};
+    r.m.corrects = true;
+    r.m.goodRate = kDpHbr3Khz;
+    r.port(true);
+    CHECK(r.run() == kUp && r.m.scanned == uhd);
+    r.d.mode = wide;
+    r.m.corrects = cable;
+    r.m.goodRate = cable ? kDpHbrKhz : kDpHbr3Khz;
+    r.run();
+    CHECK(r.out.status() == Hotplug::Active && !r.m.scannedDsc.slices && !r.m.fecReady && !r.m.dscOn && r.run().empty());
+    CHECK(cable ? r.m.scanned.width == 1920 : r.m.scanned == uhd && r.m.shown.count == plain);
+    r.port(false);
+    CHECK(r.run() == kDown);
+    r.m.off();
+  }
+}
+void testSidesAndLanes()
+{
+  Rig r;
+  r.port(true, false, 3, 1);   // four lanes, turned over
+  CHECK(r.run() == kUp && r.out.link().lanes == 4 && !r.usb3() && r.m.port.orientation == 1);
+  CHECK(r.m.reg(DpBlock::Qmp, kComMode) == 2 && r.m.reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyPdCtl) == 0x7d &&
+        r.m.reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyMode) == 0x4c);
+  // Turned round and changed to two lanes between two passes: another plug.
+  r.port(false, false, 3, 1);
+  r.port(true, false, 4, 0);
+  Log both = kDown;
+  both.insert(both.end(), kUp.begin(), kUp.end());
+  CHECK(r.run() == both && r.out.link().lanes == 2 && r.m.port.orientation == 0);
+  // A cable that carries less: the next rate down, and the modes that fit it.
+  CHECK(r.m.turbo);
+  r.port(false);
+  r.run();
+  CHECK(!r.m.turbo);
+  r.m.goodRate = kDpHbr2Khz;
+  r.port(true);
+  CHECK((r.run() == Log{"hold", "power", "start 2560", "plugged"}) && r.out.link().rateKhz == kDpHbr2Khz && r.m.shown.count == 2);
+}
+void testBesideUsb3()
+{
+  for (const uint8_t side : {0, 1})
+    for (const bool usbFirst : {true, false}) {
+      Rig r;
+      auto usb3 = [&] { CHECK(r.m.combo.on(kPhyUsb3, false, side) && r.m.usb3Runs()); };
+      if (usbFirst) usb3();
+      r.port(true, false, 4, side);
+      CHECK(r.run() == kUp && r.out.link().lanes == 2);
+      if (!usbFirst) usb3();
+      CHECK(r.m.resets == 1 && r.m.usb3Runs() && r.m.lock());
+      if (usbFirst) {
+        r.port(false, false, 4, side);
+        CHECK(r.run() == kDown && r.m.usb3Runs());
+        r.port(true, false, 4, side);
+        CHECK(r.run() == kUp && r.m.usb3Runs() && r.m.resets == 1);
+      }
+      r.m.combo.off(kPhyUsb3);
+      CHECK(!r.m.usb3Runs() && r.m.lock());
+      r.port(true, true, 4, side);
+      CHECK(r.run().empty() && r.out.status() == Hotplug::Active);
+      r.port(false, false, 4, side);
+      CHECK(r.run() == kDown);
+      r.m.off();
+    }
+
+  Rig r;   // all four lanes, and a plug the other way round
+  CHECK(r.m.combo.on(kPhyUsb3, false, false) && !r.m.combo.fits(true, false) && !r.m.combo.fits(false, true) && r.m.combo.fits(false, false));
+  r.port(true, false, 3);
+  CHECK((r.run() == Log{"hold", "power", "power off", "release"}) && r.m.usb3Runs() && r.m.resets == 1);
+  r.m.combo.off(kPhyUsb3);
+  r.port(false);
+  r.port(true, false, 3);
+  CHECK(r.run() == kUp && r.out.link().lanes == 4);
+  CHECK(!r.m.combo.on(kPhyUsb3, false, false) && !r.m.combo.on(kPhyUsb3, true, false) && r.m.combo.failure && r.m.lock());
+
+  Rig stuck;   // a USB 3 half that does not start leaves the display alone, and the next session tries again
+  stuck.port(true);
+  CHECK(stuck.run() == kUp);
+  stuck.m.usb3Stuck = true;
+  CHECK(!stuck.m.combo.on(kPhyUsb3, false, false) && stuck.m.combo.failure && stuck.m.lock() && stuck.m.resets == 1);
+  stuck.m.usb3Stuck = false;
+  CHECK(stuck.m.combo.on(kPhyUsb3, false, false) && stuck.m.usb3Runs() && stuck.m.lock());
+}
+void testUhd120Dock()
+{
+  // DisplayID Type I, 4000 x 2196 total at 120 Hz, 10 kHz units.
+  constexpr unsigned clk = 105408 - 1;
+  Block block{0x70, 0x12, 23, 3, 0, 3, 1, 20, uint8_t(clk), uint8_t(clk >> 8), uint8_t(clk >> 16), 4,
+              0xff, 14, 159, 0, 47, 128, 31, 0, 111, 8, 35, 0, 2, 0, 4, 0};
+  checksum(block, 1, 28);
+  Rig r;
+  r.m.edid = makeEdid(kHd60, {block});
+  r.m.dsc = kDsc12;
+  CHECK(r.m.combo.on(kPhyUsb3, false, true));
+  r.port(true, false, 4, 1);
+  r.run();
+  CHECK(r.m.shown.count == 2 && r.m.shown.modes[1].refresh == (120u << 16));
+  r.d.mode = r.m.shown.modes[1].timing;
+  r.run();
+  CHECK(r.out.link().rateKhz == kDpHbr3Khz && r.out.link().lanes == 2);
+  CHECK(r.m.scannedDsc.slices == 4 && r.m.scanned.width == 3840 && r.m.usb3Runs());
+  r.awake = false;
+  r.run();
+  r.m.off();
+  CHECK(r.m.usb3Runs());
+  r.m.combo.off(kPhyUsb3);
+  r.m.usbSleeps();
+  r.m.usbWakes();
+  r.awake = true;
+  r.run();
+  CHECK(r.m.scanned == r.d.mode && r.m.scannedDsc.slices == 4);
+  r.port(false, false, 4, 1);
+  r.run();
+  r.m.off();
+}
+
+void testOpenLink()
+{
+  for (const DpExternalTiming *timing : {&kTest1440p60, &kTest2160p60}) {
+    Rig r;
+    r.out.test = timing;
+    CHECK((r.run() == Log{"hold", "power", "start " + std::to_string(timing->horizontal.active), "plugged", "sound ready"}));
+    CHECK(!r.m.transfers && r.m.scanned == dpuTiming(*timing) && r.m.shown.count == 1 && r.out.status() == Hotplug::Active);
+    CHECK(r.run().empty());
+    r.d.on = false;
+    CHECK((r.run() == Log{"sound silent", "stop", "power off", "release"}));
+    r.m.off();
+    r.d.on = true;
+    CHECK(r.run().size() == 5);
+  }
+}
+
+void testSinkDisable()
+{
+  Rig r;
+  r.m.edid = wideMonitor();
+  r.m.dsc = kDsc12;
+  r.port(true);
+  CHECK(r.run() == kUp);
+  const auto plain = r.m.scanned;
+  r.d.mode = r.m.shown.modes[r.m.shown.count - 2].timing;
+  r.run();
+  CHECK(r.m.scanned.width == 5120 && r.m.dscOn && r.m.fecReady);
+  r.d.mode = plain;
+  r.m.faults.assign(4, kIntTimeout);
+  r.pass();
+  CHECK(r.m.faults.empty() && r.m.dscOn && r.m.fecReady && r.m.retryMs && !r.m.turbo);
+  r.m.off();
+  r.m.timeoutFecOff = true;
+  r.pass();
+  CHECK(!r.m.dscOn && r.m.fecReady && r.m.retryMs && !r.m.turbo);
+  r.m.off();
+  r.m.timeoutFecOff = false;
+  r.pass();
+  CHECK(r.m.scanning && r.m.scanned == plain && !r.m.scannedDsc.slices && !r.m.dscOn && !r.m.fecReady);
+  r.port(false);
+  r.pass();
+  r.m.off();
+}
+
+void testDetachAtVideo()
+{
+  for (bool suppressed : {true, false}) {
+    Rig r;
+    r.port(true);
+    r.m.detachOnSend = suppressed;
+    r.m.detachOnReady = !suppressed;
+    r.pass();
+    CHECK(r.m.stale && r.m.sentAt && r.m.us - r.m.sentAt <= 1000);
+    CHECK(!r.m.scanned.width && !r.m.turbo);
+    r.m.off();
+  }
+}
+
+void testUnwind()
+{
+  // A requested DSC mode has not programmed P0 until its clock is ready.
+  {
+    Rig r;
+    r.m.edid = wideMonitor();
+    r.m.dsc = kDsc12;
+    r.port(true);
+    CHECK(r.run() == kUp);
+    r.d.mode = r.m.shown.modes[r.m.shown.count - 2].timing;
+    r.m.p0 = 0;
+    r.m.stuckClock = kCcDpPixel0Rcg;
+    r.run();
+    CHECK(!r.m.p0 && !r.m.turbo);
+    r.m.off();
+  }
+  for (auto stuck : {kCcDpPixel0Rcg, kCcDpPixel0, kCcDpAuxRcg, kCcDpAux, kCcDpLinkRcg, kCcDpLink, kCcDpLinkIntf}) {
+    Rig r;
+    r.m.stuckClock = stuck;
+    r.port(true);
+    r.run();
+    CHECK(!r.m.p0 && !r.m.turbo);
+    r.m.off();
+  }
+  for (unsigned fault = 0; fault < 5; ++fault) {
+    Rig r;
+    if (!fault) r.m.edid[127] ^= 1;
+    if (fault == 1) r.m.goodRate = 0;
+    if (fault == 2) r.m.startFails = true;
+    if (fault > 2) {
+      r.m.caps[5] = 1;
+      r.m.sinks = fault == 3 ? 0 : 2;
+    }
+    r.port(true);
+    r.run();
+    CHECK(!r.m.turbo && r.out.status() != Hotplug::Active && r.out.status() != Hotplug::Disconnected);
+    r.m.off();
+    CHECK(r.run().empty());
+    r.m.edid = uhdMonitor();
+    r.m.goodRate = kDpHbr3Khz;
+    r.m.startFails = false;
+    r.m.sinks = 1;
+    r.port(true, true);
+    r.run();
+    CHECK(r.m.scanning);
+    r.port(false);
+    r.run();
+    r.m.off();
+  }
+  Rig r;
+  r.port(true);
+  r.run();
+  r.m.stopFails = true;
+  r.d.mode = r.m.shown.modes[1].timing;
+  r.pass();
+  CHECK(r.out.quarantined() && r.m.scanning && r.m.held && r.m.powered && r.m.turbo && r.m.retryMs);
+  r.port(false);
+  r.pass();
+  CHECK(r.m.scanning && r.m.linkClocks());
+  r.m.stopFails = false;
+  r.m.mxFails = r.m.mmFails = true;
+  r.pass();
+  CHECK(!r.m.scanning && r.m.powered && r.m.turbo && r.m.retryMs);
+  r.m.mxFails = false;
+  r.pass();
+  CHECK(!r.m.turbo && r.m.powered && r.m.retryMs);
+  r.m.mmFails = false;
+  r.pass();
+  r.m.off();
+  r.port(true);
+  r.run();
+  CHECK(r.m.scanning && r.m.turbo);
+}
+
+void testAuxSlices()
+{
+  Rig r;
+  r.port(true);
+  r.m.silent = true;
+  r.pass();
+  CHECK(r.m.transfers == 4 && r.m.us < 15000 && r.m.retryMs == 150);
+  r.m.silent = false;
+  r.m.starting = 1;
+  r.pass();
+  CHECK(r.m.retryMs && !r.m.scanning);
+  r.pass();
+  CHECK(r.m.scanning && !r.m.retryMs);
+  for (bool detach : {false, true}) {
+    Rig slow;
+    slow.port(true);
+    slow.m.faults = {0};
+    if (detach) slow.m.dropAt = 1;
+    slow.pass();
+    CHECK(slow.m.transfers == 1 && slow.m.us < (detach ? 4000 : 15000));
+    CHECK(detach ? !slow.m.retryMs : slow.m.retryMs != 0);
+    slow.port(false);
+    slow.pass();
+    CHECK(slow.m.transfers == 1 && !slow.m.retryMs);
+    slow.m.off();
+  }
+  Rig sleeping;
+  sleeping.port(true);
+  sleeping.m.silent = true;
+  sleeping.pass();
+  sleeping.awake = false;
+  sleeping.pass();
+  sleeping.m.off();
+  CHECK(!sleeping.m.retryMs);
+}
+
+}  // namespace
+int main()
+{
+  testSinkDisable();
+  testDetachAtVideo();
+  testUnwind();
+  testAuxSlices();
+  testPlug();
+  testSidesAndLanes();
+  testBesideUsb3();
+  testOpenLink();
+  testCompressed();
+  testUhd120Dock();
+}

@@ -112,6 +112,11 @@ struct EdidInfo {
   static constexpr size_t kMaxModes = 4 + (kEdidMaxBlocks - 1) * 6 + 9;
   char manufacturer[4]{};
   uint16_t productCode = 0;
+  uint32_t serial = 0;
+  uint8_t week = 0;
+  uint16_t year = 0;
+  char name[14]{};
+  bool audio = false;
   uint16_t widthMm = 0, heightMm = 0;  // both zero when the base block gives only an aspect ratio or no size
   uint8_t extensionCount = 0;
   size_t modeCount = 0;
@@ -260,6 +265,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
   }
   if (!allZero(block + offset, end - offset)) return EdidStatus::BadExtension;
 
+  info.audio |= block[3] & 0x40;
   // Revisions 1 and 2 reserve the area before the DTDs. Revision 3 frames it as data blocks.
   if (revision < 3) return allZero(block + 4, start - 4) ? EdidStatus::Ok : EdidStatus::BadExtension;
   for (offset = 4; offset < start;) {
@@ -268,6 +274,7 @@ inline EdidStatus parseCta(EdidInfo &info, const uint8_t *block)
     const size_t length = header & 31;
     const unsigned tag = header >> 5;
     if (!length || length > start - offset || !tag) return EdidStatus::BadExtension;
+    if (tag == 1) info.audio = true;
     if (tag == 2) {
       for (size_t i = 0; i < length; ++i) {
         const EdidStatus status = appendSvd(info, block[offset + i]);
@@ -373,6 +380,9 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
     parsed.manufacturer[i] = char('A' + letter - 1);
   }
   parsed.productCode = le16(bytes + 10);
+  parsed.serial = le16(bytes + 12) | uint32_t(le16(bytes + 14)) << 16;
+  parsed.week = bytes[16] <= 54 ? bytes[16] : 0;
+  parsed.year = 1990 + bytes[17];
   if (bytes[21] && bytes[22]) {
     parsed.widthMm = uint16_t(bytes[21] * 10);
     parsed.heightMm = uint16_t(bytes[22] * 10);
@@ -380,7 +390,12 @@ inline EdidStatus parseEdid(const uint8_t *bytes, size_t length, EdidInfo &info)
   parsed.extensionCount = bytes[126];
   for (size_t i = 0; i < 4; ++i) {
     const uint8_t *descriptor = bytes + 54 + i * kDescriptorBytes;
-    if (i && isDisplayDescriptor(descriptor)) continue;
+    if (i && isDisplayDescriptor(descriptor)) {
+      if (descriptor[3] == 0xfc)
+        for (size_t c = 0; c < sizeof parsed.name - 1 && descriptor[5 + c] >= 0x20 && descriptor[5 + c] < 0x7f; ++c)
+          parsed.name[c] = char(descriptor[5 + c]);
+      continue;
+    }
     const EdidStatus status = appendDtd(parsed, descriptor);
     if (status != EdidStatus::Ok) return status;
   }

@@ -2472,3 +2472,16 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   -Idrivers/soc/power/Sm8750Power "$host/tests/combo_host.cpp" drivers/soc/power/Sm8750Power/PortEvents.c -o "$OUT/combo_host"
 "$OUT/combo_host"
 '''
+
+[[test]]
+name = "dp-live"
+paths = ["drivers/soc/dp/", "drivers/soc/usb/host/", "drivers/common/include/Sm8750UsbcPort.h", "drivers/common/include/Sm8750DpClient.h"]
+run = '''
+dp=drivers/soc/dp
+python3 "$dp/dp-phy-tables.py" header "$dp" "$OUT/DpQmpTables.h"
+python3 drivers/soc/usb/host/board-header.py boards/piano/board.toml "$OUT/PianoUsbHostBoard.h"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$dp" -I"$OUT" -Idrivers/common/include -Idrivers/soc/usb/host/Sm8750UsbHost -Idrivers/soc/usb/Sm8750Dwc3 \
+  "$dp/tests/dp_live_host.cpp" -o "$OUT/dp_live_host"
+"$OUT/dp_live_host"
+'''

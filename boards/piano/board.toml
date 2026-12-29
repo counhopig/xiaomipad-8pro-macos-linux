@@ -84,6 +84,9 @@ pon_log_ppids = [0x074, 0x075]
 [display.edid]
 manufacturer_id = "XMI"
 
+[display.external]
+mixers = [4, 5]
+
 [display.panel]
 # Linux sm8750-xiaomi-piano.dts panel@0 (Novatek NT36532, CSOT 42-02-0a on GPIO100=0, BOE 35-02-0b on GPIO100=1)
 # and panel-novatek-nt36532.c.

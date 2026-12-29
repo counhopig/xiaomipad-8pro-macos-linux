@@ -897,3 +897,10 @@ SM8750 USB-C port and shared PHY
   Sm8750UsbcPort.h, PortNotification.h and port integration adapt the
   BSD-2-Clause-Patent portions of the same OnePlus tree (Leo Zhang,
   yzddmr6 and contributors). File-level notices and licenses apply.
+
+SM8750 external display runtime (BSD-2-Clause-Patent)
+  drivers/soc/dp/Sm8750Dp.cpp, DpRuntime.h, compile.py, descriptor,
+  EDID fields and live model tests adapt yzddmr6/onepluspad-2pro-macos
+  4c19514fc7847b5dd0d81e6828c0347e28923fb3 (Leo Zhang, hvp4cjj6yj,
+  yzddmr6 and contributors). The existing source and compression headers
+  retain their individual GPL-2.0-only notices.

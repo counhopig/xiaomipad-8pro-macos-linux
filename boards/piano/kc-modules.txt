@@ -16,12 +16,12 @@
 #   PianoAdsp        - starts on IOPlatformExpertDevice (piano ADSP memory/GLINK/QRTR)
 #   PianoAudio/Out   - provider PianoAdsp (piano FS19xx + VA DMIC)
 #   PianoPower/Pump  - provider PianoAdsp / PianoPower (piano BQ27Z561 RO + SC8541 RO)
-#   Sm8750Dp         - listens to USB-C events from PianoPower, no link or mux control
+#   Sm8750Dp         - external SST, sm8750-dp=0 disables display writes
 #   PianoPenCharger  - provider IOResources/Sm8750TlmmIrq (piano SC96231 RO + Hall GPIOs)
 #   PianoBacklight   - piano-backlight=2 (other/absent: start() declines)
 #   PianoKeyboard    - piano-keyboard=N (absent: defaults to 2; 0: probe() declines)
 #   Sm8750Sensors    - sm8750-sensors=N (piano ADSP bank 3 + EFI/UniXNU/piano-sensors.pack)
-#   Sm8750UsbHost*   - USB host + xHCI stack (piano DIO4485 RO + TLMM GPIO61 orientation)
+#   Sm8750UsbHost*   - USB host + xHCI stack (piano DIO4485 AUX + TLMM GPIO61 orientation)
 ARMPlatformStandIn
 NativeUfs
 NativeRamBlock
@@ -47,12 +47,12 @@ PianoAdsp
 PianoAudio
 PianoAudioOutput
 PianoPower
-Sm8750Dp
 PianoPump
 PianoPenCharger
 PianoBacklight
 PianoKeyboard
 Sm8750Sensors
 Sm8750UsbHost
+Sm8750Dp
 Sm8750UsbHostStackA2
 Sm8750XhciHost

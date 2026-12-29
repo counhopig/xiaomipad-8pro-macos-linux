@@ -79,6 +79,24 @@ class DpSource {
   struct { uint32_t address, interrupts; } auxFault = {};   // the last transfer on this connection that never succeeded; 0: no answer at all
   const char *failure = nullptr;   // the last step that did not finish
 
+  // Bound AUX time across nested DPCD, E-DDC and training retries. Link
+  // training delays are separate from time spent waiting on the AUX FIFO.
+  void beginPass()
+  {
+    remainingUs_ = 10000;
+    attempts_ = 128;
+    errors_ = 4;
+    yielded_ = false;
+  }
+  void newSink() { sinkDsc_ = sinkFec_ = false; }
+  bool yielded() const { return yielded_; }
+  bool pendingRail() const { return releaseMx_; }
+  bool retryRail()
+  {
+    if (releaseMx_) releaseMx_ = !hw_.pllRail(false);
+    return !releaseMx_;
+  }
+
   // With MDSS up: the clocks and the PHY AUX needs. lanes: the connector's for the display, 4, or 2 beside USB 3's.
   bool open(uint8_t lanes, bool reverse)
   {
@@ -86,8 +104,13 @@ class DpSource {
     reverse_ = reverse;
     auxFault = {};
     failure = nullptr;
+    const auto saved = rd(DpBlock::DispCc, kCcDpAuxRcg + kRcgCfg);
     wr(DpBlock::DispCc, kCcDpAuxRcg + kRcgCfg, 0);   // the crystal
-    if (!rcgUpdate(kCcDpAuxRcg) || !clockOn(kCcDpAux)) return fail("AUX clock");
+    if (!rcgUpdate(kCcDpAuxRcg) || !clockOn(kCcDpAux)) {
+      wr(DpBlock::DispCc, kCcDpAuxRcg + kRcgCfg, saved);
+      rcgUpdate(kCcDpAuxRcg);
+      return fail("AUX clock");
+    }
     open_ = true;
     return phyOn();
   }
@@ -118,7 +141,7 @@ class DpSource {
       if (status == DpAuxStatus::Ack) status = transfer(false, false, 0x50, &start, 1);
       if (status != DpAuxStatus::Ack) return status;
       status = transfer(false, true, 0x50, bytes, size);
-      if (!lost(status) || i == kAuxTries || !hw_.wanted()) return status;
+      if (yielded_ || !lost(status) || i == kAuxTries || !hw_.wanted()) return status;
     }
   }
   void delayUs(unsigned us) { hw_.delayUs(us); }
@@ -173,6 +196,8 @@ class DpSource {
   // The next stream is to be compressed: the sink hears of it before training (msm dp_ctrl.c dp_ctrl_setup_main_link). linkOff() ends it.
   bool compress(const Sm8750DpuDscConfig &dsc)
   {
+    // A lost reply does not prove the sink ignored the write.
+    sinkFec_ = true;
     dsc_ = dsc;
     const uint8_t ready = 1;
     return auxWrite(kDpFecConfiguration, &ready, 1) == DpAuxStatus::Ack;
@@ -181,6 +206,7 @@ class DpSource {
   // msm_dp_ctrl_on_stream: the pixel clock runs and the link is ready for the DPU's pixels when it returns.
   bool videoOn(DpLink link, const DpExternalTiming &t)
   {
+    if (!dsc_.slices && !disableSinkCompression()) return fail("sink compression");
     const auto &h = t.horizontal, &v = t.vertical;
     const uint32_t pixelKhz = t.pixelHz / 1000;
     const DpTransferUnit unit = dpTransferUnit(pixelKhz, h.active, h.total - h.active, link.rateKhz, link.lanes, dsc_.slices);
@@ -208,6 +234,7 @@ class DpSource {
     wr(DpBlock::Dp, kLink + kLinkStateCtrl, kStateSendVideo);
     bool ready = false;
     for (unsigned ms = 0; ms < 500 && !ready; ++ms) {   // WAIT_FOR_VIDEO_READY_TIMEOUT_JIFFIES
+      if (!hw_.wanted()) break;
       ready = (rd(DpBlock::Dp, kAhbIntrStatus2) & kIntReadyForVideo) || (rd(DpBlock::Dp, kLink + kLinkMainlinkReady) & 1);
       if (!ready) hw_.sleepMs(1);
     }
@@ -248,13 +275,12 @@ class DpSource {
   // Once the DPU has stopped.
   void videoOff()
   {
-    if (pixelOn_ && dsc_.slices) compressionOff();
+    if (pixelOn_ && compressed_) compressionOff();
+    compressed_ = false;
     if (pixelOn_) clockOff(kCcDpPixel0);
     pixelOn_ = false;
     if (!dsc_.slices) return;
-    const uint8_t off = 0;
-    auxWrite(kDpDscEnable, &off, 1);
-    auxWrite(kDpFecConfiguration, &off, 1);
+    disableSinkCompression();
     dsc_ = {};
   }
   // msm_dp_ctrl_off_link. The next AUX transfer brings the PHY back up.
@@ -271,6 +297,19 @@ class DpSource {
 
  private:
   Hw &hw_;
+  // Survive link and power teardown on the same plug until each ACK.
+  bool sinkDsc_ = false, sinkFec_ = false;
+  bool disableSinkCompression()
+  {
+    const uint8_t off = 0;
+    if (sinkDsc_ && auxWrite(kDpDscEnable, &off, 1) == DpAuxStatus::Ack) sinkDsc_ = false;
+    if (sinkFec_ && auxWrite(kDpFecConfiguration, &off, 1) == DpAuxStatus::Ack) sinkFec_ = false;
+    return !sinkDsc_ && !sinkFec_;
+  }
+
+  bool compressed_ = false, releaseMx_ = false, yielded_ = false;
+  unsigned remainingUs_ = 10000, attempts_ = 128, errors_ = 4;
+  uint64_t deadline_ = 0;
   uint32_t interrupts_ = 0;   // the last transfer's
   uint8_t lanes_ = 0;
   bool reverse_ = false, open_ = false, auxOn_ = false, linkOn_ = false, pixelOn_ = false, audioOn_ = false;
@@ -305,6 +344,7 @@ class DpSource {
   // Qualcomm's msm/dp/dp_catalog.c dp_catalog_panel_config_ctrl, _config_dto, _dsc_cfg and _pps_flush.
   void compressionOn()
   {
+    compressed_ = true;
     asyncFifo_ = rd(DpBlock::Dp, kP0 + kP0AsyncFifo);
     wr(DpBlock::Dp, kP0 + kP0AsyncFifo, rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) >> 8 & 1);
     wr(DpBlock::Dp, kP0 + kP0TimingEngineEn, rd(DpBlock::Dp, kP0 + kP0TimingEngineEn) | kP0CompressedTiming);
@@ -340,18 +380,20 @@ class DpSource {
     wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl, rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) & ~kMainlinkFec);
   }
   // Qualcomm asks three times, as a request can collide with a blanking start (dp_ctrl.c dp_ctrl_fec_setup); the sink has i915's 200 ms
-  // to say that it corrects (intel_ddi.c wait_for_fec_detected). Then it may decompress.
+  // maximum (intel_ddi.c wait_for_fec_detected). Reserve AUX budget for plain fallback after 32 polls.
   bool fecOn()
   {
     uint8_t status = 0;
     DpAuxStatus aux = DpAuxStatus::Ack;
-    for (unsigned ms = 0; ms < 200 && aux == DpAuxStatus::Ack && !(status & 1); ++ms) {
+    for (unsigned ms = 0; ms < 32 && hw_.wanted() && aux == DpAuxStatus::Ack && !(status & 1); ++ms) {
       if (ms < 3) wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl, rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) | kMainlinkFec);
       hw_.sleepMs(1);
       aux = auxRead(kDpFecStatus, &status, 1);
     }
     const uint8_t on = 1;
-    return aux == DpAuxStatus::Ack && status & 1 && auxWrite(kDpDscEnable, &on, 1) == DpAuxStatus::Ack;
+    if (aux != DpAuxStatus::Ack || !(status & 1)) return false;
+    sinkDsc_ = true;
+    return auxWrite(kDpDscEnable, &on, 1) == DpAuxStatus::Ack;
   }
 
   // ------------------------------------------------------------------------------------------------- clocks and the domain
@@ -362,16 +404,27 @@ class DpSource {
   }
   bool clockOn(uint32_t branch)
   {
-    wr(DpBlock::DispCc, branch, rd(DpBlock::DispCc, branch) | kClkEnable);
-    return poll(DpBlock::DispCc, branch, kClkOff, 0, 200, 1);   // clk-branch.c clk_branch_wait
+    const uint32_t before = rd(DpBlock::DispCc, branch);
+    wr(DpBlock::DispCc, branch, before | kClkEnable);
+    if (poll(DpBlock::DispCc, branch, kClkOff, 0, 200, 1)) return true;
+    wr(DpBlock::DispCc, branch, before);
+    return false;   // clk-branch.c clk_branch_wait
   }
   void clockOff(uint32_t branch) { wr(DpBlock::DispCc, branch, rd(DpBlock::DispCc, branch) & ~kClkEnable); }
   bool linkClocksOn()
   {
+    const auto saved = rd(DpBlock::DispCc, kCcDpLinkRcg + kRcgCfg);
     wr(DpBlock::DispCc, kCcDpLinkRcg + kRcgCfg,
-       (rd(DpBlock::DispCc, kCcDpLinkRcg + kRcgCfg) & ~(kRcgSource | kRcgMode | kRcgDivider)) | kRcgPhyLink | 1);   // undivided
+       (saved & ~(kRcgSource | kRcgMode | kRcgDivider)) | kRcgPhyLink | 1);   // undivided
+    const bool link = rcgUpdate(kCcDpLinkRcg) && clockOn(kCcDpLink);
+    if (!link || !clockOn(kCcDpLinkIntf)) {
+      if (link) clockOff(kCcDpLink);
+      wr(DpBlock::DispCc, kCcDpLinkRcg + kRcgCfg, saved);
+      rcgUpdate(kCcDpLinkRcg);
+      return fail(link ? "link interface clock" : "link clock");
+    }
     linkOn_ = true;
-    return (rcgUpdate(kCcDpLinkRcg) && clockOn(kCcDpLink) && clockOn(kCcDpLinkIntf)) || fail("link clock");
+    return true;
   }
   void mainlinkOff() { wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl, rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) & ~kMainlinkEnable); }
   void linkClocksOff()
@@ -384,6 +437,9 @@ class DpSource {
   bool pixelClockOn(DpFraction f)
   {
     if (!f.m || !f.n || f.m > f.n) return false;
+    constexpr uint32_t regs[] = {kRcgCfg, kRcgM, kRcgN, kRcgD};
+    uint32_t saved[4];
+    for (unsigned i = 0; i < 4; ++i) saved[i] = rd(DpBlock::DispCc, kCcDpPixel0Rcg + regs[i]);
     const bool divided = f.m != f.n;
     if (divided) {
       const uint32_t twice = 2 * (f.n - f.m), d = f.n > twice ? (twice > f.m ? twice : f.m) : f.n;
@@ -393,8 +449,13 @@ class DpSource {
     }
     wr(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgCfg, (rd(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgCfg) & ~(kRcgSource | kRcgMode)) |
                                                       kRcgPhyVcoDiv | (divided ? kRcgDualEdge : 0));
+    if (!rcgUpdate(kCcDpPixel0Rcg) || !clockOn(kCcDpPixel0)) {
+      for (unsigned i = 0; i < 4; ++i) wr(DpBlock::DispCc, kCcDpPixel0Rcg + regs[i], saved[i]);
+      rcgUpdate(kCcDpPixel0Rcg);
+      return false;
+    }
     pixelOn_ = true;
-    return rcgUpdate(kCcDpPixel0Rcg) && clockOn(kCcDpPixel0);
+    return true;
   }
 
   // ------------------------------------------------------------------------------------------------------------ controller
@@ -417,13 +478,24 @@ class DpSource {
   // dock that starts up answers late or garbled. An I2C read that was lost starts over at its offset instead.
   DpAuxStatus transfer(bool native, bool read, uint32_t address, uint8_t *bytes, size_t size)
   {
-    if (!open_ || !size || size > 16) return DpAuxStatus::IoError;
+    if (releaseMx_ || yielded_ || !open_ || !size || size > 16) return DpAuxStatus::IoError;
     DpAuxStatus status = DpAuxStatus::Nack;
     for (unsigned i = 0; status != DpAuxStatus::Ack && i < kAuxTries && hw_.wanted(); ++i) {
       if (i && !native && read && lost(status)) break;
-      if (i) hw_.delayUs(kAuxRetryUs);
+      if (!attempts_ || !errors_ || remainingUs_ <= kAuxRetryUs) {
+        yielded_ = true;
+        return DpAuxStatus::IoError;
+      }
       if (!auxOn_ && !phyOn()) return DpAuxStatus::IoError;
+      const uint64_t start = hw_.nowUs();
+      deadline_ = start + remainingUs_;
+      if (i) hw_.delayUs(kAuxRetryUs);
+      if (!hw_.wanted()) break;
+      --attempts_;
       status = transferOnce(native, read, address, bytes, size);
+      const uint64_t elapsed = hw_.nowUs() - start;
+      remainingUs_ = elapsed < remainingUs_ ? remainingUs_ - unsigned(elapsed) : 0;
+      if (status != DpAuxStatus::Ack) --errors_;
       ++auxTransfers;
     }
     if (status != DpAuxStatus::Ack) {
@@ -446,6 +518,7 @@ class DpSource {
 
     uint32_t status = 0;
     for (uint32_t us = 0; us < 250000 && !status; us += 20) {   // msm_dp_aux_cmd_fifo_tx's 250 ms; the controller times out sooner
+      if (!hw_.wanted() || hw_.nowUs() >= deadline_) break;
       hw_.delayUs(20);
       status = rd(DpBlock::Dp, kAhbIntrStatus) & kIntAux;
     }
@@ -510,7 +583,7 @@ class DpSource {
   void phyOff()
   {
     hw_.phy(false, lanes_, reverse_);
-    hw_.pllRail(false);
+    releaseMx_ = !hw_.pllRail(false);
     auxOn_ = false;
   }
   void drive(const DpQmpPhySettings &s)   // qmp_v4_configure_dp_tx

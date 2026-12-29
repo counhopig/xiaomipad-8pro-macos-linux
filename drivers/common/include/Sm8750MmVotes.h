@@ -12,8 +12,7 @@
 // driver that votes (the boot framebuffer: ABL left MMCX at NOM_L1, and nothing natively lowers it): its need is the MMCX floor every
 // client declares (Sm8750Video's sm8750-video-mmcx-floor, Sm8750Camera's sm8750-camera-mmcx-floor, both 0x140 by default); the floor word
 // keeps the highest floor any client declared, so no client's vote ever goes below another's floor. Sm8750Gpu votes CX, MX, the DDR
-// BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. A client slot is reserved for the display
-// and one for the GPU, for when either votes one of these resources.
+// BCMs (SH0, MC0, ACV) and CN0 from DRV-2, none of these three: it only defines the words. The panel and DPTX hold independent MMCX slots.
 //
 // The words (defined by Sm8750Gpu in board/Sm8750Gpu.cpp next to sm8750_scm_owner and the WCN rails' words, for the same reason:
 // Sm8750Gpu links before every user, whose descriptors name org.piano.driver.Sm8750Gpu as a library, so the KC resolves every import
@@ -58,8 +57,8 @@ enum {
     SM8750_MM_ALL = (1u << SM8750_MM_RESOURCES) - 1,
     SM8750_MM_VIDEO = 0,                       // clients
     SM8750_MM_CAMERA = 1,
-    SM8750_MM_DISPLAY = 2,                     // reserved
-    SM8750_MM_GPU = 3,                         // reserved
+    SM8750_MM_DISPLAY = 2,                     // internal panel
+    SM8750_MM_DP = 3,                          // DPTX, independent of the panel
     SM8750_MM_CLIENTS = 4,
     SM8750_MM_WORDS = 32,
 };

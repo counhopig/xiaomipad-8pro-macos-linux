@@ -592,10 +592,12 @@ def ir_version():
 
 
 def extra_version(name):
-    # Each extra driver hashes only the board.toml section it reads: torch and dp read none at compile time;
+    # Each extra driver hashes only the board.toml section it reads: dp uses [display.external],
     # camera reads [camera] only (drivers/soc/camera/board-header.py).
     state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs'](name))
     files = []
+    if name == 'dp':
+        state.update(json.dumps(load_board()['display'].get('external'), sort_keys=True).encode())
     if name == 'camera':
         cam_cfg = load_board()['camera']
         state.update(json.dumps(cam_cfg, sort_keys=True).encode())

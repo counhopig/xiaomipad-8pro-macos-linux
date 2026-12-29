@@ -1,5 +1,5 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
 
-小米平板 8 Pro 的 `Sm8750Dp` 接收 `PianoPower` 转发的 USB-C 通知。它用 PianoDp 的解析器识别端口 0 的引脚分配、正反插方向和热插拔信号。注册前的通知不会重放。`LastPortEvent` 只代表最后收到的有效通知，不能证明外屏正在输出。
+小米平板 8 Pro 的 USB 主机线程接收 PianoPower 转发的端口 0 通知，管理 DIO4485 AUX 开关和组合 PHY。C/E 使用四条 DP 通道，D/F 使用两条并保留 USB 3。两种模式均保留 USB 2。WCD9390 模型仅供测试。
 
-服务不读写 DIO4485、PHY 或显示控制器。目录中的 WCD9390 模型只用于主机测试。
+Sm8750Dp 在 HPD 有效、显示客户端已连接且 DPU 已保电时启动单路 SST。链路最高训练到 HBR3，支持的 DSC 时序排在非压缩模式之后，睡眠时关闭链路。音频需要独立客户端。可用 `sm8750-dp=0` 关闭外显路径，服务属性 `sm8750-dp`、`sm8750-dp-aux-errors` 和 `sm8750-dp-sound` 提供诊断。主机模型覆盖 DSC 4K120 和 5K60，线缆、显示器和平板仍需实机验证。

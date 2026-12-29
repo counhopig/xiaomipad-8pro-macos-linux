@@ -1262,6 +1262,7 @@ static void testPll()
 {
   struct Hw {
     DpPllRail rail{{0x100, {0, 0x140, 0x180}, 3}};
+    uint64_t nowUs() { return 0; }
     unsigned votes = 0, ivco = 0;
     bool deny = false, timeout = false, powered = false;
     bool pllRail(bool turbo) {

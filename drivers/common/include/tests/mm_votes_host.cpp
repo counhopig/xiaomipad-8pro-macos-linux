@@ -186,6 +186,24 @@ static void testOneUser()
   CHECK(sequences == 3 * (4 + 16 + 64 + 256 + 1024 + 4096));
 }
 
+static void testDpRelease()
+{
+  volatile uint32_t words[SM8750_MM_WORDS]{}, lock = 0;
+  Drv2 d;
+  Client panel, dp;
+  setup(panel, d, words, &lock, 1, SM8750_MM_DISPLAY, kVlvlNomL1);
+  setup(dp, d, words, &lock, 2, SM8750_MM_DP, 0);
+  CHECK(!sm8750_mm_votes_rails(&panel.v, 0, kVlvlNomL1));
+  CHECK(!sm8750_mm_votes_rails(&dp.v, 0, 0x180));
+  d.failNext = 1;
+  CHECK(sm8750_mm_votes_rails(&dp.v, 0, 0) == Sm8750MmSend);
+  CHECK(words[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_DP)] == 0x180);
+  CHECK(!sm8750_mm_votes_rails(&dp.v, 0, 0));
+  CHECK(!words[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_DP)]);
+  CHECK(words[sm8750_mm_need_index(SM8750_MM_MMCX, SM8750_MM_DISPLAY)] == kVlvlNomL1);
+  CHECK(d.held[kMmcxAddr] == lvl(SM8750_MM_MMCX, kVlvlNomL1));
+}
+
 static void testTwoUsers()
 {
   volatile uint32_t words[SM8750_MM_WORDS] = {};
@@ -409,6 +427,7 @@ int main()
   CHECK(sm8750_mm_bcm_vote(needs.data(), unsigned(needs.size())) ==
         (SM8750_MM_BCM_COMMIT | SM8750_MM_BCM_VALID | 0x3fffu << 14 | 7u));
   testOneUser();
+  testDpRelease();
   testTwoUsers();
   testFailures();
   testThreads();
