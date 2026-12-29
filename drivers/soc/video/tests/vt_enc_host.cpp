@@ -568,6 +568,29 @@ void testAnnexBAndAvccAndSbuf()
     assert(!options({}, {}, {-1, {}}).hasSet);
   }
 
+  // Accumulate at most four references across duplicate item keys or duplicate lists.
+  for (bool duplicateList : {false, true}) {
+    Plist p;
+    const int key = p.string("ReferenceFrameNumDriver");
+    const int keys[] = {key, key, key, key};
+    const int vals[] = {p.integer(1), p.integer(2), p.integer(3), p.integer(4)};
+    int items[4];
+    for (int i = 0; i < 4; ++i) items[i] = p.dict(&key, &vals[i], 1);
+    const int extra = p.integer(1000);
+    const int overflow = p.dict(&key, &extra, 1);
+    const int repeated[] = {p.dict(keys, vals, 4), overflow};
+    const int list = p.string("ReferenceL0");
+    const int lists[] = {list, list};
+    const int arrays[] = {duplicateList ? p.array(items, 4) : p.array(repeated, 2), p.array(&overflow, 1)};
+    uint8_t bytes[2048];
+    PlistView view;
+    assert(view.parse(bytes, p.write(p.dict(lists, arrays, duplicateList ? 2 : 1), bytes, sizeof bytes)));
+    FrameOptions parsed;
+    parsed.parse(view);
+    assert(parsed.referenceCount == 4);
+    for (int i = 0; i < 4; ++i) assert(parsed.references[i] == i + 1);
+  }
+
   // Reject malformed Annex-B (forbidden bit set, truncated, no start code, zero capacity).
   const uint8_t badForbidden[] = {0, 0, 0, 1, 0xe5, 0x00};
   assert(!convertAnnexBToAvcc(badForbidden, sizeof badForbidden, avcc, sizeof avcc, pLen, ps, pSync, pUpd));

@@ -338,7 +338,8 @@ struct FrameOptions {
         pv.arrayItems(ref, items, 4, n);
         for (uint32_t i = 0; i < n && i < 4; ++i)
           pv.forEachDict(items[i], [&](const char *rk, uint64_t rv) {
-            if (!strcmp(rk, "ReferenceFrameNumDriver") && pv.asInt(rv, v)) references[referenceCount++] = v;
+            if (referenceCount < 4 && !strcmp(rk, "ReferenceFrameNumDriver") && pv.asInt(rv, v))
+              references[referenceCount++] = v;
             return referenceCount < 4;
           });
       }
