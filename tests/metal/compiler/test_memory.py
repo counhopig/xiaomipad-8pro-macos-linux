@@ -66,6 +66,16 @@ class Clears(unittest.TestCase):
                     self.assertEqual(want, run(MEMSET.format(1, 4, '%b', byte, size), words))
                     self.assertEqual(want, run(private('[300 x i32]', MEMSET.format(0, 4, '%x', byte, size), 300), words))
 
+    def test_of_as_much_as_a_buffer_says(self):
+        words = [0x11111111 * n for n in range(1, 8)]
+        clear = '%n = load i32, ptr addrspace(1) %b\n%size = zext i32 %n to i64\n%byte = trunc i32 %n to i8\n'
+        for size in (0, 1, 7, 24):
+            with self.subTest(size):
+                want = struct.pack('<i', size) + bytes([size]) * size + struct.pack('<7i', *words)[4 + size:]
+                for body in (clear + '%at = getelementptr i32, ptr addrspace(1) %b, i64 1\n' + MEMSET.format(1, 4, '%at', '%byte', '%size'),
+                             private('[7 x i32]', clear + '%at = getelementptr i32, ptr %x, i64 1\n' + MEMSET.format(0, 4, '%at', '%byte', '%size'), 7)):
+                    self.assertEqual(want, struct.pack('<7i', *run(body, [size, *words[1:]])))
+
     def test_of_padding_byte_by_byte_cost_nothing(self):
         """How Metal's front end writes the initializer of a structure with padding: a loop with a pointer for its counter."""
         loop = '''%begin = getelementptr { i32, [12 x i8], <4 x i32> }, ptr %x, i32 0, i32 1, i32 0

@@ -18,3 +18,4 @@ paths = ["tests/backend", "tests/compiler", "tests/conformance", "tests/driver_c
 # 54e1b305bc944b1d26e370d2a2580fd157e71c71 compiler: compute half remainders without rounding the product to half
 # f3900ef3272042c3171f9ff51883919331447e5b compiler: widen bfloat in one place and round it in one
 # 4c5b0aab5dc64a9be891ad0295f8831d707ba66f tests: check that a bfloat multiply-add rounds in its own format
+# e492e032f432b4a3c9b82a8ee4860a5892fbb0a7 compiler: fill memory of a length that only the function knows

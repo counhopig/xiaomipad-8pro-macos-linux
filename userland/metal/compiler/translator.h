@@ -116,7 +116,7 @@ public:
     Value load(nir_deref_instr *, llvm::Type *, unsigned access);
     void store(nir_deref_instr *, llvm::Type *, const Value &, unsigned access);
     void copy(const llvm::Value *to, const llvm::Value *from, const llvm::Value *bytes, unsigned toAlign, unsigned fromAlign, bool overlapping);
-    void fill(const llvm::Value *to, uint8_t byte, uint64_t bytes, unsigned align);
+    void fill(const llvm::Value *to, nir_def *byte, const llvm::Value *bytes, unsigned align);
 
     // stage_io.cpp
     nir_def *heapSlot(const llvm::Value *resource) { return nir_unpack_64_2x32_split_x(&b, def(resource)); }

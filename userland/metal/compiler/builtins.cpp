@@ -517,7 +517,7 @@ template <bool overlapping> Value copyMemory(const Call &c) {
     return {};
 }
 Value fillMemory(const Call &c) {
-    c.t.fill(c.operand(0), c.immediate(1), c.immediate(2), llvm::cast<llvm::CallBase>(c.call).getParamAlign(0).valueOrOne().value());
+    c.t.fill(c.operand(0), c.def(1), c.operand(2), llvm::cast<llvm::CallBase>(c.call).getParamAlign(0).valueOrOne().value());
     return {};
 }
 

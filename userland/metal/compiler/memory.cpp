@@ -407,14 +407,19 @@ static bool clearMembers(nir_builder *b, nir_deref_instr *d, int64_t bytes) {
     return d && clear(b, d, start, start + bytes);
 }
 
-void Translator::fill(const llvm::Value *to, uint8_t byte, uint64_t bytes, unsigned align) {
+void Translator::fill(const llvm::Value *to, nir_def *byte, const llvm::Value *size, unsigned align) {
+    auto *known = dyn_cast<llvm::ConstantInt>(size);
+    const uint64_t bytes = known ? known->getZExtValue() : UINT32_MAX;     // else one at a time
+    const auto each = nir_get_scalar(byte, 0);
+    const bool clears = nir_scalar_is_const(each) && !nir_scalar_as_uint(each);
     auto *d = asDeref(def(to));
-    if (!byte && bytes <= mostBytes && d && (d->modes & shaderMemory) && clearMembers(&b, d, bytes)) return;
+    if (clears && bytes <= mostBytes && d && (d->modes & shaderMemory) && clearMembers(&b, d, bytes)) return;
     auto *pieces = piecesOf(module.getContext(), bytes, align);
     auto *cells = deref(to, pieces, align);
     auto *g = glsl_get_array_element(cells->type);
-    nir_def *value = nir_replicate(&b, nir_imm_intN_t(&b, 0x0101010101010101ull * byte, glsl_get_bit_size(g)), glsl_get_vector_elements(g));
-    repeat(nir_imm_int(&b, pieces->getNumElements()), [&](nir_def *n) { nir_store_deref(&b, element(&b, cells, n), value, ~0); });
+    const unsigned bits = glsl_get_bit_size(g);
+    nir_def *value = nir_replicate(&b, nir_imul_imm(&b, nir_u2uN(&b, byte, bits), 0x01010101 & u_uintN_max(bits)), glsl_get_vector_elements(g));
+    repeat(known ? nir_imm_int(&b, pieces->getNumElements()) : nir_u2u32(&b, def(size)), [&](nir_def *n) { nir_store_deref(&b, element(&b, cells, n), value, ~0); });
 }
 
 // ---- lowering
