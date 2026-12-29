@@ -47,9 +47,9 @@ static void reset(int32_t baseline = 0)
 
 static void peak(bool ring, unsigned x, unsigned y, int32_t amplitude = 1016)
 {
-  assert(x < 40 && y < 60);
-  put((ring ? 2020 : 100) + 2 * (11 * 40 + x), amplitude);
-  put((ring ? 2980 : 1060) + 2 * (8 * y + 7), amplitude);
+  assert(x < 60 && y < 40);
+  put((ring ? 2020 : 100) + 2 * (y * 12 + 11), amplitude);
+  put((ring ? 2980 : 1060) + 2 * (7 * 60 + x), amplitude);
 }
 
 static bool solve(SolverConfig cfg = {})
@@ -89,8 +89,8 @@ static void grid()
     for (unsigned y : {0u, 1u, 2u}) {
       reset();
       for (bool ring : {false, true}) {
-        peak(ring, 39 * x / 2, 59 * y / 2);
-        peak(ring, (39 * x + 1) / 2, (59 * y + 1) / 2);
+        peak(ring, 59 * x / 2, 39 * (2 - y) / 2);
+        peak(ring, (59 * x + 1) / 2, (39 * (2 - y) + 1) / 2);
       }
       assert(solve());
       assert(result.tip.xQ8 == int32_t(x * 3199 * 128));
@@ -109,43 +109,86 @@ static void tilt()
   for (int dx : {-1, 1}) {
     for (int dy : {-1, 1}) {
       reset();
-      peak(false, 20, 30);
-      peak(true, 20 + dx, 30 + dy);
-      assert(solve());
-      assert(result.pen.tiltX == dx * 10 && result.pen.tiltY == dy * 5);
-      assert(result.tiltXQ8 * dx > 2623 && result.tiltXQ8 * dx < 2626);
-      assert(result.tiltYQ8 * dy > 1156 && result.tiltYQ8 * dy < 1160);
+      peak(false, 30, 20);
+      peak(true, 30 + dx, 20 - dy);
+      assert(solve() && result.hasRing && result.tipDown);
+      assert(result.pen.tiltX == dx * 41 && result.pen.tiltY == dy * 41);
+      assert(result.tiltXQ8 * dx >= 10409 && result.tiltXQ8 * dx <= 10411);
+      assert(result.tiltYQ8 * dy >= 10509 && result.tiltYQ8 * dy <= 10512);
     }
   }
   reset();
-  peak(false, 0, 59, -32768);
-  peak(true, 39, 0, -32768);
+  peak(false, 0, 39, -32768);
+  peak(true, 59, 0, -32768);
   assert(!solve());
   SolverConfig cfg;
   cfg.negative = true;
   cfg.degreesPerPixelQ8 = 65535;
-  assert(solve(cfg));
-  assert(result.pen.tiltX == 60 && result.pen.tiltY == -60);
+  assert(solve(cfg) && result.hasRing && !result.pen.tiltX && !result.pen.tiltY);
+  cfg.borderTiltMarginPx = 0;
+  cfg.flipY = false;
+  assert(solve(cfg) && result.pen.tiltX == 60 && result.pen.tiltY == -60);
   cfg.swapXY = true;
-  assert(solve(cfg));
-  assert(result.pen.point.x == 3199 && result.pen.point.y == 0);
+  assert(solve(cfg) && result.pen.point.x == 3199 && result.pen.point.y == 0);
   cfg.flipX = cfg.flipY = true;
-  assert(solve(cfg));
-  assert(result.pen.point.x == 0 && result.pen.point.y == 2135);
+  assert(solve(cfg) && result.pen.point.x == 0 && result.pen.point.y == 2135);
   assert(result.pen.tiltX == 60 && result.pen.tiltY == -60);
+}
+
+static void calibration()
+{
+  // Asymmetric axes, first lanes, no use of the peak fixture helper.
+  reset();
+  put(100 + 2 * (12 * 39), 1016);
+  put(1060 + 2 * 59, 1016);
+  packet[80] = 1;
+  assert(solve() && !result.hasRing && !result.tipDown);
+  assert(result.pen.point.x == 3199 && !result.pen.point.y);
+  SolverConfig cfg;
+  cfg.flipY = false;
+  assert(solve(cfg) && result.pen.point.y == 2135);
+  for (unsigned i = 0; i <= 4; ++i) {
+    reset();
+    peak(false, i, 20);
+    peak(true, i + 1, 19);
+    assert(solve());
+    const int faded = result.tiltXQ8, edge = result.pen.point.x;
+    SolverConfig untapered;
+    untapered.borderTiltMarginPx = 0;
+    assert(solve(untapered) && result.pen.tiltY == 41);
+    assert(faded == (edge < 160 ? result.tiltXQ8 * edge / 160 : result.tiltXQ8));
+  }
+  reset();
+  peak(false, 25, 20);
+  peak(true, 25, 20);
+  peak(true, 29, 24);
+  assert(solve() && result.hasRing && result.ring.energy == 4000);
+  peak(false, 28, 23);
+  assert(!solve());  // tip window is narrower, equal second maximum
+  reset(17);
+  peak(false, 18, 19, 32);  // 8 lanes: (16+7)/8 < 3
+  assert(!solve());
+  // Constant unit background in both planes, SNR exactly three.
+  reset();
+  for (unsigned i = 0; i < 40; ++i) put(100 + 24 * i, 17);
+  for (unsigned i = 0; i < 60; ++i) put(1060 + 2 * i, 17);
+  peak(false, 25, 16, 17);
+  assert(!solve());
+  peak(false, 25, 16, 18);
+  assert(solve() && result.tip.snrQ8 == 3 * 256);
 }
 
 static void extremes()
 {
   reset();
-  peak(false, 39, 59, 32767);
-  assert(!solve());  // no ring
-  peak(true, 39, 59, 32767);
+  peak(false, 59, 0, 32767);
+  assert(solve() && !result.hasRing && !result.pen.tiltX && !result.pen.tiltY);
+  peak(true, 59, 0, 32767);
   assert(solve());
   assert(result.tip.energy == 2 * (32767 - 16));
-  peak(false, 0, 0, 20000);
+  peak(false, 0, 39, 20000);
   assert(solve() && result.pen.point.x == 3199 && result.pen.point.y == 2135);
-  peak(false, 0, 0, 32767);
+  peak(false, 0, 39, 32767);
   assert(!solve());
   assert(!result.pen.valid && !result.tip.energy);
   reset();
@@ -167,6 +210,7 @@ int main()
   baseline();
   grid();
   tilt();
+  calibration();
   extremes();
   std::puts("stylus_solver_host: passed");
 }
