@@ -87,6 +87,34 @@ int main() {
     assert(publish(&owner, battery, contract, view, 10000));
     assert(IOService::attaches == before + 3 && IOService::detaches == 1);
 
+    // An online but draining pack gets a new negotiation window after each reset.
+    PbmState low = makeBattery(4000000, 1500000, true);
+    low.value[PbmCapacity] = 200;
+    low.value[PbmChargeCounter] = 240000;
+    view.online = true;
+    view.limitHeld = false;
+    unsigned emergencies = getPMRootDomain()->emergencies;
+    auto sample = [&](uint64_t now, bool critical) {
+        assert(publish(&owner, low, contract, view, now));
+        assert(published->external == !critical && published->critical == critical);
+        if (critical) ++emergencies;
+        assert(getPMRootDomain()->emergencies == emergencies);
+    };
+    sample(20000, false);
+    sample(50000, true);
+    invalidate();
+    sample(50100, false);
+    sample(80099, false);
+    sample(80100, true);
+    pianopower::wake();
+    sample(80200, false);
+    sample(110199, false);
+    sample(110200, true);
+    pianopower::wake();
+    view.online = false;
+    low.value[PbmUsbOnline] = 0;
+    sample(110300, true);  // Offline at 2% is immediately critical.
+
     puts("PowerSource: ChargerData NotChargingReason is 64-bit and resets on release/stale");
     return 0;
 }

@@ -153,6 +153,7 @@ class IOPMPowerSource : public IOService {
     bool charging_ = false;
 public:
     unsigned statusUpdates = 0;
+    bool external = false, critical = false;
     ~IOPMPowerSource() override {
         for (auto &property : psProperties_) property.second->release();
     }
@@ -168,12 +169,12 @@ public:
         return found == psProperties_.end() ? nullptr : found->second;
     }
     void setBatteryInstalled(bool) {}
-    void setExternalConnected(bool) {}
+    void setExternalConnected(bool value) { external = value; }
     void setExternalChargeCapable(bool) {}
     void setIsCharging(bool value) { charging_ = value; }
     bool isCharging() const { return charging_; }
     void setAtWarnLevel(bool) {}
-    void setAtCriticalLevel(bool) {}
+    void setAtCriticalLevel(bool value) { critical = value; }
     void setCurrentCapacity(unsigned) {}
     void setMaxCapacity(unsigned) {}
     void setVoltage(int) {}
@@ -183,9 +184,12 @@ public:
     void updateStatus() { ++statusUpdates; }
 };
 
+enum { kIOServiceSynchronous = 2, kIOPMPowerEmergency = 32 };
+
 class IOPMrootDomain : public OSObject {
 public:
-    void receivePowerNotification(unsigned) {}
+    unsigned emergencies = 0;
+    void receivePowerNotification(unsigned event) { if (event == kIOPMPowerEmergency) ++emergencies; }
 };
 
 inline IOPMrootDomain *getPMRootDomain() {
@@ -204,7 +208,6 @@ inline void clock_get_calendar_microtime(clock_sec_t *sec, clock_usec_t *usec) {
 inline bool PE_parse_boot_argn(const char *, void *, int) { return false; }
 inline void IOLog(const char *, ...) {}
 
-enum { kIOServiceSynchronous = 2, kIOPMPowerEmergency = 32 };
 enum {
     kIOPSFamilyCodeDisconnected = 0,
     kIOPSFamilyCodeUSBHost = 1,

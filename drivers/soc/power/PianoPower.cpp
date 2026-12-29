@@ -1766,6 +1766,7 @@ static void worker(void *, wait_result_t) {
             usbcWake.notify();
             IOLockLock(lock);
         }
+        bool woke = false;
         if (!runtime.count && !runtime.wake && !runtime.lifecycle.exitRequested()) {
             const bool sleepWantLoop = runtime.sleepHandover;
             uint64_t deadline;
@@ -1805,6 +1806,7 @@ static void worker(void *, wait_result_t) {
                 if (session.deadline) session.deadline += slept;
                 asleep += slept;
                 session.model.wake();
+                woke = true;
                 Sm8750ChargeContract &c = session.contract;
                 if (c.sent_ms) c.sent_ms += slept;
                 if (c.command_ms) c.command_ms += slept;
@@ -1832,6 +1834,7 @@ static void worker(void *, wait_result_t) {
         }
         runtime.wake = false;
         IOLockUnlock(lock);
+        if (woke) pianopower::wake();
         if (dropped) number("DroppedMessages", dropped);
     }
 }
