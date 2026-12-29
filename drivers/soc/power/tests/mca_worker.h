@@ -633,4 +633,47 @@ static void bypassFailures() {
         assert(quiesceMca(true));
     }
 }
+
+static void contractWakeTimeline() {
+    enum Scenario { Continuous, Restart, Swap };
+    for (auto scenario : {Continuous, Restart, Swap}) {
+        reset();
+        auto &c = session.contract;
+        c.version = 0x120;
+        c.pd = c.connector = 1;
+        c.rdo = 0x130280a0;
+        const auto service = session.epoch, generation = c.generation;
+        enterSleep();
+        nowMs += 100;
+        if (scenario == Restart) {
+            session.epoch = ++runtime.epoch;
+            sm8750_contract_link(&c, true);
+        } else if (scenario == Swap) {
+            notifySource();
+            uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{}, rep[64]{};
+            assert(sm8750_contract_next(&c, nowMs, req));
+            pbat_put32(rep, SM8750_CONTRACT_OWNER);
+            pbat_put32(rep + 4, 1);
+            pbat_put32(rep + 8, SM8750_CONTRACT_READ);
+            rep[12] = 0x20;
+            rep[13] = 1;
+            pbat_put32(rep + 16, 1u << 1);
+            assert(sm8750_contract_receive(&c, ++nowMs, rep, sizeof rep) == 2);
+            mcaPump.observeSource(c);
+            assert(c.connector_event);
+        }
+        session.contractRefresh = nowMs + 2000;
+        wake();
+        assert(!runtime.wakeReset && !session.contractRefresh && runtime.events != reviewedEvent);
+        assert((session.epoch != service) == (scenario == Restart));
+        assert((c.generation != generation) == (scenario != Continuous));
+        assert(bool(c.status_valid) == (scenario == Continuous));
+        assert(!c.status_valid || c.rdo == 0x130280a0);
+        sm8750_contract_refresh(&c);
+        uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{};
+        assert(sm8750_contract_next(&c, nowMs, req));
+        assert(c.stage == (scenario == Restart ? Sm8750ContractProbe : Sm8750ContractStatus));
+        assert(!sm8750_contract_next(&c, nowMs, req));
+    }
+}
 }

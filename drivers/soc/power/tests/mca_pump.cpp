@@ -697,7 +697,8 @@ static void statusAdvanceAndRetry() {
         if (msg && msgLen) memcpy(out + 28, msg, msgLen);
     };
     auto drive = [&](McaPump &pump, McaSource &src, Sm8750ChargeContract &c, uint64_t &now,
-                     uint32_t rdo, bool allowPermitCheck, uint32_t pv, uint32_t svc, const McaPumpStamp &stamp) {
+                     uint32_t rdo, bool allowPermitCheck, uint32_t pv, uint32_t svc, const McaPumpStamp &stamp,
+                     McaInput *mismatch = nullptr) {
         uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{}, rep[64]{}, msg[9]{};
         const uint32_t flags = (3u << 16) | (1u << 19);
         pbat_put32(msg, flags); pbat_put32(msg + 4, rdo);
@@ -732,7 +733,16 @@ static void statusAdvanceAndRetry() {
                 uint32_t cci = c.stage == Sm8750ContractAck ? (1u << 29) :
                     (c.stage == Sm8750ContractStatus || c.stage == Sm8750ContractVerify) ? ((1u << 31) | (9u << 8)) : (1u << 31);
                 makeFrame(rep, cci, (c.stage == Sm8750ContractStatus || c.stage == Sm8750ContractVerify) ? msg : nullptr, 9);
-                src.check(c, now, 0); sm8750_contract_receive(&c, now, rep, 64); pump.observeSource(c);
+                if (c.stage == Sm8750ContractCapability) {
+                    uint8_t caps[16]{};
+                    caps[4] = 1;
+                    makeFrame(rep, (1u << 31) | (16u << 8), caps, sizeof caps);
+                }
+                if (mismatch && c.stage == Sm8750ContractVerify) pbat_put32(rep + 32, rdo ^ 1);
+                src.check(c, now, 0);
+                const int change = sm8750_contract_receive(&c, now, rep, 64);
+                pump.observeSource(c);
+                if (mismatch && (change < 0 || c.notify_pending)) mismatch->cancel(c);
             }
             if (allowPermitCheck) assert(!pump.permitUntil(now, svc, c, src, stamp, kPropPps, pv));
             ++now;
@@ -798,6 +808,84 @@ static void statusAdvanceAndRetry() {
         s.pump.observeLink(s.now, s.service, s.source, &s.sample);
         s.pump.step(s.now, s.service, s.source, &s.sample, s.packs, raw, at, 100, false, true, false, true, true, stamp, []() { return false; });
         assert(s.in("set-start") && !strcmp(s.pump.exitName(), "none"));
+    }
+    // PianoPower::pump keeps contractRefresh outside the wire state.
+    // Replay both OS4 deadlines with no exclusive control or other wakeup.
+    // A CHANGED clears wanted, but the next periodic poll still issues a
+    // Probe. The unrelated MCA retry clock starts only after stop completes.
+    for (unsigned period : {500u, 2000u}) {
+        Session s;
+        McaInput input;
+        uint32_t pv = 0;
+        auto &c = s.source;
+        setup(s, input.source, pv);
+        const auto gen = c.generation, seq = c.seq;
+        const auto start = s.now, due = start + period;
+        sm8750_contract_refresh(&c);
+        drive(s.pump, input.source, c, s.now, 0x6303843cu, true, pv, s.service, stamp, &input);
+        assert(c.last_error == SM8750_CONTRACT_CHANGED && !c.status_valid && !c.quarantined);
+        assert(c.generation == gen + 2 && c.seq == seq && c.stage == Sm8750ContractIdle);
+        assert(!c.wanted && !c.in_flight && !c.wire && s.now < due);
+        const auto failed = s.now;
+        auto step = [&] {
+            uint64_t at = 0;
+            const auto raw = input.source.unmapped(c, s.now, &at);
+            s.pump.step(s.now, s.service, c, &s.sample, s.packs, raw, at, 100, false, true, false,
+                        true, true, stamp, [] { return false; });
+        };
+        step();
+        assert(s.in("stopping") && !strcmp(s.pump.exitName(), "safety"));
+        auto progress = [&] {
+            uint32_t prop = 0, value = 0;
+            bool write = false;
+            uint8_t blob[16]{}, length = 0;
+            if (s.pump.nextMcaOp(s.now, prop, value, write, blob, length)) {
+                const bool ok = !write || s.pump.permitUntil(s.now, s.service, c, input.source, stamp, prop, value);
+                assert(!write || prop != kPropPps || !ok);
+                s.pump.onMcaOpDone(prop, value, write, ok, s.now);
+            }
+            s.now += 50;
+            step();
+        };
+        while (!s.in("idle") && s.now + 50 < due) progress();
+        uint64_t stopped = s.in("idle") ? s.now : 0;
+        uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{};
+        assert(!sm8750_contract_next(&c, due - 1, req));
+        s.now = due;
+        sm8750_contract_refresh(&c);
+        assert(sm8750_contract_next(&c, s.now, req) && c.stage == Sm8750ContractProbe);
+        assert(!sm8750_contract_next(&c, s.now, req));
+        uint8_t rep[64]{};
+        makeFrame(rep, 0, nullptr, 0);
+        assert(sm8750_contract_receive(&c, ++s.now, rep, sizeof rep) > 0);
+        s.pump.observeSource(c);
+        drive(s.pump, input.source, c, s.now, 0x6303843cu, true, pv, s.service, stamp);
+        assert(c.status_valid && c.seq > seq && !c.wanted && c.stage == Sm8750ContractIdle);
+        assert(!s.pump.permitUntil(s.now, s.service, c, input.source, stamp, kPropPps, pv));
+        const auto recovered = s.now;
+        for (unsigned i = 0; i < 80 && !s.in("idle"); ++i) progress();
+        assert(s.in("idle"));
+        if (!stopped) stopped = s.now;
+        printf("OS4 service=%u generation=%u seq=%u CHANGED=+%u safety idle=+%u probe=+%u valid=+%u ms\n",
+               s.service, c.generation, c.seq, unsigned(failed - start), unsigned(stopped - start),
+               period, unsigned(recovered - start));
+    }
+    {
+        Session s;
+        McaSource src;
+        uint32_t pv = 0;
+        setup(s, src, pv);
+        auto &c = s.source;
+        uint8_t req[SM8750_CONTRACT_REQUEST_MAX]{};
+        sm8750_contract_refresh(&c);
+        assert(sm8750_contract_next(&c, s.now, req));
+        assert(!sm8750_contract_next(&c, s.now + 1500, req) && c.quarantined);
+        s.pump.observeSource(c);
+        sm8750_contract_refresh(&c);
+        assert(!sm8750_contract_next(&c, s.now + 5000, req));
+        assert(!s.pump.permitUntil(s.now + 5000, s.service, c, src, stamp, kPropPps, pv));
+        sm8750_contract_link(&c, true);
+        assert(sm8750_contract_next(&c, s.now + 31500, req) && c.stage == Sm8750ContractProbe);
     }
     {   // ex=contract diagnostic trace logs ce/sv/unm/stg/w/n/unc/g/q once on entering stopping.
         Session s; McaSource src; uint32_t pv = 0;
@@ -1509,7 +1597,8 @@ static void mippsSettleAndTrace() {
         assert(s.in("stopping") && !strcmp(s.pump.exitName(), "contract"));
         assert(strstr(s.pump.traceText(), "l=") != nullptr && strstr(s.pump.traceText(), "bm=") != nullptr);
         s.tick(PIANO_CP_GUARD_MS);
-        s.tick();
+        if (!s.in("idle")) s.tick();
+        const auto stopped = s.now;
         assert(s.in("idle"));
         // Restore live APDO offer while still inside the 5 s non-fault retry window.
         s.source.rdo = 0x6303843cu;
@@ -1521,6 +1610,11 @@ static void mippsSettleAndTrace() {
         d.ppsWord = encodePpsWord(9000u, 3000u);
         s.pump.deferBuckPps(d, 500u);
         assert(!d.askHv() && d.ppsWord == 0);
+        while (s.now + 250 < stopped + 5000) s.tick();
+        s.tick(unsigned(stopped + 4999 - s.now));
+        assert(s.in("idle") && s.pump.retryHold());
+        s.tick(1);
+        assert(!s.pump.retryHold() && !s.in("idle"));
     }
     {
         // On hw-fault-latched, retryHold() is false and deferBuckPps() releases McaPolicy 9 V immediately.
@@ -2185,6 +2279,7 @@ int main() {
     worker::wakeBeforeTimeout();
     worker::sleepRaiseTimeout();
     worker::sleepSourceChanges();
+    worker::contractWakeTimeline();
     bridgeOffer();
     statusAdvanceAndRetry();
     missedSleep();
