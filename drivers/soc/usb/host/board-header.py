@@ -19,6 +19,12 @@ def main():
     board = tomllib.loads(args.board.read_text())
     usb = board["usb"]
     mux = usb["host"]
+    external = "external" in board.get("display", {})
+    pins = mux.get("sbu_i2c_pins") if external else [0, 0]
+    if external and (mux.get("sbu_mux"), mux.get("sbu_i2c_bus"), mux.get("sbu_i2c_address"), pins) != (
+        "dioo,dio4485", 3, 0x42, [44, 45]
+    ):
+        raise SystemExit("unsupported piano SBU switch or I2C wiring")
     otg_boost_ma = board.get("power", {}).get("otg_boost_ma", 500)
     if not isinstance(otg_boost_ma, int) or isinstance(otg_boost_ma, bool) or not 0 <= otg_boost_ma <= 65535:
         raise SystemExit(f"otg_boost_ma {otg_boost_ma!r}: expected integer mA in 0..65535")
@@ -29,7 +35,7 @@ def main():
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
     orientation_gpio = mux.get("orientation_gpio")
-    if orientation_gpio is None and mux["sbu_mux"] == "dioo,dio4485":
+    if orientation_gpio is None and mux.get("sbu_mux") == "dioo,dio4485":
         orientation_gpio = 61
     if orientation_gpio is not None:
         if not isinstance(orientation_gpio, int) or isinstance(orientation_gpio, bool) or not 0 <= orientation_gpio < 256:
@@ -45,9 +51,11 @@ def main():
         "#pragma once",
         "#include <stdint.h>",
         "namespace pianousb {",
-        f"constexpr char muxName[] = {json.dumps(mux['sbu_mux'])};",
-        f"constexpr unsigned muxBus = {mux['sbu_i2c_bus']};",
-        f"constexpr unsigned muxAddress = {mux['sbu_i2c_address']:#x};",
+        f"constexpr bool externalDisplay = {'true' if external else 'false'};",
+        f"constexpr char muxName[] = {json.dumps(mux.get('sbu_mux', 'none'))};",
+        f"constexpr unsigned muxPins[] = {{{pins[0]}, {pins[1]}}};",
+        f"constexpr unsigned muxBus = {mux.get('sbu_i2c_bus', 0)};",
+        f"constexpr unsigned muxAddress = {mux.get('sbu_i2c_address', 0):#x};",
         f"constexpr bool hasOrientationGpio = {'true' if orientation_gpio is not None else 'false'};",
         f"constexpr unsigned orientationGpio = {orientation_gpio if orientation_gpio is not None else 0};",
         f"constexpr uint16_t traceSdamPpid = {stage0['sdam_ppid']:#x};",

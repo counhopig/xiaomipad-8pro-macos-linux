@@ -133,6 +133,8 @@ typedef struct {
 int sm8750_port_events(const Sm8750PortClient *client, void *context);
 /* The port notifications Sm8750Power received this boot so far (0 while the DSP is not up, below level 2, or nothing was plugged). */
 uint32_t sm8750_port_seen(void);
+/* After registration, merge this port-0 snapshot by sequence with live callbacks. */
+int sm8750_port_snapshot(Sm8750PortEvent *event);
 
 #ifdef __cplusplus
 }

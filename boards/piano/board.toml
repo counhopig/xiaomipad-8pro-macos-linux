@@ -73,6 +73,7 @@ tuning = [[0x51, 0x0e], [0x52, 0x01], [0x53, 0x07], [0x54, 0x03], [0x57, 0x06]]
 sbu_mux = "dioo,dio4485"
 sbu_i2c_bus = 3
 sbu_i2c_address = 0x42
+sbu_i2c_pins = [44, 45]
 orientation_gpio = 61
 # SDAM2 bytes chosen for this port (piano firmware uses 0x48 restart, 0x49 bootflag, 0x4a bootguard,
 # 0x70 boot site, 0x72..0x75 RTC offset; the base piano sleep/poll layout uses 0x68..0x6f).

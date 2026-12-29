@@ -288,11 +288,13 @@ def gpu_version():
 
 def usb_version():
     board = load_board()
-    state = hashlib.sha256(json.dumps({'usb': board['usb'], 'wifi': board['wifi']}, sort_keys=True).encode())
+    policy = {key: board.get(key) for key in ('usb', 'wifi', 'power', 'tlmm', 'boot', 'sleep', 'rtc')}
+    policy['external'] = 'external' in board.get('display', {})
+    state = hashlib.sha256(json.dumps(policy, sort_keys=True).encode())
     state.update(compiler_inputs_tools()['compiler_inputs']('usb'))
     # The host driver includes the upstream Sm8750Power and include headers of drivers/soc/power, Sm8750Dwc3 its UsbcWake.h
     # and the shared WCN rails header generated from [wifi].
-    for root in (REPO / 'drivers/soc/usb', REPO / 'drivers/soc/power/Sm8750Power'):
+    for root in (REPO / 'drivers/soc/usb', REPO / 'drivers/common/tlmm', REPO / 'drivers/soc/power/Sm8750Power'):
         for path in (p for p in sources(root) if 'tests' not in p.relative_to(root).parts):
             state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
     for path in (REPO / 'drivers/soc/power/UsbcWake.h', REPO / 'drivers/soc/wifi/board-header.py',

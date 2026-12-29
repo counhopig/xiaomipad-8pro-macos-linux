@@ -79,3 +79,14 @@ USB A2b shared-domain transaction (2026-11-17), new code by Leo Zhang:
   FSR bits and keeping legal S1 configuration on release); re-expressed in SmmuIdentity.h.
   UsbDomain.h and ControllerLoan.h are new portable owner/borrower and bounded-loan models.
   No third-party Linux source text or Apple binary payload was copied.
+
+Live shared PHY and AUX port:
+  yzddmr6/onepluspad-2pro-macos 4c19514fc7847b5dd0d81e6828c0347e28923fb3
+  ComboPhy.h and ComboPhyTables.h (GPL-2.0-only, Linux sm8750_usb3dpphy_cfg).
+  Sm8750UsbcPort.h, PortNotification.h, Sm8750UsbHost.cpp power and rail
+  integration (BSD-2-Clause-Patent). Preserve piano's controller loan and
+  UCSI publisher. No WCD9395 page selector or USBSS owner on this board.
+  yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a
+  drivers/usb/typec/mux/fsa4480.c:136-165 (GPL-2.0-only) adapted for
+  Dio4485Switch.h with USB2 retained, reserved bits preserved and rollback.
+  sm8750-xiaomi-piano.dts:2075-2108 and sm8750.dtsi:4970 (supplies and I2C3).

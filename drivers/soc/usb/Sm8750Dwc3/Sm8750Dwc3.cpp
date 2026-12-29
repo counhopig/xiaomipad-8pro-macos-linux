@@ -287,6 +287,7 @@ bool gIrqMode;
 IOLock *gSleepLock;
 UsbSleep gSleep;
 enum : uint32_t { kAskNone = 0, kAskOff = 1, kAskOn = 2 };
+bool gComboPinned, gPmRegistered;
 uint32_t gSleepAsk = kAskNone, gSleepSeq, gSleepDone;
 bool qsWrite(uint32_t offset, uint32_t value);
 bool sessionValid(bool on);
@@ -2770,6 +2771,21 @@ OSDefineMetaClassAndStructors(Sm8750Dwc3, IOService)
 IOReturn Sm8750Dwc3::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                          void *param4)
 {
+  if (functionName && functionName->isEqualTo(kComboFunction)) {
+    if (!gSleepLock) return kIOReturnNotReady;
+    // The port worker is the only caller. A failed initial registration
+    // already did PMinit and linked to the platform. Retry only the driver.
+    if (!gPmRegistered) {
+      gPmRegistered = registerPowerDriver(this, sm8750power::powerStates(), sm8750power::kStateCount) == kIOReturnSuccess;
+      if (!gPmRegistered) return kIOReturnNotReady;
+      changePowerStateTo(sm8750power::kOn);
+    }
+    IOLockLock(gSleepLock);
+    const bool ok = !param1 || (gSleep.state() == SleepState::awake && gSleepAsk == kAskNone);
+    if (ok && !param2) gComboPinned = param1 != nullptr;
+    IOLockUnlock(gSleepLock);
+    return ok ? kIOReturnSuccess : kIOReturnNotReady;
+  }
   if (functionName && functionName->isEqualTo(kDomainFunction)) {
     auto *info = static_cast<DomainInfo *>(param1);
     if (!info || info->version != 1 || gArgs.smmu != 2) return kIOReturnUnsupported;
@@ -2930,6 +2946,10 @@ bool Sm8750Dwc3::start(IOService *provider)
   else gNotes.buf = nullptr;   // notes stay synchronous
   if (kernel_thread_start(monitorThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
   if (gArgs.shell && kernel_thread_start(shellThread, nullptr, &thread) == KERN_SUCCESS) thread_deallocate(thread);
+  // A publish callback may immediately add a child (IOServicePM.cpp,
+  // addPowerChild). Initialize before HID, network or handoff publication.
+  gPmRegistered = sm8750power::join(this) == kIOReturnSuccess;
+  if (!gPmRegistered) note("system sleep: PM registration failed, shared PHY inhibited");
   // sm8750-usb-hid=1: the keyboard and the pointer (as PianoButtons publishes its device: from start), their command thread, and so the
   // third port. Without the rings or the thread the device keeps its two ports.
   if (gArgs.hid) {
@@ -2965,8 +2985,6 @@ bool Sm8750Dwc3::start(IOService *provider)
   }
   if (kernel_thread_start(usbThread, prepare ? &gColdLast : nullptr, &thread) != KERN_SUCCESS) { stage(-8, "USB thread"); return true; }
   thread_deallocate(thread);
-  note("system sleep: in the power tree (%#x): disconnect before freeze; full hardware restore and new enumeration on wake",
-       sm8750power::join(this));
   return true;
 }
 
@@ -2976,6 +2994,11 @@ IOReturn Sm8750Dwc3::setPowerState(unsigned long state, IOService *)
   if (!gSleepLock) return sm8750power::kAckNow;
   IOLockLock(gSleepLock);
   if (state == sm8750power::kOff) {
+    if (gComboPinned) {
+      IOLockUnlock(gSleepLock);
+      sm8750power::cancelSystemSleep("Sm8750Dwc3", "combo PHY still in use");
+      return sm8750power::kAckNow;
+    }
     if (!gRunning) {
       gSleep.off(false);
       IOLockUnlock(gSleepLock);

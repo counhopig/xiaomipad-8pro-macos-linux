@@ -18,6 +18,9 @@
 
 namespace sm8750usb {
 
+// Acquire before any DP PHY access. The parent can decline suspend even
+// if the PM watchdog outlives a child still waiting for external fetch idle.
+constexpr const char *kComboFunction = "sm8750-usb-combo";
 constexpr const char *kHandoffFunction = "sm8750-usb-handoff";
 enum HandoffAsk : uint32_t { kAskState = 0, kAskRelease = 1, kAskReclaim = 2, kAskCancel = 3 };
 enum HandoffState : uint32_t {

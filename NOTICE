@@ -886,3 +886,14 @@ MIT / BSD-2-Clause-Patent
   drivers/soc/display/NativeGopDisplay/GopCompose.h, NativeGopDisplay.cpp
   and tests/gop_host.cpp adapt 2-plane &BGA surface normalization for
   zero-copy DPU flips and the deduplicated piano-gop-flip-diag logger.
+
+SM8750 USB-C port and shared PHY
+  drivers/soc/usb/host/Sm8750UsbHost/ComboPhy.h and ComboPhyTables.h
+  (GPL-2.0-only), Copyright (c) 2017 The Linux Foundation, adapt Linux
+  phy-qcom-qmp-combo.c via yzddmr6/onepluspad-2pro-macos 4c19514fc7847b5dd0d81e6828c0347e28923fb3.
+  Dio4485Switch.h (GPL-2.0-only) adapts drivers/usb/typec/mux/fsa4480.c
+  from yzddmr6/linux-sm8750 e87020348141086978e542fcd9661fbf4359e82a,
+  Copyright (C) 2021-2022 Linaro Ltd., 2018-2020 The Linux Foundation.
+  Sm8750UsbcPort.h, PortNotification.h and port integration adapt the
+  BSD-2-Clause-Patent portions of the same OnePlus tree (Leo Zhang,
+  yzddmr6 and contributors). File-level notices and licenses apply.

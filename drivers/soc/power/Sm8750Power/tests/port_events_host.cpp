@@ -48,6 +48,8 @@ int main()
     CHECK(sm8750_port_publish(first.data(), uint32_t(first.size())) == 0);
     CHECK(sm8750_port_seen() == 1);
     CHECK(seen.empty());
+    Sm8750PortEvent snapshot{};
+    CHECK(sm8750_port_snapshot(&snapshot) && snapshot.sequence == 1 && !std::memcmp(snapshot.data, first.data(), 32));
     int ids[5] = {0, 1, 2, 3, 4};
     const Sm8750PortClient client = {record};
     CHECK(sm8750_port_events(&client, &ids[0]) == 0);
@@ -72,6 +74,7 @@ int main()
     std::vector<uint8_t> longOne(40, 0xab);
     CHECK(sm8750_port_publish(longOne.data(), uint32_t(longOne.size())) == 2);
     CHECK(seen.size() == 2 && seen[1].event.length == 40 && seen[1].event.data[31] == 0xab);
+    CHECK(sm8750_port_snapshot(&snapshot) && snapshot.sequence == 2 && !std::memcmp(snapshot.data, second.data(), 32));
     // Four slots in all.
     CHECK(sm8750_port_events(&client, &ids[2]) == 2);
     CHECK(sm8750_port_events(&client, &ids[3]) == 3);

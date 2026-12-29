@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* The USB-C port events' fan-out (Sm8750AdspContract.h, "USB-C port events"): Sm8750Power's side. A small read-only table of client
  * callbacks and the one call the charger driver makes after its codec took a port notification: nothing here sends, acknowledges
- * or decides anything; without a registered client a notification costs one atomic load.
+ * or decides anything; the latest complete port-0 notification is retained for late subscribers.
  * Portable C, no allocation, no I/O; registration and delivery use atomics (no lock: a client registers from its own thread while
  * Sm8750Power's thread may be delivering). Host-tested (tests/port_events_host.cpp). docs/drivers/displayport.md D2. */
 #ifndef SM8750_PORT_EVENTS_H

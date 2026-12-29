@@ -12,6 +12,8 @@ struct Sm8750Dwc3 { IOReturn setPowerState(unsigned long state, IOService *); };
 namespace sm8750power {
 enum : unsigned long { kOff, kOn };
 constexpr IOReturn kAckNow = 0;
+unsigned cancelled = 0;
+void cancelSystemSleep(const char *, const char *) { ++cancelled; }
 }
 
 struct IOLock { bool held = false; } gLockStorage, *gSleepLock = &gLockStorage;
@@ -32,6 +34,12 @@ static uint32_t gHandoffState;
 int main()
 {
   Sm8750Dwc3 usb;
+  // Even a forced PM descent while the child is quarantined must not
+  // schedule clock gating. Only a quiesced child gives the lease back.
+  gComboPinned = true;
+  usb.setPowerState(sm8750power::kOff, nullptr);
+  assert(sm8750power::cancelled == 1 && gSleepAsk == kAskNone && gSleep.state() == SleepState::awake);
+  gComboPinned = false;
   usb.setPowerState(sm8750power::kOff, nullptr);
   assert(gSleepAsk == kAskOff && gSleep.state() == SleepState::awake);
   usb.setPowerState(sm8750power::kOn, nullptr);

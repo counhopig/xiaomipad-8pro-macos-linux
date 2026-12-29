@@ -1246,6 +1246,20 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         test_file.write_text(test_file.read_text() + '\n')
         self.assertEqual(build_mod['usb_version'](), u0)
 
+    def test_usb_header_without_external(self):
+        repo = cloned_repo(self.root, ['tools', 'drivers', 'boards'])
+        board = repo / 'boards/piano/board.toml'
+        header = repo / 'PianoUsbHostBoard.h'
+        build = runpy.run_path(str(repo / 'tools/build'))
+        text = re.sub(r'(?ms)^\[display\.external\].*?(?=^\[)', '', board.read_text())
+        board.write_text(text)
+        before = build['usb_version']()
+        board.write_text(text + '\n[display.external]\n')
+        self.assertNotEqual(before, build['usb_version']())
+        board.write_text(re.sub(r'(?m)^sbu_i2c_pins.*$', '', text))
+        subprocess.run([sys.executable, repo / 'drivers/soc/usb/host/board-header.py', board, header], check=True)
+        self.assertIn('externalDisplay = false', header.read_text())
+
     def test_power_and_thermal_keys_track_includes_and_ignore_tests_directories(self):
         repo = cloned_repo(self.root, ['tools', 'drivers'])
         build = runpy.run_path(str(repo / 'tools/build'))

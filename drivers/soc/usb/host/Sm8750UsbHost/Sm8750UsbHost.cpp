@@ -62,6 +62,12 @@
 #include <stdarg.h>
 #include <sys/sysctl.h>
 #include "ControllerLoan.h"
+#include "ComboPhy.h"
+#include "Dio4485Switch.h"
+#include "PortNotification.h"
+#include <Sm8750DpClient.h>
+#include <Sm8750PowerContract.h>
+#include "../../../../common/tlmm/Sm8750TlmmPins.h"
 #include "UsbDomain.h"
 #include "UsbHostSurvey.h"
 #include "XhciHost.h"
@@ -96,6 +102,7 @@ volatile int32_t sm8750_usbhost_stage = 0;
 namespace {
 
 struct Args {
+  bool combo;
   uint32_t level, delay, xhci, qmp, spmi, watch, period;
   uint32_t diagnosticSeconds, back, csr, utmi, qmpOrient, reset, smmu, slots, attach, irq, probe, a2;   // levels 5 and 6 (a2: our own subclass, path A2)
   uint32_t handoff, debounce, uor;                                    // levels 3 and 4
@@ -560,9 +567,31 @@ struct KernelHal {
     if (off + 4 <= gDma.bytes) wr32(uintptr_t(gDma.va) + off, v);
   }
   void memBarrier() { dsb(); }
+  // UsbCold.h readRail and Sm8750WcnRails.h PPID rules. The SPMI
+  // observer serializes reads with the other clients. No shared VRM writes.
+  bool rails()
+  {
+    using namespace sm8750power;
+    if (!mapRegion(gCore, kSpmiCore, kSpmiCoreBytes) || !mapRegion(gCnfg, kSpmiCnfg, kSpmiCnfgBytes) ||
+        !mapRegion(gObsv, kSpmiObsv, kSpmiObsvBytes)) return false;
+    const Arbiter a = spmiArbiter(gIo);
+    const auto supplied = [&](unsigned sid, unsigned ldo, unsigned minimum) {
+      const unsigned pages[] = {0xc0 + ldo, 0x40 + ldo - 1};
+      for (unsigned page : pages) {
+        const int apid = spmiFindApid(gIo, a, uint16_t(sid << 8 | page)).apid;
+        uint8_t type, status, lo, hi;
+        if (apid < 0 || !spmiByte(apid, 4, type) || type != 4) continue;
+        return spmiByte(apid, 8, status) && spmiByte(apid, 0x40, lo) && spmiByte(apid, 0x41, hi) &&
+               railFloor(lo | (hi << 8), minimum, status);
+      }
+      return false;
+    };
+    return a.v7 && supplied(6, 3, 1200) && supplied(3, 2, 880);
+  }
   uint64_t dmaBus() const { return gDma.bus; }
 };
 KernelHal gHal;
+ComboPhy<KernelHal> gPhy(gHal);
 
 // The SMMU stream 0x40: 1 a bypass bank (Sm8750Dwc3's SmmuStream.h: fine for our non-cacheable rings), 2 the identity-mapped stage 1
 // bank, write-back (SmmuIdentity.h: coherent, for Apple's xHCI), which only Sm8750Dwc3 sets up (sm8750-usb=2): here it is borrowed.
@@ -629,14 +658,14 @@ HostPolicy policy()
   return p;
 }
 
-bool hostSwitchLogged(SwitchResult &sw, unsigned hintOrientation = 0)
+bool hostSwitchLogged(SwitchResult &sw, unsigned hintOrientation = 0, bool usb3 = false)
 {
   if (!gHostDeadline || nowMs() >= gHostDeadline) {
     stage(-10, "host switch refused without a live deadline");
     return false;
   }
   bool orientFailed = false;
-  if (!gArgs.utmi && gArgs.qmpOrient && gArgs.qmp) {
+  if (!gArgs.combo && !gArgs.utmi && gArgs.qmpOrient && gArgs.qmp) {
     const Clocks cOrient = surveyClocks(load);
     const bool haveOrient = hintOrientation == 1u || hintOrientation == 2u || pianousb::hasOrientationGpio;
     if (haveOrient && cOrient.coreOn && cOrient.phyOn && (cOrient.pipe & 1u) && (cOrient.clkrefUsb3 & 1u)) {
@@ -655,7 +684,7 @@ bool hostSwitchLogged(SwitchResult &sw, unsigned hintOrientation = 0)
     }
   }
   Qmp qBefore;
-  const bool qmpOk = !gArgs.utmi && !orientFailed && qmpPipeReady(&qBefore);
+  const bool qmpOk = (!gArgs.combo || usb3) && !gArgs.utmi && !orientFailed && qmpPipeReady(&qBefore);
   HostPolicy hp;
   hp.coreSoftReset = gArgs.csr;
   hp.utmiAsPipe = !qmpOk;
@@ -1645,55 +1674,60 @@ __attribute__((noinline)) void hostSession(char *line, size_t size)
 
 // ------------------------------------------------------------------------------------- levels 3 and 4: the port manager (H3/H4)
 // Altmode events are delivered by the existing PMIC GLINK owner.
-struct RelayMessage {
-  uint32_t length;
-  uint8_t kind;   // 0 UCSI, 1 port notification
-  uint8_t data[SM8750_USBC_MAX_MESSAGE];
-};
-constexpr unsigned kRelayRing = 8;
-struct RelayRx {
-  IOSimpleLock *lock;
-  RelayMessage ring[kRelayRing];
-  unsigned head, count, dropped;
-  volatile uint32_t ready, generation, stateMoves;
-};
-RelayRx gRx;
 sm8750irq::Waiter gPortWake;
+DisplayPass gDisplay;
+IOSimpleLock *gPortLock;
+PortPins gPins;
+bool gAsleep, gSleepPending;
+PortPower gPower;
+uint64_t gRetry;
+uint32_t gDetaches;
+bool gPresence;
 
-void rxPush(uint8_t kind, const uint8_t *data, uint32_t length)
-{
-  if (!gRx.lock || length > SM8750_USBC_MAX_MESSAGE) return;
-  IOSimpleLockLock(gRx.lock);
-  if (gRx.count < kRelayRing) {
-    RelayMessage &m = gRx.ring[(gRx.head + gRx.count) % kRelayRing];
-    m.kind = kind;
-    m.length = length;
-    memcpy(m.data, data, length);
-    gRx.count++;
-  } else {
-    gRx.dropped++;
-  }
-  IOSimpleLockUnlock(gRx.lock);
-  gPortWake.kick();
-}
-bool rxPop(RelayMessage &out)
-{
-  IOSimpleLockLock(gRx.lock);
-  const bool any = gRx.count != 0;
-  if (any) {
-    out = gRx.ring[gRx.head];
-    gRx.head = (gRx.head + 1) % kRelayRing;
-    gRx.count--;
-  }
-  IOSimpleLockUnlock(gRx.lock);
-  return any;
-}
 void usbcWake(void *) { gPortWake.kick(); }
-// Sm8750Power's port events (Sm8750AdspContract.h): each port notification as received (at most its first 32 bytes, the whole of it).
 void portEvent(void *, const Sm8750PortEvent *e)
 {
-  rxPush(1, e->data, e->length < SM8750_PORT_EVENT_MAX ? e->length : SM8750_PORT_EVENT_MAX);
+  // PianoPower owns the GLINK ACK. Only complete type-2 notifications can drive pins.
+  if (e->length != SM8750_PORT_EVENT_MAX || sm8750ucsi::get32(e->data + 4) != 2) return;
+  const auto p = sm8750ucsi::decodePort(e->data, e->length);
+  if (!p.ok || p.port) return;
+  IOSimpleLockLock(gPortLock);
+  if (gPins.accept(e->sequence) && gPins.take(p)) gDisplay.invalidate();
+  IOSimpleLockUnlock(gPortLock);
+  gPortWake.kick();
 }
+
+struct AuxBus {
+  sm8750tlmm::I2cBus bus;
+  bool read(uint8_t reg, uint8_t &v) { return !bus.read(pianousb::muxAddress, reg, &v, 1); }
+  bool write(uint8_t reg, uint8_t v)
+  {
+    const uint8_t tx[] = {reg, v};
+    return !bus.write(pianousb::muxAddress, tx, sizeof tx);
+  }
+  void delayUs(unsigned us) { IODelay(us); }
+
+  // The port thread alone takes these pins. No transfers for ordinary USB plugs.
+  int route = 0;
+  bool acquire()
+  {
+    if (!bus.taken && bus.map(sm8750irq::tlmm::kBase, pianousb::muxPins))
+      bus.take(sm8750tlmm::i2cTiming(sm8750i2c::kStandardModeNs));
+    return bus.taken;
+  }
+  void release() { if (bus.taken) bus.give(); }
+  void apply(Sm8750PortDisplay &port)
+  {
+    const int target = port.awake && port.lanes ? 1 + port.orientation : 0;
+    if (!applyRoute(*this, route, target, port.lanes, port.awake)) {
+      if (port.awake) sm8750_port_retry(100);
+      port.lanes = 0;
+      port.hpd = false;
+      note("DIO4485 AUX route failed, withholding display");
+    }
+  }
+};
+AuxBus gAux;
 
 // Sleeps until woken or the deadline (ms since boot; 0: no timeout at all).
 void portWait(uint32_t seen, uint64_t deadline)
@@ -1720,6 +1754,12 @@ void dwc3Find()
     }
   }
 }
+bool pinCombo(bool take, bool probe = false)
+{
+  return gDwc3 && gDwc3->callPlatformFunction(sm8750usb::kComboFunction, false, take ? gDwc3 : nullptr,
+                                               probe ? gDwc3 : nullptr, nullptr, nullptr) == kIOReturnSuccess;
+}
+
 uint32_t dwc3Ask(uint32_t ask, uint32_t waitMs)
 {
   dwc3Find();
@@ -1779,7 +1819,7 @@ void loanFailure(const char *step)
 }
 
 // ---- the live host session (the switch's "host")
-struct LiveHost {
+struct LiveHost : LaneLoan {
   bool active = false;
   SwitchResult sw;
   Probe pr;
@@ -1792,7 +1832,7 @@ struct LiveHost {
 LiveHost gLive;
 
 // Host mode now (the switch, then our probe or Apple's xHCI). False: it did not work and the core is back in device mode.
-bool liveUp(LiveHost &h, unsigned hintOrientation = 0)
+bool liveUp(LiveHost &h, unsigned hintOrientation, int usbOrientation)
 {
   h.sessions++;
   gReturnSafe = true;
@@ -1805,7 +1845,11 @@ bool liveUp(LiveHost &h, unsigned hintOrientation = 0)
   // Bound setup only; a normal connected session has no expiry.
   gHostDeadline = gLoan.deadline ? gLoan.deadline : nowMs() + 25000;
   traceStep(trace::kSwitch);
-  if (!hostSwitchLogged(h.sw, hintOrientation)) {
+  // Only after the gadget released the controller. Never pulse a shared reset
+  // on an active display. Four-lane sinks and PHY failures retain USB 2.
+  h.requested = usbOrientation;
+  h.usb3 = gArgs.combo && gPower.ready() && !gArgs.utmi && usbOrientation >= 0 && gPhy.on(kPhyUsb3, false, usbOrientation == 1);
+  if (!hostSwitchLogged(h.sw, hintOrientation, h.usb3)) {
     loanFailure("dwc3-role-switch");
     if (h.sw.stores) {
       if (canRollbackSwitch(h.sw)) gReturnSafe = hostEnd(nullptr, h.sw, true);
@@ -2017,10 +2061,13 @@ void portManager(IOService *self, PortLines &lines)
   using namespace sm8750ucsi;
   const bool ucsiOn = gArgs.level == 4;
   stage(40, "port manager: PianoPower port events and shared connector status");
-  gRx.lock = IOSimpleLockAlloc();
-  if (!gRx.lock) return;
+  uint32_t events = 0;
+  bool lostDsp = false;
+  bool pmReady = false, sleeping = false;
   static const Sm8750PortClient portClient = {portEvent};
   const int portSlot = sm8750_port_events(&portClient, nullptr);
+  Sm8750PortEvent snapshot;
+  if (portSlot >= 0 && sm8750_port_snapshot(&snapshot)) portEvent(nullptr, &snapshot);
   note("port events: slot %d, %u seen", portSlot, sm8750_port_seen());
   const uint32_t usbLevel = bootArg("sm8750-usb", 0);
   const bool dwc3Owns = usbLevel >= 2;
@@ -2039,7 +2086,7 @@ void portManager(IOService *self, PortLines &lines)
   if (gArgs.handoff == 6) {
     // Resolve the real library closure while CDC still runs. A missing class
     // must never consume a controller loan or erase its own failure evidence.
-    if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); return; }
+    if (!controllerClassPresent()) { stage(-40, "A2 class unavailable before release"); rs.enabled = false; }
   }
   if (ucsiOn) sm8750_usbc_wake_attach(usbcWake, nullptr);
   if (gArgs.handoff && bootArg("sm8750-usbhost-test-loan", 0)) registerLoanSysctl();
@@ -2050,13 +2097,60 @@ void portManager(IOService *self, PortLines &lines)
   for (;;) {
     const uint32_t seen = gPortWake.now();
     const uint64_t now = nowMs();
+    gRetry = 0;
     bool viewDirty = first;
     first = false;
-    // Messages from the relay.
-    RelayMessage msg;
-    while (rxPop(msg)) {
-      const PortNotification p = decodePort(msg.data, msg.length);
-      if (!p.ok || p.port != 0) continue;
+    IOSimpleLockLock(gPortLock);
+    gDisplay.begin();
+    PortPins pins = gPins;
+    const bool asleep = gAsleep, ack = gSleepPending;
+    gSleepPending = false;
+    IOSimpleLockUnlock(gPortLock);
+    const bool wasFailed = gPower.failed;
+    auto powerStep = [self](PortPower::Step step) {
+      switch (step) {
+        case PortPower::parent: dwc3Find(); return pinCombo(false, true);
+        case PortPower::attach: return gDwc3->addPowerChild(self) == kIOReturnSuccess;
+        case PortPower::driver:
+          return self->registerPowerDriver(self, sm8750power::powerStates(), sm8750power::kStateCount) == kIOReturnSuccess;
+        case PortPower::request: return self->changePowerStateTo(sm8750power::kOn) == kIOReturnSuccess;
+        case PortPower::awake: return pinCombo(true, true);
+      }
+      return false;
+    };
+    if (asleep) {
+      if (ack) {
+        pins.display.awake = false;
+        if (!gDisplay.run(pins.display))
+          sm8750power::cancelSystemSleep("Sm8750UsbHost", "external fetch not idle");
+        gAux.apply(pins.display);
+        sleeping = true;
+        note("PM: acknowledging child kOff");
+        self->acknowledgeSetPowerState();
+      }
+    } else if (sleeping) {
+      sleeping = false;
+      note("PM: child woke");
+    }
+    const bool ordered = !asleep && gPower.advance(gArgs.combo, now, powerStep);
+    gRetry = asleep ? gPower.sleep(pmReady, nowMs(), powerStep) : gPower.nextRetryMs;
+    if (!wasFailed && gPower.failed) {
+      self->setProperty("sm8750-usbhost-pm", "failed");
+      note("PM: failed (attached %u registered %u requested %u)", gPower.attached, gPower.registered, gPower.requested);
+    }
+    if (asleep) {
+      portWait(seen, gRetry);
+      continue;
+    }
+    if (!pmReady && gPower.ready()) {
+      pmReady = true;
+      self->setProperty("sm8750-usbhost-pm", "ready");
+      note("PM: DWC3 child ready");
+    }
+    const bool notified = events != pins.events;
+    if (notified) {
+      events = pins.events;
+      const auto &p = pins.now;
       w.panSeen = true;
       w.pan = p;
       viewDirty = true;
@@ -2064,7 +2158,7 @@ void portManager(IOService *self, PortLines &lines)
         panLogged++;
         note("port: notification: port %u, orientation %u (%s), mux %u (%s), SVID %#06x%s, %u bytes", p.port, p.orientation,
              portOrientation(p.orientation) == 0 ? "normal" : portOrientation(p.orientation) == 1 ? "reverse" : "none", p.mux, muxName(p.mux),
-             p.svid, p.svid == kSvidDp ? " (DisplayPort: B8)" : "", msg.length);
+             p.svid, p.svid == kSvidDp ? " (DisplayPort: B8)" : "", SM8750_PORT_EVENT_MAX);
         lastPan[0] = p.orientation;
         lastPan[1] = p.mux;
         lastPan[2] = uint8_t(p.svid);
@@ -2074,8 +2168,9 @@ void portManager(IOService *self, PortLines &lines)
       Sm8750UsbcObservation observed = {};
       sm8750_usbc_observation(&observed);
       const bool fresh = observePort(w, observed, now);
+      lostDsp = previous.owned && observed.generation != previous.generation;
       if (fresh != ready || observed.generation != previous.generation || observed.seq != previous.seq) {
-        if (observed.generation != previous.generation) w.panSeen = false;
+        if (!notified && observed.generation != previous.generation) w.panSeen = false;
         ready = fresh;
         viewDirty = true;
         note("usb-a2c UCSI shared fresh %u owned %u ready %u gen %u seq %u connector %u connected %u provider %u partner %u [Sm8750UsbUcsiSharedA2c]",
@@ -2105,10 +2200,20 @@ void portManager(IOService *self, PortLines &lines)
     // connection.
     uint32_t presence = 0;
     const bool published = ucsiOn && sm8750usbc::UsbcPresence::read(&presence);
+    gPresence = published;
+    gDetaches = sm8750usbc::UsbcPresence::detaches(presence);
     const bool detached = session.follow(ready, v, published ? &presence : nullptr);
     if (detached) {
       rs.detached(now);
       note("USB-C detach %u (UCSI)%s", session.detaches, gLive.active ? ": the host session ends" : "");
+    }
+    // Loss of the DSP or a confirmed unplug also invalidates a silent mux.
+    // Do not overwrite a newer notification racing this observation.
+    if ((detached || (ready && !v.connected) || (!notified && lostDsp)) && pins.display.lanes) {
+      IOSimpleLockLock(gPortLock);
+      if (gPins.events == events) gPins.take({});
+      pins = gPins;
+      IOSimpleLockUnlock(gPortLock);
     }
     const bool connected = session.connected && !detached;
     // A diagnostic request is allowed once only after CDC + ssh baseline;
@@ -2128,6 +2233,31 @@ void portManager(IOService *self, PortLines &lines)
         a = SwitchAction::toDevice;
       } else if (gLoan.diagnostic) a = SwitchAction::none;
     }
+    const int orientation = ordered ? pins.usbOrientation(v.orientation) : -1;
+    const bool reassign = ordered && gLive.active && !gLoan.diagnostic && gLive.reassign(orientation);
+    if (reassign) {
+      a = SwitchAction::toDevice;
+      if (ended == LoanEnd::none) ended = gLoan.end(now, true, false, present);
+    }
+    if (gArgs.combo && gDisplay.changed()) continue;
+    if (gArgs.combo) {
+      auto shown = pins.display;
+      // A held controller bars starts, never the old display's teardown.
+      if (reassign || gLoan.phase == LoanPhase::held || !ordered) shown = {};
+      shown.awake = true;
+      const bool start = shown.hpd;
+      if (!start && !gDisplay.run(shown)) {
+        portWait(seen, gRetry);
+        continue;
+      }
+      gAux.apply(shown);
+      if (start && !gDisplay.run(shown)) {
+        portWait(seen, gRetry);
+        continue;
+      }
+    }
+
+    if (a == SwitchAction::toHost && gDisplay.changed()) continue;
     if (a == SwitchAction::toHost) {
       if (!dwc3Owns || !sharedDomain(diagnostic)) {
         rs.defer(nowMs() + 2000);
@@ -2151,7 +2281,11 @@ void portManager(IOService *self, PortLines &lines)
         gNubPowerInputs.superSpeedActive = false;
         gNubPowerInputs.otgBoostLimitMa = pianousb::otgBoostMa;
         gNubPowerInputs.diagnostic = diagnostic;
-        const bool ok = free && liveUp(gLive, v.orientation);
+        const bool ok = free && liveUp(gLive, v.orientation, orientation);
+        if (free && gReturnSafe && gLive.usb3 && (!ok || gLive.sw.pipeFallback)) {
+          gPhy.off(kPhyUsb3);
+          gLive.usb3 = false;
+        }
         if (!ok) {
           gLoan.returning();
           bool reclaimed = st == sm8750usb::kHoDevice;
@@ -2168,6 +2302,11 @@ void portManager(IOService *self, PortLines &lines)
       }
     } else if (a == SwitchAction::toDevice && gLoan.returning()) {
       const bool stopped = liveDown(gLive);
+      if (stopped && gLive.usb3) {
+        gPhy.off(kPhyUsb3);
+        gLive.usb3 = false;
+      }
+      if (reassign && stopped) gPortWake.kick();
       const bool reclaimed = stopped && dwc3Ask(sm8750usb::kAskReclaim, 5000) == sm8750usb::kHoDevice;
       gLoan.returned(stopped, stopped, reclaimed);
       if (reclaimed) gTrace.end();
@@ -2186,6 +2325,7 @@ void portManager(IOService *self, PortLines &lines)
     // Sleep until woken or the next deadline (none: no timer at all).
     uint64_t deadline = 0;
     const auto earliest = [&deadline](uint64_t t) { if (t && (!deadline || t < deadline)) deadline = t; };
+    earliest(gRetry);
     earliest(rs.deadline());
     if (gLive.active) { earliest(gLive.nextPoll); earliest(gLoan.deadline); }
     if (fast) earliest(nowMs() + 20);
@@ -2200,8 +2340,39 @@ void portManager(IOService *self, PortLines &lines)
 }  // namespace
 
 // ------------------------------------------------------------------------------------------------------------ the service
+void sm8750_port_display(DisplayPass::Callback pass, void *context)
+{
+  gDisplay.attach(pass, context);
+  gPortWake.kick();
+}
+void sm8750_port_kick() { gPortWake.kick(); }
+void sm8750_port_retry(unsigned ms)
+{
+  const auto at = nowMs() + ms;
+  if (!gRetry || at < gRetry) gRetry = at;
+}
+bool sm8750_port_stale()
+{
+  uint32_t presence;
+  return gDisplay.changed() || (gPresence && sm8750usbc::UsbcPresence::read(&presence) &&
+         (sm8750usbc::UsbcPresence::empty(presence) || sm8750usbc::UsbcPresence::detaches(presence) != gDetaches));
+}
+bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
+{
+  if (!on) {
+    gPhy.off(kPhyDisplay);
+    return pinCombo(false);
+  }
+  if (!gArgs.combo || !gPower.ready() || sm8750_port_stale() || (lanes != 2 && lanes != 4) || orientation > 1 ||
+      !pinCombo(true)) return false;
+  if (gPhy.on(kPhyDisplay, lanes == 4, orientation == 1)) return true;
+  pinCombo(false);
+  return false;
+}
+
 class Sm8750UsbHost : public IOService {
   OSDeclareDefaultStructors(Sm8750UsbHost)
+  IOReturn setPowerState(unsigned long, IOService *) override;
   PortLines fPortLines;   // only the service thread runs the port manager
   void run();
   static void thread(void *self, wait_result_t);
@@ -2306,6 +2477,13 @@ bool Sm8750UsbHost::start(IOService *provider)
     }
   }
   if (gArgs.smmu == 2) smmudram::collectXnu(gDram);
+  gArgs.combo = pianousb::externalDisplay && gArgs.level == 4 && gArgs.qmp && bootArg("sm8750-usb-utmi", 1) && sm8750DpMode() != kSm8750DpOff;
+  if (gArgs.level == 3 || gArgs.level == 4) {
+    gPortLock = IOSimpleLockAlloc();
+    if (!gPortLock) return false;
+  }
+  setProperty("sm8750-usbhost-pm", gArgs.combo ? "waiting" : "off");
+  if (gArgs.combo) PMinit();
   setProperty("sm8750-usbhost", gArgs.level, 32);
   if (gArgs.level == 3 || gArgs.level == 4) {
     setProperty(kPanicAction, 1000, 32);
@@ -2314,11 +2492,30 @@ bool Sm8750UsbHost::start(IOService *provider)
   }
   thread_t t = nullptr;
   if (kernel_thread_start(&Sm8750UsbHost::thread, this, &t) != KERN_SUCCESS) {
+    if (gArgs.combo) {
+      PMstop();
+      setProperty("sm8750-usbhost-pm", "failed");
+    }
     stage(-1, "no thread");
     return true;
   }
   thread_deallocate(t);
   return true;
+}
+
+IOReturn Sm8750UsbHost::setPowerState(unsigned long state, IOService *)
+{
+  const bool asleep = state == sm8750power::kOff;
+  IOSimpleLockLock(gPortLock);
+  gPower.power(state == sm8750power::kOn);
+  const bool changed = asleep != gAsleep;
+  if (changed) {
+    gAsleep = gSleepPending = asleep;
+    gDisplay.invalidate();
+  }
+  IOSimpleLockUnlock(gPortLock);
+  gPortWake.kick();
+  return changed && asleep ? 30000000 : sm8750power::kAckNow;
 }
 
 void Sm8750UsbHost::thread(void *self, wait_result_t)
@@ -2362,8 +2559,8 @@ void Sm8750UsbHost::run()
   reportXhci(x);
 
   stage(5, "QMP combo PHY: the Type-C mux and PCS words (only if powered and clocked)");
-  Qmp q = surveyQmp(c, gArgs.qmp != 0, load);
-  if (!gArgs.utmi && gArgs.qmpOrient) captureQmpSnapshotOnce();
+  Qmp q = surveyQmp(c, gArgs.qmp != 0 && !gArgs.combo, load);
+  if (!gArgs.combo && !gArgs.utmi && gArgs.qmpOrient) captureQmpSnapshotOnce();
   reportQmp(q, c);
 
   const Orientation o = orientation(v, orientPin, q);
@@ -2407,7 +2604,7 @@ void Sm8750UsbHost::run()
     note("host summary: %s", host);
   }
   if (gArgs.level == 3 || gArgs.level == 4) {
-    unmapRegion(gCore);   // the SPMI windows: the port manager reads no PMIC register
+    unmapRegion(gCore);   // remapped on demand for the shared rail checks
     unmapRegion(gCnfg);
     unmapRegion(gObsv);
     portManager(this, fPortLines);    // the rest of the boot (returns only when the relay refused us)
@@ -2426,7 +2623,7 @@ void Sm8750UsbHost::run()
       orientPin = surveyOrientationPin(load);
       c = surveyClocks(load);
       k = surveyCore(c, load);
-      q = surveyQmp(c, gArgs.qmp != 0, load);
+      q = surveyQmp(c, gArgs.qmp != 0 && !gArgs.combo, load);
       in.typecValid = t.ok;
       in.typec = v;
       summary(v, t.ok, orientPin, c, k, q, decideRole(in), line, sizeof line);
