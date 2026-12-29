@@ -26,13 +26,13 @@
 
 ## 能用 App Store 和 iCloud 吗
 
-小米平板 8 Pro 上在有效 `EFI/DARWIN/IDENTITY.BIN` 环境下已实测通过 Apple 账户登录（登录确认本地密码时请勿在系统设置弹窗中途切换窗口，以免嵌套远程视图丢失键盘焦点）。请保留本地备份。目前不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
+基础 Apple 账户登录可用（App Store 下载与 iCloud 同步仍待验），但以下依赖 SEP 的功能仍不受支持：**查找我的 Mac 开关**、激活锁（`mobileactivationd` 已停用）、FileVault 和 iCloud 高级数据保护（ADP）。小米平板 8 Pro 上在有效 `EFI/DARWIN/IDENTITY.BIN` 环境下已实测通过基础登录（登录确认本地密码时请勿在系统设置弹窗中途切换窗口，以免嵌套远程视图丢失键盘焦点）。请保留本地备份。本地密码由 `KeyStoreStandIn::fvVerify` 使用真正的 PBKDF2 校验。`piano` 没有 Apple 硬件 SEP，无法提供由 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 或设备所有者凭据。macOS 原生 ACM 内核扩展在 `acm_fastsim` 软件模式下仅通过内核私有接口 `performCommandV3` 接受凭据上下文注入。项目明确不逆向 ACM 的私有内核凭据接口，也不注入凭据上下文。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
 
 应用可以从开发者的网站下载 arm64 版本安装，包括只有 ad-hoc 签名的应用。x86 应用不能运行。
 
 ## 怎么检查和安装更新
 
-Apple 系统更新不受支持。打开 PianoStatus 面板时通常每 86400 秒最多自动检查一次。若上次检查的时间戳晚于当前时间，可提前自动重试。也可手动检查。无论界面语言，均依次直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，拒绝重定向。先选最新合格版本更高的日志，再按是否覆盖已装版、条目数和语言偏好选择。单份可用时说明可能不完整。它只提示版本并显示说明，发布页按钮只打开网页。双语日志最高合格版本为 `2.1.1` 时，`2.0.0`、`2.1.0` 和 `2.1.1-rc1` 均提示更新，`2.1.1` 显示已是最新版。
+Apple 系统更新不受支持。打开 PianoStatus 面板时通常每 86400 秒最多自动检查一次。若上次检查的时间戳晚于当前时间，可提前自动重试。也可手动检查。无论界面语言，均依次直接读取 main 的 `CHANGELOG.md` 和 `CHANGELOG.en.md`，拒绝重定向。先选最新合格版本更高的日志，再按是否覆盖已装版、条目数和语言偏好选择。单份可用时说明可能不完整。构建时从根目录 `VERSION` 读取 `2.2.0`，写入 `PianoStatus.app` 的 `CFBundleShortVersionString`。“关于”显示此版本，更新检查也用它与最新版本比较。有可用的更新启动项时，PianoStatus 可提示重启更新。发布页按钮只打开网页。双语日志最高合格版本为 `2.2.0` 时，`2.1.0`、`2.1.1` 和 `2.2.0-rc1` 均提示更新，`2.2.0` 显示已是最新版。
 
 平板安装器另查 GitHub 发布资产。更新安装环境后重启，再进「安装与更新」。同一 macOS 构建且扫描、APFS 检查点、机主数据与引导兼容时可本机更新。缺扫描、需试启或跨构建时用[主机升级](INSTALL.md#升级)。跨构建由主机校验独立空间后用 `blkstream` 在原卷旁写入 System/Preboot，保留 Data。不得降级。
 
@@ -62,16 +62,20 @@ Apple 系统更新不受支持。打开 PianoStatus 面板时通常每 86400 秒
 
 - iCloud 高级数据保护，其他云服务的验证范围见[上文](#能用-app-store-和-icloud-吗)。
 - Apple 系统更新。
-- 查找我的 Mac 和 FileVault 磁盘加密。
+- 查找我的 Mac 开关、激活锁和 FileVault。
 - x86 应用。
 
 **兼容性限制**
 
 驱动注册 `AppleMetalOpenGLRenderer` 并包含 drawable 和翻译路径。特定 `NSOpenGLPixelFormat` 或应用仍可能失败，请注明版本与具体现象。WezTerm 可尝试在 `~/.wezterm.lua` 设置 `front_end = 'WebGpu'`。
 
-设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认连接和驱动。默认启用内置摄像头与闪光灯（`sm8750-camera=5`、`sm8750-torch=2`）。此前已实测闪光灯，本版未实测内置摄像头采集。蓝牙 H4 注册已确认，配对和音频串流未验证。暂不支持手写笔输入、外接显示输出、红外发射和 Hexagon NPU。手写笔遥测不会创建设备。Metal 4 与 ICB 的实机验证仍在进行。
+设备限制见[硬件状态](../README.md#硬件支持状态)。HardwareDiag 未找到外设时，先确认连接和驱动。默认启用内置摄像头与闪光灯（`sm8750-camera=5`、`sm8750-torch=2`）。此前已实测闪光灯，本版未实测内置摄像头采集。蓝牙 H4 注册已确认，配对和音频串流未验证。暂不支持红外发射和 Hexagon NPU。手写笔遥测不会创建设备。Metal 4 与 ICB 的实机验证仍在进行。
 
-0.11.0 的 AirDrop 收发记录来自上游。AWDL 代码、Wi-Fi 链路和蓝牙 H4 注册均不能证明传输成功。`piano` 的端到端 AirDrop、蓝牙配对与音频仍待实测，CSOT 和 Global 硬件需分别验证。
+**实验性 USB-C DisplayPort** `sm8750-dp` 默认开启，供社区试用。未接显示器时已连续启动 3 次并验证 `pmset displaysleepnow` 后唤醒。外接显示器和整机睡眠唤醒（`pmset sleepnow`）仍待实测。若 USB-C 转接器或扩展坞影响启动，**先拔掉转接器或扩展坞**，恢复正常启动。随后从双启动 Ubuntu 或 RAM 安装器编辑 `macos_esp` 上的 `EFI/UniXNU/unixnu.toml`，或回退到 `v2.1.1`。在 `id = "macos"` 的 `[[entry]]` 中，若已有 `args`，**在原值的结束引号前追加 ` sm8750-dp=0`**。重复的 `args` 键可能导致加载器无法解析 TOML。仅在该键不存在时添加 `args = "sm8750-dp=0"`。无需重建 `BOOT.BIN` 即可停用 DP 的路径仅在加载器和驱动代码中核对过，尚未在实机上复测。
+
+`PianoBacklight` 将零亮度请求限制在 `piano` 最低可见亮度。TurnipMetal 已同步至 360 项一致性测试套件，memoryless 缓冲池保留空闲缓冲区 15 秒，内存紧张时清空。显示唤醒后重新学习失效的矩阵基线，避免残留按压帧造成误触（#34）。手写笔 PR1 仅提供笔报告和解算基础，默认 `piano-touch-stylus=0`。BOE 实机平面转置和 HID Pen 接入仍待 PR2a/PR2b。
+
+0.11.0 的 AirDrop 收发记录来自上游。已为 AirDrop 校验 `en0` 父节点、准备 AirLink TX 池，并默认设置 `PINPairingAirDrop = 0`。`piano` 端到端传输仍待实测。CSOT 和 Global 硬件需分别验证。
 
 TurnipMetal 1.0.0 使用 GPU ABI 2，7 是提交方法编号。[独立测试](../userland/bench/README.md)须另行构建。
 

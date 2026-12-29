@@ -288,7 +288,7 @@ if [ "$managed" = yes ]; then sudo nmcli device set "$ncm" managed yes; fi
 
 ## 版本标识
 
-版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版的 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均取自根目录 `VERSION` 中的正式版号（本次为 `2.1.1`）。只有预发布版需要映射为 XNU 阶段后缀。
+版本来自根目录 `VERSION` 和构建时的 Git 提交。见[查看版本](FAQ.md#怎么看版本)。另用 `sw_vers -buildVersion` 核对 Apple 构建号（26C62）。正式版的 `CFBundleVersion`、`CFBundleShortVersionString`、项目模块兼容版本和项目内依赖版本均取自根目录 `VERSION` 中的正式版号（本次为 `2.2.0`）。只有预发布版需要映射为 XNU 阶段后缀。
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS 可选。验证只覆盖列出的文件，不证明 install.json 自身、额外文件或来源。
 

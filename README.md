@@ -124,10 +124,12 @@ fastboot -s "$SERIAL" boot installer.img
 | 状态 | 子系统 | 实测与实现说明 |
 | :---: | --- | --- |
 | ✅ | 持久启动与双启动 | HyperOS 4.0.6.0 v4 `boot_a`、UniXNU、`BOOT.BIN` 冷启及旧版 PianoStatus 切换 Android A / Fastboot、重启回 macOS 已验证。新版已通过 Darwin 启动状态测试，取消重启后仍须核对「下次启动」。 |
-| ✅ | 显示与图形 | 无密钥 OS4 桌面以 3200×2136、120 Hz 运行，双 KTZ8866 工作正常，欠载和故障均为 0。此前 `500a4b3a` 的 [TurnipMetal](docs/METAL.md) 在 3200×2136、120 Hz 完成 2515/2515 次 UBWC 翻转，欠载 0 次。公开预编译版使用线性 QSEED 滤波，常规构建使用 OnePlus `DpuScaleLut.h`，同模式缩放需分别验收。 |
+| ✅ | 显示与图形 | 无密钥 OS4 桌面以 3200×2136、120 Hz 运行，双 KTZ8866 工作正常，欠载和故障均为 0。此前 `500a4b3a` 的 [TurnipMetal](docs/METAL.md) 在 3200×2136、120 Hz 完成 2515/2515 次 UBWC 翻转，欠载 0 次。公开预编译版使用线性 QSEED 滤波，常规构建使用 OnePlus `DpuScaleLut.h`，同模式缩放需分别验收。 `PianoBacklight` 将零亮度请求限制在 `piano` 最低可见亮度。TurnipMetal 已同步至 360 项一致性测试套件，memoryless 缓冲池保留空闲缓冲区 15 秒，内存紧张时清空。 |
+| 🟡 | 实验性 USB-C DisplayPort | `sm8750-dp` 默认开启，供社区试用。未接显示器时已连续启动 3 次并验证 `pmset displaysleepnow` 后唤醒。外接显示器和整机睡眠唤醒（`pmset sleepnow`）仍待实测。若 USB-C 转接器或扩展坞影响启动，**先拔掉转接器或扩展坞**，恢复正常启动。随后从双启动 Ubuntu 或 RAM 安装器编辑 `macos_esp` 上的 `EFI/UniXNU/unixnu.toml`，或回退到 `v2.1.1`。在 `id = "macos"` 的 `[[entry]]` 中，若已有 `args`，**在原值的结束引号前追加 ` sm8750-dp=0`**。重复的 `args` 键可能导致加载器无法解析 TOML。仅在该键不存在时添加 `args = "sm8750-dp=0"`。无需重建 `BOOT.BIN` 即可停用 DP 的路径仅在加载器和驱动代码中核对过，尚未在实机上复测。|
 | ✅ | 视频硬编解码（Iris VPU 3.5） | `Sm8750Video`（`sm8750-video=6 sm8750-video-vt=1`），加载 `vpu35_4v.mbn`，已实机验证 PAS 9 鉴权、10/10 休眠唤醒及零拷贝 VideoToolbox 1080p H.264（311/212 fps）与 4K HEVC（213/172 fps）硬件编解码（需复测 TurnipMetal 与 `CVMetalTextureCache`、Core Image 的互操作），已收口 `Bringup::v3()`/`releaseResidentSession()`/VT 消息路径大栈帧根治冷启 `vn_rdwr` 栈溢出 Panic，并补齐 `Sm8750VideoService.bundle`（只读联合挂载 `/System/Library/Video/Plug-Ins` 支持 `VTDecoderXPCService` 沙盒硬解，实机验证 `avc1`/`hvc1`/`av01` 硬解就绪）、16 路并发宏块预算、多路编码与 HEIC 网格解码，静默常规 SMMU 日志并将账本迁至 `IOMalloc`。 |
-| ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：默认 SPI2 **19.2 MHz**（`piano-touch-khz=19200`；默认 `piano-touch-bus=0` 下 GENI 失败回退至同引脚 GPIO 模拟 SPI，`--development --boot-arg piano-touch-khz=9600` 用于手动降频）+ GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认纯原生多点直触（`piano-touch-mt=0`，1–10 指直通 `PianoTouchScreen`，不再发布虚拟触控板或旧 `PianoTouchHID` 设备，保留 `piano-touch-mt=1` 显式启用），预分配复用 HID 上报缓冲（`fScreenReportBuf`）并在 `handleReport()` 前触发 GPU slumber 预唤醒；通过 `NativeGopDisplay` publish 通知零轮询绑定 `displayUUID`，默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向。公开驱动可从 ESP 读取核验过的本机固件。 |
-| ✅ | WCN7860 | OS4 桌面 `en0` 链路为 2402 Mbps、−25 dBm。`sm8750-wifi-ps=1` · `machdep.sm8750_wifi_ps`。关联后按需启用省电，AWDL 活跃时抑制。蓝牙 H4 已注册，配对和音频串流未经真机验证。 |
+| ✅ | 触控屏（NT36532E） | `drivers/board/piano/touch`：默认 SPI2 **19.2 MHz**（`piano-touch-khz=19200`；默认 `piano-touch-bus=0` 下 GENI 失败回退至同引脚 GPIO 模拟 SPI，`--development --boot-arg piano-touch-khz=9600` 用于手动降频）+ GPIO100 双模组识别、BOE 固件 `v0x13` 下载与 HW-CRC 校验；默认纯原生多点直触（`piano-touch-mt=0`，1–10 指直通 `PianoTouchScreen`，不再发布虚拟触控板或旧 `PianoTouchHID` 设备，保留 `piano-touch-mt=1` 显式启用），预分配复用 HID 上报缓冲（`fScreenReportBuf`）并在 `handleReport()` 前触发 GPU slumber 预唤醒；通过 `NativeGopDisplay` publish 通知零轮询绑定 `displayUUID`，默认内置 `piano-touch-flip=2` 修复 BOE 面板 Y 轴方向。公开驱动可从 ESP 读取核验过的本机固件。 显示唤醒后重新学习失效的矩阵基线，避免残留按压帧造成误触（#34）。 |
+| ⚪ | 手写笔 | PR1 仅提供笔报告和解算基础，默认 `piano-touch-stylus=0`。BOE 实机平面转置和 HID Pen 接入仍待 PR2a/PR2b。 |
+| ✅ | WCN7860 | OS4 桌面 `en0` 链路为 2402 Mbps、−25 dBm。`sm8750-wifi-ps=1` · `machdep.sm8750_wifi_ps`。关联后按需启用省电，AWDL 活跃时抑制。蓝牙 H4 已注册，配对和音频串流未经真机验证。 已为 AirDrop 校验 `en0` 父节点、准备 AirLink TX 池，并默认设置 `PINPairingAirDrop = 0`。`piano` 端到端传输仍待实测。 |
 | ✅ | 扬声器与麦克风 | 四路 FourSemi FS19xx 功放（本机 `fs19xx.fsm`）与 VA DMIC 麦克风已实测可用，逐声道定位待复测。 |
 | ✅ | [WN8030](drivers/board/piano/keyboard/README.md) | 三槽触控板。`piano-keyboard-backlight=50` (0–100) · `piano-keyboard-backlight-idle=30` (0–3600 s)。0 秒禁用超时。 |
 | ✅ | UFS / USB | 持久 APFS。DWC3 在 SPI 133 不可用时，或启用 wall-idle 且处于空闲、未配置或链路休眠状态时，角色轮询间隔上限为 250 ms。空端口或符合条件的充电器通常防抖 500 ms，未配置的 PD 可直接进入 wall-idle。非 PD 退出需 1000 ms，确认数据主机立即退出，端口号由主机分配。 |
@@ -140,7 +142,7 @@ fastboot -s "$SERIAL" boot installer.img
 
 BOE 和 CSOT 路径均按启动几何判断 QSEED4 资格，全屏 `VIG0+VIG1 → LM0+LM1`（2×1600）和 4×800 均可。`DMA4+DMA5` 独立硬件光标另需四个混合器。双混合器 BOE 默认 `native-gop-display-hw-cursor=0`，WindowServer 合成光标，仍可直接翻页。
 
-Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iCloud 高级数据保护。软件密钥包和 SecureToken 无法提供 SEP 支持的 LocalPolicy 和设备所有者凭据。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。App Store 下载与 iCloud 同步待验。
+基础 Apple 账户登录可用（App Store 下载与 iCloud 同步仍待验），但以下依赖 SEP 的功能仍不受支持：**查找我的 Mac 开关**、激活锁（`mobileactivationd` 已停用）、FileVault 和 iCloud 高级数据保护（ADP）。本地密码由 `KeyStoreStandIn::fvVerify` 使用真正的 PBKDF2 校验。`piano` 没有 Apple 硬件 SEP，无法提供由 SEP 支持的 `LocalPolicy`、`UIK`/`UCRT` 或设备所有者凭据。macOS 原生 ACM 内核扩展在 `acm_fastsim` 软件模式下仅通过内核私有接口 `performCommandV3` 接受凭据上下文注入。项目明确不逆向 ACM 的私有内核凭据接口，也不注入凭据上下文。没有持久硬件 NVRAM 控制器，预留的 `macos_nvram` 也不提供此能力。`piano-persist.sh` 仅从 Data 回放部分变量。
 
 0.11.0 的 AirDrop 收发记录来自上游。AWDL 代码、Wi-Fi 链路和蓝牙 H4 注册均不能证明传输成功。`piano` 的端到端 AirDrop、蓝牙配对与音频仍待实测，CSOT 和 Global 硬件需分别验证。
 

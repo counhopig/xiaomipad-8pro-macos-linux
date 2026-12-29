@@ -288,7 +288,7 @@ At 200% the backing buffer matches the physical panel. [desktop.py](../tools/bui
 
 ## Version identity
 
-The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62). For the stable release, `CFBundleVersion`, `CFBundleShortVersionString`, project kext compatibility and in-project dependency versions all use the stable value from root `VERSION` (`2.1.1` for this release). Only pre-release builds need XNU stage suffixes.
+The root `VERSION` file and the Git revision at build time identify a build. See [version checks](FAQ.en.md#how-to-check-the-version). Check the Apple build separately with `sw_vers -buildVersion` (26C62). For the stable release, `CFBundleVersion`, `CFBundleShortVersionString`, project kext compatibility and in-project dependency versions all use the stable value from root `VERSION` (`2.2.0` for this release). Only pre-release builds need XNU stage suffixes.
 
 `boot-products/current` → `boot-products/<build-id>/`. REVISION, JSON VERSION, BUILD-MANIFEST.json, format-2 install.json. SHA256SUMS is optional. Verification covers listed files, excluding install.json itself, extras and source provenance.
 
