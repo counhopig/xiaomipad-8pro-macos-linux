@@ -81,6 +81,18 @@ TurnipMetal 1.0.0 使用 GPU ABI 2，7 是提交方法编号。[独立测试](..
 
 VideoToolbox 有 8K HEVC 实测和客户端低延迟码率控制路径，8 位编码每边至多 8192 像素，总块预算相当于 8192×4352，P010 测试上限 4096×2176。最多 16 路共享预算，不能推断 16 路全速或 8K60。支持 HEIC 瓦片解码，不支持瓦片编码。
 
+## 能在平板上用 Docker 吗
+
+当前移植不支持 Docker Desktop。[Row-hj 在 #44 中报告](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues/44)，在 2.0.0（`7dcc47c9e391`）和 macOS 27.3 上，Docker Desktop 4.103.0 查询 `kern.hv_support` 时遇到 `unknown oid`，后端在兼容性检查阶段退出。[原厂 Gunyah 运行在 EL2，XNU 运行在 EL1](ARCHITECTURE.md)。即使让查询返回 0，也无法提供硬件虚拟化加速。
+
+如果只需运行轻量容器，报告者用 Colima 0.10.3 和 QEMU 11.2.0 的 TCG 软件模拟跑通了 `hello-world`。启动可能需要几分钟，运行也很慢。已安装 Docker CLI 的用户可用以下配置新建虚拟机。
+
+```sh
+brew install colima qemu
+colima start --vm-type=qemu --cpu 2 --memory 4 --disk 20
+docker --context colima run --rm hello-world
+```
+
 ## 智能旁路供电与充电上限怎么工作
 
 PianoStatus 登录时只读驱动状态，不自动写回。上限为 0（未设）或 55–100%，0 与 100 的显示等价。自定义值可能不选中任何预设。上限和手动旁路互相清除。只有驱动接受并回读确认后才保存。若有效的已存值不同、控件可写且无待处理请求，点「恢复已保存的设置 · 80%」（值随设置变化）再次请求。v2.1.0 已在 macOS 27.3 通过 5 组签名测试。机主在桌面确认菜单栏图标与数值紧邻，双语更新日志均返回 HTTP 200。取消或重启失败后重开面板，若「下次启动」仍有目标，点「取消」并确认已清除。

@@ -81,6 +81,18 @@ TurnipMetal 1.0.0 uses GPU ABI 2. Method 7 submits work. Build [standalone tests
 
 VideoToolbox has an 8K HEVC observation and a client-controlled low-latency rate-control path. 8-bit encoding allows up to 8192 pixels per side within a macroblock budget equivalent to 8192×4352. P010 tests cap at 4096×2176. Up to 16 sessions share the budget. Neither 16 full-rate sessions nor 8K60 follows. HEIC tiles support decode only.
 
+## Can I run Docker on the tablet
+
+This port does not support Docker Desktop. [Row-hj reported in #44](https://github.com/counhopig/xiaomipad-8pro-macos-linux/issues/44) that on 2.0.0 (`7dcc47c9e391`) with macOS 27.3, Docker Desktop 4.103.0 exited during its compatibility check when querying `kern.hv_support` returned `unknown oid`. [Stock Gunyah runs at EL2 and XNU at EL1](ARCHITECTURE.en.md). Returning 0 would not provide hardware acceleration.
+
+For light workloads, the reporter ran `hello-world` with Colima 0.10.3 and QEMU 11.2.0 using TCG software emulation. Startup can take several minutes and containers run slowly. With the Docker CLI installed, try these settings for a new VM.
+
+```sh
+brew install colima qemu
+colima start --vm-type=qemu --cpu 2 --memory 4 --disk 20
+docker --context colima run --rm hello-world
+```
+
 ## How do smart power-path bypass and charge limits work
 
 PianoStatus reads driver state at login without writing preferences back. Limits are unset (0) or 55–100%. Display treats 0 and 100 alike. A custom value can leave all presets unselected. A limit and manual bypass clear each other. Only accepted requests confirmed by readback are saved. For a valid differing saved value, writable controls and no pending request, select “Restore saved setting · 80%” (value varies) to request it again. Five signed v2.1.0 suites passed on macOS 27.3. The owner confirmed the icon-to-value spacing on the desktop. Both changelogs returned HTTP 200. After cancelling a restart or a restart failure, reopen the panel. If Next Boot is set, select Cancel and verify clearance.
