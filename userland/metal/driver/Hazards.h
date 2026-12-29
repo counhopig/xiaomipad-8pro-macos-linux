@@ -61,7 +61,8 @@ public:
     };
     HazardTable() : _serial(nextSerial()) {}
 
-    State &operator[](Memory *memory) {
+    // A hit already owns the memory in its entry. Let find take a strong reference only on a miss.
+    State &operator[](Memory *const &memory) {
         const uint64_t place = memory->_place.load(std::memory_order_relaxed);
         return place >> indexBits == _serial ? _entries[place & maxIndex].state : find(memory);
     }

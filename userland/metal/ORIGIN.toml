@@ -9,3 +9,4 @@ paths = ["backend", "compiler", "driver", "mesa", "shader_abi.h"]
 # nir_commands.h stays under mesa/ locally. Local 0057 combines upstream 0057–0059 with the truncation guard.
 # Memoryless pool backport from https://github.com/yzddmr6/TurnipMetal/pull/26
 # at 4355919174691e504b827e4a3a649749439a24b4.
+# c4e384803ec248868a5ab697decb841e5d7571be driver: avoid temporary retains on cached hazard lookups
