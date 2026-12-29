@@ -65,6 +65,7 @@ class Sc8541Hw {
     bool ctrl2Valid_ = false, chgEn_ = false, enabledSeen_ = false, stopProven_ = false;
     bool statValid_ = false, ctrl2ShadowValid_ = false;
     uint8_t ctrl2Shadow_ = 0;
+    uint8_t failReg_ = 0, failExp_ = 0, failGot_ = 0;
     int wdSaved_ = -1;
     uint32_t faults_ = 0, busErrors_ = 0, busocpMa_ = 0, stopReason_ = 0;
     uint64_t lastKickMs_ = 0, guardAtMs_ = 0;
@@ -83,6 +84,14 @@ class Sc8541Hw {
         faults_ |= fault;
         lost_ = true;
         switching_ = false;
+    }
+
+    bool mismatch(uint8_t reg, uint8_t expected, uint8_t got) {
+        failReg_ = reg;
+        failExp_ = expected;
+        failGot_ = got;
+        fail(PIANO_CP_FAULT_READBACK);
+        return false;
     }
 
     void busError() {
@@ -117,14 +126,22 @@ class Sc8541Hw {
         if (mask != 0xff) {
             uint8_t again = 0;
             if (!readReg(bus, reg, &again)) return false;
-            if (again != old) { fail(PIANO_CP_FAULT_READBACK); return false; }
+            // A bit-bang glitch can corrupt unrelated CTRL2 bits. Require a fresh
+            // agreeing pair on the single retry before preserving unmasked bits.
+            if (again != old) {
+                if (!readReg(bus, reg, &old) || !readReg(bus, reg, &again)) return false;
+                if (again != old) return mismatch(reg, old, again);
+            }
         }
         const uint8_t next = uint8_t((old & ~mask) | value);
         const bool raise = reg == PIANO_CP_REG_BUSOCP && (next & 31) > (old & 31);
         if (raise && (!check || (*check)())) return false;
         if (!writeRegRaw(bus, reg, next)) return false;
         if (!readReg(bus, reg, &back)) return false;
-        if ((back & mask) != value) { fail(PIANO_CP_FAULT_READBACK); return false; }
+        if ((back & mask) != value) {
+            if (!readReg(bus, reg, &back)) return false;  // Never replay the write.
+            if ((back & mask) != value) return mismatch(reg, value, back);
+        }
         return reg != PIANO_CP_REG_BUSOCP || !check || !(*check)();
     }
 
@@ -156,6 +173,9 @@ public:
     bool wdOwned() const { return wdOwned_; }
     uint32_t busOcpMa() const { return busocpMa_; }
     uint32_t faults() const { return faults_; }
+    uint8_t failReg() const { return failReg_; }
+    uint8_t failExp() const { return failExp_; }
+    uint8_t failGot() const { return failGot_; }
     const piano_cp_adc &adc() const { return adc_; }
     bool kickDue(uint64_t now) const { return switching_ && now >= lastKickMs_ + PIANO_CP_KICK_MS; }
     bool guardDue(uint64_t now) const { return guardAtMs_ && now >= guardAtMs_; }

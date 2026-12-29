@@ -2124,7 +2124,52 @@ static void mippsActiveRdoRefreshStaysVerified() {
 
 #include "mca_worker.h"
 
+static void testCtrl2Glitches() {
+    struct NoisyBus : Bus {
+        unsigned reads = 0, writes = 0, glitches = 0;
+        int read(unsigned address, unsigned first, uint8_t *out, unsigned n) {
+            int result = Bus::read(address, first, out, n);
+            if (first == PIANO_CP_REG_CTRL2 && n == 1 && (glitches & (1u << reads++)))
+                *out ^= writes ? PIANO_CP_EN_BYPASS : 1u;
+            return result;
+        }
+        int write(unsigned address, const uint8_t *data, unsigned n) {
+            if (data[0] == PIANO_CP_REG_CTRL2) {
+                ++writes;
+                assert((data[1] & ~PIANO_CP_CHG_EN) == 0x20);
+            }
+            return Bus::write(address, data, n);
+        }
+    };
+    // Bit N corrupts read N, counting from zero. Reads 0/1 precede the masked write.
+    for (unsigned glitches : {1u, 2u, 4u, 10u, 12u}) {
+        Session seed;
+        NoisyBus bus;
+        bus.glitches = glitches;
+        bus.reg[PIANO_CP_REG_CTRL2] = 0x20;
+        Sc8541Hw hw;
+        piano_power_i2c5_lock();
+        assert(hw.probe(bus));
+        const bool started = hw.start(bus, 0, 1000, [] { return false; });
+        piano_power_i2c5_unlock();
+        const bool persistent = glitches == 10 || glitches == 12;
+        assert(started == !persistent && Bus::on() == started);
+        if (persistent) {
+            assert(hw.lost() && hw.faults() == PIANO_CP_FAULT_READBACK);
+            assert(hw.failReg() == PIANO_CP_REG_CTRL2);
+            const bool beforeWrite = glitches == 10;
+            assert(hw.failExp() == (beforeWrite ? 0x20 : 0));
+            assert(hw.failGot() == (beforeWrite ? 0x21 : 0x28));
+            assert(bus.reads == 6 && bus.writes == (beforeWrite ? 1u : 2u)); // Includes safe stop.
+        } else {
+            assert(!hw.lost() && !hw.faults() && bus.writes == 2); // Clear bypass, then enable.
+            assert(bus.reads == (glitches == 4 ? 6u : 7u));
+        }
+    }
+}
+
 int main() {
+    testCtrl2Glitches();
     worker::bypassFailures();
     worker::sleepCachedLimits();
     worker::sleepFloorReplies();
