@@ -67,13 +67,13 @@ def compile(bitcode, stage, samples=None, amplification=1, threads=(0, 0, 0), te
     size = _compiler.translate(bitcode, len(bitcode), rest, len(rest), key, header, _nir, len(_nir), error)
     if size < 0:
         raise Refused(error.value.decode())
-    return _nir.raw[:size], header
+    return _nir[:size], header
 
 
 def mesh_step(draws):
     """The NIR of the step in front of object and mesh functions, or of the one that makes DRAWS of what they left."""
     size = _compiler.meshStep(c.c_bool(draws), _nir, c.c_size_t(len(_nir)))
-    return _nir.raw[:size]
+    return _nir[:size]
 
 
 def shaders(nir):

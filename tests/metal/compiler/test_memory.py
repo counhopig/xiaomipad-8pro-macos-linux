@@ -43,6 +43,18 @@ def peak():
     return 1024 * int(re.search(r'VmHWM:\s*(\d+)', Path('/proc/self/status').read_text())[1])
 
 
+class Serialization(unittest.TestCase):
+    def test_small_shaders_do_not_copy_the_whole_buffer(self):
+        """The lab has 64 MiB for NIR. These shaders only fill a few KiB of it."""
+        for name, emit in (('kernel', lambda: compile('store i32 1, ptr addrspace(1) %b\n')[0]), ('mesh', lambda: lab.mesh_step(True))):
+            with self.subTest(name=name):
+                Path('/proc/self/clear_refs').write_text('5')
+                before = peak()
+                nir = emit()
+                self.assertLess(peak() - before, 32 << 20)
+                self.assertEqual(len(nir), 8 + struct.unpack_from('<Q', nir)[0])
+
+
 class Clears(unittest.TestCase):
     def test_from_inside_a_variable(self):
         words = list(range(1, 17))
