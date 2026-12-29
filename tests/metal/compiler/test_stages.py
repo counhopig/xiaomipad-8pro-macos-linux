@@ -900,6 +900,18 @@ declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr add
         for g, w in zip(got, want):
             self.assertAlmostEqual(g, w, 2)
 
+    def test_sample_ending_at_the_bias(self):
+        # AIR 1.8 returns the texel directly and can end the operands at the bias.
+        call = '%r0 = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> <float 0.375, float 0.625>, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0)'
+        signature = 'declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float)'
+        self.assertEqual((9 / 16, 9 / 8, 9 / 4, 9), self.evaluate(call, signature, coded=0))
+
+    def test_sample_still_requires_the_bias(self):
+        call = '%r0 = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false)'
+        signature = 'declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1)'
+        with self.assertRaisesRegex(lab.Refused, 'sample_texture_2d.*has too few operands'):
+            self.evaluate(call, signature, coded=0)
+
     def test_one_plane(self):
         for call in (self.READ, self.READ_WITH_STATUS, self.SAMPLE):                          # texel (1, 2) is the tenth
             self.check(self.evaluate(*call, chroma=False), self.colour(9 / 16, 9 / 8, 9 / 4))

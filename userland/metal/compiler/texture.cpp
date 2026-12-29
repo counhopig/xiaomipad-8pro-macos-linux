@@ -220,7 +220,7 @@ Value sample(const Call &c) {
         nir_def *lod = nir_f2f32(b, o.next());
         if (level) op = nir_texop_txl, source(nir_tex_src_lod, lod);
         else if (!none) op = nir_texop_txb, source(nir_tex_src_bias, lod);
-        leastLod();
+        if (o.at < c.count()) leastLod();
         // Without derivatives a function samples the first level, moved by the bias.
         if (!level && c.t.entry.stage != shader::Stage::Fragment) {
             op = nir_texop_txl;
