@@ -3,10 +3,14 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/crypto/aes.h>
+#ifdef __clang__
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wextern-c-compat"
+#endif
 #include <libkern/crypto/crypto_internal.h>
+#ifdef __clang__
 #pragma clang diagnostic pop
+#endif
 #include <corecrypto/cc.h>
 #include <kern/task.h>
 #include <libkern/crypto/sha2.h>
@@ -30,7 +34,7 @@ volatile uint64_t native_aes_bytes = 0, native_aes_ticks = 0;
 // FairPlayIOKit local UID1-derived state wrapping). On Apple hardware all four descend from per-device UID1 (parent 2000), unknown
 // to Apple servers; this board has no hardware UID key, so domain-separated SHA-256 keys are derived from /chosen/unique-chip-id
 // (NativeAESSoftwareKeysOnly = true). Shared GID selectors (0x8a1, parent 1001), DKEY (0xbb8), wrapped-key bit 0x80000000,
-// extended selectors (0xc1c/0xc1e) and operation != encrypt/decrypt stay unsupported and record native_aes_last_unsupported_selector.
+// extended selectors (0xc1c/0xc1e) and non-CBC selector requests stay unsupported and record native_aes_last_unsupported_selector.
 struct DerivedSelector {
   uint32_t selector;
   const char *label;
@@ -95,7 +99,7 @@ public:
       return readUniqueChipId(nullptr);
     return false;
   }
-  unsigned getSupportedOptions() override { return 1; }
+  unsigned getSupportedOptions() override { return 5U; }
   IOReturn performAES(void *, void *, task_t, unsigned long long, IOAESIV *,
                      IOAESOperation, IOAESKeyData *, IOAESCompletion, void *) override;
   IOReturn performAES(IOMemoryDescriptor *, IOMemoryDescriptor *, unsigned long long,
@@ -126,7 +130,50 @@ static int cbc(const unsigned char *input, unsigned char *output, size_t bytes,
   return result;
 }
 
-// NIST SP800-38A F.2.1/F.2.2, four CBC blocks, then split/in-place decryption.
+static int runAES(const unsigned char *input, unsigned char *output, size_t bytes,
+                  unsigned char iv[16], const IOAESKeyData &key, unsigned op)
+{
+  if (op == IOAESEncrypt || op == IOAESDecrypt) {
+    return cbc(input, output, bytes, iv, key, static_cast<IOAESOperation>(op));
+  }
+  union { aes_encrypt_ctx encrypt; aes_decrypt_ctx decrypt; } context;
+  static const unsigned char zeroIV[16] = {};
+  int result = 0;
+  if (op == 2U) {
+    // AES-ECB Encrypt
+    result = aes_encrypt_key(key.bytes, key.bits / 8, &context.encrypt);
+    for (size_t off = 0; !result && off < bytes; off += 16) {
+      result = aes_encrypt_cbc(input + off, zeroIV, 1U, output + off, &context.encrypt);
+    }
+  } else if (op == 3U) {
+    // AES-ECB Decrypt
+    result = aes_decrypt_key(key.bytes, key.bits / 8, &context.decrypt);
+    for (size_t off = 0; !result && off < bytes; off += 16) {
+      result = aes_decrypt_cbc(input + off, zeroIV, 1U, output + off, &context.decrypt);
+    }
+  } else if (op == 4U || op == 5U) {
+    // AES-CTR
+    unsigned char ks[16];
+    result = aes_encrypt_key(key.bytes, key.bits / 8, &context.encrypt);
+    for (size_t off = 0; !result && off < bytes; off += 16) {
+      result = aes_encrypt_cbc(iv, zeroIV, 1U, ks, &context.encrypt);
+      if (result) break;
+      for (size_t i = 0; i < 16; ++i) {
+        output[off + i] = static_cast<unsigned char>(input[off + i] ^ ks[i]);
+      }
+      for (int i = 15; i >= 0; --i) {
+        if (++iv[i] != 0) break;
+      }
+    }
+    cc_clear(sizeof(ks), ks);
+  } else {
+    result = -1;
+  }
+  cc_clear(sizeof(context), &context);
+  return result;
+}
+
+// NIST SP800-38A F.2.1/F.2.2 (CBC), F.1.1 (ECB), F.5.1 (CTR), then split/in-place decryption.
 static bool knownAnswerTest(NativeAES *provider)
 {
   const unsigned char input[64] = {
@@ -139,6 +186,11 @@ static bool knownAnswerTest(NativeAES *provider)
     0x50,0x86,0xcb,0x9b,0x50,0x72,0x19,0xee,0x95,0xdb,0x11,0x3a,0x91,0x76,0x78,0xb2,
     0x73,0xbe,0xd6,0xb8,0xe3,0xc1,0x74,0x3b,0x71,0x16,0xe6,0x9e,0x22,0x22,0x95,0x16,
     0x3f,0xf1,0xca,0xa1,0x68,0x1f,0xac,0x09,0x12,0x0e,0xca,0x30,0x75,0x86,0xe1,0xa7};
+  const unsigned char ecbExpected[16] = {
+    0x3a,0xd7,0x7b,0xb4,0x0d,0x7a,0x36,0x60,0xa8,0x9e,0xca,0xf3,0x24,0x66,0xef,0x97};
+  const unsigned char ctrExpected[32] = {
+    0x87,0x4d,0x61,0x91,0xb6,0x20,0xe3,0x26,0x1b,0xef,0x68,0x64,0x99,0x0d,0xb6,0xce,
+    0x98,0x06,0xf6,0x6b,0x79,0x70,0xfd,0xff,0x86,0x17,0x18,0x7b,0xb9,0xff,0xfd,0xff};
   IOAESKeyData key = {128, {0x2b,0x7e,0x15,0x16,0x28,0xae,0xd2,0xa6,
                            0xab,0xf7,0x15,0x88,0x09,0xcf,0x4f,0x3c}, 0};
   unsigned char iv[16], output[64];
@@ -149,6 +201,16 @@ static bool knownAnswerTest(NativeAES *provider)
   result = result && !cbc(output, output, 16, iv, key, IOAESDecrypt) &&
            !cbc(output + 16, output + 16, 48, iv, key, IOAESDecrypt) && !memcmp(output, input, 64) &&
            !memcmp(iv, expected + 48, 16);
+  // ECB and CTR KAT checks (NIST SP800-38A F.1.1 & F.5.1)
+  memset(iv, 0, sizeof(iv));
+  result = result && !runAES(input, output, 16, iv, key, 2U) && !memcmp(output, ecbExpected, 16) &&
+           !runAES(output, output, 16, iv, key, 3U) && !memcmp(output, input, 16);
+  const unsigned char ctrInit[16] = {
+    0xf0,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,0xf9,0xfa,0xfb,0xfc,0xfd,0xfe,0xff};
+  memcpy(iv, ctrInit, 16);
+  result = result && !runAES(input, output, 32, iv, key, 4U) && !memcmp(output, ctrExpected, 32);
+  memcpy(iv, ctrInit, 16);
+  result = result && !runAES(output, output, 32, iv, key, 5U) && !memcmp(output, input, 32);
   const IOAESKeyData wideKeys[2] = {
     {192, {0x8e,0x73,0xb0,0xf7,0xda,0x0e,0x64,0x52,0xc8,0x10,0xf3,0x2b,0x80,0x90,0x79,0xe5,
            0x62,0xf8,0xea,0xd2,0x52,0x2c,0x6b,0x7b}, 0},
@@ -218,7 +280,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
                               IOAESKeyData *key, unsigned long long inputOffset,
                               unsigned long long outputOffset, IOAESCompletion callback, void *refcon)
 {
-  if (!input || !output || !key || !iv || !bytes || (bytes & 15) ||
+  if (!input || !output || !key || !bytes || (bytes & 15) ||
       (key->bits != 128 && key->bits != 192 && key->bits != 256)) return kIOReturnBadArgument;
   IOAESKeyData derived = {};
   struct DerivedKeyScrubber {
@@ -233,7 +295,8 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
       }
     }
   }
-  if (key->selector || (operation != IOAESEncrypt && operation != IOAESDecrypt)) {
+  const unsigned op = static_cast<unsigned>(operation);
+  if (key->selector || op > 5U) {
     if (key->selector) __atomic_store_n(&native_aes_last_unsupported_selector, key->selector, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_aes_unsupported_key, 1, __ATOMIC_RELAXED);
     return kIOReturnUnsupported;
@@ -255,11 +318,12 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     return result;
   }
   unsigned char chaining[16];
-  memcpy(chaining, iv->bytes, 16);
+  if (iv) memcpy(chaining, iv->bytes, 16);
+  else memset(chaining, 0, 16);
   for (unsigned long long done = 0; done < bytes; ) {
     size_t count = static_cast<size_t>(bytes - done > 4096 ? 4096 : bytes - done);
     if (input->readBytes(inputOffset + done, buffer, count) != count ||
-        cbc(buffer, buffer, count, chaining, *key, operation) ||
+        runAES(buffer, buffer, count, chaining, *key, op) ||
         output->writeBytes(outputOffset + done, buffer, count) != count) {
       result = kIOReturnIOError;
       break;
@@ -267,7 +331,7 @@ IOReturn NativeAES::performAES(IOMemoryDescriptor *input, IOMemoryDescriptor *ou
     done += count;
   }
   if (!result) {
-    memcpy(iv->bytes, chaining, 16);
+    if (iv && (op <= 1U || op == 4U || op == 5U)) memcpy(iv->bytes, chaining, 16);
     __atomic_fetch_add(&native_aes_completed, 1, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_aes_bytes, bytes, __ATOMIC_RELAXED);
     __atomic_fetch_add(&native_aes_ticks, mach_absolute_time() - entered, __ATOMIC_RELAXED);

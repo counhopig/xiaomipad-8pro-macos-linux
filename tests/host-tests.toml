@@ -2485,3 +2485,8 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
   "$dp/tests/dp_live_host.cpp" -o "$OUT/dp_live_host"
 "$OUT/dp_live_host"
 '''
+
+[[test]]
+name = "software-aes"
+paths = ["drivers/common/crypto/", "tests/crypto/"]
+run = "python3 tests/crypto/test_software_aes.py"
