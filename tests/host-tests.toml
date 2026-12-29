@@ -300,6 +300,15 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 '''
 
 [[test]]
+name = "camera-extension"
+paths = ["userland/camera-extension/"]
+run = '''
+cd userland/camera-extension
+cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Itests tests/nv12.c -o "$OUT/nv12"
+"$OUT/nv12"
+'''
+
+[[test]]
 name = "camera"
 paths = ["drivers/soc/camera/", "drivers/board/piano/keyboard/CmdDb.h", "drivers/common/rpmh/CmdDb.h",
          "drivers/common/include/Sm8750MmVotes.h", "boards/piano/board.toml"]

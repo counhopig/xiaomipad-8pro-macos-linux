@@ -585,13 +585,7 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
       CVPixelBufferGetWidth(pb) != frame->width || CVPixelBufferGetHeight(pb) != frame->height) return NO;
   const uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   const uint8_t *y = (const uint8_t *)(uintptr_t)_raw + (uint64_t)frame->slot * kPianoCameraSlotBytes;
-  const uint8_t *uv = y + (size_t)frame->stride * frame->height;
-  if (CVPixelBufferLockBaseAddress(pb, 0)) return NO;
-  pianoCopyRows(y, frame->stride, CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 0),
-                frame->width, frame->height);
-  pianoCopyRows(uv, frame->stride, CVPixelBufferGetBaseAddressOfPlane(pb, 1), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
-                frame->width, frame->height / 2);
-  CVPixelBufferUnlockBaseAddress(pb, 0);
+  if (!pianoNv12CopyToPixelBuffer(y, frame->stride, frame->width, frame->height, pb)) return NO;
   attachColorMatrix(pb, YES);
   const uint64_t elapsed = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start;
   _ispTotal += elapsed;

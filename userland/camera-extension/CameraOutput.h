@@ -4,6 +4,7 @@
 // Output-only geometry and pacing. ABI 2 paces RAW publication at about 15 fps.
 #pragma once
 #include <Accelerate/Accelerate.h>
+#include <CoreVideo/CoreVideo.h>
 #include <dispatch/dispatch.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -122,7 +123,10 @@ enum { kPianoPixWidth = 1920, kPianoPixHeight = 1080, kPianoPixFps = 30 };
 
 static inline int pianoNv12FrameValid(uint32_t width, uint32_t height, uint32_t stride, uint64_t bytes)
 {
-  return width && height && !(width & 1) && !(height & 1) && stride >= width && (uint64_t)stride * height * 3 / 2 == bytes;
+  if (!width || !height || (width & 1) || (height & 1) || stride < width) return 0;
+  const uint64_t y = (uint64_t)stride * height;
+  const uint64_t uv = y / 2;
+  return y <= UINT64_MAX - uv && y + uv == bytes;
 }
 
 static inline void pianoCopyRows(const uint8_t *src, size_t ss, uint8_t *dst, size_t ds, size_t rowBytes, uint32_t rows)
@@ -132,6 +136,29 @@ static inline void pianoCopyRows(const uint8_t *src, size_t ss, uint8_t *dst, si
     return;
   }
   for (uint32_t y = 0; y < rows; ++y) memcpy(dst + (size_t)y * ds, src + (size_t)y * ss, rowBytes);
+}
+
+// The leased source has passed validPixFrame. Check both destination planes before writing either.
+static inline int pianoNv12CopyToPixelBuffer(const uint8_t *src, uint32_t stride, uint32_t width, uint32_t height,
+                                             CVPixelBufferRef pb)
+{
+  if (CVPixelBufferLockBaseAddress(pb, 0)) return 0;
+  int complete = 0;
+  if (CVPixelBufferGetPlaneCount(pb) >= 2) {
+    uint8_t *y = CVPixelBufferGetBaseAddressOfPlane(pb, 0);
+    uint8_t *uv = CVPixelBufferGetBaseAddressOfPlane(pb, 1);
+    const size_t ys = CVPixelBufferGetBytesPerRowOfPlane(pb, 0);
+    const size_t uvs = CVPixelBufferGetBytesPerRowOfPlane(pb, 1);
+    if (y && uv && CVPixelBufferGetHeightOfPlane(pb, 0) >= height &&
+        CVPixelBufferGetHeightOfPlane(pb, 1) >= height / 2 &&
+        pianoOutputRowsValid(ys, width, height) && pianoOutputRowsValid(uvs, width, height / 2)) {
+      pianoCopyRows(src, stride, y, ys, width, height);
+      pianoCopyRows(src + (size_t)stride * height, stride, uv, uvs, width, height / 2);
+      complete = 1;
+    }
+  }
+  CVPixelBufferUnlockBaseAddress(pb, 0);
+  return complete;
 }
 
 // The centre of the source with the output's aspect, on even coordinates (4:2:0): the picture fills the format, no bars.
