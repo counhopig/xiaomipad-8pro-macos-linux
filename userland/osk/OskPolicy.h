@@ -98,7 +98,9 @@ static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
                                                   bool coverAttached,
                                                   unsigned externalCount,
                                                   bool oskEnabled,
-                                                  bool switchControlActive) {
+                                                  bool running,
+                                                  bool switchControlActive,
+                                                  bool switchControlKnown) {
     p->coverAttached = coverAttached;
     p->externalCount = externalCount;
     const bool hasKeyboard = coverAttached || externalCount > 0;
@@ -108,14 +110,16 @@ static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
     p->initialized = true;
     p->lastHasKeyboard = hasKeyboard;
 
-    // Never interfere when Switch Control is active.
-    if (switchControlActive) {
-        if (changed) out.reason = "switch-control-active";
+    // Never interfere when Switch Control is active, or when Switch Control status is unknown
+    // while Assistive Control is already running with the virtual keyboard preference off.
+    if (switchControlActive || (!switchControlKnown && !oskEnabled && running)) {
+        if (changed) out.reason = switchControlActive ? "switch-control-active" : "switch-control-unknown";
         return out;
     }
 
     if (!hasKeyboard) {
-        if (oskEnabled) {
+        // The preference may survive an Assistive Control exit.
+        if (oskEnabled && running) {
             if (changed) out.reason = wasInit ? "already-shown" : "startup-already-shown";
             return out;
         }
@@ -125,7 +129,7 @@ static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
     }
 
     if (!changed) return out;
-    if (!oskEnabled) {
+    if (!oskEnabled && !running) {
         out.reason = wasInit ? "already-hidden" : "startup-already-hidden";
         return out;
     }

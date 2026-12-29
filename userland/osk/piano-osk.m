@@ -49,6 +49,7 @@ typedef struct {
     bool ready;
     const char *library;
     UABoolGetFn isEnabled;
+    UABoolGetFn isRunning;
     UAVirtualKeyboardSetFn setEnabled;
     UABoolGetFn switchControlEnabled;
     UABoolGetFn outsideLoginWindow;
@@ -107,17 +108,19 @@ static bool loadUaBackend(void) {
         if (!handle) continue;
         UABoolGetFn isEn = (UABoolGetFn)dlsym(handle, "UAVirtualKeyboardIsEnabled");
         UAVirtualKeyboardSetFn setEn = (UAVirtualKeyboardSetFn)dlsym(handle, "UAVirtualKeyboardSetEnabled");
-        if (!isEn || !setEn) continue;
+        UABoolGetFn isRun = (UABoolGetFn)dlsym(handle, "_UniversalAccessAssistiveControlIsRunning");
+        if (!isEn || !setEn || !isRun) continue;
         gUa.ready = true;
         gUa.library = kLibs[i];
         gUa.isEnabled = isEn;
+        gUa.isRunning = isRun;
         gUa.setEnabled = setEn;
         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
         gUa.outsideLoginWindow = (UABoolGetFn)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
         return true;
     }
     snprintf(gUa.error, sizeof(gUa.error),
-             "UniversalAccessCore symbols UAVirtualKeyboardIsEnabled/SetEnabled unavailable");
+             "UniversalAccessCore symbols UAVirtualKeyboardIsEnabled/SetEnabled/_UniversalAccessAssistiveControlIsRunning unavailable");
     return false;
 }
 
@@ -278,8 +281,10 @@ static void refreshCoverAttached(void) {
 static void reconcile(const char *trigger) {
     if (!gUa.ready) return;
     const bool enabled = gUa.isEnabled() != false;
-    const bool switchControl = gUa.switchControlEnabled ? (gUa.switchControlEnabled() != false) : false;
-    const PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, switchControl);
+    const bool running = gUa.isRunning() != false;
+    const bool switchControlKnown = gUa.switchControlEnabled != NULL;
+    const bool switchControl = switchControlKnown ? (gUa.switchControlEnabled() != false) : false;
+    const PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
 
     if (d.action == PIANO_OSK_SHOW) {
         gUa.setEnabled(true, false, true, true);
@@ -294,7 +299,8 @@ static void reconcile(const char *trigger) {
              trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
              enabled ? 1 : 0, after ? 1 : 0);
     } else if (strcmp(trigger, "startup") == 0 ||
-               strcmp(d.reason, "switch-control-active") == 0) {
+               strcmp(d.reason, "switch-control-active") == 0 ||
+               strcmp(d.reason, "switch-control-unknown") == 0) {
         note("trigger=%s cover=%d ext=%u -> NONE (%s) switch=%d enabled=%d",
              trigger, gCoverAttached ? 1 : 0, gExternalCount, d.reason,
              switchControl ? 1 : 0, enabled ? 1 : 0);
@@ -424,8 +430,9 @@ static void scanSnapshot(bool verboseProbe) {
         printf("  session: %s\n", sessionName());
         printf("  backend: %s\n", gUa.ready ? gUa.library : gUa.error);
         if (gUa.ready) {
-            printf("  osk: enabled=%d switch-control=%d\n",
+            printf("  osk: enabled=%d running=%d switch-control=%d\n",
                    gUa.isEnabled() ? 1 : 0,
+                   gUa.isRunning() ? 1 : 0,
                    (gUa.switchControlEnabled && gUa.switchControlEnabled()) ? 1 : 0);
         }
         printf("  cover: %s %s=%d\n", coverFound ? "found" : "absent", COVER_ATTACH_KEY, gCoverAttached ? 1 : 0);
@@ -455,8 +462,10 @@ static void scanSnapshot(bool verboseProbe) {
         PianoOskPolicy preview;
         piano_osk_init(&preview);
         const bool enabled = gUa.ready ? (gUa.isEnabled() != false) : false;
-        const bool switchControl = (gUa.ready && gUa.switchControlEnabled) ? (gUa.switchControlEnabled() != false) : false;
-        const PianoOskDecision d = piano_osk_evaluate(&preview, gCoverAttached, gExternalCount, enabled, switchControl);
+        const bool running = gUa.ready && gUa.isRunning();
+        const bool switchControlKnown = gUa.ready && gUa.switchControlEnabled != NULL;
+        const bool switchControl = switchControlKnown ? (gUa.switchControlEnabled() != false) : false;
+        const PianoOskDecision d = piano_osk_evaluate(&preview, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
         const char *act = d.action == PIANO_OSK_SHOW ? "show" : d.action == PIANO_OSK_HIDE ? "hide" : "none";
         printf("  external-keyboards: %u\n", gExternalCount);
         printf("  decision: %s (reason=%s has-keyboard=%d)\n",

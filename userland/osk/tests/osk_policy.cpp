@@ -73,42 +73,42 @@ static void testStartupAndCoverTransitions() {
     // Boot with cover attached and seeded OSK enabled -> hides OSK immediately.
     PianoOskPolicy p;
     piano_osk_init(&p);
-    PianoOskDecision d = piano_osk_evaluate(&p, true, 0, true, false);
+    PianoOskDecision d = piano_osk_evaluate(&p, true, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-keyboard-present") == 0);
 
     // Duplicate attached notification does not override manual user toggle (user opened OSK manually).
-    d = piano_osk_evaluate(&p, true, 0, true, false);
+    d = piano_osk_evaluate(&p, true, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "unchanged") == 0);
 
     // Cover detaches while OSK is currently off -> shows OSK.
-    d = piano_osk_evaluate(&p, false, 0, false, false);
+    d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "keyboard-removed") == 0);
 
     // Closed by the user with no physical keyboard -> shown again (the only way to type, also at the login window).
-    d = piano_osk_evaluate(&p, false, 0, false, false);
+    d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "closed-without-keyboard") == 0);
 
     // The OSK reported on again after that -> nothing to do.
-    d = piano_osk_evaluate(&p, false, 0, true, false);
+    d = piano_osk_evaluate(&p, false, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "unchanged") == 0);
 
     // Cover re-attaches while OSK is on -> hides OSK.
-    d = piano_osk_evaluate(&p, true, 0, true, false);
+    d = piano_osk_evaluate(&p, true, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
     assert(std::strcmp(d.reason, "keyboard-present") == 0);
 
     // Boot with no cover and OSK off -> shows OSK on startup.
     piano_osk_init(&p);
-    d = piano_osk_evaluate(&p, false, 0, false, false);
+    d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-no-keyboard") == 0);
 
     // Boot with no cover and OSK already on -> leaves it alone.
     piano_osk_init(&p);
-    d = piano_osk_evaluate(&p, false, 0, true, false);
+    d = piano_osk_evaluate(&p, false, 0, true, true, false, true);
     assert(d.action == PIANO_OSK_NONE && !d.hasKeyboard);
     assert(std::strcmp(d.reason, "startup-already-shown") == 0);
 }
@@ -118,29 +118,29 @@ static void testExternalKeyboardInteraction() {
     piano_osk_init(&p);
 
     // Start detached with no external keyboard -> OSK shown.
-    PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false);
+    PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW);
 
     // Plug in USB keyboard -> hides OSK.
-    d = piano_osk_evaluate(&p, false, 1, true, false);
+    d = piano_osk_evaluate(&p, false, 1, true, true, false, true);
     assert(d.action == PIANO_OSK_HIDE && d.hasKeyboard);
 
     // Attach cover while USB keyboard is still plugged -> still has keyboard, no-op.
-    d = piano_osk_evaluate(&p, true, 1, false, false);
+    d = piano_osk_evaluate(&p, true, 1, false, false, false, true);
     assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
 
     // Detach cover while USB keyboard remains plugged -> stays hidden!
-    d = piano_osk_evaluate(&p, false, 1, false, false);
+    d = piano_osk_evaluate(&p, false, 1, false, false, false, true);
     assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
 
     // With a keyboard, closing the OSK and opening it by hand are both left alone.
-    d = piano_osk_evaluate(&p, false, 1, true, false);
+    d = piano_osk_evaluate(&p, false, 1, true, true, false, true);
     assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
-    d = piano_osk_evaluate(&p, false, 1, false, false);
+    d = piano_osk_evaluate(&p, false, 1, false, false, false, true);
     assert(d.action == PIANO_OSK_NONE && d.hasKeyboard);
 
     // Unplug USB keyboard with cover detached -> shows OSK.
-    d = piano_osk_evaluate(&p, false, 0, false, false);
+    d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW && !d.hasKeyboard);
 }
 
@@ -148,17 +148,56 @@ static void testSwitchControl() {
     // Switch Control must never be clobbered on startup, attach, or detach.
     PianoOskPolicy p;
     piano_osk_init(&p);
-    PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, true);
+    PianoOskDecision d = piano_osk_evaluate(&p, false, 0, false, false, true, true);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
-    d = piano_osk_evaluate(&p, true, 0, true, true);
+    d = piano_osk_evaluate(&p, true, 0, true, true, true, true);
     assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-active") == 0);
 
     // Once Switch Control is turned off, subsequent keyboard transitions resume normal OSK handling.
-    d = piano_osk_evaluate(&p, false, 0, false, false);
+    d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
     assert(d.action == PIANO_OSK_SHOW && std::strcmp(d.reason, "keyboard-removed") == 0);
+
+    // If UASwitchControlIsEnabled is unavailable while Assistive Control runs with the OSK
+    // preference off (the Switch Control signature), never stop or clobber Assistive Control.
+    piano_osk_init(&p);
+    d = piano_osk_evaluate(&p, true, 0, false, true, false, false);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
+    d = piano_osk_evaluate(&p, false, 0, false, true, false, false);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
+    d = piano_osk_evaluate(&p, true, 0, false, true, false, false);
+    assert(d.action == PIANO_OSK_NONE && std::strcmp(d.reason, "switch-control-unknown") == 0);
+    // When the OSK preference is explicitly on (stale or active), normal policy still runs.
+    piano_osk_init(&p);
+    d = piano_osk_evaluate(&p, false, 0, true, false, false, false);
+    assert(d.action == PIANO_OSK_SHOW && std::strcmp(d.reason, "startup-no-keyboard") == 0);
+    d = piano_osk_evaluate(&p, true, 0, true, true, false, false);
+    assert(d.action == PIANO_OSK_HIDE && std::strcmp(d.reason, "keyboard-present") == 0);
+}
+
+static void testProcessState() {
+    // Indexed by preference bit 1 and process bit 0.
+    const PianoOskAction absent[] = {PIANO_OSK_SHOW, PIANO_OSK_SHOW, PIANO_OSK_SHOW, PIANO_OSK_NONE};
+    const PianoOskAction arrived[] = {PIANO_OSK_NONE, PIANO_OSK_HIDE, PIANO_OSK_HIDE, PIANO_OSK_HIDE};
+    for (unsigned state = 0; state < 4; ++state) {
+        for (bool attached : {false, true}) {
+            for (bool control : {false, true}) {
+                for (int previous : {-1, 0, 1}) { // Startup, detached, attached.
+                    PianoOskPolicy p{};
+                    p.initialized = previous >= 0;
+                    p.lastHasKeyboard = previous == 1;
+                    const auto d = piano_osk_evaluate(&p, attached, 0, state & 2, state & 1, control, true);
+                    PianoOskAction expected = PIANO_OSK_NONE;
+                    if (!control && !attached) expected = absent[state];
+                    if (!control && attached && previous != 1) expected = arrived[state];
+                    assert(d.action == expected && p.initialized && p.lastHasKeyboard == attached);
+                }
+            }
+        }
+    }
 }
 
 int main() {
+    testProcessState();
     testDeviceClassification();
     testLetters();
     testStartupAndCoverTransitions();
