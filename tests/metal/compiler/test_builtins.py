@@ -301,6 +301,12 @@ class Builtins(unittest.TestCase):
                 want_bits = struct.unpack(fmt_u, struct.pack(fmt_f, want))[0]
                 self.assertEqual(got_bits, want_bits, f'{name}{row}: got {actual!r} ({got_bits:#x}), want {want!r} ({want_bits:#x})')
 
+    def test_round_signed_zero(self):
+        rows = [(-0.5,), (-0.25,), (-0.0,), (0.0,), (0.25,), (0.5,)]
+        for name, kind, width in (('round.f32', F, 32), ('round.f16', H, 16)):
+            with self.subTest(name):
+                self.assertBits(name, [kind], kind, rows, [-1.0, -0.0, -0.0, 0.0, 0.0, 1.0], width)
+
     def test_power_signed_zero_bits(self):
         """Odd powers and odd roots of -0.0 preserve the sign bit without breaking even/fractional cases."""
         pow_rows = [

@@ -12,3 +12,4 @@ paths = ["tests/backend", "tests/compiler", "tests/conformance", "tests/driver_c
 # test_fp32_probe.c is local. Kernel tests and the host manifest live outside this tree.
 # Memoryless pool backport from https://github.com/yzddmr6/TurnipMetal/pull/26
 # at 4355919174691e504b827e4a3a649749439a24b4.
+# 8cf834d2ea814e59fc836ed82cc240804343ef82 compiler: preserve negative zero in round for half and float

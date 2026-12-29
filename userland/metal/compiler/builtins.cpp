@@ -158,7 +158,7 @@ nir_def *angle(nir_builder *b, nir_def *y, nir_def *x, bool limits = false) {
 }
 nir_def *roundAway(nir_builder *b, nir_def *x) {
     nir_def *whole = nir_ftrunc(b, x), *up = nir_fge_imm(b, nir_fabs(b, nir_fsub(b, x, whole)), 0.5);
-    return nir_fadd(b, whole, nir_bcsel(b, up, nir_copysign(b, like(b, x, 1), x), like(b, x, 0)));
+    return nir_bcsel(b, up, nir_fadd(b, whole, nir_copysign(b, like(b, x, 1), x)), whole);
 }
 // Of x half turns. The reduction to a quarter turn is exact, so whole and half values come out exact too.
 nir_def *withinTurn(nir_builder *b, nir_def *x) { return nir_fsub(b, x, nir_fmul_imm(b, nir_fround_even(b, nir_fmul_imm(b, x, 0.5)), 2)); }
