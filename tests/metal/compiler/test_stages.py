@@ -906,6 +906,16 @@ declare { <4 x float>, i8 } @air.read_texture_2d.v4f32(ptr addrspace(1), ptr add
         signature = 'declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float)'
         self.assertEqual((9 / 16, 9 / 8, 9 / 4, 9), self.evaluate(call, signature, coded=0))
 
+    def test_sample_ending_at_the_level(self):
+        call = '%r0 = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> <float 0.375, float 0.625>, i1 true, <2 x i32> zeroinitializer, i1 true, float 0.0)'
+        signature = 'declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float)'
+        self.assertEqual((9 / 16, 9 / 8, 9 / 4, 9), self.evaluate(call, signature, coded=0))
+
+    def test_sample_grad_without_minimum_level(self):
+        call = '%r0 = call <4 x float> @air.sample_texture_2d_grad.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> <float 0.375, float 0.625>, <2 x float> zeroinitializer, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer)'
+        signature = 'declare <4 x float> @air.sample_texture_2d_grad.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, <2 x float>, <2 x float>, i1, <2 x i32>)'
+        self.assertEqual((9 / 16, 9 / 8, 9 / 4, 9), self.evaluate(call, signature, coded=0))
+
     def test_sample_still_requires_the_bias(self):
         call = '%r0 = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> zeroinitializer, i1 true, <2 x i32> zeroinitializer, i1 false)'
         signature = 'declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1)'

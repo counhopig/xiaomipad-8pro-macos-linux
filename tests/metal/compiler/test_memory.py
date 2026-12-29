@@ -78,6 +78,11 @@ class Clears(unittest.TestCase):
                     self.assertEqual(want, run(MEMSET.format(1, 4, '%b', byte, size), words))
                     self.assertEqual(want, run(private('[300 x i32]', MEMSET.format(0, 4, '%x', byte, size), 300), words))
 
+    def test_unaligned_dynamic_fill(self):
+        body = ('%n = load i32, ptr addrspace(1) %b\n%size = zext i32 %n to i64\n'
+                '%at = getelementptr i8, ptr addrspace(1) %b, i64 5\n' + MEMSET.format(1, 1, '%at', '-1', '%size'))
+        self.assertEqual(b'\x05\0\0\0a' + b'\xff' * 5 + b'gh', struct.pack('<3i', *run(body, [5, 0x64636261, 0x68676665])))
+
     def test_of_as_much_as_a_buffer_says(self):
         words = [0x11111111 * n for n in range(1, 8)]
         clear = '%n = load i32, ptr addrspace(1) %b\n%size = zext i32 %n to i64\n%byte = trunc i32 %n to i8\n'

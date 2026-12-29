@@ -351,6 +351,13 @@ class Builtins(unittest.TestCase):
                 got, = self.evaluate('%r0 = ' + expression, [H, H], [H], columns, 'declare half @air.fmod.f16(half, half)')
                 self.assertEqual(air.pack(H, got), air.pack(H, expected))
 
+    def test_half_fmod_truncates_while_remainder_rounds_to_nearest(self):
+        for name, expected in [('fmod', [1.5, -1.5]), ('remainder', [-0.5, 0.5])]:
+            with self.subTest(name):
+                body = f'%r0 = call half @air.{name}.f16(half %x0, half %x1)'
+                got, = self.evaluate(body, [H, H], [H], [[5.5, -5.5], [2, 2]], f'declare half @air.{name}.f16(half, half)')
+                self.assertEqual(got, expected)
+
     def test_half_fmod_vector(self):
         v = '<2 x half>'
         body = f'%r0 = call {v} @air.fmod.v2f16({v} %x0, {v} %x1)'

@@ -4,6 +4,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <type_traits>
 
 namespace {
 
@@ -12,6 +13,8 @@ struct Memory {
     bool _tracked = true;
 };
 using Tracker = HazardTracker<Memory>;
+// A pointer passed by value would make ARC retain it even on a cache hit.
+static_assert(std::is_same_v<decltype(&AccessTable<Memory>::operator[]), Access &(AccessTable<Memory>::*)(Memory *const &)>);
 
 int failures;
 
