@@ -70,26 +70,37 @@ std::vector<SubmittedAsync> gSubmitted;
 void ufsDmaWmb () { gEvents.push_back (Event::Wmb); }
 void ufsDmaRmb () { gEvents.push_back (Event::Rmb); }
 
+bool gClocksUp = true;
+bool hostPowerClocksUp () { return gClocksUp; }
+
 uint32_t read32 (uintptr_t, unsigned off)
 {
+  assert (hostPowerClocksUp ());
   if (off == 0x20) return gHcIs;
   if (off == 0x58) return gHcDb;
   return 0;
 }
 void hostWrite (unsigned off, uint32_t v)
 {
+  assert (hostPowerClocksUp ());
   if (off == 0x20) gHcIs &= ~v;
   if (off == 0x58) { gHcDb |= v; gEvents.push_back (Event::Doorbell); }
 }
 IOReturn recordTransport (IOReturn r, uint32_t ocs)
 {
+  assert (hostPowerClocksUp ());  // Error diagnostics may sample HC registers.
   gRootDiagnostic.result = static_cast<uint32_t> (r);
   gRootDiagnostic.ocs = ocs;
   return r;
 }
 uint64_t mach_absolute_time () { return gNowTick; }
 uint64_t hostMicros (uint64_t ticks) { return ticks; }
-void clock_interval_to_deadline (uint32_t val, unsigned, uint64_t *dl) { *dl = gNowTick + val; }
+bool gGateAfterPrepare = false;
+void clock_interval_to_deadline (uint32_t val, unsigned, uint64_t *dl)
+{
+  *dl = gNowTick + val;
+  if (gGateAfterPrepare) gClocksUp = false;
+}
 void IODelay (unsigned) { ++gNowTick; }
 void IOSleep (unsigned) { ++gNowTick; }
 void IOLockLock (IOLock *) {}
@@ -169,9 +180,26 @@ void testPrepareIssueAndCompleteBarriers ()
   setupSlots ();
   const UfsSlot slot = ufsSlot (0);
 
-  // Validation: non-zero prds requires non-null prd and non-zero dataBytes.
   uint64_t deadline = 0;
   uint32_t ocs = 15;
+  gClocksUp = false;
+  slot.ucd[3] = 7;
+  assert (!hostClearUcd (slot) && slot.ucd[3] == 7);
+  assert (hostPrepareTransfer (slot, 0, 0, 1000, &deadline, &ocs) == kIOReturnNotReady);
+  assert (hostIssue (slot, 0, 0, 1000, &deadline, &ocs) == kIOReturnNotReady);
+  assert (gEvents.empty () && !deadline);
+  gClocksUp = true;
+  assert (hostClearUcd (slot));
+
+  // Gate between the slot check and the polled completion acknowledgement.
+  gGateAfterPrepare = true;
+  assert (hostIssue (slot, 0, 0, 1000, &deadline, &ocs) == kIOReturnNotReady);
+  assert (gEvents.size () == 1 && gEvents[0] == Event::Wmb && !gPolledOutstanding);
+  gGateAfterPrepare = false;
+  gClocksUp = true;
+  gEvents.clear ();
+
+  // Validation: non-zero prds requires non-null prd and non-zero dataBytes.
   assert (hostPrepareTransfer (slot, 2, 4096, 1000, &deadline, &ocs, nullptr, 1) == kIOReturnBadArgument);
   UfsPrd onePrd { 0x890000000ULL, 4096 };
   assert (hostPrepareTransfer (slot, 0, 0, 1000, &deadline, &ocs, &onePrd, 1) == kIOReturnBadArgument);

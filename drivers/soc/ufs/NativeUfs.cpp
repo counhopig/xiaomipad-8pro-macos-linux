@@ -420,6 +420,7 @@ static uint64_t hostMicros (uint64_t ticks)
   absolutetime_to_nanoseconds (ticks, &ns);
   return ns / 1000;
 }
+static bool hostPowerClocksUp (void);
 #include "RootCommands.h"
 
 // The power contract's UFS side (RootPower.h: native-ufs-suspend=1, runtime Auto-Hibern8) and its port.
@@ -441,7 +442,6 @@ static void hostPowerPanic (const char *text)
 }
 static bool hostPowerGateClocks (const char **why, uint32_t *gatedCount);
 static bool hostPowerRestoreClocks (const char **why);
-static bool hostPowerClocksUp (void);
 static bool hostPowerMaskIrq (const char **why);
 static void hostPowerUnmaskIrq (void);
 #include "RootPower.h"

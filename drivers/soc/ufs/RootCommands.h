@@ -201,6 +201,7 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
 {
   IOReturn prep = hostPrepareTransfer (slot, direction, dataBytes, timeoutUs, deadline, ocs, prd, prds);
   if (prep != kIOReturnSuccess) return prep;
+  if (!hostPowerClocksUp ()) return kIOReturnNotReady;  // recordTransport may read HC registers.
   hostWrite (0x20, 1);  // acknowledge completion only; preserve error evidence
   __atomic_or_fetch (&gPolledOutstanding, slot.bit, __ATOMIC_RELEASE);
   hostWrite (0x58, slot.bit);
@@ -272,7 +273,7 @@ static IOReturn hostSubmit (const UfsSlot &slot, uint32_t direction, uint32_t da
 static bool hostSlotClear (const UfsSlot &slot)
 {
   for (bool recovered = false;; recovered = true) {
-    if (gHost.down || hostAsyncDown ()) return false;
+    if (gHost.down || hostAsyncDown () || !hostPowerClocksUp ()) return false;
     if (hostAsyncRecovering () && !hostRecoverOwner ()) return true;
     const bool busy = read32 (gHost.hc, 0x58) & slot.bit, fatal = read32 (gHost.hc, 0x20) & hostFatalStatusMask ();
     if (!busy && !fatal) return true;
