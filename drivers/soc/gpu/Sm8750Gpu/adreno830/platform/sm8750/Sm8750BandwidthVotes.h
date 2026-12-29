@@ -42,7 +42,7 @@ public:
     constexpr Sm8750BandwidthVotes()=default;
 
     static bool isImmediate(unsigned user)
-    {return user==SM8750_BANDWIDTH_DISPLAY || user==SM8750_BANDWIDTH_UNDERRUN;}
+    {return user==SM8750_BANDWIDTH_DISPLAY || user==SM8750_BANDWIDTH_EXTERNAL || user==SM8750_BANDWIDTH_UNDERRUN;}
 
     static Sm8750BandwidthRate most(Sm8750BandwidthRate a,Sm8750BandwidthRate b)
     {return {a.average>b.average?a.average:b.average,a.peak>b.peak?a.peak:b.peak};}

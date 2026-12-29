@@ -101,6 +101,7 @@ struct DpHost {
         r.size = sizeof r;
         r.version = kSm8750DpuOutputVersion;
         r.op = op;
+        if (op == kSm8750DpuOutputStart) r.recover = sm8750_port_kick;
         if (timing) r.timing = *timing;
         r.dsc = dsc;
         return service->callPlatformFunction(kSm8750DpuOutputFunction, false, &r, nullptr, nullptr, nullptr);

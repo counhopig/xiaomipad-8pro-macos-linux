@@ -7,6 +7,7 @@
 #include <string.h>
 #include <LogLine.h>
 #include "DpuSurvey.h"
+#include <Sm8750DpuOutput.h>
 
 class IOService;
 class OSSymbol;
@@ -27,6 +28,12 @@ void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t sm
 bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
 IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
+
+#if SM8750_DPU_EXTERNAL
+IOReturn outputFunction(Sm8750DpuOutputRequest *request);
+bool externalHeld();
+void externalBandwidth(const Sm8750DpuTiming &timing);
+#endif
 
 // Serializes timing and PCC transactions with flips.
 IOLock *flipTransactionLock();

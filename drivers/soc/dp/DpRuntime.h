@@ -85,6 +85,11 @@ class DpRuntime {
       failed_ = false;
       return;
     }
+    if (scanning_ && host_.scanout(kSm8750DpuOutputQuarantined, nullptr)) {
+      // A live map failed after Start. Drain it like a mode replacement,
+      // keeping the same client and requested timing across the restart.
+      if (!down()) return;
+    }
     if (!up_) {
       if (failed_) return;
       if (!host_.hold()) return withdraw();
@@ -198,7 +203,7 @@ class DpRuntime {
   Sm8750DpSound sound_ = kSm8750DpSoundNone;   // as its client knows it
 
   bool probing_ = false, powered_ = false, closing_ = false, stoppedLate_ = false;
-  unsigned probes_ = 0, slices_ = 0;
+  unsigned probes_ = 0, slices_ = 0, stopRetries_ = 0;
   Sm8750DpuTiming request_{};
   uint8_t partial_[kEdidMaxBytes]{};
   size_t valid_ = 0;
@@ -220,6 +225,13 @@ class DpRuntime {
     return true;
   }
 
+  void retryStop()
+  {
+    // One attempt per pass. After 6.35 s leave the pins intact until
+    // another port event (including suspend, unplug or resume).
+    if (stopRetries_ < 7) host_.retry(50u << stopRetries_++);
+  }
+
   void failed()
   {
     withdraw();
@@ -230,7 +242,8 @@ class DpRuntime {
     // Never retry a failed stop or rail transaction in the same pass.
     if (stoppedLate_ || source_.pendingRail()) {
       closing_ = true;
-      host_.retry(50);
+      if (stoppedLate_) retryStop();
+      else host_.retry(50);
       return;
     }
     down();
@@ -247,7 +260,12 @@ class DpRuntime {
       stoppedLate_ = false;
       teardown();
     }
-    if (stoppedLate_ || (source_.pendingRail() && (!retry || !source_.retryRail()))) {
+    if (stoppedLate_) {
+      retryStop();
+      return false;
+    }
+    stopRetries_ = 0;
+    if (source_.pendingRail() && (!retry || !source_.retryRail())) {
       host_.retry(50);
       return false;
     }

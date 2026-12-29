@@ -175,9 +175,16 @@ def generate(board):
     pps_bytes = _pack_dsc_pps(pw, ph, dsc) if send_pps else [0] * 128
     boot_mode_index = [mode['hz'] for mode in panel['modes']].index(panel['boot_hz'])
 
+    external = display.get('external')
+    if external is not None and external['mixers'] != [4, 5]:
+        raise ValueError('piano reserves LM0..3 for the panel and LM4..5 for DisplayPort')
     lines = ['// SPDX-License-Identifier: BSD-2-Clause-Patent', '#pragma once',
              '#include <stdint.h>', f'#define PIANO_DPU_PANEL_NAME {json.dumps(panel["model"])}',
-             'namespace sm8750dpu {']
+             f'#define SM8750_DPU_EXTERNAL {int(external is not None)}',
+             'namespace sm8750dpu {',
+             'constexpr unsigned kPanelLinks = 2;',
+             'constexpr bool kExternal = SM8750_DPU_EXTERNAL;',
+             f'constexpr unsigned kExternalMixer = {external["mixers"][0] if external else 0};']
     for name, field in [('kPanelWidth', 'width'), ('kPanelHeight', 'height'), ('kSplashStride', 'stride')]:
         lines.append(f'constexpr uint32_t {name} = {geometry["framebuffer-" + field]};')
     for name, field in [('kSplash', 'base'), ('kSplashBytes', 'size')]:

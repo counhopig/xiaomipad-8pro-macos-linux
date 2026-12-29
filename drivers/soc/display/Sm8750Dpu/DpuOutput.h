@@ -1,17 +1,73 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// External INTF0 only, adapted from yzddmr6/onepluspad-2pro-macos 94d3ce3d8e.
-// The caller must hold the path and reserve the mixer pair and DSC block.
+// The external output's path: CTL1, one or two mixers of the board's pair behind a MERGE_3D, a DMA pipe for each and one for the cursor,
+// INTF0 to the DisplayPort controller, two pixels per clock. No DSPP. A compressed picture has a DSC encoder behind each mixer in place of
+// the MERGE_3D.
+// Registers, their order and their values: Linux drm/msm/disp/dpu1 dpu_encoder_phys_vid.c, dpu_encoder.c
+// (dpu_encoder_helper_phys_cleanup), dpu_hw_intf.c, dpu_hw_ctl.c, dpu_hw_lm.c, dpu_hw_merge3d.c, dpu_hw_top.c, dpu_plane.c.
 #pragma once
+#include "DpuCursor.h"
 #include "DpuDsc.h"
+#include "Sm8750DpuOutput.h"
 
-namespace sm8750dpu::output {
+namespace sm8750dpu {
+namespace output {
 
-constexpr unsigned kIntf = 0;
+constexpr unsigned kCtl = 1, kIntf = 0, kPipe[2] = {4, 5}, kCursorPipe = 6;   // DMA0, DMA1; DMA2
+constexpr uint32_t kFormat = 0x000236ffu;            // linear BGRA8888, its alpha not used
+constexpr uint32_t kSolidFill = 1u << 22;            // SRC_FORMAT: the constant color, nothing fetched
+constexpr uint32_t kOpaque = 0x100, kOpaqueAlpha = 0x03ff0000u;   // BLEND_OP and CONST_ALPHA of the base stage
+constexpr uint32_t kRightMixer = 1u << 31;           // LM_OP_MODE
+constexpr uint32_t kMergeRows = 3;                   // MERGE_3D_MODE: on, BLEND_3D_H_ROW_INT
+constexpr uint32_t kFlushDsc = 1u << 22, kFlushMerge3d = 1u << 23, kFlushPeriph = 1u << 30, kFlushIntf = 1u << 31;
+constexpr uint32_t kDpPhySelect = 1u | 2u << 3 | 1u << 6 | 2u << 9;   // INTF0 to PHY0, INTF1 to PHY1, and back
 constexpr uint32_t kConfigActive = 1u << 29 | 1u << 30, kConfigFetch = 1u << 31;
 constexpr uint32_t kConfig2Wide = 1u << 0, kConfig2DataHctl = 1u << 4, kConfig2Compressed = 1u << 12;
 constexpr uint32_t kPanelFormat8 = 0x213f, kUnderflow = 0xff;
 
+constexpr uint64_t ctl(uint32_t off) { return kMdp + kCtlBase + kCtlStride * kCtl + off; }
 constexpr uint64_t intf(uint32_t off) { return kMdp + kIntfBase + kIntfStride * kIntf + off; }
+constexpr uint64_t mixer(unsigned m, uint32_t off) { return kMdp + kLmBase + kLmStride * m + off; }
+constexpr uint64_t merge3d(unsigned pair, uint32_t off) { return kMdp + kMerge3dBase[pair] + off; }
+
+// A different boot topology may already own these blocks. Refuse the external path before its first store.
+// The two- and four-pipe panel paths and their DMA4/5 cursors never need any of them.
+inline bool available(const Survey &s)
+{
+  constexpr unsigned dma = (1u << kPipe[0]) | (1u << kPipe[1]) | (1u << kCursorPipe);
+  constexpr unsigned mixers = 3u << kExternalMixer;
+  for (unsigned i = 0; i < kCtlCount; ++i) {
+    const auto &c = s.ctls[i];
+    const CtlView v = viewCtl(c);
+    if (!c.intfActive && !c.wbActive && !c.cwbActive) continue;
+    if (i == kCtl || (v.intfs & (1u << kIntf)) || (v.lms & mixers) || (v.dsc & 0x30u) ||
+        (v.merge3d & (1u << (kExternalMixer / 2))) || ((v.pipes | v.fetch) & dma))
+      return false;
+  }
+  return kExternal;
+}
+
+// first: the board's even mixer, whose neighbour is the other half of a wide picture.
+struct Layout {
+  Sm8750DpuTiming timing{};
+  unsigned first = 0, mixers = 0;
+  Sm8750DpuDscConfig dsc{};
+  constexpr uint32_t part() const { return timing.width / mixers; }
+  constexpr uint32_t mixerFlush() const { return 1u << kLmFlushBit[first] | (mixers == 2 ? 1u << kLmFlushBit[first + 1] : 0u); }
+  constexpr uint32_t pipeBits(unsigned Pipe::*bit) const
+  {
+    return 1u << kPipes[kPipe[0]].*bit | (mixers == 2 ? 1u << kPipes[kPipe[1]].*bit : 0u);
+  }
+  constexpr uint32_t pathFlush() const
+  {
+    return mixerFlush() | cursor::kCtlFlushBit | (dsc.slices ? kFlushDsc | kFlushPeriph : 0) | kFlushMerge3d | kFlushIntf |
+           pipeBits(&Pipe::flushBit);
+  }
+  constexpr cursor::Plane plane() const
+  {
+    return {timing.width, timing.height, 1, {{kCursorPipe, first, mixers, 0, int32_t(timing.width)}, {}}};
+  }
+};
+
 template <class Hw>
 void timing(Hw &hw, const Sm8750DpuTiming &t, const Sm8750DpuDscConfig &dsc)
 {
@@ -39,7 +95,105 @@ void timing(Hw &hw, const Sm8750DpuTiming &t, const Sm8750DpuDscConfig &dsc)
   hw.wr(intf(kIntfConfig2), kConfig2DataHctl | kConfig2Wide | (dsc.slices ? kConfig2Compressed : 0));
   hw.wr(intf(kIntfDataHctl), dsc.slices ? data : across);
   hw.wr(intf(kIntfActDataHctl), dsc.slices ? data : 0);
+  // No vertical front porch remains for programmable fetch.
   hw.wr(intf(kIntfConfig), (hw.rd(intf(kIntfConfig)) & ~kConfigFetch) | kConfigActive);
 }
 
-} // namespace sm8750dpu::output
+template <class Hw>
+void clearMixers(Hw &hw, const Layout &l)
+{
+  for (unsigned m = l.first; m < l.first + l.mixers; ++m)
+    for (unsigned s = 0; s < kLmStages; ++s) hw.wr(mixer(m, lmStage(s) + kLmFgSrcSel), cursor::kNoSource);
+}
+
+// The path programmed with black on it and its timing engine started. The pixel clock runs.
+template <class Hw>
+void connect(Hw &hw, const Layout &l, const cursor::PipeDefaults &defs)
+{
+  const uint32_t size = l.timing.height << 16 | l.part(), active = l.pipeBits(&Pipe::activeBit);
+  clearMixers(hw, l);
+  for (unsigned i = 0; i < l.mixers; ++i) {
+    const uint64_t pipe = kMdp + kPipes[kPipe[i]].base;
+    cursor::startPipe(hw, pipe, defs, kFormat | kSolidFill);
+    for (uint32_t ext : cursor::kPixExt) hw.wr(pipe + ext + 8, size);
+    hw.wr(pipe + kSrcSize, size);
+    hw.wr(pipe + kSrcXy, i * l.part());
+    hw.wr(pipe + kOutSize, size);
+    hw.wr(pipe + kOutXy, i * l.part());
+    const unsigned m = l.first + i;
+    hw.wr(mixer(m, kLmOutSize), size);
+    hw.wr(mixer(m, kLmOpMode), i ? kRightMixer : 0);
+    hw.wr(mixer(m, kLmBgSrcSel), cursor::kNoSource);
+    hw.wr(mixer(m, kLmBorder0), 0);
+    hw.wr(mixer(m, kLmBorder1), 0);
+    hw.wr(mixer(m, lmStage(0) + kLmConstAlpha), kOpaqueAlpha);
+    hw.wr(mixer(m, lmStage(0) + kLmBlendOp), kOpaque);
+    // Both mixers of a pair are staged alike: each draws its half of the picture's columns.
+    hw.wr(mixer(m, lmStage(0) + kLmFgSrcSel),
+          l.mixers == 2 ? kPipes[kPipe[0]].id | kPipes[kPipe[1]].id << 8 : 0xc000u | kPipes[kPipe[0]].id);
+  }
+  hw.wr(kMdp + kTopDpPhyIntfSel, kDpPhySelect);
+  timing(hw, l.timing, l.dsc);
+  hw.wr(intf(kIntfMux), (hw.rd(intf(kIntfMux)) & ~0xfu) | l.first);   // the first mixer's PINGPONG
+  const bool merges = l.mixers == 2 && !l.dsc.slices;
+  hw.wr(merge3d(l.first / 2, kMerge3dMode), merges ? kMergeRows : 0);
+  if (!merges) hw.wr(merge3d(l.first / 2, kMerge3dMux), 0);
+  for (unsigned half = 0; l.dsc.slices && half < 2; ++half) dsc::start(hw, half, l.dsc, l.first + half);
+  hw.wr(ctl(kCtlTop), 0xf0000000u);
+  hw.wr(ctl(kCtlIntfActive), 1u << kIntf);
+  hw.wr(ctl(kCtlDscActive), l.dsc.slices ? dsc::kEncoders : 0);
+  hw.wr(ctl(kCtlMerge3dActive), merges ? 1u << l.first / 2 : 0);
+  hw.wr(ctl(kCtlLayerActive), (l.mixers == 2 ? 3u : 1u) << l.first);
+  hw.wr(ctl(kCtlFetchActive), active);
+  hw.wr(ctl(kCtlPipeActive), active);
+  if (l.dsc.slices) {
+    hw.wr(ctl(kCtlDscFlush), dsc::kEncoders);
+    hw.wr(ctl(kCtlPeriphFlush), 1u << kIntf);   // the controller's picture parameter set with it
+  }
+  hw.wr(ctl(kCtlMerge3dFlush), 1u << l.first / 2);
+  hw.wr(ctl(kCtlIntfFlush), 1u << kIntf);
+  hw.barrier();
+  hw.wr(ctl(kCtlFlush), l.pathFlush());
+  hw.barrier();
+  hw.wr(intf(kIntfEn), 1);
+  hw.barrier();
+}
+
+// The timing engine stopped at a frame's end, then the path taken apart. False: it did not stop within timeoutMs, or CTL1 stayed in
+// reset (DPU_REG_RESET_TIMEOUT_US).
+template <class Hw>
+bool disconnect(Hw &hw, const Layout &l, uint32_t timeoutMs)
+{
+  hw.wr(intf(kIntfEn), 0);
+  hw.barrier();
+  bool stopped = false;
+  for (uint32_t ms = 0; !(stopped = !(hw.rd(intf(kIntfStatus)) & 1u)) && ms < timeoutMs; ++ms) hw.sleepMs(1);
+  hw.wr(ctl(kCtlSwReset), 1);
+  bool reset = false;
+  for (uint32_t us = 0; !(reset = !(hw.rd(ctl(kCtlSwReset)) & 1u)) && us < 2000; us += 50) hw.delayUs(50);
+  if (!stopped || !reset) return false;
+  clearMixers(hw, l);
+  hw.wr(ctl(kCtlLayerActive), 0);
+  hw.wr(ctl(kCtlFetchActive), 0);
+  hw.wr(ctl(kCtlPipeActive), 0);
+  if (l.dsc.slices) {
+    for (unsigned half = 0; half < 2; ++half) dsc::stop(hw, half);
+    hw.wr(ctl(kCtlDscActive), 0);
+    hw.wr(ctl(kCtlDscFlush), dsc::kEncoders);
+  }
+  hw.wr(intf(kIntfMux), hw.rd(intf(kIntfMux)) | 0xfu);
+  hw.wr(merge3d(l.first / 2, kMerge3dMode), 0);
+  hw.wr(merge3d(l.first / 2, kMerge3dMux), 0);
+  hw.wr(ctl(kCtlMerge3dActive), 0);
+  hw.wr(ctl(kCtlIntfActive), 0);
+  hw.wr(ctl(kCtlMerge3dFlush), 1u << l.first / 2);
+  hw.wr(ctl(kCtlIntfFlush), 1u << kIntf);
+  hw.barrier();
+  hw.wr(ctl(kCtlFlush), l.pathFlush());
+  hw.wr(ctl(kCtlStart), 1);
+  hw.barrier();
+  return stopped && reset;
+}
+
+}  // namespace output
+}  // namespace sm8750dpu

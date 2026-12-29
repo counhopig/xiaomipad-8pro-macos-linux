@@ -583,6 +583,7 @@ struct InFlight {
     uint64_t start = 0;
     bool cursor = false;   // a kCursor job that is not ordered
     uint32_t layerMask = 0;
+    bool dropped = false;
   };
   Entry entry[N];
   unsigned first = 0, count = 0;
@@ -605,7 +606,7 @@ struct InFlight {
     unsigned removed = 0, kept = 0;
     for (unsigned i = 0; i < count; ++i) {
       const Entry e = entry[(first + i) % N];
-      if (e.serial > taken && e.layerMask && !(e.layerMask & ~mask))
+      if (!e.dropped && e.serial > taken && e.layerMask && !(e.layerMask & ~mask))
         out[removed++] = e;
       else
         entry[(first + kept++) % N] = e;
@@ -628,6 +629,37 @@ struct InFlight {
     return true;
   }
 };
+// External connector only. The copy lock serializes taking the slot,
+// invalidating a connector and admission to the actual DPU submission.
+// A GPU waiter keeps its own references. Its swaps wait for finishJob,
+// while a detached waiting slot no longer depends on a future wake.
+struct Connector {
+  uint64_t generation = 0;
+  bool submitting = false;
+
+  bool submit(uint64_t taken)
+  {
+    if (generation != taken) return false;
+    submitting = true;
+    return true;
+  }
+
+  template <class Swap, unsigned N>
+  Job strip(Slot &slot, const Busy &busy, InFlight<Swap, N> &queue)
+  {
+    ++generation;
+    const Job detached = slot.busy ? slot.job : Job{};
+    slot = {};
+    for (unsigned i = 0; i < queue.count; ++i) {
+      auto &e = queue.entry[(queue.first + i) % N];
+      e.dropped = true;
+      e.cursor = false;
+      e.serial = busy.serial;
+    }
+    return detached;
+  }
+};
+
 // The copy thread takes the waiting job (under the lock) and is busy with it until finishJob.
 inline bool takeJob(Slot &slot, Busy &busy, Job *job)
 {
@@ -953,9 +985,11 @@ struct Pipeline {
     return true;
   }
   // A refresh asked for out of the countdown (a thumbnail that is due on a static screen): it always runs, over the whole panel.
-  bool forcedRefreshJob(Job *job)
+  bool forcedRefreshJob(Job *job) { return !pending && currentJob(job); }
+  // The state of the moment once more, whatever waits: an output that has just started shows nothing of it.
+  bool currentJob(Job *job)
   {
-    if (pending || !layers.surface[0]) return false;
+    if (!layers.surface[0]) return false;
     *job = Job();
     job->kind = Job::kFull;
     job->refresh = true;

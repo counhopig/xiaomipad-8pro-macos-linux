@@ -10,7 +10,7 @@
 #include <stdint.h>
 
 #define kSm8750DpuOutputFunction "Sm8750DpuOutput"
-#define kSm8750DpuOutputVersion 1u
+#define kSm8750DpuOutputVersion 2u
 
 struct Sm8750DpuTiming {
   uint32_t width, hfp, hsync, hbp;
@@ -71,6 +71,7 @@ enum Sm8750DpuOutputOp : uint32_t {
   kSm8750DpuOutputStart,       // the timing
   kSm8750DpuOutputStop,        // every window let go when it returns
   kSm8750DpuOutputRelease,
+  kSm8750DpuOutputQuarantined,  // success only while the output needs a stop
 };
 
 struct Sm8750DpuOutputRequest {
@@ -79,6 +80,8 @@ struct Sm8750DpuOutputRequest {
   uint32_t op;        // Sm8750DpuOutputOp
   Sm8750DpuTiming timing;
   Sm8750DpuDscConfig dsc;
+  // Start only. A permanent, context-free wakeup may race a later Stop.
+  void (*recover)() = nullptr;
 };
 
 #endif

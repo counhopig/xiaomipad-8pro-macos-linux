@@ -942,6 +942,9 @@ sleep_scanout::DisplayPolicy readDisplayPolicy()
     }
     m->release();
   }
+#if SM8750_DPU_EXTERNAL
+  pol.externalActive |= externalHeld();
+#endif
   return pol;
 }
 
@@ -1343,6 +1346,16 @@ void sleepScanoutPreSleep()
   const bool open = sleepClockOpen(&why);
   auto *intf = reinterpret_cast<volatile uint32_t *>(gSleepIntf->getVirtualAddress());
   flipPanelBegin();
+#if SM8750_DPU_EXTERNAL
+  // No new hold can pass the panel gate now. Catch one taken since the policy snapshot.
+  if (externalHeld()) {
+    flipPanelEnd(false);
+    gSleepExternalActive = true;
+    gSleepScanoutStopped = false;
+    publishScanout(gSleepSvc);
+    return;
+  }
+#endif
   const auto rd = [intf](uint32_t o) -> uint32_t { return intf[o >> 2]; };
   const auto wr = [intf](uint32_t o, uint32_t v) { intf[o >> 2] = v; __asm__ volatile("dsb sy" ::: "memory"); };
   const auto out = sleep_scanout::stop(rd, wr, [](uint32_t us) { IODelay(us); }, open, why, gSleepState);

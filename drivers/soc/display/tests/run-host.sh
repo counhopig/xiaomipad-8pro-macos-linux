@@ -6,7 +6,7 @@ CC_BIN="${CC:-cc}"
 CXX_BIN="${CXX:-c++}"
 WARN="-Wall -Wextra -Werror"
 SAN="${SAN_FLAGS--fsanitize=address,undefined -fno-sanitize-recover=all}"
-FLAGS="$WARN $SAN -Idrivers/soc/gpu"
+FLAGS="$WARN $SAN -Idrivers/soc/gpu -Idrivers/common/include"
 
 python3 drivers/soc/display/dpu/board-header.py boards/piano/board.toml "$OUT/PianoDpuBoard.h"
 
@@ -173,3 +173,9 @@ if [ -f "boards/piano/board.toml" ] && [ -f "drivers/soc/display/tests/piano-pan
     drivers/soc/display/tests/piano-panel.cpp -o "$OUT/piano-panel"
   "$OUT/piano-panel"
 fi
+
+for test in external_host external_scanout; do
+  $CXX_BIN -std=c++20 -O1 $FLAGS -I"$OUT" -Idrivers/soc/dp -Idrivers/soc/display/NativeGopDisplay \
+    -Idrivers/soc/display/Sm8750Dpu "drivers/soc/display/Sm8750Dpu/tests/$test.cpp" -o "$OUT/$test"
+  "$OUT/$test"
+done

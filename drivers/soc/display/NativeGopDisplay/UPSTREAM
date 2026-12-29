@@ -52,3 +52,10 @@ the clock instead of by tick counts.
 The current per-surface GPU completion protocol and UBWC scanout integration come from
 yzddmr6/onepluspad-2pro-macos v0.15.0, 4df59b8b4c245e21fc6b8595118b7ecd28e5df13.
 Piano retains its panel geometry, lossless linear flip policy and frame hold for gop-shot.
+
+External framebuffer, adapted from yzddmr6/onepluspad-2pro-macos
+4c19514fc7847b5dd0d81e6828c0347e28923fb3, drivers/soc/display/NativeGopDisplay
+and gop/NativeGopDisplay.json (BSD-2-Clause-Patent). The display role,
+mode block, EDID identity, DP callbacks, current-job replay and host tests
+use piano's swap admission, blanked-frame hold and per-instance locks.
+The internal display still publishes just the selected piano boot mode.

@@ -324,6 +324,39 @@ void testUnwind()
   CHECK(r.m.scanning && r.m.turbo);
 }
 
+void testLiveQuarantine()
+{
+  for (bool stuck : {false, true}) {
+    Rig r;
+    r.port(true);
+    CHECK(r.run() == kUp);
+    r.m.liveQuarantine = r.m.stopFails = true;
+    unsigned attempts = 0;
+    do {
+      CHECK(r.run() == Log{"stop"});
+      CHECK(r.out.quarantined() && r.m.held && r.m.powered && r.m.turbo && r.m.linkClocks());
+      ++attempts;
+    } while (stuck && r.m.retryMs && attempts < 20);
+    if (stuck) {
+      CHECK(attempts == 8 && !r.m.retryMs);
+      r.awake = false;
+      CHECK(r.run() == Log{"stop"} && !r.m.retryMs);
+      r.port(false);
+      r.run();
+      CHECK(!r.m.retryMs && r.m.held && r.m.powered && r.m.turbo && r.m.scanning);
+    } else CHECK(r.m.retryMs);
+    r.m.stopFails = false;
+    r.run();
+    CHECK(!r.out.quarantined() && !r.m.liveQuarantine);
+    if (!stuck) {
+      CHECK(r.m.scanning && r.m.announced && r.m.scanned.width == 3840);
+      r.port(false);
+      r.run();
+    }
+    r.m.off();
+  }
+}
+
 void testAuxSlices()
 {
   Rig r;
@@ -366,6 +399,7 @@ int main()
   testSinkDisable();
   testDetachAtVideo();
   testUnwind();
+  testLiveQuarantine();
   testAuxSlices();
   testPlug();
   testSidesAndLanes();

@@ -48,7 +48,8 @@ static unsigned failures;
 static void checkScanout(unsigned pipes)
 {
     Hw hw;
-    flip::Flipper<Hw> flipper(hw);
+    flip::Shared shared;
+    flip::Flipper<Hw> flipper(hw, shared);
     flipper.path.count = pipes;
     flipper.path.ctl = 0;
     flipper.scaleReady = true;
@@ -79,7 +80,7 @@ static void checkScanout(unsigned pipes)
     hw.writes.clear();
 
     // Next backing buffer with identical geometry: zero QSEED writes.
-    frame.base += smmu::kSlotBytes;
+    frame.base += smmu::kSurfaces.slotBytes;
     flipper.program(frame);
     CHECK(hw.scaleWrites() == 0);
     hw.writes.clear();
@@ -91,7 +92,7 @@ static void checkScanout(unsigned pipes)
     CHECK(hw.scaleWrites() == pipes * kScaledPipeWrites);
     hw.writes.clear();
 
-    frame.base -= smmu::kSlotBytes;
+    frame.base -= smmu::kSurfaces.slotBytes;
     flipper.program(frame);
     CHECK(hw.scaleWrites() == 0);
     hw.writes.clear();

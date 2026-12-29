@@ -136,6 +136,7 @@ struct Model {
   std::vector<std::array<uint32_t, 3>> writes;   // block, offset and value, without AUX's own; block 3 is the sink's DPCD
   uint64_t us = 0;
   unsigned transfers = 0, dropAt = ~0u;
+  bool liveQuarantine = false;
   bool timeoutFecOff = false;
   bool stale = false, detachOnSend = false, detachOnReady = false;
   uint64_t sentAt = 0;
@@ -455,6 +456,7 @@ struct Model {
   }
   bool scanout(Sm8750DpuOutputOp op, const Sm8750DpuTiming *timing, const Sm8750DpuDscConfig &config = {})
   {
+    if (op == kSm8750DpuOutputQuarantined) return liveQuarantine;
     if (op == kSm8750DpuOutputStart) {
       log.push_back("start " + std::to_string(timing->width));
       CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
@@ -466,6 +468,7 @@ struct Model {
       log.push_back("stop");
       CHECK((scanning || startFails) && on(DpBlock::DispCc, kCcDpPixel0));
       if (stopFails) return false;
+      liveQuarantine = false;
       scanning = false;
       return true;
     }

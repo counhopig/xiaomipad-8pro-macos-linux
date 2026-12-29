@@ -50,6 +50,15 @@ void scanoutBandwidth(bool on)
   sm8750_bandwidth(SM8750_BANDWIDTH_DISPLAY, on ? scanoutKbps(mode) : 0u, on ? kScanoutPeakKbps : 0u);
 }
 
+#if SM8750_DPU_EXTERNAL
+void sm8750dpu::externalBandwidth(const Sm8750DpuTiming &t)
+{
+  // Same four bytes per pixel and 120% fetch margin as scanoutKbps.
+  const uint32_t kbps = t.pixelKhz ? uint32_t(uint64_t(t.pixelKhz) * t.width / t.htotal() * 4 * 120 / 100) : 0;
+  sm8750_bandwidth(SM8750_BANDWIDTH_EXTERNAL, kbps, kbps ? kScanoutPeakKbps : 0);
+}
+#endif
+
 // The writing slices (DpuSlices.cpp).
 bool dpuSlicesWanted();
 void dpuSlicesReadArgs();
@@ -748,6 +757,9 @@ bool Sm8750Dpu::start(IOService *provider)
 IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
   IOReturn result = kIOReturnUnsupported;
+#if SM8750_DPU_EXTERNAL
+  if (name && name->isEqualTo(kSm8750DpuOutputFunction)) return outputFunction(static_cast<Sm8750DpuOutputRequest *>(p1));
+#endif
   if (flipFunction(name, p1, p2, &result)) return result;
   if (vsyncFunction(name, p1, &result)) return result;
   if (name && name->isEqualTo(kSm8750DpuScanoutFunction))

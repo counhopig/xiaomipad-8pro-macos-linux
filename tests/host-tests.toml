@@ -1418,7 +1418,7 @@ run = "python3 tests/boot/test_boot_hook.py"
 
 [[test]]
 name = "display"
-paths = ["drivers/soc/display/", "drivers/common/include/SurfacePixels.h", "drivers/soc/gpu/GpuFrame.h", "drivers/soc/frametrace/", "boards/piano/board.toml", "boards/piano/gop.toml", "userland/gop-shot/"]
+paths = ["drivers/soc/display/", "drivers/common/include/Sm8750DpuOutput.h", "drivers/common/include/Sm8750DpClient.h", "drivers/common/include/SurfacePixels.h", "drivers/soc/gpu/GpuFrame.h", "drivers/soc/frametrace/", "boards/piano/board.toml", "boards/piano/gop.toml", "userland/gop-shot/"]
 run = "bash drivers/soc/display/tests/run-host.sh"
 
 [[test]]

@@ -124,6 +124,7 @@ inline int32_t pccSignedQ15(uint32_t raw)
 }
 
 // ---------------------------------------------------------------------------------------------------------- MERGE_3D, DSC
+constexpr uint32_t kMerge3dMux = 0, kMerge3dMode = 4;
 constexpr uint32_t kMerge3dBase[4] = {0x4e000, 0x4f000, 0x50000, 0x51000};   // MUX +0, MODE +4 (msm dpu_hw_merge3d.c)
 // DSC 1.2 cores dce_0..3 at 0x80000 + 0x1000 n, two encoders each (msm dpu_hw_dsc_1_2.c): common MAIN_CNF +0 (bit 0 split panel,
 // bit 1 multiplex, 8:7 active slices per encoder); encoder n at +0x100 / +0x200: DF_CTRL +0 (bit 9 video), MAIN_CONF +0x30 (bpc 3:0,

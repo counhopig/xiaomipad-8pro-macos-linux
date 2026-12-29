@@ -22,14 +22,19 @@
 
 #define kSm8750DpuServiceClass "Sm8750Dpu"
 #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
-#define kSm8750DpuFlipVersion 7u
+#define kSm8750DpuFlipVersion 8u
+
+// The output every request names: the panel, or the display on the USB-C port (Sm8750DpuOutput.h starts and stops it). A board without
+// [display.external] has only the first.
+enum Sm8750DpuOutputId : uint32_t { kSm8750DpuPanel = 0, kSm8750DpuExternal = 1 };
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
 // work loop or swap path while a flip waits. Callback runs in primary interrupt context with Sm8750Dpu's IRQ lock held.
 #define kSm8750DpuVsyncFunction "Sm8750DpuVsync"
-#define kSm8750DpuVsyncVersion 1u
-// Linux drm_vblank.c drm_vblank_offdelay: the vsync interrupt stays on this long after the last activity.
-constexpr uint32_t kSm8750DpuVsyncOffDelayMs = 5000;
+#define kSm8750DpuVsyncVersion 2u
+// The vsync interrupt stays on, and the panel at its rate, for this many frames after the last activity, about a tenth of a second: a
+// film's 24 pictures a second are no still picture, whose long frame (Flipper::still) would hold the next one back.
+constexpr uint32_t kSm8750DpuVsyncOffFrames = 12;
 
 enum Sm8750DpuVsyncOp : uint32_t {
   kSm8750DpuVsyncRegister = 0,   // set/clear primary-IRQ callback and query state
@@ -43,8 +48,9 @@ typedef void (*Sm8750DpuVsyncCallback)(void *context, uint64_t timestampAbs, uin
 struct Sm8750DpuVsyncRequest {
   uint32_t size;                // sizeof(Sm8750DpuVsyncRequest)
   uint32_t version;             // kSm8750DpuVsyncVersion
+  uint32_t output;              // Sm8750DpuOutputId
   uint32_t op;                  // Sm8750DpuVsyncOp
-  uint32_t idleFrames;          // for Activity (0 -> kSm8750DpuVsyncOffDelayMs of frames)
+  uint32_t idleFrames;          // for Activity (0 -> kSm8750DpuVsyncOffFrames)
   Sm8750DpuVsyncCallback callback;
   void *context;
   // out
@@ -53,6 +59,10 @@ struct Sm8750DpuVsyncRequest {
   uint32_t irqLive;             // 1 if Sm8750Dpu is serving, not paused, and SPI 83 vsync IRQ is live
   uint32_t active;              // 1 if INTF1 vsync IRQ is currently enabled
 };
+
+// The panel's refresh rate: p1 is the mode's place in the board's kModes, a video-mode panel's. Returns kIOReturnSuccess once the panel is
+// scanned out in it, else it runs as before; kIOReturnNotReady while it is asleep. Blocks for a few frames, as a flip does.
+#define kSm8750DpuModeFunction "Sm8750DpuMode"
 
 // Kernel-only readout for NativeGopDisplay. The callback runs outside the flip lock while the window's
 // surface, wiring and CPU map are held; that nobody draws into the surface meanwhile is the caller's to see to.
@@ -66,6 +76,7 @@ struct Sm8750DpuScanoutRequest {
               uint32_t width, uint32_t height, uint64_t flagsBytes);
   void *context;
   int error;                  // callback result
+  uint32_t output;            // Sm8750DpuOutputId
 };
 // Optional pointer-sized value in handoff. Legacy callers pass nullptr. Only pass this at a producer handoff with known completion.
 constexpr uintptr_t kSm8750DpuFlipProducerComplete = 1;
@@ -83,7 +94,7 @@ enum Sm8750DpuFlipResult : uint32_t {
   kSm8750DpuFlipClean,         // required pixel clean failed
   kSm8750DpuFlipLatch,         // the hardware did not latch in time: that frame only
   kSm8750DpuFlipVersionMismatch,
-  kSm8750DpuFlipPaused,        // panel asleep or unsafe: keep the request and retry after wake
+  kSm8750DpuFlipPaused,        // panel asleep or unsafe, no external display: keep the request and retry after wake
   kSm8750DpuFlipResults
 };
 
@@ -95,7 +106,7 @@ enum Sm8750DpuCursorOp : uint32_t {
 
 struct Sm8750DpuCursorRequest {
   uint32_t op;                // Sm8750DpuCursorOp
-  void *surface;              // IOSurface or scaled cursor buffer (OSObject), retained while mapped
+  void *surface;              // cursor IOSurface (OSObject); retained while mapped in cursor slot
   void *memory;               // cursor IOMemoryDescriptor
   uint64_t offset;            // pixel byte offset inside memory
   uint64_t rowBytes, width, height;
@@ -107,6 +118,7 @@ struct Sm8750DpuCursorRequest {
 struct Sm8750DpuFlipRequest {
   uint32_t size;              // sizeof(Sm8750DpuFlipRequest)
   uint32_t version;           // kSm8750DpuFlipVersion
+  uint32_t output;            // Sm8750DpuOutputId; the external one's surface has the size of its mode, and none is black
   // in (keepBase != 0: keep current flipped base surface and update cursor only; single-half pure coordinate moves
   //     arm the single 32-bit OUT_XY write + CTL_FLUSH without blocking for VSYNC and return latched == 0 to coalesce
   //     with the next VSYNC or desktop flip, while in-place redraws, slot/shape changes, seam/clip changes and hides

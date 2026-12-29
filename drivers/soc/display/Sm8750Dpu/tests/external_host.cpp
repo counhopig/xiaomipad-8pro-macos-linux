@@ -46,6 +46,30 @@ int main()
   info.modes[1].timing = edid_detail::vicTiming(118);
   info.modes[2].timing = {967330, 5120, 360, 24, 96, 2880, 62, 48, 8, true, false};
   info.modeCount = 3;
+  static_assert(kPanelLinks == 2 && kExternal && kExternalMixer == 4);
+  static_assert(output::kCtl == 1 && output::kIntf == 0);
+  static_assert(output::kPipe[0] == 4 && output::kPipe[1] == 5 && output::kCursorPipe == 6);
+  Survey boot{};
+  auto &panel = boot.ctls[0];
+  panel.intfActive = 6;
+  panel.layerActive = 15;
+  panel.dscActive = 15;
+  panel.pipeActive = (3u << 16) | (3u << 4);
+  assert(output::available(boot));
+  for (auto field : {&panel.layerActive, &panel.dscActive}) {
+    *field |= 16;
+    assert(!output::available(boot));
+    *field &= ~16u;
+  }
+  for (unsigned bit : {1u, 2u, 4u}) {
+    panel.fetchActive = bit;
+    assert(!output::available(boot));
+  }
+  panel.fetchActive = 0;
+  boot.ctls[1].wbActive = 1;
+  assert(!output::available(boot));
+  boot.ctls[1].wbActive = 0;
+  assert(output::available(boot));
   constexpr DpLink dock{kDpHbr3Khz, 2};
   auto table = buildDpExternalModes(info, dock, DpPixelFormat::Rgb8);
   assert(table.count == 1);

@@ -904,3 +904,9 @@ SM8750 external display runtime (BSD-2-Clause-Patent)
   4c19514fc7847b5dd0d81e6828c0347e28923fb3 (Leo Zhang, hvp4cjj6yj,
   yzddmr6 and contributors). The existing source and compression headers
   retain their individual GPL-2.0-only notices.
+
+SM8750 external scanout and framebuffer (BSD-2-Clause-Patent)
+  drivers/soc/display/{Sm8750Dpu,NativeGopDisplay,dpu,gop}, the external
+  bandwidth vote and host models adapt yzddmr6/onepluspad-2pro-macos
+  4c19514fc7847b5dd0d81e6828c0347e28923fb3 (Leo Zhang, yzddmr6 and
+  contributors). See the module UPSTREAM files for the piano adaptations.
