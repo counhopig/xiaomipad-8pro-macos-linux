@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-# Metadata only. Original files remain on the owner's tablet. Sources and lengths from
-# https://github.com/yzddmr6/xiaomipad-8pro-mainline/tree/v1.6.7/firmware
-# piano-{gpu,iris,input,audio,bluetooth-rom20,wlan}.json, sensors/source.json and Git tree sizes.
+# Metadata only. Original files must be extracted read-only from the owner's own tablet.
+# OS3.0.303.0.WPYCNXM path/size metadata references upstream xiaomipad-8pro-mainline v1.6.7
+# manifest JSONs (piano-{gpu,iris,input,audio,bluetooth-rom20,wlan}.json, sensors/source.json).
 # Same-device A-slot readback. Unchanged entries are shared by both profiles.
 # SQE/AQE VA, VPU carveout, WN8030 code and ESP limits follow the drivers.
 # Other ranges are collection limits around the observed sizes, in bytes.
