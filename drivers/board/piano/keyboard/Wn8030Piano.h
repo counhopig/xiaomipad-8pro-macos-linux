@@ -469,9 +469,7 @@ class Keys {
 //     lifted once and left out, and when fewer than two remain the gesture ends (the end sequence: everything tracked
 //     lifts, gone 10 ms later with the type undefined, empty 20 ms later - TouchMt's mtEnd); a finger still counted
 //     afterwards moves nothing until every finger is up (no cursor jump);
-//   - the frames carry the left-press bit in the header (a press with two fingers down is the plugin's secondary click),
-//     and a claimed touch's tap is a header pulse (the fingers touching with the button, then lifting with it clear)
-//     instead of the plain device's tap reports;
+//   - only the physical left switch sets the header bit. macOS interprets taps on claimed touches.
 //   - one finger plus taps and presses of a touch that was never claimed stay the plain pointer: no double cursor move.
 // The coordinate map (Part 2 of COVER-TRACKPAD-APPLE-MT-REA.md): the pad is X 0..3199 over 94 mm, Y 0..2135 over 42 mm;
 // the MT frame is fixed X -4067..4067, Y -2603..2603 with y UP (the pad's y points down), so per axis, centred, clamped:
@@ -479,7 +477,7 @@ class Keys {
 // the surface answers (9400 x 4200, 0.01 mm) are what the plugin converts the units back with.
 constexpr uint32_t kMtCoverLocationId = 0x504b4d00;                              // 'PKM' (the touchscreen's MT is 'PTM')
 constexpr uint32_t kMtCoverSurfaceWidth = 9400, kMtCoverSurfaceHeight = 4200;    // 0.01 mm
-constexpr unsigned kCoverMtFrames = 4;   // a claimed tap's pulse and lift, then gone and empty
+constexpr unsigned kCoverMtFrames = 3;   // lift, gone, empty
 // kFingers is the slot count of one 0x19 report. A hybrid scan may contain lifts and palms as well as tips.
 constexpr unsigned kScanRecords = 8, kMtContacts = 5;
 constexpr unsigned kMtFrameFingers = 2 * kMtContacts;
@@ -560,7 +558,7 @@ class CoverMt {
         return;
       }
       // Fewer than two left: the gesture ends. The end covers what was tracked before this frame's refresh (TouchMt's
-      // mtEnd lifts the still-down finger too); it waits for the tap decision in finalize(), in this same touch().
+      // mtEnd lifts the still-down finger too); finalize() sends the sequence in this same touch().
       pendingN_ = beforeN;
       for (unsigned i = 0; i < beforeN; ++i) pending_[i] = before[i];
       count_ = 0;
@@ -576,27 +574,11 @@ class CoverMt {
     }
   }
 
-  // The pending end of a claimed gesture, once the tap decision is in: a tap is the header's pulse (the fingers touching
-  // with the button down, then lifting with it clear), gone 10 ms later, empty 20 ms later. A finger still counted keeps
-  // the hold (inert) until every finger is up. At most kCoverMtFrames frames (4: pulse, lift, gone, empty). Returns
-  // whether the tap's pulse went out: false when a finger had already ended the gesture before the last one lifted
-  // (the staggered lift, whose tap the plain device then sends), so the caller never double-sends a tap.
-  bool finalize(uint8_t tap, bool anyDown, CoverMtOut *o)
+  // End the gesture with the switch clear. Hold any remaining finger until all fingers are up.
+  void finalize(bool anyDown, CoverMtOut *o)
   {
-    if (mode_ != Mode::pending) return false;
-    unsigned at = o->frameCount;   // update() put nothing there while pending
-    bool pulsed = false;
-    if (tap && at < kCoverMtFrames) {
-      CoverMtFrame &fr = o->frames[at++];
-      fr.button = 1;
-      for (unsigned i = 0; i < pendingN_; ++i) {
-        wn8030::MtFinger f = pending_[i];
-        f.state = wn8030::kMtStateTouching;
-        fr.f[fr.n++] = f;
-      }
-      ++framesSent_;
-      pulsed = true;
-    }
+    if (mode_ != Mode::pending) return;
+    unsigned at = o->frameCount;
     if (at < kCoverMtFrames) {
       CoverMtFrame &fr = o->frames[at++];
       for (unsigned i = 0; i < pendingN_; ++i) {
@@ -623,7 +605,6 @@ class CoverMt {
     o->claimed = true;
     mode_ = anyDown ? Mode::inert : Mode::idle;
     pendingN_ = 0;
-    return pulsed;
   }
 
   // A detach or a blank: everything tracked lifts, gone, empty; nothing is claimed.
@@ -791,11 +772,8 @@ class CoverMt {
 //     kext sends Control + arrow through the keyboard device). Off: three fingers scroll; the swipe is still recognised for the log.
 //   - multitouch (`mt`, piano-keyboard-mt=1): two or more counted fingers are the multitouch device's (CoverMt below): momentum
 //     scrolling, pinch, rotate, secondary click and three-finger swipes from macOS's own stack. While a touch is claimed the plain
-//     engine is silent (no wheel, no Control+arrow; presses travel as the frame header's bit, a claimed tap as a header pulse), one
-//     finger plus unclaimed taps and presses keep this device, and a finger left over from a claimed gesture moves nothing until
-//     every finger is up (it would jump). A button the plain device holds when a claim starts is released on it once (the frames
-//     carry the press from there), and a claimed tap whose gesture an earlier lift already ended is the plain device's tap (never
-//     lost, never doubled). mt=0 keeps all gestures on the plain path.
+//     engine is silent through the last lift, including any remaining finger after the MT end sequence. A held plain
+//     button is released once on claim, then the frames carry the physical press. mt=0 keeps all gestures on the plain path.
 constexpr unsigned kPointerBytes = 7;
 constexpr int32_t kYNum = 2, kYDen = 3;
 constexpr int32_t kRestY = int32_t(kTouchYMax) * 4 / 5;   // the bottom fifth (after invertY): where a resting thumb lies
@@ -867,7 +845,6 @@ class Pointer {
   {
     CoverMtOut mo;
     const bool claimedBefore = mt_.active();   // the claim as the previous frame left it (a finishing touch's verdict)
-    bool claimedTap = false;                   // the tap of a claimed touch: the MT header pulses it, the plain device is silent
     const bool native = cfg_.mt && mt && session && ((!fingers_ && !claimedBefore) || mtSession_ == session);
     const unsigned count = tp[26];
     // A new primary may replace a lost continuation. It cannot restore a lost receiver.
@@ -990,7 +967,6 @@ class Pointer {
     if (fingers && !continued) {
       if (touching_ && !palmFollowed && lifted == (1u << fingers_) - 1) {
         tapButton = finishTouch(ms, switchBits & 3);
-        if (tapButton && claimedBefore) claimedTap = true;   // the outgoing touch was claimed: the MT header pulses its tap
       }
       touching_ = true;
       downMs_ = ms;
@@ -1069,7 +1045,7 @@ class Pointer {
         } else {
           lock(dx, dy);
           if (frameClaim_) {
-            // The plugin scrolls. Once the same motion would engage the wheel, never pulse a tap on lift.
+            // The plugin scrolls. Keep the plain wheel silent.
             if (lock_) tapDisqualified_ = true;
           } else {
             const int32_t sign = cfg_.scrollInvert ? -1 : 1;
@@ -1081,7 +1057,6 @@ class Pointer {
     }
     if (!fingers && touching_) {
       tapButton = finishTouch(ms, buttons != 0);
-      if (tapButton && claimedTouch_) claimedTap = true;   // a claimed touch's tap: the MT header pulses it
     }
     fingers_ = uint8_t(fingers);
     for (unsigned f = 0; f < fingers; ++f) {
@@ -1113,18 +1088,12 @@ class Pointer {
     } else if (claimRelease) {
       put(out[n++], 0, 0, 0, 0, 0);   // the plain mouse lets go as the multitouch frames take the press
     }
-    // A claimed gesture that this frame ended: its pending end sequence (the tap's header pulse first, then the lift,
-    // gone 10 ms later, empty 20 ms later), with the remaining-finger hold kept when a finger is still counted. The
-    // return says whether that pulse carried the tap - a finger lifting earlier already ended the gesture, and then
-    // this tap (still within it) is the plain device's, not a lost one.
-    const bool mtTapPulsed = mt_.finalize(tapButton, fingers != 0, &mo);
+    mt_.finalize(fingers != 0, &mo);
     if (tapButton) {
       ++taps_;
-      if (!claimedTap || !mtTapPulsed) {
-        n = 0;   // at a lift or replacement, the tap's two reports are all
-        put(out[n++], tapButton, 0, 0, 0, 0);
-        put(out[n++], 0, 0, 0, 0, 0);
-      }
+      n = 0;   // at a lift or replacement, the tap's two reports are all
+      put(out[n++], tapButton, 0, 0, 0, 0);
+      put(out[n++], 0, 0, 0, 0, 0);
     }
     if (mt) *mt = mo;
     return n;
@@ -1224,8 +1193,9 @@ class Pointer {
     const uint64_t duration = elapsedMs(ms, downMs_);
     const uint32_t travel = maxFingerTravel_ > centroidTravel_ ? maxFingerTravel_ : centroidTravel_;
     g_.travel = (uint64_t(travel) + kYDen / 2) / kYDen;
-    bool tapped = most_ <= 3 && cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ && !g_.scrolls &&
-                  ms >= downMs_ && duration <= cfg_.tapMs && g_.travel <= cfg_.tapTravel;
+    // A staggered lift can end the MT frames before the touch ends. Ownership lasts through both lifts.
+    bool tapped = !claimedTouch_ && most_ <= 3 && cfg_.tap && !buttonsDown && !pressed_ && !ignored_ && !tapDisqualified_ &&
+                  !g_.scrolls && ms >= downMs_ && duration <= cfg_.tapMs && g_.travel <= cfg_.tapTravel;
     if (tapped && cfg_.tapVeto && cfg_.tapVeto(cfg_.tapVetoContext, uint32_t(duration))) {
       tapped = false;
       g_.vetoed = true;

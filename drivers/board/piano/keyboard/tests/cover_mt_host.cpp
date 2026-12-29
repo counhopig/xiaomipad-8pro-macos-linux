@@ -3,7 +3,7 @@
 // The cover trackpad's Apple-multitouch route (piano-keyboard-mt=1, Wn8030Piano.h CoverMt): the dispatch split against
 // the byte-identical plain fallback (=0: the wheel and the Control+arrow swipes), the coordinate map with the y flip,
 // the per-contact lifecycle (start, touching, lift, gone, empty) with the mid-gesture lift and the remaining-finger
-// hold, the claimed tap's header pulse and press bit, the typing guard, palm and resting-thumb exclusion, the detach
+// hold, the physical press bit, the typing guard, palm and resting-thumb exclusion, the detach
 // release sequence, and the device's feature answers (the 9400 x 4200 surface) with the frame encoding.
 #include "CoverFixture.h"
 
@@ -13,31 +13,26 @@ static const wn8030::MtFinger &finger(const CoverMtFrame &frame, unsigned i)
   return frame.f[i];
 }
 
-// The end sequence three ways (finalize and release): the lift (sizes zeroed), gone 10 ms later (type undefined), empty
-// 20 ms later. `liftIndex` is 1 for a claimed tap, whose frames[liftIndex - 1] is the header's pulse (button, touching).
-static void expectEndSequence(const CoverMtOut &o, unsigned expectFrames, unsigned liftIndex, bool claimed = true)
+// A gesture end or release always lifts, then sends gone and empty with the switch clear.
+static void expectEndSequence(const CoverMtOut &o, bool claimed = true)
 {
-  CHECK(o.claimed == claimed);
-  CHECK(o.frameCount == expectFrames);
-  if (liftIndex > 0) {
-    const CoverMtFrame &pulse = o.frames[liftIndex - 1];
-    CHECK(pulse.dtMs == 0 && pulse.button == 1 && pulse.n >= 1);
-    for (unsigned i = 0; i < pulse.n; ++i) CHECK(finger(pulse, i).state == wn8030::kMtStateTouching);
-  }
-  const CoverMtFrame &lift = o.frames[liftIndex];
-  CHECK(lift.dtMs == 0 && lift.button == 0 && lift.n >= 1 && !lift.activeTips());   // the pulse releases on the lift frame
+  CHECK(o.claimed == claimed && o.frameCount == 3);
+  const CoverMtFrame &lift = o.frames[0];
+  CHECK(lift.dtMs == 0 && lift.button == 0 && lift.n >= 1 && !lift.activeTips());
   for (unsigned i = 0; i < lift.n; ++i) {
     CHECK(finger(lift, i).state == wn8030::kMtStateLift);
     CHECK(finger(lift, i).major == 0 && finger(lift, i).pressure == 0);
   }
-  const CoverMtFrame &gone = o.frames[liftIndex + 1];
+  const CoverMtFrame &gone = o.frames[1];
   CHECK(gone.dtMs == 10 && gone.button == 0 && gone.n == lift.n);
   for (unsigned i = 0; i < gone.n; ++i) {
+    CHECK(finger(gone, i).id == finger(lift, i).id);
+    CHECK(!finger(gone, i).major && !finger(gone, i).pressure);
     CHECK(finger(gone, i).state == wn8030::kMtStateGone);
     CHECK(finger(gone, i).type == wn8030::kMtTypeUndefined);
   }
-  const CoverMtFrame &empty = o.frames[liftIndex + 2];
-  CHECK(empty.dtMs == 20 && empty.n == 0);
+  const CoverMtFrame &empty = o.frames[2];
+  CHECK(empty.dtMs == 20 && empty.n == 0 && !empty.button);
 }
 
 // piano-keyboard-mt=0: byte-identical legacy - two fingers scroll into one AC Pan count after the axis lock, a
@@ -124,7 +119,7 @@ static void testMtScrollCoordinatesYFlip()
   CHECK(cover.pointer.empty() && cover.keys.empty());   // claimed: no wheel report, no Control+arrow
 
   CHECK(cover.i2cRead(packet({kLift}), 1000));   // 900 ms: no tap, the end sequence
-  expectEndSequence(cover.mt.back(), 3, 0);
+  expectEndSequence(cover.mt.back());
   CHECK(cover.gestures.size() == 1 && cover.gestures.back().scrolls == 0);   // the plugin scrolls, ours did not
   const CoverMtFrame &lift = cover.mt.back().frames[0];
   CHECK(lift.n == 2 && finger(lift, 0).x == 2 && finger(lift, 1).y == mtCoverY(1700));   // the last places
@@ -141,7 +136,7 @@ static void testMtLifecycleMidGestureLift()
   CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
 
   CHECK(cover.i2cRead(packet({contacts(0, 1, {{1, 850, 800}})}), 300));   // finger 2 gone: the gesture ends
-  expectEndSequence(cover.mt.back(), 3, 0);
+  expectEndSequence(cover.mt.back());
   CHECK(cover.mt.back().frames[0].n == 2);   // the still-counted finger lifts too (TouchMt's mtEnd)
   CHECK(finger(cover.mt.back().frames[0], 0).x == mtCoverX(800) && finger(cover.mt.back().frames[0], 1).x == mtCoverX(2400));
 
@@ -158,21 +153,11 @@ static void testMtLifecycleMidGestureLift()
   CHECK((cover.pointer.size() == before + 1 && cover.pointer.back() == PointerReport{0, 60, 0, 0, 0, 0, 0}));
 }
 
-// A claimed touch's tap is the header's pulse (the fingers touching with the button, then lifting with it clear), not
-// the plain device's tap reports; the press travels as the header's left bit (the physical right bit has no header slot).
-static void testMtTapPulseAndPressBit()
+// Only the physical left switch sets the header bit.
+static void testMtPressBit()
 {
   CoverFixture cover({.mt = true});
   CHECK(cover.i2cRead(packet({coverState(0x23)}), 0));
-  CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 100));
-  CHECK(cover.mt.back().frameCount == 1);   // the start frame
-  CHECK(cover.i2cRead(packet({kLift}), 200));   // 100 ms, no travel: a two-finger tap
-  expectEndSequence(cover.mt.back(), 4, 1);   // pulse (button 1), lift, gone, empty
-  CHECK(cover.mt.back().frames[1].button == 0);   // the pulse releases on the lift frame
-  const CoverMtFrame &pulse = cover.mt.back().frames[0];
-  CHECK(pulse.n == 2);
-  CHECK(cover.pointer.empty());   // no plain tap reports on the claimed touch
-
   CHECK(cover.i2cRead(packet({contacts(1, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 3000));   // a press with two fingers
   CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
   CHECK(cover.mt.back().frames[0].button == 1);   // the header's left-press bit
@@ -181,8 +166,9 @@ static void testMtTapPulseAndPressBit()
   CHECK(cover.mt.back().frames[0].button == 1);   // still the left bit only
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 3200));
   CHECK(cover.mt.back().frames[0].button == 0);
-  CHECK(cover.i2cRead(packet({kLift}), 3700));
-  expectEndSequence(cover.mt.back(), 3, 0);   // no tap (the press disqualified it)
+  CHECK(cover.i2cRead(packet({kLift}), 3210));
+  expectEndSequence(cover.mt.back());
+  CHECK(cover.pointer.empty() && cover.gestures.back().pressed && !cover.gestures.back().tap);
 }
 
 // The typing guard (ignored_) claims nothing; the press still works on the plain device. Palms (no confidence) and the
@@ -226,7 +212,7 @@ static void testMtReleaseAllEndSequence()
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1200, 800}, {2, 2000, 800}})}), 200));
   CHECK(cover.i2cRead(packet({coverState(0x20)}), 300));   // the cover detached: the input released
   CHECK(cover.mt.size() >= 2);
-  expectEndSequence(cover.mt.back(), 3, 0, false);   // a release claims nothing
+  expectEndSequence(cover.mt.back(), false);   // a release claims nothing
   CHECK(cover.mt.back().frames[0].n == 2);
   CHECK(cover.pointer.back() == kPointerUp && cover.keys.back() == kKeysUp);
   CHECK(!cover.mt.back().claimed);
@@ -235,7 +221,7 @@ static void testMtReleaseAllEndSequence()
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1200, 800}, {2, 2000, 800}})}), 500));
   CHECK(cover.mt.back().claimed);
   cover.sleep(true, 600);   // a blank releases too
-  expectEndSequence(cover.mt.back(), 3, 0, false);
+  expectEndSequence(cover.mt.back(), false);
   cover.sleep(false, 700);
   CHECK(cover.i2cRead(packet({contacts(0, 2, {{1, 1200, 800}, {2, 2000, 800}})}), 800));
   CHECK(cover.mt.back().claimed);   // tracking again after the wake
@@ -271,9 +257,7 @@ static void testMtClaimReleasesPlainButton()
   CHECK((cover.pointer.size() == before + 1 && cover.pointer.back() == PointerReport{0, 60, 0, 0, 0, 0, 0}));
 }
 
-// Codex P1 (the staggered two-finger tap): finger 1 lifting a few ms before finger 2 (2 -> 1 -> 0) ends the gesture's
-// MT frames at the first lift, so the tap is decided when the MT path can no longer pulse it - the plain device then
-// taps (two fingers: the right click), and the tap is neither lost nor sent twice.
+// A staggered lift ends MT before the last finger lifts. The last lift must stay silent.
 static void testMtStaggeredTwoFingerTap()
 {
   CoverFixture cover({.mt = true});
@@ -282,20 +266,13 @@ static void testMtStaggeredTwoFingerTap()
   CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 1);
 
   CHECK(cover.i2cRead(packet({contacts(0, 1, {{2, 1700, 1000}})}), 1080));   // finger 1 lifts first: the gesture's MT end
-  expectEndSequence(cover.mt.back(), 3, 0);   // lift, gone, empty - no pulse (the tap is not decided yet)
-  CHECK(cover.pointer.empty());   // the remaining finger's hold keeps the plain engine silent
-
-  CHECK(cover.i2cRead(packet({kLift}), 1090));   // finger 2 follows 10 ms later: 90 ms, no travel - a two-finger tap
-  CHECK((cover.pointer == std::vector<PointerReport>{{2, 0, 0, 0, 0, 0, 0}, {0, 0, 0, 0, 0, 0, 0}}));   // the right click
-  CHECK(cover.mt.back().claimed && cover.mt.back().frameCount == 0);   // the MT device is done: no second tap there
-
-  // The simultaneous lift keeps the MT pulse and stays the only tap (no plain tap on top of it).
-  CoverFixture together({.mt = true});
-  CHECK(together.i2cRead(packet({coverState(0x23)}), 0));
-  CHECK(together.i2cRead(packet({contacts(0, 2, {{1, 1600, 1000}, {2, 1700, 1000}})}), 2000));
-  CHECK(together.i2cRead(packet({kLift}), 2100));   // both up at once, 100 ms: a two-finger tap
-  expectEndSequence(together.mt.back(), 4, 1);   // the header's pulse, then lift, gone, empty
-  CHECK(together.pointer.empty());
+  expectEndSequence(cover.mt.back());
+  CHECK(cover.mt.back().frames[0].n == 2);
+  CHECK(cover.pointer.empty() && cover.gestures.empty());
+  CHECK(cover.i2cRead(packet({kLift}), 1090));
+  CHECK(cover.mt.back().claimed && !cover.mt.back().frameCount);
+  CHECK(cover.gestures.size() == 1 && cover.gestures.back().most == 2);
+  CHECK(cover.pointer.empty() && !cover.gestures.back().tap);
 }
 
 // Codex P1 (the dropped start): replacing one of three tracked fingers ({1,2,3} -> {1,2,4}) needs four records in the
@@ -327,7 +304,7 @@ static void testMtReplacementCarriesLiftAndStart()
   CHECK(finger(on, 2).id == 4 && finger(on, 2).state == wn8030::kMtStateTouching);
 
   CHECK(cover.i2cRead(packet({kLift}), 1000));
-  expectEndSequence(cover.mt.back(), 3, 0);   // the three tracked fingers lift together at the end
+  expectEndSequence(cover.mt.back());   // the three tracked fingers lift together at the end
 }
 
 // The device's answers (the cover's 9400 x 4200 surface) and the frame encoding, as MtHid.h gives them.
@@ -463,7 +440,7 @@ static void testSessionHandover()
 
   for (uint32_t next : {0u, 3u}) {
     CHECK(!touch(one, next));   // disabled or disabled and re-enabled between reports
-    expectEndSequence(o, 3, 0);
+    expectEndSequence(o);
     CHECK(!touch(contacts(0, 4, {{4, 500, 700}, {5, 800, 700}, {6, 1100, 700}}), 3));
     CHECK(!o.frameCount && o.claimed);
     CHECK(!touch(kLift, 3));    // continuation, not all-up
@@ -473,7 +450,7 @@ static void testSessionHandover()
     CHECK(!touch(two, 1) && o.claimed && o.frameCount == 1);
   }
   CHECK(!touch(kLift, 0));
-  expectEndSequence(o, 3, 0);  // a cancelled two-finger tap cannot click
+  expectEndSequence(o);  // a cancelled two-finger tap cannot click
   CHECK(!p.taps());
   CHECK(!touch(two, 0) && !o.claimed);
   CHECK(touch(pan, 0) == 1 && out[0][6]);
@@ -560,25 +537,60 @@ static void testCoverPinch()
   }
   // The centroid never moved. Each finger travelled 360 counts within the tap window.
   CHECK(!pointer.touch(kLift.data(), 195, out, &o, 1));
-  expectEndSequence(o, 3, 0);
+  expectEndSequence(o);
   CHECK(!plain.touch(kLift.data(), 195, out, &o, 0));
   Gesture g;
   CHECK(pointer.takeGesture(&g) && g.travel == 360 && !g.tap);
   CHECK(plain.takeGesture(&g) && g.travel == 360 && !g.tap);
 }
 
+// Issue #42. Short flicks below lock and stationary touches must never set the physical switch.
+static void testMtShortTouches()
+{
+  for (unsigned fingers : {1u, 2u, 3u}) {
+    Pointer p({.tap = true, .mt = true});
+    CoverMtOut o;
+    uint8_t out[2][kPointerBytes];
+    const Finger a{3, 1200, 800}, b{8, 1700, 800}, c{5, 2100, 800};
+    const auto r = fingers == 1 ? contacts(0, 1, {a}) :
+                   fingers == 2 ? contacts(0, 2, {a, b}) : contacts(0, 3, {a, b, c});
+    CHECK(!p.touch(r.data(), 100, out, &o, 1));
+    if (fingers > 1) {
+      CHECK(o.claimed && o.frameCount == 1 && !o.frames[0].button);
+      CHECK(o.frames[0].activeTips() == fingers);
+    }
+    const unsigned n = p.touch(kLift.data(), 175, out, &o, 1);
+    Gesture g;
+    CHECK(p.takeGesture(&g) && g.most == fingers);
+    if (fingers == 1) {
+      CHECK(!o.frameCount && n == 2 && out[0][0] == 1 && !out[1][0] && g.tap == 1 && p.taps() == 1);
+    } else {
+      CHECK(!n && !g.tap && !p.taps());
+      expectEndSequence(o);
+      CHECK(o.frames[0].n == fingers);
+    }
+  }
+}
+
 static void testQuickScroll()
 {
-  // Three reports of 20 Y are exactly the 40 X scroll threshold. One less is still a tap.
+  // Compare disabled, unnegotiated and negotiated MT at and just below the axis lock.
   struct Motion { int dx, dy; bool scroll; };
-  for (uint32_t session : {0u, 1u}) for (bool stagger : {false, true}) {
-    Pointer pointer({.mt = true});
+  struct Route { bool mt; uint32_t session; };
+  enum Path { together, staggered, oneFirst };
+  for (const auto [mt, session] : {Route{false, 1}, {true, 0}, {true, 1}}) for (Path path : {together, staggered, oneFirst}) {
+    const bool claimed = mt && session, stagger = path != together;
+    Pointer pointer({.tap = true, .mt = mt});
     for (const auto [dx, dy, scroll] : {Motion{0, 150, true}, {40, 0, true}, {0, 60, true},
-                                        {0, 59, false}, {0, 0, false}}) {
+                                        {39, 0, false}, {0, 59, false}, {0, 0, false}}) {
       uint8_t out[2][kPointerBytes];
       CoverMtOut o;
       unsigned wheels = 0;
       const uint64_t start = 100 + 300 * pointer.gestures();
+      if (path == oneFirst) {
+        const auto one = contacts(0, 1, {{3, 1200, 800}});
+        CHECK(!pointer.touch(one.data(), start - 5, out, &o, session) && !o.frameCount);
+      }
       for (int i = 0; i <= 3; ++i) {
         const uint16_t x = 1200 + dx * i / 3, y = 800 + dy * i / 3;
         const auto r = contacts(0, 2, {{3, x, y}, {8, uint16_t(x + 500), y}});
@@ -586,23 +598,25 @@ static void testQuickScroll()
           CHECK(!out[0][0] && out[0][dx ? 6 : 5]);
           ++wheels;
         }
+        if (claimed) CHECK(o.claimed && o.frameCount == 1 && !o.frames[0].button);
       }
-      CHECK(bool(wheels) == (scroll && !session));
+      CHECK(bool(wheels) == (scroll && !claimed));
       if (stagger) {
         const auto one = contacts(0, 1, {{3, uint16_t(1200 + dx), uint16_t(800 + dy)}});
         CHECK(!pointer.touch(one.data(), start + 64, out, &o, session));
-        if (session) expectEndSequence(o, 3, 0);
+        if (claimed) expectEndSequence(o);
       }
       const unsigned n = pointer.touch(kLift.data(), start + 75, out, &o, session);
-      if (session && !stagger) {
-        CHECK(!n);
-        expectEndSequence(o, scroll ? 3 : 4, scroll ? 0 : 1);
+      if (claimed) {
+        CHECK(!n && !pointer.taps());
+        if (stagger) CHECK(o.claimed && !o.frameCount);
+        else expectEndSequence(o);
       } else {
         CHECK(!o.frameCount);
         CHECK(scroll ? !n : n == 2 && out[0][0] == 2 && !out[1][0]);
       }
       Gesture g;
-      CHECK(pointer.takeGesture(&g) && g.tap == (scroll ? 0 : 2));
+      CHECK(pointer.takeGesture(&g) && g.tap == (claimed || scroll ? 0 : 2));
     }
   }
 }
@@ -625,10 +639,10 @@ static void testTapTravel()
     const bool tap = step == 25;
     Gesture g;
     CHECK(pointer.takeGesture(&g) && g.travel == (tap ? 150u : 152u));
-    CHECK(g.tap == (tap ? (pair ? 2 : 1) : 0));
+    CHECK(g.tap == (tap && !(pair && session) ? (pair ? 2 : 1) : 0));
     if (pair && session) {
       CHECK(!n);
-      expectEndSequence(o, tap ? 4 : 3, tap ? 1 : 0);
+      expectEndSequence(o);
     } else {
       CHECK(!o.frameCount && (tap ? n == 2 && out[0][0] == g.tap && !out[1][0] : !n));
     }
@@ -644,7 +658,7 @@ static void testTapTravel()
     CHECK(!pointer.touch(start.data(), 100, out, &o, session));
     CHECK(!pointer.touch(apart.data(), 120, out, &o, session));
     CHECK(!pointer.touch(one.data(), 150, out, &o, session));
-    if (session) expectEndSequence(o, 3, 0);
+    if (session) expectEndSequence(o);
     CHECK(!pointer.touch(kLift.data(), 165, out, &o, session) && !o.frameCount);
     Gesture g;
     CHECK(pointer.takeGesture(&g) && g.travel == 160 && !g.tap);
@@ -667,12 +681,12 @@ static void testTapHandoff()
       CHECK(send(contacts(0, 1, {{3, x, 800}}), 16) == unsigned(dx != 0));
       CHECK(!send(contacts(0, 2, {{3, x, 800}, {8, 1700, 800}}), 32));
       CHECK(!send(contacts(0, 1, {{8, 1700, 800}}), 48));
-      if (session) expectEndSequence(o, 3, 0);
+      if (session) expectEndSequence(o);
       CHECK(send(contacts(0, 1, {{8, uint16_t(1700 + dx), 800}}), 64) == unsigned(dx && !session));
       const unsigned n = send(kLift, 75);
       Gesture g;
       CHECK(p.takeGesture(&g) && g.travel == 2u * dx && !o.frameCount);
-      if (dx == 100) CHECK(!g.tap && !n);
+      if (session || dx == 100) CHECK(!g.tap && !n);
       else CHECK(g.tap == 2 && n == 2 && out[0][0] == 2 && !out[1][0]);
     }
   }
@@ -697,14 +711,14 @@ static void testScrollAfterClick()
     }
     if (stagger) {
       CHECK(!send(contacts(0, 1, {{3, 1200, 950}}), 161));
-      expectEndSequence(o, 3, 0);
+      expectEndSequence(o);
     }
     CHECK(!send(kLift, 175) && !p.taps());
     if (stagger) CHECK(!o.frameCount);
-    else expectEndSequence(o, 3, 0);
+    else expectEndSequence(o);
     CHECK(!send(contacts(0, 2, {{3, 1200, 800}, {8, 1700, 800}}), 300));
-    CHECK(!send(kLift, 360) && p.taps() == 1);
-    expectEndSequence(o, 4, 1);
+    CHECK(!send(kLift, 360) && !p.taps());
+    expectEndSequence(o);
 
     CHECK(send(pressed, 400) == 1 && out[0][0] == 1);
     CHECK(send(kLift, 465) == 1 && !out[0][0]);
@@ -734,10 +748,10 @@ static void testMtScrollAtEdge()
       }
       if (dy < 0) {
         CHECK(c.i2cRead(packet({contacts(0, 1, {{1, 1100, 1380}})}), 132));
-        expectEndSequence(c.mt.back(), 3, 0);
+        expectEndSequence(c.mt.back());
       }
       CHECK(c.i2cRead(packet({kLift}), 140));
-      if (dy > 0) expectEndSequence(c.mt.back(), 3, 0);
+      if (dy > 0) expectEndSequence(c.mt.back());
       CHECK(c.pointer.empty() && !c.gestures.empty() && !c.gestures.back().tap);
     }
   }
@@ -751,7 +765,7 @@ static void testMtScrollAtEdge()
     CHECK(finger(o.frames[0], 1).y == mtCoverY(b.y));
   }
   CHECK(crossing.i2cRead(packet({kLift}), 600));
-  expectEndSequence(crossing.mt.back(), 3, 0);
+  expectEndSequence(crossing.mt.back());
   CHECK(crossing.pointer.empty());
 
   CoverFixture wheel;
@@ -797,14 +811,14 @@ static void testMtStationaryThumb()
   CHECK(reset.i2cRead(packet({move}), 220) && reset.mt.back().claimed);
   CHECK(reset.i2cRead(packet({contacts(0, 3, {{1, 1000, 1420}, {2, 1200, 1940}, {3, 1500, 1430}})}), 230));
   CHECK(reset.i2cRead(packet({move}), 240));
-  expectEndSequence(reset.mt.back(), 3, 0);
+  expectEndSequence(reset.mt.back());
 
   for (bool mt : {false, true}) {
     CoverFixture click({.mt = mt});
     CHECK(click.i2cRead(packet({coverState(0x23)}), 0));
     CHECK(click.i2cRead(packet({contacts(0, 2, {{1, 1000, 1710}, {2, 1200, 1900}})}), 100));
     CHECK(click.i2cRead(packet({contacts(0, 2, {{1, 1000, 1700}, {2, 1200, 1900}})}), 110));
-    if (mt) expectEndSequence(click.mt.back(), 3, 0);
+    if (mt) expectEndSequence(click.mt.back());
     CHECK(click.i2cRead(packet({contacts(1, 2, {{1, 1000, 1700}, {2, 1200, 1900}})}), 120));
     if (mt) CHECK(click.pointer.empty() && !click.mt.back().frameCount);
     else CHECK(click.pointer.size() == 1 && click.pointer.back()[0] == 1);
@@ -827,7 +841,7 @@ static void testMtSwipeAtEdge()
         CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == (i ? 3u : 2u));
       }
       CHECK(c.i2cRead(packet({kLift}), 140));
-      expectEndSequence(c.mt.back(), 3, 0);
+      expectEndSequence(c.mt.back());
       CHECK(c.keys.empty() && c.pointer.empty());
     }
   }
@@ -845,7 +859,7 @@ static void testMtFourthContact()
   CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 4);
   CHECK(o.frames[0].activeTips() == 4 && finger(o.frames[0], 3).x == mtCoverX(2000));
   CHECK(c.i2cRead(packet({kLift}), 110));
-  expectEndSequence(c.mt.back(), 3, 0);
+  expectEndSequence(c.mt.back());
   CHECK(c.keys.empty() && c.pointer.empty() && !c.gestures.back().tap);
 }
 
@@ -870,7 +884,7 @@ static void testMtGroupTransitions()
     CHECK(finger(c.mt[i].frames[0], 1).state == wn8030::kMtStateTouching);
   }
   CHECK(c.i2cRead(packet({kLift}), 350));
-  expectEndSequence(c.mt.back(), 3, 0);
+  expectEndSequence(c.mt.back());
   CHECK(c.pointer.empty() && c.keys.empty());
 }
 
@@ -895,7 +909,7 @@ static void testMtHybridPackets()
   touch(head);
   CHECK(!o.frameCount);
   touch(kLift);
-  expectEndSequence(o, 3, 0);
+  expectEndSequence(o);
   const auto lifts = contacts(0, 4, {{1, 500, 800, 4}, {2, 1000, 800, 4}, {3, 1500, 800, 4}});
   const auto lastLift = contacts(0, 0, {{4, 2000, 800, 4}});
   for (uint32_t next : {0u, 3u}) {
@@ -907,7 +921,7 @@ static void testMtHybridPackets()
         if (prior == 4) { touch(head); touch(tail); }
         touch(head, prior == 4 ? next : 1);   // switch before the primary or before its continuation
         touch(blank ? kLift : tail, next);
-        if (prior) expectEndSequence(o, 3, 0);
+        if (prior) expectEndSequence(o);
         else CHECK(!o.frameCount);
         touch(two, 3);
         CHECK(o.claimed && !o.frameCount);
@@ -918,7 +932,7 @@ static void testMtHybridPackets()
         touch(two, 3);
         CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
         touch(kLift, 0);
-        expectEndSequence(o, 3, 0);
+        expectEndSequence(o);
       }
     }
     // Either a single or a split primary can replace a missing tail at handover.
@@ -941,7 +955,7 @@ static void testMtHybridPackets()
     touch(lifts, next);
     CHECK(o.claimed && !o.frameCount);
     touch(tail, next);
-    expectEndSequence(o, 3, 0);
+    expectEndSequence(o);
     touch(lifts, next);  // still held, even while draining an already cancelled gesture
     touch(tail, next);
     CHECK(o.claimed && !o.frameCount);
@@ -957,7 +971,7 @@ static void testMtHybridPackets()
     touch(tail);
     touch(lifts);
     touch(lastLift, next);
-    expectEndSequence(o, 3, 0);
+    expectEndSequence(o);
     touch(two, 3);   // four explicit lifts are an all-up report
     CHECK(o.claimed && o.frameCount == 1 && o.frames[0].n == 2);
     touch(kLift, 0);
@@ -993,7 +1007,7 @@ static void testMtHybridPackets()
     }
     CHECK(o.frameCount == 1 && o.frames[0].n == 4 && finger(o.frames[0], 3).x == mtCoverX(1800));
     touch(kLift);
-    expectEndSequence(o, 3, 0);
+    expectEndSequence(o);
   }
   // The optional receiver can disappear in the middle of a three-packet report.
   p.reset();
@@ -1028,7 +1042,7 @@ static void testMtHybridPackets()
     for (unsigned j = 0; j < i; ++j) CHECK(finger(fr, j).id != finger(fr, i).id);
   }
   touch(kLift);
-  expectEndSequence(o, 3, 0);
+  expectEndSequence(o);
   p.keyTyped(time);
   touch(head);
   touch(fiveTail);
@@ -1048,6 +1062,7 @@ int main()
   testCoverDescriptor();
   testCoverGeometry();
   testCoverPinch();
+  testMtShortTouches();
   testQuickScroll();
   testTapTravel();
   testTapHandoff();
@@ -1058,13 +1073,13 @@ int main()
   testLegacyFallbackByteIdentical();
   testMtScrollCoordinatesYFlip();
   testMtLifecycleMidGestureLift();
-  testMtTapPulseAndPressBit();
+  testMtPressBit();
   testMtTypingPalmResting();
   testMtReleaseAllEndSequence();
   testMtClaimReleasesPlainButton();
   testMtStaggeredTwoFingerTap();
   testMtReplacementCarriesLiftAndStart();
   testMtFeatureAnswersAndFrameEncoding();
-  std::puts("cover_mt_host: negotiation, descriptor, corners, pinch, clock wrap, mode transitions, fallback byte-identity, split, coordinate map, lifecycle, tap pulse, typing guard, "
+  std::puts("cover_mt_host: negotiation, descriptor, corners, pinch, clock wrap, mode transitions, fallback byte-identity, split, coordinate map, lifecycle, physical press, typing guard, "
             "release, claim button handover, staggered tap, replacement start and feature answers passed");
 }

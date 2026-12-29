@@ -49,7 +49,7 @@
 //   piano-keyboard-scroll-res=R the scroll resolution declared to macOS, counts per inch (default 90; 0: none, macOS's 9)
 //   piano-keyboard-scroll-invert=1  scroll against macOS's natural setting (default 0: as a Mac trackpad, content follows fingers)
 //   piano-keyboard-gestures=1   three-finger swipes as Control + arrow (Mission Control, App Expose, Spaces); default 1
-//   piano-keyboard-tap=0        no tap-to-click (default 1: one finger left, two right, three middle; no drag lock)
+//   piano-keyboard-tap=0        disable plain pointer taps (default 1: one left, two right, three middle)
 //   piano-keyboard-typing=MS    ignore touches that start within MS of a key going down (default 250; 0 off)
 //   piano-keyboard-resting=0    count a thumb resting in the pad's bottom fifth (default 1: not counted while another finger is
 //                               above it, so a press with it is a left click and one finger's motion is not a scroll; 2026-11-12)
