@@ -3882,6 +3882,35 @@ class Acceptance(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, 'does not describe this disk.img'):
                 pack['root_code'](root)
 
+    def test_restore_refuses_slot_changes_before_writes(self):
+        app = self.app(apply=True)
+        self.run_app(app)
+        live = app.channel.table
+        a, b = (live.part('vbmeta_system_' + slot) for slot in 'ab')
+        swapped = {a.name: replace(a, kind=b.kind), b.name: replace(b, kind=a.kind)}
+        for change, reason in (
+            (swapped, 'Android OTA'),
+            ({a.name: replace(a, flags='0000000000000000' if int(a.flags, 16) else '0000000000000001')},
+             'Android OTA'),
+            ({**swapped, 'super': replace(live.part('super'), guid='00000000-0000-4000-8000-000000000000')},
+             'Protected partitions differ'),
+        ):
+            with self.subTest(change=change):
+                table = replace(live, parts=[change.get(p.name, p) for p in live.parts])
+                restore = self.app(action='restore-android', apply=True, table=table)
+                restore.args.backup = app.work / 'backup'
+                with self.assertRaisesRegex(ValueError, reason):
+                    self.run_app(restore)
+                self.assertFalse(self.writes(restore))
+
+    def test_restore_refuses_active_b_before_ram_boot(self):
+        restore = self.app(action='restore-android', apply=True)
+        restore.fb.slot_vars = {'current-slot': 'b'}
+        with self.assertRaisesRegex(ValueError, 'Android OTA'):
+            self.run_app(restore)
+        self.assertFalse(any('boot' in cmd for cmd in restore.fb.commands))
+        self.assertFalse(self.writes(restore))
+
     def test_restore_and_readonly_restore(self):
         app = self.app(apply=True)
         self.run_app(app)

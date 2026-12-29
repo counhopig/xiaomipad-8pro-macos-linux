@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Update rollback and Android restore backup verification helpers."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 from pathlib import Path
@@ -141,8 +141,17 @@ def validate_restore_backup(*, backup_dir, serial, table, protected_count, tripl
           _sha256_file(backup / 'gpt.bin') == record['gpt_sha256'], 'GPT backup differs from saved record')
     original = parse_table((backup / 'table.txt').read_text())
     validate_table(original)
-    _need(original.parts[:protected_count] == table.parts[:protected_count],
-          'Protected partitions differ from backup')
+    saved, live = original.parts[:protected_count], table.parts[:protected_count]
+    if saved != live:
+        # Boot control can swap type GUIDs and update flags on protected A/B pairs.
+        # Diagnose only those changes. Every mismatch still blocks both restore paths.
+        slot_change = len(saved) == len(live) and all(
+            old == new or (old.name.endswith(('_a', '_b')) and
+                           replace(old, kind=new.kind, flags=new.flags) == new)
+            for old, new in zip(saved, live))
+        _need(not slot_change, 'Slot metadata changed since backup, possibly after an Android OTA. '
+              'The saved boot images may no longer match HyperOS. Restore stopped before writing.')
+        raise ValueError('Protected partitions differ from backup')
     for name in triplet:
         path = backup / 'android' / (name + '.img')
         _need(path.stat().st_size == record['android'][name]['bytes'] and

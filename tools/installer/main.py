@@ -177,7 +177,11 @@ class Installer:
 
     def connect(self, timeout=120):
         need(self.fb.variable('product') == 'piano', 'Expected Xiaomi Pad 8 Pro (piano)')
-        need(self.fb.variable('current-slot') == 'a', 'Only active slot A is supported')
+        slot = self.fb.variable('current-slot')
+        if self.args.action == 'restore-android' and slot == 'b':
+            raise ValueError('Only active slot A is supported. An Android OTA may have switched to B. '
+                             'Do not force a slot change or flash old boot images.')
+        need(slot == 'a', 'Only active slot A is supported')
         need(self.fb.variable('is-userspace') == 'no', 'Use bootloader fastboot, not fastbootd')
         need(self.fb.variable('unlocked').lower() in ('yes', 'true'), 'Unlock the tablet before installation')
         self.check_slot_a()

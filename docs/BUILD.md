@@ -130,6 +130,8 @@ tools/esp-image /path/to/build/BOOT.BIN /path/to/build/esp.fat \
 
 已知 HyperOS 4.0.6.0 固件配置不能保证旧安装器能解析 `super` 的 LP 元数据。Virtual A/B 合并未确认完成时停止。合并后允许空 `cow` 组、零 extent 的 `*-cow` 占位，分区属性仅允许 `0x0`、`READONLY`（`0x1`）、`UPDATED`（`0x4`）或两者组合（`0x5`）。仍拒绝分配了 extent 的 COW 或快照成员（包括快照组内的普通名称）、槽位不符及非法标志（含禁用和槽位后缀标志）。切勿手改 `super`。
 
+Android OTA 后，先核对当前槽位和已安装的 HyperOS 版本，再尝试[恢复 Android](INSTALL.md#恢复-android)。当前为 B 槽或受保护的 A/B 分区元数据发生变化时，安装器会停止恢复。即使仍为 A 槽，也要确认备份与当前版本一致。切勿强切槽位或修改备份来绕过检查。
+
 采集器按 `androidboot.hwc` 选择 `modem_a:image/peach/` 下的无线板文件。CN 只取 `bd_p81.elf`，明确的非 CN 地区只取 `bd_p81gl.elf`，仅在缺失或未知时才允许前者缺失后尝试后者。输出均为 `WCN7860/bdwlan.elf`。Global 只在主机上用合成样本验证。`EFI/DARWIN/firmware/current/COMPLETE` 记录实收的长度与 SHA-256，打包、桌面组装和 ESP 更新复核同一代文件。`persist`、SoC、ROM 传感器与面板校准另行绑定。
 
 构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`Sm8750Dp` 只接收 USB-C 通知。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。内置摄像头采集未经本版真机验证。
