@@ -784,6 +784,7 @@ class PianoKeyboard : public IOService {
   void kickServe();
   static IOReturn displayInterest(void *target, void *ref, UInt32 type, IOService *provider, void *arg, vm_size_t size);
   void releaseAll();
+  void releaseTouchpad(bool preserveTyping);
   void describe(uint64_t seconds);
   bool romWrite(uint8_t value);
   int romRead();
@@ -1539,10 +1540,18 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
 void PianoKeyboard::releaseAll()
 {
   const uint8_t keyboard[kKeyboardBytes] = {kIdKeyboard}, consumer[kConsumerBytes] = {kIdConsumer};
-  uint8_t pointer[kPointerBytes];
-  Pointer::release(pointer);
   send(Kind::keyboard, keyboard, sizeof keyboard);
   send(Kind::keyboard, consumer, sizeof consumer);
+  releaseTouchpad(false);
+  fKeyFilter.reset();
+  fBrightness = pianobacklight::KeyWatch();
+  memset(fLastKeys + 1, 0, kKeyboardBytes - 1);
+}
+
+void PianoKeyboard::releaseTouchpad(bool preserveTyping)
+{
+  uint8_t pointer[kPointerBytes];
+  Pointer::release(pointer);
   send(Kind::touchpad, pointer, sizeof pointer);
   // The multitouch device's end sequence for whatever a detach or a blank leaves tracked (lift, gone, empty).
   if (fMtHid) {
@@ -1551,10 +1560,7 @@ void PianoKeyboard::releaseAll()
     const uint64_t now = nowMs();
     for (unsigned i = 0; i < mo.frameCount; ++i) sendMt(mo.frames[i], now);
   }
-  fPointer.reset();
-  fKeyFilter.reset();
-  fBrightness = pianobacklight::KeyWatch();
-  memset(fLastKeys + 1, 0, kKeyboardBytes - 1);
+  fPointer.reset(preserveTyping);
 }
 
 // ------------------------------------------------------------------------------------------------------------------ step 6
@@ -1674,7 +1680,8 @@ bool PianoKeyboard::readFrame()
   fConsecutiveErrors = 0;
   Report reports[24];
   unsigned count = 0;
-  const Frame f = unpackFrame(fFrame, reports, 24, &count);
+  bool truncatedTouch;
+  const Frame f = unpackFrame(fFrame, reports, 24, &count, &truncatedTouch);
   // Raw bytes may hold keys: at level 2 (the login password) only with piano-keyboard-trace=1. Authentication material (the
   // cover's UID, a challenge) never.
   const bool show = gArgs.level < 2 || gArgs.trace;
@@ -1706,6 +1713,7 @@ bool PianoKeyboard::readFrame()
   }
   ++fFrames;
   for (unsigned i = 0; i < count; ++i) dispatch(reports[i]);
+  if (fPointer.recoverAfterFrame(f, truncatedTouch)) releaseTouchpad(true);
   return f == Frame::reports;
 }
 

@@ -1940,6 +1940,55 @@ static void testCoverInputRelease()
     checkReleased(1070);
   }
   CHECK(releases == 6);
+  gate.configure(true);
+  gate.hall(1);
+  holdInput(1100);
+  if (gate.hall(0)) release();
+  CHECK(releases == 7);
+  checkReleased(1110);
+}
+
+static void testLostLift()
+{
+  Pointer p;
+  Keys filter;
+  uint8_t tp[kTouchpadBytes], out[2][kPointerBytes], keyboard[kKeyboardBytes];
+  touchpad(tp, 1, {{7, 1, 1000, 1000}});
+  CHECK(p.touch(tp, 1, out) == 1);
+  for (unsigned i = 0; i < 10000; ++i) CHECK(!p.recoverAfterFrame(Frame::reports, false));
+  CHECK(!p.recoverAfterFrame(Frame::unknownId, false));
+  CHECK(!p.recoverAfterFrame(Frame::reports, false));
+
+  // Valid Cmd+Shift+A and vendor prefix, then only 23 bytes for a 27-byte lift.
+  uint8_t frame[kFrameBytes] = {0x57, 0, 0x39, kIdKeyboard, 10, 0, 4};
+  frame[12] = 0x23;
+  frame[44] = kIdTouchpad;
+  Report reports[24];
+  unsigned n;
+  bool truncated;
+  const Frame bad = unpackFrame(frame, reports, 24, &n, &truncated);
+  CHECK(bad == Frame::overrun && truncated && n == 2);
+  filter.filter(reports[0].bytes, keyboard);
+  p.keyTyped(10000);
+  CHECK(!p.recoverAfterFrame(bad, truncated));
+  p.touch(tp, 10001, out);
+  CHECK(!p.recoverAfterFrame(Frame::reports, false));   // continuation cancels recovery
+  CHECK(!p.recoverAfterFrame(bad, truncated));
+  CHECK(!p.recoverAfterFrame(Frame::empty, false));
+  frame[44] = 0;
+  const Frame good = unpackFrame(frame, reports, 24, &n, &truncated);
+  CHECK(!truncated && p.recoverAfterFrame(good, truncated));
+  Pointer::release(out[0]);
+  p.reset(true);
+  CHECK(!out[0][0] && !p.recoverAfterFrame(good, false));
+  uint8_t shortcut[4][kKeyboardBytes];
+  filter.shortcut(5, shortcut);
+  CHECK(sentIs(shortcut[3], 10, {4}));
+  touchpad(tp, 0, {{7, 2, 1000, 1000}});
+  p.touch(tp, 10010, out);
+  touchpad(tp, 0, {});
+  Gesture g;
+  CHECK(!p.touch(tp, 10050, out) && p.takeGesture(&g) && g.typing);
 }
 
 static void testHallDebounce()
@@ -2263,6 +2312,7 @@ int main(int argc, char **argv)
   testPogoVerdicts();
   testLinkRetries();
   testCoverInputRelease();
+  testLostLift();
   testHallDebounce();
   testHallSim();
   testCoverSleepHygiene();

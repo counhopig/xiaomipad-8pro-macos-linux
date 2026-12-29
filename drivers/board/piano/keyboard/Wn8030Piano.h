@@ -253,8 +253,10 @@ inline unsigned reportSize(uint8_t id, unsigned rest)
 inline bool frameSumOk(const uint8_t frame[kFrameBytes]) { return sum8(frame + 2, kFrameBytes - 3) == frame[kFrameBytes - 1]; }
 
 // Splits one frame into its reports (at most capacity). The last byte belongs to the transport checksum.
-inline Frame unpackFrame(const uint8_t frame[kFrameBytes], Report *out, unsigned capacity, unsigned *count)
+inline Frame unpackFrame(const uint8_t frame[kFrameBytes], Report *out, unsigned capacity, unsigned *count,
+                         bool *truncatedTouch = nullptr)
 {
+  if (truncatedTouch) *truncatedTouch = false;
   *count = 0;
   if (frame[0] == 0x00 || frame[0] == 0xff) return Frame::empty;   // nothing pending (a read without an edge)
   if ((frame[0] & 0x7f) != 0x57) return Frame::badMagic;
@@ -265,7 +267,10 @@ inline Frame unpackFrame(const uint8_t frame[kFrameBytes], Report *out, unsigned
   for (unsigned at = 3; at < end && frame[at];) {
     const unsigned size = reportSize(frame[at], end - at);
     if (!size) return Frame::unknownId;
-    if (size > end - at) return Frame::overrun;
+    if (size > end - at) {
+      if (truncatedTouch) *truncatedTouch = frame[at] == kIdTouchpad;
+      return Frame::overrun;
+    }
     if (*count < capacity) out[(*count)++] = {frame[at], uint8_t(size), frame + at};
     at += size;
   }
@@ -844,6 +849,7 @@ class Pointer {
                  uint32_t session = 0)
   {
     CoverMtOut mo;
+    lostTouch_ = false;
     const bool claimedBefore = mt_.active();   // the claim as the previous frame left it (a finishing touch's verdict)
     const bool native = cfg_.mt && mt && session && ((!fingers_ && !claimedBefore) || mtSession_ == session);
     const unsigned count = tp[26];
@@ -1120,12 +1126,25 @@ class Pointer {
     put(out, m[1] & 7, int16_t(le16(m + 2)), int16_t(le16(m + 4)), wheel > 127 ? 127 : wheel < -127 ? -127 : wheel, 0);
   }
   static void release(uint8_t out[kPointerBytes]) { put(out, 0, 0, 0, 0, 0); }
-  // A detach: nothing held, nothing pending; the counters stay (the MT tracker's restart, the kext counts its own).
-  void reset()
+  // Called after dispatch, including any complete prefix. A fresh touch cancels
+  // suspicion even on a damaged frame. Silence alone never ends a static hold.
+  bool recoverAfterFrame(Frame frame, bool truncatedTouch)
   {
+    if (truncatedTouch) lostTouch_ = fingers_ || buttons_ || mt_.active() || scan_.total;
+    return frame == Frame::reports && lostTouch_;
+  }
+  // A detach: nothing held, nothing pending; the counters stay (the MT tracker's restart, the kext counts its own).
+  void reset(bool preserveTyping = false)
+  {
+    const bool typed = typed_;
+    const uint64_t lastKey = lastKeyMs_;
     const uint32_t taps = taps_, gestures = gestures_, continuations = continuations_, swipes = swipes_, vetoes = vetoes_;
     const bool countSeen = countSeen_;
     *this = Pointer(cfg_);
+    if (preserveTyping) {
+      typed_ = typed;
+      lastKeyMs_ = lastKey;
+    }
     vetoes_ = vetoes;
     taps_ = taps;
     gestures_ = gestures;
@@ -1140,6 +1159,7 @@ class Pointer {
   uint32_t swipes() const { return swipes_; }
 
  private:
+  bool lostTouch_ = false;
   struct SplitScan {
     uint32_t session = 0;
     unsigned received = 0, total = 0;
