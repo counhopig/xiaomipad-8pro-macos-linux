@@ -278,7 +278,7 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 
 [[test]]
 name = "wifi-en0"
-paths = ["drivers/soc/wifi/Sm8750WifiEthernet.json", "tests/collection/test_wifi_en0.py"]
+paths = ["drivers/soc/wifi/Sm8750WifiEthernet.json", "drivers/soc/wifi/Sm8750AirLink/Sm8750AirLinkInterface.cpp", "tests/collection/test_wifi_en0.py"]
 run = "python3 -m unittest discover -s tests/collection -p test_wifi_en0.py"
 
 [[test]]
