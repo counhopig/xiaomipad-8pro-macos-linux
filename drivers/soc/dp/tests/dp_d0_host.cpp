@@ -158,8 +158,8 @@ static void testEdidTimings()
   auto fullBase = baseBlock(k1080p60, 3);
   for (size_t offset = 72; offset <= 108; offset += 18) putDtd(fullBase, offset, k1440p60);
   seal(fullBase.data());
-  Block fullCta{2, 3, 14, 2, 0x49, 16, 93, 94, 95, 97, 98, 105, 107, 118};
-  for (size_t offset = 14; offset <= 104; offset += 18) putDtd(fullCta, offset, k4k30);
+  Block fullCta{2, 3, 15, 2, 0x4a, 16, 93, 94, 95, 97, 98, 105, 107, 118, 120};
+  for (size_t offset = 15; offset <= 105; offset += 18) putDtd(fullCta, offset, k4k30);
   seal(fullCta.data());
   const auto full = wireEdid({fullBase, fullCta, fullCta, fullCta});
   CHECK(parseEdid(full.data(), full.size(), info) == Edid::Ok && info.modeCount == EdidInfo::kMaxModes);
@@ -1210,6 +1210,20 @@ static void testDscLinkBudget()
   CHECK(table.count == 1);
   addCompressedModes(table, info, fast, dpDscSinkCaps(support));
   CHECK(table.count == 2 && table.modes[1].dsc);
+  // Both CTA picture aspects share one compressed RGB timing.
+  constexpr DpLink four{kDpHbr3Khz, 4};
+  for (Block cta : {Block{2, 3, 6, 0, 0x41, 118}, Block{2, 3, 6, 0, 0x41, 120},
+                    Block{2, 3, 7, 0, 0x42, 118, 120}}) {
+    seal(cta.data());
+    const auto bytes = wireEdid({baseBlock(k1080p60, 1), cta});
+    CHECK(parseEdid(bytes.data(), bytes.size(), info) == Edid::Ok);
+    CHECK(info.modeCount == 1u + (cta[4] & 31u) && info.modes[1].vic == cta[5]);
+    auto modes = buildDpExternalModes(info, four, DpPixelFormat::Rgb8);
+    CHECK(modes.count == 1);
+    addCompressedModes(modes, info, four, dpDscSinkCaps(support));
+    CHECK(modes.count == 2 && modes.modes[1].dsc && modes.modes[1].pixelHz == 1188000000);
+    CHECK(modes.modes[1].refresh16_16 == (120u << 16));
+  }
   Sink sink{{fast}};
   DpReceiverCaps caps;
   CHECK(parseDpReceiverCaps(sink.caps.data(), sink.caps.size(), caps));

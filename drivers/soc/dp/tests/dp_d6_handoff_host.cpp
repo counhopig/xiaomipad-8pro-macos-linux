@@ -128,6 +128,14 @@ void testModeAdmission()
   CHECK(h.selected == h.port.modes().modes[3] && h.selected.refresh16_16 == (30u << 16));
   unplug(h);
 
+  // Without DSC, VIC 120 must not displace the fitting UHD60 base timing.
+  h.sinkEdid = makeEdid(kUhd60, {Block{2, 3, 6, 0, 0x41, 120}});
+  plug(h);
+  active(h, kDpHbr2Khz, 4, 3840, 2160, 594000000);
+  CHECK(h.port.modes().count == 1);
+  unplug(h);
+  h.sinkEdid = makeEdid(kUhd60, {kCta, displayId()});
+
   h.maxTrainedLanes = 2;
   h.maxTrainedRate = kDpHbrKhz;
   const unsigned attempts = h.phyAttempts;
