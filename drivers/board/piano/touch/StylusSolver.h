@@ -133,10 +133,10 @@ inline bool solveStylus(StylusPayload payload, const SolverConfig &cfg, SolverSc
   StylusFrameInfo info;
   if (!parseStylusFrame(payload.data, payload.length, info)) return false;
   out.frameValid = true;
+  out.tipDown = info.rawDistance == 0;  // contact survives a failed position solve
   Centroid tip, ring;
   if (!detail::locate(payload.data + 100, 2, true, cfg, scratch, tip)) return false;
   out.tip = tip;
-  out.tipDown = info.rawDistance == 0;
   const int32_t tx = detail::roundQ8(tip.xQ8);
   const int32_t ty = detail::roundQ8(tip.yQ8);
   // A clipped or weak ring can lose tilt without losing a valid tip.

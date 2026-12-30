@@ -135,6 +135,19 @@ static void tilt()
   assert(result.pen.tiltX == 60 && result.pen.tiltY == -60);
 }
 
+static void contactWithoutPosition()
+{
+  reset();
+  assert(!solve() && result.frameValid && result.tipDown && !result.pen.valid);
+  packet[80] = 1;
+  assert(!solve() && result.frameValid && !result.tipDown && !result.pen.valid);
+  // Neither a bad outer checksum nor an invalid inner checksum is a lift.
+  packet[100] ^= 1;
+  assert(!solveStylus({packet.data(), packet.size()}, {}, scratch, result) && !result.frameValid);
+  checksum(0, packet.size());
+  assert(!solveStylus({packet.data(), packet.size()}, {}, scratch, result) && !result.frameValid);
+}
+
 static void calibration()
 {
   // Asymmetric axes, first lanes, no use of the peak fixture helper.
@@ -210,6 +223,7 @@ int main()
   baseline();
   grid();
   tilt();
+  contactWithoutPosition();
   calibration();
   extremes();
   std::puts("stylus_solver_host: passed");

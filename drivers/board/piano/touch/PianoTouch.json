@@ -149,6 +149,15 @@
       "ignore_slots": [
         16
       ]
+    },
+    {
+      "class": "TouchPenService",
+      "base": "IOHIDEventService",
+      "base_kext": "com.apple.iokit.IOHIDFamily",
+      "slots": 326,
+      "ignore_slots": [
+        16
+      ]
     }
   ]
 }

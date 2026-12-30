@@ -130,7 +130,12 @@
 #include "TouchGesture.h"
 #include "TouchHid.h"
 #include "TouchMt.h"
-#include "StylusHidModel.h"   // the type-29 telemetry sink (piano-touch-stylus=1); no pen device is published
+#include "StylusSolver.h"
+#include "PenDirect.h"
+#include <IOKit/hidsystem/IOLLEvent.h>
+#include "PenNx.h"
+#include <IOKit/hidevent/IOHIDEventService.h>
+#include "../../../common/privilege/CallerPrivilege.h"
 #include "TouchInject.h"
 #include "TouchScreenHid.h"
 #include "TouchNative.h"
@@ -320,11 +325,7 @@ void append(char *line, size_t size, size_t &used, const char *fmt, ...)
   if (n > 0) used = used + size_t(n) < size ? used + size_t(n) : size - 1;
 }
 
-// Type-29 pen-frame telemetry (piano-touch-stylus=1, default 0). While pen
-// scanning is disabled no type-29 frame arrives and this is never called; with
-// the flag set it counts and logs what the controller sends on the event
-// buffer, ahead of the stage-3 pen sink. Read-only: frames of every other type
-// stay with the finger path and no pen device is published.
+// Bounded boot diagnostics. Never log a packet, position or pen pressure.
 struct StylusTelemetry {
   unsigned long frames, valid, length, marker, type, geometry, quarter, outerChecksum, trailerChecksum, shown,
       summaries;
@@ -356,14 +357,12 @@ void stylusTelemetry(const uint8_t *packet, uint32_t payload)
   const bool log = t.shown < 3 || (gArgs.trace && t.shown < 40);
   if (log) {
     ++t.shown;
-    note("stylus: type-29 %u bytes: frame %u quarter %u rate %u (%u Hz) raw pressure %u distance %u freq %d: %s", payload,
-         info.frameNo, info.quarter, info.rateMode, info.rateMode < kStylusRateModes ? kStylusRateHz[info.rateMode] : 0,
-         info.rawPressure, info.rawDistance, info.frequencyRequest, ok ? "valid" : "REJECTED (shape/checksum)");
+    note("stylus: type-29 quarter %u %s", info.quarter, ok ? "valid" : "rejected");
   }
   if (!ok) return;
   if (t.quarters == 15 && !t.summaries) {
     t.summaries = 1;
-    note("stylus: %lu type-29 frames, %lu valid, hand quarters 1..4 all seen; the solver and any pen publication are stage 3",
+    note("stylus: %lu type-29 frames, %lu valid, hand quarters 1..4 all seen",
          t.frames, t.valid);
   }
 }
@@ -613,6 +612,133 @@ IOReturn PianoTouchScreen::newReportDescriptor(IOMemoryDescriptor **descriptor) 
 }
 
 // --------------------------------------------------------------------------------------------------------------------- the service
+// The native tablet is an event service, separate from PianoTouchScreen.
+// Display-integrated digitizers are routed to the multitouch gesture stack.
+namespace {
+touchpen::Mailbox gPenBle;
+constexpr uint32_t kPenVendorId = 0x1af4;
+constexpr uint32_t kPenProductId = 0x5454;
+constexpr uint32_t kPenLocationId = 0x50545301;
+constexpr uint32_t kUsagePen = 0x02;
+
+}  // namespace
+
+// IOHIDFamily exports this nonvirtual entry point on 26C62. Use the
+// platform ABI directly. Keep the SDK declaration of NXEventData.
+struct IOFixedPoint64 {
+  int64_t x, y;
+};
+static_assert(sizeof(IOFixedPoint64) == 16);
+class IOHIDSystem : public IOService {
+public:
+  static IOHIDSystem *instance();
+  void postEvent(int, IOFixedPoint64 *, uint64_t, NXEventData *, OSObject *, uint32_t, bool, uint32_t);
+};
+
+class TouchPenService : public IOHIDEventService {
+  OSDeclareDefaultStructors(TouchPenService)
+  IOWorkLoop *workLoop_ = nullptr;
+  OSString *transport_ = nullptr;
+  OSString *manufacturer_ = nullptr;
+  OSString *product_ = nullptr;
+  OSString *serial_ = nullptr;
+  OSArray *usagePairs_ = nullptr;
+  touchpen::Dispatcher dispatcher_{};
+  static IOReturn emitAction(OSObject *owner, void *arg0, void *, void *, void *);
+
+protected:
+  void free() override;
+  bool handleStart(IOService *provider) override;
+  OSString *getTransport() override { return transport_; }
+  OSString *getManufacturer() override { return manufacturer_; }
+  OSString *getProduct() override { return product_; }
+  OSString *getSerialNumber() override { return serial_; }
+  OSArray *getDeviceUsagePairs() override { return usagePairs_; }
+  UInt32 getVendorID() override { return kPenVendorId; }
+  UInt32 getProductID() override { return kPenProductId; }
+  UInt32 getLocationID() override { return kPenLocationId; }
+  UInt32 getPrimaryUsagePage() override { return kPageDigitizer; }
+  UInt32 getPrimaryUsage() override { return kUsagePen; }
+
+public:
+  bool configure(const char *displayUuid);
+  IOWorkLoop *getWorkLoop() const override { return workLoop_; }
+  bool emitPen(touchpen::Event event);
+};
+
+OSDefineMetaClassAndStructors(TouchPenService, IOHIDEventService)
+
+bool TouchPenService::configure(const char *displayUuid)
+{
+  if (!init()) return false;
+  workLoop_ = IOWorkLoop::workLoop();
+  transport_ = OSString::withCString("SPI");
+  manufacturer_ = OSString::withCString("UniXNU");
+  product_ = OSString::withCString("Piano Touch Pen (native)");
+  serial_ = OSString::withCString("PianoTouchPen");
+  OSDictionary *pair = OSDictionary::withCapacity(2);
+  OSNumber *page = OSNumber::withNumber(uint64_t(kPageDigitizer), 32);
+  OSNumber *usage = OSNumber::withNumber(uint64_t(kUsagePen), 32);
+  if (pair && page && usage &&
+      pair->setObject("DeviceUsagePage", page) &&
+      pair->setObject("DeviceUsage", usage)) {
+    const OSObject *entry = pair;
+    usagePairs_ = OSArray::withObjects(&entry, 1, 1);
+  }
+  OSSafeReleaseNULL(usage);
+  OSSafeReleaseNULL(page);
+  OSSafeReleaseNULL(pair);
+  if (displayUuid && displayUuid[0] && !setProperty("displayUUID", displayUuid)) return false;
+  return workLoop_ && transport_ && manufacturer_ && product_ && serial_ && usagePairs_;
+}
+
+void TouchPenService::free()
+{
+  OSSafeReleaseNULL(usagePairs_);
+  OSSafeReleaseNULL(serial_);
+  OSSafeReleaseNULL(product_);
+  OSSafeReleaseNULL(manufacturer_);
+  OSSafeReleaseNULL(transport_);
+  OSSafeReleaseNULL(workLoop_);
+  IOHIDEventService::free();
+}
+
+bool TouchPenService::handleStart(IOService *provider)
+{
+  if (!IOHIDEventService::handleStart(provider)) return false;
+  return setProperty("HIDServiceSupport", kOSBooleanTrue) &&
+         setProperty("Built-In", kOSBooleanTrue) &&
+         setProperty("SupportsInk", 1u, 32) &&
+         setProperty("DigitizerTipThreshold", 1u, 32) &&
+         setProperty("ReportInterval", 4166u, 32) &&
+         setProperty("PrimaryUsagePage", kPageDigitizer, 32) &&
+         setProperty("PrimaryUsage", kUsagePen, 32) &&
+         setProperty("DeviceUsagePairs", usagePairs_) &&
+         setProperty("VendorID", kPenVendorId, 32) &&
+         setProperty("ProductID", kPenProductId, 32) &&
+         setProperty("LocationID", kPenLocationId, 32);
+}
+
+IOReturn TouchPenService::emitAction(OSObject *owner, void *arg0, void *, void *, void *)
+{
+  auto *self = static_cast<TouchPenService *>(owner);
+  const auto &event = *static_cast<const touchpen::Event *>(arg0);
+  if (event.inRange && self->isInactive()) return kIOReturnOffline;
+  auto *system = IOHIDSystem::instance();
+  if (!system) return kIOReturnNotReady;
+  const uint64_t ts = mach_absolute_time();
+  self->dispatcher_.send(event, nowMs(), [&](int what, NXEventData &data) {
+    IOFixedPoint64 loc{(int64_t(event.x) << 16) + (int64_t(event.subx) << 8), (int64_t(event.y) << 16) + (int64_t(event.suby) << 8)};
+    system->postEvent(what, &loc, ts, &data, self, 0, false, 0);
+  });
+  return kIOReturnSuccess;
+}
+
+bool TouchPenService::emitPen(touchpen::Event event)
+{
+  return workLoop_->runAction(&TouchPenService::emitAction, this, &event) == kIOReturnSuccess;
+}
+
 class PianoTouch : public IOService {
   OSDeclareDefaultStructors(PianoTouch)
 
@@ -663,6 +789,18 @@ class PianoTouch : public IOService {
   bool fDmaPrepared = false;
   bool fPinsQup = false, fPinsGpio = false, fIrqArmed = false;
   Chip fChip;
+  TouchPenService *fPenSvc = nullptr;
+  nt36532e::stylus::SolverScratch fPenScratch{};
+  touchpen::Stroke fPen{};
+  pianocompat::Waiter fPenExit{};
+  uint32_t fPenOwner = 0;  // 1: worker pin, 2: stop requested
+  bool fPenUuidDirty = false;
+  void publishPen();
+  void closePen();
+  void releasePen();
+  void pollPen(uint64_t now);
+  FrameResult penFrame(const uint8_t *packet, uint32_t payload);
+  void free() override;
   Image fImage;
   espfw::Image fFirmware;
   bool fStopping = false;
@@ -823,6 +961,8 @@ OSDefineMetaClassAndStructors(PianoTouch, IOService)
 SYSCTL_DECL(_machdep);
 namespace {
 void registerTouchSysctls(PianoTouch *t);
+void registerPenBle();
+void unregisterPenBle();
 }
 
 IOService *PianoTouch::probe(IOService *provider, SInt32 *score)
@@ -935,6 +1075,10 @@ bool PianoTouch::start(IOService *provider)
     }
   }
   else if (gArgs.native) note("native: piano-touch-native=%u needs piano-touch=2: no touch screen", gArgs.native);
+  if (gArgs.stylus == 1 && !gArgs.native && gArgs.level >= 2) {
+    fScreenLock = IOLockAlloc();
+    if (fScreenLock && gArgs.nativeUuid[0]) strlcpy(fNativeUuid, gArgs.nativeUuid, sizeof fNativeUuid);
+  }
   if (gArgs.inject) {
     fInjectLock = IOLockAlloc();
     fInjectNext = static_cast<InjectScript *>(IOMallocZeroData(sizeof(InjectScript)));
@@ -984,7 +1128,15 @@ bool PianoTouch::start(IOService *provider)
 void PianoTouch::stop(IOService *provider)
 {
   __atomic_store_n(&fStopping, true, __ATOMIC_RELEASE);
+  if (gArgs.stylus == 1) __atomic_fetch_or(&fPenOwner, 2u, __ATOMIC_ACQ_REL);
   fWake.kick();
+  if (gArgs.stylus == 1) {
+    for (;;) {
+      const auto seen = fPenExit.now();
+      if (!(__atomic_load_n(&fPenOwner, __ATOMIC_ACQUIRE) & 1u)) break;
+      fPenExit.wait(seen);
+    }
+  }
   IOService::stop(provider);
 }
 
@@ -1123,7 +1275,19 @@ void PianoTouch::run()
     releaseIrq();
     return;
   }
+  uint32_t idle = 0;
+  const bool ownPen = gArgs.stylus == 1 && gArgs.level >= 2 &&
+      __atomic_compare_exchange_n(&fPenOwner, &idle, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+  if (ownPen) {
+    publishPen();
+    if (!fPenSvc) note("pen: event service unavailable");
+  }
   serve();
+  if (ownPen) {
+    closePen();
+    __atomic_fetch_and(&fPenOwner, ~1u, __ATOMIC_RELEASE);
+    fPenExit.kick();
+  }
   releaseIrq();
   fMutedDark.stop();
   fCover.stop();
@@ -2018,7 +2182,7 @@ void PianoTouch::syncDisplayUuid()
   }
   PianoTouchScreen *screen = fScreen;
   IOService *evSvc = fNativeEventService;
-  const bool needPublish = (screen == nullptr);
+  const bool needPublish = gArgs.native && screen == nullptr;
   const bool changed = strcmp(fNativeUuid, uuid) != 0;
   if (needPublish || changed) {
     strlcpy(fNativeUuid, uuid, sizeof fNativeUuid);
@@ -2029,6 +2193,10 @@ void PianoTouch::syncDisplayUuid()
     if (evSvc) evSvc->retain();
   }
   IOLockUnlock(fScreenLock);
+  if (changed && fPenSvc) {
+    releasePen();
+    fPenSvc->setProperty("displayUUID", uuid);
+  }
   if (needPublish) {
     publishNative(true);
   } else if (changed) {
@@ -2058,6 +2226,10 @@ int PianoTouch::republishNative(const char *uuid)
   fNativeEventService = nullptr;
   strlcpy(fNativeUuid, uuid, sizeof fNativeUuid);
   fNativeUuidSource = "uuid=";
+  if (gArgs.stylus == 1) {
+    __atomic_store_n(&fPenUuidDirty, true, __ATOMIC_RELEASE);
+    fWake.kick();
+  }
   IOLockUnlock(fScreenLock);
   OSSafeReleaseNULL(oldEv);
   fNativeUuidOnService = -1;
@@ -2415,6 +2587,10 @@ bool PianoTouch::restart(const MatrixConfig &mc, bool forceDownload)
 
 void PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
 {
+  if (fPenSvc && (s == PowerStep::suspend || s == PowerStep::mute)) {
+    releasePen();
+    gPenBle.write({}, now);
+  }
   switch (s) {
   case PowerStep::none:
     return;
@@ -2453,6 +2629,104 @@ void PianoTouch::powerStep(PowerStep s, const MatrixConfig &mc, uint64_t now)
 }
 
 // ------------------------------------------------------------------------------------------------------------- step 7
+// The frame worker is the only producer. stop() closes the admission gate
+// before waking it, then drains its lifetime pin before stopping the provider.
+void PianoTouch::publishPen()
+{
+  auto *service = OSTypeAlloc(TouchPenService);
+  if (!service) return;
+  char uuid[sizeof fNativeUuid]{};
+  if (fScreenLock) {
+    IOLockLock(fScreenLock);
+    strlcpy(uuid, fNativeUuid, sizeof uuid);
+    IOLockUnlock(fScreenLock);
+  }
+  if (!service->configure(uuid) || !service->attach(this)) {
+    service->release();
+    return;
+  }
+  if (!service->start(this)) {
+    service->detach(this);
+    service->release();
+    return;
+  }
+  fPenSvc = service;
+  registerPenBle();
+}
+
+void PianoTouch::releasePen()
+{
+  if (!fPen.last.inRange || !fPenSvc) return;
+  const auto up = touchpen::release(fPen.last);
+  if (fPenSvc->emitPen(up)) fPen.last = up;
+}
+
+void PianoTouch::closePen()
+{
+  if (!fPenSvc) return;
+  releasePen();
+  unregisterPenBle();
+  fPenSvc->stop(this);
+  fPenSvc->detach(this);
+  OSSafeReleaseNULL(fPenSvc);
+}
+
+void PianoTouch::free()
+{
+  closePen();  // the worker retains its provider until after closePen()
+  // Only the extra lock for pen-only display follow belongs to this path.
+  if (gArgs.stylus == 1 && !gArgs.native && fScreenLock) IOLockFree(fScreenLock);
+  IOService::free();
+}
+
+void PianoTouch::pollPen(uint64_t now)
+{
+  if (!fPen.last.inRange) return;
+  if (fPen.expired(now) || !fPower.reporting() || fCover.closed() || inputQuiescing()) {
+    releasePen();
+    return;
+  }
+  // Respond to a disconnect or a button edge even between SPI reports.
+  auto e = fPen.last;
+  touchpen::attributes(e, gPenBle.read(now));
+  if ((e.buttons != fPen.last.buttons || e.pressure != fPen.last.pressure) && fPenSvc->emitPen(e))
+    fPen.last = e;  // never refresh lastPoint from BLE
+}
+
+FrameResult PianoTouch::penFrame(const uint8_t *packet, uint32_t payload)
+{
+  nt36532e::stylus::SolverConfig cfg{};
+  cfg.flipY = fPanel == kPanelBoe || fPanel == kPanelCsot;
+  nt36532e::stylus::StylusSolution sol{};
+  if (!nt36532e::stylus::solveStylus({packet, payload}, cfg, fPenScratch, sol)) {
+    if (fPenSvc)
+      fPen.liftWithoutPoint(sol.frameValid, sol.tipDown, [this](const touchpen::Event &up) { return fPenSvc->emitPen(up); });
+    return sol.frameValid ? FrameResult::usable : FrameResult::invalid;
+  }
+  if (!fPenSvc || !fPower.reporting() || fCover.closed() || inputQuiescing() || __atomic_load_n(&fStopping, __ATOMIC_ACQUIRE))
+    return FrameResult::usable;
+  const auto now = nowMs();
+  if (gArgs.rotate) {
+    const auto was = fRotation.shown;
+    if (pat_latch(&fRotation, 1) != was) setProperty(PAT_PROPERTY, uint64_t(fRotation.shown), 32);
+  }
+  const auto bounds = gPenBle.display(fRotation.shown);
+  const auto &last = fPen.last;
+  if (last.inRange && (fPen.expired(now) || last.rotation != fRotation.shown ||
+      last.bounds.width != bounds.width || last.bounds.height != bounds.height)) {
+    releasePen();  // never drag across coordinate spaces
+    if (last.inRange) return FrameResult::usable;
+  }
+  if (!last.inRange) lost(now);  // cancel native, MT and pointer exactly once on entry
+  const auto event = touchpen::sample(sol.pen, sol.tipDown, fRotation.shown, bounds, gPenBle.read(now),
+                                 sol.tip.xQ8 - sol.pen.point.x * 256, sol.tip.yQ8 - sol.pen.point.y * 256);
+  if (fPenSvc->emitPen(event)) {
+    fPen.last = event;
+    fPen.lastPoint = now;
+  }
+  return FrameResult::usable;
+}
+
 FrameResult PianoTouch::frame(uint32_t readUs, const MatrixConfig &mc)
 {
   const uint32_t len = frameBytes(fChip);
@@ -2495,7 +2769,8 @@ FrameResult PianoTouch::frame(uint32_t readUs, const MatrixConfig &mc)
   } else {
     ++fInconsistent;
   }
-  if (fShown < 3 || (gArgs.trace && fShown < 40) || (sum <= 0 && fBad + fInconsistent <= 5)) {
+  const bool penPacket = gArgs.stylus == 1 && f.type == stylus::kStylusFrameType;
+  if (!penPacket && (fShown < 3 || (gArgs.trace && fShown < 40) || (sum <= 0 && fBad + fInconsistent <= 5))) {
     ++fShown;
     char t[64], p[64];
     note("frame %u (%u bytes, read %u us): transport %s; packet %s: marker %#04x counter %u frame %u scan %u type %u rows %u cols %u "
@@ -2503,7 +2778,7 @@ FrameResult PianoTouch::frame(uint32_t readUs, const MatrixConfig &mc)
          fReads, len, readUs, hex(fFrame + 1, 8, t, sizeof t), hex(packet, 8, p, sizeof p), f.marker, f.counter, f.frameNo, f.scanMode,
          f.type, f.rows, f.cols, le32(packet + 8), sum > 0 ? "ok" : sum == 0 ? "BAD" : "INCONSISTENT");
   }
-  if (gArgs.stylus) stylusTelemetry(packet, fChip.payload);   // telemetry only: no fall-through change
+  if (gArgs.stylus && (!penPacket || !gStylus.summaries)) stylusTelemetry(packet, fChip.payload);
   if (sum <= 0) return FrameResult::invalid;
   if (fSequence.duplicate(f.counter)) {
     ++fStale;
@@ -2514,6 +2789,19 @@ FrameResult PianoTouch::frame(uint32_t readUs, const MatrixConfig &mc)
   if (!candidate.accept(f.counter, gaps)) {
     ++fStale;
     return FrameResult::invalid;
+  }
+  if (penPacket) {
+    const auto result = penFrame(packet, fChip.payload);
+    if (result == FrameResult::usable) {
+      fSequence = candidate;
+      fGaps += gaps;
+    }
+    return result;  // the embedded hand quarter is not a full contact snapshot
+  }
+  if (fPen.last.inRange) {
+    fSequence = candidate;
+    fGaps += gaps;
+    return FrameResult::usable;
   }
   const Feed feed = matrixFeed(*fMatrix, packet, fChip.payload, trackerLive(fTracker) != 0 || fRearm.waiting);
   if (feed == Feed::skipped || feed == Feed::badChecksum) return FrameResult::invalid;
@@ -2530,7 +2818,7 @@ FrameResult PianoTouch::frame(uint32_t readUs, const MatrixConfig &mc)
     fRearm.relearn(*fMatrix, mc);
     return FrameResult::usable;
   }
-  if (!fRearm.report(fMatrix->pointCount)) return FrameResult::usable;
+  if (!fPen.forwardTouches(fRearm, fMatrix->pointCount)) return FrameResult::usable;
   fRearm.filterSlides(*fMatrix, fTracker);
   const uint64_t now = fLastReadMs;
   fStall.decoded(now, fMatrix->pointCount);
@@ -2628,7 +2916,7 @@ void PianoTouch::serve()
   if (!fCover.start([](void *ctx) { static_cast<PianoTouch *>(ctx)->displayKick(); }, this))
     note("cannot watch PianoKeyboard hall sensor");
   fPower.followDisplay = gArgs.display != 0;
-  const bool watchUuid = gArgs.native && gArgs.level >= 2 && fScreenLock && !gArgs.nativeUuid[0];
+  const bool watchUuid = (gArgs.native || fPenSvc) && gArgs.level >= 2 && fScreenLock && !gArgs.nativeUuid[0];
   if (fPower.followDisplay || watchUuid) {
     sm8750display::Follow::PublishedCallback onPublished = watchUuid
         ? +[](void *context, IOService *display) {
@@ -2659,6 +2947,7 @@ void PianoTouch::serve()
     uint64_t now = nowMs();
     const uint32_t panelWakeSeen = fWake.now();
     if (__atomic_load_n(&fStopping, __ATOMIC_ACQUIRE)) return;
+    if (fPen.last.inRange) pollPen(now);
     const PanelPark::State hold = fPanelPark.state();
     if (hold != PanelPark::released) {
       resetStorm(now);
@@ -2687,11 +2976,13 @@ void PianoTouch::serve()
     if (step == PowerStep::suspend || step == PowerStep::resume || step == PowerStep::unmute) continue;
     flushReleases();
     if (__atomic_load_n(&fNativeWant, __ATOMIC_RELAXED) >= 0 || __atomic_load_n(&fAxesWant, __ATOMIC_RELAXED) >= 0) {
+      if (fPen.last.inRange) releasePen();
       IOLockLock(fScreenLock);
       nativeSwitch();
       IOLockUnlock(fScreenLock);
     }
     if (fRecovery.due(now, fPower.reporting())) {
+      if (fPen.last.inRange) releasePen();
       resetStorm(now);
       lost(now);
       burst(now, false, true);
@@ -2707,6 +2998,14 @@ void PianoTouch::serve()
       continue;
     }
     if (fDisplayUuidLatch.hasPending()) syncDisplayUuid();
+    if (fPenSvc && __atomic_exchange_n(&fPenUuidDirty, false, __ATOMIC_ACQ_REL)) {
+      char uuid[sizeof fNativeUuid];
+      IOLockLock(fScreenLock);
+      strlcpy(uuid, fNativeUuid, sizeof uuid);
+      IOLockUnlock(fScreenLock);
+      releasePen();
+      fPenSvc->setProperty("displayUUID", uuid);
+    }
     now = nowMs();
     if (fFramesStopped) {   // wait for the retry deadline or a power transition
       const uint32_t seen = fWake.now();
@@ -2714,7 +3013,7 @@ void PianoTouch::serve()
       continue;
     }
     // A script to play (piano-touch-inject=1, test only): its frames instead of the panel's until it ends.
-    if (__atomic_load_n(&fInjectPending, __ATOMIC_ACQUIRE)) {
+    if (!fPen.last.inRange && __atomic_load_n(&fInjectPending, __ATOMIC_ACQUIRE)) {
       playInject(mc);
       resetStorm(nowMs());
       continue;
@@ -2866,7 +3165,7 @@ void PianoTouch::serve()
     // learning counts as busy only until the controller is quiet: then it announces a frame every ~1.5 s. An active controller
     // (edges within kQuietMs) is busy too: it scans on without waiting for reads, and a late read tears its frame (TouchPace.h paceBusy).
     const bool learning = !fMatrix->haveReference && !(fIrqArmed && fQuiet.quiet);
-    const bool busy = paceBusy(liveContact(), learning, fRecovery.watchdog, fIrqArmed, fQuiet);
+    const bool busy = paceBusy(liveContact() || fPen.last.inRange, learning, fRecovery.watchdog, fIrqArmed, fQuiet);
     burst(nowMs(), busy && !stormWait);
     rest = paced && pace.idle(nowMs(), busy);
     if (stormWait) {
@@ -3094,6 +3393,39 @@ void registerOid(struct sysctl_oid &oid, const char *name, int kind, int (*handl
   oid.oid_version = SYSCTL_OID_VERSION;
   oid.oid_refcnt = 0;
   sysctl_register_oid(&oid);
+}
+
+// A write-only snapshot, never a pointer to the worker. Reject oversized or
+// partially parsed messages, including an embedded string terminator.
+struct sysctl_oid gOidPenBle;
+static int sysctlPenBle(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  if (callerPrivilege(current_task()) != CallerPrivilege::Root) return EPERM;
+  char input[14];
+  const size_t length = req->newlen;
+  if (!req->newptr || !length || length > sizeof input) return EINVAL;
+  if (int rc = SYSCTL_IN(req, input, length)) return rc;
+  if (input[0] == 'd') {
+    touchpen::Display display{};
+    if (!touchpen::parseDisplay(input, length, display)) return EINVAL;
+    return gPenBle.resize(display) ? 0 : ENXIO;
+  }
+  touchpen::Ble ble;
+  if (!touchpen::parseBle(input, length, ble)) return EINVAL;
+  return gPenBle.write(ble, nowMs()) ? 0 : ENXIO;
+}
+
+void registerPenBle()
+{
+  gPenBle.enable();
+  registerOid(gOidPenBle, "piano_stylus_ble", int(CTLTYPE_STRING | CTLFLAG_WR | CTLFLAG_LOCKED | CTLFLAG_OID2),
+              sysctlPenBle, "Root only: pressure 0..16383, buttons 0..3, connected 0..1 or d=W H");
+}
+
+void unregisterPenBle()
+{
+  gPenBle.disable();
+  sysctl_unregister_oid(&gOidPenBle);
 }
 
 void registerTouchSysctls(PianoTouch *t)
