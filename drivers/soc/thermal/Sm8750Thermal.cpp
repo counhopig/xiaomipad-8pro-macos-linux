@@ -58,7 +58,7 @@ int config SYSCTL_HANDLER_ARGS;
 SYSCTL_NODE_MANUAL(_kern, OID_AUTO, piano_cpu, CTLFLAG_RW, 0, "CPU frequency policy");
 #define CPU_CTL(name, ptr, description) \
     SYSCTL_OID_MANUAL(_kern_piano_cpu, OID_AUTO, name, CTLTYPE_INT|CTLFLAG_RW|CTLFLAG_LOCKED, ptr, 0, config, "I", description)
-CPU_CTL(boot_cap_sec, &bootCapSec, "Boot ceiling until this uptime in seconds (0 disables, maximum 120)");
+CPU_CTL(boot_cap_sec, &bootCapSec, "Boot ceiling until this uptime in seconds (0 disables, maximum 180)");
 CPU_CTL(mode, &cpuMode, "0 boot, 1 fixed, 2 schedutil governor");
 CPU_CTL(all_clusters, &allClusters, "Allow utility/background thread groups on all CPU clusters");
 CPU_CTL(fixed0_khz, &fixed0, "Domain 0 fixed kHz; 0 firmware maximum");

@@ -51,9 +51,9 @@ constexpr uint32_t inputBoostTargetKhz(unsigned domain)
 // the efficiency knee of the firmware's energy model, the same one the input boost floor above stops at.
 constexpr uint32_t kLowPowerCapKhz = 2400000;
 
-// Cover the reported 20-45 s startup load. Bound overrides to two minutes of kernel uptime.
-constexpr int kBootCapSec = 45;
-constexpr int kMaxBootCapSec = 120;
+// Cover the measured 82.8 s desktop startup. Bound overrides to three minutes of kernel uptime.
+constexpr int kBootCapSec = 90;
+constexpr int kMaxBootCapSec = 180;
 constexpr int bootSeconds(int64_t sec)
 {
   return sec < 0 ? kBootCapSec : sec > kMaxBootCapSec ? kMaxBootCapSec : static_cast<int>(sec);

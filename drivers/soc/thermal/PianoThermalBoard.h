@@ -19,7 +19,8 @@ struct Trip { int milliC, hystMilliC; };
 constexpr Trip tsensHot{120000, 5000}, cpuPassive{118000, 8000}, gpuPassive{105000, 5000};
 constexpr Trip xoPassive0{88000, 8000}, xoPassive1{90000, 10000}, xoHot{100000, 0};
 constexpr int criticalMilliC = 125000;
-// Local policy for the observed 102 C startup peak. Trim turbo 12 C earlier with the CPU trip's hysteresis.
+// Local policy for the 103.9 C startup peak. Skip the turbo ramp 4 C above the soft trip.
+constexpr int cpuSoftFastMilliC = 94000;
 constexpr Trip cpuSoftPassive{90000, cpuPassive.hystMilliC};
 // polling-delay-passive: sm8750-piano.dts cpu-*-*-thermal and xo-thermal, stock vendor_boot DTB gpuss-0..7.
 constexpr unsigned cpuPollMs = 250, gpuPollMs = 4, xoPollMs = 5000;

@@ -15,8 +15,8 @@ CPU/GPU/DDR thermal governor, SCMI cpufreq controller, and PMIC/TSENS monitoring
 
 - `kern.piano_cpu.mode` (`cpuMode`) defaults to `2` (`0..2`).
 - `kern.piano_cpu.all_clusters` (`allClusters`) defaults to `0` (`0` restricts utility/background groups to the 6-core cluster; `1` allows all clusters).
-- `sm8750-boot-cap-sec` sets the initial `kern.piano_cpu.boot_cap_sec` (default 45 seconds of kernel uptime, maximum 120, zero disables). From attach until expiry, Perf and Prime are capped at 2400000 and 2438400 kHz. The 100 ms poll applies changes. IORegistry exposes `attach-uptime-ms` and `boot-cap-active`.
-- CPU sensors trim one turbo level per rising 250 ms sample from 90 °C, bounded at those same levels. Below 82 °C this vote clears. The 118 °C passive trip retains the full range. Only thermal votes affect `cpu-speed-limit` and thermal pressure.
+- `sm8750-boot-cap-sec` sets the initial `kern.piano_cpu.boot_cap_sec` (default 90 seconds of kernel uptime, maximum 180, zero disables). The boot argument is read as a signed 64-bit value. Negative arguments select the default, while negative sysctl writes are rejected. Both clamp larger values to 180. From attach until expiry, Perf and Prime are capped at 2400000 and 2438400 kHz. The 100 ms poll applies changes. IORegistry exposes `attach-uptime-ms` and `boot-cap-active`.
+- CPU sensors trim one turbo level per rising 250 ms sample from 90 °C to below 94 °C. At 94 °C up to but excluding 118 °C, the first evaluation caps the cluster at its efficiency knee (Perf state 5, Prime state 9 on the 16-level tables). This soft vote alone reports Fair. Falling samples below 94 °C relax one step at a time. Below 82 °C the trip clears and any remaining steps unwind one per poll, even at a steady temperature. The 118 °C passive trip retains the full range. Only thermal votes affect `cpu-speed-limit` and thermal pressure.
 - Zero `fixed0_khz` or `fixed1_khz` in fixed mode requests maximum subject to ceilings. Zero `cap0_khz` or `cap1_khz` adds no user ceiling.
 
 ## Key Files

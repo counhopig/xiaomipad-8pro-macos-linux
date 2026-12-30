@@ -63,10 +63,14 @@ struct Zone {
     int temperature = 0, lastTemperature = 0;
     uint64_t nextPollMs = 0;
 
-    bool anyPassiveReached() const
+    bool needsPoll() const
     {
-        for (unsigned i = 0; i < passiveCount; ++i)
+        for (unsigned i = 0; i < passiveCount; ++i) {
             if (passiveState[i].reached) return true;
+            // Finish unwinding a bounded vote even after its trip clears.
+            for (const Instance &in : instances[i])
+                if (in.upper != UINT8_MAX && in.target > 0) return true;
+        }
         return false;
     }
     bool crossing(int milliC) const
@@ -122,7 +126,7 @@ public:
     // a reading is not sampled and keeps its state, as thermal_zone_recheck does.
     bool sample(Zone &zone, int milliC, uint64_t nowMs)
     {
-        const bool polled = zone.anyPassiveReached() && nowMs >= zone.nextPollMs;
+        const bool polled = zone.needsPoll() && nowMs >= zone.nextPollMs;
         if (zone.seen && !polled && !zone.crossing(milliC)) return false;
         zone.lastTemperature = zone.seen ? zone.temperature : INT32_MIN;   // THERMAL_TEMP_INIT
         zone.temperature = milliC;
@@ -140,7 +144,12 @@ public:
                 // and neither a sibling nor a deeper hardware vote should accelerate the ramp.
                 if (in.upper != UINT8_MAX) {
                     const unsigned cur = in.target > 0 ? unsigned(in.target) : 0;
-                    in.target = stepWiseTarget(in, cur, in.upper, trend, throttle);
+                    if (milliC >= piano::cpuSoftFastMilliC && milliC < piano::cpuPassive.milliC)
+                        in.target = in.upper;
+                    else if (!throttle)
+                        in.target = cur > 1 ? int(cur) - 1 : kNoTarget;
+                    else
+                        in.target = stepWiseTarget(in, cur, in.upper, trend, throttle);
                 } else {
                     in.target = stepWiseTarget(in, d.state, d.maxState, trend, throttle);
                 }
@@ -148,7 +157,7 @@ public:
             }
         }
         for (unsigned d = 0; d < kCdevs; ++d) update(d);
-        if (zone.anyPassiveReached())
+        if (zone.needsPoll())
             zone.nextPollMs = polled && zone.nextPollMs + zone.pollMs > nowMs ? zone.nextPollMs + zone.pollMs
                                                                               : nowMs + zone.pollMs;
         return true;
