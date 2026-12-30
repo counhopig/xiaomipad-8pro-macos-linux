@@ -37,6 +37,8 @@ inline bool isMatrix(const llvm::Type *t) {
 
 inline bool isBfloat(const llvm::Type *t) { return t->getScalarType()->isBFloatTy(); }
 
+constexpr unsigned atomicAccess = ACCESS_COHERENT | ACCESS_ATOMIC;
+
 enum AddressSpace { Private = 0, Device = 1, Constant = 2, Threadgroup = 3, Imageblock = 4, RayData = 5, ObjectData = 6, Resources = 8 };
 
 // An integer that is known, though the front end left it to functions without arguments.
@@ -117,6 +119,14 @@ public:
     void store(nir_deref_instr *, llvm::Type *, const Value &, unsigned access);
     void copy(const llvm::Value *to, const llvm::Value *from, const llvm::Value *bytes, unsigned toAlign, unsigned fromAlign, bool overlapping);
     void fill(const llvm::Value *to, nir_def *byte, const llvm::Value *bytes, unsigned align);
+    // Atomic operations on a cell of memory, all of which return what it held: one that makes a new value of that and x, and one that puts
+    // next in the place of what is expected.
+    nir_deref_instr *atomicCell(const llvm::Value *pointer, llvm::Type *, unsigned align = 0);
+    nir_def *change(const llvm::Value *cell, llvm::Type *, llvm::AtomicRMWInst::BinOp, nir_def *x, llvm::AtomicOrdering = llvm::AtomicOrdering::Monotonic, unsigned access = atomicAccess);
+    nir_def *exchange(const llvm::Value *cell, llvm::Type *, nir_def *expected, nir_def *next, llvm::AtomicOrdering = llvm::AtomicOrdering::Monotonic, unsigned access = atomicAccess);
+    Value ordered(llvm::AtomicOrdering, nir_variable_mode, llvm::function_ref<Value()> access);     // the access to that memory, among all others
+    // An atomic operation that is a loop around an exchange, which would keep a helper thread, whose exchanges do nothing, for ever.
+    nir_def *unlessHelper(unsigned bits, llvm::function_ref<nir_def *()> loop);
 
     // stage_io.cpp
     nir_def *heapSlot(const llvm::Value *resource) { return nir_unpack_64_2x32_split_x(&b, def(resource)); }

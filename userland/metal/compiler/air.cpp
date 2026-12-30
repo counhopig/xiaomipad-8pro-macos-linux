@@ -203,7 +203,7 @@ static void readInterface(const llvm::MDNode *node, llvm::Function *function, st
     }
 }
 
-EntryPoint readEntryPoint(llvm::Module &module) {
+EntryPoint readEntryPoint(llvm::Module &module, std::string &called) {
     EntryPoint entry;
     const llvm::MDNode *found = nullptr;
     static constexpr std::pair<const char *, shader::Stage> lists[] = {
@@ -218,6 +218,7 @@ EntryPoint readEntryPoint(llvm::Module &module) {
     if (!found) throw Refusal("The module has no function of a stage");
     entry.function = definedBy(found);
     if (!entry.function) throw Refusal("The entry point has no body");
+    called = entry.function->getName();
     readInterface(found, entry.function, entry.outputs, entry.inputs);
     for (auto &operand : nodeOf(operandOf(found, 2))->operands())
         if (auto *input = nodeOf(operand); keyOf(operandOf(input, 1)) == "mesh") entry.mesh = readMeshType(nodeOf(operandOf(input, 2)));

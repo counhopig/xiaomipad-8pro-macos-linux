@@ -65,6 +65,8 @@ nir_def *convertFloat(nir_builder *b, nir_def *x, const llvm::Type *from, const 
     return to->getScalarType()->isHalfTy() && x->bit_size == 32 ? nir_f2f16_rtne(b, x) : nir_f2fN(b, x, to->getScalarSizeInBits());
 }
 
+nir_def *isHelper(nir_builder *b) { return b->shader->info.stage == MESA_SHADER_FRAGMENT ? nir_is_helper_invocation(b, 1) : nir_imm_false(b); }
+
 nir_def *fmod(nir_builder *b, nir_def *x, nir_def *y, const llvm::Type *t) {
     if (isBfloat(t)) return precise::bfloatRemainder(b, x, y);
     return t->getScalarType()->isHalfTy() ? precise::halfRemainder(b, x, y) : nir_frem(b, x, y);
@@ -330,7 +332,6 @@ template <Arithmetic function, bool moves = false> Value arithmetic(const Call &
 // ---- threads that run together
 
 nir_def *lane(nir_builder *b) { return nir_load_subgroup_invocation(b); }
-nir_def *isHelper(nir_builder *b) { return b->shader->info.stage == MESA_SHADER_FRAGMENT ? nir_is_helper_invocation(b, 1) : nir_imm_false(b); }
 nir_def *ballot(nir_builder *b, nir_def *x) { return nir_u2u64(b, nir_channel(b, nir_ballot(b, 4, 32, x), 0)); }
 // Without a simdgroup to be told of, the wave has more lanes than a word of the ballot.
 nir_def *quadBallot(nir_builder *b, nir_def *x) {
@@ -436,36 +437,31 @@ Value fenceTexture(const Call &c) {
     return {};
 }
 
-// atomic.<global|local>.<operation>[.<sign>].<type>
+// atomic.<global|local>.<operation>[.<sign>].<type>, of which Metal knows no other order than the relaxed one
 Value atomic(const Call &c) {
-    static const std::unordered_map<std::string_view, nir_atomic_op> operations = {
-        {"add.u", nir_atomic_op_iadd}, {"add.s", nir_atomic_op_iadd}, {"sub.u", nir_atomic_op_iadd}, {"sub.s", nir_atomic_op_iadd}, {"min.s", nir_atomic_op_imin},
-        {"min.u", nir_atomic_op_umin}, {"max.s", nir_atomic_op_imax}, {"max.u", nir_atomic_op_umax}, {"and.u", nir_atomic_op_iand}, {"and.s", nir_atomic_op_iand},
-        {"or.u", nir_atomic_op_ior}, {"or.s", nir_atomic_op_ior}, {"xor.u", nir_atomic_op_ixor}, {"xor.s", nir_atomic_op_ixor}, {"xchg", nir_atomic_op_xchg},
-        {"add", nir_atomic_op_fadd}, {"sub", nir_atomic_op_fadd}, {"min", nir_atomic_op_fmin}, {"max", nir_atomic_op_fmax}};
+    using Change = llvm::AtomicRMWInst;
+    static const std::unordered_map<std::string_view, Change::BinOp> changes = {
+        {"add.u", Change::Add}, {"add.s", Change::Add}, {"sub.u", Change::Sub}, {"sub.s", Change::Sub}, {"min.s", Change::Min}, {"min.u", Change::UMin}, {"max.s", Change::Max},
+        {"max.u", Change::UMax}, {"and.u", Change::And}, {"and.s", Change::And}, {"or.u", Change::Or}, {"or.s", Change::Or}, {"xor.u", Change::Xor}, {"xor.s", Change::Xor},
+        {"xchg", Change::Xchg}, {"add", Change::FAdd}, {"sub", Change::FSub}, {"min", Change::FMin}, {"max", Change::FMax}};
     auto [memory, rest] = c.name.drop_front(strlen("atomic.")).split('.');
     auto operation = rest.rsplit('.').first;
     if (memory != "global" && memory != "local") c.refuse();
-    auto *b = c.b();
+    auto *pointer = c.operand(0)->getType();
+    if (!pointer->isPointerTy() || pointer->getPointerAddressSpace() != (memory == "global" ? Device : Threadgroup))
+        c.refuse("does not match its atomic pointer's address space");
     auto *t = operation == "store" ? c.operand(1)->getType() : c.call.getType()->isVoidTy() ? c.operand(1)->getType() : c.call.getType();
-    const unsigned bits = t->getScalarSizeInBits();
-    if (bits != 32 && (bits != 64 || memory == "local")) c.refuse("needs an atomic operation that the GPU does not have");
-    auto *cell = c.t.deref(c.operand(0), t);
-    constexpr auto coherent = gl_access_qualifier(ACCESS_COHERENT | ACCESS_ATOMIC);
-    if (operation == "load") return c.t.load(cell, t, coherent);
-    if (operation == "store") return c.t.store(cell, t, c.t.get(c.operand(1)), coherent), Value{};
+    if (operation == "load") return c.t.load(c.t.atomicCell(c.operand(0), t), t, atomicAccess);
+    if (operation == "store") return c.t.store(c.t.atomicCell(c.operand(0), t), t, c.t.get(c.operand(1)), atomicAccess), Value{};
     if (operation == "cmpxchg.weak") {                 // returns the old value and also leaves it in the expected one
         auto *expected = c.t.deref(c.operand(1), t);
-        nir_def *old = nir_deref_atomic_swap(b, bits, &cell->def, nir_load_deref(b, expected), c.def(2), .access = coherent, .atomic_op = nir_atomic_op_cmpxchg);
-        nir_store_deref(b, expected, old, 1);
+        nir_def *old = c.t.exchange(c.operand(0), t, nir_load_deref(c.b(), expected), c.def(2));
+        nir_store_deref(c.b(), expected, old, 1);
         return {old};
     }
-    auto it = operations.find(std::string_view(operation));
-    if (it == operations.end()) c.refuse();
-    nir_def *x = c.def(1);
-    if (operation.starts_with("sub")) x = t->isFloatTy() ? nir_fneg(b, x) : nir_ineg(b, x);
-    auto change = [&] { return nir_deref_atomic(b, bits, &cell->def, x, .access = coherent, .atomic_op = it->second); };
-    return {bits == 64 ? c.atomic64(change) : change()};
+    auto it = changes.find(std::string_view(operation));
+    if (it == changes.end()) c.refuse();
+    return {c.t.change(c.operand(0), t, it->second, c.def(1))};
 }
 
 // load.device_coherent.<type>.<pointer>, load.system_coherent.volatile...
@@ -889,10 +885,6 @@ Emit find(StringRef name) {
 }
 
 }  // namespace
-
-nir_def *Call::atomic64(llvm::function_ref<nir_def *()> then) const {
-    return t.choose(nir_inot(b(), isHelper(b())), then, nir_imm_int64(b(), 0));
-}
 
 Value emitBuiltin(Translator &t, const llvm::CallInst &call, StringRef name) {
     StringRef bare = name;

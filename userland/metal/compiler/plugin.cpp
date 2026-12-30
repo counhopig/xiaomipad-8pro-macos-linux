@@ -2,7 +2,9 @@
 // The four functions Metal's compiler service calls. They run in its sandbox, one compiler per connection, on several threads.
 #include "compiler.h"
 
+#include <algorithm>
 #include <cstring>
+#include <syslog.h>
 
 #define EXPORT extern "C" __attribute__((visibility("default")))
 
@@ -33,16 +35,22 @@ EXPORT int MTLCompilerBuildRequestWithSerializedBitcode(void *opaque, const void
     auto &plugin = *static_cast<Plugin *>(opaque);
     *binary = *statistics = *compileTime = nullptr;
     *binarySize = *statisticsSize = *compileTimeSize = 0;
-    shader::CompileKey key;
-    if (!plugin.compiler) return *error = plugin.error.c_str(), 1;
-    if (keySize < sizeof key) return *error = "The shader key is of another version of the driver", 1;
-    memcpy(&key, keyBytes, sizeof key);
-    const std::span libraries = std::span(static_cast<const uint8_t *>(keyBytes), keySize).subspan(sizeof key);
-    auto result = plugin.compiler->compile({static_cast<const uint8_t *>(bitcode), bitcodeSize}, key, libraries);
-    if (auto *why = std::get_if<std::string>(&result)) {
-        plugin.error = std::move(*why);
+    shader::CompileKey key{};
+    if (keySize) memcpy(&key, keyBytes, std::min(keySize, sizeof key));
+    std::string name;
+    // Also into the system's log, as many applications keep the error to themselves.
+    auto refuse = [&](std::string why) {
+        static constexpr const char *stages[] = {"vertex", "fragment", "kernel", "object", "mesh"};
+        const auto stage = size_t(key.stage);
+        syslog(LOG_ERR, "Adreno Metal: refused: %s function %s: %s", stage < std::size(stages) ? stages[stage] : "unknown", name.empty() ? "without a name" : name.c_str(), why.c_str());
+        plugin.error = std::move(why);
         return *error = plugin.error.c_str(), 1;
-    }
+    };
+    if (!plugin.compiler) return refuse(plugin.error);
+    if (keySize < sizeof key) return refuse("The shader key is of another version of the driver");
+    const std::span libraries = std::span(static_cast<const uint8_t *>(keyBytes), keySize).subspan(sizeof key);
+    auto result = plugin.compiler->compile({static_cast<const uint8_t *>(bitcode), bitcodeSize}, key, libraries, name);
+    if (auto *why = std::get_if<std::string>(&result)) return refuse(std::move(*why));
     plugin.reply = std::move(std::get<std::vector<uint8_t>>(result));
     *binary = plugin.reply.data();
     *binarySize = plugin.reply.size();

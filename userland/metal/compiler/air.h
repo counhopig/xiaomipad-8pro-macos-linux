@@ -80,7 +80,7 @@ struct EntryPoint {
 
 // LIBRARIES as they follow a shader::CompileKey. What a function takes from them is in the module.
 std::unique_ptr<llvm::Module> readModule(std::span<const uint8_t> bitcode, std::span<const uint8_t> libraries, llvm::LLVMContext &);
-EntryPoint readEntryPoint(llvm::Module &);
+EntryPoint readEntryPoint(llvm::Module &, std::string &name);         // whose name is left there also when it is refused
 uint32_t handleOf(const llvm::Function &);             // the low word of its shader::functionHandle
 bool samplesIntegers(llvm::StringRef function);
 

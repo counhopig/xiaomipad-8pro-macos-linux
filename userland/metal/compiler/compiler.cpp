@@ -87,10 +87,10 @@ std::unique_ptr<Compiler> Compiler::create(std::string &error) try {
 }
 
 std::variant<std::vector<uint8_t>, std::string> Compiler::compile(std::span<const uint8_t> bitcode, const shader::CompileKey &key,
-                                                                  std::span<const uint8_t> libraries) try {
+                                                                  std::span<const uint8_t> libraries, std::string &name) try {
     llvm::LLVMContext context;
     const auto module = readModule(bitcode, libraries, context);
-    const EntryPoint entry = readEntryPoint(*module);
+    const EntryPoint entry = readEntryPoint(*module, name);
     if (entry.stage != key.stage) return "The function is not of the stage its key names";
     if (key.codedTextures && key.stage != shader::Stage::Fragment && key.stage != shader::Stage::Compute)
         return "Textures of video or BGR10_XR are supported only in fragment functions and kernels";

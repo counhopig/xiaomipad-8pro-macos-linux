@@ -16,9 +16,6 @@ struct Call {
     nir_def *def(unsigned i) const { return t.def(operand(i)); }
     std::optional<uint64_t> constant(unsigned i) const;
     uint64_t immediate(unsigned i) const;              // refuses what is not constant
-    // The GPU's 64-bit atomics are exchanges alone. The others become a loop around one, which would keep a helper thread, whose exchanges
-    // do nothing, for ever.
-    nir_def *atomic64(llvm::function_ref<nir_def *()> then) const;
     [[noreturn]] void refuse(const std::string &why = "is not supported") const;
 };
 
@@ -29,6 +26,8 @@ nir_def *convertNumber(nir_builder *, nir_def *, char from, char to, unsigned bi
 nir_def *convertFloat(nir_builder *, nir_def *, const llvm::Type *from, const llvm::Type *to);        // bfloat is 16 bits of integer
 
 nir_def *fmod(nir_builder *, nir_def *x, nir_def *y, const llvm::Type *);        // x - y trunc(x / y), a bfloat as its bits
+
+nir_def *isHelper(nir_builder *);                      // whether the thread only helps a fragment's neighbours to their derivatives
 
 nir_def *srgbColour(nir_builder *, nir_def *, nir_def *(*curve)(nir_builder *, nir_def *));             // through the curve, but for alpha
 

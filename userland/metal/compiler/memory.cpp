@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Types, addresses, loads and stores. Everything is laid out as LLVM's data layout says, because functions reach the same bytes
 // through different types.
+#include "builtins.h"
 #include "translator.h"
 
 #include <llvm/Analysis/ValueTracking.h>
@@ -422,6 +423,69 @@ void Translator::fill(const llvm::Value *to, nir_def *byte, const llvm::Value *s
     repeat(known ? nir_imm_int(&b, pieces->getNumElements()) : nir_u2u32(&b, def(size)), [&](nir_def *n) { nir_store_deref(&b, element(&b, cells, n), value, ~0); });
 }
 
+// ---- atomic operations
+
+Value Translator::ordered(llvm::AtomicOrdering order, nir_variable_mode memory, llvm::function_ref<Value()> access) {
+    auto fence = [&](bool wanted, nir_memory_semantics semantics) {        // ir3 empties the cache of a core only for nir_var_mem_ssbo
+        if (wanted) nir_barrier(&b, .execution_scope = SCOPE_NONE, .memory_scope = memory == nir_var_mem_shared ? SCOPE_WORKGROUP : SCOPE_DEVICE, .memory_semantics = semantics,
+                                .memory_modes = nir_var_mem_global | nir_var_mem_ssbo | nir_var_mem_shared);
+    };
+    fence(llvm::isReleaseOrStronger(order), NIR_MEMORY_RELEASE);
+    Value result = access();
+    fence(llvm::isAcquireOrStronger(order), NIR_MEMORY_ACQUIRE);
+    return result;
+}
+
+nir_def *Translator::unlessHelper(unsigned bits, llvm::function_ref<nir_def *()> loop) { return choose(nir_inot(&b, isHelper(&b)), loop, nir_imm_zero(&b, 1, bits)); }
+
+nir_deref_instr *Translator::atomicCell(const llvm::Value *p, llvm::Type *t, unsigned align) {
+    // A constant buffer and some threadgroup storage also lower to a 64-bit global address.
+    const auto space = p->getType()->getPointerAddressSpace();
+    if (space == Constant) throw Refusal("An atomic operation on constant memory is not supported");
+    if (space == Resources) throw Refusal("An atomic operation on resource memory is not supported");
+    if (space == Private) throw Refusal("An atomic operation on memory that no other thread sees is not supported");
+    if (space != Device && space != Threadgroup) throw Refusal("An atomic operation in address space " + std::to_string(space) + " is not supported");
+    const auto memory = mode(p);
+    if (memory != nir_var_mem_global && memory != nir_var_mem_shared) throw Refusal("An atomic operation on private memory is not supported");
+    if (!t->isIntegerTy(32) && !t->isFloatTy() && !(t->isIntegerTy(64) && space == Device && memory == nir_var_mem_global))
+        throw Refusal("The GPU has no atomic operation on " + std::to_string(t->getScalarSizeInBits()) + " bits of " + (space == Threadgroup ? "threadgroup" : "device") + " memory");
+    return deref(p, t, align);
+}
+
+nir_def *Translator::change(const llvm::Value *p, llvm::Type *t, llvm::AtomicRMWInst::BinOp operation, nir_def *x, llvm::AtomicOrdering order, unsigned access) {
+    using Change = llvm::AtomicRMWInst;
+    auto *cell = atomicCell(p, t);
+    nir_atomic_op op;
+    switch (operation) {
+    case Change::Xchg: op = nir_atomic_op_xchg; break;
+    case Change::Sub: x = nir_ineg(&b, x); [[fallthrough]];
+    case Change::Add: op = nir_atomic_op_iadd; break;
+    case Change::And: op = nir_atomic_op_iand; break;
+    case Change::Or: op = nir_atomic_op_ior; break;
+    case Change::Xor: op = nir_atomic_op_ixor; break;
+    case Change::Min: op = nir_atomic_op_imin; break;
+    case Change::Max: op = nir_atomic_op_imax; break;
+    case Change::UMin: op = nir_atomic_op_umin; break;
+    case Change::UMax: op = nir_atomic_op_umax; break;
+    case Change::FSub: x = nir_fneg(&b, x); [[fallthrough]];
+    case Change::FAdd: op = nir_atomic_op_fadd; break;
+    case Change::FMin: op = nir_atomic_op_fmin; break;
+    case Change::FMax: op = nir_atomic_op_fmax; break;
+    default: throw Refusal("The atomic operation " + Change::getOperationName(operation).str() + " is not supported");
+    }
+    auto once = [&] { return nir_deref_atomic(&b, x->bit_size, &cell->def, x, .access = gl_access_qualifier(access), .atomic_op = op); };
+    // Of 64 bits the GPU has exchanges alone, and of floats too.
+    const bool loops = op != nir_atomic_op_xchg && (x->bit_size == 64 || nir_atomic_op_type(op) == nir_type_float);
+    return ordered(order, cell->modes, [&] { return Value{loops ? unlessHelper(x->bit_size, once) : once()}; }).def;
+}
+
+nir_def *Translator::exchange(const llvm::Value *p, llvm::Type *t, nir_def *expected, nir_def *next, llvm::AtomicOrdering order, unsigned access) {
+    auto *cell = atomicCell(p, t);
+    return ordered(order, cell->modes, [&] {
+        return Value{nir_deref_atomic_swap(&b, next->bit_size, &cell->def, expected, next, .access = gl_access_qualifier(access), .atomic_op = nir_atomic_op_cmpxchg)};
+    }).def;
+}
+
 // ---- lowering
 
 namespace {
@@ -468,7 +532,7 @@ void separateAddressed(nir_shader *shader, nir_function_impl *impl) {
 bool retryFloatAtomics(nir_builder *b, nir_intrinsic_instr *atomic, void *) {
     if (atomic->intrinsic != nir_intrinsic_deref_atomic || nir_atomic_op_type(nir_intrinsic_atomic_op(atomic)) != nir_type_float) return false;
     b->cursor = nir_before_instr(&atomic->instr);
-    b->fp_math_ctrl = nir_fp_exact;
+    b->fp_math_ctrl = nir_fp_exact | nir_fp_preserve_sz_inf_nan;
     auto *cell = nir_src_as_deref(atomic->src[0]);
     const auto access = nir_intrinsic_access(atomic);
     auto *seen = nir_local_variable_create(b->impl, glsl_float_type(), "seen");

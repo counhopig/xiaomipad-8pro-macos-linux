@@ -456,7 +456,7 @@ Value atomic(const Call &c) {
     auto change = [&] {
         return nir_image_heap_atomic(b, bits, i.slot, i.coordinate, zero, value, .image_dim = i.dim, .image_array = i.array, .format = format, .access = access, .atomic_op = *op);
     };
-    if (bits == 64) return c.atomic64(change), Value{};
+    if (bits == 64) return c.t.unlessHelper(bits, change), Value{};
     return {nir_vec4(b, change(), zero, zero, nir_imm_int(b, 1))};
 }
 

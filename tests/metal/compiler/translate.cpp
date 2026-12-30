@@ -52,11 +52,12 @@ extern "C" __attribute__((visibility("default"))) int64_t translate(const void *
     static std::string problem;
     static auto whole = compiler::Compiler::create(problem);
     const std::span function(static_cast<const uint8_t *>(bitcode), size), more(static_cast<const uint8_t *>(libraries), libraryBytes);
-    auto code = whole->compile(function, *key, more);
+    std::string name;
+    auto code = whole->compile(function, *key, more, name);
     if (auto *why = std::get_if<std::string>(&code)) throw compiler::Refusal(*why);
     llvm::LLVMContext context;
     const auto module = compiler::readModule(function, more, context);
-    const auto entry = compiler::readEntryPoint(*module);
+    const auto entry = compiler::readEntryPoint(*module, name);
     memcpy(stage, std::get<0>(code).data(), sizeof *stage);
     compiler::Translator translator(entry, *module, *key, generator.options());
     translator.stage.threadgroupBytes = stage->threadgroupBytes;

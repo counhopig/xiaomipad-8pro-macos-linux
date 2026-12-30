@@ -17,9 +17,9 @@ public:
     ~Compiler();
 
     // One vertex, fragment or kernel function, specialized and linked but for the dynamic libraries, which are as they follow the key.
-    // Returns a shader::CompiledStage with the code after it, or one sentence on what is not supported.
+    // Returns a shader::CompiledStage with the code after it, or one sentence on what is not supported. Leaves the function's name in name.
     std::variant<std::vector<uint8_t>, std::string> compile(std::span<const uint8_t> bitcode, const shader::CompileKey &,
-                                                            std::span<const uint8_t> libraries);
+                                                            std::span<const uint8_t> libraries, std::string &name);
 
 private:
     struct State;

@@ -37,6 +37,8 @@ bool readsSigns(const llvm::Instruction &i) {
 
 nir_def *lane(nir_builder *b, nir_def *x, unsigned n) { return n < x->num_components ? nir_channel(b, x, n) : nir_undef(b, 1, x->bit_size); }
 
+unsigned accessBy(const llvm::Instruction &i) { return (i.isVolatile() ? ACCESS_VOLATILE : 0) | (i.isAtomic() ? atomicAccess : 0); }
+
 uint32_t mathControl(const llvm::Instruction &instruction) {
     auto *op = dyn_cast<llvm::FPMathOperator>(&instruction);
     if (!op) return nir_fp_fast_math;
@@ -539,15 +541,29 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::GetElementPtr: return {address(cast<llvm::GEPOperator>(i))};
     case I::Load: {
         auto &l = cast<llvm::LoadInst>(i);
-        if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
-        return load(deref(l.getPointerOperand(), t, l.getAlign().value()), t, access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | (l.isVolatile() ? ACCESS_VOLATILE : 0));
+        if (!l.isAtomic() && l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
+        auto *cell = l.isAtomic() ? atomicCell(l.getPointerOperand(), t, l.getAlign().value())
+                                  : deref(l.getPointerOperand(), t, l.getAlign().value());
+        const unsigned how = access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | accessBy(l);
+        return ordered(l.getOrdering(), cell->modes, [&] { return load(cell, t, how); });
     }
     case I::Store: {
         auto &s = cast<llvm::StoreInst>(i);
         auto *stored = s.getValueOperand()->getType();
-        store(deref(s.getPointerOperand(), stored, s.getAlign().value()), stored, get(s.getValueOperand()), s.isVolatile() ? ACCESS_VOLATILE : 0);
-        return {};
+        auto *cell = s.isAtomic() ? atomicCell(s.getPointerOperand(), stored, s.getAlign().value())
+                                  : deref(s.getPointerOperand(), stored, s.getAlign().value());
+        return ordered(s.getOrdering(), cell->modes, [&] { return store(cell, stored, get(s.getValueOperand()), accessBy(s)), Value{}; });
     }
+    case I::AtomicRMW: {
+        auto &a = cast<llvm::AtomicRMWInst>(i);
+        return {change(a.getPointerOperand(), t, a.getOperation(), x(1), a.getOrdering(), accessBy(a))};
+    }
+    case I::AtomicCmpXchg: {
+        auto &a = cast<llvm::AtomicCmpXchgInst>(i);
+        nir_def *old = exchange(a.getPointerOperand(), a.getNewValOperand()->getType(), x(1), x(2), a.getMergedOrdering(), accessBy(a));
+        return {nullptr, {{old}, {nir_ieq(&b, old, x(1))}}};
+    }
+    case I::Fence: return ordered(cast<llvm::FenceInst>(i).getOrdering(), nir_var_mem_global, [] { return Value{}; });
     }
     throw Refusal(std::string("The instruction ") + i.getOpcodeName() + " is not supported");
 }
