@@ -8,6 +8,51 @@ namespace {
 using namespace sm8750dp;
 using namespace sm8750dp::test;
 
+void testHbr3Training()
+{
+  Rig fast;
+  fast.m.caps[3] |= 0x80;
+  fast.port(true);
+  CHECK(fast.run() == kUp && fast.m.turbo && fast.m.trained && !fast.m.sinkPattern);
+  CHECK(fast.m.sinkLink[0] == 0x1e && fast.out.link().rateKhz == 810000);
+  bool scrambled = false;
+  for (auto [block, offset, value] : fast.m.writes)
+    if (block == 3 && offset == 0x102 && value == 7) scrambled = true;
+  CHECK(scrambled);
+  fast.port(false);
+  CHECK(fast.run() == kDown);
+  fast.m.off();
+
+  // Force the preferred 500 MHz mode down the complete two-lane rate ladder.
+  // Observe actual DPCD writes and mainlink states, including scrambled TPS4.
+  for (uint8_t revision : {0x13, 0x14}) {
+    for (uint8_t support : {0, 0x80}) {
+      Rig r;
+      r.m.caps[0] = revision;
+      r.m.caps[2] |= 0x40;
+      r.m.caps[3] |= support;
+      r.m.goodRate = kDpRbrKhz;
+      r.port(true);
+      r.run();
+      std::vector<uint32_t> rates, patterns, source;
+      for (auto [block, offset, value] : r.m.writes) {
+        if (block == 3 && offset == 0x100) rates.push_back(value);
+        if (block == 3 && offset == 0x102) patterns.push_back(value);
+        if (block == uint32_t(DpBlock::Dp) && offset == kLink + kLinkStateCtrl && (value & 0xf))
+          source.push_back(value);
+      }
+      const bool tps4 = revision >= 0x14 && support;
+      CHECK((rates == std::vector<uint32_t>{0x1e, 0x14, 0x0a, 0x06}));
+      CHECK((patterns == std::vector<uint32_t>{0x21, 0, 0x21, 0, 0x21, 0, 0x21, tps4 ? 7u : 0x23u, 0}));
+      CHECK((source == std::vector<uint32_t>{1, 1, 1, 1, tps4 ? 8u : 4u}));
+      CHECK(!r.m.turbo && !r.m.sinkPattern);
+      r.port(false);
+      r.run();
+      r.m.off();
+    }
+  }
+}
+
 void testPlug()
 {
   Rig r;
@@ -443,6 +488,7 @@ int main()
   testUnwind();
   testLiveQuarantine();
   testAuxSlices();
+  testHbr3Training();
   testPlug();
   testSidesAndLanes();
   testBesideUsb3();
