@@ -71,6 +71,9 @@ class A830IrqGuard final {
     uint32_t stalls_=0,trips_=0;
     uint64_t entries_=0;
     bool attached_=false,edge_=false,off_=false,platform_disabled_=false;
+    /* A recovery suspend can overlap an in-flight platform attach/enable. */
+    bool disabled() const {return __atomic_load_n(&platform_disabled_,__ATOMIC_ACQUIRE);}
+    void setDisabled(bool disabled) {__atomic_store_n(&platform_disabled_,disabled,__ATOMIC_RELEASE);}
 public:
     A830IrqGuard()=default;
     A830IrqGuard(const A830IrqGuard &)=delete;
@@ -84,15 +87,17 @@ public:
     /* Generic progress rule; returns true when this entry tripped the guard (the handler returns at once). */
     bool note(uint32_t entry_status,uint32_t reread_status);
     /* The handler's own verdict (332 applies the error-bit rule of ARCHITECTURE 4.12.3). */
-    bool noteProgress(bool progressed);
-    /* Turn the line off now (device-side mask + SPI disable + irq_off): storm, or a caller that stops using it. */
-    void trip();
+    bool noteProgress(bool progressed,bool deviceAccessible=true);
+    /* Always stop using the line and request SPI disable. Mask the device only when its registers are accessible. */
+    void trip(bool deviceAccessible=true);
     /* After the device side was re-initialized (recovery, slumber exit): enable the SPI again, clear irq_off. */
     IOReturn rearm();
     /* Slumber: disable the SPI without counting a storm (no irq_off bit); resume() undoes it. */
     IOReturn suspend();
     IOReturn resume();
-    bool attached() const {return attached_;}
+    /* off() selects polling even if the platform could not disable the SPI. */
+    bool suspended() const {return !attached() || disabled();}
+    bool attached() const {return __atomic_load_n(&attached_,__ATOMIC_SEQ_CST);}
     bool off() const {return __atomic_load_n(&off_,__ATOMIC_ACQUIRE);}
     uint32_t intid() const {return intid_;}
     uint32_t readback() const {return readback_;}
@@ -206,6 +211,8 @@ class A830Irq final {
     bool started_=false,gx_on_=true,ifpc_=false,fatal_masked_=false,loss_active_=false;
     bool user_polled_=false;      /* runtime control, independent of the storm/self-test fallback */
     bool polled_=false;           /* fallBack(): 332 stays off for the boot, restore() leaves it off */
+    GpuSpin keepalive_lock_;     /* shared by the top half and thread users, never held across the fence poll */
+    uint32_t keepalive_users_=0;
     uint32_t recoveryUsers_=0;
     bool recoveryQuiesced_=false;
     class RecoveryAccess {
@@ -215,6 +222,7 @@ class A830Irq final {
         ~RecoveryAccess() {__atomic_fetch_sub(&irq_.recoveryUsers_,1u,__ATOMIC_SEQ_CST);}
         bool allowed() const {return !__atomic_load_n(&irq_.recoveryQuiesced_,__ATOMIC_SEQ_CST);}
     };
+    IOReturn enableGpu(uint32_t intid,bool first,const RecoveryAccess &access);
     static void primaryTrampoline(void *context);
     static void cxHostTrampoline(void *context);
     static void retireCall(void *param0,void *param1);
@@ -227,8 +235,9 @@ class A830Irq final {
     void lockMmio();
     void unlockMmio();
     bool keepAlive(bool on);      /* IFPC: KEEPALIVE and the AHB fence poll; false when the fence stayed closed */
-    bool gxAcquire();             /* thread context: GX may be read (on, and kept alive under IFPC); gxRelease() follows only if true */
-    void gxRelease();
+    enum GxAccess : uint8_t {GxOff,GxOn,GxHeld};
+    GxAccess gxAcquire();
+    void gxRelease(GxAccess access);
     uint32_t readPipe(unsigned pipe,uint32_t dword);    /* under lockMmio */
     void writePipe(unsigned pipe,uint32_t dword,uint32_t value);
     void report(A830FaultKind kind,uint16_t reason,uint32_t int_status,uint64_t detail,A830FaultReport *out);
@@ -275,7 +284,12 @@ public:
      * after fallBack() 332 stays off. */
     IOReturn quiesce(bool force);
     IOReturn quiesceForRecovery(); // host IRQs only, safe even when GX is unreachable
-    bool recoveryUsersDrained() const {return !__atomic_load_n(&recoveryUsers_,__ATOMIC_SEQ_CST);}
+    /* A late enable can outlive quiesceForRecovery(). Its caller may ignore a failed rollback (DCVS), so leave
+     * recovery waiting on its bounded drain until the SPI is actually suspended. */
+    bool recoveryUsersDrained() const {
+        if(__atomic_load_n(&recoveryUsers_,__ATOMIC_SEQ_CST))return false;
+        return !__atomic_load_n(&recoveryQuiesced_,__ATOMIC_SEQ_CST) || (gpu_guard_.suspended() && cx_guard_.suspended());
+    }
     IOReturn restore();
     // Caller holds power access; applies a user request without clearing a hardware fallback.
     IOReturn setUserEnabled(bool enabled,uint32_t intid);
@@ -293,7 +307,7 @@ public:
     uint32_t pending() const {return __atomic_load_n(&pending_,__ATOMIC_RELAXED);}
     bool fatalMasked() const {return __atomic_load_n(&fatal_masked_,__ATOMIC_RELAXED);}
     A830IrqStats stats() const;
-    A830IrqGuard &gpuGuard() {return gpu_guard_;}
+    const A830IrqGuard &gpuGuard() const {return gpu_guard_;}
     A830IrqGuard &cxGuard() {return cx_guard_;}
     const A830Mmio &gpuMmio() const {return config_.gpu;}
     const A830Mmio &gmuMmio() const {return config_.gmu;}

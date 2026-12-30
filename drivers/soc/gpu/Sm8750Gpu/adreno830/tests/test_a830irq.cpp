@@ -23,6 +23,7 @@ struct Sink {
     uint32_t last_completed=0,error_bits=0;
     A830FaultReport report{};
     unsigned locks=0,unlocks=0;
+    std::function<void()> whileReading;
 };
 Sink sink;
 
@@ -30,7 +31,7 @@ A830IrqHooks hooks()
 {
     A830IrqHooks h{};
     h.cookie=&sink;
-    h.lockMmio=[](void *c) {++static_cast<Sink *>(c)->locks;};
+    h.lockMmio=[](void *c) {auto *s=static_cast<Sink *>(c);++s->locks;if(s->whileReading)s->whileReading();};
     h.unlockMmio=[](void *c) {++static_cast<Sink *>(c)->unlocks;};
     h.retire=[](void *c,uint32_t completed) {Sink *s=static_cast<Sink *>(c);++s->retires;s->last_completed=completed;};
     h.deviceLost=[](void *c,const A830FaultReport *r) {Sink *s=static_cast<Sink *>(c);++s->lost;s->report=*r;};
@@ -325,6 +326,9 @@ void stormWithoutDisableExport()
     EXPECT(rig->gpu.maskNow()==0);
     EXPECT(!rig->gpu.asserted());
     EXPECT(adreno830_status.irq_off&A830IrqOffGpu);
+    /* Polling still works, but masking at the device cannot prove that GIC delivery has stopped. */
+    EXPECT(rig->fence.polling() && rig->irq.quiesceForRecovery()==kIOReturnUnsupported);
+    EXPECT(!rig->irq.recoveryUsersDrained() && gGic.enabled(kGpuIntid));
     /* restore() without the enable export: the guard is re-armed, nothing to enable */
     rig->gpu.stuck=0;rig->gpu.mask=A8XX_INT_MASK;
     EXPECT(rig->irq.restore()==kIOReturnSuccess && !rig->irq.off() && gGic.enables==0);
@@ -487,6 +491,88 @@ void ifpcKeepalive()
     EXPECT(adreno830_status.gmu_faults==1);
 }
 
+void failedStormDisable()
+{
+    static bool refused;
+    static const A830IrqPlatform temporary={armcpu_spi_attach,
+        [](uint32_t id)->IOReturn {return refused?kIOReturnIOError:armcpu_spi_disable(id);},armcpu_spi_enable,armcpu_spi_count};
+    for(bool cx:{false,true}) {
+        refused=true;
+        Rig *r=fresh(true,&temporary,cx);
+        const uint32_t id=cx?kCxIntid:kGpuIntid;
+        if(cx) {
+            EXPECT(r->irq.attachCxHost(id)==kIOReturnSuccess);
+            r->cx.clear_offset=~0u;
+            r->cx.set(A830_CX_MISC_REG_BYTE(A8XX_CX_MISC_INT_0_STATUS),A8XX_CX_MISC_INT_GPU_CC_IRQ);
+            EXPECT(gGic.deliver(id)==A830_IRQ_STORM_OTHER && r->irq.cxGuard().off());
+        } else {
+            EXPECT(r->irq.attach(id)==kIOReturnSuccess);
+            r->gpu.stuck=A8XX_RBBM_INT_0_UCHE_OOB_ACCESS;
+            EXPECT(gGic.deliver(id)==A830_IRQ_STORM_GPU && r->fence.polling());
+        }
+        EXPECT(r->irq.quiesceForRecovery()==kIOReturnIOError);
+        EXPECT(gGic.enabled(id) && !r->irq.recoveryUsersDrained());
+        refused=false;
+        EXPECT(r->irq.quiesceForRecovery()==kIOReturnSuccess);
+        EXPECT(!gGic.enabled(id) && r->irq.recoveryUsersDrained());
+    }
+}
+
+void ifpcClosedStorm()
+{
+    const uint32_t keepalive=A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE);
+    for(bool storm:{true,false}) {
+        Rig *r=fresh(true,nullptr,false,true);
+        EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
+        r->irq.setIfpc(true);
+        r->gmu.set(A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_CTRL),1);
+        r->gpu.raise(A8XX_RBBM_INT_0_CP_CACHE_FLUSH_TS);
+        const uint64_t before=r->gpu.accessCount();
+        if(storm) {
+            EXPECT(gGic.deliver(kGpuIntid)==A830_IRQ_STORM_GPU);
+            EXPECT(r->irq.stats().keepalive_timeouts==A830_IRQ_STORM_GPU);
+        } else r->irq.fallBack();
+        EXPECT(r->gpu.accessCount()==before && r->gmu.get(keepalive)==0);
+        EXPECT(r->irq.off() && !gGic.enabled(kGpuIntid) && r->fence.polling());
+        EXPECT(r->irq.quiesceForRecovery()==kIOReturnSuccess && r->irq.recoveryUsersDrained());
+    }
+}
+
+void nestedKeepalive()
+{
+    const uint32_t hold=A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE),fence=A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_CTRL);
+    enum Kind {Normal,Closed,Fatal,Reset,Reconfigure};
+    for(Kind kind:{Normal,Closed,Fatal,Reset,Reconfigure}) {
+        Rig *r=fresh(true,nullptr,false,true);
+        EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
+        r->irq.setIfpc(true);
+        bool interrupted=false;
+        sink.whileReading=[&] {
+            interrupted=true;
+            EXPECT(r->gmu.get(hold)==1);
+            if(kind==Closed)r->gmu.set(fence,1);
+            r->gpu.raise(kind==Fatal || kind==Reset?A8XX_RBBM_INT_0_HANG_DETECT:A8XX_RBBM_INT_0_PM4CPINTERRUPT);
+            EXPECT(gGic.pulse(kGpuIntid));
+            EXPECT(r->gmu.get(hold)==1);   /* snapshot still has banked GX registers to read */
+            r->gmu.set(fence,0);
+            if(kind==Reconfigure)r->irq.setIfpc(false);
+        };
+        A830FaultReport fault{};
+        r->irq.snapshot(&fault);
+        sink.whileReading={};
+        EXPECT(interrupted && fault.gx_read);
+        EXPECT(r->gmu.get(hold)==unsigned(kind==Fatal || kind==Reset));
+        if(kind==Reconfigure) {
+            r->irq.setIfpc(true);
+            EXPECT(gGic.pulse(kGpuIntid) && r->gmu.get(hold)==0);
+        }
+        if(kind==Reset)EXPECT(r->irq.restore()==kIOReturnSuccess);
+        HostRunCalls(true);
+        EXPECT(r->gmu.get(hold)==0);
+        EXPECT(sink.lost==unsigned(kind==Fatal || kind==Closed));
+    }
+}
+
 void ifpcGxOffNoKeepalive()
 {
     Rig *rig=fresh(true,nullptr,false,true);
@@ -544,6 +630,112 @@ void runtimeControl()
     EXPECT(!gGic.enabled(kGpuIntid) && r->irq.polled());
 }
 
+/* The platform can publish its SPI after recovery has already tried to suspend it. Arrange that order without sleeps. */
+void startRecovery()
+{
+    A830Irq *irq=A830Irq::instance();
+    EXPECT(!irq->recoveryUsersDrained());
+    EXPECT(irq->quiesceForRecovery()==kIOReturnSuccess && !irq->recoveryUsersDrained());
+}
+IOReturn interruptedAttach(uint32_t id,bool edge,void (*handler)(void *),void *context,uint32_t *readback,uint64_t *router)
+{
+    startRecovery();
+    return armcpu_spi_attach(id,edge,handler,context,readback,router);
+}
+IOReturn interruptedEnable(uint32_t id) {startRecovery();return armcpu_spi_enable(id);}
+IOReturn refuseEnable(uint32_t) {return kIOReturnNoResources;}
+
+void runtimeRecovery()
+{
+    static const A830IrqPlatform duringAttach={interruptedAttach,armcpu_spi_disable,armcpu_spi_enable,armcpu_spi_count};
+    static const A830IrqPlatform duringEnable={armcpu_spi_attach,armcpu_spi_disable,interruptedEnable,armcpu_spi_count};
+    for(bool attached:{false,true}) {
+        Rig *r=fresh(true,attached?&duringEnable:&duringAttach,false,true);
+        r->irq.setIfpc(true);
+        if(attached)EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
+        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
+        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
+        EXPECT(r->irq.attached() && r->irq.recoveryUsersDrained() && !gGic.enabled(kGpuIntid) && r->fence.polling());
+        const uint64_t before=r->gpu.accessCount();
+        const unsigned enables=gGic.enables,disables=gGic.disables;
+        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnNotReady);
+        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
+        EXPECT(r->gpu.accessCount()==before && gGic.enables==enables && gGic.disables==disables);
+        EXPECT(r->irq.restore()==kIOReturnSuccess && !gGic.enabled(kGpuIntid));
+        if(!attached) {
+            EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
+            EXPECT(gGic.enabled(kGpuIntid) && !r->fence.polling() && r->gpu.maskNow()==A8XX_INT_MASK);
+        }
+    }
+    /* A failed disable after a late attach must also stop the recovery thread from collapsing CX. */
+    static const A830IrqPlatform noDisable={interruptedAttach,nullptr,nullptr,armcpu_spi_count};
+    Rig *r=fresh(true,&noDisable);
+    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnUnsupported);
+    EXPECT(gGic.enabled(kGpuIntid) && r->irq.polled() && !r->irq.recoveryUsersDrained());
+}
+
+void runtimeIfpc()
+{
+    const uint32_t keepalive=A830_GMU_REG_BYTE(A8XX_GMUCX_PWR_COL_KEEPALIVE);
+    const uint32_t fence=A830_GMU_REG_BYTE(A8XX_GMUAO_AHB_FENCE_CTRL);
+    const auto held=[&](Rig *r,unsigned pairs) {
+        std::lock_guard<std::mutex> g(r->gmu.m);
+        EXPECT(r->gmu.writes.size()==pairs*2);
+        for(unsigned i=0;i<r->gmu.writes.size();++i) {
+            const auto &w=r->gmu.writes[i];
+            EXPECT(w.dword==keepalive && w.value==1-i%2);
+        }
+        r->gmu.writes.clear();
+    };
+    Rig *r=fresh(true,nullptr,false,true);
+    r->irq.setIfpc(true);
+    for(bool enable:{true,false,true}) {
+        EXPECT(r->irq.setUserEnabled(enable,kGpuIntid)==kIOReturnSuccess && gGic.enabled(kGpuIntid)==enable);
+        EXPECT(r->gpu.maskNow()==(enable?A8XX_INT_MASK:0) && r->fence.polling()!=enable);
+        held(r,1);
+    }
+    /* A steady-state DCVS tick must not wake GX. */
+    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess);
+    held(r,0);
+    for(bool attached:{false,true}) {
+        r=fresh(true,nullptr,false,true);
+        r->irq.setIfpc(true);
+        if(attached)EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
+        r->gmu.set(fence,1);
+        const uint64_t before=r->gpu.accessCount();
+        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && r->fence.polling());
+        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
+        EXPECT(r->gpu.accessCount()==before && r->irq.polled() && !gGic.enabled(kGpuIntid));
+        held(r,attached?3:2);
+        r->gmu.set(fence,0);
+        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess && !r->fence.polling());
+        EXPECT(gGic.enabled(kGpuIntid) && r->gpu.maskNow()==A8XX_INT_MASK);
+
+        EXPECT(r->irq.quiesce(true)==kIOReturnSuccess);
+        held(r,2);
+        const uint64_t offAccesses=r->gpu.accessCount();
+        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess);
+        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNotReady);
+        EXPECT(r->gpu.accessCount()==offAccesses && r->irq.polled() && !gGic.enabled(kGpuIntid));
+        held(r,0);
+    }
+    /* Disabling before the first attach cleared the initial S6 mask. */
+    r=fresh();
+    EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && r->gpu.maskNow()==0);
+    EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnSuccess && r->gpu.maskNow()==A8XX_INT_MASK);
+    static const A830IrqPlatform refused={armcpu_spi_attach,armcpu_spi_disable,refuseEnable,armcpu_spi_count};
+    for(bool attached:{false,true}) {
+        r=fresh(true,attached?&refused:&kRefuse,false,true);
+        if(attached)EXPECT(r->irq.attach(kGpuIntid)==kIOReturnSuccess);
+        r->irq.setIfpc(true);
+        EXPECT(r->irq.setUserEnabled(false,kGpuIntid)==kIOReturnSuccess && r->irq.polled());
+        held(r,1);
+        EXPECT(r->irq.setUserEnabled(true,kGpuIntid)==kIOReturnNoResources);
+        EXPECT(r->irq.polled() && r->gpu.maskNow()==0 && !gGic.enabled(kGpuIntid));
+        held(r,2);
+    }
+}
+
 void mmioDirect()
 {
     uint32_t window[4]={1,2,3,4};
@@ -558,6 +750,8 @@ int main()
 {
     HostManualCalls(true);
     runtimeControl();
+    runtimeIfpc();
+    runtimeRecovery();
     mmioDirect();
     attachClearsAndWires();
     attachFailures();
@@ -574,6 +768,9 @@ int main()
     cxHost();
     quiesceAndRestore();
     ifpcKeepalive();
+    failedStormDisable();
+    ifpcClosedStorm();
+    nestedKeepalive();
     ifpcGxOffNoKeepalive();
     escalateFromElsewhere();
     HostRunCalls(true);
