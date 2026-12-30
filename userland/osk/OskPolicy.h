@@ -120,6 +120,23 @@ static inline void piano_osk_init(PianoOskPolicy *p) {
     memset(p, 0, sizeof(*p));
 }
 
+// launchd runs the LoginWindow agent as root and Aqua as the desktop user.
+static inline bool piano_osk_login_window(unsigned euid) {
+    return euid == 0;
+}
+
+enum PianoOskCommand { PIANO_OSK_UNKNOWN, PIANO_OSK_QUERY, PIANO_OSK_CHANGE };
+enum PianoOskRequestResult { PIANO_OSK_IGNORE, PIANO_OSK_PUBLISH, PIANO_OSK_RECONCILE };
+
+static inline enum PianoOskRequestResult piano_osk_request(PianoOskPolicy *p, bool locked,
+                                                           enum PianoOskCommand command) {
+    if (command == PIANO_OSK_UNKNOWN) return PIANO_OSK_IGNORE;
+    // A query that discovers a missed unlock must retire the lock-only keyboard.
+    if (command == PIANO_OSK_QUERY && !locked && !p->protectedSession) return PIANO_OSK_PUBLISH;
+    p->protectedSession = locked;
+    return locked ? PIANO_OSK_IGNORE : PIANO_OSK_RECONCILE;
+}
+
 // A visible keyboard at restart may belong to the user or to the lock screen.
 static inline void piano_osk_resume(PianoOskPolicy *p, bool locked, bool automatic, bool lockOnly) {
     p->protectedSession = locked;

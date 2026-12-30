@@ -498,7 +498,77 @@ static void testLateFocus() {
     assert(!k.up);
 }
 
+static void testMenuSession() {
+    assert(piano_osk_login_window(0));
+    assert(!piano_osk_login_window(501));
+    assert(!piano_osk_login_window(1));
+
+    PianoOskPolicy p = {};
+    piano_osk_resume(&p, true, false, false);
+    assert(piano_osk_request(&p, false, PIANO_OSK_CHANGE) == PIANO_OSK_RECONCILE);
+    p.request = PIANO_OSK_SHOW;
+    assert(piano_osk_evaluate(&p, true, 0, false, false, false, true).action == PIANO_OSK_SHOW);
+    assert(!p.protectedSession);
+
+    // A live lock must also win when the lock notification was missed.
+    assert(piano_osk_request(&p, true, PIANO_OSK_QUERY) == PIANO_OSK_IGNORE);
+    assert(p.protectedSession);
+    assert(piano_osk_request(&p, true, PIANO_OSK_CHANGE) == PIANO_OSK_IGNORE);
+    assert(p.protectedSession);
+}
+
+static void testMenuQuery() {
+    PianoOskPolicy p{};
+    PianoOskRise panel{};
+    bool lockOnly = false;
+    unsigned reconciles = 0;
+    auto reconcile = [&](bool ready, bool waiting) {
+        ++reconciles;
+        const bool restore = p.restoreHidden;
+        piano_osk_set_mode(&panel, piano_osk_mode(&p, false, 0, false, false));
+        auto d = piano_osk_evaluate(&p, false, 0, false, false, false, true);
+        if (restore != p.restoreHidden) lockOnly = p.restoreHidden;
+        assert(piano_osk_fallback(panel.mode, d.action, ready, waiting, false, false, false, true) == PIANO_OSK_NONE);
+    };
+    unsigned publishes = 0;
+    auto receive = [&](PianoOskCommand command) {
+        auto result = piano_osk_request(&p, false, command);
+        if (result == PIANO_OSK_IGNORE) return;
+        if (result == PIANO_OSK_RECONCILE) reconcile(false, false);
+        if (!p.protectedSession) ++publishes;
+    };
+
+    // Manual Aqua, no keyboard. Hide the lock panel and let the timeout settle.
+    p.protectedSession = true;
+    reconcile(false, true);
+    assert(panel.up);
+    panel.up = false;
+    const uint64_t generation = 32 | panel.mode;
+    const auto seen = piano_osk_reply(generation, panel.up, false, false);
+    reconcile(seen == (generation | PIANO_OSK_HIDDEN), false);
+    assert(p.restoreHidden && lockOnly && panel.mode == PIANO_OSK_ALWAYS);
+
+    reconciles = 0;
+    // An unknown request must not consume the missed unlock before the query.
+    unsigned char before[sizeof(p)];
+    std::memcpy(before, &p, sizeof(p));
+    receive(PIANO_OSK_UNKNOWN);
+    assert(!std::memcmp(before, &p, sizeof(p)) && reconciles == 0 && publishes == 0);
+    receive(PIANO_OSK_QUERY);
+    assert(reconciles == 1 && publishes == 1 && !p.protectedSession && !p.restoreHidden && !lockOnly);
+    assert(panel.mode == PIANO_OSK_MANUAL);
+    piano_osk_pressed(&panel, false);
+    assert(!panel.up);
+
+    reconciles = publishes = 0;
+    std::memcpy(before, &p, sizeof(p));
+    receive(PIANO_OSK_QUERY);
+    assert(reconciles == 0 && publishes == 1 && !std::memcmp(before, &p, sizeof(p)));
+}
+
 int main() {
+    testMenuQuery();
+    testMenuSession();
     assert(piano_osk_at_top(false, PIANO_OSK_ALWAYS, false, false));
     assert(!piano_osk_at_top(true, PIANO_OSK_ALWAYS, false, false));
     assert(!piano_osk_at_top(true, PIANO_OSK_AUTO, false, false));

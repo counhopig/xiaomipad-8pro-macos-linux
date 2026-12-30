@@ -54,7 +54,6 @@ typedef struct {
     UABoolGetFn isRunning;
     UAVirtualKeyboardSetFn setEnabled;
     UABoolGetFn switchControlEnabled;
-    UABoolGetFn outsideLoginWindow;
     char error[160];
 } UaBackend;
 
@@ -120,7 +119,6 @@ static bool loadUaBackend(void) {
         gUa.isRunning = isRun;
         gUa.setEnabled = setEn;
         gUa.switchControlEnabled = (UABoolGetFn)dlsym(handle, "UASwitchControlIsEnabled");
-        gUa.outsideLoginWindow = (UABoolGetFn)dlsym(handle, "UAIsRunningOutsideLoginWindowSession");
         return true;
     }
     snprintf(gUa.error, sizeof(gUa.error),
@@ -129,8 +127,7 @@ static bool loadUaBackend(void) {
 }
 
 static const char *sessionName(void) {
-    if (!gUa.outsideLoginWindow) return "unknown";
-    return gUa.outsideLoginWindow() ? "aqua" : "loginwindow";
+    return gLoginWindow ? "loginwindow" : "aqua";
 }
 
 static bool readBoolProperty(io_service_t service, CFStringRef key, bool *out) {
@@ -391,22 +388,27 @@ static bool screenLocked(void) {
 @implementation KeyboardEvents
 + (void)receive:(NSNotification *)note {
     if ([note.name isEqual:OSK_REQUEST]) {
-        if (gPolicy.protectedSession || screenLocked()) return;
         NSString *command = note.object;
-        if ([command isEqual:OSK_QUERY]) {
+        const bool show = [command isEqual:OSK_SHOW], hide = [command isEqual:OSK_HIDE];
+        const bool automatic = [command isEqual:OSK_AUTO], manual = [command isEqual:OSK_MANUAL];
+        const enum PianoOskCommand kind = [command isEqual:OSK_QUERY] ? PIANO_OSK_QUERY :
+            (show || hide || automatic || manual) ? PIANO_OSK_CHANGE : PIANO_OSK_UNKNOWN;
+        const enum PianoOskRequestResult result = piano_osk_request(&gPolicy, screenLocked(), kind);
+        if (result == PIANO_OSK_IGNORE) return;
+        if (result == PIANO_OSK_PUBLISH) {
             publishState();
             return;
         }
-        if ([command isEqual:OSK_SHOW]) gPolicy.request = PIANO_OSK_SHOW;
-        else if ([command isEqual:OSK_HIDE]) gPolicy.request = PIANO_OSK_HIDE;
-        else if ([command isEqual:OSK_AUTO] || [command isEqual:OSK_MANUAL]) {
-            gPolicy.automatic = [command isEqual:OSK_AUTO];
+        if (show) gPolicy.request = PIANO_OSK_SHOW;
+        else if (hide) gPolicy.request = PIANO_OSK_HIDE;
+        else if (automatic || manual) {
+            gPolicy.automatic = automatic;
             gPolicy.dismissed = false;
             CFPreferencesSetAppValue(CFSTR("AutoShow"), gPolicy.automatic ? kCFBooleanTrue : kCFBooleanFalse,
                                      CFSTR(APP_ID));
             CFPreferencesAppSynchronize(CFSTR(APP_ID));
             if (!gPolicy.automatic) gPolicy.request = PIANO_OSK_HIDE;
-        } else return;
+        }
     } else {
         gPolicy.protectedSession = [note.name isEqual:@"com.apple.screenIsLocked"] || screenLocked();
     }
@@ -607,7 +609,7 @@ int main(int argc, char **argv) {
         loadUaBackend();
 
         piano_osk_init(&gPolicy);
-        gLoginWindow = gUa.outsideLoginWindow ? !gUa.outsideLoginWindow() : geteuid() == 0;
+        gLoginWindow = piano_osk_login_window(geteuid());
         if (!gLoginWindow) {
             if (!doProbe && !doOnce) {
                 for (NSString *name in @[OSK_REQUEST, @"com.apple.screenIsLocked", @"com.apple.screenIsUnlocked"])
