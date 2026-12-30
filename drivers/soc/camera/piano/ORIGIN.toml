@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 url = "https://github.com/lenzhang/UniXNU-xiaomipad8pro"
-commit = "db63836ae7da5cd70731462f93905010d8fcd364"
+# Selective CameraPix, CameraStream and host test sync on the db63836a base.
+commit = "43efa0a62c32f9300c86a242747aaedcd605acfe"
 license = "GPL-2.0-or-later AND GPL-2.0-only"
 paths = [
     "data/LICENSE",

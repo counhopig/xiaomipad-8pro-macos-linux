@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 // Host test of CameraPix.h: the pixel path's geometry, buffer slots and register plan against values worked out by hand from
 // the register formats (the register plan of docs/drivers/camera.md section 4.6).
+#include <algorithm>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include "CameraPix.h"
 
 using namespace pianocamera::pix;
@@ -161,30 +163,31 @@ static void streamParts()
   a = b = Controls{};
   assert(m.neutralSamples * 8 < m.rgbSamples && whiteBalance(m, a) && whiteBalance(m, b, true) && a.redGain == b.redGain);
 
-  // ---- portrait metering (the front camera): a dim face (Y 70) in the head-and-shoulders region in front of a blown-out
-  // window (Y 252 everywhere else). The plain meter sees a bright frame with a quarter of it clipped (exposure would go down);
-  // the portrait meter sees the face: a low mean, no highlight in its region (exposure goes up).
+  // ---- portrait metering (the front camera): a dim face (Y 70) in the seated subject region (30..88 % height, 25..75 % width)
+  // in front of a blown-out background and ceiling (Y 252 everywhere else, including the 0..30 % overhead ceiling band). The
+  // plain meter sees a bright frame with most of it clipped (exposure would go down); the portrait meter sees the face: a low
+  // mean, no highlight in its region (exposure goes up).
   memset(y, 252, sizeof y);
-  for (unsigned r = h * 3 / 20; r < h * 3 / 4; ++r) memset(y + r * w + w / 4, 70, w / 2);
+  for (unsigned r = h * 3 / 10; r < h * 22 / 25; ++r) memset(y + r * w + w / 4, 70, w / 2);
   for (unsigned i = 0; i < sizeof uv; ++i) uv[i] = 128;
   Meter plain, face;
   meter(y, uv, w, w, h, lin, plain);
   meter(y, uv, w, w, h, lin, face, true);
   assert(plain.samples == face.samples && plain.brightPermille > 600 && plain.p99 > 900);
-  assert(face.brightPermille == 0 && face.p99 < lin.of[70] + 16u && face.p99 >= lin.of[70]);
+  assert(face.brightPermille == 0 && face.p99 < lin.of[70] + 16u && face.p99 >= lin.of[70] && face.p85 == lin.of[70]);
   // The plain mean stays far above any exposure target (the clipped background outweighs the face); the portrait mean is the face.
-  assert(plain.linearMean > 400 && face.linearMean == lin.of[70]);
+  assert(plain.linearMean > 400 && face.linearMean == lin.of[70] && face.p50 == lin.of[70]);
   // The same face off to the left edge, a mid-grey wall in the region: the region is what is metered (the limit of a fixed region).
   memset(y, 118, sizeof y);
   for (unsigned r = 0; r < h; ++r) memset(y + r * w, 30, w / 5);
   meter(y, uv, w, w, h, lin, face, true);
   assert(face.linearMean == lin.of[118]);
-  memset(y, 252, sizeof y);
-  // A uniform frame meters the same either way; white balance sees the same samples in both.
+  // A uniform frame meters the same luma either way; portrait white balance weights the subject zone higher while staying neutral.
   fill(118, 128, 128);
   meter(y, uv, w, w, h, lin, plain);
   meter(y, uv, w, w, h, lin, face, true);
-  assert(plain.linearMean == face.linearMean && plain.p99 == face.p99 && plain.rgbSamples == face.rgbSamples && plain.g == face.g);
+  assert(plain.linearMean == face.linearMean && plain.p99 == face.p99 && plain.rgbSamples == face.rgbSamples);
+  assert(face.g > plain.g && face.r == face.g && face.b == face.g);
 }
 
 int main()

@@ -81,3 +81,6 @@ Specifications only (no code, comment or table copied; facts in CameraHw.h with 
   the same kernel's drivers/media/i2c/dw9768.c (its GT9764 branch; GPL-2.0), as a specification for Gt9764.h: the four init
     bytes, the 16-bit position write at 0x03, the rail order and waits, the park in steps of 16.
 Not read and not used for anything: any Qualcomm or Xiaomi binary, any Apple binary.
+
+Selective sync from lenzhang/UniXNU-xiaomipad8pro 43efa0a62c32f9300c86a242747aaedcd605acfe on db63836ae7da5cd70731462f93905010d8fcd364.
+CameraPix.h, CameraStream.h and their host tests retain the local shutter grid and test runner interfaces.
