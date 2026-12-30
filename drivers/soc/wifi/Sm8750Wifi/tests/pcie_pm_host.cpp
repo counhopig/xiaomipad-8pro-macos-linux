@@ -3,6 +3,7 @@
 #include "WifiBringup.h"
 #include "WifiIrq.h"
 #include "WifiRuntimePm.h"
+#include "../../../../common/irq/Sm8750Irq.h"
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -365,6 +366,61 @@ void testPostResetWidth()
   CHECK(!postResetLink(model.hw(), 0x40).status);
 }
 
+void testGlobalSpi()
+{
+  // f51fb109 after training to L0. PARF status is write-one-to-clear.
+  struct Parf {
+    mutable uint32_t mask = 0x7fc0bb2c, status = 0x2000, ctrl = 0;
+    mutable std::vector<uint32_t> masks;
+    uint32_t read(uint32_t off) const
+    {
+      return off == kParfIntAllMask ? mask : off == kParfIntAllStatus ? status : ctrl;
+    }
+    void write(uint32_t off, uint32_t v) const
+    {
+      if (off == kParfIntAllMask) masks.push_back(mask = v);
+      if (off == kParfIntAllClear) status &= ~v;
+      if (off == kParfSysCtrl) ctrl = v;
+    }
+  } io;
+  LinkDownIrq irq;
+  auto guard = sm8750irq::stormGuard(100, 2000);  // SpiLine, ticks in ms
+  unsigned kicks = 0;
+  auto deliver = [&] {
+    unsigned entries = 0;
+    while ((io.status & io.mask & ~kParfIntMsiLines) && !guard.tripped && entries++ <= guard.limit) {
+      bool stray;
+      if (irq.take(io, &stray)) ++kicks;
+      if (stray) guard.stray(1);
+    }
+  };
+  CHECK(irq.arm(io));
+  CHECK(io.masks.size() == 2 && io.masks[0] == kParfIntMsiLines);
+  CHECK(io.mask == 0x7f800002 && !io.status);
+  deliver();
+  std::printf("mask %08x status %08x strays %u tripped %u down %u\n", io.mask, io.status, guard.count, guard.tripped, irq.down());
+  CHECK(!guard.count && !guard.tripped && !irq.down());
+  io.mask |= 0x2000;
+  io.status = 0x2000;
+  deliver();
+  CHECK(!io.status && io.mask == 0x7f800002 && !irq.down() && !guard.count && !kicks);
+  bool stray;
+  CHECK(!irq.take(io, &stray) && stray);
+  io.status = 2;
+  deliver();
+  CHECK(irq.down() && io.ctrl == kParfOutboundBlocker && kicks == 1);
+  CHECK(!io.status && io.mask == kParfIntMsiLines);
+  unsigned reads = 0, writes = 0;
+  CHECK(irq.readBar([&] { return ++reads; }) == ~0u);
+  irq.writeBar([&] { ++writes; });
+  CHECK(!reads && !writes);
+  CHECK(!irq.take(io, &stray) && !stray && irq.losses() == 1);
+  irq.reset();
+  io.ctrl = 0;
+  io.status = 0x2002;  // genuine loss already pending alongside LINK_UP
+  CHECK(!irq.arm(io) && irq.down() && !io.status && io.ctrl == kParfOutboundBlocker);
+}
+
 void testLinkLoss()
 {
   static_assert(kGlobalSpi == 140 && kMsiSpi == 141);
@@ -391,7 +447,7 @@ void testLinkLoss()
   CHECK(irq.arm(io));
   CHECK(irq.readBar(load) == 1);
   irq.writeBar(store);
-  CHECK(io.read(0x22c) == (kParfIntMsiLines | 10));
+  CHECK(io.read(0x22c) == (kParfIntMsiLines | 2));
   io.write(0x224, 8);
   CHECK(!irq.take(io) && !irq.down());
   io.write(0x224, 10);
@@ -400,7 +456,7 @@ void testLinkLoss()
   irq.writeBar(store);
   CHECK(loads == 1 && stores == 1);
   CHECK(io.read(0) == ((1u << 26) | 16));
-  CHECK(io.read(0x228) == 2 && io.read(0x22c) == (kParfIntMsiLines | 8));
+  CHECK(io.read(0x228) == 10 && io.read(0x22c) == kParfIntMsiLines);
   for (auto a : m.reads) CHECK(a.win == kWinParf);
   for (auto a : m.writes) CHECK(a.win == kWinParf);
   m.reads.clear();
@@ -418,7 +474,7 @@ void testLinkLoss()
   irq.writeBar(store);
   CHECK(stores == 2);
   irq.close(io);
-  CHECK(!irq.open && io.read(0x22c) == (kParfIntMsiLines | 8));
+  CHECK(!irq.open && io.read(0x22c) == kParfIntMsiLines);
 }
 
 struct SoftwareLoss {
@@ -712,6 +768,7 @@ int main()
   testImpsVote();
   testWakeLinkLoss();
   testRuntimeIdle();
+  testGlobalSpi();
   testLinkLoss();
   testSoftwareLoss();
   testIdleLoss();

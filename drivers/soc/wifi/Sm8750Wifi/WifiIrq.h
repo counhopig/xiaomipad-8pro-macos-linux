@@ -23,37 +23,51 @@ struct LinkDownIrq {
   void writeBar(Store store) const { if (!down()) store(); }
 
   template <class Parf>
+  void gate(const Parf &io) const
+  {
+    io.write(kParfIntAllMask, kParfIntMsiLines | (open ? kParfIntAllLinkDown : 0));
+    (void)io.read(kParfIntAllMask);
+  }
+  template <class Parf>
   void close(const Parf &io)
   {
     if (!open) return;
     open = false;
-    io.write(kParfIntAllMask, io.read(kParfIntAllMask) & ~kParfIntAllLinkDown);
-    (void)io.read(kParfIntAllMask);
+    gate(io);
   }
   template <class Parf>
-  bool latch(const Parf &io)
+  bool latch(const Parf &io, uint32_t status = kParfIntAllLinkDown)
   {
     if (down()) return false;
     __atomic_store_n(&lost, 1u, __ATOMIC_RELEASE);
     io.write(kParfSysCtrl, io.read(kParfSysCtrl) | kParfOutboundBlocker);
     (void)io.read(kParfSysCtrl);
     __atomic_add_fetch(&count, 1u, __ATOMIC_RELAXED);
-    io.write(kParfIntAllClear, kParfIntAllLinkDown);
+    io.write(kParfIntAllClear, status);
     close(io);
     return true;
   }
   template <class Parf>
-  bool take(const Parf &io)
+  bool take(const Parf &io, bool *stray = nullptr)
   {
-    return open && (io.read(kParfIntAllStatus) & kParfIntAllLinkDown) && latch(io);
+    const uint32_t status = open ? io.read(kParfIntAllStatus) : 0;
+    if (stray) *stray = open && !status;
+    if (status & kParfIntAllLinkDown) return latch(io, status);
+    if (status) {
+      io.write(kParfIntAllClear, status);
+      gate(io);
+    }
+    return false;
   }
   template <class Parf>
   bool arm(const Parf &io)
   {
     if (down()) return false;
+    // Training leaves LINK_UP asserted and enabled at reset. Keep any real loss pending.
+    io.write(kParfIntAllMask, kParfIntMsiLines);
+    io.write(kParfIntAllClear, ~(kParfIntMsiLines | kParfIntAllLinkDown));
     open = true;
-    io.write(kParfIntAllMask, io.read(kParfIntAllMask) | kParfIntMsiLines | kParfIntAllLinkDown);
-    (void)io.read(kParfIntAllMask);
+    gate(io);
     return !take(io);
   }
 };

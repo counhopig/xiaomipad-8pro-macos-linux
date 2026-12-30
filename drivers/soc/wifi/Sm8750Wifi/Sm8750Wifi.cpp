@@ -1844,8 +1844,8 @@ void softwareLinkLost(void *)
 void globalInterrupt(void *)
 {
   IOSimpleLockLock(gMsiLock);
-  const bool lost = gLinkIrq.take(ParfIo());
-  const bool stray = !lost && gLinkIrq.open;
+  bool stray;
+  const bool lost = gLinkIrq.take(ParfIo(), &stray);
   IOSimpleLockUnlock(gMsiLock);
   if (lost || (stray && gGlobalLine.stray())) gWork.kick();
 }
@@ -1854,12 +1854,18 @@ bool globalOpen()
 {
   if (!gMsiLock) gMsiLock = IOSimpleLockAlloc();
   if (!gMsiLock) return false;
+  // Both attach and enable can deliver the level immediately.
+  {
+    EndpointLock guard;
+    if (!gLinkIrq.arm(ParfIo())) return false;
+  }
   if (gGlobalLine.up)
     gGlobalLine.enable();
   else if (gGlobalLine.attach(sm8750irq::intid(kGlobalSpi), false, globalInterrupt, nullptr) != kIOReturnSuccess)
     return false;
   EndpointLock guard;
-  return gGlobalLine.live() && gLinkIrq.arm(ParfIo());
+  gLinkIrq.take(ParfIo());  // cover loss during GIC setup before the first BAR access
+  return gGlobalLine.live() && !linkDown();
 }
 
 struct DbiIo {
@@ -1894,6 +1900,9 @@ void irqReport(const char *when)
 {
   const DbiIo dbi;
   const bool open = !linkDown() && gMsiReceiver.open;
+  note("global IRQ %s: SPI %u attached %u enabled %u delivered %llu stray %llu tripped %u", when, kGlobalSpi,
+       unsigned(gGlobalLine.up), unsigned(gGlobalLine.live()), (unsigned long long)gGlobalLine.count(),
+       (unsigned long long)gGlobalLine.strays, unsigned(gGlobalLine.tripped));
   note("interrupts %s: %llu taken (MHI %llu, copy engine %llu, data path %llu); SPI %u %s, %llu delivered, %llu stray; receiver "
        "status %08x mask %08x enable %08x; the MSIs' page %s", when, (unsigned long long)gMsiReceiver.takenCount(),
        (unsigned long long)gMsiReceiver.takenMhiCount(), (unsigned long long)gMsiReceiver.takenCeCount(),
