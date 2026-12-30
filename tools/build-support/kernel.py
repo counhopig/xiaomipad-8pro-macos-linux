@@ -259,8 +259,9 @@ def compile_platform_object(name, source, obj_name='native-obj'):
     source = Path(source).resolve()
     if name == 'ArmCpu':
         # build-platform-cpu.sh has just regenerated this source from the pinned upstream patches.
-        counts = PROJECT / 'kernel/patches' / XNU_VERSION / 'platform/armcpu-spi-counts.patch'
-        run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', counts, cwd=source.parent)
+        platform = PROJECT / 'kernel/patches' / XNU_VERSION / 'platform'
+        for patch in ('armcpu-spi-counts.patch', 'armcpu-secondary-state.patch'):
+            run('patch', '--batch', '--forward', '--fuzz=0', '-p1', '-i', platform / patch, cwd=source.parent)
     out = X / 'native-kexts' / name
     out.mkdir(parents=True, exist_ok=True)
     destination = out / (source.stem + '.o')

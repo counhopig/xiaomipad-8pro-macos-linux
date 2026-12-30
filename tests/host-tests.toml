@@ -2149,6 +2149,19 @@ cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize
 '''
 
 [[test]]
+name = "kernel-armcpu-secondary-state"
+paths = [
+  "kernel/patches/xnu-12377.121.6/platform/armcpu-secondary-state.patch",
+  "tests/kernel/test_armcpu_secondary_state.cpp",
+]
+run = '''
+sed -n '/^ bool ArmCpu::finishSecondary (void)$/,/^ }$/s/^[ +]//p' \
+  kernel/patches/xnu-12377.121.6/platform/armcpu-secondary-state.patch > "$OUT/finish-secondary.inc"
+clang++ -std=c++17 -Wall -Wextra -Werror -I"$OUT" tests/kernel/test_armcpu_secondary_state.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "kernel-armcpu-spi-counts"
 paths = [
   "kernel/patches/xnu-12377.121.6/platform/armcpu-spi-counts.patch",
