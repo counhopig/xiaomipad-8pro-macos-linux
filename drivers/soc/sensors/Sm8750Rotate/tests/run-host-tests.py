@@ -45,6 +45,26 @@ def c_tests(out):
     subprocess.run([cc(), '-std=c11', *WARN, *SANITIZE, *INCLUDES, '-I', str(TOUCH),
                     str(HERE / 'auto_host.c'), *(str(PKG / n) for n in C_FILES), *map(str, POLICY), '-o', str(exe)], check=True)
     run(exe)
+    # Compile the portable sections of the real daemon with IOKit and CG test doubles.
+    daemon = (PKG / 'daemon/sm8750-rotated.m').read_text()
+
+    def section(start, end):
+        first = daemon.index(start)
+        return daemon[first:daemon.index(end, first)]
+
+    (out / 'daemon_policy.h').write_text(
+        section('typedef struct {\n    const char *cls;', 'static int readNumber(')
+        + section('static int pushTouch(', 'static void updateInputs(void)\n{')
+        + 'static void startRegistry(void) {\n'
+        + section('gPort = IONotificationPortCreate(', 'watch(&gSensors);') + '}\n'
+        + 'static void startPower(void) {\n'
+        + section('gRootPower = IORegisterForSystemPower(', 'CFNotificationCenterAddObserver(') + '}\n')
+    exe = out / 'fallback_host'
+    subprocess.run([cc(), '-std=c11', *WARN, *SANITIZE, *INCLUDES, str(HERE / 'fallback_host.c'),
+                    str(PKG / 'AutoRotate.c'), *map(str, POLICY), '-o', str(exe)], check=True)
+    results = [subprocess.run([exe, case]) for case in ('registry', 'ports', 'poll')]
+    for result in results:
+        result.check_returncode()
 
 
 def daemon_check():

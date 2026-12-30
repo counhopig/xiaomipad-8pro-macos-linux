@@ -1,4 +1,6 @@
-PianoAuto is UniXNU-piano's own code (BSD-2-Clause-Patent, LICENSE), written for this repository. Nothing is copied from elsewhere.
+PianoAuto is UniXNU-piano's own code (BSD-2-Clause-Patent, LICENSE), written for this repository.
+The blocked deadline, IOKit wake and session handling and regression tests adapt
+yzddmr6/onepluspad-2pro-macos PR #1128 (f63120b93b, BSD-2-Clause-Patent).
 
 The sensor sources in this port supply SensorsPolicy.c/.h (rotation and panel edges),
 SensorsOrient.c/.h, SensorsFixed.c/.h and tests/check.h. The original package used

@@ -108,10 +108,66 @@ static void turn(int edge, uint64_t t, int degrees)
     CHECK(a.shown == degrees && at(t + 800).touch == -1);
 }
 
+// Exercise the daemon callbacks with distinct message IDs and a synthetic display and session.
+typedef unsigned io_connect_t, io_service_t, natural_t;
+typedef void *CFNotificationCenterRef, *CFNotificationName, *CFDictionaryRef;
+enum { kIOMessageServicePropertyChange, kIOMessageServiceIsTerminated, kIOMessageDeviceHasPoweredOn,
+       kIOMessageCanSystemSleep, kIOMessageSystemWillSleep, kIOMessageSystemHasPoweredOn };
+static long allowed;
+static void IOAllowPowerChange(io_connect_t root, long token)
+{
+    CHECK(root == 42);
+    allowed = token;
+}
+#include "RotationNotifications.h"
+
+static unsigned updates;
+static int ready, applied;
+static uint64_t eventTime;
+static void updateInputs(void)
+{
+    ++updates;
+    par_edge(&a, PS_EDGE_LEFT, eventTime);
+    applied = par_step(&a, eventTime, ready).apply;
+}
+
+static void test_notifications(const ParConfig *c)
+{
+    CHECK(par_poll_ms(0, 0, 0, 0, 0) == 0);
+    CHECK(par_poll_ms(1, 0, 0, 0, 0) == 250);
+    CHECK(par_poll_ms(1, 0, 0, 1, 0) == 5000);
+    CHECK(par_poll_ms(1, 0, 1, 0, 0) == 0);
+    CHECK(par_poll_ms(0, 1, 1, 0, 0) == 250);
+    gRootPower = 42;
+    systemPower(NULL, 0, kIOMessageCanSystemSleep, (void *)1);
+    CHECK(allowed == 1 && !updates);
+    systemPower(NULL, 0, kIOMessageSystemWillSleep, (void *)2);
+    CHECK(allowed == 2 && !updates);
+    serviceChanged(0, kIOMessageDeviceHasPoweredOn);
+    CHECK(!updates);
+    for (int wake = 0; wake < 3; ++wake) {
+        start(c);
+        ready = 0;
+        eventTime = 1000;
+        serviceChanged(0, kIOMessageServicePropertyChange);
+        CHECK(applied == -1 && par_deadline(&a, eventTime) == 1600);
+        CHECK(par_step(&a, 1600, 0).apply == -1 && a.blocked);
+        CHECK(par_poll_ms(0, 0, 0, 0, a.blocked) == 5000);
+        eventTime = 1700;
+        ready = 1;
+        if (wake == 0) serviceChanged(1, kIOMessageDeviceHasPoweredOn);
+        if (wake == 1) systemPower(NULL, 0, kIOMessageSystemHasPoweredOn, NULL);
+        if (wake == 2) sessionUnlocked(NULL, NULL, NULL, NULL, NULL);
+        CHECK(applied == 90 && !a.blocked);
+    }
+    CHECK(updates == 6);
+}
+
 static void test_rotate(void)
 {
     ParConfig c;
     par_defaults(&c);
+    test_notifications(&c);
     CHECK(c.rot.degrees[PS_EDGE_LEFT] == 90 && c.rot.degrees[PS_EDGE_RIGHT] == 270 && c.cover_lock == PAR_LOCK_HOLD);
     CHECK(par_edge_of_degrees(&c, 90) == PS_EDGE_LEFT && par_edge_of_degrees(&c, 180) == PS_EDGE_BOTTOM &&
           par_edge_of_degrees(&c, 45) == PS_EDGE_NONE);
@@ -266,13 +322,30 @@ static void test_rotate(void)
     par_lock(&a, 0);
     CHECK(at(6000).apply == 90);
 
-    // observing only (or the display asleep): wanted, not applied; later applied
+    // observing only (or display asleep / session off-console): wanted, not applied; once blocked, deadline drops to 0
+    // so the agent does not busy-spin until an unlock/wake/console event calls par_step with can_apply=1
     start(&c);
     par_edge(&a, PS_EDGE_BOTTOM, 1000);
-    CHECK(par_step(&a, 1000, 0).apply == -1);
+    CHECK(par_step(&a, 1000, 0).apply == -1 && par_deadline(&a, 1000) == 1600);
+    CHECK(par_step(&a, 1599, 0).apply == -1 && par_deadline(&a, 1600) == 1600);
     d = par_step(&a, 1600, 0);
-    CHECK(d.apply == -1 && d.want == 180);
+    CHECK(d.apply == -1 && d.want == 180 && par_deadline(&a, 1600) == 0 && par_deadline(&a, 1700) == 0);
     CHECK(par_step(&a, 2600, 1).apply == 180);
+    // cover attached while display is asleep: once min_interval passes under can_apply=0, deadline drops to 0 and applies on wake
+    start(&c);
+    turn(PS_EDGE_LEFT, 1000, 90);
+    par_cover(&a, PAR_COVER_ATTACHED, 3000);
+    d = par_step(&a, 3000, 0);
+    CHECK(d.apply == -1 && d.want == 0 && par_deadline(&a, 3000) == 0);
+    CHECK(par_step(&a, 4000, 1).apply == 0);
+    // settle_ms == 0 under can_apply == 0 still reaches d.want without dropping the first observation
+    ParConfig zeroSettle = c;
+    zeroSettle.rot.settle_ms = 0;
+    start(&zeroSettle);
+    par_edge(&a, PS_EDGE_BOTTOM, 2000);
+    CHECK(par_step(&a, 2000, 0).apply == -1 && par_deadline(&a, 2000) == 2000);
+    d = par_step(&a, 2000, 0);
+    CHECK(d.apply == -1 && d.want == 180 && par_deadline(&a, 2000) == 0);
 
     // touch: refused -> told again after touch_retry_ms
     start(&c);

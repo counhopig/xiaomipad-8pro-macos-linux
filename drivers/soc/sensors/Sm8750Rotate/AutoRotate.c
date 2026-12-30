@@ -29,6 +29,7 @@ void par_init(ParAgent *a, const ParConfig *c)
     a->force = a->cfg.cover_lock != PAR_LOCK_IGNORE && attached_value(a, PAR_COVER_UNKNOWN);
     a->edge = PS_EDGE_NONE;
     a->locked = 0;
+    a->blocked = 0;
     a->shown = a->asked = -1;
     a->asked_ms = 0;
     a->manual = 0;
@@ -153,6 +154,7 @@ void par_touch_done(ParAgent *a, int degrees, int ok, uint64_t now_ms)
 ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
 {
     ParDecision d = {-1, -1, -1, "nothing to do"};
+    a->blocked = 0;
     if (a->shown >= 0 && a->touch != a->shown && now_ms >= a->touch_retry_at) d.touch = a->shown;
     if (a->asked >= 0) {
         if (now_ms - a->asked_ms < a->cfg.verify_ms) {
@@ -201,6 +203,7 @@ ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply)
     if (!can_apply || now_ms < a->retry_at) {
         a->rot.rotation = a->shown;
         a->rot.changed_ms = changed;
+        a->blocked = !can_apply;
         d.why = !can_apply ? "wanted, but not now (session, display asleep, or observing only)" : "wanted, backing off after a failure";
         return d;
     }
@@ -228,8 +231,14 @@ uint64_t par_deadline(const ParAgent *a, uint64_t now_ms)
             const uint64_t interval = a->rot.rotation >= 0 ? a->rot.changed_ms + a->cfg.rot.min_interval_ms : 0;
             at = settle > interval ? settle : interval;
         }
-        if (at) TAKE(at > a->retry_at ? at : a->retry_at);
+        if (at && !a->blocked) TAKE(at > a->retry_at ? at : a->retry_at);
     }
 #undef TAKE
     return best && best < now_ms ? now_ms : best;
+}
+
+unsigned par_poll_ms(int sensor_missing, int cover_missing, int attached, int asleep, int blocked)
+{
+    if (cover_missing || (sensor_missing && !attached)) return asleep ? 5000 : 250;
+    return blocked ? 5000 : 0;
 }

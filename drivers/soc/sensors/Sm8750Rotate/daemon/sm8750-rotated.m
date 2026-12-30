@@ -3,9 +3,7 @@
 // sm8750-rotated: automatic display rotation on native macOS for piano (docs/drivers/sensors.md section 5a). A launchd agent
 // (org.piano.sm8750-rotated.plist: the login window's session and each user's, so it acts at the login window too) that
 //   reads    Sm8750Sensors' "sm8750-sensors-edge" (its level 4: "top", "left", "bottom", "right", "none"; a number 0..3 is taken
-//            too) whenever its "sm8750-sensors-seq" moves, polled every 250 ms only while that can matter (Sm8750Sensors at level 4,
-//            the cover not attached; every 5 s while the display sleeps): Sm8750Sensors sets its properties without a notification
-//            (sensors.md section 5) and is found by IOKit matching; PianoKeyboard's "piano-keyboard-attached" (0/1) on each
+//            too) on edge property notifications, polling only as a fallback. PianoKeyboard's "piano-keyboard-attached" (0/1) on each
 //            kIOMessageServicePropertyChange it sends;
 //   decides  AutoRotate.c over SensorsPolicy's ps_rotation_step, the functions the host tests run;
 //   rotates  WindowServer's own rotation of the panel's display, the one System Settings > Displays > Rotation sets. No public API
@@ -33,6 +31,7 @@
 #include <CoreGraphics/CoreGraphics.h>
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/pwr_mgt/IOPMLib.h>
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -49,6 +48,7 @@
 #include <sys/sysctl.h>
 #include <time.h>
 #include "AutoRotate.h"
+#include "RotationNotifications.h"
 
 #define APP "org.piano.sm8750-rotated"
 #define PREFS_NOTIFICATION APP ".prefs"
@@ -276,10 +276,39 @@ typedef struct {
     io_iterator_t matching;
 } Watched;
 static Watched gSensors = {.cls = "Sm8750Sensors"},
+               gDisplay = {.cls = "IODisplayWrangler"},
                gKeyboard = {.cls = "PianoKeyboard"},
                gTouch = {.cls = "PianoTouch"},
                gAudio = {.cls = "PianoAudio"};
-static IONotificationPortRef gPort;
+static IONotificationPortRef gPort, gPowerPort;
+static io_object_t gPowerNotifier;
+
+// If matching or interest registration failed, refresh the service as well as its properties.
+static int needsPoll(const Watched *w)
+{
+    return !w->matching || (w->service && !w->interest);
+}
+
+static int gTouchFailures;
+
+static void adoptService(Watched *w, io_service_t service)
+{
+    // A new touch driver has never seen this angle, even if its predecessor exhausted its retries.
+    if (w == &gTouch && service && service != w->service) {
+        gAgent.touch = -1;
+        gAgent.touch_retry_at = 0;
+        gTouchFailures = 0;
+    }
+    if (w->service) IOObjectRelease(w->service);
+    w->service = service;
+}
+
+static void refreshService(Watched *w)
+{
+    if (!needsPoll(w)) return;
+    // Keep the previous send right alive until we have compared the two port names.
+    adoptService(w, IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(w->cls)));
+}
 
 static int readNumber(io_service_t s, const char *key, long *out)
 {
@@ -317,8 +346,8 @@ static int readEdge(io_service_t s)
 
 static int pushTouch(int degrees)
 {
-    static int failures, failedDegrees = -1;
-    if (degrees != failedDegrees) failures = 0;
+    static int failedDegrees = -1;
+    if (degrees != failedDegrees) gTouchFailures = 0;
     kern_return_t kr = KERN_FAILURE;
     if (gTouch.service) {
         CFNumberRef n = CFNumberCreate(NULL, kCFNumberIntType, &degrees);
@@ -327,15 +356,15 @@ static int pushTouch(int degrees)
     }
     if (kr == KERN_SUCCESS) {
         note("%s told %d degrees: taken", gTouch.cls, degrees);
-        failures = 0;
+        gTouchFailures = 0;
         return 1;
     }
     failedDegrees = degrees;
-    if (++failures < 3) {
+    if (++gTouchFailures < 3) {
         note("%s told %d degrees: %s (%#x)", gTouch.cls, degrees, gTouch.service ? "REFUSED" : "not found", kr);
         return 0;
     }
-    if (failures == 3) note("%s did not take %d degrees three times: not told again until the rotation changes", gTouch.cls, degrees);
+    if (gTouchFailures == 3) note("%s did not take %d degrees three times: not told again until the rotation changes", gTouch.cls, degrees);
     return 1;
 }
 
@@ -352,8 +381,7 @@ static void syncAudio(CGDirectDisplayID display, int shown)
 }
 
 // ------------------------------------------------------------------------------------------------------------- the policy
-static CFRunLoopTimerRef gTimer, gSensorsTimer;
-static long gSensorsSeq = -1;
+static CFRunLoopTimerRef gTimer;
 static int gInPolicy, gAgain, gLastShown = -2, gLastWant = -2, gLastEdge = -2, gLastCover = -2;
 static const char *gLastWhy;
 
@@ -410,12 +438,28 @@ static void runPolicy(void)
         if (!gAgain) break;
     }
     gInPolicy = 0;
-    schedule(par_deadline(&gAgent, nowMs()));
+    const uint64_t now = nowMs();
+    uint64_t deadline = par_deadline(&gAgent, now);
+    const int sensors = !gTestEdges && needsPoll(&gSensors);
+    const int cover = needsPoll(&gKeyboard);
+    const int outputs = gLevel >= 3 && (needsPoll(&gTouch) || needsPoll(&gAudio));
+    const CGDirectDisplayID panel = sensors || cover || outputs ? panelDisplay() : 0;
+    const int held = gLastCover == PAR_COVER_ATTACHED && gAgent.cfg.cover_lock != PAR_LOCK_IGNORE;
+    const unsigned poll = par_poll_ms(sensors, cover || outputs, held,
+                                      panel && CGDisplayIsAsleep(panel), gAgent.blocked && gLevel >= 2 && gMp.ready);
+    if (poll && (!deadline || now + poll < deadline)) deadline = now + poll;
+    schedule(deadline);
 }
 
 static void readInputs(void)
 {
     const uint64_t now = nowMs();
+    refreshService(&gSensors);
+    refreshService(&gKeyboard);
+    if (gLevel >= 3) {
+        refreshService(&gTouch);
+        refreshService(&gAudio);
+    }
     long v = -1;
     int edge = PS_EDGE_NONE;
     if (gTestEdges) {
@@ -436,30 +480,16 @@ static void readInputs(void)
     if (cover != gLastCover) {
         note("keyboard cover %s", coverName(cover));
         gLastCover = cover;
-        if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent());   // polling starts or stops
     }
     par_cover(&gAgent, cover, now);
     par_edge(&gAgent, edge, now);
 }
 
-// Sm8750Sensors' properties come without a notification: its sequence every 250 ms while an edge can matter (level 4, the cover not
-// attached, the display awake; every 5 s while it sleeps), never otherwise. Sm8750Sensors itself is found by its matching notification.
-static void sensorsTick(void)
+static void updateInputs(void)
 {
-    double next = 0;
-    long level = 0, seq = -1;
-    const int wanted = gRunning && !gTestEdges && gSensors.service && readNumber(gSensors.service, SENSORS_LEVEL_PROPERTY, &level) &&
-                       level >= 4 && gLastCover != PAR_COVER_ATTACHED;
-    if (wanted) {
-        const CGDirectDisplayID d = panelDisplay();
-        next = d && CGDisplayIsAsleep(d) ? 5 : 0.25;
-        if (readNumber(gSensors.service, SEQ_PROPERTY, &seq) && seq != gSensorsSeq) {
-            gSensorsSeq = seq;
-            readInputs();
-            runPolicy();
-        }
-    }
-    if (gSensorsTimer) CFRunLoopTimerSetNextFireDate(gSensorsTimer, CFAbsoluteTimeGetCurrent() + (next > 0 ? next : 1e9));
+    if (!gRunning) return;
+    readInputs();
+    runPolicy();
 }
 
 static void reloadPrefs(void)
@@ -482,11 +512,7 @@ static void interest(void *ctx, io_service_t service, natural_t type, void *argu
         if (w->service) IOObjectRelease(w->service);
         w->interest = w->service = 0;
     }
-    if (gRunning && (type == kIOMessageServicePropertyChange || type == kIOMessageServiceIsTerminated)) {
-        readInputs();
-        runPolicy();
-        if (w == &gSensors && type == kIOMessageServiceIsTerminated) sensorsTick();
-    }
+    serviceChanged(w == &gDisplay, type);
 }
 
 static void takeMatches(Watched *w, io_iterator_t iterator)
@@ -496,8 +522,9 @@ static void takeMatches(Watched *w, io_iterator_t iterator)
             IOObjectRelease(s);
             continue;
         }
-        w->service = s;
-        IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest);
+        adoptService(w, s);
+        if (IOServiceAddInterestNotification(gPort, s, kIOGeneralInterest, interest, w, &w->interest) != KERN_SUCCESS)
+            w->interest = 0;
         note("found %s", w->cls);
     }
 }
@@ -506,25 +533,27 @@ static void matched(void *ctx, io_iterator_t iterator)
 {
     Watched *w = ctx;
     takeMatches(w, iterator);
-    if (gRunning) {
-        readInputs();
-        runPolicy();
-        if (w == &gSensors) sensorsTick();
-    }
+    updateInputs();
 }
 
 static void watch(Watched *w)
 {
-    if (IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(w->cls), matched, w,
-                                         &w->matching) == KERN_SUCCESS)
+    if (gPort && IOServiceAddMatchingNotification(gPort, kIOFirstMatchNotification, IOServiceMatching(w->cls),
+                                                  matched, w, &w->matching) == KERN_SUCCESS)
         takeMatches(w, w->matching);   // arms the notification and takes what is there now
+    else {
+        w->matching = 0;
+        refreshService(w);
+    }
 }
 
 static void reconfigured(CGDirectDisplayID display, CGDisplayChangeSummaryFlags flags, void *ctx)
 {
     (void)display;
     (void)ctx;
-    if (!(flags & kCGDisplayBeginConfigurationFlag)) runPolicy();
+    if (!(flags & kCGDisplayBeginConfigurationFlag)) dispatch_async(dispatch_get_main_queue(), ^{
+        updateInputs();
+    });
 }
 
 // ------------------------------------------------------------------------------------------------------------- one-shot modes
@@ -640,7 +669,12 @@ int main(int argc, char **argv)
         par_init(&gAgent, &config);
         backendInit();
         gPort = IONotificationPortCreate(kIOMainPortDefault);
-        CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(gPort), kCFRunLoopDefaultMode);
+        CFRunLoopSourceRef source = gPort ? IONotificationPortGetRunLoopSource(gPort) : NULL;
+        if (source) CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);
+        else if (gPort) {
+            IONotificationPortDestroy(gPort);
+            gPort = NULL;
+        }
         watch(&gSensors);
         watch(&gKeyboard);
         watch(&gTouch);
@@ -672,15 +706,28 @@ int main(int argc, char **argv)
              mpBool(display, gMp.sensor, -1), gTestEdges ? "; edges from the test preference TestEdge" : "");
         gTimer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, ^(CFRunLoopTimerRef t) {
             (void)t;
-            runPolicy();
+            updateInputs();
         });
         CFRunLoopAddTimer(CFRunLoopGetMain(), gTimer, kCFRunLoopDefaultMode);
-        gSensorsTimer = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 1e9, 1e9, 0, 0, ^(CFRunLoopTimerRef t) {
-            (void)t;
-            sensorsTick();
-        });
-        CFRunLoopAddTimer(CFRunLoopGetMain(), gSensorsTimer, kCFRunLoopDefaultMode);
         CGDisplayRegisterReconfigurationCallback(reconfigured, NULL);
+        watch(&gDisplay);
+        gRootPower = IORegisterForSystemPower(NULL, &gPowerPort, systemPower, &gPowerNotifier);
+        CFRunLoopSourceRef powerSource = gRootPower && gPowerPort ? IONotificationPortGetRunLoopSource(gPowerPort) : NULL;
+        if (powerSource) CFRunLoopAddSource(CFRunLoopGetMain(), powerSource, kCFRunLoopDefaultMode);
+        else {
+            if (gPowerNotifier) IODeregisterForSystemPower(&gPowerNotifier);
+            if (gRootPower) IOServiceClose(gRootPower);
+            if (gPowerPort) IONotificationPortDestroy(gPowerPort);
+            gPowerNotifier = gRootPower = 0;
+            gPowerPort = NULL;
+        }
+        CFNotificationCenterAddObserver(CFNotificationCenterGetDistributedCenter(), &gAgent, sessionUnlocked,
+                                        CFSTR("com.apple.screenIsUnlocked"), NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        int consoleToken = 0;
+        notify_register_dispatch(kCGNotifyGUIConsoleSessionChanged, &consoleToken, dispatch_get_main_queue(), ^(int t) {
+            (void)t;
+            updateInputs();
+        });
         signal(SIGHUP, SIG_IGN);
         dispatch_source_t hup = dispatch_source_create(DISPATCH_SOURCE_TYPE_SIGNAL, SIGHUP, 0, dispatch_get_main_queue());
         dispatch_source_set_event_handler(hup, ^{
@@ -699,7 +746,6 @@ int main(int argc, char **argv)
         gRunning = 1;
         readInputs();
         runPolicy();
-        sensorsTick();
         CFRunLoopRun();
     }
     return 0;

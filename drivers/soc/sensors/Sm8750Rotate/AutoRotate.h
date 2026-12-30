@@ -46,6 +46,7 @@ typedef struct {
     int force;                     /* attached: 0 is wanted */
     int edge;                      /* PS_EDGE_* as last reported */
     int locked;                    /* the user's rotation lock */
+    int blocked;                   /* last par_step wanted to apply but was blocked by !can_apply */
     int shown;                     /* degrees WindowServer shows, -1 before the first reading */
     int asked;                     /* degrees asked for and not read back yet, -1 none */
     uint64_t asked_ms;
@@ -79,6 +80,8 @@ void par_touch_done(ParAgent *a, int degrees, int ok, uint64_t now_ms);
 ParDecision par_step(ParAgent *a, uint64_t now_ms, int can_apply);
 /* When par_step has something to do next (absolute ms), or 0 when only an input can change anything. */
 uint64_t par_deadline(const ParAgent *a, uint64_t now_ms);
+/* Extra checks when an input cannot notify or wake arrives before the display is ready. */
+unsigned par_poll_ms(int sensor_missing, int cover_missing, int attached, int asleep, int blocked);
 /* The edge a rotation corresponds to under the map (PS_EDGE_NONE when none does). */
 int par_edge_of_degrees(const ParConfig *c, int degrees);
 int par_valid_degrees(int degrees);
