@@ -228,4 +228,4 @@
 "osk.unavailable" = "Unavailable";
 "osk.protected" = "Switch Control";
 "osk.auto" = "Auto-show keyboard";
-"osk.hint" = "Show automatically without a physical keyboard. Turn off for menu bar only.";
+"osk.hint" = "Tap a text field with a finger or pen when no physical keyboard is attached.";

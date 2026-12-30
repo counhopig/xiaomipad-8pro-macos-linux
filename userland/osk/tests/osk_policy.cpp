@@ -368,7 +368,134 @@ static void testRise() {
     assert(!k.up);
 }
 
+static void testNative() {
+    PianoOskPolicy p{};
+    auto mode = [&](bool cover, PianoOskAction request = PIANO_OSK_NONE, bool hidden = false) {
+        p.request = request;
+        auto result = piano_osk_mode(&p, cover, 0, false, hidden);
+        piano_osk_evaluate(&p, cover, 0, p.pinned, p.pinned, false, true);
+        return result;
+    };
+    assert(mode(false) == PIANO_OSK_MANUAL);
+    p.automatic = true;
+    assert(mode(false) == PIANO_OSK_AUTO);
+    assert(mode(false, PIANO_OSK_HIDE) == PIANO_OSK_MANUAL);
+    assert(mode(false) == PIANO_OSK_MANUAL);
+    assert(mode(true) == PIANO_OSK_MANUAL);
+    assert(mode(true, PIANO_OSK_SHOW) == PIANO_OSK_PINNED);
+    assert(mode(true) == PIANO_OSK_PINNED);
+    assert(mode(true, PIANO_OSK_NONE, true) == PIANO_OSK_MANUAL);
+    assert(mode(false) == PIANO_OSK_AUTO);
+    p.automatic = false;
+    assert(mode(false, PIANO_OSK_SHOW) == PIANO_OSK_PINNED);
+    p.protectedSession = true;
+    assert(mode(false) == PIANO_OSK_ALWAYS && !p.restoreHidden);
+    p.protectedSession = false;
+    assert(mode(false) == PIANO_OSK_PINNED);
+    assert(mode(true) == PIANO_OSK_MANUAL);
+    p.protectedSession = true;
+    assert(mode(false) == PIANO_OSK_ALWAYS && p.restoreHidden);
+    piano_osk_init(&p);
+    piano_osk_resume(&p, true, false, true);
+    assert(mode(false) == PIANO_OSK_ALWAYS);
+    p.protectedSession = false;
+    assert(mode(false) == PIANO_OSK_MANUAL && !p.restoreHidden);
+    for (auto target : {PIANO_OSK_AUTO, PIANO_OSK_PINNED, PIANO_OSK_ALWAYS}) {
+        auto fallback = [&](bool ready, bool waiting, bool enabled, bool running, bool active, bool known) {
+            return piano_osk_fallback(target, PIANO_OSK_SHOW, ready, waiting, enabled, running, active, known);
+        };
+        assert(fallback(false, true, false, false, false, true) == PIANO_OSK_NONE);
+        assert(fallback(false, false, true, false, false, true) == PIANO_OSK_SHOW);
+        assert(fallback(false, false, true, true, false, true) == PIANO_OSK_NONE);
+        assert(fallback(true, false, true, true, false, true) == PIANO_OSK_HIDE);
+        assert(fallback(true, false, true, true, false, false) == PIANO_OSK_NONE);
+        assert(fallback(false, false, false, true, false, false) == PIANO_OSK_NONE);
+        assert(fallback(true, false, true, true, true, true) == PIANO_OSK_NONE);
+    }
+    PianoOskRise rise{};
+    piano_osk_pressed(&rise, true);
+    piano_osk_focused(&rise, true);
+    piano_osk_set_mode(&rise, PIANO_OSK_AUTO);
+    assert(!rise.up);
+    piano_osk_set_mode(&rise, PIANO_OSK_PINNED);
+    assert(rise.up);
+}
+
+static void testLateDismissal() {
+    PianoOskPolicy p{};
+    auto step = [&](bool hidden, bool waiting, bool enabled, bool active, bool known) {
+        auto mode = piano_osk_mode(&p, false, 0, active, hidden);
+        auto d = piano_osk_evaluate(&p, false, 0, enabled, enabled, active, known);
+        return piano_osk_fallback(mode, d.action, false, waiting, enabled, enabled, active, known);
+    };
+    for (bool locked : {false, true}) {
+        piano_osk_init(&p);
+        p.request = PIANO_OSK_SHOW;
+        assert(step(false, true, false, false, true) == PIANO_OSK_NONE);
+        assert(step(false, false, false, false, true) == PIANO_OSK_SHOW);
+        p.protectedSession = locked;
+        assert(step(true, false, true, false, true) == (locked ? PIANO_OSK_NONE : PIANO_OSK_HIDE));
+        assert(!p.pinned && p.dismissed);
+        if (locked) {
+            p.protectedSession = false;
+            assert(step(false, false, true, true, true) == PIANO_OSK_NONE);
+            assert(step(false, false, true, false, false) == PIANO_OSK_NONE);
+            assert(step(false, false, true, false, true) == PIANO_OSK_HIDE);
+        }
+        assert(!p.restoreHidden);
+        assert(step(false, false, false, false, true) == PIANO_OSK_NONE);
+    }
+}
+
+static void testVisibility() {
+    const uint64_t mode = 32 | PIANO_OSK_ALWAYS;
+    uint64_t seen = piano_osk_reply(mode, true, true, true);
+    assert(seen == mode);
+    // The lock window arrives after the first slide. Zero withdraws the
+    // acknowledgement, whereas hidden would suppress the timeout fallback.
+    seen = piano_osk_reply(mode, true, true, false);
+    assert(!seen);
+    assert(piano_osk_fallback(PIANO_OSK_ALWAYS, PIANO_OSK_NONE, seen == mode,
+                              false, false, false, false, true) == PIANO_OSK_SHOW);
+    assert(!piano_osk_reply(mode, true, false, false));
+    assert(piano_osk_reply(mode, false, false, false) == (mode | PIANO_OSK_HIDDEN));
+}
+
+static void testReplacement() {
+    PianoOskSession s{1, 35, 35, true};
+    assert(!piano_osk_bind(&s, 1) && s.seen == 35);
+    assert(piano_osk_bind(&s, 2));
+    assert(s.device == 2 && !s.mode && !s.seen && !s.waiting);
+    s.mode = s.seen = 43;
+    assert(!piano_osk_unbind(&s, 1));
+    assert(s.device == 2 && s.seen == 43);
+    assert(piano_osk_unbind(&s, 2) && !s.device && !s.mode && !s.seen);
+}
+
+static void testLateFocus() {
+    PianoOskRise k{};
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    piano_osk_pressed(&k, false);
+    k.looks = 2;
+    piano_osk_finish_look(&k);
+    assert(k.tap);
+    piano_osk_finish_look(&k);
+    piano_osk_focused(&k, true);
+    assert(!k.up);
+    piano_osk_pressed(&k, false);
+    piano_osk_focused(&k, true);
+    assert(k.up);
+    piano_osk_focused(&k, false);
+    piano_osk_focused(&k, true);
+    assert(!k.up);
+}
+
 int main() {
+    testLateDismissal();
+    testVisibility();
+    testReplacement();
+    testLateFocus();
+    testNative();
     testRise();
     testLockedRestart();
     testDeferredCoverHide();

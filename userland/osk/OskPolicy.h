@@ -92,6 +92,7 @@ enum PianoOskAction {
 };
 
 typedef struct {
+    bool pinned;  // Explicit Show survives a lock cycle, even with a cover.
     bool automatic;
     bool protectedSession; // LoginWindow or locked Aqua
     bool dismissed;
@@ -251,6 +252,36 @@ static inline PianoOskDecision piano_osk_evaluate(PianoOskPolicy *p,
     out.reason = !hasKeyboard ? (restore ? "unlocked" : "startup-manual") :
                  wasInit ? "keyboard-present" : "startup-keyboard-present";
     return out;
+}
+
+// Resolve a desktop request before choosing the backend. Only an acknowledged
+// generation may retire the fallback. A hidden AUTO palette is ready for taps.
+static inline enum PianoOskMode piano_osk_mode(PianoOskPolicy *p, bool attached, unsigned external,
+                                             bool blocked, bool pinnedHidden) {
+    // A first hidden PINNED reply changes mode before ready is checked.
+    // Carry the hide across lock and Switch Control until it is safe.
+    if (pinnedHidden || (blocked && p->pinned)) p->restoreHidden = true;
+    if (pinnedHidden) p->dismissed = true;
+    if (blocked || pinnedHidden || (p->initialized && ((attached && !p->coverAttached) ||
+        (external && !p->lastHasKeyboard)))) p->pinned = false;
+    if (!blocked && !p->protectedSession && p->request != PIANO_OSK_NONE)
+        p->pinned = p->request == PIANO_OSK_SHOW;
+    if (blocked) return PIANO_OSK_MANUAL;
+    if (!attached && !external && p->protectedSession) return PIANO_OSK_ALWAYS;
+    if (p->pinned) return PIANO_OSK_PINNED;
+    if (p->request == PIANO_OSK_HIDE || attached || external || !p->automatic)
+        return PIANO_OSK_MANUAL;
+    return !p->dismissed || p->lastHasKeyboard ? PIANO_OSK_AUTO : PIANO_OSK_MANUAL;
+}
+
+static inline enum PianoOskAction piano_osk_fallback(enum PianoOskMode mode, enum PianoOskAction action,
+                                                    bool ready, bool waiting, bool enabled, bool running,
+                                                    bool active, bool known) {
+    if (active || (!known && !enabled && running)) return PIANO_OSK_NONE;
+    if (mode == PIANO_OSK_MANUAL) return action;
+    if (ready) return known && (enabled || running) ? PIANO_OSK_HIDE : PIANO_OSK_NONE;
+    if (waiting || (enabled && running)) return PIANO_OSK_NONE;
+    return PIANO_OSK_SHOW;
 }
 
 #ifdef __cplusplus

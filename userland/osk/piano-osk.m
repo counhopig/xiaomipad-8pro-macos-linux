@@ -17,6 +17,7 @@
 #include <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <os/log.h>
+#include <notify.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -66,6 +67,7 @@ typedef struct {
     char ioClass[128];
     char transport[64];
     char product[128];
+    char serial[16];
 } ExternalKeyboard;
 
 static os_log_t gLog;
@@ -233,6 +235,7 @@ static void inspectHidDevice(io_service_t service, ExternalKeyboard *info, bool 
     readUint32Property(service, CFSTR(kIOHIDProductIDKey), &info->productId);
     readStringProperty(service, CFSTR(kIOHIDTransportKey), true, info->transport, sizeof(info->transport));
     readStringProperty(service, CFSTR(kIOHIDProductKey), false, info->product, sizeof(info->product));
+    readStringProperty(service, CFSTR(kIOHIDSerialNumberKey), false, info->serial, sizeof(info->serial));
     hidInspectUsages(service, &info->primaryUsagePage, &info->primaryUsage, hasUsage);
     bool builtIn = false;
     readBoolProperty(service, CFSTR(kIOHIDBuiltInKey), &builtIn);
@@ -280,24 +283,63 @@ static void refreshCoverAttached(void) {
     }
 }
 
+static PianoOskSession gTouch;
+static int gModeToken, gSeenToken;
+static void reconcile(const char *trigger);
+
+static bool isTouchKeyboard(const ExternalKeyboard *info) {
+    char user[16];
+    snprintf(user, sizeof(user), "%u", getuid());
+    return strcmp(info->product, TOUCH_KEYBOARD_PRODUCT) == 0 && strcmp(info->serial, user) == 0;
+}
+
+static void setMode(enum PianoOskMode mode) {
+    if (gTouch.mode && (gTouch.mode & PIANO_OSK_MODE_BITS) == mode) return;
+    // Reserve bit 2 for the hidden reply. A late reply cannot acknowledge a new request.
+    gTouch.mode = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) & ~UINT64_C(7)) | mode;
+    char name[64];
+    snprintf(name, sizeof(name), PIANO_OSK_MODE_FORMAT, getuid());
+    notify_set_state(gModeToken, gTouch.mode);
+    notify_post(name);
+    gTouch.waiting = gRunning && mode != PIANO_OSK_MANUAL;
+    if (!gTouch.waiting) return;
+    const uint64_t generation = gTouch.mode;
+    // Upstream allows five seconds for launchd, HID publication and window ordering.
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (generation != gTouch.mode) return;
+        gTouch.waiting = false;
+        reconcile("touch-timeout");
+    });
+}
+
 static void publishState(void) {
     if (gPolicy.protectedSession || !gRunning) return;
     @autoreleasepool {
         BOOL blocked = !gUa.switchControlEnabled || gUa.switchControlEnabled();
         [NSDistributedNotificationCenter.defaultCenter postNotificationName:OSK_STATE object:nil
-            userInfo:@{@"shown": @(gUa.isEnabled() && gUa.isRunning()), @"auto": @(gPolicy.automatic),
+            userInfo:@{@"shown": @((gTouch.device && gTouch.mode && gTouch.seen == gTouch.mode) ||
+                                    (gUa.ready && gUa.isEnabled() && gUa.isRunning())), @"auto": @(gPolicy.automatic),
                        @"blocked": @(blocked)} deliverImmediately:YES];
     }
 }
 
 static void reconcile(const char *trigger) {
-    if (!gUa.ready) return;
-    const bool enabled = gUa.isEnabled() != false;
-    const bool running = gUa.isRunning() != false;
+    const bool enabled = gUa.ready && gUa.isEnabled();
+    const bool running = gUa.ready && gUa.isRunning();
     const bool switchControlKnown = gUa.switchControlEnabled != NULL;
     const bool switchControl = switchControlKnown ? (gUa.switchControlEnabled() != false) : false;
     const bool lockOnly = gPolicy.restoreHidden;
-    const PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
+    const bool blocked = switchControl || (!switchControlKnown && running && !enabled);
+    const bool hidden = gTouch.device && gTouch.mode && gTouch.seen == (gTouch.mode | PIANO_OSK_HIDDEN);
+    const enum PianoOskMode mode = piano_osk_mode(&gPolicy, gCoverAttached, gExternalCount, blocked,
+        hidden && (gTouch.mode & PIANO_OSK_MODE_BITS) == PIANO_OSK_PINNED);
+    setMode(mode);
+    const bool ready = gTouch.device && (gTouch.seen == gTouch.mode || gTouch.seen == (gTouch.mode | PIANO_OSK_HIDDEN));
+    const bool owned = gPolicy.pinned && gPolicy.protectedSession && !blocked;
+    PianoOskDecision d = piano_osk_evaluate(&gPolicy, gCoverAttached, gExternalCount,
+        enabled || owned, running || owned, switchControl, switchControlKnown);
+    d.action = gUa.ready ? piano_osk_fallback(mode, d.action, ready, gTouch.waiting, enabled, running,
+                                             switchControl, switchControlKnown) : PIANO_OSK_NONE;
 
     // Record ownership before launching so an Aqua agent restart can undo only our show.
     if (!gLoginWindow && lockOnly != gPolicy.restoreHidden) {
@@ -430,7 +472,9 @@ static void drainHidMatched(io_iterator_t iterator, bool notifyReconcile) {
         bool isExternal = false;
         inspectHidDevice(s, &info, NULL, &isExternal);
         IOObjectRelease(s);
-        if (isExternal && addExternalKeyboard(&info)) {
+        if (isTouchKeyboard(&info)) {
+            changed |= piano_osk_bind(&gTouch, info.regId);
+        } else if (isExternal && addExternalKeyboard(&info)) {
             note("external keyboard added: reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=%s (total=%u)",
                  (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
                  info.primaryUsagePage, info.primaryUsage,
@@ -448,7 +492,9 @@ static void drainHidTerminated(io_iterator_t iterator, bool notifyReconcile) {
         IORegistryEntryGetRegistryEntryID(s, &regId);
         IOObjectRelease(s);
         ExternalKeyboard removed;
-        if (removeExternalKeyboard(regId, &removed)) {
+        if (piano_osk_unbind(&gTouch, regId)) {
+            changed = true;
+        } else if (removeExternalKeyboard(regId, &removed)) {
             note("external keyboard removed: reg=%#llx class=%s vid=%#06x pid=%#06x (total=%u)",
                  (unsigned long long)removed.regId, removed.ioClass, removed.vendorId, removed.productId, gExternalCount);
             changed = true;
@@ -500,7 +546,8 @@ static void scanSnapshot(bool verboseProbe) {
             bool hasUsage = false, isExternal = false;
             inspectHidDevice(s, &info, verboseProbe ? &hasUsage : NULL, &isExternal);
             IOObjectRelease(s);
-            if (isExternal) addExternalKeyboard(&info);
+            if (isTouchKeyboard(&info)) gTouch.device = info.regId;
+            else if (isExternal) addExternalKeyboard(&info);
             if (verboseProbe && hasUsage) {
                 printf("    reg=%#llx class=%s vid=%#06x pid=%#06x primary=%u/%u transport=%s product=\"%s\" external=%s\n",
                        (unsigned long long)info.regId, info.ioClass, info.vendorId, info.productId,
@@ -518,7 +565,13 @@ static void scanSnapshot(bool verboseProbe) {
         const bool running = gUa.ready && gUa.isRunning();
         const bool switchControlKnown = gUa.ready && gUa.switchControlEnabled != NULL;
         const bool switchControl = switchControlKnown ? (gUa.switchControlEnabled() != false) : false;
-        const PianoOskDecision d = piano_osk_evaluate(&preview, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
+        const enum PianoOskMode mode = piano_osk_mode(&preview, gCoverAttached, gExternalCount,
+            switchControl || (!switchControlKnown && running && !enabled), false);
+        PianoOskDecision d = piano_osk_evaluate(&preview, gCoverAttached, gExternalCount, enabled, running, switchControl, switchControlKnown);
+        const bool ready = gTouch.device && gTouch.mode && (gTouch.mode & PIANO_OSK_MODE_BITS) == mode &&
+            (gTouch.seen == gTouch.mode || gTouch.seen == (gTouch.mode | PIANO_OSK_HIDDEN));
+        d.action = piano_osk_fallback(mode, d.action, ready, false, enabled, running, switchControl, switchControlKnown);
+        printf("  touch: device=%d mode=%u ready=%d (system decision after timeout)\n", !!gTouch.device, mode, ready);
         const char *act = d.action == PIANO_OSK_SHOW ? "show" : d.action == PIANO_OSK_HIDE ? "hide" : "none";
         printf("  external-keyboards: %u\n", gExternalCount);
         printf("  decision: %s (reason=%s has-keyboard=%d)\n",
@@ -556,18 +609,27 @@ int main(int argc, char **argv) {
                 CFPreferencesGetAppBooleanValue(CFSTR("LockOnly"), CFSTR(APP_ID), NULL));
         } else gPolicy.protectedSession = true;
 
-        if (doProbe) {
-            scanSnapshot(true);
-            return gUa.ready ? 0 : 1;
-        }
+        if (!gUa.ready) note("%s; no system keyboard fallback", gUa.error);
+        char name[64];
+        snprintf(name, sizeof(name), PIANO_OSK_MODE_FORMAT, getuid());
+        notify_register_check(name, &gModeToken);
+        snprintf(name, sizeof(name), PIANO_OSK_SEEN_FORMAT, getuid());
+        notify_register_dispatch(name, &gSeenToken, dispatch_get_main_queue(), ^(int token) {
+            notify_get_state(token, &gTouch.seen);
+            if (gRunning) reconcile("touch-state");
+        });
+        notify_get_state(gSeenToken, &gTouch.seen);
+        uint64_t previous = 0;
+        notify_get_state(gModeToken, &previous);
+        gPolicy.pinned = !gLoginWindow && !gPolicy.restoreHidden && previous == gTouch.seen &&
+            ((previous & PIANO_OSK_MODE_BITS) == PIANO_OSK_PINNED ||
+             (gPolicy.protectedSession && !gPolicy.automatic &&
+              (previous & PIANO_OSK_MODE_BITS) == PIANO_OSK_ALWAYS));
 
-        if (!gUa.ready) {
-            note("%s; exiting cleanly", gUa.error);
-            return doOnce ? 1 : 0;
-        }
-
-        if (doOnce) {
-            scanSnapshot(false);
+        if (doProbe || doOnce) {
+            gTouch.mode = previous;
+            scanSnapshot(doProbe);
+            if (doProbe) return gUa.ready ? 0 : 1;
             reconcile("startup");
             return 0;
         }
