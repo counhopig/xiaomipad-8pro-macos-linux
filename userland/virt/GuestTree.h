@@ -75,10 +75,16 @@ static inline void tree_cells(struct tree *t, const char *name, const uint32_t *
 #define FLAG(t, name) tree_name(t, name, 0)
 #define WIDE(v) (uint32_t)((uint64_t)(v) >> 32), (uint32_t)(v)
 
+// Named guests have two trees. RM sees the lent image, Linux sees only shared RAM.
+struct named_boot {
+    uint64_t image, initrd, end;
+};
 // The bytes written, or 0 when they do not fit.
-static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint64_t pool, uint32_t pool_label, unsigned cpus,
-                                  unsigned devices, const char *command)
+static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, uint32_t cap, uint64_t ram, uint64_t pool,
+                                  uint32_t pool_label, unsigned cpus, unsigned devices, const char *command)
 {
+    const int rm = boot && !command;
+    const uint64_t base = rm ? boot->image : GUEST_RAM;
     enum { gic = 1, bounce = 2, header = 40, reserve = 16 };
     struct tree t = {.at = out, .cap = cap, .bytes = header + reserve};
     char name[48];
@@ -92,16 +98,22 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
     tree_string(&t, "compatible", "linux,dummy-virt");
     tree_open(&t, "memory");   // by this name the resource manager finds it
     tree_string(&t, "device_type", "memory");
-    CELLS(&t, "reg", WIDE(GUEST_RAM), WIDE(ram));
+    CELLS(&t, "reg", WIDE(base), WIDE(ram));
     tree_close(&t);
     tree_open(&t, "chosen");
-    tree_string(&t, "bootargs", command);
+    if (command) tree_string(&t, "bootargs", command);
+    if (boot && !rm) {
+        CELLS(&t, "linux,initrd-start", WIDE(boot->initrd));
+        CELLS(&t, "linux,initrd-end", WIDE(boot->end));
+    }
     tree_close(&t);
     tree_open(&t, "interrupt-controller");
     tree_string(&t, "compatible", "arm,gic-v3");
     FLAG(&t, "interrupt-controller");
     CELLS(&t, "#interrupt-cells", 3);
     CELLS(&t, "#address-cells", 0);
+    // Gic::below(GUEST_VIRTIO, 1), dev 95acd47e gunyah/src/lib.rs.
+    if (boot) CELLS(&t, "reg", 0, GUEST_VIRTIO - 0x30000, 0, 0x10000, 0, GUEST_VIRTIO - 0x20000, 0, 0x20000);
     CELLS(&t, "phandle", gic);
     tree_close(&t);
     tree_open(&t, "cpus");
@@ -124,7 +136,7 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
     tree_close(&t);
     tree_open(&t, "psci");
     tree_string(&t, "compatible", "arm,psci-1.0");
-    tree_string(&t, "method", "hvc");
+    tree_string(&t, "method", boot ? "smc" : "hvc");
     tree_close(&t);
     for (unsigned i = 0; i < devices; ++i) {
         const uint64_t base = GUEST_VIRTIO + i * 0x1000ull;
@@ -137,6 +149,8 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
         FLAG(&t, "dma-coherent");
         tree_close(&t);
     }
+    if (boot && !rm) goto finish;
+    if (rm) goto config;
     tree_open(&t, "reserved-memory");
     CELLS(&t, "#address-cells", 2);
     CELLS(&t, "#size-cells", 2);
@@ -149,6 +163,7 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
     CELLS(&t, "phandle", bounce);
     tree_close(&t);
     tree_close(&t);
+config:
     tree_open(&t, "gunyah-vm-config");
     tree_string(&t, "image-name", "piano-virt");
     tree_string(&t, "vm-type", "aarch64-guest");
@@ -157,7 +172,7 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
     tree_open(&t, "memory");
     CELLS(&t, "#address-cells", 2);
     CELLS(&t, "#size-cells", 2);
-    CELLS(&t, "base-address", WIDE(GUEST_RAM));
+    CELLS(&t, "base-address", WIDE(base));
     CELLS(&t, "size-min", WIDE(ram));
     CELLS(&t, "size-max", WIDE(ram));
     tree_close(&t);
@@ -172,6 +187,20 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
     tree_close(&t);
     tree_open(&t, "vdevices");
     tree_string(&t, "generate", "/hypervisor");
+    // dev 95acd47e gunyah/src/tree.rs, shm-ram names the shared parcel.
+    if (rm) {
+        tree_open(&t, "shm-ram");
+        tree_string(&t, "vdevice-type", "shm");
+        tree_string(&t, "generate", "/hypervisor/shm-ram");
+        FLAG(&t, "peer-default");
+        CELLS(&t, "dma_base", 0, 0);
+        tree_open(&t, "memory");
+        CELLS(&t, "label", pool_label);
+        CELLS(&t, "#address-cells", 2);
+        CELLS(&t, "base", WIDE(GUEST_RAM));
+        tree_close(&t);
+        tree_close(&t);
+    }
     for (unsigned i = 0; i < devices; ++i) {
         snprintf(name, sizeof name, "bell-%u", GUEST_BELL + i);
         tree_open(&t, name);
@@ -186,6 +215,7 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
     }
     tree_close(&t);
     tree_close(&t);
+finish:
     tree_close(&t);
     tree_word(&t, 9);
     const uint32_t structure = t.bytes - header - reserve, strings = t.bytes;
@@ -198,4 +228,10 @@ static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint
     for (unsigned i = 0; i < sizeof words / sizeof *words; ++i)
         tree_word(&t, words[i]);
     return total;
+}
+
+static inline uint32_t guest_tree(uint8_t *out, uint32_t cap, uint64_t ram, uint64_t pool, uint32_t pool_label, unsigned cpus,
+                                  unsigned devices, const char *command)
+{
+    return build_tree(NULL, out, cap, ram, pool, pool_label, cpus, devices, command);
 }
