@@ -3,6 +3,7 @@
 import math
 import random
 import struct
+import time
 import unittest
 
 import air
@@ -658,6 +659,28 @@ after:
         self.assertEqual([1, 2, 5], got)
         with self.assertRaisesRegex(lab.Refused, 'Inline assembly'):
             self.evaluate(loop.replace('TEXT', 'nop'), [I], [I], [[1]])
+
+    def test_loops_that_hand_values_round_compile_as_fast_as_others(self):
+        """Mesa's nir_unsigned_upper_bound went through all loops before a value again, for each value of each loop. The sum is multiplied by what
+        only that bound shows to be zero: with nothing left for the back end, its time does not hide the difference."""
+        took = []
+        for handed_round in (False, True):
+            text, before, held, total = 'br label %start\nstart:\nbr label %loop0\n', '%start', ['%x0'] * 800, '%x0'
+            for l in range(20):
+                now = [f'%v{l}.{k}' for k in range(len(held))]
+                then = [*now[1:], f'%w{l}.0'] if handed_round else [f'%w{l}.{k}' for k in range(len(now))]
+                text += f'loop{l}:\n%n{l} = phi i32 [ 0, {before} ], [ %m{l}, %turn{l} ]\n%s{l} = phi i32 [ {total}, {before} ], [ %t{l}.{len(now) - 1}, %turn{l} ]\n'
+                text += ''.join(f'{v} = phi i32 [ {was}, {before} ], [ {next}, %turn{l} ]\n' for v, was, next in zip(now, held, then))
+                text += f'%c{l} = icmp ult i32 %n{l}, %x0\nbr i1 %c{l}, label %turn{l}, label %loop{l + 1}\nturn{l}:\n%m{l} = add i32 %n{l}, 1\n'
+                text += ''.join(f'%t{l}.{k} = xor i32 {f"%t{l}.{k - 1}" if k else f"%s{l}"}, {v}\n' for k, v in enumerate(now))
+                text += ''.join(f'%w{l}.{k} = add i32 {v}, 16\n' for k, v in enumerate(now) if f'%w{l}.{k}' in then) + f'br label %loop{l}\n'
+                before, held, total = f'%loop{l}', now, f'%s{l}'
+            text += f'loop20:\n%low = and i32 %x0, 4095\n%never = icmp ugt i32 %low, 5000\n%zero = zext i1 %never to i32\n%r0 = mul i32 {total}, %zero'
+            bitcode = air.assemble(air.kernel(text, [I], [I]))
+            start = time.process_time()
+            lab.compile(bitcode, lab.COMPUTE)
+            took.append(time.process_time() - start)
+        self.assertLess(took[1], 2 * took[0])
 
     def test_atomics_of_64_bits(self):
         bitcode = air.assemble("""define void @test(ptr addrspace(1) %most, i32 %i) {

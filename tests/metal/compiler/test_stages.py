@@ -7,6 +7,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+import time
 import unittest
 
 import air
@@ -763,6 +764,33 @@ store ptr addrspace(8) %whole, ptr %k1
         held, out = [lab.Buffer(struct.pack('<I', 10 * n)) for n in range(3)], lab.Buffer(bytes(16))
         lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: out.address, **{4 + n: b.address for n, b in enumerate(held)}}), (1, 1, 1), (4, 1, 1))
         self.assertEqual((20, 0, 0, 10), struct.unpack('<4I', out.bytes()))
+
+
+class Branches(unittest.TestCase):
+    def test_without_an_else_compile_as_fast_as_with_one(self):
+        """Mesa's opt_jump went through all instructions again for each empty else that it removed. The better of two times counts, as others use
+        the machine too."""
+        took = []
+        for sides in (('then',), ('then', 'else'), ('then',)):
+            text = 'br label %if0\n'
+            for n in range(2000):
+                text += f'''if{n}:
+%at{n} = getelementptr i32, ptr addrspace(1) %b0, i32 {n}
+%v{n} = load i32, ptr addrspace(1) %at{n}
+%c{n} = icmp slt i32 %v{n}, 0
+br i1 %c{n}, label %then{n}, label %{f'else{n}' if 'else' in sides else f'if{n + 1}'}
+'''
+                for side in sides:
+                    text, value = text + f'{side}{n}:\n', f'%v{n}'
+                    for k in range(20):                # more than ir3 predicates, which takes no block away
+                        text += f'%{side}{n}.m{k} = mul i32 {value}, {2 * k + len(side) + 3}\n%{side}{n}.x{k} = xor i32 %{side}{n}.m{k}, %i\n'
+                        value = f'%{side}{n}.x{k}'
+                    text += f'store i32 {value}, ptr addrspace(1) %at{n}\nbr label %if{n + 1}\n'
+            bitcode = air.assemble(air.kernel(text + 'if2000:\n%r0 = add i32 0, 0', [], ['i32']))
+            start = time.process_time()
+            lab.compile(bitcode, lab.COMPUTE)
+            took.append(time.process_time() - start)
+        self.assertLess(min(took[0], took[2]), 0.75 * took[1])
 
 
 class EndlessLoops(unittest.TestCase):

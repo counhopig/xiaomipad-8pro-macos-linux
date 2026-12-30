@@ -1764,13 +1764,13 @@ run = 'PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/driver_contract.py "$MACOS_
 
 [[test]]
 name = "metal-compiler"
-paths = ["userland/metal/compiler/", "userland/metal/shader_abi.h", "userland/metal/mesa/", "tests/metal/compiler/"]
+paths = ["userland/metal/compiler/", "userland/metal/shader_abi.h", "userland/metal/mesa/", "tests/metal/compiler/", "tools/build-support/metal_backend.py", "pins/mesa.lock.toml"]
 needs = ["METAL_COMPILER_LAB"]
 run = 'PYTHONDONTWRITEBYTECODE=1 METAL_COMPILER_LAB="$METAL_COMPILER_LAB" python3 -m unittest discover -s tests/metal/compiler'
 
 [[test]]
 name = "metal-backend"
-paths = ["userland/metal/backend/", "userland/metal/mesa/", "userland/metal/shader_abi.h", "drivers/soc/gpu/Sm8750Gpu/gpu_abi.h", "tests/metal/backend/", "tools/build-support/metal_backend.py", "pins/mesa.lock.toml"]
+paths = ["userland/metal/backend/", "userland/metal/mesa/", "userland/metal/shader_abi.h", "drivers/soc/gpu/Sm8750Gpu/gpu_abi.h", "drivers/common/include/SurfacePixels.h", "tests/metal/backend/", "tools/build-support/metal_backend.py", "pins/mesa.lock.toml"]
 needs = ["METAL_MESA_SOURCE"]
 run = "python3 tests/metal/backend/run.py"
 
@@ -2386,7 +2386,7 @@ run = "python3 tests/tools/test_metal_linkage.py"
 
 [[test]]
 name = "metal-wiring"
-paths = ["tests/build/test_metal_wiring.py", "tools/build", "tools/build-support/", "drivers/soc/gpu/", "drivers/board/piano/touch/", "userland/metal/", "userland/bench/metal/", "userland/menubar/", "userland/diag/", "pins/mesa.lock.toml", "pins/metal-compiler.lock.toml"]
+paths = ["tests/build/test_metal_wiring.py", "tests/host-tests.toml", "tools/build", "tools/build-support/", "drivers/soc/gpu/", "drivers/board/piano/touch/", "userland/metal/", "userland/bench/metal/", "userland/menubar/", "userland/diag/", "pins/mesa.lock.toml", "pins/metal-compiler.lock.toml"]
 run = "python3 tests/build/test_metal_wiring.py"
 
 [[test]]

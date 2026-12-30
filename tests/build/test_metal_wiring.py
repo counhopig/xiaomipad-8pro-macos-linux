@@ -2,6 +2,7 @@
 """The graphics product, from the accelerator's personality to the files on the booted project volume."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import plistlib
 import runpy
@@ -20,6 +21,24 @@ IMAGE = 'sha256:' + '1' * 64
 
 
 class MetalWiringTests(unittest.TestCase):
+    def test_shared_inputs_select_the_metal_tests(self):
+        # Use pr-check's selector. With no external inputs it reports the selected suites without building Mesa.
+        checker = runpy.run_path(str(REPO / 'tools/pr-check'))
+        manifest = (REPO / 'tests/host-tests.toml').read_text()
+        metal = ''.join('[[test]]' + row for row in manifest.split('[[test]]')[1:]
+                        if row.strip().startswith(('name = "metal-backend"', 'name = "metal-compiler"')))
+        select = checker['check_tests']
+        with patch.dict(select.__globals__, git=lambda *args, **kw: metal), patch.dict(os.environ, METAL_COMPILER_LAB='', METAL_MESA_SOURCE=''):
+            for source in ('userland/metal/mesa/nir_commands.h', 'tools/build-support/metal_backend.py',
+                           'pins/mesa.lock.toml', 'drivers/common/include/SurfacePixels.h'):
+                with self.subTest(source=source):
+                    checker['findings'].clear()
+                    select([('rev', 'rev', '')], {'rev': [checker['File'](source, source)]})
+                    selected = {where for _, _, _, gate, where, _ in checker['findings'] if gate == 'tests'}
+                    self.assertIn('metal-backend', selected)
+                    if not source.endswith('SurfacePixels.h'):
+                        self.assertIn('metal-compiler', selected)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
@@ -70,7 +89,7 @@ class MetalWiringTests(unittest.TestCase):
         self.assertEqual(patches, sorted(p.name for p in series.parent.glob('*.patch')))
         self.assertTrue(any('-ir3-' in p for p in patches))
         self.assertTrue(any('-tu-' in p for p in patches))
-        self.assertEqual([int(name[:4]) for name in patches], [*range(1, 49), 50, *range(54, 58)])
+        self.assertEqual([int(name[:4]) for name in patches], [*range(1, 49), 50, *range(54, 58), *range(60, 68)])
         for name in patches:
             self.assertRegex(name, r"^[0-9]{4}-")
             self.assertIn('diff --git ', (series.parent / name).read_text())
