@@ -15,3 +15,14 @@ LaunchAgent, build.py, rise policy and tests, and the daemon's UID matching
 and five-second notification protocol derive from that revision.
 Piano adaptations retain PianoKeyboard attachment, PianoStatus as the
 sole menu, explicit desktop visibility, opt-in auto-show and lock ownership.
+
+The relative pointer, direct touch routing, session checks and device
+teardown in TouchPad.h, PadDevice.h, OskSession.h, tests/osk_session.h
+and TouchKeyboard.m adapt
+[yzddmr6/onepluspad-2pro-macos PR #1134](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1134)
+at [6e1536cb20](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/6e1536cb206a504f4af836e8317c5274244ce32d)
+under BSD-2-Clause-Patent. Piano adds tap-to-click, a fourth report byte
+for two-finger vertical scrolling and a local key beside Space. Hold L
+and move another finger to drag, or press R for secondary click. The
+keyboard button restores the previous split preference. The pointer
+requires an unlocked console session with an explicit false lock flag.

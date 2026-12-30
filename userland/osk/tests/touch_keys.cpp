@@ -253,7 +253,13 @@ static void testRelease() {
     assert(touch_up(&h.state, keyOf(kA), true).count == 0 && touch_up(&h.state, keyOf(kShift), true).count == 0 && h.idle());
 }
 
+#include "touch_pad.h"
+#include "osk_session.h"
+
 int main() {
+    testSessionFields();
+    testPad();
+    testInputBoundaries();
     testLayoutSource();
     testLayout();
     testHalves();

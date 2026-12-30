@@ -11,8 +11,10 @@
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <notify.h>
-#include "OskPolicy.h"
-#include "TouchKeys.h"
+#import <CoreGraphics/CGSession.h>
+#import <IOKit/IOKitLib.h>
+#include "PadDevice.h"
+#include "OskSession.h"
 #include "TouchLayout.h"
 
 // From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
@@ -79,6 +81,7 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
 @property TouchPart part;
 - (void)touches:(NSEvent *)event;
 - (void)forgetFingers;
+- (void)cancelFingers;
 @end
 
 @interface KeyTouches : NSGestureRecognizer
@@ -86,6 +89,13 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
 
 @interface Keyboard : NSObject <CAAnimationDelegate>
 - (void)press:(unsigned)key at:(NSTimeInterval)time;
+- (void)resetInput:(InputBoundary)boundary;
+- (BOOL)padActive;
+- (BOOL)padEligible;
+- (BOOL)shown;
+- (uint64_t)interaction;
+- (uint8_t)padButtons;
+- (void)padFrame:(NSData *)frame time:(double)time;
 - (void)lift:(unsigned)key at:(NSTimeInterval)time;
 - (void)enter:(id)controller client:(id<IMKTextInput>)client;
 - (void)leave:(id)controller;
@@ -122,13 +132,25 @@ static Keyboard *keyboard;
 }
 
 - (void)touchesCancelledWithEvent:(NSEvent *)event {
-    [self touchesEndedWithEvent:event];
+    (void)event;
+    [keyboard resetInput:kInputCancel];
+    self.state = NSGestureRecognizerStateCancelled;
+}
+
+- (void)touchesMovedWithEvent:(NSEvent *)event {
+    [(KeyView *)self.view touches:event];
+}
+
+- (void)reset {
+    [(KeyView *)self.view cancelFingers];
+    [super reset];
 }
 @end
 
 @implementation KeyView {
     NSMutableDictionary<id<NSCopying>, NSNumber *> *fingers;  // the key under each
     NSEvent *seen;
+    uint64_t nextFinger;
 }
 
 - (instancetype)initWithFrame:(NSRect)frame {
@@ -146,6 +168,11 @@ static Keyboard *keyboard;
     return YES;
 }
 
+- (void)cancelFingers {
+    for (id finger in fingers.allKeys)
+        if (![finger isEqual:@"mouse"]) return [keyboard resetInput:kInputCancel];
+}
+
 - (void)forgetFingers {
     [fingers removeAllObjects];
 }
@@ -160,7 +187,7 @@ static Keyboard *keyboard;
 - (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
     const NSSize size = self.bounds.size;
     const unsigned key = touch_hit((float)p.x, (float)p.y, self.part, (float)size.width, (float)size.height);
-    [self lift:finger at:time];
+    if (fingers[finger]) return;
     if (key == kTouchKeyCount) return;
     fingers[finger] = @(key);
     [keyboard press:key at:time];
@@ -170,8 +197,34 @@ static Keyboard *keyboard;
 - (void)touches:(NSEvent *)event {
     if (event == seen) return;
     seen = event;
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded | NSTouchPhaseCancelled inView:self])
+    if (!keyboard.shown) return;
+    if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return [self cancelFingers];
+    if ([event touchesMatchingPhase:NSTouchPhaseCancelled inView:self].count) return [keyboard resetInput:kInputCancel];
+    const uint64_t began = keyboard.interaction;
+    if (keyboard.padActive) {
+        if (self.part != kTouchWhole) return;
+        const NSSize size = self.bounds.size;
+        const NSTouchPhase phases[] = {NSTouchPhaseBegan, NSTouchPhaseMoved, NSTouchPhaseEnded};
+        NSMutableData *frame = [NSMutableData data];
+        // Vacate a role before assigning its next finger in the same event.
+        for (int i = kPadEnded; i >= kPadBegan; --i) {
+            for (NSTouch *t in [event touchesMatchingPhase:phases[i] inView:self]) {
+                if (i == kPadBegan && !fingers[t.identity]) fingers[t.identity] = @(++nextFinger);
+                const uint64_t finger = fingers[t.identity].unsignedLongLongValue;
+                if (!finger) continue;
+                if (i == kPadEnded) [fingers removeObjectForKey:t.identity];
+                const NSPoint p = [t locationInView:self];
+                const PadSample sample = {finger, (PadPhase)i, pad_hit(p.x, p.y, size.width, size.height), p.x, p.y};
+                [frame appendBytes:&sample length:sizeof(sample)];
+            }
+        }
+        [keyboard padFrame:frame time:event.timestamp];
+        return;
+    }
+    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded inView:self]) {
         [self lift:(id<NSCopying>)t.identity at:event.timestamp];
+        if (began != keyboard.interaction) return;
+    }
     for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self])
         [self press:(id<NSCopying>)t.identity point:[t locationInView:self] at:event.timestamp];
 }
@@ -183,6 +236,7 @@ static Keyboard *keyboard;
 
 // A pen comes as a mouse, and a mouse may type as well.
 - (void)mouseDown:(NSEvent *)event {
+    if (!keyboard.shown || keyboard.padActive || !(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
     [self press:@"mouse" point:[self convertPoint:event.locationInWindow fromView:nil] at:event.timestamp];
 }
 
@@ -195,30 +249,33 @@ static Keyboard *keyboard;
     const CGFloat unit = height / kTouchRows;
     [NSColor.unemphasizedSelectedContentBackgroundColor setFill];
     NSRectFill(dirty);
-    for (unsigned key = 0; key < kTouchKeyCount; ++key) {
-        const TouchRect r = touch_rect(key, self.part, width, height);
+    const BOOL pad = keyboard.padActive;
+    NSArray *labels = pad ? @[@"L", @"R", @"keyboard", @"keyboard.chevron.compact.down"] : nil;
+    for (unsigned key = pad ? kPadPrimary : 0; key < (pad ? (unsigned)kPadOther : kTouchKeyCount); ++key) {
+        const TouchRect r = pad ? pad_rect((PadRole)key, width, height) : touch_rect(key, self.part, width, height);
         if (!r.w) continue;
         const NSRect cap = NSInsetRect(NSMakeRect(r.x, r.y, r.w, r.h), unit * 0.05, unit * 0.05);
         if (!NSIntersectsRect(cap, dirty)) continue;
-        const BOOL on = [keyboard isOn:key];
+        NSString *label = pad ? labels[key - kPadPrimary] : [keyboard legend:key];
+        const BOOL on = pad ? (keyboard.padButtons & (1u << (key - kPadPrimary))) != 0 : [keyboard isOn:key];
         [on ? NSColor.controlAccentColor : NSColor.controlColor setFill];
         [[NSBezierPath bezierPathWithRoundedRect:cap xRadius:unit * 0.12 yRadius:unit * 0.12] fill];
-        if (kTouchKeys[key].usage == kTouchSpace) continue;
+        if (!pad && kTouchKeys[key].usage == kTouchSpace) continue;
 
         NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
-        const CGFloat size = unit * (kTouchKeys[key].name ? 0.24 : 0.4);
-        if (touch_is_symbol(key)) {
+        const CGFloat size = unit * (!pad && kTouchKeys[key].name ? 0.24 : 0.4);
+        if (pad ? key >= kPadReturn : touch_is_symbol(key)) {
             NSImageSymbolConfiguration *look = [[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]
                 configurationByApplyingConfiguration:[NSImageSymbolConfiguration configurationWithHierarchicalColor:ink]];
-            NSImage *image = [[NSImage imageWithSystemSymbolName:[keyboard legend:key] accessibilityDescription:nil]
+            NSImage *image = [[NSImage imageWithSystemSymbolName:label accessibilityDescription:nil]
                 imageWithSymbolConfiguration:look];
             const NSSize extent = image.size;
             [image drawInRect:NSMakeRect(NSMidX(cap) - extent.width / 2, NSMidY(cap) - extent.height / 2, extent.width, extent.height)
                      fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1 respectFlipped:YES hints:nil];
         } else {
             NSDictionary *look = @{NSFontAttributeName: [NSFont systemFontOfSize:size], NSForegroundColorAttributeName: ink};
-            const NSSize extent = [[keyboard legend:key] sizeWithAttributes:look];
-            [[keyboard legend:key] drawAtPoint:NSMakePoint(NSMidX(cap) - extent.width / 2, NSMidY(cap) - extent.height / 2)
+            const NSSize extent = [label sizeWithAttributes:look];
+            [label drawAtPoint:NSMakePoint(NSMidX(cap) - extent.width / 2, NSMidY(cap) - extent.height / 2)
                                 withAttributes:look];
         }
     }
@@ -231,6 +288,12 @@ static Keyboard *keyboard;
     id fingers, mice;  // the monitors of presses in other applications
     int modeToken, seenToken;
     TouchState state;
+    TouchPad pad;
+    IOHIDUserDeviceRef pointer;
+    uint64_t interaction;
+    unsigned blocked;
+    IONotificationPortRef arrivals;
+    io_iterator_t keyboards;
     NSTimeInterval since[kTouchKeyCount];
     BOOL capsLock;
     NSArray<NSString *> *legends;
@@ -263,15 +326,21 @@ static Keyboard *keyboard;
     panels = @[[self newPanel], [self newPanel]];
     views = @[panels[0].contentView.subviews[0], panels[1].contentView.subviews[0]];
     putAboveLockScreen(panels);
-    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(tellSeen)
-                                               name:NSWindowDidChangeOcclusionStateNotification object:panels[0]];
+    for (NSPanel *panel in panels)
+        [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(occlusion:)
+                                                   name:NSWindowDidChangeOcclusionStateNotification object:panel];
     split = [NSUserDefaults.standardUserDefaults boolForKey:@"split"];
 
     [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(screenChanged)
                                                name:NSApplicationDidChangeScreenParametersNotification object:nil];
     NSNotificationCenter *workspace = NSWorkspace.sharedWorkspace.notificationCenter;
-    [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceWillSleepNotification object:nil];
-    [workspace addObserver:self selector:@selector(letGo) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+    for (NSString *name in @[NSWorkspaceWillSleepNotification, NSWorkspaceDidWakeNotification,
+                             NSWorkspaceSessionDidResignActiveNotification, NSWorkspaceSessionDidBecomeActiveNotification])
+        [workspace addObserver:self selector:@selector(sessionChanged:) name:name object:nil];
+    for (NSString *name in @[@"com.apple.screenIsLocked", @"com.apple.screenIsUnlocked"])
+        [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionChanged:) name:name object:nil
+                                                suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    [self watchKeyboards];
     [workspace addObserver:self selector:@selector(tellSeen) name:NSWorkspaceScreensDidWakeNotification object:nil];
     // AppKit holds these back from an application that is not active, and this one never is.
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(relabel)
@@ -310,6 +379,103 @@ static Keyboard *keyboard;
     return panel;
 }
 
+#pragma mark Trackpad
+
+- (BOOL)shown { return shown; }
+- (BOOL)padActive { return pointer != NULL; }
+- (uint8_t)padButtons { return pad.buttons; }
+- (uint64_t)interaction { return interaction; }
+
+- (void)resetInput:(InputBoundary)boundary {
+    const BOOL restore = self.padActive;
+    [self letGo:boundary];
+    if (restore) [self settleAfter:0];
+}
+
+- (void)occlusion:(NSNotification *)note {
+    NSWindow *window = note.object;
+    if (!(window.occlusionState & NSWindowOcclusionStateVisible) &&
+        (window == panels[0] || views[0].part == kTouchLeftHalf)) [self resetInput:kInputOccluded];
+    if (window == panels[0]) [self tellSeen];
+}
+
+// A second external keyboard can arrive without a mode change from piano-osk.
+static void keyboardAdded(void *context, io_iterator_t iterator) {
+    BOOL added = NO;
+    for (io_service_t service; (service = IOIteratorNext(iterator)); ) {
+        IOObjectRelease(service);
+        added = YES;
+    }
+    if (added) [(__bridge Keyboard *)context resetInput:kInputAttached];
+}
+
+- (void)watchKeyboards {
+    arrivals = IONotificationPortCreate(kIOMainPortDefault);
+    if (!arrivals) return;
+    IONotificationPortSetDispatchQueue(arrivals, dispatch_get_main_queue());
+    NSMutableDictionary *match = CFBridgingRelease(IOServiceMatching("IOHIDDevice"));
+    match[@kIOPropertyMatchKey] = @{@kIOHIDPrimaryUsagePageKey: @(PIANO_OSK_HID_PAGE_GENERIC_DESKTOP),
+                                    @kIOHIDPrimaryUsageKey: @(PIANO_OSK_HID_USAGE_GD_KEYBOARD)};
+    if (IOServiceAddMatchingNotification(arrivals, kIOFirstMatchNotification, (__bridge_retained CFDictionaryRef)match,
+                                         keyboardAdded, (__bridge void *)self, &keyboards) == KERN_SUCCESS)
+        keyboardAdded(NULL, keyboards);
+}
+
+- (void)sessionChanged:(NSNotification *)note {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self sessionChanged:note]; });
+        return;
+    }
+    NSString *name = note.name;
+    if ([name isEqual:NSWorkspaceWillSleepNotification]) [self resetInput:kInputSleep];
+    else if ([name isEqual:NSWorkspaceDidWakeNotification]) [self resetInput:kInputWake];
+    else if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) [self resetInput:kInputResign];
+    else if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) [self resetInput:kInputActivate];
+    else [self resetInput:[name isEqual:@"com.apple.screenIsLocked"] ? kInputLock : kInputUnlock];
+}
+
+- (BOOL)padEligible {
+    if (!getuid() || !shown || !keyboards || !(panels[0].occlusionState & NSWindowOcclusionStateVisible)) return NO;
+    NSDictionary *session = CFBridgingRelease(CGSessionCopyCurrentDictionary());
+    return pad_session_allowed((__bridge CFDictionaryRef)session, (__bridge CFNumberRef)@(getuid()), blocked, rise.mode);
+}
+
+static bool sendPad(void *context, PadReport report) {
+    if ((report.buttons || report.x || report.y || report.wheel) && !keyboard.padEligible) return false;
+    IOReturn error = IOHIDUserDeviceHandleReportWithTimeStamp(context, mach_absolute_time(),
+                                                             (const uint8_t *)&report, sizeof(report));
+    if (error) NSLog(@"pointer report unconfirmed: %#x", (unsigned)error);
+    return !error;
+}
+
+- (void)startPad {
+    [self letGo:kInputSwitch];
+    if (!self.padEligible) return;
+    const uint64_t began = interaction;
+    NSDictionary *properties = @{@kIOHIDReportDescriptorKey: [NSData dataWithBytes:kPadDescriptor length:sizeof(kPadDescriptor)],
+                                 @kIOHIDProductKey: @TOUCH_KEYBOARD_PRODUCT " Pointer",
+                                 @kIOHIDSerialNumberKey: @(getuid()).stringValue};
+    IOHIDUserDeviceRef next = IOHIDUserDeviceCreateWithProperties(NULL, (__bridge CFDictionaryRef)properties, 0);
+    if (!next) return NSLog(@"the system refused the HID pointer");
+    IOHIDUserDeviceSetDispatchQueue(next, dispatch_queue_create(TOUCH_KEYBOARD_ID ".pointer", DISPATCH_QUEUE_SERIAL));
+    IOHIDUserDeviceSetCancelHandler(next, ^{ CFRelease(next); });
+    IOHIDUserDeviceActivate(next);
+    if (!sendPad(next, (PadReport){0}) || !self.padEligible || interaction != began) return IOHIDUserDeviceCancel(next);
+    pointer = next;
+    [self settleAfter:0];
+}
+
+- (void)padFrame:(NSData *)frame time:(double)time {
+    if (!pointer || !self.padEligible) return [self resetInput:kInputCancel];
+    const uint8_t before = pad.buttons;
+    const PadRole action = pad_frame(&pad, frame.bytes, frame.length / sizeof(PadSample), time,
+                                     NSEvent.doubleClickInterval, NSFont.systemFontSize, sendPad, pointer);
+    if (action == kPadReturn) return [self resetInput:kInputReturn];
+    if (action == kPadHide) return [self resetInput:kInputHide];
+    if (action != kPadNone) return [self resetInput:kInputCancel];
+    if (pad.buttons != before) views[0].needsDisplay = YES;
+}
+
 #pragma mark Keys
 
 - (void)publish {
@@ -342,13 +508,18 @@ static Keyboard *keyboard;
 }
 
 - (void)send:(TouchReports)out {
-    for (unsigned i = 0; i < out.count; ++i)
-        IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&out.report[i], sizeof(TouchReport));
+    for (unsigned i = 0; i < out.count; ++i) {
+        if (IOHIDUserDeviceHandleReportWithTimeStamp(device, mach_absolute_time(), (const uint8_t *)&out.report[i], sizeof(TouchReport))) {
+            // The last accepted report may still hold a modifier. Retire the keyboard with its process.
+            NSLog(@"keyboard report unconfirmed");
+            exit(1);
+        }
+    }
 }
 
 - (void)press:(unsigned)key at:(NSTimeInterval)time {
     since[key] = time;
-    if (kTouchKeys[key].usage == kTouchHide) return;
+    if (kTouchKeys[key].usage == kTouchHide || kTouchKeys[key].usage == kTouchPad) return;
     const uint8_t before = state.now.modifiers;
     [self send:touch_down(&state, key)];
     [self redraw:key from:before];
@@ -358,20 +529,22 @@ static Keyboard *keyboard;
     const NSTimeInterval held = time - since[key];
     // The time after which AppKit's press gesture takes a press for more than a click.
     const BOOL tapped = held < NSEvent.doubleClickInterval;
+    if (kTouchKeys[key].usage == kTouchPad) return [self startPad];
     if (kTouchKeys[key].usage == kTouchHide) {
         if (tapped) {
             rise.up = false;
         } else {
             split = !split;
             [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
-            [self letGo];
+            [self letGo:kInputSwitch];
         }
         [self settleAfter:0];
         return;
     }
+    const uint64_t began = interaction;
     if (kTouchKeys[key].usage == kTouchCapsLock && held < kCapsLockHold)
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((kCapsLockHold - held) * NSEC_PER_SEC)), dispatch_get_main_queue(),
-                       ^{ [self up:key tapped:tapped]; });
+                       ^{ if (self->interaction == began) [self up:key tapped:tapped]; });
     else
         [self up:key tapped:tapped];
 }
@@ -382,9 +555,10 @@ static Keyboard *keyboard;
     [self redraw:key from:before];
 }
 
-- (void)letGo {
+- (void)letGo:(InputBoundary)boundary {
+    ++interaction;
+    [self send:pad_disconnect(boundary, &rise, &blocked, &pointer, &pad, &state, sendPad)];
     for (KeyView *view in views) [view forgetFingers];
-    [self send:touch_release(&state)];
     [self relabel];
 }
 
@@ -475,7 +649,7 @@ static Keyboard *keyboard;
     if (!asked || asked == generation) return;
     generation = asked;
     piano_osk_set_mode(&rise, (enum PianoOskMode)(asked & PIANO_OSK_MODE_BITS));
-    [self letGo];
+    [self letGo:kInputMode];
     [self settleAfter:0];
     // The slide up, and the lock screen's own coming.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self tellSeen]; });
@@ -500,7 +674,7 @@ static Keyboard *keyboard;
 }
 
 - (void)screenChanged {
-    [self letGo];
+    [self letGo:kInputSwitch];
     [self settleAfter:0];
 }
 
@@ -508,15 +682,16 @@ static Keyboard *keyboard;
     NSScreen *screen = nil;
     for (NSScreen *s in NSScreen.screens)
         if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
-    const BOOL raise = screen && rise.up;
+    const BOOL raise = screen && (pointer || rise.up);
+    if (!raise && shown) [self letGo:kInputCancel];
     if (raise) {
         NSRect place = screen.frame;
         const CGFloat across = place.size.width, tall = place.size.height;
-        const BOOL halves = split && across > tall;
+        const BOOL halves = !pointer && split && across > tall;
         place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
         // Not over the password, which is in the lower half. A caret may have no width, and then intersects nothing.
-        atTop = rise.mode == PIANO_OSK_ALWAYS ||
-                (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place));
+        atTop = !pointer && (rise.mode == PIANO_OSK_ALWAYS ||
+                (!NSEqualRects(caret, NSZeroRect) && NSIntersectsRect(NSInsetRect(caret, -1, -1), place)));
         if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
         views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
         views[1].part = kTouchRightHalf;
@@ -559,7 +734,7 @@ static Keyboard *keyboard;
         [view.window orderOut:nil];
         [view.layer removeAnimationForKey:@"slide"];
     }
-    [self letGo];
+    [self letGo:kInputCancel];
 }
 @end
 

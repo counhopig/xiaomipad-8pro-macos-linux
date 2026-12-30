@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-// Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name; the last two are not
+// Usages of the Keyboard/Keypad page (USB HID Usage Tables 1.4, 10) where the code asks for one by name. The last three are not
 // on that page.
 enum {
     kTouchSpace = 0x2c,
@@ -19,6 +19,7 @@ enum {
     kTouchModifiers = 0xe0,
     kTouchGlobe = 0xf0,
     kTouchHide = 0xf1,
+    kTouchPad = 0xf2,
 };
 
 typedef struct {
@@ -46,7 +47,8 @@ static const TouchKey kTouchKeys[] = {
     {0x19, 0x09, 3, 4, NULL}, {0x05, 0x0b, 3, 4, NULL}, {0x11, 0x2d, 3, 4, NULL}, {0x10, 0x2e, 3, 4, NULL}, {0x36, 0x2b, 3, 4, NULL},
     {0x37, 0x2f, 3, 4, NULL}, {0x38, 0x2c, 3, 4, NULL}, {0xe5, kTouchNoCode, 3, 11, "shift"},
     {kTouchGlobe, kTouchNoCode, 4, 4, "globe"}, {0xe0, kTouchNoCode, 4, 5, "control"}, {0xe2, kTouchNoCode, 4, 5, "option"},
-    {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchSpace, kTouchNoCode, 4, 19, "space"}, {0xe7, kTouchNoCode, 4, 5, "command"},
+    {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchPad, kTouchNoCode, 4, 4, "trackpad"},
+    {kTouchSpace, kTouchNoCode, 4, 15, "space"}, {0xe7, kTouchNoCode, 4, 5, "command"},
     {0x50, kTouchNoCode, 4, 4, "arrow.left"}, {kTouchUp, kTouchNoCode, 4, 4, "arrow.up"}, {0x51, kTouchNoCode, 4, 4, "arrow.down"},
     {kTouchRight, kTouchNoCode, 4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 4, "keyboard.chevron.compact.down"},
 };
@@ -170,6 +172,7 @@ static inline void touch_unlatch(TouchState *s, TouchReports *out) {
 static inline TouchReports touch_down(TouchState *s, unsigned key) {
     TouchReports out = {{{0, 0, {0}}}, 0};
     const uint8_t modifier = touch_modifier(key), usage = kTouchKeys[key].usage;
+    if (usage == kTouchPad || usage == kTouchHide) return out;
     const bool again = s->fingers[key]++ > 0;
     if (s->taken) touch_unlatch(s, &out);
     if (modifier) {
