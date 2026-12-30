@@ -27,6 +27,13 @@ class InputNotifier {
       if (dpuSym_ && !dpu->isInactive())
         dpu->callPlatformFunction(dpuSym_, false, reinterpret_cast<void *>(uintptr_t(source)), nullptr, nullptr, nullptr);
     }
+  }
+  // CPU hints follow accepted active reports. DPU pre-wake keeps its own debounce.
+  void delivered(uint32_t source)
+  {
+    const uint64_t now = nowNs();
+    if (lastCpuNs_ && now - lastCpuNs_ < kMinGapNs) return;
+    lastCpuNs_ = now;
     IOService *svc = cached(svc_, lookupNs_, now, "Sm8750Thermal");
     if (!svc || svc->isInactive()) return;
     if (!sym_) sym_ = OSSymbol::withCStringNoCopy("sm8750-perf-input");
@@ -66,7 +73,7 @@ class InputNotifier {
   }
   IOService *svc_ = nullptr, *dpu_ = nullptr;
   const OSSymbol *sym_ = nullptr, *dpuSym_ = nullptr;
-  uint64_t lastNs_ = 0, lookupNs_ = 0, dpuLookupNs_ = 0;
+  uint64_t lastNs_ = 0, lastCpuNs_ = 0, lookupNs_ = 0, dpuLookupNs_ = 0;
   uint32_t sent_ = 0;
 };
 

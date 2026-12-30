@@ -111,6 +111,15 @@ inline bool screenUuidValid(const char *u)
   return u[36] == 0;
 }
 
+inline bool activeScreenReport(const uint8_t *bytes)
+{
+  for (unsigned i = 0; i < kScreenSlots; ++i) {
+    const uint8_t *slot = bytes + 1 + i * kScreenSlotBytes;
+    if (slot[1] && (slot[0] & (kSlotTip | kSlotValid | kSlotUntouch)) == (kSlotTip | kSlotValid)) return true;
+  }
+  return false;
+}
+
 // The report of all slots, the report ID first. Returns its length.
 inline unsigned screenReport(const ScreenSlot slots[kScreenSlots], uint8_t out[kScreenReportBytes])
 {

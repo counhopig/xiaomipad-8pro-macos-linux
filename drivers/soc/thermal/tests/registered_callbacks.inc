@@ -231,7 +231,7 @@ void testRegisteredQuantum()
     CHECK(hw.lock.held && hw.lock.misses == 1 && hw.mmio == domain.levels[0].key);
     hw.lock.held = false;
     installed.state_update(QUANTUM_EXPIRY, 0, quantum, 0, &worker, nullptr);
-    CHECK(hw.mmio == domain.levels[1].key && schedState.sched[0].lastUpdate == clockNow);
+    CHECK(hw.mmio == domain.levels[15].key && schedState.sched[0].lastUpdate == clockNow);
     CHECK(schedState.levelChanges[0] == 1 && schedState.cswUpdates[0] == 0);
     CHECK(tracker.cores[0].slot == core.slot && tracker.cores[0].burstSlot == core.burstSlot &&
           load.stamp == dispatch);
@@ -303,6 +303,79 @@ void testOldDispatchAfterRestart()
     remoteCpu = nullptr;
 }
 
+void testFilteredSwitches()
+{
+    TestDomain hw;
+    clockNow = 100000;
+    governor::ThreadLoad high{clockNow, 0, 0, governor::kUtilOne / 2, 0}, low{clockNow, 0, 0, 0, 0};
+    perfcontrol_thread_data a{PERFCONTROL_CLASS_NONUI, &high, 100}, b{PERFCONTROL_CLASS_NONUI, &low, 100};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &a, nullptr, nullptr);
+    for (unsigned i = 0; i < 80; ++i) {
+        clockNow += 100;
+        installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, i % 2 ? &b : &a, i % 2 ? &a : &b, nullptr, nullptr);
+    }
+    CHECK(schedState.levelChanges[0] > 1 && schedState.levelChanges[0] <= 9);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &a, nullptr, nullptr, nullptr);
+    CHECK(!schedState.sched[0].nextLevel);
+
+    auto &ds = schedState.sched[0];
+    CHECK(!ds.allowSwitch(1, ds.lastUpdate + 1999, tracker.halfLife));
+    CHECK(ds.allowSwitch(1, ds.lastUpdate + 2000, tracker.halfLife));
+    CHECK(ds.allowSwitch(2, ds.lastUpdate + 1000, tracker.halfLife));
+    // Real saturation bypasses the software hold, but never the firmware limit.
+    governor::ThreadLoad hot{clockNow, governor::kUtilOne, 0, 0, 0};
+    perfcontrol_thread_data runner{PERFCONTROL_CLASS_NONUI, &hot};
+    clockNow += 50;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &runner, nullptr, nullptr);
+    CHECK(ds.nextLevel == 15);
+    clockNow += 50;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &runner, nullptr, nullptr, nullptr);
+    CHECK(!ds.nextLevel);
+}
+
+void testCappedSaturatedWake()
+{
+    TestDomain hw;
+    auto &ds = schedState.sched[0];
+    ds.maxLevel = 10;
+    CHECK(ds.rateLimitAbs == 45);
+    clockNow = 100000;
+    governor::ThreadLoad load{clockNow, governor::kUtilOne, governor::kUtilOne, governor::kUtilOne, 0};
+    perfcontrol_thread_data worker{PERFCONTROL_CLASS_NONUI, &load}, idle{PERFCONTROL_CLASS_IDLE, nullptr};
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &worker, nullptr, nullptr);
+    CHECK(ds.nextLevel == 10 && hw.mmio == 10);
+    clockNow += 100;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &worker, &idle, nullptr, nullptr);
+    CHECK(ds.nextLevel == 0 && hw.mmio == 0 && ds.lastUpdate == clockNow);
+    clockNow += 50;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idle, &worker, nullptr, nullptr);
+    CHECK(ds.nextLevel == 10 && hw.mmio == 10 && ds.lastUpdate == clockNow);
+}
+
+void testInputBoostWrap()
+{
+    constexpr uint64_t start = UINT64_MAX - 10000, duration = 50000;
+    constexpr auto floor = governor::kInputBoostFloorPerfKhz;
+    governor::Tracker active{}, expired{};
+    CHECK(active.boostInput(start, duration) == duration);
+    CHECK(active.inputBoostFloorKhz(0, start, 1) == floor);
+    CHECK(active.inputBoostFloorKhz(0, start + duration - 1, 1) == floor);
+    CHECK(!active.inputBoostFloorKhz(0, start + duration, 1));
+    CHECK(expired.boostInput(UINT64_MAX - 100000, duration) == duration);
+    CHECK(!expired.inputBoostFloorKhz(0, 1, 1));
+    expired.expireInputBoost(1);
+    CHECK(!expired.inputBoostDeadline);
+    governor::Tracker zero{};
+    CHECK(!zero.inputBoostFloorKhz(0, start, 1));
+    CHECK(zero.boostInput(UINT64_MAX - duration + 1, duration) == duration);
+    CHECK(zero.inputBoostFloorKhz(0, UINT64_MAX, 1) == floor);
+    CHECK(!zero.inputBoostFloorKhz(0, 0, 1));
+    CHECK(zero.boostInput(start, duration) == start + duration);
+    zero.expireInputBoost(0);
+    CHECK(zero.inputBoostFloorKhz(0, 1, 1) == floor);
+}
+
 void testInputBoost()
 {
     TestDomain hw;
@@ -331,26 +404,64 @@ void testInputBoost()
     schedState.fastSwitchReady = 0;
     notify(2);
     schedState.fastSwitchReady = 1;
-    CHECK(!schedState.inputBoosts && !tracker.inputBoostUntilAbs && !hw.mmio && !hw.mmio1);
+    CHECK(!schedState.inputBoosts && !tracker.inputBoostDeadline && !hw.mmio && !hw.mmio1);
 
-    // Idle domains immediately jump to per-domain input boost floors on touch/keyboard event.
+    using namespace pianotouch;
+    notify(0);
+    notify(5);
+    notify(UINTPTR_MAX);
+    using pianokeyboard::Kind;
+    auto cover = [&](Kind kind, const uint8_t *data, unsigned n, bool accepted) {
+        pianokeyboard::deliverReport(kind, data, n, [&](const uint8_t *, unsigned, bool active) {
+            if (active && accepted) notify(kind == Kind::keyboard ? 2 : 3);
+        });
+    };
+    uint8_t key[9]{5, 0, 1}, pointer[7]{};
+    cover(Kind::keyboard, key, sizeof(key), true);  // Reserved byte only
+    cover(Kind::pointer, pointer, sizeof(pointer), true);
+    key[3] = 4;
+    pointer[1] = 1;
+    cover(Kind::keyboard, key, sizeof(key), false);
+    cover(Kind::pointer, pointer, sizeof(pointer), false);
+    ScreenSlot slots[kScreenSlots]{};
+    uint8_t report[kScreenReportBytes];
+    auto touch = [&](uint8_t flags, bool delivered) {
+        slots[2] = ScreenSlot{flags, 3, 10, 20};
+        screenReport(slots, report);
+        if (delivered && activeScreenReport(report)) notify(1);
+    };
+    touch(0, true);
+    touch(kSlotValid, true);
+    touch(kSlotValid | kSlotTip | kSlotUntouch, true);
+    touch(kSlotValid | kSlotTip, false);
+    MtFinger finger{};
+    finger.state = kMtStateLift;
+    CHECK(!mtActive(&finger, 0) && !mtActive(&finger, 1));
+    finger.state = kMtStateStart;
+    CHECK(mtActive(&finger, 1));
+    CHECK(!schedState.inputBoosts && !tracker.inputBoostDeadline && !hw.mmio && !hw.mmio1);
+
+    // Only Perf lifts while Prime is idle.
     clockNow = 500000;
-    notify(1);
-    CHECK(hw.mmio == perf.levels[wantPerf].key && hw.mmio1 == prime.levels[wantPrime].key);
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 1);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow) == governor::kInputBoostFloorPrimeKhz);
-    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15], 0, 0) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.domainDemandKhz(1ULL << 6, clockNow, kPrimeOpps[0], kPrimeOpps[15], 0, 1) ==
-          governor::kInputBoostFloorPrimeKhz);
-
-    // Continuous drag extends the 200 ms deadline without issuing redundant MMIO writes.
-    clockNow += 50000;
-    notify(3);
-    CHECK(schedState.levelChanges[0] == 1 && schedState.levelChanges[1] == 1 && schedState.inputBoosts == 2);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 199999) == governor::kInputBoostFloorPerfKhz);
-    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 200000) == 0u);
-    CHECK(tracker.inputBoostFloorKhz(1, clockNow + 200000) == 0u);
+    touch(kSlotValid | kSlotTip, true);
+    CHECK(hw.mmio == perf.levels[wantPerf].key && !hw.mmio1 && schedState.inputBoosts == 1);
+    CHECK(tracker.domainDemandKhz(1, clockNow, kPerfOpps[0], kPerfOpps[15]) == governor::kInputBoostFloorPerfKhz);
+    governor::ThreadLoad bg{}, ui{};
+    tracker.contextSwitch(6, clockNow, nullptr, &bg, kPrimeOpps[0], kPrimeOpps[15], false);
+    cover(Kind::keyboard, key, sizeof(key), true);
+    CHECK(!hw.mmio1 && schedState.inputCoverage == 50000);
+    clockNow += 25000;
+    tracker.contextSwitch(6, clockNow, &bg, nullptr);
+    tracker.contextSwitch(6, clockNow, nullptr, &ui, kPrimeOpps[0], kPrimeOpps[15]);
+    cover(Kind::pointer, pointer, sizeof(pointer), true);
+    CHECK(hw.mmio1 == prime.levels[wantPrime].key && schedState.inputBoosts == 3);
+    CHECK(schedState.inputRises[0] == 1 && schedState.inputRises[1] == 1);
+    CHECK(schedState.inputCoverage == 75000);
+    for (unsigned i = 0; i < 3; ++i) CHECK(schedState.inputAccepted[i] == 1);
+    CHECK(schedState.inputArrivals[0] == 2 && schedState.inputArrivals[1] == 2);
+    CHECK(tracker.inputBoostFloorKhz(0, clockNow + 49999, 1) == governor::kInputBoostFloorPerfKhz);
+    CHECK(!tracker.inputBoostFloorKhz(0, clockNow + 50000, 1));
+    CHECK(!tracker.inputBoostFloorKhz(1, clockNow + 50000, 1ULL << 6));
 
     // Thermal ceiling strictly caps input boost.
     schedState.sched[0].maxLevel = 3;
@@ -373,10 +484,10 @@ void testInputBoost()
     notify(2);
     CHECK(hw.mmio == perf.levels[wantPerf].key && ds.nextLevel == wantPerf);
     unregisterPerfcontrol();
-    const auto boosts = schedState.inputBoosts, until = tracker.inputBoostUntilAbs;
+    const auto boosts = schedState.inputBoosts, until = tracker.inputBoostDeadline;
     clockNow += schedState.inputBoostDurationAbs;
     notify(3);
-    CHECK(schedState.inputBoosts == boosts && tracker.inputBoostUntilAbs == until);
+    CHECK(schedState.inputBoosts == boosts && tracker.inputBoostDeadline == until);
     registerPerfcontrol();  // TestDomain unregisters the active callbacks on destruction.
 }
 
@@ -394,7 +505,7 @@ void testDropWithoutIdleAndBackgroundFloorExclusion()
     perfcontrol_thread_data bgT{PERFCONTROL_CLASS_BACKGROUND, &bg1};
     perfcontrol_thread_data bg2T{PERFCONTROL_CLASS_BACKGROUND, &bg2};
     clockNow = 900000;
-    boostInputNow();
+    boostInputNow(0);
     CHECK(schedState.sched[0].nextLevel == boostLevel);
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, nullptr, &bgT, nullptr, nullptr);
     clockNow += 1000;
@@ -498,6 +609,7 @@ void testShortBurstIdleDropWithoutStuckClock()
                               (governor::kUtilOne * 85) / 100, 0};
     perfcontrol_thread_data warmT{PERFCONTROL_CLASS_NONUI, &warm};
     clockNow = 200000;
+    warmT.scheduling_latency_at_same_basepri = clockNow - warm.stamp;
     installed.csw(CONTEXT_SWITCH, 6, clockNow, 0, &idleT, &warmT, nullptr, nullptr);
     CHECK(schedState.sched[1].nextLevel > 0 && hw.mmio1 == prime.levels[schedState.sched[1].nextLevel].key);
 
@@ -551,7 +663,7 @@ void testEstimateFallsPerSleepNotPerPreemption()
     clockNow += 10000;
     heavyT.scheduling_latency_at_same_basepri = 10;   // woken 10 us ago
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &idleT, &heavyT, nullptr, nullptr);
-    CHECK(heavy.fiEst == est - ((est - left) >> 2));
+    CHECK(heavy.fiEst == governor::fade(est, governor::remains(9990, tracker.halfLife)));
 }
 
 void testWakeUnsafeRouting()
@@ -590,6 +702,7 @@ void testWakeUnsafeRouting()
     installed.csw(CONTEXT_SWITCH, 0, clockNow, PERFCONTROL_CALLOUT_WAKE_UNSAFE, &idleT, &runnerT, nullptr, nullptr);
     const unsigned wakeBeforeQ = bandwidthWakeCalls;
     const unsigned nowakeBeforeQ = bandwidthNowakeCalls;
+    schedState.sched[0].maxLevel = 1;
     const uint64_t qTime = clockNow + 10000;
     clockNow = qTime + 1;
     installed.state_update(QUANTUM_EXPIRY, 0, qTime, 0, &runnerT, nullptr);
@@ -600,6 +713,7 @@ void testWakeUnsafeRouting()
 
     // 3. Normal wake-safe CONTEXT_SWITCH routes to sm8750_bandwidth outside fcLock[0].
     clockNow += 10000;
+    schedState.sched[0].maxLevel = 15;
     const unsigned wakeBeforeSafe = bandwidthWakeCalls;
     heavy.stamp = clockNow;
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &runnerT, &heavyT, nullptr, nullptr);
@@ -644,8 +758,10 @@ void testBandwidthSerializationAndBoostContinue()
     schedState.sched[1].nextLevel = 0;
     hw.mmio = 0;
     hw.mmio1 = 0;
+    governor::ThreadLoad ui{};
+    tracker.contextSwitch(6, clockNow, nullptr, &ui, kPrimeOpps[0], kPrimeOpps[15]);
     onLockHook = [] { schedState.fcSet[0].chan = nullptr; };
-    boostInputNow();
+    boostInputNow(0);
     const unsigned wantPrime = scmi::slowestAtLeast(prime, governor::kInputBoostFloorPrimeKhz);
     CHECK(!onLockHook && hw.mmio == 0 && hw.mmio1 == prime.levels[wantPrime].key);
     schedState.fcSet[0].chan = &hw.mmio;

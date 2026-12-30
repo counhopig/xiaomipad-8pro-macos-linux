@@ -77,6 +77,10 @@ struct Zone {
     {
         for (unsigned i = 0; i < passiveCount; ++i)
             if (passiveState[i].crosses(passive[i], milliC)) return true;
+        // Only CPU zones have a bounded second vote. A skipped read cannot
+        // have relaxed that vote, so the last evaluated temperature suffices.
+        if (passiveCount == 2 && instances[1][0].upper != UINT8_MAX &&
+            temperature < piano::cpuSoftFastMilliC && milliC >= piano::cpuSoftFastMilliC) return true;
         return hasHot && hotState.crosses(hot, milliC);
     }
 };
@@ -144,7 +148,7 @@ public:
                 // and neither a sibling nor a deeper hardware vote should accelerate the ramp.
                 if (in.upper != UINT8_MAX) {
                     const unsigned cur = in.target > 0 ? unsigned(in.target) : 0;
-                    if (milliC >= piano::cpuSoftFastMilliC && milliC < piano::cpuPassive.milliC)
+                    if (milliC >= piano::cpuSoftFastMilliC)
                         in.target = in.upper;
                     else if (!throttle)
                         in.target = cur > 1 ? int(cur) - 1 : kNoTarget;

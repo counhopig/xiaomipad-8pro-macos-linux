@@ -934,6 +934,7 @@ class PianoTouch : public IOService {
   bool inputQuiescing() const;
   void deliver(const GestureOut &out);
   void send(const PointerReport &r);
+  uint32_t fLastPointer = 0;
   bool sendBytes(const uint8_t *bytes, unsigned length);
   void burst(uint64_t now, bool busy, bool end = false);
   int displayState(uint64_t now);
@@ -1958,7 +1959,18 @@ bool PianoTouch::sendBytes(const uint8_t *bytes, unsigned length)
   const IOReturn rc = report ? fHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fSent;
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
+  if (rc == kIOReturnSuccess) {
+    gGpuBoost.note();
+    if (length == 2) {
+      if (bytes[1]) gPerfInput.delivered(pianoperf::kKeyboard);
+    } else if (length == kPointerBytes || length == kPointerBytes + 1) {
+      const uint8_t *p = bytes + length - kPointerBytes;
+      const uint32_t xy = le16(p + 1) | (uint32_t(le16(p + 3)) << 16);
+      if (p[0] || p[5] || p[6] || (!fPointerDelivery.buttons && !fPointerDelivery.releaseBytes && xy != fLastPointer))
+        gPerfInput.delivered(pianoperf::kPointer);
+      fLastPointer = xy;
+    }
+  }
   if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0)) note("HID: handleReport %#x (%u failures)", rc, fSendErrors);
   return rc == kIOReturnSuccess;
 }
@@ -2084,8 +2096,10 @@ void PianoTouch::sendMt(const MtFrameOut &f, uint64_t now)
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   __atomic_add_fetch(&fMtSent, 1, __ATOMIC_RELAXED);
-  if (rc == kIOReturnSuccess) gGpuBoost.note();
-  else if (__atomic_add_fetch(&fMtSendErrors, 1, __ATOMIC_RELAXED) <= 5) note("mt: handleReport %#x", rc);
+  if (rc == kIOReturnSuccess) {
+    if (mtActive(f.f, f.n)) gPerfInput.delivered(pianoperf::kTouch);
+    gGpuBoost.note();
+  } else if (__atomic_add_fetch(&fMtSendErrors, 1, __ATOMIC_RELAXED) <= 5) note("mt: handleReport %#x", rc);
   if (gArgs.mtTrace || fMtSent <= 40) {
     char line[200] = "";
     size_t used = 0;
@@ -2269,6 +2283,7 @@ bool PianoTouch::sendNative(const uint8_t *bytes)
   }
   const IOReturn rc = report ? fScreen->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(owned);
+  if (rc == kIOReturnSuccess && activeScreenReport(bytes)) gPerfInput.delivered(pianoperf::kTouch);
   if (rc == kIOReturnOffline) __atomic_add_fetch(&fNativeDropped, 1, __ATOMIC_RELAXED);
   else __atomic_add_fetch(&fNativeSent, 1, __ATOMIC_RELAXED);
   if (rc != kIOReturnSuccess && __atomic_add_fetch(&fNativeErrors, 1, __ATOMIC_RELAXED) <= 5) note("native: handleReport %#x", rc);

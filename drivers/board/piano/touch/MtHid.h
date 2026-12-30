@@ -175,12 +175,18 @@ inline unsigned mtFeature(uint8_t id, uint8_t asked, MtSurface s, uint8_t *out, 
 // ------------------------------------------------------------------------------------------------------------------- the frames
 inline uint32_t mtTimestamp(uint32_t ms) { return ((ms << 3) | 4) & 0xffffff; }
 
+inline bool mtActive(const MtFinger *f, unsigned n)
+{
+  for (unsigned i = 0; i < n; ++i)
+    if (f[i].state == kMtStateStart || f[i].state == kMtStateTouching) return true;
+  return false;
+}
+
 // One frame (report 0x02): the header and n fingers. Returns its length (12 + 9 n).
 inline unsigned mtFrame(const MtFinger *f, unsigned n, uint8_t button, uint32_t ms, uint8_t out[kMtMaxReport])
 {
   if (n > kMtMaxFingers) n = kMtMaxFingers;
-  bool active = button != 0;
-  for (unsigned i = 0; i < n; ++i) active = active || f[i].state == kMtStateStart || f[i].state == kMtStateTouching;
+  const bool active = button != 0 || mtActive(f, n);
   for (unsigned i = 0; i < kMtHeaderBytes; ++i) out[i] = 0;
   out[0] = kMtReportId;
   out[1] = button & 1;

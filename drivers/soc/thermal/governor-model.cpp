@@ -167,13 +167,21 @@ Result run(std::vector<Thread> threads, Policy policy, double seconds)
       if (policy == Policy::task && sched[d].shouldUpdate(now)) {
         const uint32_t reqKhz = tracker.domainDemandKhz(domainMask[d], now, curKhz, maxKhz);
         const unsigned target = scmi::slowestAtLeast(dom[d], reqKhz);
-        switchLevel(d, now, target);
+        if (!reqKhz || reqKhz == maxKhz || sched[d].allowSwitch(target, now, tracker.halfLife))
+          switchLevel(d, now, target);
       }
     }
     for (unsigned c = 0; c < kCores; ++c) {
       if (running[c] < 0) { idle[c] += kStep; continue; }
       busy[c] += kStep;
       auto &t = threads[running[c]];
+      // The registered quantum callback can raise an uninterrupted run before the poll.
+      if (policy == Policy::task && now > t.load.stamp && (now - t.load.stamp) % kTick == 0) {
+        const unsigned d = domainOf(c);
+        const auto req = tracker.domainDemandKhz(domainMask[d], now, kTable[d][level[d]], kTable[d][15]);
+        const unsigned target = scmi::slowestAtLeast(dom[d], req);
+        if (target > level[d]) switchLevel(d, now, target);
+      }
       const double mcycles = kTable[domainOf(c)][level[domainOf(c)]] / 1000.0 * (double(kStep) / kTicksPerUs) / 1e6;
       t.done += mcycles;
       if (t.periodic()) t.left -= mcycles;
@@ -457,7 +465,7 @@ int main()
   }
   {
     // Idle desktop interrupted by a burst after >2 s of idle: an established worker wakes at t = 2500 ms
-    // and reaches max OPP within one rate-limit period (1500 us), while idle low-level fraction stays unchanged.
+    // and reaches max OPP after proving one full quantum of work, while idle low-level fraction stays unchanged.
     std::vector<Thread> idleRef = {periodic("compositor", 79, kP, kE, 1000.0 / 60, 0.2),
                                    periodic("workloop", 80, kP, kE, 100, 0.3, 0.5),
                                    periodic("daemon", 31, kE, kP, 3, 0.1),
@@ -469,7 +477,7 @@ int main()
     threads.insert(threads.begin(), periodic("worker", 31, kP, kNone, 2400.0, 150.0, 100.0));
     auto r = scenario("idle followed by a burst at 2.5 s (csw event-driven response)", threads, 4.5, 1);
     const uint64_t burstStart = uint64_t(2500 * 1000) * kTicksPerUs;
-    const uint64_t rateLimitTicks = 1500 * kTicksPerUs;
+    const uint64_t responseTicks = kTick + 1500 * kTicksPerUs;
     uint64_t reachedAt = 0;
     unsigned idleSamples = 0, idleLow = 0;
     for (unsigned k = 5; k < 24; ++k) {
@@ -483,11 +491,11 @@ int main()
       }
     }
     const double latencyUs = reachedAt ? double(reachedAt - burstStart) / kTicksPerUs : 1e9;
-    printf("  burst at 2500.0 ms -> OPP 15 reached in %.0f us (limit 1500 us); idle-gap low %u/%u, pure idle %.0f%% vs %.0f%%\n",
+    printf("  burst at 2500.0 ms -> OPP 15 reached in %.0f us (quantum + 1500 us); idle-gap low %u/%u, pure idle %.0f%% vs %.0f%%\n",
            latencyUs, idleLow, idleSamples, 100 * pureIdleSched.lowFraction[1], 100 * pureIdleCore.lowFraction[1]);
     check(idleLow == idleSamples, "schedutil: 100% low-level residency throughout the idle gap before the burst");
-    check(reachedAt && reachedAt - burstStart <= rateLimitTicks,
-          "schedutil: post-idle burst reaches required OPP within one rate-limit period (<= 1500 us)");
+    check(reachedAt && reachedAt - burstStart <= responseTicks,
+          "schedutil: post-idle burst reaches required OPP within one quantum plus firmware delay");
     check(pureIdleSched.lowFraction[0] >= pureIdleCore.lowFraction[0] &&
               pureIdleSched.lowFraction[1] >= pureIdleCore.lowFraction[1],
           "schedutil: idle low-level fraction unchanged vs core estimator");

@@ -636,6 +636,7 @@ void Sm8750Thermal::poll() {
         readConnectors();
     }
     const uint64_t now = mach_absolute_time();
+    tracker.expireInputBoost(now);
     uint32_t speedPct = 100u;
     for (unsigned d = 0; d < 2; ++d) {
         if (!domains[d].count) continue;
@@ -653,6 +654,17 @@ void Sm8750Thermal::poll() {
     setProperty("gpu-ceiling-khz", gpuCap, 32);
     const int peakCpu = hottestDeciC[0] > hottestDeciC[1] ? hottestDeciC[0] : hottestDeciC[1];
     setProperty("cpu-input-boosts", __atomic_load_n(&schedState.inputBoosts, __ATOMIC_RELAXED), 64);
+    uint64_t coverageNs;
+    absolutetime_to_nanoseconds(__atomic_load_n(&schedState.inputCoverage, __ATOMIC_RELAXED), &coverageNs);
+    setProperty("cpu-input-window-ms", coverageNs / 1000000, 64);
+    auto publishInput = [&](const char *key, const uint64_t *counters, unsigned count) {
+        uint64_t snapshot[4];
+        for (unsigned i = 0; i < count; ++i) snapshot[i] = __atomic_load_n(&counters[i], __ATOMIC_RELAXED);
+        setArray(this, key, snapshot, count);
+    };
+    publishInput("cpu-input-arrivals", schedState.inputArrivals, 4);
+    publishInput("cpu-input-accepted", schedState.inputAccepted, 4);
+    publishInput("cpu-input-rises", schedState.inputRises, 2);
     const envelope::Stage stage = zones.stage();
     sm8750_bandwidth_flush();
     const uint32_t cpu0Bw = governor::memoryKbps(0u, __atomic_load_n(&schedState.curKhz[0], __ATOMIC_RELAXED));

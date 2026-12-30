@@ -34,13 +34,14 @@ constexpr uint32_t kInteractiveThreshold = 512;
 constexpr uint32_t kInteractiveMax = 1024;
 constexpr uint32_t kHandoffBoost = 384;
 constexpr uint32_t kRapidWakeBoost = 256;
-// Per-domain touch/keyboard/trackpad input boost for 200 ms (Linux cpu-boost's window), strictly subordinate to
-// thermalCapKhz via effectiveTargetKhz. Every touch frame renews it, so it holds both clusters through a whole gesture:
+// Renew for three 60 Hz frames per accepted report. Prime needs eligible running work.
+// Both floors remain subordinate to thermalCapKhz via effectiveTargetKhz:
 // the lowest OPPs at or above 2.4 GHz (firmware energy model: 25% Perf / 41% Prime lower energy per unit work than
 // 3.072 / 3.8016 GHz); demand above the floor still raises the clock.
 constexpr uint32_t kInputBoostFloorPerfKhz = 2400000;
 constexpr uint32_t kInputBoostFloorPrimeKhz = 2438400;
-constexpr uint32_t kInputBoostDurationMs = 200;
+// Match the 50 ms finger and pen hint interval in touch/InputBoostWindow.h.
+constexpr uint32_t kInputBoostDurationMs = 50;
 
 constexpr uint32_t inputBoostTargetKhz(unsigned domain)
 {
@@ -174,6 +175,7 @@ struct CoreLoad {
   uint64_t slot;
   uint64_t fiSlot;
   uint64_t burstSlot;      // (stamp - base) << 12 | floorEligible << 11 | interactive burst score (0..1024)
+  uint64_t busySince;      // start of the current uninterrupted runqueue busy interval
   uint64_t rqStamp;        // single-writer (core csw): last runqueue busy update
   uint64_t lastIdleStamp;  // single-writer (core csw): timestamp when core entered idle
   uint32_t rqUtil;         // single-writer (core csw): decaying per-CPU busy wall util (kUtilOne)
@@ -189,23 +191,42 @@ class Tracker {
   static constexpr unsigned kCores = 64;
   uint64_t halfLife = 0;   // timestamp units
   uint64_t base = 0;       // a timestamp before the first switch
-  uint64_t inputBoostUntilAbs = 0;
+  uint64_t inputBoostDeadline = 0;
   CoreLoad cores[kCores]{};
 
-  void boostInput(uint64_t now, uint64_t durationAbs)
+  // Tag the deadline so tick zero is distinct from no boost. Signed deltas
+  // order events within 2^62 ticks, far longer than a boost or poll interval.
+  static uint64_t taggedTime(uint64_t ticks) { return (ticks << 1) | 1; }
+
+  uint64_t boostInput(uint64_t now, uint64_t durationAbs)
   {
-    if (!durationAbs) return;
-    const uint64_t until = now + durationAbs;
-    uint64_t prev = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_RELAXED);
-    while (until > prev &&
-           !__atomic_compare_exchange_n(&inputBoostUntilAbs, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    if (!durationAbs) return 0;
+    const uint64_t until = taggedTime(now + durationAbs);
+    uint64_t prev = __atomic_load_n(&inputBoostDeadline, __ATOMIC_RELAXED);
+    for (;;) {
+      if (prev && int64_t(until - prev) <= 0) return 0;
+      const uint64_t added = prev ? (until - prev) >> 1 : durationAbs;
+      if (__atomic_compare_exchange_n(&inputBoostDeadline, &prev, until, true, __ATOMIC_RELEASE, __ATOMIC_RELAXED))
+        return added < durationAbs ? added : durationAbs;
     }
   }
 
-  uint32_t inputBoostFloorKhz(unsigned domain, uint64_t now) const
+  void expireInputBoost(uint64_t now)
   {
-    const uint64_t until = __atomic_load_n(&inputBoostUntilAbs, __ATOMIC_ACQUIRE);
-    return (until && now < until) ? inputBoostTargetKhz(domain) : 0u;
+    uint64_t until = __atomic_load_n(&inputBoostDeadline, __ATOMIC_RELAXED);
+    if (until && int64_t(until - taggedTime(now)) <= 0)
+      __atomic_compare_exchange_n(&inputBoostDeadline, &until, 0, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+  }
+
+  uint32_t inputBoostFloorKhz(unsigned domain, uint64_t now, uint64_t coreMask) const
+  {
+    const uint64_t until = __atomic_load_n(&inputBoostDeadline, __ATOMIC_ACQUIRE);
+    if (!until || int64_t(until - taggedTime(now)) <= 0) return 0;
+    if (!domain) return inputBoostTargetKhz(0);
+    for (uint64_t m = coreMask; m; m &= m - 1)
+      if (__atomic_load_n(&cores[__builtin_ctzll(m)].burstSlot, __ATOMIC_RELAXED) & (1u << 11))
+        return inputBoostTargetKhz(domain);
+    return 0;
   }
 
   // A switch on core `cpu` at `now`; nullptr for the idle thread. `on` had been runnable for `onWait`.
@@ -230,6 +251,7 @@ class Tracker {
         core.rqFiUtil = fade(core.rqFiUtil, rf);
       }
     }
+    if (!on || !core.rqRunning) __atomic_store_n(&core.busySince, on ? now : 0, __ATOMIC_RELAXED);
     core.rqStamp = now;
     core.rqRunning = (on != nullptr);
     const uint32_t rqWallSlot = core.rqUtil >> 10;
@@ -286,15 +308,12 @@ class Tracker {
       if (!on->stamp) {
         // Linux post_init_entity_util_avg (kernel/sched/fair.c): new thread starts at half capacity.
         on->util = kUtilOne / 2;
-        on->fiUtil = kUtilOne / 2;
+        on->fiUtil = scale / 2;
       } else if (now > on->stamp) {
-        // The estimate follows a lower load once per sleep, not per preemption (kernel/sched/fair.c dequeue_entity,
-        // util_est_update): a thread runnable all the time it was off the core did not sleep.
-        if (now - on->stamp > onWait && on->fiEst > on->fiUtil) {
-          const uint32_t diff = on->fiEst - on->fiUtil;
-          if (diff >= kUtilOne / 100) on->fiEst -= diff >> 2;
-        }
-        const uint64_t f = remains(now - on->stamp, halfLife);
+        const uint64_t away = now - on->stamp;
+        const uint64_t f = remains(away, halfLife);
+        // Runnable time is preemption, not sleep. Age even a peak equal to fiUtil.
+        if (away > onWait) on->fiEst = fade(on->fiEst, onWait ? remains(away - onWait, halfLife) : f);
         on->util = fade(on->util, f);
         on->fiUtil = fade(on->fiUtil, f);
       }
@@ -336,6 +355,10 @@ class Tracker {
     const uint64_t slot = __atomic_load_n(&core.slot, __ATOMIC_RELAXED);
     const uint64_t fiSlot = __atomic_load_n(&core.fiSlot, __ATOMIC_RELAXED);
 
+    // A full 10 ms AMP quantum without idle proves sustained demand even
+    // after a cold wake. Include handoffs that kept the same core busy.
+    const uint64_t start = __atomic_load_n(&core.busySince, __ATOMIC_RELAXED);
+    if ((slot & (1u << 11)) && start && now >= start && now - start >= halfLife * 10 / 32) return maxKhz;
     const uint64_t wStamp = base + (slot >> 12);
     const uint32_t wUtil0 = uint32_t(slot & 2047);
     const uint64_t wf = now > wStamp ? remains(now - wStamp, halfLife) : kOneFrac;
@@ -393,16 +416,18 @@ class Tracker {
                            uint32_t thermalCapKhz = 0, unsigned domain = 0) const
   {
     uint32_t peak = 0;
+    bool running = false;
     for (uint64_t m = coreMask; m; m &= m - 1) {
       const unsigned cpu = unsigned(__builtin_ctzll(m));
+      running |= __atomic_load_n(&cores[cpu].busySince, __ATOMIC_RELAXED) != 0;
       const uint32_t req = liveKhz(cpu, now, curKhz, maxKhz);
       if (req > peak) peak = req;
     }
     const uint32_t burstFloor = domainInteractiveFloorKhz(coreMask, now);
-    const uint32_t inputFloor = inputBoostFloorKhz(domain, now);
+    const uint32_t inputFloor = inputBoostFloorKhz(domain, now, coreMask);
     const uint32_t floorKhz = inputFloor > burstFloor ? inputFloor : burstFloor;
     const uint32_t cap = thermalCapKhz ? thermalCapKhz : maxKhz;
-    return effectiveTargetKhz(cap, peak, floorKhz);
+    return effectiveTargetKhz(cap, running ? peak : 0, floorKhz);
   }
 };
 
@@ -444,6 +469,17 @@ struct SchedutilDomain {
   {
     const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
     return !prev || (now >= prev && now - prev >= rateLimitAbs);
+  }
+
+  // Under the domain lock, coalesce ordinary switches over the rapid-wake
+  // window (32 ms / 32), twice that for adjacent bins. Idle and saturation
+  // still obey the firmware interval in commitFast.
+  bool allowSwitch(unsigned target, uint64_t now, uint64_t halfLife) const
+  {
+    const uint64_t prev = __atomic_load_n(&lastUpdate, __ATOMIC_ACQUIRE);
+    const unsigned current = __atomic_load_n(&nextLevel, __ATOMIC_RELAXED);
+    const bool adjacent = target + 1 == current || current + 1 == target;
+    return !prev || (now >= prev && now - prev >= (halfLife >> (adjacent ? 4 : 5)));
   }
 
   unsigned clampLevel(unsigned target) const

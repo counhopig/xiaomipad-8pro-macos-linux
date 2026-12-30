@@ -1505,7 +1505,10 @@ IOReturn PianoKeyboard::send(Kind kind, const uint8_t *bytes, unsigned length)
     const IOReturn rc = report ? hid->handleReport(report) : kIOReturnNoMemory;
     OSSafeReleaseNULL(report);
     ++fSent;
-    if (active && rc == kIOReturnSuccess) gGpuBoost.note();
+    if (active && rc == kIOReturnSuccess) {
+      gPerfInput.delivered(kind == Kind::keyboard ? pianoperf::kKeyboard : pianoperf::kPointer);
+      gGpuBoost.note();
+    }
     if (rc != kIOReturnSuccess && (++fSendErrors <= 5 || fSendErrors % 1000 == 0))
       note("%s: handleReport %#x (%u failures)", deviceInfo(kind).product, rc, fSendErrors);
     return rc;
@@ -1525,6 +1528,7 @@ void PianoKeyboard::sendMt(const CoverMtFrame &frame, uint64_t now)
   const IOReturn rc = report ? fMtHid->handleReport(report) : kIOReturnNoMemory;
   OSSafeReleaseNULL(report);
   ++fMtSent;
+  if (rc == kIOReturnSuccess && frame.boostsInput()) gPerfInput.delivered(pianoperf::kPointer);
   if (rc != kIOReturnSuccess && (++fMtErrors <= 5 || fMtErrors % 1000 == 0))
     note("mt: handleReport %#x (%u failures)", rc, fMtErrors);
   if (rc == kIOReturnSuccess && frame.n >= 3) {
