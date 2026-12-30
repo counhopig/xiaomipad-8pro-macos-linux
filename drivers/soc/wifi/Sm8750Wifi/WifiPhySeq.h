@@ -58,7 +58,7 @@ static_assert(kPhySequence[kPhySequenceCount - 1].offset == kPcs + kPcsStart && 
 constexpr bool phySequenceInRange()
 {
   for (unsigned i = 0; i < kPhySequenceCount; ++i)
-    if ((kPhySequence[i].offset & 3) || kPhySequence[i].offset + 4 > kPhyBytes) return false;
+    if ((kPhySequence[i].offset & 3) || kPhySequence[i].offset + 4u > kPhyBytes) return false;
   return true;
 }
 static_assert(phySequenceInRange(), "a PHY sequence offset is outside the window or misaligned");

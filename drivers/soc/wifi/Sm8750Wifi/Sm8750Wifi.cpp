@@ -989,6 +989,7 @@ WindowMap gWin[kWinCount] = {
   {kDbi, uint32_t(kDbiBytes), "dbi", nullptr, 0},
   {kAtu, uint32_t(kAtuBytes), "atu", nullptr, 0},
   {kConfig, 0x1000, "cfg", nullptr, 0},
+  {kPcieMhi, uint32_t(kPcieMhiBytes), "mhi", nullptr, 0},
 };
 
 bool mapWindow(WindowMap &w)
@@ -1008,6 +1009,7 @@ bool mapWindows()
   for (unsigned i = 0; i < kWinCount; ++i)
     if (!mapWindow(gWin[i])) {
       note("cannot map the %s window (%#llx + %#x)", gWin[i].name, (unsigned long long)gWin[i].pa, gWin[i].bytes);
+      if (i == kWinMhi) continue;
       return false;
     }
   return true;
@@ -1973,14 +1975,8 @@ void imageHash(const char *when, bool whole)
 // with) and the endpoint bank's fault registers. Reads only.
 uint32_t aerAt(unsigned win)
 {
-  uint32_t at = kExtCapStart;
-  for (unsigned guard = 0; at >= kExtCapStart && at + 0x14 <= 0x1000 && guard < 32; ++guard) {
-    const uint32_t h = hwRead(nullptr, win, at);
-    if (!h || h == 0xffffffffu) return 0;
-    if ((h & 0xffffu) == kExtCapAer) return at;
-    at = (h >> 20) & 0xffcu;
-  }
-  return 0;
+  const uint32_t limit = win == kWinDbi ? kDbiExtCapLimit : kCfgExtCapLimit;
+  return findExtCap(gHw, win, uint16_t(kExtCapAer), 0x14, limit);
 }
 void dmaReport(const LinkState &link)
 {
@@ -3846,6 +3842,115 @@ void registerPhySysctls()
   sysctl_register_oid(&gOidNativeBoot);
   note("Sm8750WifiNativeBootV1 airportd_owner=%u profile_file=%u",
        gArgs.nativeBoot ? 1u : 0u, gArgs.l7file ? 1u : 0u);
+}
+
+// Only the ladder samples hardware. Readers can run throughout suspend, reset and unmap.
+IOLock *gPciePmLock;
+struct sysctl_oid gOidPciePm;
+PciePmState gPciePm;
+PciePmCounters gPciePmBase, gPciePmDelta;
+uint64_t gPciePmNextMs;
+
+// Max formatted length is ~430 B (cached Level 3 caps, all 32-bit counters at UINT32_MAX, 3-hex-digit offsets) + NUL.
+constexpr size_t kPciePmBufBytes = 512;
+
+int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e)
+{
+  if (!e.expCap && !e.l1ssCapOff) return snprintf(line, cap, "%s(exp=na l1ss=na)", name);
+  int n = 0;
+  if (e.expCap) {
+    n = snprintf(line, cap, "%s(exp=%#x(v%u) lcap=%08x lctl=%08x",
+                 name, e.expCap, unsigned(e.expVer), e.linkCap, e.linkCtlSta);
+    if (n < 0 || size_t(n) >= cap) return n;
+    int m = e.hasDev2
+                ? snprintf(line + n, cap - size_t(n), " dcap2=%08x dctl2=%08x", e.devCap2, e.devCtl2)
+                : snprintf(line + n, cap - size_t(n), " dcap2=na dctl2=na");
+    if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+    n += m;
+  } else {
+    n = snprintf(line, cap, "%s(exp=na", name);
+    if (n < 0 || size_t(n) >= cap) return n;
+  }
+  int m = e.l1ssCapOff
+              ? snprintf(line + n, cap - size_t(n), " l1ss=%#x:cap=%08x/ctl1=%08x/ctl2=%08x)",
+                         e.l1ssCapOff, e.l1ssCap, e.l1ssCtl1, e.l1ssCtl2)
+              : snprintf(line + n, cap - size_t(n), " l1ss=na)");
+  return m < 0 ? m : n + m;
+}
+
+int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCounters &cnt)
+{
+  if (!c.valid) return snprintf(line, cap, "valid=0");
+  int n = snprintf(line, cap, "valid=1 cached=1 delta_valid=%u pm_ctrl=%08x pm_stts=%08x ",
+                   cnt.live ? 1u : 0u, c.parfPmCtrl, c.parfPmStts);
+  if (n < 0 || size_t(n) >= cap) return n;
+  int m = formatPciePmEnd(line + n, cap - size_t(n), "rp", c.root);
+  if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+  n += m;
+  if (n + 1 >= int(cap)) return n + 1;
+  line[n++] = ' ';
+  m = formatPciePmEnd(line + n, cap - size_t(n), "ep", c.endpoint);
+  if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+  n += m;
+  m = cnt.live
+          ? snprintf(line + n, cap - size_t(n), " delta(l0s=%u l1=%u l1.1=%u l1.2=%u l2=%u)",
+                     cnt.cntL0s, cnt.cntL1, cnt.cntL1Sub1, cnt.cntL1Sub2, cnt.cntL2)
+          : snprintf(line + n, cap - size_t(n), " delta=na");
+  return m < 0 ? m : n + m;
+}
+
+int sysctlPciePm(struct sysctl_oid *, void *, int, struct sysctl_req *req)
+{
+  PciePmState caps;
+  PciePmCounters cnt;
+  IOLockLock(gPciePmLock);
+  caps = gPciePm;
+  cnt = gPciePmDelta;
+  IOLockUnlock(gPciePmLock);
+  char line[kPciePmBufBytes];
+  const int n = formatPciePm(line, sizeof line, caps, cnt);
+  if (n < 0 || size_t(n) >= sizeof line) return EINVAL;
+  return SYSCTL_OUT(req, line, size_t(n) + 1);
+}
+
+void registerPciePmSysctl()
+{
+  gPciePmLock = IOLockAlloc();
+  if (!gPciePmLock) return;
+  gOidPciePm.oid_parent = &sysctl__machdep_children;
+  gOidPciePm.oid_number = OID_AUTO;
+  gOidPciePm.oid_kind = int(CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_OID2);
+  gOidPciePm.oid_name = "sm8750_wifi_pcie_pm";
+  gOidPciePm.oid_handler = sysctlPciePm;
+  gOidPciePm.oid_fmt = "A";
+  gOidPciePm.oid_descr = "read-only cached PCIe0 PM capabilities and MHI deltas since link-up";
+  gOidPciePm.oid_version = SYSCTL_OID_VERSION;
+  sysctl_register_oid(&gOidPciePm);
+}
+
+
+// Reuse the station worker's turns, with the same two-second cadence as AWDL
+// telemetry. No timer, power vote or wake request. Each new link starts at zero.
+void samplePciePm(uint64_t now, const LinkState *link = nullptr)
+{
+  if (!gPciePmLock || (!link && (now < gPciePmNextMs || !gPciePmBase.live))) return;
+  gPciePmNextMs = now + 2000;
+  PciePmState caps;
+  PciePmCounters sample;
+  if (!__atomic_load_n(&gStopRequested, __ATOMIC_ACQUIRE) && !gUserControl.radioStop() &&
+      __atomic_load_n(&gSleeps, __ATOMIC_ACQUIRE) == __atomic_load_n(&gWakes, __ATOMIC_ACQUIRE) &&
+      pcieAccessible(gHw) && (hwRead(nullptr, kWinDbi, kPortDebug1) & kPortDebug1LinkUp)) {
+    if (link) pciePmProbe(gHw, *link, caps);
+    pciePmSampleCounters(gHw, sample, gWin[kWinMhi].va != 0);
+  }
+  if (!link && !sample.live) return;
+  IOLockLock(gPciePmLock);
+  if (link) {
+    gPciePm = caps;
+    gPciePmBase = sample;
+  }
+  gPciePmDelta = pciePmDelta(gPciePmBase, sample);
+  IOLockUnlock(gPciePmLock);
 }
 
 void registerPsSysctl()
@@ -7663,6 +7768,7 @@ int level7(IOService *owner)
   while (!staFinished(gSta)) {
     const uint32_t seen = gWork.now();
     const uint64_t mark = turnMark(), now = nowMs();
+    if (!stopping) samplePciePm(now);
     // a system sleep and its wake with the radio kept on (level 8): noted once each, the association looked at by the turn
     if (gSleeps != sleepsSeen || gWakes != wakesSeen) {
       if (gWakes != wakesSeen)
@@ -8128,6 +8234,7 @@ bool Sm8750Wifi::start(IOService *provider)
   awdlRegister();
   if (gArgs.level >= 6) netRegister();
   if (gArgs.level >= 8) portRegister();
+  if (gArgs.level >= 3) registerPciePmSysctl();
   if (gArgs.level >= 8) registerPsSysctl();
   if (gArgs.level >= 6) registerPhySysctls();
   // From level 2 on something is powered, so the driver joins the power tree: its kOff stops the radio (the power contract,
@@ -8518,6 +8625,7 @@ int Sm8750Wifi::runPass(uint32_t pass, PowerState &power, const Options &opt)
     e.failed = true;
     return kPassUnmap;
   }
+  samplePciePm(nowMs(), &link);
   note("level 3: done (L0 at Gen%u x%u, the endpoint answers 17cb:110e, BAR0 %llu KiB at %#llx)", (link.linkStatus >> 16) & 0xfu,
        (link.linkStatus >> 20) & 0x3fu, (unsigned long long)(link.barBytes / 1024), (unsigned long long)link.barAddress);
   // The endpoint's SMMU stream is set up once: the controller's reset in a restart's level 3 leaves the SMMU as it was (and its
