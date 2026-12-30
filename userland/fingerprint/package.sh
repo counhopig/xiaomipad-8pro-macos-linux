@@ -22,7 +22,6 @@ safe() {
     (( (8#$mode & 022) == 0 )) || die "Unsafe permissions at $1"
 }
 directory() {
-    if [[ ! -e $1 && ! -L $1 ]]; then mkdir -m "$2" "$1"; fi
     safe "$1"
     [[ -d $1 ]] || die "Expected directory at $1"
     if [[ $2 == 700 ]]; then

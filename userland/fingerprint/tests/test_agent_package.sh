@@ -27,7 +27,7 @@ absent=$((uid + 2))
 ps() { printf '%s\n' "$uid" "$other" "$other" "$absent"; }
 launchctl() {
     case $1 in
-        print) [[ $2 != gui/$absent/* ]] ;;
+        print) [[ $2 != gui/$absent/* ]] || return 113 ;;
         *) echo "$*" >> "$work/log" ;;
     esac
 }
@@ -60,8 +60,9 @@ remove_jobs
 cmp "$agent" "$label.lock-agent.plist"
 [[ ! -e $state/agent-installed ]]
 if install_agent . 2>/dev/null; then exit 1; fi
-[[ ! -e $state/agent-installed ]]
+[[ -f $state/agent-installed ]]
 remove_jobs
+[[ ! -e $state/agent-installed ]]
 cmp "$agent" "$label.lock-agent.plist"
 # An empty legacy marker is not proof, even for an empty preexisting file.
 : > "$state/agent-installed"

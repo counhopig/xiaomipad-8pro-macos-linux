@@ -15,3 +15,4 @@ done
 clang -std=gnu17 "${flags[@]}" tests/test_pam_policy.c -o "$out/test_pam_policy"
 "$out/test_pam_policy"
 bash tests/test_agent_package.sh
+python3 tests/test_install.py

@@ -58,13 +58,18 @@ relative to the asset directory are
 - `data/vendor_de/0/fpdata/{gf_calibration,gf_fdt_base,gf_module_info_0,gf_otp_info}.so`
 - `persist/data/fingerprint_version` (4 bytes)
 
-Keep a working root shell and a backup of the affected PAM files. Use trusted
-staging directories inaccessible to other writers. As the local console owner
-choose one of `none`, `sudo`, `lock` or `both`. The last argument selects PAM
-entries, with both biometric toggles initially off on a fresh installation.
+Run `perl validate-assets.pl /path/to/assets` offline. It prints the 16 relative
+paths after structural checks. Confirm device and firmware provenance separately.
+Keep staging private and immutable throughout installation. Reinstall requires
+the complete staging set and either zero retained assets or all 16 identical
+files. The installer never fills gaps in a retained set.
+
+Keep a working root shell and a backup of sudo_local. As the local console owner
+choose `none` or `sudo`. Lock-screen PAM remains experimental and unavailable
+for installation. Both biometric toggles initially default to off.
 
 ```sh
-sudo ./install.sh "$(id -un)" /path/to/output /path/to/assets both
+sudo ./install.sh "$(id -un)" /path/to/output /path/to/assets sudo
 fp=/private/var/piano/fingerprint/bin/piano-fp-cli
 "$fp" daemon-ping
 "$fp" status
@@ -73,15 +78,19 @@ fp=/private/var/piano/fingerprint/bin/piano-fp-cli
 "$fp" verify
 "$fp" list
 "$fp" sudo-on
-"$fp" lock-on
 ```
 
 Run management commands without sudo. Other commands include `rename FID NAME`,
 `delete FID`, `delete-all` (owned records only), `cancel`, `sudo-off` and
 `lock-off`. Verify password fallback before closing the recovery shell.
 The installer reuses existing private assets and the same owner's data.
+The existing owner file must belong to root and have mode 0600.
 
 ## Rollback
+
+On install errors the installer restores sudo_local, stops jobs it started and
+removes newly installed files. If a job cannot be unloaded, the installer
+keeps the binaries and package state. Resolve the error and rerun uninstall.
 
 To remove enrollments, run `"$fp" delete-all` while the driver is still active.
 Run `sudo ./uninstall.sh` to remove the installed PAM entries, unload the jobs
