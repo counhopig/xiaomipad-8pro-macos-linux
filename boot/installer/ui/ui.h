@@ -7,6 +7,9 @@
 
 int ui_init(lv_display_t *disp, const char *font_path, int english);
 /* Draws the screen named by msg's "screen"; takes ownership of msg. */
+extern lv_indev_t *ui_mouse;
+void ui_key(int direction);
+void ui_fallback(int available);
 void ui_touch(int available);
 void ui_show(cJSON *msg);
 /* Writes one action line to stdout; takes ownership of msg. */

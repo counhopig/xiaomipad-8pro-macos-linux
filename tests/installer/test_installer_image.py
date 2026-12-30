@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import runpy
+import shlex
 import shutil
 import stat
 import subprocess
@@ -147,6 +148,13 @@ sleep() {
         wraps = '-Wl,--wrap=open,--wrap=ioctl,--wrap=mmap,--wrap=usleep'
         build['ninja'](obj, tmp / 'src', build['UI'], cc, '-DINSTALLER_UI_DEVICE', f'{fixture} {wraps} -lm -lpthread')
         subprocess.run(['ninja', '-C', obj, '-j8', '--quiet'], check=True)
+        # Use the same sanitized LVGL and ui.o with synthetic Linux input nodes.
+        objects = sorted(p for p in (obj / 'o').glob('*.o') if not p.name.endswith('-main.o'))
+        subprocess.run([*shlex.split(cc), '-DINSTALLER_UI_DEVICE', '-DLV_CONF_INCLUDE_SIMPLE',
+                        '-I', build['UI'], '-I', ui / 'src' / build['LVGL'], '-I', ui / 'src/cjson',
+                        fixture.with_name('evdev_host.c'), *objects, '-lm', '-lpthread', '-o', obj / 'evdev'],
+                       check=True)
+        subprocess.run([obj / 'evdev', ui / build['FONT']], check=True, timeout=10)
         for fault, tick in (('swap', 3), ('ioctl', 4), ('reopen', 4), ('mmap', 4), ('denied', 3), ('missing', 50)):
             with self.subTest(fault=fault):
                 root = tmp / fault

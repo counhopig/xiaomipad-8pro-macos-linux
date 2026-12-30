@@ -82,6 +82,17 @@ class Server(unittest.TestCase):
         self.assertNotIn('secret', str(self.sent))
         self.assertIsNone(self.sent[-1]['log'])
 
+    def test_only_safe_step_tail_and_reason_reach_screen(self):
+        for step in ('check', 'download', 'assemble'):
+            self.server.report('STEP ' + step)
+        self.server.report('STEP /home/private/serial')
+        self.server.fail('private', ValueError('Protected partition /home/private/secret'))
+        self.assertEqual(self.sent[-1], dict(screen='error', step='check', reason='gpt',
+                                             tail=['download', 'assemble'], log=None))
+        self.server.fail('boot', ValueError('serial private password'))
+        self.assertEqual(self.sent[-1]['reason'], 'check')
+        self.assertNotIn('private', str(self.sent))
+
     def test_disconnect_refuses_write(self):
         self.confirm_screen()
         self.server.touch.poll.return_value = 1
@@ -90,6 +101,7 @@ class Server(unittest.TestCase):
             self.server.worker.join(2)
             run.assert_not_called()
         self.assertEqual(self.sent[-1]['screen'], 'read_only')
+        self.assertEqual(self.sent[-1]['reason'], 'touch')
         self.action('reboot')
         self.reboot.assert_not_called()
 
@@ -123,6 +135,8 @@ class Server(unittest.TestCase):
         self.server.start()
         self.assertEqual([c[0] for c in self.probe.method_calls[-2:]], ['confirm_environment', 'bootstrap'])
         self.assertEqual(self.sent[-1]['screen'], 'read_only')
+
+        self.assertEqual(self.sent[-1]['reason'], 'cow')
 
     def test_wrong_board_read_only_and_network_never_started(self):
         self.server.make = Mock(return_value=self.probe)

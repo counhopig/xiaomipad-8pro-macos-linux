@@ -117,7 +117,18 @@ static int test_line(cJSON *j)
     if (cJSON_GetArraySize(j) != 1)
         return 1;
     cJSON *v;
-    if ((v = cJSON_GetObjectItem(j, "touch"))) {
+    if ((v = cJSON_GetObjectItem(j, "mouse"))) {
+        if (integer_in(v, 2))
+            ui_mouse = v->valueint ? lv_indev_get_next(NULL) : NULL;
+    } else if ((v = cJSON_GetObjectItem(j, "key"))) {
+        if (integer_in(v, 3))
+            ui_key(v->valueint - 1);
+        advance(100);
+    } else if ((v = cJSON_GetObjectItem(j, "fallback"))) {
+        if (integer_in(v, 2))
+            ui_fallback(v->valueint);
+        advance(100);
+    } else if ((v = cJSON_GetObjectItem(j, "touch"))) {
         if (!integer_in(v, 2))
             return 1;
         ptr_down = 0;
@@ -280,6 +291,93 @@ static void touch_read(lv_indev_t *indev, lv_indev_data_t *data)
     headless_read(indev, data);
 }
 
+/* Use the same event-node range and hotplug cadence as touch_scan. */
+enum { NAVIGATE = 1, ACTIVATE = 2 };
+static unsigned capabilities[64];
+static int inputs[64], mouse = -1, down;
+static lv_point_t position = {SCREEN_W / 2, SCREEN_H / 2};
+static lv_obj_t *cursor;
+
+static void scan_inputs(lv_timer_t *timer)
+{
+    (void)timer;
+    for (int i = 0; i < 64; i++) {
+        if (inputs[i])
+            continue;
+        char path[32];
+        snprintf(path, sizeof path, "/dev/input/event%d", i);
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+        if (fd < 0)
+            continue;
+        uint8_t keys[KEY_MAX / 8 + 1] = {0}, rel[REL_MAX / 8 + 1] = {0};
+        if (ioctl(fd, EVIOCGBIT(EV_KEY, sizeof keys), keys) > 0 && !BIT_SET(keys, BTN_TOUCH)) {
+            if (mouse < 0 && BIT_SET(keys, BTN_LEFT) && ioctl(fd, EVIOCGBIT(EV_REL, sizeof rel), rel) > 0 &&
+                BIT_SET(rel, REL_X) && BIT_SET(rel, REL_Y)) {
+                mouse = fd;
+                lv_obj_set_hidden(cursor, false);
+            }
+            if (BIT_SET(keys, KEY_VOLUMEUP) || BIT_SET(keys, KEY_VOLUMEDOWN))
+                capabilities[i] |= NAVIGATE;
+            if (BIT_SET(keys, KEY_POWER) || BIT_SET(keys, KEY_ENTER))
+                capabilities[i] |= ACTIVATE;
+            if (fd == mouse || capabilities[i]) {
+                inputs[i] = fd + 1;
+                continue;
+            }
+        }
+        close(fd);
+    }
+}
+
+static void read_inputs(lv_indev_t *device, lv_indev_data_t *data)
+{
+    for (int i = 0; i < 64; i++) {
+        int fd = inputs[i] - 1;
+        struct input_event e;
+        /* Bound each node to 16 reads per tick, leaving time for peers and rendering. */
+        for (int nread = 0; fd >= 0 && nread < 16; nread++) {
+            ssize_t n = read(fd, &e, sizeof e);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n < 0 && errno == EAGAIN)
+                break;
+            if (n != sizeof e || (e.type == EV_SYN && e.code == SYN_DROPPED)) {
+                if (fd == mouse) {
+                    lv_indev_reset(device, NULL);
+                    lv_obj_set_hidden(cursor, true);
+                    mouse = -1;
+                    down = 0;
+                }
+                inputs[i] = capabilities[i] = 0;
+                close(fd);
+                break;
+            }
+            if (e.type == EV_KEY && e.value == 1) {
+                if (e.code == KEY_VOLUMEUP || e.code == KEY_VOLUMEDOWN)
+                    ui_key(e.code == KEY_VOLUMEUP ? -1 : 1);
+                if (e.code == KEY_POWER || e.code == KEY_ENTER)
+                    ui_key(0);
+            }
+            if (fd != mouse)
+                continue;
+            if (e.type == EV_REL && e.code == REL_X)
+                position.x = LV_CLAMP(0, (int64_t)position.x + e.value, SCREEN_W - 1);
+            if (e.type == EV_REL && e.code == REL_Y)
+                position.y = LV_CLAMP(0, (int64_t)position.y + e.value, SCREEN_H - 1);
+            if (e.type == EV_KEY && e.code == BTN_LEFT)
+                down = e.value == 1;
+            if (e.type == EV_SYN && e.code == SYN_REPORT)
+                break;
+        }
+    }
+    unsigned available = 0;
+    for (int i = 0; i < 64; i++)
+        available |= capabilities[i];
+    ui_fallback(mouse >= 0 || available == (NAVIGATE | ACTIVATE));
+    data->point = position;
+    data->state = down ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+}
+
 static int framebuffer_init(const char *path)
 {
     int fd = open(path, O_RDWR | O_CLOEXEC);
@@ -343,6 +441,17 @@ static void device_init(void)
         lv_indev_set_type(pointer, LV_INDEV_TYPE_POINTER);
         lv_indev_set_read_cb(pointer, touch_read);
         lv_indev_set_display(pointer, disp);
+        lv_indev_t *aux = lv_indev_create();
+        lv_indev_set_type(aux, LV_INDEV_TYPE_POINTER);
+        lv_indev_set_read_cb(aux, read_inputs);
+        lv_indev_set_display(aux, disp);
+        cursor = lv_obj_create(lv_layer_top());
+        lv_obj_set_size(cursor, 32, 32);
+        lv_obj_set_style_bg_color(cursor, lv_color_hex(0xffbe42), 0);
+        lv_obj_set_hidden(cursor, true);
+        lv_indev_set_cursor(aux, cursor);
+        ui_mouse = aux;
+        lv_timer_ready(lv_timer_create(scan_inputs, 1000, NULL));
         lv_timer_ready(lv_timer_create(touch_scan, 1000, NULL));
         return;
     }

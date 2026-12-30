@@ -157,6 +157,26 @@ def main():
     for mode in ('--headless', '--headless-portrait'):
         command[1] = mode
         cold_boot(command, welcome_installed, host_busy)
+        backward, activate, forward = ({'key': n} for n in range(3))
+        private = '/home/private/serial'
+        error = dict(screen='error', reason='gpt', step=private, detail=private, log=private, tail=[private])
+        sequence = [
+            {'touch': 0}, {'fallback': 1}, welcome_installed, {'tap': '检查新版本'},
+            first['confirm'], {'tap': '触控不可用 · Touch unavailable'}, activate,
+            dict(screen='read_only', reason='cow'), {'tap': '系统更新尚未合并 (COW)'},
+            error, {'tap': '受保护分区不匹配 (GPT)'}, activate, forward, activate,
+            error, backward, activate, error, forward, backward, forward, activate,
+            {'touch': 1}, {'mouse': 1}, error, {'tap': '重试'},
+            first['confirm'], {'press': '按住 2 秒开始'}, {'wait': 2200}, {'release': 1},
+        ]
+        data = ''.join(json.dumps(item) + '\n' for item in sequence)
+        run = subprocess.run(command, input=data, text=True, capture_output=True, timeout=30)
+        assert run.returncode == 0 and [json.loads(line)['action'] for line in run.stdout.splitlines()] == [
+            'check_update', 'back', 'poweroff', 'back', 'back'], (run.stdout, run.stderr)
+        run = subprocess.run(command, input=json.dumps(error) + '\n' + json.dumps({'tap': private}) + '\n',
+                             text=True, capture_output=True, timeout=30)
+        assert run.returncode == 3 and 'no label' in run.stderr, run.stderr
+        print(f'{mode} fallback, touch-only hold and private fields passed')
         run = subprocess.run(command, input='\n'.join(lines) + '\n', text=True, capture_output=True)
         got = [json.loads(line) for line in run.stdout.splitlines()]
         if run.returncode or got != want:

@@ -293,9 +293,51 @@ static lv_obj_t *text(lv_obj_t *p, const char *s, int f, uint32_t color, int wid
     return l;
 }
 
+lv_indev_t *ui_mouse;
+static lv_group_t *controls;
+static int selection = -1;
+static int fallback;
+
+static void navigable(lv_obj_t *o)
+{
+    lv_group_add_obj(controls, o);
+    lv_obj_set_style_outline_color(o, lv_color_hex(C_AMBER), LV_STATE_USER_1);
+    lv_obj_set_style_outline_width(o, 8, LV_STATE_USER_1);
+}
+
+void ui_key(int direction)
+{
+    int count = lv_group_get_obj_count(controls);
+    if (!count)
+        return;
+    lv_obj_t *current = selection < 0 ? NULL : lv_group_get_obj_by_index(controls, selection);
+    if (!direction) {
+        if (current && lv_obj_is_visible(current) && lv_obj_is_clickable(current) &&
+            !lv_obj_has_state(current, LV_STATE_DISABLED))
+            lv_obj_send_event(current, LV_EVENT_CLICKED, NULL);
+        return;
+    }
+    if (current)
+        lv_obj_remove_state(current, LV_STATE_USER_1);
+    if (selection < 0 && direction < 0)
+        selection = 0;
+    for (int i = 0; i < count; i++) {
+        selection = (selection + count + direction) % count;
+        lv_obj_t *o = lv_group_get_obj_by_index(controls, selection);
+        if (!lv_obj_is_hidden(o) && lv_obj_is_clickable(o) &&
+            !lv_obj_has_state(o, LV_STATE_DISABLED)) {
+            lv_obj_add_state(o, LV_STATE_USER_1);
+            lv_obj_scroll_to_view_recursive(o, LV_ANIM_OFF);
+            return;
+        }
+    }
+    selection = -1;
+}
+
 static lv_obj_t *button(lv_obj_t *p, int w, int h, const char *s, int primary, lv_event_cb_t cb, void *ud)
 {
     lv_obj_t *b = box(p, 0, 0, w, h, primary ? C_FG : C_IDLE, primary ? -1 : C_BDR, 2, 24);
+    navigable(b);
     lv_obj_set_clickable(b, true);
     lv_obj_set_style_bg_color(b, lv_color_hex(primary ? C_PRESSED : C_SEL), LV_STATE_PRESSED);
     lv_obj_t *l = text(b, s, F52, primary ? C_BG : C_FG, 0);
@@ -483,6 +525,7 @@ static void build_welcome(const cJSON *m)
             lv_obj_set_clickable(card, true);
             lv_obj_set_style_bg_color(card, lv_color_hex(C_SEL), LV_STATE_PRESSED);
             lv_obj_set_style_border_color(card, lv_color_hex(C_BDR_SEL), LV_STATE_PRESSED);
+            navigable(card);
             lv_obj_add_event_cb(card, on_mode, LV_EVENT_CLICKED, it->valuestring);
             snprintf(a, sizeof a, name_of(MODE_NAMES, it->valuestring), version);
             lv_obj_t *l = text(card, a, F64, C_FG, 0);
@@ -778,6 +821,7 @@ static void build_sizes(void)
                              sel ? C_BDR_SEL : C_BDR, sel ? 5 : 2, 32);
         if (i < shares - 1) {
             lv_obj_set_clickable(card, true);
+            navigable(card);
             lv_obj_add_event_cb(card, on_size_card, LV_EVENT_CLICKED, (void *)(intptr_t)i);
         }
         box(card, 56, 58, 36, 36, (int32_t)part_color(share[i].id), -1, 0, 18);
@@ -815,6 +859,7 @@ static void build_layouts(const cJSON *m)
         lv_obj_t *card = box(root, M + (i % 2) * (cw + 72), 400 + (i / 2) * (ch + 56), cw, ch,
                              sel ? C_SEL : C_IDLE, sel ? C_BDR_SEL : C_BDR, sel ? 5 : 2, 32);
         lv_obj_set_clickable(card, true);
+        navigable(card);
         lv_obj_add_event_cb(card, on_layout, LV_EVENT_CLICKED, (void *)id);
         l = text(card, layout_text(id, b, sizeof b), F64, C_FG, 0);
         lv_obj_set_pos(l, 64, 56);
@@ -863,6 +908,7 @@ static void build_layouts(const cJSON *m)
         lv_obj_t *chip = box(row, 0, 0, LV_SIZE_CONTENT, 128, sel ? C_SEL : C_IDLE, sel ? C_BDR_SEL : C_BDR, sel ? 4 : 2, 64);
         lv_obj_set_style_pad_hor(chip, 52, 0);
         lv_obj_set_clickable(chip, true);
+        navigable(chip);
         lv_obj_add_event_cb(chip, on_region, LV_EVENT_CLICKED, r->valuestring);
         lv_obj_center(text(chip, name_of(REGION_NAMES, r->valuestring), F44, sel ? C_FG : C_MUTED, 0));
     }
@@ -1063,6 +1109,7 @@ static void build_wifi(const cJSON *m)
         lv_obj_set_clickable(row, true);
         lv_obj_set_style_bg_color(row, lv_color_hex(C_SEL), LV_STATE_PRESSED);
         lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_STATE_PRESSED);
+        navigable(row);
         lv_obj_add_event_cb(row, on_ssid, LV_EVENT_CLICKED, (void *)ssid);
         signal_bars(row, (int)jnum(n, "signal", 0));
         l = text(row, ssid, F52, C_FG, 0);
@@ -1199,6 +1246,8 @@ static void hold_tick(lv_timer_t *t)
 
 static void on_hold(lv_event_t *e)
 {
+    if (ui_mouse && lv_indev_active() == ui_mouse)
+        return;
     lv_event_code_t c = lv_event_get_code(e);
     if (hold_fired)
         return;
@@ -1465,6 +1514,33 @@ static void build_done(const cJSON *m)
 
 /* ---- error ---- */
 
+static const char *reason(const cJSON *m)
+{
+    static const struct name codes[] = {
+        {"cow", "系统更新尚未合并 (COW)", "Android OTA merge incomplete (COW)"},
+        {"gpt", "受保护分区不匹配 (GPT)", "Protected partition mismatch (GPT)"},
+        {"slot", "需要活动槽位 A", "Active slot A required"},
+        {"identity", "设备身份不符", "Tablet identity mismatch"},
+        {"locked", "无法确认解锁状态", "Unlock status unverified"},
+        {"ram", "安装环境未验证", "RAM installer unverified"},
+        {"space", "存储空间不足", "No space left"},
+        {"io", "读写失败", "I/O error"},
+        {"timeout", "操作超时", "Operation timed out"},
+        {"check", "安全检查未通过", "Validation failed"},
+        {"touch", "触控不可用 · Touch unavailable", NULL},
+        {NULL, NULL, NULL}
+    };
+    const char *id = jstr(m, "reason");
+    const char *label = name_of(codes, id);
+    return id && label != id ? label : (lang ? "Operation stopped" : "操作已停止");
+}
+
+static const char *step_name(const char *id)
+{
+    const char *label = name_of(STEP_NAMES, id);
+    return id && label != id ? label : "?";
+}
+
 static void build_error(const cJSON *m)
 {
     char a[512];
@@ -1474,22 +1550,13 @@ static void build_error(const cJSON *m)
     lv_obj_set_style_pad_row(card, 28, 0);
     lv_obj_align(card, LV_ALIGN_CENTER, 0, 10);
     text(card, T(S_ERR_TITLE), F96, C_FG, 0);
-    snprintf(a, sizeof a, T(S_ERR_STEP), name_of(STEP_NAMES, jstr(m, "step")));
+    snprintf(a, sizeof a, T(S_ERR_STEP), step_name(jstr(m, "step")));
     text(card, a, F52, C_AMBER, 0);
-    const char *detail = jstr(m, "detail");
-    if (detail && *detail) {
-        lv_obj_t *d = box(card, 0, 0, 2008, LV_SIZE_CONTENT, C_WELL, -1, 0, 24);
-        lv_obj_set_style_pad_all(d, 40, 0);
-        lv_obj_set_style_max_height(d, 720, 0);
-        lv_obj_set_scrollable(d, true);
-        lv_obj_set_scroll_dir(d, LV_DIR_VER);
-        text(d, detail, F44, C_FG, 1928);
-    }
-    const char *log = jstr(m, "log");
-    if (log)
-        snprintf(a, sizeof a, T(S_ERR_HELP_LOG), log);
-    else
-        snprintf(a, sizeof a, "%s", T(S_ERR_HELP));
+    text(card, reason(m), F52, C_FG, 2008);
+    const cJSON *tail = cJSON_GetObjectItemCaseSensitive(m, "tail");
+    for (int i = 0; i < 2 && i < cJSON_GetArraySize(tail); i++)
+        text(card, step_name(cJSON_GetStringValue(cJSON_GetArrayItem(tail, i))), F44, C_MUTED, 2008);
+    snprintf(a, sizeof a, T(S_ERR_HELP_LOG), lang ? "diagnostics" : "诊断信息");
     text(card, a, F44, C_MUTED, 2008);
     box(card, 0, 0, 1, 40, -1, -1, 0, 0);
     lv_obj_t *row = stack(card, LV_FLEX_FLOW_ROW, 40);
@@ -1509,7 +1576,7 @@ static lv_obj_t *status_card(void)
     return card;
 }
 
-static void build_host_status(const char *screen)
+static void build_host_status(const char *screen, const cJSON *m)
 {
     lv_obj_t *card = status_card();
     if (!strcmp(screen, "android_backup")) {
@@ -1521,7 +1588,7 @@ static void build_host_status(const char *screen)
         return;
     }
     if (!strcmp(screen, "read_only")) {
-        text(card, "触控不可用 · Touch unavailable", F96, C_FG, 2008);
+        text(card, jstr(m, "reason") ? reason(m) : "触控不可用 · Touch unavailable", F64, C_FG, 2008);
         text(card, "只读模式。请连接 USB，在电脑上运行 tools/install。", F52, C_MUTED, 2008);
         text(card, "Read only. Connect USB and run tools/install on the host (ACM).", F52, C_MUTED, 2008);
         return;
@@ -1537,12 +1604,14 @@ static void draw(const cJSON *m, int entering)
     const char *s = jstr(m, "screen");
     if (!s)
         return;
-    if (!have_touch && strcmp(s, "host_busy") && strcmp(s, "progress") && strcmp(s, "android_backup"))
+    if (!have_touch && (!fallback || !strcmp(s, "confirm")) && strcmp(s, "error") &&
+        strcmp(s, "host_busy") && strcmp(s, "progress") && strcmp(s, "android_backup"))
         s = "read_only";
     if (!entering && !strcmp(s, "progress") && pg_steps) {
         update_progress(m);
         return;
     }
+    selection = -1;
     lv_obj_clean(root);
     pg_steps = NULL;
     hold_fill = NULL;
@@ -1565,7 +1634,7 @@ static void draw(const cJSON *m, int entering)
     else if (!strcmp(s, "error"))
         build_error(m);
     else if (!strcmp(s, "host_busy") || !strcmp(s, "read_only") || !strcmp(s, "android_backup"))
-        build_host_status(s);
+        build_host_status(s, m);
 }
 
 static void redraw_now(void *unused)
@@ -1580,6 +1649,13 @@ static void redraw(void)
 {
     lv_async_call_cancel(redraw_now, NULL);
     lv_async_call(redraw_now, NULL);
+}
+
+void ui_fallback(int available)
+{
+    if (fallback != available && !have_touch && cur)
+        redraw();
+    fallback = available;
 }
 
 void ui_touch(int available)
@@ -1690,6 +1766,7 @@ int ui_init(lv_display_t *disp, const char *font_path, int english)
     for (int i = 0; i < F_COUNT; i++)
         font[i] = lv_tiny_ttf_create_data_ex(data, size, FONT_PX[i], LV_FONT_KERNING_NORMAL, 256);
 
+    controls = lv_group_create();
     root = lv_display_get_screen_active(disp);
     lv_obj_set_scrollable(root, false);
     lv_obj_set_style_bg_color(root, lv_color_hex(C_BG), 0);

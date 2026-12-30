@@ -183,6 +183,18 @@ class Progress:
         return dict(screen='progress', percent=percent, eta_s=None if eta is None else int(eta), steps=steps)
 
 
+def diagnostic(error):
+    # Only stable categories cross the UI boundary, never an exception string.
+    for match, code in (('Unfinished LP snapshot', 'cow'), ('Protected partition', 'gpt'),
+                        ('Wrong active slot', 'slot'), ('Inactive slot A', 'slot'),
+                        ('Wrong tablet identity', 'identity'), ('Cannot verify unlocked', 'locked'),
+                        ('Not running the RAM installer', 'ram'), ('No space left', 'space'),
+                        ('Input/output error', 'io'), ('timed out', 'timeout')):
+        if match in str(error):
+            return code
+    return 'check' if isinstance(error, ValueError) else 'stopped'
+
+
 class Server(tablet.Events):
     def __init__(self, send, installer=tablet.TabletInstaller, net='installer-net', release=None, reboot=None,
                  installer_options=None, mark=None, latest_release=None):
@@ -288,8 +300,8 @@ class Server(tablet.Events):
             self.send(self.welcome())
         except HostBusy:
             self.send(dict(screen='host_busy'), remember=False)
-        except (Exception, SystemExit):
-            self.send(dict(screen='read_only'), remember=False)
+        except (Exception, SystemExit) as error:
+            self.send(dict(screen='read_only', reason=diagnostic(error)), remember=False)
 
     def welcome(self, saved=False):
         probe = self.probe
@@ -544,7 +556,7 @@ class Server(tablet.Events):
         try:
             with writer():
                 if self.touch is None or self.touch.poll() is not None:
-                    self.send(dict(screen='read_only'), remember=False)
+                    self.send(dict(screen='read_only', reason='touch'), remember=False)
                     return
                 threading.Thread(target=heartbeat, daemon=True).start()
                 self.transaction()
@@ -596,8 +608,11 @@ class Server(tablet.Events):
 
     def fail(self, step, error):
         # Never show a subprocess command line or retain raw diagnostics on the ESP.
-        detail = str(error)[:240] if isinstance(error, ValueError) else 'Operation stopped. Use USB host recovery.'
-        self.send(dict(screen='error', step=step, detail=detail, log=None))
+        steps = ('check', 'partition', 'download', 'assemble', 'boot')
+        tail = [line.split()[-1] for line in self.log.text().splitlines()
+                if any(line.endswith(' STEP ' + name) for name in steps)]
+        self.send(dict(screen='error', step=step if step in steps else 'check',
+                       reason=diagnostic(error), tail=tail[-2:], log=None))
 
     # Actions from the interface.
 
