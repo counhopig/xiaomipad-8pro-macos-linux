@@ -59,3 +59,7 @@ and gop/NativeGopDisplay.json (BSD-2-Clause-Patent). The display role,
 mode block, EDID identity, DP callbacks, current-job replay and host tests
 use piano's swap admission, blanked-frame hold and per-instance locks.
 The internal display still publishes just the selected piano boot mode.
+
+External display mode completion (BSD-2-Clause-Patent):
+  yzddmr6/onepluspad-2pro-macos afffc36025014f36cceeb7fab31e6f22a4c39b13
+  Adapted in NativeGopDisplay.cpp, GopCompose.h and host tests.

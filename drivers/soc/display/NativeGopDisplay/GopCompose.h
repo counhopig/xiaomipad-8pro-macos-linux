@@ -635,11 +635,17 @@ struct InFlight {
 // while a detached waiting slot no longer depends on a future wake.
 struct Connector {
   uint64_t generation = 0;
-  bool submitting = false;
+  bool submitting = false, frozen = false;
+
+  void freeze()
+  {
+    frozen = true;
+    ++generation;
+  }
 
   bool submit(uint64_t taken)
   {
-    if (generation != taken) return false;
+    if (frozen || generation != taken) return false;
     submitting = true;
     return true;
   }

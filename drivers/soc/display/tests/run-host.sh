@@ -162,6 +162,15 @@ $CXX_BIN -std=c++20 -O2 $FLAGS -Idrivers/common/include -I"drivers/soc/display/N
   "drivers/soc/display/NativeGopDisplay/tests/gop_host.cpp" -o "$OUT/gop_host"
 "$OUT/gop_host"
 
+gop=drivers/soc/display/NativeGopDisplay
+cat "$gop/tests/mode_host.cpp" > "$OUT/mode.cpp"
+sed -n '/^IOReturn NativeGopDisplay::set_digital_out_mode(/,/^}/p; /^IOReturn NativeGopDisplay::plugged(/,/^}/p;
+        /^void NativeGopDisplay::quiesce(/,/^}/p; /^void NativeGopDisplay::unplugged(/,/^}/p;
+        /^IOReturn NativeGopDisplay::plug_gated(/,/^}/p' "$gop/NativeGopDisplay.cpp" >> "$OUT/mode.cpp"
+sed -n '/^    bool commit(/,/^    }/p' drivers/soc/dp/Sm8750Dp.cpp | sed '1s/bool commit/bool Port::commit/' >> "$OUT/mode.cpp"
+$CXX_BIN -std=c++20 -O1 -pthread $FLAGS -Idrivers/soc/dp -I"$gop" "$OUT/mode.cpp" -o "$OUT/mode"
+"$OUT/mode"
+
 $CXX_BIN -std=c++20 -O1 -pthread $FLAGS \
   "drivers/soc/display/NativeGopDisplay/tests/swap_wait_lock_host.cpp" -o "$OUT/swap_wait_lock_host"
 "$OUT/swap_wait_lock_host"

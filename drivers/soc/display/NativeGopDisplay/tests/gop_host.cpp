@@ -2767,6 +2767,11 @@ static void testExternalStrip()
   admit(&old);
   CHECK(takeJob(slot, busy, &worker));
   const auto beforeGpu = connector.generation;
+  connector.freeze();
+  CHECK(!connector.submit(beforeGpu) && !connector.submit(connector.generation));
+  CHECK(queue.count == 1 && worker.base == &old && old == 1);
+  connector.frozen = false;
+  CHECK(!connector.submit(beforeGpu));
   CHECK(!connector.strip(slot, busy, queue).base);
   CHECK(!queue.popDone(0, 0, &e) && worker.base == &old);
   admit(&next);
@@ -2777,7 +2782,10 @@ static void testExternalStrip()
   ++*e.swap;
   CHECK(!queue.popDone(done, 0, &e) && old == 2);
   CHECK(takeJob(slot, busy, &worker) && worker.base == &next && connector.submit(connector.generation));
+  connector.freeze();
+  CHECK(connector.submitting && !connector.submit(connector.generation));
   connector.submitting = false;
+  connector.frozen = false;
   CHECK(finishJob(busy, &done, queue.front().serial));
   CHECK(queue.popDone(done, 0, &e) && !e.dropped && e.swap == &next && queue.empty());
   CHECK(!connector.strip(slot, busy, queue).base && !queue.popDone(done, 0, &e));
