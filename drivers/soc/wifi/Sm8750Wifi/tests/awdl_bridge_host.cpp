@@ -205,6 +205,18 @@ static void testFullLifecycleAndData()
   assert(radio.maxWmiPerStep == 1u);
   assert(radio.chanChanges == 1 && bridge->stats.vdev_up == 1 && bridge->stats.freq_mhz == 5745);
 
+  // WMI uses bit 7 for CCK, never for a basic OFDM rate.
+  const uint8_t expected5g[] = {0x0c, 0x12, 0x18, 0x24, 0x30, 0x48, 0x60, 0x6c};
+  bool checked5gRates = false;
+  for (const auto &pkt : radio.wmiPayloads) {
+    if (wmiGet(pkt.data(), 0) != kWmiCmdPeerAssoc) continue;
+    uint32_t sz = 0;
+    const uint8_t *rates = wmiFind(pkt.data() + 4, uint32_t(pkt.size()) - 4, kWmiTagArrayByte, &sz);
+    assert(rates && sz == sizeof expected5g && std::memcmp(rates, expected5g, sz) == 0);
+    checked5gRates = true;
+  }
+  assert(checked5gRates);
+
   // Set sync template (PSF with TLV 0x04) and observe TSF + SyncParams timing stamping using HW TSF anchor.
   bridge->observeHwTsf(0x12340000ull, t * 1000);
   uint8_t tmpl[98] = {};
@@ -509,6 +521,9 @@ static void testTwoCreditHtcBudget()
     assert(pa && sz >= 19 * 4);
     assert((wmiGet(pa, 5) & kWmiPeerFlagHt) != 0u);
     assert(wmiGet(pa, 18) == 16u);
+    const uint8_t expected2g[] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c};
+    const uint8_t *rates = wmiFind(pkt.data() + 4, uint32_t(pkt.size()) - 4, kWmiTagArrayByte, &sz);
+    assert(rates && sz == sizeof expected2g && std::memcmp(rates, expected2g, sz) == 0);
     checked2gPeerAssoc = true;
   }
   assert(checked2gPeerAssoc);

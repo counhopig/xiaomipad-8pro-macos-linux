@@ -12,6 +12,7 @@
 #include "Sm8750WifiRadio.h"
 #include "WifiAssoc.h"
 #include "WifiAwdlFrame.h"
+#include "WifiDot11.h"
 #include "WifiDp.h"
 #include "WifiHtt.h"
 #include "WifiHw.h"
@@ -1328,7 +1329,7 @@ struct WifiAwdlBridge {
     const bool is5g = freqMhz >= 4900;
     static constexpr uint8_t kRates5g[8] = {0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
     static constexpr uint8_t kRates2g[8] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x18, 0x30, 0x6c};
-    for (unsigned i = 0; i < 8; ++i) pa.legacyRates[i] = is5g ? kRates5g[i] : kRates2g[i];
+    for (unsigned i = 0; i < 8; ++i) pa.legacyRates[i] = dot11RateForFirmware(is5g ? kRates5g[i] : kRates2g[i]);
     pa.legacyRateCount = 8;
     const uint32_t c80 = is5g && bwMhz >= 80 ? awdlCenter80OfChannel(ch) : 0u;
     if (is5g && c80) {
