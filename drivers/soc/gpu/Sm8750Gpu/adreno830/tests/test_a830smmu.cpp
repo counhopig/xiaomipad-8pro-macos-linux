@@ -185,6 +185,10 @@ static void stormAndPollCases()
     CHECK(rb.sctlr==sctlrRead());
     CHECK(rb.tcr2==0x38071);
     CHECK(smmu.routeStream({0,0,0})==kIOReturnSuccess);
+    model.fault(0,0x2,0x1000,0);
+    CHECK(host.fire(710)==1);
+    std::vector<A830SmmuFault> seen;
+    CHECK(smmu.drainFaults(fault,&seen)==1 && !seen.back().sampled);   /* no callback bound */
     /* A level line nobody clears (the status stays the same fault): 64 times and it is off. */
     CHECK(host.fire(710,63)==63 && !(status.irq_off&A830SmmuIrqOffGpu));
     for(unsigned i=0;i<63;++i)model.fault(0,0x2,0x1000,0);
@@ -200,9 +204,7 @@ static void stormAndPollCases()
     const uint32_t before=status.smmu_faults;
     smmu.poll();
     CHECK(status.smmu_faults==before+1 && !(model.at(A830SmmuModel::cb(0)+0x58)&0xC00001FE));
-    std::vector<A830SmmuFault> seen;
-    smmu.drainFaults(fault,&seen);
-    CHECK(!seen.empty() && seen.back().polled && seen.back().far==0x2000);
+    CHECK(smmu.drainFaults(fault,&seen)==1 && seen.back().polled && seen.back().far==0x2000 && !seen.back().sampled);
     CHECK(smmu.restoreIrqs()==1);
     CHECK(host.lines[0].enabled);
     CHECK(!(status.irq_off&A830SmmuIrqOffGpu));
@@ -505,7 +507,7 @@ static void takeOverCases()
     static A830Smmu smmu;
     static NativeAdrenoGmuContext gmu;
     static NativeAdrenoGpuContext gpu;
-    host.fenced=true;host.completed=7;host.issued=9;
+    host.fenced=true;host.ring=2;host.completed=7;host.issued=9;host.mmio_reads=&model.reads;
     model.boot(31,0x2,true);
     CHECK(smmu.init(recordedConfig(host,&status))==kIOReturnSuccess);
     CHECK(smmu.survey(nullptr)==kIOReturnSuccess);
@@ -678,7 +680,9 @@ static void takeOverCases()
     CHECK(!space.readable(24,top-1,1));
     CHECK(!space.readable(24,UINT64_MAX,4096));
     model.fault(0,0x8,top,0);
-    CHECK(host.fire(710)==1);
+    const unsigned reads=model.reads;
+    CHECK(host.fire(710)==1 && host.reads_at_sample==reads);
+    host.ring=0;host.completed=host.issued=0;    /* another ring selected before worker drain */
     CHECK(status.smmu_faults==1);
     CHECK(host.notifies==1);
     std::vector<A830SmmuFault> seen;
@@ -688,7 +692,7 @@ static void takeOverCases()
     CHECK(seen[0].far==top);
     CHECK(seen[0].cb==0);
     CHECK((seen[0].fsr&0xC00001FE)==8);
-    CHECK(seen[0].sampled);
+    CHECK(seen[0].sampled && seen[0].ring==2);
     CHECK(seen[0].completed==7);
     CHECK(seen[0].issued==9);
     CHECK(host.fence_reads==1);
@@ -696,6 +700,28 @@ static void takeOverCases()
     {
         char line[A830SmmuFaultLineBytes+8];
         memset(line,'#',sizeof line);
+        A830SmmuFaultLine(line,seen[0]);
+        CHECK(strstr(line," ring 0x2 completed 0x7 issued 0x9"));
+        model.fault(0,0x2,0x1000,0);
+        CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
+        A830SmmuFaultLine(line,seen.back());
+        CHECK(seen.back().sampled && strstr(line," ring 0x0 completed 0x0 issued 0x0"));
+        host.attached=false;
+        model.fault(0,0x2,0x1000,0);
+        CHECK(host.fire(710)==1 && smmu.drainFaults(fault,&seen)==1);
+        A830SmmuFaultLine(line,seen.back());
+        CHECK(!seen.back().sampled && !strstr(line," ring"));
+        host.attached=true;
+        model.fault(2,0x2,0x1000,5);
+        CHECK(host.fire(712)==1 && smmu.drainFaults(fault,&seen)==1 && host.fence_reads==3);
+        CHECK(seen.back().cb==2 && !seen.back().sampled);
+        /* A poll after a storm has no IRQ-time sample even if the fence callback is bound. */
+        CHECK(host.fire(710,64)==64 && !host.lines[0].enabled);
+        const unsigned samples=host.fence_reads;
+        model.fault(0,0x2,0x1000,0);
+        smmu.poll();
+        CHECK(smmu.drainFaults(fault,&seen)==1 && seen.back().polled && !seen.back().sampled);
+        CHECK(host.fence_reads==samples && smmu.restoreIrqs()==1);
         A830SmmuFault one={};
         one.far=0x3E0001000ull;one.fsr=2;one.fsynr0=0x10;one.fsynr1=0x20002;one.sid=0x1000;one.cb=0;
         A830SmmuFaultLine(line,one);
@@ -703,7 +729,11 @@ static void takeOverCases()
         one.far=UINT64_MAX;one.fsr=one.fsynr0=one.fsynr1=UINT32_MAX;one.sid=UINT16_MAX;one.cb=255;
         A830SmmuFaultLine(line,one);
         CHECK(!strcmp(line,"gpu fault cb255 far 0xffffffffffffffff fsr 0xffffffff syn 0xffffffff 0xffffffff sid 0xffff") &&
-              strlen(line)==A830SmmuFaultLineBytes-2 && line[A830SmmuFaultLineBytes]=='#');
+              strlen(line)==90 && line[A830SmmuFaultLineBytes]=='#');
+        one.sampled=1;one.ring=255;one.completed=one.issued=UINT32_MAX;
+        A830SmmuFaultLine(line,one);
+        CHECK(!strcmp(line,"gpu fault cb255 far 0xffffffffffffffff fsr 0xffffffff syn 0xffffffff 0xffffffff sid 0xffff"
+              " ring 0xff completed 0xffffffff issued 0xffffffff") && line[A830SmmuFaultLineBytes]=='#');
         one.cb=12;
         A830SmmuFaultLine(line,one);
         CHECK(!strncmp(line,"gpu fault cb12 far ",19));

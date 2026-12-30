@@ -1594,7 +1594,26 @@ static void clocks()
     CHECK(a830PairClocks(rig.rings[A830Rings::Desktop],slot,iova,1000,now,&pair)==kIOReturnTimeout);   /* a CP that stands still */
 }
 
-/* The CP between its two rings, without a scheduler: the machine checks who writes what and when. */
+/* The SMMU line is live before the ring. No diagnostic reader may see the initial zeroed page as an attached ring. */
+static void ringPublication()
+{
+    NativeAdrenoRing ring;
+    uint32_t words[2048],memptrs[16];
+    NativeAdrenoRingIo io{};
+    io.cookie=&ring;
+    io.write32=[](void *,uint32_t,uint32_t) {return 0;};
+    io.read32=[](void *,uint32_t,uint32_t *) {return 0;};
+    io.more=[](void *)->IOReturn {return kIOReturnSuccess;};
+    io.barrier=[](void *cookie) {CHECK(!static_cast<NativeAdrenoRing *>(cookie)->attached());return 1;};
+    const auto attach=[&] {
+        return ring.attach(&io,words,sizeof words,0x200000,memptrs,sizeof memptrs,0x310000,{0,0,0,false,7});
+    };
+    CHECK(attach()==kIOReturnIOError && !ring.attached());
+    io.barrier=[](void *cookie) {CHECK(!static_cast<NativeAdrenoRing *>(cookie)->attached());return 0;};
+    CHECK(!attach() && ring.attached() && ring.completed()==7 && ring.lastSubmitted()==7);
+}
+
+/* The CP between rings, without a scheduler: the machine checks who writes what and when. */
 static void switching()
 {
     GpuTime clock;
@@ -1732,7 +1751,7 @@ int main()
     std::setvbuf(stdout,nullptr,_IONBF,0);
     memory();closing();imports();budget();smallBudgets();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();shares();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
-    recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();switching();
+    recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();ringPublication();switching();
     abandonedRings();lateFence();
     for(auto when:{Handoff::BeforeTimeout,Handoff::AtReport,Handoff::AfterReport,Handoff::Stuck,Handoff::Overdue})suspendHandoff(when);
     for(auto when:{Retirement::BeforeTick,Retirement::BetweenSamples,Retirement::AtReport})suspendSwitch(when);

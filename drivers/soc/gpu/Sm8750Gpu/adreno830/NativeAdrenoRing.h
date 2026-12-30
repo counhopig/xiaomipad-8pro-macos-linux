@@ -85,6 +85,7 @@ class NativeAdrenoRing final {
     bool attached_=false,poisoned_=false,reset_pending_=false;
     uint32_t context_=0;
     IOReturn poison();
+    IOReturn resetRing();
     IOReturn writeFencedWord(uint32_t reg,uint32_t value,uint32_t dropped);
     size_t switchWords(uint32_t *words,size_t at) const;
     /* wait: the fence a context entry waits for. */
@@ -130,7 +131,8 @@ public:
      * memptrs fences set to the last fence issued, the poison lifted, and the next framed submission carries the context entry. The
      * fence numbering continues. Call before A830Cp::startRing/startCp. */
     IOReturn recover();
-    bool attached() const {return attached_;}
+    /* The SMMU interrupt may run during attach. The mapping remains bound for the life of the ring. */
+    bool attached() const {return __atomic_load_n(&attached_,__ATOMIC_ACQUIRE);}
     bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
     uint32_t lastSubmitted() const {return __atomic_load_n(&issued_,__ATOMIC_ACQUIRE);}
     uint32_t completed() const {return __atomic_load_n(&fence_[1],__ATOMIC_ACQUIRE);}

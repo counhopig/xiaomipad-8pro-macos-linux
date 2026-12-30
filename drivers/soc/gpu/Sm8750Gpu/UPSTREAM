@@ -62,3 +62,6 @@ Piano retries iteratively and exercises both halves through the local four-ring 
 GX access for GPU IRQ setup and runtime control, including IFPC host checks (MIT),
 adapts yzddmr6/onepluspad-2pro-macos v1.1.0, 772fedec1975bbd53398a6cc9468bfc208b2f70f.
 Piano also handles a platform enable completing during recovery and polling before the first attach.
+
+GPU bank IRQ ring and fence diagnostics (MIT) adapt yzddmr6/onepluspad-2pro-macos v1.1.0,
+97f4c928fe565dc997e2094dded82fb2d189da36. Piano publishes the ring to IRQ readers only after initialization.

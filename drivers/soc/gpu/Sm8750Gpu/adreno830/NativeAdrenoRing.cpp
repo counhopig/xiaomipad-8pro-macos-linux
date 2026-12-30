@@ -221,7 +221,7 @@ IOReturn NativeAdrenoRing::emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *
 IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,void *ring,size_t ring_bytes,uint64_t ring_iova,void *fence,
     size_t fence_bytes,uint64_t fence_iova,const NativeAdrenoRingSwitch &switching)
 {
-    if(attached_)return kIOReturnBusy;
+    if(attached())return kIOReturnBusy;
     if(!io || !io->write32 || !io->read32 || !io->barrier || !io->more || !ring || !fence ||
         ring_bytes<8192 || ring_bytes>(1u<<20) || (ring_bytes&(ring_bytes-1)) || (ring_iova&(ring_bytes-1)) ||
         fence_bytes<64 || (fence_iova&7) || fence_bytes>=(1u<<24))return kIOReturnBadArgument;
@@ -229,8 +229,9 @@ IOReturn NativeAdrenoRing::attach(const NativeAdrenoRingIo *io,void *ring,size_t
     ring_=static_cast<volatile uint32_t *>(ring);ring_bytes_=ring_bytes;ring_iova_=ring_iova;
     fence_=static_cast<volatile uint32_t *>(fence);fence_bytes_=fence_bytes;fence_iova_=fence_iova;
     for(size_t i=0;i<fence_bytes_/4;++i)fence_[i]=0;
-    attached_=true;
-    return recover();
+    const IOReturn result=resetRing();
+    if(!result)__atomic_store_n(&attached_,true,__ATOMIC_RELEASE);
+    return result;
 }
 IOReturn NativeAdrenoRing::submit(const uint32_t *words,size_t word_count,uint32_t *fence)
 {
@@ -248,7 +249,7 @@ IOReturn NativeAdrenoRing::submitWords(const uint32_t *words,size_t word_count,u
 {
     if(!fence || !words || !word_count)return kIOReturnBadArgument;
     *fence=0;
-    if(!attached_ || poisoned())return kIOReturnNotReady;
+    if(!attached() || poisoned())return kIOReturnNotReady;
     const uint32_t size_words=(uint32_t)(ring_bytes_/4),mask=size_words-1;
     const uint32_t seq=issued_==UINT32_MAX?1:issued_+1;    /* 0 names no submission */
     const bool framed=kind==RingFenceFramed,reset=framed && reset_pending_;
@@ -309,7 +310,10 @@ IOReturn NativeAdrenoRing::rest()
 }
 IOReturn NativeAdrenoRing::recover()
 {
-    if(!attached_)return kIOReturnNotReady;
+    return attached()?resetRing():kIOReturnNotReady;
+}
+IOReturn NativeAdrenoRing::resetRing()
+{
     for(size_t i=0;i<ring_bytes_/4;++i)ring_[i]=0;
     if(io_.barrier(io_.cookie))return poison();
     __atomic_store_n(&fence_[A830_MEMPTRS_RPTR/4],0u,__ATOMIC_RELAXED);
