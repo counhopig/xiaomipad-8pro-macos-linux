@@ -22,7 +22,7 @@ and TouchKeyboard.m adapt
 [yzddmr6/onepluspad-2pro-macos PR #1134](https://github.com/yzddmr6/onepluspad-2pro-macos/pull/1134)
 at [6e1536cb20](https://github.com/yzddmr6/onepluspad-2pro-macos/commit/6e1536cb206a504f4af836e8317c5274244ce32d)
 under BSD-2-Clause-Patent. Piano adds tap-to-click, a fourth report byte
-for two-finger vertical scrolling and a local key beside Space. Hold L
+for two-finger vertical scrolling and a local key left of Globe. Hold L
 and move another finger to drag, or press R for secondary click. The
 keyboard button restores the previous split preference. The pointer
 requires an unlocked console session with an explicit false lock flag.

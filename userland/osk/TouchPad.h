@@ -48,6 +48,10 @@ static inline PadRole pad_hit(double x, double y, float w, float h) {
     return kPadNone;
 }
 
+static inline PadRole pad_exit(PadRole down, PadRole hit) {
+    return down == hit && (hit == kPadReturn || hit == kPadHide) ? hit : kPadNone;
+}
+
 static inline int8_t pad_axis(double d) {
     if (!isfinite(d)) return 0;
     return d > INT8_MAX ? INT8_MAX : d < -INT8_MAX ? -INT8_MAX : (int8_t)d;
@@ -119,7 +123,7 @@ static inline PadRole pad_touch(TouchPad *s, uint64_t finger, PadPhase phase, Pa
     }
     if (phase == kPadEnded) {
         if (s->owner[role] == finger) s->owner[role] = 0;
-        if (role == hit && (hit == kPadReturn || hit == kPadHide)) return hit;
+        if (pad_exit((PadRole)role, hit)) return hit;
     }
     const uint8_t buttons = (s->owner[kPadPrimary] ? 1 : 0) | (s->owner[kPadSecondary] ? 2 : 0);
     const PadReport report = {buttons, 0, 0, 0};

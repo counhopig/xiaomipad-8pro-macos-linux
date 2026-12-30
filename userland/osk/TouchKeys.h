@@ -46,9 +46,9 @@ static const TouchKey kTouchKeys[] = {
     {0xe1, kTouchNoCode, 3, 13, "shift"}, {0x1d, 0x06, 3, 4, NULL}, {0x1b, 0x07, 3, 4, NULL}, {0x06, 0x08, 3, 4, NULL},
     {0x19, 0x09, 3, 4, NULL}, {0x05, 0x0b, 3, 4, NULL}, {0x11, 0x2d, 3, 4, NULL}, {0x10, 0x2e, 3, 4, NULL}, {0x36, 0x2b, 3, 4, NULL},
     {0x37, 0x2f, 3, 4, NULL}, {0x38, 0x2c, 3, 4, NULL}, {0xe5, kTouchNoCode, 3, 11, "shift"},
-    {kTouchGlobe, kTouchNoCode, 4, 4, "globe"}, {0xe0, kTouchNoCode, 4, 5, "control"}, {0xe2, kTouchNoCode, 4, 5, "option"},
-    {0xe3, kTouchNoCode, 4, 6, "command"}, {kTouchPad, kTouchNoCode, 4, 4, "trackpad"},
-    {kTouchSpace, kTouchNoCode, 4, 15, "space"}, {0xe7, kTouchNoCode, 4, 5, "command"},
+    {kTouchPad, kTouchNoCode, 4, 4, "trackpad"}, {kTouchGlobe, kTouchNoCode, 4, 4, "globe"},
+    {0xe0, kTouchNoCode, 4, 4, "⌃"}, {0xe2, kTouchNoCode, 4, 4, "⌥"}, {0xe3, kTouchNoCode, 4, 4, "⌘"},
+    {kTouchSpace, kTouchNoCode, 4, 20, "space"}, {0xe7, kTouchNoCode, 4, 4, "⌘"},
     {0x50, kTouchNoCode, 4, 4, "arrow.left"}, {kTouchUp, kTouchNoCode, 4, 4, "arrow.up"}, {0x51, kTouchNoCode, 4, 4, "arrow.down"},
     {kTouchRight, kTouchNoCode, 4, 4, "arrow.right"}, {kTouchHide, kTouchNoCode, 4, 4, "keyboard.chevron.compact.down"},
 };
@@ -158,6 +158,22 @@ static inline uint8_t touch_modifier(unsigned key) {
     return usage >= kTouchModifiers && usage < kTouchModifiers + 8 ? (uint8_t)(1u << (usage - kTouchModifiers)) : 0;
 }
 
+// Visit both panels for modifiers before either panel for ordinary keys.
+typedef struct { unsigned view; bool modifier; } TouchStartPass;
+static const TouchStartPass kTouchStartPasses[] = {{0, true}, {1, true}, {0, false}, {1, false}};
+
+static inline bool touch_first(unsigned key) {
+    return touch_modifier(key) || kTouchKeys[key].usage == kTouchGlobe;
+}
+
+static inline bool touch_local(unsigned key) {
+    return kTouchKeys[key].usage == kTouchPad || kTouchKeys[key].usage == kTouchHide;
+}
+
+static inline bool touch_cancel_control(unsigned key, unsigned hit, bool padEligible) {
+    return touch_local(key) && (key != hit || (kTouchKeys[key].usage == kTouchPad && !padEligible));
+}
+
 static inline void touch_set(TouchState *s, uint8_t *byte, uint8_t bits, bool on, TouchReports *out) {
     const uint8_t value = on ? *byte | bits : *byte & ~bits;
     if (value == *byte) return;
@@ -180,8 +196,8 @@ static inline void touch_unlatch(TouchState *s, TouchReports *out) {
 static inline TouchReports touch_down(TouchState *s, unsigned key) {
     TouchReports out = {{{0, 0, {0}}}, 0};
     const uint8_t modifier = touch_modifier(key), usage = kTouchKeys[key].usage;
-    if (usage == kTouchPad || usage == kTouchHide) return out;
     const bool again = s->fingers[key]++ > 0;
+    if (touch_local(key)) return out;
     if (s->taken) touch_unlatch(s, &out);
     if (modifier) {
         if (again) return out;
@@ -208,7 +224,7 @@ static inline TouchReports touch_down(TouchState *s, unsigned key) {
 static inline TouchReports touch_up(TouchState *s, unsigned key, bool tapped) {
     TouchReports out = {{{0, 0, {0}}}, 0};
     const uint8_t modifier = touch_modifier(key);
-    if (!s->fingers[key] || --s->fingers[key]) return out;
+    if (!s->fingers[key] || --s->fingers[key] || touch_local(key)) return out;
     if (!modifier) {
         touch_set_key(s, key, false, &out);
         if (s->taken == key + 1) touch_unlatch(s, &out);

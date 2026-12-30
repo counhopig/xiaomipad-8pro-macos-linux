@@ -19,8 +19,6 @@
 #include "OskSession.h"
 #include "TouchLayout.h"
 
-// From one field to the next the focus leaves and enters, up to 0.26 s apart on this tablet: the keyboard waits that long to lower.
-static const NSTimeInterval kNextField = 0.3;
 // The system ignores a caps lock shorter than 75 ms (IOHIDFamily IOHIDKeyboardFilter.mm, kCapsLockDelayMS).
 static const NSTimeInterval kCapsLockHold = 0.1;
 
@@ -89,16 +87,18 @@ static NSArray<NSString *> *legendsWith(UInt32 modifiers) {
 @interface KeyTouches : NSGestureRecognizer
 @end
 
-@interface Keyboard : NSObject <CAAnimationDelegate>
+@interface Keyboard : NSObject
+- (NSArray<KeyView *> *)views;
 - (void)press:(unsigned)key at:(NSTimeInterval)time;
 - (void)resetInput:(InputBoundary)boundary;
+- (void)up:(unsigned)key tapped:(BOOL)tapped;
 - (BOOL)padActive;
 - (BOOL)padEligible;
 - (BOOL)shown;
 - (uint64_t)interaction;
 - (uint8_t)padButtons;
 - (void)padFrame:(NSData *)frame time:(double)time;
-- (void)lift:(unsigned)key at:(NSTimeInterval)time;
+- (void)lift:(unsigned)key at:(NSTimeInterval)time mouse:(BOOL)mouse;
 - (void)enter:(id)controller client:(id<IMKTextInput>)client;
 - (void)leave:(id)controller;
 - (BOOL)isOn:(unsigned)key;
@@ -152,6 +152,7 @@ static Keyboard *keyboard;
 @implementation KeyView {
     NSMutableDictionary<id<NSCopying>, NSNumber *> *fingers;  // the key under each
     NSEvent *seen;
+    PadRole mouseRole;
     uint64_t nextFinger;
 }
 
@@ -176,21 +177,27 @@ static Keyboard *keyboard;
 }
 
 - (void)forgetFingers {
+    mouseRole = kPadNone;
     [fingers removeAllObjects];
 }
 
-- (void)lift:(id<NSCopying>)finger at:(NSTimeInterval)time {
-    NSNumber *key = fingers[finger];
-    if (!key) return;
-    [fingers removeObjectForKey:finger];
-    [keyboard lift:key.unsignedIntValue at:time];
+- (unsigned)hit:(NSPoint)p {
+    return touch_hit(p.x, p.y, self.part, self.bounds.size.width, self.bounds.size.height);
 }
 
-- (void)press:(id<NSCopying>)finger point:(NSPoint)p at:(NSTimeInterval)time {
-    const NSSize size = self.bounds.size;
-    const unsigned key = touch_hit((float)p.x, (float)p.y, self.part, (float)size.width, (float)size.height);
-    if (fingers[finger]) return;
-    if (key == kTouchKeyCount) return;
+- (void)track:(id<NSCopying>)finger point:(NSPoint)p end:(BOOL)end at:(NSTimeInterval)time {
+    NSNumber *number = fingers[finger];
+    if (!number) return;
+    const unsigned key = number.unsignedIntValue;
+    const BOOL cancel = touch_local(key) && touch_cancel_control(key, [self hit:p], kTouchKeys[key].usage != kTouchPad || !end || keyboard.padEligible);
+    if (!end && !cancel) return;
+    [fingers removeObjectForKey:finger];
+    if (cancel) [keyboard up:key tapped:NO];
+    else [keyboard lift:key at:time mouse:[(id)finger isEqual:@"mouse"]];
+}
+
+- (void)press:(id<NSCopying>)finger key:(unsigned)key at:(NSTimeInterval)time {
+    if (fingers[finger] || key == kTouchKeyCount || (kTouchKeys[key].usage == kTouchPad && !keyboard.padEligible)) return;
     fingers[finger] = @(key);
     [keyboard press:key at:time];
 }
@@ -198,10 +205,14 @@ static Keyboard *keyboard;
 // One event can carry a finger that lifts and one that lands, and then comes twice.
 - (void)touches:(NSEvent *)event {
     if (event == seen) return;
-    seen = event;
     if (!keyboard.shown) return;
-    if (!(self.window.occlusionState & NSWindowOcclusionStateVisible)) return [self cancelFingers];
-    if ([event touchesMatchingPhase:NSTouchPhaseCancelled inView:self].count) return [keyboard resetInput:kInputCancel];
+    // Consume one event across both panels synchronously, whichever recognizer runs first.
+    NSArray<KeyView *> *parts = self.part == kTouchWhole ? @[self] : keyboard.views;
+    for (KeyView *view in parts) view->seen = event;
+    for (KeyView *view in parts) {
+        if (!(view.window.occlusionState & NSWindowOcclusionStateVisible)) return [keyboard resetInput:kInputCancel];
+        if ([event touchesMatchingPhase:NSTouchPhaseCancelled inView:view].count) return [keyboard resetInput:kInputCancel];
+    }
     const uint64_t began = keyboard.interaction;
     if (keyboard.padActive) {
         if (self.part != kTouchWhole) return;
@@ -223,12 +234,23 @@ static Keyboard *keyboard;
         [keyboard padFrame:frame time:event.timestamp];
         return;
     }
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded inView:self]) {
-        [self lift:(id<NSCopying>)t.identity at:event.timestamp];
-        if (began != keyboard.interaction) return;
+    for (KeyView *view in parts) {
+        for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseEnded inView:view]) {
+            [view track:t.identity point:[t locationInView:view] end:YES at:event.timestamp];
+            if (began != keyboard.interaction) return;
+        }
+        for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseMoved inView:view])
+            [view track:t.identity point:[t locationInView:view] end:NO at:event.timestamp];
     }
-    for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:self])
-        [self press:(id<NSCopying>)t.identity point:[t locationInView:self] at:event.timestamp];
+    for (unsigned i = 0; i < sizeof(kTouchStartPasses) / sizeof(*kTouchStartPasses); ++i) {
+        const TouchStartPass pass = kTouchStartPasses[i];
+        if (pass.view >= parts.count) continue;
+        KeyView *view = parts[pass.view];
+        for (NSTouch *t in [event touchesMatchingPhase:NSTouchPhaseBegan inView:view]) {
+            const unsigned key = [view hit:[t locationInView:view]];
+            if (key < kTouchKeyCount && touch_first(key) == pass.modifier) [view press:t.identity key:key at:event.timestamp];
+        }
+    }
 }
 
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {
@@ -237,13 +259,27 @@ static Keyboard *keyboard;
 }
 
 // A pen comes as a mouse, and a mouse may type as well.
+- (PadRole)role:(NSPoint)p {
+    return pad_hit(p.x, p.y, self.bounds.size.width, self.bounds.size.height);
+}
+
 - (void)mouseDown:(NSEvent *)event {
-    if (!keyboard.shown || keyboard.padActive || !(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
-    [self press:@"mouse" point:[self convertPoint:event.locationInWindow fromView:nil] at:event.timestamp];
+    if (!keyboard.shown || !(self.window.occlusionState & NSWindowOcclusionStateVisible)) return;
+    const NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    if (keyboard.padActive) mouseRole = [self role:p];
+    else [self press:@"mouse" key:[self hit:p] at:event.timestamp];
+}
+
+- (void)mouseDragged:(NSEvent *)event {
+    [self track:@"mouse" point:[self convertPoint:event.locationInWindow fromView:nil] end:NO at:event.timestamp];
 }
 
 - (void)mouseUp:(NSEvent *)event {
-    [self lift:@"mouse" at:event.timestamp];
+    const NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    const PadRole action = pad_exit(mouseRole, [self role:p]);
+    mouseRole = kPadNone;
+    if (action) return [keyboard resetInput:action == kPadHide ? kInputHide : kInputReturn];
+    [self track:@"mouse" point:p end:YES at:event.timestamp];
 }
 
 - (void)drawRect:(NSRect)dirty {
@@ -265,6 +301,7 @@ static Keyboard *keyboard;
         if (!pad && kTouchKeys[key].usage == kTouchSpace) continue;
 
         NSColor *ink = on ? NSColor.alternateSelectedControlTextColor : NSColor.controlTextColor;
+        if (!pad && kTouchKeys[key].usage == kTouchPad && !keyboard.padEligible) ink = NSColor.disabledControlTextColor;
         const CGFloat size = unit * (!pad && kTouchKeys[key].name ? 0.24 : 0.4);
         if (pad ? key >= kPadReturn : touch_is_symbol(key)) {
             NSImageSymbolConfiguration *look = [[NSImageSymbolConfiguration configurationWithPointSize:size weight:NSFontWeightRegular]
@@ -308,8 +345,11 @@ static Keyboard *keyboard;
     NSArray<KeyView *> *views;
     BOOL split;  // wanted; in portrait it is whole all the same
     BOOL shown, atTop;
+    BOOL mousePad;
 
     PianoOskRise rise;
+    id<IMKTextInput> verifying;
+    BOOL checking;
     __weak id focus;  // the controller of the client that has it
     NSRect caret;     // where, empty when the client does not tell
 }
@@ -344,6 +384,7 @@ static Keyboard *keyboard;
     for (NSString *name in @[@"com.apple.screenIsLocked", @"com.apple.screenIsUnlocked"])
         [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(sessionChanged:) name:name object:nil
                                                 suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
+    [workspace addObserver:self selector:@selector(clearLatch:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
     [self watchKeyboards];
     if (desktop && arrivals) [self watchButtons];
     [workspace addObserver:self selector:@selector(tellSeen) name:NSWorkspaceScreensDidWakeNotification object:nil];
@@ -355,6 +396,8 @@ static Keyboard *keyboard;
     fingers = [NSEvent addBackgroundTouchMonitorWithHandler:^{ [self touchedElsewhere]; }];
     // A pen comes as a mouse. A press while the focus is being looked at is what an application makes of the finger.
     mice = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskLeftMouseDown handler:^(NSEvent *event) {
+        if (self->mousePad) [self resetInput:kInputHide];
+        [self clearLatch:nil];
         if (event.subtype == NSEventSubtypeTabletPoint) [self touchedElsewhere];
         else if (!self->rise.looks) piano_osk_pressed(&self->rise, true);
     }];
@@ -386,15 +429,21 @@ static Keyboard *keyboard;
 
 #pragma mark Trackpad
 
-- (BOOL)shown { return shown; }
+- (BOOL)shown {
+    // A queued tap can precede the main-queue focus check. Verify now, never replay it later.
+    if (verifying && !pointer) [self verifyFocus:rise.focusGeneration];
+    return piano_osk_accepts_input(&rise, shown, pointer != NULL);
+}
+- (NSArray<KeyView *> *)views { return views; }
 - (BOOL)padActive { return pointer != NULL; }
 - (uint8_t)padButtons { return pad.buttons; }
 - (uint64_t)interaction { return interaction; }
 
 - (void)resetInput:(InputBoundary)boundary {
     const BOOL restore = self.padActive;
+    if (restore && (boundary == kInputReturn || boundary == kInputHide)) [self invalidateFocus];
     [self letGo:boundary];
-    if (restore) [self settleAfter:0];
+    if (restore) [self settle];
 }
 
 - (void)occlusion:(NSNotification *)note {
@@ -458,12 +507,14 @@ static void buttonsChanged(void *context, io_service_t service, natural_t type, 
         dispatch_async(dispatch_get_main_queue(), ^{ [self sessionChanged:note]; });
         return;
     }
+    [self invalidateFocus];
     NSString *name = note.name;
     if ([name isEqual:NSWorkspaceWillSleepNotification]) [self resetInput:kInputSleep];
     else if ([name isEqual:NSWorkspaceDidWakeNotification]) [self resetInput:kInputWake];
     else if ([name isEqual:NSWorkspaceSessionDidResignActiveNotification]) [self resetInput:kInputResign];
     else if ([name isEqual:NSWorkspaceSessionDidBecomeActiveNotification]) [self resetInput:kInputActivate];
     else [self resetInput:[name isEqual:@"com.apple.screenIsLocked"] ? kInputLock : kInputUnlock];
+    if (!rise.up && shown) [self settle];
 }
 
 - (BOOL)padEligible {
@@ -480,8 +531,7 @@ static bool sendPad(void *context, PadReport report) {
     return !error;
 }
 
-- (void)startPad {
-    [self letGo:kInputSwitch];
+- (void)startPad:(BOOL)mouse {
     if (!self.padEligible) return;
     const uint64_t began = interaction;
     NSDictionary *properties = @{@kIOHIDReportDescriptorKey: [NSData dataWithBytes:kPadDescriptor length:sizeof(kPadDescriptor)],
@@ -493,12 +543,15 @@ static bool sendPad(void *context, PadReport report) {
     IOHIDUserDeviceSetCancelHandler(next, ^{ CFRelease(next); });
     IOHIDUserDeviceActivate(next);
     if (!sendPad(next, (PadReport){0}) || !self.padEligible || interaction != began) return IOHIDUserDeviceCancel(next);
+    [self letGo:kInputSwitch];
+    mousePad = mouse;
     pointer = next;
-    [self settleAfter:0];
+    [self settle];
 }
 
 - (void)padFrame:(NSData *)frame time:(double)time {
     if (!pointer || !self.padEligible) return [self resetInput:kInputCancel];
+    mousePad = NO;  // From here the pad itself can generate outside clicks.
     const uint8_t before = pad.buttons;
     const PadRole action = pad_frame(&pad, frame.bytes, frame.length / sizeof(PadSample), time,
                                      NSEvent.doubleClickInterval, NSFont.systemFontSize, sendPad, pointer);
@@ -551,17 +604,17 @@ static bool sendPad(void *context, PadReport report) {
 
 - (void)press:(unsigned)key at:(NSTimeInterval)time {
     since[key] = time;
-    if (kTouchKeys[key].usage == kTouchHide || kTouchKeys[key].usage == kTouchPad) return;
     const uint8_t before = state.now.modifiers;
     [self send:touch_down(&state, key)];
     [self redraw:key from:before];
 }
 
-- (void)lift:(unsigned)key at:(NSTimeInterval)time {
+- (void)lift:(unsigned)key at:(NSTimeInterval)time mouse:(BOOL)mouse {
     const NSTimeInterval held = time - since[key];
     // The time after which AppKit's press gesture takes a press for more than a click.
     const BOOL tapped = held < NSEvent.doubleClickInterval;
-    if (kTouchKeys[key].usage == kTouchPad) return [self startPad];
+    if (touch_local(key)) [self up:key tapped:NO];
+    if (kTouchKeys[key].usage == kTouchPad) return [self startPad:mouse];
     if (kTouchKeys[key].usage == kTouchHide) {
         if (tapped) {
             rise.up = false;
@@ -570,7 +623,7 @@ static bool sendPad(void *context, PadReport report) {
             [NSUserDefaults.standardUserDefaults setBool:split forKey:@"split"];
             [self letGo:kInputSwitch];
         }
-        [self settleAfter:0];
+        [self settle];
         return;
     }
     const uint64_t began = interaction;
@@ -588,6 +641,7 @@ static bool sendPad(void *context, PadReport report) {
 }
 
 - (void)letGo:(InputBoundary)boundary {
+    mousePad = NO;
     ++interaction;
     [self send:pad_disconnect(boundary, &rise, &blocked, &pointer, &pad, &state, sendPad)];
     for (KeyView *view in views) [view forgetFingers];
@@ -622,13 +676,23 @@ static bool sendPad(void *context, PadReport report) {
 
 #pragma mark Coming and going
 
+- (void)clearLatch:(NSNotification *)note {
+    (void)note;
+    if (!state.latched || state.taken) return;
+    TouchReports out = {0};
+    touch_unlatch(&state, &out);
+    [self send:out];
+    [self relabel];
+}
+
 // AppKit looks for a new text field after an event of the application's queue, and what a finger does never passes through that:
 // a web page, one view with many fields, would keep the focus change to itself until the next key. An event without a meaning, the
 // one a script launches a running application with, makes AppKit look. A tap ends before the press gesture takes it for more than
 // a click, most of them long before that.
 - (void)touchedElsewhere {
+    [self clearLatch:nil];
     piano_osk_pressed(&rise, false);
-    if (rise.up != shown) [self settleAfter:0];
+    if (rise.up != shown) [self settle];
     if (rise.mode != PIANO_OSK_AUTO) return;
     IMKInputController *controller = focus;
     const BOOL asks = !rise.up && rise.text;
@@ -645,7 +709,7 @@ static bool sendPad(void *context, PadReport report) {
             if (asks && !self->rise.up && self->focus == controller) {
                 const NSRange now = controller.client.selectedRange;
                 piano_osk_looked(&self->rise, now.length, !NSEqualRanges(now, before), !controller.client.length);
-                if (self->rise.up) [self settleAfter:0];
+                if (self->rise.up) [self settle];
             }
             piano_osk_finish_look(&self->rise);
         });
@@ -653,26 +717,48 @@ static bool sendPad(void *context, PadReport report) {
 }
 
 - (void)enter:(id)controller client:(id<IMKTextInput>)client {
+    if (!pointer && focus != controller) [self letGo:kInputCancel];
     focus = controller;
+    const uint64_t token = piano_osk_depart(&rise);
+    verifying = client;
     // The client is still busy with the focus change it reports.
-    dispatch_async(dispatch_get_main_queue(), ^{
-        if (self->focus != controller) return;
-        self->caret = NSZeroRect;
-        // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
-        piano_osk_focused(&self->rise, client.length != INT_MAX &&
-                          ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
-        if (self->rise.text) [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
-        [self settleAfter:self->rise.up ? 0 : kNextField];
-    });
+    dispatch_async(dispatch_get_main_queue(), ^{ [self verifyFocus:token]; });
+}
+
+- (void)verifyFocus:(uint64_t)token {
+    if (checking || !verifying || token != rise.focusGeneration) return;
+    id<IMKTextInput> client = verifying;
+    checking = YES;
+    NSRect line = NSZeroRect;
+    // Finder icons accept type-to-select but have no insertion point.
+    const BOOL text = focus && client.length != INT_MAX &&
+                      ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"];
+    if (text) [client attributesForCharacterIndex:0 lineHeightRectangle:&line];
+    checking = NO;
+    if (token != rise.focusGeneration) return;
+    verifying = nil;
+    caret = line;
+    piano_osk_focused(&rise, text);
+    [self settle];
+}
+
+- (void)invalidateFocus {
+    const uint64_t token = piano_osk_boundary(&rise);
+    if (verifying) dispatch_async(dispatch_get_main_queue(), ^{ [self verifyFocus:token]; });
 }
 
 - (void)leave:(id)controller {
     // The next client may enter before this one leaves.
     if (focus != controller) return;
     focus = nil;
+    verifying = nil;
     caret = NSZeroRect;
-    piano_osk_focused(&rise, false);
-    [self settleAfter:rise.up ? 0 : kNextField];
+    if (!pointer) [self letGo:kInputCancel];
+    const uint64_t token = piano_osk_depart(&rise);
+    if (!rise.pending) return [self settle];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, kOskTransferMs * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if (piano_osk_expire(&self->rise, token)) [self settle];
+    });
 }
 
 - (void)readMode {
@@ -680,10 +766,11 @@ static bool sendPad(void *context, PadReport report) {
     notify_get_state(modeToken, &asked);
     if (!asked || asked == generation) return;
     generation = asked;
+    [self invalidateFocus];
     piano_osk_set_mode(&rise, (enum PianoOskMode)(asked & PIANO_OSK_MODE_BITS));
     [self letGo:kInputMode];
-    [self settleAfter:0];
-    // The slide up, and the lock screen's own coming.
+    [self settle];
+    // Recheck after the lock screen appears.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{ [self tellSeen]; });
 }
 
@@ -706,11 +793,12 @@ static bool sendPad(void *context, PadReport report) {
 }
 
 - (void)screenChanged {
+    [self invalidateFocus];
     [self letGo:kInputSwitch];
-    [self settleAfter:0];
+    [self settle];
 }
 
-- (void)settleAfter:(NSTimeInterval)delay {
+- (void)settle {
     NSScreen *screen = nil;
     for (NSScreen *s in NSScreen.screens)
         if (CGDisplayIsBuiltin([s.deviceDescription[@"NSScreenNumber"] unsignedIntValue])) screen = s;
@@ -739,35 +827,14 @@ static bool sendPad(void *context, PadReport report) {
     if (raise == shown) return;
     shown = raise;
 
-    for (KeyView *view in views) {
-        CALayer *layer = view.layer;
-        const CGFloat height = view.frame.size.height, below = layer.superlayer.contentsAreFlipped ? height : -height;
-        const CGFloat away = atTop ? -below : below;
-        CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
-        slide.fromValue = [layer animationForKey:@"slide"] ? [layer.presentationLayer valueForKeyPath:slide.keyPath] : @(shown ? away : 0);
-        slide.toValue = @(shown ? 0 : away);
-        slide.duration = NSAnimationContext.currentContext.duration;
-        slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        slide.beginTime = [layer convertTime:CACurrentMediaTime() fromLayer:nil] + delay;
-        slide.fillMode = kCAFillModeBoth;
-        slide.removedOnCompletion = shown;
-        slide.delegate = self;
-        [layer addAnimation:slide forKey:@"slide"];
-        // Before the slide is there, the window would show the keyboard already up.
-        if (shown && (view == views[0] || views[0].part == kTouchLeftHalf)) [view.window orderFrontRegardless];
+    // Immediate placement keeps every displayed key at its hit target, including with Reduce Motion.
+    if (!shown) {
+        for (NSPanel *panel in panels) [panel orderOut:nil];
+    } else {
+        [panels[0] orderFrontRegardless];
+        if (views[0].part == kTouchLeftHalf) [panels[1] orderFrontRegardless];
     }
     [self tellSeen];
-}
-
-- (void)animationDidStop:(CAAnimation *)slide finished:(BOOL)finished {
-    (void)finished;
-    // Only the slide down stays when it is over.
-    if (slide.removedOnCompletion || shown) return;
-    for (KeyView *view in views) {
-        [view.window orderOut:nil];
-        [view.layer removeAnimationForKey:@"slide"];
-    }
-    [self letGo:kInputCancel];
 }
 @end
 

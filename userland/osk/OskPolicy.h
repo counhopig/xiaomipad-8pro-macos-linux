@@ -70,7 +70,35 @@ typedef struct {
     bool text;     // the focus is where text can go
     unsigned looks; // pending focus checks for recent touches
     bool tap;      // unconsumed finger or pen press during the focus checks
+    uint64_t focusGeneration;
+    bool pending;  // AUTO panel retained while its text target is unknown
 } PianoOskRise;
+
+enum { kOskTransferMs = 300 };  // TouchKeyboard.m, commit 822d192b (kNextField), IMK gaps up to 260 ms
+
+static inline bool piano_osk_accepts_input(const PianoOskRise *k, bool shown, bool pointer) {
+    return shown && (pointer || !k->pending);
+}
+
+static inline uint64_t piano_osk_depart(PianoOskRise *k) {
+    k->text = false;
+    k->pending = k->mode == PIANO_OSK_AUTO && k->up;
+    return ++k->focusGeneration;
+}
+
+static inline bool piano_osk_expire(PianoOskRise *k, uint64_t token) {
+    if (!k->pending || token != k->focusGeneration) return false;
+    // A late entry may still belong to a live touch probe, even if the old client consumed its tap.
+    if (k->looks) k->tap = true;
+    k->pending = k->up = false;
+    return true;
+}
+
+static inline uint64_t piano_osk_boundary(PianoOskRise *k) {
+    piano_osk_expire(k, k->focusGeneration);
+    k->tap = false;
+    return ++k->focusGeneration;
+}
 
 static inline void piano_osk_set_mode(PianoOskRise *k, enum PianoOskMode mode) {
     if (mode == k->mode) return;
@@ -89,6 +117,7 @@ static inline void piano_osk_finish_look(PianoOskRise *k) {
 }
 
 static inline void piano_osk_focused(PianoOskRise *k, bool text) {
+    k->pending = false;
     k->text = text;
     if (k->mode == PIANO_OSK_AUTO) k->up = text && (k->up || k->tap);
     if (text) k->tap = false;

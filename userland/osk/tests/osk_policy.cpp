@@ -599,7 +599,85 @@ static void testDocking(PianoOskMode mode) {
     assert(!top(true, {-900, 200, 0, 18}, offset));
 }
 
+// The old client can consume the touch before its deactivation reaches IMK.
+// Model the main queue with the hide deadline and both outstanding touch probes.
+static void testFieldTransfer() {
+    for (unsigned delay : {0u, 100u, 260u, 310u}) {
+        for (bool consumed : {false, true}) {
+            PianoOskRise k{};
+            piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+            piano_osk_pressed(&k, false);
+            piano_osk_focused(&k, true);
+            assert(k.up && !k.pending);
+            k.looks = 2;
+            piano_osk_pressed(&k, false);
+            if (consumed) piano_osk_focused(&k, true);
+            assert(k.tap != consumed);
+
+            const auto hide = piano_osk_depart(&k);
+            assert(k.up && k.pending && !k.text);
+            if (delay >= 250) piano_osk_finish_look(&k);
+            if (delay >= kOskTransferMs) assert(piano_osk_expire(&k, hide));
+            assert(k.up == (delay < 300));
+            const auto entering = piano_osk_depart(&k);
+            assert(entering != hide && !piano_osk_expire(&k, hide));
+            piano_osk_focused(&k, true);
+            assert(k.up && k.text && !k.pending && !k.tap);
+            while (k.looks) piano_osk_finish_look(&k);
+            const auto next = piano_osk_depart(&k);
+            assert(!piano_osk_expire(&k, hide) && k.up);
+            assert(piano_osk_expire(&k, next) && !k.up);
+            piano_osk_focused(&k, true);
+            assert(!k.up); // No fresh touch after the deadline.
+        }
+    }
+    PianoOskRise k{};
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    piano_osk_pressed(&k, false);
+    piano_osk_focused(&k, true);
+    const auto hide = piano_osk_depart(&k);
+    piano_osk_depart(&k);
+    piano_osk_focused(&k, false);
+    assert(!k.up && !k.pending && !piano_osk_expire(&k, hide));
+
+    for (auto mode : {PIANO_OSK_AUTO, PIANO_OSK_ALWAYS, PIANO_OSK_PINNED, PIANO_OSK_MANUAL}) {
+        piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+        piano_osk_pressed(&k, false);
+        piano_osk_focused(&k, true);
+        const auto stale = piano_osk_depart(&k);
+        piano_osk_boundary(&k);
+        piano_osk_set_mode(&k, mode);
+        assert(!piano_osk_expire(&k, stale) && !k.pending && !k.tap);
+        assert(k.up == (mode == PIANO_OSK_ALWAYS || mode == PIANO_OSK_PINNED));
+    }
+}
+
+static void testInterruptedActivation() {
+    PianoOskRise k{};
+    piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+    piano_osk_pressed(&k, false);
+    const auto enter = piano_osk_depart(&k);
+    const auto retry = piano_osk_boundary(&k); // screenChanged before the queued verification
+    assert(k.focusGeneration != enter && !k.tap && !k.up);
+    if (retry == k.focusGeneration) piano_osk_focused(&k, true);
+    assert(!k.up);
+    piano_osk_pressed(&k, false);
+    const bool asks = !k.up && k.text;
+    if (asks) piano_osk_looked(&k, false, false, true);
+    fprintf(stderr, "retap text=%d asks=%d up=%d\n", k.text, asks, k.up);
+    assert(asks && k.up && !k.tap);
+
+    piano_osk_depart(&k);
+    const auto interrupted = piano_osk_boundary(&k);
+    const auto newer = piano_osk_boundary(&k); // mode and lock changes may overlap
+    assert(interrupted != newer && newer == k.focusGeneration);
+    piano_osk_depart(&k); // leave retires even the last retry
+    assert(newer != k.focusGeneration && !k.text && !k.up);
+}
+
 int main() {
+    testInterruptedActivation();
+    testFieldTransfer();
     testDocking(PIANO_OSK_MANUAL);
     testDocking(PIANO_OSK_AUTO);
     testDocking(PIANO_OSK_PINNED);

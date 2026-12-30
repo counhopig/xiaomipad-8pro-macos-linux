@@ -256,7 +256,142 @@ static void testRelease() {
 #include "touch_pad.h"
 #include "osk_session.h"
 
+static void testFirstKey() {
+    for (int ms : {0, 100, 260, 310}) {
+        PianoOskRise k{};
+        Hands h;
+        piano_osk_set_mode(&k, PIANO_OSK_AUTO);
+        piano_osk_pressed(&k, false);
+        piano_osk_focused(&k, true);
+        h.down(kShift);
+        h.down(kB);
+        k.looks = 2;
+        const auto token = piano_osk_depart(&k);
+        assert(touch_release(&h.state).count == 1);
+        assert(h.idle());
+        h.sent.clear();
+        auto tap = [&] { if (piano_osk_accepts_input(&k, k.up, false)) h.tap(kA); };
+        assert(piano_osk_accepts_input(&k, k.up, true));
+        tap(); // Unverified client. Never queue this character.
+        assert(h.sent.empty());
+        if (ms >= kOskTransferMs) assert(piano_osk_expire(&k, token));
+        piano_osk_depart(&k);
+        piano_osk_focused(&k, true);
+        tap();
+        h.up(kShift);
+        h.up(kB);
+        assert(!piano_osk_expire(&k, token));
+        assert(h.sent.size() == 2 && h.sent.front().keys[0] == (1u << kA));
+        assert(!h.sent.front().modifiers && h.idle());
+    }
+}
+
+static void testSplitStarts() {
+    for (bool simultaneous : {false, true}) {
+        for (bool rightFirst : {true, false}) {
+            Hands h;
+            const unsigned starts[] = {kA, kRightShift};
+            int seen[2] = {-1, -1};
+            for (unsigned callback = 0; callback < 2; ++callback) {
+                const unsigned view = rightFirst ? 1 - callback : callback;
+                const int event = simultaneous ? 0 : (int)callback;
+                if (seen[view] == event) continue;
+                seen[0] = seen[1] = event;
+                for (auto pass : kTouchStartPasses) {
+                    if (!simultaneous && pass.view != view) continue;
+                    const unsigned usage = starts[pass.view];
+                    if (touch_first(keyOf(usage)) == pass.modifier) h.down(usage);
+                }
+                if (!simultaneous && !callback && !rightFirst) assert(h.has(kA) && !h.sent.front().modifiers);
+            }
+            assert(h.sent.size() == 2 && h.has(kA) && h.has(kRightShift));
+            const auto mask = touch_modifier(keyOf(kRightShift));
+            const auto mods = h.sent[h.sent.front().keys[0] ? 0 : 1].modifiers;
+            h.up(kA);
+            h.up(kRightShift);
+            fprintf(stderr, "split same=%d rightFirst=%d modifiers=%d latch=%d\n", simultaneous, rightFirst, mods, h.state.latched);
+            const bool chord = simultaneous || rightFirst;
+            assert(mods == (chord ? mask : 0));
+            assert(h.state.latched == (chord ? 0 : mask));
+            h.tap(kB);
+            assert(h.idle());
+        }
+    }
+}
+
+static void testSimultaneous() {
+    testSplitStarts();
+    for (unsigned shift : {kShift, kRightShift}) {
+        for (bool reversed : {false, true}) {
+            Hands h;
+            const unsigned starts[] = {reversed ? kA : shift, reversed ? shift : kA};
+            h.down(kB);
+            h.up(kB); // End in the same frame frees the old contact first.
+            for (int first = 1; first >= 0; --first)
+                for (unsigned usage : starts)
+                    if (touch_first(keyOf(usage)) == first) h.down(usage);
+            assert(h.sent.size() == 4 && !h.sent[2].keys[0]);
+            assert(h.sent[3].modifiers == touch_modifier(keyOf(shift)) && h.has(kA));
+            h.up(shift);
+            h.up(kA);
+            assert(!h.state.latched && h.idle());
+            h.tap(kB);
+            assert(!h.sent[h.sent.size() - 2].modifiers);
+        }
+    }
+    Hands h;
+    h.down(kA);
+    h.down(kShift); // Later event cannot modify the earlier A.
+    assert(!h.sent.front().modifiers && h.has(kA));
+    h.up(kA);
+    h.tap(kB);
+    assert(h.has(kShift));
+    h.up(kShift);
+    assert(h.idle());
+    h.tap(kCommand);
+    h.down(kShift);
+    TouchReports out{};
+    touch_unlatch(&h.state, &out);
+    h.take(out);
+    assert(!h.has(kCommand) && h.has(kShift));
+    h.up(kShift, false);
+    assert(h.idle());
+}
+
+static void testLocalControls() {
+    const unsigned space = keyOf(kTouchSpace), pad = keyOf(kTouchPad);
+    const TouchRect bar = touch_rect(space, kTouchWhole, 640, 200);
+    const TouchRect button = touch_rect(pad, kTouchWhole, 640, 200);
+    assert(bar.w >= 200 && button.x + button.w + 40 <= bar.x);
+    assert(touch_hit(225, 180, kTouchWhole, 640, 200) == space); // Old Pad.
+    for (unsigned usage : {kTouchHide, kTouchPad}) {
+        const unsigned key = keyOf(usage);
+        Hands h;
+        h.down(kShift);
+        h.down(usage);
+        assert(h.state.fingers[key] && h.sent.size() == 1);
+        assert(!touch_cancel_control(key, key, true));
+        for (unsigned hit : {space, unsigned(kTouchKeyCount)})
+            assert(touch_cancel_control(key, hit, true));
+        assert(touch_cancel_control(key, key, false) == (usage == kTouchPad));
+        h.up(usage, false);
+        assert(!h.state.fingers[key] && h.has(kShift) && h.sent.size() == 1);
+        h.up(kShift, false);
+        assert(h.idle());
+    }
+    for (PadRole role : {kPadReturn, kPadHide}) {
+        const TouchRect r = pad_rect(role, 640, 200);
+        const auto hit = pad_hit(r.x + r.w / 2, r.y + r.h / 2, 640, 200);
+        assert(pad_exit(hit, hit) == role);
+        assert(pad_exit(hit, kPadNone) == kPadNone);
+        assert(pad_exit(kPadPrimary, hit) == kPadNone);
+    }
+}
+
 int main() {
+    testFirstKey();
+    testSimultaneous();
+    testLocalControls();
     const TouchReports shot = touch_screenshot();
     assert(shot.count == 4);
     for (unsigned i = 0; i < shot.count; ++i) {
