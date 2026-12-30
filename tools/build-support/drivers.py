@@ -385,7 +385,7 @@ def touch_driver():
 
 
 def extra_driver(name):
-    if name in ('torch', 'dp'):
+    if name in ('torch', 'virt', 'dp'):
         run(sys.executable, DRIVERS / 'soc' / name / 'compile.py')
         return
     root = Path('/build/camera')
@@ -454,7 +454,7 @@ def run_group(name):
         sensors_driver()
     elif name == 'bluetooth':
         bluetooth_driver()
-    elif name in ('torch', 'dp', 'camera'):
+    elif name in ('torch', 'virt', 'dp', 'camera'):
         extra_driver(name)
     else:
         raise ValueError(f'Unknown driver group: {name}')

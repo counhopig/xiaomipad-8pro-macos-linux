@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Local changes include the shared SPI ABI, memory ownership policy and probe properties.
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+commit = "952414d4f65267dd4d6f0dd30209111e0e3c50a0"
+license = "BSD-2-Clause-Patent"
+source_root = "drivers/soc/virt"
+paths = ["drivers/soc/virt"]

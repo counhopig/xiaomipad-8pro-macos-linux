@@ -1607,7 +1607,7 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         groups = build['driver_versions']()
         self.assertIn('keyboard', groups)
         original = manifest.read_text()
-        for name, module in [('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera'),
+        for name, module in [('virt', 'Sm8750Gunyah'), ('torch', 'Sm8750Torch'), ('camera', 'Sm8750Camera'),
                              ('dp', 'Sm8750Dp'), ('video', 'Sm8750Video'), ('ir', 'PianoIR')]:
             with self.subTest(module=module):
                 self.assertIn(name, groups)
@@ -3131,6 +3131,7 @@ class DriverGroupRegistryTest(unittest.TestCase):
                       'drivers/soc/power/pump', 'drivers/board/piano/pen-charger', 'drivers/common/tlmm', *common_inc],
             'keyboard': ['drivers/board/piano/keyboard', *common_inc],
             'torch': ['drivers/soc/torch', *common_inc],
+            'virt': ['drivers/soc/virt', *common_inc],
             'dp': ['drivers/soc/dp', *common_inc],
             'camera': ['drivers/soc/camera/piano/PianoCamera', 'drivers/common/include',
                        'drivers/soc/camera/piano', 'drivers/common/rpmh',
@@ -3165,6 +3166,7 @@ class DriverGroupRegistryTest(unittest.TestCase):
             ('drivers/board/piano/pen-charger/', 'power'),
             ('drivers/board/piano/keyboard/', 'keyboard'),
             ('drivers/soc/torch/', 'torch'),
+            ('drivers/soc/virt/', 'virt'),
             ('drivers/soc/dp/', 'dp'),
             ('drivers/soc/camera/', 'camera'),
         )
@@ -3270,6 +3272,7 @@ class DriverGroupRegistryTest(unittest.TestCase):
             ('utilities', 'drivers/soc/video/vt/Sm8750VideoVTContract.h', lambda: util_mod['version']()),
             ('storage-common', 'drivers/common/platform/KeyStoreStandIn.cpp', lambda: by_name['storage-common'].version_fn(None)),
             ('torch', 'drivers/soc/torch/Sm8750Torch.cpp', lambda: by_name['torch'].version_fn(None)),
+            ('virt', 'drivers/soc/virt/GunyahRm.cpp', lambda: by_name['virt'].version_fn(None)),
             ('usb', 'drivers/soc/usb/host/data/usb-xhci/abi-26C62-mac17j.json', lambda: by_name['usb'].version_fn(None)),
             ('usb', 'drivers/soc/usb/host/tooling/k27/xhci-abi.py', lambda: by_name['usb'].version_fn(None)),
             ('collection-link', 'kernel/config/desktop-kc-keep.txt', lambda: build_mod['collection_link_version'](False, '0' * 64, {})),

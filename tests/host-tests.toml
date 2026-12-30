@@ -2518,3 +2518,20 @@ uint64_t (*count)(uint32_t) = armcpu_spi_count;
 IOReturn (*attach)(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) = armcpu_spi_attach;
 C
 '''
+
+[[test]]
+name = "gunyah-lifetime"
+paths = ["drivers/soc/virt/"]
+run = '''
+src=drivers/soc/virt
+sed -n '/^static uint64_t reservedBytes/,/^static IOBufferMemoryDescriptor \*takeShared/{ /takeShared/d; p; }' "$src/GunyahMachine.cpp" > "$OUT/shared.inc"
+sed -n '/^bool Machine::takeDown()/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/teardown.inc"
+c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
+  -I"$src" -I"$OUT" "$src/tests/lifetime_host.cpp" -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
+name = "gunyah-abi"
+paths = ["drivers/soc/virt/"]
+run = "c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/virt drivers/soc/virt/tests/abi_host.cpp -o $OUT/t && $OUT/t"

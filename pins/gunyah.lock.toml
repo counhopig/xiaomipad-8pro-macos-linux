@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Paired driver and VMM revisions from PR 858. The two trees share Sm8750GunyahClient.h.
+[gunyah]
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+driver = "952414d4f65267dd4d6f0dd30209111e0e3c50a0"
+vmm = "dea5854bf682243ebc0ea70d35c2f74fe7c64579"

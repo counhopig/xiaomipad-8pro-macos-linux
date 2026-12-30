@@ -690,6 +690,7 @@ DRIVER_GROUPS = (
     DriverGroup('keyboard', ('PianoKeyboard',), lambda inputs: keyboard_version(inputs),
                 builder='custom', custom_build=_build_keyboard),
     DriverGroup('torch', ('Sm8750Torch',), lambda _inputs: extra_version('torch')),
+    DriverGroup('virt', ('Sm8750Gunyah',), lambda _inputs: extra_version('virt')),
     DriverGroup('dp', ('Sm8750Dp',), lambda _inputs: extra_version('dp')),
     DriverGroup('camera', ('Sm8750Camera',), lambda _inputs: extra_version('camera'),
                 extra_artifacts=('Sm8750Camera.json.license',)),
@@ -2104,7 +2105,7 @@ def main():
     layouts = layout_mod['LAYOUTS']
     presets = sorted(layout_mod['DISK_PRESETS'])
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'dp', 'camera', 'bundle', 'prebuilt', 'installer'])
+    parser.add_argument('target', choices=['kernel', 'collection', 'firmware', 'stage0', 'boot', 'volumes', 'graphics', 'desktop', 'wifi', 'rotate', 'kernel-update', 'utilities', 'torch', 'virt', 'dp', 'camera', 'bundle', 'prebuilt', 'installer'])
     parser.add_argument('--dist', type=Path, help='empty directory for the four public release archives')
     parser.add_argument('--prebuilt-sums', type=Path, help='Trusted release checksums for the installer target')
     parser.add_argument('--prebuilt', metavar='DIR|URL', help='bundle using a verified piano release')
@@ -2284,7 +2285,7 @@ def _dispatch(args, output, inputs, mode, data_size):
     if args.target == 'kernel-update':
         update_kernel(output, inputs)
         return
-    if args.target in ('torch', 'dp', 'camera'):
+    if args.target in ('torch', 'virt', 'dp', 'camera'):
         ensure_driver_groups(output, inputs, {args.target: DRIVER_GROUP_BY_NAME[args.target].version_fn(inputs)})
         return
     if args.target in ('utilities', 'desktop'):

@@ -32,6 +32,7 @@ Sm8750Gpu
 Sm8750Video
 Sm8750Camera
 Sm8750Torch
+Sm8750Gunyah
 Sm8750Dpu
 PianoButtons
 Sm8750Thermal
