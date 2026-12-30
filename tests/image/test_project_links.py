@@ -119,7 +119,7 @@ def run(listed, applied=None, overrides=(), gui_overrides=(), running=(), loaded
         if applied is not None:
             (tmp / 'applied').write_text(''.join(f'{job}\n' for job in applied))
 
-        text = SCRIPT.read_text()
+        text = SCRIPT.read_text().replace('/private/var/log/piano-project-links.log', str(tmp / 'boot.log'))
         for old, new in [
             ('/private/var/db/.AppleSetupDone', tmp / 'setup-done'),
             ('/Library/Managed Preferences', tmp / 'managed'),
@@ -209,7 +209,8 @@ else:
             if error is not None:
                 (root / 'error').write_text(error.replace('DOMAIN', str(domain)))
             script = SCRIPT.read_text()
-            script = script[script.index('airdrop_missing()'):script.index('bt=/Library/Preferences')]
+            say = next(line for line in script.splitlines() if line.startswith('say()'))
+            script = say + '\n' + script[script.index('airdrop_missing()'):script.index('bt=/Library/Preferences')]
             script = script.replace('/Library/Preferences/com.apple.Sharing', str(domain))
             script = script.replace('/usr/bin/plutil', str(tool)).replace('/usr/bin/defaults', str(tool))
             if not Path('/usr/bin/xmllint').exists():
@@ -431,10 +432,10 @@ class DisabledJobs(unittest.TestCase):
         self.assertEqual(record, ['a.job', 'b.job'])
 
 
-def boot(tmp, build, fail=None):
+def boot(tmp, build, fail=None, output=subprocess.PIPE):
     """One boot of the script on system BUILD, with TMP/template as the System volume's Data template, TMP/rootless.conf as
     its rootless.conf and TMP/data as the Data volume. Return the exit status for injected failures, stdout otherwise."""
-    text = SCRIPT.read_text()
+    text = SCRIPT.read_text().replace('/private/var/log/piano-project-links.log', str(tmp / 'boot.log'))
     (tmp / 'sw_vers').write_text(f'#!/bin/sh\necho {build}\n')
     # ditto: a directory's contents merged into the target, or a file copied, with their metadata
     (tmp / 'ditto').write_text('#!/bin/sh\nif [ -d "$1" ]; then mkdir -p "$2" && cp -a "$1/." "$2"; else cp -a "$1" "$2"; fi\n')
@@ -472,7 +473,7 @@ def boot(tmp, build, fail=None):
     (tmp / 'jobs').write_text('')
     (tmp / 'relocated').write_text('')
     result = subprocess.run(['sh', '-c', text, 'project-links', str(tmp / 'relocated')], env={'PATH': '/usr/bin:/bin'},
-                            capture_output=True, text=True)
+                            stdout=output, stderr=subprocess.PIPE, text=True)
     if fail:
         return result.returncode
     result.check_returncode()
@@ -490,6 +491,88 @@ def tree(root, files):
 
 
 class ProjectLinks(unittest.TestCase):
+    def test_boot_log(self):
+        plist = plistlib.loads(SCRIPT.with_name('org.piano.project-links.plist').read_bytes())
+        for key in ('StandardOutPath', 'StandardErrorPath'):
+            self.assertEqual(plist[key], '/private/var/log/piano-project-links.log')
+
+    def test_failed_log_write_does_not_abort_template_sync(self):
+        with tempfile.TemporaryDirectory() as tmp, open('/dev/null', 'rb') as output:
+            root = Path(tmp)
+            tree(root, {'template/new': 'data', 'data': None, 'rootless.conf': '', 'firmlinks': ''})
+            boot(root, 'build', output=output)
+            self.assertEqual((root / 'stamp').read_text(), 'build\n')
+            self.assertEqual((root / 'data/new').read_text(), 'data')
+
+    def test_rotation_destinations(self):
+        for job in ('project-links', 'piano-persist'):
+            script = SCRIPT.with_name(job + '.sh').read_text()
+            rotation = script.split('rotate_log() (', 1)[1].split('\n)\n', 1)[0]
+            for case in ('old-link', 'dangling-link', 'archive-link', 'live-link', 'directory',
+                         'short-write', 'failed-write', 'failed-move'):
+                with self.subTest(job=job, case=case), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    log, archive = root / 'boot.log', root / 'boot.log.1'
+                    old = root / 'boot.log.new'
+                    data = b'x' * 1048576 + b'last error'
+                    archive.write_bytes(b'previous')
+                    text = rotation.replace('/private/var/log/piano-' + job.removeprefix('piano-') + '.log', str(log))
+                    if case == 'directory':
+                        log.mkdir()
+                    elif case == 'live-link':
+                        (root / 'target').write_bytes(data)
+                        log.symlink_to(root / 'target')
+                    else:
+                        log.write_bytes(data)
+                    if case == 'old-link':
+                        old.symlink_to(log)
+                    elif case == 'dangling-link':
+                        old.symlink_to(root / 'missing')
+                    elif case == 'archive-link':
+                        archive.rename(root / 'previous')
+                        archive.symlink_to(root / 'previous')
+                    if case in ('short-write', 'failed-write'):
+                        text = text.replace('/usr/bin/tail', 'short_tail')
+                        text = 'short_tail() { printf partial; return ' + str(int(case == 'failed-write')) + '; }\n' + text
+                    if case == 'failed-move':
+                        text = text.replace('/bin/mv', 'false')
+                    result = subprocess.run(['sh', '-c', text])
+                    self.assertEqual(result.returncode != 0, case in ('short-write', 'failed-write', 'failed-move'))
+                    self.assertTrue(log.is_dir() if case == 'directory' else log.read_bytes() == data)
+                    self.assertEqual(archive.read_bytes(), b'previous')
+                    self.assertEqual(archive.is_symlink(), case == 'archive-link')
+                    expected = {archive}
+                    if case in ('old-link', 'dangling-link'):
+                        self.assertEqual(old.readlink(), log if case == 'old-link' else root / 'missing')
+                        expected.add(old)
+                    self.assertEqual(set(root.glob('boot.log.*')), expected)
+
+    def test_failed_archive_preserves_live_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree(root, {'template/new': 'data', 'data': None, 'rootless.conf': '', 'firmlinks': '',
+                        'boot.log.1': 'older failure'})
+            log = root / 'boot.log'
+            log.write_text('x' * 1048576 + 'last failure\n')
+            with log.open('a') as output:
+                boot(root, 'build', fail='/usr/bin/tail', output=output)
+            self.assertIn('last failure\n', log.read_text())
+            self.assertIn('added /new', log.read_text())
+            self.assertEqual((root / 'boot.log.1').read_text(), 'older failure')
+
+    def test_previous_failure_survives_rotation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tree(root, {'template/new': 'data', 'data': None, 'rootless.conf': '', 'firmlinks': ''})
+            log = root / 'boot.log'
+            log.write_text('x' * 1048576 + 'last failure\n')
+            with log.open('a') as output:
+                boot(root, 'build', output=output)
+            self.assertIn('added /new', log.read_text())
+            old = root / 'boot.log.1'
+            self.assertTrue(old.read_text().endswith('last failure\n'))
+            self.assertLessEqual(old.stat().st_size, 1048576)
+
     def test_input_method_bundle(self):
         repo = SCRIPT.parents[1]
         support = repo / 'tools/build-support'
@@ -739,7 +822,7 @@ class DataTemplate(unittest.TestCase):
             )
             for tool in ('launchctl', 'sw_vers', 'ditto'):
                 (tmp / tool).chmod(0o755)
-            text = SCRIPT.read_text()
+            text = SCRIPT.read_text().replace('/private/var/log/piano-project-links.log', str(tmp / 'boot.log'))
             for old, new in [('/bin/launchctl', tmp / 'launchctl'), ('/usr/bin/defaults', 'true'),
                              ('/private/var/db/.AppleSetupDone', tmp / 'no-setup'),
                              ('/usr/bin/sw_vers', tmp / 'sw_vers'), ('/usr/bin/ditto "$template', str(tmp / 'ditto') + ' "$template'),

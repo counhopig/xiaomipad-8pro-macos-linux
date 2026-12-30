@@ -1269,7 +1269,7 @@ run = "python3 tests/image/test_root_inputs.py"
 
 [[test]]
 name = "image-project-links"
-paths = ["tests/image/test_project_links.py", "image/project-links.sh", "image/disabled-jobs"]
+paths = ["tests/image/test_project_links.py", "image/piano-persist.sh", "image/project-links.sh", "image/org.piano.project-links.plist", "image/disabled-jobs"]
 run = "python3 tests/image/test_project_links.py"
 
 [[test]]
@@ -1279,7 +1279,7 @@ run = "python3 tests/image/test_seed_settings.py"
 
 [[test]]
 name = "image-persist-name"
-paths = ["tests/image/test_persist_name.py", "image/piano-persist.sh"]
+paths = ["tests/image/test_persist_name.py", "image/piano-persist.sh", "image/org.piano.persist.plist"]
 run = "python3 tests/image/test_persist_name.py"
 
 [[test]]

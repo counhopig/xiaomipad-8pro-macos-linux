@@ -16,7 +16,24 @@ baseline=$dir/nvram-boot.txt
 clock=/private/var/db/piano-clock
 /bin/mkdir -p "$dir" && /bin/chmod 700 "$dir"
 
-say() { printf 'piano-persist: %s\n' "$*"; }
+rotate_log() (
+    # launchd keeps both streams open for append. Preserve the live inode.
+    log=/private/var/log/piano-persist.log
+    # Leave both logs intact if the legacy staging name is a symlink.
+    [ ! -L "$log.new" ] && [ ! -L "$log" ] && [ -f "$log" ] || exit 0
+    [ ! -L "$log.1" ] && [ ! -d "$log.1" ] || exit 0
+    [ "$(/usr/bin/wc -c < "$log")" -ge 1048576 ] || exit 0
+    tmp=$(/usr/bin/mktemp "$log.XXXXXXXX") || exit 1
+    trap '/bin/rm -f "$tmp"' EXIT
+    /usr/bin/tail -c 1048576 "$log" > "$tmp" &&
+        [ "$(/usr/bin/wc -c < "$tmp")" -eq 1048576 ] &&
+        /bin/mv -f "$tmp" "$log.1" &&
+        [ ! -L "$log" ] && [ -f "$log" ] && true > "$log"
+)
+rotate_log || :
+
+# Keep failed log writes out of subsequent shell redirections on macOS sh.
+say() { /usr/bin/printf 'piano-persist: %s\n' "$*" || :; }
 
 # nvram -p prints NAME<tab>VALUE, binary values percent-encoded; nvram -f reads the same lines back.
 current() {
@@ -146,6 +163,7 @@ while :; do
     ticks=$((ticks + 1))
     if [ "$ticks" -ge 10 ]; then
         /usr/bin/touch "$clock"
+        rotate_log || :
         ticks=0
     fi
     /bin/sleep 60 &

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 """Host tests for the NVRAM and computer name persistence daemon."""
 from pathlib import Path
+import plistlib
 import shutil
 import subprocess
 import tempfile
@@ -55,6 +56,7 @@ HOST_TOOLS = (
 
 def rewrite_script(stub, root):
     mapping = [
+        ('/private/var/log/piano-persist.log', f'{root}/boot.log'),
         ('/usr/sbin/scutil', f'{stub}/scutil'),
         ('/usr/sbin/ioreg', f'{stub}/ioreg'),
         ('/usr/sbin/nvram', f'{stub}/nvram'),
@@ -167,10 +169,35 @@ class PersistComputerName(unittest.TestCase):
 
 
 class PersistNvram(unittest.TestCase):
+    def test_boot_log(self):
+        plist = plistlib.loads(SCRIPT.with_name('org.piano.persist.plist').read_bytes())
+        for key in ('StandardOutPath', 'StandardErrorPath'):
+            self.assertEqual(plist[key], '/private/var/log/piano-persist.log')
+
+    def test_failed_restore_log_does_not_corrupt_session(self):
+        with tempfile.TemporaryDirectory() as tmp, open('/dev/null', 'rb') as output:
+            root = Path(tmp)
+            proc = self.run_daemon(root, self.baseline, 0, new_boot=True, output=output)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((root / 'restored').exists())
+            self.assertEqual((root / 'db/piano-persist/session').read_text(), 'this-boot\n')
+
+    def test_repeated_save_errors_rotate_and_keep_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            log = root / 'boot.log'
+            log.write_text('x' * 1048576 + 'previous error\n')
+            with log.open('a') as output:
+                proc = self.run_daemon(root, '', 1, output=output)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('could not save NVRAM', log.read_text())
+            self.assertTrue((root / 'boot.log.1').read_text().endswith('previous error\n'))
+            self.assertEqual((root / 'db/piano-persist/nvram.txt').read_text(), self.old)
+
     old = 'setting\tbefore\n'
     baseline = 'loader\tdefault\n'
 
-    def run_daemon(self, root, dump, status, new_boot=False, missing_baseline=False):
+    def run_daemon(self, root, dump, status, new_boot=False, missing_baseline=False, output=subprocess.PIPE):
         db = root / 'db/piano-persist'
         db.mkdir(parents=True)
         (db / 'named').touch()
@@ -195,7 +222,7 @@ class PersistNvram(unittest.TestCase):
             cmd.chmod(0o755)
         script = root / 'persist.sh'
         script.write_text(rewrite_script(root, root))
-        return subprocess.run(['/bin/sh', str(script)], cwd=root, capture_output=True,
+        return subprocess.run(['/bin/sh', str(script)], cwd=root, stdout=output, stderr=subprocess.PIPE,
                               text=True, timeout=10)
 
     def test_periodic_and_signal_save(self):

@@ -15,6 +15,25 @@ root=${2:-}
 jobs=/opt/piano/share/disabled-jobs
 applied=/private/var/db/piano-disabled-jobs
 tab=$(printf '\t')
+rotate_log() (
+    # launchd keeps both streams open for append. Preserve the live inode.
+    log=/private/var/log/piano-project-links.log
+    # Leave both logs intact if the legacy staging name is a symlink.
+    [ ! -L "$log.new" ] && [ ! -L "$log" ] && [ -f "$log" ] || exit 0
+    [ ! -L "$log.1" ] && [ ! -d "$log.1" ] || exit 0
+    [ "$(/usr/bin/wc -c < "$log")" -ge 1048576 ] || exit 0
+    tmp=$(/usr/bin/mktemp "$log.XXXXXXXX") || exit 1
+    trap '/bin/rm -f "$tmp"' EXIT
+    /usr/bin/tail -c 1048576 "$log" > "$tmp" &&
+        [ "$(/usr/bin/wc -c < "$tmp")" -eq 1048576 ] &&
+        /bin/mv -f "$tmp" "$log.1" &&
+        [ ! -L "$log" ] && [ -f "$log" ] && true > "$log"
+)
+[ -n "$root" ] || rotate_log || :
+
+# Isolate failed writes from subsequent shell redirections on macOS sh, even under set -e.
+say() { /usr/bin/printf 'project-links: %s\n' "$*" || :; }
+
 while IFS="$tab" read -r old new; do
     [ -n "$old" ] && [ -n "$new" ] || continue
     entry=$root/$old
@@ -27,7 +46,7 @@ while IFS="$tab" read -r old new; do
         continue
     fi
     /bin/mkdir -p "$root/$(/usr/bin/dirname "$old")" && /bin/ln -s "/$new" "$entry" &&
-        printf 'project-links: /%s -> /%s\n' "$old" "$new"
+        say "/$old -> /$new"
 done < "$list"
 # A link to a program that a newer image no longer has.
 for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*; do
@@ -35,7 +54,7 @@ for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input
     target=$(/usr/bin/readlink "$entry") || continue
     case $target in
     /opt/piano/* | /opt/erhai/*)
-        [ -e "$root$target" ] || { /bin/rm -f "$entry" && printf 'project-links: removed %s\n' "$entry"; } ;;
+        [ -e "$root$target" ] || { /bin/rm -f "$entry" && say "removed $entry"; } ;;
     esac
 done
 rc=/private/etc/rc.server
@@ -74,7 +93,7 @@ if [ -z "$root" ] && [ -f "$rc" ] && [ ! -L "$rc" ]; then
         matches "$piano" ' --start-gpu' guarded || matches "$piano" ' --start-gpu' install; then
         if tmp=$(/usr/bin/mktemp "$rc.XXXXXX"); then
             if current_seed > "$tmp" && /bin/chmod 0755 "$tmp" && /bin/mv -f "$tmp" "$rc"; then
-                printf 'project-links: migrated %s\n' "$rc"
+                say "migrated $rc"
             else
                 /bin/rm -f "$tmp"
             fi
@@ -122,12 +141,12 @@ override() {
 [ -f "$applied" ] && for job in $(/bin/cat "$applied"); do
     case $listed in *" $job "*) continue ;; esac
     for target in $(targets "$job"); do
-        override "$target" enabled && printf 'project-links: enabled %s\n' "$target"
+        override "$target" enabled && say "enabled $target"
     done
 done
 for job in $listed; do
     for target in $(targets "$job"); do
-        override "$target" disabled && printf 'project-links: disabled %s\n' "$target"
+        override "$target" disabled && say "disabled $target"
         state=$(/bin/launchctl print "$target" 2>/dev/null) || continue
         # Stopping a running watchdogd panics the kernel, so let it go at the next boot;
         # other harmful jobs (mobileactivationd, modelcatalogd, ...) are booted out right away.
@@ -138,7 +157,7 @@ for job in $listed; do
             esac
             ;;
         esac
-        /bin/launchctl bootout "$target" && printf 'project-links: removed %s\n' "$target"
+        /bin/launchctl bootout "$target" && say "removed $target"
     done
 done
 echo $listed > "$applied.new" && /bin/mv -f "$applied.new" "$applied"
@@ -193,7 +212,7 @@ end
 RUBY
 )
 [ ! -e /private/var/db/.AppleSetupDone ] || install_setup_pages ||
-    printf 'project-links: could not retain Setup Assistant preferences\n' >&2
+    say "could not retain Setup Assistant preferences" >&2
 
 # Use a successful parse of the entire dictionary. A failed defaults lookup
 # can report a missing key even when the file was inaccessible or malformed.
@@ -212,27 +231,27 @@ airdrop_missing() {
 airdrop=/Library/Preferences/com.apple.Sharing
 if airdrop_missing "$airdrop.plist"; then
     /usr/bin/defaults write "$airdrop" PINPairingAirDrop -bool false &&
-        printf 'project-links: %s PINPairingAirDrop\n' "$airdrop"
+        say "$airdrop PINPairingAirDrop"
 fi
 bt=/Library/Preferences/com.apple.MobileBluetooth.debug
 /usr/bin/defaults read "$bt" ScanEnhancements 2>/dev/null | /usr/bin/grep -q DisableScanEnhancements &&
-    /usr/bin/defaults delete "$bt" ScanEnhancements && printf 'project-links: %s ScanEnhancements removed\n' "$bt"
+    /usr/bin/defaults delete "$bt" ScanEnhancements && say "$bt ScanEnhancements removed"
 ss=/Library/Preferences/com.apple.ScreenSharingServer
 /usr/bin/defaults read "$ss" hostSettings 2>/dev/null | /usr/bin/grep -q 'preventHighPerformanceConnections = 1;' ||
     { /usr/bin/defaults write "$ss" hostSettings -dict-add preventHighPerformanceConnections -bool true &&
-        printf 'project-links: %s preventHighPerformanceConnections\n' "$ss"; }
+        say "$ss preventHighPerformanceConnections"; }
 # AVConference mirroring selects 4:4:4, which the encoder cannot supply. Select the
 # 4:2:0 path and request a standard H.264 session to avoid the Apple-only HEVC encoder.
 airplay=/Library/Preferences/com.apple.airplay
 [ "$(/usr/bin/defaults read "$airplay" senderSupports4k60444 2>/dev/null)" = 0 ] ||
-    { /usr/bin/defaults write "$airplay" senderSupports4k60444 -int 0 && printf 'project-links: %s senderSupports4k60444\n' "$airplay"; }
+    { /usr/bin/defaults write "$airplay" senderSupports4k60444 -int 0 && say "$airplay senderSupports4k60444"; }
 [ "$(/usr/bin/defaults read "$airplay" AVConferenceBasedScreenMirroring 2>/dev/null)" = 0 ] ||
     { /usr/bin/defaults write "$airplay" AVConferenceBasedScreenMirroring -int 0 &&
-        printf 'project-links: %s AVConferenceBasedScreenMirroring\n' "$airplay"; }
+        say "$airplay AVConferenceBasedScreenMirroring"; }
 coremedia=/Library/Preferences/com.apple.coremedia
 [ "$(/usr/bin/defaults read "$coremedia" wirelessdisplay_encoder_codec_type 2>/dev/null)" = avc1 ] ||
     { /usr/bin/defaults write "$coremedia" wirelessdisplay_encoder_codec_type -string avc1 &&
-        printf 'project-links: %s wirelessdisplay_encoder_codec_type\n' "$coremedia"; }
+        say "$coremedia wirelessdisplay_encoder_codec_type"; }
 # Apple's template of the Data volume, which the System volume carries: an installation fills a new Data volume from it
 # (image/data-template.sh), and an update that replaced the System volume brings its own. Once for each system build, the
 # Data volume follows it. What System Integrity Protection keeps for Apple's installers alone (a template path that
@@ -277,7 +296,7 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
         fi
         if [ ! -e "$template/$1" ] && [ ! -L "$template/$1" ]; then
             /bin/rm -rf "$data/$1"
-            printf 'project-links: removed /%s\n' "$1"
+            say "removed /$1"
             exit 0
         fi
         if [ -d "$data/$1" ] && [ ! -L "$data/$1" ] && [ -d "$template/$1" ] && [ ! -L "$template/$1" ]; then
@@ -285,7 +304,7 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
             while IFS= read -r entry; do
                 if [ ! -e "$template/$1/$entry" ] && [ ! -L "$template/$1/$entry" ]; then
                     /bin/rm -rf "$data/$1/$entry"
-                    printf 'project-links: removed /%s\n' "$1/${entry#./}"
+                    say "removed /$1/${entry#./}"
                 fi
             done < "$work/list"
         else
@@ -297,7 +316,7 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
         else
             /usr/bin/ditto "$template/$1" "$data/$1"
         fi
-        printf 'project-links: /%s follows the system\n' "$1"
+        say "/$1 follows the system"
     )
     printf '%s' "$apple" > "$work/list-apple"
     while IFS= read -r path; do
@@ -312,16 +331,16 @@ if [ -n "$build" ] && [ "$(/bin/cat "$stamp" 2>/dev/null)" != "$build" ]; then
             /bin/cp -Rp "$template/$path" "$staged"
             /bin/mv -n "$staged" "$data/${path%/*}/"
             if [ -e "$staged" ] || [ -L "$staged" ]; then
-                printf 'project-links: move skipped for %s\n' "${path#.}" >&2
+                say "move skipped for ${path#.}" >&2
                 exit 1
             fi
-            printf 'project-links: added %s\n' "${path#.}"
+            say "added ${path#.}"
         fi
     done < "$work/list"
     while IFS="$tab" read -r source target; do
         if [ -n "$target" ] && [ ! -e "$data/$target" ]; then
             /bin/mkdir -p "$data/$target"
-            printf 'project-links: added /%s\n' "$target"
+            say "added /$target"
         fi
     done < /usr/share/firmlinks
     printf '%s\n' "$build" > "$work/build"
