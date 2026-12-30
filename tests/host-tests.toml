@@ -2503,3 +2503,18 @@ c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanit
 name = "software-aes"
 paths = ["drivers/common/crypto/", "tests/crypto/"]
 run = "python3 tests/crypto/test_software_aes.py"
+
+[[test]]
+name = "armcpu-spi-abi"
+paths = ["drivers/common/include/ArmCpuSpiAbi.h"]
+run = '''
+mkdir -p "$OUT/IOKit"
+echo 'typedef int IOReturn;' > "$OUT/IOKit/IOTypes.h"
+cc -std=c11 -Wall -Wextra -Werror -I"$OUT" -Idrivers/common/include -x c -fsyntax-only - <<'C'
+#include <ArmCpuSpiAbi.h>
+IOReturn (*route)(uint32_t, uint32_t, uint32_t *, uint64_t *) = armcpu_spi_distribute;
+IOReturn (*mask)(uint32_t, bool) = armcpu_spi_set_enabled;
+uint64_t (*count)(uint32_t) = armcpu_spi_count;
+IOReturn (*attach)(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) = armcpu_spi_attach;
+C
+'''
