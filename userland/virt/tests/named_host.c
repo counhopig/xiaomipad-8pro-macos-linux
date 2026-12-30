@@ -6,9 +6,13 @@
 static int unmaps;
 static int track_unmap(void *addr, size_t len);
 #define munmap track_unmap
+#include <pthread.h>
+static int spawn(pthread_t *, const pthread_attr_t *, void *(*)(void *), void *);
+#define pthread_create spawn
 #define main launch
 #include "../gunyah/linux.c"
 #undef main
+#undef pthread_create
 #undef munmap
 #include <assert.h>
 #include <stdatomic.h>
@@ -26,6 +30,12 @@ static int track_unmap(void *addr, size_t len)
 {
     if (addr == mapping && len == ram) ++unmaps;
     return munmap(addr, len);
+}
+
+static int spawn(pthread_t *t, const pthread_attr_t *attr, void *(*func)(void *), void *arg)
+{
+    if (func == receive && IS("hvc-spawn")) return EAGAIN;
+    return pthread_create(t, attr, func, arg);
 }
 
 static pthread_t sender;
@@ -103,7 +113,7 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     assert(in[0] == unit && in[1] == unit && bytes == 2 * unit && !data && !len && *n == 1);
     assert(!memcmp(mapping + 56, "ARMd", 4) && !memcmp(mapping + initrd, "hello", 5));
     assert(!memcmp(p, "\x00\x00\xb1\xd2", 4) && !memcmp(p + 16, "\x04\x00\xb0\xd2\x80\x00\x1f\xd6", 8));
-    if (IS("off")) {
+    if (IS("off") || IS("hvc-tx")) {
         dump("rm.dtb", p + unit);
         dump("linux.dtb", mapping + dt);
     }
@@ -112,16 +122,114 @@ int IOConnectCallMethod(uint32_t connection, uint32_t selector, const uint64_t *
     return IS("start");
 }
 
+static int feed[2];
+static atomic_int bells;
+
+static void reg_write(unsigned at, unsigned value)
+{
+    struct Sm8750GunyahEvent e = {kSm8750GunyahEventWrite, GUEST_VIRTIO + at, 4, value};
+    assert(access_console(&e) && !e.value);
+}
+
+static void setup_queue(unsigned index)
+{
+    uint32_t base = (uint32_t)GUEST_RAM + 4096;
+    reg_write(0x30, index);
+    reg_write(0x38, 2);
+    reg_write(0x80, base);
+    reg_write(0x90, base + 64);
+    reg_write(0xa0, base + 128);
+    reg_write(0x44, 1);
+    reg_write(0x24, 1);
+    reg_write(0x20, 1);
+    reg_write(0x70, 11);
+    assert(!(console.status & VIRTIO_FEATURES_OK));
+    reg_write(0x20, 3);
+    reg_write(0x70, 15);
+    assert(console.status == 15);
+}
+
+static int console_event(struct Sm8750GunyahEvent *e)
+{
+    uint8_t *p = mapping + 4096;
+    int rx = IS("hvc-rx") || IS("hvc-rx-error");
+    switch (++runs) {
+    case 1:
+        *e = (struct Sm8750GunyahEvent){IS("hvc-invalid") ? 99 : kSm8750GunyahEventRead,
+                                      GUEST_VIRTIO + 8, IS("hvc-width") ? 2 : 4, 0};
+        return 0;
+    case 2:
+        assert(e->value == VIRTIO_CONSOLE);
+        if (IS("hvc-cancel")) {
+            assert(write(feed[1], "X", 1) == 1);
+            for (;;) {
+                pthread_mutex_lock(&lock);
+                int buffered = end > pos;
+                pthread_mutex_unlock(&lock);
+                if (buffered) break;
+                sched_yield();
+            }
+            assert(!kill(getpid(), SIGINT));
+        }
+        if (IS("hvc-input-error") || IS("hvc-cancel")) {
+            while (!atomic_load(&stops)) sched_yield();
+            return 1;
+        }
+        memcpy(p, (uint64_t[]){IS("hvc-bounds") ? GUEST_RAM + ram - 1 : GUEST_RAM + 4352}, 8);
+        memcpy(p + 8, (uint32_t[]){IS("hvc-empty") ? 0 : 2}, 4);
+        p[12] = (rx || IS("hvc-direction")) ? 2 : 0;
+        p[66] = 1;
+        setup_queue(!rx);
+        if (rx) {
+            assert(write(feed[1], "ABCD", 4) == 4);
+            while (!atomic_load(&bells)) sched_yield();
+            if (IS("hvc-rx-error")) {
+                while (!atomic_load(&stops)) sched_yield();
+                return 1;
+            }
+            assert(!memcmp(p + 256, "AB", 2) && p[130] == 1 && p[136] == 2);
+            reg_write(VIRTIO_INTERRUPT_ACK, 1);
+            p[66] = 2;
+        } else {
+            memcpy(p + 256, "TX", 2);
+            if (IS("hvc-pipe")) assert(!pthread_create(&sender, NULL, signal_console, NULL));
+        }
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventWrite, GUEST_VIRTIO + VIRTIO_NOTIFY, 4, !rx};
+        return 0;
+    case 3:
+        assert(!e->value);
+        if (rx) {
+            assert(!memcmp(p + 256, "CD", 2) && p[130] == 2 && p[144] == 2);
+            assert(atomic_load(&bells) == 2);
+        } else if (IS("hvc-tx")) {
+            assert(p[130] == 1 && !p[136] && console.pending == VIRTIO_INT_USED);
+        } else {
+            assert(!p[130] && console.pending == VIRTIO_INT_CONFIG && console.status & VIRTIO_NEEDS_RESET);
+        }
+        reg_write(0x70, 0);
+        assert(!console.pending && !console.status && !console.queue[!rx].ready);
+        *e = (struct Sm8750GunyahEvent){kSm8750GunyahEventExit, 0, 0, kSm8750GunyahExitOff};
+        return 0;
+    default: abort();
+    }
+}
+
 int IOConnectTrap2(uint32_t connection, uint32_t index, uintptr_t first, uintptr_t second)
 {
     assert(connection == 44);
     if (index == kSm8750GunyahTrapRing) {
+        if (hvc) {
+            assert(first == 10 && !second);
+            atomic_fetch_add(&bells, 1);
+            return IS("hvc-ring") || IS("hvc-rx-error");
+        }
         assert(first == UINT32_MAX && !second);
         ++rings;
         return 0;
     }
     assert(index == kSm8750GunyahTrapRun && !first && second);
     struct Sm8750GunyahEvent *e = (void *)second;
+    if (hvc) return console_event(e);
     switch (++runs) {
     case 1:
         assert(!e->value);
@@ -160,7 +268,7 @@ int main(int argc, char **argv)
     mode = argv[3];
     uint64_t cpus;
     assert(gh_start(44, parcel, unit, &cpus) && gh_start(44, parcel, (64u << 20) + 1, &cpus));
-    int blocked = IS("pipe-int") || IS("pipe-term");
+    int blocked = IS("hvc-pipe") || IS("pipe-int") || IS("pipe-term");
     int ends[2];
     if (blocked) {
         assert(!pipe(ends));
@@ -169,6 +277,21 @@ int main(int argc, char **argv)
         while (write(ends[1], "x", 1) == 1) {}
         assert(errno == EAGAIN && !fcntl(ends[1], F_SETFL, flags));
         assert(dup2(ends[1], STDOUT_FILENO) == STDOUT_FILENO);
+    }
+    if (!strncmp(mode, "hvc-", 4)) {
+        assert(!pipe(feed));
+        int fd = IS("hvc-input-error") ? open(".", O_RDONLY) : feed[0];
+        assert(dup2(fd, STDIN_FILENO) == STDIN_FILENO);
+        if (IS("hvc-tx")) close(feed[1]);
+        argv[3] = "--console";
+        int ok = IS("hvc-tx") || IS("hvc-rx") || IS("hvc-bounds") || IS("hvc-empty") || IS("hvc-direction");
+        assert(launch(4, argv) == !ok);
+        assert(!(fcntl(fd, F_GETFL) & O_NONBLOCK));
+        assert(starts == 1 && closes == 1 && unmaps == 1 && atomic_load(&stops) == 1);
+        if (IS("hvc-spawn")) assert(!runs);
+        if (IS("hvc-pipe")) assert(!pthread_join(sender, NULL) && runs == 2);
+        if (IS("hvc-ring")) assert(atomic_load(&bells) == 1 && runs == 2);
+        return 0;
     }
     assert(launch(3, argv) == !IS("off"));
     if (blocked) {

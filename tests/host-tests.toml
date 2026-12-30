@@ -2660,6 +2660,31 @@ for mode in off reset absent denied collision cpus start trap mmio unknown signa
     timeout 10 ./named Image initrd "$mode" >console
     if [ "$mode" = off ]; then test "$(cat console)" = Q; fi
 done
+for mode in tx rx ring rx-error bounds direction empty width invalid pipe input-error spawn cancel; do
+    timeout -k 1 3 ./named Image initrd "hvc-$mode" >console
+    if [ "$mode" = tx ]; then test "$(cat console)" = TX; fi
+done
+node=/virtio_mmio@a000000
+bell=/gunyah-vm-config/vdevices/bell-10
+test "$(fdtget -tx linux.dtb "$node" reg)" = "0 a000000 0 1000"
+test "$(fdtget -tx linux.dtb "$node" interrupts)" = "0 10 1"
+test "$(fdtget -tx rm.dtb "$bell" interrupts)" = "0 10 1"
+test "$(fdtget -tu rm.dtb "$bell" label)" = 10
+fdtget linux.dtb /chosen bootargs | grep -w console=hvc0
+if fdtget linux.dtb "$node" memory-region || fdtget -l rm.dtb "$node"; then exit 1; fi
+# A short write can fit in the last pipe page even without POLLOUT.
+python3 - <<'PY'
+import fcntl, os, subprocess
+for mode, expected in [('off', b'Q'), ('hvc-tx', b'TX')]:
+    r, w = os.pipe()
+    capacity = fcntl.fcntl(w, fcntl.F_GETPIPE_SZ)
+    prefix = b'x' * (capacity - 2)
+    assert os.write(w, prefix) == len(prefix)
+    subprocess.run(['./named', 'Image', 'initrd', mode], stdout=w, check=True, timeout=1)
+    os.close(w)
+    assert os.read(r, capacity) == prefix + expected
+    os.close(r)
+PY
 mkfifo writerless
 timeout -k 1 2 ./named writerless initrd fifo
 timeout -k 1 2 ./named Image writerless fifo

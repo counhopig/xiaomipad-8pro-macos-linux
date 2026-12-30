@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Single-vCPU early console example. Sign with com.apple.security.hypervisor.
+// Single-vCPU optional hvc0 example. Sign with com.apple.security.hypervisor.
 #include "../GuestTree.h"
 #include "../../../drivers/soc/virt/Sm8750GunyahNamed.h"
 #include <errno.h>
@@ -20,6 +20,7 @@ enum { unit = SM8750_GUNYAH_CHUNK, dt = 128 << 20, initrd = 256 << 20, ram = 512
 static uint8_t parcel[2 * unit];
 static uint32_t client;
 static sigset_t signals;
+static int hvc;
 static int stopped, wakeup[2] = {-1, -1};
 
 static off_t regular_size(int fd)
@@ -35,21 +36,30 @@ static int prepare(uint8_t *mem, off_t n)
     const uint32_t entry[] = {0xd2b10000, 0xaa1f03e1, 0xaa1f03e2, 0xaa1f03e3, 0xd2b00004, 0xd61f0080};
     memcpy(parcel, entry, sizeof entry);
     const struct named_boot boot = {0x40200000, GUEST_RAM + initrd, GUEST_RAM + initrd + n};
-    return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, 1, 0, NULL) &&
-           build_tree(&boot, mem + dt, unit, ram, 0, 0, 1, 0,
+    return build_tree(&boot, parcel + unit, unit, sizeof parcel, 0, SM8750_GUNYAH_RAM_LABEL, 1, hvc, NULL) &&
+           build_tree(&boot, mem + dt, unit, ram, 0, 0, 1, hvc,
+                      hvc ? "earlycon=uart8250,mmio32,0x09000000 console=hvc0 rdinit=/init" :
                       "earlycon=uart8250,mmio32,0x09000000 keep_bootcon rdinit=/init");
 }
 
 // The waiter hangs up the pipe even if Stop must wait for a running vCPU.
-static int transmit(const void *byte)
+static int transmit(const uint8_t *data, size_t bytes)
 {
     struct pollfd fds[] = {{STDOUT_FILENO, POLLOUT, 0}, {wakeup[0], POLLIN, 0}};
-    ssize_t n;
-    while ((n = write(STDOUT_FILENO, byte, 1)) < 0) {
-        if (errno != EAGAIN || poll(fds, 2, -1) < 0 || fds[1].revents) return 0;
+    while (bytes) {
+        ssize_t n = write(STDOUT_FILENO, data, bytes);
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (poll(fds, 2, -1) < 0 || fds[1].revents) return 0;
+            continue;
+        }
+        if (n <= 0) return 0;
+        data += n;
+        bytes -= (size_t)n;
     }
-    return n == 1;
+    return 1;
 }
+
+#include "console.h"
 
 static int run(void)
 {
@@ -57,11 +67,15 @@ static int run(void)
     while (!gh_run(client, 0, &e)) {
         if (e.event == kSm8750GunyahEventNone) continue;
         if (e.event == kSm8750GunyahEventExit) return e.value == kSm8750GunyahExitOff;
+        if (hvc && e.address >= GUEST_VIRTIO && e.address < GUEST_VIRTIO + 4096) {
+            if (!access_console(&e)) break;
+            continue;
+        }
         if (e.address < GUEST_UART || e.address >= GUEST_UART + 32) break;
         if (e.event == kSm8750GunyahEventRead) {
             e.value = e.address == GUEST_UART + 20 ? 0x60 : 0;
         } else if (e.event == kSm8750GunyahEventWrite) {
-            if (e.address == GUEST_UART && !transmit(&e.value)) break;
+            if (e.address == GUEST_UART && !transmit((const uint8_t *)&e.value, 1)) break;
             e.value = 0;
         } else break;
     }
@@ -76,6 +90,32 @@ static void *wait_stop(void *unused)
     close(wakeup[1]);
     stopped = !gh_stop(client) && !error && sig == SIGUSR1;
     return NULL;
+}
+
+static int serve(uint8_t *mem, pthread_t waiter, int flags)
+{
+    struct region shared = {mem, GUEST_RAM, ram};
+    console.shared = &shared;
+    pthread_t reader;
+    int started = 0, ok = 0;
+    int connected = hvc && !pipe(kick);
+    if (!hvc || connected) {
+        if (!hvc || (!fcntl(kick[0], F_SETFL, O_NONBLOCK) &&
+                     !fcntl(kick[1], F_SETFL, O_NONBLOCK) &&
+                     !fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK) &&
+                     !pthread_create(&reader, NULL, receive, NULL))) {
+            started = hvc;
+            ok = run();
+        }
+    }
+    pthread_kill(waiter, SIGUSR1);
+    if (started && pthread_join(reader, NULL)) ok = 0;
+    if (connected) {
+        close(kick[0]);
+        close(kick[1]);
+        if (fcntl(STDIN_FILENO, F_SETFL, flags)) ok = 0;
+    }
+    return ok && !failed;
 }
 
 static int boot(int image, int archive)
@@ -103,15 +143,17 @@ static int boot(int image, int archive)
         uint64_t cpus = 0;
         pthread_t waiter;
         int flags = fcntl(STDOUT_FILENO, F_GETFL);
+        int in = hvc ? fcntl(STDIN_FILENO, F_GETFL) : 0;
         uint8_t *mem = (uint8_t *)address;
         memcpy(mem, header, 64);
-        if (flags >= 0 && read(image, mem + 64, bytes - 64) == bytes - 64 &&
+        if (flags >= 0 && in >= 0 && read(image, mem + 64, bytes - 64) == bytes - 64 &&
             read(archive, mem + initrd, n) == n && prepare(mem, n) &&
             !gh_start(client, parcel, sizeof parcel, &cpus) && cpus == 1 &&
             !pipe(wakeup) && !pthread_create(&waiter, NULL, wait_stop, NULL)) {
-            ok = !fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK) && run();
+            if (!fcntl(STDOUT_FILENO, F_SETFL, flags | O_NONBLOCK))
+                ok = serve(mem, waiter, in);
+            else pthread_kill(waiter, SIGUSR1);
             if (fcntl(STDOUT_FILENO, F_SETFL, flags)) ok = 0;
-            pthread_kill(waiter, SIGUSR1);
             if (pthread_join(waiter, NULL) || !stopped) ok = 0;
         } else {
             if (wakeup[1] >= 0) close(wakeup[1]);
@@ -126,8 +168,9 @@ static int boot(int image, int archive)
 
 int main(int argc, char **argv)
 {
-    if (argc != 3) {
-        fprintf(stderr, "Usage: %s Image initramfs\n", argv[0]);
+    hvc = argc == 4 && !strcmp(argv[3], "--console");
+    if (argc != 3 && !hvc) {
+        fprintf(stderr, "Usage: %s Image initramfs [--console]\n", argv[0]);
         return 2;
     }
     int image = open(argv[1], O_RDONLY | O_NONBLOCK);

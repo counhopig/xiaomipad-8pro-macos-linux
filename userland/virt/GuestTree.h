@@ -138,14 +138,14 @@ static inline uint32_t build_tree(const struct named_boot *boot, uint8_t *out, u
     tree_string(&t, "compatible", "arm,psci-1.0");
     tree_string(&t, "method", boot ? "smc" : "hvc");
     tree_close(&t);
-    for (unsigned i = 0; i < devices; ++i) {
+    for (unsigned i = 0; !rm && i < devices; ++i) {
         const uint64_t base = GUEST_VIRTIO + i * 0x1000ull;
         snprintf(name, sizeof name, "virtio_mmio@%llx", (unsigned long long)base);
         tree_open(&t, name);
         tree_string(&t, "compatible", "virtio,mmio");
         CELLS(&t, "reg", WIDE(base), WIDE(0x1000));
         CELLS(&t, "interrupts", 0, GUEST_VIRTIO_SPI + i, 1);
-        CELLS(&t, "memory-region", bounce);
+        if (!boot) CELLS(&t, "memory-region", bounce);
         FLAG(&t, "dma-coherent");
         tree_close(&t);
     }
