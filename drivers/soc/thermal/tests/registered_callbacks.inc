@@ -419,22 +419,37 @@ void testDropWithoutIdleAndBackgroundFloorExclusion()
     CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
     CHECK((tracker.cores[0].burstSlot & 2047u) == 0u);
 
-    // 3. NONUI, KERNEL, and REALTIME remain floor-eligible; switching to BACKGROUND/UTILITY drops the floor immediately.
+    // 3. Default-priority handoffs neither build a burst nor inherit a UI floor.
+    governor::ThreadLoad normalA{clockNow, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
+    governor::ThreadLoad normalB = normalA;
+    perfcontrol_thread_data normalAT{PERFCONTROL_CLASS_NONUI, &normalA};
+    perfcontrol_thread_data normalBT{PERFCONTROL_CLASS_NONUI, &normalB};
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgAT, &normalAT, nullptr, nullptr);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &normalAT, &normalBT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+    CHECK((tracker.cores[0].burstSlot & 2047u) == 0u);
+
+    // UI, kernel and real-time handoffs still request the interactive floor.
     governor::ThreadLoad uiA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
     governor::ThreadLoad uiB{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
     governor::ThreadLoad kernA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
     governor::ThreadLoad rtA{100000, governor::kUtilOne / 32, governor::kUtilOne / 32, 0, 0};
-    perfcontrol_thread_data uiAT{PERFCONTROL_CLASS_NONUI, &uiA};
-    perfcontrol_thread_data uiBT{PERFCONTROL_CLASS_NONUI, &uiB};
+    perfcontrol_thread_data uiAT{PERFCONTROL_CLASS_UI, &uiA};
+    perfcontrol_thread_data uiBT{PERFCONTROL_CLASS_UI, &uiB};
     perfcontrol_thread_data kernT{PERFCONTROL_CLASS_KERNEL, &kernA};
     perfcontrol_thread_data rtT{PERFCONTROL_CLASS_REALTIME, &rtA};
     clockNow += 200;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &bgAT, &uiAT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &normalBT, &uiAT, nullptr, nullptr);
     clockNow += 200;
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiAT, &uiBT, nullptr, nullptr);
     CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
     clockNow += 200;
-    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiBT, &kernT, nullptr, nullptr);
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &uiBT, &normalAT, nullptr, nullptr);
+    CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == 0u);
+    clockNow += 200;
+    installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &normalAT, &kernT, nullptr, nullptr);
     CHECK(tracker.coreInteractiveFloorKhz(0, clockNow) == governor::kInteractiveFloorKhz);
     clockNow += 200;
     installed.csw(CONTEXT_SWITCH, 0, clockNow, 0, &kernT, &rtT, nullptr, nullptr);
