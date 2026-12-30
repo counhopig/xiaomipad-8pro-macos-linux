@@ -930,6 +930,9 @@ static void testScanAfterRejoin()
 {
   BeaconSignal signal;
   CHECK(!signal.update(-74, true) && signal.read() == -74);
+  CHECK(!idleScanDue(false, 120000, 240000));  // associated, even two periods later
+  CHECK(idleScanDue(true, 120000, 120000));
+  CHECK(!idleScanDue(true, 120000, 119999) && !idleScanDue(true, 0, 120000));
   CHECK(signal.update(-75, true) && !signal.update(-76, true));
   for (int bad : {0, -1, -128, 2, -129}) CHECK(!signal.update(bad, true) && signal.read() == -76);
   CHECK(!signal.update(-79, true));
@@ -1530,7 +1533,7 @@ static void testLiveScans()
       uint8_t names[kScanNamesMax][kSsidMax] = {}, lengths[kScanNamesMax] = {};
       uint32_t count = 0, serial = 0;
       const LiveStep step = liveAskTake(asks, mayScan, bgSent, nameScan, names, lengths, count, serial);
-      if (step == kLiveArmBg) {   // bgScanTurn sends the armed scan
+      if (step == kLiveArmBg) {   // an explicit request bypasses the idle timer
         bgSent = true;
         ++bgScans;
       }
@@ -1572,6 +1575,7 @@ static void testLiveScans()
   {   // a live scan for every network (type 1, no name) is a scan on the air; its SCAN_DONE only once that scan ended
     Radio r;
     Front f;
+    CHECK(!idleScanDue(false, 120000, 120000) && r.turn() == kLiveIdle && !r.bgScans);
     f.ask(r, 1);
     f.tick(r);
     CHECK(f.posted == 0 && r.turn() == kLiveArmBg && r.bgScans == 1);

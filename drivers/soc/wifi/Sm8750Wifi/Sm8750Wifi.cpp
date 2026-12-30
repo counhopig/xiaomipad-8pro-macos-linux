@@ -150,7 +150,7 @@ struct Args {
   bool nativeBoot, currentJoinReceipt;
   uint32_t l8, l8status, l8blocks, l8tracems;
   uint32_t sleepOff, rejoin, dropTest, clientWaitMs;
-  uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, bgScanS, phy, apple80211;
+  uint32_t restart, restartCap, crashTest, fastRestart, haltWatch, ps, psIdleMs, phy, apple80211;
   uint32_t rxba, reoPool, kickoutEnds;
   char country[3];   // sm8750-wifi-country=XX: the radio's country; empty keeps the firmware's own domain
 };
@@ -348,11 +348,7 @@ void readArgs()
   gArgs.reoPool = bootArg("sm8750-wifi-reopool", 1) ? 1 : 0;
   // sm8750-wifi-kickout-ends=1 (2026-11-20, WIFI-DEAF-REJOIN.md): the firmware's kickout ends the association, as before
   gArgs.kickoutEnds = bootArg("sm8750-wifi-kickout-ends", 0) ? 1 : 0;
-  // sm8750-wifi-bgscan=S (review of ee9980a, #3): a background scan every S s while associated, its list published for the
-  // menu's snapshot; by default 120 with the menu binding on (sm8750-wifi-apple80211=1), 0 (only a fast pass's one) without.
   gArgs.apple80211 = bootArg("sm8750-wifi-apple80211", 0);
-  gArgs.bgScanS = bootArg("sm8750-wifi-bgscan", gArgs.apple80211 ? 120 : 0);
-  if (gArgs.bgScanS && gArgs.bgScanS < 30) gArgs.bgScanS = 30;
   if (gArgs.sleepOff == 2 && !(gArgs.level >= 8 && gArgs.restart)) gArgs.sleepOff = 1;   // no restart: nothing brings it back
   // sm8750-wifi-country=XX: two capital letters, the build's system region. Anything else is not a country: the firmware's
   // own domain stays, and level 6 says so.
@@ -4106,7 +4102,8 @@ uint64_t gBgScanAt, gBgScanNext;
 // 2026-11-23 (20261123-wifi-rejoin/ANALYSIS.md, Sm8750WifiScanExpireV1): an idle background scan (no station) ends its round
 // with scanExpire; the access point of an association that ended by itself is its suspect, and until gBgScanQuickUntil the
 // idle scans come every kBgScanQuickS s, so that a network back on the air is in the list (and airportd's next scan) soon.
-constexpr uint32_t kBgScanQuickS = 30, kBgScanQuickMs = 600000, kScanExpireRounds = 2;
+// Idle timing in seconds and quick window in milliseconds from yzddmr6/onepluspad-2pro-macos commit d86c31cb93.
+constexpr uint32_t kBgScanIdleS = 120, kBgScanQuickS = 30, kBgScanQuickMs = 600000, kScanExpireRounds = 2;
 bool gBgScanIdle, gBgSuspectSet;
 uint8_t gBgSuspect[6];
 uint64_t gBgScanQuickUntil;
@@ -5276,7 +5273,7 @@ __attribute__((noinline)) void awdlDrainInbox()
   }
   while (gAwdlInbox->actionCount > 0) {
     const AwdlActionItem &a = gAwdlInbox->actionQ[gAwdlInbox->actionHead];
-    if (!gAwdlBridge->enqueueAction(a.frame, a.length, a.freqMhz)) break;
+    if (!gAwdlBridge->enqueueAction(a.frame, a.length)) break;
     gAwdlInbox->actionHead = (gAwdlInbox->actionHead + 1) % kAwdlActionQueueCap;
     --gAwdlInbox->actionCount;
   }
@@ -5325,6 +5322,7 @@ __attribute__((noinline)) void awdlTurn(IOService *owner, uint64_t now)
 {
   if (!gAwdlBridge || !gAwdlInbox || !gAwdlTxLock) return;
   awdlDrainInbox();
+  gAwdlBridge->setStationFreq(!stationLinkLive() || !gSta.vdevUp ? 0 : gSta.choice.freq ? gSta.choice.freq : gSta.choice.net.freq);
   // AWDL's DMA comes out of this radio pass's window only once awdl0 asks for the radio: a pass without AirDrop takes none.
   if (gAwdlBridge->desiredEnabled && !gAwdlBridge->dmaReady && !gAwdlDmaFailed && !gAwdlBridge->initDma(gArena)) {
     gAwdlDmaFailed = true;
@@ -5550,7 +5548,7 @@ extern "C" int sm8750_wifi_awdl_add_peer(const uint8_t mac[6], uint32_t flags)
   return 0;
 }
 
-extern "C" int sm8750_wifi_awdl_send_action(const uint8_t *frame, uint32_t length, uint32_t freq_mhz)
+extern "C" int sm8750_wifi_awdl_send_action(const uint8_t *frame, uint32_t length)
 {
   if (!gAwdlTxLock || !gAwdlInbox || !frame || length < 24 || length > SM8750_WIFI_AWDL_MAX_ACTION) return EINVAL;
   IOLockLock(gAwdlTxLock);
@@ -5559,7 +5557,6 @@ extern "C" int sm8750_wifi_awdl_send_action(const uint8_t *frame, uint32_t lengt
     return ENOBUFS;
   }
   AwdlActionItem &a = gAwdlInbox->actionQ[(gAwdlInbox->actionHead + gAwdlInbox->actionCount) % kAwdlActionQueueCap];
-  a.freqMhz = freq_mhz;
   a.length = uint16_t(length);
   __builtin_memcpy(a.frame, frame, length);
   ++gAwdlInbox->actionCount;
@@ -5845,7 +5842,7 @@ bool level8Counters(uint32_t id, const uint8_t *payload, uint32_t length)
     const int32_t snr = int32_t(v.beaconSnr);
     if (gL8.live && snr && (gLink.caps.db2dbm || snr > 0)) {
       const int32_t dbm = gLink.caps.db2dbm ? snr : snr + kNoiseFloorDbm;
-      if (gL8.beacon.update(dbm, gL8.linkUpTold && gSta.authorized) && gArgs.bgScanS && gBgScan == kBgScanOver)
+      if (gL8.beacon.update(dbm, gL8.linkUpTold && gSta.authorized) && gArgs.apple80211 && gBgScan == kBgScanOver)
         gBgScan = kBgScanArmed;
     }
     v.dataSnr = wmiGet(r, 2);
@@ -6908,9 +6905,9 @@ void liveBgEnded(bool ran)
 __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool mayScan, bool stopping, bool idle = false)
 {
   if (gUserControl.radioStop() || (!idle && !gUserControl.allowed(gUserControl.read()))) return;
-  // (review of ee9980a, #3) with the menu binding on (sm8750-wifi-apple80211), a scan again every sm8750-wifi-bgscan s while
-  // associated, so that the menu's snapshot follows the networks around; without it only the fast pass's one
-  if (gBgScan == kBgScanOver && gArgs.bgScanS && gBgScanNext && now >= gBgScanNext && !stopping) gBgScan = kBgScanArmed;
+  // The timer is for the idle radio. Beside an association a scan takes the radio off the channel, so only the system's ask
+  // (liveScanTurn) and a weakening signal (gL8.beacon) arm one.
+  if (gBgScan == kBgScanOver && idleScanDue(idle, gBgScanNext, now) && !stopping) gBgScan = kBgScanArmed;
   // (one scan at a time: the menu's scan for a name first)
   if (gBgScan == kBgScanArmed && !stopping && !nameScanActive(gNameScan) && mayScan) {
     static WmiScanRequest request;   // a few hundred bytes: not on the ladder's stack
@@ -6940,8 +6937,7 @@ __attribute__((noinline)) void bgScanTurn(IOService *owner, uint64_t now, bool m
     gLink.scan.keepSet = gSta.vdevUp && !gSta.disconnect;
     for (unsigned k = 0; k < 6; ++k) gLink.scan.keepBssid[k] = gLink.scan.keepSet ? gSta.bssid[k] : 0;
     if (gBgScanIdle) scanRoundBegin(gLink.scan);
-    const uint32_t every = idle && now < gBgScanQuickUntil && gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS;
-    gBgScanNext = every ? now + uint64_t(every) * 1000 : 0;
+    gBgScanNext = now + uint64_t(now < gBgScanQuickUntil ? kBgScanQuickS : kBgScanIdleS) * 1000;
     note("level 7: background scan: %u channel(s), %s",
          request.channelCount, rc == 1 ? "asked for" : "NOT sent (the command could not be built or was refused)");
     if (rc != 1) liveBgEnded(false);
@@ -7544,8 +7540,8 @@ int level7(IOService *owner)
   uint64_t firstOpenAt = 0;
   const char *why = nullptr;
   uint32_t sendWaits = 0;
-  // a fast pass scans beside its association (bgScanTurn); with the menu binding on, every pass does, and again periodically
-  gBgScan = gPass.fast || gArgs.bgScanS ? kBgScanArmed : kBgScanNone;
+  // a fast pass scans beside its association (bgScanTurn); with the menu binding on, every pass does
+  gBgScan = gPass.fast || gArgs.apple80211 ? kBgScanArmed : kBgScanNone;
   gBgScanNext = 0;
   gBgScanIdle = gBgSuspectSet = false;
   gBgScanQuickUntil = 0;
@@ -7587,7 +7583,7 @@ int level7(IOService *owner)
     linkRun(gLink, now);
     countryTurn(owner, now, false);
     if (gArgs.level >= 8) level8Turn(now);
-    if ((request.nativeOwner && gArgs.bgScanS) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
+    if ((request.nativeOwner && gArgs.apple80211) || gLive.bgRide) bgScanTurn(owner, now, true, false, true);
     liveScanTurn(owner, now, true);
     if (gLink.step == kLinkStopped || mhiHealth(gMhiIo, gBoot.bhi).dead()) { why = "the idle firmware stopped"; break; }
     turnSleep(seen, mark);
@@ -7796,7 +7792,7 @@ int level7(IOService *owner)
     if (gBgScan == kBgScanOver || gBgScan == kBgScanNone) gBgScan = kBgScanArmed;
     note("level 7: Sm8750WifiScanExpireV1 join %u ended by %s: the next idle scan looks for its access point (idle scans every "
          "%u s for %u min)", joins, gSta.disconnect ? staDisconnectName(gSta.disconnect) : "no answer from the access point",
-         gArgs.bgScanS > kBgScanQuickS ? kBgScanQuickS : gArgs.bgScanS, kBgScanQuickMs / 60000);
+         kBgScanQuickS, kBgScanQuickMs / 60000);
   }
   if (gArgs.level >= 8) level8Follow(nowMs());
   bool keyUncertain = false;

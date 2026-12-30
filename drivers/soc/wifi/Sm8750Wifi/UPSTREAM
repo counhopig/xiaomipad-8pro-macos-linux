@@ -298,3 +298,9 @@ Shared FAT refresh (2026-11-17): UniXNU-piano commit 8f4ce8914c0b,
   package/PianoPower/FatVolume.{c,h}, BSD-2-Clause-Patent. The optional bounded
   prefix API is used by Bluetooth only; default strict mounts are unchanged.
   Local copies retain the existing byte-for-byte owner integrity checks.
+
+WCN7860 scan and AWDL policy adapted from yzddmr6/onepluspad-2pro-macos
+(BSD-2-Clause-Patent), d86c31cb9387281d2f22fe01c85b44be523b9803
+(idle scan timer) and 6c62c82c4010312c9ceab38d8a9576af101cceef
+(AirLink channel sequence, radio interface, bridge and host tests).
+Piano retains its 26C62 ABI and hidden awdl0 configuration.

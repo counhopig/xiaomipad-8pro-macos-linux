@@ -16,6 +16,13 @@
 
 namespace sm8750wifi {
 
+// Requests and weak beacons arm scans independently of the idle timer.
+inline bool idleScanDue(bool idle, uint64_t next, uint64_t now)
+{
+  return idle && next && now >= next;
+}
+
+
 // Keep the DHCP grace from Sm8750Wifi.cpp (5b5d6019c) on every association, including rejoins.
 constexpr uint32_t kBgScanAfterOpenMs = 10000;
 inline bool stationMayScan(const Sta &sta, bool linkUp, uint64_t authorizedAt, uint64_t now)
