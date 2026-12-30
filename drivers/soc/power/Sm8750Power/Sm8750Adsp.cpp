@@ -681,6 +681,7 @@ int openImage(Image &image, const char *path) {
     int rc = sm8750_fw_open(path, &image.file, &image.size);
     if (rc) {image.file = nullptr; return rc;}
     rc = qcom_mdt_parse(&image.mdt, image.size, fileRead, image.file);
+    if (rc) release(image);
     return rc ? 1000 - rc : 0;
 }
 // The metadata (ELF and program headers, then the hash segment) in physically contiguous memory, cleaned to the point of coherency.
@@ -1348,7 +1349,6 @@ void startSoccp(bool serviceDsp) {
     Image &image = gSoccpImage;
     int rc = openImage(image, "modem:soccp");
     if (rc) {
-        release(image);
         say("soccp: result: image/soccp.mbn not readable (%d), nothing loaded; the early image stays in %s (D-state %#x) and the "
             "kernel keeps its votes asleep", rc, soccpDstateName(before), before);
         return;
