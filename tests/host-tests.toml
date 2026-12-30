@@ -485,6 +485,11 @@ paths = ["drivers/soc/dp/"]
 run = '''
 c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/soc/dp drivers/soc/dp/tests/dp_d6_handoff_host.cpp -o "$OUT/t"
 "$OUT/t"
+dp=drivers/soc/dp
+cat "$dp/tests/dp_select_host.cpp" > "$OUT/select.cpp"
+sed -n '/^IOReturn Sm8750Dp::select(/,/^}/p' "$dp/Sm8750Dp.cpp" >> "$OUT/select.cpp"
+c++ -std=c++20 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$dp" -I"$dp/tests" "$OUT/select.cpp" -o "$OUT/select"
+"$OUT/select"
 '''
 
 [[test]]

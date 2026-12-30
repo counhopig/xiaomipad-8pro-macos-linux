@@ -66,14 +66,33 @@ class DpHotplug {
   {
     if (status_ != DpHotplugStatus::Active || index >= modes_.count || index == mode_) return status_;
     const auto wanted = modes_.modes[index];
+    const auto prior = dpuTiming(modes_.modes[mode_]);
+    const auto advertised = modes_;
+    const auto previous = mode_;
+    const auto operating = link_;
+    const auto sink = sink_;
     // A DSC entry may become RGB at the receiver maximum. Start with
     // the budget that advertised the requested encoding.
-    const DpLink limit = wanted.dsc ? link_ : DpLink{};
+    const DpLink limit = wanted.dsc ? advertised.dscBudget : DpLink{};
     io.teardown();
     link_ = {};
     modes_ = {};
     mode_ = 0;
+    if constexpr (requires { io.canTrain(); })
+      if (!io.canTrain()) return status_ = DpHotplugStatus::StreamFailed;
     status_ = activate(io, dpuTiming(wanted), false, limit);
+    if constexpr (requires { io.canTrain(); }) {
+      if (io.confirming() && (status_ != DpHotplugStatus::Active || dpuTiming(modes_.modes[mode_]) != dpuTiming(wanted))) {
+        io.teardown();
+        if (!io.canTrain()) return status_ = DpHotplugStatus::StreamFailed;
+        sink_ = sink;
+        io.restoring();
+        status_ = activate(io, prior, false, operating);
+        if (status_ == DpHotplugStatus::Active && dpuTiming(modes_.modes[mode_]) != prior)
+          status_ = DpHotplugStatus::StreamFailed;
+        if (status_ == DpHotplugStatus::Active) { modes_ = advertised; mode_ = previous; }
+      }
+    }
     if (status_ != DpHotplugStatus::Active) io.teardown();
     return status_;
   }
@@ -212,6 +231,10 @@ class DpHotplug {
       if (!modes.count) return DpHotplugStatus::NoMode;
       size_t mode = pick(modes, best, request);
       const auto selected = modes.modes[mode];
+      bool stable = false;
+      if constexpr (requires { io.confirming(); })
+        stable = io.confirming() && request.width && dpuTiming(selected) == request;
+      if (stable) { modes_ = modes; mode_ = mode; }
       const auto training = train(io, caps, selected);
       limit = best;
       if (training.status == DpTrainStatus::Trained) {
@@ -232,8 +255,10 @@ class DpHotplug {
         // A compressed link is configured for precisely the selected slices.
         if ((!selected.dsc || actual == selected) && io.startStream(limit, actual)) {
           link_ = limit;
-          mode_ = mode;
-          modes_ = modes;
+          if (!stable || dpuTiming(actual) != request) {
+            mode_ = mode;
+            modes_ = modes;
+          }
           caps_ = caps;
           return DpHotplugStatus::Active;
         }

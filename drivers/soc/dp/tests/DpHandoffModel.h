@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Shared host fixtures for serialized HPD and D6 scanout.
 #pragma once
-#include "DpHotplug.h"
+#include "DpOutput.h"
 
 #include <algorithm>
 #include <array>
@@ -70,6 +70,36 @@ inline Block displayId(unsigned columns = 0)
   checksum(block, 1, 5 + block[2]);
   return block;
 }
+
+// Drive the provider's locked state directly so a pass can be interrupted
+// at either side of publication without timing-sensitive sleeps.
+struct ModeClient {
+  DpSelections modes;
+  Sm8750DpDisplay sink{};
+  unsigned wakes = 0;
+  ModeClient()
+  {
+    sink.count = 2;
+    sink.modes[0].timing.width = sink.modes[1].timing.width = 2560;
+    sink.modes[1].timing.hfp = 48;
+    modes.commit(0, sink, kSm8750DpActive);
+  }
+  void finish(uint64_t token, int status)
+  {
+    modes.finish(token, status, [this](auto *t) { CHECK(t->done && !modes.pending); ++wakes; });
+  }
+  uint64_t submit(DpSelections::Ticket &ticket, uint64_t seq, unsigned index)
+  {
+    Sm8750DpModeRequest r;
+    r.epoch = modes.epoch;
+    r.sequence = seq;
+    r.timing = sink.modes[index].timing;
+    if (!modes.admits(r)) return 0;
+    finish(modes.generation, -1);
+    modes.begin(ticket, r);
+    return modes.generation;
+  }
+};
 
 struct DpuClaims {
   unsigned ctl, intf, dsc;

@@ -124,6 +124,8 @@ struct Model {
   Log log;
   bool held = false, powered = false, scanning = false, announced = false;
   Sm8750PortDisplay port{};   // what the port's owner made of the pins, AUX on the SBU pair with it
+  bool lateStop = false;
+  unsigned rejectWidth = 0;
   bool holdFails = false, startFails = false, stopFails = false, mxFails = false, mmFails = false;
   uint32_t stuckClock = 0;
   unsigned retryMs = 0, p0 = 0;
@@ -469,11 +471,12 @@ struct Model {
       CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
       scanned = *timing;
       scannedDsc = config;
+      if (timing->width == rejectWidth) { stopFails = lateStop; return false; }
       return scanning = !startFails;
     }
     if (op == kSm8750DpuOutputStop) {
       log.push_back("stop");
-      CHECK((scanning || startFails) && on(DpBlock::DispCc, kCcDpPixel0));
+      CHECK((scanning || startFails || scanned.width == rejectWidth) && on(DpBlock::DispCc, kCcDpPixel0));
       if (stopFails) return false;
       liveQuarantine = false;
       scanning = false;
@@ -483,6 +486,23 @@ struct Model {
     log.push_back("release");
     held = false;
     return true;
+  }
+  bool current = true, refuse = false;
+  unsigned freezes = 0;
+  DpSelections selections;
+  bool owns() { return current; }
+  void invalidate() {}
+  void quiesce() { ++freezes; }
+  bool commit(const Sm8750DpDisplay &display, Sm8750DpState state)
+  {
+    selections.commit(0, display, state);
+    if (state == kSm8750DpActive) plugged(display);
+    else {
+      CHECK(announced && !scanning && !held);
+      shown = display;
+      log.push_back("resting");
+    }
+    return !refuse;
   }
   void plugged(const Sm8750DpDisplay &display)
   {
@@ -496,6 +516,7 @@ struct Model {
   void unplugged()
   {
     CHECK(announced);
+    selections.table.count = 0;
     log.push_back("unplugged");
     announced = false;
   }

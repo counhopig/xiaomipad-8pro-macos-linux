@@ -27,6 +27,7 @@ struct DpExternalModes {
   static constexpr uint32_t kFirstTimingId = 1000;
   size_t count = 0;
   DpExternalTiming modes[kMaxModes]{};
+  DpLink dscBudget{};
 
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
 };
@@ -92,6 +93,7 @@ inline void addCompressedModes(DpExternalModes &table, const EdidInfo &edid, DpL
 {
   if (!sink.versionMinor || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return;
+  table.dscBudget = link;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount && table.count < DpExternalModes::kMaxModes; ++i) {
       const EdidMode &mode = edid.modes[i];

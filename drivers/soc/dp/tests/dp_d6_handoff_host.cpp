@@ -8,6 +8,44 @@ namespace {
 using namespace sm8750dp;
 using namespace sm8750dp::test;
 
+void testSelections()
+{
+  ModeClient c;
+  DpSelections::Ticket a, b, again, late, same, unplug;
+  const auto first = c.submit(a, 1, 0);
+  const auto second = c.submit(b, 3, 1);
+  CHECK(first && second && a.done && a.result == -1 && c.wakes == 1);
+  CHECK(!c.submit(late, 2, 0) && !b.done);
+  const auto third = c.submit(again, 4, 0);
+  c.finish(first, 0);
+  c.sink.current = 1;
+  c.modes.commit(second, c.sink, kSm8750DpActive);
+  c.finish(second, 0);
+  CHECK(!again.done && b.done && c.wakes == 2 && c.modes.choice == a.target);
+  c.sink.current = 0;
+  c.modes.commit(third, c.sink, kSm8750DpResting);
+  CHECK(!again.done && again.actual == again.target && again.state == kSm8750DpResting);
+  c.finish(third, 0);
+  const auto timeout = c.submit(same, 5, 0);
+  c.finish(timeout, -2);
+  const auto current = c.submit(unplug, 6, 1);
+  c.finish(timeout, 0);
+  CHECK(same.done && same.result == -2 && !unplug.done);
+  const auto epoch = c.modes.epoch;
+  c.modes.table.count = 0;
+  c.finish(current, -3);
+  c.modes.commit(0, c.sink, kSm8750DpActive);
+  CHECK(c.modes.epoch != epoch && unplug.result == -3 && c.wakes == 5);
+  Sm8750DpModeRequest stale;
+  stale.epoch = epoch;
+  stale.sequence = 7;
+  stale.timing = a.target;
+  CHECK(!c.modes.admits(stale));
+  stale.epoch = c.modes.epoch;
+  ++stale.timing.hfp;
+  CHECK(!c.modes.admits(stale));
+}
+
 void testDebounceAndIrqStorm()
 {
   Handoff h;
@@ -237,6 +275,7 @@ void testSleepAndWake()
 
 int main()
 {
+  testSelections();
   testDebounceAndIrqStorm();
   testTrainingUnplugAndStreamRollback();
   testModeAdmission();

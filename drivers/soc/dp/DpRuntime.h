@@ -14,6 +14,8 @@ constexpr DpLink kTestLink{kDpHbr3Khz, 2};
 struct DpDemand {
   Sm8750PortDisplay port{};
   bool client = false;     // one to show the display to
+  bool confirm = false;
+  uint64_t token = 0;
   bool on = true;          // the client's display does not sleep
   Sm8750DpuTiming mode{};  // the one it chose
 
@@ -56,12 +58,19 @@ class DpRuntime {
 
   void reconcile(const DpDemand &demand)
   {
+    confirm_ = demand.confirm;
+    attempted_ = false;
+    if (demand.mode != request_ || token_ != demand.token) restoring_ = false;
+    token_ = demand.token;
     const auto &port = demand.port;
     source_.beginPass();
     // A retry belongs to the old stream. Finish it before accepting any
     // new demand, even when unplug and replug coalesced into one pass.
     const bool changed = !port.hpd || port.plugs != plugs_ || port.orientation != orientation_ || port.lanes != lanes_;
     if (changed) {
+      if (confirm_) host_.invalidate();
+      live_ = {};
+      restoring_ = false;
       // The client may recycle the scanout buffer as soon as it hears of unplug.
       // Silence audio on the live clock, then wait for the old stream to drain.
       soundIs(kSm8750DpSoundNone);
@@ -69,7 +78,7 @@ class DpRuntime {
     }
     if ((closing_ || changed) && !down()) return;
     bool on = demand.on;
-    Sm8750DpuTiming mode = demand.mode;
+    Sm8750DpuTiming mode = restoring_ ? live_ : demand.mode;
     if (changed) {
       status_ = DpHotplugStatus::Disconnected;
       failed_ = false;
@@ -90,11 +99,19 @@ class DpRuntime {
     request_ = demand.mode;
     if (!port.hpd) return;
     if (!on || !demand.client || !port.awake) {
-      down();
+      if (!down()) return;
+      if (confirm_ && announced_ && host_.owns() && (!resting_ || token_ || dirty_)) {
+        for (unsigned i = 0; i < shown_.count; ++i)
+          if (shown_.modes[i].timing == mode) shown_.current = i;
+        resting_ = true;
+        dirty_ = !host_.commit(shown_, kSm8750DpResting);
+        restoring_ = false;
+      }
       valid_ = slices_ = 0;
       failed_ = false;
       return;
     }
+    if (confirm_ && !host_.owns()) return;
     if (scanning_ && host_.scanout(kSm8750DpuOutputQuarantined, nullptr)) {
       // A live map failed after Start. Drain it like a mode replacement,
       // keeping the same client and requested timing across the restart.
@@ -111,7 +128,10 @@ class DpRuntime {
     }
     if (!up_) {
       if (failed_) return;
-      if (!host_.hold()) return withdraw();
+      if (!host_.hold()) {
+        if (!confirm_) withdraw();
+        return;
+      }
       up_ = true;
       if (!(powered_ = host_.power(true)) || !source_.open(lanes_, orientation_ == 1)) {
         status_ = DpHotplugStatus::TrainFailed;
@@ -132,11 +152,12 @@ class DpRuntime {
       }
       probing_ = false;
     }
+    const bool restarting = status_ != DpHotplugStatus::Active;
     if (test) {
       if (status_ != DpHotplugStatus::Active) status_ = testStream() ? DpHotplugStatus::Active : DpHotplugStatus::StreamFailed;
     } else {
       status_ = hotplug_.hpd(*this, true, irq, lanes_, mode);
-      if (status_ == DpHotplugStatus::Active && mode.width) {
+      if (status_ == DpHotplugStatus::Active && mode.width && !(confirm_ && restarting)) {
         const auto &m = hotplug_.modes();
         for (size_t i = 0; i < m.count; ++i) {
           if (dpuTiming(m.modes[i]) != mode) continue;
@@ -145,8 +166,25 @@ class DpRuntime {
         }
       }
     }
+    if (confirm_ && restarting && announced_ && !test && status_ == DpHotplugStatus::Active &&
+        mode.width && dpuTiming(hotplug_.modes().modes[hotplug_.mode()]) != mode && mode != live_) {
+      status_ = DpHotplugStatus::StreamFailed;
+    }
     if (!host_.wanted()) { valid_ = 0; down(); return; }
+    if (confirm_ && announced_ && status_ != DpHotplugStatus::Active &&
+        (source_.yielded() || stoppedLate_ || source_.pendingRail() || !host_.owns() ||
+         (!restoring_ && live_.width && mode != live_ && restarting))) {
+      if (source_.yielded() && ++slices_ > kCapsTries) return failed();
+      if (!source_.yielded() && host_.owns() && (attempted_ || restarting)) restoring_ = true;
+      if (stoppedLate_ || source_.pendingRail()) {
+        closing_ = true;
+        if (stoppedLate_) retryStop();
+        else host_.retry(50);
+      } else if (down()) host_.retry(1);
+      return;
+    }
     if (status_ == DpHotplugStatus::Active) {
+      restoring_ = false;
       valid_ = slices_ = 0;
       announce();
       if (!shown_.audio) return;
@@ -179,21 +217,28 @@ class DpRuntime {
   void setPattern(DpTrainingPattern pattern) { source_.setPattern(pattern); }
   void delayUs(unsigned us) { source_.delayUs(us); }
   bool wanted() { return host_.wanted(); }
+  bool confirming() const { return confirm_; }
+  void restoring() { restoring_ = true; }
+  bool canTrain() { return !stoppedLate_ && host_.wanted() && (!confirm_ || (!source_.pendingRail() && host_.owns())); }
   bool compress(const Sm8750DpuDscConfig &dsc) { return source_.compress(dsc); }
   bool startStream(DpLink link, const DpExternalTiming &timing)
   {
     const Sm8750DpuTiming scanned = dpuTiming(timing);
-    if (stoppedLate_ || !host_.wanted() || !source_.videoOn(link, timing)) return false;
+    if (!canTrain() || !source_.videoOn(link, timing)) return false;
     // Start may fail after CTL was armed. Require an idle acknowledgement
     // for every attempted start, including one that returned an error.
-    if (!host_.wanted()) return false;
-    scanning_ = true;
+    if (!canTrain()) return false;
+    attempted_ = scanning_ = true;
     return black_ = host_.scanout(kSm8750DpuOutputStart, &scanned, source_.dsc());
   }
   // msm's order: the sound stopped while the link still takes it, the sink told, the DPU stopped at a frame's end, then the clocks it ran on.
   void teardown()
   {
     if (stoppedLate_) return;
+    if (confirm_ && scanning_ && announced_ && !frozen_) {
+      host_.quiesce();
+      frozen_ = true;
+    }
     if (sound_ > kSm8750DpSoundSilent) soundIs(kSm8750DpSoundSilent);
     source_.audioOff();
     source_.videoIdle();
@@ -224,7 +269,9 @@ class DpRuntime {
 
   bool probing_ = false, powered_ = false, closing_ = false, stoppedLate_ = false;
   unsigned probes_ = 0, slices_ = 0, stopRetries_ = 0;
-  Sm8750DpuTiming request_{};
+  Sm8750DpuTiming request_{}, live_{};
+  uint64_t token_ = 0;
+  bool attempted_ = false, confirm_ = false, resting_ = false, restoring_ = false, frozen_ = false, dirty_ = false;
   uint8_t partial_[kEdidMaxBytes]{};
   size_t valid_ = 0;
 
@@ -331,6 +378,8 @@ class DpRuntime {
     soundIs(kSm8750DpSoundNone);
     withdrawing_ = false;
     if (announced_) host_.unplugged();
+    live_ = {};
+    frozen_ = resting_ = restoring_ = dirty_ = false;
     announced_ = false;
   }
 
@@ -360,12 +409,16 @@ class DpRuntime {
     }
     shown_.current = d.current;
     const bool known = announced_ && d == shown_;
-    if (known && !black_) return;
+    if (known && !black_ && !dirty_ && !(confirm_ && token_)) return;
     if (!known) withdraw();
     black_ = false;
     shown_ = d;
     announced_ = true;
-    host_.plugged(shown_);
+    if (confirm_) {
+      resting_ = frozen_ = false;
+      live_ = d.modes[d.current].timing;
+      dirty_ = !host_.commit(shown_, kSm8750DpActive);
+    } else host_.plugged(shown_);
   }
 };
 

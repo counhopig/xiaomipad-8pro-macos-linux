@@ -7,6 +7,53 @@
 
 namespace sm8750dp {
 
+// Serialized by the port host lock. Only the sleeping caller owns the
+// ticket storage. Passes carry the generation and timing by value.
+struct DpSelections {
+  struct Ticket {
+    Sm8750DpuTiming target{}, actual{};
+    Sm8750DpState state{};
+    int32_t result = 0;
+    bool done = false;
+  };
+  Sm8750DpDisplay table{};
+  Sm8750DpuTiming choice{};
+  uint64_t epoch = 0, sequence = 0, generation = 0;
+  Ticket *pending = nullptr;
+  bool admits(const Sm8750DpModeRequest &r) const {
+    if (r.epoch == epoch && sm8750DpNewer(r.sequence, sequence))
+      for (unsigned i = 0; i < table.count; ++i)
+        if (r.timing == table.modes[i].timing) return true;
+    return false;
+  }
+  void begin(Ticket &ticket, const Sm8750DpModeRequest &r) {
+    generation = sm8750DpNext(generation);
+    sequence = r.sequence;
+    ticket.target = r.timing;
+    pending = &ticket;
+  }
+  bool owns(uint64_t token) const { return pending && token == generation; }
+  template<class Wake>
+  void finish(uint64_t token, int32_t result, Wake wake) {
+    if (!owns(token)) return;
+    Ticket *t = pending;
+    pending = nullptr;
+    t->result = result;
+    t->done = true;
+    wake(t);
+  }
+  void commit(uint64_t token, const Sm8750DpDisplay &d, Sm8750DpState state) {
+    if (!table.count) { epoch = sm8750DpNext(epoch); sequence = 0; }
+    table = d;
+    const auto actual = d.modes[d.current].timing;
+    if (!token || owns(token)) choice = actual;
+    if (owns(token)) {
+      pending->actual = actual;
+      pending->state = state;
+    }
+  }
+};
+
 template <class Source, class Scanout>
 struct DpOutput {
   Source &source;

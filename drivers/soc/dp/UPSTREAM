@@ -19,3 +19,8 @@ Runtime and live register model (BSD-2-Clause-Patent):
 
 EDID parsing and tests (BSD-2-Clause-Patent):
   yzddmr6/onepluspad-2pro-macos 71ff7eb683bc84ba22bde5e2fa61e2a470dd2a4c
+
+Synchronous mode selection and rollback (BSD-2-Clause-Patent):
+  yzddmr6/onepluspad-2pro-macos afffc36025014f36cceeb7fab31e6f22a4c39b13
+  Adapted in Sm8750DpClient.h, Sm8750Dp.cpp, DpOutput.h, DpRuntime.h,
+  DpHotplug.h and the D6 and live host tests.

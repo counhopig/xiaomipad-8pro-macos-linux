@@ -6,6 +6,7 @@
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOLib.h>
 #include <kern/clock.h>
+#include <kern/thread.h>
 #include <sys/sysctl.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -45,6 +46,47 @@ struct DpHost {
     IOService *volatile dpu = nullptr;
     IOLock *lock = nullptr;
     Sm8750DpClient client = {};
+    Sm8750DpModeClient v2{};
+    DpSelections modes;
+    thread_t worker = nullptr;
+    uint64_t token = 0; // Pass-local fields written by the port thread.
+    IOReturn publication = 0;
+    bool published = false, retryPublication = false;
+
+    void finish(uint64_t id, IOReturn result) { modes.finish(id, result, [this](auto *t) { IOLockWakeup(lock, t, false); }); }
+    void invalidateLocked()
+    {
+        modes.table.count = 0;
+        modes.choice = {};
+        finish(modes.generation, kIOReturnNoDevice);
+    }
+    void invalidate()
+    {
+        IOLockLock(lock);
+        invalidateLocked();
+        token = 0;
+        IOLockUnlock(lock);
+    }
+    bool owns()
+    {
+        IOLockLock(lock);
+        const bool ok = !token || modes.owns(token);
+        IOLockUnlock(lock);
+        return ok;
+    }
+    void quiesce() { v2.quiesce(context, modes.epoch); }
+    bool commit(const Sm8750DpDisplay &d, Sm8750DpState state)
+    {
+        IOLockLock(lock);
+        if (!wanted()) { IOLockUnlock(lock); return false; }
+        modes.commit(token, d, state);
+        IOLockUnlock(lock);
+        published = true;
+        publication = v2.publish(context, modes.epoch, &d, state);
+        if (publication && (!retryPublication || token)) retry(50);
+        retryPublication = publication != 0;
+        return !publication;
+    }
     void *context = nullptr;
     Sm8750DpSoundClient soundClient = {};
     void *soundContext = nullptr;
@@ -115,7 +157,10 @@ struct DpHost {
     void plugged(const Sm8750DpDisplay &display) { client.plugged(context, &display); }
     void unplugged()
     {
-        client.unplugged(context);
+        if (v2.disconnect) {
+            invalidate();
+            v2.disconnect(context, modes.epoch);
+        } else client.unplugged(context);
         withdrawn(owner);
     }
     bool soundAsked() { return __atomic_load_n(&soundOn, __ATOMIC_ACQUIRE); }
@@ -223,6 +268,7 @@ private:
     static void withdrawn(IOService *self);
     static bool pass(void *self, const Sm8750PortDisplay *port);
     void publish();
+    IOReturn select(Sm8750DpModeRequest *r);
 };
 OSDefineMetaClassAndStructors(Sm8750Dp, IOService)
 
@@ -258,6 +304,7 @@ int Sm8750Dp::testPlug(struct sysctl_oid *oid, void *context, int, struct sysctl
     IOLockLock(self->host.lock);
     if (self->demand.port.hpd != bool(in)) {
         self->demand.testPlug(in);
+        if (!in) self->host.invalidateLocked();
         __atomic_store_n(&self->host.testChanged, true, __ATOMIC_RELEASE);
     }
     IOLockUnlock(self->host.lock);
@@ -290,13 +337,25 @@ bool Sm8750Dp::pass(void *context, const Sm8750PortDisplay *port)
         demand.port.awake = port->awake;
         __atomic_store_n(&self->host.testChanged, false, __ATOMIC_RELEASE);
     } else demand.port = *port;
-    demand.client = self->host.client.plugged;
+    auto &h = self->host;
+    h.worker = current_thread();
+    demand.confirm = h.v2.publish;
+    demand.client = h.client.plugged || demand.confirm;
+    h.published = false;
+    demand.token = h.token = h.modes.pending ? h.modes.generation : 0;
+    if (demand.confirm) demand.mode = h.token ? h.modes.pending->target : h.modes.choice;
     const bool fresh = self->clientFresh, soundFresh = self->soundClientFresh;
     self->clientFresh = self->soundClientFresh = false;
     IOLockUnlock(self->host.lock);
     if (fresh) self->output->clientChanged();
     if (soundFresh) self->output->soundClientChanged();
     self->output->reconcile(demand);
+    IOLockLock(h.lock);
+    if (h.published && h.modes.owns(h.token) && h.wanted()) {
+        auto &t = *h.modes.pending;
+        h.finish(h.token, h.publication ? h.publication : t.actual == t.target ? kIOReturnSuccess : kIOReturnIOError);
+    }
+    IOLockUnlock(h.lock);
     self->publish();
     return !self->output->quarantined();
 }
@@ -335,8 +394,54 @@ void Sm8750Dp::publish()
     setProperty("sm8750-dp-aux-errors", output->source().auxErrors, 32);
 }
 
+IOReturn Sm8750Dp::select(Sm8750DpModeRequest *r)
+{
+    if (!r || r->size != sizeof *r || r->version != 2) return kIOReturnBadArgument;
+    if (!output) return kIOReturnUnsupported;
+    auto &m = host.modes;
+    IOReturn result = kIOReturnSuccess;
+    IOLockLock(host.lock);
+    if (r->op == kSm8750DpAttach) {
+        if (!r->client.publish || !r->client.quiesce || !r->client.disconnect) result = kIOReturnBadArgument;
+        else if (host.client.plugged || host.v2.publish) result = kIOReturnExclusiveAccess;
+        else {
+            host.v2 = r->client;
+            host.context = r->context;
+            clientFresh = true;
+        }
+    } else if (r->op != kSm8750DpSelect) result = kIOReturnBadArgument;
+    else if (!host.worker || host.worker == current_thread()) result = kIOReturnNotReady;
+    else if (!host.v2.publish || host.context != r->context || !m.table.count || m.epoch != r->epoch) result = kIOReturnNoDevice;
+    else if (!sm8750DpNewer(r->sequence, m.sequence)) result = kIOReturnAborted;
+    else if (!m.admits(*r)) result = kIOReturnBadArgument;
+    else {
+        DpSelections::Ticket ticket;
+        host.finish(m.generation, kIOReturnAborted);
+        m.begin(ticket, *r);
+        const auto id = m.generation;
+        uint64_t deadline;
+        // Cover the 6.35 s Stop ladder plus probe and training.
+        clock_interval_to_deadline(10000, kMillisecondScale, &deadline);
+        IOLockUnlock(host.lock);
+        sm8750_port_kick();
+        IOLockLock(host.lock);
+        while (!ticket.done)
+            if (IOLockSleepDeadline(host.lock, &ticket, deadline, THREAD_UNINT) == THREAD_TIMED_OUT && !ticket.done)
+                host.finish(id, kIOReturnTimeout);
+        IOLockUnlock(host.lock);
+        if (ticket.result == kIOReturnTimeout) sm8750_port_kick();
+        r->actual = ticket.actual;
+        r->state = ticket.state;
+        return ticket.result;
+    }
+    IOLockUnlock(host.lock);
+    if (!result) sm8750_port_kick();
+    return result;
+}
+
 IOReturn Sm8750Dp::callPlatformFunction(const OSSymbol *function, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
+    if (function && function->isEqualTo(kSm8750DpModeFunction)) return select(static_cast<Sm8750DpModeRequest *>(p1));
     if (!function || !function->isEqualTo(kSm8750DpDisplayFunction)) return IOService::callPlatformFunction(function, wait, p1, p2, p3, p4);
     const auto *r = static_cast<const Sm8750DpDisplayRequest *>(p1);
     if (!r || r->size != sizeof *r || r->version != kSm8750DpDisplayVersion) return kIOReturnBadArgument;
@@ -346,12 +451,15 @@ IOReturn Sm8750Dp::callPlatformFunction(const OSSymbol *function, bool wait, voi
     switch (r->op) {
         case kSm8750DpAttach:
             if (!r->client || !r->client->plugged || !r->client->unplugged) { result = kIOReturnBadArgument; break; }
-            if (host.client.plugged) { result = kIOReturnExclusiveAccess; break; }
+            if (host.client.plugged || host.v2.publish) { result = kIOReturnExclusiveAccess; break; }
             host.client = *r->client;
             host.context = r->context;
             clientFresh = true;
             break;
-        case kSm8750DpSelect: demand.mode = r->timing; break;
+        case kSm8750DpSelect:
+            if (host.v2.publish) result = kIOReturnExclusiveAccess;
+            else demand.mode = r->timing;
+            break;
         case kSm8750DpPower: demand.on = r->on; break;
         case kSm8750DpAttachSound:
             if (!r->soundClient || !r->soundClient->changed) { result = kIOReturnBadArgument; break; }

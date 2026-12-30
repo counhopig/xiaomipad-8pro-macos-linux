@@ -8,6 +8,126 @@ namespace {
 using namespace sm8750dp;
 using namespace sm8750dp::test;
 
+void testModeRollback()
+{
+  for (bool reject : {true, false}) {
+    Rig rig;
+    rig.d.confirm = true;
+    rig.port(true);
+    rig.run();
+    auto &m = rig.m;
+    const auto uhd = m.scanned;
+    const auto epoch = m.selections.epoch;
+    rig.d.mode = m.shown.modes[1].timing;
+    ++rig.d.token;
+    rig.run();
+    const auto prior = m.shown;
+    CHECK(prior.count == 3 && m.scanned.width == 2560);
+    rig.d.mode = uhd;
+    ++rig.d.token;
+    if (reject) m.rejectWidth = 3840;
+    else m.goodRate = kDpHbr2Khz;
+    rig.run();
+    CHECK(m.shown == prior && m.scanned.width == 2560);
+    CHECK(m.selections.epoch == epoch && std::find(m.log.begin(), m.log.end(), "unplugged") == m.log.end());
+    m.rejectWidth = 0;
+    m.goodRate = kDpHbr3Khz;
+    ++rig.d.token;
+    rig.run();
+    CHECK(m.scanned == uhd && m.selections.epoch == epoch);
+  }
+
+  Rig r;
+  r.port(true);
+  CHECK(r.run() == kUp);
+  r.d.confirm = true;
+  const auto previous = r.m.scanned;
+  r.d.mode = r.m.shown.modes[1].timing;
+  r.m.rejectWidth = r.d.mode.width;
+  r.run();
+  CHECK(r.m.announced && r.m.scanning && r.m.scanned == previous);
+  CHECK(std::find(r.m.log.begin(), r.m.log.end(), "unplugged") == r.m.log.end());
+}
+
+void testFailedChoice()
+{
+  for (bool unplug : {false, true}) {
+    Rig r;
+    r.d.confirm = true;
+    r.port(true);
+    r.run();
+    const auto prior = r.m.scanned;
+    r.d.mode = r.m.shown.modes[1].timing;
+    r.m.rejectWidth = r.d.mode.width;
+    r.m.lateStop = true;
+    r.pass();
+    CHECK(r.out.quarantined() && r.m.held && r.m.announced && r.m.retryMs);
+    if (unplug) r.port(false);
+    r.m.stopFails = false;
+    r.run();
+    CHECK(!r.out.quarantined() && r.m.announced != unplug);
+    if (!unplug) CHECK(r.m.scanning && r.m.scanned == prior);
+    else r.m.off();
+  }
+  Rig r;
+  r.d.confirm = true;
+  r.port(true);
+  r.run();
+  r.d.mode = r.m.shown.modes[1].timing;
+  r.m.startFails = true;
+  r.run();
+  CHECK(!r.m.announced && !r.m.scanning && !r.m.held);
+}
+
+void testConfirmedModes()
+{
+  for (bool simulated : {false, true}) {
+    Rig r;
+    if (simulated) r.out.test = &kTest2160p60;
+    r.d.confirm = true;
+    r.port(true);
+    r.run();
+    const auto initial = r.m.scanned;
+    const auto next = r.m.shown.modes[1].timing;
+    ++r.d.token;
+    r.d.mode = next;
+    r.m.current = false;
+    CHECK(r.run().empty() && r.m.scanned == initial);
+    r.m.current = true;
+    r.run();
+    CHECK(r.m.scanned == next && r.m.freezes == 1 && r.m.announced);
+    r.d.mode = initial;
+    r.run();
+    CHECK(r.m.scanned == initial && r.m.freezes == 2);
+    r.m.refuse = true;
+    CHECK(r.run() == Log{"plugged"});
+    r.d.token = 0;
+    r.m.refuse = false;
+    CHECK(r.run() == Log{"plugged"} && r.run().empty());
+    r.d.on = false;
+    r.m.stopFails = true;
+    r.pass();
+    CHECK(r.out.quarantined() && r.m.held && r.m.scanning);
+    r.m.stopFails = false;
+    r.run();
+    CHECK(!r.m.scanning && r.m.announced && r.m.log.back() == "resting");
+    ++r.d.token;
+    r.d.mode = next;
+    CHECK(r.run() == Log{"resting"} && r.m.shown.current == 1 && !r.m.scanning);
+    r.d.token = 0;
+    r.d.on = true;
+    r.m.rejectWidth = next.width;
+    r.pass();
+    CHECK(!r.m.scanning && r.m.announced && r.m.retryMs);
+    r.run();
+    CHECK(r.m.scanning && r.m.scanned == initial && r.m.shown.current == 0);
+    r.d.mode = initial;
+    r.port(false);
+    r.run();
+    r.m.off();
+  }
+}
+
 void testDeferredUnplug()
 {
   for (bool replaced : {false, true}) {
@@ -154,6 +274,48 @@ void testCompressionStepDown()
 
 void testCompressed()
 {
+  for (unsigned offset : {2u, 1u}) {
+    Rig rig;
+    auto &m = rig.m;
+    rig.d.confirm = true;
+    m.edid = wideMonitor();
+    m.dsc = kDsc12;
+    rig.port(true);
+    rig.run();
+    auto expected = m.shown;
+    const auto epoch = m.selections.epoch;
+    CHECK(expected.count == 6 && expected.modes[1].timing.width == 1920);
+    const auto target = expected.count - offset;
+    const auto timing = expected.modes[target].timing;
+    CHECK(offset == 2 ? timing.width == 5120 : timing.width == 3840 && timing.pixelKhz == 594000);
+    auto select = [&](unsigned index) {
+      expected.current = index;
+      rig.d.mode = expected.modes[index].timing;
+      ++rig.d.token;
+      rig.run();
+      CHECK(m.scanning && m.scanned == expected.modes[index].timing);
+      CHECK(m.shown == expected && m.selections.epoch == epoch);
+      CHECK(m.dscOn == (index == target) && m.fecReady == m.dscOn);
+      CHECK(rig.out.link().rateKhz == (index == target ? kDpHbr2Khz : kDpHbrKhz));
+    };
+    select(target);
+    select(1);
+    select(target);
+  }
+  {
+    Rig strict;
+    strict.d.confirm = true;
+    strict.m.edid = wideMonitor();
+    strict.m.dsc = kDsc12;
+    strict.port(true);
+    strict.run();
+    const auto prior = strict.m.scanned;
+    strict.d.mode = strict.m.shown.modes[strict.m.shown.count - 2].timing;
+    strict.m.corrects = false;
+    strict.run();
+    CHECK(strict.m.scanning && strict.m.scanned == prior && !strict.m.dscOn);
+    CHECK(std::find(strict.m.log.begin(), strict.m.log.end(), "unplugged") == strict.m.log.end());
+  }
   Rig r;
   r.m.edid = wideMonitor();
   r.m.dsc = kDsc12;
@@ -616,6 +778,9 @@ void testAuxSlices()
 }  // namespace
 int main()
 {
+  testModeRollback();
+  testConfirmedModes();
+  testFailedChoice();
   testCompressionStepDown();
   testSinkDisable();
   testDetachAtVideo();

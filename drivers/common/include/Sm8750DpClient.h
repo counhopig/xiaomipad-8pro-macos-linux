@@ -2,7 +2,7 @@
 // Sm8750Dp's display and its sound, header only: no link dependency. Their drivers find the service by its class name and call
 //   service->callPlatformFunction("Sm8750DpDisplay", false, request, nullptr, nullptr, nullptr)
 // Nothing of DisplayPort is powered before a client attached. The calls back come from Sm8750Dp's thread with no lock held; the
-// stream stops once `unplugged` returned. What a client asks for returns at once.
+// stream stops once `unplugged` returned. Version 1 requests return at once.
 #ifndef SM8750_DP_CLIENT_H
 #define SM8750_DP_CLIENT_H
 #include "Sm8750DpuOutput.h"
@@ -76,6 +76,30 @@ struct Sm8750DpDisplayRequest {
   const Sm8750DpClient *client;
   const Sm8750DpSoundClient *soundClient;
   void *context;
+};
+
+// V2 Select sleeps until the port publishes this exact timing or returns an error.
+// Call outside the display gate. Power and sound still use the v1 function.
+// Zero means unset. Outstanding requests span less than half the serial space.
+inline uint64_t sm8750DpNext(uint64_t n) { return n == ~uint64_t{0} ? 1 : n + 1; }
+inline bool sm8750DpNewer(uint64_t n, uint64_t last) {
+  return n && (!last || (n != last && n - last < (uint64_t{1} << 63)));
+}
+#define kSm8750DpModeFunction "Sm8750DpDisplayV2"
+enum Sm8750DpState : uint32_t { kSm8750DpActive, kSm8750DpResting };
+struct Sm8750DpModeClient {
+  int32_t (*publish)(void *, uint64_t epoch, const Sm8750DpDisplay *, Sm8750DpState);
+  void (*quiesce)(void *, uint64_t epoch);
+  void (*disconnect)(void *, uint64_t epoch);
+};
+struct Sm8750DpModeRequest {
+  uint32_t size = sizeof(Sm8750DpModeRequest), version = 2;
+  Sm8750DpDisplayOp op = kSm8750DpAttach;
+  Sm8750DpModeClient client{};
+  void *context = nullptr;
+  uint64_t epoch = 0, sequence = 0;
+  Sm8750DpuTiming timing{}, actual{};
+  Sm8750DpState state{};
 };
 
 #endif
