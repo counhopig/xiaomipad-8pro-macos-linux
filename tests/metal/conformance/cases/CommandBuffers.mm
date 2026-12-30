@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The life of a command buffer: its states, callbacks, order, and what it keeps alive.
 #import "../Gpu.h"
+#import <QuartzCore/CAMetalLayer.h>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
 #include <time.h>
+
+@protocol ScheduledSignal <MTLCommandBuffer>
+- (void)encodeSignalEventScheduled:(id<MTLSharedEvent>)event value:(uint64_t)value;
+@end
 
 namespace {
 
@@ -99,6 +105,57 @@ CASE("commands.callback-order") {
         require(at[2] == 2 && at[3] == 3, @"waitUntilCompleted returns before the handlers, or they ran as %d %d %d %d", at[0], at[1], at[2],
                 at[3]);
         require(commands.error == nil, @"an error: %@", commands.error);
+    }
+
+    // Hold the first handler until both commits return. The next buffer has only a scheduled event signal.
+    id<MTLCommandBuffer> first = [queue commandBuffer];
+    id<ScheduledSignal> next = (id<ScheduledSignal>)[queue commandBuffer];
+    if ([next respondsToSelector:@selector(encodeSignalEventScheduled:value:)]) {
+        id<MTLSharedEvent> signal = [device newSharedEvent];
+        auto lock = std::make_shared<std::mutex>();
+        auto observed = std::make_shared<std::atomic<uint64_t>>(UINT64_MAX);
+        [first addScheduledHandler:^(id<MTLCommandBuffer>) {
+            std::lock_guard held(*lock);
+            *observed = signal.signaledValue;
+        }];
+        [next encodeSignalEventScheduled:signal value:1];
+        {
+            std::lock_guard held(*lock);
+            [first commit];
+            [next commit];
+        }
+        [next waitUntilCompleted];
+        [first waitUntilCompleted];
+        require(*observed == 0 && signal.signaledValue == 1, @"a scheduled event overtook the preceding handler");
+    }
+}
+
+CASE("commands.presented-handler-after-the-commit") {
+    // Stress late registration. A serial handlers queue alone cannot order a client call after commit against presentation.
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.drawableSize = CGSizeMake(64, 64);
+    constexpr int frames = 1000;
+    auto presented = std::make_shared<std::array<std::atomic<unsigned>, frames>>();
+    dispatch_group_t pending = dispatch_group_create();
+    for (int frame = 0; frame < frames; frame++) {
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            require(drawable, @"no drawable for frame %d", frame);
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            [commands presentDrawable:drawable];
+            [commands commit];
+            dispatch_group_enter(pending);
+            [drawable addPresentedHandler:^(id<MTLDrawable>) {
+                if (++(*presented)[frame] == 1) dispatch_group_leave(pending);
+            }];
+        }
+    }
+    // Preserve the upstream test's one-second drain limit after the last frame.
+    dispatch_group_wait(pending, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+    for (int frame = 0; frame < frames; frame++) {
+        unsigned calls = (*presented)[frame];
+        require(calls == 1, @"frame %d received %u presentation callbacks", frame, calls);
     }
 }
 

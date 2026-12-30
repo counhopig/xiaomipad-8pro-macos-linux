@@ -8,8 +8,7 @@
     AdrenoDevice *__unsafe_unretained _device;
     std::shared_ptr<Submissions> _submissions;
     std::atomic<uint32_t> _submissionsWanted;
-    dispatch_queue_t _handlers;                        // for scheduled handlers, once a client has some
-    std::atomic<uint32_t> _handling;                   // command buffers that are there
+    dispatch_queue_t _handlers;                        // for scheduled handlers, once there are some
     NSUInteger _priority, _backgroundPriority;
 }
 
@@ -45,7 +44,6 @@
 }
 
 - (BOOL)submitCommandBuffer:(id<MTLCommandBuffer>)commandBuffer {
-    ((AdrenoCommandBuffer *)commandBuffer)->_waiter = pthread_self();
     [self submitCommitted];
     [commandBuffer waitUntilScheduled];
     return YES;
@@ -58,17 +56,14 @@
 
 - (void)tellScheduled:(AdrenoCommandBuffer *)commandBuffer since:(uint64_t)start error:(NSError *)error {
     const uint64_t end = mach_absolute_time();
-    // Frames are presented in order, so none goes past one whose handlers have yet to run.
-    if (commandBuffer.mayHandleHere && !_handling) return [commandBuffer didScheduleWithStartTime:start endTime:end error:error];
+    // Handlers run elsewhere, one command buffer after the other: a client's may want a lock that whoever commits holds, and a client may
+    // ask to be told of the presentation after it has committed.
+    if (!commandBuffer->_hasScheduledHandlers) return [commandBuffer didScheduleWithStartTime:start endTime:end error:error];
     if (!_handlers) {
         dispatch_queue_attr_t serial = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
         _handlers = dispatch_queue_create("Metal scheduled handlers", serial);
     }
-    _handling++;
-    dispatch_async(_handlers, ^{
-        [commandBuffer didScheduleWithStartTime:start endTime:end error:error];
-        self->_handling--;
-    });
+    dispatch_async(_handlers, ^{ [commandBuffer didScheduleWithStartTime:start endTime:end error:error]; });
 }
 
 // ---- what a queue is asked besides

@@ -11,7 +11,6 @@
 @implementation AdrenoCommandBuffer {
     AdrenoDevice *__unsafe_unretained _device;
     uint64_t _value;                                   // of the queue, once this is done; zero until it is submitted
-    bool _clientHandles;                               // it has scheduled handlers of the client's
 }
 
 - (instancetype)initWithQueue:(AdrenoQueue *)queue device:(AdrenoDevice *)device retainedReferences:(BOOL)retained {
@@ -28,21 +27,10 @@
 - (NSUInteger)protectionOptions { return 0; }
 - (void)setProtectionOptions:(NSUInteger)options {}
 
-// ---- handlers of the client's that run once it is scheduled
-
 - (void)addScheduledHandler:(MTLCommandBufferHandler)handler {
-    _clientHandles = true;
+    _hasScheduledHandlers = true;
     [super addScheduledHandler:handler];
 }
-// The base class presents in such a handler too, but one that wants nothing of the client's.
-#define PRESENT(...) { const bool clientHandles = _clientHandles; [super __VA_ARGS__]; _clientHandles = clientHandles; }
-- (void)presentDrawable:(id<MTLDrawable>)drawable PRESENT(presentDrawable:drawable)
-- (void)presentDrawable:(id<MTLDrawable>)drawable options:(NSDictionary *)options PRESENT(presentDrawable:drawable options:options)
-- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)time PRESENT(presentDrawable:drawable atTime:time)
-- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration
-    PRESENT(presentDrawable:drawable afterMinimumDuration:duration)
-
-- (bool)mayHandleHere { return !_clientHandles || _waiter == pthread_self(); }
 
 // ---- the work of the queue
 
@@ -109,7 +97,7 @@
     [self encodeSignalEvent:event value:value];
 }
 - (void)encodeSignalEventScheduled:(id<MTLSharedEvent>)event value:(uint64_t)value {
-    [super addScheduledHandler:^(id<MTLCommandBuffer>) { event.signaledValue = value; }];
+    [self addScheduledHandler:^(id<MTLCommandBuffer>) { event.signaledValue = value; }];
 }
 REFUSED_OBJECT(debugCommandEncoder)
 REFUSED(encodeConditionalAbortEvent:(id<MTLEvent>)event)
