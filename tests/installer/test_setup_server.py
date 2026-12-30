@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from urllib.parse import urlsplit, urlunsplit
 from unittest.mock import Mock, patch
 
 REPO = Path(__file__).resolve().parents[2]
@@ -262,6 +263,87 @@ class Server(unittest.TestCase):
             self.server.checked({'version': '2.0.0'}, None)
         self.assertEqual(self.sent[-1]['screen'], 'confirm')
         self.assertEqual(self.sent[-1]['target_version'], '2.0.0')
+
+    def release_action(self, kind, **kwargs):
+        # Capture the worker while its result still waits for the dispatch lock.
+        with self.server.turn:
+            self.server.dispatch(dict(action=kind, **kwargs))
+            return self.server.checking
+
+    def test_online_proxy_failure_then_one_release_check_on_the_new_route(self):
+        self.probe.modes.return_value = ['update-installer']
+        server = self.server
+        server.online = Mock(return_value=True)
+        server.installer_net = Mock(return_value='')
+        routes = []
+
+        def latest():
+            routes.append(urlsplit(os.environ['https_proxy']).netloc)
+            if len(routes) == 1:
+                raise OSError('private proxy diagnostic')
+            return None
+
+        server.latest_release = latest
+        broken = urlunsplit(('http', 'broken.invalid:1234', '', '', ''))
+        with patch.dict(os.environ, https_proxy=broken), patch.object(setup.socket, 'create_connection'):
+            self.release_action('check_update').join(5)
+            self.assertEqual(self.sent[-1]['update_check']['state'], 'error')
+            self.assertNotIn('private', json.dumps(self.sent))
+            self.action('change_network')
+            self.assertEqual((server.screen, server.mode), ('wifi', 'check-update'))
+            self.action('wifi_connect', ssid='home', proxy='bad')
+            self.assertEqual(self.sent[-1]['error'], 'proxy')
+            self.assertEqual(routes, ['broken.invalid:1234'])
+            with server.turn:
+                server.dispatch(dict(action='wifi_connect', ssid='home', proxy='good.invalid:8080'))
+                retry = server.checking
+                server.dispatch(dict(action='wifi_connect', ssid='home', proxy='good.invalid:8080'))
+                self.assertIs(server.checking, retry)
+            retry.join(5)
+        self.assertEqual(routes, ['broken.invalid:1234', 'good.invalid:8080'])
+        self.assertEqual(self.sent[-1]['update_check']['state'], 'up_to_date')
+
+    def test_change_network_before_check_and_while_old_result_is_pending(self):
+        self.probe.modes.return_value = ['update-installer']
+        server = self.server
+        server.online = Mock(return_value=True)
+        server.installer_net = Mock(return_value='')
+        server.latest_release = Mock(return_value={'version': '9.0.0'})
+        self.action('change_network')
+        self.assertEqual(server.screen, 'wifi')
+        server.latest_release.assert_not_called()
+        self.action('back')
+        with server.turn:
+            server.dispatch(dict(action='check_update'))
+            old = server.checking
+            server.dispatch(dict(action='change_network'))
+        old.join(5)
+        self.assertEqual((server.screen, server.mode, server.target_release), ('wifi', 'check-update', None))
+        server.latest_release.assert_called_once_with()
+
+    def test_host_takes_over_during_wifi_connection(self):
+        self.probe.modes.return_value = ['update-installer']
+        self.server.latest_release = Mock()
+        self.server.scan = Mock(return_value=[])
+        self.action('change_network')
+        self.server.installer_net = lambda *args, **kwargs: Path(setup.HOST).touch()
+        with patch.dict(os.environ):
+            self.action('wifi_connect', ssid='home')
+        self.assertEqual(self.server.screen, 'host_busy')
+        self.server.latest_release.assert_not_called()
+
+    def test_host_takes_over_during_retry(self):
+        self.probe.modes.return_value = ['update-installer']
+        self.server.installer_net = Mock(return_value='')
+        self.server.latest_release = Mock(return_value={'version': '9.0.0'})
+        self.action('change_network')
+        with patch.dict(os.environ), self.server.turn:
+            self.server.dispatch(dict(action='wifi_connect', ssid='home'))
+            retry = self.server.checking
+            Path(setup.HOST).touch()
+        retry.join(5)
+        self.assertEqual(self.server.screen, 'host_busy')
+        self.assertIsNone(self.server.target_release)
 
     def test_obsolete_release_check_cannot_replace_progress(self):
         self.server.checking = None

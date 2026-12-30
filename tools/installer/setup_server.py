@@ -464,7 +464,8 @@ class Server(tablet.Events):
         # Back from the next screen shows the list, not the connection that has finished.
         self.history[-1] = self.wifi()
         if self.mode == 'check-update':
-            self.check_for_update()
+            if not self.yield_to_host():
+                self.check_for_update()
             return
         self.send(self.confirm())
 
@@ -645,11 +646,13 @@ class Server(tablet.Events):
             return
         if self.yield_to_host():
             return
+        if kind in ('wifi_connect', 'wifi_scan') and screen != 'wifi':
+            return  # queued input from the old screen must not cancel the new check
         self.checking = None   # any other action leaves the welcome screen, or asks anew
-        if kind == 'check_update' and screen == 'welcome':
+        if kind in ('check_update', 'change_network') and screen == 'welcome':
             self.mode = 'check-update'
             self.target_release = None
-            if self.online():
+            if kind == 'check_update' and self.online():
                 self.check_for_update()
             else:
                 self.send(self.wifi(networks=self.scan()))

@@ -550,6 +550,8 @@ static void build_welcome(const cJSON *m)
             snprintf(a, sizeof a, T(S_CHECK_ERR), jstr(uc, "detail") ? jstr(uc, "detail") : "");
             text(left, a, F44, C_AMBER, 1500);
         }
+        if (finished)
+            button(stack(left, LV_FLEX_FLOW_ROW, 32), 700, 130, T(S_CHANGE_NETWORK), 0, on_action, "change_network");
     }
 
     lv_obj_t *card = box(root, 0, 0, 1192, LV_SIZE_CONTENT, C_IDLE, C_BDR, 2, 32);

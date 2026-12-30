@@ -85,11 +85,11 @@ def main():
         {'tap': '默认系统'}, {'tap': '点选即保存'}, {'tap': 'macOS'}, {'tap': 'Ubuntu'}, {'tap': 'Android'},
         dict(welcome_installed, installed=dict(welcome_installed['installed'], boot=dict(boot, default='android', saved=True))),
         {'tap': '已保存'}, {'tap': '立即重启'},
-        welcome_installed, {'tap': '检查新版本'},
+        welcome_installed, {'tap': '更换网络或代理'}, welcome_installed, {'tap': '检查新版本'},
         *(step for m, label in zip(checks, ('正在检查新版本…', '当前已是最新版本 (2.0.0)',
                                             '无法检查更新：<urlopen error [Errno 101] Network unreachable>'))
           for step in (m, {'tap': label})),
-        {'tap': '重装 macOS'},
+        {'tap': '更换网络或代理'}, {'tap': '重装 macOS'},
         first['layouts'], {'tap': 'Android + Ubuntu + macOS'}, {'tap': 'English · US'}, {'tap': '继续'},
         {'tap': '调整大小'}, {'press': [214, 620]}, {'move': [888, 900]}, {'release': 1}, {'tap': '120 GB'}, {'tap': '117 GB'},
         # Continue does nothing while the number is out of range.
@@ -142,7 +142,7 @@ def main():
     want = [
         {'action': 'lang', 'value': 'en'}, {'action': 'lang', 'value': 'zh'}, {'action': 'mode', 'value': 'install'},
         {'action': 'default_system', 'value': 'linux'}, {'action': 'default_system', 'value': 'android'}, {'action': 'reboot'},
-        {'action': 'check_update'},
+        {'action': 'change_network'}, {'action': 'check_update'}, {'action': 'change_network'},
         {'action': 'mode', 'value': 'reinstall-macos'},
         *({'action': 'layout', 'id': 'android-linux-macos', 'region': 'en_US', 'sizes': {'android': android, 'linux': linux}}
           for android, linux in ((16, 221), (120, 99), (120, 274))), {'action': 'back'},
@@ -162,6 +162,7 @@ def main():
         error = dict(screen='error', reason='gpt', step=private, detail=private, log=private, tail=[private])
         sequence = [
             {'touch': 0}, {'fallback': 1}, welcome_installed, {'tap': '检查新版本'},
+            checks[-1], backward, activate,
             first['confirm'], {'tap': '触控不可用 · Touch unavailable'}, activate,
             dict(screen='read_only', reason='cow'), {'tap': '系统更新尚未合并 (COW)'},
             error, {'tap': '受保护分区不匹配 (GPT)'}, activate, forward, activate,
@@ -172,7 +173,7 @@ def main():
         data = ''.join(json.dumps(item) + '\n' for item in sequence)
         run = subprocess.run(command, input=data, text=True, capture_output=True, timeout=30)
         assert run.returncode == 0 and [json.loads(line)['action'] for line in run.stdout.splitlines()] == [
-            'check_update', 'back', 'poweroff', 'back', 'back'], (run.stdout, run.stderr)
+            'check_update', 'change_network', 'back', 'poweroff', 'back', 'back'], (run.stdout, run.stderr)
         run = subprocess.run(command, input=json.dumps(error) + '\n' + json.dumps({'tap': private}) + '\n',
                              text=True, capture_output=True, timeout=30)
         assert run.returncode == 3 and 'no label' in run.stderr, run.stderr
