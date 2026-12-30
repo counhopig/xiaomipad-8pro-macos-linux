@@ -14,7 +14,8 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 CONFORMANCE = HERE.parent
-SOURCES = sorted([*(CONFORMANCE / 'cases').glob('*.mm'), *(CONFORMANCE.parents[2] / 'userland/bench/metal').glob('*.mm')])
+GPU = CONFORMANCE / 'Gpu.mm'
+SOURCES = sorted([GPU, *(CONFORMANCE / 'cases').glob('*.mm'), *(CONFORMANCE.parents[2] / 'userland/bench/metal').glob('*.mm')])
 LITERAL = re.compile(r'(?:joined\(\{((?:\w+, )+)@)?R"metal\((.*?)\)metal"', re.S)            # the last of some that are joined, or alone
 NAMED = re.compile(r'NSString \*const (\w+) = @R"metal\((.*?)\)metal"', re.S)
 # Words a case replaces before it compiles its source, each with what it puts there.
@@ -61,12 +62,14 @@ def problems(clang, prelude, source):
 
 def main():
     clang, *files = sys.argv[1:]
-    prelude = LITERAL.search((CONFORMANCE / 'Gpu.mm').read_text()).group(2)
+    header = LITERAL.search(GPU.read_text())
+    prelude = header.group(2)
     work = []
     for path in [Path(file) for file in files] or SOURCES:
         text = path.read_text()
         named = dict(NAMED.findall(text))
-        for match in LITERAL.finditer(text):
+        start = header.end() if path.resolve() == GPU else 0
+        for match in LITERAL.finditer(text, start):
             line = text.count('\n', 0, match.start()) + 1
             source = ''.join(named[name] for name in re.findall(r'\w+', match.group(1) or '')) + match.group(2)
             work += [(f'{path.name}:{line}', made) for made in variants(source, text)]

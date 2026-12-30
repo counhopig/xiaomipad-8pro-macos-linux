@@ -2,14 +2,19 @@
 // Where the time of Metal work goes, through the public API.
 //
 //   metal-bench [--driver BUNDLE] [submits | encoding | passes | layers | meshes | memory | pipelines]...
+//   metal-bench --compare BEFORE.bundle AFTER.bundle [SECTION]...
 //
 // Without a section all of them run. --driver measures that driver bundle's device, loaded into this program only. A line has a name,
 // the median, the 5th and 95th percentiles and the number of samples. Hold the GPU's clock still for numbers that are compared: the
 // line "clock" times one fixed piece of arithmetic before and after each section, and moves when the clock does.
 //
+// --compare measures two drivers in turns, so that heat and the clock reach both alike, and prints the lines that differ. It exits with 1
+// when one got worse.
+//
 // Metal has no way to ask for the time of one render pass on a device without stage counters. "passes" therefore times command buffers
 // of one and of five equal passes: each of the other four costs a quarter of the difference.
 #import "MetalDevice.h"
+#include "Compare.h"
 #import <IOSurface/IOSurface.h>
 
 #include <algorithm>
@@ -27,6 +32,7 @@ namespace {
 
 id<MTLDevice> device;
 id<MTLCommandQueue> queue;
+bool plain;                                              // for compare(): the form that Compare.h reads
 
 [[noreturn]] void quit(NSString *what, NSError *error = nil) {
     fprintf(stderr, "%s: %s\n", what.UTF8String, error.localizedDescription.UTF8String ?: "no reason given");
@@ -51,7 +57,8 @@ public:
     }
     double median() { return at(0.5); }
     void print(const std::string &name, double unit, const char *symbol) {
-        printf("%-58s %10.2f %s   %10.2f %10.2f   n %zu\n", name.c_str(), median() * unit, symbol, at(0.05) * unit, at(0.95) * unit, values.size());
+        if (plain) printf("%s\t%.9g\t%s\n", name.c_str(), median() * unit, symbol);
+        else printf("%-58s %10.2f %s   %10.2f %10.2f   n %zu\n", name.c_str(), median() * unit, symbol, at(0.05) * unit, at(0.95) * unit, values.size());
         fflush(stdout);
     }
 
@@ -757,6 +764,7 @@ void pipelinesHereAndElsewhere(const char *program, NSString *driver) {
     std::string again = std::to_string(seed);
     std::vector<const char *> arguments = {program};
     if (driver) arguments.insert(arguments.end(), {"--driver", driver.UTF8String});
+    if (plain) arguments.push_back("--plain");
     arguments.insert(arguments.end(), {"--seed", again.c_str(), nullptr});
     pid_t process;
     int status, error = posix_spawn(&process, program, nullptr, nullptr, const_cast<char **>(arguments.data()), environ);
@@ -764,18 +772,51 @@ void pipelinesHereAndElsewhere(const char *program, NSString *driver) {
     manyPipelines(seed + 20);                                                 // behind those of pipelines()
 }
 
+// ---- compare
+
+int compare(NSArray<NSString *> *drivers, NSArray<NSString *> *sections) {
+    Comparison comparison;
+    for (int turn = 0; turn < 2 * Comparison::Runs; turn++) {
+        const int which = (turn + 1) / 2 % 2;              // before, after, after, before, ...
+        NSTask *task = [NSTask new];
+        task.executableURL = NSBundle.mainBundle.executableURL;
+        task.arguments = [@[@"--plain", @"--driver", drivers[which]] arrayByAddingObjectsFromArray:sections];
+        NSPipe *output = [NSPipe pipe];
+        task.standardOutput = output;
+        NSError *error;
+        if (![task launchAndReturnError:&error]) quit(@"metal-bench", error);
+        NSData *printed = [output.fileHandleForReading readDataToEndOfFile];
+        [task waitUntilExit];
+        if (task.terminationStatus) quit([NSString stringWithFormat:@"the run with %@ failed", drivers[which]]);
+        comparison.add(which, std::string(static_cast<const char *>(printed.bytes), printed.length));
+        fprintf(stderr, "run %d of %d\n", turn + 1, 2 * Comparison::Runs);
+    }
+    const auto result = comparison.result();
+    printf("%-58s %10s %10s\n%s", "medians of the runs (their range)", "before", "after", result.text.c_str());
+    if (!result.complete) quit(@"not every run has every line");
+    return result.worse != 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     @autoreleasepool {
         NSString *driver;
+        NSMutableArray<NSString *> *compared = [NSMutableArray new];
         std::vector<std::string> sections;
         const char *seed = nullptr;
         for (int i = 1; i < argc; i++) {
             std::string argument = argv[i];
             if (argument == "--driver" && i + 1 < argc) driver = @(argv[++i]);
+            else if (argument == "--compare" && i + 2 < argc) [compared addObjectsFromArray:@[@(argv[i + 1]), @(argv[i + 2])]], i += 2;
+            else if (argument == "--plain") plain = true;
             else if (argument == "--seed" && i + 1 < argc) seed = argv[++i];
             else sections.push_back(argument);
+        }
+        if (compared.count) {
+            NSMutableArray<NSString *> *names = [NSMutableArray new];
+            for (const std::string &section : sections) [names addObject:@(section.c_str())];
+            return compare(compared, names);
         }
         NSString *problem;
         device = openMetalDevice(driver, &problem);
@@ -787,7 +828,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (sections.empty()) sections = {"submits", "encoding", "passes", "layers", "meshes", "memory", "pipelines"};
-        printf("device %s\n%-58s %10s      %10s %10s\n", device.name.UTF8String, "", "median", "5%", "95%");
+        if (!plain) printf("device %s\n%-58s %10s      %10s %10s\n", device.name.UTF8String, "", "median", "5%", "95%");
         for (const std::string &section : sections) {
             clockCheck();
             if (section == "submits") submits();

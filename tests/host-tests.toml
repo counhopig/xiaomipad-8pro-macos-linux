@@ -1719,9 +1719,18 @@ c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-
 "$OUT/expect"
 c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/metal/conformance/host/test_runner.cpp tests/metal/conformance/Runner.cpp -o "$OUT/runner"
 "$OUT/runner"
+PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/conformance/host/test_check_shaders.py
 if command -v clang++ >/dev/null 2>&1; then
   PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/conformance/host/check_shaders.py clang++
 fi
+'''
+
+[[test]]
+name = "metal-compare"
+paths = ["userland/bench/metal/", "tests/metal/compare.cpp"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/metal/compare.cpp -o "$OUT/t"
+"$OUT/t"
 '''
 
 [[test]]
