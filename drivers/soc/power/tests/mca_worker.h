@@ -19,6 +19,8 @@ static constexpr unsigned pdUp = 0x1fffffff;
 static struct Runtime {
     struct Service { template<class T> void setProperty(const char *, T) {} } *service = nullptr;
     McaTicket ticket{};
+    bool shutdownPending = false, verifyVbus = false;
+    uint64_t releasedAt = 0;
     bool up = true, joined = true, running = true, pumpBusy = false, supervised = false;
     bool sleepHandover = false, sleepAllowCharge = false, wakeReset = false;
     unsigned lock = 0, channel = 0, count = 0, events = 7, epoch = 1, controls = 0, dropped = 0;
@@ -56,8 +58,18 @@ static void IOLockWakeup(unsigned, bool *, bool) {}
 static void IOLog(const char *, ...) {}
 static void signal() {}
 static constexpr int kMillisecondScale = 1, THREAD_UNINT = 0, THREAD_TIMED_OUT = 1, kOSBooleanTrue = 1;
-static void clock_interval_to_deadline(unsigned, int, uint64_t *deadline) { *deadline = 0; }
-static int IOLockSleepDeadline(unsigned, bool *, uint64_t, int) { return THREAD_TIMED_OUT; }
+static unsigned waitBudget;
+static void clock_interval_to_deadline(unsigned ms, int, uint64_t *deadline) { *deadline = waitBudget = ms; }
+static void (*onWait)();
+static int IOLockSleepDeadline(unsigned lock, bool *, uint64_t deadline, int) {
+    if (!onWait) return THREAD_TIMED_OUT;
+    assert(deadline == 10000);
+    IOLockUnlock(lock);
+    onWait();
+    onWait = nullptr;
+    IOLockLock(lock);
+    return 0;
+}
 
 static uint8_t packet[276];
 static bool deferCheck;
@@ -587,6 +599,89 @@ static void sleepSourceChanges() {
     }
 }
 
+static void raisePps() {
+    reset();
+    control.syncAfterPump(500);
+    decision = {"pps-ask", 2500, 0, true};
+    decision.askHvKind = HvKind::Pps;
+    decision.ppsWord = encodePpsWord(9000, 2150);
+    exchange(kPropPps, decision.ppsWord);
+    control.confirmHv(nowMs);
+}
+
+enum class Release { Voltage, Disconnect, Source, Timeout };
+template<Release outcome> static void pendingLowerAck() {
+    // LowerHv is already in flight when shutdown starts. Dispatch its ACK
+    // before the first worker pass that sees pdStop.
+    raisePps();
+    decision.fault = true;
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    exchange(kPropIcl, 100, false, true);
+    submit(kPropPdFixed, 5000);
+    assert(control.isHvOwned() && !runtime.pumpBusy);
+    Runtime::Service service;
+    runtime.service = &service;
+    onWait = [] {
+        respond(5000);
+        assert(!control.isHvOwned() && !serviceControl(nowMs, true));
+        assert(runtime.shutdownPending && runtime.verifyVbus && runtime.releasedAt == nowMs);
+        shutdownVoltageLocked(nowMs, 5000000);
+        shutdownVoltageLocked(nowMs + 1, 9000000);
+        assert(runtime.shutdownPending);
+        if (outcome == Release::Voltage) {
+            shutdownVoltageLocked(nowMs + 2, 5000000);
+        } else if (outcome != Release::Timeout) {
+            auto &c = session.contract;
+            c.connected = outcome == Release::Source;
+            c.sink = 0;
+            c.notify_pending = 1;
+            assert(!serviceControl(nowMs, true) && runtime.shutdownPending);
+            c.notify_pending = 0;
+            c.updated_ms = ++nowMs;
+            assert(!serviceControl(nowMs, true) && !runtime.shutdownPending);
+        }
+    };
+    assert(quiesceMca(Quiesce::Shutdown) == (outcome != Release::Timeout));
+    assert(!onWait && !runtime.shutdownPending);
+    chargeConfig.setPdStop(false);
+}
+
+static void shutdownSession() {
+    pendingLowerAck<Release::Voltage>();
+    pendingLowerAck<Release::Disconnect>();
+    pendingLowerAck<Release::Source>();
+    pendingLowerAck<Release::Timeout>();
+
+    raisePps();
+    chargeConfig.setPdStop(true);
+    runtime.shutdownPending = true;
+    beginQuiesceLocked(true);
+    exchange(kPropIcl, 500, false, true);
+    exchange(kPropIcl, 100);
+    exchange(kPropIcl, 100, false, true);
+    exchange(kPropPdFixed, 5000);
+    assert(!serviceControl(nowMs, true) && !runtime.supervised && !control.dirty());
+    assert(runtime.shutdownPending && runtime.releasedAt == nowMs);
+    shutdownVoltageLocked(nowMs, 5000000);
+    shutdownVoltageLocked(nowMs + 1, 9000000);
+    shutdownVoltageLocked(nowMs + 2, 0);
+    assert(runtime.shutdownPending);
+    shutdownVoltageLocked(nowMs + 3, 5000000);
+    assert(!runtime.shutdownPending);
+    assert(!serviceControl(nowMs + 1000, true) && !pbat_le32(packet));
+    chargeConfig.setPdStop(false);
+
+    // A stale unsupervised snapshot cannot satisfy a new shutdown request.
+    reset();
+    Runtime::Service service;
+    runtime.service = &service;
+    assert(!quiesceMca(Quiesce::Shutdown));
+    assert(waitBudget == 10000 && chargeConfig.snapshot().pdStop && !runtime.shutdownPending);
+    assert(!runtime.running && !runtime.sleepHandover);
+    chargeConfig.setPdStop(false);
+}
+
 static void bypassFailures() {
     // Replay the stale mixed grants seen at the floor and immediately after
     // PPS settles. A NACK must consume the grant even inside transition grace.
@@ -630,7 +725,7 @@ static void bypassFailures() {
         assert(!serviceControl(nowMs, true) && !runtime.sleepHandover && !runtime.supervised);
         assert(control.sleepPlan().faultWithdraw && !control.sleepFaulted());
         assert(!control.dirty() && control.expected() == 100);
-        assert(quiesceMca(true));
+        assert(quiesceMca(Quiesce::Remove));
     }
 }
 

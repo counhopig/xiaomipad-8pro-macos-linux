@@ -133,6 +133,10 @@ struct Sim {
 };
 
 int main() {
+    { // Shutdown gives the contract back and prevents renegotiation.
+        Sim d; d.raise(); const size_t at = d.mark(); d.f.stop = true; d.run(30000, 1000);
+        assert(d.find(Pdo, 5000, at) >= 0 && d.find(Pdo, 9000, at) < 0 && !d.m.supply.raisedPath());
+    }
     { // Property 6 may report SDP; property 7 says PD_SDP and UCSI has a fixed 9 V object.
         Sim s; s.tick();
         const int fv = s.find(Fv, 4490), limit = s.find(Icl, 500000), pdo = s.find(Pdo, 9000);

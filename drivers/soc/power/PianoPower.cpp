@@ -70,6 +70,8 @@ struct Runtime {
     McaTicket ticket;
     uint32_t events, controls, permitEpoch, permitPd, unsentRaise;
     bool joined, running, supervised, pumpBusy;
+    bool shutdownPending, verifyVbus;
+    uint64_t releasedAt;
     bool sleepHandover, sleepAllowCharge, wakeReset;
     uint32_t sleepIclMa, sleepFccMa, sleepEvent;
     uint64_t resumeAt;
@@ -222,22 +224,6 @@ static ChargeRequestSnapshot readChargeRequest() {
     const ChargeRequestSnapshot snap = chargeConfig.snapshot();
     IOLockUnlock(lock);
     return snap;
-}
-static void setPdStopFlag(bool stop) {
-    IOLock *lock = loadRuntimeLock();
-    if (!lock) {
-        chargeConfig.setPdStop(stop);
-        return;
-    }
-    IOLockLock(lock);
-    if (chargeConfig.setPdStop(stop)) {
-#if PIANO_POWER_USE_BQ27Z561
-        ++runtime.events;
-        ++runtime.controls;
-#endif
-        signal();
-    }
-    IOLockUnlock(lock);
 }
 static bool setSmcChargeLimit(unsigned percent, uint8_t flags) {
     if (!sm8750power::validSmcChargeLimit(percent)) return false;
@@ -1148,6 +1134,9 @@ static const McaReadings *takeBusInput(PbmState &b, InputStatus &input, Sm8750Ch
     const bool attemptedReview = busInput.inReview();
     uint64_t issued;
     bool complete = busInput.take(b, input, sample, now, runtime.dropped, stable, &m, &issued);
+    if (complete && runtime.shutdownPending && !sample.notify_pending && !sample.connector_event &&
+        !sample.quarantined && sm8750_contract_status_fresh(&sample, now))
+        shutdownVoltageLocked(issued, m.uv);
     const uint32_t lost = runtime.dropped;
     IOLockUnlock(runtime.lock);
     const bool allowed = reviewing();
@@ -1838,7 +1827,7 @@ static void worker(void *, wait_result_t) {
         if (dropped) number("DroppedMessages", dropped);
     }
 }
-// Default 2000 ms matches quiesceMca(true)'s shutdown budget in McaWorker.inc.
+// Default 2000 ms matches the driver removal budget in McaWorker.inc.
 static bool waitForWorkerExitLocked(IOLock *lock, unsigned timeoutMs = 2000) {
     uint64_t deadline;
     clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
@@ -1867,6 +1856,8 @@ static bool start(IOService *service) {
     runtime.ticket = {};
     runtime.events = runtime.controls = runtime.permitEpoch = runtime.permitPd = runtime.unsentRaise = 0;
     runtime.joined = runtime.running = runtime.supervised = runtime.pumpBusy = false;
+    runtime.shutdownPending = runtime.verifyVbus = false;
+    runtime.releasedAt = 0;
     runtime.sleepHandover = runtime.sleepAllowCharge = runtime.wakeReset = false;
     runtime.sleepIclMa = runtime.sleepFccMa = 0;
     runtime.resumeAt = 0;
@@ -2006,7 +1997,7 @@ static void stopRuntime() {
     IOLockUnlock(lock);
 #if PIANO_POWER_USE_BQ27Z561
     if (plan.runQuiesce) {
-        quiesceMca(true);
+        quiesceMca(Quiesce::Remove);
         if (active()) {
             IOLockLock(lock);
             const bool joined = runtime.joined;
@@ -2060,7 +2051,7 @@ public:
 #if PIANO_POWER_USE_BQ27Z561
     IOReturn setPowerState(unsigned long state, IOService *) override {
         if (pianopower::active()) {
-            if (state == sm8750power::kOff && !pianopower::quiesceMca(false))
+            if (state == sm8750power::kOff && !pianopower::quiesceMca(pianopower::Quiesce::Sleep))
                 sm8750power::cancelSystemSleep("PianoPower","input limit restoration unconfirmed");
             if (state == sm8750power::kOn) {
                 IOLock *lock = pianopower::loadRuntimeLock();
@@ -2084,8 +2075,7 @@ public:
         return sm8750power::kAckNow;
     }
     void systemWillShutdown(IOOptionBits specifier) override {
-        pianopower::setPdStopFlag(true);
-        pianopower::quiesceMca(true);
+        pianopower::quiesceMca(pianopower::Quiesce::Shutdown);
         IOService::systemWillShutdown(specifier);
     }
 #endif

@@ -96,3 +96,9 @@ pin for wire facts only: the packed 16-byte capability, seven-bit connector
 count, optional PDO-query support, status bit offsets, and command ACK before
 local capability validation. Implementation and synthetic fixtures are original
 project code, copyright Leo Zhang, BSD-2-Clause-Patent.
+
+Shutdown and restart adapt yzddmr6/onepluspad-2pro-macos (BSD-2-Clause-Patent)
+34fcef158ed23570b7c8761306ffc762e99ab07e to the single PianoPower MCA worker.
+The worker checks the stopped session and fresh sink VBUS after voltage
+handback. The source-role RDO check and its test come from the same repository,
+806807bac5cf358ffb999017d699f15f761264f5.

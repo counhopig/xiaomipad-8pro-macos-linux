@@ -28,7 +28,7 @@ struct StopPlan {
 // - snapshotLock and runtime.lock are NEVER freed once exposed to cross-driver readers
 //   (Sm8750UsbcObservation, PumpLink, PenLink, AppleSMCBridge) or ADSP callbacks (link/receive).
 // - stop() clears snapshotLock so new external readers immediately bail out, leaves the worker
-//   running while quiesceMca(true) completes withdrawal, then requests worker exit and waits
+//   running while quiesceMca(Quiesce::Remove) completes withdrawal, then requests worker exit and waits
 //   for workerExited before clearing runtime.service and balancing service->release().
 // - If waiting for worker exit times out, stop() marks deferredFinalize() and leaves
 //   runtime.service and the retain held to avoid UAF; the exiting worker (or a later stop()
