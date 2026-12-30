@@ -2410,6 +2410,11 @@ paths = ["tools/check-docs.py", "tests/tools/test_check_docs.py"]
 run = "python3 -m unittest tests/tools/test_check_docs.py"
 
 [[test]]
+name = "qdcm-to-icc"
+paths = ["tools/qdcm-to-icc.py", "tests/tools/test_qdcm_to_icc.py"]
+run = "python3 -m unittest tests/tools/test_qdcm_to_icc.py"
+
+[[test]]
 name = "tools-piano-doctor"
 paths = ["tools/piano-doctor.py", "tests/tools/test_piano_doctor.py", "tools/build-support/preflight.py"]
 run = "python3 -m unittest tests/tools/test_piano_doctor.py"
