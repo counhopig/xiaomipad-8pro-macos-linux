@@ -62,7 +62,7 @@ struct PianoBtHciShim {
   size_t deferredReplyLen = 0;
 
   struct RxFramer {
-    uint8_t hdr[13] = {};   // through Link_Type in H4 Connection Complete
+    uint8_t hdr[14] = {};   // through SCO packet count in Read Buffer Size CC
     uint8_t leMeta[16] = {};
     size_t pos = 0;
     size_t total = 0;
@@ -82,6 +82,84 @@ struct PianoBtHciShim {
   bool hasLeFeatures = false;
   uint8_t leFeatures[8] = {};
   uint8_t scoMtu = 0;
+  uint16_t scoCapacity = 0;
+
+  // UART worker only. WCN7860 stalled after four unanswered writes (mccding #32).
+  // Prime at most one frame and keep up to three on the host. Each
+  // complete RX packet permits one more write, never bank ticks across silence.
+  struct Voice {
+    static constexpr unsigned depth = 3;
+    static constexpr uint64_t lifetimeUs = 40000;  // mccding commit 886b670e5f, ScoStats::kStartupWaitUs
+    struct Packet {
+      uint64_t expires;
+      uint8_t data[4 + 255];  // H4 indicator, handle, one-byte length, payload
+    } packets[depth];
+    unsigned head = 0, count = 0;
+    uint16_t handle = 0;
+    bool active = false, cvsd = false, ready = false;
+    bool predatesLink = false;
+
+    void clear()
+    {
+      count = head = 0;
+      active = cvsd = ready = predatesLink = false;
+    }
+    void pop()
+    {
+      head = (head + 1) % depth;
+      --count;
+    }
+    void enqueue(const uint8_t *frame, uint64_t now)
+    {
+      if (count == depth) pop();  // Prefer current audio to delayed speech.
+      auto &packet = packets[(head + count++) % depth];
+      packet.expires = now + lifetimeUs;
+      for (unsigned i = 0; i < 4u + frame[3]; ++i) packet.data[i] = frame[i];
+    }
+  } voices[3]{};  // Bound storage even if a controller reports excess links.
+  bool sawVoiceLink = false;
+
+  Voice *findVoice(uint16_t handle)
+  {
+    for (auto &v : voices)
+      if (v.active && v.handle == handle) return &v;
+    return nullptr;
+  }
+
+  void closeVoice(uint16_t handle)
+  {
+    if (auto *v = findVoice(handle)) v->clear();
+    // Keep H4 aligned by draining only the old payload still on the tty.
+    if (txHave >= 4 && txBuf[0] == 3 && le16(txBuf + 1) == handle) {
+      txDiscard = txNeed - txHave;
+      txHave = txNeed = 0;
+      txReady = false;
+    }
+  }
+
+  void connectVoice(uint16_t handle, bool cvsd)
+  {
+    closeVoice(handle);
+    sawVoiceLink = true;
+    for (auto &v : voices) {
+      if (v.active) continue;
+      v.handle = handle;
+      v.active = true;
+      v.cvsd = cvsd;
+      v.ready = cvsd && scoCapacity > 1;
+      // For a split header the handle may still be unknown. Reject this
+      // frame only if it resolves to a link created after it started.
+      v.predatesLink = txHave && txBuf[0] == 3;
+      return;
+    }
+  }
+
+  static bool cvsdRate(const uint8_t *p)
+  {
+    return le16(p) == 8000 && !le16(p + 2) && le16(p + 4) == 8000 && !le16(p + 6);
+  }
+
+
   static constexpr uint16_t kNoHandle = 0xffffu;
   // Bound classic ACL tracking like the LE table. An untracked peer defaults to narrowband.
   struct ClassicAcl {
@@ -188,6 +266,7 @@ struct PianoBtHciShim {
       for (size_t i = 0; i < replyHoldLen; ++i) (void)filterRxByte(rxFramer, replyHold[i]);
       replyHoldLen = 0;
     }
+    for (auto &v : voices) v.clear();
     rxFramer.legacySco = 0;
     txHave = 0;
     txNeed = 0;
@@ -219,7 +298,9 @@ struct PianoBtHciShim {
     hasLeFeatures = false;
     for (size_t i = 0; i < sizeof(leFeatures); ++i) leFeatures[i] = 0;
     for (auto &acl : classicAcls) acl = ClassicAcl{};
+    for (auto &v : voices) v.clear();
     rxFramer.legacySco = 0;
+    scoCapacity = 0;
     scoMtu = 0;
     advSetRandomMask = 0;
     advSetCreatedMask = 0;
@@ -432,8 +513,13 @@ struct PianoBtHciShim {
   }
   uint32_t replyWaitUs(uint64_t now) const
   {
-    if (!(translationSent() && !translationReceived) && !awaitingRecovery()) return 0;
-    return now < replyDeadlineUs ? uint32_t(replyDeadlineUs - now) : 1u;
+    const bool reply = (translationSent() && !translationReceived) || awaitingRecovery();
+    if (reply && now >= replyDeadlineUs) return 1u;
+    uint64_t deadline = reply ? replyDeadlineUs : 0;
+    for (const auto &v : voices)
+      if (v.count && (!deadline || v.packets[v.head].expires < deadline)) deadline = v.packets[v.head].expires;
+    if (!deadline) return 0;
+    return now < deadline ? uint32_t(deadline - now) : 1u;
   }
 
   bool expireReply(uint64_t now)
@@ -461,6 +547,8 @@ struct PianoBtHciShim {
   bool translating() const { return scanTrans != ScanTrans::Idle || advRandTrans != AdvRandTrans::Idle; }
   bool txPending() const
   {
+    for (const auto &v : voices)
+      if (v.count) return true;
     return txReady || txHave || txDiscard || synthTxLen || heldLen || translating();
   }
   bool hostBlocked() const
@@ -470,7 +558,9 @@ struct PianoBtHciShim {
   bool hasTxWork(bool hostQueued = false) const
   {
     const bool held = heldLen && !fencedOpcode() && !txHave && !txDiscard;
-    return txReady || synthTxLen != 0 || ((scanHeld || held || hostQueued) && !hostBlocked());
+    bool speech = false;
+    for (const auto &v : voices) speech |= v.ready && v.count && !txHave && !txDiscard;
+    return txReady || synthTxLen != 0 || ((speech || scanHeld || held || hostQueued) && !hostBlocked());
   }
   bool canDrainRx() const { return rxLen && rxFramer.pos == 0; }
   bool hasDrainableRx() const
@@ -533,7 +623,10 @@ struct PianoBtHciShim {
     switch (f[10] & 0x03u) {                // Air_Coding_Format
     case 0x00u:
       if (wideBand) coding = {0x05u, 0x04u, 32000u};
-      else coding = {0x02u, 0x04u, 16000u};
+      else {
+        if (le16(f + 10) != 0x0060 || !cvsdRate(f)) return;
+        coding = {0x02u, 0x04u, 16000u};
+      }
       break;
     case 0x03u:
       if (!accept && wideBand) coding = {0x05u, 0x04u, 32000u};
@@ -574,30 +667,19 @@ struct PianoBtHciShim {
   }
 
   // Linux include/net/bluetooth/hci.h struct hci_cp_enhanced_setup_sync_conn (0x043d, 59 B, base=0)
-  // and hci_cp_enhanced_accept_sync_conn (0x043e, 63 B, base=4): force non-HCI/non-test data paths
-  // to 0x00 (HCI Transport) and clear PCM/transport-unit fields per BT Core Spec Vol 4 Part E 7.1.45-7.1.46.
+  // and hci_cp_enhanced_accept_sync_conn (0x043e, 63 B, base=4).
+  // Core Vol 4 Part E 7.1.45-46. Preserve the signed PCM representation.
   static void forceHciScoPath(uint8_t *p, size_t base)
   {
-    const size_t inPath = base + 50u, outPath = base + 51u;
-    const size_t inUnit = base + 52u, outUnit = base + 53u;
-    const size_t inFmt = base + 46u, outFmt = base + 47u;
-    const size_t inMsb = base + 48u, outMsb = base + 49u;
-    if (p[inPath] != 0x00u && p[inPath] != 0xffu) {
-      p[inPath] = 0x00u;
-      p[inUnit] = 0x00u;
-      p[inFmt] = 0x00u;
-      p[inMsb] = 0x00u;
-    } else if (p[inPath] == 0x00u && p[inUnit] != 0x00u) {
-      p[inUnit] = 0x00u;
+    p += base;
+    if (!cvsdRate(p + 2) || p[10] != 2 || p[15] != 2) return;
+    for (unsigned dir = 0; dir < 2; ++dir) {
+      const auto *rate = p + 24 + 4 * dir;
+      if (le16(rate) != 16000 || le16(rate + 2) || p[32 + 5 * dir] != 4 ||
+          le16(p + 42 + 2 * dir) != 16 || p[46 + dir] != 2 || p[50 + dir] == 0xff) return;
     }
-    if (p[outPath] != 0x00u && p[outPath] != 0xffu) {
-      p[outPath] = 0x00u;
-      p[outUnit] = 0x00u;
-      p[outFmt] = 0x00u;
-      p[outMsb] = 0x00u;
-    } else if (p[outPath] == 0x00u && p[outUnit] != 0x00u) {
-      p[outUnit] = 0x00u;
-    }
+    p[50] = p[51] = 0;  // HCI
+    p[52] = p[53] = 0;  // no external transport unit
   }
 
   // Offsets from Linux piano-v0.12.2 include/net/bluetooth/hci.h:
@@ -866,8 +948,6 @@ struct PianoBtHciShim {
       }
     } else if (f.patchCmdMask && f.pos == 25) {
       b = uint8_t(b | 0x0cu);
-    } else if (f.watchBufSize && f.pos == 9 && self) {
-      self->scoMtu = b;
     }
 
     if (f.hdr[0] == 0x04u && f.hdr[1] == 0x3eu && f.pos >= 3u) {
@@ -883,6 +963,14 @@ struct PianoBtHciShim {
 
     ++f.pos;
     if (f.pos >= f.total) {
+      if (self && f.watchBufSize && f.total == 14) {
+        self->scoMtu = f.hdr[9];
+        self->scoCapacity = le16(f.hdr + 12);
+      }
+      if (self && f.hdr[0] == 3 && f.hdr[3] && (!self->scoMtu || f.hdr[3] <= self->scoMtu)) {
+        auto *v = self->findVoice(le16(f.hdr + 1));
+        if (v && v->cvsd) v->ready = true;
+      }
       // Core Spec Vol 4 Part E 7.7.3 and 7.7.5. Commit only complete, successful events.
       if (self && f.hdr[0] == 0x04u && f.total >= 7u && f.hdr[3] == 0x00u) {
         const uint16_t handle = uint16_t(f.hdr[4] | (f.hdr[5] & 0x0fu) << 8);
@@ -890,6 +978,9 @@ struct PianoBtHciShim {
           self->connectClassicAcl(handle, f.hdr + 6);
         else if (f.hdr[1] == 0x05u && f.total == 7u) {
           if (auto *acl = self->findClassicAcl(handle)) *acl = ClassicAcl{};
+          self->closeVoice(handle);
+        } else if (f.hdr[1] == 0x2c && f.total == 20 && (f.hdr[12] == 0 || f.hdr[12] == 2)) {
+          self->connectVoice(handle, b == 2);  // Synchronous Connection Complete, last byte Air_Mode
         }
       }
       if (f.watchLeFeat && self && f.total == 15u) {
@@ -1441,6 +1532,8 @@ struct PianoBtHciShim {
   template <class Take>
   int pullFrame(Take &&take, uint64_t now = 0)
   {
+    for (auto &v : voices)
+      while (v.count && now >= v.packets[v.head].expires) v.pop();
     if (txReady) return 1;
     if (synthTxLen > 0) {
       for (size_t i = 0; i < synthTxLen; ++i) txBuf[i] = synthTxBuf[i];
@@ -1464,11 +1557,23 @@ struct PianoBtHciShim {
         txHave = txNeed = heldLen;
         heldLen = 0;
       }
+      for (auto &voice : voices) {
+        if (txHave || !voice.count || !voice.ready) continue;
+        const auto *frame = voice.packets[voice.head].data;
+        txHave = txNeed = 4u + frame[3];
+        for (size_t i = 0; i < txHave; ++i) txBuf[i] = frame[i];
+        voice.pop();
+        voice.ready = false;
+        txReady = true;
+        return 1;
+      }
       if (txHave == 0) {
         uint8_t type = 0;
         if (!take(&type, 1u)) return 0;
         const size_t hdr = headerSize(type);
         if (!hdr) continue;  // Drop unknown H4 indicator instead of forwarding to WCN7860.
+        if (type == 3)
+          for (auto &v : voices) v.predatesLink = false;
         txBuf[0] = type;
         txHave = 1;
         txNeed = hdr;
@@ -1558,7 +1663,18 @@ struct PianoBtHciShim {
           txBuf[2] = uint8_t(txBuf[2] & ~0x30u);
           ++leAclPbFixed;
         }
-      } else if (txBuf[0] == 0x03u && (txBuf[3] == 0u || (scoMtu != 0u && txBuf[3] > scoMtu))) {
+      } else if (txBuf[0] == 0x03u) {
+        if (txBuf[3] && (!scoMtu || txBuf[3] <= scoMtu)) {
+          auto *v = findVoice(le16(txBuf + 1));
+          // Preserve raw passthrough until the first synchronous event.
+          // Once tracking links, never pass closed or untracked handles.
+          if (!sawVoiceLink || (v && !v->predatesLink && !v->cvsd)) {
+            txReady = true;
+            return 1;
+          }
+          if (v && !v->predatesLink && v->cvsd) v->enqueue(txBuf, now);
+        }
+        // Keep draining the tty so ACL and Disconnect can pass waiting speech.
         txHave = 0;
         txNeed = 0;
         continue;

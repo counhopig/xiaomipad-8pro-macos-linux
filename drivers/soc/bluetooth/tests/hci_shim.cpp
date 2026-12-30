@@ -397,6 +397,117 @@ static void testOversizedUnknownDropAndA2dpReassembly()
   assert((toCtrl[1] == std::vector<uint8_t>{0x01, 0x03, 0x0c, 0x00}));
 }
 
+static void testCvsdCadence()
+{
+  PianoBtHciShim shim;
+  shim.resetController();
+  Fifo in;
+  uint64_t now = 100;
+  auto rx = [&](std::initializer_list<uint8_t> bytes) {
+    assert(shim.forwardRealRx(bytes.begin(), bytes.size(), [](const uint8_t *, size_t n) { return n; }) == bytes.size());
+  };
+  auto pull = [&] {
+    std::vector<uint8_t> sent;
+    if (shim.pullFrame([&](uint8_t *p, uint32_t n) { return in.take(p, n); }, now) == 1) {
+      sent.assign(shim.txBuf, shim.txBuf + shim.txHave);
+      shim.consumeForwarded(now);
+    }
+    return sent;
+  };
+  auto connect = [&] { rx({4, 0x2c, 17, 0, 7, 0, 1, 2, 3, 4, 5, 6, 2, 6, 0, 30, 0, 30, 0, 2}); };
+  auto tick = [&] { rx({3, 7, 0, 1, 9}); };
+  auto voice = [&](uint8_t seq) { in.push({3, 7, 0, 1, seq}); };
+  rx({4, 0x0e, 11, 1, 5, 0x10, 0, 0xfd, 3, 60, 8, 0, 4, 0});
+  connect();
+  for (uint8_t i = 1; i <= 6; ++i) voice(i);
+  in.push({2, 8, 0, 1, 0, 0xaa});
+  in.push({1, 5, 4, 3, 7, 0, 0x13});
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 1}));
+  assert(pull() == std::vector<uint8_t>({2, 8, 0, 1, 0, 0xaa}));
+  assert(pull() == std::vector<uint8_t>({1, 5, 4, 3, 7, 0, 0x13}));
+  rx({3, 8, 0, 1, 1, 3, 7, 0, 0, 3, 7, 0, 1});
+  assert(pull().empty());
+  rx({9});
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 4}));
+  assert(pull().empty());
+  tick();
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 5}));
+  assert(shim.replyWaitUs(now) == 40000 && !shim.hasTxWork());
+  now += 50000;
+  tick();
+  assert(pull().empty() && !shim.txPending());
+  tick();
+  tick();
+  voice(7);
+  voice(8);
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 7}));
+  assert(pull().empty());
+  rx({4, 5, 4, 0, 7, 0, 0x13});
+  voice(8);
+  assert(pull().empty() && !shim.txPending());
+  connect();
+  assert(pull().empty());
+  // Reuse the handle during both a split header and a split payload.
+  in.push({3, 7});
+  assert(pull().empty());
+  rx({4, 5, 4, 0, 7, 0, 0x13});
+  connect();
+  in.push({0, 1, 98});
+  assert(pull().empty());
+  in.push({3, 7, 0, 1});
+  assert(pull().empty());
+  rx({4, 5, 4, 0, 7, 0, 0x13});
+  connect();
+  in.push({99});
+  assert(pull().empty());
+  rx({4, 0x2c, 17, 0, 8, 0, 1, 2, 3, 4, 5, 6, 2, 6, 0, 30, 0, 30, 0, 3});
+  for (uint8_t i = 1; i <= 6; ++i) voice(i);
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 1}));
+  in.push({3, 8, 0, 1, 42});
+  assert(pull() == std::vector<uint8_t>({3, 8, 0, 1, 42}));
+  rx({3, 8, 0, 1, 9});
+  assert(pull().empty());
+  tick();
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 4}));
+  rx({4, 5, 4, 0, 8, 0, 0x13});
+  assert(pull().empty());
+  // A second CVSD link has its own startup allowance and receive ticks.
+  rx({4, 0x2c, 17, 0, 8, 0, 1, 2, 3, 4, 5, 6, 2, 6, 0, 30, 0, 30, 0, 2});
+  in.push({3, 8, 0, 1, 43, 3, 8, 0, 1, 44});
+  assert(pull() == std::vector<uint8_t>({3, 8, 0, 1, 43}));
+  assert(pull().empty());
+  rx({3, 8, 0, 1, 9});
+  assert(pull() == std::vector<uint8_t>({3, 8, 0, 1, 44}));
+  tick();
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 5}));
+  connect();
+  voice(9);
+  voice(10);
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 9}));
+  in.push({1, 3, 0x0c, 0});
+  assert(pull() == std::vector<uint8_t>({1, 3, 0x0c, 0}));
+  assert(!shim.txPending());
+  shim.resetController();
+  rx({4, 0x0e, 11, 1, 5, 0x10, 0, 0xfd, 3, 60, 8, 0, 1, 0});
+  connect();
+  voice(11);
+  assert(pull().empty());
+  in.push({1, 5, 0x20, 6, 1, 2, 3, 4, 5, 6});
+  assert(pull().size() == 10 && !shim.confirmedRandomAddress);
+  rx({4, 0x0e, 4, 1, 5, 0x20, 0});
+  assert(shim.confirmedRandomAddress);
+  tick();
+  assert(pull() == std::vector<uint8_t>({3, 7, 0, 1, 11}));
+  voice(12);
+  assert(pull().empty());
+  shim.resetSession();
+  assert(!shim.txPending());
+  rx({4, 0x2c, 17, 0, 7, 0, 1, 2, 3, 4, 5, 6, 2, 6, 0, 30, 0, 30, 0, 3});
+  voice(13);
+  voice(14);
+  assert(pull().size() == 5 && pull().size() == 5);  // transparent stays outside CVSD pacing
+}
+
 static void testHfpScoVscRoutingAndFraming()
 {
   PianoBtHciShim shim;
@@ -444,7 +555,7 @@ static void testHfpScoVscRoutingAndFraming()
   for (size_t i = 0; i < 6u; ++i) assert(toHost[i * 7u + 6u] == expSt[i]);
 
   // 3. Enhanced_Setup_Synchronous_Connection (0x043d, 59 B) and Enhanced_Accept (0x043e, 63 B):
-  // rewrite Broadcom PCM data path (0x01) -> 0x00 (HCI) and zero PCM/transport-unit bytes while preserving mSBC coding.
+  // leave transparent and mixed Audio Test paths untouched.
   std::vector<uint8_t> setup(4 + 59, 0x00);
   setup[0] = 0x01; setup[1] = 0x3d; setup[2] = 0x04; setup[3] = 59;
   setup[4 + 10] = 0x03;  // tx_coding_format.id = Transparent (mSBC)
@@ -453,26 +564,21 @@ static void testHfpScoVscRoutingAndFraming()
   setup[4 + 37] = 0x03;  // out_coding_format.id = Transparent
   setup[4 + 46] = 0x02; setup[4 + 47] = 0x02;  // PCM data format
   setup[4 + 48] = 0x03; setup[4 + 49] = 0x03;  // PCM MSB pos
-  setup[4 + 50] = 0x01; setup[4 + 51] = 0x01;  // in/out_data_path = PCM -> must become 0x00
+  setup[4 + 50] = 0x01; setup[4 + 51] = 0x01;  // in/out_data_path = PCM
   setup[4 + 52] = 0x10; setup[4 + 53] = 0x10;  // transport unit size -> must become 0x00
   setup[4 + 54] = 0x0d; setup[4 + 58] = 0x02;  // max_latency=13 ms, retrans_effort=2 (preserved)
 
   std::vector<uint8_t> accept(4 + 63, 0x00);
   accept[0] = 0x01; accept[1] = 0x3e; accept[2] = 0x04; accept[3] = 63;
   accept[4 + 14] = 0x02;  // CVSD
-  accept[4 + 54] = 0x02; accept[4 + 55] = 0xff;  // in=vendor(->0x00), out=0xff Audio Test (preserved)
+  accept[4 + 54] = 0x02; accept[4 + 55] = 0xff;  // in=vendor, out=0xff Audio Test (preserved)
   accept[4 + 56] = 0x08; accept[4 + 57] = 0x08;
 
   txIn.push(setup.data(), setup.size());
   txIn.push(accept.data(), accept.size());
   drainAllTx(shim, txIn, toCtrl, toHost);
   assert(toCtrl.size() == 2);
-  assert(toCtrl[0][4 + 10] == 0x03 && toCtrl[0][4 + 15] == 0x03 && toCtrl[0][4 + 32] == 0x03 && toCtrl[0][4 + 37] == 0x03);
-  assert(toCtrl[0][4 + 46] == 0x00 && toCtrl[0][4 + 47] == 0x00 && toCtrl[0][4 + 48] == 0x00 && toCtrl[0][4 + 49] == 0x00);
-  assert(toCtrl[0][4 + 50] == 0x00 && toCtrl[0][4 + 51] == 0x00 && toCtrl[0][4 + 52] == 0x00 && toCtrl[0][4 + 53] == 0x00);
-  assert(toCtrl[0][4 + 54] == 0x0d && toCtrl[0][4 + 58] == 0x02);
-  assert(toCtrl[1][4 + 14] == 0x02 && toCtrl[1][4 + 54] == 0x00 && toCtrl[1][4 + 56] == 0x00);
-  assert(toCtrl[1][4 + 55] == 0xff && toCtrl[1][4 + 57] == 0x08);
+  assert(toCtrl[0] == setup && toCtrl[1] == accept);
 
   // 4. Read_Buffer_Size (0x1005) RX learns SCO MTU (60 B); H4 0x03 TX drops empty/oversized frames cleanly,
   // forwards valid 60 B eSCO frames intact, and RX 0x03 passes through RxFramer without corruption.
@@ -568,6 +674,29 @@ static void testVoiceLinkCommands()
   // CVSD, or transparent for 0x0063, until macOS enables wide-band speech on the link; then mSBC there and only there.
   assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x02, 0x04, 16000));
   assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x03, 0x03, 8000));
+  for (unsigned offset : {6u, 10u, 16u}) {
+    auto unsupported = setup(3, 0x60);
+    ++unsupported[offset];
+    assert(send(unsupported) == unsupported);
+  }
+  for (bool accept : {false, true}) {
+    auto expected = enhanced(3, 2, 4, 16000);
+    if (accept) {
+      expected.insert(expected.begin() + 4, 4, 0);
+      expected[1] = 0x3e;
+      expected[3] = 63;
+    }
+    const unsigned start = accept ? 8 : 4;
+    auto pcm = expected;
+    pcm[start + 50] = pcm[start + 51] = 1;
+    pcm[start + 52] = pcm[start + 53] = 16;
+    assert(send(pcm) == expected);
+    for (unsigned offset : {2u, 6u, 10u, 15u, 24u, 28u, 32u, 37u, 42u, 44u}) {
+      auto unsupported = pcm;
+      ++unsupported[start + offset];
+      assert(send(unsupported) == unsupported);
+    }
+  }
   wbs(1, 0x03);
   assert(send(setup(0x03, 0x60)) == enhanced(0x03, 0x05, 0x04, 32000));
   assert(send(setup(0x03, 0x63)) == enhanced(0x03, 0x05, 0x04, 32000));
@@ -2499,6 +2628,7 @@ int main()
   testLeRandomAddressCompletion();
   testLeOwnAddressSanitization();
   testOversizedUnknownDropAndA2dpReassembly();
+  testCvsdCadence();
   testHfpScoVscRoutingAndFraming();
   testVoiceLinkCommands();
   testLeAclPacketBoundarySanitization();
