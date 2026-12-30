@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "PianoBtHciShim.h"
+#include "PianoBtUartIrq.h"
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -177,6 +178,9 @@ static void testLeOwnAddressSanitization()
   assert(toCtrl[4][4 + 12] == 0x02);
   assert(toCtrl[5][4 + 1] == 0x00);
   toCtrl.clear();
+  const uint8_t enabled[] = {4, 14, 4, 1, 0x0c, 0x20, 0};
+  assert(shim.forwardRealRx(enabled, sizeof enabled, [](const uint8_t *, size_t n) { return n; }) == sizeof enabled);
+  assert(shim.leScanActive);
   // Retire the direct scan parameters before the later ordinary Reset.
   const uint8_t scanReply[] = {4, 14, 4, 1, 0x41, 0x20, 0x12};
   assert(shim.forwardRealRx(scanReply, sizeof scanReply, [](const uint8_t *, size_t n) { return n; }) == sizeof scanReply);
@@ -1494,6 +1498,55 @@ static void checkReplyBehindAcl(BacklogCase mode, bool address, bool cs, size_t 
   assert(f.shim.advSetRandAppliedMask == (address && (late || !cs) ? 4 : 0));
 }
 
+static void testHeldScan()
+{
+  for (bool queued : {false, true}) {
+    TimeoutFixture f;
+    f.shim.leScanActive = true;
+    f.direct(false);
+    f.send(0x42);
+    f.scan();
+    if (queued) f.in.push({1, 3, 0x0c, 0});
+    assert(!f.pull() && f.shim.txPending() && !f.shim.hasTxWork(queued));
+    assert(f.shim.replyWaitUs(0) == PianoBtHciShim::kReplyTimeoutUs);
+    const uint8_t refused[] = {4, 14, 4, 1, 0x42, 0x20, 0x0c};
+    sm8750bt::PianoBtWakeGate gate;
+    const auto noop = [] {};
+    const auto yes = [] { return true; };
+    const auto no = [] { return false; };
+    assert(gate.waitIfIdle(!f.shim.hasTxWork(queued), gate.load(), false, yes, no, yes, noop,
+                           [&] { gate.kick(noop); }, noop, noop, noop));
+    assert(gate.load() == 1);
+    f.receive(refused, 6);
+    assert(!f.shim.hasTxWork(queued));
+    f.receive(refused + 6, 1);
+    assert(f.shim.leScanActive && f.shim.hasTxWork(queued));
+    f.send(0x42);
+  }
+  TimeoutFixture timeout;
+  timeout.direct(false);
+  timeout.send(0x42);
+  timeout.scan();
+  assert(!timeout.pull() && timeout.shim.expireReply(PianoBtHciShim::kReplyTimeoutUs));
+  assert(timeout.shim.recoveryFailed());
+
+  for (uint8_t op : {0x0b, 0x0c, 0x41, 0x42, 0x35}) {
+    unsigned logged = 0;
+    auto log = [&](uint16_t opcode, uint8_t status) {
+      assert(opcode == (0x2000u | op) && status == 0x0c);
+      ++logged;
+    };
+    uint8_t cc[] = {14, 4, 1, op, 0x20, 0x0c};
+    const uint8_t cs[] = {15, 4, 0x0c, 1, op, 0x20};
+    PianoBtHciShim::logScanRefusal(cc, sizeof cc, log);
+    PianoBtHciShim::logScanRefusal(cs, sizeof cs, log);
+    PianoBtHciShim::logScanRefusal(cc, sizeof cc - 1, log);
+    cc[5] = 0;
+    PianoBtHciShim::logScanRefusal(cc, sizeof cc, log);
+    assert(logged == (op == 0x35 ? 0u : 2u));
+  }
+}
+
 static void testRepliesBehindAcl()
 {
   for (auto mode : {BacklogCase::Active, BacklogCase::LateTranslation, BacklogCase::LateDirect})
@@ -1507,7 +1560,10 @@ static void testRepliesBehindAcl()
   TimeoutFixture f;
   f.direct(false);
   f.send(0x42);
-  f.start(false);
+  // Inject the overlapping wire state directly. Normal pulls now serialize these two commands.
+  const uint8_t params[] = {1, 2, 1, 0, 1, 0, 0, 0, 0};
+  f.shim.startBcmScanTranslation(params);
+  f.send(0x42);
   const uint8_t cc[] = {14, 4, 1, 0x42, 0x20, 0};
   f.shim.observeControllerEvent(cc, sizeof cc);
   assert(f.shim.replyWaitUs(f.end - 1) == 1);
@@ -2375,6 +2431,7 @@ int main()
   testMissingScanReply();
   testParameterBacklog();
   testDirectParameterHandoff();
+  testHeldScan();
   testRepliesBehindAcl();
   testLateTranslatedReplies();
   testTimeoutWithFullRx();

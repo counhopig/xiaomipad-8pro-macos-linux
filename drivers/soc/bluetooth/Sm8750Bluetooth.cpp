@@ -865,6 +865,7 @@ class Sm8750Bluetooth : public IOService {
   int fBootError = EAGAIN;
   IOService *fRadio = nullptr;
   uint64_t fNextStats = 0;
+  uint32_t fScanRefusals = 0;
   uint64_t fTxPackets = 0, fRxPackets = 0, fCompletions = 0, fLeReports = 0, fShimRxDelivered = 0;
   // The LE link's events (bt-lemask1): connections (LE [Enhanced] Connection Complete), Data Length Change, PHY Update Complete,
   // Disconnection Complete; the first few are logged with status/handle/reason only (never an address).
@@ -1290,6 +1291,13 @@ bool Sm8750Bluetooth::pump()
         }
         if (type == kH4Event && bytes >= 3 && packet[0] == 0x3e && (packet[2] == 2 || packet[2] == 0x0d)) ++fLeReports;
         if (type == kH4Event) {
+          if (fScanRefusals < 64) {
+            PianoBtHciShim::logScanRefusal(packet, bytes, [&](uint16_t op, uint8_t status) {
+              ++fScanRefusals;
+              note("bt-path1: the controller refused scan command %04x: status %02x, %s before it", op, status,
+                   fShim->leScanActive ? "scanning" : "not scanning");
+            });
+          }
           fShim->observeControllerEvent(packet, bytes);
           linkEvent(packet, bytes);
         }

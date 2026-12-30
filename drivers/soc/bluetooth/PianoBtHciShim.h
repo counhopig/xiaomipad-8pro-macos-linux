@@ -144,6 +144,22 @@ struct PianoBtHciShim {
   enum class ScanTrans : uint8_t { Idle = 0, WaitDisable, WaitParams, WaitFinalEnable };
   ScanTrans scanTrans = ScanTrans::Idle;
   bool leScanActive = false;
+  bool scanHeld = false;  // complete command in txBuf behind a direct scan enable
+
+  static bool scanEnable(uint16_t op) { return op == 0x200cu || op == 0x2042u; }
+
+  // Bluetooth Core Vol 4 Part E 7.8.10-11 and 7.8.64-65.
+  template <class Log>
+  static void logScanRefusal(const uint8_t *ev, size_t len, Log log)
+  {
+    CommandComplete cc;
+    CommandStatus cs;
+    const bool complete = parseCommandComplete(ev, len, cc) && cc.retLen == 1;
+    if (!complete && !parseCommandStatus(ev, len, cs)) return;
+    const uint16_t op = complete ? cc.opcode : cs.opcode;
+    const uint8_t status = complete ? cc.ret[0] : cs.status;
+    if (status && (scanEnable(op) || op == 0x200bu || op == 0x2041u)) log(op, status);
+  }
   uint16_t scanReplyOpcode = 0xfdd0u;
   uint8_t scanReplySub2 = 0x01u;
   uint8_t scanTargetEnable = 0;
@@ -175,6 +191,7 @@ struct PianoBtHciShim {
     txDiscard = 0;
     txReady = false;
     heldLen = 0;
+    scanHeld = false;
     rxHead = 0;
     rxLen = deferredReplyLen = 0;
     scanTrans = ScanTrans::Idle;
@@ -292,14 +309,21 @@ struct PianoBtHciShim {
     size_t pending = 0;
     size_t received = 0;  // complete at UART, still pending ordered consumption
     bool orphaned = false;
+    bool enable = false;  // requested state for a direct LE scan enable
   };
   // All physical targets of expectedReplyOpcode(). Advertising parameters
   // for handles outside our cache pass through without a translation.
-  DirectReplies directCommands[5] = {{0x2041}, {0x2042}, {0x2035}, {0x2036}, {0x207f}};
+  DirectReplies directCommands[6] = {{0x200c}, {0x2041}, {0x2042}, {0x2035}, {0x2036}, {0x207f}};
   DirectReplies *directReplies(uint16_t opcode)
   {
     for (auto &d : directCommands)
       if (d.opcode == opcode) return &d;
+    return nullptr;
+  }
+  const DirectReplies *pendingScan() const
+  {
+    for (const auto &d : directCommands)
+      if (scanEnable(d.opcode) && d.pending && !d.orphaned) return &d;
     return nullptr;
   }
   bool directPending() const
@@ -392,6 +416,10 @@ struct PianoBtHciShim {
   bool recoveryFailed() const { return recovery == Recovery::Failed; }
   bool awaitingRecovery() const
   {
+    if (scanHeld) {
+      const auto *d = pendingScan();
+      return d && !d->received;
+    }
     if (recovery == Recovery::WaitReset) return true;
     if (recovery != Recovery::WaitLate || !heldLen || txReady) return false;
     for (const auto &d : directCommands)
@@ -433,12 +461,12 @@ struct PianoBtHciShim {
   }
   bool hostBlocked() const
   {
-    return translating() || resetPending() || recoveryFailed() || deferredReplyLen;
+    return (scanHeld && pendingScan()) || translating() || resetPending() || recoveryFailed() || deferredReplyLen;
   }
   bool hasTxWork(bool hostQueued = false) const
   {
     const bool held = heldLen && !fencedOpcode() && !txHave && !txDiscard;
-    return txReady || synthTxLen != 0 || ((held || hostQueued) && !hostBlocked());
+    return txReady || synthTxLen != 0 || ((scanHeld || held || hostQueued) && !hostBlocked());
   }
   bool canDrainRx() const { return rxLen && rxFramer.pos == 0; }
   bool hasDrainableRx() const
@@ -643,7 +671,6 @@ struct PianoBtHciShim {
     } else if (opcode == 0x200cu && plen == 2u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 1u) params[1] = 1u;
-      leScanActive = (params[0] != 0u);
     } else if (opcode == 0x200du && plen == 25u) {
       stripRandomOwnAddr(params[12], hasRandomAddress);
     } else if ((opcode == 0x2036u && plen == 25u) || (opcode == 0x207fu && plen == 27u)) {
@@ -666,7 +693,6 @@ struct PianoBtHciShim {
     } else if (opcode == 0x2042u && plen == 6u) {
       if (params[0] > 1u) params[0] = 1u;
       if (params[1] > 2u) params[1] = 1u;
-      leScanActive = (params[0] != 0u);
     } else if (opcode == 0x2043u && plen >= 10u) {
       stripRandomOwnAddr(params[1], hasRandomAddress);
     }
@@ -1099,6 +1125,7 @@ struct PianoBtHciShim {
     // command can reuse an orphaned opcode until its last reply drains.
     DirectReplies *direct = directReplies(opcode);
     if (direct && direct->pending) {
+      if (scanEnable(opcode) && !isCmdStatus && !replyHold[6]) leScanActive = direct->enable;
       --direct->pending;
       if (direct->received) --direct->received;
       if (!direct->orphaned) return;
@@ -1408,6 +1435,7 @@ struct PianoBtHciShim {
       return 1;
     }
     if (hostBlocked()) return 0;
+    scanHeld = false;
     for (;;) {
       while (txDiscard > 0) {
         const uint32_t want = txDiscard < kTxBufBytes ? uint32_t(txDiscard) : uint32_t(kTxBufBytes);
@@ -1461,10 +1489,19 @@ struct PianoBtHciShim {
             continue;
           }
         }
+        // Preserve the recovery path above, where a Reset must be able to pass a stale retry.
+        const bool srsScan = opcode == 0xfdd0u && ((txBuf[3] == 11 && txBuf[5] == 1) ||
+                             (txBuf[3] >= 20 && txBuf[5] == 0x39)) && txBuf[4] == 4;
+        const bool bcmScan = opcode == 0xfe29u && txBuf[3] == 9;
+        if ((srsScan || bcmScan || scanEnable(opcode)) && pendingScan()) {
+          scanHeld = true;
+          replyDeadlineUs = now + kReplyTimeoutUs;
+          return 0;
+        }
         if (opcode == 0xfdd0u && tryStartSrsScanTranslation(txBuf + 4, txBuf[3])) {
           return 1;
         }
-        if (opcode == 0xfe29u && txBuf[3] == 9u) {
+        if (bcmScan) {
           startBcmScanTranslation(txBuf + 4);
           return 1;
         }
@@ -1521,7 +1558,10 @@ struct PianoBtHciShim {
       translationReceived = false;
       replyDeadlineUs = now + kReplyTimeoutUs;
     } else if (txBuf[0] == kH4Command) {
-      if (DirectReplies *direct = directReplies(le16(txBuf + 1))) ++direct->pending;
+      if (DirectReplies *direct = directReplies(le16(txBuf + 1))) {
+        ++direct->pending;
+        if (scanEnable(direct->opcode)) direct->enable = txHave > 4 && txBuf[4] != 0;
+      }
     }
     if (txHave == 4 && txBuf[0] == 1 && txBuf[1] == 3 && txBuf[2] == 0x0c && !txBuf[3]) {
       if (pendingResets() == size_t(-1)) {
