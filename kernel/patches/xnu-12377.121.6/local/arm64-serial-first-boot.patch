@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yzddmr6 <46088090+yzddmr6@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 16:51:07 +0800
+Subject: [PATCH] arm64: start the CPUs one at a time
+
+Adapted from yzddmr6/onepluspad-2pro-macos@d6047cebe0 (APSL-2.0).
+Keep cluster_powerdown_lock across the secondary wait, as in the scheduler's
+powered-core update. Concurrent CPU registration can otherwise issue a second
+CPU_ON while the first caller waits. The target signals completion under
+processor_start_state_lock without taking the cluster mutex.
+
+diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
+--- a/osfmk/kern/processor.c
++++ b/osfmk/kern/processor.c
+@@ -1346,10 +1346,6 @@ processor_boot(
+ 	} else {
+ 		processor->last_startup_reason = REASON_SYSTEM;
+ 
+-		/*
+-		 * We don't wait for startup to finish, so all CPUs can start
+-		 * in parallel.
+-		 */
+ 		processor_dostartup(processor, true);
+ 	}
+ 
+@@ -1357,6 +1353,14 @@ processor_boot(
+ 
+ 	lck_mtx_unlock(&processor_updown_lock);
++
++	/*
++	 * SM8750 firmware can lose the first suspend wakeup when CPU
++	 * power-ons overlap. Serialize secondary first boots only.
++	 */
++	if (processor != master_processor) {
++		processor_wait_for_start(processor, PROCESSOR_FIRST_BOOT);
++	}
+ 	lck_mtx_unlock(&cluster_powerdown_lock);
+ }
+ 
+ /*
