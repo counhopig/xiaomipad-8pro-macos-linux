@@ -104,6 +104,33 @@ static void testDecode()
 
 static void testDebounce()
 {
+  {   // Power is held at boot. Volume down bounces across both edges of volume up.
+    Debounce d;
+    const uint8_t up = kKeyPower | kKeyVolumeUp;
+    CHECK(d.busy() && d.update(true, kKeyPower, 0) == 0);
+    CHECK(d.update(true, kKeyPower, 40) == 0 && d.busy());
+    CHECK(d.update(true, up, 50) == 0);
+    CHECK(d.update(true, kKeysAll, 70) == 0);
+    CHECK(d.update(true, up, 80) == 0);
+    CHECK(d.update(true, up, 90) == kKeyVolumeUp);
+    CHECK(d.update(true, kKeyPower, 100) == kKeyVolumeUp);
+    CHECK(d.update(true, kKeyPower | kKeyVolumeDown, 120) == kKeyVolumeUp);
+    CHECK(d.update(true, kKeyPower, 130) == kKeyVolumeUp);
+    CHECK(d.update(true, kKeyPower, 140) == 0 && d.busy());
+    CHECK(d.update(false, kKeysAll, 150) == 0 && d.busy());
+    CHECK(d.update(false, kKeysAll, 190) == 0 && !d.busy());
+  }
+  {   // A late power press must not extend a volume release or be shortened by it.
+    Debounce d;
+    CHECK(d.update(true, 0, 0) == 0);
+    CHECK(d.update(true, 0, 40) == 0 && !d.busy());
+    CHECK(d.update(true, kKeyVolumeDown, 50) == 0);
+    CHECK(d.update(true, kKeyVolumeDown, 90) == kKeyVolumeDown);
+    CHECK(d.update(true, 0, 100) == kKeyVolumeDown);
+    CHECK(d.update(true, kKeyPower, 120) == kKeyVolumeDown);
+    CHECK(d.update(true, kKeyPower, 140) == 0 && d.busy());
+    CHECK(d.update(true, kKeyPower, 160) == kKeyPower);
+  }
   {   // a press after kDebounceMs of stable samples, a release likewise; a 20 ms bounce changes nothing
     Debounce d;
     uint64_t t = 0;
