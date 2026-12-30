@@ -135,6 +135,10 @@ constexpr uint32_t kMsiSpi = 141;
 constexpr uint32_t kParfIntMsiLines = 0xffu << 23;
 // The vectors, at ath12k's bases (wifi7/pci.c): MHI's from 0 (BHI, then its two event rings), the copy engine, the data path.
 constexpr uint32_t kMsiVectorMhi = 0, kMsiVectorCe = 3, kMsiVectorDp = 8;
+constexpr uint32_t kMsiVectorsWanted = 16, kMsiReceive16 = (1u << kMsiVectorsWanted) - 1;
+constexpr uint32_t kMsiMaskMhi = (1u << kMsiVectorCe) - 1;
+constexpr uint32_t kMsiMaskCe = ((1u << kMsiVectorDp) - 1) & ~kMsiMaskMhi;
+constexpr uint32_t kMsiMaskDp = kMsiReceive16 & ~(kMsiMaskMhi | kMsiMaskCe);
 
 // ---- the WCN7860 PMU's supplies and the PHY's (DT), as RPMh VRM resources (cmd-db name) and the PMIC peripheral behind them ----
 // The PMIC is pmic-id letter - 'a' = SPMI SID (b 1, d 3, f 5, g 6, i 8; PAGANI's PPIDs agree). SMPS n is peripheral page
@@ -336,6 +340,7 @@ constexpr uint32_t kIoWindowClosed = 0x000000f0u, kPrefWindowClosed = 0x0000fff0
 // The MSI capability (PCI): message control in the upper half of +0 (bit 0 enable, 3:1 vectors capable, 6:4 vectors enabled, 7
 // 64-bit addresses, 8 per-vector masking), the address at +4 (+8 the high half when 64-bit), the data at +8 or +0xc, the mask at
 // +0xc or +0x10. Command bit 10 disables INTx, as the host does when it enables MSI.
+constexpr uint32_t kMsiCtlMmcMask = 7u << 1, kMsiCtlMme16 = 4u << 4;
 constexpr uint32_t kMsiCtlEnable = 1u << 0, kMsiCtlMmeMask = 7u << 4, kMsiCtl64 = 1u << 7, kMsiCtlMask = 1u << 8;
 constexpr uint32_t kCommandIntxDisable = 1u << 10;
 // The DesignWare controller's RAS DES event counters (a vendor-specific extended capability, ID 0x000b, whose header at +4 says

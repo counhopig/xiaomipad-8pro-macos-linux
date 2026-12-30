@@ -1,13 +1,46 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Sm8750Wifi's interrupt, the portable part (host tests: tests/irq_host.cpp): the root port's MSI receiver, taken as ath12k
-// takes its one MSI vector (wifi7/pci.c, pci.c ath12k_pci_ext_interrupt_handler and ath12k_pci_ext_grp_napi_poll). The first
-// MSI masks the receiver and wakes the ladder's thread; the thread empties the rings and takes the mask off only before it
-// sleeps. An MSI that comes in between latches in the status and fires as the mask goes.
+// The root port receives both endpoint MSI and direct ring writes. Coalesce data
+// until the ladder sleeps, but leave BHI and both MHI event rings deliverable.
 #pragma once
 #include <stdint.h>
 #include "WifiHw.h"
+#include "WifiPbl.h"
 
 namespace sm8750wifi {
+
+// The RC enable bits are a prerequisite, not evidence of the endpoint's width.
+// Reuse the legacy programmer for both layouts. Change only its final enable
+// write, with base data zero (aligned for 16). Never settle on 2/4/8 vectors.
+template <class Read, class Write>
+inline unsigned negotiateMsi(MsiSetup &m, Read rd, Write wr, uint32_t cap, uint64_t address, uint32_t receive)
+{
+  if (!(receive & 1u)) {
+    renew(m);
+    m.why = "root port cannot receive vector zero";
+    return 0;
+  }
+  bool requested = false;
+  auto program = [&](uint32_t off, uint32_t value) {
+    const uint32_t ctl = value >> 16;
+    const unsigned mmc = (ctl & kMsiCtlMmcMask) >> 1;
+    if (off == cap && (ctl & kMsiCtlEnable) && (mmc == 4 || mmc == 5) &&
+        (receive & kMsiReceive16) == kMsiReceive16) {
+      requested = true;
+      value |= kMsiCtlMme16 << 16;
+    }
+    wr(off, value);
+  };
+  const bool on = msiEnable(m, rd, program, cap, address, kMsiVectorMhi);
+  if (requested && on && (m.ctl & kMsiCtlMmeMask) == kMsiCtlMme16) return kMsiVectorsWanted;
+  if (requested) msiEnable(m, rd, wr, cap, address, kMsiVectorMhi);
+  if (m.enabled && !(m.ctl & kMsiCtlMmeMask)) return 1;
+  if (m.ctl & (kMsiCtlEnable | kMsiCtlMmeMask)) {
+    wr(cap, rd(cap) & ~(kMsiCtlEnable << 16));
+    m.enabled = false;
+    m.why = "MSI readback mismatch";
+  }
+  return 0;
+}
 
 // `io` is {read(off), write(off, value)} on the root port's DBI space. The owner serializes the calls: the interrupt handler
 // runs on another CPU than the ladder's thread, and no register may be touched once the controller has lost its power.
@@ -17,7 +50,7 @@ struct MsiReceiver {
 
   // `address`: where the endpoint is told to write its MSIs. The receiver keeps such a write from the bus.
   template <class Io>
-  void start(const Io &io, uint64_t address)
+  uint32_t start(const Io &io, uint64_t address)
   {
     io.write(kDbiMsiMask, ~0u);
     io.write(kDbiMsiAddrLo, uint32_t(address));
@@ -27,6 +60,7 @@ struct MsiReceiver {
     io.write(kDbiMsiMask, 0);
     masked = false;
     open = true;
+    return io.read(kDbiMsiEnable);
   }
   template <class Io>
   void stop(const Io &io)
@@ -43,16 +77,18 @@ struct MsiReceiver {
   uint32_t take(const Io &io)
   {
     if (!open) return 0;
-    const uint32_t vectors = io.read(kDbiMsiStatus);
+    const uint32_t vectors = io.read(kDbiMsiStatus) & (masked ? kMsiMaskMhi : ~0u);
     if (!vectors) return 0;
-    masked = true;
-    io.write(kDbiMsiMask, ~0u);
+    if (vectors & ~kMsiMaskMhi) {
+      masked = true;
+      io.write(kDbiMsiMask, ~kMsiMaskMhi);
+    }
     io.write(kDbiMsiStatus, vectors);
     (void)io.read(kDbiMsiMask);   // a level line: down before the end of the interrupt
     __atomic_fetch_add(&taken, 1u, __ATOMIC_RELAXED);
-    if (vectors & ((1u << kMsiVectorCe) - 1)) __atomic_fetch_add(&takenMhi, 1u, __ATOMIC_RELAXED);
-    if (vectors & 1u << kMsiVectorCe) __atomic_fetch_add(&takenCe, 1u, __ATOMIC_RELAXED);
-    if (vectors & 1u << kMsiVectorDp) __atomic_fetch_add(&takenDp, 1u, __ATOMIC_RELAXED);
+    if (vectors & kMsiMaskMhi) __atomic_fetch_add(&takenMhi, 1u, __ATOMIC_RELAXED);
+    if (vectors & kMsiMaskCe) __atomic_fetch_add(&takenCe, 1u, __ATOMIC_RELAXED);
+    if (vectors & kMsiMaskDp) __atomic_fetch_add(&takenDp, 1u, __ATOMIC_RELAXED);
     return vectors;
   }
   uint64_t takenCount() const { return __atomic_load_n(&taken, __ATOMIC_RELAXED); }

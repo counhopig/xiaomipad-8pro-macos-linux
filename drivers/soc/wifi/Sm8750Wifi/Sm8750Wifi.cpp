@@ -1818,7 +1818,9 @@ void irqReport(const char *when)
        !gMsiPage ? "missing" : *gMsiPage == kMsiPageFill ? "untouched" : "written: the receiver let an MSI by");
 }
 
-bool irqOpen(const LinkState &link)
+void cachePcieIrq(PostResetLink postReset, unsigned vectors);
+
+bool irqOpen(const LinkState &link, PostResetLink postReset)
 {
   uint64_t bus = 0;
   uint8_t *page = arenaAlloc(gArena, 4096, &bus);
@@ -1830,7 +1832,8 @@ bool irqOpen(const LinkState &link)
   gMsiAddress = bus;
   hwWrite(nullptr, kWinParf, kParfIntAllMask, hwRead(nullptr, kWinParf, kParfIntAllMask) | kParfIntMsiLines,
           "PARF: the MSI lines let through");
-  withMsiReceiver([](MsiReceiver &r) { r.start(DbiIo(), gMsiAddress); });
+  uint32_t receive = 0;
+  withMsiReceiver([&](MsiReceiver &r) { receive = r.start(DbiIo(), bus); });
   if (gMsiLine.up) {
     gMsiLine.enable();
   } else {
@@ -1838,11 +1841,12 @@ bool irqOpen(const LinkState &link)
     note("level 4: interrupts: SPI %u attached: %#x, readback %#x, router %#llx", kMsiSpi, rc, gMsiLine.readback,
          (unsigned long long)gMsiLine.router);
   }
-  const bool on = msiEnable(gMsi, cfgRd, msiWr, link.endpointMsiCap, bus, kMsiVectorMhi);
+  const unsigned vectors = negotiateMsi(gMsi, cfgRd, msiWr, link.endpointMsiCap, bus, gMsiLine.live() ? receive : receive & 1u);
+  cachePcieIrq(postReset, vectors);
   note("level 4: interrupts: the endpoint's MSI: cap %#x control %04x -> %04x (%s addresses), address %08x:%08x data %04x, command "
-       "%08x: %s; PARF's gate %08x",
+       "%08x: %s; vectors=%u rc_enable=%08x; PARF's gate %08x",
        gMsi.cap, gMsi.ctlBefore, gMsi.ctl, gMsi.is64 ? "64-bit" : "32-bit", gMsi.addressHi, gMsi.addressLo, gMsi.data, gMsi.command,
-       on ? "on" : gMsi.why, hwRead(nullptr, kWinParf, kParfIntAllMask));
+       vectors ? "on" : gMsi.why, vectors, receive, hwRead(nullptr, kWinParf, kParfIntAllMask));
   return true;
 }
 
@@ -1872,7 +1876,7 @@ struct WorkPort {
   bool kicked() const { return gWork.now() != seen; }
   void arm() const { withMsiReceiver([](MsiReceiver &r) { r.arm(DbiIo()); }); }
   bool wait(uint32_t ms) const { return gWork.wait(seen, ms); }
-  bool live() const { return gMsiLine.live(); }
+  bool live() const { return gMsi.enabled && gMsiLine.live(); }
   uint64_t interrupts() const { return gMsiReceiver.takenCount(); }
 };
 
@@ -2283,8 +2287,12 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
   // What the chip's own host does before the doorbell (WifiPbl.h, docs §10.23): its power-on reset of the chip, the receive
   // vector block cleared, MSI enabled; the MHI context registers only once the device reports READY (the loop below does that in
   // any case), unless sm8750-wifi-ctxearly=1 asks for the 2026-11-12 order.
+  PostResetLink postReset;
   if (gArgs.socreset) {
     chipPowerOn(boot);
+    if (gWin[kWinDbi].va) postReset = postResetLink(gHw, link.expCap);
+    if (postReset.status)
+      note("level 4: post-reset link status %08x (Gen%u x%u)", postReset.status, postReset.gen(), postReset.width());
     noteIdentity("after the chip's reset", boot);
   } else {
     // The MHI host's own clear of the receive block (its power-on values are undefined) comes before the crash dump's table in
@@ -2292,7 +2300,7 @@ int level4(const LinkState &link, PowerState &power, const Options &opt)
     note("level 4: %u receive vector words cleared (no chip reset: sm8750-wifi-socreset=0)", mhiClearRxVectors(boot));
   }
   rddmSetup(boot);
-  if (!irqOpen(link)) {
+  if (!irqOpen(link, postReset)) {
     note("level 4: no memory for the interrupt");
     safeOff(gHw, power, opt);
     return -12;
@@ -3860,8 +3868,17 @@ PciePmState gPciePm;
 PciePmCounters gPciePmBase, gPciePmDelta;
 uint64_t gPciePmNextMs;
 
-// Max formatted length is ~430 B (cached Level 3 caps, all 32-bit counters at UINT32_MAX, 3-hex-digit offsets) + NUL.
-constexpr size_t kPciePmBufBytes = 512;
+void cachePcieIrq(PostResetLink postReset, unsigned vectors)
+{
+  if (!gPciePmLock) return;
+  IOLockLock(gPciePmLock);
+  gPciePm.postReset = postReset;
+  gPciePm.msiVectors = vectors;
+  IOLockUnlock(gPciePmLock);
+}
+
+// Reserve 64 bytes for MSI and post-reset diagnostics beyond the Level 3 caps and full-width counters.
+constexpr size_t kPciePmBufBytes = 576;
 
 int formatPciePmEnd(char *line, size_t cap, const char *name, const PciePmEnd &e)
 {
@@ -3905,6 +3922,12 @@ int formatPciePm(char *line, size_t cap, const PciePmState &c, const PciePmCount
           ? snprintf(line + n, cap - size_t(n), " delta(l0s=%u l1=%u l1.1=%u l1.2=%u l2=%u)",
                      cnt.cntL0s, cnt.cntL1, cnt.cntL1Sub1, cnt.cntL1Sub2, cnt.cntL2)
           : snprintf(line + n, cap - size_t(n), " delta=na");
+  if (m < 0 || size_t(n + m) >= cap) return m < 0 ? m : n + m;
+  n += m;
+  m = snprintf(line + n, cap - size_t(n), " msi=%u(multi=%u)", c.msiVectors, unsigned(c.msiVectors > 1));
+  if (m < 0 || size_t(n + m) >= cap || !c.postReset.status) return m < 0 ? m : n + m;
+  n += m;
+  m = snprintf(line + n, cap - size_t(n), " post_rst=gen%ux%u", c.postReset.gen(), c.postReset.width());
   return m < 0 ? m : n + m;
 }
 

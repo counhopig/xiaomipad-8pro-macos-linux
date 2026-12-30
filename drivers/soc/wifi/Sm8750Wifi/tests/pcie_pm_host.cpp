@@ -347,10 +347,26 @@ static void testMissingCapabilitiesClearReusedState()
   CHECK(!m.readOffset(kWinCfg, 0x04) && !m.readOffset(kWinCfg, 0x08) && !m.readOffset(kWinCfg, 0x0c));
 }
 
+void testPostResetWidth()
+{
+  RegModel model;
+  for (unsigned cap : {0u, 0x41u, 0xfcu, ~0u}) CHECK(!postResetLink(model.hw(), cap).status);
+  CHECK(model.reads.empty());
+  model.set(kWinDbi, 0x40 + kExpLinkCtlSta, 0x0023abcd);
+  PciePmState cache;
+  cache.postReset = postResetLink(model.hw(), 0x40);
+  model.regs.clear();
+  CHECK(cache.postReset.gen() == 3 && cache.postReset.width() == 2);
+  CHECK(model.reads.size() == 1 && model.writes.empty());
+  model.set(kWinDbi, 0x40 + kExpLinkCtlSta, ~0u);
+  CHECK(!postResetLink(model.hw(), 0x40).status);
+}
+
 }  // namespace
 
 int main()
 {
+  testPostResetWidth();
   testProbeAndLiveSample();
   testInvalidPcieHeaders();
   testPcieCapVersion1SkipsDev2();

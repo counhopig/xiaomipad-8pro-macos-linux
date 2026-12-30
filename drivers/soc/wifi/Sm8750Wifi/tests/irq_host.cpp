@@ -2,6 +2,7 @@
 // Host tests of WifiIrq.h: the MSI receiver against a model of the DesignWare iMSI-RX and its level line, and the ladder's
 // thread's sleep against a chip that writes a ring and then its MSI, from another thread.
 #include "WifiIrq.h"
+#include "WifiPbl.h"
 #include "WifiDeferLog.h"
 #include <atomic>
 #include <chrono>
@@ -267,8 +268,72 @@ static void deferLogIsolation()
   CHECK(__atomic_load_n(&run2.exited, __ATOMIC_ACQUIRE) == 1u);
 }
 
+// Model the endpoint separately from the root port. A rejected MME can read back
+// as a different nonzero width, so falling back must actually reprogram it.
+static void negotiation()
+{
+  auto check = [](unsigned mmc, uint32_t receive, bool reject, unsigned expected, bool wide = true) {
+    uint32_t cfg[64] = {};
+    constexpr unsigned cap = 0x50;
+    cfg[cap / 4] = 5u | ((mmc << 1 | (wide ? kMsiCtl64 : 0u) | kMsiCtlMask) << 16);
+    unsigned attempts = 0;
+    auto rd = [&](unsigned off) { return cfg[off / 4]; };
+    auto wr = [&](unsigned off, uint32_t value) {
+      if (off == cap && (value >> 16 & kMsiCtlMmeMask)) {
+        ++attempts;
+        CHECK((value >> 16 & kMsiCtlMmeMask) == 4u << 4);
+        if (reject) value = (value & ~(kMsiCtlMmeMask << 16)) | (2u << 20);
+      }
+      cfg[off / 4] = value;
+    };
+    MsiSetup m;
+    const uint64_t address = wide ? kPage : 0x1000;
+    unsigned vectors = negotiateMsi(m, rd, wr, cap, address, receive);
+    CHECK(vectors == expected && m.enabled == (expected != 0));
+    if (!expected) { CHECK(m.why && !attempts && !rd(cap + 4)); return; }
+    CHECK(attempts == unsigned(expected == 16 || reject));
+    CHECK((rd(cap) >> 16 & kMsiCtlMmeMask) == (expected == 16 ? 0x40u : 0u));
+    CHECK(m.data == 0 && m.addressLo == uint32_t(address));
+  };
+  check(4, 0xffff, false, 16);
+  check(5, ~0u, false, 16, false);
+  check(4, 0xffff, true, 1);
+  check(4, 0xff7f, false, 1);
+  check(4, 1, false, 1);
+  check(4, 0xfffe, false, 0);
+  for (unsigned mmc : {0u, 1u, 2u, 3u, 6u, 7u}) check(mmc, ~0u, false, 1);
+}
+
+static void storm()
+{
+  Controller c;
+  const Io io{c};
+  MsiReceiver r;
+  r.start(io, kPage);
+  c.msi(kPage, 15);
+  CHECK(r.take(io) == (1u << 15) && r.takenDp == 1);
+  for (unsigned i = 0; i < 1000; ++i) c.msi(kPage, 7);
+  CHECK(!c.line() && !r.take(io));
+  for (unsigned vector : {0u, 1u, 2u}) {
+    c.msi(kPage, vector);
+    CHECK(c.line() && r.take(io) == (1u << vector));
+    CHECK(c.status == (1u << 7) && !c.line());
+  }
+  r.arm(io);
+  CHECK(c.line() && r.take(io) == (1u << 7) && r.takenCe == 1);
+  r.arm(io);
+  c.msi(kPage, 0);
+  CHECK(r.take(io) == 1 && !c.mask);
+  c.msi(kPage, 2);
+  c.msi(kPage, 8);
+  CHECK(r.take(io) == 0x104 && !(c.mask & 7u) && (c.mask & 0x100u));
+  CHECK(r.takenMhi == 5 && r.takenDp == 2);
+}
+
 int main()
 {
+  negotiation();
+  storm();
   receiver();
   sleep();
   ladder();

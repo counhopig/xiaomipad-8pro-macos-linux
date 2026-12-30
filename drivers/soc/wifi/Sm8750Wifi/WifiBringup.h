@@ -848,7 +848,23 @@ struct PciePmEnd {
   uint32_t l1ssCapOff = 0, l1ssCap = 0, l1ssCtl1 = 0, l1ssCtl2 = 0;
 };
 
+struct PostResetLink {
+  uint32_t status = 0;
+  unsigned gen() const { return (status >> 16) & 0xfu; }
+  unsigned width() const { return (status >> 20) & 0x3fu; }
+};
+
+// Only the powered Level 4 reset path may sample DBI. Sysctl gets the copy.
+inline PostResetLink postResetLink(const Hw &hw, uint32_t cap)
+{
+  if (!hw.read || cap < 0x40 || (cap & 3u) || cap > 0x100 - kExpLinkCtlSta - 4) return {};
+  const uint32_t v = detail::rd(hw, kWinDbi, cap + kExpLinkCtlSta);
+  return {v == ~0u ? 0u : v};
+}
+
 struct PciePmState {
+  PostResetLink postReset;
+  unsigned msiVectors = 0;
   bool valid = false;
   PciePmEnd root, endpoint;
   uint32_t parfPmCtrl = 0, parfPmStts = 0;
