@@ -71,6 +71,7 @@ void A830Rings::restart()
     __atomic_store_n(&switching_,0u,__ATOMIC_RELEASE);
     __atomic_store_n(&failed_,false,__ATOMIC_RELEASE);
     __atomic_store_n(&fault_,uint64_t(0),__ATOMIC_RELEASE);
+    pending_=nullptr;
     stopped_=working_=false;waiting_=0;
 }
 
@@ -91,7 +92,7 @@ IOReturn A830Rings::submit(unsigned on,uint32_t context,const GpuIb *ibs,unsigne
     }
     if(count)ring.useContext(context);
     else {packet(A8XX_PM4_CP_NOP,1);words_[words++]=0;}
-    const IOReturn status=ring.submitFramed(words_,words,seq);
+    const IOReturn status=on==Desktop?desktopSubmit(words,seq):ring.submitFramed(words_,words,seq);
     if(!status)RING_TRACE(kPianoTraceGpuSubmit,*seq,context,on);
     return status;
 }
@@ -104,16 +105,52 @@ void A830Rings::enter(unsigned ring,uint64_t used)
     __atomic_store_n(&used_[ring],used>start?used:start,__ATOMIC_RELAXED);
 }
 
+/* GpuDevice::drive pins power and serializes placement with its sleepable device mutex.
+ * Publish and try WPTR together so an interrupt cannot take the first retry. Neither the
+ * completion lock nor the ring spinlock is held while sleeping. */
+IOReturn A830Rings::desktopSubmit(size_t words,uint32_t *seq)
+{
+    int token=0;
+    {
+        GpuHeld held(lock_);
+        if(stopped_ || pending_)return kIOReturnIOError;
+        auto &ring=ring_[Desktop];
+        // Fence zero is reserved, so the predecessor of 1 can be UINT32_MAX or zero.
+        const bool idle=!switching_ && current_==Desktop && ring.lastSubmitted()==ring.completed();
+        if(const IOReturn status=ring.submitFramed(words_,words,seq,false))return status;
+        lookLocked(idle?Pass::First:Pass::Normal,&token);
+        if(!pending_)return failed()?kIOReturnTimeout:kIOReturnSuccess;
+    }
+    // SM8750 GX wake takes about 200 us (#1076). Sleep once before bounded retries.
+    const uint64_t start=GpuNow(),until=start+GpuNsToAbs(140000);
+    if(GpuAssertWait(this,until,false,true)==GpuWaitWaiting)GpuBlock();
+    if(GpuNow()-start<GpuNsToAbs(NativeAdrenoRingWptrDelayUs*1000))GpuDelayUs(NativeAdrenoRingWptrDelayUs);
+    GpuHeld held(lock_);
+    if(pending_!=&token)return kIOReturnIOError; // stop or restart invalidated this generation
+    pending_=nullptr;
+    lookLocked(Pass::Resume);
+    return failed()?kIOReturnTimeout:kIOReturnSuccess;
+}
+
 void A830Rings::look()
 {
     GpuHeld held(lock_);
-    for(unsigned r=0;r<Count;++r)if(const uint32_t fence=completed(r);fence!=traced_[r]) {
+    if(!pending_)lookLocked(Pass::Normal);
+}
+
+void A830Rings::lookLocked(Pass pass,const void *token)
+{
+    if(stopped_)return;
+#ifndef GPU_HOST_TEST
+    if(pianoTraceOn(&piano_trace_gpu))for(unsigned r=0;r<Count;++r)if(const uint32_t fence=completed(r);fence!=traced_[r]) {
         RING_TRACE(kPianoTraceGpuRetire,fence,traced_[r],0);
         traced_[r]=fence;
     }
-    if(stopped_ || (switching_ && !arrived()))return;
+#endif
+    if(switching_ && !arrived())return;
     uint64_t again=0;
-    IOReturn status=ring_[current_].catchUp();
+    IOReturn status=ring_[current_].catchUp(pass);
+    if(status==kIOReturnNotReady && pass==Pass::First) {pending_=token;return;}
     if(!status)if(const unsigned to=turn(&again);to!=current_)status=leave(to);
     if(status) {
         stopped_=true;
@@ -135,7 +172,7 @@ unsigned A830Rings::turn(uint64_t *again)
 {
     const uint64_t now=GpuNow(),ahead=GpuNsToAbs(AheadNs);
     charge(now);
-    const bool desktop=busy(Desktop),here=busy(current_);
+    const bool desktop=current_!=Desktop && busy(Desktop),here=busy(current_);
     working_=current_!=Desktop && here;
     unsigned other=current_;                           /* of the applications' other rings */
     for(unsigned r=1;r<Count;++r)if(r!=current_ && busy(r) && (other==current_ || used_[r]<used_[other]))other=r;

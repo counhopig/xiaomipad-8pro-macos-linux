@@ -74,6 +74,9 @@ enum : uint32_t {
     NativeAdrenoRingFenceBvOffset = 12       /* msm_rbmemptrs.bv_fence */
 };
 class NativeAdrenoRing final {
+public:
+    enum class Pass {Normal,First,Resume};
+private:
     NativeAdrenoRingIo io_{};
     NativeAdrenoRingRegs regs_{};
     NativeAdrenoRingWptrStats wptr_{};
@@ -86,13 +89,13 @@ class NativeAdrenoRing final {
     uint32_t context_=0;
     IOReturn poison();
     IOReturn resetRing();
-    IOReturn writeFencedWord(uint32_t reg,uint32_t value,uint32_t dropped);
+    IOReturn writeFencedWord(uint32_t reg,uint32_t value,uint32_t dropped,Pass pass);
     size_t switchWords(uint32_t *words,size_t at) const;
     /* wait: the fence a context entry waits for. */
     IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t *end);
     IOReturn emitFence(uint32_t at,uint32_t seqno,uint32_t *end);
     IOReturn emitFramedFence(uint32_t at,uint32_t seqno,uint32_t *end);
-    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind);
+    IOReturn submitWords(const uint32_t *words,size_t word_count,uint32_t *fence,int kind,bool notify=true);
 public:
     NativeAdrenoRing()=default;
     NativeAdrenoRing(const NativeAdrenoRing &)=delete;
@@ -109,7 +112,7 @@ public:
     IOReturn submit(const uint32_t *words,size_t word_count,uint32_t *fence);
     /* User command buffers: Linux a7xx_submit() framing (BR/BV threads, CCU invalidates, BV timestamp, BR wait) and, on a
      * context change, the A8XX context entry of a6xx_set_pagetable() with both SRAM init writes and the 0x19F wait. */
-    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence);
+    IOReturn submitFramed(const uint32_t *words,size_t word_count,uint32_t *fence,bool notify=true);
     /* For the user words, in front of an IB that begins a command buffer and is not the first; returns how many words it wrote. */
     size_t between(uint32_t *words) const;
     /* Packets without a timestamp fence (CP_ME_INIT, CP_SET_SECURE_MODE: KGSL/Linux spin on RPTR == WPTR instead). wptr
@@ -122,7 +125,7 @@ public:
     /* A write to registers behind the GMU's AHB fence; dropped: the fence status bit that says it did not arrive. */
     IOReturn writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped);
     /* While the CP runs this ring: its write pointer, unless it has that. */
-    IOReturn catchUp();
+    IOReturn catchUp(Pass pass=Pass::Normal);
     /* The CP is about to take the write pointer from the ring's record. */
     uint32_t give() {return given_=writeIndex();}
     /* The client whose submission comes next; a change of client is a context switch (a6xx_set_pagetable()). */
@@ -134,6 +137,9 @@ public:
     /* The SMMU interrupt may run during attach. The mapping remains bound for the life of the ring. */
     bool attached() const {return __atomic_load_n(&attached_,__ATOMIC_ACQUIRE);}
     bool poisoned() const {return __atomic_load_n(&poisoned_,__ATOMIC_ACQUIRE);}
+#ifdef GPU_HOST_TEST
+    void seedIssuedForTest(uint32_t seq) {issued_=seq;}
+#endif
     uint32_t lastSubmitted() const {return __atomic_load_n(&issued_,__ATOMIC_ACQUIRE);}
     uint32_t completed() const {return __atomic_load_n(&fence_[1],__ATOMIC_ACQUIRE);}
     uint32_t writeIndex() const {return __atomic_load_n(&next_,__ATOMIC_ACQUIRE);}

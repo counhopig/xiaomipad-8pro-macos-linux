@@ -30,7 +30,7 @@ public:
     /* Before every start of the CP: the rings are empty, and it begins with Desktop. */
     void restart();
     /* No register is touched from here to restart(). */
-    void stop() override {GpuHeld held(lock_);stopped_=true;}
+    void stop() override {GpuHeld held(lock_);stopped_=true;pending_=nullptr;}
     /* While the GPU is stopped for a recovery: nothing of what it was doing stays in the records. */
     void wipe();
     /* Any context: ends a switch the CP is done with, gives it what is new in its ring and has it go to another when that one's turn has
@@ -68,12 +68,18 @@ public:
 private:
     struct Record;
     uint32_t words_[GpuMaxIbs*(4+NativeAdrenoRingBetweenWords)]{};
+#ifndef GPU_HOST_TEST
     uint32_t traced_[Count]={};                        /* the fences at the last look, for the trace */
+#endif
     NativeAdrenoRing ring_[Count];
     NativeAdrenoRingIo io_{};
     Record *record_[Count]={};
     uint64_t record_iova_[Count]={},smmu_iova_=0;
+    using Pass=NativeAdrenoRing::Pass;
+    IOReturn desktopSubmit(size_t words,uint32_t *seq);
+    void lookLocked(Pass pass,const void *token=nullptr);
     GpuSpin lock_;
+    const void *pending_=nullptr; // identity of the sleeping submission, under lock_
     uint32_t current_=Desktop,next_=Desktop,switching_=0;   /* under lock_, as all below */
     bool stopped_=false,failed_=false;
     uint64_t fault_=0,leaving_=0;
