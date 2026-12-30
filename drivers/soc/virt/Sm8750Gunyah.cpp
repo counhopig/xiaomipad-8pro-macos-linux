@@ -9,7 +9,8 @@
 #include <IOKit/IOUserClient.h>
 
 #include "GunyahMachine.h"
-#include "Sm8750GunyahClient.h"
+// Type 1 adapts yzddmr6/onepluspad-2pro-macos a54d7fa5 (BSD-2-Clause-Patent).
+#include "Sm8750GunyahNamed.h"
 
 using namespace gunyah;
 
@@ -27,11 +28,18 @@ OSDefineMetaClassAndFinalStructors(Sm8750Gunyah, IOService);
 class Sm8750GunyahClient final : public IOUserClient {
   OSDeclareFinalStructors(Sm8750GunyahClient);
   Machine machine;
+  task_t owner;   // retained only for type 1
+  uint8_t answerBytes[Machine::kVcpus];
+  IOReturn startImage(IOExternalMethodArguments *args);
+  IOReturn namedMethod(uint32_t selector, IOExternalMethodArguments *args);
+  IOReturn trapReject(void *, void *, void *, void *, void *, void *);
+  IOReturn trapRun(void *, void *, void *, void *, void *, void *);
+  IOReturn trapRing(void *, void *, void *, void *, void *, void *);
   IOLock *lock;       // the machine's life cycle
   uint32_t running;   // vCPUs inside run()
   bool stopping, down;
 
-  IOReturn create(uint64_t bytes, uint64_t sharedBytes);
+  IOReturn create(uint64_t bytes, uint64_t sharedOrAddress);
   IOReturn load(uint64_t offset, IOExternalMethodArguments *args);
   IOReturn begin(uint64_t dtbOffset, uint64_t dtbBytes, uint64_t *vcpus);
   IOReturn run(uint64_t index, uint64_t value, uint64_t *out);
@@ -40,6 +48,7 @@ class Sm8750GunyahClient final : public IOUserClient {
 
  public:
   bool initWithTask(task_t task, void *security, UInt32 type, OSDictionary *properties) override;
+  IOExternalTrap *getTargetAndTrapForIndex(IOService **target, UInt32 index) override;
   void free() override;
   IOReturn clientClose() override;
   IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) override;
@@ -75,9 +84,17 @@ IOReturn Sm8750Gunyah::setPowerState(unsigned long state, IOService *)
 
 IOReturn Sm8750Gunyah::newUserClient(task_t task, void *security, UInt32 type, OSDictionary *properties, IOUserClient **handler)
 {
-  if (IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
-  if (type) return kIOReturnUnsupported;
-  Sm8750GunyahClient *client = new Sm8750GunyahClient;
+  if (type == kSm8750GunyahNamedClient) {
+    if (!task || task == kernel_task || task != current_task()) return kIOReturnNotPrivileged;
+    OSObject *value = IOUserClient::copyClientEntitlement(task, "com.apple.security.hypervisor");
+    const bool allowed = value == kOSBooleanTrue;
+    OSSafeReleaseNULL(value);
+    if (!allowed) return kIOReturnNotPrivileged;
+  } else {
+    if (IOUserClient::clientHasPrivilege(security, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) return kIOReturnNotPrivileged;
+    if (type) return kIOReturnUnsupported;
+  }
+  Sm8750GunyahClient *client = new Sm8750GunyahClient();
   if (!client) return kIOReturnNoMemory;
   if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
     client->release();
@@ -97,20 +114,25 @@ bool Sm8750GunyahClient::initWithTask(task_t task, void *security, UInt32 type, 
   if (!IOUserClient::initWithTask(task, security, type, properties)) return false;
   // IOKit's own lock would keep IOServiceClose waiting for a vCPU that only the close wakes.
   setProperty(kIOUserClientDefaultLockingKey, kOSBooleanFalse);
+  if (type == kSm8750GunyahNamedClient) {
+    task_reference(task);
+    owner = task;
+  }
   lock = IOLockAlloc();
   return lock != nullptr;
 }
 
 void Sm8750GunyahClient::free()
 {
+  if (owner) task_deallocate(owner);
   if (lock) IOLockFree(lock);
   IOUserClient::free();
 }
 
-IOReturn Sm8750GunyahClient::create(uint64_t bytes, uint64_t sharedBytes)
+IOReturn Sm8750GunyahClient::create(uint64_t bytes, uint64_t sharedOrAddress)
 {
-  if (machine.guest || down) return kIOReturnBusy;
-  const IOReturn rc = machine.allocate(bytes, sharedBytes);
+  if (machine.guest || machine.named || down) return kIOReturnBusy;
+  const IOReturn rc = owner ? machine.allocateRam(owner, sharedOrAddress, bytes) : machine.allocate(bytes, sharedOrAddress);
   if (rc != kIOReturnSuccess) machine.takeDown();
   return rc;
 }
@@ -157,6 +179,11 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
     out[0] = kSm8750GunyahEventExit;
     return over ? kIOReturnSuccess : kIOReturnBadArgument;
   }
+  // Only a pending MMIO read accepts a nonzero answer. Retry preserves the pending width.
+  if (owner && answerBytes[index] < 8 && (value >> (8 * answerBytes[index]))) {
+    IOLockUnlock(lock);
+    return kIOReturnBadArgument;
+  }
   // Client lock before rm.state, as in halt(). Resume never takes the client lock.
   IOLockLock(rm.state);
   running |= 1u << index;
@@ -196,10 +223,17 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
     }
     resume = 0;
     if (r.x[1] == kMmioRead || r.x[1] == kMmioWrite) {
+      const uint64_t width = r.x[3];
+      if (owner && (!width || width > 8 || (width & (width - 1)) || (r.x[2] & (width - 1)) ||
+                    r.x[2] > UINT64_MAX - width)) {
+        rc = kIOReturnDeviceError;
+        break;
+      }
       out[0] = r.x[1] == kMmioRead ? kSm8750GunyahEventRead : kSm8750GunyahEventWrite;
       out[1] = r.x[2];
       out[2] = r.x[3];
       out[3] = r.x[4];
+      if (owner) out[3] = r.x[1] == kMmioRead ? 0 : out[3] & (UINT64_MAX >> (64 - 8 * width));
       break;
     }
     if (r.x[1] == kReady || r.x[1] == kBlocked) break;
@@ -229,6 +263,16 @@ IOReturn Sm8750GunyahClient::run(uint64_t index, uint64_t value, uint64_t *out)
   IOLockLock(lock);
   if (out[0] == kSm8750GunyahEventNone) out[3] = resume;
   IOLockLock(rm.state);
+  if (owner) {
+    if (out[0] == kSm8750GunyahEventExit) {
+      const auto reason = exitReason(machine.exitType);
+      out[3] = kSm8750GunyahExitFailed;
+      if (!stopping && reason == ExitReason::off) out[3] = kSm8750GunyahExitOff;
+      if (!stopping && reason == ExitReason::reset) out[3] = kSm8750GunyahExitReset;
+    }
+    if (out[0] == kSm8750GunyahEventRead) answerBytes[index] = uint8_t(out[2]);
+    else if (out[0] != kSm8750GunyahEventNone || !resume) answerBytes[index] = 0;
+  }
   running &= ~(1u << index);
   machine.resumeMask = stopping ? 0 : running;
   IOLockUnlock(rm.state);
@@ -269,7 +313,7 @@ IOReturn Sm8750GunyahClient::clientClose()
 // A mapping holds the descriptor, so the pages outlive the machine for as long as a process still sees them.
 IOReturn Sm8750GunyahClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
 {
-  if (type != kSm8750GunyahMemoryShared) return kIOReturnBadArgument;
+  if (owner || type != kSm8750GunyahMemoryShared) return kIOReturnBadArgument;
   IOLockLock(lock);
   if (machine.shared) machine.shared->retain();
   *memory = machine.shared;
@@ -278,9 +322,87 @@ IOReturn Sm8750GunyahClient::clientMemoryForType(UInt32 type, IOOptionBits *opti
   return *memory ? kIOReturnSuccess : kIOReturnNotReady;
 }
 
+IOReturn Sm8750GunyahClient::startImage(IOExternalMethodArguments *args)
+{
+  if (!machine.named || machine.vmid) return kIOReturnNotReady;
+  // Bound descriptor wiring as in a54d7fa5. Padding is not part of the supplied DTB range.
+  const uint64_t bytes = args->structureInputDescriptor->getLength(), unit = SM8750_GUNYAH_CHUNK;
+  const uint64_t offset = args->scalarInput[0], room = args->scalarInput[1];
+  if (bytes > (64u << 20) || !room || offset > bytes || room > bytes - offset) return kIOReturnBadArgument;
+  IOReturn rc = machine.allocateImage((bytes + unit - 1) & ~(unit - 1));
+  if (rc == kIOReturnSuccess) rc = load(0, args);
+  if (rc == kIOReturnSuccess) return begin(offset, room, args->scalarOutput);
+  down = true;
+  machine.takeDown();
+  return rc;
+}
+
+// Type 1 has its own method table. Only Create has the same shape as its legacy namesake.
+IOReturn Sm8750GunyahClient::namedMethod(uint32_t selector, IOExternalMethodArguments *args)
+{
+  if (current_task() != owner) return kIOReturnNotPrivileged;
+  const bool start = selector == kSm8750GunyahNamedStart, stop = selector == kSm8750GunyahNamedStop;
+  const auto *in = args->scalarInput;
+  auto *image = args->structureInputDescriptor;
+  if (selector > kSm8750GunyahNamedStop || args->asyncWakePort || args->asyncReferenceCount || args->structureVariableOutputData ||
+      args->scalarInputCount != (stop ? 0u : 2u) || (!stop && !in) || args->scalarOutputCount != unsigned(start) ||
+      (start && !args->scalarOutput) || args->structureInputSize || bool(image) != start ||
+      args->structureOutputSize || args->structureOutputDescriptor) return kIOReturnBadArgument;
+  if (stop) return halt();
+
+  IOReturn rc = kIOReturnNotReady;
+  IOLockLock(lock);
+  if (!stopping && !down) rc = start ? startImage(args) : create(in[0], in[1]);
+  IOLockUnlock(lock);
+  return rc;
+}
+
+IOReturn Sm8750GunyahClient::trapRun(void *cpu, void *event, void *a, void *b, void *c, void *d)
+{
+  if (!owner || current_task() != owner) return kIOReturnNotPrivileged;
+  const user_addr_t at = user_addr_t(event);
+  Sm8750GunyahEvent e;
+  if (a || b || c || d || !at || at % alignof(Sm8750GunyahEvent) || at > UINT64_MAX - sizeof e ||
+      uint64_t(cpu) >= Machine::kVcpus) return kIOReturnBadArgument;
+  if (copyin(at, &e, sizeof e)) return kIOReturnVMError;
+  uint64_t out[4] = {};
+  const auto rc = run(uint64_t(cpu), e.value, out);
+  if (rc != kIOReturnSuccess) return rc;
+  e = {out[0], out[1], out[2], out[3]};
+  return copyout(&e, at, sizeof e) ? kIOReturnVMError : kIOReturnSuccess;
+}
+
+IOReturn Sm8750GunyahClient::trapRing(void *label, void *a, void *b, void *c, void *d, void *e)
+{
+  if (!owner || current_task() != owner) return kIOReturnNotPrivileged;
+  if (a || b || c || d || e || uint64_t(label) > UINT32_MAX) return kIOReturnBadArgument;
+  IOLockLock(lock);
+  const auto rc = stopping || down || machine.status != kRunning ? kIOReturnNotReady : ring(uint64_t(label));
+  IOLockUnlock(lock);
+  return rc;
+}
+
+IOReturn Sm8750GunyahClient::trapReject(void *, void *, void *, void *, void *, void *)
+{
+  return current_task() != owner ? kIOReturnNotPrivileged : kIOReturnUnsupported;
+}
+
+IOExternalTrap *Sm8750GunyahClient::getTargetAndTrapForIndex(IOService **target, UInt32 index)
+{
+  static IOExternalTrap traps[] = {{nullptr, static_cast<IOTrap>(&Sm8750GunyahClient::trapRun)},
+                                   {nullptr, static_cast<IOTrap>(&Sm8750GunyahClient::trapRing)}};
+  // XNU leaves the result at KERN_SUCCESS for a null trap. Only type 0 has no traps.
+  static IOExternalTrap reject = {nullptr, static_cast<IOTrap>(&Sm8750GunyahClient::trapReject)};
+  if (!owner) return nullptr;
+  *target = this;
+  if (current_task() != owner || index > kSm8750GunyahTrapRing) return &reject;
+  return &traps[index];
+}
+
 IOReturn Sm8750GunyahClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *,
                                             void *)
 {
+  if (owner) return namedMethod(selector, args);
   static constexpr struct {
     uint8_t in, out;
     bool structure;

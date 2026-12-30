@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: BSD-2-Clause-Patent
+# Type 1 ABI and traps adapted from a54d7fa5c46c27998badbf1126104b292f9e1877 (dev 95acd47e0b3eb2ea867c3ed43aecf07456f2a25a).
 # Local changes include the shared SPI ABI, memory ownership policy and probe properties.
 url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
 commit = "952414d4f65267dd4d6f0dd30209111e0e3c50a0"

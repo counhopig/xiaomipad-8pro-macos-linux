@@ -4,7 +4,7 @@
 #include <cstring>
 #include "GunyahAbi.h"
 #include "GunyahMemory.h"
-#include "Sm8750GunyahClient.h"
+#include "Sm8750GunyahNamed.h"
 
 namespace gunyah {
 using IOReturn = int;
@@ -42,7 +42,8 @@ using IOAddressRange = MemEntry;
 static unsigned ports, released, attempts, checks, mappings, flushes;
 static bool collision, pressure, abortRun, fragmented;
 static void *pending;
-static task_t current_task() { return 1; }
+static task_t caller = 1;
+static task_t current_task() { return caller; }
 static int get_task_map(task_t t) { return t; }
 static int mach_make_memory_entry_64(int, uint64_t *, int, int flags, unsigned *port, int)
 {
@@ -78,7 +79,22 @@ static void thread_call_free(void *p) { assert(p && !pending); }
 static void clock_interval_to_deadline(int, int, uint64_t *d) { *d = 1; }
 static void thread_call_enter_delayed(void *p, uint64_t) { assert(!pending); pending = p; }
 
+static bool shortRead;
+static unsigned prepared, copied;
 struct IOBufferMemoryDescriptor {
+  int prepare(int) { ++prepared; return 0; }
+  void complete(int) { assert(prepared); --prepared; }
+  uint64_t readBytes(uint64_t, void *dst, uint64_t n)
+  {
+    memset(dst, 0xaa, n);
+    return shortRead ? n - 1 : n;
+  }
+  uint64_t writeBytes(uint64_t offset, const void *src, uint64_t n)
+  {
+    assert(offset == copied && offset + n <= length && *static_cast<const uint8_t *>(src) == 0xaa);
+    copied += n;
+    return n;
+  }
   uint64_t length = 0;
   static IOBufferMemoryDescriptor *withAddressRanges(MemEntry *list, unsigned count, unsigned, void *)
   {
@@ -113,11 +129,14 @@ static void armcpu_spi_set_enabled(unsigned id, bool on) { assert(locked && (!pa
 static void IOLockLock(int) { assert(!locked); locked = true; }
 static void IOLockUnlock(int) { assert(locked); locked = false; }
 
+static bool clientLocked;
 struct Line {
   unsigned intid;
   bool used, stranded;
   unsigned generation = 0;
-  void kick() { assert(locked && enabled[intid]); ++generation; }
+  unsigned now() const { return generation; }
+  bool wait(unsigned, uint64_t) { return false; }
+  void kick() { assert((locked || clientLocked) && enabled[intid]); ++generation; }
 };
 using IOMemoryDescriptor = IOBufferMemoryDescriptor;
 #include "machine.inc"
@@ -130,6 +149,7 @@ struct Rm {
   uint8_t reply[kMaxReceived];
   size_t replyBytes;
   void received();
+  void follow(Line *) {}
   Line tx, rx, lines[6];
   bool asleep;
   void setAsleep(bool);
@@ -141,6 +161,12 @@ struct Rm {
   int transact(unsigned op, const void *data, size_t bytes, uint32_t *handle = nullptr, size_t = 0)
   {
     ++calls;
+    if (op == kVmAllocVmid) { *handle = 7; return 0; }
+    if (op == kVmConfigImage) {
+      auto *image = static_cast<const ConfigImage *>(data);
+      assert(image->vmid == 7 && bytes == sizeof *image);
+      return 0;
+    }
     if (op == kMemLend || op == kMemShare) {
       uint32_t words[4];
       memcpy(words, data, sizeof words);
@@ -173,6 +199,7 @@ static unsigned wakes;
 static void IOLockWakeup(int, bool *, bool) { assert(false); }
 static void thread_wakeup(event_t event)
 {
+  if (clientLocked && rm.machines && rm.machines->status != kExited) return;
   assert(locked && event == (uintptr_t)&expected->status);
   assert(expected->status == expectedStatus && expected->exitType == expectedType);
   ++wakes;
@@ -414,6 +441,7 @@ static void namedMemory()
     released = ports;
   }
 }
+#include "client_host.h"
 }  // namespace gunyah
 
 int main()
@@ -426,4 +454,5 @@ int main()
   retainedMapping(false);
   retainedMapping(true);
   namedMemory();
+  clientTests();
 }

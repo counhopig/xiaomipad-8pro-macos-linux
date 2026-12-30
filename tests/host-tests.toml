@@ -2619,6 +2619,10 @@ sed -n '/^struct Vcpu {/,/^};/p; /^struct Bell {/,/^};/p; /^struct Runs {/,/^};/
 sed -n '/^struct NamedRam {/,/^IOReturn Machine::allocate(/{ /Machine::allocate(/d; p; }; /^static IOReturn flushPages(/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/named.inc"
 sed -n '/^IOReturn Machine::give(/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/give.inc"
 sed -n '/^bool Machine::takeDown()/,/^}/p' "$src/GunyahMachine.cpp" > "$OUT/teardown.inc"
+sed -n '/^class Sm8750GunyahClient final/,/^};/p; /^IOReturn Sm8750Gunyah::newUserClient(/,/^extern "C" int native_kext_start/{ /native_kext_start/d; p; }' "$src/Sm8750Gunyah.cpp" |
+  sed 's/asm volatile.*/count = 0; hz = 1;/' > "$OUT/client.inc"
+sed -n '/^IOReturn Machine::boot(/,/^}/p' "$src/GunyahMachine.cpp" | sed '/asm volatile/d' > "$OUT/boot.inc"
+cc -std=c11 -Wall -Wextra -Werror -I"$src" -c "$src/tests/named_client.c" -o "$OUT/client.o"
 c++ -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all \
   -I"$src" -I"$OUT" "$src/tests/lifetime_host.cpp" -o "$OUT/t"
 "$OUT/t"

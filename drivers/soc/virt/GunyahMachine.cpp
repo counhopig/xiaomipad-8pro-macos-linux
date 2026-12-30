@@ -2,7 +2,7 @@
 // Origin: yzddmr6/onepluspad-2pro-macos 952414d4 (BSD-2-Clause-Patent).
 #include "GunyahMachine.h"
 
-#include "Sm8750GunyahClient.h"
+#include "Sm8750GunyahNamed.h"
 #include <mach/mach_vm.h>
 
 extern "C" kern_return_t mach_memory_entry_populate_contiguous(ipc_port_t, memory_object_offset_t, vm_size_t, ppnum_t *);
@@ -202,7 +202,7 @@ IOReturn Machine::give(unsigned which)
   uint8_t *request = IONewData(uint8_t, kMaxRequest);
   if (!request) return kIOReturnNoMemory;
   uint32_t n = count < kMaxMemEntries ? count : kMaxMemEntries;
-  const uint32_t label = named ? 0x52414du : SM8750_GUNYAH_SHARED_LABEL;   // RAM or legacy SHM1
+  const uint32_t label = named ? SM8750_GUNYAH_RAM_LABEL : SM8750_GUNYAH_SHARED_LABEL;   // RAM or legacy SHM1
   size_t bytes = encodeMemory(request, which ? label : 0, vmid, which && !named ? kAclR | kAclW : kAclR | kAclW | kAclX,
                               which ? &host : nullptr, list, n, n != count);
   IOReturn rc = rm.transact(which ? kMemShare : kMemLend, request, bytes, &handles[which], sizeof handles[which]);
