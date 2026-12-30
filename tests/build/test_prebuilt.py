@@ -22,6 +22,7 @@ A = P['AUDIT']
 SHA = P['_sha']
 SUM = P['SUMS_NAME']
 MANIFEST = P['MANIFEST_NAME']
+KEYBOARD = 'utilities/install/Library/Input Methods/PianoTouchKeyboard.app/Contents/MacOS/PianoTouchKeyboard'
 ARCHIVE = P['ARCHIVE_NAMES']['boot']
 
 
@@ -60,7 +61,7 @@ class Distribution(Temporary):
             'boot': {'stage0.bin': 0o644},
             'host-tools': {'host-tools.json': 0o644},
             'kernel': {'native-kexts/Sm8750Wifi/Sm8750Wifi.o': 0o644},
-            'userland': {'utilities/install/program': 0o755},
+            'userland': {KEYBOARD: 0o755},
         }
         for role, listing in self.layout.items():
             for name in listing:
@@ -108,11 +109,13 @@ class Distribution(Temporary):
         blob = (self.dist / P['ARCHIVE_NAMES']['kernel']).read_bytes()
         entries, _ = P['_unpack'](blob, 1 << 20)
         self.assertNotIn(b'amss20.bin', next(iter(entries.values()))[1])
+        verified = P['verify_prebuilt_dist'](self.dist, self.build)
+        self.assertEqual(verified[Path(KEYBOARD)], (0o755, (self.output / KEYBOARD).read_bytes()))
         self.assertEqual(self.hydrate(), self.target / 'prebuilt-host-tools')
         for path in self.output.rglob('*'):
             if path.is_file():
                 self.assertEqual(path.read_bytes(), (self.target / path.relative_to(self.output)).read_bytes())
-        self.assertEqual((self.target / 'utilities/install/program').stat().st_mode & 0o777, 0o755)
+        self.assertEqual((self.target / KEYBOARD).stat().st_mode & 0o777, 0o755)
         with self.assertRaises(ValueError):
             self.hydrate()
 
@@ -187,6 +190,35 @@ class Distribution(Temporary):
             self.assertFalse(self.target.exists())
             P['hydrate'](url + SHA((self.dist / SUM).read_bytes()), self.inputs, self.target, self.build)
         self.assertTrue((self.target / 'stage0.bin').is_file())
+
+
+class MemberPaths(unittest.TestCase):
+    def test_release_layouts(self):
+        build = runpy.run_path(str(ROOT / 'tools/build'))
+        host = P['HOST']['identity']()
+        components = dict(host=host, drivers={'ufs': 'fake'})
+        binaries = ('mkapfs', 'apfsck', 'macho-inventory', 'apfs-' + host['guest_release'] + '.ko')
+        files = dict.fromkeys(binaries, b'binary')
+        files['host-tools.json'] = P['_json'](dict(host, files={n: SHA(files[n]) for n in binaries}))
+        owner = 'persistent-kexts/NativeUfs'
+        files[owner + '.json'] = P['_json'](dict(name='NativeUfs', objects='/build/' + owner + '/objects.json'))
+        files[owner + '/objects.json'] = P['_json'](['/build/' + owner + '/NativeUfs.o'])
+        for role in P['ARCHIVE_NAMES']:
+            layout = P['_layout'](role, build, components, files.__getitem__)
+            if role == 'userland':
+                self.assertIn(KEYBOARD, layout)
+            for name in layout:
+                with self.subTest(role=role, name=name):
+                    self.assertEqual(P['_safe'](name), name)
+
+    def test_invalid_member_paths(self):
+        invalid = ['', '/a', 'a/', 'a//b', 'a/./b', 'a/../b', '../a', ' a', 'a ', 'a/ b/c',
+                   'a/b /c', 'a/ /c', 'a  b', 'a\u00a0b', 'x' * 241]
+        invalid.extend('a' + chr(code) + 'b' for code in (*range(32), 127))
+        invalid.extend('a' + char + 'b' for char in "\\\"'`$;&|<>*?[](){}!~#")
+        for name in invalid:
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                P['_safe'](name)
 
 
 class Isolation(Temporary):

@@ -115,7 +115,9 @@ def _identity(build):
 
 def _safe(name):
     check(isinstance(name, str) and len(name) <= 240 and
-          all(re.fullmatch(r'[a-zA-Z0-9_+@.-]+', part) and part not in ('.', '..') for part in name.split('/')),
+          all(part not in ('.', '..') and
+              all(re.fullmatch(r'[a-zA-Z0-9_+@.-]+', word) for word in part.split(' '))
+              for part in name.split('/')),
           'unsafe archive path')
     AUDIT['scan']('member name', name.encode())
     return name
