@@ -20,6 +20,7 @@ from contextlib import contextmanager
 import ctypes
 import errno
 import fcntl
+from functools import wraps
 import hashlib
 import json
 import os
@@ -36,9 +37,11 @@ import time
 import tomllib
 import urllib.error
 import urllib.request
+import zlib
 
 REPO = Path(__file__).resolve().parents[2]
 SUPPORT = REPO / 'tools/build-support'
+Scratch = runpy.run_path(str(REPO / 'tools/installer/ram_scratch.py'))['Scratch']
 sys.path.insert(0, str(REPO / 'image'))
 import apfs_vm  # noqa: E402
 import build_volumes  # noqa: E402
@@ -206,7 +209,7 @@ def download(url, destination, progress, check, limit=512 << 20):
             raise ValueError('incorrect release range')
         if not response.url.startswith('https://'):
             raise ValueError('insecure redirect')
-        with part.open('ab' if offset else 'wb') as out:
+        with open(part, 'ab' if offset else 'wb', opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW)) as out:
             progress.add(offset)
             while data := response.read(READ):
                 offset += len(data)
@@ -360,9 +363,11 @@ def download_member(source, member, directory, progress, mirror=None):
         done.set()
     threading.Thread(target=run, daemon=True).start()
     reported = 0
-    while not done.wait(1):
-        got = received   # reported also when it stands still: the rate falls to zero
+    while True:
         try:
+            if done.wait(1):
+                break
+            got = received
             if progress.add(got - reported) is False:
                 raise InterruptedError('download interrupted')
         except BaseException:
@@ -374,13 +379,16 @@ def download_member(source, member, directory, progress, mirror=None):
     if 'error' in result:
         raise result['error']
     progress.add(member['compressed'] - reported)
-    content, digest = fetch['finish'](member, result['part'], final)
-    if digest != member['sha256']:
-        # A chunk that resumed wrong would fail every later attempt the same way: the next one starts the member afresh.
-        for path in (content, result['part'], part):
-            path.unlink(missing_ok=True)
-        raise ValueError(f'{member["file"]}: SHA-256 {digest}, pinned {member["sha256"]}')
-    os.replace(content, final)
+    with Scratch('inflate-', directory) as stage:
+        try:
+            content, digest = fetch['finish'](member, result['part'], stage / final.name)
+            if digest != member['sha256']:
+                raise ValueError(f'{member["file"]}: SHA-256 {digest}, pinned {member["sha256"]}')
+        except (zlib.error, ValueError):
+            result['part'].unlink(missing_ok=True)
+            part.unlink(missing_ok=True)
+            raise
+        os.replace(content, final)
     result['part'].unlink(missing_ok=True)
     part.unlink(missing_ok=True)
     return final
@@ -679,10 +687,22 @@ def make_system(disk, size, grown, logical, layout, recipe, downloads, progress,
     return layout_record, out / 'esp', files, record, steps
 
 
-def _out(out):
-    out = Path(out or tempfile.mkdtemp(prefix='piano-assembly-'))
-    out.mkdir(parents=True, exist_ok=True)
-    return out
+def _assembly_output(assemble):
+    """Hand off a new result tree only on success. Never clean up caller output."""
+    @wraps(assemble)
+    def run(*args, out=None, **kwargs):
+        if out is not None:
+            out = Path(out)
+            if out.is_symlink() or out.exists() and any(out.iterdir()):
+                raise ValueError('Expected an empty output directory')
+            out.mkdir(parents=True, exist_ok=True)
+        scratch = Scratch('piano-assembly-', out)
+        try:
+            return assemble(*args, out=scratch.path, **kwargs)
+        except BaseException:
+            scratch.cleanup()
+            raise
+    return run
 
 
 def macos_build():
@@ -699,17 +719,18 @@ def workspace_of(partition_bytes, pages):
     return first, workspace
 
 
+@_assembly_output
 def assemble(device, layout, recipe, downloads, progress=None, *, out=None, module=MODULE, programs=PROGRAMS, **sources):
     """Download the Apple files and the prebuilt archives and assemble the system disk on the macos partition DEVICE (a
     block device) for install layout LAYOUT; RECIPE: a recipe file as tools/build --recipe takes, None for the default
     account. DOWNLOADS: an empty directory where the scratch filesystem is mounted. PROGRESS(step, done, total): 'download' in
     bytes, then 'assemble' in its steps. MODULE: apfs.ko for this kernel; PROGRAMS: the directory of mkapfs, apfsck and
-    macho-inventory. OUT (a new directory in memory by default) receives esp/, every file the ESP holds, and the boot_a parts.
+    macho-inventory. A private child of OUT (RAM by default) receives esp/ and the boot_a parts.
     SOURCES: MODEL, the tablet's (its Wi-Fi firmware; None: the board's); PREBUILT_SOURCE, the release's download URL by
     default, and SUMS its digests; APPLE_MIRROR, a directory of the IPSW members, for a test. Returns {'esp': that tree,
     'files': {'stage0', 'uefi_esp'}, 'version': EFI/DARWIN/VERSION's record, 'stats': what it measured}."""
     began = time.monotonic()
-    partition, out, downloads = device, _out(out), Path(downloads)
+    partition, downloads = device, Path(downloads)
     partition_bytes = system_disk.size_of(partition)
     pages = system_disk.store_pages(partition_bytes)
     logical = pages * PAGE
@@ -758,23 +779,35 @@ def update_bytes():
     return PREBUILT_BYTES + members['KernelCache']['compressed']
 
 
+@_assembly_output
 def update(esp, layout, downloads, progress=None, *, out=None, model=None, prebuilt_source=None, sums=SUMS,
-           apple_mirror=None, module=MODULE, programs=PROGRAMS):
-    """An update that keeps macOS: only the kernel collection member and the prebuilt archives are downloaded, into DOWNLOADS
-    (memory); the trust cache is the installed system's scan (ESP's EFI/DARWIN/scan, with the installation's recipe) with the
+           apple_mirror=None, module=MODULE, programs=PROGRAMS, cache=None):
+    """An update that keeps macOS: only the kernel collection member and the prebuilt archives are downloaded, into a private
+    folder in DOWNLOADS or a server-owned CACHE across attempts. The trust cache combines the installed system's
+    scan (ESP's EFI/DARWIN/scan, with the installation's recipe) with the
     new project image's. The system disk is neither mounted nor read. ESP: the mounted ESP, read only. Returns {'files':
     {'payload', 'version', 'uni_xnu_efi', 'stage0', 'uefi_esp', and 'ext4_dxe' for a LAYOUT with Linux}, 'version': the
-    record}, the files in OUT (a new directory in memory by default). Arguments otherwise as assemble()."""
+    record}, the files in a private child of OUT (RAM by default). Arguments otherwise as assemble()."""
+    downloads = Path(downloads)
+    downloads.mkdir(parents=True, exist_ok=True)
+    with Scratch('update-', downloads) as scratch:
+        return _update(esp, layout, scratch, progress, out, prebuilt_source, sums, apple_mirror, module, programs, cache)
+
+
+def _update(esp, layout, scratch, progress, out, prebuilt_source, sums, apple_mirror, module, programs, cache):
     build = _build()
-    esp, out, downloads = Path(esp), _out(out), Path(downloads)
+    esp, downloads = Path(esp), scratch
     work, output = downloads / 'work', downloads / 'build'
-    _fresh(work, output)
+    work.mkdir()
+    output.mkdir()
     tools = apfs_vm.Local(work, module, programs)
     installed = check_scan(esp, json.loads((esp / 'EFI/DARWIN/VERSION').read_text())['disk_bytes'])
     version = (REPO / 'VERSION').read_text().strip()
     source = prebuilt_source or f'{RELEASE}/v{version}'
     ipsw, members = apple_members(build['PIN']['desktop_collection']['build'])
     kernelcache = members['KernelCache']
+    key = (version, _sha256(sums), installed['macos'], kernelcache['sha256'])
+    downloads = cache.directory(key) if cache is not None else work.parent / 'downloads'
     fetched = Progress(progress, 'download', update_bytes())
     prebuilt(source, sums, downloads / 'prebuilt', output, fetched)
     archive = download_member(ipsw, kernelcache, downloads, fetched, apple_mirror)
@@ -796,7 +829,6 @@ def update(esp, layout, downloads, progress=None, *, out=None, model=None, prebu
     trust = work / 'graphics.trustcache'
     trust.write_bytes(trust_gate.make_trust(inventory['records'], (work / 'apple.trustcache').read_bytes()))
     base_collection(archive, output)
-    archive.unlink()
     collection(output)
     payload, boot = boot_files(build, output, anchor, work / 'inventory.json', seed, trust, project, layout_record, work)
     roots = json.loads((work / 'root-inventory.json').read_text())['records']

@@ -134,7 +134,8 @@ class Server(unittest.TestCase):
         self.probe.read_esp.return_value = {}
         self.probe.bootstrap.side_effect = ValueError('Unfinished LP snapshot')
         self.server.start()
-        self.assertEqual([c[0] for c in self.probe.method_calls[-2:]], ['confirm_environment', 'bootstrap'])
+        self.assertEqual([c[0] for c in self.probe.method_calls[-3:]],
+                         ['confirm_environment', 'bootstrap', 'cleanup'])
         self.assertEqual(self.sent[-1]['screen'], 'read_only')
 
         self.assertEqual(self.sent[-1]['reason'], 'cow')
@@ -146,6 +147,7 @@ class Server(unittest.TestCase):
         with patch('subprocess.Popen') as start:
             self.server.start()
             start.assert_not_called()
+        self.probe.cleanup.assert_called_once_with()
         self.assertEqual(self.sent[-1]['screen'], 'read_only')
         self.action('mode', value='install')
         self.assertEqual(self.server.screen, 'read_only')

@@ -11,7 +11,6 @@ import re
 import runpy
 import shutil
 import subprocess
-import tempfile
 import urllib.request
 import uuid
 
@@ -25,6 +24,7 @@ import stock_device
 import system_disk
 from layout import (CFG, ESP_NAME, GIB, LAYOUT_SYSTEMS, MACOS_NAME, MIB, NVRAM_NAME, PROTECTED_COUNT,
                     SECTOR, commands, need, parse, plan, stock, validate)
+from ram_scratch import Scratch
 from transaction import UPDATE_TXN, parse_update_txn
 from transport import LocalSerial
 
@@ -283,9 +283,27 @@ def validate_resume(state, table, serial, backup):
     need(('linux' in LAYOUT_SYSTEMS[state['layout']]) == (validate(table) == 'linux-macos'), 'Wrong resume layout')
 
 
+class UpdateDownloads:
+    """One private RAM cache for the setup server's serial update attempts."""
+
+    folder = None
+
+    def directory(self, key):
+        if self.folder is None or self.key != key or not self.folder.owned():
+            self.clear()
+            self.folder = Scratch('piano-update-')
+            self.key = key
+        return self.folder.path
+
+    def clear(self):
+        if self.folder is not None:
+            self.folder.cleanup()
+            self.folder = None
+
+
 class TabletInstaller(main.Installer):
     def __init__(self, mode, layout=None, region=None, shell=None, fastboot=None, work=None, events=None,
-                 assembly=None, account=None, target_release=None, sizes=None):
+                 assembly=None, account=None, target_release=None, sizes=None, update_downloads=None):
         need(mode in MODES, 'Unknown installer mode')
         shell = shell or LocalSerial()
         self.sizes = sizes or {}
@@ -297,10 +315,25 @@ class TabletInstaller(main.Installer):
         self.mode, self.saved = mode, {}
         self.resuming_update = False
         self.environment = self.boot_target = self.target_sha = None
+        self.update_downloads = update_downloads
+        self._parent = Path(work) if work is not None else None
+        self._scratch = Scratch('setup-') if work is None else None
         args = argparse.Namespace(action=mode, layout=layout, serial=None, android_backup=None, next_boot=None,
-                                  work=Path(work or tempfile.mkdtemp(prefix='setup-')), bundle=None,
+                                  work=self._scratch.path if self._scratch else self._parent, bundle=None,
                                   execute=False, erase_android=False, reinstall_system=False)
-        super().__init__(args, fastboot=fastboot or LocalFastboot(shell), serial=shell)
+        try:
+            super().__init__(args, fastboot=fastboot or LocalFastboot(shell), serial=shell)
+            self.work = self._scratch.path if self._scratch else self.work
+        except BaseException:
+            self.cleanup()
+            raise
+
+    def cleanup(self):
+        if self._scratch is not None:
+            # A failed unmount must never turn RAM cleanup into a recursive disk write.
+            need(not os.path.ismount(self._scratch.path / 'downloads'), 'Scratch filesystem still mounted')
+            self._scratch.cleanup()
+            self._scratch = None
 
     def path(self, name):
         return self.channel.path(name)
@@ -810,7 +843,8 @@ class TabletInstaller(main.Installer):
             self.events.step('download')
             with self.esp() as root:
                 result = self.assembly()['update'](root, self.args.layout, self.work / 'downloads',
-                                                   self.events.transferred, out=self.work / 'result', sums=self.sums)
+                                                   self.events.transferred, out=self.work / 'result', sums=self.sums,
+                                                   cache=self.update_downloads)
             self.local_bundle(result)
         self.events.step('boot')
         self.ready_to_write()
@@ -845,13 +879,15 @@ class TabletInstaller(main.Installer):
         assembly = self.assembly()
         self.events.step('download')
         account = self.work / 'account.toml'
-        account.write_text(recipe(self.region, **self.account))
+        with self.create_file(account.name) as stream:
+            stream.write(recipe(self.region, **self.account).encode())
         try:
             result = assembly['assemble'](self.path(self.device(MACOS_NAME)), self.args.layout, account,
                                           self.work / 'downloads', self.events.transferred,
                                           out=self.work / 'result', sums=self.sums, prebuilt_source=self.prebuilt_source)
         finally:
-            account.unlink(missing_ok=True)
+            if self._scratch.owned():
+                os.unlink(account.name, dir_fd=self._scratch.fd)
         self.events.step('boot')
         self.local_bundle(result)
         need(all(self.manifest['files'][role]['sha256'] == selected['sha256']
@@ -925,6 +961,11 @@ class TabletInstaller(main.Installer):
             self.erase(name)
         self.channel.run('installer-device clear-sdam-guard && sync')
 
+    def create_file(self, name):
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        fd = self._scratch.fd if self._scratch else None
+        return os.fdopen(os.open(name if fd is not None else self.work / name, flags, 0o600, dir_fd=fd), 'wb')
+
     def fetch_environment(self, release, step):
         need(release, 'No authenticated installer release. Use host tools/install.')
         pin, version = release['manifest_sha256'], release['version']
@@ -940,8 +981,11 @@ class TabletInstaller(main.Installer):
             need(path.stat().st_size == spec['size'] and main.digest(path) == spec['sha256'],
                  'Unverified installer image')
 
-        manifest.write_bytes(release['manifest'])
-        assembly['download'](release['image_url'], image, progress, check, spec['size'])
+        with self.create_file(RELEASE_MANIFEST) as stream:
+            stream.write(release['manifest'])
+        target = Path(f'/proc/self/fd/{self._scratch.fd}') / image.name if self._scratch else image
+        assembly['download'](release['image_url'], target, progress, check, spec['size'])
+        need(not self._scratch or self._scratch.owned(), 'Installer scratch replaced')
         return image, manifest, pin, version
 
     def publish_environment(self, root, image, manifest, pin, version):
@@ -1025,7 +1069,23 @@ class TabletInstaller(main.Installer):
             self.apply = False
 
     def run(self, *, confirmed=False):
+        work = self.work
+        try:
+            self._run(confirmed)
+            if self.update_downloads is not None:
+                self.update_downloads.clear()
+        finally:
+            self.cleanup()
+            self.work = self.args.work = work
+
+    def _run(self, confirmed):
         need(confirmed is True, 'Final confirmation required')
+        if self._scratch is None:
+            if self._parent is not None:
+                need(not self._parent.is_symlink(), 'Expected a work directory')
+                self._parent.mkdir(parents=True, exist_ok=True)
+            self._scratch = Scratch('setup-', self._parent)
+            self.work = self.args.work = self._scratch.path
         self.events.step('check')
         self.connect()
         self.prepare()

@@ -223,6 +223,7 @@ class Server(tablet.Events):
         self.last_sent = 0.0
         self.esp_ready = False
         self.probe = None
+        self.update_downloads = tablet.UpdateDownloads()
         self.stopping = False
         self.mark = mark or (lambda: subprocess.run([MARK]))
 
@@ -267,9 +268,10 @@ class Server(tablet.Events):
     # The tablet.
 
     def start(self):
+        probe = None
         try:
             with writer(), contextlib.redirect_stdout(self.log):
-                self.probe = self.make('install', **self.options)
+                probe = self.probe = self.make('install', **self.options)
                 self.probe.connect()
                 self.esp = self.probe.read_esp()
                 if self.esp.get('android_backup_required'):
@@ -302,6 +304,9 @@ class Server(tablet.Events):
             self.send(dict(screen='host_busy'), remember=False)
         except (Exception, SystemExit) as error:
             self.send(dict(screen='read_only', reason=diagnostic(error)), remember=False)
+        finally:
+            if probe is not None:
+                probe.cleanup()
 
     def welcome(self, saved=False):
         probe = self.probe
@@ -576,6 +581,10 @@ class Server(tablet.Events):
         try:
             with contextlib.redirect_stdout(self.log):
                 options = dict(self.options, events=self)
+                if self.mode == 'update':
+                    options['update_downloads'] = self.update_downloads
+                else:
+                    self.update_downloads.clear()
                 options['layout'] = self.layout
                 options['sizes'] = self.sizes
                 options['region'] = self.region
@@ -748,6 +757,7 @@ def main():
         server.handle(action)
     if server.worker:
         server.worker.join()
+    server.update_downloads.clear()
     if server.touch is not None:
         server.touch.terminate()
         server.touch.wait(timeout=5)

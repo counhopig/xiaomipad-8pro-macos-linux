@@ -300,7 +300,7 @@ class Tablet(unittest.TestCase):
                         if stage == 'invalidate':
                             zero = Mock(side_effect=AssertionError('workspace already touched'))
                             with patch.dict(assemble.__globals__, zero=zero), patch.object(subprocess, 'run'):
-                                assemble(path, 'android-macos', None, self.root, out=self.root)
+                                assemble(path, 'android-macos', None, self.root, out=self.root / 'out')
                         elif stage == 'gpt':
                             with patch.object(disk, 'volume_tools') as tools:
                                 tools.return_value.Image.return_value.changed = set()
@@ -1007,11 +1007,17 @@ class StockBoot(unittest.TestCase):
         meta = dict(rollback_index=7, rollback_index_location=1, flags=0, props=props)
         host.HOOK['seal_boot_image'](raw, host.BOOT_BYTES, meta, host.AVBTOOL, self.boot)
         self.app.args.layout = 'android-linux-macos'
+
+        def verify_before_cleanup(*args, **kwargs):
+            self.assertTrue(self.app.keeps_boot(self.boot))
+            return True
+
+        self.mark.side_effect = verify_before_cleanup
         self.app.run(confirmed=True)
+        self.mark.assert_called_once()
         avb = host.HOOK['parse_avb_footer'](self.boot.read_bytes())
         self.assertEqual({k: avb[k] for k in meta}, meta)
         self.assertEqual((self.esp / 'EFI/UniXNU/Ext4Dxe.efi').read_bytes(), b'ext4')
-        self.assertTrue(self.app.keeps_boot(self.boot))
 
     def test_reject_resealed_hook_with_different_avb_before_partition(self):
         compose = self.app.compose_boot_target
@@ -1129,6 +1135,281 @@ class StockBoot(unittest.TestCase):
                 path.write_bytes(data)
         self.assert_no_write()
 
+
+
+class Scratch(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(tempfile, 'tempdir', str(self.root)))
+
+    def test_late_account_link_and_caller_file_survive_interrupt(self):
+        caller = self.root / 'caller'
+        caller.mkdir()
+        target = self.root / 'private'
+        target.write_bytes(b'owner')
+        link = caller / 'account.toml'
+        app = tablet.TabletInstaller('install', work=caller, shell=Mock())
+        app.connect = lambda: link.symlink_to(target)
+        app.prepare = app.ready_to_write = Mock()
+        app.assembly_module = dict(release_sums=Mock(), assemble=Mock())
+        app.preflight_hook = app.partition = Mock()
+        app.installed_layout = Mock(return_value=False)
+        app.fetch_environment = Mock()
+        app.device = Mock(side_effect=KeyboardInterrupt)
+        with patch.object(tablet, 'require_helper'), patch.object(tablet, 'latest_release'), \
+                patch.object(tablet, 'recipe', return_value='account'):
+            self.assertRaises(KeyboardInterrupt, app.run, confirmed=True)
+        self.assertEqual(target.read_bytes(), b'owner')
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(list(caller.iterdir()), [link])
+
+    def test_replacement_backup_tree_survives(self):
+        app = tablet.TabletInstaller('install', shell=Mock())
+        original = app.work
+        original.rename(self.root / 'moved')
+        backup = original / 'backup'
+        backup.mkdir(parents=True)
+        (backup / 'gpt.bin').write_bytes(b'owner')
+        app.cleanup()
+        self.assertEqual((backup / 'gpt.bin').read_bytes(), b'owner')
+        self.assertTrue((self.root / 'moved').is_dir())
+
+    def test_setup_swap_before_manifest_write(self):
+        entry, raw, files = Tablet.environment_release(self, '1.4.0')
+        with patch.object(tablet, 'release_bytes', side_effect=[json.dumps(entry).encode(), raw]):
+            release = tablet.latest_release(version='1.4.0')
+        owner = self.root / 'owner'
+        owner.write_bytes(b'private')
+        app = tablet.TabletInstaller('update-installer', shell=Mock(), target_release=release)
+        app.current = {'boot_a': dict(bytes=len(files['installer.img']))}
+        app.connect = app.ready_to_write = Mock()
+        app.assembly_module = dict(Progress=assembly['Progress'], download=Mock(side_effect=KeyboardInterrupt))
+
+        def swap():
+            app.work.rename(self.root / 'moved')
+            app.work.mkdir()
+            (app.work / tablet.RELEASE_MANIFEST).symlink_to(owner)
+
+        app.prepare = swap
+        with patch.object(tablet, 'require_helper'):
+            self.assertRaises(KeyboardInterrupt, app.run, confirmed=True)
+        self.assertEqual(owner.read_bytes(), b'private')
+        self.assertEqual((self.root / 'moved' / tablet.RELEASE_MANIFEST).read_bytes(), raw)
+
+    def test_backup_only_swap_before_cleanup(self):
+        app = tablet.TabletInstaller('install', shell=Mock())
+        backup = app.work / 'backup'
+        backup.mkdir()
+        (backup / 'gpt.bin').write_bytes(b'original')
+        backup.rename(self.root / 'saved')
+        backup.mkdir()
+        (backup / 'gpt.bin').write_bytes(b'owner')
+        app.cleanup()
+        self.assertEqual((backup / 'gpt.bin').read_bytes(), b'owner')
+        self.assertEqual((self.root / 'saved/gpt.bin').read_bytes(), b'original')
+
+    def test_swap_empty_backup_during_cleanup(self):
+        app = tablet.TabletInstaller('install', shell=Mock())
+        backup = app.work / 'backup'
+        backup.mkdir()
+        scan = os.scandir
+
+        def swap(fd):
+            if os.path.samestat(os.fstat(fd), backup.stat()):
+                backup.rename(self.root / 'moved')
+                backup.mkdir()
+            return scan(fd)
+
+        with patch.object(os, 'scandir', swap):
+            app.cleanup()
+        self.assertTrue((self.root / 'moved').is_dir())
+        self.assertTrue(backup.is_dir())
+
+    def test_corrupt_deflate_and_full_disk_retry(self):
+        import errno
+        import zlib
+        data = b'good'
+        compressed = zlib.compress(data, wbits=-15)
+        member = dict(file='kernel', method=8, compressed=len(compressed), bytes=len(data),
+                      crc32=f'{zlib.crc32(data):08x}', sha256=sha(data))
+        fetch = assembly['_fetch_inputs']()
+        for fault in (zlib.error, OSError):
+            with self.subTest(fault=fault):
+                cache = self.root / fault.__name__
+                cache.mkdir()
+                part, state = cache / 'kernel.part', cache / 'kernel.part.json'
+                part.write_bytes(b'\xff' * len(compressed) if fault is zlib.error else compressed)
+                state.write_text('complete')
+
+                def download(*args):
+                    if not part.exists():
+                        part.write_bytes(compressed)
+                        state.write_text('complete')
+                    return part
+
+                def full_disk(path, mode):
+                    stream = open(path, mode)
+                    if mode == 'wb':
+                        with stream:
+                            stream.write(b'partial')
+                        raise OSError(errno.ENOSPC, 'full')
+                    return stream
+
+                with patch.dict(assembly['download_member'].__globals__, _fetch_inputs=lambda: dict(fetch, download=download)):
+                    finish = fetch['finish']
+                    args = (None, member, cache, Mock())
+                    with patch.dict(finish.__globals__, open=full_disk) if fault is OSError else nullcontext():
+                        self.assertRaises(fault, assembly['download_member'], *args)
+                    self.assertEqual(set(cache.iterdir()), set() if fault is zlib.error else {part, state})
+                    self.assertEqual(assembly['download_member'](*args).read_bytes(), data)
+                    self.assertEqual(list(cache.iterdir()), [cache / 'kernel'])
+
+    def test_transaction_and_cache_lifetimes(self):
+        cache = tablet.UpdateDownloads()
+        self.addCleanup(cache.clear)
+        retained = cache.directory(('release', 'digest'))
+        for fault in (KeyboardInterrupt, InterruptedError, ValueError, SystemExit, None):
+            with self.subTest(fault=fault):
+                app = tablet.TabletInstaller('update', shell=Mock(), update_downloads=cache)
+                (app.work / 'account.toml').touch()
+                app.connect = app.prepare = app.ready_to_write = Mock()
+                app.assembly_module = dict(release_sums=Mock())
+                app.update = Mock(side_effect=fault)
+                with self.assertRaises(fault) if fault else self.subTest(success=True):
+                    app.run(confirmed=True)
+                app.channel.run.assert_called_once_with('sync && blockdev --setro ' + tablet.CFG['disk'])
+                self.assertFalse(app.work.exists())
+                self.assertEqual(retained.exists(), fault is not None)
+                app.cleanup()
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_init_failure_unconfirmed_and_early_abort(self):
+        with patch.object(tablet.main.Installer, '__init__', side_effect=KeyboardInterrupt):
+            self.assertRaises(KeyboardInterrupt, tablet.TabletInstaller, 'install')
+        app = tablet.TabletInstaller('install')
+        self.assertRaises(ValueError, app.run)
+        app = tablet.TabletInstaller('install')
+        app.connect = Mock(side_effect=InterruptedError)
+        self.assertRaises(InterruptedError, app.run, confirmed=True)
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_caller_work_and_output_are_never_replaced(self):
+        caller = self.root / 'caller'
+        caller.mkdir()
+        sentinel = caller / 'installer.img'
+        sentinel.write_bytes(b'private')
+        for fault in (None, KeyboardInterrupt, OSError):
+            app = tablet.TabletInstaller('update-installer', work=caller, shell=Mock())
+            app.connect = app.prepare = app.ready_to_write = Mock()
+
+            def write():
+                (app.work / sentinel.name).write_bytes(b'new')
+                if fault:
+                    raise fault()
+
+            app.update_installer = write
+            with self.assertRaises(fault) if fault else self.subTest(success=True):
+                app.run(confirmed=True)
+            self.assertEqual(list(caller.iterdir()), [sentinel])
+            self.assertEqual(sentinel.read_bytes(), b'private')
+        self.assertRaisesRegex(ValueError, 'empty output', assembly['update'], caller, 'android-macos', caller, out=caller)
+        self.assertEqual(sentinel.read_bytes(), b'private')
+
+    def test_still_mounted_downloads_refuse_recursive_cleanup(self):
+        app = tablet.TabletInstaller('install')
+        with patch('os.path.ismount', return_value=True):
+            self.assertRaisesRegex(ValueError, 'still mounted', app.cleanup)
+        self.assertTrue(app.work.exists())
+        app.cleanup()
+
+
+class Retry(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.object(tempfile, 'tempdir', str(self.root)))
+        self.cache = tablet.UpdateDownloads()
+        self.addCleanup(self.cache.clear)
+        self.downloads = self.root / 'caller'
+        for name in ('work', 'build', 'prebuilt', 'KernelCache'):
+            path = self.downloads / name
+            path.mkdir(parents=True)
+            (path / 'keep').write_bytes(b'owner')
+        self.sums = self.root / 'sums'
+        self.sums.write_text('release A')
+        self.esp = self.root / 'esp'
+        scan = self.esp / assembly['SCAN']
+        scan.mkdir(parents=True)
+        size = 64 * GIB
+        geometry = {name: dict(offset=a, size=b) for name, (a, b) in zip(('isc', 'main'), disk.geometry(size))}
+        for name, data in [('disk.json', json.dumps(geometry)), ('root-inventory.json', '{"records":[]}'),
+                           ('recipe.toml', '[settings]'), ('apple.trustcache', 'fixture')]:
+            (scan / name).write_text(data)
+        release = assembly['macos_release']
+        self.pin = dict(release.release(), system_sha256=release.system_code([]))
+        self.enterContext(patch.object(release, 'release', return_value=self.pin))
+        self.record = release.version_record('old', [], size)
+        assembly['bind_scan'](self.esp, self.record)
+        self.member = dict(file='KernelCache', bytes=4, compressed=4, sha256=sha(b'good'))
+        (self.root / 'KernelCache').write_bytes(b'good')
+        self.fetch = Mock(wraps=assembly['_get'])
+        self.collect = Mock(side_effect=KeyboardInterrupt)
+        self.version = self.root / 'VERSION'
+        self.version.write_text('1')
+        self.enterContext(patch.dict(assembly['update'].__globals__, REPO=self.root,
+                                     _build=lambda: dict(PIN=dict(desktop_collection=dict(build='26C62'))),
+                                     apple_members=lambda build: ('offline', dict(KernelCache=self.member)),
+                                     prebuilt=self.prebuilt, _get=self.fetch, desktop_dir=Mock(),
+                                     _layouts=lambda: {'android-macos': ['macos']},
+                                     project_image=lambda *args: self.sums, base_collection=Mock(),
+                                     collection=self.collect, boot_files=lambda *args: (self.sums, self.sums)))
+        self.enterContext(patch.object(assembly['runpy'], 'run_path', return_value=dict(desktop_recipe=Mock())))
+        self.enterContext(patch.object(assembly['trust_gate'], 'scan', return_value=dict(records=[])))
+        self.enterContext(patch.object(assembly['trust_gate'], 'make_trust', return_value=b'cache'))
+        self.enterContext(patch.object(disk, 'empty_seed'))
+
+    def prebuilt(self, source, sums, cache, output, progress):
+        cache.mkdir(exist_ok=True)
+        self.assertFalse((output / 'stage0.bin').exists())
+        for name in ('stage0.bin', 'UniXNU.efi'):
+            (output / name).write_bytes(b'stage')
+
+    def attempt(self):
+        return assembly['update'](self.esp, 'android-macos', self.downloads, cache=self.cache,
+                                  sums=self.sums, apple_mirror=self.root)
+
+    def test_bounded_retries_rehash_rotate_and_publish(self):
+        for fault in (KeyboardInterrupt, InterruptedError, ValueError, OSError) * 3:
+            self.collect.side_effect = fault
+            self.assertRaises(fault, self.attempt)
+            self.assertEqual(len(list(self.root.glob('piano-update-*'))), 1)
+            self.assertEqual(list(self.root.glob('piano-assembly-*')), [])
+            self.assertEqual(len(list(self.downloads.iterdir())), 4)
+        self.assertEqual(self.fetch.call_count, 1)
+        cached = next(self.root.glob('piano-update-*'))
+        (cached / 'KernelCache').write_bytes(b'evil')
+        self.assertRaises(OSError, self.attempt)
+        self.assertEqual((cached / 'KernelCache').read_bytes(), b'good')
+        self.assertEqual(self.fetch.call_count, 2)
+        for count, path in enumerate((self.sums, self.version), 3):
+            path.write_text('changed')
+            self.assertRaises(OSError, self.attempt)
+            self.assertFalse(cached.exists())
+            cached = next(self.root.glob('piano-update-*'))
+            self.assertEqual(self.fetch.call_count, count)
+        self.collect.side_effect = None
+        result = self.attempt()
+        self.assertEqual(result['files']['payload'].read_bytes(), self.sums.read_bytes())
+        self.assertEqual(self.fetch.call_count, 4)
+        self.assertEqual(sorted(p.name for p in self.downloads.iterdir()), ['KernelCache', 'build', 'prebuilt', 'work'])
+        self.assertEqual([p.read_bytes() for p in self.downloads.glob('*/keep')], [b'owner'] * 4)
+
+    def test_foreign_os_refused_before_cache_or_download(self):
+        self.assertRaises(KeyboardInterrupt, self.attempt)
+        self.record['macos'] = 'other'
+        assembly['bind_scan'](self.esp, self.record)
+        self.assertRaisesRegex(ValueError, 'Wrong macOS inventory', self.attempt)
+        self.assertEqual(self.collect.call_count, 1)
+        self.assertEqual(self.fetch.call_count, 1)
 
 
 if __name__ == '__main__':
