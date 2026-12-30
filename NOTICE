@@ -924,6 +924,14 @@ PianoFingerprint (drivers/board/piano/fingerprint/)
   carry BSD-2-Clause-Patent. The descriptor follows the upstream MIT license.
   No Goodix TA, calibration data, firmware or templates are included.
 
+userland/fingerprint/
+Origin: github.com/mccding/Snapdragon8Elite-Hackintosh, PR #18
+Revision e28f14af660187f85a032ca170c13844d96a4a14
+ABI v2 synchronized with the piano driver at 31575381.
+Adapted tooling/fingerprint C sources, headers and launchd property lists,
+drivers/PianoFingerprint/PianoFingerprintAbi.h and tests/test_*.cpp.
+C/C++ files retain BSD-2-Clause-Patent. Property lists use the upstream MIT terms.
+
 MIT License
 
 Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors

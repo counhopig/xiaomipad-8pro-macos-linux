@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Relocated driver ABI and fixtures are listed in pins/piano-peripherals.lock.toml.
+url = "https://github.com/mccding/Snapdragon8Elite-Hackintosh"
+commit = "e28f14af660187f85a032ca170c13844d96a4a14"
+license = "BSD-2-Clause-Patent AND MIT"
+source_root = "tooling/fingerprint"
+paths = [
+    "tooling/fingerprint/org.unixnu.piano-fingerprint.lock-agent.plist",
+    "tooling/fingerprint/org.unixnu.piano-fingerprint.plist",
+    "tooling/fingerprint/pam_piano_fp.c",
+    "tooling/fingerprint/piano_fp_cli.c",
+    "tooling/fingerprint/piano_fp_client.c",
+    "tooling/fingerprint/piano_fp_client.h",
+    "tooling/fingerprint/piano_fp_db.c",
+    "tooling/fingerprint/piano_fp_db.h",
+    "tooling/fingerprint/piano_fpd.c",
+    "tooling/fingerprint/piano_gfpia.c",
+    "tooling/fingerprint/piano_gfpia.h",
+    "tooling/fingerprint/piano_ipc.c",
+    "tooling/fingerprint/piano_ipc.h",
+    "tooling/fingerprint/piano_ipc_policy.c",
+    "tooling/fingerprint/piano_lock_agent.c",
+]

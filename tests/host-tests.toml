@@ -2563,3 +2563,8 @@ cc $flags userland/virt/tests/devices_host.c -o "$OUT/devices"
 "$OUT/devices"
 dtc -q -I dtb -O dts -o /dev/null "$OUT/guest.dtb"
 '''
+
+[[test]]
+name = "piano-fingerprint-userland"
+paths = ["userland/fingerprint/"]
+run = "userland/fingerprint/tests/run.sh"
