@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# PR 18 kernel subset. Local changes use piano's SCM, PM, IRQ and RPMh
+# helpers, kernel-owned DMA, strict opt-in, and no PDC wake route.
+url = "https://github.com/mccding/Snapdragon8Elite-Hackintosh"
+commit = "e28f14af660187f85a032ca170c13844d96a4a14"
+license = "BSD-2-Clause-Patent"
+source_root = "drivers/PianoFingerprint"
+paths = [
+    "drivers/PianoFingerprint/PianoFingerprint.cpp",
+    "drivers/PianoFingerprint/PianoFingerprint.h",
+    "drivers/PianoFingerprint/PianoFingerprintAbi.h",
+    "drivers/PianoFingerprint/PianoFingerprintGpio.h",
+    "drivers/PianoFingerprint/PianoFingerprintListeners.h",
+    "drivers/PianoFingerprint/PianoFingerprintMemory.h",
+    "drivers/PianoFingerprint/PianoFingerprintQtee.cpp",
+    "drivers/PianoFingerprint/PianoFingerprintQtee.h",
+    "drivers/PianoFingerprint/PianoFingerprintStorage.cpp",
+    "drivers/PianoFingerprint/PianoFingerprintStorage.h",
+    "drivers/PianoFingerprint/PianoFingerprintUserClient.cpp",
+    "drivers/PianoFingerprint/PianoFingerprintWire.h",
+    "drivers/PianoFingerprint/tests/fingerprint_host.cpp",
+]

@@ -375,6 +375,13 @@ def sensors_driver():
                    ['U:TARGET_OS_OSX', 'TARGET_OS_OSX=1'], descriptor=folder / 'Sm8750Sensors.json')
 
 
+def fingerprint_driver():
+    folder = board_driver_dir('fingerprint')
+    # Private BSD namei.h uses volatile assignment expressions in kern/smr.h.
+    compile_driver('PianoFingerprint', sorted(folder.glob('*.cpp')), extra_flags=['-std=gnu++17'],
+                   descriptor=folder / 'PianoFingerprint.json')
+
+
 def ir_driver():
     ir = board_driver_dir('ir')
     compile_driver('PianoIR', [ir / 'PianoIR.cpp'], descriptor=ir / 'PianoIR.json')
@@ -436,6 +443,8 @@ def run_group(name):
         backlight()
     elif name == 'touch':
         touch_driver()
+    elif name == 'fingerprint':
+        fingerprint_driver()
     elif name == 'ir':
         ir_driver()
     elif name == 'input':

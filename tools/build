@@ -582,6 +582,16 @@ def bluetooth_version():
     return state.hexdigest()
 
 
+def fingerprint_version():
+    state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('fingerprint'))
+    folder = board_driver('fingerprint')
+    for path in sources(folder, recursive=False):
+        if path.suffix not in ('.cpp', '.h', '.json'):
+            continue
+        state.update(path.relative_to(REPO).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return state.hexdigest()
+
+
 def ir_version():
     state = hashlib.sha256(compiler_inputs_tools()['compiler_inputs']('ir'))
     folder = board_driver('ir')
@@ -673,6 +683,7 @@ DRIVER_GROUPS = (
                 extra_artifacts=('Sm8750UsbHostStackA2.json',)),
     DriverGroup('backlight', ('PianoBacklight', 'Sm8750Dpu', 'NativeGopDisplay'), lambda _inputs: backlight_version()),
     DriverGroup('touch', ('PianoTouch',), lambda inputs: touch_version(inputs)),
+    DriverGroup('fingerprint', ('PianoFingerprint',), lambda _inputs: fingerprint_version()),
     DriverGroup('ir', ('PianoIR',), lambda _inputs: ir_version()),
     DriverGroup('input', ('PianoButtons',), lambda _inputs: input_version()),
     DriverGroup('thermal', ('Sm8750Thermal',), lambda _inputs: thermal_version()),

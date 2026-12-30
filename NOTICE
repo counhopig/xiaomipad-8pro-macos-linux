@@ -917,3 +917,31 @@ SM8750 external scanout and framebuffer (BSD-2-Clause-Patent)
   bandwidth vote and host models adapt yzddmr6/onepluspad-2pro-macos
   4c19514fc7847b5dd0d81e6828c0347e28923fb3 (Leo Zhang, yzddmr6 and
   contributors). See the module UPSTREAM files for the piano adaptations.
+
+PianoFingerprint (drivers/board/piano/fingerprint/)
+  Adapted from mccding/Snapdragon8Elite-Hackintosh PR #18,
+  e28f14af660187f85a032ca170c13844d96a4a14. The driver and host tests
+  carry BSD-2-Clause-Patent. The descriptor follows the upstream MIT license.
+  No Goodix TA, calibration data, firmware or templates are included.
+
+MIT License
+
+Copyright (c) 2026 mccding and the Snapdragon8Elite-Hackintosh contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

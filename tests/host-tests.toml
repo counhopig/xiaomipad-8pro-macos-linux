@@ -26,6 +26,16 @@ paths = ["tools/build-support/collection.py", "tools/build-support/kc/kc-build27
 run = "python3 -m unittest discover -s tests/collection"
 
 [[test]]
+name = "piano-fingerprint"
+paths = ["drivers/board/piano/fingerprint/", "drivers/common/irq/Sm8750Irq.h", "drivers/common/include/Sm8750ExtraRam.h"]
+run = '''
+for test in drivers/board/piano/fingerprint/tests/*.cpp; do
+    clang++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Idrivers/common/include -Idrivers/common/irq "$test" -o "$OUT/t"
+    "$OUT/t"
+done
+'''
+
+[[test]]
 name = "piano-backlight"
 paths = ["drivers/board/piano/backlight/"]
 run = '''

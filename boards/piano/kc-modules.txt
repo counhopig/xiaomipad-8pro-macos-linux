@@ -9,6 +9,7 @@
 #   PianoButtons     - piano-buttons=N (0/absent: probe() declines)
 #   Sm8750Thermal    - starts on IOPlatformExpertDevice (piano PMIH0108/PM8550 ADC connectors)
 #   PianoIR          - piano-ir=1 reads TLMM and GCC once, otherwise disabled
+#   PianoFingerprint - piano-fp=1 (absent/other: start declines)
 #   PianoTouch       - piano-touch=N (absent: defaults to 2; 0: probe() declines)
 #   Sm8750Dwc3       - sm8750-usb=N / sm8750-usb-net=1 (piano eUSB2 repeater + SDAM2 trace)
 #   Sm8750Wifi*      - WCN7860 PCIe WLAN + Ethernet + AirLink (waits for userland firmware loader)
@@ -36,6 +37,7 @@ Sm8750Gunyah
 Sm8750Dpu
 PianoButtons
 Sm8750Thermal
+PianoFingerprint
 PianoTouch
 PianoIR
 Sm8750Policy

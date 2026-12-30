@@ -1,0 +1,409 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Origin: mccding/Snapdragon8Elite-Hackintosh PR #18 e28f14af drivers/PianoFingerprint/PianoFingerprint.cpp
+#include "PianoFingerprint.h"
+
+#include <IOKit/IODeviceMemory.h>
+#include <Sm8750PowerContract.h>
+#include <Sm8750RpmhAbi.h>
+#include <CmdDb.h>
+#include <pexpert/pexpert.h>
+
+OSDefineMetaClassAndStructors(PianoFingerprint, IOService)
+
+namespace {
+
+using namespace pianofp;
+// PR 18 e28f14af polls GPIO85 only inside a bounded IRQ wait.
+constexpr uint32_t kPollIdlePeriodMs = 20;
+constexpr uint32_t kPollActivePeriodMs = 5;
+
+class Lock {
+public:
+    explicit Lock(IOLock *lock) : lock_(lock) { IOLockLock(lock_); }
+    ~Lock() { IOLockUnlock(lock_); }
+private:
+    IOLock *const lock_;
+};
+
+IOMemoryMap *mapDevice(uint64_t pa, uint32_t bytes) {
+    auto *memory = IODeviceMemory::withRange(pa, bytes);
+    if (!memory) return nullptr;
+    auto *map = memory->map(kIOMapAnywhere | kIOMapInhibitCache);
+    memory->release();
+    if (map && !map->getVirtualAddress()) {
+        map->release();
+        return nullptr;
+    }
+    return map;
+}
+
+uint32_t findRail() {
+    constexpr uint64_t kCmdDbPa = 0x81C60000ULL;
+    constexpr uint32_t kCmdDbSize = 0x20000u;
+    constexpr uint32_t kCmdDbSlvVrm = 4u;
+    auto *map = mapDevice(kCmdDbPa, kCmdDbSize);
+    if (!map) return 0;
+    auto *db = static_cast<uint32_t *>(IOMallocData(kCmdDbSize));
+    uint32_t address = 0;
+    if (db) {
+        const auto va = uintptr_t(map->getVirtualAddress());
+        for (unsigned i = 0; i < kCmdDbSize / sizeof(*db); ++i)
+            db[i] = sm8750irq::rd32(va + i * sizeof(*db));
+        if (sm8750_rpmh::cmdDbFind(reinterpret_cast<uint8_t *>(db), kCmdDbSize, "ldob9", &address) != 0)
+            address = 0;
+        IOFreeData(db, kCmdDbSize);
+    }
+    map->release();
+    // VRM base address must leave room for the enable and mode registers.
+    return ((address >> 16) & 7) == kCmdDbSlvVrm && !(address & 0xf) ? address : 0;
+}
+
+IOReturn rpmhWriteActive(const uint32_t *addrs, const uint32_t *vals, unsigned count) {
+    // As in Sm8750Adsp::writeBatch, XNU owns DRV-2 and completion.
+    if (!count || count > 3) return kIOReturnBadArgument;
+    sm8750_rpmh_cmd batch[3];
+    for (unsigned i = 0; i < count; ++i) batch[i] = {addrs[i], vals[i], 1};
+    return sm8750_rpmh_write_batch(0, batch, count) ? kIOReturnIOError : kIOReturnSuccess;
+}
+
+} // namespace
+
+uint32_t PianoFingerprint::PinIo::readReset(uint32_t offset) const {
+    const uint32_t v = sm8750irq::rd32(reset + offset);
+    sm8750irq::dsb();
+    return v;
+}
+uint32_t PianoFingerprint::PinIo::readIrq(uint32_t offset) const {
+    const uint32_t v = sm8750irq::rd32(irq + offset);
+    sm8750irq::dsb();
+    return v;
+}
+void PianoFingerprint::PinIo::writeReset(uint32_t offset, uint32_t value) const {
+    sm8750irq::wr32(reset + offset, value);
+    sm8750irq::dsb();
+}
+void PianoFingerprint::PinIo::writeIrq(uint32_t offset, uint32_t value) const {
+    sm8750irq::wr32(irq + offset, value);
+    sm8750irq::dsb();
+}
+void PianoFingerprint::PinIo::sleepMs(uint32_t ms) const { IOSleep(ms); }
+
+bool PianoFingerprint::start(IOService *provider) {
+    return startEnabled(PE_boot_args(), [&] { return startHardware(provider); });
+}
+
+bool PianoFingerprint::startHardware(IOService *provider) {
+    if (!IOService::start(provider)) return false;
+    mode_ = 1;
+    sessionLock_ = IOLockAlloc();
+    pinsLock_ = IOLockAlloc();
+    powerCall_ = thread_call_allocate(powerWorker, this);
+    resetMap_ = mapDevice(kResetPa, kStride);
+    irqMap_ = mapDevice(kIrqPa, kStride);
+    if (!sessionLock_ || !pinsLock_ || !powerCall_ || !resetMap_ || !irqMap_) return false;
+
+    io_ = {uintptr_t(resetMap_->getVirtualAddress()), uintptr_t(irqMap_->getVirtualAddress())};
+    // Reserve the 12 MiB contiguous TA staging buffer early at boot while RAM is unfragmented,
+    // preventing late-boot -ENOMEM (-12) failures when loading the 11.7 MiB gfpia.mdt image.
+    qtee_.preallocateTaBuffer();
+    if (sm8750power::join(this) != kIOReturnSuccess) {
+        PMstop();
+        qtee_.shutdown();
+        qtee_.releasePreallocatedTaBuffer();
+        return false;
+    }
+    pmJoined_ = true;
+    setProperty("PianoFingerprintABI", PIANO_FP_ABI_VERSION, 32);
+    setProperty("PianoFingerprintBootMode", mode_, 32);
+    setProperty("PianoFingerprintSensor", "Goodix gf3656zs1");
+    setProperty("PianoFingerprintRail", "vreg_l9b_3p3");
+    setProperty("PianoFingerprintIrqMode", "TLMM raw latch poll");
+    registerService();
+    return true;
+}
+
+void PianoFingerprint::stop(IOService *provider) {
+    {
+        Lock lock(sessionLock_);
+        Lock pins(pinsLock_);
+        stopping_ = true;
+        owner_ = nullptr;
+        parkSensor();
+    }
+    if (pmJoined_) {
+        PMstop();
+        pmJoined_ = false;
+    }
+    thread_call_cancel_wait(powerCall_);
+    {
+        Lock lock(sessionLock_);
+        qtee_.shutdown();
+        qtee_.releasePreallocatedTaBuffer();
+    }
+    IOService::stop(provider);
+}
+
+void PianoFingerprint::free() {
+    if (powerCall_) thread_call_free(powerCall_);
+    if (resetMap_) resetMap_->release();
+    if (irqMap_) irqMap_->release();
+    if (sessionLock_) IOLockFree(sessionLock_);
+    if (pinsLock_) IOLockFree(pinsLock_);
+    IOService::free();
+}
+
+// Lock order is session, then pins. IRQ polling only takes pins. PM takes the
+// same locks so VFS/SMC work and new GPIO commands cannot cross the park.
+bool PianoFingerprint::restoreSensor(bool pulse) {
+    if (!powered_) {
+        if (!rail_) rail_ = findRail();
+        if (!rail_) {
+            powerError_ = kIOReturnNotFound;
+            return false;
+        }
+        const uint32_t addrs[3] = {rail_ + 8, rail_, rail_ + 4};
+        const uint32_t vals[3] = {kSupplyMode, kSupplyMillivolts, 1};
+        railVoted_ = true; // a failed batch may still have applied its enable
+        powerError_ = rpmhWriteActive(addrs, vals, 3);
+        if (powerError_) {
+            const uint32_t disAddr = rail_ + 4, disVal = 0;
+            if (!rpmhWriteActive(&disAddr, &disVal, 1)) railVoted_ = false;
+            return false;
+        }
+        // PR 18 e28f14af restoreSensor rail settling interval.
+        IOSleep(2); // let vreg_l9b_3p3 settle before releasing GPIO73 reset
+        pins_.configure(io_);
+        powered_ = true;
+    }
+    if (pulse) {
+        pins_.pulse(io_);
+        sensorReady_ = true;
+        ++generation_;
+    }
+    powerError_ = 0;
+    return true;
+}
+
+void PianoFingerprint::parkSensor() {
+    if (powered_) {
+        pins_.disarm(io_);
+        pins_.reset(io_, false);
+        powered_ = sensorReady_ = false;
+        pins_.level = 0;
+        ++generation_;
+        qtee_.invalidateController();
+    }
+    if (railVoted_) {
+        const uint32_t disAddr = rail_ + 4, disVal = 0;
+        powerError_ = rpmhWriteActive(&disAddr, &disVal, 1);
+        if (!powerError_) railVoted_ = false;
+    }
+    IOLockWakeup(pinsLock_, &pins_, false);
+}
+
+void PianoFingerprint::applyPower(bool on) {
+    Lock pins(pinsLock_);
+    systemOn_ = on;
+    if (!on || stopping_) parkSensor();
+    else if (owner_ && !sensorReady_) restoreSensor(true);
+    powerTransition_ = false;
+    IOLockWakeup(pinsLock_, &pins_, false);
+}
+
+void PianoFingerprint::powerWorker(thread_call_param_t context, thread_call_param_t param) {
+    auto *self = static_cast<PianoFingerprint *>(context);
+    {
+        Lock lock(self->sessionLock_);
+        self->applyPower(reinterpret_cast<uintptr_t>(param) == sm8750power::kOn);
+    }
+    self->acknowledgeSetPowerState();
+}
+
+IOReturn PianoFingerprint::setPowerState(unsigned long state, IOService *) {
+    {
+        Lock lock(pinsLock_);
+        if (stopping_) return sm8750power::kAckNow;
+        powerTransition_ = true;
+        IOLockWakeup(pinsLock_, &pins_, false);
+    }
+    if (!IOLockTryLock(sessionLock_)) {
+        thread_call_enter1(powerCall_, reinterpret_cast<void *>(uintptr_t(state)));
+        return 30000000; // microseconds, with explicit acknowledgment by powerWorker
+    }
+    applyPower(state == sm8750power::kOn);
+    IOLockUnlock(sessionLock_);
+    return sm8750power::kAckNow;
+}
+
+IOReturn PianoFingerprint::newUserClient(task_t task, void *security, UInt32 type,
+                                         OSDictionary *properties, IOUserClient **out) {
+    if (!out) return kIOReturnBadArgument;
+    *out = nullptr;
+    if (!mode_ || !sessionLock_ || type != PIANO_FP_OPEN_TYPE) return kIOReturnUnsupported;
+    if (!rootCaller(task, current_task(), [](task_t caller) {
+            return IOUserClient::clientHasPrivilege(caller, kIOClientPrivilegeAdministrator) == kIOReturnSuccess;
+        }))
+        return kIOReturnNotPrivileged;
+
+    Lock lock(sessionLock_);
+    if (stopping_) return kIOReturnOffline;
+    if (owner_) return kIOReturnExclusiveAccess;
+    auto *client = new PianoFingerprintUserClient;
+    if (!client) return kIOReturnNoMemory;
+    if (!client->initWithTask(task, security, type, properties) || !client->attach(this)) {
+        client->release();
+        return kIOReturnError;
+    }
+    if (!client->start(this)) {
+        client->detach(this);
+        client->release();
+        return kIOReturnError;
+    }
+    {
+        Lock pins(pinsLock_);
+        owner_ = client;
+        if (systemOn_ && !powerTransition_ && !sensorReady_) restoreSensor(true);
+    }
+    *out = client;
+    return kIOReturnSuccess;
+}
+
+IOReturn PianoFingerprint::newUserClient(task_t task, void *security, UInt32 type, IOUserClient **out) {
+    return newUserClient(task, security, type, nullptr, out);
+}
+
+void PianoFingerprint::releaseClient(PianoFingerprintUserClient *client) {
+    Lock lock(sessionLock_);
+    Lock pins(pinsLock_);
+    if (owner_ == client) {
+        owner_ = nullptr;
+        parkSensor();
+    }
+}
+
+void PianoFingerprint::fillIrq(PianoFpIrqStatus &out, uint32_t flags) {
+    out = {pins_.count, pins_.level, flags | (pins_.armed ? uint32_t(PianoFpIrqArmed) : 0u), generation_};
+}
+
+IOReturn PianoFingerprint::irqMethod(PianoFingerprintUserClient *client, uint32_t selector,
+                                     const PianoFpIrqWaitRequest *wait, PianoFpIrqStatus &out) {
+    Lock lock(pinsLock_);
+    if (owner_ != client || stopping_) return kIOReturnOffline;
+    if (!systemOn_ || powerTransition_ || !sensorReady_) return kIOReturnNotReady;
+    if (selector == PianoFpIrqRearm) {
+        pins_.sample(io_);
+        pins_.rearm(io_);
+        fillIrq(out);
+        IOLockWakeup(pinsLock_, &pins_, false);
+        return kIOReturnSuccess;
+    }
+    if (wait->timeoutMs > PIANO_FP_IRQ_WAIT_MAX_MS) return kIOReturnBadArgument;
+    const uint32_t generation = generation_;
+    const uint64_t expires = sm8750irq::nowMs() + wait->timeoutMs;
+    for (;;) {
+        if (owner_ != client || stopping_) return kIOReturnOffline;
+        if (!systemOn_ || powerTransition_ || !sensorReady_) return kIOReturnNotReady;
+        if (pins_.sample(io_)) IOLockWakeup(pinsLock_, &pins_, false);
+        if (pins_.count != wait->lastCount || generation_ != generation) break;
+        const uint64_t now = sm8750irq::nowMs();
+        if (now >= expires) {
+            fillIrq(out, PianoFpIrqTimedOut);
+            return kIOReturnSuccess;
+        }
+        const uint64_t remain = expires - now;
+        const uint32_t pollPeriod = pins_.level ? kPollActivePeriodMs : kPollIdlePeriodMs;
+        const uint32_t interval = pins_.armed && remain > pollPeriod ? pollPeriod : uint32_t(remain);
+        uint64_t deadline;
+        clock_interval_to_deadline(interval, NSEC_PER_MSEC, &deadline);
+        if (IOLockSleepDeadline(pinsLock_, &pins_, deadline, THREAD_INTERRUPTIBLE) == THREAD_INTERRUPTED)
+            return kIOReturnAborted;
+    }
+    fillIrq(out, pins_.count != wait->lastCount ? PianoFpIrqChanged : 0u);
+    return kIOReturnSuccess;
+}
+
+IOReturn PianoFingerprint::reset(const PianoFpResetRequest &req, PianoFpIrqStatus &out) {
+    if (req.reserved || req.action > PianoFpResetRelease) return kIOReturnBadArgument;
+    Lock lock(pinsLock_);
+    if (!systemOn_ || powerTransition_ || !restoreSensor(false)) return kIOReturnNotReady;
+    if (req.action == PianoFpResetPulse) {
+        pins_.pulse(io_);
+    } else {
+        pins_.disarm(io_);
+        pins_.reset(io_, req.action == PianoFpResetRelease);
+        // Same release interval as GoodixPins::pulse in PianoFingerprintGpio.h.
+        if (req.action == PianoFpResetRelease) io_.sleepMs(10);
+    }
+    sensorReady_ = req.action != PianoFpResetAssert;
+    pins_.sample(io_);
+    qtee_.invalidateController();
+    ++generation_;
+    fillIrq(out);
+    IOLockWakeup(pinsLock_, &pins_, false);
+    return kIOReturnSuccess;
+}
+
+void PianoFingerprint::fillInfo(PianoFpInfo &out) {
+    Lock lock(pinsLock_);
+    if (powered_ && systemOn_ && !powerTransition_ && pins_.sample(io_)) IOLockWakeup(pinsLock_, &pins_, false);
+    const auto qtee = qtee_.status();
+    uint32_t state = PianoFpPollingIrq;
+    if (powered_) state |= PianoFpPowered;
+    if (sensorReady_) state |= PianoFpSensorReady;
+    if (qtee.ready) state |= PianoFpQteeReady;
+    if (qtee_.controller()) state |= PianoFpControllerReady;
+    if (qtee_.faulted()) state |= PianoFpTransportFaulted;
+    out = {PIANO_FP_ABI_VERSION, mode_, state, qtee.listenerMask, generation_, pins_.count, pins_.level, qtee_.controller(),
+           PIANO_FP_IMAGE_MAX, PIANO_FP_PAYLOAD_MAX, qtee.scmStatus, qtee.qteeResult, qtee.callbackCount, qtee_.storageError(),
+           powerError_, 0};
+}
+
+IOReturn PianoFingerprint::method(PianoFingerprintUserClient *client, uint32_t selector, const void *in, void *out) {
+    if (selector == PianoFpIrqWait || selector == PianoFpIrqRearm)
+        return irqMethod(client, selector, static_cast<const PianoFpIrqWaitRequest *>(in), *static_cast<PianoFpIrqStatus *>(out));
+
+    Lock lock(sessionLock_);
+    {
+        Lock pins(pinsLock_);
+        if (owner_ != client || stopping_) return kIOReturnOffline;
+        if (selector != PianoFpGetInfo && selector != PianoFpConfigureStorage &&
+            (!systemOn_ || powerTransition_))
+            return kIOReturnNotReady;
+    }
+    IOReturn result = kIOReturnSuccess;
+    switch (selector) {
+        case PianoFpGetInfo:
+            fillInfo(*static_cast<PianoFpInfo *>(out));
+            return kIOReturnSuccess;
+        case PianoFpReset:
+            result = reset(*static_cast<const PianoFpResetRequest *>(in), *static_cast<PianoFpIrqStatus *>(out));
+            break;
+        case PianoFpQteeProbe:
+            qtee_.probe();
+            *static_cast<PianoFpQteeStatus *>(out) = qtee_.status();
+            break;
+        case PianoFpQteeInit:
+            qtee_.init();
+            *static_cast<PianoFpQteeStatus *>(out) = qtee_.status();
+            break;
+        case PianoFpLoadTa:
+            if (!sensorReady_) return kIOReturnNotReady;
+            result = qtee_.load(*static_cast<const PianoFpLoadRequest *>(in), *static_cast<PianoFpLoadResponse *>(out));
+            break;
+        case PianoFpSendRequest:
+            if (!sensorReady_) return kIOReturnNotReady;
+            result = qtee_.send(*static_cast<const PianoFpSendRequestData *>(in), *static_cast<PianoFpSendResponse *>(out));
+            break;
+        case PianoFpConfigureStorage:
+            result = qtee_.configure(*static_cast<const PianoFpStorageConfig *>(in));
+            *static_cast<PianoFpQteeStatus *>(out) = qtee_.status();
+            break;
+        case PianoFpUnloadTa:
+            qtee_.unload();
+            *static_cast<PianoFpQteeStatus *>(out) = qtee_.status();
+            break;
+        default:
+            return kIOReturnUnsupported;
+    }
+    return result;
+}
