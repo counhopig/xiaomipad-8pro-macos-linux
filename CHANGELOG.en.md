@@ -5,6 +5,34 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.3.0
+
+2026-12-30 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Graphics and external displays
+
+- **TurnipMetal 1.1.0 (PR #96)**. Check both halves of fenced Gen8 ring writes, guard interrupts during GX recovery and capture the active ring and fences on SMMU interrupt entry. Update NIR and ir3, validate LLVM atomic loads and stores, and serialize presentation and scheduled event callbacks.
+- **10-bit upgrade and rollback**. Compressed `&BGA` frames now use `ABGR2101010`. **Upgrade or roll back the entire `BOOT.BIN` as a unit.** Keep `TurnipMetal` and `gop-shot` on the read-only Project volume matched to `Sm8750Dpu` in the KC. Mixing builds can misinterpret frames.
+- **Experimental DisplayPort and color**. Drain scanout before announcing disconnects, use the training-pattern disable reply to decide whether to continue, and handle HBR3 and scrambled TPS4 during rate fallback. Isolate malformed EDID entries and extensions and stop retrying permanently refused flips. Generate ICC profiles offline from normalized QDCM data or measured xy coordinates with `qdcm-to-icc.py`.
+- **Vertical blanking timestamps (PR #100)**. Sample ABI 2 `FrameInfo` timestamps atomically at VBL edges and clear the previous sample when the internal panel stops scanning for idle.
+- **DP test sink (PR #101)**. Switch between 1440p60 and 2160p60 and simulate hotplug events with `machdep.sm8750_dp_test_plug`.
+
+### Input, wireless and power
+
+- **On-screen keyboard and fingerprint status**. Toggle the bundled, signed `PianoTouchKeyboard` from the `PianoStatus` menu bar. The native keyboard supports split layouts and protected sessions. Default accounts leave the fallback keyboard off. Opening the menu manually checks experimental Goodix driver and broker availability only. This says nothing about enrollment or opt-in PAM authentication and does not provide native Touch ID.
+- **Wi-Fi, AWDL and Bluetooth**. Run periodic scans only when the radio is idle and follow the AWDL channel schedule. Bluetooth sleeps on UART receive events while waiting for a previous scan to finish.
+- **Power, display and touch**. Track video cadence and allow the GPU to use 607 MHz in Low Power Mode. Confirm charging teardown before shutdown or restart and queue deliberate wake requests during sleep entry. Input rearms DPU VSync on an idle panel. Closing the keyboard cover mutes panel touch.
+- **Camera, storage and USB**. Improve front-camera portrait metering and white balance under overhead lights. Enable UFS WriteBooster where supported and deliver completions on four dedicated threads. Prefer Apple DriverKit drivers over generic USB HID matches.
+
+### Installer, system and validation
+
+- **Standalone EFI update (PR #71, issue #62)**. Update EFI separately from the host through a dedicated RAM session. The tablet installer offers evdev fallback navigation while keeping confirmation on the validated touch panel. A redacted Fastboot `preflight` check is available. Retry failed release checks on another network or through a proxy.
+- **Disk and backup checks**. Read back disk metadata after syncing and stop on mismatch. Publish the ESP backup record only after verifying every backup file.
+- **Secondary CPU first boot (PR #99)**. Start secondary CPUs one at a time and preserve the `ArmCpu` online state across registration so returning from registration cannot overwrite it.
+- **Video, builds and documentation**. A fresh, unpowered decoder with no resources to unwind returns busy before mapping memory. Source builds check linked KC security hook types before caching. Add experimental Gunyah virtualization components and `piano-virt`. Both FAQs cover sharing a Mac keyboard and trackpad, repeated Migration Assistant restart prompts and fingerprint status.
+- **Hardware and host validation**. PR #96 reports that candidate `b921c014` booted on a BOE tablet and recovered the persistent volume. The internal panel completed 538/538 compressed flips at 119.876 Hz with zero GPU recoveries, SMMU faults or DPU underruns during the sample. Host compiler tests passed. This run skipped `gop-shot --10bit` capture and extended `piano-bench` testing. It did not establish color accuracy, monitor compatibility, fingerprint authentication or end-to-end installation and rollback of the final assets.
+- **In-place upgrade**. Make an independent off-device backup first. Compatible ESP updates preserve macOS `Data`, Android user data and the LUN0 layout when both installations use `26C62` with matching System, Preboot and boot hook. Use `fastboot boot installer.img` for temporary boot only. **Never flash `installer.img` to `boot_a`.**
+
 ## 2.2.1
 
 2026-12-30 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
