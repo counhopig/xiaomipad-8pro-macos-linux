@@ -10,6 +10,9 @@
 "panel.hw.gfxSection" = "圖形與顯示";
 "panel.hw.computeSection" = "處理器與記憶體";
 "panel.hw.sysSection" = "系統與儲存";
+"admin.export" = "匯出已去識別化的診斷資訊…";
+"export.saved" = "診斷資訊已儲存到桌面";
+"export.failed" = "無法匯出診斷資訊。請檢查桌面存取權限後再試一次。";
 "admin.project" = "在 GitHub 開啟專案";
 "header.customize.tip" = "自訂選單列與詳細資訊面板";
 "header.more.tip" = "更多選項";

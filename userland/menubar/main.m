@@ -7,6 +7,7 @@
 #import <IOKit/ps/IOPowerSources.h>
 #import <QuartzCore/QuartzCore.h>
 #import "BootSwitch.h"
+#import "DiagnosticsSanitizer.h"
 #import "MenuBarRenderer.h"
 #import "RotationPreference.h"
 #import "StatusFormat.h"
@@ -370,6 +371,10 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     _rotationLockMenuItem.target = self;
     [self.adminMenu addItem:_rotationLockMenuItem];
 
+    NSMenuItem *exportItem = [self.adminMenu addItemWithTitle:L(@"admin.export")
+        action:@selector(exportDiagnostics:) keyEquivalent:@""];
+    exportItem.target = self;
+
     NSString *aboutTitle = [L(@"about.menu") stringByReplacingOccurrencesOfString:@"xiaomipad-8pro-macos-linux"
                                                                        withString:kProjectName];
     _aboutMenuItem = [[NSMenuItem alloc] initWithTitle:aboutTitle
@@ -389,6 +394,48 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
                                                keyEquivalent:@"q"];
     quitItem.target = self;
     [self.adminMenu addItem:quitItem];
+}
+
+// Snapshot the same main-thread values as the popover. Never collect logs,
+// interface names, private paths or arbitrary files for export.
+- (void)exportDiagnostics:(id)sender {
+    (void)sender;
+    Diagnostics report = {0};
+    if (_cpu.valid && _cpu.totalPercent >= 0 && _cpu.totalPercent <= 100)
+        diagAdd(&report, "cpu_percent", (uint64_t)round(_cpu.totalPercent));
+    if (_mem.valid) {
+        diagAdd(&report, "memory_used_bytes", _mem.usedBytes);
+        diagAdd(&report, "memory_total_bytes", _mem.totalBytes);
+    }
+    if (_details.speedLimitValid) diagAdd(&report, "cpu_limit_percent", _details.cpuSpeedLimitPct);
+    if (_details.gpuValid) diagAdd(&report, "gpu_max_mhz", _details.gpuMaxMhz);
+    if (_details.gpuCeilingValid) diagAdd(&report, "gpu_ceiling_mhz", _details.gpuCeilingMhz);
+    if (_details.displayValid) {
+        diagAdd(&report, "display_width", _details.displayWidthPx);
+        diagAdd(&report, "display_height", _details.displayHeightPx);
+    }
+    if (_power.percentValid && _power.percent >= 0) diagAdd(&report, "battery_percent", _power.percent);
+    if (_power.voltageValid && _power.voltageMv > 0) diagAdd(&report, "battery_mv", _power.voltageMv);
+    if (_net.valid) diagAdd(&report, "network_errors", _net.totalErrors);
+    if (_details.uptimeValid) diagAdd(&report, "uptime_seconds", _details.uptimeSeconds);
+
+    time_t now = time(NULL);
+    struct tm date;
+    char name[64];
+    bool saved = false;
+    if (report.used && localtime_r(&now, &date) &&
+        strftime(name, sizeof(name), "PianoStatus-%Y%m%d-%H%M%S.txt", &date)) {
+        NSString *desktop = [NSHomeDirectory() stringByAppendingPathComponent:@"Desktop"];
+        int fd = open(desktop.fileSystemRepresentation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW);
+        if (fd >= 0) {
+            saved = diagPublish(fd, name, &report);
+            close(fd);
+        }
+    }
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = L(saved ? @"export.saved" : @"export.failed");
+    if (saved) alert.informativeText = [NSString stringWithUTF8String:name];
+    [alert runModal];
 }
 
 #pragma mark - Sparklines & Bar Image

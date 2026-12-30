@@ -10,6 +10,9 @@
 "panel.hw.gfxSection" = "Graphics & Display";
 "panel.hw.computeSection" = "Compute & Memory";
 "panel.hw.sysSection" = "System & Storage";
+"admin.export" = "Export Sanitized Diagnostics...";
+"export.saved" = "Diagnostics saved to Desktop";
+"export.failed" = "Could not export diagnostics. Check Desktop access and try again.";
 "admin.project" = "Open Project on GitHub";
 "header.customize.tip" = "Customize Menu Bar & Panel";
 "header.more.tip" = "More Options";
