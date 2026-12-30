@@ -828,11 +828,23 @@ class Bringup {
     if (residentCollapsed || !domainPowerReady()) return kOk;
     return setOpp(vload::oppFor(budget.cycles()));
   }
+  bool faultLatched() const { return watchdogSeen || rep.fsr || quarantineReason; }
+  bool cleanReject(int rc) const
+  {
+    return (rc == kErrBusy || rc == kErrNoMemory) && !faultLatched();
+  }
   int prepareResidentSession(Lease &l)
   {
     if (opt.level != 6 || !firstHfi || !fst.loaded || !dmaHeld || !l.admitted) return kErrHfi;
     if (residentCollapsed) {
       if (const int rc = resumeResident()) return rc;
+    } else if (!pst.on && l.demand.decoder && leaseCount() == 1 &&
+               !l.arena.cpu && !l.arena.owner && !l.arena.pages && !l.arena.bytes &&
+               !l.extSlots.window.count && !l.extSlots.activeCount() &&
+               fst.initDone && !fst.error && !rep.error && !teardownRc && !faultLatched()) {
+      // Only a fresh decoder on an already off domain can back out before
+      // mapping or submitting. A failed wake or partial power stays fatal.
+      return kErrBusy;
     }
     if (!domainPowerReady()) return kErrHfi;
     watchdogSeen |= ops.rd(kIris + kWrapperIntrStatus) & (1u << 3);

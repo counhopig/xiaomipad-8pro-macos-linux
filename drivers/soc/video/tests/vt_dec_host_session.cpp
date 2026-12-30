@@ -27,7 +27,7 @@ struct Firmware {
   std::mutex lock;
   std::condition_variable event;
   uint32_t sequence = 0, session = 0;
-  int error = 0;
+  int error = 0, prepareRc = 0, closeRc = 0;
   std::vector<uint64_t> submitted, ready;   // decoded without a picture to show
   void change(const std::function<void()> &f)
   {
@@ -158,7 +158,7 @@ struct Guest {
     // A duplicate ACK must not consume the next frame's completion.
     assert(send({reply, reply + w.size()}) == -1);
   }
-  void start()
+  void start(int expected = 0)
   {
     using sm8750video::session::kAccessUnit;
     const uint8_t *sps = kAccessUnit + 4, *pps = kAccessUnit + 30;
@@ -176,7 +176,7 @@ struct Guest {
     fds.insert(fds.end(), pps, pps + kPps);
     put32(fds.data(), uint32_t(fds.size()));
     assert(call(cc("+dec"), [](Writer &w) { w.s32(cc(",cod"), int32_t(cc("avc1"))); }) == 0);
-    assert(call(cc("dsta"), [&](Writer &w) { w.raw(cc(",fds"), cc("=fds"), fds.data(), uint32_t(fds.size())); }) == 0);
+    assert(call(cc("dsta"), [&](Writer &w) { w.raw(cc(",fds"), cc("=fds"), fds.data(), uint32_t(fds.size())); }) == expected);
   }
   // Asynchronous frames (,dfl 1), or 3 for one that shows no picture.
   uint64_t decode(int64_t frame, uint32_t flags = 1)
@@ -378,7 +378,7 @@ int sm8750_video_native_open(uint32_t *session)
   *session = firmware.session = 1;
   return 0;
 }
-int sm8750_video_native_prepare(uint32_t, const sm8750video::codec::Config *) { return 0; }
+int sm8750_video_native_prepare(uint32_t, const sm8750video::codec::Config *) { return firmware.prepareRc; }
 int sm8750_video_native_submit(uint32_t, const uint8_t *, uint32_t, uint64_t token, const sm8750video::codec::Config *)
 {
   std::lock_guard<std::mutex> l(firmware.lock);
@@ -412,7 +412,7 @@ int sm8750_video_native_close(uint32_t)
 {
   std::lock_guard<std::mutex> l(firmware.lock);
   firmware.session = 0;
-  return 0;
+  return firmware.closeRc;
 }
 uint32_t sm8750_video_native_event_seq(void)
 {
@@ -432,6 +432,19 @@ uint64_t sm8750_video_native_irq_count(void) { return 0; }
 
 int main()
 {
+  for (int rc : {-19, -16}) {
+    Guest g;
+    firmware.prepareRc = rc;
+    firmware.closeRc = rc == -19 ? rc : 0;
+    g.start(rc == -19 ? -12911 : -12913);
+    assert(!firmware.session && firmware.submitted.empty());
+  }
+  {
+    Guest g;
+    firmware.prepareRc = firmware.closeRc = -16;
+    g.start(-12911); // Failed cleanup cannot promise a temporary refusal.
+  }
+  firmware.prepareRc = firmware.closeRc = 0;
   framesInFirmware();
   framesInFirmware(1);           // transient queue pressure must not lose a frame
   framesInFirmware(UINT32_MAX); // a broken transport cannot report successful invalidation

@@ -836,7 +836,9 @@ int start(Session *s,const Header &h,const uint8_t *m,uint32_t n,bool tiles) {
   contract::FormatReport r;if(!descriptor(s->client,h,m,n,r,&s->config)||s->config.format()!=s->selectedCodec)return kUnsupported;
   const int rc=sm8750_video_native_open(&s->native);if(rc)return rc==-16?kNotAvailableNow:kDecodeError;
   if(const int prc=sm8750_video_native_prepare(s->native,&s->config)){
-    s->closeError=sm8750_video_native_close(s->native);s->native=0;return prc==-16?kNotAvailableNow:kDecodeError;
+    s->closeError=sm8750_video_native_close(s->native);s->native=0;
+    // A failed close can mean quarantine even when prepare returned -16.
+    return prc==-16&&!s->closeError?kNotAvailableNow:kDecodeError;
   }
   const auto initAttr=sm8750video::zerocopy::directAttributes(s->config.s.width,s->config.s.height,
                                                              s->config.s.codedWidth,s->config.s.codedHeight,s->config.depth);

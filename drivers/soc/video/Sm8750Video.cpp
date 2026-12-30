@@ -1047,11 +1047,6 @@ int bringUp(Lease &lease, uint32_t sid)
   nativeStartTrace(core, sid, resident, rc);
   return rc;
 }
-bool cleanReject(int rc)
-{
-  const auto &core = gBringup;
-  return (rc == kErrBusy || rc == kErrNoMemory) && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason;
-}
 
 }  // namespace
 
@@ -1114,7 +1109,7 @@ static int prepareDecoder(uint32_t sid, const codec::Config *format)
     d.stage = owner->tx.hfiStageValue();
     rc = bringUp(owner->lease, sid);
   }
-  owner->residentCleanReject = cleanReject(rc);
+  owner->residentCleanReject = gBringup.cleanReject(rc);
   owner->prepared = rc == 0;
   if (!rc) {
     owner->tx.expectedPoc = format->s.pocType;
@@ -1621,7 +1616,7 @@ static int prepareEncoder(uint32_t sid, const session::EncParams *params)
   d.maxInput = geom.raw;   // iris_scale_clocks sizes an encoder's cycles by its raw input frames
   int rc = session::populateEncLayout(owner->lease.layout, geom) ? kOk : kErrNoMemory;
   if (!rc) rc = bringUp(owner->lease, sid);
-  owner->residentCleanReject = cleanReject(rc);
+  owner->residentCleanReject = gBringup.cleanReject(rc);
   owner->prepared = (rc == 0);
   if (!rc) {
     owner->attempted = true;

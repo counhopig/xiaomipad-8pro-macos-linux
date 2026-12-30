@@ -1837,6 +1837,56 @@ static void testV5DemandLifetime()
     if (!kind) CHECK(x.m->allOff() && !x.m->fw.authed);
     quiet(*x.m, "V5 demand owner teardown");
   }
+  // A fresh decoder admission while the domain is off has no DMA to fence.
+  {
+    Run x(6);
+    CHECK(x.go() == kOk && x.b->firstHfi);
+    auto &core = *x.b;
+    for (unsigned cycle = 0; cycle < 3; ++cycle) {
+      Lease lease;
+      CHECK(lease.layout.initCodec(caps::CodecId::Vp9, 1920, 1088, 8));
+      lease.demand.decoder = true;
+      lease.demand.mbpf = vload::mbpf(1920, 1088);
+      CHECK(core.admit(lease) == kOk);
+      core.pst.on = false;
+      const auto reads = core.ops.reads, writes = core.log.writes;
+      const int rc = core.prepareResidentSession(lease);
+      CHECK(!lease.arena.cpu && !core.watchdogSeen && !core.rep.fsr && !core.quarantineReason);
+      CHECK(core.ops.reads == reads && core.log.writes == writes);
+      CHECK(rc == kErrBusy && core.cleanReject(rc));
+      CHECK(core.releaseResidentSession(lease) == kOk && !core.leaseCount());
+      CHECK(core.ops.reads == reads && core.log.writes == writes);
+      core.pst.on = true;
+      CHECK(core.admit(lease) == kOk && core.prepareResidentSession(lease) == kOk);
+      CHECK(lease.arena.cpu && core.releaseResidentSession(lease) == kOk);
+      CHECK(!core.leaseCount() && !core.quarantineReason);
+    }
+  }
+  // The same power indication cannot excuse a fault or uncertain ownership.
+  for (unsigned kind = 0; kind < 6; ++kind) {
+    Run x(6);
+    CHECK(x.go() == kOk);
+    auto &core = *x.b;
+    Lease lease;
+    CHECK(lease.layout.initCodec(caps::CodecId::Vp9, 1920, 1088, 8));
+    lease.demand.decoder = true;
+    lease.demand.mbpf = vload::mbpf(1920, 1088);
+    CHECK(core.admit(lease) == kOk);
+    if (kind == 2) CHECK(core.prepareResidentSession(lease) == kOk && lease.arena.cpu);
+    core.pst.on = false;
+    if (kind == 0) core.watchdogSeen = 8;
+    if (kind == 1) core.rep.fsr = 2;
+    if (kind == 3) core.fst.loaded = false;
+    if (kind == 4) core.quarantineReason = kErrHfiTimeout;
+    if (kind == 5) { core.pst.on = true; core.pst.axi0 = false; }
+    const int rc = core.prepareResidentSession(lease);
+    CHECK(rc == kErrHfi && !core.cleanReject(rc));
+    if (kind == 2) CHECK(lease.arena.cpu);
+    if (kind == 0 || kind == 1 || kind == 4) {
+      const int expected = kind == 0 ? kErrWatchdog : kind == 1 ? kErrFault : kErrHfiTimeout;
+      CHECK(core.teardown() == expected && core.quarantineReason == expected && core.dmaHeld);
+    }
+  }
   // Resident session prepare/release quarantine checks: TLB sync timeout retains arena and sets quarantine.
   {
     Run x(6);
