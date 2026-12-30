@@ -14,7 +14,9 @@ import tomllib
 
 PROJECT = Path(__file__).resolve().parents[2]
 STATUS_APP = 'PianoStatus'
+KEYBOARD = 'Library/Input Methods/PianoTouchKeyboard.app/Contents'
 BINARIES = (
+    f'{KEYBOARD}/MacOS/PianoTouchKeyboard',
     'usr/local/bin/gop-shot',
     'usr/local/bin/hardware-diag', 'usr/local/bin/piano-torch',
     'usr/local/bin/piano-virt',
@@ -41,6 +43,10 @@ REQUIRED = (
     'Library/LaunchDaemons/org.piano.sm8750-usb-shell.plist',
     'Library/LaunchDaemons/org.piano.thermald.plist',
     'Library/LaunchDaemons/org.piano.camera.extension.plist',
+    f'{KEYBOARD}/Info.plist',
+    f'{KEYBOARD}/_CodeSignature/CodeResources',
+    *(f'{KEYBOARD}/Resources/{lang}.lproj/InfoPlist.strings' for lang in ('en', 'zh-Hans', 'zh-Hant')),
+    'Library/LaunchAgents/org.piano.touchkeyboard.plist',
     'Library/LaunchAgents/org.piano.osk.plist',
     'Library/LaunchAgents/org.piano.status.plist',
 )

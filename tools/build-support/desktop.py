@@ -40,6 +40,7 @@ RELOCATED = (
     ('usr/local/libexec/', 'opt/piano/libexec/', False),
     ('Library/PrivilegedHelperTools/', 'opt/piano/libexec/', False),
     ('Applications/', 'opt/piano/Applications/', True),
+    ('Library/Input Methods/', 'opt/piano/Applications/', True),
     ('Library/LaunchDaemons/', 'System/Library/LaunchDaemons/', False),
     ('Library/LaunchAgents/', 'System/Library/LaunchAgents/', False),
     ('Library/Displays/', 'opt/piano/share/Displays/', True),
@@ -60,13 +61,13 @@ def relocate(files, work):
                 moved['/' + item['path']] = '/' + target
                 if link:
                     # An application bundle is one entry: the bundle directory.
-                    parts = 2 if old == 'Applications/' else None
+                    parts = old.count('/') + 1 if new == 'opt/piano/Applications/' else None
                     head = '/'.join(item['path'].split('/')[:parts])
                     links[head] = new + head[len(old):]
                 item['path'] = target
                 break
-    if any(any(c in path for c in ' \t\n') for path in links):
-        raise ValueError('relocated paths must not contain white space')
+    if any(any(c in path for c in '\t\n') for path in links):
+        raise ValueError('relocated paths must not contain tabs or newlines')
     staging = work / 'relocated'
     for index, item in enumerate(files):
         if item['volume'] != 'Project':

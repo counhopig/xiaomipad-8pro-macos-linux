@@ -30,7 +30,7 @@ while IFS="$tab" read -r old new; do
         printf 'project-links: /%s -> /%s\n' "$old" "$new"
 done < "$list"
 # A link to a program that a newer image no longer has.
-for entry in "$root"/usr/local/bin/* "$root"/Applications/*; do
+for entry in "$root"/usr/local/bin/* "$root"/Applications/* "$root/Library/Input Methods"/*; do
     [ -L "$entry" ] || continue
     target=$(/usr/bin/readlink "$entry") || continue
     case $target in

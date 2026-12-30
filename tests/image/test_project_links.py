@@ -4,6 +4,7 @@
 Data template it adds to the Data volume."""
 from pathlib import Path
 import plistlib
+import runpy
 import shutil
 import subprocess
 import sys
@@ -489,6 +490,47 @@ def tree(root, files):
 
 
 class ProjectLinks(unittest.TestCase):
+    def test_input_method_bundle(self):
+        repo = SCRIPT.parents[1]
+        support = repo / 'tools/build-support'
+        utilities = runpy.run_path(str(support / 'utilities.py'))
+        relocate = runpy.run_path(str(support / 'desktop.py'))['relocate']
+        bundle = 'Library/Input Methods/PianoTouchKeyboard.app'
+        binary = bundle + '/Contents/MacOS/PianoTouchKeyboard'
+        launch = 'Library/LaunchAgents/org.piano.touchkeyboard.plist'
+        target = 'opt/piano/Applications/PianoTouchKeyboard.app'
+        self.assertIn(binary, utilities['BINARIES'])
+        self.assertIn(launch, utilities['REQUIRED'])
+        self.assertIn(bundle + '/Contents/_CodeSignature/CodeResources', utilities['REQUIRED'])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stage = root / 'install'
+            for name in (binary, bundle + '/Contents/Info.plist', launch):
+                path = stage / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if name == launch:
+                    shutil.copyfile(repo / 'userland/osk' / path.name, path)
+                else:
+                    path.touch()
+            files = [dict(source=str(path), path=str(path.relative_to(stage)), mode=mode, volume='Project')
+                     for path, mode in utilities['install_entries'](stage)]
+            listing = relocate(files, root)
+            self.assertEqual(listing.read_text(), f'{bundle}\t{target}\n')
+            items = {item['path']: item for item in files}
+            program = target + '/Contents/MacOS/PianoTouchKeyboard'
+            self.assertEqual(items[program]['mode'], 0o755)
+            agent = plistlib.loads(Path(items['System/' + launch]['source']).read_bytes())
+            self.assertEqual(agent['ProgramArguments'], ['/' + program])
+            self.assertEqual(agent['LimitLoadToSessionType'], ['LoginWindow', 'Aqua'])
+            (root / target).mkdir(parents=True)
+            subprocess.run(['sh', SCRIPT, listing, root], capture_output=True, check=True)
+            self.assertEqual(str((root / bundle).readlink()), '/' + target)
+            (root / target).rmdir()
+            listing.write_text('')
+            subprocess.run(['sh', SCRIPT, listing, root], capture_output=True, check=True)
+            self.assertFalse((root / bundle).is_symlink())
+
+
     def test_only_project_links_are_replaced_or_removed(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
