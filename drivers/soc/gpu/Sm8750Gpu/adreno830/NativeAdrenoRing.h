@@ -52,7 +52,7 @@ struct NativeAdrenoRingRegs {
 };
 extern const NativeAdrenoRingRegs NativeAdrenoRingGen8Regs;
 struct NativeAdrenoRingWptrStats {
-    uint32_t writes;     /* fenced WPTR writes */
+    uint32_t writes;     /* fenced dwords, including WPTR and switch registers */
     uint32_t dropped;    /* writes the fence dropped at least once */
     uint32_t retries;    /* repeated writes in total */
     uint32_t slow;       /* writes that needed more than NativeAdrenoRingWptrSlowAfter retries (recorded, ARCHITECTURE 4.13.2) */
@@ -85,6 +85,7 @@ class NativeAdrenoRing final {
     bool attached_=false,poisoned_=false,reset_pending_=false;
     uint32_t context_=0;
     IOReturn poison();
+    IOReturn writeFencedWord(uint32_t reg,uint32_t value,uint32_t dropped);
     size_t switchWords(uint32_t *words,size_t at) const;
     /* wait: the fence a context entry waits for. */
     IOReturn emitPrologue(uint32_t at,bool reset,uint32_t wait,uint32_t *end);

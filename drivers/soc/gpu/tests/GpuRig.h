@@ -54,7 +54,12 @@ class Rig {
     {
         Rig *r=self(c);
         if(reg==A8XX_GMUCX_PWR_COL_PREEMPTION_KEEPALIVE) {r->keepalive_=value;return r->asleep;}
-        if(r->drops) {--r->drops;r->dropped_=reg==A8XX_CP_RB_WPTR?A830_AHB_FENCE_STATUS_WRITEDROPPED0:A830_AHB_FENCE_STATUS_WRITEDROPPED1;return 0;}
+        if(r->drop_reg)r->writes.push_back(reg);
+        if(r->drops && (!r->drop_reg || r->drop_reg==reg)) {
+            --r->drops;
+            r->dropped_=reg==A8XX_CP_RB_WPTR?A830_AHB_FENCE_STATUS_WRITEDROPPED0:A830_AHB_FENCE_STATUS_WRITEDROPPED1;
+            return 0;
+        }
         r->dropped_=0;
         const auto half=[&](uint64_t &to,bool high) {to=high?uint32_t(to)|uint64_t(value)<<32:to>>32<<32|value;};
         if(reg==A8XX_CP_RB_WPTR) {
@@ -165,6 +170,8 @@ public:
     uint32_t pause_at=0;                               /* a step ends in this IB, and the next one goes on from there */
     std::map<uint32_t,uint64_t> lasts;                 /* ns on the CP that the IBs with these tags take; the steps end in them */
     bool slow_switch=false;                            /* no switch is done yet */
+    uint32_t drop_reg=0;                               /* when set, trace fenced writes and drop only this register */
+    std::vector<uint32_t> writes;
     unsigned drops=0,changes=0;                        /* writes that do not reach the GPU; switches done */
     std::vector<uint32_t> ran;                         /* the first dword of every IB, in the order the CP ran them */
     std::vector<uint64_t> faults,flushed_mapped;       /* flushed_mapped: pages the tables still had when they left the TLB */

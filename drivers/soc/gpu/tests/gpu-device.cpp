@@ -1690,6 +1690,41 @@ static void switching()
     CHECK(!put(Low,43) && !put(High,44));
     rig.run();
     CHECK(done({44,43}) && !rings.failed() && rig.faults.empty());
+
+    /* GX wakes between dwords. Retry only the lost half, including on a return to an address already in the registers. */
+    const uint32_t smmu=A8XX_CP_CONTEXT_SWITCH_SMMU_INFO,restore=A8XX_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR;
+    const Tags ordered={smmu,smmu+1,restore,restore+1,A8XX_CP_CONTEXT_SWITCH_CNTL};
+    unsigned covered[GpuRings::Count][4]={};
+    for(unsigned i=0;i<1024;++i) {
+        const unsigned at=(i/GpuRings::Count)%4,to=(rings.current()+1)%GpuRings::Count;
+        rig.writes.clear();
+        rig.drop_reg=ordered[at];
+        rig.drops=1;
+        Tags expected=ordered;
+        expected.insert(expected.begin()+at,ordered[at]);
+        CHECK(!put(to,45) && rig.writes==expected && !rig.drops);
+        rig.run();
+        CHECK(done({45}) && rings.current()==to && !rings.failed());
+        ++covered[to][at];
+    }
+    for(const auto &ring:covered)for(unsigned count:ring)CHECK(count==64);
+
+    /* Neither a later dword nor the switch request may follow a timeout. Recovery must make a fresh switch possible. */
+    for(unsigned at=0;at<4;++at) {
+        const unsigned from=rings.current(),to=(from+1)%GpuRings::Count;
+        rig.writes.clear();
+        rig.drop_reg=ordered[at];
+        rig.drops=NativeAdrenoRingWptrRetries;
+        Tags expected(ordered.begin(),ordered.begin()+at);
+        expected.insert(expected.end(),rig.drops,ordered[at]);
+        CHECK(put(to,46)==kIOReturnTimeout && rings.failed() && rings[from].poisoned());
+        CHECK(rig.writes==expected && !rig.drops && rig.ran.empty());
+        rig.drop_reg=rig.drops=0;
+        rig.recover(false);
+        CHECK(!put(Low,47));
+        rig.run();
+        CHECK(done({47}) && !rings.failed());
+    }
 }
 
 int main()

@@ -70,14 +70,25 @@ IOReturn NativeAdrenoRing::poison()
 {
     __atomic_store_n(&poisoned_,true,__ATOMIC_RELEASE);return kIOReturnIOError;
 }
+/* A successful high write can clear WRITEDROPPED1 from a lost low write as GX wakes. Check and retry each dword
+ * before advancing, so a switch can only start with both halves of each address in place. */
+IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped)
+{
+    for(unsigned i=0;i<words;++i) {
+        const IOReturn result=writeFencedWord(reg+i,uint32_t(value),dropped);
+        if(result)return result;
+        value>>=32;
+    }
+    return kIOReturnSuccess;
+}
 /* KGSL gen8_fenced_write (ARCHITECTURE 4.13.2): a write that arrives while the GX domain is not ready is dropped and flagged. It is
  * then given again after 10 us, at most 200 times; more than 100 tries is recorded, the 200th failure is an error and poisons the
  * ring (the device goes to recovery). The status is not cleared between tries, as in KGSL and Linux. */
-IOReturn NativeAdrenoRing::writeFenced(uint32_t reg,uint64_t value,unsigned words,uint32_t dropped)
+IOReturn NativeAdrenoRing::writeFencedWord(uint32_t reg,uint32_t value,uint32_t dropped)
 {
     ++wptr_.writes;
     for(uint32_t tries=0;;++tries) {
-        for(unsigned i=0;i<words;++i)if(io_.write32(io_.cookie,reg+i,uint32_t(value>>(32*i))))return poison();
+        if(io_.write32(io_.cookie,reg,value))return poison();
         if(!io_.fence_status)return kIOReturnSuccess;
         uint32_t status=0;
         if(io_.barrier(io_.cookie) || io_.fence_status(io_.fence_cookie,0,&status))return poison();

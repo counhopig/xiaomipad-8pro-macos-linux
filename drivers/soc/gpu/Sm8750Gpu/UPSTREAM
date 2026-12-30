@@ -54,3 +54,7 @@ adapt yzddmr6/onepluspad-2pro-macos v1.1.0, commits
 3b47a26e7951103e2ed6e8d33bb5f15270974c6d and c457af4a146a926ff89837d91d87a1f9b753f421.
 A830Dcvs and A830Governor are MIT. Board code and tests are BSD-2-Clause-Patent.
 Piano retains its clock tables and trace points and publishes the latest frame atomically.
+
+Gen8 AHB fence window and per-dword checks (MIT) adapt yzddmr6/onepluspad-2pro-macos v1.1.0,
+813306612b56dfdebbae891fa71478097bfae084 and ff75edc147a1b227255934d231569521e521427e.
+Piano retries iteratively and exercises both halves through the local four-ring model.
