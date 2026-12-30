@@ -229,3 +229,13 @@
 "osk.protected" = "Switch Control";
 "osk.auto" = "Auto-show keyboard";
 "osk.hint" = "Tap a text field with a finger or pen when no physical keyboard is attached.";
+"fp.title" = "Fingerprint · Experimental";
+"fp.checking" = "Checking…";
+"fp.disabled" = "Disabled";
+"fp.driver" = "Driver unavailable";
+"fp.abi" = "Unsupported driver ABI";
+"fp.helper" = "Helper not installed";
+"fp.denied" = "Owner unavailable";
+"fp.error" = "Check failed";
+"fp.unreachable" = "Broker unreachable";
+"fp.reachable" = "Broker reachable";

@@ -5,6 +5,10 @@
 #import "../osk/OskMessages.h"
 #import <QuartzCore/QuartzCore.h>
 #include <CoreGraphics/CoreGraphics.h>
+#import <IOKit/IOKitLib.h>
+#include "FingerprintAvailability.h"
+#include <sys/sysctl.h>
+#include <errno.h>
 #include <math.h>
 #include <string.h>
 
@@ -14,6 +18,49 @@
 
 static NSString *LPop(NSString *key) {
     return NSLocalizedString(key, nil);
+}
+
+// The installed owner CLI verifies the root peer and IPC version. FP_PING
+// returns without opening a user client or preparing the sensor.
+static int pingFingerprintBroker(void) {
+    NSString *path = @PIANO_FP_STORAGE_BASE "bin/piano-fp-cli";
+    struct stat cli;
+    if (lstat(path.fileSystemRepresentation, &cli)) return errno == ENOENT ? -1 : FP_FAILED;
+    if (!fingerprintHelperSafe(&cli)) return FP_FAILED;
+    NSTask *task = [NSTask new];
+    task.executableURL = [NSURL fileURLWithPath:path];
+    task.arguments = @[@"daemon-ping"];
+    task.standardOutput = task.standardError = NSFileHandle.fileHandleWithNullDevice;
+    if (![task launchAndReturnError:NULL]) return FP_FAILED;
+    [task waitUntilExit];
+    return task.terminationReason == NSTaskTerminationReasonExit ? task.terminationStatus : FP_FAILED;
+}
+
+static NSString *fingerprintStatus(void) {
+    size_t size = 0;
+    NSMutableData *args = nil;
+    if (!sysctlbyname("kern.bootargs", NULL, &size, NULL, 0)) {
+        args = [NSMutableData dataWithLength:size + 1];
+        if (sysctlbyname("kern.bootargs", args.mutableBytes, &size, NULL, 0)) args = nil;
+    }
+    io_service_t service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching(PIANO_FP_SERVICE));
+    id abi = nil;
+    if (service) {
+        abi = CFBridgingRelease(IORegistryEntryCreateCFProperty(service, CFSTR("PianoFingerprintABI"), NULL, 0));
+        IOObjectRelease(service);
+    }
+    BOOL compatible = [abi isEqual:@(PIANO_FP_ABI_VERSION)];
+    switch (fingerprintAvailability(args.bytes, service != 0, compatible ? PIANO_FP_ABI_VERSION : 0,
+                                    pingFingerprintBroker)) {
+        case FingerprintDisabled: return LPop(@"fp.disabled");
+        case FingerprintNoDriver: return LPop(@"fp.driver");
+        case FingerprintABI: return LPop(@"fp.abi");
+        case FingerprintNoHelper: return LPop(@"fp.helper");
+        case FingerprintUnreachable: return LPop(@"fp.unreachable");
+        case FingerprintDenied: return LPop(@"fp.denied");
+        case FingerprintError: return LPop(@"fp.error");
+        case FingerprintReachable: return LPop(@"fp.reachable");
+    }
 }
 
 static const CGFloat kPopoverWidth = 356.0;
@@ -944,6 +991,8 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     NSButton *_restoreChargeDetail;
 
     // Overview
+    NSTextField *_fingerprint;
+    NSUInteger _fingerprintRequest;
     PianoFlippedView *_dashboardGroup, *_keyboardRow;
     NSButton *_keyboardButton, *_automaticKeyboard;
     KeyboardState _keyboard;
@@ -1248,12 +1297,27 @@ static PianoDotView *addDot(NSView *parent, CGFloat y, NSColor *color) {
     }
 }
 
+- (void)checkFingerprint {
+    NSUInteger request = ++_fingerprintRequest;
+    _fingerprint.stringValue = LPop(@"fp.checking");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *status = fingerprintStatus();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (request == self->_fingerprintRequest) self->_fingerprint.stringValue = status;
+        });
+    });
+}
+
 - (void)buildOverview {
     NSFont *title = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
     NSFont *hero = [NSFont monospacedSystemFontOfSize:23 weight:NSFontWeightBold];
     NSFont *small = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
     NSFont *rate = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold];
     NSColor *secondary = NSColor.secondaryLabelColor;
+    PianoFlippedView *row = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 16)];
+    [_dashboardGroup addSubview:row];
+    addLabel(row, NSMakeRect(6, 0, 160, 16), LPop(@"fp.title"), title, NSColor.labelColor, NSTextAlignmentLeft);
+    _fingerprint = addLabel(row, NSMakeRect(166, 0, 160, 16), @"—", small, secondary, NSTextAlignmentRight);
     _computeRow = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 106)];
     [_dashboardGroup addSubview:_computeRow];
     _cpuCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kTileWidth, 106)];
@@ -1781,7 +1845,7 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
         BOOL overview = _selectedTab == PianoPopoverTabOverview;
         BOOL power = _selectedTab == PianoPopoverTabPower;
         BOOL hardware = _selectedTab == PianoPopoverTabHardware;
-        _keyboardRow.hidden = !overview;
+        _keyboardRow.hidden = _fingerprint.superview.hidden = !overview;
         _computeRow.hidden = !overview || !_prefs.showPanelCompute;
         _netCard.hidden = !overview || !_prefs.showPanelNetwork;
         _powerCard.hidden = !overview || !_prefs.showPanelPower;
@@ -1811,7 +1875,7 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
         [_hwCard setFrameSize:NSMakeSize(kInnerWidth, _usbLabel.hidden ? 58 : 72)];
 
         bodyH = 0;
-        for (NSView *section in @[_keyboardRow, _computeRow, _netCard, _powerCard, _androidBtn, _emptyHintCard,
+        for (NSView *section in @[_keyboardRow, _computeRow, _netCard, _powerCard, _androidBtn, _emptyHintCard, _fingerprint.superview,
                                  _flowCard, _powerDetailGroup, _gfxCard, _computeCard, _hwCard]) {
             if (section.hidden) continue;
             if (bodyH) bodyH += 6;

@@ -8,6 +8,14 @@
 本仓库只支持已解锁的小米平板 8 Pro（`piano`）。实测机型为 16 GB 内存、512 GB UFS、BOE 面板。其他容量和面板需要独立验证。
 别的 SM8750 设备也不能直接装。代码把芯片通用的部分和每块板子的部分分开了，移植到别的设备要写这块板子的参数和驱动，见[架构](ARCHITECTURE.md)和[参与贡献](../CONTRIBUTING.md)。
 
+## 为什么 Piano 的系统设置里没有触控 ID？
+
+在 macOS 26C62 上，原生系统设置的 `device.touchID` 与 AKS、ACM 之间的接口约定尚未验证，也无法验证 Goodix QTEE 匹配结果的真实来源。因此原生触控 ID（Route C）保持停用。Piano 不会伪造系统设置，也不会为此改动 FileVault、查找（Find My）、ADP 或 SecureToken。
+
+这里介绍的实验性 Route B 仅用于所有者在本机图形会话中执行的 `sudo`（例如在终端中），仍可回退到密码。驱动默认关闭（未指定 `piano-fp` 或设为 `piano-fp=0`）。如需试用，请编辑 `EFI/UniXNU/unixnu.toml` 中 `id = "macos"` 的启动项。在原有 `args` 引号内保留其他参数，确保只有一个 `piano-fp=1`。仅当没有该键时才添加 `args = "piano-fp=1"`。修改或移除该参数后需重启。
+
+仅修改启动参数无法启用认证。还需[单独配置所有者环境](../userland/fingerprint/README.md)，包括安装代理服务、准备私有资源、选择 `sudo` 选项安装 PAM、录入指纹并由所有者启用 `sudo-on`。打开 PianoStatus 时会检查驱动 ABI 和代理服务连通性，不会扫描指纹。“代理服务可连接”仅表示这两项检查通过，无法确认录入情况、PAM 策略或指纹匹配结果。
+
 ## 会清空数据吗，能装回 Android 吗
 
 主机 `tools/install install` 新装和重装只在 RAM 里预览，不重分区、不擦除、也不生成完整备份。平板 `installer.img` 在最终确认页长按 2 秒后能写盘，全新安装清空 Android 用户数据，重装清空 macOS 数据。恢复原厂同样擦除数据。先另存个人文件和可独立恢复的原厂 GPT、A 槽启动三件套，再按[准备](INSTALL.md#准备)及[平板安装](INSTALL.md#在平板上安装)核对设备和布局。实测仅在 BOE 样机启动 RAM 安装器、使用 THP 触控、同步 RTC、扫描 Wi-Fi 和采集固件，另更新 ESP 并启动无密钥 macOS。未在真机执行上述擦盘操作或在 FAT 重命名时断电。

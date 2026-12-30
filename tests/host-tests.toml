@@ -1170,7 +1170,7 @@ if [[ $(uname -s) == Darwin ]]; then
     binary="$app/Contents/MacOS/popover-test"
     clang -Wall -Wextra -Werror -fobjc-arc -fblocks -mmacosx-version-min=14.0 -I. \
         tests/popover_test.m StatusPopoverView.m MenuBarRenderer.m -framework AppKit -framework Foundation \
-        -framework CoreFoundation -framework CoreGraphics -framework QuartzCore -o "$binary"
+        -framework CoreFoundation -framework CoreGraphics -framework QuartzCore -framework IOKit -o "$binary"
     for lang in en zh-Hans; do
         EXPECTED_LANGUAGE="$lang" "$binary" -AppleLanguages "(\"$lang\")"
     done
@@ -1201,6 +1201,11 @@ run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sa
 name = "menubar-version"
 paths = ["userland/menubar/PianoVersion.h", "userland/menubar/tests/"]
 run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/version_test.c -o $OUT/t && $OUT/t"
+
+[[test]]
+name = "menubar-fingerprint"
+paths = ["userland/menubar/", "userland/fingerprint/"]
+run = "clang -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -Iuserland/menubar userland/menubar/tests/fingerprint_test.c -o $OUT/t && $OUT/t"
 
 [[test]]
 name = "menubar-format"

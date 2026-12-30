@@ -47,6 +47,15 @@ class LocalizationTest(unittest.TestCase):
             table[key] = value
         return table
 
+    def test_fingerprint_states(self):
+        states = "title checking disabled driver abi helper denied error unreachable reachable".split()
+        reachable = {"en": "Broker reachable", "zh-Hans": "代理服务可连接", "zh-Hant": "代理服務可連線"}
+        for lang, wording in reachable.items():
+            table = self.table(lang)
+            self.assertEqual(len({table["fp." + key] for key in states}), len(states))
+            self.assertEqual(table["fp.reachable"], wording)
+            self.assertNotIn("Touch ID", table["fp.title"])
+
     def test_runtime_keys_and_parity(self):
         en, zh = self.table('en'), self.table('zh-Hans')
         hant = self.table('zh-Hant')

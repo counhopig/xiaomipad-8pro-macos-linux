@@ -8,6 +8,14 @@
 This repository targets the unlocked Xiaomi Pad 8 Pro (`piano`). The tested device has 16 GB of RAM, 512 GB UFS and a BOE panel. Other configurations require separate validation.
 Other SM8750 devices cannot be installed directly either. The code keeps the chip's common parts separate from each board's parts; porting to another device means writing that board's parameters and drivers; see [architecture](ARCHITECTURE.en.md) and [contributing](../CONTRIBUTING.en.md).
 
+## Why is Touch ID missing from System Settings on Piano?
+
+On macOS 26C62, the native Settings `device.touchID` contract with AKS and ACM remains unverified. We also cannot authenticate the origin of the Goodix QTEE match result. Native Touch ID (Route C) stays disabled. Piano never spoofs Settings or changes FileVault, Find My, ADP or SecureToken for this feature.
+
+Experimental Route B here covers only local `sudo` in the owner's graphical session, such as Terminal. It keeps password fallback. The driver defaults to off (`piano-fp` absent or `piano-fp=0`). To opt in, edit the macOS entry (`id = "macos"`) in `EFI/UniXNU/unixnu.toml`. Preserve the other arguments and set exactly one `piano-fp=1` inside the existing `args` quotes. Add `args = "piano-fp=1"` only if the key is missing. Reboot after changing or removing the token.
+
+The boot option alone cannot enable authentication. The [separate owner setup](../userland/fingerprint/README.md) requires the broker, private assets, PAM installation with the `sudo` option, enrollment and owner opt-in (`sudo-on`). Opening PianoStatus checks the driver ABI and pings the broker without scanning. “Broker reachable” confirms only those checks. It cannot confirm enrollment, PAM policy or a successful match.
+
 ## Will it erase my data, and can I go back to Android
 
 Host `tools/install install` boots RAM for fresh and reinstall previews without repartitioning, erasing or making full backups. On the tablet, holding for 2 seconds on the final `installer.img` confirmation page permits writes. Clean installation erases Android user data. Reinstallation erases macOS data. Stock restore also erases data. Save personal files and independent stock GPT and slot A triplet copies first. Check [Preparation](INSTALL.en.md#preparation) and [tablet installation](INSTALL.en.md#install-on-the-tablet). The BOE test covered RAM startup, THP touch, RTC sync, Wi-Fi scanning and firmware collection. A separate ESP update booted keyless macOS. The erases described here and power loss during a FAT rename remain untested on hardware.

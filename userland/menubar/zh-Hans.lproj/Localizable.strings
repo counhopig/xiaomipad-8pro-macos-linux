@@ -229,3 +229,13 @@
 "osk.protected" = "切换控制保护中";
 "osk.auto" = "无实体键盘时自动显示";
 "osk.hint" = "无实体键盘时，用手指或笔轻点文本框即可显示键盘。";
+"fp.title" = "指纹 · 实验性";
+"fp.checking" = "正在检查…";
+"fp.disabled" = "已停用";
+"fp.driver" = "驱动不可用";
+"fp.abi" = "不支持此驱动 ABI";
+"fp.helper" = "未安装助手";
+"fp.denied" = "所有者不可用";
+"fp.error" = "检查失败";
+"fp.unreachable" = "无法连接代理服务";
+"fp.reachable" = "代理服务可连接";

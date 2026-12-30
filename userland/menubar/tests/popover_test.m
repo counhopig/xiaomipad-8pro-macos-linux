@@ -397,6 +397,8 @@ int main(void) {
         ChargeRecorder *keyboard = [ChargeRecorder new];
         controller.delegate = (id)keyboard;
         NSButton *toggle = [controller valueForKey:@"keyboardButton"];
+        NSTextField *fingerprint = [controller valueForKey:@"fingerprint"];
+        assert(fingerprint && [fingerprint.stringValue isEqual:@"—"]);
         NSButton *automatic = [controller valueForKey:@"automaticKeyboard"];
         assert(!toggle.enabled && !automatic.enabled);
         [controller updateKeyboard:(KeyboardState){true, false, false, false}];
@@ -433,6 +435,7 @@ int main(void) {
             assert([tabs sendAction:tabs.action to:tabs.target]);
             assert(controller.selectedTab == i && !tabs.hidden);
             assert(toggle.superview.hidden == (i != 0));
+            assert(fingerprint.superview.hidden == (i != 0));
             NSSize size = controller.preferredContentSize;
             assert(size.width == 356 && size.height <= 520 && NSEqualSizes(root.frame.size, size));
             for (NSInteger j = 0; j < 3; j++) {
@@ -616,8 +619,8 @@ int main(void) {
         prefs.showPanelBootSwitch = YES;
         [controller setPrefs:prefs];
         [controller updateBootMailbox:@{@"pending-next": @"fastboot"}];
-        // The keyboard row adds its height and one section gap to the full dashboard.
-        assert(controller.preferredContentSize.height <= 520 + NSHeight(toggle.superview.frame) + 6 && !pending.hidden);
+        // The keyboard and fingerprint rows each add one section gap to the full dashboard.
+        assert(controller.preferredContentSize.height <= 520 + NSHeight(toggle.superview.frame) + NSHeight(fingerprint.superview.frame) + 12 && !pending.hidden);
         assert(NSHeight(scroll.documentView.frame) <= NSHeight(scroll.frame));
         [controller updateBootMailbox:@{}];
         [restore performClick:nil];

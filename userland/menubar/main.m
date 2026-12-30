@@ -902,6 +902,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)popoverWillShow:(NSNotification *)notification {
     (void)notification;
     _popoverOpen = YES;
+    if (self.popover.behavior == NSPopoverBehaviorTransient) [_popoverController checkFingerprint];
     [_popoverController updateKeyboard:(KeyboardState){0}];
     [NSDistributedNotificationCenter.defaultCenter addObserver:self selector:@selector(keyboardState:)
         name:OSK_STATE object:nil suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];

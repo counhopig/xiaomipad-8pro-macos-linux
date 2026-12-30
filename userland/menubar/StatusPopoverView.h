@@ -44,6 +44,7 @@ typedef NS_ENUM(NSInteger, PianoPopoverTab) {
                        commitShort:(nullable NSString *)commitShort
                              prefs:(PianoStatusPrefs)prefs;
 
+- (void)checkFingerprint;
 - (void)updateKeyboard:(KeyboardState)state;
 - (void)setPrefs:(PianoStatusPrefs)prefs;
 

@@ -229,3 +229,13 @@
 "osk.protected" = "切換控制保護中";
 "osk.auto" = "無實體鍵盤時自動顯示";
 "osk.hint" = "沒有實體鍵盤時，用手指或筆輕點文字欄位即可顯示鍵盤。";
+"fp.title" = "指紋 · 實驗性";
+"fp.checking" = "正在檢查…";
+"fp.disabled" = "已停用";
+"fp.driver" = "驅動程式無法使用";
+"fp.abi" = "不支援此驅動程式 ABI";
+"fp.helper" = "未安裝輔助程式";
+"fp.denied" = "擁有者無法使用";
+"fp.error" = "檢查失敗";
+"fp.unreachable" = "無法連線至代理服務";
+"fp.reachable" = "代理服務可連線";
