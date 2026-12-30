@@ -1314,10 +1314,6 @@ static PianoDotView *addDot(NSView *parent, CGFloat y, NSColor *color) {
     NSFont *small = [NSFont monospacedDigitSystemFontOfSize:10.5 weight:NSFontWeightMedium];
     NSFont *rate = [NSFont monospacedSystemFontOfSize:12 weight:NSFontWeightBold];
     NSColor *secondary = NSColor.secondaryLabelColor;
-    PianoFlippedView *row = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 16)];
-    [_dashboardGroup addSubview:row];
-    addLabel(row, NSMakeRect(6, 0, 160, 16), LPop(@"fp.title"), title, NSColor.labelColor, NSTextAlignmentLeft);
-    _fingerprint = addLabel(row, NSMakeRect(166, 0, 160, 16), @"—", small, secondary, NSTextAlignmentRight);
     _computeRow = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 106)];
     [_dashboardGroup addSubview:_computeRow];
     _cpuCard = [[PianoBentoCardView alloc] initWithFrame:NSMakeRect(0, 0, kTileWidth, 106)];
@@ -1448,14 +1444,15 @@ static NSTextField *addMetric(NSView *parent, CGFloat x, NSString *name, NSColor
     _netInterfaceLabel.hidden = _netKvIfaceVal.hidden = _netKvIfaceVal.superview.hidden = YES;
     _netKvPacketsVal = addRow(_computeCard, 160, LPop(@"panel.net.kv.packets"), NULL);
 
-    _hwCard = addCard(_dashboardGroup, 58, LPop(@"panel.hw.sysSection"));
+    _hwCard = addCard(_dashboardGroup, 72, LPop(@"panel.hw.sysSection"));
     NSString *version = [NSString stringWithFormat:@"v%@", _appVersion];
     if (_commitShort.length) version = [version stringByAppendingFormat:@" · %@", _commitShort];
     _hwCommitLabel = addLabel(_hwCard, NSMakeRect(168, 8, 152, 15), version,
         [NSFont monospacedSystemFontOfSize:10 weight:NSFontWeightRegular], NSColor.secondaryLabelColor, NSTextAlignmentRight);
     _storageLabel = addRow(_hwCard, 24, LPop(@"panel.hw.storage"), NULL);
     _hwKvSysVal = addRow(_hwCard, 38, LPop(@"panel.hw.kv.sys"), NULL);
-    _usbLabel = addRow(_hwCard, 52, LPop(@"panel.hw.reset"), NULL);
+    _fingerprint = addRow(_hwCard, 52, LPop(@"fp.title"), NULL);
+    _usbLabel = addRow(_hwCard, 66, LPop(@"panel.hw.reset"), NULL);
     _usbLabel.hidden = _usbLabel.superview.hidden = YES;
 }
 
@@ -1845,7 +1842,7 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
         BOOL overview = _selectedTab == PianoPopoverTabOverview;
         BOOL power = _selectedTab == PianoPopoverTabPower;
         BOOL hardware = _selectedTab == PianoPopoverTabHardware;
-        _keyboardRow.hidden = _fingerprint.superview.hidden = !overview;
+        _keyboardRow.hidden = !overview;
         _computeRow.hidden = !overview || !_prefs.showPanelCompute;
         _netCard.hidden = !overview || !_prefs.showPanelNetwork;
         _powerCard.hidden = !overview || !_prefs.showPanelPower;
@@ -1872,10 +1869,11 @@ static NSString *chargeSettingName(unsigned limit, BOOL manual) {
         CGFloat packetsY = _netKvIfaceVal.hidden ? NSMinY(interfaceRow) : NSMaxY(interfaceRow);
         [_netKvPacketsVal.superview setFrameOrigin:NSMakePoint(12, packetsY)];
         [_computeCard setFrameSize:NSMakeSize(kInnerWidth, NSMaxY(_netKvPacketsVal.superview.frame) + 6)];
-        [_hwCard setFrameSize:NSMakeSize(kInnerWidth, _usbLabel.hidden ? 58 : 72)];
+        NSView *lastRow = _usbLabel.hidden ? _fingerprint.superview : _usbLabel.superview;
+        [_hwCard setFrameSize:NSMakeSize(kInnerWidth, NSMaxY(lastRow.frame) + 6)];
 
         bodyH = 0;
-        for (NSView *section in @[_keyboardRow, _computeRow, _netCard, _powerCard, _androidBtn, _emptyHintCard, _fingerprint.superview,
+        for (NSView *section in @[_keyboardRow, _computeRow, _netCard, _powerCard, _androidBtn, _emptyHintCard,
                                  _flowCard, _powerDetailGroup, _gfxCard, _computeCard, _hwCard]) {
             if (section.hidden) continue;
             if (bodyH) bodyH += 6;
