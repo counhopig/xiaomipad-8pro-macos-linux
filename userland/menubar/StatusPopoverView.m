@@ -992,7 +992,9 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
     PianoFlippedView *_dashboardGroup, *_keyboardRow;
     NSButton *_keyboardButton, *_automaticKeyboard;
     KeyboardState _keyboard;
-    KeyboardPending _keyboardPending;
+    KeyboardRequest _request;
+    NSTextField *_keyboardStatus;
+    BOOL _physicalKeyboard, _menuPaused;
     PianoBentoCardView *_emptyHintCard;
 
     PianoFlippedView *_computeRow;
@@ -1179,20 +1181,47 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 }
 
 - (void)updateKeyboard:(KeyboardState)state {
-    if (keyboard_waiting(_keyboard, state, _keyboardPending)) return;
-    _keyboardPending = KeyboardIdle;
+    if (!state.available || state.shown || !state.automatic) _menuPaused = NO;
+    else if (_request.pending == KeyboardVisibility && _keyboard.shown && !state.blocked) _menuPaused = YES;
+    keyboard_reply(&_request, _keyboard, state);
     _keyboard = state;
-    _keyboardButton.enabled = keyboard_can_toggle(state);
+    [self renderKeyboard];
+}
+
+- (void)updatePhysicalKeyboard:(BOOL)attached {
+    if (_physicalKeyboard != attached) _menuPaused = NO;
+    _physicalKeyboard = attached;
+    [self renderKeyboard];
+}
+
+- (void)renderKeyboard {
+    KeyboardState state = _keyboard;
+    _keyboardButton.enabled = keyboard_can_toggle(state) && !_request.pending;
     _keyboardButton.title = LPop(!state.available ? @"osk.unavailable" : state.blocked ? @"osk.protected" :
                                  state.shown ? @"osk.hide" : @"osk.show");
     _automaticKeyboard.enabled = _keyboardButton.enabled;
-    _automaticKeyboard.state = state.automatic ? NSControlStateValueOn : NSControlStateValueOff;
+    if (_request.pending != KeyboardMode)
+        _automaticKeyboard.state = state.automatic ? NSControlStateValueOn : NSControlStateValueOff;
+    NSString *detail = LPop(state.blocked ? @"osk.protected" : _request.failed ? @"osk.retry" :
+        _request.pending ? @"osk.wait" : _physicalKeyboard ? (state.automatic ? @"osk.attachedPause" : @"osk.attached") :
+        _menuPaused ? @"osk.paused" : !state.automatic ? @"osk.off" : state.shown ? @"osk.on" : @"osk.resume");
+    _keyboardStatus.stringValue = state.available ? [NSString stringWithFormat:@"%@ · %@",
+        LPop(state.shown ? @"osk.shown" : @"osk.hidden"), detail] : LPop(@"osk.unavailable");
 }
 
 - (void)keyboardClicked:(NSButton *)sender {
     KeyboardPending action = sender == _keyboardButton ? KeyboardVisibility : KeyboardMode;
-    if (!keyboard_begin(_keyboard, &_keyboardPending, action)) return;
-    _keyboardButton.enabled = _automaticKeyboard.enabled = NO;
+    if (!keyboard_begin(_keyboard, &_request.pending, action)) return;
+    _request.failed = KeyboardIdle;
+    unsigned generation = ++_request.generation;
+    [self renderKeyboard];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (keyboard_current(&self->_request, generation))
+            [self.delegate popoverRequestKeyboard:OSK_QUERY];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 6 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        if (keyboard_expire(&self->_request, generation)) [self renderKeyboard];
+    });
     NSString *command = sender == _keyboardButton ? (_keyboard.shown ? OSK_HIDE : OSK_SHOW) :
         (sender.state == NSControlStateValueOn ? OSK_AUTO : OSK_MANUAL);
     [self.delegate popoverRequestKeyboard:command];
@@ -1204,12 +1233,15 @@ static void appendSmoothCurve(CGContextRef ctx, const CGPoint pts[kPianoSparklin
 
     __weak typeof(self) weakSelf = self;
 
-    _keyboardRow = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 28)];
+    _keyboardRow = [[PianoFlippedView alloc] initWithFrame:NSMakeRect(0, 0, kInnerWidth, 50)];
+    _keyboardStatus = addLabel(_keyboardRow, NSMakeRect(0, 36, kInnerWidth, 14), @"",
+        [NSFont systemFontOfSize:11], NSColor.secondaryLabelColor, NSTextAlignmentCenter);
     _keyboardButton = [NSButton buttonWithTitle:@"" target:self action:@selector(keyboardClicked:)];
     _keyboardButton.image = [NSImage imageWithSystemSymbolName:@"keyboard" accessibilityDescription:nil];
     _keyboardButton.imagePosition = NSImageLeft;
-    _keyboardButton.frame = NSMakeRect(0, 0, kTileWidth, 28);
-    _automaticKeyboard = [self makePrefCheckbox:LPop(@"osk.auto") frame:NSMakeRect(171, 0, kTileWidth, 28)
+    _keyboardButton.bezelStyle = NSBezelStyleFlexiblePush;
+    _keyboardButton.frame = NSMakeRect(0, 0, kTileWidth, 36);
+    _automaticKeyboard = [self makePrefCheckbox:LPop(@"osk.auto") frame:NSMakeRect(kTileWidth + kTileGap, 0, kTileWidth, 36)
                                          action:@selector(keyboardClicked:)];
     _automaticKeyboard.toolTip = LPop(@"osk.hint");
     [_keyboardRow addSubview:_keyboardButton];

@@ -15,7 +15,7 @@ static inline bool keyboard_can_toggle(KeyboardState state) {
 }
 
 // A reply can still report the old visibility while Assistive Control starts.
-// Ignore those snapshots until the requested change arrives or the popover resets.
+// Allow the daemon its five-second launch window, then query once before expiry.
 typedef enum { KeyboardIdle, KeyboardVisibility, KeyboardMode } KeyboardPending;
 
 static inline bool keyboard_begin(KeyboardState state, KeyboardPending *pending, KeyboardPending action) {
@@ -28,6 +28,27 @@ static inline bool keyboard_waiting(KeyboardState old, KeyboardState next, Keybo
     if (!keyboard_can_toggle(next)) return false;
     return (pending == KeyboardVisibility && old.shown == next.shown) ||
            (pending == KeyboardMode && old.automatic == next.automatic);
+}
+
+typedef struct {
+    KeyboardPending pending, failed;
+    unsigned generation;
+} KeyboardRequest;
+
+static inline void keyboard_reply(KeyboardRequest *request, KeyboardState old, KeyboardState next) {
+    if (!keyboard_waiting(old, next, request->pending)) request->pending = KeyboardIdle;
+    if (!keyboard_waiting(old, next, request->failed)) request->failed = KeyboardIdle;
+}
+
+static inline bool keyboard_current(const KeyboardRequest *request, unsigned generation) {
+    return request->generation == generation && request->pending != KeyboardIdle;
+}
+
+static inline bool keyboard_expire(KeyboardRequest *request, unsigned generation) {
+    if (!keyboard_current(request, generation)) return false;
+    request->failed = request->pending;
+    request->pending = KeyboardIdle;
+    return true;
 }
 
 /* The UI owns two independent generations (charge and boot). A queued

@@ -738,7 +738,50 @@ static void test_controls_and_units(void) {
     assert(!status_tick_delta(5000, 0, &ticks) && ticks == 6);
 }
 
+static void test_keyboard_recovery(void) {
+    for (int mode = 0; mode <= 1; ++mode) {
+        KeyboardPending action = mode ? KeyboardMode : KeyboardVisibility;
+        KeyboardRequest request = {0};
+        KeyboardState state = {.available = true};
+        KeyboardState unrelated = {.available = true, .shown = mode, .automatic = !mode};
+        KeyboardState success = {.available = true, .shown = true, .automatic = true};
+
+        assert(keyboard_begin(state, &request.pending, action));
+        unsigned first = ++request.generation;
+        keyboard_reply(&request, state, state);
+        assert(keyboard_current(&request, first)); // query is still due
+        keyboard_reply(&request, state, unrelated);
+        assert(keyboard_expire(&request, first));
+        assert(!request.pending && request.failed == action);
+        assert(!keyboard_expire(&request, first));
+        keyboard_reply(&request, unrelated, unrelated);
+        assert(request.failed == action);
+        keyboard_reply(&request, unrelated, success);
+        assert(!request.failed); // late success
+
+        assert(keyboard_begin(state, &request.pending, action));
+        unsigned second = ++request.generation;
+        assert(!keyboard_current(&request, first) && !keyboard_expire(&request, first));
+        keyboard_reply(&request, state, success);
+        assert(!request.pending && !request.failed);
+        assert(!keyboard_current(&request, second) && !keyboard_expire(&request, second));
+
+        assert(keyboard_begin(state, &request.pending, action));
+        assert(keyboard_expire(&request, ++request.generation)); // no reply at all
+        assert(!request.pending && request.failed == action);
+        assert(keyboard_begin(state, &request.pending, action));
+        KeyboardState blocked = {.available = true, .blocked = true};
+        keyboard_reply(&request, state, blocked);
+        assert(!request.pending && !request.failed && !keyboard_can_toggle(blocked));
+        keyboard_reply(&request, blocked, state);
+        assert(keyboard_begin(state, &request.pending, action));
+        keyboard_reply(&request, state, (KeyboardState){0}); // close
+        assert(!request.pending && !request.failed);
+    }
+}
+
 int main(void) {
+    test_keyboard_recovery();
     for (unsigned bits = 0; bits < 16; ++bits) {
         KeyboardState state = {bits & 1, bits & 2, bits & 4, bits & 8};
         assert(keyboard_can_toggle(state) == ((bits & 9) == 1));

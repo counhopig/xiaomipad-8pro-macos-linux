@@ -73,6 +73,16 @@ class LocalizationTest(unittest.TestCase):
                 for value in strings:
                     self.assertRegex(value, r"[\u4e00-\u9fff]")
 
+    def test_osk_feedback(self):
+        keys = "shown hidden on off resume paused attached attachedPause retry wait".split()
+        for lang in ("en", "zh-Hans", "zh-Hant"):
+            table = self.table(lang)
+            labels = [table['osk.' + key] for key in keys]
+            self.assertEqual(len(set(labels)), len(keys))
+            if lang != "en":
+                for label in labels:
+                    self.assertRegex(label, r"[\u4e00-\u9fff]")
+
     def test_runtime_keys_and_parity(self):
         en, zh = self.table('en'), self.table('zh-Hans')
         hant = self.table('zh-Hant')

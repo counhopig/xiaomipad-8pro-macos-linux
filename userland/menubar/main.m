@@ -14,6 +14,8 @@
 #import "StatusFormat.h"
 #import "StatusPopoverView.h"
 #import "../osk/OskMessages.h"
+#import "../osk/OskPolicy.h"
+#import <IOKit/IOKitLib.h>
 #import "StatusPrefs.h"
 #import "SystemMetrics.h"
 #import "UpdateChecker.h"
@@ -147,6 +149,37 @@ static void saveStatusPrefs(NSUserDefaults *d, PianoStatusPrefs p) {
     [d setDouble:piano_clamp_refresh_interval(p.refreshIntervalSec) forKey:kPrefRefreshIntervalSec];
 }
 
+// OSK_STATE carries only visibility, preference and Switch Control. Check positive
+// attachment evidence on the collector using the daemon's HID policy.
+static id keyboardProperty(io_service_t service, CFStringRef key) {
+    return CFBridgingRelease(IORegistryEntryCreateCFProperty(service, key, NULL, 0));
+}
+
+static BOOL physicalKeyboard(void) {
+    io_service_t device = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("PianoKeyboard"));
+    if (device) {
+        BOOL cover = [keyboardProperty(device, CFSTR("piano-keyboard-attached")) isEqual:@YES];
+        IOObjectRelease(device);
+        if (cover) return YES;
+    }
+    io_iterator_t devices;
+    NSMutableDictionary *match = CFBridgingRelease(IOServiceMatching("IOHIDDevice"));
+    match[@"IOPropertyMatch"] = @{@"PrimaryUsagePage": @1, @"PrimaryUsage": @6};
+    if (IOServiceGetMatchingServices(kIOMainPortDefault, CFBridgingRetain(match), &devices)) return NO;
+    BOOL found = NO;
+    while (!found && (device = IOIteratorNext(devices))) {
+        NSString *bus = keyboardProperty(device, CFSTR("Transport"));
+        BOOL builtIn = [keyboardProperty(device, CFSTR("Built-In")) isEqual:@YES];
+        NSData *report = keyboardProperty(device, CFSTR("ReportDescriptor"));
+        found = [bus isKindOfClass:NSString.class] && bus.length &&
+            piano_osk_is_external_keyboard(builtIn, bus.UTF8String, false, 1, 6) &&
+            (![report isKindOfClass:NSData.class] || !report.length || piano_osk_types_letters(report.bytes, report.length));
+        IOObjectRelease(device);
+    }
+    IOObjectRelease(devices);
+    return found;
+}
+
 static void limitedPowerCallback(void *context);
 static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 
@@ -192,6 +225,7 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
     unsigned _netHistoryCount;
 
     BOOL _popoverOpen;
+    unsigned _keyboardSnapshot;
     BOOL _screenAsleep;
     BOOL _sessionActive;
     uint64_t _lastPopoverCloseTick;
@@ -939,9 +973,18 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)keyboardState:(NSNotification *)note {
     NSDictionary *info = note.userInfo;
     if (_popoverOpen && [info[@"shown"] isKindOfClass:NSNumber.class] &&
-        [info[@"auto"] isKindOfClass:NSNumber.class] && [info[@"blocked"] isKindOfClass:NSNumber.class])
+        [info[@"auto"] isKindOfClass:NSNumber.class] && [info[@"blocked"] isKindOfClass:NSNumber.class]) {
         [_popoverController updateKeyboard:(KeyboardState){true, [info[@"shown"] boolValue],
             [info[@"auto"] boolValue], [info[@"blocked"] boolValue]}];
+        unsigned snapshot = ++_keyboardSnapshot;
+        dispatch_async(_collector, ^{
+            BOOL attached = physicalKeyboard();
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (self->_popoverOpen && self->_keyboardSnapshot == snapshot)
+                    [self->_popoverController updatePhysicalKeyboard:attached];
+            });
+        });
+    }
 }
 
 - (void)keyboardProcessChanged:(NSNotification *)note {
@@ -974,6 +1017,9 @@ static void *kAppearanceKVOContext = &kAppearanceKVOContext;
 - (void)popoverDidClose:(NSNotification *)notification {
     (void)notification;
     _popoverOpen = NO;
+    ++_keyboardSnapshot;
+    [_popoverController updateKeyboard:(KeyboardState){0}];
+    [_popoverController updatePhysicalKeyboard:NO];
     [NSDistributedNotificationCenter.defaultCenter removeObserver:self name:OSK_STATE object:nil];
     for (NSString *name in @[NSWorkspaceDidLaunchApplicationNotification, NSWorkspaceDidTerminateApplicationNotification])
         [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self name:name object:nil];

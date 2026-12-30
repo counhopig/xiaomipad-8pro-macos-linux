@@ -45,6 +45,7 @@ typedef NS_ENUM(NSInteger, PianoPopoverTab) {
                              prefs:(PianoStatusPrefs)prefs;
 
 - (void)checkFingerprint;
+- (void)updatePhysicalKeyboard:(BOOL)attached;
 - (void)updateKeyboard:(KeyboardState)state;
 - (void)setPrefs:(PianoStatusPrefs)prefs;
 

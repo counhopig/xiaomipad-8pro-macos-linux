@@ -406,11 +406,20 @@ int main(void) {
         assert(NSEqualRects(manage.frame, fingerprint.frame));
         assert(manage.target == controller && manage.action == NSSelectorFromString(@"manageFingerprint:"));
         NSButton *automatic = [controller valueForKey:@"automaticKeyboard"];
+        NSTextField *status = [controller valueForKey:@"keyboardStatus"];
+        for (NSButton *button in @[toggle, automatic]) {
+            assert(NSHeight(button.frame) >= 36);
+            assert(NSContainsRect(toggle.superview.bounds, button.frame));
+            assert(NSMaxY(button.frame) <= NSMinY(status.frame));
+        }
+        assert(NSMinX(automatic.frame) - NSMaxX(toggle.frame) >= 10);
+        assert(NSContainsRect(toggle.superview.bounds, status.frame));
         assert(!toggle.enabled && !automatic.enabled);
         [controller updateKeyboard:(KeyboardState){true, false, false, false}];
         assert([toggle.title isEqual:NSLocalizedString(@"osk.show", nil)]);
         [toggle performClick:nil];
         assert([keyboard.command isEqual:OSK_SHOW]);
+        assert([status.stringValue containsString:NSLocalizedString(@"osk.wait", nil)]);
         assert(!toggle.enabled && !automatic.enabled);
         [controller updateKeyboard:(KeyboardState){true, false, false, false}];
         [toggle performClick:nil];
@@ -423,9 +432,16 @@ int main(void) {
         assert([toggle.title isEqual:NSLocalizedString(@"osk.hide", nil)]);
         [toggle performClick:nil];
         assert([keyboard.command isEqual:OSK_HIDE]);
+        assert([status.stringValue containsString:NSLocalizedString(@"osk.shown", nil)]);
         [toggle performClick:nil];
         assert(keyboard.calls == 3 && !toggle.enabled);
         [controller updateKeyboard:(KeyboardState){true, false, true, false}];
+        assert([status.stringValue containsString:NSLocalizedString(@"osk.hidden", nil)]);
+        assert([status.stringValue containsString:NSLocalizedString(@"osk.paused", nil)]);
+        [controller updatePhysicalKeyboard:YES];
+        assert([status.stringValue containsString:NSLocalizedString(@"osk.attachedPause", nil)]);
+        [controller updatePhysicalKeyboard:NO];
+        assert([status.stringValue containsString:NSLocalizedString(@"osk.resume", nil)]);
         [automatic performClick:nil];
         assert([keyboard.command isEqual:OSK_MANUAL]);
         [controller updateKeyboard:(KeyboardState){true, true, true, true}];
