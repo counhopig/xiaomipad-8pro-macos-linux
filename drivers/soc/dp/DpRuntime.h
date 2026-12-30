@@ -52,15 +52,17 @@ class DpRuntime {
     source_.beginPass();
     // A retry belongs to the old stream. Finish it before accepting any
     // new demand, even when unplug and replug coalesced into one pass.
-    if (closing_) {
-      if (!port.hpd || port.plugs != plugs_) withdraw();
-      if (!down()) return;
+    const bool changed = !port.hpd || port.plugs != plugs_ || port.orientation != orientation_ || port.lanes != lanes_;
+    if (changed) {
+      // The client may recycle the scanout buffer as soon as it hears of unplug.
+      // Silence audio on the live clock, then wait for the old stream to drain.
+      soundIs(kSm8750DpSoundNone);
+      withdrawing_ = true;
     }
+    if ((closing_ || changed) && !down()) return;
     bool on = demand.on;
     Sm8750DpuTiming mode = demand.mode;
-    if (!port.hpd || port.plugs != plugs_ || port.orientation != orientation_ || port.lanes != lanes_) {
-      withdraw();
-      if (!down()) return;
+    if (changed) {
       status_ = DpHotplugStatus::Disconnected;
       failed_ = false;
       valid_ = slices_ = 0;
@@ -198,6 +200,7 @@ class DpRuntime {
   Sm8750DpDisplay shown_{};
   uint32_t plugs_ = 0, irqs_ = 0;
   uint8_t orientation_ = 0, lanes_ = 0;
+  bool withdrawing_ = false;
   bool up_ = false, failed_ = false, scanning_ = false, announced_ = false;
   bool black_ = false;   // started, and the client does not know yet
   Sm8750DpSound sound_ = kSm8750DpSoundNone;   // as its client knows it
@@ -234,7 +237,8 @@ class DpRuntime {
 
   void failed()
   {
-    withdraw();
+    soundIs(kSm8750DpSoundNone);
+    withdrawing_ = true;
     const bool resume = host_.wanted() && source_.yielded() && slices_++ < kCapsTries;
     failed_ = host_.wanted() && !resume && !stoppedLate_;
     if (resume) host_.retry(1);
@@ -251,7 +255,10 @@ class DpRuntime {
 
   bool down()
   {
-    if (!up_) return true;
+    if (!up_) {
+      if (withdrawing_) withdraw();
+      return true;
+    }
     const bool retry = closing_;
     closing_ = true;
     if (!test) hotplug_.hpd(*this, false, false, 0);
@@ -280,6 +287,7 @@ class DpRuntime {
       return false;
     }
     up_ = closing_ = false;
+    if (withdrawing_) withdraw();
     if (status_ == DpHotplugStatus::Active) status_ = DpHotplugStatus::Disconnected;
     return true;
   }
@@ -304,6 +312,7 @@ class DpRuntime {
   void withdraw()
   {
     soundIs(kSm8750DpSoundNone);
+    withdrawing_ = false;
     if (announced_) host_.unplugged();
     announced_ = false;
   }

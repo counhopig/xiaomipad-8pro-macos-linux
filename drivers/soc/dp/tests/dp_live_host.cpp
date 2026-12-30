@@ -8,6 +8,34 @@ namespace {
 using namespace sm8750dp;
 using namespace sm8750dp::test;
 
+void testDeferredUnplug()
+{
+  for (bool replaced : {false, true}) {
+    Rig r;
+    r.m.edid = makeEdid(kUhd60Rb, {Block{2, 3, 4, 0x40}});
+    r.port(true);
+    r.run();
+    r.m.soundAskedFor = true;
+    CHECK(r.run() == Log{"sound on"});
+    r.m.stopFails = true;
+    r.port(false);
+    CHECK((r.run() == Log{"sound none", "stop"}));
+    CHECK(r.out.quarantined() && r.m.scanning && r.m.announced && r.m.linkClocks());
+    r.port(true);
+    CHECK(r.run() == Log{"stop"} && r.m.announced);
+    if (replaced) {
+      r.out.clientChanged();
+      r.m.announced = false;
+    }
+    r.m.stopFails = false;
+    Log expected = kDown;
+    if (replaced) expected.pop_back();
+    expected.insert(expected.end(), kUp.begin(), kUp.end());
+    expected.push_back("sound ready");
+    CHECK(r.run() == expected && r.run().empty());
+  }
+}
+
 void testHbr3Training()
 {
   Rig fast;
@@ -488,6 +516,7 @@ int main()
   testUnwind();
   testLiveQuarantine();
   testAuxSlices();
+  testDeferredUnplug();
   testHbr3Training();
   testPlug();
   testSidesAndLanes();

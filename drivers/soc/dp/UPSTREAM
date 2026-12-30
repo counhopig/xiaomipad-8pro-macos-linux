@@ -3,6 +3,9 @@ Origin: https://github.com/lenzhang/UniXNU-xiaomipad8pro
 Commit: 751a0a12a6169c1af1d1d9f3e2b7ae2a8bd004cb
 License: BSD-2-Clause-Patent; Wcd9390.h: GPL-2.0-only.
 
+Disconnect ordering and tests (BSD-2-Clause-Patent):
+  yzddmr6/onepluspad-2pro-macos 29240b18f7b24397d24eebccffcfc7662f98d986
+
 Runtime and live register model (BSD-2-Clause-Patent):
   yzddmr6/onepluspad-2pro-macos 4c19514fc7847b5dd0d81e6828c0347e28923fb3
   Sm8750Dp.cpp, DpOutput.h (here DpRuntime.h), DpEdid.h, compile.py,
