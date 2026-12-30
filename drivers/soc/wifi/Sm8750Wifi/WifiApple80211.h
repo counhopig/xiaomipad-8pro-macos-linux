@@ -702,6 +702,17 @@ inline AssociationEvents associationEvents(const Association &old, const Associa
   return events;
 }
 
+// Per-caller-thread scan result iterator slots inside State (fixed size to stay
+// within the 32 KiB State budget; covers concurrent airportd cached/live drains
+// with stale/LRU eviction on overflow).
+constexpr uint32_t kScanReadersMax = 8;
+struct ScanReader {
+  uint64_t readerId = 0;   // opaque caller thread token (0 = single-thread default)
+  uint32_t cursor = 0;     // next entry, zero for an unused slot
+  uint32_t order = 0;      // monotonic access sequence for LRU eviction
+  bool stale = false;      // 2-tick mark-and-sweep via sweepStaleScanReaders()
+};
+
 // The interface's apple80211 state (one per interface; the kext keeps it under its lock). No pointer in it: the kext keeps it in
 // a data allocation.
 struct State {
@@ -710,7 +721,8 @@ struct State {
   Association eventAssociation;   // last notified state: GET polling never consumes an event
   bool eventPower = true;
   LinkEvent linkEvent = {};        // event4 and GET156 agree, including a voluntary leave
-  uint32_t cursor = 0;            // the next SCAN_RESULT
+  ScanReader scanReaders[kScanReadersMax];
+  uint32_t scanReaderOrder = 0;
   bool cacheCleared = false;      // SCANCACHE_CLEAR since the last SCAN_REQ: no result until the next scan
   ScanSnapshot scan;              // the scan list as of the last refresh
   uint8_t mac[6] = {};
@@ -732,6 +744,11 @@ inline bool powerEventRequired(const State &s, bool power, bool acceptedSet = fa
   return acceptedSet || s.eventPower != power;
 }
 
+inline void resetScanReaders(State &s)
+{
+  for (auto &r : s.scanReaders) r = {};
+}
+
 // Current GET state and last-notified state are separate: a GET arriving
 // before the periodic callback cannot swallow a pending link/power event.
 inline Association observeAssociation(State &s, const Association &next, bool power, bool emit)
@@ -739,6 +756,7 @@ inline Association observeAssociation(State &s, const Association &next, bool po
   const Association old = s.eventAssociation;
   s.association = next;
   s.power = power;
+  if (!power) resetScanReaders(s);
   if (emit) { s.eventAssociation = next; s.eventPower = power; }
   return old;
 }
@@ -792,6 +810,7 @@ constexpr uint32_t kNativeMskBytes = 64;
 constexpr uint32_t kNativePmkBytes = 32;
 
 struct Answer {
+  uint32_t scanCursor = 0;  // caller progress for the GET11 log
   int error = 0;           // the ioctl's result (0 or an errno)
   uint32_t effects = 0;    // kDo*
   uint32_t wrote = 0;      // bytes copied out (the log line's "wrote")
@@ -1094,9 +1113,50 @@ inline uint32_t fillChannelsInfo(uint8_t *out, uint32_t capacity, const struct s
   return kChannelsInfoBytes;
 }
 
-// One request. `scratch` holds kScratchBytes. The kext refreshes s.scan first for a SCAN_REQ / SCAN_REQ_MULTIPLE set.
+// All reader operations run under the interface lock.
+inline bool hasActiveScanReader(const State &s)
+{
+  for (const auto &r : s.scanReaders) if (r.cursor) return true;
+  return false;
+}
+
+inline bool hasOtherActiveScanReader(const State &s, uint64_t readerId)
+{
+  for (const auto &r : s.scanReaders) if (r.cursor && r.readerId != readerId) return true;
+  return false;
+}
+
+inline ScanReader *findScanReader(State &s, uint64_t readerId)
+{
+  for (auto &r : s.scanReaders) if (r.cursor && r.readerId == readerId) return &r;
+  return nullptr;
+}
+
+// Pick a slot only after successful copyout. Unsigned age handles sequence wrap.
+inline ScanReader &newScanReader(State &s)
+{
+  ScanReader *oldest = &s.scanReaders[0];
+  for (auto &r : s.scanReaders) {
+    if (!r.cursor) return r;
+    if (s.scanReaderOrder - r.order > s.scanReaderOrder - oldest->order) oldest = &r;
+  }
+  return *oldest;
+}
+
+// An abandoned walk must not pin a snapshot. Allow a full radio tick
+// without progress before releasing its slot.
+inline void sweepStaleScanReaders(State &s)
+{
+  for (auto &r : s.scanReaders) {
+    if (!r.cursor) continue;
+    if (r.stale) r = {};
+    else r.stale = true;
+  }
+}
+
+// One request. `scratch` holds kScratchBytes. The kext defers snapshot changes while other readers are active.
 inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const UserIo &io, uint8_t *scratch,
-                     const struct sm8750_wifi_reg_channels *regulatory = nullptr)
+                     const struct sm8750_wifi_reg_channels *regulatory = nullptr, uint64_t readerId = 0)
 {
   using namespace detail;
   Answer a;
@@ -1120,9 +1180,9 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         a.error = kErrPowerOff;
         return a;
       }
-      // Accepted at once; the answer is the whole list, read after the scan's end (ScanEnds). A live scan runs on the radio
-      // meanwhile (scanAskLive, scanAskProbes), and the list is read again at its end. The held results are the list now.
-      s.cursor = 0;
+      // Accepted at once; reset only this caller's scan cursor so concurrent
+      // cached/live SCAN_RESULT drains on other threads are not rewound.
+      if (auto *reader = findScanReader(s, readerId)) *reader = {};
       s.cacheCleared = false;
       ++s.scanRequests;
       a.effects |= kDoScanStarted;
@@ -1130,7 +1190,7 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
     }
     case kScanCacheClear:
       s.scan.count = 0;
-      s.cursor = 0;
+      resetScanReaders(s);
       s.cacheCleared = true;
       return a;
     case kCountryCode: {
@@ -1179,7 +1239,8 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
         if ((a.error = copyIn(rq, io, leave, bytes))) return a;
         if (leave[0] != 1) { a.error = kErrInval; return a; }
         if (rq.type == kDisassociate && leave[2]) {
-          s.scan.count = s.cursor = 0;
+          s.scan.count = 0;
+          resetScanReaders(s);
           s.cacheCleared = true;
         }
       }
@@ -1432,18 +1493,22 @@ inline Answer handle(State &s, const Identity &id, bool set, Req &rq, const User
       a.error = kErrPowerOff;
       return a;
     }
-    if (s.cacheCleared || s.cursor >= s.scan.count) {
-      s.cursor = 0;
+    ScanReader *reader = findScanReader(s, readerId);
+    const uint32_t idx = reader ? reader->cursor : 0;
+    if (s.cacheCleared || idx >= s.scan.count) {
+      if (reader) *reader = {};
       ++s.listEnds;
       a.error = kErrEndOfResults;
       return a;
     }
     ScanResult *r = reinterpret_cast<ScanResult *>(scratch);
-    fillScanResult(*r, s.scan.bss[s.cursor]);
+    fillScanResult(*r, s.scan.bss[idx]);
     stampScanResult(scratch, s.nowNs);
     a.error = copyOut(rq, io, r, resultBytes(*r), a);
     if (a.error) return a;   // the cursor stays where it is: a faulted record is asked for again (review 2026-11-14 F9)
-    ++s.cursor;
+    if (!reader) reader = &newScanReader(s);
+    *reader = {readerId, idx + 1, ++s.scanReaderOrder, false};
+    a.scanCursor = reader->cursor;
     ++s.resultsServed;
     return a;
   }
@@ -1558,7 +1623,7 @@ struct ScanEnds {
 
   bool refreshBeforeRead(const State &s) const
   {
-    return pendingList && s.power && !s.cacheCleared && !s.cursor;
+    return pendingList && s.power && !s.cacheCleared && !hasActiveScanReader(s);
   }
 };
 
