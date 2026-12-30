@@ -1483,6 +1483,28 @@ static void testNameScan()
     beginFor(n, {std::vector<uint8_t>(kName, kName + sizeof kName)});
     CHECK(runNameScan(m, n) == kNameScanOver && m.nameScans == 1 && n.ran == 1);
     CHECK(!m.scanLog[0].passive && m.scanLog[0].ssid == name && m.scanLog[0].channels == 13);
+
+    // A terminal event ends the band, but only a successful scan can satisfy the live ask.
+    auto checkEnd = [&](uint32_t type, uint32_t reason, uint32_t ran, uint32_t refused) {
+      beginFor(n, {name});
+      WmiScanRequest req;
+      CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanSend);
+      nameScanSent(n, req, m.now);
+      WmiScanEvent ev;
+      ev.scanId = req.scanId;
+      ev.type = type;
+      ev.reason = reason;
+      CHECK(nameScanEvent(n, ev) && n.done);
+      CHECK(nameScanRun(n, &m.chanList, 0, 1000, m.now, req) == kNameScanOver);
+      CHECK(n.ran == ran && n.late == 0 && n.refused == refused);
+      LiveAsks asks;
+      CHECK(liveAskScanEnded(asks, 1, n.ran != 0) == 1 && asks.result == (ran ? 0 : kLiveNoScanError));
+    };
+    checkEnd(kWmiScanEvCompleted, kWmiScanReasonCancelled, 0, 0);
+    checkEnd(kWmiScanEvCompleted, kWmiScanReasonTimedOut, 0, 0);
+    checkEnd(kWmiScanEvCompleted | kWmiScanEvStartFailed, kWmiScanReasonInternalFailure, 0, 1);
+    checkEnd(kWmiScanEvCompleted | kWmiScanEvDequeued, kWmiScanReasonCompleted, 0, 0);
+    checkEnd(kWmiScanEvCompleted, kWmiScanReasonCompleted, 1, 0);
   }
   {   // a firmware that never ends them: each scan runs out of its time, the next band follows, nothing ran
     Model m;
