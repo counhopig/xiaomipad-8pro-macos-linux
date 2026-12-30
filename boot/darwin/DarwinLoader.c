@@ -158,6 +158,9 @@ DarwinLoaderBoot(
     // installed menu reads only the tablet's identity from the entry's volume.
     BOOLEAN embedded = mHandoff->bundle != NULL;
     BOOLEAN usedPrev = FALSE;
+    // No audited persistent selector on the live ESP. Never probe or write it.
+    const struct boot_trial_io *trial = NULL;
+    const struct boot_bundle *next = NULL;
     struct stage0_sdam_io sdam;
     UINT16 sdamApid = 0;
     BOOLEAN haveSdam = !EFI_ERROR(PianoSdamInit(&sdam, &sdamApid));
@@ -167,7 +170,10 @@ DarwinLoaderBoot(
     if (!embedded && haveSdam) {
         struct stage0_guard guard;
         stage0_guard_zero(&guard);
-        if (stage0_sdam_guard_read(&sdam, &guard) > 0 &&
+        int guardStatus = stage0_sdam_guard_read(&sdam, &guard);
+        if (guardStatus >= 0 && !guard.boot_bin && !guard.macos)
+            next = boot_darwin_take_trial(trial);
+        if (guardStatus > 0 &&
             boot_darwin_select_bundle(guard.boot_bin) == BOOT_DARWIN_USE_PREV) {
             if (DarwinPrevBundleCompatible(box, Request->Volume)) {
                 usedPrev = TRUE;
@@ -180,8 +186,8 @@ DarwinLoaderBoot(
 
 TryBundle:
     identity.Present = FALSE;
-    if (embedded) {
-        input = mHandoff->bundle;
+    if (embedded || next) {
+        input = embedded ? mHandoff->bundle : next;
         DarwinReadIdentity(box, Request->Volume, &identity);
     } else {
         EFI_STATUS loadStatus = DarwinReadBundle(
@@ -459,7 +465,7 @@ TryBundle:
     }
 
     if (haveSdam) {
-        if (embedded) {
+        if (embedded || next) {
             (VOID)stage0_sdam_guard_clear_launcher(&sdam);
         } else {
             (VOID)boot_darwin_record_attempt(&sdam, usedPrev ? 1 : 0);
@@ -490,6 +496,10 @@ FailBeforeExit:
     if (allocated != NULL) {
         FreePages((VOID *)allocated, allocatedPages);
         allocated = NULL;
+    }
+    if (next) {
+        next = NULL;
+        goto TryBundle;
     }
     if (!embedded && !usedPrev) {
         if (DarwinPrevBundleCompatible(box, Request->Volume)) {

@@ -1389,6 +1389,14 @@ paths = ["boot/menu/", "boards/piano/board.toml"]
 run = "python3 boot/menu/test_config.py"
 
 [[test]]
+name = "boot-trial"
+paths = ["firmware/boot-manager/BootHandoff.h", "firmware/boot-manager/tests/test_boot_trial.c", "boot/stage0/handoff.h", "boot/darwin/DarwinLoader.c"]
+run = '''
+cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all firmware/boot-manager/tests/test_boot_trial.c -lcrypto -o "$OUT/trial"
+"$OUT/trial"
+'''
+
+[[test]]
 name = "boot-manager"
 paths = ["firmware/boot-manager/", "boot/stage0/handoff.h", "boot/darwin/DarwinPrevCompat.h", "tools/gen-picker-assets.py"]
 run = '''

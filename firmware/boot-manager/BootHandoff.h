@@ -106,6 +106,126 @@ static inline enum boot_darwin_bundle_choice boot_darwin_select_bundle(stage0_u3
 }
 
 /*
+ * BOOT.NEXT.BIN prototype. No live provider. A/B are independent reserved
+ * blocks, never FAT metadata, SDAM, or the primary/PREV bundles. The trusted
+ * manifest comes from a verified signature outside these replayable records.
+ */
+struct boot_trial_manifest {
+    stage0_u64 generation;
+    stage0_u64 bytes;
+    stage0_u8 sha256[32];
+    stage0_u8 root_code_sha256[32];
+};
+
+enum boot_trial_state { BOOT_TRIAL_IDLE, BOOT_TRIAL_ARMED, BOOT_TRIAL_CONSUMED };
+
+/* Little-endian, no padding. Both copies must match the exact canonical image. */
+struct boot_trial_record {
+    struct boot_trial_manifest manifest;
+    stage0_u32 magic;
+    stage0_u32 version;
+    stage0_u32 state;
+    stage0_u32 crc;
+};
+typedef char boot_trial_size_check[sizeof(struct boot_trial_record) == 96 ? 1 : -1];
+
+/*
+ * Serialized provider. read returns a byte count, other status codes use zero for success.
+ * A separate rollback-resistant
+ * selector must reserve only strictly increasing generations with no pending
+ * trial, then atomically publish that reservation once. take must durably
+ * revoke publication before returning the pinned manifest, even on a later
+ * read error. Without this primitive replay of BOTH armed copies is undetectable.
+ * load returns a fresh, structurally validated, immutable NEXT snapshot owned
+ * by the provider through handoff. root is independently pinned to the install.
+ */
+struct boot_trial_io {
+    void *ctx;
+    const stage0_u8 *root;
+    int (*reserve)(void *, stage0_u64);
+    int (*publish)(void *, const struct boot_trial_manifest *);
+    int (*take)(void *, struct boot_trial_manifest *);
+    unsigned (*read)(void *, unsigned, struct boot_trial_record *);
+    int (*write)(void *, unsigned, const struct boot_trial_record *);
+    int (*flush)(void *);
+    const void *(*load)(void *, stage0_u64 *);
+    int (*sha256)(void *, const void *, stage0_u64, stage0_u8 *);
+};
+
+static inline int boot_trial_available(const struct boot_trial_io *io)
+{
+    return io && io->root && io->take && io->read && io->write && io->flush && io->load && io->sha256;
+}
+
+static inline int boot_trial_equal(const void *a, const void *b, unsigned bytes)
+{
+    const stage0_u8 *x = (const stage0_u8 *)a, *y = (const stage0_u8 *)b;
+    for (unsigned i = 0; i < bytes; ++i)
+        if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+static inline struct boot_trial_record boot_trial_record_for(
+    const struct boot_trial_manifest *m, enum boot_trial_state state)
+{
+    struct boot_trial_record r = { *m, 0x5458454eU /* NEXT */, 1U, (stage0_u32)state, 0 };
+    r.crc = stage0_crc32((const stage0_u8 *)&r, sizeof(r) - sizeof(r.crc));
+    return r;
+}
+
+static inline int boot_trial_verify(const struct boot_trial_io *io, const struct boot_trial_record *expected)
+{
+    struct boot_trial_record actual;
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        if (io->read(io->ctx, slot, &actual) != sizeof(actual) ||
+            !boot_trial_equal(&actual, expected, sizeof(actual))) return 0;
+    }
+    return 1;
+}
+
+static inline int boot_trial_store(const struct boot_trial_io *io, const struct boot_trial_record *r)
+{
+    for (unsigned slot = 0; slot < 2; ++slot) {
+        if (io->write(io->ctx, slot, r) || io->flush(io->ctx)) return 0;
+    }
+    /* Fresh reads of both blocks after the final barrier also catch alias damage. */
+    return boot_trial_verify(io, r);
+}
+
+static inline const void *boot_trial_snapshot(const struct boot_trial_io *io,
+                                               const struct boot_trial_manifest *m)
+{
+    stage0_u64 bytes = 0;
+    stage0_u8 digest[32];
+    if (!m->generation || !m->bytes ||
+        !boot_trial_equal(m->root_code_sha256, io->root, sizeof(m->root_code_sha256))) return 0;
+    const void *image = io->load(io->ctx, &bytes);
+    if (!image || bytes != m->bytes || io->sha256(io->ctx, image, bytes, digest) ||
+        !boot_trial_equal(digest, m->sha256, sizeof(digest))) return 0;
+    return image;
+}
+
+static inline int boot_trial_arm(const struct boot_trial_io *io, const struct boot_trial_manifest *m)
+{
+    if (!boot_trial_available(io) || !io->reserve || !io->publish || !m) return 0;
+    if (!boot_trial_snapshot(io, m) || io->reserve(io->ctx, m->generation)) return 0;
+    struct boot_trial_record armed = boot_trial_record_for(m, BOOT_TRIAL_ARMED);
+    return boot_trial_store(io, &armed) && !io->publish(io->ctx, m);
+}
+
+/* Return the measured buffer itself. Reopening a path would invalidate the hash. */
+static inline const void *boot_darwin_take_trial(const struct boot_trial_io *io)
+{
+    struct boot_trial_manifest m;
+    if (!boot_trial_available(io) || io->take(io->ctx, &m)) return 0;
+    struct boot_trial_record armed = boot_trial_record_for(&m, BOOT_TRIAL_ARMED);
+    if (!boot_trial_verify(io, &armed)) return 0;
+    const void *image = boot_trial_snapshot(io, &m);
+    struct boot_trial_record consumed = boot_trial_record_for(&m, BOOT_TRIAL_CONSUMED);
+    return image && boot_trial_store(io, &consumed) ? image : 0;
+}
+
+/*
  * Record a DarwinBoot launch in PMIC SDAM2 right before ExitBootServices:
  *   - Clears `launcher` because UniXNU.efi reached OS handoff;
  *   - Increments `boot_bin` when booting primary BOOT.BIN, or latches it to
