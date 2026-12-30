@@ -111,6 +111,7 @@ static void order()
     CHECK(!a.wait({{a.q.handle,5}},GpuNow()+UINT64_C(5000000000)));
     HostManualCalls(true);
     rig.settle();
+    CHECK(HostCallsIdle(0));
     CHECK(rig.load(a.at(0))==9 && rig.faults.empty());
 }
 

@@ -224,9 +224,12 @@ void GpuDelayUs(uint32_t microseconds)
 
 void HostManualCalls(bool manual)
 {
-    std::lock_guard<std::mutex> g(lock());
+    std::unique_lock<std::mutex> g(lock());
     gManual=manual;
     changed().notify_all();
+    if(manual)changed().wait(g,[] {
+        return std::none_of(calls().begin(),calls().end(),[](GpuCall *call) {return call->running;});
+    });
 }
 
 unsigned HostRunCalls(bool ignore_deadline)

@@ -11,8 +11,8 @@ void HostAbort(std::thread::id thread);
 /* Threads currently waiting (asserted, not yet woken) on event. */
 /* With blocked, count only those already in GpuBlock(). */
 unsigned HostWaiting(void *event,bool blocked=false);
-/* Thread calls: manual mode runs nothing by itself; HostRunCalls runs every pending call whose deadline passed (or all
- * pending ones with ignore_deadline) once, in the caller's thread, and returns how many ran. */
+/* Manual mode waits for running callbacks to finish. HostRunCalls runs each pending call
+ * whose deadline passed (or all with ignore_deadline) once and returns how many ran. */
 void HostManualCalls(bool manual);
 unsigned HostRunCalls(bool ignore_deadline);
 /* Manual call tests can drive the calling thread clock from CP steps. Zero restores normal time. */
