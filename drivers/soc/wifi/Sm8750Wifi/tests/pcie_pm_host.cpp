@@ -2,6 +2,7 @@
 // Host tests for Sm8750Wifi's read-only PCIe PM probe and controller-local transition-counter sampler (WifiBringup.h).
 #include "WifiBringup.h"
 #include "WifiIrq.h"
+#include "WifiRuntimePm.h"
 #include <cstdio>
 #include <map>
 #include <vector>
@@ -424,7 +425,7 @@ struct SoftwareLoss {
   LinkDownIrq irq;
   unsigned resets = 0, reads = 0, writes = 0, kicks = 0;
   mutable uint32_t ctrl = 0;
-  bool detected = false;
+  bool detected = false, loseCtrl = false;
   uint32_t read(uint32_t off) const { return off == kParfSysCtrl ? ctrl : 0; }
   void write(uint32_t off, uint32_t value) const { if (off == kParfSysCtrl) ctrl = value; }
   static uint32_t load(void *ctx, uint32_t off)
@@ -432,7 +433,7 @@ struct SoftwareLoss {
     auto &m = *static_cast<SoftwareLoss *>(ctx);
     return m.irq.readBar([&] {
       if (m.detected) ++m.reads;
-      if (off == kMhiStatus || (off == kChipSocGlobalReset && ++m.resets == 4)) m.detected = true;
+      if ((m.loseCtrl && off == kMhiCtrl) || off == kMhiStatus || (off == kChipSocGlobalReset && ++m.resets == 4)) m.detected = true;
       return m.detected ? ~0u : 0u;
     });
   }
@@ -501,10 +502,216 @@ void testFlush()
   for (auto a : m.writes) CHECK(a.win == kWinParf);
 }
 
+static void testRuntimeL1()
+{
+  RegModel m;
+  LinkState link;
+  link.expCap = link.endpointCap = 0x70;
+  for (auto win : {kWinDbi, kWinCfg}) {
+    m.set(win, 0x70, pcieCapHeader(2));
+    m.set(win, 0x7c, (1u << 11) | (3u << 15));
+    m.set(win, 0x80, 0xc0000140);
+  }
+  m.set(kWinCfg, 0x74, 2u << 9);
+  PciePmState caps;
+  const auto hw = m.hw();
+  CHECK(!runtimeL1(hw, caps, true));
+  pciePmProbe(hw, link, caps);
+  // Stage 4 telemetry only. No Device Capabilities read until ASPM enable.
+  CHECK(m.reads.size() == 14 && m.writes.empty());
+  CHECK(!m.readOffset(kWinDbi, 0x74) && !m.readOffset(kWinCfg, 0x74));
+  caps.msiVectors = 16;
+  CHECK(!runtimeL1(hw, caps, true)); // exit latency exceeds the endpoint's budget
+  m.set(kWinCfg, 0x74, ~0u);
+  CHECK(!runtimeL1(hw, caps, true));
+  m.set(kWinCfg, 0x74, 3u << 9);
+  caps.msiVectors = 1;
+  CHECK(!runtimeL1(hw, caps, true));
+  caps.msiVectors = 16;
+  caps.endpoint.l1ssCtl1 = 1;
+  CHECK(!runtimeL1(hw, caps, true));
+  caps.endpoint.l1ssCtl1 = 0;
+  caps.root.expCap = 0;
+  CHECK(!runtimeL1(hw, caps, true));
+  caps.root.expCap = 0x70;
+  CHECK(m.writes.empty());
+  for (unsigned bad = 1; bad <= 3; ++bad) {
+    for (auto win : {kWinDbi, kWinCfg}) {
+      const bool lost = bad & (win == kWinDbi ? 1 : 2);
+      m.set(win, 0x100, bad == 3 ? ~0u : extHeader(kExtCapAer, 2, 0x180));
+      m.set(win, 0x180, lost ? ~0u : extHeader(kExtCapVendor, 1, 0));
+    }
+    pciePmProbe(hw, link, caps);
+    caps.msiVectors = 16;
+    CHECK(!runtimeL1(hw, caps, true) && m.writes.empty());
+  }
+  for (auto win : {kWinDbi, kWinCfg}) m.set(win, 0x100, 0);
+  pciePmProbe(hw, link, caps);
+  caps.msiVectors = 16;
+  CHECK(runtimeL1(hw, caps, true));
+  CHECK(m.writes.size() == 2 && m.writes[0].win == kWinDbi && m.writes[1].win == kWinCfg);
+  for (auto win : {kWinDbi, kWinCfg}) CHECK(m.read(win, 0x80) == 0x142);
+  CHECK(runtimeL1(hw, caps, false));
+  CHECK(m.writes.size() == 4 && m.writes[2].win == kWinCfg && m.writes[3].win == kWinDbi);
+  m.set(kWinCfg, 0x80, ~0u);
+  CHECK(!runtimeL1(hw, caps, true));
+  CHECK(m.read(kWinDbi, 0x80) == 0x140); // partial enable rolled back
+}
+
+struct RuntimeModel {
+  RuntimeMhi pm;
+  unsigned reads = 0, votes = 0, elapsed = 0, work = 0;
+  bool down = false;
+  MhiIo io{this, [](void *p, uint32_t off) -> uint32_t {
+    auto &m = *static_cast<RuntimeModel *>(p);
+    CHECK(!m.down && !m.pm.m2);
+    CHECK(off == kMhiCtrl || off == kMhiStatus);
+    ++m.reads;
+    return kStateM0 << kMhiStateShift;
+  }, [](void *p, uint32_t off, uint32_t value) {
+    auto &m = *static_cast<RuntimeModel *>(p);
+    CHECK(!m.down);
+    if (off == m.pm.wake) { ++m.votes; CHECK(!m.pm.m2 || value == 1); }
+    else if (off == m.pm.wake + 4) CHECK(!value);
+    else CHECK(!m.pm.m2 && off == kMhiCtrl && value == (kStateM2 << kMhiStateShift));
+  }};
+  bool hold(unsigned delay, bool fatal = false)
+  {
+    return pm.hold(io, [&] {
+      if (elapsed == delay) pm.m2 = false;
+      return !fatal;
+    }, [&] { return down; }, [&] { return elapsed; }, [&] { ++elapsed; });
+  }
+  void doorbell() { if (!pm.blocked()) ++work; }
+};
+
+static void testIdleCtrlLoss()
+{
+  for (bool release : {false, true}) {
+    SoftwareLoss m;
+    CHECK(m.irq.arm(m));
+    m.loseCtrl = true;
+    RuntimeMhi pm;
+    const MhiIo io{&m, m.load, m.store, m.lost};
+    CHECK(pm.start(0x100, 4096));
+    if (release) CHECK(pm.release(io));
+    pm.idle(io);
+    CHECK(m.detected && m.irq.down() && m.kicks == 1 && pm.failed && !pm.m2);
+    CHECK(!m.reads && !m.writes && pm.asserted == !release);
+    CHECK(mhiHealth(io, 0).dead() && m.kicks == 1 && !m.reads);
+  }
+}
+
+static void testImpsVote()
+{
+  for (bool wake : {false, true}) {
+    for (bool mhipm : {false, true}) {
+      RuntimeModel m;
+      if (wake && mhipm) CHECK(m.pm.start(0x100, 4096));
+      Htc htc{};
+      htc.creditSize = 256;
+      auto &ep = htc.ep[1];
+      ep.creditFlow = true;
+      ep.credits = 2;
+      // Between joins with IMPS requested. Count actual enter and exit payloads.
+      auto send = [&](const uint8_t *cmd, unsigned n) {
+        CHECK(n == 20 && cmd[12] == 0x2c && cmd[16] == (ep.credits == 2));
+        --ep.credits;
+        return 1;
+      };
+      auto imps = [&](bool enter) { return m.pm.sendImps(wake, enter, htc, 1, send); };
+      CHECK(imps(true) == wake);
+      CHECK(imps(false) == wake);
+      CHECK(ep.credits == (wake ? 0 : 2));
+      if (wake && mhipm) {
+        ep.credits = 2;
+        CHECK(m.pm.release(m.io) && !imps(true));
+        m.pm.idle(m.io);
+        CHECK(!imps(true) && !imps(false) && ep.credits == 2);
+        CHECK(m.hold(1) && imps(true) && !imps(true) && imps(false));
+      }
+    }
+  }
+}
+
+static void testWakeLinkLoss()
+{
+  SoftwareLoss m;
+  CHECK(m.irq.arm(m));
+  RuntimeMhi pm;
+  const MhiIo wake{&m, m.load, m.store, m.lost};
+  CHECK(pm.start(0x100, 4096) && pm.release(wake));
+  pm.idle(wake);
+  CHECK(!pm.hold(wake, [&] { pm.m2 = false; return true; }, [&] { return m.irq.down(); },
+                 [] { return 0u; }, [] { CHECK(false); }));
+  CHECK(pm.failed && m.detected && m.irq.down() && m.kicks == 1);
+  // Even the private DEV_WAKE transport must respect the shared blocker.
+  pm.vote(wake, false);
+  CHECK(m.load(&m, kMhiStatus) == ~0u && !m.reads && !m.writes);
+  RuntimeIdle idle{};
+  idle.down = m.irq.down();
+  CHECK(!idle.allowed());
+}
+
+static void testRuntimeWake()
+{
+  RuntimeModel m;
+  CHECK(!m.pm.blocked() && !m.pm.refs && !m.pm.wake && !m.pm.release(m.io));
+  CHECK(!m.pm.start(0, 4096) && !m.pm.start(0x100, 1024) && !m.pm.start(0xc00, 4096));
+  CHECK(m.pm.start(0x100, 4096));
+  CHECK(m.hold(0) && m.pm.refs == 2);
+  CHECK(m.pm.release(m.io) && m.pm.refs == 1 && !m.votes);
+  for (unsigned i = 0; i < 1000; ++i) {
+    m.elapsed = 0;
+    CHECK(m.pm.release(m.io) && !m.pm.release(m.io));
+    m.doorbell();
+    m.pm.idle(m.io);
+    m.doorbell();
+    CHECK(m.work == i && m.pm.m2 && !m.pm.refs);
+    CHECK(m.hold(3) && m.elapsed == 3 && m.pm.refs == 1 && !m.pm.blocked());
+    m.doorbell();
+    CHECK(m.work == i + 1 && m.votes == 2 * (i + 1));
+  }
+  // A late M1 after the initial vote needs a fresh edge and M0 confirmation.
+  RuntimeModel race;
+  CHECK(race.pm.start(0x100, 4096));
+  race.pm.idle(race.io);
+  CHECK(!race.pm.release(race.io) && race.pm.blocked());
+  CHECK(race.hold(2) && race.pm.release(race.io) && race.pm.refs == 1);
+  CHECK(race.votes == 2 && race.pm.asserted);
+  for (unsigned failure = 0; failure < 3; ++failure) {
+    RuntimeModel bad;
+    CHECK(bad.pm.start(0x100, 4096) && bad.pm.release(bad.io));
+    bad.pm.idle(bad.io);
+    bad.down = failure == 0;
+    CHECK(!bad.hold(201, failure == 1));
+    bad.doorbell();
+    CHECK(!bad.work && !bad.pm.refs && bad.pm.blocked() && bad.reads == 1);
+    CHECK(bad.elapsed == (failure == 2 ? 200u : 0u));
+  }
+}
+
+static void testRuntimeIdle()
+{
+  RuntimeIdle idle{};
+  CHECK(idle.allowed());
+  for (bool *gate : {&idle.awdl, &idle.traffic, &idle.scan, &idle.roam, &idle.sleep, &idle.rddm, &idle.down}) {
+    *gate = true;
+    CHECK(!idle.allowed());
+    *gate = false;
+  }
+}
+
 }  // namespace
 
 int main()
 {
+  testRuntimeL1();
+  testRuntimeWake();
+  testIdleCtrlLoss();
+  testImpsVote();
+  testWakeLinkLoss();
+  testRuntimeIdle();
   testLinkLoss();
   testSoftwareLoss();
   testIdleLoss();

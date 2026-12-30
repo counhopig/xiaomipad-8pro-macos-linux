@@ -456,11 +456,11 @@ inline void ceStop(Ce &ce, const ChipIo &io)
 }
 
 // Whether a ring has something for the next cePoll.
-inline bool cePending(const Ce &ce)
+inline bool cePending(const Ce &ce, bool receiveOnly = false)
 {
   using namespace cedetail;
   for (const CePipe &pipe : ce.pipes) {
-    if (pipe.hasSrc && pipe.src.taken != pipe.src.ours && pipe.src.taken != slotOf(pipe.src, load(pipe.src.theirs))) return true;
+    if (!receiveOnly && pipe.hasSrc && pipe.src.taken != pipe.src.ours && pipe.src.taken != slotOf(pipe.src, load(pipe.src.theirs))) return true;
     if (pipe.hasDst && pipe.status.ours != slotOf(pipe.status, load(pipe.status.theirs))) return true;
   }
   return false;

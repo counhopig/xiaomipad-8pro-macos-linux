@@ -11,6 +11,22 @@ PCIe0's separate global IRQ (GIC SPI 140) protects BAR0 from level 4 onward. A l
 outbound blocker, stops BAR0 and endpoint configuration accesses and wakes the ladder for a cold restart.
 The cached PCIe report includes the cumulative `link_down` count. Link-loss recovery has host-model coverage only.
 
+Level 8 has three experimental, independent idle requests. Each defaults to 0. Set 1 to request it, or 0 to withdraw it.
+The sysctls report requests. Only the worker applies them, with a live interrupt line and system sleep power-off enabled.
+
+| Policy | Boot argument | Writable sysctl | Eligibility |
+| --- | --- | --- | --- |
+| Pure ASPM L1 | `sm8750-wifi-aspm` | `machdep.sm8750_wifi_aspm` | Multi-MSI, readable capability lists and compatible exit latencies |
+| MHI M2 | `sm8750-wifi-mhipm` | `machdep.sm8750_wifi_mhipm` | Multi-MSI and a valid level 4 DEV_WAKE vote |
+| WMI IMPS | `sm8750-wifi-imps` | `machdep.sm8750_wifi_imps` | Between joins with a valid level 4 DEV_WAKE vote, no AWDL, scan or traffic and credits for exit |
+
+Test in that order. Read `machdep.sm8750_wifi_pcie_pm` for the cached last L1 setting and cumulative M2 requests and
+IMPS entry commands. These three fields are always present and use cached values only. With ASPM off, the existing
+link and L1SS telemetry probe is unchanged. Only an enable request reads endpoint Device Capabilities.
+IMPS keeps DEV_WAKE held through exit even with M2 disabled. Setting `sm8750-wifi-wake=0` prevents both IMPS
+and M2 requests from taking effect. These policies have host coverage only.
+Adapted from yzddmr6/onepluspad-2pro-macos PR #1164 at `b426ffda6bc8c50d0e9576190745d258f6f4f310`.
+
 - `sm8750-wifi=1`: GCC (the PCIe0 and PHY power domains, resets, branch clocks and votes), TCSR, TLMM (WLAN_EN, SW_CTRL, PERST#,
   CLKREQ#, WAKE#), the controller (PARF, DBI, iATU) and the PHY (PCS) only when powered and clocked, the SMMU entries of streams
   0x1400/0x1401, the supplies' RPMh resources in the AOP command database. Every MMIO access is a load.

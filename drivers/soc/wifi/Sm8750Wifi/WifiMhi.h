@@ -632,10 +632,21 @@ inline bool mhiDevWake(const MhiIo &io, uint32_t reglen, bool on)
 }
 // The host's half of a state change: MHICTRL's state field (15:8) with the reset bit clear, as for M0 at READY. Level 5 uses it to
 // answer a device that went to M1 with M2, which is what the MHI host does whenever the device idles.
-inline void mhiSetState(const MhiIo &io, uint32_t state)
+template <class BeforeWrite>
+inline bool mhiSetState(const MhiIo &io, uint32_t state, BeforeWrite beforeWrite)
 {
   const uint32_t ctrl = io.read(io.ctx, kMhiCtrl);
+  if (ctrl == ~0u) {
+    if (io.linkLost) io.linkLost(io.ctx);
+    return false;
+  }
+  beforeWrite();
   io.write(io.ctx, kMhiCtrl, (ctrl & ~(0xffu << kMhiStateShift) & ~kMhiCtrlReset) | (state & 0xffu) << kMhiStateShift);
+  return true;
+}
+inline bool mhiSetState(const MhiIo &io, uint32_t state)
+{
+  return mhiSetState(io, state, [] {});
 }
 // What MHISTATUS and the execution environment say about a firmware that runs: dead when the device reports a system error (the
 // status bit, or the state 0xff) or its crash dump environment. All ones from MHISTATUS is a device that does not answer

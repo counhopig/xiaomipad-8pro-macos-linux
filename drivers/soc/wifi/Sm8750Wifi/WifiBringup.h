@@ -875,6 +875,7 @@ struct PciePmEnd {
   uint32_t expCap = 0;
   uint32_t linkCap = 0, linkCtlSta = 0, devCap2 = 0, devCtl2 = 0;
   uint32_t l1ssCapOff = 0, l1ssCap = 0, l1ssCtl1 = 0, l1ssCtl2 = 0;
+  bool extValid = false;
 };
 
 struct PostResetLink {
@@ -906,17 +907,24 @@ struct PciePmCounters {
 
 // Walk a PCIe extended capability list starting at 0x100 within [0x100, limit).
 // Matches PCI_FIND_NEXT_EXT_CAP (linux-sm8750@e87020348141 drivers/pci/pci.h:199-227); rejects misaligned next pointers.
-inline uint32_t findExtCap(const Hw &hw, unsigned win, uint16_t wantId, uint32_t sizeBytes, uint32_t limit)
+inline uint32_t findExtCap(const Hw &hw, unsigned win, uint16_t wantId, uint32_t sizeBytes, uint32_t limit,
+                           bool *valid = nullptr)
 {
   using namespace detail;
+  if (valid) *valid = false;
   if (!hw.read || sizeBytes < 4 || limit <= kExtCapStart || limit > kCfgExtCapLimit) return 0;
   uint32_t at = kExtCapStart;
   for (unsigned guard = 0; at >= kExtCapStart && at + 4 <= limit && !(at & 3u) && guard < kExtCapMaxSteps; ++guard) {
     const uint32_t h = rd(hw, win, at);
-    if (!h || h == 0xffffffffu) return 0;
-    if ((h & 0xffffu) == wantId) return (sizeBytes <= limit - at) ? at : 0u;
+    if (h == ~0u) return 0;
+    const bool found = (h & 0xffffu) == wantId;
     const uint32_t next = h >> 20;
-    if (!next || next == at || (next & 3u)) return 0;
+    if (found || !next) {
+      if (found && sizeBytes > limit - at) return 0;
+      if (valid) *valid = true; // Includes an empty list (zero at 0x100).
+      return found ? at : 0;
+    }
+    if (next == at || (next & 3u)) return 0;
     at = next;
   }
   return 0;
@@ -943,7 +951,7 @@ inline void pciePmProbeEnd(const Hw &hw, unsigned win, uint32_t expCap, uint32_t
       }
     }
   }
-  const uint32_t l1ss = findExtCap(hw, win, uint16_t(kExtCapL1ss), kL1ssCtl2 + 4, extLimit);
+  const uint32_t l1ss = findExtCap(hw, win, uint16_t(kExtCapL1ss), kL1ssCtl2 + 4, extLimit, &out.extValid);
   if (l1ss) {
     out.l1ssCapOff = l1ss;
     out.l1ssCap = rd(hw, win, l1ss + kL1ssCap);
