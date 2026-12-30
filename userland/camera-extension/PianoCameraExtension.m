@@ -14,6 +14,7 @@
 #include "CameraLiveParallel.h"
 #import "Devices.h"
 #include "CameraOutput.h"
+#include "CameraDenoise.h"
 
 // Private 27.x CoreMediaIO export (CoreMediaIO.tbd:51, no SDK header declares it): the stream-facing
 // position key AVFoundation reads to label a device front/back. Weak-import so a future OS that drops
@@ -65,6 +66,8 @@ static void (*gModeChanged)(void) = restartProvider;
   NSUInteger _activeFormat;
   CMTime _duration, _maxDuration;
   CVPixelBufferRef _latest, _rendered;
+  PianoDenoise _denoise;
+  int _latestNoise;
   uint64_t _latestSequence, _latestDrops, _latestSourceNs;
   uint64_t _frame, _dropped, _repeated, _sourceFrames, _staleTicks, _discontinuities;
   uint64_t _lastPublishedSequence, _lastPresentationTicks, _lastPresentationNs, _lastDropCount, _firstDropCount;
@@ -168,6 +171,7 @@ static BOOL validDuration(unsigned mode, CMTime time)
 
 - (void)dealloc
 {
+  free(_denoise.storage);
   if (_latest) CVPixelBufferRelease(_latest);
   if (_rendered) CVPixelBufferRelease(_rendered);
   if (_sourcePool) CVPixelBufferPoolRelease(_sourcePool);
@@ -266,6 +270,7 @@ static BOOL validDuration(unsigned mode, CMTime time)
       // Reclaim idle surfaces as soon as we leave their format. Client-held buffers stay valid.
       [self flushOutputPoolsAtIndex:self->_activeFormat];
     }
+    if (outputChanged) self->_denoise.valid = 0;
     self->_activeFormat = next;
     self->_duration = duration;
     self->_maxDuration = maximum;
@@ -507,6 +512,10 @@ static CVPixelBufferRef borrowPixel(CVPixelBufferPoolRef pool, unsigned threshol
             (uint32_t)CVPixelBufferGetWidth(bgra), (uint32_t)CVPixelBufferGetHeight(bgra), CVPixelBufferGetBytesPerRow(bgra),
             CVPixelBufferGetBaseAddressOfPlane(output, 0), CVPixelBufferGetBytesPerRowOfPlane(output, 0),
             CVPixelBufferGetBaseAddressOfPlane(output, 1), CVPixelBufferGetBytesPerRowOfPlane(output, 1));
+        if (complete && _sensor)
+          pianoDenoise420v(&_denoise, CVPixelBufferGetBaseAddressOfPlane(output, 0), CVPixelBufferGetBytesPerRowOfPlane(output, 0),
+                           CVPixelBufferGetBaseAddressOfPlane(output, 1), CVPixelBufferGetBytesPerRowOfPlane(output, 1),
+                           (uint32_t)CVPixelBufferGetWidth(bgra), (uint32_t)CVPixelBufferGetHeight(bgra), _latestNoise, 0);
         CVPixelBufferUnlockBaseAddress(output, 0);
       }
     }
@@ -623,9 +632,11 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
   // Backpressure bounds this handoff to one frame instead of accumulating an async queue of sources.
   dispatch_sync(_outputQueue, ^{
     if (!atomic_load(&self->_running)) return;
+    if (!self->_rendered || self->_stalled || self->_latestSequence + 1 != sequence) self->_denoise.valid = 0;
     [self discardRenderedFrame];
     if (self->_latest) CVPixelBufferRelease(self->_latest);
     self->_latest = CVPixelBufferRetain(pb);
+    self->_latestNoise = self->_ispColor.denoiseLevel;
     self->_latestSequence = sequence;
     self->_latestDrops = drops;
     self->_latestSourceNs = sourceNs;
@@ -826,6 +837,8 @@ static BOOL validPixFrame(const PianoCameraLiveFrame *frame, uint32_t sensor, ui
   dispatch_sync(_outputQueue, ^{
     [self discardRenderedFrame];
     if (self->_latest) CVPixelBufferRelease(self->_latest);
+    free(self->_denoise.storage);
+    self->_denoise = (PianoDenoise){0};
     self->_latest = NULL;
     for (unsigned i = 0; i < self->_formatCount; ++i) [self flushOutputPoolsAtIndex:i];
     os_log(gLog, "camera output stop sensor=%u sent=%llu sources=%llu repeated=%llu dropped=%llu stale_ticks=%llu "

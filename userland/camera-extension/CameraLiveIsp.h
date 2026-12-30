@@ -46,6 +46,7 @@ typedef float PianoLiveVector __attribute__((ext_vector_type(4)));
 typedef struct {
   uint8_t gamma[kPianoLiveGammaSteps + 1];
   float neutral[2][3];  // Raw sensor RGB, relative to green, at D65 and Standard A.
+  int denoiseLevel;   // Effective gain of the last metered RAW frame, mapped to [0, 256].
   float warm;          // Interpolation fraction in reciprocal kelvin (6504 K to 2856 K).
 } PianoLiveColor;
 
@@ -339,6 +340,8 @@ static inline int pianoLivePrepare(PianoLiveRenderFrame *frame, const uint8_t *r
 
   const unsigned site = pianoLiveRedSite(bayer);
   const float digital = pianoLiveMeter(color, raw, width, height, stride, site);
+  const float noise = (analogGain * digital - 2.f) / 12.f;
+  color->denoiseLevel = (int)(256.f * fminf(1.f, fmaxf(0.f, noise)) + .5f);
   *frame = (PianoLiveRenderFrame){.raw = raw, .dst = dst, .pitch = pitch,
       .width = layout.width, .height = layout.height, .stride = stride, .site = site, .rotate = rotate,
       .color = color, .radiusX = cal->radiusX, .polish = pianoIspPolish(analogGain, digital)};
