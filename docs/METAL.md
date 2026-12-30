@@ -3,7 +3,11 @@
 
 [English](METAL.en.md) · [构建指南](BUILD.md) · [架构](ARCHITECTURE.md)
 
-当前集成 **TurnipMetal 1.0.0**（上游 `b3a3e7f5`，本仓 `709652c6`、`717ac7a6`）。已有 `piano` 平板实测为 `metal-conformance` 358/358、`metal-rays` 411.6 M rays/s、`piano-metal-probe` 2664.8 GFLOPS。该组记录未注明日期和完整构建，不能外推到其他机型、测试组或 v2.0.0 整体验收。
+当前源码集成 **TurnipMetal 1.1.0**（`39d81f48`）及 OnePlus `7e6ee045` 对应的 Adreno 830 改动，保留 Piano 的 GPU ABI 2 和板级配置。一致性测试注册了 361 个常规用例和 4 个主动触发故障的用例。本次更新仍待实机验收。
+
+**部署和回退都要成套进行。** Metal 驱动、显示驱动与 `gop-shot` 对 UBWC 压缩的 `&BGA` 统一采用 ABGR2101010，2 位 alpha 只保留四档透明度。FourCC 和每像素四字节的大小没有变化，混用版本可能造成通道错位或花屏。双平面或容不下压缩标志的表面继续使用线性 BGRA8。10 位渲染通道不支持压缩表面的 sRGB 视图、8 位与 10 位颜色附件之间的多重采样解析，以及自行选择管线的间接命令。
+
+此前集成 **TurnipMetal 1.0.0**（上游 `b3a3e7f5`，本仓 `709652c6`、`717ac7a6`）。已有 `piano` 平板实测为 `metal-conformance` 358/358、`metal-rays` 411.6 M rays/s、`piano-metal-probe` 2664.8 GFLOPS。该组记录未注明日期和完整构建，不能外推到其他机型、测试组或 v2.0.0 整体验收。
 
 **v2.0.0 实测**　2026-12-28，BOE `p81 35-02-0b` 样机用无密钥 Option A 组件与本机 `OS4.0.6.0.XPYCN` 固件启动 `26C62`。`/Library/Firmware/` 中 GPU 与视频文件的 SHA-256 均匹配 OS4。Adreno 830（`sm8750-gpu=2`）通过 ZAP PAS 13 鉴权，TurnipMetal 正常加载，3200×2136、120 Hz 下 DPU 欠载与故障均为 0。新 OTA 须通过[固件检查](BUILD.md#输入)，另行复测一致性和性能。
 
@@ -111,6 +115,7 @@ python3 drivers/soc/gpu/Sm8750Gpu/adreno830/tests/run-host-tests.py --macos --ou
 
 - 在平板用 `metal-conformance --list` 列举用例，再按用例或分组名运行。常规验证排除故意制造故障的 `fault` 组。主机同名检查只运行框架单测与有条件的着色器语法检查。
 - `metal-bench [submits encoding passes layers meshes memory pipelines]` 可选一项或多项。`metal-rays [--frames N] [--picture FILE.png]` 测量构建、重拟合和遍历。记录参数、温度、设置和帧数。
+- `metal-bench --compare BEFORE.bundle AFTER.bundle [SECTION]...` 交替运行两个驱动，各跑七次。两组范围没有重叠时才报告差异。对比扫描输出布局不同的驱动时，请用离屏负载。
 
 安装测试版本前，保留一组成套可启动的旧版产物。平板启动后先检查注册表，再运行常规探针。
 

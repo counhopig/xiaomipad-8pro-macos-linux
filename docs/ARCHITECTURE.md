@@ -53,7 +53,7 @@
 | 平面 1：板级契约与引导交接（Board Contract & Boot Handoff） | `boards/<板>/board.toml`、`boot/`、`firmware/` | `board.toml` 是物理地址、GPIO、总线、电压与时序的唯一真源；Stage 0、PMIC SDAM2 跨复位信箱、板级 UEFI / `UniXNU.efi` 与 `DarwinBoot` 生成 Apple 设备树并完成 EL1 交接，不修改原厂 XBL/TZ/Gunyah/ABL |
 | 平面 2，内核与 ABI | `kernel/patches/<xnu 版本>/` | EL1 4 KiB 页 XNU 按 `series` 应用补丁，针对 macOS 27.3 的系统调用、描述符语义及 IOKit KPI 和虚表接口做适配。按 UID 或 entitlement 鉴权，禁止按进程名放行或全局豁免沙盒。 |
 | 平面 3：SoC 互连、电源、温控与调度闭环平面（SoC Interconnect, Power, Thermal & Scheduler Closed-Loop Plane） | `drivers/common/`、`drivers/soc/{thermal,power,adsp}/`、`kernel/` | 统一 RPMh 活跃/睡眠 TCS 缓存、PDC 唤醒路由、LLCC 与 Stage-1 SMMU 隔离；基于就绪队列与 QoS 的 CPU/GMU 协同调频、结温/壳温闭环温控与系统热通知桥接、双电池电量计和 USB 输入功率采样及 `s2idle` 电源轨塌缩 |
-| 平面 4，图形、显示与多媒体 | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/metal/` | TurnipMetal 1.0.0（GPU ABI 2，提交选择器 7）通过 `gpu_abi.h` 提交任务。内核管理驻留内存、连接内的句柄、队列和时间线。显示与视频通过 `GpuFrame.h` 等待各表面的写入完成。 |
+| 平面 4，图形、显示与多媒体 | `drivers/soc/{gpu,display,dp,video,camera}/`、`userland/metal/` | TurnipMetal 1.1.0（GPU ABI 2，提交选择器 7）通过 `gpu_abi.h` 提交任务。内核管理驻留内存、连接内的句柄、队列和时间线。显示与视频通过 `GpuFrame.h` 等待各表面的写入完成。 |
 | 平面 5，用户态集成 | `image/`、`userland/` | 默认 Apple System 卷保持只读，仅改卷组字段。`BOOT.BIN` 含只读 Project 覆盖层与信任缓存。私有 GPU、视频及 Wi-Fi 文件可进 Project，其他驱动另读 ESP 或原厂分区。 |
 
 平台、相机和其他 kext 均用 `-Werror -Wframe-larger-than=2048` 检查单个栈帧。整条调用链栈深须单独核查，此规则不覆盖所有用户程序。

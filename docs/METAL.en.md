@@ -3,7 +3,11 @@
 
 [中文](METAL.md) · [Build guide](BUILD.en.md) · [Architecture](ARCHITECTURE.en.md)
 
-Current integration is **TurnipMetal 1.0.0** (upstream `b3a3e7f5`, local `709652c6` and `717ac7a6`). Previous `piano` device results were `metal-conformance` 358/358, `metal-rays` 411.6 M rays/s and `piano-metal-probe` 2664.8 GFLOPS. Date and full build identity were unspecified for this set. Do not extrapolate to other units, test groups or v2.0.0 qualification.
+The source integrates **TurnipMetal 1.1.0** (`39d81f48`) and the matching Adreno 830 changes from OnePlus `7e6ee045`. Piano keeps GPU ABI 2 and its board configuration. The suite registers 361 ordinary cases and four deliberate fault cases. Device qualification for this update is pending.
+
+**Deploy and roll back the complete set together.** The Metal driver, display drivers and `gop-shot` now agree on ABGR2101010 for UBWC-compressed `&BGA`. Two alpha bits represent four opacity levels. The FourCC and four-byte pixel size are unchanged. Mixing versions can swap channels or corrupt the desktop. Two-plane surfaces and allocations without space for compression flags keep their linear BGRA8 rows. Ten-bit passes reject compressed sRGB views, resolves between eight-bit and ten-bit attachments, and indirect commands that select their own pipelines.
+
+Earlier results for **TurnipMetal 1.0.0** (upstream `b3a3e7f5`, local `709652c6` and `717ac7a6`). The `piano` tablet recorded `metal-conformance` 358/358, `metal-rays` 411.6 M rays/s and `piano-metal-probe` 2664.8 GFLOPS. Date and full build identity were unspecified for this set. Do not extrapolate to other units, test groups or v2.0.0 qualification.
 
 **v2.0.0 hardware test**. On 2026-12-28 the BOE `p81 35-02-0b` tablet booted `26C62` using keyless Option A components and local `OS4.0.6.0.XPYCN` firmware. GPU and video SHA-256 digests under `/Library/Firmware/` matched OS4. Adreno 830 (`sm8750-gpu=2`) passed ZAP PAS 13 authentication. TurnipMetal loaded and the DPU reported zero underruns and faults at 3200×2136, 120 Hz. Apply the [firmware checks](BUILD.en.md#inputs) to later OTAs and retest conformance and performance separately.
 
@@ -111,6 +115,7 @@ Desktop includes `/opt/piano/libexec/piano-metal-probe`. Build the [three standa
 
 - On the tablet, enumerate cases with `metal-conformance --list` and select cases or groups by name. Exclude the deliberate `fault` group from routine runs. The host target runs harness unit tests and conditional shader syntax checks only.
 - `metal-bench [submits encoding passes layers meshes memory pipelines]` accepts one or more names. `metal-rays [--frames N] [--picture FILE.png]` times builds, refits and traversal. Record options, temperature, settings and frame count.
+- `metal-bench --compare BEFORE.bundle AFTER.bundle [SECTION]...` alternates seven runs per driver. It flags a difference when the two ranges do not overlap. Use offscreen workloads when comparing drivers with different scanout layouts.
 
 Keep a known-working boot and desktop set available before installing a test build. After boot, inspect the registry and run the ordinary probes on the tablet.
 

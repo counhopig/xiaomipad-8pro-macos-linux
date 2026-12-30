@@ -249,6 +249,15 @@ Native build inputs
   compiler and backend are BSD-2-Clause-Patent. The GPU core and governor
   are MIT. See drivers/soc/gpu/Sm8750Gpu/UPSTREAM and per-file SPDX tags.
 
+  The TurnipMetal 1.1.0 update adapts the driver, compiler, Mesa patches,
+  tests and metal-bench from yzddmr6/TurnipMetal
+  39d81f482b9b9487c342f113470ca6cd59a47a90 (BSD-2-Clause-Patent and MIT).
+  The Adreno 830 register, interrupt and fault handling, 10-bit scanout
+  and screenshot support adapt yzddmr6/onepluspad-2pro-macos 1.1.0
+  7e6ee045c7da64aacc8f24fb7ec8e6a7ea2e34e0 (MIT and BSD-2-Clause-Patent).
+  Contributors include yzddmr6, Celestite-lu, John962-65, cyq1017,
+  wuyi-levard and stmtc233. Piano keeps its board policy and GPU ABI.
+
   The Metal driver's backend and shader compiler build Mesa (MIT)
   410402205e4a54f6b596f30afbfa48903b2a574b from
   https://gitlab.freedesktop.org/mesa/mesa (pins/mesa.lock.toml) with the
@@ -258,7 +267,9 @@ Native build inputs
   2438556c77c90c22c7b76e57eb8b40c44b35f1af (Leo Zhang), 0007 and 0010 from
   Droid-VM/UniXNU 527b8b7a31192df14b96d10a70c339845ed2cd12 (HuJK), and 0007
   also from Thxsry/unixnu-elden 07f558214c57ed651e75227e763ea5b6a12387c5
-  (Thxsry).
+  (Thxsry). Patches 0034-0036 also build on 0030-0032 from
+  AristraHane/AetherMetal 7b8ad463f2576d9afd7bd73b87167be6f471d669
+  (MIT, Copyright (c) 2026 @hane.fly).
   The shader compiler uses the bitcode reader and optimization passes of LLVM 21.1.8
   (Apache-2.0 WITH LLVM-exception), built unchanged from the release
   archives in pins/metal-compiler.lock.toml.

@@ -2,17 +2,12 @@
 # Previously imported from https://github.com/yzddmr6/onepluspad-2pro-macos
 # at b3a3e7f574ee5a0e200c50de2fc00ad4a592e0e9 (userland/metal).
 url = "https://github.com/yzddmr6/TurnipMetal"
-commit = "863cf340c258dd731765f3b79533c4fcbecdc8fc"
+commit = "39d81f482b9b9487c342f113470ca6cd59a47a90"
 license = "BSD-2-Clause-Patent AND MIT"
 source_root = ""
 paths = ["backend", "compiler", "driver", "mesa", "shader_abi.h"]
 # nir_commands.h stays under mesa/ locally. Local 0057 combines upstream 0057–0059 with the truncation guard.
 # Memoryless pool backport from https://github.com/yzddmr6/TurnipMetal/pull/26
 # at 4355919174691e504b827e4a3a649749439a24b4.
-# c4e384803ec248868a5ab697decb841e5d7571be driver: avoid temporary retains on cached hazard lookups
-# 8cf834d2ea814e59fc836ed82cc240804343ef82 compiler: preserve negative zero in round for half and float
-# e90ed470b1f5ddc71897ca6e5eda2665e38ec751 compiler: accept texture samples that end at the LOD or bias
-# 6f804adbe76d1197f6913250a88c1ae7a7df1911 compiler: distinguish bfloat arithmetic and comparisons from half
-# 54e1b305bc944b1d26e370d2a2580fd157e71c71 compiler: compute half remainders without rounding the product to half
-# f3900ef3272042c3171f9ff51883919331447e5b compiler: widen bfloat in one place and round it in one
-# e492e032f432b4a3c9b82a8ee4860a5892fbb0a7 compiler: fill memory of a length that only the function knows
+# Piano keeps its bundle ID, board includes and memoryless pool. Validate atomic loads and stores
+# alongside RMW operations and check compressed resolves after the final store action is known.
