@@ -174,3 +174,9 @@ Apple 账户已可登录，但不支持「查找我的 Mac」、FileVault 或 iC
 ## 名字的来历
 
 `piano` 是小米平板 8 Pro 板名。保留已有 ABI，新增路径遵循[命名规则](../CONTRIBUTING.md#分层命名规范)。
+
+## Gunyah 客体
+
+DarwinLoader 将运行时资源管理器的队列能力和中断描述写入 `/chosen/gunyah-resource-manager`（16 + 24 字节）。EL1 驱动核对 EL2 API 并请求宿主 VMID，成功后才发布服务。休眠期间屏蔽队列和 vCPU 中断，唤醒时恢复使用中的中断线。
+
+`piano-virt` 提供 arm64 Linux Image、客体 FDT 和 virtio 控制台、存储及网络设备。每个 vCPU 在一个宿主线程中运行。示例客体可在 arm64 Docker 环境用 `bash userland/virt/guest/build.sh OUT` 单独构建。piano 实机运行仍待验证。

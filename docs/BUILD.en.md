@@ -136,6 +136,8 @@ The collector uses `androidboot.hwc` to select the board file under `modem_a:ima
 
 The build compiles the driver groups selected in [kc-modules.txt](../boards/piano/kc-modules.txt) and links the modules in that order. The collection includes `Sm8750Camera`, `Sm8750Torch`, and `Sm8750Video` (Iris VPU 3.5); `tools/build` appends `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5` by default on `piano` (each driver still declines to probe when its boot-arg is absent). `Sm8750Dp` only listens for USB-C notifications. For a desktop build, supply the local `piano-firmware/Sm8750Video/vpu35_4v.mbn` under the inputs directory. `pins/vendor-firmware.lock.toml` identifies both known versions by size and digest. Other owner versions still need the checks above. Internal camera capture remains unverified on hardware for this release.
 
+`tools/build virt` compiles `Sm8750Gunyah`. `tools/build utilities` builds `/usr/local/bin/piano-virt`. The desktop collection retains `IOUserEthernet` for vmnet. After installing a matching build, `piano-virt --probe` reads the startup HYP_IDENTIFY and RM VMID from IORegistry without opening a VM or disk. A missing service is a failed probe. Check the loader handoff and driver log before attempting a guest.
+
 Put the local files in the directory passed to `--inputs`. The build downloads the remaining fixed dependencies as needed. Versions, URLs, names and SHA-256 values are in `pins/kernel-build.lock.toml`, `pins/apple.lock.toml` and `pins/firmware.lock.toml`.
 
 | Path under the input directory | Source and use |

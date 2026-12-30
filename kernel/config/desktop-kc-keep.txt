@@ -39,3 +39,4 @@ com.apple.driver.FairPlayIOKit
 com.apple.filesystems.smbfs
 com.apple.filesystems.nfs
 com.apple.filesystems.autofs
+com.apple.iokit.IOUserEthernet

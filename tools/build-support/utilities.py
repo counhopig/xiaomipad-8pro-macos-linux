@@ -17,6 +17,7 @@ STATUS_APP = 'PianoStatus'
 BINARIES = (
     'usr/local/bin/gop-shot',
     'usr/local/bin/hardware-diag', 'usr/local/bin/piano-torch',
+    'usr/local/bin/piano-virt',
     f'Applications/{STATUS_APP}.app/Contents/MacOS/{STATUS_APP}',
     'Applications/HardwareDiag.app/Contents/MacOS/HardwareDiag',
     'usr/local/bin/piano-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
@@ -85,10 +86,11 @@ def version():
         PROJECT / 'boot/stage0/handoff.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
-        *(p for name in ('gop-shot', 'bench', 'torch', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag', 'video-service')
+        *(p for name in ('gop-shot', 'bench', 'torch', 'virt', 'camera-extension', 'usb-shell', 'osk', 'thermald', 'bt-probe', 'abi-probe', 'menubar', 'diag', 'video-service')
           for p in pc['sources'](PROJECT / 'userland' / name)
           if 'tests' not in p.relative_to(PROJECT).parts and p.suffix.lower() not in ('.md', '.license')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
+        PROJECT / 'drivers/soc/virt/Sm8750GunyahClient.h',
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/PianoCameraABI.h',
         PROJECT / 'drivers/soc/camera/piano/PianoCamera/CameraIsp.h',
         # The video service's Info.plist is the video driver's decoder list, built from its sources.
@@ -115,6 +117,7 @@ def _container_compile():
         ('gop-shot', 'org.piano.gop-shot', 'gop-shot', ('gop-shot.c', 'Decompress.m'),
          ('CoreFoundation', 'CoreGraphics', 'ImageIO', 'Foundation', 'Metal')),
         ('piano-torch', 'org.unixnu.piano-torch', 'torch', ('main.c',), ('CoreFoundation', 'IOKit')),
+        ('piano-virt', 'org.piano.piano-virt', 'virt', ('piano-virt.c',), ('CoreFoundation', 'IOKit', 'vmnet')),
         ('piano-bench', 'org.unixnu.piano-bench', 'bench', ('piano-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
     ]:
         source = PROJECT / 'userland' / folder
@@ -122,6 +125,7 @@ def _container_compile():
         for src, obj in zip(src_files, objects):
             subprocess.run([*cc_cmd, '-target', 'arm64e-apple-macos14.0', '-isysroot', sdk, '-std=c11',
                             *(['-fobjc-arc'] if src.endswith('.m') else []),
+                            *(['-I', PROJECT / 'drivers/soc/virt', '-Wall', '-Wextra', '-Werror'] if folder == 'virt' else []),
                             '-D_DARWIN_C_SOURCE', '-O2', '-I', source, '-c', source / src, '-o', obj], check=True)
         binary = root / 'usr/local/bin' / name
         subprocess.run([ld, '-arch', 'arm64e', '-platform_version', 'macos', '14.0', '26.1',

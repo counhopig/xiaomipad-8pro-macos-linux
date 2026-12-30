@@ -3279,6 +3279,8 @@ class DriverGroupRegistryTest(unittest.TestCase):
             ('utilities', 'userland/bench/FrameTraceAnalyze.h', lambda: util_mod['version']()),
             ('utilities', 'userland/camera-extension/PianoCameraExtension.m', lambda: util_mod['version']()),
             ('utilities', 'userland/torch/main.c', lambda: util_mod['version']()),
+            ('utilities', 'userland/virt/piano-virt.c', lambda: util_mod['version']()),
+            ('utilities', 'drivers/soc/virt/Sm8750GunyahClient.h', lambda: util_mod['version']()),
         ]
         for label, rel, key_fn in checks:
             with self.subTest(label=label, path=rel):

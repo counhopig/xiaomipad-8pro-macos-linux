@@ -174,3 +174,9 @@ The 0.11.0 AirDrop transfers were upstream results. AWDL code, a Wi-Fi link and 
 ## Where the names come from
 
 `piano` identifies Xiaomi Pad 8 Pro. Preserve shipped ABI and follow [naming rules](../CONTRIBUTING.en.md#naming) for new paths.
+
+## Gunyah guests
+
+DarwinLoader forwards the live resource manager queue capabilities and interrupts to `/chosen/gunyah-resource-manager` (16 + 24 bytes). The EL1 driver checks the EL2 API and requests the host VMID before publishing its service. It masks queue and vCPU interrupts during sleep and restores active lines on wake.
+
+`piano-virt` supplies an arm64 Linux Image, guest FDT and virtio console, storage and network devices. Each vCPU runs on a host thread. The example guest is built separately with `bash userland/virt/guest/build.sh OUT` in an arm64 Docker environment. Hardware operation on piano remains unverified.

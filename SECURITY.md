@@ -5,6 +5,7 @@
 
 这是使用自编内核和驱动的开发移植，不能提供原厂 Apple 设备的安全保证。请勿在此系统保存敏感数据。
 
+- 仅 root 可打开 `Sm8750Gunyah` 虚拟机连接。请使用可信客体和可丢弃的磁盘镜像。VMM 以 root 身份运行，使用 vmnet 网络，默认可写磁盘，`-r` 才是只读。所有虚拟机的客体与共享内存合计最多预留宿主 RAM 的一半。连接关闭或进程死亡触发清理，资源管理器无法确认收回的页保持锁定并占用配额，直至重启。
 - 保持引导程序解锁。持久启动使用算法 NONE 的 AVB 哈希页脚。`tools/boot-hook.py --no-android --bundle … --boot-manager …` 生成未封印的开发镜像。发布的 `installer.img` 是填充到 96 MiB 的 Android v2 RAM 镜像，带 AVB SHA-256 页脚（算法 NONE）。这只能校验完整性，不能建立厂商或 Apple 认证启动链，外部签名也无法补足 Apple 信任链。切勿把安装镜像刷入 `boot_a`。带种子的启动使用 `rootauth=0`。
 - [板级配置](boards/piano/board.toml) 使用开发启动策略（`lp-sip0=2`、`lp-sip1=1`），不启用 Apple CTRR，boot manifest hash 为占位值。不能据此宣称完整 SIP、密封启动或 Apple 安全启动保护。
 - 内核集合及信任缓存由本地构建组装，允许项目驱动和图形组件；支持 ad-hoc 签名的 arm64 程序。保留 AMFI 参数不等于恢复原厂信任链，也不表示所有 AMFI 检查都被关闭。

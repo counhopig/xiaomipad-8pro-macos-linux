@@ -136,6 +136,8 @@ Android OTA 后，先核对当前槽位和已安装的 HyperOS 版本，再尝�
 
 构建根据 [kc-modules.txt](../boards/piano/kc-modules.txt) 选择驱动组，按清单顺序链接内核集合。默认包含 `Sm8750Camera`、`Sm8750Torch` 与 `Sm8750Video`（Iris VPU 3.5）；`tools/build` 在 `piano` 上默认附加 `sm8750-video=6 sm8750-video-vt=1 sm8750-torch=2 sm8750-camera=5`（无启动参数时各驱动仍回退跳过探测）。`Sm8750Dp` 只接收 USB-C 通知。构建桌面时需在输入目录下提供本机固件 `piano-firmware/Sm8750Video/vpu35_4v.mbn`。`pins/vendor-firmware.lock.toml` 记录两个已知版本的长度和摘要。其他机主版本仍须通过上述校验。内置摄像头采集未经本版真机验证。
 
+`tools/build virt` 编译 `Sm8750Gunyah`，`tools/build utilities` 生成 `/usr/local/bin/piano-virt`。桌面内核集合为 vmnet 保留 `IOUserEthernet`。安装匹配版本后，`piano-virt --probe` 从 IORegistry 只读查询启动时的 HYP_IDENTIFY 和 RM VMID，不打开虚拟机或磁盘。服务缺失时探测失败，应先检查引导交接和驱动日志。
+
 本地输入放在 `--inputs` 指定的目录。构建按需下载其余固定依赖。版本、URL、文件名和 SHA-256 见 `pins/kernel-build.lock.toml`、`pins/apple.lock.toml` 和 `pins/firmware.lock.toml`。
 
 | 输入目录内的路径 | 来源和用途 |

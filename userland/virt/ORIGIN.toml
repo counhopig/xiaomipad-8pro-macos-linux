@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Local changes include the piano name, guest test markers and read-only registry probe.
+# Reconcile updates to erhai-virt.c manually with piano-virt.c after upstream-diff.
+url = "https://github.com/yzddmr6/onepluspad-2pro-macos"
+commit = "dea5854bf682243ebc0ea70d35c2f74fe7c64579"
+license = "BSD-2-Clause-Patent"
+source_root = "userland/virt"
+paths = ["userland/virt"]

@@ -9,6 +9,9 @@ Origin: yzddmr6/onepluspad-2pro-macos #858 (BSD-2-Clause-Patent)
   Shared SM8750 CPU QoS and sleep overlap tests (612327f3, 01cda598).
   Gunyah queue handoff (11537ec9), integrated into the piano memory walk.
   drivers/soc/virt (952414d4), adapted for piano SPI, probe and lost replies.
+  userland/virt (dea5854b), renamed for piano with read-only probe.
+  GuestTree.h derives from TongHuaQWQ/UniXNU-Gunyah 2ee68bdc, vmm/uke_fdt.h
+  (BSD-2-Clause-Patent), including guest nodes and the FDT builder.
 This project is not affiliated with Apple, Xiaomi, Qualcomm or OnePlus.
 It does not distribute proprietary Apple restore images. See the APSL material below.
 
