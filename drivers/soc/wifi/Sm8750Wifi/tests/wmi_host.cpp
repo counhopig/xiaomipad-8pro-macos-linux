@@ -23,6 +23,8 @@
 //             placeholder, told apart from a tablet that has its own.
 //   c++ -std=c++20 -Wall -Wextra -Werror -I.. wmi_host.cpp -o /tmp/wmi_host && /tmp/wmi_host
 #include "WifiLink.h"
+#include "WifiProfile.h"
+#include "WifiSta.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -469,6 +471,7 @@ struct Firmware {
     const uint32_t ssidLength = ssid ? uint32_t(std::strlen(ssid)) : 0;
     frame.resize(kDot11HeaderBytes + kDot11BeaconFixedBytes + 2 + ssidLength + 3, 0);
     frame[0] = uint8_t(probe ? kDot11SubtypeProbeResponse : kDot11SubtypeBeacon);
+    std::memcpy(frame.data() + 10, bssid, 6);
     std::memcpy(frame.data() + 16, bssid, 6);                  // the third address: the network's own
     frame[kDot11HeaderBytes + 10] = 0x11;                      // the capability, low byte
     uint32_t at = kDot11HeaderBytes + kDot11BeaconFixedBytes;
@@ -1600,6 +1603,7 @@ static void testScanCapacity()
     {
       frame[0] = uint8_t(kDot11SubtypeBeacon);
       const uint8_t mac[6] = {0x02, 0x40, 0x00, uint8_t(n >> 16), uint8_t(n >> 8), uint8_t(n)};
+      std::memcpy(frame + 10, mac, 6);
       std::memcpy(frame + 16, mac, 6);
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes] = kDot11ElementSsid;
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 1] = 4;
@@ -1947,6 +1951,7 @@ static void testCodec()
   uint8_t frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 2 + 4] = {};
   frame[0] = uint8_t(kDot11SubtypeBeacon);
   const uint8_t bssid[6] = {0x02, 0x33, 0x44, 0x55, 0x66, 0x77};
+  std::memcpy(frame + 10, bssid, 6);
   std::memcpy(frame + 16, bssid, 6);
   frame[kDot11HeaderBytes + kDot11BeaconFixedBytes] = kDot11ElementSsid;
   frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 1] = 4;
@@ -2040,6 +2045,7 @@ static void testOffice()
     {
       frame[0] = uint8_t(kDot11SubtypeBeacon);
       const uint8_t mac[6] = {0x02, 0x10, 0x20, 0x30, a, b};
+      std::memcpy(frame + 10, mac, 6);
       std::memcpy(frame + 16, mac, 6);
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes] = kDot11ElementSsid;
       frame[kDot11HeaderBytes + kDot11BeaconFixedBytes + 1] = 6;
@@ -2155,6 +2161,83 @@ static void testScanAddRenameAndHidden()
     ScanEntry *e = scanAdd(list, makeRx(fOld, -40));
     CHECK(e && list.count == 1 && e->ssidLength == 6 && std::memcmp(e->ssidRaw, "OldNet", 6) == 0);
     CHECK(e->security.rsn && e->rsnElementLength > 0 && e->dtimPeriod == 3);
+    auto secured = wpa2Ies;
+    secured.insert(secured.end(), {244, 1, 0x20});
+    scanAdd(list, makeRx(buildFrame(secured)));
+    const std::vector<uint8_t> visible(wpa2Ies.begin(), wpa2Ies.begin() + 11);
+    auto update = [&](std::initializer_list<uint8_t> tail, uint8_t type = kDot11SubtypeBeacon, uint8_t cap = 1) {
+      auto ies = visible;
+      ies.insert(ies.end(), tail);
+      CHECK(scanAdd(list, makeRx(buildFrame(ies, type, cap))) == e);
+    };
+    auto protectedEntry = [&] {
+      CHECK(e->security.rsn && !e->security.truncated && e->rsnElementLength == 22 && e->rsnxeLength == 3);
+    };
+    update({}, kDot11SubtypeProbeResponse);
+    protectedEntry();
+    update({}, kDot11SubtypeBeacon, 0x11);
+    protectedEntry();
+    update({48});
+    protectedEntry();
+    update({48, 20, 1, 0});
+    protectedEntry();
+    update({48, 1, 1});
+    protectedEntry();
+    update({48, 3, 1, 0, 0});
+    protectedEntry();
+    update({221, 3, 0, 0x50, 0xf2});
+    protectedEntry();
+    update({221, 4, 0, 0x50, 0xf2, 1});
+    protectedEntry();
+    update({255, 1, 35});
+    protectedEntry();
+    update({255, 1, 36});
+    protectedEntry();
+    update({255, 0});
+    protectedEntry();
+    update({61, 0});
+    protectedEntry();
+    update({61, 2, 36, 0});
+    protectedEntry();
+    update({192, 3, 1, 42, 0});
+    protectedEntry();
+    update({221, 7, 0, 80, 242, 1, 1, 0, 42});
+    protectedEntry();
+    update({221, 22, 0, 80, 242, 1, 1, 0, 0, 80, 242, 2,
+            1, 0, 0, 80, 242, 2, 2, 0, 0, 80, 242, 2});  // missing second AKM
+    protectedEntry();
+    auto renamed = buildFrame({0, 3, 'B', 'a', 'd'}, kDot11SubtypeBeacon, 1);
+    renamed[10] ^= 2;
+    scanAdd(list, makeRx(renamed, -10));
+    CHECK(e->ssidLength == 6 && !std::memcmp(e->ssidRaw, "OldNet", 6) && e->rssi == -40);
+    protectedEntry();
+    auto untrusted = buildFrame(visible, kDot11SubtypeBeacon, 1);
+    untrusted[10] ^= 2;   // unrelated transmitter
+    scanAdd(list, makeRx(untrusted));
+    protectedEntry();
+    untrusted[10] ^= 2;
+    untrusted[1] = 4;     // more fragments follow, even though this IE ends cleanly
+    scanAdd(list, makeRx(untrusted));
+    protectedEntry();
+    update({244, 1, 1});
+    protectedEntry();
+    update({0, 0});
+    protectedEntry();
+    update({});
+    CHECK(!e->security.rsn && !e->security.wpa1 && !e->rsnElementLength && !e->rsnxeLength && !e->rsnxeMalformed);
+    for (auto byte : e->rsnElement) CHECK(!byte);
+    for (auto byte : e->rsnxe) CHECK(!byte);
+    stadetail::SecurityChoice choice{};
+    CHECK(stadetail::selectSecurity(Sm8750WifiSecOpen, *e, choice));
+    CHECK(!stadetail::selectSecurity(Sm8750WifiSecWpa2Psk, *e, choice));
+    CHECK(!stadetail::selectSecurity(Sm8750WifiSecSae, *e, choice));
+    scanAdd(list, makeRx(buildFrame(secured)));
+    protectedEntry();
+    update({221, 22, 0, 0x50, 0xf2, 1, 1, 0, 0, 0x50, 0xf2, 2,
+            1, 0, 0, 0x50, 0xf2, 2, 1, 0, 0, 0x50, 0xf2, 2});
+    CHECK(e->security.wpa1 && !e->security.rsn && !e->rsnElementLength && !e->rsnxeLength);
+    update({});
+    CHECK(!e->security.wpa1);
 
     const std::vector<uint8_t> openIes = {0, 6, 'N', 'e', 'w', 'N', 'e', 't', 3, 1, 36};
     const auto fNew = buildFrame(openIes, kDot11SubtypeBeacon, 0x01);

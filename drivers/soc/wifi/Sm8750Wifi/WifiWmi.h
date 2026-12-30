@@ -798,7 +798,23 @@ inline void wmiParseRsn(ScanSecurity &out, const uint8_t *body, uint32_t bytes)
   else out.mgmtCipher = 0xff;
 }
 
-inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe)
+// WPA OUI/type already matched. Require version, multicast cipher, both counted
+// suite lists and at most the optional two-byte capabilities field.
+inline bool wmiValidWpa(const uint8_t *body, uint32_t bytes)
+{
+  if (bytes < 22 || body[4] != 1 || body[5] != 0) return false;
+  uint32_t at = 10;
+  for (unsigned list = 0; list < 2; ++list) {
+    if (bytes - at < 2) return false;
+    const uint32_t count = body[at] | (body[at + 1] << 8);
+    at += 2;
+    if (!count || count > (bytes - at) / 4) return false;
+    at += count * 4;
+  }
+  return bytes == at || bytes == at + 2;
+}
+
+inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length, bool &isProbe, bool *complete = nullptr)
 {
   if (!frame || length < kDot11HeaderBytes + kDot11BeaconFixedBytes) return false;
   const uint32_t control = frame[0];
@@ -809,6 +825,9 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
   for (unsigned i = 0; i < 6; ++i) out.bssid[i] = frame[16 + i];   // the third address
   out.beaconInterval = uint16_t(frame[kDot11HeaderBytes + 8] | frame[kDot11HeaderBytes + 9] << 8);
   out.capability = uint16_t(frame[kDot11HeaderBytes + 10] | frame[kDot11HeaderBytes + 11] << 8);
+  // Version 0 management frame, neither DS flag, no fragmentation or protected body.
+  bool valid = !(frame[0] & 3u) && !(frame[1] & 0x47u) && !(frame[22] & 15u);
+  bool seenSsid = false;
   uint32_t at = kDot11HeaderBytes + kDot11BeaconFixedBytes;
   while (at + 2 <= length) {
     const uint32_t id = frame[at], bytes = frame[at + 1];
@@ -820,6 +839,17 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
       break;
     }
     const uint8_t *body = frame + at + 2;
+    if (id == kDot11ElementSsid) {
+      if (seenSsid || bytes > kSsidMax) valid = false;
+      seenSsid = true;
+    }
+    if ((id == kDot11ElementVendor && bytes < 4) || (id == kDot11ElementDsParams && bytes != 1) ||
+        (id == kDot11ElementHtCap && bytes != kDot11HtCapBytes) ||
+        (id == kDot11ElementVhtCap && bytes != kDot11VhtCapBytes) ||
+        (id == kDot11ElementHtOperation && bytes != 22) || (id == kDot11ElementVhtOperation && bytes != 5) ||
+        ((id == kHeExtensionId || id == kDot11ElementExtRates) && !bytes) ||
+        (id == kDot11ElementTim && bytes < 4) || (id == kDot11ElementRates && (!bytes || bytes > 8)))
+      valid = false;
     if (id == kDot11ElementSsid && bytes <= kSsidMax) {
       out.ssidLength = uint8_t(bytes);
       for (uint32_t i = 0; i < bytes; ++i) {
@@ -838,7 +868,10 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
       for (uint32_t i = 0; i < bytes && out.rateCount < sizeof out.rates; ++i) out.rates[out.rateCount++] = body[i];
     } else if (id == kDot11ElementTim && bytes >= 2) {
       out.dtimPeriod = body[1];
-    } else if (id == kDot11ElementRsn && bytes >= 2) {
+    } else if (id == kDot11ElementRsn && bytes < 2) {
+      valid = false;
+    } else if (id == kDot11ElementRsn) {
+      if (out.security.rsn || body[0] != 1 || body[1] != 0 || (bytes > 2 && bytes < 6)) valid = false;
       wmiParseRsn(out.security, body, bytes);
       if (2 + bytes <= sizeof out.rsnElement) {
         for (uint32_t i = 0; i < 2 + bytes; ++i) out.rsnElement[i] = frame[at + i];
@@ -874,17 +907,19 @@ inline bool wmiParseBeacon(ScanEntry &out, const uint8_t *frame, uint32_t length
       for (uint32_t i = 0; i < 3; ++i) out.vhtOp[i] = body[i];
       out.vhtOpSeen = true;
     } else if (id == kHeExtensionId && bytes) {
-      if (body[0] == kHeExtCapId) heParseCap(out.he, body, bytes);
-      else if (body[0] == kHeExtOpId) heParseOp(out.heOp, body, bytes);
+      if (body[0] == kHeExtCapId && !heParseCap(out.he, body, bytes)) valid = false;
+      else if (body[0] == kHeExtOpId && !heParseOp(out.heOp, body, bytes)) valid = false;
     } else if (id == kDot11ElementVendor && bytes >= 4 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
                body[3] == 0x01) {
-      out.security.wpa1 = true;
+      if (out.security.wpa1 || !wmiValidWpa(body, bytes)) valid = false;
+      else out.security.wpa1 = true;
     } else if (id == kDot11ElementVendor && bytes >= 5 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 &&
                body[3] == 0x02 && body[4] <= 1) {
       out.wmm = true;   // WMM's information (0) or parameter (1) element
     }
     at += 2 + bytes;
   }
+  if (complete) *complete = valid && at == length && !out.security.truncated && !out.rsnxeMalformed;
   return true;
 }
 
@@ -911,8 +946,8 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     return nullptr;
   }
   ScanEntry found;
-  bool isProbe = false;
-  if (!wmiParseBeacon(found, rx.frame, rx.bytes, isProbe)) {
+  bool isProbe = false, complete = false;
+  if (!wmiParseBeacon(found, rx.frame, rx.bytes, isProbe, &complete)) {
     ++list.ignored;
     return nullptr;
   }
@@ -937,10 +972,22 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     bool same = true;
     for (unsigned k = 0; k < 6; ++k) same = same && have.bssid[k] == found.bssid[k];
     if (!same) continue;
+    for (unsigned k = 0; k < 6; ++k)
+      if (rx.frame[10 + k] != have.bssid[k]) return &have;
+    // A partial scan result cannot replace a protected BSS, even through the rename path.
+    if (!complete && (have.security.rsn || have.security.wpa1)) {
+      if (found.security.rsn && found.rsnxeMalformed) {  // Keep SAE fail-closed on an explicit bad extension.
+        have.rsnxeMalformed = true;
+        have.rsnxeLength = 0;
+        for (auto &byte : have.rsnxe) byte = 0;
+      }
+      return &have;
+    }
     // If an access point reuses the same BSSID for a different non-hidden SSID,
     // replace the entry wholesale so stale SSID, security, RSN, DTIM, and PHY
     // elements cannot leak across the reconfigured BSS.
-    if (have.ssidLength && !have.hidden && found.ssidLength && !found.hidden) {
+    const bool namedPair = have.ssidLength && !have.hidden && found.ssidLength && !found.hidden;
+    if (namedPair) {
       bool sameSsid = have.ssidLength == found.ssidLength;
       for (unsigned k = 0; sameSsid && k < found.ssidLength; ++k) sameSsid = have.ssidRaw[k] == found.ssidRaw[k];
       if (!sameSsid) {
@@ -973,8 +1020,12 @@ inline ScanEntry *scanAdd(ScanList &list, const WmiMgmtRx &rx)
     }
     have.capability = found.capability;
     have.ht = have.ht || found.ht;
-    if (found.security.rsn || found.security.wpa1) have.security = found.security;
-    if (found.rsnElementLength) {
+    // Only a complete, named beacon from this AP can retire security by omission.
+    const bool open = namedPair && complete && !isProbe && found.beaconInterval && (found.capability & kDot11CapEss) &&
+                !(found.capability & kDot11CapPrivacy) && !found.security.rsn && !found.security.wpa1 &&
+                !found.rsnxeLength;
+    if (found.security.rsn || found.security.wpa1 || open) have.security = found.security;
+    if (found.rsnElementLength || open || (complete && found.security.wpa1 && !found.security.rsn)) {
       have.rsnElementLength = found.rsnElementLength;
       for (unsigned k = 0; k < sizeof have.rsnElement; ++k) have.rsnElement[k] = found.rsnElement[k];
       have.rsnxeMalformed = found.rsnxeMalformed;
