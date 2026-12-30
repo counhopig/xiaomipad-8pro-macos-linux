@@ -523,12 +523,8 @@ def store_commit(partition, pages, present_pages):
     present = sum(bin(b).count('1') for b in bitmap)   # int.bit_count needs 3.10; this is fine for a ~3 MiB bitmap
     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
     try:
-        for offset, data in ((PAGE, bytes(bitmap)), (0, system_disk.store_header(pages, present))):
-            if os.pwrite(fd, data, offset) != len(data):
-                raise OSError('short store write')
-            os.fsync(fd)
-            if os.pread(fd, len(data), offset) != data:
-                raise OSError('store readback failed')
+        system_disk.write_metadata(fd, {1: bitmap})
+        system_disk.write_metadata(fd, {0: system_disk.store_header(pages, present)})
     finally:
         os.close(fd)
     return present
@@ -726,9 +722,7 @@ def assemble(device, layout, recipe, downloads, progress=None, *, out=None, modu
     subprocess.run(['blockdev', '--setrw', partition], check=True)   # the installation environment starts disks read-only
     fd = os.open(partition, os.O_RDWR | os.O_CLOEXEC)
     try:
-        if os.pwrite(fd, bytes(PAGE), 0) != PAGE:
-            raise OSError('cannot invalidate store')
-        os.fsync(fd)
+        system_disk.write_metadata(fd, {0: bytes(PAGE)})
     finally:
         os.close(fd)
     stats['zeroed'] = zero(partition, first * PAGE, workspace * PAGE)

@@ -259,6 +259,53 @@ class Tablet(unittest.TestCase):
                 self.assertRaises(ValueError, self.app.erase, name)
             run.assert_not_called()
 
+    def test_metadata_ranges_checked_before_first_write(self):
+        with tempfile.TemporaryFile() as handle:
+            handle.truncate(3 * SECTOR)
+            for page, bad in ((-1, bytes(SECTOR)), (2, b''), (2, b'x'), (2, bytes(2 * SECTOR))):
+                with self.subTest(page=page, size=len(bad)), patch.object(os, 'pwrite') as write:
+                    self.assertRaises(ValueError, disk.write_metadata, handle.fileno(), {0: bytes(SECTOR), page: bad})
+                    write.assert_not_called()
+
+    def test_readback_gates_each_assembly_stage(self):
+        path = self.root / 'partition'
+        size = 64 * GIB
+        pages = disk.store_pages(size)
+        assemble = assembly['assemble']
+        gpt = disk.gpt_pages(size, sum(disk.geometry(size)[1]))
+        write, read = os.pwrite, os.pread
+        for stage, offset in [('invalidate', 0), ('bitmap', SECTOR), ('header', 0),
+                              *(('gpt', page * SECTOR) for page in gpt)]:
+            for fault in ('corrupt', 'short read'):
+                with self.subTest(stage=stage, offset=offset, fault=fault):
+                    with path.open('wb') as handle:
+                        handle.truncate(size)
+                    writes = []
+
+                    def inject(fd, data, at):
+                        writes.append(at)
+                        if at == offset and fault == 'corrupt':
+                            data = bytes([data[0] ^ 1]) + data[1:]
+                        return write(fd, data, at)
+
+                    def fetch(fd, length, at):
+                        return read(fd, length - int(at == offset and fault == 'short read'), at)
+
+                    with patch.object(os, 'pwrite', inject), patch.object(os, 'pread', fetch), \
+                            self.assertRaisesRegex(OSError, 'readback'):
+                        if stage == 'invalidate':
+                            zero = Mock(side_effect=AssertionError('workspace already touched'))
+                            with patch.dict(assemble.__globals__, zero=zero), patch.object(subprocess, 'run'):
+                                assemble(path, 'android-macos', None, self.root, out=self.root)
+                        elif stage == 'gpt':
+                            with patch.object(disk, 'volume_tools') as tools:
+                                tools.return_value.Image.return_value.changed = set()
+                                disk.finish(path, None)
+                        else:
+                            assembly['store_commit'](path, pages, (1, set()))
+                    if stage == 'bitmap':
+                        self.assertEqual(writes, [SECTOR])
+
     def test_store_bitmap_before_header_and_short_write(self):
         path = self.root / 'store'
         with path.open('wb') as f:
