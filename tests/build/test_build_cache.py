@@ -2208,7 +2208,7 @@ class KernelEntryCacheTest(unittest.TestCase):
                         driver_versions=lambda inputs, *, power_ver: {'power': 'keyed' if header.exists() else 'keyless'},
                         collection_link_version=lambda persistent, kernel, versions: versions['power'],
                         ensure_driver_groups=Mock(), ensure_collection_env=Mock(), in_container=link,
-                        firmware=Mock(), pack_boot=pack):
+                        firmware=Mock(), pack_boot=pack, check_source_hooks=Mock()):
             with self.assertRaisesRegex(SystemExit, 'Driver inputs changed'):
                 self.globals['collection'](self.output, self.inputs, False)
             self.assertEqual(kc.read_bytes(), b'keyed')
@@ -2386,7 +2386,8 @@ class KernelEntryCacheTest(unittest.TestCase):
             with self.subTest(phase=phase), patch.dict(
                     self.globals, ensure_kernel=lambda *a: self.kernel, product_cache_tools=lambda: cache,
                     driver_versions=lambda inputs, *, power_ver: {'power': power_ver}, collection_link_version=lambda *a: 'new',
-                    ensure_driver_groups=Mock(), ensure_collection_env=Mock(), in_container=link):
+                    ensure_driver_groups=Mock(), ensure_collection_env=Mock(), in_container=link,
+                    check_source_hooks=Mock()):
                 if phase == 'stable':
                     self.globals['collection'](self.output, self.inputs, True)
                     self.assertEqual(stamp.read_text(), 'new keyed')
@@ -2395,6 +2396,65 @@ class KernelEntryCacheTest(unittest.TestCase):
                         self.globals['collection'](self.output, self.inputs, True)
                     self.assertFalse(stamp.exists())
                 self.assertEqual(cache['store_tree'].called, phase in ('stable', 'store'))
+
+    def test_source_collection_requires_policy_before_caching(self):
+        self.kernel.write_bytes(b'kernel')
+        cache = dict(resolve=product_cache.resolve, restore_tree=Mock(return_value=None), store_tree=Mock())
+        header = self.kernel.parent / 'xnu/security/mac_policy.h'
+        kc = self.output / 'kernelcollection.bin'
+        with patch.dict(self.globals, ensure_kernel=lambda *a: self.kernel, product_cache_tools=lambda: cache,
+                        driver_versions=Mock(return_value={}), collection_link_version=Mock(return_value='new'),
+                        ensure_driver_groups=Mock(), ensure_collection_env=Mock(), in_container=Mock(),
+                        run=Mock(side_effect=SystemExit('type mismatch'))):
+            link = self.globals['collection']
+            with self.assertRaisesRegex(SystemExit, 'mac_policy.h'):
+                link(self.output, self.inputs, False)
+            cache['store_tree'].assert_not_called()
+            header.parent.mkdir(parents=True)
+            header.touch()
+            with self.assertRaisesRegex(SystemExit, 'type mismatch'):
+                link(self.output, self.inputs, False)
+            self.globals['run'].assert_called_once_with(sys.executable, REPO / 'tools/build-support/kc/check_hook_types.py',
+                                                        kc, header)
+            cache['store_tree'].assert_not_called()
+            self.assertFalse(kc.with_suffix('.link-version').exists())
+            self.globals['run'].side_effect = None
+            link(self.output, self.inputs, False)
+            cache['store_tree'].assert_called_once()
+
+    def test_cached_kernel_syncs_matching_xnu_before_hook_check(self):
+        (self.kernel.parent / 'kernel.from-cache').write_text('current')
+        (self.kernel.parent / 'kernel.local-sdk.sha256').write_text('stale')
+        header = self.kernel.parent / 'xnu/security/mac_policy.h'
+
+        def sync(output, inputs):
+            header.parent.mkdir(parents=True)
+            header.touch()
+
+        with patch.dict(self.globals, _sync_xnu_headers=sync, run=Mock()):
+            self.globals['check_source_hooks'](self.output, self.inputs, self.output / 'kernelcollection.bin')
+            self.globals['run'].assert_called_once()
+
+    def test_header_only_sync_invalidates_sdk_on_cached_kernel_round_trip(self):
+        cached = self.kernel.parent / 'kernel.from-cache'
+        sdk = self.kernel.parent / 'kernel.local-sdk.sha256'
+        header = self.kernel.parent / 'xnu/security/mac_policy.h'
+        header.parent.mkdir(parents=True)
+        header.write_text('A')
+        sdk.write_text('A')
+        stamps, checked = [], []
+
+        def sync(output, inputs):
+            stamps.append(sdk.exists())
+            header.write_text(cached.read_text())
+
+        with patch.dict(self.globals, _sync_xnu_headers=sync, run=lambda *args: checked.append(args[-1].read_text())):
+            for version in ('A', 'B', 'A'):
+                cached.write_text(version)
+                self.globals['check_source_hooks'](self.output, self.inputs, self.output / 'kernelcollection.bin')
+        self.assertEqual(checked, ['A', 'B', 'A'])
+        self.assertEqual(stamps, [False, False])
+        self.assertFalse(sdk.exists())
 
     def test_ensure_kernel_reuses_current_and_builds_missing(self):
         self.assertIn('ensure_kernel', self.globals)

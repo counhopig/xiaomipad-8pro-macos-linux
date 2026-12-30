@@ -234,6 +234,28 @@ class Isolation(Temporary):
             with patch.dict(os.environ, PIANO_BUILD_CACHE=str(self.output)), self.assertRaises(ValueError):
                 P['_guard'](self.repo, self.inputs)
 
+    def test_prebuilt_bundle_links_without_source_policy(self):
+        bundle = runpy.run_path(str(ROOT / 'tools/build'))['bundle']
+        kernel = self.output / 'builder/out/k27/kernel.macho'
+        kernel.parent.mkdir(parents=True)
+        kernel.write_bytes(b'prebuilt')
+        modules = {'preflight.py': dict(check=lambda *a, **kw: []),
+                   'firmware_cache.py': dict(bundle_inventory=lambda *a, **kw: None),
+                   'desktop.py': dict(build=lambda *a, **kw: self.output)}
+        prebuilt = dict(hydrate=lambda *a: self.output, expected_components=lambda *a: {'drivers': {}})
+        link = unittest.mock.Mock()
+        pack = unittest.mock.Mock(side_effect=StopIteration)
+        with patch.dict(os.environ), redirect_stdout(io.StringIO()), \
+                patch.object(runpy, 'run_path', side_effect=lambda path: modules[Path(path).name]), \
+                patch.dict(bundle.__globals__, prebuilt_tools=lambda: prebuilt, run=unittest.mock.Mock(),
+                           _layout_names=lambda: {'DISK_PRESETS': {512: 1}}, disk_capacity=lambda *a, **kw: 1,
+                           ensure_collection_env=unittest.mock.Mock(), in_container=link, pack_boot=pack,
+                           collection_link_version=lambda *a: 'release'), self.assertRaises(StopIteration):
+            bundle(self.output, self.inputs, 'macos', prebuilt='local')
+        self.assertEqual(link.call_args.args[3:], ('collection.py', '--persistent-data'))
+        self.assertTrue(pack.call_args.kwargs['prebuilt'])
+        self.assertEqual((self.output / 'kernelcollection-persistent.link-version').read_text(), 'release keyless')
+
     def test_hydrated_collection_needs_no_sdk_headers(self):
         build = runpy.run_path(str(ROOT / 'tools/build'))
         prepare = build['ensure_collection_env']

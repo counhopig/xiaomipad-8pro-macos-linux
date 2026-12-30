@@ -2579,3 +2579,8 @@ run = "userland/fingerprint/tests/run.sh"
 name = "usb-host-hid-priority"
 paths = ["drivers/soc/usb/host/Sm8750UsbHostStackA2.json", "drivers/soc/usb/host/tests/hid_priority.py"]
 run = "python3 drivers/soc/usb/host/tests/hid_priority.py"
+
+[[test]]
+name = "kc-hook-types"
+paths = ["tools/build", "tools/build-support/kc/", "tests/build/test_hook_types.py"]
+run = "python3 tests/build/test_hook_types.py"

@@ -866,6 +866,20 @@ def _collection_stamp(version, private):
     return f'{version} {"keyed" if private else "keyless"}'
 
 
+def check_source_hooks(output, inputs, kc):
+    # A kernel cache hit can omit XNU when all driver groups also hit their caches.
+    root = output / 'builder/out/k27'
+    cached = root / 'kernel.from-cache'
+    sdk = root / 'kernel.local-sdk.sha256'
+    if cached.is_file() and (not sdk.is_file() or sdk.read_text() != cached.read_text()):
+        sdk.unlink(missing_ok=True)  # Header-only sync leaves the rest of the SDK unchanged.
+        _sync_xnu_headers(output, inputs)
+    header = root / 'xnu/security/mac_policy.h'
+    if not header.is_file():
+        sys.exit(f'Missing XNU security policy header: {header}')
+    run(sys.executable, REPO / 'tools/build-support/kc/check_hook_types.py', kc, header)
+
+
 def collection(output, inputs, persistent, *, reuse=False):
     _validate_mipps_keys_isolation(output, inputs)
     power_ver, mipps_identity = _power_version_and_mipps(inputs)
@@ -912,6 +926,7 @@ def collection(output, inputs, persistent, *, reuse=False):
             sys.exit('Driver inputs changed during compilation. Run the collection build again.')
         if current_identity != mipps_identity:
             raise RuntimeError('MiPPS header changed while linking the kernel collection')
+        check_source_hooks(output, inputs, output / f'kernelcollection{suffix}.bin')
         pc['store_tree'](cache_root, 'collection', link_ver, coll_items, metadata={'keyed': keyed},
                          hardlink_items=(f'kernelcollection{suffix}.bin',), private=True)
         if _power_mipps_identity(inputs) != mipps_identity:
