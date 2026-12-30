@@ -47,6 +47,7 @@ REQUIRED = (
     f'{KEYBOARD}/_CodeSignature/CodeResources',
     *(f'{KEYBOARD}/Resources/{lang}.lproj/InfoPlist.strings' for lang in ('en', 'zh-Hans', 'zh-Hant')),
     'Library/LaunchAgents/org.piano.touchkeyboard.plist',
+    'Library/LaunchAgents/org.piano.touchkeyboard.aqua.plist',
     'Library/LaunchAgents/org.piano.osk.plist',
     'Library/LaunchAgents/org.piano.status.plist',
 )

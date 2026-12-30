@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<!-- Open the same bundle as the input system, even with a cover attached.
+     -W keeps this job alive for the lifetime of the new or existing app. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>org.piano.touchkeyboard.aqua</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/usr/bin/open</string>
+    <string>-g</string>
+    <string>-W</string>
+    <string>-a</string>
+    <string>/Library/Input Methods/PianoTouchKeyboard.app</string>
+  </array>
+  <key>LimitLoadToSessionType</key>
+  <array>
+    <string>Aqua</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+</dict>
+</plist>

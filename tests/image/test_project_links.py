@@ -581,17 +581,19 @@ class ProjectLinks(unittest.TestCase):
         bundle = 'Library/Input Methods/PianoTouchKeyboard.app'
         binary = bundle + '/Contents/MacOS/PianoTouchKeyboard'
         launch = 'Library/LaunchAgents/org.piano.touchkeyboard.plist'
+        aqua = 'Library/LaunchAgents/org.piano.touchkeyboard.aqua.plist'
         target = 'opt/piano/Applications/PianoTouchKeyboard.app'
         self.assertIn(binary, utilities['BINARIES'])
         self.assertIn(launch, utilities['REQUIRED'])
+        self.assertIn(aqua, utilities['REQUIRED'])
         self.assertIn(bundle + '/Contents/_CodeSignature/CodeResources', utilities['REQUIRED'])
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             stage = root / 'install'
-            for name in (binary, bundle + '/Contents/Info.plist', launch):
+            for name in (binary, bundle + '/Contents/Info.plist', launch, aqua):
                 path = stage / name
                 path.parent.mkdir(parents=True, exist_ok=True)
-                if name == launch:
+                if name in (launch, aqua):
                     shutil.copyfile(repo / 'userland/osk' / path.name, path)
                 else:
                     path.touch()
@@ -604,7 +606,13 @@ class ProjectLinks(unittest.TestCase):
             self.assertEqual(items[program]['mode'], 0o755)
             agent = plistlib.loads(Path(items['System/' + launch]['source']).read_bytes())
             self.assertEqual(agent['ProgramArguments'], ['/' + program])
-            self.assertEqual(agent['LimitLoadToSessionType'], ['LoginWindow', 'Aqua'])
+            self.assertEqual(agent['LimitLoadToSessionType'], ['LoginWindow'])
+            self.assertTrue(agent['RunAtLoad'] and agent['KeepAlive'])
+            opener = plistlib.loads(Path(items['System/' + aqua]['source']).read_bytes())
+            self.assertNotEqual(agent['Label'], opener['Label'])
+            self.assertEqual(opener['LimitLoadToSessionType'], ['Aqua'])
+            self.assertTrue(opener['RunAtLoad'] and opener['KeepAlive'])
+            self.assertEqual(opener['ProgramArguments'], ['/usr/bin/open', '-g', '-W', '-a', '/' + bundle])
             (root / target).mkdir(parents=True)
             subprocess.run(['sh', SCRIPT, listing, root], capture_output=True, check=True)
             self.assertEqual(str((root / bundle).readlink()), '/' + target)

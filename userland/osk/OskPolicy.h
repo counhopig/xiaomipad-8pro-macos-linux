@@ -13,6 +13,20 @@ extern "C" {
 enum PianoOskMode { PIANO_OSK_MANUAL, PIANO_OSK_AUTO, PIANO_OSK_ALWAYS, PIANO_OSK_PINNED };
 enum { PIANO_OSK_MODE_BITS = 3, PIANO_OSK_HIDDEN = 4 };
 
+typedef struct {
+    double x, y, width, height;
+} PianoOskRect;
+
+// AppKit screen coordinates. A line may be zero-width, but a client with no insertion
+// point can still supply a line height at the global or display origin.
+static inline bool piano_osk_covers_caret(bool text, PianoOskRect caret, PianoOskRect screen, double keyboardHeight) {
+    if (!text || (caret.x == 0 && caret.y == 0)) return false;
+    const double x = caret.x - screen.x, y = caret.y - screen.y;
+    return (x != 0 || y != 0) && caret.width >= 0 && caret.height > 0 &&
+           x < screen.width && (caret.width == 0 ? x >= 0 : x + caret.width > 0) &&
+           y < screen.height && y < keyboardHeight && y + caret.height > 0;
+}
+
 // The login password field sits in the lower half. On the desktop ALWAYS can also mean a manual request.
 static inline bool piano_osk_at_top(bool desktop, enum PianoOskMode mode, bool pointer, bool coversCaret) {
     return !pointer && ((!desktop && mode == PIANO_OSK_ALWAYS) || coversCaret);

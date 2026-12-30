@@ -8,6 +8,7 @@
 #import <IOKit/hid/IOHIDKeys.h>
 #import <IOKit/hidsystem/IOHIDUserDevice.h>
 #import <QuartzCore/QuartzCore.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
 #include <notify.h>
@@ -657,10 +658,10 @@ static bool sendPad(void *context, PadReport report) {
     dispatch_async(dispatch_get_main_queue(), ^{
         if (self->focus != controller) return;
         self->caret = NSZeroRect;
-        [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
         // Without a field in the focus the length is INT_MAX. The Finder's icons take text too, to select a file by its name.
         piano_osk_focused(&self->rise, client.length != INT_MAX &&
                           ![client.validAttributesForMarkedText containsObject:@"__NSUsesFloatingInputWindow"]);
+        if (self->rise.text) [client attributesForCharacterIndex:0 lineHeightRectangle:&self->caret];
         [self settleAfter:self->rise.up ? 0 : kNextField];
     });
 }
@@ -720,8 +721,9 @@ static bool sendPad(void *context, PadReport report) {
         const CGFloat across = place.size.width, tall = place.size.height;
         const BOOL halves = !pointer && split && across > tall;
         place.size.height = touch_height((float)(halves ? tall : across), (float)tall);
-        // A zero-width insertion point still has a line height.
-        const BOOL coversCaret = NSHeight(caret) > 0 && NSIntersectsRect(NSInsetRect(caret, -1, -1), place);
+        const PianoOskRect frame = {place.origin.x, place.origin.y, across, tall};
+        const PianoOskRect line = {caret.origin.x, caret.origin.y, caret.size.width, caret.size.height};
+        const BOOL coversCaret = piano_osk_covers_caret(rise.text, line, frame, place.size.height);
         atTop = piano_osk_at_top(getuid() != 0, rise.mode, pointer, coversCaret);
         if (atTop) place.origin.y = NSMaxY(screen.visibleFrame) - place.size.height;
         views[0].part = halves ? kTouchLeftHalf : kTouchWhole;
@@ -808,9 +810,10 @@ static int printLayout(void) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         if (argc == 2 && !strcmp(argv[1], "--layout")) return printLayout();
-        // launchd starts it, and the text input system may have before: the second waits here, to take over when the first ends.
+        // A racing input method launch must exit before AppKit or HID setup. Keep the lock until process exit.
         NSString *lock = [NSTemporaryDirectory() stringByAppendingPathComponent:@TOUCH_KEYBOARD_ID];
-        open(lock.fileSystemRepresentation, O_CREAT | O_EXLOCK | O_CLOEXEC, 0600);
+        if (open(lock.fileSystemRepresentation, O_CREAT | O_EXLOCK | O_NONBLOCK | O_CLOEXEC, 0600) < 0)
+            return errno == EWOULDBLOCK ? 0 : 1;
         [NSApplication sharedApplication];
         keyboard = [Keyboard new];
         [NSApp run];

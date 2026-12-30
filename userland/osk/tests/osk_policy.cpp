@@ -566,7 +566,43 @@ static void testMenuQuery() {
     assert(reconciles == 0 && publishes == 1 && !std::memcmp(before, &p, sizeof(p)));
 }
 
+static void testDocking(PianoOskMode mode) {
+    const PianoOskRect screen = {0, 0, 1200, 800};
+    const auto top = [mode](bool text, PianoOskRect caret, PianoOskRect frame) {
+        return piano_osk_at_top(true, mode, false, piano_osk_covers_caret(text, caret, frame, 260));
+    };
+    assert(!top(false, {120, 40, 2, 20}, screen));
+    assert(!top(true, {0, 0, 0, 18}, screen));
+    assert(!top(true, {0, 0, 2, 18}, screen));
+    assert(top(true, {120, 40, 2, 20}, screen));
+    assert(top(true, {120, 40, 0, 20}, screen));
+    assert(!top(true, {120, 40, 2, 0}, screen));
+    assert(!top(true, {120, 40, -1, 20}, screen));
+    assert(!top(true, {120, 600, 2, 20}, screen));
+    assert(!top(true, {120, 260, 2, 20}, screen));
+    assert(top(true, {120, 259.5, 2, 20}, screen));
+    assert(!top(true, {1200, 40, 0, 20}, screen));
+    assert(!top(true, {-0.5, 40, 0, 20}, screen));
+    assert(top(true, {1199, 40, 2, 18}, screen));
+    assert(top(true, {140, -1, 0, 18}, screen));
+    assert(top(true, {120, -1, 2, 20}, screen));
+    assert(top(true, {120, 40, 2, 800}, screen));
+    assert(top(true, {-1, 40, 2, 18}, screen));
+    assert(top(true, {0, 40, 0, 18}, screen));
+    assert(!top(true, {-2, 40, 2, 18}, screen));
+    assert(!top(true, {1200, 40, 2, 18}, screen));
+    assert(!top(true, {140, -18, 0, 18}, screen));
+    const PianoOskRect offset = {-1000, -100, 1200, 800};
+    assert(!top(true, {-1000, -100, 0, 18}, offset));
+    assert(!top(true, {0, 0, 0, 18}, offset));
+    assert(top(true, {-900, -60, 0, 18}, offset));
+    assert(!top(true, {-900, 200, 0, 18}, offset));
+}
+
 int main() {
+    testDocking(PIANO_OSK_MANUAL);
+    testDocking(PIANO_OSK_AUTO);
+    testDocking(PIANO_OSK_PINNED);
     testMenuQuery();
     testMenuSession();
     assert(piano_osk_at_top(false, PIANO_OSK_ALWAYS, false, false));
