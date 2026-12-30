@@ -9,11 +9,20 @@
 
 namespace sm8750dp {
 
+constexpr DpLink kTestLink{kDpHbr3Khz, 2};
+
 struct DpDemand {
   Sm8750PortDisplay port{};
   bool client = false;     // one to show the display to
   bool on = true;          // the client's display does not sleep
   Sm8750DpuTiming mode{};  // the one it chose
+
+  void testPlug(bool high)
+  {
+    port.plugs += high && !port.hpd;
+    port.hpd = high;
+    port.lanes = kTestLink.lanes;
+  }
 };
 
 // CVT reduced blanking, as the monitors that have these sizes send them.
@@ -33,7 +42,7 @@ class DpRuntime {
   DpRuntime(const DpRuntime &) = delete;
   DpRuntime &operator=(const DpRuntime &) = delete;
 
-  const DpExternalTiming *test = nullptr;   // streamed on an open link in place of what the port has
+  const DpExternalTiming *test = nullptr;   // initial timing on the test link
 
   DpHotplugStatus status() const { return status_; }
   DpLink link() const { return test ? kTestLink : hotplug_.link(); }
@@ -47,8 +56,7 @@ class DpRuntime {
 
   void reconcile(const DpDemand &demand)
   {
-    Sm8750PortDisplay port = demand.port;
-    if (test) port = {.lanes = kTestLink.lanes, .orientation = 0, .hpd = true, .awake = port.awake, .plugs = 0, .irqs = 0};
+    const auto &port = demand.port;
     source_.beginPass();
     // A retry belongs to the old stream. Finish it before accepting any
     // new demand, even when unplug and replug coalesced into one pass.
@@ -91,6 +99,15 @@ class DpRuntime {
       // A live map failed after Start. Drain it like a mode replacement,
       // keeping the same client and requested timing across the restart.
       if (!down()) return;
+    }
+    if (test) {
+      // Keep HBR3 for both timings. A lower link would drop 4K from the mode list.
+      const auto *next = announced_ && mode.width ? testMode_ : test;
+      if (mode == dpuTiming(kTest1440p60)) next = &kTest1440p60;
+      if (mode == dpuTiming(kTest2160p60)) next = &kTest2160p60;
+      // Reopen the PHY after draining. No physical AUX transfer will do it.
+      if (next != testMode_ && !down()) return;
+      testMode_ = next;
     }
     if (!up_) {
       if (failed_) return;
@@ -189,7 +206,7 @@ class DpRuntime {
   }
 
  private:
-  static constexpr DpLink kTestLink{kDpHbr3Khz, 2};
+  const DpExternalTiming *testMode_ = nullptr;
   static constexpr unsigned kCapsTries = 15, kCapsRetryMs = 150;   // dp_display.c DP_SINK_CAPS_RETRIES, _DELAY_MS
   static constexpr uint32_t kSetPower = 0x600;
 
@@ -298,7 +315,7 @@ class DpRuntime {
     bool locks = true;   // the PLL, at every rate
     for (const uint32_t rate : rates)
       locks = locks && source_.setPhy(rate, kTestLink.lanes, true, 0, 0);
-    if (locks && startStream(kTestLink, *test)) return true;
+    if (locks && startStream(kTestLink, *testMode_)) return true;
     teardown();
     return false;
   }
@@ -323,7 +340,9 @@ class DpRuntime {
     auto add = [&d](const DpExternalTiming &t, uint32_t id) { d.modes[d.count++] = {dpuTiming(t), id, t.refresh16_16}; };
     if (test) {
       d = {.vendor = "TST", .name = "DisplayPort", .audio = true};
-      add(*test, DpExternalModes::kFirstTimingId);
+      add(kTest2160p60, DpExternalModes::kFirstTimingId);
+      add(kTest1440p60, DpExternalModes::kFirstTimingId + 1);
+      d.current = testMode_ == &kTest1440p60;
     } else {
       const EdidInfo &e = hotplug_.edid();
       const DpExternalModes &m = hotplug_.modes();

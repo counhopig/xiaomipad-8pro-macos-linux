@@ -84,6 +84,7 @@
 #include "UcsiClient.h"       // levels 3/4: the UCSI client (H4)
 #include "PortRole.h"         // the witnesses and the role switch
 #include "UsbHandoff.h"       // Sm8750Dwc3's side of the hand-off (package/Sm8750Dwc3)
+#include <Sm8750DpClient.h>
 #include <Sm8750UsbcContract.h>   // Sm8750Power's USB-C relay (UCSI)
 #include <Sm8750AdspContract.h>   // Sm8750Power's USB-C port events (the port notifications, read only)
 
@@ -1682,7 +1683,7 @@ bool gAsleep, gSleepPending;
 PortPower gPower;
 uint64_t gRetry;
 uint32_t gDetaches;
-bool gPresence;
+bool gPresence, gTestEmpty;
 
 void usbcWake(void *) { gPortWake.kick(); }
 void portEvent(void *, const Sm8750PortEvent *e)
@@ -2201,6 +2202,9 @@ void portManager(IOService *self, PortLines &lines)
     uint32_t presence = 0;
     const bool published = ucsiOn && sm8750usbc::UsbcPresence::read(&presence);
     gPresence = published;
+    // An open test link needs no partner. Invalidate it if the port leaves empty or the detach count changes.
+    const auto mode = sm8750DpMode();
+    gTestEmpty = sm8750usbc::UsbcPresence::empty(presence) && (mode == kSm8750DpTest1440p60 || mode == kSm8750DpTest2160p60);
     gDetaches = sm8750usbc::UsbcPresence::detaches(presence);
     const bool detached = session.follow(ready, v, published ? &presence : nullptr);
     if (detached) {
@@ -2355,7 +2359,7 @@ bool sm8750_port_stale()
 {
   uint32_t presence;
   return gDisplay.changed() || (gPresence && sm8750usbc::UsbcPresence::read(&presence) &&
-         (sm8750usbc::UsbcPresence::empty(presence) || sm8750usbc::UsbcPresence::detaches(presence) != gDetaches));
+         (sm8750usbc::UsbcPresence::empty(presence) != gTestEmpty || sm8750usbc::UsbcPresence::detaches(presence) != gDetaches));
 }
 bool sm8750_port_phy(bool on, uint8_t lanes, uint8_t orientation)
 {

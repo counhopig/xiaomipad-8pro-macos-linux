@@ -6,6 +6,7 @@
 #include "ComboPhy.h"
 #include "PortNotification.h"
 #include "UsbSleep.h"
+#include <Sm8750UsbcWake.h>
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,7 @@
 #include <vector>
 
 namespace sm8750dp::test {
+using sm8750usbc::UsbcPresence;
 using Aux = DpAuxStatus;
 using Pattern = DpTrainingPattern;
 using Hotplug = DpHotplugStatus;
@@ -416,7 +418,7 @@ struct Model {
   sm8750usbhost::ComboPhy<Usb> combo{usb};
   bool phy(bool want, uint8_t lanes, bool reverse)
   {
-    if (want) return combo.on(kPhyDisplay, lanes == 4, reverse);
+    if (want) return wanted() && combo.on(kPhyDisplay, lanes == 4, reverse);
     combo.off(kPhyDisplay);
     return true;
   }
@@ -440,7 +442,12 @@ struct Model {
   // ---- DpRuntime's Host
   void delayUs(unsigned n) { us += n; }
   void sleepMs(unsigned n) { us += n * 1000; }
-  bool wanted() { return !stale; }
+  uint32_t presence = UsbcPresence::kPartner, detaches = 0;
+  bool testEmpty = false;
+  bool wanted()
+  {
+    return !stale && UsbcPresence::empty(presence) == testEmpty && UsbcPresence::detaches(presence) == detaches;
+  }
   bool hold()
   {
     log.push_back("hold");
@@ -542,6 +549,8 @@ struct Rig {
   {
     m.retryMs = 0;
     m.stale = false;
+    m.testEmpty = out.test && UsbcPresence::empty(m.presence);
+    m.detaches = UsbcPresence::detaches(m.presence);
     pins.display.awake = awake;
     d.port = m.port = pins.display;
     out.reconcile(d);

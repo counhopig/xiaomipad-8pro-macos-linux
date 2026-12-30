@@ -308,18 +308,124 @@ void testUhd120Dock()
 
 void testOpenLink()
 {
-  for (const DpExternalTiming *timing : {&kTest1440p60, &kTest2160p60}) {
-    Rig r;
-    r.out.test = timing;
-    CHECK((r.run() == Log{"hold", "power", "start " + std::to_string(timing->horizontal.active), "plugged", "sound ready"}));
-    CHECK(!r.m.transfers && r.m.scanned == dpuTiming(*timing) && r.m.shown.count == 1 && r.out.status() == Hotplug::Active);
-    CHECK(r.run().empty());
-    r.d.on = false;
-    CHECK((r.run() == Log{"sound silent", "stop", "power off", "release"}));
-    r.m.off();
-    r.d.on = true;
-    CHECK(r.run().size() == 5);
+  Rig r;
+  r.out.test = &kTest2160p60;
+  r.d.testPlug(true);
+  r.pins.display = r.d.port;
+  CHECK((r.run() == Log{"hold", "power", "start 3840", "plugged", "sound ready"}));
+  const auto &s = r.m.shown;
+  CHECK(!r.m.transfers && s.count == 2 && !s.current && r.out.status() == Hotplug::Active);
+  CHECK(s.modes[1].timing == dpuTiming(kTest1440p60));
+  CHECK(r.run().empty());
+  r.d.mode = s.modes[1].timing;
+  CHECK((r.run() == Log{"sound silent", "stop", "power off", "release", "hold", "power", "start 2560", "plugged", "sound ready"}));
+  CHECK(s.current == 1 && r.m.scanned == r.d.mode);
+  CHECK(s.modes[0].timing == dpuTiming(kTest2160p60) && s.modes[0].id != s.modes[1].id);
+  CHECK(r.run().empty());
+  ++r.d.mode.width;
+  CHECK(r.run().empty() && s.current == 1);
+  r.d.mode = s.modes[0].timing;
+  CHECK((r.run() == Log{"sound silent", "stop", "power off", "release", "hold", "power", "start 3840", "plugged", "sound ready"}));
+  CHECK(!s.current && !r.m.transfers);
+  r.d.on = false;
+  CHECK((r.run() == Log{"sound silent", "stop", "power off", "release"}));
+  r.m.off();
+  r.d.on = true;
+  CHECK(r.run().size() == 5);
+}
+
+void testPortPresence()
+{
+  Rig normal;
+  normal.m.presence = UsbcPresence::next(0, true, false);
+  normal.port(true);
+  normal.pass();
+  CHECK(!normal.m.wanted() && !normal.m.scanning && !normal.m.announced);
+  CHECK(!normal.m.phy(true, 4, false));
+
+  for (auto timing : {&kTest1440p60, &kTest2160p60}) {
+    for (bool partner : {true, false}) {
+      Rig r;
+      r.out.test = timing;
+      r.m.presence = UsbcPresence::next(0, true, partner);
+      for (unsigned plug = 1; plug <= 2; ++plug) {
+        r.d.testPlug(true);
+        r.pins.display = r.d.port;
+        r.pass();
+        CHECK(r.m.wanted() && r.m.scanning && r.m.announced && r.m.scanned == dpuTiming(*timing));
+        CHECK(r.d.port.plugs == plug);
+        r.d.testPlug(false);
+        r.pins.display = r.d.port;
+        r.pass();
+        r.m.off();
+      }
+      // A detach and return to the same state still invalidates the pass.
+      r.m.presence = UsbcPresence::next(r.m.presence, true, !partner);
+      CHECK(!r.m.wanted() && !r.m.phy(true, 4, false));
+      r.m.presence = UsbcPresence::next(r.m.presence, true, partner);
+      CHECK(!r.m.wanted() && !r.m.phy(true, 4, false));
+    }
   }
+}
+
+void testOpenLinkHotplug()
+{
+  for (bool coalesced : {false, true}) {
+    Rig r;
+    r.out.test = &kTest1440p60;
+    auto plug = [&](bool high) {
+      r.d.testPlug(high);
+      r.pins.display = r.d.port;
+    };
+    plug(false);
+    CHECK(r.run().empty() && !r.d.port.plugs);
+    plug(true);
+    CHECK((r.run() == Log{"hold", "power", "start 2560", "plugged", "sound ready"}));
+    plug(true);
+    CHECK(r.run().empty() && r.d.port.plugs == 1 && r.m.shown.current == 1);
+
+    // The old scanout has not drained when the test display is pulled.
+    r.d.mode = r.m.shown.modes[0].timing;
+    r.m.stopFails = true;
+    CHECK((r.run() == Log{"sound silent", "stop"}));
+    CHECK(r.out.quarantined() && r.m.scanning && r.m.announced && r.m.linkClocks());
+    plug(false);
+    if (coalesced) plug(true);
+    CHECK((r.run() == Log{"sound none", "stop"}));
+    CHECK(r.out.quarantined() && r.m.scanning && r.m.announced);
+    r.m.stopFails = false;
+    Log expected = kDown;
+    const Log up{"hold", "power", "start 2560", "plugged", "sound ready"};
+    if (coalesced) expected.insert(expected.end(), up.begin(), up.end());
+    CHECK(r.run() == expected);
+    r.d.mode = {};   // Sm8750Dp::withdrawn clears the old request
+    if (!coalesced) {
+      r.m.off();
+      plug(true);
+      CHECK(r.run() == up);
+    }
+    CHECK(r.d.port.plugs == 2 && !r.out.quarantined() && r.run().empty());
+    CHECK(r.m.shown.current == 1 && r.m.scanned == dpuTiming(kTest1440p60));
+    plug(false);
+    CHECK((r.run() == Log{"sound none", "stop", "power off", "release", "unplugged"}));
+    CHECK(!r.m.transfers && r.run().empty());
+    r.m.off();
+  }
+
+  // HPD drops while the new timing waits for video ready. Do not announce it.
+  Rig r;
+  r.out.test = &kTest2160p60;
+  r.port(true);
+  r.run();
+  r.d.mode = r.m.shown.modes[1].timing;
+  r.m.detachOnReady = true;
+  r.m.log.clear();
+  r.pass();
+  CHECK(r.m.stale && !r.m.scanning && r.m.shown.current == 0);
+  CHECK(std::find(r.m.log.begin(), r.m.log.end(), "plugged") == r.m.log.end());
+  r.port(false);
+  CHECK((r.run() == Log{"sound none", "unplugged"}));
+  r.m.off();
 }
 
 void testSinkDisable()
@@ -522,6 +628,8 @@ int main()
   testSidesAndLanes();
   testBesideUsb3();
   testOpenLink();
+  testPortPresence();
+  testOpenLinkHotplug();
   testCompressed();
   testUhd120Dock();
 }
