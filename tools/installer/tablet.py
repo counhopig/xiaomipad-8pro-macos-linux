@@ -73,7 +73,7 @@ def recipe(region, user=DESKTOP['DEFAULT_USER'], password=DESKTOP['DEFAULT_PASSW
     """The recipe (docs/BUILD.md, custom account and files) for REGION and the account, the default one unless given."""
     language, locale, zone = REGIONS[region]
     return (f'[settings]\nuser = {json.dumps(user)}\npassword = {json.dumps(password, ensure_ascii=False)}\n'
-            'auto_login = true\naccessibility_keyboard = true\nskip_setup = true\n'
+            'auto_login = true\nskip_setup = true\n'
             f'language = "{language}"\nlocale = "{locale}"\ntime_zone = "{zone}"\n')
 
 

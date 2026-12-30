@@ -146,6 +146,10 @@ class Tablet(unittest.TestCase):
         self.app.table = factory()
         self.app.existing = 'stock'
 
+    def test_native_keyboard_owns_first_login(self):
+        for region in tablet.REGIONS:
+            self.assertNotIn('accessibility_keyboard', tablet.recipe(region))
+
     def test_geometry_and_partition_identity(self):
         for layout in tablet.LAYOUTS:
             table = tablet.new_table(factory(), layout, {})

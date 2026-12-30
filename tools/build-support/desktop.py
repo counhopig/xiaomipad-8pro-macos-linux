@@ -158,7 +158,7 @@ def desktop_recipe(output, recipe, work, development=False, firmware_root=None):
     settings = options.get('settings', {})
     if not recipe:
         # The published default account: users log in automatically and change the password later.
-        settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, accessibility_keyboard=True, skip_setup=True)
+        settings = dict(user=DEFAULT_USER, password=DEFAULT_PASSWORD, auto_login=True, skip_setup=True)
 
     files = []
     inventory = {}
