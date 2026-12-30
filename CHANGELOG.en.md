@@ -5,6 +5,30 @@
 
 > `counhopig/xiaomipad-8pro-macos-linux` uses independent versioning starting at **`1.0.0`** for Xiaomi Pad 8 Pro (`piano`); section `0.11.0` and earlier are preserved verbatim from upstream [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos). See [current hardware support](README.en.md#hardware-support-status) for Xiaomi Pad 8 Pro.
 
+## 2.2.1
+
+2026-12-30 · **Stable release** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)
+
+### Core stability and safety fixes (4 P0 + upstream-aligned P1)
+
+- **Video, Wi-Fi/AirLink and UFS (PR #57)**. `d0d42d14` bounds cumulative `ReferenceL0` slots in `Sm8750VideoVTEncoder.h`, fixing a kernel stack out-of-bounds write across duplicate plist keys; `8a922478` reserves `planeAlignment` in `IOSurfaceAllocSize` so non-4K-aligned resolutions avoid CPU copy fallback. `a77caec4` sets `HiddenInterface=true` on `awdl0` before BSD attach and `registerService()` so `configd` does not create a network service or disrupt LAN mDNS; `4d950186` starts counting group-key decrypt misses only after the first successful GTK poll so normal rekeys do not lock out recovery. `6a603dc4` gates `NativeUfs` slot inspection and polled submission on `hostPowerClocksUp()` to prevent unclocked MMIO access.
+- **Backlight and display (PR #53)**. `37fdbe03` restores shared I²C pins inside `Ktz8866Logic.h::applyLamps()` on every return path and before startup publication while holding `hwLock`, closing a sleep/power race. `d5691bbd` qualifies `DpuDsc.h` static `bpc` for C++20 `constexpr`.
+- **Power and charging (PR #52)**. `f546a2ce` resets `reserveState` on `AppleSmartBattery::stale()` and s2idle wake (outside the runtime lock) to prevent premature emergency sleep when waking onto a charger. `12f2c2ce` makes SC8541 `writeChecked()` require a fresh agreeing read pair on transient bit flips without replaying the I²C write and records failing bytes; `f379b233` adds a keyless OS4 contract-recovery and 5000 ms pump-restart cooldown replay suite without changing charging policy.
+
+### Input, stylus, external DisplayPort, graphics, camera and crypto
+
+- **Keyboard cover, trackpad and on-screen keyboard (PR #47, PR #60)**. `9f2de36d` (issue #42 Phase 1) stops synthesizing `fr.button = 1` pulses and removes staggered-lift mouse fallback while `CoverMt` owns multitouch gestures; `93143b42` splits out touchpad-only recovery so truncated reports clear stuck touches without releasing held modifier keys. `aa27c10c` reconciles `piano-osk` against `_UniversalAccessAssistiveControlIsRunning` and guards unknown `UASwitchControlIsEnabled` state when Assistive Control is running with the virtual keyboard preference off.
+- **Stylus PR2a (PR #49, issue #33, `7451af06`)**. Corrects BOE `p81 35-02-0b` (NT36532E `0x13`) + Focus Pen Pro `P81C` Type-29 plane row-major ordering and tilt calibration; default remains `piano-touch-stylus=0` with no active scan command (PR2b/PR3 remain in review).
+- **External DisplayPort (PR #54)**. `0e64d59e` admits CTA VIC 120 (`3840x2160@120` 64:27); `39c4a09f` adds pure-`BSD-2-Clause-Patent` DSC-only sink probing, trained-link mode table rebuilding, and link teardown before FEC enable or RGB fallback.
+- **TurnipMetal (PR #59)**. Imports six upstream fixes verbatim (`ea55f703..c264e920`: borrowed pointers on hazard cache hits, signed-zero preservation in half/float rounding, AIR 1.8 optional LOD/bias samples, half/bfloat arithmetic and remainders, runtime `memset` lowering, and trimmed NIR copies in compiler tests) with local regression tests isolated in `2a70f54d`.
+- **Camera extension and crypto (PR #55, PR #58)**. `dc227bb9` adds overflow-safe NV12 length checks, dual-plane pre-copy validation, and a C11 ASan/UBSan `camera-extension` suite. `2bb93b67` adds raw AES-ECB/CTR and optional IV support to `NativeAES` while preserving ECID-only 128-bit CBC derived-key rules and per-call `cc_clear` scrubbing.
+
+### Installer, documentation and validation boundaries
+
+- **Installer and docs (PR #46, PR #48, PR #56)**. `cef0ccaa` distinguishes Android A/B slot changes from general GPT mismatches and warns on active slot B before RAM boot while keeping every protected GPT mismatch fatal; `fdc0fa67` adds bilingual Android restore and GPT verification guides (`docs/RESTORE-ANDROID.md` / `docs/RESTORE-ANDROID.en.md`); `b23eef34` documents Docker Desktop (`kern.hv_support` / EL2) limits and the Colima workaround (fixes #44); `c7ed1fd6` replaces the direct third-party firmware tree URL in `pins/stock-piano.toml` comments with a plain-text provenance note.
+- **Hardware and host validation scope**. Verified on a China-market 16 GB / 512 GB BOE `p81 35-02-0b` unit running macOS 27.3 (`26C62`, built from `aa27c10c`): cold boot reached SSH in 61.5 s, `WindowServer` idle CPU `0.0%`, `dmesg` anomaly audit `NONE`, `awdl0` confirmed `HiddenInterface=Yes` with no IPv4 or network service, `NativeAES` boot KAT passed, `piano-metal-probe` and `piano-osk --probe` succeeded, keyboard cover wake ACKs all returned status 0, `PianoTouch` recovered in 0 ms after `pmset displaysleepnow` (`errors=0`), `Sm8750Dpu` logged 1,493 compressed flips with 0 underruns, `Sm8750Bluetooth` logged 0 resyncs, and `NativeUfs` logged 0 read/write errors. Live WN8030 two-finger scroll testing, external DSC-only monitor hotplug (4K120/5K60 DSC), and full system sleep (`pmset sleepnow`) remain unverified on hardware.
+- **[In-place upgrade](docs/INSTALL.en.md#upgrade)**. Back up both systems independently first. On the same `26C62` build, upgrading from `2.2.0`, `2.1.1`, `2.1.0`, `2.0.0`, or `1.4.0` to `2.2.1` updates only the ESP while preserving macOS `Data`, Android user data, and the LUN0 partition layout.
+
 ## 2.2.0
 
 2026-12-29 · **Stable** · Xiaomi Pad 8 Pro (`piano`) · macOS 27.3 (`26C62`)

@@ -5,6 +5,30 @@
 
 > 本仓采用独立版本号（自 **`1.0.0`** 起），记录 `counhopig/xiaomipad-8pro-macos-linux` 在小米平板 8 Pro（`piano`）上的演进；下方 `0.11.0` 及更早版本为上游 [yzddmr6/onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的历史记录（原样保留）。小米平板 8 Pro 的实际支持情况以[本仓硬件状态](README.md#硬件支持状态)为准。
 
+## 2.2.1
+
+2026-12-30 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
+
+### 核心稳定性与安全修复（4 项 P0 + 同源 P1）
+
+- **视频、Wi-Fi/AirLink 与 UFS（PR #57）**。`d0d42d14` 在 `Sm8750VideoVTEncoder.h` 中按累计槽位限制 `ReferenceL0` 写入，修复重复 plist 键导致的内核栈越界写；`8a922478` 为 `IOSurfaceAllocSize` 计入首平面 `planeAlignment`，避免非 4K 对齐分辨率退化为 CPU 拷贝。`a77caec4` 在 BSD 附加与 `registerService()` 之前为 `awdl0` 设置 `HiddenInterface=true`，避免 `configd` 为 `awdl0` 建网口服务并干扰局域网 mDNS；`4d950186` 仅在首个成功 GTK 轮询后累计组播丢包，防止密钥轮换锁死自愈。`6a603dc4` 在 `NativeUfs` 通用槽位检查与轮询提交路径加入 `hostPowerClocksUp()` 时钟门控，避免关钟窗口触发总线异常。
+- **背光与显示（PR #53）**。`37fdbe03` 在双 KTZ8866 `applyLamps()` 所有返回路径与启动发布前、持有 `hwLock` 期间恢复共享 I²C 引脚，消除休眠并发竞态。`d5691bbd` 修正 `DpuDsc.h` 的 C++20 `constexpr` 限定写法。
+- **电源与充电（PR #52）**。`f546a2ce` 在 `AppleSmartBattery::stale()` 与 s2idle 唤醒路径（锁外）重置 `reserveState`，消除低电插充唤醒误触发紧急休眠。`12f2c2ce` 让 SC8541 `writeChecked()` 在掩码读回出现瞬态位翻转时要求新的一致读对且不重放写入，同时记录失败字节；`f379b233` 补充无密钥 OS4 合同恢复与 5000 ms 退泵重启冷却时间线回放测试（未改既有充电策略）。
+
+### 输入、手写笔、外接显示、图形、相机与加密
+
+- **键盘盖、触控板与屏显键盘（PR #47、PR #60）**。`9f2de36d`（议题 #42 第一阶段）在 `CoverMt` 接管多指手势期间停止合成 `fr.button = 1` 假微动脉冲并移除错帧抬手回落点击路径；`93143b42` 拆出触控板独立故障恢复路径，截断坏尾仅释放卡死触点而不释放长按修饰键。`aa27c10c` 让 `piano-osk` 联合检查 `_UniversalAccessAssistiveControlIsRunning` 与 `UASwitchControlIsEnabled`（符号不可用且 Assistive Control 在虚拟键盘偏好关闭时运行时按未知态不干涉），修复偏好与进程失步。
+- **手写笔 PR2a（PR #49，议题 #33，`7451af06`）**。修正 BOE `p81 35-02-0b`（NT36532E 固件 `0x13`）+ Focus Pen Pro `P81C` 的 Type-29 平面行主序排布与倾角标定；保持 `piano-touch-stylus=0` 默认行为不变且不发送主动开笔命令（PR2b/PR3 仍在评审中）。
+- **外接 DisplayPort（PR #54）**。`0e64d59e` 补齐 CTA VIC 120（3840×2160@120 64:27）；`39c4a09f` 在纯 `BSD-2-Clause-Patent` 热插拔路径支持零未压缩 RGB 的纯 DSC 显示器探测、按训练实得链路重建模式表并在切换 FEC/回退 RGB 前安全退役链路。
+- **TurnipMetal（PR #59）**。原样同步上游 6 项修复（`ea55f703..c264e920`：hazard 缓存命中借用指针减 ARC 开销、half/float 舍入保留 `-0.0`、AIR 1.8 可选 LOD/bias 采样、half/bfloat 算术与余数、动态 `memset` lowering、编译器测试仅拷贝序列化 NIR），并单独分离本地回归测试提交（`2a70f54d`）。
+- **相机扩展与加密（PR #55、PR #58）**。`dc227bb9` 为 `PianoCameraExtension` 加入无溢出 NV12 长度计算与双平面拷贝前校验及 C11 ASan/UBSan 套件。`2bb93b67` 为 `NativeAES` 同步 raw AES-ECB/CTR 与可选 IV 支持，保留 ECID-only 128 位 CBC 派生键策略与逐次 `cc_clear` 擦除。
+
+### 安装器、文档与实机验证边界
+
+- **安装器与文档（PR #46、PR #48、PR #56）**。`cef0ccaa` 区分 Android A/B 切槽与一般 GPT 不匹配并在启动 RAM 安装器前提示当前激活槽 B（所有受保护 GPT 不匹配仍致命阻止）；`fdc0fa67` 新增双语《恢复原厂 Android 与 GPT 核验指南》（`docs/RESTORE-ANDROID.md` / `docs/RESTORE-ANDROID.en.md`）；`b23eef34` 补充 Docker Desktop（EL2/`kern.hv_support`）限制与 Colima 替代方案（修复 #44）；`c7ed1fd6` 将 `pins/stock-piano.toml` 头部注释改为纯文本上游元数据溯源说明。
+- **实机与主机验证边界**。国行 16 GB / 512 GB BOE `p81 35-02-0b`（macOS 27.3 `26C62`，基于 `aa27c10c` 构建）实机冷启通过：SSH 61.5s 上线、`WindowServer` 空载 CPU `0.0%`、`dmesg` 异常 `NONE`、`awdl0` 已确认 `HiddenInterface=Yes` 且无 IPv4/网口服务、`NativeAES` 开机 KAT 通过、`piano-metal-probe` 正常、`piano-osk --probe` 通过、键盘盖唤醒 ACK 全 `0`、`PianoTouch` 息屏唤醒 0 ms 恢复（`errors=0`）、`Sm8750Dpu` 1,493 帧 0 欠载、`Sm8750Bluetooth` 0 重同步、`NativeUfs` 0 错误。WN8030 双指滚动与外接纯 DSC 显示器热插拔、4K120/5K60 DSC 及整机睡眠（`pmset sleepnow`）仍待实机/社区进一步验证。
+- **[原地升级](docs/INSTALL.md#升级)**。升级前请先做独立离线备份。同一 `26C62` 构建下从 `2.2.0`、`2.1.1`、`2.1.0`、`2.0.0` 或 `1.4.0` 升级至 `2.2.1` 仅更新 ESP，保留 macOS `Data`、Android 用户数据与 LUN0 分区布局。
+
 ## 2.2.0
 
 2026-12-29 · **正式版** · 小米平板 8 Pro（`piano`）· macOS 27.3（`26C62`）
